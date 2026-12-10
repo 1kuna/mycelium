@@ -68,25 +68,14 @@ func restrictSelf(pol policy) error {
 			rules = append(rules, rule{p, handled})
 		}
 	} else {
-		read := uint64(unix.LANDLOCK_ACCESS_FS_READ_FILE | unix.LANDLOCK_ACCESS_FS_READ_DIR)
-		handled = read
-		for _, g := range excludeHidden([]string{"/"}, pol.Hide) {
-			rules = append(rules, rule{g, read})
-		}
-		if len(pol.ReadOnly) > 0 {
-			// Landlock grants rights under paths. Split the writable roots
-			// around the protected cache while allowing reads through it.
-			write := fsRights(abi) &^ uint64(readRights|unix.LANDLOCK_ACCESS_FS_IOCTL_DEV)
-			handled |= write
-			for _, g := range excludeHidden([]string{"/"}, append(append([]string{}, pol.Hide...), pol.ReadOnly...)) {
-				rules = append(rules, rule{g, write})
-			}
-		} else if abi >= 2 {
-			// Unrestricted plain work still needs to move files between dirs.
+		handled = unix.LANDLOCK_ACCESS_FS_READ_FILE | unix.LANDLOCK_ACCESS_FS_READ_DIR
+		if abi >= 2 {
+			// Landlock refuses cross-directory renames unless a rule grants
+			// REFER. Package managers use those renames while installing.
 			handled |= unix.LANDLOCK_ACCESS_FS_REFER
-			for i := range rules {
-				rules[i].access |= unix.LANDLOCK_ACCESS_FS_REFER
-			}
+		}
+		for _, g := range excludeHidden([]string{"/"}, pol.Hide) {
+			rules = append(rules, rule{g, handled})
 		}
 	}
 	attr := unix.LandlockRulesetAttr{Access_fs: handled}

@@ -19,6 +19,8 @@ func TestEphemeralPublicPackageRecipes(t *testing.T) {
 		{"public indexes and hashes", "--extra-index-url https://download.pytorch.org/whl/xpu\nTorch==2.15.0+xpu ; sys_platform == 'linux' \\\n  --hash=sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef\n", true, false},
 		{"local path", "package @ file:///inputs/package.whl", false, false},
 		{"public PyPI wheel", "package @ https://files.pythonhosted.org" + wheel + pin, false, true},
+		{"uv export hash flag", "package @ https://files.pythonhosted.org" + wheel + " ; sys_platform == 'linux' \\\n    --hash=sha256:" + pin[len("#sha256="):], false, true},
+		{"conflicting direct wheel hashes", "package @ https://files.pythonhosted.org" + wheel + pin + " --hash=sha256:" + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", false, false},
 		{"public PyTorch wheel with marker and comment", "package[xpu] @ https://download.pytorch.org" + wheel + pin + " ; sys_platform == 'linux' # wheel", false, true},
 		{"unhashed index entry alongside a direct wheel", "other==1.0\npackage @ https://download-r2.pytorch.org" + wheel + pin, false, false},
 		{"hashed index entry alongside a direct wheel", "other==1.0 --hash=sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef\npackage @ https://download-r2.pytorch.org" + wheel + pin, false, true},

@@ -98,8 +98,6 @@ func (h linuxHost) admit(p *plan) error {
 	switch {
 	case h.enforcer == "":
 		return fmt.Errorf("runtime: this host has no kernel boundary for the token file: install bubblewrap or enable Landlock")
-	case h.enforcer == "landlock" && !p.Policy.Sandbox && len(p.Policy.ReadOnly) > 0 && landlockABI() < 3:
-		return fmt.Errorf("runtime: a read-only worker cache requires bubblewrap or Landlock ABI 3")
 	case h.enforcer == "landlock" && p.Policy.Sandbox && !p.Policy.Network && len(p.Policy.Ports) > 0:
 		return fmt.Errorf("runtime: offline sidecars need a network namespace, which this host refuses")
 	}
@@ -192,9 +190,6 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 		a = append(a, rootLinks("/", bound)...)
 	} else {
 		a = append(a, "--dev-bind", "/", "/")
-		for _, root := range pol.ReadOnly {
-			a = append(a, "--ro-bind", root, root)
-		}
 	}
 	for _, h := range pol.Hide {
 		info, err := os.Stat(h)

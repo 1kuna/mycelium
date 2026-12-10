@@ -456,7 +456,7 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 			switch {
 			case r.Cause.LaunchFaultCode() != "":
 				outcome = contract.OutcomeJobFault
-			case r.Cause != nil && deviceState[r.Cause.Code]:
+			case r.Cause != nil && (deviceState[r.Cause.Code] || r.Cause.Code == contract.CauseEnvironmentNotReady):
 				outcome = contract.OutcomePlanned
 			}
 		}

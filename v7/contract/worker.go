@@ -30,7 +30,7 @@ type Checkin struct {
 	Attempts        []AttemptReport `json:"attempts"`            // every attempt this worker holds, including released ones not yet acknowledged
 
 	Prewarm            bool                              `json:"prewarm,omitempty"`              // understands GPU environment preparation
-	PublicEnvironments bool                              `json:"public_environments,omitempty"`  // can retain read-only public environments for ephemeral jobs
+	PublicEnvironments bool                              `json:"public_environments,omitempty"`  // can retain public environments for ephemeral jobs
 	PublicDirectWheels bool                              `json:"public_direct_wheels,omitempty"` // enforces wheel-only public installs and verifies direct wheels
 	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`         // active and failed builds by recipe key
 }
@@ -188,7 +188,7 @@ type Launch struct {
 	StartBy          *time.Time               `json:"start_by,omitempty"`   // production: the command may not begin after this
 
 	CacheOnly         bool `json:"cache_only,omitempty"`         // this GPU grant cannot build missing recipes
-	RetainEnvironment bool `json:"retain_environment,omitempty"` // the ephemeral job uses a read-only public recipe
+	RetainEnvironment bool `json:"retain_environment,omitempty"` // the ephemeral job uses a verified public recipe
 }
 
 // AttemptResult is POST /api/workers/complete. The queue accepts it only

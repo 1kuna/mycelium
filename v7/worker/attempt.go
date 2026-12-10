@@ -326,10 +326,8 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		Background:  w.cfg.Node.Role == "interactive",
 		Logs:        a.spool,
 	}
-	cache := filepath.Join(w.cfg.Node.CacheRoot, "environments")
-	spec.ReadOnly = []string{filepath.Join(cache, env.PublicCacheDir)}
 	if act.Public {
-		python := filepath.Join(cache, env.PublicCacheDir, "python")
+		python := filepath.Join(w.cfg.Node.CacheRoot, "environments", env.PublicCacheDir, "python")
 		spec.ReadRoots = withRoot(spec.ReadRoots, python)
 		spec.ExecRoots = withRoot(spec.ExecRoots, python)
 	}

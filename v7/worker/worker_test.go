@@ -80,9 +80,6 @@ func TestLostReplyRedeliversStartAndRunsOnce(t *testing.T) {
 		t.Fatalf("running attempt not reported: %+v", r)
 	}
 	spec := h.runner.spec(0)
-	if want := filepath.Join(h.w.cfg.Node.CacheRoot, "environments", "public"); !slices.Contains(spec.ReadOnly, want) {
-		t.Fatal("plain command received writable access to the public cache")
-	}
 	if err := os.WriteFile(filepath.Join(spec.Dirs.Work, "r.txt"), []byte("hi\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1581,15 +1578,51 @@ func TestDiskPressureWakesMaintenanceBetweenHourlyPasses(t *testing.T) {
 }
 
 func TestDeletionReceiptFromObservedRetention(t *testing.T) {
-	h := newHarness(t)
-	a := h.w.newAttempt(contract.Launch{Ref: ref1}, record{
-		Ref: ref1, Session: h.w.session, PrivateData: true,
-		Dirs:   attemptDirs(h.w.cfg.Node.StateRoot, "job-1-1"),
-		Launch: contract.Launch{Ref: ref1, RetainEnvironment: true},
-	})
-	h.w.finishDeletion(a)
-	receipt := a.rec.Deletion
-	if receipt == nil || !receipt.Verified || len(receipt.Retained) != 0 {
-		t.Fatalf("a grant alone left no reusable cache: %+v", receipt)
+	const (
+		environment = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		wheel       = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	)
+	for _, tc := range []struct {
+		name, key string
+		ownWheel  bool
+		want      []string
+	}{
+		{name: "grant only"},
+		{name: "unrelated downloads", key: environment, want: []string{contract.RetainedPublicEnvironment}},
+		{name: "recorded direct digest", key: environment, ownWheel: true, want: []string{contract.RetainedPublicEnvironment, contract.RetainedPublicDownloads}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.w.cfg.Node.CacheRoot = t.TempDir()
+			root := filepath.Join(h.w.cfg.Node.CacheRoot, "environments", "public")
+			write := func(rel, data string) {
+				p := filepath.Join(root, rel)
+				if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(p, []byte(data), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.key != "" {
+				write(filepath.Join("envs-v2", tc.key, ".myce-env.json"),
+					`{"key":"`+tc.key+`","public":true,"direct_wheel_digests":["`+wheel+`"]}`)
+				write("downloads/public-wheels/"+environment, "other direct wheel")
+				if tc.ownWheel {
+					write("downloads/public-wheels/"+wheel, "recorded direct wheel")
+				} else {
+					write("downloads/uv/archive-v0/other", "other registry wheel")
+				}
+			}
+			a := h.w.newAttempt(contract.Launch{Ref: ref1}, record{
+				Ref: ref1, Session: h.w.session, PrivateData: true, PublicEnvironment: tc.key,
+				Dirs:   attemptDirs(h.w.cfg.Node.StateRoot, "job-1-1"),
+				Launch: contract.Launch{Ref: ref1, RetainEnvironment: true},
+			})
+			h.w.finishDeletion(a)
+			if receipt := a.rec.Deletion; receipt == nil || !receipt.Verified || !slices.Equal(receipt.Retained, tc.want) {
+				t.Fatalf("receipt = %+v, want retained %v", receipt, tc.want)
+			}
+		})
 	}
 }

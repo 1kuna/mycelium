@@ -13,7 +13,7 @@ import (
 var (
 	publicPython       = regexp.MustCompile(`^[0-9]+\.[0-9]+(\.[0-9]+)?$`)
 	pinnedRequirement  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*(\[[a-zA-Z0-9,._-]+\])?\s*==\s*[a-zA-Z0-9][a-zA-Z0-9.!+_-]*(\s*;[^@/\\-]*[a-zA-Z0-9'"_ )])?(\s+--hash=sha256:[a-fA-F0-9]{64})+$`)
-	directRequirement  = regexp.MustCompile(`^([a-zA-Z0-9][a-zA-Z0-9._-]*(?:\[[a-zA-Z0-9,._-]+\])?)\s*@\s*(\S+)(\s+;[^@/\\-]*[a-zA-Z0-9'"_ )])?$`)
+	directRequirement  = regexp.MustCompile(`^([a-zA-Z0-9][a-zA-Z0-9._-]*(?:\[[a-zA-Z0-9,._-]+\])?)\s*@\s*(\S+)(\s+;[^@/\\-]*[a-zA-Z0-9'"_ )])?(?:\s+--hash=sha256:([a-fA-F0-9]{64}))?$`)
 	wheelFilename      = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9._+!-]*\.whl$`)
 	githubReleaseWheel = regexp.MustCompile(`^/[^/]+/[^/]+/releases/download/[^/]+/[^/]+\.whl$`)
 	wheelDigest        = regexp.MustCompile(`^[a-fA-F0-9]{64}$`)
@@ -22,7 +22,6 @@ var (
 
 type directWheel struct {
 	name, source, filename, digest, marker string
-	size                                   int64
 }
 
 type publicRequirement struct {
@@ -91,28 +90,32 @@ func parseDirectWheel(line string) *directWheel {
 	if parts == nil {
 		return nil
 	}
-	source, fragment, _ := strings.Cut(parts[2], "#")
-	digest, hasDigest := strings.CutPrefix(fragment, "sha256=")
-	if !hasDigest {
-		return nil
+	source, fragment, hasFragment := strings.Cut(parts[2], "#")
+	digest := parts[4]
+	if hasFragment {
+		pin, ok := strings.CutPrefix(fragment, "sha256=")
+		if !ok || digest != "" && !strings.EqualFold(pin, digest) {
+			return nil
+		}
+		digest = pin
 	}
-	wheel := publicWheel(source, digest, 0)
+	wheel := publicWheel(source, digest)
 	if wheel != nil {
 		wheel.name, wheel.marker = parts[1], parts[3]
 	}
 	return wheel
 }
 
-func publicWheel(source, digest string, size int64) *directWheel {
+func publicWheel(source, digest string) *directWheel {
 	u := publicArtifactURL(source, false)
-	if u == nil || !wheelDigest.MatchString(digest) || size < 0 {
+	if u == nil || !wheelDigest.MatchString(digest) {
 		return nil
 	}
 	filename := path.Base(u.Path)
 	if !wheelFilename.MatchString(filename) || strings.HasSuffix(u.Path, "/") {
 		return nil
 	}
-	return &directWheel{source: source, filename: filename, digest: strings.ToLower(digest), size: size}
+	return &directWheel{source: source, filename: filename, digest: strings.ToLower(digest)}
 }
 
 func publicUVLock(lock, manifest []byte) (map[string]directWheel, bool) {
@@ -121,7 +124,6 @@ func publicUVLock(lock, manifest []byte) (map[string]directWheel, bool) {
 	}
 	type artifact struct {
 		URL, Hash string
-		Size      int64
 	}
 	var uv struct {
 		Version int
@@ -154,7 +156,7 @@ func publicUVLock(lock, manifest []byte) (map[string]directWheel, bool) {
 			}
 			a := p.Wheels[0]
 			digest, _ := strings.CutPrefix(a.Hash, "sha256:")
-			wheel := publicWheel(source, digest, a.Size)
+			wheel := publicWheel(source, digest)
 			if wheel == nil || !strings.HasPrefix(a.Hash, "sha256:") {
 				return nil, false
 			}

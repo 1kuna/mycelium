@@ -425,10 +425,6 @@ pick up the release on eligible check-ins. Offline workers catch up when they
 return. An online drained worker upgrades and retains its drain. Running
 attempts continue through live takeover when the worker proves exact custody.
 When custody cannot transfer, the worker upgrades after its obligations clear.
-Before first enabling the wheel-only public cache on an existing worker,
-wait for its current commands and environment builds to finish before
-upgrading it. Cache write protection is installed when a process starts, so
-live takeover preserves the older process policy.
 If an urgent repair requires stopping work, use the existing authorized host
 maintenance controls.
 

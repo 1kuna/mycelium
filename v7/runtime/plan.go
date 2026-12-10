@@ -47,13 +47,12 @@ type member struct {
 
 // policy is the one confinement description every platform enforces.
 type policy struct {
-	Sandbox  bool     `json:"sandbox"`
-	Network  bool     `json:"network"`
-	Write    []string `json:"write"`               // the attempt's own directories
-	Read     []string `json:"read,omitempty"`      // sandbox only: readable and executable roots
-	ReadOnly []string `json:"read_only,omitempty"` // read-only even for plain commands
-	Hide     []string `json:"hide,omitempty"`      // never readable, whatever else is granted
-	Ports    []int    `json:"ports,omitempty"`
+	Sandbox bool     `json:"sandbox"`
+	Network bool     `json:"network"`
+	Write   []string `json:"write"`          // the attempt's own directories
+	Read    []string `json:"read,omitempty"` // sandbox only: readable and executable roots
+	Hide    []string `json:"hide,omitempty"` // never readable, whatever else is granted
+	Ports   []int    `json:"ports,omitempty"`
 
 	// Set by the host when it admits the plan.
 	Enforcer string   `json:"enforcer,omitempty"` // seatbelt | bwrap | landlock
@@ -198,14 +197,7 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 	p.Members = append(p.Members, member{Argv: argv(s.Command, 0), Env: envList(base, 0), Dir: workdir})
 
 	write := compact([]string{s.Dirs.Work, s.Dirs.Tmp, s.Dirs.Checkpoint, s.Dirs.Scratch})
-	pol := policy{Sandbox: sandbox, Network: s.Network, Write: canonicalAll(write), ReadOnly: canonicalAll(s.ReadOnly), Ports: policyPorts}
-	for _, root := range pol.ReadOnly {
-		for _, w := range pol.Write {
-			if within(root, w) || within(w, root) {
-				return nil, fmt.Errorf("runtime: attempt and read-only cache directories overlap")
-			}
-		}
-	}
+	pol := policy{Sandbox: sandbox, Network: s.Network, Write: canonicalAll(write), Ports: policyPorts}
 	if sandbox {
 		read := append(systemRoots(s.Network), s.ReadRoots...)
 		read = append(read, s.ExecRoots...)

@@ -82,7 +82,11 @@ func (c *Cache) serveDirectWheels(ctx context.Context, dir string, r contract.En
 		}
 		entry.once.Do(func() { entry.file, entry.err = c.openDirectWheel(ctx, entry.wheel, scratch) })
 		if entry.err != nil {
-			http.Error(out, "wheel verification or download failed", http.StatusBadGateway)
+			status := http.StatusBadGateway
+			if errors.Is(entry.err, contract.ErrPublicEnvironment) {
+				status = http.StatusUnprocessableEntity
+			}
+			http.Error(out, "wheel verification or download failed", status)
 			return
 		}
 		info, err := entry.file.Stat()
@@ -173,6 +177,8 @@ func rewriteDirectWheels(r contract.EnvironmentRecipe, add func(directWheel) str
 			}
 			local := add(wheel)
 			source["url"], artifact["url"] = local, local
+			// The verified hash is authoritative, even for an incorrect lock size.
+			delete(artifact, "size")
 			replaced[address] = true
 		}
 	}
@@ -234,11 +240,11 @@ func verifyWheelBytes(ctx context.Context, r io.Reader, wheel directWheel, size 
 	if err != nil {
 		return err
 	}
-	if n == 0 || size >= 0 && n != size || wheel.size > 0 && n != wheel.size {
-		return invalidRecipe(invalid("job_environment_invalid", "size mismatch for public wheel "+wheel.filename))
+	if size >= 0 && n != size {
+		return fmt.Errorf("size mismatch for public wheel %s", wheel.filename)
 	}
-	if hex.EncodeToString(h.Sum(nil)) != wheel.digest {
-		return invalidRecipe(invalid("job_environment_invalid", "SHA-256 mismatch for public wheel "+wheel.filename))
+	if n == 0 || hex.EncodeToString(h.Sum(nil)) != wheel.digest {
+		return fmt.Errorf("%w: SHA-256 mismatch for public wheel %s", contract.ErrPublicEnvironment, wheel.filename)
 	}
 	return nil
 }
@@ -262,7 +268,7 @@ func downloadDirectWheel(ctx context.Context, wheel directWheel, cached, scratch
 	}
 	client := http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 10 || publicArtifactURL(req.URL.String(), true) == nil {
-			return errors.New("public wheel download redirected outside the HTTPS allowlist or exceeded the redirect limit")
+			return fmt.Errorf("%w: public wheel download redirected outside the HTTPS allowlist or exceeded the redirect limit", contract.ErrPublicEnvironment)
 		}
 		req.Header.Del("Referer") // signed asset URLs can appear in the redirect chain
 		return nil
@@ -278,7 +284,15 @@ func downloadDirectWheel(ctx context.Context, wheel directWheel, cached, scratch
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("download public wheel %s: HTTP %d", wheel.filename, resp.StatusCode)
+		err := fmt.Errorf("download public wheel %s: HTTP %d", wheel.filename, resp.StatusCode)
+		switch resp.StatusCode {
+		case http.StatusRequestTimeout, http.StatusTooEarly, http.StatusTooManyRequests:
+		default:
+			if resp.StatusCode < 500 {
+				err = fmt.Errorf("%w: %w", contract.ErrPublicEnvironment, err)
+			}
+		}
+		return nil, err
 	}
 	f, err := os.CreateTemp(scratch, wheelDownloadFile+"-")
 	if err != nil {

@@ -106,9 +106,7 @@ func TestLongGPUEnvironmentBuildLeavesCardAvailable(t *testing.T) {
 }
 
 func TestDirectWheelPrewarmRequiresWorkerSupport(t *testing.T) {
-	gpuHost := smallGPU
-	gpuHost.sandbox = []string{"bwrap"}
-	f := newFleet(t, gpuHost)
+	f := newFleet(t, smallGPU)
 	m := f.machine("small-gpu-a")
 	m.publicEnvironments = true
 	s, _ := gpuLock("direct wheel")
@@ -124,7 +122,18 @@ func TestDirectWheelPrewarmRequiresWorkerSupport(t *testing.T) {
 	if err := m.exit(old.ID, 0, nil); err != nil {
 		t.Fatal(err)
 	}
-	m.publicDirectWheels = true
+	m.publicEnvironments, m.publicDirectWheels = false, true
+	m.checkin()
+	s.Name = "direct wheel flag only"
+	partial := f.submit(s)
+	f.until("worker without public environment support starts the job attempt-locally", m.runsAny(partial.ID))
+	if a := m.attempt(partial.ID); a.launch.RetainEnvironment || a.launch.CacheOnly || m.reply.PrepareKey != "" {
+		t.Fatalf("direct wheel flag alone admitted a public preparation or launch: %+v", a.launch)
+	}
+	if err := m.exit(partial.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	m.publicEnvironments = true
 	m.checkin()
 	s.Name = "repeat direct wheel"
 	job := f.submit(s)

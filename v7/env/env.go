@@ -45,17 +45,17 @@ import (
 //	downloads/                  the package managers' download caches
 //	public/                     the same layout for verified public wheels
 type Cache struct {
-	root          string
-	run           contract.Runner
-	sweep         contract.Sweeper
-	public        *Cache
-	protectedRoot string // the public cache is read-only to ordinary builds
+	root   string
+	run    contract.Runner
+	sweep  contract.Sweeper
+	public *Cache
 
-	mu        sync.Mutex
-	inUse     map[string]int
-	recovered int // adopted commands can still open paths from either cache layout
-	keyLock   map[string]*sync.Mutex
-	toolMu    sync.Mutex // one pinned tool download at a time
+	mu             sync.Mutex
+	inUse          map[string]int
+	recovered      int // adopted commands can still open paths from either cache layout
+	keyLock        map[string]*sync.Mutex
+	toolMu         sync.Mutex     // one pinned tool download at a time
+	publicHashNext map[string]int // next path to hash for each public environment
 }
 
 const (
@@ -71,16 +71,17 @@ const stepFile = ".myce-build-step.json"
 
 // marker is written last into a built environment: the build is complete.
 type marker struct {
-	Key                 string            `json:"key"`
-	Backend             string            `json:"backend"`
-	Activation          map[string]string `json:"activation"` // values relative to the environment dir
-	Bytes               uint64            `json:"bytes"`
-	Build               time.Duration     `json:"build"`
-	PeakBytes           uint64            `json:"peak_bytes"`
-	CPUSeconds          float64           `json:"cpu_seconds"`
-	DirectWheelDigests  []string          `json:"direct_wheel_digests,omitempty"`
-	Public              bool              `json:"public,omitempty"`
-	WheelRecordsChecked bool              `json:"wheel_records_checked,omitempty"`
+	Key                  string            `json:"key"`
+	Backend              string            `json:"backend"`
+	Activation           map[string]string `json:"activation"` // values relative to the environment dir
+	Bytes                uint64            `json:"bytes"`
+	Build                time.Duration     `json:"build"`
+	PeakBytes            uint64            `json:"peak_bytes"`
+	CPUSeconds           float64           `json:"cpu_seconds"`
+	DirectWheelDigests   []string          `json:"direct_wheel_digests,omitempty"`
+	Public               bool              `json:"public,omitempty"`
+	PublicManifestSHA256 string            `json:"public_manifest_sha256,omitempty"`
+	WheelRecordsChecked  bool              `json:"wheel_records_checked,omitempty"`
 }
 
 // check records one passed qualification and what it ran against.
@@ -99,7 +100,7 @@ var _ contract.Environments = (*Cache)(nil)
 func New(root string, sweep contract.Sweeper, run contract.Runner) contract.Environments {
 	c := newCacheAt(root, sweep, run)
 	c.public = newCacheAt(filepath.Join(root, PublicCacheDir), sweep, run)
-	c.protectedRoot = c.public.root
+	c.public.publicHashNext = map[string]int{}
 	return c
 }
 
@@ -151,7 +152,6 @@ func readMarker(dir string) (marker, error) {
 func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
 	if r.PrivateRoot != "" {
 		private := newCacheAt(r.PrivateRoot, nil, c.run)
-		private.protectedRoot = c.protectedRoot
 		r.PrivateRoot, r.Recipe.Key, r.CacheOnly = "", "", false
 		r.Recipe.PublicPackages, r.Recipe.PublicDirectWheels = false, false
 		return private.Prepare(ctx, r)
@@ -370,7 +370,7 @@ func activation(dir string, m marker) contract.Activation {
 // Claim it under the key lock so the sweep cannot evict it before launch.
 func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req contract.EnvRequest, logs io.Writer) (_ contract.Activation, err error) {
 	dir := c.envDir(r.Key)
-	if req.CacheOnly {
+	if req.CacheOnly && !r.UsesPublicPackages() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if m, err := readMarker(dir); err == nil && m.Key == r.Key && !m.needsWheelCheck() {
@@ -379,7 +379,7 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 			_ = os.Chtimes(filepath.Join(dir, markerFile), now, now)
 			return activation(dir, m), nil
 		}
-		return contract.Activation{}, &contract.CauseError{Cause: contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentNotReady}, Err: errors.New("environment cache is no longer ready")}
+		return contract.Activation{}, environmentNotReady()
 	}
 	var unlock func()
 	if req.BackgroundRAM > 0 {
@@ -391,7 +391,11 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		unlock = c.lockKey(r.Key)
 	}
 	defer unlock()
-	if err := c.checkCachedWheels(ctx, r.Key, logs); err != nil {
+	if r.UsesPublicPackages() {
+		if err := c.checkPublicEnvironment(ctx, r.Key, logs); err != nil {
+			return contract.Activation{}, err
+		}
+	} else if err := c.checkCachedWheels(ctx, r.Key, logs); err != nil {
 		return contract.Activation{}, err
 	}
 	c.mu.Lock()
@@ -410,6 +414,9 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		_ = os.Chtimes(filepath.Join(dir, markerFile), now, now) // LastUsed for the sweep
 		return activation(dir, m), nil
 	}
+	if req.CacheOnly {
+		return contract.Activation{}, environmentNotReady()
+	}
 	if c.sweep != nil {
 		if err := c.sweep.Need(ctx, c.root, c.measuredBytes(r.Key)); err != nil {
 			return contract.Activation{}, err
@@ -420,6 +427,11 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		return contract.Activation{}, err
 	}
 	return activation(dir, m), nil
+}
+
+func environmentNotReady() error {
+	return &contract.CauseError{Cause: contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentNotReady},
+		Err: errors.New("environment cache is no longer ready")}
 }
 
 // measuredBytes is the size this key last built to, kept after eviction so
@@ -574,6 +586,13 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		}
 		m.WheelRecordsChecked = true
 	}
+	if m.Public {
+		m.PublicManifestSHA256, err = writePublicManifest(ctx, dir)
+		if err != nil {
+			_ = os.RemoveAll(dir)
+			return marker{}, fmt.Errorf("public environment integrity record: %w", err)
+		}
+	}
 	if req.BackgroundRAM > 0 {
 		if err := ctx.Err(); err != nil {
 			return marker{}, err
@@ -657,9 +676,6 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 		Dirs: contract.AttemptDirs{Root: dir, Work: dir, Tmp: tmp, Scratch: tmp}, Command: argv, Workdir: dir,
 		Env: env, Devices: devices, Sidecars: sidecars, Network: network, OOMScoreAdj: oomScore, Logs: logs,
 		Background: backgroundRAM > 0, MemoryLimit: backgroundRAM}
-	if c.protectedRoot != "" {
-		spec.ReadOnly = []string{c.protectedRoot}
-	}
 	if spec.Background {
 		spec.Env["ONEAPI_DEVICE_SELECTOR"] = "*:cpu"
 		spec.Env["HIP_VISIBLE_DEVICES"] = ""
@@ -897,7 +913,7 @@ func (c *Cache) Ready(inv contract.Inventory) []string {
 	dirs, _ := os.ReadDir(filepath.Join(c.root, envsDir))
 	for _, d := range dirs {
 		dir := c.envDir(d.Name())
-		if m, err := readMarker(dir); err != nil || m.Key != d.Name() || m.needsWheelCheck() {
+		if m, err := readMarker(dir); err != nil || m.Key != d.Name() || m.needsWheelCheck() || m.Public && m.PublicManifestSHA256 == "" {
 			continue
 		}
 		out = append(out, d.Name())
@@ -1000,6 +1016,9 @@ func (c *Cache) removeEnvironment(key string) error {
 		return fmt.Errorf("environment %s is in use", short(key))
 	}
 	err := os.Rename(dir, trash)
+	if err == nil {
+		delete(c.publicHashNext, key)
+	}
 	c.mu.Unlock()
 	if err != nil {
 		return err

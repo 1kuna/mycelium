@@ -41,10 +41,11 @@ logs follow their usual retention.
 
 To reuse an ephemeral job's environment, use SHA-256-pinned public wheels in
 `requirements.txt` or a frozen `uv.lock` with its `pyproject.toml`. Direct HTTPS
-wheel pins can use PyPI, PyTorch or GitHub release assets. A lock that needs a
-source build, VCS, a local path or Pixi stays inside the attempt. The deletion
-receipt lists any public cache scopes present when the worker confirms deletion
-under `retained`.
+wheels from PyPI, PyTorch or GitHub release assets can use `#sha256=...` or a
+separate `--hash=sha256:...` flag in requirements. A lock that needs a source
+build, VCS, a local path or Pixi stays inside the attempt. Write job data in
+the attempt's writable directories. The deletion receipt lists the observed
+public environment and recipe-associated direct wheel downloads under `retained`.
 
 
 ## Progress

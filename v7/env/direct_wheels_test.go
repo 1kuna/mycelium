@@ -52,10 +52,14 @@ func TestDirectWheelCache(t *testing.T) {
 
 	for _, tc := range []struct {
 		name, pin, redirect, wantError string
+		status                         int
+		privateFallback                bool
 	}{
 		{name: "verified"},
-		{name: "mismatch", pin: strings.Repeat("a", 64), wantError: "SHA-256 mismatch"},
-		{name: "private redirect", redirect: "https://registry.invalid/" + wheel, wantError: "redirected outside the HTTPS allowlist"},
+		{name: "mismatch", pin: strings.Repeat("a", 64), wantError: "SHA-256 mismatch", privateFallback: true},
+		{name: "private redirect", redirect: "https://registry.invalid/" + wheel, wantError: "redirected outside the HTTPS allowlist", privateFallback: true},
+		{name: "rate limited", status: http.StatusTooManyRequests, wantError: "HTTP 429"},
+		{name: "upstream unavailable", status: http.StatusServiceUnavailable, wantError: "HTTP 503"},
 		{name: "public redirect", redirect: mirror},
 		{name: "GitHub release redirect", redirect: "https://release-assets.githubusercontent.com/artifact?sig=fixture"},
 	} {
@@ -70,6 +74,9 @@ func TestDirectWheelCache(t *testing.T) {
 				}
 				if r.URL.String() != tc.redirect && tc.redirect != "" {
 					return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": {tc.redirect}}, Body: http.NoBody}, nil
+				}
+				if tc.status != 0 {
+					return &http.Response{StatusCode: tc.status, Body: http.NoBody}, nil
 				}
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
 			})
@@ -126,6 +133,9 @@ func TestDirectWheelCache(t *testing.T) {
 				if !strings.Contains(message, tc.wantError) {
 					t.Fatalf("prepare = %v, want %q", err, tc.wantError)
 				}
+				if errors.Is(err, contract.ErrPublicEnvironment) != tc.privateFallback {
+					t.Fatalf("prepare = %v, attempt-local fallback should be %v", err, tc.privateFallback)
+				}
 				if _, err := os.Stat(cached); !os.IsNotExist(err) {
 					t.Fatalf("unverified wheel reached cache: %v", err)
 				}
@@ -150,6 +160,26 @@ func TestDirectWheelCache(t *testing.T) {
 			}
 			if data, err := os.ReadFile(cached); err != nil || string(data) != body {
 				t.Fatalf("digest entry = %q, %v", data, err)
+			}
+			if tc.name == "verified" {
+				lock := []byte(`version = 1
+[[package]]
+name = "package"
+source = {url = "` + source + `"}
+wheels = [{url = "` + source + `", hash = "sha256:` + digest + `", size = 1}]
+`)
+				wheels, ok := publicUVLock(lock, []byte("[project]\nname = 'fixture'\n"))
+				if !ok || len(wheels) != 1 {
+					t.Fatal("lock with advisory size is ineligible")
+				}
+				f, err := c.(*Cache).public.openDirectWheel(t.Context(), wheels[source], t.TempDir())
+				if err != nil {
+					t.Fatalf("lock size overrode the digest: %v", err)
+				}
+				f.Close()
+				if len(gotURLs) != downloads {
+					t.Fatal("wrong lock size caused a re-download")
+				}
 			}
 			// A different recipe and URL need a new install, but use the
 			// already-verified bytes for the same digest.
@@ -226,7 +256,7 @@ func TestDirectWheelInstallSelectsActiveRequirements(t *testing.T) {
 	original := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = original })
 
-	for _, format := range []string{"requirements.txt", "uv.lock"} {
+	for _, format := range []string{"requirements.txt", "uv export", "uv.lock"} {
 		t.Run(format, func(t *testing.T) {
 			var downloads atomic.Int32
 			var inactiveRequests atomic.Int32
@@ -244,6 +274,11 @@ func TestDirectWheelInstallSelectsActiveRequirements(t *testing.T) {
 				recipe.Files = map[string][]byte{format: []byte(
 					"package @ " + active + "#sha256=" + digest + "\n" +
 						"unused @ " + inactive + "#sha256=" + inactiveDigest + " ; sys_platform == 'never'\n")}
+			case "uv export":
+				recipe.LockFile = "requirements.txt"
+				recipe.Files = map[string][]byte{recipe.LockFile: []byte(
+					"package @ " + active + " \\\n  --hash=sha256:" + digest + "\n" +
+						"unused @ " + inactive + " ; sys_platform == 'never' \\\n  --hash=sha256:" + inactiveDigest + "\n")}
 			case "uv.lock":
 				recipe.Files = map[string][]byte{
 					"pyproject.toml": []byte(`[project]
@@ -269,7 +304,7 @@ dependencies = [{name = "package"}, {name = "unused", marker = "sys_platform == 
 name = "package"
 version = "1.0"
 source = { url = "` + active + `" }
-wheels = [{url = "` + active + `", hash = "sha256:` + digest + `"}]
+wheels = [{url = "` + active + `", hash = "sha256:` + digest + `", size = 1}]
 
 [[package]]
 name = "unused"
@@ -292,7 +327,7 @@ wheels = [{url = "` + inactive + `", hash = "sha256:` + inactiveDigest + `"}]
 				if err != nil {
 					t.Fatalf("prepare: %v\n%s", err, logs.String())
 				}
-				if got := run(t, act.Dir, act.Env["VIRTUAL_ENV"]+"/bin/python", "-c", "import package; print(package.__version__)"); got != "1.0" {
+				if got := run(t, act.Dir, act.Env["VIRTUAL_ENV"]+"/bin/python", "-B", "-c", "import package; print(package.__version__)"); got != "1.0" {
 					t.Fatalf("installed wheel returned %q", got)
 				}
 				cache.Release(act.Key)

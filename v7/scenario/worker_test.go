@@ -462,48 +462,57 @@ func TestScenarioEphemeralWorkerData(t *testing.T) {
 
 func TestScenarioEphemeralPublicEnvironmentReuse(t *testing.T) {
 	t.Run("index", func(t *testing.T) {
-		scenarioEphemeralPublicEnvironmentReuse(t, "packaging==25.0 --hash=sha256:29572ef2b1f17581046b3a2227d5c611fb25ec70ca1ba8554b24b0e69331a484\n")
+		scenarioEphemeralPublicEnvironmentReuse(t, "packaging==25.0 --hash=sha256:29572ef2b1f17581046b3a2227d5c611fb25ec70ca1ba8554b24b0e69331a484\n", false, false)
 	})
-	t.Run("direct wheel", func(t *testing.T) {
-		const wheel = "wheel fixture"
-		sum := sha256.Sum256([]byte(wheel))
-		var downloads atomic.Int32
-		original := http.DefaultTransport
-		http.DefaultTransport = scenarioRoundTripper(func(r *http.Request) (*http.Response, error) {
-			if r.URL.Host == "files.pythonhosted.org" {
-				downloads.Add(1)
-				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(wheel))}, nil
+	for _, tc := range []struct {
+		name    string
+		missing bool
+	}{{name: "direct wheel"}, {name: "missing direct wheel", missing: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			const wheel = "wheel fixture"
+			sum := sha256.Sum256([]byte(wheel))
+			var downloads atomic.Int32
+			original := http.DefaultTransport
+			http.DefaultTransport = scenarioRoundTripper(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host == "files.pythonhosted.org" {
+					downloads.Add(1)
+					if tc.missing {
+						return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+					}
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(wheel))}, nil
+				}
+				return original.RoundTrip(r)
+			})
+			t.Cleanup(func() { http.DefaultTransport = original })
+			scenarioEphemeralPublicEnvironmentReuse(t, "packaging @ https://files.pythonhosted.org/packaging-25.0-py3-none-any.whl#sha256="+hex.EncodeToString(sum[:])+"\n", true, tc.missing)
+			if got := downloads.Load(); got != 1 {
+				t.Fatalf("public preparation requested the direct wheel %d times, want once", got)
 			}
-			return original.RoundTrip(r)
 		})
-		t.Cleanup(func() { http.DefaultTransport = original })
-		scenarioEphemeralPublicEnvironmentReuse(t, "packaging @ https://files.pythonhosted.org/packaging-25.0-py3-none-any.whl#sha256="+hex.EncodeToString(sum[:])+"\n")
-		if got := downloads.Load(); got != 1 {
-			t.Fatalf("two jobs downloaded the direct wheel %d times, want once", got)
-		}
-	})
+	}
 }
 
 type scenarioRoundTripper func(*http.Request) (*http.Response, error)
 
 func (f scenarioRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func scenarioEphemeralPublicEnvironmentReuse(t *testing.T, lock string) {
-	sandboxes := runtime.Sandboxes()
-	if !slices.Contains(sandboxes, "seatbelt") && !slices.Contains(sandboxes, "bwrap") && !slices.Contains(sandboxes, "landlock") {
-		t.Skip("this host cannot expose a read-only cache to a plain command")
+func scenarioEphemeralPublicEnvironmentReuse(t *testing.T, lock string, direct, missing bool) {
+	if len(runtime.Sandboxes()) == 0 {
+		t.Skip("this host lacks the worker's kernel boundary")
 	}
 	bin := t.TempDir()
 	uv := filepath.Join(bin, "uv")
 	if err := os.WriteFile(uv, []byte(`#!/bin/sh
 set -eu
 if [ "$1" = pip ]; then
-    if /usr/bin/grep -q ' @ ' requirements.txt; then
+    if /usr/bin/grep -q ' @ http://' requirements.txt; then
         python3 -c 'import urllib.request
 from pathlib import Path
 url = Path("requirements.txt").read_text().split()[2]
 with urllib.request.urlopen(url) as response:
     assert response.read() == b"wheel fixture"'
+    elif /usr/bin/grep -q ' @ https://' requirements.txt; then
+        case "$UV_CACHE_DIR" in */attempts/*) ;; *) exit 97 ;; esac
     fi
     mkdir -p "$UV_CACHE_DIR/archive-v0"
     printf 'download\n' >> "$UV_CACHE_DIR/archive-v0/package"
@@ -526,15 +535,23 @@ fi
 		Run: contract.RunSpec{Command: []string{"sh", "-ec", `
 			mkdir -p "$XDG_CACHE_HOME"
 			echo private > "$XDG_CACHE_HOME/data"
-			if (cp "$XDG_CACHE_HOME/data" "$MYCE_ENVIRONMENT_DIR/attempt-data") 2>/dev/null; then
-				exit 99
-			fi
 			cat "$MYCE_ENVIRONMENT_DIR/installed-package" "$XDG_CACHE_HOME/data" > result.txt
 		`, l.marker}},
 		Outputs: map[string]string{"result.txt": "result.txt"},
 	}
 	m := l.workers["fake-1"]
-	for _, name := range []string{"first", "repeat"} {
+	l.eventually("allowed worker registers before submission", 10*time.Second, func() bool {
+		view, err := l.node.Queue.View(l.ctx)
+		return err == nil && slices.ContainsFunc(view.Machines, func(m contract.MachineView) bool { return m.ID == "fake-1" })
+	})
+	names := []string{"first", "repeat"}
+	wantRetained := []string{contract.RetainedPublicEnvironment}
+	if missing {
+		names, wantRetained = names[:1], nil
+	} else if direct {
+		wantRetained = append(wantRetained, contract.RetainedPublicDownloads)
+	}
+	for _, name := range names {
 		s.Name = name
 		j := l.submit(s)
 		l.eventually("first attempt finishes", 20*time.Second, func() bool { return l.job(j.ID).State.Terminal() })
@@ -546,7 +563,7 @@ fi
 			return l.job(j.ID).WorkerDataDeletions[1].Verified
 		})
 		receipt := l.job(j.ID).WorkerDataDeletions[1]
-		if !slices.Equal(receipt.Retained, []string{"public_package_environment", "public_package_downloads"}) {
+		if !slices.Equal(receipt.Retained, wantRetained) {
 			t.Fatalf("%s: deletion receipt = %+v", name, receipt)
 		}
 		if _, err := os.Stat(filepath.Join(m.node.StateRoot, "attempts", j.ID+"-1")); !os.IsNotExist(err) {
@@ -554,23 +571,14 @@ fi
 		}
 	}
 	data, err := os.ReadFile(filepath.Join(m.node.CacheRoot, "environments", "public", "downloads", "uv", "archive-v0", "package"))
+	if missing {
+		if !os.IsNotExist(err) {
+			t.Fatalf("failed public install retained a package: %v", err)
+		}
+		return
+	}
 	if err != nil || string(data) != "download\n" {
 		t.Fatalf("the worker should download the public package once: %q, %v", data, err)
-	}
-
-	// A separate plain command without an environment gets the same
-	// read-only cache protection as the commands that use a public recipe.
-	s.Name, s.WorkerData, s.Environment = "plain cache check", "", contract.Environment{}
-	s.Run.Command = []string{"sh", "-ec", `
-		test -d "$1"
-		if (echo modified >> "$1/downloads/uv/archive-v0/package") 2>/dev/null; then exit 98; fi
-		if ln "$1/downloads/uv/archive-v0/package" linked 2>/dev/null && (echo modified > linked) 2>/dev/null; then exit 99; fi
-		echo okay > result.txt
-	`, l.marker, filepath.Join(m.node.CacheRoot, "environments", "public")}
-	j := l.submit(s)
-	l.eventually("plain job finishes", 20*time.Second, func() bool { return l.job(j.ID).State.Terminal() })
-	if got := l.job(j.ID); got.State != contract.StateSucceeded || l.result(got) != "okay\n" {
-		t.Fatalf("plain job could not safely use worker: %s (%s)", got.State, got.DiagnosticCode)
 	}
 }
 

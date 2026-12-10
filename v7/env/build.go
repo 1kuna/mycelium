@@ -36,7 +36,7 @@ func RecipeKey(r contract.EnvironmentRecipe) string {
 		return hash("public-direct-wheels-v2:" + key)
 	}
 	if r.PublicPackages {
-		// Old cache entries may have been writable by job commands.
+		// Older cache entries could include environments built from source.
 		return hash("public-packages-v2:" + key)
 	}
 	return key

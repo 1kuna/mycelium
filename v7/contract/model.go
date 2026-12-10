@@ -386,19 +386,12 @@ func (v Variant) SharedGPUEnvironment() bool {
 	return v.Cards > 0 && (v.Environment != nil && v.Environment.Key != "" || len(v.SidecarEnvironments) > 0)
 }
 
-// RetainsPublicEnvironment requires a worker that can expose the public
-// recipe read-only, including when the job runs without a full sandbox.
+// RetainsPublicEnvironment requires a worker that verifies public wheels.
 func (v Variant) RetainsPublicEnvironment(m *MachineView) bool {
 	if v.Extension != "" || v.Environment == nil || !m.SupportsPublicRecipe(*v.Environment) {
 		return false
 	}
-	if m.Environments[v.Environment.Key].State == EnvironmentAttemptLocal {
-		return false
-	}
-	lane, ok := m.Inventory.Lane(v.Target)
-	return ok && slices.ContainsFunc(lane.Sandbox, func(s string) bool {
-		return s == "bwrap" || s == "seatbelt" || s == "landlock"
-	})
+	return m.Environments[v.Environment.Key].State != EnvironmentAttemptLocal
 }
 
 func (m *MachineView) SupportsPublicRecipe(r EnvironmentRecipe) bool {
@@ -489,7 +482,7 @@ type MachineView struct {
 	AwaitingRAM bool   // an immediate stop needs a newer memory reading
 
 	Prewarm            bool // worker supports environment builds outside a grant
-	PublicEnvironments bool // worker can retain read-only public environments for ephemeral jobs
+	PublicEnvironments bool // worker can retain public environments for ephemeral jobs
 	PublicDirectWheels bool // worker verifies direct wheel bytes before caching
 	Environments       map[string]EnvironmentPreparation
 }
