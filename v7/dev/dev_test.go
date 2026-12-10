@@ -84,6 +84,7 @@ test ! -e .myce-source.tar
 if [ "$MYCE_ATTEMPT" = 1 ]; then
     exec sleep 60
 fi
+test "$MYCE_ATTEMPT" = 2
 printf '%s\n' "$MYCE_SOURCE_DIGEST" > digest.txt
 `)
 	git("add", "payload.sh")
@@ -97,8 +98,10 @@ entries:
       env: {MYCE_SOURCE_DIGEST: authored-value}
     outputs: {digest.txt: results}
 `)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
 	var out, errOut bytes.Buffer
-	code := Session(context.Background(), []string{"--", "sh", "-ec", `
+	code := Session(ctx, []string{"--", "sh", "-ec", `
 myce run --adapter adapter.yaml --entry proof > receipt.json
 job=$(sed -n 's/.*"job_id":"\([^"]*\)".*/\1/p' receipt.json)
 test -n "$job"
@@ -110,7 +113,7 @@ await_state() {
     for i in $(seq 1 150); do
         state=$(myce status "$job" --json)
         case "$state" in
-            *"state":""$1""*) return 0 ;;
+            *'"state":"'"$1"'"'*) return 0 ;;
         esac
         sleep 0.1
     done
