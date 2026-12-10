@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -154,11 +155,15 @@ func darwinACL(path, entry string, recursive bool) error {
 }
 
 func darwinChmodACL(path string, recursive bool, change ...string) error {
+	return darwinChmodACLContext(context.Background(), path, recursive, change...)
+}
+
+func darwinChmodACLContext(ctx context.Context, path string, recursive bool, change ...string) error {
 	args := append(change, path)
 	if recursive {
 		args = append([]string{"-R", "-P"}, args...)
 	}
-	cmd := exec.Command("/bin/chmod", args...)
+	cmd := exec.CommandContext(ctx, "/bin/chmod", args...)
 	cmd.Env = []string{}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("configure plain macOS job ACL for %s: %w: %s", path, err, strings.TrimSpace(string(out)))
@@ -261,7 +266,7 @@ func darwinCheckJobGrants(p *plan, read []string) error {
 	return nil
 }
 
-func darwinPrepJobDirectories(p *plan) error {
+func darwinPrepJobDirectories(p *plan, cacheRoot string) error {
 	shared := "group:" + darwinJobGroup
 	read := " allow read,execute,readattr,readextattr,readsecurity"
 	paths := append(slices.Clone(p.Policy.InputPaths), canonical(p.Exe))
@@ -290,14 +295,6 @@ func darwinPrepJobDirectories(p *plan) error {
 	inherit := ",file_inherit,directory_inherit"
 	edit := "read,write,append,execute,readattr,writeattr,readextattr,writeextattr,readsecurity"
 	write := edit + ",delete,delete_child"
-	for _, path := range p.Policy.ReadOnly {
-		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err := darwinACL(path, shared+" deny write,append,delete,delete_child,writeattr,writeextattr,writesecurity,chown"+inherit, true); err != nil {
-			return err
-		}
-	}
 	service, err := user.LookupId(strconv.Itoa(os.Getuid()))
 	if err != nil {
 		return err
@@ -350,6 +347,9 @@ func darwinPrepJobDirectories(p *plan) error {
 		}
 	}
 	for _, path := range readPaths {
+		if cacheRoot != "" && within(cacheRoot, path) {
+			continue // the cache grants reads when it publishes the environment
+		}
 		principal := shared
 		if within(root, path) {
 			principal = job

@@ -27,6 +27,7 @@ import (
 type Config struct {
 	StateRoot, Slice string
 	PublicImages     string
+	EnvironmentCache string
 	Launcher         string
 	Hide             []string
 	Credentials      []string

@@ -336,6 +336,11 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 	}
 	m.Build = time.Since(start)
 	m.Bytes = treeBytes(image)
+	if c.protect != nil {
+		if err := c.protect(ctx, image); err != nil {
+			return marker{}, err
+		}
+	}
 	markerBytes, err := json.Marshal(m)
 	if err != nil {
 		return marker{}, err
@@ -427,6 +432,18 @@ func (c *Cache) RecoverBuilds(ctx context.Context) error {
 	if c.public == nil {
 		return nil
 	}
+	if err := c.recoverPublicBuilds(ctx); err != nil {
+		return err
+	}
+	if protection, ok := c.run.(interface {
+		MigrateEnvironmentCache(context.Context, func() ([]string, error)) error
+	}); ok {
+		return protection.MigrateEnvironmentCache(ctx, c.publishedEnvironments)
+	}
+	return nil
+}
+
+func (c *Cache) recoverPublicBuilds(ctx context.Context) error {
 	root := filepath.Join(c.public.root, publicBuilds)
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, fs.ErrNotExist) {

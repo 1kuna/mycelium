@@ -296,7 +296,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	if runner == nil {
 		hidden, credentials := hiddenPaths(home, n)
 		runner = runtime.New(runtime.Config{StateRoot: n.StateRoot, Installed: cfg.Installed && !n.Personal, Slice: n.Slice, Hide: hidden, Credentials: credentials,
-			PublicImages: env.PublicImageRoot(environments)})
+			PublicImages: env.PublicImageRoot(environments), EnvironmentCache: environments})
 	}
 	sweeper := files.NewSweeper()
 	stager := files.NewStager(filepath.Join(n.CacheRoot, "inputs"), n.NASRoot, cfg.Transfer, sweeper,

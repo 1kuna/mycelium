@@ -14,6 +14,29 @@ import (
 	"mycelium/v7/contract"
 )
 
+func (c *Cache) publishedEnvironments() ([]string, error) {
+	var published []string
+	for _, cache := range []*Cache{c, c.public} {
+		entries, err := os.ReadDir(filepath.Join(cache.root, envsDir))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+				continue
+			}
+			dir := cache.envDir(entry.Name())
+			if m, err := readMarker(dir); err == nil && m.Key == entry.Name() {
+				published = append(published, dir)
+			}
+		}
+	}
+	return published, nil
+}
+
 // HoldRecovered protects legacy environments and the recorded public images
 // until custody settles. The legacy record lacks a list of individual keys.
 // The worker takes these holds before enabling its sweep or accepting grants.

@@ -50,6 +50,7 @@ type Cache struct {
 	clock     contract.Clock
 	public    *Cache
 	cloneTree func(context.Context, string, string) string
+	protect   func(context.Context, string) error
 
 	mu        sync.Mutex
 	inUse     map[string]int
@@ -101,6 +102,11 @@ func New(root string, sweep contract.Sweeper, run contract.Runner) contract.Envi
 func newCacheWithClock(root string, sweep contract.Sweeper, run contract.Runner, clock contract.Clock) *Cache {
 	c := newCacheAt(root, sweep, run, clock)
 	c.public = newCacheAt(filepath.Join(root, publicCacheDir), sweep, run, clock)
+	if protection, ok := run.(interface {
+		ProtectEnvironment(context.Context, string) error
+	}); ok {
+		c.protect, c.public.protect = protection.ProtectEnvironment, protection.ProtectEnvironment
+	}
 	return c
 }
 
@@ -582,6 +588,11 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	}
 	m.Build = time.Since(start)
 	m.Bytes = treeBytes(dir)
+	if c.protect != nil {
+		if err := c.protect(ctx, dir); err != nil {
+			return marker{}, err
+		}
+	}
 	b, _ := json.Marshal(m)
 	if err = writeFile(filepath.Join(dir, markerFile), b); err != nil {
 		return marker{}, err

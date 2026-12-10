@@ -52,6 +52,8 @@ type Config struct {
 	// PublicImages is read-only in every launched tree, including installers
 	// and extension checks. Builds stage outside this directory.
 	PublicImages string
+	// EnvironmentCache is the worker-managed cache protected by Darwin ACLs.
+	EnvironmentCache string
 }
 
 // Runner is the platform runner. It implements contract.Runner.

@@ -324,6 +324,9 @@ sudo -n /usr/bin/install -d -o root -g wheel -m 0755 '/Library/Application Suppo
 sudo -n /usr/bin/install -o root -g wheel -m 0755 RELEASE_BINARY '/Library/Application Support/Mycelium/job-helper'
 ```
 
+Create the group before starting or upgrading the worker. That startup migrates
+existing environment entries to the job group's read-only ACL and records
+completion in the cache. Later builds apply the ACL before publication.
 The worker checks for the helper when admitting a plain job. Use a release that
 supports plain jobs for both the worker and the helper. Keep the helper installed
 until outstanding plain jobs finish. Personal workers keep Seatbelt.

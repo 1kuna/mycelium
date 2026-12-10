@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"mycelium/v7/contract"
+	"mycelium/v7/env"
 )
 
 func TestLegacyQualificationSupervisorDirectory(t *testing.T) {
@@ -67,7 +69,17 @@ func TestPublicImageReadOnlyInPlainJobs(t *testing.T) {
 			if mode.jobUID && !darwinPlainJobs() {
 				t.Skip("requires the administrator-provisioned macOS job helper")
 			}
-			runner := New(Config{Installed: mode.jobUID, StateRoot: state, Hide: []string{state}, PublicImages: images})
+			cacheRoot := filepath.Join(state, "cache", "environments")
+			runner := New(Config{Installed: mode.jobUID, StateRoot: state, Hide: []string{state}, PublicImages: images, EnvironmentCache: cacheRoot})
+			if mode.jobUID {
+				r := runner.(*Runner)
+				if err := r.MigrateEnvironmentCache(t.Context(), func() ([]string, error) { return nil, nil }); err != nil {
+					t.Fatal(err)
+				}
+				if err := r.ProtectEnvironment(t.Context(), image); err != nil {
+					t.Fatal(err)
+				}
+			}
 			var logs logBuf
 			s := spec(t, `
 set -eu
@@ -104,6 +116,83 @@ fi
 		if err := os.WriteFile(file, []byte("original"), 0600); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestDarwinCacheEvictionDuringPlainLaunch(t *testing.T) {
+	if !darwinPlainJobs() {
+		t.Skip("requires the administrator-provisioned macOS job helper")
+	}
+	for _, kind := range []string{"public-image", "retained-environment"} {
+		t.Run(kind, func(t *testing.T) {
+			cacheRoot := t.TempDir()
+			images := env.PublicImageRoot(cacheRoot)
+			root, evictionRoot := filepath.Join(cacheRoot, "envs-v2"), cacheRoot
+			if kind == "public-image" {
+				root, evictionRoot = images, filepath.Dir(images)
+			}
+			kept := filepath.Join(root, "kept")
+			if err := os.MkdirAll(kept, 0777); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(kept, 0777); err != nil {
+				t.Fatal(err)
+			}
+			payload := filepath.Join(kept, "payload")
+			if err := os.WriteFile(payload, []byte("kept"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(payload, 0666); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(kept, ".myce-env.json"), []byte(`{"key":"kept"}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			runner := New(Config{Installed: true, EnvironmentCache: cacheRoot, PublicImages: images})
+			cache := env.New(cacheRoot, nil, runner)
+			if err := cache.RecoverBuilds(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := runner.(*Runner).MigrateEnvironmentCache(t.Context(), func() ([]string, error) {
+				t.Error("completed migration enumerated the cache again")
+				return nil, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			// An unrelated tree is unreadable while its eviction is pending.
+			// A recursive ACL walk of its parent will fail before Record.
+			idle := filepath.Join(root, "idle")
+			if err := os.Mkdir(idle, 0300); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(idle, 0700) })
+			evict := env.New(evictionRoot, nil, runner)
+			s := spec(t, `
+set -eu
+test "$(/bin/cat "$PAYLOAD")" = kept
+if (printf changed > "$PAYLOAD") 2>/dev/null; then exit 51; fi
+if /bin/rm "$PAYLOAD" 2>/dev/null; then exit 52; fi
+if (printf new > "${PAYLOAD%/*}/new") 2>/dev/null; then exit 53; fi
+`)
+			s.PlainPayload = true
+			s.ReadRoots, s.Env["PAYLOAD"] = []string{kept}, payload
+			if kind == "retained-environment" {
+				s.ReadOnly = []string{cacheRoot, kept}
+			}
+			s.Record = func(contract.Custody) error {
+				if err := os.Chmod(idle, 0700); err != nil {
+					return err
+				}
+				return evict.Remove(t.Context(), "idle")
+			}
+			if exit := waitExitOf(t, start(t, runner, s), 5*time.Second); exit.Code != 0 {
+				t.Fatalf("plain launch during eviction failed: %+v", exit)
+			}
+			if _, err := os.Stat(idle); !os.IsNotExist(err) {
+				t.Fatalf("the idle entry survived eviction: %v", err)
+			}
+		})
 	}
 }
 
@@ -286,7 +375,7 @@ func TestDarwinJobGrantsRejectProtectedPaths(t *testing.T) {
 		}
 		// There is no job account or writable directory. A first ACL
 		// mutation would fail with a different error.
-		if err := darwinPrepJobDirectories(p); err == nil || !strings.Contains(err.Error(), "grant overlaps protected worker storage") {
+		if err := darwinPrepJobDirectories(p, ""); err == nil || !strings.Contains(err.Error(), "grant overlaps protected worker storage") {
 			t.Fatalf("expected preflight refusal for %q: %v", read, err)
 		}
 	}

@@ -50,13 +50,16 @@ func mountEnvironment([]string) error {
 // darwinHost groups attempts by session and confines them with Seatbelt.
 // macOS has no kernel memory containment: the RAM pool is uncontained and
 // the opt-in cap is enforced from readings.
-type darwinHost struct{ installed bool }
+type darwinHost struct {
+	installed bool
+	cacheRoot string
+}
 
 func newHost(cfg Config) (host, error) {
 	if _, err := os.Stat(sandboxExec); err != nil {
 		return nil, fmt.Errorf("runtime: Seatbelt unavailable: %w", err)
 	}
-	return darwinHost{installed: cfg.Installed}, nil
+	return darwinHost{installed: cfg.Installed, cacheRoot: canonical(cfg.EnvironmentCache)}, nil
 }
 
 // WorkerSlice: macOS has no cgroups.
@@ -71,6 +74,16 @@ func detectSandboxes() []string {
 
 func (h darwinHost) admit(p *plan) error {
 	if h.installed && !p.Policy.Sandbox && p.Policy.PlainPayload && darwinPlainJobs() {
+		if h.cacheRoot != "" {
+			if _, err := os.Stat(filepath.Join(h.cacheRoot, darwinCacheACLStamp)); err != nil {
+				return fmt.Errorf("plain macOS job cache protection is not ready: %w", err)
+			}
+		}
+		for _, path := range p.Policy.ReadOnly {
+			if h.cacheRoot == "" || !within(h.cacheRoot, path) {
+				return errors.New("plain macOS job read-only root is outside the protected environment cache")
+			}
+		}
 		p.Policy.Enforcer = "darwin-uid"
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -107,9 +120,9 @@ func (darwinHost) devices(*plan, []int, computeMemory) (map[string]uint64, error
 	return nil, nil // unified: phys_footprint already counts Metal memory
 }
 
-func (darwinHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
+func (h darwinHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
 	if p.Policy.Enforcer == "darwin-uid" {
-		err := darwinPrepJobDirectories(p)
+		err := darwinPrepJobDirectories(p, h.cacheRoot)
 		g := newDarwinUIDGroup(0, p)
 		if err != nil {
 			if p.Policy.JobUID != 0 {
