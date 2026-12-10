@@ -348,3 +348,34 @@ func TestPublicRequirementPinsUseUV(t *testing.T) {
 		})
 	}
 }
+
+func TestPublicBuildChecksRequirementsWithACleanInterpreter(t *testing.T) {
+	req := uvRecipe(t)
+	req.Recipe.PublicWheelViews = true
+	checkedPins := false
+	runner := &stepRunner{install: func(s contract.ProcessSpec) error {
+		switch {
+		case slices.Contains(s.Command, "venv"):
+			prefix := s.Command[len(s.Command)-1]
+			mustWrite(t, filepath.Join(prefix, "bin", "python"), nil, 0700)
+			mustWrite(t, filepath.Join(prefix, "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
+			return os.MkdirAll(filepath.Join(prefix, "lib", "python3.12", "site-packages"), 0700)
+		case slices.Contains(s.Command, "compile"):
+			return os.WriteFile(filepath.Join(s.Workdir, wheelPlanFile),
+				[]byte("lock-version = '1.0'\ncreated-by = 'uv'\npackages = []\n"), 0600)
+		case slices.Contains(s.Command, "pins.txt"):
+			checkedPins = true
+			i := slices.Index(s.Command, "--python")
+			if i < 0 || s.Command[i+1] != filepath.Join(s.Workdir, "pin-venv", "bin", "python") {
+				return errors.New("pin validation probed the built image")
+			}
+		}
+		return nil
+	}}
+	cache := New(t.TempDir(), nil, runner)
+	act, err := cache.Prepare(t.Context(), req)
+	if err != nil || !checkedPins {
+		t.Fatalf("requirements build: checked pins=%v, err=%v", checkedPins, err)
+	}
+	cache.Release(act.Key)
+}

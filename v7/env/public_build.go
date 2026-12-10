@@ -222,6 +222,16 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 		return marker{}, fmt.Errorf("create public Python virtual environment: %w", err)
 	}
 	requirements := len(r.Files["requirements.txt"]) != 0
+	var pinPython string
+	if requirements {
+		// uv inspects its target interpreter before syncing. Keep that
+		// probe away from any installed wheel's Python startup hooks.
+		pinVenv := filepath.Join(stage, "pin-venv")
+		if err := run(true, "venv", "--no-project", "--python", r.Python, pinVenv); err != nil {
+			return marker{}, fmt.Errorf("create clean Python for requirement pin check: %w", err)
+		}
+		pinPython = filepath.Join(pinVenv, "bin", "python")
+	}
 	fmt.Fprintf(logs, "environment %s: resolving public wheels with uv\n", short(r.Key))
 	if requirements {
 		err = run(true, "pip", "compile", "--no-build", "--no-deps", "--python", python, "--format", "pylock.toml", "-o", wheelPlanFile, "requirements.txt")
@@ -268,7 +278,7 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 			env[key] = server.origin()
 		}
 		env["NO_PROXY"], env["no_proxy"] = "127.0.0.1", "127.0.0.1"
-		if err := verifyRequirementPins(stage, r.Files["requirements.txt"], server, run, python); err != nil {
+		if err := verifyRequirementPins(stage, r.Files["requirements.txt"], server, run, pinPython); err != nil {
 			return marker{}, publicStep("uv rejected the submitted requirement pins", err, ctx)
 		}
 	}
