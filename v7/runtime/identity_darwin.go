@@ -150,14 +150,18 @@ func darwinJobAccount(uid uint32) (*user.User, error) {
 }
 
 func darwinACL(path, entry string, recursive bool) error {
-	args := []string{"+a", entry, path}
+	return darwinChmodACL(path, recursive, "+a", entry)
+}
+
+func darwinChmodACL(path string, recursive bool, change ...string) error {
+	args := append(change, path)
 	if recursive {
 		args = append([]string{"-R", "-P"}, args...)
 	}
 	cmd := exec.Command("/bin/chmod", args...)
 	cmd.Env = []string{}
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("grant plain macOS job access to %s: %w: %s", path, err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("configure plain macOS job ACL for %s: %w: %s", path, err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -242,7 +246,7 @@ func darwinCheckSearchGrants(grants []darwinSearchGrant, hidden []string) error 
 }
 
 func darwinCheckJobGrants(p *plan, read []string) error {
-	for _, path := range append(slices.Concat(p.Policy.Write, read), canonical(planPath(p.Dirs.Root))) {
+	for _, path := range append(slices.Concat(p.Policy.Write, read, p.Policy.ReadOnly), canonical(planPath(p.Dirs.Root))) {
 		for _, hidden := range p.Policy.Hide {
 			if darwinContains(path, hidden) || darwinContains(hidden, path) {
 				return errors.New("plain macOS job grant overlaps protected worker storage")
@@ -260,7 +264,14 @@ func darwinCheckJobGrants(p *plan, read []string) error {
 func darwinPrepJobDirectories(p *plan) error {
 	shared := "group:" + darwinJobGroup
 	read := " allow read,execute,readattr,readextattr,readsecurity"
-	readPaths := compact(slices.Concat(p.Policy.Read, p.Policy.InputPaths, []string{canonical(p.Exe)}))
+	paths := append(slices.Clone(p.Policy.InputPaths), canonical(p.Exe))
+	for _, path := range p.Policy.Read {
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			continue // optional toolchains and operator read roots
+		}
+		paths = append(paths, path)
+	}
+	readPaths := compact(paths)
 	if err := darwinCheckJobGrants(p, readPaths); err != nil {
 		return err
 	}
@@ -279,6 +290,14 @@ func darwinPrepJobDirectories(p *plan) error {
 	inherit := ",file_inherit,directory_inherit"
 	edit := "read,write,append,execute,readattr,writeattr,readextattr,writeextattr,readsecurity"
 	write := edit + ",delete,delete_child"
+	for _, path := range p.Policy.ReadOnly {
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err := darwinACL(path, shared+" deny write,append,delete,delete_child,writeattr,writeextattr,writesecurity,chown"+inherit, true); err != nil {
+			return err
+		}
+	}
 	service, err := user.LookupId(strconv.Itoa(os.Getuid()))
 	if err != nil {
 		return err
@@ -290,7 +309,9 @@ func darwinPrepJobDirectories(p *plan) error {
 		if err := darwinACL(path, worker, true); err != nil {
 			return err
 		}
-		return darwinACL(path, job+" allow "+write+inherit, true)
+		// APFS views can copy an image's ACL. Only the attempt's own
+		// writable directories put the job's allow before that denial.
+		return darwinChmodACL(path, true, "+a#", "0", job+" allow "+write+inherit)
 	}
 	root := canonical(p.Dirs.Root)
 	scratch := canonical(p.Dirs.Scratch)

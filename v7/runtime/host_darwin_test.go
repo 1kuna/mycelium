@@ -48,22 +48,46 @@ func TestPublicImageReadOnlyInPlainJobs(t *testing.T) {
 	if err := os.WriteFile(file, []byte("original"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	runner := New(Config{StateRoot: state, Hide: []string{state}, PublicImages: images})
-	for _, mode := range []string{"plain", "apfs-clone"} {
-		t.Run(mode, func(t *testing.T) {
+	if err := os.Chmod(file, 0666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(image, 0777); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []struct {
+		name          string
+		jobUID, clone bool
+	}{
+		{name: "seatbelt"},
+		{name: "seatbelt-clone", clone: true},
+		{name: "job-uid", jobUID: true},
+		{name: "job-uid-clone", jobUID: true, clone: true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			if mode.jobUID && !darwinPlainJobs() {
+				t.Skip("requires the administrator-provisioned macOS job helper")
+			}
+			runner := New(Config{Installed: mode.jobUID, StateRoot: state, Hide: []string{state}, PublicImages: images})
 			var logs logBuf
 			s := spec(t, `
 set -eu
 test "$(cat "$IMAGE_FILE")" = original
 if (printf shared > "$IMAGE_FILE"); then exit 51; fi
+if /bin/rm "$IMAGE_FILE" 2>/dev/null; then exit 52; fi
+if (printf shared > "${IMAGE_FILE%/*}/new") 2>/dev/null; then exit 53; fi
 if [ -n "${VIRTUAL_ENV:-}" ]; then
     test "$(cat "$VIRTUAL_ENV/package")" = original
     printf private > "$VIRTUAL_ENV/package"
     test "$(cat "$VIRTUAL_ENV/package")" = private
+    /bin/mkdir "$VIRTUAL_ENV/new"
+    printf new > "$VIRTUAL_ENV/new/file"
+    /bin/rm -r "$VIRTUAL_ENV/new"
 fi
 `)
 			s.Env["IMAGE_FILE"], s.Logs = file, &logs
-			if mode == "apfs-clone" {
+			s.PlainPayload = true
+			s.ReadRoots = []string{image, filepath.Join(state, "missing-interpreter")}
+			if mode.clone {
 				if err := os.MkdirAll(s.Dirs.Scratch, 0700); err != nil {
 					t.Fatal(err)
 				}
