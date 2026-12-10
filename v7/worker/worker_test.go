@@ -1872,6 +1872,88 @@ func TestDeletionReceiptIncludesVerifiedWheelsAfterPublicFallback(t *testing.T) 
 	}
 }
 
+type cleanupRunner struct {
+	*fakeRunner
+	remove func(string) error
+}
+
+func (r cleanupRunner) RemoveReleasedAttempt(_ context.Context, root string) error {
+	return r.remove(root)
+}
+
+func TestRestartChecksInWhileReleasedTreeCannotBeRemoved(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can remove the permission fixture")
+	}
+	h := newHarness(t)
+	h.stop()
+	h.w.wg.Wait()
+	cfg := h.config()
+	dirs := attemptDirs(cfg.Node.StateRoot, "job-1-1")
+	if err := makeDirs(dirs); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRecord(cfg.Node.StateRoot, record{Ref: ref1, Dirs: dirs, Session: h.w.session, Released: true}); err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Dir(dirs.Root)
+	if err := os.Chmod(parent, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parent, 0700) })
+	var helperReady atomic.Bool
+	helperCalled := make(chan struct{}, 1)
+	cfg.Runner = cleanupRunner{h.runner, func(root string) error {
+		if !helperReady.Load() {
+			select {
+			case helperCalled <- struct{}{}:
+			default:
+			}
+			return nil // a helper exit alone is insufficient proof of deletion
+		}
+		if err := os.Chmod(parent, 0700); err != nil {
+			return err
+		}
+		return os.RemoveAll(root)
+	}}
+
+	restarted, err := newWorker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	defer func() { stop(); restarted.wg.Wait() }()
+	if err := restarted.start(ctx); err != nil {
+		t.Fatalf("released tree blocked startup: %v", err)
+	}
+	select {
+	case <-helperCalled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not ask the helper to remove the tree")
+	}
+	h.api.custodyProofs = true
+	restarted.cycle(ctx)
+	checkin := h.api.last()
+	if !checkin.LedgerComplete || len(checkin.Attempts) != 1 ||
+		checkin.Attempts[0].Ref != ref1 || checkin.Attempts[0].Phase != contract.PhaseExited ||
+		checkin.Attempts[0].Deletion != nil {
+		t.Fatalf("check-in while removal is blocked: %+v", checkin)
+	}
+	if _, err := os.Stat(recordPath(cfg.Node.StateRoot, ref1)); err != nil {
+		t.Fatalf("cleanup journal did not survive check-in: %v", err)
+	}
+	helperReady.Store(true)
+	h.w, h.ctx = restarted, ctx
+	h.until(h.phase(ref1, contract.PhaseReleased), true)
+	if _, err := os.Lstat(dirs.Root); !os.IsNotExist(err) {
+		t.Fatalf("attempt tree after release: %v", err)
+	}
+	h.cycle()
+	if _, err := os.Stat(recordPath(cfg.Node.StateRoot, ref1)); !os.IsNotExist(err) {
+		t.Fatalf("cleanup journal after release acknowledgement: %v", err)
+	}
+}
+
 func TestRestartPreservesLegacyDeletionScopes(t *testing.T) {
 	h := newHarness(t)
 	cfg := h.config()

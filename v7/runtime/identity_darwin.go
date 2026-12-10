@@ -36,12 +36,16 @@ func darwinPlainJobs() bool {
 }
 
 func darwinSudo(user string, argv ...string) *exec.Cmd {
+	return darwinSudoContext(context.Background(), user, argv...)
+}
+
+func darwinSudoContext(ctx context.Context, user string, argv ...string) *exec.Cmd {
 	args := []string{"-n", "-k"}
 	if user != "" {
 		args = append(args, "-u", user)
 	}
 	args = append(args, "--")
-	cmd := exec.Command(sudoPath, append(args, argv...)...)
+	cmd := exec.CommandContext(ctx, sudoPath, append(args, argv...)...)
 	cmd.Env = []string{}
 	cmd.Dir = "/"
 	return cmd

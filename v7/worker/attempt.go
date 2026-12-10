@@ -1016,7 +1016,7 @@ func (w *worker) end(a *attempt) {
 			return
 		}
 	default:
-		if !w.retryDeletion(a, func() error { return removeAttemptTree(a.dirs.Root) }) {
+		if !w.retryDeletion(a, func() error { return w.removeReleasedTree(a.dirs.Root) }) {
 			return
 		}
 	}

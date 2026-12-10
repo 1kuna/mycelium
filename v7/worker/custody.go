@@ -410,17 +410,27 @@ func (w *worker) recover(ctx context.Context) error {
 	defer w.mu.Unlock()
 	for _, rec := range recs {
 		if rec.Released {
+			w.prevSession = rec.Session
+			a := w.newAttempt(contract.Launch{Ref: rec.Ref}, rec)
+			a.phase = contract.PhaseExited
+			a.cleaning, a.settled = true, true
+			w.attempts[rec.Ref] = a
 			if rec.Preserved {
 				if err := w.preserveAttempt(rec.Dirs.Root, "exit or result custody unconfirmed"); err != nil {
 					log.Printf("worker: preserved %s; receipt: %v", rec.Dirs.Root, err)
 				}
-			} else if err := removeAttemptTree(rec.Dirs.Root); err != nil {
-				return err
+				a.phase = contract.PhaseReleased
+				continue
 			}
-			w.prevSession = rec.Session
-			a := w.newAttempt(contract.Launch{Ref: rec.Ref}, rec)
-			a.phase = contract.PhaseReleased
-			w.attempts[rec.Ref] = a
+			// Keep exact release in the ledger until the tree is gone, but
+			// let the worker check in and adopt other attempts in the meantime.
+			w.wg.Add(1)
+			go func() {
+				defer w.wg.Done()
+				if w.retryDeletion(a, func() error { return w.removeReleasedTree(a.dirs.Root) }) {
+					w.setPhase(a, contract.PhaseReleased)
+				}
+			}()
 			continue
 		}
 		if rec.Deletion != nil {

@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -56,7 +57,7 @@ func (w *worker) finishDeletion(a *attempt) {
 		}
 	}
 	if !rec.Deletion.Verified {
-		if !w.retryDeletion(a, func() error { return removeAttemptTree(a.dirs.Root) }) {
+		if !w.retryDeletion(a, func() error { return w.removeReleasedTree(a.dirs.Root) }) {
 			return
 		}
 		var retained, artifacts []string
@@ -108,6 +109,28 @@ func (w *worker) retryDeletion(a *attempt, op func() error) bool {
 		case <-w.clock.After(w.currentPeriod()):
 		}
 	}
+}
+
+// Only after exit and result settlement may a worker ask the platform to
+// remove directories that the payload's account left inaccessible.
+func (w *worker) removeReleasedTree(root string) error {
+	err := removeAttemptTree(root)
+	if !errors.Is(err, fs.ErrPermission) {
+		return err
+	}
+	runner, ok := w.cfg.Runner.(interface {
+		RemoveReleasedAttempt(context.Context, string) error
+	})
+	if !ok {
+		return err
+	}
+	if helperErr := runner.RemoveReleasedAttempt(w.ctx, root); helperErr != nil {
+		return errors.Join(err, helperErr)
+	}
+	if _, err := os.Lstat(root); !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("attempt tree still present or unreadable after helper removal: %v", err)
+	}
+	return nil
 }
 
 // Try deleting with the installed permissions first. Darwin workers can

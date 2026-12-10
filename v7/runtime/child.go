@@ -48,6 +48,12 @@ func RunChild() {
 		} else {
 			err = darwinJobProcesses(os.Args[3], os.Args[4])
 		}
+	case "darwin-remove-attempt":
+		if len(os.Args) != 4 {
+			err = errors.New("one released attempt path required")
+		} else {
+			err = darwinRemoveAttempt(os.Args[3])
+		}
 	case "confine":
 		err = confine(os.Args[3], os.Args[4:])
 	case "overlay":
