@@ -284,6 +284,14 @@ func darwinPrepJobDirectories(p *plan) error {
 		return err
 	}
 	worker := "user:" + service.Username + " allow " + write + ",writesecurity" + inherit
+	grantWritableTree := func(path string) error {
+		// Files created inside a previously staged directory need to
+		// inherit worker access even when the job sets an owner-only mode.
+		if err := darwinACL(path, worker, true); err != nil {
+			return err
+		}
+		return darwinACL(path, job+" allow "+write+inherit, true)
+	}
 	root := canonical(p.Dirs.Root)
 	scratch := canonical(p.Dirs.Scratch)
 	privateInputs := filepath.Join(scratch, "inputs")
@@ -309,14 +317,14 @@ func darwinPrepJobDirectories(p *plan) error {
 				if entry.Name() == "inputs" || entry.Type()&os.ModeSymlink != 0 {
 					continue
 				}
-				if err := darwinACL(filepath.Join(dir, entry.Name()), job+" allow "+write+inherit, true); err != nil {
+				if err := grantWritableTree(filepath.Join(dir, entry.Name())); err != nil {
 					return err
 				}
 			}
-		} else if err := darwinACL(dir, job+" allow "+write+inherit, true); err != nil {
-			return err
-		}
-		if err := darwinACL(dir, worker, false); err != nil {
+			if err := darwinACL(dir, worker, false); err != nil {
+				return err
+			}
+		} else if err := grantWritableTree(dir); err != nil {
 			return err
 		}
 	}

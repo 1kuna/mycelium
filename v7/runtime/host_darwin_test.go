@@ -130,6 +130,11 @@ done
 if /bin/mv "$SCRATCH/inputs" "$SCRATCH/replaced" 2>/dev/null; then exit 13; fi
 printf writable > "$SCRATCH/job-file"
 /bin/rm "$SCRATCH/job-file"
+(
+    umask 077
+    /bin/mkdir staged/private
+    printf 'result\n' > staged/private/output
+)
 /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true
 /bin/ps -o pid= -p "$$" | /usr/bin/awk -v p="$$" '$1 == p { found=1 } END { exit !found }'
 /usr/bin/top -l 1 -pid "$$" -stats pid,command | /usr/bin/awk -v p="$$" '$1 == p { found=1 } END { exit !found }'
@@ -168,6 +173,10 @@ while [ ! -s pids ]; do /bin/sleep 0.02; done
 while [ ! -f finish ]; do /bin/sleep 0.02; done
 `)
 	s.PlainPayload = true
+	stagedWork := filepath.Join(s.Dirs.Work, "staged")
+	if err := os.MkdirAll(stagedWork, 0700); err != nil {
+		t.Fatal(err)
+	}
 	state := t.TempDir()
 	credential := filepath.Join(state, "fixture-credential")
 	shared := filepath.Join(state, "cache")
@@ -223,6 +232,13 @@ while [ ! -f finish ]; do /bin/sleep 0.02; done
 	}
 	if alive(pid) {
 		t.Fatalf("detached child %d was not cleaned up", pid)
+	}
+	privateOutput := filepath.Join(stagedWork, "private")
+	if result, err := os.ReadFile(filepath.Join(privateOutput, "output")); err != nil || string(result) != "result\n" {
+		t.Fatalf("worker could not collect the private output: %v", err)
+	}
+	if err := os.RemoveAll(privateOutput); err != nil {
+		t.Fatalf("worker could not clean up the private output: %v", err)
 	}
 }
 
