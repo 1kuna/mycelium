@@ -92,3 +92,5 @@ A waiting job is alive and needs no resubmit; anything you must fix ends the job
 `myce pause JOB_ID --reason TEXT`, `myce resume JOB_ID` and `myce cancel --wait JOB_ID` all keep the job ID ([job control](references/control.md)). [Execution features](references/execution.md) covers ephemeral worker data and deletion receipts, progress files and extension checks. Keep the fleet credential private. Report bugs with expected and observed behaviour, release, job ID and attempt.
 
 To enroll a personal Mac, use `myce invite --app` with the signed [menu-bar app](https://github.com/1kuna/mycelium/tree/main/apps/macos-menubar); Windows uses the [tray app](https://github.com/1kuna/mycelium/tree/main/apps/windows-tray). Both join Off.
+
+Before reinstalling a Linux or Mac worker, run `myce leave` and wait for the worker and its job trees to exit. Use release approval for binary upgrades while jobs run. [Operations runbook](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#install-and-upgrade).

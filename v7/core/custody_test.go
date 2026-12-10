@@ -513,16 +513,23 @@ func TestCustodyWithdrawsUnofferedMaintenanceGrant(t *testing.T) {
 }
 
 func TestCustodyPublicationPendingEnds(t *testing.T) {
-	for _, trigger := range []string{"publication", "tick", "check-in", "cancel"} {
+	for _, trigger := range []string{"publication", "tick", "check-in", "cancel", "maintenance"} {
 		t.Run(trigger, func(t *testing.T) {
 			e := newEnv(t)
-			j := e.submit(spec("pending publication"))
+			s := spec("pending publication")
+			s.Class = "production"
+			j := e.submit(s)
 			original := e.start("m1", "s1")
 			e.clock.Advance(machineLossGrace)
 			e.tick()
 			save := contract.CheckpointPublication{Ref: original, Machine: "m1", Session: "s1"}
 			if _, err := e.q.PublishCheckpoint(e.ctx, save); code(err) != contract.CodeCustodyPending {
 				t.Fatalf("initial publication should wait for proof: %v", err)
+			}
+			if trigger == "maintenance" {
+				if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true, Stop: true}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if trigger != "cancel" {
 				e.clock.Advance(machineLossGrace - time.Second)
@@ -532,7 +539,7 @@ func TestCustodyPublicationPendingEnds(t *testing.T) {
 				e.clock.Advance(time.Second)
 			}
 			switch trigger {
-			case "tick":
+			case "tick", "maintenance":
 				e.tick()
 			case "check-in":
 				custodyCheckin(e, "m1", "s1", "", contract.AttemptReport{Ref: original, Phase: contract.PhaseExited, StartedAt: &t0})
@@ -550,13 +557,42 @@ func TestCustodyPublicationPendingEnds(t *testing.T) {
 			}
 			e.reopen()
 			wantLosses := 1
-			if trigger == "cancel" {
+			if trigger == "cancel" || trigger == "maintenance" {
 				wantLosses = 0
 			}
-			if got := e.job(j.ID); got.Losses != wantLosses || !custodyHeld(e, original) {
-				t.Fatalf("losses %d, reservation held: %t", got.Losses, custodyHeld(e, original))
+			if got := e.job(j.ID); got.Losses != wantLosses || got.InfrastructureRetries != wantLosses || !custodyHeld(e, original) {
+				t.Fatalf("losses %d, infrastructure retries %d, reservation held: %t", got.Losses, got.InfrastructureRetries, custodyHeld(e, original))
 			}
 		})
+	}
+}
+
+func TestCustodyLeaveForgetsStoppedMachineAfterReplacement(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("leaving"))
+	original := e.start("m1", "s1")
+	if _, err := e.q.Leave(e.ctx, "m1", true); err != nil {
+		t.Fatal(err)
+	}
+	e.clock.Advance(machineLossGrace)
+	e.checkin("m2", "t1")
+	e.tick()
+	next := find(e.checkin("m2", "t1"), contract.ActStart)
+	if next == nil || next.Ref.Attempt != original.Attempt+1 {
+		t.Fatalf("no replacement for the stopped attempt: %+v", next)
+	}
+	if err := e.complete("m2", "t1", next.Ref, true, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.q.Leave(e.ctx, "m1", true); err != nil {
+		t.Fatal(err)
+	}
+	e.reopen()
+	if _, err := e.q.HostState(e.ctx, "m1"); code(err) != contract.CodeMachineUnknown {
+		t.Fatalf("retired machine is still registered: %v", err)
+	}
+	if got := e.job(j.ID); got.State != contract.StateSucceeded || got.Losses != 0 || !custodyHeld(e, original) {
+		t.Fatalf("leave changed the result or dropped the reservation: state %s, losses %d, held %t", got.State, got.Losses, custodyHeld(e, original))
 	}
 }
 

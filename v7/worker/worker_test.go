@@ -230,7 +230,7 @@ func TestPlannerSharedGrantLaunches(t *testing.T) {
 	held := contract.RunningAttempt{Ref: contract.AttemptRef{Job: "low", Attempt: 1}, Machine: "m", Devices: []string{"fake:0"}, Cores: 2,
 		Expected: map[string]uint64{"ram": 4 * gib, "fake:0": 8 * gib}, StartedAt: now.Add(-10 * time.Minute), Class: "experiment"}
 	low.State, low.Running = contract.StateRunning, &held
-	m := contract.MachineView{ID: "m", Session: "s", Role: "node", Fresh: true, Lending: true, Running: []contract.RunningAttempt{held},
+	m := contract.MachineView{ID: "m", Role: "node", Fresh: true, Lending: true, Running: []contract.RunningAttempt{held},
 		Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "fake"}, MemoryLayout: "discrete"},
 			LogicalCPUs: 8, RAMBytes: 64 * gib, Chassis: "server", Devices: []contract.Device{{ID: "fake:0", Platform: "fake", MemoryBytes: 24 * gib}}},
 		Sample: contract.Sample{At: now, FreeCPUs: 6,

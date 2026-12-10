@@ -8,6 +8,22 @@ A re-executed worker waits for its first reconciliation before relaunching a
 pre-start record. A **tree** is the process group identified by the runtime's
 durable custody.
 
+## Scope and threat model
+
+Holders of the fleet credential are trusted fleet components. The credential
+already allows submission, cancellation and fleet control, so impersonation
+by a credential holder is out of scope. Worker session IDs stay out of status.
+
+Each machine has one worker. The installer checks the existing service and
+its attempt trees and refuses installation while either is running. Drain or
+leave the worker first, or wait for its jobs to finish and stop the service.
+Reinstalling after quiescence keeps the machine ID when the custody ledger
+survives and assigns a fresh ID when it is gone. A known ID without its
+ledger still receives `machine_custody_missing`. An unrelated session still
+receives `machine_session_conflict` with a retry time while the bound session
+has custody.
+In-service binary upgrades use the existing custody handoff.
+
 | State | Transition |
 | --- | --- |
 | Granted | The planner reserves room. A check-in can offer the grant or the queue can withdraw it while it is unsent. |
@@ -50,21 +66,16 @@ cooperative SIGTERM for XPU.
 An exact release comes from the owning session or its custody successor.
 They report exact exit and cleanup, a refused launch, or a full custody
 inventory that accounts for a dropped record. A successor with the bound
-session's ledger can rebind immediately across a restart. An unrelated
-session gets `machine_session_conflict` with a retry time while the bound
-session has custody. After expiry it can bind, and recovering an older
-attempt still requires proof before the first replacement offer and the
-recovery deadline. A single binding lets a restarted worker use the same
-durable rebind for its inventory, saves and results. An unrelated session's
-omission leaves older reservations held.
+session's ledger can rebind immediately across a restart. An unrelated session
+can bind after expiry. Recovering an older attempt still requires proof before
+the first replacement offer and the recovery deadline. A single binding lets
+a restarted worker use the same durable rebind for its inventory, saves and
+results. An unrelated session's omission leaves older reservations held.
 
-A fresh install or a reinstall after losing the ledger joins with a new
-machine ID. Reusing a known ID without its ledger returns
-`machine_custody_missing`. The queue cannot verify that an operator's
-reimage removed a still-live tree. After the old ID falls silent and a
-peer has been offered a replacement for every expired hold, `myce leave`
-can forget the old inventory. Each reservation stays associated with its
-old ID and still requires exact release if that identity returns.
+After the old ID falls silent and a peer has been offered a replacement
+for every expired hold, `myce leave` can forget the old inventory. Each
+reservation stays associated with its old ID and still requires exact
+release if that identity returns.
 
 Legacy `worker/restart` endings inferred release from a session change.
 Their sent grants keep a reservation and their outcome stays fenced. Legacy

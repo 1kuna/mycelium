@@ -460,7 +460,6 @@ type Snapshot struct {
 
 type MachineView struct {
 	ID          string
-	Session     string
 	Version     string // the release the machine's worker last checked in with
 	Inventory   Inventory
 	Sample      Sample

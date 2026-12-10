@@ -157,6 +157,7 @@ type Setup struct {
 	Token, Pin string
 	Identity   string // queue: the previous install's joining identity, carried over so existing pins keep matching
 	Manual     bool   // app-managed worker: load its service without starting it
+	priorSlice string // the installed worker's cgroup, even if this install changes it
 }
 
 func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -252,6 +253,9 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		s.Identity = prev.identity()
 	}
 	if *dry {
+		if err := s.checkWorkerIdle(ctx); err != nil {
+			return err
+		}
 		_, err := fmt.Fprint(stdout, s.Describe())
 		return err
 	}
@@ -587,7 +591,11 @@ func Plan(l Layout, n contract.NodeConfig) (Setup, error) {
 		// worker's own subgroup; KillMode=process keeps them across restarts.
 		n.Slice = filepath.Base(l.Unit())
 	}
-	return Setup{Layout: l, Node: n}, nil
+	s := Setup{Layout: l, Node: n}
+	if l.Role == "worker" && !prev.legacy {
+		s.priorSlice = prev.Slice
+	}
+	return s, nil
 }
 
 // Authorize sets where the machine reaches the queue and its credential: a
@@ -610,6 +618,16 @@ func (s Setup) Describe() string {
 // (without a root override) loads the unit so the role starts now. The
 // queue claims its own state root when it opens it (MY-03).
 func (s Setup) Apply(ctx context.Context) error {
+	if s.Role == "worker" && s.Root == "" {
+		unlock, err := s.lockWorkerInstall()
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		if err := s.checkWorkerIdle(ctx); err != nil {
+			return err
+		}
+	}
 	if err := os.MkdirAll(s.State(), 0o700); err != nil {
 		return err
 	}
@@ -757,8 +775,11 @@ func (s Setup) start(ctx context.Context) error {
 		if s.Manual {
 			return Service(ctx, "systemctl", "--user", "daemon-reload")
 		}
-		for _, args := range [][]string{{"daemon-reload"}, {"enable", unit}, {"restart", "--no-block", unit}} {
-			// restart, not start: an in-place install replaces the running process.
+		activate := []string{"restart", "--no-block", unit}
+		if s.Role == "worker" {
+			activate = []string{"start", unit}
+		}
+		for _, args := range [][]string{{"daemon-reload"}, {"enable", unit}, activate} {
 			if err := Service(ctx, "systemctl", append([]string{"--user"}, args...)...); err != nil {
 				return err
 			}

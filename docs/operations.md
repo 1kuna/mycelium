@@ -99,10 +99,12 @@ Install takes only what it can't measure:
 | `--native-read-root`, `--native-exec-root` (worker) | Folders native jobs may read or run: a permission. |
 | `--config PATH` | An existing installation outside the default place. |
 
-An existing installation keeps its saved settings; rerunning install upgrades it
-in place and restarts the service. If an install fails partway, fix the cause
-and rerun it; there is no automatic rollback. Settings an older installer saved as
-options, such as a cache size, stay as saved and keep reaching the service.
+An existing installation keeps its saved settings. To reinstall a worker, run
+`myce leave` and wait for the service and job trees to exit. If the installer
+reports `worker_install_busy`, let the active work finish before retrying.
+Use [rolling fleet upgrades](#rolling-fleet-upgrades) to update workers while
+jobs run. If an install fails partway, fix the cause and rerun it. Settings an
+older installer saved as options, such as a cache size, still reach the service.
 
 ### Retire shared-wait registrations
 
@@ -192,9 +194,10 @@ without a NAS can take regular jobs and use the queue's file store. The line has
 without one it refuses with `release_unavailable` rather than hand a ticket to
 an unverified binary. It prints the queue address this machine uses. If that is
 loopback (a local shared-queue member) or the new machine can't reach it, pass
-`--queue HTTPS_JOINING_ORIGIN`. Pasting a new line on a machine that already
-joined reinstalls it in place with its saved identity. Upgrades come from
-[approval](#rolling-fleet-upgrades), not new lines.
+`--queue HTTPS_JOINING_ORIGIN`. Pasting a new line on a previously joined
+machine reinstalls the worker once it and its jobs have exited. It keeps its
+saved identity when the custody ledger survives. For upgrades, use
+[release approval](#rolling-fleet-upgrades).
 
 **Personal Mac app.** Use `myce invite --app` to print a code for the signed
 [menu-bar installer](../apps/macos-menubar/README.md). Pass
@@ -207,8 +210,8 @@ machine and the fleet credential file (`~/.config/myce/fleet.env`, mode
 `0600`) to it by private means such as `scp`. Build the binary on that machine,
 or cross-build it on the hub (for example `GOOS=linux GOARCH=amd64 go build -o
 myce ./v7/cmd`; build a Mac binary on a Mac). Then run `./myce install worker
---dry-run` and `./myce install worker` there. To upgrade such a worker, run
-`install worker` again from the new binary.
+--dry-run` and `./myce install worker` there. To reinstall from a new binary,
+leave and wait for the worker and its jobs to exit first.
 
 ### 5. Verify
 

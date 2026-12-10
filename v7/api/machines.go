@@ -16,7 +16,6 @@ import (
 type machineRow struct {
 	ID               string            `json:"id"`
 	HostID           string            `json:"host_id,omitempty"`
-	Session          string            `json:"session"`
 	Release          *machineRelease   `json:"release,omitempty"`
 	Devices          []machineDevice   `json:"devices"`
 	ExtensionReports []extensionReport `json:"extension_reports,omitempty"`
@@ -97,7 +96,7 @@ func machineRows(v contract.View) []machineRow {
 }
 
 func machineRowOf(v contract.View, m contract.MachineView) machineRow {
-	r := machineRow{ID: m.ID, HostID: m.ID, Session: m.Session, Devices: []machineDevice{}, GPU: "cpu",
+	r := machineRow{ID: m.ID, HostID: m.ID, Devices: []machineDevice{}, GPU: "cpu",
 		TotalMemoryGB: float64(m.Inventory.RAMBytes) / gib, Suspect: m.Silent, Disabled: m.Off,
 		Role: m.Role, Fresh: m.Fresh, Silent: m.Silent, Lending: m.Lending, Inventory: m.Inventory, Sample: m.Sample,
 		Running: m.Running, DevicesOff: m.DevicesOff}

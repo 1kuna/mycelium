@@ -328,6 +328,9 @@ func joinCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	if err != nil {
 		return err
 	}
+	if err := s.checkWorkerIdle(ctx); err != nil {
+		return err
+	}
 	addr, token, err := redeem(ctx, *queue, *pin, *ticket, s.Node.Host)
 	if err != nil {
 		return err

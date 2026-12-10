@@ -101,6 +101,9 @@ func personalCmd(ctx context.Context, args []string, stdin io.Reader, stderr io.
 				return err
 			}
 			s.Manual = true
+			if err := s.checkWorkerIdle(ctx); err != nil {
+				return err
+			}
 			if *data != "" {
 				if err := linkPersonalData(l, *data); err != nil {
 					return err
@@ -115,8 +118,14 @@ func personalCmd(ctx context.Context, args []string, stdin io.Reader, stderr io.
 				return err
 			}
 			n = s.Node
-		} else if err := (Setup{Layout: l, Node: n, Manual: true}).start(ctx); err != nil {
-			return err
+		} else {
+			s := Setup{Layout: l, Node: n, Manual: true, priorSlice: n.Slice}
+			if err := s.checkWorkerIdle(ctx); err != nil {
+				return err
+			}
+			if err := s.start(ctx); err != nil {
+				return err
+			}
 		}
 		c, err := client.FromInstalled(l.Config())
 		if err != nil {

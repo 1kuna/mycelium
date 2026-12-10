@@ -55,6 +55,21 @@ func CheckStorageIdle(stateRoot string) error {
 	return nil
 }
 
+// AttemptTreesExited checks kernel-backed process custody on hosts without
+// cgroups. A stopped worker can leave trees whose supervisor already exited.
+func AttemptTreesExited(stateRoot string, runner interface{ Exited(contract.Custody) bool }) (bool, error) {
+	records, err := readRecords(stateRoot)
+	if err != nil {
+		return false, err
+	}
+	for _, rec := range records {
+		if rec.Custody != nil && !runner.Exited(*rec.Custody) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // HasCustodyLedger reports whether an install can keep its machine ID.
 func HasCustodyLedger(stateRoot string) (bool, error) {
 	if info, err := os.Stat(sessionPath(stateRoot)); err == nil {
