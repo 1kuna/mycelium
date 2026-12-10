@@ -36,7 +36,7 @@ twice is one job. Pass `--key NAME` for an intentional repeat. When the local
 receipt shows `submission_unconfirmed` or an `input_import_failure`, rerun the original command
 with the same key and intent, including any `--supersedes` value saved as
 `spec.supersedes` in the local receipt. Uploads resume where they stopped.
-After the queue accepts an entry, Mycelium removes the staged files and keeps the local receipt with the source digest.
+After the queue accepts an entry, Mycelium removes the staged files and keeps the local receipt with the source digest. Any later `myce` command in that checkout also removes staged files left by entries the queue already accepted.
 
 Submission checks the spec, extension, lock and companion, placement,
 checkpoint policy, stored and shared inputs and `after:` mappings, and
