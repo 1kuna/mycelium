@@ -734,6 +734,51 @@ func TestUpgradeKeepsCustodyLockUntilReexec(t *testing.T) {
 	}
 }
 
+func TestRecoveredLaunchWaitsForCompleteLedger(t *testing.T) {
+	h := newHarness(t)
+	h.cycle()
+	launch := *start(ref1).Launch
+	rec := record{Ref: ref1, Session: h.w.session, Launch: launch, Granted: h.clock.Now(), Dirs: attemptDirs(h.root, "job-1-1")}
+	if err := writeRecord(h.root, rec); err != nil {
+		t.Fatal(err)
+	}
+	h.restart()
+	marker := filepath.Join(custodyDir(h.root), ledgerName)
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	h.cycle()
+	if h.api.last().LedgerComplete || h.runner.count() != 0 {
+		t.Fatal("incomplete check-in admitted a recovered launch")
+	}
+	if err := writeAtomic(marker, []byte(h.w.ledger)); err != nil {
+		t.Fatal(err)
+	}
+	h.until(h.phase(ref1, contract.PhaseRunning), true)
+	if h.runner.count() != 1 {
+		t.Fatal("recovery did not start the attempt exactly once")
+	}
+}
+
+func TestLegacyQualificationIgnoresCleanedWork(t *testing.T) {
+	h := newHarness(t)
+	h.w.cfg.Node.CacheRoot = t.TempDir()
+	root := filepath.Join(h.w.cfg.Node.CacheRoot, "environments", ".check-interrupted")
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	a := h.w.newAttempt(contract.Launch{Ref: ref1}, record{Dirs: attemptDirs(h.root, "job-1-1")})
+	if err := h.w.checkLegacyQualification(a); err != nil {
+		t.Fatalf("an empty legacy work directory blocked recovery: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(root, ".tmp"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.w.checkLegacyQualification(a); err == nil {
+		t.Fatal("a possibly live legacy qualification was treated as cleaned")
+	}
+}
+
 // A resumable attempt that exits while its worker is down, or after the
 // restart but before the first check-in rebinds it, still publishes its
 // final save, then its result, once the queue holds it under the new session.

@@ -269,13 +269,25 @@ func (w *worker) checkLegacyQualification(a *attempt) error {
 			return err
 		}
 		for _, entry := range entries {
-			if entry.IsDir() && strings.HasPrefix(entry.Name(), ".check-") {
-				probe, ok := w.cfg.Runner.(interface{ LegacyPreparationExited(context.Context) bool })
-				if ok && probe.LegacyPreparationExited(w.ctx) {
-					return nil
-				}
-				return errors.New("an unjournaled qualification tree may still be running")
+			if !entry.IsDir() || !strings.HasPrefix(entry.Name(), ".check-") {
+				continue
 			}
+			work := filepath.Join(root, entry.Name())
+			files, err := os.ReadDir(work)
+			if errors.Is(err, fs.ErrNotExist) || err == nil && len(files) == 0 {
+				// Preparation creates a private temp directory before Start,
+				// and Unix runners also publish their supervisor plan first.
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if probe, ok := w.cfg.Runner.(interface {
+				LegacyQualificationExited(context.Context, string) bool
+			}); ok && probe.LegacyQualificationExited(w.ctx, work) {
+				continue
+			}
+			return errors.New("an unjournaled qualification tree may still be running")
 		}
 	}
 	return nil

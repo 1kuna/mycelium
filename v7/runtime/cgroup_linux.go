@@ -127,14 +127,20 @@ func (r *Runner) VerifyLegacyReleases(ctx context.Context, releases []contract.L
 	return legacyReleasesWithoutTrees(ctx, cgroupRoot, releases)
 }
 
-// LegacyPreparationExited accounts for an old, unjournaled check before
+// LegacyQualificationExited accounts for an old, unjournaled check before
 // its attempt can be replayed or released.
-func (r *Runner) LegacyPreparationExited(ctx context.Context) bool {
-	if r.checkManagedCgroup() != nil {
+func (r *Runner) LegacyQualificationExited(ctx context.Context, root string) bool {
+	ref, _, err := legacyQualificationPlan(root)
+	if errors.Is(err, fs.ErrNotExist) {
+		return true // Start writes the plan before creating the supervisor
+	}
+	if err != nil || r.checkManagedCgroup() != nil {
 		return false
 	}
-	unknown, err := scanLegacyCgroups(ctx, cgroupRoot, nil)
-	return err == nil && !unknown
+	group := attemptCgroup(ref)
+	groups := map[string]bool{group: true}
+	_, err = scanLegacyCgroups(ctx, cgroupRoot, groups)
+	return err == nil && groups[group]
 }
 
 func (r *Runner) checkManagedCgroup() error {

@@ -1,6 +1,8 @@
 package runtime
 
 /*
+#include <libproc.h>
+#include <string.h>
 #include <unistd.h>
 int sandbox_check(pid_t pid, const char *operation, int type, ...);
 
@@ -10,6 +12,15 @@ int sandbox_check(pid_t pid, const char *operation, int type, ...);
 static int myce_denies(pid_t pid, const char *name) {
 	return sandbox_check(pid, "mach-lookup", 2 | 0x40000000, name);
 }
+
+static int myce_cwd(pid_t pid, char *path, size_t len) {
+	struct proc_vnodepathinfo info;
+	if (proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, sizeof(info)) != sizeof(info)) {
+		return 0;
+	}
+	strlcpy(path, info.pvi_cdir.vip_path, len);
+	return 1;
+}
 */
 import "C"
 
@@ -17,8 +28,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -95,6 +109,59 @@ func (darwinHost) openGroup(c contract.Custody, p *plan) (group, error) {
 		return nil, fmt.Errorf("runtime: custody group %q is not this attempt's session", c.Group)
 	}
 	return newSessionGroup(n, markedBy(p.Policy.Mark)), nil
+}
+
+// The supervisor writes its final exit only after the launcher can no
+// longer start descendants. Check its working directory for the supervisor
+// itself and the inherited Seatbelt mark for escaped descendants.
+func (r *Runner) LegacyQualificationExited(ctx context.Context, root string) bool {
+	_, mark, err := legacyQualificationPlan(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return true // Start writes the plan before creating the supervisor
+	}
+	if err != nil || mark == "" {
+		return false
+	}
+	data, err := os.ReadFile(exitPath(root))
+	var exit exitRecord
+	if err != nil || json.Unmarshal(data, &exit) != nil || exit.Pending || exit.At.IsZero() {
+		return false
+	}
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		return false
+	}
+	checked := markedBy(mark)
+	pids, err := listPids(procUIDOnly, uint32(os.Getuid()))
+	if err != nil {
+		return false
+	}
+	for _, pid := range pids {
+		if ctx.Err() != nil {
+			return false
+		}
+		if err := checkLegacyProcess(pid, root, checked); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func checkLegacyProcess(pid int, root string, marked func(int) (bool, bool)) error {
+	var cwd [C.MAXPATHLEN]C.char
+	if C.myce_cwd(C.pid_t(pid), &cwd[0], C.size_t(len(cwd))) == 0 {
+		if alive, err := sameProcess(pid, ""); err != nil || alive {
+			return errors.New("legacy qualification process inspection is incomplete")
+		}
+		return nil
+	}
+	if C.GoString(&cwd[0]) == root {
+		return errors.New("legacy qualification directory is still in use")
+	}
+	if member, sure := marked(pid); member || !sure {
+		return errors.New("legacy qualification process may still be running")
+	}
+	return nil
 }
 
 // markedBy finds the attempt's processes by its Seatbelt mark. The profile

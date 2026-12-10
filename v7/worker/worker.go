@@ -111,6 +111,9 @@ type worker struct {
 	// what a previous worker process left. Nothing reports an attempt under
 	// this session before then; the queue would refuse it as stale.
 	bound chan struct{}
+	// launchReady is closed after an accepted complete check-in. A lost
+	// ledger replaces it with an open channel until contact verifies it.
+	launchReady chan struct{} // guarded by mu
 
 	mu            sync.Mutex
 	attempts      map[contract.AttemptRef]*attempt
@@ -154,17 +157,18 @@ func newWorker(cfg Config) (*worker, error) {
 		return nil, err
 	}
 	return &worker{
-		cfg:        cfg,
-		clock:      cfg.Clock,
-		session:    hex.EncodeToString(id[:]),
-		environ:    os.Environ(),
-		wake:       make(chan struct{}, 1),
-		sampleWake: make(chan struct{}, 1),
-		diskWake:   make(chan struct{}, 1),
-		logWake:    make(chan struct{}, 1),
-		bound:      make(chan struct{}),
-		attempts:   map[contract.AttemptRef]*attempt{},
-		period:     firstPeriod,
+		cfg:         cfg,
+		clock:       cfg.Clock,
+		session:     hex.EncodeToString(id[:]),
+		environ:     os.Environ(),
+		wake:        make(chan struct{}, 1),
+		sampleWake:  make(chan struct{}, 1),
+		diskWake:    make(chan struct{}, 1),
+		logWake:     make(chan struct{}, 1),
+		bound:       make(chan struct{}),
+		launchReady: make(chan struct{}),
+		attempts:    map[contract.AttemptRef]*attempt{},
+		period:      firstPeriod,
 	}, nil
 }
 
@@ -416,6 +420,45 @@ func (w *worker) awaitBound(ctx context.Context) bool {
 	}
 }
 
+func (w *worker) ledgerComplete() bool {
+	ledger, err := readLedger(custodyDir(w.cfg.Node.StateRoot))
+	return err == nil && ledger != "" && ledger == w.ledger
+}
+
+func (w *worker) awaitLaunch(ctx context.Context) bool {
+	for ctx.Err() == nil {
+		w.mu.Lock()
+		ready := w.launchReady
+		w.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ready:
+		}
+		if w.ledgerComplete() {
+			return true
+		}
+		w.setLaunchReady(false)
+		w.poke()
+	}
+	return false
+}
+
+func (w *worker) setLaunchReady(complete bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	select {
+	case <-w.launchReady:
+		if !complete {
+			w.launchReady = make(chan struct{})
+		}
+	default:
+		if complete {
+			close(w.launchReady)
+		}
+	}
+}
+
 // sendLogs delivers log chunks after each check-in that got through. It runs
 // beside the check-in loop, never in it: a slow link or an attempt draining
 // its backlog before its result must not delay the machine's check-ins.
@@ -455,8 +498,10 @@ func (w *worker) cycle(ctx context.Context) {
 		return
 	}
 	c := w.checkin()
-	ledger, err := readLedger(custodyDir(w.cfg.Node.StateRoot))
-	c.LedgerComplete = err == nil && ledger != "" && ledger == w.ledger
+	c.LedgerComplete = w.ledgerComplete()
+	if !c.LedgerComplete {
+		w.setLaunchReady(false)
+	}
 	if c.LedgerComplete && len(w.legacyReleases) > 0 {
 		probe, cancel := context.WithTimeout(ctx, w.currentPeriod())
 		c.LegacyReleases = w.verifiedLegacyReleases(probe)
@@ -536,6 +581,7 @@ func (w *worker) cycle(ctx context.Context) {
 	w.answerTools(reply.Tools)
 	w.apply(reply)
 	w.applyPreparation(reply)
+	w.setLaunchReady(c.LedgerComplete)
 	select {
 	case <-w.bound:
 	default:

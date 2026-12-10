@@ -83,10 +83,16 @@ rejects a replaced ledger under a known machine ID. A worker with a fresh
 machine ID has no authority over the old machine's reservations. Inventory
 can establish cleanup without reopening the result fence.
 The queue accepts exact reports while a ledger-aware worker cannot verify
-its ledger identity, and withholds starts until the worker verifies it again.
+its ledger identity. It returns unsent grants for placement on healthy peers,
+and the worker waits for a complete check-in before replaying a launch.
 An extension qualification uses the granted devices. Its runtime records
 custody in the attempt directory before starting the check, and a successor
 waits for exact exit before replaying or releasing the attempt.
+For a qualification predating this journal, recovery uses the legacy Linux
+cgroup or the macOS Seatbelt mark and supervisor exit. A stale directory
+from before process launch carries no custody. An unmarked tree without a
+reliable exit proof keeps its reservation until the operator can establish
+host quiescence and preserve the legacy directory outside the active cache.
 
 After the old ID falls silent and a peer has been offered a replacement
 for every expired hold, `myce leave` can forget the old inventory. Each

@@ -152,8 +152,11 @@ func (w *worker) life(a *attempt) {
 	}
 	// A pre-start record can be replayed once the first full check-in
 	// reconciles it. A stale reply cancels it before this session can run.
-	if res == nil && a.proc == nil && w.awaitBound(a.ctx) && a.ctx.Err() == nil {
-		res = w.launch(a)
+	if res == nil && a.proc == nil && w.awaitBound(a.ctx) {
+		ready := w.awaitLaunch(a.launchCtx)
+		if a.ctx.Err() == nil && (ready || a.launchCtx.Err() != nil) {
+			res = w.launch(a)
+		}
 	}
 	if res == nil && a.proc != nil {
 		exit, ok := w.supervise(a)

@@ -97,6 +97,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	for _, r := range c.LegacyReleases {
 		legacyReleases[r.Ref] = r.Session
 	}
+	custodyIncomplete := c.Ledger != "" && !c.LedgerComplete
 	if m == nil {
 		for _, a := range q.attempts {
 			if a.Machine == c.Machine && a.Ledger != "" && a.Ledger != c.Ledger {
@@ -126,6 +127,12 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		}
 		for id, old := range q.attempts {
 			if old.Machine != c.Machine {
+				continue
+			}
+			if old.Unsent && custodyIncomplete {
+				a := w.attempt(id)
+				a.Released = true
+				q.endAttempt(w, a, contract.OutcomePlanned, nil, nil)
 				continue
 			}
 			if !related && old.Executable() {
@@ -231,9 +238,10 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	}
 	if roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || m.awaitingRAM(m.sample) != m.awaitingRAM(c.Sample) ||
 		!maps.Equal(m.workerStops, workerStops) || !slices.Equal(m.ready, c.Ready) ||
-		m.prewarm != c.Prewarm || m.publicEnvironments != c.PublicEnvironments || !sameEnvironments(m.environments, c.Environments) {
+		m.prewarm != c.Prewarm || m.custodyIncomplete != custodyIncomplete || m.publicEnvironments != c.PublicEnvironments || !sameEnvironments(m.environments, c.Environments) {
 		q.kickLocked()
 	}
+	m.custodyIncomplete = custodyIncomplete
 	m.workerStops = workerStops
 	if !m.lastSeen.IsZero() {
 		m.gaps = append(m.gaps, now.Sub(m.lastSeen))
@@ -256,7 +264,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	reply.CustodyProofs = true
 	m.period = reply.Period
 	reply.Off, reply.Leaving, reply.Needed, reply.Tools = m.rec.Off, m.rec.Leaving, q.neededKeys(), q.tools()
-	if recipe := q.plan.Prewarm[c.Machine]; recipe != nil && c.Prewarm && !reply.Leaving && reply.Off == "" {
+	if recipe := q.plan.Prewarm[c.Machine]; recipe != nil && c.Prewarm && !custodyIncomplete && !reply.Leaving && reply.Off == "" {
 		if _, needed := reply.Needed[recipe.Key]; needed && !slices.Contains(c.Ready, recipe.Key) && (!recipe.PublicPackages || c.PublicEnvironments) {
 			reply.PrepareKey = recipe.Key
 			if c.Environments[recipe.Key].State != contract.EnvironmentBuilding {

@@ -727,6 +727,12 @@ func TestIncompleteLedgerWithholdsStartAndAcceptsRelease(t *testing.T) {
 	if got := send(); find(got, contract.ActStart) != nil || custodyHeld(e, first.Ref) {
 		t.Fatalf("incomplete check-in withheld release or sent a new start: %+v", got)
 	}
+	e.checkin("m2", "s2")
+	e.tick()
+	if second := find(e.checkin("m2", "s2"), contract.ActStart); second == nil || second.Ref == first.Ref {
+		t.Fatalf("the incomplete worker stranded a job with a healthy peer available: %+v", second)
+	}
+	e.submit(spec("after recovery"))
 	c.Attempts = nil
 	c.LedgerComplete = true
 	e.tick()

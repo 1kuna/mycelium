@@ -476,6 +476,8 @@ type MachineView struct {
 	Reserve     uint64 // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
 	AwaitingRAM bool   // an immediate stop needs a newer memory reading
 
+	CustodyIncomplete bool // worker cannot verify its local launch ledger
+
 	Prewarm            bool // worker supports environment builds outside a grant
 	PublicEnvironments bool // worker can retain read-only public environments for ephemeral jobs
 	Environments       map[string]EnvironmentPreparation
