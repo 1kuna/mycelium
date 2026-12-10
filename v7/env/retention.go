@@ -14,14 +14,24 @@ import (
 	"mycelium/v7/contract"
 )
 
-// HoldRecovered protects both layouts until custody settles. The old
-// launch record does not identify every environment the process can read.
+// HoldRecovered protects legacy environments and the recorded public images
+// until custody settles. The legacy record lacks a list of individual keys.
 // The worker takes these holds before enabling its sweep or accepting grants.
-func (c *Cache) HoldRecovered() func() {
+func (c *Cache) HoldRecovered(publicKeys ...string) func() {
 	c.mu.Lock()
 	c.recovered++
 	c.mu.Unlock()
+	if c.public != nil {
+		c.public.mu.Lock()
+		for _, key := range publicKeys {
+			c.public.inUse[key]++
+		}
+		c.public.mu.Unlock()
+	}
 	return func() {
+		if c.public != nil {
+			c.public.Release(publicKeys...)
+		}
 		c.mu.Lock()
 		c.recovered--
 		c.mu.Unlock()

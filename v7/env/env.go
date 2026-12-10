@@ -44,14 +44,17 @@ import (
 //	ext/DIGEST/                 an extension's files, for checks and builds
 //	downloads/                  the package managers' download caches
 type Cache struct {
-	root  string
-	run   contract.Runner
-	sweep contract.Sweeper
+	root      string
+	run       contract.Runner
+	sweep     contract.Sweeper
+	clock     contract.Clock
+	public    *Cache
+	cloneTree func(context.Context, string, string) string
 
 	mu        sync.Mutex
 	inUse     map[string]int
 	recovered int // adopted commands can still open paths from either cache layout
-	keyLock   map[string]*sync.Mutex
+	keyLock   map[string]chan struct{}
 	toolMu    sync.Mutex // one pinned tool download at a time
 }
 
@@ -74,6 +77,7 @@ type marker struct {
 	Build               time.Duration     `json:"build"`
 	PeakBytes           uint64            `json:"peak_bytes"`
 	CPUSeconds          float64           `json:"cpu_seconds"`
+	Public              bool              `json:"public,omitempty"`
 	WheelRecordsChecked bool              `json:"wheel_records_checked,omitempty"`
 }
 
@@ -91,7 +95,17 @@ var _ contract.Environments = (*Cache)(nil)
 
 // New opens the cache at root and registers it with the machine's sweep.
 func New(root string, sweep contract.Sweeper, run contract.Runner) contract.Environments {
-	c := &Cache{root: root, run: run, sweep: sweep, inUse: map[string]int{}, keyLock: map[string]*sync.Mutex{}}
+	return newCacheWithClock(root, sweep, run, contract.SystemClock{})
+}
+
+func newCacheWithClock(root string, sweep contract.Sweeper, run contract.Runner, clock contract.Clock) *Cache {
+	c := newCacheAt(root, sweep, run, clock)
+	c.public = newCacheAt(filepath.Join(root, publicCacheDir), sweep, run, clock)
+	return c
+}
+
+func newCacheAt(root string, sweep contract.Sweeper, run contract.Runner, clock contract.Clock) *Cache {
+	c := &Cache{root: root, run: run, sweep: sweep, clock: clock, cloneTree: clonePublicTree, inUse: map[string]int{}, keyLock: map[string]chan struct{}{}}
 	if sweep != nil {
 		sweep.Register(c)
 	}
@@ -101,26 +115,39 @@ func New(root string, sweep contract.Sweeper, run contract.Runner) contract.Envi
 func (c *Cache) envDir(key string) string { return filepath.Join(c.root, envsDir, key) }
 
 func (c *Cache) lockKey(key string) func() {
+	unlock, _ := c.lockKeyContext(context.Background(), key)
+	return unlock
+}
+
+func (c *Cache) keyGate(key string) chan struct{} {
 	c.mu.Lock()
-	l := c.keyLock[key]
-	if l == nil {
-		l = &sync.Mutex{}
-		c.keyLock[key] = l
+	defer c.mu.Unlock()
+	gate := c.keyLock[key]
+	if gate == nil {
+		gate = make(chan struct{}, 1)
+		c.keyLock[key] = gate
 	}
-	c.mu.Unlock()
-	l.Lock()
-	return l.Unlock
+	return gate
+}
+
+func (c *Cache) lockKeyContext(ctx context.Context, key string) (func(), error) {
+	gate := c.keyGate(key)
+	select {
+	case gate <- struct{}{}:
+		return func() { <-gate }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (c *Cache) tryLockKey(key string) (func(), bool) {
-	c.mu.Lock()
-	l := c.keyLock[key]
-	if l == nil {
-		l = &sync.Mutex{}
-		c.keyLock[key] = l
+	gate := c.keyGate(key)
+	select {
+	case gate <- struct{}{}:
+		return func() { <-gate }, true
+	default:
+		return nil, false
 	}
-	c.mu.Unlock()
-	return l.Unlock, l.TryLock()
 }
 
 func readMarker(dir string) (marker, error) {
@@ -136,8 +163,25 @@ func readMarker(dir string) (marker, error) {
 // exact lock when missing) and, when asked, qualifies the extension variant
 // for req.Target on req.Devices. The environment is held until Release.
 func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
+	if r.ViewRoot != "" {
+		if c.public == nil || r.Extension != nil || !publicPythonCandidate(r.Recipe) {
+			return contract.Activation{}, contract.ErrPublicViewUnavailable
+		}
+		if runner, ok := c.run.(interface{ ProtectsPublicImages() bool }); ok && !runner.ProtectsPublicImages() {
+			return contract.Activation{}, contract.ErrPublicViewUnavailable
+		}
+		view := r
+		view.Recipe.Key = publicRecipeKey(r.Recipe)
+		view.CacheOnly = true
+		act, err := c.public.preparePublic(ctx, view)
+		if !errors.Is(err, contract.ErrPublicViewUnavailable) || r.CacheOnly || r.PrivateRoot != "" {
+			return act, err
+		}
+		// A cold image can replace a cold shared install after its usual
+		// admission. An attempt-local install has no shared cache admission.
+	}
 	if r.PrivateRoot != "" {
-		private := New(r.PrivateRoot, nil, c.run)
+		private := newCacheAt(r.PrivateRoot, nil, c.run, c.clock)
 		r.PrivateRoot = ""
 		r.Recipe.PublicPackages = false
 		return private.Prepare(ctx, r)
@@ -312,6 +356,9 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 
 // Release ends one Prepare's hold on its environments.
 func (c *Cache) Release(keys ...string) {
+	if c.public != nil {
+		c.public.Release(keys...)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, k := range keys {
@@ -382,8 +429,29 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		return activation(dir, m), nil
 	}
 	if c.sweep != nil {
-		if err := c.sweep.Need(ctx, c.root, c.measuredBytes(r.Key)); err != nil {
+		need := c.measuredBytes(r.Key)
+		if req.ViewRoot != "" && c.public != nil {
+			// A public image may have replaced this recipe's ordinary build,
+			// so its last published size counts too.
+			need = max(need, c.public.measuredBytes(publicRecipeKey(r)))
+		}
+		if err := c.sweep.Need(ctx, c.root, need); err != nil {
 			return contract.Activation{}, err
+		}
+	}
+	if req.ViewRoot != "" {
+		req.Recipe.Key = publicRecipeKey(r)
+		act, viewErr := c.public.preparePublic(ctx, req)
+		if viewErr == nil {
+			c.mu.Lock()
+			c.release(r.Key)
+			c.mu.Unlock()
+			return act, nil
+		}
+		if !errors.Is(viewErr, contract.ErrPublicViewUnavailable) &&
+			!errors.Is(viewErr, contract.ErrPublicEnvironment) &&
+			!errors.Is(viewErr, contract.ErrPublicEnvironmentBuild) {
+			return contract.Activation{}, viewErr
 		}
 	}
 	m, err := c.build(ctx, r, req, logs)
@@ -851,6 +919,21 @@ func fingerprintsMatch(ch check, inv contract.Inventory) bool {
 // Entries lists complete environments, unfinished builds and uv downloads for the sweep.
 func (c *Cache) Entries() []contract.CacheEntry {
 	var out []contract.CacheEntry
+	if c.public == nil {
+		out = c.publicWheelEntries()
+		uses, _ := os.ReadDir(filepath.Join(c.root, wheelUsesDir))
+		for _, entry := range uses {
+			key := entry.Name()
+			if !entry.IsDir() || !wheelDigest.MatchString(key) || exists(c.envDir(key)) {
+				continue
+			}
+			if wheels, err := retainedWheelDigests(c.root, key); err == nil && len(wheels) == 0 {
+				if info, err := entry.Info(); err == nil {
+					out = append(out, contract.CacheEntry{Key: key, Volume: c.root, LastUsed: info.ModTime()})
+				}
+			}
+		}
+	}
 	for _, key := range []string{uvDownloadsKey, publicUVDownloadsKey} {
 		if downloads, ok := c.uvDownloads(key); ok {
 			out = append(out, downloads)
@@ -888,6 +971,9 @@ func (c *Cache) Remove(ctx context.Context, key string) error {
 	if key == uvDownloadsKey || key == publicUVDownloadsKey {
 		return c.removeUVDownloads(ctx, key)
 	}
+	if digest, ok := strings.CutPrefix(key, publicWheelDir+"/"); ok && wheelDigest.MatchString(digest) {
+		return c.removePublicWheel(key)
+	}
 	if !filepath.IsLocal(key) || filepath.Base(key) != key || strings.HasPrefix(key, ".") {
 		return errors.New("invalid environment cache key")
 	}
@@ -897,7 +983,15 @@ func (c *Cache) Remove(ctx context.Context, key string) error {
 		return fmt.Errorf("environment %s is in use", short(key))
 	}
 	defer unlock()
-	return c.removeEnvironment(key)
+	err := c.removeEnvironment(key)
+	if c.public == nil && wheelDigest.MatchString(key) && errors.Is(err, fs.ErrNotExist) {
+		wheels, err := retainedWheelDigests(c.root, key)
+		if err != nil || len(wheels) != 0 {
+			return err
+		}
+		return os.RemoveAll(filepath.Join(c.root, wheelUsesDir, key))
+	}
+	return err
 }
 
 // removeEnvironment requires the key lock. The ready path disappears

@@ -98,6 +98,8 @@ func (h linuxHost) admit(p *plan) error {
 	switch {
 	case h.enforcer == "":
 		return fmt.Errorf("runtime: this host has no kernel boundary for the token file: install bubblewrap or enable Landlock")
+	case p.Overlay != nil && h.enforcer != "bwrap":
+		return fmt.Errorf("runtime: environment overlay requires bubblewrap")
 	case h.enforcer != "bwrap" && len(p.Policy.ReadOnly) > 0:
 		return fmt.Errorf("runtime: a read-only worker cache requires bubblewrap")
 	case h.enforcer == "landlock" && p.Policy.Sandbox && !p.Policy.Network && len(p.Policy.Ports) > 0:
@@ -111,6 +113,8 @@ func (h linuxHost) admit(p *plan) error {
 }
 
 func (h linuxHost) renumbers(sandbox bool) bool { return sandbox && h.enforcer == "bwrap" }
+
+func (h linuxHost) protectsPublicImages() bool { return h.enforcer == "bwrap" }
 
 func (h linuxHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
 	if h.slice == "" {
@@ -190,6 +194,9 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 		}
 		bound = append(append([]string{}, pol.Read...), pol.Write...)
 		a = append(a, rootLinks("/", bound)...)
+		if p.Overlay != nil {
+			a = append(a, "--bind", p.Overlay.Image, p.Overlay.Image)
+		}
 	} else {
 		a = append(a, "--dev-bind", "/", "/")
 		for _, root := range pol.ReadOnly {
@@ -206,6 +213,18 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 		} else {
 			a = append(a, "--ro-bind", "/dev/null", h)
 		}
+	}
+	if p.Overlay != nil {
+		if pol.Sandbox {
+			// Mount before the PID sandbox enters its descendant user
+			// namespace. Its regular launcher then binds the merged view.
+			launcher = append(append(a, "--"), launcher...)
+			a = []string{pol.Tool, "--die-with-parent", "--unshare-user", "--dev-bind", "/", "/"}
+		}
+		a = append(a, "--ro-bind", p.Overlay.Image, p.Overlay.Image,
+			"--cap-add", "CAP_SYS_ADMIN", "--cap-add", "CAP_DAC_OVERRIDE",
+			"--cap-add", "CAP_FOWNER", "--cap-add", "CAP_SETPCAP")
+		launcher = append([]string{p.Exe, childArg, "overlay", p.Overlay.Image, p.Overlay.Root}, launcher...)
 	}
 	return append(append(a, "--"), launcher...), nil
 }

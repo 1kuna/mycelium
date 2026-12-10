@@ -1,0 +1,90 @@
+package runtime
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	goruntime "runtime"
+	"strings"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"mycelium/v7/contract"
+)
+
+// PrepareOverlay probes the actual lower and upper filesystems. User
+// namespaces alone do not imply that either supports an unprivileged overlay.
+func (r *Runner) PrepareOverlay(ctx context.Context, view contract.EnvironmentOverlay, isolation string) bool {
+	if err := r.init(); err != nil {
+		return false
+	}
+	view.Image, view.Root = canonical(view.Image), canonical(view.Root)
+	h := r.host.(linuxHost)
+	if h.enforcer != "bwrap" || strings.ContainsAny(view.Image+view.Root, `\,:`) {
+		return false
+	}
+	for _, dir := range []string{"upper", "work"} {
+		if err := os.MkdirAll(filepath.Join(view.Root, dir), 0700); err != nil {
+			return false
+		}
+	}
+	sandbox := isolation == "sandboxed" || isolation == "ci"
+	p := &plan{Exe: r.exe, Overlay: &view, Policy: policy{
+		Tool: h.tool, Enforcer: h.enforcer, Sandbox: sandbox,
+		Read:  canonicalAll(append(systemRoots(false), view.Image, r.exe)),
+		Write: []string{view.Root},
+	}}
+	argv, err := confineArgv(p, []string{"/bin/true"})
+	if err != nil {
+		return false
+	}
+	// Match the runtime's namespace probe budget. This runs no job code.
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Env, cmd.Dir = []string{}, view.Root
+	return cmd.Run() == nil
+}
+
+// Executed only inside bubblewrap. Preserve the published path so absolute
+// venv launchers and package paths reach the same overlay for every member.
+func mountEnvironment(args []string) error {
+	if len(args) < 3 {
+		return errors.New("runtime: overlay needs an image, an attempt directory and a command")
+	}
+	image, root, argv := args[0], args[1], args[2:]
+	if strings.ContainsAny(image+root, `\,:`) {
+		return errors.New("runtime: unsupported overlay path")
+	}
+	// Capabilities are per thread. Exec from the same thread that drops them.
+	goruntime.LockOSThread()
+	data := "userxattr,lowerdir=" + image + ",upperdir=" + filepath.Join(root, "upper") + ",workdir=" + filepath.Join(root, "work")
+	if err := unix.Mount("overlay", image, "overlay", unix.MS_NOSUID|unix.MS_NODEV, data); err != nil {
+		return fmt.Errorf("mount environment overlay: %w", err)
+	}
+	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+		return err
+	}
+	for cap := 0; ; cap++ {
+		err := unix.Prctl(unix.PR_CAPBSET_DROP, uintptr(cap), 0, 0, 0)
+		if errors.Is(err, unix.EINVAL) {
+			break // the kernel's last valid capability
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := unix.Prctl(unix.PR_CAP_AMBIENT, unix.PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0); err != nil {
+		return err
+	}
+	header := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	var caps [2]unix.CapUserData
+	if err := unix.Capset(&header, &caps[0]); err != nil {
+		return err
+	}
+	return unix.Exec(argv[0], argv, []string{})
+}

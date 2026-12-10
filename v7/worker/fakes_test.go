@@ -396,6 +396,9 @@ func (p *fakeProber) set(f func(*contract.Sample)) {
 type fakeEnvs struct{ fail error } // fail: the build prints a line and fails with it
 
 func (e fakeEnvs) Prepare(_ context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	if req.ViewRoot != "" {
+		return contract.Activation{}, contract.ErrPublicViewUnavailable
+	}
 	if e.fail != nil {
 		io.WriteString(req.Logs, "error: build output\n")
 		return contract.Activation{}, e.fail
@@ -407,7 +410,8 @@ func (e fakeEnvs) Prepare(_ context.Context, req contract.EnvRequest) (contract.
 }
 func (fakeEnvs) Ready(contract.Inventory) []string             { return []string{"env"} }
 func (fakeEnvs) Release(...string)                             {}
-func (fakeEnvs) HoldRecovered() func()                         { return func() {} }
+func (fakeEnvs) RecoverBuilds(context.Context) error           { return nil }
+func (fakeEnvs) HoldRecovered(...string) func()                { return func() {} }
 func (fakeEnvs) PruneRetired(context.Context) error            { return nil }
 func (fakeEnvs) Entries() []contract.CacheEntry                { return nil }
 func (fakeEnvs) Remove(context.Context, string) error          { return nil }
@@ -551,6 +555,7 @@ type harness struct {
 	xfer    *fakeTransfer
 	w       *worker
 	stager  fakeStager
+	envs    contract.Environments
 	environ []string
 	publish func(ref contract.AttemptRef, dir, session string) Publisher  // nil: fakePublisher
 	collect func(dir string, outputs map[string]string) ([]string, error) // nil: files.Collect
@@ -603,6 +608,9 @@ func (h *harness) config() Config {
 	}
 	if h.publish != nil {
 		cfg.Publish = h.publish
+	}
+	if h.envs != nil {
+		cfg.Envs = h.envs
 	}
 	if h.collect != nil {
 		cfg.Collect = h.collect

@@ -352,6 +352,9 @@ func (w *worker) start(ctx context.Context) error {
 	if err := os.MkdirAll(custodyDir(w.cfg.Node.StateRoot), 0o700); err != nil {
 		return err
 	}
+	if err := w.cfg.Envs.RecoverBuilds(ctx); err != nil {
+		return fmt.Errorf("worker: recover public environment builds: %w", err)
+	}
 	if err := w.recover(ctx); err != nil {
 		return err
 	}

@@ -31,13 +31,22 @@ A sudden stop resumes from the last accepted generation.
 ## Ephemeral worker data
 
 `advanced: {worker_data: ephemeral}` keeps a non-resumable job's staged
-source, inputs, models, environment, outputs, scratch and logs in a private
-attempt folder that the worker deletes after the queue accepts the result.
+source, inputs, models, outputs, scratch and logs in a private attempt folder
+that the worker deletes after the queue accepts the result. Eligible Python
+jobs can activate a writable, attempt-owned view of a verified public wheel
+image using APFS cloning, Linux reflinks, or a Linux OverlayFS view. Package
+installs into that view are private to the attempt. An attempt-local install
+or a cache-only grant can use an image that's already ready. The worker can
+build a new image when it admits a cold shared environment install. If no
+usable view is available, ordinary environment preparation applies.
+
 Confirm deletion in `worker_data_deletions["ATTEMPT"]` of
-`myce status JOB_ID --json`: `machine`, `at`, the `removed` scopes and
-`verified: true`. The receipt arrives on the worker's next successful
-check-in; until it does, deletion is unconfirmed. Accepted queue files and
-logs follow their usual retention.
+`myce status JOB_ID --json`. Check `verified: true` and the `removed` scopes.
+`environment_view.method` identifies how a view was created.
+`retained` and `retained_artifacts` list any shared cache scopes and verified
+identities left outside the attempt. The receipt arrives at the next
+successful worker check-in. Accepted queue files and logs follow their usual
+retention.
 
 ## Progress
 

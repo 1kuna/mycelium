@@ -305,6 +305,7 @@ type ProcessSpec struct {
 	Network     bool
 	ReadRoots   []string
 	ExecRoots   []string
+	EnvOverlay  *EnvironmentOverlay
 	ReadOnly    []string // forbid writing these paths even without a full sandbox
 	Background  bool     // shared host: background priority (MY-62)
 	Logs        io.Writer
@@ -312,6 +313,13 @@ type ProcessSpec struct {
 	// the tree's supervisor exists and before any job process runs; the job
 	// runs only after it returns nil, and an error ends the tree and Start.
 	Record func(Custody) error `json:"-"`
+}
+
+// EnvironmentOverlay mounts a verified image at its published path inside
+// the attempt namespace. Root owns the writable upper and work directories.
+type EnvironmentOverlay struct {
+	Image string
+	Root  string
 }
 
 type AttemptDirs struct {
@@ -395,27 +403,31 @@ const (
 type Environments interface {
 	Prepare(ctx context.Context, r EnvRequest) (Activation, error) // held until Release of its main and sidecar keys
 	Release(keys ...string)
-	HoldRecovered() func() // protect paths a recovered attempt may still open
+	RecoverBuilds(ctx context.Context) error   // settle incomplete verified image builds at startup
+	HoldRecovered(publicKeys ...string) func() // protect paths a recovered attempt may still open
 	PruneRetired(ctx context.Context) error
 	Ready(inv Inventory) []string // keys present, and checks passed on inv's current fingerprints
 	Evictable
 }
 
 type EnvRequest struct {
-	CacheOnly       bool   // refuse a missing recipe rather than building it
-	BackgroundRAM   uint64 // run a recipe only, in background priority, with this RAM limit
-	PrivateRoot     string // attempt-owned environments, downloads, extension setup and checks
-	Recipe          EnvironmentRecipe
-	Target          ExecutionTarget
-	Extension       *Extension
-	Check           bool          // run the variant's check (qualification) after building
-	Recheck         bool          // run the check even when a passed one is recorded (an extension check job)
-	CheckTimeout    time.Duration // bounds the check command itself; 0 = none
-	OOMScoreAdj     int
-	Devices         []Device // only these cards (#2832)
-	HostFingerprint string   // a CPU variant's check requalifies when it changes
-	Args            []string // an extension's job arguments
-	Logs            io.Writer
+	Isolation               string                 // confinement used for the optional environment view
+	ViewRoot                string                 // try a copy-on-write activation here for an ephemeral attempt
+	RecordPublicEnvironment func(key string) error // journal retention before writing shared artifacts
+	CacheOnly               bool                   // refuse a missing recipe rather than building it
+	BackgroundRAM           uint64                 // run a recipe only, in background priority, with this RAM limit
+	PrivateRoot             string                 // attempt-owned environments, downloads, extension setup and checks
+	Recipe                  EnvironmentRecipe
+	Target                  ExecutionTarget
+	Extension               *Extension
+	Check                   bool          // run the variant's check (qualification) after building
+	Recheck                 bool          // run the check even when a passed one is recorded (an extension check job)
+	CheckTimeout            time.Duration // bounds the check command itself; 0 = none
+	OOMScoreAdj             int
+	Devices                 []Device // only these cards (#2832)
+	HostFingerprint         string   // a CPU variant's check requalifies when it changes
+	Args                    []string // an extension's job arguments
+	Logs                    io.Writer
 	// JobEnv is the launching attempt's environment around an activation,
 	// the same one its command gets (procenv.Attempt). The check runs in it
 	// with the MYCE_CHECK_* variables on top, as r6.77 ran it (#2909).
@@ -423,10 +435,12 @@ type EnvRequest struct {
 }
 
 type Activation struct {
-	Key   string
-	Env   map[string]string // PATH and variables the environment adds
-	Dir   string
-	Build time.Duration // measured; feeds the setup estimate
+	Overlay *EnvironmentOverlay
+	View    *EnvironmentView // copy-on-write view of a verified public image
+	Key     string
+	Env     map[string]string // PATH and variables the environment adds
+	Dir     string
+	Build   time.Duration // measured; feeds the setup estimate
 	// Extension work only: the variant's main command and sidecars with
 	// every placeholder resolved and the job's arguments appended.
 	Command     []string

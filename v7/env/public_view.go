@@ -1,0 +1,287 @@
+package env
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/csv"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"mycelium/v7/contract"
+)
+
+// probeView checks both volumes before starting a cold build. The sample
+// file forces Linux's reflink probe to exercise a real file.
+func (c *Cache) probeView(ctx context.Context, req contract.EnvRequest) (err error) {
+	probes := filepath.Join(c.root, publicBuilds)
+	if err := os.MkdirAll(probes, 0700); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(req.ViewRoot), 0700); err != nil {
+		return err
+	}
+	source, err := os.MkdirTemp(probes, ".view-probe-")
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, os.RemoveAll(source)) }()
+	if err := os.WriteFile(filepath.Join(source, "sample"), []byte{0}, 0600); err != nil {
+		return err
+	}
+	probe, err := os.MkdirTemp(filepath.Dir(req.ViewRoot), ".view-probe-")
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, os.Remove(probe)) }()
+	req.ViewRoot = filepath.Join(probe, "view")
+	_, _, err = c.makeView(ctx, source, req)
+	if cleanupErr := removePartialView(req.ViewRoot); cleanupErr != nil {
+		return fmt.Errorf("remove environment probe: %w", cleanupErr)
+	}
+	return err
+}
+
+func (c *Cache) makeView(ctx context.Context, source string, req contract.EnvRequest) (string, *contract.EnvironmentOverlay, error) {
+	dest := req.ViewRoot
+	method := c.cloneTree(ctx, source, dest)
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	if method != "" {
+		return method, nil, nil
+	}
+	// A failed reflink may leave a partial tree. Overlay owns a fresh
+	// upper and work directory at this path.
+	if err := os.RemoveAll(dest); err != nil {
+		return "", nil, err
+	}
+	if runner, ok := c.run.(interface {
+		PrepareOverlay(context.Context, contract.EnvironmentOverlay, string) bool
+	}); ok {
+		view := contract.EnvironmentOverlay{Image: source, Root: dest}
+		prepared := runner.PrepareOverlay(ctx, view, req.Isolation)
+		if err := ctx.Err(); err != nil {
+			return "", nil, err
+		}
+		if prepared {
+			return "overlayfs", &view, nil
+		}
+	}
+	return "", nil, contract.ErrPublicViewUnavailable
+}
+
+func (c *Cache) privateView(ctx context.Context, source string, req contract.EnvRequest, m marker) (_ contract.Activation, err error) {
+	start := c.clock.Now()
+	dest := req.ViewRoot
+	if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
+		return contract.Activation{}, err
+	}
+	if _, err := os.Lstat(dest); !errors.Is(err, fs.ErrNotExist) {
+		return contract.Activation{}, fmt.Errorf("attempt environment path already exists or is inaccessible")
+	}
+	defer func() {
+		if err != nil {
+			if cleanupErr := removePartialView(dest); cleanupErr != nil {
+				err = fmt.Errorf("remove incomplete environment view: %w", cleanupErr)
+			}
+		}
+	}()
+	method, overlay, err := c.makeView(ctx, source, req)
+	if err != nil {
+		return contract.Activation{}, err
+	}
+	activationRoot := dest
+	if overlay != nil {
+		activationRoot = overlay.Image
+	} else if err := relocatePython(ctx, dest, source, dest, overwrite); err != nil {
+		return contract.Activation{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return contract.Activation{}, err
+	}
+	act := activation(activationRoot, m)
+	act.View = &contract.EnvironmentView{Method: method, Duration: c.clock.Now().Sub(start)}
+	act.Overlay = overlay
+	return act, nil
+}
+
+// The kernel's internal overlay work directory can be mode 000 after unmount.
+func removePartialView(dest string) error {
+	if err := os.Chmod(filepath.Join(dest, "work", "work"), 0700); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return os.RemoveAll(dest)
+}
+
+// Make internal links relative once at publication. The links remain valid
+// when the image moves into the shared cache or into a worker's attempt.
+func normalizeImageLinks(ctx context.Context, image string) error {
+	return filepath.WalkDir(image, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if entry.Type()&fs.ModeSymlink == 0 {
+			return nil
+		}
+		target, err := os.Readlink(path)
+		if err != nil {
+			return err
+		}
+		absolute := target
+		if !filepath.IsAbs(absolute) {
+			absolute = filepath.Join(filepath.Dir(path), absolute)
+		}
+		rel, err := filepath.Rel(image, absolute)
+		if err != nil || !filepath.IsLocal(rel) {
+			venvBin := filepath.Join(image, "venv", "bin")
+			// uv may use an interpreter installed outside the recipe. Only
+			// its venv launchers may link outside the image.
+			if filepath.Dir(path) == venvBin && filepath.IsAbs(target) && strings.HasPrefix(filepath.Base(path), "python") {
+				resolved, err := filepath.EvalSymlinks(path)
+				if err != nil {
+					return err
+				}
+				if strings.HasPrefix(resolved, filepath.Dir(image)+string(os.PathSeparator)) {
+					return fmt.Errorf("Python launcher points into disposable build storage")
+				}
+				return nil
+			}
+			return fmt.Errorf("environment link escapes the image: %s", filepath.Base(path))
+		}
+		if !filepath.IsAbs(target) {
+			return nil
+		}
+		internal, err := filepath.Rel(filepath.Dir(path), absolute)
+		if err != nil {
+			return err
+		}
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+		return os.Symlink(internal, path)
+	})
+}
+
+// uv writes absolute paths in Python's configuration and generated entry
+// points. Rebase them on the destination, including long-shebang wrappers.
+func relocatePython(ctx context.Context, image, oldRoot, newRoot string, write func(string, []byte) error) error {
+	venv := filepath.Join(image, "venv")
+	if _, err := rebaseText(filepath.Join(venv, "pyvenv.cfg"), oldRoot, newRoot, write); err != nil {
+		return err
+	}
+	dir := filepath.Join(venv, "bin")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	changed := make(map[string][]byte)
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		isScript, err := hasShebang(path)
+		if err != nil {
+			return err
+		}
+		if isScript || strings.HasPrefix(entry.Name(), "activate") {
+			b, err := rebaseText(path, oldRoot, newRoot, write)
+			if err != nil {
+				return err
+			}
+			if b != nil {
+				changed[entry.Name()] = b
+			}
+		}
+	}
+	if len(changed) == 0 {
+		return nil
+	}
+	records, err := filepath.Glob(filepath.Join(venv, "lib", "python*", "site-packages", "*.dist-info", "RECORD"))
+	if err != nil {
+		return err
+	}
+	for _, record := range records {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := refreshLauncherRecords(record, changed, write); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func refreshLauncherRecords(path string, scripts map[string][]byte, write func(string, []byte) error) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if !bytes.Contains(b, []byte("../../../bin/")) {
+		return nil
+	}
+	// uv already verified the source wheel. Update only the entries whose
+	// launcher bytes we changed after install for the new environment path.
+	rows, err := csv.NewReader(bytes.NewReader(b)).ReadAll()
+	if err != nil {
+		return err
+	}
+	dirty := false
+	for _, row := range rows {
+		if name, ok := strings.CutPrefix(row[0], "../../../bin/"); ok {
+			if script, ok := scripts[name]; ok {
+				sum := sha256.Sum256(script)
+				row[1] = "sha256=" + base64.RawURLEncoding.EncodeToString(sum[:])
+				row[2] = strconv.Itoa(len(script))
+				dirty = true
+			}
+		}
+	}
+	if !dirty {
+		return nil
+	}
+	var out bytes.Buffer
+	if err := csv.NewWriter(&out).WriteAll(rows); err != nil {
+		return err
+	}
+	return write(path, out.Bytes())
+}
+
+func hasShebang(path string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	var prefix [2]byte
+	n, err := io.ReadFull(f, prefix[:])
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return false, nil
+	}
+	return n == 2 && prefix == [2]byte{'#', '!'}, err
+}
+
+func rebaseText(path, oldRoot, newRoot string, write func(string, []byte) error) ([]byte, error) {
+	b, err := os.ReadFile(path)
+	if err != nil || !bytes.Contains(b, []byte(oldRoot)) {
+		return nil, err
+	}
+	b = bytes.ReplaceAll(b, []byte(oldRoot), []byte(newRoot))
+	return b, write(path, b)
+}
+
+func overwrite(path string, b []byte) error { return os.WriteFile(path, b, 0) }

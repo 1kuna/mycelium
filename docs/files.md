@@ -118,11 +118,19 @@ their full retention.
 `advanced: {worker_data: ephemeral}` deletes the worker's private attempt
 tree and custody payload after the queue accepts the result. This includes
 staged source, inputs, models, outputs, checkpoints, scratch, logs and
-attempt-private environments. Shared environments built from verified
-public-package locks and their downloads can be reused on workers that can
-expose the cache read-only. They follow the worker's normal disk retention.
+attempt-private environments, including writable copy-on-write views of
+verified public wheel images. The worker tries APFS clonefile on macOS or
+reflinks on Linux. Linux workers can also mount an OverlayFS view with an
+attempt-owned writable layer when reflinks are unavailable. When the worker
+cannot create a view, ordinary environment preparation applies, including
+read-only reuse on workers that support it. Attempt-local installs and
+cache-only grants use a view only when a verified image is already available.
+Shared caches follow the worker's normal disk retention.
+
 In `myce status JOB_ID --json`, check `worker_data_deletions[ATTEMPT]` for
-`verified: true`, the `removed` scopes and any `retained` cache scopes.
+`verified: true` and the `removed` scopes. `environment_view` records the clone
+method and preparation time. `retained` lists shared cache scopes and
+`retained_artifacts` lists verified image and wheel identities when present.
 The worker unlinks the files. Queue and NAS copies follow their normal retention.
 
 ## Resumable jobs

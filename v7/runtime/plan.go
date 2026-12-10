@@ -31,9 +31,10 @@ type plan struct {
 	// LogStart is where this tree's output begins in the root's log, which
 	// earlier trees started in the same root (an environment build's steps)
 	// appended to first.
-	LogStart int64  `json:"log_start,omitempty"`
-	Policy   policy `json:"policy"`
-	Exe      string `json:"exe"`
+	LogStart int64                        `json:"log_start,omitempty"`
+	Policy   policy                       `json:"policy"`
+	Overlay  *contract.EnvironmentOverlay `json:"environment_overlay,omitempty"`
+	Exe      string                       `json:"exe"`
 }
 
 type member struct {
@@ -172,6 +173,17 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 	}
 
 	p := &plan{Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit, Cores: s.Cores, Background: s.Background, Exe: exe}
+	if s.EnvOverlay != nil {
+		view := s.EnvOverlay
+		if !filepath.IsAbs(view.Image) || !filepath.IsAbs(view.Root) {
+			return nil, fmt.Errorf("runtime: invalid environment overlay paths")
+		}
+		image, root, scratch := canonical(view.Image), canonical(view.Root), canonical(s.Dirs.Scratch)
+		if root == scratch || !within(scratch, root) || within(canonical(s.Dirs.Root), image) || within(image, root) {
+			return nil, fmt.Errorf("runtime: invalid environment overlay paths")
+		}
+		p.Overlay = &contract.EnvironmentOverlay{Image: image, Root: root}
+	}
 	for _, sc := range s.Sidecars {
 		env := clone(base)
 		for k, v := range sc.Env {
@@ -198,7 +210,8 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 	p.Members = append(p.Members, member{Argv: argv(s.Command, 0), Env: envList(base, 0), Dir: workdir})
 
 	write := compact([]string{s.Dirs.Work, s.Dirs.Tmp, s.Dirs.Checkpoint, s.Dirs.Scratch})
-	pol := policy{Sandbox: sandbox, Network: s.Network, Write: canonicalAll(write), ReadOnly: canonicalAll(s.ReadOnly), Ports: policyPorts}
+	readOnly := append(slices.Clone(s.ReadOnly), cfg.PublicImages)
+	pol := policy{Sandbox: sandbox, Network: s.Network, Write: canonicalAll(write), ReadOnly: canonicalAll(readOnly), Ports: policyPorts}
 	for _, root := range pol.ReadOnly {
 		for _, w := range pol.Write {
 			if within(root, w) || within(w, root) {
@@ -214,6 +227,9 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 	}
 	// Read grants are not in own: a hidden path inside one stays hidden.
 	own := append([]string{cfg.StateRoot, exe, planPath(s.Dirs.Root)}, pol.Write...)
+	if p.Overlay != nil {
+		own = append(own, p.Overlay.Image)
+	}
 	pol.Hide = hideTargets(canonicalAll(cfg.Hide), canonicalAll(own))
 	p.Policy = pol
 	return p, nil
