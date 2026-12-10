@@ -802,8 +802,13 @@ carries directives. There is no launch-authorization round trip:
    de-duplicates by `AttemptRef`.
 3. The worker reports N's phase on every check-in. A launch it can't make
    (local room gone, staging failed, build failed) is reported `refused` with
-   a cause: the queue ends N with outcome `host_fault`, which the success
-   estimate learns from. No retry is charged.
+   a typed cause. A job fault ends the job and sends one completion. An
+   environment build failure without evidence of a job fault counts against
+   the infrastructure retry budget and prefers another eligible machine.
+   Other host refusals before launch inform the success estimate without
+   spending that budget. For background builds, a preparation receipt binds
+   the failure to the waiting jobs and lets the queue count it once across
+   repeated check-ins.
 4. On exit the worker uploads outputs, then calls
    `POST /api/workers/complete`. The queue verifies the outputs, commits
    acceptance or failure, and the next reply says `release N`. The worker
