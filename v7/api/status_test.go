@@ -156,7 +156,7 @@ func TestCompactStatusCountsPendingReleasesSeparately(t *testing.T) {
 		contract.RunningAttempt{Inactive: true, UnconfirmedCustody: true},
 		contract.RunningAttempt{Inactive: true})
 	m := Status(v, nil).Machines[0]
-	if m.Running != 1 || m.ReleasePending != 2 || m.State != "busy" {
+	if m.Running != 1 || m.ReleasePending != 2 || m.State != "busy" || !strings.Contains(m.Detail, "pending release (2)") {
 		t.Fatalf("compact machine status = %+v", m)
 	}
 }
@@ -237,11 +237,18 @@ func TestStatusPageIsSelfContained(t *testing.T) {
 	}
 	f := newFake()
 	f.view = statusFixture()
+	f.view.Machines = append(f.view.Machines, contract.MachineView{
+		ID: "pending-only", Fresh: true,
+		Running: []contract.RunningAttempt{{Inactive: true, UnconfirmedCustody: true}},
+	})
 	page := serve(Handler(f, fakeBlobs{}, Options{Token: token}), call{method: "GET", path: "/"}).Body.String()
 	for _, want := range []string{"m2 missed its check-ins", "waiting_for_room on m1", "disk swap", "paused: later", "3.00"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("page lacks %q", want)
 		}
+	}
+	if !regexp.MustCompile(`<tr><td>pending-only</td><td><code>[^<]*</code></td><td>busy</td><td>0</td><td>pending release \(1\)</td></tr>`).MatchString(page) {
+		t.Error("pending-only machine row lacks the release count")
 	}
 }
 
