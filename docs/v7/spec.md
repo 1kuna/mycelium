@@ -193,6 +193,15 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   their size (MY-36): uploaded files, dependency outputs, shared NAS inputs
   (verified by digest, cached per machine, given as `$MYCE_INPUT_NAME`) and
   model snapshots (`$MYCE_MODEL_NAME`, cached per machine).
+- The worker unpacks a frozen source archive into the work directory before
+  overlaying inputs. After successful staging it sets `MYCE_SOURCE_DIGEST`
+  to the archive's SHA-256 (64 lowercase hexadecimal characters). Compare
+  it to `spec.files[".myce-source.tar"].sha256` in the receipt printed by
+  `myce run --entry NAME`. The archive itself is not copied into the work
+  directory. This digest covers the archive bytes before input overlays.
+  Git sources are frozen from a resolved tree, with no commit ID in the
+  archive's file reference. The environment variable is absent when there
+  is no source archive. Job and activation environment settings cannot set it.
 - Outputs (files, folders, globs) are collected when the command exits,
   uploaded, and verified by the queue before the job succeeds. Only the
   accepted attempt's outputs become the result. `myce result` verifies size

@@ -158,6 +158,17 @@ func Attempt(environ []string, l *contract.Launch, d contract.AttemptDirs, act c
 		job[k] = v
 	}
 	env := Base(environ, l.Env, act.Env, job)
+	// Reserve the name even without source. Windows treats environment names
+	// case-insensitively, so remove alternate spellings before setting it.
+	for k := range env {
+		if strings.EqualFold(k, contract.EnvSourceDigest) {
+			delete(env, k)
+		}
+	}
+	if l.Source != nil {
+		// The worker builds the attempt environment after staging succeeds.
+		env[contract.EnvSourceDigest] = l.Source.SHA256
+	}
 	for _, k := range threadVariables {
 		if _, set := env[k]; !set {
 			env[k] = cpus

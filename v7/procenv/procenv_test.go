@@ -62,4 +62,14 @@ func TestJobEnvNeverCarriesFleetSecrets(t *testing.T) {
 	}
 }
 
+func TestSourceDigestAbsentWithoutArchive(t *testing.T) {
+	l := &contract.Launch{Env: map[string]string{contract.EnvSourceDigest: "authored"}}
+	act := contract.Activation{Env: map[string]string{"myce_source_digest": "activation"}}
+	for name := range Attempt(nil, l, contract.AttemptDirs{}, act, nil, nil, "") {
+		if strings.EqualFold(name, contract.EnvSourceDigest) {
+			t.Errorf("unexpected provenance variable %s without an archive", name)
+		}
+	}
+}
+
 func ptr[T any](v T) *T { return &v }
