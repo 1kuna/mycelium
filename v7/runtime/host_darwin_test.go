@@ -203,10 +203,7 @@ func TestDarwinCacheMigrationFailureKeepsSeatbeltUntilRetry(t *testing.T) {
 		t.Skip("requires the administrator-provisioned macOS job helper")
 	}
 	cacheRoot := t.TempDir()
-	partial := filepath.Join(cacheRoot, "envs-v2", "unfinished")
-	if err := os.MkdirAll(filepath.Dir(partial), 0700); err != nil {
-		t.Fatal(err)
-	}
+	partial := filepath.Join(cacheRoot, "downloads")
 	if err := os.Mkdir(partial, 0300); err != nil {
 		t.Fatal(err)
 	}
@@ -237,7 +234,7 @@ func TestDarwinCacheMigrationFailureKeepsSeatbeltUntilRetry(t *testing.T) {
 	if err := os.Chmod(partial, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := cache.Remove(t.Context(), "unfinished"); err != nil {
+	if err := os.Remove(partial); err != nil {
 		t.Fatal(err)
 	}
 	if err := cache.PruneRetired(t.Context()); err != nil {
@@ -248,6 +245,106 @@ func TestDarwinCacheMigrationFailureKeepsSeatbeltUntilRetry(t *testing.T) {
 	after.ExecRoots, after.Env["TOOL"] = []string{tools}, tool
 	if exit := waitExitOf(t, start(t, runner, after), 5*time.Second); exit.Code != 0 {
 		t.Fatalf("UID launch with an explicit cache tool grant failed: %+v", exit)
+	}
+}
+
+func TestDarwinCacheMigrationKeepsAbandonedEntryPrivate(t *testing.T) {
+	if !darwinPlainJobs() {
+		t.Skip("requires the administrator-provisioned macOS job helper")
+	}
+	cacheRoot := t.TempDir()
+	parent := env.EnvironmentEntryParents(cacheRoot)[0]
+	partial := filepath.Join(parent, "interrupted")
+	if err := os.MkdirAll(partial, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(partial, "file"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(partial, 0311); err != nil {
+		t.Fatal(err)
+	}
+	ready := filepath.Join(parent, "ready")
+	if err := os.Mkdir(ready, 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(ready, ".myce-env.json")
+	if err := os.WriteFile(marker, []byte(`{"key":"ready"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runner := New(Config{Installed: true, EnvironmentCache: cacheRoot, PublicImages: env.PublicImageRoot(cacheRoot),
+		EnvironmentEntryParents: env.EnvironmentEntryParents(cacheRoot)})
+	cache := env.New(cacheRoot, nil, runner)
+	if err := cache.Remove(t.Context(), "interrupted"); err == nil {
+		t.Fatal("expected an unreadable, nonempty leftover from eviction")
+	}
+	leftovers, err := filepath.Glob(filepath.Join(parent, ".evict-*"))
+	if err != nil || len(leftovers) != 1 {
+		t.Fatalf("eviction did not leave the expected directory: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(leftovers[0], 0700) })
+	if err := cache.PruneRetired(t.Context()); err != nil {
+		t.Fatalf("abandoned eviction blocked migration: %v", err)
+	}
+	s := spec(t, `
+set -eu
+test "$(/usr/bin/id -u)" -ge 1073741824
+test -r "$READY"
+test ! -x "$ABANDONED"
+`)
+	s.PlainPayload, s.Env["ABANDONED"], s.Env["READY"] = true, leftovers[0], marker
+	s.ReadRoots = []string{ready}
+	if exit := waitExitOf(t, start(t, runner, s), 5*time.Second); exit.Code != 0 {
+		t.Fatalf("abandoned cache visible to a UID job: %+v", exit)
+	}
+}
+
+func TestDarwinCachePublicationProtectsLateSharedPython(t *testing.T) {
+	if !darwinPlainJobs() {
+		t.Skip("requires the administrator-provisioned macOS job helper")
+	}
+	cacheRoot := t.TempDir()
+	runner := New(Config{Installed: true, EnvironmentCache: cacheRoot, PublicImages: env.PublicImageRoot(cacheRoot),
+		EnvironmentEntryParents: env.EnvironmentEntryParents(cacheRoot)})
+	cache := env.New(cacheRoot, nil, runner)
+	if err := cache.PruneRetired(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	staged := t.TempDir()
+	if err := os.Mkdir(filepath.Join(staged, "bin"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staged, "bin", "python"), []byte("#!/bin/sh\nprintf late-python\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(staged, "bin", "python"), 0777); err != nil {
+		t.Fatal(err)
+	}
+	python := filepath.Join(cacheRoot, "python")
+	install := filepath.Join(python, "late-python")
+	if err := os.Rename(staged, install); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(install, "bin", "python")
+	act, err := cache.Prepare(t.Context(), contract.EnvRequest{Recipe: contract.EnvironmentRecipe{
+		Key: "retained", Build: []string{"/bin/sh", "-ec", `mkdir -p venv/bin; ln -s "$1" venv/bin/python`, "install", bin},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Release(act.Key)
+
+	s := spec(t, `
+set -eu
+test "$(/usr/bin/id -u)" -ge 1073741824
+test "$("$PYTHON")" = late-python
+if (printf changed > "$INTERPRETER") 2>/dev/null; then exit 51; fi
+`)
+	s.PlainPayload, s.Env["PYTHON"], s.Env["INTERPRETER"] = true, filepath.Join(act.Dir, "venv", "bin", "python"), bin
+	s.ReadRoots = []string{act.Dir, python}
+	s.ReadOnly = []string{cacheRoot}
+	if exit := waitExitOf(t, start(t, runner, s), 5*time.Second); exit.Code != 0 {
+		t.Fatalf("retained environment could not run its late interpreter read-only: %+v", exit)
 	}
 }
 
