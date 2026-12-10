@@ -126,6 +126,7 @@ type Attempt struct {
 
 	GrantedAt         time.Time                    `json:"granted_at"`
 	StartedAt         *time.Time                   `json:"started_at,omitempty"`
+	ExpiredAt         *time.Time                   `json:"expired_at,omitempty"` // result authority suspended until recovery or a later offer
 	EndedAt           *time.Time                   `json:"ended_at,omitempty"`
 	Phase             contract.AttemptPhase        `json:"phase,omitempty"`
 	Reported          bool                         `json:"reported,omitempty"` // a check-in has listed it
@@ -134,7 +135,6 @@ type Attempt struct {
 	Outcome           contract.Outcome             `json:"outcome,omitempty"`
 	Cause             *contract.Cause              `json:"cause,omitempty"`
 	Released          bool                         `json:"released,omitempty"`
-	LossReconciled    bool                         `json:"loss_reconciled,omitempty"` // release verified after a legacy silence-based loss
 	Kept              contract.FileManifest        `json:"kept,omitempty"`
 	ResultTransferred bool                         `json:"result_transferred,omitempty"` // the queue committed an ephemeral attempt result
 	Deletion          *contract.DeletionReceipt    `json:"deletion,omitempty"`
@@ -147,6 +147,9 @@ type Attempt struct {
 
 // Live reports whether the attempt may still hold its machine.
 func (a *Attempt) Live() bool { return !a.Released }
+
+// Executable reports whether this grant can still run and publish.
+func (a *Attempt) Executable() bool { return a.EndedAt == nil && a.ExpiredAt == nil }
 
 // StopOrder is a committed stop through the one move path.
 type StopOrder struct {

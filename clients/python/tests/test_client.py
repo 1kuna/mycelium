@@ -903,13 +903,20 @@ entries:
         self.assertEqual(caught.exception.status, 409)
         self.assertEqual(caught.exception.code, "submission_key_conflict")
 
+    def hold_dev_worker(self):
+        # Keep a compatible target registered while placement waits.
+        machine, = self.client.status()["hyphas"]
+        path = "/api/hosts/" + machine["id"] + "/maintenance"
+        self.client._call("POST", path, {"off": True})
+        self.addCleanup(self.client._call, "POST", path, {"off": False})
+
     def test_production_start_deadline(self):
+        self.hold_dev_worker()
         start_by = (datetime.now(timezone.utc) + timedelta(seconds=2)).isoformat(
             timespec="seconds").replace("+00:00", "Z")
         job = self.client.submit(self.spec(
             [sys.executable, "-c", "raise SystemExit('must not run')"],
-            priority="production", start_by=start_by,
-            needs={"memory_gb": 1, "platform": ["xpu"]}))
+            priority="production", start_by=start_by))
         failed = self.client.wait(job["id"], timeout=10)
         self.assertEqual(failed["state"], "failed")
         # Public status strips internal placement blockers from this diagnostic.
@@ -936,7 +943,8 @@ entries:
         self.assertEqual((caught.exception.status, caught.exception.code), (404, "job_unknown"))
 
     def test_status_cancel_timeout_auth(self):
-        job = self.client.submit(self.spec([sys.executable, "-c", "print('never')"], allowed_machines=["absent"]))
+        self.hold_dev_worker()
+        job = self.client.submit(self.spec([sys.executable, "-c", "print('never')"]))
         self.assertIn(job["id"], [j["id"] for j in self.client.list()])
         self.assertTrue(self.client.status()["hyphas"])
         self.assertTrue(self.client.status(sections="machines")["machines"])

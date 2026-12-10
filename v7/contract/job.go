@@ -600,6 +600,7 @@ var ErrCheckpointInvalid = errors.New("checkpoint generation is invalid")
 const (
 	CodeRequestInvalid     = "request_invalid"
 	CodeRequestStale       = "request_stale"
+	CodeCustodyPending     = "custody_pending"         // HTTP 503: reconcile the expired grant before retrying
 	CodeSubmissionConflict = "submission_key_conflict" // same key, different spec: HTTP 409
 	CodeSubmissionExpired  = "submission_key_expired"
 	CodeSubmissionInvalid  = "submission_key_invalid"

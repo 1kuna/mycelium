@@ -31,6 +31,8 @@ type record struct {
 	Setup       time.Duration             `json:"setup"`
 	Staging     time.Duration             `json:"staging"`
 	Staged      uint64                    `json:"staged_bytes"`
+	Released    bool                      `json:"released,omitempty"`  // exact exit proof waiting for acknowledgement
+	Preserved   bool                      `json:"preserved,omitempty"` // keep the attempt folder during release
 	PrivateData bool                      `json:"private_data,omitempty"`
 	Deletion    *contract.DeletionReceipt `json:"deletion,omitempty"` // unset time means deletion is pending
 	// LogBase is the log spool's length when the tree started: what came
@@ -182,13 +184,27 @@ func (w *worker) recover(ctx context.Context) error {
 	w.reportOrphans(recs)
 	holds := map[contract.AttemptRef]func(){}
 	for _, rec := range recs {
-		if rec.Custody != nil && rec.Result == nil {
+		if !rec.Released && rec.Custody != nil && rec.Result == nil {
 			holds[rec.Ref] = w.cfg.Envs.HoldRecovered()
 		}
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for _, rec := range recs {
+		if rec.Released {
+			if rec.Preserved {
+				if err := w.preserveAttempt(rec.Dirs.Root, "exit or result custody unconfirmed"); err != nil {
+					log.Printf("worker: preserved %s; receipt: %v", rec.Dirs.Root, err)
+				}
+			} else if err := removeAttemptTree(rec.Dirs.Root); err != nil {
+				return err
+			}
+			w.prevSession = rec.Session
+			a := w.newAttempt(contract.Launch{Ref: rec.Ref}, rec)
+			a.phase = contract.PhaseReleased
+			w.attempts[rec.Ref] = a
+			continue
+		}
 		if rec.Deletion != nil {
 			w.prevSession = rec.Session
 			a := w.newAttempt(contract.Launch{Ref: rec.Ref}, rec)
@@ -241,15 +257,9 @@ func (w *worker) recover(ctx context.Context) error {
 			if err := w.preserveAttempt(rec.Dirs.Root, "tree could not be adopted; custody retained"); err != nil {
 				log.Printf("worker: preserved %s; receipt: %v", rec.Dirs.Root, err)
 			}
-			// An omitted report proves release to the queue. Keep reporting
-			// this record unless the runtime can prove the whole tree is gone.
-			if runner, ok := w.cfg.Runner.(interface{ Exited(contract.Custody) bool }); ok && runner.Exited(*rec.Custody) {
-				holds[rec.Ref]()
-				continue
-			}
 			w.prevSession = rec.Session
 			a := w.newAttempt(rec.Launch, rec)
-			a.phase = contract.PhaseRecovering
+			a.phase, a.recoveredHold = contract.PhaseRecovering, holds[rec.Ref]
 			w.attempts[rec.Ref] = a
 			continue
 		}
@@ -294,4 +304,47 @@ func (w *worker) recover(ctx context.Context) error {
 		}()
 	}
 	return nil
+}
+
+// checkRecoveredExits asks the runtime about custody it could not adopt.
+// Preserve the record until exact exit; the release then travels through
+// the same check-in path even when the tree was already gone at startup.
+func (w *worker) checkRecoveredExits() {
+	runner, ok := w.cfg.Runner.(interface{ Exited(contract.Custody) bool })
+	if !ok {
+		return
+	}
+	w.mu.Lock()
+	pending := map[*attempt]contract.Custody{}
+	for _, a := range w.attempts {
+		if a.phase == contract.PhaseRecovering {
+			pending[a] = *a.rec.Custody
+		}
+	}
+	w.mu.Unlock()
+	for a, custody := range pending {
+		if !runner.Exited(custody) {
+			continue
+		}
+		w.mu.Lock()
+		w.rememberRelease(a, true)
+		a.phase = contract.PhaseReleased
+		hold := a.recoveredHold
+		a.recoveredHold = nil
+		w.mu.Unlock()
+		hold()
+		w.poke()
+	}
+}
+
+// rememberRelease replaces the launch payload with an exact exit receipt.
+// A re-exec before the check-in acknowledgement can resend that receipt.
+// Caller holds w.mu.
+func (w *worker) rememberRelease(a *attempt, preserve bool) {
+	rec := record{Ref: a.ref, Dirs: a.dirs, Session: a.rec.Session, Released: true, Preserved: preserve}
+	if err := writeRecord(w.cfg.Node.StateRoot, rec); err != nil {
+		log.Printf("worker: %v: write release custody: %v", a.ref, err)
+		return
+	}
+	a.rec = rec
 }

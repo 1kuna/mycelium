@@ -36,8 +36,9 @@ type Control struct {
 }
 
 type Reading struct {
-	Attempt contract.AttemptReading
-	Started time.Time
+	Attempt  contract.AttemptReading
+	Started  time.Time
+	LiveTree bool
 }
 
 type Guest struct {

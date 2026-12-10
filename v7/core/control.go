@@ -158,7 +158,7 @@ func (q *Queue) pauseJob(id string, r contract.PauseJobRequest) (string, error) 
 		wj.Pause = &pause
 		wj.PauseRevision++
 		a := w.attempt(store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}))
-		if a != nil && a.EndedAt == nil {
+		if a != nil && a.Executable() {
 			a.Stop = &store.StopOrder{Cause: contract.StopPause, Save: j.Spec.Resumable, Grace: q.grace(j, a.Machine), At: w.now}
 			wj.State = contract.StateStopping
 		}
@@ -303,7 +303,7 @@ func (q *Queue) leave(w *txn, machine string, now bool) bool {
 	w.machine(machine).Leaving = true
 	waiting := false
 	for id, a := range q.attempts {
-		if a.Machine != machine || a.EndedAt != nil || a.Stop != nil {
+		if a.Machine != machine || !a.Executable() || a.Stop != nil {
 			continue
 		}
 		j := q.jobs[a.Ref.Job]
@@ -364,7 +364,7 @@ func (q *Queue) SetHostOff(ctx context.Context, r contract.HostOff) (contract.Ho
 			return nil
 		}
 		for id, a := range q.attempts {
-			if a.Machine == r.Machine && a.EndedAt == nil && a.Stop == nil && (r.Device == "" || containsString(a.Devices, r.Device)) {
+			if a.Machine == r.Machine && a.Executable() && a.Stop == nil && (r.Device == "" || containsString(a.Devices, r.Device)) {
 				q.stop(w, w.attempt(id), contract.StopOff)
 			}
 		}

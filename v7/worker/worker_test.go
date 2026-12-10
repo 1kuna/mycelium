@@ -798,6 +798,7 @@ func TestStaleStopsAndPreserves(t *testing.T) {
 	for _, xpu := range []bool{false, true} {
 		t.Run(fmt.Sprint("xpu=", xpu), func(t *testing.T) {
 			h := newHarness(t)
+			h.api.custodyProofs = xpu
 			h.w.mu.Lock()
 			h.w.inventory.Devices = append(h.w.inventory.Devices, contract.Device{ID: "fake:1", Platform: "fake", Selector: "1"})
 			h.w.mu.Unlock()
@@ -810,7 +811,7 @@ func TestStaleStopsAndPreserves(t *testing.T) {
 			h.cycle()
 			h.until(h.phase(ref1, contract.PhaseRunning), false)
 			root := h.runner.spec(0).Dirs.Root
-			h.api.push(contract.CheckinReply{Stale: []contract.AttemptRef{ref1}})
+			h.api.push(contract.CheckinReply{Stale: []contract.AttemptRef{ref1}, CustodyProofs: xpu})
 			h.cycle()
 			p := h.runner.proc(0)
 			term, killed, _, _ := p.state()
@@ -837,7 +838,17 @@ func TestStaleStopsAndPreserves(t *testing.T) {
 				if _, err := os.Stat(root); err != nil {
 					t.Fatal("cleaned before the XPU tree exited")
 				}
+				h.api.setOffline(true)
 				p.exit(contract.Exit{Code: 0})
+				h.until(h.phase(ref1, contract.PhaseReleased), false)
+				// Restart after cooperative exit but before the queue can
+				// acknowledge release. The record must survive re-exec.
+				h.restart()
+				h.api.setOffline(false)
+				h.cycle()
+				if r, ok := h.report(ref1); !ok || r.Phase != contract.PhaseReleased {
+					t.Fatalf("lost release evidence on re-exec: %+v", r)
+				}
 			}
 			h.until(h.gone(ref1), false)
 			if _, err := os.Stat(root); err != nil {

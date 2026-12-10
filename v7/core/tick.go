@@ -9,25 +9,28 @@ import (
 	"mycelium/v7/store"
 )
 
-// Tick runs the clocked decisions, then a plan pass: machines past their
-// measured check-in allowance are marked silent, stops past their grace escalate to
-// kill, give_up_at and production start windows fail visibly, timed pauses
-// end, and history older than retention is pruned.
+// Tick applies custody expiry and clocked stops, then replans.
 func (q *Queue) Tick(ctx context.Context) error {
 	q.mu.Lock()
-	silent := q.tickMachines(q.clock.Now())
+	var lost []machineLoss
 	err := q.tx(func(w *txn) error {
+		lost = q.tickMachines(w)
 		q.tickStops(w)
 		q.tickJobs(w)
 		return nil
 	})
+	if err == nil {
+		for _, l := range lost {
+			q.machines[l.machine].lost = true
+		}
+	}
 	q.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	for _, l := range silent {
-		log.Printf("queue: machine %q silent: last check-in %v, last contact %v, deadline %v (allowance %s)",
-			l.machine, l.lastSeen.UTC(), l.contact.UTC(), l.deadline.UTC(), l.allowance)
+	for _, l := range lost {
+		log.Printf("queue: machine %q lost: last check-in %v, last contact %v, deadline %v",
+			l.machine, l.lastSeen.UTC(), l.contact.UTC(), l.deadline.UTC())
 	}
 	if err := q.prune(); err != nil {
 		return err
@@ -35,51 +38,67 @@ func (q *Queue) Tick(ctx context.Context) error {
 	return q.planPass()
 }
 
-type machineSilence struct {
+type machineLoss struct {
 	machine                     string
 	lastSeen, contact, deadline time.Time
-	allowance                   time.Duration
 }
 
-// tickMachines marks silent machines unavailable for new work. Silence
-// leaves every grant in custody until the worker accounts for it, including
-// grants the worker was still staging or preparing as it re-executed.
-// If most machines go quiet at once, the queue waits before marking them.
-func (q *Queue) tickMachines(now time.Time) []machineSilence {
-	var past []machineSilence
+// tickMachines expires execution grants. Physical reservations remain
+// until exact release. A majority outage gets one extra recovery window.
+func (q *Queue) tickMachines(w *txn) []machineLoss {
+	var past []machineLoss
 	q.contactMu.Lock()
-	for _, m := range q.machines {
-		since, allowance := q.lossWindow(m)
-		arrived := q.contacts[m.rec.ID].arrived
-		if arrived.After(since) {
-			since = arrived
-		}
-		if deadline := since.Add(allowance); now.After(deadline) {
-			past = append(past, machineSilence{m.rec.ID, m.lastSeen, arrived, deadline, allowance})
+	for id, m := range q.machines {
+		arrived := q.contacts[id].arrived
+		since := maxTime(q.openedAt, m.lastSeen, arrived)
+		deadline := since.Add(machineLossGrace)
+		if !w.now.Before(deadline) {
+			past = append(past, machineLoss{id, m.lastSeen, arrived, deadline})
 		}
 	}
 	q.contactMu.Unlock()
-	if len(q.machines) >= 2 && 2*len(past) > len(q.machines) {
+	widespread := len(q.machines) >= 2 && 2*len(past) > len(q.machines)
+	var lost []machineLoss
+	for _, l := range past {
+		if widespread {
+			l.deadline = l.deadline.Add(machineLossGrace)
+		}
+		if m := q.machines[l.machine]; !m.lost && !w.now.Before(l.deadline) {
+			lost = append(lost, l)
+		}
+	}
+	if len(lost) == 0 {
 		return nil
 	}
-	silent := past[:0]
-	for _, l := range past {
-		m := q.machines[l.machine]
-		if m.lost {
-			continue
-		}
-		silent = append(silent, l)
-		m.lost = true
+	machines := make(map[string]bool, len(lost))
+	for _, l := range lost {
+		machines[l.machine] = true
 	}
-	return silent
+	for id, a := range q.attempts {
+		if machines[a.Machine] && a.Executable() {
+			q.expireGrant(w, w.attempt(id))
+		}
+	}
+	return lost
+}
+
+func maxTime(a, b, c time.Time) time.Time {
+	if b.After(a) {
+		a = b
+	}
+	if c.After(a) {
+		a = c
+	}
+	return a
 }
 
 // tickStops escalates a stop that outlived its grace and one control window
 // to a kill. XPU attempts are cooperative and never killed.
 func (q *Queue) tickStops(w *txn) {
-	for id, a := range q.attempts {
+	for id := range q.attempts {
+		a := w.attemptOr(id)
 		s := a.Stop
-		if s == nil || s.Kill || a.EndedAt != nil || a.Target.Platform == "xpu" {
+		if s == nil || s.Kill || !a.Executable() || a.Target.Platform == "xpu" {
 			continue
 		}
 		if w.now.After(s.At.Add(s.Grace + q.window(a.Machine))) {
@@ -132,7 +151,7 @@ func (q *Queue) startMissed(w *txn, j *store.Job) bool {
 		return false
 	}
 	a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}))
-	if a == nil || a.EndedAt != nil {
+	if a == nil || !a.Executable() {
 		return true
 	}
 	if a.Phase == contract.PhaseRecovering {

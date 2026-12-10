@@ -426,30 +426,25 @@ the [move path](#moving-work). For work that can't save, it asks whether to wait
 or to stop and requeue; `--now` stops everything. Workers pull jobs, so no
 per-machine waiting list needs cleaning up.
 
-**Sudden loss** (unplugged, asleep without notice, network drop). After a measured
-check-in allowance with no contact, the queue stops assigning the machine work.
-Existing grants stay with that worker until it reports their fate. If it confirms
-the tree is gone without a result, saving jobs resume from their last save and
-others start over. Experiments and deadline jobs fail after three
-counted infrastructure losses; production requeues at most twice, then fails
-with `infrastructure_retries_exhausted`. Planned stops count toward neither.
-See [adaptive worker loss](status.md#queue-restart-grace)
-and [retries and start windows](scheduling.md).
+**Sudden loss** (unplugged, asleep without notice, network drop). The
+[custody deadline](v7/custody-model.md) lets saving jobs resume from their
+last accepted save and other jobs start over on a reachable machine.
+Experiments and deadline jobs fail after three counted infrastructure losses.
+Production requeues at most twice, then fails with
+`infrastructure_retries_exhausted`. Planned stops spend neither budget.
+See [retries and start windows](scheduling.md).
 
-**Power and network loss are normal.** Nothing durable is lost and uncertainty
-is never treated as release.
+**Power and network loss are normal.**
 
-- The queue's database is fully on disk before it confirms anything. After a
-  restart, a worker's silence leaves its attempt custody intact.
-- A restarted worker adopts its trees. It reports unresolved custody when it
-  cannot adopt a tree or verify that it exited.
-- A worker that loses the network keeps running its jobs, keeps their logs and
-  results, starts nothing new and sends everything on reconnect.
-- If most workers go quiet at once, the queue treats it as a network problem and
-  waits rather than requeueing everything.
-- A network split can briefly leave one job on two machines. On reconnect the
-  copy with the newest complete save (or the current attempt) keeps running and
-  the other stops.
+- The queue commits custody to disk before confirming it. Its listener
+  gives workers a full window to reconnect after a restart.
+- A restarted worker adopts its trees and reports any unresolved custody.
+- A worker cut off from the queue keeps running its jobs and buffers logs
+  and results. It starts new work when the queue sends a directive.
+- The queue allows extra time during a widespread outage. Once a peer's
+  replacement start is offered, a returning original goes through the
+  normal stop path. The original machine retains its reservation until
+  the custodian proves release.
 - Unreachable storage holds jobs that need it, with a status reason; local-only
   progress never passes for portable progress.
 

@@ -49,17 +49,19 @@ const (
 )
 
 type AttemptReport struct {
-	Ref          AttemptRef         `json:"ref"`
-	Phase        AttemptPhase       `json:"phase"`
-	StopKind     StopCause          `json:"stop_kind,omitempty"`
-	MemoryAtStop *MemoryStopReading `json:"memory_at_stop,omitempty"`
-	Stopping     bool               `json:"stopping,omitempty"`   // the worker already initiated a stop
-	Started      bool               `json:"started"`              // the command itself began; the queue reads StartedAt
-	StartedAt    *time.Time         `json:"started_at,omitempty"` // when it began, by the worker's clock: the queue's only evidence of a start, and how it judges a start window
-	Cause        *Cause             `json:"cause,omitempty"`
-	Checkpoint   *FileCheckpoint    `json:"checkpoint,omitempty"`   // newest local generation not yet accepted
-	PrivateData  bool               `json:"private_data,omitempty"` // this worker staged all data under the attempt root
-	Deletion     *DeletionReceipt   `json:"deletion,omitempty"`
+	Ref            AttemptRef         `json:"ref"`
+	LiveTree       bool               `json:"live_tree,omitempty"`       // the runtime checked its exact process identity
+	CustodySession string             `json:"custody_session,omitempty"` // session on the durable attempt record
+	Phase          AttemptPhase       `json:"phase"`
+	StopKind       StopCause          `json:"stop_kind,omitempty"`
+	MemoryAtStop   *MemoryStopReading `json:"memory_at_stop,omitempty"`
+	Stopping       bool               `json:"stopping,omitempty"`   // the worker already initiated a stop
+	Started        bool               `json:"started"`              // the command itself began; the queue reads StartedAt
+	StartedAt      *time.Time         `json:"started_at,omitempty"` // when it began, by the worker's clock: the queue's only evidence of a start, and how it judges a start window
+	Cause          *Cause             `json:"cause,omitempty"`
+	Checkpoint     *FileCheckpoint    `json:"checkpoint,omitempty"`   // newest local generation not yet accepted
+	PrivateData    bool               `json:"private_data,omitempty"` // this worker staged all data under the attempt root
+	Deletion       *DeletionReceipt   `json:"deletion,omitempty"`
 	// ApplicationProgress is the job's own progress file, as last read.
 	ApplicationProgress *ProgressReport `json:"application_progress,omitempty"`
 }
@@ -91,16 +93,19 @@ type DeletionReceipt struct {
 
 // CheckinReply carries directives. Directives are idempotent by Ref.
 type CheckinReply struct {
-	DeletionAcks []AttemptRef      `json:"deletion_acks,omitempty"`
-	Directives   []Directive       `json:"directives"`
-	Period       time.Duration     `json:"period"`            // next check-in, measured from queue load
-	Off          string            `json:"off,omitempty"`     // host maintenance reason
-	Leaving      bool              `json:"leaving,omitempty"` // myce leave: the worker exits once it holds nothing
-	Release      *ReleaseTarget    `json:"release,omitempty"`
-	Stale        []AttemptRef      `json:"stale,omitempty"`     // reported attempts the queue does not own: kill and clean
-	Needed       map[string]string `json:"needed,omitempty"`    // protected cache key -> highest class or extension
-	DiskNeed     map[string]uint64 `json:"disk_need,omitempty"` // volume ID -> bytes wanted above the floor
-	Tools        []string          `json:"tools,omitempty"`     // every needs.tools name of live jobs; the worker reports which it has in Inventory.Tools
+	ReleaseAcks   []AttemptRef      `json:"release_acks,omitempty"`   // exact releases committed by the queue
+	CleanupOnly   bool              `json:"cleanup_only,omitempty"`   // for a displaced session without machine authority
+	CustodyProofs bool              `json:"custody_proofs,omitempty"` // supports LiveTree and CustodySession
+	DeletionAcks  []AttemptRef      `json:"deletion_acks,omitempty"`
+	Directives    []Directive       `json:"directives"`
+	Period        time.Duration     `json:"period"`            // next check-in, measured from queue load
+	Off           string            `json:"off,omitempty"`     // host maintenance reason
+	Leaving       bool              `json:"leaving,omitempty"` // myce leave: the worker exits once it holds nothing
+	Release       *ReleaseTarget    `json:"release,omitempty"`
+	Stale         []AttemptRef      `json:"stale,omitempty"`     // reported attempts the queue does not own: stop and clean
+	Needed        map[string]string `json:"needed,omitempty"`    // protected cache key -> highest class or extension
+	DiskNeed      map[string]uint64 `json:"disk_need,omitempty"` // volume ID -> bytes wanted above the floor
+	Tools         []string          `json:"tools,omitempty"`     // every needs.tools name of live jobs; the worker reports which it has in Inventory.Tools
 
 	PrepareKey string             `json:"prepare_key,omitempty"` // this worker's next ranked environment build
 	Recipe     *EnvironmentRecipe `json:"recipe,omitempty"`      // omitted when the worker already holds PrepareKey

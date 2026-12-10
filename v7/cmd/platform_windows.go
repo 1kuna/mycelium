@@ -82,7 +82,7 @@ func runPlatformWorker(ctx context.Context, cfg dev.WorkerConfig) (err error) {
 	}
 	defer guest.Close()
 	cfg.Upgrade = nil // Windows binaries are upgraded by the installer while Off.
-	cfg.Runner = &wsl.Runner{Native: runtime.New(runtime.Config{StateRoot: n.StateRoot}), Guest: guest}
+	cfg.Runner = &wsl.Runner{Native: runtime.New(runtime.Config{StateRoot: n.StateRoot}), Guest: guest, Clock: cfg.Clock}
 	cfg.Prober = wsl.Probe{Prober: cfg.Prober, Guest: guest}
 	bound := make(chan struct{})
 	cfg.Bound = func() { close(bound) }

@@ -121,7 +121,7 @@ func qualifyWindows(ctx context.Context, n contract.NodeConfig) (err error) {
 
 	// One worker announces both lanes using the same production assembly.
 	n = windowsTrialNode(root)
-	r := &wsl.Runner{Native: runtime.New(runtime.Config{StateRoot: n.StateRoot}), Guest: guest}
+	r := &wsl.Runner{Native: runtime.New(runtime.Config{StateRoot: n.StateRoot}), Guest: guest, Clock: contract.SystemClock{}}
 	p := wsl.Probe{Prober: probe.Local(n), Guest: guest}
 	c, cfg, closeTrial, err := windowsTrial(root, n, r, p)
 	if err != nil {

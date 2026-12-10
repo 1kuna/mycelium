@@ -43,21 +43,22 @@ type attempt struct {
 	envKeys []string // holds acquired by this worker process
 
 	// Guarded by worker.mu.
-	rec         record
-	phase       contract.AttemptPhase
-	mainAt      *time.Time // when the command itself began (Process.Started); nil until it has
-	cause       *contract.Cause
-	proc        contract.Process
-	stop        *stopReq
-	frozenAt    time.Time
-	reading     contract.AttemptReading
-	progress    *contract.ProgressReport
-	checkpoint  *contract.FileCheckpoint
-	settled     bool // the queue has the result
-	cleaning    bool // end has begun: nothing reads the attempt's files any more
-	letGo       bool // stale, slept or released while held: clean, then forget
-	keepReport  bool // report "released" until a check-in acknowledges it
-	releaseOnce sync.Once
+	rec           record
+	phase         contract.AttemptPhase
+	mainAt        *time.Time // when the command itself began (Process.Started); nil until it has
+	cause         *contract.Cause
+	proc          contract.Process
+	stop          *stopReq
+	frozenAt      time.Time
+	reading       contract.AttemptReading
+	progress      *contract.ProgressReport
+	checkpoint    *contract.FileCheckpoint
+	settled       bool // the queue has the result
+	cleaning      bool // end has begun: nothing reads the attempt's files any more
+	letGo         bool // stale, slept or released while held: clean, then forget
+	keepReport    bool // report "released" until a check-in acknowledges it
+	releaseOnce   sync.Once
+	recoveredHold func() // environment hold while an unadopted tree may still exist
 }
 
 func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
@@ -143,7 +144,9 @@ func (w *worker) startLocked(l contract.Launch) {
 func (w *worker) life(a *attempt) {
 	defer w.wg.Done()
 	res := a.rec.Result
-	if res == nil && a.proc == nil {
+	// A pre-start record can be replayed once the first full check-in
+	// reconciles it. A stale reply cancels it before this session can run.
+	if res == nil && a.proc == nil && w.awaitBound(a.ctx) && a.ctx.Err() == nil {
 		res = w.launch(a)
 	}
 	if res == nil && a.proc != nil {
@@ -911,6 +914,12 @@ func (w *worker) end(a *attempt) {
 		w.finishDeletion(a)
 		return
 	}
+	w.mu.Lock()
+	if a.dirs.Root != "" && w.custodyProofs {
+		a.keepReport = true
+		w.rememberRelease(a, keep)
+	}
+	w.mu.Unlock()
 	switch {
 	case a.dirs.Root == "":
 	case keep:
@@ -924,10 +933,12 @@ func (w *worker) end(a *attempt) {
 			return
 		}
 	}
-	if err := removeRecord(w.cfg.Node.StateRoot, a.ref); err != nil {
-		log.Printf("worker: %v: custody record: %v", a.ref, err)
-	}
 	w.mu.Lock()
+	if !a.rec.Released {
+		if err := removeRecord(w.cfg.Node.StateRoot, a.ref); err != nil {
+			log.Printf("worker: %v: custody record: %v", a.ref, err)
+		}
+	}
 	if a.keepReport {
 		a.phase, a.cause, a.checkpoint = contract.PhaseReleased, nil, nil
 	} else if w.attempts[a.ref] == a {

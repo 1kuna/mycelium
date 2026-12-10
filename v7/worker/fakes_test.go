@@ -41,14 +41,15 @@ func (e *events) all() []string {
 type fakeAPI struct {
 	ev *events
 
-	mu       sync.Mutex
-	offline  bool
-	replies  []contract.CheckinReply // consumed in order; empty => an empty reply
-	drop     int                     // the next n replies are lost after the queue saw the check-in
-	checkins []contract.Checkin
-	results  []contract.AttemptResult
-	logs     []string
-	stale    map[contract.AttemptRef]bool // Complete and logs refused as stale
+	mu            sync.Mutex
+	custodyProofs bool
+	offline       bool
+	replies       []contract.CheckinReply // consumed in order; empty => an empty reply
+	drop          int                     // the next n replies are lost after the queue saw the check-in
+	checkins      []contract.Checkin
+	results       []contract.AttemptResult
+	logs          []string
+	stale         map[contract.AttemptRef]bool // Complete and logs refused as stale
 	// session is the one the queue holds this machine's attempts under, as
 	// core does: a new session takes over only when it names this one as
 	// its previous session. Reports under any other session are stale.
@@ -76,6 +77,14 @@ func (f *fakeAPI) Checkin(_ context.Context, c contract.Checkin) (contract.Check
 	var r contract.CheckinReply
 	if len(f.replies) > 0 {
 		r, f.replies = f.replies[0], f.replies[1:]
+	}
+	r.CustodyProofs = r.CustodyProofs || f.custodyProofs
+	if r.CustodyProofs {
+		for _, a := range c.Attempts {
+			if a.Phase == contract.PhaseReleased && a.Deletion == nil {
+				r.ReleaseAcks = append(r.ReleaseAcks, a.Ref)
+			}
+		}
 	}
 	if f.drop > 0 {
 		f.drop--
