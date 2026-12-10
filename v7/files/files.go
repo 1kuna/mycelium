@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
@@ -133,6 +134,10 @@ func treeBytes(path string) uint64 {
 // writeAtomic writes data to path through a synced temporary file and a
 // rename, then syncs the folder: a reader sees the old bytes or the new.
 func writeAtomic(path string, data []byte) error {
+	return writeAtomicAt(path, data, time.Time{})
+}
+
+func writeAtomicAt(path string, data []byte, mtime time.Time) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".myce-*.tmp")
 	if err != nil {
 		return err
@@ -141,6 +146,12 @@ func writeAtomic(path string, data []byte) error {
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
 		return err
+	}
+	if !mtime.IsZero() {
+		if err := os.Chtimes(tmp.Name(), mtime, mtime); err != nil {
+			tmp.Close()
+			return err
+		}
 	}
 	if err := tmp.Sync(); err != nil {
 		tmp.Close()

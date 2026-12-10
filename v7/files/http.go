@@ -76,6 +76,12 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f, info, gone, err := s.find(sha, -1)
+	var storage *contract.APIError
+	if r.Method == http.MethodHead && errors.As(err, &storage) && storage.Code == contract.CodeFileStoreUnavailable {
+		// Senders with the bytes can restore a hot copy. GET still
+		// reports the outage to callers who need the queue's copy.
+		err = nil
+	}
 	if f != nil {
 		defer f.Close()
 	}
@@ -122,7 +128,8 @@ func (s *Store) servePreflight(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ok, err := s.present(ref.SHA256, ref.SizeBytes)
-		if err != nil {
+		var api *contract.APIError
+		if err != nil && !(errors.As(err, &api) && api.Code == contract.CodeFileStoreUnavailable) {
 			writeFailure(w, err)
 			return
 		}
@@ -192,7 +199,7 @@ func (s *Store) serveUploads(w http.ResponseWriter, r *http.Request) {
 	case !validSHA(sha):
 		writeError(w, http.StatusBadRequest, "file_upload_invalid", "invalid upload request")
 	case r.Method == http.MethodHead:
-		st, err := s.lookupUpload(sha)
+		st, err := s.uploadOffset(sha)
 		if err != nil {
 			uploadReadFailure(w, err)
 			return
@@ -206,6 +213,38 @@ func (s *Store) serveUploads(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "file_upload_method_unsupported", "upload method is not supported")
 	}
+}
+
+func (s *Store) uploadOffset(sha string) (uploadState, error) {
+	lock := &s.states[shardNumber(sha)]
+	lock.Lock()
+	defer lock.Unlock()
+	if s.uploadRestoring(sha) {
+		return uploadState{}, unavailable()
+	}
+	return s.readUploadLocked(sha)
+}
+
+func (s *Store) uploadRestoring(sha string) bool {
+	if s.cold == nil {
+		return false
+	}
+	_, pending := s.cold.uploads.Load(sha)
+	return pending
+}
+
+// Recheck after acquiring the writer in case the maintenance pass discovered
+// this legacy digest while the request was waiting for an older writer.
+func (s *Store) acquireUpload(ctx context.Context, sha string) (context.Context, func(), error) {
+	if s.uploadRestoring(sha) {
+		return nil, nil, unavailable()
+	}
+	ctx, release, err := s.acquire(ctx, sha)
+	if err == nil && s.uploadRestoring(sha) {
+		release()
+		return nil, nil, unavailable()
+	}
+	return ctx, release, err
 }
 
 func uploadReadFailure(w http.ResponseWriter, err error) {
@@ -245,14 +284,14 @@ func (s *Store) create(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "file_upload_invalid", "invalid upload request")
 		return
 	}
-	_, release, err := s.acquire(r.Context(), ref.SHA256)
+	_, release, err := s.acquireUpload(r.Context(), ref.SHA256)
 	if err != nil {
 		writeFailure(w, err)
 		return
 	}
 	defer release()
 	w.Header().Set("Location", uploadsPath+ref.SHA256)
-	if ok, err := s.present(ref.SHA256, ref.SizeBytes); err != nil || ok {
+	if ok, err := s.presentLocal(ref.SHA256, ref.SizeBytes); err != nil || ok {
 		if err != nil {
 			writeFailure(w, err)
 			return
@@ -284,7 +323,7 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 		writeError(w, http.StatusBadRequest, "file_upload_invalid", "invalid upload request")
 		return
 	}
-	ctx, release, err := s.acquire(r.Context(), sha)
+	ctx, release, err := s.acquireUpload(r.Context(), sha)
 	if err != nil {
 		writeFailure(w, err)
 		return
@@ -303,10 +342,6 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 			<-cut
 		}
 	}()
-	if err := s.moveUpload(sha); err != nil {
-		writeFailure(w, err)
-		return
-	}
 	st, err := s.readUpload(sha)
 	if err != nil {
 		uploadReadFailure(w, err)
@@ -320,9 +355,11 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 		writeError(w, http.StatusRequestEntityTooLarge, "file_upload_size_exceeded", "upload exceeds its declared size")
 		return
 	}
-	if st, err = s.appendUpload(st, r.Body); err != nil {
-		writeFailure(w, err)
-		return
+	if st.Offset < st.Size {
+		if st, err = s.appendUpload(st, r.Body); err != nil {
+			writeFailure(w, err)
+			return
+		}
 	}
 	if st.Offset == st.Size {
 		if err := s.finishUpload(st); err != nil {

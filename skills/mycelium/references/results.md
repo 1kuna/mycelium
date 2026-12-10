@@ -22,6 +22,8 @@ a failed attempt publishes them as `kept/NAME`, fetched with
 
 `myce file get` verifies downloaded bytes before publishing the destination.
 `myce file put FILE` uploads a blob. Add `--project NAME` to upload it as that project's.
+If the queue’s cold copy is unavailable and you still have the file,
+uploading it again can restore a hot copy.
 
 ## Retention
 

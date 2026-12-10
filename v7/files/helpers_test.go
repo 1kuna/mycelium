@@ -88,10 +88,11 @@ func newFakeQueue(clock contract.Clock) *fakeQueue {
 	return &fakeQueue{clock: clock, uploaded: map[string]time.Time{}, held: map[string]bool{}, condemned: map[string]bool{}}
 }
 
-func (q *fakeQueue) stored(ref contract.FileRef) {
+func (q *fakeQueue) stored(ref contract.FileRef) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.uploaded[ref.SHA256] = q.clock.Now()
+	return nil
 }
 
 func (q *fakeQueue) FinishFileSweep(_ context.Context, removed []contract.FileRef) error {

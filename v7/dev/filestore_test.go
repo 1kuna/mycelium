@@ -6,13 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"mycelium/v7/api"
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 )
 
 func TestQueueFileStoreConfigurationSurvivesRestart(t *testing.T) {
@@ -27,7 +30,11 @@ func TestQueueFileStoreConfigurationSurvivesRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := QueueConfig{DB: db, Clock: contract.NewFakeClock(time.Now()), FileStore: c}
+	const credential = "file-store-test"
+	cfg := QueueConfig{
+		DB: db, Clock: contract.NewFakeClock(time.Now()), FileStore: c,
+		API: api.Options{Token: credential},
+	}
 	q, err := NewQueue(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -50,6 +57,7 @@ func TestQueueFileStoreConfigurationSurvivesRestart(t *testing.T) {
 	// A bare mountpoint must not prevent the database/control loop from
 	// starting or turn a file-backed submission into an unknown digest.
 	cfg.FileStore.Mount = filepath.Dir(shared)
+	cfg.FileStore.Migrate = true
 	q, err = NewQueue(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -65,5 +73,49 @@ func TestQueueFileStoreConfigurationSurvivesRestart(t *testing.T) {
 	var e *contract.APIError
 	if !errors.As(err, &e) || e.Status != http.StatusServiceUnavailable || e.Code != contract.CodeFileStoreUnavailable {
 		t.Fatalf("outage must defer file-backed submit: %v", err)
+	}
+
+	// The cold-only copy is indexed but the share is unavailable.
+	server := httptest.NewServer(q.Handler)
+	defer server.Close()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/api/files/blobs/"+ref.SHA256, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+credential)
+	res, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("cold-only GET during outage = %d", res.StatusCode)
+	}
+
+	for _, tc := range []struct{ name, data string }{
+		{"restage indexed blob", data},
+		{"publish unrelated blob", "new bytes during outage"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := filepath.Join(t.TempDir(), "input")
+			if err := os.WriteFile(source, []byte(tc.data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.Open(source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			ref := contract.FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(tc.data))), SizeBytes: int64(len(tc.data))}
+			uploadCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			if got, err := files.NewTransfer(server.URL, credential, server.Client()).Put(uploadCtx, f); err != nil || got != ref {
+				t.Fatalf("upload during outage: %v, %v", got, err)
+			}
+			hot := filepath.Join(local, "blobs", ref.SHA256[:2], ref.SHA256)
+			if got, err := os.ReadFile(hot); err != nil || string(got) != tc.data {
+				t.Fatalf("new hot upload has %q, %v", got, err)
+			}
+		})
 	}
 }

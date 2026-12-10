@@ -310,41 +310,69 @@ A queue still running a build from before #2916 has no self-upgrade.
 Install the deployed build on it once with `myce install queue`. Every later
 deploy converges on its own.
 
-### Move a v7 queue file store
+### Configure a v7 queue cold tier
 
-The queue keeps its database on local disk. To place new verified blobs and
-resumable uploads on a mounted share, create a dedicated store directory
-on that share, containing `blobs/`, `uploads/` and `tmp/`. Write
-`file-store.json` beside the queue database with the private paths:
+The queue keeps its database, uploads and newly published blobs on its local
+disk. A Linux queue can use a dedicated mounted directory for cold immutable
+blobs. Create the directory on the share and write `file-store.json` beside
+the queue database with the private paths:
 
 ```json
 {
   "root": "/absolute/mount/queue-store",
   "mount": "/absolute/mount",
-  "min_free_bytes": 0,
-  "migrate": true
+  "min_free_bytes": 0
 }
 ```
 
-Without this file, the queue keeps its store beside the database. Set
-`mount` for shared storage so a missing mount cannot turn into writes to
-the queue host's local disk. A zero `min_free_bytes` uses the destination
-volume's normal floor. Set a larger floor when other services on that
-volume need more free space.
+Without a mount, the queue uses local storage only, in `root` when specified
+or beside the database. A zero `min_free_bytes` uses the configured volume's
+normal floor. For a cold tier this setting applies to the share. Local
+admission still uses the queue host's volume floor.
 
-The queue reads the settings at startup, including when a release
-re-executes. With `migrate` enabled, it serves both locations and moves
-existing blobs and settled upload prefixes in the background. It checks
-destination bytes against their SHA-256 before publishing and removing the
-local source. A paused or interrupted move can resume from the remaining
-files. Retention still expires eligible files after 72 hours.
+For SMB, the queue host's CIFS client must send SMB FLUSH and the storage
+server must honor it. The supported setup uses Samba `strict sync = yes`,
+ext4 with its ordered journal and write barriers, and storage that honors
+flushes. Check those settings before allowing reclamation. On ext4 a rename
+marks the renamed inode dirty in the journal transaction, and a full file
+fsync commits through that transaction. [ext4 rename](https://github.com/torvalds/linux/blob/master/fs/ext4/namei.c) · [ext4 fsync](https://github.com/torvalds/linux/blob/master/fs/ext4/fsync.c)
 
-To pause the background move, create `file-store.pause` beside the database.
-Remove it to resume on the next maintenance pass. After an outage, the queue
-continues its local control loop, legacy reads remain available during the
-move, and requests requiring the share retry when it returns. Check the
-migration log and verify the local `blobs/` and `uploads/` have drained
-before setting `migrate` to false or removing the old directories.
+When the queue's local disk needs headroom, maintenance prepares copies in
+oldest index order. It keeps the local bytes for at least 30 minutes after
+preparing each copy. In a later pass it flushes the cold file by its final
+name, reopens it with direct I/O, and checks size and SHA-256 against the
+queue index before unlinking the local name. A queue restart or a lost cold copy restarts the waiting
+period. A missing or read-only share defers demotion. Hot reads and
+uploads use the local store, while cold-only reads retry when the share is
+unavailable. Both tiers follow the same default 72-hour retention. Protect
+cold-only blobs with your storage backup if the share's underlying volume can
+be lost.
+
+Create `file-store.pause` beside the database to fence local reclamation by
+the tierer. Keep it present until the release and mount have been verified.
+After removing it, confirm the queue logs a verified demotion when local
+space needs headroom, and fetch an affected blob by SHA-256.
+
+#### Switch from the earlier mounted store
+
+Keep the existing `root`, `mount` and share floor in `file-store.json`.
+For this cutover, also keep `"migrate": true`. Existing NAS blobs remain
+readable through the cold tier. The queue imports the old upload sessions
+into its local spool once and returns a retryable error for each legacy
+upload it has discovered until it can safely report that session’s offset.
+Unrelated uploads and normal upload expiry continue. It checks the saved prefix
+hashes, commits local data and state before clearing each old session, and
+imports the old expiry markers. The local `file-store.uploads-restored`
+marker records completion. The queue can then drop the `migrate` setting at
+the next restart.
+
+Leave `file-store.pause` in place through this cutover. If the pre-cutover
+unlink fence made the local directories read-only, restore the queue
+account's write access only after verifying the new release is serving,
+with the pause file present. Confirm that a local upload, stage and fetch
+succeed before allowing demotion. If restoration is deferred for hot disk
+capacity, remove the pause file after these checks so verified demotion
+can make room. Check that the upload-restoration marker is written.
 
 ### v7 worker disk retention
 
@@ -548,8 +576,9 @@ Inventory the active configuration and every referenced root. Preserve privately
   learned curves, live policy, maintenance and release approvals. Paused jobs,
   their reason/expiry/revision and waiting qualification jobs are live state;
   preserve them with their original submission keys, inputs and queue age.
-- Queue file store (`DB.files` by default), implicit `DB.uploads`, any configured
-  upload spool, retained logs and other referenced roots.
+- Queue file store (`blobs/`, `uploads/` and `tmp/` beside the v7 database by
+  default), the configured cold-tier blob root and mount, retained logs and
+  any other referenced roots.
 - Joining identity (`DB.joining` by default), certificate/private key, enrollment
   authority and existing credential. An identity change invalidates existing pins.
 - Saved config, catalogs, policy/bootstrap files, publisher trust, credential
