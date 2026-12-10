@@ -310,6 +310,12 @@ func (q *Queue) syncPipelineReplicas() error {
 	})
 }
 
+func recordPipelineDrain(a *store.Attempt, now time.Time) {
+	if !a.Drain {
+		a.Drain, a.DrainAt = true, tptr(now)
+	}
+}
+
 func (q *Queue) PullPipeline(ctx context.Context, r contract.PipelinePull) (contract.PipelineLeases, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -330,7 +336,7 @@ func (q *Queue) PullPipeline(ctx context.Context, r contract.PipelinePull) (cont
 	if p == nil {
 		return reply, q.tx(func(w *txn) error {
 			if !a.Drain {
-				w.attempt(store.AttemptID(a.Ref)).Drain = true
+				recordPipelineDrain(w.attempt(store.AttemptID(a.Ref)), w.now)
 			}
 			return nil
 		})
@@ -382,7 +388,9 @@ func (q *Queue) PullPipeline(ctx context.Context, r contract.PipelinePull) (cont
 			if wa.ModelReadyAt == nil {
 				wa.ModelReadyAt = tptr(w.now)
 			}
-			wa.Drain = reply.Drain
+			if reply.Drain {
+				recordPipelineDrain(wa, w.now)
+			}
 		}
 		if reply.Drain || len(reply.Tasks) > 0 || len(candidates) == 0 {
 			return nil

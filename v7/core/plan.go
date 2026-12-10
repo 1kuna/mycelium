@@ -87,6 +87,15 @@ func (q *Queue) snapshot() contract.Snapshot {
 		if a.Stop != nil {
 			ra.StopAt = a.Stop.At
 		}
+		if a.DrainAt != nil {
+			// Residents checkpoint through task commits and have no measured
+			// checkpoint save time. Use the same default as the worker.
+			ra.DrainBy = a.DrainAt.Add(contract.FirstSaveWindow)
+		} else if !a.Drain && a.Stop != nil && a.Stop.Save && isReplica(j) {
+			// A queue-ordered stop also closes the mailbox, even if the
+			// resident never makes another pull request.
+			ra.Draining, ra.DrainBy = true, a.Stop.At.Add(a.Stop.Grace)
+		}
 		if a.StartedAt != nil {
 			ra.StartedAt = *a.StartedAt
 			if j != nil && a.EndedAt == nil {

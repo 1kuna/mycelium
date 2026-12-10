@@ -356,7 +356,8 @@ func gib(b int64) string { return fmt.Sprintf("%.1f GiB", float64(b)/(1<<30)) }
 // them would make it fit (memory v2 R2); higher-ranked work moves resumable
 // lower-ranked work; and portable work leaves the one machine that can run
 // a waiting job (MY-18, MY-26). It prefers the host whose release costs
-// least, and counts attempts already stopping as room on its way.
+// least, and counts attempts already stopping as room on its way while a
+// resident drain is still inside its save window.
 func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 	onlyOne := p.machinesFor(j) == 1
 	type option struct {
@@ -370,7 +371,6 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 		if r.fence != nil || r.startable() {
 			continue
 		}
-		pending := func(h *holder) bool { return h.stopping }
 		var cands []*holder
 		var causes []contract.StopCause
 		for _, h := range r.m.holders {
@@ -378,7 +378,7 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 				cands, causes = append(cands, h), append(causes, c)
 			}
 		}
-		victims, ok := r.m.release(r, pending, stopOrder(cands))
+		victims, ok := r.m.release(r, (*holder).releasing, stopOrder(cands))
 		if !ok {
 			continue
 		}
@@ -404,26 +404,27 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 	if best == nil {
 		return false
 	}
-	var grace time.Duration
 	for i, h := range best.victims {
-		grace = max(grace, p.stop(h, best.causes[i], j.v.ID))
+		p.stop(h, best.causes[i], j.v.ID)
 	}
+	var grace time.Duration
 	for _, h := range best.r.m.holders {
-		if h.stopping && h.job != nil && h.a != nil {
+		if !h.releasing() || h.a == nil {
+			continue
+		}
+		if h.a.Draining {
+			grace = max(grace, h.a.DrainBy.Sub(p.now))
+		} else if h.job != nil {
 			grace = max(grace, p.grace(h.job.v, h.a.Machine))
 		}
 	}
 	r := best.r
-	victims := map[*holder]bool{}
-	for _, h := range best.victims {
-		victims[h] = true
-	}
-	r.devices, _ = r.m.fit(r, func(h *holder) bool { return h.stopping || victims[h] })
+	r.devices, _ = r.m.fit(r, (*holder).releasing)
 	detail := ""
 	if slices.Contains(best.causes, contract.StopInteractiveTurn) || j.v.InteractiveTurn == r.m.v.ID {
 		detail = "interactive work yielding to waiting batch work"
 	}
-	p.head(j, r, contract.ReasonReleasing, p.now.Add(grace+r.m.v.Allowance), false, func(h *holder) bool { return h.stopping }, detail)
+	p.head(j, r, contract.ReasonReleasing, p.now.Add(grace+r.m.v.Allowance), false, (*holder).releasing, detail)
 	return true
 }
 
@@ -469,7 +470,7 @@ func preemptsLower(class string) bool {
 // stopped for rank; the one guard protects a job that was stopped twice
 // until it has run its move's cost.
 func (p *pass) cause(j *job, h *holder, onlyOne bool) (contract.StopCause, bool) {
-	if h.stopping || h.a == nil || h.job == nil {
+	if h.stopping || h.drainStalled || h.a == nil || h.job == nil {
 		return "", false
 	}
 	if h.a.Class == "production" && j.v.Class != "production" || p.guarded(h) {
@@ -507,7 +508,7 @@ func (p *pass) guarded(h *holder) bool {
 func (p *pass) routeMoveCost(r *route) time.Duration {
 	save := p.saveTime(r.j.v, r.m.v.ID)
 	if save == contract.Unknown {
-		save = firstSave
+		save = contract.FirstSaveWindow
 	}
 	setup := time.Duration(math.MaxInt64)
 	for k, e := range r.j.v.Estimates {
@@ -527,11 +528,11 @@ func (p *pass) moveCost(h *holder) time.Duration {
 		return 0 // no work to save or resume
 	}
 	if h.job == nil || h.a == nil {
-		return firstSave
+		return contract.FirstSaveWindow
 	}
 	save := p.saveTime(h.job.v, h.a.Machine)
 	if save == contract.Unknown {
-		save = firstSave
+		save = contract.FirstSaveWindow
 	}
 	setup := time.Duration(math.MaxInt64)
 	for k, e := range h.job.v.Estimates {
@@ -573,18 +574,17 @@ func stopOrder(hs []*holder) []*holder {
 	return out
 }
 
-// stop sends an attempt down the move path and returns its grace.
-func (p *pass) stop(h *holder, cause contract.StopCause, forJob string) time.Duration {
+// stop sends an attempt down the move path.
+func (p *pass) stop(h *holder, cause contract.StopCause, forJob string) {
 	h.stopping = true
 	grace := time.Duration(0)
 	if h.a.Resumable {
-		grace = firstSave
+		grace = contract.FirstSaveWindow
 		if h.job != nil {
 			grace = p.grace(h.job.v, h.a.Machine)
 		}
 	}
 	p.out.Stops = append(p.out.Stops, contract.Stop{Ref: h.a.Ref, Cause: cause, Save: h.a.Resumable, Grace: grace, For: forJob})
-	return grace
 }
 
 // stopForMemory moves one started attempt at the RAM reserve when the

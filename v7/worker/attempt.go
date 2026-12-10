@@ -571,13 +571,17 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		code := exit.Code
 		res.ExitCode = &code
 	}
-	switch {
-	case stop != nil:
-		res.Outcome, res.Cause = stop.outcome(res.Peaks)
+	if stop != nil {
 		res.StopKind, res.MemoryAtStop = stop.Cause, stop.Reading
 		if stop.Cause == contract.StopMemory {
 			res.MemoryStopAt = w.clock.Now()
 		}
+	}
+	// A cooperative stop explains a plain or unknown exit. Preserve any
+	// confirmed fault alongside the stop metadata.
+	switch {
+	case stop != nil && stop.Cause == contract.StopCancel:
+		res.Outcome, res.Cause = stop.outcome(res.Peaks)
 	case exit.OOM:
 		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "memory_killed"}
 		peak := res.Peaks["ram"]
@@ -587,11 +591,13 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		peak.Bytes, peak.Killed = max(peak.Bytes, exit.RAMPeak), true
 		peak.OverE = peak.Bytes > peak.Expected
 		res.Peaks["ram"] = peak
-	case exit.Cause != nil:
+	case exit.Cause != nil && (stop == nil || exit.Cause.Code != contract.CauseExitUnknown):
 		res.Outcome, res.Cause = contract.OutcomeJobFault, exit.Cause
 		if exit.Cause.Class == "host" {
 			res.Outcome = contract.OutcomeHostFault
 		}
+	case stop != nil:
+		res.Outcome, res.Cause = stop.outcome(res.Peaks)
 	case a.launch.Pipeline != nil:
 		res.Outcome, res.Cause = contract.OutcomeHostFault, &contract.Cause{Operation: "run", Class: "host", Code: "pipeline_replica_exited", Reason: "resident command exited before the mailbox drained; check stage protocol and worker logs"}
 	case exit.Code == 0 && !exit.Signaled:

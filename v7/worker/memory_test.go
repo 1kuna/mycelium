@@ -148,7 +148,7 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 				if term != 1 || kill != 0 {
 					t.Fatalf("XPU memory stop: TERM=%d KILL=%d", term, kill)
 				}
-				h.clock.Advance(firstSaveWindow)
+				h.clock.Advance(contract.FirstSaveWindow)
 				h.cycle()
 				if term, kill, _, _ := a.state(); term != 1 || kill != 0 {
 					t.Fatalf("XPU tree received another signal: TERM=%d KILL=%d", term, kill)

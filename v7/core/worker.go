@@ -415,7 +415,7 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		wa := w.attempt(id)
 		recordWorkerStop(wa, r.StopKind, r.MemoryAtStop)
 		if r.StopKind == contract.StopDrain && isReplica(q.jobs[a.Ref.Job]) {
-			wa.Drain = true
+			recordPipelineDrain(wa, w.now)
 		}
 		a = wa
 	}
@@ -755,7 +755,7 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 			r.Cause = &contract.Cause{Class: "job", Operation: "run", Code: "pipeline_task_deadline", Reason: "task deadline expired; resubmit with a deadline that allows the stage to finish"}
 		case r.Success:
 			outcome = contract.OutcomeAccepted
-		case a.Stop != nil && outcome != contract.OutcomeJobFault:
+		case a.Stop != nil && outcome != contract.OutcomeJobFault && (outcome != contract.OutcomeHostFault || r.StopKind == ""):
 			outcome = q.stopOutcome(a)
 		case outcome == "" || outcome == contract.OutcomeAccepted:
 			outcome = contract.OutcomeJobFault

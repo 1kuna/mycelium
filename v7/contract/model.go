@@ -491,8 +491,9 @@ type RunningAttempt struct {
 	Cores     float64
 	Expected  map[string]uint64 // pool -> E at start
 	StartedAt time.Time
-	Launching bool // the worker has not reported a command start
-	Draining  bool // a resident's mailbox is closed and its grant still holds room
+	Launching bool      // the worker has not reported a command start
+	Draining  bool      // a resident's mailbox is closed and its grant still holds room
+	DrainBy   time.Time // when the resident's cooperative save window ends
 	Stopping  bool
 	StopAt    time.Time // when the stop began (zero unless Stopping)
 	Resumable bool

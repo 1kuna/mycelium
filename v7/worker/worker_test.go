@@ -352,7 +352,7 @@ func TestKillAfterGrace(t *testing.T) {
 					t.Fatal("XPU attempt killed")
 				}
 				if tc.drain {
-					p.exit(contract.Exit{OOM: true, Signaled: true})
+					p.exit(contract.Exit{Signaled: true})
 					h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 					if res, _ := h.api.result(); res.Outcome != contract.OutcomePlanned || res.StopKind != contract.StopDrain {
 						t.Fatalf("exit during drain: %+v", res)
@@ -376,6 +376,53 @@ func (idlePipelineAPI) PullPipeline(context.Context, contract.PipelinePull) (con
 }
 
 func (idlePipelineAPI) PipelineDeletion(context.Context, contract.PipelineDeletion) error { return nil }
+
+func TestPipelineDrainPreservesConfirmedFaults(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		exit    contract.Exit
+		outcome contract.Outcome
+		code    string
+	}{
+		{"OOM", contract.Exit{OOM: true, Signaled: true, RAMPeak: 64 << 20}, contract.OutcomeJobFault, "memory_killed"},
+		{"sidecar", contract.Exit{Code: 125, Cause: &contract.Cause{Operation: "sidecar", Class: "job", Code: "sidecar_failed"}}, contract.OutcomeJobFault, "sidecar_failed"},
+		{"supervisor", contract.Exit{Code: 125, Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "supervisor_failed"}}, contract.OutcomeHostFault, "supervisor_failed"},
+		{"unknown exit", contract.Exit{Signaled: true, Cause: &contract.Cause{Operation: "run", Class: "host", Code: contract.CauseExitUnknown}}, contract.OutcomePlanned, string(contract.StopDrain)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.w.cfg.API = idlePipelineAPI{h.api}
+			h.w.cfg.CollectTask = files.CollectTask
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				l.Variant.Target.Platform, l.Variant.Cards = "xpu", 1
+				l.Pipeline = &contract.PipelineLaunch{PipelineBatch: contract.PipelineBatch{Protocol: 1, MaxItems: 1}}
+			})}})
+			h.cycle()
+			h.until(h.phase(ref1, contract.PhaseRunning), false)
+			p := h.runner.proc(0)
+			root, err := os.OpenRoot(p.dirs.Root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			h.w.mu.Lock()
+			a := h.w.attempts[ref1]
+			h.w.mu.Unlock()
+			if err := h.w.drainPipeline(a, root); err != nil {
+				t.Fatal(err)
+			}
+			p.exit(tc.exit)
+			h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+			res, _ := h.api.result()
+			if res.Outcome != tc.outcome || res.Cause == nil || res.Cause.Code != tc.code || res.StopKind != contract.StopDrain {
+				t.Fatalf("exit during drain: outcome %s, cause %+v, stop %s", res.Outcome, res.Cause, res.StopKind)
+			}
+			if peak := res.Peaks["ram"]; tc.exit.OOM && (!peak.Killed || peak.Bytes != tc.exit.RAMPeak) {
+				t.Fatalf("OOM peak during drain: %+v", peak)
+			}
+		})
+	}
+}
 
 // Cancellation wins over an earlier planned stop.
 func TestCancelWinsOverStop(t *testing.T) {
@@ -414,7 +461,7 @@ func TestRestartPreservesStopOutcome(t *testing.T) {
 			h.runner.adopt[ref1] = p
 			h.restart()
 			// The tree finishes before a check-in can resend the stop order.
-			p.exit(contract.Exit{Code: 125, Cause: &contract.Cause{Operation: "sidecar", Class: "job", Code: "sidecar_failed"}})
+			p.exit(contract.Exit{Signaled: true, Cause: &contract.Cause{Operation: "run", Class: "host", Code: contract.CauseExitUnknown}})
 			h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 			want := contract.OutcomePlanned
 			if cause == contract.StopCancel {

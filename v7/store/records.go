@@ -117,6 +117,7 @@ type Attempt struct {
 	WorkerBuild        string                           `json:"worker_build,omitempty"`
 	ModelReadyAt       *time.Time                       `json:"model_ready_at,omitempty"`
 	Drain              bool                             `json:"pipeline_drain,omitempty"`
+	DrainAt            *time.Time                       `json:"pipeline_drain_at,omitempty"`
 	Ref                contract.AttemptRef              `json:"ref"`
 	Machine            string                           `json:"machine"`
 	Session            string                           `json:"session"`

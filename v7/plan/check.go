@@ -168,7 +168,7 @@ func (p *pass) refence(j *job, open []*route, rsn contract.Reason, want []contra
 		until, known, g := r.start, r.known, p.releasedBy(r, r.start)
 		switch {
 		case rsn.Code == contract.ReasonReleasing:
-			g = func(h *holder) bool { return h.stopping }
+			g = (*holder).releasing
 			r.devices, _ = m.fit(r, g)
 			until, known = want[0].Until, false
 		case !r.known:

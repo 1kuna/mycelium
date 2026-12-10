@@ -69,6 +69,8 @@ type holder struct {
 	seq       int       // this pass's start number on the machine; 0 for a live attempt
 	bound     time.Time // a start's end at its duration's upper bound
 	bounded   bool
+
+	drainStalled bool // mailbox closed past its save window without exact release
 }
 
 func (p *pass) newMachine(mv *contract.MachineView) *machine {
@@ -110,6 +112,8 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 		}
 		if a.Draining {
 			h.tier = math.MaxInt
+			// Older records with no drain timestamp have no reliable release window.
+			h.drainStalled = a.DrainBy.IsZero() || !p.now.Before(a.DrainBy)
 		}
 		reading := readings[a.Ref]
 		delete(readings, a.Ref)
@@ -169,6 +173,9 @@ func (p *pass) describe(m *machine, h *holder) {
 	}
 	v := &h.job.v.Variants[vi]
 	h.wholeHost = v.Exclusive && v.Cards == 0
+	if h.drainStalled {
+		return
+	}
 	e := p.estimate(h.job, vi, m)
 	start := h.a.StartedAt
 	if start.IsZero() {
@@ -181,6 +188,8 @@ func (p *pass) describe(m *machine, h *holder) {
 		h.end, h.ends = later(start.Add(d), p.now), true
 	}
 }
+
+func (h *holder) releasing() bool { return h.stopping && !h.drainStalled }
 
 func (h *holder) class() string {
 	if h.a != nil {
@@ -420,7 +429,7 @@ func (m *machine) cardFree(d *device, r *route, g gone) bool {
 // reclaimable reports a live lower-ranked movable backfill holder that r's
 // head can stop immediately once real blockers finish.
 func (p *pass) reclaimable(r *route, h *holder) bool {
-	if !h.backfill || h.stopping || h.a == nil || h.job == nil {
+	if !h.backfill || h.stopping || h.drainStalled || h.a == nil || h.job == nil {
 		return false
 	}
 	if h.a.Class == "production" && r.j.v.Class != "production" || p.guarded(h) {

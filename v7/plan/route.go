@@ -100,7 +100,7 @@ func wallLimit(j *contract.JobView, e contract.Estimate) time.Duration {
 	}
 	save := e.SaveTime
 	if save <= 0 {
-		save = firstSave
+		save = contract.FirstSaveWindow
 	}
 	if j.WallTime > math.MaxInt64-save {
 		return math.MaxInt64

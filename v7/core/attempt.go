@@ -84,10 +84,14 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			w.recordCapacity(contract.CapacityMiss{At: w.now, Machine: a.Machine, Job: j.ID, Cause: blocker, Refusal: refusal})
 		}
 	}
-	if isReplica(j) && (cause != contactExpired || a.Released) {
+	replica := isReplica(j)
+	replicaStopping := replica && (a.Drain || a.Stop != nil || a.WorkerStop == contract.StopDrain ||
+		a.WorkerStop == contract.StopMemory || res != nil && res.StopKind != "")
+	if replica && (cause != contactExpired || a.Released) {
 		leaseOutcome := outcome
-		if a.Stop != nil && a.Stop.Cause == contract.StopMemory || a.WorkerStop == contract.StopMemory ||
-			res != nil && res.StopKind == contract.StopMemory || cause != nil && cause.Code == contract.CauseMemoryOverExpected {
+		// A fault can still teach the replica's memory estimate while the
+		// tasks interrupted by its stop requeue without spending retries.
+		if replicaStopping || cause != nil && cause.Code == contract.CauseMemoryOverExpected {
 			leaseOutcome = contract.OutcomePlanned
 		}
 		q.endPipelineLease(w, a, leaseOutcome, cause)
@@ -152,7 +156,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			return
 		}
 		q.requeue(w, j, "memory stop: "+cmp.Or(cause.Reason, "over its expected peak"))
-	case outcome == contract.OutcomeJobFault:
+	case outcome == contract.OutcomeJobFault && !replicaStopping:
 		if res != nil {
 			j.ExitCode = res.ExitCode
 		}
@@ -176,7 +180,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			return
 		}
 		q.finish(w, j, contract.StateFailed, "command_failed", "the command failed")
-	case outcome == contract.OutcomeHostFault && chargedOnLoss(a):
+	case outcome == contract.OutcomeHostFault && !replicaStopping && chargedOnLoss(a):
 		j.Cause = cause
 		if recordLoss(j) {
 			q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "infrastructure retries exhausted after "+causeText(cause))

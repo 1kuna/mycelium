@@ -21,6 +21,11 @@ const (
 	WorkerProtocol       = "v7"
 )
 
+// FirstSaveWindow allows time to reach a safe point and write a large first
+// save before there is timing evidence. A 41 GiB save at 100 MB/s takes
+// about seven minutes and reaching a safe point can take as long (#2653).
+const FirstSaveWindow = 15 * time.Minute
+
 // Checkin is POST /api/workers/checkin, sent every Period and on any change.
 type Checkin struct {
 	PipelineProtocol int             `json:"pipeline_protocol,omitempty"`

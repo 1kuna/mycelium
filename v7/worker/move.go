@@ -18,12 +18,6 @@ import (
 // its ID and key and spends no retry: the queue reads that from the
 // planned outcome.
 
-// firstSaveWindow is the grace before a job's first measured save. A first
-// save has no timing evidence: at 100 MB/s a 41 GiB save takes about seven
-// minutes, and reaching a safe point can take as long again (#2653). Then
-// the tree is killed and the last accepted save stays the resume point.
-const firstSaveWindow = 15 * time.Minute
-
 type stopReq struct {
 	Cause        contract.StopCause          `json:"cause,omitempty"`
 	Save         bool                        `json:"save,omitempty"`  // ask a saving job to save and exit
@@ -39,7 +33,7 @@ type stopReq struct {
 // reach the job's next safe point, which the measured save also bounds.
 func saveGrace(l *contract.Launch) time.Duration {
 	if l.SaveTime <= 0 {
-		return firstSaveWindow
+		return contract.FirstSaveWindow
 	}
 	return 2 * l.SaveTime
 }

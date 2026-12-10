@@ -16,10 +16,6 @@ import (
 	"mycelium/v7/contract"
 )
 
-// firstSave is a saving job's stop grace before its first measured save
-// (spec §2.5).
-const firstSave = 15 * time.Minute
-
 type planner struct{}
 
 // New returns the planner.
@@ -157,7 +153,7 @@ func (p *pass) settle() {
 }
 
 // grace is the stop grace of a job's attempt: its measured save time plus
-// one check-in allowance, firstSave before its first measured save, and
+// one check-in allowance, the first-save window before its first measured save, and
 // nothing for work that can't save.
 func (p *pass) grace(jv *contract.JobView, machine string) time.Duration {
 	if !jv.Resumable {
@@ -166,7 +162,7 @@ func (p *pass) grace(jv *contract.JobView, machine string) time.Duration {
 	if save := p.saveTime(jv, machine); save != contract.Unknown {
 		return save + p.allowance(machine)
 	}
-	return firstSave
+	return contract.FirstSaveWindow
 }
 
 // allowance is a machine's measured check-in allowance: the bound on a wait
