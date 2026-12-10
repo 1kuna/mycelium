@@ -784,11 +784,11 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 	inv := inventory
 	inv.Kind.Platforms = []string{"cpu", "cuda"}
 	inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}}
-	inv.ProjectNPM = true
 	receipts := false
 	reports := map[string]contract.EnvironmentPreparation{}
 	check := func(host string) contract.CheckinReply {
 		t.Helper()
+		inv.ProjectNPM = receipts
 		req := contract.Checkin{Machine: host, Session: "session-" + host, Inventory: &inv, Prewarm: true, PrewarmReceipts: receipts,
 			Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{
 				{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30},
@@ -818,7 +818,7 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 	e.tick()
 	for _, host := range hosts {
 		if r := check(host); r.PrepareKey != "" {
-			t.Fatalf("worker without receipt support was asked to prewarm: %+v", r)
+			t.Fatalf("previous worker was asked to prepare the new npm cache: %+v", r)
 		}
 	}
 	receipts = true
@@ -886,6 +886,48 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 	}
 	if heads, _, err := e.q.CompletionHeads(e.ctx, e.clock.Now()); err != nil || len(heads) != 1 || heads[0].Job.ID != j.ID {
 		t.Fatalf("expected a single completion obligation: %+v, %v", heads, err)
+	}
+}
+
+func TestPreviousWorkerCanStillPrewarmUnchangedRecipe(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+		return []contract.Variant{{
+			Target:   contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"},
+			CPUCores: 1, Cards: 1, MinDeviceBytes: 1 << 30,
+			Environment: &contract.EnvironmentRecipe{Key: "unchanged", Backend: "uv"},
+		}}, nil
+	}
+	e.reopen()
+	inv := inventory
+	inv.Kind.Platforms = []string{"cpu", "cuda"}
+	inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}}
+	check := func(ready ...string) contract.CheckinReply {
+		t.Helper()
+		r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "worker", Session: "session",
+			Inventory: &inv, Prewarm: true, Ready: ready,
+			Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{
+				{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30},
+				{Name: "cuda:0", CapacityBytes: 8 << 30, FreeBytes: 8 << 30},
+			}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	check()
+	s := spec("x")
+	s.Class = "production"
+	j := e.submit(s)
+	e.tick()
+	if r := check(); r.PrepareKey != "unchanged" || r.Recipe == nil || r.PrepareID != "" || find(r, contract.ActStart) != nil {
+		t.Fatalf("previous worker did not receive a compatible preparation offer: %+v", r)
+	}
+	check("unchanged")
+	e.tick()
+	if st := find(check("unchanged"), contract.ActStart); st == nil || st.Ref.Job != j.ID {
+		t.Fatalf("unchanged cache did not become startable on the previous worker: %+v", st)
 	}
 }
 

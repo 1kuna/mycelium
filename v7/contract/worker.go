@@ -43,8 +43,6 @@ type Checkin struct {
 	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`        // active and failed builds by recipe key
 }
 
-func (c Checkin) CanPrewarm() bool { return c.Prewarm && c.PrewarmReceipts }
-
 // LegacyRelease identifies an exact historical grant and its original
 // custodian. The provisioned worker supplies this evidence during conversion.
 type LegacyRelease struct {

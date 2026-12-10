@@ -59,7 +59,7 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, c contract.Checkin) 
 // worker sees the recipe. A lost reply is sent again with the same ID.
 func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, custodyIncomplete bool, reply *contract.CheckinReply) {
 	r := q.plan.Prewarm[m.ID]
-	if r == nil || !c.CanPrewarm() || custodyIncomplete || m.Leaving || m.Off != "" ||
+	if r == nil || !c.Prewarm || custodyIncomplete || m.Leaving || m.Off != "" ||
 		slices.Contains(c.Ready, r.Key) || r.PublicPackages && !c.PublicEnvironments {
 		return
 	}
@@ -94,6 +94,13 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 		}
 	}
 	if len(jobs) == 0 {
+		return
+	}
+	// Queue-first upgrades still offer unchanged recipes to older workers.
+	// Their failure reports do not identify a request or distinguish resource
+	// waits, so only receipt-capable workers can debit the retry budget.
+	if !c.PrewarmReceipts {
+		reply.PrepareKey, reply.Recipe = r.Key, r
 		return
 	}
 	if p == nil || p.Key != r.Key || !slices.ContainsFunc(p.Jobs, func(id string) bool {
