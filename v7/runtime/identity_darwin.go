@@ -76,11 +76,15 @@ func darwinChmodACL(path string, recursive bool, change ...string) error {
 }
 
 func darwinChmodACLContext(ctx context.Context, path string, recursive bool, change ...string) error {
-	args := append(change, path)
+	cmd := exec.CommandContext(ctx, "/bin/chmod", append(change, path)...)
 	if recursive {
-		args = append([]string{"-R", "-P"}, args...)
+		// chmod -R -P visits symlinks without walking into them, but still
+		// changes their targets. Skip the links before invoking chmod so a
+		// writable work tree cannot grant access to the read-only cache.
+		args := []string{"-P", path, "!", "-type", "l", "-exec", "/bin/chmod"}
+		args = append(args, change...)
+		cmd = exec.CommandContext(ctx, "/usr/bin/find", append(args, "{}", "+")...)
 	}
-	cmd := exec.CommandContext(ctx, "/bin/chmod", args...)
 	cmd.Env = []string{}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("configure plain macOS job ACL for %s: %w: %s", path, err, strings.TrimSpace(string(out)))
