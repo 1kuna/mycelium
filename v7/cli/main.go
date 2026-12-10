@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 
+	"mycelium/v7/author"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 )
@@ -57,6 +58,9 @@ func init() {
 
 // Main runs one myce command and returns its exit code.
 func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if err := author.CleanupReceipts(); err != nil {
+		fmt.Fprintln(stderr, "receipt cleanup:", redact(err.Error()))
+	}
 	if len(args) == 0 {
 		fmt.Fprintln(stderr, usage)
 		return 1

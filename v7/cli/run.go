@@ -19,7 +19,6 @@ import (
 	"mycelium/v7/author"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
-	"mycelium/v7/localfs"
 )
 
 // Exit codes under --wait and --out: the command's own code when it failed,
@@ -104,11 +103,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 			}
 		}
 		o.Platform, o.Args, o.Inputs = explicit(f, "platform", platform), f.Args(), inputs
-		sub, err := author.Entry(ctx, cmpOr(*adapter, filepath.Join(".mycelium", "adapter.yaml")), *entry, o)
-		if err != nil {
-			return err
-		}
-		return runEntry(ctx, s, a, sub, *target, waiting, *outDir)
+		return runEntry(ctx, s, a, cmpOr(*adapter, filepath.Join(".mycelium", "adapter.yaml")), *entry, o, *target, waiting, *outDir)
 	}
 	switch {
 	case isSet(f, "platform"):
@@ -178,16 +173,16 @@ type receipt struct {
 
 // runEntry uploads an entry's local files, submits it once per checkout at a
 // time, records the receipt, and prints it or follows the job.
-func runEntry(ctx context.Context, s stdio, a *authority, sub contract.Submission, target string, waiting bool, out string) error {
-	c, err := a.client()
-	if err != nil {
-		return err
-	}
-	unlock, err := lockCheckout(ctx, s, sub.Receipt)
+func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string, o contract.Overrides, target string, waiting bool, out string) error {
+	sub, unlock, err := author.LockEntry(ctx, adapter, entry, o)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	c, err := a.client()
+	if err != nil {
+		return err
+	}
 	if err := registerExtension(ctx, c, sub.Extension); err != nil {
 		return err
 	}
@@ -257,41 +252,6 @@ func upload(ctx context.Context, c *client.Client, spec *contract.Spec, inputs m
 		spec.Files[name], uploads[name] = ref, ref.SHA256
 	}
 	return uploads, nil
-}
-
-// lockCheckout serializes entry runs from one checkout. A run waits behind a
-// concurrent one for up to 30 minutes, then exits 75 submission_busy.
-func lockCheckout(ctx context.Context, s stdio, receiptPath string) (func(), error) {
-	if receiptPath == "" {
-		return func() {}, nil
-	}
-	dir := filepath.Dir(receiptPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
-	}
-	f, err := os.OpenFile(filepath.Join(dir, ".submit.lock"), os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	unlock := func() { f.Close() } // closing releases the lock; repeat calls are harmless
-	deadline, told := time.Now().Add(30*time.Minute), false
-	for localfs.TryLock(f) != nil {
-		if !told {
-			fmt.Fprintln(s.err, "waiting for another run from this checkout to finish submitting")
-			told = true
-		}
-		select {
-		case <-ctx.Done():
-			unlock()
-			return nil, ctx.Err()
-		case <-time.After(time.Second):
-		}
-		if time.Now().After(deadline) {
-			unlock()
-			return nil, fail(exitBusy, "submission_busy: this checkout's submission lock is still held; retry once it finishes")
-		}
-	}
-	return unlock, nil
 }
 
 func writeJSON(path string, v any) error {
