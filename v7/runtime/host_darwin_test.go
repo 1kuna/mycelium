@@ -561,6 +561,10 @@ waitpid($parent, 0);
 '
 while [ ! -s pids ]; do /bin/sleep 0.02; done
 while [ ! -f finish ]; do /bin/sleep 0.02; done
+for marker in .myce-sending.json .myce-accepted.json; do
+    test "$(/bin/cat "$CHECKPOINT/$marker")" = fixture
+    test ! -w "$CHECKPOINT/$marker"
+done
 `)
 	s.PlainPayload = true
 	stagedWork := filepath.Join(s.Dirs.Work, "staged")
@@ -585,6 +589,7 @@ while [ ! -f finish ]; do /bin/sleep 0.02; done
 	s.Env["STAGED_FILE"], s.Env["STAGED_MODEL"], s.Env["PRIVATE_DIR"] = stagedFile, stagedModel, private
 	s.Env["SCRATCH"] = s.Dirs.Scratch
 	s.Env["TMPDIR"] = s.Dirs.Tmp
+	s.Env["CHECKPOINT"] = s.Dirs.Checkpoint
 	s.InputPaths = []string{stagedFile, stagedModel, private}
 	var logs logBuf
 	s.Logs = &logs
@@ -614,6 +619,15 @@ while [ ! -f finish ]; do /bin/sleep 0.02; done
 	})
 	if err := proc.Thaw(false); err != nil {
 		t.Fatal(err)
+	}
+	for _, marker := range []string{contract.CheckpointSending, contract.CheckpointAccepted} {
+		path := filepath.Join(s.Dirs.Checkpoint, marker)
+		if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.WriteFile(filepath.Join(s.Dirs.Work, "finish"), nil, 0600); err != nil {
 		t.Fatal(err)
