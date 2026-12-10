@@ -22,7 +22,7 @@ Submission checks everything it can up front and refuses with every problem it f
 
 [Runnable examples](references/quickstart.md). [Submit reference](references/submit.md): keys, environments, inputs, models, isolation, pieces.
 
-On macOS workers configured for plain jobs, plain jobs can use `sandbox-exec`, `ps` and their own process groups.
+On macOS workers configured for plain jobs, plain jobs can use `sandbox-exec`, `ps` and their own process groups. Use `chmod` to make job-created files read-only. The worker can still collect them as outputs.
 
 ## 2. Use every machine
 

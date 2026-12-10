@@ -1,11 +1,13 @@
 package runtime
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -96,6 +98,9 @@ if [ -n "${VIRTUAL_ENV:-}" ]; then
     /bin/mkdir "$VIRTUAL_ENV/new"
     printf new > "$VIRTUAL_ENV/new/file"
     /bin/rm -r "$VIRTUAL_ENV/new"
+    printf sealed > "$VIRTUAL_ENV/sealed"
+    /bin/chmod 0400 "$VIRTUAL_ENV/sealed"
+    test ! -w "$VIRTUAL_ENV/sealed" || exit 54
 fi
 `)
 			s.Env["IMAGE_FILE"], s.Logs = file, &logs
@@ -106,7 +111,7 @@ fi
 					t.Fatal(err)
 				}
 				view := filepath.Join(s.Dirs.Scratch, "environment-view")
-				if err := unix.Clonefile(image, view, 0); err != nil {
+				if err := unix.Clonefile(image, view, unix.CLONE_NOFOLLOW); err != nil {
 					t.Fatal(err)
 				}
 				s.Env["VIRTUAL_ENV"] = view
@@ -507,7 +512,19 @@ printf writable > "$SCRATCH/job-file"
     umask 077
     /bin/mkdir staged/private
     printf 'result\n' > staged/private/output
+    /bin/chmod 0400 staged/private/output
+    test ! -w staged/private/output || exit 14
+    if (printf changed >> staged/private/output) 2>/dev/null; then exit 15; fi
+    /bin/chmod 0500 staged/private
 )
+for dir in "$SCRATCH/private" "$HOME/private-home" "$TMPDIR/private-temp"; do
+    /bin/mkdir "$dir"
+    printf 'result\n' > "$dir/output"
+    /bin/chmod 0400 "$dir/output"
+    test ! -w "$dir/output" || exit 16
+    if (printf changed > "$dir/output") 2>/dev/null; then exit 17; fi
+    /bin/chmod 0500 "$dir"
+done
 /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true
 /bin/ps -o pid= -p "$$" | /usr/bin/awk -v p="$$" '$1 == p { found=1 } END { exit !found }'
 /usr/bin/top -l 1 -pid "$$" -stats pid,command | /usr/bin/awk -v p="$$" '$1 == p { found=1 } END { exit !found }'
@@ -567,6 +584,7 @@ while [ ! -f finish ]; do /bin/sleep 0.02; done
 	s.Env["CREDENTIAL_PROBE"] = credential
 	s.Env["STAGED_FILE"], s.Env["STAGED_MODEL"], s.Env["PRIVATE_DIR"] = stagedFile, stagedModel, private
 	s.Env["SCRATCH"] = s.Dirs.Scratch
+	s.Env["TMPDIR"] = s.Dirs.Tmp
 	s.InputPaths = []string{stagedFile, stagedModel, private}
 	var logs logBuf
 	s.Logs = &logs
@@ -610,8 +628,14 @@ while [ ! -f finish ]; do /bin/sleep 0.02; done
 	if result, err := os.ReadFile(filepath.Join(privateOutput, "output")); err != nil || string(result) != "result\n" {
 		t.Fatalf("worker could not collect the private output: %v", err)
 	}
-	if err := os.RemoveAll(privateOutput); err != nil {
-		t.Fatalf("worker could not clean up the private output: %v", err)
+	if err := unix.Access(filepath.Join(privateOutput, "output"), unix.W_OK); !errors.Is(err, syscall.EACCES) {
+		t.Fatalf("worker has unexpected write access to the sealed output: %v", err)
+	}
+	if _, err := os.Stat(s.Dirs.Tmp); !os.IsNotExist(err) {
+		t.Fatalf("worker could not clean up the private temp: %v", err)
+	}
+	if err := os.RemoveAll(s.Dirs.Root); err != nil {
+		t.Fatalf("worker could not clean up the attempt: %v", err)
 	}
 }
 
