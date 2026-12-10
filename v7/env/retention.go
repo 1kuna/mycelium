@@ -18,10 +18,15 @@ import (
 // launch record does not identify every environment the process can read.
 // The worker takes these holds before enabling its sweep or accepting grants.
 func (c *Cache) HoldRecovered() func() {
+	releasePublic := func() {}
+	if c.public != nil {
+		releasePublic = c.public.HoldRecovered()
+	}
 	c.mu.Lock()
 	c.recovered++
 	c.mu.Unlock()
 	return func() {
+		releasePublic()
 		c.mu.Lock()
 		c.recovered--
 		c.mu.Unlock()
@@ -32,6 +37,9 @@ func (c *Cache) HoldRecovered() func() {
 // checks Python caches published by workers that resumed partial installs.
 func (c *Cache) PruneRetired(ctx context.Context) error {
 	checked := c.checkCachedEnvironments(ctx, log.Writer())
+	if c.public != nil {
+		checked = errors.Join(checked, c.public.PruneRetired(ctx))
+	}
 	c.mu.Lock()
 	held := c.recovered > 0
 	c.mu.Unlock()

@@ -104,7 +104,8 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	err := q.tx(func(w *txn) error {
 		w.checkinSampleAt = c.Sample.At
 		rec := q.checkinMachine(w, m, c)
-		envMachine := contract.MachineView{Inventory: rec.Inventory, PublicEnvironments: c.PublicEnvironments}
+		envMachine := contract.MachineView{Inventory: rec.Inventory, Environments: c.Environments,
+			PublicWheelViews: c.PublicWheelViews}
 		for id, old := range q.attempts {
 			if old.Machine != c.Machine {
 				continue
@@ -190,7 +191,8 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	}
 	if roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || m.awaitingRAM(m.sample) != m.awaitingRAM(c.Sample) ||
 		!maps.Equal(m.workerStops, workerStops) || !slices.Equal(m.ready, c.Ready) ||
-		m.prewarm != c.Prewarm || m.publicEnvironments != c.PublicEnvironments || !sameEnvironments(m.environments, c.Environments) {
+		m.prewarm != c.Prewarm || m.publicWheelViews != c.PublicWheelViews ||
+		!sameEnvironments(m.environments, c.Environments) {
 		q.kickLocked()
 	}
 	m.workerStops = workerStops
@@ -202,7 +204,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	}
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
 	m.prewarm, m.environments = c.Prewarm, c.Environments
-	m.publicEnvironments = c.PublicEnvironments
+	m.publicWheelViews = c.PublicWheelViews
 	for _, r := range c.Attempts {
 		if a := q.attempts[store.AttemptID(r.Ref)]; a != nil && a.Session == c.Session && r.ApplicationProgress != nil {
 			a.App = retainProgress(a.App, *r.ApplicationProgress, now)
@@ -216,7 +218,8 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	m.period = reply.Period
 	reply.Off, reply.Leaving, reply.Needed, reply.Tools = m.rec.Off, m.rec.Leaving, q.neededKeys(), q.tools()
 	if recipe := q.plan.Prewarm[c.Machine]; recipe != nil && c.Prewarm && !reply.Leaving && reply.Off == "" {
-		if _, needed := reply.Needed[recipe.Key]; needed && !slices.Contains(c.Ready, recipe.Key) && (!recipe.PublicPackages || c.PublicEnvironments) {
+		envMachine := contract.MachineView{PublicWheelViews: c.PublicWheelViews}
+		if _, needed := reply.Needed[recipe.Key]; needed && !slices.Contains(c.Ready, recipe.Key) && (!recipe.UsesPublicPackages() || envMachine.SupportsPublicRecipe(*recipe)) {
 			reply.PrepareKey = recipe.Key
 			if c.Environments[recipe.Key].State != contract.EnvironmentBuilding {
 				reply.Recipe = recipe
@@ -405,7 +408,7 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 			switch {
 			case r.Cause.LaunchFaultCode() != "":
 				outcome = contract.OutcomeJobFault
-			case r.Cause != nil && deviceState[r.Cause.Code]:
+			case r.Cause != nil && (deviceState[r.Cause.Code] || r.Cause.Code == contract.CauseEnvironmentNotReady):
 				outcome = contract.OutcomePlanned
 			}
 		}

@@ -21,7 +21,7 @@ func TestGPUEnvironmentReadyWhileJobWaits(t *testing.T) {
 	gpuHost.sandbox = []string{"bwrap"}
 	f := newFleet(t, gpuHost)
 	m := f.machine("small-gpu-a")
-	m.publicEnvironments = true
+	m.publicWheelViews = true
 	holder := sized(gpu("holder", 16), 2)
 	holder.ExclusiveDevice = true
 	occupied := f.submit(holder)
@@ -110,5 +110,27 @@ func assertPreparation(t *testing.T, j contract.Job, state string) {
 	if j.State != contract.StateQueued || j.Attempt != 0 || j.AssignedAt != nil || j.EnvironmentPreparation == nil || j.EnvironmentPreparation.State != state {
 		t.Fatalf("expected queued job with environment %s and no grant; state=%s attempt=%d environment=%+v hold=%+v",
 			state, j.State, j.Attempt, j.EnvironmentPreparation, j.Hold)
+	}
+}
+
+func TestPublicPreparationFallsBackWithoutRequeueingBuild(t *testing.T) {
+	f := newFleet(t, smallGPU)
+	m := f.machine("small-gpu-a")
+	m.publicWheelViews = true
+	f.step()
+	s, _ := gpuLock("attempt-local fallback")
+	s.WorkerData = contract.WorkerDataEphemeral
+	s.Environment = contract.Environment{Backend: "uv", Python: "3.12", LockFile: "requirements.txt",
+		Files: map[string][]byte{"requirements.txt": []byte("package @ file:///local/package.whl")}}
+	j := f.submit(s)
+	f.until("worker is asked to resolve public wheels", func() bool {
+		return m.reply.Recipe != nil && m.reply.Recipe.PublicWheelViews
+	})
+	m.environments = map[string]contract.EnvironmentPreparation{
+		m.reply.PrepareKey: {State: contract.EnvironmentAttemptLocal},
+	}
+	f.until("preparation rejection starts attempt-local build", m.runsAny(j.ID))
+	if a := m.attempt(j.ID); a.launch.RetainEnvironment || a.launch.CacheOnly || m.reply.PrepareKey != "" {
+		t.Fatalf("fallback kept requesting public preparation: %+v", a.launch)
 	}
 }

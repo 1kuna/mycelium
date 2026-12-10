@@ -1,112 +1,85 @@
 package env
 
 import (
+	"fmt"
 	"net/url"
 	"path"
 	"regexp"
 	"strings"
 
-	"github.com/pelletier/go-toml/v2"
 	"mycelium/v7/contract"
 )
 
 var (
-	publicPython      = regexp.MustCompile(`^[0-9]+\.[0-9]+(\.[0-9]+)?$`)
-	pinnedRequirement = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*(\[[a-zA-Z0-9,._-]+\])?\s*==\s*[a-zA-Z0-9][a-zA-Z0-9.!+_-]*(\s*;[^@/\\-]*[a-zA-Z0-9'"_ )])?(\s+--hash=sha256:[a-fA-F0-9]{64})*$`)
+	publicPython       = regexp.MustCompile(`^[0-9]+\.[0-9]+(\.[0-9]+)?$`)
+	wheelFilename      = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9._+!-]*\.whl$`)
+	githubReleaseWheel = regexp.MustCompile(`^/[^/]+/[^/]+/releases/download/[^/]+/[^/]+\.whl$`)
+	wheelDigest        = regexp.MustCompile(`^[a-fA-F0-9]{64}$`)
 )
 
-// Public package provenance is opt-in by proof. A project lock must name
-// registry packages and immutable public artifacts, apart from the root
-// project that uv sync omits. Requirements can use pinned registry entries
-// and public index directives. Other formats or sources stay attempt-local.
-func publicPythonRecipe(r contract.EnvironmentRecipe) bool {
-	if (r.Backend != "" && r.Backend != "uv") || !publicPython.MatchString(r.Python) {
-		return false
-	}
-	if path.Base(r.LockFile) == "requirements.txt" && len(r.Files) == 1 {
-		return publicRequirements(string(r.Files["requirements.txt"]))
-	}
-	if len(r.Files) != 2 || len(r.Files["pyproject.toml"]) == 0 {
-		return false
-	}
-	return publicUVLock(r.Files["uv.lock"], r.Files["pyproject.toml"])
+type directWheel struct {
+	source, filename, digest string
 }
 
-func publicRequirements(requirements string) bool {
-	requirements = strings.NewReplacer("\\\r\n", " ", "\\\n", " ").Replace(requirements)
-	for _, line := range strings.Split(requirements, "\n") {
-		line = strings.TrimSpace(strings.SplitN(line, "#", 2)[0])
-		if line == "" {
-			continue
-		}
-		flag, value, found := strings.Cut(line, "=")
-		if i := strings.IndexAny(line, " \t"); i >= 0 && (!found || i < len(flag)) {
-			flag, value = line[:i], strings.TrimSpace(line[i:])
-		}
-		switch flag {
-		case "-i", "--index-url", "--extra-index-url", "--index", "--default-index":
-			if !publicPythonURL(value) {
-				return false
-			}
-		default:
-			if !pinnedRequirement.MatchString(line) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func publicUVLock(lock, manifest []byte) bool {
-	var project struct {
-		Project struct{ Name string }
-	}
-	type artifact struct{ URL, Hash string }
-	var uv struct {
-		Version int
-		Package []struct {
-			Name   string
-			Source map[string]string
-			SDist  *artifact
-			Wheels []artifact
-		}
-	}
-	if toml.Unmarshal(manifest, &project) != nil || toml.Unmarshal(lock, &uv) != nil || uv.Version != 1 || len(uv.Package) == 0 {
+// The queue identifies recipes worth asking uv about. The worker alone
+// admits distributions, using uv's machine-readable resolution.
+func publicPythonCandidate(r contract.EnvironmentRecipe) bool {
+	if (r.Backend != "" && r.Backend != "uv") || !publicPython.MatchString(r.Python) ||
+		len(r.Assets) != 0 || len(r.Build) != 0 || r.Binary != "" {
 		return false
 	}
-	valid := func(a artifact) bool {
-		return strings.HasPrefix(a.Hash, "sha256:") && publicPythonURL(a.URL)
+	switch path.Base(r.LockFile) {
+	case "requirements.txt":
+		return len(r.Files) == 1 && len(r.Files["requirements.txt"]) != 0
+	case "uv.lock", "pyproject.toml":
+		return len(r.Files) == 2 && len(r.Files["uv.lock"]) != 0 && len(r.Files["pyproject.toml"]) != 0
 	}
-	for _, p := range uv.Package {
-		if len(p.Source) != 1 {
-			return false
-		}
-		if p.Name == strings.ToLower(strings.NewReplacer("_", "-", ".", "-").Replace(project.Project.Name)) &&
-			(p.Source["virtual"] == "." || p.Source["editable"] == ".") {
-			// uv sync --no-install-project excludes this exact root.
-			continue
-		}
-		if !publicPythonURL(p.Source["registry"]) || p.SDist == nil && len(p.Wheels) == 0 ||
-			p.SDist != nil && !valid(*p.SDist) {
-			return false
-		}
-		for _, a := range p.Wheels {
-			if !valid(a) {
-				return false
-			}
-		}
-	}
-	return true
+	return false
 }
 
-func publicPythonURL(raw string) bool {
+func publicWheel(source, digest string) (directWheel, error) {
+	digest = strings.ToLower(digest)
+	u := publicArtifactURL(source, false)
+	if u != nil && wheelDigest.MatchString(digest) {
+		name := path.Base(u.Path)
+		if wheelFilename.MatchString(name) && !strings.HasSuffix(u.Path, "/") {
+			return directWheel{source: source, filename: name, digest: digest}, nil
+		}
+	}
+	return directWheel{}, fmt.Errorf("%w: resolution contains an unapproved wheel source or missing SHA-256", contract.ErrPublicEnvironment)
+}
+
+// Release asset redirects carry short-lived signatures. Only accept those
+// query strings from an upstream redirect, never as a user-supplied pin.
+func publicArtifactURL(raw string, redirect bool) *url.URL {
+	if u := publicPythonURL(raw); u != nil {
+		return u
+	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return false
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Fragment != "" {
+		return nil
+	}
+	switch u.Host {
+	case "github.com":
+		if u.RawQuery == "" && !u.ForceQuery && githubReleaseWheel.MatchString(u.Path) {
+			return u
+		}
+	case "objects.githubusercontent.com", "release-assets.githubusercontent.com":
+		if redirect || u.RawQuery == "" && !u.ForceQuery {
+			return u
+		}
+	}
+	return nil
+}
+
+func publicPythonURL(raw string) *url.URL {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return nil
 	}
 	switch u.Host {
 	case "pypi.org", "files.pythonhosted.org", "download.pytorch.org", "download-r2.pytorch.org":
-		return true
+		return u
 	}
-	return false
+	return nil
 }

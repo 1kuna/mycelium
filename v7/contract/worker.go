@@ -2,6 +2,7 @@ package contract
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -34,7 +35,8 @@ type Checkin struct {
 	Attempts        []AttemptReport `json:"attempts"`            // every attempt this worker holds, including released ones not yet acknowledged
 
 	Prewarm            bool                              `json:"prewarm,omitempty"`             // understands GPU environment preparation
-	PublicEnvironments bool                              `json:"public_environments,omitempty"` // can retain read-only public environments for ephemeral jobs
+	PublicEnvironments bool                              `json:"public_environments,omitempty"` // legacy worker's shared-cache capability
+	PublicWheelViews   bool                              `json:"public_wheel_views,omitempty"`  // activates only an attempt-owned view of a verified public image
 	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`        // active and failed builds by recipe key
 }
 
@@ -87,12 +89,27 @@ type ProgressReport struct {
 
 // DeletionReceipt confirms removal of an attempt's local files and data-bearing
 // custody record. The queue keys it by attempt number in the job reply.
+const (
+	RetainedPublicEnvironment = "public_package_environment"
+	RetainedPublicDownloads   = "public_package_downloads"
+)
+
 type DeletionReceipt struct {
-	Machine  string    `json:"machine"`
-	At       time.Time `json:"at"`
-	Removed  []string  `json:"removed"`
-	Retained []string  `json:"retained,omitempty"` // shared public-package caches outside the attempt's custody
-	Verified bool      `json:"verified"`
+	Machine           string           `json:"machine"`
+	At                time.Time        `json:"at"`
+	Removed           []string         `json:"removed"`
+	Retained          []string         `json:"retained,omitempty"`
+	RetainedArtifacts []string         `json:"retained_artifacts,omitempty"` // cache identities, without worker paths
+	EnvironmentView   *EnvironmentView `json:"environment_view,omitempty"`
+	Verified          bool             `json:"verified"`
+}
+
+// EnvironmentView records how long it took to prepare an attempt's private
+// environment, including relocation of the Python launchers.
+type EnvironmentView struct {
+	Method    string        `json:"method"`
+	Duration  time.Duration `json:"duration"`
+	Statement string        `json:"statement,omitempty"`
 }
 
 // CheckinReply carries directives. Directives are idempotent by Ref.
@@ -122,11 +139,14 @@ type EnvironmentPreparation struct {
 }
 
 const (
-	EnvironmentPending  = "pending"
-	EnvironmentBuilding = "building"
-	EnvironmentReady    = "ready"
-	EnvironmentFailed   = "failed"
+	EnvironmentPending      = "pending"
+	EnvironmentBuilding     = "building"
+	EnvironmentReady        = "ready"
+	EnvironmentFailed       = "failed"
+	EnvironmentAttemptLocal = "attempt_local"
 )
+
+var ErrPublicEnvironment = errors.New("wheel-only public preparation failed")
 
 const CauseEnvironmentNotReady = "environment_not_ready"
 
@@ -186,7 +206,7 @@ type Launch struct {
 	StartBy          *time.Time               `json:"start_by,omitempty"`   // production: the command may not begin after this
 
 	CacheOnly         bool `json:"cache_only,omitempty"`         // this GPU grant cannot build missing recipes
-	RetainEnvironment bool `json:"retain_environment,omitempty"` // the ephemeral job uses a read-only public recipe
+	RetainEnvironment bool `json:"retain_environment,omitempty"` // the ephemeral job uses a verified public recipe
 }
 
 // AttemptResult is POST /api/workers/complete. The queue accepts it only

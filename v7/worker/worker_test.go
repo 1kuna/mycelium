@@ -1598,3 +1598,33 @@ func TestDiskPressureWakesMaintenanceBetweenHourlyPasses(t *testing.T) {
 	h.cycle()
 	awaitSweep(3 << 30)
 }
+
+func TestDeletionReceiptIncludesVerifiedWheelsAfterPublicFallback(t *testing.T) {
+	h := newHarness(t)
+	h.w.cfg.Node.CacheRoot = t.TempDir()
+	root := filepath.Join(h.w.cfg.Node.CacheRoot, "environments", "public")
+	key, verified, missing := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)
+	write := func(rel string) {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join("wheel-uses", key, verified))
+	write(filepath.Join("wheel-uses", key, missing))
+	write(filepath.Join("downloads", "public-wheels", verified))
+	a := h.w.newAttempt(contract.Launch{Ref: ref1}, record{
+		Ref: ref1, Session: h.w.session, PrivateData: true, PublicEnvironment: key,
+		Dirs: attemptDirs(h.w.cfg.Node.StateRoot, "job-1-1"),
+	})
+	h.w.finishDeletion(a)
+	got := a.rec.Deletion
+	if got == nil || !got.Verified || got.EnvironmentView != nil ||
+		!slices.Equal(got.Retained, []string{contract.RetainedPublicDownloads}) ||
+		!slices.Equal(got.RetainedArtifacts, []string{"wheel:sha256:" + verified}) {
+		t.Fatalf("unexpected partial download receipt: %+v", got)
+	}
+}

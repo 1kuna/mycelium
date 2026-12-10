@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 )
 
 func (w *worker) preserveAttempt(root, reason string) error {
@@ -41,14 +42,20 @@ func (w *worker) preserveAttempt(root, reason string) error {
 func (w *worker) finishDeletion(a *attempt) {
 	w.mu.Lock()
 	rec := a.rec
+	mainStarted := a.mainStarted() != nil || rec.Result != nil && rec.Result.StartedAt != nil
 	w.mu.Unlock()
 	if rec.Deletion == nil {
-		receipt := &contract.DeletionReceipt{}
-		if rec.Launch.RetainEnvironment {
-			receipt.Retained = []string{"public_package_environment", "public_package_downloads"}
+		view := rec.EnvironmentView
+		if view != nil && mainStarted {
+			recordedView := *view
+			view = &recordedView
+			view.Statement = "job ran against a private copy-on-write view; shared environment unchanged"
+			if view.Method == "copy" {
+				view.Statement = "job ran against a private copy; shared environment unchanged"
+			}
 		}
 		rec = record{Ref: a.ref, Session: w.session, Dirs: a.dirs, PrivateData: true,
-			Deletion: receipt}
+			PublicEnvironment: rec.PublicEnvironment, Deletion: &contract.DeletionReceipt{EnvironmentView: view}}
 		if !w.retryDeletion(a, func() error { return writeRecord(w.cfg.Node.StateRoot, rec) }) {
 			return
 		}
@@ -57,11 +64,20 @@ func (w *worker) finishDeletion(a *attempt) {
 		if !w.retryDeletion(a, func() error { return removeAttemptTree(a.dirs.Root) }) {
 			return
 		}
+		var retained, artifacts []string
+		if !w.retryDeletion(a, func() error {
+			var err error
+			retained, artifacts, err = env.PublicRetention(filepath.Join(w.cfg.Node.CacheRoot, "environments"), rec.PublicEnvironment)
+			return err
+		}) {
+			return
+		}
 		rec.Deletion = &contract.DeletionReceipt{
 			Machine: w.cfg.Node.Host, At: w.clock.Now().UTC(), Verified: true,
-			Removed:  []string{"attempt_tree", "custody_payload"},
-			Retained: rec.Deletion.Retained,
+			Removed: []string{"attempt_tree", "custody_payload"}, Retained: retained,
+			RetainedArtifacts: artifacts, EnvironmentView: rec.Deletion.EnvironmentView,
 		}
+		rec.PublicEnvironment = ""
 		if !w.retryDeletion(a, func() error { return writeRecord(w.cfg.Node.StateRoot, rec) }) {
 			return
 		}

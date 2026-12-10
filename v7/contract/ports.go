@@ -305,8 +305,7 @@ type ProcessSpec struct {
 	Network     bool
 	ReadRoots   []string
 	ExecRoots   []string
-	ReadOnly    []string // forbid writing these paths even without a full sandbox
-	Background  bool     // shared host: background priority (MY-62)
+	Background  bool // shared host: background priority (MY-62)
 	Logs        io.Writer
 	// Record, when set, makes the tree's custody durable. Start calls it once
 	// the tree's supervisor exists and before any job process runs; the job
@@ -395,7 +394,8 @@ const (
 type Environments interface {
 	Prepare(ctx context.Context, r EnvRequest) (Activation, error) // held until Release of its main and sidecar keys
 	Release(keys ...string)
-	HoldRecovered() func() // protect paths a recovered attempt may still open
+	RecoverBuilds(ctx context.Context) error // settle and delete incomplete public builds at startup
+	HoldRecovered() func()                   // protect paths a recovered attempt may still open
 	PruneRetired(ctx context.Context) error
 	Ready(inv Inventory) []string // keys present, and checks passed on inv's current fingerprints
 	Evictable
@@ -404,6 +404,7 @@ type Environments interface {
 type EnvRequest struct {
 	CacheOnly       bool   // refuse a missing recipe rather than building it
 	BackgroundRAM   uint64 // run a recipe only, in background priority, with this RAM limit
+	ViewRoot        string // attempt-owned activation of a retained public recipe
 	PrivateRoot     string // attempt-owned environments, downloads, extension setup and checks
 	Recipe          EnvironmentRecipe
 	Target          ExecutionTarget
@@ -426,7 +427,8 @@ type Activation struct {
 	Key   string
 	Env   map[string]string // PATH and variables the environment adds
 	Dir   string
-	Build time.Duration // measured; feeds the setup estimate
+	Build time.Duration    // measured; feeds the setup estimate
+	View  *EnvironmentView // private activation of a retained public recipe
 	// Extension work only: the variant's main command and sidecars with
 	// every placeholder resolved and the job's arguments appended.
 	Command     []string

@@ -589,9 +589,10 @@ and [status](status.md).
 - **Retention.** Finished jobs' files are kept 3 days, then reclaimed (MY-47).
   With `advanced: {worker_data: ephemeral}`, the worker deletes its copy
   of the attempt's data once results are accepted and verifies the deletion.
-  An environment built solely from a verified public lock and its package
-  downloads can be reused read-only. The caches follow ordinary disk retention
-  and the deletion receipt identifies their exclusion.
+  An environment built solely from verified public wheels can be retained
+  with its wheel downloads. Attempts activate a private filesystem clone or
+  full copy and dispose of it with the attempt. The deletion receipt identifies
+  the retained artifacts and records how the worker prepared the private view.
 
 See [files](files.md).
 

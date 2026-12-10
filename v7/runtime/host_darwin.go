@@ -138,9 +138,6 @@ func seatbeltProfile(pol policy) string {
 	if pol.Mark != "" {
 		fmt.Fprintf(&b, "(deny mach-lookup (global-name %s))\n", strconv.Quote(pol.Mark))
 	}
-	for _, path := range pol.ReadOnly {
-		fmt.Fprintf(&b, "(deny file-write* (subpath %s))\n", strconv.Quote(path))
-	}
 	any := func(op string, paths []string) string {
 		var s strings.Builder
 		s.WriteString("(require-any")

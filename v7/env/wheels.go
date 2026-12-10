@@ -2,16 +2,23 @@ package env
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
+	stdhash "hash"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+
+	"mycelium/v7/confine"
 )
 
 func (m marker) needsWheelCheck() bool {
@@ -68,9 +75,8 @@ func (c *Cache) checkCachedEnvironments(ctx context.Context, logs io.Writer) err
 	return failures
 }
 
-// Check installed paths, not payload bytes. Some packages share files
-// and build hooks can patch a library. A missing file, an unrelocated
-// wheel data entry or an unreadable RECORD cannot establish readiness.
+// Public installs contain only admitted wheels, so their installed payload
+// must match RECORD. Private builds can legitimately patch shared files.
 func checkWheelRecords(ctx context.Context, dir string, m marker) error {
 	venv := m.Activation["VIRTUAL_ENV"]
 	if !filepath.IsLocal(venv) {
@@ -85,7 +91,7 @@ func checkWheelRecords(ctx context.Context, dir string, m marker) error {
 		return fmt.Errorf("Python launcher: %w", err)
 	}
 	if runtime.GOOS == "windows" {
-		return checkSitePackages(ctx, prefix, filepath.Join(prefix, "Lib", "site-packages"))
+		return checkSitePackages(ctx, prefix, filepath.Join(prefix, "Lib", "site-packages"), m.Public)
 	}
 	lib := filepath.Join(prefix, "lib")
 	versions, err := os.ReadDir(lib)
@@ -98,7 +104,7 @@ func checkWheelRecords(ctx context.Context, dir string, m marker) error {
 			continue
 		}
 		site := filepath.Join(lib, version.Name(), "site-packages")
-		if err := checkSitePackages(ctx, prefix, site); err != nil {
+		if err := checkSitePackages(ctx, prefix, site, m.Public); err != nil {
 			return err
 		}
 		found = true
@@ -109,14 +115,14 @@ func checkWheelRecords(ctx context.Context, dir string, m marker) error {
 	return nil
 }
 
-func checkSitePackages(ctx context.Context, prefix, site string) error {
+func checkSitePackages(ctx context.Context, prefix, site string, verifyHashes bool) error {
 	packages, err := os.ReadDir(site)
 	if err != nil {
 		return err
 	}
 	for _, pkg := range packages {
 		if strings.HasSuffix(pkg.Name(), ".dist-info") {
-			if err := checkWheelRecord(ctx, prefix, site, pkg.Name()); err != nil {
+			if err := checkWheelRecord(ctx, prefix, site, pkg.Name(), verifyHashes); err != nil {
 				return fmt.Errorf("%s: %w", pkg.Name(), err)
 			}
 		}
@@ -124,7 +130,7 @@ func checkSitePackages(ctx context.Context, prefix, site string) error {
 	return nil
 }
 
-func checkWheelRecord(ctx context.Context, prefix, site, dist string) error {
+func checkWheelRecord(ctx context.Context, prefix, site, dist string, verifyHashes bool) error {
 	f, err := os.Open(filepath.Join(site, dist, "RECORD"))
 	if err != nil {
 		return err
@@ -169,5 +175,44 @@ func checkWheelRecord(ctx context.Context, prefix, site, dist string) error {
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("wheel RECORD entry %q is not a regular file", name)
 		}
+		if verifyHashes {
+			if err := verifyRecordEntry(ctx, prefix, rel, row, info.Size(), dist); err != nil {
+				return err
+			}
+		}
 	}
+}
+
+func verifyRecordEntry(ctx context.Context, prefix, rel string, row []string, size int64, dist string) error {
+	if row[1] == "" && row[2] == "" && (row[0] == dist+"/RECORD" || strings.HasSuffix(row[0], ".pyc")) {
+		return nil
+	}
+	algo, digest, _ := strings.Cut(row[1], "=")
+	var h stdhash.Hash
+	switch algo {
+	case "sha256":
+		h = sha256.New()
+	case "sha384":
+		h = sha512.New384()
+	case "sha512":
+		h = sha512.New()
+	default:
+		return fmt.Errorf("wheel RECORD entry %q has no supported digest", row[0])
+	}
+	wantSize, err := strconv.ParseInt(row[2], 10, 64)
+	if err != nil || wantSize != size {
+		return fmt.Errorf("wheel RECORD size mismatch at %q", row[0])
+	}
+	f, err := confine.Open(prefix, filepath.ToSlash(rel))
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := io.Copy(h, contextReader{ctx, f}); err != nil {
+		return err
+	}
+	if base64.RawURLEncoding.EncodeToString(h.Sum(nil)) != digest {
+		return fmt.Errorf("wheel RECORD digest mismatch at %q", row[0])
+	}
+	return nil
 }

@@ -114,6 +114,9 @@ func (a *attempt) live() bool {
 func (w *worker) startLocked(l contract.Launch) {
 	rec := record{Ref: l.Ref, Session: w.session, Launch: l, Granted: w.clock.Now(),
 		PrivateData: l.WorkerData == contract.WorkerDataEphemeral}
+	if recipe := l.Variant.Environment; rec.PrivateData && recipe != nil && recipe.PublicWheelViews {
+		rec.PublicEnvironment = recipe.Key
+	}
 	name, ok := attemptName(l.Ref)
 	if ok {
 		rec.Dirs = attemptDirs(w.cfg.Node.StateRoot, name)
@@ -258,8 +261,15 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		w.mu.Unlock()
 		req := contract.EnvRequest{Target: l.Variant.Target, Extension: l.Extension, Check: l.Check, Devices: devices, CacheOnly: l.CacheOnly,
 			HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: attemptEnv, OOMScoreAdj: l.OOMScoreAdj}
-		if a.rec.PrivateData && !l.RetainEnvironment {
-			req.PrivateRoot = filepath.Join(a.dirs.Scratch, "environment")
+		if a.rec.PrivateData {
+			if l.RetainEnvironment {
+				req.ViewRoot = filepath.Join(a.dirs.Scratch, "environment")
+				if err := removeAttemptTree(req.ViewRoot); err != nil {
+					return w.refuse(a, causeOf(err, "environment_failed"), err)
+				}
+			} else {
+				req.PrivateRoot = filepath.Join(a.dirs.Scratch, "environment")
+			}
 		}
 		if l.CheckOnly {
 			req.Recheck, req.CheckTimeout = true, l.WallTime // a check job's wall time bounds the check command
@@ -268,7 +278,18 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 			req.Recipe = *l.Variant.Environment
 		}
 		began := w.clock.Now()
-		if act, err = w.cfg.Envs.Prepare(a.launchCtx, req); err != nil {
+		act, err = w.cfg.Envs.Prepare(a.launchCtx, req)
+		if errors.Is(err, contract.ErrPublicEnvironment) && a.rec.PrivateData && req.PrivateRoot == "" {
+			req.PrivateRoot, req.ViewRoot = req.ViewRoot, ""
+			req.CacheOnly = false
+			fmt.Fprintln(a.spool, "wheel-only preparation failed; preparing inside the attempt")
+			act, err = w.cfg.Envs.Prepare(a.launchCtx, req)
+		}
+		if err == nil && req.ViewRoot != "" && (act.View == nil || act.Dir != req.ViewRoot) {
+			w.cfg.Envs.Release(append(act.SidecarKeys, act.Key)...)
+			err = errors.New("retained environment did not return an attempt-owned view")
+		}
+		if err != nil {
 			if l.CheckOnly && a.launchCtx.Err() == nil {
 				return w.checked(a, began, err)
 			}
@@ -312,13 +333,6 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		Background:  w.cfg.Node.Role == "interactive",
 		Logs:        a.spool,
 	}
-	if l.RetainEnvironment {
-		cache := filepath.Join(w.cfg.Node.CacheRoot, "environments")
-		python := filepath.Join(cache, "python")
-		spec.ReadRoots = withRoot(spec.ReadRoots, python)
-		spec.ExecRoots = withRoot(spec.ExecRoots, python)
-		spec.ReadOnly = []string{cache, act.Dir}
-	}
 	// The job runs only once its custody is on disk, so a restart at any
 	// point either finds the tree to adopt or knows no job process ran.
 	spec.Record = func(c contract.Custody) error {
@@ -326,6 +340,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		a.rec.Custody, a.rec.StartedAt, a.rec.Setup, a.rec.Staging, a.rec.Staged = &c, now, now.Sub(a.rec.Granted), staging, staged
+		a.rec.EnvironmentView = act.View
 		a.rec.LogBase = a.spool.length() // the tree's output follows; nothing of it runs yet
 		return writeRecord(w.cfg.Node.StateRoot, a.rec)
 	}
@@ -909,7 +924,7 @@ func (w *worker) end(a *attempt) {
 	accepted := a.settled
 	keep := !private && (keepFiles(a.rec.Result) || a.rec.Custody != nil && !accepted)
 	w.mu.Unlock()
-	w.cfg.Envs.Release(a.envKeys...)
+	defer w.cfg.Envs.Release(a.envKeys...)
 	if private && accepted {
 		w.finishDeletion(a)
 		return
