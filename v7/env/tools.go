@@ -74,13 +74,17 @@ var fetchTool = func(ctx context.Context, url string) (io.ReadCloser, error) {
 
 // tool resolves a build step's program: PATH first, then uv's and pixi's
 // pinned releases. Any other program must be on PATH.
-func (c *Cache) tool(ctx context.Context, name string) (string, error) {
-	if p, err := exec.LookPath(name); err == nil {
-		return p, nil
+func (c *Cache) tool(ctx context.Context, name, searchPath string) (string, error) {
+	for _, dir := range filepath.SplitList(searchPath) {
+		if filepath.IsAbs(dir) {
+			if p, err := exec.LookPath(filepath.Join(dir, name)); err == nil {
+				return p, nil
+			}
+		}
 	}
 	r, ok := pinnedTool(name, runtime.GOOS, runtime.GOARCH)
 	if !ok {
-		return "", fmt.Errorf("%s is not on the worker's PATH", name)
+		return "", fmt.Errorf("%s is not on the environment build PATH", name)
 	}
 	c.toolMu.Lock()
 	defer c.toolMu.Unlock()

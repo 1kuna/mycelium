@@ -387,14 +387,11 @@ func (c *Cache) release(key string) {
 }
 
 func activation(dir string, m marker) contract.Activation {
-	a := contract.Activation{Key: m.Key, Dir: dir, Env: map[string]string{}, Build: m.Build}
-	for k, v := range m.Activation {
-		a.Env[k] = filepath.Join(dir, v)
+	env := absoluteActivation(dir, m.Activation)
+	if bin := env["PATH"]; bin != "" {
+		env["PATH"] = joinPath(bin, os.Getenv("PATH"))
 	}
-	if bin := a.Env["PATH"]; bin != "" {
-		a.Env["PATH"] = bin + string(os.PathListSeparator) + os.Getenv("PATH")
-	}
-	return a
+	return contract.Activation{Key: m.Key, Dir: dir, Env: env, Build: m.Build}
 }
 
 // acquire holds an environment from the start of preparation through Release.
@@ -535,7 +532,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return marker{}, err
 	}
-	steps, act, err := plan(r, dir, c.root)
+	steps, err := plan(r, dir, c.root)
 	if err != nil {
 		return marker{}, invalidRecipe(invalid("job_environment_invalid", err.Error()))
 	}
@@ -554,19 +551,25 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		}
 	}
 	start := time.Now()
-	m := marker{Key: r.Key, Backend: r.Backend, Activation: act}
+	m := marker{Key: r.Key, Backend: r.Backend, Activation: map[string]string{}}
 	env := buildEnv(c.root, dir)
+	if r.Binary != "" || custom && r.LockFile == "" {
+		initial := map[string]string{"PATH": "bin"}
+		activate(m.Activation, initial)
+		activate(env, absoluteActivation(dir, initial))
+	}
 	if r.PublicPackages {
 		env["UV_CACHE_DIR"] = filepath.Join(c.root, publicUVDownloadsKey)
 	}
-	for _, argv := range steps {
+	for _, step := range steps {
+		argv := step.argv
 		fmt.Fprintf(logs, "environment %s: %s\n", short(r.Key), strings.Join(argv, " "))
-		if !strings.Contains(argv[0], "/") {
-			if argv[0], err = c.tool(ctx, argv[0]); err != nil {
+		if !filepath.IsAbs(argv[0]) && !strings.ContainsAny(argv[0], "/\\") {
+			if argv[0], err = c.tool(ctx, argv[0], env["PATH"]); err != nil {
 				return marker{}, fmt.Errorf("environment build: %w", err)
 			}
 		}
-		reading, err := c.exec(ctx, argv, dir, env, nil, nil, true, req.OOMScoreAdj, req.BackgroundRAM, logs, filepath.Join(dir, stepFile))
+		reading, err := c.exec(ctx, argv, dir, maps.Clone(env), nil, nil, true, req.OOMScoreAdj, req.BackgroundRAM, logs, filepath.Join(dir, stepFile))
 		if err != nil {
 			if req.BackgroundRAM == 0 && ctx.Err() == nil { // a failed foreground build starts clean
 				os.RemoveAll(dir)
@@ -575,6 +578,14 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		}
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
+		activate(m.Activation, step.activate)
+		activate(env, absoluteActivation(dir, step.activate))
+	}
+	if r.Backend == "npm" && r.LockFile != "" {
+		// npm ci can leave no directory for a lock with zero packages.
+		if err := os.MkdirAll(filepath.Join(dir, "node_modules"), 0o755); err != nil {
+			return marker{}, err
+		}
 	}
 	if uv {
 		if err := checkWheelRecords(ctx, dir, m); err != nil {

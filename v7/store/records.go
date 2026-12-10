@@ -33,9 +33,8 @@ type Job struct {
 	PlannedStops    int       `json:"planned_stops"`
 	LastPlannedStop time.Time `json:"last_planned_stop,omitzero"`
 	InteractiveTurn string    `json:"interactive_turn,omitempty"` // machine that yielded an interactive resident
-	// Refused counts each machine's deterministic launch refusals for this
-	// job (a failed build, a runner that can't start it) since its last
-	// start there.
+	// Refused counts each machine's host-side launch refusals for this job
+	// since its last start there.
 	Refused map[string]int `json:"refused,omitempty"`
 
 	Pause         *contract.JobPause `json:"pause,omitempty"`

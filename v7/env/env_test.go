@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -233,6 +234,82 @@ func TestNPMBuild(t *testing.T) {
 	}
 	if act.Env["NODE_PATH"] != filepath.Join(act.Dir, "node_modules") {
 		t.Fatalf("activation %+v", act.Env)
+	}
+}
+
+func TestNPMBuildUsesPixiTools(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses shell executables")
+	}
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	tools := map[string]string{
+		"pixi": `#!/bin/sh
+set -eu
+/bin/mkdir -p .pixi/envs/default/bin
+/bin/cp "$0" .pixi/envs/default/bin/npm
+/bin/cp "$0" .pixi/envs/default/bin/node
+`,
+		"npm": "#!/bin/sh\nexit 99\n",
+	}
+	for name, script := range tools {
+		if name == "pixi" {
+			script = "#!/bin/sh\n" + `case "${0##*/}" in
+node) exit 0 ;;
+npm)
+  set -eu
+  test "$(command -v node)" = "${0%/*}/node"
+  node
+  /bin/mkdir -p node_modules/.bin
+  /bin/cp "$0" node_modules/.bin/package-tool
+  exit 0 ;;
+package-tool) exit 0 ;;
+esac
+` + strings.TrimPrefix(script, "#!/bin/sh\n")
+		}
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, runner, _ := newCache(t)
+	req := contract.EnvRequest{Recipe: contract.EnvironmentRecipe{Backend: "npm", LockFile: "app/package-lock.json",
+		Files: map[string][]byte{
+			"package.json":      []byte(`{}`),
+			"package-lock.json": []byte(`{"lockfileVersion":3,"packages":{"":{}}}`),
+			"pixi.toml":         []byte("[workspace]"),
+			"pixi.lock":         []byte("version: 7"),
+		},
+		Build: []string{"package-tool"},
+	}}
+	act, err := c.Prepare(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := filepath.Join(act.Dir, ".pixi", "envs", "default")
+	steps := runner.started()
+	if steps[1].Command[0] != filepath.Join(prefix, "bin", "npm") ||
+		!slices.Contains(filepath.SplitList(act.Env["PATH"]), filepath.Join(prefix, "bin")) ||
+		act.Env["CONDA_PREFIX"] != prefix {
+		t.Fatalf("build and job did not use the same Node layer: %+v", act.Env)
+	}
+}
+
+func TestInvalidNPMRecipeReportsAllFindingsBeforeBuild(t *testing.T) {
+	c, runner, _ := newCache(t)
+	recipe := contract.EnvironmentRecipe{Backend: "npm", LockFile: "app/package-lock.json", Files: map[string][]byte{
+		"package.json":      []byte(`{"dependencies":{"one":"1"},"devDependencies":{"two":"2"}}`),
+		"package-lock.json": []byte(`{"lockfileVersion":3,"packages":{"":{}}}`),
+		"pixi.lock":         []byte("version: 7"),
+	}}
+	_, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe})
+	var typed *contract.CauseError
+	if !errors.As(err, &typed) || typed.Cause.LaunchFaultCode() != "job_environment_invalid" || len(runner.started()) != 0 {
+		t.Fatalf("build ran or the refusal was not actionable: %v", err)
+	}
+	for _, finding := range []string{"dependencies", "devDependencies", "pixi.toml"} {
+		if !strings.Contains(typed.Cause.Reason, finding) {
+			t.Fatalf("missing %s in %s", finding, typed.Cause.Reason)
+		}
 	}
 }
 

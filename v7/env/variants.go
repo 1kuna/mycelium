@@ -115,6 +115,11 @@ func validateLock(r contract.EnvironmentRecipe) []error {
 	if (r.Backend == "" || r.Backend == "uv") && r.Python == "" {
 		findings = append(findings, invalid("job_environment_invalid", fmt.Sprintf("environment lock %q requires a Python version", r.LockFile)))
 	}
+	if r.Backend == "npm" {
+		for _, finding := range npmLockFindings(r) {
+			findings = append(findings, invalid("job_environment_invalid", finding))
+		}
+	}
 	return findings
 }
 

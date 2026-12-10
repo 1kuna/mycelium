@@ -225,11 +225,11 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 			return marker{}, err
 		}
 	}
-	uv, err := c.tool(ctx, "uv")
+	env := buildEnv(stage, stage)
+	uv, err := c.tool(ctx, "uv", env["PATH"])
 	if err != nil {
 		return marker{}, err
 	}
-	env := buildEnv(stage, stage)
 	env["UV_PYTHON_INSTALL_DIR"] = filepath.Join(image, "python")
 	prefix := filepath.Join(image, "venv")
 	python := filepath.Join(prefix, "bin", "python")

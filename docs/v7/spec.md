@@ -388,6 +388,14 @@ maintenance:
 - Project environments from uv, Pixi or npm locks travel with the file; each
   worker builds and verifies its own copy from the exact locked recipe
   (MY-44). No operator registration.
+
+An npm recipe freezes `package-lock.json` and the adjacent `package.json`. If both `pixi.toml` and `pixi.lock` are present beside them, Mycelium installs the default Pixi environment first and uses its tools before the worker’s tools. It runs `npm ci` from the frozen recipe and links the read-only package tree as `node_modules` in the package directory inside the attempt’s staged work tree. A separate `run.workdir` inside that tree gets the same link if it is outside the package directory. Existing `node_modules` entries take precedence. Node’s ESM imports and CommonJS `require` resolve packages through normal directory lookup, and package executables are on `PATH`. Keep runtime writes in the attempt’s writable directories.
+
+- A finding supported by the frozen recipe is a job fault on every worker.
+  The queue reports all known findings together and sends one terminal
+  completion (MY-75). An opaque build error stays a host fault, prefers a
+  route with fewer refusals and counts against the existing infrastructure
+  budget even if the command never began.
 - Extensions wrap existing software; variants name an exact OS, arch and
   backend with their own environments, needs and checks, with no inheritance
   or fallback between variants (MY-12). Qualification is **derived**: the

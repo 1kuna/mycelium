@@ -596,15 +596,20 @@ func clearlyBetter(a, b cost) bool {
 // the tie by today's order. why says what decided it.
 func (p *pass) best(rs []*route) (*route, string) {
 	costs := make([]cost, len(rs))
+	leastRefusals := math.MaxInt
 	for i, r := range rs {
 		costs[i] = p.cost(r)
+		leastRefusals = min(leastRefusals, r.j.v.Refused[r.m.v.ID])
 	}
 	var b *route
 	dominated := 0
 	for i, r := range rs {
+		if r.j.v.Refused[r.m.v.ID] > leastRefusals {
+			continue
+		}
 		beaten := false
 		for k := range rs {
-			if k != i && clearlyBetter(costs[k], costs[i]) {
+			if k != i && rs[k].j.v.Refused[rs[k].m.v.ID] == leastRefusals && clearlyBetter(costs[k], costs[i]) {
 				beaten = true
 				break
 			}

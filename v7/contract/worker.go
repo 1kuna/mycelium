@@ -162,6 +162,10 @@ const (
 
 const CauseEnvironmentNotReady = "environment_not_ready"
 
+// CauseEnvironmentBuildFailed is a setup failure without recipe-wide
+// evidence. The queue tries another route within its infrastructure budget.
+const CauseEnvironmentBuildFailed = "environment_failed"
+
 type DirectiveAction string
 
 const (

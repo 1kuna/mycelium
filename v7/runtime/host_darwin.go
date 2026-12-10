@@ -83,8 +83,11 @@ func (h darwinHost) admit(p *plan) error {
 		}
 		if pool != nil {
 			for _, path := range p.Policy.ReadOnly {
+				if within(canonical(p.Dirs.Root), path) {
+					continue // private environment protected while preparing the attempt UID
+				}
 				if h.cacheRoot == "" || !within(h.cacheRoot, path) {
-					return errors.New("plain macOS job read-only root is outside the protected environment cache")
+					return errors.New("plain macOS job read-only root is outside the attempt and protected environment cache")
 				}
 			}
 			p.Policy.Enforcer = "darwin-uid"

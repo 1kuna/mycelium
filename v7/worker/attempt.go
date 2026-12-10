@@ -310,6 +310,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		return procenv.Attempt(w.environ, l, a.dirs, act, st.Env, devices, w.cfg.Node.Host)
 	}
 	var act contract.Activation
+	npm := npmRecipe(l)
 	if l.Variant.Environment != nil || l.Extension != nil || l.Check {
 		w.setPhase(a, contract.PhasePreparing)
 		w.mu.Lock()
@@ -320,6 +321,9 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 			QualificationRoot: qualificationRoot(a.dirs)}
 		if a.rec.PrivateData && !l.RetainEnvironment {
 			req.PrivateRoot = privateEnvironmentRoot(a.dirs)
+			if npm != nil {
+				req.PrivateRoot = privateNPMRoot(a.dirs)
+			}
 		}
 		if l.CheckOnly {
 			req.Recheck, req.CheckTimeout = true, l.WallTime // a check job's wall time bounds the check command
@@ -333,7 +337,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 			if l.CheckOnly && a.launchCtx.Err() == nil {
 				return w.checked(a, began, err)
 			}
-			cause := causeOf(err, "environment_failed")
+			cause := causeOf(err, contract.CauseEnvironmentBuildFailed)
 			if cause.Reason == "" {
 				if l.Extension != nil {
 					cause.Reason = fmt.Sprintf("environment or check for extension %s@%s", l.Extension.Name, l.Extension.Version)
@@ -348,6 +352,11 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		}
 		if l.CheckOnly {
 			return w.checked(a, began, nil)
+		}
+	}
+	if npm != nil {
+		if err := linkNPMModules(a.dirs.Work, l.Workdir, npm.LockFile, act.Dir); err != nil {
+			return w.refuse(a, causeOf(err, contract.CauseEnvironmentBuildFailed), err)
 		}
 	}
 	command, sidecars := l.Command, l.Sidecars
@@ -387,6 +396,9 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		spec.ReadRoots = withRoot(spec.ReadRoots, python)
 		spec.ExecRoots = withRoot(spec.ExecRoots, python)
 		spec.ReadOnly = []string{cache, act.Dir}
+	}
+	if npm != nil {
+		spec.ReadOnly = append(spec.ReadOnly, act.Dir)
 	}
 	// The job runs only once its custody is on disk, so a restart at any
 	// point either finds the tree to adopt or knows no job process ran.
@@ -966,12 +978,24 @@ func privateEnvironmentRoot(d contract.AttemptDirs) string {
 	return filepath.Join(d.Scratch, "environment")
 }
 
+func privateNPMRoot(d contract.AttemptDirs) string {
+	// The package tree lives outside the job's writable scratch and work
+	// directories but is still removed with an ephemeral attempt.
+	return filepath.Join(d.Root, "npm-environment")
+}
+
 func (w *worker) settlePrivateInstall(a *attempt) bool {
 	if a.dirs.Root == "" {
 		return true
 	}
 	return w.retryDeletion(a, func() error {
-		return env.SettlePrivateBuilds(w.ctx, privateEnvironmentRoot(a.dirs), w.cfg.Runner, io.Discard)
+		if err := env.SettlePrivateBuilds(w.ctx, privateEnvironmentRoot(a.dirs), w.cfg.Runner, io.Discard); err != nil {
+			return err
+		}
+		if npmRecipe(&a.launch) != nil {
+			return env.SettlePrivateBuilds(w.ctx, privateNPMRoot(a.dirs), w.cfg.Runner, io.Discard)
+		}
+		return nil
 	})
 }
 

@@ -33,7 +33,7 @@ type NodeConfig struct {
 	JoiningListen string        `json:"joining_listen,omitempty"`        // queue role: the pinned TLS endpoint other machines join and work through
 	DB            string        `json:"db,omitempty"`                    // queue role: SQLite path, or the shared authority DSN file
 	FileRetention time.Duration `json:"file_retention,omitempty"`        // default 72h (MY-47)
-	Path          string        `json:"path,omitempty"`                  // the service PATH: environment builds find uv, pixi and npm on it
+	Path          string        `json:"path,omitempty"`                  // the service PATH, after tools from completed environment build steps
 	UnitEnv       string        `json:"unit_environment_file,omitempty"` // Linux: non-secret variables the unit loads (GPU library paths, r6.77's gpu.env)
 	HealthHook    string        `json:"health_hook,omitempty"`           // queue role: executable that receives health alerts (r6.77's MYCE_HEALTH_NOTIFY)
 	NotifyAllow   []string      `json:"notify_allow,omitempty"`          // queue role: hosts, addresses and CIDRs completion receivers may use besides public HTTPS (r6.77's MYCE_NOTIFY_ALLOW)

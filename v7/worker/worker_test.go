@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -21,6 +22,61 @@ import (
 )
 
 var ref1 = contract.AttemptRef{Job: "job-1", Attempt: 1}
+
+type stagedNPMProject struct{ fakeStager }
+
+func (s stagedNPMProject) Stage(_ context.Context, _ contract.Launch, dir string) (contract.Staged, error) {
+	return contract.Staged{}, os.MkdirAll(filepath.Join(dir, "project", "src"), 0o700)
+}
+
+type npmEnvs struct {
+	fakeEnvs
+	dir string
+}
+
+func (e npmEnvs) Prepare(context.Context, contract.EnvRequest) (contract.Activation, error) {
+	return contract.Activation{Key: "env", Dir: e.dir, Env: map[string]string{"NODE_PATH": filepath.Join(e.dir, "node_modules")}}, nil
+}
+
+func TestNPMWorktreeResolvesESMAndCommonJS(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("Node is needed for the module-resolution fixture")
+	}
+	cache := t.TempDir()
+	pkg := filepath.Join(cache, "node_modules", "fixture")
+	if err := os.MkdirAll(pkg, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkg, "index.js"), []byte("module.exports = 42;"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t)
+	h.w.cfg.Stager, h.w.cfg.Envs = stagedNPMProject{}, npmEnvs{dir: cache}
+	entry := start(ref1, func(l *contract.Launch) {
+		l.Variant.Environment = &contract.EnvironmentRecipe{Backend: "npm", LockFile: "project/package-lock.json"}
+		l.Workdir = "project/src"
+		l.Command = []string{node, "--import", "fixture", "-e", "if (require('fixture') !== 42) process.exit(1)"}
+	})
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{entry}})
+	h.cycle()
+	h.until(func() bool { return h.runner.count() == 1 || h.phase(ref1, contract.PhaseRefused)() }, false)
+	if h.runner.count() == 0 {
+		t.Fatal("worker refused a staged npm project")
+	}
+	spec := h.runner.spec(0)
+	cmd := exec.CommandContext(t.Context(), spec.Command[0], spec.Command[1:]...)
+	cmd.Dir, cmd.Env = spec.Workdir, []string{"NODE_PATH=" + spec.Env["NODE_PATH"]}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Node could not import and require the cached package: %v\n%s", err, out)
+	}
+	if target, err := os.Readlink(filepath.Join(spec.Dirs.Work, "project", "node_modules")); err != nil || target != filepath.Join(cache, "node_modules") {
+		t.Fatalf("missing cache link: %q %v", target, err)
+	}
+	if !slices.Contains(spec.ReadOnly, cache) {
+		t.Fatalf("runtime did not receive a read-only cache root: %v", spec.ReadOnly)
+	}
+}
 
 type stallOneCheckin struct {
 	contract.WorkerAPI

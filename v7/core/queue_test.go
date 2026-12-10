@@ -656,25 +656,46 @@ func TestDarwinJobAccountReleasedBeforeResultUploadCompletes(t *testing.T) {
 	}
 }
 
-// A launch refused deterministically (here a failed environment build)
-// twice running on the only machine that can run the job fails the job,
-// instead of being granted again on every pass (seen live: 862 attempts in
-// about a minute).
-func TestEnvironmentBuildFailingEverywhereFailsTheJob(t *testing.T) {
+// An opaque setup failure stays a host fault. Try another eligible host
+// before spending another retry on the first, and count the bounded budget
+// even though the command never started.
+func TestEnvironmentBuildHostFailureRoutesElsewhere(t *testing.T) {
 	e := newEnv(t)
-	j := e.submit(spec("x"))
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	s := spec("x")
+	s.Class = "production"
+	j := e.submit(s)
 	e.checkin("m1", "s1")
-	refusals := 0
-	for i := 0; i < 6 && !e.job(j.ID).State.Terminal(); i++ {
-		e.tick()
-		if st := find(e.checkin("m1", "s1"), contract.ActStart); st != nil {
-			e.checkin("m1", "s1", contract.AttemptReport{Ref: st.Ref, Phase: contract.PhaseRefused,
-				Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "environment_failed"}})
-			refusals++
-		}
+	e.tick()
+	first := find(e.checkin("m1", "s1"), contract.ActStart)
+	if first == nil {
+		t.Fatal("first machine was not offered the job")
 	}
-	if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "environment_failed" || refusals != 2 {
-		t.Fatalf("%s %q after %d refusals", got.State, got.DiagnosticCode, refusals)
+	e.checkin("m2", "s2")
+	refuse := func(machine, session string, st *contract.Directive) {
+		e.checkin(machine, session, contract.AttemptReport{Ref: st.Ref, Phase: contract.PhaseRefused,
+			Cause: &contract.Cause{Operation: "environment", Class: "host", Code: "environment_failed"}})
+	}
+	refuse("m1", "s1", first)
+	e.tick()
+	if st := find(e.checkin("m1", "s1"), contract.ActStart); st != nil {
+		t.Fatalf("reoffered to the failed machine: %+v", st)
+	}
+	second := find(e.checkin("m2", "s2"), contract.ActStart)
+	if second == nil {
+		t.Fatal("second machine was not offered the job")
+	}
+	refuse("m2", "s2", second)
+	e.tick()
+	third := find(e.checkin("m1", "s1"), contract.ActStart)
+	if third == nil {
+		t.Fatal("last retry was not offered")
+	}
+	refuse("m1", "s1", third)
+	if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "infrastructure_retries_exhausted" ||
+		got.InfrastructureRetries != 2 || got.Starts != 0 {
+		t.Fatalf("setup refusals bypassed the infrastructure budget: %+v", got)
 	}
 }
 

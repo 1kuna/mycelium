@@ -119,6 +119,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		return
 	}
 	j.InteractiveTurn = ""
+	buildRefusal := a.Phase == contract.PhaseRefused && cause != nil && cause.Code == contract.CauseEnvironmentBuildFailed
 	switch {
 	case j.CancelledAt != nil:
 		q.settleCancel(w, j)
@@ -161,8 +162,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			return
 		}
 		q.finish(w, j, contract.StateFailed, "command_failed", "the command failed")
-	case outcome == contract.OutcomeHostFault && a.StartedAt != nil:
+	case outcome == contract.OutcomeHostFault && (a.StartedAt != nil || buildRefusal):
 		j.Cause = cause
+		if buildRefusal {
+			recordRefusal(j, a.Machine)
+		}
 		if recordLoss(j) {
 			q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "infrastructure retries exhausted after "+causeText(cause))
 			return
@@ -182,6 +186,15 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		}
 		q.requeue(w, j, string(outcome)+": "+causeText(cause))
 	}
+}
+
+func recordRefusal(j *store.Job, machine string) {
+	refused := maps.Clone(j.Refused)
+	if refused == nil {
+		refused = map[string]int{}
+	}
+	refused[machine]++
+	j.Refused = refused
 }
 
 // fenceMemoryStop requires RAM observed after the stopped tree exited.

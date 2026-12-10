@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -32,6 +34,11 @@ func RecipeKey(r contract.EnvironmentRecipe) string {
 		Files                                      map[string][]byte
 		Assets                                     contract.FileManifest
 	}{r.Backend, r.Environment, r.Python, path.Base(r.LockFile), path.Base(r.Binary), r.Build, r.Files, r.Assets})
+	if r.Backend == "npm" && r.LockFile != "" {
+		// Rebuild legacy npm trees with the correct Node toolchain and
+		// read-only publication before linking to them from staged source.
+		return hash("npm-v1:" + key)
+	}
 	if r.PublicPackages {
 		// Old cache entries may have been writable by job commands.
 		return hash("public-packages-v1:" + key)
@@ -83,52 +90,57 @@ func lockFiles(backend, lock string) ([]string, error) {
 	return nil, fmt.Errorf("unsupported lock %s for backend %q", lock, backend)
 }
 
-// plan lists the install commands for a recipe and its activation, as
-// paths relative to the environment folder. Every install reads only the
-// exact lock: uv sync --frozen, pixi install --frozen, npm ci.
-func plan(r contract.EnvironmentRecipe, dir, root string) ([][]string, map[string]string, error) {
-	var steps [][]string
-	act := map[string]string{}
+type buildStep struct {
+	argv     []string
+	activate map[string]string // paths this step makes available to later steps and jobs
+}
+
+// plan gives each frozen install step the activation it produces.
+// Paths are relative to the environment directory.
+func plan(r contract.EnvironmentRecipe, dir, root string) ([]buildStep, error) {
+	var steps []buildStep
+	add := func(act map[string]string, argv ...string) {
+		steps = append(steps, buildStep{argv: argv, activate: act})
+	}
 	switch {
 	case r.LockFile == "" && r.Binary == "" && len(r.Build) == 0:
-		return nil, nil, errors.New("recipe requires either a lock file or a binary/build")
+		return nil, errors.New("recipe requires either a lock file or a binary/build")
 	case r.LockFile == "":
 	case r.Backend == "pixi":
 		name := r.Environment
 		if name == "" {
 			name = "default"
 		}
-		steps = append(steps, []string{"pixi", "install", "--frozen", "--environment", name})
-		act["PATH"], act["CONDA_PREFIX"] = filepath.Join(".pixi", "envs", name, "bin"), filepath.Join(".pixi", "envs", name)
+		add(pixiActivation(name), "pixi", "install", "--frozen", "--environment", name)
 	case r.Backend == "npm":
-		if r.Files["pixi.lock"] != nil {
-			steps = append(steps, []string{"pixi", "install", "--frozen"})
+		if len(r.Files["pixi.lock"]) > 0 {
+			add(pixiActivation("default"), "pixi", "install", "--frozen")
 		}
-		steps = append(steps, []string{"npm", "ci", "--cache", filepath.Join(root, "downloads", "npm"), "--prefer-offline", "--no-audit", "--no-fund"})
-		act["PATH"], act["NODE_PATH"] = filepath.Join("node_modules", ".bin"), "node_modules"
+		add(map[string]string{"PATH": filepath.Join("node_modules", ".bin"), "NODE_PATH": "node_modules"},
+			"npm", "ci", "--cache", filepath.Join(root, "downloads", "npm"), "--prefer-offline", "--no-audit", "--no-fund")
 	case r.Backend == "" || r.Backend == "uv":
 		if r.Python == "" {
-			return nil, nil, errors.New("a Python lock file requires a python version")
+			return nil, errors.New("a Python lock file requires a python version")
 		}
+		bin := "bin"
+		python := "python"
+		if runtime.GOOS == "windows" {
+			bin, python = "Scripts", "python.exe"
+		}
+		venv := map[string]string{"PATH": filepath.Join("venv", bin), "VIRTUAL_ENV": "venv"}
 		if r.Files["uv.lock"] != nil {
-			steps = append(steps, []string{"uv", "sync", "--frozen", "--no-dev", "--no-install-project", "--no-editable", "--python", r.Python})
+			add(venv, "uv", "sync", "--frozen", "--no-dev", "--no-install-project", "--no-editable", "--python", r.Python)
 		} else {
-			steps = append(steps, []string{"uv", "venv", "--python", r.Python, filepath.Join(dir, "venv")},
-				[]string{"uv", "pip", "sync", "--python", filepath.Join(dir, "venv", "bin", "python"), "requirements.txt"})
+			add(venv, "uv", "venv", "--python", r.Python, filepath.Join(dir, "venv"))
+			add(nil, "uv", "pip", "sync", "--python", filepath.Join(dir, "venv", bin, python), "requirements.txt")
 		}
 		if r.PublicPackages {
 			for i := range steps {
-				steps[i] = append(steps[i], "--no-config")
+				steps[i].argv = append(steps[i].argv, "--no-config")
 			}
 		}
-		act["PATH"], act["VIRTUAL_ENV"] = filepath.Join("venv", "bin"), "venv"
 	default:
-		return nil, nil, fmt.Errorf("unsupported environment backend %q", r.Backend)
-	}
-	if r.Binary != "" || len(r.Build) > 0 {
-		if act["PATH"] == "" {
-			act["PATH"] = "bin"
-		}
+		return nil, fmt.Errorf("unsupported environment backend %q", r.Backend)
 	}
 	if len(r.Build) > 0 {
 		argv := slices.Clone(r.Build)
@@ -136,9 +148,48 @@ func plan(r contract.EnvironmentRecipe, dir, root string) ([][]string, map[strin
 		for i := range argv {
 			argv[i] = rep.Replace(argv[i])
 		}
-		steps = append(steps, argv)
+		add(nil, argv...)
 	}
-	return steps, act, nil
+	return steps, nil
+}
+
+func pixiActivation(name string) map[string]string {
+	prefix := filepath.Join(".pixi", "envs", name)
+	bins := []string{filepath.Join(prefix, "bin")}
+	if runtime.GOOS == "windows" {
+		bins = []string{prefix, filepath.Join(prefix, "Library", "bin"), filepath.Join(prefix, "Scripts")}
+	}
+	return map[string]string{"PATH": joinPath(bins...), "CONDA_PREFIX": prefix}
+}
+
+func joinPath(paths ...string) string {
+	return strings.Join(slices.DeleteFunc(paths, func(p string) bool { return p == "" }), string(os.PathListSeparator))
+}
+
+// activate adds the newest toolchain ahead of earlier steps and the base
+// service PATH. The cache marker retains the same ordered relative paths.
+func activate(active, layer map[string]string) {
+	path := joinPath(layer["PATH"], active["PATH"])
+	maps.Copy(active, layer)
+	if path != "" {
+		active["PATH"] = path
+	}
+}
+
+func absoluteActivation(dir string, active map[string]string) map[string]string {
+	out := make(map[string]string, len(active))
+	for name, value := range active {
+		if name == "PATH" {
+			bins := filepath.SplitList(value)
+			for i, bin := range bins {
+				bins[i] = filepath.Join(dir, bin)
+			}
+			out[name] = joinPath(bins...)
+		} else {
+			out[name] = filepath.Join(dir, value)
+		}
+	}
+	return out
 }
 
 // installBinary places a recipe's binary in bin/, from the extension bundle

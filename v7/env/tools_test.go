@@ -38,21 +38,21 @@ func TestPinnedToolWhenPathLacksIt(t *testing.T) {
 	c, _, _ := newCache(t)
 
 	toolChecksums[key] = [2]string{"0000000000000000000000000000000000000000000000000000000000000000", old[1]}
-	if _, err := c.tool(t.Context(), "uv"); err == nil {
+	if _, err := c.tool(t.Context(), "uv", os.Getenv("PATH")); err == nil {
 		t.Fatal("an archive with the wrong digest was installed")
 	}
 	toolChecksums[key] = [2]string{hex.EncodeToString(sum[:]), old[1]}
-	exe, err := c.tool(t.Context(), "uv")
+	exe, err := c.tool(t.Context(), "uv", os.Getenv("PATH"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := os.ReadFile(exe); !bytes.Equal(got, script) {
 		t.Fatalf("installed %q", got)
 	}
-	if again, err := c.tool(t.Context(), "uv"); err != nil || again != exe || fetches != 2 {
+	if again, err := c.tool(t.Context(), "uv", os.Getenv("PATH")); err != nil || again != exe || fetches != 2 {
 		t.Fatalf("second resolve: %s %v, %d fetches", again, err, fetches)
 	}
-	if _, err := c.tool(t.Context(), "npm"); err == nil {
+	if _, err := c.tool(t.Context(), "npm", os.Getenv("PATH")); err == nil {
 		t.Fatal("npm has no pinned release and is not on PATH")
 	}
 }

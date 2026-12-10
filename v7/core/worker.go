@@ -463,7 +463,7 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 			}
 		}
 		q.endAttempt(w, wa, outcome, r.Cause, nil)
-		if r.Cause != nil && deterministic[r.Cause.Code] {
+		if outcome == contract.OutcomeHostFault && r.Cause != nil && deterministic[r.Cause.Code] {
 			q.refused(w, w.job(a.Ref.Job), a.Machine, r.Cause)
 		}
 		q.afterRelease(w, a.Ref.Job)
@@ -914,6 +914,7 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time) {
 	j := w.job(a.Ref.Job)
 	late := j.Starts == 0 && j.StartBy != nil && at.After(*startBy(j, w.now))
 	j.Starts++
+	j.Refused = maps.Clone(j.Refused)
 	delete(j.Refused, a.Machine)
 	w.note(j.ID, "started")
 	if late && j.Attempt == a.Ref.Attempt && !j.State.Terminal() && j.CancelledAt == nil {
@@ -1005,9 +1006,9 @@ var placementState = map[string]bool{
 }
 
 // deterministic are the launch refusals a rerun on the same machine meets
-// again: a failed environment build, a runner that can't start the tree.
-// A busy or missing card, staging and restore can clear by themselves.
-var deterministic = map[string]bool{"environment_failed": true, "launch_failed": true, "attempt_dirs": true, "custody_unwritable": true}
+// again. Environment builds use typed recipe faults or the infrastructure
+// budget instead.
+var deterministic = map[string]bool{"launch_failed": true, "attempt_dirs": true, "custody_unwritable": true}
 
 // refused records a deterministic launch refusal. A machine that refused
 // the job twice running can't run it; once that holds on every machine that
@@ -1017,10 +1018,7 @@ func (q *Queue) refused(w *txn, j *store.Job, machine string, cause *contract.Ca
 	if j == nil || j.State.Terminal() || j.CancelledAt != nil {
 		return
 	}
-	if j.Refused == nil {
-		j.Refused = map[string]int{}
-	}
-	j.Refused[machine]++
+	recordRefusal(j, machine)
 	compatible := 0
 	for id, m := range q.machines {
 		if !slices.ContainsFunc(q.variants[j.ID], func(v contract.Variant) bool {
