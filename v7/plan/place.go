@@ -43,6 +43,27 @@ func (p *pass) place(j *job) {
 		}
 	}
 	open = slices.DeleteFunc(open, func(r *route) bool { return r.missing != nil })
+	if len(open) > 0 && len(cold) > 0 {
+		// A warm worker that already failed should not spend the remaining
+		// retries while an eligible peer can build the recipe.
+		leastWarm, leastCold := math.MaxInt, math.MaxInt
+		for _, r := range open {
+			if r.startable() {
+				leastWarm = min(leastWarm, j.v.Refused[r.m.v.ID])
+			}
+		}
+		for _, r := range cold {
+			if p.canChoosePreparation(r) {
+				leastCold = min(leastCold, j.v.Refused[r.m.v.ID])
+			}
+		}
+		if leastWarm < math.MaxInt && leastCold < leastWarm {
+			cold = slices.DeleteFunc(cold, func(r *route) bool {
+				return !p.canChoosePreparation(r) || j.v.Refused[r.m.v.ID] != leastCold
+			})
+			open = slices.DeleteFunc(open, func(r *route) bool { return j.v.Refused[r.m.v.ID] > leastCold })
+		}
+	}
 	var preparing *route
 	if len(cold) > 0 && !slices.ContainsFunc(open, (*route).startable) {
 		preparing = p.prewarm(j, cold)

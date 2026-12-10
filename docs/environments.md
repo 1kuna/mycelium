@@ -18,8 +18,8 @@ environment: {backend: npm, lock_file: package-lock.json}         # npm (with pa
 
 The file name must be exactly one of those. A **relative** path, with
 `myce run --entry`, is read from the project root and uploaded
-with its companion; the queue freezes both into the job. An **absolute** path
-is read by the queue at that path. Each file is limited to 1 MiB. Optional
+with its companion. The queue freezes the submitted bytes into the job.
+Each file is limited to 1 MiB. Optional
 `platforms: [cpu, cuda]` limits which platforms the environment serves.
 
 - **uv and requirements:** the builder installs a uv-managed CPython of the
@@ -30,10 +30,10 @@ is read by the queue at that path. Each file is limited to 1 MiB. Optional
   solve. A stale lock, or one from an older Pixi, is refused at submission with
   `job_environment_invalid`; run `pixi lock` with 0.81.0 or later.
 
-An npm recipe freezes `package-lock.json` and the adjacent `package.json`. If both `pixi.toml` and `pixi.lock` are present beside them, Mycelium installs the default Pixi environment first and uses its tools before the worker’s tools. It runs `npm ci` from the frozen recipe and links the read-only package tree as `node_modules` in the package directory inside the attempt’s staged work tree. A different `run.workdir` inside that tree also gets the link for commands that use `./node_modules`. Existing `node_modules` entries take precedence. Node’s ESM imports and CommonJS `require` resolve packages through normal directory lookup, and package executables are on `PATH`. Keep runtime writes in the attempt’s writable directories.
+An npm recipe freezes `package-lock.json` and the adjacent `package.json`. If both `pixi.toml` and `pixi.lock` are present beside them, Mycelium installs the default Pixi environment first and uses its tools before the worker’s tools. It runs `npm ci` from the frozen recipe and links the read-only package tree as `node_modules` in the package directory inside the attempt’s staged work tree. A different `run.workdir` inside that tree also gets the link for commands that use `./node_modules`. For a lock from outside the staged tree, the worker links the packages at the in-tree workdir or work root. Existing `node_modules` entries take precedence. Node’s ESM imports and CommonJS `require` resolve packages through normal directory lookup, and package executables are on `PATH`. Keep runtime writes in the attempt’s writable directories.
 
-Submission checks the npm manifest, lock version and optional Pixi file pair
-together. A proven recipe fault ends the job
+Submission checks the npm manifest, lock structure and optional Pixi file
+pair together. A proven recipe fault ends the job
 with the available findings and one completion. An unclassified environment
 build failure prefers another eligible machine within the infrastructure retry
 budget. A read-only npm cache uses Seatbelt or filesystem ACLs on macOS and

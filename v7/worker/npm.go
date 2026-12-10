@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"mycelium/v7/contract"
 )
@@ -52,14 +53,22 @@ func linkNPMModules(work, workdir, lock, cache string) error {
 		}
 		return root.Symlink(modules, name)
 	}
+	if workdir == "" {
+		workdir = "."
+	}
 	manifestDir := filepath.Dir(filepath.FromSlash(lock))
+	if !filepath.IsLocal(manifestDir) || strings.ContainsAny(lock, `\:`) {
+		// The lock's bytes can come from outside staged source. Put the
+		// link at the legacy in-tree workdir, or at the work root.
+		manifestDir = "."
+		if filepath.IsLocal(workdir) {
+			manifestDir = filepath.Clean(workdir)
+		}
+	}
 	if err := link(manifestDir); err != nil {
 		return fmt.Errorf("link npm packages: %w", err)
 	}
 	// Preserve direct ./node_modules access from the staged workdir.
-	if workdir == "" {
-		workdir = "."
-	}
 	if filepath.IsLocal(workdir) && filepath.Clean(workdir) != manifestDir {
 		if err := link(workdir); err != nil {
 			return fmt.Errorf("link npm packages in the working directory: %w", err)

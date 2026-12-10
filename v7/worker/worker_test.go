@@ -80,6 +80,23 @@ func TestNPMWorktreeResolvesESMAndCommonJS(t *testing.T) {
 	}
 }
 
+func TestNPMExternalLockUsesStagedWorkdir(t *testing.T) {
+	work, external, cache := t.TempDir(), t.TempDir(), t.TempDir()
+	modules := filepath.Join(cache, "node_modules")
+	if err := os.Mkdir(modules, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := linkNPMModules(work, "project", filepath.Join(external, "package-lock.json"), cache); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.Readlink(filepath.Join(work, "project", "node_modules")); err != nil || got != modules {
+		t.Fatalf("external lock did not get an in-tree link: %q %v", got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(external, "node_modules")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("external lock folder was touched: %v", err)
+	}
+}
+
 type stallOneCheckin struct {
 	contract.WorkerAPI
 	calls int

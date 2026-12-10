@@ -18,7 +18,8 @@ import (
 //     contract.SharesDevice lets the worker launch it;
 //   - replayed in rank order, every start is admissible when its turn comes
 //     (room, fences, blocks), and no waiting job could have started then
-//     unless it waits for a clearly faster route or its project's limit, so
+//     unless it waits for a clearly faster route, its project's limit or a
+//     preparable route with fewer host refusals, so
 //     no lower-ranked start takes room a higher-ranked job can use (MY-70);
 //   - a job with no history starts on the tie order's first route;
 //   - production is never stopped for non-production;
@@ -145,8 +146,13 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 		return
 	}
 	if rsn.Code != contract.ReasonFasterElsewhere && rsn.Code != contract.ReasonProjectLimit {
+		prep := pl.Environments[id]
+		preparing := slices.Contains(pl.PrewarmJobs[prep.Machine], id) || prep.State == contract.EnvironmentBuilding
+		cold := preparing && slices.ContainsFunc(routes, func(r *route) bool {
+			return r.m.v.ID == prep.Machine && r.missing != nil && p.canPrepare(r)
+		})
 		for _, r := range open {
-			if r.startable() {
+			if r.startable() && (!cold || j.v.Refused[r.m.v.ID] <= j.v.Refused[prep.Machine]) {
 				fail("job %s waits as %s though it could start on %s", id, rsn.Code, r.m.v.ID)
 				break
 			}

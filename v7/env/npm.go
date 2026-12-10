@@ -3,8 +3,9 @@ package env
 import (
 	"encoding/json"
 	"fmt"
-	"io/fs"
-	"strings"
+
+	"github.com/pelletier/go-toml/v2"
+	"gopkg.in/yaml.v3"
 
 	"mycelium/v7/contract"
 )
@@ -13,16 +14,22 @@ import (
 // every worker, so they are job faults even before a package manager runs.
 func npmLockFindings(r contract.EnvironmentRecipe) []string {
 	var findings []string
-	if !fs.ValidPath(r.LockFile) || strings.ContainsAny(r.LockFile, `\:`) {
-		findings = append(findings, "npm lock_file must be a work-tree-relative path to package-lock.json")
-	}
 	_, pixiLock := r.Files["pixi.lock"]
 	_, pixiManifest := r.Files["pixi.toml"]
 	if pixiLock || pixiManifest {
-		for _, name := range []string{"pixi.lock", "pixi.toml"} {
-			if len(r.Files[name]) == 0 {
-				findings = append(findings, "the npm Node layer needs a nonempty "+name+" beside package-lock.json")
-			}
+		var workspace map[string]any
+		var locked yaml.Node
+		switch b := r.Files["pixi.toml"]; {
+		case len(b) == 0:
+			findings = append(findings, "the npm Node layer needs a nonempty pixi.toml beside package-lock.json")
+		case toml.Unmarshal(b, &workspace) != nil:
+			findings = append(findings, "pixi.toml must be valid TOML")
+		}
+		switch b := r.Files["pixi.lock"]; {
+		case len(b) == 0:
+			findings = append(findings, "the npm Node layer needs a nonempty pixi.lock beside package-lock.json")
+		case yaml.Unmarshal(b, &locked) != nil || len(locked.Content) != 1 || locked.Content[0].Kind != yaml.MappingNode:
+			findings = append(findings, "pixi.lock must be a valid YAML mapping. Regenerate it with pixi lock.")
 		}
 	}
 
@@ -32,8 +39,8 @@ func npmLockFindings(r contract.EnvironmentRecipe) []string {
 	}
 
 	var lock struct {
-		Version  int                        `json:"lockfileVersion"`
-		Packages map[string]json.RawMessage `json:"packages"`
+		Version  int                                   `json:"lockfileVersion"`
+		Packages map[string]map[string]json.RawMessage `json:"packages"`
 	}
 	if b := r.Files["package-lock.json"]; len(b) > 0 {
 		switch {
@@ -41,6 +48,12 @@ func npmLockFindings(r contract.EnvironmentRecipe) []string {
 			findings = append(findings, "package-lock.json must be valid npm lock JSON")
 		case lock.Version < 1 || lock.Version > 3:
 			findings = append(findings, fmt.Sprintf("package-lock.json has unsupported lockfileVersion %d. Regenerate it with npm install.", lock.Version))
+		}
+		for _, entry := range lock.Packages {
+			if entry == nil {
+				findings = append(findings, "package-lock.json packages entries must be objects. Regenerate it with npm install.")
+				break
+			}
 		}
 	}
 	// npm may omit the root package or normalize declarations there. Only

@@ -7,7 +7,7 @@ import "mycelium/v7/contract"
 func (p *pass) prewarm(j *job, cold []*route) *route {
 	var shared, available []*route
 	for _, r := range cold {
-		if !p.canPrepare(r) {
+		if !p.canChoosePreparation(r) {
 			continue
 		}
 		selected := p.out.Prewarm[r.m.v.ID]
@@ -47,6 +47,12 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 		}
 	}
 	return r
+}
+
+func (p *pass) canChoosePreparation(r *route) bool {
+	selected := p.out.Prewarm[r.m.v.ID]
+	return p.canPrepare(r) && (selected == nil || selected.Key == r.missing.Key ||
+		r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding)
 }
 
 func (p *pass) canPrepare(r *route) bool {

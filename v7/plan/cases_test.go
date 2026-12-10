@@ -53,6 +53,29 @@ func TestGPUBuildBesideSiblingWork(t *testing.T) {
 	}
 }
 
+func TestFailedWarmGPURoutePreparesHealthyPeer(t *testing.T) {
+	warm := node("warm", 16, 128, card{"cuda:0", "cuda", 24})
+	cold := node("cold", 16, 128, card{"cuda:0", "cuda", 24})
+	warm.Ready, cold.Prewarm = []string{"recipe"}, true
+	j := cardJob("j", "cuda", 1, 4, 16, 20)
+	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "recipe"}
+
+	p := planChecked(t, snapshot([]contract.MachineView{warm, cold}, j))
+	if st := startOf(p, j.ID); st == nil || st.Machine != warm.ID {
+		t.Fatalf("unused warm route did not start: %+v", p)
+	}
+	j.Refused = map[string]int{warm.ID: 1}
+	p = planChecked(t, snapshot([]contract.MachineView{warm, cold}, j))
+	if st := startOf(p, j.ID); st != nil || p.Prewarm[cold.ID] != j.Variants[0].Environment {
+		t.Fatalf("failed warm route prevented preparing the healthy peer: %+v", p)
+	}
+	cold.Sample.FreeCPUs = 0
+	p = planChecked(t, snapshot([]contract.MachineView{warm, cold}, j))
+	if st := startOf(p, j.ID); st == nil || st.Machine != warm.ID {
+		t.Fatalf("warm retry did not run when the cold peer lacked build room: %+v", p)
+	}
+}
+
 func TestProjectNPMPlacementRequiresReadOnlyCache(t *testing.T) {
 	j := cpuJob("j", 2, 4)
 	j.Variants[0].Target.OS = ""

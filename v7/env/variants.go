@@ -254,7 +254,9 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 func extensionRecipe(r contract.EnvironmentRecipe, x *contract.Extension, platform string) contract.EnvironmentRecipe {
 	r = withExtensionFiles(r, x)
 	r.Platform = platform
-	if r.Key == "" {
+	// Older registrations retain their stored keys. New launches must
+	// derive the current key for locked npm recipes.
+	if r.Key == "" || r.Backend == "npm" && r.LockFile != "" {
 		r.Key = RecipeKey(r)
 	}
 	return r

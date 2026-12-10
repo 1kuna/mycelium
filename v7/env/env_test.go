@@ -259,6 +259,18 @@ func TestNPMBuild(t *testing.T) {
 	}
 }
 
+func TestLockedNPMExtensionDerivesCurrentKey(t *testing.T) {
+	old := contract.EnvironmentRecipe{Key: "legacy-key", Backend: "npm", LockFile: "package-lock.json"}
+	ext := &contract.Extension{Files: map[string][]byte{
+		"package.json":      []byte(`{}`),
+		"package-lock.json": []byte(`{"lockfileVersion":3,"packages":{}}`),
+	}}
+	got := extensionRecipe(old, ext, "cpu")
+	if got.Key == old.Key || got.Key != RecipeKey(got) || !strings.HasPrefix(got.Key, npmCachePrefix) {
+		t.Fatalf("new launch did not derive the current npm cache key: %q", got.Key)
+	}
+}
+
 func TestLocklessNPMBuildRemainsReady(t *testing.T) {
 	c, _, _ := newCache(t)
 	recipe := contract.EnvironmentRecipe{Backend: "npm", Build: []string{"echo", "fixture"}}
@@ -340,15 +352,16 @@ func TestInvalidNPMRecipeReportsAllFindingsBeforeBuild(t *testing.T) {
 	c, runner, _ := newCache(t)
 	recipe := contract.EnvironmentRecipe{Backend: "npm", LockFile: "app/package-lock.json", Files: map[string][]byte{
 		"package.json":      []byte(`{"dependencies":}`),
-		"package-lock.json": []byte(`{"lockfileVersion":0,"packages":{}}`),
-		"pixi.lock":         []byte("version: 7"),
+		"package-lock.json": []byte(`{"lockfileVersion":0,"packages":{"node_modules/fake":null}}`),
+		"pixi.lock":         []byte("invalid"),
+		"pixi.toml":         []byte("[workspace"),
 	}}
 	_, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe})
 	var typed *contract.CauseError
 	if !errors.As(err, &typed) || typed.Cause.LaunchFaultCode() != "job_environment_invalid" || len(runner.started()) != 0 {
 		t.Fatalf("build ran or the refusal was not actionable: %v", err)
 	}
-	for _, finding := range []string{"package.json", "lockfileVersion", "pixi.toml"} {
+	for _, finding := range []string{"package.json", "lockfileVersion", "packages entries", "pixi.lock", "pixi.toml"} {
 		if !strings.Contains(typed.Cause.Reason, finding) {
 			t.Fatalf("missing %s in %s", finding, typed.Cause.Reason)
 		}
