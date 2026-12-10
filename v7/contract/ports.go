@@ -290,6 +290,7 @@ type Runner interface {
 }
 
 type ProcessSpec struct {
+	Resident    bool
 	Target      ExecutionTarget
 	Ref         AttemptRef
 	Dirs        AttemptDirs

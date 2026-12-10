@@ -112,6 +112,7 @@ type AppProgress struct {
 type Attempt struct {
 	PipelineTiming     *contract.PipelineTiming         `json:"pipeline_timing,omitempty"`
 	PipelineDispatched bool                             `json:"pipeline_dispatched,omitempty"`
+	PipelineReplica    bool                             `json:"pipeline_replica,omitempty"`
 	PipelineLeases     []contract.AttemptRef            `json:"pipeline_leases,omitempty"`
 	Resident           *contract.AttemptRef             `json:"resident_attempt,omitempty"`
 	WorkerBuild        string                           `json:"worker_build,omitempty"`
@@ -158,6 +159,7 @@ type Attempt struct {
 	PeakSamples       map[string]uint64            `json:"peak_samples,omitempty"`
 	MemoryAtStop      *contract.MemoryStopReading  `json:"memory_at_stop,omitempty"`
 	WorkerStop        contract.StopCause           `json:"worker_stop,omitempty"`
+	WorkerStopAt      time.Time                    `json:"worker_stop_at,omitzero"`
 	WorkerStopBy      time.Time                    `json:"worker_stop_by,omitzero"`
 }
 
@@ -189,6 +191,7 @@ type StopOrder struct {
 	Grace          time.Duration      `json:"grace,omitempty"`
 	At             time.Time          `json:"at"`
 	By             time.Time          `json:"by,omitzero"` // placement window; retained across changes in stop cause
+	OverdueYield   bool               `json:"overdue_yield,omitempty"`
 	For            string             `json:"for,omitempty"`
 	Kill           bool               `json:"kill,omitempty"`
 	RAMAtReserve   bool               `json:"ram_at_reserve,omitempty"` // a planner memory move used a measured RAM shortage

@@ -263,7 +263,8 @@ func TestTerminateReachesMain(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := spec(t, `trap 'sleep 0.35; exit 7' TERM; touch ready; while true; do sleep 0.05; done`)
 			s.Devices = tc.devices
-			if len(tc.devices) > 0 {
+			s.Resident = len(tc.devices) > 0
+			if s.Resident {
 				s.Sidecars = []contract.Sidecar{{Name: "helper", Command: []string{"/bin/sh", "-c", "exec sleep 20"}}}
 			}
 			proc := start(t, New(Config{}), s)
@@ -616,8 +617,9 @@ func TestSidecarExitingEarlyFailsAttempt(t *testing.T) {
 	}
 }
 
-func TestTerminateWhileSidecarStarts(t *testing.T) {
+func TestResidentTerminateWhileSidecarStarts(t *testing.T) {
 	s := spec(t, "exit 3")
+	s.Resident = true
 	zero := 0
 	s.Sidecars = []contract.Sidecar{{
 		Name: "helper", Command: []string{"/bin/sh", "-c", "touch sidecar-started; exec sleep 20"},

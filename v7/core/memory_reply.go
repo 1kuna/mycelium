@@ -87,7 +87,13 @@ func attemptMemory(a *store.Attempt) contract.AttemptMemory {
 		}
 		out.MemoryEnvelope = envelope
 	}
-	kind := a.StopKind()
+	kind := a.WorkerStop
+	if kind == "" && a.Stop != nil {
+		kind = a.Stop.Cause
+	}
+	if kind == "" && a.Drain {
+		kind = contract.StopDrain
+	}
 	if kind == "" && a.Cause != nil {
 		switch {
 		case a.Cause.Operation == "stop":

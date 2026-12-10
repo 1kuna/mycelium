@@ -29,10 +29,12 @@ func (q *Queue) expireGrant(w *txn, a *store.Attempt) {
 		q.afterRelease(w, a.Ref.Job)
 		return
 	}
-	if j == nil || j.State.Terminal() || a.StopKind() != "" || j.CancelledAt != nil || chargedOnLoss(a) && lossExhausted(j) {
+	resident := q.isResident(a)
+	if j == nil || a.Stop != nil || resident && a.StopKind() != "" ||
+		j.CancelledAt != nil || chargedOnLoss(a) && lossExhausted(j) {
 		// Settle the current job first, then record expiry so a peer offer
 		// can retire the lost machine's inventory even for an ordered stop.
-		q.endAttempt(w, a, a.StopKind().Outcome(), contactExpired, nil)
+		q.endAttempt(w, a, q.stopOutcome(a, resident), contactExpired, nil)
 		a.ExpiredAt = a.EndedAt
 		return
 	}
@@ -42,7 +44,7 @@ func (q *Queue) expireGrant(w *txn, a *store.Attempt) {
 
 func (q *Queue) settleExpiry(w *txn, a *store.Attempt) {
 	if a.ExpiredAt != nil {
-		q.endAttempt(w, a, a.StopKind().Outcome(), contactExpired, nil)
+		q.endAttempt(w, a, q.stopOutcome(a, q.isResident(a)), contactExpired, nil)
 	}
 }
 
@@ -71,7 +73,7 @@ func (q *Queue) tryRecover(w *txn, a *store.Attempt, r contract.AttemptReport) {
 		return
 	}
 	j := w.jobOr(a.Ref.Job)
-	if j == nil || j.State.Terminal() || j.CancelledAt != nil || j.Pause != nil {
+	if j == nil || j.CancelledAt != nil || j.Pause != nil {
 		return
 	}
 	if a.Resident != nil {
@@ -98,6 +100,11 @@ func (q *Queue) tryRecover(w *txn, a *store.Attempt, r contract.AttemptReport) {
 	job.Attempt, job.State, job.Cause = a.Ref.Attempt, contract.StateRunning, nil
 	if a.Stop != nil {
 		job.State = contract.StateStopping
+		if !isReplica(j) {
+			stop := *a.Stop
+			stop.At = w.now
+			recovered.Stop = &stop
+		}
 	}
 	if job.InteractiveTurn != a.Machine {
 		job.InteractiveTurn = ""

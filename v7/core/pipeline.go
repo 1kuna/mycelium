@@ -243,7 +243,7 @@ func (q *Queue) stageQueues() map[contract.PipelineMember]stageQueue {
 			d.queued++
 		case isReplica(j):
 			a := q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]
-			if a != nil && !stopping(a) {
+			if a != nil && !q.stopping(a) {
 				d.runs++
 			}
 		}
@@ -326,10 +326,10 @@ func (q *Queue) PullPipeline(ctx context.Context, r contract.PipelinePull) (cont
 	}
 	member := j.PipelineMember
 	p := q.jobs[member.Pipeline]
-	reply := contract.PipelineLeases{Drain: stopping(a) || p == nil}
+	reply := contract.PipelineLeases{Drain: q.stopping(a) || p == nil}
 	if p == nil {
 		return reply, q.tx(func(w *txn) error {
-			if !stopping(a) {
+			if !q.stopping(a) {
 				q.stop(w, w.attempt(store.AttemptID(a.Ref)), contract.StopDrain)
 			}
 			return nil
@@ -377,12 +377,12 @@ func (q *Queue) PullPipeline(ctx context.Context, r contract.PipelinePull) (cont
 		return a.WaitingSince.Compare(b.WaitingSince)
 	})
 	err := q.tx(func(w *txn) error {
-		if a.ModelReadyAt == nil || reply.Drain && !stopping(a) {
+		if a.ModelReadyAt == nil || reply.Drain && !q.stopping(a) {
 			wa := w.attempt(store.AttemptID(a.Ref))
 			if wa.ModelReadyAt == nil {
 				wa.ModelReadyAt = tptr(w.now)
 			}
-			if reply.Drain && !stopping(wa) {
+			if reply.Drain && !q.stopping(wa) {
 				q.stop(w, wa, contract.StopDrain)
 			}
 		}
@@ -603,7 +603,7 @@ func (q *Queue) failPipelineStage(w *txn, replica *store.Job) {
 			continue
 		}
 		a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: id, Attempt: other.Attempt}))
-		if a != nil && !stopping(a) {
+		if a != nil && !q.stopping(a) {
 			return // another resident can still process the stage
 		}
 	}

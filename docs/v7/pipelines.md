@@ -88,8 +88,10 @@ A downstream `queue_limit` bounds the number of its ready inputs plus upstream
 leases that can produce more. Once the buffer is full, upstream replicas drain
 at their next boundary. A draining replica stops serving its stage. Another
 replica can start on a free card as soon as downstream room opens, while the
-draining replica holds its own card until the worker confirms exit. Set a
-positive `idle_timeout` to keep a loaded worker while it awaits more input to
+draining replica holds its own card until the worker confirms exit. The
+planner expects that card to free during the resident's save window. After
+that window, a waiter can ask one alternate holder to yield and waits for
+its release or stop window before asking another. Set a positive `idle_timeout` to keep a loaded worker while it awaits more input to
 its own stage. A finished stage drains immediately. Batches use ready tasks without a
 fill delay. With `max_units`, choose a unit the application measures and supply
 the corresponding positive `units[stage]` for each task. The default is one.
@@ -122,9 +124,11 @@ and atomic rename on the same filesystem.
    abandon in-flight work at a safe GPU boundary and exit within that window.
    XPU residents receive cooperative termination and keep the device until
    they exit. Drains settle as planned stops and leave queued tasks available
-   for the next replica. A crash or emergency stop can replay an uncommitted
-   task-stage execution, so external effects must use its stable task identity
-   for idempotency.
+   for the next replica. Confirmed exit faults stay in the resident's
+   attempt history. Consecutive stops with confirmed faults at the same
+   reservation spend the normal retry budget. A crash or emergency stop can
+   replay an uncommitted task-stage execution, so external effects must use
+   its stable task identity for idempotency.
 
 The replica can reuse read-only recipe dependencies and model state. Every
 task in a batch shares the same process and can access its peers' directories.

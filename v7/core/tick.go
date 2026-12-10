@@ -81,8 +81,10 @@ func (q *Queue) tickMachines(w *txn) []machineLoss {
 			delete(deadlines, id)
 		}
 	}
-	for id := range q.attempts {
-		a := w.attemptOr(id)
+	for id, a := range q.attempts {
+		if a.Resident != nil || q.isResident(a) {
+			a = w.attemptOr(id)
+		}
 		if _, silent := deadlines[a.Machine]; silent && a.Executable() {
 			q.expireGrant(w, w.attempt(id))
 		} else {
@@ -111,9 +113,15 @@ func (q *Queue) tickStops(w *txn) {
 		if s == nil || s.Kill || !a.Executable() || a.Resident != nil || a.Target.Platform == "xpu" {
 			continue
 		}
-		// An offline worker may see its first stop directive on reconnect.
-		// Give it a chance to take SIGTERM before escalating at the queue.
-		if s.AcknowledgedAt != nil && w.now.After(s.AcknowledgedAt.Add(s.Grace+q.window(a.Machine))) {
+		from := s.At
+		if q.isResident(a) {
+			// A returning resident gets a chance to take SIGTERM.
+			if s.AcknowledgedAt == nil {
+				continue
+			}
+			from = *s.AcknowledgedAt
+		}
+		if w.now.After(from.Add(s.Grace + q.window(a.Machine))) {
 			wa := w.attempt(id)
 			k := *wa.Stop
 			k.Kill = true

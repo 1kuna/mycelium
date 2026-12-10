@@ -49,7 +49,7 @@ func (r *stopReq) outcome(peaks map[string]contract.PoolPeak) (contract.Outcome,
 	case r.Cause == contract.StopCancel:
 		return r.Cause.Outcome(), &contract.Cause{Operation: "stop", Class: "cancelled", Code: string(contract.StopCancel)}
 	case r.Cause == contract.StopMemory && (over || r.Reason != ""):
-		return contract.OutcomePlanned, &contract.Cause{Operation: "memory", Class: "job",
+		return contract.OutcomeJobFault, &contract.Cause{Operation: "memory", Class: "job",
 			Code: contract.CauseMemoryOverExpected, Reason: r.Reason, RAMAtReserve: r.RAMAtReserve}
 	case r.Wall:
 		return contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "wall_time_exceeded"}
@@ -67,14 +67,14 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 		// Task commits are the checkpoint. Ask the resident to exit at a
 		// safe point even though it has no checkpoint publisher.
 		r.Save = r.Save || !r.Wall && r.Cause != contract.StopMemory
-		r.Kill = r.Kill || r.Wall && a.rec.Stop != nil
+		r.Kill = r.Kill || r.Wall && a.stop != nil
 	}
 	switch {
 	case a.letGo || a.phase == contract.PhaseExited || a.phase == contract.PhaseReleased || a.phase == contract.PhaseRefused:
 		return
-	case a.rec.Stop != nil:
-		stop := a.rec.Stop
-		changed := r.Cause != stop.Cause && (r.Cause == contract.StopCancel || stop.Cause == contract.StopDrain && r.Cause != "")
+	case a.stop != nil:
+		stop := a.stop
+		changed := r.Cause == contract.StopCancel || a.launch.Pipeline != nil && stop.Cause == contract.StopDrain && r.Cause != "" && r.Cause != stop.Cause
 		if changed {
 			stop.Cause, stop.Wall, stop.Reading = r.Cause, false, r.Reading
 		}
@@ -94,10 +94,10 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 		}
 		return
 	}
-	if r.At.IsZero() {
+	if a.launch.Pipeline != nil && r.At.IsZero() {
 		r.At = w.clock.Now()
 	}
-	a.rec.Stop = &r
+	a.stop = &r
 	if a.proc == nil {
 		w.recordStopLocked(a)
 		a.stopLaunch() // still staging or preparing: nothing runs yet
@@ -110,6 +110,10 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 // Record the decision before signalling so adoption can attribute the exit
 // even when the worker restarts before sending a check-in.
 func (w *worker) recordStopLocked(a *attempt) {
+	if a.launch.Pipeline == nil {
+		return
+	}
+	a.rec.Stop = a.stop
 	if err := writeRecord(w.cfg.Node.StateRoot, a.rec); err != nil {
 		log.Printf("worker: %v: record stop: %v", a.ref, err)
 	}
@@ -150,6 +154,9 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 	grace := r.Grace
 	if r.Save && grace <= 0 {
 		grace = saveGrace(&a.launch)
+	}
+	if a.launch.Pipeline != nil && grace > 0 && !r.At.IsZero() {
+		grace -= w.clock.Now().Sub(r.At)
 	}
 	if grace <= 0 {
 		killTree(a)
@@ -192,7 +199,7 @@ func (w *worker) abandonLocked(a *attempt, keepReport bool) {
 	}
 	a.letGo, a.keepReport = true, keepReport
 	a.cancel()
-	if a.proc != nil && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased && (a.rec.Stop == nil || !a.xpu) {
+	if a.proc != nil && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased && (a.stop == nil || !a.xpu) {
 		w.stopTreeLocked(a, stopReq{})
 	}
 }
@@ -214,7 +221,7 @@ func (w *worker) ownerRule(s contract.Sample) {
 	here := s.Owner.Personal && !s.Owner.LendingOn && s.Owner.OwnerHere
 	now := w.clock.Now()
 	for _, a := range w.attempts {
-		if !a.live() || a.rec.Stop != nil {
+		if !a.live() || a.stop != nil {
 			continue
 		}
 		switch {
@@ -245,7 +252,7 @@ func (w *worker) memoryRule(s contract.Sample) bool {
 		}
 		for _, r := range s.Attempts {
 			a := w.attempts[r.Ref]
-			if r.Incomplete || a == nil || !a.live() || a.mainStarted() == nil || a.rec.Stop != nil && a.rec.Stop.Kill {
+			if r.Incomplete || a == nil || !a.live() || a.mainStarted() == nil || a.stop != nil && a.stop.Kill {
 				continue
 			}
 			e, ok := a.launch.Expected[p.Name]

@@ -38,7 +38,7 @@ func (w *worker) supervisePipeline(a *attempt) (contract.Exit, bool) {
 		defer close(finished)
 		if err := w.runPipeline(ctx, a); err != nil && ctx.Err() == nil {
 			w.mu.Lock()
-			if a.live() && a.rec.Stop == nil {
+			if a.live() && a.stop == nil {
 				w.haltLocked(a, stopReq{Save: true})
 			}
 			w.mu.Unlock()
@@ -423,7 +423,7 @@ func (w *worker) cleanExitedPipeline(a *attempt) {
 func (w *worker) pipelineStopping(a *attempt) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return a.rec.Stop != nil
+	return a.stop != nil
 }
 
 func (w *worker) drainPipeline(a *attempt, root *os.Root) error {
@@ -432,7 +432,7 @@ func (w *worker) drainPipeline(a *attempt, root *os.Root) error {
 	if err := writePipelineFile(root, "pipeline-drain", pipelineDir+"/drain.json", struct{}{}); err != nil {
 		return err
 	}
-	if a.live() && a.rec.Stop == nil {
+	if a.live() && a.stop == nil {
 		w.haltLocked(a, stopReq{Cause: contract.StopDrain, Save: true})
 		w.poke()
 	}

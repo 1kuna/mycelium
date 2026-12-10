@@ -47,6 +47,7 @@ type attempt struct {
 	phase         contract.AttemptPhase
 	mainAt        *time.Time // when the command itself began (Process.Started); nil until it has
 	cause         *contract.Cause
+	stop          *stopReq
 	proc          contract.Process
 	frozenAt      time.Time
 	reading       contract.AttemptReading
@@ -71,6 +72,9 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 		rec:      rec,
 		phase:    contract.PhaseStaging,
 	}
+	if l.Pipeline != nil {
+		a.stop = rec.Stop
+	}
 	a.ctx, a.cancel = context.WithCancel(w.ctx)
 	a.launchCtx, a.stopLaunch = context.WithCancel(a.ctx)
 	return a
@@ -79,9 +83,11 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 func (a *attempt) report() contract.AttemptReport {
 	at := a.mainStarted()
 	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Started: at != nil, StartedAt: at, Cause: a.cause, ApplicationProgress: a.progress}
-	if stop := a.rec.Stop; stop != nil {
+	if stop := a.stop; stop != nil {
 		r.Stopping, r.StopKind, r.MemoryAtStop = true, stop.Cause, stop.Reading
-		r.StopAt = stop.At
+		if a.launch.Pipeline != nil {
+			r.StopAt = stop.At
+		}
 	}
 	r.PrivateData = a.rec.PrivateData
 	if a.phase == contract.PhaseReleased {
@@ -203,10 +209,12 @@ func (w *worker) awaitRelease(a *attempt) {
 // for a stop that arrived before the command began; otherwise the attempt
 // is running (a.proc set), refused, or let go.
 func (w *worker) launch(a *attempt) *contract.AttemptResult {
-	if res, stopped := w.interrupted(a); stopped {
-		return res
-	}
 	l := &a.launch
+	if l.Pipeline != nil {
+		if res, stopped := w.interrupted(a); stopped {
+			return res
+		}
+	}
 	devices, cause := w.devicesFor(a)
 	if cause != nil {
 		return w.refuse(a, cause, nil)
@@ -316,6 +324,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		Workdir:     wd,
 		Env:         attemptEnv(act),
 		Sidecars:    sidecars,
+		Resident:    l.Pipeline != nil,
 		Devices:     devices,
 		Cores:       l.Cores,
 		OOMScoreAdj: l.OOMScoreAdj,
@@ -379,9 +388,9 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	switch {
 	case a.letGo:
 		w.stopTreeLocked(a, stopReq{})
-	case a.rec.Stop != nil: // arrived while the command was being started
-		pending := *a.rec.Stop
-		a.rec.Stop = nil
+	case a.stop != nil: // arrived while the command was being started
+		pending := *a.stop
+		a.stop = nil
 		w.haltLocked(a, pending)
 	}
 	w.mu.Unlock()
@@ -418,13 +427,18 @@ func (w *worker) interrupted(a *attempt) (*contract.AttemptResult, bool) {
 	if a.letGo || w.ctx.Err() != nil {
 		return nil, true
 	}
-	if a.rec.Stop == nil {
+	if a.stop == nil {
 		return nil, false
 	}
 	a.phase = contract.PhaseExited
 	res := w.baseResult(a)
-	res.StopKind, res.MemoryAtStop = a.rec.Stop.Cause, a.rec.Stop.Reading
-	res.Outcome, res.Cause = a.rec.Stop.outcome(nil)
+	res.Outcome, res.Cause = a.stop.outcome(nil)
+	if a.launch.Pipeline != nil {
+		res.StopKind, res.MemoryAtStop = a.stop.Cause, a.stop.Reading
+		if res.Cause.Code == contract.CauseMemoryOverExpected {
+			res.Outcome = contract.OutcomePlanned
+		}
+	}
 	return &res, true
 }
 
@@ -527,10 +541,12 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 	for {
 		select {
 		case exit := <-done:
-			w.mu.Lock()
-			a.phase = contract.PhaseExited
-			close(a.exited)
-			w.mu.Unlock()
+			if a.launch.Pipeline != nil {
+				w.mu.Lock()
+				a.phase = contract.PhaseExited
+				close(a.exited)
+				w.mu.Unlock()
+			}
 			return exit, true
 		case <-a.wall:
 			a.wall = nil
@@ -550,14 +566,21 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 // and upload outputs (or keep_on_failure files). The result is recorded in
 // custody before delivery so a restart still sends it.
 func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult {
+	resident := a.launch.Pipeline != nil
+	if !resident {
+		close(a.exited)
+	}
 	if a.pubStop != nil {
 		a.pubStop()
 		<-a.pubDone
 	}
 	w.mu.Lock()
+	if !resident {
+		a.phase = contract.PhaseExited
+	}
 	var stop *stopReq
-	if a.rec.Stop != nil {
-		copy := *a.rec.Stop
+	if a.stop != nil {
+		copy := *a.stop
 		stop = &copy
 	}
 	reading := a.reading
@@ -575,18 +598,21 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		code := exit.Code
 		res.ExitCode = &code
 	}
-	ordered := stop != nil && (stop.Cause != "" || stop.Wall)
+	ordered := stop != nil && (!resident || stop.Cause != "" || stop.Wall)
 	if ordered {
 		res.StopKind, res.MemoryAtStop = stop.Cause, stop.Reading
 		res.Outcome, res.Cause = stop.outcome(res.Peaks)
-		if stop.Cause == contract.StopMemory || stop.RAMAtReserve {
+		if resident && res.Cause.Code == contract.CauseMemoryOverExpected {
+			res.Outcome = contract.OutcomePlanned
+		}
+		if stop.Cause == contract.StopMemory || resident && stop.RAMAtReserve {
 			res.MemoryStopAt = w.clock.Now()
 		}
 	}
 	// Record the kernel or runtime evidence before attributing the end.
 	var fault *contract.Cause
 	switch {
-	case exit.OOM:
+	case exit.OOM && (!ordered || resident):
 		fault = &contract.Cause{Operation: "run", Class: "job", Code: "memory_killed"}
 		peak := res.Peaks["ram"]
 		// A kill between two samples leaves the sampled peak short of what
@@ -595,7 +621,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		peak.Bytes, peak.Killed = max(peak.Bytes, exit.RAMPeak), true
 		peak.OverE = peak.Bytes > peak.Expected
 		res.Peaks["ram"] = peak
-	case exit.Cause != nil && (!ordered || exit.Cause.Code != contract.CauseExitUnknown):
+	case exit.Cause != nil && (!ordered || resident && exit.Cause.Code != contract.CauseExitUnknown):
 		fault = exit.Cause
 	}
 	switch {

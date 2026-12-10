@@ -80,7 +80,7 @@ A waiting job is alive and needs no resubmit; anything you must fix ends the job
 - **Owner `mycelium`:** wait, and act on any `variant_advice` or `myce health` action for your job meanwhile.
 - **Owner `you`:** do `hold.next`. `cant_run_anywhere` means every machine rules the job out: add a variant or drop a requirement.
 - **A memory stop** (`execution_cause.code: memory_over_expected`) is a move, not a failure. The job keeps its ID, spends no retry and requeues with a larger reservation, which Mycelium raises itself. `execution_cause.reason` names the pool and the bytes.
-- During a planned stop or cancellation, a confirmed exit fault is recorded in `memory_attempts[].stop.fault` on the job JSON. The stop settles normally and its memory evidence can still inform future reservations.
+- A pipeline resident records confirmed faults during a planned stop in `memory_attempts[].stop.fault`. Memory evidence can inform future reservations. Consecutive faults at the same reservation use the normal retry budget.
 - **A refused launch** ends its log with `mycelium: launch refused (CODE): ERROR` (`myce logs JOB_ID`). A machine-side cause retries elsewhere; a cause in your job (a missing save, input, lock or working folder) fails the job.
 
 [Holds, classes and job reply fields](references/waiting.md).

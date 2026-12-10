@@ -356,8 +356,8 @@ func gib(b int64) string { return fmt.Sprintf("%.1f GiB", float64(b)/(1<<30)) }
 // them would make it fit (memory v2 R2); higher-ranked work moves resumable
 // lower-ranked work; and portable work leaves the one machine that can run
 // a waiting job (MY-18, MY-26). It prefers the host whose release costs
-// least, and counts attempts already stopping as incoming room only within
-// their save windows.
+// least, and counts stopping residents as incoming room during their
+// save windows.
 func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 	onlyOne := p.machinesFor(j) == 1
 	type option struct {
@@ -367,6 +367,7 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 		cost    time.Duration
 	}
 	var best *option
+	overdue := false
 	for _, r := range open {
 		if r.fence != nil || r.startable() {
 			continue
@@ -378,7 +379,15 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 				cands, causes = append(cands, h), append(causes, c)
 			}
 		}
-		victims, ok := r.m.release(r, (*holder).releasing, stopOrder(cands))
+		candsInOrder := stopOrder(cands)
+		victims, ok := r.m.release(r, (*holder).releasing, candsInOrder)
+		if !overdue && (!ok || len(victims) > 0) && slices.ContainsFunc(r.m.holders, (*holder).overdueResident) {
+			// Check whether expecting the overdue release would have
+			// changed the set of stops needed to open this route.
+			pending := func(h *holder) bool { return h.releasing() || h.overdueResident() }
+			withRelease, fits := r.m.release(r, pending, candsInOrder)
+			overdue = fits && (!ok || !slices.Equal(withRelease, victims))
+		}
 		if !ok {
 			continue
 		}
@@ -404,22 +413,42 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 	if best == nil {
 		return false
 	}
-	for i, h := range best.victims {
-		p.stop(h, best.causes[i], j.v.ID)
-	}
-	by := p.now
-	for _, h := range best.r.m.holders {
-		if h.releasing() {
-			by = later(by, h.releaseBy)
+	r := best.r
+	if len(best.victims) > 0 {
+		if a := p.alternates[j.v.ID]; a != nil {
+			p.out.Reasons[j.v.ID] = p.reason(contract.ReasonReleasing, a.Machine, &a.StopBy, "waiting for the alternate stop to release")
+			return true
+		}
+		if overdue {
+			best.victims, best.causes = best.victims[:1], best.causes[:1]
 		}
 	}
-	r := best.r
-	r.devices, _ = r.m.fit(r, (*holder).releasing)
+	var grace time.Duration
+	for i, h := range best.victims {
+		grace = max(grace, p.stop(h, best.causes[i], j.v.ID, overdue))
+	}
+	for _, h := range r.m.holders {
+		if !h.releasing() {
+			continue
+		}
+		if h.a.Resident {
+			grace = max(grace, h.releaseBy.Sub(p.now))
+		} else if h.job != nil {
+			grace = max(grace, p.grace(h.job.v, h.a.Machine))
+		}
+	}
+	until := p.now.Add(grace + r.m.v.Allowance)
+	var fits bool
+	r.devices, fits = r.m.fit(r, (*holder).releasing)
+	if overdue && !fits {
+		p.out.Reasons[j.v.ID] = p.reason(contract.ReasonReleasing, r.m.v.ID, &until, "waiting for the alternate stop before moving another holder")
+		return true
+	}
 	detail := ""
 	if slices.Contains(best.causes, contract.StopInteractiveTurn) || j.v.InteractiveTurn == r.m.v.ID {
 		detail = "interactive work yielding to waiting batch work"
 	}
-	p.head(j, r, contract.ReasonReleasing, by.Add(r.m.v.Allowance), false, (*holder).releasing, detail)
+	p.head(j, r, contract.ReasonReleasing, until, false, (*holder).releasing, detail)
 	return true
 }
 
@@ -566,8 +595,8 @@ func stopOrder(hs []*holder) []*holder {
 	return out
 }
 
-// stop sends an attempt down the move path.
-func (p *pass) stop(h *holder, cause contract.StopCause, forJob string) {
+// stop sends an attempt down the move path and returns its grace.
+func (p *pass) stop(h *holder, cause contract.StopCause, forJob string, overdue bool) time.Duration {
 	grace := time.Duration(0)
 	if h.a.Resumable {
 		grace = contract.FirstSaveWindow
@@ -576,11 +605,15 @@ func (p *pass) stop(h *holder, cause contract.StopCause, forJob string) {
 		}
 	}
 	p.markStopping(h, grace)
-	p.out.Stops = append(p.out.Stops, contract.Stop{Ref: h.a.Ref, Cause: cause, Save: h.a.Resumable, Grace: grace, For: forJob})
+	p.out.Stops = append(p.out.Stops, contract.Stop{Ref: h.a.Ref, Cause: cause, Save: h.a.Resumable, Grace: grace, For: forJob, OverdueYield: overdue})
+	return grace
 }
 
 func (p *pass) markStopping(h *holder, grace time.Duration) {
 	h.stopping = true
+	if !h.a.Resident {
+		return
+	}
 	h.releaseBy = p.now.Add(max(grace, p.allowance(h.a.Machine)))
 	if h.ends {
 		h.ends = false
@@ -607,7 +640,7 @@ func (p *pass) stopForMemory() {
 			}
 		}
 		if len(on) > 0 {
-			p.stop(stopOrder(on)[0], contract.StopMemory, "")
+			p.stop(stopOrder(on)[0], contract.StopMemory, "", false)
 		}
 	}
 }

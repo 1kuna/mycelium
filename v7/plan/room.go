@@ -62,7 +62,7 @@ type holder struct {
 	end       time.Time
 	ends      bool
 	stopping  bool
-	releaseBy time.Time // a stop counts as incoming room only during its save window
+	releaseBy time.Time // a resident counts as incoming room only during its stop window
 	backfill  bool      // admitted as movable backfill behind a fence
 	ramHold   int64
 	over      int64 // RAM high-water past E (R4 order)
@@ -110,7 +110,17 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 			h.tier = h.job.rank.tier
 		}
 		if a.Stopping && p.now.Before(a.StopBy) {
-			h.releaseBy = a.StopBy
+			if a.Resident {
+				h.releaseBy = a.StopBy
+			}
+			if a.YieldFor != "" {
+				if p.alternates == nil {
+					p.alternates = map[string]*contract.RunningAttempt{}
+				}
+				if earlier := p.alternates[a.YieldFor]; earlier == nil || earlier.StopBy.Before(a.StopBy) {
+					p.alternates[a.YieldFor] = a
+				}
+			}
 		}
 		reading := readings[a.Ref]
 		delete(readings, a.Ref)
@@ -170,7 +180,7 @@ func (p *pass) describe(m *machine, h *holder) {
 	}
 	v := &h.job.v.Variants[vi]
 	h.wholeHost = v.Exclusive && v.Cards == 0
-	if h.stopping {
+	if h.stopping && h.a.Resident {
 		return
 	}
 	e := p.estimate(h.job, vi, m)
@@ -186,7 +196,13 @@ func (p *pass) describe(m *machine, h *holder) {
 	}
 }
 
-func (h *holder) releasing() bool { return !h.releaseBy.IsZero() }
+func (h *holder) releasing() bool {
+	return h.stopping && (!h.a.Resident || !h.releaseBy.IsZero())
+}
+
+func (h *holder) overdueResident() bool {
+	return h.a != nil && h.a.Resident && h.stopping && !h.releasing()
+}
 
 func (h *holder) class() string {
 	if h.a != nil {

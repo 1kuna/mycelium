@@ -352,15 +352,18 @@ func launch(path string) (int, error) {
 		return report(launchStatus{Code: 125, Cause: cause, Fault: fault})
 	}
 	stopBeforeMain := func() (int, error) {
-		endAll()
+		stopAll(syscall.SIGTERM)
+		waitAll()
 		return report(launchStatus{Code: 128 + int(syscall.SIGTERM), Signaled: true})
 	}
 
 	for _, m := range p.Members[:len(p.Members)-1] {
-		select {
-		case <-terms:
-			return stopBeforeMain()
-		default:
+		if p.Resident {
+			select {
+			case <-terms:
+				return stopBeforeMain()
+			default:
+			}
 		}
 		r, err := start(m)
 		if err != nil {
@@ -368,21 +371,22 @@ func launch(path string) (int, error) {
 		}
 		if m.Ready != "" {
 			if err := awaitReady(m, r.done, eof, terms); err != nil {
-				switch err {
-				case errLaunchStopped:
+				if p.Resident && err == errLaunchStopped {
 					return stopBeforeMain()
-				case errSupervisorGone:
-					return fail(faultLauncher, err.Error())
-				default:
-					return fail(faultSidecar, err.Error())
 				}
+				if p.Resident && err == errSupervisorGone {
+					return fail(faultLauncher, err.Error())
+				}
+				return fail(faultSidecar, err.Error())
 			}
 		}
 	}
-	select {
-	case <-terms:
-		return stopBeforeMain()
-	default:
+	if p.Resident {
+		select {
+		case <-terms:
+			return stopBeforeMain()
+		default:
+		}
 	}
 	main, err := start(p.main())
 	if err != nil {
@@ -419,7 +423,7 @@ func launch(path string) (int, error) {
 				syscall.Kill(-main.cmd.Process.Pid, syscall.SIGTERM)
 			}
 		case c := <-sidecarExit:
-			if !stopping {
+			if !stopping || !p.Resident {
 				cause = c
 				fmt.Fprintln(os.Stdout, "mycelium:", c)
 				syscall.Kill(-main.cmd.Process.Pid, syscall.SIGTERM)

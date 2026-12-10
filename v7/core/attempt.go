@@ -55,21 +55,24 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if a.EndedAt != nil {
 		return
 	}
-	if res != nil {
-		recordWorkerStop(a, res.StopKind, res.MemoryAtStop)
-		a.Fault = res.Fault
-	}
-	outcome, cause = attributeStop(a, outcome, cause, res)
 	ended := w.now
 	expired := a.ExpiredAt != nil
 	if expired {
 		ended = *a.ExpiredAt
 	}
-	a.EndedAt, a.Outcome, a.Cause = tptr(ended), outcome, cause
 	var j *store.Job
 	if !expired || w.view(a.Ref.Job) != nil {
 		j = w.job(a.Ref.Job)
 	}
+	resident := q.isResident(a) || isReplica(j)
+	if resident {
+		if res != nil {
+			recordWorkerStop(a, res.StopKind, res.MemoryAtStop)
+			a.Fault = res.Fault
+		}
+		outcome, cause = attributeStop(a, outcome, cause, res)
+	}
+	a.EndedAt, a.Outcome, a.Cause = tptr(ended), outcome, cause
 	if j == nil {
 		return
 	}
@@ -89,11 +92,16 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			w.recordCapacity(contract.CapacityMiss{At: w.now, Machine: a.Machine, Job: j.ID, Cause: blocker, Refusal: refusal})
 		}
 	}
-	if isReplica(j) && (cause != contactExpired || a.Released) {
+	if resident && outcome == contract.OutcomePlanned && q.repeatedResidentFault(w, a) {
+		// Settle through the normal retry budget but keep the stop and
+		// its fault as separate facts in history and memory learning.
+		outcome, cause = contract.OutcomeHostFault, a.Fault
+	}
+	if resident && (cause != contactExpired || a.Released) {
 		q.endPipelineLease(w, a, outcome, cause)
 	}
 	if a.Resident == nil {
-		o := contract.Observation{Job: j.ID, Work: q.work(j), Variant: a.VariantKey, Machine: a.Machine, At: ended, Outcome: outcome}
+		o := contract.Observation{Job: j.ID, Work: q.work(j), Variant: a.VariantKey, Machine: a.Machine, At: ended, Outcome: a.Outcome}
 		if m := q.machines[a.Machine]; m != nil {
 			o.Platform, o.Fingerprint = m.rec.Inventory.KindFor(a.Target), m.rec.Inventory.Fingerprint
 			var stoppedAt time.Time
@@ -106,6 +114,10 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			o.Run, o.Setup, o.Staging, o.StagedBytes, o.Peaks, o.CPUCores = res.Run, res.Setup, res.Staging, res.StagedBytes, res.Peaks, res.CPUCores
 			a.Peaks = res.Peaks
 			a.PeakSamples = mergePeakSamples(a.PeakSamples, res.PeakSamples, a.Expected)
+			recordWorkerStop(a, res.StopKind, res.MemoryAtStop)
+			if res.MemoryAtStop != nil && cause != nil && cause.RAMAtReserve {
+				a.MemoryAtStop = res.MemoryAtStop
+			}
 		} else if a.StartedAt != nil {
 			o.Run = ended.Sub(*a.StartedAt)
 		}
@@ -115,7 +127,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		if j.Checkpoint != nil && j.Checkpoint.Attempt == a.Ref.Attempt {
 			o.SaveSeconds = j.Checkpoint.SaveSeconds
 		}
-		if outcome == contract.OutcomePlanned || outcome == contract.OutcomeCancelled {
+		if resident && (a.Outcome == contract.OutcomePlanned || a.Outcome == contract.OutcomeCancelled) {
 			o.MemoryFault = memoryFault(a)
 		}
 		stripNonMemoryRAMRaise(&o, a)
@@ -133,15 +145,24 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		return
 	}
 	j.InteractiveTurn = ""
+	var kind contract.StopCause
+	if resident {
+		if outcome == contract.OutcomePlanned {
+			kind = a.StopKind()
+		}
+	} else if a.Stop != nil {
+		kind = a.Stop.Cause
+	}
 	switch {
 	case j.CancelledAt != nil:
 		q.settleCancel(w, j)
 	case outcome == contract.OutcomeAccepted:
 		j.ExitCode, j.Cause, j.Outputs = res.ExitCode, nil, res.Outputs
 		q.finish(w, j, contract.StateSucceeded, "", "")
-	case outcome == contract.OutcomePlanned && cause != nil && cause.Code == contract.CauseMemoryOverExpected:
-		// R4 moves the job at the learned size. Diagnose a static admission
-		// impossibility when even the observed peak cannot fit (MY-75).
+	case cause != nil && cause.Code == contract.CauseMemoryOverExpected &&
+		(outcome == contract.OutcomeJobFault && !resident || outcome == contract.OutcomePlanned && resident):
+		// A memory stop moves the job at the learned size. Diagnose a static
+		// admission impossibility when even the observed peak cannot fit (MY-75).
 		j.Cause = cause
 		if msg := q.memoryExceedsFleet(j, a); msg != "" {
 			q.finish(w, j, contract.StateFailed, "memory_exceeds_fleet", msg)
@@ -179,12 +200,12 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			return
 		}
 		q.requeue(w, j, "lost: "+causeText(cause))
-	case outcome == contract.OutcomePlanned && a.StopKind() == contract.StopPause && j.Pause != nil:
+	case outcome == contract.OutcomePlanned && kind == contract.StopPause && j.Pause != nil:
 		j.State, j.Reason = contract.StatePaused, j.Pause.Reason
 		j.PausedAt = tptr(w.now)
 		w.note(j.ID, "yielded")
 	default:
-		if kind := a.StopKind(); outcome == contract.OutcomePlanned && priorityStop(kind) {
+		if priorityStop(kind) {
 			j.PlannedStops++
 			j.LastPlannedStop = w.now
 			if kind == contract.StopPreempt {
@@ -195,6 +216,28 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 }
 
+// A repeat at the same reservation uses the normal loss budget. The
+// previous attempt's row survives release and queue restart.
+func (q *Queue) repeatedResidentFault(w *txn, a *store.Attempt) bool {
+	if a.Fault == nil || a.StartedAt == nil || a.Ref.Attempt <= 1 {
+		return false
+	}
+	ref := a.Ref
+	ref.Attempt--
+	id := store.AttemptID(ref)
+	var prior store.Attempt
+	if p := w.attemptOr(id); p != nil {
+		prior = *p
+	} else {
+		q.db.Read(func(tx *store.Tx) error {
+			_, err := tx.Get(store.Attempts, id, &prior)
+			return err
+		})
+	}
+	return prior.EndedAt != nil && prior.Fault != nil && prior.StopKind() != "" &&
+		prior.Target == a.Target && maps.Equal(prior.Expected, a.Expected)
+}
+
 // Older workers reported the fault as Outcome and carried the stop kind
 // alongside it. Keep that evidence while settling by the intentional stop.
 func attributeStop(a *store.Attempt, outcome contract.Outcome, cause *contract.Cause, res *contract.AttemptResult) (contract.Outcome, *contract.Cause) {
@@ -202,7 +245,8 @@ func attributeStop(a *store.Attempt, outcome contract.Outcome, cause *contract.C
 	if kind == "" && cause != nil && cause.Code == contract.CauseMemoryOverExpected {
 		kind = contract.StopMemory // older results omitted StopKind for R4
 	}
-	if kind == "" || outcome == contract.OutcomeAccepted && res != nil && res.StopKind == "" {
+	if kind == "" || res != nil && res.StopKind == "" &&
+		(outcome == contract.OutcomeAccepted || a.WorkerStop == "" && (cause == nil || cause.Code != contract.CauseMemoryOverExpected)) {
 		return outcome, cause
 	}
 	planned := kind.Outcome()
@@ -227,8 +271,9 @@ func attributeStop(a *store.Attempt, outcome contract.Outcome, cause *contract.C
 // fenceMemoryStop requires RAM observed after the stopped tree exited.
 // A check-in can report release beside a sample from before that release.
 func (q *Queue) fenceMemoryStop(w *txn, a *store.Attempt, stoppedAt time.Time) {
-	if stoppedAt.IsZero() && a.StopKind() != contract.StopMemory && a.WorkerStop != contract.StopMemory &&
-		(a.Cause == nil || a.Cause.Code != contract.CauseMemoryOverExpected) {
+	queueStop := a.Stop != nil && a.Stop.Cause == contract.StopMemory
+	workerStop := q.isResident(a) && a.WorkerStop == contract.StopMemory
+	if stoppedAt.IsZero() && !queueStop && !workerStop && (a.Cause == nil || a.Cause.Code != contract.CauseMemoryOverExpected) {
 		return
 	}
 	m := q.machines[a.Machine]
@@ -276,9 +321,11 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 	if j.Checkpoint != nil {
 		w.see = append(w.see, append(refs(j.Checkpoint.Files), j.Checkpoint.Marker)...)
 	}
-	for id := range q.attempts {
-		a := w.attemptOr(id)
+	for id, a := range q.attempts {
 		if a.Ref.Job == j.ID {
+			if j.PipelineMember != nil {
+				a = w.attemptOr(id)
+			}
 			if a.ExpiredAt != nil && a.EndedAt == nil {
 				q.settleExpiry(w, w.attempt(id))
 			}

@@ -328,7 +328,30 @@ func (q *Queue) stop(w *txn, a *store.Attempt, cause contract.StopCause) {
 }
 
 func (q *Queue) orderStop(a *store.Attempt, order store.StopOrder) {
-	order.By = earlierDeadline(q.stopBy(a), order.At.Add(max(order.Grace, q.window(a.Machine))))
+	if q.isResident(a) {
+		at, by := q.residentStopWindow(a)
+		switch {
+		case order.Cause == contract.StopCancel && a.Stop != nil:
+			// Keep the issued stop's timing and requester when cancelling.
+			cancel := *a.Stop
+			cancel.Cause = contract.StopCancel
+			cancel.At, cancel.By = at, by
+			order = cancel
+		case !by.IsZero():
+			if !at.IsZero() {
+				order.At = at
+			}
+			order.By = by
+		default:
+			order.By = order.At.Add(max(order.Grace, q.window(a.Machine)))
+		}
+	} else if order.OverdueYield {
+		order.By = order.At.Add(max(order.Grace, q.window(a.Machine)))
+	} else if a.Stop != nil && a.Stop.OverdueYield {
+		// Preserve the waiter's prediction even when an ordinary stop is
+		// replaced. The ordinary directive still uses its own timing.
+		order.For, order.By, order.OverdueYield = a.Stop.For, a.Stop.By, true
+	}
 	a.Stop = &order
 }
 

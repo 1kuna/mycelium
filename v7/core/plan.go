@@ -82,8 +82,9 @@ func (q *Queue) snapshot() contract.Snapshot {
 		}
 		j := q.jobs[a.Ref.Job]
 		ra := contract.RunningAttempt{Ref: a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected,
-			StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Stopping: stopping(a), StopBy: q.stopBy(a),
+			StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Stopping: q.stopping(a),
 			Resumable: a.Resumable, Backfill: a.Backfill, LastSave: a.LastSave, Class: a.Class}
+		q.placeStop(a, &ra)
 		if a.StartedAt != nil {
 			ra.StartedAt = *a.StartedAt
 			if j != nil && a.EndedAt == nil {
@@ -129,27 +130,43 @@ func (q *Queue) snapshot() contract.Snapshot {
 	return s
 }
 
-// stopBy keeps the earliest bounded release prediction across stop sources.
-func (q *Queue) stopBy(a *store.Attempt) time.Time {
-	by := a.WorkerStopBy
-	if a.DrainAt != nil {
-		by = earlierDeadline(by, a.DrainAt.Add(contract.FirstSaveWindow))
-	}
-	if s := a.Stop; s != nil {
-		orderBy := s.By
-		if orderBy.IsZero() { // already committed by an older queue
-			orderBy = s.At.Add(max(s.Grace, q.window(a.Machine)))
-		}
-		by = earlierDeadline(by, orderBy)
-	}
-	return by
+func (q *Queue) isResident(a *store.Attempt) bool {
+	return a.PipelineReplica || isReplica(q.jobs[a.Ref.Job])
 }
 
-func earlierDeadline(a, b time.Time) time.Time {
-	if a.IsZero() || b.Before(a) {
-		return b
+func (q *Queue) placeStop(a *store.Attempt, ra *contract.RunningAttempt) {
+	ra.Resident = q.isResident(a)
+	if ra.Resident {
+		ra.StopAt, ra.StopBy = q.residentStopWindow(a)
 	}
-	return a
+	if a.Stop != nil {
+		if !ra.Resident {
+			ra.StopAt = a.Stop.At
+		}
+		if a.Stop.OverdueYield {
+			ra.YieldFor = a.Stop.For
+			if !ra.Resident {
+				ra.StopBy = a.Stop.By
+			}
+		}
+	}
+}
+
+// residentStopWindow preserves the first stop's clock across queue and worker reports.
+func (q *Queue) residentStopWindow(a *store.Attempt) (at, by time.Time) {
+	if a.Stop != nil {
+		at, by = a.Stop.At, a.Stop.By
+		if by.IsZero() {
+			by = at.Add(max(a.Stop.Grace, q.window(a.Machine)))
+		}
+	}
+	if a.DrainAt != nil && (at.IsZero() || a.DrainAt.Before(at)) {
+		at, by = *a.DrainAt, a.DrainAt.Add(contract.FirstSaveWindow)
+	}
+	if !a.WorkerStopBy.IsZero() && (by.IsZero() || !a.WorkerStopAt.IsZero() && a.WorkerStopAt.Before(at)) {
+		at, by = a.WorkerStopAt, a.WorkerStopBy
+	}
+	return at, by
 }
 
 func compare(a, b string) int {
@@ -299,7 +316,7 @@ func (q *Queue) apply(p contract.Plan) error {
 			a := &store.Attempt{
 				Ref: contract.AttemptRef{Job: j.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
 				Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, kind), Target: v.Target.On(kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
-				Expected: st.Expected, MemorySources: st.MemorySources, GrantOrder: order, Unsent: true, Backfill: st.Backfill, UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: j.Spec.Class, Resumable: j.Spec.Resumable || isReplica(j), WorkerBuild: m.rec.Version, GrantedAt: w.now,
+				PipelineReplica: isReplica(j), Expected: st.Expected, MemorySources: st.MemorySources, GrantOrder: order, Unsent: true, Backfill: st.Backfill, UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: j.Spec.Class, Resumable: j.Spec.Resumable || isReplica(j), WorkerBuild: m.rec.Version, GrantedAt: w.now,
 			}
 			w.attempts[store.AttemptID(a.Ref)] = a
 			wj.State = contract.StateRunning
@@ -312,7 +329,7 @@ func (q *Queue) apply(p contract.Plan) error {
 			j := q.jobs[sp.Ref.Job]
 			wa := w.attempt(store.AttemptID(sp.Ref))
 			q.orderStop(wa, store.StopOrder{Cause: sp.Cause, Save: sp.Save && (j.Spec.Resumable || isReplica(j)), Grace: sp.Grace,
-				At: w.now, For: sp.For, RAMAtReserve: sp.Cause == contract.StopMemory})
+				At: w.now, For: sp.For, OverdueYield: sp.OverdueYield, RAMAtReserve: sp.Cause == contract.StopMemory})
 			if wa.Unsent {
 				q.releaseAttempt(w, wa, nil)
 			} else {

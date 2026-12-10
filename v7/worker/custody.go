@@ -325,7 +325,7 @@ func (w *worker) recover(ctx context.Context) error {
 			if rec.Launch.WallTime > 0 {
 				a.wall = w.clock.After(rec.Launch.WallTime - w.clock.Now().Sub(rec.StartedAt))
 			}
-			if rec.Stop != nil {
+			if rec.Launch.Pipeline != nil && rec.Stop != nil {
 				w.resumeStopLocked(a, *rec.Stop)
 			}
 		}
