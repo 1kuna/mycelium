@@ -10,8 +10,8 @@ import (
 
 // FileRef identifies immutable bytes. Names live in a FileManifest.
 type FileRef struct {
-	SHA256    string `json:"sha256"`
-	SizeBytes int64  `json:"size_bytes"`
+	SHA256    string `json:"sha256" yaml:"sha256"`
+	SizeBytes int64  `json:"size_bytes" yaml:"size_bytes"`
 }
 
 // FileManifest maps a clean relative name to its bytes.
@@ -50,10 +50,17 @@ func (s JobState) Terminal() bool {
 // The queue reads it with the stored spec whole (completion delivery reads
 // supersedes); every reply carries Public's projection instead.
 type Job struct {
-	ID       string   `json:"id"`
-	State    JobState `json:"state"`
-	Spec     Spec     `json:"spec"`
-	Revision uint64   `json:"revision"`
+	PipelineTiming *PipelineTiming              `json:"pipeline_timing,omitempty"`
+	PipelineMember *PipelineMember              `json:"pipeline_member,omitempty"`
+	PipelineTasks  map[string]map[string]string `json:"pipeline_tasks,omitempty"`
+	Resident       *AttemptRef                  `json:"resident_attempt,omitempty"`
+	WorkerBuild    string                       `json:"worker_build,omitempty"`
+	Backend        string                       `json:"backend,omitempty"`
+	ModelReadyAt   *time.Time                   `json:"model_ready_at,omitempty"`
+	ID             string                       `json:"id"`
+	State          JobState                     `json:"state"`
+	Spec           Spec                         `json:"spec"`
+	Revision       uint64                       `json:"revision"`
 
 	Reason         string   `json:"reason,omitempty"`
 	VariantAdvice  []string `json:"variant_advice,omitempty"`
@@ -334,6 +341,7 @@ type AttemptStop struct {
 	Kind     StopCause          `json:"kind,omitempty"`
 	Outcome  Outcome            `json:"outcome,omitempty"`
 	Cause    *Cause             `json:"cause,omitempty"`
+	Fault    *Cause             `json:"fault,omitempty"`
 	Readings *MemoryStopReading `json:"readings,omitempty"`
 }
 
@@ -460,17 +468,18 @@ type LedgerEntry struct {
 // The menu-bar app reads jobs[].{id,name,project,state,machine,since} and
 // local.{queue,host}; keep those names.
 type CompactStatus struct {
-	Now      time.Time         `json:"now"`
-	Release  string            `json:"queue_release"`
-	Counts   map[string]int    `json:"counts"`
-	Numbers  FleetNumbers      `json:"numbers"`
-	Alerts   []Alert           `json:"alert_groups,omitempty"`
-	Machines []CompactMachine  `json:"hyphas"`
-	Jobs     []CompactJob      `json:"jobs,omitempty"`
-	Paused   []CompactJob      `json:"paused,omitempty"`
-	Detail   string            `json:"detail"`
-	Local    *CompactLocal     `json:"local,omitempty"`
-	Hosts    map[string]string `json:"host_states,omitempty"`
+	Pipelines []PipelineStageStatus `json:"pipelines,omitempty"`
+	Now       time.Time             `json:"now"`
+	Release   string                `json:"queue_release"`
+	Counts    map[string]int        `json:"counts"`
+	Numbers   FleetNumbers          `json:"numbers"`
+	Alerts    []Alert               `json:"alert_groups,omitempty"`
+	Machines  []CompactMachine      `json:"hyphas"`
+	Jobs      []CompactJob          `json:"jobs,omitempty"`
+	Paused    []CompactJob          `json:"paused,omitempty"`
+	Detail    string                `json:"detail"`
+	Local     *CompactLocal         `json:"local,omitempty"`
+	Hosts     map[string]string     `json:"host_states,omitempty"`
 }
 
 // FleetNumbers are MY-52's three numbers, live.

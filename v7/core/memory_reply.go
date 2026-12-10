@@ -91,6 +91,9 @@ func attemptMemory(a *store.Attempt) contract.AttemptMemory {
 	if kind == "" && a.Stop != nil {
 		kind = a.Stop.Cause
 	}
+	if kind == "" && a.Drain {
+		kind = contract.StopDrain
+	}
 	if kind == "" && a.Cause != nil {
 		switch {
 		case a.Cause.Operation == "stop":
@@ -102,7 +105,7 @@ func attemptMemory(a *store.Attempt) contract.AttemptMemory {
 		}
 	}
 	if kind != "" || a.Outcome == contract.OutcomeHostFault || a.Outcome == contract.OutcomeCancelled {
-		out.Stop = &contract.AttemptStop{Kind: kind, Outcome: a.Outcome, Cause: a.Cause, Readings: a.MemoryAtStop}
+		out.Stop = &contract.AttemptStop{Kind: kind, Outcome: a.Outcome, Cause: a.Cause, Fault: a.Fault, Readings: a.MemoryAtStop}
 	}
 	return out
 }

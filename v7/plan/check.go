@@ -50,7 +50,7 @@ func Check(s contract.Snapshot, pl contract.Plan) []error {
 			holders[h.a.Ref] = h
 		}
 	}
-	stopsFor := map[string][]*holder{}
+	stopsFor := map[string][]contract.Stop{}
 	for _, st := range pl.Stops {
 		h := holders[st.Ref]
 		if h == nil {
@@ -61,9 +61,9 @@ func Check(s contract.Snapshot, pl contract.Plan) []error {
 			fail("production attempt %v stopped for non-production %s", st.Ref, st.For)
 		}
 		if st.For == "" {
-			h.stopping = true
+			p.markStopping(h, st.Grace)
 		} else {
-			stopsFor[st.For] = append(stopsFor[st.For], h)
+			stopsFor[st.For] = append(stopsFor[st.For], st)
 		}
 	}
 	starts := map[string]contract.Start{}
@@ -79,7 +79,10 @@ func Check(s contract.Snapshot, pl contract.Plan) []error {
 	}
 	p.countOpenings()
 	for _, j := range p.order {
-		p.replay(j, pl, starts, stopsFor[j.v.ID], fences[j.v.ID], fail)
+		for _, st := range stopsFor[j.v.ID] {
+			p.markStopping(holders[st.Ref], st.Grace)
+		}
+		p.replay(j, pl, starts, fences[j.v.ID], fail)
 	}
 	p.out.Reasons = maps.Clone(pl.Reasons)
 	if want := p.idle(p.advise()); !slices.Equal(want, pl.Idle) {
@@ -88,14 +91,11 @@ func Check(s contract.Snapshot, pl contract.Plan) []error {
 	return errs
 }
 
-func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start, stops []*holder, fences []contract.Fence, fail func(string, ...any)) {
+func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start, fences []contract.Fence, fail func(string, ...any)) {
 	id := j.v.ID
 	if j.only != nil {
 		j.only.openings--
 		j.only = nil
-	}
-	for _, h := range stops {
-		h.stopping = true
 	}
 	st, started := starts[id]
 	if j.v.Reason != nil || !j.v.Ready {
@@ -168,7 +168,7 @@ func (p *pass) refence(j *job, open []*route, rsn contract.Reason, want []contra
 		until, known, g := r.start, r.known, p.releasedBy(r, r.start)
 		switch {
 		case rsn.Code == contract.ReasonReleasing:
-			g = func(h *holder) bool { return h.stopping }
+			g = (*holder).releasing
 			r.devices, _ = m.fit(r, g)
 			until, known = want[0].Until, false
 		case !r.known:

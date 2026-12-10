@@ -27,6 +27,7 @@ Submission checks everything it can up front and refuses with every problem it f
 - **Accept every backend your code runs on.** `needs: {platform: [cuda, xpu, metal, cpu]}` lists them; `platform: any` means every accelerator. Read the device from `MYCE_DEVICE` (`cuda:0`, `xpu:0`, `mps`, `cpu`) instead of hard-coding one. When a backend needs its own command or environment, give the entry one `variants` item per backend.
 - **Lock for every OS and architecture** (Linux x86_64 and aarch64, macOS arm64), so CPU work fits every machine. Run Windows builds and tests through a `target: {os: windows, arch: amd64, platform: cpu}` variant; Windows PCs also take `linux/amd64` CPU and CUDA work through WSL2.
 - **Fan out.** Split independent items into `pieces:` and chain stages with `after:`. Submit all known work at once so the queue places it in parallel.
+- **Resident pipelines.** Use `pipeline.stages` and `pipeline.tasks` when a loaded model serves many items. Handle `drain.json` and SIGTERM by exiting at a safe device boundary. [Declaration and worker protocol](https://github.com/1kuna/mycelium/blob/main/docs/v7/pipelines.md).
 - **Pin only for architecture or data residency.** Write it as `advanced.pin` with the reason. Delete `targets`, `allowed_machines` and `excluded_machines` that carry no such reason.
 - **Act on the advice when work waits.** `myce health` (`--json` for fields) lists each machine's idle slot-hours and the actions that would admit waiting jobs, with the count each unlocks. `myce status JOB_ID` and `myce wait JOB_ID` print a job's `variant_advice`, such as `2 machines have unused capacity. Add and test a variant targeting xpu.` For your own jobs, add the variant, relax the pin or declare the real peak; test the change, check it with `myce spec check --resolve`, and resubmit. Actions for a machine's owner or operator (switch lending on, free memory or disk) go to them.
 
@@ -79,6 +80,7 @@ A waiting job is alive and needs no resubmit; anything you must fix ends the job
 - **Owner `mycelium`:** wait, and act on any `variant_advice` or `myce health` action for your job meanwhile.
 - **Owner `you`:** do `hold.next`. `cant_run_anywhere` means every machine rules the job out: add a variant or drop a requirement.
 - **A memory stop** (`execution_cause.code: memory_over_expected`) is a move, not a failure. The job keeps its ID, spends no retry and requeues with a larger reservation, which Mycelium raises itself. `execution_cause.reason` names the pool and the bytes.
+- A pipeline resident records confirmed faults during a planned stop in `memory_attempts[].stop.fault`. Memory evidence can inform future reservations. Consecutive faults at the same reservation use the normal retry budget.
 - **A refused launch** ends its log with `mycelium: launch refused (CODE): ERROR` (`myce logs JOB_ID`). A machine-side cause retries elsewhere; a cause in your job (a missing save, input, lock or working folder) fails the job.
 
 [Holds, classes and job reply fields](references/waiting.md).

@@ -471,6 +471,13 @@ func TestEveryJobFieldSatisfiesPinnedSchemas(t *testing.T) {
 	whole := true
 	j := contract.Job{
 		ID: id, State: contract.StateFailed, Revision: 4, Reason: "exit 3", DiagnosticCode: "command_exit",
+		PipelineMember:         &contract.PipelineMember{Pipeline: "pipeline", Stage: "decode", Task: "recording", TaskID: id, Recipe: strings.Repeat("c", 64)},
+		PipelineTasks:          map[string]map[string]string{"recording": {"decode": id}},
+		PipelineTiming:         &contract.PipelineTiming{InputReadyAt: &at, TaskFinishedAt: &at, TransferFinishedAt: &at},
+		Resident:               &contract.AttemptRef{Job: "resident", Attempt: 1},
+		WorkerBuild:            "v7-example",
+		Backend:                "cuda",
+		ModelReadyAt:           &at,
 		EnvironmentPreparation: &contract.EnvironmentPreparation{Machine: "m1", State: contract.EnvironmentFailed, Detail: "build failed", RetryAt: &at},
 		VariantAdvice:          []string{"test another variant"},
 		Hold:                   &contract.Hold{Kind: contract.ReasonUpstream, Owner: contract.OwnerMycelium, Reason: "upstream", Clears: "the producer finishes", By: &at, Next: "wait", Detail: "d", Scope: "m1"},

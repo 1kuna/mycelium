@@ -325,14 +325,16 @@ type machine struct {
 
 // held is one attempt on a machine double.
 type held struct {
-	ref    contract.AttemptRef
-	launch contract.Launch
-	phase  contract.AttemptPhase
-	cause  *contract.Cause
-	stop   *contract.Directive
-	began  *time.Time    // when its command began, as a worker stamps it; nil if refused
-	foot   uint64        // RAM footprint the double reports
-	run    time.Duration // run time its result reports; 0 = a minute
+	ref         contract.AttemptRef
+	launch      contract.Launch
+	phase       contract.AttemptPhase
+	cause       *contract.Cause
+	stop        *contract.Directive
+	localStop   contract.StopCause
+	localStopAt time.Time
+	began       *time.Time    // when its command began, as a worker stamps it; nil if refused
+	foot        uint64        // RAM footprint the double reports
+	run         time.Duration // run time its result reports; 0 = a minute
 }
 
 func (f *fleet) join(k kind, id string) *machine {
@@ -397,7 +399,7 @@ func (m *machine) checkin() contract.CheckinReply {
 func (m *machine) tryCheckin() (contract.CheckinReply, error) {
 	m.mu.Lock()
 	c := contract.Checkin{Machine: m.id, Session: m.session, PreviousSession: m.prev, Version: "v7-scenario",
-		Sample: m.sample(), Ready: m.ready, Prewarm: true, PublicEnvironments: m.publicEnvironments,
+		Sample: m.sample(), Ready: m.ready, Prewarm: true, PublicEnvironments: m.publicEnvironments, PipelineProtocol: contract.PipelineProtocol,
 		Environments: m.environments, Cached: m.cached, Attempts: []contract.AttemptReport{}}
 	if !m.sentInv {
 		inv := m.k.inventory(m.id)
@@ -405,7 +407,8 @@ func (m *machine) tryCheckin() (contract.CheckinReply, error) {
 		c.Inventory = &inv
 	}
 	for _, a := range m.attempts {
-		c.Attempts = append(c.Attempts, contract.AttemptReport{Ref: a.ref, Phase: a.phase, Started: a.began != nil, StartedAt: a.began, Cause: a.cause})
+		c.Attempts = append(c.Attempts, contract.AttemptReport{Ref: a.ref, Phase: a.phase, Started: a.began != nil, StartedAt: a.began, Cause: a.cause,
+			Stopping: a.localStop != "", StopKind: a.localStop, StopAt: a.localStopAt})
 	}
 	m.mu.Unlock()
 	reply, err := m.c.Checkin(m.f.ctx, c)

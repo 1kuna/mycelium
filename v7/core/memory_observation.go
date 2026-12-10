@@ -18,6 +18,9 @@ import (
 // isolation) while leaving out per-piece inputs, upstream files and piece
 // arguments. Changing the command or environment produces a new sibling key.
 func siblingRecipe(s contract.Spec) contract.WorkKey {
+	if s.AuthoringOrigin == "pipeline_replica" {
+		return "sibling:" + pipelineRecipe(s)
+	}
 	if s.ExtensionDigest != "" && len(s.ExtensionCheck) > 0 {
 		// A check measures the check, not the extension's work.
 		return contract.WorkKey("extension-check:" + s.ExtensionDigest)
@@ -84,6 +87,9 @@ func isWorkRecipe(k contract.WorkKey) bool {
 // memoryRecipe identifies the actual execution and frozen inputs of a job
 // or piece. Scheduling metadata and first-run size hints leave it unchanged.
 func memoryRecipe(s contract.Spec) contract.WorkKey {
+	if s.AuthoringOrigin == "pipeline_replica" {
+		return "recipe:" + pipelineRecipe(s)
+	}
 	run, execution := s.Run, s.Execution
 	if execution != nil {
 		run = contract.RunSpec{}
@@ -142,7 +148,7 @@ func memoryWork(j *store.Job) contract.WorkKey {
 // Keep the actual cause and peak on the attempt for status and history.
 func excludeUnprovenMemoryStop(o *contract.Observation, a *store.Attempt) {
 	if o.Outcome == contract.OutcomeJobFault && a.Cause != nil &&
-		a.Cause.Code == contract.CauseMemoryOverExpected && !provenMemoryStop(a) {
+		a.Cause.Code == contract.CauseMemoryOverExpected && !provenMemoryStop(a, a.Cause) {
 		o.Outcome = contract.OutcomePlanned
 	}
 }
@@ -152,10 +158,17 @@ func excludeUnprovenMemoryStop(o *contract.Observation, a *store.Attempt) {
 // RAM shortages and the kernel reports OOM kills explicitly. Card OverE stays
 // because discrete device OOM surfaces as a command exit.
 func stripNonMemoryRAMRaise(o *contract.Observation, a *store.Attempt) {
-	if o.Outcome != contract.OutcomeJobFault || a.Cause == nil {
+	if o.Outcome != contract.OutcomeJobFault && !o.MemoryFault {
 		return
 	}
-	if a.Cause.Code == contract.CauseMemoryOverExpected || a.Cause.Code == "memory_killed" {
+	if a.Cause != nil && a.Cause.Code == contract.CauseMemoryOverExpected && provenMemoryStop(a, a.Cause) {
+		return
+	}
+	cause := a.Cause
+	if a.Fault != nil {
+		cause = a.Fault
+	}
+	if cause == nil || cause.Code == contract.CauseMemoryOverExpected || cause.Code == "memory_killed" {
 		return
 	}
 	pk, ok := o.Peaks["ram"]
@@ -167,20 +180,28 @@ func stripNonMemoryRAMRaise(o *contract.Observation, a *store.Attempt) {
 	o.Peaks["ram"] = pk
 }
 
-func provenMemoryStop(a *store.Attempt) bool {
-	if a.StartedAt == nil || a.Cause == nil {
-		return false
-	}
-	if a.Cause.RAMAtReserve {
+func memoryFault(a *store.Attempt) bool {
+	if a.Cause != nil && a.Cause.Code == contract.CauseMemoryOverExpected && provenMemoryStop(a, a.Cause) {
 		return true
 	}
-	if a.Cause.Reason == "" {
+	return a.Fault != nil && a.Fault.Class != "host" &&
+		(a.Fault.Code != contract.CauseMemoryOverExpected || provenMemoryStop(a, a.Fault))
+}
+
+func provenMemoryStop(a *store.Attempt, cause *contract.Cause) bool {
+	if a.StartedAt == nil || cause == nil {
+		return false
+	}
+	if cause.RAMAtReserve {
+		return true
+	}
+	if cause.Reason == "" {
 		return a.Stop != nil && a.Stop.Cause == contract.StopMemory && a.Stop.RAMAtReserve
 	}
 	// Older workers kept only a human-readable reading. The older keep
 	// threshold and unqualified queue moves cannot establish a shortage.
 	// Equal rounded readings cannot prove which side of the reserve it was.
-	name, reading, ok := strings.Cut(a.Cause.Reason, ": footprint ")
+	name, reading, ok := strings.Cut(cause.Reason, ": footprint ")
 	if !ok || (name != "host RAM" && name != "unified memory") {
 		return false
 	}
@@ -262,4 +283,11 @@ func (q *Queue) loadObservations(tx *store.Tx) error {
 		q.obs = append(q.obs, o)
 		return nil
 	})
+}
+
+// The maximum configured batch shape scopes conservative whole-replica
+// observations. The estimator already scopes those observations by backend.
+func pipelineRecipe(s contract.Spec) contract.WorkKey {
+	s.Name, s.Class, s.Priority = "", "", ""
+	return contract.WorkKey(store.Fingerprint(s))
 }

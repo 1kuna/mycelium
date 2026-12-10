@@ -311,16 +311,17 @@ type Observation struct {
 	Fingerprint string              `json:"fingerprint"`
 	At          time.Time           `json:"at"`
 	Outcome     Outcome             `json:"outcome"`
-	Run         time.Duration       `json:"run"`     // command start to exit
-	Setup       time.Duration       `json:"setup"`   // staging + build + check, measured
-	Staging     time.Duration       `json:"staging"` // the staging part of Setup
+	MemoryFault bool                `json:"memory_fault,omitempty"` // a planned or cancelled end carried fault evidence
+	Run         time.Duration       `json:"run"`                    // command start to exit
+	Setup       time.Duration       `json:"setup"`                  // staging + build + check, measured
+	Staging     time.Duration       `json:"staging"`                // the staging part of Setup
 	StagedBytes uint64              `json:"staged_bytes"`
 	Peaks       map[string]PoolPeak `json:"peaks,omitempty"` // "ram", "card" -> peak
 	CPUCores    float64             `json:"cpu_cores"`       // measured average cores used
 	SaveSeconds float64             `json:"save_seconds,omitempty"`
 }
 
-// Outcome attributes an attempt end. Planned and cancelled teach nothing.
+// Outcome attributes an attempt end. Planned and cancelled ends are excluded from route reliability.
 type Outcome string
 
 const (
@@ -459,22 +460,23 @@ type Snapshot struct {
 }
 
 type MachineView struct {
-	ID          string
-	Version     string // the release the machine's worker last checked in with
-	Inventory   Inventory
-	Sample      Sample
-	Role        string            // node | services | interactive (MY-45, MY-62)
-	Fresh       bool              // a report arrived within its measured check-in allowance
-	Silent      bool              // past the allowance, not yet declared lost
-	Allowance   time.Duration     // measured check-in allowance: bounds waits on this machine's next report
-	Off         string            // non-empty: operator maintenance reason (whole host)
-	DevicesOff  map[string]string // device ID -> reason
-	Lending     bool              // personal: lending switch on and owner away (or MY-72 "on lends fully")
-	Ready       []string          // prepared environment keys, qualified (ReadyKey) and failed (FailedKey) extension variant keys
-	Cached      []string          // input cache keys present
-	Running     []RunningAttempt
-	Reserve     uint64 // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
-	AwaitingRAM bool   // an immediate stop needs a newer memory reading
+	PipelineProtocol int
+	ID               string
+	Version          string // the release the machine's worker last checked in with
+	Inventory        Inventory
+	Sample           Sample
+	Role             string            // node | services | interactive (MY-45, MY-62)
+	Fresh            bool              // a report arrived within its measured check-in allowance
+	Silent           bool              // past the allowance, not yet declared lost
+	Allowance        time.Duration     // measured check-in allowance: bounds waits on this machine's next report
+	Off              string            // non-empty: operator maintenance reason (whole host)
+	DevicesOff       map[string]string // device ID -> reason
+	Lending          bool              // personal: lending switch on and owner away (or MY-72 "on lends fully")
+	Ready            []string          // prepared environment keys, qualified (ReadyKey) and failed (FailedKey) extension variant keys
+	Cached           []string          // input cache keys present
+	Running          []RunningAttempt
+	Reserve          uint64 // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
+	AwaitingRAM      bool   // an immediate stop needs a newer memory reading
 
 	Prewarm            bool // worker supports environment builds outside a grant
 	PublicEnvironments bool // worker can retain read-only public environments for ephemeral jobs
@@ -492,7 +494,10 @@ type RunningAttempt struct {
 	StartedAt time.Time
 	Launching bool // the worker has not reported a command start
 	Stopping  bool
-	StopAt    time.Time // when the stop began (zero unless Stopping)
+	StopAt    time.Time
+	StopBy    time.Time // resident release prediction or outstanding alternate yield deadline
+	Resident  bool
+	YieldFor  string // waiter whose alternate stop is still in flight
 	Resumable bool
 	Backfill  bool // started as movable backfill behind a higher-ranked fence
 	LastSave  time.Time
@@ -501,6 +506,8 @@ type RunningAttempt struct {
 
 // JobView is one schedulable job as the planner sees it.
 type JobView struct {
+	Pipeline        string // pipeline submission owning this resident worker
+	ResidentGroup   string // one replica of this stage per card (or CPU host)
 	ID              string
 	Project         string
 	Class           string // production | interactive | deadline | experiment | ci | test | batch | rollout | eval
@@ -648,6 +655,17 @@ type Start struct {
 // one move path (design-proposal.md, "Moving work").
 type StopCause string
 
+func (c StopCause) Outcome() Outcome {
+	switch c {
+	case StopCancel:
+		return OutcomeCancelled
+	case "":
+		return OutcomeHostFault
+	default:
+		return OutcomePlanned
+	}
+}
+
 const (
 	StopPreempt         StopCause = "preempt"          // higher tier needs the room (MY-56)
 	StopRank            StopCause = "rank"             // higher-ranked same-tier waiting work (MY-70)
@@ -658,17 +676,19 @@ const (
 	StopLeave           StopCause = "leave"
 	StopOff             StopCause = "maintenance"
 	StopUpgrade         StopCause = "upgrade"
+	StopDrain           StopCause = "drain" // a resident closed its mailbox
 	StopCancel          StopCause = "cancel"
 	StopSplit           StopCause = "split" // network-split duplicate (keep the newest save)
 	StopPause           StopCause = "pause" // myce pause --yield
 )
 
 type Stop struct {
-	Ref   AttemptRef
-	Cause StopCause
-	Save  bool          // ask a saving job to save and exit
-	Grace time.Duration // measured save time plus one control window
-	For   string        // job ID the room is for, if any
+	Ref          AttemptRef
+	Cause        StopCause
+	Save         bool          // ask a saving job to save and exit
+	Grace        time.Duration // measured save time plus one control window
+	For          string        // job ID the room is for, if any
+	OverdueYield bool          // alternate stop ordered because a resident is overdue
 }
 
 // Fence keeps room on one machine for a named head until its start.

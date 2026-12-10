@@ -53,7 +53,7 @@ type device struct {
 type holder struct {
 	job       *job // nil when the attempt's job is not in the snapshot
 	a         *contract.RunningAttempt
-	tier      int
+	tier      int              // displacement order
 	commit    map[string]int64 // pool -> max(E, high-water)
 	cores     float64
 	devices   []string
@@ -62,7 +62,8 @@ type holder struct {
 	end       time.Time
 	ends      bool
 	stopping  bool
-	backfill  bool // admitted as movable backfill behind a fence
+	releaseBy time.Time // a resident counts as incoming room only during its stop window
+	backfill  bool      // admitted as movable backfill behind a fence
 	ramHold   int64
 	over      int64 // RAM high-water past E (R4 order)
 	pos       int
@@ -107,6 +108,19 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 		h.tier = p.s.Policy.Tier("", a.Class)
 		if h.job != nil {
 			h.tier = h.job.rank.tier
+		}
+		if a.Stopping && p.now.Before(a.StopBy) {
+			if a.Resident {
+				h.releaseBy = a.StopBy
+			}
+			if a.YieldFor != "" {
+				if p.alternates == nil {
+					p.alternates = map[string]*contract.RunningAttempt{}
+				}
+				if earlier := p.alternates[a.YieldFor]; earlier == nil || earlier.StopBy.Before(a.StopBy) {
+					p.alternates[a.YieldFor] = a
+				}
+			}
 		}
 		reading := readings[a.Ref]
 		delete(readings, a.Ref)
@@ -166,6 +180,9 @@ func (p *pass) describe(m *machine, h *holder) {
 	}
 	v := &h.job.v.Variants[vi]
 	h.wholeHost = v.Exclusive && v.Cards == 0
+	if h.stopping && h.a.Resident {
+		return
+	}
 	e := p.estimate(h.job, vi, m)
 	start := h.a.StartedAt
 	if start.IsZero() {
@@ -177,6 +194,14 @@ func (p *pass) describe(m *machine, h *holder) {
 	if d := expectedRun(h.job.v, e); d != contract.Unknown {
 		h.end, h.ends = later(start.Add(d), p.now), true
 	}
+}
+
+func (h *holder) releasing() bool {
+	return h.stopping && (!h.a.Resident || !h.releaseBy.IsZero())
+}
+
+func (h *holder) overdueResident() bool {
+	return h.a != nil && h.a.Resident && h.stopping && !h.releasing()
 }
 
 func (h *holder) class() string {
@@ -337,7 +362,7 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 		if g != nil && g(h) {
 			continue
 		}
-		if h.wholeHost || r.wholeHost {
+		if h.wholeHost || r.wholeHost || r.width == 0 && sameResidentStage(r, h) {
 			return nil, false
 		}
 	}
@@ -407,7 +432,7 @@ func cardSets(cards []*device, width int) iter.Seq[[]*device] {
 
 func (m *machine) cardFree(d *device, r *route, g gone) bool {
 	for _, h := range m.holders {
-		if (g == nil || !g(h)) && !contract.SharesDevice(h.wholeDev, r.wholeDev) && slices.Contains(h.devices, d.d.ID) {
+		if (g == nil || !g(h)) && (!contract.SharesDevice(h.wholeDev, r.wholeDev) || sameResidentStage(r, h)) && slices.Contains(h.devices, d.d.ID) {
 			return false
 		}
 	}
@@ -784,4 +809,9 @@ func (p *pass) movableBackfill(r *route, f *fence, start time.Time) bool {
 		}
 	}
 	return true
+}
+
+func sameResidentStage(r *route, h *holder) bool {
+	group := r.j.v.ResidentGroup
+	return group != "" && h.job != nil && h.job.v.ResidentGroup == group
 }

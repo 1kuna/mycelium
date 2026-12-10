@@ -356,7 +356,8 @@ func gib(b int64) string { return fmt.Sprintf("%.1f GiB", float64(b)/(1<<30)) }
 // them would make it fit (memory v2 R2); higher-ranked work moves resumable
 // lower-ranked work; and portable work leaves the one machine that can run
 // a waiting job (MY-18, MY-26). It prefers the host whose release costs
-// least, and counts attempts already stopping as room on its way.
+// least, and counts stopping residents as incoming room during their
+// save windows.
 func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 	onlyOne := p.machinesFor(j) == 1
 	type option struct {
@@ -366,11 +367,11 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 		cost    time.Duration
 	}
 	var best *option
+	overdue := false
 	for _, r := range open {
 		if r.fence != nil || r.startable() {
 			continue
 		}
-		pending := func(h *holder) bool { return h.stopping }
 		var cands []*holder
 		var causes []contract.StopCause
 		for _, h := range r.m.holders {
@@ -378,7 +379,15 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 				cands, causes = append(cands, h), append(causes, c)
 			}
 		}
-		victims, ok := r.m.release(r, pending, stopOrder(cands))
+		candsInOrder := stopOrder(cands)
+		victims, ok := r.m.release(r, (*holder).releasing, candsInOrder)
+		if !overdue && (!ok || len(victims) > 0) && slices.ContainsFunc(r.m.holders, (*holder).overdueResident) {
+			// Check whether expecting the overdue release would have
+			// changed the set of stops needed to open this route.
+			pending := func(h *holder) bool { return h.releasing() || h.overdueResident() }
+			withRelease, fits := r.m.release(r, pending, candsInOrder)
+			overdue = fits && (!ok || !slices.Equal(withRelease, victims))
+		}
 		if !ok {
 			continue
 		}
@@ -389,7 +398,7 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 		}
 		immediate := len(o.victims) > 0
 		for i, h := range o.victims {
-			if !h.backfill && o.causes[i] != contract.StopInteractiveTurn {
+			if !h.backfill && o.causes[i] != contract.StopInteractiveTurn && !p.pipelineStageYield(j, h) {
 				immediate = false
 				break
 			}
@@ -404,26 +413,42 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 	if best == nil {
 		return false
 	}
+	r := best.r
+	if len(best.victims) > 0 {
+		if a := p.alternates[j.v.ID]; a != nil {
+			p.out.Reasons[j.v.ID] = p.reason(contract.ReasonReleasing, a.Machine, &a.StopBy, "waiting for the alternate stop to release")
+			return true
+		}
+		if overdue {
+			best.victims, best.causes = best.victims[:1], best.causes[:1]
+		}
+	}
 	var grace time.Duration
 	for i, h := range best.victims {
-		grace = max(grace, p.stop(h, best.causes[i], j.v.ID))
+		grace = max(grace, p.stop(h, best.causes[i], j.v.ID, overdue))
 	}
-	for _, h := range best.r.m.holders {
-		if h.stopping && h.job != nil && h.a != nil {
+	for _, h := range r.m.holders {
+		if !h.releasing() {
+			continue
+		}
+		if h.a.Resident {
+			grace = max(grace, h.releaseBy.Sub(p.now))
+		} else if h.job != nil {
 			grace = max(grace, p.grace(h.job.v, h.a.Machine))
 		}
 	}
-	r := best.r
-	victims := map[*holder]bool{}
-	for _, h := range best.victims {
-		victims[h] = true
+	until := p.now.Add(grace + r.m.v.Allowance)
+	var fits bool
+	r.devices, fits = r.m.fit(r, (*holder).releasing)
+	if overdue && !fits {
+		p.out.Reasons[j.v.ID] = p.reason(contract.ReasonReleasing, r.m.v.ID, &until, "waiting for the alternate stop before moving another holder")
+		return true
 	}
-	r.devices, _ = r.m.fit(r, func(h *holder) bool { return h.stopping || victims[h] })
 	detail := ""
 	if slices.Contains(best.causes, contract.StopInteractiveTurn) || j.v.InteractiveTurn == r.m.v.ID {
 		detail = "interactive work yielding to waiting batch work"
 	}
-	p.head(j, r, contract.ReasonReleasing, p.now.Add(grace+r.m.v.Allowance), false, func(h *holder) bool { return h.stopping }, detail)
+	p.head(j, r, contract.ReasonReleasing, until, false, (*holder).releasing, detail)
 	return true
 }
 
@@ -482,6 +507,8 @@ func (p *pass) cause(j *job, h *holder, onlyOne bool) (contract.StopCause, bool)
 	switch {
 	case p.interactiveTurn(j, h):
 		return contract.StopInteractiveTurn, true
+	case p.pipelineStageYield(j, h):
+		return contract.StopRank, true
 	case preemptsLower(j.v.Class) && h.a.Class != j.v.Class && hr.tier > jr.tier:
 		return contract.StopPreempt, true
 	case h.backfill && jr.compare(hr) < 0:
@@ -505,7 +532,7 @@ func (p *pass) guarded(h *holder) bool {
 func (p *pass) routeMoveCost(r *route) time.Duration {
 	save := p.saveTime(r.j.v, r.m.v.ID)
 	if save == contract.Unknown {
-		save = firstSave
+		save = contract.FirstSaveWindow
 	}
 	setup := time.Duration(math.MaxInt64)
 	for k, e := range r.j.v.Estimates {
@@ -522,11 +549,11 @@ func (p *pass) routeMoveCost(r *route) time.Duration {
 // moveCost is the measured save plus the cheapest known setup elsewhere.
 func (p *pass) moveCost(h *holder) time.Duration {
 	if h.job == nil || h.a == nil {
-		return firstSave
+		return contract.FirstSaveWindow
 	}
 	save := p.saveTime(h.job.v, h.a.Machine)
 	if save == contract.Unknown {
-		save = firstSave
+		save = contract.FirstSaveWindow
 	}
 	setup := time.Duration(math.MaxInt64)
 	for k, e := range h.job.v.Estimates {
@@ -569,17 +596,29 @@ func stopOrder(hs []*holder) []*holder {
 }
 
 // stop sends an attempt down the move path and returns its grace.
-func (p *pass) stop(h *holder, cause contract.StopCause, forJob string) time.Duration {
-	h.stopping = true
+func (p *pass) stop(h *holder, cause contract.StopCause, forJob string, overdue bool) time.Duration {
 	grace := time.Duration(0)
 	if h.a.Resumable {
-		grace = firstSave
+		grace = contract.FirstSaveWindow
 		if h.job != nil {
 			grace = p.grace(h.job.v, h.a.Machine)
 		}
 	}
-	p.out.Stops = append(p.out.Stops, contract.Stop{Ref: h.a.Ref, Cause: cause, Save: h.a.Resumable, Grace: grace, For: forJob})
+	p.markStopping(h, grace)
+	p.out.Stops = append(p.out.Stops, contract.Stop{Ref: h.a.Ref, Cause: cause, Save: h.a.Resumable, Grace: grace, For: forJob, OverdueYield: overdue})
 	return grace
+}
+
+func (p *pass) markStopping(h *holder, grace time.Duration) {
+	h.stopping = true
+	if !h.a.Resident {
+		return
+	}
+	h.releaseBy = p.now.Add(max(grace, p.allowance(h.a.Machine)))
+	if h.ends {
+		h.ends = false
+		p.byID[h.a.Machine].sortHolders()
+	}
 }
 
 // stopForMemory moves one started attempt at the RAM reserve when the
@@ -592,16 +631,24 @@ func (p *pass) stopForMemory() {
 		deficit := m.slack("ram", nil) < 0
 		var on []*holder
 		for _, h := range m.holders {
-			if h.stopping {
+			if h.releasing() {
 				on = nil
 				break
 			}
-			if h.a != nil && !h.a.Launching && (deficit || h.over > 0) {
+			if !h.stopping && h.a != nil && !h.a.Launching && (deficit || h.over > 0) {
 				on = append(on, h)
 			}
 		}
 		if len(on) > 0 {
-			p.stop(stopOrder(on)[0], contract.StopMemory, "")
+			p.stop(stopOrder(on)[0], contract.StopMemory, "", false)
 		}
 	}
+}
+
+// Once downstream work arrives, one redundant earlier-stage replica can
+// yield a card. Keep one earlier replica processing to preserve overlap.
+func (p *pass) pipelineStageYield(j *job, h *holder) bool {
+	a, b := j.v, h.job.v
+	return a.Pipeline != "" && a.Pipeline == b.Pipeline && a.Stage > b.Stage &&
+		p.group[a.ResidentGroup] == 0 && p.group[b.ResidentGroup] > 1
 }

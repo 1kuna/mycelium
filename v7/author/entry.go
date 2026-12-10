@@ -263,7 +263,10 @@ func Batch(path string) (contract.Submission, error) {
 	}
 	s.AuthoringOrigin = "job_spec"
 	out := contract.Submission{Spec: s.contract(), LocalInputs: s.Inputs}
-	return out, nil
+	if s.Pipeline != nil {
+		out.Spec.Pipeline, err = s.Pipeline.lower(path)
+	}
+	return out, err
 }
 
 // Command lowers `myce run -- CMD`: a CPU command unless gpu names an

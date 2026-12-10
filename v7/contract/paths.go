@@ -130,3 +130,8 @@ func PortableCheckpoint(generation int64, files FileManifest) bool {
 	_, ok := files[CheckpointGenerationDir+strconv.FormatInt(generation, 10)+"/"+CheckpointPortableFile]
 	return ok && len(files) == 1
 }
+
+const (
+	RoutePipelinePull     = "POST /api/workers/pipeline/pull"
+	RoutePipelineDeletion = "POST /api/workers/pipeline/deletion"
+)

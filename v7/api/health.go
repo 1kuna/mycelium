@@ -49,7 +49,7 @@ func (m *machineCapacity) miss(cause, job string) {
 }
 
 func healthOf(v contract.View) contract.HealthReport {
-	out := contract.HealthReport{From: v.At.Add(-contract.CapacityWindow), Now: v.At, Machines: []contract.MachineHealth{}}
+	out := contract.HealthReport{Pipelines: pipelineStatus(v), From: v.At.Add(-contract.CapacityWindow), Now: v.At, Machines: []contract.MachineHealth{}}
 	machines := map[string]*machineCapacity{}
 	machine := func(id string) *machineCapacity {
 		if m := machines[id]; m != nil {

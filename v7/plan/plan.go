@@ -16,10 +16,6 @@ import (
 	"mycelium/v7/contract"
 )
 
-// firstSave is a saving job's stop grace before its first measured save
-// (spec §2.5).
-const firstSave = 15 * time.Minute
-
 type planner struct{}
 
 // New returns the planner.
@@ -48,6 +44,7 @@ type pass struct {
 	group         map[string]int // fan-out parent -> live pieces, plus this pass's starts
 	out           contract.Plan
 	capacityIndex map[capacityKey]int
+	alternates    map[string]*contract.RunningAttempt
 }
 
 type job struct {
@@ -75,7 +72,7 @@ func newPass(s *contract.Snapshot) *pass {
 		case jv.State.Terminal():
 		case jv.Running != nil:
 			p.running[jv.Project]++
-			if jv.Group != "" {
+			if jv.Group != "" && (jv.ResidentGroup == "" || !jv.Running.Stopping) {
 				p.group[jv.Group]++
 			}
 		case jv.State == contract.StateQueued:
@@ -143,11 +140,16 @@ func (p *pass) settle() {
 			p.out.Reasons[jv.ID] = contract.Reason{Code: contract.ReasonPaused, Owner: contract.OwnerYou,
 				Clears: "you resume it", Next: "myce resume " + jv.ID}
 		case jv.State == contract.StateStopping && jv.Running != nil:
-			from := jv.Running.StopAt
+			ra := jv.Running
+			allowance := p.allowance(ra.Machine)
+			from := ra.StopAt
 			if from.IsZero() {
 				from = p.now
 			}
-			by := from.Add(p.grace(&jv, jv.Running.Machine) + p.allowance(jv.Running.Machine))
+			by := from.Add(p.grace(&jv, ra.Machine) + allowance)
+			if ra.Resident {
+				by = later(ra.StopBy, p.now).Add(allowance)
+			}
 			p.out.Reasons[jv.ID] = p.reason(contract.ReasonReleasing, jv.Running.Machine, &by, "")
 		case jv.State == contract.StateQueued && jv.Running != nil:
 			by := p.now.Add(p.allowance(jv.Running.Machine))
@@ -157,7 +159,7 @@ func (p *pass) settle() {
 }
 
 // grace is the stop grace of a job's attempt: its measured save time plus
-// one check-in allowance, firstSave before its first measured save, and
+// one check-in allowance, the first-save window before its first measured save, and
 // nothing for work that can't save.
 func (p *pass) grace(jv *contract.JobView, machine string) time.Duration {
 	if !jv.Resumable {
@@ -166,7 +168,7 @@ func (p *pass) grace(jv *contract.JobView, machine string) time.Duration {
 	if save := p.saveTime(jv, machine); save != contract.Unknown {
 		return save + p.allowance(machine)
 	}
-	return firstSave
+	return contract.FirstSaveWindow
 }
 
 // allowance is a machine's measured check-in allowance: the bound on a wait

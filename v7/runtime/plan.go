@@ -19,6 +19,7 @@ import (
 // plan is everything the supervisor and launcher need, written to the
 // attempt root before the supervisor starts. Adopt reads it back.
 type plan struct {
+	Resident    bool                 `json:"resident,omitempty"`
 	Ref         contract.AttemptRef  `json:"ref"`
 	Dirs        contract.AttemptDirs `json:"dirs"`
 	Members     []member             `json:"members"` // sidecars in start order, then main (last)
@@ -171,7 +172,7 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 		return out
 	}
 
-	p := &plan{Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit, Cores: s.Cores, Background: s.Background, Exe: exe}
+	p := &plan{Resident: s.Resident, Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit, Cores: s.Cores, Background: s.Background, Exe: exe}
 	for _, sc := range s.Sidecars {
 		env := clone(base)
 		for k, v := range sc.Env {

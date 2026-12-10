@@ -10,9 +10,6 @@ import (
 	"mycelium/v7/store"
 )
 
-// firstSaveGrace bounds a saving job's stop before its first measured save.
-const firstSaveGrace = 15 * time.Minute
-
 // Cancel cancels a job by ID or unique prefix. It is idempotent.
 func (q *Queue) Cancel(ctx context.Context, id string) (contract.Cancellation, error) {
 	q.mu.Lock()
@@ -241,13 +238,13 @@ func (q *Queue) resume(w *txn, j *store.Job) {
 // grace is a stop's bound: the measured save time plus one control window,
 // or 15 minutes before the first measured save.
 func (q *Queue) grace(j *store.Job, machine string) time.Duration {
-	if !j.Spec.Resumable {
+	if !j.Spec.Resumable && !isReplica(j) {
 		return q.window(machine)
 	}
 	if c := j.Checkpoint; c != nil && c.SaveSeconds > 0 {
 		return time.Duration(c.SaveSeconds*float64(time.Second)) + q.window(machine)
 	}
-	return firstSaveGrace
+	return contract.FirstSaveWindow
 }
 
 // Leave stops new work on a machine at once and moves its running work.
@@ -300,14 +297,14 @@ func (q *Queue) leave(w *txn, machine string, now bool) bool {
 	w.machine(machine).Leaving = true
 	waiting := false
 	for id, a := range q.attempts {
-		if a.Machine != machine || !a.Executable() || a.Stop != nil {
+		if a.Resident != nil || a.Machine != machine || !a.Executable() || a.Stop != nil {
 			continue
 		}
 		j := q.jobs[a.Ref.Job]
 		if j == nil {
 			continue
 		}
-		if !j.Spec.Resumable && !now {
+		if !j.Spec.Resumable && !isReplica(j) && !now {
 			waiting = true
 			continue
 		}
@@ -319,7 +316,7 @@ func (q *Queue) leave(w *txn, machine string, now bool) bool {
 // stop commits a move-path stop for one attempt.
 func (q *Queue) stop(w *txn, a *store.Attempt, cause contract.StopCause) {
 	j := w.job(a.Ref.Job)
-	a.Stop = &store.StopOrder{Cause: cause, Save: j.Spec.Resumable, Grace: q.grace(j, a.Machine), At: w.now}
+	q.orderStop(a, store.StopOrder{Cause: cause, Save: j.Spec.Resumable || isReplica(j), Grace: q.grace(j, a.Machine), At: w.now})
 	if a.Unsent {
 		q.releaseAttempt(w, a, nil)
 		return
@@ -328,6 +325,34 @@ func (q *Queue) stop(w *txn, a *store.Attempt, cause contract.StopCause) {
 		j.State = contract.StateStopping
 		w.note(j.ID, "stop: "+string(cause))
 	}
+}
+
+func (q *Queue) orderStop(a *store.Attempt, order store.StopOrder) {
+	if q.isResident(a) {
+		at, by := q.residentStopWindow(a)
+		switch {
+		case order.Cause == contract.StopCancel && a.Stop != nil:
+			// Keep the issued stop's timing and requester when cancelling.
+			cancel := *a.Stop
+			cancel.Cause = contract.StopCancel
+			cancel.At, cancel.By = at, by
+			order = cancel
+		case !by.IsZero():
+			if !at.IsZero() {
+				order.At = at
+			}
+			order.By = by
+		default:
+			order.By = order.At.Add(max(order.Grace, q.window(a.Machine)))
+		}
+	} else if order.OverdueYield {
+		order.By = order.At.Add(max(order.Grace, q.window(a.Machine)))
+	} else if a.Stop != nil && a.Stop.OverdueYield {
+		// Preserve the waiter's prediction even when an ordinary stop is
+		// replaced. The ordinary directive still uses its own timing.
+		order.For, order.By, order.OverdueYield = a.Stop.For, a.Stop.By, true
+	}
+	a.Stop = &order
 }
 
 // SetHostOff turns a machine or one device off or on for maintenance. With
@@ -365,7 +390,7 @@ func (q *Queue) SetHostOff(ctx context.Context, r contract.HostOff) (contract.Ho
 			return nil
 		}
 		for id, a := range q.attempts {
-			if a.Machine == r.Machine && a.EndedAt == nil && a.Stop == nil && (r.Device == "" || containsString(a.Devices, r.Device)) {
+			if a.Resident == nil && a.Machine == r.Machine && a.EndedAt == nil && a.Stop == nil && (r.Device == "" || containsString(a.Devices, r.Device)) {
 				q.stop(w, w.attempt(id), contract.StopOff)
 			}
 		}

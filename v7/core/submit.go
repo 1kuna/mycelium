@@ -44,6 +44,9 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 	if submitted.SubmissionKey != "" && !keyPattern.MatchString(submitted.SubmissionKey) {
 		keyErr = &contract.APIError{Status: 400, Code: contract.CodeSubmissionInvalid, Message: "submission key must be 1-128 characters from A-Z, a-z, 0-9, dot, underscore, colon or hyphen"}
 	}
+	if submitted.Pipeline != nil {
+		return q.submitPipeline(ctx, submitted, r.NotifyTarget, contract.ValidationErrors(foldErr, keyErr))
+	}
 	fp := store.Fingerprint(submitted)
 	q.mu.Lock()
 	if keyErr == nil && foldErr == nil {
@@ -408,7 +411,7 @@ func (q *Queue) ready(w *txn, j *store.Job) {
 // markReady starts a production job's start window: paused and `after:`
 // waits never count against it.
 func (q *Queue) markReady(w *txn, j *store.Job) {
-	if j.Spec.Class != "production" || j.StartBy != nil {
+	if isTask(j) || isReplica(j) || j.Spec.Class != "production" || j.StartBy != nil {
 		return
 	}
 	if j.Spec.StartBy != nil {
@@ -426,6 +429,9 @@ func (q *Queue) markReady(w *txn, j *store.Job) {
 // window is suspended while the plan waits for capacity or the worker is
 // actively preparing the shared GPU environment before the grant.
 func startBy(j *store.Job, now time.Time) *time.Time {
+	if isReplica(j) {
+		return nil
+	}
 	if j.StartBy == nil || j.StartWait == nil {
 		return j.StartBy
 	}
@@ -467,6 +473,13 @@ func pieceFiles(files contract.FileManifest, key string) contract.FileManifest {
 // held, verified and indexed alike.
 func stored(s contract.Spec) contract.FileManifest {
 	out := contract.FileManifest{}
+	if s.Pipeline != nil {
+		for _, stage := range s.Pipeline.Stages {
+			for name, ref := range stored(stage.Job) {
+				out["stages/"+stage.Name+"/"+name] = ref
+			}
+		}
+	}
 	for name, ref := range s.Files {
 		out[name] = ref
 	}

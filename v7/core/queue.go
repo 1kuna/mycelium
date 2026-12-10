@@ -96,16 +96,17 @@ type Queue struct {
 
 // machine is one machine's durable record plus its live, volatile state.
 type machine struct {
-	rec         store.Machine
-	sample      contract.Sample
-	lastSeen    time.Time // zero: not heard from since the queue opened
-	period      time.Duration
-	gaps        []time.Duration
-	ready       []string
-	cached      []string
-	workerStops map[contract.AttemptRef]bool
-	reported    int // attempts listed by the last check-in
-	lost        bool
+	pipelineProtocol int
+	rec              store.Machine
+	sample           contract.Sample
+	lastSeen         time.Time // zero: not heard from since the queue opened
+	period           time.Duration
+	gaps             []time.Duration
+	ready            []string
+	cached           []string
+	workerStops      map[contract.AttemptRef]bool
+	reported         int // attempts listed by the last check-in
+	lost             bool
 
 	prewarm            bool
 	publicEnvironments bool
@@ -315,8 +316,8 @@ func (q *Queue) load() error {
 		if _, err := tx.Get(store.Settings, contract.SettingRelease, &q.fleet); err != nil {
 			return err
 		}
-		for id, j := range q.jobs {
-			q.compile(id, j.Spec)
+		for _, j := range q.jobs {
+			q.compile(j)
 		}
 		return nil
 	})
@@ -325,7 +326,11 @@ func (q *Queue) load() error {
 // compile runs the variant compiler for job id. A spec it refuses after
 // submission (an extension since removed, an imported job missing what v7
 // needs) has no variants. The next tick settles the queued job as failed.
-func (q *Queue) compile(id string, s contract.Spec) {
+func (q *Queue) compile(j *store.Job) {
+	if isTask(j) || j.Spec.Pipeline != nil {
+		return
+	}
+	id, s := j.ID, j.Spec
 	v, err := q.cfg.Variants(s, q.extensionFor(s))
 	q.variants[id] = v
 	delete(q.specRefusals, id)
@@ -549,7 +554,7 @@ func (w *txn) commit() error {
 			delete(q.specRefusals, id)
 		} else {
 			if _, ok := q.variants[id]; !ok || w.before[id] == "" {
-				q.compile(id, j.Spec)
+				q.compile(j)
 			}
 			q.jobs[id] = j
 		}

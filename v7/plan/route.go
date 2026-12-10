@@ -100,7 +100,7 @@ func wallLimit(j *contract.JobView, e contract.Estimate) time.Duration {
 	}
 	save := e.SaveTime
 	if save <= 0 {
-		save = firstSave
+		save = contract.FirstSaveWindow
 	}
 	if j.WallTime > math.MaxInt64-save {
 		return math.MaxInt64
@@ -156,6 +156,10 @@ func (r *route) sizeHost() {
 func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate) *route {
 	r := &route{j: j, m: m, vi: vi, v: v, est: e}
 	if r.ruled = ruleOut(j.v, v, m); r.ruled != "" {
+		return r
+	}
+	if j.v.Pipeline != "" && m.v.PipelineProtocol != contract.PipelineProtocol {
+		r.ruled = "worker has not advertised pipeline protocol 1"
 		return r
 	}
 	r.sizeHost()

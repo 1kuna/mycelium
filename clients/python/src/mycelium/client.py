@@ -257,6 +257,14 @@ def _normalize(spec: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(result.get("environment"), str):
         result["environment"] = {"name": result["environment"]}
     _lower_pin(result)
+    pipeline = result.get("pipeline")
+    if isinstance(pipeline, dict):
+        for stage in pipeline.get("stages", []):
+            job = _normalize(stage["job"])
+            stage_needs = job.get("needs", {})
+            if isinstance(stage_needs.get("platform"), str):
+                stage_needs["platform"] = {"required": [stage_needs["platform"]]}
+            stage["job"] = job
     return result
 
 

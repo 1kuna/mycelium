@@ -27,6 +27,7 @@ type record struct {
 	Dirs        contract.AttemptDirs      `json:"dirs"`
 	Granted     time.Time                 `json:"granted"`
 	Custody     *contract.Custody         `json:"custody,omitempty"` // set once the command started
+	Stop        *stopReq                  `json:"stop,omitempty"`    // classified before signalling the tree
 	StartedAt   time.Time                 `json:"started_at,omitempty"`
 	Setup       time.Duration             `json:"setup"`
 	Staging     time.Duration             `json:"staging"`
@@ -208,8 +209,8 @@ func readRecords(stateRoot string) ([]record, error) {
 // holds every job process until its custody is written): it was granted,
 // staging or preparing its environment when the last process ended, so it
 // launches again from the start under the same attempt and is reported with
-// previous_session like an adopted one (#2932). Nothing here kills a tree:
-// one Adopt refuses is one this worker does not own. Records keep the
+// previous_session like an adopted one (#2932). Only adopted trees can
+// resume a recorded stop. Records keep the
 // session the queue holds them under until a check-in rebinds them, so a
 // second restart before that still names it.
 func (w *worker) recover(ctx context.Context) error {
@@ -323,6 +324,9 @@ func (w *worker) recover(ctx context.Context) error {
 			}
 			if rec.Launch.WallTime > 0 {
 				a.wall = w.clock.After(rec.Launch.WallTime - w.clock.Now().Sub(rec.StartedAt))
+			}
+			if rec.Launch.Pipeline != nil && rec.Stop != nil {
+				w.resumeStopLocked(a, *rec.Stop)
 			}
 		}
 		// The record on disk already names this attempt; rewriting it only

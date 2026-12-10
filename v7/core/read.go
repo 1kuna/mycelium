@@ -253,7 +253,11 @@ func (q *Queue) project(j *store.Job) contract.Job {
 	if cur != nil {
 		current(&out, j.Checkpoint, cur)
 		if out.Reason == "" && j.State == contract.StateRunning && len(cur.Devices) > 0 {
-			out.Reason = q.gpuPlacement(cur)
+			if cur.Resident != nil {
+				out.Reason = "task leased to resident worker"
+			} else {
+				out.Reason = q.gpuPlacement(cur)
+			}
 		}
 		if cur.App != nil && j.State != contract.StateQueued {
 			out.ApplicationProgress = applicationProgress(cur, q.clock.Now())
@@ -371,6 +375,9 @@ func current(out *contract.Job, ck *store.Checkpoint, cur *store.Attempt) {
 	out.Machine, out.Session, out.AllocatedDevices = cur.Machine, cur.Session, cur.Devices
 	out.AssignedAt, out.StartedAt = tptr(cur.GrantedAt), cur.StartedAt
 	out.ReleaseConfirmed = !cur.Live()
+	out.Resident, out.WorkerBuild, out.Backend = cur.Resident, cur.WorkerBuild, cur.Target.Platform
+	out.ModelReadyAt = cur.ModelReadyAt
+	out.PipelineTiming = cur.PipelineTiming
 	if cur.Machine != "" { // a grant; an imported row records only kept files
 		whole := cur.Whole
 		out.DeviceExclusive = &whole
@@ -393,7 +400,7 @@ func (q *Queue) gpuPlacement(a *store.Attempt) string {
 	id := a.Devices[0]
 	if !a.Whole {
 		for _, other := range q.attempts {
-			if other != a && other.Live() && other.Machine == a.Machine && slices.Contains(other.Devices, id) {
+			if other != a && other.Resident == nil && other.Live() && other.Machine == a.Machine && slices.Contains(other.Devices, id) {
 				return "one shared " + platform + " card"
 			}
 		}
@@ -406,6 +413,14 @@ func (q *Queue) gpuPlacement(a *store.Attempt) string {
 
 // reason is a non-terminal job's one reason: core's own, else the plan's.
 func (q *Queue) reason(j *store.Job) *contract.Reason {
+	if j.State == contract.StateQueued && (isTask(j) || isReplica(j)) && q.plan.Reasons[j.ID].Code == "" {
+		code, detail, next := contract.ReasonWaitingForRoom, "waiting for a resident worker", "Mycelium places a resident worker or an existing worker takes the task"
+		if isTask(j) && !taskReady(j) {
+			code, detail, next = contract.ReasonUpstream, "waiting on upstream task", "the upstream task publishes its accepted output"
+		}
+		by := q.clock.Now().Add(idlePeriod)
+		return &contract.Reason{Code: code, Owner: contract.OwnerMycelium, By: &by, Detail: detail, Clears: next, Next: next}
+	}
 	if j.State == contract.StateRunning || j.State == contract.StateStopping {
 		return nil
 	}
@@ -448,8 +463,12 @@ func (q *Queue) View(ctx context.Context) (contract.View, error) {
 	}
 	running := map[string][]contract.RunningAttempt{}
 	for _, a := range q.attempts {
+		if a.Resident != nil {
+			continue
+		}
 		ra := contract.RunningAttempt{Ref: a.Ref, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected,
 			StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Stopping: q.stopping(a), Resumable: a.Resumable, LastSave: a.LastSave, Class: a.Class}
+		q.placeStop(a, &ra)
 		if a.StartedAt != nil {
 			ra.StartedAt = *a.StartedAt
 		}
@@ -481,6 +500,7 @@ func (q *Queue) View(ctx context.Context) (contract.View, error) {
 // reads its completion target, batch parent and pieces from the retained view.
 func (q *Queue) record(j *store.Job) contract.Job {
 	out := contract.Job{
+		PipelineMember: j.PipelineMember, PipelineTasks: j.PipelineTasks,
 		ID: j.ID, State: j.State, Spec: j.Spec, Revision: j.Revision, DiagnosticCode: j.Diagnostic,
 		Queued: j.Queued, WaitingSince: j.WaitingSince, Front: j.Front,
 		Attempt: j.Attempt, Starts: j.Starts, Losses: j.Losses, InfrastructureRetries: j.InfraRetries, PreemptionCount: j.Preemptions,

@@ -40,16 +40,17 @@ type Publisher interface {
 }
 
 type Config struct {
-	Node     contract.NodeConfig
-	API      contract.WorkerAPI
-	Runner   contract.Runner
-	Prober   contract.Prober
-	Envs     contract.Environments
-	Stager   contract.Stager
-	Transfer contract.Transfer
-	Sweeper  contract.Sweeper
-	DiskTrim <-chan os.Signal                                              // local operator request to reclaim all idle cache
-	Collect  func(dir string, outputs map[string]string) ([]string, error) // the output names, read with confine
+	Node        contract.NodeConfig
+	API         contract.WorkerAPI
+	Runner      contract.Runner
+	Prober      contract.Prober
+	Envs        contract.Environments
+	Stager      contract.Stager
+	Transfer    contract.Transfer
+	Sweeper     contract.Sweeper
+	DiskTrim    <-chan os.Signal // local operator request to reclaim all idle cache
+	CollectTask func(root *os.Root, dir string, outputs map[string]string) ([]string, error)
+	Collect     func(dir string, outputs map[string]string) ([]string, error) // the output names, read with confine
 	// Publish makes the checkpoint publisher for attempt ref's folder dir,
 	// publishing to API as this machine and session.
 	Publish func(ref contract.AttemptRef, dir, session string) Publisher
@@ -728,6 +729,7 @@ func (w *worker) checkin() contract.Checkin {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	c := contract.Checkin{
+		PipelineProtocol:   contract.PipelineProtocol,
 		Machine:            w.cfg.Node.Host,
 		Session:            w.session,
 		PreviousSession:    w.prevSession,
@@ -879,11 +881,11 @@ func (w *worker) apply(reply contract.CheckinReply) {
 			}
 		case contract.ActStop:
 			if a != nil {
-				w.haltLocked(a, stopReq{cause: d.Cause, save: d.Save, grace: d.Grace})
+				w.haltLocked(a, stopReq{Cause: d.Cause, Save: d.Save, Grace: d.Grace})
 			}
 		case contract.ActKill:
 			if a != nil {
-				w.haltLocked(a, stopReq{cause: d.Cause, kill: true})
+				w.haltLocked(a, stopReq{Cause: d.Cause, Kill: true})
 			}
 		case contract.ActRelease:
 			if a != nil {
@@ -951,6 +953,10 @@ func (w *worker) sleep(ctx context.Context) {
 	defer w.mu.Unlock()
 	w.asleep = true // the queue moved this machine's work; it sleeps now
 	for _, a := range w.attempts {
+		if a.launch.Pipeline != nil {
+			w.haltLocked(a, stopReq{Cause: contract.StopOwner})
+			continue
+		}
 		w.abandonLocked(a, false)
 	}
 }

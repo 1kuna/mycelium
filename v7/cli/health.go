@@ -68,6 +68,9 @@ func addLocalProcesses(report *contract.HealthReport, config, queue string) {
 
 func printHealth(out io.Writer, report contract.HealthReport) error {
 	var text strings.Builder
+	if err := printPipelines(&text, report.Pipelines); err != nil {
+		return err
+	}
 	fmt.Fprintf(&text, "Capacity evidence for the last %.0f h. Eligible jobs are counted individually and may share the same capacity.\n",
 		report.Now.Sub(report.From).Hours())
 	if w := report.Webhooks; w != nil {
@@ -114,4 +117,14 @@ func plural(n int, noun string) string {
 		return noun
 	}
 	return noun + "s"
+}
+
+func printPipelines(out io.Writer, stages []contract.PipelineStageStatus) error {
+	for _, s := range stages {
+		if _, err := fmt.Fprintf(out, "Pipeline %s / %s  %d ready, %d blocked, %d active, %d accepted, %d failed  |  %d workers, %d starting, %d draining  |  %.0f tasks/min\n",
+			s.Pipeline, s.Stage, s.Ready, s.Blocked, s.Active, s.Accepted, s.Failed, s.Workers, s.Starting, s.Draining, s.PerMinute); err != nil {
+			return err
+		}
+	}
+	return nil
 }

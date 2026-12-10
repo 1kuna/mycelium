@@ -147,9 +147,18 @@ func platformKey(w contract.WorkKey, variant, layout string) string {
 func family(variant, layout string) string { return variant + "/" + layout }
 
 func (e *estimator) fold(o *contract.Observation, seen map[string]bool) {
-	if o.Outcome != contract.OutcomeAccepted && o.Outcome != contract.OutcomeJobFault && o.Outcome != contract.OutcomeHostFault {
-		return // planned and cancelled ends teach nothing
+	switch o.Outcome {
+	case contract.OutcomeAccepted, contract.OutcomeJobFault, contract.OutcomeHostFault:
+		e.foldRoute(o)
+	default:
+		if !o.MemoryFault {
+			return
+		}
 	}
+	e.foldMemory(o, seen)
+}
+
+func (e *estimator) foldRoute(o *contract.Observation) {
 	layout := o.Platform.MemoryLayout
 	exact, plat := e.route(machineKey(o.Work, o.Variant, o.Machine)), e.route(platformKey(o.Work, o.Variant, layout))
 	accepted := o.Outcome == contract.OutcomeAccepted
@@ -190,10 +199,14 @@ func (e *estimator) fold(o *contract.Observation, seen map[string]bool) {
 		e.staged[o.Work] = st
 	}
 	st.add(float64(o.StagedBytes))
+}
+
+func (e *estimator) foldMemory(o *contract.Observation, seen map[string]bool) {
 	if o.MemoryWork == "" {
 		return // the execution recipe was not recorded and cannot be recovered
 	}
-	fam := family(o.Variant, layout)
+	fam := family(o.Variant, o.Platform.MemoryLayout)
+	accepted := o.Outcome == contract.OutcomeAccepted
 	for pool, pk := range o.Peaks {
 		k := string(o.MemoryWork) + "\x00" + fam + "\x00" + pool
 		w := e.windows[k]
@@ -219,7 +232,7 @@ func (e *estimator) fold(o *contract.Observation, seen map[string]bool) {
 				seen[fk] = true
 				e.firsts[fam+"\x00"+pool] = append(e.firsts[fam+"\x00"+pool], pk.Bytes)
 			}
-		case !accepted && (pk.Killed || o.Outcome == contract.OutcomeJobFault && pk.OverE):
+		case !accepted && (pk.Killed || (o.Outcome == contract.OutcomeJobFault || o.MemoryFault) && pk.OverE):
 			w.from = max(pk.Bytes, pk.Expected)
 			if pk.Expected == 0 { // historical observations did not carry the grant
 				w.from = max(w.from, w.current())
