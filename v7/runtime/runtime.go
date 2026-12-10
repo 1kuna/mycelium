@@ -54,15 +54,19 @@ type Config struct {
 	PublicImages string
 	// EnvironmentCache is the worker-managed cache protected by Darwin ACLs.
 	EnvironmentCache string
+	// EnvironmentEntryParents contain the published environment trees. The
+	// cache grants reads on each entry independently of a job launch.
+	EnvironmentEntryParents []string
 }
 
 // Runner is the platform runner. It implements contract.Runner.
 type Runner struct {
-	cfg   Config
-	exe   string
-	once  sync.Once
-	host  host
-	setup error
+	cfg      Config
+	exe      string
+	once     sync.Once
+	host     host
+	setup    error
+	cacheACL sync.Mutex // one Darwin cache ACL writer at a time
 }
 
 // New returns the runner. Host setup (cgroup delegation, sandbox detection)

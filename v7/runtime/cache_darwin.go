@@ -15,24 +15,26 @@ const (
 	darwinCacheRead     = "group:" + darwinJobGroup + " allow read,execute,readattr,readextattr,readsecurity,file_inherit,directory_inherit"
 )
 
-// MigrateEnvironmentCache runs under exclusive worker custody, before launches,
-// builders and sweeping start. An installed group is enough to prepare the
-// cache while the operator is still installing the verified job helper.
+// MigrateEnvironmentCache runs after worker recovery so it cannot block
+// custody rebind. Until a complete pass, launches still use Seatbelt.
+// Provisioning the group lets migration run before the helper is installed.
 func (r *Runner) MigrateEnvironmentCache(ctx context.Context, published func() ([]string, error)) error {
 	if !r.cfg.Installed || r.cfg.EnvironmentCache == "" {
 		return nil
 	}
-	if _, err := user.LookupGroup(darwinJobGroup); err != nil {
-		if !darwinPlainJobs() {
-			return nil // Seatbelt workers do not need the job-group ACL
-		}
-		return err
-	}
+	r.cacheACL.Lock()
+	defer r.cacheACL.Unlock()
 	root := canonical(r.cfg.EnvironmentCache)
 	stamp := filepath.Join(root, darwinCacheACLStamp)
 	if _, err := os.Stat(stamp); err == nil {
 		return nil
 	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if _, err := user.LookupGroup(darwinJobGroup); err != nil {
+		if !darwinPlainJobs() {
+			return nil // Seatbelt workers do not need the job-group ACL
+		}
 		return err
 	}
 	python := filepath.Join(root, "python")
@@ -50,8 +52,14 @@ func (r *Runner) MigrateEnvironmentCache(ctx context.Context, published func() (
 	}
 	for _, dir := range append(dirs, python) {
 		if err := r.grantEnvironmentReads(ctx, dir); err != nil {
+			if _, statErr := os.Lstat(dir); errors.Is(statErr, os.ErrNotExist) {
+				continue // an evicted entry no longer needs an ACL
+			}
 			return err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return writeFileAtomic(stamp, nil)
 }
@@ -63,9 +71,12 @@ func (r *Runner) ProtectEnvironment(ctx context.Context, dir string) error {
 	if !r.cfg.Installed || r.cfg.EnvironmentCache == "" {
 		return nil
 	}
-	if _, err := os.Stat(filepath.Join(r.cfg.EnvironmentCache, darwinCacheACLStamp)); errors.Is(err, os.ErrNotExist) {
-		return nil // migration has not enabled job UIDs for this cache
-	} else if err != nil {
+	r.cacheACL.Lock()
+	defer r.cacheACL.Unlock()
+	if _, err := user.LookupGroup(darwinJobGroup); err != nil {
+		if !darwinPlainJobs() {
+			return nil
+		}
 		return err
 	}
 	if err := darwinChmodACLContext(ctx, dir, true, "+a", darwinCacheDeny); err != nil {
@@ -75,7 +86,7 @@ func (r *Runner) ProtectEnvironment(ctx context.Context, dir string) error {
 }
 
 func (r *Runner) grantEnvironmentReads(ctx context.Context, dir string) error {
-	for _, path := range r.cfg.Credentials {
+	for _, path := range canonicalAll(r.cfg.Credentials) {
 		if darwinContains(dir, path) || darwinContains(path, dir) {
 			return errors.New("macOS environment cache overlaps protected worker storage")
 		}

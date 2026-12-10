@@ -432,18 +432,6 @@ func (c *Cache) RecoverBuilds(ctx context.Context) error {
 	if c.public == nil {
 		return nil
 	}
-	if err := c.recoverPublicBuilds(ctx); err != nil {
-		return err
-	}
-	if protection, ok := c.run.(interface {
-		MigrateEnvironmentCache(context.Context, func() ([]string, error)) error
-	}); ok {
-		return protection.MigrateEnvironmentCache(ctx, c.publishedEnvironments)
-	}
-	return nil
-}
-
-func (c *Cache) recoverPublicBuilds(ctx context.Context) error {
 	root := filepath.Join(c.public.root, publicBuilds)
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, fs.ErrNotExist) {

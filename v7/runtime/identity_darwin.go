@@ -266,7 +266,7 @@ func darwinCheckJobGrants(p *plan, read []string) error {
 	return nil
 }
 
-func darwinPrepJobDirectories(p *plan, cacheRoot string) error {
+func (h darwinHost) prepJobDirectories(p *plan) error {
 	shared := "group:" + darwinJobGroup
 	read := " allow read,execute,readattr,readextattr,readsecurity"
 	paths := append(slices.Clone(p.Policy.InputPaths), canonical(p.Exe))
@@ -347,7 +347,7 @@ func darwinPrepJobDirectories(p *plan, cacheRoot string) error {
 		}
 	}
 	for _, path := range readPaths {
-		if cacheRoot != "" && within(cacheRoot, path) {
+		if h.publishedCacheRead(path) {
 			continue // the cache grants reads when it publishes the environment
 		}
 		principal := shared

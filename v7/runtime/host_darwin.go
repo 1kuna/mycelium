@@ -33,6 +33,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -51,15 +52,17 @@ func mountEnvironment([]string) error {
 // macOS has no kernel memory containment: the RAM pool is uncontained and
 // the opt-in cap is enforced from readings.
 type darwinHost struct {
-	installed bool
-	cacheRoot string
+	installed    bool
+	cacheRoot    string
+	entryParents []string
 }
 
 func newHost(cfg Config) (host, error) {
 	if _, err := os.Stat(sandboxExec); err != nil {
 		return nil, fmt.Errorf("runtime: Seatbelt unavailable: %w", err)
 	}
-	return darwinHost{installed: cfg.Installed, cacheRoot: canonical(cfg.EnvironmentCache)}, nil
+	return darwinHost{installed: cfg.Installed, cacheRoot: canonical(cfg.EnvironmentCache),
+		entryParents: canonicalAll(cfg.EnvironmentEntryParents)}, nil
 }
 
 // WorkerSlice: macOS has no cgroups.
@@ -73,12 +76,7 @@ func detectSandboxes() []string {
 }
 
 func (h darwinHost) admit(p *plan) error {
-	if h.installed && !p.Policy.Sandbox && p.Policy.PlainPayload && darwinPlainJobs() {
-		if h.cacheRoot != "" {
-			if _, err := os.Stat(filepath.Join(h.cacheRoot, darwinCacheACLStamp)); err != nil {
-				return fmt.Errorf("plain macOS job cache protection is not ready: %w", err)
-			}
-		}
+	if h.installed && !p.Policy.Sandbox && p.Policy.PlainPayload && darwinPlainJobs() && h.cacheProtected() {
 		for _, path := range p.Policy.ReadOnly {
 			if h.cacheRoot == "" || !within(h.cacheRoot, path) {
 				return errors.New("plain macOS job read-only root is outside the protected environment cache")
@@ -106,6 +104,24 @@ func (h darwinHost) admit(p *plan) error {
 	return nil
 }
 
+func (h darwinHost) cacheProtected() bool {
+	if h.cacheRoot == "" {
+		return true
+	}
+	_, err := os.Stat(filepath.Join(h.cacheRoot, darwinCacheACLStamp))
+	return err == nil
+}
+
+func (h darwinHost) publishedCacheRead(path string) bool {
+	if h.cacheRoot == "" {
+		return false
+	}
+	return within(filepath.Join(h.cacheRoot, "python"), path) ||
+		slices.ContainsFunc(h.entryParents, func(parent string) bool {
+			return path != parent && within(parent, path)
+		})
+}
+
 func (darwinHost) renumbers(bool) bool { return false }
 
 func (darwinHost) protectsPublicImages() bool { return true }
@@ -122,7 +138,7 @@ func (darwinHost) devices(*plan, []int, computeMemory) (map[string]uint64, error
 
 func (h darwinHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
 	if p.Policy.Enforcer == "darwin-uid" {
-		err := darwinPrepJobDirectories(p, h.cacheRoot)
+		err := h.prepJobDirectories(p)
 		g := newDarwinUIDGroup(0, p)
 		if err != nil {
 			if p.Policy.JobUID != 0 {
