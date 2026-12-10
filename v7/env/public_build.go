@@ -26,7 +26,8 @@ type wheelPlan struct {
 }
 
 func readWheelPlan(data []byte) (wheelPlan, error) {
-	badPlan := fmt.Errorf("%w: uv did not resolve a public wheel for every distribution", contract.ErrPublicEnvironment)
+	noWheel := fmt.Errorf("%w: uv did not resolve a public wheel for every distribution", contract.ErrPublicEnvironment)
+	badPlan := fmt.Errorf("%w: uv did not produce a valid wheel plan", contract.ErrPublicEnvironmentBuild)
 	var raw struct {
 		Version  string           `toml:"lock-version"`
 		Creator  string           `toml:"created-by"`
@@ -38,18 +39,24 @@ func readWheelPlan(data []byte) (wheelPlan, error) {
 		return wheelPlan{}, badPlan
 	}
 	for _, pkg := range raw.Packages {
-		if pkg["name"] == nil || pkg["version"] == nil || pkg["directory"] != nil || pkg["vcs"] != nil {
+		if pkg["name"] == nil || pkg["version"] == nil {
 			return wheelPlan{}, badPlan
+		}
+		if pkg["directory"] != nil || pkg["vcs"] != nil {
+			return wheelPlan{}, noWheel
 		}
 		if index := pkg["index"]; index != nil {
 			if source, ok := index.(string); !ok || publicPythonURL(source) == nil {
-				return wheelPlan{}, badPlan
+				return wheelPlan{}, noWheel
 			}
 			delete(pkg, "index")
 		}
 		wheels, _ := pkg["wheels"].([]any)
 		archive := pkg["archive"]
-		if len(wheels) == 0 && archive == nil || len(wheels) != 0 && archive != nil {
+		if len(wheels) == 0 && archive == nil {
+			return wheelPlan{}, noWheel
+		}
+		if len(wheels) != 0 && archive != nil {
 			return wheelPlan{}, badPlan
 		}
 		// An export is portable and can include a source alternative for a
@@ -151,22 +158,19 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 		}
 	}
 
-	if req.ViewRoot == "" {
-		// A prewarm has no attempt to own a view. Never return the shared
-		// directory or its activation through this path.
-		c.mu.Lock()
-		c.inUse[key]++
-		c.mu.Unlock()
-		return contract.Activation{Key: key, Build: m.Build}, nil
+	// A prewarm has no attempt to own a view. Keep its activation path-free.
+	act := contract.Activation{Key: key, Build: m.Build}
+	if req.ViewRoot != "" {
+		act, err = c.privateView(ctx, dir, req, m)
+		if err != nil {
+			return contract.Activation{}, err
+		}
+		fmt.Fprintf(logs, "environment %s: private view prepared by %s in %s\n", short(key), act.View.Method, act.View.Duration.Round(time.Microsecond))
 	}
-	act, err := c.privateView(ctx, dir, req, m)
-	if err != nil {
-		return contract.Activation{}, err
-	}
+	c.touchMarker(dir)
 	c.mu.Lock()
 	c.inUse[key]++
 	c.mu.Unlock()
-	fmt.Fprintf(logs, "environment %s: private view prepared by %s in %s\n", short(key), act.View.Method, act.View.Duration.Round(time.Microsecond))
 	return act, nil
 }
 
@@ -326,7 +330,9 @@ func publicStep(message string, err error, ctx context.Context) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	return fmt.Errorf("%w: %s: %w", contract.ErrPublicEnvironment, message, err)
+	// A tool's failure to produce a verified image is inconclusive. Only
+	// a rejected recipe or artifact is sticky for background preparation.
+	return fmt.Errorf("%w: %s: %w", contract.ErrPublicEnvironmentBuild, message, err)
 }
 
 // uv compile reports the selected artifact but does not enforce the input's

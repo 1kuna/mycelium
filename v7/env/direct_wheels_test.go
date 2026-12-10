@@ -40,6 +40,8 @@ func TestDirectWheelCache(t *testing.T) {
 		{name: "host lookalike", next: "https://files.pythonhosted.org.invalid/" + filename, permanent: true},
 		{name: "private redirect", next: "http://127.0.0.1/" + filename, permanent: true},
 		{name: "rate limited", status: http.StatusTooManyRequests},
+		{name: "expired redirect signature", next: redirect, status: http.StatusForbidden},
+		{name: "registry unavailable", status: http.StatusServiceUnavailable},
 		{name: "not found", status: http.StatusNotFound, permanent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -51,9 +53,6 @@ func TestDirectWheelCache(t *testing.T) {
 					if tc.next != "" {
 						return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": {tc.next}}, Body: http.NoBody}, nil
 					}
-					if tc.status != 0 {
-						return &http.Response{StatusCode: tc.status, Body: http.NoBody}, nil
-					}
 				case redirect:
 					if r.Referer() != "" {
 						t.Error("redirect carried a referer")
@@ -61,6 +60,9 @@ func TestDirectWheelCache(t *testing.T) {
 				default:
 					t.Error("download left the allowlist")
 					return nil, errors.New("unexpected URL")
+				}
+				if tc.status != 0 {
+					return &http.Response{StatusCode: tc.status, Body: http.NoBody}, nil
 				}
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(payload))}, nil
 			})

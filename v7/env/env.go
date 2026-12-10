@@ -366,6 +366,11 @@ func (c *Cache) release(key string) {
 	}
 }
 
+func (c *Cache) touchMarker(dir string) {
+	now := c.clock.Now()
+	_ = os.Chtimes(filepath.Join(dir, markerFile), now, now) // LastUsed for the sweep
+}
+
 func activation(dir string, m marker) contract.Activation {
 	a := contract.Activation{Key: m.Key, Dir: dir, Env: map[string]string{}, Build: m.Build}
 	for k, v := range m.Activation {
@@ -386,8 +391,7 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		defer c.mu.Unlock()
 		if m, err := readMarker(dir); err == nil && m.Key == r.Key && !m.needsWheelCheck() {
 			c.inUse[r.Key]++
-			now := time.Now()
-			_ = os.Chtimes(filepath.Join(dir, markerFile), now, now)
+			c.touchMarker(dir)
 			return activation(dir, m), nil
 		}
 		return contract.Activation{}, environmentNotReady()
@@ -417,8 +421,7 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 	}()
 
 	if m, err := readMarker(dir); err == nil && m.Key == r.Key {
-		now := time.Now()
-		_ = os.Chtimes(filepath.Join(dir, markerFile), now, now) // LastUsed for the sweep
+		c.touchMarker(dir)
 		return activation(dir, m), nil
 	}
 	if req.CacheOnly {

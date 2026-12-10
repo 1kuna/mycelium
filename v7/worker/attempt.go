@@ -287,7 +287,8 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		}
 		began := w.clock.Now()
 		act, err = w.cfg.Envs.Prepare(a.launchCtx, req)
-		if errors.Is(err, contract.ErrPublicEnvironment) && a.rec.PrivateData && req.PrivateRoot == "" {
+		if a.rec.PrivateData && req.PrivateRoot == "" &&
+			(errors.Is(err, contract.ErrPublicEnvironment) || errors.Is(err, contract.ErrPublicEnvironmentBuild)) {
 			req.PrivateRoot, req.ViewRoot = privateEnvironmentRoot(a.dirs), ""
 			req.CacheOnly = false
 			fmt.Fprintln(a.spool, "wheel-only preparation failed; preparing inside the attempt")

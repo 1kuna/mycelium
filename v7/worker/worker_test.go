@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 	"mycelium/v7/files"
 	"mycelium/v7/plan"
 )
@@ -540,6 +541,50 @@ func TestRestartKeepsALaunchInEveryPhase(t *testing.T) {
 			if recs, err := readRecords(h.root); err != nil || len(recs) != 1 || recs[0].Custody == nil {
 				t.Fatalf("custody after the relaunch: %+v %v", recs, err)
 			}
+		})
+	}
+}
+
+func TestPrewarmRetriesToolFailuresAndRemembersIneligibility(t *testing.T) {
+	for _, tc := range []struct {
+		name, state string
+		err         error
+		retry       bool
+	}{
+		{"tool failure", contract.EnvironmentFailed, contract.ErrPublicEnvironmentBuild, true},
+		{"ineligible", contract.EnvironmentAttemptLocal, contract.ErrPublicEnvironment, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clock := contract.NewFakeClock(time.Unix(1_000_000, 0))
+				w := &worker{ctx: t.Context(), clock: clock, period: time.Second, wake: make(chan struct{}, 1),
+					cfg: Config{Envs: fakeEnvs{fail: tc.err}},
+					sample: contract.Sample{FreeCPUs: 1,
+						Pools: []contract.Pool{{Name: "ram", CapacityBytes: 1 << 30, FreeBytes: 1 << 30}}}}
+				recipe := contract.EnvironmentRecipe{Key: "recipe", PublicWheelViews: true}
+				reply := contract.CheckinReply{PrepareKey: recipe.Key, Recipe: &recipe, Needed: map[string]string{recipe.Key: "experiment"}}
+				apply := func() {
+					w.memoryAt = clock.Now()
+					w.applyPreparation(reply)
+					synctest.Wait()
+				}
+				apply()
+				first := w.prepFailures[recipe.Key]
+				if first.State != tc.state || (first.RetryAt != nil) != tc.retry {
+					t.Fatalf("preparation failure: %+v", first)
+				}
+				w.cfg.Envs = fakeEnvs{}
+				apply()
+				if got := w.prepFailures[recipe.Key]; got.State != tc.state {
+					t.Fatalf("preparation started again before a retry was due: %+v", got)
+				}
+				clock.Advance(preparationRetry)
+				apply()
+				_, stillFailed := w.prepFailures[recipe.Key]
+				if stillFailed == tc.retry {
+					t.Fatalf("preparation failure after retry delay: %+v", w.prepFailures[recipe.Key])
+				}
+			})
 		})
 	}
 }
@@ -1672,5 +1717,53 @@ func TestDeletionReceiptIncludesVerifiedWheelsAfterPublicFallback(t *testing.T) 
 		!slices.Equal(got.Retained, []string{contract.RetainedPublicDownloads}) ||
 		!slices.Equal(got.RetainedArtifacts, []string{"wheel:sha256:" + verified}) {
 		t.Fatalf("unexpected partial download receipt: %+v", got)
+	}
+}
+
+func TestRestartPreservesLegacyDeletionScopes(t *testing.T) {
+	h := newHarness(t)
+	cfg := h.config()
+	cfg.Node.CacheRoot = t.TempDir()
+	legacyWheel := filepath.Join(cfg.Node.CacheRoot, "environments", env.PublicCacheDir, "downloads", "public-uv", "legacy.whl")
+	if err := os.MkdirAll(filepath.Dir(legacyWheel), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyWheel, []byte("wheel"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dirs := attemptDirs(cfg.Node.StateRoot, "job-1-1")
+	if err := makeDirs(dirs); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{contract.RetainedPublicEnvironment, contract.RetainedPublicDownloads}
+	if err := writeRecord(cfg.Node.StateRoot, record{Ref: ref1, Session: h.w.session, Dirs: dirs, PrivateData: true,
+		Deletion: &contract.DeletionReceipt{Retained: want}}); err != nil {
+		t.Fatal(err)
+	}
+	h.stop()
+	h.w.wg.Wait()
+
+	restarted, err := newWorker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.ctx = t.Context()
+	if err := restarted.recover(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	restarted.wg.Wait()
+	recs, err := readRecords(cfg.Node.StateRoot)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("recovered custody: %+v, %v", recs, err)
+	}
+	got := recs[0].Deletion
+	if got == nil || !got.Verified || !slices.Equal(got.Retained, want) {
+		t.Fatalf("verified receipt omitted legacy exclusions: %+v", got)
+	}
+	if _, err := os.Stat(legacyWheel); err != nil {
+		t.Fatalf("legacy cache: %v", err)
+	}
+	if _, err := os.Stat(dirs.Root); !os.IsNotExist(err) {
+		t.Fatalf("attempt tree: %v", err)
 	}
 }

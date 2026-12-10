@@ -62,6 +62,9 @@ func TestPublicRequirementsDoNotContactPrivateIndex(t *testing.T) {
 }
 
 func TestPublicWheelPlanRefusesLocalAndSourceDistributions(t *testing.T) {
+	if _, err := readWheelPlan([]byte("incomplete output")); !errors.Is(err, contract.ErrPublicEnvironmentBuild) || errors.Is(err, contract.ErrPublicEnvironment) {
+		t.Fatalf("malformed tool output should allow retry: %v", err)
+	}
 	const header = "lock-version = '1.0'\ncreated-by = 'uv'\n[[packages]]\nname = 'fixture'\nversion = '1.0'\n"
 	digest := strings.Repeat("a", 64)
 	for _, tt := range []struct {
@@ -405,33 +408,120 @@ func TestPublicRequirementPinsUseUV(t *testing.T) {
 	}
 }
 
-func TestPublicBuildChecksRequirementsWithACleanInterpreter(t *testing.T) {
+func TestPublicCopyConsumesItsMeasuredBudget(t *testing.T) {
+	src := t.TempDir()
+	const block = 4096
+	payload := bytes.Repeat([]byte("x"), 64<<10+17)
+	mustWrite(t, filepath.Join(src, "nested", "payload"), payload, 0600)
+	mustWrite(t, filepath.Join(src, "empty"), nil, 0600)
+	budget, err := copyBudget(t.Context(), src, block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	charge := &copyCharge{}
+	dest := filepath.Join(t.TempDir(), "view")
+	if err := copyPublicTree(t.Context(), src, dest, block, charge); err != nil {
+		t.Fatal(err)
+	}
+	if want := uint64(21 * block); budget != want || charge.consumed != want {
+		t.Fatalf("reserved %d bytes, consumed %d, want %d", budget, charge.consumed, want)
+	}
+	got, err := os.ReadFile(filepath.Join(dest, "nested", "payload"))
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("copied payload: length %d, error %v", len(got), err)
+	}
+}
+
+func TestWarmPublicImageRefreshesLastUsed(t *testing.T) {
 	req := uvRecipe(t)
 	req.Recipe.PublicWheelViews = true
-	checkedPins := false
-	runner := &stepRunner{install: func(s contract.ProcessSpec) error {
-		switch {
-		case slices.Contains(s.Command, "venv"):
-			prefix := s.Command[len(s.Command)-1]
-			mustWrite(t, filepath.Join(prefix, "bin", "python"), nil, 0700)
-			mustWrite(t, filepath.Join(prefix, "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
-			return os.MkdirAll(filepath.Join(prefix, "lib", "python3.12", "site-packages"), 0700)
-		case slices.Contains(s.Command, "compile"):
-			return os.WriteFile(filepath.Join(s.Workdir, wheelPlanFile),
-				[]byte("lock-version = '1.0'\ncreated-by = 'uv'\npackages = []\n"), 0600)
-		case slices.Contains(s.Command, "pins.txt"):
-			checkedPins = true
-			i := slices.Index(s.Command, "--python")
-			if i < 0 || s.Command[i+1] != filepath.Join(s.Workdir, "pin-venv", "bin", "python") {
-				return errors.New("pin validation probed the built image")
-			}
-		}
-		return nil
-	}}
-	cache := New(t.TempDir(), nil, runner, contract.SystemClock{})
-	act, err := cache.Prepare(t.Context(), req)
-	if err != nil || !checkedPins {
-		t.Fatalf("requirements build: checked pins=%v, err=%v", checkedPins, err)
+	req.Recipe.Key = RecipeKey(req.Recipe)
+	clock := contract.NewFakeClock(time.Unix(1_000_000, 0))
+	cache := New(t.TempDir(), nil, nil, clock).(*Cache)
+	dir := cache.public.envDir(req.Recipe.Key)
+	b, err := json.Marshal(marker{Key: req.Recipe.Key, Public: true, WheelRecordsChecked: true})
+	if err != nil {
+		t.Fatal(err)
 	}
-	cache.Release(act.Key)
+	mustWrite(t, filepath.Join(dir, markerFile), b, 0600)
+	mustWrite(t, filepath.Join(dir, "venv", "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
+	mustWrite(t, filepath.Join(dir, "venv", "bin", "python"), nil, 0700)
+	stamp := filepath.Join(dir, markerFile)
+	if err := os.Chtimes(stamp, clock.Now(), clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range []string{"prewarm", "private view"} {
+		t.Run(name, func(t *testing.T) {
+			clock.Advance(time.Hour)
+			if name == "private view" {
+				req.ViewRoot = filepath.Join(t.TempDir(), "view")
+				req.CacheOnly = true
+			} else {
+				req.BackgroundRAM = 1 << 30
+			}
+			act, err := cache.Prepare(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cache.Release(act.Key)
+			entries := cache.public.Entries()
+			if len(entries) != 1 || !entries[0].LastUsed.Equal(clock.Now()) {
+				t.Fatalf("sweep entries = %+v, want LastUsed %s", entries, clock.Now())
+			}
+		})
+	}
+}
+
+func TestPublicBuildRetriesUVFailuresWithCleanPinInterpreter(t *testing.T) {
+	for _, fail := range []string{"compile", "install", "pins.txt"} {
+		t.Run(fail, func(t *testing.T) {
+			req := uvRecipe(t)
+			req.Recipe.PublicWheelViews = true
+			req.BackgroundRAM = 1 << 30
+			temporary := errors.New("temporary package tool failure")
+			failed, checkedPins := false, false
+			failOnce := func(step string) error {
+				if fail == step && !failed {
+					failed = true
+					return temporary
+				}
+				return nil
+			}
+			runner := &stepRunner{install: func(s contract.ProcessSpec) error {
+				switch {
+				case slices.Contains(s.Command, "venv"):
+					prefix := s.Command[len(s.Command)-1]
+					mustWrite(t, filepath.Join(prefix, "bin", "python"), nil, 0700)
+					mustWrite(t, filepath.Join(prefix, "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
+					return os.MkdirAll(filepath.Join(prefix, "lib", "python3.12", "site-packages"), 0700)
+				case slices.Contains(s.Command, "compile"):
+					if err := failOnce("compile"); err != nil {
+						return err
+					}
+					return os.WriteFile(filepath.Join(s.Workdir, wheelPlanFile),
+						[]byte("lock-version = '1.0'\ncreated-by = 'uv'\npackages = []\n"), 0600)
+				case slices.Contains(s.Command, "pins.txt"):
+					checkedPins = true
+					i := slices.Index(s.Command, "--python")
+					if i < 0 || s.Command[i+1] != filepath.Join(s.Workdir, "pin-venv", "bin", "python") {
+						return errors.New("pin validation probed the built image")
+					}
+					return failOnce("pins.txt")
+				case slices.Contains(s.Command, "sync"):
+					return failOnce("install")
+				}
+				return nil
+			}}
+			cache := New(t.TempDir(), nil, runner, contract.SystemClock{})
+			if _, err := cache.Prepare(t.Context(), req); !errors.Is(err, temporary) || errors.Is(err, contract.ErrPublicEnvironment) {
+				t.Fatalf("temporary failure must allow prewarm to retry: %v", err)
+			}
+			act, err := cache.Prepare(t.Context(), req)
+			if err != nil || !checkedPins {
+				t.Fatalf("retried requirements build: checked pins=%v, err=%v", checkedPins, err)
+			}
+			cache.Release(act.Key)
+		})
+	}
 }

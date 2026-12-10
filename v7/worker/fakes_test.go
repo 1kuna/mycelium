@@ -397,7 +397,9 @@ type fakeEnvs struct{ fail error } // fail: the build prints a line and fails wi
 
 func (e fakeEnvs) Prepare(_ context.Context, req contract.EnvRequest) (contract.Activation, error) {
 	if e.fail != nil {
-		io.WriteString(req.Logs, "error: build output\n")
+		if req.Logs != nil {
+			io.WriteString(req.Logs, "error: build output\n")
+		}
 		return contract.Activation{}, e.fail
 	}
 	if req.Logs != nil {
@@ -415,8 +417,8 @@ func (fakeEnvs) Entries() []contract.CacheEntry                { return nil }
 func (fakeEnvs) Remove(context.Context, string) error          { return nil }
 func (fakeSweeper) Register(contract.Evictable)                {}
 func (fakeSweeper) Need(context.Context, string, uint64) error { return nil }
-func (fakeSweeper) Reserve(context.Context, string, uint64) (func(), error) {
-	return func() {}, nil
+func (fakeSweeper) Reserve(context.Context, string, uint64) (contract.DiskReservation, error) {
+	panic("worker tests do not copy public environments through fakeSweeper")
 }
 func (fakeSweeper) SetNeeded(map[string]string)              {}
 func (fakeSweeper) Trim(context.Context, string, bool) error { return nil }

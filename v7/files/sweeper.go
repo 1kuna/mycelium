@@ -14,12 +14,12 @@ import (
 // has a size of its own, and any of them that needs room asks here.
 type sweeper struct {
 	pass     sync.Mutex // one pass at a time
-	admit    sync.Mutex // serialize space checks that create a reservation
+	space    sync.Mutex // serializes disk samples with reserved writes and releases
 	mu       sync.RWMutex
 	owners   []contract.Evictable
 	needed   map[string]string // current keys protected by the queue
 	disk     func(string) (free, total uint64, err error)
-	reserved map[uint64]uint64 // in-flight writes by filesystem device
+	reserved map[uint64]uint64 // unwritten bytes by filesystem device
 }
 
 // NewSweeper returns the machine's sweep. It decides by need and recency,
@@ -49,63 +49,86 @@ var ErrNoRoom = errors.New("not enough disk above the floor")
 // Running, queued and registered extension references are protected.
 // Bytes 0 restores the floor.
 func (s *sweeper) Need(ctx context.Context, volume string, bytes uint64) error {
-	dev, err := device(volume)
+	return s.ensureRoom(ctx, volume, bytes, nil)
+}
+
+func (s *sweeper) Reserve(ctx context.Context, volume string, bytes uint64) (contract.DiskReservation, error) {
+	r := &diskReservation{sweeper: s}
+	if err := s.ensureRoom(ctx, volume, bytes, r); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+func (s *sweeper) ensureRoom(ctx context.Context, volume string, bytes uint64, r *diskReservation) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	path := existing(volume)
+	dev, err := device(path)
 	if err != nil {
 		return err
 	}
-	return s.sweep(ctx, volume, func(free, total uint64) bool {
-		floor := Floor(total)
-		s.mu.RLock()
-		reserved := s.reserved[dev]
-		s.mu.RUnlock()
-		return free >= floor && free-floor >= reserved && free-floor-reserved >= bytes
+	return s.sweep(ctx, path, func() (bool, error) {
+		s.space.Lock()
+		defer s.space.Unlock()
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		free, total, err := s.disk(path)
+		if err != nil {
+			return false, err
+		}
+		floor, reserved := Floor(total), s.reserved[dev]
+		if free < floor || free-floor < reserved || free-floor-reserved < bytes {
+			return false, nil
+		}
+		if r != nil {
+			r.device, r.remaining = dev, bytes
+			s.reserved[dev] = reserved + bytes
+		}
+		return true, nil
 	}, true)
 }
 
-// Reserve retains the admission charge until the writer returns. At that
-// point statfs accounts for the bytes it actually wrote.
-func (s *sweeper) Reserve(ctx context.Context, path string, bytes uint64) (func(), error) {
-	s.admit.Lock()
-	defer s.admit.Unlock()
-	if err := ctx.Err(); err != nil {
-		return nil, err
+type diskReservation struct {
+	sweeper   *sweeper
+	device    uint64
+	remaining uint64 // protected by sweeper.space
+}
+
+func (r *diskReservation) Spend(write func() uint64) {
+	r.sweeper.space.Lock()
+	defer r.sweeper.space.Unlock()
+	r.consume(write())
+}
+
+func (r *diskReservation) Release() {
+	r.sweeper.space.Lock()
+	defer r.sweeper.space.Unlock()
+	r.consume(r.remaining)
+}
+
+func (r *diskReservation) consume(bytes uint64) {
+	bytes = min(bytes, r.remaining)
+	r.remaining -= bytes
+	if reserved := r.sweeper.reserved[r.device] - bytes; reserved > 0 {
+		r.sweeper.reserved[r.device] = reserved
+	} else {
+		delete(r.sweeper.reserved, r.device)
 	}
-	dev, err := device(path)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.Need(ctx, path, bytes); err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	if s.reserved == nil {
-		s.reserved = map[uint64]uint64{}
-	}
-	s.reserved[dev] += bytes
-	s.mu.Unlock()
-	return sync.OnceFunc(func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		s.reserved[dev] -= bytes
-		if s.reserved[dev] == 0 {
-			delete(s.reserved, dev)
-		}
-	}), nil
 }
 
 // Trim is best effort. Only foreground writes are refused for lack of room.
 func (s *sweeper) Trim(ctx context.Context, volume string, all bool) error {
-	return s.sweep(ctx, volume, func(free, total uint64) bool {
-		return !all && free >= max(Floor(total), min(total/5, 150*gib))
+	path := existing(volume)
+	return s.sweep(ctx, path, func() (bool, error) {
+		free, total, err := s.disk(path)
+		return !all && free >= max(Floor(total), min(total/5, 150*gib)), err
 	}, false)
 }
 
-func (s *sweeper) sweep(ctx context.Context, volume string, enough func(free, total uint64) bool, required bool) error {
-	path := existing(volume)
-	fits := func() (bool, error) {
-		free, total, err := s.disk(path)
-		return enough(free, total), err
-	}
+func (s *sweeper) sweep(ctx context.Context, path string, fits func() (bool, error), required bool) error {
 	// A foreground stage that already fits needn't wait for background unlinks.
 	if ok, err := fits(); err != nil || ok {
 		return err

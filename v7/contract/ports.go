@@ -260,9 +260,18 @@ type Staged struct {
 type Sweeper interface {
 	Register(e Evictable)
 	Need(ctx context.Context, path string, bytes uint64) error // path: any path on the volume
-	Reserve(ctx context.Context, path string, bytes uint64) (release func(), err error)
+	Reserve(ctx context.Context, path string, bytes uint64) (DiskReservation, error)
 	Trim(ctx context.Context, path string, all bool) error // restore cache headroom, or reclaim all idle entries
 	SetNeeded(needed map[string]string)                    // CheckinReply.Needed: protected cache keys
+}
+
+// DiskReservation holds the part of a measured write that still needs space.
+type DiskReservation interface {
+	// Spend runs one bounded local write and debits the budget that operation
+	// used, including any partial write. Admissions sample disk between writes.
+	Spend(write func() uint64)
+	// Release gives back the remaining budget after the writer has finished.
+	Release()
 }
 
 type Evictable interface {

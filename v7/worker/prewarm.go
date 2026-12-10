@@ -75,7 +75,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		}
 		if errors.Is(err, contract.ErrPublicEnvironment) && ctx.Err() == nil {
 			w.prepFailures[p.key] = contract.EnvironmentPreparation{State: contract.EnvironmentAttemptLocal,
-				Detail: "wheel-only preparation failed; the worker will prepare this recipe inside the attempt"}
+				Detail: "recipe is ineligible for public preparation; the worker will prepare it inside the attempt"}
 		} else {
 			w.prepFailures[p.key] = contract.EnvironmentPreparation{State: contract.EnvironmentFailed, Detail: detail, RetryAt: &retry}
 		}

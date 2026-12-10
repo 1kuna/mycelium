@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"mycelium/v7/contract"
@@ -51,8 +52,13 @@ func (w *worker) finishDeletion(a *attempt) {
 			view = &recordedView
 			view.Statement = "job ran against a private view"
 		}
+		receipt := &contract.DeletionReceipt{EnvironmentView: view}
+		if recipe := rec.Launch.Variant.Environment; rec.Launch.RetainEnvironment && recipe != nil && recipe.PublicPackages && !recipe.PublicWheelViews {
+			// Legacy shared caches had no per-attempt artifact identities.
+			receipt.Retained = []string{contract.RetainedPublicEnvironment, contract.RetainedPublicDownloads}
+		}
 		rec = record{Ref: a.ref, Session: w.session, Dirs: a.dirs, PrivateData: true,
-			PublicEnvironment: rec.PublicEnvironment, Deletion: &contract.DeletionReceipt{EnvironmentView: view}}
+			PublicEnvironment: rec.PublicEnvironment, Deletion: receipt}
 		if !w.retryDeletion(a, func() error { return writeRecord(w.cfg.Node.StateRoot, rec) }) {
 			return
 		}
@@ -69,11 +75,14 @@ func (w *worker) finishDeletion(a *attempt) {
 		}) {
 			return
 		}
-		rec.Deletion = &contract.DeletionReceipt{
-			Machine: w.cfg.Node.Host, At: w.clock.Now().UTC(), Verified: true,
-			Removed: []string{"attempt_tree", "custody_payload"}, Retained: retained,
-			RetainedArtifacts: artifacts, EnvironmentView: rec.Deletion.EnvironmentView,
-		}
+		receipt := *rec.Deletion
+		receipt.Machine, receipt.At, receipt.Verified = w.cfg.Node.Host, w.clock.Now().UTC(), true
+		receipt.Removed = []string{"attempt_tree", "custody_payload"}
+		// Preserve exclusions journaled by the old worker even when it did
+		// not record a recipe identity that PublicRetention can look up.
+		receipt.Retained = appendNew(receipt.Retained, retained)
+		receipt.RetainedArtifacts = appendNew(receipt.RetainedArtifacts, artifacts)
+		rec.Deletion = &receipt
 		rec.PublicEnvironment = ""
 		if !w.retryDeletion(a, func() error { return writeRecord(w.cfg.Node.StateRoot, rec) }) {
 			return
@@ -83,6 +92,16 @@ func (w *worker) finishDeletion(a *attempt) {
 	a.rec, a.phase, a.cause, a.checkpoint, a.progress = rec, contract.PhaseReleased, nil, nil, nil
 	w.mu.Unlock()
 	w.poke()
+}
+
+func appendNew(saved, observed []string) []string {
+	out := saved
+	for _, entry := range observed {
+		if !slices.Contains(out, entry) {
+			out = append(out, entry)
+		}
+	}
+	return out
 }
 
 // A temporary local filesystem error leaves the journal in place. Try at

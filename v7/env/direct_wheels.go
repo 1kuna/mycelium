@@ -230,8 +230,11 @@ func (c *Cache) downloadDirectWheel(ctx context.Context, wheel directWheel, cach
 		return nil, err
 	}
 	client := http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 10 || publicArtifactURL(req.URL.String(), true) == nil {
-			return fmt.Errorf("%w: public wheel download redirected outside the HTTPS allowlist or exceeded the redirect limit", contract.ErrPublicEnvironment)
+		if publicArtifactURL(req.URL.String(), true) == nil {
+			return fmt.Errorf("%w: public wheel download redirected outside the HTTPS allowlist", contract.ErrPublicEnvironment)
+		}
+		if len(via) >= 10 {
+			return fmt.Errorf("%w: public wheel download exceeded the redirect limit", contract.ErrPublicEnvironmentBuild)
 		}
 		req.Header.Del("Referer") // signed asset URLs can appear in the redirect chain
 		return nil
@@ -249,10 +252,12 @@ func (c *Cache) downloadDirectWheel(ctx context.Context, wheel directWheel, cach
 	if resp.StatusCode != http.StatusOK {
 		err := fmt.Errorf("download public wheel %s: HTTP %d", wheel.filename, resp.StatusCode)
 		switch resp.StatusCode {
+		case http.StatusNotFound, http.StatusGone:
+			err = fmt.Errorf("%w: %w", contract.ErrPublicEnvironment, err)
 		case http.StatusRequestTimeout, http.StatusTooEarly, http.StatusTooManyRequests:
 		default:
 			if resp.StatusCode < 500 {
-				err = fmt.Errorf("%w: %w", contract.ErrPublicEnvironment, err)
+				err = fmt.Errorf("%w: %w", contract.ErrPublicEnvironmentBuild, err)
 			}
 		}
 		return nil, err

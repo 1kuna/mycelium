@@ -147,7 +147,12 @@ const (
 	EnvironmentAttemptLocal = "attempt_local"
 )
 
-var ErrPublicEnvironment = errors.New("wheel-only public preparation failed")
+var (
+	// ErrPublicEnvironment means the recipe failed a public eligibility check.
+	ErrPublicEnvironment = errors.New("environment is ineligible for public preparation")
+	// ErrPublicEnvironmentBuild permits foreground fallback and background retry.
+	ErrPublicEnvironmentBuild = errors.New("wheel-only public preparation failed")
+)
 
 const CauseEnvironmentNotReady = "environment_not_ready"
 
