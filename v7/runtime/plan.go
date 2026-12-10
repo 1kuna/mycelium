@@ -310,7 +310,9 @@ func excludeHidden(grants, hidden []string) []string {
 			return
 		}
 		for _, e := range entries {
-			visit(filepath.Join(g, e.Name()))
+			if e.Type()&os.ModeSymlink == 0 {
+				visit(filepath.Join(g, e.Name()))
+			}
 		}
 	}
 	for _, g := range grants {

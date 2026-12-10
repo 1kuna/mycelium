@@ -441,3 +441,24 @@ func TestSweepReclaimsInactiveUVDownloads(t *testing.T) {
 		t.Fatalf("empty download cache still offered to sweep: %v", entries)
 	}
 }
+
+func TestPublicWheelOnlyInstallFailureLeavesNoReadyEnvironment(t *testing.T) {
+	req := uvRecipe(t)
+	req.Recipe.Files["requirements.txt"] = []byte("package==1.0 --hash=sha256:" + strings.Repeat("a", 64))
+	req.Recipe.PublicPackages = true
+	var wheelOnly bool
+	runner := &stepRunner{install: func(spec contract.ProcessSpec) error {
+		if spec.Command[1] == "pip" {
+			wheelOnly = slices.Contains(spec.Command, "--no-build") && slices.Contains(spec.Command, "--require-hashes")
+			return errors.New("no compatible wheel")
+		}
+		return nil
+	}}
+	cache := New(t.TempDir(), nil, runner)
+	if _, err := cache.Prepare(t.Context(), req); !errors.Is(err, contract.ErrPublicEnvironment) || !wheelOnly {
+		t.Fatalf("wheel-only build should request a private retry: wheel-only=%v, err=%v", wheelOnly, err)
+	}
+	if ready := cache.Ready(contract.Inventory{}); len(ready) != 0 {
+		t.Fatalf("failed install published %v", ready)
+	}
+}

@@ -130,3 +130,35 @@ func TestWorkerSliceKeepsResolvedPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestLandlockPlainReadOnlyCache(t *testing.T) {
+	if landlockABI() < 3 {
+		t.Skip("kernel needs Landlock ABI 3")
+	}
+	cache := t.TempDir()
+	wheel := cache + "/wheel"
+	if err := os.WriteFile(wheel, []byte("verified"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{}
+	r.once.Do(func() { r.exe, r.host = exe, linuxHost{enforcer: "landlock"} })
+	s := spec(t, `
+		set -e
+		test "$(cat "$1")" = verified
+		if (echo change >> "$1") 2>/dev/null; then exit 99; fi
+		if ln "$1" linked 2>/dev/null && (echo change >> linked) 2>/dev/null; then exit 98; fi
+		echo own > own-file
+	`)
+	s.Command = append(s.Command, "fixture", wheel)
+	s.ReadOnly = []string{cache}
+	if exit := waitExitOf(t, start(t, r, s), 5*time.Second); exit.Code != 0 || exit.Signaled {
+		t.Fatalf("cache read or attempt write failed, or cache was writable: %+v", exit)
+	}
+	if b, err := os.ReadFile(wheel); err != nil || string(b) != "verified" {
+		t.Fatalf("shared cache was changed: %q, %v", b, err)
+	}
+}

@@ -80,6 +80,9 @@ func TestLostReplyRedeliversStartAndRunsOnce(t *testing.T) {
 		t.Fatalf("running attempt not reported: %+v", r)
 	}
 	spec := h.runner.spec(0)
+	if want := filepath.Join(h.w.cfg.Node.CacheRoot, "environments", "public"); !slices.Contains(spec.ReadOnly, want) {
+		t.Fatal("plain command received writable access to the public cache")
+	}
 	if err := os.WriteFile(filepath.Join(spec.Dirs.Work, "r.txt"), []byte("hi\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1575,4 +1578,18 @@ func TestDiskPressureWakesMaintenanceBetweenHourlyPasses(t *testing.T) {
 	h.api.push(contract.CheckinReply{DiskNeed: map[string]uint64{"root": 3 << 30}})
 	h.cycle()
 	awaitSweep(3 << 30)
+}
+
+func TestDeletionReceiptFromObservedRetention(t *testing.T) {
+	h := newHarness(t)
+	a := h.w.newAttempt(contract.Launch{Ref: ref1}, record{
+		Ref: ref1, Session: h.w.session, PrivateData: true,
+		Dirs:   attemptDirs(h.w.cfg.Node.StateRoot, "job-1-1"),
+		Launch: contract.Launch{Ref: ref1, RetainEnvironment: true},
+	})
+	h.w.finishDeletion(a)
+	receipt := a.rec.Deletion
+	if receipt == nil || !receipt.Verified || len(receipt.Retained) != 0 {
+		t.Fatalf("a grant alone left no reusable cache: %+v", receipt)
+	}
 }

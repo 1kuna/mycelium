@@ -2,6 +2,7 @@ package contract
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -30,7 +31,7 @@ type Checkin struct {
 
 	Prewarm            bool                              `json:"prewarm,omitempty"`              // understands GPU environment preparation
 	PublicEnvironments bool                              `json:"public_environments,omitempty"`  // can retain read-only public environments for ephemeral jobs
-	PublicDirectWheels bool                              `json:"public_direct_wheels,omitempty"` // verifies direct wheels before caching them
+	PublicDirectWheels bool                              `json:"public_direct_wheels,omitempty"` // enforces wheel-only public installs and verifies direct wheels
 	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`         // active and failed builds by recipe key
 }
 
@@ -82,6 +83,11 @@ type ProgressReport struct {
 
 // DeletionReceipt confirms removal of an attempt's local files and data-bearing
 // custody record. The queue keys it by attempt number in the job reply.
+const (
+	RetainedPublicEnvironment = "public_package_environment"
+	RetainedPublicDownloads   = "public_package_downloads"
+)
+
 type DeletionReceipt struct {
 	Machine  string    `json:"machine"`
 	At       time.Time `json:"at"`
@@ -115,11 +121,14 @@ type EnvironmentPreparation struct {
 }
 
 const (
-	EnvironmentPending  = "pending"
-	EnvironmentBuilding = "building"
-	EnvironmentReady    = "ready"
-	EnvironmentFailed   = "failed"
+	EnvironmentPending      = "pending"
+	EnvironmentBuilding     = "building"
+	EnvironmentReady        = "ready"
+	EnvironmentFailed       = "failed"
+	EnvironmentAttemptLocal = "attempt_local"
 )
+
+var ErrPublicEnvironment = errors.New("wheel-only public preparation failed")
 
 const CauseEnvironmentNotReady = "environment_not_ready"
 

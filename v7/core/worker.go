@@ -112,7 +112,8 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	err := q.tx(func(w *txn) error {
 		w.checkinSampleAt = c.Sample.At
 		rec := q.checkinMachine(w, m, c)
-		envMachine := contract.MachineView{Inventory: rec.Inventory, PublicEnvironments: c.PublicEnvironments, PublicDirectWheels: c.PublicDirectWheels}
+		envMachine := contract.MachineView{Inventory: rec.Inventory, Environments: c.Environments,
+			PublicEnvironments: c.PublicEnvironments, PublicDirectWheels: c.PublicDirectWheels}
 		for id, r := range reported {
 			a := w.attemptOr(id)
 			if a != nil && a.Machine == c.Machine && legacyLoss(a) && r.Phase != contract.PhaseReleased && r.Phase != contract.PhaseRefused {

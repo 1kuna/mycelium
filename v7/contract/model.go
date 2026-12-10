@@ -392,12 +392,19 @@ func (v Variant) RetainsPublicEnvironment(m *MachineView) bool {
 	if v.Extension != "" || v.Environment == nil || !m.SupportsPublicRecipe(*v.Environment) {
 		return false
 	}
+	if m.Environments[v.Environment.Key].State == EnvironmentAttemptLocal {
+		return false
+	}
 	lane, ok := m.Inventory.Lane(v.Target)
-	return ok && (slices.Contains(lane.Sandbox, "bwrap") || slices.Contains(lane.Sandbox, "seatbelt"))
+	return ok && slices.ContainsFunc(lane.Sandbox, func(s string) bool {
+		return s == "bwrap" || s == "seatbelt" || s == "landlock"
+	})
 }
 
 func (m *MachineView) SupportsPublicRecipe(r EnvironmentRecipe) bool {
-	return m.PublicEnvironments && r.UsesPublicPackages() && (!r.PublicDirectWheels || m.PublicDirectWheels)
+	// The direct-wheel capability also identifies workers enforcing the
+	// wheel-only policy for registry entries in this cache generation.
+	return m.PublicEnvironments && m.PublicDirectWheels && r.UsesPublicPackages()
 }
 
 func (v Variant) PreparesBeforeGrant(ephemeral bool, m *MachineView) bool {

@@ -21,7 +21,7 @@ func TestGPUEnvironmentReadyWhileJobWaits(t *testing.T) {
 	gpuHost.sandbox = []string{"bwrap"}
 	f := newFleet(t, gpuHost)
 	m := f.machine("small-gpu-a")
-	m.publicEnvironments = true
+	m.publicEnvironments, m.publicDirectWheels = true, true
 	holder := sized(gpu("holder", 16), 2)
 	holder.ExclusiveDevice = true
 	occupied := f.submit(holder)
@@ -30,7 +30,7 @@ func TestGPUEnvironmentReadyWhileJobWaits(t *testing.T) {
 	s, _ := gpuLock("first piece")
 	s.WorkerData = contract.WorkerDataEphemeral
 	s.Environment = contract.Environment{Backend: "uv", Python: "3.12", LockFile: "requirements.txt",
-		Files: map[string][]byte{"requirements.txt": []byte("packaging==25.0\n")}}
+		Files: map[string][]byte{"requirements.txt": []byte("packaging==25.0 --hash=sha256:29572ef2b1f17581046b3a2227d5c611fb25ec70ca1ba8554b24b0e69331a484\n")}}
 	variants, err := env.Variants(s, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -147,5 +147,25 @@ func assertPreparation(t *testing.T, j contract.Job, state string) {
 	if j.State != contract.StateQueued || j.Attempt != 0 || j.AssignedAt != nil || j.EnvironmentPreparation == nil || j.EnvironmentPreparation.State != state {
 		t.Fatalf("expected queued job with environment %s and no grant; state=%s attempt=%d environment=%+v hold=%+v",
 			state, j.State, j.Attempt, j.EnvironmentPreparation, j.Hold)
+	}
+}
+
+func TestPublicPrewarmFailureGrantsAttemptLocalBuild(t *testing.T) {
+	gpuHost := smallGPU
+	gpuHost.sandbox = []string{"bwrap"}
+	f := newFleet(t, gpuHost)
+	m := f.machine("small-gpu-a")
+	m.publicEnvironments, m.publicDirectWheels = true, true
+	s, _ := gpuLock("wheel-only build failure")
+	s.WorkerData = contract.WorkerDataEphemeral
+	s.Environment = contract.Environment{Backend: "uv", Python: "3.12", LockFile: "requirements.txt",
+		Files: map[string][]byte{"requirements.txt": []byte("package==1.0 --hash=sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef\n")}}
+	m.checkin() // publish the worker's public cache capability before planning
+	j := f.submit(s)
+	f.until("queue requests wheel-only preparation", func() bool { return m.reply.Recipe != nil })
+	m.environments = map[string]contract.EnvironmentPreparation{m.reply.Recipe.Key: {State: "attempt_local"}}
+	f.until("starts an attempt after wheel-only preparation failed", m.runsAny(j.ID))
+	if l := m.attempt(j.ID).launch; l.RetainEnvironment || l.CacheOnly {
+		t.Fatalf("failed public build must run privately: %+v", l)
 	}
 }

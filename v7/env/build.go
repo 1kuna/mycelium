@@ -33,11 +33,11 @@ func RecipeKey(r contract.EnvironmentRecipe) string {
 		Assets                                     contract.FileManifest
 	}{r.Backend, r.Environment, r.Python, path.Base(r.LockFile), path.Base(r.Binary), r.Build, r.Files, r.Assets})
 	if r.PublicDirectWheels {
-		return hash("public-direct-wheels-v1:" + key)
+		return hash("public-direct-wheels-v2:" + key)
 	}
 	if r.PublicPackages {
 		// Old cache entries may have been writable by job commands.
-		return hash("public-packages-v1:" + key)
+		return hash("public-packages-v2:" + key)
 	}
 	return key
 }
@@ -122,6 +122,11 @@ func plan(r contract.EnvironmentRecipe, dir, root string) ([][]string, map[strin
 		if r.UsesPublicPackages() {
 			for i := range steps {
 				steps[i] = append(steps[i], "--no-config")
+			}
+			last := len(steps) - 1
+			steps[last] = append(steps[last], "--no-build")
+			if r.Files["requirements.txt"] != nil {
+				steps[last] = append(steps[last], "--require-hashes")
 			}
 		}
 		act["PATH"], act["VIRTUAL_ENV"] = filepath.Join("venv", "bin"), "venv"

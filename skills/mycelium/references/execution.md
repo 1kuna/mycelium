@@ -39,12 +39,13 @@ Confirm deletion in `worker_data_deletions["ATTEMPT"]` of
 check-in; until it does, deletion is unconfirmed. Accepted queue files and
 logs follow their usual retention.
 
-Workers that can expose the cache read-only can retain environments built
-entirely from verified public packages. Direct wheel URLs in `requirements.txt`
-qualify with HTTPS on the PyPI or PyTorch allowlist and a matching `#sha256=...`
-pin. Direct source archives stay attempt-local because their build can fetch
-more dependencies. The receipt lists shared public environments and downloads
+To reuse an ephemeral job's environment, use SHA-256-pinned public wheels in
+`requirements.txt` or a frozen `uv.lock` with its `pyproject.toml`. Direct HTTPS
+wheel pins can use PyPI, PyTorch or GitHub release assets. A lock that needs a
+source build, VCS, a local path or Pixi stays inside the attempt. The deletion
+receipt lists any public cache scopes present when the worker confirms deletion
 under `retained`.
+
 
 ## Progress
 

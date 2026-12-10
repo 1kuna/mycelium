@@ -15,6 +15,7 @@ import (
 
 	"mycelium/v7/confine"
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 	"mycelium/v7/procenv"
 )
 
@@ -265,7 +266,14 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 			req.Recipe = *l.Variant.Environment
 		}
 		began := w.clock.Now()
-		if act, err = w.cfg.Envs.Prepare(a.launchCtx, req); err != nil {
+		act, err = w.cfg.Envs.Prepare(a.launchCtx, req)
+		if errors.Is(err, contract.ErrPublicEnvironment) && a.rec.PrivateData && req.PrivateRoot == "" {
+			req.PrivateRoot = filepath.Join(a.dirs.Scratch, "environment")
+			req.CacheOnly = false
+			fmt.Fprintln(a.spool, "wheel-only preparation failed; preparing inside the attempt")
+			act, err = w.cfg.Envs.Prepare(a.launchCtx, req)
+		}
+		if err != nil {
 			if l.CheckOnly && a.launchCtx.Err() == nil {
 				return w.checked(a, began, err)
 			}
@@ -281,6 +289,15 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		}
 		if req.PrivateRoot == "" {
 			a.envKeys = append(act.SidecarKeys, act.Key)
+		}
+		if act.Public && a.rec.PrivateData {
+			w.mu.Lock()
+			a.rec.PublicEnvironment = act.Key
+			err = writeRecord(w.cfg.Node.StateRoot, a.rec)
+			w.mu.Unlock()
+			if err != nil {
+				return w.refuse(a, causeOf(err, "environment_failed"), err)
+			}
 		}
 		if l.CheckOnly {
 			return w.checked(a, began, nil)
@@ -309,12 +326,12 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		Background:  w.cfg.Node.Role == "interactive",
 		Logs:        a.spool,
 	}
-	if l.RetainEnvironment {
-		cache := filepath.Join(w.cfg.Node.CacheRoot, "environments")
-		python := filepath.Join(cache, "python")
+	cache := filepath.Join(w.cfg.Node.CacheRoot, "environments")
+	spec.ReadOnly = []string{filepath.Join(cache, env.PublicCacheDir)}
+	if act.Public {
+		python := filepath.Join(cache, env.PublicCacheDir, "python")
 		spec.ReadRoots = withRoot(spec.ReadRoots, python)
 		spec.ExecRoots = withRoot(spec.ExecRoots, python)
-		spec.ReadOnly = []string{cache, act.Dir}
 	}
 	// The job runs only once its custody is on disk, so a restart at any
 	// point either finds the tree to adopt or knows no job process ran.
@@ -906,7 +923,7 @@ func (w *worker) end(a *attempt) {
 	accepted := a.settled
 	keep := !private && (keepFiles(a.rec.Result) || a.rec.Custody != nil && !accepted)
 	w.mu.Unlock()
-	w.cfg.Envs.Release(a.envKeys...)
+	defer w.cfg.Envs.Release(a.envKeys...)
 	if private && accepted {
 		w.finishDeletion(a)
 		return

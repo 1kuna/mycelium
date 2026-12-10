@@ -12,15 +12,17 @@ import (
 
 var (
 	publicPython       = regexp.MustCompile(`^[0-9]+\.[0-9]+(\.[0-9]+)?$`)
-	pinnedRequirement  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*(\[[a-zA-Z0-9,._-]+\])?\s*==\s*[a-zA-Z0-9][a-zA-Z0-9.!+_-]*(\s*;[^@/\\-]*[a-zA-Z0-9'"_ )])?(\s+--hash=sha256:[a-fA-F0-9]{64})*$`)
+	pinnedRequirement  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*(\[[a-zA-Z0-9,._-]+\])?\s*==\s*[a-zA-Z0-9][a-zA-Z0-9.!+_-]*(\s*;[^@/\\-]*[a-zA-Z0-9'"_ )])?(\s+--hash=sha256:[a-fA-F0-9]{64})+$`)
 	directRequirement  = regexp.MustCompile(`^([a-zA-Z0-9][a-zA-Z0-9._-]*(?:\[[a-zA-Z0-9,._-]+\])?)\s*@\s*(\S+)(\s+;[^@/\\-]*[a-zA-Z0-9'"_ )])?$`)
 	wheelFilename      = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9._+!-]*\.whl$`)
+	githubReleaseWheel = regexp.MustCompile(`^/[^/]+/[^/]+/releases/download/[^/]+/[^/]+\.whl$`)
 	wheelDigest        = regexp.MustCompile(`^[a-fA-F0-9]{64}$`)
 	requirementComment = regexp.MustCompile(`(^|[ \t])#.*$`)
 )
 
 type directWheel struct {
 	name, source, filename, digest, marker string
+	size                                   int64
 }
 
 type publicRequirement struct {
@@ -49,7 +51,8 @@ func publicPythonRecipe(r contract.EnvironmentRecipe) (registry, direct bool) {
 	if len(r.Files) != 2 || len(r.Files["pyproject.toml"]) == 0 {
 		return false, false
 	}
-	return publicUVLock(r.Files["uv.lock"], r.Files["pyproject.toml"]), false
+	wheels, ok := publicUVLock(r.Files["uv.lock"], r.Files["pyproject.toml"])
+	return ok && len(wheels) == 0, ok && len(wheels) > 0
 }
 
 func publicRequirements(requirements string) ([]publicRequirement, bool) {
@@ -90,23 +93,36 @@ func parseDirectWheel(line string) *directWheel {
 	}
 	source, fragment, _ := strings.Cut(parts[2], "#")
 	digest, hasDigest := strings.CutPrefix(fragment, "sha256=")
-	u := publicPythonURL(source)
-	if !hasDigest || !wheelDigest.MatchString(digest) || u == nil {
+	if !hasDigest {
+		return nil
+	}
+	wheel := publicWheel(source, digest, 0)
+	if wheel != nil {
+		wheel.name, wheel.marker = parts[1], parts[3]
+	}
+	return wheel
+}
+
+func publicWheel(source, digest string, size int64) *directWheel {
+	u := publicArtifactURL(source, false)
+	if u == nil || !wheelDigest.MatchString(digest) || size < 0 {
 		return nil
 	}
 	filename := path.Base(u.Path)
-	// Source archives can execute build hooks and fetch more dependencies.
 	if !wheelFilename.MatchString(filename) || strings.HasSuffix(u.Path, "/") {
 		return nil
 	}
-	return &directWheel{parts[1], source, filename, strings.ToLower(digest), parts[3]}
+	return &directWheel{source: source, filename: filename, digest: strings.ToLower(digest), size: size}
 }
 
-func publicUVLock(lock, manifest []byte) bool {
+func publicUVLock(lock, manifest []byte) (map[string]directWheel, bool) {
 	var project struct {
 		Project struct{ Name string }
 	}
-	type artifact struct{ URL, Hash string }
+	type artifact struct {
+		URL, Hash string
+		Size      int64
+	}
 	var uv struct {
 		Version int
 		Package []struct {
@@ -117,31 +133,79 @@ func publicUVLock(lock, manifest []byte) bool {
 		}
 	}
 	if toml.Unmarshal(manifest, &project) != nil || toml.Unmarshal(lock, &uv) != nil || uv.Version != 1 || len(uv.Package) == 0 {
-		return false
+		return nil, false
 	}
-	valid := func(a artifact) bool {
-		return strings.HasPrefix(a.Hash, "sha256:") && publicPythonURL(a.URL) != nil
-	}
+	wheels := make(map[string]directWheel)
 	for _, p := range uv.Package {
 		if len(p.Source) != 1 {
-			return false
+			return nil, false
 		}
 		if p.Name == strings.ToLower(strings.NewReplacer("_", "-", ".", "-").Replace(project.Project.Name)) &&
 			(p.Source["virtual"] == "." || p.Source["editable"] == ".") {
 			// uv sync --no-install-project excludes this exact root.
 			continue
 		}
-		if publicPythonURL(p.Source["registry"]) == nil || p.SDist == nil && len(p.Wheels) == 0 ||
-			p.SDist != nil && !valid(*p.SDist) {
-			return false
+		if len(p.Wheels) == 0 {
+			return nil, false
+		}
+		if source := p.Source["url"]; source != "" {
+			if p.SDist != nil || len(p.Wheels) != 1 || p.Wheels[0].URL != source {
+				return nil, false
+			}
+			a := p.Wheels[0]
+			digest, _ := strings.CutPrefix(a.Hash, "sha256:")
+			wheel := publicWheel(source, digest, a.Size)
+			if wheel == nil || !strings.HasPrefix(a.Hash, "sha256:") {
+				return nil, false
+			}
+			if prior, seen := wheels[source]; seen && prior != *wheel {
+				return nil, false
+			}
+			wheels[source] = *wheel
+			continue
+		}
+		if publicPythonURL(p.Source["registry"]) == nil {
+			return nil, false
+		}
+		if p.SDist != nil && (!validWheelHash(p.SDist.Hash) || publicPythonURL(p.SDist.URL) == nil) {
+			return nil, false
 		}
 		for _, a := range p.Wheels {
-			if !valid(a) {
-				return false
+			u := publicPythonURL(a.URL)
+			if !validWheelHash(a.Hash) || u == nil || !wheelFilename.MatchString(path.Base(u.Path)) {
+				return nil, false
 			}
 		}
 	}
-	return true
+	return wheels, true
+}
+
+func validWheelHash(hash string) bool {
+	digest, ok := strings.CutPrefix(hash, "sha256:")
+	return ok && wheelDigest.MatchString(digest)
+}
+
+// Release asset redirects carry short-lived signatures. Only accept those
+// query strings from an upstream redirect, never as a user-supplied pin.
+func publicArtifactURL(raw string, redirect bool) *url.URL {
+	if u := publicPythonURL(raw); u != nil {
+		return u
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Fragment != "" {
+		return nil
+	}
+	switch u.Host {
+	case "github.com":
+		if u.RawQuery == "" && !u.ForceQuery && githubReleaseWheel.MatchString(u.Path) {
+			return u
+		}
+	case "objects.githubusercontent.com", "release-assets.githubusercontent.com":
+		if redirect || u.RawQuery == "" && !u.ForceQuery {
+			return u
+		}
+	}
+	return nil
 }
 
 func publicPythonURL(raw string) *url.URL {

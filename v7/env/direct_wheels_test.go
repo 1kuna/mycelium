@@ -1,6 +1,8 @@
 package env
 
 import (
+	"archive/zip"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -9,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"mycelium/v7/contract"
@@ -21,11 +24,11 @@ func (f wheelTransport) RoundTrip(r *http.Request) (*http.Response, error) { ret
 func TestInterruptedDirectWheelDownloadIsRemoved(t *testing.T) {
 	root := t.TempDir()
 	c := New(root, nil, nil).(*Cache)
-	dir := c.envDir(strings.Repeat("a", 64))
+	dir := filepath.Join(c.public.envDir(strings.Repeat("a", 64)), stagedWheelDir)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	partial := filepath.Join(dir, ".myce-wheel-download")
+	partial := filepath.Join(dir, wheelDownloadFile+"-partial")
 	if err := os.WriteFile(partial, []byte("unverified download"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -54,17 +57,18 @@ func TestDirectWheelCache(t *testing.T) {
 		{name: "mismatch", pin: strings.Repeat("a", 64), wantError: "SHA-256 mismatch"},
 		{name: "private redirect", redirect: "https://registry.invalid/" + wheel, wantError: "redirected outside the HTTPS allowlist"},
 		{name: "public redirect", redirect: mirror},
+		{name: "GitHub release redirect", redirect: "https://release-assets.githubusercontent.com/artifact?sig=fixture"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var gotURLs []string
 			http.DefaultTransport = wheelTransport(func(r *http.Request) (*http.Response, error) {
 				gotURLs = append(gotURLs, r.URL.String())
 				switch r.URL.String() {
-				case source, mirror:
+				case source, mirror, tc.redirect, "https://github.com/org/project/releases/download/v1/" + wheel:
 				default:
 					return nil, errors.New("unexpected download destination")
 				}
-				if r.URL.String() == source && tc.redirect != "" {
+				if r.URL.String() != tc.redirect && tc.redirect != "" {
 					return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": {tc.redirect}}, Body: http.NoBody}, nil
 				}
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
@@ -82,12 +86,35 @@ func TestDirectWheelCache(t *testing.T) {
 				return r
 			}
 			root := t.TempDir()
-			run := &stepRunner{}
+			run := &stepRunner{install: func(s contract.ProcessSpec) error {
+				if s.Command[1] != "pip" {
+					return nil
+				}
+				b, err := os.ReadFile(filepath.Join(s.Workdir, "requirements.txt"))
+				if err != nil {
+					return err
+				}
+				parts := strings.Fields(string(b))
+				resp, err := (&http.Client{Transport: original}).Get(parts[2])
+				if err != nil {
+					return err
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					return errors.New("installer could not fetch wheel")
+				}
+				_, err = io.Copy(io.Discard, resp.Body)
+				return err
+			}}
 			c := New(root, nil, run)
-			req.Recipe = recipe(source)
+			initialSource := source
+			if tc.name == "GitHub release redirect" {
+				initialSource = "https://github.com/org/project/releases/download/v1/" + wheel
+			}
+			req.Recipe = recipe(initialSource)
 			act, err := c.Prepare(t.Context(), req)
 			key := "downloads/public-wheels/" + pin
-			cached := filepath.Join(root, key)
+			cached := filepath.Join(root, PublicCacheDir, key)
 			if tc.wantError != "" {
 				var cause *contract.CauseError
 				message := ""
@@ -108,7 +135,7 @@ func TestDirectWheelCache(t *testing.T) {
 				if entries := c.(*Cache).Entries(); len(entries) != 0 {
 					t.Fatalf("unverified build or wheel remains: %v", entries)
 				}
-				if len(run.record()) != 0 || len(gotURLs) != 1 {
+				if len(gotURLs) != 1 {
 					t.Fatalf("unexpected installer steps or downloads: %v, %v", run.record(), gotURLs)
 				}
 				return
@@ -135,7 +162,45 @@ func TestDirectWheelCache(t *testing.T) {
 			if second.Key == act.Key || len(gotURLs) != downloads {
 				t.Fatalf("expected distinct environments to share one wheel: %q, %q, %v", act.Key, second.Key, gotURLs)
 			}
-			if err := c.(*Cache).Remove(t.Context(), key); err != nil {
+			for _, corrupt := range []string{"different bytes", "different size", "symlink", "directory"} {
+				if err := os.Remove(cached); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				switch corrupt {
+				case "different bytes":
+					err = os.WriteFile(cached, []byte(strings.Repeat("x", len(body))), 0600)
+				case "different size":
+					err = os.WriteFile(cached, nil, 0600)
+				case "symlink":
+					target := filepath.Join(t.TempDir(), wheel)
+					if err := os.WriteFile(target, []byte(body), 0600); err != nil {
+						t.Fatal(err)
+					}
+					err = os.Symlink(target, cached)
+				case "directory":
+					err = os.Mkdir(cached, 0700)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Recipe = recipe(mirror)
+				req.Recipe.Files["requirements.txt"] = []byte("package @ " + mirror + "#sha256=" + pin + " # " + corrupt + "\n")
+				req.Recipe.Key = RecipeKey(req.Recipe)
+				third, err := c.Prepare(t.Context(), req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.Release(third.Key)
+				info, err := os.Lstat(cached)
+				if err != nil || !info.Mode().IsRegular() {
+					t.Fatalf("%s: repaired cache entry was not a regular file: %v", corrupt, err)
+				}
+				if data, err := os.ReadFile(cached); err != nil || string(data) != body {
+					t.Fatalf("%s: corrupt hit was reused: %q, %v", corrupt, data, err)
+				}
+			}
+			if err := c.(*Cache).public.Remove(t.Context(), key); err != nil {
 				t.Fatalf("evict verified wheel: %v", err)
 			}
 			if _, err := os.Stat(cached); !os.IsNotExist(err) {
@@ -143,4 +208,125 @@ func TestDirectWheelCache(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDirectWheelInstallSelectsActiveRequirements(t *testing.T) {
+	need(t, "uv")
+	need(t, "python3")
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("UV_PYTHON_DOWNLOADS", "never")
+	version := strings.TrimSpace(run(t, t.TempDir(), "python3", "-c",
+		"import sys; print('.'.join(map(str, sys.version_info[:3])))"))
+	body := wheelFixture(t)
+	sum := sha256.Sum256(body)
+	digest := hex.EncodeToString(sum[:])
+	const active = "https://files.pythonhosted.org/package-1.0-py3-none-any.whl"
+	const inactive = "https://download.pytorch.org/unused-1.0-py3-none-any.whl"
+	const inactiveDigest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+
+	for _, format := range []string{"requirements.txt", "uv.lock"} {
+		t.Run(format, func(t *testing.T) {
+			var downloads atomic.Int32
+			var inactiveRequests atomic.Int32
+			http.DefaultTransport = wheelTransport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.String() == active {
+					downloads.Add(1)
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body))}, nil
+				}
+				inactiveRequests.Add(1)
+				return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+			})
+			recipe := contract.EnvironmentRecipe{LockFile: format, Python: version}
+			switch format {
+			case "requirements.txt":
+				recipe.Files = map[string][]byte{format: []byte(
+					"package @ " + active + "#sha256=" + digest + "\n" +
+						"unused @ " + inactive + "#sha256=" + inactiveDigest + " ; sys_platform == 'never'\n")}
+			case "uv.lock":
+				recipe.Files = map[string][]byte{
+					"pyproject.toml": []byte(`[project]
+name = "fixture"
+version = "1.0"
+requires-python = ">=3.9"
+dependencies = [
+  "package @ ` + active + `",
+  "unused @ ` + inactive + ` ; sys_platform == 'never'",
+]
+`),
+					format: []byte(`version = 1
+revision = 3
+requires-python = ">=3.9"
+
+[[package]]
+name = "fixture"
+version = "1.0"
+source = { virtual = "." }
+dependencies = [{name = "package"}, {name = "unused", marker = "sys_platform == 'never'"}]
+
+[[package]]
+name = "package"
+version = "1.0"
+source = { url = "` + active + `" }
+wheels = [{url = "` + active + `", hash = "sha256:` + digest + `"}]
+
+[[package]]
+name = "unused"
+version = "1.0"
+source = { url = "` + inactive + `" }
+wheels = [{url = "` + inactive + `", hash = "sha256:` + inactiveDigest + `"}]
+`)}
+			}
+			recipe.PublicPackages, recipe.PublicDirectWheels = publicPythonRecipe(recipe)
+			if recipe.PublicPackages || !recipe.PublicDirectWheels {
+				t.Fatal("expected the direct wheel capability")
+			}
+			root := t.TempDir()
+			var logs bytes.Buffer
+			req := contract.EnvRequest{Recipe: recipe, Logs: &logs}
+			for attempt := range 2 {
+				runner := &execRunner{}
+				cache := New(root, nil, runner)
+				act, err := cache.Prepare(t.Context(), req)
+				if err != nil {
+					t.Fatalf("prepare: %v\n%s", err, logs.String())
+				}
+				if got := run(t, act.Dir, act.Env["VIRTUAL_ENV"]+"/bin/python", "-c", "import package; print(package.__version__)"); got != "1.0" {
+					t.Fatalf("installed wheel returned %q", got)
+				}
+				cache.Release(act.Key)
+				if attempt == 1 && len(runner.started()) != 0 {
+					t.Fatal("reopened cache reran the installer")
+				}
+			}
+			if downloads.Load() != 1 || inactiveRequests.Load() != 0 {
+				t.Fatalf("active wheel requested %d times and inactive wheel %d times", downloads.Load(), inactiveRequests.Load())
+			}
+		})
+	}
+}
+
+func wheelFixture(t *testing.T) []byte {
+	t.Helper()
+	var body bytes.Buffer
+	z := zip.NewWriter(&body)
+	for name, content := range map[string]string{
+		"package/__init__.py":            "__version__ = '1.0'\n",
+		"package-1.0.dist-info/METADATA": "Metadata-Version: 2.1\nName: package\nVersion: 1.0\n",
+		"package-1.0.dist-info/WHEEL":    "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+		"package-1.0.dist-info/RECORD":   "package/__init__.py,,\npackage-1.0.dist-info/METADATA,,\npackage-1.0.dist-info/WHEEL,,\npackage-1.0.dist-info/RECORD,,\n",
+	} {
+		f, err := z.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(f, content); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return body.Bytes()
 }

@@ -313,7 +313,7 @@ type WorkerConfig struct {
 // machine and runs its worker loop until ctx ends.
 func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	n := cfg.Node
-	for _, dir := range []string{n.StateRoot, n.CacheRoot} {
+	for _, dir := range []string{n.StateRoot, n.CacheRoot, filepath.Join(n.CacheRoot, "environments", env.PublicCacheDir)} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
 		}

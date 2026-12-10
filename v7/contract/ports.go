@@ -423,10 +423,11 @@ type EnvRequest struct {
 }
 
 type Activation struct {
-	Key   string
-	Env   map[string]string // PATH and variables the environment adds
-	Dir   string
-	Build time.Duration // measured; feeds the setup estimate
+	Key    string
+	Env    map[string]string // PATH and variables the environment adds
+	Dir    string
+	Build  time.Duration // measured; feeds the setup estimate
+	Public bool          // prepared in the dedicated shared public cache
 	// Extension work only: the variant's main command and sidecars with
 	// every placeholder resolved and the job's arguments appended.
 	Command     []string

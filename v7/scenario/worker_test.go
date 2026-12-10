@@ -85,6 +85,9 @@ type liveWorker struct {
 
 func newLive(t *testing.T, middleware ...func(http.Handler) http.Handler) *live {
 	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 is not installed")
 	}
@@ -459,7 +462,7 @@ func TestScenarioEphemeralWorkerData(t *testing.T) {
 
 func TestScenarioEphemeralPublicEnvironmentReuse(t *testing.T) {
 	t.Run("index", func(t *testing.T) {
-		scenarioEphemeralPublicEnvironmentReuse(t, "packaging==25.0\n")
+		scenarioEphemeralPublicEnvironmentReuse(t, "packaging==25.0 --hash=sha256:29572ef2b1f17581046b3a2227d5c611fb25ec70ca1ba8554b24b0e69331a484\n")
 	})
 	t.Run("direct wheel", func(t *testing.T) {
 		const wheel = "wheel fixture"
@@ -487,7 +490,7 @@ func (f scenarioRoundTripper) RoundTrip(r *http.Request) (*http.Response, error)
 
 func scenarioEphemeralPublicEnvironmentReuse(t *testing.T, lock string) {
 	sandboxes := runtime.Sandboxes()
-	if !slices.Contains(sandboxes, "seatbelt") && !slices.Contains(sandboxes, "bwrap") {
+	if !slices.Contains(sandboxes, "seatbelt") && !slices.Contains(sandboxes, "bwrap") && !slices.Contains(sandboxes, "landlock") {
 		t.Skip("this host cannot expose a read-only cache to a plain command")
 	}
 	bin := t.TempDir()
@@ -496,11 +499,14 @@ func scenarioEphemeralPublicEnvironmentReuse(t *testing.T, lock string) {
 set -eu
 if [ "$1" = pip ]; then
     if /usr/bin/grep -q ' @ ' requirements.txt; then
-        /usr/bin/grep -q ' @ file://' requirements.txt
-        test "$(cat .direct-wheels/*/*.whl)" = "wheel fixture"
+        python3 -c 'import urllib.request
+from pathlib import Path
+url = Path("requirements.txt").read_text().split()[2]
+with urllib.request.urlopen(url) as response:
+    assert response.read() == b"wheel fixture"'
     fi
-    mkdir -p "$UV_CACHE_DIR"
-    printf 'download\n' >> "$UV_CACHE_DIR/package"
+    mkdir -p "$UV_CACHE_DIR/archive-v0"
+    printf 'download\n' >> "$UV_CACHE_DIR/archive-v0/package"
     printf 'locked package\n' > installed-package
 else
     mkdir -p venv/bin venv/lib/python3.12/site-packages
@@ -547,8 +553,40 @@ fi
 			t.Fatalf("%s: attempt tree remains: %v", name, err)
 		}
 	}
-	data, err := os.ReadFile(filepath.Join(m.node.CacheRoot, "environments", "downloads", "public-uv", "package"))
+	data, err := os.ReadFile(filepath.Join(m.node.CacheRoot, "environments", "public", "downloads", "uv", "archive-v0", "package"))
 	if err != nil || string(data) != "download\n" {
 		t.Fatalf("the worker should download the public package once: %q, %v", data, err)
+	}
+
+	// A separate plain command without an environment gets the same
+	// read-only cache protection as the commands that use a public recipe.
+	s.Name, s.WorkerData, s.Environment = "plain cache check", "", contract.Environment{}
+	s.Run.Command = []string{"sh", "-ec", `
+		test -d "$1"
+		if (echo modified >> "$1/downloads/uv/archive-v0/package") 2>/dev/null; then exit 98; fi
+		if ln "$1/downloads/uv/archive-v0/package" linked 2>/dev/null && (echo modified > linked) 2>/dev/null; then exit 99; fi
+		echo okay > result.txt
+	`, l.marker, filepath.Join(m.node.CacheRoot, "environments", "public")}
+	j := l.submit(s)
+	l.eventually("plain job finishes", 20*time.Second, func() bool { return l.job(j.ID).State.Terminal() })
+	if got := l.job(j.ID); got.State != contract.StateSucceeded || l.result(got) != "okay\n" {
+		t.Fatalf("plain job could not safely use worker: %s (%s)", got.State, got.DiagnosticCode)
+	}
+}
+
+func TestScenarioWorkerUsesAnIsolatedHome(t *testing.T) {
+	outer := t.TempDir()
+	t.Setenv("HOME", outer)
+	t.Setenv("USERPROFILE", outer)
+	l := newLive(t)
+	home, err := os.UserHomeDir()
+	if err != nil || home == outer {
+		t.Fatalf("worker fixture inherited its caller's home: %v", err)
+	}
+	if _, err := os.Stat(home); err != nil {
+		t.Fatalf("worker fixture home is unavailable: %v", err)
+	}
+	if l.root == home {
+		t.Fatal("fixture home should be separate from worker storage")
 	}
 }
