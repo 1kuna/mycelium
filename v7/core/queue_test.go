@@ -1912,3 +1912,27 @@ func TestXeResetRequeuesWithoutChargingAndQueueFaultUsesBudget(t *testing.T) {
 		})
 	}
 }
+
+func TestRestartReplacesSentButUnreportedGrant(t *testing.T) {
+	e := newEnv(t)
+	job := e.submit(spec("may have run"))
+	e.checkin("m1", "s1")
+	e.tick()
+	first := find(e.checkin("m1", "s1"), contract.ActStart)
+	if first == nil {
+		t.Fatal("first start never sent")
+	}
+	inv := inventory
+	reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s2", PreviousSession: "s1", Inventory: &inv})
+	if err != nil || find(reply, contract.ActStart) != nil {
+		t.Fatalf("new session registration: %+v %v", reply, err)
+	}
+	if d := find(e.checkin("m1", "s2"), contract.ActStart); d != nil && d.Ref == first.Ref {
+		t.Fatalf("resent a potentially used attempt: %+v", d.Ref)
+	}
+	e.tick()
+	if d := find(e.checkin("m1", "s2"), contract.ActStart); d == nil ||
+		d.Ref.Job != job.ID || d.Ref.Attempt != first.Ref.Attempt+1 {
+		t.Fatalf("expected the next attempt after %v, got %+v", first.Ref, d)
+	}
+}

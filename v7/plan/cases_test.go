@@ -834,3 +834,14 @@ func TestXeRecoveryFencesOnlyTheAffectedCard(t *testing.T) {
 		t.Fatalf("requalified card grant: %+v", s)
 	}
 }
+
+func TestXeMonitorOutageFencesXPUWithoutHealthRows(t *testing.T) {
+	m := node("node", 16, 64, card{"xpu:0", "xpu", 32}, card{"cuda:0", "cuda", 32})
+	m.Sample.XPUMonitorUnavailable = true
+	xpu := cardJob("xpu", "xpu", 1, 2, 4, 8)
+	cuda := cardJob("cuda", "cuda", 1, 2, 4, 8)
+	p := planChecked(t, snapshot([]contract.MachineView{m}, xpu, cuda))
+	if startOf(p, xpu.ID) != nil || startOf(p, cuda.ID) == nil {
+		t.Fatalf("unexpected placement during Xe outage: %+v", p.Starts)
+	}
+}

@@ -85,7 +85,7 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 		if dev.off == "" && d.Fault != "" {
 			dev.off = "device fault: " + d.Fault
 		}
-		if dev.off == "" && mv.Sample.XPUBlocked(d.ID) {
+		if dev.off == "" && d.Platform == "xpu" && (mv.Sample.XPUMonitorUnavailable || mv.Sample.XPUBlocked(d.ID)) {
 			dev.off = "waiting for Xe recovery"
 		}
 		m.devices = append(m.devices, dev)

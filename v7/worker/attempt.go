@@ -146,7 +146,11 @@ func (w *worker) life(a *attempt) {
 	defer w.wg.Done()
 	res := a.rec.Result
 	if res == nil && a.proc == nil {
-		res = w.launch(a)
+		if a.rec.Custody != nil {
+			res = w.recoverXEResult(a)
+		} else {
+			res = w.launch(a)
+		}
 	}
 	if res == nil && a.proc != nil {
 		exit, ok := w.supervise(a)
@@ -174,6 +178,27 @@ func (w *worker) life(a *attempt) {
 		return
 	}
 	w.end(a)
+}
+
+// recoverXEResult runs only when the runtime proved that the saved Xe stop's
+// tree has exited. Its exit status and runtime are unknown, but a resumable
+// job may still have a final checkpoint on disk.
+func (w *worker) recoverXEResult(a *attempt) *contract.AttemptResult {
+	w.mu.Lock()
+	res := w.baseResult(a)
+	res.Outcome, res.Cause = a.stop.outcome(nil)
+	res.StopKind = a.stop.cause
+	w.mu.Unlock()
+	if a.launch.Resumable {
+		a.pub = w.cfg.Publish(a.ref, a.dirs.Checkpoint, w.session)
+		if !w.publishFinal(a, res.Outcome) {
+			return nil
+		}
+	}
+	if res.Outcome == contract.OutcomeJobFault {
+		res.Kept = w.uploadKept(a)
+	}
+	return &res
 }
 
 func (w *worker) awaitAndEnd(a *attempt) {
@@ -268,9 +293,15 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		}
 		began := w.clock.Now()
 		if a.xpu && l.Check {
+			w.startMu.Lock()
+			if _, cause := w.devicesFor(a); cause != nil {
+				w.startMu.Unlock()
+				return w.refuse(a, cause, nil)
+			}
 			w.mu.Lock()
 			a.xeStarted = began
 			w.mu.Unlock()
+			w.startMu.Unlock()
 		}
 		if act, err = w.cfg.Envs.Prepare(a.launchCtx, req); err != nil {
 			if l.CheckOnly && a.launchCtx.Err() == nil {

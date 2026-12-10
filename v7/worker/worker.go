@@ -122,6 +122,8 @@ type worker struct {
 	retiredCaches []contract.RetiredCache
 	xe            xeState
 	xeUnavailable bool
+	xeWake        chan struct{}
+	xeChecks      sync.WaitGroup
 	xeRecent      []xefault.Attempt
 	memoryAt      time.Time // when the last memory reading finished on this clock
 	owners        ownersPeak
@@ -162,6 +164,7 @@ func newWorker(cfg Config) (*worker, error) {
 		wake:       make(chan struct{}, 1),
 		sampleWake: make(chan struct{}, 1),
 		diskWake:   make(chan struct{}, 1),
+		xeWake:     make(chan struct{}, 1),
 		logWake:    make(chan struct{}, 1),
 		bound:      make(chan struct{}),
 		attempts:   map[contract.AttemptRef]*attempt{},
@@ -189,7 +192,7 @@ func (w *worker) run(ctx context.Context) error {
 	// Send recovered custody even if the first device memory reading blocks.
 	// The queue withholds new placements until it sees the RAM pool.
 	go w.sampleLoop(sampling)
-	if w.xe.Boot != "" {
+	if w.cfg.Xe != nil {
 		watched := make(chan struct{})
 		go func() {
 			defer close(watched)
@@ -198,11 +201,12 @@ func (w *worker) run(ctx context.Context) error {
 		defer func() {
 			stopSampling()
 			<-watched
+			w.xeChecks.Wait()
 		}()
 	}
 	signals := w.cfg.Prober.Signals()
 	for {
-		w.cycle(ctx)
+		w.cycle(sampling)
 		if w.upgraded {
 			return ErrUpgraded
 		}
@@ -942,6 +946,12 @@ func (w *worker) refreshInventory(ctx context.Context) {
 		}
 	}
 	w.inventory, w.sentInv = inv, false
+	if w.cfg.Xe != nil && w.xe.Cards == nil && slices.ContainsFunc(inv.Devices, func(d contract.Device) bool { return d.Platform == "xpu" }) {
+		select {
+		case w.xeWake <- struct{}{}:
+		default:
+		}
+	}
 	w.mu.Unlock()
 	w.poke()
 }

@@ -1,7 +1,6 @@
 package xefault
 
 import (
-	"bufio"
 	"context"
 	_ "embed"
 	"errors"
@@ -22,39 +21,28 @@ func (linuxSource) BootID() (string, error) {
 	return strings.TrimSpace(string(b)), err
 }
 
-func (linuxSource) Follow(ctx context.Context, since time.Time, cursor string, ready func(), handle func(Event)) error {
-	// An unprivileged journalctl can return an empty successful read. Verify
-	// this account sees the boot's kernel journal before claiming coverage.
-	preflight, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	data, err := exec.CommandContext(preflight, "journalctl", "--dmesg", "--boot", "--quiet", "--no-pager", "--lines=1", "--output=cat").Output()
-	if err != nil || len(data) == 0 {
-		return errors.Join(errors.New("kernel journal unreadable"), err)
-	}
-	args := []string{"--dmesg", "--boot", "--follow", "--no-pager", "--quiet", "--lines=all",
-		"--output=json", "--output-fields=MESSAGE,__CURSOR,__REALTIME_TIMESTAMP", "--grep=" + journalPattern}
-	if cursor == "" {
-		args = append(args, fmt.Sprintf("--since=@%d.%06d", since.Unix(), since.Nanosecond()/1000))
-	} else {
-		args = append(args, "--after-cursor="+cursor)
-	}
-	cmd := exec.CommandContext(ctx, "journalctl", args...)
+//go:embed journal.py
+var journal string
+
+func (linuxSource) Follow(ctx context.Context, boot string, ready func(), handle func(Event)) error {
+	cmd := exec.CommandContext(ctx, "python3", "-I", "-u", "-c", journal, boot, journalMissed)
+	cmd.Env = []string{"PATH=/usr/bin:/bin"}
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
 	}
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	ready()
-	sc := bufio.NewScanner(pipe)
-	for sc.Scan() {
-		if e, ok := ParseJournal(sc.Bytes()); ok {
-			handle(e)
-		}
-	}
+	err = readJournal(pipe, ready, handle)
 	_ = pipe.Close()
-	return errors.Join(sc.Err(), cmd.Wait())
+	waitErr := cmd.Wait()
+	if waitErr != nil && stderr.Len() != 0 {
+		waitErr = fmt.Errorf("%w: %s", waitErr, strings.TrimSpace(stderr.String()))
+	}
+	return errors.Join(err, waitErr)
 }
 
 //go:embed compute.py

@@ -124,18 +124,15 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			if a.Machine != c.Machine || a.Session == c.Session {
 				continue
 			}
-			// A restarted worker: rebind what it adopted or still launches.
-			// A grant no report ever named may not have reached the last
-			// process (granted while it re-executed): rebind it and send its
-			// start again. The worker de-duplicates by AttemptRef, and a launch
-			// its predecessor began is in custody and reported (#2932).
-			// The rest is gone.
+			// Rebind reported custody and grants we have never sent (#2932).
+			// A sent start may have run to exit before its first report.
+			// If custody is absent, retire that attempt number.
 			if m.succeeds(c.PreviousSession) && m.succeeds(a.Session) {
 				if _, ok := reported[id]; ok {
 					w.attempt(id).Session = c.Session
 					continue
 				}
-				if a.EndedAt == nil && !a.Reported && a.Stop == nil {
+				if a.EndedAt == nil && a.Unsent && a.Stop == nil {
 					w.attempt(id).Session = c.Session
 					continue
 				}
@@ -542,7 +539,8 @@ func (q *Queue) afterRelease(w *txn, job string) {
 // roomChanged reports a change in free room at the granularity jobs ask
 // for: one core or one GiB.
 func roomChanged(a, b contract.Sample, scratch uint64) bool {
-	if a.MemoryStale != b.MemoryStale || int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
+	if a.MemoryStale != b.MemoryStale || a.XPUMonitorUnavailable != b.XPUMonitorUnavailable ||
+		int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
 		return true
 	}
 	for _, h := range a.XPU {
@@ -621,7 +619,7 @@ func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, ready []
 		if a.EndedAt != nil || fenced[a.Ref.Job] {
 			continue
 		}
-		if slices.ContainsFunc(a.Devices, sample.XPUBlocked) {
+		if (a.Target.Platform == "xpu" && sample.XPUMonitorUnavailable) || slices.ContainsFunc(a.Devices, sample.XPUBlocked) {
 			if a.Unsent {
 				wa := w.attempt(id)
 				wa.Released = true

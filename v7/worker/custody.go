@@ -166,7 +166,9 @@ func readRecords(stateRoot string) ([]record, error) {
 
 // recover adopts what a previous worker process left. A record with a
 // settled result is delivered; a record with a live tree is adopted and
-// reported with previous_session; a tree Adopt can't take is preserved.
+// reported with previous_session. A confirmed exit with a saved Xe stop
+// delivers that result even if the runtime can no longer adopt the tree.
+// An unproven exit keeps custody.
 // A record without custody is a launch whose job never ran (the runtime
 // holds every job process until its custody is written): it was granted,
 // staging or preparing its environment when the last process ended, so it
@@ -239,13 +241,20 @@ func (w *worker) recover(ctx context.Context) error {
 				proc = nil
 			}
 		}
+		treeExited := false
 		if rec.Result == nil && proc == nil {
+			if runner, ok := w.cfg.Runner.(interface{ Exited(contract.Custody) bool }); ok {
+				treeExited = runner.Exited(*rec.Custody)
+			}
+		}
+		recoverXEExit := treeExited && rec.XeStop != ""
+		if rec.Result == nil && proc == nil && !recoverXEExit {
 			if err := w.preserveAttempt(rec.Dirs.Root, "tree could not be adopted; custody retained"); err != nil {
 				log.Printf("worker: preserved %s; receipt: %v", rec.Dirs.Root, err)
 			}
 			// An omitted report proves release to the queue. Keep reporting
 			// this record unless the runtime can prove the whole tree is gone.
-			if runner, ok := w.cfg.Runner.(interface{ Exited(contract.Custody) bool }); ok && runner.Exited(*rec.Custody) {
+			if treeExited {
 				holds[rec.Ref]()
 				continue
 			}
@@ -262,11 +271,17 @@ func (w *worker) recover(ctx context.Context) error {
 		}
 		if a.spool = sp; sp == nil {
 			if a.spool, err = openSpool(rec.Dirs.Root); err != nil {
-				return err
+				if !recoverXEExit {
+					return err
+				}
+				log.Printf("worker: %v: recovered Xe stop without log spool: %v", rec.Ref, err)
 			}
 		}
-		if rec.Result != nil {
+		if rec.Result != nil || recoverXEExit {
 			a.phase = contract.PhaseExited
+			if recoverXEExit {
+				a.stop = &stopReq{cause: contract.StopDeviceFault, xe: rec.XeStop}
+			}
 		} else {
 			custody := proc.Custody()
 			a.rec.Custody, a.proc, a.phase = &custody, proc, contract.PhaseRunning
@@ -287,7 +302,9 @@ func (w *worker) recover(ctx context.Context) error {
 			log.Printf("worker: %v: custody record: %v", rec.Ref, err)
 		}
 		w.attempts[rec.Ref] = a
-		w.restoreXEStop(a)
+		if !recoverXEExit {
+			w.restoreXEStop(a)
+		}
 		w.wg.Add(1)
 		go func() {
 			if release := holds[rec.Ref]; release != nil {

@@ -14,27 +14,31 @@ import (
 )
 
 type Event struct {
-	PCI, GT, Cursor string
-	Kind            string
-	At              time.Time
+	PCI, GT string
+	Kind    string
+	At      time.Time
+	Tick    uint64 // journal monotonic time within the current boot, in microseconds
 }
 
 type Source interface {
 	BootID() (string, error)
-	Follow(ctx context.Context, since time.Time, cursor string, ready func(), event func(Event)) error
+	Follow(ctx context.Context, boot string, ready func(), event func(Event)) error
 	Check(context.Context, string) error
 }
 
-// Keep journal filtering and classification on the same set of driver messages.
-const journalPattern = `^xe [[:xdigit:]:.]+: .*([Ee]ngine reset:|Fault response: Unsuccessful|TLB invalidation.*timeout|reset (started|done|failed)|Xe has declared device .* as wedged)`
+const KernelLoss = "kernel_journal_loss"
 
-var header = regexp.MustCompile(`^xe ((?:[[:xdigit:]]{4}):[[:xdigit:]]{2}:[[:xdigit:]]{2}\.[0-7]): \[drm\] (?:\*ERROR\* )?(?:(Tile[0-9]+: GT[0-9]+): )?(.*)`)
+// SD_MESSAGE_JOURNAL_MISSED, emitted by journald when /dev/kmsg skips serials.
+const journalMissed = "e9bf28e6e834481bb6f48f548ad13606"
+
+var header = regexp.MustCompile(`^xe ((?:[[:xdigit:]]{4}):[[:xdigit:]]{2}:[[:xdigit:]]{2}\.[0-7]): \[drm\] (?:\*ERROR\* )?(?:((?:Tile[0-9]+: )?GT[0-9]+): )?(.*)`)
 
 func ParseJournal(line []byte) (Event, bool) {
 	var row struct {
-		Message string `json:"MESSAGE"`
-		Cursor  string `json:"__CURSOR"`
-		Usec    string `json:"__REALTIME_TIMESTAMP"`
+		Message   string `json:"MESSAGE"`
+		MessageID string `json:"MESSAGE_ID"`
+		Usec      string `json:"__REALTIME_TIMESTAMP"`
+		Mono      string `json:"__MONOTONIC_TIMESTAMP"`
 	}
 	if json.Unmarshal(line, &row) != nil {
 		return Event{}, false
@@ -43,11 +47,17 @@ func ParseJournal(line []byte) (Event, bool) {
 	if err != nil || usec <= 0 {
 		return Event{}, false
 	}
+	tick, _ := strconv.ParseUint(row.Mono, 10, 64)
+	e := Event{At: time.UnixMicro(usec).UTC(), Tick: tick}
+	if row.MessageID == journalMissed {
+		e.Kind = KernelLoss
+		return e, true
+	}
 	m := header.FindStringSubmatch(row.Message)
 	if m == nil {
 		return Event{}, false
 	}
-	e := Event{PCI: strings.ToLower(m[1]), GT: m[2], Cursor: row.Cursor, At: time.UnixMicro(usec).UTC()}
+	e.PCI, e.GT = strings.ToLower(m[1]), m[2]
 	switch msg := m[3]; {
 	case strings.HasPrefix(msg, "Engine reset:"):
 		e.Kind = contract.XPUEngineReset
@@ -75,9 +85,9 @@ type Attempt struct {
 	Started, End time.Time
 }
 
-// Correlate uses the physical custody window. Xe's GuC ID and failed fault
-// response do not identify a Linux PID. A shared-card event with multiple
-// candidates cannot be acted on as a job-local fault.
+// Correlate annotates the physical custody window. A GuC queue ID or VM
+// ASID needs a lifetime-aware mapping to process custody before it can prove
+// ownership. Even a sole candidate can be running beside a late fault.
 func Correlate(e Event, device string, attempts []Attempt) contract.XPUEvent {
 	row := contract.XPUEvent{At: e.At, Kind: e.Kind}
 	for _, a := range attempts {
@@ -96,9 +106,6 @@ func Correlate(e Event, device string, attempts []Attempt) contract.XPUEvent {
 		row.Scope = "card"
 	case contract.XPUEngineReset, contract.XPUPageFault:
 		row.Scope = "unattributed"
-		if len(row.Attempts) == 1 {
-			row.Scope = "attempt"
-		}
 	default:
 		row.Scope = "diagnostic"
 	}
