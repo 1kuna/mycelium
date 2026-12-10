@@ -122,7 +122,8 @@ func (s *Store) servePreflight(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ok, err := s.present(ref.SHA256, ref.SizeBytes)
-		if err != nil {
+		var api *contract.APIError
+		if err != nil && !(errors.As(err, &api) && api.Code == contract.CodeFileStoreUnavailable) {
 			writeFailure(w, err)
 			return
 		}
@@ -185,6 +186,10 @@ func (s *Store) serveUploads(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusPreconditionFailed, "file_upload_version_unsupported", "missing or unsupported Tus-Resumable version")
 		return
 	}
+	if s.restoring.Load() {
+		writeFailure(w, unavailable())
+		return
+	}
 	sha := strings.TrimPrefix(r.URL.Path, uploadsPath)
 	switch {
 	case sha == "" && r.Method == http.MethodPost:
@@ -192,7 +197,7 @@ func (s *Store) serveUploads(w http.ResponseWriter, r *http.Request) {
 	case !validSHA(sha):
 		writeError(w, http.StatusBadRequest, "file_upload_invalid", "invalid upload request")
 	case r.Method == http.MethodHead:
-		st, err := s.lookupUpload(sha)
+		st, err := s.readUpload(sha)
 		if err != nil {
 			uploadReadFailure(w, err)
 			return
@@ -252,7 +257,7 @@ func (s *Store) create(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 	w.Header().Set("Location", uploadsPath+ref.SHA256)
-	if ok, err := s.present(ref.SHA256, ref.SizeBytes); err != nil || ok {
+	if ok, err := s.presentLocal(ref.SHA256, ref.SizeBytes); err != nil || ok {
 		if err != nil {
 			writeFailure(w, err)
 			return
@@ -303,10 +308,6 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 			<-cut
 		}
 	}()
-	if err := s.moveUpload(sha); err != nil {
-		writeFailure(w, err)
-		return
-	}
 	st, err := s.readUpload(sha)
 	if err != nil {
 		uploadReadFailure(w, err)
@@ -320,9 +321,11 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 		writeError(w, http.StatusRequestEntityTooLarge, "file_upload_size_exceeded", "upload exceeds its declared size")
 		return
 	}
-	if st, err = s.appendUpload(st, r.Body); err != nil {
-		writeFailure(w, err)
-		return
+	if st.Offset < st.Size {
+		if st, err = s.appendUpload(st, r.Body); err != nil {
+			writeFailure(w, err)
+			return
+		}
 	}
 	if st.Offset == st.Size {
 		if err := s.finishUpload(st); err != nil {

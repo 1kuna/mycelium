@@ -287,3 +287,35 @@ func TestCapacityRefusesOnlyBelowTheFloor(t *testing.T) {
 		t.Fatalf("invalid claim: %s %v", bad.Status, body)
 	}
 }
+
+func TestCompletedUploadCanRetryIndexCommit(t *testing.T) {
+	failure := errors.New("index unavailable")
+	store, err := OpenStore(t.TempDir(), 1, OnStored(func(contract.FileRef) error { return failure }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const body = "accepted after the index commit"
+	ref := refOf([]byte(body))
+	if err := store.createUpload(ref); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.readUpload(ref.SHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err = store.appendUpload(st, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.finishUpload(st); !errors.Is(err, failure) {
+		t.Fatalf("completion acknowledged without an indexed blob: %v", err)
+	}
+	assertHot(t, store, ref, true)
+	failure = nil
+	if err := store.finishUpload(st); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.readUpload(ref.SHA256); !missing(err) {
+		t.Fatalf("completed session still exists: %v", err)
+	}
+}

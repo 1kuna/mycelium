@@ -66,4 +66,16 @@ func TestQueueFileStoreConfigurationSurvivesRestart(t *testing.T) {
 	if !errors.As(err, &e) || e.Status != http.StatusServiceUnavailable || e.Code != contract.CodeFileStoreUnavailable {
 		t.Fatalf("outage must defer file-backed submit: %v", err)
 	}
+
+	// A new upload still publishes durably beside the database. The old
+	// mounted-primary implementation refused this during an outage.
+	newData := "new bytes during outage"
+	newRef := contract.FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(newData))), SizeBytes: int64(len(newData))}
+	if err := q.Blobs.Put(ctx, strings.NewReader(newData), newRef); err != nil {
+		t.Fatal(err)
+	}
+	hot := filepath.Join(local, "blobs", newRef.SHA256[:2], newRef.SHA256)
+	if got, err := os.ReadFile(hot); err != nil || string(got) != newData {
+		t.Fatalf("new hot upload has %q, %v", got, err)
+	}
 }

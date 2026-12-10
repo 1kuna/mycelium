@@ -315,6 +315,35 @@ func (q *Queue) Extensions(ctx context.Context) ([]contract.Extension, error) {
 	return out, nil
 }
 
+// IndexedFile identifies a blob from the same durable index retention uses.
+func (q *Queue) IndexedFile(sha string) (contract.FileRef, bool, error) {
+	var row store.File
+	var found bool
+	err := q.db.Read(func(tx *store.Tx) error {
+		var err error
+		found, err = tx.Get(store.Files, sha, &row)
+		return err
+	})
+	return row.FileRef, found, err
+}
+
+// OldestFiles snapshots age order without q.mu or any filesystem I/O in
+// the database transaction. The caller decides which copies reside locally.
+func (q *Queue) OldestFiles() ([]contract.FileRef, error) {
+	var refs []contract.FileRef
+	err := q.db.Read(func(tx *store.Tx) error {
+		return tx.Scan(store.Files, "1 ORDER BY seen, id", nil, func(_ string, data []byte) error {
+			var row store.File
+			if err := json.Unmarshal(data, &row); err != nil {
+				return err
+			}
+			refs = append(refs, row.FileRef)
+			return nil
+		})
+	})
+	return refs, err
+}
+
 // CondemnFiles fences old files held by no live job, checkpoint, or
 // extension. The index rows stay until FinishFileSweep confirms unlink.
 // A submit, result or checkpoint that saw a condemned file retries.
