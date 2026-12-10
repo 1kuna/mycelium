@@ -1893,7 +1893,14 @@ func TestRestartChecksInWhileReleasedTreeCannotBeRemoved(t *testing.T) {
 	if err := makeDirs(dirs); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeRecord(cfg.Node.StateRoot, record{Ref: ref1, Dirs: dirs, Session: h.w.session, Released: true}); err != nil {
+	// Use the on-disk shape so the same restart fixture runs on the previous worker.
+	journal, err := json.Marshal(map[string]any{
+		"ref": ref1, "dirs": dirs, "session": h.w.session, "released": true, "delete_tree": true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAtomic(recordPath(cfg.Node.StateRoot, ref1), journal); err != nil {
 		t.Fatal(err)
 	}
 	parent := filepath.Dir(dirs.Root)
@@ -1951,6 +1958,51 @@ func TestRestartChecksInWhileReleasedTreeCannotBeRemoved(t *testing.T) {
 	h.cycle()
 	if _, err := os.Stat(recordPath(cfg.Node.StateRoot, ref1)); !os.IsNotExist(err) {
 		t.Fatalf("cleanup journal after release acknowledgement: %v", err)
+	}
+}
+
+func TestRestartPreservesReleasedTreeWithoutDeletionAuthorization(t *testing.T) {
+	h := newHarness(t)
+	dirs := attemptDirs(h.root, "job-1-1")
+	if err := makeDirs(dirs); err != nil {
+		t.Fatal(err)
+	}
+	output := filepath.Join(dirs.Work, "result")
+	if err := os.WriteFile(output, []byte("local result"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRecord(h.root, record{Ref: ref1, Session: h.w.session, Dirs: dirs, Released: true}); err != nil {
+		t.Fatal(err)
+	}
+	h.api.custodyProofs = true
+	h.restart()
+	h.cycle()
+	if r, ok := h.report(ref1); !ok || r.Phase != contract.PhaseReleased || r.Deletion != nil {
+		t.Fatalf("report of preserved legacy tree: %+v", r)
+	}
+	if b, err := os.ReadFile(output); err != nil || string(b) != "local result" {
+		t.Fatalf("preserved result: %q, %v", b, err)
+	}
+}
+
+func TestStaleEphemeralAttemptPreservesUnacceptedOutput(t *testing.T) {
+	h := newHarness(t)
+	h.api.custodyProofs = true
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.WorkerData = contract.WorkerDataEphemeral
+	})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	output := filepath.Join(h.runner.spec(0).Dirs.Work, "result")
+	if err := os.WriteFile(output, []byte("local result"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	h.api.push(contract.CheckinReply{Stale: []contract.AttemptRef{ref1}})
+	h.cycle()
+	h.until(h.gone(ref1), false)
+	h.restart()
+	if b, err := os.ReadFile(output); err != nil || string(b) != "local result" {
+		t.Fatalf("preserved result after stale settlement and restart: %q, %v", b, err)
 	}
 }
 
