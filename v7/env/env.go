@@ -429,7 +429,13 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		return activation(dir, m), nil
 	}
 	if c.sweep != nil {
-		if err := c.sweep.Need(ctx, c.root, c.measuredBytes(r.Key)); err != nil {
+		need := c.measuredBytes(r.Key)
+		if req.ViewRoot != "" && c.public != nil {
+			// A public image may have replaced this recipe's ordinary build,
+			// so its last published size counts too.
+			need = max(need, c.public.measuredBytes(publicRecipeKey(r)))
+		}
+		if err := c.sweep.Need(ctx, c.root, need); err != nil {
 			return contract.Activation{}, err
 		}
 	}

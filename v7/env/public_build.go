@@ -349,6 +349,7 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 	if err := os.Rename(image, c.envDir(r.Key)); err != nil {
 		return marker{}, err
 	}
+	c.recordBytes(r.Key, m.Bytes)
 	return m, nil
 }
 
