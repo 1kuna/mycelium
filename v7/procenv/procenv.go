@@ -130,7 +130,7 @@ func Attempt(environ []string, l *contract.Launch, d contract.AttemptDirs, act c
 		job["CUDA_CACHE_PATH"] = filepath.Join(d.Tmp, "cuda-cache")
 		job["SYCL_CACHE_DIR"] = filepath.Join(d.Tmp, "sycl-cache")
 	}
-	if l.RetainEnvironment {
+	if l.RetainEnvironment && act.View == nil {
 		job["PYTHONDONTWRITEBYTECODE"] = "1"
 	}
 	if l.CheckpointPolicy == "local_files" {

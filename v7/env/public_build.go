@@ -1,0 +1,464 @@
+package env
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/pelletier/go-toml/v2"
+	"mycelium/v7/contract"
+)
+
+const publicBuilds = "builds"
+const wheelPlanFile = "pylock.toml"
+
+type wheelPlan struct {
+	document map[string]any
+	packages []map[string]any
+}
+
+func readWheelPlan(data []byte) (wheelPlan, error) {
+	noWheel := fmt.Errorf("%w: uv did not resolve a public wheel for every distribution", contract.ErrPublicEnvironment)
+	badPlan := fmt.Errorf("%w: uv did not produce a valid wheel plan", contract.ErrPublicEnvironmentBuild)
+	var raw struct {
+		Version  string           `toml:"lock-version"`
+		Creator  string           `toml:"created-by"`
+		Python   string           `toml:"requires-python"`
+		Envs     []string         `toml:"environments"`
+		Packages []map[string]any `toml:"packages"`
+	}
+	if err := toml.Unmarshal(data, &raw); err != nil || raw.Version != "1.0" || raw.Creator != "uv" {
+		return wheelPlan{}, badPlan
+	}
+	for _, pkg := range raw.Packages {
+		if pkg["name"] == nil || pkg["version"] == nil {
+			return wheelPlan{}, badPlan
+		}
+		if pkg["directory"] != nil || pkg["vcs"] != nil {
+			return wheelPlan{}, noWheel
+		}
+		if index := pkg["index"]; index != nil {
+			if source, ok := index.(string); !ok || publicPythonURL(source) == nil {
+				return wheelPlan{}, noWheel
+			}
+			delete(pkg, "index")
+		}
+		wheels, _ := pkg["wheels"].([]any)
+		archive := pkg["archive"]
+		if len(wheels) == 0 && archive == nil {
+			return wheelPlan{}, noWheel
+		}
+		if len(wheels) != 0 && archive != nil {
+			return wheelPlan{}, badPlan
+		}
+		// An export is portable and can include a source alternative for a
+		// wheel package. Give uv only wheels when it selects for this host.
+		delete(pkg, "sdist")
+		for _, candidate := range wheelCandidates(pkg) {
+			if _, err := reportedWheel(candidate); err != nil {
+				return wheelPlan{}, err
+			}
+		}
+	}
+	doc := map[string]any{"lock-version": raw.Version, "created-by": raw.Creator, "packages": raw.Packages}
+	if raw.Python != "" {
+		doc["requires-python"] = raw.Python
+	}
+	if len(raw.Envs) != 0 {
+		doc["environments"] = raw.Envs
+	}
+	return wheelPlan{document: doc, packages: raw.Packages}, nil
+}
+
+func wheelCandidates(pkg map[string]any) []any {
+	if archive := pkg["archive"]; archive != nil {
+		return []any{archive}
+	}
+	wheels, _ := pkg["wheels"].([]any)
+	return wheels
+}
+
+func reportedWheel(candidate any) (directWheel, error) {
+	a, _ := candidate.(map[string]any)
+	source, _ := a["url"].(string)
+	hashes, _ := a["hashes"].(map[string]any)
+	digest, _ := hashes["sha256"].(string)
+	if a["path"] != nil {
+		return directWheel{}, contract.ErrPublicEnvironment
+	}
+	return publicWheel(source, digest)
+}
+
+func (p wheelPlan) rewrite(add func(directWheel) string) ([]byte, error) {
+	for _, pkg := range p.packages {
+		for _, candidate := range wheelCandidates(pkg) {
+			wheel, err := reportedWheel(candidate)
+			if err != nil {
+				return nil, err
+			}
+			artifact := candidate.(map[string]any)
+			artifact["url"] = add(wheel)
+			delete(artifact, "size")
+		}
+	}
+	return toml.Marshal(p.document)
+}
+
+func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ contract.Activation, err error) {
+	key := req.Recipe.Key
+	logs := req.Logs
+	if logs == nil {
+		logs = io.Discard
+	}
+	unlock, err := c.lockKeyContext(ctx, key)
+	if err != nil {
+		return contract.Activation{}, err
+	}
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return contract.Activation{}, err
+	}
+	dir := c.envDir(key)
+	m, readErr := readMarker(dir)
+	ready := readErr == nil && m.Key == key && m.Public && m.WheelRecordsChecked
+	if !ready {
+		if req.CacheOnly {
+			return contract.Activation{}, contract.ErrPublicViewUnavailable
+		}
+		if req.ViewRoot != "" {
+			if err := c.probeClone(ctx, req.ViewRoot); err != nil {
+				return contract.Activation{}, err
+			}
+		}
+	}
+	if !ready {
+		if req.RecordPublicEnvironment != nil {
+			if err := req.RecordPublicEnvironment(key); err != nil {
+				return contract.Activation{}, err
+			}
+		}
+		if _, statErr := os.Lstat(dir); statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+			return contract.Activation{}, statErr
+		} else if statErr == nil {
+			if err := c.removeEnvironment(key); err != nil {
+				return contract.Activation{}, err
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return contract.Activation{}, err
+		}
+		m, err = c.buildPublic(ctx, req, logs)
+		if err != nil {
+			return contract.Activation{}, publicStep("could not build a verified public image", err, ctx)
+		}
+	}
+
+	now := c.clock.Now()
+	_ = os.Chtimes(filepath.Join(dir, markerFile), now, now)
+	c.mu.Lock()
+	c.inUse[key]++
+	c.mu.Unlock()
+	unlock()
+	unlock = nil
+
+	// A published image does not expose the shared activation path.
+	act := contract.Activation{Key: key, Build: m.Build}
+	if req.ViewRoot != "" {
+		act, err = c.privateView(ctx, dir, req, m)
+		if err != nil {
+			c.Release(key)
+			return contract.Activation{}, err
+		}
+		if ready && req.RecordPublicEnvironment != nil {
+			if err := req.RecordPublicEnvironment(key); err != nil {
+				c.Release(key)
+				return contract.Activation{}, errors.Join(err, os.RemoveAll(req.ViewRoot))
+			}
+		}
+		fmt.Fprintf(logs, "environment %s: private view prepared by %s in %s\n", short(key), act.View.Method, act.View.Duration.Round(time.Microsecond))
+	}
+	return act, nil
+}
+
+func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs io.Writer) (_ marker, err error) {
+	r := req.Recipe
+	start := time.Now()
+	stage := filepath.Join(c.root, publicBuilds, r.Key)
+	if err := c.cleanPublicBuild(ctx, stage); err != nil {
+		return marker{}, err
+	}
+	if c.sweep != nil {
+		if err := c.sweep.Need(ctx, c.root, c.measuredBytes(r.Key)); err != nil {
+			return marker{}, err
+		}
+	}
+	defer func() { err = errors.Join(err, os.RemoveAll(stage)) }()
+	if err := os.MkdirAll(stage, 0700); err != nil {
+		return marker{}, err
+	}
+
+	// The only directory that will be published. Recipe text, uv's
+	// unverified cache, reports and download scratch stay outside it.
+	image := filepath.Join(stage, "image")
+	if err := os.Mkdir(image, 0700); err != nil {
+		return marker{}, err
+	}
+	for name, b := range r.Files {
+		if err := os.WriteFile(filepath.Join(stage, name), b, 0600); err != nil {
+			return marker{}, err
+		}
+	}
+	uv, err := c.tool(ctx, "uv")
+	if err != nil {
+		return marker{}, err
+	}
+	env := buildEnv(stage, stage)
+	env["UV_PYTHON_INSTALL_DIR"] = filepath.Join(image, "python")
+	prefix := filepath.Join(image, "venv")
+	python := filepath.Join(prefix, "bin", "python")
+	m := marker{Key: r.Key, Backend: r.Backend, Public: true, WheelRecordsChecked: true,
+		Activation: map[string]string{"PATH": "venv/bin", "VIRTUAL_ENV": "venv"}}
+	run := func(network bool, args ...string) error {
+		argv := append([]string{uv, "--no-config", "--no-progress"}, args...)
+		// Resolver and installer diagnostics can include URLs supplied in
+		// a rejected lock. Record the step names and typed results instead.
+		reading, err := c.exec(ctx, argv, stage, env, nil, nil, network, req.OOMScoreAdj,
+			req.BackgroundRAM, io.Discard, filepath.Join(stage, stepFile))
+		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
+		m.CPUSeconds += reading.CPUSeconds
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		return err
+	}
+	if err := run(true, "venv", "--no-project", "--python", r.Python, prefix); err != nil {
+		return marker{}, fmt.Errorf("create public Python virtual environment: %w", err)
+	}
+	requirements := len(r.Files["requirements.txt"]) != 0
+	var pinPython string
+	if requirements {
+		// uv inspects its target interpreter before syncing. Keep that
+		// probe away from any installed wheel's Python startup hooks.
+		pinVenv := filepath.Join(stage, "pin-venv")
+		if err := run(true, "venv", "--no-project", "--python", r.Python, pinVenv); err != nil {
+			return marker{}, fmt.Errorf("create clean Python for requirement pin check: %w", err)
+		}
+		pinPython = filepath.Join(pinVenv, "bin", "python")
+	}
+	fmt.Fprintf(logs, "environment %s: resolving public wheels with uv\n", short(r.Key))
+	if requirements {
+		err = run(true, "pip", "compile", "--no-build", "--no-deps", "--python", python, "--format", "pylock.toml", "-o", wheelPlanFile, "requirements.txt")
+	} else {
+		err = run(false, "export", "--offline", "--frozen", "--no-dev", "--no-emit-project", "--format", "pylock.toml", "-o", wheelPlanFile)
+	}
+	if err != nil {
+		return marker{}, publicStep("uv could not resolve a wheel plan", err, ctx)
+	}
+	b, err := os.ReadFile(filepath.Join(stage, wheelPlanFile))
+	if err != nil {
+		return marker{}, err
+	}
+	plan, err := readWheelPlan(b)
+	if err != nil {
+		return marker{}, err
+	}
+	wheelLock, server, err := c.serveDirectWheels(ctx, stage, r.Key, plan)
+	if err != nil {
+		return marker{}, err
+	}
+	defer server.release()
+	if err := os.WriteFile(filepath.Join(stage, wheelPlanFile), wheelLock, 0600); err != nil {
+		return marker{}, err
+	}
+	for _, key := range []string{"NO_PROXY", "no_proxy"} {
+		env[key] = strings.Trim(env[key]+",127.0.0.1", ",")
+	}
+	// Use an empty uv cache for installation. The only package URLs it
+	// sees are those in the verified wheel broker's plan.
+	env["UV_CACHE_DIR"] = filepath.Join(stage, "install-cache")
+	fmt.Fprintf(logs, "environment %s: installing verified wheels\n", short(r.Key))
+	err = run(true, "pip", "sync", "--python", python, "--no-build", "--no-index", "--require-hashes", wheelPlanFile)
+	if err != nil {
+		if wheelErr := server.close(); wheelErr != nil {
+			return marker{}, wheelErr
+		}
+		return marker{}, publicStep("uv could not install the wheel plan", err, ctx)
+	}
+	if wheelErr := server.downloadFailures(); wheelErr != nil {
+		return marker{}, wheelErr
+	}
+	if requirements {
+		// Only the verified broker can answer a network request during
+		// the pin check. Its default handler rejects every other origin.
+		for _, key := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"} {
+			env[key] = server.origin()
+		}
+		env["NO_PROXY"], env["no_proxy"] = "127.0.0.1", "127.0.0.1"
+		if err := verifyRequirementPins(stage, r.Files["requirements.txt"], server, run, pinPython); err != nil {
+			return marker{}, publicStep("uv rejected the submitted requirement pins", err, ctx)
+		}
+	}
+	if err := server.close(); err != nil {
+		return marker{}, err
+	}
+
+	if err := checkWheelRecords(ctx, image, m); err != nil {
+		return marker{}, publicStep("wheel RECORD integrity check failed", err, ctx)
+	}
+	if err := checkArchiveRecords(ctx, prefix, server.wheels); err != nil {
+		return marker{}, publicStep("installed RECORD differs from verified wheels", err, ctx)
+	}
+	if err := normalizeImageLinks(ctx, image); err != nil {
+		return marker{}, err
+	}
+	if err := relocatePython(ctx, image, image, c.envDir(r.Key), overwrite); err != nil {
+		return marker{}, err
+	}
+	if err := context.Cause(ctx); err != nil {
+		return marker{}, err
+	}
+	m.Build = time.Since(start)
+	m.Bytes = treeBytes(image)
+	markerBytes, err := json.Marshal(m)
+	if err != nil {
+		return marker{}, err
+	}
+	if err := writeFile(filepath.Join(image, markerFile), markerBytes); err != nil {
+		return marker{}, err
+	}
+	if err := os.MkdirAll(filepath.Join(c.root, envsDir), 0700); err != nil {
+		return marker{}, err
+	}
+	if err := os.Rename(image, c.envDir(r.Key)); err != nil {
+		return marker{}, err
+	}
+	c.recordBytes(r.Key, m.Bytes)
+	return m, nil
+}
+
+func publicStep(message string, err error, ctx context.Context) error {
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	return fmt.Errorf("%w: %s: %w", contract.ErrPublicEnvironmentBuild, message, err)
+}
+
+// uv compile reports the selected artifact but does not enforce the input's
+// pins. Check the original grammar in a discarded target, with the broker
+// serving direct URL pins and a local wheelhouse serving registry pins.
+func verifyRequirementPins(stage string, raw []byte, server *wheelServer, run func(bool, ...string) error, python string) error {
+	wheelhouse := filepath.Join(stage, "wheelhouse")
+	if err := os.Mkdir(wheelhouse, 0700); err != nil {
+		return err
+	}
+	pins, links, err := server.requirementWheelhouse(wheelhouse, string(raw))
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(stage, "pins.txt"), []byte(pins), 0600); err != nil {
+		return err
+	}
+	args := []string{"pip", "sync", "--python", python, "--no-index", "--no-build", "--require-hashes"}
+	for _, dir := range links {
+		args = append(args, "--find-links", dir)
+	}
+	return run(true, append(args, "--target", filepath.Join(stage, "pin-check"), "pins.txt")...)
+}
+
+func (w *wheelServer) requirementWheelhouse(wheelhouse, pins string) (string, []string, error) {
+	completed := w.completed()
+	paths := make([]string, 0, len(completed))
+	for path, entry := range completed {
+		if entry.file != nil {
+			paths = append(paths, path)
+		}
+	}
+	sort.Slice(paths, func(i, j int) bool {
+		return len(completed[paths[i]].wheel.source) > len(completed[paths[j]].wheel.source)
+	})
+	var links []string
+	for _, path := range paths {
+		entry := completed[path]
+		dir := filepath.Join(wheelhouse, entry.wheel.digest)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return "", nil, err
+		}
+		name := filepath.Join(dir, entry.wheel.filename)
+		if err := os.Link(entry.file.Name(), name); err != nil && !errors.Is(err, fs.ErrExist) {
+			return "", nil, err
+		}
+		pins = strings.ReplaceAll(pins, entry.wheel.source, w.origin()+path)
+		links = append(links, dir)
+	}
+	return pins, links, nil
+}
+
+func (c *Cache) cleanPublicBuild(ctx context.Context, dir string) error {
+	if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if err := c.settle(ctx, dir, true, io.Discard); err != nil {
+		return err
+	}
+	return os.RemoveAll(dir)
+}
+
+// RecoverBuilds runs before the worker can accept launches or start prewarm.
+func (c *Cache) RecoverBuilds(ctx context.Context) error {
+	if c.public == nil {
+		return nil
+	}
+	root := filepath.Join(c.public.root, publicBuilds)
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		path := filepath.Join(root, entry.Name())
+		if entry.IsDir() && wheelDigest.MatchString(entry.Name()) {
+			err = errors.Join(err, c.public.cleanPublicBuild(ctx, path))
+		} else if entry.Type().IsRegular() && strings.HasPrefix(entry.Name(), ".clone-probe-") {
+			err = errors.Join(err, os.Remove(path))
+		}
+	}
+	return err
+}
+
+// SettlePrivateBuilds accounts for supervised installers that outlived the
+// worker, including a fallback installer whose attempt will not be replayed.
+func SettlePrivateBuilds(ctx context.Context, root string, run contract.Runner, logs io.Writer) error {
+	parent := filepath.Join(root, envsDir)
+	dirs, err := os.ReadDir(parent)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	c := Cache{run: run}
+	for _, dir := range dirs {
+		if dir.IsDir() && wheelDigest.MatchString(dir.Name()) {
+			if err := c.settle(ctx, filepath.Join(parent, dir.Name()), true, logs); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

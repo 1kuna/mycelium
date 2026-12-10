@@ -2,6 +2,7 @@ package contract
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -85,14 +86,35 @@ type ProgressReport struct {
 	AgeSeconds     float64   `json:"age_seconds"`
 }
 
+var (
+	// ErrPublicViewUnavailable lets the worker use its ordinary preparation
+	// path when an attempt cannot clone or has no verified image ready.
+	ErrPublicViewUnavailable  = errors.New("copy-on-write environment view unavailable")
+	ErrPublicEnvironment      = errors.New("environment is ineligible for public preparation")
+	ErrPublicEnvironmentBuild = errors.New("wheel-only public preparation failed")
+)
+
+const (
+	RetainedPublicEnvironment = "public_package_environment"
+	RetainedPublicDownloads   = "public_package_downloads"
+)
+
+// EnvironmentView records the method and time to create a private activation.
+type EnvironmentView struct {
+	Method   string        `json:"method"`
+	Duration time.Duration `json:"duration"`
+}
+
 // DeletionReceipt confirms removal of an attempt's local files and data-bearing
 // custody record. The queue keys it by attempt number in the job reply.
 type DeletionReceipt struct {
-	Machine  string    `json:"machine"`
-	At       time.Time `json:"at"`
-	Removed  []string  `json:"removed"`
-	Retained []string  `json:"retained,omitempty"` // shared public-package caches outside the attempt's custody
-	Verified bool      `json:"verified"`
+	Machine           string           `json:"machine"`
+	At                time.Time        `json:"at"`
+	Removed           []string         `json:"removed"`
+	Retained          []string         `json:"retained,omitempty"`           // shared public-package caches outside the attempt's custody
+	RetainedArtifacts []string         `json:"retained_artifacts,omitempty"` // cache identities, without worker paths
+	EnvironmentView   *EnvironmentView `json:"environment_view,omitempty"`
+	Verified          bool             `json:"verified"`
 }
 
 // CheckinReply carries directives. Directives are idempotent by Ref.

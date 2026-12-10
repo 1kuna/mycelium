@@ -1,0 +1,275 @@
+package env
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/pelletier/go-toml/v2"
+	"mycelium/v7/contract"
+	"mycelium/v7/files"
+)
+
+type wheelTransport func(*http.Request) (*http.Response, error)
+
+func (f wheelTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestDirectWheelCache(t *testing.T) {
+	const payload = "wheel fixture"
+	const filename = "fixture-1.0-py3-none-any.whl"
+	const source = "https://github.com/org/project/releases/download/v1/" + filename
+	const redirect = "https://release-assets.githubusercontent.com/fixture?sig=fixture"
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(payload)))
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	for _, tc := range []struct {
+		name, next, pin    string
+		status             int
+		success, permanent bool
+	}{
+		{name: "verified redirect", next: redirect, success: true},
+		{name: "mismatch", pin: strings.Repeat("0", 64), permanent: true},
+		{name: "host lookalike", next: "https://files.pythonhosted.org.invalid/" + filename, permanent: true},
+		{name: "private redirect", next: "http://127.0.0.1/" + filename, permanent: true},
+		{name: "rate limited", status: http.StatusTooManyRequests},
+		{name: "expired redirect signature", next: redirect, status: http.StatusForbidden},
+		{name: "registry unavailable", status: http.StatusServiceUnavailable},
+		{name: "not found", status: http.StatusNotFound, permanent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			downloads := 0
+			http.DefaultTransport = wheelTransport(func(r *http.Request) (*http.Response, error) {
+				downloads++
+				switch r.URL.String() {
+				case source:
+					if tc.next != "" {
+						return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": {tc.next}}, Body: http.NoBody}, nil
+					}
+				case redirect:
+					if r.Referer() != "" {
+						t.Error("redirect carried a referer")
+					}
+				default:
+					t.Error("download left the allowlist")
+					return nil, errors.New("unexpected URL")
+				}
+				if tc.status != 0 {
+					return &http.Response{StatusCode: tc.status, Body: http.NoBody}, nil
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(payload))}, nil
+			})
+			pin := digest
+			if tc.pin != "" {
+				pin = tc.pin
+			}
+			wheel, err := publicWheel(source, pin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			clock := contract.NewFakeClock(time.Unix(1_000_000, 0))
+			c := newCacheWithClock(t.TempDir(), nil, nil, clock).public
+			scratch := t.TempDir()
+			f, err := c.openDirectWheel(t.Context(), wheel, scratch)
+			if errors.Is(err, contract.ErrPublicEnvironment) != tc.permanent || (err == nil) != tc.success {
+				t.Fatalf("download: %v", err)
+			}
+			cached := filepath.Join(c.root, publicWheelDir, pin)
+			if !tc.success {
+				if _, err := os.Stat(cached); !os.IsNotExist(err) {
+					t.Fatalf("unverified wheel reached cache: %v", err)
+				}
+			} else {
+				f.Close()
+				clock.Advance(time.Hour)
+				f, err = c.openDirectWheel(t.Context(), wheel, scratch)
+				if err != nil {
+					t.Fatal(err)
+				}
+				b, err := io.ReadAll(f)
+				f.Close()
+				if err != nil || string(b) != payload || downloads != 2 {
+					t.Fatalf("cached wheel: bytes=%q, downloads=%d, err=%v", b, downloads, err)
+				}
+				if info, err := os.Stat(cached); err != nil || !info.ModTime().Equal(clock.Now()) {
+					t.Fatalf("cached wheel recency did not use the injected clock: %v, %v", info, err)
+				}
+			}
+			if entries, err := os.ReadDir(scratch); err != nil || len(entries) != 0 {
+				t.Fatalf("download scratch remains: %v, %v", entries, err)
+			}
+		})
+	}
+}
+
+func TestPublicFallbackRetainsOnlyVerifiedWheels(t *testing.T) {
+	const first = "https://files.pythonhosted.org/first-1.0-py3-none-any.whl"
+	const second = "https://files.pythonhosted.org/second-1.0-py3-none-any.whl"
+	const payload = "verified first download"
+	req := uvRecipe(t)
+	req.Recipe.Key = publicRecipeKey(req.Recipe)
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(payload)))
+	other := strings.Repeat("b", 64)
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	http.DefaultTransport = wheelTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() == first {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(payload))}, nil
+		}
+		return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+	})
+	runner := &stepRunner{install: func(s contract.ProcessSpec) error {
+		if len(s.Command) < 5 || s.Command[3] != "pip" {
+			return nil
+		}
+		report := filepath.Join(s.Workdir, wheelPlanFile)
+		if s.Command[4] == "compile" {
+			return os.WriteFile(report, []byte(fmt.Sprintf(`
+lock-version = "1.0"
+created-by = "uv"
+[[packages]]
+name = "first"
+version = "1.0"
+archive = {url = %q, hashes = {sha256 = %q}}
+[[packages]]
+name = "second"
+version = "1.0"
+archive = {url = %q, hashes = {sha256 = %q}}
+`, first, digest, second, other)), 0600)
+		}
+		b, err := os.ReadFile(report)
+		if err != nil {
+			return err
+		}
+		var plan struct {
+			Packages []struct {
+				Archive struct{ URL string }
+			}
+		}
+		if err := toml.Unmarshal(b, &plan); err != nil {
+			return err
+		}
+		client := http.Client{Transport: original}
+		for _, p := range plan.Packages {
+			resp, err := client.Get(p.Archive.URL)
+			if err != nil {
+				return err
+			}
+			resp.Body.Close()
+		}
+		return nil
+	}}
+	sweep := files.NewSweeper()
+	cache := newCacheWithClock(t.TempDir(), sweep, runner, contract.SystemClock{})
+	if _, err := cache.public.preparePublic(t.Context(), req); !errors.Is(err, contract.ErrPublicEnvironment) {
+		t.Fatalf("public build did not fall back: %v", err)
+	}
+	if stage := filepath.Join(cache.public.root, publicBuilds, req.Recipe.Key); exists(stage) {
+		t.Fatal("failed public build left its staging directory")
+	}
+	scopes, artifacts, err := PublicRetention(cache.root, req.Recipe.Key)
+	if err != nil || !slices.Equal(scopes, []string{contract.RetainedPublicDownloads}) ||
+		!slices.Equal(artifacts, []string{"wheel:sha256:" + digest}) {
+		t.Fatalf("partial retention: %v, %v, %v", scopes, artifacts, err)
+	}
+	// A wheel can belong to another live recipe after this failed build's
+	// recipe is eligible for reclamation. Keep the original receipt's
+	// provenance until the corresponding bytes actually go away.
+	sweep.SetNeeded(map[string]string{publicWheelDir + "/" + digest: "experiment"})
+	if err := sweep.Trim(t.Context(), cache.root, true); err != nil {
+		t.Fatal(err)
+	}
+	_, artifacts, err = PublicRetention(cache.root, req.Recipe.Key)
+	if err != nil || !slices.Equal(artifacts, []string{"wheel:sha256:" + digest}) {
+		t.Fatalf("sweep lost the surviving wheel from its receipt: %v, %v", artifacts, err)
+	}
+	sweep.SetNeeded(nil)
+	for range 2 {
+		if err := sweep.Trim(t.Context(), cache.root, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, artifacts, err = PublicRetention(cache.root, req.Recipe.Key)
+	if err != nil || len(artifacts) != 0 || exists(filepath.Join(cache.public.root, wheelUsesDir, req.Recipe.Key)) {
+		t.Fatalf("removed wheel left retention evidence: %v, %v", artifacts, err)
+	}
+}
+
+// Closing the broker on installer exit must unblock an upstream body read.
+func TestPublicWheelBrokerCancelsStalledRead(t *testing.T) {
+	const source = "https://files.pythonhosted.org/fixture-1.0-py3-none-any.whl"
+	plan, err := readWheelPlan(fmt.Appendf(nil, `
+lock-version = "1.0"
+created-by = "uv"
+[[packages]]
+name = "fixture"
+version = "1.0"
+archive = {url = %q, hashes = {sha256 = %q}}
+`, source, strings.Repeat("a", 64)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	started, cancelled := make(chan struct{}), make(chan struct{})
+	http.DefaultTransport = wheelTransport(func(req *http.Request) (*http.Response, error) {
+		body, writer := io.Pipe()
+		close(started)
+		go func() {
+			<-req.Context().Done()
+			close(cancelled)
+			_ = writer.CloseWithError(req.Context().Err())
+		}()
+		return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+	})
+	cache := newCacheWithClock(t.TempDir(), nil, nil, contract.SystemClock{})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, broker, err := cache.public.serveDirectWheels(ctx, t.TempDir(), strings.Repeat("a", 64), plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broker.release()
+	done := make(chan error, 1)
+	for path := range broker.wheels {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, broker.origin()+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			client := http.Client{Transport: original}
+			resp, err := client.Do(req)
+			if err == nil {
+				err = resp.Body.Close()
+			}
+			done <- err
+		}()
+	}
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("broker did not start the download: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := broker.close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-cancelled:
+	default:
+		t.Fatal("broker closed without cancelling the upstream body")
+	}
+	<-done
+	if ctx.Err() != nil {
+		t.Fatal("broker waited for the caller's deadline")
+	}
+}

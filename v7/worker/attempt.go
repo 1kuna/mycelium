@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -15,6 +16,7 @@ import (
 
 	"mycelium/v7/confine"
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 	"mycelium/v7/procenv"
 )
 
@@ -192,11 +194,51 @@ func (w *worker) awaitRelease(a *attempt) {
 	}
 }
 
+// prepareEnvironment tries an attempt-owned view before ordinary preparation.
+// The same launch request governs the fallback, including cache-only grants.
+func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contract.Activation, error) {
+	if a.rec.PrivateData && req.Extension == nil && !req.Check && req.Recipe.LockFile != "" {
+		view := req
+		view.ViewRoot = filepath.Join(a.dirs.Scratch, "environment-view")
+		if err := removeAttemptTree(view.ViewRoot); err != nil {
+			return contract.Activation{}, err
+		}
+		view.RecordPublicEnvironment = func(key string) error {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			a.rec.PublicEnvironment = key
+			return writeRecord(w.cfg.Node.StateRoot, a.rec)
+		}
+		act, err := w.cfg.Envs.Prepare(a.launchCtx, view)
+		if err == nil {
+			if act.View == nil || act.Dir != view.ViewRoot {
+				w.cfg.Envs.Release(act.Key)
+				return contract.Activation{}, errors.New("public environment did not return an attempt-owned view")
+			}
+			return act, nil
+		}
+		if a.launchCtx.Err() != nil {
+			return contract.Activation{}, a.launchCtx.Err()
+		}
+		if !errors.Is(err, contract.ErrPublicViewUnavailable) &&
+			!errors.Is(err, contract.ErrPublicEnvironment) &&
+			!errors.Is(err, contract.ErrPublicEnvironmentBuild) {
+			return contract.Activation{}, err
+		}
+	}
+	return w.cfg.Envs.Prepare(a.launchCtx, req)
+}
+
 // launch stages, prepares and starts the command. It returns a result only
 // for a stop that arrived before the command began; otherwise the attempt
 // is running (a.proc set), refused, or let go.
 func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	l := &a.launch
+	// A resumed attempt may choose a view after its previous worker fell
+	// back to an attempt-local install. Settle the old writer first.
+	if a.rec.PrivateData && !w.settlePrivateInstall(a) {
+		return nil
+	}
 	devices, cause := w.devicesFor(a)
 	if cause != nil {
 		return w.refuse(a, cause, nil)
@@ -259,7 +301,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		req := contract.EnvRequest{Target: l.Variant.Target, Extension: l.Extension, Check: l.Check, Devices: devices, CacheOnly: l.CacheOnly,
 			HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: attemptEnv, OOMScoreAdj: l.OOMScoreAdj}
 		if a.rec.PrivateData && !l.RetainEnvironment {
-			req.PrivateRoot = filepath.Join(a.dirs.Scratch, "environment")
+			req.PrivateRoot = privateEnvironmentRoot(a.dirs)
 		}
 		if l.CheckOnly {
 			req.Recheck, req.CheckTimeout = true, l.WallTime // a check job's wall time bounds the check command
@@ -268,7 +310,8 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 			req.Recipe = *l.Variant.Environment
 		}
 		began := w.clock.Now()
-		if act, err = w.cfg.Envs.Prepare(a.launchCtx, req); err != nil {
+		act, err = w.prepareEnvironment(a, req)
+		if err != nil {
 			if l.CheckOnly && a.launchCtx.Err() == nil {
 				return w.checked(a, began, err)
 			}
@@ -282,7 +325,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 			}
 			return w.refuse(a, cause, err)
 		}
-		if req.PrivateRoot == "" {
+		if req.PrivateRoot == "" || act.View != nil {
 			a.envKeys = append(act.SidecarKeys, act.Key)
 		}
 		if l.CheckOnly {
@@ -312,7 +355,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		Background:  w.cfg.Node.Role == "interactive",
 		Logs:        a.spool,
 	}
-	if l.RetainEnvironment {
+	if l.RetainEnvironment && act.View == nil {
 		cache := filepath.Join(w.cfg.Node.CacheRoot, "environments")
 		python := filepath.Join(cache, "python")
 		spec.ReadRoots = withRoot(spec.ReadRoots, python)
@@ -326,6 +369,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		a.rec.Custody, a.rec.StartedAt, a.rec.Setup, a.rec.Staging, a.rec.Staged = &c, now, now.Sub(a.rec.Granted), staging, staged
+		a.rec.EnvironmentView = act.View
 		a.rec.LogBase = a.spool.length() // the tree's output follows; nothing of it runs yet
 		return writeRecord(w.cfg.Node.StateRoot, a.rec)
 	}
@@ -892,6 +936,19 @@ func keepFiles(res *contract.AttemptResult) bool {
 	return res != nil && res.Cause != nil && res.Cause.Code == contract.CauseExitUnknown
 }
 
+func privateEnvironmentRoot(d contract.AttemptDirs) string {
+	return filepath.Join(d.Scratch, "environment")
+}
+
+func (w *worker) settlePrivateInstall(a *attempt) bool {
+	if a.dirs.Root == "" {
+		return true
+	}
+	return w.retryDeletion(a, func() error {
+		return env.SettlePrivateBuilds(w.ctx, privateEnvironmentRoot(a.dirs), w.cfg.Runner, io.Discard)
+	})
+}
+
 // end cleans the attempt after its tree is gone and its result settled or
 // refused: directories, logs and custody record. A released attempt is
 // reported once more as released; anything else is forgotten at once.
@@ -906,10 +963,14 @@ func (w *worker) end(a *attempt) {
 	}
 	w.mu.Lock()
 	private := a.rec.PrivateData
+	noProcess := a.rec.Custody == nil
 	accepted := a.settled
 	keep := !private && (keepFiles(a.rec.Result) || a.rec.Custody != nil && !accepted)
 	w.mu.Unlock()
-	w.cfg.Envs.Release(a.envKeys...)
+	defer w.cfg.Envs.Release(a.envKeys...)
+	if private && noProcess && !w.settlePrivateInstall(a) {
+		return
+	}
 	if private && accepted {
 		w.finishDeletion(a)
 		return

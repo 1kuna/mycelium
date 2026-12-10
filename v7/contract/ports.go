@@ -395,27 +395,30 @@ const (
 type Environments interface {
 	Prepare(ctx context.Context, r EnvRequest) (Activation, error) // held until Release of its main and sidecar keys
 	Release(keys ...string)
-	HoldRecovered() func() // protect paths a recovered attempt may still open
+	RecoverBuilds(ctx context.Context) error // settle incomplete verified image builds at startup
+	HoldRecovered() func()                   // protect paths a recovered attempt may still open
 	PruneRetired(ctx context.Context) error
 	Ready(inv Inventory) []string // keys present, and checks passed on inv's current fingerprints
 	Evictable
 }
 
 type EnvRequest struct {
-	CacheOnly       bool   // refuse a missing recipe rather than building it
-	BackgroundRAM   uint64 // run a recipe only, in background priority, with this RAM limit
-	PrivateRoot     string // attempt-owned environments, downloads, extension setup and checks
-	Recipe          EnvironmentRecipe
-	Target          ExecutionTarget
-	Extension       *Extension
-	Check           bool          // run the variant's check (qualification) after building
-	Recheck         bool          // run the check even when a passed one is recorded (an extension check job)
-	CheckTimeout    time.Duration // bounds the check command itself; 0 = none
-	OOMScoreAdj     int
-	Devices         []Device // only these cards (#2832)
-	HostFingerprint string   // a CPU variant's check requalifies when it changes
-	Args            []string // an extension's job arguments
-	Logs            io.Writer
+	ViewRoot                string                 // try a copy-on-write activation here for an ephemeral attempt
+	RecordPublicEnvironment func(key string) error // journal retention before writing shared artifacts
+	CacheOnly               bool                   // refuse a missing recipe rather than building it
+	BackgroundRAM           uint64                 // run a recipe only, in background priority, with this RAM limit
+	PrivateRoot             string                 // attempt-owned environments, downloads, extension setup and checks
+	Recipe                  EnvironmentRecipe
+	Target                  ExecutionTarget
+	Extension               *Extension
+	Check                   bool          // run the variant's check (qualification) after building
+	Recheck                 bool          // run the check even when a passed one is recorded (an extension check job)
+	CheckTimeout            time.Duration // bounds the check command itself; 0 = none
+	OOMScoreAdj             int
+	Devices                 []Device // only these cards (#2832)
+	HostFingerprint         string   // a CPU variant's check requalifies when it changes
+	Args                    []string // an extension's job arguments
+	Logs                    io.Writer
 	// JobEnv is the launching attempt's environment around an activation,
 	// the same one its command gets (procenv.Attempt). The check runs in it
 	// with the MYCE_CHECK_* variables on top, as r6.77 ran it (#2909).
@@ -423,6 +426,7 @@ type EnvRequest struct {
 }
 
 type Activation struct {
+	View  *EnvironmentView // copy-on-write view of a verified public image
 	Key   string
 	Env   map[string]string // PATH and variables the environment adds
 	Dir   string

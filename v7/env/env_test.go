@@ -92,8 +92,9 @@ func (s *sweeper) Need(_ context.Context, _ string, b uint64) error {
 func newCache(t *testing.T) (*Cache, *execRunner, *sweeper) {
 	r, sw := &execRunner{}, &sweeper{}
 	c := New(t.TempDir(), sw, r).(*Cache)
-	if len(sw.registered) != 1 {
-		t.Fatal("cache not registered with the sweep")
+	if len(sw.registered) != 2 || !slices.Contains(sw.registered, contract.Evictable(c)) ||
+		!slices.Contains(sw.registered, contract.Evictable(c.public)) {
+		t.Fatal("ordinary and verified wheel caches must both register with the sweep")
 	}
 	return c, r, sw
 }

@@ -1,6 +1,8 @@
 package env
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"net/url"
 	"path"
 	"regexp"
@@ -11,9 +13,16 @@ import (
 )
 
 var (
-	publicPython      = regexp.MustCompile(`^[0-9]+\.[0-9]+(\.[0-9]+)?$`)
-	pinnedRequirement = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*(\[[a-zA-Z0-9,._-]+\])?\s*==\s*[a-zA-Z0-9][a-zA-Z0-9.!+_-]*(\s*;[^@/\\-]*[a-zA-Z0-9'"_ )])?(\s+--hash=sha256:[a-fA-F0-9]{64})*$`)
+	publicPython       = regexp.MustCompile(`^[0-9]+\.[0-9]+(\.[0-9]+)?$`)
+	pinnedRequirement  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*(\[[a-zA-Z0-9,._-]+\])?\s*==\s*[a-zA-Z0-9][a-zA-Z0-9.!+_-]*(\s*;[^@/\\-]*[a-zA-Z0-9'"_ )])?(\s+--hash=sha256:[a-fA-F0-9]{64})*$`)
+	wheelFilename      = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9._+!-]*\.whl$`)
+	githubReleaseWheel = regexp.MustCompile(`^/[^/]+/[^/]+/releases/download/[^/]+/[^/]+\.whl$`)
+	wheelDigest        = regexp.MustCompile(`^[a-fA-F0-9]{64}$`)
 )
+
+type directWheel struct {
+	source, filename, digest string
+}
 
 // Public package provenance is opt-in by proof. A project lock must name
 // registry packages and immutable public artifacts, apart from the root
@@ -45,7 +54,7 @@ func publicRequirements(requirements string) bool {
 		}
 		switch flag {
 		case "-i", "--index-url", "--extra-index-url", "--index", "--default-index":
-			if !publicPythonURL(value) {
+			if !publicRegistryURL(value) {
 				return false
 			}
 		default:
@@ -75,7 +84,7 @@ func publicUVLock(lock, manifest []byte) bool {
 		return false
 	}
 	valid := func(a artifact) bool {
-		return strings.HasPrefix(a.Hash, "sha256:") && publicPythonURL(a.URL)
+		return strings.HasPrefix(a.Hash, "sha256:") && publicRegistryURL(a.URL)
 	}
 	for _, p := range uv.Package {
 		if len(p.Source) != 1 {
@@ -86,7 +95,7 @@ func publicUVLock(lock, manifest []byte) bool {
 			// uv sync --no-install-project excludes this exact root.
 			continue
 		}
-		if !publicPythonURL(p.Source["registry"]) || p.SDist == nil && len(p.Wheels) == 0 ||
+		if !publicRegistryURL(p.Source["registry"]) || p.SDist == nil && len(p.Wheels) == 0 ||
 			p.SDist != nil && !valid(*p.SDist) {
 			return false
 		}
@@ -99,14 +108,91 @@ func publicUVLock(lock, manifest []byte) bool {
 	return true
 }
 
-func publicPythonURL(raw string) bool {
+func publicRegistryURL(raw string) bool { return parsePublicRegistryURL(raw) != nil }
+
+// publicPythonCandidate bounds the recipes the worker resolves into a
+// wheel-only plan. Requirements resolution uses the default registry; direct
+// artifacts can be selected through the offline uv.lock export.
+func publicPythonCandidate(r contract.EnvironmentRecipe) bool {
+	if (r.Backend != "" && r.Backend != "uv") || !publicPython.MatchString(r.Python) ||
+		len(r.Assets) != 0 || len(r.Build) != 0 || r.Binary != "" {
+		return false
+	}
+	switch path.Base(r.LockFile) {
+	case "requirements.txt":
+		raw := r.Files["requirements.txt"]
+		if len(r.Files) != 1 || len(raw) == 0 {
+			return false
+		}
+		lines := strings.NewReplacer("\\\r\n", " ", "\\\n", " ").Replace(strings.TrimPrefix(string(raw), "\uFEFF"))
+		for line := range strings.SplitSeq(lines, "\n") {
+			line = strings.TrimSpace(strings.SplitN(line, "#", 2)[0])
+			if line != "" && !pinnedRequirement.MatchString(line) {
+				return false
+			}
+		}
+		return true
+	case "uv.lock", "pyproject.toml":
+		return len(r.Files) == 2 && len(r.Files["uv.lock"]) != 0 && len(r.Files["pyproject.toml"]) != 0
+	}
+	return false
+}
+
+func publicRecipeKey(r contract.EnvironmentRecipe) string {
+	r.PublicPackages = false
+	return fmt.Sprintf("%x", sha256.Sum256([]byte("public-wheel-image-v1:"+RecipeKey(r))))
+}
+
+func publicWheel(source, digest string) (directWheel, error) {
+	digest = strings.ToLower(digest)
+	u := publicArtifactURL(source, false)
+	if u != nil && wheelDigest.MatchString(digest) {
+		name := path.Base(u.Path)
+		if wheelFilename.MatchString(name) && !strings.HasSuffix(u.Path, "/") {
+			return directWheel{source: source, filename: name, digest: digest}, nil
+		}
+	}
+	return directWheel{}, fmt.Errorf("%w: resolution contains an unapproved wheel source or missing SHA-256", contract.ErrPublicEnvironment)
+}
+
+// Release asset redirects carry short-lived signatures. Only accept those
+// query strings from an upstream redirect, never as a user-supplied pin.
+func publicArtifactURL(raw string, redirect bool) *url.URL {
+	if u := publicPythonURL(raw); u != nil {
+		return u
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Fragment != "" {
+		return nil
+	}
+	switch u.Host {
+	case "github.com":
+		if u.RawQuery == "" && !u.ForceQuery && githubReleaseWheel.MatchString(u.Path) {
+			return u
+		}
+	case "objects.githubusercontent.com", "release-assets.githubusercontent.com":
+		if redirect || u.RawQuery == "" && !u.ForceQuery {
+			return u
+		}
+	}
+	return nil
+}
+
+func publicPythonURL(raw string) *url.URL {
+	if u := parsePublicRegistryURL(raw); u != nil && !u.ForceQuery {
+		return u
+	}
+	return nil
+}
+
+func parsePublicRegistryURL(raw string) *url.URL {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return false
+		return nil
 	}
 	switch u.Host {
 	case "pypi.org", "files.pythonhosted.org", "download.pytorch.org", "download-r2.pytorch.org":
-		return true
+		return u
 	}
-	return false
+	return nil
 }

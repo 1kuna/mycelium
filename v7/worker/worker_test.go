@@ -1598,3 +1598,154 @@ func TestDiskPressureWakesMaintenanceBetweenHourlyPasses(t *testing.T) {
 	h.cycle()
 	awaitSweep(3 << 30)
 }
+
+func TestDeletionReceiptIncludesVerifiedWheelsAfterPublicFallback(t *testing.T) {
+	h := newHarness(t)
+	h.w.cfg.Node.CacheRoot = t.TempDir()
+	root := filepath.Join(h.w.cfg.Node.CacheRoot, "environments", "public")
+	key, verified, missing := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)
+	write := func(rel string) {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join("wheel-uses", key, verified))
+	write(filepath.Join("wheel-uses", key, missing))
+	write(filepath.Join("downloads", "public-wheels", verified))
+	a := h.w.newAttempt(contract.Launch{Ref: ref1}, record{
+		Ref: ref1, Session: h.w.session, PrivateData: true, PublicEnvironment: key,
+		Dirs: attemptDirs(h.w.cfg.Node.StateRoot, "job-1-1"),
+	})
+	h.w.finishDeletion(a)
+	got := a.rec.Deletion
+	if got == nil || !got.Verified || got.EnvironmentView != nil ||
+		!slices.Equal(got.Retained, []string{contract.RetainedPublicDownloads}) ||
+		!slices.Equal(got.RetainedArtifacts, []string{"wheel:sha256:" + verified}) {
+		t.Fatalf("unexpected partial download receipt: %+v", got)
+	}
+}
+
+func TestRestartPreservesLegacyDeletionScopes(t *testing.T) {
+	h := newHarness(t)
+	cfg := h.config()
+	cfg.Node.CacheRoot = t.TempDir()
+	legacyWheel := filepath.Join(cfg.Node.CacheRoot, "environments", "public", "downloads", "public-uv", "legacy.whl")
+	if err := os.MkdirAll(filepath.Dir(legacyWheel), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyWheel, []byte("wheel"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dirs := attemptDirs(cfg.Node.StateRoot, "job-1-1")
+	if err := makeDirs(dirs); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{contract.RetainedPublicEnvironment, contract.RetainedPublicDownloads}
+	if err := writeRecord(cfg.Node.StateRoot, record{Ref: ref1, Session: h.w.session, Dirs: dirs, PrivateData: true,
+		Deletion: &contract.DeletionReceipt{Retained: want}}); err != nil {
+		t.Fatal(err)
+	}
+	h.stop()
+	h.w.wg.Wait()
+
+	restarted, err := newWorker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.ctx = t.Context()
+	if err := restarted.recover(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	restarted.wg.Wait()
+	recs, err := readRecords(cfg.Node.StateRoot)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("recovered custody: %+v, %v", recs, err)
+	}
+	got := recs[0].Deletion
+	if got == nil || !got.Verified || !slices.Equal(got.Retained, want) {
+		t.Fatalf("verified receipt omitted legacy exclusions: %+v", got)
+	}
+	if _, err := os.Stat(legacyWheel); err != nil {
+		t.Fatalf("legacy cache: %v", err)
+	}
+	if _, err := os.Stat(dirs.Root); !os.IsNotExist(err) {
+		t.Fatalf("attempt tree: %v", err)
+	}
+}
+
+type unavailableViewEnvs struct {
+	fakeEnvs
+	requests []contract.EnvRequest
+}
+
+func (e *unavailableViewEnvs) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	e.requests = append(e.requests, req)
+	return e.fakeEnvs.Prepare(ctx, req)
+}
+
+func TestCloneUnavailableUsesOrdinaryEnvironmentRequest(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		t.Run(fmt.Sprintf("shared=%t", shared), func(t *testing.T) {
+			h := newHarness(t)
+			envs := &unavailableViewEnvs{}
+			h.w.cfg.Envs = envs
+			req := contract.EnvRequest{
+				CacheOnly: shared, Recipe: contract.EnvironmentRecipe{LockFile: "requirements.txt", PublicPackages: shared},
+			}
+			dirs := attemptDirs(h.w.cfg.Node.StateRoot, "job-1-1")
+			if !shared {
+				req.PrivateRoot = privateEnvironmentRoot(dirs)
+			}
+			a := h.w.newAttempt(contract.Launch{Ref: ref1, RetainEnvironment: shared}, record{Dirs: dirs, PrivateData: true})
+			act, err := h.w.prepareEnvironment(a, req)
+			if err != nil || act.View != nil || act.Key != "env" || len(envs.requests) != 2 {
+				t.Fatalf("fallback = %+v, %v, requests=%+v", act, err, envs.requests)
+			}
+			first, fallback := envs.requests[0], envs.requests[1]
+			if first.ViewRoot == "" || fallback.ViewRoot != "" || fallback.RecordPublicEnvironment != nil ||
+				fallback.PrivateRoot != req.PrivateRoot || fallback.CacheOnly != req.CacheOnly ||
+				fallback.Recipe.PublicPackages != req.Recipe.PublicPackages {
+				t.Fatalf("ordinary request changed in fallback: %+v", fallback)
+			}
+		})
+	}
+}
+
+func TestDeletionReceiptIncludesAttemptView(t *testing.T) {
+	h := newHarness(t)
+	h.w.cfg.Node.CacheRoot = t.TempDir()
+	key := strings.Repeat("a", 64)
+	marker := filepath.Join(h.w.cfg.Node.CacheRoot, "environments", "public", "envs-v2", key, ".myce-env.json")
+	if err := os.MkdirAll(filepath.Dir(marker), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(marker, fmt.Appendf(nil, `{"key":%q,"public":true,"wheel_records_checked":true}`, key), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dirs := attemptDirs(h.w.cfg.Node.StateRoot, "job-1-1")
+	path := filepath.Join(dirs.Scratch, "environment-view")
+	if err := os.MkdirAll(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	method := contract.EnvironmentView{Method: "apfs_clonefile", Duration: time.Second}
+	a := h.w.newAttempt(contract.Launch{Ref: ref1}, record{
+		Ref: ref1, Session: h.w.session, PrivateData: true, PublicEnvironment: key, EnvironmentView: &method, Dirs: dirs,
+	})
+	h.w.finishDeletion(a)
+	got := a.rec.Deletion
+	if got == nil || !got.Verified || got.EnvironmentView == nil || *got.EnvironmentView != method ||
+		!slices.Equal(got.Retained, []string{contract.RetainedPublicEnvironment}) ||
+		!slices.Equal(got.RetainedArtifacts, []string{"environment:sha256:" + key}) {
+		t.Fatalf("unexpected view receipt: %+v", got)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("attempt view remains: %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("shared image was removed: %v", err)
+	}
+}
