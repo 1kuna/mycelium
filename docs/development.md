@@ -47,6 +47,8 @@ runs. The active gate can use more space while compiling or fetching modules.
 Test scratch, including uv and pixi test caches, is removed by the native gate
 on exit. After the gate exits the wrapper discards unused guest blocks if
 the guest has no running containers. Keep using the wrapper for each cycle.
+The Linux dead-code check covers Linux-only files. Run the gate on macOS to
+check Darwin and shared declarations with the native SDK.
 
 Use the guest's weekly `fstrim.timer` for recurring discard. Verify it
 with `bash scripts/gate-vm-disk.sh INSTANCE`. If the timer is disabled,
