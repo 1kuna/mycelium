@@ -195,6 +195,18 @@ func TestAttemptCustody(t *testing.T) {
 				t.Fatal("unrelated session discarded the original reservation")
 			}
 		}
+		v, err := e.q.View(e.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := slices.IndexFunc(v.Machines, func(m contract.MachineView) bool { return m.ID == "m1" })
+		if m < 0 || len(v.Machines[m].Running) != 1 {
+			t.Fatalf("old reservation missing from machine view: %+v", v.Machines)
+		}
+		a := v.Machines[m].Running[0]
+		if a.Ref != original || !a.Inactive || !a.UnconfirmedCustody {
+			t.Fatalf("unrelated session's old reservation was projected as %+v", a)
+		}
 		e.clock.Advance(2 * machineLossGrace) // the unrelated session has also gone silent
 		reply := custodyCheckin(e, "m1", "s1", "", running(original))
 		if !slices.Equal(reply.Stale, []contract.AttemptRef{original}) || !custodyHeld(e, original) {

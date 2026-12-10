@@ -139,7 +139,15 @@ func class(s contract.Spec) string { return cmp.Or(s.Class, s.Priority) }
 
 func compactMachine(v contract.View, m contract.MachineView) contract.CompactMachine {
 	k := m.Inventory.Kind
-	c := contract.CompactMachine{ID: m.ID, Kind: k.OS + "/" + k.Arch + "/" + strings.Join(k.Platforms, "+"), Version: m.Version, Running: len(m.Running)}
+	c := contract.CompactMachine{ID: m.ID, Kind: k.OS + "/" + k.Arch + "/" + strings.Join(k.Platforms, "+"), Version: m.Version}
+	for _, a := range m.Running {
+		switch {
+		case a.Inactive:
+			c.ReleasePending++
+		case !a.Launching:
+			c.Running++
+		}
+	}
 	c.Personal = m.Inventory.Personal || m.Sample.Owner.Personal || m.Inventory.Chassis == "laptop"
 	var detail []string
 	switch {
@@ -162,6 +170,9 @@ func compactMachine(v contract.View, m contract.MachineView) contract.CompactMac
 		c.State = "busy"
 	default:
 		c.State = "idle"
+	}
+	if c.ReleasePending != 0 {
+		detail = append(detail, fmt.Sprintf("pending release (%d)", c.ReleasePending))
 	}
 	for _, d := range m.Inventory.Devices {
 		if d.Fault != "" {

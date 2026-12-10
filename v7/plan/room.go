@@ -166,6 +166,9 @@ func (p *pass) describe(m *machine, h *holder) {
 	}
 	v := &h.job.v.Variants[vi]
 	h.wholeHost = v.Exclusive && v.Cards == 0
+	if h.a.UnconfirmedCustody {
+		return
+	}
 	e := p.estimate(h.job, vi, m)
 	start := h.a.StartedAt
 	if start.IsZero() {
@@ -178,6 +181,10 @@ func (p *pass) describe(m *machine, h *holder) {
 		h.end, h.ends = later(start.Add(d), p.now), true
 	}
 }
+
+func (h *holder) unconfirmedCustody() bool { return h.a != nil && h.a.UnconfirmedCustody }
+
+func (h *holder) releasing() bool { return h.stopping && !h.unconfirmedCustody() }
 
 func (h *holder) class() string {
 	if h.a != nil {
@@ -667,7 +674,7 @@ func (p *pass) awaited(r *route) gone {
 	ends := func(h *holder) bool { return h.ends || p.reclaimable(r, h) }
 	var unbounded []*holder
 	for _, h := range m.holders {
-		if !ends(h) && !p.immovableInteractive(r, h) {
+		if !ends(h) && !h.unconfirmedCustody() && !p.immovableInteractive(r, h) {
 			unbounded = append(unbounded, h)
 		}
 	}

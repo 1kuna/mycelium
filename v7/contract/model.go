@@ -482,21 +482,23 @@ type MachineView struct {
 }
 
 type RunningAttempt struct {
-	Ref       AttemptRef
-	Variant   int // index into the job's variants
-	Machine   string
-	Devices   []string
-	Whole     bool // holds its devices whole (SharesDevice)
-	Cores     float64
-	Expected  map[string]uint64 // pool -> E at start
-	StartedAt time.Time
-	Launching bool // the worker has not reported a command start
-	Stopping  bool
-	StopAt    time.Time // when the stop began (zero unless Stopping)
-	Resumable bool
-	Backfill  bool // started as movable backfill behind a higher-ranked fence
-	LastSave  time.Time
-	Class     string
+	Ref                AttemptRef
+	Variant            int // index into the job's variants
+	Machine            string
+	Devices            []string
+	Whole              bool // holds its devices whole (SharesDevice)
+	Cores              float64
+	Expected           map[string]uint64 // pool -> E at start
+	StartedAt          time.Time
+	Launching          bool // the worker has not reported a command start
+	Stopping           bool
+	StopAt             time.Time // when the stop began (zero unless Stopping)
+	Inactive           bool      `json:",omitempty"` // execution authority has expired or ended, but the reservation remains
+	UnconfirmedCustody bool      `json:",omitempty"` // the bound worker cannot reconcile this reservation by omission
+	Resumable          bool
+	Backfill           bool // started as movable backfill behind a higher-ranked fence
+	LastSave           time.Time
+	Class              string
 }
 
 // JobView is one schedulable job as the planner sees it.

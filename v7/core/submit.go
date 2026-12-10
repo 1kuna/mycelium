@@ -444,7 +444,7 @@ func endStartWait(j *store.Job, now time.Time) {
 func capacityWait(code string) bool {
 	switch code {
 	case contract.ReasonWaitingForRoom, contract.ReasonBehindHigher, contract.ReasonFasterElsewhere,
-		contract.ReasonReleasing, contract.ReasonProjectLimit, contract.ReasonMachineOff:
+		contract.ReasonReleasing, contract.ReasonProjectLimit, contract.ReasonMachineOff, contract.ReasonCustodyUnconfirmed:
 		return true
 	}
 	return false

@@ -75,13 +75,8 @@ func (q *Queue) snapshot() contract.Snapshot {
 	current := map[string]*contract.RunningAttempt{}
 	for _, a := range q.attempts {
 		j := q.jobs[a.Ref.Job]
-		ra := contract.RunningAttempt{Ref: a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected,
-			StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Stopping: q.stopping(a), Resumable: a.Resumable, Backfill: a.Backfill, LastSave: a.LastSave, Class: a.Class}
-		if a.Stop != nil {
-			ra.StopAt = a.Stop.At
-		}
+		ra := q.attemptView(a)
 		if a.StartedAt != nil {
-			ra.StartedAt = *a.StartedAt
 			if j != nil && a.EndedAt == nil {
 				through := now
 				if a.ExpiredAt != nil {
@@ -108,6 +103,25 @@ func (q *Queue) snapshot() contract.Snapshot {
 	}
 	slices.SortFunc(s.Jobs, func(a, b contract.JobView) int { return compare(a.ID, b.ID) })
 	return s
+}
+
+// attemptView describes both current executions and reservations with no
+// execution authority. A check-in can infer release only for related custody.
+func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
+	inactive := !a.Executable()
+	v := contract.RunningAttempt{
+		Ref: a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected,
+		StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Stopping: q.stopping(a), Inactive: inactive,
+		UnconfirmedCustody: inactive && !q.machines[a.Machine].succeeds(a.Session),
+		Resumable:          a.Resumable, Backfill: a.Backfill, LastSave: a.LastSave, Class: a.Class,
+	}
+	if a.StartedAt != nil {
+		v.StartedAt = *a.StartedAt
+	}
+	if a.Stop != nil {
+		v.StopAt = a.Stop.At
+	}
+	return v
 }
 
 func compare(a, b string) int {
