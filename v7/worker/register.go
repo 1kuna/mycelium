@@ -31,10 +31,14 @@ func RegisterOff(ctx context.Context, api interface {
 	if err != nil {
 		return err
 	}
+	ledger, err := readLedger(custodyDir(n.StateRoot))
+	if err != nil {
+		return err
+	}
 	now := (contract.SystemClock{}).Now()
 	inv.Personal = true
 	reply, err := api.Checkin(ctx, contract.Checkin{
-		Machine: n.Host, Session: string(session), Version: version, Inventory: &inv,
+		Machine: n.Host, Session: string(session), Ledger: ledger, Version: version, Inventory: &inv,
 		Sample: contract.Sample{At: now, Owner: contract.OwnerPresence{Personal: true}, MemoryStale: true},
 	})
 	if err != nil || reply.Leaving {

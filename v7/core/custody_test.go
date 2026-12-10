@@ -467,6 +467,44 @@ func TestCustodyRejectsLedgerlessReinstall(t *testing.T) {
 	}
 }
 
+func TestRejectedReplacementLedgerDoesNotDelayFailover(t *testing.T) {
+	e := newEnv(t)
+	inv := inventory
+	c := contract.Checkin{Machine: "m1", Session: "s1", Ledger: "original", LedgerComplete: true, Inventory: &inv}
+	send := func() (contract.CheckinReply, error) {
+		c.Sample = contract.Sample{At: e.clock.Now(), Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}, FreeCPUs: 8}
+		return e.q.Checkin(e.ctx, c)
+	}
+	j := e.submit(spec("failover"))
+	if _, err := send(); err != nil {
+		t.Fatal(err)
+	}
+	e.tick()
+	r, err := send()
+	original := find(r, contract.ActStart)
+	if err != nil || original == nil {
+		t.Fatalf("missing original offer: %+v, %v", r, err)
+	}
+	c.Attempts = []contract.AttemptReport{running(original.Ref)}
+	if _, err := send(); err != nil {
+		t.Fatal(err)
+	}
+	c.Session, c.PreviousSession, c.Ledger = "new", "s1", "replacement"
+	c.Attempts = nil
+	for range 3 {
+		e.clock.Advance(machineLossGrace / 2)
+		if _, err := send(); code(err) != contract.CodeMachineCustodyMissing {
+			t.Fatalf("a replaced ledger was accepted: %v", err)
+		}
+		e.checkin("m2", "s2")
+		e.tick()
+	}
+	next := find(e.checkin("m2", "s2"), contract.ActStart)
+	if next == nil || next.Ref != (contract.AttemptRef{Job: j.ID, Attempt: original.Ref.Attempt + 1}) || !custodyHeld(e, original.Ref) {
+		t.Fatalf("peer offer/custody after rejected heartbeats: next=%+v original held=%v", next, custodyHeld(e, original.Ref))
+	}
+}
+
 func TestCustodyWaitsForTheBoundSession(t *testing.T) {
 	e := newEnv(t)
 	j := e.submit(spec("one session"))
@@ -605,6 +643,139 @@ func TestCustodyLeaveForgetsStoppedMachineAfterReplacement(t *testing.T) {
 	}
 	if got := e.job(j.ID); got.State != contract.StateSucceeded || got.Losses != 0 || !custodyHeld(e, original) {
 		t.Fatalf("leave changed the result or dropped the reservation: state %s, losses %d, held %t", got.State, got.Losses, custodyHeld(e, original))
+	}
+}
+
+func TestSettledReleaseByLedger(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		name := "recorded inventory"
+		if legacy {
+			name = "verified legacy release"
+		}
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			inv := inventory
+			inv.Containment = "cgroup-v2"
+			c := contract.Checkin{Machine: "m1", Session: "s1", Ledger: "original", LedgerComplete: true, Inventory: &inv}
+			if legacy {
+				c.Ledger = ""
+			}
+			send := func() contract.CheckinReply {
+				t.Helper()
+				c.Sample = contract.Sample{At: e.clock.Now(), Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}, FreeCPUs: 8}
+				reply, err := e.q.Checkin(e.ctx, c)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return reply
+			}
+			e.submit(spec("inventory"))
+			send()
+			e.tick()
+			offer := find(send(), contract.ActStart)
+			if offer == nil {
+				t.Fatal("no start offer")
+			}
+			ref := offer.Ref
+			c.Attempts = []contract.AttemptReport{running(ref)}
+			send()
+			e.clock.Advance(machineLossGrace)
+			e.checkin("m2", "s2")
+			e.tick()
+			if find(e.checkin("m2", "s2"), contract.ActStart) == nil {
+				t.Fatal("no replacement offer to settle the original")
+			}
+			c.Session, c.PreviousSession, c.Ledger = "successor", "intervening", "original"
+			c.Attempts = nil
+			if legacy {
+				c.PreviousSession = "s1"
+				send()
+				if !custodyHeld(e, ref) {
+					t.Fatal("successor omission dropped legacy custody without a receipt")
+				}
+				c.LegacyReleases = []contract.LegacyRelease{{Ref: ref, Session: "wrong"}}
+				send()
+				if !custodyHeld(e, ref) {
+					t.Fatal("legacy session mismatch dropped custody")
+				}
+				c.LegacyReleases[0].Session = "s1"
+				// An explicit report can rebind the attempt. Test the probe
+				// withholding a receipt with an omitted attempt instead.
+			} else {
+				c.Attempts = []contract.AttemptReport{{Ref: ref, Phase: contract.PhaseRecovering}}
+				send()
+				if !custodyHeld(e, ref) {
+					t.Fatal("a reported unresolved attempt lost custody")
+				}
+			}
+			e.reopen()
+			c.Attempts = nil
+			c.LedgerComplete = false
+			send()
+			if !custodyHeld(e, ref) {
+				t.Fatal("an incomplete ledger dropped the reservation")
+			}
+			c.LedgerComplete = true
+			reset := c
+			reset.Ledger = "reinstalled"
+			if _, err := e.q.Checkin(e.ctx, reset); code(err) != contract.CodeMachineCustodyMissing {
+				t.Fatalf("ledgerless reinstall reused the old machine ID: %v", err)
+			}
+			foreign := c
+			foreign.Machine = "another-machine"
+			if _, err := e.q.Checkin(e.ctx, foreign); err != nil || !custodyHeld(e, ref) {
+				t.Fatalf("another machine changed custody: %v", err)
+			}
+			send()
+			e.reopen()
+			if custodyHeld(e, ref) {
+				t.Fatal("the original ledger did not durably release the settled attempt")
+			}
+			if err := e.complete("m1", "successor", ref, true, "", nil); !errors.Is(err, contract.ErrStale) {
+				t.Fatalf("release changed the result fence: %v", err)
+			}
+		})
+	}
+}
+
+func TestIncompleteLedgerWithholdsStartAndAcceptsRelease(t *testing.T) {
+	e := newEnv(t)
+	inv := inventory
+	c := contract.Checkin{Machine: "m1", Session: "s1", Ledger: "original", LedgerComplete: true, Inventory: &inv}
+	send := func() contract.CheckinReply {
+		t.Helper()
+		c.Sample = contract.Sample{At: e.clock.Now(), Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}, FreeCPUs: 8}
+		r, err := e.q.Checkin(e.ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	e.submit(spec("first"))
+	send()
+	e.tick()
+	first := find(send(), contract.ActStart)
+	if first == nil {
+		t.Fatal("missing initial start")
+	}
+	e.submit(spec("second"))
+	e.tick()
+	c.LedgerComplete = false
+	c.Attempts = []contract.AttemptReport{{Ref: first.Ref, Phase: contract.PhaseReleased}}
+	if got := send(); find(got, contract.ActStart) != nil || custodyHeld(e, first.Ref) {
+		t.Fatalf("incomplete check-in withheld release or sent a new start: %+v", got)
+	}
+	e.checkin("m2", "s2")
+	e.tick()
+	if second := find(e.checkin("m2", "s2"), contract.ActStart); second == nil || second.Ref == first.Ref {
+		t.Fatalf("the incomplete worker stranded a job with a healthy peer available: %+v", second)
+	}
+	e.submit(spec("after recovery"))
+	c.Attempts = nil
+	c.LedgerComplete = true
+	e.tick()
+	if second := find(send(), contract.ActStart); second == nil || second.Ref == first.Ref {
+		t.Fatalf("ledger recovery did not let the second job start: %+v", second)
 	}
 }
 

@@ -108,6 +108,7 @@ type Attempt struct {
 	Ref           contract.AttemptRef              `json:"ref"`
 	Machine       string                           `json:"machine"`
 	Session       string                           `json:"session"`
+	Ledger        string                           `json:"ledger,omitempty"` // custody inventory at the first start offer
 	Variant       int                              `json:"variant"`
 	VariantKey    string                           `json:"variant_key"`
 	Target        contract.ExecutionTarget         `json:"target"`
@@ -136,6 +137,7 @@ type Attempt struct {
 	Outcome           contract.Outcome             `json:"outcome,omitempty"`
 	Cause             *contract.Cause              `json:"cause,omitempty"`
 	Released          bool                         `json:"released,omitempty"`
+	ReleaseSource     string                       `json:"release_source,omitempty"`
 	Kept              contract.FileManifest        `json:"kept,omitempty"`
 	ResultTransferred bool                         `json:"result_transferred,omitempty"` // the queue committed an ephemeral attempt result
 	Deletion          *contract.DeletionReceipt    `json:"deletion,omitempty"`
@@ -192,6 +194,7 @@ func SubmissionID(project, key string) string { return project + "\x00" + key }
 type Machine struct {
 	ID             string             `json:"id"`
 	Session        string             `json:"session,omitempty"`
+	Ledger         string             `json:"ledger,omitempty"`
 	Previous       []string           `json:"previous_sessions,omitempty"` // sessions Session took over that custody may still name; see core.Checkin
 	Version        string             `json:"version,omitempty"`
 	Inventory      contract.Inventory `json:"inventory"`

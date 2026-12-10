@@ -266,6 +266,7 @@ type fakeRunner struct {
 	// What the last Adopt was given: the log writer and the bytes it held.
 	adoptLogs io.Writer
 	adoptFrom int64
+	exited    func(contract.Custody) bool
 	// waiting: main hasn't begun when the tree starts (sidecars not ready)
 	waiting bool
 	// recorded, when set, is signalled once a start's custody is on disk;
@@ -315,6 +316,10 @@ func (r *fakeRunner) Adopt(_ context.Context, c contract.Custody, logs io.Writer
 		return p, nil
 	}
 	return nil, errors.New("tree gone")
+}
+
+func (r *fakeRunner) Exited(c contract.Custody) bool {
+	return r.exited != nil && r.exited(c)
 }
 
 func (r *fakeRunner) count() int {

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -619,6 +620,162 @@ func TestRestartKeepsALaunchInEveryPhase(t *testing.T) {
 				t.Fatalf("custody after the relaunch: %+v %v", recs, err)
 			}
 		})
+	}
+}
+
+type liveQualification struct {
+	fakeEnvs
+	started chan contract.Custody
+}
+
+func (e liveQualification) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
+	if err := os.Mkdir(r.QualificationRoot, 0700); err != nil {
+		return contract.Activation{}, err
+	}
+	c := contract.Custody{Ref: contract.AttemptRef{Job: "env-check"}, Leader: 42, Birth: "first",
+		Dirs: contract.AttemptDirs{Root: r.QualificationRoot}}
+	data, err := json.Marshal(c)
+	if err == nil {
+		err = os.WriteFile(filepath.Join(r.QualificationRoot, ".myce-build-step.json"), data, 0600)
+	}
+	if err != nil {
+		return contract.Activation{}, err
+	}
+	e.started <- c
+	// The old worker goes away without its supervised tree exiting.
+	<-ctx.Done()
+	return contract.Activation{}, ctx.Err()
+}
+
+func TestUpgradeDuringQualificationRetainsCustody(t *testing.T) {
+	for _, cancelled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("cancelled=%t", cancelled), func(t *testing.T) {
+			h := newHarness(t)
+			h.api.custodyProofs = true
+			check := liveQualification{started: make(chan contract.Custody, 1)}
+			h.w.cfg.Envs = check
+			h.api.push(contract.CheckinReply{CustodyProofs: true, Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.Check = true })}})
+			h.cycle()
+			var custody contract.Custody
+			select {
+			case custody = <-check.started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("qualification did not start")
+			}
+			h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
+			h.w.upgrade(h.ctx, &contract.ReleaseTarget{Version: "v7-next"})
+			var exited atomic.Bool
+			probed := make(chan contract.Custody, 1)
+			h.runner.exited = func(c contract.Custody) bool {
+				select {
+				case probed <- c:
+				default:
+				}
+				return exited.Load() && c == custody
+			}
+			h.restart()
+			if cancelled {
+				h.api.push(contract.CheckinReply{CustodyProofs: true, Stale: []contract.AttemptRef{ref1}})
+			}
+			h.cycle()
+			select {
+			case got := <-probed:
+				if got != custody {
+					t.Fatalf("wrong qualification custody: %+v", got)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the successor did not inspect the old tree")
+			}
+			if r, ok := h.report(ref1); !ok || r.Phase != contract.PhaseStaging || h.runner.count() != 0 {
+				t.Fatalf("handoff released or replayed a live qualification: %+v", r)
+			}
+			exited.Store(true)
+			if cancelled {
+				h.until(func() bool {
+					r, ok := h.report(ref1)
+					return ok && r.Phase == contract.PhaseReleased
+				}, true)
+				if h.runner.count() != 0 {
+					t.Fatal("cancelled attempt replayed after exit")
+				}
+			} else {
+				h.until(h.phase(ref1, contract.PhaseRunning), true)
+				if h.runner.count() != 1 {
+					t.Fatal("attempt did not replay once after exit")
+				}
+			}
+		})
+	}
+}
+
+func TestUpgradeKeepsCustodyLockUntilReexec(t *testing.T) {
+	h := newHarness(t)
+	h.stop()
+	h.w.wg.Wait()
+	cfg := h.config()
+	cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
+	restart := errors.New("restart reached")
+	cfg.Restart = func() error {
+		if lock, err := lockCustody(cfg.Node.StateRoot); err == nil {
+			lock.Close()
+			t.Error("another worker took custody before re-exec")
+		}
+		return restart
+	}
+	w, err := newWorker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() { cancel(); w.wg.Wait() })
+	h.api.push(contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "v7-next"}})
+	if err := w.run(ctx); !errors.Is(err, restart) {
+		t.Fatalf("worker returned before restart: %v", err)
+	}
+}
+
+func TestRecoveredLaunchWaitsForCompleteLedger(t *testing.T) {
+	h := newHarness(t)
+	h.cycle()
+	launch := *start(ref1).Launch
+	rec := record{Ref: ref1, Session: h.w.session, Launch: launch, Granted: h.clock.Now(), Dirs: attemptDirs(h.root, "job-1-1")}
+	if err := writeRecord(h.root, rec); err != nil {
+		t.Fatal(err)
+	}
+	h.restart()
+	marker := filepath.Join(custodyDir(h.root), ledgerName)
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	h.cycle()
+	if h.api.last().LedgerComplete || h.runner.count() != 0 {
+		t.Fatal("incomplete check-in admitted a recovered launch")
+	}
+	if err := writeAtomic(marker, []byte(h.w.ledger)); err != nil {
+		t.Fatal(err)
+	}
+	h.until(h.phase(ref1, contract.PhaseRunning), true)
+	if h.runner.count() != 1 {
+		t.Fatal("recovery did not start the attempt exactly once")
+	}
+}
+
+func TestLegacyQualificationIgnoresCleanedWork(t *testing.T) {
+	h := newHarness(t)
+	h.w.cfg.Node.CacheRoot = t.TempDir()
+	root := filepath.Join(h.w.cfg.Node.CacheRoot, "environments", ".check-interrupted")
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	a := h.w.newAttempt(contract.Launch{Ref: ref1}, record{Dirs: attemptDirs(h.root, "job-1-1")})
+	if err := h.w.checkLegacyQualification(a); err != nil {
+		t.Fatalf("an empty legacy work directory blocked recovery: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(root, ".tmp"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.w.checkLegacyQualification(a); err == nil {
+		t.Fatal("a possibly live legacy qualification was treated as cleaned")
 	}
 }
 

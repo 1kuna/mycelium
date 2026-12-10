@@ -521,33 +521,40 @@ func (m *machine) stopped(job string) *contract.Directive {
 // exit ends job's attempt: outputs are uploaded, then the result is
 // completed. A nonzero code after a stop is the planned stop's end; any
 // other nonzero code is the command's own failure.
-func (m *machine) exit(job string, code int, outputs map[string]string) error {
+func (m *machine) exit(job string, exitCode int, outputs map[string]string) error {
 	m.f.t.Helper()
 	a := m.attempt(job)
 	if a == nil {
 		m.f.t.Fatalf("%s holds no attempt of %s", m.id, job)
 	}
-	res := contract.AttemptResult{Ref: a.ref, Machine: m.id, Session: m.session, ExitCode: &code, Released: true, Run: cmp.Or(a.run, time.Minute), StartedAt: a.began,
+	res := contract.AttemptResult{Ref: a.ref, Machine: m.id, Session: m.session, ExitCode: &exitCode, Released: true, Run: cmp.Or(a.run, time.Minute), StartedAt: a.began,
 		Peaks: map[string]contract.PoolPeak{"ram": {Bytes: a.foot, Clean: true}}}
 	switch {
-	case a.stop != nil && code != 0:
+	case a.stop != nil && exitCode != 0:
 		res.Outcome, res.Cause = contract.OutcomePlanned, &contract.Cause{Operation: "stop", Class: "planned", Code: string(a.stop.Cause)}
 		if a.stop.Cause == contract.StopCancel {
 			res.Outcome = contract.OutcomeCancelled
 		}
-	case code == 0:
+	case exitCode == 0:
 		res.Success, res.Outcome = true, contract.OutcomeAccepted
 		res.Outputs = contract.FileManifest{}
 		for name, data := range outputs {
 			res.Outputs[name] = m.f.put(data)
 		}
 	default:
-		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "command", Class: "command_exit", ExitCode: &code}
+		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "command", Class: "command_exit", ExitCode: &exitCode}
 	}
 	err := m.c.Complete(m.f.ctx, res)
-	if err == nil {
+	switch {
+	case err == nil:
 		m.mu.Lock()
 		a.phase = contract.PhaseExited
+		m.mu.Unlock()
+	case code(err) == contract.CodeRequestStale:
+		// The simulated tree exited. A fenced result still needs an
+		// exact release report during the next check-in.
+		m.mu.Lock()
+		a.phase = contract.PhaseReleased
 		m.mu.Unlock()
 	}
 	return err

@@ -107,6 +107,8 @@ type machine struct {
 	reported    int // attempts listed by the last check-in
 	lost        bool
 
+	custodyIncomplete bool // the worker can report exact custody but cannot accept starts
+
 	prewarm            bool
 	publicEnvironments bool
 	environments       map[string]contract.EnvironmentPreparation
