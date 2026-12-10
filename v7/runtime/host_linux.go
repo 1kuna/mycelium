@@ -98,6 +98,8 @@ func (h linuxHost) admit(p *plan) error {
 	switch {
 	case h.enforcer == "":
 		return fmt.Errorf("runtime: this host has no kernel boundary for the token file: install bubblewrap or enable Landlock")
+	case p.Overlay != nil && h.enforcer != "bwrap":
+		return fmt.Errorf("runtime: environment overlay requires bubblewrap")
 	case h.enforcer == "landlock" && p.Policy.Sandbox && !p.Policy.Network && len(p.Policy.Ports) > 0:
 		return fmt.Errorf("runtime: offline sidecars need a network namespace, which this host refuses")
 	}
@@ -188,6 +190,9 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 		}
 		bound = append(append([]string{}, pol.Read...), pol.Write...)
 		a = append(a, rootLinks("/", bound)...)
+		if p.Overlay != nil {
+			a = append(a, "--bind", p.Overlay.Image, p.Overlay.Image)
+		}
 	} else {
 		a = append(a, "--dev-bind", "/", "/")
 	}
@@ -201,6 +206,20 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 		} else {
 			a = append(a, "--ro-bind", "/dev/null", h)
 		}
+	}
+	if p.Overlay != nil {
+		// Older bubblewrap supports mount helpers through namespace-local
+		// capabilities. The helper drops them before it execs the launcher.
+		if pol.Sandbox {
+			// The PID sandbox's proc mount can put its launcher in a
+			// different user namespace from the mount namespace owner.
+			// Create the overlay first, then bind it in the normal sandbox.
+			launcher = append(append(a, "--"), launcher...)
+			a = []string{pol.Tool, "--die-with-parent", "--unshare-user", "--dev-bind", "/", "/"}
+		}
+		a = append(a, "--cap-add", "CAP_SYS_ADMIN", "--cap-add", "CAP_DAC_OVERRIDE",
+			"--cap-add", "CAP_FOWNER", "--cap-add", "CAP_SETPCAP")
+		launcher = append([]string{p.Exe, childArg, "overlay", p.Overlay.Image, p.Overlay.Root}, launcher...)
 	}
 	return append(append(a, "--"), launcher...), nil
 }

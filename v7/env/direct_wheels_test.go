@@ -11,9 +11,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pelletier/go-toml/v2"
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 )
 
 type wheelTransport func(*http.Request) (*http.Response, error)
@@ -70,7 +72,8 @@ func TestDirectWheelCache(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			c := New(t.TempDir(), nil, nil).(*Cache).public
+			clock := contract.NewFakeClock(time.Unix(1_000_000, 0))
+			c := New(t.TempDir(), nil, nil, clock).(*Cache).public
 			scratch := t.TempDir()
 			f, err := c.openDirectWheel(t.Context(), wheel, scratch)
 			if errors.Is(err, contract.ErrPublicEnvironment) != tc.permanent || (err == nil) != tc.success {
@@ -83,6 +86,7 @@ func TestDirectWheelCache(t *testing.T) {
 				}
 			} else {
 				f.Close()
+				clock.Advance(time.Hour)
 				f, err = c.openDirectWheel(t.Context(), wheel, scratch)
 				if err != nil {
 					t.Fatal(err)
@@ -91,6 +95,9 @@ func TestDirectWheelCache(t *testing.T) {
 				f.Close()
 				if err != nil || string(b) != payload || downloads != 2 {
 					t.Fatalf("cached wheel: bytes=%q, downloads=%d, err=%v", b, downloads, err)
+				}
+				if info, err := os.Stat(cached); err != nil || !info.ModTime().Equal(clock.Now()) {
+					t.Fatalf("cached wheel recency did not use the injected clock: %v, %v", info, err)
 				}
 			}
 			if entries, err := os.ReadDir(scratch); err != nil || len(entries) != 0 {
@@ -158,7 +165,8 @@ archive = {url = %q, hashes = {sha256 = %q}}
 		}
 		return nil
 	}}
-	cache := New(t.TempDir(), nil, runner).(*Cache)
+	sweep := files.NewSweeper()
+	cache := New(t.TempDir(), sweep, runner, contract.SystemClock{}).(*Cache)
 	if _, err := cache.Prepare(t.Context(), req); !errors.Is(err, contract.ErrPublicEnvironment) {
 		t.Fatalf("public build did not fall back: %v", err)
 	}
@@ -169,5 +177,26 @@ archive = {url = %q, hashes = {sha256 = %q}}
 	if err != nil || !slices.Equal(scopes, []string{contract.RetainedPublicDownloads}) ||
 		!slices.Equal(artifacts, []string{"wheel:sha256:" + digest}) {
 		t.Fatalf("partial retention: %v, %v, %v", scopes, artifacts, err)
+	}
+	// A wheel can belong to another live recipe after this failed build's
+	// recipe is eligible for reclamation. Keep the original receipt's
+	// provenance until the corresponding bytes actually go away.
+	sweep.SetNeeded(map[string]string{publicWheelDir + "/" + digest: "experiment"})
+	if err := sweep.Trim(t.Context(), cache.root, true); err != nil {
+		t.Fatal(err)
+	}
+	_, artifacts, err = PublicRetention(cache.root, req.Recipe.Key)
+	if err != nil || !slices.Equal(artifacts, []string{"wheel:sha256:" + digest}) {
+		t.Fatalf("sweep lost the surviving wheel from its receipt: %v, %v", artifacts, err)
+	}
+	sweep.SetNeeded(nil)
+	for range 2 {
+		if err := sweep.Trim(t.Context(), cache.root, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, artifacts, err = PublicRetention(cache.root, req.Recipe.Key)
+	if err != nil || len(artifacts) != 0 || exists(filepath.Join(cache.public.root, wheelUsesDir, req.Recipe.Key)) {
+		t.Fatalf("removed wheel left retention evidence: %v, %v", artifacts, err)
 	}
 }

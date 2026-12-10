@@ -10,50 +10,134 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
-func (c *Cache) privateView(ctx context.Context, source, dest string, bytes uint64) (_ contract.EnvironmentView, err error) {
-	start := time.Now()
-	if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
-		return contract.EnvironmentView{}, err
+func (c *Cache) privateView(ctx context.Context, source string, req contract.EnvRequest, m marker) (_ contract.Activation, err error) {
+	start := c.clock.Now()
+	dest := req.ViewRoot
+	parent := filepath.Dir(dest)
+	if err := os.MkdirAll(parent, 0700); err != nil {
+		return contract.Activation{}, err
 	}
 	if _, err := os.Lstat(dest); !errors.Is(err, fs.ErrNotExist) {
-		return contract.EnvironmentView{}, fmt.Errorf("attempt environment path already exists or is inaccessible")
+		return contract.Activation{}, fmt.Errorf("attempt environment path already exists or is inaccessible")
 	}
+	release := func() {}
 	defer func() {
 		if err != nil {
-			err = errors.Join(err, os.RemoveAll(dest))
+			err = errors.Join(err, removeView(dest))
 		}
+		release()
 	}()
+	actFor := func(path, method string) contract.Activation {
+		act := activation(path, m)
+		act.View = &contract.EnvironmentView{Method: method, Duration: c.clock.Now().Sub(start)}
+		return act
+	}
+	if runner, ok := c.run.(interface {
+		PrepareOverlay(context.Context, contract.EnvironmentOverlay, string) bool
+	}); ok {
+		view := contract.EnvironmentOverlay{Image: source, Root: dest}
+		if runner.PrepareOverlay(ctx, view, req.Isolation) {
+			c.setCopyBytes(m.Key, 0)
+			act := actFor(source, "overlayfs")
+			act.Overlay = &view
+			return act, ctx.Err()
+		}
+		if err := removeView(dest); err != nil {
+			return contract.Activation{}, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return contract.Activation{}, err
+	}
 	method := clonePublicTree(ctx, source, dest)
 	if err := ctx.Err(); err != nil {
-		return contract.EnvironmentView{}, err
+		return contract.Activation{}, err
 	}
 	if method == "" {
 		if err := os.RemoveAll(dest); err != nil {
-			return contract.EnvironmentView{}, err
+			return contract.Activation{}, err
 		}
 		if c.sweep != nil {
-			if err := c.sweep.Need(ctx, filepath.Dir(dest), bytes); err != nil {
-				return contract.EnvironmentView{}, err
+			bytes, err := copyBudget(ctx, source, parent)
+			if err != nil {
+				return contract.Activation{}, err
 			}
+			c.setCopyBytes(m.Key, bytes)
+			done, err := c.sweep.Reserve(ctx, parent, bytes+min(req.MinScratch, math.MaxUint64-bytes))
+			if err != nil {
+				return contract.Activation{}, err
+			}
+			// Keep the reservation until a failed copy has been cleaned up.
+			release = done
 		}
 		if err := copyPublicTree(ctx, source, dest); err != nil {
-			return contract.EnvironmentView{}, err
+			return contract.Activation{}, err
 		}
 		method = "copy"
+	} else {
+		c.setCopyBytes(m.Key, 0)
 	}
 	if err := relocatePython(ctx, dest, source, dest); err != nil {
-		return contract.EnvironmentView{}, err
+		return contract.Activation{}, err
 	}
-	return contract.EnvironmentView{Method: method, Duration: time.Since(start)}, ctx.Err()
+	return actFor(dest, method), ctx.Err()
+}
+
+// The overlay driver may leave its internal work directory mode 000.
+func removeView(dest string) error {
+	if err := os.Chmod(filepath.Join(dest, "work", "work"), 0700); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return os.RemoveAll(dest)
+}
+
+// A fallback writes full files, including formerly sparse and shared input
+// blocks. Round each file up and allow a block per entry for metadata.
+func copyBudget(ctx context.Context, source, volume string) (uint64, error) {
+	block, err := localfs.AllocationUnit(volume)
+	if err != nil {
+		return 0, err
+	}
+	var total uint64
+	err = filepath.WalkDir(source, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		cost := block
+		if entry.Type().IsRegular() {
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			cost += (uint64(info.Size()) + block - 1) / block * block
+		}
+		total += min(cost, math.MaxUint64-total)
+		return nil
+	})
+	return total, err
+}
+
+func (c *Cache) setCopyBytes(key string, bytes uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if bytes == 0 {
+		delete(c.copySizes, key)
+	} else {
+		c.copySizes[key] = bytes
+	}
 }
 
 func copyPublicTree(ctx context.Context, source, dest string) error {

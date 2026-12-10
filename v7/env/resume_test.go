@@ -164,7 +164,7 @@ func TestInterruptedUVInstallRebuildsFromCleanDirectory(t *testing.T) {
 		}
 		return os.WriteFile(filepath.Join(s.Workdir, payload), []byte("complete\n"), 0600)
 	}
-	c := New(t.TempDir(), nil, r).(*Cache)
+	c := New(t.TempDir(), nil, r, contract.SystemClock{}).(*Cache)
 	key := RecipeKey(req.Recipe)
 	dir := c.envDir(key)
 	if err := os.MkdirAll(filepath.Join(dir, dist), 0700); err != nil {
@@ -196,7 +196,7 @@ func TestInterruptedUVInstallRebuildsFromCleanDirectory(t *testing.T) {
 func TestPublishedUVCacheMigration(t *testing.T) {
 	req := uvRecipe(t)
 	r := &stepRunner{}
-	c := New(t.TempDir(), nil, r).(*Cache)
+	c := New(t.TempDir(), nil, r, contract.SystemClock{}).(*Cache)
 	key := RecipeKey(req.Recipe)
 	valid := strings.Repeat("a", 64)
 	for _, id := range []string{key, valid} {
@@ -261,7 +261,7 @@ func TestPublishedUVCacheMigration(t *testing.T) {
 func TestBuildStepCustodyPrecedesTheStep(t *testing.T) {
 	req := uvRecipe(t)
 	r := &stepRunner{}
-	c := New(t.TempDir(), nil, r).(*Cache)
+	c := New(t.TempDir(), nil, r, contract.SystemClock{}).(*Cache)
 	if _, err := c.Prepare(t.Context(), req); err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +276,7 @@ func TestBuildWaitsForAStepAPreviousWorkerLeftRunning(t *testing.T) {
 	req := uvRecipe(t)
 	orphan := &scriptedProc{done: make(chan contract.Exit, 1)}
 	r := &stepRunner{orphan: orphan}
-	c := New(t.TempDir(), nil, r).(*Cache)
+	c := New(t.TempDir(), nil, r, contract.SystemClock{}).(*Cache)
 	key := RecipeKey(req.Recipe)
 	partial := c.envDir(key)
 	if err := os.MkdirAll(partial, 0o700); err != nil {
@@ -307,7 +307,7 @@ func TestBuildWaitsForAStepAPreviousWorkerLeftRunning(t *testing.T) {
 func TestFailedBuildStartsCleanAndLeftoversAreSweepable(t *testing.T) {
 	req := uvRecipe(t)
 	r := &stepRunner{fail: true}
-	c := New(t.TempDir(), nil, r).(*Cache)
+	c := New(t.TempDir(), nil, r, contract.SystemClock{}).(*Cache)
 	if _, err := c.Prepare(t.Context(), req); err == nil {
 		t.Fatal("a failed step built")
 	}
@@ -337,7 +337,7 @@ func TestFailedBuildStartsCleanAndLeftoversAreSweepable(t *testing.T) {
 }
 
 func TestRetiredEnvironmentPruningWaitsForCustody(t *testing.T) {
-	c := New(t.TempDir(), nil, &stepRunner{}).(*Cache)
+	c := New(t.TempDir(), nil, &stepRunner{}, contract.SystemClock{}).(*Cache)
 	key := RecipeKey(uvRecipe(t).Recipe)
 	retired := filepath.Join(c.root, retiredEnvsDir)
 	ready := filepath.Join(retired, key)

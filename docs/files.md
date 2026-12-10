@@ -119,14 +119,14 @@ their full retention.
 tree and custody payload after the queue accepts the result. This includes
 staged source, inputs, models, outputs, checkpoints, scratch, logs and
 attempt-private environments. A verified public wheel environment can be
-reused on macOS and Linux. The job activates a private copy-on-write view
-or a private full copy, both deleted with the attempt. Shared images and
-wheels follow the worker's normal disk retention.
+reused on macOS and Linux. The job activates a private Linux overlay,
+filesystem clone, or full copy. The worker deletes the view with the
+attempt. Shared images and wheels follow the worker's normal disk retention.
 In `myce status JOB_ID --json`, check `worker_data_deletions[ATTEMPT]` for
 `verified: true` and the `removed` scopes. `retained_artifacts` lists the
 environment key and each retained wheel SHA-256, including verified downloads
 from a preparation that fell back to an attempt-local build.
-`environment_view` reports the copy method and preparation time in nanoseconds.
+`environment_view` reports the view method and preparation time in nanoseconds.
 The worker unlinks the files. Queue and NAS copies follow their normal retention.
 
 ## Resumable jobs

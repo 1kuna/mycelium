@@ -148,6 +148,10 @@ func (r *route) sizeHost() {
 		r.cores = float64(v.CPUCores)
 	}
 	r.scratch = clampBytes(v.MinScratch)
+	if r.j.v.Ephemeral && v.RetainsPublicEnvironment(r.m.v) {
+		copyBytes := clampBytes(r.m.v.PublicCopyBytes[v.Environment.Key])
+		r.scratch += min(copyBytes, math.MaxInt64-r.scratch)
+	}
 	r.wholeHost = v.Exclusive && v.Cards == 0
 	lane, _ := r.m.v.Inventory.Lane(v.Target)
 	r.guestRAM = lane.RAMPool

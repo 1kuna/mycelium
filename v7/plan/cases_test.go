@@ -813,3 +813,25 @@ func TestScratchHoldRequestsWorkerReclamation(t *testing.T) {
 		t.Fatalf("after reclamation: starts %v, disk demand %v", p.Starts, p.DiskNeed)
 	}
 }
+
+func TestEphemeralViewCopyAddsToScratchAndReservesAcrossStarts(t *testing.T) {
+	m := node("a", 8, 64)
+	m.PublicWheelViews = true
+	m.PublicCopyBytes = map[string]uint64{"recipe": 5 * gb}
+	m.Sample.Disk[0].FreeBytes = 50 * gb
+	a, b := cpuJob("a", 2, 4), cpuJob("b", 2, 4)
+	for _, j := range []*contract.JobView{&a, &b} {
+		j.Ephemeral = true
+		j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "recipe", PublicWheelViews: true}
+		j.Variants[0].MinScratch = gb
+	}
+	p := planChecked(t, snapshot([]contract.MachineView{m}, a, b))
+	if len(p.Starts) != 1 || p.DiskNeed[m.ID] != 6*gb {
+		t.Fatalf("two 6 GiB demands on 10 GiB above the floor: starts=%v disk=%v", p.Starts, p.DiskNeed)
+	}
+	delete(m.PublicCopyBytes, "recipe")
+	p = planChecked(t, snapshot([]contract.MachineView{m}, a, b))
+	if len(p.Starts) != 2 {
+		t.Fatalf("both jobs fit when no copy is needed: starts=%v", p.Starts)
+	}
+}

@@ -109,6 +109,7 @@ type machine struct {
 
 	prewarm          bool
 	publicWheelViews bool
+	publicCopyBytes  map[string]uint64
 	environments     map[string]contract.EnvironmentPreparation
 }
 

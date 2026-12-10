@@ -56,6 +56,8 @@ the attempt because they depend on that attempt's inputs, device or custody.
 Eligible ephemeral Python locks go through the same preparation path.
 The worker verifies uv's public wheel resolution before publishing the cache.
 If admission fails, the worker prepares the environment inside the attempt.
+When a view needs a full copy, the worker reserves space above the disk floor
+and reports the measured demand so later grants can account for it.
 
 A head fences the room it needs at its earliest estimated start only if the
 current readings show a fit after the required releases. A route that

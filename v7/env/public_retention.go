@@ -35,11 +35,25 @@ func PublicRetention(root, key string) (retained, artifacts []string, err error)
 	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, nil, err
 	}
-	entries, err := os.ReadDir(filepath.Join(root, wheelUsesDir, key))
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	wheels, err := retainedWheelDigests(root, key)
+	if err != nil {
 		return nil, nil, err
 	}
-	wheels := 0
+	if len(wheels) > 0 {
+		retained = append(retained, contract.RetainedPublicDownloads)
+		for _, digest := range wheels {
+			artifacts = append(artifacts, "wheel:sha256:"+digest)
+		}
+	}
+	return retained, artifacts, nil
+}
+
+func retainedWheelDigests(root, key string) ([]string, error) {
+	entries, err := os.ReadDir(filepath.Join(root, wheelUsesDir, key))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	var wheels []string
 	for _, entry := range entries {
 		digest := entry.Name()
 		if !wheelDigest.MatchString(digest) {
@@ -47,15 +61,11 @@ func PublicRetention(root, key string) (retained, artifacts []string, err error)
 		}
 		info, err := os.Lstat(filepath.Join(root, publicWheelDir, digest))
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return nil, nil, err
+			return nil, err
 		}
 		if info != nil && info.Mode().IsRegular() {
-			wheels++
-			artifacts = append(artifacts, "wheel:sha256:"+digest)
+			wheels = append(wheels, digest)
 		}
 	}
-	if wheels > 0 {
-		retained = append(retained, contract.RetainedPublicDownloads)
-	}
-	return retained, artifacts, nil
+	return wheels, nil
 }

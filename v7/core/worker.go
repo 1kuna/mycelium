@@ -192,6 +192,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	if roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || m.awaitingRAM(m.sample) != m.awaitingRAM(c.Sample) ||
 		!maps.Equal(m.workerStops, workerStops) || !slices.Equal(m.ready, c.Ready) ||
 		m.prewarm != c.Prewarm || m.publicWheelViews != c.PublicWheelViews ||
+		!maps.Equal(m.publicCopyBytes, c.PublicCopyBytes) ||
 		!sameEnvironments(m.environments, c.Environments) {
 		q.kickLocked()
 	}
@@ -205,6 +206,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
 	m.prewarm, m.environments = c.Prewarm, c.Environments
 	m.publicWheelViews = c.PublicWheelViews
+	m.publicCopyBytes = c.PublicCopyBytes
 	for _, r := range c.Attempts {
 		if a := q.attempts[store.AttemptID(r.Ref)]; a != nil && a.Session == c.Session && r.ApplicationProgress != nil {
 			a.App = retainProgress(a.App, *r.ApplicationProgress, now)

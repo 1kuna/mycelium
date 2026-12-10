@@ -13,17 +13,19 @@ import (
 // fixed disk number: every cache and store shares the room above it, none
 // has a size of its own, and any of them that needs room asks here.
 type sweeper struct {
-	pass   sync.Mutex // one pass at a time
-	mu     sync.RWMutex
-	owners []contract.Evictable
-	needed map[string]string // current keys protected by the queue
-	disk   func(string) (free, total uint64, err error)
+	pass     sync.Mutex // one pass at a time
+	admit    sync.Mutex // serialize space checks that create a reservation
+	mu       sync.RWMutex
+	owners   []contract.Evictable
+	needed   map[string]string // current keys protected by the queue
+	disk     func(string) (free, total uint64, err error)
+	reserved map[uint64]uint64 // in-flight writes by filesystem device
 }
 
 // NewSweeper returns the machine's sweep. It decides by need and recency,
 // never by elapsed time, so it reads no clock.
 func NewSweeper() contract.Sweeper {
-	return &sweeper{disk: usage}
+	return &sweeper{disk: usage, reserved: map[uint64]uint64{}}
 }
 
 // SetNeeded publishes the latest cache keys protected by the queue.
@@ -47,10 +49,48 @@ var ErrNoRoom = errors.New("not enough disk above the floor")
 // Running, queued and registered extension references are protected.
 // Bytes 0 restores the floor.
 func (s *sweeper) Need(ctx context.Context, volume string, bytes uint64) error {
+	dev, err := device(volume)
+	if err != nil {
+		return err
+	}
 	return s.sweep(ctx, volume, func(free, total uint64) bool {
 		floor := Floor(total)
-		return free >= floor && free-floor >= bytes
+		s.mu.RLock()
+		reserved := s.reserved[dev]
+		s.mu.RUnlock()
+		return free >= floor && free-floor >= reserved && free-floor-reserved >= bytes
 	}, true)
+}
+
+// Reserve retains the admission charge until the writer returns. At that
+// point statfs accounts for the bytes it actually wrote.
+func (s *sweeper) Reserve(ctx context.Context, path string, bytes uint64) (func(), error) {
+	s.admit.Lock()
+	defer s.admit.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	dev, err := device(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.Need(ctx, path, bytes); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	if s.reserved == nil {
+		s.reserved = map[uint64]uint64{}
+	}
+	s.reserved[dev] += bytes
+	s.mu.Unlock()
+	return sync.OnceFunc(func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.reserved[dev] -= bytes
+		if s.reserved[dev] == 0 {
+			delete(s.reserved, dev)
+		}
+	}), nil
 }
 
 // Trim is best effort. Only foreground writes are refused for lack of room.

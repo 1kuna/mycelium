@@ -409,13 +409,17 @@ func (fakeEnvs) Ready(contract.Inventory) []string             { return []string
 func (fakeEnvs) Release(...string)                             {}
 func (fakeEnvs) RecoverBuilds(context.Context) error           { return nil }
 func (fakeEnvs) HoldRecovered() func()                         { return func() {} }
+func (fakeEnvs) PublicCopyBytes() map[string]uint64            { return nil }
 func (fakeEnvs) PruneRetired(context.Context) error            { return nil }
 func (fakeEnvs) Entries() []contract.CacheEntry                { return nil }
 func (fakeEnvs) Remove(context.Context, string) error          { return nil }
 func (fakeSweeper) Register(contract.Evictable)                {}
 func (fakeSweeper) Need(context.Context, string, uint64) error { return nil }
-func (fakeSweeper) SetNeeded(map[string]string)                {}
-func (fakeSweeper) Trim(context.Context, string, bool) error   { return nil }
+func (fakeSweeper) Reserve(context.Context, string, uint64) (func(), error) {
+	return func() {}, nil
+}
+func (fakeSweeper) SetNeeded(map[string]string)              {}
+func (fakeSweeper) Trim(context.Context, string, bool) error { return nil }
 
 type fakeSweeper struct{}
 

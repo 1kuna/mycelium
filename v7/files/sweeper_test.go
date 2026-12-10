@@ -3,12 +3,54 @@ package files
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
 )
+
+func TestConcurrentCopiesReserveRoomAboveFloor(t *testing.T) {
+	volume := t.TempDir()
+	s := NewSweeper().(*sweeper)
+	s.disk = func(string) (uint64, uint64, error) { return 50 * gib, 1000 * gib, nil }
+	type admission struct {
+		release func()
+		err     error
+	}
+	start, admitted := make(chan struct{}), make(chan admission, 2)
+	for _, dir := range []string{"first", "second"} {
+		go func() {
+			<-start
+			release, err := s.Reserve(t.Context(), filepath.Join(volume, dir), 6*gib)
+			admitted <- admission{release, err}
+		}()
+	}
+	close(start)
+	accepted := 0
+	var releases []func()
+	for range 2 {
+		ad := <-admitted
+		if ad.err == nil {
+			accepted++
+			releases = append(releases, ad.release)
+		} else if !errors.Is(ad.err, ErrNoRoom) {
+			t.Errorf("second copy: %v", ad.err)
+		}
+	}
+	for _, release := range releases {
+		release()
+	}
+	if accepted != 1 {
+		t.Fatalf("%d copies acquired room for 6 GiB each with only 10 GiB above the floor", accepted)
+	}
+	if release, err := s.Reserve(t.Context(), volume, 6*gib); err != nil {
+		t.Fatalf("completed copy did not release its reservation: %v", err)
+	} else {
+		release()
+	}
+}
 
 // shelf is an Evictable whose removals free bytes on a fake disk.
 type shelf struct {

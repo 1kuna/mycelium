@@ -48,6 +48,7 @@ type Cache struct {
 	root   string
 	run    contract.Runner
 	sweep  contract.Sweeper
+	clock  contract.Clock
 	public *Cache
 
 	mu          sync.Mutex
@@ -56,6 +57,7 @@ type Cache struct {
 	keyLock     map[string]*sync.Mutex
 	toolMu      sync.Mutex // one pinned tool download at a time
 	publicCache bool
+	copySizes   map[string]uint64 // copy reservations observed on the worker's attempt volume
 }
 
 const (
@@ -95,15 +97,19 @@ type check struct {
 var _ contract.Environments = (*Cache)(nil)
 
 // New opens the cache at root and registers it with the machine's sweep.
-func New(root string, sweep contract.Sweeper, run contract.Runner) contract.Environments {
-	c := newCacheAt(root, sweep, run)
-	c.public = newCacheAt(filepath.Join(root, PublicCacheDir), sweep, run)
+func New(root string, sweep contract.Sweeper, run contract.Runner, clock contract.Clock) contract.Environments {
+	c := newCacheAt(root, sweep, run, clock)
+	c.public = newCacheAt(filepath.Join(root, PublicCacheDir), sweep, run, clock)
 	c.public.publicCache = true
 	return c
 }
 
-func newCacheAt(root string, sweep contract.Sweeper, run contract.Runner) *Cache {
-	c := &Cache{root: root, run: run, sweep: sweep, inUse: map[string]int{}, keyLock: map[string]*sync.Mutex{}}
+func newCacheAt(root string, sweep contract.Sweeper, run contract.Runner, clock contract.Clock) *Cache {
+	if clock == nil {
+		clock = contract.SystemClock{}
+	}
+	c := &Cache{root: root, run: run, sweep: sweep, clock: clock, inUse: map[string]int{},
+		keyLock: map[string]*sync.Mutex{}, copySizes: map[string]uint64{}}
 	if sweep != nil {
 		sweep.Register(c)
 	}
@@ -111,6 +117,15 @@ func newCacheAt(root string, sweep contract.Sweeper, run contract.Runner) *Cache
 }
 
 func (c *Cache) envDir(key string) string { return filepath.Join(c.root, envsDir, key) }
+
+func (c *Cache) PublicCopyBytes() map[string]uint64 {
+	if c.public == nil {
+		return nil
+	}
+	c.public.mu.Lock()
+	defer c.public.mu.Unlock()
+	return maps.Clone(c.public.copySizes)
+}
 
 func (c *Cache) lockKey(key string) func() {
 	c.mu.Lock()
@@ -149,7 +164,7 @@ func readMarker(dir string) (marker, error) {
 // for req.Target on req.Devices. The environment is held until Release.
 func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
 	if r.PrivateRoot != "" {
-		private := newCacheAt(r.PrivateRoot, nil, c.run)
+		private := newCacheAt(r.PrivateRoot, nil, c.run, c.clock)
 		r.PrivateRoot, r.Recipe.Key, r.CacheOnly = "", "", false
 		r.Recipe.PublicPackages, r.Recipe.PublicWheelViews = false, false
 		return private.Prepare(ctx, r)
@@ -586,6 +601,28 @@ func (c *Cache) settle(ctx context.Context, dir string, kill bool, logs io.Write
 	return os.Remove(path)
 }
 
+// SettlePrivateBuilds accounts for supervised installers that outlived the
+// worker, including a fallback installer whose attempt will not be replayed.
+func SettlePrivateBuilds(ctx context.Context, root string, run contract.Runner, logs io.Writer) error {
+	parent := filepath.Join(root, envsDir)
+	dirs, err := os.ReadDir(parent)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	c := Cache{run: run}
+	for _, dir := range dirs {
+		if dir.IsDir() && wheelDigest.MatchString(dir.Name()) {
+			if err := c.settle(ctx, filepath.Join(parent, dir.Name()), true, logs); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func short(key string) string { return key[:min(12, len(key))] }
 
 func treeBytes(dir string) uint64 {
@@ -896,6 +933,9 @@ func (c *Cache) Entries() []contract.CacheEntry {
 			if !entry.IsDir() || !wheelDigest.MatchString(key) || exists(c.envDir(key)) {
 				continue
 			}
+			if wheels, err := retainedWheelDigests(c.root, key); err != nil || len(wheels) != 0 {
+				continue
+			}
 			if info, err := entry.Info(); err == nil {
 				out = append(out, contract.CacheEntry{Key: key, Volume: c.root, LastUsed: info.ModTime()})
 			}
@@ -958,6 +998,10 @@ func (c *Cache) Remove(ctx context.Context, key string) error {
 	defer unlock()
 	err := c.removeEnvironment(key)
 	if c.publicCache && errors.Is(err, fs.ErrNotExist) {
+		wheels, err := retainedWheelDigests(c.root, key)
+		if err != nil || len(wheels) != 0 {
+			return err
+		}
 		return os.RemoveAll(filepath.Join(c.root, wheelUsesDir, key))
 	}
 	return err
@@ -977,6 +1021,9 @@ func (c *Cache) removeEnvironment(key string) error {
 		return fmt.Errorf("environment %s is in use", short(key))
 	}
 	err := os.Rename(dir, trash)
+	if err == nil {
+		delete(c.copySizes, key)
+	}
 	c.mu.Unlock()
 	if err != nil {
 		return err

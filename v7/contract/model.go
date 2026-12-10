@@ -481,6 +481,7 @@ type MachineView struct {
 	Prewarm          bool // worker supports environment builds outside a grant
 	PublicWheelViews bool // worker builds verified wheels and activates attempt-owned views
 	Environments     map[string]EnvironmentPreparation
+	PublicCopyBytes  map[string]uint64
 }
 
 type RunningAttempt struct {

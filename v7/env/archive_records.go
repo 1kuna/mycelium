@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,19 +22,58 @@ func checkArchiveRecords(ctx context.Context, prefix string, wheels map[string]*
 		return errors.New("public install has no single Python site-packages directory")
 	}
 	seen := make(map[string]bool)
+	listed := make(map[string]bool)
 	for _, wheel := range wheels {
 		if wheel.file == nil || seen[wheel.wheel.digest] {
 			continue
 		}
 		seen[wheel.wheel.digest] = true
-		if err := compareArchiveRecord(ctx, sites[0], wheel.file); err != nil {
+		if err := compareArchiveRecord(ctx, sites[0], wheel.file, listed); err != nil {
 			return fmt.Errorf("%s: %w", wheel.wheel.filename, err)
 		}
 	}
-	return nil
+	return filepath.WalkDir(sites[0], func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(sites[0], path)
+		if err != nil {
+			return err
+		}
+		name := filepath.ToSlash(rel)
+		if listed[name] || entry.Type().IsRegular() && installerSiteFile(name, listed) {
+			return nil
+		}
+		return fmt.Errorf("site-packages file missing from verified wheel RECORDs: %q", name)
+	})
 }
 
-func compareArchiveRecord(ctx context.Context, site string, wheel *os.File) error {
+func installerSiteFile(name string, listed map[string]bool) bool {
+	// uv venv installs these without a distribution.
+	if name == "_virtualenv.py" || name == "_virtualenv.pth" {
+		return true
+	}
+	parent, leaf := filepath.ToSlash(filepath.Dir(name)), filepath.Base(name)
+	if filepath.Base(parent) == "__pycache__" && strings.HasSuffix(leaf, ".pyc") {
+		return true
+	}
+	if !strings.HasSuffix(parent, ".dist-info") || !listed[parent+"/RECORD"] {
+		return false
+	}
+	switch leaf {
+	case "INSTALLER", "REQUESTED", "direct_url.json", "uv_cache.json":
+		return true
+	}
+	return false
+}
+
+func compareArchiveRecord(ctx context.Context, site string, wheel *os.File, listed map[string]bool) error {
 	info, err := wheel.Stat()
 	if err != nil {
 		return err
@@ -55,6 +95,7 @@ func compareArchiveRecord(ctx context.Context, site string, wheel *os.File) erro
 	if original == nil {
 		return errors.New("wheel archive has no RECORD")
 	}
+	listed[original.Name] = true
 	installed, err := os.Open(filepath.Join(site, filepath.FromSlash(original.Name)))
 	if err != nil {
 		return err
@@ -119,6 +160,10 @@ func compareArchiveRecord(ctx context.Context, site string, wheel *os.File) erro
 		}
 		if row[1] == "" || hashes[name] != row[1] {
 			return fmt.Errorf("installed RECORD differs from verified wheel at %q", name)
+		}
+		rel, err := filepath.Rel(site, filepath.Join(site, filepath.FromSlash(name)))
+		if err == nil && filepath.IsLocal(rel) {
+			listed[filepath.ToSlash(rel)] = true
 		}
 	}
 }

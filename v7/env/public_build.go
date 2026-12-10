@@ -159,16 +159,14 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 		c.mu.Unlock()
 		return contract.Activation{Key: key, Build: m.Build}, nil
 	}
-	view, err := c.privateView(ctx, dir, req.ViewRoot, m.Bytes)
+	act, err := c.privateView(ctx, dir, req, m)
 	if err != nil {
 		return contract.Activation{}, err
 	}
 	c.mu.Lock()
 	c.inUse[key]++
 	c.mu.Unlock()
-	act := activation(req.ViewRoot, m)
-	act.View = &view
-	fmt.Fprintf(logs, "environment %s: private view prepared by %s in %s\n", short(key), view.Method, view.Duration.Round(time.Microsecond))
+	fmt.Fprintf(logs, "environment %s: private view prepared by %s in %s\n", short(key), act.View.Method, act.View.Duration.Round(time.Microsecond))
 	return act, nil
 }
 

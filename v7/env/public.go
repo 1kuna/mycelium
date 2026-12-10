@@ -30,11 +30,28 @@ func publicPythonCandidate(r contract.EnvironmentRecipe) bool {
 	}
 	switch path.Base(r.LockFile) {
 	case "requirements.txt":
-		return len(r.Files) == 1 && len(r.Files["requirements.txt"]) != 0
+		raw := r.Files["requirements.txt"]
+		return len(r.Files) == 1 && len(raw) != 0 && publicRequirements(string(raw))
 	case "uv.lock", "pyproject.toml":
 		return len(r.Files) == 2 && len(r.Files["uv.lock"]) != 0 && len(r.Files["pyproject.toml"]) != 0
 	}
 	return false
+}
+
+// Requirements options can redirect resolution, including through another
+// requirements or constraints file. Public resolution accepts requirement
+// entries and their hash continuations. Other options stay attempt-local.
+func publicRequirements(raw string) bool {
+	continued := false
+	for line := range strings.SplitSeq(strings.TrimPrefix(raw, "\uFEFF"), "\n") {
+		line = strings.TrimSpace(line)
+		hash := strings.HasPrefix(line, "--hash=") || strings.HasPrefix(line, "--hash ") || strings.HasPrefix(line, "--hash\t")
+		if strings.HasPrefix(line, "-") && !(continued && hash) {
+			return false
+		}
+		continued = strings.HasSuffix(line, "\\") && !strings.HasPrefix(line, "#")
+	}
+	return true
 }
 
 func publicWheel(source, digest string) (directWheel, error) {

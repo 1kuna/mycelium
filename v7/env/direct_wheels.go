@@ -154,7 +154,7 @@ func (c *Cache) openDirectWheel(ctx context.Context, wheel directWheel, scratch 
 	}
 	cached := filepath.Join(c.root, key)
 	if f, err := verifyCachedWheel(ctx, cached, wheel); err == nil {
-		now := time.Now()
+		now := c.clock.Now()
 		_ = os.Chtimes(cached, now, now)
 		return f, nil
 	} else if ctx.Err() != nil {
@@ -171,7 +171,7 @@ func (c *Cache) openDirectWheel(ctx context.Context, wheel directWheel, scratch 
 	if err := os.MkdirAll(filepath.Dir(cached), 0700); err != nil {
 		return nil, err
 	}
-	return downloadDirectWheel(ctx, wheel, cached, scratch)
+	return c.downloadDirectWheel(ctx, wheel, cached, scratch)
 }
 
 func verifyCachedWheel(ctx context.Context, path string, wheel directWheel) (*os.File, error) {
@@ -221,7 +221,7 @@ func (r contextReader) Read(b []byte) (int, error) {
 	return r.Reader.Read(b)
 }
 
-func downloadDirectWheel(ctx context.Context, wheel directWheel, cached, scratch string) (*os.File, error) {
+func (c *Cache) downloadDirectWheel(ctx context.Context, wheel directWheel, cached, scratch string) (*os.File, error) {
 	if publicArtifactURL(wheel.source, false) == nil {
 		return nil, contract.ErrPublicEnvironment
 	}
@@ -276,6 +276,8 @@ func downloadDirectWheel(ctx context.Context, wheel directWheel, cached, scratch
 	if err := os.Rename(f.Name(), cached); err != nil {
 		return nil, err
 	}
+	now := c.clock.Now()
+	_ = os.Chtimes(cached, now, now)
 	return confine.Open(filepath.Dir(cached), filepath.Base(cached))
 }
 

@@ -113,6 +113,11 @@ func attemptName(ref contract.AttemptRef) (string, bool) {
 
 func attemptsDir(stateRoot string) string { return filepath.Join(stateRoot, "attempts") }
 
+// Keep the installer path from older workers so replay can find its custody.
+func privateEnvironmentRoot(d contract.AttemptDirs) string {
+	return filepath.Join(d.Scratch, "environment")
+}
+
 func attemptDirs(stateRoot, name string) contract.AttemptDirs {
 	root := filepath.Join(attemptsDir(stateRoot), name)
 	return contract.AttemptDirs{

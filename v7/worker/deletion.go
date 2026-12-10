@@ -49,10 +49,7 @@ func (w *worker) finishDeletion(a *attempt) {
 		if view != nil && mainStarted {
 			recordedView := *view
 			view = &recordedView
-			view.Statement = "job ran against a private copy-on-write view; shared environment unchanged"
-			if view.Method == "copy" {
-				view.Statement = "job ran against a private copy; shared environment unchanged"
-			}
+			view.Statement = "job ran against a private view"
 		}
 		rec = record{Ref: a.ref, Session: w.session, Dirs: a.dirs, PrivateData: true,
 			PublicEnvironment: rec.PublicEnvironment, Deletion: &contract.DeletionReceipt{EnvironmentView: view}}

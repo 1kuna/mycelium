@@ -544,6 +544,52 @@ func TestRestartKeepsALaunchInEveryPhase(t *testing.T) {
 	}
 }
 
+type fallbackEnvs struct{ fakeEnvs }
+
+func (e fallbackEnvs) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	if req.ViewRoot != "" {
+		return contract.Activation{}, contract.ErrPublicEnvironment
+	}
+	return e.fakeEnvs.Prepare(ctx, req)
+}
+
+func TestRestartSettlesFallbackInstallerBeforeRelaunch(t *testing.T) {
+	h := newHarness(t)
+	h.cycle()
+	dirs := attemptDirs(h.root, "job-1-1")
+	build := filepath.Join(dirs.Scratch, "environment", "envs-v2", strings.Repeat("a", 64))
+	if err := os.MkdirAll(build, 0700); err != nil {
+		t.Fatal(err)
+	}
+	installer := newProc(contract.AttemptRef{Job: "env-fixture"}, contract.AttemptDirs{Root: build}, h.ev)
+	h.runner.adopt[installer.Ref()] = installer
+	custody, err := json.Marshal(installer.Custody())
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := filepath.Join(build, ".myce-build-step.json")
+	if err := os.WriteFile(step, custody, 0600); err != nil {
+		t.Fatal(err)
+	}
+	l := *start(ref1).Launch
+	l.RetainEnvironment = true
+	l.Variant.Environment = &contract.EnvironmentRecipe{PublicWheelViews: true}
+	if err := writeRecord(h.root, record{Ref: ref1, Session: h.w.session, Launch: l,
+		Granted: h.clock.Now(), Dirs: dirs, PrivateData: true}); err != nil {
+		t.Fatal(err)
+	}
+	h.restart()
+	h.w.cfg.Envs = fallbackEnvs{}
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	if _, killed, _, _ := installer.state(); killed != 1 {
+		t.Fatalf("relaunched with an unaccounted fallback installer, stops=%d", killed)
+	}
+	if _, err := os.Stat(step); !os.IsNotExist(err) {
+		t.Fatalf("stopped installer left a custody file: %v", err)
+	}
+}
+
 // A resumable attempt that exits while its worker is down, or after the
 // restart but before the first check-in rebinds it, still publishes its
 // final save, then its result, once the queue holds it under the new session.

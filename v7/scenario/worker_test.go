@@ -476,9 +476,6 @@ venv)
 export)
     printf 'lock-version = "1.0"\ncreated-by = "uv"\npackages = []\n' > pylock.toml
     ;;
-pip)
-    printf 'locked package\n' > image/installed-package
-    ;;
 esac
 `), 0700); err != nil {
 		t.Fatal(err)
@@ -497,7 +494,7 @@ esac
 			test "$VIRTUAL_ENV" = "$MYCE_ENVIRONMENT_DIR/venv"
 			test ! -e "$MYCE_ENVIRONMENT_DIR/attempt-data"
 			cp "$XDG_CACHE_HOME/data" "$MYCE_ENVIRONMENT_DIR/attempt-data"
-			cat "$MYCE_ENVIRONMENT_DIR/installed-package" "$MYCE_ENVIRONMENT_DIR/attempt-data" > result.txt
+			cat "$VIRTUAL_ENV/pyvenv.cfg" "$MYCE_ENVIRONMENT_DIR/attempt-data" > result.txt
 		`, l.marker}},
 		Outputs: map[string]string{"result.txt": "result.txt"},
 	}
@@ -507,7 +504,7 @@ esac
 		j := l.submit(s)
 		l.eventually("first attempt finishes", 20*time.Second, func() bool { return l.job(j.ID).State.Terminal() })
 		j = l.job(j.ID)
-		if j.State != contract.StateSucceeded || j.Attempt != 1 || l.result(j) != "locked package\nprivate\n" {
+		if j.State != contract.StateSucceeded || j.Attempt != 1 || l.result(j) != "home = /usr/bin\nprivate\n" {
 			t.Fatalf("%s: unexpected reused result, state=%s attempt=%d code=%s", name, j.State, j.Attempt, j.DiagnosticCode)
 		}
 		l.eventually("deletion receipt accepted", 10*time.Second, func() bool {
@@ -515,7 +512,7 @@ esac
 		})
 		receipt := l.job(j.ID).WorkerDataDeletions[1]
 		if !slices.Equal(receipt.Retained, []string{"public_package_environment"}) ||
-			len(receipt.RetainedArtifacts) != 1 || receipt.EnvironmentView == nil || receipt.EnvironmentView.Statement == "" {
+			len(receipt.RetainedArtifacts) != 1 || receipt.EnvironmentView == nil || receipt.EnvironmentView.Statement != "job ran against a private view" {
 			t.Fatalf("%s: deletion receipt = %+v", name, receipt)
 		}
 		if _, err := os.Stat(filepath.Join(m.node.StateRoot, "attempts", j.ID+"-1")); !os.IsNotExist(err) {

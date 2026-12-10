@@ -38,6 +38,7 @@ type Checkin struct {
 	PublicEnvironments bool                              `json:"public_environments,omitempty"` // legacy worker's shared-cache capability
 	PublicWheelViews   bool                              `json:"public_wheel_views,omitempty"`  // activates only an attempt-owned view of a verified public image
 	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`        // active and failed builds by recipe key
+	PublicCopyBytes    map[string]uint64                 `json:"public_copy_bytes,omitempty"`   // observed view copy demand by recipe
 }
 
 // AttemptPhase is where a held attempt is.

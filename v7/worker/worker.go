@@ -728,6 +728,7 @@ func (w *worker) checkin() contract.Checkin {
 	inv := w.inventory
 	w.mu.Unlock()
 	ready, cached := w.cfg.Envs.Ready(inv), w.cfg.Stager.Cached()
+	copyBytes := w.cfg.Envs.PublicCopyBytes()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	c := contract.Checkin{
@@ -739,6 +740,7 @@ func (w *worker) checkin() contract.Checkin {
 		Ready:            ready,
 		Prewarm:          true,
 		PublicWheelViews: runtime.GOOS == "darwin" || runtime.GOOS == "linux",
+		PublicCopyBytes:  copyBytes,
 		Cached:           cached,
 		Attempts:         []contract.AttemptReport{},
 	}

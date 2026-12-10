@@ -20,10 +20,46 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 )
+
+func TestPublicRequirementsDoNotContactPrivateIndex(t *testing.T) {
+	need(t, "uv")
+	need(t, "python3")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, "cache"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	python := run(t, home, "python3", "-c", "import sys; print('.'.join(map(str, sys.version_info[:3])))")
+	var hits atomic.Int32
+	index := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(index.Close)
+	r := &execRunner{}
+	cache := New(t.TempDir(), nil, r, contract.SystemClock{})
+	for _, option := range []string{"--index-url=", "--extra-index-url ", " --find-links ", "-i", "-f ", "--index ", "-r ", "-c "} {
+		t.Run(option, func(t *testing.T) {
+			req := contract.EnvRequest{Recipe: contract.EnvironmentRecipe{Backend: "uv", Python: python,
+				LockFile: "requirements.txt", PublicWheelViews: true,
+				Files: map[string][]byte{"requirements.txt": []byte(option + index.URL + "/simple/\nfixture==1.0\n")}}}
+			if _, err := cache.Prepare(t.Context(), req); !errors.Is(err, contract.ErrPublicEnvironment) {
+				t.Fatalf("requirements with an index or include directive: %v", err)
+			}
+			if hits.Load() != 0 || len(r.started()) != 0 {
+				t.Fatalf("public resolver ran before admission: %d requests, %d starts", hits.Load(), len(r.started()))
+			}
+		})
+	}
+	if !publicRequirements("fixture==1.0 \\\n --hash=sha256:" + strings.Repeat("a", 64) + "\n") {
+		t.Fatal("ordinary multiline hash pin was rejected")
+	}
+}
 
 func TestPublicWheelPlanRefusesLocalAndSourceDistributions(t *testing.T) {
 	const header = "lock-version = '1.0'\ncreated-by = 'uv'\n[[packages]]\nname = 'fixture'\nversion = '1.0'\n"
@@ -57,7 +93,7 @@ func TestPublicBuildRecoveryAndCancellation(t *testing.T) {
 	block := make(chan struct{})
 	run := &stepRunner{block: block, install: func(s contract.ProcessSpec) error { entered <- s; return nil }}
 	t.Cleanup(func() { close(block) })
-	cache := New(t.TempDir(), nil, run).(*Cache)
+	cache := New(t.TempDir(), nil, run, contract.SystemClock{}).(*Cache)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
@@ -84,7 +120,7 @@ func TestPublicBuildRecoveryAndCancellation(t *testing.T) {
 	}
 	mustWrite(t, filepath.Join(stage, stepFile), b, 0600)
 	run.orphan = &scriptedProc{done: make(chan contract.Exit, 1)}
-	reopened := New(cache.root, nil, run).(*Cache)
+	reopened := New(cache.root, nil, run, contract.SystemClock{}).(*Cache)
 	if err := reopened.RecoverBuilds(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +156,8 @@ func TestPrivatePublicEnvironmentWithUV(t *testing.T) {
 	})
 	req := contract.EnvRequest{Recipe: fixturePublicLock(pythonVersion, source, wheel), Logs: &bytes.Buffer{}}
 	runner := &execRunner{}
-	cache := New(filepath.Join(home, "cache-root"), nil, runner).(*Cache)
+	clock := contract.NewFakeClock(time.Unix(1_000_000, 0))
+	cache := New(filepath.Join(home, "cache-root"), nil, runner, clock).(*Cache)
 	req.Recipe.Key = RecipeKey(req.Recipe)
 
 	prewarm, err := cache.Prepare(t.Context(), req)
@@ -144,6 +181,9 @@ func TestPrivatePublicEnvironmentWithUV(t *testing.T) {
 		prefix := filepath.Join(req.ViewRoot, "venv")
 		if view.View == nil || view.Env["VIRTUAL_ENV"] != prefix || view.Dir != req.ViewRoot {
 			t.Fatalf("private view = %+v", view)
+		}
+		if view.View.Duration != 0 {
+			t.Fatalf("view timing advanced beyond its injected clock: %v", view.View.Duration)
 		}
 		t.Logf("%s: %s in %s", name, view.View.Method, view.View.Duration)
 		if runtime.GOOS == "darwin" && view.View.Method != "apfs_clonefile" {
@@ -179,6 +219,22 @@ func TestPrivatePublicEnvironmentWithUV(t *testing.T) {
 	if err != nil || len(files) != 1 {
 		t.Fatalf("installed module = %v, %v", files, err)
 	}
+	t.Run("unlisted file", func(t *testing.T) {
+		extra := filepath.Join(filepath.Dir(files[0]), "extra.py")
+		mustWrite(t, extra, []byte("unexpected payload"), 0600)
+		defer os.Remove(extra)
+		digest := fmt.Sprintf("%x", sha256.Sum256(wheel))
+		f, err := os.Open(filepath.Join(cache.public.root, publicWheelDir, digest))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		w := &servedWheel{wheel: directWheel{digest: digest, filename: wheelName}, file: f}
+		if err := checkArchiveRecords(t.Context(), filepath.Join(shared, "venv"), map[string]*servedWheel{digest: w}); err == nil ||
+			!strings.Contains(err.Error(), "extra.py") {
+			t.Fatalf("unlisted installed file passed verification: %v", err)
+		}
+	})
 	contents, err := os.ReadFile(files[0])
 	if err != nil {
 		t.Fatal(err)
@@ -372,7 +428,7 @@ func TestPublicBuildChecksRequirementsWithACleanInterpreter(t *testing.T) {
 		}
 		return nil
 	}}
-	cache := New(t.TempDir(), nil, runner)
+	cache := New(t.TempDir(), nil, runner, contract.SystemClock{})
 	act, err := cache.Prepare(t.Context(), req)
 	if err != nil || !checkedPins {
 		t.Fatalf("requirements build: checked pins=%v, err=%v", checkedPins, err)

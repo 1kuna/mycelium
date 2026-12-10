@@ -260,8 +260,9 @@ type Staged struct {
 type Sweeper interface {
 	Register(e Evictable)
 	Need(ctx context.Context, path string, bytes uint64) error // path: any path on the volume
-	Trim(ctx context.Context, path string, all bool) error     // restore cache headroom, or reclaim all idle entries
-	SetNeeded(needed map[string]string)                        // CheckinReply.Needed: protected cache keys
+	Reserve(ctx context.Context, path string, bytes uint64) (release func(), err error)
+	Trim(ctx context.Context, path string, all bool) error // restore cache headroom, or reclaim all idle entries
+	SetNeeded(needed map[string]string)                    // CheckinReply.Needed: protected cache keys
 }
 
 type Evictable interface {
@@ -305,12 +306,20 @@ type ProcessSpec struct {
 	Network     bool
 	ReadRoots   []string
 	ExecRoots   []string
+	EnvOverlay  *EnvironmentOverlay
 	Background  bool // shared host: background priority (MY-62)
 	Logs        io.Writer
 	// Record, when set, makes the tree's custody durable. Start calls it once
 	// the tree's supervisor exists and before any job process runs; the job
 	// runs only after it returns nil, and an error ends the tree and Start.
 	Record func(Custody) error `json:"-"`
+}
+
+// EnvironmentOverlay mounts the shared image at its published path inside
+// the attempt namespace. Upper and work directories live beneath Root.
+type EnvironmentOverlay struct {
+	Image string
+	Root  string
 }
 
 type AttemptDirs struct {
@@ -396,6 +405,7 @@ type Environments interface {
 	Release(keys ...string)
 	RecoverBuilds(ctx context.Context) error // settle and delete incomplete public builds at startup
 	HoldRecovered() func()                   // protect paths a recovered attempt may still open
+	PublicCopyBytes() map[string]uint64      // per-recipe attempt volume demand for observed copy fallbacks
 	PruneRetired(ctx context.Context) error
 	Ready(inv Inventory) []string // keys present, and checks passed on inv's current fingerprints
 	Evictable
@@ -406,6 +416,8 @@ type EnvRequest struct {
 	BackgroundRAM   uint64 // run a recipe only, in background priority, with this RAM limit
 	ViewRoot        string // attempt-owned activation of a retained public recipe
 	PrivateRoot     string // attempt-owned environments, downloads, extension setup and checks
+	Isolation       string // confinement the eventual activation runs in
+	MinScratch      uint64 // room the attempt requests in addition to its environment view
 	Recipe          EnvironmentRecipe
 	Target          ExecutionTarget
 	Extension       *Extension
@@ -424,11 +436,12 @@ type EnvRequest struct {
 }
 
 type Activation struct {
-	Key   string
-	Env   map[string]string // PATH and variables the environment adds
-	Dir   string
-	Build time.Duration    // measured; feeds the setup estimate
-	View  *EnvironmentView // private activation of a retained public recipe
+	Key     string
+	Env     map[string]string // PATH and variables the environment adds
+	Dir     string
+	Build   time.Duration       // measured; feeds the setup estimate
+	View    *EnvironmentView    // private activation of a retained public recipe
+	Overlay *EnvironmentOverlay // mounted by the runner before executing any member
 	// Extension work only: the variant's main command and sidecars with
 	// every placeholder resolved and the job's arguments appended.
 	Command     []string

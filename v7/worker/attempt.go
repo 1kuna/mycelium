@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -15,6 +16,7 @@ import (
 
 	"mycelium/v7/confine"
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 	"mycelium/v7/procenv"
 )
 
@@ -200,6 +202,11 @@ func (w *worker) awaitRelease(a *attempt) {
 // is running (a.proc set), refused, or let go.
 func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	l := &a.launch
+	// A refusal releases the grant. First account for any installer
+	// that might still be running after a worker restart.
+	if a.rec.PrivateData && !w.settlePrivateInstall(a) {
+		return nil
+	}
 	devices, cause := w.devicesFor(a)
 	if cause != nil {
 		return w.refuse(a, cause, nil)
@@ -260,15 +267,16 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		host := w.inventory.Fingerprint
 		w.mu.Unlock()
 		req := contract.EnvRequest{Target: l.Variant.Target, Extension: l.Extension, Check: l.Check, Devices: devices, CacheOnly: l.CacheOnly,
+			Isolation: l.Variant.Isolation, MinScratch: l.Variant.MinScratch,
 			HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: attemptEnv, OOMScoreAdj: l.OOMScoreAdj}
 		if a.rec.PrivateData {
 			if l.RetainEnvironment {
-				req.ViewRoot = filepath.Join(a.dirs.Scratch, "environment")
+				req.ViewRoot = filepath.Join(a.dirs.Scratch, "environment-view")
 				if err := removeAttemptTree(req.ViewRoot); err != nil {
 					return w.refuse(a, causeOf(err, "environment_failed"), err)
 				}
 			} else {
-				req.PrivateRoot = filepath.Join(a.dirs.Scratch, "environment")
+				req.PrivateRoot = privateEnvironmentRoot(a.dirs)
 			}
 		}
 		if l.CheckOnly {
@@ -280,12 +288,13 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		began := w.clock.Now()
 		act, err = w.cfg.Envs.Prepare(a.launchCtx, req)
 		if errors.Is(err, contract.ErrPublicEnvironment) && a.rec.PrivateData && req.PrivateRoot == "" {
-			req.PrivateRoot, req.ViewRoot = req.ViewRoot, ""
+			req.PrivateRoot, req.ViewRoot = privateEnvironmentRoot(a.dirs), ""
 			req.CacheOnly = false
 			fmt.Fprintln(a.spool, "wheel-only preparation failed; preparing inside the attempt")
 			act, err = w.cfg.Envs.Prepare(a.launchCtx, req)
 		}
-		if err == nil && req.ViewRoot != "" && (act.View == nil || act.Dir != req.ViewRoot) {
+		ownsView := act.Dir == req.ViewRoot || act.Overlay != nil && act.Overlay.Root == req.ViewRoot && act.Overlay.Image == act.Dir
+		if err == nil && req.ViewRoot != "" && (act.View == nil || !ownsView) {
 			w.cfg.Envs.Release(append(act.SidecarKeys, act.Key)...)
 			err = errors.New("retained environment did not return an attempt-owned view")
 		}
@@ -330,6 +339,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		Network:     l.Variant.Network,
 		ReadRoots:   withRoot(w.cfg.Node.ReadRoots, act.Dir),
 		ExecRoots:   withRoot(w.cfg.Node.ExecRoots, act.Dir),
+		EnvOverlay:  act.Overlay,
 		Background:  w.cfg.Node.Role == "interactive",
 		Logs:        a.spool,
 	}
@@ -907,6 +917,12 @@ func keepFiles(res *contract.AttemptResult) bool {
 	return res != nil && res.Cause != nil && res.Cause.Code == contract.CauseExitUnknown
 }
 
+func (w *worker) settlePrivateInstall(a *attempt) bool {
+	return w.retryDeletion(a, func() error {
+		return env.SettlePrivateBuilds(w.ctx, privateEnvironmentRoot(a.dirs), w.cfg.Runner, io.Discard)
+	})
+}
+
 // end cleans the attempt after its tree is gone and its result settled or
 // refused: directories, logs and custody record. A released attempt is
 // reported once more as released; anything else is forgotten at once.
@@ -921,10 +937,14 @@ func (w *worker) end(a *attempt) {
 	}
 	w.mu.Lock()
 	private := a.rec.PrivateData
+	noProcess := a.rec.Custody == nil
 	accepted := a.settled
 	keep := !private && (keepFiles(a.rec.Result) || a.rec.Custody != nil && !accepted)
 	w.mu.Unlock()
 	defer w.cfg.Envs.Release(a.envKeys...)
+	if private && noProcess && !w.settlePrivateInstall(a) {
+		return
+	}
 	if private && accepted {
 		w.finishDeletion(a)
 		return

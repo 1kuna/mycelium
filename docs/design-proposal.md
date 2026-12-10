@@ -590,9 +590,9 @@ and [status](status.md).
   With `advanced: {worker_data: ephemeral}`, the worker deletes its copy
   of the attempt's data once results are accepted and verifies the deletion.
   An environment built solely from verified public wheels can be retained
-  with its wheel downloads. Attempts activate a private filesystem clone or
-  full copy and dispose of it with the attempt. The deletion receipt identifies
-  the retained artifacts and records how the worker prepared the private view.
+  with its wheel downloads. Attempts activate a private overlay, filesystem
+  clone, or full copy and dispose of it with the attempt. The deletion receipt
+  identifies the retained artifacts and records how the worker prepared the view.
 
 See [files](files.md).
 

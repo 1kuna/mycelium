@@ -35,7 +35,8 @@ source, inputs, models, environment, outputs, scratch and logs in a private
 attempt folder that the worker deletes after the queue accepts the result.
 On macOS and Linux, pinned uv locks and hashed requirements can reuse a
 shared image when uv resolves the packages to verified public HTTPS wheels.
-The job activates an attempt-private clone or full copy. Local dependencies
+The job activates an attempt-private Linux overlay, filesystem clone, or
+full copy. Local dependencies, requirements with custom index directives,
 and source-only packages are prepared inside the attempt.
 
 Confirm deletion in `worker_data_deletions[ATTEMPT]` from
