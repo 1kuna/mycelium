@@ -14,6 +14,11 @@ const (
 	publicCacheDir = "public"
 )
 
+// PublicImageRoot is the published tree the process runtime protects from writes.
+func PublicImageRoot(root string) string {
+	return filepath.Join(root, publicCacheDir, envsDir)
+}
+
 // Record before publishing the wheel, so a crash or a later failed wheel
 // cannot leave an unaccounted download from this preparation.
 func (c *Cache) recordWheelUse(key, digest string) error {

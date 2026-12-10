@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 	"mycelium/v7/files"
 	"mycelium/v7/plan"
 )
@@ -462,6 +463,83 @@ func TestRestartAdoptsLiveAttempt(t *testing.T) {
 		t.Fatalf("result after adoption: %+v", res)
 	}
 }
+
+func TestRestartHoldsAdoptedPublicImage(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	live := h.runner.proc(0)
+	h.stop()
+	h.w.wg.Wait()
+
+	key, idle := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	cache := filepath.Join(h.root, "cache", "environments")
+	for _, k := range []string{key, idle} {
+		image := filepath.Join(cache, "public", "envs-v2", k)
+		if err := os.MkdirAll(image, 0700); err != nil {
+			t.Fatal(err)
+		}
+		marker, err := json.Marshal(map[string]any{"key": k, "public": true, "wheel_records_checked": true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(image, ".myce-env.json"), marker, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	recs, err := readRecords(h.root)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("attempt custody: %+v, %v", recs, err)
+	}
+	rec := recs[0]
+	rec.PublicEnvironment = key
+	rec.EnvironmentView = &contract.EnvironmentView{Method: "overlayfs"}
+	if err := writeRecord(h.root, rec); err != nil {
+		t.Fatal(err)
+	}
+	h.runner.adopt[ref1] = live
+	sweep := &registeredCaches{}
+	h.envs = env.New(cache, sweep, h.runner)
+	h.boot()
+	if !h.phase(ref1, contract.PhaseRunning)() {
+		t.Fatal("attempt was not adopted")
+	}
+	var public contract.Evictable
+	for _, owner := range sweep.owners {
+		if slices.ContainsFunc(owner.Entries(), func(e contract.CacheEntry) bool { return e.Key == key }) {
+			public = owner
+		}
+	}
+	if public == nil {
+		t.Fatal("the public cache was not registered for eviction")
+	}
+	if err := public.Remove(t.Context(), key); err == nil {
+		t.Fatal("the adopted attempt's public image was evicted")
+	}
+	if err := public.Remove(t.Context(), idle); err != nil {
+		t.Fatalf("unrelated public image was held: %v", err)
+	}
+
+	h.cycle()
+	live.exit(contract.Exit{})
+	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease}}})
+	h.cycle()
+	h.until(func() bool {
+		return slices.ContainsFunc(public.Entries(), func(e contract.CacheEntry) bool { return e.Key == key && !e.InUse })
+	}, false)
+	if err := public.Remove(t.Context(), key); err != nil {
+		t.Fatalf("adopted attempt's image hold survived release: %v", err)
+	}
+}
+
+type registeredCaches struct {
+	fakeSweeper
+	owners []contract.Evictable
+}
+
+func (s *registeredCaches) Register(c contract.Evictable) { s.owners = append(s.owners, c) }
 
 // A worker restart (an upgrade's re-exec) in any phase of a launch keeps
 // the attempt (#2932: two attempts preparing their environment ended with

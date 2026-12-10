@@ -210,7 +210,8 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 	p.Members = append(p.Members, member{Argv: argv(s.Command, 0), Env: envList(base, 0), Dir: workdir})
 
 	write := compact([]string{s.Dirs.Work, s.Dirs.Tmp, s.Dirs.Checkpoint, s.Dirs.Scratch})
-	pol := policy{Sandbox: sandbox, Network: s.Network, Write: canonicalAll(write), ReadOnly: canonicalAll(s.ReadOnly), Ports: policyPorts}
+	readOnly := append(slices.Clone(s.ReadOnly), cfg.PublicImages)
+	pol := policy{Sandbox: sandbox, Network: s.Network, Write: canonicalAll(write), ReadOnly: canonicalAll(readOnly), Ports: policyPorts}
 	for _, root := range pol.ReadOnly {
 		for _, w := range pol.Write {
 			if within(root, w) || within(w, root) {

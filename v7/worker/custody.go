@@ -223,7 +223,11 @@ func (w *worker) recover(ctx context.Context) error {
 	holds := map[contract.AttemptRef]func(){}
 	for _, rec := range recs {
 		if !rec.Released && rec.Custody != nil && rec.Result == nil {
-			holds[rec.Ref] = w.cfg.Envs.HoldRecovered()
+			var images []string
+			if rec.EnvironmentView != nil && rec.PublicEnvironment != "" {
+				images = append(images, rec.PublicEnvironment)
+			}
+			holds[rec.Ref] = w.cfg.Envs.HoldRecovered(images...)
 		}
 	}
 	w.mu.Lock()

@@ -19,6 +19,7 @@ import (
 // host is one platform's runner: how attempts are grouped and confined.
 type host interface {
 	admit(p *plan) error // refuse what this host can't enforce; names the enforcer
+	protectsPublicImages() bool
 	renumbers(sandbox bool) bool
 	newGroup(p *plan) (group, *syscall.SysProcAttr, error)
 	openGroup(c contract.Custody, p *plan) (group, error)

@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
@@ -522,7 +523,8 @@ func TestPublicViewUnavailableBeforeBuild(t *testing.T) {
 	} else {
 		t.Log("test filesystem refused a real clone")
 	}
-	if _, err := cache.Prepare(t.Context(), req); !errors.Is(err, contract.ErrPublicViewUnavailable) {
+	req.Recipe.Key = publicRecipeKey(req.Recipe)
+	if _, err := cache.public.preparePublic(t.Context(), req); !errors.Is(err, contract.ErrPublicViewUnavailable) {
 		t.Fatalf("prepare returned %v", err)
 	}
 	if exists(req.ViewRoot) || called || len(runner.record()) != 0 {
@@ -531,6 +533,86 @@ func TestPublicViewUnavailableBeforeBuild(t *testing.T) {
 	entries, err := os.ReadDir(filepath.Dir(req.ViewRoot))
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("clone probe left attempt files: %v, %v", entries, err)
+	}
+}
+
+func TestCacheOnlyPublicViewDoesNotWaitOnBuild(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		req := uvRecipe(t)
+		req.CacheOnly = true
+		req.ViewRoot = filepath.Join(t.TempDir(), "view")
+		cache := newCacheWithClock(t.TempDir(), nil, nil, contract.SystemClock{})
+		unlock := cache.public.lockKey(publicRecipeKey(req.Recipe))
+		defer unlock()
+		result := make(chan error, 1)
+		go func() {
+			_, err := cache.Prepare(t.Context(), req)
+			result <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-result:
+			if !errors.Is(err, contract.ErrPublicViewUnavailable) {
+				t.Fatalf("cache-only view returned %v", err)
+			}
+		default:
+			t.Fatal("cache-only view waited for the build lock")
+		}
+	})
+}
+
+func TestColdPublicViewUsesOrdinaryDiskAdmission(t *testing.T) {
+	for _, scope := range []string{"attempt-local", "shared-warm", "shared-cold"} {
+		t.Run(scope, func(t *testing.T) {
+			req := uvRecipe(t)
+			req.ViewRoot = filepath.Join(t.TempDir(), "view")
+			key := RecipeKey(req.Recipe)
+			need := &sweeper{}
+			runner := &stepRunner{}
+			cache := newCacheWithClock(t.TempDir(), need, runner, contract.SystemClock{})
+			runner.install = func(s contract.ProcessSpec) error {
+				if strings.HasPrefix(s.Workdir, filepath.Join(cache.public.root, publicBuilds)+string(os.PathSeparator)) {
+					return errors.New("public installer refused the recipe")
+				}
+				return nil
+			}
+			req.RecordPublicEnvironment = func(string) error {
+				if scope != "shared-cold" || !slices.Equal(need.needs, []uint64{123}) {
+					t.Errorf("unexpected public build in %s with disk admission %v", scope, need.needs)
+				}
+				return nil
+			}
+			cache.public.cloneTree = func(context.Context, string, string) string { return "clonefile" }
+			cache.recordBytes(key, 123)
+			switch scope {
+			case "attempt-local":
+				req.PrivateRoot = filepath.Join(t.TempDir(), "private")
+			case "shared-warm":
+				b, err := json.Marshal(marker{Key: key})
+				if err != nil {
+					t.Fatal(err)
+				}
+				mustWrite(t, filepath.Join(cache.envDir(key), markerFile), b, 0600)
+			}
+			var wantErr error
+			if scope == "attempt-local" {
+				wantErr = contract.ErrPublicViewUnavailable
+			}
+			act, err := cache.Prepare(t.Context(), req)
+			if !errors.Is(err, wantErr) {
+				t.Errorf("prepare returned %v, want %v", err, wantErr)
+			}
+			if scope != "attempt-local" && act.Dir != cache.envDir(key) {
+				t.Errorf("ordinary shared activation = %+v", act)
+			}
+			var want []uint64
+			if scope == "shared-cold" {
+				want = []uint64{123}
+			}
+			if !slices.Equal(need.needs, want) {
+				t.Fatalf("disk admission = %v, want %v", need.needs, want)
+			}
+		})
 	}
 }
 

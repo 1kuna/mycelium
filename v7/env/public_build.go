@@ -112,15 +112,25 @@ func (p wheelPlan) rewrite(add func(directWheel) string) ([]byte, error) {
 	return toml.Marshal(p.document)
 }
 
+// A caller that permits a cold build has already admitted the ordinary shared install.
 func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ contract.Activation, err error) {
 	key := req.Recipe.Key
 	logs := req.Logs
 	if logs == nil {
 		logs = io.Discard
 	}
-	unlock, err := c.lockKeyContext(ctx, key)
-	if err != nil {
-		return contract.Activation{}, err
+	var unlock func()
+	if req.CacheOnly {
+		var ok bool
+		unlock, ok = c.tryLockKey(key)
+		if !ok {
+			return contract.Activation{}, contract.ErrPublicViewUnavailable
+		}
+	} else {
+		unlock, err = c.lockKeyContext(ctx, key)
+		if err != nil {
+			return contract.Activation{}, err
+		}
 	}
 	defer func() {
 		if unlock != nil {
@@ -198,11 +208,6 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 	stage := filepath.Join(c.root, publicBuilds, r.Key)
 	if err := c.cleanPublicBuild(ctx, stage); err != nil {
 		return marker{}, err
-	}
-	if c.sweep != nil {
-		if err := c.sweep.Need(ctx, c.root, c.measuredBytes(r.Key)); err != nil {
-			return marker{}, err
-		}
 	}
 	defer func() { err = errors.Join(err, os.RemoveAll(stage)) }()
 	if err := os.MkdirAll(stage, 0700); err != nil {
@@ -344,7 +349,6 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 	if err := os.Rename(image, c.envDir(r.Key)); err != nil {
 		return marker{}, err
 	}
-	c.recordBytes(r.Key, m.Bytes)
 	return m, nil
 }
 

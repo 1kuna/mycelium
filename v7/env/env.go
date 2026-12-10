@@ -167,8 +167,18 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		if c.public == nil || r.Extension != nil || !publicPythonCandidate(r.Recipe) {
 			return contract.Activation{}, contract.ErrPublicViewUnavailable
 		}
-		r.Recipe.Key = publicRecipeKey(r.Recipe)
-		return c.public.preparePublic(ctx, r)
+		if runner, ok := c.run.(interface{ ProtectsPublicImages() bool }); ok && !runner.ProtectsPublicImages() {
+			return contract.Activation{}, contract.ErrPublicViewUnavailable
+		}
+		view := r
+		view.Recipe.Key = publicRecipeKey(r.Recipe)
+		view.CacheOnly = true
+		act, err := c.public.preparePublic(ctx, view)
+		if !errors.Is(err, contract.ErrPublicViewUnavailable) || r.CacheOnly || r.PrivateRoot != "" {
+			return act, err
+		}
+		// A cold image can replace a cold shared install after its usual
+		// admission. An attempt-local install has no shared cache admission.
 	}
 	if r.PrivateRoot != "" {
 		private := newCacheAt(r.PrivateRoot, nil, c.run, c.clock)
@@ -421,6 +431,21 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 	if c.sweep != nil {
 		if err := c.sweep.Need(ctx, c.root, c.measuredBytes(r.Key)); err != nil {
 			return contract.Activation{}, err
+		}
+	}
+	if req.ViewRoot != "" {
+		req.Recipe.Key = publicRecipeKey(r)
+		act, viewErr := c.public.preparePublic(ctx, req)
+		if viewErr == nil {
+			c.mu.Lock()
+			c.release(r.Key)
+			c.mu.Unlock()
+			return act, nil
+		}
+		if !errors.Is(viewErr, contract.ErrPublicViewUnavailable) &&
+			!errors.Is(viewErr, contract.ErrPublicEnvironment) &&
+			!errors.Is(viewErr, contract.ErrPublicEnvironmentBuild) {
+			return contract.Activation{}, viewErr
 		}
 	}
 	m, err := c.build(ctx, r, req, logs)

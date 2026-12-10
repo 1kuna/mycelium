@@ -211,6 +211,9 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contra
 		}
 		act, err := w.cfg.Envs.Prepare(a.launchCtx, view)
 		if err == nil {
+			if act.View == nil && req.PrivateRoot == "" {
+				return act, nil // shared preparation used the ordinary activation
+			}
 			ownsView := act.Dir == view.ViewRoot ||
 				act.Overlay != nil && act.Overlay.Root == view.ViewRoot && act.Overlay.Image == act.Dir
 			if act.View == nil || !ownsView {
@@ -359,8 +362,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		Logs:        a.spool,
 	}
 	if act.Overlay != nil {
-		// Protect the shared cache. The runtime mounts this attempt's
-		// writable view over its one lower path.
+		// The overlay's one writable view is mounted over its lower path.
 		spec.ReadOnly = []string{filepath.Join(w.cfg.Node.CacheRoot, "environments")}
 	}
 	if l.RetainEnvironment && act.View == nil {

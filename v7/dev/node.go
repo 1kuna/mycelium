@@ -288,16 +288,18 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		}
 	}
 	home, _ := os.UserHomeDir()
+	environments := filepath.Join(n.CacheRoot, "environments")
 	runner := cfg.Runner
 	if runner == nil {
-		runner = runtime.New(runtime.Config{StateRoot: n.StateRoot, Slice: n.Slice, Hide: Hidden(home, n)})
+		runner = runtime.New(runtime.Config{StateRoot: n.StateRoot, Slice: n.Slice, Hide: Hidden(home, n),
+			PublicImages: env.PublicImageRoot(environments)})
 	}
 	sweeper := files.NewSweeper()
 	stager := files.NewStager(filepath.Join(n.CacheRoot, "inputs"), n.NASRoot, cfg.Transfer, sweeper,
 		files.WithHub("", filepath.Join(home, ".config", "myce", "secrets", "hf_token"), nil)) // r6.77's worker-local secret
 	return worker.Run(ctx, worker.Config{
 		Node: n, API: cfg.API, Runner: runner, Prober: cfg.Prober,
-		Envs:     env.New(filepath.Join(n.CacheRoot, "environments"), sweeper, runner),
+		Envs:     env.New(environments, sweeper, runner),
 		Stager:   stager,
 		Transfer: cfg.Transfer, Sweeper: sweeper, Collect: files.Collect,
 		Publish: func(ref contract.AttemptRef, dir, session string) worker.Publisher {

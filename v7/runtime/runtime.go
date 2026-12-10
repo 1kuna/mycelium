@@ -23,6 +23,7 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -43,6 +44,9 @@ type Config struct {
 	// them. A hidden root keeps open what attempts use inside it: the state
 	// root, their own folders and grants, and this executable.
 	Hide []string
+	// PublicImages is read-only in every launched tree, including installers
+	// and extension checks. Builds stage outside this directory.
+	PublicImages string
 }
 
 // Runner is the platform runner. It implements contract.Runner.
@@ -70,8 +74,23 @@ func (r *Runner) init() error {
 		}
 		r.exe = exe
 		r.host, r.setup = newHost(r.cfg)
+		if r.setup == nil && r.cfg.PublicImages != "" {
+			if r.host.protectsPublicImages() {
+				// A mount-based policy needs this root before the first job,
+				// even if images are published while that job is running.
+				r.setup = os.MkdirAll(r.cfg.PublicImages, 0700)
+			} else if _, err := os.Lstat(r.cfg.PublicImages); errors.Is(err, os.ErrNotExist) {
+				r.cfg.PublicImages = ""
+			} else if err != nil {
+				r.setup = err
+			}
+		}
 	})
 	return r.setup
+}
+
+func (r *Runner) ProtectsPublicImages() bool {
+	return r.init() == nil && r.cfg.PublicImages != "" && r.host.protectsPublicImages()
 }
 
 // Sandboxes names the confiners this host's runner uses, for the inventory.

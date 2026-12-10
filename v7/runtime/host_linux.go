@@ -114,6 +114,8 @@ func (h linuxHost) admit(p *plan) error {
 
 func (h linuxHost) renumbers(sandbox bool) bool { return sandbox && h.enforcer == "bwrap" }
 
+func (h linuxHost) protectsPublicImages() bool { return h.enforcer == "bwrap" }
+
 func (h linuxHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
 	if h.slice == "" {
 		return newSessionGroup(0, nil), &syscall.SysProcAttr{Setsid: true}, nil

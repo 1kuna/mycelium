@@ -35,8 +35,10 @@ source, inputs, models, outputs, scratch and logs in a private attempt folder
 that the worker deletes after the queue accepts the result. Eligible Python
 jobs can activate a writable, attempt-owned view of a verified public wheel
 image using APFS cloning, Linux reflinks, or a Linux OverlayFS view. Package
-installs into that view are private to the attempt. Where the filesystem and
-worker cannot provide a view, the worker uses ordinary environment preparation.
+installs into that view are private to the attempt. An attempt-local install
+or a cache-only grant can use an image that's already ready. The worker can
+build a new image when it admits a cold shared environment install. If no
+usable view is available, ordinary environment preparation applies.
 
 Confirm deletion in `worker_data_deletions["ATTEMPT"]` of
 `myce status JOB_ID --json`. Check `verified: true` and the `removed` scopes.

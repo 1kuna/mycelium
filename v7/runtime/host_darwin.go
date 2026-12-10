@@ -72,6 +72,8 @@ func (darwinHost) admit(p *plan) error {
 
 func (darwinHost) renumbers(bool) bool { return false }
 
+func (darwinHost) protectsPublicImages() bool { return true }
+
 type computeMemory struct{}
 
 func readComputeMemory(context.Context) computeMemory { return computeMemory{} }

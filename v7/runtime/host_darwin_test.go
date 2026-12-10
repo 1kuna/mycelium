@@ -1,11 +1,61 @@
 package runtime
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
+
+func TestPublicImageReadOnlyInPlainJobs(t *testing.T) {
+	state := t.TempDir()
+	images := filepath.Join(state, "cache", "environments", "public", "envs-v2")
+	image := filepath.Join(images, "fixture")
+	if err := os.MkdirAll(image, 0700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(image, "package")
+	if err := os.WriteFile(file, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runner := New(Config{StateRoot: state, Hide: []string{state}, PublicImages: images})
+	for _, mode := range []string{"plain", "apfs-clone"} {
+		t.Run(mode, func(t *testing.T) {
+			var logs logBuf
+			s := spec(t, `
+set -eu
+test "$(cat "$IMAGE_FILE")" = original
+if (printf shared > "$IMAGE_FILE"); then exit 51; fi
+if [ -n "${VIRTUAL_ENV:-}" ]; then
+    test "$(cat "$VIRTUAL_ENV/package")" = original
+    printf private > "$VIRTUAL_ENV/package"
+    test "$(cat "$VIRTUAL_ENV/package")" = private
+fi
+`)
+			s.Env["IMAGE_FILE"], s.Logs = file, &logs
+			if mode == "apfs-clone" {
+				if err := os.MkdirAll(s.Dirs.Scratch, 0700); err != nil {
+					t.Fatal(err)
+				}
+				view := filepath.Join(s.Dirs.Scratch, "environment-view")
+				if err := unix.Clonefile(image, view, 0); err != nil {
+					t.Fatal(err)
+				}
+				s.Env["VIRTUAL_ENV"] = view
+			}
+			if exit := waitExitOf(t, start(t, runner, s), 5*time.Second); exit.Code != 0 {
+				t.Fatalf("write to the published image was not refused: %+v\n%s", exit, logs.String())
+			}
+		})
+		if err := os.WriteFile(file, []byte("original"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 func TestDarwinSeatbeltDoesNotNest(t *testing.T) {
 	probe := []string{sandboxExec, "-p", "(version 1)(allow default)", "/usr/bin/true"}
