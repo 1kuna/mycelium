@@ -97,13 +97,25 @@ func TestInstallIntoRoot(t *testing.T) {
 	if strings.Contains(out.String()+errOut.String(), fleetToken) {
 		t.Fatal("install printed the token")
 	}
-	// A reinstall keeps the host ID it already had.
-	os.WriteFile(l.Config(), []byte(`{"host":"kept-id","credentials":"`+l.Credentials()+`"}`), 0o600)
+	// A reinstall with a custody ledger keeps the machine ID.
+	session := filepath.Join(l.State(), "session")
+	if err := os.WriteFile(session, []byte("saved session"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if Main([]string{"install", "worker", "--root", root, "--queue", "http://q:1"}, &out, &errOut) != 0 {
 		t.Fatal(errOut.String())
 	}
-	if cfg, _ := client.ReadInstalled(l.Config()); cfg.Host != "kept-id" {
-		t.Fatalf("host %q", cfg.Host)
+	if next, err := client.ReadInstalled(l.Config()); err != nil || next.Host != cfg.Host {
+		t.Fatal("a reinstall with custody changed the machine ID")
+	}
+	if err := os.Remove(session); err != nil {
+		t.Fatal(err)
+	}
+	if Main([]string{"install", "worker", "--root", root, "--queue", "http://q:1"}, &out, &errOut) != 0 {
+		t.Fatal(errOut.String())
+	}
+	if next, err := client.ReadInstalled(l.Config()); err != nil || next.Host == "" || next.Host == cfg.Host {
+		t.Fatal("a reinstall without custody reused the machine ID")
 	}
 }
 
@@ -179,7 +191,8 @@ func TestInviteRedeemJoin(t *testing.T) {
 		t.Fatal(err)
 	}
 	join, fleet := Handlers(q, pin, fleetToken, nil)
-	host, _ := os.Hostname()
+	root := t.TempDir()
+	l, _ := localLayout(root, "worker")
 	mux := http.NewServeMux()
 	mux.Handle("/api/invites", join)
 	mux.Handle("/api/invites/redeem", join)
@@ -189,7 +202,12 @@ func TestInviteRedeemJoin(t *testing.T) {
 			w.WriteHeader(401)
 			return
 		}
-		json.NewEncoder(w).Encode(contract.CompactStatus{Machines: []contract.CompactMachine{{ID: host}}})
+		cfg, err := client.ReadInstalled(l.Config())
+		if err != nil || cfg.Host == "" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		json.NewEncoder(w).Encode(contract.CompactStatus{Machines: []contract.CompactMachine{{ID: cfg.Host}}})
 	})
 	srv := httptest.NewUnstartedServer(mux)
 	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
@@ -201,10 +219,9 @@ func TestInviteRedeemJoin(t *testing.T) {
 	if err := c.Call(context.Background(), http.MethodPost, "/api/invites", map[string]int{"expires_seconds": 60}, &inv); err != nil || inv.Fingerprint != pin {
 		t.Fatalf("%+v %v", inv, err)
 	}
-	if _, _, err := redeem(context.Background(), srv.URL, "wrong-pin", inv.Ticket, host); err == nil {
+	if _, _, err := redeem(context.Background(), srv.URL, "wrong-pin", inv.Ticket, "machine"); err == nil {
 		t.Fatal("redeemed against an unpinned identity")
 	}
-	root := t.TempDir()
 	var out, errOut bytes.Buffer
 	if code := Main([]string{"join", "--queue", srv.URL, "--pin", pin, "--ticket", inv.Ticket, "--root", root}, &out, &errOut); code != 0 {
 		t.Fatalf("join exit %d: %s", code, errOut.String())
@@ -212,12 +229,11 @@ func TestInviteRedeemJoin(t *testing.T) {
 	if !strings.Contains(out.String(), "is in the fleet") || strings.Contains(out.String()+errOut.String(), fleetToken) {
 		t.Fatalf("join output %q %q", out.String(), errOut.String())
 	}
-	l, _ := localLayout(root, "worker")
 	cfg, err := client.ReadInstalled(l.Config())
 	if token, got, err := client.Authority(cfg); err != nil || got != pin || token != fleetToken || cfg.Queue != srv.URL || cfg.JoiningFile != l.JoiningFile() {
 		t.Fatalf("%+v %v", cfg, err)
 	}
-	if _, _, err := redeem(context.Background(), srv.URL, pin, inv.Ticket, host); err == nil {
+	if _, _, err := redeem(context.Background(), srv.URL, pin, inv.Ticket, "machine"); err == nil {
 		t.Fatal("a ticket redeemed twice")
 	}
 }

@@ -220,10 +220,6 @@ func (f *fakeQueue) SetHostOff(ctx context.Context, r contract.HostOff) (contrac
 	return contract.HostState{Machine: r.Machine, Off: r.Reason}, f.enter("SetHostOff")
 }
 
-func (f *fakeQueue) ReleaseHostReservation(ctx context.Context, r contract.HostRelease) (contract.HostState, error) {
-	return contract.HostState{Machine: r.Machine}, f.enter("ReleaseHostReservation")
-}
-
 func (f *fakeQueue) HostState(ctx context.Context, machine string) (contract.HostState, error) {
 	return contract.HostState{Machine: machine, Quiescent: true}, f.enter("HostState")
 }

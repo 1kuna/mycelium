@@ -126,8 +126,6 @@ func TestCLIGolden(t *testing.T) {
 		{name: "file put", args: []string{"file", "put", filepath.Join(dir, "in.txt")}, stdout: `~"size_bytes":11`},
 		{name: "host off", args: []string{"host", "off", "m1", "--reason", "service"}, stdout: `~"off":true`},
 		{name: "host status wait", args: []string{"host", "status", "m1", "--wait"}, stdout: `~"quiescent":true`},
-		{name: "host reimage release", args: []string{"host", "release", "m1", "job1", "2", "--revision", "revision", "--tree-gone", "--clear-device", "gpu0", "--clear-device", "gpu1"}, stdout: `~{"ref":{"id":"job1","attempt":2},"revision":"revision","tree_gone":true,"cleared_devices":["gpu0","gpu1"]},"route":"POST /api/hosts/m1/reimage-release"`},
-		{name: "host reimage release needs evidence", args: []string{"host", "release", "m1", "job1", "2", "--revision", "revision"}, stderr: "--tree-gone", code: 1},
 		{name: "host device stop", args: []string{"host", "off", "m1", "gpu0", "--stop"}, stderr: "apply to whole hosts", code: 1},
 		{name: "host unknown", args: []string{"host", "placement", "m1"}, stderr: "unknown command", code: 2},
 		{name: "policy yaml", args: []string{"policy", "get", "--yaml"}, stdout: "tiers: [[production], ['*']]\n", stderr: "policy revision 3"},

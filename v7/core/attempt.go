@@ -248,6 +248,9 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 	if state != contract.StateSucceeded {
 		if a := w.attempt(store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})); a != nil && a.Executable() && a.Stop == nil {
 			a.Stop = &store.StopOrder{Cause: contract.StopCancel, At: w.now, Grace: q.window(a.Machine)}
+			if a.Unsent {
+				q.releaseAttempt(w, a, nil)
+			}
 		}
 	}
 	// A finished fan-out leaves memory with its tally; whether any piece
@@ -729,8 +732,16 @@ func (q *Queue) cancel(w *txn, j *store.Job, why string) {
 		if a.Ref.Job != j.ID {
 			continue
 		}
-		if wa := w.attempt(store.AttemptID(a.Ref)); wa.Executable() && (wa.Stop == nil || wa.Stop.Cause != contract.StopCancel) {
+		wa := w.attempt(store.AttemptID(a.Ref))
+		switch {
+		case wa.ExpiredAt != nil && wa.EndedAt == nil:
+			wa.Stop = &store.StopOrder{Cause: contract.StopCancel, At: w.now}
+			q.settleExpiry(w, wa)
+		case wa.Executable() && (wa.Stop == nil || wa.Stop.Cause != contract.StopCancel):
 			wa.Stop = &store.StopOrder{Cause: contract.StopCancel, At: w.now, Grace: q.window(wa.Machine)}
+			if wa.Unsent {
+				q.releaseAttempt(w, wa, nil)
+			}
 		}
 	}
 	for _, id := range w.liveChildren(j) {

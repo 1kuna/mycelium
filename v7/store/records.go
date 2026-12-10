@@ -124,12 +124,10 @@ type Attempt struct {
 	Class         string                           `json:"class"`
 	Resumable     bool                             `json:"resumable,omitempty"`
 
-	PriorCustodians []string  `json:"prior_custodians,omitempty"` // displaced predecessors until custody acknowledges a transfer
-	CustodianSeen   time.Time `json:"-"`                          // accepted contact while the custodian does not own inventory
-
 	GrantedAt         time.Time                    `json:"granted_at"`
 	StartedAt         *time.Time                   `json:"started_at,omitempty"`
-	ExpiredAt         *time.Time                   `json:"expired_at,omitempty"` // result authority suspended until recovery or a later offer
+	ExpiredAt         *time.Time                   `json:"expired_at,omitempty"`   // result authority suspended until recovery or a later offer
+	PeerOffered       bool                         `json:"peer_offered,omitempty"` // an expired attempt has a replacement offer on another machine
 	EndedAt           *time.Time                   `json:"ended_at,omitempty"`
 	Phase             contract.AttemptPhase        `json:"phase,omitempty"`
 	Reported          bool                         `json:"reported,omitempty"` // a check-in has listed it
@@ -138,7 +136,6 @@ type Attempt struct {
 	Outcome           contract.Outcome             `json:"outcome,omitempty"`
 	Cause             *contract.Cause              `json:"cause,omitempty"`
 	Released          bool                         `json:"released,omitempty"`
-	ReimageRelease    *contract.HostRelease        `json:"reimage_release,omitempty"` // typed operator evidence for a lost ledger
 	Kept              contract.FileManifest        `json:"kept,omitempty"`
 	ResultTransferred bool                         `json:"result_transferred,omitempty"` // the queue committed an ephemeral attempt result
 	Deletion          *contract.DeletionReceipt    `json:"deletion,omitempty"`

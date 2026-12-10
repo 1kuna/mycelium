@@ -96,7 +96,10 @@ func personalCmd(ctx context.Context, args []string, stdin io.Reader, stderr io.
 			if err != nil {
 				return err
 			}
-			s := Plan(l, contract.NodeConfig{Roles: []string{"worker"}, Role: "node", Personal: true, PersonalApp: true, Path: os.Getenv("PATH")})
+			s, err := Plan(l, contract.NodeConfig{Roles: []string{"worker"}, Role: "node", Personal: true, PersonalApp: true, Path: os.Getenv("PATH")})
+			if err != nil {
+				return err
+			}
 			s.Manual = true
 			if *data != "" {
 				if err := linkPersonalData(l, *data); err != nil {

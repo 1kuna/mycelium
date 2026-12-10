@@ -48,7 +48,6 @@ func (s *server) routes() {
 
 	m.HandleFunc(contract.RouteHostOff, s.hostOff)
 	m.HandleFunc(contract.RouteHostState, s.hostState)
-	m.HandleFunc(contract.RouteHostRelease, s.hostRelease)
 	m.HandleFunc(contract.RoutePolicyGet, s.policy)
 	m.HandleFunc(contract.RoutePolicySet, s.setPolicy)
 	m.HandleFunc(contract.RouteParityList, s.parity)
@@ -467,20 +466,6 @@ func (s *server) hostOff(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) hostState(w http.ResponseWriter, r *http.Request) {
 	st, err := s.q.HostState(r.Context(), r.PathValue("id"))
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	reply(w, st)
-}
-
-func (s *server) hostRelease(w http.ResponseWriter, r *http.Request) {
-	var body contract.HostRelease
-	if !decode(w, r, &body) {
-		return
-	}
-	body.Machine = r.PathValue("id")
-	st, err := s.q.ReleaseHostReservation(r.Context(), body)
 	if err != nil {
 		fail(w, err)
 		return

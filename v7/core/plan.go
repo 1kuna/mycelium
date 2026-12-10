@@ -263,10 +263,13 @@ func (q *Queue) apply(p contract.Plan) error {
 			wa := w.attempt(store.AttemptID(sp.Ref))
 			wa.Stop = &store.StopOrder{Cause: sp.Cause, Save: sp.Save && j.Spec.Resumable, Grace: sp.Grace,
 				At: w.now, For: sp.For, RAMAtReserve: sp.Cause == contract.StopMemory}
-			wa.MemoryAtStop = q.machines[wa.Machine].sample.MemoryAtStop(wa.Ref)
-			wj := w.job(j.ID)
-			wj.State = contract.StateStopping
-			w.note(j.ID, "stop: "+string(sp.Cause))
+			if wa.Unsent {
+				q.releaseAttempt(w, wa, nil)
+			} else {
+				wa.MemoryAtStop = q.machines[wa.Machine].sample.MemoryAtStop(wa.Ref)
+				w.job(j.ID).State = contract.StateStopping
+				w.note(j.ID, "stop: "+string(sp.Cause))
+			}
 			if sp.Cause == contract.StopInteractiveTurn {
 				w.job(sp.For).InteractiveTurn = wa.Machine
 			}

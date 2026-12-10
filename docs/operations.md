@@ -485,10 +485,10 @@ definition and role directory to recoverable Trash. The final worker on a host
 also clears its host maintenance status. Shared credential files, external
 data directories and NAS data stay in place.
 
-A machine that is already gone (status shows it silent) and holds no work can't
-uninstall itself. Run `myce leave --name MACHINE --now` from any authorized
-machine, and the queue forgets it. If its worker ever checks in again, it
-introduces itself with its inventory and joins as before.
+Run `myce leave --name MACHINE --now` from any authorized machine to forget
+a retired machine. The queue can forget a silent machine with no holds, or
+one past the custody deadline whose expired work has all been offered to
+peers. If its worker returns, it introduces itself with its inventory.
 
 Keep the queue reachable during removal. If the command stops partway through,
 rerun it with the same installation config to finish. `myce uninstall --config
@@ -665,15 +665,12 @@ No manual spool or database edits are needed.
 
 ## Other recovery procedures
 
-- **Reimaged v7 host with lost custody:** Keep the whole host off in queue
-  maintenance and let the reimaged worker check in. From `myce host status
-  HOST`, copy the exact job, attempt, revision and device list from
-  `reimage_candidates`. Verify on that same physical host that the reimage
-  removed the old tree and each listed card is clear. Submit the attestation
-  with `myce host release HOST JOB ATTEMPT --revision REV --tree-gone` and add
-  `--clear-device DEVICE` for each listed card. This commits physical release
-  of that reservation. The host stays in maintenance until `myce host on`.
-  The [custody model](v7/custody-model.md) describes when release can commit.
+- **Reimaged v7 host with lost custody:** Use a fresh invite to join the
+  reimaged worker. The installer assigns a new machine ID when the local
+  custody ledger is gone. After the old ID has expired and peers have been
+  offered replacements for its work, forget it with
+  `myce leave --name OLD_MACHINE --now`. See the
+  [custody model](v7/custody-model.md).
 - **NAS mount lost or slow:** see [NAS mounts](#nas-mounts).
 - **Accelerator quarantined after driver faults:** a Linux worker reads the
   kernel journal (`journalctl -k`) as its own account and

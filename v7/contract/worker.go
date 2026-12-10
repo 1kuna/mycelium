@@ -12,6 +12,11 @@ import (
 // worker de-duplicates by AttemptRef.
 
 const (
+	CodeMachineSessionConflict = "machine_session_conflict"
+	CodeMachineCustodyMissing  = "machine_custody_missing"
+)
+
+const (
 	WorkerProtocolHeader = "X-Myce-Worker-Protocol"
 	WorkerProtocol       = "v7"
 )
@@ -49,19 +54,18 @@ const (
 )
 
 type AttemptReport struct {
-	Ref            AttemptRef         `json:"ref"`
-	LiveTree       bool               `json:"live_tree,omitempty"`       // the runtime checked its exact process identity
-	CustodySession string             `json:"custody_session,omitempty"` // session on the durable attempt record
-	Phase          AttemptPhase       `json:"phase"`
-	StopKind       StopCause          `json:"stop_kind,omitempty"`
-	MemoryAtStop   *MemoryStopReading `json:"memory_at_stop,omitempty"`
-	Stopping       bool               `json:"stopping,omitempty"`   // the worker already initiated a stop
-	Started        bool               `json:"started"`              // the command itself began; the queue reads StartedAt
-	StartedAt      *time.Time         `json:"started_at,omitempty"` // when it began, by the worker's clock: the queue's only evidence of a start, and how it judges a start window
-	Cause          *Cause             `json:"cause,omitempty"`
-	Checkpoint     *FileCheckpoint    `json:"checkpoint,omitempty"`   // newest local generation not yet accepted
-	PrivateData    bool               `json:"private_data,omitempty"` // this worker staged all data under the attempt root
-	Deletion       *DeletionReceipt   `json:"deletion,omitempty"`
+	Ref          AttemptRef         `json:"ref"`
+	LiveTree     bool               `json:"live_tree,omitempty"` // the runtime checked its exact process identity
+	Phase        AttemptPhase       `json:"phase"`
+	StopKind     StopCause          `json:"stop_kind,omitempty"`
+	MemoryAtStop *MemoryStopReading `json:"memory_at_stop,omitempty"`
+	Stopping     bool               `json:"stopping,omitempty"`   // the worker already initiated a stop
+	Started      bool               `json:"started"`              // the command itself began; the queue reads StartedAt
+	StartedAt    *time.Time         `json:"started_at,omitempty"` // when it began, by the worker's clock: the queue's only evidence of a start, and how it judges a start window
+	Cause        *Cause             `json:"cause,omitempty"`
+	Checkpoint   *FileCheckpoint    `json:"checkpoint,omitempty"`   // newest local generation not yet accepted
+	PrivateData  bool               `json:"private_data,omitempty"` // this worker staged all data under the attempt root
+	Deletion     *DeletionReceipt   `json:"deletion,omitempty"`
 	// ApplicationProgress is the job's own progress file, as last read.
 	ApplicationProgress *ProgressReport `json:"application_progress,omitempty"`
 }
@@ -94,9 +98,7 @@ type DeletionReceipt struct {
 // CheckinReply carries directives. Directives are idempotent by Ref.
 type CheckinReply struct {
 	ReleaseAcks   []AttemptRef      `json:"release_acks,omitempty"`   // exact releases committed by the queue
-	CleanupOnly   bool              `json:"cleanup_only,omitempty"`   // for a displaced session without machine authority
-	Held          []AttemptRef      `json:"held,omitempty"`           // displaced attempts authorized to publish under this session
-	CustodyProofs bool              `json:"custody_proofs,omitempty"` // supports LiveTree and CustodySession
+	CustodyProofs bool              `json:"custody_proofs,omitempty"` // supports LiveTree and release receipts
 	DeletionAcks  []AttemptRef      `json:"deletion_acks,omitempty"`
 	Directives    []Directive       `json:"directives"`
 	Period        time.Duration     `json:"period"`            // next check-in, measured from queue load

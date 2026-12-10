@@ -190,14 +190,15 @@ func TestAttemptCustody(t *testing.T) {
 			t.Fatal("host loss stranded the grant")
 		}
 		for _, reports := range [][]contract.AttemptReport{nil, {{Ref: original, Phase: contract.PhaseReleased}}} {
-			custodyCheckin(e, "m1", "unrelated", "", reports...)
+			custodyCheckin(e, "m1", "unrelated", "other-ledger", reports...)
 			if !custodyHeld(e, original) {
 				t.Fatal("unrelated session discarded the original reservation")
 			}
 		}
+		e.clock.Advance(2 * machineLossGrace) // the unrelated session has also gone silent
 		reply := custodyCheckin(e, "m1", "s1", "", running(original))
-		if !reply.CleanupOnly || !slices.Equal(reply.Stale, []contract.AttemptRef{original}) || !custodyHeld(e, original) {
-			t.Fatalf("displaced worker could not stop its own tree: %+v", reply)
+		if !slices.Equal(reply.Stale, []contract.AttemptRef{original}) || !custodyHeld(e, original) {
+			t.Fatalf("returning custodian could not stop its own tree: %+v", reply)
 		}
 		released := contract.AttemptReport{Ref: original, Phase: contract.PhaseReleased}
 		for range 2 {
@@ -212,89 +213,6 @@ func TestAttemptCustody(t *testing.T) {
 		}
 		if got := e.job(j.ID); got.Attempt != next.Ref.Attempt || got.Losses != 1 {
 			t.Fatalf("cleanup affected replacement: attempt %d losses %d", got.Attempt, got.Losses)
-		}
-	})
-
-	t.Run("displaced recovery awaits proof", func(t *testing.T) {
-		e := newEnv(t)
-		s := spec("displaced recovery")
-		s.WorkerData = contract.WorkerDataEphemeral
-		j := e.submit(s)
-		original := e.start("m1", "s1")
-		e.clock.Advance(machineLossGrace)
-		e.tick()
-		custodyCheckin(e, "m1", "unrelated", "")
-
-		recovering := contract.AttemptReport{Ref: original, Phase: contract.PhaseRecovering}
-		reply := custodyCheckin(e, "m1", "s1", "", recovering)
-		if !reply.CleanupOnly || len(reply.Stale) != 0 || !custodyHeld(e, original) {
-			t.Fatalf("displaced worker without proof: %+v", reply)
-		}
-		if err := e.complete("m1", "s1", original, true, "", nil); code(err) != contract.CodeCustodyPending {
-			t.Fatalf("unverified cleanup report settled the loss: %v", err)
-		}
-		exit := contract.AttemptReport{Ref: original, Phase: contract.PhaseExited, StartedAt: &t0}
-		reply = custodyCheckin(e, "m1", "s1", "", exit)
-		if !reply.CleanupOnly || len(reply.Directives) != 0 || len(reply.Stale) != 0 {
-			t.Fatalf("displaced custodian's exit was discarded: %+v", reply)
-		}
-		if err := e.complete("m1", "s1", original, true, "", nil); err != nil {
-			t.Fatal(err)
-		}
-		if got := e.job(j.ID); got.State != contract.StateSucceeded || got.Losses != 0 {
-			t.Fatalf("recovered job state %s, losses %d", got.State, got.Losses)
-		}
-		// Replay a lost completion reply, then verify that only the exact
-		// displaced custodian can confirm deletion of the private data.
-		exit.PrivateData = true
-		reply = custodyCheckin(e, "m1", "s1", "", exit)
-		if d := find(reply, contract.ActRelease); d == nil || !d.ResultAccepted {
-			t.Fatalf("the displaced custodian lost its result acknowledgement: %+v", reply)
-		}
-		receipt := contract.AttemptReport{Ref: original, Phase: contract.PhaseReleased, PrivateData: true,
-			Deletion: &contract.DeletionReceipt{Machine: "m1", At: e.clock.Now(), Removed: []string{"attempt_tree", "custody_payload"}, Verified: true}}
-		if reply := custodyCheckin(e, "m1", "stranger", "", receipt); len(reply.DeletionAcks) != 0 {
-			t.Fatalf("an unrelated session was allowed to confirm deletion: %+v", reply)
-		}
-		if reply := custodyCheckin(e, "m1", "s1", "", receipt); !slices.Equal(reply.DeletionAcks, []contract.AttemptRef{original}) {
-			t.Fatalf("the exact displaced custodian could not confirm deletion: %+v", reply)
-		}
-	})
-
-	t.Run("displaced live recovery has its own contact window", func(t *testing.T) {
-		e := newEnv(t)
-		j := e.submit(spec("displaced live recovery"))
-		original := e.start("m1", "s1")
-		e.clock.Advance(machineLossGrace)
-		e.tick()
-		custodyCheckin(e, "m1", "unrelated", "")
-		live := running(original)
-		live.LiveTree = true
-		reply := custodyCheckin(e, "m1", "s1", "", live)
-		if !reply.CleanupOnly || !slices.Equal(reply.Held, []contract.AttemptRef{original}) || len(reply.Stale) != 0 {
-			t.Fatalf("displaced custodian's live proof was discarded: %+v", reply)
-		}
-		// Re-exec twice without persisting the first custody transfer, as
-		// happens when the queue commits a check-in but its reply is lost.
-		live.CustodySession = "s1"
-		for _, successor := range []string{"s2", "s3"} {
-			reply = custodyCheckin(e, "m1", successor, "s1", live)
-			if !reply.CleanupOnly || !slices.Equal(reply.Held, []contract.AttemptRef{original}) {
-				t.Fatalf("displaced successor lost its grant: %+v", reply)
-			}
-		}
-		e.reopen()
-		e.q.StartServing()
-		e.clock.Advance(machineLossGrace - time.Second)
-		custodyCheckin(e, "m1", "unrelated", "")
-		e.tick()
-		if got := e.job(j.ID); got.State != contract.StateRunning || got.Session != "s3" {
-			t.Fatalf("displaced grant lost before its deadline: %+v", got)
-		}
-		e.clock.Advance(time.Second)
-		e.tick()
-		if got := e.job(j.ID); got.State != contract.StateQueued || !custodyHeld(e, original) {
-			t.Fatalf("the bound worker's contact renewed someone else's grant: %+v", got)
 		}
 	})
 
@@ -321,63 +239,6 @@ func TestAttemptCustody(t *testing.T) {
 		}
 		if got := e.job(j.ID); got.State != contract.StateQueued || got.Losses != 0 || custodyHeld(e, original) {
 			t.Fatalf("maintenance move did not release without loss: %+v", got)
-		}
-	})
-
-	t.Run("reimaged host reclaims stranded reservation", func(t *testing.T) {
-		e := newEnv(t)
-		e.planner.mu.Lock()
-		e.planner.devices = []string{"gpu0", "gpu1"}
-		e.planner.mu.Unlock()
-		e.submit(spec("reimage"))
-		original := e.start("m1", "s1")
-		e.clock.Advance(machineLossGrace)
-		e.tick()
-		if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true}); err != nil {
-			t.Fatal(err)
-		}
-		custodyCheckin(e, "m1", "reimaged", "")
-		if !custodyHeld(e, original) {
-			t.Fatal("empty report released the old reservation")
-		}
-		st, err := e.q.HostState(e.ctx, "m1")
-		if err != nil || st.Quiescent || len(st.ReimageCandidates) != 1 || st.ReimageCandidates[0].Ref != original {
-			t.Fatalf("reimage candidate: %+v, %v", st, err)
-		}
-		r := contract.HostRelease{Machine: "m1", Ref: original, Revision: st.ReimageCandidates[0].Revision, TreeGone: true,
-			ClearedDevices: []string{"gpu1", "gpu0"}}
-		for _, bad := range []contract.HostRelease{
-			{Machine: "m1", Ref: original, Revision: r.Revision, ClearedDevices: r.ClearedDevices},
-			{Machine: "m1", Ref: original, Revision: r.Revision, TreeGone: true, ClearedDevices: []string{"gpu0", "gpu0"}},
-			{Machine: "m1", Ref: original, Revision: "obsolete", TreeGone: true, ClearedDevices: r.ClearedDevices},
-		} {
-			if _, err := e.q.ReleaseHostReservation(e.ctx, bad); err == nil || !custodyHeld(e, original) {
-				t.Fatalf("incomplete or outdated evidence released custody: %+v, %v", bad, err)
-			}
-		}
-		e.reopen()
-		if _, err := e.q.ReleaseHostReservation(e.ctx, r); code(err) != "reimage_report_required" || !custodyHeld(e, original) {
-			t.Fatalf("release did not require a fresh report: %v", err)
-		}
-		custodyCheckin(e, "m1", "reimaged", "")
-		if st, err := e.q.ReleaseHostReservation(e.ctx, r); err != nil || !st.Quiescent {
-			t.Fatalf("verified release: %+v, %v", st, err)
-		}
-		e.reopen()
-		if custodyHeld(e, original) {
-			t.Fatal("verified reimage could not release the reservation")
-		}
-		if _, err := e.q.ReleaseHostReservation(e.ctx, r); err != nil {
-			t.Fatalf("committed evidence could not be replayed: %v", err)
-		}
-		if err := e.complete("m1", "s1", original, true, "", nil); !errors.Is(err, contract.ErrStale) {
-			t.Fatalf("release reopened result authority: %v", err)
-		}
-		if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1"}); err != nil {
-			t.Fatal(err)
-		}
-		if next := e.start("m1", "reimaged"); next.Job != original.Job || next.Attempt != original.Attempt+1 {
-			t.Fatalf("released slots did not reach placement: %+v", next)
 		}
 	})
 
@@ -554,6 +415,149 @@ func TestAttemptCustody(t *testing.T) {
 			t.Fatalf("outcome was not accepted from the replacement: %s attempt %d", got.State, got.Attempt)
 		}
 	})
+}
+
+func TestCustodyRejectsLedgerlessReinstall(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("reinstall"))
+	original := e.start("m1", "s1")
+	e.clock.Advance(machineLossGrace)
+	e.tick()
+	inv := inventory
+	_, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "new", Inventory: &inv})
+	if code(err) != "machine_custody_missing" || !custodyHeld(e, original) {
+		t.Fatalf("same-ID reinstall: %v, reservation held: %t", err, custodyHeld(e, original))
+	}
+	if _, err := e.q.Leave(e.ctx, "m1", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.q.HostState(e.ctx, "m1"); err != nil {
+		t.Fatalf("leave forgot the old ID before a replacement offer: %v", err)
+	}
+	e.checkin("new-machine", "new")
+	e.tick()
+	next := find(e.checkin("new-machine", "new"), contract.ActStart)
+	if next == nil || next.Ref != (contract.AttemptRef{Job: j.ID, Attempt: 2}) {
+		t.Fatalf("fresh machine identity cannot take the retry: %+v", next)
+	}
+	if err := e.complete("new-machine", "new", next.Ref, true, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	e.reopen() // the peer offer is durable even after its attempt completed
+	e.clock.Advance(machineLossGrace)
+	e.checkin("new-machine", "new")
+	e.tick()
+	if _, err := e.q.Leave(e.ctx, "m1", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.q.HostState(e.ctx, "m1"); code(err) != contract.CodeMachineUnknown || !custodyHeld(e, original) {
+		t.Fatalf("leave did not forget just the old ID: %v, reservation held: %t", err, custodyHeld(e, original))
+	}
+}
+
+func TestCustodyWaitsForTheBoundSession(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("one session"))
+	original := e.start("m1", "s1")
+	e.clock.Advance(machineLossGrace)
+	e.tick()
+	custodyCheckin(e, "m1", "bound", "other-ledger")
+	exit := contract.AttemptReport{Ref: original, Phase: contract.PhaseExited, StartedAt: &t0}
+	inv := inventory
+	_, err := e.q.Checkin(e.ctx, contract.Checkin{
+		Machine: "m1", Session: "s2", PreviousSession: "s1", Inventory: &inv, Attempts: []contract.AttemptReport{exit},
+	})
+	var refusal *contract.APIError
+	if !errors.As(err, &refusal) || refusal.Code != "machine_session_conflict" || refusal.RetryAfter != machineLossGrace {
+		t.Fatalf("the old custodian did not get the bound session's retry time: %v", err)
+	}
+	if err := e.complete("m1", "s2", original, true, "", nil); !errors.Is(err, contract.ErrStale) {
+		t.Fatalf("a second session could publish: %v", err)
+	}
+	e.clock.Advance(machineLossGrace)
+	reply := custodyCheckin(e, "m1", "s2", "s1", exit)
+	if release := find(reply, contract.ActRelease); release == nil || release.Ref != original {
+		t.Fatalf("ordinary rebind after expiry did not reconcile the old exit: %+v", reply)
+	}
+	if got := e.job(j.ID); got.State != contract.StateQueued || got.Losses != 1 {
+		t.Fatalf("late exit changed the retry: state %s, losses %d", got.State, got.Losses)
+	}
+}
+
+func TestCustodyWithdrawsUnofferedMaintenanceGrant(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("maintenance on a peer"))
+	original := e.start("m1", "s1")
+	e.clock.Advance(machineLossGrace)
+	e.checkin("m2", "t1")
+	e.tick()
+	next := contract.AttemptRef{Job: j.ID, Attempt: 2}
+	if !custodyHeld(e, next) {
+		t.Fatal("the peer was never granted a replacement")
+	}
+	if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m2", Off: true, Stop: true}); err != nil {
+		t.Fatal(err)
+	}
+	// Let the original return before the maintenance peer checks in.
+	exit := contract.AttemptReport{Ref: original, Phase: contract.PhaseExited, StartedAt: &t0}
+	custodyCheckin(e, "m1", "s2", "s1", exit)
+	if custodyHeld(e, next) {
+		t.Fatal("maintenance retained a grant that was never offered")
+	}
+	if err := e.complete("m1", "s2", original, true, "", nil); err != nil {
+		t.Fatalf("withdrawal fenced the original: %v", err)
+	}
+	if got := e.job(j.ID); got.State != contract.StateSucceeded || got.Losses != 0 {
+		t.Fatalf("withdrawal changed accounting: state %s, losses %d", got.State, got.Losses)
+	}
+}
+
+func TestCustodyPublicationPendingEnds(t *testing.T) {
+	for _, trigger := range []string{"publication", "tick", "check-in", "cancel"} {
+		t.Run(trigger, func(t *testing.T) {
+			e := newEnv(t)
+			j := e.submit(spec("pending publication"))
+			original := e.start("m1", "s1")
+			e.clock.Advance(machineLossGrace)
+			e.tick()
+			save := contract.CheckpointPublication{Ref: original, Machine: "m1", Session: "s1"}
+			if _, err := e.q.PublishCheckpoint(e.ctx, save); code(err) != contract.CodeCustodyPending {
+				t.Fatalf("initial publication should wait for proof: %v", err)
+			}
+			if trigger != "cancel" {
+				e.clock.Advance(machineLossGrace - time.Second)
+				if err := e.complete("m1", "s1", original, true, "", nil); code(err) != contract.CodeCustodyPending {
+					t.Fatalf("publication ended before its deadline: %v", err)
+				}
+				e.clock.Advance(time.Second)
+			}
+			switch trigger {
+			case "tick":
+				e.tick()
+			case "check-in":
+				custodyCheckin(e, "m1", "s1", "", contract.AttemptReport{Ref: original, Phase: contract.PhaseExited, StartedAt: &t0})
+			case "cancel":
+				ack, err := e.q.Cancel(e.ctx, j.ID)
+				if err != nil || !ack.WillNotRun || ack.Release == nil || *ack.Release != "pending" {
+					t.Fatalf("cancel: %+v %v", ack, err)
+				}
+			}
+			if _, err := e.q.PublishCheckpoint(e.ctx, save); !errors.Is(err, contract.ErrStale) {
+				t.Fatalf("publication did not receive a definitive answer: %v", err)
+			}
+			if err := e.complete("m1", "s1", original, true, "", nil); !errors.Is(err, contract.ErrStale) {
+				t.Fatalf("result did not receive a definitive answer: %v", err)
+			}
+			e.reopen()
+			wantLosses := 1
+			if trigger == "cancel" {
+				wantLosses = 0
+			}
+			if got := e.job(j.ID); got.Losses != wantLosses || !custodyHeld(e, original) {
+				t.Fatalf("losses %d, reservation held: %t", got.Losses, custodyHeld(e, original))
+			}
+		})
+	}
 }
 
 func custodyCheckin(e *env, machine, session, previous string, reports ...contract.AttemptReport) contract.CheckinReply {

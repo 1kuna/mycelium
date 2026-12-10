@@ -223,7 +223,7 @@ func allRoutes() []string {
 		contract.RouteExtensionAdd, contract.RouteExtensionGet, contract.RouteReceiver, contract.RouteBlob,
 		contract.RouteInputClaim, contract.RoutePreflight, contract.RouteResumeFile, contract.RouteCheckin, contract.RouteComplete,
 		contract.RouteCheckpoint, contract.RouteLogBatch, contract.RouteSleep, contract.RouteLeave, contract.RouteHostOff,
-		contract.RouteHostState, contract.RouteHostRelease, contract.RoutePolicyGet, contract.RoutePolicySet, contract.RouteParityList, contract.RouteParityAdd,
+		contract.RouteHostState, contract.RoutePolicyGet, contract.RoutePolicySet, contract.RouteParityList, contract.RouteParityAdd,
 		contract.RouteParityDel, contract.RouteInvite, contract.RouteRedeem, contract.RouteRelease, contract.RouteReleaseSet, contract.RouteArtifact,
 	} {
 		r = strings.NewReplacer("{id}", "example-job-id", "{hash}", sha, "{digest}", sha, "{project}", "p", "{name}", "n").Replace(r)

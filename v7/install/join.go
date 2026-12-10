@@ -324,7 +324,10 @@ func joinCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	if err != nil {
 		return err
 	}
-	s := Plan(l, contract.NodeConfig{Roles: []string{"worker"}, Role: "node", Personal: laptop()})
+	s, err := Plan(l, contract.NodeConfig{Roles: []string{"worker"}, Role: "node", Personal: laptop()})
+	if err != nil {
+		return err
+	}
 	addr, token, err := redeem(ctx, *queue, *pin, *ticket, s.Node.Host)
 	if err != nil {
 		return err

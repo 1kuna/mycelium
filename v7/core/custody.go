@@ -1,10 +1,6 @@
 package core
 
 import (
-	"context"
-	"crypto/sha256"
-	"fmt"
-	"slices"
 	"time"
 
 	"mycelium/v7/contract"
@@ -39,6 +35,18 @@ func (q *Queue) settleExpiry(w *txn, a *store.Attempt) {
 	}
 }
 
+func expiryOverdue(a *store.Attempt, now time.Time) bool {
+	return a.ExpiredAt != nil && a.EndedAt == nil && !now.Before(a.ExpiredAt.Add(machineLossGrace))
+}
+
+func (q *Queue) settleOverdueExpiry(w *txn, a *store.Attempt) bool {
+	if !expiryOverdue(a, w.now) {
+		return false
+	}
+	q.endAttempt(w, w.attempt(store.AttemptID(a.Ref)), contract.OutcomeHostFault, contactExpired, nil)
+	return true
+}
+
 func recoveryProof(r contract.AttemptReport) bool {
 	return r.Phase == contract.PhaseExited || r.LiveTree &&
 		(r.Phase == contract.PhaseRunning || r.Phase == contract.PhaseFrozen || r.Phase == contract.PhaseSaving)
@@ -48,7 +56,7 @@ func recoveryProof(r contract.AttemptReport) bool {
 // offer closes the original in that same write, so an ended attempt can
 // never become eligible again, regardless of subsequent retries.
 func (q *Queue) tryRecover(w *txn, a *store.Attempt, r contract.AttemptReport) {
-	if a.Unsent || a.ExpiredAt == nil || a.EndedAt != nil || !recoveryProof(r) {
+	if q.settleOverdueExpiry(w, a) || a.Unsent || a.ExpiredAt == nil || a.EndedAt != nil || !recoveryProof(r) {
 		return
 	}
 	j := w.jobOr(a.Ref.Job)
@@ -58,7 +66,7 @@ func (q *Queue) tryRecover(w *txn, a *store.Attempt, r contract.AttemptReport) {
 	if j.Attempt != a.Ref.Attempt {
 		id := store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})
 		if next := w.attemptOr(id); next != nil && next.Executable() {
-			if !next.Unsent || next.Stop != nil {
+			if !next.Unsent {
 				return
 			}
 			next = w.attempt(id)
@@ -81,80 +89,4 @@ func (q *Queue) tryRecover(w *txn, a *store.Attempt, r contract.AttemptReport) {
 	}
 	recovered.ExpiredAt = nil
 	w.note(j.ID, "recovered attempt custody")
-}
-
-func reimageReport(m *machine, now time.Time) bool {
-	return m.rec.Off != "" && !m.lost && !m.lastSeen.IsZero() && now.Sub(m.lastSeen) <= m.allowance() && m.reported == 0
-}
-
-func reimageCandidate(m *machine, a *store.Attempt) bool {
-	return !a.Unsent && !a.Executable() && a.Session != m.rec.Session
-}
-
-// The revision lets an operator name both custody sessions without sharing
-// session IDs, which workers use as evidence of succession.
-func reimageRevision(m *machine, a *store.Attempt) string {
-	h := sha256.New()
-	fmt.Fprintf(h, "%q\n%q\n%q\n%q\n", m.rec.ID, m.rec.Session, a.Session, store.AttemptID(a.Ref))
-	for _, at := range []*time.Time{a.ExpiredAt, a.EndedAt} {
-		if at != nil {
-			fmt.Fprint(h, at.UnixNano())
-		}
-		fmt.Fprintln(h)
-	}
-	return fmt.Sprintf("%x", h.Sum(nil))
-}
-
-// ReleaseHostReservation accepts an operator's exact physical evidence when
-// the old ledger was lost. The reservation is fenced and released together.
-func (q *Queue) ReleaseHostReservation(ctx context.Context, r contract.HostRelease) (contract.HostState, error) {
-	if !r.TreeGone || r.Revision == "" || r.Ref.Job == "" || r.Ref.Attempt < 1 {
-		return contract.HostState{}, fieldErr(contract.CodeRequestInvalid, "reimage_release", "name an exact custody revision and verify the old tree is gone after reimaging")
-	}
-	r.ClearedDevices = slices.Clone(r.ClearedDevices)
-	slices.Sort(r.ClearedDevices)
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return contract.HostState{}, err
-	}
-	m := q.machines[r.Machine]
-	if m == nil {
-		return contract.HostState{}, apiErr(404, contract.CodeMachineUnknown, "machine is unknown")
-	}
-	id := store.AttemptID(r.Ref)
-	if err := q.tx(func(w *txn) error {
-		a := w.attemptOr(id)
-		if a == nil {
-			w.extra = append(w.extra, func(tx *store.Tx) error {
-				var stored store.Attempt
-				found, err := tx.Get(store.Attempts, id, &stored)
-				if err != nil {
-					return err
-				}
-				if found && stored.Machine == r.Machine && stored.ReimageRelease != nil &&
-					stored.ReimageRelease.Revision == r.Revision && slices.Equal(stored.ReimageRelease.ClearedDevices, r.ClearedDevices) {
-					return nil // replay after a committed release
-				}
-				return contract.ErrStale
-			})
-			return nil
-		}
-		if a.Machine != r.Machine || !reimageCandidate(m, a) || r.Revision != reimageRevision(m, a) {
-			return contract.ErrStale
-		}
-		if !reimageReport(m, w.now) {
-			return apiErr(409, "reimage_report_required", "take the host off and wait for a fresh empty custody report from the reimaged worker")
-		}
-		if !slices.Equal(r.ClearedDevices, slices.Sorted(slices.Values(a.Devices))) {
-			return fieldErr(contract.CodeRequestInvalid, "cleared_devices", "verify every device held by this reservation")
-		}
-		a = w.attempt(id)
-		a.ReimageRelease = &r
-		q.releaseAttempt(w, a, nil)
-		return nil
-	}); err != nil {
-		return contract.HostState{}, err
-	}
-	return q.hostState(r.Machine), nil
 }

@@ -448,16 +448,16 @@ func (w *worker) cycle(ctx context.Context) {
 	w.blockedSaid = false
 	w.mu.Lock()
 	w.custodyProofs = reply.CustodyProofs
-	if c.Inventory != nil && !reply.CleanupOnly {
+	if c.Inventory != nil {
 		w.sentInv = true
 	}
 	// The queue holds the adopted attempts under this session now. Stop
 	// naming the previous one only once custody names this one: the queue
 	// keeps the sessions custody may name until a check-in without one.
-	if !reply.CleanupOnly && c.PreviousSession != "" && w.rebindLocked() {
+	if c.PreviousSession != "" && w.rebindLocked() {
 		w.prevSession = ""
 	}
-	if !w.saved && !reply.CleanupOnly {
+	if !w.saved {
 		// The next worker process on this machine (an upgrade's exec, a
 		// restart) names this session and takes over at once, instead of
 		// being refused as a second worker for the whole allowance.
@@ -491,10 +491,6 @@ func (w *worker) cycle(ctx context.Context) {
 		delete(w.attempts, r.Ref)
 	}
 	w.mu.Unlock()
-	if reply.CleanupOnly {
-		w.apply(reply)
-		return
-	}
 	w.cfg.Sweeper.SetNeeded(reply.Needed)
 	w.requestDisk(c.Sample.Disk, reply.DiskNeed)
 	w.answerTools(reply.Tools)
@@ -550,25 +546,19 @@ func (w *worker) requestDisk(volumes []contract.DiskVolume, need map[string]uint
 func (w *worker) rebindLocked() bool {
 	ok := true
 	for _, a := range w.attempts {
-		if !w.rebindAttemptLocked(a) {
-			ok = false
+		if a.cleaning || a.rec.Dirs.Root == "" || a.rec.Session == w.session {
+			continue
 		}
+		rec := a.rec
+		rec.Session = w.session
+		if err := writeRecord(w.cfg.Node.StateRoot, rec); err != nil {
+			log.Printf("worker: %v: custody record: %v", a.ref, err)
+			ok = false
+			continue
+		}
+		a.rec.Session = w.session
 	}
 	return ok
-}
-
-func (w *worker) rebindAttemptLocked(a *attempt) bool {
-	if a.cleaning || a.rec.Dirs.Root == "" || a.rec.Session == w.session {
-		return true
-	}
-	rec := a.rec
-	rec.Session = w.session
-	if err := writeRecord(w.cfg.Node.StateRoot, rec); err != nil {
-		log.Printf("worker: %v: custody record: %v", a.ref, err)
-		return false
-	}
-	a.rec.Session = w.session
-	return true
 }
 
 // upgrade applies a release the queue names once per version. Running work
@@ -765,7 +755,6 @@ func (w *worker) checkin() contract.Checkin {
 	for _, a := range w.attempts {
 		r := a.report()
 		if w.custodyProofs {
-			r.CustodySession = a.rec.Session
 			if p, ok := a.proc.(interface{ LiveTree() bool }); ok && a.live() {
 				r.LiveTree = p.LiveTree()
 			}
@@ -902,16 +891,6 @@ func (w *worker) apply(reply contract.CheckinReply) {
 					a.settled = true
 				}
 				w.releaseLocked(a)
-			}
-		}
-	}
-	for _, ref := range reply.Held {
-		if a := w.attempts[ref]; a != nil {
-			w.rebindAttemptLocked(a)
-			select {
-			case <-a.held:
-			default:
-				close(a.held)
 			}
 		}
 	}

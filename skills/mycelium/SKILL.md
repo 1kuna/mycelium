@@ -58,7 +58,7 @@ Mycelium measures every run's peak and sizes later runs of the same frozen recip
 
 Machines leave and memory stops move jobs; a job without a checkpoint then starts over. Personal Macs and Windows PCs lend only while their owner switches them On, and switching Off moves their jobs. Higher tiers move checkpointed work to make room, and only movable or time-bounded work backfills room a higher-ranked job is waiting for, so a resumable job with an `advanced.wall_time` reaches more capacity.
 
-During provisional loss, the original worker keeps a late save and result pending until check-in proves custody. Once a replacement is offered, it resumes from the newest save the queue had already accepted.
+During provisional loss, the original worker has up to 75 seconds after expiry to prove custody. A replacement offer or cancellation closes the original attempt’s publication immediately. The replacement resumes from the newest save the queue accepted.
 
 ```sh
 myce init --resumable --entry train --output metrics.json -- python train.py

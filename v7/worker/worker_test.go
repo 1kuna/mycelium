@@ -568,27 +568,24 @@ func TestRestartPublishesAdoptedExitsFinalSave(t *testing.T) {
 			t.Fatal("the adopted exit was not seen")
 		}
 	}
-	h.api.pendingCheckpoint = true
-	h.api.push(contract.CheckinReply{CleanupOnly: true, CustodyProofs: true, Held: []contract.AttemptRef{ref1}})
-	h.cycle()
-	// Only that attempt can publish. No later full machine check-in unblocks
-	// it, and a provisional response retains the checkpoint and its result.
-	for deadline := time.Now().Add(5 * time.Second); !slices.Contains(h.ev.all(), "checkpoint pending"); time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("displaced worker did not try to publish its final checkpoint")
-		}
+	if got := h.ev.all(); slices.Contains(got, "checkpoint pending") || slices.Contains(got, "complete") {
+		t.Fatalf("published before full rebind: %v", got)
 	}
+	h.api.mu.Lock()
+	h.api.pendingCheckpoint = true
+	h.api.mu.Unlock()
+	h.cycle()
+	h.until(func() bool { return slices.Contains(h.ev.all(), "checkpoint pending") }, false)
 	if _, ok := h.api.result(); ok {
 		t.Fatal("result overtook the pending final checkpoint")
 	}
 	h.api.mu.Lock()
 	h.api.pendingCheckpoint = false
 	h.api.mu.Unlock()
-	for deadline := time.Now().Add(5 * time.Second); !slices.Contains(h.ev.all(), "complete"); time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("displaced worker abandoned its pending result")
-		}
-		h.clock.Advance(firstPeriod)
+	h.until(func() bool { return slices.Contains(h.ev.all(), "complete") }, true)
+	trace := h.ev.all()
+	if save, result := slices.Index(trace, "save"), slices.Index(trace, "complete"); save < 0 || save >= result {
+		t.Fatalf("final save did not precede the result: %v", trace)
 	}
 	res, _ := h.api.result()
 	h.api.mu.Lock()
@@ -596,11 +593,6 @@ func TestRestartPublishesAdoptedExitsFinalSave(t *testing.T) {
 	h.api.mu.Unlock()
 	if !res.Success || len(saves) != 1 || saves[0].Checkpoint.Generation != 9 || saves[0].Session != h.w.session {
 		t.Fatalf("result %+v, saves %+v", res, saves)
-	}
-	select {
-	case <-h.w.bound:
-		t.Fatal("attempt custody granted machine authority")
-	default:
 	}
 }
 

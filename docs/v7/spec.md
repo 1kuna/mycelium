@@ -473,7 +473,6 @@ less on stderr, never different stdout.
 | `myce dev -- CMD` | disposable queue, 2 fake workers by default; sets `MYCE_QUEUE`/`MYCE_TOKEN` in the child env | the child's code |
 | `myce join`, `myce leave [--name H] [--now]`, `myce invite`, `myce install`, `myce uninstall`, `myce version`, `myce skill` | operator; keep the names | |
 | `myce host off\|on\|status [HOST] [DEVICE] [--wait] [--timeout] [--reason] [--expected-return] [--stop] [--history]`, `myce policy get [--yaml]\|set --if-revision N`, `myce parity list\|add\|remove`, `myce release approve ...` | operator; keep the names | |
-| `myce host release HOST JOB ATTEMPT --revision REV --tree-gone [--clear-device DEVICE]` | verify physical release after a [reimage with lost custody](custody-model.md) | |
 
 Every queue command takes `--config`, `--queue` (env `MYCE_QUEUE`), `--token`
 (prefer env `MYCE_TOKEN` or the installed config) and `--joining-file` (env

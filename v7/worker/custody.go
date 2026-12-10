@@ -55,6 +55,27 @@ func CheckStorageIdle(stateRoot string) error {
 	return nil
 }
 
+// HasCustodyLedger reports whether an install can keep its machine ID.
+func HasCustodyLedger(stateRoot string) (bool, error) {
+	if info, err := os.Stat(sessionPath(stateRoot)); err == nil {
+		if info.Mode().IsRegular() && info.Size() > 0 {
+			return true, nil
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	entries, err := os.ReadDir(custodyDir(stateRoot))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".json") {
+			return true, nil
+		}
+	}
+	return false, err
+}
+
 // sessionPath holds the last session the queue accepted from this machine.
 func sessionPath(stateRoot string) string { return filepath.Join(stateRoot, "session") }
 

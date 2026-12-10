@@ -13,8 +13,8 @@ durable custody.
 | Granted | The planner reserves room. A check-in can offer the grant or the queue can withdraw it while it is unsent. |
 | Offered | The bound session or a successor stages, runs or delivers the same attempt. A lost reply is replayed by attempt number. |
 | Expired | Loss suspends a sent grant's result authority and lets a peer acquire a grant. The original still reserves its machine. |
-| Settled | An outcome, a terminal job decision, or a later start offer closes the result fence. No settled attempt can become current again. |
-| Released | The exact custodian accounts for cleanup, the queue withdraws an unsent grant, or the queue accepts verified reimage evidence. Release drops the reservation. |
+| Settled | An outcome, a terminal job decision, the recovery deadline, or a later start offer closes the result fence. No settled attempt can become current again. |
+| Released | The exact custodian accounts for cleanup or the queue withdraws an unsent grant. Release drops the reservation. |
 
 The loss deadline is 75 seconds after the last bound or successor check-in
 arrival, with a full window from listener readiness on restart. Observed
@@ -32,39 +32,39 @@ offered attempt while any replacement is still unsent. Offering a newer
 start settles the expired attempt in the same transaction, even if the
 reply never reaches the worker. This fence survives later unsent grants and
 queue restarts. Checkpoints and results from the exact expired custodian
-receive a retryable response while awaiting proof. The worker retains its
-final save and result, and publishes the save first. Both endpoints check
-the exact job, attempt, machine and session before and after verifying files.
+receive `custody_pending` for at most another 75 seconds after expiry. This
+gives the worker a full reconciliation window while giving publication a
+definitive answer even when no peer can run the job. The deadline settles
+the loss and keeps the retry queued. Cancellation closes publication
+immediately. The worker retains its final save and result and publishes
+the save first. Both endpoints check the exact job, attempt, machine and
+session before and after verifying files.
 
-Whole-host and device maintenance stops also attach to provisional grants.
-A stop recorded after expiry survives recovery and takes the normal move
-path, with a full save grace on return. Until the custodian returns, a peer
-can still take a replacement. Once a replacement has been offered, the old
-grant remains fenced and any surviving tree goes through cleanup, with
+A stop withdraws an unsent grant. No start was offered, so an original
+that proves custody can still return. A maintenance stop recorded on an
+expired offer survives recovery and takes the normal move path with a full
+save grace on return. Once a replacement has been offered, the old grant
+remains fenced and any surviving tree goes through cleanup, with
 cooperative SIGTERM for XPU.
 
 An exact release comes from the owning session or its custody successor.
 They report exact exit and cleanup, a refused launch, or a full custody
-inventory that accounts for a dropped record. An unrelated session can
-bind after loss. Only a report backed by the old custody record transfers
-that attempt to the bound worker. A displaced custodian can present its own
-live or exit proof and regain publication authority for that attempt while
-the first-offer fence is open. It gets no new launches or inventory authority.
-Its restored grant uses the same loss window, measured from contact with its
-own session. The queue acknowledges only the exact recovered grants, so a
-restarted displaced worker can publish without resuming pre-start grants.
-An unresolved recovery report leaves expiry provisional. Old
-reservations still apply to placement across a session change.
+inventory that accounts for a dropped record. A successor with the bound
+session's ledger can rebind immediately across a restart. An unrelated
+session gets `machine_session_conflict` with a retry time while the bound
+session has custody. After expiry it can bind, and recovering an older
+attempt still requires proof before the first replacement offer and the
+recovery deadline. A single binding lets a restarted worker use the same
+durable rebind for its inventory, saves and results. An unrelated session's
+omission leaves older reservations held.
 
-If reimaging destroyed the custody ledger, the operator can attest release
-of an exact expired or settled reservation. Its revision binds the old
-reservation to the new session. The operator verifies on the same physical
-host that the old process tree is gone and every card held by that reservation
-is clear. The queue requires whole-host maintenance and a fresh empty custody
-report from the new session, checks the evidence against the reservation,
-and commits release and settlement together. A new session's omission
-alone leaves the reservation held. Reimage evidence covers physical release
-only. It carries no result or deletion receipt.
+A fresh install or a reinstall after losing the ledger joins with a new
+machine ID. Reusing a known ID without its ledger returns
+`machine_custody_missing`. The queue cannot verify that an operator's
+reimage removed a still-live tree. After the old ID falls silent and a
+peer has been offered a replacement for every expired hold, `myce leave`
+can forget the old inventory. Each reservation stays associated with its
+old ID and still requires exact release if that identity returns.
 
 Legacy `worker/restart` endings inferred release from a session change.
 Their sent grants keep a reservation and their outcome stays fenced. Legacy

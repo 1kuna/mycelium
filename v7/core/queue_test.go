@@ -656,7 +656,7 @@ func TestSecondWorkerOnOneMachineIsRefused(t *testing.T) {
 	e := newEnv(t)
 	e.checkin("m1", "s1")
 	inv := inventory
-	if _, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s2", Inventory: &inv}); code(err) != "machine_session_conflict" {
+	if _, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s2", PreviousSession: "other-ledger", Inventory: &inv}); code(err) != contract.CodeMachineSessionConflict {
 		t.Fatalf("second worker: %v", err)
 	}
 }
@@ -1173,8 +1173,7 @@ func TestLeaveIsToldUntilANewSession(t *testing.T) {
 	if r := e.checkin("m1", "s1"); !r.Leaving {
 		t.Fatal("a leaving machine was not told")
 	}
-	e.clock.Advance(time.Minute) // the exited worker's session lapses
-	if r := e.checkin("m1", "s2"); r.Leaving {
+	if r := custodyCheckin(e, "m1", "s2", "s1"); r.Leaving {
 		t.Fatal("a new worker session is still leaving")
 	}
 }

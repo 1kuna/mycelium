@@ -43,49 +43,49 @@ type machineLoss struct {
 	lastSeen, contact, deadline time.Time
 }
 
-// tickMachines expires execution grants. Physical reservations remain
-// until exact release. A majority outage gets one extra recovery window.
-func (q *Queue) tickMachines(w *txn) []machineLoss {
-	var past []machineLoss
+// lossDeadlines takes one transport snapshot. A majority outage gets one
+// extra recovery window, for both expiry and an unrelated session's bind.
+func (q *Queue) lossDeadlines(now time.Time) map[string]machineLoss {
+	deadlines := make(map[string]machineLoss, len(q.machines))
+	past := 0
 	q.contactMu.Lock()
 	for id, m := range q.machines {
 		arrived := q.contacts[id].arrived
-		since := maxTime(q.openedAt, m.lastSeen, arrived)
-		deadline := since.Add(machineLossGrace)
-		if !w.now.Before(deadline) {
-			past = append(past, machineLoss{id, m.lastSeen, arrived, deadline})
+		deadline := maxTime(q.openedAt, m.lastSeen, arrived).Add(machineLossGrace)
+		deadlines[id] = machineLoss{id, m.lastSeen, arrived, deadline}
+		if !now.Before(deadline) {
+			past++
 		}
 	}
 	q.contactMu.Unlock()
-	widespread := len(q.machines) >= 2 && 2*len(past) > len(q.machines)
-	window := machineLossGrace
-	if widespread {
-		window *= 2
+	if len(deadlines) >= 2 && 2*past > len(deadlines) {
+		for id, l := range deadlines {
+			if !now.Before(l.deadline) {
+				l.deadline = l.deadline.Add(machineLossGrace)
+				deadlines[id] = l
+			}
+		}
 	}
+	return deadlines
+}
+
+// tickMachines expires execution grants and bounds pending publication.
+// A physical reservation stays held until exact release.
+func (q *Queue) tickMachines(w *txn) []machineLoss {
+	deadlines := q.lossDeadlines(w.now)
 	var lost []machineLoss
-	for _, l := range past {
-		if widespread {
-			l.deadline = l.deadline.Add(machineLossGrace)
-		}
-		if m := q.machines[l.machine]; !m.lost && !w.now.Before(l.deadline) {
+	for id, l := range deadlines {
+		if !q.machines[id].lost && !w.now.Before(l.deadline) {
 			lost = append(lost, l)
+		} else {
+			delete(deadlines, id)
 		}
-	}
-	machines := make(map[string]bool, len(lost))
-	for _, l := range lost {
-		machines[l.machine] = true
 	}
 	for id, a := range q.attempts {
-		if !a.Executable() {
-			continue
-		}
-		m := q.machines[a.Machine]
-		expired := machines[a.Machine]
-		if m != nil && m.rec.Session != a.Session {
-			expired = !w.now.Before(maxTime(q.openedAt, a.CustodianSeen, time.Time{}).Add(window))
-		}
-		if expired {
+		if _, silent := deadlines[a.Machine]; silent && a.Executable() {
 			q.expireGrant(w, w.attempt(id))
+		} else {
+			q.settleOverdueExpiry(w, a)
 		}
 	}
 	return lost
