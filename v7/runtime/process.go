@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -325,7 +326,16 @@ func (p *process) watch(wait func() error) {
 	if p.plan.hasDevice("xpu") {
 		p.waitForDeviceExit()
 	} else {
-		p.g.kill()
+		err := p.g.kill()
+		if err != nil && p.plan.Policy.JobUser != "" {
+			// Keep custody until the identity is empty. An unavailable
+			// controller must not let a new worker reuse this attempt.
+			fmt.Fprintln(os.Stderr, "mycelium runtime: cleanup plain macOS job:", err)
+			for err != nil {
+				time.Sleep(capPeriod)
+				err = p.g.kill()
+			}
+		}
 	}
 	p.mu.Lock()
 	exit.OOM = p.capKilled || p.g.oomKilled()

@@ -22,6 +22,8 @@ Submission checks everything it can up front and refuses with every problem it f
 
 [Runnable examples](references/quickstart.md). [Submit reference](references/submit.md): keys, environments, inputs, models, isolation, pieces.
 
+On macOS workers configured for plain jobs, plain jobs can use `sandbox-exec`, `ps` and their own process groups.
+
 ## 2. Use every machine
 
 - **Accept every backend your code runs on.** `needs: {platform: [cuda, xpu, metal, cpu]}` lists them; `platform: any` means every accelerator. Read the device from `MYCE_DEVICE` (`cuda:0`, `xpu:0`, `mps`, `cpu`) instead of hard-coding one. When a backend needs its own command or environment, give the entry one `variants` item per backend.

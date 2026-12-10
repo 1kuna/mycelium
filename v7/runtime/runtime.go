@@ -37,6 +37,7 @@ import (
 // Config is the runner's installed configuration.
 type Config struct {
 	StateRoot string // the worker's state root (custody records are the worker's own)
+	Installed bool   // allow administrator-provisioned host facilities
 	// Slice is the Linux worker's delegated cgroup: a cgroup v2 path, or a
 	// systemd user unit (name.service) whose cgroup it is. "" on macOS.
 	Slice string
@@ -138,12 +139,18 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if err == nil {
 		err = writeFileAtomic(planPath(s.Dirs.Root), data)
 	}
+	if err == nil && p.Policy.JobUser != "" {
+		err = grantLaunchPlan(p)
+	}
 	if err != nil {
 		g.close()
 		return nil, err
 	}
 	os.Remove(exitPath(s.Dirs.Root))
 	os.Remove(startedPath(s.Dirs.Root)) // an earlier tree in this root (an environment build step) left its own
+	if p.Policy.JobUser != "" {
+		os.Remove(jobMonitorPath(s.Dirs.Root))
+	}
 	cmd := exec.Command(r.exe, childArg, "supervise", planPath(s.Dirs.Root))
 	// No environment at all, the job's or the worker's: the supervisor and
 	// the confiner it starts run before any isolation, so a loader or
@@ -187,6 +194,9 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		cmd.Process.Kill()
 		cmd.Wait()
 		exitR.Close()
+		if p.Policy.JobUser != "" {
+			err = errors.Join(err, g.kill())
+		}
 		g.close()
 		return nil, err
 	}

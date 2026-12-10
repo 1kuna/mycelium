@@ -360,6 +360,8 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		EnvOverlay:  act.Overlay,
 		Background:  w.cfg.Node.Role == "interactive",
 		Logs:        a.spool,
+
+		PlainPayload: l.Extension == nil,
 	}
 	if act.Overlay != nil {
 		// The overlay's one writable view is mounted over its lower path.

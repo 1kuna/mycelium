@@ -36,13 +36,13 @@ func mountEnvironment([]string) error {
 // darwinHost groups attempts by session and confines them with Seatbelt.
 // macOS has no kernel memory containment: the RAM pool is uncontained and
 // the opt-in cap is enforced from readings.
-type darwinHost struct{}
+type darwinHost struct{ plainJobs bool }
 
-func newHost(Config) (host, error) {
+func newHost(cfg Config) (host, error) {
 	if _, err := os.Stat(sandboxExec); err != nil {
 		return nil, fmt.Errorf("runtime: Seatbelt unavailable: %w", err)
 	}
-	return darwinHost{}, nil
+	return darwinHost{plainJobs: cfg.Installed && darwinPlainJobs()}, nil
 }
 
 // WorkerSlice: macOS has no cgroups.
@@ -55,7 +55,16 @@ func detectSandboxes() []string {
 	return []string{"seatbelt"}
 }
 
-func (darwinHost) admit(p *plan) error {
+func (h darwinHost) admit(p *plan) error {
+	if h.plainJobs && !p.Policy.Sandbox && p.Policy.PlainPayload {
+		p.Policy.Enforcer = "darwin-uid"
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		darwinAdjustJobEnvironment(p, home)
+		return nil
+	}
 	p.Policy.Enforcer, p.Policy.Tool = "seatbelt", sandboxExec
 	id := make([]byte, 16)
 	rand.Read(id)
@@ -85,10 +94,29 @@ func (darwinHost) devices(*plan, []int, computeMemory) (map[string]uint64, error
 }
 
 func (darwinHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
+	if p.Policy.Enforcer == "darwin-uid" {
+		if err := newDarwinJobIdentity(p); err != nil {
+			return nil, nil, err
+		}
+		g := newDarwinUIDGroup(0, p)
+		if err := darwinPrepJobDirectories(p); err != nil {
+			g.close()
+			return nil, nil, err
+		}
+		return g, &syscall.SysProcAttr{Setsid: true}, nil
+	}
 	return newSessionGroup(0, markedBy(p.Policy.Mark)), &syscall.SysProcAttr{Setsid: true}, nil
 }
 
 func (darwinHost) openGroup(c contract.Custody, p *plan) (group, error) {
+	if p.Policy.Enforcer == "darwin-uid" {
+		g := newDarwinUIDGroup(c.Leader, p)
+		if c.Group != g.id() {
+			return nil, fmt.Errorf("runtime: custody doesn't match the plain job identity")
+		}
+		g.birth = c.Birth
+		return g, nil
+	}
 	sid, ok := strings.CutPrefix(c.Group, "session:")
 	n, err := strconv.Atoi(sid)
 	if !ok || err != nil || n != c.Leader {
@@ -130,6 +158,17 @@ func systemRoots(bool) []string { return nil } // Seatbelt starts from allow-def
 // mark attempt descendants. The profile survives fork and exec, and macOS
 // won't apply a second profile inside it.
 func confineArgv(p *plan, launcher []string) ([]string, error) {
+	if p.Policy.Enforcer == "darwin-uid" {
+		u, err := darwinJobAccount(p.Policy.JobUID)
+		if err != nil {
+			return nil, fmt.Errorf("runtime: launcher job identity no longer matches: %w", err)
+		}
+		if p.Policy.JobUser != u.Username {
+			return nil, fmt.Errorf("runtime: launcher job name no longer matches custody")
+		}
+		launcher[2] = "launch-under-job-uid"
+		return darwinSudo("#"+u.Uid, launcher...).Args, nil
+	}
 	return append([]string{p.Policy.Tool, "-p", seatbeltProfile(p.Policy)}, launcher...), nil
 }
 

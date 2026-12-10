@@ -29,6 +29,7 @@ type Config struct {
 	PublicImages     string
 	Launcher         string
 	Hide             []string
+	Installed        bool
 }
 
 func (r *Runner) ProtectsPublicImages() bool { return false }

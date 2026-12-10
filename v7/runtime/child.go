@@ -39,7 +39,17 @@ func RunChild() {
 	case "supervise":
 		code = supervise(os.Args[3])
 	case "launch":
-		code, err = launch(os.Args[3])
+		code, err = launch(os.Args[3], false)
+	case "launch-under-job-uid":
+		code, err = launch(os.Args[3], true)
+	case "darwin-job-processes":
+		if os.Args[3] == "create" && len(os.Args) == 4 {
+			err = darwinJobProcesses("create", "")
+		} else if len(os.Args) != 5 {
+			err = errors.New("job process action and UID required")
+		} else {
+			err = darwinJobProcesses(os.Args[3], os.Args[4])
+		}
 	case "confine":
 		err = confine(os.Args[3], os.Args[4:])
 	case "overlay":
@@ -74,6 +84,7 @@ func readPlan(path string) (*plan, error) {
 // launchStatus is what the launcher reports to the supervisor on fd 3, one
 // JSON line each: the moment main began (Started), then how it ended.
 type launchStatus struct {
+	Ready    bool       `json:"ready,omitempty"`
 	Started  *time.Time `json:"started,omitempty"`
 	Code     int        `json:"code"`
 	Signaled bool       `json:"signaled,omitempty"`
@@ -156,7 +167,13 @@ func supervise(path string) int {
 	cmd.Env = []string{} // members get theirs from the plan, inside the confinement
 	cmd.Dir = p.main().Dir
 	cmd.Stdout, cmd.Stderr = outW, outW
-	cmd.ExtraFiles = []*os.File{statusW}
+	if p.Policy.JobUser != "" {
+		// sudo closes extra file descriptors. Its stderr belongs to the
+		// launcher. The payload receives its usual combined output stream.
+		cmd.Stderr = statusW
+	} else {
+		cmd.ExtraFiles = []*os.File{statusW}
+	}
 	ctl, err := cmd.StdinPipe()
 	if err != nil {
 		return fault(err)
@@ -174,6 +191,13 @@ func supervise(path string) int {
 	track(p)
 	if err := cmd.Start(); err != nil {
 		return fault(err)
+	}
+	if p.Policy.JobUser != "" {
+		if err := recordJobMonitor(p.Dirs.Root, cmd.Process.Pid); err != nil {
+			ctl.Close()
+			cmd.Wait()
+			return fault(err)
+		}
 	}
 	outW.Close()
 	statusW.Close()
@@ -202,11 +226,18 @@ func supervise(path string) int {
 	var st launchStatus
 	var started *time.Time
 	ended := false
+	ready := p.Policy.JobUser == ""
 	lines := bufio.NewScanner(statusR)
 	for lines.Scan() {
 		var line launchStatus
 		switch {
 		case json.Unmarshal(lines.Bytes(), &line) != nil:
+		case line.Ready && !ready:
+			ready = true
+			// Release work only after the launcher has its real job UID.
+			// If the supervisor died earlier, EOF prevents a late sudo
+			// child from starting work after cleanup.
+			io.WriteString(ctl, goAhead)
 		case line.Started != nil:
 			// The worker reports this moment as the command's start. The exit
 			// record carries it too, for a worker that couldn't read this file.
@@ -234,6 +265,25 @@ func supervise(path string) int {
 	<-copied
 	return finish(rec)
 }
+
+type jobMonitor struct {
+	PID   int
+	Birth string
+}
+
+func recordJobMonitor(root string, pid int) error {
+	birth, err := birthOf(pid)
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(jobMonitor{PID: pid, Birth: birth})
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(jobMonitorPath(root), data)
+}
+
+func jobMonitorPath(root string) string { return filepath.Join(root, ".myce-job-monitor") }
 
 // recordRoom is the room reserved for the exit record: far more than any
 // record takes.
@@ -279,7 +329,7 @@ const sidecarGrace = 5 * time.Second
 // ready before main; one that exits early fails the attempt. "term" on stdin
 // asks main to save and exit; EOF means the supervisor is gone, so the
 // attempt ends now.
-func launch(path string) (int, error) {
+func launch(path string, jobUID bool) (int, error) {
 	p, err := readPlan(path)
 	if err != nil {
 		return 125, err
@@ -287,8 +337,24 @@ func launch(path string) (int, error) {
 	// Handled and dropped (never ignored, which members would inherit): only
 	// main receives the save request, and only through stdin.
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
-	syscall.CloseOnExec(3) // members must not hold the status pipe open
-	status := os.NewFile(3, "status")
+	input := bufio.NewReader(os.Stdin)
+	var status *os.File
+	if jobUID {
+		status = os.Stderr
+		if err := checkDarwinJobIdentity(p); err != nil {
+			return 125, err
+		}
+		if err := json.NewEncoder(status).Encode(launchStatus{Ready: true}); err != nil {
+			return 125, err
+		}
+		line, _ := input.ReadString('\n')
+		if line != goAhead {
+			return 125, errors.New("plain job supervisor ended before launch")
+		}
+	} else {
+		syscall.CloseOnExec(3) // members must not hold the status pipe open
+		status = os.NewFile(3, "status")
+	}
 	report := func(st launchStatus) (int, error) {
 		data, _ := json.Marshal(st)
 		status.Write(append(data, '\n'))
@@ -337,7 +403,7 @@ func launch(path string) (int, error) {
 	eof := make(chan struct{})
 	terms := make(chan struct{}, 1)
 	go func() {
-		sc := bufio.NewScanner(os.Stdin)
+		sc := bufio.NewScanner(input)
 		for sc.Scan() {
 			if sc.Text() == "term" {
 				select {

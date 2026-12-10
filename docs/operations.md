@@ -310,6 +310,26 @@ A queue still running a build from before #2916 has no self-upgrade.
 Install the deployed build on it once with `myce install queue`. Every later
 deploy converges on its own.
 
+### Enable plain macOS jobs
+
+On a dedicated worker with non-interactive administrative access, create
+the local `_mycelium_jobs` group. Keep the group out of administrator and
+login grants. Install a copy of the verified release executable as the
+root-owned job helper. The worker uses the helper to create locked job
+accounts, measure their processes and remove an account once its tree is gone.
+
+```sh
+sudo -n /usr/sbin/dseditgroup -o create _mycelium_jobs
+sudo -n /usr/bin/install -d -o root -g wheel -m 0755 '/Library/Application Support/Mycelium'
+sudo -n /usr/bin/install -o root -g wheel -m 0755 RELEASE_BINARY '/Library/Application Support/Mycelium/job-helper'
+```
+
+At the worker's next start it detects the helper. Use a release that supports
+plain jobs for both the worker and the helper. Personal workers keep Seatbelt.
+The worker's credential stays in its private installation. Job accounts can
+traverse the paths they need and use their attempt files and prepared
+environment. They cannot read the worker's protected paths.
+
 ### Configure a v7 queue cold tier
 
 The queue keeps its database, uploads and newly published blobs on its local

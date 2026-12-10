@@ -509,9 +509,10 @@ Every attempt gets a managed work and temp directory and a filtered environment.
   host exists; otherwise submission is refused at once.
 - An extension or entry may declare `isolation: unsandboxed` with a nonempty
   reason (MY-24). Plain native jobs default to credential protection and opt
-  in to broader restrictions with `isolation: sandboxed` (MY-25). The macOS
-  credential boundary uses Seatbelt in every mode (MY-23). macOS rejects a
-  second Seatbelt profile.
+  in to broader restrictions with `isolation: sandboxed` (MY-25). Dedicated
+  macOS workers can use separate standard accounts for plain jobs (MY-23).
+  Sandboxed stages, extensions, and workers without a separate job account
+  facility use Seatbelt. macOS rejects a second Seatbelt profile.
 - Unsandboxed stages keep token and environment filtering, managed directories,
   device binding, cgroups, launch authorization and exact cleanup.
 

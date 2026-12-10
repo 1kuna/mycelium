@@ -245,7 +245,7 @@ func workerRole(args []string) error {
 		return err
 	}
 	err = runPlatformWorker(ctx, dev.WorkerConfig{Node: n, API: c, Transfer: files.NewTransfer(n.Queue, token, hc),
-		Prober: probe.Local(n), Clock: contract.SystemClock{}, Version: version, Upgrade: upgrade})
+		Prober: probe.Local(n), Clock: contract.SystemClock{}, Version: version, Installed: true, Upgrade: upgrade})
 	if errors.Is(err, worker.ErrUpgraded) {
 		stop()
 		return reexec()

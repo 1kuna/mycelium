@@ -1,0 +1,311 @@
+package runtime
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"sync"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+const procRealUIDOnly = 5 // PROC_RUID_ONLY
+
+type darwinUIDGroup struct {
+	mu        sync.Mutex
+	leader    int
+	birth     string
+	user, exe string
+	root      string
+	uid       uint32
+	empty     bool
+	cpu       map[int]float64
+	exitedCPU float64
+}
+
+func newDarwinUIDGroup(leader int, p *plan) *darwinUIDGroup {
+	return &darwinUIDGroup{leader: leader, exe: p.Exe, user: p.Policy.JobUser, root: p.Dirs.Root, uid: p.Policy.JobUID, cpu: map[int]float64{}}
+}
+
+func (g *darwinUIDGroup) id() string {
+	return fmt.Sprintf("darwin-uid:%d:%d", g.uid, g.leader)
+}
+
+func (g *darwinUIDGroup) started(leader int) {
+	g.leader = leader
+	g.birth, _ = birthOf(leader)
+}
+
+func (*darwinUIDGroup) contained() bool { return false }
+func (*darwinUIDGroup) oomKilled() bool { return false }
+func (*darwinUIDGroup) peak() uint64    { return 0 }
+
+// Real UIDs remain with children even if they call setsid or exec a setuid
+// executable. Do not count an empty scan while a new fork is still becoming
+// visible to proc_pidinfo.
+func darwinJobMembers(uid uint32) (pids []int, pending bool, err error) {
+	listed, err := listPids(procRealUIDOnly, uid)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, pid := range listed {
+		info, err := shortInfo(pid)
+		if err == syscall.ESRCH {
+			if _, err := unix.SysctlKinfoProc("kern.proc.pid", pid); err != nil {
+				pending = true
+			}
+			continue
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		if info.RUID == uid && info.Status != 5 {
+			pids = append(pids, pid)
+		}
+	}
+	return pids, pending, nil
+}
+
+func (g *darwinUIDGroup) members() ([]int, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.empty {
+		return nil, nil
+	}
+	pids, _, err := darwinJobMembers(g.uid)
+	return pids, err
+}
+
+func (g *darwinUIDGroup) changeLeader(sig syscall.Signal) error {
+	return signalDarwinProcess(g.leader, g.birth, sig)
+}
+
+func (g *darwinUIDGroup) changeMonitor(sig syscall.Signal) error {
+	data, err := os.ReadFile(jobMonitorPath(g.root))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var m jobMonitor
+	if err := json.Unmarshal(data, &m); err != nil {
+		return err
+	}
+	return signalDarwinProcess(m.PID, m.Birth, sig)
+}
+
+func signalDarwinProcess(pid int, birth string, sig syscall.Signal) error {
+	if pid <= 0 || birth == "" {
+		return nil
+	}
+	alive, err := sameProcess(pid, birth)
+	if err == nil && alive {
+		err = syscall.Kill(pid, sig)
+	}
+	if err == syscall.ESRCH {
+		return nil
+	}
+	return err
+}
+
+func (g *darwinUIDGroup) changeMembers(action string) error {
+	u, err := darwinJobAccount(g.uid)
+	if err != nil || g.user != u.Username {
+		return errors.New("plain job process control no longer matches its UID")
+	}
+	return darwinSudo("#"+u.Uid, g.exe, childArg, "darwin-job-processes", action, u.Uid).Run()
+}
+
+func (g *darwinUIDGroup) freeze() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.empty {
+		return nil
+	}
+	if err := g.changeLeader(syscall.SIGSTOP); err != nil {
+		return err
+	}
+	return g.changeMembers("freeze")
+}
+
+func (g *darwinUIDGroup) thaw(background bool) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.empty {
+		return nil
+	}
+	action := "thaw"
+	if background {
+		action = "thaw-background"
+	}
+	return errors.Join(g.changeMembers(action), g.changeMonitor(syscall.SIGCONT), g.changeLeader(syscall.SIGCONT))
+}
+
+func (g *darwinUIDGroup) kill() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.empty {
+		return nil
+	}
+	if err := g.changeLeader(syscall.SIGKILL); err != nil {
+		return err
+	}
+	if err := g.changeMonitor(syscall.SIGKILL); err != nil {
+		return err
+	}
+	pause := time.Millisecond
+	for {
+		pids, pending, err := darwinJobMembers(g.uid)
+		if err != nil {
+			return err
+		}
+		if len(pids) == 0 && !pending {
+			g.empty = true
+			return nil
+		}
+		if len(pids) != 0 {
+			if err := g.changeMembers("kill"); err != nil {
+				return err
+			}
+		}
+		time.Sleep(pause)
+		pause = min(2*pause, 50*time.Millisecond)
+	}
+}
+
+func (g *darwinUIDGroup) close() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.leader == 0 || g.empty {
+		if err := darwinSudo("", darwinJobHelper, childArg, "darwin-job-processes", "remove", strconv.FormatUint(uint64(g.uid), 10)).Run(); err != nil {
+			fmt.Fprintln(os.Stderr, "mycelium runtime: remove plain job identity:", err)
+		}
+	}
+}
+
+type darwinUsage struct {
+	PID int
+	RAM uint64
+	CPU float64
+}
+
+func (g *darwinUIDGroup) memory() (uint64, float64, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.empty {
+		return 0, g.exitedCPU, nil
+	}
+	// Darwin permits a foreign real-UID inventory but denies its physical
+	// footprint. Use the administrator's non-interactive measurement path.
+	out, err := darwinSudo("", darwinJobHelper, childArg, "darwin-job-processes", "read", strconv.FormatUint(uint64(g.uid), 10)).Output()
+	if err != nil {
+		return 0, 0, fmt.Errorf("read plain macOS process footprint: %w", err)
+	}
+	var readings []darwinUsage
+	if err := json.Unmarshal(out, &readings); err != nil {
+		return 0, 0, err
+	}
+	next := make(map[int]float64, len(readings))
+	var ram uint64
+	for _, r := range readings {
+		ram += r.RAM
+		next[r.PID] = max(g.cpu[r.PID], r.CPU)
+	}
+	for pid, cpu := range g.cpu {
+		if _, alive := next[pid]; !alive {
+			g.exitedCPU += cpu
+		}
+	}
+	g.cpu = next
+	cpu := g.exitedCPU
+	for _, t := range next {
+		cpu += t
+	}
+	return ram, cpu, nil
+}
+
+func darwinJobProcesses(action, rawUID string) error {
+	if action == "create" {
+		if os.Geteuid() != 0 {
+			return syscall.EPERM
+		}
+		return createDarwinJobIdentity()
+	}
+	id, err := strconv.ParseUint(rawUID, 10, 32)
+	if err != nil || id < 1<<30 || id >= 1<<31 {
+		return errors.New("invalid plain macOS job UID")
+	}
+	uid := uint32(id)
+	if action == "remove" {
+		if os.Geteuid() != 0 {
+			return syscall.EPERM
+		}
+		return removeDarwinJobIdentity(uid)
+	}
+	if action == "read" {
+		if os.Geteuid() != 0 {
+			return syscall.EPERM
+		}
+		if _, err := darwinJobAccount(uid); err != nil {
+			return err
+		}
+		pids, _, err := darwinJobMembers(uid)
+		if err != nil {
+			return err
+		}
+		var usage []darwinUsage
+		for _, pid := range pids {
+			ram, cpu, err := procUsage(pid)
+			if err == syscall.ESRCH {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			usage = append(usage, darwinUsage{PID: pid, RAM: ram, CPU: cpu})
+		}
+		return json.NewEncoder(os.Stdout).Encode(usage)
+	}
+	if uint32(os.Geteuid()) != uid || uint32(os.Getuid()) != uid {
+		return syscall.EPERM
+	}
+	var sig syscall.Signal
+	switch action {
+	case "kill":
+		sig = syscall.SIGKILL
+	case "freeze":
+		sig = syscall.SIGSTOP
+	case "thaw", "thaw-background":
+		sig = syscall.SIGCONT
+	default:
+		return errors.New("invalid Darwin job process action")
+	}
+	seen := map[int]bool{os.Getpid(): true}
+	for {
+		pids, pending, err := darwinJobMembers(uid)
+		if err != nil {
+			return err
+		}
+		changed := false
+		for _, pid := range pids {
+			if seen[pid] {
+				continue
+			}
+			seen[pid], changed = true, true
+			if sig == syscall.SIGCONT {
+				_ = setBackground(pid, action == "thaw-background")
+			}
+			if err := syscall.Kill(pid, sig); err != nil && err != syscall.ESRCH {
+				return err
+			}
+		}
+		if sig != syscall.SIGSTOP || (!changed && !pending) {
+			return nil
+		}
+	}
+}

@@ -266,16 +266,17 @@ func (n *QueueNode) Close() error { return n.Queue.Close() }
 
 // WorkerConfig is one machine's worker.
 type WorkerConfig struct {
-	Node     contract.NodeConfig
-	API      contract.WorkerAPI
-	Transfer contract.Transfer
-	Prober   contract.Prober // probe.Local, or probe.Fake in myce dev
-	Runner   contract.Runner // optional platform assembly around the native runtime
-	Clock    contract.Clock
-	Version  string
-	Bound    func()
-	DiskTrim <-chan os.Signal
-	Upgrade  func(ctx context.Context, t contract.ReleaseTarget) error
+	Node      contract.NodeConfig
+	API       contract.WorkerAPI
+	Transfer  contract.Transfer
+	Prober    contract.Prober // probe.Local, or probe.Fake in myce dev
+	Runner    contract.Runner // optional platform assembly around the native runtime
+	Clock     contract.Clock
+	Version   string
+	Installed bool
+	Bound     func()
+	DiskTrim  <-chan os.Signal
+	Upgrade   func(ctx context.Context, t contract.ReleaseTarget) error
 }
 
 // RunWorker builds the runner, environments, file cache and sweep for one
@@ -291,7 +292,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	environments := filepath.Join(n.CacheRoot, "environments")
 	runner := cfg.Runner
 	if runner == nil {
-		runner = runtime.New(runtime.Config{StateRoot: n.StateRoot, Slice: n.Slice, Hide: Hidden(home, n),
+		runner = runtime.New(runtime.Config{StateRoot: n.StateRoot, Installed: cfg.Installed && !n.Personal, Slice: n.Slice, Hide: Hidden(home, n),
 			PublicImages: env.PublicImageRoot(environments)})
 	}
 	sweeper := files.NewSweeper()

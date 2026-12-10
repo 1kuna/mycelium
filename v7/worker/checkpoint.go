@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"time"
 
 	"mycelium/v7/confine"
@@ -80,10 +81,17 @@ func readProgress(d contract.AttemptDirs, now time.Time) *contract.ProgressRepor
 		StageCount     *int     `json:"stage_count"`
 		TotalWorkKnown bool     `json:"total_work_known"`
 	}
-	if readSmallJSON(filepath.Dir(procenv.ProgressFile(d)), procenv.ProgressName, &p) != nil {
-		return nil
+	path := procenv.ProgressFile(d)
+	if readSmallJSON(filepath.Dir(path), procenv.ProgressName, &p) != nil {
+		if runtime.GOOS != "darwin" {
+			return nil
+		}
+		path = filepath.Join(d.Tmp, procenv.ProgressName)
+		if readSmallJSON(d.Tmp, procenv.ProgressName, &p) != nil {
+			return nil
+		}
 	}
-	info, err := os.Lstat(procenv.ProgressFile(d))
+	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() {
 		return nil
 	}
