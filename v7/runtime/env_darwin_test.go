@@ -4,12 +4,55 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
 	"testing"
 
 	"golang.org/x/sys/unix"
 
 	"mycelium/v7/contract"
 )
+
+func TestRecursiveJobACLStaysInsideWorkTree(t *testing.T) {
+	work, cache := t.TempDir(), t.TempDir()
+	if err := os.Symlink(cache, filepath.Join(work, "node_modules")); err != nil {
+		t.Fatal(err)
+	}
+	account, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	principal := "user:" + account.Username
+	if err := darwinACL(cache, principal+" deny write", false); err != nil {
+		t.Fatal(err)
+	}
+	acl := func(path string) []byte {
+		t.Helper()
+		out, err := exec.Command("/bin/ls", "-lde", path).CombinedOutput()
+		if err != nil {
+			t.Fatalf("read ACL metadata: %v: %s", err, out)
+		}
+		return out
+	}
+	before := acl(cache)
+	if err := darwinChmodACL(work, true, "+a#", "0", principal+" allow write"); err != nil {
+		t.Fatal(err)
+	}
+	if after := acl(cache); !bytes.Equal(after, before) {
+		t.Fatalf("writable work ACL changed the linked cache:\nbefore %s\nafter %s", before, after)
+	}
+	if !bytes.Contains(acl(work), []byte("allow add_file")) {
+		t.Fatal("work directory did not receive its write ACL")
+	}
+	if err := os.Symlink("missing", filepath.Join(work, "dangling")); err != nil {
+		t.Fatal(err)
+	}
+	if err := darwinACL(work, principal+" allow read,readattr,file_inherit,directory_inherit", true); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func enforcers(*testing.T) map[string]contract.Runner {
 	if len(Sandboxes()) == 0 {

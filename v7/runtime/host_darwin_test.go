@@ -124,9 +124,11 @@ func TestPublicImageReadOnlyInPlainJobs(t *testing.T) {
 			s := spec(t, `
 set -eu
 test "$(cat "$IMAGE_FILE")" = original
+test "$(cat node_modules/package)" = original
 if (printf shared > "$IMAGE_FILE"); then exit 51; fi
 if /bin/rm "$IMAGE_FILE" 2>/dev/null; then exit 52; fi
 if (printf shared > "${IMAGE_FILE%/*}/new") 2>/dev/null; then exit 53; fi
+if (printf shared > node_modules/new) 2>/dev/null; then exit 55; fi
 if [ -n "${VIRTUAL_ENV:-}" ]; then
     test "$(cat "$VIRTUAL_ENV/package")" = original
     printf private > "$VIRTUAL_ENV/package"
@@ -139,6 +141,12 @@ if [ -n "${VIRTUAL_ENV:-}" ]; then
     test ! -w "$VIRTUAL_ENV/sealed" || exit 54
 fi
 `)
+			if err := os.MkdirAll(s.Dirs.Work, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(image, filepath.Join(s.Dirs.Work, "node_modules")); err != nil {
+				t.Fatal(err)
+			}
 			s.Env["IMAGE_FILE"], s.Logs = file, &logs
 			s.PlainPayload = true
 			s.ReadRoots = []string{image, filepath.Join(state, "missing-interpreter")}
