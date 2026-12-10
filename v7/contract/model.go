@@ -495,9 +495,6 @@ type RunningAttempt struct {
 	Launching bool // the worker has not reported a command start
 	Stopping  bool
 	StopAt    time.Time
-	StopBy    time.Time // resident release prediction or outstanding alternate yield deadline
-	Resident  bool
-	YieldFor  string // waiter whose alternate stop is still in flight
 	Resumable bool
 	Backfill  bool // started as movable backfill behind a higher-ranked fence
 	LastSave  time.Time
@@ -683,12 +680,11 @@ const (
 )
 
 type Stop struct {
-	Ref          AttemptRef
-	Cause        StopCause
-	Save         bool          // ask a saving job to save and exit
-	Grace        time.Duration // measured save time plus one control window
-	For          string        // job ID the room is for, if any
-	OverdueYield bool          // alternate stop ordered because a resident is overdue
+	Ref   AttemptRef
+	Cause StopCause
+	Save  bool          // ask a saving job to save and exit
+	Grace time.Duration // measured save time plus one control window
+	For   string        // job ID the room is for, if any
 }
 
 // Fence keeps room on one machine for a named head until its start.

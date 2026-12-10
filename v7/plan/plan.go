@@ -44,7 +44,6 @@ type pass struct {
 	group         map[string]int // fan-out parent -> live pieces, plus this pass's starts
 	out           contract.Plan
 	capacityIndex map[capacityKey]int
-	alternates    map[string]*contract.RunningAttempt
 }
 
 type job struct {
@@ -140,16 +139,11 @@ func (p *pass) settle() {
 			p.out.Reasons[jv.ID] = contract.Reason{Code: contract.ReasonPaused, Owner: contract.OwnerYou,
 				Clears: "you resume it", Next: "myce resume " + jv.ID}
 		case jv.State == contract.StateStopping && jv.Running != nil:
-			ra := jv.Running
-			allowance := p.allowance(ra.Machine)
-			from := ra.StopAt
+			from := jv.Running.StopAt
 			if from.IsZero() {
 				from = p.now
 			}
-			by := from.Add(p.grace(&jv, ra.Machine) + allowance)
-			if ra.Resident {
-				by = later(ra.StopBy, p.now).Add(allowance)
-			}
+			by := from.Add(p.grace(&jv, jv.Running.Machine) + p.allowance(jv.Running.Machine))
 			p.out.Reasons[jv.ID] = p.reason(contract.ReasonReleasing, jv.Running.Machine, &by, "")
 		case jv.State == contract.StateQueued && jv.Running != nil:
 			by := p.now.Add(p.allowance(jv.Running.Machine))

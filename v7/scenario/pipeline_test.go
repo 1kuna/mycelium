@@ -530,7 +530,9 @@ func TestPipelineReplacesDrainingReplicaWhenDownstreamRoomReopens(t *testing.T) 
 func TestPipelineCancelledTaskReleasesOnScopedDeletion(t *testing.T) {
 	f := newFleet(t, smallGPU)
 	m := f.m[f.order[0]]
-	f.submit(pipelineSpec(3, gpu("first", 4), nil))
+	spec := pipelineSpec(3, gpu("first", 4), nil)
+	spec.Pipeline.Stages[0].Job.WorkerData = ""
+	f.submit(spec)
 	f.until("resident", func() bool { return len(m.running()) == 1 })
 	resident := m.running()[0]
 	output := f.put("output")

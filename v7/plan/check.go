@@ -61,7 +61,7 @@ func Check(s contract.Snapshot, pl contract.Plan) []error {
 			fail("production attempt %v stopped for non-production %s", st.Ref, st.For)
 		}
 		if st.For == "" {
-			p.markStopping(h, st.Grace)
+			h.stopping = true
 		} else {
 			stopsFor[st.For] = append(stopsFor[st.For], st)
 		}
@@ -80,7 +80,7 @@ func Check(s contract.Snapshot, pl contract.Plan) []error {
 	p.countOpenings()
 	for _, j := range p.order {
 		for _, st := range stopsFor[j.v.ID] {
-			p.markStopping(holders[st.Ref], st.Grace)
+			holders[st.Ref].stopping = true
 		}
 		p.replay(j, pl, starts, fences[j.v.ID], fail)
 	}
@@ -168,7 +168,7 @@ func (p *pass) refence(j *job, open []*route, rsn contract.Reason, want []contra
 		until, known, g := r.start, r.known, p.releasedBy(r, r.start)
 		switch {
 		case rsn.Code == contract.ReasonReleasing:
-			g = (*holder).releasing
+			g = func(h *holder) bool { return h.stopping }
 			r.devices, _ = m.fit(r, g)
 			until, known = want[0].Until, false
 		case !r.known:

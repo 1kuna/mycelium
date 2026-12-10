@@ -113,15 +113,19 @@ func (q *Queue) tickStops(w *txn) {
 		if s == nil || s.Kill || !a.Executable() || a.Resident != nil || a.Target.Platform == "xpu" {
 			continue
 		}
-		from := s.At
+		window := q.window(a.Machine)
+		by := s.At.Add(s.Grace + window)
 		if q.isResident(a) {
 			// A returning resident gets a chance to take SIGTERM.
 			if s.AcknowledgedAt == nil {
 				continue
 			}
-			from = *s.AcknowledgedAt
+			by = maxTime(s.AcknowledgedAt.Add(s.Grace+window), s.KillNotBefore, a.WorkerStopBy.Add(window))
+			if a.DrainAt != nil {
+				by = maxTime(by, a.DrainAt.Add(contract.FirstSaveWindow+window), time.Time{})
+			}
 		}
-		if w.now.After(from.Add(s.Grace + q.window(a.Machine))) {
+		if w.now.After(by) {
 			wa := w.attempt(id)
 			k := *wa.Stop
 			k.Kill = true

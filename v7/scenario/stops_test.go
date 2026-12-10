@@ -39,15 +39,6 @@ func TestIntentionalStopsKeepCustodyAndPreserveOutcome(t *testing.T) {
 				t.Fatalf("the first resident did not lease a task: %+v", batch)
 			}
 			task := batch.Tasks[0]
-			second := pipelineSpec(1, stage, nil)
-			second.SubmissionKey = "second-pipeline"
-			f.submit(second)
-			f.until("healthy resident on alternate card", func() bool { return len(m.running()) == 2 })
-			healthy := m.running()[0]
-			if healthy == stalled {
-				healthy = m.running()[1]
-			}
-			alternate := m.attempt(healthy.Job).launch.Devices[0]
 			held := m.attempt(stalled.Job)
 			card := held.launch.Devices[0]
 			setCardOff := func(off, stop bool) {
@@ -91,40 +82,18 @@ func TestIntentionalStopsKeepCustodyAndPreserveOutcome(t *testing.T) {
 				window = stop.Grace
 			}
 
-			production := stage
-			production.Name, production.Class = "urgent", "production"
-			job := f.submit(production)
-			f.tick()
-			m.checkin()
-			if m.runs(job.ID) || m.stopped(healthy.Job) != nil {
-				t.Fatal("production ignored the stopping card inside its save window")
-			}
-			f.clock.Advance(stopAt.Add(window - time.Nanosecond).Sub(f.clock.Now()))
+			f.clock.Advance(stopAt.Add(window + time.Second).Sub(f.clock.Now()))
 			m.checkin()
 			f.restart()
 			m.checkin()
 			f.tick()
-			m.checkin()
-			if m.runs(job.ID) || m.stopped(healthy.Job) != nil {
-				t.Fatal("queue restart lost the remaining save window")
+			for _, d := range m.checkin().Directives {
+				if d.Ref == stalled && d.Action == contract.ActKill {
+					t.Fatal("a stopping XPU resident received a kill directive")
+				}
 			}
-
-			f.clock.Advance(time.Nanosecond)
-			m.checkin()
-			f.tick()
-			m.checkin()
-			if stop := m.stopped(healthy.Job); stop == nil || stop.Cause != contract.StopPreempt || stop.Action != contract.ActStop {
-				t.Fatalf("production did not ask the other resident to yield after the save window: %+v", stop)
-			}
-			if m.runs(job.ID) || !m.runs(stalled.Job) || f.job(stalled.Job).ReleaseConfirmed {
+			if !m.runs(stalled.Job) || f.job(stalled.Job).ReleaseConfirmed {
 				t.Fatal("a stopping holder lost its grant before exact exit")
-			}
-			if err := m.exit(healthy.Job, 1, nil); err != nil {
-				t.Fatal(err)
-			}
-			f.until("production on the released alternate card", m.runsAny(job.ID))
-			if !slices.Equal(m.attempt(job.ID).launch.Devices, []string{alternate}) || !m.runs(stalled.Job) {
-				t.Fatal("production used a card that had not released")
 			}
 
 			// Use the prior worker's encoding of a confirmed fault alongside its stop.
@@ -279,98 +248,74 @@ func TestPipelineRepeatedStopFaultSpendsRetryAtSameReservation(t *testing.T) {
 	}
 }
 
-func TestPipelineCancelPreservesOriginalPlacementWindow(t *testing.T) {
-	f, m, stalled, busy, production := overduePipelineFixture(t, 2)
-	began := f.clock.Now()
-	if !m.pullPipeline(stalled).Drain {
-		t.Fatal("finished resident did not drain")
-	}
-	m.checkin()
-	f.clock.Advance(time.Minute)
-	m.checkin()
-	if _, err := f.c.Cancel(f.ctx, stalled.Job); err != nil {
-		t.Fatal(err)
-	}
-	m.checkin()
-	job := f.submit(production)
-	for range 6 {
-		f.clock.Advance(30 * time.Second)
-		m.checkin()
-	}
-	f.restart()
-	m.checkin()
-	f.tick()
-	m.checkin()
-	if m.stopped(busy[0].Job) != nil || m.runs(job.ID) {
-		t.Fatal("cancellation shortened the original placement window")
-	}
-	f.clock.Advance(began.Add(contract.FirstSaveWindow).Sub(f.clock.Now()))
-	m.checkin()
-	f.tick()
-	m.checkin()
-	if m.stopped(busy[0].Job) == nil || m.runs(job.ID) {
-		t.Fatal("the original window did not expire with the resident still charged")
-	}
-}
-
-func TestPipelineOverdueDrainOrdersOneAlternateYield(t *testing.T) {
-	f, m, stalled, busy, production := overduePipelineFixture(t, 3)
-	if !m.pullPipeline(stalled).Drain {
-		t.Fatal("finished resident did not drain")
-	}
-	m.checkin()
-	for remaining := contract.FirstSaveWindow; remaining > 0; {
-		step := min(remaining, 30*time.Second)
-		f.clock.Advance(step)
-		m.checkin()
-		remaining -= step
-	}
-	job := f.submit(production)
-	f.tick()
-	m.checkin()
-
-	first, other := busy[0], busy[1]
-	if m.stopped(first.Job) == nil {
-		first, other = other, first
-	}
-	if m.stopped(first.Job) == nil || m.stopped(other.Job) != nil || m.runs(job.ID) {
-		t.Fatal("an overdue drain should ask exactly one alternate to yield")
-	}
-	card := m.attempt(first.Job).launch.Devices[0]
-	if _, err := f.node.Queue.SetHostOff(f.ctx, contract.HostOff{Machine: m.id, Device: card, Off: true}); err != nil {
-		t.Fatal(err)
-	}
-	f.restart()
-	m.checkin()
-	f.tick()
-	m.checkin()
-	if m.stopped(other.Job) != nil {
-		t.Fatal("a route change caused a second yield while the first was outstanding")
-	}
-	f.clock.Advance(contract.FirstSaveWindow)
-	m.checkin()
-	f.tick()
-	m.checkin()
-	if m.stopped(other.Job) == nil || m.runs(job.ID) {
-		t.Fatalf("after the first window: stop %+v, production %s (%s), reason %s, first grace %s", m.stopped(other.Job), f.state(job.ID), f.job(job.ID).DiagnosticCode, f.reason(job.ID), m.stopped(first.Job).Grace)
-	}
-	if err := m.exit(other.Job, 1, nil); err != nil {
-		t.Fatal(err)
-	}
-	f.until("production on the released alternate", m.runsAny(job.ID))
-	if !m.runs(first.Job) || !m.runs(stalled.Job) {
-		t.Fatal("an unreleased resident lost its card")
+func TestPipelineCancelPreservesWorkerDrainGrace(t *testing.T) {
+	for _, platform := range []string{"cuda", "xpu"} {
+		t.Run(platform, func(t *testing.T) {
+			host := smallGPU
+			if platform == "xpu" {
+				host = xpuHost
+				host.devices = host.devices[:1]
+			}
+			f := newFleet(t, host)
+			m := f.m[f.order[0]]
+			stage := sized(gpu("resident", 4), 2)
+			stage.Needs.Platform.Required = []string{platform}
+			f.submit(pipelineSpec(1, stage, nil))
+			f.until("resident running", func() bool { return len(m.running()) == 1 })
+			resident := m.running()[0]
+			a := m.attempt(resident.Job)
+			began := f.clock.Now()
+			a.localStop, a.localStopAt = contract.StopDrain, began
+			m.checkin()
+			if m.stopped(resident.Job) != nil {
+				t.Fatal("the drain must originate on the worker")
+			}
+			if _, err := f.c.Cancel(f.ctx, resident.Job); err != nil {
+				t.Fatal(err)
+			}
+			m.checkin()
+			a.localStop = contract.StopCancel
+			m.checkin() // the worker acknowledged cancel while keeping the original stop time
+			assertAction := func(want contract.DirectiveAction) {
+				t.Helper()
+				for _, d := range m.checkin().Directives {
+					if d.Ref == resident {
+						if d.Action != want || d.Cause != contract.StopCancel {
+							t.Fatalf("at %s, directive %+v, want %s after cancel", f.clock.Now().Sub(began), d, want)
+						}
+						return
+					}
+				}
+				t.Fatal("missing resident stop directive")
+			}
+			for range 8 {
+				f.step()
+			}
+			assertAction(contract.ActStop)
+			f.restart()
+			m.checkin()
+			for f.clock.Now().Before(began.Add(contract.FirstSaveWindow)) {
+				f.clock.Advance(min(15*time.Second, began.Add(contract.FirstSaveWindow).Sub(f.clock.Now())))
+				m.checkin()
+			}
+			f.tick()
+			assertAction(contract.ActStop)
+			f.clock.Advance(time.Minute)
+			f.tick()
+			if platform == "xpu" {
+				assertAction(contract.ActStop)
+			} else {
+				assertAction(contract.ActKill)
+			}
+		})
 	}
 }
 
-// Keep the first replica live after completing its only item. Give each
-// other replica a live lease, so only an explicit stop can free its card.
-func overduePipelineFixture(t *testing.T, cards int) (*fleet, *machine, contract.AttemptRef, []contract.AttemptRef, contract.Spec) {
-	t.Helper()
+func TestPipelineProductionFencesThreeCardsWhileStopsRelease(t *testing.T) {
 	host := xpuHost
-	if cards == 3 {
-		host.devices = append(slices.Clone(host.devices), contract.Device{ID: "xpu:2", Platform: "xpu", Selector: "2", Fingerprint: "x2", MemoryBytes: 24 * gib})
-	}
+	host.devices = append(slices.Clone(host.devices),
+		contract.Device{ID: "xpu:2", Platform: "xpu", Selector: "2", Fingerprint: "x2", MemoryBytes: 24 * gib},
+		contract.Device{ID: "xpu:3", Platform: "xpu", Selector: "3", Fingerprint: "x3", MemoryBytes: 24 * gib})
 	f := newFleet(t, host)
 	m := f.m[f.order[0]]
 	stage := sized(gpu("resident", 4), 2)
@@ -378,26 +323,74 @@ func overduePipelineFixture(t *testing.T, cards int) (*fleet, *machine, contract
 	stage.ExclusiveDevice = true
 	f.submit(pipelineSpec(1, stage, nil))
 	f.until("first resident", func() bool { return len(m.running()) == 1 })
-	stalled := m.running()[0]
-	batch := m.pullPipeline(stalled)
-	if len(batch.Tasks) != 1 {
-		t.Fatalf("first resident did not lease an item: %+v", batch)
+	draining := m.running()[0]
+	m.completePipeline(draining, m.pullPipeline(draining).Tasks[0], f.put("output"), true)
+	for _, key := range []string{"busy-1", "busy-2"} {
+		spec := pipelineSpec(1, stage, nil)
+		spec.SubmissionKey = key
+		f.submit(spec)
 	}
-	m.completePipeline(stalled, batch.Tasks[0], f.put("output"), true)
-	second := pipelineSpec(cards-1, stage, nil)
-	second.SubmissionKey = "busy-pipeline"
-	f.submit(second)
-	f.until("all cards in use", func() bool { return len(m.running()) == cards })
-	var busy []contract.AttemptRef
+	f.until("one free card remains", func() bool { return len(m.running()) == 3 })
 	for _, ref := range m.running() {
-		if ref != stalled {
-			if b := m.pullPipeline(ref); len(b.Tasks) != 1 {
-				t.Fatalf("alternate has no live lease: %+v", b)
-			}
-			busy = append(busy, ref)
+		if ref != draining && len(m.pullPipeline(ref).Tasks) != 1 {
+			t.Fatal("a busy resident must hold a task lease")
 		}
+	}
+	if !m.pullPipeline(draining).Drain {
+		t.Fatal("finished resident did not drain")
+	}
+	m.checkin()
+	for remaining := contract.FirstSaveWindow; remaining > 0; {
+		step := min(remaining, 15*time.Second)
+		f.clock.Advance(step)
+		m.checkin()
+		remaining -= step
 	}
 	production := stage
 	production.Name, production.Class = "urgent", "production"
-	return f, m, stalled, busy, production
+	production.Needs.MinDeviceMemoryGB = 60
+	production.Needs.GPU = &contract.GPUSelection{Shardable: true}
+	head := f.submit(production)
+	f.step()
+	var stopped contract.AttemptRef
+	for _, ref := range m.running() {
+		if stop := m.stopped(ref.Job); ref != draining && stop != nil && stop.Cause == contract.StopPreempt {
+			stopped = ref
+		}
+	}
+	if stopped.Job == "" || m.runs(head.ID) {
+		t.Fatal("production must request preemption and wait for exact release")
+	}
+	view, err := f.node.Queue.View(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fenced := 0
+	for _, fence := range view.Plan.Fences {
+		if fence.Head == head.ID && slices.ContainsFunc(host.devices, func(d contract.Device) bool { return d.ID == fence.Pool }) {
+			fenced++
+		}
+	}
+	if fenced != 3 {
+		t.Fatalf("production fenced %d GPU cards while awaiting release, want three", fenced)
+	}
+	tail := f.submit(keyed(stage, "lower-priority"))
+	f.step()
+	if m.runs(tail.ID) {
+		t.Fatal("a lower-priority start took the free card while production waited for three cards")
+	}
+	if err := m.exit(stopped.Job, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.step()
+	if m.runs(head.ID) || m.runs(tail.ID) {
+		t.Fatal("the partial release cannot start production or make room for lower-priority work")
+	}
+	if err := m.exit(draining.Job, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.until("production starts after both exact releases", m.runsAny(head.ID))
+	if got := m.attempt(head.ID).launch.Devices; len(got) != 3 {
+		t.Fatalf("production received %v, want three cards", got)
+	}
 }

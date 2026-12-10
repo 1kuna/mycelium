@@ -420,10 +420,12 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 			if !r.StopAt.IsZero() && r.StopAt.Before(w.now) {
 				at = r.StopAt
 			}
-			if j := w.jobOr(a.Ref.Job); j != nil {
+			if s := a.Stop; s != nil && s.Cause == r.StopKind && !at.Before(s.At) {
+				grace = s.Grace
+			} else if j := w.jobOr(a.Ref.Job); j != nil {
 				grace = q.grace(j, a.Machine)
 			}
-			wa.WorkerStopAt, wa.WorkerStopBy = at, at.Add(grace)
+			wa.WorkerStopBy = at.Add(grace)
 		}
 		if resident && r.StopKind != "" {
 			if j := w.jobOr(a.Ref.Job); j != nil && j.Attempt == a.Ref.Attempt && j.State == contract.StateRunning {

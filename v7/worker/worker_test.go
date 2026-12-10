@@ -370,6 +370,63 @@ func (idlePipelineAPI) PullPipeline(context.Context, contract.PipelinePull) (con
 
 func (idlePipelineAPI) PipelineDeletion(context.Context, contract.PipelineDeletion) error { return nil }
 
+type pipelineDeletionObserver struct {
+	idlePipelineAPI
+	observe func(contract.PipelineDeletion)
+}
+
+func (api pipelineDeletionObserver) PipelineDeletion(_ context.Context, r contract.PipelineDeletion) error {
+	api.observe(r)
+	return nil
+}
+
+func TestPipelineTaskDeletionReceiptInEveryCustodyMode(t *testing.T) {
+	for _, private := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ephemeral=%t", private), func(t *testing.T) {
+			h := newHarness(t)
+			root, err := os.OpenRoot(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			task := contract.AttemptRef{Job: "task", Attempt: 1}
+			name, _ := attemptName(task)
+			dirs := []string{pipelineStage + name, pipelineDir + "/" + name}
+			for _, dir := range dirs {
+				if err := root.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			journal := pipelineJournal + name
+			if err := writePipelineFile(root, journal+".tmp", journal, pipelineTaskJournal{Ref: task, Settled: true}); err != nil {
+				t.Fatal(err)
+			}
+			receipts := 0
+			api := pipelineDeletionObserver{observe: func(r contract.PipelineDeletion) {
+				receipts++
+				if r.Ref != task || r.Replica != ref1 || r.Machine != h.w.cfg.Node.Host || r.Session != h.w.session || r.At.IsZero() {
+					t.Fatalf("invalid receipt: %+v", r)
+				}
+				for _, dir := range dirs {
+					if _, err := root.Lstat(dir); !os.IsNotExist(err) {
+						t.Fatalf("receipt preceded deletion of %s: %v", dir, err)
+					}
+				}
+			}}
+			a := &attempt{ref: ref1, rec: record{PrivateData: private}}
+			if err := h.w.cleanPipelineTask(t.Context(), a, root, api, task); err != nil {
+				t.Fatal(err)
+			}
+			if receipts != 1 {
+				t.Fatalf("sent %d deletion receipts, want one", receipts)
+			}
+			if _, err := root.Lstat(journal); !os.IsNotExist(err) {
+				t.Fatalf("cleanup journal remains after receipt: %v", err)
+			}
+		})
+	}
+}
+
 func TestXPUIntentionalStopsPreserveExitEvidence(t *testing.T) {
 	for _, tc := range []struct {
 		kind  contract.StopCause

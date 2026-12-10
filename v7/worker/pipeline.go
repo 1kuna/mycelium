@@ -374,12 +374,9 @@ func (w *worker) cleanPipelineTask(ctx context.Context, a *attempt, root *os.Roo
 			return fmt.Errorf("task deletion unverified: %v", err)
 		}
 	}
-	if a.rec.PrivateData {
-		d := contract.PipelineDeletion{Ref: ref, Replica: a.ref, Machine: w.cfg.Node.Host, Session: w.session, At: w.clock.Now()}
-		err := w.pipelineRetry(ctx, func() error { return api.PipelineDeletion(ctx, d) })
-		if err != nil {
-			return err
-		}
+	d := contract.PipelineDeletion{Ref: ref, Replica: a.ref, Machine: w.cfg.Node.Host, Session: w.session, At: w.clock.Now()}
+	if err := w.pipelineRetry(ctx, func() error { return api.PipelineDeletion(ctx, d) }); err != nil {
+		return err
 	}
 	err := root.Remove(pipelineJournal + name)
 	if errors.Is(err, fs.ErrNotExist) {

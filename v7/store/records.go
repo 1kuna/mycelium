@@ -159,7 +159,6 @@ type Attempt struct {
 	PeakSamples       map[string]uint64            `json:"peak_samples,omitempty"`
 	MemoryAtStop      *contract.MemoryStopReading  `json:"memory_at_stop,omitempty"`
 	WorkerStop        contract.StopCause           `json:"worker_stop,omitempty"`
-	WorkerStopAt      time.Time                    `json:"worker_stop_at,omitzero"`
 	WorkerStopBy      time.Time                    `json:"worker_stop_by,omitzero"`
 }
 
@@ -190,9 +189,7 @@ type StopOrder struct {
 	Save           bool               `json:"save,omitempty"`
 	Grace          time.Duration      `json:"grace,omitempty"`
 	At             time.Time          `json:"at"`
-	By             time.Time          `json:"by,omitzero"` // placement window; retained across changes in stop cause
-	OverdueYield   bool               `json:"overdue_yield,omitempty"`
-	For            string             `json:"for,omitempty"`
+	KillNotBefore  time.Time          `json:"by,omitzero"` // escalation bound carried forward from a prior resident stop
 	Kill           bool               `json:"kill,omitempty"`
 	RAMAtReserve   bool               `json:"ram_at_reserve,omitempty"` // a planner memory move used a measured RAM shortage
 }

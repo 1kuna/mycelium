@@ -88,10 +88,9 @@ A downstream `queue_limit` bounds the number of its ready inputs plus upstream
 leases that can produce more. Once the buffer is full, upstream replicas drain
 at their next boundary. A draining replica stops serving its stage. Another
 replica can start on a free card as soon as downstream room opens, while the
-draining replica holds its own card until the worker confirms exit. The
-planner expects that card to free during the resident's save window. After
-that window, a waiter can ask one alternate holder to yield and waits for
-its release or stop window before asking another. Set a positive `idle_timeout` to keep a loaded worker while it awaits more input to
+draining replica holds its own card until the worker confirms exit. Placement
+uses the usual priority and preemption rules. Set a positive `idle_timeout`
+to keep a loaded worker while it awaits more input to
 its own stage. A finished stage drains immediately. Batches use ready tasks without a
 fill delay. With `max_units`, choose a unit the application measures and supply
 the corresponding positive `units[stage]` for each task. The default is one.
@@ -137,14 +136,14 @@ explicitly to libraries or subprocesses. The process's `$TMPDIR` is shared,
 and changing it for the process would affect every task in the batch. Discard
 request state before publishing a result.
 
-For an ephemeral stage, the first verified receipt covers removal of the
+For every custody mode, the first verified receipt covers removal of the
 `task_tree` and `task_staging` paths. Its `retained` list names the
 `replica_tree`, including any copies the application left in shared temp,
-scratch, or sibling directories. The replica's receipt verifies deletion of
-its private tree and data-bearing custody record after exit. That receipt
-also updates each covered task attempt's evidence to `replica_tree` and
-`replica_custody_payload`. A machine that never returns cannot prove
-deletion.
+scratch, or sibling directories. For an ephemeral stage, the replica's
+receipt verifies deletion of its private tree and data-bearing custody
+record after exit. The receipt also updates each covered task attempt's
+evidence to `replica_tree` and `replica_custody_payload`. A machine that
+never returns cannot prove deletion.
 
 A cancelled task confirms release as soon as its scoped deletion receipt
 is recorded. The resident can still hold the device and process other tasks.
@@ -153,7 +152,7 @@ is recorded. The resident can still hold the device and process other tasks.
 
 Use `myce status PIPELINE --json` for the task ID map and `myce status TASK
 --json` for a task-stage's dependency, accepted output references, resident
-attempt, worker build, backend, card, timing and ephemeral deletion receipts.
+attempt, worker build, backend, card, timing and deletion receipts.
 Task IDs work with `myce wait`, `myce status --history`, `myce cancel --wait`
 and `myce result`. Use `POST /api/wait` with each task's last seen
 revision, or page `GET /api/jobs/TASK/ledger?after=CURSOR` for task events.
