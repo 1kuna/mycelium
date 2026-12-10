@@ -16,6 +16,65 @@ import (
 	"mycelium/v7/contract"
 )
 
+func TestSubmitNotifyRequiresCompletionReceiver(t *testing.T) {
+	ctx := context.Background()
+	clock := contract.NewFakeClock(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	n, err := NewQueue(QueueConfig{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	handler := n.HandlerWith(api.Options{Token: "t"})
+	submit := func(body string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, "/api/jobs/notify", strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer t")
+		r.Header.Set(contract.HeaderCompletionTarget, "wake")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+	checkRefusal := func(w *httptest.ResponseRecorder, code string, details ...string) {
+		t.Helper()
+		var e contract.APIError
+		if err := json.Unmarshal(w.Body.Bytes(), &e); err != nil || w.Code != http.StatusBadRequest || e.Code != code {
+			t.Fatalf("expected %s, got HTTP %d %s", code, w.Code, w.Body)
+		}
+		for _, detail := range details {
+			if !strings.Contains(e.Message, detail) {
+				t.Errorf("refusal %q is missing %q", e.Message, detail)
+			}
+		}
+	}
+	register := func(project, event string) {
+		t.Helper()
+		if err := n.Queue.SetReceiver(ctx, project, "wake", contract.Receiver{URL: "https://example.test", Event: event}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const valid = `{"name":"job","project":"p","submission_key":"once","run":{"command":["true"]}}`
+	register("other", contract.EventCompleted)
+	checkRefusal(submit(valid), contract.CodeCompletionTargetUnregistered, `"wake"`)
+	checkRefusal(submit(`{"name":"job","project":"p"}`), "job_spec_invalid",
+		"job_execution_invalid", contract.CodeCompletionTargetUnregistered, `"wake"`)
+	register("p", contract.EventSubmitted)
+	checkRefusal(submit(valid), contract.CodeCompletionTargetUnregistered, `"wake"`)
+	register("p", contract.EventCompleted)
+	jobID := func(w *httptest.ResponseRecorder) string {
+		t.Helper()
+		var job contract.Job
+		if err := json.Unmarshal(w.Body.Bytes(), &job); err != nil || w.Code != http.StatusOK || job.ID == "" {
+			t.Fatalf("expected a job, got HTTP %d %s", w.Code, w.Body)
+		}
+		return job.ID
+	}
+	first := jobID(submit(valid))
+	register("p", contract.EventSubmitted)
+	if replay := jobID(submit(valid)); replay != first {
+		t.Fatalf("keyed replay after registration changed returned %s, want %s", replay, first)
+	}
+}
+
 // Both types of webhook survive a receiver outage without re-registration.
 func TestWebhooksRecoverAfterFiveFailures(t *testing.T) {
 	ctx, stop := context.WithCancel(context.Background())

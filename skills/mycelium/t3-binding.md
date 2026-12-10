@@ -28,7 +28,9 @@ For inline commands, put `--notify ORCHESTRATOR_TARGET` before `--`.
 In Python, pass `notify="ORCHESTRATOR_TARGET"` to `client.submit(...)` or
 `client.run_entry(..., wait=False)`.
 
-A name that isn't registered for the project is refused at submission.
+Register the name as a completion receiver in the job's project before
+submitting. The queue reports `completion_target_unregistered` if the
+target has no completion registration.
 
 ## On a wake
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -249,6 +250,27 @@ func TestWebhookFailuresAreVisibleAndExpireAcrossRestart(t *testing.T) {
 	}
 	if body := status(n, "/"); !bytes.Contains(body, []byte("Webhook delivery retrying")) {
 		t.Fatal("status page missed the webhook failures")
+	}
+
+	for _, class := range []string{"production", ""} {
+		if err := n.Queue.SetReceiver(ctx, "p", "watch", contract.Receiver{
+			URL: hook.URL, Event: contract.EventSubmitted, Class: class,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		want := 0
+		if class == "" {
+			want = 1
+		}
+		if err := json.Unmarshal(status(n, "/api/health"), &report); err != nil {
+			t.Fatal(err)
+		}
+		if report.Webhooks == nil || report.Webhooks.SubmissionRetrying != want || report.Webhooks.CompletionRetrying != 1 {
+			t.Fatalf("class %q: health webhook counts %+v, want %d submission and 1 completion", class, report.Webhooks, want)
+		}
+		if body := status(n, "/api/status"); !bytes.Contains(body, []byte(fmt.Sprintf("(%d submission, 1 completion)", want))) {
+			t.Fatalf("class %q: status missed the retry counts", class)
+		}
 	}
 
 	closeQueue()

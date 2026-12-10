@@ -521,8 +521,9 @@ status codes and error codes. Specifics a writer can miss:
   `request_failed`.
 - `POST /api/jobs` takes a `Spec` with `submission_key`, unknown fields
   refused; `POST /api/jobs/notify` is the same with header
-  `X-Myce-Completion-Target`. Repeating a keyed submit is safe; the Python
-  client replays it on a lost reply.
+  `X-Myce-Completion-Target`. A new job whose target has no completion
+  registration in its project is refused with `completion_target_unregistered`.
+  The Python client safely replays keyed submissions after a lost reply.
 - Completion webhooks POST `{delivery_id, event: "completed", job_id,
   status, finished_at, result_reference}`. `finished_at` is the RFC 3339
   job finish time. Failed jobs also carry `diagnostic_code`, `reason`

@@ -81,7 +81,7 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 		inputErrs = q.cfg.CheckInputs(ctx, spec)
 	}
 	preflight := contract.ValidationErrors(append([]error{foldErr, keyErr, specErr, extErr, variantsErr, feasibleErr, filesErr}, inputErrs...)...)
-	if spec.After == nil && preflight != nil {
+	if spec.After == nil && r.NotifyTarget == "" && preflight != nil {
 		return contract.Job{}, preflight
 	}
 	var jobs []*store.Job
@@ -108,10 +108,15 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 		var id string
 		err = q.tx(func(w *txn) error {
 			w.rows = rows
+			// Check the current registration under the same lock as the job
+			// commit, since a receiver can change its event type.
+			notifyErr := q.checkCompletionTarget(ctx, spec.Project, r.NotifyTarget)
+			var producerErr error
 			if spec.After != nil {
-				if err := contract.ValidationErrors(preflight, q.checkProducer(w, spec)); err != nil {
-					return err
-				}
+				producerErr = q.checkProducer(w, spec)
+			}
+			if err := contract.ValidationErrors(preflight, notifyErr, producerErr); err != nil {
+				return err
 			}
 			if err := q.fenced("files", epoch, files); err != nil {
 				return err
@@ -131,6 +136,22 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 		q.mu.Unlock()
 		return q.replied(id, err)
 	}
+}
+
+func (q *Queue) checkCompletionTarget(ctx context.Context, project, target string) error {
+	if target == "" {
+		return nil
+	}
+	receiver, err := q.Receiver(ctx, project, target)
+	var api *contract.APIError
+	if err != nil && !(errors.As(err, &api) && api.Status == 404) {
+		return err
+	}
+	if err != nil || receiver.Event == contract.EventSubmitted {
+		return fieldErr(contract.CodeCompletionTargetUnregistered, "notify",
+			fmt.Sprintf("register %q as a completion receiver for project %q before submitting", target, project))
+	}
+	return nil
 }
 
 // producerRows reads, without q.mu, the rows an `after:` edge resolves

@@ -178,7 +178,15 @@ func earlierWebhookTime(a, b time.Time) time.Time {
 	return a
 }
 
-// FailedSubmissions counts failed obligations still inside their retry window.
+// FailedSubmissions counts failed obligations the current registrations can retry.
 func (t *Tx) FailedSubmissions(cutoff time.Time) (int, error) {
-	return t.Count(SubmissionDeliveries, submissionFailed+" AND "+submissionTime+" > ?", webhookTimeKey(cutoff))
+	var count int
+	err := t.tx.QueryRow(`SELECT count(*) FROM (
+		SELECT `+submissionTarget+` AS target, `+submissionClass+` AS class
+		FROM `+SubmissionDeliveries+` WHERE `+submissionFailed+` AND `+submissionTime+` > ?
+	) AS d JOIN `+Receivers+` AS r ON r.id = d.target
+	WHERE json_extract(r.data, '$.event') = ?
+		AND (coalesce(json_extract(r.data, '$.class'), '') = '' OR json_extract(r.data, '$.class') = d.class)`,
+		webhookTimeKey(cutoff), contract.EventSubmitted).Scan(&count)
+	return count, err
 }
