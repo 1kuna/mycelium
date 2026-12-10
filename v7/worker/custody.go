@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 	"mycelium/v7/localfs"
 )
 
@@ -22,22 +23,23 @@ import (
 // start directive arrives and kept until the attempt is cleaned. It is what
 // a restarted worker adopts from (spec §4.4 step 5).
 type record struct {
-	Ref               contract.AttemptRef       `json:"ref"`
-	Session           string                    `json:"session"` // the worker session the queue holds it under
-	Launch            contract.Launch           `json:"launch"`
-	Dirs              contract.AttemptDirs      `json:"dirs"`
-	Granted           time.Time                 `json:"granted"`
-	Custody           *contract.Custody         `json:"custody,omitempty"` // set once the command started
-	StartedAt         time.Time                 `json:"started_at,omitempty"`
-	Setup             time.Duration             `json:"setup"`
-	Staging           time.Duration             `json:"staging"`
-	Staged            uint64                    `json:"staged_bytes"`
-	Released          bool                      `json:"released,omitempty"`  // exact exit proof waiting for acknowledgement
-	Preserved         bool                      `json:"preserved,omitempty"` // keep the attempt folder during release
-	PrivateData       bool                      `json:"private_data,omitempty"`
-	EnvironmentView   *contract.EnvironmentView `json:"environment_view,omitempty"`
-	PublicEnvironment string                    `json:"public_environment,omitempty"`
-	Deletion          *contract.DeletionReceipt `json:"deletion,omitempty"` // unset time means deletion is pending
+	Ref                   contract.AttemptRef       `json:"ref"`
+	Session               string                    `json:"session"` // the worker session the queue holds it under
+	Launch                contract.Launch           `json:"launch"`
+	Dirs                  contract.AttemptDirs      `json:"dirs"`
+	Granted               time.Time                 `json:"granted"`
+	Custody               *contract.Custody         `json:"custody,omitempty"` // set once the command started
+	JournalsQualification bool                      `json:"journals_qualification,omitempty"`
+	StartedAt             time.Time                 `json:"started_at,omitempty"`
+	Setup                 time.Duration             `json:"setup"`
+	Staging               time.Duration             `json:"staging"`
+	Staged                uint64                    `json:"staged_bytes"`
+	Released              bool                      `json:"released,omitempty"`  // exact exit proof waiting for acknowledgement
+	Preserved             bool                      `json:"preserved,omitempty"` // keep the attempt folder during release
+	PrivateData           bool                      `json:"private_data,omitempty"`
+	EnvironmentView       *contract.EnvironmentView `json:"environment_view,omitempty"`
+	PublicEnvironment     string                    `json:"public_environment,omitempty"`
+	Deletion              *contract.DeletionReceipt `json:"deletion,omitempty"` // unset time means deletion is pending
 	// LogBase is the log spool's length when the tree started: what came
 	// before (environment preparation) is not in the supervisor's log.
 	LogBase int64                   `json:"log_base,omitempty"`
@@ -142,7 +144,8 @@ func AttemptTreesExited(stateRoot string, runner interface{ Exited(contract.Cust
 		return false, err
 	}
 	for _, rec := range records {
-		if rec.Custody != nil && !runner.Exited(*rec.Custody) {
+		if rec.Custody != nil && !runner.Exited(*rec.Custody) ||
+			!env.QualificationExited(qualificationRoot(rec.Dirs), runner) {
 			return false, nil
 		}
 	}
@@ -208,6 +211,74 @@ func attemptDirs(stateRoot, name string) contract.AttemptDirs {
 		Checkpoint: filepath.Join(root, "checkpoint"),
 		Scratch:    filepath.Join(root, "scratch"),
 	}
+}
+
+func qualificationRoot(d contract.AttemptDirs) string {
+	return filepath.Join(d.Scratch, "qualification")
+}
+
+func (w *worker) prepareReplay(a *attempt) bool {
+	if a.launch.Check {
+		release := a.recoveredHold
+		a.recoveredHold = nil
+		defer release()
+		if !w.retryDeletion(a, func() error {
+			if !a.rec.JournalsQualification {
+				if err := w.checkLegacyQualification(a); err != nil {
+					return err
+				}
+			}
+			return env.FinishRecoveredQualification(qualificationRoot(a.dirs), w.cfg.Runner)
+		}) {
+			return false
+		}
+	}
+	reset := a.dirs.Root
+	if a.rec.PrivateData {
+		// Keep the private installer journal until Prepare or end settles it.
+		reset = a.dirs.Work
+	}
+	return w.retryDeletion(a, func() error {
+		if err := os.RemoveAll(reset); err != nil {
+			return err
+		}
+		if a.rec.PrivateData {
+			if err := os.RemoveAll(qualificationRoot(a.dirs)); err != nil {
+				return err
+			}
+		}
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		rec := a.rec
+		rec.JournalsQualification = true
+		if err := writeRecord(w.cfg.Node.StateRoot, rec); err != nil {
+			return err
+		}
+		a.rec.JournalsQualification = true
+		return nil
+	})
+}
+
+// Older workers put checks in unjournaled temporary cache directories. A
+// check removes its directory after exit. If one remains, require a runtime
+// proof before either replay or cleanup, even if the queue has moved the job.
+func (w *worker) checkLegacyQualification(a *attempt) error {
+	for _, root := range []string{filepath.Join(w.cfg.Node.CacheRoot, "environments"), privateEnvironmentRoot(a.dirs)} {
+		entries, err := os.ReadDir(root)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		for _, entry := range entries {
+			if entry.IsDir() && strings.HasPrefix(entry.Name(), ".check-") {
+				probe, ok := w.cfg.Runner.(interface{ LegacyPreparationExited(context.Context) bool })
+				if ok && probe.LegacyPreparationExited(w.ctx) {
+					return nil
+				}
+				return errors.New("an unjournaled qualification tree may still be running")
+			}
+		}
+	}
+	return nil
 }
 
 func makeDirs(d contract.AttemptDirs) error {
@@ -315,7 +386,7 @@ func (w *worker) recover(ctx context.Context) error {
 	w.reportOrphans(recs)
 	holds := map[contract.AttemptRef]func(){}
 	for _, rec := range recs {
-		if !rec.Released && rec.Custody != nil && rec.Result == nil {
+		if !rec.Released && rec.Result == nil && (rec.Custody != nil || rec.Launch.Check) {
 			var images []string
 			if rec.EnvironmentView != nil && rec.PublicEnvironment != "" {
 				images = append(images, rec.PublicEnvironment)
@@ -355,19 +426,9 @@ func (w *worker) recover(ctx context.Context) error {
 			continue
 		}
 		if rec.Result == nil && rec.Custody == nil {
-			// Its partial staging goes: the launch stages again into an empty
-			// folder, and the environment cache settles any stopped build.
-			reset := rec.Dirs.Root
-			if rec.PrivateData {
-				// A build can outlive a worker re-exec. Keep its custody
-				// with its private environment so Prepare can settle it.
-				reset = rec.Dirs.Work
-			}
-			if err := os.RemoveAll(reset); err != nil {
-				return err
-			}
 			w.prevSession = rec.Session
 			a := w.newAttempt(rec.Launch, rec)
+			a.replay, a.recoveredHold = true, holds[rec.Ref]
 			w.attempts[rec.Ref] = a
 			w.wg.Add(1)
 			go w.life(a)

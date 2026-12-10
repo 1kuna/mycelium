@@ -121,18 +121,35 @@ func attemptCgroup(ref contract.AttemptRef) string {
 // sent as starts again. An unidentified preparation tree could belong to
 // any of them, so it prevents a proof until its exit.
 func (r *Runner) VerifyLegacyReleases(ctx context.Context, releases []contract.LegacyRelease) ([]contract.LegacyRelease, error) {
-	self, err := ownCgroup()
-	if err != nil {
+	if err := r.checkManagedCgroup(); err != nil {
 		return nil, err
 	}
+	return legacyReleasesWithoutTrees(ctx, cgroupRoot, releases)
+}
+
+// LegacyPreparationExited accounts for an old, unjournaled check before
+// its attempt can be replayed or released.
+func (r *Runner) LegacyPreparationExited(ctx context.Context) bool {
+	if r.checkManagedCgroup() != nil {
+		return false
+	}
+	unknown, err := scanLegacyCgroups(ctx, cgroupRoot, nil)
+	return err == nil && !unknown
+}
+
+func (r *Runner) checkManagedCgroup() error {
+	self, err := ownCgroup()
+	if err != nil {
+		return err
+	}
 	if r.cfg.Slice == "" || r.cfg.Slice == cgroupRoot || !within(r.cfg.Slice, self) {
-		return nil, errors.New("legacy release requires the managed cgroup worker")
+		return errors.New("legacy custody requires the managed cgroup worker")
 	}
 	var fs unix.Statfs_t
 	if err := unix.Statfs(cgroupRoot, &fs); err != nil || fs.Type != unix.CGROUP2_SUPER_MAGIC {
-		return nil, errors.New("legacy release requires the unified cgroup hierarchy")
+		return errors.New("legacy custody requires the unified cgroup hierarchy")
 	}
-	return legacyReleasesWithoutTrees(ctx, cgroupRoot, releases)
+	return nil
 }
 
 func legacyReleasesWithoutTrees(ctx context.Context, root string, releases []contract.LegacyRelease) ([]contract.LegacyRelease, error) {
@@ -140,6 +157,20 @@ func legacyReleasesWithoutTrees(ctx context.Context, root string, releases []con
 	for _, release := range releases {
 		groups[attemptCgroup(release.Ref)] = true
 	}
+	unknown, err := scanLegacyCgroups(ctx, root, groups)
+	if err != nil || unknown {
+		return nil, err
+	}
+	var verified []contract.LegacyRelease
+	for _, release := range releases {
+		if groups[attemptCgroup(release.Ref)] {
+			verified = append(verified, release)
+		}
+	}
+	return verified, nil
+}
+
+func scanLegacyCgroups(ctx context.Context, root string, groups map[string]bool) (bool, error) {
 	var unknown bool
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
@@ -175,16 +206,7 @@ func legacyReleasesWithoutTrees(ctx context.Context, root string, releases []con
 		}
 		return nil
 	})
-	if err != nil || unknown {
-		return nil, err
-	}
-	var verified []contract.LegacyRelease
-	for _, release := range releases {
-		if groups[attemptCgroup(release.Ref)] {
-			verified = append(verified, release)
-		}
-	}
-	return verified, nil
+	return unknown, err
 }
 
 // cpuWeight is proportional to the attempt's measured cores; the cgroup

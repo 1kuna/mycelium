@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -617,6 +618,87 @@ func TestRestartKeepsALaunchInEveryPhase(t *testing.T) {
 			}
 			if recs, err := readRecords(h.root); err != nil || len(recs) != 1 || recs[0].Custody == nil {
 				t.Fatalf("custody after the relaunch: %+v %v", recs, err)
+			}
+		})
+	}
+}
+
+type liveQualification struct {
+	fakeEnvs
+	started chan contract.Custody
+}
+
+func (e liveQualification) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
+	if err := os.Mkdir(r.QualificationRoot, 0700); err != nil {
+		return contract.Activation{}, err
+	}
+	c := contract.Custody{Ref: contract.AttemptRef{Job: "env-check"}, Leader: 42, Birth: "first",
+		Dirs: contract.AttemptDirs{Root: r.QualificationRoot}}
+	data, err := json.Marshal(c)
+	if err == nil {
+		err = os.WriteFile(filepath.Join(r.QualificationRoot, ".myce-build-step.json"), data, 0600)
+	}
+	if err != nil {
+		return contract.Activation{}, err
+	}
+	e.started <- c
+	// The old worker goes away without its supervised tree exiting.
+	<-ctx.Done()
+	return contract.Activation{}, ctx.Err()
+}
+
+func TestUpgradeDuringQualificationRetainsCustody(t *testing.T) {
+	for _, cancelled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("cancelled=%t", cancelled), func(t *testing.T) {
+			h := newHarness(t)
+			check := liveQualification{started: make(chan contract.Custody, 1)}
+			h.w.cfg.Envs = check
+			h.api.push(contract.CheckinReply{CustodyProofs: true, Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.Check = true })}})
+			h.cycle()
+			var custody contract.Custody
+			select {
+			case custody = <-check.started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("qualification did not start")
+			}
+			h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
+			h.w.upgrade(h.ctx, &contract.ReleaseTarget{Version: "v7-next"})
+			var exited atomic.Bool
+			probed := make(chan contract.Custody, 1)
+			h.runner.exited = func(c contract.Custody) bool {
+				select {
+				case probed <- c:
+				default:
+				}
+				return exited.Load() && c == custody
+			}
+			h.restart()
+			if cancelled {
+				h.api.push(contract.CheckinReply{CustodyProofs: true, Stale: []contract.AttemptRef{ref1}})
+			}
+			h.cycle()
+			select {
+			case got := <-probed:
+				if got != custody {
+					t.Fatalf("wrong qualification custody: %+v", got)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the successor did not inspect the old tree")
+			}
+			if r, ok := h.report(ref1); !ok || r.Phase != contract.PhaseStaging || h.runner.count() != 0 {
+				t.Fatalf("handoff released or replayed a live qualification: %+v", r)
+			}
+			exited.Store(true)
+			if cancelled {
+				h.until(h.phase(ref1, contract.PhaseReleased), true)
+				if h.runner.count() != 0 {
+					t.Fatal("cancelled attempt replayed after exit")
+				}
+			} else {
+				h.until(h.phase(ref1, contract.PhaseRunning), true)
+				if h.runner.count() != 1 {
+					t.Fatal("attempt did not replay once after exit")
+				}
 			}
 		})
 	}

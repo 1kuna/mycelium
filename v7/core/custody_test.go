@@ -650,17 +650,25 @@ func TestSettledReleaseByLedger(t *testing.T) {
 			c.Session, c.PreviousSession, c.Ledger = "successor", "intervening", "original"
 			c.Attempts = nil
 			if legacy {
+				c.PreviousSession = "s1"
+				send()
+				if !custodyHeld(e, ref) {
+					t.Fatal("successor omission dropped legacy custody without a receipt")
+				}
 				c.LegacyReleases = []contract.LegacyRelease{{Ref: ref, Session: "wrong"}}
 				send()
 				if !custodyHeld(e, ref) {
 					t.Fatal("legacy session mismatch dropped custody")
 				}
 				c.LegacyReleases[0].Session = "s1"
-			}
-			c.Attempts = []contract.AttemptReport{{Ref: ref, Phase: contract.PhaseRecovering}}
-			send()
-			if !custodyHeld(e, ref) {
-				t.Fatal("a reported unresolved attempt lost custody")
+				// An explicit report can rebind the attempt. Test the probe
+				// withholding a receipt with an omitted attempt instead.
+			} else {
+				c.Attempts = []contract.AttemptReport{{Ref: ref, Phase: contract.PhaseRecovering}}
+				send()
+				if !custodyHeld(e, ref) {
+					t.Fatal("a reported unresolved attempt lost custody")
+				}
 			}
 			e.reopen()
 			c.Attempts = nil
@@ -689,6 +697,41 @@ func TestSettledReleaseByLedger(t *testing.T) {
 				t.Fatalf("release changed the result fence: %v", err)
 			}
 		})
+	}
+}
+
+func TestIncompleteLedgerWithholdsStartAndAcceptsRelease(t *testing.T) {
+	e := newEnv(t)
+	inv := inventory
+	c := contract.Checkin{Machine: "m1", Session: "s1", Ledger: "original", LedgerComplete: true, Inventory: &inv}
+	send := func() contract.CheckinReply {
+		t.Helper()
+		c.Sample = contract.Sample{At: e.clock.Now(), Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}, FreeCPUs: 8}
+		r, err := e.q.Checkin(e.ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	e.submit(spec("first"))
+	send()
+	e.tick()
+	first := find(send(), contract.ActStart)
+	if first == nil {
+		t.Fatal("missing initial start")
+	}
+	e.submit(spec("second"))
+	e.tick()
+	c.LedgerComplete = false
+	c.Attempts = []contract.AttemptReport{{Ref: first.Ref, Phase: contract.PhaseReleased}}
+	if got := send(); find(got, contract.ActStart) != nil || custodyHeld(e, first.Ref) {
+		t.Fatalf("incomplete check-in withheld release or sent a new start: %+v", got)
+	}
+	c.Attempts = nil
+	c.LedgerComplete = true
+	e.tick()
+	if second := find(send(), contract.ActStart); second == nil || second.Ref == first.Ref {
+		t.Fatalf("ledger recovery did not let the second job start: %+v", second)
 	}
 }
 

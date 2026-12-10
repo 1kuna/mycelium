@@ -151,6 +151,11 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 				q.releaseAttempt(w, a, nil)
 				continue
 			}
+			if !present && !old.Unsent && !old.Executable() && old.Ledger == "" {
+				// Omission and session ancestry cannot account for a historical
+				// release. Preserve the original session for the exact receipt.
+				continue
+			}
 			if old.Session != c.Session {
 				switch {
 				case related && m.succeeds(old.Session):
@@ -206,7 +211,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			}
 		}
 		if m != nil {
-			q.admitStarts(w, m, c.Sample, c.Ready, c.Ledger, &reply)
+			q.admitStarts(w, m, c, &reply)
 		}
 		changed = len(w.jobs)+len(w.attempts)+len(w.machines) > 0
 		return nil
@@ -547,7 +552,7 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 
 // admitStarts checks grants in plan order against the check-in that would
 // deliver them. Reconciliation and first offer share one custody write.
-func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, ready []string, ledger string, reply *contract.CheckinReply) {
+func (q *Queue) admitStarts(w *txn, m *machine, c contract.Checkin, reply *contract.CheckinReply) {
 	pending := map[contract.AttemptRef]bool{}
 	var starts []contract.Directive
 	reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
@@ -558,7 +563,8 @@ func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, ready []
 		starts = append(starts, d)
 		return true
 	})
-	if len(starts) == 0 || m.awaitingRAM(sample) || sample.MemoryStale {
+	sample := c.Sample
+	if len(starts) == 0 || c.Ledger != "" && !c.LedgerComplete || m.awaitingRAM(sample) || sample.MemoryStale {
 		return
 	}
 	expected := map[contract.AttemptRef]map[string]uint64{}
@@ -589,7 +595,7 @@ func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, ready []
 		if !a.Executable() || !a.Live() {
 			continue
 		}
-		if a.Unsent && d.Launch.CacheOnly && d.Launch.Variant.MissingEnvironment(ready) != nil {
+		if a.Unsent && d.Launch.CacheOnly && d.Launch.Variant.MissingEnvironment(c.Ready) != nil {
 			wa := w.attempt(id)
 			wa.Released = true
 			q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "environment", Code: contract.CauseEnvironmentNotReady}, nil)
@@ -606,7 +612,7 @@ func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, ready []
 					}
 				}
 				offered := w.attempt(id)
-				offered.Unsent, offered.Ledger = false, ledger
+				offered.Unsent, offered.Ledger = false, c.Ledger
 			}
 			reply.Directives = append(reply.Directives, d)
 			continue

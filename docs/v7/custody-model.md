@@ -82,6 +82,11 @@ cleanup. The queue pins the ledger identity at the first start offer and
 rejects a replaced ledger under a known machine ID. A worker with a fresh
 machine ID has no authority over the old machine's reservations. Inventory
 can establish cleanup without reopening the result fence.
+The queue accepts exact reports while a ledger-aware worker cannot verify
+its ledger identity, and withholds starts until the worker verifies it again.
+An extension qualification uses the granted devices. Its runtime records
+custody in the attempt directory before starting the check, and a successor
+waits for exact exit before replaying or releasing the attempt.
 
 After the old ID falls silent and a peer has been offered a replacement
 for every expired hold, `myce leave` can forget the old inventory. Each
@@ -96,7 +101,9 @@ it can identify the prior charge and prove no newer offer. For
 `duplicate_reconciled`, the release bit distinguishes an outstanding
 reservation from a completed cleanup. Unsent withdrawals, verified releases,
 and accepted outcomes survive reload. Offers from before ledger identities
-can also use [verified historical release evidence](../operations.md#reconcile-a-pre-ledger-linux-grant).
+require an explicit exact report or [verified historical release evidence](../operations.md#reconcile-a-pre-ledger-linux-grant)
+once they expire or settle. Session ancestry alone cannot account for an
+omitted historical grant.
 
 Expiry leaves usage and retry accounting open while the original can
 return. Restoration continues the original attempt and its runtime clock.

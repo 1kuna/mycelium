@@ -80,6 +80,11 @@ func (c *Cache) PruneRetired(ctx context.Context) error {
 // A retired build step can outlive its worker. Read only its custody
 // record, and keep it if the runtime cannot prove the tree empty.
 func (c *Cache) buildInactive(dir string) bool {
+	inspect, _ := c.run.(interface{ Exited(contract.Custody) bool })
+	return stepExited(dir, inspect)
+}
+
+func stepExited(dir string, inspect interface{ Exited(contract.Custody) bool }) bool {
 	b, err := os.ReadFile(filepath.Join(dir, stepFile))
 	if errors.Is(err, fs.ErrNotExist) {
 		return true
@@ -88,6 +93,25 @@ func (c *Cache) buildInactive(dir string) bool {
 	if err != nil || json.Unmarshal(b, &custody) != nil || custody.Dirs.Root != dir {
 		return false
 	}
-	inspect, ok := c.run.(interface{ Exited(contract.Custody) bool })
-	return ok && inspect.Exited(custody)
+	return inspect != nil && inspect.Exited(custody)
+}
+
+// QualificationExited uses the runtime's read-only exit proof. The worker
+// keeps the check directory until the supervised tree can no longer use it.
+func QualificationExited(root string, run interface{ Exited(contract.Custody) bool }) bool {
+	return stepExited(root, run)
+}
+
+// FinishRecoveredQualification forgets the receipt only after exact exit.
+// That lets directory cleanup resume across another restart.
+func FinishRecoveredQualification(root string, run contract.Runner) error {
+	c := Cache{run: run}
+	if !c.buildInactive(root) {
+		return errors.New("qualification tree may still be running")
+	}
+	err := os.Remove(filepath.Join(root, stepFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
 }

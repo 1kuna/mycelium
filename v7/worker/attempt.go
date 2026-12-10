@@ -43,6 +43,7 @@ type attempt struct {
 	pubDone chan struct{}
 	spool   *spool
 	envKeys []string // holds acquired by this worker process
+	replay  bool     // a pre-start record recovered from another worker
 
 	// Guarded by worker.mu.
 	rec           record
@@ -115,7 +116,7 @@ func (a *attempt) live() bool {
 // anything else so a crash at any later point leaves something to clean.
 func (w *worker) startLocked(l contract.Launch) {
 	rec := record{Ref: l.Ref, Session: w.session, Launch: l, Granted: w.clock.Now(),
-		PrivateData: l.WorkerData == contract.WorkerDataEphemeral}
+		PrivateData: l.WorkerData == contract.WorkerDataEphemeral, JournalsQualification: true}
 	name, ok := attemptName(l.Ref)
 	if ok {
 		rec.Dirs = attemptDirs(w.cfg.Node.StateRoot, name)
@@ -146,6 +147,9 @@ func (w *worker) startLocked(l contract.Launch) {
 func (w *worker) life(a *attempt) {
 	defer w.wg.Done()
 	res := a.rec.Result
+	if a.replay && !w.prepareReplay(a) {
+		return
+	}
 	// A pre-start record can be replayed once the first full check-in
 	// reconciles it. A stale reply cancels it before this session can run.
 	if res == nil && a.proc == nil && w.awaitBound(a.ctx) && a.ctx.Err() == nil {
@@ -244,6 +248,9 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	if a.rec.PrivateData && !w.settlePrivateInstall(a) {
 		return nil
 	}
+	if res, stopped := w.interrupted(a); stopped {
+		return res
+	}
 	devices, cause := w.devicesFor(a)
 	if cause != nil {
 		return w.refuse(a, cause, nil)
@@ -304,7 +311,8 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		host := w.inventory.Fingerprint
 		w.mu.Unlock()
 		req := contract.EnvRequest{Target: l.Variant.Target, Extension: l.Extension, Check: l.Check, Devices: devices, CacheOnly: l.CacheOnly,
-			HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: attemptEnv, Isolation: l.Variant.Isolation, OOMScoreAdj: l.OOMScoreAdj}
+			HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: attemptEnv, Isolation: l.Variant.Isolation, OOMScoreAdj: l.OOMScoreAdj,
+			QualificationRoot: qualificationRoot(a.dirs)}
 		if a.rec.PrivateData && !l.RetainEnvironment {
 			req.PrivateRoot = privateEnvironmentRoot(a.dirs)
 		}

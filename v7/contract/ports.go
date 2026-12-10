@@ -423,6 +423,7 @@ type EnvRequest struct {
 	Check                   bool          // run the variant's check (qualification) after building
 	Recheck                 bool          // run the check even when a passed one is recorded (an extension check job)
 	CheckTimeout            time.Duration // bounds the check command itself; 0 = none
+	QualificationRoot       string        // attempt-owned work and custody for a supervised check
 	OOMScoreAdj             int
 	Devices                 []Device // only these cards (#2832)
 	HostFingerprint         string   // a CPU variant's check requalifies when it changes
