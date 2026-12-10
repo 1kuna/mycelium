@@ -29,25 +29,25 @@ func enqueueSubmissionDeliveries(tx *store.Tx, job *store.Job) error {
 		name := strings.TrimPrefix(id, prefix)
 		event := contract.SubmissionWebhook{
 			ID: "job-submission/" + job.ID + "/" + name, Event: contract.EventSubmitted,
-			JobID: job.ID, Key: job.Spec.SubmissionKey, Project: project, Class: job.Spec.Class,
+			JobID: job.ID, Project: project, Class: job.Spec.Class,
 			SubmittedAt: job.Queued.UTC(),
 		}
 		return tx.Put(store.SubmissionDeliveries, event.ID, contract.SubmissionDelivery{Payload: event, ReceiverName: name})
 	})
 }
 
-func (q *Queue) SubmissionHeads(_ context.Context) (heads []contract.SubmissionDelivery, oldest *contract.SubmissionDelivery, err error) {
+func (q *Queue) SubmissionHeads(_ context.Context, now time.Time) (heads []contract.SubmissionDelivery, oldest *contract.SubmissionDelivery, nextRetry time.Time, err error) {
 	err = q.db.Read(func(tx *store.Tx) error {
-		heads, oldest, err = tx.SubmissionHeads()
+		heads, oldest, nextRetry, err = tx.SubmissionHeads(now)
 		return err
 	})
 	return
 }
 
 func (q *Queue) FailedSubmissions(_ context.Context) (n int, err error) {
-	cutoff := q.clock.Now().Add(-contract.WebhookRetention).UTC().Format(time.RFC3339Nano)
+	cutoff := q.clock.Now().Add(-contract.WebhookRetention)
 	err = q.db.Read(func(tx *store.Tx) error {
-		n, err = tx.FailedSubmissions(strings.TrimSuffix(cutoff, "Z"))
+		n, err = tx.FailedSubmissions(cutoff)
 		return err
 	})
 	return

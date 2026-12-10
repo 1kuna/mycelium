@@ -437,6 +437,16 @@ func (q *Queue) tier(s contract.Spec) *contract.PriorityPolicyRef {
 // View is a consistent read of current facts and the latest plan, plus
 // jobs that finished within retention.
 func (q *Queue) View(ctx context.Context) (contract.View, error) {
+	return q.view(0)
+}
+
+// WebhookView includes finished jobs for the full webhook window so a receipt
+// can survive a temporary reduction in result retention.
+func (q *Queue) WebhookView(ctx context.Context) (contract.View, error) {
+	return q.view(contract.WebhookRetention)
+}
+
+func (q *Queue) view(minimumRetention time.Duration) (contract.View, error) {
 	q.mu.Lock()
 	now := q.clock.Now()
 	v := contract.View{At: now, Plan: q.plan, Policy: q.policy}
@@ -468,7 +478,7 @@ func (q *Queue) View(ctx context.Context) (contract.View, error) {
 		v.ResultRetention = DefaultFileRetention
 	}
 	err := q.db.Read(func(tx *store.Tx) error {
-		return tx.Jobs("live=0 AND finished >= ?", []any{now.Add(-v.ResultRetention).UnixNano()}, func(j *store.Job) error {
+		return tx.Jobs("live=0 AND finished >= ?", []any{now.Add(-max(v.ResultRetention, minimumRetention)).UnixNano()}, func(j *store.Job) error {
 			if !live[j.ID] {
 				v.Jobs = append(v.Jobs, q.record(j))
 				v.Retained++

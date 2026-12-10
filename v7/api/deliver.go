@@ -3,8 +3,6 @@ package api
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -236,7 +234,7 @@ func saveSetting(ctx context.Context, q contract.Queue, key string, value any) e
 }
 
 func (d *deliverer) loadJobs(ctx context.Context) error {
-	view, err := d.q.View(ctx)
+	view, err := d.q.WebhookView(ctx)
 	if err != nil {
 		return err
 	}
@@ -295,8 +293,10 @@ func completionExpiry(j contract.Job, retention time.Duration) time.Time {
 	return j.FinishedAt.Add(retention)
 }
 
-func (d *deliverer) completionHeads(now time.Time) map[receiverKey]contract.Job {
+func (d *deliverer) completionHeads(ctx context.Context, now time.Time) (map[receiverKey]contract.Job, time.Time, error) {
 	heads := map[receiverKey]contract.Job{}
+	digests := map[receiverKey]string{}
+	var next time.Time
 	for _, j := range d.jobs {
 		expires := completionExpiry(j, d.retention)
 		if j.CompletionTarget == "" || !j.State.Terminal() || j.Batch != nil || d.superseded[j.ID] ||
@@ -304,6 +304,27 @@ func (d *deliverer) completionHeads(now time.Time) map[receiverKey]contract.Job 
 			continue
 		}
 		key := receiverKey{j.Spec.Project, j.CompletionTarget}
+		if _, busy := d.active[key]; busy {
+			continue
+		}
+		outcome := d.notify[j.ID]
+		if outcome.RetryAt != nil && now.Before(*outcome.RetryAt) {
+			digest, ok := digests[key]
+			if !ok {
+				recv, err := d.receiver(ctx, key.project, key.name)
+				if err != nil {
+					return nil, next, err
+				}
+				if recv.Event != contract.EventSubmitted {
+					digest = recv.Digest()
+				}
+				digests[key] = digest
+			}
+			if outcome.Receiver == digest {
+				next = earliest(next, earliest(*outcome.RetryAt, expires))
+				continue
+			}
+		}
 		old, exists := heads[key]
 		// Earliest completion first. ID breaks ties when several jobs
 		// finished in one transaction.
@@ -311,7 +332,7 @@ func (d *deliverer) completionHeads(now time.Time) map[receiverKey]contract.Job 
 			heads[key] = j
 		}
 	}
-	return heads
+	return heads, next, nil
 }
 
 func (d *deliverer) pass(ctx context.Context) (time.Time, error) {
@@ -330,7 +351,8 @@ func (d *deliverer) pass(ctx context.Context) (time.Time, error) {
 		if _, busy := d.active[receiverKey{j.Spec.Project, j.CompletionTarget}]; busy {
 			continue
 		}
-		expires := completionExpiry(j, d.retention)
+		// Result retention can grow again before the webhook window ends.
+		expires := completionExpiry(j, contract.WebhookRetention)
 		if !ok || !expires.IsZero() && !now.Before(expires) {
 			delete(d.notify, id)
 			d.notifyDirty = true
@@ -344,10 +366,11 @@ func (d *deliverer) pass(ctx context.Context) (time.Time, error) {
 		}
 		d.notifyDirty = false
 	}
-	submissions, oldest, err := d.q.SubmissionHeads(ctx)
+	submissions, oldest, retry, err := d.q.SubmissionHeads(ctx, now)
 	if err != nil {
 		return next, err
 	}
+	next = earliest(next, retry)
 	if oldest != nil {
 		p := oldest.Payload
 		expires := p.SubmittedAt.Add(contract.WebhookRetention)
@@ -361,10 +384,15 @@ func (d *deliverer) pass(ctx context.Context) (time.Time, error) {
 		}
 	}
 
+	completions, retry, err := d.completionHeads(ctx, now)
+	if err != nil {
+		return next, err
+	}
+	next = earliest(next, retry)
 	hooks := map[receiverKey]webhook{}
-	for key, job := range d.completionHeads(now) {
+	for key, job := range completions {
 		event := webhookEvent{ID: "job-completion/" + job.ID, Event: contract.EventCompleted, JobID: job.ID,
-			Key: job.Spec.SubmissionKey, State: string(job.State), FinishedAt: job.FinishedAt, ResultReference: job.OutputRefs}
+			State: string(job.State), FinishedAt: job.FinishedAt, ResultReference: job.OutputRefs}
 		if job.State == contract.StateFailed {
 			event.DiagnosticCode, event.Reason, event.Next = job.DiagnosticCode, job.Reason, failureAction(job)
 		}
@@ -394,7 +422,7 @@ func (d *deliverer) pass(ctx context.Context) (time.Time, error) {
 		} else if recv.Event == contract.EventSubmitted {
 			recv = contract.Receiver{} // this name has no completion receiver
 		}
-		digest := receiverDigest(recv)
+		digest := recv.Digest()
 		if hook.outcome.Receiver == digest && hook.outcome.RetryAt != nil && now.Before(*hook.outcome.RetryAt) {
 			next = earliest(next, earliest(*hook.outcome.RetryAt, hook.expires))
 			continue
@@ -413,14 +441,6 @@ func (d *deliverer) receiver(ctx context.Context, project, name string) (contrac
 		return contract.Receiver{}, nil
 	}
 	return recv, err
-}
-
-func receiverDigest(recv contract.Receiver) string {
-	if recv.URL == "" {
-		return ""
-	}
-	sum := sha256.Sum256([]byte(recv.URL + "\x00" + recv.Registration))
-	return hex.EncodeToString(sum[:8])
 }
 
 func (d *deliverer) start(ctx context.Context, hook webhook, url, digest string) bool {

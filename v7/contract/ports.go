@@ -2,6 +2,8 @@ package contract
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"net/http"
 	"os"
@@ -39,7 +41,8 @@ type Queue interface {
 	Extensions(ctx context.Context) ([]Extension, error)
 	SetReceiver(ctx context.Context, project, name string, r Receiver) error
 	Receiver(ctx context.Context, project, name string) (Receiver, error)
-	SubmissionHeads(ctx context.Context) (heads []SubmissionDelivery, oldest *SubmissionDelivery, err error)
+	WebhookView(ctx context.Context) (View, error)
+	SubmissionHeads(ctx context.Context, now time.Time) (heads []SubmissionDelivery, oldest *SubmissionDelivery, nextRetry time.Time, err error)
 	FailedSubmissions(ctx context.Context) (int, error)
 	RecordSubmissionDelivery(ctx context.Context, id string, result WebhookOutcome) error
 
@@ -124,6 +127,15 @@ const (
 	WebhookRetention = 72 * time.Hour
 )
 
+// Digest identifies this registration without storing its URL in outcomes.
+func (r Receiver) Digest() string {
+	if r.URL == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(r.URL + "\x00" + r.Registration))
+	return hex.EncodeToString(sum[:8])
+}
+
 func (r Receiver) ValidSubscription() bool {
 	switch r.Event {
 	case "", EventCompleted:
@@ -149,7 +161,6 @@ type SubmissionWebhook struct {
 	ID          string    `json:"delivery_id"`
 	Event       string    `json:"event"`
 	JobID       string    `json:"job_id"`
-	Key         string    `json:"key"`
 	Project     string    `json:"project"`
 	Class       string    `json:"class"`
 	SubmittedAt time.Time `json:"submitted_at"`

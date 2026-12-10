@@ -33,13 +33,14 @@ A name that isn't registered for the project is refused at submission.
 ## On a wake
 
 T3 wakes the bound thread on the parent job's final status after all pieces
-settle. The event carries `delivery_id`, `job_id`, `key`, `status` and
+settle. The event carries `delivery_id`, `job_id`, `status` and
 `result_reference`; a failed job adds `diagnostic_code`, `reason` and `next`.
-Deduplicate on `delivery_id`. On success, fetch verified output with
-`myce result JOB_ID --out DIR`; on failure, fix everything `reason` lists and
-resubmit with a new key and `--supersedes JOB_ID`. Replay with the same target and key.
+On success, fetch verified output with `myce result JOB_ID --out DIR`.
+On failure, fix everything `reason` lists and resubmit with a new key and
+`--supersedes JOB_ID`. Replay with the same target and key.
 
 ## When delivery fails
 
-Retries reuse `delivery_id`. After five failed attempts, delivery waits for
-the receiver: fix it and register it again under the same name to redeliver.
+The queue retries until a 2xx response or for up to 72 hours. Duplicates and
+out-of-order delivery are possible, so deduplicate by `delivery_id` and
+correlate by `job_id`.

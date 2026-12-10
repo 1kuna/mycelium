@@ -25,10 +25,10 @@ type submissionSnapshot struct {
 	once sync.Once
 }
 
-func (q *submissionSnapshot) SubmissionHeads(ctx context.Context) ([]contract.SubmissionDelivery, *contract.SubmissionDelivery, error) {
-	heads, oldest, err := q.Queue.SubmissionHeads(ctx)
+func (q *submissionSnapshot) SubmissionHeads(ctx context.Context, now time.Time) ([]contract.SubmissionDelivery, *contract.SubmissionDelivery, time.Time, error) {
+	heads, oldest, retry, err := q.Queue.SubmissionHeads(ctx, now)
 	q.once.Do(func() { close(q.read) })
-	return heads, oldest, err
+	return heads, oldest, retry, err
 }
 
 func TestSubmissionWebhookSurvivesQueueRestart(t *testing.T) {
@@ -124,13 +124,13 @@ func TestSubmissionWebhookSurvivesQueueRestart(t *testing.T) {
 		}
 		return stop
 	}
-	expect := func(job contract.Job, key string) {
+	expect := func(job contract.Job) {
 		t.Helper()
 		select {
 		case got := <-received:
 			want := map[string]string{
 				"delivery_id": "job-submission/" + job.ID + "/watch",
-				"event":       "submitted", "job_id": job.ID, "key": key,
+				"event":       "submitted", "job_id": job.ID,
 				"project": "test-project", "class": "experiment",
 				"submitted_at": clock.Now().Format(time.RFC3339Nano),
 			}
@@ -161,17 +161,17 @@ func TestSubmissionWebhookSurvivesQueueRestart(t *testing.T) {
 	closeQueue()
 	first, _, closeQueue := open()
 	stop := start(first)
-	expect(job, "tiny-first")
+	expect(job)
 	stop() // an in-flight POST must finish and have its outcome recorded
 	closeQueue()
 
 	reopened, srv, _ := open()
-	if pending, oldest, err := reopened.Queue.SubmissionHeads(ctx); err != nil || len(pending) != 0 || oldest != nil {
+	if pending, oldest, _, err := reopened.Queue.SubmissionHeads(ctx, clock.Now()); err != nil || len(pending) != 0 || oldest != nil {
 		t.Fatalf("recorded delivery is still pending after restart: %+v (%v)", pending, err)
 	}
 	stop = start(reopened)
 	job = submit(srv, "test-project", "tiny-after-restart")
-	expect(job, "tiny-after-restart")
+	expect(job)
 	stop()
 	select {
 	case extra := <-received:
@@ -268,7 +268,7 @@ func TestWebhookFailuresAreVisibleAndExpireAcrossRestart(t *testing.T) {
 		}
 	}
 	stop()
-	if heads, oldest, err := reopened.Queue.SubmissionHeads(ctx); err != nil || len(heads) != 0 || oldest != nil {
+	if heads, oldest, _, err := reopened.Queue.SubmissionHeads(ctx, clock.Now()); err != nil || len(heads) != 0 || oldest != nil {
 		t.Fatalf("expired submission debt remained after restart: heads=%d oldest=%v err=%v", len(heads), oldest, err)
 	}
 	if body := status(reopened, "/api/health"); bytes.Contains(body, []byte("retrying")) {

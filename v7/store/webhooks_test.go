@@ -38,14 +38,14 @@ func TestSubmissionHeadsUseReceiverClassAndExactUTCExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := db.Read(func(tx *Tx) error {
-		heads, oldest, err := tx.SubmissionHeads()
+		heads, oldest, _, err := tx.SubmissionHeads(cutoff.Add(contract.WebhookRetention))
 		if err != nil {
 			return err
 		}
 		if len(heads) != 1 || heads[0].Payload.ID != "newer" || oldest == nil || oldest.Payload.ID != "legacy" {
 			t.Fatalf("heads=%+v oldest=%+v", heads, oldest)
 		}
-		n, err := tx.FailedSubmissions(cutoff.Format("2006-01-02T15:04:05"))
+		n, err := tx.FailedSubmissions(cutoff)
 		if err == nil && n != 1 {
 			t.Fatalf("counted %d retrying submissions after cutoff, want 1", n)
 		}

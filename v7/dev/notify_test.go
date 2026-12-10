@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -102,4 +103,72 @@ func TestWebhooksRecoverAfterFiveFailures(t *testing.T) {
 	up = true
 	mu.Unlock()
 	wait("delivery after recovery", func() bool { return count(completion) > completed && count(submission) > submitted })
+}
+
+func TestRegisteringSameURLBypassesWebhookBackoff(t *testing.T) {
+	ctx := context.Background()
+	clock := contract.NewFakeClock(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	n, err := NewQueue(QueueConfig{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: clock,
+		NotifyAllow: []string{"127.0.0.0/8"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+
+	var up atomic.Bool
+	got := make(chan receivedWebhook, 4)
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var e receivedWebhook
+		_ = json.NewDecoder(r.Body).Decode(&e)
+		if strings.HasPrefix(e.ID, "receiver-canary/") {
+			return
+		}
+		if !up.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		got <- e
+	}))
+	defer hook.Close()
+	handler := n.HandlerWith(api.Options{Token: "t"})
+	register := func(name, event string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPut, "/api/notify/receivers/p/"+name,
+			strings.NewReader(`{"url":"`+hook.URL+`","event":"`+event+`"}`))
+		req.Header.Set("Authorization", "Bearer t")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("register %s: HTTP %d %s", name, w.Code, w.Body.String())
+		}
+	}
+	register("completion", contract.EventCompleted)
+	register("submission", contract.EventSubmitted)
+	job := newWebhookJob(t, n.Queue, "completion")
+	if _, err := n.Queue.Cancel(ctx, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	stop := runWebhooks(t, n.Queue, clock, hook)
+	defer stop()
+	failed := map[string]string{}
+	for range 2 {
+		e := requireWebhook(t, got, "failed webhook")
+		failed[e.Event] = e.ID
+	}
+	stop()
+
+	q := &submissionSnapshot{Queue: n.Queue, read: make(chan struct{})}
+	stop = runWebhooks(t, q, clock, hook)
+	defer stop()
+	requireWebhook(t, q.read, "startup delivery pass during backoff")
+	up.Store(true)
+	for _, target := range []struct{ name, event string }{
+		{"completion", contract.EventCompleted},
+		{"submission", contract.EventSubmitted},
+	} {
+		register(target.name, target.event)
+		e := requireWebhook(t, got, "retry after same-URL re-registration")
+		if e.Event != target.event || e.ID != failed[e.Event] {
+			t.Fatalf("re-registration of %s produced %+v, previous deliveries %v", target.name, e, failed)
+		}
+	}
 }

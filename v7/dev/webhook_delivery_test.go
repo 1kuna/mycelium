@@ -20,6 +20,7 @@ import (
 type receivedWebhook struct {
 	ID          string    `json:"delivery_id"`
 	Event       string    `json:"event"`
+	JobID       string    `json:"job_id"`
 	SubmittedAt time.Time `json:"submitted_at"`
 	FinishedAt  time.Time `json:"finished_at"`
 }
@@ -225,5 +226,182 @@ func TestCompletionWriteBlocksSubmissionUntilDurable(t *testing.T) {
 	case extra := <-got:
 		t.Fatalf("restart repeated an acknowledged webhook: %+v", extra)
 	default:
+	}
+}
+
+func TestWebhookBackoffDoesNotBlockNextJob(t *testing.T) {
+	for _, event := range []string{contract.EventSubmitted, contract.EventCompleted} {
+		t.Run(event, func(t *testing.T) {
+			ctx := context.Background()
+			clock := contract.NewFakeClock(time.Date(2026, 12, 8, 12, 0, 0, 123, time.UTC))
+			n, err := NewQueue(QueueConfig{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: clock})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer n.Close()
+
+			first := ""
+			got := make(chan receivedWebhook, 4)
+			var recovered atomic.Bool
+			hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var e receivedWebhook
+				_ = json.NewDecoder(r.Body).Decode(&e)
+				if e.JobID == first && !recovered.Load() {
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}
+				got <- e
+			}))
+			defer hook.Close()
+			if err := n.Queue.SetReceiver(ctx, "p", "watch", contract.Receiver{URL: hook.URL, Event: event}); err != nil {
+				t.Fatal(err)
+			}
+			submit := func() contract.Job {
+				t.Helper()
+				if event == contract.EventSubmitted {
+					return newWebhookJob(t, n.Queue, "")
+				}
+				job := newWebhookJob(t, n.Queue, "watch")
+				if _, err := n.Queue.Cancel(ctx, job.ID); err != nil {
+					t.Fatal(err)
+				}
+				return job
+			}
+			first = submit().ID
+			stop := runWebhooks(t, n.Queue, clock, hook)
+			defer stop()
+			failed := requireWebhook(t, got, "the first job's failed delivery")
+			stop() // persist the failure before introducing the next job
+
+			clock.Advance(time.Second)
+			second := submit()
+			stop = runWebhooks(t, n.Queue, clock, hook)
+			defer stop()
+			if e := requireWebhook(t, got, "the second job during the first job's backoff"); e.JobID != second.ID {
+				t.Fatalf("expected delivery for %s, got %+v", second.ID, e)
+			}
+			recovered.Store(true)
+			clock.Advance(4 * time.Second)
+			if e := requireWebhook(t, got, "the first job at its retry deadline"); e.ID != failed.ID {
+				t.Fatalf("expected retry of %s, got %+v", failed.ID, e)
+			}
+		})
+	}
+}
+
+func TestCompletionReceiptSurvivesRetentionIncrease(t *testing.T) {
+	ctx := context.Background()
+	clock := contract.NewFakeClock(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	db := filepath.Join(t.TempDir(), "queue.db")
+	open := func(retention time.Duration) (*QueueNode, func()) {
+		t.Helper()
+		n, err := NewQueue(QueueConfig{DB: db, Clock: clock, Retention: retention})
+		if err != nil {
+			t.Fatal(err)
+		}
+		closeQueue := sync.OnceFunc(func() {
+			if err := n.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		t.Cleanup(closeQueue)
+		return n, closeQueue
+	}
+	got := make(chan receivedWebhook, 4)
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var e receivedWebhook
+		_ = json.NewDecoder(r.Body).Decode(&e)
+		got <- e
+	}))
+	defer hook.Close()
+
+	n, closeQueue := open(time.Hour)
+	if err := n.Queue.SetReceiver(ctx, "p", "watch", contract.Receiver{URL: hook.URL}); err != nil {
+		t.Fatal(err)
+	}
+	submit := func(n *QueueNode) contract.Job {
+		t.Helper()
+		job := newWebhookJob(t, n.Queue, "watch")
+		if _, err := n.Queue.Cancel(ctx, job.ID); err != nil {
+			t.Fatal(err)
+		}
+		return job
+	}
+	expect := func(job contract.Job) {
+		t.Helper()
+		if e := requireWebhook(t, got, "completion for "+job.ID); e.JobID != job.ID {
+			t.Fatalf("expected completion for %s, got %+v", job.ID, e)
+		}
+	}
+	first := submit(n)
+	stop := runWebhooks(t, n.Queue, clock, hook)
+	defer stop()
+	expect(first)
+	stop()
+	closeQueue()
+
+	clock.Advance(2 * time.Hour)
+	n, closeQueue = open(time.Hour)
+	view, err := n.Queue.View(ctx)
+	if err != nil || len(view.Jobs) != 0 {
+		t.Fatalf("short retention did not hide the acknowledged job: %d visible jobs, %v", len(view.Jobs), err)
+	}
+	second := submit(n)
+	stop = runWebhooks(t, n.Queue, clock, hook)
+	defer stop()
+	expect(second) // a pass under the short retention has finished pruning
+	stop()
+	closeQueue()
+
+	n, _ = open(contract.WebhookRetention)
+	third := submit(n)
+	stop = runWebhooks(t, n.Queue, clock, hook)
+	defer stop()
+	expect(third)
+	stop()
+	select {
+	case e := <-got:
+		t.Fatalf("retention increase replayed an acknowledged completion: %+v", e)
+	default:
+	}
+}
+
+func TestCompletionWebhookOmitsSubmissionKey(t *testing.T) {
+	ctx := context.Background()
+	clock := contract.NewFakeClock(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	n, err := NewQueue(QueueConfig{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	got := make(chan map[string]json.RawMessage, 1)
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var fields map[string]json.RawMessage
+		_ = json.NewDecoder(r.Body).Decode(&fields)
+		got <- fields
+	}))
+	defer hook.Close()
+	if err := n.Queue.SetReceiver(ctx, "p", "watch", contract.Receiver{URL: hook.URL}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := n.Queue.Submit(ctx, contract.SubmitRequest{
+		Spec: contract.Spec{Name: "webhook-test", Project: "p", SubmissionKey: "opaque-caller-key",
+			Run: contract.RunSpec{Command: []string{"true"}}},
+		NotifyTarget: "watch",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.Queue.Cancel(ctx, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	stop := runWebhooks(t, n.Queue, clock, hook)
+	defer stop()
+	fields := requireWebhook(t, got, "completion payload")
+	if fields["key"] != nil || fields["submission_key"] != nil {
+		t.Fatal("completion payload exposed the submission key")
+	}
+	var id string
+	if err := json.Unmarshal(fields["job_id"], &id); err != nil || id != job.ID {
+		t.Fatalf("completion payload did not identify job %s: %q (%v)", job.ID, id, err)
 	}
 }

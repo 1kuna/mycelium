@@ -120,12 +120,11 @@ func (d destinations) client(u *url.URL) *http.Client {
 // webhookTimeout bounds how long a receiver can hold its delivery lane.
 const webhookTimeout = 10 * time.Second
 
-// webhookEvent is the completion payload (r6.77's field names).
+// webhookEvent is the completion payload.
 type webhookEvent struct {
 	ID              string     `json:"delivery_id"`
 	Event           string     `json:"event"`
 	JobID           string     `json:"job_id"`
-	Key             string     `json:"key"`
 	State           string     `json:"status"`
 	FinishedAt      *time.Time `json:"finished_at,omitempty"`
 	ResultReference any        `json:"result_reference"`
