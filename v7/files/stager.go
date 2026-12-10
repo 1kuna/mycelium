@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"path"
@@ -16,6 +17,7 @@ import (
 
 	"mycelium/v7/confine"
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 // Stager copies an attempt's inputs to this machine's disk first (MY-36),
@@ -156,12 +158,9 @@ func (s *Stager) stageSource(ctx context.Context, ref contract.FileRef, dir stri
 	if err != nil {
 		return n, err
 	}
-	if err := s.need(ctx, dir, uint64(ref.SizeBytes)); err != nil {
-		return n, err
-	}
-	if err := untarFile(path, dir, false, ref.SizeBytes); err != nil {
+	if err := s.untarFile(ctx, path, dir, false, ref.SizeBytes); err != nil {
 		var disk *os.PathError
-		if errors.As(err, &disk) {
+		if _, typed := CauseOf(err); typed || errors.As(err, &disk) {
 			return n, err
 		}
 		return n, fail("input_staging", "invalid", "", err)
@@ -177,9 +176,11 @@ func (s *Stager) stageFile(ctx context.Context, ref contract.FileRef, dir, dest 
 	if err != nil {
 		return n, err
 	}
-	if err := s.need(ctx, dir, uint64(ref.SizeBytes)); err != nil {
+	release, err := s.reserveFile(ctx, dir, dest, uint64(ref.SizeBytes))
+	if err != nil {
 		return n, err
 	}
+	defer release()
 	return n, placeCopy(path, filepath.Join(dir, filepath.FromSlash(dest)))
 }
 
@@ -228,45 +229,67 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 		return "", 0, fail("input_staging", "storage_unavailable", "", errors.New("this machine has no NAS root"))
 	}
 	key := contract.SharedInputKey(in)
-	var build func(string) (uint64, error)
-	var bytes uint64
 	switch {
-	case len(in.Manifest) > 0:
-		bytes = manifestBytes(in.Manifest)
-		build = func(tmp string) (uint64, error) { return s.copyTree(in.NAS, in.Manifest, tmp) }
-	case in.ManifestFile != "":
-		bytes = uint64(in.UnpackedBytes)
-		build = func(tmp string) (uint64, error) {
-			m, err := s.readManifest(in.ManifestFile, ref, in.UnpackedBytes)
+	case len(in.Manifest) > 0 || in.ManifestFile != "":
+		return s.tree(ctx, key, dir, func(tmp string, reserve func(uint64) error) (uint64, error) {
+			m := in.Manifest
+			manifestBytes := uint64(0)
+			if in.ManifestFile != "" && len(m) == 0 {
+				var err error
+				m, err = s.readManifest(ctx, in.ManifestFile, ref, in.UnpackedBytes)
+				if err != nil {
+					return 0, err
+				}
+				manifestBytes = uint64(ref.SizeBytes)
+			}
+			block, err := localfs.AllocationUnit(tmp)
 			if err != nil {
 				return 0, err
 			}
-			n, err := s.copyTree(in.NAS, m, tmp)
-			return n + uint64(ref.SizeBytes), err
-		}
-	case in.Archive != "":
-		if in.Archive != "tar" && in.Archive != "tar.gz" || in.UnpackedBytes <= 0 {
-			return "", 0, fail("input_staging", "invalid", "", errors.New("a shared archive is tar or tar.gz with unpacked_bytes"))
-		}
-		bytes = uint64(in.UnpackedBytes + in.SizeBytes)
-		build = func(tmp string) (uint64, error) {
-			archive := tmp + ".archive"
-			defer os.Remove(archive)
-			if err := s.fetchInput(ctx, in.NAS, ref)(archive); err != nil {
+			var bytes uint64
+			for name, ref := range m {
+				bytes += min(fileBudget(name, uint64(max(ref.SizeBytes, 0)), block), math.MaxUint64-bytes)
+			}
+			if err := reserve(bytes); err != nil {
 				return 0, err
 			}
-			if err := untarFile(archive, tmp, in.Archive == "tar.gz", in.UnpackedBytes); err != nil {
+			n, err := s.copyTree(in.NAS, m, tmp)
+			return n + min(manifestBytes, math.MaxUint64-n), err
+		})
+	case in.Archive != "":
+		if in.Archive != "tar" && in.Archive != "tar.gz" || in.UnpackedBytes <= 0 || !validRef(ref) {
+			return "", 0, fail("input_staging", "invalid", "", errors.New("a shared archive is tar or tar.gz with a verified file and unpacked_bytes"))
+		}
+		return s.tree(ctx, key, dir, func(tmp string, _ func(uint64) error) (uint64, error) {
+			archive := tmp + ".archive"
+			defer os.Remove(archive)
+			release, err := s.reserveFile(ctx, tmp, "", uint64(ref.SizeBytes))
+			if err != nil {
+				return 0, err
+			}
+			err = s.fetchInput(ctx, in.NAS, ref)(archive)
+			if err != nil {
+				// The transfer can also leave a partial beside the archive.
+				_ = os.Remove(archive + ".myce-part")
+			}
+			release()
+			if err != nil {
+				return 0, err
+			}
+			if err := s.untarFile(ctx, archive, tmp, in.Archive == "tar.gz", in.UnpackedBytes); err != nil {
+				if _, typed := CauseOf(err); typed {
+					return 0, err
+				}
 				return 0, fail("input_staging", "invalid", "", err)
 			}
 			return uint64(ref.SizeBytes), nil
-		}
+		})
 	default:
 		if !validRef(ref) {
 			return "", 0, fail("input_staging", "invalid", "", ErrIntegrity)
 		}
 		return s.file(ctx, ref, dir, s.fetchInput(ctx, in.NAS, ref))
 	}
-	return s.tree(ctx, key, dir, bytes, build)
 }
 
 // fetchInput writes one verified file from the NAS, or from the queue
@@ -331,7 +354,15 @@ func (s *Stager) fromQueue(ctx context.Context, ref contract.FileRef) func(strin
 
 // readManifest reads a tree's manifest file from the NAS, verified by its
 // identity and bounded by the declared unpacked size.
-func (s *Stager) readManifest(rel string, ref contract.FileRef, unpacked int64) (contract.FileManifest, error) {
+func (s *Stager) readManifest(ctx context.Context, rel string, ref contract.FileRef, unpacked int64) (contract.FileManifest, error) {
+	if !validRef(ref) {
+		return nil, fail("input_staging", "invalid", "", ErrIntegrity)
+	}
+	release, err := s.reserveFile(ctx, s.root, "", uint64(ref.SizeBytes))
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	tmp := filepath.Join(s.root, "tmp", randomName())
 	defer os.Remove(tmp)
 	if err := s.fromNAS(rel, ref, tmp); err != nil {
@@ -342,7 +373,7 @@ func (s *Stager) readManifest(rel string, ref contract.FileRef, unpacked int64) 
 		return nil, err
 	}
 	var m contract.FileManifest
-	if err := json.Unmarshal(data, &m); err != nil || len(m) == 0 || int64(manifestBytes(m)) > unpacked {
+	if err := json.Unmarshal(data, &m); err != nil || len(m) == 0 || unpacked < 0 || manifestBytes(m) > uint64(unpacked) {
 		return nil, fail("input_staging", "invalid", "", errors.New("a manifest file lists files within unpacked_bytes"))
 	}
 	return m, nil
@@ -371,7 +402,7 @@ func (s *Stager) copyTree(rel string, m contract.FileManifest, dest string) (uin
 func manifestBytes(m contract.FileManifest) uint64 {
 	var n uint64
 	for _, ref := range m {
-		n += uint64(max(ref.SizeBytes, 0))
+		n += min(uint64(max(ref.SizeBytes, 0)), math.MaxUint64-n)
 	}
 	return n
 }
@@ -389,15 +420,28 @@ func (s *Stager) keyLock(key string) *sync.Mutex {
 	return l
 }
 
-// need asks the sweep for room on path's volume.
-func (s *Stager) need(ctx context.Context, path string, bytes uint64) error {
+func fileBudget(name string, bytes, block uint64) uint64 {
+	budget := localfs.WriteBudget(bytes, block)
+	return budget + min(block*uint64(strings.Count(name, "/")), math.MaxUint64-budget)
+}
+
+func (s *Stager) reserveFile(ctx context.Context, dir, name string, bytes uint64) (func(), error) {
+	block, err := localfs.AllocationUnit(existing(dir))
+	if err != nil {
+		return nil, err
+	}
+	return s.reserve(ctx, dir, fileBudget(name, bytes, block))
+}
+
+func (s *Stager) reserve(ctx context.Context, path string, bytes uint64) (func(), error) {
 	if s.sweep == nil {
-		return nil
+		return func() {}, nil
 	}
-	if err := s.sweep.Need(ctx, path, bytes); err != nil {
-		return fail("input_staging", "storage_full", "", err)
+	reservation, err := s.sweep.Reserve(ctx, path, bytes)
+	if err != nil {
+		return nil, fail("input_staging", "storage_full", "", err)
 	}
-	return nil
+	return reservation.Release, nil
 }
 
 // file returns the cached file for ref, fetching it on a miss.
@@ -414,9 +458,11 @@ func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fet
 		touch(path)
 		return path, 0, nil
 	}
-	if err := s.need(ctx, s.root, uint64(ref.SizeBytes)); err != nil {
+	release, err := s.reserveFile(ctx, s.root, "", uint64(ref.SizeBytes))
+	if err != nil {
 		return "", 0, err
 	}
+	defer release()
 	work, err := os.MkdirTemp(filepath.Join(s.root, "tmp"), "file-")
 	if err != nil {
 		return "", 0, err
@@ -435,10 +481,8 @@ func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fet
 	return path, uint64(ref.SizeBytes), nil
 }
 
-// tree returns the cached tree for key, building it on a miss. bytes is
-// the room asked of the sweep first; a build that learns its size later asks
-// itself.
-func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build func(string) (uint64, error)) (string, uint64, error) {
+// tree retains the builder's reservation through publication or cleanup.
+func (s *Stager) tree(ctx context.Context, key, dir string, build func(string, func(uint64) error) (uint64, error)) (string, uint64, error) {
 	lock := s.keyLock(key)
 	lock.Lock()
 	defer lock.Unlock()
@@ -450,9 +494,12 @@ func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build 
 		touch(path)
 		return path, 0, nil
 	}
-	if err := s.need(ctx, s.root, bytes); err != nil {
-		return "", 0, err
-	}
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	work, err := os.MkdirTemp(filepath.Join(s.root, "tmp"), "tree-")
 	if err != nil {
 		return "", 0, err
@@ -462,7 +509,11 @@ func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build 
 	if err := os.MkdirAll(tmp, 0o755); err != nil {
 		return "", 0, err
 	}
-	n, err := build(tmp)
+	n, err := build(tmp, func(bytes uint64) error {
+		var err error
+		release, err = s.reserve(ctx, s.root, bytes)
+		return err
+	})
 	if err != nil {
 		return "", 0, err
 	}

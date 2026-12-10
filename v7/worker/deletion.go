@@ -8,9 +8,11 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 )
 
 func (w *worker) preserveAttempt(root, reason string) error {
@@ -41,14 +43,22 @@ func (w *worker) preserveAttempt(root, reason string) error {
 func (w *worker) finishDeletion(a *attempt) {
 	w.mu.Lock()
 	rec := a.rec
+	mainStarted := a.mainStarted() != nil || rec.Result != nil && rec.Result.StartedAt != nil
 	w.mu.Unlock()
 	if rec.Deletion == nil {
-		receipt := &contract.DeletionReceipt{}
-		if rec.Launch.RetainEnvironment {
-			receipt.Retained = []string{"public_package_environment", "public_package_downloads"}
+		view := rec.EnvironmentView
+		if view != nil && mainStarted {
+			recordedView := *view
+			view = &recordedView
+			view.Statement = "job ran against a private view"
+		}
+		receipt := &contract.DeletionReceipt{EnvironmentView: view}
+		if recipe := rec.Launch.Variant.Environment; rec.Launch.RetainEnvironment && recipe != nil && recipe.PublicPackages && !recipe.PublicWheelViews {
+			// Legacy shared caches had no per-attempt artifact identities.
+			receipt.Retained = []string{contract.RetainedPublicEnvironment, contract.RetainedPublicDownloads}
 		}
 		rec = record{Ref: a.ref, Session: w.session, Dirs: a.dirs, PrivateData: true,
-			Deletion: receipt}
+			PublicEnvironment: rec.PublicEnvironment, Deletion: receipt}
 		if !w.retryDeletion(a, func() error { return writeRecord(w.cfg.Node.StateRoot, rec) }) {
 			return
 		}
@@ -57,11 +67,23 @@ func (w *worker) finishDeletion(a *attempt) {
 		if !w.retryDeletion(a, func() error { return removeAttemptTree(a.dirs.Root) }) {
 			return
 		}
-		rec.Deletion = &contract.DeletionReceipt{
-			Machine: w.cfg.Node.Host, At: w.clock.Now().UTC(), Verified: true,
-			Removed:  []string{"attempt_tree", "custody_payload"},
-			Retained: rec.Deletion.Retained,
+		var retained, artifacts []string
+		if !w.retryDeletion(a, func() error {
+			var err error
+			retained, artifacts, err = env.PublicRetention(filepath.Join(w.cfg.Node.CacheRoot, "environments"), rec.PublicEnvironment)
+			return err
+		}) {
+			return
 		}
+		receipt := *rec.Deletion
+		receipt.Machine, receipt.At, receipt.Verified = w.cfg.Node.Host, w.clock.Now().UTC(), true
+		receipt.Removed = []string{"attempt_tree", "custody_payload"}
+		// Preserve exclusions journaled by the old worker even when it did
+		// not record a recipe identity that PublicRetention can look up.
+		receipt.Retained = appendNew(receipt.Retained, retained)
+		receipt.RetainedArtifacts = appendNew(receipt.RetainedArtifacts, artifacts)
+		rec.Deletion = &receipt
+		rec.PublicEnvironment = ""
 		if !w.retryDeletion(a, func() error { return writeRecord(w.cfg.Node.StateRoot, rec) }) {
 			return
 		}
@@ -70,6 +92,16 @@ func (w *worker) finishDeletion(a *attempt) {
 	a.rec, a.phase, a.cause, a.checkpoint, a.progress = rec, contract.PhaseReleased, nil, nil, nil
 	w.mu.Unlock()
 	w.poke()
+}
+
+func appendNew(saved, observed []string) []string {
+	out := saved
+	for _, entry := range observed {
+		if !slices.Contains(out, entry) {
+			out = append(out, entry)
+		}
+	}
+	return out
 }
 
 // A temporary local filesystem error leaves the journal in place. Try at

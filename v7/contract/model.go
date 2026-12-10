@@ -386,17 +386,19 @@ func (v Variant) SharedGPUEnvironment() bool {
 	return v.Cards > 0 && (v.Environment != nil && v.Environment.Key != "" || len(v.SidecarEnvironments) > 0)
 }
 
-// RetainsPublicEnvironment requires a worker that can expose the public
-// recipe read-only, including when the job runs without a full sandbox.
+// RetainsPublicEnvironment requires a worker that verifies public wheels.
 func (v Variant) RetainsPublicEnvironment(m *MachineView) bool {
-	if !m.PublicEnvironments || v.Extension != "" || v.Environment == nil || !v.Environment.PublicPackages {
+	if v.Extension != "" || v.Environment == nil || !m.SupportsPublicRecipe(*v.Environment) {
 		return false
 	}
-	lane, ok := m.Inventory.Lane(v.Target)
-	return ok && (slices.Contains(lane.Sandbox, "bwrap") || slices.Contains(lane.Sandbox, "seatbelt"))
+	return slices.Contains(m.Ready, v.Environment.Key) || !m.Environments[v.Environment.Key].Failed()
 }
 
-func (v Variant) PreparesBeforeGrant(ephemeral bool, m *MachineView) bool {
+func (m *MachineView) SupportsPublicRecipe(r EnvironmentRecipe) bool {
+	return m.PublicWheelViews && r.PublicWheelViews
+}
+
+func (v Variant) CanPrewarm(ephemeral bool, m *MachineView) bool {
 	return v.SharedGPUEnvironment() && (!ephemeral || v.RetainsPublicEnvironment(m))
 }
 
@@ -476,9 +478,10 @@ type MachineView struct {
 	Reserve     uint64 // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
 	AwaitingRAM bool   // an immediate stop needs a newer memory reading
 
-	Prewarm            bool // worker supports environment builds outside a grant
-	PublicEnvironments bool // worker can retain read-only public environments for ephemeral jobs
-	Environments       map[string]EnvironmentPreparation
+	Prewarm          bool // worker supports environment builds outside a grant
+	PublicWheelViews bool // worker builds verified wheels and activates attempt-owned views
+	Environments     map[string]EnvironmentPreparation
+	PublicCopyBytes  map[string]uint64
 }
 
 type RunningAttempt struct {

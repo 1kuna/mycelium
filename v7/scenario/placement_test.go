@@ -250,12 +250,14 @@ func TestNeverStuck(t *testing.T) {
 		f.until("busy runs", m.runsAny(busy.ID))
 		s, key := locked("setup")
 		s.Needs = contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cuda"}}, MemoryGB: 8, HostMemoryGB: 8}
+		m.environments = map[string]contract.EnvironmentPreparation{key: {State: contract.EnvironmentBuilding, Progress: 1}}
+		f.step()
 		setup := f.submit(s)
 		f.step()
 		if m.reply.PrepareKey != key || f.job(setup.ID).Attempt != 0 {
 			t.Fatal("setup must use background preparation before taking the card")
 		}
-		m.ready = []string{key}
+		m.ready, m.environments = []string{key}, nil
 		f.until("setup starts beside it", m.runsAny(setup.ID))
 		if a, b := m.attempt(busy.ID).launch.Devices, m.attempt(setup.ID).launch.Devices; len(a) != 1 || len(b) != 1 || a[0] == b[0] {
 			t.Fatalf("cards %v and %v", a, b)

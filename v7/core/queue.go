@@ -107,9 +107,10 @@ type machine struct {
 	reported    int // attempts listed by the last check-in
 	lost        bool
 
-	prewarm            bool
-	publicEnvironments bool
-	environments       map[string]contract.EnvironmentPreparation
+	prewarm          bool
+	publicWheelViews bool
+	publicCopyBytes  map[string]uint64
+	environments     map[string]contract.EnvironmentPreparation
 }
 
 // Open opens the queue database, creating it in an empty state root.

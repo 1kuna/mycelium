@@ -259,9 +259,27 @@ type Staged struct {
 // above the disk floor (MY-58).
 type Sweeper interface {
 	Register(e Evictable)
-	Need(ctx context.Context, path string, bytes uint64) error // path: any path on the volume
-	Trim(ctx context.Context, path string, all bool) error     // restore cache headroom, or reclaim all idle entries
-	SetNeeded(needed map[string]string)                        // CheckinReply.Needed: protected cache keys
+	Reserve(ctx context.Context, path string, bytes uint64) (DiskReservation, error)
+	// ReserveBuild admits a writer with no known upper bound. The scope uses the
+	// volume's headroom exclusively and its context is cancelled on disk pressure.
+	ReserveBuild(ctx context.Context, path string, minimum uint64, background bool) (DiskBuild, error)
+	Trim(ctx context.Context, path string, all bool) error // restore cache headroom, or reclaim all idle entries
+	SetNeeded(needed map[string]string)                    // CheckinReply.Needed: protected cache keys
+}
+
+// ReserveDisk gives an operation access to the worker's admission ledger.
+type ReserveDisk func(ctx context.Context, path string, bytes uint64) (DiskReservation, error)
+
+// DiskReservation holds a write's full disk budget until it settles.
+type DiskReservation interface {
+	// Release gives back the budget after the writer and any cleanup finish.
+	Release()
+}
+
+type DiskBuild interface {
+	DiskReservation
+	Context() context.Context
+	Check() error // re-sample before publishing a completed build
 }
 
 type Evictable interface {
@@ -305,13 +323,20 @@ type ProcessSpec struct {
 	Network     bool
 	ReadRoots   []string
 	ExecRoots   []string
-	ReadOnly    []string // forbid writing these paths even without a full sandbox
-	Background  bool     // shared host: background priority (MY-62)
+	EnvOverlay  *EnvironmentOverlay
+	Background  bool // shared host: background priority (MY-62)
 	Logs        io.Writer
 	// Record, when set, makes the tree's custody durable. Start calls it once
 	// the tree's supervisor exists and before any job process runs; the job
 	// runs only after it returns nil, and an error ends the tree and Start.
 	Record func(Custody) error `json:"-"`
+}
+
+// EnvironmentOverlay mounts the shared image at its published path inside
+// the attempt namespace. Upper and work directories live beneath Root.
+type EnvironmentOverlay struct {
+	Image string
+	Root  string
 }
 
 type AttemptDirs struct {
@@ -395,7 +420,9 @@ const (
 type Environments interface {
 	Prepare(ctx context.Context, r EnvRequest) (Activation, error) // held until Release of its main and sidecar keys
 	Release(keys ...string)
-	HoldRecovered() func() // protect paths a recovered attempt may still open
+	RecoverBuilds(ctx context.Context) error // settle and delete incomplete public builds at startup
+	HoldRecovered() func()                   // protect paths a recovered attempt may still open
+	PublicCopyBytes() map[string]uint64      // per-recipe attempt volume demand for observed copy fallbacks
 	PruneRetired(ctx context.Context) error
 	Ready(inv Inventory) []string // keys present, and checks passed on inv's current fingerprints
 	Evictable
@@ -404,7 +431,11 @@ type Environments interface {
 type EnvRequest struct {
 	CacheOnly       bool   // refuse a missing recipe rather than building it
 	BackgroundRAM   uint64 // run a recipe only, in background priority, with this RAM limit
+	Progress        func() // a background build completed a step
+	ViewRoot        string // attempt-owned activation of a retained public recipe
 	PrivateRoot     string // attempt-owned environments, downloads, extension setup and checks
+	Isolation       string // confinement the eventual activation runs in
+	MinScratch      uint64 // room the attempt requests in addition to its environment view
 	Recipe          EnvironmentRecipe
 	Target          ExecutionTarget
 	Extension       *Extension
@@ -423,10 +454,12 @@ type EnvRequest struct {
 }
 
 type Activation struct {
-	Key   string
-	Env   map[string]string // PATH and variables the environment adds
-	Dir   string
-	Build time.Duration // measured; feeds the setup estimate
+	Key     string
+	Env     map[string]string // PATH and variables the environment adds
+	Dir     string
+	Build   time.Duration       // measured; feeds the setup estimate
+	View    *EnvironmentView    // private activation of a retained public recipe
+	Overlay *EnvironmentOverlay // mounted by the runner before executing any member
 	// Extension work only: the variant's main command and sidecars with
 	// every placeholder resolved and the job's arguments appended.
 	Command     []string

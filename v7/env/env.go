@@ -43,21 +43,27 @@ import (
 //	envs-v2/KEY/.myce-checks/     passed qualification checks
 //	ext/DIGEST/                 an extension's files, for checks and builds
 //	downloads/                  the package managers' download caches
+//	public/                     the same layout for verified public wheels
 type Cache struct {
-	root  string
-	run   contract.Runner
-	sweep contract.Sweeper
+	root   string
+	run    contract.Runner
+	sweep  contract.Sweeper
+	clock  contract.Clock
+	public *Cache
 
-	mu        sync.Mutex
-	inUse     map[string]int
-	recovered int // adopted commands can still open paths from either cache layout
-	keyLock   map[string]*sync.Mutex
-	toolMu    sync.Mutex // one pinned tool download at a time
+	mu          sync.Mutex
+	inUse       map[string]int
+	recovered   int // adopted commands can still open paths from either cache layout
+	keys        map[string]*keyOwner
+	toolMu      sync.Mutex // one pinned tool download at a time
+	publicCache bool
+	copySizes   map[string]uint64 // copy reservations observed on the worker's attempt volume
 }
 
 const (
 	envsDir        = "envs-v2"
 	retiredEnvsDir = "envs"
+	PublicCacheDir = "public"
 	markerFile     = ".myce-env.json"
 )
 
@@ -71,9 +77,11 @@ type marker struct {
 	Backend             string            `json:"backend"`
 	Activation          map[string]string `json:"activation"` // values relative to the environment dir
 	Bytes               uint64            `json:"bytes"`
+	Entries             uint64            `json:"entries,omitempty"`
 	Build               time.Duration     `json:"build"`
 	PeakBytes           uint64            `json:"peak_bytes"`
 	CPUSeconds          float64           `json:"cpu_seconds"`
+	Public              bool              `json:"public,omitempty"`
 	WheelRecordsChecked bool              `json:"wheel_records_checked,omitempty"`
 }
 
@@ -90,9 +98,20 @@ type check struct {
 var _ contract.Environments = (*Cache)(nil)
 
 // New opens the cache at root and registers it with the machine's sweep.
-func New(root string, sweep contract.Sweeper, run contract.Runner) contract.Environments {
-	c := &Cache{root: root, run: run, sweep: sweep, inUse: map[string]int{}, keyLock: map[string]*sync.Mutex{}}
-	if sweep != nil {
+func New(root string, sweep contract.Sweeper, run contract.Runner, clock contract.Clock) contract.Environments {
+	c := newCacheAt(root, sweep, run, clock, true)
+	c.public = newCacheAt(filepath.Join(root, PublicCacheDir), sweep, run, clock, true)
+	c.public.publicCache = true
+	return c
+}
+
+func newCacheAt(root string, sweep contract.Sweeper, run contract.Runner, clock contract.Clock, register bool) *Cache {
+	if clock == nil {
+		clock = contract.SystemClock{}
+	}
+	c := &Cache{root: root, run: run, sweep: sweep, clock: clock, inUse: map[string]int{},
+		keys: map[string]*keyOwner{}, copySizes: map[string]uint64{}}
+	if register && sweep != nil {
 		sweep.Register(c)
 	}
 	return c
@@ -100,27 +119,62 @@ func New(root string, sweep contract.Sweeper, run contract.Runner) contract.Envi
 
 func (c *Cache) envDir(key string) string { return filepath.Join(c.root, envsDir, key) }
 
-func (c *Cache) lockKey(key string) func() {
-	c.mu.Lock()
-	l := c.keyLock[key]
-	if l == nil {
-		l = &sync.Mutex{}
-		c.keyLock[key] = l
+func (c *Cache) PublicCopyBytes() map[string]uint64 {
+	if c.public == nil {
+		return nil
 	}
-	c.mu.Unlock()
-	l.Lock()
-	return l.Unlock
+	c.public.mu.Lock()
+	defer c.public.mu.Unlock()
+	return maps.Clone(c.public.copySizes)
+}
+
+type keyOwner struct {
+	background bool
+	done       chan struct{}
+}
+
+// acquireKey records custody of a mutable cache entry. A foreground build
+// can wait for another foreground writer, but can use its own directory if
+// the entry belongs to a prewarm. No mutex is held while either build runs.
+func (c *Cache) acquireKey(ctx context.Context, key string, background bool) (func(), error) {
+	for ctx.Err() == nil {
+		unlock, owner := c.tryOwnKey(key, background)
+		if owner == nil {
+			return unlock, nil
+		}
+		if background {
+			return nil, errors.New("environment cache key is busy")
+		}
+		if owner.background {
+			return nil, contract.ErrEnvironmentPrewarming
+		}
+		select {
+		case <-owner.done:
+		case <-ctx.Done():
+		}
+	}
+	return nil, ctx.Err()
 }
 
 func (c *Cache) tryLockKey(key string) (func(), bool) {
+	unlock, owner := c.tryOwnKey(key, false)
+	return unlock, owner == nil
+}
+
+func (c *Cache) tryOwnKey(key string, background bool) (func(), *keyOwner) {
 	c.mu.Lock()
-	l := c.keyLock[key]
-	if l == nil {
-		l = &sync.Mutex{}
-		c.keyLock[key] = l
+	defer c.mu.Unlock()
+	if owner := c.keys[key]; owner != nil {
+		return nil, owner
 	}
-	c.mu.Unlock()
-	return l.Unlock, l.TryLock()
+	owner := &keyOwner{background: background, done: make(chan struct{})}
+	c.keys[key] = owner
+	return func() {
+		c.mu.Lock()
+		delete(c.keys, key)
+		close(owner.done)
+		c.mu.Unlock()
+	}, nil
 }
 
 func readMarker(dir string) (marker, error) {
@@ -137,10 +191,20 @@ func readMarker(dir string) (marker, error) {
 // for req.Target on req.Devices. The environment is held until Release.
 func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
 	if r.PrivateRoot != "" {
-		private := New(r.PrivateRoot, nil, c.run)
-		r.PrivateRoot = ""
-		r.Recipe.PublicPackages = false
+		private := newCacheAt(r.PrivateRoot, c.sweep, c.run, c.clock, false)
+		r.PrivateRoot, r.Recipe.Key, r.CacheOnly = "", "", false
+		r.Recipe.PublicPackages, r.Recipe.PublicWheelViews = false, false
 		return private.Prepare(ctx, r)
+	}
+	if r.Recipe.UsesPublicPackages() && c.public != nil {
+		if r.Extension != nil || !r.Recipe.PublicWheelViews || !publicPythonCandidate(r.Recipe) ||
+			r.Recipe.Key != "" && r.Recipe.Key != RecipeKey(r.Recipe) {
+			return contract.Activation{}, contract.ErrPublicEnvironment
+		}
+		if r.Recipe.Key == "" {
+			r.Recipe.Key = RecipeKey(r.Recipe)
+		}
+		return c.public.preparePublic(ctx, r)
 	}
 	logs := r.Logs
 	if logs == nil {
@@ -190,7 +254,7 @@ func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contrac
 		return invalidRecipe(invalid("extension_variant_missing",
 			fmt.Sprintf("extension %s@%s has no variant for %s/%s/%s", x.Name, x.Version, r.Target.OS, r.Target.Arch, r.Target.Platform)))
 	}
-	extDir, err := c.extensionDir(x)
+	extDir, err := c.extensionDir(ctx, x)
 	if err != nil {
 		return err
 	}
@@ -280,7 +344,7 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 	if len(argv) == 0 {
 		return nil
 	}
-	extDir, err := c.extensionDir(x)
+	extDir, err := c.extensionDir(ctx, x)
 	if err != nil {
 		return err
 	}
@@ -288,11 +352,20 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 	argv = expand(argv, extDir, cache, map[string]contract.Activation{v.Execution.Main.Environment: act})
 	sum := sha256.Sum256([]byte(x.Digest + "\x00" + strings.Join(argv, "\x00")))
 	done := filepath.Join(cache, ".myce-setup-"+hex.EncodeToString(sum[:8])+".json")
-	unlock := c.lockKey(act.Key)
+	unlock, err := c.acquireKey(ctx, act.Key, false)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	if _, err := os.Stat(done); err == nil {
 		return nil
 	}
+	disk, err := c.reserveBuild(ctx, contract.EnvRequest{MinScratch: r.MinScratch})
+	if err != nil {
+		return err
+	}
+	defer disk.Release()
+	ctx = disk.Context()
 	if err := os.MkdirAll(cache, 0700); err != nil {
 		return err
 	}
@@ -306,12 +379,18 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 	if _, err := c.exec(ctx, argv, cache, env, nil, nil, true, r.OOMScoreAdj, 0, logs, ""); err != nil {
 		return fmt.Errorf("extension setup %s: %w", strings.Join(argv, " "), err)
 	}
+	if err := disk.Check(); err != nil {
+		return err
+	}
 	rec, _ := json.Marshal(map[string]any{"argv": argv, "at": time.Now().UTC()})
 	return writeFile(done, rec)
 }
 
 // Release ends one Prepare's hold on its environments.
 func (c *Cache) Release(keys ...string) {
+	if c.public != nil {
+		c.public.Release(keys...)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, k := range keys {
@@ -324,6 +403,11 @@ func (c *Cache) release(key string) {
 	if c.inUse[key]--; c.inUse[key] <= 0 {
 		delete(c.inUse, key)
 	}
+}
+
+func (c *Cache) touchMarker(dir string) {
+	now := c.clock.Now()
+	_ = os.Chtimes(filepath.Join(dir, markerFile), now, now) // LastUsed for the sweep
 }
 
 func activation(dir string, m marker) contract.Activation {
@@ -346,20 +430,14 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		defer c.mu.Unlock()
 		if m, err := readMarker(dir); err == nil && m.Key == r.Key && !m.needsWheelCheck() {
 			c.inUse[r.Key]++
-			now := time.Now()
-			_ = os.Chtimes(filepath.Join(dir, markerFile), now, now)
+			c.touchMarker(dir)
 			return activation(dir, m), nil
 		}
-		return contract.Activation{}, &contract.CauseError{Cause: contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentNotReady}, Err: errors.New("environment cache is no longer ready")}
+		return contract.Activation{}, environmentNotReady()
 	}
-	var unlock func()
-	if req.BackgroundRAM > 0 {
-		var ok bool
-		if unlock, ok = c.tryLockKey(r.Key); !ok {
-			return contract.Activation{}, errors.New("environment cache key is busy")
-		}
-	} else {
-		unlock = c.lockKey(r.Key)
+	unlock, err := c.acquireKey(ctx, r.Key, req.BackgroundRAM > 0)
+	if err != nil {
+		return contract.Activation{}, err
 	}
 	defer unlock()
 	if err := c.checkCachedWheels(ctx, r.Key, logs); err != nil {
@@ -377,15 +455,10 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 	}()
 
 	if m, err := readMarker(dir); err == nil && m.Key == r.Key {
-		now := time.Now()
-		_ = os.Chtimes(filepath.Join(dir, markerFile), now, now) // LastUsed for the sweep
+		c.touchMarker(dir)
 		return activation(dir, m), nil
 	}
-	if c.sweep != nil {
-		if err := c.sweep.Need(ctx, c.root, c.measuredBytes(r.Key)); err != nil {
-			return contract.Activation{}, err
-		}
-	}
+
 	m, err := c.build(ctx, r, req, logs)
 	if err != nil {
 		return contract.Activation{}, err
@@ -393,8 +466,13 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 	return activation(dir, m), nil
 }
 
-// measuredBytes is the size this key last built to, kept after eviction so
-// the sweep frees enough before a rebuild.
+func environmentNotReady() error {
+	return &contract.CauseError{Cause: contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentNotReady},
+		Err: errors.New("environment cache is no longer ready")}
+}
+
+// measuredBytes is the size this key last built to, kept after eviction as a
+// lower bound for rebuilding. The build scope also covers transient use.
 func (c *Cache) measuredBytes(key string) uint64 {
 	var sizes map[string]uint64
 	if b, err := os.ReadFile(filepath.Join(c.root, "sizes.json")); err == nil {
@@ -437,15 +515,21 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	if err := c.settle(ctx, dir, custom, logs); err != nil {
 		return marker{}, err
 	}
-	if req.BackgroundRAM > 0 {
-		defer func() {
-			if err != nil {
-				// A queued job protects its key from retention. Remove an
-				// incomplete build so a stopped builder returns its disk room.
-				_ = os.RemoveAll(dir)
-			}
-		}()
+	req.Recipe = r
+	disk, err := c.reserveBuild(ctx, req)
+	if err != nil {
+		return marker{}, err
 	}
+	defer disk.Release()
+	ctx = disk.Context()
+	defer func() {
+		// Preserve interrupted foreground custody for restart/sweep.
+		// A disk-pressure cancellation removes the partial payload.
+		if err != nil && (req.BackgroundRAM > 0 || !errors.Is(context.Cause(ctx), context.Canceled)) {
+			err = errors.Join(err, os.RemoveAll(dir))
+		}
+	}()
+
 	if custom || uv {
 		if err := os.RemoveAll(dir); err != nil {
 			return marker{}, err
@@ -458,6 +542,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	if err != nil {
 		return marker{}, invalidRecipe(invalid("job_environment_invalid", err.Error()))
 	}
+	start := time.Now()
 	for name, b := range r.Files {
 		p := filepath.Join(dir, filepath.FromSlash(name))
 		if err = os.MkdirAll(filepath.Dir(p), 0700); err == nil {
@@ -472,12 +557,8 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 			return marker{}, err
 		}
 	}
-	start := time.Now()
 	m := marker{Key: r.Key, Backend: r.Backend, Activation: act}
 	env := buildEnv(c.root, dir)
-	if r.PublicPackages {
-		env["UV_CACHE_DIR"] = filepath.Join(c.root, publicUVDownloadsKey)
-	}
 	for _, argv := range steps {
 		fmt.Fprintf(logs, "environment %s: %s\n", short(r.Key), strings.Join(argv, " "))
 		if !strings.Contains(argv[0], "/") {
@@ -487,10 +568,10 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		}
 		reading, err := c.exec(ctx, argv, dir, env, nil, nil, true, req.OOMScoreAdj, req.BackgroundRAM, logs, filepath.Join(dir, stepFile))
 		if err != nil {
-			if req.BackgroundRAM == 0 && ctx.Err() == nil { // a failed foreground build starts clean
-				os.RemoveAll(dir)
-			}
 			return marker{}, fmt.Errorf("environment build %s: %w", strings.Join(argv, " "), err)
+		}
+		if req.Progress != nil {
+			req.Progress()
 		}
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
@@ -502,15 +583,8 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		}
 		m.WheelRecordsChecked = true
 	}
-	if req.BackgroundRAM > 0 {
-		if err := ctx.Err(); err != nil {
-			return marker{}, err
-		}
-		if c.sweep != nil {
-			if err := c.sweep.Need(ctx, c.root, 0); err != nil {
-				return marker{}, err
-			}
-		}
+	if err := disk.Check(); err != nil {
+		return marker{}, err
 	}
 	m.Build = time.Since(start)
 	m.Bytes = treeBytes(dir)
@@ -540,6 +614,10 @@ func (c *Cache) settle(ctx context.Context, dir string, kill bool, logs io.Write
 	if err := json.Unmarshal(b, &cust); err != nil || cust.Dirs.Root != dir {
 		return errors.New("environment build custody is unreadable or names another directory")
 	}
+	// A previous worker may have started a step before the current build
+	// deadline was in force. Keep ownership if it cannot settle in time.
+	ctx, cancel := context.WithTimeout(ctx, contract.EnvironmentProgressWindow)
+	defer cancel()
 	if p, err := c.run.Adopt(ctx, cust, logs, 0); err == nil && p != nil {
 		fmt.Fprintf(logs, "environment %s: waiting for the build step a previous worker started\n", short(filepath.Base(dir)))
 		if kill {
@@ -556,19 +634,48 @@ func (c *Cache) settle(ctx context.Context, dir string, kill bool, logs io.Write
 	return os.Remove(path)
 }
 
+// SettlePrivateBuilds accounts for supervised installers that outlived the
+// worker, including a fallback installer whose attempt will not be replayed.
+func SettlePrivateBuilds(ctx context.Context, root string, run contract.Runner, logs io.Writer) error {
+	parent := filepath.Join(root, envsDir)
+	dirs, err := os.ReadDir(parent)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	c := Cache{run: run}
+	for _, dir := range dirs {
+		if dir.IsDir() && wheelDigest.MatchString(dir.Name()) {
+			if err := c.settle(ctx, filepath.Join(parent, dir.Name()), true, logs); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func short(key string) string { return key[:min(12, len(key))] }
 
 func treeBytes(dir string) uint64 {
-	var n uint64
+	bytes, _ := treeUsage(dir)
+	return bytes
+}
+
+func treeUsage(dir string) (bytes, entries uint64) {
 	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
-		if err == nil && d.Type().IsRegular() {
-			if info, err := d.Info(); err == nil {
-				n += uint64(info.Size())
+		if err == nil {
+			entries++
+			if d.Type().IsRegular() {
+				if info, err := d.Info(); err == nil {
+					bytes += uint64(info.Size())
+				}
 			}
 		}
 		return nil
 	})
-	return n
+	return bytes, entries
 }
 
 // exec runs one command as an owned process tree to its end. With custody
@@ -576,6 +683,14 @@ func treeBytes(dir string) uint64 {
 // runtime holds it until then) and while it runs, for settle: a worker that
 // dies at any point leaves either a step settle finds or no step at all.
 func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[string]string, devices []contract.Device, sidecars []contract.Sidecar, network bool, oomScore int, backgroundRAM uint64, logs io.Writer, custody string) (contract.AttemptReading, error) {
+	if err := context.Cause(ctx); err != nil {
+		return contract.AttemptReading{}, err
+	}
+	if network || custody != "" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, contract.EnvironmentProgressWindow)
+		defer cancel()
+	}
 	tmp := filepath.Join(dir, ".tmp")
 	if err := os.MkdirAll(tmp, 0700); err != nil {
 		return contract.AttemptReading{}, err
@@ -611,7 +726,7 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 	case <-ctx.Done():
 		_ = p.Kill()
 		<-p.Done()
-		return contract.AttemptReading{}, ctx.Err()
+		return contract.AttemptReading{}, context.Cause(ctx)
 	}
 	reading, _ := p.Reading()
 	if exit.Code != 0 || exit.Signaled {
@@ -677,10 +792,16 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 	if !ok {
 		return fail(fmt.Errorf("extension %s has no baseline for its check", x.Name))
 	}
-	extDir, err := c.extensionDir(x)
+	extDir, err := c.extensionDir(ctx, x)
 	if err != nil {
 		return err
 	}
+	disk, err := c.reserveBuild(ctx, contract.EnvRequest{MinScratch: r.MinScratch})
+	if err != nil {
+		return err
+	}
+	defer disk.Release()
+	ctx = disk.Context()
 	work, err := os.MkdirTemp(c.root, ".check-")
 	if err != nil {
 		return err
@@ -705,6 +826,9 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 	}
 	if _, err = c.exec(ctx, argv, work, env, r.Devices, act.Sidecars, false, r.OOMScoreAdj, 0, logs, ""); err != nil {
 		return fail(fmt.Errorf("qualification check failed: %w", err))
+	}
+	if err := disk.Check(); err != nil {
+		return err
 	}
 	actual, err := os.ReadFile(env[contract.EnvCheckOutput])
 	if err != nil {
@@ -773,12 +897,17 @@ func compareOutput(actual, expected []byte, b contract.ExtensionBaseline) error 
 }
 
 // extensionDir materializes an extension's files once per digest.
-func (c *Cache) extensionDir(x *contract.Extension) (string, error) {
+func (c *Cache) extensionDir(ctx context.Context, x *contract.Extension) (string, error) {
 	dir := filepath.Join(c.root, "ext", x.Digest)
 	if _, err := os.Stat(dir); err == nil {
 		return dir, nil
 	}
-	tmp, err := os.MkdirTemp(filepath.Join(c.root), ".ext-")
+	release, err := c.reserveFiles(ctx, c.root, x.Files)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	tmp, err := os.MkdirTemp(c.root, ".ext-")
 	if err != nil {
 		return "", err
 	}
@@ -809,6 +938,9 @@ func (c *Cache) extensionDir(x *contract.Extension) (string, error) {
 // no longer counts, passed or failed.
 func (c *Cache) Ready(inv contract.Inventory) []string {
 	var out []string
+	if c.public != nil {
+		out = c.public.Ready(inv)
+	}
 	failures, _ := filepath.Glob(filepath.Join(c.root, failedDir, "*.json"))
 	for _, f := range failures {
 		var ch check
@@ -819,7 +951,7 @@ func (c *Cache) Ready(inv contract.Inventory) []string {
 	dirs, _ := os.ReadDir(filepath.Join(c.root, envsDir))
 	for _, d := range dirs {
 		dir := c.envDir(d.Name())
-		if m, err := readMarker(dir); err != nil || m.Key != d.Name() || m.needsWheelCheck() {
+		if m, err := readMarker(dir); err != nil || m.Key != d.Name() || m.needsWheelCheck() || c.publicCache && !m.Public {
 			continue
 		}
 		out = append(out, d.Name())
@@ -850,10 +982,25 @@ func fingerprintsMatch(ch check, inv contract.Inventory) bool {
 
 // Entries lists complete environments, unfinished builds and uv downloads for the sweep.
 func (c *Cache) Entries() []contract.CacheEntry {
-	var out []contract.CacheEntry
+	out := c.publicWheelEntries()
 	for _, key := range []string{uvDownloadsKey, publicUVDownloadsKey} {
 		if downloads, ok := c.uvDownloads(key); ok {
 			out = append(out, downloads)
+		}
+	}
+	if c.publicCache {
+		uses, _ := os.ReadDir(filepath.Join(c.root, wheelUsesDir))
+		for _, entry := range uses {
+			key := entry.Name()
+			if !entry.IsDir() || !wheelDigest.MatchString(key) || exists(c.envDir(key)) {
+				continue
+			}
+			if wheels, err := retainedWheelDigests(c.root, key); err != nil || len(wheels) != 0 {
+				continue
+			}
+			if info, err := entry.Info(); err == nil {
+				out = append(out, contract.CacheEntry{Key: key, Volume: c.root, LastUsed: info.ModTime()})
+			}
 		}
 	}
 	dirs, _ := os.ReadDir(filepath.Join(c.root, envsDir))
@@ -888,6 +1035,20 @@ func (c *Cache) Remove(ctx context.Context, key string) error {
 	if key == uvDownloadsKey || key == publicUVDownloadsKey {
 		return c.removeUVDownloads(ctx, key)
 	}
+	if digest, ok := strings.CutPrefix(key, publicWheelDir+"/"); ok && wheelDigest.MatchString(digest) {
+		unlock, ok := c.tryLockKey(key)
+		if !ok {
+			return fmt.Errorf("public wheel %s is in use", short(digest))
+		}
+		defer unlock()
+		c.mu.Lock()
+		held := c.recovered > 0 || c.inUse[key] > 0
+		c.mu.Unlock()
+		if held {
+			return fmt.Errorf("public wheel %s is in use", short(digest))
+		}
+		return os.Remove(filepath.Join(c.root, key))
+	}
 	if !filepath.IsLocal(key) || filepath.Base(key) != key || strings.HasPrefix(key, ".") {
 		return errors.New("invalid environment cache key")
 	}
@@ -897,7 +1058,15 @@ func (c *Cache) Remove(ctx context.Context, key string) error {
 		return fmt.Errorf("environment %s is in use", short(key))
 	}
 	defer unlock()
-	return c.removeEnvironment(key)
+	err := c.removeEnvironment(key)
+	if c.publicCache && errors.Is(err, fs.ErrNotExist) {
+		wheels, err := retainedWheelDigests(c.root, key)
+		if err != nil || len(wheels) != 0 {
+			return err
+		}
+		return os.RemoveAll(filepath.Join(c.root, wheelUsesDir, key))
+	}
+	return err
 }
 
 // removeEnvironment requires the key lock. The ready path disappears
@@ -914,6 +1083,9 @@ func (c *Cache) removeEnvironment(key string) error {
 		return fmt.Errorf("environment %s is in use", short(key))
 	}
 	err := os.Rename(dir, trash)
+	if err == nil {
+		delete(c.copySizes, key)
+	}
 	c.mu.Unlock()
 	if err != nil {
 		return err

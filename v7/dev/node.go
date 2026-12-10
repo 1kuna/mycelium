@@ -275,7 +275,7 @@ type WorkerConfig struct {
 	Version  string
 	Bound    func()
 	DiskTrim <-chan os.Signal
-	Upgrade  func(ctx context.Context, t contract.ReleaseTarget) error
+	Upgrade  func(ctx context.Context, t contract.ReleaseTarget, reserve contract.ReserveDisk) error
 }
 
 // RunWorker builds the runner, environments, file cache and sweep for one
@@ -297,7 +297,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		files.WithHub("", filepath.Join(home, ".config", "myce", "secrets", "hf_token"), nil)) // r6.77's worker-local secret
 	return worker.Run(ctx, worker.Config{
 		Node: n, API: cfg.API, Runner: runner, Prober: cfg.Prober,
-		Envs:     env.New(filepath.Join(n.CacheRoot, "environments"), sweeper, runner),
+		Envs:     env.New(filepath.Join(n.CacheRoot, "environments"), sweeper, runner, cfg.Clock),
 		Stager:   stager,
 		Transfer: cfg.Transfer, Sweeper: sweeper, Collect: files.Collect,
 		Publish: func(ref contract.AttemptRef, dir, session string) worker.Publisher {

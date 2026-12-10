@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -15,6 +16,7 @@ import (
 
 	"mycelium/v7/confine"
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 	"mycelium/v7/procenv"
 )
 
@@ -114,6 +116,9 @@ func (a *attempt) live() bool {
 func (w *worker) startLocked(l contract.Launch) {
 	rec := record{Ref: l.Ref, Session: w.session, Launch: l, Granted: w.clock.Now(),
 		PrivateData: l.WorkerData == contract.WorkerDataEphemeral}
+	if recipe := l.Variant.Environment; rec.PrivateData && recipe != nil && recipe.PublicWheelViews {
+		rec.PublicEnvironment = recipe.Key
+	}
 	name, ok := attemptName(l.Ref)
 	if ok {
 		rec.Dirs = attemptDirs(w.cfg.Node.StateRoot, name)
@@ -197,15 +202,17 @@ func (w *worker) awaitRelease(a *attempt) {
 // is running (a.proc set), refused, or let go.
 func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	l := &a.launch
+	// A refusal releases the grant. First account for any installer
+	// that might still be running after a worker restart.
+	if !w.settlePrivateInstall(a) {
+		return nil
+	}
 	devices, cause := w.devicesFor(a)
 	if cause != nil {
 		return w.refuse(a, cause, nil)
 	}
 	if err := makeDirs(a.dirs); err != nil {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}, err)
-	}
-	if err := w.cfg.Sweeper.Need(a.launchCtx, a.dirs.Root, l.Variant.MinScratch); err != nil {
-		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "storage_full", Code: "disk_headroom"}, err)
 	}
 	sp, err := openSpool(a.dirs.Root)
 	if err != nil {
@@ -257,9 +264,17 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		host := w.inventory.Fingerprint
 		w.mu.Unlock()
 		req := contract.EnvRequest{Target: l.Variant.Target, Extension: l.Extension, Check: l.Check, Devices: devices, CacheOnly: l.CacheOnly,
+			Isolation: l.Variant.Isolation, MinScratch: l.Variant.MinScratch,
 			HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: attemptEnv, OOMScoreAdj: l.OOMScoreAdj}
-		if a.rec.PrivateData && !l.RetainEnvironment {
-			req.PrivateRoot = filepath.Join(a.dirs.Scratch, "environment")
+		if a.rec.PrivateData {
+			if l.RetainEnvironment {
+				req.ViewRoot = filepath.Join(a.dirs.Scratch, "environment-view")
+				if err := removeAttemptTree(req.ViewRoot); err != nil {
+					return w.refuse(a, causeOf(err, "environment_failed"), err)
+				}
+			} else {
+				req.PrivateRoot = privateEnvironmentRoot(a.dirs)
+			}
 		}
 		if l.CheckOnly {
 			req.Recheck, req.CheckTimeout = true, l.WallTime // a check job's wall time bounds the check command
@@ -268,7 +283,26 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 			req.Recipe = *l.Variant.Environment
 		}
 		began := w.clock.Now()
-		if act, err = w.cfg.Envs.Prepare(a.launchCtx, req); err != nil {
+		act, err = w.cfg.Envs.Prepare(a.launchCtx, req)
+		collision := errors.Is(err, contract.ErrEnvironmentPrewarming)
+		publicFallback := a.rec.PrivateData && req.ViewRoot != "" &&
+			(errors.Is(err, contract.ErrPublicEnvironment) || errors.Is(err, contract.ErrPublicEnvironmentBuild))
+		if collision || publicFallback {
+			req.PrivateRoot, req.ViewRoot = privateEnvironmentRoot(a.dirs), ""
+			req.CacheOnly = false
+			if collision {
+				fmt.Fprintln(a.spool, "shared environment is prewarming. Preparing inside the attempt")
+			} else {
+				fmt.Fprintln(a.spool, "wheel-only preparation failed. Preparing inside the attempt")
+			}
+			act, err = w.cfg.Envs.Prepare(a.launchCtx, req)
+		}
+		ownsView := act.Dir == req.ViewRoot || act.Overlay != nil && act.Overlay.Root == req.ViewRoot && act.Overlay.Image == act.Dir
+		if err == nil && req.ViewRoot != "" && (act.View == nil || !ownsView) {
+			w.cfg.Envs.Release(append(act.SidecarKeys, act.Key)...)
+			err = errors.New("retained environment did not return an attempt-owned view")
+		}
+		if err != nil {
 			if l.CheckOnly && a.launchCtx.Err() == nil {
 				return w.checked(a, began, err)
 			}
@@ -309,15 +343,9 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		Network:     l.Variant.Network,
 		ReadRoots:   withRoot(w.cfg.Node.ReadRoots, act.Dir),
 		ExecRoots:   withRoot(w.cfg.Node.ExecRoots, act.Dir),
+		EnvOverlay:  act.Overlay,
 		Background:  w.cfg.Node.Role == "interactive",
 		Logs:        a.spool,
-	}
-	if l.RetainEnvironment {
-		cache := filepath.Join(w.cfg.Node.CacheRoot, "environments")
-		python := filepath.Join(cache, "python")
-		spec.ReadRoots = withRoot(spec.ReadRoots, python)
-		spec.ExecRoots = withRoot(spec.ExecRoots, python)
-		spec.ReadOnly = []string{cache, act.Dir}
 	}
 	// The job runs only once its custody is on disk, so a restart at any
 	// point either finds the tree to adopt or knows no job process ran.
@@ -326,13 +354,21 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		a.rec.Custody, a.rec.StartedAt, a.rec.Setup, a.rec.Staging, a.rec.Staged = &c, now, now.Sub(a.rec.Granted), staging, staged
+		a.rec.EnvironmentView = act.View
 		a.rec.LogBase = a.spool.length() // the tree's output follows; nothing of it runs yet
 		return writeRecord(w.cfg.Node.StateRoot, a.rec)
 	}
+	// Hold launch headroom across concurrent managed writes until start.
+	scratch, err := w.cfg.Sweeper.Reserve(a.launchCtx, a.dirs.Root, l.Variant.MinScratch)
+	if err != nil {
+		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "storage_full", Code: "disk_headroom"}, err)
+	}
 	if res, stopped := w.interrupted(a); stopped {
+		scratch.Release()
 		return res
 	}
 	if l.StartBy != nil && w.clock.Now().After(*l.StartBy) {
+		scratch.Release()
 		// A production command never begins after its start window closed;
 		// the queue fails the job on the refusal.
 		return w.refuse(a, &contract.Cause{Operation: "start", Class: "job", Code: "start_deadline_exceeded"}, nil)
@@ -343,10 +379,12 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	w.startMu.Lock()
 	if w.reexec {
 		w.startMu.Unlock()
+		scratch.Release()
 		return nil // the next process launches it again from its record
 	}
 	proc, err := w.cfg.Runner.Start(context.WithoutCancel(a.ctx), spec)
 	w.startMu.Unlock()
+	scratch.Release()
 	if err != nil {
 		return w.refuse(a, &contract.Cause{Operation: "launch", Class: "host", Code: "launch_failed"}, err)
 	}
@@ -892,6 +930,12 @@ func keepFiles(res *contract.AttemptResult) bool {
 	return res != nil && res.Cause != nil && res.Cause.Code == contract.CauseExitUnknown
 }
 
+func (w *worker) settlePrivateInstall(a *attempt) bool {
+	return w.retryDeletion(a, func() error {
+		return env.SettlePrivateBuilds(w.ctx, privateEnvironmentRoot(a.dirs), w.cfg.Runner, io.Discard)
+	})
+}
+
 // end cleans the attempt after its tree is gone and its result settled or
 // refused: directories, logs and custody record. A released attempt is
 // reported once more as released; anything else is forgotten at once.
@@ -906,10 +950,14 @@ func (w *worker) end(a *attempt) {
 	}
 	w.mu.Lock()
 	private := a.rec.PrivateData
+	noProcess := a.rec.Custody == nil
 	accepted := a.settled
 	keep := !private && (keepFiles(a.rec.Result) || a.rec.Custody != nil && !accepted)
 	w.mu.Unlock()
-	w.cfg.Envs.Release(a.envKeys...)
+	defer w.cfg.Envs.Release(a.envKeys...)
+	if noProcess && !w.settlePrivateInstall(a) {
+		return
+	}
 	if private && accepted {
 		w.finishDeletion(a)
 		return

@@ -33,21 +33,24 @@ func (planner) Plan(s contract.Snapshot) contract.Plan {
 		p.place(j)
 	}
 	p.settle()
+	p.dropConflictingPrewarms()
 	p.out.Idle = p.idle(p.advise())
 	return p.out
 }
 
 type pass struct {
-	s             *contract.Snapshot
-	now, next     time.Time // next: the soonest fresh check-in re-decides a wait no estimate bounds
-	machines      []*machine
-	byID          map[string]*machine
-	jobs          map[string]*job
-	order         []*job         // queued jobs without an attempt, in rank order
-	running       map[string]int // project -> live attempts, plus this pass's starts
-	group         map[string]int // fan-out parent -> live pieces, plus this pass's starts
-	out           contract.Plan
-	capacityIndex map[capacityKey]int
+	s              *contract.Snapshot
+	now, next      time.Time // next: the soonest fresh check-in re-decides a wait no estimate bounds
+	machines       []*machine
+	byID           map[string]*machine
+	jobs           map[string]*job
+	order          []*job         // queued jobs without an attempt, in rank order
+	running        map[string]int // project -> live attempts, plus this pass's starts
+	group          map[string]int // fan-out parent -> live pieces, plus this pass's starts
+	out            contract.Plan
+	capacityIndex  map[capacityKey]int
+	foreground     map[string]bool   // recipes already granted foreground preparation
+	pendingPrewarm map[string]string // pending recipe by job
 }
 
 type job struct {
@@ -60,7 +63,7 @@ type job struct {
 
 func newPass(s *contract.Snapshot) *pass {
 	p := &pass{s: s, now: s.Now, next: s.Now, byID: map[string]*machine{}, jobs: map[string]*job{},
-		running: map[string]int{}, group: map[string]int{}, out: contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{},
+		running: map[string]int{}, group: map[string]int{}, foreground: map[string]bool{}, pendingPrewarm: map[string]string{}, out: contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{},
 			Prewarm: map[string]*contract.EnvironmentRecipe{}, Environments: map[string]contract.EnvironmentPreparation{}, DiskNeed: map[string]uint64{}}}
 	for i, m := range s.Machines {
 		if a := s.Now.Add(m.Allowance); i == 0 || a.Before(p.next) {
@@ -74,6 +77,9 @@ func newPass(s *contract.Snapshot) *pass {
 		switch {
 		case jv.State.Terminal():
 		case jv.Running != nil:
+			if a := jv.Running; a.Launching && a.Variant >= 0 && a.Variant < len(jv.Variants) {
+				p.foregroundRecipes(&jv.Variants[a.Variant])
+			}
 			p.running[jv.Project]++
 			if jv.Group != "" {
 				p.group[jv.Group]++

@@ -15,6 +15,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+
+	"mycelium/v7/contract"
 )
 
 // A worker started by launchd or systemd has the service manager's PATH,
@@ -82,13 +84,13 @@ func (c *Cache) tool(ctx context.Context, name string) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("%s is not on the worker's PATH", name)
 	}
-	c.toolMu.Lock()
-	defer c.toolMu.Unlock()
 	dir := filepath.Join(c.root, "tools", r.name+"-"+r.version)
 	exe := filepath.Join(dir, r.name)
 	if receipt, err := os.ReadFile(exe + ".sha256"); err == nil && fileDigest(exe) == string(receipt) {
 		return exe, nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, contract.EnvironmentProgressWindow)
+	defer cancel()
 	body, err := fetchTool(ctx, r.url)
 	if err != nil {
 		return "", fmt.Errorf("%s is not on the worker's PATH and its pinned release did not download: %w", name, err)
@@ -105,10 +107,16 @@ func (c *Cache) tool(ctx context.Context, name string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("pinned %s archive: %w", name, err)
 	}
+	c.toolMu.Lock()
+	defer c.toolMu.Unlock()
+	if receipt, err := os.ReadFile(exe + ".sha256"); err == nil && fileDigest(exe) == string(receipt) {
+		return exe, nil
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
 	tmp := exe + ".tmp"
+	defer os.Remove(tmp)
 	if err := os.WriteFile(tmp, bin, 0o700); err != nil {
 		return "", err
 	}

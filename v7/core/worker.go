@@ -99,12 +99,14 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 				Message: "the previous worker session still holds this machine", RetryAfter: wait}
 		}
 	}
+	sameSession := m != nil && m.rec.Session == c.Session
 	var reply contract.CheckinReply
 	changed := false
 	err := q.tx(func(w *txn) error {
 		w.checkinSampleAt = c.Sample.At
 		rec := q.checkinMachine(w, m, c)
-		envMachine := contract.MachineView{Inventory: rec.Inventory, PublicEnvironments: c.PublicEnvironments}
+		envMachine := contract.MachineView{Inventory: rec.Inventory, Ready: c.Ready, Environments: c.Environments,
+			PublicWheelViews: c.PublicWheelViews}
 		for id, old := range q.attempts {
 			if old.Machine != c.Machine {
 				continue
@@ -170,7 +172,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			}
 		}
 		if m != nil {
-			q.admitStarts(w, m, c.Sample, c.Ready, &reply)
+			q.admitStarts(w, m, c.Sample, &reply)
 		}
 		changed = len(w.jobs)+len(w.attempts)+len(w.machines) > 0
 		return nil
@@ -188,9 +190,28 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			workerStops[r.Ref] = true
 		}
 	}
-	if roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || m.awaitingRAM(m.sample) != m.awaitingRAM(c.Sample) ||
+	// Timestamp only actual progress, using queue time so heartbeat frequency
+	// and worker clock skew cannot refresh a stalled build.
+	environments := maps.Clone(c.Environments)
+	prewarmExpired := false
+	for key, state := range environments {
+		previous := m.environments[key]
+		state.ProgressAt = nil
+		if state.State == contract.EnvironmentBuilding && state.Progress != 0 {
+			state.ProgressAt = previous.ProgressAt
+			if !sameSession || previous.State != state.State || previous.Progress != state.Progress || state.ProgressAt == nil {
+				state.ProgressAt = tptr(now)
+			}
+		}
+		prewarmExpired = prewarmExpired || previous.BuildingAt(m.lastSeen) && !state.BuildingAt(now)
+		environments[key] = state
+	}
+	// Healthy heartbeats can also expire a gate if the periodic tick is late.
+	if prewarmExpired || roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || m.awaitingRAM(m.sample) != m.awaitingRAM(c.Sample) ||
 		!maps.Equal(m.workerStops, workerStops) || !slices.Equal(m.ready, c.Ready) ||
-		m.prewarm != c.Prewarm || m.publicEnvironments != c.PublicEnvironments || !sameEnvironments(m.environments, c.Environments) {
+		m.prewarm != c.Prewarm || m.publicWheelViews != c.PublicWheelViews ||
+		!maps.Equal(m.publicCopyBytes, c.PublicCopyBytes) ||
+		!sameEnvironments(m.environments, environments) {
 		q.kickLocked()
 	}
 	m.workerStops = workerStops
@@ -201,8 +222,9 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		}
 	}
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
-	m.prewarm, m.environments = c.Prewarm, c.Environments
-	m.publicEnvironments = c.PublicEnvironments
+	m.prewarm, m.environments = c.Prewarm, environments
+	m.publicWheelViews = c.PublicWheelViews
+	m.publicCopyBytes = c.PublicCopyBytes
 	for _, r := range c.Attempts {
 		if a := q.attempts[store.AttemptID(r.Ref)]; a != nil && a.Session == c.Session && r.ApplicationProgress != nil {
 			a.App = retainProgress(a.App, *r.ApplicationProgress, now)
@@ -216,9 +238,11 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	m.period = reply.Period
 	reply.Off, reply.Leaving, reply.Needed, reply.Tools = m.rec.Off, m.rec.Leaving, q.neededKeys(), q.tools()
 	if recipe := q.plan.Prewarm[c.Machine]; recipe != nil && c.Prewarm && !reply.Leaving && reply.Off == "" {
-		if _, needed := reply.Needed[recipe.Key]; needed && !slices.Contains(c.Ready, recipe.Key) && (!recipe.PublicPackages || c.PublicEnvironments) {
+		envMachine := contract.MachineView{PublicWheelViews: c.PublicWheelViews}
+		state := environments[recipe.Key]
+		if _, needed := reply.Needed[recipe.Key]; needed && !state.Failed() && (state.State != contract.EnvironmentBuilding || state.BuildingAt(now)) && !slices.Contains(c.Ready, recipe.Key) && (!recipe.UsesPublicPackages() || envMachine.SupportsPublicRecipe(*recipe)) {
 			reply.PrepareKey = recipe.Key
-			if c.Environments[recipe.Key].State != contract.EnvironmentBuilding {
+			if state.State != contract.EnvironmentBuilding {
 				reply.Recipe = recipe
 			}
 			reply.Period, m.period = busyPeriod, busyPeriod
@@ -262,7 +286,7 @@ func (q *Queue) missingLedger(c contract.Checkin, reports map[string]contract.At
 
 func sameEnvironments(a, b map[string]contract.EnvironmentPreparation) bool {
 	return maps.EqualFunc(a, b, func(x, y contract.EnvironmentPreparation) bool {
-		return x.State == y.State && x.Detail == y.Detail && reflect.DeepEqual(x.RetryAt, y.RetryAt)
+		return x.State == y.State && x.Detail == y.Detail && x.Progress == y.Progress && reflect.DeepEqual(x.ProgressAt, y.ProgressAt) && reflect.DeepEqual(x.RetryAt, y.RetryAt)
 	})
 }
 
@@ -405,7 +429,7 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 			switch {
 			case r.Cause.LaunchFaultCode() != "":
 				outcome = contract.OutcomeJobFault
-			case r.Cause != nil && deviceState[r.Cause.Code]:
+			case r.Cause != nil && (deviceState[r.Cause.Code] || r.Cause.Code == contract.CauseEnvironmentNotReady):
 				outcome = contract.OutcomePlanned
 			}
 		}
@@ -511,7 +535,7 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 
 // admitStarts checks grants in plan order against the check-in that would
 // deliver them. Reconciliation and first offer share one custody write.
-func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, ready []string, reply *contract.CheckinReply) {
+func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, reply *contract.CheckinReply) {
 	pending := map[contract.AttemptRef]bool{}
 	var starts []contract.Directive
 	reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
@@ -551,12 +575,6 @@ func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, ready []
 		id := store.AttemptID(d.Ref)
 		a := w.attemptOr(id)
 		if !a.Executable() || !a.Live() {
-			continue
-		}
-		if a.Unsent && d.Launch.CacheOnly && d.Launch.Variant.MissingEnvironment(ready) != nil {
-			wa := w.attempt(id)
-			wa.Released = true
-			q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "environment", Code: contract.CauseEnvironmentNotReady}, nil)
 			continue
 		}
 		hold(a)
@@ -890,7 +908,7 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, mv *contract.MachineView)
 		l.Variant = vs[a.Variant]
 		ephemeral := s.WorkerData == contract.WorkerDataEphemeral
 		l.RetainEnvironment = ephemeral && l.Variant.RetainsPublicEnvironment(mv)
-		l.CacheOnly = l.Variant.PreparesBeforeGrant(ephemeral, mv)
+		l.CacheOnly = l.Variant.SharedGPUEnvironment() && (!ephemeral || l.RetainEnvironment) && l.Variant.MissingEnvironment(mv.Ready) == nil
 		l.Check = a.Prepare && l.Variant.Extension != ""
 		if len(s.ExtensionCheck) > 0 && l.Variant.Extension != "" {
 			l.Check, l.CheckOnly = true, true // `myce extension check`: qualify, run nothing else

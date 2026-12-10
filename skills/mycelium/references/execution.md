@@ -33,11 +33,22 @@ A sudden stop resumes from the last accepted generation.
 `advanced: {worker_data: ephemeral}` keeps a non-resumable job's staged
 source, inputs, models, environment, outputs, scratch and logs in a private
 attempt folder that the worker deletes after the queue accepts the result.
-Confirm deletion in `worker_data_deletions["ATTEMPT"]` of
-`myce status JOB_ID --json`: `machine`, `at`, the `removed` scopes and
-`verified: true`. The receipt arrives on the worker's next successful
-check-in; until it does, deletion is unconfirmed. Accepted queue files and
-logs follow their usual retention.
+On macOS and Linux, pinned uv locks and hashed requirements can reuse a
+shared image when uv resolves the packages to verified public HTTPS wheels.
+The job activates an attempt-private Linux overlay, filesystem clone, or
+full copy. Local dependencies, requirements with custom index directives,
+and source-only packages are prepared inside the attempt.
+GPU work can wait for a running background build of its environment. If
+that build fails, the job can receive a grant and prepare inside the attempt.
+
+Confirm deletion in `worker_data_deletions[ATTEMPT]` from
+`myce status JOB_ID --json`. The receipt includes `verified: true` and
+`removed` scopes. `retained_artifacts` identifies the retained environment
+and wheels, including verified downloads from a build that fell back to
+attempt-local preparation. `environment_view` reports the private view
+method and duration in nanoseconds. The receipt arrives on the worker's next
+successful check-in. Accepted queue files and logs follow their usual
+retention.
 
 ## Progress
 

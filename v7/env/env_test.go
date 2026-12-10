@@ -84,15 +84,24 @@ type sweeper struct {
 func (s *sweeper) Register(e contract.Evictable)            { s.registered = append(s.registered, e) }
 func (s *sweeper) SetNeeded(map[string]string)              {}
 func (s *sweeper) Trim(context.Context, string, bool) error { return nil }
-func (s *sweeper) Need(_ context.Context, _ string, b uint64) error {
+func (s *sweeper) Reserve(_ context.Context, _ string, b uint64) (contract.DiskReservation, error) {
 	s.needs = append(s.needs, b)
-	return nil
+	return copyReservation{}, nil
 }
+
+func (s *sweeper) ReserveBuild(ctx context.Context, _ string, b uint64, _ bool) (contract.DiskBuild, error) {
+	s.needs = append(s.needs, b)
+	return unmeteredBuild{ctx}, nil
+}
+
+type copyReservation struct{}
+
+func (copyReservation) Release() {}
 
 func newCache(t *testing.T) (*Cache, *execRunner, *sweeper) {
 	r, sw := &execRunner{}, &sweeper{}
-	c := New(t.TempDir(), sw, r).(*Cache)
-	if len(sw.registered) != 1 {
+	c := New(t.TempDir(), sw, r, contract.SystemClock{}).(*Cache)
+	if len(sw.registered) != 2 {
 		t.Fatal("cache not registered with the sweep")
 	}
 	return c, r, sw

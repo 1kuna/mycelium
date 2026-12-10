@@ -319,8 +319,8 @@ type machine struct {
 	starts      int
 	sessions    int
 
-	environments       map[string]contract.EnvironmentPreparation
-	publicEnvironments bool
+	environments     map[string]contract.EnvironmentPreparation
+	publicWheelViews bool
 }
 
 // held is one attempt on a machine double.
@@ -397,7 +397,7 @@ func (m *machine) checkin() contract.CheckinReply {
 func (m *machine) tryCheckin() (contract.CheckinReply, error) {
 	m.mu.Lock()
 	c := contract.Checkin{Machine: m.id, Session: m.session, PreviousSession: m.prev, Version: "v7-scenario",
-		Sample: m.sample(), Ready: m.ready, Prewarm: true, PublicEnvironments: m.publicEnvironments,
+		Sample: m.sample(), Ready: m.ready, Prewarm: true, PublicWheelViews: m.publicWheelViews,
 		Environments: m.environments, Cached: m.cached, Attempts: []contract.AttemptReport{}}
 	if !m.sentInv {
 		inv := m.k.inventory(m.id)

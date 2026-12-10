@@ -389,7 +389,7 @@ type ExtensionVariant struct {
 // equal keys build equal environments on equal targets.
 type EnvironmentRecipe struct {
 	Key              string            `json:"key" yaml:"-"`
-	PublicPackages   bool              `json:"public_packages,omitempty" yaml:"-"` // verified public lock, isolated from ordinary package caches
+	PublicPackages   bool              `json:"public_packages,omitempty" yaml:"-"` // legacy shared-package recipe, kept for rolling compatibility
 	Platform         string            `json:"platform" yaml:"-"`
 	Backend          string            `json:"backend,omitempty" yaml:"backend,omitempty"`
 	Environment      string            `json:"environment,omitempty" yaml:"environment,omitempty"`
@@ -407,7 +407,12 @@ type EnvironmentRecipe struct {
 	NodeLayerTargets []ExecutionTarget `json:"node_layer_targets,omitempty" yaml:"-"`
 	Launch           json.RawMessage   `json:"launch,omitempty" yaml:"-"`      // r6.77 internal; ignored by v7
 	Preparation      json.RawMessage   `json:"preparation,omitempty" yaml:"-"` // r6.77 internal; ignored by v7
+
+	// Candidate for wheel-only preparation and an attempt-owned view.
+	PublicWheelViews bool `json:"public_wheel_views,omitempty" yaml:"-"`
 }
+
+func (r EnvironmentRecipe) UsesPublicPackages() bool { return r.PublicPackages || r.PublicWheelViews }
 
 type ExtensionBaseline struct {
 	Input     string  `json:"input" yaml:"input"`

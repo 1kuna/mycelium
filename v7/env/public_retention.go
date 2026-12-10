@@ -1,0 +1,71 @@
+package env
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+
+	"mycelium/v7/contract"
+)
+
+const wheelUsesDir = "wheel-uses"
+
+// Record before publishing the wheel, so a crash or a later failed wheel
+// cannot leave an unaccounted download from this preparation.
+func (c *Cache) recordWheelUse(key, digest string) error {
+	dir := filepath.Join(c.root, wheelUsesDir, key)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, digest), nil, 0600)
+}
+
+// PublicRetention observes the recorded recipe and wheel identities at
+// deletion time, including wheels retained when the environment fell back.
+func PublicRetention(root, key string) (retained, artifacts []string, err error) {
+	if !wheelDigest.MatchString(key) {
+		return nil, nil, nil
+	}
+	root = filepath.Join(root, PublicCacheDir)
+	m, err := readMarker(filepath.Join(root, envsDir, key))
+	if err == nil && m.Key == key && m.Public && m.WheelRecordsChecked {
+		retained = append(retained, contract.RetainedPublicEnvironment)
+		artifacts = append(artifacts, "environment:sha256:"+key)
+	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, err
+	}
+	wheels, err := retainedWheelDigests(root, key)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(wheels) > 0 {
+		retained = append(retained, contract.RetainedPublicDownloads)
+		for _, digest := range wheels {
+			artifacts = append(artifacts, "wheel:sha256:"+digest)
+		}
+	}
+	return retained, artifacts, nil
+}
+
+func retainedWheelDigests(root, key string) ([]string, error) {
+	entries, err := os.ReadDir(filepath.Join(root, wheelUsesDir, key))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	var wheels []string
+	for _, entry := range entries {
+		digest := entry.Name()
+		if !wheelDigest.MatchString(digest) {
+			continue
+		}
+		info, err := os.Lstat(filepath.Join(root, publicWheelDir, digest))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		if info != nil && info.Mode().IsRegular() {
+			wheels = append(wheels, digest)
+		}
+	}
+	return wheels, nil
+}

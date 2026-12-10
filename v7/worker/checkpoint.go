@@ -6,10 +6,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 
 	"mycelium/v7/confine"
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 	"mycelium/v7/procenv"
 )
 
@@ -36,13 +38,22 @@ func (w *worker) restore(a *attempt) (uint64, error) {
 	if cp == nil {
 		return 0, a.pub.Restore(a.launchCtx, a.launch)
 	}
-	var total uint64
-	for _, ref := range cp.Files {
-		total += uint64(max(ref.SizeBytes, 0))
-	}
-	if err := w.cfg.Sweeper.Need(a.launchCtx, a.dirs.Checkpoint, total); err != nil {
+	block, err := localfs.AllocationUnit(a.dirs.Checkpoint)
+	if err != nil {
 		return 0, err
 	}
+	var total, budget uint64
+	for name, ref := range cp.Files {
+		bytes := uint64(max(ref.SizeBytes, 0))
+		total += min(bytes, math.MaxUint64-total)
+		budget += min(localfs.WriteBudget(bytes, block), math.MaxUint64-budget)
+		budget += min(uint64(strings.Count(name, "/"))*block, math.MaxUint64-budget)
+	}
+	reservation, err := w.cfg.Sweeper.Reserve(a.launchCtx, a.dirs.Checkpoint, budget)
+	if err != nil {
+		return 0, err
+	}
+	defer reservation.Release()
 	return total, a.pub.Restore(a.launchCtx, a.launch)
 }
 

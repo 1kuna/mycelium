@@ -130,7 +130,8 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		ID: m.rec.ID, Version: m.rec.Version, Inventory: m.rec.Inventory, Sample: m.sample, Role: m.rec.Inventory.Role,
 		Fresh: !m.lost && !m.lastSeen.IsZero() && elapsed <= allowance, Silent: m.lost || elapsed > silentAfter, Allowance: allowance,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: m.awaitingRAM(m.sample),
-		Prewarm: m.prewarm, PublicEnvironments: m.publicEnvironments, Environments: m.environments,
+		Prewarm: m.prewarm, PublicWheelViews: m.publicWheelViews, Environments: m.environments,
+		PublicCopyBytes: m.publicCopyBytes,
 	}
 	if v.Off == "" && m.rec.Leaving {
 		v.Off = "leaving"

@@ -40,7 +40,7 @@ func TestLargeBuildIsNotRefused(t *testing.T) {
 	}
 }
 
-func TestGPUBuildBesideSiblingWork(t *testing.T) {
+func TestGPUPlacementWaitsOnlyForAnActivePrewarm(t *testing.T) {
 	m := node("a", 16, 128, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24})
 	m.Prewarm = true
 	sib := cardJob("sib", "cuda", 1, 4, 16, 20)
@@ -48,8 +48,18 @@ func TestGPUBuildBesideSiblingWork(t *testing.T) {
 	j := cardJob("j", "cuda", 1, 4, 16, 20)
 	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env-cuda"}
 	p := planChecked(t, snapshot([]contract.MachineView{m}, sib, j))
+	if st := startOf(p, "j"); st == nil || !st.Prepare || p.Prewarm["a"] != nil {
+		t.Fatalf("an idle device should start the job with foreground preparation: %+v", p)
+	}
+	m.Environments = map[string]contract.EnvironmentPreparation{"env-cuda": {State: contract.EnvironmentBuilding, ProgressAt: &t0}}
+	p = planChecked(t, snapshot([]contract.MachineView{m}, sib, j))
 	if st := startOf(p, "j"); st != nil || len(p.Fences) != 0 || len(p.Stops) != 0 || p.Prewarm["a"] != j.Variants[0].Environment {
-		t.Fatalf("build must prepare without taking device room: %+v", p)
+		t.Fatalf("active prewarm must continue without taking device room: %+v", p)
+	}
+	m.Environments["env-cuda"] = contract.EnvironmentPreparation{State: contract.EnvironmentFailed}
+	p = planChecked(t, snapshot([]contract.MachineView{m}, sib, j))
+	if st := startOf(p, "j"); st == nil || !st.Prepare || p.Prewarm["a"] != nil {
+		t.Fatalf("failed background preparation must allow a foreground build: %+v", p)
 	}
 }
 
@@ -811,5 +821,27 @@ func TestScratchHoldRequestsWorkerReclamation(t *testing.T) {
 	p = planChecked(t, snapshot([]contract.MachineView{m}, j))
 	if startOf(p, j.ID) == nil || len(p.DiskNeed) != 0 {
 		t.Fatalf("after reclamation: starts %v, disk demand %v", p.Starts, p.DiskNeed)
+	}
+}
+
+func TestEphemeralViewCopyAddsToScratchAndReservesAcrossStarts(t *testing.T) {
+	m := node("a", 8, 64)
+	m.PublicWheelViews = true
+	m.PublicCopyBytes = map[string]uint64{"recipe": 5 * gb}
+	m.Sample.Disk[0].FreeBytes = 50 * gb
+	a, b := cpuJob("a", 2, 4), cpuJob("b", 2, 4)
+	for _, j := range []*contract.JobView{&a, &b} {
+		j.Ephemeral = true
+		j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "recipe", PublicWheelViews: true}
+		j.Variants[0].MinScratch = gb
+	}
+	p := planChecked(t, snapshot([]contract.MachineView{m}, a, b))
+	if len(p.Starts) != 1 || p.DiskNeed[m.ID] != 6*gb {
+		t.Fatalf("two 6 GiB demands on 10 GiB above the floor: starts=%v disk=%v", p.Starts, p.DiskNeed)
+	}
+	delete(m.PublicCopyBytes, "recipe")
+	p = planChecked(t, snapshot([]contract.MachineView{m}, a, b))
+	if len(p.Starts) != 2 {
+		t.Fatalf("both jobs fit when no copy is needed: starts=%v", p.Starts)
 	}
 }

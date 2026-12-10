@@ -36,16 +36,10 @@ func (p *pass) place(j *job) {
 	}
 	p.blockedHere(j, routes)
 	open := gateShared(routes)
-	var cold []*route
-	for _, r := range routes {
-		if r.missing != nil && r.ruled == "" && r.m.block == nil && (r.open() || r.block.Code == contract.ReasonWaitingForRoom) {
-			cold = append(cold, r)
-		}
-	}
-	open = slices.DeleteFunc(open, func(r *route) bool { return r.missing != nil })
+	open = slices.DeleteFunc(open, func(r *route) bool { return r.building })
 	var preparing *route
-	if len(cold) > 0 && !slices.ContainsFunc(open, (*route).startable) {
-		preparing = p.prewarm(j, cold)
+	if !slices.ContainsFunc(open, (*route).startable) {
+		preparing = p.prewarm(j, routes)
 	}
 	if limit, ok := p.s.Policy.Limits[j.v.Project]; ok && p.running[j.v.Project] >= limit {
 		p.out.Reasons[id] = p.reason(contract.ReasonProjectLimit, "", nil, fmt.Sprintf("%d running", limit))
@@ -226,6 +220,9 @@ func (p *pass) backlog(j *job) int {
 
 func (p *pass) start(j *job, r *route, why string) {
 	delete(p.out.Environments, j.v.ID)
+	if r.prepare {
+		p.foregroundRecipes(r.v)
+	}
 	cards := r.devices
 	if placement := r.placement(nil); placement != "" {
 		why = placement + "; " + why

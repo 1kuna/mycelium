@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,6 +25,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
 	"mycelium/v7/dev"
+	"mycelium/v7/env"
 	"mycelium/v7/files"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
@@ -457,22 +459,24 @@ func TestScenarioEphemeralWorkerData(t *testing.T) {
 }
 
 func TestScenarioEphemeralPublicEnvironmentReuse(t *testing.T) {
-	sandboxes := runtime.Sandboxes()
-	if !slices.Contains(sandboxes, "seatbelt") && !slices.Contains(sandboxes, "bwrap") {
-		t.Skip("this host cannot expose a read-only cache to a plain command")
+	if goruntime.GOOS != "darwin" && goruntime.GOOS != "linux" {
+		t.Skip("public environment views are available on macOS and Linux")
 	}
 	bin := t.TempDir()
 	uv := filepath.Join(bin, "uv")
 	if err := os.WriteFile(uv, []byte(`#!/bin/sh
 set -eu
-if [ "$1" = pip ]; then
-    mkdir -p "$UV_CACHE_DIR"
-    printf 'download\n' >> "$UV_CACHE_DIR/package"
-    printf 'locked package\n' > installed-package
-else
-    mkdir -p venv/bin venv/lib/python3.12/site-packages
-    touch venv/bin/python
-fi
+shift 2
+case "$1" in
+venv)
+    mkdir -p image/venv/bin image/venv/lib/python3.12/site-packages
+    touch image/venv/bin/python
+    printf 'home = /usr/bin\n' > image/venv/pyvenv.cfg
+    ;;
+export)
+    printf 'lock-version = "1.0"\ncreated-by = "uv"\npackages = []\n' > pylock.toml
+    ;;
+esac
 `), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -482,15 +486,15 @@ fi
 		Project: "proj", WorkerData: contract.WorkerDataEphemeral,
 		AllowedMachines: []string{"fake-1"},
 		Needs:           contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"fake"}}, MemoryGB: 1, HostMemoryGB: 1},
-		Environment: contract.Environment{Backend: "uv", Python: "3.12", LockFile: "requirements.txt",
-			Files: map[string][]byte{"requirements.txt": []byte("packaging==25.0\n")}},
+		Environment: contract.Environment{Backend: "uv", Python: "3.12", LockFile: "uv.lock",
+			Files: map[string][]byte{"uv.lock": []byte("version = 1"), "pyproject.toml": []byte("[project]")}},
 		Run: contract.RunSpec{Command: []string{"sh", "-ec", `
 			mkdir -p "$XDG_CACHE_HOME"
 			echo private > "$XDG_CACHE_HOME/data"
-			if (cp "$XDG_CACHE_HOME/data" "$MYCE_ENVIRONMENT_DIR/attempt-data") 2>/dev/null; then
-				exit 99
-			fi
-			cat "$MYCE_ENVIRONMENT_DIR/installed-package" "$XDG_CACHE_HOME/data" > result.txt
+			test "$VIRTUAL_ENV" = "$MYCE_ENVIRONMENT_DIR/venv"
+			test ! -e "$MYCE_ENVIRONMENT_DIR/attempt-data"
+			cp "$XDG_CACHE_HOME/data" "$MYCE_ENVIRONMENT_DIR/attempt-data"
+			cat "$VIRTUAL_ENV/pyvenv.cfg" "$MYCE_ENVIRONMENT_DIR/attempt-data" > result.txt
 		`, l.marker}},
 		Outputs: map[string]string{"result.txt": "result.txt"},
 	}
@@ -500,22 +504,27 @@ fi
 		j := l.submit(s)
 		l.eventually("first attempt finishes", 20*time.Second, func() bool { return l.job(j.ID).State.Terminal() })
 		j = l.job(j.ID)
-		if j.State != contract.StateSucceeded || j.Attempt != 1 || l.result(j) != "locked package\nprivate\n" {
+		if j.State != contract.StateSucceeded || j.Attempt != 1 || l.result(j) != "home = /usr/bin\nprivate\n" {
 			t.Fatalf("%s: unexpected reused result, state=%s attempt=%d code=%s", name, j.State, j.Attempt, j.DiagnosticCode)
 		}
 		l.eventually("deletion receipt accepted", 10*time.Second, func() bool {
 			return l.job(j.ID).WorkerDataDeletions[1].Verified
 		})
 		receipt := l.job(j.ID).WorkerDataDeletions[1]
-		if !slices.Equal(receipt.Retained, []string{"public_package_environment", "public_package_downloads"}) {
+		if !slices.Equal(receipt.Retained, []string{"public_package_environment"}) ||
+			len(receipt.RetainedArtifacts) != 1 || receipt.EnvironmentView == nil || receipt.EnvironmentView.Statement != "job ran against a private view" {
 			t.Fatalf("%s: deletion receipt = %+v", name, receipt)
 		}
 		if _, err := os.Stat(filepath.Join(m.node.StateRoot, "attempts", j.ID+"-1")); !os.IsNotExist(err) {
 			t.Fatalf("%s: attempt tree remains: %v", name, err)
 		}
 	}
-	data, err := os.ReadFile(filepath.Join(m.node.CacheRoot, "environments", "downloads", "public-uv", "package"))
-	if err != nil || string(data) != "download\n" {
-		t.Fatalf("the worker should download the public package once: %q, %v", data, err)
+	variants, err := env.Variants(s, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	image := filepath.Join(m.node.CacheRoot, "environments", env.PublicCacheDir, "envs-v2", variants[0].Environment.Key)
+	if _, err := os.Stat(filepath.Join(image, "attempt-data")); !os.IsNotExist(err) {
+		t.Fatalf("attempt wrote into shared environment: %v", err)
 	}
 }

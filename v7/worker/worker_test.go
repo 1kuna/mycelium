@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 	"mycelium/v7/files"
 	"mycelium/v7/plan"
 )
@@ -502,7 +503,7 @@ func TestRestartKeepsALaunchInEveryPhase(t *testing.T) {
 			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 			h.cycle()
 			<-h.runner.recorded
-			h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
+			h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget, contract.ReserveDisk) error { return nil }
 			upgraded := make(chan struct{})
 			go func() {
 				h.w.upgrade(h.ctx, &contract.ReleaseTarget{Version: "v7-next"})
@@ -541,6 +542,105 @@ func TestRestartKeepsALaunchInEveryPhase(t *testing.T) {
 				t.Fatalf("custody after the relaunch: %+v %v", recs, err)
 			}
 		})
+	}
+}
+
+func TestPrewarmFailureSuppressesRetryUntilRecipeIsUnneeded(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"tool failure", contract.ErrPublicEnvironmentBuild},
+		{"ineligible", contract.ErrPublicEnvironment},
+		{"cancelled", context.Canceled},
+		{"other build error", errors.New("cache key busy")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clock := contract.NewFakeClock(time.Unix(1_000_000, 0))
+				w := &worker{ctx: t.Context(), clock: clock, period: time.Second, wake: make(chan struct{}, 1),
+					cfg: Config{Envs: fakeEnvs{fail: tc.err}},
+					sample: contract.Sample{FreeCPUs: 1,
+						Pools: []contract.Pool{{Name: "ram", CapacityBytes: 1 << 30, FreeBytes: 1 << 30}}}}
+				recipe := contract.EnvironmentRecipe{Key: "recipe", PublicWheelViews: true}
+				reply := contract.CheckinReply{PrepareKey: recipe.Key, Recipe: &recipe, Needed: map[string]string{recipe.Key: "experiment"}}
+				apply := func(reply contract.CheckinReply) {
+					w.memoryAt = clock.Now()
+					w.applyPreparation(reply)
+					synctest.Wait()
+				}
+				apply(reply)
+				if state := w.prepFailures[recipe.Key]; state.State != contract.EnvironmentFailed || state.RetryAt != nil {
+					t.Fatalf("preparation failure: %+v", state)
+				}
+				<-w.wake // discard the check-in triggered by the failure
+				w.cfg.Envs = fakeEnvs{}
+				clock.Advance(time.Hour)
+				apply(reply)
+				if state := w.prepFailures[recipe.Key]; state.State != contract.EnvironmentFailed {
+					t.Fatalf("prewarm retried while the recipe was still needed: %+v", state)
+				}
+				apply(contract.CheckinReply{})
+				if _, exists := w.prepFailures[recipe.Key]; exists {
+					t.Fatal("failure persisted after the recipe was no longer needed")
+				}
+				apply(reply)
+				select {
+				case <-w.wake: // new build completed
+				default:
+					t.Fatal("worker did not report the completed build")
+				}
+				if _, exists := w.prepFailures[recipe.Key]; exists {
+					t.Fatal("a later prewarm of the recipe failed")
+				}
+			})
+		})
+	}
+}
+
+type fallbackEnvs struct{ fakeEnvs }
+
+func (e fallbackEnvs) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	if req.ViewRoot != "" {
+		return contract.Activation{}, contract.ErrPublicEnvironment
+	}
+	return e.fakeEnvs.Prepare(ctx, req)
+}
+
+func TestRestartSettlesFallbackInstallerBeforeRelaunch(t *testing.T) {
+	h := newHarness(t)
+	h.cycle()
+	dirs := attemptDirs(h.root, "job-1-1")
+	build := filepath.Join(dirs.Scratch, "environment", "envs-v2", strings.Repeat("a", 64))
+	if err := os.MkdirAll(build, 0700); err != nil {
+		t.Fatal(err)
+	}
+	installer := newProc(contract.AttemptRef{Job: "env-fixture"}, contract.AttemptDirs{Root: build}, h.ev)
+	h.runner.adopt[installer.Ref()] = installer
+	custody, err := json.Marshal(installer.Custody())
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := filepath.Join(build, ".myce-build-step.json")
+	if err := os.WriteFile(step, custody, 0600); err != nil {
+		t.Fatal(err)
+	}
+	l := *start(ref1).Launch
+	l.RetainEnvironment = true
+	l.Variant.Environment = &contract.EnvironmentRecipe{PublicWheelViews: true}
+	if err := writeRecord(h.root, record{Ref: ref1, Session: h.w.session, Launch: l,
+		Granted: h.clock.Now(), Dirs: dirs, PrivateData: true}); err != nil {
+		t.Fatal(err)
+	}
+	h.restart()
+	h.w.cfg.Envs = fallbackEnvs{}
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	if _, killed, _, _ := installer.state(); killed != 1 {
+		t.Fatalf("relaunched with an unaccounted fallback installer, stops=%d", killed)
+	}
+	if _, err := os.Stat(step); !os.IsNotExist(err) {
+		t.Fatalf("stopped installer left a custody file: %v", err)
 	}
 }
 
@@ -1316,10 +1416,11 @@ func TestUpgradeRetriesOnlyTransientFailures(t *testing.T) {
 		wantCalls int
 	}{
 		{&contract.APIError{Code: contract.CodeQueueStalled}, 2},
+		{&contract.CauseError{Cause: contract.Cause{Class: "storage_full"}}, 2},
 		{errors.New("artifact digest differs"), 1},
 	} {
 		calls := 0
-		w := &worker{cfg: Config{Version: "v1", Upgrade: func(context.Context, contract.ReleaseTarget) error {
+		w := &worker{cfg: Config{Version: "v1", Upgrade: func(context.Context, contract.ReleaseTarget, contract.ReserveDisk) error {
 			if calls++; calls == 1 {
 				return c.first
 			}
@@ -1558,9 +1659,9 @@ type recordingDiskSweep struct {
 	needed chan uint64
 }
 
-func (s recordingDiskSweep) Need(_ context.Context, _ string, want uint64) error {
+func (s recordingDiskSweep) Reserve(_ context.Context, _ string, want uint64) (contract.DiskReservation, error) {
 	s.needed <- want
-	return nil
+	return fakeDiskReservation{}, nil
 }
 
 func TestDiskPressureWakesMaintenanceBetweenHourlyPasses(t *testing.T) {
@@ -1597,4 +1698,113 @@ func TestDiskPressureWakesMaintenanceBetweenHourlyPasses(t *testing.T) {
 	h.api.push(contract.CheckinReply{DiskNeed: map[string]uint64{"root": 3 << 30}})
 	h.cycle()
 	awaitSweep(3 << 30)
+}
+
+func TestDeletionReceiptIncludesVerifiedWheelsAfterPublicFallback(t *testing.T) {
+	h := newHarness(t)
+	h.w.cfg.Node.CacheRoot = t.TempDir()
+	root := filepath.Join(h.w.cfg.Node.CacheRoot, "environments", "public")
+	key, verified, missing := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)
+	write := func(rel string) {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join("wheel-uses", key, verified))
+	write(filepath.Join("wheel-uses", key, missing))
+	write(filepath.Join("downloads", "public-wheels", verified))
+	a := h.w.newAttempt(contract.Launch{Ref: ref1}, record{
+		Ref: ref1, Session: h.w.session, PrivateData: true, PublicEnvironment: key,
+		Dirs: attemptDirs(h.w.cfg.Node.StateRoot, "job-1-1"),
+	})
+	h.w.finishDeletion(a)
+	got := a.rec.Deletion
+	if got == nil || !got.Verified || got.EnvironmentView != nil ||
+		!slices.Equal(got.Retained, []string{contract.RetainedPublicDownloads}) ||
+		!slices.Equal(got.RetainedArtifacts, []string{"wheel:sha256:" + verified}) {
+		t.Fatalf("unexpected partial download receipt: %+v", got)
+	}
+}
+
+func TestRestartPreservesLegacyDeletionScopes(t *testing.T) {
+	h := newHarness(t)
+	cfg := h.config()
+	cfg.Node.CacheRoot = t.TempDir()
+	legacyWheel := filepath.Join(cfg.Node.CacheRoot, "environments", env.PublicCacheDir, "downloads", "public-uv", "legacy.whl")
+	if err := os.MkdirAll(filepath.Dir(legacyWheel), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyWheel, []byte("wheel"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dirs := attemptDirs(cfg.Node.StateRoot, "job-1-1")
+	if err := makeDirs(dirs); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{contract.RetainedPublicEnvironment, contract.RetainedPublicDownloads}
+	if err := writeRecord(cfg.Node.StateRoot, record{Ref: ref1, Session: h.w.session, Dirs: dirs, PrivateData: true,
+		Deletion: &contract.DeletionReceipt{Retained: want}}); err != nil {
+		t.Fatal(err)
+	}
+	h.stop()
+	h.w.wg.Wait()
+
+	restarted, err := newWorker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.ctx = t.Context()
+	if err := restarted.recover(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	restarted.wg.Wait()
+	recs, err := readRecords(cfg.Node.StateRoot)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("recovered custody: %+v, %v", recs, err)
+	}
+	got := recs[0].Deletion
+	if got == nil || !got.Verified || !slices.Equal(got.Retained, want) {
+		t.Fatalf("verified receipt omitted legacy exclusions: %+v", got)
+	}
+	if _, err := os.Stat(legacyWheel); err != nil {
+		t.Fatalf("legacy cache: %v", err)
+	}
+	if _, err := os.Stat(dirs.Root); !os.IsNotExist(err) {
+		t.Fatalf("attempt tree: %v", err)
+	}
+}
+
+type prewarmCollisionEnvs struct {
+	fakeEnvs
+	fallback chan contract.EnvRequest
+}
+
+func (e prewarmCollisionEnvs) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	if req.PrivateRoot == "" {
+		return contract.Activation{}, contract.ErrEnvironmentPrewarming
+	}
+	e.fallback <- req
+	return e.fakeEnvs.Prepare(ctx, req)
+}
+
+func TestGrantedJobUsesAttemptEnvironmentOnPrewarmCollision(t *testing.T) {
+	h := newHarness(t)
+	fallback := make(chan contract.EnvRequest, 1)
+	h.w.cfg.Envs = prewarmCollisionEnvs{fallback: fallback}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.Variant.Environment = &contract.EnvironmentRecipe{Key: "recipe"}
+	})}})
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	select {
+	case req := <-fallback:
+		if req.CacheOnly || req.ViewRoot != "" || filepath.Base(req.PrivateRoot) != "environment" {
+			t.Fatalf("expected a build in the attempt's private environment: %+v", req)
+		}
+	default:
+		t.Fatal("attempt did not prepare in its private directory")
+	}
 }

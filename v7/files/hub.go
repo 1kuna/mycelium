@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -16,6 +17,7 @@ import (
 	"strings"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 const defaultHub = "https://huggingface.co"
@@ -35,8 +37,8 @@ func (s *Stager) model(ctx context.Context, m contract.ModelSnapshot, dir string
 		return "", 0, err
 	}
 	key := contract.ModelKey(m)
-	return s.tree(ctx, key, dir, 0, func(tmp string) (uint64, error) {
-		return s.hub.snapshot(ctx, m, tmp, func(n uint64) error { return s.need(ctx, s.root, n) })
+	return s.tree(ctx, key, dir, func(tmp string, reserve func(uint64) error) (uint64, error) {
+		return s.hub.snapshot(ctx, m, tmp, reserve)
 	})
 }
 
@@ -73,9 +75,9 @@ type sibling struct {
 
 // snapshot fetches the revision's selected files into dest. Large (LFS)
 // files are verified by the SHA-256 the hub lists; small files by their Git
-// blob SHA-1. need asks the sweep for the snapshot's room once its size is
+// blob SHA-1. reserve asks the sweep for the snapshot's room once its size is
 // known.
-func (h hub) snapshot(ctx context.Context, m contract.ModelSnapshot, dest string, need func(uint64) error) (uint64, error) {
+func (h hub) snapshot(ctx context.Context, m contract.ModelSnapshot, dest string, reserve func(uint64) error) (uint64, error) {
 	res, err := h.get(ctx, h.url("api", "models", m.Repo, "revision", m.Revision)+"?blobs=true")
 	if err != nil {
 		return 0, err
@@ -97,7 +99,11 @@ func (h hub) snapshot(ctx context.Context, m contract.ModelSnapshot, dest string
 		want[f] = true
 	}
 	var picked []sibling
-	var total uint64
+	var total, budget uint64
+	block, err := localfs.AllocationUnit(dest)
+	if err != nil {
+		return 0, err
+	}
 	for _, f := range info.Siblings {
 		if len(m.Files) > 0 && !want[f.Name] {
 			continue
@@ -107,11 +113,15 @@ func (h hub) snapshot(ctx context.Context, m contract.ModelSnapshot, dest string
 		}
 		want[f.Name] = false
 		picked = append(picked, f)
+		size := f.Size
 		if f.LFS != nil {
-			total += uint64(max(f.LFS.Size, 0))
-		} else {
-			total += uint64(max(f.Size, 0))
+			size = f.LFS.Size
 		}
+		if size < 0 || size == math.MaxInt64 {
+			return 0, mismatch(errors.New("the hub lists an invalid file size"))
+		}
+		total += min(uint64(size), math.MaxUint64-total)
+		budget += min(fileBudget(f.Name, uint64(size), block), math.MaxUint64-budget)
 	}
 	var missing []string
 	for _, name := range sortedKeys(want) {
@@ -125,7 +135,7 @@ func (h hub) snapshot(ctx context.Context, m contract.ModelSnapshot, dest string
 	if len(picked) == 0 {
 		return 0, nameInput("revision contains no files", mismatch(nil))
 	}
-	if err := need(total); err != nil {
+	if err := reserve(budget); err != nil {
 		return 0, err
 	}
 	for _, f := range picked {

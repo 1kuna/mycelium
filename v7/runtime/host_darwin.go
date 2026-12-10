@@ -29,6 +29,10 @@ import (
 
 const sandboxExec = "/usr/bin/sandbox-exec"
 
+func mountEnvironment([]string) error {
+	return fmt.Errorf("runtime: environment overlays require Linux")
+}
+
 // darwinHost groups attempts by session and confines them with Seatbelt.
 // macOS has no kernel memory containment: the RAM pool is uncontained and
 // the opt-in cap is enforced from readings.
@@ -137,9 +141,6 @@ func seatbeltProfile(pol policy) string {
 	b.WriteString("(version 1)\n(allow default)\n")
 	if pol.Mark != "" {
 		fmt.Fprintf(&b, "(deny mach-lookup (global-name %s))\n", strconv.Quote(pol.Mark))
-	}
-	for _, path := range pol.ReadOnly {
-		fmt.Fprintf(&b, "(deny file-write* (subpath %s))\n", strconv.Quote(path))
 	}
 	any := func(op string, paths []string) string {
 		var s strings.Builder
