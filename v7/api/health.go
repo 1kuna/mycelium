@@ -57,7 +57,7 @@ func healthOf(v contract.View) contract.HealthReport {
 		return m
 	}
 	for _, m := range v.Machines {
-		machine(m.ID)
+		machine(m.ID).row.DeviceMemoryUnavailable = m.Inventory.DeviceMemoryUnavailable
 	}
 	for _, s := range idleSpells(v) {
 		idle := &machine(s.machine).row.Idle

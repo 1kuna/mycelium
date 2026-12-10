@@ -270,7 +270,7 @@ func (p *pass) addOpportunities(out []opportunity, r *route, code, action string
 				a.idle = !slices.ContainsFunc(r.m.holders, func(h *holder) bool { return slices.Contains(h.devices, id) })
 				a.slack = r.m.slack("ram", nil) - r.host
 				if d.pool != nil {
-					a.slack = min(a.slack, r.m.slack(id, nil)-r.cardPeak(d.pool))
+					a.slack = min(a.slack, r.m.slack(id, nil)-r.cardPeak(d))
 				}
 			}
 			out = append(out, a)

@@ -72,11 +72,12 @@ func readPlan(path string) (*plan, error) {
 // launchStatus is what the launcher reports to the supervisor on fd 3, one
 // JSON line each: the moment main began (Started), then how it ended.
 type launchStatus struct {
-	Started  *time.Time `json:"started,omitempty"`
-	Code     int        `json:"code"`
-	Signaled bool       `json:"signaled,omitempty"`
-	Cause    string     `json:"cause,omitempty"` // private text; the log has it too
-	Fault    string     `json:"fault,omitempty"` // public code when Mycelium, not the command, ended the attempt
+	Started             *time.Time `json:"started,omitempty"`
+	Code                int        `json:"code"`
+	Signaled            bool       `json:"signaled,omitempty"`
+	DeviceMemoryLimited bool       `json:"device_memory_limited,omitempty"`
+	Cause               string     `json:"cause,omitempty"` // private text; the log has it too
+	Fault               string     `json:"fault,omitempty"` // public code when Mycelium, not the command, ended the attempt
 }
 
 // Public faults (contract.Exit.Cause).
@@ -220,6 +221,7 @@ func supervise(path string) int {
 	rec := exitRecord{Started: started}
 	if ended {
 		rec.Code, rec.Signaled, rec.Cause, rec.Fault = st.Code, st.Signaled, st.Cause, st.Fault
+		rec.DeviceMemoryLimited = st.DeviceMemoryLimited
 	} else {
 		rec.Code, rec.Cause, rec.Fault = exitCode(waitErr), "the confined launcher ended without a status", faultLauncher
 		if rec.Code == 0 {
@@ -228,7 +230,7 @@ func supervise(path string) int {
 	}
 	// Output still buffered from main reaches the log; a holder that escaped
 	// the launcher cannot keep the record from being written.
-	outR.SetReadDeadline(time.Now().Add(time.Second))
+	outR.SetReadDeadline(time.Now().Add(outputDrain))
 	<-copied
 	return finish(rec)
 }
@@ -269,6 +271,8 @@ func writeReserved(f *os.File, data []byte) error {
 	return err
 }
 
+const outputDrain = time.Second // drain buffered output without waiting on inherited descriptors
+
 // sidecarGrace bounds how long a sidecar may flush after TERM once main has
 // exited. Sidecars have no save path, so the grace buys only log output.
 const sidecarGrace = 5 * time.Second
@@ -294,9 +298,11 @@ func launch(path string) (int, error) {
 		return st.Code, nil
 	}
 	type running struct {
-		name string
-		cmd  *exec.Cmd
-		done chan struct{}
+		name      string
+		cmd       *exec.Cmd
+		done      chan struct{}
+		endedAt   time.Time
+		deviceOOM bool
 	}
 	var started []*running
 	start := func(m member) (*running, error) {
@@ -305,11 +311,42 @@ func launch(path string) (int, error) {
 			return nil, err
 		}
 		cmd := &exec.Cmd{Path: bin, Args: m.Argv, Env: m.Env, Dir: m.Dir, Stdout: os.Stdout, Stderr: os.Stdout, SysProcAttr: &syscall.SysProcAttr{Setpgid: true}}
+		var outR, outW *os.File
+		if len(p.DeviceMemoryLimits) != 0 {
+			outR, outW, err = os.Pipe()
+			if err != nil {
+				return nil, err
+			}
+			defer outW.Close()
+			cmd.Stdout, cmd.Stderr = outW, outW
+		}
 		if err := cmd.Start(); err != nil {
+			if outR != nil {
+				outR.Close()
+			}
 			return nil, err
 		}
 		r := &running{name: m.Name, cmd: cmd, done: make(chan struct{})}
-		go func() { cmd.Wait(); close(r.done) }()
+		var diagnostic chan time.Time
+		if outR != nil {
+			diagnostic = make(chan time.Time, 1)
+			go func() {
+				var tail allocatorOutput
+				io.Copy(io.MultiWriter(os.Stdout, &tail), outR)
+				diagnostic <- tail.deviceOOM()
+			}()
+		}
+		go func() {
+			cmd.Wait()
+			r.endedAt = time.Now()
+			if outR != nil {
+				outR.SetReadDeadline(r.endedAt.Add(outputDrain))
+				at := <-diagnostic
+				r.deviceOOM = !at.Before(r.endedAt.Add(-outputDrain)) && deviceOOMExit(cmd.ProcessState)
+				outR.Close()
+			}
+			close(r.done)
+		}()
 		started = append(started, r)
 		return r, nil
 	}
@@ -346,39 +383,39 @@ func launch(path string) (int, error) {
 		}
 		close(eof)
 	}()
-	fail := func(fault, cause string) (int, error) {
+	fail := func(fault, cause string, deviceOOM bool) (int, error) {
 		fmt.Fprintln(os.Stdout, "mycelium:", cause)
 		endAll()
-		return report(launchStatus{Code: 125, Cause: cause, Fault: fault})
+		return report(launchStatus{Code: 125, Cause: cause, Fault: fault, DeviceMemoryLimited: deviceOOM})
 	}
 
 	for _, m := range p.Members[:len(p.Members)-1] {
 		r, err := start(m)
 		if err != nil {
-			return fail(faultSidecar, fmt.Sprintf("sidecar %s did not start: %v", m.Name, err))
+			return fail(faultSidecar, fmt.Sprintf("sidecar %s did not start: %v", m.Name, err), false)
 		}
 		if m.Ready != "" {
-			if cause := awaitReady(m, r.done, eof, terms); cause != "" {
-				return fail(faultSidecar, cause)
+			if cause, exited := awaitReady(m, r.done, eof, terms); cause != "" {
+				return fail(faultSidecar, cause, exited && r.deviceOOM)
 			}
 		}
 	}
 	main, err := start(p.main())
 	if err != nil {
-		return fail(faultCommand, fmt.Sprintf("command did not start: %v", err))
+		return fail(faultCommand, fmt.Sprintf("command did not start: %v", err), false)
 	}
 	now := time.Now()
 	if data, err := json.Marshal(launchStatus{Started: &now}); err == nil {
 		status.Write(append(data, '\n'))
 	}
-	cause := ""
-	sidecarExit := make(chan string, 1)
+	var failedSidecar *running
+	sidecarExit := make(chan *running, 1)
 	for _, r := range started[:len(started)-1] {
 		go func(r *running) {
 			select {
 			case <-r.done:
 				select {
-				case sidecarExit <- "sidecar " + r.name + " exited before the command":
+				case sidecarExit <- r:
 				default:
 				}
 			case <-main.done:
@@ -395,10 +432,12 @@ func launch(path string) (int, error) {
 			} else {
 				syscall.Kill(-main.cmd.Process.Pid, syscall.SIGTERM)
 			}
-		case c := <-sidecarExit:
-			cause = c
-			fmt.Fprintln(os.Stdout, "mycelium:", c)
-			syscall.Kill(-main.cmd.Process.Pid, syscall.SIGTERM)
+		case r := <-sidecarExit:
+			if failedSidecar == nil {
+				failedSidecar = r
+				fmt.Fprintln(os.Stdout, "mycelium: sidecar "+r.name+" exited before the command")
+				syscall.Kill(-main.cmd.Process.Pid, syscall.SIGTERM)
+			}
 		case <-eof:
 			endAll()
 			if cooperative {
@@ -425,14 +464,24 @@ func launch(path string) (int, error) {
 		}
 		stopAll(syscall.SIGKILL)
 	}
-	st := launchStatus{Code: exitCode(main.cmd.ProcessState), Cause: cause}
-	if cause != "" {
-		st.Fault = faultSidecar
+	// A sidecar that ended first can race the main exit notification.
+	// Use the recorded exits, excluding sidecars stopped during cleanup.
+	if cooperative && failedSidecar == nil {
+		for _, r := range started[:len(started)-1] {
+			if r.endedAt.Before(main.endedAt) && (failedSidecar == nil || r.endedAt.Before(failedSidecar.endedAt)) {
+				failedSidecar = r
+			}
+		}
+	}
+	st := launchStatus{Code: exitCode(main.cmd.ProcessState), DeviceMemoryLimited: main.deviceOOM}
+	if failedSidecar != nil {
+		st.Cause, st.Fault = "sidecar "+failedSidecar.name+" exited before the command", faultSidecar
+		st.DeviceMemoryLimited = failedSidecar.deviceOOM
 	}
 	if ws, ok := main.cmd.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
 		st.Code, st.Signaled = 128+int(ws.Signal()), true
 	}
-	if cause != "" && st.Code == 0 {
+	if failedSidecar != nil && st.Code == 0 {
 		st.Code = 125
 	}
 	return report(st)
@@ -440,7 +489,7 @@ func launch(path string) (int, error) {
 
 // awaitReady polls a sidecar's readiness URL until it answers 2xx, the
 // sidecar exits, the supervisor goes, or the authored timeout passes.
-func awaitReady(m member, exited, eof <-chan struct{}, terms <-chan struct{}) string {
+func awaitReady(m member, exited, eof <-chan struct{}, terms <-chan struct{}) (string, bool) {
 	client := &http.Client{Timeout: time.Second}
 	deadline := time.After(m.ReadyTimeout)
 	for {
@@ -448,21 +497,71 @@ func awaitReady(m member, exited, eof <-chan struct{}, terms <-chan struct{}) st
 		if err == nil {
 			resp.Body.Close()
 			if resp.StatusCode/100 == 2 {
-				return ""
+				return "", false
 			}
 		}
 		select {
 		case <-exited:
-			return "sidecar " + m.Name + " exited before it was ready"
+			return "sidecar " + m.Name + " exited before it was ready", true
 		case <-eof:
-			return "supervisor gone"
+			return "supervisor gone", false
 		case <-terms:
-			return "attempt stopped before its sidecars were ready"
+			return "attempt stopped before its sidecars were ready", false
 		case <-deadline:
-			return fmt.Sprintf("sidecar %s not ready within %s", m.Name, m.ReadyTimeout)
+			return fmt.Sprintf("sidecar %s not ready within %s", m.Name, m.ReadyTimeout), false
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
+}
+
+// The dmem ABI has no failure counter. Use only the last nonblank
+// diagnostic written near the member's failed exit. A merged log can contain
+// recovered errors, output from surviving members, or a previous tree.
+type allocatorOutput struct {
+	line, last               []byte
+	truncated, lastTruncated bool
+	lineAt, lastAt           time.Time
+}
+
+func (a *allocatorOutput) Write(p []byte) (int, error) {
+	n, at := len(p), time.Now()
+	for len(p) != 0 {
+		part, rest, newline := bytes.Cut(p, []byte("\n"))
+		const maxLine = 4096
+		a.truncated = a.truncated || len(part) > maxLine-len(a.line)
+		a.line = append(a.line, part[:min(len(part), maxLine-len(a.line))]...)
+		if len(part) != 0 {
+			a.lineAt = at
+		}
+		if newline {
+			a.finishLine()
+		}
+		p = rest
+	}
+	return n, nil
+}
+
+func (a *allocatorOutput) finishLine() {
+	if a.truncated || len(bytes.TrimSpace(a.line)) != 0 {
+		a.last = append(a.last[:0], a.line...)
+		a.lastTruncated, a.lastAt = a.truncated, a.lineAt
+	}
+	a.line, a.truncated = a.line[:0], false
+}
+
+func (a *allocatorOutput) deviceOOM() time.Time {
+	a.finishLine()
+	if !a.lastTruncated && (bytes.Contains(a.last, []byte("ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY")) ||
+		bytes.Contains(a.last, []byte("UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY")) ||
+		bytes.Contains(a.last, []byte("XPU out of memory"))) {
+		return a.lastAt
+	}
+	return time.Time{}
+}
+
+func deviceOOMExit(ps *os.ProcessState) bool {
+	ws, ok := ps.Sys().(syscall.WaitStatus)
+	return ok && (ws.Exited() && ws.ExitStatus() != 0 || ws.Signaled() && ws.Signal() == syscall.SIGABRT)
 }
 
 // lookPath resolves a command with the member's own PATH.

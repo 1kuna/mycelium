@@ -22,7 +22,7 @@ type host interface {
 	renumbers(sandbox bool) bool
 	newGroup(p *plan) (group, *syscall.SysProcAttr, error)
 	openGroup(c contract.Custody, p *plan) (group, error)
-	devices(p *plan, pids []int, cuda computeMemory) (map[string]uint64, error) // device memory per Device.ID
+	devices(p *plan, g group, pids []int, cuda computeMemory) (map[string]uint64, error) // device memory per Device.ID
 }
 
 // group is an attempt's whole tree: a cgroup, or a session plus every
@@ -45,13 +45,14 @@ type group interface {
 // the worker that started the tree, and written over the record file it
 // reserved (pending until then) for one that adopts it.
 type exitRecord struct {
-	Pending  bool       `json:"pending,omitempty"`
-	Code     int        `json:"code"`
-	Signaled bool       `json:"signaled,omitempty"`
-	Cause    string     `json:"cause,omitempty"`
-	Fault    string     `json:"fault,omitempty"`
-	Started  *time.Time `json:"started,omitempty"` // when main began, if it did
-	At       time.Time  `json:"at"`
+	Pending             bool       `json:"pending,omitempty"`
+	Code                int        `json:"code"`
+	Signaled            bool       `json:"signaled,omitempty"`
+	DeviceMemoryLimited bool       `json:"device_memory_limited,omitempty"`
+	Cause               string     `json:"cause,omitempty"`
+	Fault               string     `json:"fault,omitempty"`
+	Started             *time.Time `json:"started,omitempty"` // when main began, if it did
+	At                  time.Time  `json:"at"`
 }
 
 // cause is the public cause of a fault the supervisor recorded.
@@ -206,7 +207,7 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 	var dev map[string]uint64
 	var derr error
 	if perr == nil {
-		dev, derr = p.host.devices(p.plan, pids, cuda)
+		dev, derr = p.host.devices(p.plan, p.g, pids, cuda)
 	}
 	for _, d := range p.plan.Devices {
 		if d.Guest {
@@ -319,6 +320,7 @@ func (p *process) watch(wait func() error) {
 	}
 	p.mu.Lock()
 	exit.OOM = p.capKilled || p.g.oomKilled()
+	exit.DeviceMemoryLimited = exit.DeviceMemoryLimited && !exit.OOM
 	// Read before the group goes: an allocation and a kernel kill between
 	// two samples leave no reading of the peak but this one.
 	exit.RAMPeak = max(p.capRAM, p.g.peak())
@@ -382,7 +384,7 @@ func (p *process) recordedExit() contract.Exit {
 			}
 			p.mu.Unlock()
 		}
-		return contract.Exit{Code: rec.Code, Signaled: rec.Signaled, Cause: rec.cause(), At: rec.At}
+		return contract.Exit{Code: rec.Code, Signaled: rec.Signaled, DeviceMemoryLimited: rec.DeviceMemoryLimited, Cause: rec.cause(), At: rec.At}
 	}
 	return contract.Exit{Code: -1, Signaled: true, Cause: &contract.Cause{Operation: "run", Class: "host", Code: contract.CauseExitUnknown}}
 }

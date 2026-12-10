@@ -83,6 +83,68 @@ func (l *logBuf) String() string {
 
 var attempts atomic.Int64
 
+func TestLauncherAttributesOnlyTheFailingMembersDeviceOOM(t *testing.T) {
+	const marker = "ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY"
+	for _, tc := range []struct {
+		name, main, sidecar string
+		want                bool
+	}{
+		{name: "main exit", main: "echo " + marker + " >&2; exit 1", want: true},
+		{name: "main abort", main: "ulimit -c 0; echo " + marker + " >&2; kill -ABRT $$", want: true},
+		{name: "sidecar exit terminates main", main: "while :; do sleep 1; done", sidecar: "sleep .1; echo " + marker + " >&2; exit 1", want: true},
+		{name: "recovered error", main: "echo " + marker + " >&2; echo unrelated failure >&2; exit 2"},
+		{name: "earlier error before a silent failure", main: "echo " + marker + " >&2; sleep 1.2; exit 2"},
+		{name: "successful fallback", main: "echo " + marker + " >&2; exit 0"},
+		{name: "surviving member's error", main: "sleep .1; exit 2", sidecar: "echo " + marker + " >&2; while :; do sleep 1; done"},
+		{name: "unrelated signal", main: "echo " + marker + " >&2; kill -TERM $$"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "plan.json")
+			command := func(name, script string) member {
+				return member{Name: name, Argv: []string{"/bin/sh", "-c", script}, Env: []string{"PATH=/usr/bin:/bin"}}
+			}
+			p := plan{Devices: []contract.Device{{ID: "xpu:0", Platform: "xpu"}}, DeviceMemoryLimits: map[string]uint64{"xpu:0": 4096}}
+			if tc.sidecar != "" {
+				p.Members = append(p.Members, command("helper", tc.sidecar))
+			}
+			p.Members = append(p.Members, command("", tc.main))
+			data, err := json.Marshal(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			cmd := exec.CommandContext(t.Context(), os.Args[0], childArg, "launch", path)
+			stdin, err := cmd.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stdin.Close()
+			cmd.ExtraFiles = []*os.File{w}
+			output, runErr := cmd.CombinedOutput()
+			w.Close()
+			var last launchStatus
+			dec := json.NewDecoder(r)
+			for dec.More() {
+				var st launchStatus
+				if err := dec.Decode(&st); err != nil {
+					t.Fatal(err)
+				}
+				last = st
+			}
+			if last.Started != nil || last.DeviceMemoryLimited != tc.want {
+				t.Fatalf("exit = %+v, want device OOM %v (wait %v, output %q)", last, tc.want, runErr, output)
+			}
+		})
+	}
+}
+
 func spec(t *testing.T, script string) contract.ProcessSpec {
 	t.Helper()
 	root, err := filepath.EvalSymlinks(t.TempDir())

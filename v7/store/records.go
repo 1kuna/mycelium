@@ -24,15 +24,16 @@ type Job struct {
 	Fingerprint  string            `json:"fingerprint,omitempty"`
 	Notify       string            `json:"notify,omitempty"` // completion target (--notify)
 
-	Attempt         int       `json:"attempt"`                // current attempt
-	LastGranted     int       `json:"last_granted,omitempty"` // previous high-water if custody returned to an earlier attempt
-	Starts          int       `json:"starts"`
-	Losses          int       `json:"losses"`
-	InfraRetries    int       `json:"infrastructure_retries"`
-	Preemptions     int       `json:"preemption_count"`
-	PlannedStops    int       `json:"planned_stops"`
-	LastPlannedStop time.Time `json:"last_planned_stop,omitzero"`
-	InteractiveTurn string    `json:"interactive_turn,omitempty"` // machine that yielded an interactive resident
+	Attempt                   int       `json:"attempt"`                // current attempt
+	LastGranted               int       `json:"last_granted,omitempty"` // previous high-water if custody returned to an earlier attempt
+	Starts                    int       `json:"starts"`
+	Losses                    int       `json:"losses"`
+	InfraRetries              int       `json:"infrastructure_retries"`
+	Preemptions               int       `json:"preemption_count"`
+	PlannedStops              int       `json:"planned_stops"`
+	LastPlannedStop           time.Time `json:"last_planned_stop,omitzero"`
+	InteractiveTurn           string    `json:"interactive_turn,omitempty"`             // machine that yielded an interactive resident
+	DeviceMemoryFailureBudget uint64    `json:"device_memory_failure_budget,omitempty"` // highest confirmed failed grant
 	// Refused counts each machine's deterministic launch refusals for this
 	// job (a failed build, a runner that can't start it) since its last
 	// start there.
@@ -105,24 +106,26 @@ type AppProgress struct {
 // Attempt is one grant of a job to a machine session. It stays live until
 // the worker proves exact release.
 type Attempt struct {
-	Ref           contract.AttemptRef              `json:"ref"`
-	Machine       string                           `json:"machine"`
-	Session       string                           `json:"session"`
-	Variant       int                              `json:"variant"`
-	VariantKey    string                           `json:"variant_key"`
-	Target        contract.ExecutionTarget         `json:"target"`
-	Devices       []string                         `json:"devices,omitempty"`
-	Whole         bool                             `json:"whole_devices,omitempty"` // holds its devices whole (contract.SharesDevice)
-	Unsent        bool                             `json:"unsent,omitempty"`        // first start directive has never been sent
-	GrantOrder    int                              `json:"grant_order,omitempty"`   // rank order among grants from one plan
-	Backfill      bool                             `json:"backfill,omitempty"`      // admitted as movable backfill behind a fence
-	Cores         float64                          `json:"cores"`
-	Expected      map[string]uint64                `json:"expected,omitempty"`
-	MemorySources map[string]contract.MemorySource `json:"memory_sources,omitempty"`
-	UnifiedMemory bool                             `json:"unified_memory,omitempty"`
-	Prepare       bool                             `json:"prepare,omitempty"`
-	Class         string                           `json:"class"`
-	Resumable     bool                             `json:"resumable,omitempty"`
+	Ref                 contract.AttemptRef              `json:"ref"`
+	Machine             string                           `json:"machine"`
+	Session             string                           `json:"session"`
+	Variant             int                              `json:"variant"`
+	VariantKey          string                           `json:"variant_key"`
+	Target              contract.ExecutionTarget         `json:"target"`
+	Devices             []string                         `json:"devices,omitempty"`
+	Whole               bool                             `json:"whole_devices,omitempty"` // holds its devices whole (contract.SharesDevice)
+	Unsent              bool                             `json:"unsent,omitempty"`        // first start directive has never been sent
+	GrantOrder          int                              `json:"grant_order,omitempty"`   // rank order among grants from one plan
+	Backfill            bool                             `json:"backfill,omitempty"`      // admitted as movable backfill behind a fence
+	Cores               float64                          `json:"cores"`
+	Expected            map[string]uint64                `json:"expected,omitempty"`
+	MemorySources       map[string]contract.MemorySource `json:"memory_sources,omitempty"`
+	EnforceDeviceMemory bool                             `json:"enforce_device_memory,omitempty"`
+	CappedDevices       []string                         `json:"capped_devices,omitempty"`
+	UnifiedMemory       bool                             `json:"unified_memory,omitempty"`
+	Prepare             bool                             `json:"prepare,omitempty"`
+	Class               string                           `json:"class"`
+	Resumable           bool                             `json:"resumable,omitempty"`
 
 	GrantedAt         time.Time                    `json:"granted_at"`
 	StartedAt         *time.Time                   `json:"started_at,omitempty"`

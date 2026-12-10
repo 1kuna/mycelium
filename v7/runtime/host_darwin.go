@@ -52,6 +52,9 @@ func detectSandboxes() []string {
 }
 
 func (darwinHost) admit(p *plan) error {
+	if len(p.DeviceMemoryLimits) != 0 {
+		return fmt.Errorf("runtime: macOS has no device memory controller")
+	}
 	p.Policy.Enforcer, p.Policy.Tool = "seatbelt", sandboxExec
 	id := make([]byte, 16)
 	rand.Read(id)
@@ -74,7 +77,7 @@ func readComputeMemory(context.Context) computeMemory { return computeMemory{} }
 
 func setOOMScore(int) error { return nil }
 
-func (darwinHost) devices(*plan, []int, computeMemory) (map[string]uint64, error) {
+func (darwinHost) devices(*plan, group, []int, computeMemory) (map[string]uint64, error) {
 	return nil, nil // unified: phys_footprint already counts Metal memory
 }
 

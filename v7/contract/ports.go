@@ -211,24 +211,25 @@ type Runner interface {
 }
 
 type ProcessSpec struct {
-	Target      ExecutionTarget
-	Ref         AttemptRef
-	Dirs        AttemptDirs
-	Command     []string
-	Workdir     string
-	Env         map[string]string // final job env; Runner removes MYCE_TOKEN again as a last guard
-	Sidecars    []Sidecar
-	Devices     []Device
-	Cores       float64
-	OOMScoreAdj int
-	MemoryLimit uint64
-	Isolation   string // "" | sandboxed | ci | unsandboxed
-	Network     bool
-	ReadRoots   []string
-	ExecRoots   []string
-	ReadOnly    []string // forbid writing these paths even without a full sandbox
-	Background  bool     // shared host: background priority (MY-62)
-	Logs        io.Writer
+	Target             ExecutionTarget
+	Ref                AttemptRef
+	Dirs               AttemptDirs
+	Command            []string
+	Workdir            string
+	Env                map[string]string // final job env; Runner removes MYCE_TOKEN again as a last guard
+	Sidecars           []Sidecar
+	Devices            []Device
+	Cores              float64
+	OOMScoreAdj        int
+	MemoryLimit        uint64
+	DeviceMemoryLimits map[string]uint64 // device ID -> required native allocator cap
+	Isolation          string            // "" | sandboxed | ci | unsandboxed
+	Network            bool
+	ReadRoots          []string
+	ExecRoots          []string
+	ReadOnly           []string // forbid writing these paths even without a full sandbox
+	Background         bool     // shared host: background priority (MY-62)
+	Logs               io.Writer
 	// Record, when set, makes the tree's custody durable. Start calls it once
 	// the tree's supervisor exists and before any job process runs; the job
 	// runs only after it returns nil, and an error ends the tree and Start.
@@ -264,12 +265,13 @@ type Custody struct {
 }
 
 type Exit struct {
-	Code     int
-	Signaled bool
-	OOM      bool   // kernel memory kill
-	RAMPeak  uint64 // the kernel's high-water of the tree's RAM charge at exit, page cache included (cgroup memory.peak), or the reading that crossed a cap Mycelium enforces; 0 where neither exists
-	Cause    *Cause // set when Mycelium, not the command, ended the tree (launcher or sidecar failure), or lost its exit
-	At       time.Time
+	Code                int
+	Signaled            bool
+	OOM                 bool   // kernel memory kill
+	DeviceMemoryLimited bool   // explicit device allocation failure under an installed cap
+	RAMPeak             uint64 // the kernel's high-water of the tree's RAM charge at exit, page cache included (cgroup memory.peak), or the reading that crossed a cap Mycelium enforces; 0 where neither exists
+	Cause               *Cause // set when Mycelium, not the command, ended the tree (launcher or sidecar failure), or lost its exit
+	At                  time.Time
 }
 
 // CauseExitUnknown is the host-class cause of an exit no record holds: the
@@ -323,20 +325,21 @@ type Environments interface {
 }
 
 type EnvRequest struct {
-	CacheOnly       bool   // refuse a missing recipe rather than building it
-	BackgroundRAM   uint64 // run a recipe only, in background priority, with this RAM limit
-	PrivateRoot     string // attempt-owned environments, downloads, extension setup and checks
-	Recipe          EnvironmentRecipe
-	Target          ExecutionTarget
-	Extension       *Extension
-	Check           bool          // run the variant's check (qualification) after building
-	Recheck         bool          // run the check even when a passed one is recorded (an extension check job)
-	CheckTimeout    time.Duration // bounds the check command itself; 0 = none
-	OOMScoreAdj     int
-	Devices         []Device // only these cards (#2832)
-	HostFingerprint string   // a CPU variant's check requalifies when it changes
-	Args            []string // an extension's job arguments
-	Logs            io.Writer
+	CacheOnly          bool   // refuse a missing recipe rather than building it
+	BackgroundRAM      uint64 // run a recipe only, in background priority, with this RAM limit
+	PrivateRoot        string // attempt-owned environments, downloads, extension setup and checks
+	Recipe             EnvironmentRecipe
+	Target             ExecutionTarget
+	Extension          *Extension
+	Check              bool          // run the variant's check (qualification) after building
+	Recheck            bool          // run the check even when a passed one is recorded (an extension check job)
+	CheckTimeout       time.Duration // bounds the check command itself; 0 = none
+	OOMScoreAdj        int
+	Devices            []Device // only these cards (#2832)
+	DeviceMemoryLimits map[string]uint64
+	HostFingerprint    string   // a CPU variant's check requalifies when it changes
+	Args               []string // an extension's job arguments
+	Logs               io.Writer
 	// JobEnv is the launching attempt's environment around an activation,
 	// the same one its command gets (procenv.Attempt). The check runs in it
 	// with the MYCE_CHECK_* variables on top, as r6.77 ran it (#2909).

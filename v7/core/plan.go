@@ -77,6 +77,7 @@ func (q *Queue) snapshot() contract.Snapshot {
 	for _, a := range q.attempts {
 		j := q.jobs[a.Ref.Job]
 		ra := contract.RunningAttempt{Ref: a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected,
+			EnforceDeviceMemory: a.EnforceDeviceMemory, CappedDevices: a.CappedDevices,
 			StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Stopping: q.stopping(a), Resumable: a.Resumable, Backfill: a.Backfill, LastSave: a.LastSave, Class: a.Class}
 		if a.Stop != nil {
 			ra.StopAt = a.Stop.At
@@ -154,7 +155,8 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	v := contract.JobView{
 		ID: j.ID, Project: s.Project, Class: s.Class, State: j.State, Queued: j.Queued, Deadline: s.Deadline,
 		StartBy: startBy(j, q.clock.Now()), GiveUpAt: s.GiveUpAt, Front: j.Front, Work: q.work(j), MemoryWork: memoryWork(j), Variants: q.variants[j.ID],
-		Inputs: q.inputKeys(j), Excluded: s.ExcludedMachines, Resumable: s.Resumable, Preemptible: s.Preemptible,
+		DeviceMemoryFailureBudget: j.DeviceMemoryFailureBudget,
+		Inputs:                    q.inputKeys(j), Excluded: s.ExcludedMachines, Resumable: s.Resumable, Preemptible: s.Preemptible,
 		PlannedStops: j.PlannedStops, LastPlannedStop: j.LastPlannedStop, Running: running,
 		WaitingSince: j.WaitingSince, InteractiveTurn: j.InteractiveTurn,
 		Ready:     s.After == nil || j.Dependency != nil && j.Dependency.State == "ready",
@@ -248,6 +250,11 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 func (q *Queue) apply(p contract.Plan) error {
 	err := q.tx(func(w *txn) error {
 		recordCapacityChanges(w, q.plan, p)
+		for _, id := range slices.Sorted(maps.Keys(p.DeviceMemoryExhausted)) {
+			if j := w.job(id); j != nil && j.State == contract.StateQueued {
+				q.finish(w, j, contract.StateFailed, "memory_exceeds_fleet", p.DeviceMemoryExhausted[id])
+			}
+		}
 		for order, st := range p.Starts {
 			j, m := q.jobs[st.Job], q.machines[st.Machine]
 			wj := w.job(j.ID)
@@ -258,6 +265,7 @@ func (q *Queue) apply(p contract.Plan) error {
 				Ref: contract.AttemptRef{Job: j.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
 				Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, kind), Target: v.Target.On(kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
 				Expected: st.Expected, MemorySources: st.MemorySources, GrantOrder: order, Unsent: true, Backfill: st.Backfill, UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: j.Spec.Class, Resumable: j.Spec.Resumable, GrantedAt: w.now,
+				EnforceDeviceMemory: st.EnforceDeviceMemory, CappedDevices: st.CappedDevices,
 			}
 			w.attempts[store.AttemptID(a.Ref)] = a
 			wj.State = contract.StateRunning

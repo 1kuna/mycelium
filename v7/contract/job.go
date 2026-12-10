@@ -209,6 +209,9 @@ func (c *Cause) LaunchFaultCode() string {
 // peak (memory v2 R4). The job moves and retries at the raised E (R5).
 const CauseMemoryOverExpected = "memory_over_expected"
 
+// CauseDeviceMemoryLimit marks a failed device allocation in a capped attempt.
+const CauseDeviceMemoryLimit = "device_memory_limit"
+
 type JobPause struct {
 	Reason string     `json:"reason"`
 	Until  *time.Time `json:"until,omitempty"`
@@ -326,8 +329,9 @@ type MemoryEnvelope struct {
 }
 
 type MemoryPoolCharge struct {
-	GiB    float64      `json:"gib"`
-	Source MemorySource `json:"source,omitempty"`
+	GiB      float64      `json:"gib"`
+	Source   MemorySource `json:"source,omitempty"`
+	Enforced bool         `json:"enforced,omitempty"` // native device limit
 }
 
 type AttemptStop struct {
@@ -594,6 +598,8 @@ var ErrStale = errors.New("request_stale")
 // checkpoint contract (its marker, a file it names missing, changed or not
 // a regular file), so it can never be published.
 var ErrCheckpointInvalid = errors.New("checkpoint generation is invalid")
+
+var ErrDeviceMemoryLimit = errors.New("device allocation failed under its enforced budget")
 
 // Error codes the consumer contract fixes (skill, Python client, and
 // docs/schemas/examples/error-*.json, which hold the exact bodies).

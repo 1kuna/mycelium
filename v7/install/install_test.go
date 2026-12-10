@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
@@ -26,6 +27,73 @@ import (
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 )
+
+func TestDeviceMemorySystemWorkerReinstall(t *testing.T) {
+	layout := Layout{Root: t.TempDir(), Home: "/home/worker", OS: "linux", Role: "worker"}
+	setup := Plan(layout, contract.NodeConfig{UnitEnv: "/home/worker/gpu.env"})
+	setup.SystemDmem = true
+	if err := setup.startDmem(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	reinstall := Plan(layout, setup.Node)
+	if !reinstall.SystemDmem || reinstall.Node.Slice != "myce-worker.service" {
+		t.Fatalf("reinstall dropped device-memory service setup")
+	}
+	helper, err := os.ReadFile(layout.systemUnit(dmemHelper))
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := setup.dmemUnits(1000)["myce-worker.service"]
+	for _, setting := range []string{"User=1000", "Wants=" + dmemHelper, "After=" + dmemHelper, "Slice=" + dmemSlice, "DelegateSubgroup=worker", "KillMode=process", "EnvironmentFile=/home/worker/gpu.env"} {
+		if !strings.Contains(worker, setting+"\n") {
+			t.Errorf("system worker is missing %s", setting)
+		}
+	}
+	if strings.Contains(string(helper), "EnvironmentFile") || !strings.Contains(string(helper), "sh /sys/fs/cgroup /sys/fs/cgroup/"+dmemSlice) {
+		t.Fatalf("privileged helper is outside the Mycelium slice or loads the worker environment")
+	}
+	if err := layout.stopDmem(t.Context()); err != nil || layout.dmemInstalled() {
+		t.Fatalf("remove system units: %v", err)
+	}
+}
+
+func TestDmemBootHelperEnablesParentBeforeSlice(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("systemd requires a Unix shell")
+	}
+	root := t.TempDir()
+	slice := filepath.Join(root, dmemSlice)
+	if err := os.Mkdir(slice, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(dir, file, contents string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(root, "cgroup.controllers", "cpu memory dmem")
+	write(slice, "cgroup.controllers", "cpu memory") // child has no controller on a clean boot
+	run := func() ([]byte, error) {
+		return exec.CommandContext(t.Context(), "/bin/sh", "-ec", dmemEnableScript, "sh", root, slice).CombinedOutput()
+	}
+	if out, err := run(); err == nil || !bytes.Contains(out, []byte("dmem unavailable")) {
+		t.Fatalf("unavailable controller was silent: %v %s", err, out)
+	}
+	check := func(dir string) {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(dir, "cgroup.subtree_control"))
+		if err != nil || string(data) != "+dmem" {
+			t.Fatalf("missing controller write: %q %v", data, err)
+		}
+	}
+	check(root)
+	write(slice, "cgroup.controllers", "cpu memory dmem")
+	if out, err := run(); err != nil {
+		t.Fatalf("delegation chain failed: %v %s", err, out)
+	}
+	check(slice)
+}
 
 const fleetToken = "fleet-secret-token-abc"
 

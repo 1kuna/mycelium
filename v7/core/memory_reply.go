@@ -2,6 +2,7 @@ package core
 
 import (
 	"maps"
+	"slices"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/store"
@@ -71,12 +72,19 @@ func attemptMemory(a *store.Attempt) contract.AttemptMemory {
 	if len(a.Expected) != 0 {
 		envelope := &contract.MemoryEnvelope{Machine: a.Machine, Enforcement: "scheduler",
 			HostGB: memoryGiB(a.Expected["ram"]), Pools: make(map[string]contract.MemoryPoolCharge, len(a.Expected))}
+		if a.EnforceDeviceMemory {
+			envelope.Enforcement = "cgroup-v2-dmem"
+			if len(a.CappedDevices) > 0 {
+				envelope.Enforcement = "mixed"
+			}
+		}
 		envelope.Source = a.MemorySources["ram"]
 		if envelope.Source == "" {
 			envelope.Source = "unknown" // grants made before provenance was stored
 		}
 		for pool, bytes := range a.Expected {
-			charge := contract.MemoryPoolCharge{GiB: memoryGiB(bytes), Source: a.MemorySources[pool]}
+			charge := contract.MemoryPoolCharge{GiB: memoryGiB(bytes), Source: a.MemorySources[pool],
+				Enforced: slices.Contains(a.Devices, pool) && contract.CapsDevice(a.EnforceDeviceMemory, a.CappedDevices, pool)}
 			envelope.Pools[pool] = charge
 			if pool != "ram" {
 				envelope.DeviceGB += charge.GiB
@@ -95,7 +103,7 @@ func attemptMemory(a *store.Attempt) contract.AttemptMemory {
 		switch {
 		case a.Cause.Operation == "stop":
 			kind = contract.StopCause(a.Cause.Code)
-		case a.Cause.Code == contract.CauseMemoryOverExpected || a.Cause.Code == "memory_killed":
+		case a.Cause.Code == contract.CauseMemoryOverExpected || a.Cause.Code == contract.CauseDeviceMemoryLimit || a.Cause.Code == "memory_killed":
 			kind = contract.StopMemory
 		case a.Cause.Code == "wall_time_exceeded":
 			kind = "wall_time"

@@ -69,6 +69,10 @@ func restrictSelf(pol policy) error {
 		}
 	} else {
 		handled = unix.LANDLOCK_ACCESS_FS_READ_FILE | unix.LANDLOCK_ACCESS_FS_READ_DIR
+		if pol.ProtectCgroup {
+			handled |= fsRights(abi) & (unix.LANDLOCK_ACCESS_FS_WRITE_FILE | unix.LANDLOCK_ACCESS_FS_TRUNCATE |
+				unix.LANDLOCK_ACCESS_FS_MAKE_DIR | unix.LANDLOCK_ACCESS_FS_REMOVE_DIR)
+		}
 		if abi >= 2 {
 			// Landlock refuses moving a file between folders (EXDEV) unless
 			// a rule grants REFER, whatever the ruleset handles; package

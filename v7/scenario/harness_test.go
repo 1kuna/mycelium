@@ -325,14 +325,16 @@ type machine struct {
 
 // held is one attempt on a machine double.
 type held struct {
-	ref    contract.AttemptRef
-	launch contract.Launch
-	phase  contract.AttemptPhase
-	cause  *contract.Cause
-	stop   *contract.Directive
-	began  *time.Time    // when its command began, as a worker stamps it; nil if refused
-	foot   uint64        // RAM footprint the double reports
-	run    time.Duration // run time its result reports; 0 = a minute
+	ref          contract.AttemptRef
+	launch       contract.Launch
+	phase        contract.AttemptPhase
+	cause        *contract.Cause
+	stop         *contract.Directive
+	began        *time.Time        // when its command began, as a worker stamps it; nil if refused
+	foot         uint64            // RAM footprint the double reports
+	deviceFoot   map[string]uint64 // explicit sample, otherwise its device grant
+	deviceActual map[string]uint64 // driver-wide sample after the attempt reading
+	run          time.Duration     // run time its result reports; 0 = a minute
 }
 
 func (f *fleet) join(k kind, id string) *machine {
@@ -360,8 +362,14 @@ func (m *machine) sample() contract.Sample {
 		footprint := map[string]uint64{"ram": a.foot}
 		for _, d := range a.launch.Devices {
 			if bytes, discrete := a.launch.Expected[d]; discrete {
-				cards[d] += bytes
+				if measured, ok := a.deviceFoot[d]; ok {
+					bytes = measured
+				}
 				footprint[d] = bytes
+				if actual, ok := a.deviceActual[d]; ok {
+					bytes = actual
+				}
+				cards[d] += bytes
 			}
 		}
 		readings = append(readings, contract.AttemptReading{Ref: a.ref, Footprint: footprint, HighWater: footprint, Clean: true})
@@ -378,7 +386,11 @@ func (m *machine) sample() contract.Sample {
 	for _, d := range m.k.devices {
 		if !d.Unified {
 			used := cards[d.ID] + m.deviceUsed[d.ID]
-			s.Pools = append(s.Pools, contract.Pool{Name: d.ID, CapacityBytes: d.MemoryBytes, FreeBytes: d.MemoryBytes - min(d.MemoryBytes, used)})
+			p := contract.Pool{Name: d.ID, CapacityBytes: d.MemoryBytes, FreeBytes: d.MemoryBytes - min(d.MemoryBytes, used)}
+			if d.MemoryEnforced {
+				p.DeviceMemoryEnforced, p.OwnersPeakBytes = true, m.deviceUsed[d.ID]
+			}
+			s.Pools = append(s.Pools, p)
 		}
 	}
 	return s

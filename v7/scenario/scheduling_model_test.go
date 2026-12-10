@@ -1,14 +1,222 @@
 package scenario
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"mycelium/v7/api"
 	"mycelium/v7/contract"
 )
+
+func TestEnforcedColdDeviceMemory(t *testing.T) {
+	const full = 32*gib - (1 << 20) // the driver itself uses 1 MiB
+	for _, enforced := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enforced=%t", enforced), func(t *testing.T) {
+			var card contract.Device
+			if err := json.Unmarshal(fmt.Appendf(nil, `{"id":"xpu:0","platform":"xpu","memory_bytes":%d,"memory_enforced":%t}`, 32*gib, enforced), &card); err != nil {
+				t.Fatal(err)
+			}
+			host := xpuHost
+			host.devices = []contract.Device{card}
+			f := newFleet(t, host)
+			m := f.machine("xpu-a")
+			m.deviceUsed = map[string]uint64{card.ID: 1 << 20}
+			xpu := func(name string, gb float64) contract.Spec {
+				s := sized(gpu(name, gb), 2)
+				s.Needs.Platform.Required = []string{"xpu"}
+				return s
+			}
+			resident := f.submit(xpu("resident", 16))
+			f.until("resident starts", m.runsAny(resident.ID))
+			// The resident releases VRAM after its footprint is read but
+			// before device free is sampled. The driver still needs 1 MiB.
+			m.attempt(resident.ID).deviceFoot = map[string]uint64{card.ID: 16 * gib}
+			m.attempt(resident.ID).deviceActual = map[string]uint64{card.ID: 0}
+			f.step()
+
+			notices := make(chan map[string]string, 4)
+			receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				notices <- map[string]string{"id": fmt.Sprint(body["delivery_id"]), "status": fmt.Sprint(body["status"])}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer receiver.Close()
+			allow := []string{receiver.Listener.Addr().(*net.TCPAddr).IP.String()}
+			if err := f.node.Queue.SetReceiver(f.ctx, "proj", "agent", contract.Receiver{URL: receiver.URL}); err != nil {
+				t.Fatal(err)
+			}
+			deliver := func() func() {
+				ctx, cancel := context.WithCancel(f.ctx)
+				done := make(chan error, 1)
+				go func() { done <- api.Deliver(ctx, f.node.Queue, "", allow, f.clock) }()
+				return func() {
+					cancel()
+					if err := <-done; err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			stopDelivery := deliver()
+			defer func() { stopDelivery() }()
+			spec := xpu("newcomer", 0)
+			spec.Project = "proj"
+			newcomer, err := f.c.Submit(f.ctx, spec, "agent")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !enforced {
+				f.step()
+				f.step()
+				if m.runs(newcomer.ID) || !m.runs(resident.ID) {
+					t.Fatal("an uncapped first run must wait behind the resident")
+				}
+				if err := m.exit(resident.ID, 0, nil); err != nil {
+					t.Fatal(err)
+				}
+				f.until("legacy cold attempt starts after release", m.runsAny(newcomer.ID))
+				if got := m.attempt(newcomer.ID).launch.Expected[card.ID]; got != full {
+					t.Fatalf("legacy grant = %d, want %d", got, full)
+				}
+				return
+			}
+			f.until("cold attempt starts beside resident", m.runsAny(newcomer.ID))
+			fail := func(want uint64) { failDeviceGrant(f, m, newcomer.ID, want) }
+			fail(full - 16*gib)
+			f.step()
+			if m.runs(newcomer.ID) || !m.runs(resident.ID) || m.stopped(resident.ID) != nil {
+				t.Fatal("retry must leave the resident's growth commitment in place")
+			}
+			if err := m.exit(resident.ID, 0, nil); err != nil {
+				t.Fatal(err)
+			}
+			for i, grant := range []uint64{2 * (full - 16*gib), full} {
+				f.until("memory retry starts", m.runsAny(newcomer.ID))
+				fail(grant)
+				if i == 1 {
+					stopDelivery()
+					f.restart()
+					stopDelivery = deliver()
+				}
+			}
+			f.until("capacity exhaustion settles", func() bool { return f.job(newcomer.ID).State.Terminal() })
+			j := f.job(newcomer.ID)
+			if j.DiagnosticCode != "memory_exceeds_fleet" || j.Losses != 0 || !strings.Contains(j.Reason, "Reduce device memory") {
+				t.Fatalf("terminal memory outcome: state=%s diagnostic=%s reason=%q losses=%d", j.State, j.DiagnosticCode, j.Reason, j.Losses)
+			}
+			select {
+			case notice := <-notices:
+				if notice["id"] != "job-completion/"+j.ID || notice["status"] != "failed" {
+					t.Fatalf("unexpected notification %v", notice)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("missing terminal completion")
+			}
+			f.step()
+			if len(notices) != 0 {
+				t.Fatal("duplicate completion")
+			}
+		})
+	}
+}
+
+func failDeviceGrant(f *fleet, m *machine, id string, want uint64) {
+	f.t.Helper()
+	a := m.attempt(id)
+	var got uint64
+	for _, card := range a.launch.Devices {
+		got += a.launch.Expected[card]
+	}
+	if got != want {
+		f.t.Fatalf("grant = %d, want %d", got, want)
+	}
+	err := m.c.Complete(f.ctx, contract.AttemptResult{Ref: a.ref, Machine: m.id, Session: m.session,
+		Outcome: contract.OutcomeJobFault, Cause: &contract.Cause{Operation: "run", Class: "job", Code: contract.CauseDeviceMemoryLimit},
+		Released: true, StartedAt: a.began, Peaks: map[string]contract.PoolPeak{"card": {Bytes: 4 * gib, Expected: got, Limited: true}}})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	a.phase = contract.PhaseExited
+}
+
+func TestDeviceMemoryRetryExcludesMaintenance(t *testing.T) {
+	small, large := xpuHost, xpuHost
+	small.devices = []contract.Device{{ID: "xpu:0", Platform: "xpu", MemoryBytes: 16 * gib, MemoryEnforced: true}}
+	large.name = "large"
+	large.devices = []contract.Device{{ID: "xpu:0", Platform: "xpu", MemoryBytes: 32 * gib, MemoryEnforced: true}}
+	f := newFleet(t, small, large)
+	m := f.machine("xpu-a")
+	f.hostOff(contract.HostOff{Machine: "large-b", Off: true, Reason: "service"})
+	s := sized(gpu("small-budget", 0), 2)
+	s.Needs.Platform.Required = []string{"xpu"}
+	j := f.submit(s)
+	f.until("first attempt", m.runsAny(j.ID))
+	failDeviceGrant(f, m, j.ID, 16*gib)
+	f.until("capacity exhaustion settles", func() bool { return f.job(j.ID).State.Terminal() })
+	if got := f.job(j.ID); got.DiagnosticCode != "memory_exceeds_fleet" || m.starts != 1 {
+		t.Fatalf("after exhausting the active host: diagnostic=%s starts=%d", got.DiagnosticCode, m.starts)
+	}
+}
+
+func TestDeviceMemoryRetryShardsByUsableReach(t *testing.T) {
+	host := xpuHost
+	host.devices = slices.Clone(host.devices)
+	for i := range host.devices {
+		host.devices[i].MemoryEnforced = true
+	}
+	f := newFleet(t, host)
+	m := f.machine("xpu-a")
+	m.deviceUsed = map[string]uint64{"xpu:0": 12 * gib, "xpu:1": 12 * gib}
+	s := sized(gpu("balanced-retry", 10), 2)
+	s.Needs.Platform.Required = []string{"xpu"}
+	s.Needs.GPU = &contract.GPUSelection{Shardable: true}
+	j := f.submit(s)
+	f.until("first attempt", m.runsAny(j.ID))
+	failDeviceGrant(f, m, j.ID, 10*gib)
+	f.until("larger retry", m.runsAny(j.ID))
+	launch := m.attempt(j.ID).launch
+	if !slices.Equal(launch.Devices, []string{"xpu:0", "xpu:1"}) || launch.Expected["xpu:0"] != 10*gib || launch.Expected["xpu:1"] != 10*gib {
+		t.Fatalf("retry grant: %v, expected %v", launch.Devices, launch.Expected)
+	}
+}
+
+func TestMixedShardCapsEnforceableSharedCard(t *testing.T) {
+	host := xpuHost
+	host.devices = slices.Clone(host.devices)
+	host.devices[0].MemoryEnforced = true
+	f := newFleet(t, host)
+	m := f.machine("xpu-a")
+	xpu := func(name string, gb float64) contract.Spec {
+		s := sized(gpu(name, gb), 2)
+		s.Needs.Platform.Required = []string{"xpu"}
+		return s
+	}
+	one := xpu("pinned-resident", 6)
+	one.Needs.GPU = &contract.GPUSelection{Devices: []string{"xpu:0"}}
+	one.RequirementReasons = map[string]string{"device": "exercise the shared card"}
+	resident := f.submit(one)
+	f.until("resident on the capped card", m.runsAny(resident.ID))
+	both := xpu("shard", 28)
+	both.Needs.GPU = &contract.GPUSelection{Shardable: true}
+	shard := f.submit(both)
+	f.until("mixed shard beside resident", m.runsAny(shard.ID))
+	l := m.attempt(shard.ID).launch
+	if !slices.Equal(l.Devices, []string{"xpu:0", "xpu:1"}) || !l.EnforceDeviceMemory ||
+		!slices.Equal(l.CappedDevices, []string{"xpu:0"}) || l.Expected["xpu:0"] != 14*gib {
+		t.Fatalf("mixed shard got cards %v and caps %v against %v", l.Devices, l.CappedDevices, l.Expected)
+	}
+}
 
 func TestColdGPUCardReach(t *testing.T) {
 	const driverBytes = 40 << 20

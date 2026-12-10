@@ -120,6 +120,7 @@ type worker struct {
 	retiredCaches []contract.RetiredCache
 	memoryAt      time.Time // when the last memory reading finished on this clock
 	owners        ownersPeak
+	deviceOwners  map[string]uint64 // unmanaged peak from readings with no attempt on the card
 	period        time.Duration
 	prevSession   string // the session the queue last bound; reported until a check-in carrying it succeeds
 	saved         bool   // this session is on disk for the next worker process
@@ -603,7 +604,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		}
 		w.mu.Lock()
 		defer w.mu.Unlock()
-		w.applyLocked(s, false, idle && generation == w.owners.generation)
+		w.applyLocked(s, false, idle && generation == w.owners.generation, generation == w.owners.generation)
 		return
 	}
 	// Small local files the job writes, read outside the lock. A file that
@@ -638,12 +639,12 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		}
 		f.a.checkpoint = f.checkpoint
 	}
-	w.applyLocked(s, true, idle && generation == w.owners.generation)
+	w.applyLocked(s, true, idle && generation == w.owners.generation, generation == w.owners.generation)
 }
 
 // applyLocked takes the sample's attempt readings and applies the owner
 // rule (on a full sample) and the memory rule.
-func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
+func (w *worker) applyLocked(s contract.Sample, full, idle, unchanged bool) {
 	w.memoryAt = w.clock.Now()
 	s.Pools, s.Attempts = slices.Clone(s.Pools), slices.Clone(s.Attempts)
 	hasRAM := false
@@ -652,6 +653,8 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 		if p.Name == "ram" {
 			hasRAM = true
 			p.OwnersPeakBytes = w.owners.observe(w.clock.Now(), *p, idle && len(w.attempts) == 0)
+		} else if p.DeviceMemoryEnforced {
+			w.observeDeviceOwners(p, unchanged)
 		}
 	}
 	if !hasRAM {

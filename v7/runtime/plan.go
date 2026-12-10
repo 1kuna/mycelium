@@ -19,15 +19,16 @@ import (
 // plan is everything the supervisor and launcher need, written to the
 // attempt root before the supervisor starts. Adopt reads it back.
 type plan struct {
-	Ref         contract.AttemptRef  `json:"ref"`
-	Dirs        contract.AttemptDirs `json:"dirs"`
-	Members     []member             `json:"members"` // sidecars in start order, then main (last)
-	Devices     []contract.Device    `json:"devices,omitempty"`
-	OOMScoreAdj int                  `json:"oom_score_adj,omitempty"`
-	MemoryLimit uint64               `json:"memory_limit,omitempty"`
-	Cores       float64              `json:"cores"`
-	Background  bool                 `json:"background,omitempty"`
-	Nice        bool                 `json:"nice,omitempty"` // the supervisor lowers its own priority before launching
+	Ref                contract.AttemptRef  `json:"ref"`
+	Dirs               contract.AttemptDirs `json:"dirs"`
+	Members            []member             `json:"members"` // sidecars in start order, then main (last)
+	Devices            []contract.Device    `json:"devices,omitempty"`
+	OOMScoreAdj        int                  `json:"oom_score_adj,omitempty"`
+	MemoryLimit        uint64               `json:"memory_limit,omitempty"`
+	DeviceMemoryLimits map[string]uint64    `json:"device_memory_limits,omitempty"`
+	Cores              float64              `json:"cores"`
+	Background         bool                 `json:"background,omitempty"`
+	Nice               bool                 `json:"nice,omitempty"` // the supervisor lowers its own priority before launching
 	// LogStart is where this tree's output begins in the root's log, which
 	// earlier trees started in the same root (an environment build's steps)
 	// appended to first.
@@ -56,11 +57,12 @@ type policy struct {
 	Ports    []int    `json:"ports,omitempty"`
 
 	// Set by the host when it admits the plan.
-	Enforcer string   `json:"enforcer,omitempty"` // seatbelt | bwrap | landlock
-	Tool     string   `json:"tool,omitempty"`     // the confiner's absolute path, never looked up on the job's PATH
-	Nodes    []string `json:"nodes,omitempty"`    // sandbox: the attempt's device nodes
-	Mark     string   `json:"mark,omitempty"`     // seatbelt: the global name only this attempt's profile denies
-	Home     string   `json:"home,omitempty"`     // Seatbelt sandbox: the worker user's home, which the supervisor's empty environment does not name
+	Enforcer      string   `json:"enforcer,omitempty"`       // seatbelt | bwrap | landlock
+	Tool          string   `json:"tool,omitempty"`           // the confiner's absolute path, never looked up on the job's PATH
+	Nodes         []string `json:"nodes,omitempty"`          // sandbox: the attempt's device nodes
+	Mark          string   `json:"mark,omitempty"`           // seatbelt: the global name only this attempt's profile denies
+	ProtectCgroup bool     `json:"protect_cgroup,omitempty"` // deny writes as well as reads to the delegated controls
+	Home          string   `json:"home,omitempty"`           // Seatbelt sandbox: the worker user's home, which the supervisor's empty environment does not name
 }
 
 func (p *plan) hasDevice(platform string) bool {
@@ -171,7 +173,8 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 		return out
 	}
 
-	p := &plan{Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit, Cores: s.Cores, Background: s.Background, Exe: exe}
+	p := &plan{Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit,
+		DeviceMemoryLimits: s.DeviceMemoryLimits, Cores: s.Cores, Background: s.Background, Exe: exe}
 	for _, sc := range s.Sidecars {
 		env := clone(base)
 		for k, v := range sc.Env {

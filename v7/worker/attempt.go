@@ -198,6 +198,26 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	if cause != nil {
 		return w.refuse(a, cause, nil)
 	}
+	var deviceLimits map[string]uint64
+	if l.EnforceDeviceMemory {
+		unavailable := &contract.Cause{Operation: "launch", Class: "host", Code: "device_memory_unavailable"}
+		if len(devices) == 0 {
+			return w.refuse(a, unavailable, nil)
+		}
+		deviceLimits = make(map[string]uint64, len(devices))
+		for _, d := range devices {
+			if !contract.CapsDevice(l.EnforceDeviceMemory, l.CappedDevices, d.ID) {
+				continue
+			}
+			if !d.MemoryEnforced || l.Expected[d.ID] == 0 {
+				return w.refuse(a, unavailable, nil)
+			}
+			deviceLimits[d.ID] = l.Expected[d.ID]
+		}
+		if len(l.CappedDevices) > 0 && len(deviceLimits) != len(l.CappedDevices) {
+			return w.refuse(a, unavailable, nil)
+		}
+	}
 	if err := makeDirs(a.dirs); err != nil {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}, err)
 	}
@@ -254,7 +274,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		host := w.inventory.Fingerprint
 		w.mu.Unlock()
 		req := contract.EnvRequest{Target: l.Variant.Target, Extension: l.Extension, Check: l.Check, Devices: devices, CacheOnly: l.CacheOnly,
-			HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: attemptEnv, OOMScoreAdj: l.OOMScoreAdj}
+			DeviceMemoryLimits: deviceLimits, HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: attemptEnv, OOMScoreAdj: l.OOMScoreAdj}
 		if a.rec.PrivateData && !l.RetainEnvironment {
 			req.PrivateRoot = filepath.Join(a.dirs.Scratch, "environment")
 		}
@@ -266,6 +286,17 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		}
 		began := w.clock.Now()
 		if act, err = w.cfg.Envs.Prepare(a.launchCtx, req); err != nil {
+			if l.EnforceDeviceMemory && errors.Is(err, contract.ErrDeviceMemoryLimit) {
+				if res, stopped := w.interrupted(a); stopped {
+					return res
+				}
+				w.mu.Lock()
+				a.phase = contract.PhaseExited
+				res := w.baseResult(a)
+				w.mu.Unlock()
+				markDeviceMemoryFailure(&res, l, "qualification")
+				return &res
+			}
 			if l.CheckOnly && a.launchCtx.Err() == nil {
 				return w.checked(a, began, err)
 			}
@@ -291,23 +322,24 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		command, sidecars = act.Command, act.Sidecars
 	}
 	spec := contract.ProcessSpec{
-		Target:      l.Variant.Target,
-		Ref:         a.ref,
-		Dirs:        a.dirs,
-		Command:     command,
-		Workdir:     wd,
-		Env:         attemptEnv(act),
-		Sidecars:    sidecars,
-		Devices:     devices,
-		Cores:       l.Cores,
-		OOMScoreAdj: l.OOMScoreAdj,
-		MemoryLimit: l.MemoryLimit,
-		Isolation:   l.Variant.Isolation,
-		Network:     l.Variant.Network,
-		ReadRoots:   withRoot(w.cfg.Node.ReadRoots, act.Dir),
-		ExecRoots:   withRoot(w.cfg.Node.ExecRoots, act.Dir),
-		Background:  w.cfg.Node.Role == "interactive",
-		Logs:        a.spool,
+		Target:             l.Variant.Target,
+		Ref:                a.ref,
+		Dirs:               a.dirs,
+		Command:            command,
+		Workdir:            wd,
+		Env:                attemptEnv(act),
+		Sidecars:           sidecars,
+		Devices:            devices,
+		Cores:              l.Cores,
+		OOMScoreAdj:        l.OOMScoreAdj,
+		MemoryLimit:        l.MemoryLimit,
+		DeviceMemoryLimits: deviceLimits,
+		Isolation:          l.Variant.Isolation,
+		Network:            l.Variant.Network,
+		ReadRoots:          withRoot(w.cfg.Node.ReadRoots, act.Dir),
+		ExecRoots:          withRoot(w.cfg.Node.ExecRoots, act.Dir),
+		Background:         w.cfg.Node.Role == "interactive",
+		Logs:               a.spool,
 	}
 	if l.RetainEnvironment {
 		cache := filepath.Join(w.cfg.Node.CacheRoot, "environments")
@@ -454,11 +486,18 @@ func (w *worker) devicesFor(a *attempt) ([]contract.Device, *contract.Cause) {
 	for _, other := range w.attempts {
 		// A tree let go holds its cards until it exits (an XPU tree drains cooperatively).
 		holds := other.phase != contract.PhaseExited && other.phase != contract.PhaseReleased && other.phase != contract.PhaseRefused && (!other.letGo || other.proc != nil)
-		if other != a && holds &&
-			!contract.SharesDevice(other.launch.WholeDevices, a.launch.WholeDevices) {
-			for _, id := range other.launch.Devices {
-				held[id] = true
+		if other == a || !holds {
+			continue
+		}
+		for _, id := range other.launch.Devices {
+			// Both trees must have a cap before sharing an enforceable
+			// device, including across an inventory or worker change.
+			i := slicesIndex(w.inventory.Devices, id)
+			capped := func(l contract.Launch) bool {
+				return contract.CapsDevice(l.EnforceDeviceMemory, l.CappedDevices, id)
 			}
+			held[id] = held[id] || !contract.SharesDevice(other.launch.WholeDevices, a.launch.WholeDevices) ||
+				i >= 0 && w.inventory.Devices[i].MemoryEnforced && (!capped(other.launch) || !capped(a.launch))
 		}
 	}
 	var out []contract.Device
@@ -571,6 +610,8 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		peak.Bytes, peak.Killed = max(peak.Bytes, exit.RAMPeak), true
 		peak.OverE = peak.Bytes > peak.Expected
 		res.Peaks["ram"] = peak
+	case exit.DeviceMemoryLimited && a.launch.EnforceDeviceMemory:
+		markDeviceMemoryFailure(&res, &a.launch, "run")
 	case exit.Cause != nil:
 		res.Outcome, res.Cause = contract.OutcomeJobFault, exit.Cause
 		if exit.Cause.Class == "host" {
@@ -594,7 +635,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	default: // the command's own failure: r6.77's command_exit cause, which clients read the code from
 		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "command", Class: "command_exit", ExitCode: res.ExitCode}
 	}
-	if a.pubDone != nil && !w.publishFinal(a, res.Outcome) {
+	if a.pubDone != nil && !w.publishFinal(a, &res) {
 		return nil
 	}
 	if res.Outcome == contract.OutcomeJobFault {
@@ -604,6 +645,18 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		return nil
 	}
 	return &res
+}
+
+func markDeviceMemoryFailure(res *contract.AttemptResult, l *contract.Launch, operation string) {
+	res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{
+		Operation: operation, Class: "job", Code: contract.CauseDeviceMemoryLimit}
+	pk := res.Peaks["card"]
+	pk.Expected = 0
+	for _, id := range l.Devices {
+		pk.Expected += min(l.Expected[id], ^uint64(0)-pk.Expected)
+	}
+	pk.Limited = true
+	res.Peaks["card"] = pk
 }
 
 // publishFinal publishes the save the job made on its way out, after exit
@@ -619,11 +672,12 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 // until the save is accepted or proven invalid. A result that ends the job
 // (success, the job's own failure) needs no save, so a local failure costs
 // only the save.
-func (w *worker) publishFinal(a *attempt, outcome contract.Outcome) bool {
+func (w *worker) publishFinal(a *attempt, res *contract.AttemptResult) bool {
 	if !w.awaitBound(a.ctx) {
 		return false
 	}
-	requeues := outcome == contract.OutcomePlanned || outcome == contract.OutcomeHostFault
+	requeues := res.Outcome == contract.OutcomePlanned || res.Outcome == contract.OutcomeHostFault ||
+		res.Cause != nil && res.Cause.Code == contract.CauseDeviceMemoryLimit
 	for {
 		err := w.retry(a, func() error { return a.pub.Final(a.ctx) })
 		switch {

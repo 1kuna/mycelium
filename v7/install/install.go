@@ -155,6 +155,7 @@ type Setup struct {
 	Token, Pin string
 	Identity   string // queue: the previous install's joining identity, carried over so existing pins keep matching
 	Manual     bool   // app-managed worker: load its service without starting it
+	SystemDmem bool   // use the system worker in the Mycelium-owned dmem slice
 }
 
 func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -166,6 +167,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	f := flag.NewFlagSet("install "+role, flag.ContinueOnError)
 	f.SetOutput(stderr)
 	dry := f.Bool("dry-run", false, "check and print the plan without changing anything")
+	var deviceMemory bool
 	root := f.String("root", "", "install under this directory instead of / (tests and previews)")
 	queue := f.String("queue", os.Getenv(contract.EnvQueue), "queue address")
 	n := contract.NodeConfig{Roles: []string{role}, Role: "node", FileRetention: 72 * time.Hour}
@@ -180,6 +182,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 			return nil
 		})
 	} else {
+		f.BoolVar(&deviceMemory, "device-memory", false, "use a dedicated systemd slice for enforced device memory (Linux)")
 		f.Float64Var(&n.ReserveGB, "reserve-host-memory-gb", 0, "host RAM the owner keeps for itself")
 		f.StringVar(&n.Role, "role", "node", "node, services, or interactive (a shared host that lends a slice, MY-45, MY-62)")
 		f.Float64Var(&n.SliceGB, "slice-gb", 0, "interactive host: the RAM slice it lends")
@@ -236,6 +239,12 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 	s := Plan(l, n)
 	s.Authorize(*queue, token, pin)
+	if isSet(f, "device-memory") {
+		s.SystemDmem = deviceMemory
+	}
+	if s.SystemDmem && (l.OS != "linux" || s.Node.Slice != "myce-worker.service" || os.Getuid() == 0) {
+		return errors.New("device-memory install requires Linux, a non-root worker account, and the default worker cgroup")
+	}
 	if role == "queue" && prev.legacy {
 		// The r6.77 queue's work lives in its database; v7 starts only from a
 		// finished, sealed import of it, never from an empty or partial one.
@@ -249,6 +258,15 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if *dry {
 		_, err := fmt.Fprint(stdout, s.Describe())
 		return err
+	}
+	if l.Root == "" && l.dmemInstalled() != s.SystemDmem {
+		st, err := queueHost(ctx, s.Node.Queue, token, pin, s.Node.Host)
+		if err != nil {
+			return fmt.Errorf("check worker custody before changing its cgroup: %w", err)
+		}
+		if st.Off == "" || !st.Quiescent {
+			return errors.New("put the worker in maintenance and wait for exact release before changing its cgroup")
+		}
 	}
 	slice := isSet(f, "slice-gb") && isSet(f, "slice-cores")
 	if role == "worker" && prev.legacy && (!isSet(f, "role") || s.Node.Role == "interactive" && !slice) {
@@ -568,7 +586,7 @@ func Plan(l Layout, n contract.NodeConfig) Setup {
 		// worker's own subgroup; KillMode=process keeps them across restarts.
 		n.Slice = filepath.Base(l.Unit())
 	}
-	return Setup{Layout: l, Node: n}
+	return Setup{Layout: l, Node: n, SystemDmem: l.dmemInstalled()}
 }
 
 // Authorize sets where the machine reaches the queue and its credential: a
@@ -583,8 +601,12 @@ func (s *Setup) Authorize(queue, token, pin string) {
 }
 
 func (s Setup) Describe() string {
+	unit := s.Unit()
+	if s.SystemDmem {
+		unit = s.systemUnit("myce-worker.service")
+	}
 	return fmt.Sprintf("%s %s: queue %s\n  config %s\n  token  %s (0600)\n  binary %s\n  unit   %s\n",
-		s.Role, s.Node.Host, s.Node.Queue, s.Config(), cmpOr(s.Node.JoiningFile, s.Node.Credentials), s.Binary(), s.Unit())
+		s.Role, s.Node.Host, s.Node.Queue, s.Config(), cmpOr(s.Node.JoiningFile, s.Node.Credentials), s.Binary(), unit)
 }
 
 // Apply writes the binary, credential, configuration and unit, then
@@ -611,6 +633,14 @@ func (s Setup) Apply(ctx context.Context) error {
 	}
 	if err := writeFile(s.Unit(), []byte(s.UnitText()), 0o644); err != nil {
 		return err
+	}
+	if s.SystemDmem {
+		return s.startDmem(ctx)
+	}
+	if s.dmemInstalled() {
+		if err := s.stopDmem(ctx); err != nil {
+			return err
+		}
 	}
 	return s.start(ctx)
 }
@@ -762,6 +792,9 @@ func (l Layout) stop(ctx context.Context) error {
 		return nil
 	}
 	if l.OS == "linux" {
+		if l.dmemInstalled() {
+			return l.stopDmem(ctx)
+		}
 		return Service(ctx, "systemctl", "--user", "disable", "--now", filepath.Base(l.Unit()))
 	}
 	return Service(ctx, "launchctl", "bootout", fmt.Sprintf("gui/%d/local.mycelium.%s", os.Getuid(), l.Role))

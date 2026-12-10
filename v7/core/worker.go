@@ -589,6 +589,12 @@ func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, ready []
 		expected[a.Ref] = a.Expected
 		if a.Whole {
 			exclusive[a.Ref] = a.Devices
+			return
+		}
+		for _, d := range m.rec.Inventory.Devices {
+			if d.MemoryEnforced && slices.Contains(a.Devices, d.ID) && !contract.CapsDevice(a.EnforceDeviceMemory, a.CappedDevices, d.ID) {
+				exclusive[a.Ref] = append(exclusive[a.Ref], d.ID)
+			}
 		}
 	}
 	for id := range q.attempts {
@@ -624,14 +630,33 @@ func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, ready []
 			reply.Directives = append(reply.Directives, d)
 			continue
 		}
+		shrinks := a.Unsent && coldDeviceGrantCouldShrink(a, sample, expected, exclusive)
 		delete(expected, a.Ref)
 		delete(exclusive, a.Ref)
-		if a.Unsent && grantOutgrewPool(a, sample) {
+		if a.Unsent && (shrinks || grantOutgrewPool(a, sample)) {
 			wa := w.attempt(id)
 			wa.Released = true
 			q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "grant", Code: "memory_reading_changed"}, nil)
 		}
 	}
+}
+
+// Only a never-sent cold grant may be resized. Test whether a smaller
+// device slice alone would make the grant fit before releasing it to replan.
+func coldDeviceGrantCouldShrink(a *store.Attempt, sample contract.Sample, expected map[contract.AttemptRef]map[string]uint64, exclusive map[contract.AttemptRef][]string) bool {
+	if !a.EnforceDeviceMemory || a.Whole || len(a.Devices) != 1 {
+		return false
+	}
+	card := a.Devices[0]
+	if a.MemorySources[card] != contract.MemoryCapacity || a.Expected[card] <= 1 {
+		return false
+	}
+	small := maps.Clone(a.Expected)
+	small[card] = 1
+	expected[a.Ref] = small
+	fits := sample.PoolsRoom(a.Ref, expected, exclusive)
+	expected[a.Ref] = a.Expected
+	return fits
 }
 
 // A grant never sent to a worker can be replaced when fresh readings
@@ -891,6 +916,7 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, mv *contract.MachineView)
 		SharedInputs: s.SharedInputs, Models: s.ModelSnapshots, Outputs: s.Outputs, KeepOnFailure: s.KeepOnFailure,
 		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData,
 		Extension: q.extensionFor(s), Args: s.Args,
+		EnforceDeviceMemory: a.EnforceDeviceMemory, CappedDevices: a.CappedDevices,
 		OOMScoreAdj: 1000,
 	}
 	if s.Class == "production" {

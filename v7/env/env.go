@@ -303,7 +303,7 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 	env[contract.EnvPlatform] = r.Target.Platform
 	env["PYTHONDONTWRITEBYTECODE"] = "1"
 	fmt.Fprintf(logs, "extension setup %s@%s: %s\n", x.Name, x.Version, strings.Join(argv, " "))
-	if _, err := c.exec(ctx, argv, cache, env, nil, nil, true, r.OOMScoreAdj, 0, logs, ""); err != nil {
+	if _, err := c.exec(ctx, argv, cache, env, nil, nil, true, r.OOMScoreAdj, 0, logs, "", nil); err != nil {
 		return fmt.Errorf("extension setup %s: %w", strings.Join(argv, " "), err)
 	}
 	rec, _ := json.Marshal(map[string]any{"argv": argv, "at": time.Now().UTC()})
@@ -485,7 +485,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 				return marker{}, fmt.Errorf("environment build: %w", err)
 			}
 		}
-		reading, err := c.exec(ctx, argv, dir, env, nil, nil, true, req.OOMScoreAdj, req.BackgroundRAM, logs, filepath.Join(dir, stepFile))
+		reading, err := c.exec(ctx, argv, dir, env, nil, nil, true, req.OOMScoreAdj, req.BackgroundRAM, logs, filepath.Join(dir, stepFile), nil)
 		if err != nil {
 			if req.BackgroundRAM == 0 && ctx.Err() == nil { // a failed foreground build starts clean
 				os.RemoveAll(dir)
@@ -575,7 +575,7 @@ func treeBytes(dir string) uint64 {
 // set, the step's custody is on disk there before the command runs (the
 // runtime holds it until then) and while it runs, for settle: a worker that
 // dies at any point leaves either a step settle finds or no step at all.
-func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[string]string, devices []contract.Device, sidecars []contract.Sidecar, network bool, oomScore int, backgroundRAM uint64, logs io.Writer, custody string) (contract.AttemptReading, error) {
+func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[string]string, devices []contract.Device, sidecars []contract.Sidecar, network bool, oomScore int, backgroundRAM uint64, logs io.Writer, custody string, deviceLimits map[string]uint64) (contract.AttemptReading, error) {
 	tmp := filepath.Join(dir, ".tmp")
 	if err := os.MkdirAll(tmp, 0700); err != nil {
 		return contract.AttemptReading{}, err
@@ -584,7 +584,7 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 	spec := contract.ProcessSpec{Ref: contract.AttemptRef{Job: "env-" + rand.Text()[:12]},
 		Dirs: contract.AttemptDirs{Root: dir, Work: dir, Tmp: tmp, Scratch: tmp}, Command: argv, Workdir: dir,
 		Env: env, Devices: devices, Sidecars: sidecars, Network: network, OOMScoreAdj: oomScore, Logs: logs,
-		Background: backgroundRAM > 0, MemoryLimit: backgroundRAM}
+		Background: backgroundRAM > 0, MemoryLimit: backgroundRAM, DeviceMemoryLimits: deviceLimits}
 	if spec.Background {
 		spec.Env["ONEAPI_DEVICE_SELECTOR"] = "*:cpu"
 		spec.Env["HIP_VISIBLE_DEVICES"] = ""
@@ -614,6 +614,9 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 		return contract.AttemptReading{}, ctx.Err()
 	}
 	reading, _ := p.Reading()
+	if exit.DeviceMemoryLimited {
+		return reading, contract.ErrDeviceMemoryLimit
+	}
 	if exit.Code != 0 || exit.Signaled {
 		return reading, fmt.Errorf("exit %d", exit.Code)
 	}
@@ -703,7 +706,10 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 		ctx, cancel = context.WithTimeout(ctx, r.CheckTimeout)
 		defer cancel()
 	}
-	if _, err = c.exec(ctx, argv, work, env, r.Devices, act.Sidecars, false, r.OOMScoreAdj, 0, logs, ""); err != nil {
+	if _, err = c.exec(ctx, argv, work, env, r.Devices, act.Sidecars, false, r.OOMScoreAdj, 0, logs, "", r.DeviceMemoryLimits); err != nil {
+		if errors.Is(err, contract.ErrDeviceMemoryLimit) {
+			return err
+		}
 		return fail(fmt.Errorf("qualification check failed: %w", err))
 	}
 	actual, err := os.ReadFile(env[contract.EnvCheckOutput])

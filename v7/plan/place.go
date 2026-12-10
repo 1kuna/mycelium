@@ -30,6 +30,16 @@ func (p *pass) place(j *job) {
 		return
 	}
 	routes := p.routes(j)
+	if deviceRetryExhausted(j, routes) {
+		detail := fmt.Sprintf("device allocation failed under its %s grant and no eligible route can increase it. Reduce device memory use or batch size and resubmit",
+			gib(clampBytes(j.v.DeviceMemoryFailureBudget)))
+		if p.out.DeviceMemoryExhausted == nil {
+			p.out.DeviceMemoryExhausted = map[string]string{}
+		}
+		p.out.DeviceMemoryExhausted[id] = detail
+		p.out.Reasons[id] = p.reason(contract.ReasonNeedsYou, "", nil, detail)
+		return
+	}
 	if detail, all := ruledEverywhere(routes); all {
 		p.out.Reasons[id] = p.reason(contract.ReasonCantRunAnywhere, "", nil, detail)
 		return
@@ -135,6 +145,19 @@ func (p *pass) place(j *job) {
 	}
 }
 
+// deviceRetryExhausted uses the same sizing and lane checks as placement.
+// Occupied and briefly silent hosts can recover within the check-in
+// allowance. Maintenance, disabled devices and lost hosts provide no reach.
+func deviceRetryExhausted(j *job, routes []*route) bool {
+	return j.v.DeviceMemoryFailureBudget != 0 && !slices.ContainsFunc(routes, func(r *route) bool {
+		m := r.m.v
+		if r.ruled != "" || m.Off != "" || m.Silent && !m.Fresh {
+			return false
+		}
+		return r.block == nil || r.block.Code != contract.ReasonMachineOff && r.block.Code != contract.ReasonOwnerBusy
+	})
+}
+
 // ruledEverywhere reports a job every machine rules out, with what rules it
 // out ("can't run anywhere" is never scoped to one machine).
 func ruledEverywhere(routes []*route) (string, bool) {
@@ -230,7 +253,6 @@ func (p *pass) start(j *job, r *route, why string) {
 	if placement := r.placement(nil); placement != "" {
 		why = placement + "; " + why
 	}
-	p.take(j, r, cards)
 	expected := map[string]uint64{}
 	sources := map[string]contract.MemorySource{}
 	for name, n := range r.need(cards) {
@@ -248,8 +270,19 @@ func (p *pass) start(j *job, r *route, why string) {
 			sources[name] = source
 		}
 	}
+	var capped []string
+	for _, id := range cards {
+		if slices.ContainsFunc(r.cands, func(d *device) bool { return d.d.ID == id && d.d.MemoryEnforced }) {
+			capped = append(capped, id)
+		}
+	}
+	enforce := len(capped) != 0
+	if len(capped) == len(cards) {
+		capped = nil // the original all-card grant encoding
+	}
+	p.take(j, r, cards)
 	p.out.Starts = append(p.out.Starts, contract.Start{Job: j.v.ID, Machine: r.m.v.ID, Variant: r.vi, Devices: cards, Whole: r.wholeDev,
-		Backfill: r.backfill, Cores: r.cores, Expected: expected, MemorySources: sources, Prepare: r.prepare, Why: why})
+		Backfill: r.backfill, Cores: r.cores, Expected: expected, MemorySources: sources, EnforceDeviceMemory: enforce, CappedDevices: capped, Prepare: r.prepare, Why: why})
 	code, by := contract.ReasonStarting, p.soon(r.m)
 	if r.prepare {
 		code = contract.ReasonPreparing
@@ -342,7 +375,12 @@ func (r *route) placement(g gone) string {
 	if r.wholeDev {
 		card += " reserved whole"
 	} else if len(r.devices) > 0 {
-		card += " with " + gib(r.cardPeak(r.m.pools[r.devices[0]])) + " device memory"
+		for _, d := range r.cands {
+			if d.d.ID == r.devices[0] {
+				card += " with " + gib(r.cardPeak(d)) + " device memory"
+				break
+			}
+		}
 	} else if r.est.CardSource != contract.MemoryCapacity {
 		card += " with " + gib(r.card) + " device memory"
 	}

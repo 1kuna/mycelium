@@ -73,6 +73,9 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 	for _, m := range report.Machines {
 		fmt.Fprintf(&text, "\n%s  idle slot-hours %.2f defect / %.2f opportunity / %.2f legitimate\n",
 			m.ID, m.Idle.Defect, m.Idle.Opportunity, m.Idle.Legitimate)
+		if m.DeviceMemoryUnavailable {
+			fmt.Fprintln(&text, "  Device memory enforcement unavailable on one or more Xe cards.")
+		}
 		for _, state := range []string{contract.EnvironmentPending, contract.EnvironmentBuilding, contract.EnvironmentReady, contract.EnvironmentFailed} {
 			if n := m.Environments[state]; n > 0 {
 				fmt.Fprintf(&text, "  Environment %s for %d waiting %s.\n", state, n, plural(n, "job"))
