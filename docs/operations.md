@@ -323,7 +323,10 @@ memory and device requirements.
 sudo -n deploy/macos-job-pool.sh RELEASE_BINARY WORKER_USER SLOT_COUNT
 ```
 
-Run first-time provisioning with the pool-capable worker release installed.
+Before first-time provisioning, install the pool-capable worker release and
+drain with `myce host off --wait HOST`. Existing jobs finish with the Seatbelt
+profile they launched under, which may predate lease journal protection.
+Turn offers back on after provisioning with `myce host on HOST`.
 The installer creates the local job group, installs the root-owned helper,
 and publishes the account roster. Keep one-use accounts from earlier workers
 outside the roster because retained workspaces may still grant them access.

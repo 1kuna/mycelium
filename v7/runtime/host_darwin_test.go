@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -732,6 +733,37 @@ func TestDarwinPlainJobAdoptAfterWorkerRestart(t *testing.T) {
 	testAdoptAfterWorkerRestart(t, true)
 }
 
+func TestDarwinJobSlotWithheldWhenJournalAndMarkerWritesFail(t *testing.T) {
+	uid := uint32(1 << 30)
+	pool := &darwinJobPool{uids: []uint32{uid}, dir: t.TempDir()}
+	path := pool.leasePath(uid)
+	for _, name := range []string{path + ".tmp", path + ".unavailable"} {
+		if err := os.Mkdir(name, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { darwinSlotsUnavailable.Delete(path) })
+	err := writeDarwinJobLease(path, darwinJobLease{Key: "fixture"})
+	if err == nil {
+		t.Fatal("journal write unexpectedly succeeded")
+	}
+	if err := setDarwinJobAvailability(path, err); err == nil {
+		t.Fatal("failed journal write was not reported")
+	}
+	if err := os.Remove(path + ".unavailable"); err != nil {
+		t.Fatal(err)
+	}
+	if got := pool.unavailable(); got != 1 {
+		t.Fatalf("check-in counted the failed slot as usable: %d unavailable", got)
+	}
+	if err := setDarwinJobAvailability(path, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := pool.unavailable(); got != 0 {
+		t.Fatalf("repaired slot still unavailable: %d unavailable", got)
+	}
+}
+
 func TestDarwinPoolReusesCleanAccountAndFencesOldCustody(t *testing.T) {
 	pool, err := darwinPool()
 	if err != nil {
@@ -798,7 +830,29 @@ while [ ! -f finished ]; do /bin/sleep 0.02; done
 	if len(pool.uids) > 1 {
 		concurrent := spec(t, "exit 0")
 		concurrent.PlainPayload = true
+		// Cleanup holds the UID lock while it resets files. The next start
+		// must use an available account without waiting for that lock.
+		locked, unlock := make(chan struct{}), make(chan struct{})
+		release := sync.OnceFunc(func() { close(unlock) })
+		defer release()
+		lockResult := make(chan error, 1)
+		go func() {
+			lockResult <- withDarwinJobLease(pool.dir, after.JobUID, func(string, darwinJobLease) error {
+				close(locked)
+				<-unlock
+				return nil
+			})
+		}()
+		select {
+		case <-locked:
+		case err := <-lockResult:
+			t.Fatalf("could not hold the first account's lock: %v", err)
+		}
 		sibling := start(t, runner, concurrent)
+		release()
+		if err := <-lockResult; err != nil {
+			t.Fatal(err)
+		}
 		if sibling.(*process).plan.Policy.JobUID == after.JobUID {
 			t.Fatal("overlapping attempts shared a job account")
 		}

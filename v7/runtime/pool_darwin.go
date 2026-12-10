@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -21,6 +22,10 @@ const (
 	darwinRoster = darwinRootDir + "/job-pool"
 	darwinLeases = darwinRootDir + "/job-leases"
 )
+
+// A journal or marker write can fail on a full volume. Keep the refusal
+// visible to check-in even when the filesystem can't record it.
+var darwinSlotsUnavailable sync.Map // lease path -> true
 
 // The roster is installed by the administrator. Only the worker can write
 // leases, and one lease covers the whole account, including across exec and
@@ -89,12 +94,18 @@ func (r *Runner) DarwinJobSlots() (total, unavailable int) {
 	if err != nil || pool == nil {
 		return 0, 0
 	}
+	return len(pool.uids), pool.unavailable()
+}
+
+func (pool *darwinJobPool) unavailable() int {
+	unavailable := 0
 	for _, uid := range pool.uids {
-		if darwinJobUnavailable(pool.leasePath(uid)) {
+		path := pool.leasePath(uid)
+		if _, err := readDarwinJobLease(path); err != nil || darwinJobUnavailable(path) {
 			unavailable++
 		}
 	}
-	return len(pool.uids), unavailable
+	return unavailable
 }
 
 func (r *Runner) RepairDarwinJobSlots() error {
@@ -107,29 +118,23 @@ func (r *Runner) RepairDarwinJobSlots() error {
 	}
 	var failures error
 	for _, uid := range pool.uids {
-		if !darwinJobUnavailable(pool.leasePath(uid)) {
-			continue
-		}
-		err := pool.withLease(uid, func(path string, previous darwinJobLease) error {
-			// Recheck under the lease lock. An acquisition may already have
-			// repaired this account and assigned it to a new attempt.
-			if !darwinJobUnavailable(path) {
-				return nil
-			}
+		err := pool.tryLease(uid, func(path string, previous darwinJobLease) error {
 			if previous.Key != "" {
-				// An unarmed lease is only marked when the worker has
-				// abandoned launch and failed to return the account.
-				if previous.Leader != 0 {
-					idle, err := previous.canReclaim()
-					if err != nil || !idle {
-						return err
-					}
+				idle, err := previous.canReclaim()
+				if err != nil || !idle {
+					return err
 				}
 				return retireDarwinJobLease(path, uid, previous)
+			}
+			if !darwinJobUnavailable(path) {
+				return nil
 			}
 			_, err := readyDarwinJob(path, uid)
 			return err
 		})
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			continue
+		}
 		failures = errors.Join(failures, err)
 	}
 	return failures
@@ -140,6 +145,9 @@ func (pool *darwinJobPool) leasePath(uid uint32) string {
 }
 
 func darwinJobUnavailable(path string) bool {
+	if _, failed := darwinSlotsUnavailable.Load(path); failed {
+		return true
+	}
 	_, err := os.Stat(path + ".unavailable")
 	return !errors.Is(err, os.ErrNotExist)
 }
@@ -147,11 +155,13 @@ func darwinJobUnavailable(path string) bool {
 func setDarwinJobAvailability(path string, failure error) error {
 	marker := path + ".unavailable"
 	if failure != nil {
+		darwinSlotsUnavailable.Store(path, true)
 		return errors.Join(failure, os.WriteFile(marker, nil, 0600))
 	}
 	if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	darwinSlotsUnavailable.Delete(path)
 	return nil
 }
 
@@ -185,17 +195,14 @@ func (pool *darwinJobPool) acquire(p *plan) error {
 	if err != nil {
 		return err
 	}
+	if err := pool.reclaimAttempt(root); err != nil {
+		return darwinAccountUnavailable(err)
+	}
 	var failures error
 	for _, uid := range pool.uids {
-		err := pool.withLease(uid, func(path string, previous darwinJobLease) error {
-			if previous.Key != "" {
-				idle, err := previous.canReclaim()
-				if err != nil || !idle {
-					return err
-				}
-				if err := retireDarwinJobLease(path, uid, previous); err != nil {
-					return err
-				}
+		err := pool.tryLease(uid, func(path string, previous darwinJobLease) error {
+			if previous.Key != "" || darwinJobUnavailable(path) {
+				return nil
 			}
 			name, err := readyDarwinJob(path, uid)
 			if err != nil {
@@ -203,7 +210,7 @@ func (pool *darwinJobPool) acquire(p *plan) error {
 			}
 			lease := darwinJobLease{Key: rand.Text(), Root: root, Temp: temp, Worker: worker, WorkerBorn: born}
 			if err := writeDarwinJobLease(path, lease); err != nil {
-				return err
+				return setDarwinJobAvailability(path, err)
 			}
 			p.Policy.JobUser, p.Policy.JobUID, p.Policy.JobLease = name, uid, lease.Key
 			return nil
@@ -211,8 +218,42 @@ func (pool *darwinJobPool) acquire(p *plan) error {
 		if p.Policy.JobLease != "" {
 			return nil
 		}
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			continue
+		}
 		failures = errors.Join(failures, err)
 	}
+	return darwinAccountUnavailable(failures)
+}
+
+// Retrying custody for the same root must wait for its former lease. Cleanup
+// for any other root belongs to the exiting process or maintenance.
+func (pool *darwinJobPool) reclaimAttempt(root string) error {
+	for _, uid := range pool.uids {
+		previous, err := readDarwinJobLease(pool.leasePath(uid))
+		if err != nil || previous.Root != root {
+			continue
+		}
+		if err := pool.tryLease(uid, func(path string, lease darwinJobLease) error {
+			if lease.Root != root {
+				return nil
+			}
+			idle, err := lease.canReclaim()
+			if err != nil {
+				return err
+			}
+			if !idle {
+				return errors.New("previous plain macOS job lease still owns this attempt")
+			}
+			return retireDarwinJobLease(path, uid, lease)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func darwinAccountUnavailable(failures error) error {
 	return &contract.CauseError{
 		Cause: contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseDarwinJobAccountUnavailable},
 		Err:   failures,
@@ -220,6 +261,7 @@ func (pool *darwinJobPool) acquire(p *plan) error {
 }
 
 func retireDarwinJobLease(path string, uid uint32, lease darwinJobLease) error {
+	darwinSlotsUnavailable.Store(path, true)
 	err := resetDarwinJob(uid, lease)
 	if err == nil {
 		err = os.Remove(path)
@@ -253,36 +295,48 @@ func (lease darwinJobLease) canReclaim() (bool, error) {
 	return !live, err
 }
 
-func (pool *darwinJobPool) withLease(uid uint32, fn func(string, darwinJobLease) error) error {
-	return withDarwinJobLease(pool.dir, uid, fn)
+func (pool *darwinJobPool) tryLease(uid uint32, fn func(string, darwinJobLease) error) error {
+	return lockDarwinJobLease(pool.leasePath(uid), unix.LOCK_EX|unix.LOCK_NB, fn)
 }
 
 // The lock's inode is permanent. The journal can be atomically replaced
 // while all operations on the UID, including old custody, hold this lock.
 func withDarwinJobLease(dir string, uid uint32, fn func(string, darwinJobLease) error) error {
 	path := filepath.Join(dir, strconv.FormatUint(uint64(uid), 10))
+	return lockDarwinJobLease(path, unix.LOCK_EX, fn)
+}
+
+func lockDarwinJobLease(path string, flags int, fn func(string, darwinJobLease) error) error {
 	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
-		return err
+		return setDarwinJobAvailability(path, err)
 	}
 	defer lock.Close()
-	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
+	if err := unix.Flock(int(lock.Fd()), flags); err != nil {
 		return err
 	}
+	lease, err := readDarwinJobLease(path)
+	if err != nil {
+		return setDarwinJobAvailability(path, err)
+	}
+	return fn(path, lease)
+}
+
+func readDarwinJobLease(path string) (darwinJobLease, error) {
 	var lease darwinJobLease
 	raw, err := os.ReadFile(path)
 	if err == nil {
 		if err := json.Unmarshal(raw, &lease); err != nil {
-			return err
+			return darwinJobLease{}, err
 		}
 		if lease.Key == "" || !filepath.IsAbs(lease.Root) || !filepath.IsLocal(lease.Temp) || lease.Temp == "." ||
 			lease.Worker <= 0 || lease.WorkerBorn == "" || (lease.Leader == 0) != (lease.LeaderBorn == "") {
-			return errors.New("plain macOS job lease is incomplete")
+			return darwinJobLease{}, errors.New("plain macOS job lease is incomplete")
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+		return darwinJobLease{}, err
 	}
-	return fn(path, lease)
+	return lease, nil
 }
 
 func writeDarwinJobLease(path string, lease darwinJobLease) error {

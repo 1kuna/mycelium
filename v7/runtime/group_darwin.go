@@ -219,13 +219,20 @@ func (g *darwinUIDGroup) killOwned() error {
 
 func (g *darwinUIDGroup) close() {
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	// An old release can leave a one-use account for the administrator.
 	// Worker upgrades never mutate Open Directory.
 	if g.lease == "" || (g.leader != 0 && !g.empty) {
+		g.mu.Unlock()
 		return
 	}
-	err := g.own(func(path string, lease darwinJobLease) error {
+	g.empty = true
+	g.mu.Unlock()
+	// With the tree gone, sampling and process control can finish while
+	// filesystem cleanup holds only this UID's lease lock.
+	err := withDarwinJobLease(darwinLeases, g.uid, func(path string, lease darwinJobLease) error {
+		if g.lease != lease.Key {
+			return nil
+		}
 		return retireDarwinJobLease(path, g.uid, lease)
 	})
 	if err != nil {
