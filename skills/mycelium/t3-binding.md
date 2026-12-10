@@ -35,12 +35,16 @@ A name that isn't registered for the project is refused at submission.
 T3 wakes the bound thread on the parent job's final status after all pieces
 settle. The event carries `delivery_id`, `job_id`, `status` and
 `result_reference`; a failed job adds `diagnostic_code`, `reason` and `next`.
+`key` is no longer sent; correlate by `job_id`.
 On success, fetch verified output with `myce result JOB_ID --out DIR`.
 On failure, fix everything `reason` lists and resubmit with a new key and
 `--supersedes JOB_ID`. Replay with the same target and key.
 
 ## When delivery fails
 
-The queue retries until a 2xx response or for up to 72 hours. Duplicates and
-out-of-order delivery are possible, so deduplicate by `delivery_id` and
-correlate by `job_id`.
+The queue stops retrying once it saves a 2xx acknowledgement.
+Submission webhooks retry up to 72 hours from submission, and completion
+webhooks retry until the earlier of 72 hours from finish or the end of the
+job's result retention.
+Duplicates and out-of-order delivery are possible, so deduplicate by
+`delivery_id`.

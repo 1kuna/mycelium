@@ -20,7 +20,6 @@ import (
 )
 
 const (
-	notifySetting = contract.SettingNotifyDeliveries
 	healthSetting = "api.health.deliveries"
 	retryBase     = 5 * time.Second
 	retryMax      = time.Hour
@@ -38,16 +37,7 @@ func Deliver(ctx context.Context, q contract.Queue, hook string, allow []string,
 		q: q, dest: parseAllow(allow), clock: clock,
 		active: map[receiverKey]string{}, changed: make(chan struct{}, 1),
 	}
-	if err := loadSetting(ctx, q, notifySetting, &d.notify); err != nil {
-		return err
-	}
-	if d.notify == nil {
-		d.notify = map[string]contract.WebhookOutcome{}
-	}
-	if err := d.loadJobs(ctx); err != nil {
-		return err
-	}
-	seq := d.seq
+	seq := q.WebhookSequence()
 	events, err := q.Events(ctx, seq)
 	if err != nil {
 		return err
@@ -104,9 +94,6 @@ func Deliver(ctx context.Context, q contract.Queue, hook string, allow []string,
 			// Absorb a burst without starving finished POSTs or timers.
 			for n := 0; open; n++ {
 				seq = max(seq, e.Seq)
-				if e.Kind == "job" {
-					d.refresh = true
-				}
 				update = update || e.Kind == "job" || e.Kind == "submission" || e.Kind == "receiver"
 				if n == 63 {
 					break
@@ -122,7 +109,7 @@ func Deliver(ctx context.Context, q contract.Queue, hook string, allow []string,
 				if events, err = q.Events(ctx, seq); err != nil {
 					return err
 				}
-				d.refresh, update = true, true
+				update = true
 			}
 			select {
 			case healthWake <- struct{}{}:
@@ -166,19 +153,11 @@ type postedWebhook struct {
 }
 
 type deliverer struct {
-	q          contract.Queue
-	dest       destinations
-	clock      contract.Clock
-	seq        uint64
-	retention  time.Duration
-	refresh    bool
-	jobs       map[string]contract.Job
-	superseded map[string]bool
-
-	notify      map[string]contract.WebhookOutcome
-	notifyDirty bool
-	active      map[receiverKey]string // one in-flight POST per named receiver
-	unsaved     []postedWebhook        // completed POSTs the coordinator still owes to the store
+	q       contract.Queue
+	dest    destinations
+	clock   contract.Clock
+	active  map[receiverKey]string // one in-flight POST per named receiver
+	unsaved []postedWebhook        // completed POSTs the coordinator still owes to the store
 
 	mu       sync.Mutex
 	finished []postedWebhook // handed back by POST goroutines, under mu
@@ -202,22 +181,9 @@ func webhookFailures(ctx context.Context, q contract.Queue, v contract.View) (*c
 	if err != nil {
 		return nil, err
 	}
-	var outcomes map[string]contract.WebhookOutcome
-	if err := loadSetting(ctx, q, notifySetting, &outcomes); err != nil {
+	completions, err := q.FailedCompletions(ctx, v.At)
+	if err != nil {
 		return nil, err
-	}
-	superseded := map[string]bool{}
-	for _, j := range v.Jobs {
-		superseded[j.Spec.Supersedes] = true
-	}
-	var completions int
-	for _, j := range v.Jobs {
-		rec := outcomes[j.ID]
-		expires := completionExpiry(j, v.ResultRetention)
-		if rec.Failures > 0 && !rec.Delivered && j.State.Terminal() && !superseded[j.ID] &&
-			(expires.IsZero() || v.At.Before(expires)) {
-			completions++
-		}
 	}
 	if submissions == 0 && completions == 0 {
 		return nil, nil
@@ -231,22 +197,6 @@ func saveSetting(ctx context.Context, q contract.Queue, key string, value any) e
 		return err
 	}
 	return q.SetSetting(ctx, key, data)
-}
-
-func (d *deliverer) loadJobs(ctx context.Context) error {
-	view, err := d.q.WebhookView(ctx)
-	if err != nil {
-		return err
-	}
-	d.seq, d.refresh, d.retention = view.Seq, false, view.ResultRetention
-	d.jobs, d.superseded = map[string]contract.Job{}, map[string]bool{}
-	for _, j := range view.Jobs {
-		d.jobs[j.ID] = j
-		if j.Spec.Supersedes != "" {
-			d.superseded[j.Spec.Supersedes] = true
-		}
-	}
-	return nil
 }
 
 // flush is the shared write barrier. If a write fails, keep its exact
@@ -264,8 +214,7 @@ func (d *deliverer) flush(ctx context.Context) error {
 				return err
 			}
 		} else {
-			d.notify[post.hook.id] = post.outcome
-			if err := saveSetting(ctx, d.q, notifySetting, d.notify); err != nil {
+			if err := d.q.RecordCompletionDelivery(ctx, post.hook.id, post.outcome); err != nil {
 				return err
 			}
 		}
@@ -283,89 +232,12 @@ func earliest(a, b time.Time) time.Time {
 	return a
 }
 
-func completionExpiry(j contract.Job, retention time.Duration) time.Time {
-	if j.FinishedAt == nil {
-		return time.Time{}
-	}
-	if retention <= 0 || retention > contract.WebhookRetention {
-		retention = contract.WebhookRetention
-	}
-	return j.FinishedAt.Add(retention)
-}
-
-func (d *deliverer) completionHeads(ctx context.Context, now time.Time) (map[receiverKey]contract.Job, time.Time, error) {
-	heads := map[receiverKey]contract.Job{}
-	digests := map[receiverKey]string{}
-	var next time.Time
-	for _, j := range d.jobs {
-		expires := completionExpiry(j, d.retention)
-		if j.CompletionTarget == "" || !j.State.Terminal() || j.Batch != nil || d.superseded[j.ID] ||
-			d.notify[j.ID].Delivered || !expires.IsZero() && !now.Before(expires) || !settled(j, d.jobs) {
-			continue
-		}
-		key := receiverKey{j.Spec.Project, j.CompletionTarget}
-		if _, busy := d.active[key]; busy {
-			continue
-		}
-		outcome := d.notify[j.ID]
-		if outcome.RetryAt != nil && now.Before(*outcome.RetryAt) {
-			digest, ok := digests[key]
-			if !ok {
-				recv, err := d.receiver(ctx, key.project, key.name)
-				if err != nil {
-					return nil, next, err
-				}
-				if recv.Event != contract.EventSubmitted {
-					digest = recv.Digest()
-				}
-				digests[key] = digest
-			}
-			if outcome.Receiver == digest {
-				next = earliest(next, earliest(*outcome.RetryAt, expires))
-				continue
-			}
-		}
-		old, exists := heads[key]
-		// Earliest completion first. ID breaks ties when several jobs
-		// finished in one transaction.
-		if !exists || expires.Before(completionExpiry(old, d.retention)) || expires.Equal(completionExpiry(old, d.retention)) && j.ID < old.ID {
-			heads[key] = j
-		}
-	}
-	return heads, next, nil
-}
-
 func (d *deliverer) pass(ctx context.Context) (time.Time, error) {
 	var next time.Time
 	if err := d.flush(context.WithoutCancel(ctx)); err != nil {
 		return next, err
 	}
-	if d.refresh {
-		if err := d.loadJobs(ctx); err != nil {
-			return next, err
-		}
-	}
 	now := d.clock.Now()
-	for id := range d.notify {
-		j, ok := d.jobs[id]
-		if _, busy := d.active[receiverKey{j.Spec.Project, j.CompletionTarget}]; busy {
-			continue
-		}
-		// Result retention can grow again before the webhook window ends.
-		expires := completionExpiry(j, contract.WebhookRetention)
-		if !ok || !expires.IsZero() && !now.Before(expires) {
-			delete(d.notify, id)
-			d.notifyDirty = true
-			continue
-		}
-		next = earliest(next, expires)
-	}
-	if d.notifyDirty {
-		if err := saveSetting(ctx, d.q, notifySetting, d.notify); err != nil {
-			return next, err
-		}
-		d.notifyDirty = false
-	}
 	submissions, oldest, retry, err := d.q.SubmissionHeads(ctx, now)
 	if err != nil {
 		return next, err
@@ -384,19 +256,21 @@ func (d *deliverer) pass(ctx context.Context) (time.Time, error) {
 		}
 	}
 
-	completions, retry, err := d.completionHeads(ctx, now)
+	completions, retry, err := d.q.CompletionHeads(ctx, now)
 	if err != nil {
 		return next, err
 	}
 	next = earliest(next, retry)
 	hooks := map[receiverKey]webhook{}
-	for key, job := range completions {
+	for _, completion := range completions {
+		job := completion.Job
+		key := receiverKey{job.Spec.Project, job.CompletionTarget}
 		event := webhookEvent{ID: "job-completion/" + job.ID, Event: contract.EventCompleted, JobID: job.ID,
 			State: string(job.State), FinishedAt: job.FinishedAt, ResultReference: job.OutputRefs}
 		if job.State == contract.StateFailed {
 			event.DiagnosticCode, event.Reason, event.Next = job.DiagnosticCode, job.Reason, failureAction(job)
 		}
-		hooks[key] = webhook{receiverKey: key, id: job.ID, payload: event, expires: completionExpiry(job, d.retention), outcome: d.notify[job.ID]}
+		hooks[key] = webhook{receiverKey: key, id: job.ID, payload: event, expires: completion.Expires, outcome: completion.Outcome}
 	}
 	for _, sub := range submissions {
 		p := sub.Payload
@@ -540,20 +414,6 @@ func failureAction(j contract.Job) string {
 	default:
 		return "fix the reported cause and resubmit; see the job logs for more detail"
 	}
-}
-
-// settled: a fan-out parent that didn't succeed is delivered only when every
-// piece has ended (a child the view no longer holds has ended long ago).
-func settled(j contract.Job, jobs map[string]contract.Job) bool {
-	if j.FanOut == nil || j.State == contract.StateSucceeded {
-		return true
-	}
-	for _, c := range j.FanOut.Children {
-		if child, ok := jobs[c]; ok && !child.State.Terminal() {
-			return false
-		}
-	}
-	return true
 }
 
 func mapKeys[V any](m map[string]V) []string {

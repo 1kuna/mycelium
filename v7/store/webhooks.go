@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
@@ -38,66 +39,119 @@ func webhookTimeKey(at time.Time) string {
 	return strings.TrimSuffix(at.UTC().Format(time.RFC3339Nano), "Z")
 }
 
-func submissionDeliveryIndexes() []string {
+// A lane uses a retry range for normal delivery and a digest range for
+// backoff invalidated by a new registration. Keep creation time after retry
+// so the never-attempted range can seek directly to its oldest live row.
+type webhookLane struct {
+	table, index, keys, created, retry, digest, tie, filter string
+	args, filterArgs                                        []any
+}
+
+func (l webhookLane) seekQueries() (head, next string) {
+	pick := func(index, where string) string {
+		return "SELECT rowid AS candidate, " + l.created + " AS created, " + l.tie + " AS tie FROM " +
+			l.table + " INDEXED BY " + l.index + index + " WHERE " + l.keys + " AND " + where +
+			" AND " + l.created + " > :cutoff" + l.filter + " ORDER BY " + l.created + ", " + l.tie + " LIMIT 1"
+	}
+	choices := []string{
+		pick("_retry", l.retry+" IS NULL"),
+		pick("_retry", l.retry+" <= :now"),
+		pick("_digest", l.digest+" < :digest AND "+l.retry+" > :now"),
+		pick("_digest", l.digest+" > :digest AND "+l.retry+" > :now"),
+	}
+	for i, choice := range choices {
+		choices[i] = "SELECT * FROM (" + choice + ")"
+	}
+	head = "SELECT candidate FROM (" + strings.Join(choices, " UNION ALL ") + ") ORDER BY created, tie LIMIT 1"
+	// A retry for an expired or unsettled row can wake the sender early.
+	// Taking the first future index entry avoids walking ineligible rows.
+	next = "SELECT " + l.retry + " FROM " + l.table + " INDEXED BY " + l.index + "_retry WHERE " +
+		l.keys + " AND " + l.retry + " > :now ORDER BY " + l.retry + " LIMIT 1"
+	return head, next
+}
+
+func (t *Tx) webhookHead(l webhookLane, now, cutoff time.Time, digest string) (int64, time.Time, error) {
+	head, next := l.seekQueries()
+	args := append(l.args, sql.Named("now", webhookTimeKey(now)))
+	var row int64
+	headArgs := append(args, sql.Named("cutoff", webhookTimeKey(cutoff)), sql.Named("digest", digest))
+	err := t.tx.QueryRow(head, append(headArgs, l.filterArgs...)...).Scan(&row)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return row, time.Time{}, err
+	}
+	var retry string
+	err = t.tx.QueryRow(next, args...).Scan(&retry)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, time.Time{}, nil
+	}
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	at, err := time.Parse(time.RFC3339Nano, retry+"Z")
+	return 0, at, err
+}
+
+const submissionDigest = "coalesce(json_extract(data, '$.outcome.receiver'), '')"
+
+func submissionLane(target, class string) webhookLane {
+	lane := webhookLane{
+		table: SubmissionDeliveries, index: "submission_delivery_target", keys: submissionTarget + " = :target",
+		created: submissionTime, retry: submissionRetry, digest: submissionDigest, tie: "rowid",
+		args: []any{sql.Named("target", target)},
+	}
+	if class != "" {
+		lane.index = "submission_delivery_class"
+		lane.keys += " AND " + submissionClass + " = :class"
+		lane.args = append(lane.args, sql.Named("class", class))
+	}
+	return lane
+}
+
+func webhookIndexes(table, name, keys, retry, created, tie, digest, partial string) []string {
 	return []string{
-		"CREATE INDEX IF NOT EXISTS submission_delivery_target ON " + SubmissionDeliveries + "(" + submissionTarget + ")",
-		"CREATE INDEX IF NOT EXISTS submission_delivery_class ON " + SubmissionDeliveries + "(" + submissionTarget + ", " + submissionClass + ")",
-		"CREATE INDEX IF NOT EXISTS submission_delivery_time ON " + SubmissionDeliveries + "(" + submissionTime + ")",
-		"CREATE INDEX IF NOT EXISTS submission_delivery_failed ON " + SubmissionDeliveries + "(" + submissionTime + ") WHERE " + submissionFailed,
+		"CREATE INDEX IF NOT EXISTS " + name + "_retry ON " + table + "(" + keys + ", " + retry + ", " + created + tie + ")" + partial,
+		"CREATE INDEX IF NOT EXISTS " + name + "_digest ON " + table + "(" + keys + ", " + digest + ", " + retry + ", " + created + tie + ")" + partial,
 	}
 }
 
+func submissionDeliveryIndexes() []string {
+	indexes := []string{
+		"DROP INDEX IF EXISTS submission_delivery_target",
+		"DROP INDEX IF EXISTS submission_delivery_class",
+		"CREATE INDEX IF NOT EXISTS submission_delivery_time ON " + SubmissionDeliveries + "(" + submissionTime + ")",
+		"CREATE INDEX IF NOT EXISTS submission_delivery_failed ON " + SubmissionDeliveries + "(" + submissionTime + ") WHERE " + submissionFailed,
+	}
+	indexes = append(indexes, webhookIndexes(SubmissionDeliveries, "submission_delivery_target", submissionTarget, submissionRetry, submissionTime, "", submissionDigest, "")...)
+	return append(indexes, webhookIndexes(SubmissionDeliveries, "submission_delivery_class", submissionTarget+", "+submissionClass, submissionRetry, submissionTime, "", submissionDigest, "")...)
+}
+
 // SubmissionHeads returns the oldest due obligation per matching receiver,
-// the oldest row for expiry, and the earliest retry among receivers with
-// no due work. The receiver and class indexes bound each lookup to its lane.
+// the oldest row for expiry, and the next wake for receivers with no due work.
 func (t *Tx) SubmissionHeads(now time.Time) ([]contract.SubmissionDelivery, *contract.SubmissionDelivery, time.Time, error) {
 	var heads []contract.SubmissionDelivery
 	var nextRetry time.Time
-	cutoff := webhookTimeKey(now.Add(-contract.WebhookRetention))
-	due := webhookTimeKey(now)
+	cutoff := now.Add(-contract.WebhookRetention)
 	err := t.Scan(Receivers, "json_extract(data, '$.event') = ?", []any{contract.EventSubmitted}, func(id string, data []byte) error {
 		var r contract.Receiver
 		if err := json.Unmarshal(data, &r); err != nil {
 			return err
 		}
-		index := "submission_delivery_target"
-		where := " WHERE " + submissionTarget + " = ? AND " + submissionTime + " > ?"
-		args := []any{id, cutoff}
-		if r.Class != "" {
-			index = "submission_delivery_class"
-			where += " AND " + submissionClass + " = ?"
-			args = append(args, r.Class)
+		row, retry, err := t.webhookHead(submissionLane(id, r.Class), now, cutoff, r.Digest())
+		if err != nil {
+			return err
 		}
-		from := " FROM " + SubmissionDeliveries + " INDEXED BY " + index + where
-		err := t.tx.QueryRow("SELECT data"+from+
-			" AND ("+submissionRetry+" IS NULL OR "+submissionRetry+" <= ? OR json_extract(data, '$.outcome.receiver') IS NOT ?)"+
-			" ORDER BY rowid LIMIT 1", append(args, due, r.Digest())...).Scan(&data)
-		if err == nil {
-			var delivery contract.SubmissionDelivery
-			if err := json.Unmarshal(data, &delivery); err != nil {
-				return err
-			}
-			heads = append(heads, delivery)
+		nextRetry = earlierWebhookTime(nextRetry, retry)
+		if row == 0 {
 			return nil
 		}
-		if err != sql.ErrNoRows {
+		if err := t.tx.QueryRow("SELECT data FROM "+SubmissionDeliveries+" WHERE rowid = ?", row).Scan(&data); err != nil {
 			return err
 		}
-		// With no due row, every unexpired match has a future retry on
-		// the current registration.
-		var retry sql.NullString
-		if err := t.tx.QueryRow("SELECT min("+submissionRetry+")"+from, args...).Scan(&retry); err != nil {
+		var delivery contract.SubmissionDelivery
+		if err := json.Unmarshal(data, &delivery); err != nil {
 			return err
 		}
-		if retry.Valid {
-			at, err := time.Parse(time.RFC3339Nano, retry.String+"Z")
-			if err != nil {
-				return err
-			}
-			if nextRetry.IsZero() || at.Before(nextRetry) {
-				nextRetry = at
-			}
-		}
+		heads = append(heads, delivery)
 		return nil
 	})
 	if err != nil {
@@ -115,6 +169,13 @@ func (t *Tx) SubmissionHeads(now time.Time) ([]contract.SubmissionDelivery, *con
 	var oldest contract.SubmissionDelivery
 	err = json.Unmarshal(data, &oldest)
 	return heads, &oldest, nextRetry, err
+}
+
+func earlierWebhookTime(a, b time.Time) time.Time {
+	if a.IsZero() || !b.IsZero() && b.Before(a) {
+		return b
+	}
+	return a
 }
 
 // FailedSubmissions counts failed obligations still inside their retry window.

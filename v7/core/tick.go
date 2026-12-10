@@ -142,12 +142,17 @@ func (q *Queue) startMissed(w *txn, j *store.Job) bool {
 	return m == nil || m.sample.At.After(cutoff)
 }
 
-// prune drops change-log entries and the logs of jobs that finished before
-// retention. It touches no queue state, so it runs without q.mu, and every
+// prune drops expired change-log entries, job logs and completion records.
+// It touches no in-memory queue state, so it runs without q.mu, and every
 // statement reads only the rows it deletes through an index, in short
 // transactions: after downtime the backlog is large, and every check-in's
 // commit waits for the writer.
 func (q *Queue) prune() error {
+	if _, err := q.db.Write(func(tx *store.Tx) error {
+		return tx.ExpireCompletions(q.clock.Now().Add(-contract.WebhookRetention), pruneBatch)
+	}); err != nil {
+		return err
+	}
 	if q.cfg.FileRetention <= 0 {
 		return nil
 	}

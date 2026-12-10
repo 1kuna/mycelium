@@ -69,3 +69,43 @@ func (q *Queue) RecordSubmissionDelivery(ctx context.Context, id string, result 
 		return tx.Put(store.SubmissionDeliveries, id, d)
 	})
 }
+
+// WebhookSequence captures the event stream position before the first pass.
+func (q *Queue) WebhookSequence() uint64 { return q.db.Seq() }
+
+func (q *Queue) resultRetention() time.Duration {
+	if q.cfg.FileRetention == 0 {
+		return DefaultFileRetention
+	}
+	return q.cfg.FileRetention
+}
+
+func (q *Queue) CompletionHeads(_ context.Context, now time.Time) ([]contract.CompletionDelivery, time.Time, error) {
+	retention := q.resultRetention()
+	var heads []contract.CompletionDelivery
+	var retry time.Time
+	err := q.db.Read(func(tx *store.Tx) error {
+		selected, next, err := tx.CompletionHeads(now, retention)
+		retry = next
+		for _, head := range selected {
+			heads = append(heads, contract.CompletionDelivery{
+				Job: q.record(&head.Job), Outcome: head.Outcome,
+				Expires: head.Job.FinishedAt.Add(min(retention, contract.WebhookRetention)),
+			})
+		}
+		return err
+	})
+	return heads, retry, err
+}
+
+func (q *Queue) FailedCompletions(_ context.Context, now time.Time) (count int, err error) {
+	err = q.db.Read(func(tx *store.Tx) error {
+		count, err = tx.FailedCompletions(now, q.resultRetention())
+		return err
+	})
+	return
+}
+
+func (q *Queue) RecordCompletionDelivery(_ context.Context, id string, result contract.WebhookOutcome) error {
+	return q.write(func(tx *store.Tx) error { return tx.RecordCompletion(id, result) })
+}

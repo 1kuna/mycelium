@@ -61,6 +61,7 @@ var keyed = map[string][]string{
 	Usage:       nil,
 
 	SubmissionDeliveries: nil,
+	CompletionDeliveries: {"target", "finished"},
 }
 
 var appended = map[string][]string{
@@ -94,7 +95,8 @@ func schema() []string {
 		out = append(out, fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s(n INTEGER PRIMARY KEY AUTOINCREMENT, data BLOB NOT NULL%s)`, table, defs))
 		out = append(out, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s_%s ON %s(%s)`, table, cols[0], table, cols[0]))
 	}
-	return append(out, submissionDeliveryIndexes()...)
+	out = append(out, submissionDeliveryIndexes()...)
+	return append(out, completionDeliveryIndexes()...)
 }
 
 // Change is one row change inside a commit. Op is put, delete or append.
@@ -149,6 +151,10 @@ func Open(path string, clock contract.Clock) (*DB, error) {
 			w.Close()
 			return nil, fmt.Errorf("store schema: %w", err)
 		}
+	}
+	if err := migrateCompletions(w, clock.Now()); err != nil {
+		w.Close()
+		return nil, fmt.Errorf("store completion migration: %w", err)
 	}
 	r, err := sql.Open("sqlite", dsn("mode=ro&_pragma=query_only(1)"))
 	if err != nil {

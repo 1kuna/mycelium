@@ -244,7 +244,10 @@ func live(b bool) int {
 }
 
 func (t *Tx) PutJob(j *Job) error {
-	return t.Put(Jobs, j.ID, j, j.Spec.Project, live(!j.State.Terminal()), nanos(j.FinishedAt))
+	if err := t.Put(Jobs, j.ID, j, j.Spec.Project, live(!j.State.Terminal()), nanos(j.FinishedAt)); err != nil {
+		return err
+	}
+	return t.updateCompletionJob(j)
 }
 
 func (t *Tx) Job(id string) (*Job, error) {

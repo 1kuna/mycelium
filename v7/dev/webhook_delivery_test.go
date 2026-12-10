@@ -144,12 +144,12 @@ type failedCompletionWrite struct {
 	once   sync.Once
 }
 
-func (q *failedCompletionWrite) SetSetting(ctx context.Context, key string, data []byte) error {
-	if key == contract.SettingNotifyDeliveries && q.fail.Load() {
+func (q *failedCompletionWrite) RecordCompletionDelivery(ctx context.Context, id string, outcome contract.WebhookOutcome) error {
+	if q.fail.Load() {
 		q.once.Do(func() { close(q.failed) })
 		return errors.New("injected completion outcome write failure")
 	}
-	return q.Queue.SetSetting(ctx, key, data)
+	return q.Queue.RecordCompletionDelivery(ctx, id, outcome)
 }
 
 func TestCompletionWriteBlocksSubmissionUntilDurable(t *testing.T) {
@@ -207,9 +207,8 @@ func TestCompletionWriteBlocksSubmissionUntilDurable(t *testing.T) {
 	if e := requireWebhook(t, got, "the submission after the write barrier cleared"); e.ID != "job-submission/"+pending.ID+"/watch" {
 		t.Fatalf("webhook after write recovery was %+v", e)
 	}
-	var outcomes map[string]contract.WebhookOutcome
-	raw, err := q.Setting(ctx, contract.SettingNotifyDeliveries)
-	if err != nil || json.Unmarshal(raw, &outcomes) != nil || !outcomes[j.ID].Delivered {
+	heads, _, err := q.CompletionHeads(ctx, clock.Now())
+	if err != nil || len(heads) != 0 {
 		t.Fatalf("completion receipt was missing when the next POST arrived")
 	}
 	stop()

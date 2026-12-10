@@ -421,14 +421,15 @@ maintenance:
   its receiver name.
 - Webhook delivery is at least once within the retry window: the queue
   retries eligible submissions and completions under the same `delivery_id`
-  until it durably records a 2xx acknowledgement or the 72-hour window
-  expires, and receivers deduplicate by that ID. The window starts at
-  submission or job finish, respectively. A shorter configured result
-  retention also ends completion retries. Undelivered events can expire
-  during a prolonged outage. Retries start at five seconds and double to
-  a one-hour maximum. Status and `myce health` report outstanding deliveries
-  that have failed an attempt.
-- Webhooks can arrive out of order. Correlate by `job_id` and use `event`,
+  until it durably records a 2xx acknowledgement or the retry window
+  expires, and receivers deduplicate by that ID. Submission webhooks retry up
+  to 72 hours from submission, and completion webhooks retry until the earlier
+  of 72 hours from finish or the end of the job's result retention.
+  Undelivered events can expire during a prolonged outage. Retries start at
+  five seconds and double to a one-hour maximum. Status and `myce health`
+  report outstanding deliveries that have failed an attempt.
+- `key` is no longer sent; correlate by `job_id`.
+- Webhooks can arrive out of order. Use `event`,
   `submitted_at` and `finished_at` to reconstruct the sequence. Submission
   and completion use separate registrations with one POST in flight per
   receiver. A failed event in backoff leaves other due events eligible.
@@ -965,7 +966,8 @@ derived from events and views (silent machine, a defect idle slot surviving a
 fresh check-in, storage down, repeated host faults), delivered to the hook
 executable with `--check` and JSON on stdin, never with the token.
 Job webhooks wake from `Queue.Events` after commit. Completions are due after
-the job's pieces settle and use a queue setting to record outcomes.
+the job's pieces settle. The queue stores outcomes per job and indexes
+pending completions.
 Submission obligations are committed with the job and recovered on startup.
 Both webhook types use the same sender, retry and receiver allow-list
 (public addresses unless `--notify-allow`). The sender looks up one
