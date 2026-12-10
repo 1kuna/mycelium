@@ -70,6 +70,10 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 	var text strings.Builder
 	fmt.Fprintf(&text, "Capacity evidence for the last %.0f h. Eligible jobs are counted individually and may share the same capacity.\n",
 		report.Now.Sub(report.From).Hours())
+	if w := report.Webhooks; w != nil {
+		fmt.Fprintf(&text, "Webhook delivery retrying after failure (%d submission, %d completion).\n",
+			w.SubmissionRetrying, w.CompletionRetrying)
+	}
 	for _, m := range report.Machines {
 		fmt.Fprintf(&text, "\n%s  idle slot-hours %.2f defect / %.2f opportunity / %.2f legitimate\n",
 			m.ID, m.Idle.Defect, m.Idle.Opportunity, m.Idle.Legitimate)

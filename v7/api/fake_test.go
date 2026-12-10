@@ -323,8 +323,12 @@ func (f *fakeQueue) Receiver(ctx context.Context, project, name string) (contrac
 
 func (f *fakeQueue) FileStored(ctx context.Context, ref contract.FileRef) error { return nil }
 
-func (f *fakeQueue) PendingSubmissions(context.Context) ([]contract.SubmissionDelivery, error) {
-	return nil, f.enter("PendingSubmissions")
+func (f *fakeQueue) SubmissionHeads(context.Context) ([]contract.SubmissionDelivery, *contract.SubmissionDelivery, error) {
+	return nil, nil, f.enter("SubmissionHeads")
+}
+
+func (f *fakeQueue) FailedSubmissions(context.Context) (int, error) {
+	return 0, f.enter("FailedSubmissions")
 }
 
 func (f *fakeQueue) RecordSubmissionDelivery(context.Context, string, contract.WebhookOutcome) error {

@@ -39,7 +39,8 @@ type Queue interface {
 	Extensions(ctx context.Context) ([]Extension, error)
 	SetReceiver(ctx context.Context, project, name string, r Receiver) error
 	Receiver(ctx context.Context, project, name string) (Receiver, error)
-	PendingSubmissions(ctx context.Context) ([]SubmissionDelivery, error)
+	SubmissionHeads(ctx context.Context) (heads []SubmissionDelivery, oldest *SubmissionDelivery, err error)
+	FailedSubmissions(ctx context.Context) (int, error)
 	RecordSubmissionDelivery(ctx context.Context, id string, result WebhookOutcome) error
 
 	// Machines.
@@ -88,6 +89,7 @@ type View struct {
 	At              time.Time
 	Seq             uint64
 	Jobs            []Job // non-terminal jobs, plus terminal jobs finished within retention
+	ResultRetention time.Duration
 	Machines        []MachineView
 	Plan            Plan
 	Policy          Policy
@@ -111,17 +113,20 @@ type Receiver struct {
 	URL   string `json:"url"`
 	Event string `json:"event,omitempty"` // completed (default) | submitted
 	Class string `json:"class,omitempty"` // submitted only; empty matches every class
-	// Registration is set by the queue on every successful registration,
-	// the same URL included: deliveries that ran out of attempts against
-	// an earlier registration are delivered again to this one.
+	// A fresh registration bypasses the previous registration's backoff.
 	Registration string `json:"registration,omitempty"`
 }
 
-const EventSubmitted = "submitted"
+const (
+	EventSubmitted = "submitted"
+	EventCompleted = "completed"
+	// WebhookRetention uses MY-47's 72-hour retention window.
+	WebhookRetention = 72 * time.Hour
+)
 
 func (r Receiver) ValidSubscription() bool {
 	switch r.Event {
-	case "", "completed":
+	case "", EventCompleted:
 		return r.Class == ""
 	case EventSubmitted:
 		return r.Class == "" || slices.Contains(JobClasses(), r.Class)
@@ -158,10 +163,12 @@ type SubmissionDelivery struct {
 }
 
 type WebhookOutcome struct {
-	Delivered bool   `json:"delivered,omitempty"`
-	Failures  int    `json:"failures,omitempty"`
-	Error     string `json:"error,omitempty"`
-	Receiver  string `json:"receiver,omitempty"` // digest of the registration the failures were against
+	Delivered bool       `json:"delivered,omitempty"`
+	Expired   bool       `json:"expired,omitempty"`
+	Failures  int        `json:"failures,omitempty"`
+	Error     string     `json:"error,omitempty"`
+	Receiver  string     `json:"receiver,omitempty"` // digest of the registration the failures were against
+	RetryAt   *time.Time `json:"retry_at,omitempty"`
 }
 
 type HostOff struct {

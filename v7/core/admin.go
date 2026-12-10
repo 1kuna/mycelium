@@ -210,10 +210,8 @@ func (q *Queue) SetSetting(ctx context.Context, key string, value []byte) error 
 	return err
 }
 
-// SetReceiver registers a project's webhook receiver. Each registration
-// is new, at the same URL too: its owner fixed the receiver and proved it
-// with a canary, so completions parked against the earlier one are owed
-// again. The write is a "receiver" event, which wakes delivery.
+// SetReceiver registers a project's webhook receiver. The write publishes
+// a receiver event so the new registration can bypass the old backoff.
 func (q *Queue) SetReceiver(ctx context.Context, project, name string, r contract.Receiver) error {
 	if project == "" || name == "" || strings.Contains(project, "/") || strings.Contains(name, "/") || r.URL == "" {
 		return fieldErr(contract.CodeRequestInvalid, "receiver", "a receiver has a project, a name and a URL")
@@ -234,7 +232,7 @@ func (q *Queue) Receiver(ctx context.Context, project, name string) (contract.Re
 		return err
 	})
 	if err == nil && !found {
-		err = apiErr(404, "receiver_unknown", "no completion receiver "+name+" is registered for project "+project)
+		err = apiErr(404, "receiver_unknown", "no webhook receiver "+name+" is registered for project "+project)
 	}
 	return r, err
 }

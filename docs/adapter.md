@@ -168,7 +168,7 @@ submits. See the [fresh-project journey](../skills/mycelium/setup-project.md#try
 
 ## Completion notification
 
-The queue's completion webhook is the one notification path. A project
+A project
 registers its receiver once, then submits with
 `myce run --entry NAME --notify TARGET` (or `MYCE_NOTIFY`) and keeps the
 returned job ID. The queue posts the terminal event and retries receiver
@@ -183,8 +183,8 @@ myce notify set TARGET --project PROJECT < receiver-url-file
 The URL is read from stdin and is a secret: the queue stores it in queue
 state, accepts it only after a canary POST (`"status": "canary"`) gets a 2xx
 answer, and never returns, logs or renders it. Running the command again
-with the same name rotates the URL and redelivers that receiver's failed
-notifications with their original `delivery_id`. A project credential with
+with the same name updates the URL and clears the current retry delay for
+outstanding notifications, which keep their original `delivery_id`. A project credential with
 `control` can register only its own project's receivers.
 
 Receivers must be HTTPS at a public address. The queue checks every canary
@@ -202,11 +202,12 @@ actually dialed, so an allowed name that later resolves to a public address
 gets nothing. T3 scheduled-task webhooks use a public HTTPS relay and need no
 allowance.
 
-A failing delivery shows on the job as `notify` (state `retrying` or, after
-five attempts, `failed`) and as a `notify_retrying` or `notify_failed`
-finding, and `myce status` lists it under `notify_failures` until the owner
-fixes the receiver. A job whose target was never registered fails the same
-way with `receiver_not_registered`.
+The queue retries a failed completion with backoff up to one hour between
+attempts. Retries end when the receiver acknowledges the event or 72 hours
+after the job finishes, whichever comes first. A shorter configured result
+retention can end retries earlier. A missing registration is a delivery
+failure. `myce status` and `myce health` report deliveries still owed after
+a failed attempt.
 
 Clients from before the queue webhook ran a local notifier executable from
 `--notify PATH`. The queue still accepts their submissions and `/api/wait`

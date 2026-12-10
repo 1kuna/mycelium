@@ -117,20 +117,21 @@ func (d destinations) client(u *url.URL) *http.Client {
 	}
 }
 
-// webhookTimeout bounds one receiver POST, so one wedged receiver can't
-// stall every other delivery and health alert behind it.
+// webhookTimeout bounds how long a receiver can hold its delivery lane.
 const webhookTimeout = 10 * time.Second
 
 // webhookEvent is the completion payload (r6.77's field names).
 type webhookEvent struct {
-	ID              string `json:"delivery_id"`
-	JobID           string `json:"job_id"`
-	Key             string `json:"key"`
-	State           string `json:"status"`
-	ResultReference any    `json:"result_reference"`
-	DiagnosticCode  string `json:"diagnostic_code,omitempty"`
-	Reason          string `json:"reason,omitempty"`
-	Next            string `json:"next,omitempty"`
+	ID              string     `json:"delivery_id"`
+	Event           string     `json:"event"`
+	JobID           string     `json:"job_id"`
+	Key             string     `json:"key"`
+	State           string     `json:"status"`
+	FinishedAt      *time.Time `json:"finished_at,omitempty"`
+	ResultReference any        `json:"result_reference"`
+	DiagnosticCode  string     `json:"diagnostic_code,omitempty"`
+	Reason          string     `json:"reason,omitempty"`
+	Next            string     `json:"next,omitempty"`
 }
 
 // post delivers one event and returns "" or a public failure code. The

@@ -15,11 +15,8 @@ import (
 	"mycelium/v7/contract"
 )
 
-// A receiver that stays down through every attempt parks its completion.
-// Once its owner fixes it and registers it again at the same URL, the
-// canary proves it and the parked completion is delivered, without any
-// other job waking delivery (r6.77 parity).
-func TestRegisteringTheSameURLAgainRedeliversParkedCompletions(t *testing.T) {
+// Both types of webhook survive a receiver outage without re-registration.
+func TestWebhooksRecoverAfterFiveFailures(t *testing.T) {
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
 	clock := contract.NewFakeClock(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
@@ -56,9 +53,9 @@ func TestRegisteringTheSameURLAgainRedeliversParkedCompletions(t *testing.T) {
 	}
 	srv := httptest.NewServer(n.HandlerWith(api.Options{Token: "t"}))
 	defer srv.Close()
-	register := func() {
+	register := func(name, event string) {
 		t.Helper()
-		req, _ := http.NewRequest(http.MethodPut, srv.URL+"/api/notify/receivers/p/agent", strings.NewReader(`{"url":"`+rcv.URL+`/hook"}`))
+		req, _ := http.NewRequest(http.MethodPut, srv.URL+"/api/notify/receivers/p/"+name, strings.NewReader(`{"url":"`+rcv.URL+`/hook","event":"`+event+`"}`))
 		req.Header.Set("Authorization", "Bearer t")
 		res, err := srv.Client().Do(req)
 		if err != nil {
@@ -69,7 +66,8 @@ func TestRegisteringTheSameURLAgainRedeliversParkedCompletions(t *testing.T) {
 			t.Fatalf("register: %d", res.StatusCode)
 		}
 	}
-	register()
+	register("agent", "completed")
+	register("watch", "submitted")
 	done := make(chan error, 1)
 	go func() { done <- api.Deliver(ctx, n.Queue, "", allow, clock) }()
 	defer func() { stop(); <-done }()
@@ -86,6 +84,7 @@ func TestRegisteringTheSameURLAgainRedeliversParkedCompletions(t *testing.T) {
 		t.Fatal(err)
 	}
 	completion := "job-completion/" + j.ID
+	submission := "job-submission/" + j.ID + "/watch"
 	wait := func(what string, cond func() bool) {
 		t.Helper()
 		deadline := time.Now().Add(10 * time.Second)
@@ -93,27 +92,14 @@ func TestRegisteringTheSameURLAgainRedeliversParkedCompletions(t *testing.T) {
 			if time.Now().After(deadline) {
 				t.Fatalf("never: %s", what)
 			}
-			clock.Advance(10 * time.Minute) // past any retry backoff
+			clock.Advance(time.Hour) // past any retry backoff
 			time.Sleep(5 * time.Millisecond)
 		}
 	}
-	wait("five failed attempts", func() bool { return count(completion) >= 5 })
-	time.Sleep(50 * time.Millisecond)
-	clock.Advance(time.Hour)
-	time.Sleep(50 * time.Millisecond)
-	if c := count(completion); c != 5 {
-		t.Fatalf("attempts after parking: %d", c)
-	}
-
+	wait("five failed attempts for both events", func() bool { return count(completion) >= 5 && count(submission) >= 5 })
+	completed, submitted := count(completion), count(submission)
 	mu.Lock()
 	up = true
 	mu.Unlock()
-	register()
-	deadline := time.Now().Add(10 * time.Second)
-	for count(completion) < 6 {
-		if time.Now().After(deadline) {
-			t.Fatal("the parked completion was not delivered after registering the same URL again")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	wait("delivery after recovery", func() bool { return count(completion) > completed && count(submission) > submitted })
 }

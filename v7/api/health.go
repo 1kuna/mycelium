@@ -17,13 +17,19 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		v.CapacityHistory, err = s.q.CapacityHistory(v.At.Add(-contract.CapacityWindow), v.At)
 	}
+	var webhooks *contract.WebhookFailures
+	if err == nil {
+		webhooks, err = webhookFailures(r.Context(), s.q, v)
+	}
 	if err != nil {
 		fail(w, err)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(healthOf(v))
+	report := healthOf(v)
+	report.Webhooks = webhooks
+	_ = json.NewEncoder(w).Encode(report)
 }
 
 type actionKey struct{ cause, text string }

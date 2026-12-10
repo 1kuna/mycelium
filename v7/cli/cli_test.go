@@ -175,6 +175,17 @@ func runCLI(t *testing.T, url, stdin string, args ...string) (string, string, in
 	return out.String(), errOut.String(), code
 }
 
+func TestHealthPrintsRetryingWebhooks(t *testing.T) {
+	var out bytes.Buffer
+	report := contract.HealthReport{Webhooks: &contract.WebhookFailures{SubmissionRetrying: 2, CompletionRetrying: 1}}
+	if err := printHealth(&out, report); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "Webhook delivery retrying after failure (2 submission, 1 completion)") {
+		t.Fatalf("missing webhook failures in %q", out.String())
+	}
+}
+
 // A wrong token is refused, and the refusal never echoes the token used.
 func TestUnauthenticated(t *testing.T) {
 	_, url := newFake(t)

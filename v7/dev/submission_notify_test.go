@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,10 +25,10 @@ type submissionSnapshot struct {
 	once sync.Once
 }
 
-func (q *submissionSnapshot) PendingSubmissions(ctx context.Context) ([]contract.SubmissionDelivery, error) {
-	pending, err := q.Queue.PendingSubmissions(ctx)
+func (q *submissionSnapshot) SubmissionHeads(ctx context.Context) ([]contract.SubmissionDelivery, *contract.SubmissionDelivery, error) {
+	heads, oldest, err := q.Queue.SubmissionHeads(ctx)
 	q.once.Do(func() { close(q.read) })
-	return pending, err
+	return heads, oldest, err
 }
 
 func TestSubmissionWebhookSurvivesQueueRestart(t *testing.T) {
@@ -165,7 +166,7 @@ func TestSubmissionWebhookSurvivesQueueRestart(t *testing.T) {
 	closeQueue()
 
 	reopened, srv, _ := open()
-	if pending, err := reopened.Queue.PendingSubmissions(ctx); err != nil || len(pending) != 0 {
+	if pending, oldest, err := reopened.Queue.SubmissionHeads(ctx); err != nil || len(pending) != 0 || oldest != nil {
 		t.Fatalf("recorded delivery is still pending after restart: %+v (%v)", pending, err)
 	}
 	stop = start(reopened)
@@ -176,5 +177,101 @@ func TestSubmissionWebhookSurvivesQueueRestart(t *testing.T) {
 	case extra := <-received:
 		t.Fatalf("unexpected delivery after restart: %s %s", extra.target, extra.body)
 	default:
+	}
+}
+
+func TestWebhookFailuresAreVisibleAndExpireAcrossRestart(t *testing.T) {
+	ctx := context.Background()
+	clock := contract.NewFakeClock(time.Date(2026, 12, 8, 12, 0, 0, 123, time.UTC))
+	cfg := QueueConfig{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: clock}
+	open := func() (*QueueNode, func()) {
+		t.Helper()
+		n, err := NewQueue(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		closeQueue := sync.OnceFunc(func() {
+			if err := n.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		t.Cleanup(closeQueue)
+		return n, closeQueue
+	}
+	got := make(chan receivedWebhook, 8)
+	var up atomic.Bool
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var e receivedWebhook
+		_ = json.NewDecoder(r.Body).Decode(&e)
+		got <- e
+		if !up.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer hook.Close()
+
+	n, closeQueue := open()
+	if err := n.Queue.SetReceiver(ctx, "p", "complete", contract.Receiver{URL: hook.URL}); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Queue.SetReceiver(ctx, "p", "watch", contract.Receiver{URL: hook.URL, Event: contract.EventSubmitted}); err != nil {
+		t.Fatal(err)
+	}
+	job := newWebhookJob(t, n.Queue, "complete")
+	if _, err := n.Queue.Cancel(ctx, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	stop := runWebhooks(t, n.Queue, clock, hook)
+	defer stop()
+	requireWebhook(t, got, "first failure")
+	requireWebhook(t, got, "second failure")
+	stop() // wait for both failures to be durable
+	status := func(n *QueueNode, path string) []byte {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer test-token")
+		w := httptest.NewRecorder()
+		n.HandlerWith(api.Options{Token: "test-token"}).ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s got HTTP %d", path, w.Code)
+		}
+		return w.Body.Bytes()
+	}
+	var report contract.HealthReport
+	if err := json.Unmarshal(status(n, "/api/health"), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Webhooks == nil || report.Webhooks.SubmissionRetrying != 1 || report.Webhooks.CompletionRetrying != 1 {
+		t.Fatalf("health report missed both webhook failures: %+v", report.Webhooks)
+	}
+	if body := status(n, "/api/status"); !bytes.Contains(body, []byte("webhook_retrying")) {
+		t.Fatal("status missed the webhook failures")
+	}
+	if body := status(n, "/"); !bytes.Contains(body, []byte("Webhook delivery retrying")) {
+		t.Fatal("status page missed the webhook failures")
+	}
+
+	closeQueue()
+	clock.Advance(contract.WebhookRetention)
+	up.Store(true)
+	reopened, _ := open()
+	fresh := newWebhookJob(t, reopened.Queue, "complete")
+	if _, err := reopened.Queue.Cancel(ctx, fresh.ID); err != nil {
+		t.Fatal(err)
+	}
+	stop = runWebhooks(t, reopened.Queue, clock, hook)
+	defer stop()
+	for range 2 {
+		e := requireWebhook(t, got, "fresh delivery after the restart")
+		if e.ID != "job-completion/"+fresh.ID && e.ID != "job-submission/"+fresh.ID+"/watch" {
+			t.Fatalf("expired webhook was POSTed after restart: %s", e.ID)
+		}
+	}
+	stop()
+	if heads, oldest, err := reopened.Queue.SubmissionHeads(ctx); err != nil || len(heads) != 0 || oldest != nil {
+		t.Fatalf("expired submission debt remained after restart: heads=%d oldest=%v err=%v", len(heads), oldest, err)
+	}
+	if body := status(reopened, "/api/health"); bytes.Contains(body, []byte("retrying")) {
+		t.Fatal("health still counted expired failures")
 	}
 }

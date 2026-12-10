@@ -94,7 +94,7 @@ func schema() []string {
 		out = append(out, fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s(n INTEGER PRIMARY KEY AUTOINCREMENT, data BLOB NOT NULL%s)`, table, defs))
 		out = append(out, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s_%s ON %s(%s)`, table, cols[0], table, cols[0]))
 	}
-	return out
+	return append(out, submissionDeliveryIndexes()...)
 }
 
 // Change is one row change inside a commit. Op is put, delete or append.
