@@ -404,9 +404,12 @@ maintenance:
 - **Isolation**: every attempt gets a managed work and temp directory and a
   filtered environment. Extensions run sandboxed by default (bubblewrap on
   Linux, with a Landlock-and-seccomp path where namespaces are refused;
-  Seatbelt on macOS), offline unless `needs.network`. Plain commands are
-  unsandboxed by default and opt in with `isolation: sandboxed` (MY-25);
-  `unsandboxed` needs a reason (MY-24).
+  Seatbelt on macOS), offline unless `needs.network`. Plain commands default
+  to credential protection and opt in to broader restrictions with
+  `isolation: sandboxed` (MY-25). Explicit `unsandboxed` needs a reason (MY-24)
+  and retains credential protection (MY-23). On macOS, every mode uses
+  Seatbelt, so commands that apply their own Seatbelt profile must run
+  outside Mycelium. See [native isolation](../native-isolation.md).
 
 ### 2.8 Status, health, upgrades
 

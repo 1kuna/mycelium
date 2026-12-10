@@ -111,12 +111,13 @@ stopped at the host's free-space floor and retried where there is room.
 
 ## Isolation
 
-Plain commands run unsandboxed (MY-25): they can read what the worker user
-can, except the worker's own configuration and credential stores. Pass any
-access a job needs as a declared input. For builds and tests, declare
-`advanced: {isolation: ci}`: no NAS, no home directory, a private `HOME`,
-offline unless `needs.network: true`. `isolation: sandboxed` gives a fully
-enforced boundary. See [native isolation](https://github.com/1kuna/mycelium/blob/main/docs/native-isolation.md).
+Plain commands default to credential protection (MY-25). Pass any access a job
+needs as a declared input. Use `advanced: {isolation: ci}` for builds and tests
+that need a private `HOME`, with network access off unless
+`needs.network: true`. Darwin jobs use Seatbelt in every mode, including
+explicit `unsandboxed`. Run tests that call `sandbox-exec` or otherwise apply
+their own Seatbelt profile directly on macOS outside Mycelium. See
+[native isolation](https://github.com/1kuna/mycelium/blob/main/docs/native-isolation.md).
 
 Windows native workers accept plain CPU commands with the default isolation.
 Use a machine-wide toolchain and an explicit `cmd.exe /d /c` for batch

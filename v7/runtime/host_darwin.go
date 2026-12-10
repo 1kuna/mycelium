@@ -120,8 +120,9 @@ func markedBy(mark string) func(pid int) (member, sure bool) {
 
 func systemRoots(bool) []string { return nil } // Seatbelt starts from allow-default
 
-// confineArgv wraps the launcher in Seatbelt. The profile survives fork and
-// exec and applies to same-user processes.
+// confineArgv wraps every launcher in Seatbelt to protect credentials and
+// mark attempt descendants. The profile survives fork and exec, and macOS
+// won't apply a second profile inside it.
 func confineArgv(p *plan, launcher []string) ([]string, error) {
 	return append([]string{p.Policy.Tool, "-p", seatbeltProfile(p.Policy)}, launcher...), nil
 }

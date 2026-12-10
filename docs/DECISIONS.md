@@ -227,6 +227,9 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - Jobs never inherit `MYCE_TOKEN`, and the fleet token is never exposed. Same-user native jobs need a kernel boundary; `0700` alone is not enough. (MY-23)
 - Plain native jobs stay unsandboxed by default in v1; `isolation: sandboxed` opts in. (MY-25)
 
+The v7 implementation keeps the MY-23 credential boundary in either mode.
+See [native isolation](native-isolation.md) for the macOS Seatbelt limit.
+
 <details><summary>Sources</summary>
 
 - MY-23, 2026-10-27 ([#177](https://github.com/1kuna/mycelium/issues/177), [#219](https://github.com/1kuna/mycelium/issues/219)). MY-25, 2026-10-28. Limits are in [native isolation](native-isolation.md).
