@@ -117,24 +117,35 @@ func (c *ColdTier) find(sha string, size int64) (*os.File, os.FileInfo, bool, er
 		return nil, nil, false, unavailable()
 	}
 	defer root.Close()
-	path := blobPath("", sha)
-	if c.restoring.Load() {
-		if _, err := root.Lstat(path + ".expired"); err == nil {
-			return nil, nil, true, nil
-		} else if !missing(err) {
-			return nil, nil, false, unavailable()
-		}
-	}
-	f, err := root.Open(path)
-	if err != nil {
+	f, info, gone, err := openColdBlob(root, sha, ref.SizeBytes, c.restoring.Load())
+	if err != nil || f == nil && !gone {
 		// The index says the queue accepted these bytes. Readers need
 		// to distinguish a lost cold copy from an unknown digest.
 		return nil, nil, false, unavailable()
 	}
+	return f, info, gone, nil
+}
+
+func openColdBlob(root *os.Root, sha string, size int64, checkExpiry bool) (*os.File, os.FileInfo, bool, error) {
+	path := blobPath("", sha)
+	if checkExpiry {
+		if _, err := root.Lstat(path + ".expired"); err == nil {
+			return nil, nil, true, nil
+		} else if !missing(err) {
+			return nil, nil, false, err
+		}
+	}
+	f, err := root.Open(path)
+	if missing(err) {
+		return nil, nil, false, nil
+	}
+	if err != nil {
+		return nil, nil, false, err
+	}
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() != ref.SizeBytes {
+	if err != nil || !info.Mode().IsRegular() || info.Size() != size {
 		f.Close()
-		return nil, nil, false, unavailable()
+		return nil, nil, false, err
 	}
 	return f, info, false, nil
 }

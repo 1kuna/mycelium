@@ -541,6 +541,19 @@ func (s *Store) clearUpload(sha string) {
 	os.Remove(s.uploadPath(sha))
 }
 
+func removeUpload(remove func(string) error, path string) error {
+	// Remove the state first so a retry never sees a session whose bytes
+	// have already been removed. Both files may already be absent.
+	if err := remove(path + ".state"); err != nil && !missing(err) {
+		return err
+	}
+	err := remove(path)
+	if missing(err) {
+		return nil
+	}
+	return err
+}
+
 // createUpload opens a session, or keeps the one already open for the same
 // bytes (a client resuming after a lost reply).
 func (s *Store) createUpload(ref contract.FileRef) error {
@@ -679,9 +692,7 @@ func (s *Store) expireUploads(before time.Time) {
 		}
 		path := s.statePath(st.SHA256)
 		if info, err := os.Stat(path); err == nil && info.ModTime().Before(before) {
-			if unlink(path) == nil {
-				_ = unlink(s.uploadPath(st.SHA256))
-			}
+			_ = removeUpload(os.Remove, s.uploadPath(st.SHA256))
 		}
 		release()
 	}

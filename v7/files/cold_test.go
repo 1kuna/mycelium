@@ -379,6 +379,106 @@ func TestColdTierRestoresLargerAcceptedUploadPrefixBeforeResuming(t *testing.T) 
 	}
 }
 
+func TestColdTierDiscardsLegacySessionCompletedDuringOutage(t *testing.T) {
+	s, c, index, clock := coldFixture(t)
+	nas, err := OpenStore(c.path, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const body = "prefix with 24 bytes remaining"
+	ref := refOf([]byte(body))
+	seedUpload(t, nas, ref, "prefix")
+	if err := os.Chtimes(nas.statePath(ref.SHA256), clock.Now(), clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	open := c.open
+	c.open = func() (*os.Root, error) { return nil, fs.ErrNotExist }
+	if err := c.RestoreUploads(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.restoreUploads(t.Context()); !missing(err) {
+		t.Fatalf("first handback during outage = %v", err)
+	}
+	s.stored = func(ref contract.FileRef) error {
+		*index = append(*index, ref)
+		return nil
+	}
+	if w := tusRequest(s, http.MethodPost, "", ref); w.Code != http.StatusCreated {
+		t.Fatalf("start hot upload during outage: %d %s", w.Code, w.Body)
+	}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPatch, uploadsPath+ref.SHA256, strings.NewReader(body))
+	r.Header.Set("Tus-Resumable", tusVersion)
+	r.Header.Set("Upload-Offset", "0")
+	r.Header.Set("Content-Type", tusContent)
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusNoContent || w.Header().Get(verifiedHead) != ref.SHA256 {
+		t.Fatalf("complete hot upload during outage: %d %s", w.Code, w.Body)
+	}
+	readBlob(t, s, ref, body)
+
+	c.open = open
+	if err := c.restoreUploads(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.reserved(); n != 0 || err != nil {
+		t.Errorf("completed blob left %d bytes reserved for uploads: %v", n, err)
+	}
+	for _, path := range []string{nas.statePath(ref.SHA256), nas.uploadPath(ref.SHA256), s.statePath(ref.SHA256), s.uploadPath(ref.SHA256)} {
+		if _, err := os.Stat(path); !missing(err) {
+			t.Errorf("obsolete session file %s remains: %v", filepath.Base(path), err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(s.root, uploadsRestored)); err != nil {
+		t.Errorf("handback did not finish: %v", err)
+	}
+	readBlob(t, s, ref, body)
+}
+
+func TestColdTierDiscardsLegacySessionOnlyWithCompletedColdCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		complete bool
+	}{
+		{"cold copy", true},
+		{"index only", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, c, index, _ := coldFixture(t)
+			nas, err := OpenStore(c.path, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const body, prefix = "partly uploaded", "partly "
+			ref := refOf([]byte(body))
+			seedUpload(t, nas, ref, prefix)
+			*index = append(*index, ref)
+			if tc.complete {
+				if err := nas.Put(t.Context(), strings.NewReader(body), ref); err != nil {
+					t.Fatal(err)
+				}
+				// There is no room above the hot floor to reserve a prefix.
+				s.disk = func(string) (uint64, uint64, error) { return s.floor, 10000, nil }
+			}
+			if err := c.RestoreUploads(); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.restoreUploads(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			st, err := s.readUpload(ref.SHA256)
+			if tc.complete {
+				if !missing(err) {
+					t.Fatalf("completed cold blob left a hot session: %v", err)
+				}
+				readBlob(t, s, ref, body)
+			} else if err != nil || st.Offset != int64(len(prefix)) {
+				t.Fatalf("index without blob lost legacy prefix: offset %d, %v", st.Offset, err)
+			}
+		})
+	}
+}
+
 type coldPassClock struct {
 	contract.Clock
 	pass chan struct{}

@@ -75,8 +75,7 @@ func TestQueueFileStoreConfigurationSurvivesRestart(t *testing.T) {
 		t.Fatalf("outage must defer file-backed submit: %v", err)
 	}
 
-	// Re-stage the same bytes through the worker's transfer against the real
-	// queue API. The cold-only copy is indexed but the share is unavailable.
+	// The cold-only copy is indexed but the share is unavailable.
 	server := httptest.NewServer(q.Handler)
 	defer server.Close()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/api/files/blobs/"+ref.SHA256, nil)
@@ -93,22 +92,30 @@ func TestQueueFileStoreConfigurationSurvivesRestart(t *testing.T) {
 		t.Fatalf("cold-only GET during outage = %d", res.StatusCode)
 	}
 
-	source := filepath.Join(t.TempDir(), "input")
-	if err := os.WriteFile(source, []byte(data), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	f, err := os.Open(source)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	uploadCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	if got, err := files.NewTransfer(server.URL, credential, server.Client()).Put(uploadCtx, f); err != nil || got != ref {
-		t.Fatalf("upload indexed bytes during outage: %v, %v", got, err)
-	}
-	hot := filepath.Join(local, "blobs", ref.SHA256[:2], ref.SHA256)
-	if got, err := os.ReadFile(hot); err != nil || string(got) != data {
-		t.Fatalf("new hot upload has %q, %v", got, err)
+	for _, tc := range []struct{ name, data string }{
+		{"restage indexed blob", data},
+		{"publish unrelated blob", "new bytes during outage"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := filepath.Join(t.TempDir(), "input")
+			if err := os.WriteFile(source, []byte(tc.data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.Open(source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			ref := contract.FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(tc.data))), SizeBytes: int64(len(tc.data))}
+			uploadCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			if got, err := files.NewTransfer(server.URL, credential, server.Client()).Put(uploadCtx, f); err != nil || got != ref {
+				t.Fatalf("upload during outage: %v, %v", got, err)
+			}
+			hot := filepath.Join(local, "blobs", ref.SHA256[:2], ref.SHA256)
+			if got, err := os.ReadFile(hot); err != nil || string(got) != tc.data {
+				t.Fatalf("new hot upload has %q, %v", got, err)
+			}
+		})
 	}
 }

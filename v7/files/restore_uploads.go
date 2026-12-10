@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -121,6 +122,17 @@ func (c *ColdTier) restoreExpiry(ctx context.Context, cold *os.Root) error {
 
 func (c *ColdTier) restoreUpload(ctx context.Context, root *os.Root, sha string) error {
 	path := uploadPath("", sha)
+	complete, err := c.completedUpload(root, sha)
+	if err != nil {
+		return err
+	}
+	if complete {
+		if err := removeUpload(root.Remove, path); err != nil {
+			return err
+		}
+		log.Printf("queue: discarded legacy upload session for completed blob %s", sha)
+		return nil
+	}
 	f, err := root.Open(path + ".state")
 	if err != nil {
 		return err
@@ -200,13 +212,24 @@ func (c *ColdTier) restoreUpload(ctx context.Context, root *os.Root, sha string)
 
 	// A restart can safely ignore the old session once its state is gone:
 	// the local data and state were both persisted before this unlink.
-	if err := root.Remove(path + ".state"); err != nil && !missing(err) {
-		return err
+	return removeUpload(root.Remove, path)
+}
+
+func (c *ColdTier) completedUpload(root *os.Root, sha string) (bool, error) {
+	ref, indexed, err := c.index.IndexedFile(sha)
+	if err != nil || !indexed {
+		return false, err
 	}
-	if err := root.Remove(path); err != nil && !missing(err) {
-		return err
+	f, _, expired, err := c.hot.openLocal(sha, ref.SizeBytes)
+	if f == nil && !expired && err == nil {
+		// Retention can leave an index row while it removes the bytes.
+		// A missing copy must not cause us to discard a resumable prefix.
+		f, _, _, err = openColdBlob(root, sha, ref.SizeBytes, true)
 	}
-	return nil
+	if f != nil {
+		return true, f.Close()
+	}
+	return false, err
 }
 
 // keepLocalPrefix validates the retained prefix and drops any bytes written
