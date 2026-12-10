@@ -90,11 +90,13 @@ func Run(ctx context.Context, cfg Config) error {
 }
 
 type worker struct {
-	stopLogs context.CancelFunc // ends sendLogs
-	cfg      Config
-	clock    contract.Clock
-	session  string
-	environ  []string // the worker's own environment, read once; jobs get the filtered part
+	stopLogs       context.CancelFunc // ends sendLogs
+	cfg            Config
+	clock          contract.Clock
+	session        string
+	ledger         string
+	legacyReleases []contract.LegacyRelease
+	environ        []string // the worker's own environment, read once; jobs get the filtered part
 
 	ctx context.Context // attempt goroutines live under it; it ends only at shutdown
 	wg  sync.WaitGroup
@@ -166,6 +168,11 @@ func newWorker(cfg Config) (*worker, error) {
 }
 
 func (w *worker) run(ctx context.Context) error {
+	lock, err := lockCustody(w.cfg.Node.StateRoot)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	if err := w.start(ctx); err != nil {
 		return err
 	}
@@ -344,14 +351,29 @@ func (w *worker) watchingMemory() bool {
 // left in custody. It runs before the first check-in.
 func (w *worker) start(ctx context.Context) error {
 	w.ctx = ctx
+	dir := custodyDir(w.cfg.Node.StateRoot)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	prior, err := readLedger(dir)
+	if err != nil {
+		return err
+	}
+	w.ledger = prior
+	if w.ledger == "" {
+		w.ledger = w.session
+		if err := writeAtomic(filepath.Join(dir, ledgerName), []byte(w.ledger)); err != nil {
+			return fmt.Errorf("worker: initialize custody ledger: %w", err)
+		}
+	}
+	if w.legacyReleases, err = readLegacyReleases(dir); err != nil {
+		log.Printf("worker: legacy custody: %v", err)
+	}
 	inv, err := w.cfg.Prober.Inventory(ctx)
 	if err != nil {
 		return fmt.Errorf("worker: inventory: %w", err)
 	}
 	w.inventory = inv
-	if err := os.MkdirAll(custodyDir(w.cfg.Node.StateRoot), 0o700); err != nil {
-		return err
-	}
 	if err := w.cfg.Envs.RecoverBuilds(ctx); err != nil {
 		return fmt.Errorf("worker: recover public environment builds: %w", err)
 	}
@@ -427,7 +449,16 @@ func (w *worker) cycle(ctx context.Context) {
 	if asleep {
 		return
 	}
+	if ledger, err := readLedger(custodyDir(w.cfg.Node.StateRoot)); err != nil || ledger != w.ledger {
+		log.Print("worker: custody ledger unavailable; retaining all reservations")
+		return
+	}
 	c := w.checkin()
+	if len(w.legacyReleases) > 0 {
+		probe, cancel := context.WithTimeout(ctx, w.currentPeriod())
+		c.LegacyReleases = w.verifiedLegacyReleases(probe)
+		cancel()
+	}
 	// Leave room to retry before the queue can declare this worker lost.
 	// Queue-wide progress can continue while this heartbeat is stuck.
 	heartbeat, cancel := context.WithTimeout(ctx, w.currentPeriod())
@@ -449,6 +480,9 @@ func (w *worker) cycle(ctx context.Context) {
 		return
 	}
 	w.blockedSaid = false
+	w.legacyReleases = slices.DeleteFunc(w.legacyReleases, func(r contract.LegacyRelease) bool {
+		return slices.Contains(reply.ReleaseAcks, r.Ref)
+	})
 	w.mu.Lock()
 	w.custodyProofs = reply.CustodyProofs
 	if c.Inventory != nil {
@@ -734,6 +768,7 @@ func (w *worker) checkin() contract.Checkin {
 		Machine:            w.cfg.Node.Host,
 		Session:            w.session,
 		PreviousSession:    w.prevSession,
+		Ledger:             w.ledger,
 		Version:            w.cfg.Version,
 		Sample:             w.sample,
 		Ready:              ready,

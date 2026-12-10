@@ -70,7 +70,18 @@ session's ledger can rebind immediately across a restart. An unrelated session
 can bind after expiry. Recovering an older attempt still requires proof before
 the first replacement offer and the recovery deadline. A single binding lets
 a restarted worker use the same durable rebind for its inventory, saves and
-results. An unrelated session's omission leaves older reservations held.
+results. An unrelated session's omission leaves older reservations held
+unless its complete custody ledger has the identity recorded with the
+original offer and the attempt is already settled.
+
+The worker records the ledger identity inside the custody directory and
+holds an exclusive lock on the worker state root. It journals a launch
+before staging or starting a process and accounts for that record during
+recovery before checking in. A launch can leave the inventory only after
+cleanup. The queue pins the ledger identity at the first start offer and
+rejects a replaced ledger under a known machine ID. A worker with a fresh
+machine ID has no authority over the old machine's reservations. Inventory
+can establish cleanup without reopening the result fence.
 
 After the old ID falls silent and a peer has been offered a replacement
 for every expired hold, `myce leave` can forget the old inventory. Each
@@ -84,7 +95,8 @@ reservation. The loader translates a legacy timeout into expiry only when
 it can identify the prior charge and prove no newer offer. For
 `duplicate_reconciled`, the release bit distinguishes an outstanding
 reservation from a completed cleanup. Unsent withdrawals, verified releases,
-and accepted outcomes survive reload.
+and accepted outcomes survive reload. Offers from before ledger identities
+can also use [verified historical release evidence](../operations.md#reconcile-a-pre-ledger-linux-grant).
 
 Expiry leaves usage and retry accounting open while the original can
 return. Restoration continues the original attempt and its runtime clock.

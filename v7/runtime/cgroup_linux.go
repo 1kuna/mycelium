@@ -2,7 +2,10 @@ package runtime
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +13,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
+
+	"mycelium/v7/contract"
 )
 
 const cgroupRoot = "/sys/fs/cgroup"
@@ -77,7 +84,7 @@ func ownCgroup() (string, error) {
 var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]`)
 
 func newCgroup(slice string, p *plan) (*cgroupGroup, error) {
-	name := fmt.Sprintf("attempt-%s-%d", unsafeName.ReplaceAllString(p.Ref.Job, "_"), p.Ref.Attempt)
+	name := attemptCgroup(p.Ref)
 	g := &cgroupGroup{path: filepath.Join(slice, name), weight: cpuWeight(p.Cores)}
 	if err := os.Mkdir(g.path, 0o755); err != nil {
 		return nil, fmt.Errorf("runtime: attempt cgroup: %w", err)
@@ -103,6 +110,81 @@ func newCgroup(slice string, p *plan) (*cgroupGroup, error) {
 	}
 	g.fd = fd
 	return g, nil
+}
+
+func attemptCgroup(ref contract.AttemptRef) string {
+	return fmt.Sprintf("attempt-%s-%d", unsafeName.ReplaceAllString(ref.Job, "_"), ref.Attempt)
+}
+
+// VerifyLegacyReleases corroborates an operator's evidence of historical
+// containment. The provisioned worker's old, settled references are never
+// sent as starts again. An unidentified preparation tree could belong to
+// any of them, so it prevents a proof until its exit.
+func (r *Runner) VerifyLegacyReleases(ctx context.Context, releases []contract.LegacyRelease) ([]contract.LegacyRelease, error) {
+	self, err := ownCgroup()
+	if err != nil {
+		return nil, err
+	}
+	if r.cfg.Slice == "" || r.cfg.Slice == cgroupRoot || !within(r.cfg.Slice, self) {
+		return nil, errors.New("legacy release requires the managed cgroup worker")
+	}
+	var fs unix.Statfs_t
+	if err := unix.Statfs(cgroupRoot, &fs); err != nil || fs.Type != unix.CGROUP2_SUPER_MAGIC {
+		return nil, errors.New("legacy release requires the unified cgroup hierarchy")
+	}
+	return legacyReleasesWithoutTrees(ctx, cgroupRoot, releases)
+}
+
+func legacyReleasesWithoutTrees(ctx context.Context, root string, releases []contract.LegacyRelease) ([]contract.LegacyRelease, error) {
+	groups := make(map[string]bool, len(releases))
+	for _, release := range releases {
+		groups[attemptCgroup(release.Ref)] = true
+	}
+	var unknown bool
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			if path != root && errors.Is(err, fs.ErrNotExist) {
+				return nil // a removed cgroup cannot be populated
+			}
+			return err
+		}
+		if !d.IsDir() {
+			return nil
+		}
+		name := d.Name()
+		setup := strings.HasPrefix(name, "attempt-env-") || strings.HasPrefix(name, "myce-attempt-") && strings.HasSuffix(name, ".scope")
+		if !setup && !groups[name] {
+			return nil
+		}
+		events, err := os.ReadFile(filepath.Join(path, "cgroup.events"))
+		if err != nil {
+			if _, statErr := os.Stat(path); errors.Is(err, fs.ErrNotExist) && errors.Is(statErr, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		switch {
+		case strings.Contains("\n"+string(events), "\npopulated 1\n"):
+			delete(groups, name)
+			unknown = unknown || setup
+		case !strings.Contains("\n"+string(events), "\npopulated 0\n"):
+			return errors.New("legacy release: cgroup population is unknown")
+		}
+		return nil
+	})
+	if err != nil || unknown {
+		return nil, err
+	}
+	var verified []contract.LegacyRelease
+	for _, release := range releases {
+		if groups[attemptCgroup(release.Ref)] {
+			verified = append(verified, release)
+		}
+	}
+	return verified, nil
 }
 
 // cpuWeight is proportional to the attempt's measured cores; the cgroup

@@ -84,11 +84,25 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		// while gone): its worker sends its inventory again.
 		return contract.CheckinReply{}, apiErr(404, contract.CodeMachineUnknown, "machine is unknown; check in with its inventory")
 	}
+	if m != nil && m.rec.Ledger != "" && m.rec.Ledger != c.Ledger {
+		return contract.CheckinReply{}, apiErr(409, contract.CodeMachineCustodyMissing, "the worker's custody ledger changed; reinstall as a new machine")
+	}
 	related := m == nil || m.rec.Session == "" || c.Session == m.rec.Session ||
 		!slices.Contains(m.rec.Previous, c.Session) && m.succeeds(c.PreviousSession)
 	reported := map[string]contract.AttemptReport{}
 	for _, r := range c.Attempts {
 		reported[store.AttemptID(r.Ref)] = r
+	}
+	legacyReleases := make(map[contract.AttemptRef]string, len(c.LegacyReleases))
+	for _, r := range c.LegacyReleases {
+		legacyReleases[r.Ref] = r.Session
+	}
+	if m == nil {
+		for _, a := range q.attempts {
+			if a.Machine == c.Machine && a.Ledger != "" && a.Ledger != c.Ledger {
+				return contract.CheckinReply{}, apiErr(409, contract.CodeMachineCustodyMissing, "the worker's custody ledger changed; reinstall as a new machine")
+			}
+		}
 	}
 	if (m == nil || !related) && c.PreviousSession == "" && q.missingLedger(c, reported, m != nil) {
 		return contract.CheckinReply{}, apiErr(409, contract.CodeMachineCustodyMissing, "the worker has no prior custody ledger; reinstall as a new machine")
@@ -105,6 +119,11 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		w.checkinSampleAt = c.Sample.At
 		rec := q.checkinMachine(w, m, c)
 		envMachine := contract.MachineView{Inventory: rec.Inventory, PublicEnvironments: c.PublicEnvironments}
+		for _, proof := range c.LegacyReleases {
+			if q.attempts[store.AttemptID(proof.Ref)] == nil {
+				reply.ReleaseAcks = append(reply.ReleaseAcks, proof.Ref) // a previous acknowledgement may have been lost
+			}
+		}
 		for id, old := range q.attempts {
 			if old.Machine != c.Machine {
 				continue
@@ -117,6 +136,21 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 				}
 			}
 			r, present := reported[id]
+			legacyRelease := old.Ledger == "" && old.Session != "" && legacyReleases[old.Ref] == old.Session &&
+				envMachine.Inventory.Kind.OS == "linux" && envMachine.Inventory.Containment == "cgroup-v2"
+			if !present && old.EndedAt != nil && !old.Unsent && c.Ledger != "" && (old.Ledger == c.Ledger || legacyRelease) {
+				// This is the complete original launch ledger. Settlement
+				// precludes another offer, and cleanup is the only way the
+				// worker can drop an entry it used to launch work.
+				a := w.attempt(id)
+				a.ReleaseSource = "custody_ledger"
+				if legacyRelease {
+					a.ReleaseSource = "verified_legacy_release"
+					reply.ReleaseAcks = append(reply.ReleaseAcks, old.Ref)
+				}
+				q.releaseAttempt(w, a, nil)
+				continue
+			}
 			if old.Session != c.Session {
 				switch {
 				case related && m.succeeds(old.Session):
@@ -170,7 +204,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			}
 		}
 		if m != nil {
-			q.admitStarts(w, m, c.Sample, c.Ready, &reply)
+			q.admitStarts(w, m, c.Sample, c.Ready, c.Ledger, &reply)
 		}
 		changed = len(w.jobs)+len(w.attempts)+len(w.machines) > 0
 		return nil
@@ -317,13 +351,13 @@ func (m *machine) succeeds(session string) bool {
 // which it does only once its custody names it.
 func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Machine {
 	if m == nil {
-		rec := &store.Machine{ID: c.Machine, Session: c.Session, Version: c.Version, Inventory: *c.Inventory, FirstSeen: w.now}
+		rec := &store.Machine{ID: c.Machine, Session: c.Session, Ledger: c.Ledger, Version: c.Version, Inventory: *c.Inventory, FirstSeen: w.now}
 		w.machines[c.Machine] = rec
 		return rec
 	}
 	rec := &m.rec
 	settled := c.Session == rec.Session && c.PreviousSession == "" && len(rec.Previous) > 0
-	if settled || c.Session != rec.Session || c.Version != rec.Version || c.Inventory != nil && !reflect.DeepEqual(*c.Inventory, rec.Inventory) {
+	if settled || c.Session != rec.Session || c.Ledger != rec.Ledger || c.Version != rec.Version || c.Inventory != nil && !reflect.DeepEqual(*c.Inventory, rec.Inventory) {
 		rec = w.machine(c.Machine)
 		switch {
 		case c.Session != rec.Session:
@@ -334,7 +368,7 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 		case settled:
 			rec.Previous = nil
 		}
-		rec.Session, rec.Version = c.Session, c.Version
+		rec.Session, rec.Ledger, rec.Version = c.Session, c.Ledger, c.Version
 		if c.Inventory != nil {
 			rec.Inventory = *c.Inventory
 		}
@@ -511,7 +545,7 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 
 // admitStarts checks grants in plan order against the check-in that would
 // deliver them. Reconciliation and first offer share one custody write.
-func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, ready []string, reply *contract.CheckinReply) {
+func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, ready []string, ledger string, reply *contract.CheckinReply) {
 	pending := map[contract.AttemptRef]bool{}
 	var starts []contract.Directive
 	reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
@@ -569,7 +603,8 @@ func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, ready []
 						previous.PeerOffered = old.Machine != a.Machine
 					}
 				}
-				w.attempt(id).Unsent = false
+				offered := w.attempt(id)
+				offered.Unsent, offered.Ledger = false, ledger
 			}
 			reply.Directives = append(reply.Directives, d)
 			continue

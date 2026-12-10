@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 // record is the worker's custody file for one attempt, written when the
@@ -45,14 +46,90 @@ type record struct {
 
 func custodyDir(stateRoot string) string { return filepath.Join(stateRoot, "custody") }
 
+const ledgerName = "ledger"
+const legacyReleasesName = "verified-legacy-releases"
+
+func custodyLockPath(stateRoot string) string { return filepath.Join(stateRoot, "custody.lock") }
+
+// Only one worker may take a complete inventory or start from this ledger.
+// The descriptor closes on exec; the successor inventories before check-in.
+func lockCustody(stateRoot string) (*os.File, error) {
+	if err := os.MkdirAll(custodyDir(stateRoot), 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(custodyLockPath(stateRoot), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := localfs.TryLock(f); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("worker: lock custody: %w", err)
+	}
+	return f, nil
+}
+
+func readLedger(dir string) (string, error) {
+	id, err := os.ReadFile(filepath.Join(dir, ledgerName))
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if len(id) == 0 {
+		return "", errors.New("worker: empty custody ledger identity")
+	}
+	return string(id), nil
+}
+
+// The operator may attest individual pre-ledger grants using independently
+// verified installation and physical release evidence. This stays in that ledger
+// directory and is absent on a fresh installation.
+func readLegacyReleases(dir string) ([]contract.LegacyRelease, error) {
+	data, err := os.ReadFile(filepath.Join(dir, legacyReleasesName))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var releases []contract.LegacyRelease
+	if err := json.Unmarshal(data, &releases); err != nil {
+		return nil, fmt.Errorf("worker: verified legacy custody: %w", err)
+	}
+	for _, r := range releases {
+		if _, ok := attemptName(r.Ref); !ok || r.Ref.Attempt == 0 || r.Session == "" {
+			return nil, errors.New("worker: verified legacy release needs an attempt and session")
+		}
+	}
+	return releases, nil
+}
+
+func (w *worker) verifiedLegacyReleases(ctx context.Context) []contract.LegacyRelease {
+	runner, ok := w.cfg.Runner.(interface {
+		VerifyLegacyReleases(context.Context, []contract.LegacyRelease) ([]contract.LegacyRelease, error)
+	})
+	if !ok {
+		return nil
+	}
+	verified, err := runner.VerifyLegacyReleases(ctx, w.legacyReleases)
+	if err != nil {
+		log.Printf("worker: legacy custody: %v", err)
+		return nil
+	}
+	return verified
+}
+
 // CheckStorageIdle refuses to move state a stopped worker still has to adopt.
 func CheckStorageIdle(stateRoot string) error {
 	entries, err := os.ReadDir(custodyDir(stateRoot))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if len(entries) != 0 {
-		return errors.New("the local worker still has attempt custody; switch On, then wait for Off")
+	for _, e := range entries {
+		if e.Name() != ledgerName && e.Name() != legacyReleasesName {
+			return errors.New("the local worker still has attempt custody; switch On, then wait for Off")
+		}
 	}
 	return nil
 }
@@ -74,11 +151,20 @@ func AttemptTreesExited(stateRoot string, runner interface{ Exited(contract.Cust
 
 // HasCustodyLedger reports whether an install can keep its machine ID.
 func HasCustodyLedger(stateRoot string) (bool, error) {
-	if info, err := os.Stat(sessionPath(stateRoot)); err == nil {
-		if info.Mode().IsRegular() && info.Size() > 0 {
-			return true, nil
+	if id, err := readLedger(custodyDir(stateRoot)); err != nil || id != "" {
+		return id != "", err
+	}
+	if _, err := os.Stat(custodyLockPath(stateRoot)); errors.Is(err, fs.ErrNotExist) {
+		// An older installation can have only a session file before its
+		// first launch. A modern installation requires its ledger identity.
+		if info, err := os.Stat(sessionPath(stateRoot)); err == nil {
+			if info.Mode().IsRegular() && info.Size() > 0 {
+				return true, nil
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return false, err
 		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
+	} else if err != nil {
 		return false, err
 	}
 	entries, err := os.ReadDir(custodyDir(stateRoot))
@@ -180,23 +266,30 @@ func (w *worker) reportOrphans(recs []record) {
 }
 
 func readRecords(stateRoot string) ([]record, error) {
-	paths, err := filepath.Glob(filepath.Join(custodyDir(stateRoot), "*.json"))
+	dir := custodyDir(stateRoot)
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
 	var out []record
-	for _, p := range paths {
-		data, err := os.ReadFile(p)
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
 		if err != nil {
 			return nil, err
 		}
 		var r record
 		if err := json.Unmarshal(data, &r); err != nil {
-			return nil, fmt.Errorf("custody record %s: %w", filepath.Base(p), err)
+			return nil, fmt.Errorf("custody record %s: %w", e.Name(), err)
 		}
 		name, ok := attemptName(r.Ref)
-		if !ok || name+".json" != filepath.Base(p) || r.Dirs != attemptDirs(stateRoot, name) {
-			return nil, fmt.Errorf("custody record %s names another attempt", filepath.Base(p))
+		if !ok || name+".json" != e.Name() || r.Dirs != attemptDirs(stateRoot, name) {
+			return nil, fmt.Errorf("custody record %s names another attempt", e.Name())
 		}
 		out = append(out, r)
 	}

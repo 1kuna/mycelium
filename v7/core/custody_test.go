@@ -608,6 +608,84 @@ func TestCustodyLeaveForgetsStoppedMachineAfterReplacement(t *testing.T) {
 	}
 }
 
+func TestSettledReleaseByLedger(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		name := "recorded inventory"
+		if legacy {
+			name = "verified legacy release"
+		}
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			inv := inventory
+			inv.Containment = "cgroup-v2"
+			c := contract.Checkin{Machine: "m1", Session: "s1", Ledger: "original", Inventory: &inv}
+			if legacy {
+				c.Ledger = ""
+			}
+			send := func() contract.CheckinReply {
+				t.Helper()
+				c.Sample = contract.Sample{At: e.clock.Now(), Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}, FreeCPUs: 8}
+				reply, err := e.q.Checkin(e.ctx, c)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return reply
+			}
+			e.submit(spec("inventory"))
+			send()
+			e.tick()
+			offer := find(send(), contract.ActStart)
+			if offer == nil {
+				t.Fatal("no start offer")
+			}
+			ref := offer.Ref
+			c.Attempts = []contract.AttemptReport{running(ref)}
+			send()
+			e.clock.Advance(machineLossGrace)
+			e.checkin("m2", "s2")
+			e.tick()
+			if find(e.checkin("m2", "s2"), contract.ActStart) == nil {
+				t.Fatal("no replacement offer to settle the original")
+			}
+			c.Session, c.PreviousSession, c.Ledger = "successor", "intervening", "original"
+			c.Attempts = nil
+			if legacy {
+				c.LegacyReleases = []contract.LegacyRelease{{Ref: ref, Session: "wrong"}}
+				send()
+				if !custodyHeld(e, ref) {
+					t.Fatal("legacy session mismatch dropped custody")
+				}
+				c.LegacyReleases[0].Session = "s1"
+			}
+			c.Attempts = []contract.AttemptReport{{Ref: ref, Phase: contract.PhaseRecovering}}
+			send()
+			if !custodyHeld(e, ref) {
+				t.Fatal("a reported unresolved attempt lost custody")
+			}
+			e.reopen()
+			c.Attempts = nil
+			reset := c
+			reset.Ledger = "reinstalled"
+			if _, err := e.q.Checkin(e.ctx, reset); code(err) != contract.CodeMachineCustodyMissing {
+				t.Fatalf("ledgerless reinstall reused the old machine ID: %v", err)
+			}
+			foreign := c
+			foreign.Machine = "another-machine"
+			if _, err := e.q.Checkin(e.ctx, foreign); err != nil || !custodyHeld(e, ref) {
+				t.Fatalf("another machine changed custody: %v", err)
+			}
+			send()
+			e.reopen()
+			if custodyHeld(e, ref) {
+				t.Fatal("the original ledger did not durably release the settled attempt")
+			}
+			if err := e.complete("m1", "successor", ref, true, "", nil); !errors.Is(err, contract.ErrStale) {
+				t.Fatalf("release changed the result fence: %v", err)
+			}
+		})
+	}
+}
+
 func custodyCheckin(e *env, machine, session, previous string, reports ...contract.AttemptReport) contract.CheckinReply {
 	e.t.Helper()
 	inv := inventory
