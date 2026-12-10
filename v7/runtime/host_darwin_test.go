@@ -77,7 +77,7 @@ func TestPublicImageReadOnlyInPlainJobs(t *testing.T) {
 				if err := r.MigrateEnvironmentCache(t.Context(), func() ([]string, error) { return nil, nil }); err != nil {
 					t.Fatal(err)
 				}
-				if err := r.ProtectEnvironment(t.Context(), image); err != nil {
+				if err := r.PublishEnvironment(t.Context(), image, func() error { return nil }); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -366,8 +366,92 @@ func TestDarwinCachePublicationRejectsCredentialAlias(t *testing.T) {
 		t.Fatal(err)
 	}
 	runner := New(Config{Installed: true, EnvironmentCache: cacheRoot, Credentials: []string{filepath.Join(alias, "credential")}}).(*Runner)
-	if err := runner.ProtectEnvironment(t.Context(), dir); err == nil || !strings.Contains(err.Error(), "overlaps protected worker storage") {
+	if err := runner.PublishEnvironment(t.Context(), dir, func() error {
+		t.Error("credential alias allowed the environment to publish")
+		return nil
+	}); err == nil || !strings.Contains(err.Error(), "overlaps protected worker storage") {
 		t.Fatalf("publication must refuse read grants through a credential alias: %v", err)
+	}
+}
+
+func TestDarwinCacheMigrationSerializesWithPublication(t *testing.T) {
+	if !darwinPlainJobs() {
+		t.Skip("requires the administrator-provisioned macOS job helper")
+	}
+	for _, kind := range []string{"public-image", "retained-environment"} {
+		t.Run(kind, func(t *testing.T) {
+			cacheRoot := t.TempDir()
+			images := env.PublicImageRoot(cacheRoot)
+			runner := New(Config{Installed: true, EnvironmentCache: cacheRoot, PublicImages: images,
+				EnvironmentEntryParents: env.EnvironmentEntryParents(cacheRoot)}).(*Runner)
+			cache := env.New(cacheRoot, nil, runner)
+			stage := filepath.Join(env.EnvironmentEntryParents(cacheRoot)[0], "entry")
+			final := stage
+			if kind == "public-image" {
+				stage = filepath.Join(filepath.Dir(images), "stage")
+				final = filepath.Join(images, "entry")
+			}
+			for _, dir := range []string{stage, filepath.Dir(final)} {
+				if err := os.MkdirAll(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(stage, "payload"), []byte("published"), 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			publication, release := make(chan struct{}), make(chan struct{})
+			published := make(chan error, 1)
+			go func() {
+				published <- runner.PublishEnvironment(t.Context(), stage, func() error {
+					close(publication)
+					<-release
+					if err := os.WriteFile(filepath.Join(stage, ".myce-env.json"), []byte(`{"key":"entry"}`), 0600); err != nil {
+						return err
+					}
+					if stage != final {
+						return os.Rename(stage, final)
+					}
+					return nil
+				})
+			}()
+			select {
+			case <-publication:
+			case err := <-published:
+				t.Fatalf("protection failed before publication: %v", err)
+			}
+			if runner.cacheACL.TryLock() {
+				runner.cacheACL.Unlock()
+				close(release)
+				<-published
+				t.Fatal("migration could take its snapshot before publication commits")
+			}
+			migrating := make(chan struct{})
+			migrated := make(chan error, 1)
+			go func() {
+				close(migrating)
+				migrated <- cache.PruneRetired(t.Context())
+			}()
+			<-migrating
+			close(release)
+			if err := <-published; err != nil {
+				t.Fatal(err)
+			}
+			if err := <-migrated; err != nil {
+				t.Fatal(err)
+			}
+
+			s := spec(t, `
+set -eu
+test "$(/usr/bin/id -u)" -ge 1073741824
+test "$(/bin/cat "$PAYLOAD")" = published
+`)
+			s.PlainPayload = true
+			s.Env["PAYLOAD"], s.ReadRoots = filepath.Join(final, "payload"), []string{final}
+			if exit := waitExitOf(t, start(t, runner, s), 5*time.Second); exit.Code != 0 {
+				t.Fatalf("migration interfered with the published entry: %+v", exit)
+			}
+		})
 	}
 }
 

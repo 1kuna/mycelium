@@ -146,22 +146,24 @@ func (r *Runner) preparePythonRoot(ctx context.Context, root string) error {
 	return nil
 }
 
-// ProtectEnvironment runs before the ready marker or directory rename makes
-// an environment visible. An installer may have renamed files from outside
-// the cache, so inheritance alone cannot protect a newly published tree.
-func (r *Runner) ProtectEnvironment(ctx context.Context, dir string) error {
+// PublishEnvironment applies the ACL before making the environment visible.
+// Keep migration out until the ready marker or rename has committed.
+func (r *Runner) PublishEnvironment(ctx context.Context, dir string, publish func() error) error {
 	if !r.cfg.Installed || r.cfg.EnvironmentCache == "" {
-		return nil
+		return publish()
 	}
 	r.cacheACL.Lock()
 	defer r.cacheACL.Unlock()
 	if _, err := user.LookupGroup(darwinJobGroup); err != nil {
 		if !darwinPlainJobs() {
-			return nil
+			return publish()
 		}
 		return err
 	}
-	return r.protectEnvironment(ctx, dir)
+	if err := r.protectEnvironment(ctx, dir); err != nil {
+		return err
+	}
+	return publish()
 }
 
 func (r *Runner) protectEnvironment(ctx context.Context, dir string) error {

@@ -336,11 +336,6 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 	}
 	m.Build = time.Since(start)
 	m.Bytes = treeBytes(image)
-	if c.protect != nil {
-		if err := c.protect(ctx, image); err != nil {
-			return marker{}, err
-		}
-	}
 	markerBytes, err := json.Marshal(m)
 	if err != nil {
 		return marker{}, err
@@ -351,7 +346,9 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 	if err := os.MkdirAll(filepath.Join(c.root, envsDir), 0700); err != nil {
 		return marker{}, err
 	}
-	if err := os.Rename(image, c.envDir(r.Key)); err != nil {
+	if err := c.publishEnvironment(ctx, image, func() error {
+		return os.Rename(image, c.envDir(r.Key))
+	}); err != nil {
 		return marker{}, err
 	}
 	c.recordBytes(r.Key, m.Bytes)
