@@ -479,23 +479,93 @@ func writeJSON(p string, v any) error {
 	return localfs.RenameDurable(f.Name(), p)
 }
 
-// RecordJob writes the accepted job into an entry's receipt and drops its
-// staged uploads: the queue's verified store owns those bytes now.
+// RecordJob persists queue acceptance before reclaiming the frozen files.
+// The caller holds the checkout lock across preparation, upload and recording.
 func RecordJob(receiptPath string, job contract.Job) error {
+	if job.ID == "" {
+		return errors.New("submission acknowledgement is missing a job ID")
+	}
 	var r receipt
 	if err := readJSON(receiptPath, &r); err != nil {
 		return err
 	}
-	dir := filepath.Dir(receiptPath)
-	for _, file := range r.Uploads {
-		if filepath.Base(file) != file {
-			return errors.New("invalid saved upload path")
+	r.JobID, r.Status, r.FilesExpired = job.ID, string(job.State), job.FilesExpired
+	r.SubmitUnconfirmed, r.RefusalCode, r.RefusalReason = "", "", ""
+	if err := writeJSON(receiptPath, r); err != nil {
+		return err
+	}
+	return removeStagedFiles(filepath.Dir(receiptPath), r.Uploads)
+}
+
+func removeStagedFiles(dir string, uploads map[string]string) error {
+	var result error
+	remove := func(file string) {
+		path := filepath.Join(dir, file)
+		info, err := os.Lstat(path)
+		if err == nil && info.Mode().IsRegular() {
+			err = os.Remove(path)
 		}
-		if err := os.Remove(filepath.Join(dir, file)); err != nil && !os.IsNotExist(err) {
-			return err
+		if err != nil && !os.IsNotExist(err) {
+			result = errors.Join(result, err)
 		}
 	}
-	r.JobID, r.Status, r.FilesExpired, r.Uploads = job.ID, string(job.State), job.FilesExpired, nil
-	r.SubmitUnconfirmed, r.RefusalCode, r.RefusalReason = "", "", ""
-	return writeJSON(receiptPath, r)
+	// Older accepted receipts can omit the upload map.
+	remove("source.tar")
+	remove("extension.json")
+	for _, file := range uploads {
+		if filepath.Base(file) == file && (strings.HasPrefix(file, "input-") || strings.HasPrefix(file, "shared-")) {
+			remove(file)
+		}
+	}
+	return result
+}
+
+// CleanupReceipts reclaims abandoned staging in the current checkout only
+// where a receipt records queue acceptance. Busy checkouts are retried the
+// next time the client starts.
+func CleanupReceipts() error {
+	dir := filepath.Join(".mycelium", "receipts")
+	f, err := os.OpenFile(filepath.Join(dir, "submit.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := localfs.TryLock(f); err != nil {
+		if localfs.LockBusy(err) {
+			return nil
+		}
+		return err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	var result error
+	for _, entry := range entries {
+		if !entry.IsDir() || len(entry.Name()) != sha256.Size*2 {
+			continue
+		}
+		if _, err := hex.DecodeString(entry.Name()); err != nil {
+			continue
+		}
+		stage := filepath.Join(dir, entry.Name())
+		path := filepath.Join(stage, "receipt.json")
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		// Legacy spec fields can differ. Only custody and the staged
+		// file list matter when reclaiming the local bytes.
+		var ack struct {
+			JobID   string            `json:"job_id"`
+			Uploads map[string]string `json:"uploads"`
+		}
+		if readJSON(path, &ack) == nil && ack.JobID != "" {
+			result = errors.Join(result, removeStagedFiles(stage, ack.Uploads))
+		}
+	}
+	return result
 }

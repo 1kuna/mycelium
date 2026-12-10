@@ -2,10 +2,13 @@ package cli
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -227,21 +230,160 @@ func TestInit(t *testing.T) {
 	}
 }
 
-// A keyed entry run records its receipt beside the adapter.
 func TestEntryRunWritesReceipt(t *testing.T) {
-	f, url := newFake(t)
-	root := project(t)
-	t.Chdir(root)
-	f.finish = succeed(f, nil)
-	if _, stderr, code := runCLI(t, url, "", "run", "--entry", "report", "--wait"); code != 0 {
+	_, url := newFake(t)
+	t.Chdir(project(t))
+	if _, stderr, code := runCLI(t, url, "", "run", "--entry", "report"); code != 0 {
 		t.Fatalf("exit %d: %s", code, stderr)
 	}
-	receipts, _ := filepath.Glob(filepath.Join(root, ".mycelium", "receipts", "*", "receipt.json"))
-	if len(receipts) != 1 {
-		t.Fatalf("receipts %v", receipts)
+	path := onlyReceipt(t)
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil || len(entries) != 1 || entries[0].Name() != "receipt.json" {
+		t.Fatalf("receipt contents %v: %v", entries, err)
 	}
-	b, err := os.ReadFile(receipts[0])
-	if err != nil || !strings.Contains(string(b), fmt.Sprintf("%q", jobID)) {
-		t.Fatalf("receipt %s %v", b, err)
+	var got receipt
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
 	}
+	if err := json.Unmarshal(data, &got); err != nil || got.JobID != jobID || got.Status != contract.StateQueued ||
+		len(got.Spec.Files[SourceBundle].SHA256) != 64 {
+		t.Fatalf("receipt %s: %v", data, err)
+	}
+}
+
+func TestEntryRunInterruptedUploadRetainsSource(t *testing.T) {
+	f, url := newFake(t)
+	t.Chdir(project(t))
+	f.mu.Lock()
+	f.interruptUpload = true
+	f.mu.Unlock()
+	args := []string{"run", "--entry", "report", "--key", "retry"}
+	if _, stderr, code := runCLI(t, url, "", args...); code == 0 || !strings.Contains(stderr, "file_upload_interrupted") {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	path := onlyReceipt(t)
+	source := filepath.Join(filepath.Dir(path), "source.tar")
+	before, err := os.ReadFile(path)
+	if err != nil || !bytes.Contains(before, []byte(`"status": "intent"`)) {
+		t.Fatalf("pending receipt %s: %v", before, err)
+	}
+	if data, err := os.ReadFile(source); err != nil || len(data) == 0 {
+		t.Fatalf("pending source has %d bytes: %v", len(data), err)
+	}
+	if _, stderr, code := runCLI(t, url, "", "version"); code != 0 || stderr != "" {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	if _, err := os.Stat(source); err != nil {
+		t.Fatalf("cleanup removed unconfirmed source: %v", err)
+	}
+	f.mu.Lock()
+	f.interruptUpload = false
+	f.mu.Unlock()
+	if _, stderr, code := runCLI(t, url, "", args...); code != 0 {
+		t.Fatalf("retry exit %d: %s", code, stderr)
+	}
+	if _, err := os.Stat(source); !os.IsNotExist(err) {
+		t.Fatalf("staged source after acknowledgement: %v", err)
+	}
+}
+
+func TestEntryUploadsReuseQueueBytesAcrossCheckouts(t *testing.T) {
+	f, url := newFake(t)
+	args := []string{"run", "--entry", "report", "--input", "payload=job.yaml"}
+	run := func(key string) []string {
+		t.Helper()
+		t.Chdir(project(t))
+		f.mu.Lock()
+		f.requests = nil
+		f.mu.Unlock()
+		if _, stderr, code := runCLI(t, url, "", append(slices.Clone(args), "--key", key)...); code != 0 {
+			t.Fatalf("exit %d: %s", code, stderr)
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return slices.Clone(f.requests)
+	}
+	first := run("first")
+	reused := run("second")
+	count := func(requests []string, prefix string) int {
+		n := 0
+		for _, req := range requests {
+			if strings.HasPrefix(req, prefix) {
+				n++
+			}
+		}
+		return n
+	}
+	if count(first, "PATCH /api/files/uploads/") != 2 ||
+		count(reused, "POST /api/files/uploads/") != 0 ||
+		count(reused, "PATCH /api/files/uploads/") != 0 ||
+		count(reused, "HEAD /api/files/blobs/") != 2 {
+		t.Fatalf("initial requests %v; second checkout requests %v", first, reused)
+	}
+}
+
+func TestStartupCleansAcknowledgedReceipts(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, tc := range []struct {
+		name, body string
+		remove     bool
+	}{
+		{"legacy", `{"job_id":"accepted","status":"queued","spec":{"legacy_field":true}}`, true},
+		{"crash-after-recording", `{"job_id":"accepted","status":"running","uploads":{"files/input":"input-frozen"}}`, true},
+		{"pending", `{"status":"intent"}`, false},
+		{"unconfirmed", `{"submission_unconfirmed":"reply lost"}`, false},
+		{"malformed", `{"job_id":"partial"`, false},
+	} {
+		dir := filepath.Join(".mycelium", "receipts", fmt.Sprintf("%x", sha256.Sum256([]byte(tc.name))))
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "receipt.json")
+		if err := os.WriteFile(path, []byte(tc.body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"source.tar", "extension.json", "input-frozen"} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("staged"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, stderr, code := runCLI(t, "", "", "version"); code != 0 || stderr != "" {
+			t.Fatalf("exit %d: %s", code, stderr)
+		}
+		for _, name := range []string{"source.tar", "extension.json", "input-frozen"} {
+			removed := tc.remove && (name != "input-frozen" || tc.name == "crash-after-recording")
+			_, err := os.Stat(filepath.Join(dir, name))
+			if removed && !os.IsNotExist(err) || !removed && err != nil {
+				t.Errorf("%s %s, want removed=%v: %v", tc.name, name, removed, err)
+			}
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != tc.body {
+			t.Errorf("%s receipt changed to %q: %v", tc.name, data, err)
+		}
+	}
+}
+
+func TestEntryAdviceLeavesNoStagedReceipt(t *testing.T) {
+	_, url := newFake(t)
+	t.Chdir(project(t))
+	adapter := filepath.Join(".mycelium", "adapter.yaml")
+	if _, stderr, code := runCLI(t, url, "", "spec", "check", "--resolve", "--entry", "report", adapter); code != 1 || !strings.Contains(stderr, "no eligible target") {
+		t.Fatalf("resolve exit %d: %s", code, stderr)
+	}
+	if _, stderr, code := runCLI(t, url, "", "portability", "--adapter", adapter, "--entry", "report"); code != 0 {
+		t.Fatalf("portability exit %d: %s", code, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(".mycelium", "receipts")); !os.IsNotExist(err) {
+		t.Fatalf("advice created receipt storage: %v", err)
+	}
+}
+
+func onlyReceipt(t *testing.T) string {
+	t.Helper()
+	receipts, err := filepath.Glob(filepath.Join(".mycelium", "receipts", "*", "receipt.json"))
+	if err != nil || len(receipts) != 1 {
+		t.Fatalf("receipts %v: %v", receipts, err)
+	}
+	return receipts[0]
 }

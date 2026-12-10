@@ -272,14 +272,14 @@ func spec(ctx context.Context, s stdio, args []string) error {
 		_, err := fmt.Fprintf(s.out, "%s: valid (static checks only)\n", path)
 		return err
 	}
-	sub, err := lower(ctx, path, *entry, explicit(f, "platform", platform))
+	wire, err := lower(ctx, path, *entry, explicit(f, "platform", platform))
 	if err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
 	var report struct {
 		Targets []target `json:"targets"`
 	}
-	if err := advise(ctx, s, a, "/api/resolve", map[string]any{"spec": sub.Spec, "inspect_nas": *inspectNAS}, &report); err != nil {
+	if err := advise(ctx, s, a, "/api/resolve", map[string]any{"spec": wire, "inspect_nas": *inspectNAS}, &report); err != nil {
 		return err
 	}
 	if !slices.ContainsFunc(report.Targets, func(t target) bool { return t.Eligible }) {
@@ -293,11 +293,12 @@ type target struct {
 }
 
 // lower reads an adapter entry, or a batch file when path isn't an adapter.
-func lower(ctx context.Context, path, entry string, platform *string) (contract.Submission, error) {
+func lower(ctx context.Context, path, entry string, platform *string) (contract.Spec, error) {
 	if strings.HasSuffix(path, "adapter.yaml") || entry != "" {
-		return author.Entry(ctx, path, entry, contract.Overrides{Platform: platform})
+		return author.EntrySpec(ctx, path, entry, contract.Overrides{Platform: platform})
 	}
-	return author.Batch(path)
+	sub, err := author.Batch(path)
+	return sub.Spec, err
 }
 
 // advise posts a read-only advice request and prints its report indented.
@@ -335,11 +336,11 @@ func portability(ctx context.Context, s stdio, args []string) error {
 	}
 	body := map[string]any{"extension": *extension, "project": *project}
 	if *adapter != "" {
-		sub, err := author.Entry(ctx, *adapter, *entry, contract.Overrides{})
+		wire, err := author.EntrySpec(ctx, *adapter, *entry, contract.Overrides{})
 		if err != nil {
 			return err
 		}
-		body["spec"] = sub.Spec
+		body["spec"] = wire
 	}
 	return advise(ctx, s, a, "/api/portability", body, nil)
 }

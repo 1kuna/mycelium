@@ -52,7 +52,7 @@ func TestDevRunsCommandAndFetchesVerifiedOutput(t *testing.T) {
 	}
 }
 
-func TestDevReportsVerifiedSourceDigest(t *testing.T) {
+func TestDevRetriesUsingVerifiedSourceDigest(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -81,6 +81,10 @@ func TestDevReportsVerifiedSourceDigest(t *testing.T) {
 	git("init", "-q")
 	write("payload.sh", `set -eu
 test ! -e .myce-source.tar
+if [ "$MYCE_ATTEMPT" = 1 ]; then
+    exec sleep 60
+fi
+test "$MYCE_ATTEMPT" = 2
 printf '%s\n' "$MYCE_SOURCE_DIGEST" > digest.txt
 `)
 	git("add", "payload.sh")
@@ -94,11 +98,32 @@ entries:
       env: {MYCE_SOURCE_DIGEST: authored-value}
     outputs: {digest.txt: results}
 `)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
 	var out, errOut bytes.Buffer
-	code := Session(context.Background(), []string{"--", "sh", "-ec", `
+	code := Session(ctx, []string{"--", "sh", "-ec", `
 myce run --adapter adapter.yaml --entry proof > receipt.json
 job=$(sed -n 's/.*"job_id":"\([^"]*\)".*/\1/p' receipt.json)
 test -n "$job"
+set -- .mycelium/receipts/*/receipt.json
+test "$#" = 1
+test -f "$1"
+test ! -e "${1%/*}/source.tar"
+await_state() {
+    for i in $(seq 1 150); do
+        state=$(myce status "$job" --json)
+        case "$state" in
+            *'"state":"'"$1"'"'*) return 0 ;;
+        esac
+        sleep 0.1
+    done
+    printf 'wanted %s, latest status: %s\n' "$1" "$state" >&2
+    return 1
+}
+await_state running
+myce pause "$job" --yield --confirm-restart --project example --reason "retry from queue source"
+await_state paused
+myce resume "$job"
 myce wait "$job" --timeout 30s
 myce result "$job" --out result
 `}, strings.NewReader(""), &out, &errOut)

@@ -21,17 +21,18 @@ const token = "fleet-secret-0123456789"
 // fakeAPI is an in-memory queue behind the consumer routes. Jobs finish
 // when a test says so; finish runs on the first wait for a job.
 type fakeAPI struct {
-	mu       sync.Mutex
-	jobs     map[string]*contract.Job
-	keys     map[string]string
-	logs     map[string][]contract.Log
-	blobs    map[string][]byte
-	finish   func(j *contract.Job)
-	cancel   contract.Cancellation
-	status   contract.CompactStatus
-	health   contract.HealthReport
-	requests []string
-	bodies   map[string]string
+	mu              sync.Mutex
+	jobs            map[string]*contract.Job
+	keys            map[string]string
+	logs            map[string][]contract.Log
+	blobs           map[string][]byte
+	finish          func(j *contract.Job)
+	interruptUpload bool
+	cancel          contract.Cancellation
+	status          contract.CompactStatus
+	health          contract.HealthReport
+	requests        []string
+	bodies          map[string]string
 }
 
 func newFake(t *testing.T) (*fakeAPI, string) {
@@ -159,6 +160,10 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Upload-Offset", "0")
 	case len(parts) == 4 && parts[2] == "uploads" && r.Method == "PATCH":
+		if f.interruptUpload {
+			refuse(w, http.StatusConflict, "file_upload_interrupted")
+			return
+		}
 		f.blobs[parts[3]] = body
 		w.WriteHeader(204)
 	case parts[1] == "hosts" && r.Method == "GET":

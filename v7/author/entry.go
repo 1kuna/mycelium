@@ -67,29 +67,46 @@ func readEntry(adapterPath, name string, narrow *string) (selected, string, erro
 // A repeat with the same code, arguments and inputs returns the same key
 // and receipt, so the queue returns the same job.
 func Entry(ctx context.Context, adapterPath, entry string, o contract.Overrides) (contract.Submission, error) {
+	sub, unlock, err := LockEntry(ctx, adapterPath, entry, o)
+	if err == nil {
+		unlock()
+	}
+	return sub, err
+}
+
+// LockEntry keeps preparation and submission under the same checkout lock.
+// The caller releases it after recording the accepted job or abandoning the attempt.
+func LockEntry(ctx context.Context, adapterPath, entry string, o contract.Overrides) (contract.Submission, func(), error) {
 	p, root, err := readEntry(adapterPath, entry, o.Platform)
 	if err != nil {
-		return contract.Submission{}, err
+		return contract.Submission{}, nil, err
 	}
 	pl, err := newPlan(ctx, root, p, o)
 	if err != nil {
-		return contract.Submission{}, err
+		return contract.Submission{}, nil, err
 	}
 	key := o.Key
 	if key != "" && !keyRule.MatchString(key) {
-		return contract.Submission{}, refusal(64, "entry_invalid: invalid submission key")
+		return contract.Submission{}, nil, refusal(64, "entry_invalid: invalid submission key")
 	}
 	receipts := filepath.Join(root, ".mycelium", "receipts")
 	if err = os.MkdirAll(receipts, 0700); err != nil {
-		return contract.Submission{}, err
+		return contract.Submission{}, nil, err
 	}
-	// One preparation at a time per checkout: identical generated keys
-	// freeze once (#1383).
 	unlock, err := lockCheckout(ctx, filepath.Join(receipts, "submit.lock"), pl.Deadline, pl.Name, key)
 	if err != nil {
-		return contract.Submission{}, err
+		return contract.Submission{}, nil, err
 	}
-	defer unlock()
+	sub, err := pl.stageEntry(ctx, receipts, key)
+	if err != nil {
+		unlock()
+		return contract.Submission{}, nil, err
+	}
+	return sub, unlock, nil
+}
+
+func (pl *plan) stageEntry(ctx context.Context, receipts, key string) (contract.Submission, error) {
+	var err error
 	stale, _ := filepath.Glob(filepath.Join(receipts, ".prepare-*"))
 	for _, s := range stale {
 		if err = os.RemoveAll(s); err != nil {
@@ -149,6 +166,33 @@ func Entry(ctx context.Context, adapterPath, entry string, o contract.Overrides)
 		}
 	}
 	return sub, nil
+}
+
+// EntrySpec freezes an adapter for read-only advice, using scratch space
+// because there is no submission to resume.
+func EntrySpec(ctx context.Context, adapterPath, entry string, o contract.Overrides) (spec contract.Spec, err error) {
+	p, root, err := readEntry(adapterPath, entry, o.Platform)
+	if err != nil {
+		return spec, err
+	}
+	pl, err := newPlan(ctx, root, p, o)
+	if err != nil {
+		return spec, err
+	}
+	key, err := pl.identify(ctx, "")
+	if err != nil {
+		return spec, err
+	}
+	stage, err := os.MkdirTemp("", "myce-advice-")
+	if err != nil {
+		return spec, err
+	}
+	defer func() { err = errors.Join(err, os.RemoveAll(stage)) }()
+	f, err := pl.freeze(ctx, stage, key)
+	if err != nil {
+		return spec, err
+	}
+	return f.spec.contract(), nil
 }
 
 // prepare freezes into a private stage and publishes it with its receipt
