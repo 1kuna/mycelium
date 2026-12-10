@@ -248,7 +248,7 @@ func (p *pass) blockOf(m *machine) *contract.Reason {
 		r.Clears, r.Next = "the worker verifies its custody ledger", "restore access to the worker's existing custody ledger"
 	case m.pools["ram"] == nil || mv.Sample.MemoryStale:
 		by := p.soon(m)
-		r = p.reason(contract.ReasonMachineSilent, mv.ID, &by, "no memory reading")
+		r = p.reason(contract.ReasonMemoryReading, mv.ID, &by, "no current RAM reading")
 	case mv.AwaitingRAM:
 		by := p.soon(m)
 		r = p.reason(contract.ReasonWaitingForRoom, mv.ID, &by, "awaiting a RAM reading after a memory stop")
@@ -267,6 +267,12 @@ func (p *pass) blockOf(m *machine) *contract.Reason {
 		return nil
 	}
 	return &r
+}
+
+// memoryUnavailable covers both lost contact and missing RAM readings.
+// Neither can establish idle capacity or justify a memory stop.
+func (m *machine) memoryUnavailable() bool {
+	return m.block != nil && (m.block.Code == contract.ReasonMachineSilent || m.block.Code == contract.ReasonMemoryReading)
 }
 
 func (p *pass) scarcities() {

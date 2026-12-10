@@ -199,7 +199,7 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 			r.cands = slices.DeleteFunc(r.cands, func(d *device) bool { return d.off != "" || !d.d.Unified && d.pool == nil })
 			if len(r.cands) < r.width {
 				by := p.soon(m)
-				b := p.reason(contract.ReasonMachineSilent, m.v.ID, &by, r.placement(nil)+" needs current card memory readings")
+				b := p.reason(contract.ReasonMemoryReading, m.v.ID, &by, r.placement(nil)+" needs current card memory readings")
 				r.block = &b
 			}
 		}

@@ -32,6 +32,8 @@ const (
 	ReasonRetrying        = "retrying"            // requeued after an attempt ended; next pass places it. By: next pass.
 	ReasonUpstream        = "waiting_on_upstream" // `after:` producer not accepted yet. By: producer's expected end.
 
+	ReasonMemoryReading = "waiting_for_memory_reading" // a fitting route needs a current memory sample. By: control window.
+
 	// Owned by someone else: Next names their action.
 	ReasonPaused             = "paused"              // you: myce resume
 	ReasonNeedsYou           = "needs_you"           // you: fix spec, inputs, lock or recipe (Detail says which)
@@ -46,7 +48,7 @@ const (
 var reasonOwners = map[string]Owner{
 	ReasonStarting: OwnerMycelium, ReasonWaitingForRoom: OwnerMycelium, ReasonBehindHigher: OwnerMycelium,
 	ReasonFasterElsewhere: OwnerMycelium, ReasonPreparing: OwnerMycelium, ReasonReleasing: OwnerMycelium,
-	ReasonMachineSilent: OwnerMycelium, ReasonRetrying: OwnerMycelium, ReasonUpstream: OwnerMycelium,
+	ReasonMachineSilent: OwnerMycelium, ReasonMemoryReading: OwnerMycelium, ReasonRetrying: OwnerMycelium, ReasonUpstream: OwnerMycelium,
 	ReasonPaused: OwnerYou, ReasonNeedsYou: OwnerYou, ReasonCantRunAnywhere: OwnerYou,
 	ReasonMachineOff: OwnerOperator, ReasonCustodyUnconfirmed: OwnerOperator, ReasonOwnerBusy: OwnerMachineOwner,
 	ReasonProjectLimit: OwnerPolicy, ReasonStorageDown: OwnerOperator,

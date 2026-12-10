@@ -15,7 +15,7 @@ import (
 func (p *pass) idle(opportunities map[*machine]map[string]contract.IdleSlot) []contract.IdleSlot {
 	var out []contract.IdleSlot
 	for _, m := range p.machines {
-		if m.block != nil && m.block.Code == contract.ReasonMachineSilent {
+		if m.memoryUnavailable() {
 			continue
 		}
 		for _, d := range m.devices {
