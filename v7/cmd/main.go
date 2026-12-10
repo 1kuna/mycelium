@@ -244,5 +244,5 @@ func workerRole(args []string) error {
 		return err
 	}
 	return runPlatformWorker(ctx, dev.WorkerConfig{Node: n, API: c, Transfer: files.NewTransfer(n.Queue, token, hc),
-		Prober: probe.Local(n), Clock: contract.SystemClock{}, Version: version, Upgrade: upgrade, Restart: reexec})
+		Prober: probe.Local(n), Clock: contract.SystemClock{}, Version: version, Installed: true, Upgrade: upgrade, Restart: reexec})
 }

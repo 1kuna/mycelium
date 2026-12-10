@@ -1,7 +1,7 @@
 # Native job isolation
 
-Jobs run as ordinary processes under the worker's account. What they can reach
-depends on the isolation mode. None of these is a hostile multi-tenant
+Jobs run as ordinary processes. What they can reach depends on the isolation
+mode and the worker's platform. None of these is a hostile multi-tenant
 boundary: root, kernel exploits and other unsandboxed processes of the same
 user are outside it.
 
@@ -29,8 +29,10 @@ files and worker caches, any installed role's configuration, credential,
 environment or joining files, the worker's secret root, or other paths the
 worker explicitly hides. Pass any access a job needs as a declared input.
 
-- **macOS:** a Seatbelt profile denies those paths. Seatbelt also refuses setuid
-  tools such as `sudo` and `crontab`.
+- **macOS:** a configured plain job runs as a separate standard user. macOS
+  enforces the worker account's file permissions and ACLs. Workers without
+  the job helper keep the Seatbelt profile, which denies those paths and
+  refuses setuid tools such as `sudo` and `crontab`.
 - **Linux:** Landlock (ABI 2 or later) denies reads of those paths and implies
   `no_new_privs`. A worker without Landlock logs that it can't withhold them.
   Files created during the job directly in a parent of a denied path (such as
@@ -62,11 +64,13 @@ or namespace policy change.
 - **macOS Seatbelt:** targeted denials of other jobs' files, worker storage and
   credential roots; Metal stays available. `needs.network: true` grants
   outbound access except other loopback services and the queue's port.
-  Every Darwin attempt starts under Seatbelt, including plain jobs and jobs
-  declaring `isolation: unsandboxed`. macOS rejects a second profile in all
-  modes, including `sandboxed` and `ci`. Run commands that use
-  `/usr/bin/sandbox-exec` or call `sandbox_init` directly on macOS outside
-  Mycelium, from a process that has no Seatbelt profile.
+  It applies to sandboxed jobs, extensions, and all jobs on workers without
+  the plain job helper. macOS rejects a second profile inside Seatbelt.
+- **macOS plain jobs:** on a [configured worker](operations.md#enable-plain-macos-jobs),
+  a plain payload has its own standard UID. Its descendants keep that real
+  UID across process group and session changes. The worker uses it to
+  monitor and clean up the whole tree. Commands such as `sandbox-exec`,
+  `ps`, and `top` work in this mode.
 - **Windows:** the MSI creates a dedicated local standard user for native CPU
   commands. Each attempt gets its own Windows logon, working directory and
   temporary directory on the selected drive. Mycelium grants that logon access

@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"mycelium/v7/contract"
+	"mycelium/v7/env"
 )
 
 func TestLegacyQualificationSupervisorDirectory(t *testing.T) {
@@ -48,22 +50,57 @@ func TestPublicImageReadOnlyInPlainJobs(t *testing.T) {
 	if err := os.WriteFile(file, []byte("original"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	runner := New(Config{StateRoot: state, Hide: []string{state}, PublicImages: images})
-	for _, mode := range []string{"plain", "apfs-clone"} {
-		t.Run(mode, func(t *testing.T) {
+	if err := os.Chmod(file, 0666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(image, 0777); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []struct {
+		name          string
+		jobUID, clone bool
+	}{
+		{name: "seatbelt"},
+		{name: "seatbelt-clone", clone: true},
+		{name: "job-uid", jobUID: true},
+		{name: "job-uid-clone", jobUID: true, clone: true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			if mode.jobUID && !darwinPlainJobs() {
+				t.Skip("requires the administrator-provisioned macOS job helper")
+			}
+			cacheRoot := filepath.Join(state, "cache", "environments")
+			runner := New(Config{Installed: mode.jobUID, StateRoot: state, Hide: []string{state}, PublicImages: images,
+				EnvironmentCache: cacheRoot, EnvironmentEntryParents: env.EnvironmentEntryParents(cacheRoot)})
+			if mode.jobUID {
+				r := runner.(*Runner)
+				if err := r.MigrateEnvironmentCache(t.Context(), func() ([]string, error) { return nil, nil }); err != nil {
+					t.Fatal(err)
+				}
+				if err := r.PublishEnvironment(t.Context(), image, func() error { return nil }); err != nil {
+					t.Fatal(err)
+				}
+			}
 			var logs logBuf
 			s := spec(t, `
 set -eu
 test "$(cat "$IMAGE_FILE")" = original
 if (printf shared > "$IMAGE_FILE"); then exit 51; fi
+if /bin/rm "$IMAGE_FILE" 2>/dev/null; then exit 52; fi
+if (printf shared > "${IMAGE_FILE%/*}/new") 2>/dev/null; then exit 53; fi
 if [ -n "${VIRTUAL_ENV:-}" ]; then
     test "$(cat "$VIRTUAL_ENV/package")" = original
     printf private > "$VIRTUAL_ENV/package"
     test "$(cat "$VIRTUAL_ENV/package")" = private
+    /bin/mkdir "$VIRTUAL_ENV/new"
+    printf new > "$VIRTUAL_ENV/new/file"
+    /bin/rm -r "$VIRTUAL_ENV/new"
 fi
 `)
 			s.Env["IMAGE_FILE"], s.Logs = file, &logs
-			if mode == "apfs-clone" {
+			s.PlainPayload = true
+			s.ReadRoots = []string{image, filepath.Join(state, "missing-interpreter")}
+			if mode.clone {
 				if err := os.MkdirAll(s.Dirs.Scratch, 0700); err != nil {
 					t.Fatal(err)
 				}
@@ -83,6 +120,341 @@ fi
 	}
 }
 
+func TestDarwinCacheEvictionDuringPlainLaunch(t *testing.T) {
+	if !darwinPlainJobs() {
+		t.Skip("requires the administrator-provisioned macOS job helper")
+	}
+	for _, kind := range []string{"public-image", "retained-environment"} {
+		t.Run(kind, func(t *testing.T) {
+			cacheRoot := t.TempDir()
+			images := env.PublicImageRoot(cacheRoot)
+			root, evictionRoot := filepath.Join(cacheRoot, "envs-v2"), cacheRoot
+			if kind == "public-image" {
+				root, evictionRoot = images, filepath.Dir(images)
+			}
+			kept := filepath.Join(root, "kept")
+			if err := os.MkdirAll(kept, 0777); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(kept, 0777); err != nil {
+				t.Fatal(err)
+			}
+			payload := filepath.Join(kept, "payload")
+			if err := os.WriteFile(payload, []byte("kept"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(payload, 0666); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(kept, ".myce-env.json"), []byte(`{"key":"kept"}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			runner := New(Config{Installed: true, EnvironmentCache: cacheRoot, PublicImages: images,
+				EnvironmentEntryParents: env.EnvironmentEntryParents(cacheRoot)})
+			cache := env.New(cacheRoot, nil, runner)
+			if err := cache.PruneRetired(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := runner.(*Runner).MigrateEnvironmentCache(t.Context(), func() ([]string, error) {
+				t.Error("completed migration enumerated the cache again")
+				return nil, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			// An unrelated tree is unreadable while its eviction is pending.
+			// A recursive ACL walk of its parent will fail before Record.
+			idle := filepath.Join(root, "idle")
+			if err := os.Mkdir(idle, 0300); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(idle, 0700) })
+			evict := env.New(evictionRoot, nil, runner)
+			s := spec(t, `
+set -eu
+test "$(/bin/cat "$PAYLOAD")" = kept
+if (printf changed > "$PAYLOAD") 2>/dev/null; then exit 51; fi
+if /bin/rm "$PAYLOAD" 2>/dev/null; then exit 52; fi
+if (printf new > "${PAYLOAD%/*}/new") 2>/dev/null; then exit 53; fi
+`)
+			s.PlainPayload = true
+			s.ReadRoots, s.Env["PAYLOAD"] = []string{kept}, payload
+			if kind == "retained-environment" {
+				s.ReadOnly = []string{cacheRoot, kept}
+			}
+			s.Record = func(contract.Custody) error {
+				if err := os.Chmod(idle, 0700); err != nil {
+					return err
+				}
+				return evict.Remove(t.Context(), "idle")
+			}
+			if exit := waitExitOf(t, start(t, runner, s), 5*time.Second); exit.Code != 0 {
+				t.Fatalf("plain launch during eviction failed: %+v", exit)
+			}
+			if _, err := os.Stat(idle); !os.IsNotExist(err) {
+				t.Fatalf("the idle entry survived eviction: %v", err)
+			}
+		})
+	}
+}
+
+func TestDarwinCacheMigrationFailureKeepsSeatbeltUntilRetry(t *testing.T) {
+	if !darwinPlainJobs() {
+		t.Skip("requires the administrator-provisioned macOS job helper")
+	}
+	cacheRoot := t.TempDir()
+	partial := filepath.Join(cacheRoot, "downloads")
+	if err := os.Mkdir(partial, 0300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(partial, 0700) })
+	tools := filepath.Join(cacheRoot, "tools")
+	if err := os.Mkdir(tools, 0700); err != nil {
+		t.Fatal(err)
+	}
+	tool := filepath.Join(tools, "probe")
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	runner := New(Config{Installed: true, EnvironmentCache: cacheRoot, PublicImages: env.PublicImageRoot(cacheRoot),
+		EnvironmentEntryParents: env.EnvironmentEntryParents(cacheRoot)})
+	cache := env.New(cacheRoot, nil, runner)
+	if err := cache.RecoverBuilds(t.Context()); err != nil {
+		t.Fatalf("worker recovery depended on the ACL migration: %v", err)
+	}
+	if err := cache.PruneRetired(t.Context()); err == nil {
+		t.Fatal("migration claimed success while an unfinished cache was unreadable")
+	}
+	before := spec(t, `test "$(/usr/bin/id -u)" -lt 1073741824`)
+	before.PlainPayload = true
+	if exit := waitExitOf(t, start(t, runner, before), 5*time.Second); exit.Code != 0 {
+		t.Fatalf("Seatbelt launch during migration failed: %+v", exit)
+	}
+	// The previous installer settles and the incomplete entry can be evicted.
+	if err := os.Chmod(partial, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(partial); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.PruneRetired(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	after := spec(t, `test "$(/usr/bin/id -u)" -ge 1073741824 && "$TOOL"`)
+	after.PlainPayload = true
+	after.ExecRoots, after.Env["TOOL"] = []string{tools}, tool
+	if exit := waitExitOf(t, start(t, runner, after), 5*time.Second); exit.Code != 0 {
+		t.Fatalf("UID launch with an explicit cache tool grant failed: %+v", exit)
+	}
+}
+
+func TestDarwinCacheMigrationKeepsAbandonedEntryPrivate(t *testing.T) {
+	if !darwinPlainJobs() {
+		t.Skip("requires the administrator-provisioned macOS job helper")
+	}
+	cacheRoot := t.TempDir()
+	parent := env.EnvironmentEntryParents(cacheRoot)[0]
+	partial := filepath.Join(parent, "interrupted")
+	if err := os.MkdirAll(partial, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(partial, "file"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(partial, 0311); err != nil {
+		t.Fatal(err)
+	}
+	ready := filepath.Join(parent, "ready")
+	if err := os.Mkdir(ready, 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(ready, ".myce-env.json")
+	if err := os.WriteFile(marker, []byte(`{"key":"ready"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runner := New(Config{Installed: true, EnvironmentCache: cacheRoot, PublicImages: env.PublicImageRoot(cacheRoot),
+		EnvironmentEntryParents: env.EnvironmentEntryParents(cacheRoot)})
+	cache := env.New(cacheRoot, nil, runner)
+	if err := cache.Remove(t.Context(), "interrupted"); err == nil {
+		t.Fatal("expected an unreadable, nonempty leftover from eviction")
+	}
+	leftovers, err := filepath.Glob(filepath.Join(parent, ".evict-*"))
+	if err != nil || len(leftovers) != 1 {
+		t.Fatalf("eviction did not leave the expected directory: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(leftovers[0], 0700) })
+	if err := cache.PruneRetired(t.Context()); err != nil {
+		t.Fatalf("abandoned eviction blocked migration: %v", err)
+	}
+	s := spec(t, `
+set -eu
+test "$(/usr/bin/id -u)" -ge 1073741824
+test -r "$READY"
+test ! -x "$ABANDONED"
+`)
+	s.PlainPayload, s.Env["ABANDONED"], s.Env["READY"] = true, leftovers[0], marker
+	s.ReadRoots = []string{ready}
+	if exit := waitExitOf(t, start(t, runner, s), 5*time.Second); exit.Code != 0 {
+		t.Fatalf("abandoned cache visible to a UID job: %+v", exit)
+	}
+}
+
+func TestDarwinCachePublicationProtectsLateSharedPython(t *testing.T) {
+	if !darwinPlainJobs() {
+		t.Skip("requires the administrator-provisioned macOS job helper")
+	}
+	cacheRoot := t.TempDir()
+	runner := New(Config{Installed: true, EnvironmentCache: cacheRoot, PublicImages: env.PublicImageRoot(cacheRoot),
+		EnvironmentEntryParents: env.EnvironmentEntryParents(cacheRoot)})
+	cache := env.New(cacheRoot, nil, runner)
+	if err := cache.PruneRetired(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	staged := t.TempDir()
+	if err := os.Mkdir(filepath.Join(staged, "bin"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staged, "bin", "python"), []byte("#!/bin/sh\nprintf late-python\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(staged, "bin", "python"), 0777); err != nil {
+		t.Fatal(err)
+	}
+	python := filepath.Join(cacheRoot, "python")
+	install := filepath.Join(python, "late-python")
+	if err := os.Rename(staged, install); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(install, "bin", "python")
+	act, err := cache.Prepare(t.Context(), contract.EnvRequest{Recipe: contract.EnvironmentRecipe{
+		Key: "retained", Build: []string{"/bin/sh", "-ec", `mkdir -p venv/bin; ln -s "$1" venv/bin/python`, "install", bin},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Release(act.Key)
+
+	s := spec(t, `
+set -eu
+test "$(/usr/bin/id -u)" -ge 1073741824
+test "$("$PYTHON")" = late-python
+if (printf changed > "$INTERPRETER") 2>/dev/null; then exit 51; fi
+`)
+	s.PlainPayload, s.Env["PYTHON"], s.Env["INTERPRETER"] = true, filepath.Join(act.Dir, "venv", "bin", "python"), bin
+	s.ReadRoots = []string{act.Dir, python}
+	s.ReadOnly = []string{cacheRoot}
+	if exit := waitExitOf(t, start(t, runner, s), 5*time.Second); exit.Code != 0 {
+		t.Fatalf("retained environment could not run its late interpreter read-only: %+v", exit)
+	}
+}
+
+func TestDarwinCachePublicationRejectsCredentialAlias(t *testing.T) {
+	if !darwinPlainJobs() {
+		t.Skip("requires the administrator-provisioned macOS job helper")
+	}
+	cacheRoot := t.TempDir()
+	dir := filepath.Join(cacheRoot, "entry")
+	nested := filepath.Join(dir, "nested")
+	if err := os.MkdirAll(nested, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nested, "credential"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(nested, alias); err != nil {
+		t.Fatal(err)
+	}
+	runner := New(Config{Installed: true, EnvironmentCache: cacheRoot, Credentials: []string{filepath.Join(alias, "credential")}}).(*Runner)
+	if err := runner.PublishEnvironment(t.Context(), dir, func() error {
+		t.Error("credential alias allowed the environment to publish")
+		return nil
+	}); err == nil || !strings.Contains(err.Error(), "overlaps protected worker storage") {
+		t.Fatalf("publication must refuse read grants through a credential alias: %v", err)
+	}
+}
+
+func TestDarwinCacheMigrationSerializesWithPublication(t *testing.T) {
+	if !darwinPlainJobs() {
+		t.Skip("requires the administrator-provisioned macOS job helper")
+	}
+	for _, kind := range []string{"public-image", "retained-environment"} {
+		t.Run(kind, func(t *testing.T) {
+			cacheRoot := t.TempDir()
+			images := env.PublicImageRoot(cacheRoot)
+			runner := New(Config{Installed: true, EnvironmentCache: cacheRoot, PublicImages: images,
+				EnvironmentEntryParents: env.EnvironmentEntryParents(cacheRoot)}).(*Runner)
+			cache := env.New(cacheRoot, nil, runner)
+			stage := filepath.Join(env.EnvironmentEntryParents(cacheRoot)[0], "entry")
+			final := stage
+			if kind == "public-image" {
+				stage = filepath.Join(filepath.Dir(images), "stage")
+				final = filepath.Join(images, "entry")
+			}
+			for _, dir := range []string{stage, filepath.Dir(final)} {
+				if err := os.MkdirAll(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(stage, "payload"), []byte("published"), 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			publication, release := make(chan struct{}), make(chan struct{})
+			published := make(chan error, 1)
+			go func() {
+				published <- runner.PublishEnvironment(t.Context(), stage, func() error {
+					close(publication)
+					<-release
+					if err := os.WriteFile(filepath.Join(stage, ".myce-env.json"), []byte(`{"key":"entry"}`), 0600); err != nil {
+						return err
+					}
+					if stage != final {
+						return os.Rename(stage, final)
+					}
+					return nil
+				})
+			}()
+			select {
+			case <-publication:
+			case err := <-published:
+				t.Fatalf("protection failed before publication: %v", err)
+			}
+			if runner.cacheACL.TryLock() {
+				runner.cacheACL.Unlock()
+				close(release)
+				<-published
+				t.Fatal("migration could take its snapshot before publication commits")
+			}
+			migrating := make(chan struct{})
+			migrated := make(chan error, 1)
+			go func() {
+				close(migrating)
+				migrated <- cache.PruneRetired(t.Context())
+			}()
+			<-migrating
+			close(release)
+			if err := <-published; err != nil {
+				t.Fatal(err)
+			}
+			if err := <-migrated; err != nil {
+				t.Fatal(err)
+			}
+
+			s := spec(t, `
+set -eu
+test "$(/usr/bin/id -u)" -ge 1073741824
+test "$(/bin/cat "$PAYLOAD")" = published
+`)
+			s.PlainPayload = true
+			s.Env["PAYLOAD"], s.ReadRoots = filepath.Join(final, "payload"), []string{final}
+			if exit := waitExitOf(t, start(t, runner, s), 5*time.Second); exit.Code != 0 {
+				t.Fatalf("migration interfered with the published entry: %+v", exit)
+			}
+		})
+	}
+}
+
 func TestDarwinSeatbeltDoesNotNest(t *testing.T) {
 	probe := []string{sandboxExec, "-p", "(version 1)(allow default)", "/usr/bin/true"}
 	cmd := exec.Command(probe[0], probe[1:]...)
@@ -91,19 +463,271 @@ func TestDarwinSeatbeltDoesNotNest(t *testing.T) {
 		t.Fatalf("Seatbelt probe outside the runner: %v\n%s", err, out)
 	}
 
-	for _, isolation := range []string{"", "unsandboxed", "sandboxed", "ci"} {
-		name := isolation
-		if name == "" {
-			name = "default"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, c := range []struct {
+		name, isolation    string
+		installed, payload bool
+	}{
+		{name: "default", payload: true},
+		{name: "unsandboxed", isolation: "unsandboxed", payload: true},
+		{name: "sandboxed", isolation: "sandboxed", installed: true, payload: true},
+		{name: "ci", isolation: "ci", installed: true, payload: true},
+		{name: "extension", installed: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
 			var logs logBuf
 			s := spec(t, "")
-			s.Command, s.Isolation, s.Logs = probe, isolation, &logs
-			e := waitExitOf(t, start(t, New(Config{}), s), 20*time.Second)
+			s.Command, s.Isolation, s.Logs = probe, c.isolation, &logs
+			s.PlainPayload = c.payload
+			e := waitExitOf(t, start(t, New(Config{Installed: c.installed}), s), 20*time.Second)
 			if e.Code != 71 || e.Cause != nil || !strings.Contains(logs.String(), "sandbox_apply: Operation not permitted") {
 				t.Fatalf("expected payload's second profile to be refused, got exit %+v\n%s", e, logs.String())
 			}
 		})
 	}
+}
+
+func TestDarwinPlainJobIdentity(t *testing.T) {
+	if !darwinPlainJobs() {
+		t.Skip("requires the administrator-provisioned macOS job helper")
+	}
+	s := spec(t, `
+set -eu
+test -z "${MYCE_TOKEN+x}"
+if /bin/cat "$CREDENTIAL_PROBE" >/dev/null 2>&1; then exit 10; fi
+for file in "$STAGED_FILE" "$STAGED_MODEL/file" "$PRIVATE_DIR/file"; do
+    test "$(/bin/cat "$file")" = fixture
+    if (printf changed > "$file") 2>/dev/null; then exit 11; fi
+    if /bin/rm "$file" 2>/dev/null; then exit 12; fi
+done
+if /bin/mv "$SCRATCH/inputs" "$SCRATCH/replaced" 2>/dev/null; then exit 13; fi
+printf writable > "$SCRATCH/job-file"
+/bin/rm "$SCRATCH/job-file"
+(
+    umask 077
+    /bin/mkdir staged/private
+    printf 'result\n' > staged/private/output
+)
+/usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true
+/bin/ps -o pid= -p "$$" | /usr/bin/awk -v p="$$" '$1 == p { found=1 } END { exit !found }'
+/usr/bin/top -l 1 -pid "$$" -stats pid,command | /usr/bin/awk -v p="$$" '$1 == p { found=1 } END { exit !found }'
+/usr/bin/perl -MPOSIX=setsid -e '
+my $child = fork();
+defined $child or die "fork";
+if (!$child) { setsid() >= 0 or die "setsid"; sleep 3; exit 1; }
+for (1..200) {
+    select undef, undef, undef, 0.01;
+    if (kill 0, -$child) {
+        kill 15, -$child or die "signal group";
+        waitpid($child, 0);
+        exit (($? & 127) == 15 ? 0 : 1);
+    }
+}
+
+waitpid($child, 0);
+die "group not found";
+'
+/usr/bin/perl -MPOSIX=setsid -e '
+my $parent = fork();
+defined $parent or die "fork";
+if (!$parent) {
+    setsid() >= 0 or die "setsid";
+    my $child = fork();
+    defined $child or die "fork";
+    exit 0 if $child;
+    open my $pid, ">", "pids" or die $!;
+    print $pid "$$\n";
+    close $pid or die $!;
+    sleep 30;
+}
+waitpid($parent, 0);
+'
+while [ ! -s pids ]; do /bin/sleep 0.02; done
+while [ ! -f finish ]; do /bin/sleep 0.02; done
+`)
+	s.PlainPayload = true
+	stagedWork := filepath.Join(s.Dirs.Work, "staged")
+	if err := os.MkdirAll(stagedWork, 0700); err != nil {
+		t.Fatal(err)
+	}
+	state := t.TempDir()
+	credential := filepath.Join(state, "fixture-credential")
+	shared := filepath.Join(state, "cache")
+	stagedFile := filepath.Join(shared, "files", "fixture")
+	stagedModel := filepath.Join(shared, "trees", "model")
+	private := filepath.Join(s.Dirs.Scratch, "inputs", "trees", "private")
+	for _, file := range []string{credential, stagedFile, filepath.Join(stagedModel, "file"), filepath.Join(private, "file")} {
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Env["CREDENTIAL_PROBE"] = credential
+	s.Env["STAGED_FILE"], s.Env["STAGED_MODEL"], s.Env["PRIVATE_DIR"] = stagedFile, stagedModel, private
+	s.Env["SCRATCH"] = s.Dirs.Scratch
+	s.InputPaths = []string{stagedFile, stagedModel, private}
+	var logs logBuf
+	s.Logs = &logs
+	proc := start(t, New(Config{Installed: true, StateRoot: state, Credentials: []string{credential}}), s)
+	pidFile := filepath.Join(s.Dirs.Work, "pids")
+	done := proc.Done()
+	for deadline := time.Now().Add(10 * time.Second); len(readPids(t, pidFile)) == 0; time.Sleep(20 * time.Millisecond) {
+		select {
+		case e := <-done:
+			t.Fatalf("job exited before detaching a child: %+v\n%s", e, logs.String())
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("detached child did not start\n%s", logs.String())
+		}
+	}
+	pid := readPids(t, pidFile)[0]
+	if reading, err := proc.Reading(); err != nil || reading.Footprint["ram"] == 0 {
+		t.Fatalf("plain job memory reading %+v: %v", reading, err)
+	}
+	if err := proc.Freeze(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "detached child stopped", func() bool {
+		info, err := shortInfo(pid)
+		return err == nil && info.Status == 4
+	})
+	if err := proc.Thaw(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.Dirs.Work, "finish"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if e := waitExitOf(t, proc, 15*time.Second); e.Code != 0 {
+		t.Fatalf("plain job exit %+v\n%s", e, logs.String())
+	}
+	if alive(pid) {
+		t.Fatalf("detached child %d was not cleaned up", pid)
+	}
+	privateOutput := filepath.Join(stagedWork, "private")
+	if result, err := os.ReadFile(filepath.Join(privateOutput, "output")); err != nil || string(result) != "result\n" {
+		t.Fatalf("worker could not collect the private output: %v", err)
+	}
+	if err := os.RemoveAll(privateOutput); err != nil {
+		t.Fatalf("worker could not clean up the private output: %v", err)
+	}
+}
+
+func TestDarwinJobGrantsRejectProtectedPaths(t *testing.T) {
+	s := spec(t, "")
+	secret := filepath.Join(s.Dirs.Root, "Protected", "fixture-credential")
+	if err := os.MkdirAll(filepath.Dir(secret), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(secret, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, read := range []string{filepath.Dir(secret), filepath.Join(s.Dirs.Root, "PROTECTED")} {
+		if _, err := os.Stat(read); os.IsNotExist(err) {
+			continue // this volume distinguishes the differently spelled name
+		}
+		s.ReadRoots = []string{read}
+		p, err := buildPlan(s, Config{StateRoot: s.Dirs.Root, Credentials: []string{secret}}, "/bin/true", func(bool) bool { return false })
+		if err != nil {
+			t.Fatal(err)
+		}
+		// There is no job account or writable directory. A first ACL
+		// mutation would fail with a different error.
+		if err := (darwinHost{}).prepJobDirectories(p); err == nil || !strings.Contains(err.Error(), "grant overlaps protected worker storage") {
+			t.Fatalf("expected preflight refusal for %q: %v", read, err)
+		}
+	}
+}
+
+func TestDarwinSearchGrantsKeepExistingJobOutOfCredentials(t *testing.T) {
+	if !darwinPlainJobs() {
+		t.Skip("requires the administrator-provisioned macOS job helper")
+	}
+	storage := t.TempDir()
+	if err := os.Chmod(storage, 0700); err != nil {
+		t.Fatal(err)
+	}
+	credential := filepath.Join(storage, "fixture-credential")
+	staged := filepath.Join(storage, "staged-input")
+	if err := os.WriteFile(credential, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(credential, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staged, []byte("staged"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runner := New(Config{Installed: true, Credentials: []string{credential}})
+	first := spec(t, `
+set -eu
+test ! -r "$CREDENTIAL_PROBE"
+: > ready
+for probe in mode acl secure; do
+    while [ ! -f "$probe" ]; do /bin/sleep 0.02; done
+    test ! -r "$CREDENTIAL_PROBE"
+    : > "$probe.checked"
+done
+`)
+	first.PlainPayload = true
+	first.Env["CREDENTIAL_PROBE"] = credential
+	active := start(t, runner, first)
+	waitFor(t, "first job waiting", func() bool {
+		_, err := os.Stat(filepath.Join(first.Dirs.Work, "ready"))
+		return err == nil
+	})
+	next := spec(t, `test "$(/bin/cat "$STAGED_FILE")" = staged`)
+	next.PlainPayload = true
+	next.InputPaths = []string{staged}
+	next.Env["STAGED_FILE"] = staged
+	refuse := func() {
+		t.Helper()
+		proc, err := runner.Start(t.Context(), next)
+		if err == nil {
+			proc.Kill()
+			t.Fatal("search ACL could expose the credential to the running job")
+		}
+		if !strings.Contains(err.Error(), "search grant could expose protected worker storage") {
+			t.Fatal(err)
+		}
+	}
+	checkActive := func(probe string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(first.Dirs.Work, probe), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "credential still private after "+probe, func() bool {
+			_, err := os.Stat(filepath.Join(first.Dirs.Work, probe+".checked"))
+			return err == nil
+		})
+	}
+
+	refuse()
+	checkActive("mode")
+	if err := os.Chmod(credential, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := darwinACL(credential, "group:"+darwinJobGroup+" allow read", false); err != nil {
+		t.Fatal(err)
+	}
+	refuse()
+	checkActive("acl")
+	if err := exec.Command("/bin/chmod", "-N", credential).Run(); err != nil {
+		t.Fatal(err)
+	}
+	if exit := waitExitOf(t, start(t, runner, next), 5*time.Second); exit.Code != 0 {
+		t.Fatalf("second job could not use the staged input: %+v", exit)
+	}
+	checkActive("secure")
+	if exit := waitExitOf(t, active, 5*time.Second); exit.Code != 0 {
+		t.Fatalf("credential became readable in the running job: %+v", exit)
+	}
+}
+
+func TestDarwinPlainJobAdoptAfterWorkerRestart(t *testing.T) {
+	if !darwinPlainJobs() {
+		t.Skip("requires the administrator-provisioned macOS job helper")
+	}
+	testAdoptAfterWorkerRestart(t, true)
 }

@@ -33,6 +33,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -50,13 +51,18 @@ func mountEnvironment([]string) error {
 // darwinHost groups attempts by session and confines them with Seatbelt.
 // macOS has no kernel memory containment: the RAM pool is uncontained and
 // the opt-in cap is enforced from readings.
-type darwinHost struct{}
+type darwinHost struct {
+	installed    bool
+	cacheRoot    string
+	entryParents []string
+}
 
-func newHost(Config) (host, error) {
+func newHost(cfg Config) (host, error) {
 	if _, err := os.Stat(sandboxExec); err != nil {
 		return nil, fmt.Errorf("runtime: Seatbelt unavailable: %w", err)
 	}
-	return darwinHost{}, nil
+	return darwinHost{installed: cfg.Installed, cacheRoot: canonical(cfg.EnvironmentCache),
+		entryParents: canonicalAll(cfg.EnvironmentEntryParents)}, nil
 }
 
 // WorkerSlice: macOS has no cgroups.
@@ -69,7 +75,21 @@ func detectSandboxes() []string {
 	return []string{"seatbelt"}
 }
 
-func (darwinHost) admit(p *plan) error {
+func (h darwinHost) admit(p *plan) error {
+	if h.installed && !p.Policy.Sandbox && p.Policy.PlainPayload && darwinPlainJobs() && h.cacheProtected() {
+		for _, path := range p.Policy.ReadOnly {
+			if h.cacheRoot == "" || !within(h.cacheRoot, path) {
+				return errors.New("plain macOS job read-only root is outside the protected environment cache")
+			}
+		}
+		p.Policy.Enforcer = "darwin-uid"
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		darwinAdjustJobEnvironment(p, home)
+		return nil
+	}
 	p.Policy.Enforcer, p.Policy.Tool = "seatbelt", sandboxExec
 	id := make([]byte, 16)
 	rand.Read(id)
@@ -82,6 +102,24 @@ func (darwinHost) admit(p *plan) error {
 		p.Policy.Home = canonical(home)
 	}
 	return nil
+}
+
+func (h darwinHost) cacheProtected() bool {
+	if h.cacheRoot == "" {
+		return true
+	}
+	_, err := os.Stat(filepath.Join(h.cacheRoot, darwinCacheACLStamp))
+	return err == nil
+}
+
+func (h darwinHost) publishedCacheRead(path string) bool {
+	if h.cacheRoot == "" {
+		return false
+	}
+	return within(filepath.Join(h.cacheRoot, "python"), path) ||
+		slices.ContainsFunc(h.entryParents, func(parent string) bool {
+			return path != parent && within(parent, path)
+		})
 }
 
 func (darwinHost) renumbers(bool) bool { return false }
@@ -98,11 +136,30 @@ func (darwinHost) devices(*plan, []int, computeMemory) (map[string]uint64, error
 	return nil, nil // unified: phys_footprint already counts Metal memory
 }
 
-func (darwinHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
+func (h darwinHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
+	if p.Policy.Enforcer == "darwin-uid" {
+		err := h.prepJobDirectories(p)
+		g := newDarwinUIDGroup(0, p)
+		if err != nil {
+			if p.Policy.JobUID != 0 {
+				g.close()
+			}
+			return nil, nil, err
+		}
+		return g, &syscall.SysProcAttr{Setsid: true}, nil
+	}
 	return newSessionGroup(0, markedBy(p.Policy.Mark)), &syscall.SysProcAttr{Setsid: true}, nil
 }
 
 func (darwinHost) openGroup(c contract.Custody, p *plan) (group, error) {
+	if p.Policy.Enforcer == "darwin-uid" {
+		g := newDarwinUIDGroup(c.Leader, p)
+		if c.Group != g.id() {
+			return nil, fmt.Errorf("runtime: custody doesn't match the plain job identity")
+		}
+		g.birth = c.Birth
+		return g, nil
+	}
 	sid, ok := strings.CutPrefix(c.Group, "session:")
 	n, err := strconv.Atoi(sid)
 	if !ok || err != nil || n != c.Leader {
@@ -197,6 +254,17 @@ func systemRoots(bool) []string { return nil } // Seatbelt starts from allow-def
 // mark attempt descendants. The profile survives fork and exec, and macOS
 // won't apply a second profile inside it.
 func confineArgv(p *plan, launcher []string) ([]string, error) {
+	if p.Policy.Enforcer == "darwin-uid" {
+		u, err := darwinJobAccount(p.Policy.JobUID)
+		if err != nil {
+			return nil, fmt.Errorf("runtime: launcher job identity no longer matches: %w", err)
+		}
+		if p.Policy.JobUser != u.Username {
+			return nil, fmt.Errorf("runtime: launcher job name no longer matches custody")
+		}
+		launcher[2] = "launch-under-job-uid"
+		return darwinSudo("#"+u.Uid, launcher...).Args, nil
+	}
 	return append([]string{p.Policy.Tool, "-p", seatbeltProfile(p.Policy)}, launcher...), nil
 }
 

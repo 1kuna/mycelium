@@ -26,6 +26,14 @@ type linuxHost struct {
 	tool     string
 }
 
+func grantLaunchPlan(*plan) error { return nil }
+
+func checkDarwinJobIdentity(*plan) error { return fmt.Errorf("Darwin job identities require macOS") }
+
+func darwinJobProcesses(string, string) error {
+	return fmt.Errorf("Darwin job identities require macOS")
+}
+
 func newHost(cfg Config) (host, error) {
 	// A same-user job must not read the token from this process's memory
 	// or environment through /proc (MY-23). Exec makes children dumpable again.

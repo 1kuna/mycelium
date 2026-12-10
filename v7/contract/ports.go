@@ -309,6 +309,9 @@ type ProcessSpec struct {
 	ReadOnly    []string // forbid writing these paths even without a full sandbox
 	Background  bool     // shared host: background priority (MY-62)
 	Logs        io.Writer
+
+	PlainPayload bool     // native payload, eligible for a dedicated job user on macOS
+	InputPaths   []string // verified local shared inputs and snapshots
 	// Record, when set, makes the tree's custody durable. Start calls it once
 	// the tree's supervisor exists and before any job process runs; the job
 	// runs only after it returns nil, and an error ends the tree and Start.

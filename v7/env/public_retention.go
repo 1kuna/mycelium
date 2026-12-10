@@ -19,6 +19,11 @@ func PublicImageRoot(root string) string {
 	return filepath.Join(root, publicCacheDir, envsDir)
 }
 
+// EnvironmentEntryParents holds the published retained environments and images.
+func EnvironmentEntryParents(root string) []string {
+	return []string{filepath.Join(root, envsDir), PublicImageRoot(root)}
+}
+
 // Record before publishing the wheel, so a crash or a later failed wheel
 // cannot leave an unaccounted download from this preparation.
 func (c *Cache) recordWheelUse(key, digest string) error {

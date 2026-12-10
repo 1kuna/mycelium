@@ -48,13 +48,15 @@ type member struct {
 
 // policy is the one confinement description every platform enforces.
 type policy struct {
-	Sandbox  bool     `json:"sandbox"`
-	Network  bool     `json:"network"`
-	Write    []string `json:"write"`               // the attempt's own directories
-	Read     []string `json:"read,omitempty"`      // sandbox only: readable and executable roots
-	ReadOnly []string `json:"read_only,omitempty"` // read-only even for plain commands
-	Hide     []string `json:"hide,omitempty"`      // never readable, whatever else is granted
-	Ports    []int    `json:"ports,omitempty"`
+	Sandbox      bool     `json:"sandbox"`
+	PlainPayload bool     `json:"plain_payload,omitempty"`
+	InputPaths   []string `json:"input_paths,omitempty"`
+	Network      bool     `json:"network"`
+	Write        []string `json:"write"`               // the attempt's own directories
+	Read         []string `json:"read,omitempty"`      // sandbox only: readable and executable roots
+	ReadOnly     []string `json:"read_only,omitempty"` // read-only even for plain commands
+	Hide         []string `json:"hide,omitempty"`      // never readable, whatever else is granted
+	Ports        []int    `json:"ports,omitempty"`
 
 	// Set by the host when it admits the plan.
 	Enforcer string   `json:"enforcer,omitempty"` // seatbelt | bwrap | landlock
@@ -62,6 +64,8 @@ type policy struct {
 	Nodes    []string `json:"nodes,omitempty"`    // sandbox: the attempt's device nodes
 	Mark     string   `json:"mark,omitempty"`     // seatbelt: the global name only this attempt's profile denies
 	Home     string   `json:"home,omitempty"`     // Seatbelt sandbox: the worker user's home, which the supervisor's empty environment does not name
+	JobUser  string   `json:"job_user,omitempty"` // Darwin plain-job account, exclusive to this process tree
+	JobUID   uint32   `json:"job_uid,omitempty"`
 }
 
 func (p *plan) hasDevice(platform string) bool {
@@ -211,7 +215,7 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 
 	write := compact([]string{s.Dirs.Work, s.Dirs.Tmp, s.Dirs.Checkpoint, s.Dirs.Scratch})
 	readOnly := append(slices.Clone(s.ReadOnly), cfg.PublicImages)
-	pol := policy{Sandbox: sandbox, Network: s.Network, Write: canonicalAll(write), ReadOnly: canonicalAll(readOnly), Ports: policyPorts}
+	pol := policy{Sandbox: sandbox, PlainPayload: s.PlainPayload, Network: s.Network, Write: canonicalAll(write), ReadOnly: canonicalAll(readOnly), Ports: policyPorts}
 	for _, root := range pol.ReadOnly {
 		for _, w := range pol.Write {
 			if within(root, w) || within(w, root) {
@@ -219,18 +223,19 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 			}
 		}
 	}
+	read := append(slices.Clone(s.ReadRoots), s.ExecRoots...)
 	if sandbox {
-		read := append(systemRoots(s.Network), s.ReadRoots...)
-		read = append(read, s.ExecRoots...)
+		read = append(read, systemRoots(s.Network)...)
 		read = append(read, exe, planPath(s.Dirs.Root))
-		pol.Read = canonicalAll(compact(read))
 	}
+	pol.Read = canonicalAll(compact(read))
+	pol.InputPaths = canonicalAll(compact(s.InputPaths))
 	// Read grants are not in own: a hidden path inside one stays hidden.
 	own := append([]string{cfg.StateRoot, exe, planPath(s.Dirs.Root)}, pol.Write...)
 	if p.Overlay != nil {
 		own = append(own, p.Overlay.Image)
 	}
-	pol.Hide = hideTargets(canonicalAll(cfg.Hide), canonicalAll(own))
+	pol.Hide = compact(append(hideTargets(canonicalAll(cfg.Hide), canonicalAll(own)), canonicalAll(compact(cfg.Credentials))...))
 	p.Policy = pol
 	return p, nil
 }

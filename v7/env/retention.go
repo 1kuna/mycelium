@@ -14,6 +14,29 @@ import (
 	"mycelium/v7/contract"
 )
 
+func (c *Cache) publishedEnvironments() ([]string, error) {
+	var published []string
+	for _, cache := range []*Cache{c, c.public} {
+		entries, err := os.ReadDir(filepath.Join(cache.root, envsDir))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+				continue
+			}
+			dir := cache.envDir(entry.Name())
+			if m, err := readMarker(dir); err == nil && m.Key == entry.Name() {
+				published = append(published, dir)
+			}
+		}
+	}
+	return published, nil
+}
+
 // HoldRecovered protects legacy environments and the recorded public images
 // until custody settles. The legacy record lacks a list of individual keys.
 // The worker takes these holds before enabling its sweep or accepting grants.
@@ -42,6 +65,14 @@ func (c *Cache) HoldRecovered(publicKeys ...string) func() {
 // checks Python caches published by workers that resumed partial installs.
 func (c *Cache) PruneRetired(ctx context.Context) error {
 	checked := c.checkCachedEnvironments(ctx, log.Writer())
+	if protection, ok := c.run.(interface {
+		MigrateEnvironmentCache(context.Context, func() ([]string, error)) error
+	}); ok && c.public != nil {
+		// Maintenance starts after custody is rebound. An old installer
+		// can still change the cache, so retry a failed pass here while
+		// the worker continues checking in and uses Seatbelt for new jobs.
+		checked = errors.Join(checked, protection.MigrateEnvironmentCache(ctx, c.publishedEnvironments))
+	}
 	c.mu.Lock()
 	held := c.recovered > 0
 	c.mu.Unlock()

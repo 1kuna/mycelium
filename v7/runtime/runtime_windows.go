@@ -25,10 +25,14 @@ import (
 // Config retains the Unix assembly's runtime configuration. Windows confines
 // each command under the local runner account and a kernel Job Object.
 type Config struct {
-	StateRoot, Slice string
-	PublicImages     string
-	Launcher         string
-	Hide             []string
+	StateRoot, Slice        string
+	PublicImages            string
+	EnvironmentCache        string
+	EnvironmentEntryParents []string
+	Launcher                string
+	Hide                    []string
+	Credentials             []string
+	Installed               bool
 }
 
 func (r *Runner) ProtectsPublicImages() bool { return false }

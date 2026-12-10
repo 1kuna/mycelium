@@ -50,6 +50,7 @@ type Cache struct {
 	clock     contract.Clock
 	public    *Cache
 	cloneTree func(context.Context, string, string) string
+	publish   func(context.Context, string, func() error) error
 
 	mu        sync.Mutex
 	inUse     map[string]int
@@ -101,7 +102,19 @@ func New(root string, sweep contract.Sweeper, run contract.Runner) contract.Envi
 func newCacheWithClock(root string, sweep contract.Sweeper, run contract.Runner, clock contract.Clock) *Cache {
 	c := newCacheAt(root, sweep, run, clock)
 	c.public = newCacheAt(filepath.Join(root, publicCacheDir), sweep, run, clock)
+	if protection, ok := run.(interface {
+		PublishEnvironment(context.Context, string, func() error) error
+	}); ok {
+		c.publish, c.public.publish = protection.PublishEnvironment, protection.PublishEnvironment
+	}
 	return c
+}
+
+func (c *Cache) publishEnvironment(ctx context.Context, dir string, publish func() error) error {
+	if c.publish != nil {
+		return c.publish(ctx, dir, publish)
+	}
+	return publish()
 }
 
 func newCacheAt(root string, sweep contract.Sweeper, run contract.Runner, clock contract.Clock) *Cache {
@@ -583,7 +596,9 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	m.Build = time.Since(start)
 	m.Bytes = treeBytes(dir)
 	b, _ := json.Marshal(m)
-	if err = writeFile(filepath.Join(dir, markerFile), b); err != nil {
+	if err = c.publishEnvironment(ctx, dir, func() error {
+		return writeFile(filepath.Join(dir, markerFile), b)
+	}); err != nil {
 		return marker{}, err
 	}
 	c.recordBytes(r.Key, m.Bytes)

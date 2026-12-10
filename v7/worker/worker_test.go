@@ -64,6 +64,9 @@ func TestStalledCheckinLeavesTimeForAnotherHeartbeat(t *testing.T) {
 // once, and its accepted result carries its outputs.
 func TestLostReplyRedeliversStartAndRunsOnce(t *testing.T) {
 	h := newHarness(t)
+	shared := filepath.Join(t.TempDir(), "input")
+	model := filepath.Join(t.TempDir(), "model")
+	h.w.cfg.Stager = fakeStager{env: map[string]string{"MYCE_INPUT_FIXTURE": shared, "MYCE_MODEL_FIXTURE": model}}
 	d := start(ref1, func(l *contract.Launch) { l.Outputs = map[string]string{"r.txt": "r.txt"} })
 	h.api.drop = 1
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{d}}) // lost on the way back
@@ -82,6 +85,11 @@ func TestLostReplyRedeliversStartAndRunsOnce(t *testing.T) {
 		t.Fatalf("running attempt not reported: %+v", r)
 	}
 	spec := h.runner.spec(0)
+	want := []string{shared, model}
+	slices.Sort(want)
+	if !slices.Equal(spec.InputPaths, want) {
+		t.Fatalf("launch did not grant the verified staged inputs: %v", spec.InputPaths)
+	}
 	if err := os.WriteFile(filepath.Join(spec.Dirs.Work, "r.txt"), []byte("hi\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
