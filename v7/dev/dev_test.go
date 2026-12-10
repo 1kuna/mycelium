@@ -5,9 +5,11 @@ package dev
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -47,6 +49,79 @@ func TestDevRunsCommandAndFetchesVerifiedOutput(t *testing.T) {
 	}
 	if strings.Contains(out.String()+errOut.String(), "MYCE_TOKEN=") {
 		t.Fatal("the dev token was printed")
+	}
+}
+
+func TestDevReportsVerifiedSourceDigest(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	if err := os.Symlink(exe, filepath.Join(bin, "myce")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("V7DEV_AS_MYCE", "1")
+	t.Chdir(t.TempDir())
+	git := func(args ...string) string {
+		t.Helper()
+		out, err := exec.Command("git", args...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	write := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(name, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git("init", "-q")
+	write("payload.sh", `set -eu
+test ! -e .myce-source.tar
+printf '%s\n' "$MYCE_SOURCE_DIGEST" > digest.txt
+`)
+	git("add", "payload.sh")
+	git("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-qm", "payload")
+	write("adapter.yaml", `project: example
+entries:
+  proof:
+    source: {git: `+git("rev-parse", "HEAD")+`}
+    run:
+      command: [sh, payload.sh]
+      env: {MYCE_SOURCE_DIGEST: authored-value}
+    outputs: {digest.txt: results}
+`)
+	var out, errOut bytes.Buffer
+	code := Session(context.Background(), []string{"--", "sh", "-ec", `
+myce run --adapter adapter.yaml --entry proof > receipt.json
+job=$(sed -n 's/.*"job_id":"\([^"]*\)".*/\1/p' receipt.json)
+test -n "$job"
+myce wait "$job" --timeout 30s
+myce result "$job" --out result
+`}, strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("exit %d\nstdout %s\nstderr %s", code, &out, &errOut)
+	}
+	data, err := os.ReadFile("receipt.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var receipt struct {
+		Spec contract.Spec `json:"spec"`
+	}
+	if err := json.Unmarshal(data, &receipt); err != nil {
+		t.Fatal(err)
+	}
+	want := receipt.Spec.Files[contract.SourceBundle].SHA256
+	got, err := os.ReadFile("result/digest.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(want) != 64 || strings.TrimSpace(string(got)) != want {
+		t.Fatalf("payload digest %q, receipt digest %q", got, want)
 	}
 }
 
