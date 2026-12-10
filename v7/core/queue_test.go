@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -586,6 +587,72 @@ func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 	}
 	if got := e.job(j.ID); got.State.Terminal() || got.Losses != 0 || got.InfrastructureRetries != 0 {
 		t.Fatalf("%s losses=%d retries=%d", got.State, got.Losses, got.InfrastructureRetries)
+	}
+}
+
+func TestDarwinJobAccountRefusalDoesNotChargeTheJob(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("x"))
+	for i := 0; i < 2; i++ {
+		r := e.start("m1", "s1")
+		e.checkin("m1", "s1", contract.AttemptReport{Ref: r, Phase: contract.PhaseRefused,
+			Cause: &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseDarwinJobAccountUnavailable}})
+		if o := e.lastObs(); o.Outcome != contract.OutcomePlanned {
+			t.Fatalf("account refusal learned as %s", o.Outcome)
+		}
+		if got := e.job(j.ID); got.State.Terminal() || got.Losses != 0 || got.InfrastructureRetries != 0 {
+			t.Fatalf("%s losses=%d retries=%d", got.State, got.Losses, got.InfrastructureRetries)
+		}
+	}
+}
+
+func TestDarwinJobAccountReleasedBeforeResultUploadCompletes(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
+		variants, err := cpuVariants(s, ext)
+		variants[0].Target.OS, variants[0].Target.Arch = "darwin", "arm64"
+		return variants, err
+	}
+	e.reopen()
+	inv := inventory
+	inv.Kind.OS, inv.Kind.Arch = "darwin", "arm64"
+	inv.DarwinJobSlots = 1
+	checkin := func(unavailable []contract.AttemptRef, reports ...contract.AttemptReport) contract.CheckinReply {
+		t.Helper()
+		sample := contract.Sample{At: e.clock.Now(), Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}},
+			FreeCPUs: 8, DarwinJobsUnavailable: unavailable}
+		reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "mac", Session: "s1", Inventory: &inv, Sample: sample, Attempts: reports})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+	first := e.submit(spec("first"))
+	checkin(nil)
+	e.tick()
+	start := find(checkin(nil), contract.ActStart)
+	if start == nil || start.Ref.Job != first.ID {
+		t.Fatalf("first plain job was not placed: %v", start)
+	}
+	checkin(nil, running(start.Ref))
+	second := e.submit(spec("second"))
+	e.tick()
+	if got := find(checkin(nil, running(start.Ref)), contract.ActStart); got != nil {
+		t.Fatalf("second job was offered a running job's account: %+v", got)
+	}
+	exit := contract.AttemptReport{Ref: start.Ref, Phase: contract.PhaseExited, Started: true, StartedAt: &t0}
+	quarantine := []contract.AttemptRef{start.Ref}
+	checkin(quarantine, exit)
+	e.tick()
+	if got := find(checkin(quarantine, exit), contract.ActStart); got != nil {
+		t.Fatalf("second job was offered a quarantined account: %+v", got)
+	}
+	checkin(nil, exit)
+	e.tick()
+	got := find(checkin(nil, exit), contract.ActStart)
+	if got == nil || got.Ref.Job != second.ID || e.job(first.ID).State.Terminal() {
+		t.Fatalf("a clean account should admit the next job while the first result is pending: %+v", got)
 	}
 }
 

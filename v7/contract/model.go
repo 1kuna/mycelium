@@ -58,6 +58,8 @@ type Inventory struct {
 	Role        string          `json:"role,omitempty"`        // installed role: node | services | interactive (MY-45, MY-62)
 	SliceGB     float64         `json:"slice_gb,omitempty"`    // interactive: the RAM it lends at most
 	SliceCores  float64         `json:"slice_cores,omitempty"` // interactive: the CPU cores it lends at most
+
+	DarwinJobSlots int `json:"darwin_job_slots,omitempty"` // provisioned plain-job accounts
 }
 
 // ExecutionLane qualifies targets under one machine's physical ledger.
@@ -216,15 +218,20 @@ func (s Sample) PoolsRoom(candidate AttemptRef, expected map[AttemptRef]map[stri
 
 // Sample is one live reading, taken together.
 type Sample struct {
-	LocalProcesses []ProcessMemory  `json:"-"`
-	At             time.Time        `json:"at"`
-	MemoryStale    bool             `json:"memory_stale,omitempty"` // the sampler missed its check-in period
-	Pools          []Pool           `json:"pools"`
-	FreeCPUs       float64          `json:"free_cpus"`
-	Disk           []DiskVolume     `json:"disk"`
-	RetiredCaches  []RetiredCache   `json:"retired_caches,omitempty"`
-	Owner          OwnerPresence    `json:"owner"`
-	Attempts       []AttemptReading `json:"attempts,omitempty"`
+	LocalProcesses []ProcessMemory `json:"-"`
+	At             time.Time       `json:"at"`
+	MemoryStale    bool            `json:"memory_stale,omitempty"` // the sampler missed its check-in period
+	Pools          []Pool          `json:"pools"`
+	FreeCPUs       float64         `json:"free_cpus"`
+
+	// One entry per macOS job account withheld for cleanup or repair. A
+	// zero ref is a withheld account with no known attempt.
+	DarwinJobsUnavailable []AttemptRef `json:"darwin_jobs_unavailable,omitempty"`
+
+	Disk          []DiskVolume     `json:"disk"`
+	RetiredCaches []RetiredCache   `json:"retired_caches,omitempty"`
+	Owner         OwnerPresence    `json:"owner"`
+	Attempts      []AttemptReading `json:"attempts,omitempty"`
 }
 
 // RetiredCache accounts for a removed worker cache tree. Shared blocks can
@@ -493,6 +500,7 @@ type RunningAttempt struct {
 	Expected           map[string]uint64 // pool -> E at start
 	StartedAt          time.Time
 	Launching          bool // the worker has not reported a command start
+	Exited             bool `json:",omitempty"` // the worker has reported that the process tree is gone
 	Stopping           bool
 	StopAt             time.Time // when the stop began (zero unless Stopping)
 	Inactive           bool      `json:",omitempty"` // execution authority has expired or ended, but the reservation remains

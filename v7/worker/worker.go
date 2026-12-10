@@ -242,6 +242,11 @@ func (w *worker) maintainDisk(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-next:
+			if accounts, ok := w.cfg.Runner.(interface{ RepairDarwinJobSlots() error }); ok {
+				if err := accounts.RepairDarwinJobSlots(); err != nil {
+					log.Printf("worker: repair plain macOS job accounts: %v", err)
+				}
+			}
 			if err := w.pruneR677Caches(ctx); err != nil && ctx.Err() == nil {
 				log.Printf("worker: retired r6.77 caches: %v", err)
 			}
@@ -811,8 +816,17 @@ func (w *worker) checkin() contract.Checkin {
 	inv := w.inventory
 	w.mu.Unlock()
 	ready, cached := w.cfg.Envs.Ready(inv), w.cfg.Stager.Cached()
+	var unavailable []contract.AttemptRef
+	if runner, ok := w.cfg.Runner.(interface {
+		DarwinJobSlots() (int, []contract.AttemptRef)
+	}); ok {
+		inv.DarwinJobSlots, unavailable = runner.DarwinJobSlots()
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.inventory.DarwinJobSlots != inv.DarwinJobSlots {
+		w.inventory.DarwinJobSlots, w.sentInv = inv.DarwinJobSlots, false
+	}
 	c := contract.Checkin{
 		Machine:            w.cfg.Node.Host,
 		Session:            w.session,
@@ -833,6 +847,7 @@ func (w *worker) checkin() contract.Checkin {
 		}
 		c.Environments[prep.key] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding}
 	}
+	c.Sample.DarwinJobsUnavailable = unavailable
 	c.Sample.RetiredCaches = slices.Clone(w.retiredCaches)
 	c.Sample.MemoryStale = w.clock.Now().Sub(w.memoryAt) > w.period
 	if !w.sentInv {
@@ -1010,6 +1025,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	w.mu.Lock()
 	// This is a probe refresh; discovered tool names remain valid.
 	inv.Tools = w.inventory.Tools
+	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
 	for i := range inv.Lanes {
 		for _, old := range w.inventory.Lanes {
 			if old.Kind.OS == inv.Lanes[i].Kind.OS && old.Kind.Arch == inv.Lanes[i].Kind.Arch {

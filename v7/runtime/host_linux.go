@@ -30,6 +30,8 @@ func grantLaunchPlan(*plan) error { return nil }
 
 func checkDarwinJobIdentity(*plan) error { return fmt.Errorf("Darwin job identities require macOS") }
 
+func armDarwinJobLease(*plan) error { return fmt.Errorf("Darwin job accounts require macOS") }
+
 func darwinJobProcesses(string, string) error {
 	return fmt.Errorf("Darwin job identities require macOS")
 }

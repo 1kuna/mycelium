@@ -115,9 +115,10 @@ stopped at the host's free-space floor and retried where there is room.
 Plain commands default to credential protection (MY-25). Pass any access a job
 needs as a declared input. Use `advanced: {isolation: ci}` for builds and tests
 that need a private `HOME`, with network access off unless
-`needs.network: true`. Darwin jobs use Seatbelt in every mode, including
-explicit `unsandboxed`. Run tests that call `sandbox-exec` or otherwise apply
-their own Seatbelt profile directly on macOS outside Mycelium. See
+`needs.network: true`. On configured macOS workers, plain commands run
+under a separate standard account and can apply their own `sandbox-exec`
+profile. Sandboxed commands, extensions and Macs without a provisioned
+account pool use Seatbelt, which rejects a second profile. See
 [native isolation](https://github.com/1kuna/mycelium/blob/main/docs/native-isolation.md).
 
 Windows native workers accept plain CPU commands with the default isolation.

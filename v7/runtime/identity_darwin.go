@@ -2,12 +2,8 @@ package runtime
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"os"
 	"os/exec"
 	"os/user"
@@ -51,89 +47,6 @@ func darwinSudo(user string, argv ...string) *exec.Cmd {
 	return cmd
 }
 
-// A unique real UID makes membership independent of parent, process group
-// and session. No other attempt gets this identity.
-func newDarwinJobIdentity(p *plan) error {
-	out, err := darwinSudo("", darwinJobHelper, childArg, "darwin-job-processes", "create").Output()
-	if err != nil {
-		if reason := strings.TrimSpace(string(out)); reason != "" {
-			return fmt.Errorf("allocate plain macOS job identity: %w: %s", err, reason)
-		}
-		return fmt.Errorf("allocate plain macOS job identity: %w", err)
-	}
-	var identity darwinIdentity
-	if err := json.Unmarshal(out, &identity); err != nil {
-		return err
-	}
-	p.Policy.JobUser, p.Policy.JobUID = identity.Name, identity.UID
-	return nil
-}
-
-type darwinIdentity struct {
-	Name string
-	UID  uint32
-}
-
-func createDarwinJobIdentity() error {
-	group, err := user.LookupGroup(darwinJobGroup)
-	if err != nil {
-		return fmt.Errorf("plain macOS jobs require the %s group: %w", darwinJobGroup, err)
-	}
-	var suffix [10]byte
-	if _, err := rand.Read(suffix[:]); err != nil {
-		return err
-	}
-	name := "_myce_job_" + hex.EncodeToString(suffix[:])
-	// Use directory-service import's collision check, even if an unrelated
-	// account is added concurrently. Stay clear of the usual local UID range.
-	id, err := rand.Int(rand.Reader, big.NewInt(1<<30))
-	if err != nil {
-		return err
-	}
-	uid := uint32(id.Int64()) + 1<<30
-	f, err := os.CreateTemp("/private/var/tmp", "myce-job-account-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	const format = "0x0A 0x5C 0x3A 0x2C dsRecTypeStandard:Users 8 dsAttrTypeStandard:RecordName dsAttrTypeStandard:Password dsAttrTypeStandard:UniqueID dsAttrTypeStandard:PrimaryGroupID dsAttrTypeStandard:RealName dsAttrTypeStandard:NFSHomeDirectory dsAttrTypeStandard:UserShell dsAttrTypeNative:IsHidden"
-	_, writeErr := fmt.Fprintf(f, "%s\n%s:*:%d:%s:%s:/var/empty:/usr/bin/false:1\n", format, name, uid, group.Gid, name)
-	if err := errors.Join(writeErr, f.Close()); err != nil {
-		return err
-	}
-	cmd := exec.Command("/usr/bin/dsimport", f.Name(), "/Local/Default", "I")
-	cmd.Env = []string{}
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("create plain macOS job identity: %w", err)
-	}
-	u, err := user.Lookup(name)
-	if err != nil {
-		return fmt.Errorf("look up imported plain macOS job identity: %w", err)
-	}
-	if u.Uid != strconv.FormatUint(uint64(uid), 10) || u.Gid != group.Gid {
-		return errors.New("imported plain macOS job identity has a different UID or group")
-	}
-	return json.NewEncoder(os.Stdout).Encode(darwinIdentity{Name: name, UID: uid})
-}
-
-func removeDarwinJobIdentity(uid uint32) error {
-	u, err := darwinJobAccount(uid)
-	var missing user.UnknownUserIdError
-	if errors.As(err, &missing) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	pids, pending, err := darwinJobMembers(uid)
-	if err != nil || pending || len(pids) != 0 {
-		return errors.New("plain macOS job identity still has processes")
-	}
-	cmd := exec.Command("/usr/bin/dscl", ".", "-delete", "/Users/"+u.Username)
-	cmd.Env = []string{}
-	return cmd.Run()
-}
-
 func darwinJobAccount(uid uint32) (*user.User, error) {
 	id := strconv.FormatUint(uint64(uid), 10)
 	u, err := user.LookupId(id)
@@ -144,7 +57,7 @@ func darwinJobAccount(uid uint32) (*user.User, error) {
 	if err != nil {
 		return nil, err
 	}
-	if uid < 1<<30 || uid >= 1<<31 || !strings.HasPrefix(u.Username, "_myce_job_") || u.Uid != id || u.Gid != group.Gid {
+	if uid < 1<<30 || uid >= 1<<31 || !strings.HasPrefix(u.Username, "_myce_job_") || u.Uid != id || u.Gid != group.Gid || u.HomeDir != "/var/empty" {
 		return nil, errors.New("plain macOS job UID is not a managed standard account")
 	}
 	return u, nil
@@ -266,7 +179,7 @@ func darwinCheckJobGrants(p *plan, read []string) error {
 	return nil
 }
 
-func (h darwinHost) prepJobDirectories(p *plan) error {
+func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 	shared := "group:" + darwinJobGroup
 	read := " allow read,execute,readattr,readextattr,readsecurity"
 	paths := append(slices.Clone(p.Policy.InputPaths), canonical(p.Exe))
@@ -287,7 +200,12 @@ func (h darwinHost) prepJobDirectories(p *plan) error {
 	if err := darwinCheckSearchGrants(search, p.Policy.Hide); err != nil {
 		return err
 	}
-	if err := newDarwinJobIdentity(p); err != nil {
+	if err := pool.acquire(p); err != nil {
+		return err
+	}
+	// Reclaiming an interrupted lease for this root can clear the temp
+	// directory Start prepared before the account was selected.
+	if err := os.MkdirAll(p.Dirs.Tmp, 0700); err != nil {
 		return err
 	}
 
@@ -311,6 +229,14 @@ func (h darwinHost) prepJobDirectories(p *plan) error {
 		return darwinChmodACL(path, true, "+a#", "0", job+" allow "+write+inherit)
 	}
 	root := canonical(p.Dirs.Root)
+	// The recycled UID only gains search through this worker-owned gate.
+	// Do not rely on an inherited ACL or a preexisting mode at this path.
+	if err := darwinFenceAttempt(root); err != nil {
+		return err
+	}
+	if err := darwinACL(root, job+" allow search", false); err != nil {
+		return err
+	}
 	scratch := canonical(p.Dirs.Scratch)
 	privateInputs := filepath.Join(scratch, "inputs")
 	hasPrivateInputs := slices.ContainsFunc(p.Policy.InputPaths, func(path string) bool {
@@ -366,6 +292,9 @@ func (h darwinHost) prepJobDirectories(p *plan) error {
 		}
 	}
 	for _, grant := range search {
+		if grant.path == root {
+			continue // the per-attempt gate was installed above
+		}
 		principal := shared
 		if within(root, grant.path) {
 			principal = job

@@ -76,19 +76,25 @@ func detectSandboxes() []string {
 }
 
 func (h darwinHost) admit(p *plan) error {
-	if h.installed && !p.Policy.Sandbox && p.Policy.PlainPayload && darwinPlainJobs() && h.cacheProtected() {
-		for _, path := range p.Policy.ReadOnly {
-			if h.cacheRoot == "" || !within(h.cacheRoot, path) {
-				return errors.New("plain macOS job read-only root is outside the protected environment cache")
-			}
-		}
-		p.Policy.Enforcer = "darwin-uid"
-		home, err := os.UserHomeDir()
+	if h.installed && !p.Policy.Sandbox && p.Policy.PlainPayload && h.cacheProtected() {
+		pool, err := darwinPool()
 		if err != nil {
 			return err
 		}
-		darwinAdjustJobEnvironment(p, home)
-		return nil
+		if pool != nil {
+			for _, path := range p.Policy.ReadOnly {
+				if h.cacheRoot == "" || !within(h.cacheRoot, path) {
+					return errors.New("plain macOS job read-only root is outside the protected environment cache")
+				}
+			}
+			p.Policy.Enforcer = "darwin-uid"
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return err
+			}
+			darwinAdjustJobEnvironment(p, home)
+			return nil
+		}
 	}
 	p.Policy.Enforcer, p.Policy.Tool = "seatbelt", sandboxExec
 	id := make([]byte, 16)
@@ -138,7 +144,14 @@ func (darwinHost) devices(*plan, []int, computeMemory) (map[string]uint64, error
 
 func (h darwinHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
 	if p.Policy.Enforcer == "darwin-uid" {
-		err := h.prepJobDirectories(p)
+		pool, err := darwinPool()
+		if err != nil {
+			return nil, nil, err
+		}
+		if pool == nil {
+			return nil, nil, errors.New("plain macOS job pool is no longer provisioned")
+		}
+		err = h.prepJobDirectories(p, pool)
 		g := newDarwinUIDGroup(0, p)
 		if err != nil {
 			if p.Policy.JobUID != 0 {
@@ -313,7 +326,7 @@ func seatbeltProfile(pol policy) string {
 			}
 		}
 	}
-	for _, h := range pol.Hide {
+	for _, h := range append(slices.Clone(pol.Hide), darwinLeases) {
 		fmt.Fprintf(&b, "(deny file-read* file-write* (subpath %s))\n", strconv.Quote(h))
 	}
 	return b.String()

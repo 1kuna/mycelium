@@ -458,7 +458,7 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 			switch {
 			case r.Cause.LaunchFaultCode() != "":
 				outcome = contract.OutcomeJobFault
-			case r.Cause != nil && deviceState[r.Cause.Code]:
+			case r.Cause != nil && placementState[r.Cause.Code]:
 				outcome = contract.OutcomePlanned
 			}
 		}
@@ -537,7 +537,7 @@ func (q *Queue) afterRelease(w *txn, job string) {
 // roomChanged reports a change in free room at the granularity jobs ask
 // for: one core or one GiB.
 func roomChanged(a, b contract.Sample, scratch uint64) bool {
-	if a.MemoryStale != b.MemoryStale || int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
+	if a.MemoryStale != b.MemoryStale || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
 		return true
 	}
 	for i := range a.Pools {
@@ -998,14 +998,11 @@ func (q *Queue) interruption(m *machine) time.Duration {
 	return q.clock.Now().Sub(m.rec.FirstSeen) / time.Duration(n)
 }
 
-// deviceState are the launch refusals that name the machine's device state
-// rather than a fault of the host or the route: a device gone or faulted, or
-// held by an attempt it can't share (contract.SharesDevice). The planner
-// grants by the same rule on the inventory and attempt list this same
-// check-in reports, so a refusal means the queue's view was behind the
-// worker's; the check-in brings it level before the next pass. It is no host
-// fault, and the route's success is not charged for it.
-var deviceState = map[string]bool{"device_busy": true, "device_unavailable": true}
+// Placement can use a host sample that has already changed when a grant
+// arrives. These refusals do not charge the job or the route for that race.
+var placementState = map[string]bool{
+	"device_busy": true, "device_unavailable": true, contract.CauseDarwinJobAccountUnavailable: true,
+}
 
 // deterministic are the launch refusals a rerun on the same machine meets
 // again: a failed environment build, a runner that can't start the tree.

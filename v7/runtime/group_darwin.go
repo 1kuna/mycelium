@@ -21,6 +21,7 @@ type darwinUIDGroup struct {
 	birth     string
 	user, exe string
 	root      string
+	lease     string
 	uid       uint32
 	empty     bool
 	cpu       map[int]float64
@@ -28,10 +29,13 @@ type darwinUIDGroup struct {
 }
 
 func newDarwinUIDGroup(leader int, p *plan) *darwinUIDGroup {
-	return &darwinUIDGroup{leader: leader, exe: p.Exe, user: p.Policy.JobUser, root: p.Dirs.Root, uid: p.Policy.JobUID, cpu: map[int]float64{}}
+	return &darwinUIDGroup{leader: leader, exe: p.Exe, user: p.Policy.JobUser, root: p.Dirs.Root, lease: p.Policy.JobLease, uid: p.Policy.JobUID, cpu: map[int]float64{}}
 }
 
 func (g *darwinUIDGroup) id() string {
+	if g.lease != "" {
+		return fmt.Sprintf("darwin-uid:%d:%d:%s", g.uid, g.leader, g.lease)
+	}
 	return fmt.Sprintf("darwin-uid:%d:%d", g.uid, g.leader)
 }
 
@@ -72,16 +76,38 @@ func darwinJobMembers(uid uint32) (pids []int, pending bool, err error) {
 	return pids, pending, nil
 }
 
-func (g *darwinUIDGroup) members() ([]int, error) {
+// Check the lease under the same lock as allocation and release. A stale
+// custody record can report exit, but must never act on the next attempt.
+func (g *darwinUIDGroup) own(fn func(string, darwinJobLease) error) error {
+	if g.lease == "" {
+		// Legacy attempts retain their one-use identity. The installer
+		// never admits those accounts to the roster.
+		return fn("", darwinJobLease{})
+	}
+	return withDarwinJobLease(darwinLeases, g.uid, func(path string, lease darwinJobLease) error {
+		if lease.Key != g.lease {
+			g.empty = true
+			return nil
+		}
+		return fn(path, lease)
+	})
+}
+
+func (g *darwinUIDGroup) members() (pids []int, err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.empty {
 		return nil, nil
 	}
-	pids, pending, err := darwinJobMembers(g.uid)
-	if pending {
-		return pids, errors.New("plain macOS process inventory is incomplete")
-	}
+	err = g.own(func(string, darwinJobLease) error {
+		var pending bool
+		var scanErr error
+		pids, pending, scanErr = darwinJobMembers(g.uid)
+		if scanErr == nil && pending {
+			return errors.New("plain macOS process inventory is incomplete")
+		}
+		return scanErr
+	})
 	return pids, err
 }
 
@@ -132,10 +158,12 @@ func (g *darwinUIDGroup) freeze() error {
 	if g.empty {
 		return nil
 	}
-	if err := g.changeLeader(syscall.SIGSTOP); err != nil {
-		return err
-	}
-	return g.changeMembers("freeze")
+	return g.own(func(string, darwinJobLease) error {
+		if err := g.changeLeader(syscall.SIGSTOP); err != nil {
+			return err
+		}
+		return g.changeMembers("freeze")
+	})
 }
 
 func (g *darwinUIDGroup) thaw(background bool) error {
@@ -148,7 +176,9 @@ func (g *darwinUIDGroup) thaw(background bool) error {
 	if background {
 		action = "thaw-background"
 	}
-	return errors.Join(g.changeMembers(action), g.changeMonitor(syscall.SIGCONT), g.changeLeader(syscall.SIGCONT))
+	return g.own(func(string, darwinJobLease) error {
+		return errors.Join(g.changeMembers(action), g.changeMonitor(syscall.SIGCONT), g.changeLeader(syscall.SIGCONT))
+	})
 }
 
 func (g *darwinUIDGroup) kill() error {
@@ -157,6 +187,10 @@ func (g *darwinUIDGroup) kill() error {
 	if g.empty {
 		return nil
 	}
+	return g.own(func(string, darwinJobLease) error { return g.killOwned() })
+}
+
+func (g *darwinUIDGroup) killOwned() error {
 	if err := g.changeLeader(syscall.SIGKILL); err != nil {
 		return err
 	}
@@ -185,11 +219,24 @@ func (g *darwinUIDGroup) kill() error {
 
 func (g *darwinUIDGroup) close() {
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.leader == 0 || g.empty {
-		if err := darwinSudo("", darwinJobHelper, childArg, "darwin-job-processes", "remove", strconv.FormatUint(uint64(g.uid), 10)).Run(); err != nil {
-			fmt.Fprintln(os.Stderr, "mycelium runtime: remove plain job identity:", err)
+	// An old release can leave a one-use account for the administrator.
+	// Worker upgrades never mutate Open Directory.
+	if g.lease == "" || (g.leader != 0 && !g.empty) {
+		g.mu.Unlock()
+		return
+	}
+	g.empty = true
+	g.mu.Unlock()
+	// With the tree gone, sampling and process control can finish while
+	// filesystem cleanup holds only this UID's lease lock.
+	err := withDarwinJobLease(darwinLeases, g.uid, func(path string, lease darwinJobLease) error {
+		if g.lease != lease.Key {
+			return nil
 		}
+		return retireDarwinJobLease(path, g.uid, lease)
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "mycelium runtime: return plain job account to pool:", err)
 	}
 }
 
@@ -205,6 +252,17 @@ func (g *darwinUIDGroup) memory() (uint64, float64, error) {
 	if g.empty {
 		return 0, g.exitedCPU, nil
 	}
+	var ram uint64
+	cpu := g.exitedCPU
+	err := g.own(func(string, darwinJobLease) error {
+		var err error
+		ram, cpu, err = g.memoryOwned()
+		return err
+	})
+	return ram, cpu, err
+}
+
+func (g *darwinUIDGroup) memoryOwned() (uint64, float64, error) {
 	// Darwin permits a foreign real-UID inventory but denies its physical
 	// footprint. Use the administrator's non-interactive measurement path.
 	out, err := darwinSudo("", darwinJobHelper, childArg, "darwin-job-processes", "read", strconv.FormatUint(uint64(g.uid), 10)).Output()
@@ -235,22 +293,15 @@ func (g *darwinUIDGroup) memory() (uint64, float64, error) {
 }
 
 func darwinJobProcesses(action, rawUID string) error {
-	if action == "create" {
+	uid, err := parseDarwinJobUID(rawUID)
+	if err != nil {
+		return err
+	}
+	if action == "reset" {
 		if os.Geteuid() != 0 {
 			return syscall.EPERM
 		}
-		return createDarwinJobIdentity()
-	}
-	id, err := strconv.ParseUint(rawUID, 10, 32)
-	if err != nil || id < 1<<30 || id >= 1<<31 {
-		return errors.New("invalid plain macOS job UID")
-	}
-	uid := uint32(id)
-	if action == "remove" {
-		if os.Geteuid() != 0 {
-			return syscall.EPERM
-		}
-		return removeDarwinJobIdentity(uid)
+		return resetDarwinUserDirs(uid)
 	}
 	if action == "read" {
 		if os.Geteuid() != 0 {

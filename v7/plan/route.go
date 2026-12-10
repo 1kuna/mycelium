@@ -23,6 +23,7 @@ type route struct {
 	card        int64  // minimum free bytes per discrete card
 	width       int    // number of devices selected on this host
 	cores       float64
+	jobSlot     bool
 	scratch     int64
 	diskBlocked bool
 	wholeDev    bool
@@ -154,7 +155,7 @@ func (r *route) sizeHost() {
 }
 
 func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate) *route {
-	r := &route{j: j, m: m, vi: vi, v: v, est: e}
+	r := &route{j: j, m: m, vi: vi, v: v, est: e, jobSlot: m.usesDarwinJobSlot(j, v)}
 	if r.ruled = ruleOut(j.v, v, m); r.ruled != "" {
 		return r
 	}

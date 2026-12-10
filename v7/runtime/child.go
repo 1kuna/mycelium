@@ -43,9 +43,7 @@ func RunChild() {
 	case "launch-under-job-uid":
 		code, err = launch(os.Args[3], true)
 	case "darwin-job-processes":
-		if os.Args[3] == "create" && len(os.Args) == 4 {
-			err = darwinJobProcesses("create", "")
-		} else if len(os.Args) != 5 {
+		if len(os.Args) != 5 {
 			err = errors.New("job process action and UID required")
 		} else {
 			err = darwinJobProcesses(os.Args[3], os.Args[4])
@@ -137,6 +135,11 @@ func supervise(path string) int {
 	p, err := readPlan(path)
 	if err != nil {
 		return fault(err)
+	}
+	if p.Policy.JobLease != "" {
+		if err := armDarwinJobLease(p); err != nil {
+			return fault(err)
+		}
 	}
 	if err := setOOMScore(p.OOMScoreAdj); err != nil {
 		return fault(fmt.Errorf("set oom_score_adj: %w", err))

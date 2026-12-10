@@ -9,6 +9,9 @@ import (
 // Owner is who clears a wait (design-proposal.md, "Never stuck", item 1).
 type Owner string
 
+// CauseDarwinJobAccountUnavailable reports a changed host capacity reading.
+const CauseDarwinJobAccountUnavailable = "darwin_job_account_unavailable"
+
 const (
 	OwnerYou          Owner = "you"           // the submitter
 	OwnerMachineOwner Owner = "machine_owner" // a personal or shared host's owner

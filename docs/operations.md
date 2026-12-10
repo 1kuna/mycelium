@@ -312,25 +312,42 @@ deploy converges on its own.
 
 ### Enable plain macOS jobs
 
-On a dedicated worker with non-interactive administrative access, create
-the local `_mycelium_jobs` group. Keep the group out of administrator and
-login grants. Install a copy of the verified release executable as the
-root-owned job helper. The worker uses the helper to create locked job
-accounts, measure their processes and remove an account once its tree is gone.
+On an installed worker with noninteractive administrative access, provision
+a fixed pool of locked standard accounts using the verified release binary.
+Use one slot per logical CPU on a dedicated host. On a shared worker, round
+its configured CPU allowance up to a whole slot. The queue reserves an
+account for each concurrent plain attempt in addition to its measured CPU,
+memory and device requirements.
 
 ```sh
-sudo -n /usr/sbin/dseditgroup -o create _mycelium_jobs
-sudo -n /usr/bin/install -d -o root -g wheel -m 0755 '/Library/Application Support/Mycelium'
-sudo -n /usr/bin/install -o root -g wheel -m 0755 RELEASE_BINARY '/Library/Application Support/Mycelium/job-helper'
+sudo -n deploy/macos-job-pool.sh RELEASE_BINARY WORKER_USER SLOT_COUNT
 ```
 
-Create the group before starting or upgrading the worker. The worker rejoins
-the queue and then migrates existing cache entries during disk maintenance.
-It uses Seatbelt for new jobs until migration completes. New environments
-receive the ACL before publication.
-The worker checks for the helper when admitting a plain job. Use a release that
-supports plain jobs for both the worker and the helper. Keep the helper installed
-until outstanding plain jobs finish. Personal workers keep Seatbelt.
+Before first-time provisioning, install the pool-capable worker release and
+drain with `myce host off --wait HOST`. Existing jobs finish with the Seatbelt
+profile they launched under, which may predate lease journal protection.
+The installer creates the local job group, installs the root-owned helper,
+and publishes the account roster. Keep one-use accounts from earlier workers
+outside the roster because retained workspaces may still grant them access.
+Use the same verified release for worker and helper.
+
+Keep offers drained until the worker's managed cache contains the migration
+stamp `environments/.myce-job-acl-v1` and a fresh entry in `myce status
+--sections=machines` reports the provisioned count as `darwin_job_slots`.
+The worker applies Seatbelt until the stamp exists. If the job group was
+created after worker startup, disk maintenance migrates the cache on its
+next hourly pass. Turn offers back on with `myce host on HOST` after both
+checks pass. New environments receive the ACL before publication. Personal
+workers keep Seatbelt.
+
+The worker proves the UID has no processes, revokes its grant to the attempt
+directory, and wipes its managed home, temp and Darwin per-user cache before
+returning the account to the pool. The worker may still collect files in the
+retired attempt's working directory. A cleanup failure keeps the account
+leased, withholds it from placement, and names the error in the worker log.
+Maintenance tries to return uncleared accounts once their tree is gone.
+Drain the worker before changing the roster.
+
 The worker's credential stays in its private installation. Job accounts can
 traverse the paths they need and use their attempt files and prepared
 environment. Keep credential files owner-only and free of ACLs that expose them
