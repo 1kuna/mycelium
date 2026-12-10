@@ -329,7 +329,9 @@ supports plain jobs for both the worker and the helper. Keep the helper installe
 until outstanding plain jobs finish. Personal workers keep Seatbelt.
 The worker's credential stays in its private installation. Job accounts can
 traverse the paths they need and use their attempt files and prepared
-environment. They cannot read the worker's protected paths.
+environment. Keep credential files owner-only and free of ACLs that expose them
+when a job can traverse their parent directories. Set the existing worker's
+`service.log` to mode `0600` before enabling plain jobs.
 
 ### Configure a v7 queue cold tier
 

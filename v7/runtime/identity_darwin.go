@@ -55,6 +55,9 @@ func darwinSudo(user string, argv ...string) *exec.Cmd {
 func newDarwinJobIdentity(p *plan) error {
 	out, err := darwinSudo("", darwinJobHelper, childArg, "darwin-job-processes", "create").Output()
 	if err != nil {
+		if reason := strings.TrimSpace(string(out)); reason != "" {
+			return fmt.Errorf("allocate plain macOS job identity: %w: %s", err, reason)
+		}
 		return fmt.Errorf("allocate plain macOS job identity: %w", err)
 	}
 	var identity darwinIdentity
@@ -93,7 +96,7 @@ func createDarwinJobIdentity() error {
 	}
 	defer os.Remove(f.Name())
 	const format = "0x0A 0x5C 0x3A 0x2C dsRecTypeStandard:Users 8 dsAttrTypeStandard:RecordName dsAttrTypeStandard:Password dsAttrTypeStandard:UniqueID dsAttrTypeStandard:PrimaryGroupID dsAttrTypeStandard:RealName dsAttrTypeStandard:NFSHomeDirectory dsAttrTypeStandard:UserShell dsAttrTypeNative:IsHidden"
-	_, writeErr := fmt.Fprintf(f, "%s\n%s:*:%d:%s:Mycelium job:/var/empty:/usr/bin/false:1\n", format, name, uid, group.Gid)
+	_, writeErr := fmt.Fprintf(f, "%s\n%s:*:%d:%s:%s:/var/empty:/usr/bin/false:1\n", format, name, uid, group.Gid, name)
 	if err := errors.Join(writeErr, f.Close()); err != nil {
 		return err
 	}
@@ -103,8 +106,11 @@ func createDarwinJobIdentity() error {
 		return fmt.Errorf("create plain macOS job identity: %w", err)
 	}
 	u, err := user.Lookup(name)
-	if err != nil || u.Uid != strconv.FormatUint(uint64(uid), 10) || u.Gid != group.Gid {
-		return errors.New("plain macOS job identity was not imported")
+	if err != nil {
+		return fmt.Errorf("look up imported plain macOS job identity: %w", err)
+	}
+	if u.Uid != strconv.FormatUint(uint64(uid), 10) || u.Gid != group.Gid {
+		return errors.New("imported plain macOS job identity has a different UID or group")
 	}
 	return json.NewEncoder(os.Stdout).Encode(darwinIdentity{Name: name, UID: uid})
 }
@@ -156,25 +162,6 @@ func darwinACL(path, entry string, recursive bool) error {
 	return nil
 }
 
-func darwinSearchParents(path, root, job string) error {
-	for parent := filepath.Dir(path); parent != "/"; parent = filepath.Dir(parent) {
-		info, err := os.Stat(parent)
-		if err != nil {
-			return err
-		}
-		if info.Mode().Perm()&01 == 0 {
-			principal := "group:" + darwinJobGroup
-			if within(root, parent) {
-				principal = job
-			}
-			if err := darwinACL(parent, principal+" allow search", false); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
 // Darwin volumes may resolve differently spelled paths to the same inode.
 // Check ancestry on disk as well as paths that do not exist yet.
 func darwinContains(root, path string) bool {
@@ -195,6 +182,65 @@ func darwinContains(root, path string) bool {
 	}
 }
 
+type darwinSearchGrant struct {
+	path string
+	info os.FileInfo
+}
+
+func darwinSearchGrants(paths []string) ([]darwinSearchGrant, error) {
+	seen := map[string]bool{}
+	var grants []darwinSearchGrant
+	for _, path := range paths {
+		for parent := filepath.Dir(path); parent != "/" && !seen[parent]; parent = filepath.Dir(parent) {
+			seen[parent] = true
+			info, err := os.Stat(parent)
+			if err != nil {
+				return nil, err
+			}
+			if info.Mode().Perm()&01 == 0 {
+				grants = append(grants, darwinSearchGrant{path: parent, info: info})
+			}
+		}
+	}
+	return grants, nil
+}
+
+// Search permission can expose a sibling whose own mode allows access.
+// Before changing any ACL, require a private node below the nearest parent
+// we would open. A mode alone doesn't tell us whether an existing ACL grants
+// access. ls -e lists ACL metadata without opening the file's data.
+func darwinCheckSearchGrants(grants []darwinSearchGrant, hidden []string) error {
+	for _, protected := range hidden {
+		if !slices.ContainsFunc(grants, func(g darwinSearchGrant) bool { return darwinContains(g.path, protected) }) {
+			continue
+		}
+		for path := protected; path != "/"; path = filepath.Dir(path) {
+			info, err := os.Stat(path)
+			if errors.Is(err, os.ErrNotExist) {
+				break // no credential at the configured path
+			}
+			if err != nil {
+				return err
+			}
+			if slices.ContainsFunc(grants, func(g darwinSearchGrant) bool { return os.SameFile(g.info, info) }) {
+				return errors.New("plain macOS job search grant could expose protected worker storage")
+			}
+			if info.Mode().Perm()&0077 == 0 && info.Sys().(*syscall.Stat_t).Uid < 1<<30 {
+				cmd := exec.Command("/bin/ls", "-dblne", path)
+				cmd.Env = []string{}
+				out, err := cmd.Output()
+				if err != nil {
+					return fmt.Errorf("check macOS credential ACL metadata: %w", err)
+				}
+				if strings.Count(string(out), "\n") == 1 {
+					break // ls prints each ACL entry on its own line
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func darwinCheckJobGrants(p *plan, read []string) error {
 	for _, path := range append(slices.Concat(p.Policy.Write, read), canonical(planPath(p.Dirs.Root))) {
 		for _, hidden := range p.Policy.Hide {
@@ -213,13 +259,23 @@ func darwinCheckJobGrants(p *plan, read []string) error {
 
 func darwinPrepJobDirectories(p *plan) error {
 	shared := "group:" + darwinJobGroup
-	job := "user:" + p.Policy.JobUser
 	read := " allow read,execute,readattr,readextattr,readsecurity"
 	readPaths := compact(slices.Concat(p.Policy.Read, p.Policy.InputPaths, []string{canonical(p.Exe)}))
 	if err := darwinCheckJobGrants(p, readPaths); err != nil {
 		return err
 	}
+	search, err := darwinSearchGrants(append(slices.Clone(readPaths), canonical(planPath(p.Dirs.Root))))
+	if err != nil {
+		return err
+	}
+	if err := darwinCheckSearchGrants(search, p.Policy.Hide); err != nil {
+		return err
+	}
+	if err := newDarwinJobIdentity(p); err != nil {
+		return err
+	}
 
+	job := "user:" + p.Policy.JobUser
 	inherit := ",file_inherit,directory_inherit"
 	edit := "read,write,append,execute,readattr,writeattr,readextattr,writeextattr,readsecurity"
 	write := edit + ",delete,delete_child"
@@ -269,9 +325,6 @@ func darwinPrepJobDirectories(p *plan) error {
 		if within(root, path) {
 			principal = job
 		}
-		if err := darwinSearchParents(path, root, job); err != nil {
-			return err
-		}
 		info, err := os.Stat(path)
 		if err != nil {
 			return err
@@ -283,7 +336,16 @@ func darwinPrepJobDirectories(p *plan) error {
 			return err
 		}
 	}
-	return darwinSearchParents(canonical(planPath(p.Dirs.Root)), root, job)
+	for _, grant := range search {
+		principal := shared
+		if within(root, grant.path) {
+			principal = job
+		}
+		if err := darwinACL(grant.path, principal+" allow search", false); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func darwinAdjustJobEnvironment(p *plan, home string) {

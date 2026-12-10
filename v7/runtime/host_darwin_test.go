@@ -226,6 +226,88 @@ func TestDarwinJobGrantsRejectProtectedPaths(t *testing.T) {
 	}
 }
 
+func TestDarwinSearchGrantsKeepExistingJobOutOfCredentials(t *testing.T) {
+	if !darwinPlainJobs() {
+		t.Skip("requires the administrator-provisioned macOS job helper")
+	}
+	storage := t.TempDir()
+	if err := os.Chmod(storage, 0700); err != nil {
+		t.Fatal(err)
+	}
+	credential := filepath.Join(storage, "fixture-credential")
+	staged := filepath.Join(storage, "staged-input")
+	if err := os.WriteFile(credential, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staged, []byte("staged"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runner := New(Config{Installed: true, Credentials: []string{credential}})
+	first := spec(t, `
+set -eu
+test ! -r "$CREDENTIAL_PROBE"
+: > ready
+for probe in mode acl secure; do
+    while [ ! -f "$probe" ]; do /bin/sleep 0.02; done
+    test ! -r "$CREDENTIAL_PROBE"
+    : > "$probe.checked"
+done
+`)
+	first.PlainPayload = true
+	first.Env["CREDENTIAL_PROBE"] = credential
+	active := start(t, runner, first)
+	waitFor(t, "first job waiting", func() bool {
+		_, err := os.Stat(filepath.Join(first.Dirs.Work, "ready"))
+		return err == nil
+	})
+	next := spec(t, `test "$(/bin/cat "$STAGED_FILE")" = staged`)
+	next.PlainPayload = true
+	next.InputPaths = []string{staged}
+	next.Env["STAGED_FILE"] = staged
+	refuse := func() {
+		t.Helper()
+		proc, err := runner.Start(t.Context(), next)
+		if err == nil {
+			proc.Kill()
+			t.Fatal("search ACL could expose the credential to the running job")
+		}
+		if !strings.Contains(err.Error(), "search grant could expose protected worker storage") {
+			t.Fatal(err)
+		}
+	}
+	checkActive := func(probe string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(first.Dirs.Work, probe), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "credential still private after "+probe, func() bool {
+			_, err := os.Stat(filepath.Join(first.Dirs.Work, probe+".checked"))
+			return err == nil
+		})
+	}
+
+	refuse()
+	checkActive("mode")
+	if err := os.Chmod(credential, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := darwinACL(credential, "group:"+darwinJobGroup+" allow read", false); err != nil {
+		t.Fatal(err)
+	}
+	refuse()
+	checkActive("acl")
+	if err := exec.Command("/bin/chmod", "-N", credential).Run(); err != nil {
+		t.Fatal(err)
+	}
+	if exit := waitExitOf(t, start(t, runner, next), 5*time.Second); exit.Code != 0 {
+		t.Fatalf("second job could not use the staged input: %+v", exit)
+	}
+	checkActive("secure")
+	if exit := waitExitOf(t, active, 5*time.Second); exit.Code != 0 {
+		t.Fatalf("credential became readable in the running job: %+v", exit)
+	}
+}
+
 func TestDarwinPlainJobAdoptAfterWorkerRestart(t *testing.T) {
 	if !darwinPlainJobs() {
 		t.Skip("requires the administrator-provisioned macOS job helper")

@@ -95,12 +95,12 @@ func (darwinHost) devices(*plan, []int, computeMemory) (map[string]uint64, error
 
 func (darwinHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
 	if p.Policy.Enforcer == "darwin-uid" {
-		if err := newDarwinJobIdentity(p); err != nil {
-			return nil, nil, err
-		}
+		err := darwinPrepJobDirectories(p)
 		g := newDarwinUIDGroup(0, p)
-		if err := darwinPrepJobDirectories(p); err != nil {
-			g.close()
+		if err != nil {
+			if p.Policy.JobUID != 0 {
+				g.close()
+			}
 			return nil, nil, err
 		}
 		return g, &syscall.SysProcAttr{Setsid: true}, nil
