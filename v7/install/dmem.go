@@ -8,10 +8,12 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"mycelium/v7/contract"
 )
 
 const dmemHelper = "myce-worker-dmem.service"
-const dmemSlice = "mycejobs.slice"
+const dmemSlice = contract.DeviceMemorySystemSlice
 
 func (l Layout) systemUnit(name string) string {
 	return filepath.Join(l.Root, "/etc/systemd/system", name)
@@ -27,14 +29,15 @@ func (l Layout) dmemInstalled() bool {
 }
 
 // Systemd releases unaware of dmem preserve it once enabled. The helper
-// enables it only under Mycelium's own slice, with a clean system service's
-// environment. The worker itself always runs as the installed account.
+// enables it top-down from the root to Mycelium's own slice on every boot.
+// The worker runs as its installed account and reports unavailable caps
+// if the helper could not set up the controller.
 func (s Setup) dmemUnits(uid int) map[string]string {
 	worker := strings.Replace(s.UnitText(), "[Service]\n",
-		"Requires="+dmemHelper+"\nAfter="+dmemHelper+"\n\n[Service]\n"+
+		"Wants="+dmemHelper+"\nAfter="+dmemHelper+"\n\n[Service]\n"+
 			fmt.Sprintf("Slice=%s\nUser=%d\n", dmemSlice, uid), 1)
 	worker = strings.Replace(worker, "WantedBy=default.target", "WantedBy=multi-user.target", 1)
-	group := "/sys/fs/cgroup/" + dmemSlice
+	const root = "/sys/fs/cgroup"
 	helper := fmt.Sprintf(`[Unit]
 Description=Enable device memory accounting in the Mycelium jobs slice
 
@@ -42,11 +45,15 @@ Description=Enable device memory accounting in the Mycelium jobs slice
 Type=oneshot
 RemainAfterExit=yes
 Slice=%s
-ExecStart=/bin/sh -ec 'if /bin/grep -qw dmem %s/cgroup.controllers; then printf +dmem > %s/cgroup.subtree_control; fi'
-`, dmemSlice, group, group)
+ExecStart=:/bin/sh -ec '%s' sh %s %s/%s
+`, dmemSlice, dmemEnableScript, root, root, dmemSlice)
 	return map[string]string{"myce-worker.service": worker, dmemHelper: helper,
 		dmemSlice: "[Unit]\nDescription=Mycelium jobs slice\n"}
 }
+
+// The parent must enable dmem before it is listed in the child. A missing
+// or unwritable controller fails the helper and is visible in the journal.
+const dmemEnableScript = `for group do if ! /usr/bin/grep -qw dmem "$group/cgroup.controllers"; then echo "dmem unavailable in $group" >&2; exit 1; fi; printf +dmem > "$group/cgroup.subtree_control"; done`
 
 func (s Setup) startDmem(ctx context.Context) (err error) {
 	already := s.dmemInstalled()
@@ -87,7 +94,13 @@ func (s Setup) startDmem(ctx context.Context) (err error) {
 	if err := Service(ctx, "sudo", "-n", "systemctl", "daemon-reload"); err != nil {
 		return err
 	}
-	if !already {
+	if already {
+		// Enable may leave a previously loaded oneshot active without
+		// running its updated command.
+		if err := Service(ctx, "sudo", "-n", "systemctl", "restart", dmemHelper); err != nil {
+			return err
+		}
+	} else {
 		if err := Service(ctx, "systemctl", "--user", "disable", "--now", "myce-worker.service"); err != nil {
 			rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 			defer cancel()

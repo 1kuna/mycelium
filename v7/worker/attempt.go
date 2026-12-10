@@ -206,10 +206,16 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		}
 		deviceLimits = make(map[string]uint64, len(devices))
 		for _, d := range devices {
+			if !contract.CapsDevice(l.EnforceDeviceMemory, l.CappedDevices, d.ID) {
+				continue
+			}
 			if !d.MemoryEnforced || l.Expected[d.ID] == 0 {
 				return w.refuse(a, unavailable, nil)
 			}
 			deviceLimits[d.ID] = l.Expected[d.ID]
+		}
+		if len(l.CappedDevices) > 0 && len(deviceLimits) != len(l.CappedDevices) {
+			return w.refuse(a, unavailable, nil)
 		}
 	}
 	if err := makeDirs(a.dirs); err != nil {
@@ -480,11 +486,18 @@ func (w *worker) devicesFor(a *attempt) ([]contract.Device, *contract.Cause) {
 	for _, other := range w.attempts {
 		// A tree let go holds its cards until it exits (an XPU tree drains cooperatively).
 		holds := other.phase != contract.PhaseExited && other.phase != contract.PhaseReleased && other.phase != contract.PhaseRefused && (!other.letGo || other.proc != nil)
-		if other != a && holds &&
-			!contract.SharesDevice(other.launch.WholeDevices, a.launch.WholeDevices) {
-			for _, id := range other.launch.Devices {
-				held[id] = true
+		if other == a || !holds {
+			continue
+		}
+		for _, id := range other.launch.Devices {
+			// Both trees must have a cap before sharing an enforceable
+			// device, including across an inventory or worker change.
+			i := slicesIndex(w.inventory.Devices, id)
+			capped := func(l contract.Launch) bool {
+				return contract.CapsDevice(l.EnforceDeviceMemory, l.CappedDevices, id)
 			}
+			held[id] = held[id] || !contract.SharesDevice(other.launch.WholeDevices, a.launch.WholeDevices) ||
+				i >= 0 && w.inventory.Devices[i].MemoryEnforced && (!capped(other.launch) || !capped(a.launch))
 		}
 	}
 	var out []contract.Device

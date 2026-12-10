@@ -56,7 +56,7 @@ func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
 	if err != nil {
 		return contract.Inventory{}, err
 	}
-	deviceMemoryEnforcement(p.cfg.Slice, devices)
+	deviceMemoryUnavailable := deviceMemoryEnforcement(p.cfg.Slice, devices)
 	ram, err := totalRAM()
 	if err != nil {
 		return contract.Inventory{}, err
@@ -68,8 +68,8 @@ func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
 		Chassis:     chassis(),
 		Personal:    p.cfg.Personal,
 		Sandbox:     runtime.Sandboxes(),
-		Containment: containment(p.cfg.Slice),
-		Role:        p.cfg.Role,
+		Containment: containment(p.cfg.Slice), DeviceMemoryUnavailable: deviceMemoryUnavailable,
+		Role: p.cfg.Role,
 	}
 	if p.cfg.Role == "interactive" {
 		inv.SliceGB, inv.SliceCores = p.cfg.SliceGB, p.cfg.SliceCores
@@ -177,7 +177,8 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 	}
 	for _, d := range inv.Devices {
 		if bytes, ok := free[d.ID]; ok && !d.Unified && d.Fault == "" {
-			s.Pools = append(s.Pools, contract.Pool{Name: d.ID, CapacityBytes: d.MemoryBytes, FreeBytes: bytes})
+			s.Pools = append(s.Pools, contract.Pool{Name: d.ID, CapacityBytes: d.MemoryBytes, FreeBytes: bytes,
+				DeviceMemoryEnforced: d.MemoryEnforced})
 		}
 	}
 	return s, nil

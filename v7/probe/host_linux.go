@@ -199,12 +199,15 @@ func devices(ctx context.Context) ([]contract.Device, error) {
 	return out, nil
 }
 
-func deviceMemoryEnforcement(slice string, devices []contract.Device) {
+func deviceMemoryEnforcement(slice string, devices []contract.Device) (unavailable bool) {
 	regions := runtime.DeviceMemoryRegions(slice)
 	for i := range devices {
 		d := &devices[i]
-		d.MemoryEnforced = d.Platform == "xpu" && !d.Unified && !d.Guest && d.Fault == "" && regions[d.Identity] != ""
+		xpu := d.Platform == "xpu" && !d.Unified && !d.Guest
+		d.MemoryEnforced = xpu && d.Fault == "" && regions[d.Identity] != ""
+		unavailable = unavailable || xpu && !d.MemoryEnforced
 	}
+	return unavailable && filepath.Base(filepath.Dir(slice)) == contract.DeviceMemorySystemSlice
 }
 
 // nvidiaQuery returns nvidia-smi --query-gpu rows keyed by sysfs PCI address.

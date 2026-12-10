@@ -44,20 +44,21 @@ func (t ExecutionTarget) On(k MachineKind) ExecutionTarget {
 
 // Inventory changes rarely: on boot, driver change or device fault.
 type Inventory struct {
-	Kind        MachineKind     `json:"kind"`
-	Lanes       []ExecutionLane `json:"lanes,omitempty"`
-	LogicalCPUs int             `json:"logical_cpus"`
-	RAMBytes    uint64          `json:"ram_bytes"`
-	Devices     []Device        `json:"devices"`
-	Chassis     string          `json:"chassis"` // desktop | laptop | server; laptop or battery => personal
-	Personal    bool            `json:"personal,omitempty"`
-	Fingerprint string          `json:"fingerprint"`           // hardware + driver; a change resets setup estimates
-	Tools       []string        `json:"tools,omitempty"`       // which CheckinReply.Tools names this machine has on PATH; placement reads nothing else of PATH
-	Sandbox     []string        `json:"sandbox,omitempty"`     // bwrap | landlock | seatbelt
-	Containment string          `json:"containment"`           // cgroup-v2 | none
-	Role        string          `json:"role,omitempty"`        // installed role: node | services | interactive (MY-45, MY-62)
-	SliceGB     float64         `json:"slice_gb,omitempty"`    // interactive: the RAM it lends at most
-	SliceCores  float64         `json:"slice_cores,omitempty"` // interactive: the CPU cores it lends at most
+	Kind                    MachineKind     `json:"kind"`
+	Lanes                   []ExecutionLane `json:"lanes,omitempty"`
+	LogicalCPUs             int             `json:"logical_cpus"`
+	RAMBytes                uint64          `json:"ram_bytes"`
+	Devices                 []Device        `json:"devices"`
+	Chassis                 string          `json:"chassis"` // desktop | laptop | server; laptop or battery => personal
+	Personal                bool            `json:"personal,omitempty"`
+	Fingerprint             string          `json:"fingerprint"`                         // hardware + driver; a change resets setup estimates
+	Tools                   []string        `json:"tools,omitempty"`                     // which CheckinReply.Tools names this machine has on PATH; placement reads nothing else of PATH
+	Sandbox                 []string        `json:"sandbox,omitempty"`                   // bwrap | landlock | seatbelt
+	DeviceMemoryUnavailable bool            `json:"device_memory_unavailable,omitempty"` // opted in, but one or more Xe cards lack caps
+	Containment             string          `json:"containment"`                         // cgroup-v2 | none
+	Role                    string          `json:"role,omitempty"`                      // installed role: node | services | interactive (MY-45, MY-62)
+	SliceGB                 float64         `json:"slice_gb,omitempty"`                  // interactive: the RAM it lends at most
+	SliceCores              float64         `json:"slice_cores,omitempty"`               // interactive: the CPU cores it lends at most
 }
 
 // ExecutionLane qualifies targets under one machine's physical ledger.
@@ -114,13 +115,14 @@ type Device struct {
 
 // Pool is one memory pool (memory v2): host RAM, or one discrete card.
 type Pool struct {
-	Name            string `json:"pool"` // "ram" or a Device.ID
-	CapacityBytes   uint64 `json:"capacity_bytes"`
-	FreeBytes       uint64 `json:"free_bytes"`    // raw available memory
-	ReserveBytes    uint64 `json:"reserve_bytes"` // ruled RAM reserve
-	OwnersPeakBytes uint64 `json:"owners_peak_bytes,omitempty"`
-	Pressure        bool   `json:"pressure,omitempty"`
-	legacy          bool   // pre-upgrade free was already discounted
+	Name                 string `json:"pool"` // "ram" or a Device.ID
+	CapacityBytes        uint64 `json:"capacity_bytes"`
+	FreeBytes            uint64 `json:"free_bytes"`    // raw available memory
+	ReserveBytes         uint64 `json:"reserve_bytes"` // ruled RAM reserve
+	OwnersPeakBytes      uint64 `json:"owners_peak_bytes,omitempty"`
+	DeviceMemoryEnforced bool   `json:"device_memory_enforced,omitempty"`
+	Pressure             bool   `json:"pressure,omitempty"`
+	legacy               bool   // pre-upgrade free was already discounted
 }
 
 // UnmarshalJSON recognises the discounted free reading sent by workers
@@ -203,6 +205,14 @@ func (s Sample) PoolsRoom(candidate AttemptRef, expected map[AttemptRef]map[stri
 				continue
 			}
 			commit, hold := readings[ref].MemoryCharge(name, e)
+			if p.DeviceMemoryEnforced {
+				// The allocator snapshot is independent of the attempt
+				// samples. Never credit a resident's footprint to its grant.
+				hold = 0
+				if ref == candidate && commit > free {
+					return false
+				}
+			}
 			if commit > ceiling || hold > free {
 				return false
 			}
@@ -486,60 +496,63 @@ type MachineView struct {
 }
 
 type RunningAttempt struct {
-	Ref       AttemptRef
-	Variant   int // index into the job's variants
-	Machine   string
-	Devices   []string
-	Whole     bool // holds its devices whole (SharesDevice)
-	Cores     float64
-	Expected  map[string]uint64 // pool -> E at start
-	StartedAt time.Time
-	Launching bool // the worker has not reported a command start
-	Stopping  bool
-	StopAt    time.Time // when the stop began (zero unless Stopping)
-	Resumable bool
-	Backfill  bool // started as movable backfill behind a higher-ranked fence
-	LastSave  time.Time
-	Class     string
+	Ref                 AttemptRef
+	Variant             int // index into the job's variants
+	Machine             string
+	Devices             []string
+	Whole               bool // holds its devices whole (SharesDevice)
+	EnforceDeviceMemory bool
+	CappedDevices       []string
+	Cores               float64
+	Expected            map[string]uint64 // pool -> E at start
+	StartedAt           time.Time
+	Launching           bool // the worker has not reported a command start
+	Stopping            bool
+	StopAt              time.Time // when the stop began (zero unless Stopping)
+	Resumable           bool
+	Backfill            bool // started as movable backfill behind a higher-ranked fence
+	LastSave            time.Time
+	Class               string
 }
 
 // JobView is one schedulable job as the planner sees it.
 type JobView struct {
-	ID              string
-	Project         string
-	Class           string // production | interactive | deadline | experiment | ci | test | batch | rollout | eval
-	State           JobState
-	Ready           bool   // dependencies accepted; false => ReasonUpstream
-	Upstream        string // the producer job while not Ready
-	Queued          time.Time
-	Deadline        *time.Time
-	StartBy         *time.Time
-	GiveUpAt        *time.Time
-	Stage           int // pipeline depth: later stages of a started pipeline go first (within project)
-	Front           int // explicit ordering inside the project, 0 = none
-	Work            WorkKey
-	MemoryWork      WorkKey
-	Variants        []Variant
-	Inputs          []string // input cache keys (InputKeys): the warm-cache tie
-	Group           string   // fan-out parent: its pieces share GroupLimit
-	GroupLimit      int      // the parent's max_concurrency, 0 = none
-	Allowed         []string // project and job allow-lists, intersected; nil = any
-	Excluded        []string
-	PinHost         string
-	PinDevice       string
-	Resumable       bool
-	Preemptible     bool
-	WaitingSince    time.Time
-	InteractiveTurn string            // machine whose interactive resident yielded to this batch job
-	WallTime        time.Duration     // declared execution upper bound; 0 = unbounded
-	ResumeTargets   []ExecutionTarget // where its newest save may resume (resume_compatibility); nil: anywhere
-	PlannedStops    int
-	LastPlannedStop time.Time
-	Running         *RunningAttempt
-	Estimates       map[RouteKey]Estimate // filled by core from the Estimator
-	Reason          *Reason               // set by core for paused / needs_you; planner keeps it
-	Extension       string                // the extension as submitted (name@version), named when its check fails
-	Recheck         bool                  // `myce extension check`: runs the check even where it failed
+	ID                        string
+	Project                   string
+	Class                     string // production | interactive | deadline | experiment | ci | test | batch | rollout | eval
+	State                     JobState
+	Ready                     bool   // dependencies accepted; false => ReasonUpstream
+	Upstream                  string // the producer job while not Ready
+	Queued                    time.Time
+	Deadline                  *time.Time
+	StartBy                   *time.Time
+	GiveUpAt                  *time.Time
+	Stage                     int // pipeline depth: later stages of a started pipeline go first (within project)
+	Front                     int // explicit ordering inside the project, 0 = none
+	Work                      WorkKey
+	MemoryWork                WorkKey
+	DeviceMemoryFailureBudget uint64 // largest confirmed failed grant for this job
+	Variants                  []Variant
+	Inputs                    []string // input cache keys (InputKeys): the warm-cache tie
+	Group                     string   // fan-out parent: its pieces share GroupLimit
+	GroupLimit                int      // the parent's max_concurrency, 0 = none
+	Allowed                   []string // project and job allow-lists, intersected; nil = any
+	Excluded                  []string
+	PinHost                   string
+	PinDevice                 string
+	Resumable                 bool
+	Preemptible               bool
+	WaitingSince              time.Time
+	InteractiveTurn           string            // machine whose interactive resident yielded to this batch job
+	WallTime                  time.Duration     // declared execution upper bound; 0 = unbounded
+	ResumeTargets             []ExecutionTarget // where its newest save may resume (resume_compatibility); nil: anywhere
+	PlannedStops              int
+	LastPlannedStop           time.Time
+	Running                   *RunningAttempt
+	Estimates                 map[RouteKey]Estimate // filled by core from the Estimator
+	Reason                    *Reason               // set by core for paused / needs_you; planner keeps it
+	Extension                 string                // the extension as submitted (name@version), named when its check fails
+	Recheck                   bool                  // `myce extension check`: runs the check even where it failed
 
 	Ephemeral bool // job-owned data must stay under its attempt's private root
 }
@@ -604,17 +617,23 @@ func (p Policy) tierIndex(project, class string) int {
 // SharesDevice applies the same exclusivity rule at grant and launch.
 func SharesDevice(heldWhole, wantedWhole bool) bool { return !heldWhole && !wantedWhole }
 
+// CapsDevice handles both an all-card cap and a mixed grant's selected caps.
+func CapsDevice(enforced bool, capped []string, id string) bool {
+	return enforced && (len(capped) == 0 || slices.Contains(capped, id))
+}
+
 // Plan is the planner's whole answer for one snapshot.
 type Plan struct {
-	At       time.Time
-	Starts   []Start
-	Stops    []Stop
-	Reasons  map[string]Reason // every non-running, non-terminal job
-	Fences   []Fence
-	Idle     []IdleSlot
-	Capacity []CapacityAction
-	Ranked   []string          // job IDs in rank order (status and tests read it)
-	DiskNeed map[string]uint64 // worker -> scratch bytes wanted above the floor
+	At                    time.Time
+	Starts                []Start
+	Stops                 []Stop
+	Reasons               map[string]Reason // every non-running, non-terminal job
+	Fences                []Fence
+	Idle                  []IdleSlot
+	Capacity              []CapacityAction
+	Ranked                []string          // job IDs in rank order (status and tests read it)
+	DiskNeed              map[string]uint64 // worker -> scratch bytes wanted above the floor
+	DeviceMemoryExhausted map[string]string // job -> actionable failure
 
 	Prewarm      map[string]*EnvironmentRecipe     // one ranked recipe per worker
 	Environments map[string]EnvironmentPreparation // selected placement's recipe state per waiting job
@@ -645,8 +664,9 @@ type Start struct {
 	Expected            map[string]uint64 // pool -> E reserved
 	MemorySources       map[string]MemorySource
 	EnforceDeviceMemory bool
-	Prepare             bool   // the route needs setup first (staging, build, check)
-	Why                 string // short: "T 41m vs 1h3m elsewhere", "tie: least scarce"
+	CappedDevices       []string // subset on mixed enforcement grants
+	Prepare             bool     // the route needs setup first (staging, build, check)
+	Why                 string   // short: "T 41m vs 1h3m elsewhere", "tie: least scarce"
 }
 
 // StopCause names why a running attempt is stopped. All go through the

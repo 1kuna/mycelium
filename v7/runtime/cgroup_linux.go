@@ -148,19 +148,28 @@ func (g *cgroupGroup) limitDeviceMemory(p *plan) error {
 	}
 	regions := singleVRAMRegions(data)
 	limits := map[string]uint64{}
+	uncapped := map[string]bool{}
 	for _, d := range p.Devices {
 		bytes, ok := p.DeviceMemoryLimits[d.ID]
+		if !ok {
+			uncapped[d.Identity] = true
+			continue
+		}
 		region := regions[d.Identity]
-		if !ok || bytes == 0 || d.Platform != "xpu" || d.Guest || d.Unified || region == "" {
+		if bytes == 0 || d.Platform != "xpu" || d.Guest || d.Unified || region == "" {
 			return fmt.Errorf("runtime: no enforceable VRAM budget for %s", d.ID)
 		}
 		limits[region] = bytes
+	}
+	if len(limits) != len(p.DeviceMemoryLimits) {
+		return fmt.Errorf("runtime: device memory budget does not match the assigned devices")
 	}
 	// Also contain usage on unassigned cards. Visibility masks only control
 	// runtime enumeration, and native command trees can open other devices.
 	for _, line := range strings.Split(string(data), "\n") {
 		region, _, ok := strings.Cut(line, " ")
-		if !ok {
+		parts := strings.SplitN(region, "/", 3)
+		if !ok || len(parts) == 3 && parts[0] == "drm" && uncapped[parts[1]] {
 			continue
 		}
 		if err := g.write("dmem.max", fmt.Sprintf("%s %d", region, limits[region])); err != nil {
@@ -192,6 +201,9 @@ func cappedDeviceMemory(g group, p *plan) (map[string]uint64, error) {
 	}
 	out := make(map[string]uint64, len(p.Devices))
 	for _, d := range p.Devices {
+		if _, capped := p.DeviceMemoryLimits[d.ID]; !capped {
+			continue
+		}
 		bytes, ok := usage[regions[d.Identity]]
 		if !ok {
 			return nil, fmt.Errorf("runtime: missing dmem.current region for %s", d.ID)

@@ -205,7 +205,11 @@ func (e *estimator) fold(o *contract.Observation, seen map[string]bool) {
 		switch {
 		case accepted && pk.Clean:
 			w.addPeak(pk.Bytes)
-			w.raised, w.from, w.limited = 0, 0, false
+			// A smaller concurrent replica cannot erase proof that a
+			// larger grant failed. An adequately sized clean run can.
+			if !w.limited || pk.Expected >= w.from {
+				w.raised, w.from, w.limited = 0, 0, false
+			}
 			if o.Work != "" {
 				sk := string(o.Work) + "\x00" + fam + "\x00" + pool
 				sw := e.siblings[sk]
@@ -221,11 +225,18 @@ func (e *estimator) fold(o *contract.Observation, seen map[string]bool) {
 				e.firsts[fam+"\x00"+pool] = append(e.firsts[fam+"\x00"+pool], pk.Bytes)
 			}
 		case !accepted && (pk.Killed || o.Outcome == contract.OutcomeJobFault && (pk.OverE || pk.Limited)):
-			w.from = max(pk.Bytes, pk.Expected)
+			from := max(pk.Bytes, pk.Expected)
 			if pk.Expected == 0 { // historical observations did not carry the grant
-				w.from = max(w.from, w.current())
+				from = max(from, w.current())
 			}
-			w.raised = w.from + min(w.from, ^uint64(0)-w.from)
+			if w.limited {
+				if !pk.Limited {
+					continue
+				}
+				from = max(from, w.from)
+			}
+			w.from = from
+			w.raised = from + min(from, ^uint64(0)-from)
 			w.limited = pk.Limited
 		}
 	}

@@ -30,6 +30,16 @@ func (p *pass) place(j *job) {
 		return
 	}
 	routes := p.routes(j)
+	if deviceRetryExhausted(j, routes) {
+		detail := fmt.Sprintf("device allocation failed under its %s grant and no eligible route can increase it. Reduce device memory use or batch size and resubmit",
+			gib(clampBytes(j.v.DeviceMemoryFailureBudget)))
+		if p.out.DeviceMemoryExhausted == nil {
+			p.out.DeviceMemoryExhausted = map[string]string{}
+		}
+		p.out.DeviceMemoryExhausted[id] = detail
+		p.out.Reasons[id] = p.reason(contract.ReasonNeedsYou, "", nil, detail)
+		return
+	}
 	if detail, all := ruledEverywhere(routes); all {
 		p.out.Reasons[id] = p.reason(contract.ReasonCantRunAnywhere, "", nil, detail)
 		return
@@ -133,6 +143,19 @@ func (p *pass) place(j *job) {
 			break
 		}
 	}
+}
+
+// deviceRetryExhausted uses the same sizing and lane checks as placement.
+// Occupied and briefly silent hosts can recover within the check-in
+// allowance. Maintenance, disabled devices and lost hosts provide no reach.
+func deviceRetryExhausted(j *job, routes []*route) bool {
+	return j.v.DeviceMemoryFailureBudget != 0 && !slices.ContainsFunc(routes, func(r *route) bool {
+		m := r.m.v
+		if r.ruled != "" || m.Off != "" || m.Silent && !m.Fresh {
+			return false
+		}
+		return r.block == nil || r.block.Code != contract.ReasonMachineOff && r.block.Code != contract.ReasonOwnerBusy
+	})
 }
 
 // ruledEverywhere reports a job every machine rules out, with what rules it
@@ -247,15 +270,19 @@ func (p *pass) start(j *job, r *route, why string) {
 			sources[name] = source
 		}
 	}
-	enforce := len(cards) != 0
+	var capped []string
 	for _, id := range cards {
-		enforce = enforce && slices.ContainsFunc(r.cands, func(d *device) bool {
-			return d.d.ID == id && d.d.MemoryEnforced
-		})
+		if slices.ContainsFunc(r.cands, func(d *device) bool { return d.d.ID == id && d.d.MemoryEnforced }) {
+			capped = append(capped, id)
+		}
+	}
+	enforce := len(capped) != 0
+	if len(capped) == len(cards) {
+		capped = nil // the original all-card grant encoding
 	}
 	p.take(j, r, cards)
 	p.out.Starts = append(p.out.Starts, contract.Start{Job: j.v.ID, Machine: r.m.v.ID, Variant: r.vi, Devices: cards, Whole: r.wholeDev,
-		Backfill: r.backfill, Cores: r.cores, Expected: expected, MemorySources: sources, EnforceDeviceMemory: enforce, Prepare: r.prepare, Why: why})
+		Backfill: r.backfill, Cores: r.cores, Expected: expected, MemorySources: sources, EnforceDeviceMemory: enforce, CappedDevices: capped, Prepare: r.prepare, Why: why})
 	code, by := contract.ReasonStarting, p.soon(r.m)
 	if r.prepare {
 		code = contract.ReasonPreparing

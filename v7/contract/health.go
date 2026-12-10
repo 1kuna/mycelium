@@ -43,7 +43,8 @@ type MachineHealth struct {
 	Actions   []HealthAction  `json:"actions"`
 	Processes []ProcessMemory `json:"local_processes,omitempty"`
 
-	Environments map[string]int `json:"waiting_job_environments,omitempty"`
+	DeviceMemoryUnavailable bool           `json:"device_memory_unavailable,omitempty"`
+	Environments            map[string]int `json:"waiting_job_environments,omitempty"`
 }
 
 type IdleHours struct {

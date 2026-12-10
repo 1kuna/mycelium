@@ -329,8 +329,9 @@ type MemoryEnvelope struct {
 }
 
 type MemoryPoolCharge struct {
-	GiB    float64      `json:"gib"`
-	Source MemorySource `json:"source,omitempty"`
+	GiB      float64      `json:"gib"`
+	Source   MemorySource `json:"source,omitempty"`
+	Enforced bool         `json:"enforced,omitempty"` // native device limit
 }
 
 type AttemptStop struct {

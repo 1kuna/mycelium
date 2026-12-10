@@ -242,3 +242,26 @@ func TestNoWallClock(t *testing.T) {
 		})
 	}
 }
+
+func TestCappedFailureRaiseSurvivesLowerReplica(t *testing.T) {
+	m, replica := machine("a", "fp1"), machine("b", "fp2")
+	v := contract.Variant{Target: contract.ExecutionTarget{Platform: "cuda"}, Cards: 1}
+	failure := func(k int, mv contract.MachineView, grant uint64) contract.Observation {
+		o := obs(k, mv.ID, contract.OutcomeJobFault, time.Minute)
+		o.Variant = contract.VariantKeyOn(v, mv.Inventory.Kind)
+		o.Peaks = map[string]contract.PoolPeak{"card": {Expected: grant, Limited: true}}
+		return o
+	}
+	success := failure(2, replica, 6*gb)
+	success.Outcome = contract.OutcomeAccepted
+	success.Peaks["card"] = contract.PoolPeak{Bytes: 5 * gb, Expected: 6 * gb, Clean: true}
+	for _, series := range [][]contract.Observation{
+		{failure(0, m, 10*gb), failure(1, replica, 6*gb), success},
+		{failure(1, m, 10*gb), failure(0, replica, 6*gb)},
+	} {
+		e := Build(series, t0.Add(time.Hour)).Estimate("", "w", "w", v, m)
+		if e.PeakCard != 20*gb || e.CardLimitFailure != 10*gb {
+			t.Fatalf("recipe estimate after replica failures = %d/%d, want %d/%d", e.PeakCard, e.CardLimitFailure, 20*gb, 10*gb)
+		}
+	}
+}

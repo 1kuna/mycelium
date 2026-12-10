@@ -39,6 +39,8 @@ type machine struct {
 type pool struct {
 	ceil, slack int64
 	reach       int64 // usable bytes after releasing all holders in the snapshot
+	rawFree     int64
+	enforced    bool
 }
 
 type device struct {
@@ -75,7 +77,9 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	m := &machine{v: mv, pools: map[string]*pool{}, unified: mv.Inventory.Kind.MemoryLayout == "unified",
 		disk: math.MaxInt64, diskCeil: math.MaxInt64}
 	for _, pl := range mv.Sample.Pools {
-		m.pools[pl.Name] = &pool{ceil: clampBytes(pl.Ceiling()), slack: clampBytes(pl.FreeBytes) - clampBytes(pl.ReserveBytes)}
+		free := clampBytes(pl.FreeBytes) - clampBytes(pl.ReserveBytes)
+		room := &pool{ceil: clampBytes(pl.Ceiling()), slack: free, rawFree: free, enforced: pl.DeviceMemoryEnforced}
+		m.pools[pl.Name] = room
 		m.startHeld = m.startHeld || pl.BlocksStart()
 		m.atReserve = m.atReserve || pl.AtReserve()
 	}
@@ -140,6 +144,10 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	}
 	m.released = len(readings) > 0
 	for name, pl := range m.pools {
+		if pl.enforced {
+			// Reserve the full grants against the independently sampled unmanaged peak.
+			pl.slack = pl.ceil - commits[name]
+		}
 		pl.slack = min(pl.slack, pl.ceil-commits[name])
 		pl.reach = max(0, pl.slack+commits[name])
 	}
@@ -301,6 +309,9 @@ func (m *machine) slack(name string, g gone) int64 {
 		return 0
 	}
 	s := pl.slack
+	if pl.enforced && g == nil {
+		return min(s, pl.rawFree)
+	}
 	if g != nil {
 		for _, h := range m.holders {
 			if g(h) {
@@ -407,7 +418,13 @@ func cardSets(cards []*device, width int) iter.Seq[[]*device] {
 
 func (m *machine) cardFree(d *device, r *route, g gone) bool {
 	for _, h := range m.holders {
-		if (g == nil || !g(h)) && !contract.SharesDevice(h.wholeDev, r.wholeDev) && slices.Contains(h.devices, d.d.ID) {
+		if (g != nil && g(h)) || !slices.Contains(h.devices, d.d.ID) {
+			continue
+		}
+		// An incumbent may predate the worker's cap capability. Give
+		// the legacy tree exclusive access until it leaves this card.
+		if !contract.SharesDevice(h.wholeDev, r.wholeDev) ||
+			d.d.MemoryEnforced && h.a != nil && !contract.CapsDevice(h.a.EnforceDeviceMemory, h.a.CappedDevices, d.d.ID) {
 			return false
 		}
 	}

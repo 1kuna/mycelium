@@ -154,10 +154,24 @@ func (h linuxHost) openGroup(c contract.Custody, p *plan) (group, error) {
 }
 
 func (linuxHost) devices(p *plan, g group, pids []int, cuda computeMemory) (map[string]uint64, error) {
-	if len(p.DeviceMemoryLimits) != 0 {
-		return cappedDeviceMemory(g, p)
+	if len(p.DeviceMemoryLimits) == 0 {
+		return deviceMemory(p.Devices, pids, cuda)
 	}
-	return deviceMemory(p.Devices, pids, cuda)
+	capped, err := cappedDeviceMemory(g, p)
+	if err != nil || len(capped) == len(p.Devices) {
+		return capped, err
+	}
+	var uncapped []contract.Device
+	for _, d := range p.Devices {
+		if _, ok := p.DeviceMemoryLimits[d.ID]; !ok {
+			uncapped = append(uncapped, d)
+		}
+	}
+	usage, err := deviceMemory(uncapped, pids, cuda)
+	for id, bytes := range usage {
+		capped[id] = bytes
+	}
+	return capped, err
 }
 
 func setOOMScore(score int) error {

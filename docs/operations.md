@@ -672,8 +672,10 @@ No manual spool or database edits are needed.
   The installer keeps the worker's identity and puts it in a dedicated
   Mycelium system slice. Check the worker inventory in
   `myce status --json --sections machines` for `memory_enforced` on each
-  device before lifting maintenance you set. Reinstallations preserve the
-  system service. With the worker in maintenance and quiescent,
+  device before lifting maintenance you set. The systemd helper enables the
+  controller from the cgroup root down at boot. If an opted-in worker cannot
+  enforce a card's budget, its inventory and `myce health` report the loss.
+  Reinstallations preserve the system service. With the worker in maintenance and quiescent,
   `myce install worker --device-memory=false` returns it to the user service.
 
 - **NAS mount lost or slow:** see [NAS mounts](#nas-mounts).

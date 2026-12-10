@@ -54,7 +54,7 @@ func osVersion() string {
 func chassis() string                                                          { return "desktop" } // the app always enrolls as personal
 func containment(string) string                                                { return "job-object" }
 func devices(context.Context) ([]contract.Device, error)                       { return nil, nil }
-func deviceMemoryEnforcement(string, []contract.Device)                        {}
+func deviceMemoryEnforcement(string, []contract.Device) bool                   { return false }
 func deviceFree(context.Context, []contract.Device) (map[string]uint64, error) { return nil, nil }
 
 type owner struct {

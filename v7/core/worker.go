@@ -589,6 +589,12 @@ func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, ready []
 		expected[a.Ref] = a.Expected
 		if a.Whole {
 			exclusive[a.Ref] = a.Devices
+			return
+		}
+		for _, d := range m.rec.Inventory.Devices {
+			if d.MemoryEnforced && slices.Contains(a.Devices, d.ID) && !contract.CapsDevice(a.EnforceDeviceMemory, a.CappedDevices, d.ID) {
+				exclusive[a.Ref] = append(exclusive[a.Ref], d.ID)
+			}
 		}
 	}
 	for id := range q.attempts {
@@ -910,8 +916,8 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, mv *contract.MachineView)
 		SharedInputs: s.SharedInputs, Models: s.ModelSnapshots, Outputs: s.Outputs, KeepOnFailure: s.KeepOnFailure,
 		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData,
 		Extension: q.extensionFor(s), Args: s.Args,
-		EnforceDeviceMemory: a.EnforceDeviceMemory,
-		OOMScoreAdj:         1000,
+		EnforceDeviceMemory: a.EnforceDeviceMemory, CappedDevices: a.CappedDevices,
+		OOMScoreAdj: 1000,
 	}
 	if s.Class == "production" {
 		l.OOMScoreAdj = 500

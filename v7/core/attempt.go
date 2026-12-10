@@ -107,14 +107,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	case cappedFailure:
 		j.Cause = cause
 		failed := a.Peaks["card"].Expected
-		if best := q.deviceBudget(j); best > 0 && failed >= best {
-			if j.DeviceMemoryFailureBudget >= best {
-				msg := fmt.Sprintf("device allocation failed twice at the largest compatible budget (%s); reduce device memory use or batch size and resubmit", gibBytes(best))
-				q.finish(w, j, contract.StateFailed, "memory_exceeds_fleet", msg)
-				return
-			}
-			j.DeviceMemoryFailureBudget = failed
-		}
+		j.DeviceMemoryFailureBudget = max(j.DeviceMemoryFailureBudget, failed)
 		q.requeue(w, j, fmt.Sprintf("device allocation failed under its %s budget", gibBytes(failed)))
 	case outcome == contract.OutcomeJobFault && cause != nil && cause.Code == contract.CauseMemoryOverExpected:
 		// A memory stop is a move (spec §2.5): the job keeps its ID and
@@ -181,24 +174,6 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		}
 		q.requeue(w, j, string(outcome)+": "+causeText(cause))
 	}
-}
-
-func (q *Queue) deviceBudget(j *store.Job) uint64 {
-	jv := q.staticJob(j.Spec)
-	var best uint64
-	for _, m := range q.machines {
-		mv := q.machineView(m, q.clock.Now(), nil)
-		for _, v := range q.variants[j.ID] {
-			if _, why := plan.StaticFit(&jv, &v, &mv); why != "" {
-				continue
-			}
-			if v.Cards == 0 || mv.Inventory.KindFor(v.Target).MemoryLayout == "unified" {
-				return 0 // another memory layout can still run this job
-			}
-			best = max(best, mv.DeviceMemoryBudget(v, jv.PinDevice))
-		}
-	}
-	return best
 }
 
 // fenceMemoryStop requires RAM observed after the stopped tree exited.

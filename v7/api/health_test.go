@@ -11,6 +11,7 @@ import (
 func TestHealthCountsUniqueJobsAndWindowedStorageRefusals(t *testing.T) {
 	v := statusFixture()
 	v.Machines[1].Fresh, v.Machines[1].Silent = true, false
+	v.Machines[1].Inventory.DeviceMemoryUnavailable = true
 	v.Jobs = append(v.Jobs, contract.Job{ID: "another", State: contract.StateQueued})
 	v.Plan.Capacity = []contract.CapacityAction{
 		{Machine: "m1", Job: "wait-room", Cause: "storage_floor", Bytes: 10},
@@ -27,12 +28,12 @@ func TestHealthCountsUniqueJobsAndWindowedStorageRefusals(t *testing.T) {
 	}
 	out := healthOf(v)
 	m := out.Machines[0]
-	if m.ID != "m1" || m.Idle.Defect != 3 || m.Idle.Opportunity != 3 || m.Missed["storage_floor"] != 3 ||
+	if m.ID != "m1" || m.DeviceMemoryUnavailable || m.Idle.Defect != 3 || m.Idle.Opportunity != 3 || m.Missed["storage_floor"] != 3 ||
 		m.Refusals["preflight"] != 1 || m.Refusals["upload"] != 1 ||
 		!slices.ContainsFunc(m.Actions, func(a contract.HealthAction) bool { return a.Cause == "storage_floor" && a.Bytes == 30 && a.Jobs == 2 }) {
 		t.Fatalf("unexpected health %+v", m)
 	}
-	if got := out.Machines[1]; got.Missed["missing_variant"] != 1 || len(got.Actions) != 1 || got.Actions[0].Jobs != 1 {
+	if got := out.Machines[1]; !got.DeviceMemoryUnavailable || got.Missed["missing_variant"] != 1 || len(got.Actions) != 1 || got.Actions[0].Jobs != 1 {
 		t.Fatalf("unexpected variant advice %+v", got)
 	}
 }

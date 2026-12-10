@@ -32,6 +32,11 @@ footprint leaves the full commitment held. Available slack is
 `P` is the largest observed owner footprint in the last 24 hours,
 measured only when the worker has no attempts. A pool admits an attempt
 when its expected peak fits that slack, subject to device exclusivity.
+For a capped Xe card, reserve the full budgets of its holders against the
+card's capacity less its unmanaged peak. The worker learns that peak on
+samples with no managed attempt assigned to the card. Current free memory
+also bounds the candidate's grant. Attempt footprints measure peaks for
+learning and do not credit an existing reservation.
 For an exclusive card, the grant reserves every byte of its nominal
 capacity to represent sole use. The planner still checks the job's memory
 estimate against measured slack. Driver overhead stays outside that slack.
@@ -60,6 +65,8 @@ platform family.
 On a delegated Xe worker, the worker sets the attempt's `dmem.max` before
 starting a device command and measures its charge in `dmem.current`.
 The budget covers the command, its sidecars and any qualification check.
+A shard can mix cards with and without native limits. Each enforceable
+card still receives its own cap.
 The existing RAM policy still applies. Unified CUDA device allocations
 remain outside RAM cgroup accounting. Metal and WSL CUDA advertise no
 equivalent device budget.
@@ -68,11 +75,12 @@ Clean acceptance clears an exact-recipe raise for that pool. A kernel
 OOM kill, a verified RAM shortage stop over the grant, or a failed card
 attempt measured over its reservation can raise the next estimate.
 When a capped command exits with an explicit device allocation error,
-the job retries at twice the failed budget, capped by compatible reach.
-The failed allocation and the measured peak are separate evidence. Two
-confirmed failures at the largest compatible budget end the job with
-`memory_exceeds_fleet` and one actionable completion. A device fault
-remains a host outcome.
+the job retries at twice the failed budget, capped by the usable reach
+of compatible routes. The same reach determines whether the retry can
+use one card or needs a shard. A smaller replica's failure cannot lower
+the recipe's outstanding raise. Once no eligible route can grant more
+than the failed attempt, the job ends with `memory_exceeds_fleet` and one
+actionable completion. A device fault remains a host outcome.
 Ordinary command exits leave RAM learning alone. The device estimator uses
 the maximum measured assigned-card peak multiplied by the number of
 assigned cards. Individual card readings remain available in attempt history.

@@ -191,7 +191,7 @@ func chassis() string {
 
 func containment(string) string { return "none" } // macOS has no kernel memory containment
 
-func deviceMemoryEnforcement(string, []contract.Device) {}
+func deviceMemoryEnforcement(string, []contract.Device) bool { return false }
 
 // allowSleep lets an announced sleep proceed.
 func allowSleep() { C.myce_allow_sleep() }

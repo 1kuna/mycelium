@@ -33,7 +33,7 @@ type Job struct {
 	PlannedStops              int       `json:"planned_stops"`
 	LastPlannedStop           time.Time `json:"last_planned_stop,omitzero"`
 	InteractiveTurn           string    `json:"interactive_turn,omitempty"`             // machine that yielded an interactive resident
-	DeviceMemoryFailureBudget uint64    `json:"device_memory_failure_budget,omitempty"` // previously failed at compatible device reach
+	DeviceMemoryFailureBudget uint64    `json:"device_memory_failure_budget,omitempty"` // highest confirmed failed grant
 	// Refused counts each machine's deterministic launch refusals for this
 	// job (a failed build, a runner that can't start it) since its last
 	// start there.
@@ -121,6 +121,7 @@ type Attempt struct {
 	Expected            map[string]uint64                `json:"expected,omitempty"`
 	MemorySources       map[string]contract.MemorySource `json:"memory_sources,omitempty"`
 	EnforceDeviceMemory bool                             `json:"enforce_device_memory,omitempty"`
+	CappedDevices       []string                         `json:"capped_devices,omitempty"`
 	UnifiedMemory       bool                             `json:"unified_memory,omitempty"`
 	Prepare             bool                             `json:"prepare,omitempty"`
 	Class               string                           `json:"class"`

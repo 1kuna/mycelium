@@ -105,6 +105,12 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 		return
 	}
 	routes := p.routes(j)
+	if deviceRetryExhausted(j, routes) {
+		if started || pl.DeviceMemoryExhausted[id] == "" {
+			fail("job %s has no larger device grant but is not failed", id)
+		}
+		return
+	}
 	rsn := pl.Reasons[id]
 	if _, all := ruledEverywhere(routes); all != (rsn.Code == contract.ReasonCantRunAnywhere) && !started {
 		fail("job %s: cant_run_anywhere is %v but every machine ruling it out is %v", id, rsn.Code == contract.ReasonCantRunAnywhere, all)
@@ -216,11 +222,12 @@ func checkRoom(s contract.Snapshot, pl contract.Plan, fail func(string, ...any))
 				continue
 			}
 			if st.Whole && slices.Contains(st.Devices, name) {
-				if int64(e) != pool.ceil {
-					fail("start of %s reserves %d on whole card %s of capacity %d", st.Job, e, name, pool.ceil)
+				i := slices.IndexFunc(m.devices, func(d *device) bool { return d.d.ID == name })
+				if i < 0 || int64(e) != m.devices[i].ceil {
+					fail("start of %s reserves %d on whole card %s, expected its nominal capacity", st.Job, e, name)
 				}
-			} else if pool.slack < int64(e) {
-				fail("start of %s overcommits %s on %s: E %d over S %d", st.Job, name, st.Machine, e, pool.slack)
+			} else if slack := m.slack(name, nil); slack < int64(e) {
+				fail("start of %s overcommits %s on %s: E %d over S %d", st.Job, name, st.Machine, e, slack)
 			}
 			pool.slack -= int64(e)
 		}
@@ -228,16 +235,24 @@ func checkRoom(s contract.Snapshot, pl contract.Plan, fail func(string, ...any))
 			fail("start of %s overcommits cores on %s", st.Job, st.Machine)
 		}
 		for _, id := range st.Devices {
-			if !slices.ContainsFunc(m.devices, func(d *device) bool { return d.d.ID == id && d.off == "" }) {
+			i := slices.IndexFunc(m.devices, func(d *device) bool { return d.d.ID == id && d.off == "" })
+			if i < 0 {
 				fail("start of %s uses card %s, not a live card of %s", st.Job, id, st.Machine)
+				continue
 			}
+			capped := m.devices[i].d.MemoryEnforced
+			wantsCap := contract.CapsDevice(st.EnforceDeviceMemory, st.CappedDevices, id)
 			for _, h := range m.holders {
-				if slices.Contains(h.devices, id) && !contract.SharesDevice(h.wholeDev, st.Whole) {
+				canShare := contract.SharesDevice(h.wholeDev, st.Whole) &&
+					(!capped || wantsCap && contract.CapsDevice(h.a.EnforceDeviceMemory, h.a.CappedDevices, id))
+				if slices.Contains(h.devices, id) && !canShare {
 					fail("start of %s shares card %s on %s with %v, which the worker refuses", st.Job, id, st.Machine, h.a.Ref)
 				}
 			}
 			for _, o := range started[st.Machine] {
-				if slices.Contains(o.Devices, id) && !contract.SharesDevice(o.Whole, st.Whole) {
+				canShare := contract.SharesDevice(o.Whole, st.Whole) &&
+					(!capped || wantsCap && contract.CapsDevice(o.EnforceDeviceMemory, o.CappedDevices, id))
+				if slices.Contains(o.Devices, id) && !canShare {
 					fail("start of %s shares card %s on %s with the start of %s, which the worker refuses", st.Job, id, st.Machine, o.Job)
 				}
 			}

@@ -158,7 +158,8 @@ type Launch struct {
 	Expected            map[string]uint64        `json:"expected"` // pool -> E; the worker's own stop rule uses it
 	OOMScoreAdj         int                      `json:"oom_score_adj,omitempty"`
 	MemoryLimit         uint64                   `json:"memory_limit,omitempty"`          // opt-in hard cap
-	EnforceDeviceMemory bool                     `json:"enforce_device_memory,omitempty"` // require the assigned device budgets
+	EnforceDeviceMemory bool                     `json:"enforce_device_memory,omitempty"` // require native budgets for CappedDevices, or all devices when omitted
+	CappedDevices       []string                 `json:"capped_devices,omitempty"`
 	WallTime            time.Duration            `json:"wall_time,omitempty"`
 	Inputs              FileManifest             `json:"inputs,omitempty"` // uploaded and dependency files, by destination
 	SharedInputs        map[string]SharedInput   `json:"shared_inputs,omitempty"`

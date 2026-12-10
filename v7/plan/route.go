@@ -47,7 +47,7 @@ func (r *route) cardPeak(d *device) int64 {
 	if r.est.CardSource == contract.MemoryCapacity && d.pool != nil {
 		room := d.pool.reach
 		if d.d.MemoryEnforced && !r.wholeDev && r.width == 1 {
-			room = d.pool.slack
+			room = r.m.slack(d.d.ID, nil)
 		}
 		return max(r.card, room, 1) // a full card supplies no cold estimate
 	}
@@ -162,6 +162,10 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 	if r.ruled = ruleOut(j.v, v, m); r.ruled != "" {
 		return r
 	}
+	if j.v.DeviceMemoryFailureBudget != 0 && (v.Cards == 0 || m.unified) {
+		r.ruled = "retry needs a larger discrete device grant"
+		return r
+	}
 	r.sizeHost()
 	switch ram := m.pools["ram"]; {
 	case ram != nil && r.host > m.ramCapacity():
@@ -268,25 +272,45 @@ func (r *route) sizeDevices() string {
 	v, m := r.v, r.m
 	lane, _ := m.v.Inventory.Lane(v.Target)
 	r.wholeDev = lane.ExclusiveGPU || v.Exclusive
+	failed := r.j.v.DeviceMemoryFailureBudget
+	useReach := !m.unified && max(failed, r.est.CardLimitFailure) != 0
+	capacity := func(d *device) uint64 {
+		if !useReach || d.pool == nil && (!m.v.Fresh || m.v.Sample.MemoryStale || m.pools["ram"] == nil) {
+			return d.d.MemoryBytes
+		}
+		if d.pool == nil {
+			return 0
+		}
+		return min(d.d.MemoryBytes, uint64(d.pool.reach))
+	}
 	var capacities []uint64
 	var largest uint64
 	for _, d := range m.devices {
 		if !lane.DeviceFor(*v, *d.d, r.j.v.PinDevice) {
 			continue
 		}
+		if useReach && d.off != "" {
+			continue
+		}
 		r.cands = append(r.cands, d)
-		capacities = append(capacities, d.d.MemoryBytes)
-		largest = max(largest, d.d.MemoryBytes)
+		bytes := capacity(d)
+		capacities = append(capacities, bytes)
+		largest = max(largest, bytes)
 	}
 	if len(capacities) == 0 {
 		return "no compatible " + v.Target.Platform + " card"
 	}
 	total := max(v.MinDeviceBytes, r.est.PeakCard)
-	if r.est.CardLimitFailure != 0 {
-		// Grow to the available compatible budget. Keep at least the failed
-		// grant so occupancy cannot make a retry run at a smaller limit.
-		reach := m.v.DeviceMemoryBudget(*v, r.j.v.PinDevice)
-		total = max(v.MinDeviceBytes, r.est.CardLimitFailure, min(total, reach))
+	if useReach {
+		reach := contract.BalancedDeviceBudget(slices.Clone(capacities), v.Shardable)
+		if failed != 0 && reach <= failed {
+			return "usable device memory cannot exceed the failed grant"
+		}
+		// A retry can run on another compatible variant whose recipe
+		// has no failure estimate yet. Its grant must still grow.
+		grown := failed + min(failed, ^uint64(0)-failed)
+		total = max(v.MinDeviceBytes, min(max(total, grown), reach))
+		r.est.CardSource = contract.MemoryDoubled
 	}
 	if m.unified {
 		// The learned and declared footprint is in RAM, not a device pool.
@@ -312,7 +336,7 @@ func (r *route) sizeDevices() string {
 		}
 	}
 	r.width, r.card = width, clampBytes(share)
-	r.cands = slices.DeleteFunc(r.cands, func(d *device) bool { return d.d.MemoryBytes < share })
+	r.cands = slices.DeleteFunc(r.cands, func(d *device) bool { return capacity(d) < share })
 	return ""
 }
 

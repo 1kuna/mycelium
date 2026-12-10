@@ -56,8 +56,12 @@ what happened in words.
   reservation while the machine's RAM was at its reserve. The job moves with
   the same ID, spends no retry and requeues with double the reservation.
   When no machine can hold that, it waits as `cant_run_anywhere`; shrink the
-  working set. Card memory never triggers a stop; an allocation past a card
-  fails inside your program.
+  working set.
+- **Capped device allocation failure** (`device_memory_limit`): a confirmed
+  allocation error under an enforced Xe budget retries with a strictly
+  larger grant. If no eligible route offers a larger grant, the job ends
+  with `memory_exceeds_fleet`. Reduce device memory use or batch size and
+  resubmit.
 - **Refused launch:** `myce logs JOB_ID` shows the build output, then
   `mycelium: launch refused (CODE): ERROR`. A device, tool, storage or
   generic build failure is the machine's: the job runs again elsewhere with no

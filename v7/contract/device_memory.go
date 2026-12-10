@@ -2,9 +2,11 @@ package contract
 
 import "slices"
 
+const DeviceMemorySystemSlice = "mycejobs.slice"
+
 // DeviceWidth finds the smallest number of compatible cards that can hold
-// a balanced device footprint. Capacity alone chooses the width. Current
-// occupancy can delay a grant but cannot turn a single-card job into a shard.
+// a balanced device footprint. The caller supplies nominal capacity for a
+// first placement and usable reach after holder release for a memory retry.
 func DeviceWidth(capacities []uint64, total uint64, shardable bool) (width int, perCard uint64) {
 	for _, capacity := range capacities {
 		if capacity >= total {
@@ -44,30 +46,6 @@ func (l ExecutionLane) DeviceFor(v Variant, d Device, pin string) bool {
 	return d.Platform == v.Target.Platform && d.Guest == (l.RAMPool != "") && (pin == "" || d.ID == pin)
 }
 
-// DeviceMemoryBudget is the largest compatible balanced grant accounting
-// for currently sampled allocations. Managed holders can release their
-// charge. Unmeasured routes keep their inventory ceiling.
-func (m MachineView) DeviceMemoryBudget(v Variant, pin string) uint64 {
-	lane, _ := m.Inventory.Lane(v.Target)
-	var sizes []uint64
-	for _, d := range m.Inventory.Devices {
-		if d.Unified || !lane.DeviceFor(v, d, pin) {
-			continue
-		}
-		bytes := d.MemoryBytes
-		if d.MemoryEnforced && m.Fresh && !m.Sample.MemoryStale {
-			for _, p := range m.Sample.Pools {
-				if p.Name == d.ID {
-					bytes = min(bytes, p.Reach(m.Sample.Attempts))
-					break
-				}
-			}
-		}
-		sizes = append(sizes, bytes)
-	}
-	return BalancedDeviceBudget(sizes, v.Shardable)
-}
-
 // BalancedDeviceBudget is the maximum total memory at an even card split.
 func BalancedDeviceBudget(sizes []uint64, shardable bool) uint64 {
 	slices.Sort(sizes)
@@ -83,8 +61,12 @@ func BalancedDeviceBudget(sizes []uint64, shardable bool) uint64 {
 }
 
 // Reach gives live available bytes if the currently sampled managed
-// footprints were released. The static pool ceiling still applies.
+// footprints were released. Capped pools account for the unmanaged peak
+// independently of the attempts' allocation samples.
 func (p Pool) Reach(readings []AttemptReading) uint64 {
+	if p.DeviceMemoryEnforced {
+		return p.Ceiling()
+	}
 	free := p.FreeBytes
 	for _, a := range readings {
 		free += min(a.Footprint[p.Name], ^uint64(0)-free)
