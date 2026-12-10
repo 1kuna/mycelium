@@ -11,20 +11,17 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 			continue
 		}
 		selected := p.out.Prewarm[r.m.v.ID]
-		switch {
-		case r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding || selected != nil && selected.Key == r.missing.Key:
+		available = append(available, r)
+		if r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding || selected != nil {
 			shared = append(shared, r)
-		case selected == nil:
-			available = append(available, r)
 		}
 	}
-	switch {
-	case len(shared) > 0:
-		cold = shared
-	case len(available) > 0:
-		cold = available
+	r, _ := p.best(available)
+	if r == nil {
+		r, _ = p.best(cold)
+	} else if common, _ := p.best(shared); common != nil && j.v.Refused[common.m.v.ID] == j.v.Refused[r.m.v.ID] {
+		r = common // share a build when doing so does not repeat a failed route
 	}
-	r, _ := p.best(cold)
 	m := r.m.v
 	state, ok := m.Environments[r.missing.Key]
 	if !ok {

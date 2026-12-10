@@ -182,12 +182,14 @@ func fits(m contract.MachineView, v contract.Variant, s contract.Spec) (bool, st
 	case !offers:
 		k = m.Inventory.Kind
 		return false, "variant targets " + v.Target.OS + "/" + v.Target.Arch + "; machine is " + k.OS + "/" + k.Arch
+	case !v.AllowsNodeTarget(v.Target.On(k)):
+		return false, "the locked Pixi Node layer does not cover this OS and architecture"
 	case v.Target.Platform != "cpu" && len(capacities) == 0:
 		return false, "no " + v.Target.Platform + " device"
 	case v.ProjectNPM() && !lane.SupportsReadOnlyCache():
 		return false, "the execution target cannot protect a read-only npm cache"
-	case v.ProjectNPM() && !m.Inventory.ProjectNPM:
-		return false, "waiting for a worker that supports the project npm cache"
+	case v.UsesLockedNPM() && !m.Inventory.ProjectNPM:
+		return false, "waiting for a worker that supports the locked npm cache"
 	case !lane.Allows(v):
 		return false, "execution target supports plain confined commands only"
 	case m.Off != "":

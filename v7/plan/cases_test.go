@@ -60,6 +60,22 @@ func TestGPUBuildBesideSiblingWork(t *testing.T) {
 	}
 }
 
+func TestSharedPreparationDoesNotSpendRetryOnFailedHost(t *testing.T) {
+	a := node("a", 16, 128, card{"cuda:0", "cuda", 24})
+	b := node("b", 16, 128, card{"cuda:0", "cuda", 24})
+	a.Prewarm, b.Prewarm = true, true
+	first := cardJob("first", "cuda", 1, 4, 16, 20)
+	first.Class, first.Allowed = "production", []string{a.ID}
+	first.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "shared"}
+	retry := cardJob("retry", "cuda", 1, 4, 16, 20)
+	retry.Variants[0].Environment = first.Variants[0].Environment
+	retry.Refused = map[string]int{a.ID: 1}
+	p := planChecked(t, snapshot([]contract.MachineView{a, b}, first, retry))
+	if !slices.Equal(p.PrewarmJobs[a.ID], []string{first.ID}) || !slices.Equal(p.PrewarmJobs[b.ID], []string{retry.ID}) {
+		t.Fatalf("shared build overrode retry routing: %+v", p.PrewarmJobs)
+	}
+}
+
 func TestFailedWarmGPURoutePreparesHealthyPeer(t *testing.T) {
 	warm := node("warm", 16, 128, card{"cuda:0", "cuda", 24})
 	cold := node("cold", 16, 128, card{"cuda:0", "cuda", 24})
@@ -172,6 +188,11 @@ func TestNPMNodeLayerPlacementUsesFrozenPlatforms(t *testing.T) {
 	spec.Targets = []contract.ExecutionTarget{{OS: "darwin"}}
 	if _, err := env.Variants(spec, nil); err == nil {
 		t.Fatal("explicit target outside the Node layer passed compilation")
+	}
+	spec.Targets = []contract.ExecutionTarget{{OS: "linux", Arch: "amd64"}}
+	spec.Environment.Files["pixi.lock"] = []byte("version: 6\nenvironments: {default: {packages: {linux-ppc64le: []}}}\npackages: []")
+	if _, err := env.Variants(spec, nil); err == nil {
+		t.Fatal("lock with only an unsupported architecture passed compilation")
 	}
 }
 

@@ -414,7 +414,7 @@ func (r *EnvironmentRecipe) LockedNPM() bool {
 }
 
 func (r *EnvironmentRecipe) allowsNodeTarget(t ExecutionTarget) bool {
-	return r == nil || len(r.NodeLayerTargets) == 0 || slices.ContainsFunc(r.NodeLayerTargets, func(n ExecutionTarget) bool {
+	return r == nil || r.NodeLayerTargets == nil || slices.ContainsFunc(r.NodeLayerTargets, func(n ExecutionTarget) bool {
 		return (t.OS == "" || n.OS == t.OS) && (t.Arch == "" || n.Arch == t.Arch)
 	})
 }

@@ -104,14 +104,18 @@ func npmNodeLayerTargets(r contract.EnvironmentRecipe) []contract.ExecutionTarge
 	if yaml.Unmarshal(r.Files["pixi.lock"], &lock) != nil {
 		return nil
 	}
+	packages := lock.Environments["default"].Packages
+	if len(packages) == 0 {
+		return nil
+	}
 	subdirs := make(map[string]string, len(lock.Platforms))
 	for _, p := range lock.Platforms {
 		if p.Subdir != "" {
 			subdirs[p.Name] = p.Subdir
 		}
 	}
-	var targets []contract.ExecutionTarget
-	for _, name := range slices.Sorted(maps.Keys(lock.Environments["default"].Packages)) {
+	targets := make([]contract.ExecutionTarget, 0, len(packages))
+	for _, name := range slices.Sorted(maps.Keys(packages)) {
 		if subdir := subdirs[name]; subdir != "" {
 			name = subdir
 		}
