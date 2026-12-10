@@ -7,9 +7,9 @@ import subprocess
 import sys
 
 
-def scan(tool, target):
-    # Native Darwin includes libproc and the system service hooks. Linux
-    # hosts can load the portable Darwin variant without a macOS SDK.
+def build_files(target):
+    # Darwin's runtime and probe import C and require a native macOS SDK.
+    # Off Darwin, package metadata still identifies files shared with Linux.
     cgo = "1" if target == "darwin" and sys.platform == "darwin" else "0"
     env = dict(os.environ, GOOS=target, CGO_ENABLED=cgo)
     files = subprocess.check_output([
@@ -20,7 +20,11 @@ def scan(tool, target):
     cgo_files = {Path(file[4:]).resolve() for file in files.splitlines() if file.startswith("cgo ")}
     compiled = cgo_files | {Path(file).resolve() for file in files.splitlines()
                             if file and not file.startswith("cgo ")}
+    return env, compiled, cgo_files
 
+
+def scan(tool, target):
+    env, compiled, cgo_files = build_files(target)
     # Test executables make shared fixtures reachable. Only declarations
     # from the build's non-test source files are reported.
     packages = json.loads(subprocess.check_output(
@@ -42,10 +46,15 @@ def scan(tool, target):
 
 
 def main(tool):
-    darwin_files, darwin_dead = scan(tool, "darwin")
     linux_files, linux_dead = scan(tool, "linux")
-    dead = darwin_dead & linux_dead
-    dead.update(func for func in darwin_dead if func[0] not in linux_files)
+    if sys.platform == "darwin":
+        darwin_files, darwin_dead = scan(tool, "darwin")
+        dead = darwin_dead & linux_dead
+        dead.update(func for func in darwin_dead if func[0] not in linux_files)
+    else:
+        _, darwin_files, _ = build_files("darwin")
+        dead = set()
+        print("deadcode: checking Linux-only declarations; run on macOS for shared and Darwin declarations.")
     dead.update(func for func in linux_dead if func[0] not in darwin_files)
     for path, line, column, name in sorted(dead):
         print(f"{path.relative_to(Path.cwd())}:{line}:{column}: "

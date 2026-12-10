@@ -31,6 +31,25 @@ objects left by an interrupted run.
 
 ### Lima gates VM disk
 
+For a native Linux gate in a checkout inside a running Lima VZ guest:
+
+```sh
+bash scripts/gate-vm-disk.sh INSTANCE --gate /guest/path/to/mycelium quick
+```
+
+This runs `scripts/gate.sh`, with its usual `quick [BASE]` or `full` arguments.
+The guest wrapper serializes cycles and maintenance. Its dedicated Go build
+cache is trimmed to 2 GiB between runs so the laptop's 15 GiB cache allowance
+doesn't accumulate inside the VM. Its dedicated Go module cache is cleared
+with `go clean -modcache` when downloads and extracted modules together exceed
+1 GiB. A measured gate module set was about 0.5 GiB. Both limits apply between
+runs. The active gate can use more space while compiling or fetching modules.
+Test scratch, including uv and pixi test caches, is removed by the native gate
+on exit. After the gate exits the wrapper discards unused guest blocks if
+the guest has no running containers. Keep using the wrapper for each cycle.
+The Linux dead-code check covers Linux-only files. Run the gate on macOS to
+check Darwin and shared declarations with the native SDK.
+
 Use the guest's weekly `fstrim.timer` for recurring discard. Verify it
 with `bash scripts/gate-vm-disk.sh INSTANCE`. If the timer is disabled,
 enable it in the guest with `sudo systemctl enable --now fstrim.timer`.
@@ -46,13 +65,13 @@ can start and wait for existing gates to finish. Then run:
 bash scripts/gate-vm-disk.sh INSTANCE --trim
 ```
 
-This locks the guest Go cache, releases downloaded APT packages, and trims
+This locks the default and dedicated guest build caches, releases downloaded APT packages, and trims
 the guest root filesystem without stopping the VM. If gates use custom
 Go cache locations, pass the absolute paths of all their guest caches
 after `--trim`. The VZ driver owns the image throughout the trim.
 
-The gate wrapper trims the local Go build cache before and after gate
-runs. Use `docker system df` during the same idle window to inspect
+The native gate pulls no container images and leaves the guest's Docker
+stores alone. Use `docker system df` during the same idle window to inspect
 container growth. Use `docker image prune` for dangling images and
 `docker builder prune` for unused build cache when those categories grow.
 Use the package managers' cache commands for download caches, such as
