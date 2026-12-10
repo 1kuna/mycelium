@@ -13,6 +13,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 
 <details><summary>Sources</summary>
 
+- MY-77, direct from Zach, 2026-12-09, answering "A" to the orchestrator's option A: for safety-critical changes, merge once an independent review finds no likely problems; rare crash-window and deliberate-misuse findings become tracked follow-ups fixed one at a time. (Option B, iterate until a review is fully clean, was declined.)
 - MY-75, relayed by the robotics orchestrator, 2026-12-09, after a launch refusal in a consumer project: “why would it pause instead of saying there's an error and to resubmit? pausing it makes the agent think it'll resume without action, no?” and “and yes it should've sent a follow up so the agent fixes it. so tell mycelium”
 - MY-75, direct from Zach, 2026-12-09: “if an agent submits a job that fails for any reason it should wake that worker saying the job is cancelled due to error and tells it what to fix. it shouldn't spam it errors though, mycelium should do all the checks it can and send all the possible things to fix in a single message so we don't keep waking our agents”
 
