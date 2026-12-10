@@ -84,6 +84,17 @@ func darwinChmodACLContext(ctx context.Context, path string, recursive bool, cha
 	return nil
 }
 
+func darwinDirectoryACL(path, entry string) error {
+	// Put the directory-only rights in a separate ACE so chmod does not
+	// combine them with the worker ACE that files inherit.
+	cmd := exec.Command("/usr/bin/find", "-P", path, "-type", "d", "-exec", "/bin/chmod", "+a#", "0", entry, "{}", "+")
+	cmd.Env = []string{}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("configure plain macOS directory ACL for %s: %w: %s", path, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
 // Darwin volumes may resolve differently spelled paths to the same inode.
 // Check ancestry on disk as well as paths that do not exist yet.
 func darwinContains(root, path string) bool {
@@ -210,23 +221,25 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 	}
 
 	job := "user:" + p.Policy.JobUser
-	inherit := ",file_inherit,directory_inherit"
 	edit := "read,write,append,execute,readattr,writeattr,readextattr,writeextattr,readsecurity"
 	write := edit + ",delete,delete_child"
 	service, err := user.LookupId(strconv.Itoa(os.Getuid()))
 	if err != nil {
 		return err
 	}
-	worker := "user:" + service.Username + " allow " + write + ",writesecurity" + inherit
+	worker := "user:" + service.Username + " allow "
+	workerRead := worker + "read,readattr,readextattr,readsecurity,file_inherit,directory_inherit"
+	workerDirectory := worker + "search,delete_child,directory_inherit"
 	grantWritableTree := func(path string) error {
-		// Files created inside a previously staged directory need to
-		// inherit worker access even when the job sets an owner-only mode.
-		if err := darwinACL(path, worker, true); err != nil {
+		// The slot needs access to worker-owned staged nodes. Its own
+		// files use POSIX owner bits, including after chmod removes write.
+		if err := darwinChmodACL(path, true, "+a#", "0", job+" allow "+write); err != nil {
 			return err
 		}
-		// APFS views can copy an image's ACL. Only the attempt's own
-		// writable directories put the job's allow before that denial.
-		return darwinChmodACL(path, true, "+a#", "0", job+" allow "+write+inherit)
+		if err := darwinACL(path, workerRead, true); err != nil {
+			return err
+		}
+		return darwinDirectoryACL(path, workerDirectory)
 	}
 	root := canonical(p.Dirs.Root)
 	// The recycled UID only gains search through this worker-owned gate.
@@ -244,17 +257,23 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 	})
 	for _, dir := range p.Policy.Write {
 		if dir == scratch && hasPrivateInputs {
-			// The stager puts ephemeral inputs under scratch. Keep the
-			// existing cache outside the write grant, including unlink
-			// rights on its parent. Scratch still accepts new job files.
+			// The stager puts ephemeral inputs under scratch. A deny on
+			// the inputs directory takes precedence over delete_child on
+			// scratch, which the slot needs to remove its own files there.
 			entries, err := os.ReadDir(dir)
 			if err != nil {
 				return err
 			}
-			if err := darwinACL(dir, job+" allow "+edit, false); err != nil {
+			if err := darwinACL(privateInputs, job+" deny delete", false); err != nil {
 				return err
 			}
-			if err := darwinACL(dir, job+" allow "+write+inherit+",only_inherit", false); err != nil {
+			if err := darwinACL(dir, job+" allow "+edit+",delete_child", false); err != nil {
+				return err
+			}
+			if err := darwinACL(dir, workerRead, false); err != nil {
+				return err
+			}
+			if err := darwinChmodACL(dir, false, "+a#", "0", workerDirectory); err != nil {
 				return err
 			}
 			for _, entry := range entries {
@@ -264,9 +283,6 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 				if err := grantWritableTree(filepath.Join(dir, entry.Name())); err != nil {
 					return err
 				}
-			}
-			if err := darwinACL(dir, worker, false); err != nil {
-				return err
 			}
 		} else if err := grantWritableTree(dir); err != nil {
 			return err

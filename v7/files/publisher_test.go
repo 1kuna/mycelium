@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -96,6 +97,15 @@ func TestPublisherWithThePythonHelper(t *testing.T) {
 	cancel()
 	if err := <-ran; err != nil {
 		t.Fatal(err)
+	}
+	for _, name := range []string{contract.CheckpointSending, contract.CheckpointAccepted} {
+		info, err := os.Stat(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mode := info.Mode().Perm(); runtime.GOOS != "windows" && mode != 0644 {
+			t.Fatalf("job cannot read worker status %s with mode %04o", name, mode)
+		}
 	}
 
 	// A writer without the helper saves once more on SIGTERM; the worker

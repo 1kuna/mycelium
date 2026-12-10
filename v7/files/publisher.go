@@ -77,6 +77,9 @@ type acceptedRecord struct {
 	Marker     contract.FileRef `json:"marker"`
 }
 
+// The job reads these worker-owned markers through its private attempt gate.
+const checkpointStatusMode = 0644
+
 // parseMarker checks the newest generation's marker bytes: at most 1 MiB,
 // the files protocol, a positive generation, and every file a clean path
 // under generation-N/. Names ending .tmp never count.
@@ -180,7 +183,7 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 		return err
 	}
 	if !final {
-		if err := writeAtomic(filepath.Join(p.dir, contract.CheckpointSending), data); err != nil {
+		if err := writeAtomicAt(filepath.Join(p.dir, contract.CheckpointSending), data, time.Time{}, checkpointStatusMode); err != nil {
 			return err
 		}
 	}
@@ -240,7 +243,7 @@ func (p *publisher) put(ctx context.Context, name string) (contract.FileRef, err
 // generations below it.
 func (p *publisher) acknowledge(gen int64, markerRef contract.FileRef) error {
 	data, _ := json.Marshal(acceptedRecord{Protocol: contract.CheckpointProtocolFiles, Generation: gen, Marker: markerRef})
-	if err := writeAtomic(filepath.Join(p.dir, contract.CheckpointAccepted), data); err != nil {
+	if err := writeAtomicAt(filepath.Join(p.dir, contract.CheckpointAccepted), data, time.Time{}, checkpointStatusMode); err != nil {
 		return err
 	}
 	p.accepted = gen

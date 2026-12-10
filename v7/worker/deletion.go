@@ -110,8 +110,9 @@ func (w *worker) retryDeletion(a *attempt, op func() error) bool {
 	}
 }
 
-// Remove directories even if the command made them read-only. The walk
-// skips symlinks and all changes stay beneath the worker's attempts folder.
+// Try deleting with the installed permissions first. Darwin workers can
+// unlink through a directory ACL even if they cannot chmod the directory.
+// The fallback walks without following symlinks under the attempts folder.
 func removeAttemptTree(root string) error {
 	parent, err := os.OpenRoot(filepath.Dir(root))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -122,17 +123,13 @@ func removeAttemptTree(root string) error {
 	}
 	defer parent.Close()
 	name := filepath.Base(root)
-	info, err := parent.Lstat(name)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	if info != nil && info.IsDir() {
+	if removeErr := parent.RemoveAll(name); removeErr != nil {
 		if err := makeDirsRemovable(parent, name); err != nil {
+			return errors.Join(removeErr, err)
+		}
+		if err := parent.RemoveAll(name); err != nil {
 			return err
 		}
-	}
-	if err := parent.RemoveAll(name); err != nil {
-		return err
 	}
 	if _, err := parent.Lstat(name); !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("attempt tree still present or unreadable after removal: %v", err)

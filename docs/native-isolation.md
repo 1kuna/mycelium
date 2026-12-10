@@ -73,7 +73,10 @@ or namespace policy change.
   leased again after the old tree is gone, access to its attempt directory
   has been revoked, and the managed home, temp and Darwin per-user directories
   have been cleared. Files a job writes to other shared locations can persist.
-  Commands such as `sandbox-exec`, `ps`, and `top` work in this mode.
+  Commands such as `sandbox-exec`, `ps`, and `top` work in this mode. The
+  owner's mode bits control the job's access to files it creates. The worker
+  inherits read access to collect results and delete-child access on
+  directories to clean up the attempt.
 - **Windows:** the MSI creates a dedicated local standard user for native CPU
   commands. Each attempt gets its own Windows logon, working directory and
   temporary directory on the selected drive. Mycelium grants that logon access

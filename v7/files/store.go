@@ -508,7 +508,7 @@ func (s *Store) writeUploadAt(st uploadState, modified time.Time) error {
 	defer lock.Unlock()
 	path := s.statePath(st.SHA256)
 	data, _ := json.Marshal(st)
-	if err := writeAtomicAt(path, data, modified); err != nil {
+	if err := writeAtomicAt(path, data, modified, 0600); err != nil {
 		s.unsynced.Store(path, true)
 		return err
 	}
