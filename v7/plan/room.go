@@ -75,7 +75,7 @@ type holder struct {
 
 func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	m := &machine{v: mv, pools: map[string]*pool{}, unified: mv.Inventory.Kind.MemoryLayout == "unified",
-		jobSlots: mv.Inventory.DarwinJobSlots, disk: math.MaxInt64, diskCeil: math.MaxInt64}
+		jobSlots: max(0, mv.Inventory.DarwinJobSlots-max(0, mv.Sample.DarwinJobsUnavailable)), disk: math.MaxInt64, diskCeil: math.MaxInt64}
 	for _, pl := range mv.Sample.Pools {
 		m.pools[pl.Name] = &pool{ceil: clampBytes(pl.Ceiling()), slack: clampBytes(pl.FreeBytes) - clampBytes(pl.ReserveBytes)}
 		m.startHeld = m.startHeld || pl.BlocksStart()

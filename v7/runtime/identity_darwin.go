@@ -203,6 +203,11 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 	if err := pool.acquire(p); err != nil {
 		return err
 	}
+	// Reclaiming an interrupted lease for this root can clear the temp
+	// directory Start prepared before the account was selected.
+	if err := os.MkdirAll(p.Dirs.Tmp, 0700); err != nil {
+		return err
+	}
 
 	job := "user:" + p.Policy.JobUser
 	inherit := ",file_inherit,directory_inherit"

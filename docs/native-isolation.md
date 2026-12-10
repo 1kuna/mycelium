@@ -70,9 +70,10 @@ or namespace policy change.
   a plain attempt leases one locked standard UID from a host pool. Its
   descendants keep that real UID across process group and session changes.
   The worker uses it to monitor and clean up the whole tree. The UID can be
-  leased again after the old tree is gone and its files are fenced and home
-  and temp cleared. Commands such as `sandbox-exec`, `ps`, and `top` work
-  in this mode.
+  leased again after the old tree is gone, access to its attempt directory
+  has been revoked, and the managed home, temp and Darwin per-user directories
+  have been cleared. Files a job writes to other shared locations can persist.
+  Commands such as `sandbox-exec`, `ps`, and `top` work in this mode.
 - **Windows:** the MSI creates a dedicated local standard user for native CPU
   commands. Each attempt gets its own Windows logon, working directory and
   temporary directory on the selected drive. Mycelium grants that logon access

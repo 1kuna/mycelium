@@ -218,15 +218,18 @@ func (s Sample) PoolsRoom(candidate AttemptRef, expected map[AttemptRef]map[stri
 
 // Sample is one live reading, taken together.
 type Sample struct {
-	LocalProcesses []ProcessMemory  `json:"-"`
-	At             time.Time        `json:"at"`
-	MemoryStale    bool             `json:"memory_stale,omitempty"` // the sampler missed its check-in period
-	Pools          []Pool           `json:"pools"`
-	FreeCPUs       float64          `json:"free_cpus"`
-	Disk           []DiskVolume     `json:"disk"`
-	RetiredCaches  []RetiredCache   `json:"retired_caches,omitempty"`
-	Owner          OwnerPresence    `json:"owner"`
-	Attempts       []AttemptReading `json:"attempts,omitempty"`
+	LocalProcesses []ProcessMemory `json:"-"`
+	At             time.Time       `json:"at"`
+	MemoryStale    bool            `json:"memory_stale,omitempty"` // the sampler missed its check-in period
+	Pools          []Pool          `json:"pools"`
+	FreeCPUs       float64         `json:"free_cpus"`
+
+	DarwinJobsUnavailable int `json:"darwin_jobs_unavailable,omitempty"` // accounts withheld until cleanup or repair
+
+	Disk          []DiskVolume     `json:"disk"`
+	RetiredCaches []RetiredCache   `json:"retired_caches,omitempty"`
+	Owner         OwnerPresence    `json:"owner"`
+	Attempts      []AttemptReading `json:"attempts,omitempty"`
 }
 
 // RetiredCache accounts for a removed worker cache tree. Shared blocks can

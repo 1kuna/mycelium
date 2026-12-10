@@ -589,6 +589,22 @@ func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 	}
 }
 
+func TestDarwinJobAccountRefusalDoesNotChargeTheJob(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("x"))
+	for i := 0; i < 2; i++ {
+		r := e.start("m1", "s1")
+		e.checkin("m1", "s1", contract.AttemptReport{Ref: r, Phase: contract.PhaseRefused,
+			Cause: &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseDarwinJobAccountUnavailable}})
+		if o := e.lastObs(); o.Outcome != contract.OutcomePlanned {
+			t.Fatalf("account refusal learned as %s", o.Outcome)
+		}
+		if got := e.job(j.ID); got.State.Terminal() || got.Losses != 0 || got.InfrastructureRetries != 0 {
+			t.Fatalf("%s losses=%d retries=%d", got.State, got.Losses, got.InfrastructureRetries)
+		}
+	}
+}
+
 // A launch refused deterministically (here a failed environment build)
 // twice running on the only machine that can run the job fails the job,
 // instead of being granted again on every pass (seen live: 862 attempts in

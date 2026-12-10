@@ -242,6 +242,11 @@ func (w *worker) maintainDisk(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-next:
+			if accounts, ok := w.cfg.Runner.(interface{ RepairDarwinJobSlots() error }); ok {
+				if err := accounts.RepairDarwinJobSlots(); err != nil {
+					log.Printf("worker: repair plain macOS job accounts: %v", err)
+				}
+			}
 			if err := w.pruneR677Caches(ctx); err != nil && ctx.Err() == nil {
 				log.Printf("worker: retired r6.77 caches: %v", err)
 			}
@@ -811,8 +816,9 @@ func (w *worker) checkin() contract.Checkin {
 	inv := w.inventory
 	w.mu.Unlock()
 	ready, cached := w.cfg.Envs.Ready(inv), w.cfg.Stager.Cached()
-	if runner, ok := w.cfg.Runner.(interface{ DarwinJobSlots() int }); ok {
-		inv.DarwinJobSlots = runner.DarwinJobSlots()
+	unavailable := 0
+	if runner, ok := w.cfg.Runner.(interface{ DarwinJobSlots() (int, int) }); ok {
+		inv.DarwinJobSlots, unavailable = runner.DarwinJobSlots()
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -839,6 +845,7 @@ func (w *worker) checkin() contract.Checkin {
 		}
 		c.Environments[prep.key] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding}
 	}
+	c.Sample.DarwinJobsUnavailable = unavailable
 	c.Sample.RetiredCaches = slices.Clone(w.retiredCaches)
 	c.Sample.MemoryStale = w.clock.Now().Sub(w.memoryAt) > w.period
 	if !w.sentInv {

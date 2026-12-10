@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
 	"strconv"
 	"sync"
 	"syscall"
@@ -81,14 +80,8 @@ func darwinJobMembers(uid uint32) (pids []int, pending bool, err error) {
 // custody record can report exit, but must never act on the next attempt.
 func (g *darwinUIDGroup) own(fn func(string, darwinJobLease) error) error {
 	if g.lease == "" {
-		pool, err := darwinPool()
-		if err != nil {
-			return err
-		}
-		if pool != nil && slices.Contains(pool.uids, g.uid) {
-			g.empty = true // an enrolled UID no longer belongs to a legacy plan
-			return nil
-		}
+		// Legacy attempts retain their one-use identity. The installer
+		// never admits those accounts to the roster.
 		return fn("", darwinJobLease{})
 	}
 	return withDarwinJobLease(darwinLeases, g.uid, func(path string, lease darwinJobLease) error {
@@ -233,10 +226,7 @@ func (g *darwinUIDGroup) close() {
 		return
 	}
 	err := g.own(func(path string, lease darwinJobLease) error {
-		if err := resetDarwinJob(g.uid, lease); err != nil {
-			return err
-		}
-		return os.Remove(path)
+		return retireDarwinJobLease(path, g.uid, lease)
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "mycelium runtime: return plain job account to pool:", err)

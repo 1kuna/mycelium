@@ -326,7 +326,7 @@ func seatbeltProfile(pol policy) string {
 			}
 		}
 	}
-	for _, h := range pol.Hide {
+	for _, h := range append(slices.Clone(pol.Hide), darwinLeases) {
 		fmt.Fprintf(&b, "(deny file-read* file-write* (subpath %s))\n", strconv.Quote(h))
 	}
 	return b.String()

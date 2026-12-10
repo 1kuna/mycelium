@@ -418,7 +418,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	proc, err := w.cfg.Runner.Start(context.WithoutCancel(a.ctx), spec)
 	w.startMu.Unlock()
 	if err != nil {
-		return w.refuse(a, &contract.Cause{Operation: "launch", Class: "host", Code: "launch_failed"}, err)
+		return w.refuse(a, causeOf(err, "launch_failed"), err)
 	}
 	w.mu.Lock()
 	a.proc, a.phase = proc, contract.PhaseRunning

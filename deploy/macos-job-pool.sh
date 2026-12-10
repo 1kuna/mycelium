@@ -5,11 +5,10 @@ set -euo pipefail
 
 fail() { echo "mycelium job pool: $*" >&2; exit 1; }
 
-[[ "$(uname -s)" == Darwin && "$EUID" == 0 && "$#" -ge 3 ]] ||
-    fail "as root, pass RELEASE_BINARY WORKER_USER SLOT_COUNT [REUSE_UID ...]"
+[[ "$(uname -s)" == Darwin && "$EUID" == 0 && "$#" -eq 3 ]] ||
+    fail "as root, pass RELEASE_BINARY WORKER_USER SLOT_COUNT"
 release=$1 worker=$2 slots=$3
-shift 3
-[[ "$slots" =~ ^[1-9][0-9]*$ && "$#" -le "$slots" ]] || fail "invalid slot count"
+[[ "$slots" =~ ^[1-9][0-9]*$ ]] || fail "invalid slot count"
 [[ "$(id -u "$worker")" != 0 ]] || fail "the worker runs as a non-root user"
 requirement='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and identifier "io.github.1kuna.mycelium"'
 /usr/bin/codesign --verify --strict "-R=$requirement" "$release"
@@ -30,17 +29,11 @@ helper=$(/usr/bin/mktemp "$support/.job-helper.XXXXXX")
 trap '/bin/rm -f -- "$staged" "$import" "$helper"' EXIT
 /usr/bin/install -o root -g wheel -m 0755 "$release" "$helper"
 if [[ -e "$roster" ]]; then
-    [[ "$#" == 0 ]] || fail "reuse UIDs are accepted only for the first pool"
     [[ "$(/usr/bin/wc -l < "$roster")" -eq "$slots" ]] ||
         fail "drain the worker before changing the roster size"
     /bin/cat "$roster" > "$staged"
 else
-    for uid in "$@"; do
-        [[ "$uid" =~ ^[1-9][0-9]*$ ]] && (( uid >= 1<<30 && uid < 1<<31 )) ||
-            fail "invalid reuse UID"
-        echo "$uid" >> "$staged"
-    done
-    for ((i=$# + 1; i<=slots; i++)); do
+    for ((i=1; i<=slots; i++)); do
         name="_myce_job_slot_$i"
         if ! /usr/bin/dscl . -read "/Users/$name" UniqueID >/dev/null 2>&1; then
             random=$(/usr/bin/openssl rand -hex 4)
@@ -75,7 +68,7 @@ deny_scheduled_work() {
 
 while IFS= read -r uid; do
     name=$(/usr/bin/id -un "$uid")
-    [[ "$name" =~ ^_myce_job_[a-z0-9_]+$ && "$(/usr/bin/id -g "$name")" == "$gid" ]] ||
+    [[ "$name" =~ ^_myce_job_slot_[1-9][0-9]*$ && "$(/usr/bin/id -g "$name")" == "$gid" ]] ||
         fail "UID $uid does not belong to the job group"
     root="/Users/$name"
     [[ "$(/usr/bin/dscl . -read "$root" NFSHomeDirectory)" == 'NFSHomeDirectory: /var/empty' &&

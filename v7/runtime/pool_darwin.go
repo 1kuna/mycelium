@@ -13,6 +13,8 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+
+	"mycelium/v7/contract"
 )
 
 const (
@@ -79,15 +81,89 @@ func darwinPool() (*darwinJobPool, error) {
 	return pool, nil
 }
 
-func (r *Runner) DarwinJobSlots() int {
+func (r *Runner) DarwinJobSlots() (total, unavailable int) {
 	if !r.cfg.Installed {
-		return 0
+		return 0, 0
 	}
 	pool, err := darwinPool()
 	if err != nil || pool == nil {
-		return 0
+		return 0, 0
 	}
-	return len(pool.uids)
+	for _, uid := range pool.uids {
+		if darwinJobUnavailable(pool.leasePath(uid)) {
+			unavailable++
+		}
+	}
+	return len(pool.uids), unavailable
+}
+
+func (r *Runner) RepairDarwinJobSlots() error {
+	if !r.cfg.Installed {
+		return nil
+	}
+	pool, err := darwinPool()
+	if err != nil || pool == nil {
+		return err
+	}
+	var failures error
+	for _, uid := range pool.uids {
+		if !darwinJobUnavailable(pool.leasePath(uid)) {
+			continue
+		}
+		err := pool.withLease(uid, func(path string, previous darwinJobLease) error {
+			// Recheck under the lease lock. An acquisition may already have
+			// repaired this account and assigned it to a new attempt.
+			if !darwinJobUnavailable(path) {
+				return nil
+			}
+			if previous.Key != "" {
+				// An unarmed lease is only marked when the worker has
+				// abandoned launch and failed to return the account.
+				if previous.Leader != 0 {
+					idle, err := previous.canReclaim()
+					if err != nil || !idle {
+						return err
+					}
+				}
+				return retireDarwinJobLease(path, uid, previous)
+			}
+			_, err := readyDarwinJob(path, uid)
+			return err
+		})
+		failures = errors.Join(failures, err)
+	}
+	return failures
+}
+
+func (pool *darwinJobPool) leasePath(uid uint32) string {
+	return filepath.Join(pool.dir, strconv.FormatUint(uint64(uid), 10))
+}
+
+func darwinJobUnavailable(path string) bool {
+	_, err := os.Stat(path + ".unavailable")
+	return !errors.Is(err, os.ErrNotExist)
+}
+
+func setDarwinJobAvailability(path string, failure error) error {
+	marker := path + ".unavailable"
+	if failure != nil {
+		return errors.Join(failure, os.WriteFile(marker, nil, 0600))
+	}
+	if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func readyDarwinJob(path string, uid uint32) (string, error) {
+	if err := darwinJobIdle(uid); err != nil {
+		return "", setDarwinJobAvailability(path, err)
+	}
+	account, err := darwinJobAccount(uid)
+	if err != nil {
+		return "", setDarwinJobAvailability(path, err)
+	}
+	return account.Username, setDarwinJobAvailability(path, nil)
 }
 
 func parseDarwinJobUID(raw string) (uint32, error) {
@@ -117,14 +193,11 @@ func (pool *darwinJobPool) acquire(p *plan) error {
 				if err != nil || !idle {
 					return err
 				}
-				if err := resetDarwinJob(uid, previous); err != nil {
+				if err := retireDarwinJobLease(path, uid, previous); err != nil {
 					return err
 				}
 			}
-			if err := darwinJobIdle(uid); err != nil {
-				return err
-			}
-			account, err := darwinJobAccount(uid)
+			name, err := readyDarwinJob(path, uid)
 			if err != nil {
 				return err
 			}
@@ -132,7 +205,7 @@ func (pool *darwinJobPool) acquire(p *plan) error {
 			if err := writeDarwinJobLease(path, lease); err != nil {
 				return err
 			}
-			p.Policy.JobUser, p.Policy.JobUID, p.Policy.JobLease = account.Username, uid, lease.Key
+			p.Policy.JobUser, p.Policy.JobUID, p.Policy.JobLease = name, uid, lease.Key
 			return nil
 		})
 		if p.Policy.JobLease != "" {
@@ -140,7 +213,18 @@ func (pool *darwinJobPool) acquire(p *plan) error {
 		}
 		failures = errors.Join(failures, err)
 	}
-	return errors.Join(errors.New("no clean plain macOS job account is available"), failures)
+	return &contract.CauseError{
+		Cause: contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseDarwinJobAccountUnavailable},
+		Err:   failures,
+	}
+}
+
+func retireDarwinJobLease(path string, uid uint32, lease darwinJobLease) error {
+	err := resetDarwinJob(uid, lease)
+	if err == nil {
+		err = os.Remove(path)
+	}
+	return setDarwinJobAvailability(path, err)
 }
 
 // Before arming, the worker and lease lock are the launch fence. Once

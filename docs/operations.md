@@ -325,10 +325,9 @@ sudo -n deploy/macos-job-pool.sh RELEASE_BINARY WORKER_USER SLOT_COUNT
 
 Run first-time provisioning with the pool-capable worker release installed.
 The installer creates the local job group, installs the root-owned helper,
-and publishes the account roster. To enroll idle accounts left by an earlier
-worker, pass their numeric UIDs after the slot count. Verify their former
-attempts and work directories are settled before enrolling them. Use the
-same verified release for worker and helper. The worker notices the roster
+and publishes the account roster. Keep one-use accounts from earlier workers
+outside the roster because retained workspaces may still grant them access.
+Use the same verified release for worker and helper. The worker notices the roster
 on check-in and migrates existing cache entries during disk maintenance.
 It uses Seatbelt for new jobs until migration completes. New environments
 receive the ACL before publication. Personal workers keep Seatbelt.
@@ -337,8 +336,9 @@ The worker proves the UID has no processes, revokes its grant to the attempt
 directory, and wipes its managed home, temp and Darwin per-user cache before
 returning the account to the pool. The worker may still collect files in the
 retired attempt's working directory. A cleanup failure keeps the account
-leased and names the error in the worker log. Drain the worker before
-repairing or changing the roster.
+leased, withholds it from placement, and names the error in the worker log.
+Maintenance tries to return uncleared accounts once their tree is gone.
+Drain the worker before changing the roster.
 
 The worker's credential stays in its private installation. Job accounts can
 traverse the paths they need and use their attempt files and prepared

@@ -741,13 +741,14 @@ func TestDarwinPoolReusesCleanAccountAndFencesOldCustody(t *testing.T) {
 		t.Skip("requires administrator-provisioned macOS job accounts")
 	}
 	runner := New(Config{Installed: true})
-	if slots := runner.(*Runner).DarwinJobSlots(); slots != len(pool.uids) {
-		t.Fatalf("reported %d job accounts for roster of %d", slots, len(pool.uids))
+	if slots, unavailable := runner.(*Runner).DarwinJobSlots(); slots != len(pool.uids) || unavailable != 0 {
+		t.Fatalf("reported %d job accounts with %d unavailable for roster of %d", slots, unavailable, len(pool.uids))
 	}
 	first := spec(t, `
 set -eu
 printf private > "$HOME/myce-fixture"
 printf private > "$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)/myce-fixture"
+printf private > "$(/usr/bin/getconf DARWIN_USER_CACHE_DIR)/myce-fixture"
 printf private > previous-result
 `)
 	first.PlainPayload = true
@@ -767,6 +768,7 @@ printf private > previous-result
 set -eu
 test ! -e "$HOME/myce-fixture"
 test ! -e "$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)/myce-fixture"
+test ! -e "$(/usr/bin/getconf DARWIN_USER_CACHE_DIR)/myce-fixture"
 test ! -r "$MYCE_FIXTURE_OLDRESULT"
 : > reused
 while [ ! -f finished ]; do /bin/sleep 0.02; done
