@@ -285,6 +285,16 @@ type windowsProcess struct {
 func (p *windowsProcess) Ref() contract.AttemptRef   { return p.custody.Ref }
 func (p *windowsProcess) Custody() contract.Custody  { return p.custody }
 func (p *windowsProcess) Started() (time.Time, bool) { return p.started, !p.started.IsZero() }
+func (p *windowsProcess) LiveTree() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.job == 0 {
+		return false
+	}
+	stats, err := jobStats(p.job)
+	return err == nil && stats.Active > 0
+}
+
 func (p *windowsProcess) Done() <-chan contract.Exit {
 	done := make(chan contract.Exit, 1)
 	go func() {

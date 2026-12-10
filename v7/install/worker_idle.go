@@ -1,0 +1,188 @@
+//go:build darwin || linux
+
+package install
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"golang.org/x/sys/unix"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/runtime"
+	"mycelium/v7/worker"
+)
+
+var errWorkerBusy = errors.New("worker_install_busy: drain or leave the worker first, or wait for its jobs to finish and stop the worker")
+
+// Hold through service activation so two installers cannot both pass the
+// idle check and replace the same files.
+func (s Setup) lockWorkerInstall() (func(), error) {
+	if err := os.MkdirAll(s.base(), 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(s.base(), "install.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return nil, errors.New("worker_install_in_progress: another worker install is running")
+		}
+		return nil, err
+	}
+	return func() { f.Close() }, nil
+}
+
+var installProbe = workerProbe{
+	output: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		return exec.CommandContext(ctx, name, args...).Output()
+	},
+	cgroups: "/sys/fs/cgroup",
+}
+
+type workerProbe struct {
+	output  func(context.Context, string, ...string) ([]byte, error)
+	cgroups string
+}
+
+func (s Setup) checkWorkerIdle(ctx context.Context) error {
+	if s.Role != "worker" || s.Root != "" {
+		return nil
+	}
+	var err error
+	if s.OS == "linux" {
+		err = installProbe.linuxIdle(ctx, s.Layout, s.priorSlice)
+	} else {
+		err = installProbe.macIdle(ctx, s.Layout)
+	}
+	if err != nil && !errors.Is(err, errWorkerBusy) {
+		return fmt.Errorf("worker_install_idle_unknown: could not verify the worker and its job trees are stopped: %w", err)
+	}
+	return err
+}
+
+func (p workerProbe) linuxIdle(ctx context.Context, l Layout, priorSlice string) error {
+	unit := filepath.Base(l.Unit())
+	out, err := p.output(ctx, "systemctl", "--user", "list-units", "--all", "--plain", "--no-legend", "--no-pager",
+		unit, "myce-worker@*.service", "myce-attempt-*.scope")
+	if err != nil {
+		return err
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 3 && fields[2] != "inactive" && fields[2] != "failed" {
+			return errWorkerBusy
+		}
+	}
+	// An inactive unit can still contain attempts. Walk the user manager's
+	// slices to find its cgroup and any r6.77 sibling attempt scopes, even
+	// after systemd stopped reporting the unit's ControlGroup property.
+	out, err = p.output(ctx, "systemctl", "--user", "show", "--property=ControlGroup", "--value", "--", "-.slice")
+	if err != nil {
+		return err
+	}
+	group := strings.TrimSpace(string(out))
+	if !filepath.IsAbs(group) || group == "/" {
+		return errors.New("systemd did not report the user manager's cgroup")
+	}
+	root := filepath.Join(p.cgroups, group)
+	if err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if path != root && errors.Is(err, fs.ErrNotExist) {
+				return nil // a scope can finish while we inspect it
+			}
+			return err
+		}
+		if path == root || !d.IsDir() || strings.HasSuffix(d.Name(), ".slice") {
+			return nil
+		}
+		name := d.Name()
+		if name == unit || name == priorSlice ||
+			strings.HasPrefix(name, "myce-worker@") && strings.HasSuffix(name, ".service") ||
+			strings.HasPrefix(name, "myce-attempt-") && strings.HasSuffix(name, ".scope") {
+			if err := probeCgroupIdle(path); err != nil {
+				return err
+			}
+		}
+		return filepath.SkipDir
+	}); err != nil {
+		return err
+	}
+	if priorSlice != "" && (!strings.HasSuffix(priorSlice, ".service") || strings.Contains(priorSlice, "/")) {
+		if err := probeCgroupIdle(filepath.Join(p.cgroups, strings.TrimPrefix(priorSlice, p.cgroups+"/"))); err != nil {
+			return err
+		}
+	}
+	return p.executableIdle(ctx, l, "exe")
+}
+
+func probeCgroupIdle(path string) error {
+	data, err := os.ReadFile(filepath.Join(path, "cgroup.events"))
+	if errors.Is(err, fs.ErrNotExist) {
+		if _, statErr := os.Stat(path); errors.Is(statErr, fs.ErrNotExist) {
+			return nil
+		}
+	}
+	if err != nil {
+		return err
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		switch line {
+		case "populated 0":
+			return nil
+		case "populated 1":
+			return errWorkerBusy
+		}
+	}
+	return errors.New("cgroup.events has no populated flag")
+}
+
+func (p workerProbe) macIdle(ctx context.Context, l Layout) error {
+	out, err := p.output(ctx, "/bin/launchctl", "list")
+	if err != nil {
+		return err
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 3 && fields[0] != "-" &&
+			(fields[2] == "local.mycelium.worker" || strings.HasPrefix(fields[2], "local.mycelium.attempt.")) {
+			return errWorkerBusy
+		}
+	}
+	if err := p.executableIdle(ctx, l, "comm"); err != nil {
+		return err
+	}
+	// A supervisor that already exited can still have live descendants.
+	runner := runtime.New(runtime.Config{}).(interface{ Exited(contract.Custody) bool })
+	idle, err := worker.AttemptTreesExited(l.State(), runner)
+	if err == nil && !idle {
+		return errWorkerBusy
+	}
+	return err
+}
+
+// The installed executable also runs manually started workers and attempt
+// supervisors. Inspect its path without reading arguments or environment.
+func (p workerProbe) executableIdle(ctx context.Context, l Layout, column string) error {
+	out, err := p.output(ctx, "/bin/ps", "-xww", "-U", strconv.Itoa(os.Getuid()), "-o", "pid=,"+column+"=")
+	if err != nil {
+		return err
+	}
+	self := strconv.Itoa(os.Getpid())
+	for _, line := range strings.Split(string(out), "\n") {
+		pid, executable, _ := strings.Cut(strings.TrimSpace(line), " ")
+		if pid != self && strings.TrimSuffix(strings.TrimSpace(executable), " (deleted)") == l.Binary() {
+			return errWorkerBusy
+		}
+	}
+	return nil
+}

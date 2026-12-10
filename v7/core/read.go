@@ -370,7 +370,7 @@ func (q *Queue) history(out contract.Job, lastGranted int) contract.Job {
 func current(out *contract.Job, ck *store.Checkpoint, cur *store.Attempt) {
 	out.Machine, out.Session, out.AllocatedDevices = cur.Machine, cur.Session, cur.Devices
 	out.AssignedAt, out.StartedAt = tptr(cur.GrantedAt), cur.StartedAt
-	out.ReleaseConfirmed = cur.Released
+	out.ReleaseConfirmed = !cur.Live()
 	if cur.Machine != "" { // a grant; an imported row records only kept files
 		whole := cur.Whole
 		out.DeviceExclusive = &whole
@@ -657,7 +657,7 @@ func (q *Queue) Ledger(ctx context.Context, id string, after, highWater, limit i
 		}
 		released := map[int]bool{}
 		if err := tx.Attempts("job = ?", []any{id}, func(a *store.Attempt) error {
-			released[a.Ref.Attempt] = a.Released
+			released[a.Ref.Attempt] = !a.Live()
 			return nil
 		}); err != nil {
 			return err

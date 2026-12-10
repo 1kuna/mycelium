@@ -1,0 +1,12 @@
+package install
+
+import (
+	"context"
+	"errors"
+)
+
+func (s Setup) lockWorkerInstall() (func(), error) {
+	return nil, errors.New("use the Windows personal worker installer")
+}
+
+func (s Setup) checkWorkerIdle(context.Context) error { return nil }

@@ -352,19 +352,16 @@ maintenance:
   up. It offers what is actually free, with no authored budget (MY-63).
 - **Leave**: `myce leave` stops new work at once and moves running work;
   `--now` stops everything.
-- **Sudden loss**: after a measured check-in allowance with no contact, the
-  machine is gone and its work requeues (saving jobs from their last save).
-  A check-in from the bound session or its successor counts as contact at
-  arrival, even if it times out waiting for the queue writer. Only successful
-  reconciliation updates the sample or exchanges directives. If most workers
-  go quiet at once, the queue treats it as its own network problem and waits.
-- **Restart safety**: the queue's database is on disk before it confirms
-  anything; after its listener is ready it gives workers the full restart
-  grace to report before requeueing what nobody reported. A restarted worker
-  adopts or cleans its attempts before reporting. A worker that loses the network keeps running its jobs,
-  keeps logs and results, starts nothing new, and sends everything on
-  reconnect. After a split, the copy with the newest complete save (or the
-  current attempt) keeps running and the other stops.
+- **Sudden loss**: the [custody deadline](custody-model.md) allows a retry
+  on a reachable machine from the last accepted save. A check-in from the
+  bound session or its successor counts as contact at arrival. Successful
+  reconciliation updates the sample and exchanges directives.
+- **Restart safety**: the queue persists custody before it confirms anything.
+  The listener gives workers the full custody window to report. A restarted
+  worker adopts, cleans or reports unresolved custody before taking new work.
+  A worker that loses the network keeps running and buffers logs and results.
+  After a split, the committed start offer and runtime proof decide which
+  attempt can continue.
 - **One machine, one worker**: one host ID, one session, one CPU and RAM
   ledger; a second inventory-bearing worker on the same machine is refused. A
   multi-GPU host packs measured jobs whose reservations fit on one card and
@@ -807,7 +804,7 @@ carries directives. There is no launch-authorization round trip:
    `previous_session` and the attempts it adopted (`runtime.Adopt` of each
    custody record) or launches again (a record whose command never started:
    granted, staging or preparing); the queue rebinds those still current and
-   lists the rest in `Stale`. A grant no report ever named is rebound and its
+   uses `Stale` to stop duplicates through the worker stop path. A grant no report ever named is rebound and its
    start sent again: it may have been committed while the old process
    re-executed. An upgrade re-executes only between `Runner.Start` calls.
 6. Local bookkeeping never decides a result. A file the worker or the
@@ -823,8 +820,9 @@ carries directives. There is no launch-authorization round trip:
    attempt's folder is kept until the worker next starts.
 
 Check-in period: the reply's `Period`, about 1 s while anything changes and
-longer when nothing does, measured from queue load. Loss allowance: measured
-per machine from its check-in history, never below three missed periods.
+longer when nothing does, measured from queue load. The measured placement
+allowance and the custody deadline serve different decisions. See the
+[custody model](custody-model.md) for expiry, proofs and accounting.
 
 ## 5. Pieces
 
@@ -881,7 +879,6 @@ type Config struct {
 	Learn         func(obs []contract.Observation, now time.Time) contract.Estimator
 	Variants      contract.VariantCompiler
 	FileRetention time.Duration // default 72h; 0 keeps everything
-	RestartGrace  time.Duration // wait for reports before marking workers silent after a restart
 }
 
 func Open(cfg Config) (*Queue, error)
@@ -903,13 +900,12 @@ transactions, no JSON blob of the whole state.
   success); a different spec gives `submission_key_conflict`; cancel by key
   before submit reserves the key; cancelling a running job stays `pending`
   until the worker's exact release, then `confirmed`; pause/resume revision
-  checks; silence past the measured allowance preserves custody; confirmed
-  loss requeues from the last accepted save with the right counter; production fails after two infrastructure
+  checks; deploy-length gaps preserve custody; expiry requeues from the last accepted save with the right counter; production fails after two infrastructure
   requeues; planned stops charge nothing; `give_up_at` and `start_by` fail
   visibly; a dependency becomes ready on its piece's acceptance; stale
   results, checkpoints and logs are refused.
-- Restart: stop the process mid-flight (fake clock), reopen; nothing requeues
-  without custody evidence from the worker; keyed replay after restart.
+- Restart: stop the process mid-flight (fake clock), reopen; running and pre-start grants survive the full reconnect window;
+  keyed replay after restart.
 - Lock: a `Blobs` fake that blocks in `Stat` never blocks another machine's
   check-in.
 - Clock lint: no `time.Now`, `Sleep`, `After` or `Tick` in `core` or `store`.

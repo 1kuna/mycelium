@@ -12,6 +12,11 @@ import (
 // worker de-duplicates by AttemptRef.
 
 const (
+	CodeMachineSessionConflict = "machine_session_conflict"
+	CodeMachineCustodyMissing  = "machine_custody_missing"
+)
+
+const (
 	WorkerProtocolHeader = "X-Myce-Worker-Protocol"
 	WorkerProtocol       = "v7"
 )
@@ -50,6 +55,7 @@ const (
 
 type AttemptReport struct {
 	Ref          AttemptRef         `json:"ref"`
+	LiveTree     bool               `json:"live_tree,omitempty"` // the runtime checked its exact process identity
 	Phase        AttemptPhase       `json:"phase"`
 	StopKind     StopCause          `json:"stop_kind,omitempty"`
 	MemoryAtStop *MemoryStopReading `json:"memory_at_stop,omitempty"`
@@ -91,16 +97,18 @@ type DeletionReceipt struct {
 
 // CheckinReply carries directives. Directives are idempotent by Ref.
 type CheckinReply struct {
-	DeletionAcks []AttemptRef      `json:"deletion_acks,omitempty"`
-	Directives   []Directive       `json:"directives"`
-	Period       time.Duration     `json:"period"`            // next check-in, measured from queue load
-	Off          string            `json:"off,omitempty"`     // host maintenance reason
-	Leaving      bool              `json:"leaving,omitempty"` // myce leave: the worker exits once it holds nothing
-	Release      *ReleaseTarget    `json:"release,omitempty"`
-	Stale        []AttemptRef      `json:"stale,omitempty"`     // reported attempts the queue does not own: kill and clean
-	Needed       map[string]string `json:"needed,omitempty"`    // protected cache key -> highest class or extension
-	DiskNeed     map[string]uint64 `json:"disk_need,omitempty"` // volume ID -> bytes wanted above the floor
-	Tools        []string          `json:"tools,omitempty"`     // every needs.tools name of live jobs; the worker reports which it has in Inventory.Tools
+	ReleaseAcks   []AttemptRef      `json:"release_acks,omitempty"`   // exact releases committed by the queue
+	CustodyProofs bool              `json:"custody_proofs,omitempty"` // supports LiveTree and release receipts
+	DeletionAcks  []AttemptRef      `json:"deletion_acks,omitempty"`
+	Directives    []Directive       `json:"directives"`
+	Period        time.Duration     `json:"period"`            // next check-in, measured from queue load
+	Off           string            `json:"off,omitempty"`     // host maintenance reason
+	Leaving       bool              `json:"leaving,omitempty"` // myce leave: the worker exits once it holds nothing
+	Release       *ReleaseTarget    `json:"release,omitempty"`
+	Stale         []AttemptRef      `json:"stale,omitempty"`     // reported attempts the queue does not own: stop and clean
+	Needed        map[string]string `json:"needed,omitempty"`    // protected cache key -> highest class or extension
+	DiskNeed      map[string]uint64 `json:"disk_need,omitempty"` // volume ID -> bytes wanted above the floor
+	Tools         []string          `json:"tools,omitempty"`     // every needs.tools name of live jobs; the worker reports which it has in Inventory.Tools
 
 	PrepareKey string             `json:"prepare_key,omitempty"` // this worker's next ranked environment build
 	Recipe     *EnvironmentRecipe `json:"recipe,omitempty"`      // omitted when the worker already holds PrepareKey

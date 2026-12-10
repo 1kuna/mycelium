@@ -94,11 +94,12 @@ func cpuVariants(s contract.Spec, e *contract.Extension) ([]contract.Variant, er
 // fakeBlobs knows a set of digests and the ones retention removed; Stat
 // blocks while block is set.
 type fakeBlobs struct {
-	mu    sync.Mutex
-	have  map[string]bool
-	gone  map[string]bool
-	block chan struct{}
-	stats int
+	mu          sync.Mutex
+	have        map[string]bool
+	gone        map[string]bool
+	block       chan struct{}
+	statEntered chan struct{}
+	stats       int
 }
 
 func (b *fakeBlobs) add(refs ...contract.FileRef) {
@@ -129,6 +130,10 @@ func (b *fakeBlobs) Expired(_ context.Context, ref contract.FileRef) (bool, erro
 func (b *fakeBlobs) Stat(ctx context.Context, ref contract.FileRef) (bool, error) {
 	b.mu.Lock()
 	block := b.block
+	if b.statEntered != nil {
+		close(b.statEntered)
+		b.statEntered = nil
+	}
 	b.stats++
 	b.mu.Unlock()
 	if block != nil {
@@ -159,7 +164,7 @@ func newEnv(t *testing.T) *env {
 	t.Helper()
 	e := &env{t: t, clock: contract.NewFakeClock(t0), blobs: &fakeBlobs{have: map[string]bool{}, gone: map[string]bool{}}, planner: &fakePlanner{}, ctx: context.Background()}
 	e.cfg = Config{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: e.clock, Blobs: e.blobs, Planner: e.planner,
-		Variants: cpuVariants, Register: register, LegacyFingerprint: legacy, FileRetention: DefaultFileRetention, RestartGrace: time.Minute}
+		Variants: cpuVariants, Register: register, LegacyFingerprint: legacy, FileRetention: DefaultFileRetention}
 	e.open()
 	return e
 }

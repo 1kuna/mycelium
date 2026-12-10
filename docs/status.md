@@ -81,13 +81,12 @@ the [activation check](operations.md#check-queue-activation).
 
 ## Queue restart grace
 
-After a queue restart, `restart_grace.active` is true while workers that
-haven't reported yet are still given time to reconnect;
-`remaining_seconds` shows how long. A silent worker gets no new work until it
-reports again. Its assigned attempts keep their numbers and custody across
-check-in gaps, including while they are staging or preparing. An attempt can
-retry when the worker confirms release. Restore the worker and its state
-directory if it stays unreachable.
+A silent worker gets new assignments when it reports again. Its running
+and pre-start attempts keep their numbers through ordinary deploy gaps. After
+75 seconds without contact, or 150 seconds during widespread silence, a peer
+can retry from the last accepted checkpoint. The original machine keeps the
+reservation until the custodian confirms release. See the
+[custody model](v7/custody-model.md).
 
 ## Idle slot-hours while compatible work waited
 

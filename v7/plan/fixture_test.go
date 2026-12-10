@@ -23,7 +23,7 @@ type card struct {
 }
 
 func node(id string, cpus int, ramGiB uint64, cards ...card) contract.MachineView {
-	m := contract.MachineView{ID: id, Session: "s-" + id, Role: "node", Fresh: true, Lending: true,
+	m := contract.MachineView{ID: id, Role: "node", Fresh: true, Lending: true,
 		Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}, MemoryLayout: "discrete"},
 			LogicalCPUs: cpus, RAMBytes: ramGiB * gb, Chassis: "server", Fingerprint: "fp"},
 		Sample: contract.Sample{At: t0, FreeCPUs: float64(cpus),

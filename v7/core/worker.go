@@ -13,12 +13,11 @@ import (
 )
 
 // Check-in periods: about a second while anything changes for the machine,
-// longer when nothing does. The loss allowance is never below three periods.
+// longer when nothing does. Placement and controls use the measured allowance.
 const (
-	busyPeriod   = time.Second
-	idlePeriod   = 5 * time.Second
-	minAllowance = 3 * idlePeriod
-	gapWindow    = 16
+	busyPeriod = time.Second
+	idlePeriod = 5 * time.Second
+	gapWindow  = 16
 )
 
 // allowance is the measured check-in allowance: three periods, or twice the
@@ -63,15 +62,6 @@ func (q *Queue) noteContact(c contract.Checkin) {
 	q.contacts[c.Machine] = bound
 }
 
-// lossWindow uses the same accepted-report allowance in status and loss
-// decisions. Only loss may also count unreconciled transport contact.
-func (q *Queue) lossWindow(m *machine) (time.Time, time.Duration) {
-	if m.lastSeen.IsZero() {
-		return q.openedAt, max(m.allowance(), q.cfg.RestartGrace)
-	}
-	return m.lastSeen, m.allowance()
-}
-
 // Checkin records a machine's state, reconciles the attempts it reports and
 // returns every directive for it.
 func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.CheckinReply, error) {
@@ -94,18 +84,20 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		// while gone): its worker sends its inventory again.
 		return contract.CheckinReply{}, apiErr(404, contract.CodeMachineUnknown, "machine is unknown; check in with its inventory")
 	}
-	// A worker whose custody names the bound session, or one it took over,
-	// succeeds it: knowing the session proves it read this machine's custody.
-	if m != nil && m.rec.Session != "" && c.Session != m.rec.Session {
-		unrelated := !m.succeeds(c.PreviousSession)
-		recent := !m.lastSeen.IsZero() && now.Sub(m.lastSeen) <= m.allowance()
-		if slices.Contains(m.rec.Previous, c.Session) || unrelated && (recent || q.holdsSentAttempt(c.Machine)) {
-			return contract.CheckinReply{}, apiErr(409, "machine_session_conflict", "the previous worker session still holds this machine or its attempts")
-		}
-	}
+	related := m == nil || m.rec.Session == "" || c.Session == m.rec.Session ||
+		!slices.Contains(m.rec.Previous, c.Session) && m.succeeds(c.PreviousSession)
 	reported := map[string]contract.AttemptReport{}
 	for _, r := range c.Attempts {
 		reported[store.AttemptID(r.Ref)] = r
+	}
+	if (m == nil || !related) && c.PreviousSession == "" && q.missingLedger(c, reported, m != nil) {
+		return contract.CheckinReply{}, apiErr(409, contract.CodeMachineCustodyMissing, "the worker has no prior custody ledger; reinstall as a new machine")
+	}
+	if !related && !m.lost {
+		if wait := q.lossDeadlines(now)[c.Machine].deadline.Sub(now); wait > 0 {
+			return contract.CheckinReply{}, &contract.APIError{Status: 409, Code: contract.CodeMachineSessionConflict,
+				Message: "the previous worker session still holds this machine", RetryAfter: wait}
+		}
 	}
 	var reply contract.CheckinReply
 	changed := false
@@ -113,47 +105,51 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		w.checkinSampleAt = c.Sample.At
 		rec := q.checkinMachine(w, m, c)
 		envMachine := contract.MachineView{Inventory: rec.Inventory, PublicEnvironments: c.PublicEnvironments}
-		for id, r := range reported {
-			a := w.attemptOr(id)
-			if a != nil && a.Machine == c.Machine && legacyLoss(a) && r.Phase != contract.PhaseReleased && r.Phase != contract.PhaseRefused {
-				q.reconcileLegacyLoss(w, a, c.Session, reported)
-			}
-		}
-		for id := range q.attempts {
-			a := w.attemptOr(id)
-			if a.Machine != c.Machine || a.Session == c.Session {
+		for id, old := range q.attempts {
+			if old.Machine != c.Machine {
 				continue
 			}
-			// A restarted worker: rebind what it adopted or still launches.
-			// A grant no report ever named may not have reached the last
-			// process (granted while it re-executed): rebind it and send its
-			// start again. The worker de-duplicates by AttemptRef, and a launch
-			// its predecessor began is in custody and reported (#2932).
-			// The rest is gone.
-			if m.succeeds(c.PreviousSession) && m.succeeds(a.Session) {
-				if _, ok := reported[id]; ok {
-					w.attempt(id).Session = c.Session
-					continue
-				}
-				if a.EndedAt == nil && !a.Reported && a.Stop == nil {
-					w.attempt(id).Session = c.Session
+			if !related && old.Executable() {
+				q.expireGrant(w, w.attempt(id))
+				old = w.attemptOr(id)
+				if !old.Live() {
 					continue
 				}
 			}
-			q.gone(w, w.attempt(id), &contract.Cause{Operation: "worker", Class: "restart"}, true)
+			r, present := reported[id]
+			if old.Session != c.Session {
+				switch {
+				case related && m.succeeds(old.Session):
+					w.attempt(id).Session = c.Session
+				case present && c.PreviousSession == old.Session && !old.Executable():
+					// This record proves custody for the attempt alone.
+					w.attempt(id).Session = c.Session
+				default:
+					continue
+				}
+			}
+			a := w.attemptOr(id)
+			if present {
+				q.tryRecover(w, a, r)
+			} else if d := q.unreported(w, a, &envMachine); d != nil {
+				reply.Directives = append(reply.Directives, *d)
+			}
 		}
 		for id, r := range reported {
-			a := w.attempts[id]
-			if a == nil {
-				a = q.attempts[id]
-			}
+			a := w.attemptOr(id)
 			if r.PrivateData && (r.Phase == contract.PhaseReleased && r.Deletion != nil || r.Phase == contract.PhaseExited && a == nil) {
 				w.extra = append(w.extra, func(tx *store.Tx) error {
-					return reconcileDeletion(tx, c.Machine, r, &reply)
+					return reconcileDeletion(tx, c, r, &reply)
 				})
 				continue
 			}
-			if a == nil || a.Machine != c.Machine || a.Session != c.Session {
+			if r.Phase == contract.PhaseReleased && (a == nil || a.Machine == c.Machine && a.Session == c.Session && !a.Unsent) {
+				reply.ReleaseAcks = append(reply.ReleaseAcks, r.Ref)
+				if a == nil {
+					continue // the previous acknowledgement may have been lost
+				}
+			}
+			if a == nil || a.Machine != c.Machine || a.Session != c.Session || a.Unsent {
 				reply.Stale = append(reply.Stale, r.Ref)
 				continue
 			}
@@ -163,22 +159,10 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 				reply.Directives = append(reply.Directives, *d)
 			}
 		}
-		for id := range q.attempts {
-			a := w.attemptOr(id)
-			if a.Machine != c.Machine || a.Session != c.Session {
-				continue
-			}
-			if _, ok := reported[id]; ok {
-				continue
-			}
-			if d := q.unreported(w, w.attemptOr(id), &envMachine); d != nil {
-				reply.Directives = append(reply.Directives, *d)
-			}
-		}
 		for _, r := range c.Sample.Attempts {
 			id := store.AttemptID(r.Ref)
 			a := w.attemptOr(id)
-			if _, ok := reported[id]; !ok || a == nil || a.Machine != c.Machine || a.Session != c.Session || a.EndedAt != nil {
+			if _, ok := reported[id]; !ok || a == nil || a.Machine != c.Machine || a.Session != c.Session || !a.Executable() {
 				continue
 			}
 			if peaks := mergePeakSamples(a.PeakSamples, r.HighWater, a.Expected); !maps.Equal(peaks, a.PeakSamples) {
@@ -228,6 +212,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	if changed || len(reply.Directives) > 0 || len(reply.Stale) > 0 {
 		reply.Period = busyPeriod
 	}
+	reply.CustodyProofs = true
 	m.period = reply.Period
 	reply.Off, reply.Leaving, reply.Needed, reply.Tools = m.rec.Off, m.rec.Leaving, q.neededKeys(), q.tools()
 	if recipe := q.plan.Prewarm[c.Machine]; recipe != nil && c.Prewarm && !reply.Leaving && reply.Off == "" {
@@ -260,73 +245,19 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	return reply, nil
 }
 
-func (q *Queue) holdsSentAttempt(machine string) bool {
-	for _, a := range q.attempts {
-		if a.Machine == machine && !a.Unsent && (a.EndedAt == nil || needsReleaseFence(a)) {
-			return true
+// A session can prove it already owns custody by naming one of its
+// outstanding grants. Forgotten inventory can still have reservations.
+func (q *Queue) missingLedger(c contract.Checkin, reports map[string]contract.AttemptReport, known bool) bool {
+	for id, a := range q.attempts {
+		if a.Machine != c.Machine {
+			continue
+		}
+		known = true
+		if _, present := reports[id]; present && a.Session == c.Session {
+			return false
 		}
 	}
-	return false
-}
-
-const duplicateReconciled = "duplicate_reconciled"
-
-func legacyLoss(a *store.Attempt) bool {
-	return a.EndedAt != nil && !a.LossReconciled && a.Cause != nil && a.Cause.Operation == "machine" && a.Cause.Class == "lost"
-}
-
-func needsReleaseFence(a *store.Attempt) bool {
-	return !a.Released && (legacyLoss(a) || a.Cause != nil && a.Cause.Code == duplicateReconciled)
-}
-
-func hasTreeOrResult(phase contract.AttemptPhase) bool {
-	switch phase {
-	case contract.PhaseRunning, contract.PhaseFrozen, contract.PhaseSaving, contract.PhaseExited:
-		return true
-	default:
-		return false
-	}
-}
-
-// reconcileLegacyLoss repairs custody ended by the old silence timeout. Keep
-// a replacement that reports a tree or result in the same check-in. Otherwise
-// keep the freshly reported original and withdraw any replacement.
-func (q *Queue) reconcileLegacyLoss(w *txn, original *store.Attempt, session string, reports map[string]contract.AttemptReport) {
-	j := w.jobOr(original.Ref.Job)
-	if j == nil || j.CancelledAt != nil || j.State != contract.StateQueued && j.State != contract.StateRunning {
-		return
-	}
-	currentID := store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})
-	current := w.attemptOr(currentID)
-	id := store.AttemptID(original.Ref)
-	job := w.job(j.ID)
-	if original.StartedAt != nil && original.Stop == nil {
-		job.Losses = max(0, job.Losses-1)
-		if job.Spec.Class == "production" {
-			job.InfraRetries = max(0, job.InfraRetries-1)
-		}
-	}
-	if current != nil && current.Ref != original.Ref && current.EndedAt == nil &&
-		current.Machine == original.Machine && hasTreeOrResult(reports[currentID].Phase) {
-		old := w.attempt(id)
-		old.Session = session
-		old.Cause = &contract.Cause{Operation: "worker", Code: duplicateReconciled}
-		w.note(job.ID, "retained the running replacement after a silence-based requeue")
-		return
-	}
-	job.LastGranted = max(job.LastGranted, job.Attempt)
-	job.Attempt, job.State, job.Cause = original.Ref.Attempt, contract.StateRunning, nil
-	if current != nil && current.Ref != original.Ref && current.EndedAt == nil {
-		replacement := w.attempt(currentID)
-		replacement.Released = replacement.Unsent
-		q.endAttempt(w, replacement, contract.OutcomePlanned, &contract.Cause{Operation: "worker", Code: duplicateReconciled}, nil)
-	}
-	old := w.attempt(id)
-	old.Session, old.EndedAt, old.Outcome, old.Cause = session, nil, "", nil
-	if old.Stop != nil {
-		job.State = contract.StateStopping
-	}
-	w.note(job.ID, "restored live custody after a silence-based requeue")
+	return known
 }
 
 func sameEnvironments(a, b map[string]contract.EnvironmentPreparation) bool {
@@ -417,17 +348,38 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*contract.Directive, bool) {
 	id := store.AttemptID(a.Ref)
 	alive := r.Phase != contract.PhaseExited && r.Phase != contract.PhaseReleased && r.Phase != contract.PhaseRefused
-	if a.EndedAt != nil {
-		switch {
-		case r.Phase == contract.PhaseRecovering:
-			return nil, false
-		case r.Phase == contract.PhaseReleased:
-			q.gone(w, w.attempt(id), nil, true)
-			return nil, false
-		case alive:
-			return nil, true
+	if a.ExpiredAt != nil && a.EndedAt == nil {
+		j := w.jobOr(a.Ref.Job)
+		if j != nil && j.CancelledAt == nil && j.Pause == nil {
+			switch r.Phase {
+			case contract.PhaseRecovering:
+				return nil, false // the worker cannot yet signal the tree
+			case contract.PhaseRunning, contract.PhaseFrozen, contract.PhaseSaving:
+				return stopDirective(a), false // still awaiting proof or a later offer
+			case contract.PhaseStaging, contract.PhasePreparing:
+				if a.Stop != nil {
+					return stopDirective(a), false
+				}
+			}
 		}
-		return &contract.Directive{Ref: a.Ref, Action: contract.ActRelease}, false
+		a = w.attempt(id)
+		q.settleExpiry(w, a)
+	}
+	if a.EndedAt != nil {
+		switch r.Phase {
+		case contract.PhaseRecovering:
+			return nil, false // the worker cannot yet signal the tree
+		case contract.PhaseReleased, contract.PhaseRefused:
+			q.releaseAttempt(w, w.attempt(id), nil)
+			if r.Phase == contract.PhaseReleased {
+				return nil, false
+			}
+		default:
+			if alive {
+				return nil, true
+			}
+		}
+		return &contract.Directive{Ref: a.Ref, Action: contract.ActRelease, ResultAccepted: a.ResultTransferred}, false
 	}
 	if r.Stopping && (r.StopKind != "" && a.WorkerStop != r.StopKind || a.MemoryAtStop == nil && r.MemoryAtStop != nil) {
 		wa := w.attempt(id)
@@ -464,37 +416,34 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		q.afterRelease(w, a.Ref.Job)
 		return &contract.Directive{Ref: a.Ref, Action: contract.ActRelease}, false
 	case contract.PhaseReleased:
-		q.gone(w, w.attempt(id), r.Cause, true)
+		q.releaseAttempt(w, w.attempt(id), r.Cause)
 		return &contract.Directive{Ref: a.Ref, Action: contract.ActRelease}, false
 	case contract.PhaseExited:
 		return nil, false // the result arrives through Complete
 	}
-	if s := a.Stop; s != nil {
-		if s.Kill {
-			return &contract.Directive{Ref: a.Ref, Action: contract.ActKill, Cause: s.Cause}, false
-		}
-		return &contract.Directive{Ref: a.Ref, Action: contract.ActStop, Save: s.Save, Grace: s.Grace, Cause: s.Cause}, false
-	}
-	return nil, false
+	return stopDirective(a), false
 }
 
-// gone ends an attempt that stopped without a result: its machine was lost,
-// its worker was replaced or no longer holds it, or it released. released
-// records that the machine let it go. It is recorded before the attempt
-// settles, so settlement and every post-release check (a cancellation
-// waiting on this release) see it in the same write.
-func (q *Queue) gone(w *txn, a *store.Attempt, cause *contract.Cause, released bool) {
-	if released && !a.Released && a.EndedAt != nil {
-		q.fenceMemoryStop(w, a, time.Time{})
-		if legacyLoss(a) {
-			a.LossReconciled = true
+func stopDirective(a *store.Attempt) *contract.Directive {
+	if s := a.Stop; s != nil {
+		if s.Kill {
+			return &contract.Directive{Ref: a.Ref, Action: contract.ActKill, Cause: s.Cause}
 		}
+		return &contract.Directive{Ref: a.Ref, Action: contract.ActStop, Save: s.Save, Grace: s.Grace, Cause: s.Cause}
 	}
-	a.Released = a.Released || released
+	return nil
+}
+
+// releaseAttempt records exact release before settlement so cancellation
+// sees both changes in the same write.
+func (q *Queue) releaseAttempt(w *txn, a *store.Attempt, cause *contract.Cause) {
+	if a.Live() && a.EndedAt != nil {
+		q.fenceMemoryStop(w, a, time.Time{})
+	}
+	a.Released = true
+	q.settleExpiry(w, a)
 	q.endAttempt(w, a, q.stopOutcome(a), cause, nil)
-	if a.Released {
-		q.afterRelease(w, a.Ref.Job)
-	}
+	q.afterRelease(w, a.Ref.Job)
 }
 
 // stopOutcome attributes an attempt that ended without a result. A stop the
@@ -513,28 +462,22 @@ func (q *Queue) stopOutcome(a *store.Attempt) contract.Outcome {
 // unreported handles an attempt bound to this session that the check-in
 // did not list.
 func (q *Queue) unreported(w *txn, a *store.Attempt, mv *contract.MachineView) *contract.Directive {
-	id := store.AttemptID(a.Ref)
-	switch {
-	case !a.Reported && a.EndedAt == nil && a.Stop == nil:
-		// Granted and not yet seen by the worker: (re)send the start.
-		if j := q.jobs[a.Ref.Job]; j != nil {
+	if a.Executable() && !a.Reported && a.Stop == nil {
+		// A start reply might have been lost or crossed a re-exec. The
+		// custodian's complete inventory and AttemptRef make replay safe.
+		if j := w.jobOr(a.Ref.Job); j != nil && j.Attempt == a.Ref.Attempt {
 			l := q.launch(j, a, mv)
 			return &contract.Directive{Ref: a.Ref, Action: contract.ActStart, Launch: &l}
 		}
-	case !a.Reported:
-		// Stopped before the worker saw its start.
-		q.gone(w, w.attempt(id), nil, true)
-	default:
-		// The worker no longer holds it: released, and lost if it never ended.
-		q.gone(w, w.attempt(id), &contract.Cause{Operation: "worker", Class: "dropped"}, true)
 	}
+	q.releaseAttempt(w, w.attempt(store.AttemptID(a.Ref)), &contract.Cause{Operation: "worker", Class: "dropped"})
 	return nil
 }
 
 // afterRelease settles a cancelled job whose last attempt just released.
 func (q *Queue) afterRelease(w *txn, job string) {
-	if j := w.job(job); j != nil && j.CancelledAt != nil && !j.State.Terminal() {
-		q.settleCancel(w, j)
+	if j := w.jobOr(job); j != nil && j.CancelledAt != nil {
+		q.settleCancel(w, w.job(job))
 	}
 }
 
@@ -584,7 +527,7 @@ func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, ready []
 	}
 	expected := map[contract.AttemptRef]map[string]uint64{}
 	exclusive := map[contract.AttemptRef][]string{}
-	fenced := map[string]bool{}
+	expired := map[string][]*store.Attempt{}
 	hold := func(a *store.Attempt) {
 		expected[a.Ref] = a.Expected
 		if a.Whole {
@@ -593,10 +536,10 @@ func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, ready []
 	}
 	for id := range q.attempts {
 		a := w.attemptOr(id)
-		if needsReleaseFence(a) {
-			fenced[a.Ref.Job] = true
+		if a.ExpiredAt != nil && a.Live() && !a.PeerOffered {
+			expired[a.Ref.Job] = append(expired[a.Ref.Job], a)
 		}
-		if a.Machine == m.rec.ID && !a.Released && !pending[a.Ref] {
+		if a.Machine == m.rec.ID && a.Live() && (!pending[a.Ref] || !a.Unsent) {
 			hold(a)
 		}
 	}
@@ -607,7 +550,7 @@ func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, ready []
 	for _, d := range starts {
 		id := store.AttemptID(d.Ref)
 		a := w.attemptOr(id)
-		if a.EndedAt != nil || fenced[a.Ref.Job] {
+		if !a.Executable() || !a.Live() {
 			continue
 		}
 		if a.Unsent && d.Launch.CacheOnly && d.Launch.Variant.MissingEnvironment(ready) != nil {
@@ -619,14 +562,24 @@ func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, ready []
 		hold(a)
 		if sample.PoolsRoom(a.Ref, expected, exclusive) {
 			if a.Unsent {
+				for _, old := range expired[a.Ref.Job] {
+					if old.EndedAt == nil || old.Machine != a.Machine {
+						previous := w.attempt(store.AttemptID(old.Ref))
+						q.settleExpiry(w, previous)
+						previous.PeerOffered = old.Machine != a.Machine
+					}
+				}
 				w.attempt(id).Unsent = false
 			}
 			reply.Directives = append(reply.Directives, d)
 			continue
 		}
+		if !a.Unsent {
+			continue // an omitted resend leaves the existing offer in custody
+		}
 		delete(expected, a.Ref)
 		delete(exclusive, a.Ref)
-		if a.Unsent && grantOutgrewPool(a, sample) {
+		if grantOutgrewPool(a, sample) {
 			wa := w.attempt(id)
 			wa.Released = true
 			q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "grant", Code: "memory_reading_changed"}, nil)
@@ -659,27 +612,48 @@ func (m *machine) awaitingRAM(s contract.Sample) bool {
 
 func (q *Queue) stopping(a *store.Attempt) bool {
 	m := q.machines[a.Machine]
-	return a.Stop != nil || a.EndedAt != nil || m != nil && m.workerStops[a.Ref]
+	return a.Stop != nil || !a.Executable() || m != nil && m.workerStops[a.Ref]
 }
 
 // current returns the live, unended current attempt a worker report names.
 func (q *Queue) current(ref contract.AttemptRef, machine, session string) *store.Attempt {
+	m := q.machines[machine]
 	a := q.attempts[store.AttemptID(ref)]
 	j := q.jobs[ref.Job]
-	if a == nil || j == nil || a.Machine != machine || a.Session != session || a.EndedAt != nil || j.Attempt != ref.Attempt {
+	if m == nil || m.rec.Session != session || a == nil || j == nil || a.Machine != machine || a.Session != session || !a.Executable() || a.Unsent || j.Attempt != ref.Attempt {
 		return nil
 	}
 	return a
+}
+
+// publicationFence distinguishes a suspended original from a settled one.
+func (q *Queue) publicationFence(ref contract.AttemptRef, machine, session string) error {
+	if q.current(ref, machine, session) != nil {
+		return nil
+	}
+	a := q.attempts[store.AttemptID(ref)]
+	if a != nil && a.Machine == machine && a.Session == session && a.ExpiredAt != nil && a.EndedAt == nil {
+		if !expiryOverdue(a, q.clock.Now()) {
+			return apiErr(503, contract.CodeCustodyPending, "check in to reconcile attempt custody")
+		}
+		if err := q.tx(func(w *txn) error {
+			q.settleOverdueExpiry(w, a)
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return contract.ErrStale
 }
 
 // Complete accepts an attempt's result. Outputs are verified in the store
 // outside the lock; the attempt is rechecked before the commit.
 func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 	q.mu.Lock()
-	ok, epoch := q.current(r.Ref, r.Machine, r.Session) != nil, q.epoch
+	err, epoch := q.publicationFence(r.Ref, r.Machine, r.Session), q.epoch
 	q.mu.Unlock()
-	if !ok {
-		return contract.ErrStale
+	if err != nil {
+		return err
 	}
 	files := contract.FileManifest{}
 	if r.Success {
@@ -691,8 +665,8 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 	statErr := q.statAll(ctx, "outputs", true, files)
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.current(r.Ref, r.Machine, r.Session) == nil {
-		return contract.ErrStale
+	if err := q.publicationFence(r.Ref, r.Machine, r.Session); err != nil {
+		return err
 	}
 	if err := q.fenced("outputs", epoch, files); err != nil {
 		return err
@@ -702,7 +676,10 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 	}
 	return q.tx(func(w *txn) error {
 		a := w.attempt(store.AttemptID(r.Ref))
-		a.Kept, a.Released, a.Phase = r.Kept, r.Released, contract.PhaseExited
+		a.Kept, a.Phase = r.Kept, contract.PhaseExited
+		if r.Released {
+			a.Released = true
+		}
 		if r.StartedAt != nil {
 			q.started(w, a, *r.StartedAt) // the command began and ended between two check-ins
 		}
@@ -728,15 +705,15 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 	})
 }
 
-// reconcileDeletion reads the exact retained attempt, which leaves the live
-// set as soon as Complete commits. Checkin already bound the machine session.
-func reconcileDeletion(tx *store.Tx, machine string, r contract.AttemptReport, reply *contract.CheckinReply) error {
+// reconcileDeletion reads the retained attempt, which leaves the live set
+// as soon as Complete commits. Only a bound worker reconciles its records.
+func reconcileDeletion(tx *store.Tx, c contract.Checkin, r contract.AttemptReport, reply *contract.CheckinReply) error {
 	var a store.Attempt
 	ok, err := tx.Get(store.Attempts, store.AttemptID(r.Ref), &a)
 	if err != nil {
 		return err
 	}
-	if !ok || a.Machine != machine || !a.ResultTransferred || !a.Released {
+	if !ok || a.Machine != c.Machine || !a.ResultTransferred || a.Live() {
 		reply.Stale = append(reply.Stale, r.Ref)
 		return nil
 	}
@@ -745,7 +722,7 @@ func reconcileDeletion(tx *store.Tx, machine string, r contract.AttemptReport, r
 		return nil
 	}
 	d := r.Deletion
-	if !d.Verified || d.Machine != machine || d.At.IsZero() || !slices.Equal(d.Removed, []string{"attempt_tree", "custody_payload"}) {
+	if !d.Verified || d.Machine != c.Machine || d.At.IsZero() || !slices.Equal(d.Removed, []string{"attempt_tree", "custody_payload"}) {
 		return nil
 	}
 	if a.Deletion == nil {
@@ -763,8 +740,8 @@ func reconcileDeletion(tx *store.Tx, machine string, r contract.AttemptReport, r
 func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPublication) (contract.CheckpointAck, error) {
 	var epoch uint64
 	check := func() (contract.CheckpointAck, bool, error) {
-		if q.current(p.Ref, p.Machine, p.Session) == nil {
-			return contract.CheckpointAck{}, false, contract.ErrStale
+		if err := q.publicationFence(p.Ref, p.Machine, p.Session); err != nil {
+			return contract.CheckpointAck{}, false, err
 		}
 		var accepted int64
 		if c := q.jobs[p.Ref.Job].Checkpoint; c != nil {
@@ -850,15 +827,22 @@ func (q *Queue) Sleep(ctx context.Context, n contract.SleepNotice) error {
 	if m == nil || m.rec.Session != n.Session {
 		return contract.ErrStale
 	}
-	m.lost = true
-	return q.tx(func(w *txn) error {
+	err := q.tx(func(w *txn) error {
 		for id, a := range q.attempts {
-			if a.Machine == n.Machine && a.Session == n.Session && a.EndedAt == nil {
-				q.endAttempt(w, w.attempt(id), contract.OutcomePlanned, &contract.Cause{Operation: "machine", Class: "sleep"}, nil)
+			if a.Machine == n.Machine && a.Session == n.Session && a.Executable() {
+				a = w.attempt(id)
+				if a.Unsent {
+					a.Released = true
+				}
+				q.endAttempt(w, a, contract.OutcomePlanned, &contract.Cause{Operation: "machine", Class: "sleep"}, nil)
 			}
 		}
 		return nil
 	})
+	if err == nil {
+		m.lost = true
+	}
+	return err
 }
 
 // started records that the attempt's command began at the worker's stamp

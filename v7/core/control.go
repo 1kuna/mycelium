@@ -158,9 +158,8 @@ func (q *Queue) pauseJob(id string, r contract.PauseJobRequest) (string, error) 
 		wj.Pause = &pause
 		wj.PauseRevision++
 		a := w.attempt(store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}))
-		if a != nil && a.EndedAt == nil {
-			a.Stop = &store.StopOrder{Cause: contract.StopPause, Save: j.Spec.Resumable, Grace: q.grace(j, a.Machine), At: w.now}
-			wj.State = contract.StateStopping
+		if a != nil && a.Executable() {
+			q.stop(w, a, contract.StopPause)
 		}
 		w.note(j.ID, "yield requested")
 		return nil
@@ -260,9 +259,8 @@ func (q *Queue) Leave(ctx context.Context, machine string, now bool) (bool, erro
 		return false, apiErr(404, contract.CodeMachineUnknown, "machine is unknown")
 	}
 	if q.departed(machine) {
-		// Not checking in and holding nothing: the machine has gone, so
-		// leaving forgets it. Its worker, if it ever returns, checks in
-		// with its inventory as a new machine.
+		// Forget the inventory only. Any surviving reservation still
+		// belongs to this ID and needs exact release if it ever returns.
 		err := q.tx(func(w *txn) error {
 			w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Delete(store.Machines, machine) })
 			w.kick = true
@@ -284,15 +282,14 @@ func (q *Queue) Leave(ctx context.Context, machine string, now bool) (bool, erro
 	return waiting, err
 }
 
-// departed reports a machine that is silent (status says so) and holds no
-// attempt. The caller holds q.mu.
+// departed reports a silent machine with no work left to retry. Caller holds q.mu.
 func (q *Queue) departed(machine string) bool {
 	m := q.machines[machine]
 	if m == nil || !q.machineView(m, q.clock.Now(), nil).Silent {
 		return false
 	}
 	for _, a := range q.attempts {
-		if a.Machine == machine {
+		if a.Machine == machine && (!m.lost || !a.PeerOffered) {
 			return false
 		}
 	}
@@ -303,7 +300,7 @@ func (q *Queue) leave(w *txn, machine string, now bool) bool {
 	w.machine(machine).Leaving = true
 	waiting := false
 	for id, a := range q.attempts {
-		if a.Machine != machine || a.EndedAt != nil || a.Stop != nil {
+		if a.Machine != machine || !a.Executable() || a.Stop != nil {
 			continue
 		}
 		j := q.jobs[a.Ref.Job]
@@ -323,7 +320,11 @@ func (q *Queue) leave(w *txn, machine string, now bool) bool {
 func (q *Queue) stop(w *txn, a *store.Attempt, cause contract.StopCause) {
 	j := w.job(a.Ref.Job)
 	a.Stop = &store.StopOrder{Cause: cause, Save: j.Spec.Resumable, Grace: q.grace(j, a.Machine), At: w.now}
-	if !j.State.Terminal() && j.Attempt == a.Ref.Attempt {
+	if a.Unsent {
+		q.releaseAttempt(w, a, nil)
+		return
+	}
+	if a.Executable() && !j.State.Terminal() && j.Attempt == a.Ref.Attempt {
 		j.State = contract.StateStopping
 		w.note(j.ID, "stop: "+string(cause))
 	}
@@ -390,12 +391,13 @@ func (q *Queue) HostState(ctx context.Context, machine string) (contract.HostSta
 func (q *Queue) hostState(id string) contract.HostState {
 	m := q.machines[id]
 	s := contract.HostState{Machine: id, Role: m.rec.Inventory.Role, SliceGB: m.rec.Inventory.SliceGB, SliceCores: m.rec.Inventory.SliceCores, Off: m.rec.Off, DevicesOff: m.rec.DevicesOff}
+	now := q.clock.Now()
 	for _, a := range q.attempts {
 		if a.Machine == id {
 			s.Running = append(s.Running, a.Ref)
 		}
 	}
-	fresh := !m.lastSeen.IsZero() && q.clock.Now().Sub(m.lastSeen) <= m.allowance()
+	fresh := !m.lastSeen.IsZero() && now.Sub(m.lastSeen) <= m.allowance()
 	s.Quiescent = fresh && len(s.Running) == 0 && m.reported == 0
 	return s
 }

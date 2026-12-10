@@ -260,7 +260,11 @@ func TestMachinesSectionKeepsR677Shape(t *testing.T) {
 	var doc struct {
 		Machines []machineRow `json:"machines"`
 	}
-	if err := json.Unmarshal(serve(h, call{method: "GET", path: "/api/status?sections=machines"}).Body.Bytes(), &doc); err != nil {
+	body := serve(h, call{method: "GET", path: "/api/status?sections=machines"}).Body
+	if strings.Contains(body.String(), `"session":`) {
+		t.Error("status exposed the worker session field")
+	}
+	if err := json.Unmarshal(body.Bytes(), &doc); err != nil {
 		t.Fatal(err)
 	}
 	if len(doc.Machines) != 2 || doc.Machines[0].ID != "gpu-host" {

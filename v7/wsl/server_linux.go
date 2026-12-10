@@ -261,6 +261,9 @@ func (b *Server) Reading(id string, out *Reading) error {
 	attempt, err := p.Reading()
 	out.Attempt = attempt
 	out.Started, _ = p.Started()
+	if tree, ok := p.(interface{ LiveTree() bool }); ok {
+		out.LiveTree = tree.LiveTree()
+	}
 	return err
 }
 

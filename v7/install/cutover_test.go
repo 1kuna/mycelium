@@ -340,8 +340,8 @@ func TestUnitsKeepAttemptsAndHonourLeave(t *testing.T) {
 			t.Errorf("linux unit lacks %s:\n%s", want, unit)
 		}
 	}
-	if s := Plan(linux.Layout, contract.NodeConfig{}); s.Node.Slice != "myce-worker.service" {
-		t.Errorf("slice %q", s.Node.Slice)
+	if s, err := Plan(linux.Layout, contract.NodeConfig{}); err != nil || s.Node.Slice != "myce-worker.service" {
+		t.Errorf("slice %q: %v", s.Node.Slice, err)
 	}
 	mac := Setup{Layout: Layout{Home: "/Users/u", OS: "darwin", Role: "worker"}, Node: contract.NodeConfig{Path: "/opt/homebrew/bin:/usr/bin"}}
 	if p := mac.UnitText(); !strings.Contains(p, "<key>SuccessfulExit</key><false/>") || !strings.Contains(p, "RunAtLoad") ||

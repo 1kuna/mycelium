@@ -1,0 +1,115 @@
+# Attempt custody
+
+A **machine** is the physical capacity ledger. A **session** is one worker
+process. A successor names the session whose durable custody it read. An
+**attempt** is a job and an increasing grant number. A **grant** commits
+resources on one machine. The queue commits a start offer before replying.
+A re-executed worker waits for its first reconciliation before relaunching a
+pre-start record. A **tree** is the process group identified by the runtime's
+durable custody.
+
+## Scope and threat model
+
+Holders of the fleet credential are trusted fleet components. The credential
+already allows submission, cancellation and fleet control, so impersonation
+by a credential holder is out of scope. Worker session IDs stay out of status.
+
+Each machine has one worker. The installer checks the existing service and
+its attempt trees and refuses installation while either is running. Drain or
+leave the worker first, or wait for its jobs to finish and stop the service.
+Reinstalling after quiescence keeps the machine ID when the custody ledger
+survives and assigns a fresh ID when it is gone. A known ID without its
+ledger still receives `machine_custody_missing`. An unrelated session still
+receives `machine_session_conflict` with a retry time while the bound session
+has custody.
+In-service binary upgrades use the existing custody handoff.
+
+| State | Transition |
+| --- | --- |
+| Granted | The planner reserves room. A check-in can offer the grant or the queue can withdraw it while it is unsent. |
+| Offered | The bound session or a successor stages, runs or delivers the same attempt. A lost reply is replayed by attempt number. |
+| Expired | Loss suspends a sent grant's result authority and lets a peer acquire a grant. The original still reserves its machine. |
+| Settled | An outcome, a terminal job decision, the recovery deadline, or a later start offer closes the result fence. No settled attempt can become current again. |
+| Released | The exact custodian accounts for cleanup or the queue withdraws an unsent grant. Release drops the reservation. |
+
+The loss deadline is 75 seconds after the last bound or successor check-in
+arrival, with a full window from listener readiness on restart. Observed
+deploy gaps reached 50 seconds and workers check in every 1–5 seconds. The
+extra 25 seconds covers five slow check-ins. If a majority of two or more
+machines fall silent, allow one more window for a queue-side outage. Loss
+then proceeds within 150 seconds plus the queue tick. Placement freshness
+uses the shorter measured report allowance. Task leases can use the same
+loss transition.
+
+A live proof is a held runtime handle whose process identity was checked.
+A pending result from an observed exit also proves custody. A recovering
+report proves neither. Expiry allows either proof to restore the latest
+offered attempt while any replacement is still unsent. Offering a newer
+start settles the expired attempt in the same transaction, even if the
+reply never reaches the worker. This fence survives later unsent grants and
+queue restarts. Checkpoints and results from the exact expired custodian
+receive `custody_pending` for at most another 75 seconds after expiry. This
+gives the worker a full reconciliation window while giving publication a
+definitive answer even when no peer can run the job. The deadline settles
+the loss and keeps the retry queued. Cancellation closes publication
+immediately. The worker retains its final save and result and publishes
+the save first. Both endpoints check the exact job, attempt, machine and
+session before and after verifying files.
+
+A stop withdraws an unsent grant. No start was offered, so an original
+that proves custody can still return. A maintenance stop recorded on an
+expired offer survives recovery and takes the normal move path with a full
+save grace on return. Once a replacement has been offered, the old grant
+remains fenced and any surviving tree goes through cleanup, with
+cooperative SIGTERM for XPU.
+
+An exact release comes from the owning session or its custody successor.
+They report exact exit and cleanup, a refused launch, or a full custody
+inventory that accounts for a dropped record. A successor with the bound
+session's ledger can rebind immediately across a restart. An unrelated session
+can bind after expiry. Recovering an older attempt still requires proof before
+the first replacement offer and the recovery deadline. A single binding lets
+a restarted worker use the same durable rebind for its inventory, saves and
+results. An unrelated session's omission leaves older reservations held.
+
+After the old ID falls silent and a peer has been offered a replacement
+for every expired hold, `myce leave` can forget the old inventory. Each
+reservation stays associated with its old ID and still requires exact
+release if that identity returns.
+
+Legacy `worker/restart` endings inferred release from a session change.
+Their sent grants keep a reservation and their outcome stays fenced. Legacy
+`machine/lost` rows without the old reconciliation mark also keep a
+reservation. The loader translates a legacy timeout into expiry only when
+it can identify the prior charge and prove no newer offer. For
+`duplicate_reconciled`, the release bit distinguishes an outstanding
+reservation from a completed cleanup. Unsent withdrawals, verified releases,
+and accepted outcomes survive reload.
+
+Expiry leaves usage and retry accounting open while the original can
+return. Restoration continues the original attempt and its runtime clock.
+Closing the expired attempt posts usage through expiry and counts a loss
+when a start was known and no planned stop applies. Expired pre-start grants
+spend no infrastructure retry. If no retry remains, expiry settles the job
+at once. A recovered attempt contributes one observation when it settles.
+The queue commits custody and accounting changes together, uses the injected
+clock, and verifies file bytes outside the queue lock.
+
+## Pipeline task leases
+
+A resident replica's grant tracks its process tree and resources. Each task
+lease inside the replica has its own result fence, keyed by task attempt,
+replica attempt, machine, and session. Committing a replacement task lease
+closes the previous lease's fence in that transaction, even if the pull
+reply is lost. It does not close sibling task fences.
+
+A returning replica's proof identifies the exact replica attempt. It
+allows the queue to reconcile that replica's outstanding task leases one
+by one. An expired lease can resume under the proving session only if the
+task still has that lease and no replacement lease committed. A live proof
+allows a still-held lease to resume. An exit proof can admit a pending
+result for an exact lease that the replica still owns. A committed task
+result or replacement lease stays fenced, including across replica
+recovery. Task output verification rechecks the individual fence before
+commit. Releasing the replica's reservation still requires physical release
+evidence for its tree and devices.

@@ -32,7 +32,7 @@ idle machines take the job.
 | `behind_higher` | mycelium | A higher-ranked job needs the same room first. `hold.detail` names it. |
 | `faster_elsewhere` | mycelium | A faster route is expected to finish it sooner than a free slower one. |
 | `releasing` | mycelium | A stopped attempt is releasing its machine, such as an interactive server yielding your job its turn. |
-| `machine_silent` | mycelium | The only fitting machines missed check-ins. Assigned attempts retain custody until their worker accounts for them. |
+| `machine_silent` | mycelium | The only fitting machines missed check-ins. Assigned attempts keep their numbers through deploy gaps. After 75 seconds without contact, or 150 seconds during widespread silence, a reachable peer can retry from the last accepted checkpoint. |
 | `retrying` | mycelium | Requeued after an attempt ended; the next plan places it. |
 | `waiting_on_upstream` | mycelium | Its `after:` producer isn't accepted yet. Check the producer. |
 | `paused` | you | Resume it when ready, or wait for the pause to expire. |

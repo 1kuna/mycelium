@@ -40,7 +40,6 @@ type Config struct {
 	// submitted; keyed bindings imported from r6.77 are matched by it.
 	LegacyFingerprint func(contract.Spec) string
 	FileRetention     time.Duration // default 72h; 0 keeps everything
-	RestartGrace      time.Duration // wait for reports before marking workers silent after a restart
 	StoreHost         string        // worker colocated with the queue file store
 	StoreVolume       func() string // cached filesystem identity; no I/O under q.mu
 	StoreDemand       func() uint64 // atomic read of upload admission demand
@@ -121,11 +120,6 @@ func Open(cfg Config) (*Queue, error) {
 	if cfg.FileRetention < 0 {
 		cfg.FileRetention = DefaultFileRetention
 	}
-	if cfg.RestartGrace <= 0 {
-		// After a restart no machine's period is known: wait three of the
-		// longest periods the queue asks for before declaring anyone lost.
-		cfg.RestartGrace = minAllowance
-	}
 	if err := claimStateRoot(filepath.Dir(cfg.DB), filepath.Base(cfg.DB)); err != nil {
 		return nil, err
 	}
@@ -140,6 +134,10 @@ func Open(cfg Config) (*Queue, error) {
 		exts: map[string]contract.Extension{}, usage: map[string]store.Use{},
 		condemned: map[string]bool{}, fence: map[string]uint64{},
 		subs: map[*subscriber]bool{}, contacts: map[string]machineContact{},
+	}
+	if err := q.migrateCustody(); err != nil {
+		db.Close()
+		return nil, err
 	}
 	if err := q.load(); err != nil {
 		db.Close()
@@ -272,22 +270,6 @@ func (q *Queue) load() error {
 		if err := tx.Attempts("live=1", nil, func(a *store.Attempt) error { q.attempts[store.AttemptID(a.Ref)] = a; return nil }); err != nil {
 			return err
 		}
-		// Older queues could record release on session change despite a
-		// live report. Reopen that custody until the worker accounts for it.
-		for id, j := range q.jobs {
-			if j.Attempt == 0 {
-				continue
-			}
-			if err := tx.Attempts("job = ? AND live = 0", []any{id}, func(a *store.Attempt) error {
-				if legacyLoss(a) {
-					a.Released = false
-					q.attempts[store.AttemptID(a.Ref)] = a
-				}
-				return nil
-			}); err != nil {
-				return err
-			}
-		}
 		if err := tx.Scan(store.Machines, "", nil, func(_ string, data []byte) error {
 			m := &machine{}
 			if err := json.Unmarshal(data, &m.rec); err != nil {
@@ -411,6 +393,7 @@ type txn struct {
 	machines        map[string]*store.Machine
 	order           []string // job IDs in first-touch order
 	extra           []func(*store.Tx) error
+	usage           map[string]store.Use
 	obs             []contract.Observation
 	see             []contract.FileRef
 	pieces          map[string]accepted   // parent -> its succeeded pieces after this write
@@ -423,7 +406,7 @@ type txn struct {
 // tx runs fn and commits its changes. The caller holds q.mu.
 func (q *Queue) tx(fn func(w *txn) error) error {
 	w := &txn{q: q, now: q.clock.Now(), jobs: map[string]*store.Job{}, before: map[string]contract.JobState{},
-		attempts: map[string]*store.Attempt{}, machines: map[string]*store.Machine{}, notes: map[string]string{}, pieces: map[string]accepted{}}
+		attempts: map[string]*store.Attempt{}, machines: map[string]*store.Machine{}, notes: map[string]string{}, pieces: map[string]accepted{}, usage: map[string]store.Use{}}
 	if err := fn(w); err != nil {
 		return err
 	}
@@ -497,7 +480,7 @@ func (w *txn) note(job, reason string) { w.notes[job] = reason }
 
 func (w *txn) commit() error {
 	q := w.q
-	if len(w.jobs)+len(w.attempts)+len(w.machines)+len(w.extra)+len(w.obs)+len(w.see) == 0 {
+	if len(w.jobs)+len(w.attempts)+len(w.machines)+len(w.extra)+len(w.obs)+len(w.see)+len(w.usage) == 0 {
 		return nil
 	}
 	_, err := q.db.Write(func(tx *store.Tx) error {
@@ -524,6 +507,11 @@ func (w *txn) commit() error {
 		}
 		for _, m := range w.machines {
 			if err := tx.PutMachine(m); err != nil {
+				return err
+			}
+		}
+		for project, usage := range w.usage {
+			if err := tx.Put(store.Usage, project, usage); err != nil {
 				return err
 			}
 		}
@@ -580,6 +568,9 @@ func (w *txn) commit() error {
 			q.machines[id] = &machine{rec: *m}
 		}
 		q.bindContact(m)
+	}
+	for project, usage := range w.usage {
+		q.usage[project] = usage
 	}
 	q.obs = append(q.obs, w.obs...)
 	if w.kick || len(w.jobs)+len(w.attempts) > 0 {

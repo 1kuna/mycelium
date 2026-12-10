@@ -230,7 +230,7 @@ func TestPlannerSharedGrantLaunches(t *testing.T) {
 	held := contract.RunningAttempt{Ref: contract.AttemptRef{Job: "low", Attempt: 1}, Machine: "m", Devices: []string{"fake:0"}, Cores: 2,
 		Expected: map[string]uint64{"ram": 4 * gib, "fake:0": 8 * gib}, StartedAt: now.Add(-10 * time.Minute), Class: "experiment"}
 	low.State, low.Running = contract.StateRunning, &held
-	m := contract.MachineView{ID: "m", Session: "s", Role: "node", Fresh: true, Lending: true, Running: []contract.RunningAttempt{held},
+	m := contract.MachineView{ID: "m", Role: "node", Fresh: true, Lending: true, Running: []contract.RunningAttempt{held},
 		Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "fake"}, MemoryLayout: "discrete"},
 			LogicalCPUs: 8, RAMBytes: 64 * gib, Chassis: "server", Devices: []contract.Device{{ID: "fake:0", Platform: "fake", MemoryBytes: 24 * gib}}},
 		Sample: contract.Sample{At: now, FreeCPUs: 6,
@@ -559,23 +559,34 @@ func TestRestartPublishesAdoptedExitsFinalSave(t *testing.T) {
 	live := h.runner.proc(0)
 	h.runner.adopt[ref1] = live
 	h.restart()
-	// The job's save on its way out, then its exit, before any check-in.
-	dir := attemptDirs(h.root, "job-1-1").Checkpoint
-	state := []byte(`{"step": 9}`)
-	if err := os.MkdirAll(dir+"/generation-9", 0o700); err != nil {
-		t.Fatal(err)
-	}
-	os.WriteFile(dir+"/generation-9/state.json", state, 0o600)
-	marker := fmt.Sprintf(`{"protocol":%q,"myce_checkpoint":{"generation":9,"files":{"generation-9/state.json":{"sha256":%q,"size_bytes":%d}}}}`,
-		contract.CheckpointProtocolFiles, h.xfer.ref(string(state)).SHA256, len(state))
-	os.WriteFile(dir+"/"+contract.CheckpointMarker, []byte(marker), 0o600)
+	// The job writes its final save and exits before reconciliation.
+	dir := h.runner.spec(0).Dirs.Checkpoint
+	writeGeneration(t, h, dir, 9, []byte(`{"step": 9}`))
 	live.exit(contract.Exit{Code: 0})
 	for deadline := time.Now().Add(5 * time.Second); !h.phase(ref1, contract.PhaseExited)(); time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("the adopted exit was not seen")
 		}
 	}
-	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+	if got := h.ev.all(); slices.Contains(got, "checkpoint pending") || slices.Contains(got, "complete") {
+		t.Fatalf("published before full rebind: %v", got)
+	}
+	h.api.mu.Lock()
+	h.api.pendingCheckpoint = true
+	h.api.mu.Unlock()
+	h.cycle()
+	h.until(func() bool { return slices.Contains(h.ev.all(), "checkpoint pending") }, false)
+	if _, ok := h.api.result(); ok {
+		t.Fatal("result overtook the pending final checkpoint")
+	}
+	h.api.mu.Lock()
+	h.api.pendingCheckpoint = false
+	h.api.mu.Unlock()
+	h.until(func() bool { return slices.Contains(h.ev.all(), "complete") }, true)
+	trace := h.ev.all()
+	if save, result := slices.Index(trace, "save"), slices.Index(trace, "complete"); save < 0 || save >= result {
+		t.Fatalf("final save did not precede the result: %v", trace)
+	}
 	res, _ := h.api.result()
 	h.api.mu.Lock()
 	saves := h.api.saves
@@ -798,6 +809,7 @@ func TestStaleStopsAndPreserves(t *testing.T) {
 	for _, xpu := range []bool{false, true} {
 		t.Run(fmt.Sprint("xpu=", xpu), func(t *testing.T) {
 			h := newHarness(t)
+			h.api.custodyProofs = xpu
 			h.w.mu.Lock()
 			h.w.inventory.Devices = append(h.w.inventory.Devices, contract.Device{ID: "fake:1", Platform: "fake", Selector: "1"})
 			h.w.mu.Unlock()
@@ -810,7 +822,7 @@ func TestStaleStopsAndPreserves(t *testing.T) {
 			h.cycle()
 			h.until(h.phase(ref1, contract.PhaseRunning), false)
 			root := h.runner.spec(0).Dirs.Root
-			h.api.push(contract.CheckinReply{Stale: []contract.AttemptRef{ref1}})
+			h.api.push(contract.CheckinReply{Stale: []contract.AttemptRef{ref1}, CustodyProofs: xpu})
 			h.cycle()
 			p := h.runner.proc(0)
 			term, killed, _, _ := p.state()
@@ -837,7 +849,17 @@ func TestStaleStopsAndPreserves(t *testing.T) {
 				if _, err := os.Stat(root); err != nil {
 					t.Fatal("cleaned before the XPU tree exited")
 				}
+				h.api.setOffline(true)
 				p.exit(contract.Exit{Code: 0})
+				h.until(h.phase(ref1, contract.PhaseReleased), false)
+				// Restart after cooperative exit but before the queue can
+				// acknowledge release. The record must survive re-exec.
+				h.restart()
+				h.api.setOffline(false)
+				h.cycle()
+				if r, ok := h.report(ref1); !ok || r.Phase != contract.PhaseReleased {
+					t.Fatalf("lost release evidence on re-exec: %+v", r)
+				}
 			}
 			h.until(h.gone(ref1), false)
 			if _, err := os.Stat(root); err != nil {

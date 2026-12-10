@@ -20,6 +20,7 @@ import (
 type Runner struct {
 	Native contract.Runner
 	Guest  *Client
+	Clock  contract.Clock
 }
 
 func (r *Runner) Start(ctx context.Context, local contract.ProcessSpec) (contract.Process, error) {
@@ -86,6 +87,7 @@ func (r *Runner) Exited(c contract.Custody) bool {
 
 type process struct {
 	conn     *Client
+	clock    contract.Clock
 	id       string
 	custody  contract.Custody
 	finished chan struct{}
@@ -94,10 +96,11 @@ type process struct {
 	mu      sync.Mutex
 	started time.Time
 	last    contract.AttemptReading
+	liveAt  time.Time // freshness of the bridge's exact process proof
 }
 
 func (r *Runner) process(c contract.Custody, id string, logs io.Writer, from int64) *process {
-	p := &process{conn: r.Guest, id: id, custody: c, finished: make(chan struct{})}
+	p := &process{conn: r.Guest, clock: r.Clock, id: id, custody: c, finished: make(chan struct{})}
 	go p.watch(logs, from)
 	return p
 }
@@ -182,6 +185,14 @@ func (p *process) Started() (time.Time, bool) {
 	return p.started, !p.started.IsZero()
 }
 
+// LiveTree uses the proof obtained with the latest guest reading, so
+// building a check-in does not wait on the bridge under the worker lock.
+func (p *process) LiveTree() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.liveAt.IsZero() && p.clock.Now().Sub(p.liveAt) <= time.Second
+}
+
 func (p *process) Reading() (contract.AttemptReading, error) {
 	select {
 	case <-p.finished:
@@ -191,6 +202,7 @@ func (p *process) Reading() (contract.AttemptReading, error) {
 	ctx, cancel := context.WithTimeout(p.conn.lifetime, time.Second)
 	defer cancel()
 	var reading Reading
+	at := p.clock.Now()
 	if err := p.conn.Call(ctx, "Reading", p.id, &reading); err != nil {
 		return contract.AttemptReading{Ref: p.Ref()}, err
 	}
@@ -201,6 +213,11 @@ func (p *process) Reading() (contract.AttemptReading, error) {
 	}
 	p.mu.Lock()
 	p.started, p.last = reading.Started, reading.Attempt
+	if reading.LiveTree {
+		p.liveAt = at
+	} else {
+		p.liveAt = time.Time{}
+	}
 	p.mu.Unlock()
 	return reading.Attempt, nil
 }

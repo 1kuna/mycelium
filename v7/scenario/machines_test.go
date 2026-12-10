@@ -614,8 +614,8 @@ func TestCustody(t *testing.T) {
 	t.Run("a second worker on one machine is refused", func(t *testing.T) {
 		f := newFleet(t, cpuBox)
 		m := f.machine("cpu-a")
-		twin := &machine{f: f, id: m.id, session: "twin", k: m.k, c: f.c, online: true, attempts: map[contract.AttemptRef]*held{}}
-		if _, err := twin.tryCheckin(); code(err) != "machine_session_conflict" {
+		twin := &machine{f: f, id: m.id, session: "twin", prev: "other-ledger", k: m.k, c: f.c, online: true, attempts: map[contract.AttemptRef]*held{}}
+		if _, err := twin.tryCheckin(); code(err) != contract.CodeMachineSessionConflict {
 			t.Fatalf("twin: %v", err)
 		}
 	})

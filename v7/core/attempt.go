@@ -21,6 +21,22 @@ const (
 	otherLosses       = 3
 )
 
+func lossExhausted(j *store.Job) bool {
+	if j.Spec.Class == "production" {
+		return j.InfraRetries >= productionRetries
+	}
+	return j.Losses+1 >= otherLosses
+}
+
+func recordLoss(j *store.Job) bool {
+	exhausted := lossExhausted(j)
+	j.Losses++
+	if j.Spec.Class == "production" && !exhausted {
+		j.InfraRetries++
+	}
+	return exhausted
+}
+
 const usageHalfLife = 24 * time.Hour
 
 // priorityStop reports stops that count toward the two-stop guard.
@@ -34,8 +50,16 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if a.EndedAt != nil {
 		return
 	}
-	a.EndedAt, a.Outcome, a.Cause = tptr(w.now), outcome, cause
-	j := w.job(a.Ref.Job)
+	ended := w.now
+	expired := a.ExpiredAt != nil
+	if expired {
+		ended = *a.ExpiredAt
+	}
+	a.EndedAt, a.Outcome, a.Cause = tptr(ended), outcome, cause
+	var j *store.Job
+	if !expired || w.view(a.Ref.Job) != nil {
+		j = w.job(a.Ref.Job)
+	}
 	if j == nil {
 		return
 	}
@@ -55,7 +79,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			w.recordCapacity(contract.CapacityMiss{At: w.now, Machine: a.Machine, Job: j.ID, Cause: blocker, Refusal: refusal})
 		}
 	}
-	o := contract.Observation{Job: j.ID, Work: q.work(j), Variant: a.VariantKey, Machine: a.Machine, At: w.now, Outcome: outcome}
+	o := contract.Observation{Job: j.ID, Work: q.work(j), Variant: a.VariantKey, Machine: a.Machine, At: ended, Outcome: outcome}
 	if m := q.machines[a.Machine]; m != nil {
 		o.Platform, o.Fingerprint = m.rec.Inventory.KindFor(a.Target), m.rec.Inventory.Fingerprint
 		var stoppedAt time.Time
@@ -73,7 +97,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			a.MemoryAtStop = res.MemoryAtStop
 		}
 	} else if a.StartedAt != nil {
-		o.Run = w.now.Sub(*a.StartedAt)
+		o.Run = ended.Sub(*a.StartedAt)
 	}
 	if len(o.Peaks) > 0 {
 		o.MemoryWork = memoryWork(j)
@@ -85,6 +109,12 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	excludeUnprovenMemoryStop(&o, a)
 	w.obs = append(w.obs, o)
 	q.chargeUsage(w, j.Spec.Project, a, o.Run)
+	if expired {
+		if a.StartedAt != nil && outcome == contract.OutcomeHostFault {
+			recordLoss(j)
+		}
+		return
+	}
 	if j.Attempt != a.Ref.Attempt || j.State.Terminal() {
 		return
 	}
@@ -132,18 +162,10 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		}
 		q.finish(w, j, contract.StateFailed, "command_failed", "the command failed")
 	case outcome == contract.OutcomeHostFault && a.StartedAt != nil:
-		j.Losses++
 		j.Cause = cause
-		budget := j.Losses >= otherLosses
-		if j.Spec.Class == "production" {
-			budget = j.InfraRetries >= productionRetries
-		}
-		if budget {
+		if recordLoss(j) {
 			q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "infrastructure retries exhausted after "+causeText(cause))
 			return
-		}
-		if j.Spec.Class == "production" {
-			j.InfraRetries++
 		}
 		q.requeue(w, j, "lost: "+causeText(cause))
 	case outcome == contract.OutcomePlanned && a.Stop != nil && a.Stop.Cause == contract.StopPause && j.Pause != nil:
@@ -214,15 +236,21 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 	if j.Checkpoint != nil {
 		w.see = append(w.see, append(refs(j.Checkpoint.Files), j.Checkpoint.Marker)...)
 	}
-	for _, a := range q.attempts {
+	for id, a := range q.attempts {
 		if a.Ref.Job == j.ID {
+			if a.ExpiredAt != nil && a.EndedAt == nil {
+				q.settleExpiry(w, w.attempt(id))
+			}
 			w.see = append(w.see, refs(a.Kept)...)
 		}
 	}
 	// A failed job's live attempt still stops through the move path.
 	if state != contract.StateSucceeded {
-		if a := w.attempt(store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})); a != nil && a.EndedAt == nil && a.Stop == nil {
+		if a := w.attempt(store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})); a != nil && a.Executable() && a.Stop == nil {
 			a.Stop = &store.StopOrder{Cause: contract.StopCancel, At: w.now, Grace: q.window(a.Machine)}
+			if a.Unsent {
+				q.releaseAttempt(w, a, nil)
+			}
 		}
 	}
 	// A finished fan-out leaves memory with its tally; whether any piece
@@ -633,10 +661,18 @@ func (q *Queue) chargeUsage(w *txn, project string, a *store.Attempt, run time.D
 	if run <= 0 {
 		return
 	}
-	u := decay(q.usage[project], w.now)
-	u.Seconds += run.Seconds() * float64(max(1, len(a.Devices)))
-	q.usage[project] = u
-	w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Put(store.Usage, project, u) })
+	u, ok := w.usage[project]
+	if !ok {
+		u = q.usage[project]
+	}
+	u = decay(u, w.now)
+	charge := decay(store.Use{At: *a.EndedAt, Seconds: slotSeconds(a, run)}, w.now)
+	u.Seconds += charge.Seconds
+	w.usage[project] = u
+}
+
+func slotSeconds(a *store.Attempt, run time.Duration) float64 {
+	return run.Seconds() * float64(max(1, len(a.Devices)))
 }
 
 func decay(u store.Use, now time.Time) store.Use {
@@ -696,8 +732,16 @@ func (q *Queue) cancel(w *txn, j *store.Job, why string) {
 		if a.Ref.Job != j.ID {
 			continue
 		}
-		if wa := w.attempt(store.AttemptID(a.Ref)); wa.EndedAt == nil && (wa.Stop == nil || wa.Stop.Cause != contract.StopCancel) {
+		wa := w.attempt(store.AttemptID(a.Ref))
+		switch {
+		case wa.ExpiredAt != nil && wa.EndedAt == nil:
+			wa.Stop = &store.StopOrder{Cause: contract.StopCancel, At: w.now}
+			q.settleExpiry(w, wa)
+		case wa.Executable() && (wa.Stop == nil || wa.Stop.Cause != contract.StopCancel):
 			wa.Stop = &store.StopOrder{Cause: contract.StopCancel, At: w.now, Grace: q.window(wa.Machine)}
+			if wa.Unsent {
+				q.releaseAttempt(w, wa, nil)
+			}
 		}
 	}
 	for _, id := range w.liveChildren(j) {
@@ -723,5 +767,5 @@ func (q *Queue) window(machine string) time.Duration {
 	if m := q.machines[machine]; m != nil {
 		return m.allowance()
 	}
-	return minAllowance
+	return 3 * idlePeriod
 }

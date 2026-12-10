@@ -121,6 +121,7 @@ type worker struct {
 	memoryAt      time.Time // when the last memory reading finished on this clock
 	owners        ownersPeak
 	period        time.Duration
+	custodyProofs bool   // learned from a successful queue check-in
 	prevSession   string // the session the queue last bound; reported until a check-in carrying it succeeds
 	saved         bool   // this session is on disk for the next worker process
 	tried         string // release version last tried, so a failing upgrade isn't retried every check-in
@@ -446,6 +447,7 @@ func (w *worker) cycle(ctx context.Context) {
 	}
 	w.blockedSaid = false
 	w.mu.Lock()
+	w.custodyProofs = reply.CustodyProofs
 	if c.Inventory != nil {
 		w.sentInv = true
 	}
@@ -459,7 +461,7 @@ func (w *worker) cycle(ctx context.Context) {
 		// The next worker process on this machine (an upgrade's exec, a
 		// restart) names this session and takes over at once, instead of
 		// being refused as a second worker for the whole allowance.
-		w.saved = os.WriteFile(sessionPath(w.cfg.Node.StateRoot), []byte(w.session), 0o600) == nil
+		w.saved = writeAtomic(sessionPath(w.cfg.Node.StateRoot), []byte(w.session)) == nil
 	}
 	if reply.Period > 0 {
 		w.period = reply.Period
@@ -475,6 +477,14 @@ func (w *worker) cycle(ctx context.Context) {
 			}
 			if err := removeRecord(w.cfg.Node.StateRoot, r.Ref); err != nil {
 				log.Printf("worker: %v: remove acknowledged deletion record: %v", r.Ref, err)
+				continue
+			}
+		} else if reply.CustodyProofs && !slices.Contains(reply.ReleaseAcks, r.Ref) {
+			continue
+		}
+		if a := w.attempts[r.Ref]; r.Deletion == nil && a != nil && (a.rec.Released || a.recoveredHold == nil && a.rec.Custody != nil && a.rec.Result == nil) {
+			if err := removeRecord(w.cfg.Node.StateRoot, r.Ref); err != nil {
+				log.Printf("worker: %v: remove released custody: %v", r.Ref, err)
 				continue
 			}
 		}
@@ -583,6 +593,9 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		a          *attempt
 		progress   *contract.ProgressReport
 		checkpoint *contract.FileCheckpoint
+	}
+	if full {
+		w.checkRecoveredExits()
 	}
 	w.mu.Lock()
 	idle, generation := len(w.attempts) == 0, w.owners.generation
@@ -740,7 +753,13 @@ func (w *worker) checkin() contract.Checkin {
 		c.Inventory = &inv
 	}
 	for _, a := range w.attempts {
-		c.Attempts = append(c.Attempts, a.report())
+		r := a.report()
+		if w.custodyProofs {
+			if p, ok := a.proc.(interface{ LiveTree() bool }); ok && a.live() {
+				r.LiveTree = p.LiveTree()
+			}
+		}
+		c.Attempts = append(c.Attempts, r)
 	}
 	slices.SortFunc(c.Attempts, func(x, y contract.AttemptReport) int { return compareRef(x.Ref, y.Ref) })
 	return c
@@ -848,7 +867,7 @@ func (w *worker) apply(reply contract.CheckinReply) {
 	defer w.mu.Unlock()
 	for _, ref := range reply.Stale {
 		if a := w.attempts[ref]; a != nil {
-			w.abandonLocked(a, false)
+			w.abandonLocked(a, reply.CustodyProofs)
 		}
 	}
 	for _, d := range reply.Directives {
