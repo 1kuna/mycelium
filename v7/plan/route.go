@@ -231,9 +231,12 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 	if cards, ok := m.fit(r, nil); ok {
 		r.fits, r.devices, r.start, r.known = true, cards, p.now, true
 	} else if r.start, r.devices, g, r.known = p.earliest(r); !r.known {
-		nonInteractive := func(h *holder) bool { return !p.immovableInteractive(r, h) }
+		nonInteractive := func(h *holder) bool { return !h.unconfirmedCustody() && !p.immovableInteractive(r, h) }
 		cards, reach := m.fit(r, nonInteractive)
 		if !reach {
+			if r.block = p.custodyBlock(r, nonInteractive); r.block != nil {
+				return r
+			}
 			by := p.soon(m)
 			detail := short(r)
 			if ids := p.interactiveResidents(r); len(ids) > 0 {
@@ -256,6 +259,34 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 	}
 	r.fence, r.backfill = p.fenceOf(r, g)
 	return r
+}
+
+// custodyBlock names the reservations a route needs released by their
+// custodian. The counterfactual identifies the blockers without promising a
+// start time or fencing the capacity of a route that may never open.
+func (p *pass) custodyBlock(r *route, other gone) *contract.Reason {
+	var holds []*holder
+	for _, h := range r.m.holders {
+		if h.unconfirmedCustody() {
+			holds = append(holds, h)
+		}
+	}
+	if len(holds) == 0 {
+		return nil
+	}
+	slices.SortFunc(holds, func(a, b *holder) int {
+		return cmp.Or(strings.Compare(a.a.Ref.Job, b.a.Ref.Job), cmp.Compare(a.a.Ref.Attempt, b.a.Ref.Attempt))
+	})
+	blockers, ok := r.m.release(r, other, holds)
+	if !ok {
+		return nil
+	}
+	refs := make([]string, 0, len(blockers))
+	for _, h := range blockers {
+		refs = append(refs, fmt.Sprintf("%s/%d", h.a.Ref.Job, h.a.Ref.Attempt))
+	}
+	b := p.reason(contract.ReasonCustodyUnconfirmed, r.m.v.ID, nil, "previous attempts "+strings.Join(refs, ", "))
+	return &b
 }
 
 // sizeDevices determines the viable width and physical candidates before

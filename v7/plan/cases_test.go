@@ -502,6 +502,43 @@ func TestMakingRoomStopsOnlyWorkTheBeneficiaryCanUse(t *testing.T) {
 	}
 }
 
+func TestUnconfirmedCustodyKeepsItsCardWithoutFencingRelease(t *testing.T) {
+	m := node("a", 32, 128, card{"xpu:0", "xpu", 32}, card{"xpu:1", "xpu", 32})
+	m.Allowance = 15 * time.Second
+	m.Running = append(m.Running, contract.RunningAttempt{
+		Ref: contract.AttemptRef{Job: "previous", Attempt: 2}, Machine: m.ID,
+		Devices: []string{"xpu:0"}, Whole: true, Expected: map[string]uint64{"ram": 4 * gb},
+		Stopping: true, Inactive: true, UnconfirmedCustody: true,
+	})
+	other := cardJob("other", "xpu", 1, 2, 8, 20)
+	run(&m, &other, t0.Add(-time.Hour), "xpu:1")
+	head := cardJob("head", "xpu", 1, 2, 8, 20)
+	head.Class, head.PinDevice = "production", "xpu:0"
+	s := snapshot([]contract.MachineView{m}, other, head)
+	for _, age := range []time.Duration{0, 30 * time.Minute} {
+		s.Now = t0.Add(age)
+		p := planChecked(t, s)
+		r := p.Reasons[head.ID]
+		if r.Code != contract.ReasonCustodyUnconfirmed || r.Owner != contract.OwnerOperator || r.By != nil ||
+			r.Machine != m.ID || !strings.Contains(r.Detail, "previous/2") ||
+			len(p.Fences) != 0 || len(p.Starts) != 0 || len(p.Stops) != 0 {
+			t.Fatalf("after %s: reason %+v, starts %+v, stops %+v, fences %+v", age, r, p.Starts, p.Stops, p.Fences)
+		}
+	}
+	head.PinDevice = ""
+	p := planChecked(t, snapshot([]contract.MachineView{m}, other, head))
+	if len(p.Stops) != 1 || p.Stops[0].Ref.Job != other.ID || p.Stops[0].For != head.ID ||
+		p.Reasons[head.ID].Code != contract.ReasonReleasing || len(p.Starts) != 0 {
+		t.Fatalf("production should reclaim the other card: stops %+v, reasons %+v, starts %+v", p.Stops, p.Reasons, p.Starts)
+	}
+	m.Running = m.Running[1:]
+	head.PinDevice = "xpu:0"
+	p = planChecked(t, snapshot([]contract.MachineView{m}, other, head))
+	if st := startOf(p, head.ID); st == nil || !slices.Equal(st.Devices, []string{"xpu:0"}) || len(p.Stops) != 0 {
+		t.Fatalf("start after exact release: %+v, stops %+v", st, p.Stops)
+	}
+}
+
 // MY-30: making room picks the fewest stops across every card the
 // beneficiary can use. Two measured 8 GiB holders share cuda:0 and one
 // measured 16 GiB holder is on cuda:1; a 20 GiB production job can use

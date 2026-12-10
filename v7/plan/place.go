@@ -370,7 +370,7 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 		if r.fence != nil || r.startable() {
 			continue
 		}
-		pending := func(h *holder) bool { return h.stopping }
+		pending := (*holder).releasing
 		var cands []*holder
 		var causes []contract.StopCause
 		for _, h := range r.m.holders {
@@ -409,21 +409,17 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 		grace = max(grace, p.stop(h, best.causes[i], j.v.ID))
 	}
 	for _, h := range best.r.m.holders {
-		if h.stopping && h.job != nil && h.a != nil {
+		if h.releasing() && h.job != nil && h.a != nil {
 			grace = max(grace, p.grace(h.job.v, h.a.Machine))
 		}
 	}
 	r := best.r
-	victims := map[*holder]bool{}
-	for _, h := range best.victims {
-		victims[h] = true
-	}
-	r.devices, _ = r.m.fit(r, func(h *holder) bool { return h.stopping || victims[h] })
+	r.devices, _ = r.m.fit(r, (*holder).releasing)
 	detail := ""
 	if slices.Contains(best.causes, contract.StopInteractiveTurn) || j.v.InteractiveTurn == r.m.v.ID {
 		detail = "interactive work yielding to waiting batch work"
 	}
-	p.head(j, r, contract.ReasonReleasing, p.now.Add(grace+r.m.v.Allowance), false, func(h *holder) bool { return h.stopping }, detail)
+	p.head(j, r, contract.ReasonReleasing, p.now.Add(grace+r.m.v.Allowance), false, (*holder).releasing, detail)
 	return true
 }
 

@@ -149,6 +149,18 @@ func TestOkHeadline(t *testing.T) {
 	}
 }
 
+func TestCompactStatusCountsPendingReleasesSeparately(t *testing.T) {
+	v := statusFixture()
+	v.Machines[0].Running = append(v.Machines[0].Running,
+		contract.RunningAttempt{Launching: true},
+		contract.RunningAttempt{Inactive: true, UnconfirmedCustody: true},
+		contract.RunningAttempt{Inactive: true})
+	m := Status(v, nil).Machines[0]
+	if m.Running != 1 || m.ReleasePending != 2 || m.State != "busy" {
+		t.Fatalf("compact machine status = %+v", m)
+	}
+}
+
 func TestStatusQueries(t *testing.T) {
 	f := newFake()
 	f.view = statusFixture()
