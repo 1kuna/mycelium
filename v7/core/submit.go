@@ -21,7 +21,6 @@ import (
 var (
 	keyPattern   = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 	piecePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
-	classes      = []string{"production", "interactive", "deadline", "experiment", "ci", "test", "batch", "rollout", "eval"}
 	priorities   = []string{"production", "deadline", "experiment"}
 	platforms    = []string{"cuda", "xpu", "metal", "cpu", "fake"}
 )
@@ -119,6 +118,9 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 			}
 			j := q.createJobs(w, jobs)
 			id = j.ID
+			w.extra = append(w.extra, func(tx *store.Tx) error {
+				return enqueueSubmissionDeliveries(tx, j)
+			})
 			if spec.SubmissionKey != "" {
 				w.extra = append(w.extra, func(tx *store.Tx) error {
 					return tx.PutSubmission(&store.Submission{Project: spec.Project, Key: spec.SubmissionKey, Fingerprint: fp, Job: id})
@@ -513,6 +515,7 @@ func normalizeClass(s *contract.Spec) error {
 	if s.Class == "" {
 		s.Class = "experiment"
 	}
+	classes := contract.JobClasses()
 	if !slices.Contains(classes, s.Class) {
 		return fieldErr("job_class_invalid", "class", "class must be one of "+strings.Join(classes, ", "))
 	}

@@ -738,6 +738,14 @@ func events(c store.Commit) []contract.Event {
 			e.Kind = "policy"
 		case store.Receivers:
 			e.Kind = "receiver" // no name: the URL is a secret and the row says nothing else
+		case store.SubmissionDeliveries:
+			// A first write wakes delivery. Outcome updates and acknowledgement
+			// deletes need no wake; the sender already tracks their retries.
+			var delivery contract.SubmissionDelivery
+			if ch.Op != "put" || json.Unmarshal(ch.Data, &delivery) != nil || delivery.Outcome.Failures != 0 {
+				continue
+			}
+			e.Kind = "submission"
 		default:
 			continue
 		}

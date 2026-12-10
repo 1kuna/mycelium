@@ -35,6 +35,8 @@ const (
 	Settings    = "settings"
 	Policies    = "policy"
 	Usage       = "usage"
+
+	SubmissionDeliveries = "submission_deliveries"
 )
 
 // Append-only tables: rows get a rising number and are never rewritten.
@@ -57,6 +59,8 @@ var keyed = map[string][]string{
 	Settings:    nil,
 	Policies:    nil,
 	Usage:       nil,
+
+	SubmissionDeliveries: nil,
 }
 
 var appended = map[string][]string{

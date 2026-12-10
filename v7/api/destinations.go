@@ -135,7 +135,7 @@ type webhookEvent struct {
 
 // post delivers one event and returns "" or a public failure code. The
 // receiver URL never appears in what it returns.
-func (d destinations) post(ctx context.Context, receiver string, e webhookEvent) string {
+func (d destinations) post(ctx context.Context, receiver string, e any) string {
 	if d.check(receiver) != nil {
 		return errDenied.Error()
 	}

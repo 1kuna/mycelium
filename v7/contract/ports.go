@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"time"
 )
 
@@ -38,6 +39,8 @@ type Queue interface {
 	Extensions(ctx context.Context) ([]Extension, error)
 	SetReceiver(ctx context.Context, project, name string, r Receiver) error
 	Receiver(ctx context.Context, project, name string) (Receiver, error)
+	PendingSubmissions(ctx context.Context) ([]SubmissionDelivery, error)
+	RecordSubmissionDelivery(ctx context.Context, id string, result WebhookOutcome) error
 
 	// Machines.
 	Leave(ctx context.Context, machine string, now bool) (waitingForNonResumable bool, err error)
@@ -97,7 +100,7 @@ type View struct {
 type Event struct {
 	Seq      uint64    `json:"seq"`
 	At       time.Time `json:"at"`
-	Kind     string    `json:"kind"` // job | machine | alert | policy | receiver
+	Kind     string    `json:"kind"` // job | machine | alert | policy | receiver | submission
 	Job      string    `json:"job,omitempty"`
 	State    JobState  `json:"state,omitempty"`
 	Revision uint64    `json:"revision,omitempty"`
@@ -105,11 +108,60 @@ type Event struct {
 }
 
 type Receiver struct {
-	URL string `json:"url"`
+	URL   string `json:"url"`
+	Event string `json:"event,omitempty"` // completed (default) | submitted
+	Class string `json:"class,omitempty"` // submitted only; empty matches every class
 	// Registration is set by the queue on every successful registration,
-	// the same URL included: completions that ran out of attempts against
+	// the same URL included: deliveries that ran out of attempts against
 	// an earlier registration are delivered again to this one.
 	Registration string `json:"registration,omitempty"`
+}
+
+const EventSubmitted = "submitted"
+
+func (r Receiver) ValidSubscription() bool {
+	switch r.Event {
+	case "", "completed":
+		return r.Class == ""
+	case EventSubmitted:
+		return r.Class == "" || slices.Contains(JobClasses(), r.Class)
+	default:
+		return false
+	}
+}
+
+func (r Receiver) MatchesSubmission(class string) bool {
+	return r.Event == EventSubmitted && (r.Class == "" || r.Class == class)
+}
+
+// JobClasses returns the classes accepted on a job spec or subscription.
+func JobClasses() []string {
+	return []string{"production", "interactive", "deadline", "experiment", "ci", "test", "batch", "rollout", "eval"}
+}
+
+// SubmissionWebhook is the entire public payload for a committed submission.
+type SubmissionWebhook struct {
+	ID          string    `json:"delivery_id"`
+	Event       string    `json:"event"`
+	JobID       string    `json:"job_id"`
+	Key         string    `json:"key"`
+	Project     string    `json:"project"`
+	Class       string    `json:"class"`
+	SubmittedAt time.Time `json:"submitted_at"`
+}
+
+// SubmissionDelivery is a durable obligation to a named receiver.
+type SubmissionDelivery struct {
+	Payload      SubmissionWebhook `json:"payload"`
+	ReceiverName string            `json:"receiver"`
+	Outcome      WebhookOutcome    `json:"outcome"`
+}
+
+type WebhookOutcome struct {
+	Delivered bool   `json:"delivered,omitempty"`
+	Failures  int    `json:"failures,omitempty"`
+	Error     string `json:"error,omitempty"`
+	Receiver  string `json:"receiver,omitempty"` // digest of the registration the failures were against
 }
 
 type HostOff struct {

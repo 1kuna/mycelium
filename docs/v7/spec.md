@@ -417,6 +417,17 @@ maintenance:
   before the next POST, so a restart resends only a POST whose
   acknowledgement the queue had not yet saved when it died; exactly once
   over HTTP is not on offer (neither did r6.77 offer it).
+- Submission delivery: a project can register one or more receivers for
+  new jobs. A receiver can match every class or one exact job class. Each
+  matching receiver gets one delivery ID, `job-submission/JOB/RECEIVER`,
+  when the submission commits. Fan-out produces one event for the parent.
+  Keyed replays, rejected requests, and keys cancelled before submission
+  create no event. Registrations apply to new submissions only.
+  An outstanding delivery goes to the current matching registration for
+  its receiver name. It keeps its ID across retries and restarts. After a
+  successful POST the queue durably acknowledges the delivery before the
+  next POST. After five failed attempts it waits for a matching
+  re-registration, including at the same URL.
 - **Upgrades** (MY-21, MY-35, MY-55): the operator approves one signed
   release; the queue updates first; workers fetch and verify their own
   artifact on check-in and replace only Mycelium's binary. Running work keeps
@@ -509,6 +520,16 @@ status codes and error codes. Specifics a writer can miss:
   result_reference}`. Failed jobs also carry `diagnostic_code`, `reason`
   and `next`. Delivery is at least once, keyed by `delivery_id`. The
   receiver deduplicates on it (§2.8).
+- `PUT /api/notify/receivers/{project}/{name}` with
+  `{"url":"https://receiver.example/hook","event":"submitted","class":"production"}`
+  registers a project-wide subscription after the receiver accepts the
+  registration canary. Omit `class` for all classes. Omitting `event` or
+  specifying `"completed"` registers a completion target and accepts no
+  class filter. Use separate receiver names to receive both events.
+- Submission webhooks POST `{delivery_id, event: "submitted", job_id, key,
+  project, class, submitted_at}`. `key` is empty for an unkeyed job.
+  `class` is the normalized job class and `submitted_at` is the
+  RFC 3339 submission time. Delivery is at least once (§2.8).
 - `GET /api/jobs/{id}` accepts a unique ID prefix; `?view=wait` returns
   `{id,state,reason}` until terminal, then the full job. Every job reply
   (GET, submit, pause, resume) carries r6.77's privacy projection of the
@@ -937,10 +958,12 @@ page (one HTML template, no external assets), and MY-52's three numbers from
 derived from events and views (silent machine, a defect idle slot surviving a
 fresh check-in, storage down, repeated host faults), delivered to the hook
 executable with `--check` and JSON on stdin, never with the token.
-Completion webhooks: per job after its pieces settle, from `Queue.Events`,
-at least once with a stable `delivery_id`, each outcome recorded through a
-setting before the next POST so a restart resends only an unrecorded one;
-the receiver allow-list (public addresses unless `--notify-allow`).
+Job webhooks wake from `Queue.Events` after commit. Completions are due after
+the job's pieces settle and use a queue setting to record outcomes.
+Submission obligations are committed with the job and recovered on startup.
+Both webhook types use the same sender, retry and receiver allow-list
+(public addresses unless `--notify-allow`). Each outcome is recorded before
+the next POST and each retry carries the same `delivery_id`.
 
 **Interface.**
 

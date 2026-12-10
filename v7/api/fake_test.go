@@ -323,6 +323,14 @@ func (f *fakeQueue) Receiver(ctx context.Context, project, name string) (contrac
 
 func (f *fakeQueue) FileStored(ctx context.Context, ref contract.FileRef) error { return nil }
 
+func (f *fakeQueue) PendingSubmissions(context.Context) ([]contract.SubmissionDelivery, error) {
+	return nil, f.enter("PendingSubmissions")
+}
+
+func (f *fakeQueue) RecordSubmissionDelivery(context.Context, string, contract.WebhookOutcome) error {
+	return f.enter("RecordSubmissionDelivery")
+}
+
 // fakeBlobs answers the file routes with a marker so tests see them reach it.
 type fakeBlobs struct{}
 

@@ -245,7 +245,7 @@ func TestEachCompletionIsRecordedBeforeTheNext(t *testing.T) {
 	mu.Lock()
 	first, second := order[0], order[1]
 	mu.Unlock()
-	var rec map[string]notifyRecord
+	var rec map[string]contract.WebhookOutcome
 	data, _ := f.Setting(context.Background(), notifySetting)
 	if err := json.Unmarshal(data, &rec); err != nil || !rec[first].Delivered || rec[second].Delivered {
 		t.Fatalf("recorded %s while %s was in flight after %s was accepted", data, second, first)

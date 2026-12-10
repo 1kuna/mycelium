@@ -35,10 +35,10 @@ const (
 	hookTimeout = 30 * time.Second
 )
 
-// Deliver runs completion webhooks and health alerts until ctx ends. It
+// Deliver runs job webhooks and health alerts until ctx ends. It
 // checks the health hook with --check first and returns that failure, so
-// the queue refuses to start with a broken hook. Each webhook is posted
-// per job after its pieces settle; each alert opening and closing is sent to
+// the queue refuses to start with a broken hook. Webhooks follow committed
+// submissions and settled jobs. Each alert opening and closing is sent to
 // the hook as JSON on stdin. Delivery is at least once: every POST and hook
 // run carries a delivery_id that is stable across retries and restarts, and
 // receivers deduplicate on it. Each outcome is recorded through queue
@@ -54,7 +54,9 @@ func Deliver(ctx context.Context, q contract.Queue, hook string, allow []string,
 			return fmt.Errorf("api: health hook check failed: %w", err)
 		}
 	}
-	d := &deliverer{q: q, hook: hook, dest: parseAllow(allow), clock: clock, jobDue: map[string]time.Time{}, alertDue: map[string]time.Time{}, unsaved: map[string]bool{}}
+	d := &deliverer{q: q, hook: hook, dest: parseAllow(allow), clock: clock,
+		jobDue: map[string]time.Time{}, submissionDue: map[string]time.Time{}, alertDue: map[string]time.Time{},
+		unsaved: map[string]bool{}}
 	if err := d.load(ctx); err != nil {
 		return err
 	}
@@ -71,11 +73,11 @@ func Deliver(ctx context.Context, q contract.Queue, hook string, allow []string,
 	for _, j := range v.Jobs {
 		touched = append(touched, j.ID)
 	}
-	owed := true
+	owed, submissions := true, true
 	var redo time.Time // a failed pass runs again then
 	for {
 		if owed {
-			err := d.reconcile(ctx, touched)
+			err := d.reconcile(ctx, touched, submissions)
 			if ctx.Err() != nil {
 				return nil // stopped mid-pass: what was delivered is recorded
 			}
@@ -83,7 +85,7 @@ func Deliver(ctx context.Context, q contract.Queue, hook string, allow []string,
 				log.Printf("api: delivery pass failed, retrying: %v", err)
 				redo = clock.Now().Add(retryBase)
 			} else {
-				touched, owed, redo = nil, false, time.Time{}
+				touched, owed, submissions, redo = nil, false, false, time.Time{}
 			}
 		}
 		at, ok := d.next()
@@ -98,12 +100,15 @@ func Deliver(ctx context.Context, q contract.Queue, hook string, allow []string,
 		case <-ctx.Done():
 			return nil
 		case <-wake:
-			owed = true
+			owed, submissions = true, true
 		case e, open := <-events:
 			for open {
 				seq = max(seq, e.Seq)
 				if e.Kind == "job" && e.Job != "" {
 					touched = append(touched, e.Job)
+				}
+				if e.Kind == "submission" || e.Kind == "receiver" {
+					submissions = true
 				}
 				select {
 				case e, open = <-events:
@@ -119,6 +124,7 @@ func Deliver(ctx context.Context, q contract.Queue, hook string, allow []string,
 				if events, err = q.Events(ctx, seq); err != nil {
 					return err // the queue closed
 				}
+				submissions = true
 			}
 			owed = true
 		}
@@ -126,32 +132,37 @@ func Deliver(ctx context.Context, q contract.Queue, hook string, allow []string,
 }
 
 // reconcile reads the queue and runs one pass over the touched jobs.
-func (d *deliverer) reconcile(ctx context.Context, touched []string) error {
+func (d *deliverer) reconcile(ctx context.Context, touched []string, submissions bool) error {
 	v, err := d.q.View(ctx)
 	if err != nil {
 		return err
 	}
-	return d.pass(ctx, v, touched)
+	if d.hook != "" {
+		if err := d.alerts(ctx, v); err != nil {
+			return err
+		}
+	}
+	if submissions {
+		if err := d.submissions(ctx); err != nil {
+			return err
+		}
+	}
+	return d.webhooks(ctx, v, touched)
 }
 
 type deliverer struct {
-	q        contract.Queue
-	hook     string
-	dest     destinations
-	clock    contract.Clock
-	notify   map[string]notifyRecord // job ID -> delivery
-	health   map[string]healthRecord // alert key -> delivery
-	jobDue   map[string]time.Time    // job ID -> earliest retry; absent = now
-	alertDue map[string]time.Time    // alert key -> earliest retry; absent = now
-	parked   []string                // jobs out of attempts, waiting for their receiver to be registered again
-	unsaved  map[string]bool         // setting key -> its last save failed
-}
-
-type notifyRecord struct {
-	Delivered bool   `json:"delivered,omitempty"`
-	Failures  int    `json:"failures,omitempty"`
-	Error     string `json:"error,omitempty"`
-	Receiver  string `json:"receiver,omitempty"` // digest of the registration the failures were against
+	q             contract.Queue
+	hook          string
+	dest          destinations
+	clock         contract.Clock
+	notify        map[string]contract.WebhookOutcome // job ID -> delivery
+	health        map[string]healthRecord            // alert key -> delivery
+	jobDue        map[string]time.Time               // job ID -> earliest retry; absent = now
+	submissionDue map[string]time.Time               // submission delivery ID -> earliest retry
+	unrecorded    *contract.SubmissionDelivery       // last outcome to save before sending another submission
+	alertDue      map[string]time.Time               // alert key -> earliest retry; absent = now
+	parked        []string                           // jobs out of attempts, waiting for their receiver to be registered again
+	unsaved       map[string]bool                    // setting key -> its last save failed
 }
 
 type healthRecord struct {
@@ -175,7 +186,7 @@ func (d *deliverer) load(ctx context.Context) error {
 		}
 	}
 	if d.notify == nil {
-		d.notify = map[string]notifyRecord{}
+		d.notify = map[string]contract.WebhookOutcome{}
 	}
 	if d.health == nil {
 		d.health = map[string]healthRecord{}
@@ -200,7 +211,7 @@ func (d *deliverer) save(ctx context.Context, key string, v any) error {
 // next is the earliest owed retry.
 func (d *deliverer) next() (time.Time, bool) {
 	var at time.Time
-	for _, due := range []map[string]time.Time{d.jobDue, d.alertDue} {
+	for _, due := range []map[string]time.Time{d.jobDue, d.submissionDue, d.alertDue} {
 		for _, t := range due {
 			if at.IsZero() || t.Before(at) {
 				at = t
@@ -219,16 +230,7 @@ func (d *deliverer) failed(due map[string]time.Time, key string, failures int) {
 	due[key] = d.clock.Now().Add(retryBase << min(failures-1, 6))
 }
 
-func (d *deliverer) pass(ctx context.Context, v contract.View, touched []string) error {
-	if d.hook != "" {
-		if err := d.alerts(ctx, v); err != nil {
-			return err
-		}
-	}
-	return d.webhooks(ctx, v, touched)
-}
-
-// ---- completion webhooks ------------------------------------------------
+// ---- job webhooks -------------------------------------------------------
 
 func (d *deliverer) webhooks(ctx context.Context, v contract.View, touched []string) error {
 	jobs := map[string]contract.Job{}
@@ -270,12 +272,7 @@ func (d *deliverer) webhooks(ctx context.Context, v contract.View, touched []str
 	return nil
 }
 
-// webhook delivers one job's completion if it is owed now. Each POST's
-// outcome is recorded before the next POST, so a restart resends at most
-// the one in flight. A POST once sent finishes, within webhookTimeout, and
-// is recorded even when delivery stops: abandoning it would leave a
-// completion the receiver may have accepted unrecorded, sent again after
-// the restart.
+// webhook delivers one job's completion if it is owed now.
 func (d *deliverer) webhook(ctx context.Context, jobs map[string]contract.Job, superseded map[string]bool, id string) error {
 	j, ok := jobs[id]
 	rec := d.notify[id]
@@ -290,16 +287,85 @@ func (d *deliverer) webhook(ctx context.Context, jobs map[string]contract.Job, s
 	if target == "" {
 		return nil
 	}
-	recv, err := d.q.Receiver(ctx, j.Spec.Project, target)
-	var api *contract.APIError
-	if errors.As(err, &api) && api.Status == http.StatusNotFound {
-		recv, err = contract.Receiver{}, nil // none registered yet: wait for one
-	}
+	recv, err := d.receiver(ctx, j.Spec.Project, target)
 	if err != nil {
 		return err
 	}
-	// A completion out of attempts waits for its receiver's next successful
-	// registration, which may keep the URL (r6.77 parity).
+	if recv.Event == contract.EventSubmitted {
+		recv = contract.Receiver{} // this name has no completion receiver
+	}
+	event := webhookEvent{ID: "job-completion/" + id, JobID: id, Key: j.Spec.SubmissionKey, State: string(j.State), ResultReference: j.OutputRefs}
+	if j.State == contract.StateFailed {
+		event.DiagnosticCode, event.Reason, event.Next = j.DiagnosticCode, j.Reason, failureAction(j)
+	}
+	return d.deliverWebhook(ctx, d.jobDue, id, recv, event, rec, func(sent context.Context, result contract.WebhookOutcome) error {
+		if rec.Failures >= webhookAttempts {
+			d.parked = slices.DeleteFunc(d.parked, func(p string) bool { return p == id })
+		}
+		if result.Failures >= webhookAttempts {
+			d.parked = append(d.parked, id)
+		}
+		d.notify[id] = result
+		return d.save(sent, notifySetting, d.notify)
+	})
+}
+
+func (d *deliverer) submissions(ctx context.Context) error {
+	if last := d.unrecorded; last != nil {
+		if err := d.q.RecordSubmissionDelivery(ctx, last.Payload.ID, last.Outcome); err != nil {
+			return err
+		}
+		d.unrecorded = nil
+	}
+	pending, err := d.q.PendingSubmissions(ctx)
+	if err != nil {
+		return err
+	}
+	for _, delivery := range pending {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		event := delivery.Payload
+		if !d.ready(d.submissionDue, event.ID) {
+			continue
+		}
+		recv, err := d.receiver(ctx, event.Project, delivery.ReceiverName)
+		if err != nil {
+			return err
+		}
+		if !recv.MatchesSubmission(event.Class) {
+			recv = contract.Receiver{} // wait for a matching registration
+		}
+		err = d.deliverWebhook(ctx, d.submissionDue, event.ID, recv, event, delivery.Outcome, func(sent context.Context, result contract.WebhookOutcome) error {
+			err := d.q.RecordSubmissionDelivery(sent, event.ID, result)
+			if err != nil {
+				delivery.Outcome = result
+				d.unrecorded = &delivery
+			}
+			return err
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *deliverer) receiver(ctx context.Context, project, name string) (contract.Receiver, error) {
+	recv, err := d.q.Receiver(ctx, project, name)
+	var api *contract.APIError
+	if errors.As(err, &api) && api.Status == http.StatusNotFound {
+		return contract.Receiver{}, nil // none registered yet: wait for one
+	}
+	return recv, err
+}
+
+// Each POST finishes within webhookTimeout and its outcome is committed
+// before starting the next POST, even when delivery stops. A restart can
+// resend an unrecorded POST with the same delivery ID.
+func (d *deliverer) deliverWebhook(ctx context.Context, due map[string]time.Time, id string, recv contract.Receiver, event any, rec contract.WebhookOutcome, record func(context.Context, contract.WebhookOutcome) error) error {
+	// A delivery out of attempts waits for the next successful registration,
+	// which may keep the URL (r6.77 parity).
 	digest := ""
 	if recv.URL != "" {
 		sum := sha256.Sum256([]byte(recv.URL + "\x00" + recv.Registration))
@@ -310,31 +376,22 @@ func (d *deliverer) webhook(ctx context.Context, jobs map[string]contract.Job, s
 			return nil // still the registration that failed it: wait for the owner to fix it
 		}
 		rec.Failures = 0
-		d.parked = slices.DeleteFunc(d.parked, func(p string) bool { return p == id })
 	}
 	sent := context.WithoutCancel(ctx)
 	failure := "receiver_not_registered"
 	if recv.URL != "" {
-		event := webhookEvent{ID: "job-completion/" + id, JobID: id, Key: j.Spec.SubmissionKey, State: string(j.State), ResultReference: j.OutputRefs}
-		if j.State == contract.StateFailed {
-			event.DiagnosticCode, event.Reason, event.Next = j.DiagnosticCode, j.Reason, failureAction(j)
-		}
 		failure = d.dest.post(sent, recv.URL, event)
 	}
-	delete(d.jobDue, id)
+	delete(due, id)
 	if failure == "" {
-		d.notify[id] = notifyRecord{Delivered: true}
-		return d.save(sent, notifySetting, d.notify)
+		return record(sent, contract.WebhookOutcome{Delivered: true})
 	}
 	rec.Failures++
 	rec.Error, rec.Receiver = failure, digest
-	d.notify[id] = rec
-	if rec.Failures >= webhookAttempts {
-		d.parked = append(d.parked, id)
-	} else {
-		d.failed(d.jobDue, id, rec.Failures)
+	if rec.Failures < webhookAttempts {
+		d.failed(due, id, rec.Failures)
 	}
-	return d.save(sent, notifySetting, d.notify)
+	return record(sent, rec)
 }
 
 func failureAction(j contract.Job) string {
