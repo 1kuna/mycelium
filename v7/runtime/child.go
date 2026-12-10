@@ -351,17 +351,38 @@ func launch(path string) (int, error) {
 		endAll()
 		return report(launchStatus{Code: 125, Cause: cause, Fault: fault})
 	}
+	stopBeforeMain := func() (int, error) {
+		endAll()
+		return report(launchStatus{Code: 128 + int(syscall.SIGTERM), Signaled: true})
+	}
 
 	for _, m := range p.Members[:len(p.Members)-1] {
+		select {
+		case <-terms:
+			return stopBeforeMain()
+		default:
+		}
 		r, err := start(m)
 		if err != nil {
 			return fail(faultSidecar, fmt.Sprintf("sidecar %s did not start: %v", m.Name, err))
 		}
 		if m.Ready != "" {
-			if cause := awaitReady(m, r.done, eof, terms); cause != "" {
-				return fail(faultSidecar, cause)
+			if err := awaitReady(m, r.done, eof, terms); err != nil {
+				switch err {
+				case errLaunchStopped:
+					return stopBeforeMain()
+				case errSupervisorGone:
+					return fail(faultLauncher, err.Error())
+				default:
+					return fail(faultSidecar, err.Error())
+				}
 			}
 		}
+	}
+	select {
+	case <-terms:
+		return stopBeforeMain()
+	default:
 	}
 	main, err := start(p.main())
 	if err != nil {
@@ -372,6 +393,7 @@ func launch(path string) (int, error) {
 		status.Write(append(data, '\n'))
 	}
 	cause := ""
+	stopping := false
 	sidecarExit := make(chan string, 1)
 	for _, r := range started[:len(started)-1] {
 		go func(r *running) {
@@ -390,15 +412,18 @@ func launch(path string) (int, error) {
 		case <-main.done:
 			waiting = false
 		case <-terms:
+			stopping = true
 			if cooperative {
 				stopAll(syscall.SIGTERM)
 			} else {
 				syscall.Kill(-main.cmd.Process.Pid, syscall.SIGTERM)
 			}
 		case c := <-sidecarExit:
-			cause = c
-			fmt.Fprintln(os.Stdout, "mycelium:", c)
-			syscall.Kill(-main.cmd.Process.Pid, syscall.SIGTERM)
+			if !stopping {
+				cause = c
+				fmt.Fprintln(os.Stdout, "mycelium:", c)
+				syscall.Kill(-main.cmd.Process.Pid, syscall.SIGTERM)
+			}
 		case <-eof:
 			endAll()
 			if cooperative {
@@ -438,9 +463,14 @@ func launch(path string) (int, error) {
 	return report(st)
 }
 
+var (
+	errLaunchStopped  = errors.New("attempt stopped before its sidecars were ready")
+	errSupervisorGone = errors.New("supervisor gone")
+)
+
 // awaitReady polls a sidecar's readiness URL until it answers 2xx, the
 // sidecar exits, the supervisor goes, or the authored timeout passes.
-func awaitReady(m member, exited, eof <-chan struct{}, terms <-chan struct{}) string {
+func awaitReady(m member, exited, eof <-chan struct{}, terms <-chan struct{}) error {
 	client := &http.Client{Timeout: time.Second}
 	deadline := time.After(m.ReadyTimeout)
 	for {
@@ -448,18 +478,18 @@ func awaitReady(m member, exited, eof <-chan struct{}, terms <-chan struct{}) st
 		if err == nil {
 			resp.Body.Close()
 			if resp.StatusCode/100 == 2 {
-				return ""
+				return nil
 			}
 		}
 		select {
 		case <-exited:
-			return "sidecar " + m.Name + " exited before it was ready"
+			return fmt.Errorf("sidecar %s exited before it was ready", m.Name)
 		case <-eof:
-			return "supervisor gone"
+			return errSupervisorGone
 		case <-terms:
-			return "attempt stopped before its sidecars were ready"
+			return errLaunchStopped
 		case <-deadline:
-			return fmt.Sprintf("sidecar %s not ready within %s", m.Name, m.ReadyTimeout)
+			return fmt.Errorf("sidecar %s not ready within %s", m.Name, m.ReadyTimeout)
 		case <-time.After(100 * time.Millisecond):
 		}
 	}

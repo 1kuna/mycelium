@@ -29,39 +29,7 @@ import (
 // a valid sibling, and a stuck item. The application leaves a copy in shared
 // temp so the test can distinguish directory cleanup from replica deletion.
 func TestNativePipelineBatchDrainsAndVerifiesDeletionScope(t *testing.T) {
-	const token = "local-pipeline-test"
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	root := t.TempDir()
-	clock := contract.SystemClock{}
-	n, err := NewQueue(QueueConfig{DB: filepath.Join(root, "queue.db"), Clock: clock, API: api.Options{Token: token}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer n.Close()
-	server := httptest.NewServer(n.Handler)
-	defer server.Close()
-	c, err := client.New(client.Config{Queue: server.URL, Token: token})
-	if err != nil {
-		t.Fatal(err)
-	}
-	control := &nativePipelineControl{Client: c, completed: make(chan contract.AttemptResult, 8), exited: make(chan struct{})}
-	state := filepath.Join(root, "state")
-	bound := make(chan struct{})
-	workerCtx, stopWorker := context.WithCancel(ctx)
-	workerDone := make(chan error, 1)
-	go func() {
-		workerDone <- RunWorker(workerCtx, WorkerConfig{API: control, Clock: clock,
-			Node:   contract.NodeConfig{Host: "test-worker", StateRoot: state, CacheRoot: filepath.Join(root, "cache")},
-			Prober: probe.Fake(4, 16, nil), Runner: runtime.New(runtime.Config{StateRoot: state}),
-			Transfer: files.NewTransfer(server.URL, token, nil), Bound: func() { close(bound) }})
-	}()
-	defer func() { stopWorker(); <-workerDone }()
-	select {
-	case <-bound:
-	case <-ctx.Done():
-		t.Fatal("worker did not join the local queue")
-	}
+	ctx, n, c, control, state := nativePipelineWorker(t, nil)
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -157,6 +125,115 @@ func TestNativePipelineBatchDrainsAndVerifiesDeletionScope(t *testing.T) {
 	}
 }
 
+func nativePipelineWorker(t *testing.T, devices []probe.FakeDevice) (context.Context, *QueueNode, *client.Client, *nativePipelineControl, string) {
+	t.Helper()
+	const token = "local-pipeline-test"
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	t.Cleanup(cancel)
+	root := t.TempDir()
+	clock := contract.SystemClock{}
+	n, err := NewQueue(QueueConfig{DB: filepath.Join(root, "queue.db"), Clock: clock, API: api.Options{Token: token}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { n.Close() })
+	server := httptest.NewServer(n.Handler)
+	t.Cleanup(server.Close)
+	c, err := client.New(client.Config{Queue: server.URL, Token: token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	control := &nativePipelineControl{Client: c, completed: make(chan contract.AttemptResult, 8), exited: make(chan struct{})}
+	state := filepath.Join(root, "state")
+	bound := make(chan struct{})
+	workerCtx, stopWorker := context.WithCancel(ctx)
+	workerDone := make(chan error, 1)
+	go func() {
+		workerDone <- RunWorker(workerCtx, WorkerConfig{API: control, Clock: clock,
+			Node:   contract.NodeConfig{Host: "test-worker", StateRoot: state, CacheRoot: filepath.Join(root, "cache")},
+			Prober: probe.Fake(4, 16, devices), Runner: runtime.New(runtime.Config{StateRoot: state}),
+			Transfer: files.NewTransfer(server.URL, token, nil), Bound: func() { close(bound) }})
+	}()
+	t.Cleanup(func() { stopWorker(); <-workerDone })
+	select {
+	case <-bound:
+	case <-ctx.Done():
+		t.Fatal("worker did not join the local queue")
+	}
+	return ctx, n, c, control, state
+}
+
+func TestNativePipelineXPUSidecarExitDuringDrainKeepsQueuedTasks(t *testing.T) {
+	ctx, n, c, control, _ := nativePipelineWorker(t, []probe.FakeDevice{
+		{Platform: "xpu", MemoryGB: 24}, {Platform: "fake", MemoryGB: 24},
+	})
+	if _, err := n.Queue.SetHostOff(ctx, contract.HostOff{Machine: "test-worker", Device: "fake:1", Off: true}); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := c.Submit(ctx, contract.Spec{Name: "XPU pipeline", Project: "test", Class: "test", SubmissionKey: "pipeline",
+		Pipeline: &contract.PipelineSpec{
+			Stages: []contract.PipelineStage{
+				{Name: "first", Batch: contract.PipelineBatch{Protocol: 1, MaxItems: 1}, Job: contract.Spec{
+					Run: contract.RunSpec{Command: []string{exe, "-test.run=^TestNativePipelineApplication$", "--", "pipeline-xpu-drain"},
+						Sidecars: []contract.Sidecar{{Name: "helper", Command: []string{"/bin/sh", "-c", "exec sleep 20"}}}},
+					Needs:      contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"xpu"}}, MemoryGB: 4},
+					WorkerData: contract.WorkerDataEphemeral, Outputs: map[string]string{"out": "file"},
+				}},
+				{Name: "next", QueueLimit: 1, From: map[string]string{"upstream": "out"},
+					Batch: contract.PipelineBatch{Protocol: 1, MaxItems: 1}, Job: contract.Spec{
+						Run: contract.RunSpec{Command: []string{"/bin/true"}},
+						// The downstream card is off, so the upstream result keeps the buffer full.
+						Needs:      contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"fake"}}, MemoryGB: 4},
+						WorkerData: contract.WorkerDataEphemeral,
+						Outputs:    map[string]string{"out": "file"},
+					}},
+			},
+			Tasks: []contract.PipelineTask{{Key: "first"}, {Key: "second"}},
+		}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Queue.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var replica contract.AttemptResult
+	for replica.Ref.Job == "" {
+		select {
+		case r := <-control.completed:
+			if r.Ref.Job != job.PipelineTasks["first"]["first"] && r.Ref.Job != job.PipelineTasks["second"]["first"] {
+				replica = r
+			}
+		case <-ctx.Done():
+			t.Fatal("XPU drain did not settle")
+		}
+	}
+	var succeeded, queued int
+	for _, task := range job.PipelineTasks {
+		got, err := c.Job(ctx, task["first"], "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch got.State {
+		case contract.StateSucceeded:
+			succeeded++
+		case contract.StateQueued:
+			queued++
+		default:
+			t.Errorf("drain changed task state to %s (%s)", got.State, got.DiagnosticCode)
+		}
+	}
+	if succeeded != 1 || queued != 1 {
+		t.Errorf("upstream task states after drain: %d succeeded, %d queued", succeeded, queued)
+	}
+	if replica.Outcome != contract.OutcomePlanned || replica.ExitCode == nil || *replica.ExitCode != 42 {
+		t.Fatalf("drain did not settle as the planned SIGTERM: outcome %s, cause %+v, exit %v", replica.Outcome, replica.Cause, replica.ExitCode)
+	}
+}
+
 type nativePipelineControl struct {
 	*client.Client
 	completed chan contract.AttemptResult
@@ -191,7 +268,8 @@ func (c *nativePipelineControl) Complete(ctx context.Context, r contract.Attempt
 }
 
 func TestNativePipelineApplication(t *testing.T) {
-	if os.Args[len(os.Args)-1] != "pipeline-app" {
+	mode := os.Args[len(os.Args)-1]
+	if mode != "pipeline-app" && mode != "pipeline-xpu-drain" {
 		return
 	}
 	term := make(chan os.Signal, 1)
@@ -226,6 +304,10 @@ func TestNativePipelineApplication(t *testing.T) {
 	for {
 		select {
 		case <-term:
+			if mode == "pipeline-xpu-drain" {
+				// Give the launcher time to reap the sidecar before main exits.
+				time.Sleep(350 * time.Millisecond)
+			}
 			if onTerm != nil {
 				publish(*onTerm)
 			}

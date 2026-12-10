@@ -25,15 +25,14 @@ import (
 const firstSaveWindow = 15 * time.Minute
 
 type stopReq struct {
-	cause        contract.StopCause
-	save         bool          // ask a saving job to save and exit
-	kill         bool          // kill the tree now
-	grace        time.Duration // bound on save-and-exit; 0 = the measured rule
-	wall         bool          // the job's own wall time ran out
-	drain        bool          // the resident started its own mailbox drain
-	reading      *contract.MemoryStopReading
-	reason       string // a memory stop's pool, footprint, E, free and reserve
-	ramAtReserve bool   // the worker's stop was ordered on a measured shortage
+	Cause        contract.StopCause          `json:"cause,omitempty"`
+	Save         bool                        `json:"save,omitempty"`  // ask a saving job to save and exit
+	Kill         bool                        `json:"kill,omitempty"`  // kill the tree now
+	Grace        time.Duration               `json:"grace,omitempty"` // 0 = the measured rule
+	Wall         bool                        `json:"wall,omitempty"`  // the job's own wall time ran out
+	Reading      *contract.MemoryStopReading `json:"reading,omitempty"`
+	Reason       string                      `json:"reason,omitempty"` // the memory stop's triggering sample
+	RAMAtReserve bool                        `json:"ram_at_reserve,omitempty"`
 }
 
 // saveGrace is the measured save time plus one control window, the time to
@@ -55,55 +54,76 @@ func (r *stopReq) outcome(peaks map[string]contract.PoolPeak) (contract.Outcome,
 		over = over || p.OverE
 	}
 	switch {
-	case r.cause == contract.StopCancel:
+	case r.Cause == contract.StopCancel:
 		return contract.OutcomeCancelled, &contract.Cause{Operation: "stop", Class: "cancelled", Code: string(contract.StopCancel)}
-	case r.cause == contract.StopMemory && (over || r.reason != ""):
+	case r.Cause == contract.StopMemory && (over || r.Reason != ""):
 		return contract.OutcomeJobFault, &contract.Cause{Operation: "memory", Class: "job",
-			Code: contract.CauseMemoryOverExpected, Reason: r.reason, RAMAtReserve: r.ramAtReserve}
-	case r.wall:
+			Code: contract.CauseMemoryOverExpected, Reason: r.Reason, RAMAtReserve: r.RAMAtReserve}
+	case r.Wall:
 		return contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "wall_time_exceeded"}
 	}
-	return contract.OutcomePlanned, &contract.Cause{Operation: "stop", Class: "planned", Code: string(r.cause)}
+	return contract.OutcomePlanned, &contract.Cause{Operation: "stop", Class: "planned", Code: string(r.Cause)}
 }
 
-// haltLocked stops an attempt. A completion already seen wins; a second
-// stop can only turn into a cancellation or escalate to a kill.
+// haltLocked stops an attempt. A completion already seen wins. A later
+// request can take over a drain, cancel an attempt, or escalate a stop.
 func (w *worker) haltLocked(a *attempt, r stopReq) {
-	if r.reading == nil {
-		r.reading = w.sample.MemoryAtStop(a.ref)
+	if r.Reading == nil {
+		r.Reading = w.sample.MemoryAtStop(a.ref)
 	}
 	if a.launch.Pipeline != nil {
 		// Task commits are the checkpoint. Ask the resident to exit at a
 		// safe point even though it has no checkpoint publisher.
-		r.save = r.save || !r.wall && r.cause != contract.StopMemory
-		r.kill = r.kill || r.wall && a.stop != nil
+		r.Save = r.Save || !r.Wall && r.Cause != contract.StopMemory
+		r.Kill = r.Kill || r.Wall && a.rec.Stop != nil
 	}
 	switch {
 	case a.letGo || a.phase == contract.PhaseExited || a.phase == contract.PhaseReleased || a.phase == contract.PhaseRefused:
 		return
-	case a.stop != nil:
-		if r.cause == contract.StopCancel || a.stop.drain && r.cause != "" {
-			a.stop.cause, a.stop.wall, a.stop.drain, a.stop.reading = r.cause, false, false, r.reading
+	case a.rec.Stop != nil:
+		stop := a.rec.Stop
+		changed := r.Cause != stop.Cause && (r.Cause == contract.StopCancel || stop.Cause == contract.StopDrain && r.Cause != "")
+		if changed {
+			stop.Cause, stop.Wall, stop.Reading = r.Cause, false, r.Reading
 		}
-		if r.kill && !a.stop.kill {
-			a.stop.kill = true
-			if r.reason != "" && a.stop.cause != contract.StopCancel {
-				a.stop.cause, a.stop.reason, a.stop.ramAtReserve, a.stop.wall = r.cause, r.reason, r.ramAtReserve, false
-				a.stop.reading = r.reading
+		escalate := r.Kill && !stop.Kill
+		if escalate {
+			stop.Kill = true
+			if r.Reason != "" && stop.Cause != contract.StopCancel {
+				stop.Cause, stop.Reason, stop.RAMAtReserve, stop.Wall = r.Cause, r.Reason, r.RAMAtReserve, false
+				stop.Reading = r.Reading
 			}
-			if a.proc != nil && !a.xpu {
-				killTree(a)
-			}
+		}
+		if changed || escalate {
+			w.recordStopLocked(a)
+		}
+		if escalate && a.proc != nil && !a.xpu {
+			killTree(a)
 		}
 		return
 	}
-	a.stop = &r
+	a.rec.Stop = &r
 	if a.proc == nil {
 		a.stopLaunch() // still staging or preparing: nothing runs yet
 		return
 	}
+	w.recordStopLocked(a)
+	w.resumeStopLocked(a, r)
+}
+
+// Record the decision before signalling so adoption can attribute the exit
+// even when the worker restarts before sending a check-in.
+func (w *worker) recordStopLocked(a *attempt) {
+	if a.rec.Custody != nil {
+		if err := writeRecord(w.cfg.Node.StateRoot, a.rec); err != nil {
+			log.Printf("worker: %v: record stop: %v", a.ref, err)
+		}
+	}
+}
+
+func (w *worker) resumeStopLocked(a *attempt, r stopReq) {
 	w.stopTreeLocked(a, r)
-	if r.save && !r.kill {
+	if r.Save && !r.Kill {
 		a.phase = contract.PhaseSaving
 	}
 }
@@ -117,13 +137,13 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 	if a.phase == contract.PhaseFrozen {
 		// A frozen tree can't reach a save point. A saving job thaws at
 		// background priority while the owner is still here (MY-65).
-		if err := a.proc.Thaw(r.save); err != nil {
+		if err := a.proc.Thaw(r.Save); err != nil {
 			log.Printf("worker: %v: thaw: %v", a.ref, err)
 		}
 		a.frozenAt = time.Time{}
 		a.phase = contract.PhaseRunning
 	}
-	if r.kill && !a.xpu {
+	if r.Kill && !a.xpu {
 		killTree(a)
 		return
 	}
@@ -133,8 +153,8 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 	if a.xpu {
 		return
 	}
-	grace := r.grace
-	if r.save && grace <= 0 {
+	grace := r.Grace
+	if r.Save && grace <= 0 {
 		grace = saveGrace(&a.launch)
 	}
 	if grace <= 0 {
@@ -178,7 +198,7 @@ func (w *worker) abandonLocked(a *attempt, keepReport bool) {
 	}
 	a.letGo, a.keepReport = true, keepReport
 	a.cancel()
-	if a.proc != nil && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased && (a.stop == nil || !a.xpu) {
+	if a.proc != nil && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased && (a.rec.Stop == nil || !a.xpu) {
 		w.stopTreeLocked(a, stopReq{})
 	}
 }
@@ -200,7 +220,7 @@ func (w *worker) ownerRule(s contract.Sample) {
 	here := s.Owner.Personal && !s.Owner.LendingOn && s.Owner.OwnerHere
 	now := w.clock.Now()
 	for _, a := range w.attempts {
-		if !a.live() || a.stop != nil {
+		if !a.live() || a.rec.Stop != nil {
 			continue
 		}
 		switch {
@@ -217,7 +237,7 @@ func (w *worker) ownerRule(s contract.Sample) {
 			}
 			a.phase, a.frozenAt = contract.PhaseRunning, time.Time{}
 		case a.phase == contract.PhaseFrozen && (a.launch.Resumable || a.launch.Pipeline != nil) && pause > 0 && now.Sub(a.frozenAt) >= pause:
-			w.haltLocked(a, stopReq{cause: contract.StopOwner, save: true})
+			w.haltLocked(a, stopReq{Cause: contract.StopOwner, Save: true})
 		}
 	}
 }
@@ -231,7 +251,7 @@ func (w *worker) memoryRule(s contract.Sample) bool {
 		}
 		for _, r := range s.Attempts {
 			a := w.attempts[r.Ref]
-			if r.Incomplete || a == nil || !a.live() || a.mainStarted() == nil || a.stop != nil && a.stop.kill {
+			if r.Incomplete || a == nil || !a.live() || a.mainStarted() == nil || a.rec.Stop != nil && a.rec.Stop.Kill {
 				continue
 			}
 			e, ok := a.launch.Expected[p.Name]
@@ -240,8 +260,8 @@ func (w *worker) memoryRule(s contract.Sample) bool {
 				continue
 			}
 			stopped = true
-			w.haltLocked(a, stopReq{cause: contract.StopMemory, kill: true, ramAtReserve: true, reading: s.MemoryAtStop(r.Ref),
-				reason: fmt.Sprintf("%s: footprint %s over its expected %s (free %s, reserve %s, OS pressure %t)",
+			w.haltLocked(a, stopReq{Cause: contract.StopMemory, Kill: true, RAMAtReserve: true, Reading: s.MemoryAtStop(r.Ref),
+				Reason: fmt.Sprintf("%s: footprint %s over its expected %s (free %s, reserve %s, OS pressure %t)",
 					w.ramPoolName(), gib(fp), gib(e), gib(p.FreeBytes), gib(p.ReserveBytes), p.Pressure)})
 		}
 	}

@@ -86,9 +86,11 @@ recipe, backend and configured batch limit.
 
 A downstream `queue_limit` bounds the number of its ready inputs plus upstream
 leases that can produce more. Once the buffer is full, upstream replicas drain
-at their next boundary and start again when room is available. Set a positive
-`idle_timeout` to keep a loaded worker while it awaits more input to its own
-stage. A finished stage drains immediately. Batches use ready tasks without a
+at their next boundary. A draining replica stops serving its stage. Another
+replica can start on a free card as soon as downstream room opens, while the
+draining replica holds its own card until the worker confirms exit. Set a
+positive `idle_timeout` to keep a loaded worker while it awaits more input to
+its own stage. A finished stage drains immediately. Batches use ready tasks without a
 fill delay. With `max_units`, choose a unit the application measures and supply
 the corresponding positive `units[stage]` for each task. The default is one.
 
@@ -119,8 +121,10 @@ and atomic rename on the same filesystem.
    move can send SIGTERM before a task publishes its result. Finish or
    abandon in-flight work at a safe GPU boundary and exit within that window.
    XPU residents receive cooperative termination and keep the device until
-   they exit. A crash or emergency stop can replay an uncommitted task-stage
-   execution, so external effects must use its stable task identity for idempotency.
+   they exit. Drains settle as planned stops and leave queued tasks available
+   for the next replica. A crash or emergency stop can replay an uncommitted
+   task-stage execution, so external effects must use its stable task identity
+   for idempotency.
 
 The replica can reuse read-only recipe dependencies and model state. Every
 task in a batch shares the same process and can access its peers' directories.

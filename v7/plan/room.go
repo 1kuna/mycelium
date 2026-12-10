@@ -53,7 +53,7 @@ type device struct {
 type holder struct {
 	job       *job // nil when the attempt's job is not in the snapshot
 	a         *contract.RunningAttempt
-	tier      int
+	tier      int              // displacement order, with draining residents below productive holders
 	commit    map[string]int64 // pool -> max(E, high-water)
 	cores     float64
 	devices   []string
@@ -107,6 +107,9 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 		h.tier = p.s.Policy.Tier("", a.Class)
 		if h.job != nil {
 			h.tier = h.job.rank.tier
+		}
+		if a.Draining {
+			h.tier = math.MaxInt
 		}
 		reading := readings[a.Ref]
 		delete(readings, a.Ref)

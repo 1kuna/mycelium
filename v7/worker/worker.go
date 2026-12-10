@@ -881,11 +881,11 @@ func (w *worker) apply(reply contract.CheckinReply) {
 			}
 		case contract.ActStop:
 			if a != nil {
-				w.haltLocked(a, stopReq{cause: d.Cause, save: d.Save, grace: d.Grace})
+				w.haltLocked(a, stopReq{Cause: d.Cause, Save: d.Save, Grace: d.Grace})
 			}
 		case contract.ActKill:
 			if a != nil {
-				w.haltLocked(a, stopReq{cause: d.Cause, kill: true})
+				w.haltLocked(a, stopReq{Cause: d.Cause, Kill: true})
 			}
 		case contract.ActRelease:
 			if a != nil {
@@ -954,7 +954,7 @@ func (w *worker) sleep(ctx context.Context) {
 	w.asleep = true // the queue moved this machine's work; it sleeps now
 	for _, a := range w.attempts {
 		if a.launch.Pipeline != nil {
-			w.haltLocked(a, stopReq{cause: contract.StopOwner})
+			w.haltLocked(a, stopReq{Cause: contract.StopOwner})
 			continue
 		}
 		w.abandonLocked(a, false)

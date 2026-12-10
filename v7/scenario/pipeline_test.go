@@ -464,6 +464,121 @@ func TestPipelineDrainingResidentMustYieldToProduction(t *testing.T) {
 	}
 }
 
+func TestPipelineProductionReclaimsDrainingCardBeforeBusyCard(t *testing.T) {
+	f := newFleet(t, xpuHost)
+	m := f.m[f.order[0]]
+	setCardOff := func(off bool) {
+		t.Helper()
+		if _, err := f.node.Queue.SetHostOff(f.ctx, contract.HostOff{Machine: m.id, Device: "xpu:1", Off: off}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setCardOff(true)
+	stage := sized(gpu("first", 4), 2)
+	stage.Needs.Platform.Required = []string{"xpu"}
+	stage.ExclusiveDevice = true
+	second := command("next")
+	second.Needs.MemoryGB = 1
+	spec := pipelineSpec(6, stage, &second)
+	spec.Pipeline.Stages[1].QueueLimit = 2
+	f.submit(spec)
+	f.until("first replica on the only available card", func() bool { return len(m.running()) == 1 })
+	older := m.running()[0]
+	first := m.pullPipeline(older).Tasks[0]
+	f.step() // the second card opens at a later fake-clock instant
+	setCardOff(false)
+	f.until("newer replica", func() bool { return len(m.running()) == 2 })
+	busy := m.running()[0]
+	if busy == older {
+		busy = m.running()[1]
+	}
+	if !m.attempt(busy.Job).began.After(*m.attempt(older.Job).began) {
+		t.Fatal("the busy replica must be newer than the draining replica")
+	}
+	if b := m.pullPipeline(busy); b.Drain || len(b.Tasks) != 1 {
+		t.Fatalf("newer replica should hold the second downstream slot: %+v", b)
+	}
+	m.checkin() // record both replicas as started before comparing victims
+	m.completePipeline(older, first, f.put("first output"), true)
+	if b := m.pullPipeline(older); !b.Drain || len(b.Tasks) != 0 {
+		t.Fatalf("older replica should drain when downstream is full: %+v", b)
+	}
+	production := stage
+	production.Name, production.Class = "urgent", "production"
+	job := f.submit(production)
+	f.step()
+	if stop := m.stopped(busy.Job); stop != nil {
+		t.Fatalf("production tried to stop the busy replica: %+v", stop)
+	}
+	if stop := m.stopped(older.Job); stop == nil || stop.Action != contract.ActStop || stop.Cause != contract.StopPreempt || !stop.Save {
+		t.Fatalf("draining replica did not receive a cooperative move: %+v", stop)
+	}
+	if m.runs(job.ID) {
+		t.Fatal("production started before exact release")
+	}
+	if err := m.exit(older.Job, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.until("production on released card", m.runsAny(job.ID))
+	if !m.runs(busy.Job) || m.stopped(busy.Job) != nil {
+		t.Fatal("the busy replica lost its card")
+	}
+}
+
+func TestPipelineReplacesDrainingReplicaWhenDownstreamRoomReopens(t *testing.T) {
+	f := newFleet(t, xpuHost)
+	m := f.m[f.order[0]]
+	secondCard := contract.HostOff{Machine: m.id, Device: "xpu:1", Off: true}
+	if _, err := f.node.Queue.SetHostOff(f.ctx, secondCard); err != nil {
+		t.Fatal(err)
+	}
+	stage := sized(gpu("first", 4), 2)
+	stage.Needs.Platform.Required = []string{"xpu"}
+	stage.ExclusiveDevice = true
+	second := command("next")
+	second.Needs.MemoryGB = 1
+	spec := pipelineSpec(2, stage, &second)
+	spec.Pipeline.Stages[1].QueueLimit = 1
+	f.submit(spec)
+	f.until("first replica", func() bool { return len(m.running()) == 1 })
+	draining := m.running()[0]
+	output := f.put("output")
+	m.completePipeline(draining, m.pullPipeline(draining).Tasks[0], output, true)
+	if !m.pullPipeline(draining).Drain {
+		t.Fatal("full downstream stage did not drain the original")
+	}
+	var downstream contract.AttemptRef
+	f.until("CPU downstream replica", func() bool {
+		for _, ref := range m.running() {
+			if ref != draining {
+				downstream = ref
+				return true
+			}
+		}
+		return false
+	})
+	m.completePipeline(downstream, m.pullPipeline(downstream).Tasks[0], output, true)
+	secondCard.Off = false
+	if _, err := f.node.Queue.SetHostOff(f.ctx, secondCard); err != nil {
+		t.Fatal(err)
+	}
+	f.until("replacement on idle card while the original drains", func() bool {
+		for _, ref := range m.running() {
+			if ref != draining && ref != downstream {
+				replica := m.attempt(ref.Job)
+				if !slices.Equal(replica.launch.Devices, []string{"xpu:1"}) || !m.runs(draining.Job) {
+					t.Fatalf("replacement grant %v while original live = %t", replica.launch.Devices, m.runs(draining.Job))
+				}
+				if b := m.pullPipeline(ref); b.Drain || len(b.Tasks) != 1 {
+					t.Fatalf("replacement did not serve the queued task: %+v", b)
+				}
+				return true
+			}
+		}
+		return false
+	})
+}
+
 func TestPipelineCancelledTaskReleasesOnScopedDeletion(t *testing.T) {
 	f := newFleet(t, smallGPU)
 	m := f.m[f.order[0]]

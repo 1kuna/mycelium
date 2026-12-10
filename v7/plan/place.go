@@ -523,6 +523,9 @@ func (p *pass) routeMoveCost(r *route) time.Duration {
 
 // moveCost is the measured save plus the cheapest known setup elsewhere.
 func (p *pass) moveCost(h *holder) time.Duration {
+	if h.a != nil && h.a.Draining {
+		return 0 // no work to save or resume
+	}
 	if h.job == nil || h.a == nil {
 		return firstSave
 	}

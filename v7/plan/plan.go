@@ -75,7 +75,7 @@ func newPass(s *contract.Snapshot) *pass {
 		case jv.State.Terminal():
 		case jv.Running != nil:
 			p.running[jv.Project]++
-			if jv.Group != "" && (jv.ResidentGroup == "" || !jv.Running.Stopping) {
+			if jv.Group != "" && (jv.ResidentGroup == "" || !jv.Running.Stopping && !jv.Running.Draining) {
 				p.group[jv.Group]++
 			}
 		case jv.State == contract.StateQueued:

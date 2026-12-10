@@ -43,23 +43,21 @@ type attempt struct {
 	envKeys []string // holds acquired by this worker process
 
 	// Guarded by worker.mu.
-	rec                            record
-	phase                          contract.AttemptPhase
-	mainAt                         *time.Time // when the command itself began (Process.Started); nil until it has
-	cause                          *contract.Cause
-	proc                           contract.Process
-	stop                           *stopReq
-	frozenAt                       time.Time
-	reading                        contract.AttemptReading
-	progress                       *contract.ProgressReport
-	checkpoint                     *contract.FileCheckpoint
-	settled                        bool // the queue has the result
-	cleaning                       bool // end has begun: nothing reads the attempt's files any more
-	letGo                          bool // stale, slept or released while held: clean, then forget
-	keepReport                     bool // report "released" until a check-in acknowledges it
-	releaseOnce                    sync.Once
-	recoveredHold                  func() // environment hold while an unadopted tree may still exist
-	pipelineFault, pipelineDrained bool
+	rec           record
+	phase         contract.AttemptPhase
+	mainAt        *time.Time // when the command itself began (Process.Started); nil until it has
+	cause         *contract.Cause
+	proc          contract.Process
+	frozenAt      time.Time
+	reading       contract.AttemptReading
+	progress      *contract.ProgressReport
+	checkpoint    *contract.FileCheckpoint
+	settled       bool // the queue has the result
+	cleaning      bool // end has begun: nothing reads the attempt's files any more
+	letGo         bool // stale, slept or released while held: clean, then forget
+	keepReport    bool // report "released" until a check-in acknowledges it
+	releaseOnce   sync.Once
+	recoveredHold func() // environment hold while an unadopted tree may still exist
 }
 
 func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
@@ -81,10 +79,8 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 func (a *attempt) report() contract.AttemptReport {
 	at := a.mainStarted()
 	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Started: at != nil, StartedAt: at, Cause: a.cause, ApplicationProgress: a.progress}
-	if a.stop != nil {
-		// A mailbox drain still allows the queue to order a move.
-		r.Stopping = !a.stop.drain
-		r.StopKind, r.MemoryAtStop = a.stop.cause, a.stop.reading
+	if stop := a.rec.Stop; stop != nil {
+		r.Stopping, r.StopKind, r.MemoryAtStop = true, stop.Cause, stop.Reading
 	}
 	r.PrivateData = a.rec.PrivateData
 	if a.phase == contract.PhaseReleased {
@@ -379,9 +375,9 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	switch {
 	case a.letGo:
 		w.stopTreeLocked(a, stopReq{})
-	case a.stop != nil: // arrived while the command was being started
-		pending := *a.stop
-		a.stop = nil
+	case a.rec.Stop != nil: // arrived while the command was being started
+		pending := *a.rec.Stop
+		a.rec.Stop = nil
 		w.haltLocked(a, pending)
 	}
 	w.mu.Unlock()
@@ -418,11 +414,11 @@ func (w *worker) interrupted(a *attempt) (*contract.AttemptResult, bool) {
 	if a.letGo || w.ctx.Err() != nil {
 		return nil, true
 	}
-	if a.stop == nil {
+	if a.rec.Stop == nil {
 		return nil, false
 	}
 	a.phase = contract.PhaseExited
-	outcome, cause := a.stop.outcome(nil)
+	outcome, cause := a.rec.Stop.outcome(nil)
 	res := w.baseResult(a)
 	res.Outcome, res.Cause = outcome, cause
 	return &res, true
@@ -527,11 +523,15 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 	for {
 		select {
 		case exit := <-done:
+			w.mu.Lock()
+			a.phase = contract.PhaseExited
+			close(a.exited)
+			w.mu.Unlock()
 			return exit, true
 		case <-a.wall:
 			a.wall = nil
 			w.mu.Lock()
-			w.haltLocked(a, stopReq{wall: true, save: a.launch.Resumable})
+			w.haltLocked(a, stopReq{Wall: true, Save: a.launch.Resumable})
 			w.mu.Unlock()
 		case <-w.ctx.Done():
 			if a.pubStop != nil {
@@ -546,20 +546,17 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 // and upload outputs (or keep_on_failure files). The result is recorded in
 // custody before delivery so a restart still sends it.
 func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult {
-	close(a.exited)
 	if a.pubStop != nil {
 		a.pubStop()
 		<-a.pubDone
 	}
 	w.mu.Lock()
-	a.phase = contract.PhaseExited
 	var stop *stopReq
-	if a.stop != nil {
-		copy := *a.stop
+	if a.rec.Stop != nil {
+		copy := *a.rec.Stop
 		stop = &copy
 	}
 	reading := a.reading
-	pipelineFault, pipelineDrained := a.pipelineFault, a.pipelineDrained
 	res := w.baseResult(a)
 	res.Run = w.clock.Now().Sub(a.rec.StartedAt)
 	w.mu.Unlock()
@@ -575,10 +572,10 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		res.ExitCode = &code
 	}
 	switch {
-	case stop != nil && !stop.drain:
+	case stop != nil:
 		res.Outcome, res.Cause = stop.outcome(res.Peaks)
-		res.StopKind, res.MemoryAtStop = stop.cause, stop.reading
-		if stop.cause == contract.StopMemory {
+		res.StopKind, res.MemoryAtStop = stop.Cause, stop.Reading
+		if stop.Cause == contract.StopMemory {
 			res.MemoryStopAt = w.clock.Now()
 		}
 	case exit.OOM:
@@ -595,12 +592,8 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		if exit.Cause.Class == "host" {
 			res.Outcome = contract.OutcomeHostFault
 		}
-	case a.launch.Pipeline != nil && (pipelineFault || !pipelineDrained):
+	case a.launch.Pipeline != nil:
 		res.Outcome, res.Cause = contract.OutcomeHostFault, &contract.Cause{Operation: "run", Class: "host", Code: "pipeline_replica_exited", Reason: "resident command exited before the mailbox drained; check stage protocol and worker logs"}
-	case a.launch.Pipeline != nil && exit.Code == 0 && !exit.Signaled:
-		res.Outcome, res.Success = contract.OutcomeAccepted, true
-	case stop != nil: // a stalled mailbox drain used the planned stop path
-		res.Outcome, res.Cause = stop.outcome(res.Peaks)
 	case exit.Code == 0 && !exit.Signaled:
 		res.Outcome, res.Success = contract.OutcomeAccepted, true
 		outputs, cause, err := w.uploadOutputs(a)

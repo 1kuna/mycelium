@@ -38,9 +38,8 @@ func (w *worker) supervisePipeline(a *attempt) (contract.Exit, bool) {
 		defer close(finished)
 		if err := w.runPipeline(ctx, a); err != nil && ctx.Err() == nil {
 			w.mu.Lock()
-			a.pipelineFault = true
-			if a.live() && a.stop == nil {
-				w.stopTreeLocked(a, stopReq{save: true})
+			if a.live() && a.rec.Stop == nil {
+				w.stopTreeLocked(a, stopReq{Save: true})
 			}
 			w.mu.Unlock()
 			log.Printf("worker: %v: pipeline: %v", a.ref, err)
@@ -66,8 +65,7 @@ func (w *worker) runPipeline(ctx context.Context, a *attempt) error {
 	}
 	defer root.Close()
 	if _, err := root.Lstat(pipelineDir + "/drain.json"); err == nil {
-		w.stopDrainingPipeline(a)
-		return nil
+		return w.drainPipeline(a, root)
 	}
 	var ready contract.PipelineReady
 	if err := w.awaitPipelineFile(ctx, a, pipelineDir+"/ready.json", &ready); err != nil {
@@ -425,24 +423,20 @@ func (w *worker) cleanExitedPipeline(a *attempt) {
 func (w *worker) pipelineStopping(a *attempt) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return a.stop != nil
+	return a.rec.Stop != nil
 }
 
 func (w *worker) drainPipeline(a *attempt, root *os.Root) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if err := writePipelineFile(root, "pipeline-drain", pipelineDir+"/drain.json", struct{}{}); err != nil {
 		return err
 	}
-	w.stopDrainingPipeline(a)
-	return nil
-}
-
-func (w *worker) stopDrainingPipeline(a *attempt) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	a.pipelineDrained = true
-	if a.live() && a.stop == nil {
-		w.haltLocked(a, stopReq{save: true, drain: true})
+	if a.live() && a.rec.Stop == nil {
+		w.haltLocked(a, stopReq{Cause: contract.StopDrain, Save: true})
+		w.poke()
 	}
+	return nil
 }
 
 func (w *worker) awaitPipelineFile(ctx context.Context, a *attempt, name string, out any) error {

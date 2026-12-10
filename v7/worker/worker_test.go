@@ -351,6 +351,13 @@ func TestKillAfterGrace(t *testing.T) {
 				if _, killed, _, _ := p.state(); killed != 0 {
 					t.Fatal("XPU attempt killed")
 				}
+				if tc.drain {
+					p.exit(contract.Exit{OOM: true, Signaled: true})
+					h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+					if res, _ := h.api.result(); res.Outcome != contract.OutcomePlanned || res.StopKind != contract.StopDrain {
+						t.Fatalf("exit during drain: %+v", res)
+					}
+				}
 				return
 			}
 			h.until(func() bool { _, k, _, _ := p.state(); return k == 1 }, false)
@@ -384,6 +391,42 @@ func TestCancelWinsOverStop(t *testing.T) {
 	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 	if res, _ := h.api.result(); res.Outcome != contract.OutcomeCancelled {
 		t.Fatalf("result: %+v", res)
+	}
+}
+
+func TestRestartPreservesStopOutcome(t *testing.T) {
+	for _, cause := range []contract.StopCause{contract.StopYield, contract.StopPreempt, contract.StopCancel} {
+		t.Run(string(cause), func(t *testing.T) {
+			h := newHarness(t)
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				l.Variant.Target.Platform, l.Variant.Cards = "xpu", 1
+			})}})
+			h.cycle()
+			h.until(h.phase(ref1, contract.PhaseRunning), false)
+			p := h.runner.proc(0)
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{
+				{Ref: ref1, Action: contract.ActStop, Cause: cause, Save: true},
+			}})
+			h.cycle()
+			if term, killed, _, _ := p.state(); term != 1 || killed != 0 {
+				t.Fatalf("before restart: terminate %d kill %d", term, killed)
+			}
+			h.runner.adopt[ref1] = p
+			h.restart()
+			// The tree finishes before a check-in can resend the stop order.
+			p.exit(contract.Exit{Code: 125, Cause: &contract.Cause{Operation: "sidecar", Class: "job", Code: "sidecar_failed"}})
+			h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+			want := contract.OutcomePlanned
+			if cause == contract.StopCancel {
+				want = contract.OutcomeCancelled
+			}
+			if res, _ := h.api.result(); res.Outcome != want || res.StopKind != cause || res.Cause.Code != string(cause) {
+				t.Fatalf("recovered result: %+v", res)
+			}
+			if _, killed, _, _ := p.state(); killed != 0 {
+				t.Fatal("restart killed a cooperative XPU tree")
+			}
+		})
 	}
 }
 

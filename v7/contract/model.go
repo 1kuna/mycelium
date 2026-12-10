@@ -492,6 +492,7 @@ type RunningAttempt struct {
 	Expected  map[string]uint64 // pool -> E at start
 	StartedAt time.Time
 	Launching bool // the worker has not reported a command start
+	Draining  bool // a resident's mailbox is closed and its grant still holds room
 	Stopping  bool
 	StopAt    time.Time // when the stop began (zero unless Stopping)
 	Resumable bool
@@ -661,6 +662,7 @@ const (
 	StopLeave           StopCause = "leave"
 	StopOff             StopCause = "maintenance"
 	StopUpgrade         StopCause = "upgrade"
+	StopDrain           StopCause = "drain" // a resident closed its mailbox
 	StopCancel          StopCause = "cancel"
 	StopSplit           StopCause = "split" // network-split duplicate (keep the newest save)
 	StopPause           StopCause = "pause" // myce pause --yield

@@ -253,14 +253,28 @@ func TestFreezeAndThaw(t *testing.T) {
 // Terminate reaches main as SIGTERM through the supervisor; main's own exit
 // code is reported.
 func TestTerminateReachesMain(t *testing.T) {
-	s := spec(t, `trap 'exit 7' TERM; touch ready; while true; do sleep 0.05; done`)
-	proc := start(t, New(Config{}), s)
-	waitFor(t, "trap installed", func() bool { _, err := os.Stat(filepath.Join(s.Dirs.Work, "ready")); return err == nil })
-	if err := proc.Terminate(); err != nil {
-		t.Fatal(err)
-	}
-	if e := waitExitOf(t, proc, 10*time.Second); e.Code != 7 {
-		t.Fatalf("exit %+v", e)
+	for _, tc := range []struct {
+		name    string
+		devices []contract.Device
+	}{
+		{name: "main"},
+		{name: "XPU with sidecar", devices: []contract.Device{{ID: "xpu:0", Platform: "xpu", Selector: "0"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := spec(t, `trap 'sleep 0.35; exit 7' TERM; touch ready; while true; do sleep 0.05; done`)
+			s.Devices = tc.devices
+			if len(tc.devices) > 0 {
+				s.Sidecars = []contract.Sidecar{{Name: "helper", Command: []string{"/bin/sh", "-c", "exec sleep 20"}}}
+			}
+			proc := start(t, New(Config{}), s)
+			waitFor(t, "trap installed", func() bool { _, err := os.Stat(filepath.Join(s.Dirs.Work, "ready")); return err == nil })
+			if err := proc.Terminate(); err != nil {
+				t.Fatal(err)
+			}
+			if e := waitExitOf(t, proc, 10*time.Second); e.Code != 7 || e.Cause != nil {
+				t.Fatalf("exit %+v, cause %+v", e, e.Cause)
+			}
+		})
 	}
 }
 
@@ -597,8 +611,31 @@ func TestSidecarExitingEarlyFailsAttempt(t *testing.T) {
 	s := spec(t, `sleep 30`)
 	zero := 0
 	s.Sidecars = []contract.Sidecar{{Name: "bad", Command: []string{"/bin/sh", "-c", "exit 1"}, Port: &zero, Readiness: &contract.Readiness{Path: "/", Timeout: "10s"}}}
-	if e := waitExitOf(t, start(t, New(Config{}), s), 20*time.Second); e.Code != 125 {
+	if e := waitExitOf(t, start(t, New(Config{}), s), 20*time.Second); e.Code != 125 || e.Cause == nil || e.Cause.Code != faultSidecar {
 		t.Fatalf("exit %+v", e)
+	}
+}
+
+func TestTerminateWhileSidecarStarts(t *testing.T) {
+	s := spec(t, "exit 3")
+	zero := 0
+	s.Sidecars = []contract.Sidecar{{
+		Name: "helper", Command: []string{"/bin/sh", "-c", "touch sidecar-started; exec sleep 20"},
+		Port: &zero, Readiness: &contract.Readiness{Path: "/", Timeout: "10s"},
+	}}
+	p := start(t, New(Config{}), s)
+	waitFor(t, "sidecar starting", func() bool {
+		_, err := os.Stat(filepath.Join(s.Dirs.Work, "sidecar-started"))
+		return err == nil
+	})
+	if err := p.Terminate(); err != nil {
+		t.Fatal(err)
+	}
+	if e := waitExitOf(t, p, 10*time.Second); e.Cause != nil || !e.Signaled || e.Code != 128+int(syscall.SIGTERM) {
+		t.Fatalf("stop during readiness: %+v", e)
+	}
+	if _, mainStarted := p.Started(); mainStarted {
+		t.Fatal("main started before sidecar readiness")
 	}
 }
 

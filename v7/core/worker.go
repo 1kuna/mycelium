@@ -414,6 +414,9 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 	if r.Stopping && (r.StopKind != "" && a.WorkerStop != r.StopKind || a.MemoryAtStop == nil && r.MemoryAtStop != nil) {
 		wa := w.attempt(id)
 		recordWorkerStop(wa, r.StopKind, r.MemoryAtStop)
+		if r.StopKind == contract.StopDrain && isReplica(q.jobs[a.Ref.Job]) {
+			wa.Drain = true
+		}
 		a = wa
 	}
 	if s := a.Stop; s != nil && s.AcknowledgedAt == nil && r.Stopping && r.StopKind == s.Cause && isReplica(q.jobs[a.Ref.Job]) {
@@ -486,14 +489,13 @@ func (q *Queue) releaseAttempt(w *txn, a *store.Attempt, cause *contract.Cause) 
 	q.afterRelease(w, a.Ref.Job)
 }
 
-// stopOutcome attributes an attempt that ended without a result. A stop the
-// queue ordered (pause, cancel, a planned move) settles as that stop however
-// the attempt went; only an end nobody asked for is a host fault.
+// stopOutcome attributes an attempt when no result is available. A queue
+// order or a worker-confirmed drain provides the stop reason.
 func (q *Queue) stopOutcome(a *store.Attempt) contract.Outcome {
 	switch {
 	case a.Stop != nil && a.Stop.Cause == contract.StopCancel:
 		return contract.OutcomeCancelled
-	case a.Stop != nil:
+	case a.Stop != nil || a.WorkerStop == contract.StopDrain:
 		return contract.OutcomePlanned
 	}
 	return contract.OutcomeHostFault
