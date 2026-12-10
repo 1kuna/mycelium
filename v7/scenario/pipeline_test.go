@@ -402,6 +402,30 @@ func TestPipelineReplacementFencesOnlyItsLease(t *testing.T) {
 	}
 }
 
+func TestPipelineTaskDeadlineFencesLeaseAtLoss(t *testing.T) {
+	f := newFleet(t, smallGPU, cpuBox)
+	original, peer := f.m[f.order[0]], f.m[f.order[1]]
+	spec := pipelineSpec(1, gpu("first", 4), nil)
+	deadline := f.clock.Now().Add(90 * time.Second)
+	spec.Pipeline.Tasks[0].Deadline = &deadline
+	f.submit(spec)
+	f.until("original resident", func() bool { return len(original.running()) == 1 })
+	resident := original.running()[0]
+	lease := original.pullPipeline(resident).Tasks[0]
+
+	f.clock.Advance(deadline.Sub(f.clock.Now()) - 75*time.Second)
+	original.checkin()
+	f.clock.Advance(75 * time.Second)
+	peer.checkin()
+	f.tick()
+
+	if got := f.job(lease.Ref.Job); got.State != contract.StateFailed || got.DiagnosticCode != "pipeline_task_deadline" {
+		t.Fatalf("deadline did not settle the expired task: %s %s", got.State, got.DiagnosticCode)
+	}
+	result := contract.AttemptResult{Ref: lease.Ref, Machine: original.id, Session: original.session, Released: true}
+	assertPipelineResultCode(t, f.node.Queue.Complete(f.ctx, result), contract.CodeRequestStale)
+}
+
 func reportPipelineCustody(t *testing.T, m *machine, resident contract.AttemptRef, phase contract.AttemptPhase, live bool) {
 	t.Helper()
 	reply, err := m.c.Checkin(m.f.ctx, contract.Checkin{Machine: m.id, Session: m.session, PreviousSession: m.prev,

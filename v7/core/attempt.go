@@ -251,7 +251,8 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 	if j.Checkpoint != nil {
 		w.see = append(w.see, append(refs(j.Checkpoint.Files), j.Checkpoint.Marker)...)
 	}
-	for id, a := range q.attempts {
+	for id := range q.attempts {
+		a := w.attemptOr(id)
 		if a.Ref.Job == j.ID {
 			if a.ExpiredAt != nil && a.EndedAt == nil {
 				q.settleExpiry(w, w.attempt(id))
