@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	buildenv "mycelium/v7/env"
 	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
@@ -696,6 +697,74 @@ func TestEnvironmentBuildHostFailureRoutesElsewhere(t *testing.T) {
 	if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "infrastructure_retries_exhausted" ||
 		got.InfrastructureRetries != 2 || got.Starts != 0 {
 		t.Fatalf("setup refusals bypassed the infrastructure budget: %+v", got)
+	}
+}
+
+func TestNPMGrantReplaysOnlyItsSavedVariantAfterUpgrade(t *testing.T) {
+	for _, osName := range []string{"linux", "darwin"} {
+		t.Run(osName, func(t *testing.T) {
+			e := newEnv(t)
+			e.cfg.Planner = plan.New()
+			e.cfg.Variants = func(s contract.Spec, _ *contract.Extension) ([]contract.Variant, error) {
+				var vs []contract.Variant
+				for _, target := range s.Targets {
+					vs = append(vs, contract.Variant{Target: target, CPUCores: 1})
+				}
+				return vs, nil
+			}
+			e.reopen()
+			inv := inventory
+			inv.Kind.OS = osName
+			inv.Sandbox = []string{"bwrap"}
+			if osName == "darwin" {
+				inv.Sandbox = []string{"seatbelt"}
+			}
+			checkin := func(updated bool) contract.CheckinReply {
+				t.Helper()
+				inv.ProjectNPM = updated
+				reply, err := e.q.Checkin(e.ctx, contract.Checkin{
+					Machine: "worker", Session: "worker-session", Inventory: &inv,
+					Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8,
+						Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return reply
+			}
+			s := spec("node")
+			s.Targets = []contract.ExecutionTarget{{OS: "darwin", Platform: "cpu"}}
+			if osName == "linux" {
+				s.Targets = append(s.Targets, contract.ExecutionTarget{OS: "linux", Platform: "cpu"})
+			}
+			s.Environment = contract.Environment{Backend: "npm", LockFile: "package-lock.json", Files: map[string][]byte{
+				"package.json":      []byte(`{}`),
+				"package-lock.json": []byte(`{"lockfileVersion":3,"packages":{}}`),
+				"pixi.toml":         []byte("[workspace]"),
+				"pixi.lock":         []byte("version: 6\nenvironments:\n  default:\n    channels: []\n    packages: {linux-64: []}\npackages: []"),
+			}}
+			checkin(false)
+			j := e.submit(s)
+			e.tick()
+			if got := e.job(j.ID); got.Attempt != 1 {
+				t.Fatalf("legacy planner did not create an unsent grant: %+v", got)
+			}
+			e.cfg.Variants = buildenv.Variants
+			e.reopen()
+			if st := find(checkin(false), contract.ActStart); st != nil {
+				t.Fatalf("old worker received an npm launch after queue upgrade: %+v", st)
+			}
+			checkin(true)
+			e.tick()
+			if osName == "linux" {
+				st := find(checkin(true), contract.ActStart)
+				if st == nil || !st.Launch.Variant.ProjectNPM() || st.Launch.Variant.Target.OS != "linux" {
+					t.Fatalf("updated worker did not receive its locked variant: %+v", st)
+				}
+			} else if got := e.job(j.ID); got.DiagnosticCode != "job_platform_invalid" || got.Losses != 0 {
+				t.Fatalf("invalid unseen grant did not settle as a recipe error: %+v", got)
+			}
+		})
 	}
 }
 

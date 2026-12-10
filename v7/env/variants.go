@@ -64,6 +64,7 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 		recipe = &r
 	}
 	var out []contract.Variant
+	var nodeTargetOK bool
 	for _, t := range targetsFor(s.Targets, platforms) {
 		v := contract.Variant{Target: t, Exclusive: s.ExclusiveDevice, CPUCores: max(1, n.CPUCores), MinCPUCores: n.MinCPUCores,
 			MinHostBytes: gb(n.MinHostMemoryGB), FirstRunHost: gb(max(n.HostMemoryGB, s.SizeHint.HostMemoryGB)), Network: n.Network,
@@ -84,11 +85,12 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 			r.Platform = t.Platform
 			v.Environment = &r
 		}
-		if v.AllowsNodeTarget(t) {
-			out = append(out, v)
-		}
+		// Preserve variant indexes for grants persisted before node-layer
+		// coverage was checked. Placement rules out incompatible routes.
+		nodeTargetOK = nodeTargetOK || v.AllowsNodeTarget(t)
+		out = append(out, v)
 	}
-	if len(out) == 0 {
+	if !nodeTargetOK {
 		findings = append(findings, invalid("job_platform_invalid", "needs.platform, targets and the locked environment leave no way to run this job"))
 	}
 	if err := contract.ValidationErrors(findings...); err != nil {
@@ -209,6 +211,7 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 	}
 	var out []contract.Variant
 	var findings []error
+	var nodeTargetOK bool
 	for _, ev := range declared {
 		t := ev.Target
 		if len(s.Targets) > 0 && !slices.ContainsFunc(s.Targets, func(d contract.ExecutionTarget) bool {
@@ -242,12 +245,11 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 				seen[sc.Environment] = true
 			}
 		}
-		if v.AllowsNodeTarget(t) {
-			out = append(out, v)
-		}
+		nodeTargetOK = nodeTargetOK || v.AllowsNodeTarget(t)
+		out = append(out, v)
 	}
-	if len(out) == 0 {
-		return nil, invalid("job_platform_invalid", "no variant of "+e.Name+"@"+e.Version+" matches the job's targets")
+	if !nodeTargetOK {
+		findings = append(findings, invalid("job_platform_invalid", "no variant of "+e.Name+"@"+e.Version+" matches the job's targets and the locked environment"))
 	}
 	if err := contract.ValidationErrors(findings...); err != nil {
 		return nil, err

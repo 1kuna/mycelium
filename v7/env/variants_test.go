@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"mycelium/v7/contract"
@@ -132,5 +133,18 @@ func TestExtensionVariants(t *testing.T) {
 	}
 	if _, err = Variants(contract.Spec{Extension: "missing@1"}, nil); err == nil {
 		t.Fatal("unregistered extension compiled")
+	}
+	x.Variants = x.Variants[:1]
+	x.Variants[0].Target.OS = "darwin"
+	x.Variants[0].Environments["tools"] = contract.EnvironmentRecipe{Backend: "npm", LockFile: "package-lock.json", Files: map[string][]byte{
+		"package.json":      []byte(`{"bad":}`),
+		"package-lock.json": []byte(`{"lockfileVersion":0}`),
+		"pixi.toml":         []byte("[workspace]"),
+		"pixi.lock":         []byte("version: 6\nenvironments:\n  default:\n    packages: {linux-64: []}\npackages: []"),
+	}}
+	_, err = Variants(contract.Spec{Extension: "fixture@1"}, x)
+	if err == nil || !strings.Contains(err.Error(), "package.json") || !strings.Contains(err.Error(), "lockfileVersion") ||
+		!strings.Contains(err.Error(), "matches the job's targets and the locked environment") {
+		t.Fatalf("extension compilation did not report all recipe findings: %v", err)
 	}
 }
