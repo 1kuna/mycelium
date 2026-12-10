@@ -331,7 +331,7 @@ esac
 			"package.json":      []byte(`{}`),
 			"package-lock.json": []byte(`{"lockfileVersion":3,"packages":{"":{}}}`),
 			"pixi.toml":         []byte("[workspace]"),
-			"pixi.lock":         []byte("version: 7"),
+			"pixi.lock":         []byte("version: 7\nenvironments: {default: {}}\npackages: []"),
 		},
 		Build: []string{"package-tool"},
 	}}
@@ -364,6 +364,17 @@ func TestInvalidNPMRecipeReportsAllFindingsBeforeBuild(t *testing.T) {
 	for _, finding := range []string{"package.json", "lockfileVersion", "packages entries", "pixi.lock", "pixi.toml"} {
 		if !strings.Contains(typed.Cause.Reason, finding) {
 			t.Fatalf("missing %s in %s", finding, typed.Cause.Reason)
+		}
+	}
+	recipe.Files["package.json"] = []byte(`{}`)
+	recipe.Files["package-lock.json"] = []byte(`{"lockfileVersion":3,"packages":{}}`)
+	recipe.Files["pixi.toml"] = []byte("[workspace]")
+	for _, lock := range []string{"{}", "version: '7'", "version: 7", "version: 7\nenvironments: []\npackages: {}"} {
+		recipe.Files["pixi.lock"] = []byte(lock)
+		_, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe})
+		if !errors.As(err, &typed) || typed.Cause.LaunchFaultCode() != "job_environment_invalid" ||
+			!strings.Contains(typed.Cause.Reason, "pixi.lock") || len(runner.started()) != 0 {
+			t.Fatalf("malformed Pixi lock %q reached build or gave an opaque error: %v", lock, err)
 		}
 	}
 }

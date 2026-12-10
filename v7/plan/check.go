@@ -147,9 +147,14 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 	}
 	if rsn.Code != contract.ReasonFasterElsewhere && rsn.Code != contract.ReasonProjectLimit {
 		prep := pl.Environments[id]
-		preparing := slices.Contains(pl.PrewarmJobs[prep.Machine], id) || prep.State == contract.EnvironmentBuilding
-		cold := preparing && slices.ContainsFunc(routes, func(r *route) bool {
-			return r.m.v.ID == prep.Machine && r.missing != nil && p.canPrepare(r)
+		offer := pl.Prewarm[prep.Machine]
+		cold := slices.ContainsFunc(routes, func(r *route) bool {
+			if r.m.v.ID != prep.Machine || r.missing == nil || !p.canPrepare(r) {
+				return false
+			}
+			key := r.missing.Key
+			return r.m.v.Environments[key].State == contract.EnvironmentBuilding ||
+				offer != nil && offer.Key == key && slices.Contains(pl.PrewarmJobs[prep.Machine], id)
 		})
 		for _, r := range open {
 			if r.startable() && (!cold || j.v.Refused[r.m.v.ID] <= j.v.Refused[prep.Machine]) {

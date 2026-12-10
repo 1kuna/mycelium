@@ -156,6 +156,17 @@ type EnvironmentPreparation struct {
 	Cause     *Cause     `json:"cause,omitempty"`      // absent for resource waits
 }
 
+// PreparationSlotAvailable reports whether the worker's serial builder can
+// work on key, including when it is already building that recipe.
+func PreparationSlotAvailable(reports map[string]EnvironmentPreparation, key string) bool {
+	for active, report := range reports {
+		if active != key && report.State == EnvironmentBuilding {
+			return false
+		}
+	}
+	return true
+}
+
 const (
 	EnvironmentPending  = "pending"
 	EnvironmentBuilding = "building"

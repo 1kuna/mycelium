@@ -109,7 +109,7 @@ func TestEntryCollectsNPMRecipeFindings(t *testing.T) {
 		"mycelium.yaml":     "project: fixture\nentries:\n  test:\n    run: {command: [node]}\n    environment: {backend: npm, lock_file: ./package-lock.json}\n",
 		"package.json":      `{"bad": }`,
 		"package-lock.json": `{"lockfileVersion": 3, "packages": {}}`,
-		"pixi.lock":         "version: 7",
+		"pixi.lock":         "version: 7\nenvironments: {default: {}}\npackages: []",
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(contents), 0o600); err != nil {
 			t.Fatal(err)

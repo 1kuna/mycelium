@@ -74,6 +74,21 @@ func TestFailedWarmGPURoutePreparesHealthyPeer(t *testing.T) {
 	if st := startOf(p, j.ID); st == nil || st.Machine != warm.ID {
 		t.Fatalf("warm retry did not run when the cold peer lacked build room: %+v", p)
 	}
+	cold.Sample.FreeCPUs = 4
+	cold.Environments = map[string]contract.EnvironmentPreparation{
+		"other": {State: contract.EnvironmentBuilding},
+	}
+	p = planChecked(t, snapshot([]contract.MachineView{warm, cold}, j))
+	if st := startOf(p, j.ID); st == nil || st.Machine != warm.ID || p.Prewarm[cold.ID] != nil {
+		t.Fatalf("warm retry did not run while the cold peer built another recipe: %+v", p)
+	}
+	cold.Environments = map[string]contract.EnvironmentPreparation{
+		"recipe": {State: contract.EnvironmentBuilding},
+	}
+	p = planChecked(t, snapshot([]contract.MachineView{warm, cold}, j))
+	if st := startOf(p, j.ID); st != nil || p.Environments[j.ID].State != contract.EnvironmentBuilding {
+		t.Fatalf("job did not wait for its own recipe already building: %+v", p)
+	}
 }
 
 func TestProjectNPMPlacementRequiresReadOnlyCache(t *testing.T) {

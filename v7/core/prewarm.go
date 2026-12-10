@@ -68,7 +68,7 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 		return
 	}
 	p := m.Preparation
-	if p != nil && p.Key != r.Key && c.Environments[p.Key].State == contract.EnvironmentBuilding {
+	if !contract.PreparationSlotAvailable(c.Environments, r.Key) {
 		return
 	}
 	if state.State == contract.EnvironmentBuilding {

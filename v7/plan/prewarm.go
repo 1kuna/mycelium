@@ -38,7 +38,7 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 		state.Detail = "waiting for disk headroom"
 	}
 	p.out.Environments[j.v.ID] = state
-	if p.canPrepare(r) {
+	if p.canChoosePreparation(r) {
 		if p.out.Prewarm[m.ID] == nil {
 			p.out.Prewarm[m.ID] = r.missing
 		}
@@ -51,13 +51,13 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 
 func (p *pass) canChoosePreparation(r *route) bool {
 	selected := p.out.Prewarm[r.m.v.ID]
-	return p.canPrepare(r) && (selected == nil || selected.Key == r.missing.Key ||
-		r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding)
+	return p.canPrepare(r) && (selected == nil || selected.Key == r.missing.Key)
 }
 
 func (p *pass) canPrepare(r *route) bool {
 	state := r.m.v.Environments[r.missing.Key]
 	return r.m.v.Prewarm && !r.diskBlocked &&
+		contract.PreparationSlotAvailable(r.m.v.Environments, r.missing.Key) &&
 		(state.RetryAt == nil || !p.now.Before(*state.RetryAt)) &&
 		(state.State == contract.EnvironmentBuilding || r.m.v.Sample.FreeCPUs >= 1 && r.m.slack("ram", nil) > 0)
 }

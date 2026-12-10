@@ -18,18 +18,16 @@ func npmLockFindings(r contract.EnvironmentRecipe) []string {
 	_, pixiManifest := r.Files["pixi.toml"]
 	if pixiLock || pixiManifest {
 		var workspace map[string]any
-		var locked yaml.Node
 		switch b := r.Files["pixi.toml"]; {
 		case len(b) == 0:
 			findings = append(findings, "the npm Node layer needs a nonempty pixi.toml beside package-lock.json")
 		case toml.Unmarshal(b, &workspace) != nil:
 			findings = append(findings, "pixi.toml must be valid TOML")
 		}
-		switch b := r.Files["pixi.lock"]; {
-		case len(b) == 0:
+		if b := r.Files["pixi.lock"]; len(b) == 0 {
 			findings = append(findings, "the npm Node layer needs a nonempty pixi.lock beside package-lock.json")
-		case yaml.Unmarshal(b, &locked) != nil || len(locked.Content) != 1 || locked.Content[0].Kind != yaml.MappingNode:
-			findings = append(findings, "pixi.lock must be a valid YAML mapping. Regenerate it with pixi lock.")
+		} else if finding := pixiLockFinding(b); finding != "" {
+			findings = append(findings, finding+" Regenerate it with pixi lock.")
 		}
 	}
 
@@ -59,4 +57,23 @@ func npmLockFindings(r contract.EnvironmentRecipe) []string {
 	// npm may omit the root package or normalize declarations there. Only
 	// npm ci has enough information to check that it can install the lock.
 	return findings
+}
+
+func pixiLockFinding(b []byte) string {
+	var lock map[string]yaml.Node
+	if yaml.Unmarshal(b, &lock) != nil || lock == nil {
+		return "pixi.lock must be a valid YAML mapping."
+	}
+	var version uint64
+	tag := lock["version"]
+	if tag.ShortTag() != "!!int" || tag.Decode(&version) != nil || version == 0 {
+		return "pixi.lock must declare a positive integer version."
+	}
+	// Rattler lock versions 4 through 7 require these two top-level fields.
+	// Older and future versions can use a different shape.
+	if version >= 4 && version <= 7 &&
+		(lock["environments"].Kind != yaml.MappingNode || lock["packages"].Kind != yaml.SequenceNode) {
+		return "pixi.lock must contain an environments mapping and a packages list."
+	}
+	return ""
 }
