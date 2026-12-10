@@ -84,12 +84,14 @@ type sweeper struct {
 func (s *sweeper) Register(e contract.Evictable)            { s.registered = append(s.registered, e) }
 func (s *sweeper) SetNeeded(map[string]string)              {}
 func (s *sweeper) Trim(context.Context, string, bool) error { return nil }
-func (s *sweeper) Need(_ context.Context, _ string, b uint64) error {
+func (s *sweeper) Reserve(_ context.Context, _ string, b uint64) (contract.DiskReservation, error) {
 	s.needs = append(s.needs, b)
-	return nil
+	return copyReservation{}, nil
 }
-func (s *sweeper) Reserve(ctx context.Context, path string, b uint64) (contract.DiskReservation, error) {
-	return copyReservation{}, s.Need(ctx, path, b)
+
+func (s *sweeper) ReserveBuild(ctx context.Context, _ string, b uint64, _ bool) (contract.DiskBuild, error) {
+	s.needs = append(s.needs, b)
+	return unmeteredBuild{ctx}, nil
 }
 
 type copyReservation struct{}

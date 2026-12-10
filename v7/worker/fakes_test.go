@@ -407,19 +407,26 @@ func (e fakeEnvs) Prepare(_ context.Context, req contract.EnvRequest) (contract.
 	}
 	return contract.Activation{Key: "env", Env: map[string]string{"VIRTUAL_ENV": "/env"}}, nil
 }
-func (fakeEnvs) Ready(contract.Inventory) []string             { return []string{"env"} }
-func (fakeEnvs) Release(...string)                             {}
-func (fakeEnvs) RecoverBuilds(context.Context) error           { return nil }
-func (fakeEnvs) HoldRecovered() func()                         { return func() {} }
-func (fakeEnvs) PublicCopyBytes() map[string]uint64            { return nil }
-func (fakeEnvs) PruneRetired(context.Context) error            { return nil }
-func (fakeEnvs) Entries() []contract.CacheEntry                { return nil }
-func (fakeEnvs) Remove(context.Context, string) error          { return nil }
-func (fakeSweeper) Register(contract.Evictable)                {}
-func (fakeSweeper) Need(context.Context, string, uint64) error { return nil }
+func (fakeEnvs) Ready(contract.Inventory) []string    { return []string{"env"} }
+func (fakeEnvs) Release(...string)                    {}
+func (fakeEnvs) RecoverBuilds(context.Context) error  { return nil }
+func (fakeEnvs) HoldRecovered() func()                { return func() {} }
+func (fakeEnvs) PublicCopyBytes() map[string]uint64   { return nil }
+func (fakeEnvs) PruneRetired(context.Context) error   { return nil }
+func (fakeEnvs) Entries() []contract.CacheEntry       { return nil }
+func (fakeEnvs) Remove(context.Context, string) error { return nil }
+func (fakeSweeper) Register(contract.Evictable)       {}
 func (fakeSweeper) Reserve(context.Context, string, uint64) (contract.DiskReservation, error) {
-	panic("worker tests do not copy public environments through fakeSweeper")
+	return fakeDiskReservation{}, nil
 }
+func (fakeSweeper) ReserveBuild(context.Context, string, uint64, bool) (contract.DiskBuild, error) {
+	panic("worker tests substitute the environment builder")
+}
+
+type fakeDiskReservation struct{}
+
+func (fakeDiskReservation) Release() {}
+
 func (fakeSweeper) SetNeeded(map[string]string)              {}
 func (fakeSweeper) Trim(context.Context, string, bool) error { return nil }
 

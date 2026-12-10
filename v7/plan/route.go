@@ -184,9 +184,9 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 	if v.CanPrewarm(j.v.Ephemeral, m.v) {
 		if recipe := v.MissingEnvironment(m.v.Ready); recipe != nil {
 			state := m.v.Environments[recipe.Key]
-			if !state.Failed() {
+			if !state.Failed() && (state.State != contract.EnvironmentBuilding || state.BuildingAt(p.now)) {
 				r.missing = recipe
-				r.building = state.State == contract.EnvironmentBuilding
+				r.building = state.BuildingAt(p.now)
 			}
 		}
 	}

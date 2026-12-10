@@ -118,16 +118,15 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 	if logs == nil {
 		logs = io.Discard
 	}
-	var unlock func()
-	if req.BackgroundRAM > 0 {
-		var ok bool
-		if unlock, ok = c.tryLockKey(key); !ok {
-			return contract.Activation{}, errors.New("environment cache key is busy")
-		}
-	} else {
-		unlock = c.lockKey(key)
+	unlock, err := c.acquireKey(ctx, key, req.BackgroundRAM > 0)
+	if err != nil {
+		return contract.Activation{}, err
 	}
-	defer unlock()
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return contract.Activation{}, err
 	}
@@ -147,30 +146,29 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 		if err := ctx.Err(); err != nil {
 			return contract.Activation{}, err
 		}
-		if c.sweep != nil {
-			if err := c.sweep.Need(ctx, c.root, c.measuredBytes(key)); err != nil {
-				return contract.Activation{}, err
-			}
-		}
 		m, err = c.buildPublic(ctx, req, logs)
 		if err != nil {
 			return contract.Activation{}, err
 		}
 	}
 
+	c.touchMarker(dir)
+	c.mu.Lock()
+	c.inUse[key]++
+	c.mu.Unlock()
+	unlock()
+	unlock = nil
+
 	// A prewarm has no attempt to own a view. Keep its activation path-free.
 	act := contract.Activation{Key: key, Build: m.Build}
 	if req.ViewRoot != "" {
 		act, err = c.privateView(ctx, dir, req, m)
 		if err != nil {
+			c.Release(key)
 			return contract.Activation{}, err
 		}
 		fmt.Fprintf(logs, "environment %s: private view prepared by %s in %s\n", short(key), act.View.Method, act.View.Duration.Round(time.Microsecond))
 	}
-	c.touchMarker(dir)
-	c.mu.Lock()
-	c.inUse[key]++
-	c.mu.Unlock()
 	return act, nil
 }
 
@@ -181,6 +179,12 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 	if err := c.cleanPublicBuild(ctx, stage); err != nil {
 		return marker{}, err
 	}
+	disk, err := c.reserveBuild(ctx, req)
+	if err != nil {
+		return marker{}, err
+	}
+	defer disk.Release()
+	ctx = disk.Context()
 	defer func() { err = errors.Join(err, os.RemoveAll(stage)) }()
 	if err := os.MkdirAll(stage, 0700); err != nil {
 		return marker{}, err
@@ -216,7 +220,10 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return context.Cause(ctx)
+		}
+		if err == nil && req.Progress != nil {
+			req.Progress()
 		}
 		return err
 	}
@@ -267,11 +274,14 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 	env["UV_CACHE_DIR"] = filepath.Join(stage, "install-cache")
 	fmt.Fprintf(logs, "environment %s: installing verified wheels\n", short(r.Key))
 	err = run(true, "pip", "sync", "--python", python, "--no-build", "--no-index", "--require-hashes", wheelPlanFile)
+	if err != nil {
+		if wheelErr := server.close(); wheelErr != nil {
+			return marker{}, wheelErr
+		}
+		return marker{}, publicStep("uv could not install the wheel plan", err, ctx)
+	}
 	if wheelErr := server.downloadFailures(); wheelErr != nil {
 		return marker{}, wheelErr
-	}
-	if err != nil {
-		return marker{}, publicStep("uv could not install the wheel plan", err, ctx)
 	}
 	if requirements {
 		// Only the verified broker can answer a network request during
@@ -297,18 +307,18 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 	if err := normalizeImageLinks(ctx, image); err != nil {
 		return marker{}, err
 	}
-	if err := relocatePython(ctx, image, image, c.envDir(r.Key)); err != nil {
+	if err := relocatePython(ctx, image, image, c.envDir(r.Key), overwrite); err != nil {
 		return marker{}, err
 	}
-	if err := ctx.Err(); err != nil {
+	if err := context.Cause(ctx); err != nil {
 		return marker{}, err
 	}
-	if c.sweep != nil {
-		if err := c.sweep.Need(ctx, c.root, 0); err != nil {
-			return marker{}, err
-		}
+	if err := disk.Check(); err != nil {
+		return marker{}, err
 	}
-	m.Build, m.Bytes = time.Since(start), treeBytes(image)
+	m.Build = time.Since(start)
+	m.Bytes, m.Entries = treeUsage(image)
+	m.Entries++ // the publication marker
 	markerBytes, err := json.Marshal(m)
 	if err != nil {
 		return marker{}, err
@@ -327,8 +337,8 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 }
 
 func publicStep(message string, err error, ctx context.Context) error {
-	if ctx.Err() != nil {
-		return ctx.Err()
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
 	}
 	return fmt.Errorf("%w: %s: %w", contract.ErrPublicEnvironmentBuild, message, err)
 }
@@ -356,20 +366,19 @@ func verifyRequirementPins(stage string, raw []byte, server *wheelServer, run fu
 }
 
 func (w *wheelServer) requirementWheelhouse(wheelhouse, pins string) (string, []string, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	paths := make([]string, 0, len(w.wheels))
-	for path, entry := range w.wheels {
+	completed := w.completed()
+	paths := make([]string, 0, len(completed))
+	for path, entry := range completed {
 		if entry.file != nil {
 			paths = append(paths, path)
 		}
 	}
 	sort.Slice(paths, func(i, j int) bool {
-		return len(w.wheels[paths[i]].wheel.source) > len(w.wheels[paths[j]].wheel.source)
+		return len(completed[paths[i]].wheel.source) > len(completed[paths[j]].wheel.source)
 	})
 	var links []string
 	for _, path := range paths {
-		entry := w.wheels[path]
+		entry := completed[path]
 		dir := filepath.Join(wheelhouse, entry.wheel.digest)
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			return "", nil, err

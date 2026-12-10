@@ -262,14 +262,14 @@ func TestUpgradeReplacesVerifiedBinary(t *testing.T) {
 	os.WriteFile(exe, []byte("old"), 0o755)
 
 	serve = []byte("#!/bin/sh\necho bad\n")
-	if _, err := Upgrade(context.Background(), c, "v7.0.0", exe); err == nil {
+	if _, err := Upgrade(context.Background(), c, "v7.0.0", exe, nil); err == nil {
 		t.Fatal("an unverified artifact was installed")
 	}
 	if b, _ := os.ReadFile(exe); string(b) != "old" {
 		t.Fatal("a failed upgrade touched the binary")
 	}
 	serve = binary
-	if v, err := Upgrade(context.Background(), c, "v7.0.0", exe); err != nil || v != "v7.1.0" {
+	if v, err := Upgrade(context.Background(), c, "v7.0.0", exe, nil); err != nil || v != "v7.1.0" {
 		t.Fatalf("%s %v", v, err)
 	}
 	if b, _ := os.ReadFile(exe); !bytes.Equal(b, binary) {

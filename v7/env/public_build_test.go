@@ -378,8 +378,10 @@ func TestPublicRequirementPinsUseUV(t *testing.T) {
 		http.ServeFile(w, r, cached)
 	}))
 	t.Cleanup(fixture.Close)
+	complete := make(chan struct{})
+	close(complete)
 	server := &wheelServer{listener: fixture.Listener, wheels: map[string]*servedWheel{
-		"/" + name: {wheel: directWheel{source: source, filename: name, digest: digest}, file: file},
+		"/" + name: {wheel: directWheel{source: source, filename: name, digest: digest}, file: file, done: complete},
 	}}
 	for _, tt := range []struct {
 		name, line string
@@ -414,7 +416,7 @@ func TestPublicCopyPreservesContentsAndBudgetsForFullFiles(t *testing.T) {
 	payload := bytes.Repeat([]byte("x"), 64<<10+17)
 	mustWrite(t, filepath.Join(src, "nested", "payload"), payload, 0600)
 	mustWrite(t, filepath.Join(src, "empty"), nil, 0600)
-	budget, err := copyBudget(t.Context(), src, block)
+	_, budget, err := viewBudgets(t.Context(), src, block)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -4,12 +4,21 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
 )
+
+func reserveAndRelease(s contract.Sweeper, ctx context.Context, volume string, bytes uint64) error {
+	r, err := s.Reserve(ctx, volume, bytes)
+	if r != nil {
+		r.Release()
+	}
+	return err
+}
 
 func TestDiskAdmissionWaitsForCopyReservation(t *testing.T) {
 	for _, waiter := range []string{"copy", "staging"} {
@@ -29,7 +38,7 @@ func TestDiskAdmissionWaitsForCopyReservation(t *testing.T) {
 				done := make(chan error, 1)
 				go func() {
 					if waiter == "staging" {
-						done <- s.Need(t.Context(), volume, 6*gib)
+						done <- reserveAndRelease(s, t.Context(), volume, 6*gib)
 						return
 					}
 					second, err := s.Reserve(t.Context(), volume, 6*gib)
@@ -67,7 +76,7 @@ func TestDiskAdmissionRefusesWhenCopySettlesWithoutEnoughSpace(t *testing.T) {
 		}
 		defer copy.Release()
 		done := make(chan error, 1)
-		go func() { done <- s.Need(t.Context(), volume, 6*gib) }()
+		go func() { done <- reserveAndRelease(s, t.Context(), volume, 6*gib) }()
 		synctest.Wait()
 		select {
 		case err := <-done:
@@ -105,8 +114,8 @@ func TestDiskAdmissionResumesWhenCancelledCopyReleasesReservation(t *testing.T) 
 		waitCtx, stopWaiting := context.WithCancel(t.Context())
 		defer stopWaiting()
 		waiting, done := make(chan error, 1), make(chan error, 1)
-		go func() { waiting <- s.Need(waitCtx, volume, gib) }()
-		go func() { done <- s.Need(t.Context(), volume, 10*gib) }()
+		go func() { waiting <- reserveAndRelease(s, waitCtx, volume, gib) }()
+		go func() { done <- reserveAndRelease(s, t.Context(), volume, 10*gib) }()
 		synctest.Wait()
 		stopWaiting()
 		if err := <-waiting; !errors.Is(err, context.Canceled) {
@@ -165,17 +174,17 @@ func TestSweepFreesByTheOneDiskRule(t *testing.T) {
 	total := uint64(1000) * gb // floor 40 GiB
 	s.disk = func(string) (uint64, uint64, error) { return 40*gb + freed, total, nil }
 
-	if err := s.Need(context.Background(), vol+"/not-yet", 0); err != nil || len(cache.removed) != 0 {
+	if err := reserveAndRelease(s, context.Background(), vol+"/not-yet", 0); err != nil || len(cache.removed) != 0 {
 		t.Fatalf("the floor holds: removed %v, %v", cache.removed, err)
 	}
-	if err := s.Need(context.Background(), vol, 4*gb); err != nil {
+	if err := reserveAndRelease(s, context.Background(), vol, 4*gb); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"idle-old", "idle-new", "old-fail", "new-fail"}
 	if !reflect.DeepEqual(cache.removed, want) {
 		t.Fatalf("removed %v, want %v", cache.removed, want)
 	}
-	err := s.Need(context.Background(), vol, 10*gb)
+	err := reserveAndRelease(s, context.Background(), vol, 10*gb)
 	if !errors.Is(err, ErrNoRoom) || causeCode(t, err).Class != "storage_full" {
 		t.Fatalf("beyond every rebuildable entry: %v", err)
 	}
@@ -212,10 +221,10 @@ func TestSweepUnderFloorKeepsQueuedAndProductionEntries(t *testing.T) {
 	s.Register(cache)
 	s.SetNeeded(map[string]string{"queued-input": "experiment", "production-environment": "production"})
 	s.disk = func(string) (uint64, uint64, error) { return 36*gb + freed, 1000 * gb, nil }
-	if err := s.Need(context.Background(), vol, gb); err != nil || freed != 5*gb {
+	if err := reserveAndRelease(s, context.Background(), vol, gb); err != nil || freed != 5*gb {
 		t.Fatalf("could not stage after reclaiming idle entries: %v, removed %v", err, cache.removed)
 	}
-	if err := s.Need(context.Background(), vol, 2*gb); !errors.Is(err, ErrNoRoom) || freed != 5*gb {
+	if err := reserveAndRelease(s, context.Background(), vol, 2*gb); !errors.Is(err, ErrNoRoom) || freed != 5*gb {
 		t.Fatalf("reclaimed held entries: %v, removed %v", err, cache.removed)
 	}
 }
@@ -244,4 +253,68 @@ func TestCacheTrimRestoresHeadroomAndOperatorCanReclaimTheRest(t *testing.T) {
 	if len(cache.entries) != 3 {
 		t.Fatalf("lost a held entry: %v", cache.entries)
 	}
+}
+
+func TestUnboundedPrewarmYieldsDiskToAnExactWriter(t *testing.T) {
+	volume := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		s := NewSweeper().(*sweeper)
+		free := uint64(50 * gib)
+		s.disk = func(string) (uint64, uint64, error) { return free, 1000 * gib, nil }
+		background, err := s.ReserveBuild(t.Context(), volume, 0, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer background.Release()
+		finished := make(chan error, 1)
+		go func() { finished <- reserveAndRelease(s, t.Context(), volume, 6*gib) }()
+		synctest.Wait()
+		if background.Context().Err() == nil {
+			t.Fatal("optional builder did not yield to foreground disk demand")
+		}
+		select {
+		case err := <-finished:
+			t.Fatalf("foreground writer entered before background cleanup: %v", err)
+		default:
+		}
+
+		free -= 2 * gib // bytes the build retained in its verified cache
+		background.Release()
+		if err := <-finished; err != nil {
+			t.Fatalf("copy fits after background cleanup: %v", err)
+		}
+	})
+}
+
+func TestGrowingBuildRetainsDiskLeaseUntilCleanup(t *testing.T) {
+	volume := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		s := NewSweeper().(*sweeper)
+		var free atomic.Uint64
+		free.Store(50 * gib)
+		s.disk = func(string) (uint64, uint64, error) { return free.Load(), 1000 * gib, nil }
+		build, err := s.ReserveBuild(t.Context(), volume, 0, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer build.Release()
+		free.Store(39 * gib)
+		<-build.Context().Done()
+		if err := context.Cause(build.Context()); !errors.Is(err, ErrNoRoom) {
+			t.Fatalf("a growing build should stop at disk pressure: %v", err)
+		}
+		free.Store(50 * gib)
+		demand := make(chan error, 1)
+		go func() { demand <- reserveAndRelease(s, t.Context(), volume, 6*gib) }()
+		synctest.Wait()
+		select {
+		case err := <-demand:
+			t.Fatalf("disk lease was released before the build cleaned up: %v", err)
+		default:
+		}
+		build.Release()
+		if err := <-demand; err != nil {
+			t.Fatal(err)
+		}
+	})
 }

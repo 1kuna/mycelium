@@ -50,7 +50,7 @@ func TestGPUEnvironmentReadyWhileJobWaits(t *testing.T) {
 	if r := m.reply; r.Recipe == nil || r.Recipe.Key != key || r.PrepareKey != key {
 		t.Fatalf("waiting siblings should request their one shared recipe, got %+v", r.Recipe)
 	}
-	m.environments = map[string]contract.EnvironmentPreparation{key: {State: contract.EnvironmentBuilding}}
+	m.environments = map[string]contract.EnvironmentPreparation{key: {State: contract.EnvironmentBuilding, Progress: 1}}
 	f.step()
 	f.tick()
 	if r := m.reply; r.PrepareKey != key || r.Recipe != nil {
@@ -85,12 +85,12 @@ func TestGPUEnvironmentReadyWhileJobWaits(t *testing.T) {
 	}
 }
 
-func TestLongGPUEnvironmentBuildLeavesCardAvailable(t *testing.T) {
+func TestGPUPrewarmProgressKeepsGateAndStaleHeartbeatReleasesIt(t *testing.T) {
 	f := newFleet(t, smallGPU)
 	m := f.machine("small-gpu-a")
 	s, key := gpuLock("slow environment")
 	s.Class, s.ExclusiveDevice = "production", true
-	m.environments = map[string]contract.EnvironmentPreparation{key: {State: contract.EnvironmentBuilding}}
+	m.environments = map[string]contract.EnvironmentPreparation{key: {State: contract.EnvironmentBuilding, Progress: 1}}
 	f.step()
 	cold := f.submit(s)
 	f.step()
@@ -103,14 +103,22 @@ func TestLongGPUEnvironmentBuildLeavesCardAvailable(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.tick()
-	f.clock.Advance(31 * time.Minute)
+	f.clock.Advance(contract.EnvironmentProgressWindow - time.Minute)
+	m.environments[key] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, Progress: 2}
+	m.checkin()
+	f.tick()
+	f.clock.Advance(2 * time.Minute)
 	m.checkin()
 	f.tick()
 	assertPreparation(t, f.job(cold.ID), contract.EnvironmentBuilding)
-	m.ready, m.environments = []string{key}, nil
-	m.checkin()
+
+	f.clock.Advance(contract.EnvironmentProgressWindow - time.Minute)
+	m.checkin() // healthy worker, same build progress
 	f.tick()
-	f.until("cold job gets its first grant when ready", m.runsAny(cold.ID))
+	f.until("a stalled prewarm releases the job for foreground preparation", m.runsAny(cold.ID))
+	if a := m.attempt(cold.ID); a.launch.CacheOnly || m.reply.Recipe != nil {
+		t.Fatalf("expected foreground preparation without restarting the stalled prewarm: %+v", a.launch)
+	}
 }
 
 func assertPreparation(t *testing.T, j contract.Job, state string) {
@@ -193,7 +201,7 @@ dependencies = [{name = "fixture"}]
 	j := f.submit(s)
 	f.until("worker gets the prewarm recipe", func() bool { return m.reply.Recipe != nil })
 	recipe := *m.reply.Recipe
-	m.environments = map[string]contract.EnvironmentPreparation{recipe.Key: {State: contract.EnvironmentBuilding}}
+	m.environments = map[string]contract.EnvironmentPreparation{recipe.Key: {State: contract.EnvironmentBuilding, Progress: 1}}
 	f.step()
 	if err := m.exit(occupied.ID, 0, nil); err != nil {
 		t.Fatal(err)

@@ -250,7 +250,7 @@ func TestNeverStuck(t *testing.T) {
 		f.until("busy runs", m.runsAny(busy.ID))
 		s, key := locked("setup")
 		s.Needs = contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cuda"}}, MemoryGB: 8, HostMemoryGB: 8}
-		m.environments = map[string]contract.EnvironmentPreparation{key: {State: contract.EnvironmentBuilding}}
+		m.environments = map[string]contract.EnvironmentPreparation{key: {State: contract.EnvironmentBuilding, Progress: 1}}
 		f.step()
 		setup := f.submit(s)
 		f.step()

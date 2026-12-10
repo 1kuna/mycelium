@@ -306,7 +306,7 @@ type WorkerConfig struct {
 	Version  string
 	Bound    func()
 	DiskTrim <-chan os.Signal
-	Upgrade  func(ctx context.Context, t contract.ReleaseTarget) error
+	Upgrade  func(ctx context.Context, t contract.ReleaseTarget, reserve contract.ReserveDisk) error
 }
 
 // RunWorker builds the runner, environments, file cache and sweep for one

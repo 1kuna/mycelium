@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"mycelium/v7/contract"
 	"os"
 	"path/filepath"
 	"testing"
@@ -18,9 +19,9 @@ type onePassSweeper struct {
 	done context.CancelFunc
 }
 
-func (s onePassSweeper) Need(context.Context, string, uint64) error {
+func (s onePassSweeper) Reserve(context.Context, string, uint64) (contract.DiskReservation, error) {
 	s.done()
-	return nil
+	return fakeDiskReservation{}, nil
 }
 
 func TestMaintenanceRetiresOnlyR677WorkerCaches(t *testing.T) {

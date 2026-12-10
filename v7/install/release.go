@@ -26,6 +26,7 @@ import (
 
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 // Targets are the release builds, with whether each needs cgo (native Mac
@@ -549,7 +550,7 @@ func Sign(m Manifest, keyFile string) ([]byte, error) {
 // through the queue, verifies size and SHA-256, and renames it over exe
 // (same path). The worker then exits; its service manager restarts it and
 // the new worker adopts the running attempts (MY-55).
-func Upgrade(ctx context.Context, c *client.Client, running, exe string) (version string, err error) {
+func Upgrade(ctx context.Context, c *client.Client, running, exe string, reserve contract.ReserveDisk) (version string, err error) {
 	var r Release
 	if err := c.Call(ctx, http.MethodGet, "/api/fleet/release", nil, &r); err != nil {
 		return "", err
@@ -564,6 +565,18 @@ func Upgrade(ctx context.Context, c *client.Client, running, exe string) (versio
 	a, ok := m.Artifact(runtime.GOOS, runtime.GOARCH)
 	if !ok {
 		return "", fmt.Errorf("release %s has no %s/%s artifact", m.Version, runtime.GOOS, runtime.GOARCH)
+	}
+	if reserve != nil {
+		dir := filepath.Dir(exe)
+		unit, err := localfs.AllocationUnit(dir)
+		if err != nil {
+			return "", err
+		}
+		r, err := reserve(ctx, dir, localfs.WriteBudget(uint64(a.Size), unit))
+		if err != nil {
+			return "", err
+		}
+		defer r.Release()
 	}
 	next := exe + ".next"
 	defer os.Remove(next)

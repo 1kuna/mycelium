@@ -32,6 +32,7 @@ func (p *pass) prewarm(j *job, routes []*route) *route {
 		m := r.m.v
 		p.out.Prewarm[m.ID] = r.missing
 		p.out.Environments[j.v.ID] = contract.EnvironmentPreparation{Machine: m.ID, State: contract.EnvironmentPending}
+		p.pendingPrewarm[j.v.ID] = r.missing.Key
 	}
 	return nil
 }
@@ -39,7 +40,7 @@ func (p *pass) prewarm(j *job, routes []*route) *route {
 func (p *pass) canRequestPrewarm(r *route) bool {
 	m := r.m.v
 	selected := p.out.Prewarm[m.ID]
-	return m.Prewarm && !r.diskBlocked && (selected == nil || selected.Key == r.missing.Key) &&
+	return m.Prewarm && !p.foreground[r.missing.Key] && !r.diskBlocked && (selected == nil || selected.Key == r.missing.Key) &&
 		m.Sample.FreeCPUs >= 1 && r.m.slack("ram", nil) > 0
 }
 
@@ -70,4 +71,27 @@ func (p *pass) waitForEnvironment(j *job, r *route) {
 	reason := p.reason(contract.ReasonPreparing, r.m.v.ID, &by, "the worker is building the shared environment")
 	reason.Clears, reason.Next = "the build finishes or fails", "Mycelium prepares the environment"
 	p.out.Reasons[j.v.ID] = reason
+}
+
+func (p *pass) foregroundRecipes(v *contract.Variant) {
+	if v.Environment != nil {
+		p.foreground[v.Environment.Key] = true
+	}
+	for _, recipe := range v.SidecarEnvironments {
+		p.foreground[recipe.Key] = true
+	}
+}
+
+// A later grant can supersede a prewarm selected for a higher-ranked job.
+func (p *pass) dropConflictingPrewarms() {
+	for machine, recipe := range p.out.Prewarm {
+		if p.foreground[recipe.Key] {
+			delete(p.out.Prewarm, machine)
+		}
+	}
+	for job, key := range p.pendingPrewarm {
+		if p.foreground[key] && p.out.Environments[job].State == contract.EnvironmentPending {
+			delete(p.out.Environments, job)
+		}
+	}
 }

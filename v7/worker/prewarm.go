@@ -10,9 +10,10 @@ import (
 var errPreparationPressure = errors.New("CPU, RAM or disk headroom needed by running work")
 
 type preparation struct {
-	key    string
-	cancel context.CancelCauseFunc
-	done   chan struct{}
+	key      string
+	progress uint64
+	cancel   context.CancelCauseFunc
+	done     chan struct{}
 }
 
 func (w *worker) applyPreparation(reply contract.CheckinReply) {
@@ -24,7 +25,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		}
 	}
 	if p := w.preparation; p != nil {
-		if _, needed := reply.Needed[p.key]; !needed || reply.Off != "" || reply.Leaving {
+		if _, needed := reply.Needed[p.key]; !needed || reply.Off != "" || reply.Leaving || w.foregroundPrepares(p.key) {
 			p.cancel(context.Canceled)
 		}
 		return
@@ -33,7 +34,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	if r == nil || r.Key != reply.PrepareKey || reply.Off != "" || reply.Leaving {
 		return
 	}
-	if w.prepFailures[r.Key].Failed() {
+	if w.prepFailures[r.Key].Failed() || w.foregroundPrepares(r.Key) {
 		return
 	}
 	ram := w.preparationRAM(w.sample)
@@ -41,15 +42,41 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		return
 	}
 	ctx, cancel := context.WithCancelCause(w.ctx)
-	p := &preparation{key: r.Key, cancel: cancel, done: make(chan struct{})}
+	w.prepProgress++
+	p := &preparation{key: r.Key, cancel: cancel, done: make(chan struct{}), progress: w.prepProgress}
 	w.preparation = p
 	go w.buildEnvironment(ctx, p, *r, ram)
+}
+
+// The worker also fences a stale offer from an earlier queue plan.
+func (w *worker) foregroundPrepares(key string) bool {
+	for _, a := range w.attempts {
+		if a.phase != contract.PhaseStaging && a.phase != contract.PhasePreparing {
+			continue
+		}
+		v := a.launch.Variant
+		if v.Environment != nil && v.Environment.Key == key {
+			return true
+		}
+		for _, sidecar := range v.SidecarEnvironments {
+			if sidecar.Key == key {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe contract.EnvironmentRecipe, ram uint64) {
 	defer close(p.done)
 	defer p.cancel(context.Canceled)
-	act, err := w.cfg.Envs.Prepare(ctx, contract.EnvRequest{Recipe: recipe, BackgroundRAM: ram, OOMScoreAdj: 1000})
+	act, err := w.cfg.Envs.Prepare(ctx, contract.EnvRequest{Recipe: recipe, BackgroundRAM: ram, OOMScoreAdj: 1000, Progress: func() {
+		w.mu.Lock()
+		w.prepProgress++
+		p.progress = w.prepProgress
+		w.mu.Unlock()
+		w.poke()
+	}})
 	if err == nil {
 		w.cfg.Envs.Release(act.Key)
 	}

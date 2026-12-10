@@ -30,15 +30,28 @@ func (c *Cache) privateView(ctx context.Context, source string, req contract.Env
 	if _, err := os.Lstat(dest); !errors.Is(err, fs.ErrNotExist) {
 		return contract.Activation{}, fmt.Errorf("attempt environment path already exists or is inaccessible")
 	}
-	var reservation contract.DiskReservation
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, removeView(dest))
 		}
-		if reservation != nil {
-			reservation.Release()
-		}
 	}()
+	var block uint64
+	if c.sweep != nil {
+		block, err = localfs.AllocationUnit(parent)
+		if err != nil {
+			return contract.Activation{}, err
+		}
+	}
+	reserve := func(bytes uint64) (func(), error) {
+		if c.sweep == nil {
+			return func() {}, nil
+		}
+		r, err := c.sweep.Reserve(ctx, parent, bytes)
+		if err != nil {
+			return nil, err
+		}
+		return r.Release, nil
+	}
 	actFor := func(path, method string) contract.Activation {
 		act := activation(path, m)
 		act.View = &contract.EnvironmentView{Method: method, Duration: c.clock.Now().Sub(start)}
@@ -47,51 +60,86 @@ func (c *Cache) privateView(ctx context.Context, source string, req contract.Env
 	if runner, ok := c.run.(interface {
 		PrepareOverlay(context.Context, contract.EnvironmentOverlay, string) bool
 	}); ok {
+		// Root, upper, and work plus overlayfs's internal work directory.
+		release, err := reserve(4 * block)
+		if err != nil {
+			return contract.Activation{}, err
+		}
 		view := contract.EnvironmentOverlay{Image: source, Root: dest}
-		if runner.PrepareOverlay(ctx, view, req.Isolation) {
+		prepared := runner.PrepareOverlay(ctx, view, req.Isolation)
+		if !prepared || ctx.Err() != nil {
+			err = removeView(dest)
+		}
+		release()
+		if err != nil {
+			return contract.Activation{}, err
+		}
+		if prepared {
 			c.setCopyBytes(m.Key, 0)
 			act := actFor(source, "overlayfs")
 			act.Overlay = &view
 			return act, ctx.Err()
 		}
-		if err := removeView(dest); err != nil {
+	}
+	if err := ctx.Err(); err != nil {
+		return contract.Activation{}, err
+	}
+	var metadata, bytes uint64
+	if block != 0 && m.Entries != 0 {
+		metadata = min(m.Entries, math.MaxUint64/block) * block
+	} else if block != 0 {
+		// Images published before entry counts remain usable.
+		metadata, bytes, err = viewBudgets(ctx, source, block)
+		if err != nil {
 			return contract.Activation{}, err
 		}
 	}
-	if err := ctx.Err(); err != nil {
+	release, err := reserve(metadata)
+	if err != nil {
 		return contract.Activation{}, err
 	}
 	method := clonePublicTree(ctx, source, dest)
-	if err := ctx.Err(); err != nil {
+	if method == "" || ctx.Err() != nil {
+		err = removeView(dest)
+	}
+	release()
+	if err = errors.Join(err, ctx.Err()); err != nil {
 		return contract.Activation{}, err
 	}
 	if method == "" {
-		if err := os.RemoveAll(dest); err != nil {
+		if block != 0 && bytes == 0 {
+			_, bytes, err = viewBudgets(ctx, source, block)
+			if err != nil {
+				return contract.Activation{}, err
+			}
+		}
+		c.setCopyBytes(m.Key, bytes)
+		release, err := reserve(bytes + min(req.MinScratch, math.MaxUint64-bytes))
+		if err != nil {
 			return contract.Activation{}, err
 		}
-		if c.sweep != nil {
-			block, err := localfs.AllocationUnit(parent)
-			if err != nil {
-				return contract.Activation{}, err
-			}
-			bytes, err := copyBudget(ctx, source, block)
-			if err != nil {
-				return contract.Activation{}, err
-			}
-			c.setCopyBytes(m.Key, bytes)
-			reservation, err = c.sweep.Reserve(ctx, parent, bytes+min(req.MinScratch, math.MaxUint64-bytes))
-			if err != nil {
-				return contract.Activation{}, err
-			}
+		err = copyPublicTree(ctx, source, dest)
+		if err != nil {
+			err = errors.Join(err, removeView(dest))
 		}
-		if err := copyPublicTree(ctx, source, dest); err != nil {
+		release()
+		if err != nil {
 			return contract.Activation{}, err
 		}
 		method = "copy"
 	} else {
 		c.setCopyBytes(m.Key, 0)
 	}
-	if err := relocatePython(ctx, dest, source, dest); err != nil {
+	rewrite := func(path string, data []byte) error {
+		// Rewriting a clone can allocate all of the changed file's blocks.
+		release, err := reserve(localfs.WriteBudget(uint64(len(data)), block))
+		if err != nil {
+			return err
+		}
+		defer release()
+		return overwrite(path, data)
+	}
+	if err := relocatePython(ctx, dest, source, dest, rewrite); err != nil {
 		return contract.Activation{}, err
 	}
 	return actFor(dest, method), ctx.Err()
@@ -107,8 +155,7 @@ func removeView(dest string) error {
 
 // A fallback writes full files, including formerly sparse and shared input
 // blocks. Round each file up and allow a block per entry for metadata.
-func copyBudget(ctx context.Context, source string, block uint64) (uint64, error) {
-	var total uint64
+func viewBudgets(ctx context.Context, source string, block uint64) (metadata, total uint64, _ error) {
 	err := filepath.WalkDir(source, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -116,18 +163,19 @@ func copyBudget(ctx context.Context, source string, block uint64) (uint64, error
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		cost := block
+		var payload uint64
 		if entry.Type().IsRegular() {
 			info, err := entry.Info()
 			if err != nil {
 				return err
 			}
-			cost += copyBlocks(uint64(info.Size()), block)
+			payload = uint64(info.Size())
 		}
-		total += min(cost, math.MaxUint64-total)
+		metadata += min(block, math.MaxUint64-metadata)
+		total += min(localfs.WriteBudget(payload, block), math.MaxUint64-total)
 		return nil
 	})
-	return total, err
+	return metadata, total, err
 }
 
 func (c *Cache) setCopyBytes(key string, bytes uint64) {
@@ -138,10 +186,6 @@ func (c *Cache) setCopyBytes(key string, bytes uint64) {
 	} else {
 		c.copySizes[key] = bytes
 	}
-}
-
-func copyBlocks(bytes, block uint64) uint64 {
-	return (bytes + block - 1) / block * block
 }
 
 func copyPublicTree(ctx context.Context, source, dest string) error {
@@ -246,9 +290,9 @@ func normalizeImageLinks(ctx context.Context, image string) error {
 
 // uv writes absolute paths in Python's configuration and generated entry
 // points. Rebase them on the destination, including long-shebang wrappers.
-func relocatePython(ctx context.Context, image, oldRoot, newRoot string) error {
+func relocatePython(ctx context.Context, image, oldRoot, newRoot string, write func(string, []byte) error) error {
 	venv := filepath.Join(image, "venv")
-	if _, err := rebaseText(filepath.Join(venv, "pyvenv.cfg"), oldRoot, newRoot); err != nil {
+	if _, err := rebaseText(filepath.Join(venv, "pyvenv.cfg"), oldRoot, newRoot, write); err != nil {
 		return err
 	}
 	dir := filepath.Join(venv, "bin")
@@ -270,7 +314,7 @@ func relocatePython(ctx context.Context, image, oldRoot, newRoot string) error {
 			return err
 		}
 		if isScript || strings.HasPrefix(entry.Name(), "activate") {
-			b, err := rebaseText(path, oldRoot, newRoot)
+			b, err := rebaseText(path, oldRoot, newRoot, write)
 			if err != nil {
 				return err
 			}
@@ -290,14 +334,14 @@ func relocatePython(ctx context.Context, image, oldRoot, newRoot string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := refreshLauncherRecords(record, changed); err != nil {
+		if err := refreshLauncherRecords(record, changed, write); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func refreshLauncherRecords(path string, scripts map[string][]byte) error {
+func refreshLauncherRecords(path string, scripts map[string][]byte, write func(string, []byte) error) error {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -329,7 +373,7 @@ func refreshLauncherRecords(path string, scripts map[string][]byte) error {
 	if err := csv.NewWriter(&out).WriteAll(rows); err != nil {
 		return err
 	}
-	return os.WriteFile(path, out.Bytes(), 0)
+	return write(path, out.Bytes())
 }
 
 func hasShebang(path string) (bool, error) {
@@ -346,11 +390,13 @@ func hasShebang(path string) (bool, error) {
 	return n == 2 && prefix == [2]byte{'#', '!'}, err
 }
 
-func rebaseText(path, oldRoot, newRoot string) ([]byte, error) {
+func rebaseText(path, oldRoot, newRoot string, write func(string, []byte) error) ([]byte, error) {
 	b, err := os.ReadFile(path)
 	if err != nil || !bytes.Contains(b, []byte(oldRoot)) {
 		return nil, err
 	}
 	b = bytes.ReplaceAll(b, []byte(oldRoot), []byte(newRoot))
-	return b, os.WriteFile(path, b, 0)
+	return b, write(path, b)
 }
+
+func overwrite(path string, b []byte) error { return os.WriteFile(path, b, 0) }

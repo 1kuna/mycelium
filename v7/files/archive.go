@@ -3,12 +3,15 @@ package files
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"errors"
 	"io"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+
+	"mycelium/v7/localfs"
 )
 
 // untarFile unpacks a tar (gzip when gz) into dest, writing at most limit
@@ -16,7 +19,11 @@ import (
 // can land outside dest, even through a symlink an earlier entry made;
 // symlinks must point inside the tree, and only folders, regular files and
 // such symlinks are accepted.
-func untarFile(archive, dest string, gz bool, limit int64) error {
+func (s *Stager) untarFile(ctx context.Context, archive, dest string, gz bool, limit int64) error {
+	block, err := localfs.AllocationUnit(dest)
+	if err != nil {
+		return err
+	}
 	f, err := os.Open(archive)
 	if err != nil {
 		return err
@@ -53,43 +60,54 @@ func untarFile(archive, dest string, gz bool, limit int64) error {
 		if !cleanName(name) {
 			return errors.New("archive entry leaves its folder")
 		}
-		if dir := path.Dir(name); dir != "." {
-			if err := root.MkdirAll(filepath.FromSlash(dir), 0o755); err != nil {
-				return err
-			}
-		}
-		switch h.Typeflag {
-		case tar.TypeDir:
-			if err := root.MkdirAll(filepath.FromSlash(name), 0o755); err != nil {
-				return err
-			}
-		case tar.TypeReg:
-			out, err := root.OpenFile(filepath.FromSlash(name), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, h.FileInfo().Mode().Perm()|0o600)
-			if err != nil {
-				return err
-			}
-			n, err := io.Copy(out, io.LimitReader(tr, limit-written+1))
-			written += n
-			if cerr := out.Close(); err == nil {
-				err = cerr
-			}
-			if err != nil {
-				return err
-			}
-			if written > limit {
+		if h.Typeflag == tar.TypeReg {
+			if h.Size > limit-written {
 				return errors.New("archive unpacks to more than its declared size")
 			}
-		case tar.TypeSymlink:
-			target := path.Join(path.Dir(name), h.Linkname)
-			if path.IsAbs(h.Linkname) || !cleanName(target) {
-				return errors.New("archive symlink leaves its folder")
-			}
-			if err := root.Symlink(h.Linkname, filepath.FromSlash(name)); err != nil {
-				return err
-			}
-		default:
-			return errors.New("archive entry is not a folder, file or symlink")
+			written += h.Size
 		}
+		bytes := fileBudget(name, uint64(max(h.Size, 0)), block)
+		release, err := s.reserve(ctx, dest, bytes)
+		if err != nil {
+			return err
+		}
+		err = writeArchiveEntry(root, name, h, tr)
+		release()
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func writeArchiveEntry(root *os.Root, name string, h *tar.Header, tr *tar.Reader) error {
+	if dir := path.Dir(name); dir != "." {
+		if err := root.MkdirAll(filepath.FromSlash(dir), 0o755); err != nil {
+			return err
+		}
+	}
+	native := filepath.FromSlash(name)
+	switch h.Typeflag {
+	case tar.TypeDir:
+		return root.MkdirAll(native, 0o755)
+	case tar.TypeReg:
+		out, err := root.OpenFile(native, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, h.FileInfo().Mode().Perm()|0o600)
+		if err != nil {
+			return err
+		}
+		_, err = io.Copy(out, tr)
+		err = errors.Join(err, out.Close())
+		if err != nil {
+			_ = root.Remove(native)
+		}
+		return err
+	case tar.TypeSymlink:
+		target := path.Join(path.Dir(name), h.Linkname)
+		if path.IsAbs(h.Linkname) || !cleanName(target) {
+			return errors.New("archive symlink leaves its folder")
+		}
+		return root.Symlink(h.Linkname, native)
+	default:
+		return errors.New("archive entry is not a folder, file or symlink")
 	}
 }
 
@@ -118,6 +136,9 @@ func placeCopy(src, dst string) error {
 	_, err = io.Copy(out, in)
 	if cerr := out.Close(); err == nil {
 		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(dst)
 	}
 	return err
 }

@@ -60,7 +60,7 @@ type Config struct {
 	// returns nil, Run returns ErrUpgraded and the caller restarts the worker
 	// (myce re-executes itself), which adopts the running attempts (MY-55).
 	// nil: no upgrades.
-	Upgrade func(ctx context.Context, t contract.ReleaseTarget) error
+	Upgrade func(ctx context.Context, t contract.ReleaseTarget, reserve contract.ReserveDisk) error
 }
 
 // ErrUpgraded: the binary was replaced; restart into it.
@@ -135,6 +135,7 @@ type worker struct {
 	blockedSaid bool // the macOS Local Network hint was logged for this outage
 
 	preparation  *preparation
+	prepProgress uint64
 	prepFailures map[string]contract.EnvironmentPreparation
 }
 
@@ -245,7 +246,10 @@ func (w *worker) maintainDisk(ctx context.Context) {
 		disk, need := w.sample.Disk, w.diskNeed
 		w.mu.Unlock()
 		sweep := func(path string, bytes uint64) {
-			if err := w.cfg.Sweeper.Need(ctx, path, bytes); err != nil && ctx.Err() == nil {
+			reservation, err := w.cfg.Sweeper.Reserve(ctx, path, bytes)
+			if err == nil {
+				reservation.Release()
+			} else if ctx.Err() == nil {
 				log.Printf("worker: disk floor: %v", err)
 			}
 		}
@@ -571,13 +575,22 @@ func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget) {
 		return
 	}
 	w.tried = t.Version
-	if err := w.cfg.Upgrade(ctx, *t); err != nil {
+	reserve := func(ctx context.Context, path string, bytes uint64) (contract.DiskReservation, error) {
+		// An optional upgrade is driven by check-ins. Waiting for disk
+		// admission must not block control traffic behind a long write.
+		admit, cancel := context.WithTimeout(ctx, w.currentPeriod())
+		defer cancel()
+		return w.cfg.Sweeper.Reserve(admit, path, bytes)
+	}
+	if err := w.cfg.Upgrade(ctx, *t, reserve); err != nil {
 		log.Printf("worker: upgrade to %s: %v", t.Version, err)
-		// A stalled queue or a dropped connection is retried at the next
-		// check-in that names the release; a refused artifact is not.
+		// Retry transient control, network and disk pressure on the next
+		// check-in that names the release.
 		var api *contract.APIError
 		var nerr net.Error
-		if errors.As(err, &api) && api.Code == contract.CodeQueueStalled || errors.As(err, &nerr) {
+		var cause *contract.CauseError
+		if errors.As(err, &api) && api.Code == contract.CodeQueueStalled || errors.As(err, &nerr) ||
+			errors.As(err, &cause) && cause.Cause.Class == "storage_full" {
 			w.tried = ""
 		}
 		return
@@ -749,7 +762,7 @@ func (w *worker) checkin() contract.Checkin {
 		if c.Environments == nil {
 			c.Environments = map[string]contract.EnvironmentPreparation{}
 		}
-		c.Environments[prep.key] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding}
+		c.Environments[prep.key] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, Progress: prep.progress}
 	}
 	c.Sample.RetiredCaches = slices.Clone(w.retiredCaches)
 	c.Sample.MemoryStale = w.clock.Now().Sub(w.memoryAt) > w.period

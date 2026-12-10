@@ -220,8 +220,8 @@ func (p *pass) backlog(j *job) int {
 
 func (p *pass) start(j *job, r *route, why string) {
 	delete(p.out.Environments, j.v.ID)
-	if selected := p.out.Prewarm[r.m.v.ID]; r.missing != nil && selected != nil && selected.Key == r.missing.Key {
-		delete(p.out.Prewarm, r.m.v.ID)
+	if r.prepare {
+		p.foregroundRecipes(r.v)
 	}
 	cards := r.devices
 	if placement := r.placement(nil); placement != "" {

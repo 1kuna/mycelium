@@ -503,7 +503,7 @@ func TestRestartKeepsALaunchInEveryPhase(t *testing.T) {
 			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 			h.cycle()
 			<-h.runner.recorded
-			h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
+			h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget, contract.ReserveDisk) error { return nil }
 			upgraded := make(chan struct{})
 			go func() {
 				h.w.upgrade(h.ctx, &contract.ReleaseTarget{Version: "v7-next"})
@@ -1416,10 +1416,11 @@ func TestUpgradeRetriesOnlyTransientFailures(t *testing.T) {
 		wantCalls int
 	}{
 		{&contract.APIError{Code: contract.CodeQueueStalled}, 2},
+		{&contract.CauseError{Cause: contract.Cause{Class: "storage_full"}}, 2},
 		{errors.New("artifact digest differs"), 1},
 	} {
 		calls := 0
-		w := &worker{cfg: Config{Version: "v1", Upgrade: func(context.Context, contract.ReleaseTarget) error {
+		w := &worker{cfg: Config{Version: "v1", Upgrade: func(context.Context, contract.ReleaseTarget, contract.ReserveDisk) error {
 			if calls++; calls == 1 {
 				return c.first
 			}
@@ -1658,9 +1659,9 @@ type recordingDiskSweep struct {
 	needed chan uint64
 }
 
-func (s recordingDiskSweep) Need(_ context.Context, _ string, want uint64) error {
+func (s recordingDiskSweep) Reserve(_ context.Context, _ string, want uint64) (contract.DiskReservation, error) {
 	s.needed <- want
-	return nil
+	return fakeDiskReservation{}, nil
 }
 
 func TestDiskPressureWakesMaintenanceBetweenHourlyPasses(t *testing.T) {
@@ -1774,5 +1775,36 @@ func TestRestartPreservesLegacyDeletionScopes(t *testing.T) {
 	}
 	if _, err := os.Stat(dirs.Root); !os.IsNotExist(err) {
 		t.Fatalf("attempt tree: %v", err)
+	}
+}
+
+type prewarmCollisionEnvs struct {
+	fakeEnvs
+	fallback chan contract.EnvRequest
+}
+
+func (e prewarmCollisionEnvs) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	if req.PrivateRoot == "" {
+		return contract.Activation{}, contract.ErrEnvironmentPrewarming
+	}
+	e.fallback <- req
+	return e.fakeEnvs.Prepare(ctx, req)
+}
+
+func TestGrantedJobUsesAttemptEnvironmentOnPrewarmCollision(t *testing.T) {
+	h := newHarness(t)
+	fallback := make(chan contract.EnvRequest, 1)
+	h.w.cfg.Envs = prewarmCollisionEnvs{fallback: fallback}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.Variant.Environment = &contract.EnvironmentRecipe{Key: "recipe"}
+	})}})
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	select {
+	case req := <-fallback:
+		if req.CacheOnly || req.ViewRoot != "" || filepath.Base(req.PrivateRoot) != "environment" {
+			t.Fatalf("expected a build in the attempt's private environment: %+v", req)
+		}
+	default:
+		t.Fatal("attempt did not prepare in its private directory")
 	}
 }

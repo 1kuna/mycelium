@@ -204,7 +204,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	l := &a.launch
 	// A refusal releases the grant. First account for any installer
 	// that might still be running after a worker restart.
-	if a.rec.PrivateData && !w.settlePrivateInstall(a) {
+	if !w.settlePrivateInstall(a) {
 		return nil
 	}
 	devices, cause := w.devicesFor(a)
@@ -213,9 +213,6 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	}
 	if err := makeDirs(a.dirs); err != nil {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}, err)
-	}
-	if err := w.cfg.Sweeper.Need(a.launchCtx, a.dirs.Root, l.Variant.MinScratch); err != nil {
-		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "storage_full", Code: "disk_headroom"}, err)
 	}
 	sp, err := openSpool(a.dirs.Root)
 	if err != nil {
@@ -287,11 +284,17 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		}
 		began := w.clock.Now()
 		act, err = w.cfg.Envs.Prepare(a.launchCtx, req)
-		if a.rec.PrivateData && req.PrivateRoot == "" &&
-			(errors.Is(err, contract.ErrPublicEnvironment) || errors.Is(err, contract.ErrPublicEnvironmentBuild)) {
+		collision := errors.Is(err, contract.ErrEnvironmentPrewarming)
+		publicFallback := a.rec.PrivateData && req.ViewRoot != "" &&
+			(errors.Is(err, contract.ErrPublicEnvironment) || errors.Is(err, contract.ErrPublicEnvironmentBuild))
+		if collision || publicFallback {
 			req.PrivateRoot, req.ViewRoot = privateEnvironmentRoot(a.dirs), ""
 			req.CacheOnly = false
-			fmt.Fprintln(a.spool, "wheel-only preparation failed; preparing inside the attempt")
+			if collision {
+				fmt.Fprintln(a.spool, "shared environment is prewarming. Preparing inside the attempt")
+			} else {
+				fmt.Fprintln(a.spool, "wheel-only preparation failed. Preparing inside the attempt")
+			}
 			act, err = w.cfg.Envs.Prepare(a.launchCtx, req)
 		}
 		ownsView := act.Dir == req.ViewRoot || act.Overlay != nil && act.Overlay.Root == req.ViewRoot && act.Overlay.Image == act.Dir
@@ -355,10 +358,17 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		a.rec.LogBase = a.spool.length() // the tree's output follows; nothing of it runs yet
 		return writeRecord(w.cfg.Node.StateRoot, a.rec)
 	}
+	// Hold launch headroom across concurrent managed writes until start.
+	scratch, err := w.cfg.Sweeper.Reserve(a.launchCtx, a.dirs.Root, l.Variant.MinScratch)
+	if err != nil {
+		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "storage_full", Code: "disk_headroom"}, err)
+	}
 	if res, stopped := w.interrupted(a); stopped {
+		scratch.Release()
 		return res
 	}
 	if l.StartBy != nil && w.clock.Now().After(*l.StartBy) {
+		scratch.Release()
 		// A production command never begins after its start window closed;
 		// the queue fails the job on the refusal.
 		return w.refuse(a, &contract.Cause{Operation: "start", Class: "job", Code: "start_deadline_exceeded"}, nil)
@@ -369,10 +379,12 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	w.startMu.Lock()
 	if w.reexec {
 		w.startMu.Unlock()
+		scratch.Release()
 		return nil // the next process launches it again from its record
 	}
 	proc, err := w.cfg.Runner.Start(context.WithoutCancel(a.ctx), spec)
 	w.startMu.Unlock()
+	scratch.Release()
 	if err != nil {
 		return w.refuse(a, &contract.Cause{Operation: "launch", Class: "host", Code: "launch_failed"}, err)
 	}
@@ -943,7 +955,7 @@ func (w *worker) end(a *attempt) {
 	keep := !private && (keepFiles(a.rec.Result) || a.rec.Custody != nil && !accepted)
 	w.mu.Unlock()
 	defer w.cfg.Envs.Release(a.envKeys...)
-	if private && noProcess && !w.settlePrivateInstall(a) {
+	if noProcess && !w.settlePrivateInstall(a) {
 		return
 	}
 	if private && accepted {

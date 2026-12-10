@@ -133,10 +133,12 @@ type CheckinReply struct {
 }
 
 type EnvironmentPreparation struct {
-	Machine string     `json:"machine,omitempty"`
-	State   string     `json:"state"`
-	Detail  string     `json:"detail,omitempty"`
-	RetryAt *time.Time `json:"retry_at,omitempty"`
+	Machine    string     `json:"machine,omitempty"`
+	State      string     `json:"state"`
+	Detail     string     `json:"detail,omitempty"`
+	RetryAt    *time.Time `json:"retry_at,omitempty"`
+	Progress   uint64     `json:"progress,omitempty"` // changes when the worker completes a preparation step
+	ProgressAt *time.Time `json:"-"`                  // assigned by the queue when it observes progress
 }
 
 const (
@@ -147,11 +149,23 @@ const (
 	EnvironmentAttemptLocal = "attempt_local" // a failure reported by older workers
 )
 
+// EnvironmentProgressWindow matches the install step deadline. It leaves
+// time for package-client retries and large downloads while bounding how
+// long a wedged installer or an unreaped child can hold placement. Only
+// completed steps renew the window; a healthy heartbeat cannot.
+const EnvironmentProgressWindow = 5 * time.Minute
+
+func (p EnvironmentPreparation) BuildingAt(now time.Time) bool {
+	return p.State == EnvironmentBuilding && p.ProgressAt != nil && now.Before(p.ProgressAt.Add(EnvironmentProgressWindow))
+}
+
 func (p EnvironmentPreparation) Failed() bool {
 	return p.State == EnvironmentFailed || p.State == EnvironmentAttemptLocal
 }
 
 var (
+	// ErrEnvironmentPrewarming lets a grant prepare in its own directory.
+	ErrEnvironmentPrewarming = errors.New("environment has a background builder")
 	// ErrPublicEnvironment means the recipe failed a public eligibility check.
 	ErrPublicEnvironment = errors.New("environment is ineligible for public preparation")
 	// ErrPublicEnvironmentBuild permits foreground fallback after a wheel-only build error.

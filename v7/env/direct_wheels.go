@@ -28,7 +28,7 @@ const (
 
 type servedWheel struct {
 	wheel directWheel
-	once  sync.Once
+	done  chan struct{}
 	file  *os.File
 	err   error
 	held  bool
@@ -43,6 +43,7 @@ type wheelServer struct {
 	server   http.Server
 	mu       sync.RWMutex
 	closed   bool
+	fetches  sync.WaitGroup
 	wheels   map[string]*servedWheel
 	cache    *Cache
 }
@@ -65,24 +66,27 @@ func (c *Cache) serveDirectWheels(ctx context.Context, scratch, key string, plan
 	}
 	ctx, w.cancel = context.WithCancel(ctx)
 	w.server.ReadHeaderTimeout = 5 * time.Second
+	w.server.WriteTimeout = contract.EnvironmentProgressWindow
 	w.server.Handler = http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
-		w.mu.RLock()
-		defer w.mu.RUnlock()
+		w.mu.Lock()
 		entry := w.wheels[req.URL.Path]
 		if w.closed || entry == nil || req.Method != http.MethodGet && req.Method != http.MethodHead {
+			w.mu.Unlock()
 			http.NotFound(out, req)
 			return
 		}
-		entry.once.Do(func() {
-			entry.err = c.recordWheelUse(key, entry.wheel.digest)
-			if entry.err == nil {
-				c.mu.Lock()
-				c.inUse[publicWheelDir+"/"+entry.wheel.digest]++
-				c.mu.Unlock()
-				entry.held = true
-				entry.file, entry.err = c.openDirectWheel(ctx, entry.wheel, scratch)
-			}
-		})
+		if entry.done == nil {
+			entry.done = make(chan struct{})
+			w.fetches.Add(1)
+			go w.fetch(ctx, key, scratch, entry)
+		}
+		done := entry.done
+		w.mu.Unlock()
+		select {
+		case <-done:
+		case <-req.Context().Done():
+			return
+		}
 		if entry.err != nil {
 			status := http.StatusBadGateway
 			if errors.Is(entry.err, contract.ErrPublicEnvironment) {
@@ -102,29 +106,53 @@ func (c *Cache) serveDirectWheels(ctx context.Context, scratch, key string, plan
 	return lock, w, nil
 }
 
+// fetch belongs to the installer, so a client's retried range request
+// can reuse it. The installer cancels all outstanding fetches when it exits.
+func (w *wheelServer) fetch(ctx context.Context, key, scratch string, entry *servedWheel) {
+	defer w.fetches.Done()
+	defer close(entry.done)
+	c := w.cache
+	if entry.err = c.recordWheelUse(key, entry.wheel.digest); entry.err != nil {
+		return
+	}
+	c.mu.Lock()
+	c.inUse[publicWheelDir+"/"+entry.wheel.digest]++
+	c.mu.Unlock()
+	entry.held = true
+	entry.file, entry.err = c.openDirectWheel(ctx, entry.wheel, scratch)
+}
+
 func (w *wheelServer) close() error {
+	w.mu.Lock()
+	w.closed = true // no new fetches may register after this point
+	w.mu.Unlock()
 	w.cancel()
 	_ = w.server.Close()
 	_ = w.listener.Close()
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.closed {
-		return nil
+	w.fetches.Wait()
+	return w.downloadFailures()
+}
+
+func (w *wheelServer) completed() map[string]*servedWheel {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	out := make(map[string]*servedWheel)
+	for path, entry := range w.wheels {
+		select {
+		case <-entry.done:
+			out[path] = entry
+		default:
+		}
 	}
-	w.closed = true
-	return w.downloadFailuresLocked()
+	return out
 }
 
 func (w *wheelServer) downloadFailures() error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.downloadFailuresLocked()
-}
-
-func (w *wheelServer) downloadFailuresLocked() error {
 	var failures error
-	for _, entry := range w.wheels {
-		failures = errors.Join(failures, entry.err)
+	for _, entry := range w.completed() {
+		if !errors.Is(entry.err, context.Canceled) {
+			failures = errors.Join(failures, entry.err)
+		}
 	}
 	return failures
 }
@@ -147,12 +175,25 @@ func (w *wheelServer) release() {
 
 func (c *Cache) openDirectWheel(ctx context.Context, wheel directWheel, scratch string) (*os.File, error) {
 	key := publicWheelDir + "/" + wheel.digest
-	unlock := c.lockKey(key)
-	defer unlock()
-	if err := ctx.Err(); err != nil {
+	cached := filepath.Join(c.root, key)
+	f, err := c.cachedWheel(ctx, key, cached, scratch, wheel)
+	if f != nil || err != nil {
+		return f, err
+	}
+	if err := os.MkdirAll(filepath.Dir(cached), 0700); err != nil {
 		return nil, err
 	}
-	cached := filepath.Join(c.root, key)
+	return c.downloadDirectWheel(ctx, wheel, cached, scratch)
+}
+
+// Lock the local digest lookup and quarantine only. Concurrent misses can
+// download independently and publish the same verified bytes by rename.
+func (c *Cache) cachedWheel(ctx context.Context, key, cached, scratch string, wheel directWheel) (*os.File, error) {
+	unlock, err := c.acquireKey(ctx, key, false)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if f, err := verifyCachedWheel(ctx, cached, wheel); err == nil {
 		now := c.clock.Now()
 		_ = os.Chtimes(cached, now, now)
@@ -160,18 +201,13 @@ func (c *Cache) openDirectWheel(ctx context.Context, wheel directWheel, scratch 
 	} else if ctx.Err() != nil {
 		return nil, ctx.Err()
 	} else if !errors.Is(err, fs.ErrNotExist) {
-		// Remove the entry from the digest namespace before fetching. The
-		// quarantined entry is disposable, including symlinks and directories.
 		quarantine := filepath.Join(scratch, ".invalid-"+rand.Text())
 		if err := os.Rename(cached, quarantine); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return nil, err
 		}
-		defer os.RemoveAll(quarantine)
+		_ = os.RemoveAll(quarantine)
 	}
-	if err := os.MkdirAll(filepath.Dir(cached), 0700); err != nil {
-		return nil, err
-	}
-	return c.downloadDirectWheel(ctx, wheel, cached, scratch)
+	return nil, nil
 }
 
 func verifyCachedWheel(ctx context.Context, path string, wheel directWheel) (*os.File, error) {
@@ -222,6 +258,8 @@ func (r contextReader) Read(b []byte) (int, error) {
 }
 
 func (c *Cache) downloadDirectWheel(ctx context.Context, wheel directWheel, cached, scratch string) (*os.File, error) {
+	ctx, cancel := context.WithTimeout(ctx, contract.EnvironmentProgressWindow)
+	defer cancel()
 	if publicArtifactURL(wheel.source, false) == nil {
 		return nil, contract.ErrPublicEnvironment
 	}
@@ -276,6 +314,14 @@ func (c *Cache) downloadDirectWheel(ctx context.Context, wheel directWheel, cach
 		err = f.Chmod(0400)
 	}
 	if err := errors.Join(err, f.Close()); err != nil {
+		return nil, err
+	}
+	unlock, err := c.acquireKey(ctx, publicWheelDir+"/"+wheel.digest, false)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if err := os.Rename(f.Name(), cached); err != nil {

@@ -259,16 +259,27 @@ type Staged struct {
 // above the disk floor (MY-58).
 type Sweeper interface {
 	Register(e Evictable)
-	Need(ctx context.Context, path string, bytes uint64) error // path: any path on the volume
 	Reserve(ctx context.Context, path string, bytes uint64) (DiskReservation, error)
+	// ReserveBuild admits a writer with no known upper bound. The scope uses the
+	// volume's headroom exclusively and its context is cancelled on disk pressure.
+	ReserveBuild(ctx context.Context, path string, minimum uint64, background bool) (DiskBuild, error)
 	Trim(ctx context.Context, path string, all bool) error // restore cache headroom, or reclaim all idle entries
 	SetNeeded(needed map[string]string)                    // CheckinReply.Needed: protected cache keys
 }
+
+// ReserveDisk gives an operation access to the worker's admission ledger.
+type ReserveDisk func(ctx context.Context, path string, bytes uint64) (DiskReservation, error)
 
 // DiskReservation holds a write's full disk budget until it settles.
 type DiskReservation interface {
 	// Release gives back the budget after the writer and any cleanup finish.
 	Release()
+}
+
+type DiskBuild interface {
+	DiskReservation
+	Context() context.Context
+	Check() error // re-sample before publishing a completed build
 }
 
 type Evictable interface {
@@ -420,6 +431,7 @@ type Environments interface {
 type EnvRequest struct {
 	CacheOnly       bool   // refuse a missing recipe rather than building it
 	BackgroundRAM   uint64 // run a recipe only, in background priority, with this RAM limit
+	Progress        func() // a background build completed a step
 	ViewRoot        string // attempt-owned activation of a retained public recipe
 	PrivateRoot     string // attempt-owned environments, downloads, extension setup and checks
 	Isolation       string // confinement the eventual activation runs in

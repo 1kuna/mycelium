@@ -51,7 +51,7 @@ func TestGPUPlacementWaitsOnlyForAnActivePrewarm(t *testing.T) {
 	if st := startOf(p, "j"); st == nil || !st.Prepare || p.Prewarm["a"] != nil {
 		t.Fatalf("an idle device should start the job with foreground preparation: %+v", p)
 	}
-	m.Environments = map[string]contract.EnvironmentPreparation{"env-cuda": {State: contract.EnvironmentBuilding}}
+	m.Environments = map[string]contract.EnvironmentPreparation{"env-cuda": {State: contract.EnvironmentBuilding, ProgressAt: &t0}}
 	p = planChecked(t, snapshot([]contract.MachineView{m}, sib, j))
 	if st := startOf(p, "j"); st != nil || len(p.Fences) != 0 || len(p.Stops) != 0 || p.Prewarm["a"] != j.Variants[0].Environment {
 		t.Fatalf("active prewarm must continue without taking device room: %+v", p)

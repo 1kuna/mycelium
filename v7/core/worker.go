@@ -99,6 +99,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 				Message: "the previous worker session still holds this machine", RetryAfter: wait}
 		}
 	}
+	sameSession := m != nil && m.rec.Session == c.Session
 	var reply contract.CheckinReply
 	changed := false
 	err := q.tx(func(w *txn) error {
@@ -189,11 +190,28 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			workerStops[r.Ref] = true
 		}
 	}
-	if roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || m.awaitingRAM(m.sample) != m.awaitingRAM(c.Sample) ||
+	// Timestamp only actual progress, using queue time so heartbeat frequency
+	// and worker clock skew cannot refresh a stalled build.
+	environments := maps.Clone(c.Environments)
+	prewarmExpired := false
+	for key, state := range environments {
+		previous := m.environments[key]
+		state.ProgressAt = nil
+		if state.State == contract.EnvironmentBuilding && state.Progress != 0 {
+			state.ProgressAt = previous.ProgressAt
+			if !sameSession || previous.State != state.State || previous.Progress != state.Progress || state.ProgressAt == nil {
+				state.ProgressAt = tptr(now)
+			}
+		}
+		prewarmExpired = prewarmExpired || previous.BuildingAt(m.lastSeen) && !state.BuildingAt(now)
+		environments[key] = state
+	}
+	// Healthy heartbeats can also expire a gate if the periodic tick is late.
+	if prewarmExpired || roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || m.awaitingRAM(m.sample) != m.awaitingRAM(c.Sample) ||
 		!maps.Equal(m.workerStops, workerStops) || !slices.Equal(m.ready, c.Ready) ||
 		m.prewarm != c.Prewarm || m.publicWheelViews != c.PublicWheelViews ||
 		!maps.Equal(m.publicCopyBytes, c.PublicCopyBytes) ||
-		!sameEnvironments(m.environments, c.Environments) {
+		!sameEnvironments(m.environments, environments) {
 		q.kickLocked()
 	}
 	m.workerStops = workerStops
@@ -204,7 +222,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		}
 	}
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
-	m.prewarm, m.environments = c.Prewarm, c.Environments
+	m.prewarm, m.environments = c.Prewarm, environments
 	m.publicWheelViews = c.PublicWheelViews
 	m.publicCopyBytes = c.PublicCopyBytes
 	for _, r := range c.Attempts {
@@ -221,8 +239,8 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	reply.Off, reply.Leaving, reply.Needed, reply.Tools = m.rec.Off, m.rec.Leaving, q.neededKeys(), q.tools()
 	if recipe := q.plan.Prewarm[c.Machine]; recipe != nil && c.Prewarm && !reply.Leaving && reply.Off == "" {
 		envMachine := contract.MachineView{PublicWheelViews: c.PublicWheelViews}
-		state := c.Environments[recipe.Key]
-		if _, needed := reply.Needed[recipe.Key]; needed && !state.Failed() && !slices.Contains(c.Ready, recipe.Key) && (!recipe.UsesPublicPackages() || envMachine.SupportsPublicRecipe(*recipe)) {
+		state := environments[recipe.Key]
+		if _, needed := reply.Needed[recipe.Key]; needed && !state.Failed() && (state.State != contract.EnvironmentBuilding || state.BuildingAt(now)) && !slices.Contains(c.Ready, recipe.Key) && (!recipe.UsesPublicPackages() || envMachine.SupportsPublicRecipe(*recipe)) {
 			reply.PrepareKey = recipe.Key
 			if state.State != contract.EnvironmentBuilding {
 				reply.Recipe = recipe
@@ -268,7 +286,7 @@ func (q *Queue) missingLedger(c contract.Checkin, reports map[string]contract.At
 
 func sameEnvironments(a, b map[string]contract.EnvironmentPreparation) bool {
 	return maps.EqualFunc(a, b, func(x, y contract.EnvironmentPreparation) bool {
-		return x.State == y.State && x.Detail == y.Detail && reflect.DeepEqual(x.RetryAt, y.RetryAt)
+		return x.State == y.State && x.Detail == y.Detail && x.Progress == y.Progress && reflect.DeepEqual(x.ProgressAt, y.ProgressAt) && reflect.DeepEqual(x.RetryAt, y.RetryAt)
 	})
 }
 
