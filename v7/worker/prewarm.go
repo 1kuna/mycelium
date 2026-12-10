@@ -38,7 +38,8 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	if r == nil || r.Key != reply.PrepareKey || reply.Off != "" || reply.Leaving {
 		return
 	}
-	if failed := w.prepFailures[r.Key]; failed.RetryAt != nil && w.clock.Now().Before(*failed.RetryAt) {
+	failed := w.prepFailures[r.Key]
+	if failed.State == contract.EnvironmentAttemptLocal || failed.RetryAt != nil && w.clock.Now().Before(*failed.RetryAt) {
 		return
 	}
 	ram := w.preparationRAM(w.sample)
@@ -72,7 +73,12 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		if w.prepFailures == nil {
 			w.prepFailures = map[string]contract.EnvironmentPreparation{}
 		}
-		w.prepFailures[p.key] = contract.EnvironmentPreparation{State: contract.EnvironmentFailed, Detail: detail, RetryAt: &retry}
+		if errors.Is(err, contract.ErrPublicEnvironment) && ctx.Err() == nil {
+			w.prepFailures[p.key] = contract.EnvironmentPreparation{State: contract.EnvironmentAttemptLocal,
+				Detail: "wheel-only preparation failed; the worker will prepare this recipe inside the attempt"}
+		} else {
+			w.prepFailures[p.key] = contract.EnvironmentPreparation{State: contract.EnvironmentFailed, Detail: detail, RetryAt: &retry}
+		}
 	}
 	w.poke()
 }

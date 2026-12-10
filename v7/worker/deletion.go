@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 )
 
 func (w *worker) preserveAttempt(root, reason string) error {
@@ -43,12 +44,8 @@ func (w *worker) finishDeletion(a *attempt) {
 	rec := a.rec
 	w.mu.Unlock()
 	if rec.Deletion == nil {
-		receipt := &contract.DeletionReceipt{}
-		if rec.Launch.RetainEnvironment {
-			receipt.Retained = []string{"public_package_environment", "public_package_downloads"}
-		}
 		rec = record{Ref: a.ref, Session: w.session, Dirs: a.dirs, PrivateData: true,
-			Deletion: receipt}
+			PublicEnvironment: rec.PublicEnvironment, Deletion: &contract.DeletionReceipt{}}
 		if !w.retryDeletion(a, func() error { return writeRecord(w.cfg.Node.StateRoot, rec) }) {
 			return
 		}
@@ -60,8 +57,9 @@ func (w *worker) finishDeletion(a *attempt) {
 		rec.Deletion = &contract.DeletionReceipt{
 			Machine: w.cfg.Node.Host, At: w.clock.Now().UTC(), Verified: true,
 			Removed:  []string{"attempt_tree", "custody_payload"},
-			Retained: rec.Deletion.Retained,
+			Retained: env.PublicRetention(filepath.Join(w.cfg.Node.CacheRoot, "environments"), rec.PublicEnvironment),
 		}
+		rec.PublicEnvironment = ""
 		if !w.retryDeletion(a, func() error { return writeRecord(w.cfg.Node.StateRoot, rec) }) {
 			return
 		}

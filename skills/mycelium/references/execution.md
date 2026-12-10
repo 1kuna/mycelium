@@ -39,6 +39,15 @@ Confirm deletion in `worker_data_deletions["ATTEMPT"]` of
 check-in; until it does, deletion is unconfirmed. Accepted queue files and
 logs follow their usual retention.
 
+To reuse an ephemeral job's environment, use SHA-256-pinned public wheels in
+`requirements.txt` or a frozen `uv.lock` with its `pyproject.toml`. Direct HTTPS
+wheels from PyPI, PyTorch or GitHub release assets can use `#sha256=...` or a
+separate `--hash=sha256:...` flag in requirements. A lock that needs a source
+build, VCS, a local path or Pixi stays inside the attempt. Write job data in
+the attempt's writable directories. The deletion receipt lists the observed
+public environment and recipe-associated direct wheel downloads under `retained`.
+
+
 ## Progress
 
 Write stage progress to `MYCE_PROGRESS_FILE` (replace the file atomically, at

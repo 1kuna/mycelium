@@ -305,8 +305,7 @@ type ProcessSpec struct {
 	Network     bool
 	ReadRoots   []string
 	ExecRoots   []string
-	ReadOnly    []string // forbid writing these paths even without a full sandbox
-	Background  bool     // shared host: background priority (MY-62)
+	Background  bool // shared host: background priority (MY-62)
 	Logs        io.Writer
 	// Record, when set, makes the tree's custody durable. Start calls it once
 	// the tree's supervisor exists and before any job process runs; the job
@@ -423,10 +422,11 @@ type EnvRequest struct {
 }
 
 type Activation struct {
-	Key   string
-	Env   map[string]string // PATH and variables the environment adds
-	Dir   string
-	Build time.Duration // measured; feeds the setup estimate
+	Key    string
+	Env    map[string]string // PATH and variables the environment adds
+	Dir    string
+	Build  time.Duration // measured; feeds the setup estimate
+	Public bool          // prepared in the dedicated shared public cache
 	// Extension work only: the variant's main command and sidecars with
 	// every placeholder resolved and the job's arguments appended.
 	Command     []string

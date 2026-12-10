@@ -213,13 +213,14 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   payload after the queue accepts the result. The tree includes staged
   source, shared inputs, model snapshots, outputs, checkpoints, scratch,
   logs and any attempt-private environment or downloads.
-  The worker may reuse a content-addressed environment and package downloads
-  when it verifies a pinned uv lock uses public PyPI or PyTorch packages.
-  The command sees the shared cache read-only. Local dependencies, sources
-  whose provenance the worker cannot verify, and extension environments
-  that can run setup or checks stay private. The per-attempt
+  The worker may reuse a content-addressed environment installed entirely
+  from SHA-256-pinned public wheels. It checks the install on reuse under the
+  [public cache threat model](../design-proposal.md#threat-model-for-the-public-package-cache).
+  Local dependencies, sources whose provenance the worker cannot verify,
+  and extension environments that can run setup or checks stay private. The per-attempt
   `worker_data_deletions` receipt reports `removed` and, when it used the
-  shared cache, `retained`. Retained caches remain subject to disk reclamation.
+  shared cache, the observed environment and recipe-associated direct wheel
+  downloads under `retained`. Retained caches remain subject to disk reclamation.
 - **Checkpoints.** Every attempt gets `MYCE_CHECKPOINT_DIR`. A `resumable`
   job writes whole monotonic generations; the worker publishes the newest,
   the queue accepts it for the current attempt only, and the next attempt

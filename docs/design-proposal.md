@@ -523,6 +523,18 @@ Every attempt gets a managed work and temp directory and a filtered environment.
 This is not hostile multitenancy. The guarantee table, limits and options are in
 [native isolation](native-isolation.md).
 
+### Threat model for the public package cache
+
+The operator's trusted projects submit fleet jobs, as in the fleet custody
+model. Plain jobs run as the worker's user under MY-24 and MY-25. Deliberate
+same-user cache tampering is outside the cache's threat model. The worker
+checks direct wheel type, byte count and SHA-256 on every use of a cached
+wheel, then discards and fetches invalid entries again. It checks installed
+paths and metadata and samples file hashes before reuse. It rebuilds an
+invalid install once its active holders release it. Ephemeral deletion covers
+the managed attempt tree and custody payload. Job-generated data belongs in
+the attempt's writable directories.
+
 ## Software: one instruction file, environments, extensions
 
 Any software plugs in when an agent writes one file, `.mycelium/adapter.yaml`
@@ -594,9 +606,10 @@ and [status](status.md).
 - **Retention.** Finished jobs' files are kept 3 days, then reclaimed (MY-47).
   With `advanced: {worker_data: ephemeral}`, the worker deletes its copy
   of the attempt's data once results are accepted and verifies the deletion.
-  An environment built solely from a verified public lock and its package
-  downloads can be reused read-only. The caches follow ordinary disk retention
-  and the deletion receipt identifies their exclusion.
+  An environment built solely from SHA-256-pinned public wheels and its
+  package downloads can be reused. The caches follow ordinary disk retention.
+  The deletion receipt reports the observed public environment and any
+  retained direct wheel downloads associated with that recipe.
 
 See [files](files.md).
 

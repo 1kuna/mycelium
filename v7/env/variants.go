@@ -59,7 +59,9 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 
 		r := contract.EnvironmentRecipe{Backend: e.Backend, LockFile: e.LockFile, Python: e.Python, Files: e.Files}
 		findings = append(findings, validateLock(r)...)
-		r.PublicPackages = s.WorkerData == contract.WorkerDataEphemeral && publicPythonRecipe(r)
+		if s.WorkerData == contract.WorkerDataEphemeral {
+			r.PublicPackages, r.PublicDirectWheels = publicPythonRecipe(r)
+		}
 		r.Key = RecipeKey(r)
 		recipe = &r
 	}

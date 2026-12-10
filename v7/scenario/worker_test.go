@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -84,6 +85,9 @@ type liveWorker struct {
 
 func newLive(t *testing.T, middleware ...func(http.Handler) http.Handler) *live {
 	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 is not installed")
 	}
@@ -457,17 +461,61 @@ func TestScenarioEphemeralWorkerData(t *testing.T) {
 }
 
 func TestScenarioEphemeralPublicEnvironmentReuse(t *testing.T) {
-	sandboxes := runtime.Sandboxes()
-	if !slices.Contains(sandboxes, "seatbelt") && !slices.Contains(sandboxes, "bwrap") {
-		t.Skip("this host cannot expose a read-only cache to a plain command")
+	t.Run("index", func(t *testing.T) {
+		scenarioEphemeralPublicEnvironmentReuse(t, "packaging==25.0 --hash=sha256:29572ef2b1f17581046b3a2227d5c611fb25ec70ca1ba8554b24b0e69331a484\n", false, false)
+	})
+	for _, tc := range []struct {
+		name    string
+		missing bool
+	}{{name: "direct wheel"}, {name: "missing direct wheel", missing: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			const wheel = "wheel fixture"
+			sum := sha256.Sum256([]byte(wheel))
+			var downloads atomic.Int32
+			original := http.DefaultTransport
+			http.DefaultTransport = scenarioRoundTripper(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host == "files.pythonhosted.org" {
+					downloads.Add(1)
+					if tc.missing {
+						return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+					}
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(wheel))}, nil
+				}
+				return original.RoundTrip(r)
+			})
+			t.Cleanup(func() { http.DefaultTransport = original })
+			scenarioEphemeralPublicEnvironmentReuse(t, "packaging @ https://files.pythonhosted.org/packaging-25.0-py3-none-any.whl#sha256="+hex.EncodeToString(sum[:])+"\n", true, tc.missing)
+			if got := downloads.Load(); got != 1 {
+				t.Fatalf("public preparation requested the direct wheel %d times, want once", got)
+			}
+		})
+	}
+}
+
+type scenarioRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f scenarioRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func scenarioEphemeralPublicEnvironmentReuse(t *testing.T, lock string, direct, missing bool) {
+	if len(runtime.Sandboxes()) == 0 {
+		t.Skip("this host lacks the worker's kernel boundary")
 	}
 	bin := t.TempDir()
 	uv := filepath.Join(bin, "uv")
 	if err := os.WriteFile(uv, []byte(`#!/bin/sh
 set -eu
 if [ "$1" = pip ]; then
-    mkdir -p "$UV_CACHE_DIR"
-    printf 'download\n' >> "$UV_CACHE_DIR/package"
+    if /usr/bin/grep -q ' @ http://' requirements.txt; then
+        python3 -c 'import urllib.request
+from pathlib import Path
+url = Path("requirements.txt").read_text().split()[2]
+with urllib.request.urlopen(url) as response:
+    assert response.read() == b"wheel fixture"'
+    elif /usr/bin/grep -q ' @ https://' requirements.txt; then
+        case "$UV_CACHE_DIR" in */attempts/*) ;; *) exit 97 ;; esac
+    fi
+    mkdir -p "$UV_CACHE_DIR/archive-v0"
+    printf 'download\n' >> "$UV_CACHE_DIR/archive-v0/package"
     printf 'locked package\n' > installed-package
 else
     mkdir -p venv/bin venv/lib/python3.12/site-packages
@@ -483,19 +531,27 @@ fi
 		AllowedMachines: []string{"fake-1"},
 		Needs:           contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"fake"}}, MemoryGB: 1, HostMemoryGB: 1},
 		Environment: contract.Environment{Backend: "uv", Python: "3.12", LockFile: "requirements.txt",
-			Files: map[string][]byte{"requirements.txt": []byte("packaging==25.0\n")}},
+			Files: map[string][]byte{"requirements.txt": []byte(lock)}},
 		Run: contract.RunSpec{Command: []string{"sh", "-ec", `
 			mkdir -p "$XDG_CACHE_HOME"
 			echo private > "$XDG_CACHE_HOME/data"
-			if (cp "$XDG_CACHE_HOME/data" "$MYCE_ENVIRONMENT_DIR/attempt-data") 2>/dev/null; then
-				exit 99
-			fi
 			cat "$MYCE_ENVIRONMENT_DIR/installed-package" "$XDG_CACHE_HOME/data" > result.txt
 		`, l.marker}},
 		Outputs: map[string]string{"result.txt": "result.txt"},
 	}
 	m := l.workers["fake-1"]
-	for _, name := range []string{"first", "repeat"} {
+	l.eventually("allowed worker registers before submission", 10*time.Second, func() bool {
+		view, err := l.node.Queue.View(l.ctx)
+		return err == nil && slices.ContainsFunc(view.Machines, func(m contract.MachineView) bool { return m.ID == "fake-1" })
+	})
+	names := []string{"first", "repeat"}
+	wantRetained := []string{contract.RetainedPublicEnvironment}
+	if missing {
+		names, wantRetained = names[:1], nil
+	} else if direct {
+		wantRetained = append(wantRetained, contract.RetainedPublicDownloads)
+	}
+	for _, name := range names {
 		s.Name = name
 		j := l.submit(s)
 		l.eventually("first attempt finishes", 20*time.Second, func() bool { return l.job(j.ID).State.Terminal() })
@@ -507,15 +563,38 @@ fi
 			return l.job(j.ID).WorkerDataDeletions[1].Verified
 		})
 		receipt := l.job(j.ID).WorkerDataDeletions[1]
-		if !slices.Equal(receipt.Retained, []string{"public_package_environment", "public_package_downloads"}) {
+		if !slices.Equal(receipt.Retained, wantRetained) {
 			t.Fatalf("%s: deletion receipt = %+v", name, receipt)
 		}
 		if _, err := os.Stat(filepath.Join(m.node.StateRoot, "attempts", j.ID+"-1")); !os.IsNotExist(err) {
 			t.Fatalf("%s: attempt tree remains: %v", name, err)
 		}
 	}
-	data, err := os.ReadFile(filepath.Join(m.node.CacheRoot, "environments", "downloads", "public-uv", "package"))
+	data, err := os.ReadFile(filepath.Join(m.node.CacheRoot, "environments", "public", "downloads", "uv", "archive-v0", "package"))
+	if missing {
+		if !os.IsNotExist(err) {
+			t.Fatalf("failed public install retained a package: %v", err)
+		}
+		return
+	}
 	if err != nil || string(data) != "download\n" {
 		t.Fatalf("the worker should download the public package once: %q, %v", data, err)
+	}
+}
+
+func TestScenarioWorkerUsesAnIsolatedHome(t *testing.T) {
+	outer := t.TempDir()
+	t.Setenv("HOME", outer)
+	t.Setenv("USERPROFILE", outer)
+	l := newLive(t)
+	home, err := os.UserHomeDir()
+	if err != nil || home == outer {
+		t.Fatalf("worker fixture inherited its caller's home: %v", err)
+	}
+	if _, err := os.Stat(home); err != nil {
+		t.Fatalf("worker fixture home is unavailable: %v", err)
+	}
+	if l.root == home {
+		t.Fatal("fixture home should be separate from worker storage")
 	}
 }

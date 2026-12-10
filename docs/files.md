@@ -118,11 +118,23 @@ their full retention.
 `advanced: {worker_data: ephemeral}` deletes the worker's private attempt
 tree and custody payload after the queue accepts the result. This includes
 staged source, inputs, models, outputs, checkpoints, scratch, logs and
-attempt-private environments. Shared environments built from verified
-public-package locks and their downloads can be reused on workers that can
-expose the cache read-only. They follow the worker's normal disk retention.
-In `myce status JOB_ID --json`, check `worker_data_deletions[ATTEMPT]` for
-`verified: true`, the `removed` scopes and any `retained` cache scopes.
+attempt-private environments. Workers can retain verified environments
+installed exclusively from SHA-256-pinned public wheels. Cached
+environments and downloads follow the worker's normal disk retention.
+
+Use hash-pinned packages in `requirements.txt` or a frozen `uv.lock` with its
+`pyproject.toml`. Pin direct HTTPS wheels with `#sha256=...` or a separate
+`--hash=sha256:...` flag in requirements, or a SHA-256 wheel artifact in the uv
+lock. Direct wheels may come from PyPI,
+PyTorch, or GitHub release assets. The worker verifies each direct wheel against
+its digest before use and fetches only wheels uv selects for the worker.
+Pixi, VCS, local paths and installs that require building from source stay
+inside the attempt. A permanent public wheel failure falls back to preparation
+inside the attempt. Keep job-generated files in the attempt's writable directories.
+
+Check `worker_data_deletions[ATTEMPT]` in `myce status JOB_ID --json` for
+`verified: true`, the `removed` scopes, and the observed public environment and
+recipe-associated direct wheel downloads under `retained`.
 The worker unlinks the files. Queue and NAS copies follow their normal retention.
 
 ## Resumable jobs

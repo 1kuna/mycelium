@@ -441,3 +441,98 @@ func TestSweepReclaimsInactiveUVDownloads(t *testing.T) {
 		t.Fatalf("empty download cache still offered to sweep: %v", entries)
 	}
 }
+
+func TestPublicWheelOnlyInstallFailureLeavesNoReadyEnvironment(t *testing.T) {
+	req := uvRecipe(t)
+	req.Recipe.Files["requirements.txt"] = []byte("package==1.0 --hash=sha256:" + strings.Repeat("a", 64))
+	req.Recipe.PublicPackages = true
+	var wheelOnly bool
+	runner := &stepRunner{install: func(spec contract.ProcessSpec) error {
+		if spec.Command[1] == "pip" {
+			wheelOnly = slices.Contains(spec.Command, "--no-build") && slices.Contains(spec.Command, "--require-hashes")
+			return errors.New("no compatible wheel")
+		}
+		return nil
+	}}
+	cache := New(t.TempDir(), nil, runner).(*Cache)
+	if _, err := cache.Prepare(t.Context(), req); !errors.Is(err, contract.ErrPublicEnvironment) || !wheelOnly {
+		t.Fatalf("wheel-only build should request a private retry: wheel-only=%v, err=%v", wheelOnly, err)
+	}
+	if ready := cache.Ready(contract.Inventory{}); len(ready) != 0 {
+		t.Fatalf("failed install published %v", ready)
+	}
+	if entries := cache.Entries(); len(entries) != 0 {
+		t.Fatalf("failed install left cache entries: %v", entries)
+	}
+	if entries := cache.public.Entries(); len(entries) != 0 {
+		t.Fatalf("failed install left public cache entries: %v", entries)
+	}
+}
+
+func TestPublicEnvironmentRevalidatesBeforeReuse(t *testing.T) {
+	req := uvRecipe(t)
+	req.Recipe.Files["requirements.txt"] = []byte("package==1.0 --hash=sha256:" + strings.Repeat("a", 64))
+	req.Recipe.PublicPackages = true
+	const payload = "installed-package"
+	runner := &stepRunner{install: func(spec contract.ProcessSpec) error {
+		file := filepath.Join(spec.Workdir, payload)
+		if err := os.WriteFile(file, []byte("good"), 0600); err != nil {
+			return err
+		}
+		written := time.Unix(1_000_000, 0)
+		return os.Chtimes(file, written, written)
+	}}
+	cache := New(t.TempDir(), nil, runner)
+	act, err := cache.Prepare(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(act.Dir, payload)
+	info, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("oops"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(file, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := os.Stat(file); err != nil || after.Size() != info.Size() || !after.ModTime().Equal(info.ModTime()) {
+		t.Fatalf("fixture changed checked metadata: %v, %v", after, err)
+	}
+
+	req.CacheOnly = true
+	if _, err := cache.Prepare(t.Context(), req); !errors.Is(err, contract.ErrPublicEnvironment) {
+		t.Fatalf("corrupt in-use install should fall back to a private build: %v", err)
+	}
+	if data, err := os.ReadFile(file); err != nil || string(data) != "oops" {
+		t.Fatalf("changed an environment still in use: %q, %v", data, err)
+	}
+	cache.Release(act.Key)
+	var cause *contract.CauseError
+	if _, err := cache.Prepare(t.Context(), req); !errors.As(err, &cause) || cause.Cause.Code != contract.CauseEnvironmentNotReady {
+		t.Fatalf("corrupt cache-only launch should return its grant for preparation: %v", err)
+	}
+	if ready := cache.Ready(contract.Inventory{}); len(ready) != 0 {
+		t.Fatalf("corrupt install still advertised: %v", ready)
+	}
+	if _, err := os.Stat(act.Dir); !os.IsNotExist(err) {
+		t.Fatalf("corrupt install still present: %v", err)
+	}
+	req.CacheOnly, req.BackgroundRAM = false, 1<<30
+	clean, err := cache.Prepare(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache.Release(clean.Key)
+	req.CacheOnly, req.BackgroundRAM = true, 0
+	clean, err = cache.Prepare(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Release(clean.Key)
+	if data, err := os.ReadFile(filepath.Join(clean.Dir, payload)); err != nil || string(data) != "good" {
+		t.Fatalf("rebuilt environment contains %q, %v", data, err)
+	}
+}

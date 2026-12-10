@@ -2,6 +2,7 @@ package contract
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -28,9 +29,10 @@ type Checkin struct {
 	Cached          []string        `json:"cached,omitempty"`    // input cache keys
 	Attempts        []AttemptReport `json:"attempts"`            // every attempt this worker holds, including released ones not yet acknowledged
 
-	Prewarm            bool                              `json:"prewarm,omitempty"`             // understands GPU environment preparation
-	PublicEnvironments bool                              `json:"public_environments,omitempty"` // can retain read-only public environments for ephemeral jobs
-	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`        // active and failed builds by recipe key
+	Prewarm            bool                              `json:"prewarm,omitempty"`              // understands GPU environment preparation
+	PublicEnvironments bool                              `json:"public_environments,omitempty"`  // can retain public environments for ephemeral jobs
+	PublicDirectWheels bool                              `json:"public_direct_wheels,omitempty"` // enforces wheel-only public installs and verifies direct wheels
+	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`         // active and failed builds by recipe key
 }
 
 // AttemptPhase is where a held attempt is.
@@ -81,6 +83,11 @@ type ProgressReport struct {
 
 // DeletionReceipt confirms removal of an attempt's local files and data-bearing
 // custody record. The queue keys it by attempt number in the job reply.
+const (
+	RetainedPublicEnvironment = "public_package_environment"
+	RetainedPublicDownloads   = "public_package_downloads"
+)
+
 type DeletionReceipt struct {
 	Machine  string    `json:"machine"`
 	At       time.Time `json:"at"`
@@ -114,11 +121,14 @@ type EnvironmentPreparation struct {
 }
 
 const (
-	EnvironmentPending  = "pending"
-	EnvironmentBuilding = "building"
-	EnvironmentReady    = "ready"
-	EnvironmentFailed   = "failed"
+	EnvironmentPending      = "pending"
+	EnvironmentBuilding     = "building"
+	EnvironmentReady        = "ready"
+	EnvironmentFailed       = "failed"
+	EnvironmentAttemptLocal = "attempt_local"
 )
+
+var ErrPublicEnvironment = errors.New("wheel-only public preparation failed")
 
 const CauseEnvironmentNotReady = "environment_not_ready"
 
@@ -178,7 +188,7 @@ type Launch struct {
 	StartBy          *time.Time               `json:"start_by,omitempty"`   // production: the command may not begin after this
 
 	CacheOnly         bool `json:"cache_only,omitempty"`         // this GPU grant cannot build missing recipes
-	RetainEnvironment bool `json:"retain_environment,omitempty"` // the ephemeral job uses a read-only public recipe
+	RetainEnvironment bool `json:"retain_environment,omitempty"` // the ephemeral job uses a verified public recipe
 }
 
 // AttemptResult is POST /api/workers/complete. The queue accepts it only

@@ -130,3 +130,26 @@ func TestWorkerSliceKeepsResolvedPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestLandlockPlainLaunch(t *testing.T) {
+	if landlockABI() == 0 {
+		t.Skip("kernel does not support Landlock")
+	}
+	outside := t.TempDir() + "/plain-output"
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{}
+	r.once.Do(func() { r.exe, r.host = exe, linuxHost{enforcer: "landlock"} })
+	var logs logBuf
+	s := spec(t, `printf plain > "$1"`)
+	s.Logs = &logs
+	s.Command = append(s.Command, "fixture", outside)
+	if exit := waitExitOf(t, start(t, r, s), 5*time.Second); exit.Code != 0 || exit.Signaled {
+		t.Fatalf("plain launch failed: exit=%d cause=%+v logs=%s", exit.Code, exit.Cause, logs.String())
+	}
+	if b, err := os.ReadFile(outside); err != nil || string(b) != "plain" {
+		t.Fatalf("plain write = %q, %v", b, err)
+	}
+}

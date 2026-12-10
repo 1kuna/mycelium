@@ -10,21 +10,40 @@ import (
 )
 
 func TestEphemeralPublicPackageRecipes(t *testing.T) {
+	const wheel = "/package-1.0-py3-none-any.whl"
+	const pin = "#sha256=1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
 	for _, tt := range []struct {
 		name, requirements string
-		public             bool
+		registry, direct   bool
 	}{
-		{"public indexes and hashes", "--extra-index-url https://download.pytorch.org/whl/xpu\nTorch==2.15.0+xpu ; sys_platform == 'linux' \\\n  --hash=sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef\n", true},
-		{"local path", "package @ file:///inputs/package.whl", false},
-		{"include", "-r staged.txt", false},
-		{"private index", "--extra-index-url https://registry.invalid/index\npackage==1.0", false},
-		{"package range", "package>=1.0", false},
+		{"public indexes and hashes", "--extra-index-url https://download.pytorch.org/whl/xpu\nTorch==2.15.0+xpu ; sys_platform == 'linux' \\\n  --hash=sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef\n", true, false},
+		{"local path", "package @ file:///inputs/package.whl", false, false},
+		{"public PyPI wheel", "package @ https://files.pythonhosted.org" + wheel + pin, false, true},
+		{"uv export hash flag", "package @ https://files.pythonhosted.org" + wheel + " ; sys_platform == 'linux' \\\n    --hash=sha256:" + pin[len("#sha256="):], false, true},
+		{"conflicting direct wheel hashes", "package @ https://files.pythonhosted.org" + wheel + pin + " --hash=sha256:" + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", false, false},
+		{"public PyTorch wheel with marker and comment", "package[xpu] @ https://download.pytorch.org" + wheel + pin + " ; sys_platform == 'linux' # wheel", false, true},
+		{"unhashed index entry alongside a direct wheel", "other==1.0\npackage @ https://download-r2.pytorch.org" + wheel + pin, false, false},
+		{"hashed index entry alongside a direct wheel", "other==1.0 --hash=sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef\npackage @ https://download-r2.pytorch.org" + wheel + pin, false, true},
+		{"public wheel alongside private dependency", "package @ https://files.pythonhosted.org" + wheel + pin + "\nother @ file:///inputs/other.whl", false, false},
+		{"private wheel host", "package @ https://registry.invalid" + wheel + pin, false, false},
+		{"HTTP wheel", "package @ http://files.pythonhosted.org" + wheel + pin, false, false},
+		{"VCS", "package @ git+https://pypi.org/package@main" + pin, false, false},
+		{"local wheel", "package @ ./package.whl" + pin, false, false},
+		{"missing SHA-256", "package @ https://files.pythonhosted.org" + wheel, false, false},
+		{"malformed SHA-256", "package @ https://files.pythonhosted.org" + wheel + "#sha256=12", false, false},
+		{"source archive", "package @ https://files.pythonhosted.org/package-1.0.tar.gz" + pin, false, false},
+		{"signed URL", "package @ https://files.pythonhosted.org" + wheel + "?token=example" + pin, false, false},
+		{"credentials", "package @ https://name@example.invalid@files.pythonhosted.org" + wheel + pin, false, false},
+		{"include", "-r staged.txt", false, false},
+		{"private index", "--extra-index-url https://registry.invalid/index\npackage==1.0", false, false},
+		{"package range", "package>=1.0", false, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			recipe := contract.EnvironmentRecipe{Backend: "uv", Python: "3.12", LockFile: "requirements.txt",
 				Files: map[string][]byte{"requirements.txt": []byte(tt.requirements)}}
-			if got := publicPythonRecipe(recipe); got != tt.public {
-				t.Fatalf("public = %v, want %v", got, tt.public)
+			registry, direct := publicPythonRecipe(recipe)
+			if registry != tt.registry || direct != tt.direct {
+				t.Fatalf("registry = %v, direct = %v, want %v and %v", registry, direct, tt.registry, tt.direct)
 			}
 		})
 	}
@@ -36,11 +55,11 @@ func TestEphemeralPublicPackageRecipes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !publicUVLock(lock, manifest) {
+	if _, ok := publicUVLock(lock, manifest); !ok {
 		t.Fatal("the cross-platform PyPI and PyTorch lock should be eligible")
 	}
 	local := []byte("version = 1\n[[package]]\nname = 'payload'\nsource = {directory = 'input'}\n")
-	if publicUVLock(local, manifest) {
+	if _, ok := publicUVLock(local, manifest); ok {
 		t.Fatal("a lock with a staged directory must stay private")
 	}
 }
