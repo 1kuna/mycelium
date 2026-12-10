@@ -388,6 +388,14 @@ maintenance:
 - Project environments from uv, Pixi or npm locks travel with the file; each
   worker builds and verifies its own copy from the exact locked recipe
   (MY-44). No operator registration.
+
+An npm recipe freezes `package-lock.json` and the adjacent `package.json`. If both `pixi.toml` and `pixi.lock` are present beside them, Mycelium installs the default Pixi environment first and uses its tools before the worker’s tools. The default environment’s locked platforms determine eligible operating systems and architectures when the lock declares them. It runs `npm ci` from the frozen recipe and links the read-only package tree as `node_modules` in the package directory inside the attempt’s staged work tree. A different `run.workdir` inside that tree also gets the link for commands that use `./node_modules`. For a lock from outside the staged tree, the worker links the packages at the in-tree workdir or work root. Existing `node_modules` entries take precedence. Node’s ESM imports and CommonJS `require` resolve packages through normal directory lookup, and package executables are on `PATH`. Keep runtime writes in the attempt’s writable directories.
+
+- A finding supported by the frozen recipe is a job fault on every worker.
+  The queue reports all known findings together and sends one terminal
+  completion (MY-75). An opaque build error stays a host fault, prefers a
+  route with fewer refusals and counts against the existing infrastructure
+  budget even if the command never began.
 - Extensions wrap existing software; variants name an exact OS, arch and
   backend with their own environments, needs and checks, with no inheritance
   or fallback between variants (MY-12). Qualification is **derived**: the
@@ -794,8 +802,13 @@ carries directives. There is no launch-authorization round trip:
    de-duplicates by `AttemptRef`.
 3. The worker reports N's phase on every check-in. A launch it can't make
    (local room gone, staging failed, build failed) is reported `refused` with
-   a cause: the queue ends N with outcome `host_fault`, which the success
-   estimate learns from. No retry is charged.
+   a typed cause. A job fault ends the job and sends one completion. An
+   environment build failure without evidence of a job fault counts against
+   the infrastructure retry budget and prefers another eligible machine.
+   Other host refusals before launch inform the success estimate without
+   spending that budget. For background builds, a preparation receipt binds
+   the failure to the waiting jobs and lets the queue count it once across
+   repeated check-ins.
 4. On exit the worker uploads outputs, then calls
    `POST /api/workers/complete`. The queue verifies the outputs, commits
    acceptance or failure, and the next reply says `release N`. The worker

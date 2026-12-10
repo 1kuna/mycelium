@@ -387,6 +387,7 @@ func (w *worker) start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("worker: inventory: %w", err)
 	}
+	inv.ProjectNPM = true
 	w.inventory = inv
 	if err := w.cfg.Envs.RecoverBuilds(ctx); err != nil {
 		return fmt.Errorf("worker: recover public environment builds: %w", err)
@@ -836,6 +837,7 @@ func (w *worker) checkin() contract.Checkin {
 		Sample:             w.sample,
 		Ready:              ready,
 		Prewarm:            true,
+		PrewarmReceipts:    true,
 		PublicEnvironments: true,
 		Cached:             cached,
 		Attempts:           []contract.AttemptReport{},
@@ -845,7 +847,7 @@ func (w *worker) checkin() contract.Checkin {
 		if c.Environments == nil {
 			c.Environments = map[string]contract.EnvironmentPreparation{}
 		}
-		c.Environments[prep.key] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding}
+		c.Environments[prep.key] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: prep.id}
 	}
 	c.Sample.DarwinJobsUnavailable = unavailable
 	c.Sample.RetiredCaches = slices.Clone(w.retiredCaches)
@@ -1026,6 +1028,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	// This is a probe refresh; discovered tool names remain valid.
 	inv.Tools = w.inventory.Tools
 	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
+	inv.ProjectNPM = true
 	for i := range inv.Lanes {
 		for _, old := range w.inventory.Lanes {
 			if old.Kind.OS == inv.Lanes[i].Kind.OS && old.Kind.Arch == inv.Lanes[i].Kind.Arch {

@@ -177,6 +177,12 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 	if r.ruled != "" {
 		return r
 	}
+	if v.UsesLockedNPM() && !m.v.Inventory.ProjectNPM {
+		by := p.soon(m)
+		reason := p.reason(contract.ReasonPreparing, m.v.ID, &by, "waiting for a worker that supports the locked npm cache")
+		r.block = &reason
+		return r
+	}
 	if v.PreparesBeforeGrant(j.v.Ephemeral, m.v) {
 		r.missing = v.MissingEnvironment(m.v.Ready)
 	}
@@ -448,6 +454,10 @@ func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.Machine
 	switch {
 	case !ok:
 		return "no variant for " + inv.Kind.OS + "/" + inv.Kind.Arch
+	case !v.AllowsNodeTarget(v.Target.On(lane.Kind)):
+		return "the locked Pixi Node layer does not cover this OS and architecture"
+	case v.ProjectNPM() && !lane.SupportsReadOnlyCache():
+		return "the execution target cannot protect a read-only npm cache"
 	case !lane.Allows(*v):
 		return "execution target supports plain confined commands only"
 	case jv.PinHost != "" && jv.PinHost != m.ID:
@@ -596,15 +606,20 @@ func clearlyBetter(a, b cost) bool {
 // the tie by today's order. why says what decided it.
 func (p *pass) best(rs []*route) (*route, string) {
 	costs := make([]cost, len(rs))
+	leastRefusals := math.MaxInt
 	for i, r := range rs {
 		costs[i] = p.cost(r)
+		leastRefusals = min(leastRefusals, r.j.v.Refused[r.m.v.ID])
 	}
 	var b *route
 	dominated := 0
 	for i, r := range rs {
+		if r.j.v.Refused[r.m.v.ID] > leastRefusals {
+			continue
+		}
 		beaten := false
 		for k := range rs {
-			if k != i && clearlyBetter(costs[k], costs[i]) {
+			if k != i && rs[k].j.v.Refused[rs[k].m.v.ID] == leastRefusals && clearlyBetter(costs[k], costs[i]) {
 				beaten = true
 				break
 			}

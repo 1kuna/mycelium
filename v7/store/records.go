@@ -33,9 +33,8 @@ type Job struct {
 	PlannedStops    int       `json:"planned_stops"`
 	LastPlannedStop time.Time `json:"last_planned_stop,omitzero"`
 	InteractiveTurn string    `json:"interactive_turn,omitempty"` // machine that yielded an interactive resident
-	// Refused counts each machine's deterministic launch refusals for this
-	// job (a failed build, a runner that can't start it) since its last
-	// start there.
+	// Refused counts each machine's host-side launch refusals for this job
+	// since its last start there.
 	Refused map[string]int `json:"refused,omitempty"`
 
 	Pause         *contract.JobPause `json:"pause,omitempty"`
@@ -189,6 +188,14 @@ func Fingerprint(s contract.Spec) string {
 // SubmissionID is the row ID of a (project, key) pair.
 func SubmissionID(project, key string) string { return project + "\x00" + key }
 
+// Preparation is the durable receipt slot for a worker's one builder.
+// Jobs records the queued owners at the moment the queue requests the build.
+type Preparation struct {
+	ID   string   `json:"id"`
+	Key  string   `json:"key"`
+	Jobs []string `json:"jobs"`
+}
+
 // Machine is a machine's durable identity and operator state. Live readings
 // stay in memory.
 type Machine struct {
@@ -204,6 +211,7 @@ type Machine struct {
 	DevicesOff     map[string]string  `json:"devices_off,omitempty"`
 	Leaving        bool               `json:"leaving,omitempty"`
 	FirstSeen      time.Time          `json:"first_seen"`
+	Preparation    *Preparation       `json:"preparation,omitempty"`
 	MemoryStopAt   time.Time          `json:"memory_stop_at,omitzero"` // worker clock; admit only on a later RAM reading
 }
 

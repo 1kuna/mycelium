@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"syscall"
 	"time"
 
 	"mycelium/v7/contract"
@@ -16,6 +17,7 @@ var errPreparationPressure = errors.New("CPU, RAM or disk headroom needed by run
 
 type preparation struct {
 	key    string
+	id     string
 	cancel context.CancelCauseFunc
 	done   chan struct{}
 }
@@ -42,11 +44,11 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		return
 	}
 	ram := w.preparationRAM(w.sample)
-	if ram == 0 || w.clock.Now().Sub(w.memoryAt) > w.period || w.sample.FreeCPUs < 1 || w.diskBelowFloor(w.sample) {
+	if ram == 0 || w.clock.Now().Sub(w.memoryAt) > w.period || w.sample.FreeCPUs < 1 || w.sample.AtDiskFloor() {
 		return
 	}
 	ctx, cancel := context.WithCancelCause(w.ctx)
-	p := &preparation{key: r.Key, cancel: cancel, done: make(chan struct{})}
+	p := &preparation{key: r.Key, id: reply.PrepareID, cancel: cancel, done: make(chan struct{})}
 	delete(w.prepFailures, p.key)
 	w.preparation = p
 	go w.buildEnvironment(ctx, p, *r, ram)
@@ -62,17 +64,26 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.preparation = nil
-	if cause := context.Cause(ctx); err != nil && !errors.Is(cause, context.Canceled) {
-		detail := "environment build failed; check the lock and worker's package tools"
-		var typed *contract.CauseError
-		if errors.Is(cause, errPreparationPressure) || errors.As(err, &typed) && typed.Cause.Class == "storage_full" {
-			detail = "waiting for host or disk headroom to retry the build"
-		}
+	if cancellation := context.Cause(ctx); err != nil && !errors.Is(cancellation, context.Canceled) {
+		failure := causeOf(err, contract.CauseEnvironmentBuildFailed)
 		retry := w.clock.Now().Add(preparationRetry)
+		report := contract.EnvironmentPreparation{State: contract.EnvironmentFailed, RetryAt: &retry, PrepareID: p.id}
+		switch {
+		case failure.LaunchFaultCode() != "":
+			report.Cause, report.Detail = failure, failure.Reason
+		case errors.Is(cancellation, errPreparationPressure) || errors.Is(err, syscall.ENOSPC) || failure.Class == "storage_full":
+			report.Detail = "waiting for host or disk headroom to retry the build"
+		case failure.Code == contract.CauseEnvironmentNotReady:
+			report.Detail = "waiting for the environment cache to become available"
+		default:
+			report.Detail = "environment build failed; check the lock and worker's package tools"
+			failure.Operation, failure.Code, failure.Reason = "environment", contract.CauseEnvironmentBuildFailed, report.Detail
+			report.Cause = failure
+		}
 		if w.prepFailures == nil {
 			w.prepFailures = map[string]contract.EnvironmentPreparation{}
 		}
-		w.prepFailures[p.key] = contract.EnvironmentPreparation{State: contract.EnvironmentFailed, Detail: detail, RetryAt: &retry}
+		w.prepFailures[p.key] = report
 	}
 	w.poke()
 }
@@ -116,19 +127,10 @@ func (w *worker) preparationRAM(s contract.Sample) uint64 {
 	return 0
 }
 
-func (w *worker) diskBelowFloor(s contract.Sample) bool {
-	for _, vol := range s.Disk {
-		if vol.FreeBytes <= vol.FloorBytes {
-			return true
-		}
-	}
-	return false
-}
-
 // checkPreparation yields only the builder when resources get tight.
 // The caller holds w.mu.
 func (w *worker) checkPreparation(s contract.Sample) {
-	if p := w.preparation; p != nil && (w.preparationRAM(s) == 0 || w.diskBelowFloor(s)) {
+	if p := w.preparation; p != nil && (w.preparationRAM(s) == 0 || s.AtDiskFloor()) {
 		p.cancel(errPreparationPressure)
 	}
 }

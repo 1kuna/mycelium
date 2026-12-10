@@ -61,6 +61,9 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if s.Isolation != "" {
 		return nil, errors.New("Windows runtime: native jobs support default isolation only")
 	}
+	if len(s.ReadOnly) > 0 {
+		return nil, errors.New("Windows runtime: read-only environment caches require a Linux worker in WSL")
+	}
 	if err := protectWindowsWorker(); err != nil {
 		return nil, fmt.Errorf("protect Windows worker process: %w", err)
 	}

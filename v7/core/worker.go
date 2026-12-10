@@ -222,7 +222,10 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			}
 		}
 		if m != nil {
-			q.admitStarts(w, m, c, &reply)
+			q.admitStarts(w, m, rec.Inventory, c, &reply)
+		}
+		if !q.settlePreparation(w, rec, c) {
+			q.offerPreparation(w, rec, c, custodyIncomplete, &reply)
 		}
 		changed = len(w.jobs)+len(w.attempts)+len(w.machines) > 0
 		return nil
@@ -240,7 +243,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			workerStops[r.Ref] = true
 		}
 	}
-	if roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || m.awaitingRAM(m.sample) != m.awaitingRAM(c.Sample) ||
+	if changed || roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || m.awaitingRAM(m.sample) != m.awaitingRAM(c.Sample) ||
 		!maps.Equal(m.workerStops, workerStops) || !slices.Equal(m.ready, c.Ready) ||
 		m.prewarm != c.Prewarm || m.custodyIncomplete != custodyIncomplete || m.publicEnvironments != c.PublicEnvironments || !sameEnvironments(m.environments, c.Environments) {
 		q.kickLocked()
@@ -268,14 +271,8 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	reply.CustodyProofs = true
 	m.period = reply.Period
 	reply.Off, reply.Leaving, reply.Needed, reply.Tools = m.rec.Off, m.rec.Leaving, q.neededKeys(), q.tools()
-	if recipe := q.plan.Prewarm[c.Machine]; recipe != nil && c.Prewarm && !custodyIncomplete && !reply.Leaving && reply.Off == "" {
-		if _, needed := reply.Needed[recipe.Key]; needed && !slices.Contains(c.Ready, recipe.Key) && (!recipe.PublicPackages || c.PublicEnvironments) {
-			reply.PrepareKey = recipe.Key
-			if c.Environments[recipe.Key].State != contract.EnvironmentBuilding {
-				reply.Recipe = recipe
-			}
-			reply.Period, m.period = busyPeriod, busyPeriod
-		}
+	if reply.PrepareKey != "" {
+		reply.Period, m.period = busyPeriod, busyPeriod
 	}
 	scratch, waiting := q.plan.DiskNeed[c.Machine]
 	for _, vol := range c.Sample.Disk {
@@ -315,7 +312,7 @@ func (q *Queue) missingLedger(c contract.Checkin, reports map[string]contract.At
 
 func sameEnvironments(a, b map[string]contract.EnvironmentPreparation) bool {
 	return maps.EqualFunc(a, b, func(x, y contract.EnvironmentPreparation) bool {
-		return x.State == y.State && x.Detail == y.Detail && reflect.DeepEqual(x.RetryAt, y.RetryAt)
+		return x.State == y.State && x.Detail == y.Detail && x.PrepareID == y.PrepareID && reflect.DeepEqual(x.RetryAt, y.RetryAt)
 	})
 }
 
@@ -380,7 +377,7 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 		rec = w.machine(c.Machine)
 		switch {
 		case c.Session != rec.Session:
-			rec.Leaving, rec.Previous = false, nil
+			rec.Leaving, rec.Previous, rec.Preparation = false, nil, nil
 			if m.succeeds(c.PreviousSession) {
 				rec.Previous = append(slices.Clone(m.rec.Previous), m.rec.Session)
 			}
@@ -463,7 +460,7 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 			}
 		}
 		q.endAttempt(w, wa, outcome, r.Cause, nil)
-		if r.Cause != nil && deterministic[r.Cause.Code] {
+		if outcome == contract.OutcomeHostFault && r.Cause != nil && deterministic[r.Cause.Code] {
 			q.refused(w, w.job(a.Ref.Job), a.Machine, r.Cause)
 		}
 		q.afterRelease(w, a.Ref.Job)
@@ -519,12 +516,34 @@ func (q *Queue) unreported(w *txn, a *store.Attempt, mv *contract.MachineView) *
 		// A start reply might have been lost or crossed a re-exec. The
 		// custodian's complete inventory and AttemptRef make replay safe.
 		if j := w.jobOr(a.Ref.Job); j != nil && j.Attempt == a.Ref.Attempt {
-			l := q.launch(j, a, mv)
-			return &contract.Directive{Ref: a.Ref, Action: contract.ActStart, Launch: &l}
+			if v, ok := grantedVariant(q.variants[j.ID], a); ok {
+				l := q.launch(j, a, v, mv)
+				return &contract.Directive{Ref: a.Ref, Action: contract.ActStart, Launch: &l}
+			}
+			if a.Unsent {
+				wa := w.attempt(store.AttemptID(a.Ref))
+				wa.Released = true
+				q.endAttempt(w, wa, contract.OutcomePlanned, nil, nil)
+			}
+			return nil
 		}
 	}
 	q.releaseAttempt(w, w.attempt(store.AttemptID(a.Ref)), &contract.Cause{Operation: "worker", Class: "dropped"})
 	return nil
+}
+
+// An unseen grant can only replay its saved route. If compilation no longer
+// produces that variant, the queue must plan a new grant before sending it.
+func grantedVariant(vs []contract.Variant, a *store.Attempt) (contract.Variant, bool) {
+	if a.Variant < 0 || a.Variant >= len(vs) {
+		return contract.Variant{}, false
+	}
+	v := vs[a.Variant]
+	kind := contract.MachineKind{OS: a.Target.OS, Arch: a.Target.Arch}
+	if a.VariantKey != "" && contract.VariantKeyOn(v, kind) != a.VariantKey {
+		return contract.Variant{}, false
+	}
+	return v, true
 }
 
 // afterRelease settles a cancelled job whose last attempt just released.
@@ -537,7 +556,7 @@ func (q *Queue) afterRelease(w *txn, job string) {
 // roomChanged reports a change in free room at the granularity jobs ask
 // for: one core or one GiB.
 func roomChanged(a, b contract.Sample, scratch uint64) bool {
-	if a.MemoryStale != b.MemoryStale || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
+	if a.MemoryStale != b.MemoryStale || a.AtDiskFloor() != b.AtDiskFloor() || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
 		return true
 	}
 	for i := range a.Pools {
@@ -564,7 +583,7 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 
 // admitStarts checks grants in plan order against the check-in that would
 // deliver them. Reconciliation and first offer share one custody write.
-func (q *Queue) admitStarts(w *txn, m *machine, c contract.Checkin, reply *contract.CheckinReply) {
+func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contract.Checkin, reply *contract.CheckinReply) {
 	pending := map[contract.AttemptRef]bool{}
 	var starts []contract.Directive
 	reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
@@ -605,6 +624,14 @@ func (q *Queue) admitStarts(w *txn, m *machine, c contract.Checkin, reply *contr
 		id := store.AttemptID(d.Ref)
 		a := w.attemptOr(id)
 		if !a.Executable() || !a.Live() {
+			continue
+		}
+		if !allowsNPM(&inv, d.Launch.Variant) {
+			if a.Unsent {
+				wa := w.attempt(id)
+				wa.Released = true
+				q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "environment", Code: contract.CauseEnvironmentNotReady}, nil)
+			}
 			continue
 		}
 		if a.Unsent && d.Launch.CacheOnly && d.Launch.Variant.MissingEnvironment(c.Ready) != nil {
@@ -914,6 +941,7 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time) {
 	j := w.job(a.Ref.Job)
 	late := j.Starts == 0 && j.StartBy != nil && at.After(*startBy(j, w.now))
 	j.Starts++
+	j.Refused = maps.Clone(j.Refused)
 	delete(j.Refused, a.Machine)
 	w.note(j.ID, "started")
 	if late && j.Attempt == a.Ref.Attempt && !j.State.Terminal() && j.CancelledAt == nil {
@@ -922,14 +950,14 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time) {
 }
 
 // launch is everything the worker needs to run one attempt.
-func (q *Queue) launch(j *store.Job, a *store.Attempt, mv *contract.MachineView) contract.Launch {
+func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *contract.MachineView) contract.Launch {
 	s := j.Spec
 	l := contract.Launch{
 		Ref: a.Ref, Project: s.Project, Class: s.Class, Command: s.Run.Command, Workdir: s.Run.Workdir, Env: s.Run.Env,
 		Sidecars: s.Run.Sidecars, Devices: a.Devices, WholeDevices: a.Whole, Cores: a.Cores, Expected: a.Expected,
 		SharedInputs: s.SharedInputs, Models: s.ModelSnapshots, Outputs: s.Outputs, KeepOnFailure: s.KeepOnFailure,
 		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData,
-		Extension: q.extensionFor(s), Args: s.Args,
+		Extension: q.extensionFor(s), Args: s.Args, Variant: v,
 		OOMScoreAdj: 1000,
 	}
 	if s.Class == "production" {
@@ -941,15 +969,12 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, mv *contract.MachineView)
 	if j.StartBy != nil && j.Starts == 0 {
 		l.StartBy = startBy(j, q.clock.Now())
 	}
-	if vs := q.variants[j.ID]; a.Variant >= 0 && a.Variant < len(vs) {
-		l.Variant = vs[a.Variant]
-		ephemeral := s.WorkerData == contract.WorkerDataEphemeral
-		l.RetainEnvironment = ephemeral && l.Variant.RetainsPublicEnvironment(mv)
-		l.CacheOnly = l.Variant.PreparesBeforeGrant(ephemeral, mv)
-		l.Check = a.Prepare && l.Variant.Extension != ""
-		if len(s.ExtensionCheck) > 0 && l.Variant.Extension != "" {
-			l.Check, l.CheckOnly = true, true // `myce extension check`: qualify, run nothing else
-		}
+	ephemeral := s.WorkerData == contract.WorkerDataEphemeral
+	l.RetainEnvironment = ephemeral && v.RetainsPublicEnvironment(mv)
+	l.CacheOnly = v.PreparesBeforeGrant(ephemeral, mv)
+	l.Check = a.Prepare && v.Extension != ""
+	if len(s.ExtensionCheck) > 0 && v.Extension != "" {
+		l.Check, l.CheckOnly = true, true // `myce extension check`: qualify, run nothing else
 	}
 	if s.MemoryLimitGB != nil {
 		l.MemoryLimit = uint64(*s.MemoryLimitGB * (1 << 30))
@@ -1005,9 +1030,9 @@ var placementState = map[string]bool{
 }
 
 // deterministic are the launch refusals a rerun on the same machine meets
-// again: a failed environment build, a runner that can't start the tree.
-// A busy or missing card, staging and restore can clear by themselves.
-var deterministic = map[string]bool{"environment_failed": true, "launch_failed": true, "attempt_dirs": true, "custody_unwritable": true}
+// again. Environment builds use typed recipe faults or the infrastructure
+// budget instead.
+var deterministic = map[string]bool{"launch_failed": true, "attempt_dirs": true, "custody_unwritable": true}
 
 // refused records a deterministic launch refusal. A machine that refused
 // the job twice running can't run it; once that holds on every machine that
@@ -1017,10 +1042,7 @@ func (q *Queue) refused(w *txn, j *store.Job, machine string, cause *contract.Ca
 	if j == nil || j.State.Terminal() || j.CancelledAt != nil {
 		return
 	}
-	if j.Refused == nil {
-		j.Refused = map[string]int{}
-	}
-	j.Refused[machine]++
+	recordRefusal(j, machine)
 	compatible := 0
 	for id, m := range q.machines {
 		if !slices.ContainsFunc(q.variants[j.ID], func(v contract.Variant) bool {

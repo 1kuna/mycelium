@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	buildenv "mycelium/v7/env"
 	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
@@ -656,25 +657,277 @@ func TestDarwinJobAccountReleasedBeforeResultUploadCompletes(t *testing.T) {
 	}
 }
 
-// A launch refused deterministically (here a failed environment build)
-// twice running on the only machine that can run the job fails the job,
-// instead of being granted again on every pass (seen live: 862 attempts in
-// about a minute).
-func TestEnvironmentBuildFailingEverywhereFailsTheJob(t *testing.T) {
+// An opaque setup failure stays a host fault. Try another eligible host
+// before spending another retry on the first, and count the bounded budget
+// even though the command never started.
+func TestEnvironmentBuildHostFailureRoutesElsewhere(t *testing.T) {
 	e := newEnv(t)
-	j := e.submit(spec("x"))
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	s := spec("x")
+	s.Class = "production"
+	j := e.submit(s)
 	e.checkin("m1", "s1")
-	refusals := 0
-	for i := 0; i < 6 && !e.job(j.ID).State.Terminal(); i++ {
-		e.tick()
-		if st := find(e.checkin("m1", "s1"), contract.ActStart); st != nil {
-			e.checkin("m1", "s1", contract.AttemptReport{Ref: st.Ref, Phase: contract.PhaseRefused,
-				Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "environment_failed"}})
-			refusals++
+	e.tick()
+	first := find(e.checkin("m1", "s1"), contract.ActStart)
+	if first == nil {
+		t.Fatal("first machine was not offered the job")
+	}
+	e.checkin("m2", "s2")
+	refuse := func(machine, session string, st *contract.Directive) {
+		e.checkin(machine, session, contract.AttemptReport{Ref: st.Ref, Phase: contract.PhaseRefused,
+			Cause: &contract.Cause{Operation: "environment", Class: "host", Code: "environment_failed"}})
+	}
+	refuse("m1", "s1", first)
+	e.tick()
+	if st := find(e.checkin("m1", "s1"), contract.ActStart); st != nil {
+		t.Fatalf("reoffered to the failed machine: %+v", st)
+	}
+	second := find(e.checkin("m2", "s2"), contract.ActStart)
+	if second == nil {
+		t.Fatal("second machine was not offered the job")
+	}
+	refuse("m2", "s2", second)
+	e.tick()
+	third := find(e.checkin("m1", "s1"), contract.ActStart)
+	if third == nil {
+		t.Fatal("last retry was not offered")
+	}
+	refuse("m1", "s1", third)
+	if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "infrastructure_retries_exhausted" ||
+		got.InfrastructureRetries != 2 || got.Starts != 0 {
+		t.Fatalf("setup refusals bypassed the infrastructure budget: %+v", got)
+	}
+}
+
+func TestNPMGrantReplaysOnlyItsSavedVariantAfterUpgrade(t *testing.T) {
+	for _, osName := range []string{"linux", "darwin"} {
+		t.Run(osName, func(t *testing.T) {
+			e := newEnv(t)
+			e.cfg.Planner = plan.New()
+			e.cfg.Variants = func(s contract.Spec, _ *contract.Extension) ([]contract.Variant, error) {
+				var vs []contract.Variant
+				for _, target := range s.Targets {
+					vs = append(vs, contract.Variant{Target: target, CPUCores: 1})
+				}
+				return vs, nil
+			}
+			e.reopen()
+			inv := inventory
+			inv.Kind.OS = osName
+			inv.Sandbox = []string{"bwrap"}
+			if osName == "darwin" {
+				inv.Sandbox = []string{"seatbelt"}
+			}
+			checkin := func(updated bool) contract.CheckinReply {
+				t.Helper()
+				inv.ProjectNPM = updated
+				reply, err := e.q.Checkin(e.ctx, contract.Checkin{
+					Machine: "worker", Session: "worker-session", Inventory: &inv,
+					Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8,
+						Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return reply
+			}
+			s := spec("node")
+			s.Targets = []contract.ExecutionTarget{{OS: "darwin", Platform: "cpu"}}
+			if osName == "linux" {
+				s.Targets = append(s.Targets, contract.ExecutionTarget{OS: "linux", Platform: "cpu"})
+			}
+			s.Environment = contract.Environment{Backend: "npm", LockFile: "package-lock.json", Files: map[string][]byte{
+				"package.json":      []byte(`{}`),
+				"package-lock.json": []byte(`{"lockfileVersion":3,"packages":{}}`),
+				"pixi.toml":         []byte("[workspace]"),
+				"pixi.lock":         []byte("version: 6\nenvironments:\n  default:\n    channels: []\n    packages: {linux-64: []}\npackages: []"),
+			}}
+			checkin(false)
+			j := e.submit(s)
+			e.tick()
+			if got := e.job(j.ID); got.Attempt != 1 {
+				t.Fatalf("legacy planner did not create an unsent grant: %+v", got)
+			}
+			e.cfg.Variants = buildenv.Variants
+			e.reopen()
+			if st := find(checkin(false), contract.ActStart); st != nil {
+				t.Fatalf("old worker received an npm launch after queue upgrade: %+v", st)
+			}
+			checkin(true)
+			e.tick()
+			if osName == "linux" {
+				st := find(checkin(true), contract.ActStart)
+				if st == nil || !st.Launch.Variant.ProjectNPM() || st.Launch.Variant.Target.OS != "linux" {
+					t.Fatalf("updated worker did not receive its locked variant: %+v", st)
+				}
+			} else if got := e.job(j.ID); got.DiagnosticCode != "job_platform_invalid" || got.Losses != 0 {
+				t.Fatalf("invalid unseen grant did not settle as a recipe error: %+v", got)
+			}
+		})
+	}
+}
+
+func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+		return []contract.Variant{{
+			Target:   contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"},
+			CPUCores: 1, Cards: 1, MinDeviceBytes: 1 << 30,
+			Extension:   "fixture-extension",
+			Environment: &contract.EnvironmentRecipe{Key: "locked-recipe", Backend: "npm", LockFile: "package-lock.json"},
+		}}, nil
+	}
+	e.reopen()
+	hosts := []string{"m1", "m2", "m3", "m4"}
+	inv := inventory
+	inv.Kind.Platforms = []string{"cpu", "cuda"}
+	inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}}
+	receipts := false
+	reports := map[string]contract.EnvironmentPreparation{}
+	check := func(host string) contract.CheckinReply {
+		t.Helper()
+		inv.ProjectNPM = receipts
+		req := contract.Checkin{Machine: host, Session: "session-" + host, Inventory: &inv, Prewarm: true, PrewarmReceipts: receipts,
+			Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{
+				{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30},
+				{Name: "cuda:0", CapacityBytes: 8 << 30, FreeBytes: 8 << 30},
+			}}}
+		if report, ok := reports[host]; ok {
+			req.Environments = map[string]contract.EnvironmentPreparation{"locked-recipe": report}
+		}
+		r, err := e.q.Checkin(e.ctx, req)
+		if err != nil || find(r, contract.ActStart) != nil {
+			t.Fatalf("background preparation got a device grant or failed check-in: %+v, %v", r, err)
+		}
+		return r
+	}
+	for _, host := range hosts {
+		check(host)
+	}
+	s := spec("x")
+	s.Class = "production"
+	if err := e.q.SetReceiver(e.ctx, s.Project, "fixture", contract.Receiver{URL: "https://example.org/completion"}); err != nil {
+		t.Fatal(err)
+	}
+	j, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s, NotifyTarget: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.tick()
+	for _, host := range hosts {
+		if r := check(host); r.PrepareKey != "" {
+			t.Fatalf("previous worker was asked to prepare the new npm cache: %+v", r)
 		}
 	}
-	if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "environment_failed" || refusals != 2 {
-		t.Fatalf("%s %q after %d refusals", got.State, got.DiagnosticCode, refusals)
+	receipts = true
+	for _, host := range hosts {
+		check(host)
+	}
+	selectBuild := func() (string, string) {
+		t.Helper()
+		e.tick()
+		for _, host := range hosts {
+			if r := check(host); r.PrepareID != "" {
+				if r.PrepareKey != "locked-recipe" || reports[host].State == contract.EnvironmentFailed {
+					t.Fatalf("unexpected preparation on %s: %+v", host, r)
+				}
+				return host, r.PrepareID
+			}
+		}
+		t.Fatal("no worker was asked to prewarm")
+		return "", ""
+	}
+	fail := func(host, id string, losses int) {
+		t.Helper()
+		retry := e.clock.Now().Add(time.Minute)
+		reports[host] = contract.EnvironmentPreparation{
+			State: contract.EnvironmentFailed, RetryAt: &retry, PrepareID: id,
+			Cause: &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed},
+		}
+		check(host)
+		if got := e.job(j.ID); got.Losses != losses {
+			t.Fatalf("build on %s did not consume exactly one loss: %+v", host, got)
+		}
+	}
+	first, request := selectBuild()
+	if r := check(first); r.PrepareID != request {
+		t.Fatalf("resending the request changed its receipt: %+v", r)
+	}
+	e.reopen() // the request must survive a queue restart before the result
+	fail(first, request, 1)
+	sibling := spec("later")
+	sibling.AllowedMachines = []string{first}
+	later := e.submit(sibling)
+	e.reopen() // the same report must stay spent after another restart
+	for _, host := range hosts {
+		check(host)
+	}
+	if got := e.job(j.ID); got.Losses != 1 {
+		t.Fatalf("replayed background failure charged a retry after restart: %+v", got)
+	}
+	if got := e.job(later.ID); got.Losses != 0 {
+		t.Fatalf("a later job inherited an unrelated failure: %+v", got)
+	}
+	host, id := selectBuild()
+	fail(host, id, 2)
+	host, id = selectBuild()
+	fail(host, id, 3)
+	e.tick()
+	if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "infrastructure_retries_exhausted" ||
+		got.InfrastructureRetries != 2 || got.Losses != 3 || got.Attempt != 0 {
+		t.Fatalf("cold build did not exhaust the budget without a grant: %+v", got)
+	}
+	for _, host := range hosts {
+		if r := check(host); r.PrepareID != "" {
+			t.Fatalf("requested a fourth build on %s: %+v", host, r)
+		}
+	}
+	if heads, _, err := e.q.CompletionHeads(e.ctx, e.clock.Now()); err != nil || len(heads) != 1 || heads[0].Job.ID != j.ID {
+		t.Fatalf("expected a single completion obligation: %+v, %v", heads, err)
+	}
+}
+
+func TestPreviousWorkerCanStillPrewarmUnchangedRecipe(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+		return []contract.Variant{{
+			Target:   contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"},
+			CPUCores: 1, Cards: 1, MinDeviceBytes: 1 << 30,
+			Environment: &contract.EnvironmentRecipe{Key: "unchanged", Backend: "uv"},
+		}}, nil
+	}
+	e.reopen()
+	inv := inventory
+	inv.Kind.Platforms = []string{"cpu", "cuda"}
+	inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}}
+	check := func(ready ...string) contract.CheckinReply {
+		t.Helper()
+		r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "worker", Session: "session",
+			Inventory: &inv, Prewarm: true, Ready: ready,
+			Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{
+				{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30},
+				{Name: "cuda:0", CapacityBytes: 8 << 30, FreeBytes: 8 << 30},
+			}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	check()
+	s := spec("x")
+	s.Class = "production"
+	j := e.submit(s)
+	e.tick()
+	if r := check(); r.PrepareKey != "unchanged" || r.Recipe == nil || r.PrepareID != "" || find(r, contract.ActStart) != nil {
+		t.Fatalf("previous worker did not receive a compatible preparation offer: %+v", r)
+	}
+	check("unchanged")
+	e.tick()
+	if st := find(check("unchanged"), contract.ActStart); st == nil || st.Ref.Job != j.ID {
+		t.Fatalf("unchanged cache did not become startable on the previous worker: %+v", st)
 	}
 }
 

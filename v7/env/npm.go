@@ -1,0 +1,127 @@
+package env
+
+import (
+	"encoding/json"
+	"fmt"
+	"maps"
+	"slices"
+
+	"github.com/pelletier/go-toml/v2"
+	"gopkg.in/yaml.v3"
+
+	"mycelium/v7/contract"
+)
+
+// npmLockFindings uses only frozen recipe inputs. Differences here hold on
+// every worker, so they are job faults even before a package manager runs.
+func npmLockFindings(r contract.EnvironmentRecipe) []string {
+	var findings []string
+	_, pixiLock := r.Files["pixi.lock"]
+	_, pixiManifest := r.Files["pixi.toml"]
+	if pixiLock || pixiManifest {
+		var workspace map[string]any
+		switch b := r.Files["pixi.toml"]; {
+		case len(b) == 0:
+			findings = append(findings, "the npm Node layer needs a nonempty pixi.toml beside package-lock.json")
+		case toml.Unmarshal(b, &workspace) != nil:
+			findings = append(findings, "pixi.toml must be valid TOML")
+		}
+		if b := r.Files["pixi.lock"]; len(b) == 0 {
+			findings = append(findings, "the npm Node layer needs a nonempty pixi.lock beside package-lock.json")
+		} else if finding := pixiLockFinding(b); finding != "" {
+			findings = append(findings, finding+" Regenerate it with pixi lock.")
+		}
+	}
+
+	var manifest map[string]json.RawMessage
+	if b := r.Files["package.json"]; len(b) > 0 && (json.Unmarshal(b, &manifest) != nil || manifest == nil) {
+		findings = append(findings, "package.json must be a valid JSON object")
+	}
+
+	var lock struct {
+		Version  int                                   `json:"lockfileVersion"`
+		Packages map[string]map[string]json.RawMessage `json:"packages"`
+	}
+	if b := r.Files["package-lock.json"]; len(b) > 0 {
+		switch {
+		case json.Unmarshal(b, &lock) != nil:
+			findings = append(findings, "package-lock.json must be valid npm lock JSON")
+		case lock.Version < 1 || lock.Version > 3:
+			findings = append(findings, fmt.Sprintf("package-lock.json has unsupported lockfileVersion %d. Regenerate it with npm install.", lock.Version))
+		}
+		for _, entry := range lock.Packages {
+			if entry == nil {
+				findings = append(findings, "package-lock.json packages entries must be objects. Regenerate it with npm install.")
+				break
+			}
+		}
+	}
+	// npm may omit the root package or normalize declarations there. Only
+	// npm ci has enough information to check that it can install the lock.
+	return findings
+}
+
+func pixiLockFinding(b []byte) string {
+	var lock map[string]yaml.Node
+	if yaml.Unmarshal(b, &lock) != nil || lock == nil {
+		return "pixi.lock must be a valid YAML mapping."
+	}
+	var version uint64
+	tag := lock["version"]
+	if tag.ShortTag() != "!!int" || tag.Decode(&version) != nil || version == 0 {
+		return "pixi.lock must declare a positive integer version."
+	}
+	// Rattler lock versions 4 through 7 require these two top-level fields.
+	// Older and future versions can use a different shape.
+	if version >= 4 && version <= 7 &&
+		(lock["environments"].Kind != yaml.MappingNode || lock["packages"].Kind != yaml.SequenceNode) {
+		return "pixi.lock must contain an environments mapping and a packages list."
+	}
+	return ""
+}
+
+var pixiNodeTargets = map[string]contract.ExecutionTarget{
+	"linux-64":      {OS: "linux", Arch: "amd64"},
+	"linux-aarch64": {OS: "linux", Arch: "arm64"},
+	"osx-64":        {OS: "darwin", Arch: "amd64"},
+	"osx-arm64":     {OS: "darwin", Arch: "arm64"},
+	"win-64":        {OS: "windows", Arch: "amd64"},
+	"win-arm64":     {OS: "windows", Arch: "arm64"},
+}
+
+// npmNodeLayerTargets uses the default environment's declared platforms.
+// A V7 Pixi lock can use platform names distinct from conda subdirectories.
+func npmNodeLayerTargets(r contract.EnvironmentRecipe) []contract.ExecutionTarget {
+	if !r.LockedNPM() || len(r.Files["pixi.lock"]) == 0 {
+		return nil
+	}
+	var lock struct {
+		Platforms    []struct{ Name, Subdir string }
+		Environments map[string]struct {
+			Packages map[string]yaml.Node
+		}
+	}
+	if yaml.Unmarshal(r.Files["pixi.lock"], &lock) != nil {
+		return nil
+	}
+	packages := lock.Environments["default"].Packages
+	if len(packages) == 0 {
+		return nil
+	}
+	subdirs := make(map[string]string, len(lock.Platforms))
+	for _, p := range lock.Platforms {
+		if p.Subdir != "" {
+			subdirs[p.Name] = p.Subdir
+		}
+	}
+	targets := make([]contract.ExecutionTarget, 0, len(packages))
+	for _, name := range slices.Sorted(maps.Keys(packages)) {
+		if subdir := subdirs[name]; subdir != "" {
+			name = subdir
+		}
+		if target, ok := pixiNodeTargets[name]; ok && !slices.Contains(targets, target) {
+			targets = append(targets, target)
+		}
+	}
+	return targets
+}

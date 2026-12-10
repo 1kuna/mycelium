@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 )
 
 // #2829: a job that failed on one machine runs on another, and with no
@@ -21,6 +22,12 @@ func TestFailedRouteRunsElsewhereThenReturns(t *testing.T) {
 	p = planChecked(t, snapshot([]contract.MachineView{node("a", 8, 32)}, j))
 	if s := startOf(p, "j"); s == nil || s.Machine != "a" {
 		t.Fatalf("start %+v, want a again with no timer", s)
+	}
+	j.Estimates = nil
+	j.Refused = map[string]int{"a": 1}
+	p = planChecked(t, snapshot([]contract.MachineView{node("a", 8, 32), node("b", 8, 32)}, j))
+	if s := startOf(p, "j"); s == nil || s.Machine != "b" {
+		t.Fatalf("start %+v, want b with only a refusal in history", s)
 	}
 }
 
@@ -50,6 +57,142 @@ func TestGPUBuildBesideSiblingWork(t *testing.T) {
 	p := planChecked(t, snapshot([]contract.MachineView{m}, sib, j))
 	if st := startOf(p, "j"); st != nil || len(p.Fences) != 0 || len(p.Stops) != 0 || p.Prewarm["a"] != j.Variants[0].Environment {
 		t.Fatalf("build must prepare without taking device room: %+v", p)
+	}
+}
+
+func TestSharedPreparationDoesNotSpendRetryOnFailedHost(t *testing.T) {
+	a := node("a", 16, 128, card{"cuda:0", "cuda", 24})
+	b := node("b", 16, 128, card{"cuda:0", "cuda", 24})
+	a.Prewarm, b.Prewarm = true, true
+	first := cardJob("first", "cuda", 1, 4, 16, 20)
+	first.Class, first.Allowed = "production", []string{a.ID}
+	first.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "shared"}
+	retry := cardJob("retry", "cuda", 1, 4, 16, 20)
+	retry.Variants[0].Environment = first.Variants[0].Environment
+	retry.Refused = map[string]int{a.ID: 1}
+	p := planChecked(t, snapshot([]contract.MachineView{a, b}, first, retry))
+	if !slices.Equal(p.PrewarmJobs[a.ID], []string{first.ID}) || !slices.Equal(p.PrewarmJobs[b.ID], []string{retry.ID}) {
+		t.Fatalf("shared build overrode retry routing: %+v", p.PrewarmJobs)
+	}
+}
+
+func TestFailedWarmGPURoutePreparesHealthyPeer(t *testing.T) {
+	warm := node("warm", 16, 128, card{"cuda:0", "cuda", 24})
+	cold := node("cold", 16, 128, card{"cuda:0", "cuda", 24})
+	warm.Ready, cold.Prewarm = []string{"recipe"}, true
+	j := cardJob("j", "cuda", 1, 4, 16, 20)
+	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "recipe"}
+
+	p := planChecked(t, snapshot([]contract.MachineView{warm, cold}, j))
+	if st := startOf(p, j.ID); st == nil || st.Machine != warm.ID {
+		t.Fatalf("unused warm route did not start: %+v", p)
+	}
+	j.Refused = map[string]int{warm.ID: 1}
+	p = planChecked(t, snapshot([]contract.MachineView{warm, cold}, j))
+	if st := startOf(p, j.ID); st != nil || p.Prewarm[cold.ID] != j.Variants[0].Environment {
+		t.Fatalf("failed warm route prevented preparing the healthy peer: %+v", p)
+	}
+	cold.Sample.FreeCPUs = 0
+	p = planChecked(t, snapshot([]contract.MachineView{warm, cold}, j))
+	if st := startOf(p, j.ID); st == nil || st.Machine != warm.ID {
+		t.Fatalf("warm retry did not run when the cold peer lacked build room: %+v", p)
+	}
+	cold.Sample.FreeCPUs = 4
+	cold.Environments = map[string]contract.EnvironmentPreparation{
+		"other": {State: contract.EnvironmentBuilding},
+	}
+	p = planChecked(t, snapshot([]contract.MachineView{warm, cold}, j))
+	if st := startOf(p, j.ID); st == nil || st.Machine != warm.ID || p.Prewarm[cold.ID] != nil {
+		t.Fatalf("warm retry did not run while the cold peer built another recipe: %+v", p)
+	}
+	cold.Environments = map[string]contract.EnvironmentPreparation{
+		"recipe": {State: contract.EnvironmentBuilding},
+	}
+	p = planChecked(t, snapshot([]contract.MachineView{warm, cold}, j))
+	if st := startOf(p, j.ID); st != nil || p.Environments[j.ID].State != contract.EnvironmentBuilding {
+		t.Fatalf("job did not wait for its own recipe already building: %+v", p)
+	}
+	cold.Environments = nil
+	cold.Sample.Disk[0].FreeBytes = cold.Sample.Disk[0].FloorBytes
+	p = planChecked(t, snapshot([]contract.MachineView{warm, cold}, j))
+	if st := startOf(p, j.ID); st == nil || st.Machine != warm.ID || p.Prewarm[cold.ID] != nil {
+		t.Fatalf("warm retry did not run when the cold peer's disk was at its floor: %+v", p)
+	}
+}
+
+func TestLockedNPMSidecarRequiresUpdatedWorker(t *testing.T) {
+	m := node("a", 16, 128, card{"cuda:0", "cuda", 24})
+	m.Prewarm, m.Ready = true, []string{"main", "node"}
+	j := cardJob("j", "cuda", 1, 4, 16, 20)
+	v := &j.Variants[0]
+	v.Extension = "fixture"
+	v.Environment = &contract.EnvironmentRecipe{Key: "main"}
+	v.SidecarEnvironments = []contract.EnvironmentRecipe{{Key: "node", Backend: "npm", LockFile: "package-lock.json"}}
+	p := planChecked(t, snapshot([]contract.MachineView{m}, j))
+	if st := startOf(p, j.ID); st != nil || p.Prewarm[m.ID] != nil {
+		t.Fatalf("previous worker received a start or a prewarm for the new npm sidecar: %+v", p)
+	}
+	m.Inventory.ProjectNPM = true
+	p = planChecked(t, snapshot([]contract.MachineView{m}, j))
+	if st := startOf(p, j.ID); st == nil || st.Machine != m.ID {
+		t.Fatalf("updated worker could not launch the warm sidecar: %+v", p)
+	}
+}
+
+func TestProjectNPMPlacementRequiresReadOnlyCache(t *testing.T) {
+	j := cpuJob("j", 2, 4)
+	j.Variants[0].Target.OS = ""
+	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env", Backend: "npm", LockFile: "package-lock.json"}
+	m := node("a", 8, 32)
+	for _, tc := range []struct {
+		os, sandbox         string
+		upgraded, supported bool
+	}{
+		{os: "linux", sandbox: "landlock", upgraded: true},
+		{os: "windows", sandbox: "appcontainer", upgraded: true},
+		{os: "darwin", sandbox: "seatbelt"},
+		{os: "darwin", sandbox: "seatbelt", upgraded: true, supported: true},
+		{os: "linux", sandbox: "bwrap", upgraded: true, supported: true},
+	} {
+		m.Inventory.Kind.OS, m.Inventory.Sandbox, m.Inventory.ProjectNPM = tc.os, []string{tc.sandbox}, tc.upgraded
+		p := planChecked(t, snapshot([]contract.MachineView{m}, j))
+		if (startOf(p, j.ID) != nil) != tc.supported {
+			t.Errorf("project npm placement on %s/%s upgraded=%t: %+v", tc.os, tc.sandbox, tc.upgraded, p.Reasons)
+		}
+	}
+}
+
+func TestNPMNodeLayerPlacementUsesFrozenPlatforms(t *testing.T) {
+	spec := contract.Spec{Environment: contract.Environment{Backend: "npm", LockFile: "package-lock.json", Files: map[string][]byte{
+		"package.json":      []byte(`{}`),
+		"package-lock.json": []byte(`{"lockfileVersion":3,"packages":{}}`),
+		"pixi.toml":         []byte("[workspace]"),
+		"pixi.lock":         []byte("version: 7\nplatforms: [{name: native, subdir: linux-64}]\nenvironments:\n  default:\n    channels: []\n    packages: {native: []}\npackages: []"),
+	}}}
+	variants, err := env.Variants(spec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := cpuJob("j", 2, 4)
+	j.Variants = variants
+	linux := node("z-linux", 8, 32)
+	linux.Inventory.Kind.OS, linux.Inventory.Kind.Arch = "linux", "amd64"
+	linux.Inventory.Sandbox, linux.Inventory.ProjectNPM = []string{"bwrap"}, true
+	mac := node("a-mac", 8, 32)
+	mac.Inventory.Kind.OS, mac.Inventory.Kind.Arch = "darwin", "arm64"
+	mac.Inventory.Sandbox, mac.Inventory.ProjectNPM = []string{"seatbelt"}, true
+	p := planChecked(t, snapshot([]contract.MachineView{mac, linux}, j))
+	if s := startOf(p, j.ID); s == nil || s.Machine != linux.ID {
+		t.Fatalf("lock for Linux ran on another route: %+v", p)
+	}
+	spec.Targets = []contract.ExecutionTarget{{OS: "darwin"}}
+	if _, err := env.Variants(spec, nil); err == nil {
+		t.Fatal("explicit target outside the Node layer passed compilation")
+	}
+	spec.Targets = []contract.ExecutionTarget{{OS: "linux", Arch: "amd64"}}
+	spec.Environment.Files["pixi.lock"] = []byte("version: 6\nenvironments: {default: {packages: {linux-ppc64le: []}}}\npackages: []")
+	if _, err := env.Variants(spec, nil); err == nil {
+		t.Fatal("lock with only an unsupported architecture passed compilation")
 	}
 }
 

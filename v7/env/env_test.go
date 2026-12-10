@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -221,18 +222,181 @@ func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 
 func TestNPMBuild(t *testing.T) {
 	need(t, "npm")
-	files := map[string][]byte{
-		"package.json":      []byte(`{"name": "fixture", "version": "1.0.0"}`),
-		"package-lock.json": []byte(`{"name": "fixture", "version": "1.0.0", "lockfileVersion": 3, "requires": true, "packages": {"": {"name": "fixture", "version": "1.0.0"}}}`),
+	recipe := contract.EnvironmentRecipe{Backend: "npm", LockFile: "package-lock.json", Files: map[string][]byte{
+		"package.json":      []byte(`{}`),
+		"package-lock.json": []byte(`{"lockfileVersion":3,"requires":true,"packages":{}}`),
+	}}
+	recipe.Key = RecipeKey(recipe)
+	c, runner, _ := newCache(t)
+	dir := c.envDir(recipe.Key)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	c, _, _ := newCache(t)
+	oldMarker, _ := json.Marshal(marker{Key: recipe.Key, Backend: "npm"})
+	if err := os.WriteFile(filepath.Join(dir, markerFile), oldMarker, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(c.Ready(contract.Inventory{}), recipe.Key) {
+		t.Fatal("a previous worker's marker advertised a current npm cache")
+	}
+	req := contract.EnvRequest{Recipe: recipe, CacheOnly: true}
+	if _, err := c.Prepare(t.Context(), req); err == nil {
+		t.Fatal("cache-only acquired a previous worker's build")
+	}
+	const legacyKey = "legacy-npm"
+	legacyDir := c.envDir(legacyKey)
+	if err := os.MkdirAll(legacyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacyMarker, _ := json.Marshal(marker{Key: legacyKey, Backend: "npm"})
+	if err := os.WriteFile(filepath.Join(legacyDir, markerFile), legacyMarker, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	req.Recipe.Key = legacyKey
+	if _, err := c.Prepare(t.Context(), req); err == nil {
+		t.Fatal("a recovered launch acquired an unstamped legacy npm cache")
+	}
+	req.CacheOnly = false
 	logs := &bytes.Buffer{}
-	act, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: contract.EnvironmentRecipe{Backend: "npm", LockFile: "package-lock.json", Files: files}, Logs: logs})
+	req.Logs = logs
+	act, err := c.Prepare(t.Context(), req)
 	if err != nil {
 		t.Fatal(err, logs)
 	}
-	if act.Env["NODE_PATH"] != filepath.Join(act.Dir, "node_modules") {
-		t.Fatalf("activation %+v", act.Env)
+	modules := filepath.Join(act.Dir, "node_modules")
+	if info, err := os.Stat(modules); err != nil || !info.IsDir() || act.Env["NODE_PATH"] != modules {
+		t.Fatalf("empty npm lock did not produce a usable directory: %v", err)
+	}
+	if act.Key != recipe.Key || len(runner.started()) != 1 || !slices.Contains(c.Ready(contract.Inventory{}), recipe.Key) {
+		t.Fatal("previous worker's build was not replaced by a current npm build")
+	}
+	if saved, err := os.ReadFile(filepath.Join(legacyDir, markerFile)); err != nil || !bytes.Equal(saved, legacyMarker) {
+		t.Fatalf("the old cache used by running attempts changed: %v", err)
+	}
+}
+
+func TestLockedNPMExtensionDerivesCurrentKey(t *testing.T) {
+	old := contract.EnvironmentRecipe{Key: "legacy-key", Backend: "npm", LockFile: "package-lock.json"}
+	ext := &contract.Extension{Files: map[string][]byte{
+		"package.json":      []byte(`{}`),
+		"package-lock.json": []byte(`{"lockfileVersion":3,"packages":{}}`),
+	}}
+	got := extensionRecipe(old, ext, "cpu")
+	if got.Key == old.Key || got.Key != RecipeKey(got) || !strings.HasPrefix(got.Key, npmCachePrefix) {
+		t.Fatalf("new launch did not derive the current npm cache key: %q", got.Key)
+	}
+}
+
+func TestLocklessNPMBuildRemainsReady(t *testing.T) {
+	c, _, _ := newCache(t)
+	recipe := contract.EnvironmentRecipe{Backend: "npm", Build: []string{"echo", "fixture"}}
+	recipe.Key = RecipeKey(recipe)
+	dir := c.envDir(recipe.Key)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldMarker, _ := json.Marshal(marker{Key: recipe.Key, Backend: "npm"})
+	if err := os.WriteFile(filepath.Join(dir, markerFile), oldMarker, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(c.Ready(contract.Inventory{}), recipe.Key) {
+		t.Fatal("lockless custom build lost its ready marker")
+	}
+	if _, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe, CacheOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNPMBuildUsesPixiTools(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses shell executables")
+	}
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	tools := map[string]string{
+		"pixi": `#!/bin/sh
+set -eu
+/bin/mkdir -p .pixi/envs/default/bin
+/bin/cp "$0" .pixi/envs/default/bin/npm
+/bin/cp "$0" .pixi/envs/default/bin/node
+`,
+		"npm": "#!/bin/sh\nexit 99\n",
+	}
+	for name, script := range tools {
+		if name == "pixi" {
+			script = "#!/bin/sh\n" + `case "${0##*/}" in
+node) exit 0 ;;
+npm)
+  set -eu
+  test "$(command -v node)" = "${0%/*}/node"
+  node
+  /bin/mkdir -p node_modules/.bin
+  /bin/cp "$0" node_modules/.bin/node
+  /bin/cp "$0" node_modules/.bin/package-tool
+  exit 0 ;;
+package-tool)
+  set -eu
+  test "$(command -v node)" = "${0%/node_modules/.bin/package-tool}/.pixi/envs/default/bin/node"
+  node
+  exit 0 ;;
+esac
+` + strings.TrimPrefix(script, "#!/bin/sh\n")
+		}
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, runner, _ := newCache(t)
+	req := contract.EnvRequest{Recipe: contract.EnvironmentRecipe{Backend: "npm", LockFile: "app/package-lock.json",
+		Files: map[string][]byte{
+			"package.json":      []byte(`{}`),
+			"package-lock.json": []byte(`{"lockfileVersion":3,"packages":{"":{}}}`),
+			"pixi.toml":         []byte("[workspace]"),
+			"pixi.lock":         []byte("version: 7\nenvironments: {default: {}}\npackages: []"),
+		},
+		Build: []string{"package-tool"},
+	}}
+	act, err := c.Prepare(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := filepath.Join(act.Dir, ".pixi", "envs", "default")
+	steps := runner.started()
+	if steps[1].Command[0] != filepath.Join(prefix, "bin", "npm") ||
+		!slices.Contains(filepath.SplitList(act.Env["PATH"]), filepath.Join(prefix, "bin")) ||
+		act.Env["CONDA_PREFIX"] != prefix {
+		t.Fatalf("build and job did not use the same Node layer: %+v", act.Env)
+	}
+}
+
+func TestInvalidNPMRecipeReportsAllFindingsBeforeBuild(t *testing.T) {
+	c, runner, _ := newCache(t)
+	recipe := contract.EnvironmentRecipe{Backend: "npm", LockFile: "app/package-lock.json", Files: map[string][]byte{
+		"package.json":      []byte(`{"dependencies":}`),
+		"package-lock.json": []byte(`{"lockfileVersion":0,"packages":{"node_modules/fake":null}}`),
+		"pixi.lock":         []byte("invalid"),
+		"pixi.toml":         []byte("[workspace"),
+	}}
+	_, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe})
+	var typed *contract.CauseError
+	if !errors.As(err, &typed) || typed.Cause.LaunchFaultCode() != "job_environment_invalid" || len(runner.started()) != 0 {
+		t.Fatalf("build ran or the refusal was not actionable: %v", err)
+	}
+	for _, finding := range []string{"package.json", "lockfileVersion", "packages entries", "pixi.lock", "pixi.toml"} {
+		if !strings.Contains(typed.Cause.Reason, finding) {
+			t.Fatalf("missing %s in %s", finding, typed.Cause.Reason)
+		}
+	}
+	recipe.Files["package.json"] = []byte(`{}`)
+	recipe.Files["package-lock.json"] = []byte(`{"lockfileVersion":3,"packages":{}}`)
+	recipe.Files["pixi.toml"] = []byte("[workspace]")
+	for _, lock := range []string{"{}", "version: '7'", "version: 7", "version: 7\nenvironments: []\npackages: {}"} {
+		recipe.Files["pixi.lock"] = []byte(lock)
+		_, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe})
+		if !errors.As(err, &typed) || typed.Cause.LaunchFaultCode() != "job_environment_invalid" ||
+			!strings.Contains(typed.Cause.Reason, "pixi.lock") || len(runner.started()) != 0 {
+			t.Fatalf("malformed Pixi lock %q reached build or gave an opaque error: %v", lock, err)
+		}
 	}
 }
 

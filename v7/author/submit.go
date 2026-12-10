@@ -19,6 +19,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 	"mycelium/v7/localfs"
 )
 
@@ -116,8 +117,20 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		pl.intent = digest([]string{pl.intent, p.Supersedes})
 	}
 	// Uploaded lock bytes are intent: an edited lock is a new submission.
-	if err := attachLock(&p.Environment, root); err != nil {
-		return nil, refusal(64, "entry_input_invalid: "+err.Error())
+	lockErr := attachLock(&p.Environment, root)
+	if e := p.Environment; e.Backend == "npm" && e.LockFile != "" && e.Files != nil {
+		var validationErr error
+		if p.Native == nil && p.Extension == "" && p.ExtensionDigest == "" {
+			_, validationErr = env.Variants(p.spec.contract(), nil)
+		} else {
+			validationErr = contract.ValidationErrors(env.LockFindings(contract.EnvironmentRecipe{
+				Backend: e.Backend, LockFile: e.LockFile, Files: e.Files,
+			})...)
+		}
+		lockErr = errors.Join(lockErr, validationErr)
+	}
+	if lockErr != nil {
+		return nil, refusal(64, "entry_input_invalid: "+lockErr.Error())
 	}
 	if len(p.Environment.Files) > 0 {
 		pl.intent = digest(struct {
@@ -183,19 +196,20 @@ func attachLock(e *environment, root string) error {
 		files[n] = b
 		return true, nil
 	}
-	for _, n := range names {
-		if _, err := read(n, false); err != nil {
-			return err
-		}
-	}
 	if e.Backend == "npm" {
-		lockOK, err1 := read("pixi.lock", true)
-		tomlOK, err2 := read("pixi.toml", true)
-		if err := errors.Join(err1, err2); err != nil {
-			return err
+		var findings []error
+		for _, n := range append(names, "pixi.lock", "pixi.toml") {
+			if _, err := read(n, true); err != nil {
+				findings = append(findings, err)
+			}
 		}
-		if lockOK != tomlOK {
-			return errors.New("npm Node layer needs both pixi.toml and pixi.lock")
+		e.Files = files
+		return errors.Join(findings...)
+	} else {
+		for _, n := range names {
+			if _, err := read(n, false); err != nil {
+				return err
+			}
 		}
 	}
 	e.Files = files

@@ -61,6 +61,7 @@ func (q *Queue) planPass() error {
 		fillEstimates(&snap, est)
 	}
 	p := q.cfg.Planner.Plan(snap)
+
 	return q.apply(p)
 }
 
@@ -161,7 +162,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	v := contract.JobView{
 		ID: j.ID, Project: s.Project, Class: s.Class, State: j.State, Queued: j.Queued, Deadline: s.Deadline,
 		StartBy: startBy(j, q.clock.Now()), GiveUpAt: s.GiveUpAt, Front: j.Front, Work: q.work(j), MemoryWork: memoryWork(j), Variants: q.variants[j.ID],
-		Inputs: q.inputKeys(j), Excluded: s.ExcludedMachines, Resumable: s.Resumable, Preemptible: s.Preemptible,
+		Inputs: q.inputKeys(j), Excluded: s.ExcludedMachines, Resumable: s.Resumable, Preemptible: s.Preemptible, Refused: j.Refused,
 		PlannedStops: j.PlannedStops, LastPlannedStop: j.LastPlannedStop, Running: running,
 		WaitingSince: j.WaitingSince, InteractiveTurn: j.InteractiveTurn,
 		Ready:     s.After == nil || j.Dependency != nil && j.Dependency.State == "ready",

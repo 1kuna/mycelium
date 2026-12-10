@@ -409,6 +409,16 @@ type EnvironmentRecipe struct {
 	Preparation      json.RawMessage   `json:"preparation,omitempty" yaml:"-"` // r6.77 internal; ignored by v7
 }
 
+func (r *EnvironmentRecipe) LockedNPM() bool {
+	return r != nil && r.Backend == "npm" && r.LockFile != ""
+}
+
+func (r *EnvironmentRecipe) allowsNodeTarget(t ExecutionTarget) bool {
+	return r == nil || r.NodeLayerTargets == nil || slices.ContainsFunc(r.NodeLayerTargets, func(n ExecutionTarget) bool {
+		return (t.OS == "" || n.OS == t.OS) && (t.Arch == "" || n.Arch == t.Arch)
+	})
+}
+
 type ExtensionBaseline struct {
 	Input     string  `json:"input" yaml:"input"`
 	Output    string  `json:"output" yaml:"output"`

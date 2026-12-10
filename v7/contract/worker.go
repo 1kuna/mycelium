@@ -38,6 +38,7 @@ type Checkin struct {
 	Attempts        []AttemptReport `json:"attempts"`            // every attempt this worker holds, including released ones not yet acknowledged
 
 	Prewarm            bool                              `json:"prewarm,omitempty"`             // understands GPU environment preparation
+	PrewarmReceipts    bool                              `json:"prewarm_receipts,omitempty"`    // reports the build request and typed failure
 	PublicEnvironments bool                              `json:"public_environments,omitempty"` // can retain read-only public environments for ephemeral jobs
 	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`        // active and failed builds by recipe key
 }
@@ -143,14 +144,28 @@ type CheckinReply struct {
 	Tools         []string          `json:"tools,omitempty"`     // every needs.tools name of live jobs; the worker reports which it has in Inventory.Tools
 
 	PrepareKey string             `json:"prepare_key,omitempty"` // this worker's next ranked environment build
+	PrepareID  string             `json:"prepare_id,omitempty"`  // durable request which the worker echoes
 	Recipe     *EnvironmentRecipe `json:"recipe,omitempty"`      // omitted when the worker already holds PrepareKey
 }
 
 type EnvironmentPreparation struct {
-	Machine string     `json:"machine,omitempty"`
-	State   string     `json:"state"`
-	Detail  string     `json:"detail,omitempty"`
-	RetryAt *time.Time `json:"retry_at,omitempty"`
+	Machine   string     `json:"machine,omitempty"`
+	State     string     `json:"state"`
+	Detail    string     `json:"detail,omitempty"`
+	RetryAt   *time.Time `json:"retry_at,omitempty"`
+	PrepareID string     `json:"prepare_id,omitempty"` // request that produced the reported build
+	Cause     *Cause     `json:"cause,omitempty"`      // absent for resource waits
+}
+
+// PreparationSlotAvailable reports whether the worker's serial builder can
+// work on key, including when it is already building that recipe.
+func PreparationSlotAvailable(reports map[string]EnvironmentPreparation, key string) bool {
+	for active, report := range reports {
+		if active != key && report.State == EnvironmentBuilding {
+			return false
+		}
+	}
+	return true
 }
 
 const (
@@ -161,6 +176,10 @@ const (
 )
 
 const CauseEnvironmentNotReady = "environment_not_ready"
+
+// CauseEnvironmentBuildFailed is a setup failure without recipe-wide
+// evidence. The queue tries another route within its infrastructure budget.
+const CauseEnvironmentBuildFailed = "environment_failed"
 
 type DirectiveAction string
 

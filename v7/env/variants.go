@@ -56,14 +56,15 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 		findings = append(findings, invalid("job_environment_invalid", "named environments are retired; declare environment.lock_file (MY-44)"))
 	}
 	if e := s.Environment; e.LockFile != "" {
-
 		r := contract.EnvironmentRecipe{Backend: e.Backend, LockFile: e.LockFile, Python: e.Python, Files: e.Files}
-		findings = append(findings, validateLock(r)...)
+		findings = append(findings, LockFindings(r)...)
 		r.PublicPackages = s.WorkerData == contract.WorkerDataEphemeral && publicPythonRecipe(r)
+		r.NodeLayerTargets = npmNodeLayerTargets(r)
 		r.Key = RecipeKey(r)
 		recipe = &r
 	}
 	var out []contract.Variant
+	var nodeTargetOK bool
 	for _, t := range targetsFor(s.Targets, platforms) {
 		v := contract.Variant{Target: t, Exclusive: s.ExclusiveDevice, CPUCores: max(1, n.CPUCores), MinCPUCores: n.MinCPUCores,
 			MinHostBytes: gb(n.MinHostMemoryGB), FirstRunHost: gb(max(n.HostMemoryGB, s.SizeHint.HostMemoryGB)), Network: n.Network,
@@ -84,10 +85,13 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 			r.Platform = t.Platform
 			v.Environment = &r
 		}
+		// Preserve variant indexes for grants persisted before node-layer
+		// coverage was checked. Placement rules out incompatible routes.
+		nodeTargetOK = nodeTargetOK || v.AllowsNodeTarget(t)
 		out = append(out, v)
 	}
-	if len(out) == 0 {
-		findings = append(findings, invalid("job_platform_invalid", "needs.platform, targets and environment platforms leave no way to run this job"))
+	if !nodeTargetOK {
+		findings = append(findings, invalid("job_platform_invalid", "needs.platform, targets and the locked environment leave no way to run this job"))
 	}
 	if err := contract.ValidationErrors(findings...); err != nil {
 		return nil, err
@@ -95,9 +99,9 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 	return out, nil
 }
 
-// validateLock checks the authored recipe independent of a worker's package
+// LockFindings checks the authored recipe independent of a worker's package
 // manager, local caches and network. Those can only be checked on the worker.
-func validateLock(r contract.EnvironmentRecipe) []error {
+func LockFindings(r contract.EnvironmentRecipe) []error {
 	if r.LockFile == "" {
 		return nil
 	}
@@ -114,6 +118,11 @@ func validateLock(r contract.EnvironmentRecipe) []error {
 	}
 	if (r.Backend == "" || r.Backend == "uv") && r.Python == "" {
 		findings = append(findings, invalid("job_environment_invalid", fmt.Sprintf("environment lock %q requires a Python version", r.LockFile)))
+	}
+	if r.Backend == "npm" {
+		for _, finding := range npmLockFindings(r) {
+			findings = append(findings, invalid("job_environment_invalid", finding))
+		}
 	}
 	return findings
 }
@@ -202,6 +211,7 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 	}
 	var out []contract.Variant
 	var findings []error
+	var nodeTargetOK bool
 	for _, ev := range declared {
 		t := ev.Target
 		if len(s.Targets) > 0 && !slices.ContainsFunc(s.Targets, func(d contract.ExecutionTarget) bool {
@@ -214,7 +224,7 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 			findings = append(findings, err)
 		}
 		for _, name := range slices.Sorted(maps.Keys(ev.Environments)) {
-			findings = append(findings, validateLock(withExtensionFiles(ev.Environments[name], e))...)
+			findings = append(findings, LockFindings(withExtensionFiles(ev.Environments[name], e))...)
 		}
 		v := contract.Variant{Target: t, Exclusive: s.ExclusiveDevice, Extension: e.Digest, CPUCores: max(1, n.CPUCores), MinCPUCores: n.MinCPUCores,
 			MinHostBytes: gb(n.MinHostMemoryGB), FirstRunHost: gb(n.HostMemoryGB), Network: n.Network, Isolation: isolation, Tools: n.Tools}
@@ -235,10 +245,11 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 				seen[sc.Environment] = true
 			}
 		}
+		nodeTargetOK = nodeTargetOK || v.AllowsNodeTarget(t)
 		out = append(out, v)
 	}
-	if len(out) == 0 {
-		return nil, invalid("job_platform_invalid", "no variant of "+e.Name+"@"+e.Version+" matches the job's targets")
+	if !nodeTargetOK {
+		findings = append(findings, invalid("job_platform_invalid", "no variant of "+e.Name+"@"+e.Version+" matches the job's targets and the locked environment"))
 	}
 	if err := contract.ValidationErrors(findings...); err != nil {
 		return nil, err
@@ -249,7 +260,10 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 func extensionRecipe(r contract.EnvironmentRecipe, x *contract.Extension, platform string) contract.EnvironmentRecipe {
 	r = withExtensionFiles(r, x)
 	r.Platform = platform
-	if r.Key == "" {
+	r.NodeLayerTargets = npmNodeLayerTargets(r)
+	// Older registrations retain their stored keys. New launches must
+	// derive the current key for locked npm recipes.
+	if r.Key == "" || r.LockedNPM() {
 		r.Key = RecipeKey(r)
 	}
 	return r

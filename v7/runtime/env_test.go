@@ -3,12 +3,53 @@
 package runtime
 
 import (
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestLinkedEnvironmentCacheIsReadOnly(t *testing.T) {
+	for name, runner := range enforcers(t) {
+		if name == "landlock" {
+			continue // plain read-only caches require a mount or Seatbelt
+		}
+		for _, isolation := range []string{"sandboxed", "unsandboxed"} {
+			t.Run(name+"/"+isolation, func(t *testing.T) {
+				s := spec(t, `
+set -eu
+test "$(cat node_modules/package)" = locked
+if (printf tampered > node_modules/package) ||
+   (printf tampered > "$CACHE/node_modules/package"); then
+  exit 2
+fi
+test "$(cat node_modules/package)" = locked
+`)
+				cache := t.TempDir()
+				modules := filepath.Join(cache, "node_modules")
+				for _, dir := range []string{modules, s.Dirs.Work} {
+					if err := os.MkdirAll(dir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.Symlink(modules, filepath.Join(s.Dirs.Work, "node_modules")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(modules, "package"), []byte("locked"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				var logs logBuf
+				s.Isolation, s.Logs, s.Env["CACHE"] = isolation, &logs, cache
+				s.ReadOnly, s.ReadRoots = []string{cache}, []string{cache}
+				if exit := waitExitOf(t, start(t, runner, s), 5*time.Second); exit.Code != 0 {
+					t.Fatalf("linked environment was not readable and immutable: %+v\n%s", exit, logs.String())
+				}
+			})
+		}
+	}
+}
 
 // A job's loader and runtime settings act only inside its confinement.
 // The supervisor, the confiner and the launcher run with none of the job's

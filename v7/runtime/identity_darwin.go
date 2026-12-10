@@ -254,6 +254,13 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 	if err := darwinACL(root, job+" allow search", false); err != nil {
 		return err
 	}
+	for _, path := range p.Policy.ReadOnly {
+		if within(root, path) {
+			if err := darwinChmodACL(path, true, "+a#", "0", darwinCacheDeny); err != nil {
+				return err
+			}
+		}
+	}
 	scratch := canonical(p.Dirs.Scratch)
 	privateInputs := filepath.Join(scratch, "inputs")
 	hasPrivateInputs := slices.ContainsFunc(p.Policy.InputPaths, func(path string) bool {

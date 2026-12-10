@@ -59,6 +59,8 @@ type Inventory struct {
 	SliceGB     float64         `json:"slice_gb,omitempty"`    // interactive: the RAM it lends at most
 	SliceCores  float64         `json:"slice_cores,omitempty"` // interactive: the CPU cores it lends at most
 
+	ProjectNPM bool `json:"project_npm,omitempty"` // worker supports the current locked npm cache and project links
+
 	DarwinJobSlots int `json:"darwin_job_slots,omitempty"` // provisioned plain-job accounts
 }
 
@@ -95,6 +97,19 @@ func (i Inventory) KindFor(t ExecutionTarget) MachineKind {
 		return lane.Kind
 	}
 	return i.Kind
+}
+
+// SupportsReadOnlyCache reports whether the lane can deny job writes
+// to a shared package tree even for unsandboxed commands.
+func (l ExecutionLane) SupportsReadOnlyCache() bool {
+	switch l.Kind.OS {
+	case "darwin":
+		return slices.Contains(l.Sandbox, "seatbelt")
+	case "linux":
+		return slices.Contains(l.Sandbox, "bwrap")
+	default:
+		return false
+	}
 }
 
 func (l ExecutionLane) Allows(v Variant) bool {
@@ -250,6 +265,10 @@ type DiskVolume struct {
 	FloorBytes uint64   `json:"floor_bytes"` // about 40 GiB (MY-58), smaller on small volumes
 }
 
+func (s Sample) AtDiskFloor() bool {
+	return slices.ContainsFunc(s.Disk, func(v DiskVolume) bool { return v.FreeBytes <= v.FloorBytes })
+}
+
 // OwnerPresence drives lending and freeze (MY-65, MY-72).
 type OwnerPresence struct {
 	Personal   bool `json:"personal"`
@@ -389,6 +408,22 @@ func (v Variant) MissingEnvironment(ready []string) *EnvironmentRecipe {
 	return nil
 }
 
+func (v Variant) ProjectNPM() bool {
+	return v.Extension == "" && v.Environment.LockedNPM()
+}
+
+func (v Variant) UsesLockedNPM() bool {
+	return v.Environment.LockedNPM() || slices.ContainsFunc(v.SidecarEnvironments, func(r EnvironmentRecipe) bool {
+		return r.LockedNPM()
+	})
+}
+
+func (v Variant) AllowsNodeTarget(t ExecutionTarget) bool {
+	return v.Environment.allowsNodeTarget(t) && !slices.ContainsFunc(v.SidecarEnvironments, func(r EnvironmentRecipe) bool {
+		return !r.allowsNodeTarget(t)
+	})
+}
+
 func (v Variant) SharedGPUEnvironment() bool {
 	return v.Cards > 0 && (v.Environment != nil && v.Environment.Key != "" || len(v.SidecarEnvironments) > 0)
 }
@@ -513,6 +548,7 @@ type RunningAttempt struct {
 
 // JobView is one schedulable job as the planner sees it.
 type JobView struct {
+	Refused         map[string]int // recent launch refusals by machine for this job
 	ID              string
 	Project         string
 	Class           string // production | interactive | deadline | experiment | ci | test | batch | rollout | eval
@@ -624,6 +660,7 @@ type Plan struct {
 	Ranked   []string          // job IDs in rank order (status and tests read it)
 	DiskNeed map[string]uint64 // worker -> scratch bytes wanted above the floor
 
+	PrewarmJobs  map[string][]string               // worker -> jobs selected for the recipe in Prewarm
 	Prewarm      map[string]*EnvironmentRecipe     // one ranked recipe per worker
 	Environments map[string]EnvironmentPreparation // selected placement's recipe state per waiting job
 }

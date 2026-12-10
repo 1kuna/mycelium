@@ -72,3 +72,27 @@ func TestPortabilityByMachineKind(t *testing.T) {
 		t.Fatal("portability names a host")
 	}
 }
+
+func TestResolveRespectsNPMNodeLayerPlatforms(t *testing.T) {
+	v := fleet()
+	v.Machines[0].Inventory.Sandbox, v.Machines[0].Inventory.ProjectNPM = []string{"bwrap"}, true
+	v.Machines[1].Inventory.Sandbox, v.Machines[1].Inventory.ProjectNPM = []string{"seatbelt"}, true
+	body, _ := json.Marshal(resolveRequest{Spec: contract.Spec{Environment: contract.Environment{
+		Backend: "npm", LockFile: "package-lock.json",
+		Files: map[string][]byte{
+			"package.json":      []byte(`{}`),
+			"package-lock.json": []byte(`{"lockfileVersion":3,"packages":{}}`),
+			"pixi.toml":         []byte("[workspace]"),
+			"pixi.lock":         []byte("version: 6\nenvironments: {default: {packages: {linux-64: []}}}\npackages: []"),
+		},
+	}}})
+	out, err := Resolve(t.Context(), body, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := out.(ResolveReport)
+	if len(r.Resolved) != 1 || !strings.HasPrefix(r.Resolved[0], v.Machines[0].ID+" ") ||
+		len(r.Targets) != 2 || r.Targets[1].Eligible || !strings.Contains(r.Targets[1].Reason, "locked Pixi Node layer") {
+		t.Fatalf("resolve disagreed with the lock platform: %+v", r)
+	}
+}

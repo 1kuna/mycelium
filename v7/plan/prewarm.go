@@ -7,24 +7,21 @@ import "mycelium/v7/contract"
 func (p *pass) prewarm(j *job, cold []*route) *route {
 	var shared, available []*route
 	for _, r := range cold {
-		if !p.canPrepare(r) {
+		if !p.canChoosePreparation(r) {
 			continue
 		}
 		selected := p.out.Prewarm[r.m.v.ID]
-		switch {
-		case r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding || selected != nil && selected.Key == r.missing.Key:
+		available = append(available, r)
+		if r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding || selected != nil {
 			shared = append(shared, r)
-		case selected == nil:
-			available = append(available, r)
 		}
 	}
-	switch {
-	case len(shared) > 0:
-		cold = shared
-	case len(available) > 0:
-		cold = available
+	r, _ := p.best(available)
+	if r == nil {
+		r, _ = p.best(cold)
+	} else if common, _ := p.best(shared); common != nil && j.v.Refused[common.m.v.ID] == j.v.Refused[r.m.v.ID] {
+		r = common // share a build when doing so does not repeat a failed route
 	}
-	r, _ := p.best(cold)
 	m := r.m.v
 	state, ok := m.Environments[r.missing.Key]
 	if !ok {
@@ -34,19 +31,30 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 	switch {
 	case !m.Prewarm:
 		state.Detail = "waiting for the worker to support background preparation"
-	case r.diskBlocked:
+	case r.diskBlocked || m.Sample.AtDiskFloor():
 		state.Detail = "waiting for disk headroom"
 	}
 	p.out.Environments[j.v.ID] = state
-	if p.canPrepare(r) && p.out.Prewarm[m.ID] == nil {
-		p.out.Prewarm[m.ID] = r.missing
+	if p.canChoosePreparation(r) {
+		if p.out.Prewarm[m.ID] == nil {
+			p.out.Prewarm[m.ID] = r.missing
+		}
+		if p.out.Prewarm[m.ID].Key == r.missing.Key {
+			p.out.PrewarmJobs[m.ID] = append(p.out.PrewarmJobs[m.ID], j.v.ID)
+		}
 	}
 	return r
 }
 
+func (p *pass) canChoosePreparation(r *route) bool {
+	selected := p.out.Prewarm[r.m.v.ID]
+	return p.canPrepare(r) && (selected == nil || selected.Key == r.missing.Key)
+}
+
 func (p *pass) canPrepare(r *route) bool {
 	state := r.m.v.Environments[r.missing.Key]
-	return r.m.v.Prewarm && !r.diskBlocked &&
+	return r.m.v.Prewarm && !r.diskBlocked && !r.m.v.Sample.AtDiskFloor() &&
+		contract.PreparationSlotAvailable(r.m.v.Environments, r.missing.Key) &&
 		(state.RetryAt == nil || !p.now.Before(*state.RetryAt)) &&
 		(state.State == contract.EnvironmentBuilding || r.m.v.Sample.FreeCPUs >= 1 && r.m.slack("ram", nil) > 0)
 }
