@@ -204,7 +204,10 @@ func TestDarwinCacheMigrationFailureKeepsSeatbeltUntilRetry(t *testing.T) {
 	}
 	cacheRoot := t.TempDir()
 	partial := filepath.Join(cacheRoot, "envs-v2", "unfinished")
-	if err := os.MkdirAll(partial, 0300); err != nil {
+	if err := os.MkdirAll(filepath.Dir(partial), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(partial, 0300); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(partial, 0700) })
@@ -467,6 +470,9 @@ func TestDarwinSearchGrantsKeepExistingJobOutOfCredentials(t *testing.T) {
 	credential := filepath.Join(storage, "fixture-credential")
 	staged := filepath.Join(storage, "staged-input")
 	if err := os.WriteFile(credential, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(credential, 0644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(staged, []byte("staged"), 0600); err != nil {
