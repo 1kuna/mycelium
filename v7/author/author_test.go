@@ -106,10 +106,10 @@ func TestEntryCollectsNPMRecipeFindings(t *testing.T) {
 	t.Chdir(dir)
 	adapter := filepath.Join(dir, "mycelium.yaml")
 	for name, contents := range map[string]string{
-		"mycelium.yaml":     "project: fixture\nentries:\n  test:\n    run: {command: [node]}\n    environment: {backend: npm, lock_file: ./package-lock.json}\n",
+		"mycelium.yaml":     "project: fixture\nentries:\n  test:\n    run: {command: [node]}\n    targets: [{os: darwin}]\n    environment: {backend: npm, lock_file: ./package-lock.json}\n",
 		"package.json":      `{"bad": }`,
 		"package-lock.json": `{"lockfileVersion": 3, "packages": {}}`,
-		"pixi.lock":         "version: 7\nenvironments: {default: {}}\npackages: []",
+		"pixi.lock":         "version: 7\nenvironments: {default: {packages: {linux-64: []}}}\npackages: []",
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(contents), 0o600); err != nil {
 			t.Fatal(err)
@@ -117,8 +117,8 @@ func TestEntryCollectsNPMRecipeFindings(t *testing.T) {
 	}
 	_, err := Entry(t.Context(), adapter, "test", contract.Overrides{})
 	if err == nil || !strings.Contains(err.Error(), "pixi.toml") || !strings.Contains(err.Error(), "package.json must be a valid JSON object") ||
-		strings.Contains(err.Error(), "work-tree-relative path") {
-		t.Fatalf("entry did not surface both frozen recipe findings: %v", err)
+		!strings.Contains(err.Error(), "job_platform_invalid") || strings.Contains(err.Error(), "work-tree-relative path") {
+		t.Fatalf("entry did not surface all frozen recipe findings: %v", err)
 	}
 }
 

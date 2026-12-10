@@ -213,7 +213,10 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 	if err := contract.ValidationErrors(LockFindings(recipe)...); err != nil {
 		return contract.Activation{}, invalidRecipe(err)
 	}
-	if recipe.Key == "" {
+	// A recovered launch may still carry a pre-upgrade npm key. Derive
+	// the current identity for every setup, leaving recovered running
+	// attempts' holds on their original cache paths.
+	if recipe.Key == "" || recipe.LockedNPM() {
 		recipe.Key = RecipeKey(recipe)
 	}
 	act, err := c.acquire(ctx, recipe, r, logs)

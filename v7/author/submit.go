@@ -117,8 +117,20 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		pl.intent = digest([]string{pl.intent, p.Supersedes})
 	}
 	// Uploaded lock bytes are intent: an edited lock is a new submission.
-	if err := attachLock(&p.Environment, root); err != nil {
-		return nil, refusal(64, "entry_input_invalid: "+err.Error())
+	lockErr := attachLock(&p.Environment, root)
+	if e := p.Environment; e.Backend == "npm" && e.LockFile != "" && e.Files != nil {
+		var validationErr error
+		if p.Native == nil && p.Extension == "" && p.ExtensionDigest == "" {
+			_, validationErr = env.Variants(p.spec.contract(), nil)
+		} else {
+			validationErr = contract.ValidationErrors(env.LockFindings(contract.EnvironmentRecipe{
+				Backend: e.Backend, LockFile: e.LockFile, Files: e.Files,
+			})...)
+		}
+		lockErr = errors.Join(lockErr, validationErr)
+	}
+	if lockErr != nil {
+		return nil, refusal(64, "entry_input_invalid: "+lockErr.Error())
 	}
 	if len(p.Environment.Files) > 0 {
 		pl.intent = digest(struct {
@@ -191,13 +203,8 @@ func attachLock(e *environment, root string) error {
 				findings = append(findings, err)
 			}
 		}
-		locked := env.LockFindings(contract.EnvironmentRecipe{
-			Backend: e.Backend, LockFile: e.LockFile, Files: files,
-		})
-		findings = append(findings, contract.ValidationErrors(locked...))
-		if err := errors.Join(findings...); err != nil {
-			return err
-		}
+		e.Files = files
+		return errors.Join(findings...)
 	} else {
 		for _, n := range names {
 			if _, err := read(n, false); err != nil {

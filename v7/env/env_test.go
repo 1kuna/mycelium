@@ -243,6 +243,19 @@ func TestNPMBuild(t *testing.T) {
 	if _, err := c.Prepare(t.Context(), req); err == nil {
 		t.Fatal("cache-only acquired a previous worker's build")
 	}
+	const legacyKey = "legacy-npm"
+	legacyDir := c.envDir(legacyKey)
+	if err := os.MkdirAll(legacyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacyMarker, _ := json.Marshal(marker{Key: legacyKey, Backend: "npm"})
+	if err := os.WriteFile(filepath.Join(legacyDir, markerFile), legacyMarker, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	req.Recipe.Key = legacyKey
+	if _, err := c.Prepare(t.Context(), req); err == nil {
+		t.Fatal("a recovered launch acquired an unstamped legacy npm cache")
+	}
 	req.CacheOnly = false
 	logs := &bytes.Buffer{}
 	req.Logs = logs
@@ -254,8 +267,11 @@ func TestNPMBuild(t *testing.T) {
 	if info, err := os.Stat(modules); err != nil || !info.IsDir() || act.Env["NODE_PATH"] != modules {
 		t.Fatalf("empty npm lock did not produce a usable directory: %v", err)
 	}
-	if len(runner.started()) != 1 || !slices.Contains(c.Ready(contract.Inventory{}), recipe.Key) {
+	if act.Key != recipe.Key || len(runner.started()) != 1 || !slices.Contains(c.Ready(contract.Inventory{}), recipe.Key) {
 		t.Fatal("previous worker's build was not replaced by a current npm build")
+	}
+	if saved, err := os.ReadFile(filepath.Join(legacyDir, markerFile)); err != nil || !bytes.Equal(saved, legacyMarker) {
+		t.Fatalf("the old cache used by running attempts changed: %v", err)
 	}
 }
 
