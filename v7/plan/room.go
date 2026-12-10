@@ -114,9 +114,9 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 		if h.job != nil && a.Variant >= 0 && a.Variant < len(h.job.v.Variants) {
 			variant = &h.job.v.Variants[a.Variant]
 		}
-		// Cleanup can begin before this attempt leaves the queue's ledger.
-		// That account is already withheld, including in preemption estimates.
-		h.jobSlot = m.usesDarwinJobSlot(h.job, variant) && !slices.Contains(mv.Sample.DarwinJobsUnavailable, a.Ref)
+		// A tree that has exited can still hold result custody. Its account
+		// has been returned or is already withheld by the cleanup sample.
+		h.jobSlot = !a.Exited && m.usesDarwinJobSlot(h.job, variant) && !slices.Contains(mv.Sample.DarwinJobsUnavailable, a.Ref)
 		if h.jobSlot {
 			m.jobSlots--
 		}

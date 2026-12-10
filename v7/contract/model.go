@@ -500,6 +500,7 @@ type RunningAttempt struct {
 	Expected           map[string]uint64 // pool -> E at start
 	StartedAt          time.Time
 	Launching          bool // the worker has not reported a command start
+	Exited             bool `json:",omitempty"` // the worker has reported that the process tree is gone
 	Stopping           bool
 	StopAt             time.Time // when the stop began (zero unless Stopping)
 	Inactive           bool      `json:",omitempty"` // execution authority has expired or ended, but the reservation remains
