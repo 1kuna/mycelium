@@ -10,12 +10,27 @@ import (
 )
 
 func TestEphemeralPublicPackageRecipes(t *testing.T) {
+	const wheel = "/package-1.0-py3-none-any.whl"
+	const pin = "#sha256=1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
 	for _, tt := range []struct {
 		name, requirements string
 		public             bool
 	}{
 		{"public indexes and hashes", "--extra-index-url https://download.pytorch.org/whl/xpu\nTorch==2.15.0+xpu ; sys_platform == 'linux' \\\n  --hash=sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef\n", true},
 		{"local path", "package @ file:///inputs/package.whl", false},
+		{"public PyPI wheel", "package @ https://files.pythonhosted.org" + wheel + pin, true},
+		{"public PyTorch wheel with marker and comment", "package[xpu] @ https://download.pytorch.org" + wheel + pin + " ; sys_platform == 'linux' # wheel", true},
+		{"mixed public sources", "other==1.0\npackage @ https://download-r2.pytorch.org" + wheel + pin, true},
+		{"public wheel alongside private dependency", "package @ https://files.pythonhosted.org" + wheel + pin + "\nother @ file:///inputs/other.whl", false},
+		{"private wheel host", "package @ https://registry.invalid" + wheel + pin, false},
+		{"HTTP wheel", "package @ http://files.pythonhosted.org" + wheel + pin, false},
+		{"VCS", "package @ git+https://pypi.org/package@main" + pin, false},
+		{"local wheel", "package @ ./package.whl" + pin, false},
+		{"missing SHA-256", "package @ https://files.pythonhosted.org" + wheel, false},
+		{"malformed SHA-256", "package @ https://files.pythonhosted.org" + wheel + "#sha256=12", false},
+		{"source archive", "package @ https://files.pythonhosted.org/package-1.0.tar.gz" + pin, false},
+		{"signed URL", "package @ https://files.pythonhosted.org" + wheel + "?token=example" + pin, false},
+		{"credentials", "package @ https://name@example.invalid@files.pythonhosted.org" + wheel + pin, false},
 		{"include", "-r staged.txt", false},
 		{"private index", "--extra-index-url https://registry.invalid/index\npackage==1.0", false},
 		{"package range", "package>=1.0", false},
@@ -23,7 +38,8 @@ func TestEphemeralPublicPackageRecipes(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			recipe := contract.EnvironmentRecipe{Backend: "uv", Python: "3.12", LockFile: "requirements.txt",
 				Files: map[string][]byte{"requirements.txt": []byte(tt.requirements)}}
-			if got := publicPythonRecipe(recipe); got != tt.public {
+			registry, direct := publicPythonRecipe(recipe)
+			if got := registry || direct; got != tt.public {
 				t.Fatalf("public = %v, want %v", got, tt.public)
 			}
 		})

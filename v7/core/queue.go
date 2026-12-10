@@ -110,6 +110,7 @@ type machine struct {
 
 	prewarm            bool
 	publicEnvironments bool
+	publicDirectWheels bool
 	environments       map[string]contract.EnvironmentPreparation
 }
 

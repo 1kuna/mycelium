@@ -139,7 +139,7 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 	if r.PrivateRoot != "" {
 		private := New(r.PrivateRoot, nil, c.run)
 		r.PrivateRoot = ""
-		r.Recipe.PublicPackages = false
+		r.Recipe.PublicPackages, r.Recipe.PublicDirectWheels = false, false
 		return private.Prepare(ctx, r)
 	}
 	logs := r.Logs
@@ -458,7 +458,17 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	if err != nil {
 		return marker{}, invalidRecipe(invalid("job_environment_invalid", err.Error()))
 	}
+	start := time.Now()
+	stagedWheels := filepath.Join(dir, stagedWheelDir)
 	for name, b := range r.Files {
+		if r.PublicDirectWheels && name == "requirements.txt" {
+			b, err = c.stageDirectWheels(ctx, dir, b)
+			if err != nil {
+				_ = os.RemoveAll(dir)
+				return marker{}, err
+			}
+			defer os.RemoveAll(stagedWheels)
+		}
 		p := filepath.Join(dir, filepath.FromSlash(name))
 		if err = os.MkdirAll(filepath.Dir(p), 0700); err == nil {
 			err = os.WriteFile(p, b, 0700)
@@ -472,10 +482,9 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 			return marker{}, err
 		}
 	}
-	start := time.Now()
 	m := marker{Key: r.Key, Backend: r.Backend, Activation: act}
 	env := buildEnv(c.root, dir)
-	if r.PublicPackages {
+	if r.UsesPublicPackages() {
 		env["UV_CACHE_DIR"] = filepath.Join(c.root, publicUVDownloadsKey)
 	}
 	for _, argv := range steps {
@@ -494,6 +503,11 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		}
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
+	}
+	if r.PublicDirectWheels {
+		if err := os.RemoveAll(stagedWheels); err != nil {
+			return marker{}, err
+		}
 	}
 	if uv {
 		if err := checkWheelRecords(ctx, dir, m); err != nil {
@@ -850,7 +864,7 @@ func fingerprintsMatch(ch check, inv contract.Inventory) bool {
 
 // Entries lists complete environments, unfinished builds and uv downloads for the sweep.
 func (c *Cache) Entries() []contract.CacheEntry {
-	var out []contract.CacheEntry
+	out := c.publicWheelEntries()
 	for _, key := range []string{uvDownloadsKey, publicUVDownloadsKey} {
 		if downloads, ok := c.uvDownloads(key); ok {
 			out = append(out, downloads)
@@ -887,6 +901,14 @@ func (c *Cache) Entries() []contract.CacheEntry {
 func (c *Cache) Remove(ctx context.Context, key string) error {
 	if key == uvDownloadsKey || key == publicUVDownloadsKey {
 		return c.removeUVDownloads(ctx, key)
+	}
+	if digest, ok := strings.CutPrefix(key, publicWheelDir+"/"); ok && wheelDigest.MatchString(digest) {
+		unlock, ok := c.tryLockKey(key)
+		if !ok {
+			return fmt.Errorf("public wheel %s is in use", short(digest))
+		}
+		defer unlock()
+		return os.Remove(filepath.Join(c.root, key))
 	}
 	if !filepath.IsLocal(key) || filepath.Base(key) != key || strings.HasPrefix(key, ".") {
 		return errors.New("invalid environment cache key")

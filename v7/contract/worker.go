@@ -28,9 +28,10 @@ type Checkin struct {
 	Cached          []string        `json:"cached,omitempty"`    // input cache keys
 	Attempts        []AttemptReport `json:"attempts"`            // every attempt this worker holds, including released ones not yet acknowledged
 
-	Prewarm            bool                              `json:"prewarm,omitempty"`             // understands GPU environment preparation
-	PublicEnvironments bool                              `json:"public_environments,omitempty"` // can retain read-only public environments for ephemeral jobs
-	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`        // active and failed builds by recipe key
+	Prewarm            bool                              `json:"prewarm,omitempty"`              // understands GPU environment preparation
+	PublicEnvironments bool                              `json:"public_environments,omitempty"`  // can retain read-only public environments for ephemeral jobs
+	PublicDirectWheels bool                              `json:"public_direct_wheels,omitempty"` // verifies direct wheels before caching them
+	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`         // active and failed builds by recipe key
 }
 
 // AttemptPhase is where a held attempt is.

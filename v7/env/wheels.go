@@ -61,6 +61,11 @@ func (c *Cache) checkCachedEnvironments(ctx context.Context, logs io.Writer) err
 			continue
 		}
 		if unlock, ok := c.tryLockKey(d.Name()); ok {
+			// A worker crash can leave an unverified partial download.
+			// Installer processes only use the verified staged wheels.
+			if err := os.Remove(filepath.Join(c.envDir(d.Name()), wheelDownloadFile)); !errors.Is(err, fs.ErrNotExist) {
+				failures = errors.Join(failures, err)
+			}
 			failures = errors.Join(failures, c.checkCachedWheels(ctx, d.Name(), logs))
 			unlock()
 		}

@@ -723,6 +723,7 @@ func (w *worker) checkin() contract.Checkin {
 		Ready:              ready,
 		Prewarm:            true,
 		PublicEnvironments: true,
+		PublicDirectWheels: true,
 		Cached:             cached,
 		Attempts:           []contract.AttemptReport{},
 	}

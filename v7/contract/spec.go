@@ -407,7 +407,12 @@ type EnvironmentRecipe struct {
 	NodeLayerTargets []ExecutionTarget `json:"node_layer_targets,omitempty" yaml:"-"`
 	Launch           json.RawMessage   `json:"launch,omitempty" yaml:"-"`      // r6.77 internal; ignored by v7
 	Preparation      json.RawMessage   `json:"preparation,omitempty" yaml:"-"` // r6.77 internal; ignored by v7
+
+	// Separate from PublicPackages so older queues keep direct locks private.
+	PublicDirectWheels bool `json:"public_direct_wheels,omitempty" yaml:"-"`
 }
+
+func (r EnvironmentRecipe) UsesPublicPackages() bool { return r.PublicPackages || r.PublicDirectWheels }
 
 type ExtensionBaseline struct {
 	Input     string  `json:"input" yaml:"input"`

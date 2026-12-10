@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -457,6 +458,34 @@ func TestScenarioEphemeralWorkerData(t *testing.T) {
 }
 
 func TestScenarioEphemeralPublicEnvironmentReuse(t *testing.T) {
+	t.Run("index", func(t *testing.T) {
+		scenarioEphemeralPublicEnvironmentReuse(t, "packaging==25.0\n")
+	})
+	t.Run("direct wheel", func(t *testing.T) {
+		const wheel = "wheel fixture"
+		sum := sha256.Sum256([]byte(wheel))
+		var downloads atomic.Int32
+		original := http.DefaultTransport
+		http.DefaultTransport = scenarioRoundTripper(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "files.pythonhosted.org" {
+				downloads.Add(1)
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(wheel))}, nil
+			}
+			return original.RoundTrip(r)
+		})
+		t.Cleanup(func() { http.DefaultTransport = original })
+		scenarioEphemeralPublicEnvironmentReuse(t, "packaging @ https://files.pythonhosted.org/packaging-25.0-py3-none-any.whl#sha256="+hex.EncodeToString(sum[:])+"\n")
+		if got := downloads.Load(); got != 1 {
+			t.Fatalf("two jobs downloaded the direct wheel %d times, want once", got)
+		}
+	})
+}
+
+type scenarioRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f scenarioRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func scenarioEphemeralPublicEnvironmentReuse(t *testing.T, lock string) {
 	sandboxes := runtime.Sandboxes()
 	if !slices.Contains(sandboxes, "seatbelt") && !slices.Contains(sandboxes, "bwrap") {
 		t.Skip("this host cannot expose a read-only cache to a plain command")
@@ -466,6 +495,10 @@ func TestScenarioEphemeralPublicEnvironmentReuse(t *testing.T) {
 	if err := os.WriteFile(uv, []byte(`#!/bin/sh
 set -eu
 if [ "$1" = pip ]; then
+    if /usr/bin/grep -q ' @ ' requirements.txt; then
+        /usr/bin/grep -q ' @ file://' requirements.txt
+        test "$(cat .direct-wheels/*/*.whl)" = "wheel fixture"
+    fi
     mkdir -p "$UV_CACHE_DIR"
     printf 'download\n' >> "$UV_CACHE_DIR/package"
     printf 'locked package\n' > installed-package
@@ -483,7 +516,7 @@ fi
 		AllowedMachines: []string{"fake-1"},
 		Needs:           contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"fake"}}, MemoryGB: 1, HostMemoryGB: 1},
 		Environment: contract.Environment{Backend: "uv", Python: "3.12", LockFile: "requirements.txt",
-			Files: map[string][]byte{"requirements.txt": []byte("packaging==25.0\n")}},
+			Files: map[string][]byte{"requirements.txt": []byte(lock)}},
 		Run: contract.RunSpec{Command: []string{"sh", "-ec", `
 			mkdir -p "$XDG_CACHE_HOME"
 			echo private > "$XDG_CACHE_HOME/data"

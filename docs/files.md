@@ -121,6 +121,11 @@ staged source, inputs, models, outputs, checkpoints, scratch, logs and
 attempt-private environments. Shared environments built from verified
 public-package locks and their downloads can be reused on workers that can
 expose the cache read-only. They follow the worker's normal disk retention.
+In `requirements.txt`, a direct wheel URL qualifies when it uses allowlisted
+HTTPS and pins a `#sha256=...` that matches the downloaded wheel. The worker
+shares those wheel downloads by digest. Direct source archives stay
+attempt-local because building them can execute hooks that fetch additional
+dependencies outside the pinned archive.
 In `myce status JOB_ID --json`, check `worker_data_deletions[ATTEMPT]` for
 `verified: true`, the `removed` scopes and any `retained` cache scopes.
 The worker unlinks the files. Queue and NAS copies follow their normal retention.

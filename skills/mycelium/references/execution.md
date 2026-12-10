@@ -39,6 +39,13 @@ Confirm deletion in `worker_data_deletions["ATTEMPT"]` of
 check-in; until it does, deletion is unconfirmed. Accepted queue files and
 logs follow their usual retention.
 
+Workers that can expose the cache read-only can retain environments built
+entirely from verified public packages. Direct wheel URLs in `requirements.txt`
+qualify with HTTPS on the PyPI or PyTorch allowlist and a matching `#sha256=...`
+pin. Direct source archives stay attempt-local because their build can fetch
+more dependencies. The receipt lists shared public environments and downloads
+under `retained`.
+
 ## Progress
 
 Write stage progress to `MYCE_PROGRESS_FILE` (replace the file atomically, at

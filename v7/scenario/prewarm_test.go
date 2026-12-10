@@ -105,6 +105,43 @@ func TestLongGPUEnvironmentBuildLeavesCardAvailable(t *testing.T) {
 	f.until("cold job gets its first grant when ready", m.runsAny(cold.ID))
 }
 
+func TestDirectWheelPrewarmRequiresWorkerSupport(t *testing.T) {
+	gpuHost := smallGPU
+	gpuHost.sandbox = []string{"bwrap"}
+	f := newFleet(t, gpuHost)
+	m := f.machine("small-gpu-a")
+	m.publicEnvironments = true
+	s, _ := gpuLock("direct wheel")
+	s.WorkerData = contract.WorkerDataEphemeral
+	s.Environment = contract.Environment{Backend: "uv", Python: "3.12", LockFile: "requirements.txt",
+		Files: map[string][]byte{"requirements.txt": []byte(
+			"packaging @ https://files.pythonhosted.org/packaging-25.0-py3-none-any.whl#sha256=29572ef2b1f17581046b3a2227d5c611fb25ec70ca1ba8554b24b0e69331a484\n")}}
+	old := f.submit(s)
+	f.until("older worker starts the job attempt-locally", m.runsAny(old.ID))
+	if a := m.attempt(old.ID); a.launch.RetainEnvironment || a.launch.CacheOnly || m.reply.PrepareKey != "" {
+		t.Fatalf("older worker got a public preparation or launch: %+v", a.launch)
+	}
+	if err := m.exit(old.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	m.publicDirectWheels = true
+	m.checkin()
+	s.Name = "repeat direct wheel"
+	job := f.submit(s)
+	f.until("updated worker gets a preparation", func() bool { return m.reply.Recipe != nil })
+	if recipe := m.reply.Recipe; recipe.PublicPackages || !recipe.PublicDirectWheels {
+		t.Fatalf("direct wheels require worker support, got %+v", recipe)
+	}
+	if j := f.job(job.ID); j.Attempt != 0 || j.AssignedAt != nil {
+		t.Fatalf("job launched before the verified cache was ready: %+v", j)
+	}
+	m.ready = []string{m.reply.PrepareKey}
+	f.until("updated worker starts the job from its verified cache", m.runsAny(job.ID))
+	if a := m.attempt(job.ID); !a.launch.RetainEnvironment || !a.launch.CacheOnly {
+		t.Fatalf("updated worker launched without the cache: %+v", a.launch)
+	}
+}
+
 func assertPreparation(t *testing.T, j contract.Job, state string) {
 	t.Helper()
 	if j.State != contract.StateQueued || j.Attempt != 0 || j.AssignedAt != nil || j.EnvironmentPreparation == nil || j.EnvironmentPreparation.State != state {

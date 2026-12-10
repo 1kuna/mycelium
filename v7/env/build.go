@@ -32,6 +32,9 @@ func RecipeKey(r contract.EnvironmentRecipe) string {
 		Files                                      map[string][]byte
 		Assets                                     contract.FileManifest
 	}{r.Backend, r.Environment, r.Python, path.Base(r.LockFile), path.Base(r.Binary), r.Build, r.Files, r.Assets})
+	if r.PublicDirectWheels {
+		return hash("public-direct-wheels-v1:" + key)
+	}
 	if r.PublicPackages {
 		// Old cache entries may have been writable by job commands.
 		return hash("public-packages-v1:" + key)
@@ -43,7 +46,7 @@ func RecipeKey(r contract.EnvironmentRecipe) string {
 // lock and companions it names, plus the whole bundle under extension/ when
 // a build step or binary refers to it.
 func withExtensionFiles(r contract.EnvironmentRecipe, x *contract.Extension) contract.EnvironmentRecipe {
-	r.PublicPackages = false
+	r.PublicPackages, r.PublicDirectWheels = false, false
 	if len(r.Files) > 0 {
 		return r
 	}
@@ -116,7 +119,7 @@ func plan(r contract.EnvironmentRecipe, dir, root string) ([][]string, map[strin
 			steps = append(steps, []string{"uv", "venv", "--python", r.Python, filepath.Join(dir, "venv")},
 				[]string{"uv", "pip", "sync", "--python", filepath.Join(dir, "venv", "bin", "python"), "requirements.txt"})
 		}
-		if r.PublicPackages {
+		if r.UsesPublicPackages() {
 			for i := range steps {
 				steps[i] = append(steps[i], "--no-config")
 			}
