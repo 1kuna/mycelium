@@ -358,8 +358,9 @@ space needs headroom, and fetch an affected blob by SHA-256.
 Keep the existing `root`, `mount` and share floor in `file-store.json`.
 For this cutover, also keep `"migrate": true`. Existing NAS blobs remain
 readable through the cold tier. The queue imports the old upload sessions
-into its local spool once and returns a retryable error on upload requests
-until it can safely report the accepted offsets. It checks the saved prefix
+into its local spool once and returns a retryable error for each legacy
+upload it has discovered until it can safely report that session’s offset.
+Unrelated uploads and normal upload expiry continue. It checks the saved prefix
 hashes, commits local data and state before clearing each old session, and
 imports the old expiry markers. The local `file-store.uploads-restored`
 marker records completion. The queue can then drop the `migrate` setting at
@@ -368,9 +369,10 @@ the next restart.
 Leave `file-store.pause` in place through this cutover. If the pre-cutover
 unlink fence made the local directories read-only, restore the queue
 account's write access only after verifying the new release is serving,
-with the pause file present. Check that the upload-restoration marker was
-written and that a local upload, stage and fetch succeed before allowing
-demotion.
+with the pause file present. Confirm that a local upload, stage and fetch
+succeed before allowing demotion. If restoration is deferred for hot disk
+capacity, remove the pause file after these checks so verified demotion
+can make room. Check that the upload-restoration marker is written.
 
 ### v7 worker disk retention
 

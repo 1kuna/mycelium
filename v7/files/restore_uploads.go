@@ -19,15 +19,15 @@ import (
 const uploadsRestored = "file-store.uploads-restored"
 
 // RestoreUploads enables the one-time handback from the former NAS-primary
-// release. Until complete, the queue cannot safely publish any upload offset.
+// release. The maintenance pass discovers and fences its outstanding digests.
 func (c *ColdTier) RestoreUploads() error {
 	restored, err := exists(filepath.Join(c.hot.root, uploadsRestored))
-	c.hot.restoring.Store(!restored)
+	c.restoring.Store(!restored)
 	return err
 }
 
 func (c *ColdTier) restoreUploads(ctx context.Context) error {
-	if !c.hot.restoring.Load() {
+	if !c.restoring.Load() {
 		return nil
 	}
 	root, err := c.open()
@@ -43,16 +43,42 @@ func (c *ColdTier) restoreUploads(ctx context.Context) error {
 	if err := errors.Join(err, dir.Close()); err != nil {
 		return err
 	}
+	sessions := make(map[string]struct{})
 	for _, entry := range entries {
+		sha, state := strings.CutSuffix(entry.Name(), ".state")
+		if state && validSHA(sha) {
+			c.uploads.Store(sha, struct{}{})
+			sessions[sha] = struct{}{}
+		}
+	}
+	c.uploads.Range(func(key, _ any) bool {
+		if _, found := sessions[key.(string)]; !found {
+			c.uploads.Delete(key)
+		}
+		return true
+	})
+	var errs []error
+	for sha := range sessions {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		sha, state := strings.CutSuffix(entry.Name(), ".state")
-		if state && validSHA(sha) {
-			if err := c.restoreUpload(ctx, root, sha); err != nil {
-				return fmt.Errorf("restore upload %s: %w", sha, err)
-			}
+		// A request may have started before the first census. Wait for
+		// its writer to settle before comparing or replacing local state.
+		ctx, release, ok := c.hot.tryWriter(ctx, sha)
+		if !ok {
+			errs = append(errs, fmt.Errorf("restore upload %s: %w", sha, unavailable()))
+			continue
 		}
+		err := c.restoreUpload(ctx, root, sha)
+		release()
+		if err != nil {
+			errs = append(errs, fmt.Errorf("restore upload %s: %w", sha, err))
+		} else {
+			c.uploads.Delete(sha)
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		return err
 	}
 	if err := c.restoreExpiry(ctx, root); err != nil {
 		return err
@@ -60,7 +86,7 @@ func (c *ColdTier) restoreUploads(ctx context.Context) error {
 	if err := writeAtomic(filepath.Join(c.hot.root, uploadsRestored), nil); err != nil {
 		return err
 	}
-	c.hot.restoring.Store(false)
+	c.restoring.Store(false)
 	return nil
 }
 
@@ -123,15 +149,7 @@ func (c *ColdTier) restoreUpload(ctx context.Context, root *os.Root, sha string)
 	if hasLocal && local.Offset >= st.Offset {
 		// Keep the larger durable local prefix only when the NAS state
 		// agrees with the corresponding bytes. Check both saved hashes.
-		localFile, err := os.Open(c.hot.uploadPath(sha))
-		if missing(err) && local.Offset == local.Size {
-			localFile, err = os.Open(c.hot.blobPath(sha))
-		}
-		if err != nil {
-			return err
-		}
-		defer localFile.Close()
-		if err := matchUploadPrefix(ctx, localFile, st, local); err != nil {
+		if err := c.keepLocalPrefix(ctx, st, local); err != nil {
 			return err
 		}
 	} else {
@@ -145,7 +163,13 @@ func (c *ColdTier) restoreUpload(ctx context.Context, root *os.Root, sha string)
 		}
 		defer src.Close()
 
-		release, err := c.hot.reserve(uint64(st.Size), "upload_restore")
+		// Pending bytes of this same, locked session already count
+		// toward admission. Reserve the rest for the replacement.
+		need := st.Size
+		if hasLocal {
+			need -= local.Size - local.Offset
+		}
+		release, err := c.hot.reserve(uint64(need), "upload_restore")
 		if err != nil {
 			return err
 		}
@@ -169,7 +193,7 @@ func (c *ColdTier) restoreUpload(ctx context.Context, root *os.Root, sha string)
 		if err := localfs.RenameDurable(tmp.Name(), c.hot.uploadPath(sha)); err != nil {
 			return err
 		}
-		if err := writeAtomicAt(c.hot.statePath(sha), data, info.ModTime()); err != nil {
+		if err := c.hot.writeUploadAt(st, info.ModTime()); err != nil {
 			return err
 		}
 	}
@@ -183,6 +207,35 @@ func (c *ColdTier) restoreUpload(ctx context.Context, root *os.Root, sha string)
 		return err
 	}
 	return nil
+}
+
+// keepLocalPrefix validates the retained prefix and drops any bytes written
+// after its last durable offset. A completed upload may already be a blob.
+func (c *ColdTier) keepLocalPrefix(ctx context.Context, nas, local uploadState) error {
+	f, err := os.OpenFile(c.hot.uploadPath(local.SHA256), os.O_RDWR, 0)
+	if missing(err) && local.Offset == local.Size {
+		blob, err := os.Open(c.hot.blobPath(local.SHA256))
+		if err != nil {
+			return err
+		}
+		defer blob.Close()
+		return matchUploadPrefix(ctx, blob, nas, local)
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := matchUploadPrefix(ctx, f, nas, local); err != nil {
+		return err
+	}
+	info, err := f.Stat()
+	if err != nil || info.Size() == local.Offset {
+		return err
+	}
+	if err := f.Truncate(local.Offset); err != nil {
+		return err
+	}
+	return f.Sync()
 }
 
 func matchUploadPrefix(ctx context.Context, src io.Reader, short, long uploadState) error {

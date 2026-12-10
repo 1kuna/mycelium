@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mycelium/v7/contract"
@@ -36,6 +37,8 @@ type ColdTier struct {
 	clock       contract.Clock
 	pending     map[string]coldCopy
 	locks       [256]sync.Mutex // only cold maintenance takes these
+	restoring   atomic.Bool
+	uploads     sync.Map // legacy digests awaiting handback
 	open        func() (*os.Root, error)
 	disk        func(*os.Root) (uint64, uint64, error)
 	flush       func(*os.Root, string) error
@@ -115,15 +118,17 @@ func (c *ColdTier) find(sha string, size int64) (*os.File, os.FileInfo, bool, er
 	}
 	defer root.Close()
 	path := blobPath("", sha)
-	if c.hot.restoring.Load() {
-		if _, err := root.Lstat(path + ".expired"); !missing(err) {
-			return nil, nil, err == nil, err
+	if c.restoring.Load() {
+		if _, err := root.Lstat(path + ".expired"); err == nil {
+			return nil, nil, true, nil
+		} else if !missing(err) {
+			return nil, nil, false, unavailable()
 		}
 	}
 	f, err := root.Open(path)
 	if err != nil {
-		// The index says the queue accepted these bytes. A missing cold
-		// name needs investigation or a retry, never a new upload offset.
+		// The index says the queue accepted these bytes. Readers need
+		// to distinguish a lost cold copy from an unknown digest.
 		return nil, nil, false, unavailable()
 	}
 	info, err := f.Stat()
@@ -137,16 +142,21 @@ func (c *ColdTier) find(sha string, size int64) (*os.File, os.FileInfo, bool, er
 // Run drives the tier independently of queue state, expiry, and uploads.
 func (c *ColdTier) Run(ctx context.Context, paused func() bool) {
 	for ctx.Err() == nil {
-		if err := c.restoreUploads(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("queue: upload restoration deferred: %v", err)
-		} else if !paused() {
+		restoreErr := c.restoreUploads(ctx)
+		if ctx.Err() == nil && !paused() {
 			count, bytes, err := c.demote(ctx, paused)
 			if count > 0 {
 				log.Printf("queue: cold tier demoted %d verified blobs (%d content bytes)", count, bytes)
+				if restoreErr != nil {
+					restoreErr = c.restoreUploads(ctx)
+				}
 			}
 			if err != nil && ctx.Err() == nil {
 				log.Printf("queue: cold tier deferred: %v", err)
 			}
+		}
+		if restoreErr != nil && ctx.Err() == nil {
+			log.Printf("queue: upload restoration deferred: %v", restoreErr)
 		}
 		select {
 		case <-ctx.Done():
@@ -226,6 +236,13 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 	}
 	defer src.Close()
 	path := blobPath("", ref.SHA256)
+	if c.restoring.Load() {
+		// Keep a fresh hot copy authoritative over any legacy tombstone
+		// while the cutover still consults the old expiry markers.
+		if _, err := root.Lstat(path + ".expired"); !missing(err) {
+			return false, false, err
+		}
+	}
 	current, err := root.Lstat(path)
 	if err != nil && !missing(err) {
 		return false, false, err

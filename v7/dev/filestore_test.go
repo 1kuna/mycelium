@@ -6,13 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"mycelium/v7/api"
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 )
 
 func TestQueueFileStoreConfigurationSurvivesRestart(t *testing.T) {
@@ -27,7 +30,11 @@ func TestQueueFileStoreConfigurationSurvivesRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := QueueConfig{DB: db, Clock: contract.NewFakeClock(time.Now()), FileStore: c}
+	const credential = "file-store-test"
+	cfg := QueueConfig{
+		DB: db, Clock: contract.NewFakeClock(time.Now()), FileStore: c,
+		API: api.Options{Token: credential},
+	}
 	q, err := NewQueue(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -50,6 +57,7 @@ func TestQueueFileStoreConfigurationSurvivesRestart(t *testing.T) {
 	// A bare mountpoint must not prevent the database/control loop from
 	// starting or turn a file-backed submission into an unknown digest.
 	cfg.FileStore.Mount = filepath.Dir(shared)
+	cfg.FileStore.Migrate = true
 	q, err = NewQueue(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -67,15 +75,40 @@ func TestQueueFileStoreConfigurationSurvivesRestart(t *testing.T) {
 		t.Fatalf("outage must defer file-backed submit: %v", err)
 	}
 
-	// A new upload still publishes durably beside the database. The old
-	// mounted-primary implementation refused this during an outage.
-	newData := "new bytes during outage"
-	newRef := contract.FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(newData))), SizeBytes: int64(len(newData))}
-	if err := q.Blobs.Put(ctx, strings.NewReader(newData), newRef); err != nil {
+	// Re-stage the same bytes through the worker's transfer against the real
+	// queue API. The cold-only copy is indexed but the share is unavailable.
+	server := httptest.NewServer(q.Handler)
+	defer server.Close()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/api/files/blobs/"+ref.SHA256, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	hot := filepath.Join(local, "blobs", newRef.SHA256[:2], newRef.SHA256)
-	if got, err := os.ReadFile(hot); err != nil || string(got) != newData {
+	req.Header.Set("Authorization", "Bearer "+credential)
+	res, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("cold-only GET during outage = %d", res.StatusCode)
+	}
+
+	source := filepath.Join(t.TempDir(), "input")
+	if err := os.WriteFile(source, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	uploadCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if got, err := files.NewTransfer(server.URL, credential, server.Client()).Put(uploadCtx, f); err != nil || got != ref {
+		t.Fatalf("upload indexed bytes during outage: %v, %v", got, err)
+	}
+	hot := filepath.Join(local, "blobs", ref.SHA256[:2], ref.SHA256)
+	if got, err := os.ReadFile(hot); err != nil || string(got) != data {
 		t.Fatalf("new hot upload has %q, %v", got, err)
 	}
 }

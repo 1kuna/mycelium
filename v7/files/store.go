@@ -40,7 +40,6 @@ type Store struct {
 	refused    func(stage, remedy string, bytes uint64)
 	reused     func(context.Context, contract.FileRef) (bool, error)
 	disk       func(string) (free, total uint64, err error)
-	restoring  atomic.Bool
 	need       atomic.Uint64 // most recent attainable admission demand
 	pressure   chan struct{}
 
@@ -476,6 +475,10 @@ func (s *Store) readUpload(sha string) (uploadState, error) {
 	lock := &s.states[shardNumber(sha)]
 	lock.Lock()
 	defer lock.Unlock()
+	return s.readUploadLocked(sha)
+}
+
+func (s *Store) readUploadLocked(sha string) (uploadState, error) {
 	path := s.statePath(sha)
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -496,12 +499,16 @@ func decodeUpload(data []byte, sha string) (uploadState, error) {
 }
 
 func (s *Store) writeUpload(st uploadState) error {
+	return s.writeUploadAt(st, time.Time{})
+}
+
+func (s *Store) writeUploadAt(st uploadState, modified time.Time) error {
 	lock := &s.states[shardNumber(st.SHA256)]
 	lock.Lock()
 	defer lock.Unlock()
 	path := s.statePath(st.SHA256)
 	data, _ := json.Marshal(st)
-	if err := writeAtomic(path, data); err != nil {
+	if err := writeAtomicAt(path, data, modified); err != nil {
 		s.unsynced.Store(path, true)
 		return err
 	}
@@ -664,9 +671,6 @@ func (s *Store) finishUpload(st uploadState) error {
 // expireUploads drops sessions that made no progress since before. An idle
 // upload session expires; the client uploads the original again.
 func (s *Store) expireUploads(before time.Time) {
-	if s.restoring.Load() {
-		return
-	}
 	states, _ := s.uploads()
 	for _, st := range states {
 		_, release, ok := s.tryWriter(context.Background(), st.SHA256)
