@@ -224,7 +224,9 @@ type Sample struct {
 	Pools          []Pool          `json:"pools"`
 	FreeCPUs       float64         `json:"free_cpus"`
 
-	DarwinJobsUnavailable int `json:"darwin_jobs_unavailable,omitempty"` // accounts withheld until cleanup or repair
+	// One entry per macOS job account withheld for cleanup or repair. A
+	// zero ref is a withheld account with no known attempt.
+	DarwinJobsUnavailable []AttemptRef `json:"darwin_jobs_unavailable,omitempty"`
 
 	Disk          []DiskVolume     `json:"disk"`
 	RetiredCaches []RetiredCache   `json:"retired_caches,omitempty"`

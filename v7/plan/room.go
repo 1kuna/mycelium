@@ -75,7 +75,7 @@ type holder struct {
 
 func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	m := &machine{v: mv, pools: map[string]*pool{}, unified: mv.Inventory.Kind.MemoryLayout == "unified",
-		jobSlots: max(0, mv.Inventory.DarwinJobSlots-max(0, mv.Sample.DarwinJobsUnavailable)), disk: math.MaxInt64, diskCeil: math.MaxInt64}
+		jobSlots: max(0, mv.Inventory.DarwinJobSlots-len(mv.Sample.DarwinJobsUnavailable)), disk: math.MaxInt64, diskCeil: math.MaxInt64}
 	for _, pl := range mv.Sample.Pools {
 		m.pools[pl.Name] = &pool{ceil: clampBytes(pl.Ceiling()), slack: clampBytes(pl.FreeBytes) - clampBytes(pl.ReserveBytes)}
 		m.startHeld = m.startHeld || pl.BlocksStart()
@@ -114,7 +114,9 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 		if h.job != nil && a.Variant >= 0 && a.Variant < len(h.job.v.Variants) {
 			variant = &h.job.v.Variants[a.Variant]
 		}
-		h.jobSlot = m.usesDarwinJobSlot(h.job, variant)
+		// Cleanup can begin before this attempt leaves the queue's ledger.
+		// That account is already withheld, including in preemption estimates.
+		h.jobSlot = m.usesDarwinJobSlot(h.job, variant) && !slices.Contains(mv.Sample.DarwinJobsUnavailable, a.Ref)
 		if h.jobSlot {
 			m.jobSlots--
 		}

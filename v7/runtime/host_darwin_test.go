@@ -753,13 +753,13 @@ func TestDarwinJobSlotWithheldWhenJournalAndMarkerWritesFail(t *testing.T) {
 	if err := os.Remove(path + ".unavailable"); err != nil {
 		t.Fatal(err)
 	}
-	if got := pool.unavailable(); got != 1 {
+	if got := len(pool.unavailable()); got != 1 {
 		t.Fatalf("check-in counted the failed slot as usable: %d unavailable", got)
 	}
 	if err := setDarwinJobAvailability(path, nil); err != nil {
 		t.Fatal(err)
 	}
-	if got := pool.unavailable(); got != 0 {
+	if got := len(pool.unavailable()); got != 0 {
 		t.Fatalf("repaired slot still unavailable: %d unavailable", got)
 	}
 }
@@ -773,8 +773,8 @@ func TestDarwinPoolReusesCleanAccountAndFencesOldCustody(t *testing.T) {
 		t.Skip("requires administrator-provisioned macOS job accounts")
 	}
 	runner := New(Config{Installed: true})
-	if slots, unavailable := runner.(*Runner).DarwinJobSlots(); slots != len(pool.uids) || unavailable != 0 {
-		t.Fatalf("reported %d job accounts with %d unavailable for roster of %d", slots, unavailable, len(pool.uids))
+	if slots, unavailable := runner.(*Runner).DarwinJobSlots(); slots != len(pool.uids) || len(unavailable) != 0 {
+		t.Fatalf("reported %d job accounts with %d unavailable for roster of %d", slots, len(unavailable), len(pool.uids))
 	}
 	first := spec(t, `
 set -eu

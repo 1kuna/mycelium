@@ -883,16 +883,27 @@ func TestDarwinJobSlotsAreSharedByPlainAttemptsOnly(t *testing.T) {
 	if startOf(p, b.ID) != nil || startOf(p, sandboxed.ID) == nil {
 		t.Fatalf("the running attempt did not reserve its account: %+v", p.Starts)
 	}
+	m.Inventory.DarwinJobSlots = 2
+	m.Sample.DarwinJobsUnavailable = []contract.AttemptRef{{}}
+	p = planChecked(t, snapshot([]contract.MachineView{m}, a, b, sandboxed))
+	if startOf(p, b.ID) != nil {
+		t.Fatalf("a holder and a separately quarantined account should fill the pool: %+v", p.Starts)
+	}
+	m.Sample.DarwinJobsUnavailable = []contract.AttemptRef{m.Running[0].Ref}
+	p = planChecked(t, snapshot([]contract.MachineView{m}, a, b, sandboxed))
+	if startOf(p, b.ID) == nil || startOf(p, sandboxed.ID) == nil {
+		t.Fatalf("a retiring holder should be counted once, leaving its sibling slot free: %+v", p.Starts)
+	}
 
 	m = node("mac", 8, 32)
 	m.Inventory.Kind.OS = "darwin"
 	m.Inventory.Sandbox = []string{"seatbelt"}
-	m.Inventory.DarwinJobSlots, m.Sample.DarwinJobsUnavailable = 1, 1
+	m.Inventory.DarwinJobSlots, m.Sample.DarwinJobsUnavailable = 1, []contract.AttemptRef{{}}
 	p = planChecked(t, snapshot([]contract.MachineView{m}, b, sandboxed))
 	if startOf(p, b.ID) != nil || startOf(p, sandboxed.ID) == nil {
 		t.Fatalf("a quarantined account should hold only the plain job: %+v", p.Starts)
 	}
-	m.Sample.DarwinJobsUnavailable = 0
+	m.Sample.DarwinJobsUnavailable = nil
 	p = planChecked(t, snapshot([]contract.MachineView{m}, b, sandboxed))
 	if startOf(p, b.ID) == nil {
 		t.Fatalf("a repaired account should allow the waiting plain job: %+v", p.Starts)

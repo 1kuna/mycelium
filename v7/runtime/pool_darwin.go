@@ -25,7 +25,7 @@ const (
 
 // A journal or marker write can fail on a full volume. Keep the refusal
 // visible to check-in even when the filesystem can't record it.
-var darwinSlotsUnavailable sync.Map // lease path -> true
+var darwinSlotsUnavailable sync.Map // lease path -> contract.AttemptRef
 
 // The roster is installed by the administrator. Only the worker can write
 // leases, and one lease covers the whole account, including across exec and
@@ -37,6 +37,7 @@ type darwinJobPool struct {
 
 type darwinJobLease struct {
 	Key        string
+	Ref        contract.AttemptRef
 	Root       string
 	Temp       string
 	Worker     int
@@ -86,23 +87,27 @@ func darwinPool() (*darwinJobPool, error) {
 	return pool, nil
 }
 
-func (r *Runner) DarwinJobSlots() (total, unavailable int) {
+func (r *Runner) DarwinJobSlots() (int, []contract.AttemptRef) {
 	if !r.cfg.Installed {
-		return 0, 0
+		return 0, nil
 	}
 	pool, err := darwinPool()
 	if err != nil || pool == nil {
-		return 0, 0
+		return 0, nil
 	}
 	return len(pool.uids), pool.unavailable()
 }
 
-func (pool *darwinJobPool) unavailable() int {
-	unavailable := 0
+func (pool *darwinJobPool) unavailable() []contract.AttemptRef {
+	var unavailable []contract.AttemptRef
 	for _, uid := range pool.uids {
 		path := pool.leasePath(uid)
-		if _, err := readDarwinJobLease(path); err != nil || darwinJobUnavailable(path) {
-			unavailable++
+		if lease, err := readDarwinJobLease(path); err != nil || darwinJobUnavailable(path) {
+			ref := lease.Ref
+			if failed, ok := darwinSlotsUnavailable.Load(path); ok && ref == (contract.AttemptRef{}) {
+				ref = failed.(contract.AttemptRef)
+			}
+			unavailable = append(unavailable, ref)
 		}
 	}
 	return unavailable
@@ -155,7 +160,7 @@ func darwinJobUnavailable(path string) bool {
 func setDarwinJobAvailability(path string, failure error) error {
 	marker := path + ".unavailable"
 	if failure != nil {
-		darwinSlotsUnavailable.Store(path, true)
+		darwinSlotsUnavailable.LoadOrStore(path, contract.AttemptRef{})
 		return errors.Join(failure, os.WriteFile(marker, nil, 0600))
 	}
 	if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -208,7 +213,7 @@ func (pool *darwinJobPool) acquire(p *plan) error {
 			if err != nil {
 				return err
 			}
-			lease := darwinJobLease{Key: rand.Text(), Root: root, Temp: temp, Worker: worker, WorkerBorn: born}
+			lease := darwinJobLease{Key: rand.Text(), Ref: p.Ref, Root: root, Temp: temp, Worker: worker, WorkerBorn: born}
 			if err := writeDarwinJobLease(path, lease); err != nil {
 				return setDarwinJobAvailability(path, err)
 			}
@@ -261,10 +266,12 @@ func darwinAccountUnavailable(failures error) error {
 }
 
 func retireDarwinJobLease(path string, uid uint32, lease darwinJobLease) error {
-	darwinSlotsUnavailable.Store(path, true)
 	err := resetDarwinJob(uid, lease)
 	if err == nil {
 		err = os.Remove(path)
+	}
+	if err != nil {
+		darwinSlotsUnavailable.Store(path, lease.Ref)
 	}
 	return setDarwinJobAvailability(path, err)
 }

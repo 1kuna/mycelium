@@ -816,8 +816,10 @@ func (w *worker) checkin() contract.Checkin {
 	inv := w.inventory
 	w.mu.Unlock()
 	ready, cached := w.cfg.Envs.Ready(inv), w.cfg.Stager.Cached()
-	unavailable := 0
-	if runner, ok := w.cfg.Runner.(interface{ DarwinJobSlots() (int, int) }); ok {
+	var unavailable []contract.AttemptRef
+	if runner, ok := w.cfg.Runner.(interface {
+		DarwinJobSlots() (int, []contract.AttemptRef)
+	}); ok {
 		inv.DarwinJobSlots, unavailable = runner.DarwinJobSlots()
 	}
 	w.mu.Lock()
