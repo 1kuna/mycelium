@@ -467,6 +467,44 @@ func TestCustodyRejectsLedgerlessReinstall(t *testing.T) {
 	}
 }
 
+func TestRejectedReplacementLedgerDoesNotDelayFailover(t *testing.T) {
+	e := newEnv(t)
+	inv := inventory
+	c := contract.Checkin{Machine: "m1", Session: "s1", Ledger: "original", LedgerComplete: true, Inventory: &inv}
+	send := func() (contract.CheckinReply, error) {
+		c.Sample = contract.Sample{At: e.clock.Now(), Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}, FreeCPUs: 8}
+		return e.q.Checkin(e.ctx, c)
+	}
+	j := e.submit(spec("failover"))
+	if _, err := send(); err != nil {
+		t.Fatal(err)
+	}
+	e.tick()
+	r, err := send()
+	original := find(r, contract.ActStart)
+	if err != nil || original == nil {
+		t.Fatalf("missing original offer: %+v, %v", r, err)
+	}
+	c.Attempts = []contract.AttemptReport{running(original.Ref)}
+	if _, err := send(); err != nil {
+		t.Fatal(err)
+	}
+	c.Session, c.PreviousSession, c.Ledger = "new", "s1", "replacement"
+	c.Attempts = nil
+	for range 3 {
+		e.clock.Advance(machineLossGrace / 2)
+		if _, err := send(); code(err) != contract.CodeMachineCustodyMissing {
+			t.Fatalf("a replaced ledger was accepted: %v", err)
+		}
+		e.checkin("m2", "s2")
+		e.tick()
+	}
+	next := find(e.checkin("m2", "s2"), contract.ActStart)
+	if next == nil || next.Ref != (contract.AttemptRef{Job: j.ID, Attempt: original.Ref.Attempt + 1}) || !custodyHeld(e, original.Ref) {
+		t.Fatalf("peer offer/custody after rejected heartbeats: next=%+v original held=%v", next, custodyHeld(e, original.Ref))
+	}
+}
+
 func TestCustodyWaitsForTheBoundSession(t *testing.T) {
 	e := newEnv(t)
 	j := e.submit(spec("one session"))

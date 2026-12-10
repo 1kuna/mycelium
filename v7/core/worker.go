@@ -33,6 +33,7 @@ func (m *machine) allowance() time.Duration {
 type machineContact struct {
 	session  string
 	previous []string
+	ledger   string
 	arrived  time.Time
 }
 
@@ -43,7 +44,7 @@ func (q *Queue) bindContact(m *store.Machine) {
 	if c.session != m.Session {
 		c.arrived = time.Time{}
 	}
-	c.session, c.previous = m.Session, m.Previous
+	c.session, c.previous, c.ledger = m.Session, m.Previous, m.Ledger
 	q.contacts[m.ID] = c
 }
 
@@ -54,7 +55,10 @@ func (q *Queue) noteContact(c contract.Checkin) {
 	q.contactMu.Lock()
 	defer q.contactMu.Unlock()
 	bound, ok := q.contacts[c.Machine]
-	if !ok || c.Session != bound.session && (slices.Contains(bound.previous, c.Session) ||
+	if !ok || bound.ledger != "" && bound.ledger != c.Ledger {
+		return
+	}
+	if c.Session != bound.session && (slices.Contains(bound.previous, c.Session) ||
 		c.PreviousSession == "" || c.PreviousSession != bound.session && !slices.Contains(bound.previous, c.PreviousSession)) {
 		return
 	}
