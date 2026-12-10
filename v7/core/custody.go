@@ -15,13 +15,21 @@ var contactExpired = &contract.Cause{Operation: "machine", Class: "lost", Code: 
 
 func (q *Queue) expireGrant(w *txn, a *store.Attempt) {
 	j := w.jobOr(a.Ref.Job)
+	if a.Resident != nil {
+		replica := w.attemptOr(store.AttemptID(*a.Resident))
+		if replica != nil && (replica.Stop != nil || replica.WorkerStop == contract.StopMemory) {
+			q.endAttempt(w, a, contract.OutcomePlanned, contactExpired, nil)
+			a.ExpiredAt = a.EndedAt
+			return
+		}
+	}
 	if a.Unsent {
 		a.Released = true
 		q.endAttempt(w, a, contract.OutcomePlanned, contactExpired, nil)
 		q.afterRelease(w, a.Ref.Job)
 		return
 	}
-	if j == nil || a.Stop != nil || j.CancelledAt != nil || a.StartedAt != nil && lossExhausted(j) {
+	if j == nil || j.State.Terminal() || a.Stop != nil || j.CancelledAt != nil || chargedOnLoss(a) && lossExhausted(j) {
 		// Settle the current job first, then record expiry so a peer offer
 		// can retire the lost machine's inventory even for an ordered stop.
 		q.endAttempt(w, a, q.stopOutcome(a), contactExpired, nil)
@@ -63,7 +71,7 @@ func (q *Queue) tryRecover(w *txn, a *store.Attempt, r contract.AttemptReport) {
 		return
 	}
 	j := w.jobOr(a.Ref.Job)
-	if j == nil || j.CancelledAt != nil || j.Pause != nil {
+	if j == nil || j.State.Terminal() || j.CancelledAt != nil || j.Pause != nil {
 		return
 	}
 	if j.Attempt != a.Ref.Attempt {

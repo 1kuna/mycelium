@@ -21,7 +21,7 @@ import (
 // MY-52's numbers, alerts, one row per machine, current and paused jobs, and
 // one sentence with its next action in Detail ("SENTENCE; next: ACTION").
 func Status(v contract.View, local *contract.CompactLocal) contract.CompactStatus {
-	out := contract.CompactStatus{Now: v.At, Counts: map[string]int{}, Numbers: numbers(v), Alerts: Alerts(v), Local: local}
+	out := contract.CompactStatus{Pipelines: pipelineStatus(v), Now: v.At, Counts: map[string]int{}, Numbers: numbers(v), Alerts: Alerts(v), Local: local}
 	for _, j := range v.Jobs {
 		switch {
 		case j.State == contract.StatePaused:

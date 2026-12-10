@@ -337,7 +337,7 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 		if g != nil && g(h) {
 			continue
 		}
-		if h.wholeHost || r.wholeHost {
+		if h.wholeHost || r.wholeHost || r.width == 0 && sameResidentStage(r, h) {
 			return nil, false
 		}
 	}
@@ -407,7 +407,7 @@ func cardSets(cards []*device, width int) iter.Seq[[]*device] {
 
 func (m *machine) cardFree(d *device, r *route, g gone) bool {
 	for _, h := range m.holders {
-		if (g == nil || !g(h)) && !contract.SharesDevice(h.wholeDev, r.wholeDev) && slices.Contains(h.devices, d.d.ID) {
+		if (g == nil || !g(h)) && (!contract.SharesDevice(h.wholeDev, r.wholeDev) || sameResidentStage(r, h)) && slices.Contains(h.devices, d.d.ID) {
 			return false
 		}
 	}
@@ -784,4 +784,9 @@ func (p *pass) movableBackfill(r *route, f *fence, start time.Time) bool {
 		}
 	}
 	return true
+}
+
+func sameResidentStage(r *route, h *holder) bool {
+	group := r.j.v.ResidentGroup
+	return group != "" && h.job != nil && h.job.v.ResidentGroup == group
 }

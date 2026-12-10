@@ -389,7 +389,7 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 		}
 		immediate := len(o.victims) > 0
 		for i, h := range o.victims {
-			if !h.backfill && o.causes[i] != contract.StopInteractiveTurn {
+			if !h.backfill && o.causes[i] != contract.StopInteractiveTurn && !p.pipelineStageYield(j, h) {
 				immediate = false
 				break
 			}
@@ -482,6 +482,8 @@ func (p *pass) cause(j *job, h *holder, onlyOne bool) (contract.StopCause, bool)
 	switch {
 	case p.interactiveTurn(j, h):
 		return contract.StopInteractiveTurn, true
+	case p.pipelineStageYield(j, h):
+		return contract.StopRank, true
 	case preemptsLower(j.v.Class) && h.a.Class != j.v.Class && hr.tier > jr.tier:
 		return contract.StopPreempt, true
 	case h.backfill && jr.compare(hr) < 0:
@@ -604,4 +606,12 @@ func (p *pass) stopForMemory() {
 			p.stop(stopOrder(on)[0], contract.StopMemory, "")
 		}
 	}
+}
+
+// Once downstream work arrives, one redundant earlier-stage replica can
+// yield a card. Keep one earlier replica processing to preserve overlap.
+func (p *pass) pipelineStageYield(j *job, h *holder) bool {
+	a, b := j.v, h.job.v
+	return a.Pipeline != "" && a.Pipeline == b.Pipeline && a.Stage > b.Stage &&
+		p.group[a.ResidentGroup] == 0 && p.group[b.ResidentGroup] > 1
 }

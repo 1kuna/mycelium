@@ -241,7 +241,7 @@ func (q *Queue) resume(w *txn, j *store.Job) {
 // grace is a stop's bound: the measured save time plus one control window,
 // or 15 minutes before the first measured save.
 func (q *Queue) grace(j *store.Job, machine string) time.Duration {
-	if !j.Spec.Resumable {
+	if !j.Spec.Resumable && !isReplica(j) {
 		return q.window(machine)
 	}
 	if c := j.Checkpoint; c != nil && c.SaveSeconds > 0 {
@@ -300,14 +300,14 @@ func (q *Queue) leave(w *txn, machine string, now bool) bool {
 	w.machine(machine).Leaving = true
 	waiting := false
 	for id, a := range q.attempts {
-		if a.Machine != machine || !a.Executable() || a.Stop != nil {
+		if a.Resident != nil || a.Machine != machine || !a.Executable() || a.Stop != nil {
 			continue
 		}
 		j := q.jobs[a.Ref.Job]
 		if j == nil {
 			continue
 		}
-		if !j.Spec.Resumable && !now {
+		if !j.Spec.Resumable && !isReplica(j) && !now {
 			waiting = true
 			continue
 		}
@@ -319,7 +319,7 @@ func (q *Queue) leave(w *txn, machine string, now bool) bool {
 // stop commits a move-path stop for one attempt.
 func (q *Queue) stop(w *txn, a *store.Attempt, cause contract.StopCause) {
 	j := w.job(a.Ref.Job)
-	a.Stop = &store.StopOrder{Cause: cause, Save: j.Spec.Resumable, Grace: q.grace(j, a.Machine), At: w.now}
+	a.Stop = &store.StopOrder{Cause: cause, Save: j.Spec.Resumable || isReplica(j), Grace: q.grace(j, a.Machine), At: w.now}
 	if a.Unsent {
 		q.releaseAttempt(w, a, nil)
 		return
@@ -365,7 +365,7 @@ func (q *Queue) SetHostOff(ctx context.Context, r contract.HostOff) (contract.Ho
 			return nil
 		}
 		for id, a := range q.attempts {
-			if a.Machine == r.Machine && a.EndedAt == nil && a.Stop == nil && (r.Device == "" || containsString(a.Devices, r.Device)) {
+			if a.Resident == nil && a.Machine == r.Machine && a.EndedAt == nil && a.Stop == nil && (r.Device == "" || containsString(a.Devices, r.Device)) {
 				q.stop(w, w.attempt(id), contract.StopOff)
 			}
 		}

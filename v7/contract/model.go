@@ -459,22 +459,23 @@ type Snapshot struct {
 }
 
 type MachineView struct {
-	ID          string
-	Version     string // the release the machine's worker last checked in with
-	Inventory   Inventory
-	Sample      Sample
-	Role        string            // node | services | interactive (MY-45, MY-62)
-	Fresh       bool              // a report arrived within its measured check-in allowance
-	Silent      bool              // past the allowance, not yet declared lost
-	Allowance   time.Duration     // measured check-in allowance: bounds waits on this machine's next report
-	Off         string            // non-empty: operator maintenance reason (whole host)
-	DevicesOff  map[string]string // device ID -> reason
-	Lending     bool              // personal: lending switch on and owner away (or MY-72 "on lends fully")
-	Ready       []string          // prepared environment keys, qualified (ReadyKey) and failed (FailedKey) extension variant keys
-	Cached      []string          // input cache keys present
-	Running     []RunningAttempt
-	Reserve     uint64 // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
-	AwaitingRAM bool   // an immediate stop needs a newer memory reading
+	PipelineProtocol int
+	ID               string
+	Version          string // the release the machine's worker last checked in with
+	Inventory        Inventory
+	Sample           Sample
+	Role             string            // node | services | interactive (MY-45, MY-62)
+	Fresh            bool              // a report arrived within its measured check-in allowance
+	Silent           bool              // past the allowance, not yet declared lost
+	Allowance        time.Duration     // measured check-in allowance: bounds waits on this machine's next report
+	Off              string            // non-empty: operator maintenance reason (whole host)
+	DevicesOff       map[string]string // device ID -> reason
+	Lending          bool              // personal: lending switch on and owner away (or MY-72 "on lends fully")
+	Ready            []string          // prepared environment keys, qualified (ReadyKey) and failed (FailedKey) extension variant keys
+	Cached           []string          // input cache keys present
+	Running          []RunningAttempt
+	Reserve          uint64 // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
+	AwaitingRAM      bool   // an immediate stop needs a newer memory reading
 
 	Prewarm            bool // worker supports environment builds outside a grant
 	PublicEnvironments bool // worker can retain read-only public environments for ephemeral jobs
@@ -501,6 +502,8 @@ type RunningAttempt struct {
 
 // JobView is one schedulable job as the planner sees it.
 type JobView struct {
+	Pipeline        string // pipeline submission owning this resident worker
+	ResidentGroup   string // one replica of this stage per card (or CPU host)
 	ID              string
 	Project         string
 	Class           string // production | interactive | deadline | experiment | ci | test | batch | rollout | eval

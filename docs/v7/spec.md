@@ -117,6 +117,8 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
 - A job is a plain command (`myce run -- CMD`), an adapter entry in the
   project's `.mycelium/adapter.yaml`, a batch YAML (`myce submit`), or a
   registered extension. All lower to one wire `Spec`.
+- A [resident pipeline](pipelines.md) is a keyed job submission with ordered
+  stage recipes, resident attempts and one durable execution per task-stage.
 - A job states needs, not hosts: platforms it supports, hard minimums with
   reasons, tools, network, environment lock, targets. A host, device or target
   is named only through one reasoned `advanced.pin` (MY-27, MY-31, MY-69).
@@ -356,6 +358,8 @@ maintenance:
   on a reachable machine from the last accepted save. A check-in from the
   bound session or its successor counts as contact at arrival. Successful
   reconciliation updates the sample and exchanges directives.
+  Resident pipeline task leases use the same deadline and reconcile
+  [lease by lease](custody-model.md#pipeline-task-leases).
 - **Restart safety**: the queue persists custody before it confirms anything.
   The listener gives workers the full custody window to report. A restarted
   worker adopts, cleans or reports unresolved custody before taking new work.
@@ -584,7 +588,7 @@ status codes and error codes. Specifics a writer can miss:
 
 ### 3.3 Job spec
 
-- The wire form is `contract.Spec` exactly (the r6.77 JSON field set). The
+- The wire form is `contract.Spec`. The
   test `TestSpecDecodesDocumentedExamples` pins it to the documented examples.
 - `diagnostics.reports` (`[{path, format}]`) is accepted as r6.77 accepted
   it. r6.77 kept each report file when the command failed (and parsed its
@@ -600,7 +604,8 @@ status codes and error codes. Specifics a writer can miss:
   `contract.Advanced`. YAML is strict: one document, at most 1 MiB, unknown
   fields refused. `needs.platform` takes `cuda|xpu|metal|cpu|fake|any`, a
   `{required: [...]}` or a `{preferred: [...]}`. YAML `pieces:` lowers to wire
-  `fan_out`.
+  `fan_out`. Batch YAML and the wire form also accept [`pipeline`](pipelines.md),
+  with ordered stage recipes and per-task immutable bindings.
 - Adapter file: `docs/adapter.md` is the format reference and
   `internal/authoring` the r6.77 behaviour. Package `author` must lower every
   entry r6.77 accepts to the same wire spec, so content-derived submission

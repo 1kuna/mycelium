@@ -71,6 +71,12 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 	if r.reading == nil {
 		r.reading = w.sample.MemoryAtStop(a.ref)
 	}
+	if a.launch.Pipeline != nil {
+		// Task commits are the checkpoint. Ask the resident to exit at a
+		// safe point even though it has no checkpoint publisher.
+		r.save = r.save || !r.wall && r.cause != contract.StopMemory
+		r.kill = r.kill || r.wall && a.stop != nil
+	}
 	switch {
 	case a.letGo || a.phase == contract.PhaseExited || a.phase == contract.PhaseReleased || a.phase == contract.PhaseRefused:
 		return
@@ -209,7 +215,7 @@ func (w *worker) ownerRule(s contract.Sample) {
 				continue
 			}
 			a.phase, a.frozenAt = contract.PhaseRunning, time.Time{}
-		case a.phase == contract.PhaseFrozen && a.launch.Resumable && pause > 0 && now.Sub(a.frozenAt) >= pause:
+		case a.phase == contract.PhaseFrozen && (a.launch.Resumable || a.launch.Pipeline != nil) && pause > 0 && now.Sub(a.frozenAt) >= pause:
 			w.haltLocked(a, stopReq{cause: contract.StopOwner, save: true})
 		}
 	}

@@ -330,7 +330,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		Node: n, API: cfg.API, Runner: runner, Prober: cfg.Prober,
 		Envs:     env.New(filepath.Join(n.CacheRoot, "environments"), sweeper, runner),
 		Stager:   stager,
-		Transfer: cfg.Transfer, Sweeper: sweeper, Collect: files.Collect,
+		Transfer: cfg.Transfer, Sweeper: sweeper, Collect: files.Collect, CollectTask: files.CollectTask,
 		Publish: func(ref contract.AttemptRef, dir, session string) worker.Publisher {
 			return files.NewPublisher(cfg.Transfer, cfg.API, n.Host, session, dir, ref)
 		},

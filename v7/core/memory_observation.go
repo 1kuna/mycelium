@@ -18,6 +18,9 @@ import (
 // isolation) while leaving out per-piece inputs, upstream files and piece
 // arguments. Changing the command or environment produces a new sibling key.
 func siblingRecipe(s contract.Spec) contract.WorkKey {
+	if s.AuthoringOrigin == "pipeline_replica" {
+		return "sibling:" + pipelineRecipe(s)
+	}
 	if s.ExtensionDigest != "" && len(s.ExtensionCheck) > 0 {
 		// A check measures the check, not the extension's work.
 		return contract.WorkKey("extension-check:" + s.ExtensionDigest)
@@ -84,6 +87,9 @@ func isWorkRecipe(k contract.WorkKey) bool {
 // memoryRecipe identifies the actual execution and frozen inputs of a job
 // or piece. Scheduling metadata and first-run size hints leave it unchanged.
 func memoryRecipe(s contract.Spec) contract.WorkKey {
+	if s.AuthoringOrigin == "pipeline_replica" {
+		return "recipe:" + pipelineRecipe(s)
+	}
 	run, execution := s.Run, s.Execution
 	if execution != nil {
 		run = contract.RunSpec{}
@@ -262,4 +268,11 @@ func (q *Queue) loadObservations(tx *store.Tx) error {
 		q.obs = append(q.obs, o)
 		return nil
 	})
+}
+
+// The maximum configured batch shape scopes conservative whole-replica
+// observations. The estimator already scopes those observations by backend.
+func pipelineRecipe(s contract.Spec) contract.WorkKey {
+	s.Name, s.Class, s.Priority = "", "", ""
+	return contract.WorkKey(store.Fingerprint(s))
 }

@@ -294,37 +294,59 @@ func TestStopWithSavePublishesFinalAfterExit(t *testing.T) {
 // A saving job that doesn't exit within its grace is killed; an XPU attempt
 // is cooperative and isn't.
 func TestKillAfterGrace(t *testing.T) {
-	for _, xpu := range []bool{false, true} {
-		h := newHarness(t)
-		h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable, func(l *contract.Launch) {
-			if xpu {
-				l.Variant.Target.Platform, l.Variant.Cards = "xpu", 1
+	for _, tc := range []struct {
+		name          string
+		xpu, pipeline bool
+	}{{name: "saving CPU"}, {name: "saving XPU", xpu: true}, {name: "resident CPU", pipeline: true}, {name: "resident XPU", xpu: true, pipeline: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			if tc.pipeline {
+				h.w.cfg.API = idlePipelineAPI{h.api}
+				h.w.cfg.CollectTask = files.CollectTask
 			}
-		})}})
-		h.cycle()
-		h.until(h.phase(ref1, contract.PhaseRunning), false)
-		h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Save: true, Grace: 10 * time.Second, Cause: contract.StopLeave}}})
-		h.cycle()
-		h.clock.Advance(9 * time.Second)
-		p := h.runner.proc(0)
-		if _, killed, _, _ := p.state(); killed != 0 {
-			t.Fatal("killed inside the grace")
-		}
-		h.clock.Advance(time.Second)
-		if xpu {
-			time.Sleep(20 * time.Millisecond)
-			if _, killed, _, _ := p.state(); killed != 0 {
-				t.Fatal("XPU attempt killed")
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				if tc.pipeline {
+					l.Pipeline = &contract.PipelineLaunch{PipelineBatch: contract.PipelineBatch{Protocol: 1, MaxItems: 1}}
+				} else {
+					resumable(l)
+				}
+				if tc.xpu {
+					l.Variant.Target.Platform, l.Variant.Cards = "xpu", 1
+				}
+			})}})
+			h.cycle()
+			h.until(h.phase(ref1, contract.PhaseRunning), false)
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Save: true, Grace: 10 * time.Second, Cause: contract.StopLeave}}})
+			h.cycle()
+			h.clock.Advance(9 * time.Second)
+			p := h.runner.proc(0)
+			if term, killed, _, _ := p.state(); term != 1 || killed != 0 {
+				t.Fatalf("inside the grace: terminate %d, kill %d", term, killed)
 			}
-			continue
-		}
-		h.until(func() bool { _, k, _, _ := p.state(); return k == 1 }, false)
-		h.until(func() bool { _, ok := h.api.result(); return ok }, false)
-		if res, _ := h.api.result(); res.Outcome != contract.OutcomePlanned {
-			t.Fatalf("result: %+v", res)
-		}
+			h.clock.Advance(time.Second)
+			if tc.xpu {
+				time.Sleep(20 * time.Millisecond)
+				if _, killed, _, _ := p.state(); killed != 0 {
+					t.Fatal("XPU attempt killed")
+				}
+				return
+			}
+			h.until(func() bool { _, k, _, _ := p.state(); return k == 1 }, false)
+			h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+			if res, _ := h.api.result(); res.Outcome != contract.OutcomePlanned {
+				t.Fatalf("result: %+v", res)
+			}
+		})
 	}
 }
+
+type idlePipelineAPI struct{ *fakeAPI }
+
+func (idlePipelineAPI) PullPipeline(context.Context, contract.PipelinePull) (contract.PipelineLeases, error) {
+	return contract.PipelineLeases{}, nil
+}
+
+func (idlePipelineAPI) PipelineDeletion(context.Context, contract.PipelineDeletion) error { return nil }
 
 // Cancellation wins over an earlier planned stop.
 func TestCancelWinsOverStop(t *testing.T) {
@@ -1213,14 +1235,40 @@ func TestCheckpointFloorMissing(t *testing.T) {
 
 // Wall time ends the attempt as the job's fault.
 func TestWallTime(t *testing.T) {
-	h := newHarness(t)
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.WallTime = time.Hour })}})
-	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseRunning), false)
-	h.clock.Advance(time.Hour)
-	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
-	if res, _ := h.api.result(); res.Outcome != contract.OutcomeJobFault || res.Cause.Code != "wall_time_exceeded" {
-		t.Fatalf("result: %+v", res)
+	for _, tc := range []struct {
+		name    string
+		moving  bool
+		outcome contract.Outcome
+		code    string
+	}{
+		{name: "ordinary", outcome: contract.OutcomeJobFault, code: "wall_time_exceeded"},
+		{name: "resident during a move", moving: true, outcome: contract.OutcomePlanned, code: string(contract.StopPreempt)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			if tc.moving {
+				h.w.cfg.API = idlePipelineAPI{h.api}
+				h.w.cfg.CollectTask = files.CollectTask
+			}
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				l.WallTime = time.Minute
+				if tc.moving {
+					l.Pipeline = &contract.PipelineLaunch{PipelineBatch: contract.PipelineBatch{Protocol: 1, MaxItems: 1}}
+				}
+			})}})
+			h.cycle()
+			h.until(h.phase(ref1, contract.PhaseRunning), false)
+			if tc.moving {
+				h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop,
+					Save: true, Grace: 2 * time.Minute, Cause: contract.StopPreempt}}})
+				h.cycle()
+			}
+			h.clock.Advance(time.Minute)
+			h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+			if res, _ := h.api.result(); res.Outcome != tc.outcome || res.Cause.Code != tc.code {
+				t.Fatalf("result: %+v", res)
+			}
+		})
 	}
 }
 

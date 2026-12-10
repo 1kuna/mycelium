@@ -81,8 +81,10 @@ func status(ctx context.Context, s stdio, args []string) error {
 		return err
 	}
 	state, sentence, next := fleetSummary(view)
-	_, err = fmt.Fprintf(s.out, "%s: %s.\nnext: %s\n", state, sentence, next)
-	return err
+	if _, err := fmt.Fprintf(s.out, "%s: %s.\nnext: %s\n", state, sentence, next); err != nil {
+		return err
+	}
+	return printPipelines(s.out, view.Pipelines)
 }
 
 // jobHistory reads through the first page's high-water mark, so a busy job

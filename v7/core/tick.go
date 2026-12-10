@@ -81,7 +81,8 @@ func (q *Queue) tickMachines(w *txn) []machineLoss {
 			delete(deadlines, id)
 		}
 	}
-	for id, a := range q.attempts {
+	for id := range q.attempts {
+		a := w.attemptOr(id)
 		if _, silent := deadlines[a.Machine]; silent && a.Executable() {
 			q.expireGrant(w, w.attempt(id))
 		} else {
@@ -107,10 +108,19 @@ func (q *Queue) tickStops(w *txn) {
 	for id := range q.attempts {
 		a := w.attemptOr(id)
 		s := a.Stop
-		if s == nil || s.Kill || !a.Executable() || a.Target.Platform == "xpu" {
+		if s == nil || s.Kill || !a.Executable() || a.Resident != nil || a.Target.Platform == "xpu" {
 			continue
 		}
-		if w.now.After(s.At.Add(s.Grace + q.window(a.Machine))) {
+		// An offline replica may see its first stop directive on reconnect.
+		// Give it a chance to take SIGTERM before escalating at the queue.
+		from := s.At
+		if isReplica(q.jobs[a.Ref.Job]) && s.Cause != contract.StopMemory {
+			if s.AcknowledgedAt == nil {
+				continue
+			}
+			from = *s.AcknowledgedAt
+		}
+		if w.now.After(from.Add(s.Grace + q.window(a.Machine))) {
 			wa := w.attempt(id)
 			k := *wa.Stop
 			k.Kill = true
@@ -129,10 +139,14 @@ func (q *Queue) tickJobs(w *txn) {
 			// its pieces with it.
 			q.resume(w, w.job(id))
 		case len(j.Children) > 0:
+		case isTask(j):
+			if j.State == contract.StateQueued && j.Spec.Deadline != nil && !w.now.Before(*j.Spec.Deadline) {
+				q.finish(w, w.job(id), contract.StateFailed, "pipeline_task_deadline", "task deadline expired; resubmit with a deadline that allows the stage to finish")
+			}
 		case j.State == contract.StateQueued && q.specRefusals[id] != nil:
 			refusal := q.specRefusals[id]
 			q.finish(w, w.job(id), contract.StateFailed, refusal.Code, refusal.Message+"; fix and resubmit")
-		case j.State == contract.StateQueued && j.Spec.GiveUpAt != nil && !w.now.Before(*j.Spec.GiveUpAt):
+		case !isReplica(j) && j.State == contract.StateQueued && j.Spec.GiveUpAt != nil && !w.now.Before(*j.Spec.GiveUpAt):
 			q.finish(w, w.job(id), contract.StateFailed, "give_up_at_reached", "give-up time reached while still queued")
 		case q.startMissed(w, j):
 			q.finish(w, w.job(id), contract.StateFailed, "start_deadline_exceeded", "production start deadline exceeded")
@@ -152,11 +166,11 @@ func (q *Queue) tickJobs(w *txn) {
 // so one built before the cutoff and delayed past it, by a queue restart
 // or the network, never fails an on-time start.
 func (q *Queue) startMissed(w *txn, j *store.Job) bool {
-	if j.StartBy == nil || j.Starts > 0 || j.State != contract.StateQueued && j.State != contract.StateRunning {
+	cutoff := startBy(j, w.now)
+	if cutoff == nil || j.Starts > 0 || j.State != contract.StateQueued && j.State != contract.StateRunning {
 		return false
 	}
-	cutoff := *startBy(j, w.now)
-	if !w.now.After(cutoff) {
+	if !w.now.After(*cutoff) {
 		return false
 	}
 	a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}))
@@ -167,7 +181,7 @@ func (q *Queue) startMissed(w *txn, j *store.Job) bool {
 		return false
 	}
 	m := q.machines[a.Machine]
-	return m == nil || m.sample.At.After(cutoff)
+	return m == nil || m.sample.At.After(*cutoff)
 }
 
 // prune drops expired change-log entries, job logs and completion records.

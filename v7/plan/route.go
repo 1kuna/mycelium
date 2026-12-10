@@ -158,6 +158,10 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 	if r.ruled = ruleOut(j.v, v, m); r.ruled != "" {
 		return r
 	}
+	if j.v.Pipeline != "" && m.v.PipelineProtocol != contract.PipelineProtocol {
+		r.ruled = "worker has not advertised pipeline protocol 1"
+		return r
+	}
 	r.sizeHost()
 	switch ram := m.pools["ram"]; {
 	case ram != nil && r.host > m.ramCapacity():

@@ -43,22 +43,23 @@ type attempt struct {
 	envKeys []string // holds acquired by this worker process
 
 	// Guarded by worker.mu.
-	rec           record
-	phase         contract.AttemptPhase
-	mainAt        *time.Time // when the command itself began (Process.Started); nil until it has
-	cause         *contract.Cause
-	proc          contract.Process
-	stop          *stopReq
-	frozenAt      time.Time
-	reading       contract.AttemptReading
-	progress      *contract.ProgressReport
-	checkpoint    *contract.FileCheckpoint
-	settled       bool // the queue has the result
-	cleaning      bool // end has begun: nothing reads the attempt's files any more
-	letGo         bool // stale, slept or released while held: clean, then forget
-	keepReport    bool // report "released" until a check-in acknowledges it
-	releaseOnce   sync.Once
-	recoveredHold func() // environment hold while an unadopted tree may still exist
+	rec                            record
+	phase                          contract.AttemptPhase
+	mainAt                         *time.Time // when the command itself began (Process.Started); nil until it has
+	cause                          *contract.Cause
+	proc                           contract.Process
+	stop                           *stopReq
+	frozenAt                       time.Time
+	reading                        contract.AttemptReading
+	progress                       *contract.ProgressReport
+	checkpoint                     *contract.FileCheckpoint
+	settled                        bool // the queue has the result
+	cleaning                       bool // end has begun: nothing reads the attempt's files any more
+	letGo                          bool // stale, slept or released while held: clean, then forget
+	keepReport                     bool // report "released" until a check-in acknowledges it
+	releaseOnce                    sync.Once
+	recoveredHold                  func() // environment hold while an unadopted tree may still exist
+	pipelineFault, pipelineDrained bool
 }
 
 func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
@@ -150,7 +151,11 @@ func (w *worker) life(a *attempt) {
 		res = w.launch(a)
 	}
 	if res == nil && a.proc != nil {
-		exit, ok := w.supervise(a)
+		supervise := w.supervise
+		if a.launch.Pipeline != nil {
+			supervise = w.supervisePipeline
+		}
+		exit, ok := supervise(a)
 		if !ok {
 			return
 		}
@@ -165,6 +170,9 @@ func (w *worker) life(a *attempt) {
 			}
 		}
 		w.mu.Unlock()
+		if a.launch.Pipeline != nil && a.rec.Custody != nil {
+			w.publishExitedPipeline(a)
+		}
 		w.deliver(a, *res)
 	}
 	if w.ctx.Err() != nil {
@@ -206,6 +214,11 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	}
 	if err := w.cfg.Sweeper.Need(a.launchCtx, a.dirs.Root, l.Variant.MinScratch); err != nil {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "storage_full", Code: "disk_headroom"}, err)
+	}
+	if l.Pipeline != nil {
+		if err := os.Mkdir(filepath.Join(a.dirs.Root, pipelineDir), 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+			return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}, err)
+		}
 	}
 	sp, err := openSpool(a.dirs.Root)
 	if err != nil {
@@ -544,6 +557,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		stop = &copy
 	}
 	reading := a.reading
+	pipelineFault, pipelineDrained := a.pipelineFault, a.pipelineDrained
 	res := w.baseResult(a)
 	res.Run = w.clock.Now().Sub(a.rec.StartedAt)
 	w.mu.Unlock()
@@ -579,6 +593,10 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		if exit.Cause.Class == "host" {
 			res.Outcome = contract.OutcomeHostFault
 		}
+	case a.launch.Pipeline != nil && (pipelineFault || !pipelineDrained):
+		res.Outcome, res.Cause = contract.OutcomeHostFault, &contract.Cause{Operation: "run", Class: "host", Code: "pipeline_replica_exited", Reason: "resident command exited before the mailbox drained; check stage protocol and worker logs"}
+	case a.launch.Pipeline != nil && exit.Code == 0 && !exit.Signaled:
+		res.Outcome, res.Success = contract.OutcomeAccepted, true
 	case exit.Code == 0 && !exit.Signaled:
 		res.Outcome, res.Success = contract.OutcomeAccepted, true
 		outputs, cause, err := w.uploadOutputs(a)
@@ -913,6 +931,9 @@ func (w *worker) end(a *attempt) {
 	if private && accepted {
 		w.finishDeletion(a)
 		return
+	}
+	if a.launch.Pipeline != nil {
+		w.cleanExitedPipeline(a)
 	}
 	w.mu.Lock()
 	if a.dirs.Root != "" && w.custodyProofs {

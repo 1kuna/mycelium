@@ -12,17 +12,22 @@ import (
 // Job is one job's stored facts. Reasons, status and estimates are never
 // stored; they are computed when asked.
 type Job struct {
-	ID           string            `json:"id"`
-	Spec         contract.Spec     `json:"spec"` // folded and validated; no Advanced
-	WorkRecipe   contract.WorkKey  `json:"-"`    // cached sibling execution identity (command + env)
-	MemoryRecipe contract.WorkKey  `json:"-"`    // cached identity of the immutable spec
-	State        contract.JobState `json:"state"`
-	Revision     uint64            `json:"revision"`
-	Queued       time.Time         `json:"queued"`
-	WaitingSince time.Time         `json:"waiting_since"`
-	Front        int               `json:"front,omitempty"`
-	Fingerprint  string            `json:"fingerprint,omitempty"`
-	Notify       string            `json:"notify,omitempty"` // completion target (--notify)
+	PipelineMember *contract.PipelineMember     `json:"pipeline_member,omitempty"`
+	PipelineLaunch *contract.PipelineLaunch     `json:"pipeline_launch,omitempty"`
+	PipelineTasks  map[string]map[string]string `json:"pipeline_tasks,omitempty"`
+	PipelineNames  []string                     `json:"pipeline_names,omitempty"`
+	PipelineUnits  int                          `json:"pipeline_units,omitempty"`
+	ID             string                       `json:"id"`
+	Spec           contract.Spec                `json:"spec"` // folded and validated; no Advanced
+	WorkRecipe     contract.WorkKey             `json:"-"`    // cached sibling execution identity (command + env)
+	MemoryRecipe   contract.WorkKey             `json:"-"`    // cached identity of the immutable spec
+	State          contract.JobState            `json:"state"`
+	Revision       uint64                       `json:"revision"`
+	Queued         time.Time                    `json:"queued"`
+	WaitingSince   time.Time                    `json:"waiting_since"`
+	Front          int                          `json:"front,omitempty"`
+	Fingerprint    string                       `json:"fingerprint,omitempty"`
+	Notify         string                       `json:"notify,omitempty"` // completion target (--notify)
 
 	Attempt         int       `json:"attempt"`                // current attempt
 	LastGranted     int       `json:"last_granted,omitempty"` // previous high-water if custody returned to an earlier attempt
@@ -105,24 +110,31 @@ type AppProgress struct {
 // Attempt is one grant of a job to a machine session. It stays live until
 // the worker proves exact release.
 type Attempt struct {
-	Ref           contract.AttemptRef              `json:"ref"`
-	Machine       string                           `json:"machine"`
-	Session       string                           `json:"session"`
-	Variant       int                              `json:"variant"`
-	VariantKey    string                           `json:"variant_key"`
-	Target        contract.ExecutionTarget         `json:"target"`
-	Devices       []string                         `json:"devices,omitempty"`
-	Whole         bool                             `json:"whole_devices,omitempty"` // holds its devices whole (contract.SharesDevice)
-	Unsent        bool                             `json:"unsent,omitempty"`        // first start directive has never been sent
-	GrantOrder    int                              `json:"grant_order,omitempty"`   // rank order among grants from one plan
-	Backfill      bool                             `json:"backfill,omitempty"`      // admitted as movable backfill behind a fence
-	Cores         float64                          `json:"cores"`
-	Expected      map[string]uint64                `json:"expected,omitempty"`
-	MemorySources map[string]contract.MemorySource `json:"memory_sources,omitempty"`
-	UnifiedMemory bool                             `json:"unified_memory,omitempty"`
-	Prepare       bool                             `json:"prepare,omitempty"`
-	Class         string                           `json:"class"`
-	Resumable     bool                             `json:"resumable,omitempty"`
+	PipelineTiming     *contract.PipelineTiming         `json:"pipeline_timing,omitempty"`
+	PipelineDispatched bool                             `json:"pipeline_dispatched,omitempty"`
+	PipelineLeases     []contract.AttemptRef            `json:"pipeline_leases,omitempty"`
+	Resident           *contract.AttemptRef             `json:"resident_attempt,omitempty"`
+	WorkerBuild        string                           `json:"worker_build,omitempty"`
+	ModelReadyAt       *time.Time                       `json:"model_ready_at,omitempty"`
+	Drain              bool                             `json:"pipeline_drain,omitempty"`
+	Ref                contract.AttemptRef              `json:"ref"`
+	Machine            string                           `json:"machine"`
+	Session            string                           `json:"session"`
+	Variant            int                              `json:"variant"`
+	VariantKey         string                           `json:"variant_key"`
+	Target             contract.ExecutionTarget         `json:"target"`
+	Devices            []string                         `json:"devices,omitempty"`
+	Whole              bool                             `json:"whole_devices,omitempty"` // holds its devices whole (contract.SharesDevice)
+	Unsent             bool                             `json:"unsent,omitempty"`        // first start directive has never been sent
+	GrantOrder         int                              `json:"grant_order,omitempty"`   // rank order among grants from one plan
+	Backfill           bool                             `json:"backfill,omitempty"`      // admitted as movable backfill behind a fence
+	Cores              float64                          `json:"cores"`
+	Expected           map[string]uint64                `json:"expected,omitempty"`
+	MemorySources      map[string]contract.MemorySource `json:"memory_sources,omitempty"`
+	UnifiedMemory      bool                             `json:"unified_memory,omitempty"`
+	Prepare            bool                             `json:"prepare,omitempty"`
+	Class              string                           `json:"class"`
+	Resumable          bool                             `json:"resumable,omitempty"`
 
 	GrantedAt         time.Time                    `json:"granted_at"`
 	StartedAt         *time.Time                   `json:"started_at,omitempty"`
@@ -154,13 +166,14 @@ func (a *Attempt) Executable() bool { return a.EndedAt == nil && a.ExpiredAt == 
 
 // StopOrder is a committed stop through the one move path.
 type StopOrder struct {
-	Cause        contract.StopCause `json:"cause"`
-	Save         bool               `json:"save,omitempty"`
-	Grace        time.Duration      `json:"grace,omitempty"`
-	At           time.Time          `json:"at"`
-	For          string             `json:"for,omitempty"`
-	Kill         bool               `json:"kill,omitempty"`
-	RAMAtReserve bool               `json:"ram_at_reserve,omitempty"` // a planner memory move used a measured RAM shortage
+	AcknowledgedAt *time.Time         `json:"acknowledged_at,omitempty"` // first resident check-in acknowledging the stop
+	Cause          contract.StopCause `json:"cause"`
+	Save           bool               `json:"save,omitempty"`
+	Grace          time.Duration      `json:"grace,omitempty"`
+	At             time.Time          `json:"at"`
+	For            string             `json:"for,omitempty"`
+	Kill           bool               `json:"kill,omitempty"`
+	RAMAtReserve   bool               `json:"ram_at_reserve,omitempty"` // a planner memory move used a measured RAM shortage
 }
 
 // Submission binds (project, submission_key) to one job, or reserves the key

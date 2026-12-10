@@ -56,6 +56,9 @@ func (q *Queue) planPass() error {
 	if learned && q.cfg.Learn != nil {
 		q.estimator, q.estAt = est, n
 	}
+	if err := q.syncPipelineReplicas(); err != nil {
+		return err
+	}
 	snap := q.snapshot()
 	if est != nil {
 		fillEstimates(&snap, est)
@@ -74,6 +77,9 @@ func (q *Queue) snapshot() contract.Snapshot {
 	running := map[string][]contract.RunningAttempt{}
 	current := map[string]*contract.RunningAttempt{}
 	for _, a := range q.attempts {
+		if a.Resident != nil {
+			continue
+		}
 		j := q.jobs[a.Ref.Job]
 		ra := contract.RunningAttempt{Ref: a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected,
 			StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Stopping: q.stopping(a), Resumable: a.Resumable, Backfill: a.Backfill, LastSave: a.LastSave, Class: a.Class}
@@ -100,11 +106,26 @@ func (q *Queue) snapshot() contract.Snapshot {
 		s.Machines = append(s.Machines, q.machineView(m, now, running[m.rec.ID]))
 	}
 	slices.SortFunc(s.Machines, func(a, b contract.MachineView) int { return compare(a.ID, b.ID) })
+	queues := q.stageQueues()
 	for _, j := range q.jobs {
+		if isTask(j) {
+			continue
+		}
+		if isReplica(j) && j.State == contract.StateQueued {
+			p := q.jobs[j.PipelineMember.Pipeline]
+			d := queues[*j.PipelineMember]
+			if p == nil || p.State == contract.StatePaused || d.ready <= d.runs || pipelineRoom(p, *j.PipelineMember, queues) == 0 {
+				continue
+			}
+		}
 		if len(j.Children) > 0 {
 			continue // a fan-out parent runs only through its pieces
 		}
-		s.Jobs = append(s.Jobs, q.jobView(j, current[j.ID]))
+		view := q.jobView(j, current[j.ID])
+		if isReplica(j) {
+			view.GroupLimit = max(1, queues[*j.PipelineMember].ready)
+		}
+		s.Jobs = append(s.Jobs, view)
 	}
 	slices.SortFunc(s.Jobs, func(a, b contract.JobView) int { return compare(a.ID, b.ID) })
 	return s
@@ -127,7 +148,8 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		elapsed, silentAfter = now.Sub(q.openedAt), machineLossGrace
 	}
 	v := contract.MachineView{
-		ID: m.rec.ID, Version: m.rec.Version, Inventory: m.rec.Inventory, Sample: m.sample, Role: m.rec.Inventory.Role,
+		PipelineProtocol: m.pipelineProtocol,
+		ID:               m.rec.ID, Version: m.rec.Version, Inventory: m.rec.Inventory, Sample: m.sample, Role: m.rec.Inventory.Role,
 		Fresh: !m.lost && !m.lastSeen.IsZero() && elapsed <= allowance, Silent: m.lost || elapsed > silentAfter, Allowance: allowance,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: m.awaitingRAM(m.sample),
 		Prewarm: m.prewarm, PublicEnvironments: m.publicEnvironments, Environments: m.environments,
@@ -165,6 +187,13 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 		v.Group, v.GroupLimit = p.ID, p.Spec.FanOut.MaxConcurrency
 	}
 	v.Allowed = q.allowedMachines(s)
+	if isReplica(j) {
+		m := j.PipelineMember
+		v.Stage, v.Pipeline, v.ResidentGroup = m.Index, m.Pipeline, m.Pipeline+"/"+m.Stage
+		v.Group = v.ResidentGroup
+		// The durable task ledger is already a portable checkpoint.
+		v.Resumable = true
+	}
 	v.PinHost, v.PinDevice = pinsOf(s)
 	for p := j; p.Spec.After != nil; {
 		v.Stage++
@@ -249,7 +278,7 @@ func (q *Queue) apply(p contract.Plan) error {
 			a := &store.Attempt{
 				Ref: contract.AttemptRef{Job: j.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
 				Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, kind), Target: v.Target.On(kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
-				Expected: st.Expected, MemorySources: st.MemorySources, GrantOrder: order, Unsent: true, Backfill: st.Backfill, UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: j.Spec.Class, Resumable: j.Spec.Resumable, GrantedAt: w.now,
+				Expected: st.Expected, MemorySources: st.MemorySources, GrantOrder: order, Unsent: true, Backfill: st.Backfill, UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: j.Spec.Class, Resumable: j.Spec.Resumable || isReplica(j), WorkerBuild: m.rec.Version, GrantedAt: w.now,
 			}
 			w.attempts[store.AttemptID(a.Ref)] = a
 			wj.State = contract.StateRunning
@@ -261,7 +290,7 @@ func (q *Queue) apply(p contract.Plan) error {
 		for _, sp := range p.Stops {
 			j := q.jobs[sp.Ref.Job]
 			wa := w.attempt(store.AttemptID(sp.Ref))
-			wa.Stop = &store.StopOrder{Cause: sp.Cause, Save: sp.Save && j.Spec.Resumable, Grace: sp.Grace,
+			wa.Stop = &store.StopOrder{Cause: sp.Cause, Save: sp.Save && (j.Spec.Resumable || isReplica(j)), Grace: sp.Grace,
 				At: w.now, For: sp.For, RAMAtReserve: sp.Cause == contract.StopMemory}
 			if wa.Unsent {
 				q.releaseAttempt(w, wa, nil)
@@ -275,7 +304,7 @@ func (q *Queue) apply(p contract.Plan) error {
 			}
 		}
 		for id, j := range q.jobs {
-			if j.Spec.Class != "production" || j.StartBy == nil || j.Spec.StartBy != nil || j.Starts > 0 {
+			if isReplica(j) || j.Spec.Class != "production" || j.StartBy == nil || j.Spec.StartBy != nil || j.Starts > 0 {
 				continue // only a relative window, until the command starts
 			}
 			cur := w.jobOr(id)

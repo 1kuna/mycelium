@@ -1,0 +1,491 @@
+package scenario
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+func pipelineSpec(n int, first contract.Spec, second *contract.Spec) contract.Spec {
+	first.Outputs = map[string]string{"out": "file"}
+	first.WorkerData = contract.WorkerDataEphemeral
+	batch := contract.PipelineBatch{Protocol: contract.PipelineProtocol, MaxItems: 4, MaxUnits: 6}
+	p := &contract.PipelineSpec{Stages: []contract.PipelineStage{{Name: "first", Job: first, Batch: batch}}}
+	if second != nil {
+		second.Outputs = first.Outputs
+		second.WorkerData = contract.WorkerDataEphemeral
+		p.Stages = append(p.Stages, contract.PipelineStage{Name: "next", Job: *second, Batch: batch,
+			From: map[string]string{"upstream": "out"}})
+	}
+	for i := range n {
+		p.Tasks = append(p.Tasks, contract.PipelineTask{Key: fmt.Sprintf("task-%02d", i), Units: map[string]int{"first": 2}})
+	}
+	return contract.Spec{Name: "pipeline", Project: "proj", Class: "test", Pipeline: p, SubmissionKey: "resident-pipeline"}
+}
+
+func (m *machine) pullPipeline(a contract.AttemptRef) contract.PipelineLeases {
+	m.f.t.Helper()
+	r, err := m.c.PullPipeline(m.f.ctx, contract.PipelinePull{Replica: a, Machine: m.id, Session: m.session,
+		Ready: contract.PipelineReady{Protocol: contract.PipelineProtocol, MaxItems: 4}})
+	if err != nil {
+		m.f.t.Fatal(err)
+	}
+	return r
+}
+
+func (m *machine) completePipeline(a contract.AttemptRef, task contract.PipelineLease, output contract.FileRef, success bool) {
+	m.f.t.Helper()
+	now := m.f.clock.Now()
+	r := contract.AttemptResult{Ref: task.Ref, Machine: m.id, Session: m.session, Success: success,
+		Released: true, StartedAt: &now}
+	if success {
+		r.Outputs = contract.FileManifest{"out": output}
+	} else {
+		r.Outcome = contract.OutcomeJobFault
+		r.Cause = &contract.Cause{Class: "job", Code: "invalid_recording", Reason: "repair the input header and resubmit"}
+	}
+	if err := m.c.Complete(m.f.ctx, r); err != nil {
+		m.f.t.Fatal(err)
+	}
+	if err := m.c.PipelineDeletion(m.f.ctx, contract.PipelineDeletion{
+		Ref: task.Ref, Replica: a, Machine: m.id, Session: m.session, At: now,
+	}); err != nil {
+		m.f.t.Fatal(err)
+	}
+}
+
+func TestPipelineThirtyTasksOneResident(t *testing.T) {
+	f := newFleet(t, smallGPU)
+	m := f.m[f.order[0]]
+	output := f.put("first-stage result")
+	spec := pipelineSpec(30, gpu("first", 4), nil)
+	j := f.submit(spec)
+	if replay := f.submit(spec); replay.ID != j.ID || replay.PipelineTasks["task-00"]["first"] != j.PipelineTasks["task-00"]["first"] {
+		t.Fatal("replay changed pipeline or task identity")
+	}
+	f.until("one resident model load", func() bool { return len(m.running()) == 1 })
+	a := m.running()[0]
+	var completed, largest int
+	for completed < 30 {
+		b := m.pullPipeline(a)
+		if b.Drain || len(b.Tasks) == 0 || completed == 0 && len(b.Tasks) != 1 {
+			t.Fatalf("after %d tasks: %+v", completed, b)
+		}
+		largest = max(largest, len(b.Tasks))
+		// A lost pull response returns the identical attempt; it cannot lease
+		// another batch to this resident while it holds these tasks.
+		if got := m.pullPipeline(a); got.Tasks[0].Ref != b.Tasks[0].Ref || len(got.Tasks) != len(b.Tasks) {
+			t.Fatalf("pull replay reassigned a lease: %+v", got)
+		}
+		for _, task := range b.Tasks {
+			m.completePipeline(a, task, output, true)
+			completed++
+			got := f.job(task.Ref.Job)
+			if got.Resident == nil || *got.Resident != a || !got.WorkerDataDeletions[1].Verified || got.OutputRefs["out"] != output {
+				t.Fatalf("task proof: %+v", got)
+			}
+		}
+		f.step()
+	}
+	if got := m.pullPipeline(a); !got.Drain || len(got.Tasks) != 0 {
+		t.Fatalf("drained replica got %+v", got)
+	}
+	if m.starts != 1 || largest != 3 || f.state(j.ID) != contract.StateSucceeded {
+		t.Fatalf("starts %d, max batch %d, pipeline %s", m.starts, largest, f.state(j.ID))
+	}
+	if err := m.exit(a.Job, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPipelineStageOverlap(t *testing.T) {
+	f := newFleet(t, twoGPU)
+	m := f.m[f.order[0]]
+	output := f.put("verified bytes")
+	stage := sized(gpu("second", 4), 2)
+	stage.ExclusiveDevice = true
+	first := sized(gpu("first", 4), 2)
+	first.ExclusiveDevice = true
+	j := f.submit(pipelineSpec(8, first, &stage))
+	f.until("two first-stage replicas", func() bool { return len(m.running()) == 2 })
+	a := m.running()[0]
+	b := m.pullPipeline(a).Tasks[0]
+	if f.reason(j.PipelineTasks[b.Key]["next"]) != contract.ReasonUpstream {
+		t.Fatal("downstream task became ready before the result")
+	}
+	m.completePipeline(a, b, output, true)
+	f.until("upstream replica yielding a card", func() bool {
+		for _, ref := range m.running() {
+			if m.stopped(ref.Job) != nil {
+				return true
+			}
+		}
+		return false
+	})
+	var continuing contract.AttemptRef
+	for _, ref := range m.running() {
+		if m.stopped(ref.Job) != nil {
+			if err := m.exit(ref.Job, 1, nil); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			continuing = ref
+		}
+	}
+	var downstream contract.AttemptRef
+	f.until("overlapping stages on two cards", func() bool {
+		for _, ref := range m.running() {
+			if f.job(ref.Job).PipelineMember.Stage == "next" {
+				downstream = ref
+			}
+		}
+		return downstream.Job != "" && m.runs(continuing.Job)
+	})
+	lease := m.pullPipeline(downstream).Tasks[0]
+	if lease.Key != b.Key || lease.TaskID != b.Ref.Job || lease.Ref.Job == lease.TaskID || lease.Inputs["upstream"] != output || f.state(j.ID).Terminal() {
+		t.Fatalf("downstream lease: %+v", lease)
+	}
+	m.completePipeline(downstream, lease, output, true)
+}
+
+func TestPipelinePlacesOneReplicaPerCard(t *testing.T) {
+	f := newFleet(t, twoGPU)
+	m := f.m[f.order[0]]
+	f.submit(pipelineSpec(6, sized(gpu("first", 4), 2), nil))
+	f.until("two replicas", func() bool { return len(m.running()) == 2 })
+	a, b := m.running()[0], m.running()[1]
+	da, db := m.attempt(a.Job).launch.Devices, m.attempt(b.Job).launch.Devices
+	if len(da) != 1 || len(db) != 1 || da[0] == db[0] {
+		t.Fatalf("replica grants: %v and %v", da, db)
+	}
+	first, second := m.pullPipeline(a).Tasks, m.pullPipeline(b).Tasks
+	if len(first) != 1 || len(second) != 1 || first[0].Ref == second[0].Ref {
+		t.Fatalf("replica leases: %v and %v", first, second)
+	}
+}
+
+func TestPipelineCPUStageStartsWhileGPUReplicaRuns(t *testing.T) {
+	f := newFleet(t, smallGPU)
+	m := f.m[f.order[0]]
+	second := command("second")
+	second.Needs.MemoryGB = 1
+	j := f.submit(pipelineSpec(8, sized(gpu("first", 4), 2), &second))
+	f.until("first-stage resident", func() bool { return len(m.running()) == 1 })
+	first := m.running()[0]
+	lease := m.pullPipeline(first).Tasks[0]
+	m.checkin() // record the command start and its first sample
+	if got := m.checkin().Period; got != time.Second {
+		t.Fatalf("stable resident check-in takes %s; an eligible next stage can be ready every task", got)
+	}
+	output := f.put("verified bytes")
+	m.completePipeline(first, lease, output, true)
+	f.until("CPU and GPU stages sharing a host", func() bool { return len(m.running()) == 2 })
+	for _, ref := range m.running() {
+		if ref != first {
+			next := m.pullPipeline(ref).Tasks[0]
+			if next.Key != lease.Key || next.Inputs["upstream"] != output || f.state(j.ID).Terminal() {
+				t.Fatalf("unexpected downstream lease: %+v", next)
+			}
+		}
+	}
+}
+
+func TestPipelineTaskFailureKeepsResident(t *testing.T) {
+	f := newFleet(t, smallGPU, cpuBox)
+	m := f.m[f.order[0]]
+	second := command("second")
+	j := f.submit(pipelineSpec(3, gpu("first", 4), &second))
+	f.until("one first-stage replica", func() bool { return len(m.running()) == 1 })
+	a := m.running()[0]
+	bad := m.pullPipeline(a).Tasks[0]
+	m.completePipeline(a, bad, contract.FileRef{}, false)
+	if f.job(j.PipelineTasks[bad.Key]["next"]).DiagnosticCode != "upstream_failed" {
+		t.Fatal("task's own downstream was not failed")
+	}
+	if !f.job(bad.Ref.Job).WorkerDataDeletions[1].Verified {
+		t.Fatal("missing failed task deletion receipt")
+	}
+	output := f.put("other task completed")
+	batch := m.pullPipeline(a)
+	if batch.Drain || len(batch.Tasks) != 2 {
+		t.Fatalf("the same resident must continue: %+v", batch)
+	}
+	for _, task := range batch.Tasks {
+		m.completePipeline(a, task, output, true)
+	}
+	if m.starts != 1 || f.job(j.PipelineTasks[batch.Tasks[0].Key]["next"]).State.Terminal() {
+		t.Fatal("task failure affected other tasks")
+	}
+}
+
+func TestPipelineMoveRequeuesUnfinishedTask(t *testing.T) {
+	f := newFleet(t, smallGPU)
+	m := f.m[f.order[0]]
+	j := f.submit(pipelineSpec(4, gpu("first", 4), nil))
+	f.until("resident", func() bool { return len(m.running()) == 1 })
+	a := m.running()[0]
+	accepted := m.pullPipeline(a).Tasks[0]
+	output := f.put("kept from original attempt")
+	m.completePipeline(a, accepted, output, true)
+	batch := m.pullPipeline(a).Tasks
+	pending := batch[0]
+	m.checkin()
+	oldSession := m.session
+	f.restart()
+	m.restartWorker()
+	m.checkin()
+	if replay := m.pullPipeline(a); !slices.EqualFunc(replay.Tasks, batch, func(a, b contract.PipelineLease) bool { return a.Ref == b.Ref }) {
+		t.Fatalf("restart changed an active lease: %+v", replay)
+	}
+	stale := contract.AttemptResult{Ref: pending.Ref, Machine: m.id, Session: oldSession,
+		Success: true, Released: true, Outputs: contract.FileManifest{"out": output}}
+	var api *contract.APIError
+	if err := f.c.Complete(f.ctx, stale); !errors.As(err, &api) || api.Code != contract.CodeRequestStale {
+		t.Fatalf("previous session accepted output: %v", err)
+	}
+	if _, err := f.node.Queue.SetHostOff(f.ctx, contract.HostOff{Machine: m.id, Off: true, Stop: true, Reason: "scenario move"}); err != nil {
+		t.Fatal(err)
+	}
+	f.until("replica stop", func() bool { return m.stopped(a.Job) != nil })
+	if !m.pullPipeline(a).Drain {
+		t.Fatal("stopping worker received additional tasks")
+	}
+	if err := m.exit(a.Job, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	// A replica that exited before its task cleanup could send a receipt
+	// still proves that task's deletion when its complete tree is removed.
+	ack, err := m.c.Checkin(f.ctx, contract.Checkin{Machine: m.id, Session: m.session, Version: "v7-scenario", Sample: m.sample(),
+		PipelineProtocol: contract.PipelineProtocol, Attempts: []contract.AttemptReport{{Ref: a, Phase: contract.PhaseReleased, PrivateData: true,
+			Deletion: &contract.DeletionReceipt{Machine: m.id, At: f.clock.Now(), Verified: true, Removed: []string{"attempt_tree", "custody_payload"}}}}})
+	if err != nil || len(ack.DeletionAcks) != 1 || !f.job(pending.Ref.Job).WorkerDataDeletions[1].Verified {
+		t.Fatalf("deletion proof did not cover the interrupted task: acks %v, error %v", ack.DeletionAcks, err)
+	}
+	late := contract.AttemptResult{Ref: pending.Ref, Machine: m.id, Session: m.session,
+		Success: true, Released: true, Outputs: contract.FileManifest{"out": output}}
+	if err := f.c.Complete(f.ctx, late); !errors.As(err, &api) || api.Code != contract.CodeRequestStale {
+		t.Fatalf("old lease accepted output: %v", err)
+	}
+	target := f.join(smallGPU, "second")
+	f.until("replacement resident", func() bool { return len(target.running()) == 1 })
+	f.clock.Advance(time.Second)
+	replacement := target.running()[0]
+	for i := 0; i < 4 && !f.state(j.ID).Terminal(); i++ {
+		for _, task := range target.pullPipeline(replacement).Tasks {
+			target.completePipeline(replacement, task, output, true)
+		}
+	}
+	got, retried := f.job(accepted.Ref.Job), f.job(pending.Ref.Job)
+	if f.state(j.ID) != contract.StateSucceeded || got.Attempt != 1 || got.OutputRefs["out"] != output || retried.Attempt != 2 || retried.Losses != 0 {
+		t.Fatalf("move altered accepted work or spent an infrastructure retry: %d, %d, %d", got.Attempt, retried.Attempt, retried.Losses)
+	}
+}
+
+func TestPipelineLeaseLossUsesCustodyDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		grace   time.Duration
+		returns bool
+	}{
+		{"one silent machine", 75 * time.Second, true},
+		{"silent majority", 150 * time.Second, true},
+		{"recovery window ends", 75 * time.Second, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFleet(t, smallGPU, cpuBox)
+			original, peer := f.m[f.order[0]], f.m[f.order[1]]
+			f.submit(pipelineSpec(1, gpu("first", 4), nil))
+			f.until("original resident", func() bool { return len(original.running()) == 1 })
+			resident := original.running()[0]
+			lease := original.pullPipeline(resident).Tasks[0]
+			original.checkin()
+			peer.checkin()
+
+			f.clock.Advance(tc.grace - time.Second)
+			if tc.grace == 75*time.Second {
+				peer.checkin()
+			}
+			f.tick()
+			if got := f.job(lease.Ref.Job); got.State != contract.StateRunning || got.Losses != 0 {
+				t.Fatalf("lease expired before %v: %s, losses %d", tc.grace, got.State, got.Losses)
+			}
+			f.clock.Advance(time.Second)
+			f.tick()
+			if got := f.job(lease.Ref.Job); got.State != contract.StateQueued || got.Losses != 0 || got.ReleaseConfirmed {
+				t.Fatalf("expiry did not suspend the lease and hold custody: %+v", got)
+			}
+
+			result := contract.AttemptResult{Ref: lease.Ref, Machine: original.id, Session: original.session, Released: true,
+				Success: true, Outputs: contract.FileManifest{"out": f.put("recovered output")}}
+			assertPipelineResultCode(t, f.node.Queue.Complete(f.ctx, result), contract.CodeCustodyPending)
+			if !tc.returns {
+				f.clock.Advance(75 * time.Second)
+				assertPipelineResultCode(t, f.node.Queue.Complete(f.ctx, result), contract.CodeRequestStale)
+				if got := f.job(lease.Ref.Job); got.State != contract.StateQueued || got.Losses != 1 || got.ReleaseConfirmed {
+					t.Fatalf("recovery timeout did not settle the lease: %+v", got)
+				}
+				return
+			}
+			f.restart()
+			original.restartWorker()
+			reportPipelineCustody(t, original, resident, contract.PhaseRecovering, false)
+			result.Session = original.session
+			assertPipelineResultCode(t, f.node.Queue.Complete(f.ctx, result), contract.CodeCustodyPending)
+			reportPipelineCustody(t, original, resident, contract.PhaseExited, false)
+			if err := f.node.Queue.Complete(f.ctx, result); err != nil {
+				t.Fatal(err)
+			}
+			if got := f.job(lease.Ref.Job); got.State != contract.StateSucceeded || got.Attempt != lease.Ref.Attempt || got.Losses != 0 {
+				t.Fatalf("exit proof did not recover the same lease: %+v", got)
+			}
+			if got := f.job(resident.Job); got.ReleaseConfirmed {
+				t.Fatal("accepting a task result released the process grant")
+			}
+		})
+	}
+}
+
+func TestPipelineReplacementFencesOnlyItsLease(t *testing.T) {
+	f := newFleet(t, smallGPU, smallGPU)
+	original, peer := f.m[f.order[0]], f.m[f.order[1]]
+	spec := pipelineSpec(3, gpu("first", 4), nil)
+	spec.Class = "production"
+	j := f.submit(spec)
+	f.until("two residents", func() bool {
+		return len(original.running()) == 1 && len(peer.running()) == 1
+	})
+	resident, replacement := original.running()[0], peer.running()[0]
+	output := f.put("accepted output")
+	committed := original.pullPipeline(resident).Tasks[0]
+	original.completePipeline(resident, committed, output, true)
+	batch := original.pullPipeline(resident).Tasks
+	if len(batch) != 2 {
+		t.Fatalf("want two sibling leases, got %+v", batch)
+	}
+	original.checkin()
+	original.online = false
+	f.clock.Advance(75 * time.Second)
+	peer.checkin()
+	f.tick()
+
+	// This resident was already running. Only a task lease is offered here.
+	newLease := peer.pullPipeline(replacement).Tasks[0] // first pull commits exactly one lease
+	idx := slices.IndexFunc(batch, func(task contract.PipelineLease) bool { return task.Ref.Job == newLease.Ref.Job })
+	if idx < 0 || newLease.Ref.Attempt != batch[idx].Ref.Attempt+1 {
+		t.Fatalf("expected replacement of one of %+v, got %v", batch, newLease.Ref)
+	}
+	old, sibling := batch[idx], batch[1-idx]
+	late := contract.AttemptResult{Ref: old.Ref, Machine: original.id, Session: original.session, Released: true,
+		Success: true, Outputs: contract.FileManifest{"out": f.put("late output")}}
+	// The peer need not finish, or even receive the pull reply, to fence old.
+	assertPipelineResultCode(t, f.node.Queue.Complete(f.ctx, late), contract.CodeRequestStale)
+	if got := f.job(old.Ref.Job); got.Losses != 1 || got.InfrastructureRetries != 1 {
+		t.Fatalf("replacement did not settle exactly one loss: %+v", got)
+	}
+	f.restart()
+	original.restartWorker()
+	reportPipelineCustody(t, original, resident, contract.PhaseRunning, true)
+
+	late.Session = original.session
+	assertPipelineResultCode(t, original.c.Complete(f.ctx, late), contract.CodeRequestStale)
+	replay := late
+	replay.Ref = committed.Ref
+	assertPipelineResultCode(t, original.c.Complete(f.ctx, replay), contract.CodeRequestStale)
+	original.completePipeline(resident, sibling, output, true)
+	peer.completePipeline(replacement, newLease, output, true)
+	if got := f.job(sibling.Ref.Job); f.state(j.ID) != contract.StateSucceeded || got.Attempt != sibling.Ref.Attempt || got.Losses != 0 {
+		t.Fatalf("replacement interfered with a sibling lease: %+v", got)
+	}
+}
+
+func reportPipelineCustody(t *testing.T, m *machine, resident contract.AttemptRef, phase contract.AttemptPhase, live bool) {
+	t.Helper()
+	reply, err := m.c.Checkin(m.f.ctx, contract.Checkin{Machine: m.id, Session: m.session, PreviousSession: m.prev,
+		Sample: m.sample(), PipelineProtocol: contract.PipelineProtocol,
+		Attempts: []contract.AttemptReport{{Ref: resident, Phase: phase, LiveTree: live}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(reply.Stale, resident) {
+		t.Fatalf("replica with an outstanding lease was fenced on %s proof", phase)
+	}
+	m.prev = ""
+}
+
+func assertPipelineResultCode(t *testing.T, err error, code string) {
+	t.Helper()
+	if code == contract.CodeRequestStale && errors.Is(err, contract.ErrStale) {
+		return
+	}
+	var api *contract.APIError
+	if !errors.As(err, &api) || api.Code != code {
+		t.Fatalf("expected %s, got %v", code, err)
+	}
+}
+
+func TestPipelineHiddenSpareCannotExpireQueuedTasks(t *testing.T) {
+	f := newFleet(t, smallGPU, cpuBox)
+	m := f.m[f.order[0]]
+	spec := pipelineSpec(5, gpu("first", 4), nil)
+	spec.Class = "production"
+	j := f.submit(spec)
+	f.until("one compatible resident", func() bool { return len(m.running()) == 1 })
+	resident := m.running()[0]
+	output := f.put("task output")
+	m.completePipeline(resident, m.pullPipeline(resident).Tasks[0], output, true)
+	batch := m.pullPipeline(resident).Tasks
+	if len(batch) != 3 {
+		t.Fatalf("expected three active tasks and one queued, got %d active", len(batch))
+	}
+	f.tick()
+	f.clock.Advance(5 * time.Minute)
+	for _, id := range f.order {
+		f.m[id].checkin()
+	}
+	f.tick()
+	for _, lease := range batch {
+		m.completePipeline(resident, lease, output, true)
+	}
+	last := m.pullPipeline(resident).Tasks
+	if len(last) != 1 {
+		t.Fatalf("spare's start window consumed a queued task: %+v", last)
+	}
+	m.completePipeline(resident, last[0], output, true)
+	if f.state(j.ID) != contract.StateSucceeded || m.starts != 1 {
+		t.Fatalf("one resident could not complete the stage: state %s, starts %d", f.state(j.ID), m.starts)
+	}
+}
+
+func TestPipelineRejectsTopLevelHostExclusions(t *testing.T) {
+	f := newFleet(t, smallGPU)
+	spec := pipelineSpec(1, gpu("first", 4), nil)
+	spec.ExcludedMachines = []string{f.order[0]}
+	var api *contract.APIError
+	if _, err := f.c.Submit(f.ctx, spec, ""); !errors.As(err, &api) || api.Code != "pipeline_invalid" || api.Field != "excluded_machines" {
+		t.Fatalf("expected a typed exclusion refusal, got %v", err)
+	}
+}
+
+func TestPipelineMemoryMoveDoesNotChargeTasks(t *testing.T) {
+	f := newFleet(t, smallGPU)
+	m := f.m[f.order[0]]
+	spec := pipelineSpec(1, gpu("first", 4), nil)
+	spec.Class = "production"
+	f.submit(spec)
+	f.until("resident", func() bool { return len(m.running()) == 1 })
+	resident := m.running()[0]
+	lease := m.pullPipeline(resident).Tasks[0]
+	a := m.attempt(resident.Job)
+	if err := m.c.Complete(f.ctx, contract.AttemptResult{Ref: resident, Machine: m.id, Session: m.session, StartedAt: a.began,
+		Released: true, Outcome: contract.OutcomeJobFault, StopKind: contract.StopMemory,
+		Cause: &contract.Cause{Operation: "memory", Class: "job", Code: contract.CauseMemoryOverExpected, RAMAtReserve: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.job(lease.Ref.Job); got.State != contract.StateQueued || got.Losses != 0 || got.InfrastructureRetries != 0 || !got.ReleaseConfirmed {
+		t.Fatalf("replica memory move charged the task: %+v", got)
+	}
+}

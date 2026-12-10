@@ -30,10 +30,11 @@ type CapacityMiss struct {
 }
 
 type HealthReport struct {
-	From     time.Time        `json:"from"`
-	Now      time.Time        `json:"now"`
-	Machines []MachineHealth  `json:"machines"`
-	Webhooks *WebhookFailures `json:"webhooks,omitempty"`
+	Pipelines []PipelineStageStatus `json:"pipelines,omitempty"`
+	From      time.Time             `json:"from"`
+	Now       time.Time             `json:"now"`
+	Machines  []MachineHealth       `json:"machines"`
+	Webhooks  *WebhookFailures      `json:"webhooks,omitempty"`
 }
 
 // WebhookFailures counts obligations still owed after a failed attempt.

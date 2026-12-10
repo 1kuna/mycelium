@@ -45,6 +45,21 @@ func Collect(dir string, outputs map[string]string) ([]string, error) {
 			}
 		}
 	}
+	return collect(root, outputs, inputs)
+}
+
+// CollectTask lists a task's outputs from a separately bound directory
+// inside the replica root. Task inputs are in a sibling directory.
+func CollectTask(replica *os.Root, dir string, outputs map[string]string) ([]string, error) {
+	root, err := replica.OpenRoot(dir)
+	if err != nil {
+		return nil, fail("output_contract", "missing", "", err)
+	}
+	defer root.Close()
+	return collect(root, outputs, nil)
+}
+
+func collect(root *os.Root, outputs map[string]string, inputs map[string]bool) ([]string, error) {
 	decls := make([]string, 0, len(outputs))
 	for d := range outputs {
 		decls = append(decls, d)

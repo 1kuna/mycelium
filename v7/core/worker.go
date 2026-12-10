@@ -116,6 +116,9 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 					continue
 				}
 			}
+			if old.Resident != nil {
+				continue // reconciled by the exact replica report
+			}
 			r, present := reported[id]
 			if old.Session != c.Session {
 				switch {
@@ -131,6 +134,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			a := w.attemptOr(id)
 			if present {
 				q.tryRecover(w, a, r)
+				q.reconcilePipelineLeases(w, w.attemptOr(id), r)
 			} else if d := q.unreported(w, a, &envMachine); d != nil {
 				reply.Directives = append(reply.Directives, *d)
 			}
@@ -149,7 +153,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 					continue // the previous acknowledgement may have been lost
 				}
 			}
-			if a == nil || a.Machine != c.Machine || a.Session != c.Session || a.Unsent {
+			if a == nil || a.Resident != nil || a.Machine != c.Machine || a.Session != c.Session || a.Unsent {
 				reply.Stale = append(reply.Stale, r.Ref)
 				continue
 			}
@@ -190,7 +194,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	}
 	if roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || m.awaitingRAM(m.sample) != m.awaitingRAM(c.Sample) ||
 		!maps.Equal(m.workerStops, workerStops) || !slices.Equal(m.ready, c.Ready) ||
-		m.prewarm != c.Prewarm || m.publicEnvironments != c.PublicEnvironments || !sameEnvironments(m.environments, c.Environments) {
+		m.pipelineProtocol != c.PipelineProtocol || m.prewarm != c.Prewarm || m.publicEnvironments != c.PublicEnvironments || !sameEnvironments(m.environments, c.Environments) {
 		q.kickLocked()
 	}
 	m.workerStops = workerStops
@@ -202,6 +206,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	}
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
 	m.prewarm, m.environments = c.Prewarm, c.Environments
+	m.pipelineProtocol = c.PipelineProtocol
 	m.publicEnvironments = c.PublicEnvironments
 	for _, r := range c.Attempts {
 		if a := q.attempts[store.AttemptID(r.Ref)]; a != nil && a.Session == c.Session && r.ApplicationProgress != nil {
@@ -211,6 +216,14 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	reply.Period = idlePeriod
 	if changed || len(reply.Directives) > 0 || len(reply.Stale) > 0 {
 		reply.Period = busyPeriod
+	} else {
+		for _, r := range c.Attempts {
+			if isReplica(q.jobs[r.Ref.Job]) && q.current(r.Ref, c.Machine, c.Session) != nil {
+				// A task commit can grant another stage on this machine at any boundary.
+				reply.Period = busyPeriod
+				break
+			}
+		}
 	}
 	reply.CustodyProofs = true
 	m.period = reply.Period
@@ -366,6 +379,11 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		q.settleExpiry(w, a)
 	}
 	if a.EndedAt != nil {
+		if recoveryProof(r) && q.replicaHasActiveLease(w, a) {
+			// An offer for the replica job fenced its own result. The tree
+			// can still finish leases that have no replacement of their own.
+			return nil, false
+		}
 		switch r.Phase {
 		case contract.PhaseRecovering:
 			return nil, false // the worker cannot yet signal the tree
@@ -384,6 +402,13 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 	if r.Stopping && (r.StopKind != "" && a.WorkerStop != r.StopKind || a.MemoryAtStop == nil && r.MemoryAtStop != nil) {
 		wa := w.attempt(id)
 		recordWorkerStop(wa, r.StopKind, r.MemoryAtStop)
+		a = wa
+	}
+	if s := a.Stop; s != nil && s.AcknowledgedAt == nil && r.Stopping && r.StopKind == s.Cause && isReplica(q.jobs[a.Ref.Job]) {
+		wa := w.attempt(id)
+		stop := *s
+		stop.AcknowledgedAt = tptr(w.now)
+		wa.Stop = &stop
 		a = wa
 	}
 	if !a.Reported || a.Phase != r.Phase || r.StartedAt != nil && a.StartedAt == nil {
@@ -441,6 +466,9 @@ func (q *Queue) releaseAttempt(w *txn, a *store.Attempt, cause *contract.Cause) 
 		q.fenceMemoryStop(w, a, time.Time{})
 	}
 	a.Released = true
+	if a.EndedAt != nil {
+		q.endPipelineLease(w, a, q.stopOutcome(a), cause)
+	}
 	q.settleExpiry(w, a)
 	q.endAttempt(w, a, q.stopOutcome(a), cause, nil)
 	q.afterRelease(w, a.Ref.Job)
@@ -536,6 +564,9 @@ func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, ready []
 	}
 	for id := range q.attempts {
 		a := w.attemptOr(id)
+		if a.Resident != nil {
+			continue
+		}
 		if a.ExpiredAt != nil && a.Live() && !a.PeerOffered {
 			expired[a.Ref.Job] = append(expired[a.Ref.Job], a)
 		}
@@ -612,7 +643,7 @@ func (m *machine) awaitingRAM(s contract.Sample) bool {
 
 func (q *Queue) stopping(a *store.Attempt) bool {
 	m := q.machines[a.Machine]
-	return a.Stop != nil || !a.Executable() || m != nil && m.workerStops[a.Ref]
+	return a.Drain || a.Stop != nil || !a.Executable() || m != nil && m.workerStops[a.Ref]
 }
 
 // current returns the live, unended current attempt a worker report names.
@@ -623,6 +654,13 @@ func (q *Queue) current(ref contract.AttemptRef, machine, session string) *store
 	if m == nil || m.rec.Session != session || a == nil || j == nil || a.Machine != machine || a.Session != session || !a.Executable() || a.Unsent || j.Attempt != ref.Attempt {
 		return nil
 	}
+	if a.Resident != nil {
+		replica := q.attempts[store.AttemptID(*a.Resident)]
+		if replica == nil || !replica.Live() || replica.Machine != machine || replica.Session != session ||
+			j.CancelledAt != nil || j.State.Terminal() {
+			return nil
+		}
+	}
 	return a
 }
 
@@ -632,7 +670,8 @@ func (q *Queue) publicationFence(ref contract.AttemptRef, machine, session strin
 		return nil
 	}
 	a := q.attempts[store.AttemptID(ref)]
-	if a != nil && a.Machine == machine && a.Session == session && a.ExpiredAt != nil && a.EndedAt == nil {
+	if m := q.machines[machine]; m != nil && m.rec.Session == session &&
+		a != nil && a.Machine == machine && a.Session == session && a.ExpiredAt != nil && a.EndedAt == nil {
 		if !expiryOverdue(a, q.clock.Now()) {
 			return apiErr(503, contract.CodeCustodyPending, "check in to reconcile attempt custody")
 		}
@@ -674,9 +713,16 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 	if statErr != nil {
 		return statErr
 	}
+	a := q.attempts[store.AttemptID(r.Ref)]
+	if (a.Resident != nil || isReplica(q.jobs[r.Ref.Job])) && !r.Released {
+		return fieldErr("pipeline_release_required", "released", "publish the outcome after the task state or resident process tree releases")
+	}
 	return q.tx(func(w *txn) error {
 		a := w.attempt(store.AttemptID(r.Ref))
 		a.Kept, a.Phase = r.Kept, contract.PhaseExited
+		if a.Resident != nil {
+			a.PipelineTiming = r.PipelineTiming
+		}
 		if r.Released {
 			a.Released = true
 		}
@@ -690,6 +736,9 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 		switch {
 		case j.CancelledAt != nil:
 			outcome = contract.OutcomeCancelled
+		case a.Resident != nil && j.Spec.Deadline != nil && !w.now.Before(*j.Spec.Deadline):
+			outcome = contract.OutcomeJobFault
+			r.Cause = &contract.Cause{Class: "job", Operation: "run", Code: "pipeline_task_deadline", Reason: "task deadline expired; resubmit with a deadline that allows the stage to finish"}
 		case r.Success:
 			outcome = contract.OutcomeAccepted
 		case a.Stop != nil && outcome != contract.OutcomeJobFault:
@@ -728,6 +777,9 @@ func reconcileDeletion(tx *store.Tx, c contract.Checkin, r contract.AttemptRepor
 	if a.Deletion == nil {
 		a.Deletion = d
 		if err := tx.PutAttempt(&a); err != nil {
+			return err
+		}
+		if err := reconcilePipelineDeletions(tx, &a); err != nil {
 			return err
 		}
 	}
@@ -829,13 +881,20 @@ func (q *Queue) Sleep(ctx context.Context, n contract.SleepNotice) error {
 	}
 	err := q.tx(func(w *txn) error {
 		for id, a := range q.attempts {
-			if a.Machine == n.Machine && a.Session == n.Session && a.Executable() {
-				a = w.attempt(id)
-				if a.Unsent {
-					a.Released = true
-				}
-				q.endAttempt(w, a, contract.OutcomePlanned, &contract.Cause{Operation: "machine", Class: "sleep"}, nil)
+			if a.Resident != nil || a.Machine != n.Machine || a.Session != n.Session || !a.Executable() {
+				continue
 			}
+			a = w.attempt(id)
+			if a.Unsent {
+				a.Released = true
+			} else if isReplica(q.jobs[a.Ref.Job]) {
+				if a.Stop == nil {
+					q.stop(w, a, contract.StopOwner)
+				}
+				q.endPipelineLease(w, a, contract.OutcomePlanned, &contract.Cause{Operation: "machine", Class: "sleep"})
+				continue
+			}
+			q.endAttempt(w, a, contract.OutcomePlanned, &contract.Cause{Operation: "machine", Class: "sleep"}, nil)
 		}
 		return nil
 	})
@@ -856,8 +915,12 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time) {
 		return
 	}
 	a.StartedAt = tptr(w.now)
+	if a.Resident != nil {
+		a.StartedAt = &at
+	}
 	j := w.job(a.Ref.Job)
-	late := j.Starts == 0 && j.StartBy != nil && at.After(*startBy(j, w.now))
+	cutoff := startBy(j, w.now)
+	late := j.Starts == 0 && cutoff != nil && at.After(*cutoff)
 	j.Starts++
 	delete(j.Refused, a.Machine)
 	w.note(j.ID, "started")
@@ -874,7 +937,7 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, mv *contract.MachineView)
 		Sidecars: s.Run.Sidecars, Devices: a.Devices, WholeDevices: a.Whole, Cores: a.Cores, Expected: a.Expected,
 		SharedInputs: s.SharedInputs, Models: s.ModelSnapshots, Outputs: s.Outputs, KeepOnFailure: s.KeepOnFailure,
 		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData,
-		Extension: q.extensionFor(s), Args: s.Args,
+		Extension: q.extensionFor(s), Args: s.Args, Pipeline: j.PipelineLaunch,
 		OOMScoreAdj: 1000,
 	}
 	if s.Class == "production" {
@@ -883,7 +946,7 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, mv *contract.MachineView)
 	if e := s.Execution; e != nil {
 		l.Command, l.Workdir, l.Env, l.Sidecars = e.Main.Command, e.Main.Workdir, e.Main.Env, e.Sidecars
 	}
-	if j.StartBy != nil && j.Starts == 0 {
+	if j.Starts == 0 {
 		l.StartBy = startBy(j, q.clock.Now())
 	}
 	if vs := q.variants[j.ID]; a.Variant >= 0 && a.Variant < len(vs) {

@@ -37,6 +37,11 @@ func recordLoss(j *store.Job) bool {
 	return exhausted
 }
 
+func chargedOnLoss(a *store.Attempt) bool {
+	// A task lease commits work inside an already running process grant.
+	return a.StartedAt != nil || a.Resident != nil
+}
+
 const usageHalfLife = 24 * time.Hour
 
 // priorityStop reports stops that count toward the two-stop guard.
@@ -79,38 +84,48 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			w.recordCapacity(contract.CapacityMiss{At: w.now, Machine: a.Machine, Job: j.ID, Cause: blocker, Refusal: refusal})
 		}
 	}
-	o := contract.Observation{Job: j.ID, Work: q.work(j), Variant: a.VariantKey, Machine: a.Machine, At: ended, Outcome: outcome}
-	if m := q.machines[a.Machine]; m != nil {
-		o.Platform, o.Fingerprint = m.rec.Inventory.KindFor(a.Target), m.rec.Inventory.Fingerprint
-		var stoppedAt time.Time
+	if isReplica(j) && (cause != contactExpired || a.Released) {
+		leaseOutcome := outcome
+		if a.Stop != nil && a.Stop.Cause == contract.StopMemory || a.WorkerStop == contract.StopMemory ||
+			res != nil && res.StopKind == contract.StopMemory || cause != nil && cause.Code == contract.CauseMemoryOverExpected {
+			leaseOutcome = contract.OutcomePlanned
+		}
+		q.endPipelineLease(w, a, leaseOutcome, cause)
+	}
+	if a.Resident == nil {
+		o := contract.Observation{Job: j.ID, Work: q.work(j), Variant: a.VariantKey, Machine: a.Machine, At: ended, Outcome: outcome}
+		if m := q.machines[a.Machine]; m != nil {
+			o.Platform, o.Fingerprint = m.rec.Inventory.KindFor(a.Target), m.rec.Inventory.Fingerprint
+			var stoppedAt time.Time
+			if res != nil {
+				stoppedAt = res.MemoryStopAt
+			}
+			q.fenceMemoryStop(w, a, stoppedAt)
+		}
 		if res != nil {
-			stoppedAt = res.MemoryStopAt
+			o.Run, o.Setup, o.Staging, o.StagedBytes, o.Peaks, o.CPUCores = res.Run, res.Setup, res.Staging, res.StagedBytes, res.Peaks, res.CPUCores
+			a.Peaks = res.Peaks
+			a.PeakSamples = mergePeakSamples(a.PeakSamples, res.PeakSamples, a.Expected)
+			recordWorkerStop(a, res.StopKind, res.MemoryAtStop)
+			if res.MemoryAtStop != nil && cause != nil && cause.RAMAtReserve {
+				a.MemoryAtStop = res.MemoryAtStop
+			}
+		} else if a.StartedAt != nil {
+			o.Run = ended.Sub(*a.StartedAt)
 		}
-		q.fenceMemoryStop(w, a, stoppedAt)
-	}
-	if res != nil {
-		o.Run, o.Setup, o.Staging, o.StagedBytes, o.Peaks, o.CPUCores = res.Run, res.Setup, res.Staging, res.StagedBytes, res.Peaks, res.CPUCores
-		a.Peaks = res.Peaks
-		a.PeakSamples = mergePeakSamples(a.PeakSamples, res.PeakSamples, a.Expected)
-		recordWorkerStop(a, res.StopKind, res.MemoryAtStop)
-		if res.MemoryAtStop != nil && cause != nil && cause.RAMAtReserve {
-			a.MemoryAtStop = res.MemoryAtStop
+		if len(o.Peaks) > 0 {
+			o.MemoryWork = memoryWork(j)
 		}
-	} else if a.StartedAt != nil {
-		o.Run = ended.Sub(*a.StartedAt)
+		if j.Checkpoint != nil && j.Checkpoint.Attempt == a.Ref.Attempt {
+			o.SaveSeconds = j.Checkpoint.SaveSeconds
+		}
+		stripNonMemoryRAMRaise(&o, a)
+		excludeUnprovenMemoryStop(&o, a)
+		w.obs = append(w.obs, o)
+		q.chargeUsage(w, j.Spec.Project, a, o.Run)
 	}
-	if len(o.Peaks) > 0 {
-		o.MemoryWork = memoryWork(j)
-	}
-	if j.Checkpoint != nil && j.Checkpoint.Attempt == a.Ref.Attempt {
-		o.SaveSeconds = j.Checkpoint.SaveSeconds
-	}
-	stripNonMemoryRAMRaise(&o, a)
-	excludeUnprovenMemoryStop(&o, a)
-	w.obs = append(w.obs, o)
-	q.chargeUsage(w, j.Spec.Project, a, o.Run)
 	if expired {
-		if a.StartedAt != nil && outcome == contract.OutcomeHostFault {
+		if chargedOnLoss(a) && outcome == contract.OutcomeHostFault {
 			recordLoss(j)
 		}
 		return
@@ -161,7 +176,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			return
 		}
 		q.finish(w, j, contract.StateFailed, "command_failed", "the command failed")
-	case outcome == contract.OutcomeHostFault && a.StartedAt != nil:
+	case outcome == contract.OutcomeHostFault && chargedOnLoss(a):
 		j.Cause = cause
 		if recordLoss(j) {
 			q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "infrastructure retries exhausted after "+causeText(cause))
@@ -261,6 +276,9 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 			t = q.pieces[j.ID]
 		}
 		j.PiecesRan = t.ran
+	}
+	if isReplica(j) && state == contract.StateFailed {
+		q.failPipelineStage(w, j)
 	}
 	for _, id := range w.liveChildren(j) {
 		if c := w.job(id); c != nil {
@@ -741,6 +759,8 @@ func (q *Queue) cancel(w *txn, j *store.Job, why string) {
 			wa.Stop = &store.StopOrder{Cause: contract.StopCancel, At: w.now, Grace: q.window(wa.Machine)}
 			if wa.Unsent {
 				q.releaseAttempt(w, wa, nil)
+			} else if wa.Resident != nil {
+				q.endAttempt(w, wa, contract.OutcomeCancelled, nil, nil)
 			}
 		}
 	}
