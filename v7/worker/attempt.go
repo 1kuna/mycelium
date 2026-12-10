@@ -80,8 +80,10 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 
 func (a *attempt) report() contract.AttemptReport {
 	at := a.mainStarted()
-	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause, ApplicationProgress: a.progress}
+	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Started: at != nil, StartedAt: at, Cause: a.cause, ApplicationProgress: a.progress}
 	if a.stop != nil {
+		// A mailbox drain still allows the queue to order a move.
+		r.Stopping = !a.stop.drain
 		r.StopKind, r.MemoryAtStop = a.stop.cause, a.stop.reading
 	}
 	r.PrivateData = a.rec.PrivateData
@@ -573,7 +575,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		res.ExitCode = &code
 	}
 	switch {
-	case stop != nil:
+	case stop != nil && !stop.drain:
 		res.Outcome, res.Cause = stop.outcome(res.Peaks)
 		res.StopKind, res.MemoryAtStop = stop.cause, stop.reading
 		if stop.cause == contract.StopMemory {
@@ -597,6 +599,8 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		res.Outcome, res.Cause = contract.OutcomeHostFault, &contract.Cause{Operation: "run", Class: "host", Code: "pipeline_replica_exited", Reason: "resident command exited before the mailbox drained; check stage protocol and worker logs"}
 	case a.launch.Pipeline != nil && exit.Code == 0 && !exit.Signaled:
 		res.Outcome, res.Success = contract.OutcomeAccepted, true
+	case stop != nil: // a stalled mailbox drain used the planned stop path
+		res.Outcome, res.Cause = stop.outcome(res.Peaks)
 	case exit.Code == 0 && !exit.Signaled:
 		res.Outcome, res.Success = contract.OutcomeAccepted, true
 		outputs, cause, err := w.uploadOutputs(a)
@@ -928,7 +932,9 @@ func (w *worker) end(a *attempt) {
 	keep := !private && (keepFiles(a.rec.Result) || a.rec.Custody != nil && !accepted)
 	w.mu.Unlock()
 	w.cfg.Envs.Release(a.envKeys...)
-	if private && accepted {
+	if private && (accepted || a.launch.Pipeline != nil) {
+		// Whole-tree evidence supersedes task cleanup, even when the
+		// queue fenced the replica's own result.
 		w.finishDeletion(a)
 		return
 	}

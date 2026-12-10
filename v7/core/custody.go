@@ -74,6 +74,13 @@ func (q *Queue) tryRecover(w *txn, a *store.Attempt, r contract.AttemptReport) {
 	if j == nil || j.State.Terminal() || j.CancelledAt != nil || j.Pause != nil {
 		return
 	}
+	if a.Resident != nil {
+		member := j.PipelineMember
+		if p := w.view(member.Pipeline); p == nil || pipelineRoom(p, member.Index, w.view) == 0 {
+			q.settleExpiry(w, w.attempt(store.AttemptID(a.Ref)))
+			return
+		}
+	}
 	if j.Attempt != a.Ref.Attempt {
 		id := store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})
 		if next := w.attemptOr(id); next != nil && next.Executable() {

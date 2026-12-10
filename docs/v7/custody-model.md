@@ -106,9 +106,10 @@ reply is lost. It does not close sibling task fences.
 A returning replica's proof identifies the exact replica attempt. It
 allows the queue to reconcile that replica's outstanding task leases one
 by one. An expired lease can resume under the proving session only if the
-task still has that lease and no replacement lease committed. A live proof
-allows a still-held lease to resume. An exit proof can admit a pending
-result for an exact lease that the replica still owns. A committed task
+task still has that lease, no replacement lease committed, and the downstream
+queue has room for its reservation. A full queue settles the expired lease's
+result fence. A live proof allows a still-held lease to resume. An exit proof
+can admit a pending result for an exact lease that the replica still owns. A committed task
 result or replacement lease stays fenced, including across replica
 recovery. Task output verification rechecks the individual fence before
 commit. Releasing the replica's reservation still requires physical release

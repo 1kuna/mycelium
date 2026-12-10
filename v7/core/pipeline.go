@@ -224,7 +224,7 @@ func pipelineInputName(name string) bool {
 }
 
 type stageQueue struct {
-	ready, runningTasks, runs, queued int
+	ready, runs, queued int
 }
 
 func (q *Queue) stageQueues() map[contract.PipelineMember]stageQueue {
@@ -239,13 +239,11 @@ func (q *Queue) stageQueues() map[contract.PipelineMember]stageQueue {
 		switch {
 		case isTask(j) && taskReady(j):
 			d.ready++
-		case isTask(j) && (j.State == contract.StateRunning || j.State == contract.StateStopping):
-			d.runningTasks++
 		case isReplica(j) && j.State == contract.StateQueued:
 			d.queued++
 		case isReplica(j):
 			a := q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]
-			if a != nil && !q.stopping(a) {
+			if a != nil && !a.Drain && !q.stopping(a) {
 				d.runs++
 			}
 		}
@@ -255,16 +253,20 @@ func (q *Queue) stageQueues() map[contract.PipelineMember]stageQueue {
 }
 
 // A downstream limit counts its ready inputs and upstream in-flight
-// leases, so another replica cannot overshoot it by accepting a batch.
-func pipelineRoom(p *store.Job, stage contract.PipelineMember, queues map[contract.PipelineMember]stageQueue) int {
+// leases. Recovery uses the same count with the transaction's job view.
+func pipelineRoom(p *store.Job, stage int, lookup func(string) *store.Job) int {
 	stages := p.Spec.Pipeline.Stages
-	if stage.Index+1 == len(stages) || stages[stage.Index+1].QueueLimit == 0 {
+	if stage+1 == len(stages) || stages[stage+1].QueueLimit == 0 {
 		return len(p.Children)
 	}
-	room := stages[stage.Index+1].QueueLimit - queues[stage].runningTasks
-	for next, q := range queues {
-		if next.Pipeline == stage.Pipeline && next.Index == stage.Index+1 {
-			return max(0, room-q.ready)
+	room := stages[stage+1].QueueLimit
+	for _, id := range p.Children {
+		if task := lookup(id); task != nil {
+			index := task.PipelineMember.Index
+			if index == stage && (task.State == contract.StateRunning || task.State == contract.StateStopping) ||
+				index == stage+1 && taskReady(task) {
+				room--
+			}
 		}
 	}
 	return max(0, room)
@@ -292,7 +294,7 @@ func (q *Queue) syncPipelineReplicas() error {
 			}
 			recipe := p.Spec.Pipeline.Stages[stage.Index]
 			idle, _ := time.ParseDuration(recipe.IdleTimeout)
-			room := pipelineRoom(p, stage, queues)
+			room := pipelineRoom(p, stage.Index, w.view)
 			for i := d.queued + d.runs; i < min(d.ready, slots, room); i++ {
 				j := &store.Job{ID: newID(), Spec: recipe.Job, PipelineMember: &stage, State: contract.StateQueued, Queued: w.now, WaitingSince: w.now,
 					PipelineLaunch: &contract.PipelineLaunch{PipelineBatch: recipe.Batch, IdleTimeout: idle}}
@@ -354,7 +356,7 @@ func (q *Queue) PullPipeline(ctx context.Context, r contract.PipelinePull) (cont
 		}
 	}
 	reply.Drain = reply.Drain || !unfinished || p.State == contract.StatePaused
-	room := pipelineRoom(p, *member, q.stageQueues())
+	room := pipelineRoom(p, member.Index, func(id string) *store.Job { return q.jobs[id] })
 	if room == 0 && len(reply.Tasks) == 0 {
 		reply.Drain = true
 	}
@@ -506,26 +508,44 @@ func (q *Queue) PipelineDeletion(ctx context.Context, r contract.PipelineDeletio
 	if m == nil || m.rec.Session != r.Session || r.At.IsZero() {
 		return contract.ErrStale
 	}
-	return q.tx(func(w *txn) error {
-		w.extra = append(w.extra, func(tx *store.Tx) error {
-			var a store.Attempt
-			ok, err := tx.Get(store.Attempts, store.AttemptID(r.Ref), &a)
+	id := store.AttemptID(r.Ref)
+	a := q.attempts[id]
+	if a == nil {
+		var row store.Attempt
+		err := q.db.Read(func(tx *store.Tx) error {
+			ok, err := tx.Get(store.Attempts, id, &row)
 			if err != nil {
 				return err
 			}
-			if !ok || a.Machine != r.Machine || a.Resident == nil || *a.Resident != r.Replica || a.EndedAt == nil {
+			if !ok {
 				return contract.ErrStale
 			}
-			if a.Deletion != nil {
-				return nil
-			}
-			a.Deletion = &contract.DeletionReceipt{Machine: r.Machine, At: r.At, Verified: true,
-				Removed: []string{"task_tree", "task_staging"}, Retained: []string{"replica_tree"}}
-			if !a.Released {
-				w.attempts[store.AttemptID(a.Ref)] = &a
-			}
-			return tx.PutAttempt(&a)
+			return nil
 		})
+		if err != nil {
+			return err
+		}
+		a = &row
+	}
+	if a.Machine != r.Machine || a.Resident == nil || *a.Resident != r.Replica || a.EndedAt == nil {
+		return contract.ErrStale
+	}
+	j := q.jobs[r.Ref.Job]
+	release := a.Live() && j != nil && j.CancelledAt != nil
+	if a.Deletion != nil && !release {
+		return nil
+	}
+	return q.tx(func(w *txn) error {
+		lease := *a
+		w.attempts[id] = &lease
+		if lease.Deletion == nil {
+			lease.Deletion = &contract.DeletionReceipt{Machine: r.Machine, At: r.At, Verified: true,
+				Removed: []string{"task_tree", "task_staging"}, Retained: []string{"replica_tree"}}
+		}
+		if release {
+			lease.Released = true
+			q.afterRelease(w, r.Ref.Job)
+		}
 		return nil
 	})
 }
@@ -581,7 +601,7 @@ func (q *Queue) failPipelineStage(w *txn, replica *store.Job) {
 			continue
 		}
 		a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: id, Attempt: other.Attempt}))
-		if a != nil && a.EndedAt == nil && !q.stopping(a) {
+		if a != nil && a.EndedAt == nil && !a.Drain && !q.stopping(a) {
 			return // another resident can still process the stage
 		}
 	}

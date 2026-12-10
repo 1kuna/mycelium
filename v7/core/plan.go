@@ -81,6 +81,8 @@ func (q *Queue) snapshot() contract.Snapshot {
 			continue
 		}
 		j := q.jobs[a.Ref.Job]
+		// The mailbox drain closes task admission. Until a stop starts, the
+		// replica still needs a move directive if the planner needs its room.
 		ra := contract.RunningAttempt{Ref: a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected,
 			StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Stopping: q.stopping(a), Resumable: a.Resumable, Backfill: a.Backfill, LastSave: a.LastSave, Class: a.Class}
 		if a.Stop != nil {
@@ -114,7 +116,7 @@ func (q *Queue) snapshot() contract.Snapshot {
 		if isReplica(j) && j.State == contract.StateQueued {
 			p := q.jobs[j.PipelineMember.Pipeline]
 			d := queues[*j.PipelineMember]
-			if p == nil || p.State == contract.StatePaused || d.ready <= d.runs || pipelineRoom(p, *j.PipelineMember, queues) == 0 {
+			if p == nil || p.State == contract.StatePaused || d.ready <= d.runs || pipelineRoom(p, j.PipelineMember.Index, func(id string) *store.Job { return q.jobs[id] }) == 0 {
 				continue
 			}
 		}

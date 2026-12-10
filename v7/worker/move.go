@@ -30,6 +30,7 @@ type stopReq struct {
 	kill         bool          // kill the tree now
 	grace        time.Duration // bound on save-and-exit; 0 = the measured rule
 	wall         bool          // the job's own wall time ran out
+	drain        bool          // the resident started its own mailbox drain
 	reading      *contract.MemoryStopReading
 	reason       string // a memory stop's pool, footprint, E, free and reserve
 	ramAtReserve bool   // the worker's stop was ordered on a measured shortage
@@ -81,8 +82,8 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 	case a.letGo || a.phase == contract.PhaseExited || a.phase == contract.PhaseReleased || a.phase == contract.PhaseRefused:
 		return
 	case a.stop != nil:
-		if r.cause == contract.StopCancel {
-			a.stop.cause, a.stop.wall, a.stop.reading = contract.StopCancel, false, r.reading
+		if r.cause == contract.StopCancel || a.stop.drain && r.cause != "" {
+			a.stop.cause, a.stop.wall, a.stop.drain, a.stop.reading = r.cause, false, false, r.reading
 		}
 		if r.kill && !a.stop.kill {
 			a.stop.kill = true

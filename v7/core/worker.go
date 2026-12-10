@@ -142,6 +142,18 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		for id, r := range reported {
 			a := w.attemptOr(id)
 			if r.PrivateData && (r.Phase == contract.PhaseReleased && r.Deletion != nil || r.Phase == contract.PhaseExited && a == nil) {
+				// A verified deletion can arrive with the exact release. Commit
+				// the release before reconciling the receipt against history.
+				if a != nil && a.Live() && a.Resident == nil && !a.Unsent && a.Machine == c.Machine && a.Session == c.Session &&
+					r.Phase == contract.PhaseReleased && verifiedDeletion(c.Machine, r.Deletion) {
+					j := w.view(a.Ref.Job)
+					if j == nil {
+						j = q.storedJob(a.Ref.Job)
+					}
+					if isReplica(j) && j.Spec.WorkerData == contract.WorkerDataEphemeral {
+						q.releaseAttempt(w, w.attempt(id), r.Cause)
+					}
+				}
 				w.extra = append(w.extra, func(tx *store.Tx) error {
 					return reconcileDeletion(tx, c, r, &reply)
 				})
@@ -643,7 +655,7 @@ func (m *machine) awaitingRAM(s contract.Sample) bool {
 
 func (q *Queue) stopping(a *store.Attempt) bool {
 	m := q.machines[a.Machine]
-	return a.Drain || a.Stop != nil || !a.Executable() || m != nil && m.workerStops[a.Ref]
+	return a.Stop != nil || !a.Executable() || m != nil && m.workerStops[a.Ref]
 }
 
 // current returns the live, unended current attempt a worker report names.
@@ -762,16 +774,33 @@ func reconcileDeletion(tx *store.Tx, c contract.Checkin, r contract.AttemptRepor
 	if err != nil {
 		return err
 	}
-	if !ok || a.Machine != c.Machine || !a.ResultTransferred || a.Live() {
+	if !ok || a.Machine != c.Machine || a.Live() || a.EndedAt == nil {
 		reply.Stale = append(reply.Stale, r.Ref)
 		return nil
 	}
 	if r.Phase == contract.PhaseExited {
-		reply.Directives = append(reply.Directives, contract.Directive{Ref: r.Ref, Action: contract.ActRelease, ResultAccepted: true})
+		if a.ResultTransferred {
+			reply.Directives = append(reply.Directives, contract.Directive{Ref: r.Ref, Action: contract.ActRelease, ResultAccepted: true})
+		} else {
+			reply.Stale = append(reply.Stale, r.Ref)
+		}
 		return nil
 	}
+	if !a.ResultTransferred {
+		// An ephemeral replica can prove deletion after losing its result
+		// fence, once the exact custodian has released the process grant.
+		var job store.Job
+		ok, err := tx.Get(store.Jobs, a.Ref.Job, &job)
+		if err != nil {
+			return err
+		}
+		if !ok || !isReplica(&job) || job.Spec.WorkerData != contract.WorkerDataEphemeral {
+			reply.Stale = append(reply.Stale, r.Ref)
+			return nil
+		}
+	}
 	d := r.Deletion
-	if !d.Verified || d.Machine != c.Machine || d.At.IsZero() || !slices.Equal(d.Removed, []string{"attempt_tree", "custody_payload"}) {
+	if !verifiedDeletion(c.Machine, d) {
 		return nil
 	}
 	if a.Deletion == nil {
@@ -785,6 +814,10 @@ func reconcileDeletion(tx *store.Tx, c contract.Checkin, r contract.AttemptRepor
 	}
 	reply.DeletionAcks = append(reply.DeletionAcks, r.Ref)
 	return nil
+}
+
+func verifiedDeletion(machine string, d *contract.DeletionReceipt) bool {
+	return d != nil && d.Verified && d.Machine == machine && !d.At.IsZero() && slices.Equal(d.Removed, []string{"attempt_tree", "custody_payload"})
 }
 
 // PublishCheckpoint accepts a generation for the current attempt only,

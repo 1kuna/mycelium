@@ -114,13 +114,13 @@ and atomic rename on the same filesystem.
    failure. Optional UTC `started_at` and `finished_at` dates record application
    milestones. Mycelium reads each result independently while the batch runs.
    Malformed result records fail their own task.
-4. Exit successfully on `drain.json`. A planned move sends SIGTERM even if a
-   task has yet to publish its result. Finish or abandon in-flight work at a
-   safe GPU boundary and exit within the move's save window. XPU residents
-   receive cooperative termination and keep the device until they exit.
-   A crash or emergency
-   stop can replay an uncommitted task-stage execution, so external effects must
-   use its stable task identity for idempotency.
+4. Handle `drain.json` and SIGTERM as requests to exit. A drain writes the
+   marker and sends SIGTERM using the planned move's save window. A planned
+   move can send SIGTERM before a task publishes its result. Finish or
+   abandon in-flight work at a safe GPU boundary and exit within that window.
+   XPU residents receive cooperative termination and keep the device until
+   they exit. A crash or emergency stop can replay an uncommitted task-stage
+   execution, so external effects must use its stable task identity for idempotency.
 
 The replica can reuse read-only recipe dependencies and model state. Every
 task in a batch shares the same process and can access its peers' directories.
@@ -137,6 +137,9 @@ its private tree and data-bearing custody record after exit. That receipt
 also updates each covered task attempt's evidence to `replica_tree` and
 `replica_custody_payload`. A machine that never returns cannot prove
 deletion.
+
+A cancelled task confirms release as soon as its scoped deletion receipt
+is recorded. The resident can still hold the device and process other tasks.
 
 ## Read results
 

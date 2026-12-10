@@ -295,9 +295,14 @@ func TestStopWithSavePublishesFinalAfterExit(t *testing.T) {
 // is cooperative and isn't.
 func TestKillAfterGrace(t *testing.T) {
 	for _, tc := range []struct {
-		name          string
-		xpu, pipeline bool
-	}{{name: "saving CPU"}, {name: "saving XPU", xpu: true}, {name: "resident CPU", pipeline: true}, {name: "resident XPU", xpu: true, pipeline: true}} {
+		name                 string
+		xpu, pipeline, drain bool
+	}{
+		{name: "saving CPU"}, {name: "saving XPU", xpu: true},
+		{name: "resident CPU", pipeline: true}, {name: "resident XPU", xpu: true, pipeline: true},
+		{name: "draining resident CPU", pipeline: true, drain: true},
+		{name: "draining resident XPU", xpu: true, pipeline: true, drain: true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
 			if tc.pipeline {
@@ -313,13 +318,30 @@ func TestKillAfterGrace(t *testing.T) {
 				if tc.xpu {
 					l.Variant.Target.Platform, l.Variant.Cards = "xpu", 1
 				}
+				if tc.drain {
+					l.SaveTime = 5 * time.Second
+				}
 			})}})
 			h.cycle()
 			h.until(h.phase(ref1, contract.PhaseRunning), false)
-			h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Save: true, Grace: 10 * time.Second, Cause: contract.StopLeave}}})
-			h.cycle()
-			h.clock.Advance(9 * time.Second)
 			p := h.runner.proc(0)
+			if tc.drain {
+				root, err := os.OpenRoot(p.dirs.Root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer root.Close()
+				h.w.mu.Lock()
+				a := h.w.attempts[ref1]
+				h.w.mu.Unlock()
+				if err := h.w.drainPipeline(a, root); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Save: true, Grace: 10 * time.Second, Cause: contract.StopLeave}}})
+				h.cycle()
+			}
+			h.clock.Advance(9 * time.Second)
 			if term, killed, _, _ := p.state(); term != 1 || killed != 0 {
 				t.Fatalf("inside the grace: terminate %d, kill %d", term, killed)
 			}
@@ -894,6 +916,42 @@ func TestStaleStopsAndPreserves(t *testing.T) {
 				t.Fatal("a stale attempt sent a result")
 			}
 		})
+	}
+}
+
+func TestStaleEphemeralReplicaReportsVerifiedDeletion(t *testing.T) {
+	h := newHarness(t)
+	h.api.custodyProofs = true
+	h.w.cfg.API = idlePipelineAPI{h.api}
+	h.w.cfg.CollectTask = files.CollectTask
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.Pipeline = &contract.PipelineLaunch{PipelineBatch: contract.PipelineBatch{Protocol: 1, MaxItems: 1}}
+		l.WorkerData = contract.WorkerDataEphemeral
+	})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	root := h.runner.spec(0).Dirs.Root
+	if err := os.WriteFile(filepath.Join(root, "tmp", "shared-copy"), []byte("test data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.api.push(contract.CheckinReply{Stale: []contract.AttemptRef{ref1}})
+	h.cycle()
+	h.api.setOffline(true)
+	h.until(h.phase(ref1, contract.PhaseReleased), false)
+	h.restart()
+	h.api.setOffline(false)
+	h.cycle()
+	r, _ := h.report(ref1)
+	if d := r.Deletion; !r.PrivateData || d == nil || !d.Verified || !slices.Equal(d.Removed, []string{"attempt_tree", "custody_payload"}) {
+		t.Fatalf("fenced replica release lacked a verified deletion receipt: %+v", r)
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatalf("fenced replica tree remains: %v", err)
+	}
+	h.api.push(contract.CheckinReply{DeletionAcks: []contract.AttemptRef{ref1}})
+	h.cycle()
+	if _, err := os.Stat(recordPath(h.root, ref1)); !os.IsNotExist(err) {
+		t.Fatalf("acknowledged deletion left a custody record: %v", err)
 	}
 }
 

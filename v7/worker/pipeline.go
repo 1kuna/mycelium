@@ -66,9 +66,7 @@ func (w *worker) runPipeline(ctx context.Context, a *attempt) error {
 	}
 	defer root.Close()
 	if _, err := root.Lstat(pipelineDir + "/drain.json"); err == nil {
-		w.mu.Lock()
-		a.pipelineDrained = true
-		w.mu.Unlock()
+		w.stopDrainingPipeline(a)
 		return nil
 	}
 	var ready contract.PipelineReady
@@ -434,10 +432,17 @@ func (w *worker) drainPipeline(a *attempt, root *os.Root) error {
 	if err := writePipelineFile(root, "pipeline-drain", pipelineDir+"/drain.json", struct{}{}); err != nil {
 		return err
 	}
-	w.mu.Lock()
-	a.pipelineDrained = true
-	w.mu.Unlock()
+	w.stopDrainingPipeline(a)
 	return nil
+}
+
+func (w *worker) stopDrainingPipeline(a *attempt) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	a.pipelineDrained = true
+	if a.live() && a.stop == nil {
+		w.haltLocked(a, stopReq{save: true, drain: true})
+	}
 }
 
 func (w *worker) awaitPipelineFile(ctx context.Context, a *attempt, name string, out any) error {

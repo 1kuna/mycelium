@@ -426,6 +426,163 @@ func TestPipelineTaskDeadlineFencesLeaseAtLoss(t *testing.T) {
 	assertPipelineResultCode(t, f.node.Queue.Complete(f.ctx, result), contract.CodeRequestStale)
 }
 
+func TestPipelineDrainingResidentMustYieldToProduction(t *testing.T) {
+	gpuHost := xpuHost
+	gpuHost.devices = gpuHost.devices[:1]
+	f := newFleet(t, gpuHost)
+	m := f.m[f.order[0]]
+	stage := gpu("first", 4)
+	stage.Needs.Platform.Required = []string{"xpu"}
+	stage.ExclusiveDevice = true
+	f.submit(pipelineSpec(1, stage, nil))
+	f.until("resident", func() bool { return len(m.running()) == 1 })
+	resident := m.running()[0]
+	m.completePipeline(resident, m.pullPipeline(resident).Tasks[0], f.put("output"), true)
+	if !m.pullPipeline(resident).Drain {
+		t.Fatal("finished stage did not issue a drain")
+	}
+	m.checkin() // The resident stays alive after receiving the drain.
+	production := stage
+	production.Name, production.Class = "urgent", "production"
+	deadline := f.clock.Now().Add(20 * time.Second)
+	production.StartBy = &deadline
+	job := f.submit(production)
+	f.step()
+	stop := m.stopped(resident.Job)
+	if stop == nil || stop.Action != contract.ActStop || stop.Cause != contract.StopPreempt || !stop.Save || stop.Grace <= 0 {
+		t.Fatalf("draining resident did not receive a cooperative move: %+v", stop)
+	}
+	if m.runs(job.ID) {
+		t.Fatal("production got the XPU before exact release")
+	}
+	if err := m.exit(resident.Job, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.until("production start after exact release", m.runsAny(job.ID))
+	if !f.clock.Now().Before(deadline) {
+		t.Fatalf("production missed its start after release: %s", f.state(job.ID))
+	}
+}
+
+func TestPipelineCancelledTaskReleasesOnScopedDeletion(t *testing.T) {
+	f := newFleet(t, smallGPU)
+	m := f.m[f.order[0]]
+	f.submit(pipelineSpec(3, gpu("first", 4), nil))
+	f.until("resident", func() bool { return len(m.running()) == 1 })
+	resident := m.running()[0]
+	output := f.put("output")
+	m.completePipeline(resident, m.pullPipeline(resident).Tasks[0], output, true)
+	batch := m.pullPipeline(resident).Tasks
+	if len(batch) != 2 {
+		t.Fatalf("expected two leases, got %+v", batch)
+	}
+	cancelled, sibling := batch[0], batch[1]
+	ack, err := f.c.Cancel(f.ctx, cancelled.Ref.Job)
+	if err != nil || ack.Release == nil || *ack.Release != "pending" {
+		t.Fatalf("cancel before deletion: %+v, %v", ack, err)
+	}
+	m.completePipeline(resident, sibling, output, true)
+	err = m.c.PipelineDeletion(f.ctx, contract.PipelineDeletion{Ref: cancelled.Ref, Replica: resident, Machine: m.id, Session: m.session, At: f.clock.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ack, err = f.c.Cancel(f.ctx, cancelled.Ref.Job)
+	got := f.job(cancelled.Ref.Job)
+	if err != nil || ack.Release == nil || *ack.Release != "confirmed" || got.State != contract.StateCancelled || !got.WorkerDataDeletions[1].Verified {
+		t.Fatalf("scoped deletion did not settle cancellation: %+v, %v, state %s", ack, err, got.State)
+	}
+	if f.job(resident.Job).ReleaseConfirmed || !m.runs(resident.Job) {
+		t.Fatal("task deletion released the resident")
+	}
+}
+
+func TestPipelineLeaseRecoveryRespectsDownstreamQueueLimit(t *testing.T) {
+	f := newFleet(t, smallGPU, smallGPU)
+	second := command("second")
+	spec := pipelineSpec(2, gpu("first", 4), &second)
+	spec.Pipeline.Stages[1].QueueLimit = 1
+	f.submit(spec)
+	var original, peer *machine
+	f.until("original resident", func() bool {
+		for i, id := range f.order {
+			if m := f.m[id]; len(m.running()) == 1 {
+				original, peer = m, f.m[f.order[1-i]]
+				return true
+			}
+		}
+		return false
+	})
+	resident := original.running()[0]
+	lease := original.pullPipeline(resident).Tasks[0]
+	original.checkin()
+	original.online = false
+	f.clock.Advance(75 * time.Second)
+	peer.checkin()
+	f.tick()
+	f.until("peer resident", func() bool { return len(peer.running()) == 1 })
+	peerResident := peer.running()[0]
+	other := peer.pullPipeline(peerResident).Tasks[0]
+	if other.Ref.Job == lease.Ref.Job || f.state(lease.Ref.Job) != contract.StateQueued {
+		t.Fatalf("peer must take the only reservation for a different task: original %v, peer %v", lease.Ref, other.Ref)
+	}
+	// Return before the recovery deadline with a checked live tree. The
+	// peer owns the only slot and has not committed a replacement lease.
+	original.restartWorker()
+	if _, err := original.c.Checkin(f.ctx, contract.Checkin{Machine: original.id, Session: original.session, PreviousSession: original.prev,
+		Sample: original.sample(), PipelineProtocol: contract.PipelineProtocol,
+		Attempts: []contract.AttemptReport{{Ref: resident, Phase: contract.PhaseRunning, LiveTree: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	late := contract.AttemptResult{Ref: lease.Ref, Machine: original.id, Session: original.session, Released: true}
+	assertPipelineResultCode(t, f.node.Queue.Complete(f.ctx, late), contract.CodeRequestStale)
+	if got := f.job(lease.Ref.Job); got.State != contract.StateQueued || got.Losses != 1 || got.ReleaseConfirmed {
+		t.Fatalf("full reservation did not fence the original lease: %+v", got)
+	}
+	peer.completePipeline(peerResident, other, f.put("peer output"), true)
+}
+
+func TestPipelineFencedReplicaRecordsWholeTreeDeletion(t *testing.T) {
+	f := newFleet(t, smallGPU)
+	original := f.m[f.order[0]]
+	f.submit(pipelineSpec(1, gpu("first", 4), nil))
+	f.until("original resident", func() bool { return len(original.running()) == 1 })
+	resident := original.running()[0]
+	lease := original.pullPipeline(resident).Tasks[0]
+	original.checkin()
+	original.online = false
+	peer := f.join(smallGPU, "peer")
+	f.clock.Advance(75 * time.Second)
+	peer.checkin()
+	f.tick()
+	f.until("peer resident", func() bool { return len(peer.running()) == 1 })
+	peerResident := peer.running()[0]
+	replacement := peer.pullPipeline(peerResident).Tasks[0]
+	if replacement.Ref.Job != lease.Ref.Job || replacement.Ref.Attempt != lease.Ref.Attempt+1 {
+		t.Fatalf("expected replacement lease: %+v", replacement)
+	}
+	// The fenced custodian proves exact release and whole-tree deletion
+	// together. It never transferred a replica result.
+	original.restartWorker()
+	report := contract.Checkin{Machine: original.id, Session: original.session, PreviousSession: original.prev,
+		Sample: original.sample(), PipelineProtocol: contract.PipelineProtocol,
+		Attempts: []contract.AttemptReport{{Ref: resident, Phase: contract.PhaseReleased, PrivateData: true,
+			Deletion: &contract.DeletionReceipt{Machine: original.id, At: f.clock.Now(), Verified: true, Removed: []string{"attempt_tree", "custody_payload"}}}}}
+	ack, err := original.c.Checkin(f.ctx, report)
+	if err != nil || !slices.Contains(ack.DeletionAcks, resident) {
+		t.Fatalf("fenced resident deletion was not acknowledged: %+v, %v", ack, err)
+	}
+	f.restart()
+	ack, err = original.c.Checkin(f.ctx, report)
+	if err != nil || !slices.Contains(ack.DeletionAcks, resident) {
+		t.Fatalf("deletion replay after exact release: %+v, %v", ack, err)
+	}
+	got := f.job(lease.Ref.Job)
+	d := got.WorkerDataDeletions[lease.Ref.Attempt]
+	if !d.Verified || !slices.Equal(d.Removed, []string{"replica_tree", "replica_custody_payload"}) || got.Attempt != replacement.Ref.Attempt || got.State != contract.StateRunning {
+		t.Fatalf("whole-tree receipt did not survive reload on the old lease: %+v, task %s attempt %d", d, got.State, got.Attempt)
+	}
+}
+
 func reportPipelineCustody(t *testing.T, m *machine, resident contract.AttemptRef, phase contract.AttemptPhase, live bool) {
 	t.Helper()
 	reply, err := m.c.Checkin(m.f.ctx, contract.Checkin{Machine: m.id, Session: m.session, PreviousSession: m.prev,
