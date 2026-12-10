@@ -86,6 +86,148 @@ ceiling, the job fails with `memory_exceeds_fleet`. The idle ledger uses the
 same pool, core and device fit as placement, and retains the slots,
 opportunities and misses consumed by `myce health`.
 
+## Stopping holders
+
+Use the same rules for ordinary attempts, interactive servers and resident
+replicas. A stop can change the expected start of a waiter, the disposition
+of the stopped work, and eventually the physical ledger. Each has its own
+evidence.
+
+1. **Forecast release until the first stop's deadline.** An exact holder
+   with a known stop and a fresh custodian counts as incoming room while
+   `now < release_by`. Set that deadline once from the stop's start, its
+   shutdown grace and one measured check-in allowance for the release report.
+   A queue order includes one further allowance to reach the worker.
+   Shutdown grace is the measured save time plus one control window when a
+   save is requested, or the existing 15-minute first-save
+   allowance before a measurement. The fallback covers a large first save
+   and time to reach a safe point. A stop without a save gets one control
+   window to exit, including cooperative drains with no save. Immediately
+   authorized stops still execute at once. A control window is the
+   machine's measured check-in allowance, fixed at the stop.
+   Once overdue or custody is uncertain, keep the entire charge out of the
+   forecast. Report an overdue holder as still occupying room, with no new
+   release time. This prevents rolling waits and can cost an extra move if
+   a cooperative holder exits late.
+2. **Replan around overdue holders and keep the room already won.** Start
+   on exact room if it fits. Otherwise prefer a route that can open within
+   the waiter's start deadline, if any, with stops already in progress. Route around
+   a forecast that expires or would miss an absolute start deadline. Treat
+   those holders as fully occupied on the alternate route. Use existing
+   rank, portability and repeat-stop protection to choose the least-cost
+   fitting set of eligible live holders. The initial plan can order the stops
+   needed on one route. On the alternate route order one holder to yield at a
+   time. Keep that exact attempt and deadline across route changes and restart.
+   Exact release or expiry of that alternate's own window permits another
+   yield only if it advances a fitting route. Repeated plans with the same
+   inputs order no extra stops. While assembling room, fence the selected
+   device set and required shared-pool room for that waiter in rank order,
+   including free cards and each partial release. Switch or drop that claim
+   atomically when the route changes, becomes infeasible, or the waiter
+   starts or leaves the queue. Lower ranks can use surplus room. The cost
+   is idle reserved cards and serial alternate moves during the wait. This
+   prevents both duplicate displacement and lower ranks taking each freed card.
+3. **Settle from the observed exit and keep the stop as separate evidence.**
+   A committed cancel closes publication and spends no retry. Otherwise an
+   eligible success observed before the stop took effect can settle. A proven
+   refusal, command failure, wall limit, memory cap, kernel OOM or launcher
+   fault keeps its own cause, even after stop delivery. Only an exit
+   attributable to the requested teardown, including expected sidecar exit,
+   is planned. A pure pressure move requeues without charge. An uncapped
+   kernel OOM during a verified RAM-pressure move can requeue without a charge
+   only if memory evidence strictly raises the next reservation for that
+   recipe and pool on a compatible route. Keep the fault and peak. If the
+   peak exceeds the fleet, fail with `memory_exceeds_fleet`. If the reservation
+   cannot increase, charge that retry to the existing finite budget. For
+   other faults apply ordinary failure policy. Deterministic faults fail
+   the affected work and retryable faults spend its budget once per attempt
+   or task lease, including when repeated at the same reservation.
+   This preserves real failures and ends fault loops at the cost of charging
+   failures that happen during teardown.
+4. **Keep the original stop through cancel, escalation and restart.** Record
+   the first order durably and journal the worker's first effective stop,
+   origin and absolute local escalation deadline before signalling. A cancel
+   takes over disposition. A second stop can add evidence or trigger an
+   existing hard safety action, such as immediate RAM protection. Neither
+   changes the first stop's window. Reconcile the first worker record before
+   escalation, even if cancel was the first report the queue received. Carry
+   the original grace and elapsed time so worker clock skew cannot turn a
+   local drain into a short cancel. When a local stop preceded the order,
+   derive the queue forecast once from that original local window. A
+   queue-origin forecast keeps its original deadline even if delivery is
+   late. Repeated directives and adoption use the remaining grace. If an
+   older report omits the time, reuse any stored deadline. Without one,
+   give the unknown stop zero placement credit.
+   A failed journal write blocks elective signalling. When immediate memory
+   protection must proceed, retain any proven exit evidence and treat missing
+   stop attribution as unknown. This avoids early kills and renewed waits
+   at the cost of a durable record and more conservative legacy forecasts.
+5. **Release only on exact evidence.** Withdraw an unsent grant under the
+   existing rule. A sent grant stays charged until exact release under the
+   [custody model](custody-model.md). A fenced or lost tree with uncertain
+   custody gives no forecast. After a RAM stop require a fresh RAM sample
+   taken after exit. XPU teardown uses SIGTERM only, including cancellation,
+   launcher cleanup, cap enforcement and stale descendants. A confirmed
+   kernel kill is fault evidence. Other trees can escalate when their first
+   worker deadline elapses or an existing hard safety action requires it.
+   Retry a failed SIGTERM on the checked tree through the control path with
+   the same deadline. This protects devices and custody. A nonresponsive XPU
+   can keep its own grant indefinitely.
+6. **Count stage supply by ability to take a batch.** A draining replica
+   takes no new leases and supplies no stage capacity. A busy replica holds
+   its grant, its batch and the batch's downstream reservations. It covers
+   zero additional ready tasks while it cannot pull. Starting and pull-ready
+   replicas cover disjoint batches of eligible ready work within batch and
+   downstream limits. Create and admit replicas for the uncovered work
+   through ordinary placement. This keeps a free card useful at the cost of
+   another model load when the current batch is still busy.
+
+On main, worker-local stops can lack a durable start and `makeRoom` counts
+stopping holders without a cutoff. It dates the fence from each pass and can
+order multiple victims. Replace this with fixed stop forecasts and a claim
+that survives partial release. Cancel currently replaces the order and the
+worker and queue can derive different grace periods. Use the original worker
+deadline for escalation. Store the raw exit cause alongside the stop instead
+of deriving it from the order or taking the stop branch before reading the
+exit. Distinguish cap enforcement from kernel OOM and from a RAM-pressure move.
+Resident task accounting needs the batch coverage rule at both replica
+creation and planner admission. [#3012](https://github.com/1kuna/mycelium/pull/3012)
+
+The same path handles mailbox drain, RAM pressure, preemption, rank reclaim,
+scarce-host yield, interactive turns, explicit yield, cancel, leave, owner
+move, maintenance and stale-tree cleanup. A freeze alone gives no release
+forecast. Sleep transfers work under custody, then any returning tree uses
+the same cleanup path. Worker re-exec adopts trees. Upgrade drains use
+maintenance. `StopSplit` and `StopUpgrade` have no directive producer. Wall
+limits, the per-attempt memory cap, mailbox errors, sidecar startup or
+readiness failures, and supervisor loss are fault paths even when they
+trigger the same teardown. A refusal with no tree needs no signal.
+
+### Stop scenarios
+
+| Review case | Expected outcome |
+| --- | --- |
+| r1 · Shared batch scratch | Give each task its own scratch and temp paths. A scoped receipt attests only to the verified task paths. The process and shared state are still shared. |
+| r1–r2 · Silent or replaced resident | Expire and reconcile each lease under custody. A replacement fences the old lease alone. Exact whole-tree cleanup can attest to deletion after replacement. |
+| r1–r2 · Stuck batch or one draining card | Close pulls and request exit without waiting for a batch result. Exact release can meet `start_by`. A stuck only card stays charged and the absolute deadline still binds. |
+| r1 · Hidden spare and unsupported placement | Spare replicas never start task deadline clocks or fail unrelated work. Reject unsupported pipeline-level placement and honor the stage recipe's placement. |
+| r1, r6 · RAM move with a live batch | Pure measured pressure requeues uncommitted leases without spending retries. Preserve accepted results and wait for freshly sampled RAM after exit. |
+| r1 · Malformed task result | Fail only that lease. Unrelated items in the batch can finish. |
+| r2, r7 · Task-only cancel in every custody mode | Fence the task result, then settle `cancel --wait` on exact scoped deletion. The resident and sibling leases continue. |
+| r2 · Lease recovery with a full downstream queue | Restore a lease only if its downstream room can be reserved again in the same transaction. |
+| r3 · Older drain beside a busy replica | Use the draining card's credible forecast before ordering a busy replica to yield. Reopened downstream room can start a replacement on a free card. |
+| r3–r4 · Sidecar exits during SIGTERM or fails independently | Expected shutdown leaves queued tasks ready. An independent failure retains its cause. |
+| r3–r4, r6–r8 · Restart, missing stop time, signal error or failed journal | Keep the first window and stop evidence through adoption and exact cleanup. Unknown stops give no new credit. A checked live tree can receive a failed SIGTERM again. |
+| r4–r5, #3035 · Stalled drain or local memory stop on XPU | Route around the stop after its first window or when it cannot meet an absolute start deadline. Ask an eligible alternate to yield. Wait for exact release and a fresh memory check. |
+| r4–r6 · OOM during drain or memory move | Retain the OOM and kernel peak. Only a verified RAM move with a higher feasible reservation gets a free memory retry. |
+| r5–r6 · Repeating within-reservation launcher fault | Charge the normal retry budget and stop when it runs out. Both old and new reports keep the fault. |
+| r6 · Undelivered stop races exit 2, a refusal or wall time | Keep the failure and its regular disposition. An unhandled order cannot turn it into a move. |
+| r6–r8 · Cancel during a drain, including before its first report | Close publication immediately. Keep the original forecast and save grace across clock skew and restart. |
+| r6 · Alternate route changes while a yield is pending | Keep one alternate in flight per waiter until its exact release or original deadline, even across restart. |
+| r6 · Three XPU hosts and six-second control windows | A queue-ordered stop without a save has delivery, shutdown and report windows. Another live host is spared at seconds six and twelve while the first release is still forecast. |
+| r7–r8 · Three-card waiter on four cards | Fence the free card and each partial release. Exclude an overdue drain and ask the remaining eligible holder to yield. Start on the first exact fitting three-card set. |
+| r8 · One busy replica, one ready task and another free card | The busy batch covers zero ready work. Admit another fitting replica when downstream room exists. |
+
 ## Verification
 
 The fake-clock scenarios exercise a 15-piece XPU job that learns after one
