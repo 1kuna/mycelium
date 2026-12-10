@@ -811,8 +811,14 @@ func (w *worker) checkin() contract.Checkin {
 	inv := w.inventory
 	w.mu.Unlock()
 	ready, cached := w.cfg.Envs.Ready(inv), w.cfg.Stager.Cached()
+	if runner, ok := w.cfg.Runner.(interface{ DarwinJobSlots() int }); ok {
+		inv.DarwinJobSlots = runner.DarwinJobSlots()
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.inventory.DarwinJobSlots != inv.DarwinJobSlots {
+		w.inventory.DarwinJobSlots, w.sentInv = inv.DarwinJobSlots, false
+	}
 	c := contract.Checkin{
 		Machine:            w.cfg.Node.Host,
 		Session:            w.session,
@@ -1010,6 +1016,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	w.mu.Lock()
 	// This is a probe refresh; discovered tool names remain valid.
 	inv.Tools = w.inventory.Tools
+	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
 	for i := range inv.Lanes {
 		for _, old := range w.inventory.Lanes {
 			if old.Kind.OS == inv.Lanes[i].Kind.OS && old.Kind.Arch == inv.Lanes[i].Kind.Arch {

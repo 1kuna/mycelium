@@ -67,10 +67,12 @@ or namespace policy change.
   It applies to sandboxed jobs, extensions, and all jobs on workers without
   the plain job helper. macOS rejects a second profile inside Seatbelt.
 - **macOS plain jobs:** on a [configured worker](operations.md#enable-plain-macos-jobs),
-  a plain payload has its own standard UID. Its descendants keep that real
-  UID across process group and session changes. The worker uses it to
-  monitor and clean up the whole tree. Commands such as `sandbox-exec`,
-  `ps`, and `top` work in this mode.
+  a plain attempt leases one locked standard UID from a host pool. Its
+  descendants keep that real UID across process group and session changes.
+  The worker uses it to monitor and clean up the whole tree. The UID can be
+  leased again after the old tree is gone and its files are fenced and home
+  and temp cleared. Commands such as `sandbox-exec`, `ps`, and `top` work
+  in this mode.
 - **Windows:** the MSI creates a dedicated local standard user for native CPU
   commands. Each attempt gets its own Windows logon, working directory and
   temporary directory on the selected drive. Mycelium grants that logon access

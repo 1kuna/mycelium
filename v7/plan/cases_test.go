@@ -858,3 +858,29 @@ func TestScratchHoldRequestsWorkerReclamation(t *testing.T) {
 		t.Fatalf("after reclamation: starts %v, disk demand %v", p.Starts, p.DiskNeed)
 	}
 }
+
+func TestDarwinJobSlotsAreSharedByPlainAttemptsOnly(t *testing.T) {
+	m := node("mac", 8, 32)
+	m.Inventory.Kind.OS = "darwin"
+	m.Inventory.Sandbox = []string{"seatbelt"}
+	m.Inventory.DarwinJobSlots = 1
+
+	a, b, sandboxed := cpuJob("a", 1, 1), cpuJob("b", 1, 1), cpuJob("sandboxed", 1, 1)
+	for _, j := range []*contract.JobView{&a, &b, &sandboxed} {
+		j.Variants[0].Target.OS = "darwin"
+	}
+	sandboxed.Variants[0].Isolation = "sandboxed"
+	p := planChecked(t, snapshot([]contract.MachineView{m}, a, b, sandboxed))
+	if startOf(p, a.ID) == nil || startOf(p, b.ID) != nil || startOf(p, sandboxed.ID) == nil {
+		t.Fatalf("the fixed account pool should admit one plain job and the sandboxed job: %+v", p.Starts)
+	}
+	if reason := p.Reasons[b.ID]; !strings.Contains(reason.Detail, "job accounts are in use") {
+		t.Fatalf("waiting job has wrong reason: %+v", reason)
+	}
+
+	run(&m, &a, t0.Add(-time.Minute))
+	p = planChecked(t, snapshot([]contract.MachineView{m}, a, b, sandboxed))
+	if startOf(p, b.ID) != nil || startOf(p, sandboxed.ID) == nil {
+		t.Fatalf("the running attempt did not reserve its account: %+v", p.Starts)
+	}
+}

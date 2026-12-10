@@ -66,6 +66,7 @@ type policy struct {
 	Home     string   `json:"home,omitempty"`     // Seatbelt sandbox: the worker user's home, which the supervisor's empty environment does not name
 	JobUser  string   `json:"job_user,omitempty"` // Darwin plain-job account, exclusive to this process tree
 	JobUID   uint32   `json:"job_uid,omitempty"`
+	JobLease string   `json:"job_lease,omitempty"`
 }
 
 func (p *plan) hasDevice(platform string) bool {

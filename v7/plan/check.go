@@ -227,6 +227,13 @@ func checkRoom(s contract.Snapshot, pl contract.Plan, fail func(string, ...any))
 		if m.cpu -= st.Cores; m.cpu < -1e-9 {
 			fail("start of %s overcommits cores on %s", st.Job, st.Machine)
 		}
+		if j := p.jobs[st.Job]; j != nil && st.Variant >= 0 && st.Variant < len(j.v.Variants) &&
+			m.usesDarwinJobSlot(j, &j.v.Variants[st.Variant]) {
+			m.jobSlots--
+			if m.jobSlots < 0 {
+				fail("start of %s overcommits plain macOS job accounts on %s", st.Job, st.Machine)
+			}
+		}
 		for _, id := range st.Devices {
 			if !slices.ContainsFunc(m.devices, func(d *device) bool { return d.d.ID == id && d.off == "" }) {
 				fail("start of %s uses card %s, not a live card of %s", st.Job, id, st.Machine)

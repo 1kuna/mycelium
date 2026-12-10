@@ -634,7 +634,7 @@ func TestDarwinJobGrantsRejectProtectedPaths(t *testing.T) {
 		}
 		// There is no job account or writable directory. A first ACL
 		// mutation would fail with a different error.
-		if err := (darwinHost{}).prepJobDirectories(p); err == nil || !strings.Contains(err.Error(), "grant overlaps protected worker storage") {
+		if err := (darwinHost{}).prepJobDirectories(p, nil); err == nil || !strings.Contains(err.Error(), "grant overlaps protected worker storage") {
 			t.Fatalf("expected preflight refusal for %q: %v", read, err)
 		}
 	}
@@ -730,4 +730,84 @@ func TestDarwinPlainJobAdoptAfterWorkerRestart(t *testing.T) {
 		t.Skip("requires the administrator-provisioned macOS job helper")
 	}
 	testAdoptAfterWorkerRestart(t, true)
+}
+
+func TestDarwinPoolReusesCleanAccountAndFencesOldCustody(t *testing.T) {
+	pool, err := darwinPool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pool == nil {
+		t.Skip("requires administrator-provisioned macOS job accounts")
+	}
+	runner := New(Config{Installed: true})
+	if slots := runner.(*Runner).DarwinJobSlots(); slots != len(pool.uids) {
+		t.Fatalf("reported %d job accounts for roster of %d", slots, len(pool.uids))
+	}
+	first := spec(t, `
+set -eu
+printf private > "$HOME/myce-fixture"
+printf private > "$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)/myce-fixture"
+printf private > previous-result
+`)
+	first.PlainPayload = true
+	old := start(t, runner, first)
+	if e := waitExitOf(t, old, 15*time.Second); e.Code != 0 {
+		t.Fatalf("first attempt: %+v", e)
+	}
+	if _, err := os.Stat(first.Dirs.Tmp); !os.IsNotExist(err) {
+		t.Fatalf("retired attempt's temp still exists: %v", err)
+	}
+	previousResult := filepath.Join(first.Dirs.Work, "previous-result")
+	if data, err := os.ReadFile(previousResult); err != nil || string(data) != "private" {
+		t.Fatalf("worker lost access to the retired output: %v", err)
+	}
+
+	second := spec(t, `
+set -eu
+test ! -e "$HOME/myce-fixture"
+test ! -e "$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)/myce-fixture"
+test ! -r "$MYCE_FIXTURE_OLDRESULT"
+: > reused
+while [ ! -f finished ]; do /bin/sleep 0.02; done
+`)
+	second.PlainPayload = true
+	second.Env["MYCE_FIXTURE_OLDRESULT"] = previousResult
+	newRunner := New(Config{Installed: true})
+	active := start(t, newRunner, second)
+	waitFor(t, "reused account starts with clean files", func() bool {
+		_, err := os.Stat(filepath.Join(second.Dirs.Work, "reused"))
+		return err == nil
+	})
+	before, after := old.(*process).plan.Policy, active.(*process).plan.Policy
+	if before.JobUID == 0 || before.JobUID != after.JobUID || before.JobLease == after.JobLease {
+		t.Fatal("account did not get a distinct lease for reuse")
+	}
+
+	// A re-exec can find the first attempt's custody while the next lease
+	// already runs. Neither adoption nor its cleanup may signal the new job.
+	stale, err := newRunner.Adopt(t.Context(), old.Custody(), nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := waitExitOf(t, stale, 5*time.Second); e.Code != 0 {
+		t.Fatalf("retired custody lost its recorded exit: %+v", e)
+	}
+	if len(pool.uids) > 1 {
+		concurrent := spec(t, "exit 0")
+		concurrent.PlainPayload = true
+		sibling := start(t, runner, concurrent)
+		if sibling.(*process).plan.Policy.JobUID == after.JobUID {
+			t.Fatal("overlapping attempts shared a job account")
+		}
+		if e := waitExitOf(t, sibling, 15*time.Second); e.Code != 0 {
+			t.Fatalf("concurrent leased account: %+v", e)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(second.Dirs.Work, "finished"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if e := waitExitOf(t, active, 15*time.Second); e.Code != 0 {
+		t.Fatalf("the active lease did not survive old custody cleanup: %+v", e)
+	}
 }

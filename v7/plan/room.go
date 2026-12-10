@@ -19,6 +19,7 @@ type machine struct {
 	v         *contract.MachineView
 	pools     map[string]*pool
 	cpu       float64
+	jobSlots  int
 	disk      int64 // smallest headroom above the floor over its volumes
 	diskCeil  int64 // smallest total above the floor
 	devices   []*device
@@ -56,6 +57,7 @@ type holder struct {
 	tier      int
 	commit    map[string]int64 // pool -> max(E, high-water)
 	cores     float64
+	jobSlot   bool
 	devices   []string
 	wholeDev  bool
 	wholeHost bool
@@ -73,7 +75,7 @@ type holder struct {
 
 func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	m := &machine{v: mv, pools: map[string]*pool{}, unified: mv.Inventory.Kind.MemoryLayout == "unified",
-		disk: math.MaxInt64, diskCeil: math.MaxInt64}
+		jobSlots: mv.Inventory.DarwinJobSlots, disk: math.MaxInt64, diskCeil: math.MaxInt64}
 	for _, pl := range mv.Sample.Pools {
 		m.pools[pl.Name] = &pool{ceil: clampBytes(pl.Ceiling()), slack: clampBytes(pl.FreeBytes) - clampBytes(pl.ReserveBytes)}
 		m.startHeld = m.startHeld || pl.BlocksStart()
@@ -107,6 +109,14 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 		h.tier = p.s.Policy.Tier("", a.Class)
 		if h.job != nil {
 			h.tier = h.job.rank.tier
+		}
+		var variant *contract.Variant
+		if h.job != nil && a.Variant >= 0 && a.Variant < len(h.job.v.Variants) {
+			variant = &h.job.v.Variants[a.Variant]
+		}
+		h.jobSlot = m.usesDarwinJobSlot(h.job, variant)
+		if h.jobSlot {
+			m.jobSlots--
 		}
 		reading := readings[a.Ref]
 		delete(readings, a.Ref)
@@ -339,11 +349,31 @@ func (m *machine) cores(g gone) float64 {
 	return c
 }
 
+func (m *machine) usesDarwinJobSlot(j *job, v *contract.Variant) bool {
+	return m.v.Inventory.DarwinJobSlots > 0 && (j == nil || j.v.Extension == "") &&
+		(v == nil || v.Isolation == "" || v.Isolation == "unsandboxed")
+}
+
+func (m *machine) darwinJobSlots(g gone) int {
+	slots := m.jobSlots
+	if g != nil {
+		for _, h := range m.holders {
+			if h.jobSlot && g(h) {
+				slots++
+			}
+		}
+	}
+	return slots
+}
+
 // fit is memory v2's R1 with cores and cards: the route fits when its E
 // fits S on every pool it needs, its cores fit, and it gets its cards, with
 // the holders g marks treated as released. It returns the cards it gets.
 func (m *machine) fit(r *route, g gone) ([]string, bool) {
 	if m.pools["ram"] == nil || m.slack("ram", g) < r.host || m.cores(g)+1e-9 < r.cores {
+		return nil, false
+	}
+	if r.jobSlot && m.darwinJobSlots(g) < 1 {
 		return nil, false
 	}
 	if r.guestRAM != "" && (m.pools[r.guestRAM] == nil || m.slack(r.guestRAM, g) < r.host) {
@@ -542,7 +572,7 @@ func (p *pass) take(j *job, r *route, cards []string) *holder {
 // holder is the room the route would hold on cards, started at start, as
 // start number seq on its machine.
 func (r *route) holder(cards []string, start time.Time, seq int) *holder {
-	h := &holder{commit: r.need(cards), cores: r.cores, devices: cards, wholeDev: r.wholeDev, wholeHost: r.wholeHost, backfill: r.backfill, seq: seq}
+	h := &holder{commit: r.need(cards), cores: r.cores, devices: cards, wholeDev: r.wholeDev, wholeHost: r.wholeHost, backfill: r.backfill, seq: seq, jobSlot: r.jobSlot}
 	h.ramHold = h.commit["ram"]
 	h.bound, h.bounded = r.upper(start)
 	return h
@@ -556,6 +586,9 @@ func (m *machine) hold(h *holder) {
 		}
 	}
 	m.cpu -= h.cores
+	if h.jobSlot {
+		m.jobSlots--
+	}
 	m.holders = append(m.holders, h)
 }
 
@@ -566,6 +599,9 @@ func (m *machine) unhold(h *holder) {
 		}
 	}
 	m.cpu += h.cores
+	if h.jobSlot {
+		m.jobSlots++
+	}
 	m.holders = m.holders[:len(m.holders)-1]
 }
 
@@ -760,7 +796,7 @@ func (f *fence) admits(p *pass, r *route, start time.Time) (ok, asBackfill bool)
 	}
 	clear(charges)
 	r.charge(charges, r.devices)
-	*h = holder{commit: charges, cores: r.cores, devices: r.devices, wholeDev: r.wholeDev, wholeHost: r.wholeHost, seq: m.started + 1}
+	*h = holder{commit: charges, cores: r.cores, devices: r.devices, wholeDev: r.wholeDev, wholeHost: r.wholeHost, seq: m.started + 1, jobSlot: r.jobSlot}
 	m.hold(h)
 	_, roomOK := m.fit(f.r, f.released)
 	m.unhold(h)

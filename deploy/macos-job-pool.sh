@@ -1,0 +1,107 @@
+#!/bin/bash
+# Run once as root with a verified release binary. Repeating the same command
+# reuses the existing records, including after an interrupted import.
+set -euo pipefail
+
+fail() { echo "mycelium job pool: $*" >&2; exit 1; }
+
+[[ "$(uname -s)" == Darwin && "$EUID" == 0 && "$#" -ge 3 ]] ||
+    fail "as root, pass RELEASE_BINARY WORKER_USER SLOT_COUNT [REUSE_UID ...]"
+release=$1 worker=$2 slots=$3
+shift 3
+[[ "$slots" =~ ^[1-9][0-9]*$ && "$#" -le "$slots" ]] || fail "invalid slot count"
+[[ "$(id -u "$worker")" != 0 ]] || fail "the worker runs as a non-root user"
+requirement='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and identifier "io.github.1kuna.mycelium"'
+/usr/bin/codesign --verify --strict "-R=$requirement" "$release"
+
+support='/Library/Application Support/Mycelium'
+roster="$support/job-pool"
+group=_mycelium_jobs
+/usr/bin/install -d -o root -g wheel -m 0755 "$support"
+if ! /usr/bin/dscl . -read "/Groups/$group" PrimaryGroupID >/dev/null 2>&1; then
+    /usr/sbin/dseditgroup -o create "$group"
+fi
+gid=$(/usr/bin/dscl . -read "/Groups/$group" PrimaryGroupID | /usr/bin/awk '{print $2}')
+
+# Prepare the roster in the same directory so publication is atomic.
+staged=$(/usr/bin/mktemp "$support/.job-pool.XXXXXX")
+import=$(/usr/bin/mktemp /private/var/tmp/myce-job-import.XXXXXX)
+helper=$(/usr/bin/mktemp "$support/.job-helper.XXXXXX")
+trap '/bin/rm -f -- "$staged" "$import" "$helper"' EXIT
+/usr/bin/install -o root -g wheel -m 0755 "$release" "$helper"
+if [[ -e "$roster" ]]; then
+    [[ "$#" == 0 ]] || fail "reuse UIDs are accepted only for the first pool"
+    [[ "$(/usr/bin/wc -l < "$roster")" -eq "$slots" ]] ||
+        fail "drain the worker before changing the roster size"
+    /bin/cat "$roster" > "$staged"
+else
+    for uid in "$@"; do
+        [[ "$uid" =~ ^[1-9][0-9]*$ ]] && (( uid >= 1<<30 && uid < 1<<31 )) ||
+            fail "invalid reuse UID"
+        echo "$uid" >> "$staged"
+    done
+    for ((i=$# + 1; i<=slots; i++)); do
+        name="_myce_job_slot_$i"
+        if ! /usr/bin/dscl . -read "/Users/$name" UniqueID >/dev/null 2>&1; then
+            random=$(/usr/bin/openssl rand -hex 4)
+            uid=$(( (16#$random & ((1<<30)-1)) | (1<<30) ))
+            {
+                echo '0x0A 0x5C 0x3A 0x2C dsRecTypeStandard:Users 8 dsAttrTypeStandard:RecordName dsAttrTypeStandard:Password dsAttrTypeStandard:UniqueID dsAttrTypeStandard:PrimaryGroupID dsAttrTypeStandard:RealName dsAttrTypeStandard:NFSHomeDirectory dsAttrTypeStandard:UserShell dsAttrTypeNative:IsHidden'
+                printf '%s:*:%s:%s:%s:/var/empty:/usr/bin/false:1\n' "$name" "$uid" "$gid" "$name"
+            } > "$import"
+            /usr/bin/dsimport "$import" /Local/Default I
+            [[ "$(/usr/bin/id -u "$name")" == "$uid" ]] || fail "imported UID differs"
+        fi
+        /usr/bin/id -u "$name" >> "$staged"
+    done
+fi
+[[ "$(/usr/bin/sort -u "$staged" | /usr/bin/wc -l)" -eq "$slots" ]] ||
+    fail "duplicate UID in the job roster"
+
+# Locked accounts must not be able to schedule work after their process
+# tree exits. Preserve the host's existing permissions for all other users.
+deny_scheduled_work() {
+    local kind=$1 name=$2 allow="/var/at/$1.allow" deny="/var/at/$1.deny"
+    if [[ -f "$allow" ]]; then
+        if /usr/bin/grep -Fqx "$name" "$allow"; then
+            fail "$name appears in the $kind allow list"
+        fi
+    elif [[ "$kind" == cron || -f "$deny" ]]; then
+        if ! /usr/bin/grep -Fqx "$name" "$deny" 2>/dev/null; then
+            printf '\n%s\n' "$name" >> "$deny"
+        fi
+    fi
+}
+
+while IFS= read -r uid; do
+    name=$(/usr/bin/id -un "$uid")
+    [[ "$name" =~ ^_myce_job_[a-z0-9_]+$ && "$(/usr/bin/id -g "$name")" == "$gid" ]] ||
+        fail "UID $uid does not belong to the job group"
+    root="/Users/$name"
+    [[ "$(/usr/bin/dscl . -read "$root" NFSHomeDirectory)" == 'NFSHomeDirectory: /var/empty' &&
+       "$(/usr/bin/dscl . -read "$root" UserShell)" == 'UserShell: /usr/bin/false' ]] ||
+        fail "$name must be a locked job account"
+    authority=$(/usr/bin/dscl . -read "$root" AuthenticationAuthority 2>&1)
+    if [[ "$authority" != 'No such key: AuthenticationAuthority' ]] ||
+        /usr/bin/id -Gn "$name" | /usr/bin/tr ' ' '\n' | /usr/bin/grep -qx admin; then
+        fail "$name has login or administrator access"
+    fi
+    if /bin/ps -axo ruid= | /usr/bin/awk -v uid="$uid" '$1 == uid { found=1 } END { exit !found }'; then
+        fail "job account $name still has processes"
+    fi
+    [[ ! -e "/var/at/tabs/$name" ]] || fail "$name still has a crontab"
+    [[ -z "$(/usr/bin/find -x /var/at/jobs -maxdepth 1 -user "$name" -print -quit)" ]] ||
+        fail "$name still has at jobs"
+    deny_scheduled_work cron "$name"
+    deny_scheduled_work at "$name"
+    if [[ ! -e "$roster" ]]; then
+        "$helper" __myce_runtime darwin-job-processes reset "$uid"
+    fi
+done < "$staged"
+
+/usr/bin/install -d -o "$worker" -g wheel -m 0700 "$support/job-leases"
+/usr/sbin/chown root:wheel "$staged"
+/bin/chmod 0644 "$staged"
+/bin/mv -f "$helper" "$support/job-helper"
+/bin/mv -f "$staged" "$roster"
+echo "Provisioned $slots locked plain-job accounts."
