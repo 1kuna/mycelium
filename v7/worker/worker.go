@@ -57,10 +57,11 @@ type Config struct {
 	Version string
 	Bound   func() // optional notification after the queue accepts the session
 	// Upgrade replaces this binary with the release a check-in names. When it
-	// returns nil, Run returns ErrUpgraded and the caller restarts the worker
-	// (myce re-executes itself), which adopts the running attempts (MY-55).
+	// returns nil, Run calls Restart, or returns ErrUpgraded if Restart is nil.
 	// nil: no upgrades.
 	Upgrade func(ctx context.Context, t contract.ReleaseTarget) error
+	// Restart replaces this process while it still owns the custody lock.
+	Restart func() error
 }
 
 // ErrUpgraded: the binary was replaced; restart into it.
@@ -90,11 +91,13 @@ func Run(ctx context.Context, cfg Config) error {
 }
 
 type worker struct {
-	stopLogs context.CancelFunc // ends sendLogs
-	cfg      Config
-	clock    contract.Clock
-	session  string
-	environ  []string // the worker's own environment, read once; jobs get the filtered part
+	stopLogs       context.CancelFunc // ends sendLogs
+	cfg            Config
+	clock          contract.Clock
+	session        string
+	ledger         string
+	legacyReleases []contract.LegacyRelease
+	environ        []string // the worker's own environment, read once; jobs get the filtered part
 
 	ctx context.Context // attempt goroutines live under it; it ends only at shutdown
 	wg  sync.WaitGroup
@@ -108,6 +111,9 @@ type worker struct {
 	// what a previous worker process left. Nothing reports an attempt under
 	// this session before then; the queue would refuse it as stale.
 	bound chan struct{}
+	// launchReady is closed after an accepted complete check-in. A lost
+	// ledger replaces it with an open channel until contact verifies it.
+	launchReady chan struct{} // guarded by mu
 
 	mu            sync.Mutex
 	attempts      map[contract.AttemptRef]*attempt
@@ -151,21 +157,27 @@ func newWorker(cfg Config) (*worker, error) {
 		return nil, err
 	}
 	return &worker{
-		cfg:        cfg,
-		clock:      cfg.Clock,
-		session:    hex.EncodeToString(id[:]),
-		environ:    os.Environ(),
-		wake:       make(chan struct{}, 1),
-		sampleWake: make(chan struct{}, 1),
-		diskWake:   make(chan struct{}, 1),
-		logWake:    make(chan struct{}, 1),
-		bound:      make(chan struct{}),
-		attempts:   map[contract.AttemptRef]*attempt{},
-		period:     firstPeriod,
+		cfg:         cfg,
+		clock:       cfg.Clock,
+		session:     hex.EncodeToString(id[:]),
+		environ:     os.Environ(),
+		wake:        make(chan struct{}, 1),
+		sampleWake:  make(chan struct{}, 1),
+		diskWake:    make(chan struct{}, 1),
+		logWake:     make(chan struct{}, 1),
+		bound:       make(chan struct{}),
+		launchReady: make(chan struct{}),
+		attempts:    map[contract.AttemptRef]*attempt{},
+		period:      firstPeriod,
 	}, nil
 }
 
 func (w *worker) run(ctx context.Context) error {
+	lock, err := lockCustody(w.cfg.Node.StateRoot)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	if err := w.start(ctx); err != nil {
 		return err
 	}
@@ -189,6 +201,10 @@ func (w *worker) run(ctx context.Context) error {
 	for {
 		w.cycle(ctx)
 		if w.upgraded {
+			if w.cfg.Restart != nil {
+				w.stopPreparation()
+				return w.cfg.Restart()
+			}
 			return ErrUpgraded
 		}
 		if w.left {
@@ -344,14 +360,29 @@ func (w *worker) watchingMemory() bool {
 // left in custody. It runs before the first check-in.
 func (w *worker) start(ctx context.Context) error {
 	w.ctx = ctx
+	dir := custodyDir(w.cfg.Node.StateRoot)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	prior, err := readLedger(dir)
+	if err != nil {
+		return err
+	}
+	w.ledger = prior
+	if w.ledger == "" {
+		w.ledger = w.session
+		if err := writeAtomic(filepath.Join(dir, ledgerName), []byte(w.ledger)); err != nil {
+			return fmt.Errorf("worker: initialize custody ledger: %w", err)
+		}
+	}
+	if w.legacyReleases, err = readLegacyReleases(dir); err != nil {
+		log.Printf("worker: legacy custody: %v", err)
+	}
 	inv, err := w.cfg.Prober.Inventory(ctx)
 	if err != nil {
 		return fmt.Errorf("worker: inventory: %w", err)
 	}
 	w.inventory = inv
-	if err := os.MkdirAll(custodyDir(w.cfg.Node.StateRoot), 0o700); err != nil {
-		return err
-	}
 	if err := w.cfg.Envs.RecoverBuilds(ctx); err != nil {
 		return fmt.Errorf("worker: recover public environment builds: %w", err)
 	}
@@ -386,6 +417,45 @@ func (w *worker) awaitBound(ctx context.Context) bool {
 		return true
 	case <-ctx.Done():
 		return false
+	}
+}
+
+func (w *worker) ledgerComplete() bool {
+	ledger, err := readLedger(custodyDir(w.cfg.Node.StateRoot))
+	return err == nil && ledger != "" && ledger == w.ledger
+}
+
+func (w *worker) awaitLaunch(ctx context.Context) bool {
+	for ctx.Err() == nil {
+		w.mu.Lock()
+		ready := w.launchReady
+		w.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ready:
+		}
+		if w.ledgerComplete() {
+			return true
+		}
+		w.setLaunchReady(false)
+		w.poke()
+	}
+	return false
+}
+
+func (w *worker) setLaunchReady(complete bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	select {
+	case <-w.launchReady:
+		if !complete {
+			w.launchReady = make(chan struct{})
+		}
+	default:
+		if complete {
+			close(w.launchReady)
+		}
 	}
 }
 
@@ -428,6 +498,15 @@ func (w *worker) cycle(ctx context.Context) {
 		return
 	}
 	c := w.checkin()
+	c.LedgerComplete = w.ledgerComplete()
+	if !c.LedgerComplete {
+		w.setLaunchReady(false)
+	}
+	if c.LedgerComplete && len(w.legacyReleases) > 0 {
+		probe, cancel := context.WithTimeout(ctx, w.currentPeriod())
+		c.LegacyReleases = w.verifiedLegacyReleases(probe)
+		cancel()
+	}
 	// Leave room to retry before the queue can declare this worker lost.
 	// Queue-wide progress can continue while this heartbeat is stuck.
 	heartbeat, cancel := context.WithTimeout(ctx, w.currentPeriod())
@@ -449,6 +528,9 @@ func (w *worker) cycle(ctx context.Context) {
 		return
 	}
 	w.blockedSaid = false
+	w.legacyReleases = slices.DeleteFunc(w.legacyReleases, func(r contract.LegacyRelease) bool {
+		return slices.Contains(reply.ReleaseAcks, r.Ref)
+	})
 	w.mu.Lock()
 	w.custodyProofs = reply.CustodyProofs
 	if c.Inventory != nil {
@@ -499,6 +581,7 @@ func (w *worker) cycle(ctx context.Context) {
 	w.answerTools(reply.Tools)
 	w.apply(reply)
 	w.applyPreparation(reply)
+	w.setLaunchReady(c.LedgerComplete)
 	select {
 	case <-w.bound:
 	default:
@@ -734,6 +817,7 @@ func (w *worker) checkin() contract.Checkin {
 		Machine:            w.cfg.Node.Host,
 		Session:            w.session,
 		PreviousSession:    w.prevSession,
+		Ledger:             w.ledger,
 		Version:            w.cfg.Version,
 		Sample:             w.sample,
 		Ready:              ready,

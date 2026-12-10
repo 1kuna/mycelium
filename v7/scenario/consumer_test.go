@@ -385,7 +385,9 @@ func TestCancel(t *testing.T) {
 		if c, _ := f.c.Cancel(f.ctx, j.ID); *c.Release != "pending" {
 			t.Fatal("release confirmed by elapsed time")
 		}
-		m.exit(j.ID, 143, nil)
+		if err := m.exit(j.ID, 143, nil); code(err) != contract.CodeRequestStale {
+			t.Fatalf("result after cancellation: %v", err)
+		}
 		f.until("release confirmed", func() bool { c, _ := f.c.Cancel(f.ctx, j.ID); return *c.Release == "confirmed" })
 		if f.state(j.ID) != contract.StateCancelled {
 			t.Fatalf("state %s", f.state(j.ID))

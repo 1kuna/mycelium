@@ -749,7 +749,14 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 	if err != nil {
 		return err
 	}
-	work, err := os.MkdirTemp(c.root, ".check-")
+	work := r.QualificationRoot
+	var custody string
+	if work == "" {
+		work, err = os.MkdirTemp(c.root, ".check-")
+	} else {
+		err = os.Mkdir(work, 0700)
+		custody = filepath.Join(work, stepFile)
+	}
 	if err != nil {
 		return err
 	}
@@ -771,7 +778,7 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 		ctx, cancel = context.WithTimeout(ctx, r.CheckTimeout)
 		defer cancel()
 	}
-	if _, err = c.exec(ctx, argv, work, env, r.Devices, act.Sidecars, false, r.OOMScoreAdj, 0, logs, ""); err != nil {
+	if _, err = c.exec(ctx, argv, work, env, r.Devices, act.Sidecars, false, r.OOMScoreAdj, 0, logs, custody); err != nil {
 		return fail(fmt.Errorf("qualification check failed: %w", err))
 	}
 	actual, err := os.ReadFile(env[contract.EnvCheckOutput])

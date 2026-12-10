@@ -43,6 +43,11 @@ func (r *execRunner) Start(ctx context.Context, s contract.ProcessSpec) (contrac
 			c.Env = append(c.Env, k+"="+v)
 		}
 	}
+	if s.Record != nil {
+		if err := s.Record(contract.Custody{Ref: s.Ref, Dirs: s.Dirs}); err != nil {
+			return nil, err
+		}
+	}
 	if err := c.Start(); err != nil {
 		return nil, err
 	}
@@ -293,11 +298,15 @@ func TestQualificationIsDerivedAndRequalifies(t *testing.T) {
 	c, r, _ := newCache(t)
 	card := contract.Device{ID: "fake:1", Platform: "fake", Fingerprint: "driver-a"}
 	inv := contract.Inventory{Devices: []contract.Device{{ID: "fake:0", Platform: "fake", Fingerprint: "driver-a"}, card}}
-	req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: x, Check: true, Devices: []contract.Device{card}, JobEnv: attemptEnv(t, x)}
+	req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: x, Check: true, Devices: []contract.Device{card},
+		JobEnv: attemptEnv(t, x), QualificationRoot: filepath.Join(t.TempDir(), "qualification")}
 	checks := func() int {
 		n := 0
 		for _, s := range r.started() {
 			if s.Command[0] == "sh" && strings.HasSuffix(s.Command[len(s.Command)-1], "check.sh") {
+				if s.Record == nil || s.Dirs.Root != req.QualificationRoot {
+					t.Fatal("check omitted its attempt-local custody journal")
+				}
 				if len(s.Devices) != 1 || s.Devices[0].ID != "fake:1" {
 					t.Fatalf("check bound %v, want only its card", s.Devices)
 				}

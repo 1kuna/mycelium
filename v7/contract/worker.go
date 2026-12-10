@@ -27,6 +27,9 @@ type Checkin struct {
 	Machine         string          `json:"machine"`                    // stable host ID
 	Session         string          `json:"session"`                    // new on every worker process start
 	PreviousSession string          `json:"previous_session,omitempty"` // set after a restart that adopted attempts
+	Ledger          string          `json:"ledger,omitempty"`           // identity of the complete on-disk custody inventory
+	LedgerComplete  bool            `json:"ledger_complete,omitempty"`  // inventory can prove omission in this check-in
+	LegacyReleases  []LegacyRelease `json:"legacy_releases,omitempty"`  // separately verified holds from before ledger IDs
 	Version         string          `json:"version"`
 	Inventory       *Inventory      `json:"inventory,omitempty"` // sent when changed and on the first check-in
 	Sample          Sample          `json:"sample"`              // taken before Attempts are read: the queue holds a report of no start true as of Sample.At
@@ -37,6 +40,13 @@ type Checkin struct {
 	Prewarm            bool                              `json:"prewarm,omitempty"`             // understands GPU environment preparation
 	PublicEnvironments bool                              `json:"public_environments,omitempty"` // can retain read-only public environments for ephemeral jobs
 	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`        // active and failed builds by recipe key
+}
+
+// LegacyRelease identifies an exact historical grant and its original
+// custodian. The provisioned worker supplies this evidence during conversion.
+type LegacyRelease struct {
+	Ref     AttemptRef `json:"ref"`
+	Session string     `json:"session"`
 }
 
 // AttemptPhase is where a held attempt is.

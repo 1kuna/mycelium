@@ -30,7 +30,6 @@ import (
 	"mycelium/v7/install"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
-	"mycelium/v7/worker"
 )
 
 // version is this binary's release, set by the build (-X main.version).
@@ -244,11 +243,6 @@ func workerRole(args []string) error {
 		}
 		return err
 	}
-	err = runPlatformWorker(ctx, dev.WorkerConfig{Node: n, API: c, Transfer: files.NewTransfer(n.Queue, token, hc),
-		Prober: probe.Local(n), Clock: contract.SystemClock{}, Version: version, Installed: true, Upgrade: upgrade})
-	if errors.Is(err, worker.ErrUpgraded) {
-		stop()
-		return reexec()
-	}
-	return err
+	return runPlatformWorker(ctx, dev.WorkerConfig{Node: n, API: c, Transfer: files.NewTransfer(n.Queue, token, hc),
+		Prober: probe.Local(n), Clock: contract.SystemClock{}, Version: version, Installed: true, Upgrade: upgrade, Restart: reexec})
 }

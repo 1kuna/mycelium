@@ -278,6 +278,7 @@ type WorkerConfig struct {
 	Bound     func()
 	DiskTrim  <-chan os.Signal
 	Upgrade   func(ctx context.Context, t contract.ReleaseTarget) error
+	Restart   func() error
 }
 
 // RunWorker builds the runner, environments, file cache and sweep for one
@@ -308,6 +309,6 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		Publish: func(ref contract.AttemptRef, dir, session string) worker.Publisher {
 			return files.NewPublisher(cfg.Transfer, cfg.API, n.Host, session, dir, ref)
 		},
-		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Bound: cfg.Bound, DiskTrim: cfg.DiskTrim,
+		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Restart: cfg.Restart, Bound: cfg.Bound, DiskTrim: cfg.DiskTrim,
 	})
 }

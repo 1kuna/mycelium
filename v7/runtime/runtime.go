@@ -29,6 +29,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"mycelium/v7/contract"
@@ -302,6 +303,23 @@ func planPath(root string) string    { return filepath.Join(root, ".myce-plan.js
 func exitPath(root string) string    { return filepath.Join(root, ".myce-exit.json") }
 func startedPath(root string) string { return filepath.Join(root, ".myce-started") }
 func logPath(root string) string     { return filepath.Join(root, "output.log") }
+
+// Read only the identity fields needed to inspect a legacy check tree.
+func legacyQualificationPlan(root string) (contract.AttemptRef, string, error) {
+	data, err := os.ReadFile(planPath(root))
+	if err != nil {
+		return contract.AttemptRef{}, "", err
+	}
+	var info struct {
+		Ref    contract.AttemptRef
+		Dirs   contract.AttemptDirs
+		Policy struct{ Mark string }
+	}
+	if json.Unmarshal(data, &info) != nil || info.Dirs.Root != root || !strings.HasPrefix(info.Ref.Job, "env-") {
+		return contract.AttemptRef{}, "", errors.New("legacy qualification plan does not identify its tree")
+	}
+	return info.Ref, info.Policy.Mark, nil
+}
 
 func writeFileAtomic(path string, data []byte) error {
 	tmp := path + ".tmp"

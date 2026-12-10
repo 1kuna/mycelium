@@ -1,12 +1,54 @@
 package runtime
 
 import (
+	"context"
 	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"mycelium/v7/contract"
 )
+
+func TestLegacyReleaseCgroupProof(t *testing.T) {
+	root := t.TempDir()
+	ref := contract.AttemptRef{Job: "historical", Attempt: 1}
+	claims := []contract.LegacyRelease{{Ref: ref, Session: "original"}}
+	other := contract.AttemptRef{Job: "still-running", Attempt: 1}
+	group := func(parent, name, population string) {
+		t.Helper()
+		dir := filepath.Join(root, parent, name)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "cgroup.events"), []byte("populated "+population+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	group("current", attemptCgroup(other), "1")
+	group("old", attemptCgroup(ref), "1")
+	check := func(want []contract.LegacyRelease) {
+		t.Helper()
+		proof, err := legacyReleasesWithoutTrees(context.Background(), root, claims)
+		if !slices.Equal(proof, want) || err != nil {
+			t.Fatalf("legacy proof = %+v, %v; want %+v", proof, err, want)
+		}
+	}
+	check(nil)
+	group("old", attemptCgroup(ref), "0")
+	check(claims)
+	group("old", "attempt-env-builder-0", "1")
+	check(nil)
+	group("old", "attempt-env-builder-0", "0")
+	check(claims)
+	group("old", attemptCgroup(ref), "unknown")
+	if proof, err := legacyReleasesWithoutTrees(context.Background(), root, claims); err == nil || len(proof) != 0 {
+		t.Fatalf("malformed kernel evidence accepted: %+v, %v", proof, err)
+	}
+}
 
 func TestAttemptInheritsOOMScore(t *testing.T) {
 	for _, score := range []int{500, 1000} {
