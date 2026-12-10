@@ -29,6 +29,7 @@ type stopReq struct {
 	save         bool          // ask a saving job to save and exit
 	kill         bool          // kill the tree now
 	grace        time.Duration // bound on save-and-exit; 0 = the measured rule
+	xe           string        // Xe kernel event that ended the attempt
 	wall         bool          // the job's own wall time ran out
 	reading      *contract.MemoryStopReading
 	reason       string // a memory stop's pool, footprint, E, free and reserve
@@ -59,6 +60,14 @@ func (r *stopReq) outcome(peaks map[string]contract.PoolPeak) (contract.Outcome,
 	case r.cause == contract.StopMemory && (over || r.reason != ""):
 		return contract.OutcomeJobFault, &contract.Cause{Operation: "memory", Class: "job",
 			Code: contract.CauseMemoryOverExpected, Reason: r.reason, RAMAtReserve: r.ramAtReserve}
+	case r.xe != "":
+		c := &contract.Cause{Operation: "xe", Class: "job", Code: r.xe,
+			Reason: "Xe execution queue faulted. Check the workload's GPU logs and device memory access."}
+		if contract.XPUCardEvent(r.xe) {
+			c.Class, c.Reason = string(contract.OutcomeHostFault), "Xe reset or wedged the assigned card"
+			return contract.OutcomeHostFault, c
+		}
+		return contract.OutcomeJobFault, c
 	case r.wall:
 		return contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "wall_time_exceeded"}
 	}
@@ -77,10 +86,15 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 	case a.stop != nil:
 		if r.cause == contract.StopCancel {
 			a.stop.cause, a.stop.wall, a.stop.reading = contract.StopCancel, false, r.reading
+			w.recordXEStop(a, "")
+		} else if r.xe != "" && a.stop.cause != contract.StopCancel &&
+			(a.stop.xe == "" || contract.XPUCardEvent(r.xe) && !contract.XPUCardEvent(a.stop.xe)) {
+			a.stop.cause, a.stop.xe = r.cause, r.xe
+			w.recordXEStop(a, r.xe)
 		}
 		if r.kill && !a.stop.kill {
 			a.stop.kill = true
-			if r.reason != "" && a.stop.cause != contract.StopCancel {
+			if r.reason != "" && a.stop.cause != contract.StopCancel && a.stop.xe == "" {
 				a.stop.cause, a.stop.reason, a.stop.ramAtReserve, a.stop.wall = r.cause, r.reason, r.ramAtReserve, false
 				a.stop.reading = r.reading
 			}
@@ -91,6 +105,9 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 		return
 	}
 	a.stop = &r
+	if r.xe != "" {
+		w.recordXEStop(a, r.xe)
+	}
 	if a.proc == nil {
 		a.stopLaunch() // still staging or preparing: nothing runs yet
 		return

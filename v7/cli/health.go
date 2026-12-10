@@ -73,6 +73,23 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 	for _, m := range report.Machines {
 		fmt.Fprintf(&text, "\n%s  idle slot-hours %.2f defect / %.2f opportunity / %.2f legitimate\n",
 			m.ID, m.Idle.Defect, m.Idle.Opportunity, m.Idle.Legitimate)
+		if m.XPUMonitorUnavailable {
+			fmt.Fprintln(&text, "  Xe journal unavailable.")
+		}
+		for _, h := range m.XPU {
+			fmt.Fprintf(&text, "  %s (%s) %s", h.Device, h.PCI, h.State)
+			if h.CheckedAt != nil {
+				fmt.Fprintf(&text, ", compute check passed at %s", h.CheckedAt.Format(time.RFC3339))
+			}
+			fmt.Fprintln(&text)
+			for _, event := range h.Events {
+				fmt.Fprintf(&text, "    %s %s (%s)", event.At.Format(time.RFC3339Nano), event.Kind, event.Scope)
+				for _, ref := range event.Attempts {
+					fmt.Fprintf(&text, " %s/%d", ref.Job, ref.Attempt)
+				}
+				fmt.Fprintln(&text)
+			}
+		}
 		for _, state := range []string{contract.EnvironmentPending, contract.EnvironmentBuilding, contract.EnvironmentReady, contract.EnvironmentFailed} {
 			if n := m.Environments[state]; n > 0 {
 				fmt.Fprintf(&text, "  Environment %s for %d waiting %s.\n", state, n, plural(n, "job"))

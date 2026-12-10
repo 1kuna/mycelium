@@ -50,6 +50,8 @@ type attempt struct {
 	proc        contract.Process
 	stop        *stopReq
 	frozenAt    time.Time
+	xeStarted   time.Time // a device qualification command may use the card before payload custody
+	xeEnded     time.Time
 	reading     contract.AttemptReading
 	progress    *contract.ProgressReport
 	checkpoint  *contract.FileCheckpoint
@@ -144,7 +146,11 @@ func (w *worker) life(a *attempt) {
 	defer w.wg.Done()
 	res := a.rec.Result
 	if res == nil && a.proc == nil {
-		res = w.launch(a)
+		if a.rec.Custody != nil {
+			res = w.recoverXEResult(a)
+		} else {
+			res = w.launch(a)
+		}
 	}
 	if res == nil && a.proc != nil {
 		exit, ok := w.supervise(a)
@@ -172,6 +178,27 @@ func (w *worker) life(a *attempt) {
 		return
 	}
 	w.end(a)
+}
+
+// recoverXEResult runs only when the runtime proved that the saved Xe stop's
+// tree has exited. Its exit status and runtime are unknown, but a resumable
+// job may still have a final checkpoint on disk.
+func (w *worker) recoverXEResult(a *attempt) *contract.AttemptResult {
+	w.mu.Lock()
+	res := w.baseResult(a)
+	res.Outcome, res.Cause = a.stop.outcome(nil)
+	res.StopKind = a.stop.cause
+	w.mu.Unlock()
+	if a.launch.Resumable {
+		a.pub = w.cfg.Publish(a.ref, a.dirs.Checkpoint, w.session)
+		if !w.publishFinal(a, res.Outcome) {
+			return nil
+		}
+	}
+	if res.Outcome == contract.OutcomeJobFault {
+		res.Kept = w.uploadKept(a)
+	}
+	return &res
 }
 
 func (w *worker) awaitAndEnd(a *attempt) {
@@ -265,6 +292,17 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 			req.Recipe = *l.Variant.Environment
 		}
 		began := w.clock.Now()
+		if a.xpu && l.Check {
+			w.startMu.Lock()
+			if _, cause := w.devicesFor(a); cause != nil {
+				w.startMu.Unlock()
+				return w.refuse(a, cause, nil)
+			}
+			w.mu.Lock()
+			a.xeStarted = began
+			w.mu.Unlock()
+			w.startMu.Unlock()
+		}
 		if act, err = w.cfg.Envs.Prepare(a.launchCtx, req); err != nil {
 			if l.CheckOnly && a.launchCtx.Err() == nil {
 				return w.checked(a, began, err)
@@ -342,9 +380,19 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		w.startMu.Unlock()
 		return nil // the next process launches it again from its record
 	}
+	if a.xpu {
+		if res, stopped := w.interrupted(a); stopped {
+			w.startMu.Unlock()
+			return res
+		}
+		if _, cause := w.devicesFor(a); cause != nil {
+			w.startMu.Unlock()
+			return w.refuse(a, cause, nil)
+		}
+	}
 	proc, err := w.cfg.Runner.Start(context.WithoutCancel(a.ctx), spec)
-	w.startMu.Unlock()
 	if err != nil {
+		w.startMu.Unlock()
 		return w.refuse(a, &contract.Cause{Operation: "launch", Class: "host", Code: "launch_failed"}, err)
 	}
 	w.mu.Lock()
@@ -367,6 +415,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		w.haltLocked(a, pending)
 	}
 	w.mu.Unlock()
+	w.startMu.Unlock()
 	w.poke()
 	return nil
 }
@@ -464,7 +513,7 @@ func (w *worker) devicesFor(a *attempt) ([]contract.Device, *contract.Cause) {
 	var out []contract.Device
 	for _, id := range a.launch.Devices {
 		i := slicesIndex(w.inventory.Devices, id)
-		if i < 0 || w.inventory.Devices[i].Fault != "" {
+		if i < 0 || w.inventory.Devices[i].Fault != "" || w.xeBlocked(w.inventory.Devices[i]) {
 			return nil, &contract.Cause{Operation: "launch", Class: "host", Code: "device_unavailable"}
 		}
 		if held[id] {
@@ -528,6 +577,9 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 // and upload outputs (or keep_on_failure files). The result is recorded in
 // custody before delivery so a restart still sends it.
 func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult {
+	w.mu.Lock()
+	a.xeEnded = w.clock.Now()
+	w.mu.Unlock()
 	close(a.exited)
 	if a.pubStop != nil {
 		a.pubStop()
@@ -556,6 +608,8 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		res.ExitCode = &code
 	}
 	switch {
+	case stop != nil && stop.xe != "" && !contract.XPUCardEvent(stop.xe) && exit.Cause != nil && exit.Cause.Class == "job":
+		res.Outcome, res.Cause = contract.OutcomeJobFault, exit.Cause
 	case stop != nil:
 		res.Outcome, res.Cause = stop.outcome(res.Peaks)
 		res.StopKind, res.MemoryAtStop = stop.cause, stop.reading

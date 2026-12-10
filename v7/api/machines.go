@@ -128,6 +128,11 @@ func machineRowOf(v contract.View, m contract.MachineView) machineRow {
 		if md.Reason == "" {
 			md.Reason = m.DevicesOff[d.ID]
 		}
+		if md.Reason == "" {
+			if i := slices.IndexFunc(m.Sample.XPU, func(h contract.XPUHealth) bool { return h.Device == d.ID && h.BlocksStart() }); i >= 0 {
+				md.Reason = m.Sample.XPU[i].State
+			}
+		}
 		md.ExtensionReports = reports(v, m, d.Platform, d.ID)
 		r.ExtensionReports = append(r.ExtensionReports, md.ExtensionReports...)
 		r.Devices = append(r.Devices, md)

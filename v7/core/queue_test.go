@@ -1875,3 +1875,64 @@ func TestFanOutStatusExplainsIndividuallyHeldPieces(t *testing.T) {
 		t.Fatalf("pause reason = %q", got)
 	}
 }
+
+func TestXeResetRequeuesWithoutChargingAndQueueFaultUsesBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name, code string
+		outcome    contract.Outcome
+		losses     int
+		retries    int
+	}{
+		{"GT reset", contract.XPUGTStart, contract.OutcomeHostFault, 0, 0},
+		{"device wedge", contract.XPUWedge, contract.OutcomeHostFault, 0, 0},
+		{"engine reset", contract.XPUEngineReset, contract.OutcomeJobFault, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			s := spec("train")
+			s.Class = "production"
+			job := e.submit(s)
+			ref := e.start("m1", "s1")
+			if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true}); err != nil {
+				t.Fatal(err)
+			}
+			result := contract.AttemptResult{Machine: "m1", Session: "s1", Ref: ref, Released: true, Outcome: tc.outcome,
+				Cause: &contract.Cause{Operation: "xe", Code: tc.code}}
+			if err := e.q.Complete(e.ctx, result); err != nil {
+				t.Fatal(err)
+			}
+			got := e.job(job.ID)
+			if got.State != contract.StateQueued || got.Losses != tc.losses || got.InfrastructureRetries != tc.retries ||
+				got.ExecutionCause == nil || got.ExecutionCause.Code != tc.code {
+				t.Fatalf("job %s, losses %d, retries %d, cause %+v", got.State, got.Losses, got.InfrastructureRetries, got.ExecutionCause)
+			}
+			if o := e.lastObs(); o.Outcome != tc.outcome {
+				t.Fatalf("recorded outcome: %s", o.Outcome)
+			}
+		})
+	}
+}
+
+func TestRestartReplacesSentButUnreportedGrant(t *testing.T) {
+	e := newEnv(t)
+	job := e.submit(spec("may have run"))
+	e.checkin("m1", "s1")
+	e.tick()
+	first := find(e.checkin("m1", "s1"), contract.ActStart)
+	if first == nil {
+		t.Fatal("first start never sent")
+	}
+	inv := inventory
+	reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s2", PreviousSession: "s1", Inventory: &inv})
+	if err != nil || find(reply, contract.ActStart) != nil {
+		t.Fatalf("new session registration: %+v %v", reply, err)
+	}
+	if d := find(e.checkin("m1", "s2"), contract.ActStart); d != nil && d.Ref == first.Ref {
+		t.Fatalf("resent a potentially used attempt: %+v", d.Ref)
+	}
+	e.tick()
+	if d := find(e.checkin("m1", "s2"), contract.ActStart); d == nil ||
+		d.Ref.Job != job.ID || d.Ref.Attempt != first.Ref.Attempt+1 {
+		t.Fatalf("expected the next attempt after %v, got %+v", first.Ref, d)
+	}
+}

@@ -23,6 +23,7 @@ import (
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
 	"mycelium/v7/worker"
+	"mycelium/v7/xefault"
 )
 
 // The queue and worker assemblies. `myce queue`, `myce join` and `myce dev`
@@ -301,6 +302,7 @@ type WorkerConfig struct {
 	API      contract.WorkerAPI
 	Transfer contract.Transfer
 	Prober   contract.Prober // probe.Local, or probe.Fake in myce dev
+	Xe       xefault.Source
 	Runner   contract.Runner // optional platform assembly around the native runtime
 	Clock    contract.Clock
 	Version  string
@@ -327,7 +329,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	stager := files.NewStager(filepath.Join(n.CacheRoot, "inputs"), n.NASRoot, cfg.Transfer, sweeper,
 		files.WithHub("", filepath.Join(home, ".config", "myce", "secrets", "hf_token"), nil)) // r6.77's worker-local secret
 	return worker.Run(ctx, worker.Config{
-		Node: n, API: cfg.API, Runner: runner, Prober: cfg.Prober,
+		Node: n, API: cfg.API, Runner: runner, Prober: cfg.Prober, Xe: cfg.Xe,
 		Envs:     env.New(filepath.Join(n.CacheRoot, "environments"), sweeper, runner),
 		Stager:   stager,
 		Transfer: cfg.Transfer, Sweeper: sweeper, Collect: files.Collect,

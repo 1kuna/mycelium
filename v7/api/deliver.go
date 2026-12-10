@@ -387,7 +387,11 @@ type healthEvent struct {
 func (d *deliverer) alerts(ctx context.Context, v contract.View) error {
 	current := map[string]contract.Alert{}
 	for _, a := range Alerts(v) {
-		current[a.Code+"/"+a.Machine] = a
+		key := a.Code + "/" + a.Machine
+		if a.Device != "" {
+			key += "/" + a.Device
+		}
+		current[key] = a
 	}
 	changed := false
 	for key, a := range current {

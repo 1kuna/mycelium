@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/xefault"
 )
 
 // Publisher matches files.Publisher, declared here so worker imports no other piece.
@@ -44,6 +45,7 @@ type Config struct {
 	API      contract.WorkerAPI
 	Runner   contract.Runner
 	Prober   contract.Prober
+	Xe       xefault.Source // optional Linux Xe journal and compute check
 	Envs     contract.Environments
 	Stager   contract.Stager
 	Transfer contract.Transfer
@@ -118,6 +120,11 @@ type worker struct {
 	sample        contract.Sample
 	diskNeed      map[string]uint64 // accepted check-in: volume -> bytes needed above the floor
 	retiredCaches []contract.RetiredCache
+	xe            xeState
+	xeUnavailable bool
+	xeWake        chan struct{}
+	xeChecks      sync.WaitGroup
+	xeRecent      []xefault.Attempt
 	memoryAt      time.Time // when the last memory reading finished on this clock
 	owners        ownersPeak
 	period        time.Duration
@@ -157,6 +164,7 @@ func newWorker(cfg Config) (*worker, error) {
 		wake:       make(chan struct{}, 1),
 		sampleWake: make(chan struct{}, 1),
 		diskWake:   make(chan struct{}, 1),
+		xeWake:     make(chan struct{}, 1),
 		logWake:    make(chan struct{}, 1),
 		bound:      make(chan struct{}),
 		attempts:   map[contract.AttemptRef]*attempt{},
@@ -184,9 +192,21 @@ func (w *worker) run(ctx context.Context) error {
 	// Send recovered custody even if the first device memory reading blocks.
 	// The queue withholds new placements until it sees the RAM pool.
 	go w.sampleLoop(sampling)
+	if w.cfg.Xe != nil {
+		watched := make(chan struct{})
+		go func() {
+			defer close(watched)
+			w.watchXE(sampling)
+		}()
+		defer func() {
+			stopSampling()
+			<-watched
+			w.xeChecks.Wait()
+		}()
+	}
 	signals := w.cfg.Prober.Signals()
 	for {
-		w.cycle(ctx)
+		w.cycle(sampling)
 		if w.upgraded {
 			return ErrUpgraded
 		}
@@ -348,6 +368,9 @@ func (w *worker) start(ctx context.Context) error {
 		return fmt.Errorf("worker: inventory: %w", err)
 	}
 	w.inventory = inv
+	if slices.ContainsFunc(inv.Devices, func(d contract.Device) bool { return d.Platform == "xpu" }) {
+		w.loadXE()
+	}
 	if err := os.MkdirAll(custodyDir(w.cfg.Node.StateRoot), 0o700); err != nil {
 		return err
 	}
@@ -478,6 +501,7 @@ func (w *worker) cycle(ctx context.Context) {
 				continue
 			}
 		}
+		w.rememberXE(w.attempts[r.Ref])
 		delete(w.attempts, r.Ref)
 	}
 	w.mu.Unlock()
@@ -486,6 +510,7 @@ func (w *worker) cycle(ctx context.Context) {
 	w.answerTools(reply.Tools)
 	w.apply(reply)
 	w.applyPreparation(reply)
+	w.checkXE(ctx, reply.DevicesOff, reply.Off != "" || reply.Leaving)
 	select {
 	case <-w.bound:
 	default:
@@ -557,6 +582,14 @@ func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget) {
 	if t == nil || w.cfg.Upgrade == nil || t.Version == w.cfg.Version || t.Version == w.tried {
 		return
 	}
+	w.mu.Lock()
+	for _, card := range w.xe.Cards {
+		if card.checking {
+			w.mu.Unlock()
+			return // a re-exec must not strand a live compute check
+		}
+	}
+	w.mu.Unlock()
 	w.tried = t.Version
 	if err := w.cfg.Upgrade(ctx, *t); err != nil {
 		log.Printf("worker: upgrade to %s: %v", t.Version, err)
@@ -733,6 +766,7 @@ func (w *worker) checkin() contract.Checkin {
 		}
 		c.Environments[prep.key] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding}
 	}
+	c.Sample.XPU, c.Sample.XPUMonitorUnavailable = w.xeHealthLocked(), w.xeUnavailable
 	c.Sample.RetiredCaches = slices.Clone(w.retiredCaches)
 	c.Sample.MemoryStale = w.clock.Now().Sub(w.memoryAt) > w.period
 	if !w.sentInv {
@@ -912,6 +946,12 @@ func (w *worker) refreshInventory(ctx context.Context) {
 		}
 	}
 	w.inventory, w.sentInv = inv, false
+	if w.cfg.Xe != nil && w.xe.Cards == nil && slices.ContainsFunc(inv.Devices, func(d contract.Device) bool { return d.Platform == "xpu" }) {
+		select {
+		case w.xeWake <- struct{}{}:
+		default:
+		}
+	}
 	w.mu.Unlock()
 	w.poke()
 }

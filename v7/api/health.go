@@ -57,7 +57,8 @@ func healthOf(v contract.View) contract.HealthReport {
 		return m
 	}
 	for _, m := range v.Machines {
-		machine(m.ID)
+		row := &machine(m.ID).row
+		row.XPU, row.XPUMonitorUnavailable = m.Sample.XPU, m.Sample.XPUMonitorUnavailable
 	}
 	for _, s := range idleSpells(v) {
 		idle := &machine(s.machine).row.Idle

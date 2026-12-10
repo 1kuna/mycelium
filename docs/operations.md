@@ -666,15 +666,24 @@ No manual spool or database edits are needed.
 ## Other recovery procedures
 
 - **NAS mount lost or slow:** see [NAS mounts](#nas-mounts).
-- **Accelerator quarantined after driver faults:** a Linux worker reads the
-  kernel journal (`journalctl -k`) as its own account and
-  quarantines a card on an xe, i915 or NVIDIA Xid fault matched to its PCI
-  address. Faults within a second of a job stopping count as teardown; three
-  teardown incidents on one card within an hour also quarantine it. Status shows
-  `device_fault_*` health, or `fault_monitor_error` when the journal is
-  unreadable (add the account to `systemd-journal`). After the driver or card is
-  repaired, confirm that work and cleanup have settled on the host before
-  rebooting to clear the quarantine.
+- **Xe card reset or wedged:** `myce health` and `myce status --sections
+  machines,alerts` show the PCI address, recent kernel events and attempts
+  that held the card at each event. Engine resets, failed page-fault
+  responses and TLB timeouts are diagnostic. The journal does not establish
+  which attempt owned a GuC execution queue or GPU address space. A GT
+  reset holds the card and moves affected attempts without charging
+  retries. A declared wedge or failed GT reset holds the card across
+  worker restarts in the same boot. Follow the host recovery procedure
+  when work and cleanup have settled.
+
+  On worker startup the monitor replays the current boot's kernel journal.
+  Journal loss or invalidation holds every Xe card for a fresh compute
+  check once monitoring catches up. A PCI-targeted OpenCL computation has
+  to pass after startup or a reset, with the card idle, and the worker has
+  to save that result before placement resumes. The worker account needs
+  access to the system journal, libsystemd, Python 3 and an OpenCL GPU
+  runtime that exposes the PCI bus address. An unreadable journal or a
+  failed compute check raises an alert.
 - **Wait interrupted:** use the job ID from the saved receipt to run
   `myce wait JOB_ID` again. Its stdout contains terminal job states, and
   `myce status JOB_ID --history` shows retained detail.

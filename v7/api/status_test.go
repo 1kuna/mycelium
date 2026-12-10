@@ -299,3 +299,31 @@ func TestMachinesSectionKeepsR677Shape(t *testing.T) {
 		t.Errorf("phantom detail %q", c.Detail)
 	}
 }
+
+func TestXeAlertsAndHealthReportCardHistory(t *testing.T) {
+	v := statusFixture()
+	ref := contract.AttemptRef{Job: "run-prod", Attempt: 1}
+	history := []contract.XPUHealth{
+		{Device: "xpu:0", State: contract.XPUWedged, Events: []contract.XPUEvent{
+			{At: t0.Add(-time.Second), Kind: contract.XPUWedge, Scope: "card", Attempts: []contract.AttemptRef{ref}},
+		}},
+		{Device: "xpu:1", State: contract.XPUReady, Events: []contract.XPUEvent{
+			{At: t0.Add(-time.Minute), Kind: contract.XPUEngineReset, Scope: "attempt", Attempts: []contract.AttemptRef{ref}},
+		}},
+	}
+	v.Machines[0].Sample.XPU = history
+	s := Status(v, nil)
+	if h := s.Machines[0].XPU; len(h) != 2 || h[0].Events[0].Attempts[0] != ref {
+		t.Fatalf("status history: %+v", h)
+	}
+	if h := healthOf(v).Machines[0].XPU; len(h) != 2 || h[1].Events[0].Kind != contract.XPUEngineReset {
+		t.Fatalf("health history: %+v", h)
+	}
+	for device, code := range map[string]string{"xpu:0": "xe_device_wedged", "xpu:1": "xe_fault"} {
+		if !slices.ContainsFunc(s.Alerts, func(a contract.Alert) bool {
+			return a.Device == device && a.Code == code && strings.Contains(a.Text, "run-prod/1")
+		}) {
+			t.Errorf("no alert for %s: %+v", device, s.Alerts)
+		}
+	}
+}

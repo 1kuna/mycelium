@@ -43,7 +43,9 @@ type MachineHealth struct {
 	Actions   []HealthAction  `json:"actions"`
 	Processes []ProcessMemory `json:"local_processes,omitempty"`
 
-	Environments map[string]int `json:"waiting_job_environments,omitempty"`
+	XPU                   []XPUHealth    `json:"xpu,omitempty"`
+	XPUMonitorUnavailable bool           `json:"xpu_monitor_unavailable,omitempty"`
+	Environments          map[string]int `json:"waiting_job_environments,omitempty"`
 }
 
 type IdleHours struct {
