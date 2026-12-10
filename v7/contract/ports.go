@@ -305,6 +305,7 @@ type ProcessSpec struct {
 	Network     bool
 	ReadRoots   []string
 	ExecRoots   []string
+	EnvOverlay  *EnvironmentOverlay
 	ReadOnly    []string // forbid writing these paths even without a full sandbox
 	Background  bool     // shared host: background priority (MY-62)
 	Logs        io.Writer
@@ -312,6 +313,13 @@ type ProcessSpec struct {
 	// the tree's supervisor exists and before any job process runs; the job
 	// runs only after it returns nil, and an error ends the tree and Start.
 	Record func(Custody) error `json:"-"`
+}
+
+// EnvironmentOverlay mounts a verified image at its published path inside
+// the attempt namespace. Root owns the writable upper and work directories.
+type EnvironmentOverlay struct {
+	Image string
+	Root  string
 }
 
 type AttemptDirs struct {
@@ -403,6 +411,7 @@ type Environments interface {
 }
 
 type EnvRequest struct {
+	Isolation               string                 // confinement used for the optional environment view
 	ViewRoot                string                 // try a copy-on-write activation here for an ephemeral attempt
 	RecordPublicEnvironment func(key string) error // journal retention before writing shared artifacts
 	CacheOnly               bool                   // refuse a missing recipe rather than building it
@@ -426,11 +435,12 @@ type EnvRequest struct {
 }
 
 type Activation struct {
-	View  *EnvironmentView // copy-on-write view of a verified public image
-	Key   string
-	Env   map[string]string // PATH and variables the environment adds
-	Dir   string
-	Build time.Duration // measured; feeds the setup estimate
+	Overlay *EnvironmentOverlay
+	View    *EnvironmentView // copy-on-write view of a verified public image
+	Key     string
+	Env     map[string]string // PATH and variables the environment adds
+	Dir     string
+	Build   time.Duration // measured; feeds the setup estimate
 	// Extension work only: the variant's main command and sidecars with
 	// every placeholder resolved and the job's arguments appended.
 	Command     []string

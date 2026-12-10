@@ -42,6 +42,8 @@ func RunChild() {
 		code, err = launch(os.Args[3])
 	case "confine":
 		err = confine(os.Args[3], os.Args[4:])
+	case "overlay":
+		err = mountEnvironment(os.Args[3:])
 	default:
 		err = fmt.Errorf("unknown runtime child %q", os.Args[2])
 	}

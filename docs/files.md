@@ -120,8 +120,10 @@ tree and custody payload after the queue accepts the result. This includes
 staged source, inputs, models, outputs, checkpoints, scratch, logs and
 attempt-private environments, including writable copy-on-write views of
 verified public wheel images. The worker tries APFS clonefile on macOS or
-reflinks on Linux. When cloning is unavailable, ordinary environment
-preparation applies, including read-only reuse on workers that support it.
+reflinks on Linux. Linux workers can also mount an OverlayFS view with an
+attempt-owned writable layer when reflinks are unavailable. When the worker
+cannot create a view, ordinary environment preparation applies, including
+read-only reuse on workers that support it.
 Shared caches follow the worker's normal disk retention.
 
 In `myce status JOB_ID --json`, check `worker_data_deletions[ATTEMPT]` for

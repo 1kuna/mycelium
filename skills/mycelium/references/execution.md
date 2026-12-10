@@ -34,9 +34,9 @@ A sudden stop resumes from the last accepted generation.
 source, inputs, models, outputs, scratch and logs in a private attempt folder
 that the worker deletes after the queue accepts the result. Eligible Python
 jobs can activate a writable, attempt-owned view of a verified public wheel
-image using APFS cloning or Linux reflinks. Package installs into that view
-are private to the attempt. Where cloning is unavailable, the worker uses
-its ordinary environment preparation path.
+image using APFS cloning, Linux reflinks, or a Linux OverlayFS view. Package
+installs into that view are private to the attempt. Where the filesystem and
+worker cannot provide a view, the worker uses ordinary environment preparation.
 
 Confirm deletion in `worker_data_deletions["ATTEMPT"]` of
 `myce status JOB_ID --json`. Check `verified: true` and the `removed` scopes.

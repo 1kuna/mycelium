@@ -138,7 +138,7 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 			return contract.Activation{}, contract.ErrPublicViewUnavailable
 		}
 		if req.ViewRoot != "" {
-			if err := c.probeClone(ctx, req.ViewRoot); err != nil {
+			if err := c.probeView(ctx, req); err != nil {
 				return contract.Activation{}, err
 			}
 		}
@@ -184,7 +184,7 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 		if ready && req.RecordPublicEnvironment != nil {
 			if err := req.RecordPublicEnvironment(key); err != nil {
 				c.Release(key)
-				return contract.Activation{}, errors.Join(err, os.RemoveAll(req.ViewRoot))
+				return contract.Activation{}, errors.Join(err, removePartialView(req.ViewRoot))
 			}
 		}
 		fmt.Fprintf(logs, "environment %s: private view prepared by %s in %s\n", short(key), act.View.Method, act.View.Duration.Round(time.Microsecond))
@@ -434,8 +434,8 @@ func (c *Cache) RecoverBuilds(ctx context.Context) error {
 		path := filepath.Join(root, entry.Name())
 		if entry.IsDir() && wheelDigest.MatchString(entry.Name()) {
 			err = errors.Join(err, c.public.cleanPublicBuild(ctx, path))
-		} else if entry.Type().IsRegular() && strings.HasPrefix(entry.Name(), ".clone-probe-") {
-			err = errors.Join(err, os.Remove(path))
+		} else if entry.IsDir() && strings.HasPrefix(entry.Name(), ".view-probe-") {
+			err = errors.Join(err, os.RemoveAll(path))
 		}
 	}
 	return err

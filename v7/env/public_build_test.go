@@ -511,7 +511,7 @@ func TestPublicViewUnavailableBeforeBuild(t *testing.T) {
 		called = true
 		return nil
 	}
-	err := cache.public.probeClone(t.Context(), req.ViewRoot)
+	err := cache.public.probeView(t.Context(), req)
 	if err == nil {
 		cache.public.cloneTree = func(_ context.Context, _, dest string) string {
 			mustWrite(t, dest, []byte("incomplete probe"), 0600)
@@ -531,5 +531,85 @@ func TestPublicViewUnavailableBeforeBuild(t *testing.T) {
 	entries, err := os.ReadDir(filepath.Dir(req.ViewRoot))
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("clone probe left attempt files: %v, %v", entries, err)
+	}
+}
+
+type overlayViewRunner struct {
+	contract.Runner
+	probe func(contract.EnvironmentOverlay, string) bool
+}
+
+func (r overlayViewRunner) PrepareOverlay(_ context.Context, view contract.EnvironmentOverlay, isolation string) bool {
+	return r.probe(view, isolation)
+}
+
+func TestWarmPublicViewSelection(t *testing.T) {
+	for _, tt := range []struct {
+		name, clone, want string
+		overlay           bool
+	}{
+		{name: "prefer reflink", clone: "reflink", want: "reflink", overlay: true},
+		{name: "try overlay after failed reflink", want: "overlayfs", overlay: true},
+		{name: "use ordinary path when both fail"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req := uvRecipe(t)
+			req.CacheOnly = true
+			req.Isolation = "sandboxed"
+			req.ViewRoot = filepath.Join(t.TempDir(), "view")
+			key := publicRecipeKey(req.Recipe)
+			var calls []string
+			runner := overlayViewRunner{probe: func(view contract.EnvironmentOverlay, isolation string) bool {
+				calls = append(calls, "overlay")
+				if exists(view.Root) || view.Root != req.ViewRoot || isolation != req.Isolation {
+					t.Fatalf("overlay did not receive a fresh attempt-owned root: %+v", view)
+				}
+				mustWrite(t, filepath.Join(view.Root, "upper", "sample"), nil, 0600)
+				return tt.overlay
+			}}
+			cache := newCacheWithClock(t.TempDir(), nil, runner, contract.SystemClock{})
+			image := cache.public.envDir(key)
+			stamp, err := json.Marshal(marker{Key: key, Public: true, WheelRecordsChecked: true,
+				Activation: map[string]string{"VIRTUAL_ENV": "venv"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mustWrite(t, filepath.Join(image, markerFile), stamp, 0600)
+			cache.public.cloneTree = func(_ context.Context, from, to string) string {
+				calls = append(calls, "clone")
+				if from != image || to != req.ViewRoot {
+					t.Fatalf("clone paths: %s -> %s", from, to)
+				}
+				mustWrite(t, filepath.Join(to, "venv", "pyvenv.cfg"), nil, 0600)
+				mustWrite(t, filepath.Join(to, "venv", "bin", "python"), nil, 0700)
+				return tt.clone
+			}
+			act, err := cache.Prepare(t.Context(), req)
+			if tt.clone != "" {
+				if !slices.Equal(calls, []string{"clone"}) {
+					t.Fatalf("reflink calls: %v", calls)
+				}
+			} else if !slices.Equal(calls, []string{"clone", "overlay"}) {
+				t.Fatalf("view selection calls: %v", calls)
+			}
+			if tt.want == "" {
+				if !errors.Is(err, contract.ErrPublicViewUnavailable) || exists(req.ViewRoot) {
+					t.Fatalf("no view = %+v, %v", act, err)
+				}
+				return
+			}
+			if err != nil || act.View == nil || act.View.Method != tt.want {
+				t.Fatalf("activation = %+v, %v", act, err)
+			}
+			defer cache.Release(act.Key)
+			if tt.clone != "" {
+				if act.Dir != req.ViewRoot || act.Overlay != nil {
+					t.Fatalf("reflink activation = %+v", act)
+				}
+			} else if act.Dir != image || act.Overlay == nil ||
+				act.Overlay.Root != req.ViewRoot || act.Env["VIRTUAL_ENV"] != filepath.Join(image, "venv") {
+				t.Fatalf("overlay activation = %+v", act)
+			}
+		})
 	}
 }

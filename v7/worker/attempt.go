@@ -211,7 +211,9 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contra
 		}
 		act, err := w.cfg.Envs.Prepare(a.launchCtx, view)
 		if err == nil {
-			if act.View == nil || act.Dir != view.ViewRoot {
+			ownsView := act.Dir == view.ViewRoot ||
+				act.Overlay != nil && act.Overlay.Root == view.ViewRoot && act.Overlay.Image == act.Dir
+			if act.View == nil || !ownsView {
 				w.cfg.Envs.Release(act.Key)
 				return contract.Activation{}, errors.New("public environment did not return an attempt-owned view")
 			}
@@ -299,7 +301,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		host := w.inventory.Fingerprint
 		w.mu.Unlock()
 		req := contract.EnvRequest{Target: l.Variant.Target, Extension: l.Extension, Check: l.Check, Devices: devices, CacheOnly: l.CacheOnly,
-			HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: attemptEnv, OOMScoreAdj: l.OOMScoreAdj}
+			HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: attemptEnv, Isolation: l.Variant.Isolation, OOMScoreAdj: l.OOMScoreAdj}
 		if a.rec.PrivateData && !l.RetainEnvironment {
 			req.PrivateRoot = privateEnvironmentRoot(a.dirs)
 		}
@@ -352,8 +354,14 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		Network:     l.Variant.Network,
 		ReadRoots:   withRoot(w.cfg.Node.ReadRoots, act.Dir),
 		ExecRoots:   withRoot(w.cfg.Node.ExecRoots, act.Dir),
+		EnvOverlay:  act.Overlay,
 		Background:  w.cfg.Node.Role == "interactive",
 		Logs:        a.spool,
+	}
+	if act.Overlay != nil {
+		// Protect the shared cache. The runtime mounts this attempt's
+		// writable view over its one lower path.
+		spec.ReadOnly = []string{filepath.Join(w.cfg.Node.CacheRoot, "environments")}
 	}
 	if l.RetainEnvironment && act.View == nil {
 		cache := filepath.Join(w.cfg.Node.CacheRoot, "environments")
