@@ -138,7 +138,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			r, present := reported[id]
 			legacyRelease := old.Ledger == "" && old.Session != "" && legacyReleases[old.Ref] == old.Session &&
 				envMachine.Inventory.Kind.OS == "linux" && envMachine.Inventory.Containment == "cgroup-v2"
-			if !present && old.EndedAt != nil && !old.Unsent && c.Ledger != "" && (old.Ledger == c.Ledger || legacyRelease) {
+			if !present && old.EndedAt != nil && !old.Unsent && c.LedgerComplete && c.Ledger != "" && (old.Ledger == c.Ledger || legacyRelease) {
 				// This is the complete original launch ledger. Settlement
 				// precludes another offer, and cleanup is the only way the
 				// worker can drop an entry it used to launch work.
@@ -165,8 +165,10 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			a := w.attemptOr(id)
 			if present {
 				q.tryRecover(w, a, r)
-			} else if d := q.unreported(w, a, &envMachine); d != nil {
-				reply.Directives = append(reply.Directives, *d)
+			} else if c.Ledger == "" || c.LedgerComplete || a.Unsent {
+				if d := q.unreported(w, a, &envMachine); d != nil {
+					reply.Directives = append(reply.Directives, *d)
+				}
 			}
 		}
 		for id, r := range reported {

@@ -449,12 +449,10 @@ func (w *worker) cycle(ctx context.Context) {
 	if asleep {
 		return
 	}
-	if ledger, err := readLedger(custodyDir(w.cfg.Node.StateRoot)); err != nil || ledger != w.ledger {
-		log.Print("worker: custody ledger unavailable; retaining all reservations")
-		return
-	}
 	c := w.checkin()
-	if len(w.legacyReleases) > 0 {
+	ledger, err := readLedger(custodyDir(w.cfg.Node.StateRoot))
+	c.LedgerComplete = err == nil && ledger != "" && ledger == w.ledger
+	if c.LedgerComplete && len(w.legacyReleases) > 0 {
 		probe, cancel := context.WithTimeout(ctx, w.currentPeriod())
 		c.LegacyReleases = w.verifiedLegacyReleases(probe)
 		cancel()

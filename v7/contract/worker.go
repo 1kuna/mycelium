@@ -28,6 +28,7 @@ type Checkin struct {
 	Session         string          `json:"session"`                    // new on every worker process start
 	PreviousSession string          `json:"previous_session,omitempty"` // set after a restart that adopted attempts
 	Ledger          string          `json:"ledger,omitempty"`           // identity of the complete on-disk custody inventory
+	LedgerComplete  bool            `json:"ledger_complete,omitempty"`  // inventory can prove omission in this check-in
 	LegacyReleases  []LegacyRelease `json:"legacy_releases,omitempty"`  // separately verified holds from before ledger IDs
 	Version         string          `json:"version"`
 	Inventory       *Inventory      `json:"inventory,omitempty"` // sent when changed and on the first check-in

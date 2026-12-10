@@ -618,7 +618,7 @@ func TestSettledReleaseByLedger(t *testing.T) {
 			e := newEnv(t)
 			inv := inventory
 			inv.Containment = "cgroup-v2"
-			c := contract.Checkin{Machine: "m1", Session: "s1", Ledger: "original", Inventory: &inv}
+			c := contract.Checkin{Machine: "m1", Session: "s1", Ledger: "original", LedgerComplete: true, Inventory: &inv}
 			if legacy {
 				c.Ledger = ""
 			}
@@ -664,6 +664,12 @@ func TestSettledReleaseByLedger(t *testing.T) {
 			}
 			e.reopen()
 			c.Attempts = nil
+			c.LedgerComplete = false
+			send()
+			if !custodyHeld(e, ref) {
+				t.Fatal("an incomplete ledger dropped the reservation")
+			}
+			c.LedgerComplete = true
 			reset := c
 			reset.Ledger = "reinstalled"
 			if _, err := e.q.Checkin(e.ctx, reset); code(err) != contract.CodeMachineCustodyMissing {

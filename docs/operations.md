@@ -669,14 +669,14 @@ session that accepted it is gone. A grant offered before ledger identities
 requires the original machine and session from a read-only queue snapshot
 and independent host records proving that the grant used the managed v7
 Linux cgroup runtime. Verify that the original launcher can no longer start
-it, the original attempt has no outstanding local custody record, and any
-preserved folder has an exit or cleanup receipt. Keep the reservation if
+it and the original attempt has no outstanding local custody record.
+Inspect preserved folders for unresolved custody. Keep the reservation if
 the installation history or physical custody is uncertain. A newly created
 ledger after reinstall provides no evidence about earlier grants.
 
 Publish an owner-only JSON array atomically at
 `<worker-state>/custody/verified-legacy-releases`. Each entry contains
-`ref` with `job` and `attempt`, and `session` with that grant's original
+`ref` with `id` and `attempt`, and `session` with that grant's original
 session from the snapshot. Use the in-service upgrade to load the file. The
 worker checks the host cgroup hierarchy for the exact attempt and defers
 proof while a preparation tree cannot be attributed. The queue checks the
