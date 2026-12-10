@@ -110,7 +110,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	w.obs = append(w.obs, o)
 	q.chargeUsage(w, j.Spec.Project, a, o.Run)
 	if expired {
-		if a.StartedAt != nil {
+		if a.StartedAt != nil && outcome == contract.OutcomeHostFault {
 			recordLoss(j)
 		}
 		return

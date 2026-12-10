@@ -18,10 +18,13 @@ func (q *Queue) migrateCustody() error {
 		if _, err := tx.Get(store.Settings, custodyModelVersion, &done); err != nil || done {
 			return err
 		}
-		const inferred = `(json_extract(data, '$.cause.operation') = 'machine' AND
-			json_extract(data, '$.cause.class') = 'lost' AND json_extract(data, '$.cause.code') IS NULL OR
-			json_extract(data, '$.cause.code') = 'duplicate_reconciled') AND
-			coalesce(json_extract(data, '$.loss_reconciled'), 0) = 0`
+		// A restart inferred release from session turnover. A legacy timeout
+		// required a separate reconciliation mark. A duplicate, by contrast,
+		// was released only by exact cleanup or an unsent withdrawal.
+		const inferred = `coalesce(json_extract(data, '$.cause.code'), '') = '' AND (
+			(json_extract(data, '$.cause.operation') = 'worker' AND json_extract(data, '$.cause.class') = 'restart') OR
+			(json_extract(data, '$.cause.operation') = 'machine' AND json_extract(data, '$.cause.class') = 'lost' AND
+			 coalesce(json_extract(data, '$.loss_reconciled'), 0) = 0))`
 		var rows []*store.Attempt
 		err := tx.Attempts(inferred, nil, func(a *store.Attempt) error {
 			if a.EndedAt != nil && !a.Unsent {

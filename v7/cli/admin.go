@@ -20,7 +20,7 @@ import (
 	"mycelium/v7/contract"
 )
 
-const hostUsage = "usage: myce host off|on|status HOST [DEVICE] [flags]"
+const hostUsage = "usage: myce host off|on|status HOST [DEVICE] [flags]\n       myce host release HOST JOB ATTEMPT --revision REV --tree-gone [--clear-device DEVICE]"
 
 // host turns a machine or one device off or on, or reads its state; --wait
 // reads until fresh reports show no known work or cleanup left.
@@ -29,6 +29,9 @@ func host(ctx context.Context, s stdio, args []string) error {
 		return errors.New(hostUsage)
 	}
 	action := args[0]
+	if action == "release" {
+		return releaseHostReservation(ctx, s, args[1:])
+	}
 	if action != "off" && action != "on" && action != "status" {
 		return fail(2, "unknown command %q\n%s", "host "+action, hostUsage)
 	}
@@ -93,6 +96,34 @@ func host(ctx context.Context, s stdio, args []string) error {
 		err = errors.Join(printRaw(s.out, raw), err)
 	}
 	return err
+}
+
+func releaseHostReservation(ctx context.Context, s stdio, args []string) error {
+	f, a := newFlags(s, "host release")
+	var r contract.HostRelease
+	f.StringVar(&r.Revision, "revision", "", "custody revision from host status")
+	f.BoolVar(&r.TreeGone, "tree-gone", false, "verified that reimaging the same host removed the old tree")
+	f.Func("clear-device", "verify a device in the reservation is clear (repeat for each device)", func(device string) error {
+		r.ClearedDevices = append(r.ClearedDevices, device)
+		return nil
+	})
+	if err := parseMixed(f, args); err != nil {
+		return err
+	}
+	attempt, err := strconv.Atoi(f.Arg(2))
+	if f.NArg() != 3 || err != nil || attempt < 1 || !r.TreeGone || r.Revision == "" {
+		return errors.New(hostUsage)
+	}
+	r.Ref = contract.AttemptRef{Job: f.Arg(1), Attempt: attempt}
+	c, err := a.client()
+	if err != nil {
+		return err
+	}
+	var raw []byte
+	if err := c.Call(ctx, http.MethodPost, "/api/hosts/"+url.PathEscape(f.Arg(0))+"/reimage-release", r, &raw); err != nil {
+		return err
+	}
+	return printRaw(s.out, raw)
 }
 
 // waitQuiescent re-reads the host until fresh reports show no known work or

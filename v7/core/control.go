@@ -323,7 +323,7 @@ func (q *Queue) leave(w *txn, machine string, now bool) bool {
 func (q *Queue) stop(w *txn, a *store.Attempt, cause contract.StopCause) {
 	j := w.job(a.Ref.Job)
 	a.Stop = &store.StopOrder{Cause: cause, Save: j.Spec.Resumable, Grace: q.grace(j, a.Machine), At: w.now}
-	if !j.State.Terminal() && j.Attempt == a.Ref.Attempt {
+	if a.Executable() && !j.State.Terminal() && j.Attempt == a.Ref.Attempt {
 		j.State = contract.StateStopping
 		w.note(j.ID, "stop: "+string(cause))
 	}
@@ -364,7 +364,7 @@ func (q *Queue) SetHostOff(ctx context.Context, r contract.HostOff) (contract.Ho
 			return nil
 		}
 		for id, a := range q.attempts {
-			if a.Machine == r.Machine && a.Executable() && a.Stop == nil && (r.Device == "" || containsString(a.Devices, r.Device)) {
+			if a.Machine == r.Machine && a.EndedAt == nil && a.Stop == nil && (r.Device == "" || containsString(a.Devices, r.Device)) {
 				q.stop(w, w.attempt(id), contract.StopOff)
 			}
 		}
@@ -390,12 +390,20 @@ func (q *Queue) HostState(ctx context.Context, machine string) (contract.HostSta
 func (q *Queue) hostState(id string) contract.HostState {
 	m := q.machines[id]
 	s := contract.HostState{Machine: id, Role: m.rec.Inventory.Role, SliceGB: m.rec.Inventory.SliceGB, SliceCores: m.rec.Inventory.SliceCores, Off: m.rec.Off, DevicesOff: m.rec.DevicesOff}
+	now := q.clock.Now()
+	reimaged := reimageReport(m, now)
 	for _, a := range q.attempts {
 		if a.Machine == id {
 			s.Running = append(s.Running, a.Ref)
+			if reimaged && reimageCandidate(m, a) {
+				s.ReimageCandidates = append(s.ReimageCandidates, contract.HostReleaseCandidate{Ref: a.Ref, Revision: reimageRevision(m, a), Devices: slices.Clone(a.Devices)})
+			}
 		}
 	}
-	fresh := !m.lastSeen.IsZero() && q.clock.Now().Sub(m.lastSeen) <= m.allowance()
+	slices.SortFunc(s.ReimageCandidates, func(a, b contract.HostReleaseCandidate) int {
+		return compare(store.AttemptID(a.Ref), store.AttemptID(b.Ref))
+	})
+	fresh := !m.lastSeen.IsZero() && now.Sub(m.lastSeen) <= m.allowance()
 	s.Quiescent = fresh && len(s.Running) == 0 && m.reported == 0
 	return s
 }

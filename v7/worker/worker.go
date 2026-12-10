@@ -550,19 +550,25 @@ func (w *worker) requestDisk(volumes []contract.DiskVolume, need map[string]uint
 func (w *worker) rebindLocked() bool {
 	ok := true
 	for _, a := range w.attempts {
-		if a.cleaning || a.rec.Dirs.Root == "" || a.rec.Session == w.session {
-			continue
-		}
-		rec := a.rec
-		rec.Session = w.session
-		if err := writeRecord(w.cfg.Node.StateRoot, rec); err != nil {
-			log.Printf("worker: %v: custody record: %v", a.ref, err)
+		if !w.rebindAttemptLocked(a) {
 			ok = false
-			continue
 		}
-		a.rec.Session = w.session
 	}
 	return ok
+}
+
+func (w *worker) rebindAttemptLocked(a *attempt) bool {
+	if a.cleaning || a.rec.Dirs.Root == "" || a.rec.Session == w.session {
+		return true
+	}
+	rec := a.rec
+	rec.Session = w.session
+	if err := writeRecord(w.cfg.Node.StateRoot, rec); err != nil {
+		log.Printf("worker: %v: custody record: %v", a.ref, err)
+		return false
+	}
+	a.rec.Session = w.session
+	return true
 }
 
 // upgrade applies a release the queue names once per version. Running work
@@ -896,6 +902,16 @@ func (w *worker) apply(reply contract.CheckinReply) {
 					a.settled = true
 				}
 				w.releaseLocked(a)
+			}
+		}
+	}
+	for _, ref := range reply.Held {
+		if a := w.attempts[ref]; a != nil {
+			w.rebindAttemptLocked(a)
+			select {
+			case <-a.held:
+			default:
+				close(a.held)
 			}
 		}
 	}

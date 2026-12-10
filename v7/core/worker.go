@@ -117,7 +117,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 				switch {
 				case related && m.succeeds(old.Session):
 					w.attempt(id).Session = c.Session
-				case present && r.CustodySession == old.Session && !old.Executable():
+				case present && r.CustodySession != "" && r.CustodySession == old.Session && !old.Executable():
 					// This record proves custody for the attempt alone.
 					w.attempt(id).Session = c.Session
 				default:
@@ -126,9 +126,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			}
 			a := w.attemptOr(id)
 			if present {
-				if !a.Unsent && a.ExpiredAt != nil && a.EndedAt == nil {
-					q.tryRecover(w, a, r, c.Session)
-				}
+				q.tryRecover(w, a, r)
 			} else if d := q.unreported(w, a, &envMachine); d != nil {
 				reply.Directives = append(reply.Directives, *d)
 			}
@@ -137,7 +135,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			a := w.attemptOr(id)
 			if r.PrivateData && (r.Phase == contract.PhaseReleased && r.Deletion != nil || r.Phase == contract.PhaseExited && a == nil) {
 				w.extra = append(w.extra, func(tx *store.Tx) error {
-					return reconcileDeletion(tx, c.Machine, r, &reply)
+					return reconcileDeletion(tx, c, r, &reply, false)
 				})
 				continue
 			}
@@ -252,14 +250,19 @@ func (q *Queue) hasExecutableGrant(machine string) bool {
 	return false
 }
 
-// checkinDisplaced exchanges cleanup for an exact old custodian. It cannot
-// publish inventory, renew the bound session's leases or receive launches.
+// checkinDisplaced reconciles individual grants for a displaced custodian.
+// It cannot publish inventory, renew another session's grants or receive launches.
 func (q *Queue) checkinDisplaced(c contract.Checkin, reports map[string]contract.AttemptReport) (contract.CheckinReply, bool, error) {
 	reply := contract.CheckinReply{CustodyProofs: true, CleanupOnly: true, Period: busyPeriod}
 	handled := false
 	err := q.tx(func(w *txn) error {
 		for id, r := range reports {
 			a := w.attemptOr(id)
+			if a == nil && r.PrivateData && (r.Phase == contract.PhaseExited || r.Phase == contract.PhaseReleased && r.Deletion != nil) {
+				handled = true
+				w.extra = append(w.extra, func(tx *store.Tx) error { return reconcileDeletion(tx, c, r, &reply, true) })
+				continue
+			}
 			if a == nil && r.Phase == contract.PhaseReleased && r.Deletion == nil {
 				// The first commit may have dropped this reservation and
 				// lost its reply. A receipt can be acknowledged again.
@@ -267,11 +270,26 @@ func (q *Queue) checkinDisplaced(c contract.Checkin, reports map[string]contract
 				reply.ReleaseAcks = append(reply.ReleaseAcks, r.Ref)
 				continue
 			}
-			if a == nil || a.Machine != c.Machine || a.Executable() ||
-				a.Session != c.Session && a.Session != c.PreviousSession && a.Session != r.CustodySession {
+			if a == nil || a.Machine != c.Machine || a.Unsent || !matchesCustodian(a, c, r) {
 				continue
 			}
 			handled = true
+			if a.Session != c.Session && !recoveryProof(r) && r.Phase != contract.PhaseReleased && r.Phase != contract.PhaseRefused {
+				if a.EndedAt != nil && r.Phase != contract.PhaseRecovering {
+					reply.Stale = append(reply.Stale, r.Ref)
+				}
+				continue // recognizing a record does not prove what happened to its tree
+			}
+			if a.Session != c.Session {
+				a = w.attempt(id)
+				a.PriorCustodians = append(slices.Clone(a.PriorCustodians), a.Session)
+				a.Session = c.Session
+			} else if r.CustodySession == c.Session && len(a.PriorCustodians) > 0 {
+				a = w.attempt(id)
+				a.PriorCustodians = nil
+			}
+			q.tryRecover(w, a, r)
+			a = w.attemptOr(id)
 			if r.Phase == contract.PhaseReleased {
 				reply.ReleaseAcks = append(reply.ReleaseAcks, r.Ref)
 			}
@@ -280,10 +298,24 @@ func (q *Queue) checkinDisplaced(c contract.Checkin, reports map[string]contract
 			} else if d != nil {
 				reply.Directives = append(reply.Directives, *d)
 			}
+			if a = w.attemptOr(id); a.Executable() && a.Live() {
+				reply.Held = append(reply.Held, r.Ref)
+			}
 		}
 		return nil
 	})
+	if err == nil {
+		now := q.clock.Now()
+		for _, ref := range reply.Held {
+			q.attempts[store.AttemptID(ref)].CustodianSeen = now
+		}
+	}
 	return reply, handled, err
+}
+
+func matchesCustodian(a *store.Attempt, c contract.Checkin, r contract.AttemptReport) bool {
+	return a.Session == c.Session || !slices.Contains(a.PriorCustodians, c.Session) &&
+		(a.Session == c.PreviousSession || a.Session == r.CustodySession || slices.Contains(a.PriorCustodians, r.CustodySession))
 }
 
 func sameEnvironments(a, b map[string]contract.EnvironmentPreparation) bool {
@@ -378,8 +410,14 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		j := w.jobOr(a.Ref.Job)
 		if j != nil && j.CancelledAt == nil && j.Pause == nil {
 			switch r.Phase {
-			case contract.PhaseRunning, contract.PhaseFrozen, contract.PhaseSaving, contract.PhaseRecovering:
-				return nil, false // still waiting for proof or a later offer
+			case contract.PhaseRecovering:
+				return nil, false // the worker cannot yet signal the tree
+			case contract.PhaseRunning, contract.PhaseFrozen, contract.PhaseSaving:
+				return stopDirective(a), false // still awaiting proof or a later offer
+			case contract.PhaseStaging, contract.PhasePreparing:
+				if a.Stop != nil {
+					return stopDirective(a), false
+				}
 			}
 		}
 		a = w.attempt(id)
@@ -441,13 +479,17 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 	case contract.PhaseExited:
 		return nil, false // the result arrives through Complete
 	}
+	return stopDirective(a), false
+}
+
+func stopDirective(a *store.Attempt) *contract.Directive {
 	if s := a.Stop; s != nil {
 		if s.Kill {
-			return &contract.Directive{Ref: a.Ref, Action: contract.ActKill, Cause: s.Cause}, false
+			return &contract.Directive{Ref: a.Ref, Action: contract.ActKill, Cause: s.Cause}
 		}
-		return &contract.Directive{Ref: a.Ref, Action: contract.ActStop, Save: s.Save, Grace: s.Grace, Cause: s.Cause}, false
+		return &contract.Directive{Ref: a.Ref, Action: contract.ActStop, Save: s.Save, Grace: s.Grace, Cause: s.Cause}
 	}
-	return nil, false
+	return nil
 }
 
 // releaseAttempt records exact release before settlement so cancellation
@@ -637,13 +679,13 @@ func (q *Queue) current(ref contract.AttemptRef, machine, session string) *store
 	return a
 }
 
-// resultFence distinguishes a suspended original from a settled one.
-func (q *Queue) resultFence(r contract.AttemptResult) error {
-	if q.current(r.Ref, r.Machine, r.Session) != nil {
+// publicationFence distinguishes a suspended original from a settled one.
+func (q *Queue) publicationFence(ref contract.AttemptRef, machine, session string) error {
+	if q.current(ref, machine, session) != nil {
 		return nil
 	}
-	a := q.attempts[store.AttemptID(r.Ref)]
-	if a != nil && a.Machine == r.Machine && a.Session == r.Session && a.ExpiredAt != nil && a.EndedAt == nil {
+	a := q.attempts[store.AttemptID(ref)]
+	if a != nil && a.Machine == machine && a.Session == session && a.ExpiredAt != nil && a.EndedAt == nil {
 		return apiErr(503, contract.CodeCustodyPending, "check in to reconcile attempt custody")
 	}
 	return contract.ErrStale
@@ -653,7 +695,7 @@ func (q *Queue) resultFence(r contract.AttemptResult) error {
 // outside the lock; the attempt is rechecked before the commit.
 func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 	q.mu.Lock()
-	err, epoch := q.resultFence(r), q.epoch
+	err, epoch := q.publicationFence(r.Ref, r.Machine, r.Session), q.epoch
 	q.mu.Unlock()
 	if err != nil {
 		return err
@@ -668,7 +710,7 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 	statErr := q.statAll(ctx, "outputs", true, files)
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if err := q.resultFence(r); err != nil {
+	if err := q.publicationFence(r.Ref, r.Machine, r.Session); err != nil {
 		return err
 	}
 	if err := q.fenced("outputs", epoch, files); err != nil {
@@ -708,15 +750,15 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 	})
 }
 
-// reconcileDeletion reads the exact retained attempt, which leaves the live
-// set as soon as Complete commits. Checkin already bound the machine session.
-func reconcileDeletion(tx *store.Tx, machine string, r contract.AttemptReport, reply *contract.CheckinReply) error {
+// reconcileDeletion reads the retained attempt, which leaves the live set
+// as soon as Complete commits. A displaced session must prove exact custody.
+func reconcileDeletion(tx *store.Tx, c contract.Checkin, r contract.AttemptReport, reply *contract.CheckinReply, displaced bool) error {
 	var a store.Attempt
 	ok, err := tx.Get(store.Attempts, store.AttemptID(r.Ref), &a)
 	if err != nil {
 		return err
 	}
-	if !ok || a.Machine != machine || !a.ResultTransferred || a.Live() {
+	if !ok || a.Machine != c.Machine || !a.ResultTransferred || a.Live() || displaced && !matchesCustodian(&a, c, r) {
 		reply.Stale = append(reply.Stale, r.Ref)
 		return nil
 	}
@@ -725,7 +767,7 @@ func reconcileDeletion(tx *store.Tx, machine string, r contract.AttemptReport, r
 		return nil
 	}
 	d := r.Deletion
-	if !d.Verified || d.Machine != machine || d.At.IsZero() || !slices.Equal(d.Removed, []string{"attempt_tree", "custody_payload"}) {
+	if !d.Verified || d.Machine != c.Machine || d.At.IsZero() || !slices.Equal(d.Removed, []string{"attempt_tree", "custody_payload"}) {
 		return nil
 	}
 	if a.Deletion == nil {
@@ -743,8 +785,8 @@ func reconcileDeletion(tx *store.Tx, machine string, r contract.AttemptReport, r
 func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPublication) (contract.CheckpointAck, error) {
 	var epoch uint64
 	check := func() (contract.CheckpointAck, bool, error) {
-		if q.current(p.Ref, p.Machine, p.Session) == nil {
-			return contract.CheckpointAck{}, false, contract.ErrStale
+		if err := q.publicationFence(p.Ref, p.Machine, p.Session); err != nil {
+			return contract.CheckpointAck{}, false, err
 		}
 		var accepted int64
 		if c := q.jobs[p.Ref.Job].Checkpoint; c != nil {

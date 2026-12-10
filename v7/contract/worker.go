@@ -95,6 +95,7 @@ type DeletionReceipt struct {
 type CheckinReply struct {
 	ReleaseAcks   []AttemptRef      `json:"release_acks,omitempty"`   // exact releases committed by the queue
 	CleanupOnly   bool              `json:"cleanup_only,omitempty"`   // for a displaced session without machine authority
+	Held          []AttemptRef      `json:"held,omitempty"`           // displaced attempts authorized to publish under this session
 	CustodyProofs bool              `json:"custody_proofs,omitempty"` // supports LiveTree and CustodySession
 	DeletionAcks  []AttemptRef      `json:"deletion_acks,omitempty"`
 	Directives    []Directive       `json:"directives"`

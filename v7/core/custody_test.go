@@ -63,6 +63,9 @@ func TestAttemptCustody(t *testing.T) {
 							t.Fatalf("start did not replay the durable grant: %+v", d)
 						}
 					}
+					if phase != contract.PhaseRunning && e.job(j.ID).Starts != 0 {
+						t.Fatal("pre-start grant counted a command start")
+					}
 				})
 			}
 		}
@@ -97,6 +100,10 @@ func TestAttemptCustody(t *testing.T) {
 					}
 					e.clock.Advance(time.Second)
 					e.tick()
+					save.Checkpoint.Generation = 4
+					if _, err := e.q.PublishCheckpoint(e.ctx, save); code(err) != contract.CodeCustodyPending {
+						t.Errorf("provisional expiry discarded a final checkpoint: %v", err)
+					}
 					if err := e.complete("m1", "s1", original, true, "", nil); code(err) != contract.CodeCustodyPending {
 						t.Fatalf("expired attempt accepted or discarded its pending result: %v", err)
 					}
@@ -118,6 +125,7 @@ func TestAttemptCustody(t *testing.T) {
 					r := contract.AttemptReport{Ref: original, Phase: proof, LiveTree: proof == contract.PhaseRunning}
 					r.StartedAt = &t0
 					reply := custodyCheckin(e, "m1", "s2", "s1", r)
+					save.Session = "s2"
 					if offered != nil {
 						want := 2
 						if replacement == "offered then requeued" {
@@ -128,6 +136,9 @@ func TestAttemptCustody(t *testing.T) {
 						}
 						if err := e.complete("m1", "s2", original, true, "", nil); !errors.Is(err, contract.ErrStale) {
 							t.Fatalf("replacement has been offered, original result: %v", err)
+						}
+						if _, err := e.q.PublishCheckpoint(e.ctx, save); !errors.Is(err, contract.ErrStale) {
+							t.Fatalf("replacement has been offered, original checkpoint: %v", err)
 						}
 						if proof == contract.PhaseRunning && !slices.Equal(reply.Stale, []contract.AttemptRef{original}) {
 							t.Fatalf("duplicate was not directed to the stop path: %+v", reply)
@@ -145,6 +156,9 @@ func TestAttemptCustody(t *testing.T) {
 					}
 					if got := e.job(j.ID); got.Attempt != original.Attempt || got.State != contract.StateRunning || got.Losses != 0 || got.InfrastructureRetries != 0 {
 						t.Fatalf("original did not recover: attempt %d state %s losses %d retries %d", got.Attempt, got.State, got.Losses, got.InfrastructureRetries)
+					}
+					if ack, err := e.q.PublishCheckpoint(e.ctx, save); err != nil || !ack.Accepted || ack.Generation != 4 {
+						t.Fatalf("recovered final checkpoint: %+v %v", ack, err)
 					}
 					if err := e.complete("m1", "s2", original, true, "", nil); err != nil {
 						t.Fatal(err)
@@ -203,7 +217,9 @@ func TestAttemptCustody(t *testing.T) {
 
 	t.Run("displaced recovery awaits proof", func(t *testing.T) {
 		e := newEnv(t)
-		j := e.submit(spec("displaced recovery"))
+		s := spec("displaced recovery")
+		s.WorkerData = contract.WorkerDataEphemeral
+		j := e.submit(s)
 		original := e.start("m1", "s1")
 		e.clock.Advance(machineLossGrace)
 		e.tick()
@@ -217,34 +233,199 @@ func TestAttemptCustody(t *testing.T) {
 		if err := e.complete("m1", "s1", original, true, "", nil); code(err) != contract.CodeCustodyPending {
 			t.Fatalf("unverified cleanup report settled the loss: %v", err)
 		}
-		live := running(original)
-		live.LiveTree, live.CustodySession = true, "s1"
-		reply = custodyCheckin(e, "m1", "unrelated", "", live)
-		if len(reply.Stale) != 0 {
-			t.Fatalf("exact attempt custody was fenced before an offer: %+v", reply)
+		exit := contract.AttemptReport{Ref: original, Phase: contract.PhaseExited, StartedAt: &t0}
+		reply = custodyCheckin(e, "m1", "s1", "", exit)
+		if !reply.CleanupOnly || len(reply.Directives) != 0 || len(reply.Stale) != 0 {
+			t.Fatalf("displaced custodian's exit was discarded: %+v", reply)
 		}
-		if err := e.complete("m1", "unrelated", original, true, "", nil); err != nil {
+		if err := e.complete("m1", "s1", original, true, "", nil); err != nil {
 			t.Fatal(err)
 		}
 		if got := e.job(j.ID); got.State != contract.StateSucceeded || got.Losses != 0 {
 			t.Fatalf("recovered job state %s, losses %d", got.State, got.Losses)
 		}
+		// Replay a lost completion reply, then verify that only the exact
+		// displaced custodian can confirm deletion of the private data.
+		exit.PrivateData = true
+		reply = custodyCheckin(e, "m1", "s1", "", exit)
+		if d := find(reply, contract.ActRelease); d == nil || !d.ResultAccepted {
+			t.Fatalf("the displaced custodian lost its result acknowledgement: %+v", reply)
+		}
+		receipt := contract.AttemptReport{Ref: original, Phase: contract.PhaseReleased, PrivateData: true,
+			Deletion: &contract.DeletionReceipt{Machine: "m1", At: e.clock.Now(), Removed: []string{"attempt_tree", "custody_payload"}, Verified: true}}
+		if reply := custodyCheckin(e, "m1", "stranger", "", receipt); len(reply.DeletionAcks) != 0 {
+			t.Fatalf("an unrelated session was allowed to confirm deletion: %+v", reply)
+		}
+		if reply := custodyCheckin(e, "m1", "s1", "", receipt); !slices.Equal(reply.DeletionAcks, []contract.AttemptRef{original}) {
+			t.Fatalf("the exact displaced custodian could not confirm deletion: %+v", reply)
+		}
+	})
+
+	t.Run("displaced live recovery has its own contact window", func(t *testing.T) {
+		e := newEnv(t)
+		j := e.submit(spec("displaced live recovery"))
+		original := e.start("m1", "s1")
+		e.clock.Advance(machineLossGrace)
+		e.tick()
+		custodyCheckin(e, "m1", "unrelated", "")
+		live := running(original)
+		live.LiveTree = true
+		reply := custodyCheckin(e, "m1", "s1", "", live)
+		if !reply.CleanupOnly || !slices.Equal(reply.Held, []contract.AttemptRef{original}) || len(reply.Stale) != 0 {
+			t.Fatalf("displaced custodian's live proof was discarded: %+v", reply)
+		}
+		// Re-exec twice without persisting the first custody transfer, as
+		// happens when the queue commits a check-in but its reply is lost.
+		live.CustodySession = "s1"
+		for _, successor := range []string{"s2", "s3"} {
+			reply = custodyCheckin(e, "m1", successor, "s1", live)
+			if !reply.CleanupOnly || !slices.Equal(reply.Held, []contract.AttemptRef{original}) {
+				t.Fatalf("displaced successor lost its grant: %+v", reply)
+			}
+		}
+		e.reopen()
+		e.q.StartServing()
+		e.clock.Advance(machineLossGrace - time.Second)
+		custodyCheckin(e, "m1", "unrelated", "")
+		e.tick()
+		if got := e.job(j.ID); got.State != contract.StateRunning || got.Session != "s3" {
+			t.Fatalf("displaced grant lost before its deadline: %+v", got)
+		}
+		e.clock.Advance(time.Second)
+		e.tick()
+		if got := e.job(j.ID); got.State != contract.StateQueued || !custodyHeld(e, original) {
+			t.Fatalf("the bound worker's contact renewed someone else's grant: %+v", got)
+		}
+	})
+
+	t.Run("maintenance stops expired custody", func(t *testing.T) {
+		e := newEnv(t)
+		s := spec("maintenance")
+		s.Resumable, s.CheckpointPolicy = true, "local_files"
+		j := e.submit(s)
+		original := e.start("m1", "s1")
+		e.clock.Advance(machineLossGrace)
+		e.tick()
+		if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true, Stop: true}); err != nil {
+			t.Fatal(err)
+		}
+		e.reopen()
+		live := running(original)
+		live.LiveTree = true
+		reply := custodyCheckin(e, "m1", "s2", "s1", live)
+		if stop := find(reply, contract.ActStop); stop == nil || stop.Cause != contract.StopOff || !stop.Save || len(reply.Stale) != 0 {
+			t.Fatalf("return bypassed the durable maintenance stop: %+v", reply)
+		}
+		if err := e.complete("m1", "s2", original, false, contract.OutcomePlanned, nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := e.job(j.ID); got.State != contract.StateQueued || got.Losses != 0 || custodyHeld(e, original) {
+			t.Fatalf("maintenance move did not release without loss: %+v", got)
+		}
+	})
+
+	t.Run("reimaged host reclaims stranded reservation", func(t *testing.T) {
+		e := newEnv(t)
+		e.planner.mu.Lock()
+		e.planner.devices = []string{"gpu0", "gpu1"}
+		e.planner.mu.Unlock()
+		e.submit(spec("reimage"))
+		original := e.start("m1", "s1")
+		e.clock.Advance(machineLossGrace)
+		e.tick()
+		if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true}); err != nil {
+			t.Fatal(err)
+		}
+		custodyCheckin(e, "m1", "reimaged", "")
+		if !custodyHeld(e, original) {
+			t.Fatal("empty report released the old reservation")
+		}
+		st, err := e.q.HostState(e.ctx, "m1")
+		if err != nil || st.Quiescent || len(st.ReimageCandidates) != 1 || st.ReimageCandidates[0].Ref != original {
+			t.Fatalf("reimage candidate: %+v, %v", st, err)
+		}
+		r := contract.HostRelease{Machine: "m1", Ref: original, Revision: st.ReimageCandidates[0].Revision, TreeGone: true,
+			ClearedDevices: []string{"gpu1", "gpu0"}}
+		for _, bad := range []contract.HostRelease{
+			{Machine: "m1", Ref: original, Revision: r.Revision, ClearedDevices: r.ClearedDevices},
+			{Machine: "m1", Ref: original, Revision: r.Revision, TreeGone: true, ClearedDevices: []string{"gpu0", "gpu0"}},
+			{Machine: "m1", Ref: original, Revision: "obsolete", TreeGone: true, ClearedDevices: r.ClearedDevices},
+		} {
+			if _, err := e.q.ReleaseHostReservation(e.ctx, bad); err == nil || !custodyHeld(e, original) {
+				t.Fatalf("incomplete or outdated evidence released custody: %+v, %v", bad, err)
+			}
+		}
+		e.reopen()
+		if _, err := e.q.ReleaseHostReservation(e.ctx, r); code(err) != "reimage_report_required" || !custodyHeld(e, original) {
+			t.Fatalf("release did not require a fresh report: %v", err)
+		}
+		custodyCheckin(e, "m1", "reimaged", "")
+		if st, err := e.q.ReleaseHostReservation(e.ctx, r); err != nil || !st.Quiescent {
+			t.Fatalf("verified release: %+v, %v", st, err)
+		}
+		e.reopen()
+		if custodyHeld(e, original) {
+			t.Fatal("verified reimage could not release the reservation")
+		}
+		if _, err := e.q.ReleaseHostReservation(e.ctx, r); err != nil {
+			t.Fatalf("committed evidence could not be replayed: %v", err)
+		}
+		if err := e.complete("m1", "s1", original, true, "", nil); !errors.Is(err, contract.ErrStale) {
+			t.Fatalf("release reopened result authority: %v", err)
+		}
+		if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1"}); err != nil {
+			t.Fatal(err)
+		}
+		if next := e.start("m1", "reimaged"); next.Job != original.Job || next.Attempt != original.Attempt+1 {
+			t.Fatalf("released slots did not reach placement: %+v", next)
+		}
 	})
 
 	t.Run("released legacy rows", func(t *testing.T) {
-		for _, disposition := range []string{"verified", "original only", "superseded"} {
+		for _, disposition := range []string{
+			"verified", "original only", "timeout held", "superseded", "worker restart", "restart unsent",
+			"duplicate still held", "duplicate released", "duplicate unsent", "dropped", "refused", "accepted",
+		} {
 			t.Run(disposition, func(t *testing.T) {
 				e := newEnv(t)
 				j := e.submit(spec("older"))
-				original := e.start("m1", "s1")
+				var original contract.AttemptRef
+				switch disposition {
+				case "duplicate unsent", "restart unsent", "refused":
+					e.checkin("m1", "s1")
+					e.tick()
+					original = contract.AttemptRef{Job: j.ID, Attempt: 1}
+					if disposition == "refused" && find(e.checkin("m1", "s1"), contract.ActStart) == nil {
+						t.Fatal("no historical offer to refuse")
+					}
+				default:
+					original = e.start("m1", "s1")
+				}
 				e.clock.Advance(20 * time.Second)
 				// Write the historical shape into the temporary fixture.
 				// Only exact releases carried the old verification bit.
 				e.q.mu.Lock()
 				err := e.q.tx(func(w *txn) error {
 					a := w.attempt(store.AttemptID(original))
-					a.Released = true
-					e.q.endAttempt(w, a, contract.OutcomeHostFault, &contract.Cause{Operation: "machine", Class: "lost"}, nil)
+					a.Released = disposition != "duplicate still held" && disposition != "timeout held"
+					cause := &contract.Cause{Operation: "machine", Class: "lost"}
+					outcome := contract.OutcomeHostFault
+					var result *contract.AttemptResult
+					switch disposition {
+					case "worker restart", "restart unsent":
+						cause = &contract.Cause{Operation: "worker", Class: "restart"}
+					case "dropped":
+						cause = &contract.Cause{Operation: "worker", Class: "dropped"}
+					case "duplicate still held", "duplicate released", "duplicate unsent":
+						cause = &contract.Cause{Operation: "worker", Code: "duplicate_reconciled"}
+						outcome = contract.OutcomePlanned
+					case "refused":
+						a.Phase, cause = contract.PhaseRefused, nil
+					case "accepted":
+						outcome, cause = contract.OutcomeAccepted, nil
+						result = &contract.AttemptResult{Success: true, Released: true}
+					}
+					e.q.endAttempt(w, a, outcome, cause, result)
 					w.extra = append(w.extra, func(tx *store.Tx) error {
 						if err := tx.Delete(store.Settings, custodyModelVersion); err != nil {
 							return err
@@ -272,16 +453,18 @@ func TestAttemptCustody(t *testing.T) {
 				}
 				e.reopen()
 				e.reopen() // migration keeps the reservation and is idempotent
-				if held := custodyHeld(e, original); held != (disposition != "verified") {
+				canRecover := disposition == "original only" || disposition == "timeout held"
+				wantHeld := canRecover || disposition == "superseded" || disposition == "worker restart" || disposition == "duplicate still held"
+				if held := custodyHeld(e, original); held != wantHeld {
 					t.Fatalf("historical release %s, held=%v", disposition, held)
 				}
-				if disposition == "verified" {
+				if !wantHeld {
 					return
 				}
 				r := running(original)
 				r.LiveTree = true
 				reply := custodyCheckin(e, "m1", "s2", "s1", r)
-				if disposition == "original only" {
+				if canRecover {
 					if len(reply.Stale) != 0 {
 						t.Fatalf("verified historical original was stopped: %+v", reply)
 					}

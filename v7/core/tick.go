@@ -58,6 +58,10 @@ func (q *Queue) tickMachines(w *txn) []machineLoss {
 	}
 	q.contactMu.Unlock()
 	widespread := len(q.machines) >= 2 && 2*len(past) > len(q.machines)
+	window := machineLossGrace
+	if widespread {
+		window *= 2
+	}
 	var lost []machineLoss
 	for _, l := range past {
 		if widespread {
@@ -67,15 +71,20 @@ func (q *Queue) tickMachines(w *txn) []machineLoss {
 			lost = append(lost, l)
 		}
 	}
-	if len(lost) == 0 {
-		return nil
-	}
 	machines := make(map[string]bool, len(lost))
 	for _, l := range lost {
 		machines[l.machine] = true
 	}
 	for id, a := range q.attempts {
-		if machines[a.Machine] && a.Executable() {
+		if !a.Executable() {
+			continue
+		}
+		m := q.machines[a.Machine]
+		expired := machines[a.Machine]
+		if m != nil && m.rec.Session != a.Session {
+			expired = !w.now.Before(maxTime(q.openedAt, a.CustodianSeen, time.Time{}).Add(window))
+		}
+		if expired {
 			q.expireGrant(w, w.attempt(id))
 		}
 	}

@@ -33,6 +33,7 @@ type attempt struct {
 	stopLaunch context.CancelFunc
 	exited     chan struct{} // closed when the process tree is gone
 	released   chan struct{} // closed when the queue acknowledged the result or refusal
+	held       chan struct{} // closed when this displaced session may publish for this attempt
 
 	// Used only by the life goroutine.
 	wall    <-chan time.Time
@@ -69,12 +70,24 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 		xpu:      l.Variant.Target.Platform == "xpu",
 		exited:   make(chan struct{}),
 		released: make(chan struct{}),
+		held:     make(chan struct{}),
 		rec:      rec,
 		phase:    contract.PhaseStaging,
 	}
 	a.ctx, a.cancel = context.WithCancel(w.ctx)
 	a.launchCtx, a.stopLaunch = context.WithCancel(a.ctx)
 	return a
+}
+
+func (w *worker) awaitPublication(ctx context.Context, a *attempt) bool {
+	select {
+	case <-w.bound:
+		return true
+	case <-a.held:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func (a *attempt) report() contract.AttemptReport {
@@ -500,7 +513,7 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 		a.pubDone = make(chan struct{})
 		go func() {
 			defer close(a.pubDone)
-			if !w.awaitBound(ctx) {
+			if !w.awaitPublication(ctx, a) {
 				return
 			}
 			if err := a.pub.Run(ctx); err != nil && ctx.Err() == nil {
@@ -623,7 +636,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 // (success, the job's own failure) needs no save, so a local failure costs
 // only the save.
 func (w *worker) publishFinal(a *attempt, outcome contract.Outcome) bool {
-	if !w.awaitBound(a.ctx) {
+	if !w.awaitPublication(a.ctx, a) {
 		return false
 	}
 	requeues := outcome == contract.OutcomePlanned || outcome == contract.OutcomeHostFault
@@ -750,7 +763,7 @@ func jobsFile(err error) bool {
 // deliver sends the attempt's remaining logs, in order, and then its
 // result. Offline it waits for the queue, one check-in period at a time.
 func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
-	if !w.awaitBound(a.ctx) {
+	if !w.awaitPublication(a.ctx, a) {
 		return
 	}
 	accepted := func() bool {

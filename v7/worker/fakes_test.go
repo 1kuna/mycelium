@@ -53,11 +53,12 @@ type fakeAPI struct {
 	// session is the one the queue holds this machine's attempts under, as
 	// core does: a new session takes over only when it names this one as
 	// its previous session. Reports under any other session are stale.
-	session string
-	logGate chan struct{} // when set, AppendLogs waits on it: a slow link
-	busy    int           // the next n results are refused: retention is removing a named file
-	saves   []contract.CheckpointPublication
-	forgot  bool // the queue forgot this machine: it refuses check-ins until one carries the inventory
+	session           string
+	logGate           chan struct{} // when set, AppendLogs waits on it: a slow link
+	busy              int           // the next n results are refused: retention is removing a named file
+	pendingCheckpoint bool          // the exact attempt's expired custody is awaiting proof
+	saves             []contract.CheckpointPublication
+	forgot            bool // the queue forgot this machine: it refuses check-ins until one carries the inventory
 }
 
 func (f *fakeAPI) Checkin(_ context.Context, c contract.Checkin) (contract.CheckinReply, error) {
@@ -120,6 +121,10 @@ func (f *fakeAPI) PublishCheckpoint(_ context.Context, p contract.CheckpointPubl
 	}
 	if f.stale[p.Ref] || p.Session != f.session {
 		return contract.CheckpointAck{}, contract.ErrStale
+	}
+	if f.pendingCheckpoint {
+		f.ev.add("checkpoint pending")
+		return contract.CheckpointAck{}, &contract.APIError{Status: 503, Code: contract.CodeCustodyPending}
 	}
 	f.saves = append(f.saves, p)
 	f.ev.add("save")

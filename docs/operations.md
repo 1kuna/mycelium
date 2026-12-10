@@ -665,6 +665,15 @@ No manual spool or database edits are needed.
 
 ## Other recovery procedures
 
+- **Reimaged v7 host with lost custody:** Keep the whole host off in queue
+  maintenance and let the reimaged worker check in. From `myce host status
+  HOST`, copy the exact job, attempt, revision and device list from
+  `reimage_candidates`. Verify on that same physical host that the reimage
+  removed the old tree and each listed card is clear. Submit the attestation
+  with `myce host release HOST JOB ATTEMPT --revision REV --tree-gone` and add
+  `--clear-device DEVICE` for each listed card. This commits physical release
+  of that reservation. The host stays in maintenance until `myce host on`.
+  The [custody model](v7/custody-model.md) describes when release can commit.
 - **NAS mount lost or slow:** see [NAS mounts](#nas-mounts).
 - **Accelerator quarantined after driver faults:** a Linux worker reads the
   kernel journal (`journalctl -k`) as its own account and

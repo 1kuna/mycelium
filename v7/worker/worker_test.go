@@ -559,29 +559,48 @@ func TestRestartPublishesAdoptedExitsFinalSave(t *testing.T) {
 	live := h.runner.proc(0)
 	h.runner.adopt[ref1] = live
 	h.restart()
-	// The job's save on its way out, then its exit, before any check-in.
-	dir := attemptDirs(h.root, "job-1-1").Checkpoint
-	state := []byte(`{"step": 9}`)
-	if err := os.MkdirAll(dir+"/generation-9", 0o700); err != nil {
-		t.Fatal(err)
-	}
-	os.WriteFile(dir+"/generation-9/state.json", state, 0o600)
-	marker := fmt.Sprintf(`{"protocol":%q,"myce_checkpoint":{"generation":9,"files":{"generation-9/state.json":{"sha256":%q,"size_bytes":%d}}}}`,
-		contract.CheckpointProtocolFiles, h.xfer.ref(string(state)).SHA256, len(state))
-	os.WriteFile(dir+"/"+contract.CheckpointMarker, []byte(marker), 0o600)
+	// The job writes its final save and exits before reconciliation.
+	dir := h.runner.spec(0).Dirs.Checkpoint
+	writeGeneration(t, h, dir, 9, []byte(`{"step": 9}`))
 	live.exit(contract.Exit{Code: 0})
 	for deadline := time.Now().Add(5 * time.Second); !h.phase(ref1, contract.PhaseExited)(); time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("the adopted exit was not seen")
 		}
 	}
-	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+	h.api.pendingCheckpoint = true
+	h.api.push(contract.CheckinReply{CleanupOnly: true, CustodyProofs: true, Held: []contract.AttemptRef{ref1}})
+	h.cycle()
+	// Only that attempt can publish. No later full machine check-in unblocks
+	// it, and a provisional response retains the checkpoint and its result.
+	for deadline := time.Now().Add(5 * time.Second); !slices.Contains(h.ev.all(), "checkpoint pending"); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("displaced worker did not try to publish its final checkpoint")
+		}
+	}
+	if _, ok := h.api.result(); ok {
+		t.Fatal("result overtook the pending final checkpoint")
+	}
+	h.api.mu.Lock()
+	h.api.pendingCheckpoint = false
+	h.api.mu.Unlock()
+	for deadline := time.Now().Add(5 * time.Second); !slices.Contains(h.ev.all(), "complete"); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("displaced worker abandoned its pending result")
+		}
+		h.clock.Advance(firstPeriod)
+	}
 	res, _ := h.api.result()
 	h.api.mu.Lock()
 	saves := h.api.saves
 	h.api.mu.Unlock()
 	if !res.Success || len(saves) != 1 || saves[0].Checkpoint.Generation != 9 || saves[0].Session != h.w.session {
 		t.Fatalf("result %+v, saves %+v", res, saves)
+	}
+	select {
+	case <-h.w.bound:
+		t.Fatal("attempt custody granted machine authority")
+	default:
 	}
 }
 

@@ -43,6 +43,7 @@ type Queue interface {
 	Leave(ctx context.Context, machine string, now bool) (waitingForNonResumable bool, err error)
 	SetHostOff(ctx context.Context, r HostOff) (HostState, error)
 	HostState(ctx context.Context, machine string) (HostState, error)
+	ReleaseHostReservation(ctx context.Context, r HostRelease) (HostState, error)
 
 	// Owner policy (MY-29) and production parity (MY-19, MY-51).
 	Policy(ctx context.Context) (Policy, []byte, error) // parsed and its YAML document
@@ -130,6 +131,23 @@ type HostState struct {
 	DevicesOff map[string]string `json:"devices_off,omitempty"`
 	Quiescent  bool              `json:"quiescent"` // fresh report shows no known work or cleanup
 	Running    []AttemptRef      `json:"running,omitempty"`
+
+	ReimageCandidates []HostReleaseCandidate `json:"reimage_candidates,omitempty"`
+}
+
+type HostReleaseCandidate struct {
+	Ref      AttemptRef `json:"ref"`
+	Revision string     `json:"revision"` // binds the reservation to the currently bound session
+	Devices  []string   `json:"devices,omitempty"`
+}
+
+// HostRelease attests the physical release of one reservation after a reimage.
+type HostRelease struct {
+	Machine        string     `json:"-"` // taken from the route
+	Ref            AttemptRef `json:"ref"`
+	Revision       string     `json:"revision"`
+	TreeGone       bool       `json:"tree_gone"`
+	ClearedDevices []string   `json:"cleared_devices,omitempty"`
 }
 
 type ParityApproval struct {

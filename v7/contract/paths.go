@@ -42,8 +42,10 @@ const (
 	RouteLeave      = "POST /api/workers/{id}/leave" // {now} -> {ok, waiting_for_non_resumable}
 
 	// Operator.
-	RouteHostOff    = "POST /api/hosts/{id}/maintenance"
-	RouteHostState  = "GET /api/hosts/{id}/maintenance"
+	RouteHostOff     = "POST /api/hosts/{id}/maintenance"
+	RouteHostState   = "GET /api/hosts/{id}/maintenance"
+	RouteHostRelease = "POST /api/hosts/{id}/reimage-release"
+
 	RoutePolicyGet  = "GET /api/policy"
 	RoutePolicySet  = "PUT /api/policy"
 	RouteParityList = "GET /api/parity"
