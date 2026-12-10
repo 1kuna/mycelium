@@ -460,8 +460,13 @@ func TestCompletionWebhook(t *testing.T) {
 	time.Sleep(50 * time.Millisecond) // a redelivery would be one event away
 	stop()
 	d := deliveries()
-	if len(d) != 1 || d[0]["delivery_id"] != "job-completion/"+j.ID || d[0]["status"] != "succeeded" || d[0]["key"] != "hook-1" {
+	if len(d) != 1 || d[0]["delivery_id"] != "job-completion/"+j.ID || d[0]["status"] != "succeeded" || d[0]["job_id"] != j.ID {
 		t.Fatalf("deliveries %v", d)
+	}
+	for _, field := range []string{"key", "submission_key"} {
+		if _, exists := d[0][field]; exists {
+			t.Fatalf("completion payload exposed %s", field)
+		}
 	}
 }
 
