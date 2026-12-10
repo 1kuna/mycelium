@@ -36,6 +36,10 @@ func darwinJobProcesses(string, string) error {
 	return fmt.Errorf("Darwin job identities require macOS")
 }
 
+func darwinRemoveAttempt(string) error {
+	return fmt.Errorf("Darwin attempt removal requires macOS")
+}
+
 func newHost(cfg Config) (host, error) {
 	// A same-user job must not read the token from this process's memory
 	// or environment through /proc (MY-23). Exec makes children dumpable again.

@@ -34,8 +34,9 @@ type record struct {
 	Setup                 time.Duration             `json:"setup"`
 	Staging               time.Duration             `json:"staging"`
 	Staged                uint64                    `json:"staged_bytes"`
-	Released              bool                      `json:"released,omitempty"`  // exact exit proof waiting for acknowledgement
-	Preserved             bool                      `json:"preserved,omitempty"` // keep the attempt folder during release
+	Released              bool                      `json:"released,omitempty"`    // exact exit proof waiting for acknowledgement
+	Preserved             bool                      `json:"preserved,omitempty"`   // keep the attempt folder during release
+	DeleteTree            bool                      `json:"delete_tree,omitempty"` // release alone does not authorize removal
 	PrivateData           bool                      `json:"private_data,omitempty"`
 	EnvironmentView       *contract.EnvironmentView `json:"environment_view,omitempty"`
 	PublicEnvironment     string                    `json:"public_environment,omitempty"`
@@ -410,17 +411,31 @@ func (w *worker) recover(ctx context.Context) error {
 	defer w.mu.Unlock()
 	for _, rec := range recs {
 		if rec.Released {
-			if rec.Preserved {
-				if err := w.preserveAttempt(rec.Dirs.Root, "exit or result custody unconfirmed"); err != nil {
-					log.Printf("worker: preserved %s; receipt: %v", rec.Dirs.Root, err)
-				}
-			} else if err := removeAttemptTree(rec.Dirs.Root); err != nil {
-				return err
-			}
 			w.prevSession = rec.Session
 			a := w.newAttempt(contract.Launch{Ref: rec.Ref}, rec)
-			a.phase = contract.PhaseReleased
+			a.phase = contract.PhaseExited
+			a.cleaning, a.settled = true, true
 			w.attempts[rec.Ref] = a
+			if rec.Preserved || !rec.DeleteTree {
+				// Legacy exact exit journals do not say whether private
+				// data was accepted. Keep any bytes still present.
+				if _, err := os.Lstat(rec.Dirs.Root); rec.Preserved || !errors.Is(err, fs.ErrNotExist) {
+					if err := w.preserveAttempt(rec.Dirs.Root, "exit or result custody unconfirmed"); err != nil {
+						log.Printf("worker: preserved %s; receipt: %v", rec.Dirs.Root, err)
+					}
+				}
+				a.phase = contract.PhaseReleased
+				continue
+			}
+			// Keep exact release in the ledger until the tree is gone, but
+			// let the worker check in and adopt other attempts in the meantime.
+			w.wg.Add(1)
+			go func() {
+				defer w.wg.Done()
+				if w.retryDeletion(a, func() error { return w.removeReleasedTree(a.dirs.Root) }) {
+					w.setPhase(a, contract.PhaseReleased)
+				}
+			}()
 			continue
 		}
 		if rec.Deletion != nil {
@@ -549,7 +564,7 @@ func (w *worker) checkRecoveredExits() {
 // A re-exec before the check-in acknowledgement can resend that receipt.
 // Caller holds w.mu.
 func (w *worker) rememberRelease(a *attempt, preserve bool) {
-	rec := record{Ref: a.ref, Dirs: a.dirs, Session: a.rec.Session, Released: true, Preserved: preserve}
+	rec := record{Ref: a.ref, Dirs: a.dirs, Session: a.rec.Session, Released: true, Preserved: preserve, DeleteTree: !preserve}
 	if err := writeRecord(w.cfg.Node.StateRoot, rec); err != nil {
 		log.Printf("worker: %v: write release custody: %v", a.ref, err)
 		return

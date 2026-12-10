@@ -42,6 +42,42 @@ func TestLegacyQualificationSupervisorDirectory(t *testing.T) {
 	}
 }
 
+func TestRemoveDarwinAttemptConfinesDeletion(t *testing.T) {
+	state := t.TempDir()
+	t.Chdir(state) // restore the working directory after the helper's fchdir
+	uid := uint32(os.Getuid())
+	root := filepath.Join(state, "attempts", "job-1")
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	retained := filepath.Join(state, "retained")
+	if err := os.WriteFile(retained, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(retained, filepath.Join(root, "outside")); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(state, "attempts", "job-2")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeDarwinAttempt(root, uid+1); err == nil {
+		t.Fatal("helper accepted an attempt parent owned by another user")
+	}
+	if err := removeDarwinAttempt(alias, uid); err == nil {
+		t.Fatal("helper accepted a symlink as an attempt root")
+	}
+	if err := removeDarwinAttempt(root, uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(root); !os.IsNotExist(err) {
+		t.Fatalf("attempt root after removal: %v", err)
+	}
+	if b, err := os.ReadFile(retained); err != nil || string(b) != "keep" {
+		t.Fatalf("retained file after removal: %q, %v", b, err)
+	}
+}
+
 func TestPublicImageReadOnlyInPlainJobs(t *testing.T) {
 	state := t.TempDir()
 	images := filepath.Join(state, "cache", "environments", "public", "envs-v2")

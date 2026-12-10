@@ -5,16 +5,35 @@ set -euo pipefail
 
 fail() { echo "mycelium job pool: $*" >&2; exit 1; }
 
-[[ "$(uname -s)" == Darwin && "$EUID" == 0 && "$#" -eq 3 ]] ||
-    fail "as root, pass RELEASE_BINARY WORKER_USER SLOT_COUNT"
+[[ "$(uname -s)" == Darwin && "$EUID" == 0 ]] || fail "run as root on macOS"
+requirement='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and identifier "io.github.1kuna.mycelium"'
+support='/Library/Application Support/Mycelium'
+roster="$support/job-pool"
+
+verify_release() {
+    /usr/bin/codesign --verify --strict "-R=$requirement" "$1"
+}
+
+# Existing supervisors can use either helper during a rolling release.
+# Refresh only that binary, without changing accounts, leases or processes.
+if [[ "$#" -eq 2 && "$1" == --refresh-helper ]]; then
+    [[ -d "$support" && ! -L "$support" && -O "$support" && -f "$roster" ]] ||
+        fail "plain-job pool is not provisioned"
+    (( (8#$(/usr/bin/stat -f %Lp "$support") & 022) == 0 )) ||
+        fail "plain-job pool directory is writable by other users"
+    helper=$(/usr/bin/mktemp "$support/.job-helper.XXXXXX")
+    trap '/bin/rm -f -- "$helper"' EXIT
+    /usr/bin/install -o root -g wheel -m 0755 "$2" "$helper"
+    verify_release "$helper"
+    /bin/mv -f "$helper" "$support/job-helper"
+    exit 0
+fi
+
+[[ "$#" -eq 3 ]] || fail "pass RELEASE_BINARY WORKER_USER SLOT_COUNT or --refresh-helper RELEASE_BINARY"
 release=$1 worker=$2 slots=$3
 [[ "$slots" =~ ^[1-9][0-9]*$ ]] || fail "invalid slot count"
 [[ "$(id -u "$worker")" != 0 ]] || fail "the worker runs as a non-root user"
-requirement='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and identifier "io.github.1kuna.mycelium"'
-/usr/bin/codesign --verify --strict "-R=$requirement" "$release"
-
-support='/Library/Application Support/Mycelium'
-roster="$support/job-pool"
+verify_release "$release"
 group=_mycelium_jobs
 /usr/bin/install -d -o root -g wheel -m 0755 "$support"
 if ! /usr/bin/dscl . -read "/Groups/$group" PrimaryGroupID >/dev/null 2>&1; then

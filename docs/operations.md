@@ -331,6 +331,22 @@ and publishes the account roster. Keep one-use accounts from earlier workers
 outside the roster because retained workspaces may still grant them access.
 Use the same verified release for worker and helper.
 
+On an already provisioned worker, refresh the root helper from the verified
+release without draining the worker or changing the pool:
+
+```sh
+sudo -n deploy/macos-job-pool.sh --refresh-helper RELEASE_BINARY
+```
+
+A worker can check in while it retries removal of a released attempt tree.
+If the worker account lacks permission to remove slot-owned descendants, the
+root helper removes the tree. The worker keeps the cleanup journal until the
+tree is gone and the queue acknowledges release. Ephemeral deletion receipts
+are verified only after the tree is gone. The worker preserves unaccepted
+ephemeral data and any tree recovered from a legacy release journal that lacks
+deletion authorization. Before using the helper on a held tree, verify the
+exact attempt's release and accepted result files.
+
 Keep offers drained until the worker's managed cache contains the migration
 stamp `environments/.myce-job-acl-v1` and a fresh entry in `myce status
 --sections=machines` reports the provisioned count as `darwin_job_slots`.

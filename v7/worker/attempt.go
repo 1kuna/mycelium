@@ -991,7 +991,7 @@ func (w *worker) end(a *attempt) {
 	private := a.rec.PrivateData
 	noProcess := a.rec.Custody == nil
 	accepted := a.settled
-	keep := !private && (keepFiles(a.rec.Result) || a.rec.Custody != nil && !accepted)
+	keep := !accepted && (private || a.rec.Custody != nil) || !private && keepFiles(a.rec.Result)
 	w.mu.Unlock()
 	defer w.cfg.Envs.Release(a.envKeys...)
 	if private && noProcess && !w.settlePrivateInstall(a) {
@@ -1016,7 +1016,7 @@ func (w *worker) end(a *attempt) {
 			return
 		}
 	default:
-		if !w.retryDeletion(a, func() error { return removeAttemptTree(a.dirs.Root) }) {
+		if !w.retryDeletion(a, func() error { return w.removeReleasedTree(a.dirs.Root) }) {
 			return
 		}
 	}
