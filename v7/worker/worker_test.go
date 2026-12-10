@@ -651,6 +651,7 @@ func TestUpgradeDuringQualificationRetainsCustody(t *testing.T) {
 	for _, cancelled := range []bool{true, false} {
 		t.Run(fmt.Sprintf("cancelled=%t", cancelled), func(t *testing.T) {
 			h := newHarness(t)
+			h.api.custodyProofs = true
 			check := liveQualification{started: make(chan contract.Custody, 1)}
 			h.w.cfg.Envs = check
 			h.api.push(contract.CheckinReply{CustodyProofs: true, Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.Check = true })}})
@@ -690,7 +691,10 @@ func TestUpgradeDuringQualificationRetainsCustody(t *testing.T) {
 			}
 			exited.Store(true)
 			if cancelled {
-				h.until(h.phase(ref1, contract.PhaseReleased), true)
+				h.until(func() bool {
+					r, ok := h.report(ref1)
+					return ok && r.Phase == contract.PhaseReleased
+				}, true)
 				if h.runner.count() != 0 {
 					t.Fatal("cancelled attempt replayed after exit")
 				}
@@ -701,6 +705,32 @@ func TestUpgradeDuringQualificationRetainsCustody(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestUpgradeKeepsCustodyLockUntilReexec(t *testing.T) {
+	h := newHarness(t)
+	h.stop()
+	h.w.wg.Wait()
+	cfg := h.config()
+	cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
+	restart := errors.New("restart reached")
+	cfg.Restart = func() error {
+		if lock, err := lockCustody(cfg.Node.StateRoot); err == nil {
+			lock.Close()
+			t.Error("another worker took custody before re-exec")
+		}
+		return restart
+	}
+	w, err := newWorker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() { cancel(); w.wg.Wait() })
+	h.api.push(contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "v7-next"}})
+	if err := w.run(ctx); !errors.Is(err, restart) {
+		t.Fatalf("worker returned before restart: %v", err)
 	}
 }
 

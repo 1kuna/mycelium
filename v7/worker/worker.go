@@ -57,10 +57,11 @@ type Config struct {
 	Version string
 	Bound   func() // optional notification after the queue accepts the session
 	// Upgrade replaces this binary with the release a check-in names. When it
-	// returns nil, Run returns ErrUpgraded and the caller restarts the worker
-	// (myce re-executes itself), which adopts the running attempts (MY-55).
+	// returns nil, Run calls Restart, or returns ErrUpgraded if Restart is nil.
 	// nil: no upgrades.
 	Upgrade func(ctx context.Context, t contract.ReleaseTarget) error
+	// Restart replaces this process while it still owns the custody lock.
+	Restart func() error
 }
 
 // ErrUpgraded: the binary was replaced; restart into it.
@@ -196,6 +197,10 @@ func (w *worker) run(ctx context.Context) error {
 	for {
 		w.cycle(ctx)
 		if w.upgraded {
+			if w.cfg.Restart != nil {
+				w.stopPreparation()
+				return w.cfg.Restart()
+			}
 			return ErrUpgraded
 		}
 		if w.left {
