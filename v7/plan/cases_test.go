@@ -92,8 +92,9 @@ func TestFirstRunTakesAnIdleDiscreteCard(t *testing.T) {
 		t.Fatalf("learned jobs did not pack one card: starts %+v, reasons %+v", p.Starts, p.Reasons)
 	}
 	m.Sample.Pools = m.Sample.Pools[:1] // driver readings failed, so neither card offers room
-	if p := planChecked(t, snapshot([]contract.MachineView{m}, jobs...)); len(p.Starts) > 0 {
-		t.Fatalf("starts without a card reading: %+v", p.Starts)
+	p = planChecked(t, snapshot([]contract.MachineView{m}, jobs...))
+	if r := p.Reasons["j1"]; len(p.Starts) > 0 || r.Code != contract.ReasonMemoryReading || !strings.Contains(r.Next, "memory reading") {
+		t.Fatalf("missing card readings must wait for a sample: starts=%+v reason=%+v", p.Starts, r)
 	}
 }
 
@@ -334,6 +335,14 @@ func TestMemoryStopTakesLowestTier(t *testing.T) {
 	if len(p.Stops) != 1 || p.Stops[0].Ref.Job != "exp" || p.Stops[0].Cause != contract.StopMemory {
 		t.Fatalf("stops %+v", p.Stops)
 	}
+	next := cpuJob("next", 1, 1)
+	m.Sample.MemoryStale = true
+	p = planChecked(t, snapshot([]contract.MachineView{m}, prod, exp, next))
+	if r := p.Reasons["next"]; len(p.Starts) != 0 || len(p.Stops) != 0 || len(p.Idle) != 0 ||
+		r.Code != contract.ReasonMemoryReading || !strings.Contains(r.Next, "memory reading") {
+		t.Fatalf("stale RAM must wait for a sample without acting on it: %+v", p)
+	}
+	m.Sample.MemoryStale = false
 	m.Running[0].Stopping = true
 	if p := planChecked(t, snapshot([]contract.MachineView{m}, prod, exp)); len(p.Stops) != 0 {
 		t.Fatalf("queue moved another attempt while an existing stop was draining: %+v", p.Stops)
@@ -345,7 +354,6 @@ func TestMemoryStopTakesLowestTier(t *testing.T) {
 	}
 	m.Sample.Pools[0].FreeBytes = 4 * gb
 	m.Running[1].Launching = true
-	next := cpuJob("next", 1, 1)
 	if p := planChecked(t, snapshot([]contract.MachineView{m}, prod, exp, next)); len(p.Starts) != 0 ||
 		len(p.Stops) != 1 || p.Stops[0].Ref.Job != "prod" || p.Reasons["next"].Code != contract.ReasonWaitingForRoom {
 		t.Fatalf("short RAM must wait to start work and move only a started attempt: %+v", p)

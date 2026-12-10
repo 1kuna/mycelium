@@ -75,6 +75,7 @@ var reasonText = map[string][2]string{
 	contract.ReasonPreparing:          {"its staging, environment build and check finish", "nothing: Mycelium prepares it"},
 	contract.ReasonReleasing:          {"the stopped attempts release exactly", "nothing: Mycelium waits for exact release"},
 	contract.ReasonMachineSilent:      {"the machine checks in again or is declared lost", "nothing: Mycelium requeues after the loss allowance"},
+	contract.ReasonMemoryReading:      {"the worker reports a current memory reading", "wait for the next memory reading"},
 	contract.ReasonRetrying:           {"the next plan pass places it", "nothing"},
 	contract.ReasonUpstream:           {"its producer's result is accepted", "nothing: it starts when the producer is accepted"},
 	contract.ReasonCantRunAnywhere:    {"a machine that meets every requirement joins, or the job's needs change", "add a variant or relax a requirement"},
