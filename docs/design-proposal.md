@@ -513,9 +513,10 @@ Every attempt gets a managed work and temp directory and a filtered environment.
   stages are offline unless the job declares `needs.network: true` and a capable
   host exists; otherwise submission is refused at once.
 - An extension or entry may declare `isolation: unsandboxed` with a nonempty
-  reason (MY-24). Plain native jobs are unsandboxed by default in v1 and opt in
-  with `isolation: sandboxed` (MY-25). Status, job GET and a once-per-attempt
-  worker warning show which applies.
+  reason (MY-24). Plain native jobs default to credential protection and opt
+  in to broader restrictions with `isolation: sandboxed` (MY-25). The macOS
+  credential boundary uses Seatbelt in every mode (MY-23). macOS rejects a
+  second Seatbelt profile.
 - Unsandboxed stages keep token and environment filtering, managed directories,
   device binding, cgroups, launch authorization and exact cleanup.
 

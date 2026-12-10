@@ -120,7 +120,7 @@ advanced:
 | `requirement_reasons` | None | Why a resource minimum or required backend exists |
 | `resume_compatibility` | Same target | Targets whose checkpoints resume on each other |
 | `preemptible` | `false` | A non-resumable experiment that may restart from scratch to free a scarce host |
-| `isolation` | Unsandboxed | `ci` or `sandboxed` ([native isolation](native-isolation.md)) |
+| `isolation` | Credential protection for plain commands | `ci`, `sandboxed`, or `unsandboxed` with a reason ([native isolation](native-isolation.md)) |
 | `worker_data` | Normal | `ephemeral`: remove the attempt's data after acceptance (Linux) |
 | `disk` | Learned | Byte hints; `min_scratch_bytes` is a hard minimum |
 | `keep_on_failure` | None | Files a failed attempt publishes |

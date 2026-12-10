@@ -9,7 +9,7 @@ user are outside it.
 
 | Mode | Files | Network |
 | --- | --- | --- |
-| Unsandboxed (default for plain commands, MY-25) | Everything the worker user can read, except the worker credentials below | Ordinary host network |
+| Default for plain commands (MY-25), or explicit `isolation: unsandboxed` | Everything the worker user can read, except the worker credentials below | Ordinary host network |
 | `isolation: sandboxed` | Its own attempt folder, declared inputs, prepared environments and caches; other jobs' files denied | Offline unless `needs.network: true` |
 | `isolation: ci` | Sandboxed, plus a private `HOME` (`{work}/.home`), no shared model library, and on macOS no `/Users`, `/Volumes`, network mounts or NAS root | As sandboxed |
 
@@ -25,17 +25,12 @@ memory enforcement.
 
 Plain and unsandboxed jobs can't read the Mycelium install root
 (`~/.local/share/mycelium` or the configured one) beyond their own attempt
-files, any installed role's configuration, credential, environment or joining
-files, the worker's secret root, or the worker user's credential stores:
-`~/.ssh`, `~/.config/gh`, `~/.git-credentials`, `~/.netrc`,
-`~/.docker/config.json`, `~/.aws`, `~/.config/gcloud`, `~/.kube` and the macOS
-login keychain (`~/Library/Keychains/login.keychain-db`, `login.keychain`).
-`nativeCredentialStores` in the code holds this list. Tools that read those
-stores (`gh`, git HTTPS credentials, registry logins, cloud CLIs) lose them in
-jobs; pass any access a job needs as a declared input.
+files and worker caches, any installed role's configuration, credential,
+environment or joining files, the worker's secret root, or other paths the
+worker explicitly hides. Pass any access a job needs as a declared input.
 
-- **macOS:** a Seatbelt profile denies those paths. Setuid tools (`sudo`,
-  `crontab`) and programs that call `sandbox_init` themselves are refused.
+- **macOS:** a Seatbelt profile denies those paths. Seatbelt also refuses setuid
+  tools such as `sudo` and `crontab`.
 - **Linux:** Landlock (ABI 2 or later) denies reads of those paths and implies
   `no_new_privs`. A worker without Landlock logs that it can't withhold them.
   Files created during the job directly in a parent of a denied path (such as
@@ -67,6 +62,11 @@ or namespace policy change.
 - **macOS Seatbelt:** targeted denials of other jobs' files, worker storage and
   credential roots; Metal stays available. `needs.network: true` grants
   outbound access except other loopback services and the queue's port.
+  Every Darwin attempt starts under Seatbelt, including plain jobs and jobs
+  declaring `isolation: unsandboxed`. macOS rejects a second profile in all
+  modes, including `sandboxed` and `ci`. Run commands that use
+  `/usr/bin/sandbox-exec` or call `sandbox_init` directly on macOS outside
+  Mycelium, from a process that has no Seatbelt profile.
 - **Windows:** the MSI creates a dedicated local standard user for native CPU
   commands. Each attempt gets its own Windows logon, working directory and
   temporary directory on the selected drive. Mycelium grants that logon access

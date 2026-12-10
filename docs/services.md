@@ -46,8 +46,8 @@ same stack natively:
 - **Weights:** `model_snapshots` at an exact commit, read through
   `MYCE_MODEL_<NAME>`; never pre-download ([files](files.md#inputs)).
 - **Server:** the server as a sidecar the main command calls.
-- **Isolation:** leave it a plain unsandboxed job; vLLM uses Unix sockets,
-  which the sandboxes deny.
+- **Isolation:** use the default for plain commands. vLLM uses Unix sockets,
+  which stricter sandbox policies can deny.
 
 ```yaml
 entries:

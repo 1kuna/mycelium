@@ -52,8 +52,10 @@ entries:
       result: [python3, scripts/analyze.py, --check]
 ```
 
-Plain commands run unsandboxed (MY-25); `advanced: {isolation: ci}` suits builds
-and tests, `sandboxed` gives a full boundary ([native isolation](native-isolation.md)).
+Plain commands default to credential protection (MY-25). Use
+`advanced: {isolation: ci}` for builds and tests that need a private home.
+On macOS, every mode uses Seatbelt and macOS rejects a second profile.
+See [native isolation](native-isolation.md).
 
 ### Entries without targets
 
