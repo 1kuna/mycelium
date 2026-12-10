@@ -939,6 +939,7 @@ func TestStaleEphemeralReplicaReportsVerifiedDeletion(t *testing.T) {
 	h.api.setOffline(true)
 	h.until(h.phase(ref1, contract.PhaseReleased), false)
 	h.restart()
+	h.until(h.phase(ref1, contract.PhaseReleased), false)
 	h.api.setOffline(false)
 	h.cycle()
 	r, _ := h.report(ref1)
