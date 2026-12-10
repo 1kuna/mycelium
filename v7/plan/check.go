@@ -196,7 +196,7 @@ func (p *pass) refence(j *job, open []*route, rsn contract.Reason, want []contra
 
 func noHistory(rs []*route) bool {
 	for _, r := range rs {
-		if r.est.Duration != contract.Unknown || r.est.Success != 1 || r.est.Setup != 0 && r.est.Setup != contract.Unknown {
+		if r.j.v.Refused[r.m.v.ID] != 0 || r.est.Duration != contract.Unknown || r.est.Success != 1 || r.est.Setup != 0 && r.est.Setup != contract.Unknown {
 			return false
 		}
 	}

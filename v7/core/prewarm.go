@@ -9,14 +9,11 @@ import (
 )
 
 func allowsNPM(inv *contract.Inventory, v contract.Variant) bool {
-	if v.UsesLockedNPM() && !inv.ProjectNPM {
-		return false
-	}
-	if !v.ProjectNPM() {
+	if !v.UsesLockedNPM() {
 		return true
 	}
 	lane, ok := inv.Lane(v.Target)
-	return ok && lane.SupportsReadOnlyCache()
+	return inv.ProjectNPM && ok && v.AllowsNodeTarget(v.Target.On(lane.Kind)) && (!v.ProjectNPM() || lane.SupportsReadOnlyCache())
 }
 
 // settlePreparation matches reports to the exact jobs that requested the

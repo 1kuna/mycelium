@@ -454,6 +454,8 @@ func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.Machine
 	switch {
 	case !ok:
 		return "no variant for " + inv.Kind.OS + "/" + inv.Kind.Arch
+	case !v.AllowsNodeTarget(v.Target.On(lane.Kind)):
+		return "the locked Pixi Node layer does not cover this OS and architecture"
 	case v.ProjectNPM() && !lane.SupportsReadOnlyCache():
 		return "the execution target cannot protect a read-only npm cache"
 	case !lane.Allows(*v):

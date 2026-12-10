@@ -56,10 +56,10 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 		findings = append(findings, invalid("job_environment_invalid", "named environments are retired; declare environment.lock_file (MY-44)"))
 	}
 	if e := s.Environment; e.LockFile != "" {
-
 		r := contract.EnvironmentRecipe{Backend: e.Backend, LockFile: e.LockFile, Python: e.Python, Files: e.Files}
 		findings = append(findings, LockFindings(r)...)
 		r.PublicPackages = s.WorkerData == contract.WorkerDataEphemeral && publicPythonRecipe(r)
+		r.NodeLayerTargets = npmNodeLayerTargets(r)
 		r.Key = RecipeKey(r)
 		recipe = &r
 	}
@@ -84,10 +84,12 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 			r.Platform = t.Platform
 			v.Environment = &r
 		}
-		out = append(out, v)
+		if v.AllowsNodeTarget(t) {
+			out = append(out, v)
+		}
 	}
 	if len(out) == 0 {
-		findings = append(findings, invalid("job_platform_invalid", "needs.platform, targets and environment platforms leave no way to run this job"))
+		findings = append(findings, invalid("job_platform_invalid", "needs.platform, targets and the locked environment leave no way to run this job"))
 	}
 	if err := contract.ValidationErrors(findings...); err != nil {
 		return nil, err
@@ -240,7 +242,9 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 				seen[sc.Environment] = true
 			}
 		}
-		out = append(out, v)
+		if v.AllowsNodeTarget(t) {
+			out = append(out, v)
+		}
 	}
 	if len(out) == 0 {
 		return nil, invalid("job_platform_invalid", "no variant of "+e.Name+"@"+e.Version+" matches the job's targets")
@@ -254,6 +258,7 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 func extensionRecipe(r contract.EnvironmentRecipe, x *contract.Extension, platform string) contract.EnvironmentRecipe {
 	r = withExtensionFiles(r, x)
 	r.Platform = platform
+	r.NodeLayerTargets = npmNodeLayerTargets(r)
 	// Older registrations retain their stored keys. New launches must
 	// derive the current key for locked npm recipes.
 	if r.Key == "" || r.LockedNPM() {

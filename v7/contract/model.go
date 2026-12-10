@@ -418,6 +418,12 @@ func (v Variant) UsesLockedNPM() bool {
 	})
 }
 
+func (v Variant) AllowsNodeTarget(t ExecutionTarget) bool {
+	return v.Environment.allowsNodeTarget(t) && !slices.ContainsFunc(v.SidecarEnvironments, func(r EnvironmentRecipe) bool {
+		return !r.allowsNodeTarget(t)
+	})
+}
+
 func (v Variant) SharedGPUEnvironment() bool {
 	return v.Cards > 0 && (v.Environment != nil && v.Environment.Key != "" || len(v.SidecarEnvironments) > 0)
 }

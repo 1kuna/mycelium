@@ -3,6 +3,8 @@ package env
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/pelletier/go-toml/v2"
 	"gopkg.in/yaml.v3"
@@ -76,4 +78,46 @@ func pixiLockFinding(b []byte) string {
 		return "pixi.lock must contain an environments mapping and a packages list."
 	}
 	return ""
+}
+
+var pixiNodeTargets = map[string]contract.ExecutionTarget{
+	"linux-64":      {OS: "linux", Arch: "amd64"},
+	"linux-aarch64": {OS: "linux", Arch: "arm64"},
+	"osx-64":        {OS: "darwin", Arch: "amd64"},
+	"osx-arm64":     {OS: "darwin", Arch: "arm64"},
+	"win-64":        {OS: "windows", Arch: "amd64"},
+	"win-arm64":     {OS: "windows", Arch: "arm64"},
+}
+
+// npmNodeLayerTargets uses the default environment's declared platforms.
+// A V7 Pixi lock can use platform names distinct from conda subdirectories.
+func npmNodeLayerTargets(r contract.EnvironmentRecipe) []contract.ExecutionTarget {
+	if !r.LockedNPM() || len(r.Files["pixi.lock"]) == 0 {
+		return nil
+	}
+	var lock struct {
+		Platforms    []struct{ Name, Subdir string }
+		Environments map[string]struct {
+			Packages map[string]yaml.Node
+		}
+	}
+	if yaml.Unmarshal(r.Files["pixi.lock"], &lock) != nil {
+		return nil
+	}
+	subdirs := make(map[string]string, len(lock.Platforms))
+	for _, p := range lock.Platforms {
+		if p.Subdir != "" {
+			subdirs[p.Name] = p.Subdir
+		}
+	}
+	var targets []contract.ExecutionTarget
+	for _, name := range slices.Sorted(maps.Keys(lock.Environments["default"].Packages)) {
+		if subdir := subdirs[name]; subdir != "" {
+			name = subdir
+		}
+		if target, ok := pixiNodeTargets[name]; ok && !slices.Contains(targets, target) {
+			targets = append(targets, target)
+		}
+	}
+	return targets
 }
