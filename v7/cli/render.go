@@ -89,6 +89,11 @@ func fleetSummary(s contract.CompactStatus) (state, sentence, next string) {
 			attention("job "+j.ID+" "+string(j.State)+": "+j.Reason, j.Next)
 		}
 	}
+	for _, a := range s.Alerts {
+		if a.Code == "webhook_retrying" {
+			attention(a.Text, "check the webhook receivers")
+		}
+	}
 	if len(s.Alerts) > 0 {
 		attention(fmt.Sprintf("alerts active in %d kinds", len(s.Alerts)), "myce status --sections alerts")
 	}

@@ -28,18 +28,25 @@ For inline commands, put `--notify ORCHESTRATOR_TARGET` before `--`.
 In Python, pass `notify="ORCHESTRATOR_TARGET"` to `client.submit(...)` or
 `client.run_entry(..., wait=False)`.
 
-A name that isn't registered for the project is refused at submission.
+Register the name as a completion receiver in the job's project before
+submitting. The queue reports `completion_target_unregistered` if the
+target has no completion registration.
 
 ## On a wake
 
 T3 wakes the bound thread on the parent job's final status after all pieces
-settle. The event carries `delivery_id`, `job_id`, `key`, `status` and
+settle. The event carries `delivery_id`, `job_id`, `status` and
 `result_reference`; a failed job adds `diagnostic_code`, `reason` and `next`.
-Deduplicate on `delivery_id`. On success, fetch verified output with
-`myce result JOB_ID --out DIR`; on failure, fix everything `reason` lists and
-resubmit with a new key and `--supersedes JOB_ID`. Replay with the same target and key.
+`key` is no longer sent; correlate by `job_id`.
+On success, fetch verified output with `myce result JOB_ID --out DIR`.
+On failure, fix everything `reason` lists and resubmit with a new key and
+`--supersedes JOB_ID`. Replay with the same target and key.
 
 ## When delivery fails
 
-Retries reuse `delivery_id`. After five failed attempts, delivery waits for
-the receiver: fix it and register it again under the same name to redeliver.
+The queue stops retrying once it saves a 2xx acknowledgement.
+Submission webhooks retry up to 72 hours from submission, and completion
+webhooks retry until the earlier of 72 hours from finish or the end of the
+job's result retention.
+Duplicates and out-of-order delivery are possible, so deduplicate by
+`delivery_id`.

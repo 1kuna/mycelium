@@ -3,6 +3,7 @@ package api
 import (
 	"cmp"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -218,6 +219,8 @@ func alertNext(a contract.Alert) string {
 		return "check that " + a.Machine + " is up and its worker running"
 	case "storage_unavailable":
 		return "reconnect the declared NAS root"
+	case "webhook_retrying":
+		return "check the webhook receivers"
 	case "host_faults", "device_fault":
 		return "inspect " + a.Machine + " with myce host status " + a.Machine + " --history"
 	}
@@ -606,13 +609,27 @@ func selectJobs(v contract.View, o statusQuery) (jobs, paused []contract.Compact
 	return jobs, paused, page
 }
 
+func (s *server) statusView(ctx context.Context) (contract.View, error) {
+	v, err := s.q.View(ctx)
+	if err != nil {
+		return v, err
+	}
+	hooks, err := webhookFailures(ctx, s.q, v)
+	if hooks != nil {
+		v.Alerts = append(slices.Clone(v.Alerts), contract.Alert{Code: "webhook_retrying", Owner: contract.OwnerOperator,
+			Text: fmt.Sprintf("Webhook delivery retrying after failure (%d submission, %d completion)",
+				hooks.SubmissionRetrying, hooks.CompletionRetrying)})
+	}
+	return v, err
+}
+
 func (s *server) status(w http.ResponseWriter, r *http.Request) {
 	o, err := parseStatusQuery(r.URL.Query())
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	v, err := s.q.View(r.Context())
+	v, err := s.statusView(r.Context())
 	if err != nil {
 		fail(w, err)
 		return

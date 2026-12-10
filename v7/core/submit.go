@@ -21,7 +21,6 @@ import (
 var (
 	keyPattern   = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 	piecePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
-	classes      = []string{"production", "interactive", "deadline", "experiment", "ci", "test", "batch", "rollout", "eval"}
 	priorities   = []string{"production", "deadline", "experiment"}
 	platforms    = []string{"cuda", "xpu", "metal", "cpu", "fake"}
 )
@@ -82,7 +81,7 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 		inputErrs = q.cfg.CheckInputs(ctx, spec)
 	}
 	preflight := contract.ValidationErrors(append([]error{foldErr, keyErr, specErr, extErr, variantsErr, feasibleErr, filesErr}, inputErrs...)...)
-	if spec.After == nil && preflight != nil {
+	if spec.After == nil && r.NotifyTarget == "" && preflight != nil {
 		return contract.Job{}, preflight
 	}
 	var jobs []*store.Job
@@ -109,16 +108,24 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 		var id string
 		err = q.tx(func(w *txn) error {
 			w.rows = rows
+			// Check the current registration under the same lock as the job
+			// commit, since a receiver can change its event type.
+			notifyErr := q.checkCompletionTarget(ctx, spec.Project, r.NotifyTarget)
+			var producerErr error
 			if spec.After != nil {
-				if err := contract.ValidationErrors(preflight, q.checkProducer(w, spec)); err != nil {
-					return err
-				}
+				producerErr = q.checkProducer(w, spec)
+			}
+			if err := contract.ValidationErrors(preflight, notifyErr, producerErr); err != nil {
+				return err
 			}
 			if err := q.fenced("files", epoch, files); err != nil {
 				return err
 			}
 			j := q.createJobs(w, jobs)
 			id = j.ID
+			w.extra = append(w.extra, func(tx *store.Tx) error {
+				return enqueueSubmissionDeliveries(tx, j)
+			})
 			if spec.SubmissionKey != "" {
 				w.extra = append(w.extra, func(tx *store.Tx) error {
 					return tx.PutSubmission(&store.Submission{Project: spec.Project, Key: spec.SubmissionKey, Fingerprint: fp, Job: id})
@@ -129,6 +136,22 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 		q.mu.Unlock()
 		return q.replied(id, err)
 	}
+}
+
+func (q *Queue) checkCompletionTarget(ctx context.Context, project, target string) error {
+	if target == "" {
+		return nil
+	}
+	receiver, err := q.Receiver(ctx, project, target)
+	var api *contract.APIError
+	if err != nil && !(errors.As(err, &api) && api.Status == 404) {
+		return err
+	}
+	if err != nil || receiver.Event == contract.EventSubmitted {
+		return fieldErr(contract.CodeCompletionTargetUnregistered, "notify",
+			fmt.Sprintf("register %q as a completion receiver for project %q before submitting", target, project))
+	}
+	return nil
 }
 
 // producerRows reads, without q.mu, the rows an `after:` edge resolves
@@ -513,6 +536,7 @@ func normalizeClass(s *contract.Spec) error {
 	if s.Class == "" {
 		s.Class = "experiment"
 	}
+	classes := contract.JobClasses()
 	if !slices.Contains(classes, s.Class) {
 		return fieldErr("job_class_invalid", "class", "class must be one of "+strings.Join(classes, ", "))
 	}

@@ -143,7 +143,7 @@ func TestDeliveryOutlivesEndedStreamAndFailedPass(t *testing.T) {
 	f.mu.Lock()
 	close(f.subs[0]) // the stream ends without ctx ending
 	f.subs = nil
-	f.errs["SetSetting"] = errors.New("database is locked")
+	f.errs["RecordCompletionDelivery"] = errors.New("database is locked")
 	f.mu.Unlock()
 	eventually(t, "Deliver to resubscribe", func() bool { return f.subscribers() == 1 })
 	f.mu.Lock()
@@ -164,12 +164,11 @@ func TestDeliveryOutlivesEndedStreamAndFailedPass(t *testing.T) {
 	default:
 	}
 	f.mu.Lock()
-	delete(f.errs, "SetSetting")
+	delete(f.errs, "RecordCompletionDelivery")
 	f.mu.Unlock()
 	eventually(t, "the record to be saved", func() bool {
 		clock.Advance(retryBase)
-		data, _ := f.Setting(context.Background(), notifySetting)
-		return strings.Contains(string(data), `"delivered":true`)
+		return f.completionOutcome("a").Delivered
 	})
 	if n := len(rcv.events()); n != 1 {
 		t.Fatalf("receiver got %d posts, want 1", n)
@@ -191,7 +190,7 @@ func TestCrashBeforeTheRecordResendsTheSameDelivery(t *testing.T) {
 	j.CompletionTarget = "agent"
 	f.setView(j)
 	f.mu.Lock()
-	f.errs["SetSetting"] = errors.New("queue died before the commit")
+	f.errs["RecordCompletionDelivery"] = errors.New("queue died before the commit")
 	f.mu.Unlock()
 	stop := start(t, f, "", clock)
 	eventually(t, "the first POST", func() bool { return len(rcv.events()) == 1 })
@@ -199,7 +198,7 @@ func TestCrashBeforeTheRecordResendsTheSameDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.mu.Lock()
-	delete(f.errs, "SetSetting")
+	delete(f.errs, "RecordCompletionDelivery")
 	f.mu.Unlock()
 	stop = start(t, f, "", clock)
 	defer func() { _ = stop() }()
@@ -210,10 +209,8 @@ func TestCrashBeforeTheRecordResendsTheSameDelivery(t *testing.T) {
 	}
 }
 
-// Each completion is recorded right after its POST succeeds, before the
-// next POST, so a queue that dies while the next receiver is slow resends
-// only that one; a stop finishes the POST in flight and records it
-// (#2853 blocker 8).
+// Save the first completion before starting the next POST to the same
+// receiver. Shutdown waits for that in-flight POST and saves its outcome.
 func TestEachCompletionIsRecordedBeforeTheNext(t *testing.T) {
 	f, clock := newFake(), contract.NewFakeClock(t0)
 	var mu sync.Mutex
@@ -226,7 +223,7 @@ func TestEachCompletionIsRecordedBeforeTheNext(t *testing.T) {
 		order = append(order, e.JobID)
 		n := len(order)
 		mu.Unlock()
-		if n == 2 { // the second receiver is slow
+		if n == 2 { // the second POST is slow
 			close(slow)
 			<-release
 		}
@@ -245,10 +242,8 @@ func TestEachCompletionIsRecordedBeforeTheNext(t *testing.T) {
 	mu.Lock()
 	first, second := order[0], order[1]
 	mu.Unlock()
-	var rec map[string]notifyRecord
-	data, _ := f.Setting(context.Background(), notifySetting)
-	if err := json.Unmarshal(data, &rec); err != nil || !rec[first].Delivered || rec[second].Delivered {
-		t.Fatalf("recorded %s while %s was in flight after %s was accepted", data, second, first)
+	if !f.completionOutcome(first).Delivered || f.completionOutcome(second).Delivered {
+		t.Fatalf("wrong receipts while %s was in flight after %s was accepted", second, first)
 	}
 	stopped := make(chan error, 1)
 	go func() { stopped <- stop() }()
@@ -257,9 +252,8 @@ func TestEachCompletionIsRecordedBeforeTheNext(t *testing.T) {
 	if err := <-stopped; err != nil {
 		t.Fatal(err)
 	}
-	data, _ = f.Setting(context.Background(), notifySetting)
-	if err := json.Unmarshal(data, &rec); err != nil || !rec[second].Delivered {
-		t.Fatalf("the POST in flight at the stop was not recorded: %s", data)
+	if !f.completionOutcome(second).Delivered {
+		t.Fatalf("the POST in flight at shutdown was not recorded")
 	}
 }
 

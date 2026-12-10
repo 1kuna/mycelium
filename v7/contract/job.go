@@ -617,5 +617,8 @@ const (
 	CodeCheckpointPolicy   = "checkpoint_policy_unsupported"
 )
 
+// CodeCompletionTargetUnregistered refuses a new job whose notify target has no completion registration.
+const CodeCompletionTargetUnregistered = "completion_target_unregistered"
+
 // CodeFileStoreUnavailable is a retryable HTTP 503 while the backing volume is unavailable.
 const CodeFileStoreUnavailable = "file_store_unavailable"

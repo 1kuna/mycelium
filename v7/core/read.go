@@ -463,12 +463,9 @@ func (q *Queue) View(ctx context.Context) (contract.View, error) {
 	}
 	q.mu.Unlock()
 
-	window := q.cfg.FileRetention
-	if window == 0 {
-		window = DefaultFileRetention
-	}
+	v.ResultRetention = q.resultRetention()
 	err := q.db.Read(func(tx *store.Tx) error {
-		return tx.Jobs("live=0 AND finished >= ?", []any{now.Add(-window).UnixNano()}, func(j *store.Job) error {
+		return tx.Jobs("live=0 AND finished >= ?", []any{now.Add(-v.ResultRetention).UnixNano()}, func(j *store.Job) error {
 			if !live[j.ID] {
 				v.Jobs = append(v.Jobs, q.record(j))
 				v.Retained++

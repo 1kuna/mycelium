@@ -21,7 +21,7 @@ func (s *server) page(w http.ResponseWriter, r *http.Request) {
 	}
 	var v contract.View
 	if err == nil {
-		v, err = s.q.View(r.Context())
+		v, err = s.statusView(r.Context())
 	}
 	if err != nil {
 		fail(w, err)

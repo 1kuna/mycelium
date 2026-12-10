@@ -346,7 +346,7 @@ func (s *server) extensions(w http.ResponseWriter, r *http.Request) {
 	reply(w, list)
 }
 
-// receiver registers a project's completion receiver after a canary POST
+// receiver registers a project's webhook receiver after a canary POST
 // gets a 2xx answer. The URL is a secret: never returned or logged.
 func (s *server) receiver(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -355,7 +355,7 @@ func (s *server) receiver(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	project, name := r.PathValue("project"), r.PathValue("name")
-	if project == "" || strings.ContainsAny(project, "/\r\n\x00") || !targetPattern.MatchString(name) || s.dest.check(body.URL) != nil {
+	if project == "" || strings.ContainsAny(project, "/\r\n\x00") || !targetPattern.MatchString(name) || !body.ValidSubscription() || s.dest.check(body.URL) != nil {
 		fail(w, refusal(http.StatusBadRequest, "notify_receiver_invalid"))
 		return
 	}

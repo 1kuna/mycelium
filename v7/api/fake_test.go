@@ -26,24 +26,25 @@ var (
 // fakeQueue implements contract.Queue and Notifications from memory. When
 // block is set, every method waits for it to close first.
 type fakeQueue struct {
-	mu        sync.Mutex
-	block     chan struct{}
-	errs      map[string]error
-	jobs      map[string]contract.Job
-	view      contract.View
-	settings  map[string][]byte
-	receivers map[string]contract.Receiver
-	policy    contract.Policy
-	parity    []contract.ParityApproval
-	seq       uint64
-	subs      []chan contract.Event
-	after     []uint64 // the sequence each Events call resumed from
-	submitted []contract.SubmitRequest
+	mu          sync.Mutex
+	block       chan struct{}
+	errs        map[string]error
+	jobs        map[string]contract.Job
+	view        contract.View
+	settings    map[string][]byte
+	completions map[string]contract.WebhookOutcome
+	receivers   map[string]contract.Receiver
+	policy      contract.Policy
+	parity      []contract.ParityApproval
+	seq         uint64
+	subs        []chan contract.Event
+	after       []uint64 // the sequence each Events call resumed from
+	submitted   []contract.SubmitRequest
 }
 
 func newFake() *fakeQueue {
 	return &fakeQueue{errs: map[string]error{}, jobs: map[string]contract.Job{}, settings: map[string][]byte{},
-		receivers: map[string]contract.Receiver{}, view: contract.View{At: t0, Plan: contract.Plan{At: t0}}}
+		completions: map[string]contract.WebhookOutcome{}, receivers: map[string]contract.Receiver{}, view: contract.View{At: t0, Plan: contract.Plan{At: t0}}}
 }
 
 func (f *fakeQueue) enter(name string) error {
@@ -322,6 +323,80 @@ func (f *fakeQueue) Receiver(ctx context.Context, project, name string) (contrac
 }
 
 func (f *fakeQueue) FileStored(ctx context.Context, ref contract.FileRef) error { return nil }
+
+func (f *fakeQueue) WebhookSequence() uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.seq
+}
+
+func (f *fakeQueue) CompletionHeads(_ context.Context, now time.Time) ([]contract.CompletionDelivery, time.Time, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	heads := map[string]contract.CompletionDelivery{}
+	childrenLive := map[string]bool{}
+	superseded := map[string]bool{}
+	for _, j := range f.view.Jobs {
+		childrenLive[j.ID] = !j.State.Terminal()
+		superseded[j.Spec.Supersedes] = true
+	}
+	var next time.Time
+	for _, j := range f.view.Jobs {
+		outcome := f.completions[j.ID]
+		if !j.State.Terminal() || j.CompletionTarget == "" || j.Batch != nil || superseded[j.ID] || outcome.Delivered {
+			continue
+		}
+		if j.FanOut != nil && j.State != contract.StateSucceeded && slices.ContainsFunc(j.FanOut.Children, func(id string) bool { return childrenLive[id] }) {
+			continue
+		}
+		target := j.Spec.Project + "/" + j.CompletionTarget
+		r := f.receivers[target]
+		if outcome.RetryAt != nil && now.Before(*outcome.RetryAt) && r.Digest() == outcome.Receiver {
+			next = earliest(next, *outcome.RetryAt)
+			continue
+		}
+		if old, ok := heads[target]; !ok || j.ID < old.Job.ID {
+			heads[target] = contract.CompletionDelivery{Job: j, Outcome: outcome}
+		}
+	}
+	var result []contract.CompletionDelivery
+	for _, head := range heads {
+		result = append(result, head)
+	}
+	return result, next, nil
+}
+
+func (f *fakeQueue) FailedCompletions(context.Context, time.Time) (int, error) {
+	return 0, f.enter("FailedCompletions")
+}
+
+func (f *fakeQueue) RecordCompletionDelivery(_ context.Context, id string, outcome contract.WebhookOutcome) error {
+	if err := f.enter("RecordCompletionDelivery"); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.completions[id] = outcome
+	return nil
+}
+
+func (f *fakeQueue) completionOutcome(id string) contract.WebhookOutcome {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.completions[id]
+}
+
+func (f *fakeQueue) SubmissionHeads(context.Context, time.Time) ([]contract.SubmissionDelivery, *contract.SubmissionDelivery, time.Time, error) {
+	return nil, nil, time.Time{}, f.enter("SubmissionHeads")
+}
+
+func (f *fakeQueue) FailedSubmissions(context.Context) (int, error) {
+	return 0, f.enter("FailedSubmissions")
+}
+
+func (f *fakeQueue) RecordSubmissionDelivery(context.Context, string, contract.WebhookOutcome) error {
+	return f.enter("RecordSubmissionDelivery")
+}
 
 // fakeBlobs answers the file routes with a marker so tests see them reach it.
 type fakeBlobs struct{}

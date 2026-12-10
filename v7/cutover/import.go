@@ -253,7 +253,7 @@ func Import(dump, db string, clock contract.Clock) (Report, error) {
 		return rep, errors.New("cutover: the v7 database is not fresh")
 	}
 	now := clock.Now().UTC()
-	st := &state{seen: map[string]bool{}, delivered: map[string]notifyRecord{}, grouped: map[string][]contract.FanOutPiece{}, extFiles: map[string][]contract.FileRef{}, missingJobs: map[string][]Holder{}, nasBound: map[string][]string{}}
+	st := &state{seen: map[string]bool{}, grouped: map[string][]contract.FanOutPiece{}, extFiles: map[string][]contract.FileRef{}, missingJobs: map[string][]Holder{}, nasBound: map[string][]string{}}
 	_, err = d.Write(func(tx *store.Tx) error {
 		r := bufio.NewReaderSize(f, 1<<20)
 		for n := 1; ; n++ {
@@ -292,9 +292,6 @@ func Import(dump, db string, clock contract.Clock) (Report, error) {
 		if err := needs(tx, &rep, st); err != nil {
 			return err
 		}
-		if len(st.delivered) > 0 {
-			return tx.Put(store.Settings, contract.SettingNotifyDeliveries, st.delivered)
-		}
 		return nil
 	})
 	slices.SortFunc(rep.Retired, func(a, b RetiredJob) int { return compare(a.ID, b.ID) })
@@ -305,7 +302,6 @@ func Import(dump, db string, clock contract.Clock) (Report, error) {
 // state is what the import carries from line to line.
 type state struct {
 	seen        map[string]bool                   // file digests already in Report.Files
-	delivered   map[string]notifyRecord           // completions r6.77 delivered, by job ID
 	grouped     map[string][]contract.FanOutPiece // grouped children's pieces, by child ID
 	extFiles    map[string][]contract.FileRef     // extension files, by extension digest
 	missingJobs map[string][]Holder               // by job: unfinished jobs that need a job the dump lacks
@@ -535,11 +531,6 @@ func markPiecesRan(tx *store.Tx) error {
 	return nil
 }
 
-// notifyRecord is one entry of the completion delivery setting.
-type notifyRecord struct {
-	Delivered bool `json:"delivered"`
-}
-
 func importLine(tx *store.Tx, rep *Report, l line, now time.Time, st *state) error {
 	see := func(refs ...contract.FileRef) { st.see(rep, refs...) }
 	switch l.Kind {
@@ -620,9 +611,6 @@ func importLine(tx *store.Tx, rep *Report, l line, now time.Time, st *state) err
 			st.bound(c, j)
 			rep.States[string(c.State)]++
 		}
-		if l.Delivered {
-			st.delivered[j.ID] = notifyRecord{Delivered: true}
-		}
 		if len(l.Pieces) > 1 {
 			if j.Parent == "" {
 				return fmt.Errorf("grouped child %s has no batch_parent", j.ID)
@@ -675,7 +663,13 @@ func importLine(tx *store.Tx, rep *Report, l line, now time.Time, st *state) err
 			}
 		}
 		rep.States[string(j.State)]++
-		return tx.PutJob(j)
+		if err := tx.PutJob(j); err != nil {
+			return err
+		}
+		if l.Delivered {
+			return tx.RecordCompletion(j.ID, contract.WebhookOutcome{Delivered: true})
+		}
+		return nil
 	default:
 		return fmt.Errorf("unknown kind %q", l.Kind)
 	}

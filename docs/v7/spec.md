@@ -410,13 +410,31 @@ maintenance:
 - Completion delivery: a job submitted with `--notify TARGET` posts to the
   project's registered receiver after its pieces settle. Every terminal
   failure has one completion record with the diagnostic, the known reasons,
-  and the next action. Delivery is **at
-  least once**, keyed by `delivery_id` (`job-completion/JOB`), which every
-  POST carries and which stays the same across retries, queue restarts and
-  the cutover. Receivers deduplicate on it. Each POST's outcome is saved
-  before the next POST, so a restart resends only a POST whose
-  acknowledgement the queue had not yet saved when it died; exactly once
-  over HTTP is not on offer (neither did r6.77 offer it).
+  and the next action. Completion IDs are `job-completion/JOB`.
+- Submission delivery: a project can register one or more receivers for
+  new jobs. A receiver can match every class or one exact job class. Each
+  matching receiver gets one delivery ID, `job-submission/JOB/RECEIVER`,
+  when the submission commits. Fan-out produces one event for the parent.
+  Keyed replays, rejected requests, and keys cancelled before submission
+  create no event. Registrations apply to new submissions only.
+  An outstanding delivery goes to the current matching registration for
+  its receiver name.
+- Webhook delivery is at least once within the retry window: the queue
+  retries eligible submissions and completions under the same `delivery_id`
+  until it durably records a 2xx acknowledgement or the retry window
+  expires, and receivers deduplicate by that ID. Submission webhooks retry up
+  to 72 hours from submission, and completion webhooks retry until the earlier
+  of 72 hours from finish or the end of the job's result retention.
+  Undelivered events can expire during a prolonged outage. Retries start at
+  five seconds and double to a one-hour maximum. Status and `myce health`
+  report outstanding deliveries that have failed an attempt.
+- `key` is no longer sent; correlate by `job_id`.
+- Webhooks can arrive out of order. Use `event`,
+  `submitted_at` and `finished_at` to reconstruct the sequence. Submission
+  and completion use separate registrations with one POST in flight per
+  receiver. A failed event in backoff leaves other due events eligible.
+  Once a POST finishes, its outcome must be saved before the sender admits
+  any new POST. A crash before that save can replay the POST with the same ID.
 - **Upgrades** (MY-21, MY-35, MY-55): the operator approves one signed
   release; the queue updates first; workers fetch and verify their own
   artifact on check-in and replace only Mycelium's binary. Running work keeps
@@ -503,12 +521,23 @@ status codes and error codes. Specifics a writer can miss:
   `request_failed`.
 - `POST /api/jobs` takes a `Spec` with `submission_key`, unknown fields
   refused; `POST /api/jobs/notify` is the same with header
-  `X-Myce-Completion-Target`. Repeating a keyed submit is safe; the Python
-  client replays it on a lost reply.
-- Completion webhooks POST `{delivery_id, job_id, key, status,
-  result_reference}`. Failed jobs also carry `diagnostic_code`, `reason`
-  and `next`. Delivery is at least once, keyed by `delivery_id`. The
-  receiver deduplicates on it (§2.8).
+  `X-Myce-Completion-Target`. A new job whose target has no completion
+  registration in its project is refused with `completion_target_unregistered`.
+  The Python client safely replays keyed submissions after a lost reply.
+- Completion webhooks POST `{delivery_id, event: "completed", job_id,
+  status, finished_at, result_reference}`. `finished_at` is the RFC 3339
+  job finish time. Failed jobs also carry `diagnostic_code`, `reason`
+  and `next`. Delivery uses the retry window in §2.8.
+- `PUT /api/notify/receivers/{project}/{name}` with
+  `{"url":"https://receiver.example/hook","event":"submitted","class":"production"}`
+  registers a project-wide subscription after the receiver accepts the
+  registration canary. Omit `class` for all classes. Omitting `event` or
+  specifying `"completed"` registers a completion target and accepts no
+  class filter. Use separate receiver names to receive both events.
+- Submission webhooks POST `{delivery_id, event: "submitted", job_id,
+  project, class, submitted_at}`.
+  `class` is the normalized job class and `submitted_at` is the
+  RFC 3339 submission time. Delivery uses the retry window in §2.8.
 - `GET /api/jobs/{id}` accepts a unique ID prefix; `?view=wait` returns
   `{id,state,reason}` until terminal, then the full job. Every job reply
   (GET, submit, pause, resume) carries r6.77's privacy projection of the
@@ -937,10 +966,15 @@ page (one HTML template, no external assets), and MY-52's three numbers from
 derived from events and views (silent machine, a defect idle slot surviving a
 fresh check-in, storage down, repeated host faults), delivered to the hook
 executable with `--check` and JSON on stdin, never with the token.
-Completion webhooks: per job after its pieces settle, from `Queue.Events`,
-at least once with a stable `delivery_id`, each outcome recorded through a
-setting before the next POST so a restart resends only an unrecorded one;
-the receiver allow-list (public addresses unless `--notify-allow`).
+Job webhooks wake from `Queue.Events` after commit. Completions are due after
+the job's pieces settle. The queue stores outcomes per job and indexes
+pending completions.
+Submission obligations are committed with the job and recovered on startup.
+Both webhook types use the same sender, retry and receiver allow-list
+(public addresses unless `--notify-allow`). The sender looks up one
+due submission per matching registration and schedules at most one POST
+per receiver at a time. Completed POSTs are a write barrier for new POSTs
+across receivers. Each retry carries the same `delivery_id`.
 
 **Interface.**
 

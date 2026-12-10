@@ -13,6 +13,24 @@ import (
 	"time"
 )
 
+func TestSubmissionReceiverClassFilter(t *testing.T) {
+	r := Receiver{Event: EventSubmitted, Class: "production"}
+	if !r.ValidSubscription() || !r.MatchesSubmission("production") || r.MatchesSubmission("experiment") {
+		t.Fatal("production subscription must match production alone")
+	}
+	r.Class = ""
+	if !r.ValidSubscription() || !r.MatchesSubmission("experiment") || !r.MatchesSubmission("production") {
+		t.Fatal("an empty class filter must match every class")
+	}
+	r.Class = "typo"
+	if r.ValidSubscription() {
+		t.Fatal("a class filter must use a supported job class")
+	}
+	if (Receiver{}).MatchesSubmission("experiment") || (Receiver{Class: "production"}).ValidSubscription() {
+		t.Fatal("legacy completion registrations must neither match submissions nor accept a class filter")
+	}
+}
+
 // The documented job examples' specs decode into Spec with unknown fields
 // refused: the wire field set matches r6.77's documented surface.
 func TestSpecDecodesDocumentedExamples(t *testing.T) {

@@ -2,9 +2,12 @@ package contract
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"time"
 )
 
@@ -38,6 +41,13 @@ type Queue interface {
 	Extensions(ctx context.Context) ([]Extension, error)
 	SetReceiver(ctx context.Context, project, name string, r Receiver) error
 	Receiver(ctx context.Context, project, name string) (Receiver, error)
+	WebhookSequence() uint64
+	CompletionHeads(ctx context.Context, now time.Time) (heads []CompletionDelivery, nextRetry time.Time, err error)
+	FailedCompletions(ctx context.Context, now time.Time) (int, error)
+	RecordCompletionDelivery(ctx context.Context, id string, result WebhookOutcome) error
+	SubmissionHeads(ctx context.Context, now time.Time) (heads []SubmissionDelivery, oldest *SubmissionDelivery, nextRetry time.Time, err error)
+	FailedSubmissions(ctx context.Context) (int, error)
+	RecordSubmissionDelivery(ctx context.Context, id string, result WebhookOutcome) error
 
 	// Machines.
 	Leave(ctx context.Context, machine string, now bool) (waitingForNonResumable bool, err error)
@@ -85,6 +95,7 @@ type View struct {
 	At              time.Time
 	Seq             uint64
 	Jobs            []Job // non-terminal jobs, plus terminal jobs finished within retention
+	ResultRetention time.Duration
 	Machines        []MachineView
 	Plan            Plan
 	Policy          Policy
@@ -97,7 +108,7 @@ type View struct {
 type Event struct {
 	Seq      uint64    `json:"seq"`
 	At       time.Time `json:"at"`
-	Kind     string    `json:"kind"` // job | machine | alert | policy | receiver
+	Kind     string    `json:"kind"` // job | machine | alert | policy | receiver | submission
 	Job      string    `json:"job,omitempty"`
 	State    JobState  `json:"state,omitempty"`
 	Revision uint64    `json:"revision,omitempty"`
@@ -105,11 +116,79 @@ type Event struct {
 }
 
 type Receiver struct {
-	URL string `json:"url"`
-	// Registration is set by the queue on every successful registration,
-	// the same URL included: completions that ran out of attempts against
-	// an earlier registration are delivered again to this one.
+	URL   string `json:"url"`
+	Event string `json:"event,omitempty"` // completed (default) | submitted
+	Class string `json:"class,omitempty"` // submitted only; empty matches every class
+	// A fresh registration bypasses the previous registration's backoff.
 	Registration string `json:"registration,omitempty"`
+}
+
+const (
+	EventSubmitted = "submitted"
+	EventCompleted = "completed"
+	// WebhookRetention uses MY-47's 72-hour retention window.
+	WebhookRetention = 72 * time.Hour
+)
+
+// Digest identifies this registration without storing its URL in outcomes.
+func (r Receiver) Digest() string {
+	if r.URL == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(r.URL + "\x00" + r.Registration))
+	return hex.EncodeToString(sum[:8])
+}
+
+func (r Receiver) ValidSubscription() bool {
+	switch r.Event {
+	case "", EventCompleted:
+		return r.Class == ""
+	case EventSubmitted:
+		return r.Class == "" || slices.Contains(JobClasses(), r.Class)
+	default:
+		return false
+	}
+}
+
+func (r Receiver) MatchesSubmission(class string) bool {
+	return r.Event == EventSubmitted && (r.Class == "" || r.Class == class)
+}
+
+// JobClasses returns the classes accepted on a job spec or subscription.
+func JobClasses() []string {
+	return []string{"production", "interactive", "deadline", "experiment", "ci", "test", "batch", "rollout", "eval"}
+}
+
+// SubmissionWebhook is the entire public payload for a committed submission.
+type SubmissionWebhook struct {
+	ID          string    `json:"delivery_id"`
+	Event       string    `json:"event"`
+	JobID       string    `json:"job_id"`
+	Project     string    `json:"project"`
+	Class       string    `json:"class"`
+	SubmittedAt time.Time `json:"submitted_at"`
+}
+
+// SubmissionDelivery is a durable obligation to a named receiver.
+type SubmissionDelivery struct {
+	Payload      SubmissionWebhook `json:"payload"`
+	ReceiverName string            `json:"receiver"`
+	Outcome      WebhookOutcome    `json:"outcome"`
+}
+
+type CompletionDelivery struct {
+	Job     Job
+	Outcome WebhookOutcome
+	Expires time.Time
+}
+
+type WebhookOutcome struct {
+	Delivered bool       `json:"delivered,omitempty"`
+	Expired   bool       `json:"expired,omitempty"`
+	Failures  int        `json:"failures,omitempty"`
+	Error     string     `json:"error,omitempty"`
+	Receiver  string     `json:"receiver,omitempty"` // digest of the registration the failures were against
+	RetryAt   *time.Time `json:"retry_at,omitempty"`
 }
 
 type HostOff struct {
