@@ -3,14 +3,9 @@ package worker
 import (
 	"context"
 	"errors"
-	"time"
 
 	"mycelium/v7/contract"
 )
-
-// A failed package manager or a resource refusal must not loop at the
-// worker check-in rate. Later ranked keys can build during this cooldown.
-const preparationRetry = time.Minute
 
 var errPreparationPressure = errors.New("CPU, RAM or disk headroom needed by running work")
 
@@ -38,8 +33,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	if r == nil || r.Key != reply.PrepareKey || reply.Off != "" || reply.Leaving {
 		return
 	}
-	failed := w.prepFailures[r.Key]
-	if failed.State == contract.EnvironmentAttemptLocal || failed.RetryAt != nil && w.clock.Now().Before(*failed.RetryAt) {
+	if w.prepFailures[r.Key].Failed() {
 		return
 	}
 	ram := w.preparationRAM(w.sample)
@@ -48,7 +42,6 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	}
 	ctx, cancel := context.WithCancelCause(w.ctx)
 	p := &preparation{key: r.Key, cancel: cancel, done: make(chan struct{})}
-	delete(w.prepFailures, p.key)
 	w.preparation = p
 	go w.buildEnvironment(ctx, p, *r, ram)
 }
@@ -63,22 +56,21 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.preparation = nil
-	if cause := context.Cause(ctx); err != nil && !errors.Is(cause, context.Canceled) {
+	if err != nil {
 		detail := "environment build failed; check the lock and worker's package tools"
 		var typed *contract.CauseError
-		if errors.Is(cause, errPreparationPressure) || errors.As(err, &typed) && typed.Cause.Class == "storage_full" {
-			detail = "waiting for host or disk headroom to retry the build"
+		switch {
+		case errors.Is(context.Cause(ctx), errPreparationPressure), errors.As(err, &typed) && typed.Cause.Class == "storage_full":
+			detail = "background preparation ran out of host or disk headroom"
+		case ctx.Err() != nil:
+			detail = "background preparation was cancelled"
 		}
-		retry := w.clock.Now().Add(preparationRetry)
 		if w.prepFailures == nil {
 			w.prepFailures = map[string]contract.EnvironmentPreparation{}
 		}
-		if errors.Is(err, contract.ErrPublicEnvironment) && ctx.Err() == nil {
-			w.prepFailures[p.key] = contract.EnvironmentPreparation{State: contract.EnvironmentAttemptLocal,
-				Detail: "recipe is ineligible for public preparation; the worker will prepare it inside the attempt"}
-		} else {
-			w.prepFailures[p.key] = contract.EnvironmentPreparation{State: contract.EnvironmentFailed, Detail: detail, RetryAt: &retry}
-		}
+		// Keep the failure while this recipe is needed so the queued jobs can
+		// prepare in their own attempts without competing with a retry.
+		w.prepFailures[p.key] = contract.EnvironmentPreparation{State: contract.EnvironmentFailed, Detail: detail}
 	}
 	w.poke()
 }

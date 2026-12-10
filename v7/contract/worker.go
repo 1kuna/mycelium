@@ -144,13 +144,17 @@ const (
 	EnvironmentBuilding     = "building"
 	EnvironmentReady        = "ready"
 	EnvironmentFailed       = "failed"
-	EnvironmentAttemptLocal = "attempt_local"
+	EnvironmentAttemptLocal = "attempt_local" // a failure reported by older workers
 )
+
+func (p EnvironmentPreparation) Failed() bool {
+	return p.State == EnvironmentFailed || p.State == EnvironmentAttemptLocal
+}
 
 var (
 	// ErrPublicEnvironment means the recipe failed a public eligibility check.
 	ErrPublicEnvironment = errors.New("environment is ineligible for public preparation")
-	// ErrPublicEnvironmentBuild permits foreground fallback and background retry.
+	// ErrPublicEnvironmentBuild permits foreground fallback after a wheel-only build error.
 	ErrPublicEnvironmentBuild = errors.New("wheel-only public preparation failed")
 )
 

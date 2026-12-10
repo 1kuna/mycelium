@@ -408,7 +408,7 @@ func TestPublicRequirementPinsUseUV(t *testing.T) {
 	}
 }
 
-func TestPublicCopyConsumesItsMeasuredBudget(t *testing.T) {
+func TestPublicCopyPreservesContentsAndBudgetsForFullFiles(t *testing.T) {
 	src := t.TempDir()
 	const block = 4096
 	payload := bytes.Repeat([]byte("x"), 64<<10+17)
@@ -418,13 +418,12 @@ func TestPublicCopyConsumesItsMeasuredBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	charge := &copyCharge{}
 	dest := filepath.Join(t.TempDir(), "view")
-	if err := copyPublicTree(t.Context(), src, dest, block, charge); err != nil {
+	if err := copyPublicTree(t.Context(), src, dest); err != nil {
 		t.Fatal(err)
 	}
-	if want := uint64(21 * block); budget != want || charge.consumed != want {
-		t.Fatalf("reserved %d bytes, consumed %d, want %d", budget, charge.consumed, want)
+	if want := uint64(21 * block); budget != want {
+		t.Fatalf("copy budget %d bytes, want %d", budget, want)
 	}
 	got, err := os.ReadFile(filepath.Join(dest, "nested", "payload"))
 	if err != nil || !bytes.Equal(got, payload) {
@@ -473,7 +472,7 @@ func TestWarmPublicImageRefreshesLastUsed(t *testing.T) {
 	}
 }
 
-func TestPublicBuildRetriesUVFailuresWithCleanPinInterpreter(t *testing.T) {
+func TestPublicBuildCanRetryUVFailuresWithCleanPinInterpreter(t *testing.T) {
 	for _, fail := range []string{"compile", "install", "pins.txt"} {
 		t.Run(fail, func(t *testing.T) {
 			req := uvRecipe(t)

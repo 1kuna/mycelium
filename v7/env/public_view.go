@@ -69,11 +69,11 @@ func (c *Cache) privateView(ctx context.Context, source string, req contract.Env
 		if err := os.RemoveAll(dest); err != nil {
 			return contract.Activation{}, err
 		}
-		block, err := localfs.AllocationUnit(parent)
-		if err != nil {
-			return contract.Activation{}, err
-		}
 		if c.sweep != nil {
+			block, err := localfs.AllocationUnit(parent)
+			if err != nil {
+				return contract.Activation{}, err
+			}
 			bytes, err := copyBudget(ctx, source, block)
 			if err != nil {
 				return contract.Activation{}, err
@@ -84,7 +84,7 @@ func (c *Cache) privateView(ctx context.Context, source string, req contract.Env
 				return contract.Activation{}, err
 			}
 		}
-		if err := copyPublicTree(ctx, source, dest, block, reservation); err != nil {
+		if err := copyPublicTree(ctx, source, dest); err != nil {
 			return contract.Activation{}, err
 		}
 		method = "copy"
@@ -144,8 +144,7 @@ func copyBlocks(bytes, block uint64) uint64 {
 	return (bytes + block - 1) / block * block
 }
 
-func copyPublicTree(ctx context.Context, source, dest string, block uint64, r contract.DiskReservation) error {
-	disk := copyAllocation{block: block, reservation: r}
+func copyPublicTree(ctx context.Context, source, dest string) error {
 	return filepath.WalkDir(source, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -164,79 +163,33 @@ func copyPublicTree(ctx context.Context, source, dest string, block uint64, r co
 		}
 		switch {
 		case entry.IsDir():
-			return disk.create(func() error { return os.Mkdir(target, info.Mode().Perm()) })
+			return os.Mkdir(target, info.Mode().Perm())
 		case info.Mode().IsRegular():
-			return disk.copyFile(ctx, path, target, info.Mode().Perm())
+			return copyPublicFile(ctx, path, target, info.Mode().Perm())
 		case info.Mode()&fs.ModeSymlink != 0:
 			link, err := os.Readlink(path)
 			if err != nil {
 				return err
 			}
-			return disk.create(func() error { return os.Symlink(link, target) })
+			return os.Symlink(link, target)
 		default:
 			return fmt.Errorf("unexpected environment file type at %s", rel)
 		}
 	})
 }
 
-type copyAllocation struct {
-	block       uint64
-	reservation contract.DiskReservation
-}
-
-func (d copyAllocation) spend(write func() uint64) {
-	if d.reservation != nil {
-		d.reservation.Spend(write)
-	} else {
-		write()
-	}
-}
-
-func (d copyAllocation) create(op func() error) (err error) {
-	d.spend(func() uint64 {
-		err = op()
-		if err != nil {
-			return 0
-		}
-		return d.block
-	})
-	return err
-}
-
-func (d copyAllocation) copyFile(ctx context.Context, src, dst string, mode fs.FileMode) error {
+func copyPublicFile(ctx context.Context, src, dst string, mode fs.FileMode) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	var out *os.File
-	if err := d.create(func() error {
-		var createErr error
-		out, createErr = os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
-		return createErr
-	}); err != nil {
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
 		return err
 	}
-	// io.Copy reads outside the accounting lock and writes one buffer at a time.
-	writer := &reservedCopyWriter{out: out, disk: d}
-	_, err = io.Copy(writer, contextReader{ctx, in})
+	_, err = io.Copy(out, contextReader{ctx, in})
 	return errors.Join(err, out.Close())
-}
-
-type reservedCopyWriter struct {
-	out     *os.File
-	disk    copyAllocation
-	written uint64
-}
-
-func (w *reservedCopyWriter) Write(p []byte) (n int, err error) {
-	w.disk.spend(func() uint64 {
-		before := copyBlocks(w.written, w.disk.block)
-		n, err = w.out.Write(p)
-		w.written += uint64(n)
-		return copyBlocks(w.written, w.disk.block) - before
-	})
-	return n, err
 }
 
 // Make internal links relative once at publication. The links remain valid

@@ -36,12 +36,13 @@ type route struct {
 	start       time.Time
 	known       bool // start is known
 	prepare     bool
-	missing     *contract.EnvironmentRecipe // shared GPU recipe to build before a grant
+	missing     *contract.EnvironmentRecipe // absent shared GPU recipe eligible for prewarming
+	building    bool                        // the worker reports a prewarm for the missing recipe
 	backfill    bool                        // admitted as movable backfill behind a fence
 }
 
 func (r *route) open() bool      { return r.ruled == "" && r.block == nil }
-func (r *route) startable() bool { return r.open() && r.fits && r.fence == nil && r.missing == nil }
+func (r *route) startable() bool { return r.open() && r.fits && r.fence == nil && !r.building }
 
 func (r *route) cardPeak(pl *pool) int64 {
 	if r.est.CardSource == contract.MemoryCapacity && pl != nil {
@@ -180,8 +181,14 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 	if r.ruled != "" {
 		return r
 	}
-	if v.PreparesBeforeGrant(j.v.Ephemeral, m.v) {
-		r.missing = v.MissingEnvironment(m.v.Ready)
+	if v.CanPrewarm(j.v.Ephemeral, m.v) {
+		if recipe := v.MissingEnvironment(m.v.Ready); recipe != nil {
+			state := m.v.Environments[recipe.Key]
+			if !state.Failed() {
+				r.missing = recipe
+				r.building = state.State == contract.EnvironmentBuilding
+			}
+		}
 	}
 	if v.Cards > 0 {
 		if r.ruled = r.sizeDevices(); r.ruled != "" {

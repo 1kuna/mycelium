@@ -40,7 +40,7 @@ func TestLargeBuildIsNotRefused(t *testing.T) {
 	}
 }
 
-func TestGPUBuildBesideSiblingWork(t *testing.T) {
+func TestGPUPlacementWaitsOnlyForAnActivePrewarm(t *testing.T) {
 	m := node("a", 16, 128, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24})
 	m.Prewarm = true
 	sib := cardJob("sib", "cuda", 1, 4, 16, 20)
@@ -48,8 +48,18 @@ func TestGPUBuildBesideSiblingWork(t *testing.T) {
 	j := cardJob("j", "cuda", 1, 4, 16, 20)
 	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env-cuda"}
 	p := planChecked(t, snapshot([]contract.MachineView{m}, sib, j))
+	if st := startOf(p, "j"); st == nil || !st.Prepare || p.Prewarm["a"] != nil {
+		t.Fatalf("an idle device should start the job with foreground preparation: %+v", p)
+	}
+	m.Environments = map[string]contract.EnvironmentPreparation{"env-cuda": {State: contract.EnvironmentBuilding}}
+	p = planChecked(t, snapshot([]contract.MachineView{m}, sib, j))
 	if st := startOf(p, "j"); st != nil || len(p.Fences) != 0 || len(p.Stops) != 0 || p.Prewarm["a"] != j.Variants[0].Environment {
-		t.Fatalf("build must prepare without taking device room: %+v", p)
+		t.Fatalf("active prewarm must continue without taking device room: %+v", p)
+	}
+	m.Environments["env-cuda"] = contract.EnvironmentPreparation{State: contract.EnvironmentFailed}
+	p = planChecked(t, snapshot([]contract.MachineView{m}, sib, j))
+	if st := startOf(p, "j"); st == nil || !st.Prepare || p.Prewarm["a"] != nil {
+		t.Fatalf("failed background preparation must allow a foreground build: %+v", p)
 	}
 }
 

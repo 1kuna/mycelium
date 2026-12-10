@@ -545,14 +545,15 @@ func TestRestartKeepsALaunchInEveryPhase(t *testing.T) {
 	}
 }
 
-func TestPrewarmRetriesToolFailuresAndRemembersIneligibility(t *testing.T) {
+func TestPrewarmFailureSuppressesRetryUntilRecipeIsUnneeded(t *testing.T) {
 	for _, tc := range []struct {
-		name, state string
-		err         error
-		retry       bool
+		name string
+		err  error
 	}{
-		{"tool failure", contract.EnvironmentFailed, contract.ErrPublicEnvironmentBuild, true},
-		{"ineligible", contract.EnvironmentAttemptLocal, contract.ErrPublicEnvironment, false},
+		{"tool failure", contract.ErrPublicEnvironmentBuild},
+		{"ineligible", contract.ErrPublicEnvironment},
+		{"cancelled", context.Canceled},
+		{"other build error", errors.New("cache key busy")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -563,26 +564,34 @@ func TestPrewarmRetriesToolFailuresAndRemembersIneligibility(t *testing.T) {
 						Pools: []contract.Pool{{Name: "ram", CapacityBytes: 1 << 30, FreeBytes: 1 << 30}}}}
 				recipe := contract.EnvironmentRecipe{Key: "recipe", PublicWheelViews: true}
 				reply := contract.CheckinReply{PrepareKey: recipe.Key, Recipe: &recipe, Needed: map[string]string{recipe.Key: "experiment"}}
-				apply := func() {
+				apply := func(reply contract.CheckinReply) {
 					w.memoryAt = clock.Now()
 					w.applyPreparation(reply)
 					synctest.Wait()
 				}
-				apply()
-				first := w.prepFailures[recipe.Key]
-				if first.State != tc.state || (first.RetryAt != nil) != tc.retry {
-					t.Fatalf("preparation failure: %+v", first)
+				apply(reply)
+				if state := w.prepFailures[recipe.Key]; state.State != contract.EnvironmentFailed || state.RetryAt != nil {
+					t.Fatalf("preparation failure: %+v", state)
 				}
+				<-w.wake // discard the check-in triggered by the failure
 				w.cfg.Envs = fakeEnvs{}
-				apply()
-				if got := w.prepFailures[recipe.Key]; got.State != tc.state {
-					t.Fatalf("preparation started again before a retry was due: %+v", got)
+				clock.Advance(time.Hour)
+				apply(reply)
+				if state := w.prepFailures[recipe.Key]; state.State != contract.EnvironmentFailed {
+					t.Fatalf("prewarm retried while the recipe was still needed: %+v", state)
 				}
-				clock.Advance(preparationRetry)
-				apply()
-				_, stillFailed := w.prepFailures[recipe.Key]
-				if stillFailed == tc.retry {
-					t.Fatalf("preparation failure after retry delay: %+v", w.prepFailures[recipe.Key])
+				apply(contract.CheckinReply{})
+				if _, exists := w.prepFailures[recipe.Key]; exists {
+					t.Fatal("failure persisted after the recipe was no longer needed")
+				}
+				apply(reply)
+				select {
+				case <-w.wake: // new build completed
+				default:
+					t.Fatal("worker did not report the completed build")
+				}
+				if _, exists := w.prepFailures[recipe.Key]; exists {
+					t.Fatal("a later prewarm of the recipe failed")
 				}
 			})
 		})

@@ -391,14 +391,14 @@ func (v Variant) RetainsPublicEnvironment(m *MachineView) bool {
 	if v.Extension != "" || v.Environment == nil || !m.SupportsPublicRecipe(*v.Environment) {
 		return false
 	}
-	return m.Environments[v.Environment.Key].State != EnvironmentAttemptLocal
+	return slices.Contains(m.Ready, v.Environment.Key) || !m.Environments[v.Environment.Key].Failed()
 }
 
 func (m *MachineView) SupportsPublicRecipe(r EnvironmentRecipe) bool {
 	return m.PublicWheelViews && r.PublicWheelViews
 }
 
-func (v Variant) PreparesBeforeGrant(ephemeral bool, m *MachineView) bool {
+func (v Variant) CanPrewarm(ephemeral bool, m *MachineView) bool {
 	return v.SharedGPUEnvironment() && (!ephemeral || v.RetainsPublicEnvironment(m))
 }
 

@@ -14,18 +14,19 @@ import (
 // has a size of its own, and any of them that needs room asks here.
 type sweeper struct {
 	pass     sync.Mutex // one pass at a time
-	space    sync.Mutex // serializes disk samples with reserved writes and releases
+	space    sync.Mutex // serializes disk samples with reservation changes
 	mu       sync.RWMutex
 	owners   []contract.Evictable
 	needed   map[string]string // current keys protected by the queue
 	disk     func(string) (free, total uint64, err error)
-	reserved map[uint64]uint64 // unwritten bytes by filesystem device
+	reserved map[uint64]uint64 // full in-flight budgets by filesystem device
+	released chan struct{}     // closed when a reservation is released
 }
 
 // NewSweeper returns the machine's sweep. It decides by need and recency,
 // never by elapsed time, so it reads no clock.
 func NewSweeper() contract.Sweeper {
-	return &sweeper{disk: usage, reserved: map[uint64]uint64{}}
+	return &sweeper{disk: usage, reserved: map[uint64]uint64{}, released: make(chan struct{})}
 }
 
 // SetNeeded publishes the latest cache keys protected by the queue.
@@ -44,6 +45,8 @@ func (s *sweeper) Register(e contract.Evictable) {
 // ErrNoRoom: the demand doesn't fit above the floor even after every
 // rebuildable entry nobody is using went.
 var ErrNoRoom = errors.New("not enough disk above the floor")
+
+var errDiskReserved = errors.New("waiting for an in-flight disk reservation")
 
 // Need frees idle entries on volume until bytes fit above its floor.
 // Running, queued and registered extension references are protected.
@@ -69,7 +72,8 @@ func (s *sweeper) ensureRoom(ctx context.Context, volume string, bytes uint64, r
 	if err != nil {
 		return err
 	}
-	return s.sweep(ctx, path, func() (bool, error) {
+	var released <-chan struct{}
+	fits := func() (bool, error) {
 		s.space.Lock()
 		defer s.space.Unlock()
 		if err := ctx.Err(); err != nil {
@@ -81,42 +85,55 @@ func (s *sweeper) ensureRoom(ctx context.Context, volume string, bytes uint64, r
 		}
 		floor, reserved := Floor(total), s.reserved[dev]
 		if free < floor || free-floor < reserved || free-floor-reserved < bytes {
+			if reserved != 0 {
+				released = s.released
+				return false, errDiskReserved
+			}
 			return false, nil
 		}
-		if r != nil {
-			r.device, r.remaining = dev, bytes
+		if r != nil && bytes != 0 {
+			r.device, r.bytes = dev, bytes
 			s.reserved[dev] = reserved + bytes
 		}
 		return true, nil
-	}, true)
+	}
+	for {
+		err := s.sweep(ctx, path, fits, true)
+		if err != errDiskReserved {
+			return err
+		}
+		// A fresh sample after release accounts for the copy's actual disk
+		// use. Leave the sweep unlocked so the copy can finish and others
+		// can still ask for room.
+		select {
+		case <-released:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 type diskReservation struct {
-	sweeper   *sweeper
-	device    uint64
-	remaining uint64 // protected by sweeper.space
-}
-
-func (r *diskReservation) Spend(write func() uint64) {
-	r.sweeper.space.Lock()
-	defer r.sweeper.space.Unlock()
-	r.consume(write())
+	sweeper *sweeper
+	device  uint64
+	bytes   uint64 // protected by sweeper.space
 }
 
 func (r *diskReservation) Release() {
-	r.sweeper.space.Lock()
-	defer r.sweeper.space.Unlock()
-	r.consume(r.remaining)
-}
-
-func (r *diskReservation) consume(bytes uint64) {
-	bytes = min(bytes, r.remaining)
-	r.remaining -= bytes
-	if reserved := r.sweeper.reserved[r.device] - bytes; reserved > 0 {
-		r.sweeper.reserved[r.device] = reserved
-	} else {
-		delete(r.sweeper.reserved, r.device)
+	s := r.sweeper
+	s.space.Lock()
+	defer s.space.Unlock()
+	if r.bytes == 0 {
+		return
 	}
+	if reserved := s.reserved[r.device] - r.bytes; reserved > 0 {
+		s.reserved[r.device] = reserved
+	} else {
+		delete(s.reserved, r.device)
+	}
+	r.bytes = 0
+	close(s.released)
+	s.released = make(chan struct{})
 }
 
 // Trim is best effort. Only foreground writes are refused for lack of room.
@@ -203,6 +220,9 @@ func (s *sweeper) sweep(ctx context.Context, path string, fits func() (bool, err
 		}
 	}
 	if required {
+		if ok, err := fits(); err != nil || ok {
+			return err
+		}
 		return fail("disk", "storage_full", "", errors.Join(append(failed, ErrNoRoom)...))
 	}
 	return errors.Join(failed...)

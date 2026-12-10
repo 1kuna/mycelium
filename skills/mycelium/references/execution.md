@@ -38,6 +38,8 @@ shared image when uv resolves the packages to verified public HTTPS wheels.
 The job activates an attempt-private Linux overlay, filesystem clone, or
 full copy. Local dependencies, requirements with custom index directives,
 and source-only packages are prepared inside the attempt.
+GPU work can wait for a running background build of its environment. If
+that build fails, the job can receive a grant and prepare inside the attempt.
 
 Confirm deletion in `worker_data_deletions[ATTEMPT]` from
 `myce status JOB_ID --json`. The receipt includes `verified: true` and

@@ -265,12 +265,9 @@ type Sweeper interface {
 	SetNeeded(needed map[string]string)                    // CheckinReply.Needed: protected cache keys
 }
 
-// DiskReservation holds the part of a measured write that still needs space.
+// DiskReservation holds a write's full disk budget until it settles.
 type DiskReservation interface {
-	// Spend runs one bounded local write and debits the budget that operation
-	// used, including any partial write. Admissions sample disk between writes.
-	Spend(write func() uint64)
-	// Release gives back the remaining budget after the writer has finished.
+	// Release gives back the budget after the writer and any cleanup finish.
 	Release()
 }
 

@@ -330,8 +330,6 @@ func publicStep(message string, err error, ctx context.Context) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	// A tool's failure to produce a verified image is inconclusive. Only
-	// a rejected recipe or artifact is sticky for background preparation.
 	return fmt.Errorf("%w: %s: %w", contract.ErrPublicEnvironmentBuild, message, err)
 }
 

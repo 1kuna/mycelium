@@ -104,7 +104,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	err := q.tx(func(w *txn) error {
 		w.checkinSampleAt = c.Sample.At
 		rec := q.checkinMachine(w, m, c)
-		envMachine := contract.MachineView{Inventory: rec.Inventory, Environments: c.Environments,
+		envMachine := contract.MachineView{Inventory: rec.Inventory, Ready: c.Ready, Environments: c.Environments,
 			PublicWheelViews: c.PublicWheelViews}
 		for id, old := range q.attempts {
 			if old.Machine != c.Machine {
@@ -171,7 +171,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			}
 		}
 		if m != nil {
-			q.admitStarts(w, m, c.Sample, c.Ready, &reply)
+			q.admitStarts(w, m, c.Sample, &reply)
 		}
 		changed = len(w.jobs)+len(w.attempts)+len(w.machines) > 0
 		return nil
@@ -221,9 +221,10 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	reply.Off, reply.Leaving, reply.Needed, reply.Tools = m.rec.Off, m.rec.Leaving, q.neededKeys(), q.tools()
 	if recipe := q.plan.Prewarm[c.Machine]; recipe != nil && c.Prewarm && !reply.Leaving && reply.Off == "" {
 		envMachine := contract.MachineView{PublicWheelViews: c.PublicWheelViews}
-		if _, needed := reply.Needed[recipe.Key]; needed && !slices.Contains(c.Ready, recipe.Key) && (!recipe.UsesPublicPackages() || envMachine.SupportsPublicRecipe(*recipe)) {
+		state := c.Environments[recipe.Key]
+		if _, needed := reply.Needed[recipe.Key]; needed && !state.Failed() && !slices.Contains(c.Ready, recipe.Key) && (!recipe.UsesPublicPackages() || envMachine.SupportsPublicRecipe(*recipe)) {
 			reply.PrepareKey = recipe.Key
-			if c.Environments[recipe.Key].State != contract.EnvironmentBuilding {
+			if state.State != contract.EnvironmentBuilding {
 				reply.Recipe = recipe
 			}
 			reply.Period, m.period = busyPeriod, busyPeriod
@@ -516,7 +517,7 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 
 // admitStarts checks grants in plan order against the check-in that would
 // deliver them. Reconciliation and first offer share one custody write.
-func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, ready []string, reply *contract.CheckinReply) {
+func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, reply *contract.CheckinReply) {
 	pending := map[contract.AttemptRef]bool{}
 	var starts []contract.Directive
 	reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
@@ -556,12 +557,6 @@ func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, ready []
 		id := store.AttemptID(d.Ref)
 		a := w.attemptOr(id)
 		if !a.Executable() || !a.Live() {
-			continue
-		}
-		if a.Unsent && d.Launch.CacheOnly && d.Launch.Variant.MissingEnvironment(ready) != nil {
-			wa := w.attempt(id)
-			wa.Released = true
-			q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "environment", Code: contract.CauseEnvironmentNotReady}, nil)
 			continue
 		}
 		hold(a)
@@ -895,7 +890,7 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, mv *contract.MachineView)
 		l.Variant = vs[a.Variant]
 		ephemeral := s.WorkerData == contract.WorkerDataEphemeral
 		l.RetainEnvironment = ephemeral && l.Variant.RetainsPublicEnvironment(mv)
-		l.CacheOnly = l.Variant.PreparesBeforeGrant(ephemeral, mv)
+		l.CacheOnly = l.Variant.SharedGPUEnvironment() && (!ephemeral || l.RetainEnvironment) && l.Variant.MissingEnvironment(mv.Ready) == nil
 		l.Check = a.Prepare && l.Variant.Extension != ""
 		if len(s.ExtensionCheck) > 0 && l.Variant.Extension != "" {
 			l.Check, l.CheckOnly = true, true // `myce extension check`: qualify, run nothing else

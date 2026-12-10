@@ -4,87 +4,125 @@ import (
 	"context"
 	"errors"
 	"reflect"
-	"sync"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
 )
 
-func TestCopyAdmissionUsesOneDiskSnapshot(t *testing.T) {
-	volume := t.TempDir()
-	s := NewSweeper().(*sweeper)
-	var free atomic.Uint64
-	free.Store(50 * gib)
-	s.disk = func(string) (uint64, uint64, error) { return free.Load(), 1000 * gib, nil }
-	first, err := s.Reserve(t.Context(), volume, 6*gib)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer first.Release()
+func TestDiskAdmissionWaitsForCopyReservation(t *testing.T) {
+	for _, waiter := range []string{"copy", "staging"} {
+		t.Run(waiter, func(t *testing.T) {
+			volume := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				s := NewSweeper().(*sweeper)
+				free := uint64(58 * gib)
+				s.disk = func(string) (uint64, uint64, error) { return free, 1000 * gib, nil }
+				first, err := s.Reserve(t.Context(), volume, 10*gib)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer first.Release()
+				free -= 8 * gib // the first copy is still writing
 
-	sampled, finished := make(chan struct{}), make(chan struct{})
-	var sampledOnce sync.Once
-	go func() {
-		<-sampled
-		first.Spend(func() uint64 { free.Store(44 * gib); return 6 * gib })
-		first.Release()
-		close(finished)
-	}()
-	s.disk = func(string) (uint64, uint64, error) {
-		snapshot := free.Load()
-		if snapshot == 50*gib {
-			// If sampling ever moves outside the accounting lock, force
-			// the first copy to finish before returning the stale sample.
-			unlocked := s.space.TryLock()
-			if unlocked {
-				s.space.Unlock()
-			}
-			sampledOnce.Do(func() { close(sampled) })
-			if unlocked {
-				<-finished
-			}
-		}
-		return snapshot, 1000 * gib, nil
-	}
-	second, err := s.Reserve(t.Context(), volume, 6*gib)
-	<-finished
-	if second != nil {
-		second.Release()
-	}
-	if !errors.Is(err, ErrNoRoom) {
-		t.Fatalf("admitted 6 GiB with only 4 GiB above the floor after the first copy: %v", err)
+				done := make(chan error, 1)
+				go func() {
+					if waiter == "staging" {
+						done <- s.Need(t.Context(), volume, 6*gib)
+						return
+					}
+					second, err := s.Reserve(t.Context(), volume, 6*gib)
+					if second != nil {
+						second.Release()
+					}
+					done <- err
+				}()
+				synctest.Wait()
+				select {
+				case err := <-done:
+					t.Fatalf("admission returned while the first copy was in flight: %v", err)
+				default:
+				}
+
+				free -= 2 * gib
+				first.Release()
+				if err := <-done; err != nil {
+					t.Fatalf("request fits after the copy finishes: %v", err)
+				}
+			})
+		})
 	}
 }
 
-func TestCopyAdmissionChargesOnlyUnwrittenBytes(t *testing.T) {
+func TestDiskAdmissionRefusesWhenCopySettlesWithoutEnoughSpace(t *testing.T) {
 	volume := t.TempDir()
-	s := NewSweeper().(*sweeper)
-	free := uint64(58 * gib)
-	s.disk = func(string) (uint64, uint64, error) { return free, 1000 * gib, nil }
-	first, err := s.Reserve(t.Context(), volume, 10*gib)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer first.Release()
-	first.Spend(func() uint64 {
-		free -= 8 * gib
-		return 8 * gib
-	})
-	second, err := s.Reserve(t.Context(), volume, 6*gib)
-	if err != nil {
-		t.Fatalf("6 GiB should fit with 10 GiB above the floor and 2 GiB still to write: %v", err)
-	}
-	defer second.Release()
+	synctest.Test(t, func(t *testing.T) {
+		s := NewSweeper().(*sweeper)
+		free := uint64(50 * gib)
+		s.disk = func(string) (uint64, uint64, error) { return free, 1000 * gib, nil }
+		copy, err := s.Reserve(t.Context(), volume, 6*gib)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer copy.Release()
+		done := make(chan error, 1)
+		go func() { done <- s.Need(t.Context(), volume, 6*gib) }()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("admission returned before sampling the finished copy: %v", err)
+		default:
+		}
 
-	if err := s.Need(t.Context(), volume, 3*gib); !errors.Is(err, ErrNoRoom) {
-		t.Fatalf("3 GiB should not fit with 8 GiB still reserved: %v", err)
-	}
-	second.Release()
-	if err := s.Need(t.Context(), volume, 8*gib); err != nil {
-		t.Fatalf("releasing the unwritten copy should make its 6 GiB available: %v", err)
-	}
+		free -= 6 * gib
+		copy.Release()
+		if err := <-done; !errors.Is(err, ErrNoRoom) || causeCode(t, err).Class != "storage_full" {
+			t.Fatalf("6 GiB cannot fit with 4 GiB above the floor: %v", err)
+		}
+	})
+}
+
+func TestDiskAdmissionResumesWhenCancelledCopyReleasesReservation(t *testing.T) {
+	volume := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		s := NewSweeper().(*sweeper)
+		s.disk = func(string) (uint64, uint64, error) { return 50 * gib, 1000 * gib, nil }
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		acquired := make(chan error, 1)
+		go func() {
+			copy, err := s.Reserve(ctx, volume, 10*gib)
+			if copy != nil {
+				defer copy.Release()
+			}
+			acquired <- err
+			<-ctx.Done() // the owner abandons its copy
+		}()
+		if err := <-acquired; err != nil {
+			t.Fatal(err)
+		}
+		waitCtx, stopWaiting := context.WithCancel(t.Context())
+		defer stopWaiting()
+		waiting, done := make(chan error, 1), make(chan error, 1)
+		go func() { waiting <- s.Need(waitCtx, volume, gib) }()
+		go func() { done <- s.Need(t.Context(), volume, 10*gib) }()
+		synctest.Wait()
+		stopWaiting()
+		if err := <-waiting; !errors.Is(err, context.Canceled) {
+			t.Errorf("cancelling a blocked admission returned %v", err)
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("admission returned while the cancelled copy was still held: %v", err)
+		default:
+		}
+
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("cancelled copy should give back the full reservation: %v", err)
+		}
+	})
 }
 
 // shelf is an Evictable whose removals free bytes on a fake disk.
