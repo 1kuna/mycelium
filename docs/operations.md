@@ -326,14 +326,19 @@ sudo -n deploy/macos-job-pool.sh RELEASE_BINARY WORKER_USER SLOT_COUNT
 Before first-time provisioning, install the pool-capable worker release and
 drain with `myce host off --wait HOST`. Existing jobs finish with the Seatbelt
 profile they launched under, which may predate lease journal protection.
-Turn offers back on after provisioning with `myce host on HOST`.
 The installer creates the local job group, installs the root-owned helper,
 and publishes the account roster. Keep one-use accounts from earlier workers
 outside the roster because retained workspaces may still grant them access.
-Use the same verified release for worker and helper. The worker notices the roster
-on check-in and migrates existing cache entries during disk maintenance.
-It uses Seatbelt for new jobs until migration completes. New environments
-receive the ACL before publication. Personal workers keep Seatbelt.
+Use the same verified release for worker and helper.
+
+Keep offers drained until the worker's managed cache contains the migration
+stamp `environments/.myce-job-acl-v1` and a fresh entry in `myce status
+--sections=machines` reports the provisioned count as `darwin_job_slots`.
+The worker applies Seatbelt until the stamp exists. If the job group was
+created after worker startup, disk maintenance migrates the cache on its
+next hourly pass. Turn offers back on with `myce host on HOST` after both
+checks pass. New environments receive the ACL before publication. Personal
+workers keep Seatbelt.
 
 The worker proves the UID has no processes, revokes its grant to the attempt
 directory, and wipes its managed home, temp and Darwin per-user cache before
