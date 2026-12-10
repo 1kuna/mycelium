@@ -453,7 +453,7 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		_ = os.Chtimes(filepath.Join(dir, markerFile), now, now) // LastUsed for the sweep
 		return activation(dir, m), nil
 	}
-	if r.Backend == "npm" && r.LockFile != "" && exists(dir) {
+	if r.LockedNPM() && exists(dir) {
 		c.mu.Lock()
 		held := c.recovered > 0 || c.inUse[r.Key] > 1
 		c.mu.Unlock()
@@ -534,7 +534,7 @@ func writeFile(p string, b []byte) error {
 func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req contract.EnvRequest, logs io.Writer) (_ marker, err error) {
 	dir := c.envDir(r.Key)
 	custom := len(r.Build) > 0
-	npm := r.Backend == "npm" && r.LockFile != ""
+	npm := r.LockedNPM()
 	uv := r.LockFile != "" && (r.Backend == "" || r.Backend == "uv")
 	if err := c.settle(ctx, dir, custom, logs); err != nil {
 		return marker{}, err
@@ -578,22 +578,24 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	m := marker{Key: r.Key, Backend: r.Backend, Activation: map[string]string{}}
 	env := buildEnv(c.root, dir)
 	if r.Binary != "" || custom && r.LockFile == "" {
-		initial := map[string]string{"PATH": "bin"}
-		activate(m.Activation, initial)
-		activate(env, absoluteActivation(dir, initial))
+		activate(m.Activation, map[string]string{"PATH": "bin"})
 	}
 	if r.PublicPackages {
 		env["UV_CACHE_DIR"] = filepath.Join(c.root, publicUVDownloadsKey)
 	}
 	for _, step := range steps {
 		argv := step.argv
+		stepEnv := maps.Clone(env)
+		activation := absoluteActivation(dir, m.Activation)
+		maps.Copy(stepEnv, activation)
+		stepEnv["PATH"] = joinPath(activation["PATH"], env["PATH"])
 		fmt.Fprintf(logs, "environment %s: %s\n", short(r.Key), strings.Join(argv, " "))
 		if !filepath.IsAbs(argv[0]) && !strings.ContainsAny(argv[0], "/\\") {
-			if argv[0], err = c.tool(ctx, argv[0], env["PATH"]); err != nil {
+			if argv[0], err = c.tool(ctx, argv[0], stepEnv["PATH"]); err != nil {
 				return marker{}, fmt.Errorf("environment build: %w", err)
 			}
 		}
-		reading, err := c.exec(ctx, argv, dir, maps.Clone(env), nil, nil, true, req.OOMScoreAdj, req.BackgroundRAM, logs, filepath.Join(dir, stepFile))
+		reading, err := c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req.OOMScoreAdj, req.BackgroundRAM, logs, filepath.Join(dir, stepFile))
 		if err != nil {
 			if req.BackgroundRAM == 0 && ctx.Err() == nil { // a failed foreground build starts clean
 				os.RemoveAll(dir)
@@ -603,7 +605,6 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
 		activate(m.Activation, step.activate)
-		activate(env, absoluteActivation(dir, step.activate))
 	}
 	if npm {
 		m.NPMBuildVersion = npmBuildVersion

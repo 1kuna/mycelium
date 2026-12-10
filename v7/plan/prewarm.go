@@ -34,7 +34,7 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 	switch {
 	case !m.Prewarm:
 		state.Detail = "waiting for the worker to support background preparation"
-	case r.diskBlocked:
+	case r.diskBlocked || m.Sample.AtDiskFloor():
 		state.Detail = "waiting for disk headroom"
 	}
 	p.out.Environments[j.v.ID] = state
@@ -56,7 +56,7 @@ func (p *pass) canChoosePreparation(r *route) bool {
 
 func (p *pass) canPrepare(r *route) bool {
 	state := r.m.v.Environments[r.missing.Key]
-	return r.m.v.Prewarm && !r.diskBlocked &&
+	return r.m.v.Prewarm && !r.diskBlocked && !r.m.v.Sample.AtDiskFloor() &&
 		contract.PreparationSlotAvailable(r.m.v.Environments, r.missing.Key) &&
 		(state.RetryAt == nil || !p.now.Before(*state.RetryAt)) &&
 		(state.State == contract.EnvironmentBuilding || r.m.v.Sample.FreeCPUs >= 1 && r.m.slack("ram", nil) > 0)

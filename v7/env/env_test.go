@@ -315,9 +315,14 @@ npm)
   test "$(command -v node)" = "${0%/*}/node"
   node
   /bin/mkdir -p node_modules/.bin
+  /bin/cp "$0" node_modules/.bin/node
   /bin/cp "$0" node_modules/.bin/package-tool
   exit 0 ;;
-package-tool) exit 0 ;;
+package-tool)
+  set -eu
+  test "$(command -v node)" = "${0%/node_modules/.bin/package-tool}/.pixi/envs/default/bin/node"
+  node
+  exit 0 ;;
 esac
 ` + strings.TrimPrefix(script, "#!/bin/sh\n")
 		}

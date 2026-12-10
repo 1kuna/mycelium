@@ -177,9 +177,9 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 	if r.ruled != "" {
 		return r
 	}
-	if v.ProjectNPM() && !m.v.Inventory.ProjectNPM {
+	if v.UsesLockedNPM() && !m.v.Inventory.ProjectNPM {
 		by := p.soon(m)
-		reason := p.reason(contract.ReasonPreparing, m.v.ID, &by, "waiting for a worker that supports the project npm cache")
+		reason := p.reason(contract.ReasonPreparing, m.v.ID, &by, "waiting for a worker that supports the locked npm cache")
 		r.block = &reason
 		return r
 	}

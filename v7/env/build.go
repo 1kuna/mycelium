@@ -36,7 +36,7 @@ func RecipeKey(r contract.EnvironmentRecipe) string {
 		Files                                      map[string][]byte
 		Assets                                     contract.FileManifest
 	}{r.Backend, r.Environment, r.Python, path.Base(r.LockFile), path.Base(r.Binary), r.Build, r.Files, r.Assets})
-	if r.Backend == "npm" && r.LockFile != "" {
+	if r.LockedNPM() {
 		// Rebuild legacy npm trees with the correct Node toolchain and
 		// read-only publication before linking to them from staged source.
 		return npmCachePrefix + key
@@ -168,10 +168,10 @@ func joinPath(paths ...string) string {
 	return strings.Join(slices.DeleteFunc(paths, func(p string) bool { return p == "" }), string(os.PathListSeparator))
 }
 
-// activate adds the newest toolchain ahead of earlier steps and the base
-// service PATH. The cache marker retains the same ordered relative paths.
+// activate keeps the build layers in installation order. Package
+// executables are available without shadowing the toolchain that built them.
 func activate(active, layer map[string]string) {
-	path := joinPath(layer["PATH"], active["PATH"])
+	path := joinPath(active["PATH"], layer["PATH"])
 	maps.Copy(active, layer)
 	if path != "" {
 		active["PATH"] = path

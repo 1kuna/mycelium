@@ -715,10 +715,12 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 	inv := inventory
 	inv.Kind.Platforms = []string{"cpu", "cuda"}
 	inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}}
+	inv.ProjectNPM = true
+	receipts := false
 	reports := map[string]contract.EnvironmentPreparation{}
 	check := func(host string) contract.CheckinReply {
 		t.Helper()
-		req := contract.Checkin{Machine: host, Session: "session-" + host, Inventory: &inv, Prewarm: true,
+		req := contract.Checkin{Machine: host, Session: "session-" + host, Inventory: &inv, Prewarm: true, PrewarmReceipts: receipts,
 			Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{
 				{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30},
 				{Name: "cuda:0", CapacityBytes: 8 << 30, FreeBytes: 8 << 30},
@@ -743,6 +745,16 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 	j, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s, NotifyTarget: "fixture"})
 	if err != nil {
 		t.Fatal(err)
+	}
+	e.tick()
+	for _, host := range hosts {
+		if r := check(host); r.PrepareKey != "" {
+			t.Fatalf("worker without receipt support was asked to prewarm: %+v", r)
+		}
+	}
+	receipts = true
+	for _, host := range hosts {
+		check(host)
 	}
 	selectBuild := func() (string, string) {
 		t.Helper()

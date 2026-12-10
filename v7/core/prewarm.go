@@ -8,12 +8,15 @@ import (
 	"mycelium/v7/store"
 )
 
-func allowsProjectNPM(inv *contract.Inventory, v contract.Variant) bool {
+func allowsNPM(inv *contract.Inventory, v contract.Variant) bool {
+	if v.UsesLockedNPM() && !inv.ProjectNPM {
+		return false
+	}
 	if !v.ProjectNPM() {
 		return true
 	}
 	lane, ok := inv.Lane(v.Target)
-	return inv.ProjectNPM && ok && lane.SupportsReadOnlyCache()
+	return ok && lane.SupportsReadOnlyCache()
 }
 
 // settlePreparation matches reports to the exact jobs that requested the
@@ -59,7 +62,7 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, c contract.Checkin) 
 // worker sees the recipe. A lost reply is sent again with the same ID.
 func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, custodyIncomplete bool, reply *contract.CheckinReply) {
 	r := q.plan.Prewarm[m.ID]
-	if r == nil || !c.Prewarm || custodyIncomplete || m.Leaving || m.Off != "" ||
+	if r == nil || !c.CanPrewarm() || custodyIncomplete || m.Leaving || m.Off != "" ||
 		slices.Contains(c.Ready, r.Key) || r.PublicPackages && !c.PublicEnvironments {
 		return
 	}
@@ -75,6 +78,9 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 		reply.PrepareKey = r.Key
 		return
 	}
+	if c.Sample.AtDiskFloor() || c.Sample.FreeCPUs < 1 || c.Sample.MemoryStale {
+		return
+	}
 	mv := contract.MachineView{Inventory: m.Inventory, PublicEnvironments: c.PublicEnvironments}
 	var jobs []string
 	for _, id := range q.plan.PrewarmJobs[m.ID] {
@@ -85,7 +91,7 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 		if slices.ContainsFunc(q.variants[id], func(v contract.Variant) bool {
 			missing := v.MissingEnvironment(c.Ready)
 			return v.PreparesBeforeGrant(j.Spec.WorkerData == contract.WorkerDataEphemeral, &mv) &&
-				missing != nil && missing.Key == r.Key && allowsProjectNPM(&m.Inventory, v)
+				missing != nil && missing.Key == r.Key && allowsNPM(&m.Inventory, v)
 		}) {
 			jobs = append(jobs, id)
 		}

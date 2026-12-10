@@ -245,7 +245,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	}
 	if changed || roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || m.awaitingRAM(m.sample) != m.awaitingRAM(c.Sample) ||
 		!maps.Equal(m.workerStops, workerStops) || !slices.Equal(m.ready, c.Ready) ||
-		m.prewarm != c.Prewarm || m.custodyIncomplete != custodyIncomplete || m.publicEnvironments != c.PublicEnvironments || !sameEnvironments(m.environments, c.Environments) {
+		m.prewarm != c.CanPrewarm() || m.custodyIncomplete != custodyIncomplete || m.publicEnvironments != c.PublicEnvironments || !sameEnvironments(m.environments, c.Environments) {
 		q.kickLocked()
 	}
 	m.custodyIncomplete = custodyIncomplete
@@ -257,7 +257,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		}
 	}
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
-	m.prewarm, m.environments = c.Prewarm, c.Environments
+	m.prewarm, m.environments = c.CanPrewarm(), c.Environments
 	m.publicEnvironments = c.PublicEnvironments
 	for _, r := range c.Attempts {
 		if a := q.attempts[store.AttemptID(r.Ref)]; a != nil && a.Session == c.Session && r.ApplicationProgress != nil {
@@ -534,7 +534,7 @@ func (q *Queue) afterRelease(w *txn, job string) {
 // roomChanged reports a change in free room at the granularity jobs ask
 // for: one core or one GiB.
 func roomChanged(a, b contract.Sample, scratch uint64) bool {
-	if a.MemoryStale != b.MemoryStale || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
+	if a.MemoryStale != b.MemoryStale || a.AtDiskFloor() != b.AtDiskFloor() || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
 		return true
 	}
 	for i := range a.Pools {
@@ -604,7 +604,7 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 		if !a.Executable() || !a.Live() {
 			continue
 		}
-		if !allowsProjectNPM(&inv, d.Launch.Variant) {
+		if !allowsNPM(&inv, d.Launch.Variant) {
 			if a.Unsent {
 				wa := w.attempt(id)
 				wa.Released = true

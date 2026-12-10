@@ -59,7 +59,7 @@ type Inventory struct {
 	SliceGB     float64         `json:"slice_gb,omitempty"`    // interactive: the RAM it lends at most
 	SliceCores  float64         `json:"slice_cores,omitempty"` // interactive: the CPU cores it lends at most
 
-	ProjectNPM bool `json:"project_npm,omitempty"` // worker links and protects project npm caches
+	ProjectNPM bool `json:"project_npm,omitempty"` // worker supports the current locked npm cache and project links
 
 	DarwinJobSlots int `json:"darwin_job_slots,omitempty"` // provisioned plain-job accounts
 }
@@ -265,6 +265,10 @@ type DiskVolume struct {
 	FloorBytes uint64   `json:"floor_bytes"` // about 40 GiB (MY-58), smaller on small volumes
 }
 
+func (s Sample) AtDiskFloor() bool {
+	return slices.ContainsFunc(s.Disk, func(v DiskVolume) bool { return v.FreeBytes <= v.FloorBytes })
+}
+
 // OwnerPresence drives lending and freeze (MY-65, MY-72).
 type OwnerPresence struct {
 	Personal   bool `json:"personal"`
@@ -405,7 +409,13 @@ func (v Variant) MissingEnvironment(ready []string) *EnvironmentRecipe {
 }
 
 func (v Variant) ProjectNPM() bool {
-	return v.Extension == "" && v.Environment != nil && v.Environment.Backend == "npm" && v.Environment.LockFile != ""
+	return v.Extension == "" && v.Environment.LockedNPM()
+}
+
+func (v Variant) UsesLockedNPM() bool {
+	return v.Environment.LockedNPM() || slices.ContainsFunc(v.SidecarEnvironments, func(r EnvironmentRecipe) bool {
+		return r.LockedNPM()
+	})
 }
 
 func (v Variant) SharedGPUEnvironment() bool {

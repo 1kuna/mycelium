@@ -38,9 +38,12 @@ type Checkin struct {
 	Attempts        []AttemptReport `json:"attempts"`            // every attempt this worker holds, including released ones not yet acknowledged
 
 	Prewarm            bool                              `json:"prewarm,omitempty"`             // understands GPU environment preparation
+	PrewarmReceipts    bool                              `json:"prewarm_receipts,omitempty"`    // reports the build request and typed failure
 	PublicEnvironments bool                              `json:"public_environments,omitempty"` // can retain read-only public environments for ephemeral jobs
 	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`        // active and failed builds by recipe key
 }
+
+func (c Checkin) CanPrewarm() bool { return c.Prewarm && c.PrewarmReceipts }
 
 // LegacyRelease identifies an exact historical grant and its original
 // custodian. The provisioned worker supplies this evidence during conversion.

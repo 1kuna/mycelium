@@ -89,6 +89,31 @@ func TestFailedWarmGPURoutePreparesHealthyPeer(t *testing.T) {
 	if st := startOf(p, j.ID); st != nil || p.Environments[j.ID].State != contract.EnvironmentBuilding {
 		t.Fatalf("job did not wait for its own recipe already building: %+v", p)
 	}
+	cold.Environments = nil
+	cold.Sample.Disk[0].FreeBytes = cold.Sample.Disk[0].FloorBytes
+	p = planChecked(t, snapshot([]contract.MachineView{warm, cold}, j))
+	if st := startOf(p, j.ID); st == nil || st.Machine != warm.ID || p.Prewarm[cold.ID] != nil {
+		t.Fatalf("warm retry did not run when the cold peer's disk was at its floor: %+v", p)
+	}
+}
+
+func TestLockedNPMSidecarRequiresUpdatedWorker(t *testing.T) {
+	m := node("a", 16, 128, card{"cuda:0", "cuda", 24})
+	m.Prewarm, m.Ready = true, []string{"main", "node"}
+	j := cardJob("j", "cuda", 1, 4, 16, 20)
+	v := &j.Variants[0]
+	v.Extension = "fixture"
+	v.Environment = &contract.EnvironmentRecipe{Key: "main"}
+	v.SidecarEnvironments = []contract.EnvironmentRecipe{{Key: "node", Backend: "npm", LockFile: "package-lock.json"}}
+	p := planChecked(t, snapshot([]contract.MachineView{m}, j))
+	if st := startOf(p, j.ID); st != nil || p.Prewarm[m.ID] != nil {
+		t.Fatalf("previous worker received a start or a prewarm for the new npm sidecar: %+v", p)
+	}
+	m.Inventory.ProjectNPM = true
+	p = planChecked(t, snapshot([]contract.MachineView{m}, j))
+	if st := startOf(p, j.ID); st == nil || st.Machine != m.ID {
+		t.Fatalf("updated worker could not launch the warm sidecar: %+v", p)
+	}
 }
 
 func TestProjectNPMPlacementRequiresReadOnlyCache(t *testing.T) {

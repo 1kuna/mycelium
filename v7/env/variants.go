@@ -256,7 +256,7 @@ func extensionRecipe(r contract.EnvironmentRecipe, x *contract.Extension, platfo
 	r.Platform = platform
 	// Older registrations retain their stored keys. New launches must
 	// derive the current key for locked npm recipes.
-	if r.Key == "" || r.Backend == "npm" && r.LockFile != "" {
+	if r.Key == "" || r.LockedNPM() {
 		r.Key = RecipeKey(r)
 	}
 	return r

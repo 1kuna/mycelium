@@ -409,6 +409,10 @@ type EnvironmentRecipe struct {
 	Preparation      json.RawMessage   `json:"preparation,omitempty" yaml:"-"` // r6.77 internal; ignored by v7
 }
 
+func (r *EnvironmentRecipe) LockedNPM() bool {
+	return r != nil && r.Backend == "npm" && r.LockFile != ""
+}
+
 type ExtensionBaseline struct {
 	Input     string  `json:"input" yaml:"input"`
 	Output    string  `json:"output" yaml:"output"`

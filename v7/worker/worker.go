@@ -837,6 +837,7 @@ func (w *worker) checkin() contract.Checkin {
 		Sample:             w.sample,
 		Ready:              ready,
 		Prewarm:            true,
+		PrewarmReceipts:    true,
 		PublicEnvironments: true,
 		Cached:             cached,
 		Attempts:           []contract.AttemptReport{},
