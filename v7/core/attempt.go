@@ -162,11 +162,10 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			return
 		}
 		q.finish(w, j, contract.StateFailed, "command_failed", "the command failed")
-	case outcome == contract.OutcomeHostFault && (a.StartedAt != nil || buildRefusal):
+	case outcome == contract.OutcomeHostFault && buildRefusal:
+		q.retryEnvironmentBuild(w, j, a.Machine, cause)
+	case outcome == contract.OutcomeHostFault && a.StartedAt != nil:
 		j.Cause = cause
-		if buildRefusal {
-			recordRefusal(j, a.Machine)
-		}
 		if recordLoss(j) {
 			q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "infrastructure retries exhausted after "+causeText(cause))
 			return
@@ -186,6 +185,16 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		}
 		q.requeue(w, j, string(outcome)+": "+causeText(cause))
 	}
+}
+
+func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, cause *contract.Cause) {
+	j.Cause = cause
+	recordRefusal(j, machine)
+	if recordLoss(j) {
+		q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "environment build retries exhausted. "+cmp.Or(cause.Reason, causeText(cause)))
+		return
+	}
+	q.requeue(w, j, "environment build failed on "+machine+": "+causeText(cause))
 }
 
 func recordRefusal(j *store.Job, machine string) {

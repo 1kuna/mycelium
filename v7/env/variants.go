@@ -58,7 +58,7 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 	if e := s.Environment; e.LockFile != "" {
 
 		r := contract.EnvironmentRecipe{Backend: e.Backend, LockFile: e.LockFile, Python: e.Python, Files: e.Files}
-		findings = append(findings, validateLock(r)...)
+		findings = append(findings, LockFindings(r)...)
 		r.PublicPackages = s.WorkerData == contract.WorkerDataEphemeral && publicPythonRecipe(r)
 		r.Key = RecipeKey(r)
 		recipe = &r
@@ -95,9 +95,9 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 	return out, nil
 }
 
-// validateLock checks the authored recipe independent of a worker's package
+// LockFindings checks the authored recipe independent of a worker's package
 // manager, local caches and network. Those can only be checked on the worker.
-func validateLock(r contract.EnvironmentRecipe) []error {
+func LockFindings(r contract.EnvironmentRecipe) []error {
 	if r.LockFile == "" {
 		return nil
 	}
@@ -219,7 +219,7 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 			findings = append(findings, err)
 		}
 		for _, name := range slices.Sorted(maps.Keys(ev.Environments)) {
-			findings = append(findings, validateLock(withExtensionFiles(ev.Environments[name], e))...)
+			findings = append(findings, LockFindings(withExtensionFiles(ev.Environments[name], e))...)
 		}
 		v := contract.Variant{Target: t, Exclusive: s.ExclusiveDevice, Extension: e.Digest, CPUCores: max(1, n.CPUCores), MinCPUCores: n.MinCPUCores,
 			MinHostBytes: gb(n.MinHostMemoryGB), FirstRunHost: gb(n.HostMemoryGB), Network: n.Network, Isolation: isolation, Tools: n.Tools}

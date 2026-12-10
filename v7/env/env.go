@@ -69,8 +69,11 @@ const (
 // way, so a later worker process can find a step that outlived its own.
 const stepFile = ".myce-build-step.json"
 
+const npmBuildVersion = 1
+
 // marker is written last into a built environment: the build is complete.
 type marker struct {
+	NPMBuildVersion     int               `json:"npm_build_version,omitempty"`
 	Key                 string            `json:"key"`
 	Backend             string            `json:"backend"`
 	Activation          map[string]string `json:"activation"` // values relative to the environment dir
@@ -207,7 +210,7 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 	if r.Extension != nil {
 		recipe = withExtensionFiles(recipe, r.Extension)
 	}
-	if err := contract.ValidationErrors(validateLock(recipe)...); err != nil {
+	if err := contract.ValidationErrors(LockFindings(recipe)...); err != nil {
 		return contract.Activation{}, invalidRecipe(err)
 	}
 	if recipe.Key == "" {
@@ -266,7 +269,7 @@ func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contrac
 			return invalidRecipe(invalid("job_environment_invalid", fmt.Sprintf("sidecar %s names missing environment %s", sc.Name, sc.Environment)))
 		}
 		recipe = extensionRecipe(recipe, x, r.Target.Platform)
-		if err := contract.ValidationErrors(validateLock(recipe)...); err != nil {
+		if err := contract.ValidationErrors(LockFindings(recipe)...); err != nil {
 			return invalidRecipe(err)
 		}
 		sa, err := c.acquire(ctx, recipe, r, logs)
@@ -394,6 +397,14 @@ func activation(dir string, m marker) contract.Activation {
 	return contract.Activation{Key: m.Key, Dir: dir, Env: env, Build: m.Build}
 }
 
+func (m marker) matches(r contract.EnvironmentRecipe) bool {
+	return m.Key == r.Key && (r.Backend != "npm" || r.LockFile == "" || m.NPMBuildVersion == npmBuildVersion)
+}
+
+func environmentNotReady(reason string) error {
+	return &contract.CauseError{Cause: contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentNotReady}, Err: errors.New(reason)}
+}
+
 // acquire holds an environment from the start of preparation through Release.
 // Claim it under the key lock so the sweep cannot evict it before launch.
 func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req contract.EnvRequest, logs io.Writer) (_ contract.Activation, err error) {
@@ -401,19 +412,19 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 	if req.CacheOnly {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if m, err := readMarker(dir); err == nil && m.Key == r.Key && !m.needsWheelCheck() {
+		if m, err := readMarker(dir); err == nil && m.matches(r) && !m.needsWheelCheck() {
 			c.inUse[r.Key]++
 			now := time.Now()
 			_ = os.Chtimes(filepath.Join(dir, markerFile), now, now)
 			return activation(dir, m), nil
 		}
-		return contract.Activation{}, &contract.CauseError{Cause: contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentNotReady}, Err: errors.New("environment cache is no longer ready")}
+		return contract.Activation{}, environmentNotReady("environment cache is no longer ready")
 	}
 	var unlock func()
 	if req.BackgroundRAM > 0 {
 		var ok bool
 		if unlock, ok = c.tryLockKey(r.Key); !ok {
-			return contract.Activation{}, errors.New("environment cache key is busy")
+			return contract.Activation{}, environmentNotReady("environment cache key is busy")
 		}
 	} else {
 		unlock = c.lockKey(r.Key)
@@ -433,10 +444,18 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		}
 	}()
 
-	if m, err := readMarker(dir); err == nil && m.Key == r.Key {
+	if m, err := readMarker(dir); err == nil && m.matches(r) {
 		now := time.Now()
 		_ = os.Chtimes(filepath.Join(dir, markerFile), now, now) // LastUsed for the sweep
 		return activation(dir, m), nil
+	}
+	if r.Backend == "npm" && r.LockFile != "" && exists(dir) {
+		c.mu.Lock()
+		held := c.recovered > 0 || c.inUse[r.Key] > 1
+		c.mu.Unlock()
+		if held {
+			return contract.Activation{}, environmentNotReady("an adopted attempt may still be using the legacy npm cache")
+		}
 	}
 	if c.sweep != nil {
 		need := c.measuredBytes(r.Key)
@@ -511,6 +530,7 @@ func writeFile(p string, b []byte) error {
 func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req contract.EnvRequest, logs io.Writer) (_ marker, err error) {
 	dir := c.envDir(r.Key)
 	custom := len(r.Build) > 0
+	npm := r.Backend == "npm" && r.LockFile != ""
 	uv := r.LockFile != "" && (r.Backend == "" || r.Backend == "uv")
 	if err := c.settle(ctx, dir, custom, logs); err != nil {
 		return marker{}, err
@@ -524,7 +544,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 			}
 		}()
 	}
-	if custom || uv {
+	if custom || uv || npm {
 		if err := os.RemoveAll(dir); err != nil {
 			return marker{}, err
 		}
@@ -581,7 +601,8 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		activate(m.Activation, step.activate)
 		activate(env, absoluteActivation(dir, step.activate))
 	}
-	if r.Backend == "npm" && r.LockFile != "" {
+	if npm {
+		m.NPMBuildVersion = npmBuildVersion
 		// npm ci can leave no directory for a lock with zero packages.
 		if err := os.MkdirAll(filepath.Join(dir, "node_modules"), 0o755); err != nil {
 			return marker{}, err
@@ -920,7 +941,7 @@ func (c *Cache) Ready(inv contract.Inventory) []string {
 	dirs, _ := os.ReadDir(filepath.Join(c.root, envsDir))
 	for _, d := range dirs {
 		dir := c.envDir(d.Name())
-		if m, err := readMarker(dir); err != nil || m.Key != d.Name() || m.needsWheelCheck() {
+		if m, err := readMarker(dir); err != nil || m.Key != d.Name() || m.needsWheelCheck() || m.Backend == "npm" && m.NPMBuildVersion != npmBuildVersion {
 			continue
 		}
 		out = append(out, d.Name())

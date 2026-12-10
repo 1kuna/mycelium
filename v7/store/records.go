@@ -36,6 +36,8 @@ type Job struct {
 	// Refused counts each machine's host-side launch refusals for this job
 	// since its last start there.
 	Refused map[string]int `json:"refused,omitempty"`
+	// Count each background build at most once even across queue restarts.
+	PreparationFailures []string `json:"preparation_failures,omitempty"`
 
 	Pause         *contract.JobPause `json:"pause,omitempty"`
 	PauseRevision uint64             `json:"pause_revision"`

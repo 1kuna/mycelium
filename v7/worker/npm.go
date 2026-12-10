@@ -12,7 +12,7 @@ import (
 
 func npmRecipe(l *contract.Launch) *contract.EnvironmentRecipe {
 	r := l.Variant.Environment
-	if l.Extension == nil && r != nil && r.Backend == "npm" && r.LockFile != "" {
+	if l.Extension == nil && l.Variant.ProjectNPM() {
 		return r
 	}
 	return nil
@@ -56,12 +56,11 @@ func linkNPMModules(work, workdir, lock, cache string) error {
 	if err := link(manifestDir); err != nil {
 		return fmt.Errorf("link npm packages: %w", err)
 	}
-	// A script under the package tree finds the primary link through its
-	// ancestors. Preserve lookup from a separate staged run.workdir too.
+	// Preserve direct ./node_modules access from the staged workdir.
 	if workdir == "" {
 		workdir = "."
 	}
-	if rel, err := filepath.Rel(manifestDir, workdir); filepath.IsLocal(workdir) && (err != nil || !filepath.IsLocal(rel)) {
+	if filepath.IsLocal(workdir) && filepath.Clean(workdir) != manifestDir {
 		if err := link(workdir); err != nil {
 			return fmt.Errorf("link npm packages in the working directory: %w", err)
 		}

@@ -59,6 +59,8 @@ type Inventory struct {
 	SliceGB     float64         `json:"slice_gb,omitempty"`    // interactive: the RAM it lends at most
 	SliceCores  float64         `json:"slice_cores,omitempty"` // interactive: the CPU cores it lends at most
 
+	ProjectNPM bool `json:"project_npm,omitempty"` // worker links and protects project npm caches
+
 	DarwinJobSlots int `json:"darwin_job_slots,omitempty"` // provisioned plain-job accounts
 }
 
@@ -95,6 +97,19 @@ func (i Inventory) KindFor(t ExecutionTarget) MachineKind {
 		return lane.Kind
 	}
 	return i.Kind
+}
+
+// SupportsReadOnlyCache reports whether the lane can deny job writes
+// to a shared package tree even for unsandboxed commands.
+func (l ExecutionLane) SupportsReadOnlyCache() bool {
+	switch l.Kind.OS {
+	case "darwin":
+		return slices.Contains(l.Sandbox, "seatbelt")
+	case "linux":
+		return slices.Contains(l.Sandbox, "bwrap")
+	default:
+		return false
+	}
 }
 
 func (l ExecutionLane) Allows(v Variant) bool {
@@ -387,6 +402,10 @@ func (v Variant) MissingEnvironment(ready []string) *EnvironmentRecipe {
 		}
 	}
 	return nil
+}
+
+func (v Variant) ProjectNPM() bool {
+	return v.Extension == "" && v.Environment != nil && v.Environment.Backend == "npm" && v.Environment.LockFile != ""
 }
 
 func (v Variant) SharedGPUEnvironment() bool {

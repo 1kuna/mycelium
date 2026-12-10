@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
-	"maps"
 	"strings"
 
 	"mycelium/v7/contract"
@@ -28,37 +27,23 @@ func npmLockFindings(r contract.EnvironmentRecipe) []string {
 	}
 
 	var manifest map[string]json.RawMessage
+	if b := r.Files["package.json"]; len(b) > 0 && (json.Unmarshal(b, &manifest) != nil || manifest == nil) {
+		findings = append(findings, "package.json must be a valid JSON object")
+	}
+
 	var lock struct {
 		Version  int                        `json:"lockfileVersion"`
 		Packages map[string]json.RawMessage `json:"packages"`
 	}
-	if b := r.Files["package.json"]; len(b) > 0 && (json.Unmarshal(b, &manifest) != nil || manifest == nil) {
-		findings = append(findings, "package.json must be a valid JSON object")
-	}
-	if b := r.Files["package-lock.json"]; len(b) > 0 && json.Unmarshal(b, &lock) != nil {
-		return append(findings, "package-lock.json must be valid npm lock JSON")
-	}
-	switch {
-	case len(r.Files["package-lock.json"]) == 0:
-		return findings // the shared lock check already found it missing
-	case lock.Version < 1 || lock.Version > 3:
-		return append(findings, fmt.Sprintf("package-lock.json has unsupported lockfileVersion %d; regenerate it with npm install", lock.Version))
-	case lock.Version == 1:
-		return findings // npm checks the legacy format during npm ci
-	}
-	var root map[string]json.RawMessage
-	if json.Unmarshal(lock.Packages[""], &root) != nil || root == nil {
-		return append(findings, `package-lock.json needs its root packages[""] entry; regenerate it with npm install`)
-	}
-	for _, field := range []string{"dependencies", "devDependencies", "optionalDependencies", "peerDependencies"} {
-		var want, got map[string]string
-		if b := manifest[field]; b != nil && json.Unmarshal(b, &want) != nil {
-			findings = append(findings, "package.json "+field+" must map package names to version strings")
-		} else if b := root[field]; b != nil && json.Unmarshal(b, &got) != nil {
-			findings = append(findings, "package-lock.json root "+field+" must map package names to version strings")
-		} else if manifest != nil && !maps.Equal(want, got) {
-			findings = append(findings, "package.json "+field+" differs from package-lock.json; run npm install and commit both files")
+	if b := r.Files["package-lock.json"]; len(b) > 0 {
+		switch {
+		case json.Unmarshal(b, &lock) != nil:
+			findings = append(findings, "package-lock.json must be valid npm lock JSON")
+		case lock.Version < 1 || lock.Version > 3:
+			findings = append(findings, fmt.Sprintf("package-lock.json has unsupported lockfileVersion %d. Regenerate it with npm install.", lock.Version))
 		}
 	}
+	// npm may omit the root package or normalize declarations there. Only
+	// npm ci has enough information to check that it can install the lock.
 	return findings
 }

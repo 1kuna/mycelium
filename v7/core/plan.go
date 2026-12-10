@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"maps"
 	"slices"
 	"time"
@@ -61,6 +62,9 @@ func (q *Queue) planPass() error {
 		fillEstimates(&snap, est)
 	}
 	p := q.cfg.Planner.Plan(snap)
+	if changed, err := q.settlePreparationFailures(p); changed || err != nil {
+		return err // a charged failure changes placement, so replan before granting
+	}
 	return q.apply(p)
 }
 
@@ -247,6 +251,43 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 			}
 		}
 	}
+}
+
+// Only charge a build selected for this job by placement. A cached failure
+// on some other route does not spend its budget. The receipt and job
+// transition commit together, before retry routing is recomputed.
+func (q *Queue) settlePreparationFailures(p contract.Plan) (bool, error) {
+	if len(p.Environments) == 0 {
+		return false, nil
+	}
+	changed := false
+	err := q.tx(func(w *txn) error {
+		for _, id := range p.Ranked {
+			prep := p.Environments[id]
+			if prep.State != contract.EnvironmentFailed || prep.FailureID == "" || prep.Cause == nil {
+				continue
+			}
+			j := w.jobOr(id)
+			if j == nil || j.State != contract.StateQueued || j.CancelledAt != nil || slices.Contains(j.PreparationFailures, prep.FailureID) {
+				continue
+			}
+			fault := prep.Cause.LaunchFaultCode()
+			if fault == "" && prep.Cause.Code != contract.CauseEnvironmentBuildFailed {
+				continue
+			}
+			j = w.job(id)
+			j.PreparationFailures = append(slices.Clone(j.PreparationFailures), prep.FailureID)
+			j.Cause = prep.Cause
+			if fault != "" {
+				q.finish(w, j, contract.StateFailed, fault, cmp.Or(prep.Cause.Reason, causeText(prep.Cause))+". Fix and resubmit.")
+			} else {
+				q.retryEnvironmentBuild(w, j, prep.Machine, prep.Cause)
+			}
+			changed = true
+		}
+		return nil
+	})
+	return changed, err
 }
 
 // apply commits a plan computed in the same hold of q.mu, and pauses or

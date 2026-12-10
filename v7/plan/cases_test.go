@@ -53,6 +53,29 @@ func TestGPUBuildBesideSiblingWork(t *testing.T) {
 	}
 }
 
+func TestProjectNPMPlacementRequiresReadOnlyCache(t *testing.T) {
+	j := cpuJob("j", 2, 4)
+	j.Variants[0].Target.OS = ""
+	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env", Backend: "npm", LockFile: "package-lock.json"}
+	m := node("a", 8, 32)
+	for _, tc := range []struct {
+		os, sandbox         string
+		upgraded, supported bool
+	}{
+		{os: "linux", sandbox: "landlock", upgraded: true},
+		{os: "windows", sandbox: "appcontainer", upgraded: true},
+		{os: "darwin", sandbox: "seatbelt"},
+		{os: "darwin", sandbox: "seatbelt", upgraded: true, supported: true},
+		{os: "linux", sandbox: "bwrap", upgraded: true, supported: true},
+	} {
+		m.Inventory.Kind.OS, m.Inventory.Sandbox, m.Inventory.ProjectNPM = tc.os, []string{tc.sandbox}, tc.upgraded
+		p := planChecked(t, snapshot([]contract.MachineView{m}, j))
+		if (startOf(p, j.ID) != nil) != tc.supported {
+			t.Errorf("project npm placement on %s/%s upgraded=%t: %+v", tc.os, tc.sandbox, tc.upgraded, p.Reasons)
+		}
+	}
+}
+
 // An unmeasured discrete-card first run with no declared size takes one
 // card's live reach (leaving room for the driver's 40 MiB overhead) without
 // setting device_exclusive. Once peaks are measured, jobs pack one card.

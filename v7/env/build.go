@@ -37,7 +37,7 @@ func RecipeKey(r contract.EnvironmentRecipe) string {
 	if r.Backend == "npm" && r.LockFile != "" {
 		// Rebuild legacy npm trees with the correct Node toolchain and
 		// read-only publication before linking to them from staged source.
-		return hash("npm-v1:" + key)
+		return hash(fmt.Sprintf("npm-v%d:%s", npmBuildVersion, key))
 	}
 	if r.PublicPackages {
 		// Old cache entries may have been writable by job commands.

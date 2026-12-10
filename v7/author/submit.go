@@ -19,6 +19,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 	"mycelium/v7/localfs"
 )
 
@@ -183,19 +184,25 @@ func attachLock(e *environment, root string) error {
 		files[n] = b
 		return true, nil
 	}
-	for _, n := range names {
-		if _, err := read(n, false); err != nil {
-			return err
-		}
-	}
 	if e.Backend == "npm" {
-		lockOK, err1 := read("pixi.lock", true)
-		tomlOK, err2 := read("pixi.toml", true)
-		if err := errors.Join(err1, err2); err != nil {
+		var findings []error
+		for _, n := range append(names, "pixi.lock", "pixi.toml") {
+			if _, err := read(n, true); err != nil {
+				findings = append(findings, err)
+			}
+		}
+		locked := env.LockFindings(contract.EnvironmentRecipe{
+			Backend: e.Backend, LockFile: e.LockFile, Files: files,
+		})
+		findings = append(findings, contract.ValidationErrors(locked...))
+		if err := errors.Join(findings...); err != nil {
 			return err
 		}
-		if lockOK != tomlOK {
-			return errors.New("npm Node layer needs both pixi.toml and pixi.lock")
+	} else {
+		for _, n := range names {
+			if _, err := read(n, false); err != nil {
+				return err
+			}
 		}
 	}
 	e.Files = files

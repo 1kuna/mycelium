@@ -177,6 +177,12 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 	if r.ruled != "" {
 		return r
 	}
+	if v.ProjectNPM() && !m.v.Inventory.ProjectNPM {
+		by := p.soon(m)
+		reason := p.reason(contract.ReasonPreparing, m.v.ID, &by, "waiting for a worker that supports the project npm cache")
+		r.block = &reason
+		return r
+	}
 	if v.PreparesBeforeGrant(j.v.Ephemeral, m.v) {
 		r.missing = v.MissingEnvironment(m.v.Ready)
 	}
@@ -448,6 +454,8 @@ func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.Machine
 	switch {
 	case !ok:
 		return "no variant for " + inv.Kind.OS + "/" + inv.Kind.Arch
+	case v.ProjectNPM() && !lane.SupportsReadOnlyCache():
+		return "the execution target cannot protect a read-only npm cache"
 	case !lane.Allows(*v):
 		return "execution target supports plain confined commands only"
 	case jv.PinHost != "" && jv.PinHost != m.ID:

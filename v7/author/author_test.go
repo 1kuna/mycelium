@@ -101,6 +101,26 @@ func TestCheck(t *testing.T) {
 	}
 }
 
+func TestEntryCollectsNPMRecipeFindings(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	adapter := filepath.Join(dir, "mycelium.yaml")
+	for name, contents := range map[string]string{
+		"mycelium.yaml":     "project: fixture\nentries:\n  test:\n    run: {command: [node]}\n    environment: {backend: npm, lock_file: package-lock.json}\n",
+		"package.json":      `{"bad": }`,
+		"package-lock.json": `{"lockfileVersion": 3, "packages": {}}`,
+		"pixi.lock":         "version: 7",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := Entry(t.Context(), adapter, "test", contract.Overrides{})
+	if err == nil || !strings.Contains(err.Error(), "pixi.toml") || !strings.Contains(err.Error(), "package.json must be a valid JSON object") {
+		t.Fatalf("entry did not surface both frozen recipe findings: %v", err)
+	}
+}
+
 // An explicit key reused with different intent is refused locally (65);
 // RecordJob keeps the job and drops the staged uploads; a repeat stages them again.
 func TestReceipts(t *testing.T) {

@@ -66,12 +66,14 @@ func TestNPMWorktreeResolvesESMAndCommonJS(t *testing.T) {
 	}
 	spec := h.runner.spec(0)
 	cmd := exec.CommandContext(t.Context(), spec.Command[0], spec.Command[1:]...)
-	cmd.Dir, cmd.Env = spec.Workdir, []string{"NODE_PATH=" + spec.Env["NODE_PATH"]}
+	cmd.Dir, cmd.Env = spec.Workdir, []string{}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("Node could not import and require the cached package: %v\n%s", err, out)
 	}
-	if target, err := os.Readlink(filepath.Join(spec.Dirs.Work, "project", "node_modules")); err != nil || target != filepath.Join(cache, "node_modules") {
-		t.Fatalf("missing cache link: %q %v", target, err)
+	for _, dir := range []string{filepath.Join(spec.Dirs.Work, "project"), spec.Workdir} {
+		if target, err := os.Readlink(filepath.Join(dir, "node_modules")); err != nil || target != filepath.Join(cache, "node_modules") {
+			t.Fatalf("missing cache link in %s: %q %v", dir, target, err)
+		}
 	}
 	if !slices.Contains(spec.ReadOnly, cache) {
 		t.Fatalf("runtime did not receive a read-only cache root: %v", spec.ReadOnly)

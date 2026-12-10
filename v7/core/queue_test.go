@@ -699,6 +699,84 @@ func TestEnvironmentBuildHostFailureRoutesElsewhere(t *testing.T) {
 	}
 }
 
+func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+		return []contract.Variant{{
+			Target:   contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"},
+			CPUCores: 1, Cards: 1, MinDeviceBytes: 1 << 30,
+			Environment: &contract.EnvironmentRecipe{Key: "locked-recipe"},
+		}}, nil
+	}
+	e.reopen()
+	s := spec("x")
+	s.Class = "production"
+	if err := e.q.SetReceiver(e.ctx, s.Project, "fixture", contract.Receiver{URL: "https://example.org/completion"}); err != nil {
+		t.Fatal(err)
+	}
+	j, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s, NotifyTarget: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := inventory
+	inv.Kind.Platforms = []string{"cpu", "cuda"}
+	inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}}
+	check := func(failure string) contract.CheckinReply {
+		t.Helper()
+		now := e.clock.Now()
+		req := contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, Prewarm: true,
+			Sample: contract.Sample{At: now, FreeCPUs: 8, Pools: []contract.Pool{
+				{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30},
+				{Name: "cuda:0", CapacityBytes: 8 << 30, FreeBytes: 8 << 30},
+			}}}
+		if failure != "" {
+			retry := now.Add(time.Minute)
+			req.Environments = map[string]contract.EnvironmentPreparation{"locked-recipe": {
+				State: contract.EnvironmentFailed, RetryAt: &retry, FailureID: failure,
+				Cause: &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed},
+			}}
+		}
+		r, err := e.q.Checkin(e.ctx, req)
+		if err != nil || find(r, contract.ActStart) != nil {
+			t.Fatalf("background preparation got a device grant or failed check-in: %+v, %v", r, err)
+		}
+		return r
+	}
+	check("")
+	e.tick()
+	if r := check(""); r.PrepareKey != "locked-recipe" {
+		t.Fatalf("worker was not asked to prewarm: %+v", r)
+	}
+	check("build-1")
+	e.tick()
+	if got := e.job(j.ID); got.Losses != 1 || got.State != contract.StateQueued {
+		t.Fatalf("cold failure did not spend one retry: %+v", got)
+	}
+	e.reopen()
+	check("build-1")
+	e.tick()
+	if got := e.job(j.ID); got.Losses != 1 {
+		t.Fatalf("replayed background failure charged a retry after restart: %+v", got)
+	}
+	check("build-2")
+	e.tick()
+	if got := e.job(j.ID); got.Losses != 2 || got.State != contract.StateQueued {
+		t.Fatalf("second build did not spend the remaining retry: %+v", got)
+	}
+	check("build-3")
+	e.tick()
+	check("build-3")
+	e.tick()
+	if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "infrastructure_retries_exhausted" ||
+		got.InfrastructureRetries != 2 || got.Losses != 3 || got.Attempt != 0 {
+		t.Fatalf("cold build did not exhaust the budget without a grant: %+v", got)
+	}
+	if heads, _, err := e.q.CompletionHeads(e.ctx, e.clock.Now()); err != nil || len(heads) != 1 || heads[0].Job.ID != j.ID {
+		t.Fatalf("expected a single completion obligation: %+v, %v", heads, err)
+	}
+}
+
 func TestRestartWaitsForReportsAndKeepsKeys(t *testing.T) {
 	e := newEnv(t)
 	s := spec("x")

@@ -147,10 +147,12 @@ type CheckinReply struct {
 }
 
 type EnvironmentPreparation struct {
-	Machine string     `json:"machine,omitempty"`
-	State   string     `json:"state"`
-	Detail  string     `json:"detail,omitempty"`
-	RetryAt *time.Time `json:"retry_at,omitempty"`
+	Machine   string     `json:"machine,omitempty"`
+	State     string     `json:"state"`
+	Detail    string     `json:"detail,omitempty"`
+	RetryAt   *time.Time `json:"retry_at,omitempty"`
+	FailureID string     `json:"failure_id,omitempty"` // stable across repeated check-ins for one build
+	Cause     *Cause     `json:"cause,omitempty"`      // absent for resource waits
 }
 
 const (
