@@ -156,14 +156,18 @@ func darwinACL(path, entry string, recursive bool) error {
 	return nil
 }
 
-func darwinSearchParents(path string) error {
+func darwinSearchParents(path, root, job string) error {
 	for parent := filepath.Dir(path); parent != "/"; parent = filepath.Dir(parent) {
 		info, err := os.Stat(parent)
 		if err != nil {
 			return err
 		}
 		if info.Mode().Perm()&01 == 0 {
-			if err := darwinACL(parent, "group:"+darwinJobGroup+" allow search", false); err != nil {
+			principal := "group:" + darwinJobGroup
+			if within(root, parent) {
+				principal = job
+			}
+			if err := darwinACL(parent, principal+" allow search", false); err != nil {
 				return err
 			}
 		}
@@ -171,31 +175,101 @@ func darwinSearchParents(path string) error {
 	return nil
 }
 
+// Darwin volumes may resolve differently spelled paths to the same inode.
+// Check ancestry on disk as well as paths that do not exist yet.
+func darwinContains(root, path string) bool {
+	if within(root, path) {
+		return true
+	}
+	target, err := os.Stat(root)
+	if err != nil {
+		return false
+	}
+	for dir := path; ; dir = filepath.Dir(dir) {
+		if info, err := os.Stat(dir); err == nil && os.SameFile(target, info) {
+			return true
+		}
+		if dir == filepath.Dir(dir) {
+			return false
+		}
+	}
+}
+
+func darwinCheckJobGrants(p *plan, read []string) error {
+	for _, path := range append(slices.Concat(p.Policy.Write, read), canonical(planPath(p.Dirs.Root))) {
+		for _, hidden := range p.Policy.Hide {
+			if darwinContains(path, hidden) || darwinContains(hidden, path) {
+				return errors.New("plain macOS job grant overlaps protected worker storage")
+			}
+		}
+	}
+	for _, dir := range p.Policy.Write {
+		if darwinContains(dir, canonical(p.Dirs.Root)) {
+			return errors.New("plain macOS job write grant overlaps the attempt's control files")
+		}
+	}
+	return nil
+}
+
 func darwinPrepJobDirectories(p *plan) error {
-	read := "group:" + darwinJobGroup + " allow read,execute,readattr,readextattr,readsecurity"
-	own := "user:" + p.Policy.JobUser + " allow "
+	shared := "group:" + darwinJobGroup
+	job := "user:" + p.Policy.JobUser
+	read := " allow read,execute,readattr,readextattr,readsecurity"
+	readPaths := compact(slices.Concat(p.Policy.Read, p.Policy.InputPaths, []string{canonical(p.Exe)}))
+	if err := darwinCheckJobGrants(p, readPaths); err != nil {
+		return err
+	}
+
 	inherit := ",file_inherit,directory_inherit"
-	write := "read,write,append,execute,delete,delete_child,readattr,writeattr,readextattr,writeextattr,readsecurity"
+	edit := "read,write,append,execute,readattr,writeattr,readextattr,writeextattr,readsecurity"
+	write := edit + ",delete,delete_child"
 	service, err := user.LookupId(strconv.Itoa(os.Getuid()))
 	if err != nil {
 		return err
 	}
 	worker := "user:" + service.Username + " allow " + write + ",writesecurity" + inherit
+	root := canonical(p.Dirs.Root)
+	scratch := canonical(p.Dirs.Scratch)
+	privateInputs := filepath.Join(scratch, "inputs")
+	hasPrivateInputs := slices.ContainsFunc(p.Policy.InputPaths, func(path string) bool {
+		return within(privateInputs, path)
+	})
 	for _, dir := range p.Policy.Write {
-		if dir == canonical(p.Dirs.Root) || slices.ContainsFunc(p.Policy.Hide, func(h string) bool {
-			return within(dir, h) || within(h, dir)
-		}) {
-			return errors.New("plain macOS job write grant overlaps worker storage")
-		}
-		if err := darwinACL(dir, own+write+inherit, true); err != nil {
+		if dir == scratch && hasPrivateInputs {
+			// The stager puts ephemeral inputs under scratch. Keep the
+			// existing cache outside the write grant, including unlink
+			// rights on its parent. Scratch still accepts new job files.
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				return err
+			}
+			if err := darwinACL(dir, job+" allow "+edit, false); err != nil {
+				return err
+			}
+			if err := darwinACL(dir, job+" allow "+write+inherit+",only_inherit", false); err != nil {
+				return err
+			}
+			for _, entry := range entries {
+				if entry.Name() == "inputs" || entry.Type()&os.ModeSymlink != 0 {
+					continue
+				}
+				if err := darwinACL(filepath.Join(dir, entry.Name()), job+" allow "+write+inherit, true); err != nil {
+					return err
+				}
+			}
+		} else if err := darwinACL(dir, job+" allow "+write+inherit, true); err != nil {
 			return err
 		}
 		if err := darwinACL(dir, worker, false); err != nil {
 			return err
 		}
 	}
-	for _, path := range compact(append(p.Policy.Read, p.Exe)) {
-		if err := darwinSearchParents(path); err != nil {
+	for _, path := range readPaths {
+		principal := shared
+		if within(root, path) {
+			principal = job
+		}
+		if err := darwinSearchParents(path, root, job); err != nil {
 			return err
 		}
 		info, err := os.Stat(path)
@@ -205,16 +279,11 @@ func darwinPrepJobDirectories(p *plan) error {
 		if info.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
 			continue // system-managed toolchain paths keep their installed permissions
 		}
-		for _, hidden := range p.Policy.Hide {
-			if within(path, hidden) || within(hidden, path) {
-				return errors.New("plain macOS job read grant overlaps protected storage")
-			}
-		}
-		if err := darwinACL(path, read, info.IsDir()); err != nil {
+		if err := darwinACL(path, principal+read, info.IsDir()); err != nil {
 			return err
 		}
 	}
-	return darwinSearchParents(planPath(p.Dirs.Root))
+	return darwinSearchParents(canonical(planPath(p.Dirs.Root)), root, job)
 }
 
 func darwinAdjustJobEnvironment(p *plan, home string) {

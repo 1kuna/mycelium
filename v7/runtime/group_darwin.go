@@ -55,7 +55,9 @@ func darwinJobMembers(uid uint32) (pids []int, pending bool, err error) {
 	for _, pid := range listed {
 		info, err := shortInfo(pid)
 		if err == syscall.ESRCH {
-			if _, err := unix.SysctlKinfoProc("kern.proc.pid", pid); err != nil {
+			// An empty sysctl reply also means we can't distinguish an
+			// unpublished fork from a process that has just exited.
+			if data, err := unix.SysctlRaw("kern.proc.pid", pid); err != nil || len(data) == 0 {
 				pending = true
 			}
 			continue
@@ -76,7 +78,10 @@ func (g *darwinUIDGroup) members() ([]int, error) {
 	if g.empty {
 		return nil, nil
 	}
-	pids, _, err := darwinJobMembers(g.uid)
+	pids, pending, err := darwinJobMembers(g.uid)
+	if pending {
+		return pids, errors.New("plain macOS process inventory is incomplete")
+	}
 	return pids, err
 }
 
@@ -295,6 +300,13 @@ func darwinJobProcesses(action, rawUID string) error {
 		for _, pid := range pids {
 			if seen[pid] {
 				continue
+			}
+			info, err := shortInfo(pid)
+			if err == syscall.ESRCH || (err == nil && info.RUID != uid) {
+				continue
+			}
+			if err != nil {
+				return err
 			}
 			seen[pid], changed = true, true
 			if sig == syscall.SIGCONT {

@@ -36,13 +36,13 @@ func mountEnvironment([]string) error {
 // darwinHost groups attempts by session and confines them with Seatbelt.
 // macOS has no kernel memory containment: the RAM pool is uncontained and
 // the opt-in cap is enforced from readings.
-type darwinHost struct{ plainJobs bool }
+type darwinHost struct{ installed bool }
 
 func newHost(cfg Config) (host, error) {
 	if _, err := os.Stat(sandboxExec); err != nil {
 		return nil, fmt.Errorf("runtime: Seatbelt unavailable: %w", err)
 	}
-	return darwinHost{plainJobs: cfg.Installed && darwinPlainJobs()}, nil
+	return darwinHost{installed: cfg.Installed}, nil
 }
 
 // WorkerSlice: macOS has no cgroups.
@@ -56,7 +56,7 @@ func detectSandboxes() []string {
 }
 
 func (h darwinHost) admit(p *plan) error {
-	if h.plainJobs && !p.Policy.Sandbox && p.Policy.PlainPayload {
+	if h.installed && !p.Policy.Sandbox && p.Policy.PlainPayload && darwinPlainJobs() {
 		p.Policy.Enforcer = "darwin-uid"
 		home, err := os.UserHomeDir()
 		if err != nil {

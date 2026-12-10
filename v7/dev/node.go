@@ -241,9 +241,10 @@ func (n *QueueNode) sweep(ctx context.Context) error {
 // role's, and those an earlier install of either used (r6.77's fleet
 // environment file, credentials, joining file, secret root and shared
 // authority password). This worker's own state root stays theirs.
-func Hidden(home string, n contract.NodeConfig) []string {
+func hiddenPaths(home string, n contract.NodeConfig) (roots, credentials []string) {
 	root := filepath.Join(home, ".local", "share", "mycelium")
-	hide := append([]string{root, filepath.Join(home, ".config", "myce"), n.Credentials, n.JoiningFile}, n.Hidden...)
+	roots = []string{root, filepath.Join(home, ".config", "myce")}
+	credentials = append([]string{n.Credentials, n.JoiningFile}, n.Hidden...)
 	configs, _ := filepath.Glob(filepath.Join(root, "*", "config.json"))
 	for _, path := range configs {
 		var c struct { // v7's keys and r6.77's
@@ -255,10 +256,10 @@ func Hidden(home string, n contract.NodeConfig) []string {
 			Hidden      []string `json:"hidden_credentials"`
 		}
 		if data, err := os.ReadFile(path); err == nil && json.Unmarshal(data, &c) == nil {
-			hide = append(append(hide, c.Credentials, c.JoiningFile, c.Environment, c.SecretRoot, c.SharedPass), c.Hidden...)
+			credentials = append(append(credentials, c.Credentials, c.JoiningFile, c.Environment, c.SecretRoot, c.SharedPass), c.Hidden...)
 		}
 	}
-	return slices.Compact(slices.Sorted(slices.Values(slices.DeleteFunc(hide, func(p string) bool { return p == "" }))))
+	return roots, slices.Compact(slices.Sorted(slices.Values(slices.DeleteFunc(credentials, func(p string) bool { return p == "" }))))
 }
 
 // Close closes the queue database.
@@ -292,7 +293,8 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	environments := filepath.Join(n.CacheRoot, "environments")
 	runner := cfg.Runner
 	if runner == nil {
-		runner = runtime.New(runtime.Config{StateRoot: n.StateRoot, Installed: cfg.Installed && !n.Personal, Slice: n.Slice, Hide: Hidden(home, n),
+		hidden, credentials := hiddenPaths(home, n)
+		runner = runtime.New(runtime.Config{StateRoot: n.StateRoot, Installed: cfg.Installed && !n.Personal, Slice: n.Slice, Hide: hidden, Credentials: credentials,
 			PublicImages: env.PublicImageRoot(environments)})
 	}
 	sweeper := files.NewSweeper()

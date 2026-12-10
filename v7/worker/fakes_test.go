@@ -446,12 +446,15 @@ func (s stalledStager) Stage(ctx context.Context, _ contract.Launch, _ string) (
 	return contract.Staged{}, ctx.Err()
 }
 
-type fakeStager struct{ err error }
+type fakeStager struct {
+	env map[string]string
+	err error
+}
 
 func (fakeStager) PruneStaging() error { return nil }
 
 func (s fakeStager) Stage(context.Context, contract.Launch, string) (contract.Staged, error) {
-	return contract.Staged{Bytes: 10}, s.err
+	return contract.Staged{Env: s.env, Bytes: 10}, s.err
 }
 func (fakeStager) Cached() []string { return nil }
 

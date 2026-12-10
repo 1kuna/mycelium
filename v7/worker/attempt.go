@@ -8,8 +8,10 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -362,6 +364,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		Logs:        a.spool,
 
 		PlainPayload: l.Extension == nil,
+		InputPaths:   slices.Sorted(maps.Values(st.Env)),
 	}
 	if act.Overlay != nil {
 		// The overlay's one writable view is mounted over its lower path.

@@ -724,10 +724,11 @@ func TestHideTargetsAndExclusion(t *testing.T) {
 	// A credential inside a read grant stays hidden: the plan's hide set
 	// keeps it, and only the attempt's own paths are exempt.
 	stateRoot := filepath.Join(root, "state")
+	stateCredential := filepath.Join(stateRoot, "worker", "credential")
 	dirs := contract.AttemptDirs{Root: filepath.Join(stateRoot, "a"), Work: filepath.Join(stateRoot, "a", "work")}
 	p, err := buildPlan(contract.ProcessSpec{Command: []string{"true"}, Dirs: dirs, Isolation: "sandboxed", ReadRoots: []string{root}},
-		Config{StateRoot: stateRoot, Hide: []string{token}}, "/bin/true", func(bool) bool { return false })
-	if err != nil || !slices.Equal(p.Policy.Hide, []string{token}) {
+		Config{StateRoot: stateRoot, Hide: []string{token}, Credentials: []string{stateCredential}}, "/bin/true", func(bool) bool { return false })
+	if err != nil || !slices.Equal(p.Policy.Hide, []string{token, stateCredential}) {
 		t.Fatalf("hide %v, %v", p.Policy.Hide, err)
 	}
 }

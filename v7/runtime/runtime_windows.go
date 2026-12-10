@@ -29,6 +29,7 @@ type Config struct {
 	PublicImages     string
 	Launcher         string
 	Hide             []string
+	Credentials      []string
 	Installed        bool
 }
 

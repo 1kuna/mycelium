@@ -324,8 +324,9 @@ sudo -n /usr/bin/install -d -o root -g wheel -m 0755 '/Library/Application Suppo
 sudo -n /usr/bin/install -o root -g wheel -m 0755 RELEASE_BINARY '/Library/Application Support/Mycelium/job-helper'
 ```
 
-At the worker's next start it detects the helper. Use a release that supports
-plain jobs for both the worker and the helper. Personal workers keep Seatbelt.
+The worker checks for the helper when admitting a plain job. Use a release that
+supports plain jobs for both the worker and the helper. Keep the helper installed
+until outstanding plain jobs finish. Personal workers keep Seatbelt.
 The worker's credential stays in its private installation. Job accounts can
 traverse the paths they need and use their attempt files and prepared
 environment. They cannot read the worker's protected paths.

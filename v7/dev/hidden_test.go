@@ -60,10 +60,13 @@ func TestHiddenCoversLegacyCredentialFiles(t *testing.T) {
 	if !slices.Contains(cfg.Hidden, fleetEnv) {
 		t.Fatalf("the installed config dropped the legacy environment file: %v", cfg.Hidden)
 	}
-	hide := Hidden(filepath.Join(root, home), cfg)
-	for _, want := range []string{fleetEnv, queueEnv, secrets, password, cfg.Credentials, base} {
-		if !slices.Contains(hide, want) {
-			t.Errorf("%s is readable by jobs; hidden: %v", want, hide)
+	roots, protected := hiddenPaths(filepath.Join(root, home), cfg)
+	for _, want := range []string{fleetEnv, queueEnv, secrets, password, cfg.Credentials} {
+		if !slices.Contains(protected, want) {
+			t.Errorf("%s is missing from protected credentials: %v", want, protected)
 		}
+	}
+	if !slices.Contains(roots, base) {
+		t.Errorf("%s is missing from hidden roots: %v", base, roots)
 	}
 }

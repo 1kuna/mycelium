@@ -65,16 +65,22 @@ func TestDarwinSeatbeltDoesNotNest(t *testing.T) {
 		t.Fatalf("Seatbelt probe outside the runner: %v\n%s", err, out)
 	}
 
-	for _, isolation := range []string{"", "unsandboxed", "sandboxed", "ci"} {
-		name := isolation
-		if name == "" {
-			name = "default"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, c := range []struct {
+		name, isolation    string
+		installed, payload bool
+	}{
+		{name: "default", payload: true},
+		{name: "unsandboxed", isolation: "unsandboxed", payload: true},
+		{name: "sandboxed", isolation: "sandboxed", installed: true, payload: true},
+		{name: "ci", isolation: "ci", installed: true, payload: true},
+		{name: "extension", installed: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
 			var logs logBuf
 			s := spec(t, "")
-			s.Command, s.Isolation, s.Logs = probe, isolation, &logs
-			e := waitExitOf(t, start(t, New(Config{}), s), 20*time.Second)
+			s.Command, s.Isolation, s.Logs = probe, c.isolation, &logs
+			s.PlainPayload = c.payload
+			e := waitExitOf(t, start(t, New(Config{Installed: c.installed}), s), 20*time.Second)
 			if e.Code != 71 || e.Cause != nil || !strings.Contains(logs.String(), "sandbox_apply: Operation not permitted") {
 				t.Fatalf("expected payload's second profile to be refused, got exit %+v\n%s", e, logs.String())
 			}
@@ -86,14 +92,18 @@ func TestDarwinPlainJobIdentity(t *testing.T) {
 	if !darwinPlainJobs() {
 		t.Skip("requires the administrator-provisioned macOS job helper")
 	}
-	credential := filepath.Join(t.TempDir(), "fixture-credential")
-	if err := os.WriteFile(credential, []byte("test only"), 0600); err != nil {
-		t.Fatal(err)
-	}
 	s := spec(t, `
 set -eu
 test -z "${MYCE_TOKEN+x}"
 if /bin/cat "$CREDENTIAL_PROBE" >/dev/null 2>&1; then exit 10; fi
+for file in "$STAGED_FILE" "$STAGED_MODEL/file" "$PRIVATE_DIR/file"; do
+    test "$(/bin/cat "$file")" = fixture
+    if (printf changed > "$file") 2>/dev/null; then exit 11; fi
+    if /bin/rm "$file" 2>/dev/null; then exit 12; fi
+done
+if /bin/mv "$SCRATCH/inputs" "$SCRATCH/replaced" 2>/dev/null; then exit 13; fi
+printf writable > "$SCRATCH/job-file"
+/bin/rm "$SCRATCH/job-file"
 /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true
 /bin/ps -o pid= -p "$$" | /usr/bin/awk -v p="$$" '$1 == p { found=1 } END { exit !found }'
 /usr/bin/top -l 1 -pid "$$" -stats pid,command | /usr/bin/awk -v p="$$" '$1 == p { found=1 } END { exit !found }'
@@ -132,10 +142,27 @@ while [ ! -s pids ]; do /bin/sleep 0.02; done
 while [ ! -f finish ]; do /bin/sleep 0.02; done
 `)
 	s.PlainPayload = true
+	state := t.TempDir()
+	credential := filepath.Join(state, "fixture-credential")
+	shared := filepath.Join(state, "cache")
+	stagedFile := filepath.Join(shared, "files", "fixture")
+	stagedModel := filepath.Join(shared, "trees", "model")
+	private := filepath.Join(s.Dirs.Scratch, "inputs", "trees", "private")
+	for _, file := range []string{credential, stagedFile, filepath.Join(stagedModel, "file"), filepath.Join(private, "file")} {
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	s.Env["CREDENTIAL_PROBE"] = credential
+	s.Env["STAGED_FILE"], s.Env["STAGED_MODEL"], s.Env["PRIVATE_DIR"] = stagedFile, stagedModel, private
+	s.Env["SCRATCH"] = s.Dirs.Scratch
+	s.InputPaths = []string{stagedFile, stagedModel, private}
 	var logs logBuf
 	s.Logs = &logs
-	proc := start(t, New(Config{Installed: true, Hide: []string{credential}}), s)
+	proc := start(t, New(Config{Installed: true, StateRoot: state, Credentials: []string{credential}}), s)
 	pidFile := filepath.Join(s.Dirs.Work, "pids")
 	done := proc.Done()
 	for deadline := time.Now().Add(10 * time.Second); len(readPids(t, pidFile)) == 0; time.Sleep(20 * time.Millisecond) {
@@ -170,6 +197,32 @@ while [ ! -f finish ]; do /bin/sleep 0.02; done
 	}
 	if alive(pid) {
 		t.Fatalf("detached child %d was not cleaned up", pid)
+	}
+}
+
+func TestDarwinJobGrantsRejectProtectedPaths(t *testing.T) {
+	s := spec(t, "")
+	secret := filepath.Join(s.Dirs.Root, "Protected", "fixture-credential")
+	if err := os.MkdirAll(filepath.Dir(secret), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(secret, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, read := range []string{filepath.Dir(secret), filepath.Join(s.Dirs.Root, "PROTECTED")} {
+		if _, err := os.Stat(read); os.IsNotExist(err) {
+			continue // this volume distinguishes the differently spelled name
+		}
+		s.ReadRoots = []string{read}
+		p, err := buildPlan(s, Config{StateRoot: s.Dirs.Root, Credentials: []string{secret}}, "/bin/true", func(bool) bool { return false })
+		if err != nil {
+			t.Fatal(err)
+		}
+		// There is no job account or writable directory. A first ACL
+		// mutation would fail with a different error.
+		if err := darwinPrepJobDirectories(p); err == nil || !strings.Contains(err.Error(), "grant overlaps protected worker storage") {
+			t.Fatalf("expected preflight refusal for %q: %v", read, err)
+		}
 	}
 }
 

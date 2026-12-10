@@ -50,6 +50,7 @@ type member struct {
 type policy struct {
 	Sandbox      bool     `json:"sandbox"`
 	PlainPayload bool     `json:"plain_payload,omitempty"`
+	InputPaths   []string `json:"input_paths,omitempty"`
 	Network      bool     `json:"network"`
 	Write        []string `json:"write"`               // the attempt's own directories
 	Read         []string `json:"read,omitempty"`      // sandbox only: readable and executable roots
@@ -228,12 +229,13 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 		read = append(read, exe, planPath(s.Dirs.Root))
 	}
 	pol.Read = canonicalAll(compact(read))
+	pol.InputPaths = canonicalAll(compact(s.InputPaths))
 	// Read grants are not in own: a hidden path inside one stays hidden.
 	own := append([]string{cfg.StateRoot, exe, planPath(s.Dirs.Root)}, pol.Write...)
 	if p.Overlay != nil {
 		own = append(own, p.Overlay.Image)
 	}
-	pol.Hide = hideTargets(canonicalAll(cfg.Hide), canonicalAll(own))
+	pol.Hide = compact(append(hideTargets(canonicalAll(cfg.Hide), canonicalAll(own)), canonicalAll(compact(cfg.Credentials))...))
 	p.Policy = pol
 	return p, nil
 }
