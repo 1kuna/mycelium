@@ -24,6 +24,8 @@ func hash(v any) string {
 	return hex.EncodeToString(h[:])
 }
 
+const npmCachePrefix = "npm-v1-"
+
 // RecipeKey is an environment's content identity: equal keys build equal
 // environments on one machine. Where the lock was read from is not
 // identity; its bytes are.
@@ -37,7 +39,7 @@ func RecipeKey(r contract.EnvironmentRecipe) string {
 	if r.Backend == "npm" && r.LockFile != "" {
 		// Rebuild legacy npm trees with the correct Node toolchain and
 		// read-only publication before linking to them from staged source.
-		return hash(fmt.Sprintf("npm-v%d:%s", npmBuildVersion, key))
+		return npmCachePrefix + key
 	}
 	if r.PublicPackages {
 		// Old cache entries may have been writable by job commands.

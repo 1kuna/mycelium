@@ -259,6 +259,26 @@ func TestNPMBuild(t *testing.T) {
 	}
 }
 
+func TestLocklessNPMBuildRemainsReady(t *testing.T) {
+	c, _, _ := newCache(t)
+	recipe := contract.EnvironmentRecipe{Backend: "npm", Build: []string{"echo", "fixture"}}
+	recipe.Key = RecipeKey(recipe)
+	dir := c.envDir(recipe.Key)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldMarker, _ := json.Marshal(marker{Key: recipe.Key, Backend: "npm"})
+	if err := os.WriteFile(filepath.Join(dir, markerFile), oldMarker, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(c.Ready(contract.Inventory{}), recipe.Key) {
+		t.Fatal("lockless custom build lost its ready marker")
+	}
+	if _, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe, CacheOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestNPMBuildUsesPixiTools(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fixture uses shell executables")

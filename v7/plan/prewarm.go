@@ -38,8 +38,13 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 		state.Detail = "waiting for disk headroom"
 	}
 	p.out.Environments[j.v.ID] = state
-	if p.canPrepare(r) && p.out.Prewarm[m.ID] == nil {
-		p.out.Prewarm[m.ID] = r.missing
+	if p.canPrepare(r) {
+		if p.out.Prewarm[m.ID] == nil {
+			p.out.Prewarm[m.ID] = r.missing
+		}
+		if p.out.Prewarm[m.ID].Key == r.missing.Key {
+			p.out.PrewarmJobs[m.ID] = append(p.out.PrewarmJobs[m.ID], j.v.ID)
+		}
 	}
 	return r
 }

@@ -2,7 +2,6 @@ package worker
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"syscall"
 	"time"
@@ -18,6 +17,7 @@ var errPreparationPressure = errors.New("CPU, RAM or disk headroom needed by run
 
 type preparation struct {
 	key    string
+	id     string
 	cancel context.CancelCauseFunc
 	done   chan struct{}
 }
@@ -48,7 +48,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		return
 	}
 	ctx, cancel := context.WithCancelCause(w.ctx)
-	p := &preparation{key: r.Key, cancel: cancel, done: make(chan struct{})}
+	p := &preparation{key: r.Key, id: reply.PrepareID, cancel: cancel, done: make(chan struct{})}
 	delete(w.prepFailures, p.key)
 	w.preparation = p
 	go w.buildEnvironment(ctx, p, *r, ram)
@@ -67,10 +67,10 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	if cancellation := context.Cause(ctx); err != nil && !errors.Is(cancellation, context.Canceled) {
 		failure := causeOf(err, contract.CauseEnvironmentBuildFailed)
 		retry := w.clock.Now().Add(preparationRetry)
-		report := contract.EnvironmentPreparation{State: contract.EnvironmentFailed, RetryAt: &retry}
+		report := contract.EnvironmentPreparation{State: contract.EnvironmentFailed, RetryAt: &retry, PrepareID: p.id}
 		switch {
 		case failure.LaunchFaultCode() != "":
-			report.FailureID, report.Cause, report.Detail = rand.Text(), failure, failure.Reason
+			report.Cause, report.Detail = failure, failure.Reason
 		case errors.Is(cancellation, errPreparationPressure) || errors.Is(err, syscall.ENOSPC) || failure.Class == "storage_full":
 			report.Detail = "waiting for host or disk headroom to retry the build"
 		case failure.Code == contract.CauseEnvironmentNotReady:
@@ -78,7 +78,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		default:
 			report.Detail = "environment build failed; check the lock and worker's package tools"
 			failure.Operation, failure.Code, failure.Reason = "environment", contract.CauseEnvironmentBuildFailed, report.Detail
-			report.FailureID, report.Cause = rand.Text(), failure
+			report.Cause = failure
 		}
 		if w.prepFailures == nil {
 			w.prepFailures = map[string]contract.EnvironmentPreparation{}

@@ -61,7 +61,7 @@ type job struct {
 func newPass(s *contract.Snapshot) *pass {
 	p := &pass{s: s, now: s.Now, next: s.Now, byID: map[string]*machine{}, jobs: map[string]*job{},
 		running: map[string]int{}, group: map[string]int{}, out: contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{},
-			Prewarm: map[string]*contract.EnvironmentRecipe{}, Environments: map[string]contract.EnvironmentPreparation{}, DiskNeed: map[string]uint64{}}}
+			Prewarm: map[string]*contract.EnvironmentRecipe{}, PrewarmJobs: map[string][]string{}, Environments: map[string]contract.EnvironmentPreparation{}, DiskNeed: map[string]uint64{}}}
 	for i, m := range s.Machines {
 		if a := s.Now.Add(m.Allowance); i == 0 || a.Before(p.next) {
 			p.next = a

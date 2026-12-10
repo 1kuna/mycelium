@@ -398,7 +398,11 @@ func activation(dir string, m marker) contract.Activation {
 }
 
 func (m marker) matches(r contract.EnvironmentRecipe) bool {
-	return m.Key == r.Key && (r.Backend != "npm" || r.LockFile == "" || m.NPMBuildVersion == npmBuildVersion)
+	return m.Key == r.Key && m.currentBuild()
+}
+
+func (m marker) currentBuild() bool {
+	return !strings.HasPrefix(m.Key, npmCachePrefix) || m.NPMBuildVersion == npmBuildVersion
 }
 
 func environmentNotReady(reason string) error {
@@ -941,7 +945,7 @@ func (c *Cache) Ready(inv contract.Inventory) []string {
 	dirs, _ := os.ReadDir(filepath.Join(c.root, envsDir))
 	for _, d := range dirs {
 		dir := c.envDir(d.Name())
-		if m, err := readMarker(dir); err != nil || m.Key != d.Name() || m.needsWheelCheck() || m.Backend == "npm" && m.NPMBuildVersion != npmBuildVersion {
+		if m, err := readMarker(dir); err != nil || m.Key != d.Name() || m.needsWheelCheck() || !m.currentBuild() {
 			continue
 		}
 		out = append(out, d.Name())

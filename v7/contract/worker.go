@@ -143,6 +143,7 @@ type CheckinReply struct {
 	Tools         []string          `json:"tools,omitempty"`     // every needs.tools name of live jobs; the worker reports which it has in Inventory.Tools
 
 	PrepareKey string             `json:"prepare_key,omitempty"` // this worker's next ranked environment build
+	PrepareID  string             `json:"prepare_id,omitempty"`  // durable request which the worker echoes
 	Recipe     *EnvironmentRecipe `json:"recipe,omitempty"`      // omitted when the worker already holds PrepareKey
 }
 
@@ -151,7 +152,7 @@ type EnvironmentPreparation struct {
 	State     string     `json:"state"`
 	Detail    string     `json:"detail,omitempty"`
 	RetryAt   *time.Time `json:"retry_at,omitempty"`
-	FailureID string     `json:"failure_id,omitempty"` // stable across repeated check-ins for one build
+	PrepareID string     `json:"prepare_id,omitempty"` // request that produced the reported build
 	Cause     *Cause     `json:"cause,omitempty"`      // absent for resource waits
 }
 

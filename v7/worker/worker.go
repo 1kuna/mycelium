@@ -846,7 +846,7 @@ func (w *worker) checkin() contract.Checkin {
 		if c.Environments == nil {
 			c.Environments = map[string]contract.EnvironmentPreparation{}
 		}
-		c.Environments[prep.key] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding}
+		c.Environments[prep.key] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: prep.id}
 	}
 	c.Sample.DarwinJobsUnavailable = unavailable
 	c.Sample.RetiredCaches = slices.Clone(w.retiredCaches)

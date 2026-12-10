@@ -644,6 +644,7 @@ type Plan struct {
 	Ranked   []string          // job IDs in rank order (status and tests read it)
 	DiskNeed map[string]uint64 // worker -> scratch bytes wanted above the floor
 
+	PrewarmJobs  map[string][]string               // worker -> jobs selected for the recipe in Prewarm
 	Prewarm      map[string]*EnvironmentRecipe     // one ranked recipe per worker
 	Environments map[string]EnvironmentPreparation // selected placement's recipe state per waiting job
 }
