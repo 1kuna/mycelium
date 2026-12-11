@@ -266,6 +266,14 @@ func markedBy(mark string) func(pid int) (member, sure bool) {
 
 func systemRoots(bool) []string { return nil } // Seatbelt starts from allow-default
 
+func buildSystemRoots() []string {
+	return []string{"/System", "/usr", "/bin", "/sbin", "/dev/null", "/dev/zero", "/dev/urandom", "/dev/random",
+		"/private/etc/ssl", "/private/etc/hosts", "/private/etc/resolv.conf", "/private/etc/localtime",
+		"/private/etc/protocols", "/private/etc/services",
+		"/Library/Developer/CommandLineTools", "/Applications/Xcode.app/Contents/Developer",
+		"/Applications/Xcode.app/Contents/Frameworks", "/Applications/Xcode.app/Contents/SharedFrameworks"}
+}
+
 // confineArgv wraps every launcher in Seatbelt to protect credentials and
 // mark attempt descendants. The profile survives fork and exec, and macOS
 // won't apply a second profile inside it.
@@ -314,7 +322,15 @@ func seatbeltProfile(pol policy) string {
 		fmt.Fprintf(&b, "(deny file-write* (require-all %s (require-not %s)))\n", any("subpath", protected), any("subpath", pol.Write))
 		fmt.Fprintf(&b, "(deny file-read-data (require-all %s (require-not %s)))\n", any("subpath", []string{home, "/Users", "/Volumes"}), any("subpath", granted))
 		b.WriteString("(deny signal (require-not (target same-sandbox)))\n")
-		b.WriteString("(deny network-outbound (remote unix-socket))\n")
+		if pol.IsolatedBuild {
+			// DNS on Darwin goes through this system-owned local socket.
+			b.WriteString("(deny network-outbound (require-all (remote unix-socket) (require-not (literal \"/private/var/run/mDNSResponder\"))))\n")
+			// dyld opens the root directory when loading the launcher.
+			fmt.Fprintf(&b, "(deny file-read-data (require-not (require-any (literal \"/\") %s)))\n", any("subpath", granted))
+			fmt.Fprintf(&b, "(deny file-write* (require-not %s))\n", any("subpath", append(slices.Clone(pol.Write), "/dev/null")))
+		} else {
+			b.WriteString("(deny network-outbound (remote unix-socket))\n")
+		}
 		if !pol.Network {
 			var ports []string
 			for _, p := range pol.Ports {

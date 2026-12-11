@@ -174,6 +174,9 @@ func compactMachine(v contract.View, m contract.MachineView) contract.CompactMac
 	if c.ReleasePending != 0 {
 		detail = append(detail, fmt.Sprintf("pending release (%d)", c.ReleasePending))
 	}
+	if reason := m.Inventory.IsolatedEnvironmentBuilds; reason != "" && reason != "ready" {
+		detail = append(detail, "isolated builds: "+reason)
+	}
 	for _, d := range m.Inventory.Devices {
 		if d.Fault != "" {
 			detail = append(detail, d.ID+" fault: "+d.Fault)

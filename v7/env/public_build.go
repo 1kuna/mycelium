@@ -133,7 +133,7 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 		var ok bool
 		unlock, ok = c.tryLockKey(key)
 		if !ok {
-			return contract.Activation{}, unavailableImage(req, "verified wheel image cache key is busy")
+			return contract.Activation{}, unavailableImage(req, "environment image cache key is busy")
 		}
 	} else {
 		unlock, err = c.lockKeyContext(ctx, key)
@@ -151,16 +151,17 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 	}
 	dir := c.envDir(key)
 	m, readErr := readMarker(dir)
-	ready := readErr == nil && m.Key == key && m.Public && m.WheelRecordsChecked
+	ready := readErr == nil && m.Key == key && m.WheelRecordsChecked &&
+		(m.Public && !req.Recipe.IsolatedImage() || m.IsolatedBuild && req.Recipe.IsolatedImage())
 	if !ready {
 		if req.CacheOnly {
-			if req.PrivateRoot != "" && !publicPythonRecipe(req.Recipe) {
+			if req.PrivateRoot != "" && !isImageRecipe(req.Recipe) && !publicPythonRecipe(req.Recipe) {
 				if len(req.Recipe.Files["requirements.txt"]) != 0 {
 					return contract.Activation{}, viewUnavailable("no verified image is ready. Shared requirements builds need SHA-256 pins")
 				}
 				return contract.Activation{}, viewUnavailable("no verified image is ready. Shared uv.lock builds need verified public registry wheels for every dependency")
 			}
-			return contract.Activation{}, unavailableImage(req, "no verified wheel image is ready")
+			return contract.Activation{}, unavailableImage(req, "environment image is no longer ready")
 		}
 		if req.ViewRoot != "" {
 			if err := c.probeView(ctx, req); err != nil {
@@ -184,12 +185,23 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 		if err := ctx.Err(); err != nil {
 			return contract.Activation{}, err
 		}
-		if req.Recipe.LockedWheels() && c.sweep != nil {
-			if err := c.sweep.Need(ctx, c.root, c.measuredBytes(key)); err != nil {
+		if (req.Recipe.LockedWheels() || req.Recipe.IsolatedImage()) && c.sweep != nil {
+			need := c.measuredBytes(key)
+			if req.Recipe.IsolatedImage() {
+				need += c.stagingBytes
+			}
+			if err := c.sweep.Need(ctx, c.root, need); err != nil {
 				return contract.Activation{}, err
 			}
 		}
-		m, err = c.buildPublic(ctx, req, logs)
+		if req.Recipe.IsolatedImage() {
+			m, err = c.buildIsolated(ctx, req, logs)
+			if err != nil {
+				return contract.Activation{}, err
+			}
+		} else {
+			m, err = c.buildPublic(ctx, req, logs)
+		}
 		if err != nil {
 			return contract.Activation{}, publicStep("could not build a verified wheel image", err, ctx)
 		}
@@ -223,7 +235,7 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 }
 
 func unavailableImage(req contract.EnvRequest, reason string) error {
-	if req.Recipe.LockedWheels() {
+	if req.Recipe.LockedWheels() || req.Recipe.IsolatedImage() {
 		return environmentNotReady(reason)
 	}
 	return viewUnavailable(reason)
@@ -266,8 +278,12 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 		argv := append([]string{uv, "--no-config", "--no-progress"}, args...)
 		// Resolver and installer diagnostics can include URLs supplied in
 		// a rejected lock. Record the step names and typed results instead.
+		if req.BuildRunning != nil {
+			req.BuildRunning(true)
+			defer req.BuildRunning(false)
+		}
 		reading, err := c.exec(ctx, argv, stage, env, nil, nil, network, req.OOMScoreAdj,
-			req.BackgroundRAM, io.Discard, filepath.Join(stage, stepFile))
+			req.BackgroundRAM, io.Discard, filepath.Join(stage, stepFile), nil, "")
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
 		if ctx.Err() != nil {
@@ -454,7 +470,7 @@ func (c *Cache) cleanPublicBuild(ctx context.Context, dir string) error {
 	if err := c.settle(ctx, dir, true, io.Discard); err != nil {
 		return err
 	}
-	return os.RemoveAll(dir)
+	return removeBuildStage(dir)
 }
 
 // RecoverBuilds runs before the worker can accept launches or start prewarm.

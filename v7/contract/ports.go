@@ -270,13 +270,18 @@ type Evictable interface {
 }
 
 type CacheEntry struct {
-	Key      string
-	Volume   string // any path on the entry's volume
-	Bytes    uint64
-	InUse    bool // a live attempt holds it: never removed
-	LastUsed time.Time
-	Failure  bool // retained failure files
+	Key           string
+	ProtectionKey string // optional registered recipe key shared by project-scoped images
+	Volume        string // any path on the entry's volume
+	Bytes         uint64
+	InUse         bool // a live attempt holds it: never removed
+	LastUsed      time.Time
+	Failure       bool // retained failure files
 }
+
+// RegisteredImageProtection identifies an extension recipe independently of
+// which project uses it. Workers match it to their published image metadata.
+func RegisteredImageProtection(recipe string) string { return "registered-image:" + recipe }
 
 // ---- Runtime: package runtime ------------------------------------------
 
@@ -290,25 +295,28 @@ type Runner interface {
 }
 
 type ProcessSpec struct {
-	Target      ExecutionTarget
-	Ref         AttemptRef
-	Dirs        AttemptDirs
-	Command     []string
-	Workdir     string
-	Env         map[string]string // final job env; Runner removes MYCE_TOKEN again as a last guard
-	Sidecars    []Sidecar
-	Devices     []Device
-	Cores       float64
-	OOMScoreAdj int
-	MemoryLimit uint64
-	Isolation   string // "" | sandboxed | ci | unsandboxed
-	Network     bool
-	ReadRoots   []string
-	ExecRoots   []string
-	EnvOverlay  *EnvironmentOverlay
-	ReadOnly    []string // forbid writing these paths even without a full sandbox
-	Background  bool     // shared host: background priority (MY-62)
-	Logs        io.Writer
+	Target          ExecutionTarget
+	Ref             AttemptRef
+	Dirs            AttemptDirs
+	Command         []string
+	Workdir         string
+	Env             map[string]string // final job env; Runner removes MYCE_TOKEN again as a last guard
+	Sidecars        []Sidecar
+	Devices         []Device
+	Cores           float64
+	OOMScoreAdj     int
+	MemoryLimit     uint64
+	Isolation       string // "" | sandboxed | ci | unsandboxed
+	IsolatedBuild   bool   // internal build policy, with a private writable tree and allow-listed read roots
+	Network         bool
+	ReadRoots       []string
+	ExecRoots       []string
+	EnvOverlay      *EnvironmentOverlay
+	SidecarOverlays []EnvironmentOverlay
+	OverlayRoot     string   // extra trusted upper-directory root for extension preparation
+	ReadOnly        []string // forbid writing these paths even without a full sandbox
+	Background      bool     // shared host: background priority (MY-62)
+	Logs            io.Writer
 
 	PlainPayload bool     // native payload, eligible for a dedicated job user on macOS
 	InputPaths   []string // verified local shared inputs and snapshots
@@ -414,10 +422,13 @@ type Environments interface {
 }
 
 type EnvRequest struct {
+	ExtensionCache          string                 // private runtime setup cache when using attempt-owned views
+	SidecarRecipes          []EnvironmentRecipe    // keys selected by placement for the named sidecar environments
 	Isolation               string                 // confinement used for the optional environment view
 	ViewRoot                string                 // try a copy-on-write activation here for an ephemeral attempt
 	RecordPublicEnvironment func(key string) error // journal retention before writing shared artifacts
 	CacheOnly               bool                   // refuse a missing recipe rather than building it
+	BuildRunning            func(bool)             // marks actual installer execution for background start-window accounting
 	BackgroundRAM           uint64                 // run a recipe only, in background priority, with this RAM limit
 	PrivateRoot             string                 // attempt-owned environments, downloads, extension setup and checks
 	Recipe                  EnvironmentRecipe
@@ -439,13 +450,16 @@ type EnvRequest struct {
 }
 
 type Activation struct {
-	Overlay    *EnvironmentOverlay
-	View       *EnvironmentView // copy-on-write view of a verified wheel image
-	ViewReason string           // why ordinary preparation was used
-	Key        string
-	Env        map[string]string // PATH and variables the environment adds
-	Dir        string
-	Build      time.Duration // measured; feeds the setup estimate
+	Overlay         *EnvironmentOverlay
+	SidecarOverlays []EnvironmentOverlay
+	SidecarRoots    []string
+	ExtensionRoot   string           // materialized extension bundle
+	View            *EnvironmentView // copy-on-write view of a verified wheel image
+	ViewReason      string           // why ordinary preparation was used
+	Key             string
+	Env             map[string]string // PATH and variables the environment adds
+	Dir             string
+	Build           time.Duration // measured; feeds the setup estimate
 	// Extension work only: the variant's main command and sidecars with
 	// every placeholder resolved and the job's arguments appended.
 	Command     []string

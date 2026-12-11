@@ -42,9 +42,11 @@ type Job struct {
 	StartBy       *time.Time         `json:"start_by,omitempty"`  // production start deadline, set when the job becomes ready
 	PausedAt      *time.Time         `json:"paused_at,omitempty"` // when the current pause began
 
-	// StartWait is since when a production job's relative start window waits
-	// for room or for a release it caused; StartBy moves on meanwhile.
-	StartWait *time.Time `json:"start_wait,omitempty"`
+	// StartWait pauses the relative production window for capacity or a build.
+	StartWait           *time.Time           `json:"start_wait,omitempty"`
+	StartBuildWait      *BuildWait           `json:"start_build_wait,omitempty"`
+	BuildPauseDeadlines map[string]time.Time `json:"build_pause_deadlines,omitempty"` // queue cutoff for each required recipe, across receipts
+
 	// ReplacementRelease keeps a reclaim guarded after its attempt leaves the live ledger.
 	ReplacementRelease *ReplacementRelease `json:"replacement_release,omitempty"`
 
@@ -211,9 +213,68 @@ func SubmissionID(project, key string) string { return project + "\x00" + key }
 // Preparation is the durable receipt slot for a worker's one builder.
 // Jobs records the queued owners at the moment the queue requests the build.
 type Preparation struct {
-	ID   string   `json:"id"`
-	Key  string   `json:"key"`
-	Jobs []string `json:"jobs"`
+	ID            string    `json:"id"`
+	Key           string    `json:"key"`
+	Jobs          []string  `json:"jobs"`
+	Deadline      time.Time `json:"deadline"`                // fixed when the queue issues the receipt
+	ProgressUntil time.Time `json:"progress_until,omitzero"` // freshness of the latest installer report
+}
+
+// BuildWait links a paused start window to shared preparation progress.
+type BuildWait struct {
+	Machine string `json:"machine"`
+	Receipt string `json:"receipt"`
+}
+
+// RegisteredExtension persists registration order independently of the
+// version label and the extension's content digest.
+type RegisteredExtension struct {
+	contract.Extension
+	RegistrationOrder uint64 `json:"registration_order,omitempty"`
+}
+
+func (t *Tx) ExtensionsInRegistrationOrder(fn func(contract.Extension)) error {
+	// Earlier registry rows were immutable inserts. Use their insertion
+	// order, followed by registrations with an explicit order.
+	return t.Scan(Extensions, `1 ORDER BY COALESCE(json_extract(data, '$.registration_order'), 0), rowid`, nil, func(_ string, data []byte) error {
+		var e contract.Extension
+		if err := json.Unmarshal(data, &e); err != nil {
+			return err
+		}
+		fn(e)
+		return nil
+	})
+}
+
+// ProductionExtensionUses reads past runs for live or recently finished
+// jobs. The finish and live indexes bound the job scan at queue startup.
+func (t *Tx) ProductionExtensionUses(since time.Time, fn func(string, time.Time)) error {
+	rows, err := t.tx.Query(`
+		SELECT json_extract(j.data, '$.spec.extension_digest'), json_extract(a.data, '$.ended_at')
+		FROM jobs j JOIN attempts a ON a.job = j.id
+		WHERE (j.finished > ? OR j.live = 1)
+		  AND json_extract(j.data, '$.spec.class') = 'production'
+		  AND json_extract(j.data, '$.spec.extension_digest') <> ''
+		  AND json_extract(a.data, '$.started_at') IS NOT NULL
+		  AND json_extract(a.data, '$.ended_at') IS NOT NULL`, since.UnixNano())
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var digest, ended string
+		if err := rows.Scan(&digest, &ended); err != nil {
+			return err
+		}
+		at, err := time.Parse(time.RFC3339Nano, ended)
+		if err != nil {
+			return err
+		}
+		if at.After(since) {
+			fn(digest, at)
+		}
+	}
+	return rows.Err()
 }
 
 // Machine is a machine's durable identity and operator state. Live readings

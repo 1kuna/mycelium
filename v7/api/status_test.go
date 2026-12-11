@@ -16,6 +16,14 @@ import (
 
 func at(d time.Duration) *time.Time { t := t0.Add(d); return &t }
 
+func TestStatusNamesMissingStagingDependency(t *testing.T) {
+	v := statusFixture()
+	v.Machines[0].Inventory.IsolatedEnvironmentBuilds = "bounded staging requires fuse2fs on PATH"
+	if detail := Status(v, nil).Machines[0].Detail; !strings.Contains(detail, "isolated builds: bounded staging requires fuse2fs on PATH") {
+		t.Fatalf("missing worker dependency in status: %q", detail)
+	}
+}
+
 // statusFixture: m1 runs production on cuda:0 and leaves cuda:1 idle beside
 // a ready job after a fresh check-in (a defect); m2 is silent with two
 // host-faulted jobs; m3 is off; one job waits on a NAS root; one is paused;

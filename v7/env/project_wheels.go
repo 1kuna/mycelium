@@ -29,7 +29,7 @@ func (c *Cache) prepareLockedWheels(ctx context.Context, req contract.EnvRequest
 	if err != nil {
 		return contract.Activation{}, invalidRecipe(err)
 	}
-	if req.Extension != nil || (len(refs) > 0) != (r.WheelProject != "") {
+	if (len(refs) > 0) != (r.WheelProject != "") {
 		return contract.Activation{}, invalidRecipe(invalid("job_environment_invalid", "wheel plan has no matching project scope"))
 	}
 	if !c.SupportsWheelImages() {

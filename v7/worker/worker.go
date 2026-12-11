@@ -123,6 +123,7 @@ type worker struct {
 	sentInv           bool
 	readInv           bool // inventory refresh requested by the probe
 	wheelViewsProven  bool // the cache and attempt volumes support copy-on-write views
+	isolatesBuilds    bool
 	wheelViewsChecked bool
 	wheelViewFailed   time.Time // when the last proof failed; retried at most once per check-in period
 	sample            contract.Sample
@@ -395,6 +396,18 @@ func (w *worker) start(ctx context.Context) error {
 	}
 	inv.ProjectNPM = true
 	inv.WheelImages = false
+	if err := w.cfg.Envs.RecoverBuilds(ctx); err != nil {
+		return fmt.Errorf("worker: recover public environment builds: %w", err)
+	}
+	inv.IsolatedEnvironmentBuilds = "worker has no isolated build runtime"
+	if support, ok := w.cfg.Envs.(interface{ IsolatedBuildStatus(context.Context) string }); ok {
+		reason := support.IsolatedBuildStatus(ctx)
+		w.isolatesBuilds = reason == ""
+		if reason == "" {
+			reason = "waiting for protected copy-on-write views"
+		}
+		inv.IsolatedEnvironmentBuilds = reason
+	}
 	w.inventory = inv
 	if support, ok := w.cfg.Envs.(interface {
 		SupportsWheelImages() bool
@@ -403,9 +416,6 @@ func (w *worker) start(ctx context.Context) error {
 		w.shieldsWheelCache = true
 		w.wheelViewProbe = support.ProbeWheelViews
 		w.refreshWheelViews(ctx)
-	}
-	if err := w.cfg.Envs.RecoverBuilds(ctx); err != nil {
-		return fmt.Errorf("worker: recover public environment builds: %w", err)
 	}
 	if err := w.recover(ctx); err != nil {
 		return err
@@ -899,6 +909,15 @@ func (w *worker) checkin() contract.Checkin {
 	if ready := w.wheelImagesReadyLocked(); w.inventory.WheelImages != ready {
 		w.inventory.WheelImages, w.sentInv = ready, false
 	}
+	if w.isolatesBuilds {
+		state := "waiting for protected copy-on-write views"
+		if w.inventory.WheelImages {
+			state = "ready"
+		}
+		if w.inventory.IsolatedEnvironmentBuilds != state {
+			w.inventory.IsolatedEnvironmentBuilds, w.sentInv = state, false
+		}
+	}
 	c := contract.Checkin{
 		Machine:            w.cfg.Node.Host,
 		Session:            w.session,
@@ -918,7 +937,11 @@ func (w *worker) checkin() contract.Checkin {
 		if c.Environments == nil {
 			c.Environments = map[string]contract.EnvironmentPreparation{}
 		}
-		c.Environments[prep.key] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: prep.id}
+		report := contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: prep.id}
+		if elapsed := w.clock.Now().Sub(prep.started); prep.running && prep.ctx.Err() == nil && elapsed < contract.EnvironmentBuildLimit {
+			report.BuildElapsed = &elapsed
+		}
+		c.Environments[prep.key] = report
 	}
 	c.Sample.DarwinJobsUnavailable = unavailable
 	c.Sample.RetiredCaches = slices.Clone(w.retiredCaches)
@@ -1117,6 +1140,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	inv.Tools, inv.ToolsAsked = w.inventory.Tools, w.inventory.ToolsAsked
 	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
 	inv.WheelImages = w.inventory.WheelImages
+	inv.IsolatedEnvironmentBuilds = w.inventory.IsolatedEnvironmentBuilds
 	inv.ProjectNPM = true
 	for i := range inv.Lanes {
 		for _, old := range w.inventory.Lanes {

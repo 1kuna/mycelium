@@ -1,0 +1,454 @@
+package env
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/url"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/pelletier/go-toml/v2"
+	"mycelium/v7/contract"
+)
+
+func isolatedImageKey(r contract.EnvironmentRecipe, project string) string {
+	if r.LockedWheels() || r.Backend != "" && r.Backend != "uv" ||
+		r.LockFile == "" || len(r.Build) != 0 || r.Binary != "" || len(r.Assets) != 0 {
+		return ""
+	}
+	public, err := imageRecipeScope(r)
+	if err != nil || !public && project == "" {
+		return ""
+	}
+	if public {
+		project = ""
+	}
+	r.PublicPackages = false
+	return hash(struct{ Project, Recipe string }{project, "isolated-python-image-v2:" + RecipeKey(r)})
+}
+
+var fullCommit = regexp.MustCompile(`(?i)^[a-f0-9]{40}$`)
+var localRequirement = regexp.MustCompile(`(?i)(?:(?:^|[\s=@])(?:[.]{0,2}[/\\]|~[/\\]|[a-z]:[/\\])|(?:^|[\s=@+])file:)`)
+var requirementDirective = regexp.MustCompile(`^(?:-[rcef]|--(?:requirement|constraint|editable|find-links)(?:\s|=|$))`)
+var sourceArchiveHash = regexp.MustCompile(`(?i)^sha256:[a-f0-9]{64}$`)
+var requirementsDirect = regexp.MustCompile(`^(?:[a-zA-Z0-9][a-zA-Z0-9._-]*(?:\[[a-zA-Z0-9,._-]+\])?\s*@\s*)?(\S+?)(?:\s*;[^@/\\]*?)?((?:\s+--hash=sha256:[a-fA-F0-9]{64})*)$`)
+var requirementComment = regexp.MustCompile(`(^|\s+)#.*$`)
+var pythonPackageSeparators = regexp.MustCompile(`[-_.]+`)
+
+func localLockSource(r contract.EnvironmentRecipe) bool {
+	for _, line := range strings.Split(string(r.Files["requirements.txt"]), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		if localRequirement.MatchString(line) || requirementDirective.MatchString(line) {
+			return true
+		}
+		if fields := strings.Fields(line); len(fields) > 0 && !strings.HasPrefix(fields[0], "-") &&
+			strings.ContainsAny(fields[0], "/\\") && !strings.Contains(fields[0], "://") {
+			return true
+		}
+	}
+	var lock struct {
+		Packages []struct {
+			Source map[string]string
+		} `toml:"package"`
+	}
+	if toml.Unmarshal(r.Files["uv.lock"], &lock) == nil {
+		for _, pkg := range lock.Packages {
+			for kind, value := range pkg.Source {
+				switch kind {
+				case "editable", "virtual":
+					if value != "." {
+						return true
+					}
+				case "directory", "path":
+					return true
+				case "git", "url", "registry":
+					u, err := url.Parse(value)
+					if err != nil || u.Host == "" || u.Scheme == "file" {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func imageRecipeScope(r contract.EnvironmentRecipe) (public bool, err error) {
+	if !publicPython.MatchString(r.Python) || localLockSource(r) {
+		return false, invalid("job_environment_invalid", "isolated Python images require an explicit Python version and remote dependencies")
+	}
+	switch path.Base(r.LockFile) {
+	case "requirements.txt":
+		if raw := r.Files["requirements.txt"]; len(r.Files) == 1 && len(raw) > 0 && frozenRequirements(string(raw)) {
+			// A public requirements image installs wheels only. Author an
+			// explicit archive URL or uv.lock for source builds.
+			return publicPythonRecipe(r), nil
+		}
+	case "uv.lock", "pyproject.toml":
+		if len(r.Files) == 2 {
+			return frozenUVLock(r)
+		}
+	}
+	return false, invalid("job_environment_invalid", "environment images require exact Python pins with SHA-256 hashes or full Git commits")
+}
+
+func frozenRequirements(requirements string) bool {
+	lines := strings.NewReplacer("\\\r\n", " ", "\\\n", " ").Replace(strings.TrimPrefix(requirements, "\uFEFF"))
+	for line := range strings.SplitSeq(lines, "\n") {
+		line = strings.TrimSpace(requirementComment.ReplaceAllString(line, ""))
+		if line == "" {
+			continue
+		}
+		if line[0] == '-' {
+			at := strings.IndexAny(line, " =\t")
+			if at < 0 {
+				return false
+			}
+			switch line[:at] {
+			case "-i", "--index-url", "--extra-index-url", "--index", "--default-index":
+				if networkArtifact(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line[at:]), "="))) != nil {
+					continue
+				}
+			}
+			return false
+		}
+		if pinnedRequirement.MatchString(line) && strings.Contains(line, "--hash=sha256:") {
+			continue
+		}
+		m := requirementsDirect.FindStringSubmatch(line)
+		if len(m) == 0 {
+			return false
+		}
+		if raw, git := strings.CutPrefix(m[1], "git+"); git {
+			u, err := url.Parse(raw)
+			if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http" && u.Scheme != "ssh") {
+				return false
+			}
+			at := strings.LastIndex(u.Path, "@")
+			if at < 0 || !fullCommit.MatchString(u.Path[at+1:]) {
+				return false
+			}
+			continue
+		}
+		u := networkArtifact(m[1])
+		if u == nil {
+			return false
+		}
+		digest, hasDigest := strings.CutPrefix(u.Fragment, "sha256=")
+		if m[2] == "" && !(hasDigest && wheelDigest.MatchString(digest)) {
+			return false
+		}
+	}
+	return true
+}
+
+func networkArtifact(raw string) *url.URL {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return nil
+	}
+	return u
+}
+
+func frozenUVLock(r contract.EnvironmentRecipe) (bool, error) {
+	type artifact struct{ Hash, URL string }
+	var lock struct {
+		Version int
+		Package []struct {
+			Name, Version string
+			Source        map[string]string
+			SDist         *artifact
+			Wheels        []artifact
+		}
+	}
+	var manifest struct {
+		Project struct{ Name string }
+	}
+	bad := invalid("job_environment_invalid", "uv.lock image requires a frozen project with exact versions, SHA-256 artifacts and full Git commits")
+	if toml.Unmarshal(r.Files["pyproject.toml"], &manifest) != nil || len(r.Files["pyproject.toml"]) == 0 ||
+		toml.Unmarshal(r.Files["uv.lock"], &lock) != nil || lock.Version != 1 || len(lock.Package) == 0 {
+		return false, bad
+	}
+	name := strings.ToLower(pythonPackageSeparators.ReplaceAllString(manifest.Project.Name, "-"))
+	public := publicPythonRecipe(r)
+	valid := func(a artifact) bool { return networkArtifact(a.URL) != nil && sourceArchiveHash.MatchString(a.Hash) }
+	for _, p := range lock.Package {
+		if len(p.Source) != 1 || p.Name == "" || p.Version == "" || !pinnedRequirement.MatchString("package=="+p.Version) {
+			return false, bad
+		}
+		if p.Name == name && (p.Source["editable"] == "." || p.Source["virtual"] == ".") {
+			continue // uv sync omits this project
+		}
+		if raw := p.Source["git"]; raw != "" {
+			u, err := url.Parse(raw)
+			if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http" && u.Scheme != "ssh") || !fullCommit.MatchString(u.Fragment) {
+				return false, bad
+			}
+			public = false
+			continue
+		}
+		if networkArtifact(p.Source["registry"]) == nil && networkArtifact(p.Source["url"]) == nil {
+			return false, bad
+		}
+		if len(p.Wheels) == 0 && p.SDist == nil {
+			return false, bad
+		}
+		if p.SDist != nil {
+			if !valid(*p.SDist) {
+				return false, bad
+			}
+			public = false
+		}
+		for _, wheel := range p.Wheels {
+			if !valid(wheel) {
+				return false, bad
+			}
+		}
+	}
+	return public, nil
+}
+
+// buildIsolated uses the same per-key lease and atomic publication as a wheel
+// image. The supervisor's plan and custody never sit in the writable subtree.
+func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs io.Writer) (_ marker, err error) {
+	r := req.Recipe
+	public, err := imageRecipeScope(r)
+	if err != nil {
+		return marker{}, invalidRecipe(err)
+	}
+	stage := filepath.Join(c.root, publicBuilds, r.Key)
+	if err := c.cleanPublicBuild(ctx, stage); err != nil {
+		return marker{}, err
+	}
+	defer func() { err = errors.Join(err, removeBuildStage(stage)) }()
+	volume, err := mountBuildVolume(ctx, stage, c.stagingBytes)
+	if err != nil {
+		return marker{}, err
+	}
+	// Grant only a child of the mounted filesystem. Its writable path
+	// ceases to exist if the mount goes away.
+	work := filepath.Join(volume, "build")
+	image := filepath.Join(work, "image")
+	if err := os.MkdirAll(image, 0700); err != nil {
+		return marker{}, err
+	}
+	for name, data := range r.Files {
+		if err := os.WriteFile(filepath.Join(work, name), data, 0600); err != nil {
+			return marker{}, err
+		}
+	}
+	environ := buildEnv(work, work)
+	environ["HOME"] = work
+	environ["UV_PYTHON_INSTALL_DIR"] = filepath.Join(image, "python")
+	environ["UV_PROJECT_ENVIRONMENT"] = filepath.Join(image, "venv")
+	environ["UV_PYTHON_PREFERENCE"] = "only-managed"
+	environ["UV_NO_CONFIG"] = "true"
+	environ["GIT_CONFIG_NOSYSTEM"] = "1"
+	environ["GIT_TERMINAL_PROMPT"] = "0"
+	if runtime.GOOS == "darwin" {
+		if out, err := exec.CommandContext(ctx, "/usr/bin/xcode-select", "-p").Output(); err == nil {
+			dir := strings.TrimSpace(string(out))
+			environ["DEVELOPER_DIR"] = dir
+			environ["PATH"] = joinPath(filepath.Join(dir, "usr", "bin"), environ["PATH"])
+		}
+	}
+	uv, err := c.tool(ctx, "uv", environ["PATH"])
+	if err != nil {
+		return marker{}, err
+	}
+	uv, err = filepath.EvalSymlinks(uv)
+	if err != nil {
+		return marker{}, err
+	}
+	tmp := environ["TMPDIR"]
+	if err := os.Mkdir(tmp, 0700); err != nil {
+		return marker{}, err
+	}
+	start := time.Now()
+	m := marker{Key: r.Key, RecipeKey: RecipeKey(r), Backend: r.Backend, IsolatedBuild: true, WheelRecordsChecked: true,
+		Activation: map[string]string{"PATH": "venv/bin", "VIRTUAL_ENV": "venv"}}
+	run := func(args ...string) error {
+		if req.BuildRunning != nil {
+			req.BuildRunning(true)
+			defer req.BuildRunning(false)
+		}
+		spec := contract.ProcessSpec{
+			Ref: contract.AttemptRef{Job: "env-" + r.Key[:12]}, Dirs: contract.AttemptDirs{Root: stage, Work: work, Tmp: tmp, Scratch: tmp},
+			Workdir: work, Command: append([]string{uv, "--no-progress"}, args...), Env: environ,
+			IsolatedBuild: true, Network: true, ReadRoots: []string{uv}, OOMScoreAdj: req.OOMScoreAdj,
+			Background: req.BackgroundRAM > 0, MemoryLimit: req.BackgroundRAM, Logs: io.Discard,
+		}
+		reading, err := c.runStep(ctx, spec, filepath.Join(stage, stepFile))
+		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
+		m.CPUSeconds += reading.CPUSeconds
+		return err
+	}
+	fmt.Fprintf(logs, "environment %s: building in isolation\n", short(r.Key))
+	switch path.Base(r.LockFile) {
+	case "uv.lock", "pyproject.toml":
+		err = run("sync", "--frozen", "--no-dev", "--no-install-project", "--no-editable", "--python", r.Python)
+	case "requirements.txt":
+		err = run("venv", "--no-project", "--python", r.Python, environ["UV_PROJECT_ENVIRONMENT"])
+		if err == nil {
+			args := []string{"pip", "sync", "--python", filepath.Join(image, "venv", "bin", "python")}
+			if public {
+				args = append(args, "--only-binary", ":all:")
+			}
+			err = run(append(args, "requirements.txt")...)
+		}
+	}
+	if err != nil {
+		return marker{}, fmt.Errorf("isolated Python build: %w", err)
+	}
+	// Check names and file types before any privileged read of a build result.
+	if err := validateIsolatedTree(ctx, image); err != nil {
+		return marker{}, err
+	}
+	if err := checkWheelRecords(ctx, image, m); err != nil {
+		return marker{}, fmt.Errorf("isolated Python image integrity: %w", err)
+	}
+	dst := c.envDir(r.Key)
+	copyBytes, err := isolatedPublishBytes(ctx, image, c.stagingBytes)
+	if err != nil {
+		return marker{}, err
+	}
+	if c.sweep != nil {
+		if err := c.sweep.Need(ctx, c.root, copyBytes); err != nil {
+			return marker{}, err
+		}
+	}
+	publish := filepath.Join(stage, "publish")
+	if err := os.CopyFS(publish, os.DirFS(image)); err != nil {
+		return marker{}, err
+	}
+	if err := detachBuildVolume(stage); err != nil {
+		return marker{}, err
+	}
+	if err := relocatePython(ctx, publish, image, dst, overwrite); err != nil {
+		return marker{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return marker{}, err
+	}
+	m.Build, m.Bytes = time.Since(start), treeBytes(publish)
+	data, err := json.Marshal(m)
+	if err != nil {
+		return marker{}, err
+	}
+	if err := writeFile(filepath.Join(publish, markerFile), data); err != nil {
+		return marker{}, err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
+		return marker{}, err
+	}
+	if err := c.publishEnvironment(ctx, publish, func() error { return os.Rename(publish, dst) }); err != nil {
+		return marker{}, err
+	}
+	c.recordBytes(r.Key, m.Bytes)
+	return m, nil
+}
+
+// Bound the trusted copy as well. A sparse file can have a logical size
+// much greater than the backing volume. Allow for destination allocation
+// and metadata, and keep the copy within the same staging budget.
+func isolatedPublishBytes(ctx context.Context, image string, budget uint64) (uint64, error) {
+	const block = 16 << 10
+	bytes := uint64(block) // ready marker
+	err := filepath.WalkDir(image, func(_ string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		n := (uint64(info.Size()) + block - 1) / block * block
+		if bytes+n+block > budget {
+			return fmt.Errorf("environment image exceeds its staging disk budget")
+		}
+		bytes += n + block
+		return nil
+	})
+	return bytes, err
+}
+
+func validateIsolatedTree(ctx context.Context, image string) error {
+	resolvedRoot, err := filepath.EvalSymlinks(image)
+	if err != nil {
+		return err
+	}
+	return filepath.WalkDir(image, func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if entry.IsDir() || entry.Type().IsRegular() {
+			if entry.Type().IsRegular() {
+				if info, err := entry.Info(); err != nil {
+					return err
+				} else if !imageRegularFile(info) {
+					return errors.New("isolated environment contains a hard link or privileged file")
+				}
+			}
+			return nil
+		}
+		if name == image || entry.Type()&fs.ModeSymlink == 0 {
+			return errors.New("isolated environment contains a special file")
+		}
+		original, err := os.Readlink(name)
+		if err != nil {
+			return err
+		}
+		target := original
+		if !filepath.IsAbs(original) {
+			target = filepath.Join(filepath.Dir(name), original)
+		}
+		fromRoot, err := filepath.Rel(image, target)
+		if err == nil && !filepath.IsLocal(fromRoot) && filepath.IsAbs(original) {
+			fromRoot, err = filepath.Rel(resolvedRoot, target)
+			if err == nil && filepath.IsLocal(fromRoot) {
+				target = filepath.Join(image, fromRoot)
+			}
+		}
+		if err != nil || !filepath.IsLocal(fromRoot) {
+			return errors.New("isolated environment contains a link outside its image")
+		}
+		resolved, err := filepath.EvalSymlinks(name)
+		if err != nil {
+			return errors.New("isolated environment contains an unresolved link")
+		}
+		fromRoot, err = filepath.Rel(resolvedRoot, resolved)
+		if err != nil || !filepath.IsLocal(fromRoot) {
+			return errors.New("isolated environment contains an indirect link outside its image")
+		}
+		if !filepath.IsAbs(original) {
+			return nil
+		}
+		relative, err := filepath.Rel(filepath.Dir(name), target)
+		if err != nil {
+			return err
+		}
+		if err := os.Remove(name); err != nil {
+			return err
+		}
+		return os.Symlink(relative, name)
+	})
+}

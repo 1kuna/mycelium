@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -110,6 +111,8 @@ func detectSandboxes() []string {
 
 func (h linuxHost) admit(p *plan) error {
 	switch {
+	case p.Policy.IsolatedBuild && h.enforcer != "bwrap":
+		return fmt.Errorf("runtime: isolated environment builds require bubblewrap")
 	case h.enforcer == "":
 		return fmt.Errorf("runtime: this host has no kernel boundary for the token file: install bubblewrap or enable Landlock")
 	case p.Overlay != nil && h.enforcer != "bwrap":
@@ -176,6 +179,14 @@ func systemRoots(network bool) []string {
 	return roots
 }
 
+func buildSystemRoots() []string {
+	return []string{"/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64",
+		"/etc/ssl", "/etc/ca-certificates", "/etc/pki", "/etc/alternatives",
+		"/opt/intel/oneapi", "/opt/rocm",
+		"/etc/ld.so.cache", "/etc/localtime", "/etc/passwd", "/etc/group",
+		"/etc/hosts", "/etc/nsswitch.conf", "/etc/resolv.conf", "/etc/protocols", "/etc/services"}
+}
+
 // track makes the supervisor the subreaper of its tree, so an orphan stays
 // its descendant whatever session it moves to.
 func track(*plan) { unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) }
@@ -208,8 +219,15 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 		}
 		bound = append(append([]string{}, pol.Read...), pol.Write...)
 		a = append(a, rootLinks("/", bound)...)
-		if p.Overlay != nil {
-			a = append(a, "--bind", p.Overlay.Image, p.Overlay.Image)
+		if pol.IsolatedBuild {
+			// systemd-resolved commonly puts the resolver file behind a
+			// symlink in /etc. Only bind its canonical, read-only target.
+			if target := canonical("/etc/resolv.conf"); target != "/etc/resolv.conf" && slices.Contains(pol.Read, target) {
+				a = append(a, "--symlink", target, "/etc/resolv.conf")
+			}
+		}
+		for _, view := range p.overlays() {
+			a = append(a, "--bind", view.Image, view.Image)
 		}
 	} else {
 		a = append(a, "--dev-bind", "/", "/")
@@ -238,10 +256,14 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 		if pol.PrivateWheelCache != "" {
 			a = append(a, "--tmpfs", pol.PrivateWheelCache)
 		}
-		a = append(a, "--ro-bind", p.Overlay.Image, p.Overlay.Image,
-			"--cap-add", "CAP_SYS_ADMIN", "--cap-add", "CAP_DAC_OVERRIDE",
+		overlay := []string{p.Exe, childArg, "overlay-set"}
+		for _, view := range p.overlays() {
+			a = append(a, "--ro-bind", view.Image, view.Image)
+			overlay = append(overlay, view.Image, view.Root)
+		}
+		a = append(a, "--cap-add", "CAP_SYS_ADMIN", "--cap-add", "CAP_DAC_OVERRIDE",
 			"--cap-add", "CAP_FOWNER", "--cap-add", "CAP_SETPCAP")
-		launcher = append([]string{p.Exe, childArg, "overlay", p.Overlay.Image, p.Overlay.Root}, launcher...)
+		launcher = append(append(overlay, "--"), launcher...)
 	}
 	return append(append(a, "--"), launcher...), nil
 }

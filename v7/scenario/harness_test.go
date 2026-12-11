@@ -250,14 +250,15 @@ func sized(s contract.Spec, hostGB float64) contract.Spec { s.Needs.HostMemoryGB
 
 // kind is a machine shape.
 type kind struct {
-	name    string
-	os      string
-	arch    string
-	cpus    int
-	ramGB   float64
-	devices []contract.Device
-	unified bool
-	sandbox []string
+	name           string
+	os             string
+	arch           string
+	cpus           int
+	ramGB          float64
+	devices        []contract.Device
+	unified        bool
+	sandbox        []string
+	isolatedBuilds bool
 }
 
 var (
@@ -287,9 +288,13 @@ func (k kind) inventory(id string) contract.Inventory {
 	if k.unified {
 		layout = "unified"
 	}
-	return contract.Inventory{Kind: contract.MachineKind{OS: k.os, Arch: k.arch, Platforms: platforms, MemoryLayout: layout},
+	inv := contract.Inventory{Kind: contract.MachineKind{OS: k.os, Arch: k.arch, Platforms: platforms, MemoryLayout: layout},
 		LogicalCPUs: k.cpus, RAMBytes: uint64(k.ramGB * float64(gib)), Devices: k.devices, Chassis: "server",
 		Fingerprint: "fp-" + id, Containment: "none", Role: "node", Sandbox: k.sandbox}
+	if k.isolatedBuilds {
+		inv.WheelImages, inv.IsolatedEnvironmentBuilds = true, "ready"
+	}
+	return inv
 }
 
 // machine is a worker double: it checks in, holds the attempts the queue
@@ -309,6 +314,8 @@ type machine struct {
 	ownerRAM    uint64
 	deviceUsed  map[string]uint64 // device memory outside managed attempts
 	reserve     uint64
+	ownerCPUs   float64
+	diskFree    uint64
 	ramPressure bool
 	ready       []string
 	cached      []string
@@ -349,7 +356,7 @@ func (f *fleet) machine(id string) *machine { return f.m[id] }
 
 func (m *machine) sample() contract.Sample {
 	used := m.ownerRAM
-	var cores float64
+	cores := m.ownerCPUs
 	cards := map[string]uint64{}
 	var readings []contract.AttemptReading
 	for _, a := range m.attempts {
@@ -373,6 +380,9 @@ func (m *machine) sample() contract.Sample {
 		Disk:  []contract.DiskVolume{{ID: "root", Roots: []string{"/"}, TotalBytes: 1 << 42, FreeBytes: 1 << 41, FloorBytes: 40 * gib}}}
 	if m.owner != nil {
 		s.Owner = *m.owner
+	}
+	if m.diskFree > 0 {
+		s.Disk[0].FreeBytes = m.diskFree
 	}
 	s.Pools = append(s.Pools, contract.Pool{Name: "ram", CapacityBytes: ram, FreeBytes: ram - min(ram, used),
 		ReserveBytes: m.reserve, Pressure: m.ramPressure})

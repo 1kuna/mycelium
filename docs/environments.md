@@ -25,8 +25,9 @@ Each file is limited to 1 MiB. Optional
 
 - **uv and requirements:** the builder installs a uv-managed CPython of the
   requested version (so `Python.h` is present for Triton and similar), then the
-  locked dependencies; your project source stays in the job's folder. Local
-  path dependencies must be installable packages.
+  locked dependencies. Use an exact commit for Git dependencies and a SHA-256
+  pin for a source archive. Local path dependencies are refused because the
+  builder uses the frozen lock and its companion instead of the job's files.
 - **Pixi:** workers run `pixi install --locked` with Pixi 0.81.0 and never
   solve. A stale lock, or one from an older Pixi, is refused at submission with
   `job_environment_invalid`; run `pixi lock` with 0.81.0 or later.
@@ -58,6 +59,32 @@ volume's disk floor. Worker images follow the regular cache eviction policy.
 Project scope is based on the submitting project name and the existing
 fleet credential, which grants access to the queue. See
 [native isolation](native-isolation.md) for the host trust boundary.
+
+## Reuse Python builds from source
+
+Workers advertising `isolated_environment_builds: ready` prepare frozen
+`uv.lock` and requirements recipes before granting work. Pin registry
+requirements to exact versions with SHA-256 hashes. Use a full commit for
+Git or an explicit URL and SHA-256 for a source archive in
+`requirements.txt`. Public wheel images are shared. Private packages and
+source builds use a project and recipe identity. Jobs use attempt-owned
+copy-on-write views. The same rule applies to named Python locks used by
+an extension's main command or sidecars. Cache trim protects ordinary recipes
+and isolated images for each extension's most recently registered version,
+versions referenced by queued or running work, and versions that ran in a
+production attempt within the last seven days.
+
+The build can use system tools, read-only build tools, the network and a
+private writable volume. The worker reserves up to 16 GiB for the cold
+build volume above the disk floor, then checks headroom again before
+copying out the verified image. Linux uses bubblewrap and an ext4 backing
+file mounted with `fuse2fs`. The worker needs `mke2fs`, `fusermount3` and
+access to `/dev/fuse`. A missing tool such as `fuse2fs` appears by name in
+worker inventory and `myce status`. Install it on the worker's `PATH` and
+restart the worker to rerun the capability probe. macOS uses Seatbelt and a
+preallocated APFS disk image. Windows and workers without these facilities
+or a usable copy-on-write view use ordinary preparation. Placement prefers
+an eligible isolated route for the same variant.
 
 ## Discover CPU targets from locks
 

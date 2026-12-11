@@ -1,0 +1,94 @@
+package env
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"mycelium/v7/contract"
+)
+
+func TestPublicFrozenRequirementsShareAnImage(t *testing.T) {
+	r := pythonRequirements("example==1 --hash=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n")
+	if a, b := isolatedImageKey(r, "project-a"), isolatedImageKey(r, "project-b"); a == "" || a != b {
+		t.Fatalf("pinned public recipe has separate or missing image keys: %q, %q", a, b)
+	}
+}
+
+func TestUnfrozenRequirementsCannotSelectRetainedImage(t *testing.T) {
+	for _, line := range []string{"example>=1", "example==1", "example @ https://example.invalid/example-1.tar.gz", "example @ git+https://example.invalid/example@main"} {
+		if key := isolatedImageKey(pythonRequirements(line+"\n"), "project-a"); key != "" {
+			t.Errorf("%q selected retained image %s", line, key)
+		}
+	}
+}
+
+func pythonRequirements(lock string) contract.EnvironmentRecipe {
+	return contract.EnvironmentRecipe{LockFile: "requirements.txt", Python: "3.12",
+		Files: map[string][]byte{"requirements.txt": []byte(lock)}}
+}
+
+type buildAdmission struct {
+	contract.Sweeper
+	want uint64
+	err  error
+}
+
+func (*buildAdmission) Register(contract.Evictable) {}
+
+func (s *buildAdmission) Need(_ context.Context, _ string, want uint64) error {
+	s.want = want
+	return s.err
+}
+
+func TestColdIsolatedImageReservesStagingRoom(t *testing.T) {
+	sweep := &buildAdmission{err: errors.New("fixture has no room")}
+	c := newCacheAt(t.TempDir(), sweep, nil, nil)
+	recipe := contract.EnvironmentRecipe{Key: "isolated", ImageKey: "isolated"}
+	_, err := c.preparePublic(t.Context(), contract.EnvRequest{Recipe: recipe})
+	if !errors.Is(err, sweep.err) || sweep.want == 0 {
+		t.Fatalf("cold source build requested %d staging bytes, error %v", sweep.want, err)
+	}
+}
+
+func TestEvictedIsolatedImageRequiresPrewarm(t *testing.T) {
+	c := newCacheAt(t.TempDir(), nil, nil, nil)
+	recipe := contract.EnvironmentRecipe{Key: "isolated", ImageKey: "isolated"}
+	_, err := c.preparePublic(t.Context(), contract.EnvRequest{Recipe: recipe, CacheOnly: true, PrivateRoot: t.TempDir()})
+	var failure *contract.CauseError
+	if !errors.As(err, &failure) || failure.Cause.Code != contract.CauseEnvironmentNotReady {
+		t.Fatalf("evicted image must requeue for preparation, got %v", err)
+	}
+}
+
+func TestPythonLocksRefuseJobPaths(t *testing.T) {
+	for _, tc := range []struct {
+		name, contents string
+	}{
+		{"requirements.txt", "fixture @ file:///job/source\n"},
+		{"requirements.txt", "-r../job/requirements.txt\n"},
+		{"requirements.txt", "../job/archive.tar.gz\n"},
+		{"requirements.txt", "fixture @ git+file:///job/repo@main\n"},
+		{"uv.lock", "[[package]]\nsource = { directory = '../job/project' }\n"},
+		{"uv.lock", "[[package]]\nsource = { url = 'file:///job/wheel.whl' }\n"},
+	} {
+		r := contract.EnvironmentRecipe{LockFile: tc.name, Python: "3.12",
+			Files: map[string][]byte{tc.name: []byte(tc.contents), "pyproject.toml": []byte("[project]\n")}}
+		if len(LockFindings(r)) == 0 {
+			t.Errorf("local source accepted: %q", tc.contents)
+		}
+	}
+}
+
+func TestIsolatedImageKeyUsesProjectAndFrozenRecipe(t *testing.T) {
+	const digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	r := pythonRequirements("example @ https://example.invalid/example-1.tar.gz#sha256=" + digest + "\n")
+	key := isolatedImageKey(r, "project-a")
+	if key == "" || key == RecipeKey(r) || key == isolatedImageKey(r, "project-b") {
+		t.Fatal("isolated key must be distinct from the legacy key and from another project's key")
+	}
+	r.Files["requirements.txt"] = []byte("example @ https://example.invalid/example-2.tar.gz#sha256=" + digest + "\n")
+	if next := isolatedImageKey(r, "project-a"); next == "" || next == key {
+		t.Fatal("changing a frozen lock must change its image digest")
+	}
+}

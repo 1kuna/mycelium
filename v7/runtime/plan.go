@@ -3,6 +3,7 @@
 package runtime
 
 import (
+	"cmp"
 	"fmt"
 	"net"
 	"os"
@@ -31,10 +32,18 @@ type plan struct {
 	// LogStart is where this tree's output begins in the root's log, which
 	// earlier trees started in the same root (an environment build's steps)
 	// appended to first.
-	LogStart int64                        `json:"log_start,omitempty"`
-	Policy   policy                       `json:"policy"`
-	Overlay  *contract.EnvironmentOverlay `json:"environment_overlay,omitempty"`
-	Exe      string                       `json:"exe"`
+	LogStart        int64                         `json:"log_start,omitempty"`
+	Policy          policy                        `json:"policy"`
+	Overlay         *contract.EnvironmentOverlay  `json:"environment_overlay,omitempty"`
+	SidecarOverlays []contract.EnvironmentOverlay `json:"sidecar_overlays,omitempty"`
+	Exe             string                        `json:"exe"`
+}
+
+func (p *plan) overlays() []contract.EnvironmentOverlay {
+	if p.Overlay == nil {
+		return p.SidecarOverlays
+	}
+	return append([]contract.EnvironmentOverlay{*p.Overlay}, p.SidecarOverlays...)
 }
 
 type member struct {
@@ -49,6 +58,7 @@ type member struct {
 // policy is the one confinement description every platform enforces.
 type policy struct {
 	Sandbox           bool     `json:"sandbox"`
+	IsolatedBuild     bool     `json:"isolated_build,omitempty"`
 	PlainPayload      bool     `json:"plain_payload,omitempty"`
 	InputPaths        []string `json:"input_paths,omitempty"`
 	Network           bool     `json:"network"`
@@ -98,6 +108,7 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 	default:
 		return nil, fmt.Errorf("runtime: unknown isolation %q", s.Isolation)
 	}
+	sandbox = sandbox || s.IsolatedBuild
 	workdir := s.Workdir
 	if workdir == "" {
 		workdir = s.Dirs.Work
@@ -179,16 +190,20 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 	}
 
 	p := &plan{Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit, Cores: s.Cores, Background: s.Background, Exe: exe}
-	if s.EnvOverlay != nil {
-		view := s.EnvOverlay
+	for _, view := range (&plan{Overlay: s.EnvOverlay, SidecarOverlays: s.SidecarOverlays}).overlays() {
 		if !filepath.IsAbs(view.Image) || !filepath.IsAbs(view.Root) {
 			return nil, fmt.Errorf("runtime: invalid environment overlay paths")
 		}
-		image, root, scratch := canonical(view.Image), canonical(view.Root), canonical(s.Dirs.Scratch)
+		image, root, scratch := canonical(view.Image), canonical(view.Root), canonical(cmp.Or(s.OverlayRoot, s.Dirs.Scratch))
 		if root == scratch || !within(scratch, root) || within(canonical(s.Dirs.Root), image) || within(image, root) {
 			return nil, fmt.Errorf("runtime: invalid environment overlay paths")
 		}
-		p.Overlay = &contract.EnvironmentOverlay{Image: image, Root: root}
+		o := contract.EnvironmentOverlay{Image: image, Root: root}
+		if p.Overlay == nil {
+			p.Overlay = &o
+		} else {
+			p.SidecarOverlays = append(p.SidecarOverlays, o)
+		}
 	}
 	for _, sc := range s.Sidecars {
 		env := clone(base)
@@ -217,7 +232,7 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 
 	write := compact([]string{s.Dirs.Work, s.Dirs.Tmp, s.Dirs.Checkpoint, s.Dirs.Scratch})
 	readOnly := append(slices.Clone(s.ReadOnly), cfg.PublicImages)
-	pol := policy{Sandbox: sandbox, PlainPayload: s.PlainPayload, Network: s.Network, Write: canonicalAll(write), ReadOnly: canonicalAll(readOnly), Ports: policyPorts}
+	pol := policy{Sandbox: sandbox, IsolatedBuild: s.IsolatedBuild, PlainPayload: s.PlainPayload, Network: s.Network, Write: canonicalAll(write), ReadOnly: canonicalAll(readOnly), Ports: policyPorts}
 	for _, root := range pol.ReadOnly {
 		for _, w := range pol.Write {
 			if within(root, w) || within(w, root) {
@@ -226,7 +241,22 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 		}
 	}
 	read := append(slices.Clone(s.ReadRoots), s.ExecRoots...)
-	if sandbox {
+	if s.IsolatedBuild {
+		root := canonical(s.Dirs.Root)
+		if slices.ContainsFunc(pol.Write, func(path string) bool { return !within(root, path) || path == root }) {
+			return nil, fmt.Errorf("runtime: build may only write below its supervisor directory")
+		}
+		dataRoots := canonicalAll(compact(append(slices.Clone(cfg.Hide), cfg.StateRoot, cfg.BuildDataRoot)))
+		if slices.ContainsFunc(read, func(grant string) bool {
+			grant = canonical(grant)
+			return cfg.StateRoot != "" && within(canonical(cfg.StateRoot), grant) &&
+				!within(root, grant)
+		}) {
+			return nil, fmt.Errorf("runtime: isolated build cannot grant another attempt directory")
+		}
+		read = append(read, excludeHidden(canonicalAll(buildSystemRoots()), dataRoots)...)
+		read = append(read, exe, planPath(s.Dirs.Root))
+	} else if sandbox {
 		read = append(read, systemRoots(s.Network)...)
 		read = append(read, exe, planPath(s.Dirs.Root))
 	}
@@ -234,14 +264,24 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 	pol.InputPaths = canonicalAll(compact(s.InputPaths))
 	// Read grants are not in own: a hidden path inside one stays hidden.
 	own := append([]string{cfg.StateRoot, exe, planPath(s.Dirs.Root)}, pol.Write...)
-	if p.Overlay != nil {
-		own = append(own, p.Overlay.Image)
+	if s.IsolatedBuild {
+		// Only the current plan and writable build subtree may pierce these
+		// roots, even if the worker stores them under a system tool path.
+		own = append([]string{exe, planPath(s.Dirs.Root)}, pol.Write...)
 	}
-	pol.Hide = compact(append(hideTargets(canonicalAll(cfg.Hide), canonicalAll(own)), canonicalAll(compact(cfg.Credentials))...))
+	for _, view := range p.overlays() {
+		own = append(own, view.Image)
+	}
+	hidden := slices.Clone(cfg.Hide)
+	if s.IsolatedBuild {
+		hidden = append(hidden, cfg.StateRoot, cfg.BuildDataRoot)
+		own = append(own, s.ReadRoots...)
+	}
+	pol.Hide = compact(append(hideTargets(canonicalAll(compact(hidden)), canonicalAll(own)), canonicalAll(compact(cfg.Credentials))...))
 	if cfg.PrivateWheelCache != "" {
 		cache := canonical(cfg.PrivateWheelCache)
-		if !within(cache, canonical(s.Dirs.Root)) {
-			if p.Overlay != nil && within(cache, p.Overlay.Image) {
+		if !within(cache, canonical(s.Dirs.Root)) && !s.IsolatedBuild {
+			if slices.ContainsFunc(p.overlays(), func(o contract.EnvironmentOverlay) bool { return within(cache, o.Image) }) {
 				pol.PrivateWheelCache = cache
 			} else {
 				pol.Hide = append(pol.Hide, cache)

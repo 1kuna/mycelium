@@ -1,6 +1,25 @@
 package plan
 
-import "mycelium/v7/contract"
+import (
+	"slices"
+
+	"mycelium/v7/contract"
+)
+
+// The ordinary recipe remains eligible when the job has no isolated route
+// for that variant. A cold isolated route can prepare before a grant.
+func preferIsolatedRoutes(routes []*route) []*route {
+	isolated := map[int]bool{}
+	for _, r := range routes {
+		if r.v.UsesIsolatedImages() && r.ruled == "" && r.m.block == nil &&
+			(r.open() || r.block.Code == contract.ReasonWaitingForRoom) {
+			isolated[r.vi] = true
+		}
+	}
+	return slices.DeleteFunc(routes, func(r *route) bool {
+		return isolated[r.vi] && !r.v.UsesIsolatedImages()
+	})
+}
 
 // prewarm requests the best cold route before it can hold a fence or move
 // another job. One outstanding recipe per worker keeps builders serial.
@@ -31,7 +50,7 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 	switch {
 	case !m.Prewarm:
 		state.Detail = "waiting for the worker to support background preparation"
-	case r.diskBlocked || m.Sample.AtDiskFloor():
+	case r.preparationDiskBlocked():
 		state.Detail = "waiting for disk headroom"
 	}
 	p.out.Environments[j.v.ID] = state
@@ -52,25 +71,46 @@ func (p *pass) canChoosePreparation(r *route) bool {
 }
 
 func (p *pass) canPrepare(r *route) bool {
-	state := r.m.v.Environments[r.missing.Key]
-	return r.m.v.Prewarm && !r.diskBlocked && !r.m.v.Sample.AtDiskFloor() &&
-		contract.PreparationSlotAvailable(r.m.v.Environments, r.missing.Key) &&
-		(state.RetryAt == nil || !p.now.Before(*state.RetryAt)) &&
-		(state.State == contract.EnvironmentBuilding || r.m.v.Sample.FreeCPUs >= 1 && r.m.slack("ram", nil) > 0)
+	m := r.m
+	state := m.v.Environments[r.missing.Key]
+	if state.RetryAt != nil && p.now.Before(*state.RetryAt) {
+		return false
+	}
+	if !m.v.Prewarm || m.block != nil || r.preparationDiskBlocked() {
+		return false
+	}
+	if state.State == contract.EnvironmentBuilding {
+		return true
+	}
+	if m.slack("ram", nil) <= 0 {
+		return false
+	}
+	if active := contract.OtherPreparation(m.v.Environments, r.missing.Key); active != "" {
+		// Yield can free the CPU needed to admit the replacement.
+		return r.j.v.Class == "production" && p.s.Needed[active] != "production"
+	}
+	return m.v.Sample.FreeCPUs >= 1
+}
+
+func (r *route) preparationDiskBlocked() bool {
+	m := r.m
+	return r.diskBlocked || m.v.Sample.AtDiskFloor() ||
+		m.v.Environments[r.missing.Key].State != contract.EnvironmentBuilding && m.disk < clampBytes(r.missing.PreparationDisk(r.v.MinScratch))
 }
 
 func (p *pass) readyEnvironment(j *job, r *route) {
-	if r.v.PreparesBeforeGrant(j.v.Ephemeral, r.m.v) && r.v.MissingEnvironment(r.m.v.Ready) == nil {
+	if r.v.PreparesBeforeGrant(j.v.Ephemeral, r.m.v) && r.missing == nil {
 		p.out.Environments[j.v.ID] = contract.EnvironmentPreparation{Machine: r.m.v.ID, State: contract.EnvironmentReady}
 	}
 }
 
 func (p *pass) waitForEnvironment(j *job, r *route) {
+	if r.preparationDiskBlocked() {
+		m := r.m.v.ID
+		p.out.DiskNeed[m] = max(p.out.DiskNeed[m], r.missing.PreparationDisk(r.v.MinScratch))
+	}
 	if r.block != nil {
 		p.out.Reasons[j.v.ID] = *r.block
-		if r.diskBlocked {
-			p.out.DiskNeed[r.m.v.ID] = max(p.out.DiskNeed[r.m.v.ID], uint64(r.scratch))
-		}
 		return
 	}
 	state := p.out.Environments[j.v.ID]
@@ -87,7 +127,7 @@ func (p *pass) waitForEnvironment(j *job, r *route) {
 		p.out.Reasons[j.v.ID] = reason
 		return
 	}
-	reason := p.reason(contract.ReasonPreparing, r.m.v.ID, &by, "waiting for a cached environment before granting the device")
+	reason := p.reason(contract.ReasonPreparing, r.m.v.ID, &by, "waiting for a cached environment before granting the attempt")
 	reason.Clears, reason.Next = "the worker publishes the completed environment", "Mycelium prepares the environment"
 	p.out.Reasons[j.v.ID] = reason
 }

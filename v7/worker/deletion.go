@@ -51,7 +51,7 @@ func (w *worker) finishDeletion(a *attempt) {
 			receipt.Retained = []string{contract.RetainedPublicEnvironment, contract.RetainedPublicDownloads}
 		}
 		rec = record{Ref: a.ref, Session: w.session, Dirs: a.dirs, PrivateData: true,
-			PublicEnvironment: rec.PublicEnvironment, Deletion: receipt}
+			PublicEnvironment: rec.PublicEnvironment, RetainedImages: rec.RetainedImages, Deletion: receipt}
 		if !w.retryDeletion(a, func() error { return writeRecord(w.cfg.Node.StateRoot, rec) }) {
 			return
 		}
@@ -60,11 +60,21 @@ func (w *worker) finishDeletion(a *attempt) {
 		if !w.retryDeletion(a, func() error { return w.removeReleasedTree(a.dirs.Root) }) {
 			return
 		}
-		var retained, artifacts []string
+		var retained, artifacts, isolated []string
 		if !w.retryDeletion(a, func() error {
-			var err error
-			retained, artifacts, err = env.PublicRetention(filepath.Join(w.cfg.Node.CacheRoot, "environments"), rec.PublicEnvironment)
-			return err
+			retained, artifacts, isolated = nil, nil, nil
+			root := filepath.Join(w.cfg.Node.CacheRoot, "environments")
+			for _, key := range appendUnique(slices.Clone(rec.RetainedImages), []string{rec.PublicEnvironment}) {
+				scopes, ids, err := env.PublicRetention(root, key)
+				if err != nil {
+					return err
+				}
+				retained, artifacts = appendUnique(retained, scopes), appendUnique(artifacts, ids)
+				if env.IsolatedEnvironmentRetained(root, key) {
+					isolated = append(isolated, key)
+				}
+			}
+			return nil
 		}) {
 			return
 		}
@@ -73,8 +83,10 @@ func (w *worker) finishDeletion(a *attempt) {
 		receipt.Removed = []string{"attempt_tree", "custody_payload"}
 		receipt.Retained = appendUnique(slices.Clone(receipt.Retained), retained)
 		receipt.RetainedArtifacts = appendUnique(slices.Clone(receipt.RetainedArtifacts), artifacts)
+		receipt.IsolatedEnvironments = isolated
 		rec.Deletion = &receipt
 		rec.PublicEnvironment = ""
+		rec.RetainedImages = nil
 		if !w.retryDeletion(a, func() error { return writeRecord(w.cfg.Node.StateRoot, rec) }) {
 			return
 		}

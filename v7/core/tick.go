@@ -156,7 +156,7 @@ func (q *Queue) startMissed(w *txn, j *store.Job) bool {
 	if j.StartBy == nil || j.Starts > 0 || j.State != contract.StateQueued && j.State != contract.StateRunning {
 		return false
 	}
-	cutoff := *startBy(j, w.now)
+	cutoff := *q.startBy(j, w.now)
 	if !w.now.After(cutoff) {
 		return false
 	}

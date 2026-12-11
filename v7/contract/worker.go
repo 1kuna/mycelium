@@ -122,13 +122,14 @@ type EnvironmentView struct {
 // DeletionReceipt confirms removal of an attempt's local files and data-bearing
 // custody record. The queue keys it by attempt number in the job reply.
 type DeletionReceipt struct {
-	Machine           string           `json:"machine"`
-	At                time.Time        `json:"at"`
-	Removed           []string         `json:"removed"`
-	Retained          []string         `json:"retained,omitempty"`           // verified package caches outside the attempt's custody
-	RetainedArtifacts []string         `json:"retained_artifacts,omitempty"` // cache identities, without worker paths
-	EnvironmentView   *EnvironmentView `json:"environment_view,omitempty"`
-	Verified          bool             `json:"verified"`
+	Machine              string           `json:"machine"`
+	At                   time.Time        `json:"at"`
+	Removed              []string         `json:"removed"`
+	Retained             []string         `json:"retained,omitempty"`              // verified package caches outside the attempt's custody
+	RetainedArtifacts    []string         `json:"retained_artifacts,omitempty"`    // cache identities, without worker paths
+	IsolatedEnvironments []string         `json:"isolated_environments,omitempty"` // retained image digests built without access to attempts
+	EnvironmentView      *EnvironmentView `json:"environment_view,omitempty"`
+	Verified             bool             `json:"verified"`
 }
 
 // CheckinReply carries directives. Directives are idempotent by Ref.
@@ -152,23 +153,37 @@ type CheckinReply struct {
 }
 
 type EnvironmentPreparation struct {
-	Machine   string     `json:"machine,omitempty"`
-	State     string     `json:"state"`
-	Detail    string     `json:"detail,omitempty"`
-	RetryAt   *time.Time `json:"retry_at,omitempty"`
-	PrepareID string     `json:"prepare_id,omitempty"` // request that produced the reported build
-	Cause     *Cause     `json:"cause,omitempty"`      // absent for resource waits
+	Machine      string         `json:"machine,omitempty"`
+	State        string         `json:"state"`
+	Detail       string         `json:"detail,omitempty"`
+	RetryAt      *time.Time     `json:"retry_at,omitempty"`
+	BuildElapsed *time.Duration `json:"build_elapsed,omitempty"` // live build only, measured on the worker's clock
+	PrepareID    string         `json:"prepare_id,omitempty"`    // request that produced the reported build
+	Cause        *Cause         `json:"cause,omitempty"`         // absent for resource waits
 }
 
-// PreparationSlotAvailable reports whether the worker's serial builder can
-// work on key, including when it is already building that recipe.
-func PreparationSlotAvailable(reports map[string]EnvironmentPreparation, key string) bool {
+// OtherPreparation returns the recipe occupying the worker's serial builder
+// if it is different from the requested key.
+func OtherPreparation(reports map[string]EnvironmentPreparation, key string) string {
 	for active, report := range reports {
 		if active != key && report.State == EnvironmentBuilding {
-			return false
+			return active
 		}
 	}
-	return true
+	return ""
+}
+
+// EnvironmentBuildLimit bounds a background preparation, including downloads.
+const EnvironmentBuildLimit = 2 * time.Hour
+
+// EnvironmentBuildStagingBytes is the reserved size of a cold isolated build volume.
+const EnvironmentBuildStagingBytes = 16 << 30
+
+func (r *EnvironmentRecipe) PreparationDisk(scratch uint64) uint64 {
+	if r.IsolatedImage() {
+		return max(scratch, EnvironmentBuildStagingBytes)
+	}
+	return scratch
 }
 
 const (
@@ -240,7 +255,7 @@ type Launch struct {
 	CheckOnly        bool                     `json:"check_only,omitempty"` // an extension check job: run the check again and nothing else
 	StartBy          *time.Time               `json:"start_by,omitempty"`   // production: the command may not begin after this
 
-	CacheOnly         bool `json:"cache_only,omitempty"`         // this GPU grant cannot build missing recipes
+	CacheOnly         bool `json:"cache_only,omitempty"`         // this grant cannot build required shared recipes
 	RetainEnvironment bool `json:"retain_environment,omitempty"` // the ephemeral job uses a read-only public recipe
 }
 

@@ -849,6 +849,40 @@ func TestUpgradeDuringQualificationRetainsCustody(t *testing.T) {
 	}
 }
 
+func TestStoppedWorkerChecksExtensionSetupCustody(t *testing.T) {
+	state := t.TempDir()
+	dirs := attemptDirs(state, "job-1-1")
+	if err := os.MkdirAll(custodyDir(state), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRecord(state, record{Ref: ref1, Dirs: dirs}); err != nil {
+		t.Fatal(err)
+	}
+	views := environmentViewsRoot(dirs)
+	if err := os.MkdirAll(views, 0700); err != nil {
+		t.Fatal(err)
+	}
+	setup := contract.Custody{Leader: 42, Birth: "setup", Dirs: contract.AttemptDirs{Root: views}}
+	data, err := json.Marshal(setup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(views, ".myce-build-step.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, empty := range []bool{false, true} {
+		runner := &fakeRunner{exited: func(c contract.Custody) bool {
+			if c != setup {
+				t.Fatalf("checked another tree: %+v", c)
+			}
+			return empty
+		}}
+		if got, err := AttemptTreesExited(state, runner); err != nil || got != empty {
+			t.Fatalf("setup exited=%t: worker proof %t, %v", empty, got, err)
+		}
+	}
+}
+
 func TestUpgradeKeepsCustodyLockUntilReexec(t *testing.T) {
 	h := newHarness(t)
 	h.stop()

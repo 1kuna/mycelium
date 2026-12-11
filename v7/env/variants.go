@@ -61,6 +61,7 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 		r.PublicPackages = s.WorkerData == contract.WorkerDataEphemeral && publicPythonRecipe(r)
 		r.NodeLayerTargets = npmNodeLayerTargets(r)
 		r.Key = RecipeKey(r)
+		r.ImageKey = isolatedImageKey(r, s.Project)
 		if r.LockedWheels() {
 			refs, err := ProjectWheelFiles(r.LockFile, r.Files)
 			findings = append(findings, err, wheelRecipeFindings(r))
@@ -126,6 +127,9 @@ func LockFindings(r contract.EnvironmentRecipe) []error {
 	}
 	if (r.Backend == "" || r.Backend == "uv") && r.Python == "" {
 		findings = append(findings, invalid("job_environment_invalid", fmt.Sprintf("environment lock %q requires a Python version", r.LockFile)))
+	}
+	if (r.Backend == "" || r.Backend == "uv") && localLockSource(r) {
+		findings = append(findings, invalid("job_environment_invalid", "environment locks cannot refer to job or local filesystem paths"))
 	}
 	if r.Backend == "npm" {
 		for _, finding := range npmLockFindings(r) {
@@ -234,7 +238,11 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 		for _, name := range slices.Sorted(maps.Keys(ev.Environments)) {
 			r := withExtensionFiles(ev.Environments[name], e)
 			if r.LockedWheels() {
-				findings = append(findings, invalid("job_environment_invalid", "pylock.toml requires a project environment"))
+				refs, err := ProjectWheelFiles(r.LockFile, r.Files)
+				findings = append(findings, err, wheelRecipeFindings(r))
+				if len(refs) > 0 {
+					findings = append(findings, invalid("job_environment_invalid", "extension wheel plans require HTTPS wheels in the frozen recipe"))
+				}
 			}
 			findings = append(findings, LockFindings(r)...)
 		}
@@ -248,12 +256,15 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 		v.Shardable = v.Cards > 0 && n.GPU != nil && n.GPU.Shardable
 		if r, ok := ev.Environments[ev.Execution.Main.Environment]; ok {
 			r = extensionRecipe(r, e, t.Platform)
+			r.ImageKey = isolatedImageKey(r, s.Project)
 			v.Environment = &r
 		}
 		seen := map[string]bool{ev.Execution.Main.Environment: true, "": true}
 		for _, sc := range ev.Execution.Sidecars {
 			if r, ok := ev.Environments[sc.Environment]; ok && !seen[sc.Environment] {
-				v.SidecarEnvironments = append(v.SidecarEnvironments, extensionRecipe(r, e, t.Platform))
+				r = extensionRecipe(r, e, t.Platform)
+				r.ImageKey = isolatedImageKey(r, s.Project)
+				v.SidecarEnvironments = append(v.SidecarEnvironments, r)
 				seen[sc.Environment] = true
 			}
 		}
@@ -277,6 +288,9 @@ func extensionRecipe(r contract.EnvironmentRecipe, x *contract.Extension, platfo
 	// derive the current key for locked npm recipes.
 	if r.Key == "" || r.LockedNPM() {
 		r.Key = RecipeKey(r)
+	}
+	if r.LockedWheels() {
+		r.Key = publicRecipeKey(r)
 	}
 	return r
 }

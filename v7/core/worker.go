@@ -222,6 +222,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			}
 		}
 		if m != nil {
+			q.recordBuildProgress(w, rec, c, m.period)
 			q.admitStarts(w, m, rec.Inventory, c, &reply)
 		}
 		if !q.settlePreparation(w, rec, c) {
@@ -263,7 +264,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	}
 	reply.CustodyProofs = true
 	m.period = reply.Period
-	reply.Off, reply.Leaving, reply.Needed, reply.Tools = m.rec.Off, m.rec.Leaving, q.neededKeys(), q.tools()
+	reply.Off, reply.Leaving, reply.Needed, reply.Tools = m.rec.Off, m.rec.Leaving, q.neededKeys(true), q.tools()
 	if reply.PrepareKey != "" {
 		reply.Period, m.period = busyPeriod, busyPeriod
 	}
@@ -305,7 +306,8 @@ func (q *Queue) missingLedger(c contract.Checkin, reports map[string]contract.At
 
 func sameEnvironments(a, b map[string]contract.EnvironmentPreparation) bool {
 	return maps.EqualFunc(a, b, func(x, y contract.EnvironmentPreparation) bool {
-		return x.State == y.State && x.Detail == y.Detail && x.PrepareID == y.PrepareID && reflect.DeepEqual(x.RetryAt, y.RetryAt)
+		return x.State == y.State && x.Detail == y.Detail && x.PrepareID == y.PrepareID &&
+			reflect.DeepEqual(x.RetryAt, y.RetryAt) && reflect.DeepEqual(x.BuildElapsed, y.BuildElapsed)
 	})
 }
 
@@ -370,6 +372,7 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 		rec = w.machine(c.Machine)
 		switch {
 		case c.Session != rec.Session:
+			q.endBuildWaits(w, rec)
 			rec.Leaving, rec.Previous, rec.Preparation = false, nil, nil
 			if m.succeeds(c.PreviousSession) {
 				rec.Previous = append(slices.Clone(m.rec.Previous), m.rec.Session)
@@ -593,6 +596,7 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 // deliver them. Reconciliation and first offer share one custody write.
 func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contract.Checkin, reply *contract.CheckinReply) {
 	pending := map[contract.AttemptRef]bool{}
+	mv := &contract.MachineView{Inventory: inv, PublicEnvironments: c.PublicEnvironments}
 	var starts []contract.Directive
 	reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
 		if d.Action != contract.ActStart {
@@ -642,7 +646,8 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 			}
 			continue
 		}
-		if a.Unsent && d.Launch.CacheOnly && d.Launch.Variant.MissingEnvironment(c.Ready) != nil {
+		if a.Unsent && d.Launch.CacheOnly &&
+			d.Launch.Variant.MissingBeforeGrant(d.Launch.WorkerData == contract.WorkerDataEphemeral, mv, c.Ready) != nil {
 			wa := w.attempt(id)
 			wa.Released = true
 			q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "environment", Code: contract.CauseEnvironmentNotReady}, nil)
@@ -945,7 +950,7 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time) {
 	}
 	a.StartedAt = tptr(w.now)
 	j := w.job(a.Ref.Job)
-	late := j.Starts == 0 && j.StartBy != nil && at.After(*startBy(j, w.now))
+	late := j.Starts == 0 && j.StartBy != nil && at.After(*q.startBy(j, w.now))
 	j.Starts++
 	j.Refused = maps.Clone(j.Refused)
 	delete(j.Refused, a.Machine)
@@ -957,6 +962,7 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time) {
 
 // launch is everything the worker needs to run one attempt.
 func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *contract.MachineView) contract.Launch {
+	v = v.ForInventory(mv.Inventory)
 	s := j.Spec
 	l := contract.Launch{
 		Ref: a.Ref, Project: s.Project, Class: s.Class, Command: s.Run.Command, Workdir: s.Run.Workdir, Env: s.Run.Env,
@@ -973,7 +979,7 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		l.Command, l.Workdir, l.Env, l.Sidecars = e.Main.Command, e.Main.Workdir, e.Main.Env, e.Sidecars
 	}
 	if j.StartBy != nil && j.Starts == 0 {
-		l.StartBy = startBy(j, q.clock.Now())
+		l.StartBy = q.startBy(j, q.clock.Now())
 	}
 	ephemeral := s.WorkerData == contract.WorkerDataEphemeral
 	l.RetainEnvironment = ephemeral && v.RetainsPublicEnvironment(mv)
@@ -1033,6 +1039,7 @@ func (q *Queue) interruption(m *machine) time.Duration {
 // arrives. These refusals do not charge the job or the route for that race.
 var placementState = map[string]bool{
 	"device_busy": true, "device_unavailable": true, contract.CauseDarwinJobAccountUnavailable: true,
+	contract.CauseEnvironmentNotReady: true,
 }
 
 // deterministic are the launch refusals a rerun on the same machine meets

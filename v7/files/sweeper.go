@@ -91,7 +91,7 @@ func (s *sweeper) sweep(ctx context.Context, volume string, enough func(free, to
 	devices := map[string]uint64{}
 	for _, owner := range owners {
 		for _, e := range owner.Entries() {
-			if _, held := needed[e.Key]; e.InUse || held {
+			if e.InUse || protectedEntry(needed, e) {
 				continue
 			}
 			d, ok := devices[e.Volume]
@@ -126,7 +126,7 @@ func (s *sweeper) sweep(ctx context.Context, volume string, enough func(free, to
 			return err
 		}
 		s.mu.RLock()
-		_, held := s.needed[c.entry.Key]
+		held := protectedEntry(s.needed, c.entry)
 		s.mu.RUnlock()
 		if held {
 			continue
@@ -143,4 +143,10 @@ func (s *sweeper) sweep(ctx context.Context, volume string, enough func(free, to
 		return fail("disk", "storage_full", "", errors.Join(append(failed, ErrNoRoom)...))
 	}
 	return errors.Join(failed...)
+}
+
+func protectedEntry(needed map[string]string, e contract.CacheEntry) bool {
+	_, exact := needed[e.Key]
+	_, registered := needed[e.ProtectionKey]
+	return exact || e.ProtectionKey != "" && registered
 }

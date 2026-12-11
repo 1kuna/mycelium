@@ -55,6 +55,7 @@ type Config struct {
 	// PrivateWheelCache stays hidden from payloads. An overlay lends only
 	// the selected image to its attempt's mount namespace.
 	PrivateWheelCache string
+	BuildDataRoot     string // worker data that an isolated build may never read
 	// EnvironmentCache is the worker-managed cache protected by Darwin ACLs.
 	EnvironmentCache string
 	// EnvironmentEntryParents contain the published environment trees. The
@@ -109,6 +110,10 @@ func (r *Runner) ProtectsPublicImages() bool {
 
 func (r *Runner) ProtectsWheelImages() bool {
 	return r.cfg.PrivateWheelCache != "" && r.ProtectsPublicImages()
+}
+
+func (r *Runner) IsolatesBuilds() bool {
+	return r.init() == nil && r.host.protectsPublicImages()
 }
 
 // Sandboxes names the confiners this host's runner uses, for the inventory.

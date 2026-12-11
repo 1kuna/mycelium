@@ -35,10 +35,12 @@ func (p *pass) place(j *job) {
 		return
 	}
 	p.blockedHere(j, routes)
+	routes = preferIsolatedRoutes(routes)
 	open := gateShared(routes)
 	var cold []*route
 	for _, r := range routes {
-		if r.missing != nil && r.ruled == "" && r.m.block == nil && (r.open() || r.block.Code == contract.ReasonWaitingForRoom) {
+		if r.missing != nil && r.ruled == "" &&
+			r.m.block == nil && (r.open() || r.block.Code == contract.ReasonWaitingForRoom) {
 			cold = append(cold, r)
 		}
 	}

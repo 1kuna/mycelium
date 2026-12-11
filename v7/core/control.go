@@ -174,7 +174,7 @@ func (q *Queue) pauseJob(id string, r contract.PauseJobRequest) (string, error) 
 // queued ones pause with it now, and requeue pauses any that return later.
 // Its live pieces are in memory; finished ones are never read.
 func (q *Queue) pause(w *txn, j *store.Job, p contract.JobPause) {
-	endStartWait(j, w.now) // the pause takes over; resume moves the deadline on by it
+	q.endStartWait(j, w.now) // the pause takes over; resume moves the deadline on by it
 	j.State, j.Pause, j.PausedAt = contract.StatePaused, &p, tptr(w.now)
 	j.PauseRevision++
 	w.note(j.ID, "paused: "+p.Reason)
@@ -262,6 +262,7 @@ func (q *Queue) Leave(ctx context.Context, machine string, now bool) (bool, erro
 		// Forget the inventory only. Any surviving reservation still
 		// belongs to this ID and needs exact release if it ever returns.
 		err := q.tx(func(w *txn) error {
+			q.endBuildWaits(w, &q.machines[machine].rec)
 			w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Delete(store.Machines, machine) })
 			w.kick = true
 			return nil

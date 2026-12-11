@@ -68,7 +68,7 @@ func (q *Queue) planPass() error {
 // snapshot builds the planner's input from memory. The caller holds q.mu.
 func (q *Queue) snapshot() contract.Snapshot {
 	now := q.clock.Now()
-	s := contract.Snapshot{Now: now, Policy: q.policy, Usage: map[string]float64{}}
+	s := contract.Snapshot{Now: now, Policy: q.policy, Usage: map[string]float64{}, Needed: q.neededKeys(false)}
 	for p, u := range q.usage {
 		s.Usage[p] = decay(u, now).Seconds
 	}
@@ -200,7 +200,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	s := j.Spec
 	v := contract.JobView{
 		ID: j.ID, Project: s.Project, Class: s.Class, State: j.State, Queued: j.Queued, Deadline: s.Deadline,
-		StartBy: startBy(j, q.clock.Now()), GiveUpAt: s.GiveUpAt, Front: j.Front, Work: q.work(j), MemoryWork: memoryWork(j), Variants: q.variants[j.ID],
+		StartBy: q.startBy(j, q.clock.Now()), GiveUpAt: s.GiveUpAt, Front: j.Front, Work: q.work(j), MemoryWork: memoryWork(j), Variants: q.variants[j.ID],
 		Inputs: q.inputKeys(j), Excluded: s.ExcludedMachines, Resumable: s.Resumable, Preemptible: s.Preemptible, Refused: j.Refused,
 		PlannedStops: j.PlannedStops, LastPlannedStop: j.LastPlannedStop, Running: running,
 		Ready:     s.After == nil || j.Dependency != nil && j.Dependency.State == "ready",
@@ -336,14 +336,7 @@ func (q *Queue) apply(p contract.Plan) error {
 				continue // only a relative window, until the command starts
 			}
 			cur := w.jobOr(id)
-			building := p.Environments[id].State == contract.EnvironmentBuilding
-			wait := cur.State == contract.StateQueued && cur.CancelledAt == nil && (building || capacityWait(p.Reasons[id].Code))
-			switch {
-			case wait && cur.StartWait == nil:
-				w.job(id).StartWait = tptr(w.now)
-			case !wait && cur.StartWait != nil:
-				endStartWait(w.job(id), w.now)
-			}
+			q.updateStartWait(w, cur, p)
 		}
 		return nil
 	})
@@ -351,6 +344,28 @@ func (q *Queue) apply(p contract.Plan) error {
 		q.plan = p
 	}
 	return err
+}
+
+func (q *Queue) updateStartWait(w *txn, j *store.Job, p contract.Plan) {
+	if j == nil {
+		return
+	}
+	state := p.Environments[j.ID].State
+	var build *store.BuildWait
+	if j.State == contract.StateQueued && j.CancelledAt == nil {
+		build = q.activeBuildWait(w, p, j)
+	}
+	wait := j.State == contract.StateQueued && j.CancelledAt == nil &&
+		(build != nil || (state == "" || state == contract.EnvironmentReady) && capacityWait(p.Reasons[j.ID].Code))
+	sameBuild := build == nil && j.StartBuildWait == nil || build != nil && j.StartBuildWait != nil && *build == *j.StartBuildWait
+	if j.StartWait != nil && (!wait || !sameBuild) {
+		j = w.job(j.ID)
+		q.endStartWait(j, w.now)
+	}
+	if wait && j.StartWait == nil && !w.now.After(*j.StartBy) {
+		j = w.job(j.ID)
+		j.StartWait, j.StartBuildWait = tptr(w.now), build
+	}
 }
 
 // producer is the job a waiting consumer's `after:` names: one piece of a
@@ -370,10 +385,18 @@ func (q *Queue) producer(j *store.Job) string {
 	return a.Job
 }
 
-// neededKeys reads the current holders at check-in, including submissions
-// the planner has yet to see. An extension can be referenced by a production
-// release outside the queue, so registration itself protects its recipes.
-func (q *Queue) neededKeys() map[string]string {
+const extensionProductionRetention = 7 * 24 * time.Hour
+
+func (q *Queue) recordExtensionUse(digest string, at time.Time) {
+	if digest != "" && at.After(q.extensionUse[digest]) {
+		q.extensionUse[digest] = at
+	}
+}
+
+// neededKeys ranks live cache demand. For trimming, protect full extension
+// registrations too, including versions a production release can still use
+// outside the queue.
+func (q *Queue) neededKeys(protectRegistered bool) map[string]string {
 	rank := func(class string) int {
 		switch class {
 		case "production":
@@ -391,9 +414,24 @@ func (q *Queue) neededKeys() map[string]string {
 			out[key] = class
 		}
 	}
+	protected := map[string]bool{}
+	if protectRegistered {
+		for _, digest := range q.latestExt {
+			protected[digest] = true
+		}
+		cutoff := q.clock.Now().Add(-extensionProductionRetention)
+		for digest, at := range q.extensionUse {
+			if at.After(cutoff) {
+				protected[digest] = true
+			}
+		}
+	}
 	for _, j := range q.jobs {
 		if j.State != contract.StateQueued && j.State != contract.StateRunning && j.State != contract.StateStopping {
 			continue
+		}
+		if protectRegistered && j.Spec.ExtensionDigest != "" {
+			protected[j.Spec.ExtensionDigest] = true
 		}
 		for _, k := range q.inputKeys(j) {
 			need(k, j.Spec.Class)
@@ -401,16 +439,21 @@ func (q *Queue) neededKeys() map[string]string {
 		for _, v := range q.variants[j.ID] {
 			if v.Environment != nil {
 				need(v.Environment.Key, j.Spec.Class)
+				need(v.Environment.ImageKey, j.Spec.Class)
 			}
 			for _, recipe := range v.SidecarEnvironments {
 				need(recipe.Key, j.Spec.Class)
+				need(recipe.ImageKey, j.Spec.Class)
 			}
 		}
 	}
-	for _, extension := range q.exts {
-		for _, variant := range extension.Variants {
+	for digest := range protected {
+		for _, variant := range q.exts[digest].Variants {
 			for _, recipe := range variant.Environments {
 				need(recipe.Key, "production")
+				if recipe.Key != "" {
+					need(contract.RegisteredImageProtection(recipe.Key), "production")
+				}
 			}
 		}
 	}

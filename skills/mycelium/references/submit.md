@@ -94,7 +94,12 @@ declare weights as `model_snapshots`, and run a server as a native sidecar
 
 ### Prebuilt Python wheels
 
-For shared Python preparation, pin each requirements entry by version and SHA-256 or include verified public wheels in `uv.lock`. Check `environment_view.reason` in job status if the worker uses ordinary preparation.
+Use `uv.lock` with `pyproject.toml` or a frozen `requirements.txt`. Pin Git
+dependencies to full commits and use a SHA-256 pin on each archive. In
+`requirements.txt`, use an explicit archive URL for a source distribution.
+Workers with isolated build support prepare frozen recipes before a grant.
+Source builds and private packages reuse images within the project. Public
+wheel recipes use shared images.
 
 Upload each private wheel once using the same project name as the job.
 

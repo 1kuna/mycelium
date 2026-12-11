@@ -60,8 +60,9 @@ type Inventory struct {
 	SliceGB     float64         `json:"slice_gb,omitempty"`    // interactive: the RAM it lends at most
 	SliceCores  float64         `json:"slice_cores,omitempty"` // interactive: the CPU cores it lends at most
 
-	WheelImages bool `json:"wheel_images,omitempty"` // supports explicit wheel images and hides project caches from other jobs
-	ProjectNPM  bool `json:"project_npm,omitempty"`  // worker supports the current locked npm cache and project links
+	WheelImages               bool   `json:"wheel_images,omitempty"`                // supports explicit wheel images and hides project caches from other jobs
+	IsolatedEnvironmentBuilds string `json:"isolated_environment_builds,omitempty"` // ready, or the reason this worker cannot retain isolated builds
+	ProjectNPM                bool   `json:"project_npm,omitempty"`                 // worker supports the current locked npm cache and project links
 
 	DarwinJobSlots int `json:"darwin_job_slots,omitempty"` // provisioned plain-job accounts
 }
@@ -431,6 +432,36 @@ func (v Variant) SharedGPUEnvironment() bool {
 	return v.Cards > 0 && (v.Environment != nil && v.Environment.Key != "" || len(v.SidecarEnvironments) > 0)
 }
 
+// ForInventory selects a cache identity only when the worker proved its
+// build and view capabilities. The alternate identity cannot match an old
+// ordinary environment on a worker that just acquired those capabilities.
+func (v Variant) ForInventory(inv Inventory) Variant {
+	if inv.IsolatedEnvironmentBuilds != "ready" {
+		return v
+	}
+	if v.Environment != nil {
+		selected := v.Environment.SelectImage()
+		v.Environment = &selected
+	}
+	v.SidecarEnvironments = slices.Clone(v.SidecarEnvironments)
+	for i := range v.SidecarEnvironments {
+		v.SidecarEnvironments[i] = v.SidecarEnvironments[i].SelectImage()
+	}
+	return v
+}
+
+func (v Variant) UsesWheelImages() bool {
+	return v.Environment.LockedWheels() || slices.ContainsFunc(v.SidecarEnvironments, func(r EnvironmentRecipe) bool {
+		return r.LockedWheels()
+	})
+}
+
+func (v Variant) UsesIsolatedImages() bool {
+	return v.Environment.IsolatedImage() || slices.ContainsFunc(v.SidecarEnvironments, func(r EnvironmentRecipe) bool {
+		return r.IsolatedImage()
+	})
+}
+
 // RetainsPublicEnvironment requires a worker that can expose the public
 // recipe read-only, including when the job runs without a full sandbox.
 func (v Variant) RetainsPublicEnvironment(m *MachineView) bool {
@@ -442,7 +473,29 @@ func (v Variant) RetainsPublicEnvironment(m *MachineView) bool {
 }
 
 func (v Variant) PreparesBeforeGrant(ephemeral bool, m *MachineView) bool {
-	return v.SharedGPUEnvironment() && (!ephemeral || v.Environment.LockedWheels() || v.RetainsPublicEnvironment(m))
+	return v.UsesIsolatedImages() || v.UsesWheelImages() ||
+		v.SharedGPUEnvironment() && (!ephemeral || v.RetainsPublicEnvironment(m))
+}
+
+func (v Variant) MissingBeforeGrant(ephemeral bool, m *MachineView, ready []string) *EnvironmentRecipe {
+	if !v.PreparesBeforeGrant(ephemeral, m) {
+		return nil
+	}
+	if !ephemeral || !(v.UsesIsolatedImages() || v.UsesWheelImages()) {
+		return v.MissingEnvironment(ready)
+	}
+	missingImage := func(r *EnvironmentRecipe) bool {
+		return (r.LockedWheels() || r.IsolatedImage()) && !slices.Contains(ready, r.Key)
+	}
+	if missingImage(v.Environment) {
+		return v.Environment
+	}
+	for i := range v.SidecarEnvironments {
+		if r := &v.SidecarEnvironments[i]; missingImage(r) {
+			return r
+		}
+	}
+	return nil
 }
 
 // VariantKey is the stable variant identity: "os/arch/platform/cards".
@@ -501,6 +554,7 @@ type Snapshot struct {
 	Jobs     []JobView // queued, running, stopping and paused jobs
 	Policy   Policy
 	Usage    map[string]float64 // project -> decayed slot-seconds (24 h half-life)
+	Needed   map[string]string  `json:",omitempty"` // referenced cache key -> highest work class
 }
 
 type MachineView struct {

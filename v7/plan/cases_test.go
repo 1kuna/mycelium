@@ -1163,3 +1163,53 @@ func TestDarwinJobSlotsAreSharedByPlainAttemptsOnly(t *testing.T) {
 		t.Fatalf("a repaired account should allow the waiting plain job: %+v", p.Starts)
 	}
 }
+
+func TestExtensionPrewarmsBothNamedImagesBeforeGrant(t *testing.T) {
+	m := node("worker", 8, 32)
+	m.Prewarm = true
+	m.Inventory.IsolatedEnvironmentBuilds = "ready"
+	j := cpuJob("extension", 2, 4)
+	j.Ephemeral = true
+	v := &j.Variants[0]
+	v.Extension = "extension-digest"
+	v.Environment = &contract.EnvironmentRecipe{Key: "main-ordinary", ImageKey: "main-isolated"}
+	v.SidecarEnvironments = []contract.EnvironmentRecipe{{Key: "sidecar-ordinary", ImageKey: "sidecar-isolated"}}
+	// Legacy Ready entries must not satisfy the isolated environment.
+	m.Ready = []string{"main-ordinary", "sidecar-ordinary"}
+	for _, key := range []string{"main-isolated", "sidecar-isolated"} {
+		p := planChecked(t, snapshot([]contract.MachineView{m}, j))
+		if st, prep := startOf(p, j.ID), p.Prewarm[m.ID]; st != nil || prep == nil || prep.Key != key {
+			t.Fatalf("want prewarm %q before grant, start=%+v prewarm=%+v", key, st, prep)
+		}
+		m.Ready = append(m.Ready, key)
+	}
+	p := planChecked(t, snapshot([]contract.MachineView{m}, j))
+	if st := startOf(p, j.ID); st == nil || p.Prewarm[m.ID] != nil {
+		t.Fatalf("want a grant only after both images are ready, start=%+v prewarm=%+v", st, p.Prewarm)
+	}
+	m.Ready = slices.Delete(m.Ready, len(m.Ready)-1, len(m.Ready))
+	p = planChecked(t, snapshot([]contract.MachineView{m}, j))
+	if st, prep := startOf(p, j.ID), p.Prewarm[m.ID]; st != nil || prep == nil || prep.Key != "sidecar-isolated" {
+		t.Fatalf("eviction must withdraw the grant, start=%+v prewarm=%+v", st, prep)
+	}
+}
+
+func TestSourceRecipePrefersColdIsolatedWorker(t *testing.T) {
+	legacy := node("legacy", 8, 32)
+	capable := node("capable", 8, 32)
+	capable.Inventory.IsolatedEnvironmentBuilds, capable.Prewarm = "ready", true
+	j := cpuJob("source recipe", 2, 4)
+	j.Ephemeral = true
+	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "ordinary", ImageKey: "isolated"}
+	p := planChecked(t, snapshot([]contract.MachineView{legacy, capable}, j))
+	if st, prep := startOf(p, j.ID), p.Prewarm[capable.ID]; st != nil || prep == nil || prep.Key != "isolated" {
+		t.Fatalf("must request the isolated image first: start=%+v preparation=%+v", st, prep)
+	}
+	capable.Ready = []string{"isolated"}
+	if st := startOf(planChecked(t, snapshot([]contract.MachineView{legacy, capable}, j)), j.ID); st == nil || st.Machine != capable.ID {
+		t.Fatalf("must use the prepared image: %+v", st)
+	}
+	if st := startOf(planChecked(t, snapshot([]contract.MachineView{legacy}, j)), j.ID); st == nil || st.Machine != legacy.ID {
+		t.Fatalf("standalone older worker should retain its ordinary route: %+v", st)
+	}
+}

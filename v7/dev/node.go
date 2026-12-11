@@ -324,7 +324,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	if runner == nil {
 		hidden, credentials := hiddenPaths(home, n)
 		runner = runtime.New(runtime.Config{StateRoot: n.StateRoot, Installed: cfg.Installed && !n.Personal, Slice: n.Slice, Hide: hidden, Credentials: credentials,
-			PublicImages: env.PublicImageRoot(environments), PrivateWheelCache: projectWheels, EnvironmentCache: environments,
+			PublicImages: env.PublicImageRoot(environments), PrivateWheelCache: projectWheels, EnvironmentCache: environments, BuildDataRoot: n.CacheRoot,
 			EnvironmentEntryParents: env.EnvironmentEntryParents(environments)})
 	}
 	sweeper := files.NewSweeper()

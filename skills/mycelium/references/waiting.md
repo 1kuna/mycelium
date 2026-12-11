@@ -102,9 +102,13 @@ deadline and age, and projects share by recent use and policy weight. Order
 your own work with `after:` and the right class.
 
 Production must start within its start window (`start_window`, default 150 s,
-at most 1 h; or an absolute `start_by`). Waiting for busy capacity, or for a
-host or card an operator turned off, pauses the window; `start_by` and
-`give_up_at` never pause. Infrastructure interruptions requeue it at most
+at most 1 h, or an absolute `start_by`). Waiting for busy capacity or a
+host or card an operator turned off pauses the relative window. A required
+background build pauses it while the worker is running its installer and
+reporting progress, up to two hours from the queue's preparation offer.
+Waiting for a build slot, disk headroom or a retry
+consumes the window. `start_by` and `give_up_at` never pause.
+Infrastructure interruptions requeue it at most
 twice; its own failures don't retry. Other classes fail at the third
 infrastructure loss.
 
@@ -118,6 +122,9 @@ infrastructure loss.
 - `release_confirmed: true`: the attempt provably released its machine.
   Absent is not proof.
 - `extension` (`name`, `version`, `digest`): the registered extension it runs.
+- `environment_preparation`: the worker preparing the next missing recipe
+  and its state. A route needs its main and sidecar images ready before it
+  can receive a grant.
 - `memory_attempts[]`, one per attempt in order:
   - `memory_peak`: `host_gb`, `device_gb`, `pools_gb` per pool, and
     `combined_host_gb` on unified memory. Declare from these.
