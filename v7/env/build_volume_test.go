@@ -54,7 +54,7 @@ func TestIsolatedPublishRejectsOversizedSparseFile(t *testing.T) {
 	if err := os.Truncate(name, isolatedStagingBytes+1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := isolatedPublishBytes(t.Context(), image); err == nil {
+	if _, err := isolatedPublishBytes(t.Context(), image, isolatedStagingBytes); err == nil {
 		t.Fatal("copy admitted a file larger than the staging budget")
 	}
 }

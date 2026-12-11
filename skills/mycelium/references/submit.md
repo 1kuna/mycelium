@@ -94,11 +94,12 @@ declare weights as `model_snapshots`, and run a server as a native sidecar
 
 ### Prebuilt Python wheels
 
-Use `uv.lock` with `pyproject.toml` for a Python environment with source
-dependencies. Pin Git dependencies to full commits and source archives by
-SHA-256. Locks cannot refer to local job files. Workers with isolated build
-support prepare the frozen recipe before a grant and reuse its image within
-the project. A wheel plan containing only public wheels uses a shared image.
+Use `uv.lock` with `pyproject.toml` or a frozen `requirements.txt`. Pin Git
+dependencies to full commits and use a SHA-256 pin on each archive. In
+`requirements.txt`, use an explicit archive URL for a source distribution.
+Workers with isolated build support prepare frozen recipes before a grant.
+Source builds and private packages reuse images within the project. Public
+wheel recipes use shared images.
 
 Upload each private wheel once using the same project name as the job.
 

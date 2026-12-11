@@ -62,15 +62,24 @@ fleet credential, which grants access to the queue. See
 
 ## Reuse Python builds from source
 
-Workers advertising `isolated_environment_builds: ready` prepare
-`uv.lock` and pinned requirements before granting work. The build uses a
-private writable directory, system tools, read-only build tools and the
-network. The worker publishes the completed environment under a project and
-recipe identity. Jobs use attempt-owned copy-on-write views. The same rule
-applies to named Python locks used by an extension's main command or sidecars.
-Linux uses bubblewrap and macOS uses Seatbelt. Windows, Linux hosts without
-bubblewrap and workers without a usable copy-on-write view retain their
-ordinary preparation behavior.
+Workers advertising `isolated_environment_builds: ready` prepare frozen
+`uv.lock` and requirements recipes before granting work. Pin registry
+requirements to exact versions with SHA-256 hashes. Use a full commit for
+Git or an explicit URL and SHA-256 for a source archive in
+`requirements.txt`. Public wheel images are shared. Private packages and
+source builds use a project and recipe identity. Jobs use attempt-owned
+copy-on-write views. The same rule applies to named Python locks used by
+an extension's main command or sidecars.
+
+The build can use system tools, read-only build tools, the network and a
+private writable volume. The worker reserves up to 16 GiB for the cold
+build volume above the disk floor, then checks headroom again before
+copying out the verified image. Linux uses bubblewrap and an ext4 backing
+file mounted with `fuse2fs`. The worker needs `mke2fs`, `fusermount3` and
+access to `/dev/fuse`. macOS uses Seatbelt and a preallocated APFS disk
+image. Windows and workers without these facilities or a usable
+copy-on-write view use ordinary preparation. Placement prefers an
+eligible isolated route for the same variant.
 
 ## Discover CPU targets from locks
 

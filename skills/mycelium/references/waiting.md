@@ -102,9 +102,11 @@ deadline and age, and projects share by recent use and policy weight. Order
 your own work with `after:` and the right class.
 
 Production must start within its start window (`start_window`, default 150 s,
-at most 1 h; or an absolute `start_by`). Waiting for busy capacity, a
-host or card an operator turned off, or required background environment
-preparation pauses the window. `start_by` and `give_up_at` never pause.
+at most 1 h, or an absolute `start_by`). Waiting for busy capacity or a
+host or card an operator turned off pauses the relative window. A required
+background build pauses it while the worker is running its installer and
+reporting progress. Waiting for a build slot, disk headroom or a retry
+consumes the window. `start_by` and `give_up_at` never pause.
 Infrastructure interruptions requeue it at most
 twice; its own failures don't retry. Other classes fail at the third
 infrastructure loss.

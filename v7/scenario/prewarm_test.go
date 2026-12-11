@@ -2,6 +2,7 @@ package scenario
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -211,5 +212,52 @@ func TestPreparationTimeoutSpendsOneRetry(t *testing.T) {
 	if got := f.job(j.ID); got.State != contract.StateQueued || got.InfrastructureRetries != 1 || got.Attempt != 0 {
 		t.Fatalf("expected one infrastructure retry from the receipt: state=%s retries=%d attempts=%d",
 			got.State, got.InfrastructureRetries, got.Attempt)
+	}
+}
+
+func TestExtensionPrewarmsEveryNamedSourceImageBeforeGrant(t *testing.T) {
+	host := cpuBox
+	host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}
+	f := newFleet(t, host)
+	m := f.machine("cpu-a")
+	ext := contract.Extension{Files: map[string][]byte{
+		"extension.yaml": []byte(`
+name: source-fixture
+version: "1"
+purpose: test preparation of both environments
+variants:
+  - target: {os: linux, arch: amd64, platform: cpu}
+    environments:
+      main: {lock_file: main/requirements.txt, python: "3.12"}
+      side: {lock_file: side/requirements.txt, python: "3.12"}
+    execution:
+      main: {command: [true-command], environment: main}
+      sidecars:
+        - {name: companion, command: [side-command], environment: side}
+`),
+		"main/requirements.txt": []byte("example @ git+https://example.invalid/repository@0123456789abcdef0123456789abcdef01234567\n"),
+		"side/requirements.txt": []byte("companion @ https://example.invalid/companion.tar.gz#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"),
+	}}
+	var registered contract.Extension
+	if err := f.c.Call(f.ctx, http.MethodPost, "/api/extensions", ext, &registered); err != nil {
+		t.Fatal(err)
+	}
+	s := contract.Spec{Name: "named source environments", Project: "example", Extension: "source-fixture@1", WorkerData: contract.WorkerDataEphemeral}
+	j := f.submit(s)
+	for _, lock := range []string{"example @ git+", "companion @ https:"} {
+		f.until("offer the next isolated recipe", func() bool { return m.reply.Recipe != nil })
+		assertPreparation(t, f.job(j.ID), contract.EnvironmentPending)
+		recipe := m.reply.Recipe
+		if !recipe.IsolatedImage() || !strings.HasPrefix(string(recipe.Files["requirements.txt"]), lock) {
+			t.Fatalf("offered the wrong named image for %q: %+v", lock, recipe)
+		}
+		m.ready = append(m.ready, recipe.Key)
+		m.checkin()
+		f.tick()
+	}
+	f.until("grant only after both images are ready", func() bool { return m.runs(j.ID) })
+	launch := m.attempt(j.ID).launch
+	if !launch.CacheOnly || !launch.Variant.UsesIsolatedImages() || len(launch.Variant.SidecarEnvironments) != 1 {
+		t.Fatalf("launch did not use the ready image set: %+v", launch.Variant)
 	}
 }

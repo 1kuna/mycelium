@@ -48,7 +48,7 @@ attempts on the same worker, check for a view and the same
 `isolated_environments` lists the retained image digests built without
 access to attempt files. The `retained` scopes include
 `project_package_environment` for a project-scoped image,
-`public_package_environment` for a shared wheel image and
+`public_package_environment` for a shared public image and
 `public_package_downloads` for any verified public wheel downloads still cached.
 Uploaded wheel archives stay in the queue's project wheel store. The receipt arrives at the next
 successful worker check-in. Accepted queue files and logs follow their usual

@@ -234,10 +234,13 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		return marker{}, err
 	}
 	defer func() { err = errors.Join(err, removeBuildStage(stage)) }()
-	work, err := mountBuildVolume(ctx, stage, isolatedStagingBytes)
+	volume, err := mountBuildVolume(ctx, stage, c.stagingBytes)
 	if err != nil {
 		return marker{}, err
 	}
+	// Grant only a child of the mounted filesystem. Its writable path
+	// ceases to exist if the mount goes away.
+	work := filepath.Join(volume, "build")
 	image := filepath.Join(work, "image")
 	if err := os.MkdirAll(image, 0700); err != nil {
 		return marker{}, err
@@ -318,7 +321,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		return marker{}, fmt.Errorf("isolated Python image integrity: %w", err)
 	}
 	dst := c.envDir(r.Key)
-	copyBytes, err := isolatedPublishBytes(ctx, image)
+	copyBytes, err := isolatedPublishBytes(ctx, image, c.stagingBytes)
 	if err != nil {
 		return marker{}, err
 	}
@@ -329,6 +332,9 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	}
 	publish := filepath.Join(stage, "publish")
 	if err := os.CopyFS(publish, os.DirFS(image)); err != nil {
+		return marker{}, err
+	}
+	if err := detachBuildVolume(stage); err != nil {
 		return marker{}, err
 	}
 	if err := relocatePython(ctx, publish, image, dst, overwrite); err != nil {
@@ -358,7 +364,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 // Bound the trusted copy as well. A sparse file can have a logical size
 // much greater than the backing volume. Allow for destination allocation
 // and metadata, and keep the copy within the same staging budget.
-func isolatedPublishBytes(ctx context.Context, image string) (uint64, error) {
+func isolatedPublishBytes(ctx context.Context, image string, budget uint64) (uint64, error) {
 	const block = 16 << 10
 	bytes := uint64(block) // ready marker
 	err := filepath.WalkDir(image, func(_ string, entry fs.DirEntry, err error) error {
@@ -373,7 +379,7 @@ func isolatedPublishBytes(ctx context.Context, image string) (uint64, error) {
 			return err
 		}
 		n := (uint64(info.Size()) + block - 1) / block * block
-		if bytes+n+block > isolatedStagingBytes {
+		if bytes+n+block > budget {
 			return fmt.Errorf("environment image exceeds its staging disk budget")
 		}
 		bytes += n + block

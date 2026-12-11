@@ -250,14 +250,15 @@ func sized(s contract.Spec, hostGB float64) contract.Spec { s.Needs.HostMemoryGB
 
 // kind is a machine shape.
 type kind struct {
-	name    string
-	os      string
-	arch    string
-	cpus    int
-	ramGB   float64
-	devices []contract.Device
-	unified bool
-	sandbox []string
+	name           string
+	os             string
+	arch           string
+	cpus           int
+	ramGB          float64
+	devices        []contract.Device
+	unified        bool
+	sandbox        []string
+	isolatedBuilds bool
 }
 
 var (
@@ -287,9 +288,13 @@ func (k kind) inventory(id string) contract.Inventory {
 	if k.unified {
 		layout = "unified"
 	}
-	return contract.Inventory{Kind: contract.MachineKind{OS: k.os, Arch: k.arch, Platforms: platforms, MemoryLayout: layout},
+	inv := contract.Inventory{Kind: contract.MachineKind{OS: k.os, Arch: k.arch, Platforms: platforms, MemoryLayout: layout},
 		LogicalCPUs: k.cpus, RAMBytes: uint64(k.ramGB * float64(gib)), Devices: k.devices, Chassis: "server",
 		Fingerprint: "fp-" + id, Containment: "none", Role: "node", Sandbox: k.sandbox}
+	if k.isolatedBuilds {
+		inv.WheelImages, inv.IsolatedEnvironmentBuilds = true, "ready"
+	}
+	return inv
 }
 
 // machine is a worker double: it checks in, holds the attempts the queue

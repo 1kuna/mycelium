@@ -6,11 +6,14 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 
 ### Environment preparation and start windows
 
-- Implementation reading for #3024, 2026-12-11. A relative production start
-  window pauses while the queue is waiting for a required environment to
-  become ready. This covers background preparation waiting for room, running,
-  or cooling down before retry. The window resumes when a route can launch.
-  An absolute `start_by` and `give_up_at` continue to run.
+- Implementer's reading for #3024, 2026-12-11. A relative production start
+  window pauses during a required build while the queue has fresh evidence
+  that the worker is running its installer. Waiting for the build slot,
+  disk headroom or a retry consumes the window. Production preparations
+  take precedence over lower classes for that slot. A build stops after
+  two hours and spends an infrastructure retry. Busy capacity pauses the
+  relative window under the existing placement rules. An absolute
+  `start_by` and `give_up_at` continue to run.
 
 <a id="my-75"></a>
 

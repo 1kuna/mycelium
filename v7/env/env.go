@@ -54,6 +54,7 @@ type Cache struct {
 	getProjectWheel func(context.Context, string, contract.FileRef, string) error
 	cloneTree       func(context.Context, string, string) string
 	publish         func(context.Context, string, func() error) error
+	stagingBytes    uint64 // capacity of a cold isolated build volume
 
 	mu        sync.Mutex
 	inUse     map[string]int
@@ -158,7 +159,8 @@ func (c *Cache) publishEnvironment(ctx context.Context, dir string, publish func
 }
 
 func newCacheAt(root string, sweep contract.Sweeper, run contract.Runner, clock contract.Clock) *Cache {
-	c := &Cache{root: root, run: run, sweep: sweep, clock: clock, cloneTree: clonePublicTree, inUse: map[string]int{}, keyLock: map[string]chan struct{}{}}
+	c := &Cache{root: root, run: run, sweep: sweep, clock: clock, cloneTree: clonePublicTree, stagingBytes: isolatedStagingBytes,
+		inUse: map[string]int{}, keyLock: map[string]chan struct{}{}}
 	if sweep != nil {
 		sweep.Register(c)
 	}
