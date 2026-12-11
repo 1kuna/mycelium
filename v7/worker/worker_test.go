@@ -436,6 +436,39 @@ func TestNonSavingPreemptionHonorsGrace(t *testing.T) {
 	h.until(func() bool { _, kill, _, _ := p.state(); return kill == 1 }, false)
 }
 
+func TestUnknownDirectiveAction(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	p := h.runner.proc(0)
+
+	const grace = 10 * time.Second
+	d := contract.Directive{Ref: ref1, Action: "future_action", Save: true, Grace: grace, Cause: contract.StopPreempt}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{d}})
+	h.cycle()
+	if term, kill, _, _ := p.state(); term != 0 || kill != 0 {
+		t.Fatalf("unexpected stop without an explicit fallback: terminate=%d kill=%d", term, kill)
+	}
+
+	d.FallbackAction = contract.ActStop
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{d}})
+	h.cycle()
+	if term, kill, _, _ := p.state(); term != 1 || kill != 0 {
+		t.Fatalf("after the stop fallback: terminate=%d kill=%d", term, kill)
+	}
+	h.cycle()
+	if r, _ := h.report(ref1); r.Phase != contract.PhaseSaving || !r.Stopping || r.StopKind != contract.StopPreempt {
+		t.Fatalf("the fallback stop's report: %+v", r)
+	}
+	h.clock.Advance(grace - time.Nanosecond)
+	if _, kill, _, _ := p.state(); kill != 0 {
+		t.Fatal("killed before the fallback grace elapsed")
+	}
+	h.clock.Advance(time.Nanosecond)
+	h.until(func() bool { _, kill, _, _ := p.state(); return kill == 1 }, false)
+}
+
 // Cancellation wins over an earlier planned stop.
 func TestCancelWinsOverStop(t *testing.T) {
 	h := newHarness(t)

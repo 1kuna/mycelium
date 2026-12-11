@@ -790,6 +790,23 @@ api.Deliver: webhooks, health hook; api wait long-polls wake on core.Events
 
 ### 4.4 Worker protocol
 
+The current and previous releases of the queue and worker can exchange messages
+during a rolling update. Both sides ignore unknown JSON fields, including
+fields nested in inventory, receipts and directives. Add only optional fields
+that either side can safely omit or ignore. Stage removals
+and renames over two releases. First make readers accept both forms while
+writers keep sending the old form. Switch writers in the next release and
+keep reading the previous release's form during the roll. Consumer job specs
+and operator requests, including `/api/workers/{id}/leave`, remain strict.
+
+Use the existing `stop` and `kill` actions for stops whose behavior only
+needs additive fields. If a new action must stop the attempt, send it with
+`fallback_action: "stop"` and the usual `cause`, `save` and `grace` fields.
+A worker that only recognizes the fallback applies its usual stop path,
+including cooperative exit on XPU. Workers that predate fallbacks still
+need the existing action. Any other unsupported action is logged and has
+no effect on the attempt.
+
 `contract/worker.go`. One check-in carries the whole machine state; the reply
 carries directives. There is no launch-authorization round trip:
 

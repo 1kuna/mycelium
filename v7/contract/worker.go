@@ -196,6 +196,7 @@ const (
 type Directive struct {
 	Ref            AttemptRef      `json:"ref"`
 	Action         DirectiveAction `json:"action"`
+	FallbackAction DirectiveAction `json:"fallback_action,omitempty"` // stop when Action is unsupported
 	Launch         *Launch         `json:"launch,omitempty"`
 	ResultAccepted bool            `json:"result_accepted,omitempty"` // release confirms a committed result transfer
 	Save           bool            `json:"save,omitempty"`

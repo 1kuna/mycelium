@@ -1075,6 +1075,14 @@ func (w *worker) apply(reply contract.CheckinReply) {
 				}
 				w.releaseLocked(a)
 			}
+		default:
+			if d.FallbackAction != contract.ActStop {
+				log.Printf("worker: %v: unsupported directive action %q", d.Ref, d.Action)
+				continue
+			}
+			if a != nil {
+				w.haltLocked(a, stopReq{cause: d.Cause, save: d.Save, grace: d.Grace})
+			}
 		}
 	}
 }

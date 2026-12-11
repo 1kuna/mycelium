@@ -32,6 +32,35 @@ func testClient(t *testing.T, h http.Handler) *Client {
 	return c
 }
 
+func TestWorkerCheckinReplyWithAdditiveFields(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc(contract.RouteCheckin, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{
+			"period":1000000000,
+			"future_queue_field":{"enabled":true},
+			"directives":[
+				{"ref":{"id":"job-1","attempt":1},"action":"stop","grace":10000000000,"future_stop_timing":1},
+				{"ref":{"id":"job-2","attempt":1},"action":"future_action","fallback_action":"stop"}
+			]
+		}`)
+	})
+	c := testClient(t, mux)
+	reply, err := c.Checkin(t.Context(), contract.Checkin{Machine: "m", Session: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply.Period != time.Second || len(reply.Directives) != 2 {
+		t.Fatalf("check-in reply: %+v", reply)
+	}
+	d := reply.Directives[0]
+	if d.Ref != (contract.AttemptRef{Job: "job-1", Attempt: 1}) || d.Action != contract.ActStop || d.Grace != 10*time.Second {
+		t.Fatalf("directive: %+v", d)
+	}
+	if d := reply.Directives[1]; d.Action != "future_action" || d.FallbackAction != contract.ActStop {
+		t.Fatalf("directive with fallback: %+v", d)
+	}
+}
+
 // A call fails with queue_stalled only when ping shows no committed
 // progress while callers wait; a slow queue that keeps committing, or one
 // nobody waits on, never stalls a call.

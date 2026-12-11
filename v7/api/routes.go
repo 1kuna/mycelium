@@ -375,7 +375,7 @@ func (s *server) receiver(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) checkin(w http.ResponseWriter, r *http.Request) {
 	var c contract.Checkin
-	if !decode(w, r, &c) {
+	if !decodeWorker(w, r, &c) {
 		return
 	}
 	out, err := s.q.Checkin(r.Context(), c)
@@ -388,14 +388,14 @@ func (s *server) checkin(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) complete(w http.ResponseWriter, r *http.Request) {
 	var c contract.AttemptResult
-	if decode(w, r, &c) {
+	if decodeWorker(w, r, &c) {
 		ok(w, s.q.Complete(r.Context(), c))
 	}
 }
 
 func (s *server) checkpoint(w http.ResponseWriter, r *http.Request) {
 	var p contract.CheckpointPublication
-	if !decode(w, r, &p) {
+	if !decodeWorker(w, r, &p) {
 		return
 	}
 	ack, err := s.q.PublishCheckpoint(r.Context(), p)
@@ -408,14 +408,14 @@ func (s *server) checkpoint(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) logBatch(w http.ResponseWriter, r *http.Request) {
 	var b contract.LogBatch
-	if decode(w, r, &b) {
+	if decodeWorker(w, r, &b) {
 		ok(w, s.q.AppendLogs(r.Context(), b))
 	}
 }
 
 func (s *server) sleep(w http.ResponseWriter, r *http.Request) {
 	var n contract.SleepNotice
-	if decode(w, r, &n) {
+	if decodeWorker(w, r, &n) {
 		ok(w, s.q.Sleep(r.Context(), n))
 	}
 }
