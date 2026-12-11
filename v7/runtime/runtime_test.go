@@ -85,7 +85,12 @@ var attempts atomic.Int64
 
 func spec(t *testing.T, script string) contract.ProcessSpec {
 	t.Helper()
-	root, err := filepath.EvalSymlinks(t.TempDir())
+	return specIn(t, t.TempDir(), script)
+}
+
+func specIn(t *testing.T, root, script string) contract.ProcessSpec {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,12 +273,12 @@ func TestTerminateReachesMain(t *testing.T) {
 // tree from the custody record and gets its exact exit, and its log carries
 // on from the bytes it already held with what the tree printed meanwhile.
 func TestAdoptAfterWorkerRestart(t *testing.T) {
-	testAdoptAfterWorkerRestart(t, false)
+	testAdoptAfterWorkerRestart(t, t.TempDir(), false)
 }
 
-func testAdoptAfterWorkerRestart(t *testing.T, plainDarwin bool) {
+func testAdoptAfterWorkerRestart(t *testing.T, root string, plainDarwin bool) {
 	t.Helper()
-	s := spec(t, `echo held; echo while-down; trap 'echo adopted-output; exit 9' TERM; touch ready; while true; do sleep 0.05; done`)
+	s := specIn(t, root, `echo held; echo while-down; trap 'echo adopted-output; exit 9' TERM; touch ready; while true; do sleep 0.05; done`)
 	s.PlainPayload = plainDarwin
 	data, _ := json.Marshal(s)
 	self, _ := os.Executable()

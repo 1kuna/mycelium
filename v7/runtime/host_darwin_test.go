@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -78,8 +79,56 @@ func TestRemoveDarwinAttemptConfinesDeletion(t *testing.T) {
 	}
 }
 
+const darwinTestScratch = "/private/tmp"
+
+func darwinTestRoot(t *testing.T) string {
+	t.Helper()
+	// UID jobs may need search ACLs on ancestors. The per-user TMPDIR
+	// rejects those changes, so put every fixture below a directory we own.
+	root, err := os.MkdirTemp(darwinTestScratch, "mycelium-runtime-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(root); err != nil {
+			t.Error(err)
+		}
+	})
+	return root
+}
+
+func darwinTestSpec(t *testing.T, script string) contract.ProcessSpec {
+	t.Helper()
+	return specIn(t, darwinTestRoot(t), script)
+}
+
+func requireDisposableDarwinPool(t *testing.T) *darwinJobPool {
+	t.Helper()
+	// The helper, accounts and lease journal are machine-wide. Only opt in
+	// on a disposable Mac or VM whose pool was provisioned for this suite.
+	if os.Getenv("MYCE_TEST_DARWIN_DISPOSABLE_POOL") != "1" {
+		t.Skip("requires a disposable macOS job pool (MYCE_TEST_DARWIN_DISPOSABLE_POOL=1)")
+	}
+	pool, err := darwinPool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pool == nil {
+		t.Skip("requires administrator-provisioned macOS job accounts")
+	}
+	// The launcher grants the job UID access to the test executable too.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !within(darwinTestScratch, canonical(exe)) {
+		t.Fatal("build the test executable under /private/tmp (GOTMPDIR=/private/tmp go test ...)")
+	}
+	return pool
+}
+
 func TestPublicImageReadOnlyInPlainJobs(t *testing.T) {
-	state := t.TempDir()
+	state := darwinTestRoot(t)
 	images := filepath.Join(state, "cache", "environments", "public", "envs-v2")
 	image := filepath.Join(images, "fixture")
 	if err := os.MkdirAll(image, 0700); err != nil {
@@ -105,8 +154,8 @@ func TestPublicImageReadOnlyInPlainJobs(t *testing.T) {
 		{name: "job-uid-clone", jobUID: true, clone: true},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
-			if mode.jobUID && !darwinPlainJobs() {
-				t.Skip("requires the administrator-provisioned macOS job helper")
+			if mode.jobUID {
+				requireDisposableDarwinPool(t)
 			}
 			cacheRoot := filepath.Join(state, "cache", "environments")
 			runner := New(Config{Installed: mode.jobUID, StateRoot: state, Hide: []string{state}, PublicImages: images,
@@ -121,7 +170,7 @@ func TestPublicImageReadOnlyInPlainJobs(t *testing.T) {
 				}
 			}
 			var logs logBuf
-			s := spec(t, `
+			s := darwinTestSpec(t, `
 set -eu
 test "$(cat "$IMAGE_FILE")" = original
 test "$(cat node_modules/package)" = original
@@ -171,12 +220,10 @@ fi
 }
 
 func TestDarwinCacheEvictionDuringPlainLaunch(t *testing.T) {
-	if !darwinPlainJobs() {
-		t.Skip("requires the administrator-provisioned macOS job helper")
-	}
+	requireDisposableDarwinPool(t)
 	for _, kind := range []string{"public-image", "retained-environment"} {
 		t.Run(kind, func(t *testing.T) {
-			cacheRoot := t.TempDir()
+			cacheRoot := darwinTestRoot(t)
 			images := env.PublicImageRoot(cacheRoot)
 			root, evictionRoot := filepath.Join(cacheRoot, "envs-v2"), cacheRoot
 			if kind == "public-image" {
@@ -220,7 +267,7 @@ func TestDarwinCacheEvictionDuringPlainLaunch(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = os.Chmod(idle, 0700) })
 			evict := env.New(evictionRoot, nil, runner)
-			s := spec(t, `
+			s := darwinTestSpec(t, `
 set -eu
 test "$(/bin/cat "$PAYLOAD")" = kept
 if (printf changed > "$PAYLOAD") 2>/dev/null; then exit 51; fi
@@ -249,10 +296,8 @@ if (printf new > "${PAYLOAD%/*}/new") 2>/dev/null; then exit 53; fi
 }
 
 func TestDarwinCacheMigrationFailureKeepsSeatbeltUntilRetry(t *testing.T) {
-	if !darwinPlainJobs() {
-		t.Skip("requires the administrator-provisioned macOS job helper")
-	}
-	cacheRoot := t.TempDir()
+	requireDisposableDarwinPool(t)
+	cacheRoot := darwinTestRoot(t)
 	partial := filepath.Join(cacheRoot, "downloads")
 	if err := os.Mkdir(partial, 0300); err != nil {
 		t.Fatal(err)
@@ -275,7 +320,7 @@ func TestDarwinCacheMigrationFailureKeepsSeatbeltUntilRetry(t *testing.T) {
 	if err := cache.PruneRetired(t.Context()); err == nil {
 		t.Fatal("migration claimed success while an unfinished cache was unreadable")
 	}
-	before := spec(t, `test "$(/usr/bin/id -u)" -lt 1073741824`)
+	before := darwinTestSpec(t, `test "$(/usr/bin/id -u)" -lt 1073741824`)
 	before.PlainPayload = true
 	if exit := waitExitOf(t, start(t, runner, before), 5*time.Second); exit.Code != 0 {
 		t.Fatalf("Seatbelt launch during migration failed: %+v", exit)
@@ -290,7 +335,7 @@ func TestDarwinCacheMigrationFailureKeepsSeatbeltUntilRetry(t *testing.T) {
 	if err := cache.PruneRetired(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	after := spec(t, `test "$(/usr/bin/id -u)" -ge 1073741824 && "$TOOL"`)
+	after := darwinTestSpec(t, `test "$(/usr/bin/id -u)" -ge 1073741824 && "$TOOL"`)
 	after.PlainPayload = true
 	after.ExecRoots, after.Env["TOOL"] = []string{tools}, tool
 	if exit := waitExitOf(t, start(t, runner, after), 5*time.Second); exit.Code != 0 {
@@ -299,10 +344,8 @@ func TestDarwinCacheMigrationFailureKeepsSeatbeltUntilRetry(t *testing.T) {
 }
 
 func TestDarwinCacheMigrationKeepsAbandonedEntryPrivate(t *testing.T) {
-	if !darwinPlainJobs() {
-		t.Skip("requires the administrator-provisioned macOS job helper")
-	}
-	cacheRoot := t.TempDir()
+	requireDisposableDarwinPool(t)
+	cacheRoot := darwinTestRoot(t)
 	parent := env.EnvironmentEntryParents(cacheRoot)[0]
 	partial := filepath.Join(parent, "interrupted")
 	if err := os.MkdirAll(partial, 0700); err != nil {
@@ -336,7 +379,7 @@ func TestDarwinCacheMigrationKeepsAbandonedEntryPrivate(t *testing.T) {
 	if err := cache.PruneRetired(t.Context()); err != nil {
 		t.Fatalf("abandoned eviction blocked migration: %v", err)
 	}
-	s := spec(t, `
+	s := darwinTestSpec(t, `
 set -eu
 test "$(/usr/bin/id -u)" -ge 1073741824
 test -r "$READY"
@@ -350,17 +393,15 @@ test ! -x "$ABANDONED"
 }
 
 func TestDarwinCachePublicationProtectsLateSharedPython(t *testing.T) {
-	if !darwinPlainJobs() {
-		t.Skip("requires the administrator-provisioned macOS job helper")
-	}
-	cacheRoot := t.TempDir()
+	requireDisposableDarwinPool(t)
+	cacheRoot := darwinTestRoot(t)
 	runner := New(Config{Installed: true, EnvironmentCache: cacheRoot, PublicImages: env.PublicImageRoot(cacheRoot),
 		EnvironmentEntryParents: env.EnvironmentEntryParents(cacheRoot)})
 	cache := env.New(cacheRoot, nil, runner)
 	if err := cache.PruneRetired(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	staged := t.TempDir()
+	staged := darwinTestRoot(t)
 	if err := os.Mkdir(filepath.Join(staged, "bin"), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -384,7 +425,7 @@ func TestDarwinCachePublicationProtectsLateSharedPython(t *testing.T) {
 	}
 	defer cache.Release(act.Key)
 
-	s := spec(t, `
+	s := darwinTestSpec(t, `
 set -eu
 test "$(/usr/bin/id -u)" -ge 1073741824
 test "$("$PYTHON")" = late-python
@@ -399,10 +440,14 @@ if (printf changed > "$INTERPRETER") 2>/dev/null; then exit 51; fi
 }
 
 func TestDarwinCachePublicationRejectsCredentialAlias(t *testing.T) {
-	if !darwinPlainJobs() {
-		t.Skip("requires the administrator-provisioned macOS job helper")
+	if _, err := user.LookupGroup(darwinJobGroup); err != nil {
+		var missing user.UnknownGroupError
+		if errors.As(err, &missing) {
+			t.Skip("requires the macOS job group to exercise cache ACL publication")
+		}
+		t.Fatal(err)
 	}
-	cacheRoot := t.TempDir()
+	cacheRoot := darwinTestRoot(t)
 	dir := filepath.Join(cacheRoot, "entry")
 	nested := filepath.Join(dir, "nested")
 	if err := os.MkdirAll(nested, 0700); err != nil {
@@ -411,7 +456,7 @@ func TestDarwinCachePublicationRejectsCredentialAlias(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(nested, "credential"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	alias := filepath.Join(t.TempDir(), "alias")
+	alias := filepath.Join(darwinTestRoot(t), "alias")
 	if err := os.Symlink(nested, alias); err != nil {
 		t.Fatal(err)
 	}
@@ -425,12 +470,10 @@ func TestDarwinCachePublicationRejectsCredentialAlias(t *testing.T) {
 }
 
 func TestDarwinCacheMigrationSerializesWithPublication(t *testing.T) {
-	if !darwinPlainJobs() {
-		t.Skip("requires the administrator-provisioned macOS job helper")
-	}
+	requireDisposableDarwinPool(t)
 	for _, kind := range []string{"public-image", "retained-environment"} {
 		t.Run(kind, func(t *testing.T) {
-			cacheRoot := t.TempDir()
+			cacheRoot := darwinTestRoot(t)
 			images := env.PublicImageRoot(cacheRoot)
 			runner := New(Config{Installed: true, EnvironmentCache: cacheRoot, PublicImages: images,
 				EnvironmentEntryParents: env.EnvironmentEntryParents(cacheRoot)}).(*Runner)
@@ -491,7 +534,7 @@ func TestDarwinCacheMigrationSerializesWithPublication(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			s := spec(t, `
+			s := darwinTestSpec(t, `
 set -eu
 test "$(/usr/bin/id -u)" -ge 1073741824
 test "$(/bin/cat "$PAYLOAD")" = published
@@ -537,10 +580,8 @@ func TestDarwinSeatbeltDoesNotNest(t *testing.T) {
 }
 
 func TestDarwinPlainJobIdentity(t *testing.T) {
-	if !darwinPlainJobs() {
-		t.Skip("requires the administrator-provisioned macOS job helper")
-	}
-	s := spec(t, `
+	requireDisposableDarwinPool(t)
+	s := darwinTestSpec(t, `
 set -eu
 test -z "${MYCE_TOKEN+x}"
 if /bin/cat "$CREDENTIAL_PROBE" >/dev/null 2>&1; then exit 10; fi
@@ -615,7 +656,7 @@ done
 	if err := os.MkdirAll(stagedWork, 0700); err != nil {
 		t.Fatal(err)
 	}
-	state := t.TempDir()
+	state := darwinTestRoot(t)
 	credential := filepath.Join(state, "fixture-credential")
 	shared := filepath.Join(state, "cache")
 	stagedFile := filepath.Join(shared, "files", "fixture")
@@ -724,10 +765,8 @@ func TestDarwinJobGrantsRejectProtectedPaths(t *testing.T) {
 }
 
 func TestDarwinSearchGrantsKeepExistingJobOutOfCredentials(t *testing.T) {
-	if !darwinPlainJobs() {
-		t.Skip("requires the administrator-provisioned macOS job helper")
-	}
-	storage := t.TempDir()
+	requireDisposableDarwinPool(t)
+	storage := darwinTestRoot(t)
 	if err := os.Chmod(storage, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -743,7 +782,7 @@ func TestDarwinSearchGrantsKeepExistingJobOutOfCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	runner := New(Config{Installed: true, Credentials: []string{credential}})
-	first := spec(t, `
+	first := darwinTestSpec(t, `
 set -eu
 test ! -r "$CREDENTIAL_PROBE"
 : > ready
@@ -760,7 +799,7 @@ done
 		_, err := os.Stat(filepath.Join(first.Dirs.Work, "ready"))
 		return err == nil
 	})
-	next := spec(t, `test "$(/bin/cat "$STAGED_FILE")" = staged`)
+	next := darwinTestSpec(t, `test "$(/bin/cat "$STAGED_FILE")" = staged`)
 	next.PlainPayload = true
 	next.InputPaths = []string{staged}
 	next.Env["STAGED_FILE"] = staged
@@ -809,10 +848,8 @@ done
 }
 
 func TestDarwinPlainJobAdoptAfterWorkerRestart(t *testing.T) {
-	if !darwinPlainJobs() {
-		t.Skip("requires the administrator-provisioned macOS job helper")
-	}
-	testAdoptAfterWorkerRestart(t, true)
+	requireDisposableDarwinPool(t)
+	testAdoptAfterWorkerRestart(t, darwinTestRoot(t), true)
 }
 
 func TestDarwinJobSlotWithheldWhenJournalAndMarkerWritesFail(t *testing.T) {
@@ -847,18 +884,12 @@ func TestDarwinJobSlotWithheldWhenJournalAndMarkerWritesFail(t *testing.T) {
 }
 
 func TestDarwinPoolReusesCleanAccountAndFencesOldCustody(t *testing.T) {
-	pool, err := darwinPool()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if pool == nil {
-		t.Skip("requires administrator-provisioned macOS job accounts")
-	}
+	pool := requireDisposableDarwinPool(t)
 	runner := New(Config{Installed: true})
 	if slots, unavailable := runner.(*Runner).DarwinJobSlots(); slots != len(pool.uids) || len(unavailable) != 0 {
 		t.Fatalf("reported %d job accounts with %d unavailable for roster of %d", slots, len(unavailable), len(pool.uids))
 	}
-	first := spec(t, `
+	first := darwinTestSpec(t, `
 set -eu
 printf private > "$HOME/myce-fixture"
 printf private > "$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)/myce-fixture"
@@ -878,7 +909,7 @@ printf private > previous-result
 		t.Fatalf("worker lost access to the retired output: %v", err)
 	}
 
-	second := spec(t, `
+	second := darwinTestSpec(t, `
 set -eu
 test ! -e "$HOME/myce-fixture"
 test ! -e "$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)/myce-fixture"
@@ -910,7 +941,7 @@ while [ ! -f finished ]; do /bin/sleep 0.02; done
 		t.Fatalf("retired custody lost its recorded exit: %+v", e)
 	}
 	if len(pool.uids) > 1 {
-		concurrent := spec(t, "exit 0")
+		concurrent := darwinTestSpec(t, "exit 0")
 		concurrent.PlainPayload = true
 		// Cleanup holds the UID lock while it resets files. The next start
 		// must use an available account without waiting for that lock.
