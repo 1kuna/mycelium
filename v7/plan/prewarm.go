@@ -50,7 +50,7 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 	switch {
 	case !m.Prewarm:
 		state.Detail = "waiting for the worker to support background preparation"
-	case r.diskBlocked || m.Sample.AtDiskFloor():
+	case r.preparationDiskBlocked():
 		state.Detail = "waiting for disk headroom"
 	}
 	p.out.Environments[j.v.ID] = state
@@ -71,27 +71,31 @@ func (p *pass) canChoosePreparation(r *route) bool {
 }
 
 func (p *pass) canPrepare(r *route) bool {
-	state := r.m.v.Environments[r.missing.Key]
+	m := r.m
+	state := m.v.Environments[r.missing.Key]
 	if state.RetryAt != nil && p.now.Before(*state.RetryAt) {
 		return false
 	}
-	if contract.OtherPreparation(r.m.v.Environments, r.missing.Key) != "" {
-		return p.canYieldPreparation(r)
+	if !m.v.Prewarm || m.block != nil || r.preparationDiskBlocked() {
+		return false
 	}
-	return r.m.v.Prewarm && !r.diskBlocked && !r.m.v.Sample.AtDiskFloor() &&
-		(state.State == contract.EnvironmentBuilding || r.m.v.Sample.FreeCPUs >= 1 && r.m.slack("ram", nil) > 0)
+	if state.State == contract.EnvironmentBuilding {
+		return true
+	}
+	if m.slack("ram", nil) <= 0 {
+		return false
+	}
+	if active := contract.OtherPreparation(m.v.Environments, r.missing.Key); active != "" {
+		// Yield can free the CPU needed to admit the replacement.
+		return r.j.v.Class == "production" && p.s.Needed[active] != "production"
+	}
+	return m.v.Sample.FreeCPUs >= 1
 }
 
-// Yielding the builder can free the very resources needed to admit its replacement.
-func (p *pass) canYieldPreparation(r *route) bool {
-	if !r.m.v.Prewarm || r.j.v.Class != "production" {
-		return false
-	}
-	if r.block != nil && r.block.Code != contract.ReasonMemoryReading && r.block.Code != contract.ReasonWaitingForRoom {
-		return false
-	}
-	active := contract.OtherPreparation(r.m.v.Environments, r.missing.Key)
-	return active != "" && p.s.Needed[active] != "production"
+func (r *route) preparationDiskBlocked() bool {
+	m := r.m
+	return r.diskBlocked || m.v.Sample.AtDiskFloor() ||
+		m.v.Environments[r.missing.Key].State != contract.EnvironmentBuilding && m.disk < clampBytes(r.missing.PreparationDisk(r.v.MinScratch))
 }
 
 func (p *pass) readyEnvironment(j *job, r *route) {
@@ -101,11 +105,12 @@ func (p *pass) readyEnvironment(j *job, r *route) {
 }
 
 func (p *pass) waitForEnvironment(j *job, r *route) {
+	if r.preparationDiskBlocked() {
+		m := r.m.v.ID
+		p.out.DiskNeed[m] = max(p.out.DiskNeed[m], r.missing.PreparationDisk(r.v.MinScratch))
+	}
 	if r.block != nil {
 		p.out.Reasons[j.v.ID] = *r.block
-		if r.diskBlocked {
-			p.out.DiskNeed[r.m.v.ID] = max(p.out.DiskNeed[r.m.v.ID], uint64(r.scratch))
-		}
 		return
 	}
 	state := p.out.Environments[j.v.ID]

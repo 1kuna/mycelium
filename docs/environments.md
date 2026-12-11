@@ -69,8 +69,10 @@ Git or an explicit URL and SHA-256 for a source archive in
 `requirements.txt`. Public wheel images are shared. Private packages and
 source builds use a project and recipe identity. Jobs use attempt-owned
 copy-on-write views. The same rule applies to named Python locks used by
-an extension's main command or sidecars. Registration protects their images
-from cache trim between runs.
+an extension's main command or sidecars. Cache trim protects ordinary recipes
+and isolated images for each extension's most recently registered version,
+versions referenced by queued or running work, and versions that ran in a
+production attempt within the last seven days.
 
 The build can use system tools, read-only build tools, the network and a
 private writable volume. The worker reserves up to 16 GiB for the cold

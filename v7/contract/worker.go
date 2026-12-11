@@ -176,6 +176,16 @@ func OtherPreparation(reports map[string]EnvironmentPreparation, key string) str
 // EnvironmentBuildLimit bounds a background preparation, including downloads.
 const EnvironmentBuildLimit = 2 * time.Hour
 
+// EnvironmentBuildStagingBytes is the reserved size of a cold isolated build volume.
+const EnvironmentBuildStagingBytes = 16 << 30
+
+func (r *EnvironmentRecipe) PreparationDisk(scratch uint64) uint64 {
+	if r.IsolatedImage() {
+		return max(scratch, EnvironmentBuildStagingBytes)
+	}
+	return scratch
+}
+
 const (
 	EnvironmentPending  = "pending"
 	EnvironmentBuilding = "building"

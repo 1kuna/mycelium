@@ -303,7 +303,10 @@ func (q *Queue) updateStartWait(w *txn, j *store.Job, p contract.Plan) {
 		return
 	}
 	state := p.Environments[j.ID].State
-	build := q.activeBuildWait(p, j.ID, w.now)
+	var build *store.BuildWait
+	if j.State == contract.StateQueued && j.CancelledAt == nil {
+		build = q.activeBuildWait(w, p, j)
+	}
 	wait := j.State == contract.StateQueued && j.CancelledAt == nil &&
 		(build != nil || (state == "" || state == contract.EnvironmentReady) && capacityWait(p.Reasons[j.ID].Code))
 	sameBuild := build == nil && j.StartBuildWait == nil || build != nil && j.StartBuildWait != nil && *build == *j.StartBuildWait
@@ -334,8 +337,17 @@ func (q *Queue) producer(j *store.Job) string {
 	return a.Job
 }
 
-// neededKeys ranks live cache demand. For trimming, registration also protects
-// recipes that a production release can reference outside the queue.
+const extensionProductionRetention = 7 * 24 * time.Hour
+
+func (q *Queue) recordExtensionUse(digest string, at time.Time) {
+	if digest != "" && at.After(q.extensionUse[digest]) {
+		q.extensionUse[digest] = at
+	}
+}
+
+// neededKeys ranks live cache demand. For trimming, protect full extension
+// registrations too, including versions a production release can still use
+// outside the queue.
 func (q *Queue) neededKeys(protectRegistered bool) map[string]string {
 	rank := func(class string) int {
 		switch class {
@@ -354,9 +366,24 @@ func (q *Queue) neededKeys(protectRegistered bool) map[string]string {
 			out[key] = class
 		}
 	}
+	protected := map[string]bool{}
+	if protectRegistered {
+		for _, digest := range q.latestExt {
+			protected[digest] = true
+		}
+		cutoff := q.clock.Now().Add(-extensionProductionRetention)
+		for digest, at := range q.extensionUse {
+			if at.After(cutoff) {
+				protected[digest] = true
+			}
+		}
+	}
 	for _, j := range q.jobs {
 		if j.State != contract.StateQueued && j.State != contract.StateRunning && j.State != contract.StateStopping {
 			continue
+		}
+		if protectRegistered && j.Spec.ExtensionDigest != "" {
+			protected[j.Spec.ExtensionDigest] = true
 		}
 		for _, k := range q.inputKeys(j) {
 			need(k, j.Spec.Class)
@@ -372,14 +399,12 @@ func (q *Queue) neededKeys(protectRegistered bool) map[string]string {
 			}
 		}
 	}
-	if protectRegistered {
-		for _, extension := range q.exts {
-			for _, variant := range extension.Variants {
-				for _, recipe := range variant.Environments {
-					need(recipe.Key, "production")
-					if recipe.Key != "" {
-						need(contract.RegisteredImageProtection(recipe.Key), "production")
-					}
+	for digest := range protected {
+		for _, variant := range q.exts[digest].Variants {
+			for _, recipe := range variant.Environments {
+				need(recipe.Key, "production")
+				if recipe.Key != "" {
+					need(contract.RegisteredImageProtection(recipe.Key), "production")
 				}
 			}
 		}

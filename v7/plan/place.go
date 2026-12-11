@@ -40,7 +40,7 @@ func (p *pass) place(j *job) {
 	var cold []*route
 	for _, r := range routes {
 		if r.missing != nil && r.ruled == "" &&
-			(r.m.block == nil && (r.open() || r.block.Code == contract.ReasonWaitingForRoom) || p.canYieldPreparation(r)) {
+			r.m.block == nil && (r.open() || r.block.Code == contract.ReasonWaitingForRoom) {
 			cold = append(cold, r)
 		}
 	}

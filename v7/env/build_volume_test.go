@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+
+	"mycelium/v7/contract"
 )
 
 func TestIsolatedStagingCannotExceedDiskBudget(t *testing.T) {
@@ -51,10 +53,10 @@ func TestIsolatedPublishRejectsOversizedSparseFile(t *testing.T) {
 	if err := os.WriteFile(name, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Truncate(name, isolatedStagingBytes+1); err != nil {
+	if err := os.Truncate(name, contract.EnvironmentBuildStagingBytes+1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := isolatedPublishBytes(t.Context(), image, isolatedStagingBytes); err == nil {
+	if _, err := isolatedPublishBytes(t.Context(), image, contract.EnvironmentBuildStagingBytes); err == nil {
 		t.Fatal("copy admitted a file larger than the staging budget")
 	}
 }

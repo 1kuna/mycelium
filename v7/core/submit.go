@@ -434,7 +434,11 @@ func (q *Queue) startBy(j *store.Job, now time.Time) *time.Time {
 		if m == nil || m.rec.Preparation == nil || m.rec.Preparation.ID != build.Receipt {
 			return j.StartBy
 		}
-		if until := m.rec.Preparation.ProgressUntil; until.Before(now) {
+		p := m.rec.Preparation
+		if until := p.ProgressUntil; until.Before(now) {
+			now = until
+		}
+		if until, ok := j.BuildPauseDeadlines[p.Key]; ok && until.Before(now) {
 			now = until
 		}
 	}

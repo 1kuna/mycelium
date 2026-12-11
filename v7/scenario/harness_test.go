@@ -315,6 +315,7 @@ type machine struct {
 	deviceUsed  map[string]uint64 // device memory outside managed attempts
 	reserve     uint64
 	ownerCPUs   float64
+	diskFree    uint64
 	ramPressure bool
 	ready       []string
 	cached      []string
@@ -378,6 +379,9 @@ func (m *machine) sample() contract.Sample {
 		Disk:  []contract.DiskVolume{{ID: "root", Roots: []string{"/"}, TotalBytes: 1 << 42, FreeBytes: 1 << 41, FloorBytes: 40 * gib}}}
 	if m.owner != nil {
 		s.Owner = *m.owner
+	}
+	if m.diskFree > 0 {
+		s.Disk[0].FreeBytes = m.diskFree
 	}
 	s.Pools = append(s.Pools, contract.Pool{Name: "ram", CapacityBytes: ram, FreeBytes: ram - min(ram, used),
 		ReserveBytes: m.reserve, Pressure: m.ramPressure})

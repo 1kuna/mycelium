@@ -163,7 +163,7 @@ func (c *Cache) publishEnvironment(ctx context.Context, dir string, publish func
 }
 
 func newCacheAt(root string, sweep contract.Sweeper, run contract.Runner, clock contract.Clock) *Cache {
-	c := &Cache{root: root, run: run, sweep: sweep, clock: clock, cloneTree: clonePublicTree, stagingBytes: isolatedStagingBytes,
+	c := &Cache{root: root, run: run, sweep: sweep, clock: clock, cloneTree: clonePublicTree, stagingBytes: contract.EnvironmentBuildStagingBytes,
 		inUse: map[string]int{}, keyLock: map[string]chan struct{}{}}
 	if sweep != nil {
 		sweep.Register(c)

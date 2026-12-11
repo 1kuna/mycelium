@@ -62,6 +62,8 @@ type Queue struct {
 	attempts     map[string]*store.Attempt     // attempts not yet proven released
 	machines     map[string]*machine
 	exts         map[string]contract.Extension // by digest
+	latestExt    map[string]string             // extension name -> most recently registered digest
+	extensionUse map[string]time.Time          // digest -> last completed production attempt
 	policy       contract.Policy
 	policyDoc    store.PolicyDoc
 	usage        map[string]store.Use
@@ -133,7 +135,7 @@ func Open(cfg Config) (*Queue, error) {
 		cfg: cfg, db: db, clock: cfg.Clock,
 		jobs: map[string]*store.Job{}, variants: map[string][]contract.Variant{}, pieces: map[string]accepted{}, specRefusals: map[string]*contract.APIError{},
 		attempts: map[string]*store.Attempt{}, machines: map[string]*machine{},
-		exts: map[string]contract.Extension{}, usage: map[string]store.Use{},
+		exts: map[string]contract.Extension{}, latestExt: map[string]string{}, extensionUse: map[string]time.Time{}, usage: map[string]store.Use{},
 		condemned: map[string]bool{}, fence: map[string]uint64{},
 		subs: map[*subscriber]bool{}, contacts: map[string]machineContact{},
 	}
@@ -283,14 +285,13 @@ func (q *Queue) load() error {
 		}); err != nil {
 			return err
 		}
-		if err := tx.Scan(store.Extensions, "", nil, func(_ string, data []byte) error {
-			var e contract.Extension
-			if err := json.Unmarshal(data, &e); err != nil {
-				return err
-			}
+		if err := tx.ExtensionsInRegistrationOrder(func(e contract.Extension) {
 			q.exts[e.Digest] = e
-			return nil
+			q.latestExt[e.Name] = e.Digest
 		}); err != nil {
+			return err
+		}
+		if err := tx.ProductionExtensionUses(q.clock.Now().Add(-extensionProductionRetention), q.recordExtensionUse); err != nil {
 			return err
 		}
 		if err := tx.Scan(store.Usage, "", nil, func(id string, data []byte) error {
@@ -557,6 +558,11 @@ func (w *txn) commit() error {
 		}
 	}
 	for id, a := range w.attempts {
+		if a.StartedAt != nil && a.EndedAt != nil {
+			if j := w.view(a.Ref.Job); j != nil && j.Spec.Class == "production" {
+				q.recordExtensionUse(j.Spec.ExtensionDigest, *a.EndedAt)
+			}
+		}
 		if a.Live() {
 			q.attempts[id] = a
 		} else {

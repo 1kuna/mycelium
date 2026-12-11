@@ -255,15 +255,17 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 	if _, ok := q.exts[e.Digest]; ok {
 		return contract.ExtensionRegistration{OK: true}, nil
 	}
+	row := store.RegisteredExtension{Extension: e, RegistrationOrder: q.db.Seq() + 1}
 	err = q.tx(func(w *txn) error {
 		w.see = append(w.see, extensionFiles(e)...)
-		w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Put(store.Extensions, e.Digest, e) })
+		w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Put(store.Extensions, e.Digest, row) })
 		return nil
 	})
 	if err != nil {
 		return contract.ExtensionRegistration{}, err
 	}
 	q.exts[e.Digest] = e
+	q.latestExt[e.Name] = e.Digest
 	return contract.ExtensionRegistration{OK: true}, nil
 }
 

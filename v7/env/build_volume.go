@@ -17,8 +17,6 @@ import (
 // The installer may write only on the bounded volume. Account for the
 // backing file before mounting it so installer writes cannot consume new
 // space on the worker volume between disk samples.
-const isolatedStagingBytes = 16 << 30
-
 func mountBuildVolume(ctx context.Context, stage string, bytes uint64) (string, error) {
 	work := filepath.Join(stage, "work")
 	if err := os.MkdirAll(work, 0700); err != nil {

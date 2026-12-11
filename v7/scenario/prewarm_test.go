@@ -1,7 +1,9 @@
 package scenario
 
 import (
+	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -189,6 +191,103 @@ func TestProductionPreparationTakesLowerClassSlot(t *testing.T) {
 	})
 }
 
+func TestDiskBlockedProductionDoesNotYieldLowerPreparation(t *testing.T) {
+	for _, isolated := range []bool{false, true} {
+		name := "job scratch"
+		if isolated {
+			name = "isolated staging"
+		}
+		t.Run(name, func(t *testing.T) {
+			host := smallGPU
+			host.isolatedBuilds, host.sandbox = isolated, []string{"bwrap"}
+			f := newFleet(t, host)
+			m := f.machine("small-gpu-a")
+			experiment, _ := gpuLock("experiment build")
+			f.submit(experiment)
+			f.until("offer the lower build", func() bool { return m.reply.Recipe != nil })
+			lower := m.reply.Recipe.Key
+			m.environments = map[string]contract.EnvironmentPreparation{lower: {State: contract.EnvironmentBuilding}}
+			m.diskFree = 48 * gib
+			m.checkin()
+			production, _ := gpuLock("needs more disk")
+			production.Class = "production"
+			if isolated {
+				production.WorkerData = contract.WorkerDataEphemeral
+				production.Environment.LockFile = "requirements.txt"
+				production.Environment.Files = map[string][]byte{"requirements.txt": []byte("example @ git+https://example.invalid/repository@0123456789abcdef0123456789abcdef01234567\n")}
+			} else {
+				production.Environment.Files["uv.lock"] = []byte("version = 1\n# production\n")
+				production.Disk = &contract.DiskNeeds{MinScratchBytes: 32 * gib}
+			}
+			f.submit(production)
+			f.step()
+			if m.reply.PrepareKey != lower || m.reply.Recipe != nil {
+				t.Errorf("disk-blocked job displaced the experiment in the plan: %q", m.reply.PrepareKey)
+			}
+			m.diskFree = 96 * gib
+			m.checkin()
+			f.tick()
+			if r := m.checkin(); r.PrepareKey == "" || r.PrepareKey == lower || r.Recipe != nil {
+				t.Fatalf("sufficient headroom did not select a yield for the production build: %q", r.PrepareKey)
+			}
+			m.diskFree = 48 * gib
+			if r := m.checkin(); r.PrepareKey != "" && r.PrepareKey != lower {
+				t.Errorf("check-in sent a yield based on stale disk headroom: %q", r.PrepareKey)
+			}
+		})
+	}
+}
+
+func TestPreparationReissueKeepsJobPauseDeadline(t *testing.T) {
+	for _, reason := range []string{"worker restart", "resource wait"} {
+		t.Run(reason, func(t *testing.T) {
+			f := newFleet(t, smallGPU)
+			m := f.machine("small-gpu-a")
+			s, key := gpuLock("renewed preparation")
+			s.Class, s.StartWindow = "production", "5s"
+			j := f.submit(s)
+			f.step()
+			original := m.reply.PrepareID
+			if original == "" {
+				t.Fatal("no initial preparation receipt")
+			}
+			// Keep the job's start window open while advancing past nearly
+			// all of the time allowed by its first preparation offer.
+			paused, err := f.pause(j.ID, contract.PauseJobRequest{Reason: "fixture pause"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.clock.Advance(contract.EnvironmentBuildLimit - 6*time.Second)
+			if reason == "worker restart" {
+				m.restartWorker()
+			} else {
+				m.environments = map[string]contract.EnvironmentPreparation{key: {State: contract.EnvironmentFailed, PrepareID: original}}
+			}
+			m.checkin()
+			m.environments = nil
+			f.restart() // the job's first preparation offer must survive reopening
+			m.checkin()
+			if _, err := f.resume(j.ID, paused.PauseRevision); err != nil {
+				t.Fatal(err)
+			}
+			f.until("offer a new preparation receipt", func() bool {
+				return m.reply.PrepareID != "" && m.reply.PrepareID != original
+			})
+			elapsed := time.Second
+			m.environments = map[string]contract.EnvironmentPreparation{key: {
+				State: contract.EnvironmentBuilding, PrepareID: m.reply.PrepareID, BuildElapsed: &elapsed,
+			}}
+			m.checkin()
+			for range 14 {
+				f.step()
+			}
+			if got := f.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
+				t.Fatalf("reissued receipt extended the job's pause deadline: %s %s", got.State, got.DiagnosticCode)
+			}
+		})
+	}
+}
+
 func TestBuildHeartbeatsDoNotRewriteSharingJobs(t *testing.T) {
 	f := newFleet(t, smallGPU)
 	m := f.machine("small-gpu-a")
@@ -365,4 +464,68 @@ variants:
 			t.Errorf("registered environment %s lost production trim protection", name)
 		}
 	}
+}
+
+func TestExtensionTrimProtectsLatestAndRecentProductionVersions(t *testing.T) {
+	host := cpuBox
+	host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}
+	f := newFleet(t, host)
+	m := f.machine("cpu-a")
+	const name = "versioned-source"
+	var versions []contract.Extension
+	for _, i := range []int{1, 2, 3, 4, 9, 6} {
+		x := contract.Extension{Files: map[string][]byte{
+			"extension.yaml": fmt.Appendf(nil, `
+name: %s
+version: %q
+purpose: verify versioned environment protection
+variants:
+  - target: {os: linux, arch: amd64, platform: cpu}
+    environments:
+      main: {lock_file: requirements.txt, python: "3.12"}
+    execution:
+      main: {command: [true-command], environment: main}
+`, name, fmt.Sprint(i)),
+			"requirements.txt": fmt.Appendf(nil, "example @ git+https://example.invalid/repository@%040x\n", i),
+		}}
+		registered, err := env.Register(x)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.c.Call(f.ctx, http.MethodPost, "/api/extensions", x, nil); err != nil {
+			t.Fatal(err)
+		}
+		versions = append(versions, registered)
+	}
+	s := contract.Spec{Name: "old production", Project: "fixture", Class: "production", Extension: name + "@2", WorkerData: contract.WorkerDataEphemeral}
+	j := f.submit(s)
+	f.until("offer the older image", func() bool { return m.reply.Recipe != nil })
+	m.ready = []string{m.reply.Recipe.Key}
+	m.checkin()
+	f.until("run the older production version", func() bool { return m.runs(j.ID) })
+	if err := m.exit(j.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertProtection := func(protected ...int) {
+		t.Helper()
+		needed := m.checkin().Needed
+		for i, x := range versions {
+			want := slices.Contains(protected, i+1)
+			key := x.Variants[0].Environments["main"].Key
+			_, ordinary := needed[key]
+			_, image := needed[contract.RegisteredImageProtection(key)]
+			if ordinary != want || image != want {
+				t.Errorf("version %s protection: ordinary=%t, image=%t, want %t", x.Version, ordinary, image, want)
+			}
+		}
+	}
+	assertProtection(2, 6)
+	f.clock.Advance(24 * time.Hour)
+	f.restart()
+	assertProtection(2, 6)
+	f.clock.Advance(6*24*time.Hour + time.Second)
+	assertProtection(6)
+	s.Name, s.Extension = "queued older version", name+"@4"
+	f.submit(s)
+	assertProtection(4, 6)
 }

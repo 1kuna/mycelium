@@ -2,6 +2,7 @@ package core
 
 import (
 	"cmp"
+	"maps"
 	"slices"
 	"time"
 
@@ -10,18 +11,37 @@ import (
 )
 
 // activeBuildWait joins the selected job to its own recipe's live receipt.
-func (q *Queue) activeBuildWait(p contract.Plan, id string, now time.Time) *store.BuildWait {
-	state := p.Environments[id]
+func (q *Queue) activeBuildWait(w *txn, p contract.Plan, j *store.Job) *store.BuildWait {
+	state := p.Environments[j.ID]
 	m := q.machines[state.Machine]
 	r := p.Prewarm[state.Machine]
-	if state.State != contract.EnvironmentBuilding || m == nil || r == nil || !slices.Contains(p.PrewarmJobs[state.Machine], id) {
+	if state.State != contract.EnvironmentBuilding || m == nil || r == nil || !slices.Contains(p.PrewarmJobs[state.Machine], j.ID) {
 		return nil
 	}
 	receipt := m.rec.Preparation
-	if receipt == nil || receipt.Key != r.Key || receipt.ID != state.PrepareID || !now.Before(receipt.ProgressUntil) {
+	if receipt == nil || receipt.Key != r.Key || receipt.ID != state.PrepareID || !w.now.Before(receipt.ProgressUntil) {
+		return nil
+	}
+	// A job can join a build already offered to other jobs. It inherits
+	// that offer's cutoff when this is its first offer for this key.
+	if !w.now.Before(rememberBuildPause(w, j, receipt)) {
 		return nil
 	}
 	return &store.BuildWait{Machine: m.rec.ID, Receipt: receipt.ID}
+}
+
+func rememberBuildPause(w *txn, j *store.Job, p *store.Preparation) time.Time {
+	if deadline, ok := j.BuildPauseDeadlines[p.Key]; ok {
+		return deadline
+	}
+	j = w.job(j.ID)
+	deadlines := maps.Clone(j.BuildPauseDeadlines)
+	if deadlines == nil {
+		deadlines = make(map[string]time.Time)
+	}
+	deadlines[p.Key] = p.Deadline
+	j.BuildPauseDeadlines = deadlines
+	return p.Deadline
 }
 
 // recordBuildProgress extends one durable freshness bound, capped by the
@@ -135,6 +155,9 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 		reply.PrepareKey = r.Key
 		return
 	}
+	if c.Sample.AtDiskFloor() || !q.preparationRAM(w, m, c.Sample) {
+		return
+	}
 	mv := contract.MachineView{Inventory: m.Inventory, PublicEnvironments: c.PublicEnvironments}
 	var jobs []string
 	for _, id := range q.plan.PrewarmJobs[m.ID] {
@@ -145,7 +168,10 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 		if slices.ContainsFunc(q.variants[id], func(v contract.Variant) bool {
 			v = v.ForInventory(m.Inventory)
 			missing := v.MissingBeforeGrant(j.Spec.WorkerData == contract.WorkerDataEphemeral, &mv, c.Ready)
-			return missing != nil && missing.Key == r.Key && allowsEnvironment(&m.Inventory, v)
+			return missing != nil && missing.Key == r.Key && allowsEnvironment(&m.Inventory, v) &&
+				!slices.ContainsFunc(c.Sample.Disk, func(vol contract.DiskVolume) bool {
+					return vol.FreeBytes-vol.FloorBytes < missing.PreparationDisk(v.MinScratch)
+				})
 		}) {
 			jobs = append(jobs, id)
 		}
@@ -162,7 +188,7 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 		}
 		return
 	}
-	if c.Sample.AtDiskFloor() || c.Sample.FreeCPUs < 1 || c.Sample.MemoryStale {
+	if c.Sample.FreeCPUs < 1 {
 		return
 	}
 	// Queue-first upgrades still offer unchanged recipes to older workers.
@@ -179,5 +205,31 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 		p = &store.Preparation{ID: newID(), Key: r.Key, Jobs: jobs, Deadline: w.now.Add(contract.EnvironmentBuildLimit)}
 		w.machine(m.ID).Preparation = p
 	}
+	for _, id := range jobs {
+		j := w.jobOr(id)
+		if j.Spec.Class == "production" && j.StartBy != nil && j.Spec.StartBy == nil && j.Starts == 0 {
+			rememberBuildPause(w, j, p)
+		}
+	}
 	reply.PrepareKey, reply.PrepareID, reply.Recipe = r.Key, p.ID, r
+}
+
+// A builder needs positive uncommitted RAM. Recheck the sample that would
+// deliver the preparation order, including grants made since the plan.
+func (q *Queue) preparationRAM(w *txn, m *store.Machine, s contract.Sample) bool {
+	if rec := w.machines[m.ID]; rec != nil {
+		m = rec
+	}
+	if !m.MemoryStopAt.IsZero() && !s.At.After(m.MemoryStopAt) {
+		return false
+	}
+	var builder contract.AttemptRef
+	expected := map[contract.AttemptRef]map[string]uint64{builder: {"ram": 1}}
+	for id := range q.attempts {
+		a := w.attemptOr(id)
+		if a.Machine == m.ID && a.Live() {
+			expected[a.Ref] = a.Expected
+		}
+	}
+	return s.PoolsRoom(builder, expected, nil)
 }
