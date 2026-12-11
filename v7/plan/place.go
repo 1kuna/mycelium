@@ -91,7 +91,7 @@ func (p *pass) place(j *job) {
 		b, why := p.best(append(now, wait...))
 		if !b.startable() {
 			f, fwhy := p.best(now)
-			if p.worthWaiting(j, b, f) {
+			if !j.v.HadReleaseClaim && j.v.AlternateYield == nil && !p.waitingForStop(b) && p.worthWaiting(j, b, f) {
 				p.head(j, b, contract.ReasonFasterElsewhere, b.start, true, p.releasedBy(b, b.start), "waiting is expected to finish sooner")
 				p.adviseEarlierGPU(b, open)
 				return
@@ -109,6 +109,10 @@ func (p *pass) place(j *job) {
 		until, g := b.start, p.releasedBy(b, b.start)
 		if !b.known {
 			until, g = p.soon(b.m), p.awaited(b)
+		}
+		if _, ok := b.m.fit(b, g); !ok {
+			p.out.Reasons[id] = p.reason(contract.ReasonReleasing, b.m.v.ID, nil, short(b))
+			return
 		}
 		p.head(j, b, contract.ReasonWaitingForRoom, until, b.known, g, short(b))
 		p.adviseEarlierGPU(b, open)
@@ -283,7 +287,7 @@ func (p *pass) start(j *job, r *route, why string) {
 
 // head makes j the head of r's room: its fence keeps that room until its
 // earliest start, and its reason is bounded by that start.
-func (p *pass) head(j *job, r *route, code string, until time.Time, known bool, g gone, detail string) {
+func (p *pass) head(j *job, r *route, code string, until time.Time, known bool, g gone, detail string) *fence {
 	p.readyEnvironment(j, r)
 	f := r.m.fenceFor(r, until, known, g)
 	r.m.fences = append(r.m.fences, f)
@@ -296,6 +300,7 @@ func (p *pass) head(j *job, r *route, code string, until time.Time, known bool, 
 		}
 	}
 	p.out.Reasons[j.v.ID] = p.reason(code, r.m.v.ID, &until, detail)
+	return f
 }
 
 func outFences(m *machine, f *fence) []contract.Fence {
@@ -374,65 +379,134 @@ func (r *route) placement(g gone) string {
 
 func gib(b int64) string { return fmt.Sprintf("%.1f GiB", float64(b)/(1<<30)) }
 
-// makeRoom moves running work through the one move path (spec §2.4 item 7):
-// production releases lower-tier attempts on one chosen host when releasing
-// them would make it fit (memory v2 R2); higher-ranked work moves resumable
-// lower-ranked work; and portable work leaves the one machine that can run
-// a waiting job (MY-18, MY-26). It prefers the host whose release costs
-// least, and counts attempts already stopping as room on its way.
+// makeRoom prefers a fitting route with credible stops already in progress.
+// Once a route must go around a stopped holder, it orders one alternate at
+// a time. Every stop and every claim uses the same fit calculation.
 func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 	onlyOne := p.machinesFor(j) == 1
 	type option struct {
 		r       *route
 		victims []*holder
-		causes  []contract.StopCause
+		causes  map[*holder]contract.StopCause
+		claimed map[*holder]bool
+		until   time.Time
 		cost    time.Duration
 	}
 	var best *option
-	for _, r := range open {
-		if r.fence != nil || r.startable() {
+	alternate := j.v.HadReleaseClaim || j.v.AlternateYield != nil
+	pending := func(h *holder) bool { return h.releasing(j) }
+	admit := func(r *route, g gone) bool {
+		f, _ := p.refusingFence(r, r.startOr(p.soon(r.m)), g)
+		return f == nil
+	}
+	for _, candidate := range open {
+		if candidate.startable() {
 			continue
 		}
-		pending := (*holder).releasing
+		r := *candidate
 		var cands []*holder
-		var causes []contract.StopCause
+		causes := map[*holder]contract.StopCause{}
 		for _, h := range r.m.holders {
 			if c, ok := p.cause(j, h, onlyOne); ok {
-				cands, causes = append(cands, h), append(causes, c)
+				cands = append(cands, h)
+				causes[h] = c
 			}
 		}
-		victims, ok := r.m.release(r, pending, stopOrder(cands))
+		cands = stopOrder(cands)
+		rp, ok := r.m.planRelease(&r, pending, cands, admit)
+		if !alternate && (!ok || len(rp.victims) > 0) &&
+			slices.ContainsFunc(r.m.holders, func(h *holder) bool {
+				return !pending(h) && h.stopping && h.a != nil && !h.a.ReleaseBy.IsZero() && !h.a.Inactive
+			}) {
+			firstWindow := func(h *holder) bool {
+				return pending(h) || h.stopping && h.a != nil && !h.a.ReleaseBy.IsZero() && !h.a.Inactive
+			}
+			if old, fits := r.m.planRelease(&r, firstWindow, cands, admit); fits && (!ok || len(old.victims) < len(rp.victims)) {
+				alternate = true
+			}
+		}
 		if !ok {
 			continue
 		}
-		o := &option{r: r, victims: victims}
-		for _, h := range victims {
-			o.causes = append(o.causes, causes[slices.Index(cands, h)])
+		r.devices = rp.cards
+		o := &option{r: &r, victims: rp.victims, causes: causes, claimed: rp.claimed, until: rp.until}
+		immediate := len(rp.victims) > 0
+		for _, h := range rp.victims {
 			o.cost += p.moveCost(h)
+			immediate = immediate && h.backfill
 		}
-		if !preemptsLower(j.v.Class) && slices.ContainsFunc(o.victims, func(h *holder) bool { return !h.backfill }) && !p.worthMoving(j, wait, o.cost) {
+		if !preemptsLower(j.v.Class) && len(rp.victims) > 0 && !immediate && !p.worthMoving(j, wait, o.cost) {
 			continue
 		}
-		if best == nil || o.cost < best.cost || o.cost == best.cost && p.tie(o.r, best.r) < 0 {
+		if best == nil || cmp.Or(cmp.Compare(o.cost, best.cost), o.until.Compare(best.until), p.tie(o.r, best.r)) < 0 {
 			best = o
 		}
 	}
 	if best == nil {
 		return false
 	}
-	var grace time.Duration
-	for i, h := range best.victims {
-		grace = max(grace, p.stop(h, best.causes[i], j.v.ID))
+
+	r := best.r
+	victims := best.victims
+	inFlight := p.pendingAlternate(j)
+	switch {
+	case !inFlight.IsZero():
+		victims = nil
+	case alternate && len(victims) > 1:
+		victims = victims[:1]
 	}
-	for _, h := range best.r.m.holders {
-		if h.releasing() && h.job != nil && h.a != nil {
-			grace = max(grace, p.grace(h.a, h.job.v))
+	for _, h := range victims {
+		p.stop(h, best.causes[h], j.v.ID, alternate)
+	}
+	// The selected set can include additional holders that will be asked
+	// to yield after the current alternate settles. Their cards, and any
+	// partial releases, stay available to this waiter in the meantime.
+	if r.width > 0 {
+		r.cands = slices.DeleteFunc(slices.Clone(r.cands), func(d *device) bool {
+			return !slices.Contains(r.devices, d.d.ID)
+		})
+	}
+	claimed := func(h *holder) bool { return best.claimed[h] }
+	var until time.Time
+	if len(victims) < len(best.victims) {
+		until = inFlight
+	}
+	for _, h := range r.m.holders {
+		if h.stopping && claimed(h) && h.ends {
+			until = later(until, h.end)
 		}
 	}
-	r := best.r
-	r.devices, _ = r.m.fit(r, (*holder).releasing)
-	p.head(j, r, contract.ReasonReleasing, p.now.Add(grace+r.m.v.Allowance), false, (*holder).releasing, "")
+	f := p.head(j, r, contract.ReasonReleasing, until, false, claimed, "")
+	f.releaseClaim, f.realBlocker = true, false
+	claim := contract.ReleaseClaim{Devices: r.devices}
+	for _, h := range r.m.holders {
+		if claimed(h) {
+			claim.Holders = append(claim.Holders, h.a.Ref)
+		}
+	}
+	p.out.ReleaseClaims[j.v.ID] = claim
 	return true
+}
+
+func (p *pass) pendingAlternate(j *job) time.Time {
+	if j.v.AlternateYield != nil {
+		for _, m := range p.machines {
+			for _, h := range m.holders {
+				if h.a != nil && h.a.Ref == *j.v.AlternateYield && p.now.Before(h.a.ReleaseBy) {
+					return h.a.ReleaseBy
+				}
+			}
+		}
+	}
+	return time.Time{}
+}
+
+func (p *pass) waitingForStop(r *route) bool {
+	withoutStops := func(h *holder) bool {
+		return !h.stopping && h.ends && !h.end.After(r.start) || p.reclaimable(r, h)
+	}
+	_, fits := r.m.fit(r, withoutStops)
+	return !fits
 }
 
 // worthMoving: a move must cost less than waiting. Production never waits
@@ -572,19 +646,23 @@ func stopOrder(hs []*holder) []*holder {
 	return out
 }
 
-// stop sends an attempt down the move path and returns its grace.
-func (p *pass) stop(h *holder, cause contract.StopCause, forJob string) time.Duration {
+// stop orders a move and fixes this pass's forecast from the same
+// delivery, shutdown and release-report windows the queue commits.
+func (p *pass) stop(h *holder, cause contract.StopCause, forJob string, alternate bool) {
 	h.stopping = true
-	var jv *contract.JobView
+	grace := contract.StopGrace(h.a.Resumable, 0, p.allowance(h.a.Machine))
 	if h.job != nil {
-		jv = h.job.v
+		grace = p.grace(h.job.v, h.a.Machine)
 	}
-	grace := p.grace(h.a, jv)
-	if cause == contract.StopMemory && !h.a.Resumable {
-		grace = 0
-	}
-	p.out.Stops = append(p.out.Stops, contract.Stop{Ref: h.a.Ref, Cause: cause, Save: h.a.Resumable, Grace: grace, For: forJob})
-	return grace
+	p.forecastStop(h, grace)
+	p.out.Stops = append(p.out.Stops, contract.Stop{Ref: h.a.Ref, Cause: cause, Save: h.a.Resumable, Grace: grace, For: forJob, Alternate: alternate})
+}
+
+func (p *pass) forecastStop(h *holder, grace time.Duration) {
+	m := p.byID[h.a.Machine]
+	h.stopping = true
+	h.end, h.ends = p.now.Add(grace+2*m.v.Allowance), true
+	m.sortHolders()
 }
 
 // stopForMemory moves one started attempt at the RAM reserve when the
@@ -606,7 +684,7 @@ func (p *pass) stopForMemory() {
 			}
 		}
 		if len(on) > 0 {
-			p.stop(stopOrder(on)[0], contract.StopMemory, "")
+			p.stop(stopOrder(on)[0], contract.StopMemory, "", false)
 		}
 	}
 }

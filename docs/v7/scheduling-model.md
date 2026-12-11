@@ -124,6 +124,22 @@ evidence.
    starts or leaves the queue. Lower ranks can use surplus room. The cost
    is idle reserved cards and serial alternate moves during the wait. This
    prevents both duplicate displacement and lower ranks taking each freed card.
+
+   When selecting which stopping-holder forecasts to claim for a candidate card
+   set, optimize in order: (a) earliest start via the exact deadline cutoff
+   `t*` (binary search over sorted distinct release deadlines), then (b) fewest
+   claimed releases and smallest claimed footprint (RAM, cores, then card VRAM)
+   so other work and non-delaying backfill get the rest. Mandatory forecasts
+   and single-holder covers (`k = 1`) are selected exactly. When two or more
+   optional holders are needed (`k >= 2`), the planner approximates the minimum
+   cover with a largest-progress-first greedy cover over remaining pool, core,
+   and job-slot deficits (breaking equal-progress ties by smallest footprint),
+   followed by smallest-first redundancy pruning. With `n` forecast holders on
+   a machine, each claim selection makes at most `ceil(log2(n+1)) + 4n + 2`
+   fit/admissibility checks (`O(n)` evaluations and `O(n^2)` scoring work,
+   polynomial under `q.mu`) at the cost that multi-holder covers can
+   occasionally claim an extra or slightly larger holder than an exponential
+   exact cover.
 3. **Settle from the observed exit and keep the stop as separate evidence.**
    A committed cancel closes publication and spends no retry. Otherwise an
    eligible success observed before the stop took effect can settle. A proven

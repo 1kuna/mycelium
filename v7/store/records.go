@@ -24,14 +24,16 @@ type Job struct {
 	Fingerprint  string            `json:"fingerprint,omitempty"`
 	Notify       string            `json:"notify,omitempty"` // completion target (--notify)
 
-	Attempt         int       `json:"attempt"`                // current attempt
-	LastGranted     int       `json:"last_granted,omitempty"` // previous high-water if custody returned to an earlier attempt
-	Starts          int       `json:"starts"`
-	Losses          int       `json:"losses"`
-	InfraRetries    int       `json:"infrastructure_retries"`
-	Preemptions     int       `json:"preemption_count"`
-	PlannedStops    int       `json:"planned_stops"`
-	LastPlannedStop time.Time `json:"last_planned_stop,omitzero"`
+	Attempt         int                  `json:"attempt"`                // current attempt
+	LastGranted     int                  `json:"last_granted,omitempty"` // previous high-water if custody returned to an earlier attempt
+	Starts          int                  `json:"starts"`
+	Losses          int                  `json:"losses"`
+	InfraRetries    int                  `json:"infrastructure_retries"`
+	Preemptions     int                  `json:"preemption_count"`
+	PlannedStops    int                  `json:"planned_stops"`
+	LastPlannedStop time.Time            `json:"last_planned_stop,omitzero"`
+	HadReleaseClaim bool                 `json:"had_release_claim,omitempty"`
+	AlternateYield  *contract.AttemptRef `json:"alternate_yield,omitempty"`
 	// Refused counts each machine's host-side launch refusals for this job
 	// since its last start there.
 	Refused map[string]int `json:"refused,omitempty"`
@@ -145,6 +147,7 @@ type Attempt struct {
 	PeakSamples       map[string]uint64            `json:"peak_samples,omitempty"`
 	MemoryAtStop      *contract.MemoryStopReading  `json:"memory_at_stop,omitempty"`
 	WorkerStop        contract.StopCause           `json:"worker_stop,omitempty"`
+	WorkerReleaseBy   time.Time                    `json:"worker_release_by,omitzero"`
 }
 
 // Live reports whether the attempt may still hold its machine.
@@ -159,6 +162,8 @@ type StopOrder struct {
 	Save         bool               `json:"save,omitempty"`
 	Grace        time.Duration      `json:"grace,omitempty"`
 	At           time.Time          `json:"at"`
+	ReleaseBy    time.Time          `json:"release_by,omitzero"`
+	Window       time.Duration      `json:"window,omitempty"`
 	For          string             `json:"for,omitempty"`
 	Kill         bool               `json:"kill,omitempty"`
 	RAMAtReserve bool               `json:"ram_at_reserve,omitempty"` // a planner memory move used a measured RAM shortage

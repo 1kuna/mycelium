@@ -3,6 +3,7 @@ package plan
 import (
 	"cmp"
 	"iter"
+	"maps"
 	"math"
 	"slices"
 	"time"
@@ -178,7 +179,13 @@ func (p *pass) describe(m *machine, h *holder) {
 	}
 	v := &h.job.v.Variants[vi]
 	h.wholeHost = v.Exclusive && v.Cards == 0
-	if h.a.UnconfirmedCustody {
+	if h.a.UnconfirmedCustody || h.a.Inactive {
+		return
+	}
+	if h.stopping {
+		if m.v.Fresh && p.now.Before(h.a.ReleaseBy) {
+			h.end, h.ends = h.a.ReleaseBy, true
+		}
 		return
 	}
 	e := p.estimate(h.job, vi, m)
@@ -196,7 +203,9 @@ func (p *pass) describe(m *machine, h *holder) {
 
 func (h *holder) unconfirmedCustody() bool { return h.a != nil && h.a.UnconfirmedCustody }
 
-func (h *holder) releasing() bool { return h.stopping && !h.unconfirmedCustody() }
+func (h *holder) releasing(j *job) bool {
+	return h.stopping && h.ends && (j.v.AbsoluteStartBy == nil || !h.end.After(*j.v.AbsoluteStartBy))
+}
 
 func (h *holder) class() string {
 	if h.a != nil {
@@ -368,29 +377,53 @@ func (m *machine) darwinJobSlots(g gone) int {
 	return slots
 }
 
-// fit is memory v2's R1 with cores and cards: the route fits when its E
-// fits S on every pool it needs, its cores fit, and it gets its cards, with
-// the holders g marks treated as released. It returns the cards it gets.
-func (m *machine) fit(r *route, g gone) ([]string, bool) {
+// fits reports whether r fits on m with the holders g marks treated as
+// released, without allocating or sorting a candidate card slice.
+func (m *machine) fits(r *route, g gone) bool {
 	if m.pools["ram"] == nil || m.slack("ram", g) < r.host || m.cores(g)+1e-9 < r.cores {
-		return nil, false
+		return false
 	}
 	if r.jobSlot && m.darwinJobSlots(g) < 1 {
-		return nil, false
+		return false
 	}
 	if r.guestRAM != "" && (m.pools[r.guestRAM] == nil || m.slack(r.guestRAM, g) < r.host) {
-		return nil, false
+		return false
 	}
 	for _, h := range m.holders {
 		if g != nil && g(h) {
 			continue
 		}
 		if h.wholeHost || r.wholeHost {
-			return nil, false
+			return false
 		}
 	}
 	if r.width == 0 {
+		return true
+	}
+	free := 0
+	for _, d := range r.cands {
+		if m.cardFree(d, r, g) {
+			free++
+			if free == r.width {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// fit is memory v2's R1 with cores and cards: the route fits when its E
+// fits S on every pool it needs, its cores fit, and it gets its cards, with
+// the holders g marks treated as released. It returns the cards it gets.
+func (m *machine) fit(r *route, g gone) ([]string, bool) {
+	if !m.fits(r, g) {
+		return nil, false
+	}
+	if r.width == 0 {
 		return nil, true
+	}
+	if len(r.cands) == r.width {
+		return cardIDs(r.cands), true
 	}
 	cards := m.freeCards(r, g)
 	if len(cards) < r.width {
@@ -418,7 +451,7 @@ func (m *machine) freeCards(r *route, g gone) []*device {
 			cards = append(cards, d)
 		}
 	}
-	if len(cards) > 1 && !r.wholeDev {
+	if len(cards) > r.width && len(cards) > 1 && !r.wholeDev {
 		used := func(d *device) bool {
 			return slices.ContainsFunc(m.holders, func(h *holder) bool {
 				return (g == nil || !g(h)) && slices.Contains(h.devices, d.d.ID)
@@ -500,7 +533,7 @@ func (p *pass) interactiveResidents(r *route) []string {
 // movable backfill holder r's head will reclaim at its start.
 func (p *pass) releasedBy(r *route, until time.Time) gone {
 	return func(h *holder) bool {
-		return h.ends && !h.end.After(until) || p.reclaimable(r, h)
+		return h.ends && (!h.stopping || h.releasing(r.j)) && !h.end.After(until) || p.reclaimable(r, h)
 	}
 }
 
@@ -521,7 +554,7 @@ func (p *pass) earliest(r *route) (time.Time, []string, gone, bool) {
 		if p.reclaimable(r, m.holders[k-1]) {
 			continue
 		}
-		g := func(h *holder) bool { return h.pos < k || p.reclaimable(r, h) }
+		g := p.releasedBy(r, m.holders[k-1].end)
 		if cards, ok := m.fit(r, g); ok {
 			return later(m.holders[k-1].end, p.now), cards, g, true
 		}
@@ -586,15 +619,48 @@ func (m *machine) unhold(h *holder) {
 	m.holders = m.holders[:len(m.holders)-1]
 }
 
-// release is the set of hs whose release beside what g already marks makes
-// r fit, over each viable card set: holders on the other cards stay
-// unless r is short of the host room they free. Between sets it takes
-// the one whose most important holder is in the least important tier (MY-30:
-// never a higher tier when lower ones free the room), then the fewest, then
-// the one earliest in hs's order.
-func (m *machine) release(r *route, g gone, hs []*holder) ([]*holder, bool) {
+type releasePlan struct {
+	victims    []*holder
+	cards      []string
+	claimed    map[*holder]bool
+	until      time.Time
+	ramSlack   int64
+	coresSlack float64
+}
+
+func compareFloat(a, b float64) int {
+	switch {
+	case a+1e-9 < b:
+		return -1
+	case b+1e-9 < a:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// planRelease chooses the release set over each viable card set: holders on
+// other cards stay unless r is short of the host room they free. Between sets
+// it takes the one whose most important new stop is in the least important
+// tier (MY-30: zero new stops beats any new stop), then the fewest new stops,
+// then the earliest in hs's order, then the earliest release time of the
+// claimed forecasts, then the fewest claimed forecasts, then the smallest
+// claimed release footprint (RAM, then cores) so other production work or
+// non-delaying backfill gets the rest.
+func (m *machine) planRelease(r *route, g gone, hs []*holder, admit func(*route, gone) bool) (releasePlan, bool) {
 	if r.width == 0 {
-		return m.releaseOn(r, g, hs)
+		victims, ok := m.releaseOn(r, g, hs, admit)
+		if !ok {
+			return releasePlan{}, false
+		}
+		claimed, until, ramSlack, coresSlack := m.claimRelease(r, g, victims, admit)
+		return releasePlan{victims: victims, claimed: claimed, until: until, ramSlack: ramSlack, coresSlack: coresSlack}, true
+	}
+	if best, ok := m.planZeroStop(r, g, admit); ok {
+		return best, true
+	}
+	if len(hs) == 0 {
+		return releasePlan{}, false
 	}
 	pos := make(map[*holder]int, len(hs))
 	for i, h := range hs {
@@ -604,21 +670,582 @@ func (m *machine) release(r *route, g gone, hs []*holder) ([]*holder, bool) {
 		_, in := pos[h]
 		return in || g != nil && g(h)
 	}
-	var best []*holder
+	avail := m.freeCards(r, all)
+	if admit != nil {
+		avail = m.unclaimedCards(r, avail, all)
+	}
+	if len(avail) < r.width {
+		return releasePlan{}, false
+	}
+	var best releasePlan
 	found := false
 	on := *r
-	for set := range cardSets(m.freeCards(r, all), r.width) {
+	for set := range cardSets(avail, r.width) {
 		on.cands = set
-		got, ok := m.releaseOn(&on, g, hs)
-		if ok && (!found || cmp.Or(cmp.Compare(top(best), top(got)), cmp.Compare(len(got), len(best)),
-			slices.CompareFunc(got, best, func(a, b *holder) int { return pos[a] - pos[b] })) < 0) {
-			best, found = got, true
+		on.devices = cardIDs(set)
+		got, ok := m.releaseOn(&on, g, hs, admit)
+		if !ok {
+			continue
 		}
-		if found && len(best) == 0 {
-			break
+		victimCmp := 0
+		if found {
+			victimCmp = cmp.Or(
+				cmp.Compare(top(best.victims), top(got)),
+				cmp.Compare(len(got), len(best.victims)),
+				slices.CompareFunc(got, best.victims, func(a, b *holder) int { return pos[a] - pos[b] }),
+			)
+			if victimCmp > 0 {
+				continue
+			}
+		}
+		claimed, until, ramSlack, coresSlack := m.claimRelease(&on, g, got, admit)
+		cand := releasePlan{victims: got, cards: on.devices, claimed: claimed, until: until, ramSlack: ramSlack, coresSlack: coresSlack}
+		if !found || cmp.Or(
+			victimCmp,
+			cand.until.Compare(best.until),
+			cmp.Compare(len(cand.claimed), len(best.claimed)),
+			cmp.Compare(cand.ramSlack, best.ramSlack),
+			compareFloat(cand.coresSlack, best.coresSlack),
+		) < 0 {
+			best, found = cand, true
 		}
 	}
 	return best, found
+}
+
+// planZeroStop finds the best card set needing zero new stops (using only
+// forecasts in g). Scanning distinct forecast deadlines in ascending order
+// finds the earliest feasible start first, and an exact bound on claim count
+// and claimed footprint stops the search once the incumbent cannot be beaten.
+func (m *machine) planZeroStop(r *route, g gone, admit func(*route, gone) bool) (releasePlan, bool) {
+	base := *r
+	if admit != nil {
+		base.cands = m.unclaimedCards(r, r.cands, g)
+		if len(base.cands) < r.width {
+			return releasePlan{}, false
+		}
+	}
+	if !m.fits(&base, g) {
+		return releasePlan{}, false
+	}
+	deadlines := []time.Time{{}}
+	for _, h := range m.holders {
+		if g != nil && g(h) && h.ends {
+			if len(deadlines) == 1 || !h.end.Equal(deadlines[len(deadlines)-1]) {
+				deadlines = append(deadlines, h.end)
+			}
+		}
+	}
+	ramDeficit := max(int64(0), r.host-m.slack("ram", nil))
+	coreDeficit := max(0.0, r.cores-m.cores(nil))
+	on := base
+	for idx, t := range deadlines {
+		gt := func(h *holder) bool {
+			return g != nil && g(h) && (!h.ends || idx > 0 && !h.end.After(t))
+		}
+		if !m.fits(&base, gt) {
+			continue
+		}
+		avail := m.freeCards(&base, gt)
+		if admit != nil {
+			avail = m.unclaimedCards(&base, avail, gt)
+		}
+		if len(avail) < r.width {
+			continue
+		}
+		var gtHolders []*holder
+		for _, h := range m.holders {
+			if gt(h) {
+				gtHolders = append(gtHolders, h)
+			}
+		}
+		type cardInfo struct {
+			holders int
+			ram     int64
+			cores   float64
+		}
+		info := make(map[*device]cardInfo, len(avail))
+		freeNow := 0
+		for _, d := range avail {
+			if m.cardFree(d, r, nil) {
+				freeNow++
+				continue
+			}
+			var ci cardInfo
+			for _, h := range gtHolders {
+				if slices.Contains(h.devices, d.d.ID) {
+					ci.holders++
+					ci.ram += h.commit["ram"]
+					ci.cores += h.cores
+				}
+			}
+			info[d] = ci
+		}
+		needHost := r.width == 1 && (ramDeficit > 0 || coreDeficit > 1e-9)
+		coversHost := func(ci cardInfo) bool {
+			return ci.ram >= ramDeficit && ci.cores+1e-9 >= coreDeficit
+		}
+		slices.SortStableFunc(avail, func(a, b *device) int {
+			ia, ib := info[a], info[b]
+			coverCmp := 0
+			if needHost && ia.holders > 0 && ib.holders > 0 {
+				coverCmp = compareBool(!coversHost(ia), !coversHost(ib))
+			}
+			return cmp.Or(
+				cmp.Compare(ia.holders, ib.holders),
+				coverCmp,
+				cmp.Compare(ia.ram, ib.ram),
+				compareFloat(ia.cores, ib.cores),
+			)
+		})
+		minClaimed, minRAMSlack, minCoresSlack := m.zeroStopBound(r, avail, freeNow, gtHolders)
+
+		var best releasePlan
+		found := false
+		for set := range cardSets(avail, r.width) {
+			on.cands = set
+			on.devices = cardIDs(set)
+			if admit != nil && !admit(&on, gt) {
+				continue
+			}
+			claimed, until, ramSlack, coresSlack := m.claimRelease(&on, gt, nil, admit)
+			cand := releasePlan{cards: on.devices, claimed: claimed, until: until, ramSlack: ramSlack, coresSlack: coresSlack}
+			if !found || cmp.Or(
+				cand.until.Compare(best.until),
+				cmp.Compare(len(cand.claimed), len(best.claimed)),
+				cmp.Compare(cand.ramSlack, best.ramSlack),
+				compareFloat(cand.coresSlack, best.coresSlack),
+			) < 0 {
+				best, found = cand, true
+				if (idx == 0 && best.until.IsZero() || idx > 0 && !best.until.After(t)) &&
+					len(best.claimed) <= minClaimed && best.ramSlack <= minRAMSlack && best.coresSlack <= minCoresSlack+1e-9 {
+					return best, true
+				}
+			}
+		}
+		if found {
+			return best, true
+		}
+	}
+	return releasePlan{}, false
+}
+
+// unclaimedCards drops devices that higher-ranked release-claim fences make
+// infeasible for r under g (either by exclusive device claim without a bypass
+// or by exhausting the device's shared memory ledger). It also returns nil if
+// the host-level release-claim ledger already refuses r independent of cards.
+func (m *machine) unclaimedCards(r *route, cards []*device, g gone) []*device {
+	var claims []*fence
+	for _, f := range m.fences {
+		if f.releaseClaim && f.head.rank.compare(r.j.rank) < 0 {
+			claims = append(claims, f)
+		}
+	}
+	if len(claims) == 0 {
+		return cards
+	}
+	hostOnly := *r
+	hostOnly.devices = nil
+	if m.releaseClaimBlock(&hostOnly, g) != nil {
+		return nil
+	}
+	released := func(h *holder) bool {
+		return g != nil && g(h) || slices.ContainsFunc(claims, func(f *fence) bool { return f.gone[h] })
+	}
+	out := make([]*device, 0, len(cards))
+	for _, d := range cards {
+		blocked := false
+		var claimedVRAM int64
+		for _, f := range claims {
+			if !f.known && !f.realBlocker &&
+				f.r.width > 0 && len(f.r.cands) == f.r.width &&
+				!contract.SharesDevice(f.r.wholeDev, r.wholeDev) &&
+				slices.Contains(f.r.devices, d.d.ID) {
+				blocked = true
+				break
+			}
+			claimedVRAM += f.need[d.d.ID]
+		}
+		if !blocked && d.pool != nil && claimedVRAM > 0 {
+			if m.slack(d.d.ID, released)-r.cardNeed(d) < claimedVRAM {
+				blocked = true
+			}
+		}
+		if !blocked {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// zeroStopBound returns sound lower bounds on len(claimed), ramSlack, and
+// coresSlack for any zero-new-stop claim at the current deadline.
+func (m *machine) zeroStopBound(r *route, avail []*device, freeNow int, gtHolders []*holder) (minClaimed int, minRAMSlack int64, minCoresSlack float64) {
+	freeRAM := m.slack("ram", nil)
+	freeCores := m.cores(nil)
+	hostFitsNow := freeRAM >= r.host && freeCores+1e-9 >= r.cores && (!r.jobSlot || m.jobSlots >= 1) &&
+		(r.guestRAM == "" || m.pools[r.guestRAM] != nil && m.slack(r.guestRAM, nil) >= r.host) &&
+		!slices.ContainsFunc(m.holders, func(h *holder) bool { return h.wholeHost || r.wholeHost })
+
+	availBlocked := make(map[string]bool, len(avail))
+	for _, d := range avail {
+		if !m.cardFree(d, r, nil) {
+			availBlocked[d.d.ID] = true
+		}
+	}
+	var rams []int64
+	var cores []float64
+	maxTouch := 0
+	wholeCount := 0
+	for _, h := range gtHolders {
+		touch := 0
+		for _, id := range h.devices {
+			if availBlocked[id] {
+				touch++
+			}
+		}
+		maxTouch = max(maxTouch, touch)
+		if h.wholeHost || r.wholeHost {
+			wholeCount++
+		}
+		if !hostFitsNow || len(m.fences) > 0 || touch > 0 {
+			rams = append(rams, h.commit["ram"])
+			cores = append(cores, h.cores)
+		}
+	}
+	slices.Sort(rams)
+	slices.Sort(cores)
+
+	kRAM := 0
+	for have := freeRAM; have < r.host && kRAM < len(rams); kRAM++ {
+		have += rams[len(rams)-1-kRAM]
+	}
+	kCores := 0
+	for have := freeCores; have+1e-9 < r.cores && kCores < len(cores); kCores++ {
+		have += cores[len(cores)-1-kCores]
+	}
+	kCards := 0
+	if need := r.width - freeNow; need > 0 && maxTouch > 0 {
+		kCards = (need + maxTouch - 1) / maxTouch
+	}
+	kOther := wholeCount
+	if r.jobSlot && m.jobSlots < 1 {
+		kOther = max(kOther, 1)
+	}
+	minClaimed = max(kRAM, kCores, kCards, kOther)
+	var bottomRAM int64
+	var bottomCores float64
+	for i := 0; i < minClaimed && i < len(rams); i++ {
+		bottomRAM += rams[i]
+		bottomCores += cores[i]
+	}
+	return minClaimed, max(int64(0), freeRAM+bottomRAM-r.host), max(0.0, freeCores+bottomCores-r.cores)
+}
+
+// claimRelease computes a subset of g needed beside victims for r to fit and
+// pass admit in polynomial time, optimizing in order:
+//  1. earliest start (exact): binary search the sorted distinct deadlines in g
+//     for the earliest cutoff t* where victims plus forecasts <= t* suffice;
+//  2. mandatory reduction (exact): lock every forecast <= t* whose removal
+//     breaks fit or admit;
+//  3. fewest releases, then smallest total footprint (RAM, cores, card VRAM),
+//     preferring later releases within t* so earlier releases remain free:
+//     exact for k=1; for k>=2, largest-progress-first greedy cover over
+//     remaining pool/core/slot deficits, then smallest-first redundancy pruning.
+//
+// With n = len(g), claimRelease performs at most ceil(log2(n+1)) + 4n + 2
+// fit/admit checks and O(n^2) scoring work.
+func (m *machine) claimRelease(r *route, g gone, victims []*holder, admit func(*route, gone) bool) (map[*holder]bool, time.Time, int64, float64) {
+	in := make([]bool, len(m.holders))
+	var allForecasts []*holder
+	for _, h := range m.holders {
+		if slices.Contains(victims, h) {
+			in[h.pos] = true
+		} else if g != nil && g(h) {
+			allForecasts = append(allForecasts, h)
+		}
+	}
+	claimed := func(h *holder) bool { return h.pos >= 0 && in[h.pos] }
+	ok := func() bool {
+		return m.fits(r, claimed) && (admit == nil || admit(r, claimed))
+	}
+
+	var forecasts []*holder
+	if !ok() && len(allForecasts) > 0 {
+		// 1. Exact earliest start cutoff t* via binary search on sorted deadlines.
+		deadlines := []time.Time{{}}
+		for _, h := range allForecasts {
+			if h.ends {
+				if len(deadlines) == 1 || !h.end.Equal(deadlines[len(deadlines)-1]) {
+					deadlines = append(deadlines, h.end)
+				}
+			}
+		}
+		applyDeadline := func(idx int) {
+			t := deadlines[idx]
+			forecasts = forecasts[:0]
+			for _, h := range allForecasts {
+				if !h.ends || idx > 0 && !h.end.After(t) {
+					in[h.pos] = true
+					forecasts = append(forecasts, h)
+				} else {
+					in[h.pos] = false
+				}
+			}
+		}
+		lo, hi := 0, len(deadlines)-1
+		for lo < hi {
+			mid := (lo + hi) / 2
+			applyDeadline(mid)
+			if ok() {
+				hi = mid
+			} else {
+				lo = mid + 1
+			}
+		}
+		applyDeadline(lo)
+
+		// 2. Partition into strictly mandatory forecasts and optional forecasts.
+		var optional []*holder
+		for _, h := range forecasts {
+			in[h.pos] = false
+			if ok() {
+				optional = append(optional, h)
+			}
+			in[h.pos] = true
+		}
+		for _, h := range optional {
+			in[h.pos] = false
+		}
+
+		// 3. Fewest releases, then smallest total over optional forecasts.
+		if len(optional) > 0 && !ok() {
+			cardVRAM := func(h *holder) int64 {
+				var total int64
+				for _, d := range r.cands {
+					if !d.d.Unified {
+						total += h.commit[d.d.ID]
+					}
+				}
+				return total
+			}
+			slices.SortStableFunc(optional, func(a, b *holder) int {
+				return cmp.Or(
+					cmp.Compare(a.commit["ram"], b.commit["ram"]),
+					compareFloat(a.cores, b.cores),
+					cmp.Compare(cardVRAM(a), cardVRAM(b)),
+					compareBool(!a.ends, !b.ends),
+					b.end.Compare(a.end),
+					cmp.Compare(a.pos, b.pos),
+				)
+			})
+
+			// Exact k=1 check: smallest single optional holder that covers the need.
+			covered := false
+			for _, h := range optional {
+				in[h.pos] = true
+				if ok() {
+					covered = true
+					break
+				}
+				in[h.pos] = false
+			}
+			if !covered {
+				picked := m.greedyCover(r, optional, in, claimed, admit != nil, ok)
+				// For k >= 3, drop any redundant holder smallest-first, preferring
+				// to free earlier releases on equal footprint. (No single holder
+				// sufficed above, so k == 2 has no redundant member.)
+				if len(picked) > 2 {
+					slices.SortStableFunc(picked, func(a, b *holder) int {
+						return cmp.Or(
+							cmp.Compare(a.commit["ram"], b.commit["ram"]),
+							compareFloat(a.cores, b.cores),
+							cmp.Compare(cardVRAM(a), cardVRAM(b)),
+							compareBool(!a.ends, !b.ends),
+							a.end.Compare(b.end),
+							cmp.Compare(a.pos, b.pos),
+						)
+					})
+					for _, h := range picked {
+						in[h.pos] = false
+						if !ok() {
+							in[h.pos] = true
+						}
+					}
+				}
+			}
+		}
+	}
+
+	releases := make(map[*holder]bool, len(victims))
+	for _, h := range m.holders {
+		if in[h.pos] {
+			releases[h] = true
+		}
+	}
+	var until time.Time
+	for _, h := range forecasts {
+		if in[h.pos] && h.ends {
+			until = later(until, h.end)
+		}
+	}
+	return releases, until, m.slack("ram", claimed) - r.host, m.cores(claimed) - r.cores
+}
+
+type poolDeficit struct {
+	pool string
+	rem  int64
+}
+
+// greedyCover adds optional holders (sorted smallest-footprint first) until
+// ok() holds, picking at each step the holder making the largest capped
+// normalized progress across all remaining pool, core, and job-slot deficits
+// (breaking equal-progress ties in favor of the smallest footprint).
+func (m *machine) greedyCover(r *route, optional []*holder, in []bool, claimed gone, checkClaims bool, ok func() bool) []*holder {
+	var ownPools []poolDeficit
+	addPool := func(dst *[]poolDeficit, name string, need int64, g gone) {
+		if def := need - m.slack(name, g); def > 0 {
+			*dst = append(*dst, poolDeficit{pool: name, rem: def})
+		}
+	}
+	addPool(&ownPools, "ram", r.host, claimed)
+	if r.guestRAM != "" {
+		addPool(&ownPools, r.guestRAM, r.host, claimed)
+	}
+	for _, d := range r.cands {
+		if !d.d.Unified && d.pool != nil {
+			addPool(&ownPools, d.d.ID, r.cardPeak(d.pool), claimed)
+		}
+	}
+	ownCores := max(0.0, r.cores-m.cores(claimed))
+	ownSlots := 0
+	if r.jobSlot {
+		ownSlots = max(0, 1-m.darwinJobSlots(claimed))
+	}
+
+	var ledgerPools []poolDeficit
+	var ledgerCores float64
+	var ledgerSlots int
+	var inClaims []bool
+	if checkClaims {
+		var claims []*fence
+		for _, f := range m.fences {
+			if f.releaseClaim && f.head.rank.compare(r.j.rank) < 0 {
+				claims = append(claims, f)
+			}
+		}
+		if len(claims) > 0 {
+			inClaims = make([]bool, len(m.holders))
+			for _, f := range claims {
+				for h := range f.gone {
+					if h.pos >= 0 {
+						inClaims[h.pos] = true
+					}
+				}
+			}
+			released := func(h *holder) bool { return h.pos >= 0 && (in[h.pos] || inClaims[h.pos]) }
+			totals := r.need(r.devices)
+			totalCores := r.cores
+			totalSlots := 0
+			if r.jobSlot {
+				totalSlots++
+			}
+			for _, f := range claims {
+				for pool, bytes := range f.need {
+					totals[pool] += bytes
+				}
+				totalCores += f.cores
+				if f.jobSlot {
+					totalSlots++
+				}
+			}
+			for _, pool := range slices.Sorted(maps.Keys(totals)) {
+				addPool(&ledgerPools, pool, totals[pool], released)
+			}
+			ledgerCores = max(0.0, totalCores-m.cores(released))
+			ledgerSlots = max(0, totalSlots-m.darwinJobSlots(released))
+		}
+	}
+
+	used := make([]bool, len(optional))
+	picked := make([]*holder, 0, len(optional))
+	for len(picked) < len(optional) {
+		best := -1
+		bestScore := -1.0
+		fallback := -1
+		for i, h := range optional {
+			if used[i] {
+				continue
+			}
+			fallback = i // optional is ascending by footprint, so last unused is largest
+			var score float64
+			for _, p := range ownPools {
+				if p.rem > 0 {
+					if c := h.commit[p.pool]; c > 0 {
+						score += float64(min(c, p.rem)) / float64(p.rem)
+					}
+				}
+			}
+			if ownCores > 1e-9 && h.cores > 0 {
+				score += min(h.cores, ownCores) / ownCores
+			}
+			if ownSlots > 0 && h.jobSlot {
+				score += 1.0 / float64(ownSlots)
+			}
+			if len(inClaims) > 0 && !inClaims[h.pos] {
+				for _, p := range ledgerPools {
+					if p.rem > 0 {
+						if c := h.commit[p.pool]; c > 0 {
+							score += float64(min(c, p.rem)) / float64(p.rem)
+						}
+					}
+				}
+				if ledgerCores > 1e-9 && h.cores > 0 {
+					score += min(h.cores, ledgerCores) / ledgerCores
+				}
+				if ledgerSlots > 0 && h.jobSlot {
+					score += 1.0 / float64(ledgerSlots)
+				}
+			}
+			if score > bestScore+1e-9 {
+				best, bestScore = i, score
+			}
+		}
+		if best < 0 || bestScore <= 1e-9 {
+			best = fallback
+		}
+		if best < 0 {
+			break
+		}
+		used[best] = true
+		h := optional[best]
+		in[h.pos] = true
+		picked = append(picked, h)
+		for i := range ownPools {
+			if ownPools[i].rem > 0 {
+				ownPools[i].rem = max(int64(0), ownPools[i].rem-h.commit[ownPools[i].pool])
+			}
+		}
+		ownCores = max(0.0, ownCores-h.cores)
+		if ownSlots > 0 && h.jobSlot {
+			ownSlots--
+		}
+		if len(inClaims) > 0 && !inClaims[h.pos] {
+			for i := range ledgerPools {
+				if ledgerPools[i].rem > 0 {
+					ledgerPools[i].rem = max(int64(0), ledgerPools[i].rem-h.commit[ledgerPools[i].pool])
+				}
+			}
+			ledgerCores = max(0.0, ledgerCores-h.cores)
+			if ledgerSlots > 0 && h.jobSlot {
+				ledgerSlots--
+			}
+		}
+		if ok() {
+			break
+		}
+	}
+	return picked
 }
 
 // top is the most important tier in hs (the lowest number); none is below
@@ -635,17 +1262,19 @@ func top(hs []*holder) int {
 // can supply the room. Within those tiers it drops every unnecessary member
 // of the stop set. A shortage confined to one card can minimize the stop
 // count by reclaiming the largest commitments first.
-func (m *machine) releaseOn(r *route, g gone, hs []*holder) ([]*holder, bool) {
-	out := map[*holder]bool{}
-	freed := func(h *holder) bool { return out[h] || g != nil && g(h) }
-	fits := func() bool { _, ok := m.fit(r, freed); return ok }
+func (m *machine) releaseOn(r *route, g gone, hs []*holder, admit func(*route, gone) bool) ([]*holder, bool) {
+	out := make([]bool, len(m.holders))
+	freed := func(h *holder) bool { return h.pos >= 0 && out[h.pos] || g != nil && g(h) }
+	fits := func() bool {
+		return m.fits(r, freed) && (admit == nil || admit(r, freed))
+	}
 	if fits() {
 		return nil, true
 	}
 	n := 0
 	for n < len(hs) && !fits() {
 		for t := hs[n].tier; n < len(hs) && hs[n].tier == t; n++ {
-			out[hs[n]] = true
+			out[hs[n].pos] = true
 		}
 	}
 	if !fits() {
@@ -657,15 +1286,15 @@ func (m *machine) releaseOn(r *route, g gone, hs []*holder) ([]*holder, bool) {
 		if fits() {
 			break
 		}
-		out[h] = true
+		out[h.pos] = true
 		set = append(set, h)
 	}
 	for i := len(set) - 2; i >= 0; i-- {
-		out[set[i]] = false
+		out[set[i].pos] = false
 		if fits() {
 			set = slices.Delete(set, i, i+1)
 		} else {
-			out[set[i]] = true
+			out[set[i].pos] = true
 		}
 	}
 	if len(r.cands) == 1 && !r.wholeHost && r.guestRAM == "" && m.slack("ram", g) >= r.host && m.cores(g)+1e-9 >= r.cores {
@@ -677,7 +1306,7 @@ func (m *machine) releaseOn(r *route, g gone, hs []*holder) ([]*holder, bool) {
 		clear(out)
 		var fewer []*holder
 		for _, h := range on {
-			out[h] = true
+			out[h.pos] = true
 			fewer = append(fewer, h)
 			if len(fewer) >= len(set) {
 				break
@@ -697,15 +1326,15 @@ func (m *machine) releaseOn(r *route, g gone, hs []*holder) ([]*holder, bool) {
 // whose release makes it fit.
 func (p *pass) awaited(r *route) gone {
 	m := r.m
-	ends := func(h *holder) bool { return h.ends || p.reclaimable(r, h) }
+	ends := func(h *holder) bool { return h.ends && (!h.stopping || h.releasing(r.j)) || p.reclaimable(r, h) }
 	var unbounded []*holder
 	for _, h := range m.holders {
-		if !ends(h) && !h.unconfirmedCustody() && !p.immovableInteractive(r, h) {
+		if !ends(h) && !h.stopping && !h.unconfirmedCustody() && !p.immovableInteractive(r, h) {
 			unbounded = append(unbounded, h)
 		}
 	}
-	set, _ := m.release(r, ends, unbounded)
-	g := func(h *holder) bool { return ends(h) || slices.Contains(set, h) }
+	rp, _ := m.planRelease(r, ends, unbounded, nil)
+	g := func(h *holder) bool { return ends(h) || slices.Contains(rp.victims, h) }
 	r.devices, _ = m.fit(r, g)
 	return g
 }
@@ -716,23 +1345,76 @@ func (p *pass) awaited(r *route) gone {
 // on the devices it can use and the host room it needs, or be movable
 // backfill reclaimed as soon as real blockers finish.
 type fence struct {
-	head        *job
-	r           *route
-	until       time.Time
-	known       bool
-	dur         time.Duration // the head's expected duration, for behind_higher's bound
-	gone        map[*holder]bool
-	realBlocker bool // at least one awaited holder is a live non-stopping, non-backfill blocker
-	seq         int  // starts numbered after this are the fence's backfill
-	need        map[string]int64
-	cores       float64
+	head         *job
+	r            *route
+	until        time.Time
+	known        bool
+	dur          time.Duration // the head's expected duration, for behind_higher's bound
+	gone         map[*holder]bool
+	realBlocker  bool // at least one awaited holder is a live non-stopping, non-backfill blocker
+	releaseClaim bool // selected room actively being assembled for a waiter
+	seq          int  // starts numbered after this are the fence's backfill
+	need         map[string]int64
+	cores        float64
+	jobSlot      bool
+}
+
+// releaseClaimBlock charges the selected room of every higher-ranked release
+// claim to one ledger. A holder's future release adds room just once even
+// when several claims depend on it. The individual fences still enforce
+// each head's own earlier start and exact card set.
+func (m *machine) releaseClaimBlock(r *route, g gone) *fence {
+	var claims []*fence
+	for _, f := range m.fences {
+		if f.releaseClaim && f.head.rank.compare(r.j.rank) < 0 {
+			claims = append(claims, f)
+		}
+	}
+	if len(claims) == 0 {
+		return nil
+	}
+	released := func(h *holder) bool {
+		return g != nil && g(h) || slices.ContainsFunc(claims, func(f *fence) bool { return f.gone[h] })
+	}
+	remaining := r.need(r.devices)
+	for pool, bytes := range remaining {
+		remaining[pool] = m.slack(pool, released) - bytes
+	}
+	cores := m.cores(released) - r.cores
+	slots := m.darwinJobSlots(released)
+	if r.jobSlot {
+		slots--
+	}
+	for _, f := range claims {
+		for pool, bytes := range f.need {
+			left, ok := remaining[pool]
+			if !ok {
+				left = m.slack(pool, released)
+			}
+			if left < bytes {
+				return f
+			}
+			remaining[pool] = left - bytes
+		}
+		cores -= f.cores
+		if cores < -1e-9 {
+			return f
+		}
+		if f.jobSlot {
+			slots--
+			if slots < 0 {
+				return f
+			}
+		}
+	}
+	return nil
 }
 
 // fenceFor builds the fence for a head on route r: g marks what will have
 // released by its start.
 func (m *machine) fenceFor(r *route, until time.Time, known bool, g gone) *fence {
 	f := &fence{head: r.j, r: r, until: until, known: known, dur: r.est.Duration, gone: map[*holder]bool{},
-		seq: m.started, need: r.need(r.devices), cores: r.cores}
+		seq: m.started, need: r.need(r.devices), cores: r.cores, jobSlot: r.jobSlot}
 	for _, h := range m.holders {
 		if g(h) {
 			f.gone[h] = true
@@ -743,8 +1425,7 @@ func (m *machine) fenceFor(r *route, until time.Time, known bool, g gone) *fence
 	}
 	if f.realBlocker {
 		withoutBlockers := func(h *holder) bool { return f.gone[h] && (h.stopping || h.backfill) }
-		_, alreadyReleasing := m.fit(r, withoutBlockers)
-		f.realBlocker = !alreadyReleasing
+		f.realBlocker = !m.fits(r, withoutBlockers)
 	}
 	return f
 }
@@ -765,7 +1446,7 @@ func (f *fence) released(h *holder) bool {
 //  3. movable backfill: while a real non-stopping blocker holds f, a movable
 //     (resumable or preemptible) route that fits now borrows the idle room
 //     and is reclaimed immediately once real blockers finish.
-func (f *fence) admits(p *pass, r *route, start time.Time) (ok, asBackfill bool) {
+func (f *fence) admits(p *pass, r *route, start time.Time, g gone) (ok, asBackfill bool) {
 	if f.known && r.endsBy(start, f.until) {
 		return true, false
 	}
@@ -777,9 +1458,15 @@ func (f *fence) admits(p *pass, r *route, start time.Time) (ok, asBackfill bool)
 	}
 	clear(charges)
 	r.charge(charges, r.devices)
-	*h = holder{commit: charges, cores: r.cores, devices: r.devices, wholeDev: r.wholeDev, wholeHost: r.wholeHost, seq: m.started + 1, jobSlot: r.jobSlot}
+	*h = holder{commit: charges, cores: r.cores, devices: r.devices, wholeDev: r.wholeDev, wholeHost: r.wholeHost, pos: -1, seq: m.started + 1, jobSlot: r.jobSlot}
+	released := f.released
+	if f.releaseClaim && g != nil {
+		// Compare future claims in the same ledger. On an exact start g is
+		// nil, so each higher claim must still fit on its own releases.
+		released = func(other *holder) bool { return f.released(other) || other != h && g(other) }
+	}
 	m.hold(h)
-	_, roomOK := m.fit(f.r, f.released)
+	roomOK := m.fits(f.r, released)
 	m.unhold(h)
 	if roomOK {
 		return true, false

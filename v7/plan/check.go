@@ -51,7 +51,7 @@ func Check(s contract.Snapshot, pl contract.Plan) []error {
 			holders[h.a.Ref] = h
 		}
 	}
-	stopsFor := map[string][]*holder{}
+	stopsFor := map[string][]contract.Stop{}
 	for _, st := range pl.Stops {
 		h := holders[st.Ref]
 		if h == nil {
@@ -62,9 +62,9 @@ func Check(s contract.Snapshot, pl contract.Plan) []error {
 			fail("production attempt %v stopped for non-production %s", st.Ref, st.For)
 		}
 		if st.For == "" {
-			h.stopping = true
+			p.forecastStop(h, st.Grace)
 		} else {
-			stopsFor[st.For] = append(stopsFor[st.For], h)
+			stopsFor[st.For] = append(stopsFor[st.For], st)
 		}
 	}
 	starts := map[string]contract.Start{}
@@ -80,7 +80,10 @@ func Check(s contract.Snapshot, pl contract.Plan) []error {
 	}
 	p.countOpenings()
 	for _, j := range p.order {
-		p.replay(j, pl, starts, stopsFor[j.v.ID], fences[j.v.ID], fail)
+		for _, st := range stopsFor[j.v.ID] {
+			p.forecastStop(holders[st.Ref], st.Grace)
+		}
+		p.replay(j, pl, starts, fences[j.v.ID], fail)
 	}
 	p.out.Reasons = maps.Clone(pl.Reasons)
 	if want := p.idle(p.advise()); !slices.Equal(want, pl.Idle) {
@@ -89,14 +92,11 @@ func Check(s contract.Snapshot, pl contract.Plan) []error {
 	return errs
 }
 
-func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start, stops []*holder, fences []contract.Fence, fail func(string, ...any)) {
+func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start, fences []contract.Fence, fail func(string, ...any)) {
 	id := j.v.ID
 	if j.only != nil {
 		j.only.openings--
 		j.only = nil
-	}
-	for _, h := range stops {
-		h.stopping = true
 	}
 	st, started := starts[id]
 	if j.v.Reason != nil || !j.v.Ready {
@@ -164,13 +164,13 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 		}
 	}
 	if len(fences) > 0 {
-		p.refence(j, open, rsn, fences, fail)
+		p.refence(j, open, pl.ReleaseClaims[id], rsn, fences, fail)
 	}
 }
 
 // refence rebuilds a head's fence from its route so later starts in the
 // replay meet the same room the planner kept.
-func (p *pass) refence(j *job, open []*route, rsn contract.Reason, want []contract.Fence, fail func(string, ...any)) {
+func (p *pass) refence(j *job, open []*route, claim contract.ReleaseClaim, rsn contract.Reason, want []contract.Fence, fail func(string, ...any)) {
 	m := p.byID[want[0].Machine]
 	for _, r := range open {
 		if m == nil || r.m != m {
@@ -179,13 +179,25 @@ func (p *pass) refence(j *job, open []*route, rsn contract.Reason, want []contra
 		until, known, g := r.start, r.known, p.releasedBy(r, r.start)
 		switch {
 		case rsn.Code == contract.ReasonReleasing:
-			g = (*holder).releasing
-			r.devices, _ = m.fit(r, g)
+			g = func(h *holder) bool { return h.a != nil && slices.Contains(claim.Holders, h.a.Ref) }
+			r.devices = claim.Devices
+			if r.width > 0 {
+				r.cands = slices.DeleteFunc(slices.Clone(r.cands), func(d *device) bool { return !slices.Contains(claim.Devices, d.d.ID) })
+			}
+			if _, ok := m.fit(r, g); !ok {
+				continue
+			}
+			if f, _ := p.refusingFence(r, r.startOr(p.soon(m)), g); f != nil {
+				continue
+			}
 			until, known = want[0].Until, false
 		case !r.known:
 			until, g = p.soon(m), p.awaited(r)
 		}
 		f := m.fenceFor(r, until, known, g)
+		if rsn.Code == contract.ReasonReleasing {
+			f.releaseClaim, f.realBlocker = true, false
+		}
 		if slices.Equal(outFences(m, f), want) {
 			m.fences = append(m.fences, f)
 			return

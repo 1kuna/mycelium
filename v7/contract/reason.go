@@ -30,7 +30,7 @@ const (
 	ReasonBehindHigher    = "behind_higher"       // ranked behind a head that needs the same room. By: head's start + its duration.
 	ReasonFasterElsewhere = "faster_elsewhere"    // a faster route is expected to finish it first. By: that route's start.
 	ReasonPreparing       = "preparing"           // staging, environment build or check. By: measured setup.
-	ReasonReleasing       = "releasing"           // a stop is in progress; waiting for exact release. By: save grace + check-in.
+	ReasonReleasing       = "releasing"           // waiting for exact release, with By only during a credible forecast
 	ReasonMachineSilent   = "machine_silent"      // the only fitting machines missed check-ins. By: loss allowance.
 	ReasonRetrying        = "retrying"            // requeued after an attempt ended; next pass places it. By: next pass.
 	ReasonUpstream        = "waiting_on_upstream" // `after:` producer not accepted yet. By: producer's expected end.
@@ -87,7 +87,7 @@ func (r Reason) Validate() error {
 		return fmt.Errorf("reason %q is owned by %s, not %s", r.Code, owner, r.Owner)
 	case r.Clears == "":
 		return fmt.Errorf("reason %q has no clearing condition", r.Code)
-	case r.Owner == OwnerMycelium && r.By == nil:
+	case r.Owner == OwnerMycelium && r.By == nil && r.Code != ReasonReleasing:
 		return fmt.Errorf("mycelium reason %q has no by time", r.Code)
 	case r.Owner != OwnerMycelium && r.Next == "":
 		return fmt.Errorf("reason %q owned by %s names no next action", r.Code, r.Owner)

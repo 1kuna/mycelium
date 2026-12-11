@@ -70,6 +70,7 @@ type AttemptReport struct {
 	LiveTree        bool               `json:"live_tree,omitempty"` // the runtime checked its exact process identity
 	Phase           AttemptPhase       `json:"phase"`
 	StopKind        StopCause          `json:"stop_kind,omitempty"`
+	StopTiming      *StopTiming        `json:"stop_timing,omitempty"`
 	MemoryAtStop    *MemoryStopReading `json:"memory_at_stop,omitempty"`
 	Stopping        bool               `json:"stopping,omitempty"`   // the worker already initiated a stop
 	Started         bool               `json:"started"`              // the command itself began; the queue reads StartedAt
@@ -137,9 +138,10 @@ type CheckinReply struct {
 	CustodyProofs bool              `json:"custody_proofs,omitempty"` // supports LiveTree and release receipts
 	DeletionAcks  []AttemptRef      `json:"deletion_acks,omitempty"`
 	Directives    []Directive       `json:"directives"`
-	Period        time.Duration     `json:"period"`            // next check-in, measured from queue load
-	Off           string            `json:"off,omitempty"`     // host maintenance reason
-	Leaving       bool              `json:"leaving,omitempty"` // myce leave: the worker exits once it holds nothing
+	Period        time.Duration     `json:"period"`                // next check-in, measured from queue load
+	StopWindow    time.Duration     `json:"stop_window,omitempty"` // measured allowance for local stops
+	Off           string            `json:"off,omitempty"`         // host maintenance reason
+	Leaving       bool              `json:"leaving,omitempty"`     // myce leave: the worker exits once it holds nothing
 	Release       *ReleaseTarget    `json:"release,omitempty"`
 	Stale         []AttemptRef      `json:"stale,omitempty"`     // reported attempts the queue does not own: stop and clean
 	Needed        map[string]string `json:"needed,omitempty"`    // protected cache key -> highest class or extension
@@ -200,7 +202,16 @@ type Directive struct {
 	ResultAccepted bool            `json:"result_accepted,omitempty"` // release confirms a committed result transfer
 	Save           bool            `json:"save,omitempty"`
 	Grace          time.Duration   `json:"grace,omitempty"`
+	StopWindow     time.Duration   `json:"stop_window,omitempty"`
 	Cause          StopCause       `json:"cause,omitempty"`
+}
+
+// StopTiming carries a worker's first stop without comparing machine clocks.
+type StopTiming struct {
+	Local   bool          `json:"local,omitempty"`
+	Elapsed time.Duration `json:"elapsed,omitempty"`
+	Grace   time.Duration `json:"grace"`
+	Window  time.Duration `json:"window"`
 }
 
 // Launch is everything a worker needs to run one exact attempt.

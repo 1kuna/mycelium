@@ -87,7 +87,7 @@ func (p *pass) reason(code, machine string, by *time.Time, detail string) contra
 	owner, _ := contract.ReasonOwner(code)
 	t := reasonText[code]
 	r := contract.Reason{Code: code, Owner: owner, Clears: t[0], Next: t[1], Machine: machine, Detail: detail}
-	if owner == contract.OwnerMycelium {
+	if owner == contract.OwnerMycelium && by != nil {
 		b := *by
 		if b.Before(p.now) {
 			b = p.now
@@ -106,7 +106,10 @@ func (p *pass) reason(code, machine string, by *time.Time, detail string) contra
 func nearness(r contract.Reason) (int, time.Time) {
 	switch r.Owner {
 	case contract.OwnerMycelium:
-		return 0, *r.By
+		if r.By != nil {
+			return 0, *r.By
+		}
+		return 1, time.Time{}
 	case contract.OwnerMachineOwner:
 		return 1, time.Time{}
 	}

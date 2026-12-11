@@ -255,7 +255,7 @@ func (p *pass) addOpportunities(out []opportunity, r *route, code, action string
 	seen := map[string]bool{}
 	for set := range cardSets(r.m.freeCards(r, nil), r.width) {
 		alternative.devices = cardIDs(set)
-		if f, _ := p.refusingFence(&alternative, p.now); f != nil {
+		if f, _ := p.refusingFence(&alternative, p.now, nil); f != nil {
 			continue
 		}
 		for _, d := range set {

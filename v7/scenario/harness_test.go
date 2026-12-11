@@ -330,6 +330,8 @@ type held struct {
 	phase  contract.AttemptPhase
 	cause  *contract.Cause
 	stop   *contract.Directive
+	stopAt time.Time // first effective stop, kept across fake takeover
+	local  bool
 	began  *time.Time    // when its command began, as a worker stamps it; nil if refused
 	foot   uint64        // RAM footprint the double reports
 	run    time.Duration // run time its result reports; 0 = a minute
@@ -405,7 +407,14 @@ func (m *machine) tryCheckin() (contract.CheckinReply, error) {
 		c.Inventory = &inv
 	}
 	for _, a := range m.attempts {
-		c.Attempts = append(c.Attempts, contract.AttemptReport{Ref: a.ref, Phase: a.phase, Started: a.began != nil, StartedAt: a.began, Cause: a.cause})
+		r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Started: a.began != nil, StartedAt: a.began, Cause: a.cause}
+		if a.stop != nil {
+			r.Stopping, r.StopKind = true, a.stop.Cause
+			if !a.stopAt.IsZero() {
+				r.StopTiming = &contract.StopTiming{Local: a.local, Elapsed: m.f.clock.Now().Sub(a.stopAt), Grace: a.stop.Grace, Window: a.stop.StopWindow}
+			}
+		}
+		c.Attempts = append(c.Attempts, r)
 	}
 	m.mu.Unlock()
 	reply, err := m.c.Checkin(m.f.ctx, c)
@@ -456,6 +465,7 @@ func (m *machine) tryCheckin() (contract.CheckinReply, error) {
 			if a != nil && a.stop == nil {
 				dd := d
 				a.stop = &dd
+				a.stopAt = m.f.clock.Now()
 				if a.phase == contract.PhaseRunning || a.phase == contract.PhaseFrozen {
 					a.phase = contract.PhaseSaving
 				}

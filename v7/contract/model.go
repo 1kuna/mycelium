@@ -540,7 +540,7 @@ type RunningAttempt struct {
 	Launching          bool // the worker has not reported a command start
 	Exited             bool `json:",omitempty"` // the worker has reported that the process tree is gone
 	Stopping           bool
-	StopAt             time.Time // when the stop began (zero unless Stopping)
+	ReleaseBy          time.Time // fixed forecast from the first stop, in queue time
 	Inactive           bool      `json:",omitempty"` // execution authority has expired or ended, but the reservation remains
 	UnconfirmedCustody bool      `json:",omitempty"` // the bound worker cannot reconcile this reservation by omission
 	Resumable          bool
@@ -561,6 +561,9 @@ type JobView struct {
 	Queued          time.Time
 	Deadline        *time.Time
 	StartBy         *time.Time
+	AbsoluteStartBy *time.Time  // an explicit cutoff still owed by this job
+	HadReleaseClaim bool        // this wait has already started assembling room
+	AlternateYield  *AttemptRef // last alternate ordered in this wait, even after release
 	GiveUpAt        *time.Time
 	Stage           int // pipeline depth: later stages of a started pipeline go first (within project)
 	Front           int // explicit ordering inside the project, 0 = none
@@ -647,15 +650,16 @@ func SharesDevice(heldWhole, wantedWhole bool) bool { return !heldWhole && !want
 
 // Plan is the planner's whole answer for one snapshot.
 type Plan struct {
-	At       time.Time
-	Starts   []Start
-	Stops    []Stop
-	Reasons  map[string]Reason // every non-running, non-terminal job
-	Fences   []Fence
-	Idle     []IdleSlot
-	Capacity []CapacityAction
-	Ranked   []string          // job IDs in rank order (status and tests read it)
-	DiskNeed map[string]uint64 // worker -> scratch bytes wanted above the floor
+	At            time.Time
+	Starts        []Start
+	Stops         []Stop
+	Reasons       map[string]Reason // every non-running, non-terminal job
+	Fences        []Fence
+	ReleaseClaims map[string]ReleaseClaim // stop claims indexed by waiter
+	Idle          []IdleSlot
+	Capacity      []CapacityAction
+	Ranked        []string          // job IDs in rank order (status and tests read it)
+	DiskNeed      map[string]uint64 // worker -> scratch bytes wanted above the floor
 
 	PrewarmJobs  map[string][]string               // worker -> jobs selected for the recipe in Prewarm
 	Prewarm      map[string]*EnvironmentRecipe     // one ranked recipe per worker
@@ -709,11 +713,26 @@ const (
 )
 
 type Stop struct {
-	Ref   AttemptRef
-	Cause StopCause
-	Save  bool          // ask a saving job to save and exit
-	Grace time.Duration // time allowed to exit after the worker signals the stop
-	For   string        // job ID the room is for, if any
+	Ref       AttemptRef
+	Cause     StopCause
+	Save      bool          // ask a saving job to save and exit
+	Grace     time.Duration // time allowed to exit after the worker signals the stop
+	For       string        // job ID the room is for, if any
+	Alternate bool          // keep one alternate outstanding for For
+}
+
+// FirstSaveGrace covers a first save before the recipe has a measurement.
+const FirstSaveGrace = 15 * time.Minute
+
+// StopGrace fixes the shutdown window when a stop starts.
+func StopGrace(save bool, measured, window time.Duration) time.Duration {
+	if !save {
+		return window
+	}
+	if measured <= 0 {
+		return FirstSaveGrace
+	}
+	return measured + window
 }
 
 // Fence keeps room on one machine for a named head until its start.
@@ -724,6 +743,11 @@ type Fence struct {
 	Cores   float64
 	Head    string
 	Until   time.Time
+}
+
+type ReleaseClaim struct {
+	Devices []string
+	Holders []AttemptRef // future releases assumed to fit this exact set
 }
 
 // IdleSlot is a slot (card or CPU pool) with room while a ready job that
