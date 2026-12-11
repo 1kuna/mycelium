@@ -379,7 +379,7 @@ func gib(b int64) string { return fmt.Sprintf("%.1f GiB", float64(b)/(1<<30)) }
 // them would make it fit (memory v2 R2); higher-ranked work moves resumable
 // lower-ranked work; and portable work leaves the one machine that can run
 // a waiting job (MY-18, MY-26). It prefers the host whose release costs
-// least, and counts attempts already stopping as room on its way.
+// least, and counts attempts still within their release forecast as room on its way.
 func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 	onlyOne := p.machinesFor(j) == 1
 	type option struct {
@@ -420,18 +420,26 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 	if best == nil {
 		return false
 	}
-	var grace time.Duration
 	for i, h := range best.victims {
-		grace = max(grace, p.stop(h, best.causes[i], j.v.ID))
-	}
-	for _, h := range best.r.m.holders {
-		if h.releasing() && h.job != nil && h.a != nil {
-			grace = max(grace, p.grace(h.a, h.job.v))
-		}
+		p.stop(h, best.causes[i], j.v.ID)
 	}
 	r := best.r
+	var by time.Time
+	for _, h := range r.m.holders {
+		if !h.releasing() {
+			continue
+		}
+		forecast := h.releaseBy
+		if forecast.IsZero() {
+			forecast = p.soon(r.m)
+			if h.job != nil {
+				forecast = p.releaseBy(h.a, h.job.v, r.m.v.Allowance)
+			}
+		}
+		by = maxTime(by, forecast)
+	}
 	r.devices, _ = r.m.fit(r, (*holder).releasing)
-	p.head(j, r, contract.ReasonReleasing, p.now.Add(grace+r.m.v.Allowance), false, (*holder).releasing, "")
+	p.head(j, r, contract.ReasonReleasing, by, false, (*holder).releasing, "")
 	return true
 }
 
@@ -572,8 +580,8 @@ func stopOrder(hs []*holder) []*holder {
 	return out
 }
 
-// stop sends an attempt down the move path and returns its grace.
-func (p *pass) stop(h *holder, cause contract.StopCause, forJob string) time.Duration {
+// stop sends an attempt down the move path.
+func (p *pass) stop(h *holder, cause contract.StopCause, forJob string) {
 	h.stopping = true
 	var jv *contract.JobView
 	if h.job != nil {
@@ -583,8 +591,8 @@ func (p *pass) stop(h *holder, cause contract.StopCause, forJob string) time.Dur
 	if cause == contract.StopMemory && !h.a.Resumable {
 		grace = 0
 	}
+	h.releaseBy = p.now.Add(grace + p.allowance(h.a.Machine))
 	p.out.Stops = append(p.out.Stops, contract.Stop{Ref: h.a.Ref, Cause: cause, Save: h.a.Resumable, Grace: grace, For: forJob})
-	return grace
 }
 
 // stopForMemory moves one started attempt at the RAM reserve when the

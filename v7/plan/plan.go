@@ -143,17 +143,20 @@ func (p *pass) settle() {
 			p.out.Reasons[jv.ID] = contract.Reason{Code: contract.ReasonPaused, Owner: contract.OwnerYou,
 				Clears: "you resume it", Next: "myce resume " + jv.ID}
 		case jv.State == contract.StateStopping && jv.Running != nil:
-			from := jv.Running.StopAt
-			if from.IsZero() {
-				from = p.now
-			}
-			by := from.Add(p.grace(jv.Running, &jv) + p.allowance(jv.Running.Machine))
+			by := p.releaseBy(jv.Running, &jv, p.allowance(jv.Running.Machine))
 			p.out.Reasons[jv.ID] = p.reason(contract.ReasonReleasing, jv.Running.Machine, &by, "")
 		case jv.State == contract.StateQueued && jv.Running != nil:
 			by := p.now.Add(p.allowance(jv.Running.Machine))
 			p.out.Reasons[jv.ID] = p.reason(contract.ReasonStarting, jv.Running.Machine, &by, "")
 		}
 	}
+}
+
+func (p *pass) releaseBy(a *contract.RunningAttempt, jv *contract.JobView, allowance time.Duration) time.Time {
+	if !a.StopAt.IsZero() {
+		return a.StopAt.Add(a.StopGrace + allowance)
+	}
+	return p.now.Add(p.grace(a, jv) + allowance)
 }
 
 // grace is the planned stop allowance. Work that does not save gets one

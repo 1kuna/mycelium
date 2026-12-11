@@ -120,7 +120,7 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 		v.StartedAt = *a.StartedAt
 	}
 	if a.Stop != nil {
-		v.StopAt = a.Stop.At
+		v.StopAt, v.StopGrace = a.Stop.At, a.Stop.Grace
 	}
 	return v
 }

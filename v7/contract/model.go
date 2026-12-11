@@ -547,6 +547,8 @@ type RunningAttempt struct {
 	Backfill           bool // started as movable backfill behind a higher-ranked fence
 	LastSave           time.Time
 	Class              string
+
+	StopGrace time.Duration `json:"-"` // queue-ordered grace for the planner, valid when StopAt is set
 }
 
 // JobView is one schedulable job as the planner sees it.

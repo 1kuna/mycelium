@@ -63,6 +63,52 @@ func TestColdGPUCardReach(t *testing.T) {
 	}
 }
 
+func TestProductionRoutesAroundOverdueXPUMemoryStop(t *testing.T) {
+	f := newFleet(t, xpuHost)
+	m := f.machine("xpu-a")
+	m.reserve = 4 * gib
+	xpu := func(name, tier, device string) contract.Spec {
+		s := sized(class(gpu(name, 16), tier), 8)
+		s.Needs.Platform.Required = []string{"xpu"}
+		if device != "" {
+			s.Needs.GPU = &contract.GPUSelection{Devices: []string{device}}
+			s.RequirementReasons = map[string]string{"device": "exercise this card's memory pool"}
+		}
+		return s
+	}
+	hung := f.submit(xpu("memory-victim", "experiment", "xpu:0"))
+	other := f.submit(xpu("other-card", "deadline", "xpu:1"))
+	f.until("both cards are occupied", func() bool { return m.runs(hung.ID) && m.runs(other.ID) })
+	m.ownerRAM = 61*gib - m.attempt(hung.ID).foot - m.attempt(other.ID).foot
+	f.until("RAM reserve orders a stop", func() bool { return m.stopped(hung.ID) != nil })
+	if stop := m.stopped(hung.ID); stop.Cause != contract.StopMemory || stop.Grace != 0 {
+		t.Fatalf("memory stop = %+v, want immediate memory teardown", stop)
+	}
+
+	// RAM pressure clears, but the worker still holds both cards. The
+	// memory victim will never report an exit in this scenario.
+	m.ownerRAM = 0
+	m.checkin()
+	prod := f.submit(xpu("prod", "production", ""))
+	f.tick()
+	if got := f.reason(prod.ID); got != contract.ReasonReleasing || m.stopped(other.ID) != nil {
+		t.Fatalf("within the forecast: production reason %q, other stop %+v", got, m.stopped(other.ID))
+	}
+	for range 40 {
+		f.step()
+	}
+	if stop := m.stopped(other.ID); stop == nil || stop.Cause != contract.StopPreempt || f.state(prod.ID) != contract.StateQueued {
+		t.Fatalf("past the forecast: other stop %+v, production state %s, reason %s", stop, f.state(prod.ID), f.reason(prod.ID))
+	}
+	if err := m.exit(other.ID, 143, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.until("production starts after the other card releases", m.runsAny(prod.ID))
+	if cards := m.attempt(prod.ID).launch.Devices; !slices.Equal(cards, []string{"xpu:1"}) || m.attempt(hung.ID) == nil {
+		t.Fatalf("production cards %v, memory victim still held %v", cards, m.attempt(hung.ID) != nil)
+	}
+}
+
 func TestInteractivePreemption(t *testing.T) {
 	t.Run("exclusive experiment waits for the interactive card", func(t *testing.T) {
 		f := newFleet(t, smallGPU)
