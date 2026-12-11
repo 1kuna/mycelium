@@ -423,8 +423,8 @@ func (q *Queue) markReady(w *txn, j *store.Job) {
 }
 
 // startBy is a production job's start deadline as of now. The relative
-// window is suspended while the plan waits for capacity or the worker is
-// actively preparing the shared GPU environment before the grant.
+// window is suspended while the plan waits for capacity or for a required
+// background environment to be ready before the grant.
 func startBy(j *store.Job, now time.Time) *time.Time {
 	if j.StartBy == nil || j.StartWait == nil {
 		return j.StartBy

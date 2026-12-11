@@ -207,10 +207,22 @@ func (w *worker) awaitRelease(a *attempt) {
 // prepareEnvironment tries an attempt-owned view before ordinary preparation.
 // The same launch request governs the fallback, including cache-only grants.
 func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contract.Activation, error) {
+	if a.launch.Variant.UsesIsolatedImages() || a.launch.Variant.UsesWheelImages() || req.Recipe.IsolatedImage() || req.Recipe.LockedWheels() {
+		req.ViewRoot = filepath.Join(a.dirs.Scratch, "environment-view")
+		req.RecordPublicEnvironment = func(key string) error {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			if !slices.Contains(a.rec.RetainedImages, key) {
+				a.rec.RetainedImages = append(slices.Clone(a.rec.RetainedImages), key)
+			}
+			return writeRecord(w.cfg.Node.StateRoot, a.rec)
+		}
+		return w.cfg.Envs.Prepare(a.launchCtx, req)
+	}
 	if req.Extension != nil || req.Check || req.Recipe.LockFile == "" {
 		return w.cfg.Envs.Prepare(a.launchCtx, req)
 	}
-	if a.rec.PrivateData || req.Recipe.LockedWheels() {
+	if a.rec.PrivateData {
 		view := req
 		view.ViewRoot = filepath.Join(a.dirs.Scratch, "environment-view")
 		if err := removeAttemptTree(view.ViewRoot); err != nil {
@@ -237,9 +249,6 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contra
 		}
 		if a.launchCtx.Err() != nil {
 			return contract.Activation{}, a.launchCtx.Err()
-		}
-		if req.Recipe.LockedWheels() {
-			return contract.Activation{}, err
 		}
 		reason := env.WheelImageReason(err)
 		if reason == "" {
@@ -329,7 +338,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		w.mu.Unlock()
 		req := contract.EnvRequest{Target: l.Variant.Target, Extension: l.Extension, Check: l.Check, Devices: devices, CacheOnly: l.CacheOnly,
 			HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: attemptEnv, Isolation: l.Variant.Isolation, OOMScoreAdj: l.OOMScoreAdj,
-			QualificationRoot: qualificationRoot(a.dirs)}
+			QualificationRoot: qualificationRoot(a.dirs), SidecarRecipes: l.Variant.SidecarEnvironments}
 		if a.rec.PrivateData && !l.RetainEnvironment {
 			req.PrivateRoot = privateEnvironmentRoot(a.dirs)
 			if npm != nil {
@@ -368,7 +377,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 			}
 			return w.refuse(a, cause, err)
 		}
-		if req.PrivateRoot == "" || act.View != nil {
+		if req.PrivateRoot == "" || act.View != nil || l.Variant.UsesIsolatedImages() || l.Variant.UsesWheelImages() {
 			a.envKeys = append(act.SidecarKeys, act.Key)
 		}
 		if l.CheckOnly {
@@ -385,29 +394,30 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		command, sidecars = act.Command, act.Sidecars
 	}
 	spec := contract.ProcessSpec{
-		Target:      l.Variant.Target,
-		Ref:         a.ref,
-		Dirs:        a.dirs,
-		Command:     command,
-		Workdir:     wd,
-		Env:         attemptEnv(act),
-		Sidecars:    sidecars,
-		Devices:     devices,
-		Cores:       l.Cores,
-		OOMScoreAdj: l.OOMScoreAdj,
-		MemoryLimit: l.MemoryLimit,
-		Isolation:   l.Variant.Isolation,
-		Network:     l.Variant.Network,
-		ReadRoots:   withRoot(w.cfg.Node.ReadRoots, act.Dir),
-		ExecRoots:   withRoot(w.cfg.Node.ExecRoots, act.Dir),
-		EnvOverlay:  act.Overlay,
-		Background:  w.cfg.Node.Role == "interactive",
-		Logs:        a.spool,
+		Target:          l.Variant.Target,
+		Ref:             a.ref,
+		Dirs:            a.dirs,
+		Command:         command,
+		Workdir:         wd,
+		Env:             attemptEnv(act),
+		Sidecars:        sidecars,
+		Devices:         devices,
+		Cores:           l.Cores,
+		OOMScoreAdj:     l.OOMScoreAdj,
+		MemoryLimit:     l.MemoryLimit,
+		Isolation:       l.Variant.Isolation,
+		Network:         l.Variant.Network,
+		ReadRoots:       append(withRoot(w.cfg.Node.ReadRoots, act.Dir), act.SidecarRoots...),
+		ExecRoots:       append(withRoot(w.cfg.Node.ExecRoots, act.Dir), act.SidecarRoots...),
+		EnvOverlay:      act.Overlay,
+		SidecarOverlays: act.SidecarOverlays,
+		Background:      w.cfg.Node.Role == "interactive",
+		Logs:            a.spool,
 
 		PlainPayload: l.Extension == nil,
 		InputPaths:   slices.Sorted(maps.Values(st.Env)),
 	}
-	if act.Overlay != nil {
+	if act.Overlay != nil || len(act.SidecarOverlays) > 0 {
 		// The overlay's one writable view is mounted over its lower path.
 		spec.ReadOnly = []string{filepath.Join(w.cfg.Node.CacheRoot, "environments")}
 	}

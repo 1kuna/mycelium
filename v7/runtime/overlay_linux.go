@@ -59,16 +59,23 @@ func mountEnvironment(args []string) error {
 	if len(args) < 3 {
 		return errors.New("runtime: overlay needs an image, an attempt directory and a command")
 	}
-	image, root, argv := args[0], args[1], args[2:]
-	if strings.ContainsAny(image+root, `\,:`) {
-		return errors.New("runtime: unsupported overlay path")
-	}
 	// Capabilities are per thread. Exec from the same thread that drops them.
 	goruntime.LockOSThread()
-	data := "userxattr,lowerdir=" + image + ",upperdir=" + filepath.Join(root, "upper") + ",workdir=" + filepath.Join(root, "work")
-	if err := unix.Mount("overlay", image, "overlay", unix.MS_NOSUID|unix.MS_NODEV, data); err != nil {
-		return fmt.Errorf("mount environment overlay: %w", err)
+	for len(args) > 2 && args[0] != "--" {
+		image, root := args[0], args[1]
+		if strings.ContainsAny(image+root, `\,:`) {
+			return errors.New("runtime: unsupported overlay path")
+		}
+		data := "userxattr,lowerdir=" + image + ",upperdir=" + filepath.Join(root, "upper") + ",workdir=" + filepath.Join(root, "work")
+		if err := unix.Mount("overlay", image, "overlay", unix.MS_NOSUID|unix.MS_NODEV, data); err != nil {
+			return fmt.Errorf("mount environment overlay: %w", err)
+		}
+		args = args[2:]
 	}
+	if len(args) < 2 || args[0] != "--" {
+		return errors.New("runtime: missing command after environment overlays")
+	}
+	argv := args[1:]
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 		return err
 	}

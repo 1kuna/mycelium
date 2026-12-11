@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -41,6 +42,7 @@ type record struct {
 	PrivateData           bool                      `json:"private_data,omitempty"`
 	EnvironmentView       *contract.EnvironmentView `json:"environment_view,omitempty"`
 	PublicEnvironment     string                    `json:"public_environment,omitempty"`
+	RetainedImages        []string                  `json:"retained_images,omitempty"`
 	Deletion              *contract.DeletionReceipt `json:"deletion,omitempty"` // unset time means deletion is pending
 	// LogBase is the log spool's length when the tree started: what came
 	// before (environment preparation) is not in the supervisor's log.
@@ -401,7 +403,7 @@ func (w *worker) recover(ctx context.Context) error {
 	holds := map[contract.AttemptRef]func(){}
 	for _, rec := range recs {
 		if !rec.Released && rec.Result == nil && (rec.Custody != nil || rec.Launch.Check) {
-			var images []string
+			images := slices.Clone(rec.RetainedImages)
 			if rec.EnvironmentView != nil && rec.EnvironmentView.Method != "" && rec.PublicEnvironment != "" {
 				images = append(images, rec.PublicEnvironment)
 			}

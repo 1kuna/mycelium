@@ -4,6 +4,14 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 
 ## Current rulings
 
+### Environment preparation and start windows
+
+- Implementation reading for #3024, 2026-12-11. A relative production start
+  window pauses while the queue is waiting for a required environment to
+  become ready. This covers background preparation waiting for room, running,
+  or cooling down before retry. The window resumes when a route can launch.
+  An absolute `start_by` and `give_up_at` continue to run.
+
 <a id="my-75"></a>
 
 ### Job failures and completion wakes

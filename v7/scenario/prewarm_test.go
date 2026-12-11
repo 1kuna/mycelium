@@ -112,3 +112,31 @@ func assertPreparation(t *testing.T, j contract.Job, state string) {
 			state, j.State, j.Attempt, j.EnvironmentPreparation, j.Hold)
 	}
 }
+
+func TestPendingPreparationPausesOnlyRelativeProductionWindow(t *testing.T) {
+	f := newFleet(t, smallGPU)
+	m := f.machine("small-gpu-a")
+	relative, key := gpuLock("relative window")
+	relative.Class, relative.StartWindow = "production", "5s"
+	a := f.submit(relative)
+	absolute := relative
+	absolute.Name = "absolute cutoff"
+	absolute.StartWindow = ""
+	cutoff := f.clock.Now().Add(5 * time.Second)
+	absolute.StartBy = &cutoff
+	b := f.submit(absolute)
+	f.step()
+	assertPreparation(t, f.job(a.ID), contract.EnvironmentPending)
+	if m.reply.Needed[key] != "production" {
+		t.Fatalf("queued production recipe absent from eviction protection: %+v", m.reply.Needed)
+	}
+	f.clock.Advance(10 * time.Second)
+	m.checkin()
+	f.tick()
+	assertPreparation(t, f.job(a.ID), contract.EnvironmentPending)
+	if got := f.job(b.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
+		t.Fatalf("absolute start_by did not expire: %s %s", got.State, got.DiagnosticCode)
+	}
+	m.ready = []string{key}
+	f.until("relative production window resumes when image is ready", m.runsAny(a.ID))
+}

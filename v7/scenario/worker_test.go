@@ -477,7 +477,32 @@ fi
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	l := newLive(t)
+	l := newLive(t, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Exercise the existing read-only public cache on an older worker
+			// inventory. Workers with isolated builds use a writable view.
+			if r.URL.Path == "/api/workers/checkin" {
+				var checkin contract.Checkin
+				if err := json.NewDecoder(r.Body).Decode(&checkin); err != nil {
+					t.Error(err)
+					http.Error(w, "decode check-in", http.StatusBadRequest)
+					return
+				}
+				r.Body.Close()
+				if checkin.Inventory != nil {
+					checkin.Inventory.IsolatedEnvironmentBuilds = ""
+				}
+				data, err := json.Marshal(checkin)
+				if err != nil {
+					t.Error(err)
+					http.Error(w, "encode check-in", http.StatusBadRequest)
+					return
+				}
+				r.Body, r.ContentLength = io.NopCloser(bytes.NewReader(data)), int64(len(data))
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
 	s := contract.Spec{
 		Project: "proj", WorkerData: contract.WorkerDataEphemeral,
 		AllowedMachines: []string{"fake-1"},

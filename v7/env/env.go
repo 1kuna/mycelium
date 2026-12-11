@@ -89,6 +89,7 @@ type marker struct {
 	CPUSeconds          float64           `json:"cpu_seconds"`
 	Public              bool              `json:"public,omitempty"`
 	WheelRecordsChecked bool              `json:"wheel_records_checked,omitempty"`
+	IsolatedBuild       bool              `json:"isolated_build,omitempty"`
 }
 
 // check records one passed qualification and what it ran against.
@@ -119,6 +120,11 @@ func NewWithProjectWheels(root string, sweep contract.Sweeper, run contract.Runn
 func (c *Cache) SupportsWheelImages() bool {
 	protected, ok := c.run.(interface{ ProtectsWheelImages() bool })
 	return c.project != nil && c.project.getProjectWheel != nil && ok && protected.ProtectsWheelImages()
+}
+
+func (c *Cache) SupportsIsolatedBuilds() bool {
+	runner, ok := c.run.(interface{ IsolatesBuilds() bool })
+	return c.project != nil && ok && runner.IsolatesBuilds()
 }
 
 func newCacheWithClock(root string, sweep contract.Sweeper, run contract.Runner, clock contract.Clock) *Cache {
@@ -198,11 +204,10 @@ func readMarker(dir string) (marker, error) {
 // exact lock when missing) and, when asked, qualifies the extension variant
 // for req.Target on req.Devices. The environment is held until Release.
 func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
-	if r.Recipe.LockedWheels() {
-		return c.prepareLockedWheels(ctx, r)
-	}
-	if r.ViewRoot != "" {
-		if c.public == nil || r.Extension != nil {
+	image := r.Recipe.LockedWheels() || r.Recipe.IsolatedImage()
+	imageSidecar := slices.ContainsFunc(r.SidecarRecipes, isImageRecipe)
+	if r.ViewRoot != "" && !image && r.Extension == nil {
+		if c.public == nil {
 			return contract.Activation{}, contract.ErrPublicViewUnavailable
 		}
 		if reason := publicWheelFinding(r.Recipe); reason != "" {
@@ -221,7 +226,7 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		// A cold image can replace a cold shared install after its usual
 		// admission. An attempt-local install has no shared cache admission.
 	}
-	if r.PrivateRoot != "" {
+	if r.PrivateRoot != "" && !image && !imageSidecar {
 		private := newCacheAt(r.PrivateRoot, nil, c.run, c.clock)
 		r.PrivateRoot = ""
 		r.Recipe.PublicPackages = false
@@ -244,7 +249,7 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 	if recipe.Key == "" || recipe.LockedNPM() {
 		recipe.Key = RecipeKey(recipe)
 	}
-	act, err := c.acquire(ctx, recipe, r, logs)
+	act, err := c.prepareRecipe(ctx, recipe, r, logs)
 	if err != nil {
 		return act, err
 	}
@@ -252,19 +257,44 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		// r6.77's order: the variant's setup once per cache, then its check
 		// run as the variant's execution (main env and sidecars, the check
 		// command in place of the main one), then the job's command.
-		err = c.setup(ctx, r, act, logs)
+		if r.ViewRoot != "" && (image || imageSidecar) {
+			r.ExtensionCache = r.ViewRoot + "-extension-cache"
+		}
+		err = c.command(ctx, r, &act, logs)
 		if err == nil {
-			err = c.command(ctx, r, &act, logs)
+			err = c.setup(ctx, r, act, logs)
 		}
 		if err == nil && r.Check {
 			err = c.qualify(ctx, r, act, logs)
 		}
 		if err != nil {
-			c.Release(append(act.SidecarKeys, recipe.Key)...)
+			c.Release(append(act.SidecarKeys, act.Key)...)
 			return contract.Activation{}, err
 		}
 	}
 	return act, nil
+}
+
+func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRecipe, r contract.EnvRequest, logs io.Writer) (contract.Activation, error) {
+	r.Recipe = recipe
+	switch {
+	case recipe.LockedWheels():
+		return c.prepareLockedWheels(ctx, r)
+	case recipe.IsolatedImage():
+		if !c.SupportsIsolatedBuilds() {
+			return contract.Activation{}, environmentNotReady("isolated environment builds are unavailable")
+		}
+		return c.project.preparePublic(ctx, r)
+	default:
+		if r.PrivateRoot != "" {
+			private := newCacheAt(r.PrivateRoot, nil, c.run, c.clock)
+			r.CacheOnly = false
+			r.ViewRoot = ""
+			recipe.PublicPackages = false
+			return private.acquire(ctx, recipe, r, logs)
+		}
+		return c.acquire(ctx, recipe, r, logs)
+	}
 }
 
 // command resolves an extension variant's main command and sidecars for
@@ -286,8 +316,9 @@ func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contrac
 	if len(main.Command) == 0 {
 		main.Command = x.Run // a single-recipe extension
 	}
-	cache := extensionCache(x, *act)
+	cache := requestExtensionCache(r, *act)
 	envs := map[string]contract.Activation{main.Environment: *act}
+	recipes := r.SidecarRecipes
 	for _, sc := range v.Execution.Sidecars {
 		if _, done := envs[sc.Environment]; done || sc.Environment == "" {
 			continue
@@ -297,14 +328,26 @@ func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contrac
 			return invalidRecipe(invalid("job_environment_invalid", fmt.Sprintf("sidecar %s names missing environment %s", sc.Name, sc.Environment)))
 		}
 		recipe = extensionRecipe(recipe, x, r.Target.Platform)
+		if len(recipes) > 0 {
+			recipe, recipes = recipes[0], recipes[1:]
+		}
 		if err := contract.ValidationErrors(LockFindings(recipe)...); err != nil {
 			return invalidRecipe(err)
 		}
-		sa, err := c.acquire(ctx, recipe, r, logs)
+		req := r
+		if r.ViewRoot != "" {
+			req.ViewRoot = r.ViewRoot + "-sidecar-" + fmt.Sprint(len(act.SidecarKeys))
+		}
+		sa, err := c.prepareRecipe(ctx, recipe, req, logs)
 		if err != nil {
 			return err
 		}
-		act.SidecarKeys = append(act.SidecarKeys, recipe.Key)
+		act.SidecarKeys = append(act.SidecarKeys, sa.Key)
+		act.SidecarRoots = append(act.SidecarRoots, sa.Dir)
+		if sa.Overlay != nil && (act.Overlay == nil || sa.Overlay.Image != act.Overlay.Image) &&
+			!slices.ContainsFunc(act.SidecarOverlays, func(o contract.EnvironmentOverlay) bool { return o.Image == sa.Overlay.Image }) {
+			act.SidecarOverlays = append(act.SidecarOverlays, *sa.Overlay)
+		}
 		envs[sc.Environment] = sa
 	}
 	act.Command = append(expand(main.Command, extDir, cache, envs), r.Args...)
@@ -350,6 +393,15 @@ func extensionCache(x *contract.Extension, act contract.Activation) string {
 	return filepath.Join(act.Dir, ".myce-extension", x.Name+"@"+x.Version)
 }
 
+func isImageRecipe(r contract.EnvironmentRecipe) bool { return r.IsolatedImage() || r.LockedWheels() }
+
+func requestExtensionCache(r contract.EnvRequest, act contract.Activation) string {
+	if r.ExtensionCache != "" {
+		return r.ExtensionCache
+	}
+	return extensionCache(r.Extension, act)
+}
+
 // setup runs the variant's setup command once per extension cache, before
 // its check or command, as r6.77 prepared an extension: with network, the
 // build environment, the main environment's activation and the extension's
@@ -372,7 +424,7 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 	if err != nil {
 		return err
 	}
-	cache := extensionCache(x, act)
+	cache := requestExtensionCache(r, act)
 	argv = expand(argv, extDir, cache, map[string]contract.Activation{v.Execution.Main.Environment: act})
 	sum := sha256.Sum256([]byte(x.Digest + "\x00" + strings.Join(argv, "\x00")))
 	done := filepath.Join(cache, ".myce-setup-"+hex.EncodeToString(sum[:8])+".json")
@@ -391,7 +443,7 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 	env[contract.EnvPlatform] = r.Target.Platform
 	env["PYTHONDONTWRITEBYTECODE"] = "1"
 	fmt.Fprintf(logs, "extension setup %s@%s: %s\n", x.Name, x.Version, strings.Join(argv, " "))
-	if _, err := c.exec(ctx, argv, cache, env, nil, nil, true, r.OOMScoreAdj, 0, logs, ""); err != nil {
+	if _, err := c.exec(ctx, argv, cache, env, nil, nil, true, r.OOMScoreAdj, 0, logs, "", &act, r.ViewRoot); err != nil {
 		return fmt.Errorf("extension setup %s: %w", strings.Join(argv, " "), err)
 	}
 	rec, _ := json.Marshal(map[string]any{"argv": argv, "at": time.Now().UTC()})
@@ -635,7 +687,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 				return marker{}, fmt.Errorf("environment build: %w", err)
 			}
 		}
-		reading, err := c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req.OOMScoreAdj, req.BackgroundRAM, logs, filepath.Join(dir, stepFile))
+		reading, err := c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req.OOMScoreAdj, req.BackgroundRAM, logs, filepath.Join(dir, stepFile), nil, "")
 		if err != nil {
 			if req.BackgroundRAM == 0 && ctx.Err() == nil { // a failed foreground build starts clean
 				os.RemoveAll(dir)
@@ -735,7 +787,7 @@ func treeBytes(dir string) uint64 {
 // set, the step's custody is on disk there before the command runs (the
 // runtime holds it until then) and while it runs, for settle: a worker that
 // dies at any point leaves either a step settle finds or no step at all.
-func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[string]string, devices []contract.Device, sidecars []contract.Sidecar, network bool, oomScore int, backgroundRAM uint64, logs io.Writer, custody string) (contract.AttemptReading, error) {
+func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[string]string, devices []contract.Device, sidecars []contract.Sidecar, network bool, oomScore int, backgroundRAM uint64, logs io.Writer, custody string, act *contract.Activation, viewRoot string) (contract.AttemptReading, error) {
 	tmp := filepath.Join(dir, ".tmp")
 	if err := os.MkdirAll(tmp, 0700); err != nil {
 		return contract.AttemptReading{}, err
@@ -749,6 +801,15 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 		spec.Env["ONEAPI_DEVICE_SELECTOR"] = "*:cpu"
 		spec.Env["HIP_VISIBLE_DEVICES"] = ""
 	}
+	if act != nil && viewRoot != "" {
+		spec.EnvOverlay, spec.SidecarOverlays = act.Overlay, act.SidecarOverlays
+		spec.OverlayRoot = filepath.Dir(viewRoot)
+		spec.ReadRoots = append([]string{act.Dir}, act.SidecarRoots...)
+	}
+	return c.runStep(ctx, spec, custody)
+}
+
+func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody string) (contract.AttemptReading, error) {
 	if custody != "" {
 		spec.Record = func(c contract.Custody) error {
 			b, err := json.Marshal(c)
@@ -798,6 +859,16 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 	}
 	id := checkID(x.Digest, key, devices, r.HostFingerprint)
 	recorded := filepath.Join(act.Dir, ".myce-checks", id+".json")
+	if r.ExtensionCache != "" {
+		switch {
+		case r.Recipe.IsolatedImage() || r.Recipe.WheelProject != "":
+			recorded = filepath.Join(c.project.root, imageChecksDir, act.Key, id+".json")
+		case r.Recipe.LockedWheels():
+			recorded = filepath.Join(c.public.root, imageChecksDir, act.Key, id+".json")
+		default:
+			recorded = filepath.Join(r.ExtensionCache, ".myce-checks", id+".json")
+		}
+	}
 	failed := filepath.Join(c.root, failedDir, id+".json")
 	if r.Recheck {
 		// An explicit check revokes the recorded pass or failure before it runs.
@@ -863,14 +934,14 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 	env := r.JobEnv(act)
 	env[contract.EnvCheckInput], env[contract.EnvCheckOutput] = filepath.Join(extDir, b.Input), filepath.Join(work, "actual")
 	env[contract.EnvCheckWork] = procenv.ExtensionWork(x)
-	argv := expand(v.Check, extDir, extensionCache(x, act), map[string]contract.Activation{v.Execution.Main.Environment: act})
+	argv := expand(v.Check, extDir, requestExtensionCache(r, act), map[string]contract.Activation{v.Execution.Main.Environment: act})
 	fmt.Fprintf(logs, "qualifying %s: %s\n", x.Name, strings.Join(argv, " "))
 	if r.CheckTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, r.CheckTimeout)
 		defer cancel()
 	}
-	if _, err = c.exec(ctx, argv, work, env, r.Devices, act.Sidecars, false, r.OOMScoreAdj, 0, logs, custody); err != nil {
+	if _, err = c.exec(ctx, argv, work, env, r.Devices, act.Sidecars, false, r.OOMScoreAdj, 0, logs, custody, &act, r.ViewRoot); err != nil {
 		return fail(fmt.Errorf("qualification check failed: %w", err))
 	}
 	actual, err := os.ReadFile(env[contract.EnvCheckOutput])
@@ -997,6 +1068,8 @@ func (c *Cache) Ready(inv contract.Inventory) []string {
 		}
 		out = append(out, d.Name())
 		files, _ := filepath.Glob(filepath.Join(dir, ".myce-checks", "*.json"))
+		imageChecks, _ := filepath.Glob(filepath.Join(c.root, imageChecksDir, d.Name(), "*.json"))
+		files = append(files, imageChecks...)
 		for _, f := range files {
 			var ch check
 			if b, err := os.ReadFile(f); err != nil || json.Unmarshal(b, &ch) != nil || !fingerprintsMatch(ch, inv) {
@@ -1008,6 +1081,8 @@ func (c *Cache) Ready(inv contract.Inventory) []string {
 	sort.Strings(out)
 	return slices.Compact(out)
 }
+
+const imageChecksDir = "image-checks"
 
 func fingerprintsMatch(ch check, inv contract.Inventory) bool {
 	if ch.Host != "" && ch.Host != inv.Fingerprint {
@@ -1117,5 +1192,5 @@ func (c *Cache) removeEnvironment(key string) error {
 	if err != nil {
 		return err
 	}
-	return os.RemoveAll(trash)
+	return errors.Join(os.RemoveAll(trash), os.RemoveAll(filepath.Join(c.root, imageChecksDir, key)))
 }

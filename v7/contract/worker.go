@@ -122,13 +122,14 @@ type EnvironmentView struct {
 // DeletionReceipt confirms removal of an attempt's local files and data-bearing
 // custody record. The queue keys it by attempt number in the job reply.
 type DeletionReceipt struct {
-	Machine           string           `json:"machine"`
-	At                time.Time        `json:"at"`
-	Removed           []string         `json:"removed"`
-	Retained          []string         `json:"retained,omitempty"`           // verified package caches outside the attempt's custody
-	RetainedArtifacts []string         `json:"retained_artifacts,omitempty"` // cache identities, without worker paths
-	EnvironmentView   *EnvironmentView `json:"environment_view,omitempty"`
-	Verified          bool             `json:"verified"`
+	Machine              string           `json:"machine"`
+	At                   time.Time        `json:"at"`
+	Removed              []string         `json:"removed"`
+	Retained             []string         `json:"retained,omitempty"`              // verified package caches outside the attempt's custody
+	RetainedArtifacts    []string         `json:"retained_artifacts,omitempty"`    // cache identities, without worker paths
+	IsolatedEnvironments []string         `json:"isolated_environments,omitempty"` // retained image digests built without access to attempts
+	EnvironmentView      *EnvironmentView `json:"environment_view,omitempty"`
+	Verified             bool             `json:"verified"`
 }
 
 // CheckinReply carries directives. Directives are idempotent by Ref.
@@ -240,7 +241,7 @@ type Launch struct {
 	CheckOnly        bool                     `json:"check_only,omitempty"` // an extension check job: run the check again and nothing else
 	StartBy          *time.Time               `json:"start_by,omitempty"`   // production: the command may not begin after this
 
-	CacheOnly         bool `json:"cache_only,omitempty"`         // this GPU grant cannot build missing recipes
+	CacheOnly         bool `json:"cache_only,omitempty"`         // this grant cannot build required shared recipes
 	RetainEnvironment bool `json:"retain_environment,omitempty"` // the ephemeral job uses a read-only public recipe
 }
 

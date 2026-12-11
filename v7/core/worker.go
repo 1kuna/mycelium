@@ -589,6 +589,7 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 // deliver them. Reconciliation and first offer share one custody write.
 func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contract.Checkin, reply *contract.CheckinReply) {
 	pending := map[contract.AttemptRef]bool{}
+	mv := &contract.MachineView{Inventory: inv, PublicEnvironments: c.PublicEnvironments}
 	var starts []contract.Directive
 	reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
 		if d.Action != contract.ActStart {
@@ -638,7 +639,8 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 			}
 			continue
 		}
-		if a.Unsent && d.Launch.CacheOnly && d.Launch.Variant.MissingEnvironment(c.Ready) != nil {
+		if a.Unsent && d.Launch.CacheOnly &&
+			d.Launch.Variant.MissingBeforeGrant(d.Launch.WorkerData == contract.WorkerDataEphemeral, mv, c.Ready) != nil {
 			wa := w.attempt(id)
 			wa.Released = true
 			q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "environment", Code: contract.CauseEnvironmentNotReady}, nil)
@@ -958,6 +960,7 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time) {
 
 // launch is everything the worker needs to run one attempt.
 func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *contract.MachineView) contract.Launch {
+	v = v.ForInventory(mv.Inventory)
 	s := j.Spec
 	l := contract.Launch{
 		Ref: a.Ref, Project: s.Project, Class: s.Class, Command: s.Run.Command, Workdir: s.Run.Workdir, Env: s.Run.Env,

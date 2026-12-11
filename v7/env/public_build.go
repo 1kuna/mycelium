@@ -151,7 +151,8 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 	}
 	dir := c.envDir(key)
 	m, readErr := readMarker(dir)
-	ready := readErr == nil && m.Key == key && m.Public && m.WheelRecordsChecked
+	ready := readErr == nil && m.Key == key && m.WheelRecordsChecked &&
+		(m.Public && !req.Recipe.IsolatedImage() || m.IsolatedBuild && req.Recipe.IsolatedImage())
 	if !ready {
 		if req.CacheOnly {
 			if req.PrivateRoot != "" && !publicPythonRecipe(req.Recipe) {
@@ -184,12 +185,19 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 		if err := ctx.Err(); err != nil {
 			return contract.Activation{}, err
 		}
-		if req.Recipe.LockedWheels() && c.sweep != nil {
+		if (req.Recipe.LockedWheels() || req.Recipe.IsolatedImage()) && c.sweep != nil {
 			if err := c.sweep.Need(ctx, c.root, c.measuredBytes(key)); err != nil {
 				return contract.Activation{}, err
 			}
 		}
-		m, err = c.buildPublic(ctx, req, logs)
+		if req.Recipe.IsolatedImage() {
+			m, err = c.buildIsolated(ctx, req, logs)
+			if err != nil {
+				return contract.Activation{}, err
+			}
+		} else {
+			m, err = c.buildPublic(ctx, req, logs)
+		}
 		if err != nil {
 			return contract.Activation{}, publicStep("could not build a verified wheel image", err, ctx)
 		}
@@ -223,7 +231,7 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 }
 
 func unavailableImage(req contract.EnvRequest, reason string) error {
-	if req.Recipe.LockedWheels() {
+	if req.Recipe.LockedWheels() || req.Recipe.IsolatedImage() {
 		return environmentNotReady(reason)
 	}
 	return viewUnavailable(reason)
@@ -267,7 +275,7 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 		// Resolver and installer diagnostics can include URLs supplied in
 		// a rejected lock. Record the step names and typed results instead.
 		reading, err := c.exec(ctx, argv, stage, env, nil, nil, network, req.OOMScoreAdj,
-			req.BackgroundRAM, io.Discard, filepath.Join(stage, stepFile))
+			req.BackgroundRAM, io.Discard, filepath.Join(stage, stepFile), nil, "")
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
 		if ctx.Err() != nil {

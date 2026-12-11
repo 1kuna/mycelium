@@ -28,6 +28,7 @@ type Config struct {
 	StateRoot, Slice        string
 	PublicImages            string
 	PrivateWheelCache       string
+	BuildDataRoot           string
 	EnvironmentCache        string
 	EnvironmentEntryParents []string
 	Launcher                string
@@ -50,6 +51,9 @@ const saveRequest = ".myce-stop"
 var protectWindowsWorker = sync.OnceValue(localfs.ProtectWindowsProcess)
 
 func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
+	if s.IsolatedBuild {
+		return nil, errors.New("runtime: isolated environment builds are unavailable on Windows")
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

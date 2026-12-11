@@ -155,6 +155,8 @@ func (r *route) sizeHost() {
 }
 
 func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate) *route {
+	selected := v.ForInventory(m.v.Inventory)
+	v = &selected
 	r := &route{j: j, m: m, vi: vi, v: v, est: e, jobSlot: m.usesDarwinJobSlot(j, v)}
 	if r.ruled = ruleOut(j.v, v, m); r.ruled != "" {
 		return r
@@ -183,9 +185,7 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 		r.block = &reason
 		return r
 	}
-	if v.PreparesBeforeGrant(j.v.Ephemeral, m.v) {
-		r.missing = v.MissingEnvironment(m.v.Ready)
-	}
+	r.missing = v.MissingBeforeGrant(j.v.Ephemeral, m.v, m.v.Ready)
 	if v.Cards > 0 {
 		if r.ruled = r.sizeDevices(); r.ruled != "" {
 			return r
@@ -456,7 +456,7 @@ func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.Machine
 		return "no variant for " + inv.Kind.OS + "/" + inv.Kind.Arch
 	case !v.AllowsNodeTarget(v.Target.On(lane.Kind)):
 		return "the locked Pixi Node layer does not cover this OS and architecture"
-	case v.Environment.LockedWheels() && !inv.WheelImages:
+	case v.UsesWheelImages() && !inv.WheelImages:
 		return "worker has no verified wheel image support"
 	case v.ProjectNPM() && !lane.SupportsReadOnlyCache():
 		return "the execution target cannot protect a read-only npm cache"

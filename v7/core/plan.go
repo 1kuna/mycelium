@@ -288,8 +288,9 @@ func (q *Queue) apply(p contract.Plan) error {
 				continue // only a relative window, until the command starts
 			}
 			cur := w.jobOr(id)
-			building := p.Environments[id].State == contract.EnvironmentBuilding
-			wait := cur.State == contract.StateQueued && cur.CancelledAt == nil && (building || capacityWait(p.Reasons[id].Code))
+			state := p.Environments[id].State
+			preparing := state == contract.EnvironmentPending || state == contract.EnvironmentBuilding || state == contract.EnvironmentFailed
+			wait := cur.State == contract.StateQueued && cur.CancelledAt == nil && (preparing || capacityWait(p.Reasons[id].Code))
 			switch {
 			case wait && cur.StartWait == nil:
 				w.job(id).StartWait = tptr(w.now)
@@ -353,9 +354,11 @@ func (q *Queue) neededKeys() map[string]string {
 		for _, v := range q.variants[j.ID] {
 			if v.Environment != nil {
 				need(v.Environment.Key, j.Spec.Class)
+				need(v.Environment.ImageKey, j.Spec.Class)
 			}
 			for _, recipe := range v.SidecarEnvironments {
 				need(recipe.Key, j.Spec.Class)
+				need(recipe.ImageKey, j.Spec.Class)
 			}
 		}
 	}

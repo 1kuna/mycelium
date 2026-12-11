@@ -38,7 +38,8 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	}
 	r := reply.Recipe
 	if r == nil || r.Key != reply.PrepareKey || reply.Off != "" || reply.Leaving ||
-		r.LockedWheels() && !w.wheelImagesReadyLocked() {
+		(r.LockedWheels() || r.IsolatedImage()) && !w.wheelImagesReadyLocked() ||
+		r.IsolatedImage() && !w.isolatesBuilds {
 		return
 	}
 	if failed := w.prepFailures[r.Key]; failed.RetryAt != nil && w.clock.Now().Before(*failed.RetryAt) {

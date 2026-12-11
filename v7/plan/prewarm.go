@@ -60,7 +60,7 @@ func (p *pass) canPrepare(r *route) bool {
 }
 
 func (p *pass) readyEnvironment(j *job, r *route) {
-	if r.v.PreparesBeforeGrant(j.v.Ephemeral, r.m.v) && r.v.MissingEnvironment(r.m.v.Ready) == nil {
+	if r.v.PreparesBeforeGrant(j.v.Ephemeral, r.m.v) && r.missing == nil {
 		p.out.Environments[j.v.ID] = contract.EnvironmentPreparation{Machine: r.m.v.ID, State: contract.EnvironmentReady}
 	}
 }
@@ -87,7 +87,7 @@ func (p *pass) waitForEnvironment(j *job, r *route) {
 		p.out.Reasons[j.v.ID] = reason
 		return
 	}
-	reason := p.reason(contract.ReasonPreparing, r.m.v.ID, &by, "waiting for a cached environment before granting the device")
+	reason := p.reason(contract.ReasonPreparing, r.m.v.ID, &by, "waiting for a cached environment before granting the attempt")
 	reason.Clears, reason.Next = "the worker publishes the completed environment", "Mycelium prepares the environment"
 	p.out.Reasons[j.v.ID] = reason
 }

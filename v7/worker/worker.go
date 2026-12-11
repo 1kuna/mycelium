@@ -123,6 +123,7 @@ type worker struct {
 	sentInv           bool
 	readInv           bool // inventory refresh requested by the probe
 	wheelViewsProven  bool // the cache and attempt volumes support copy-on-write views
+	isolatesBuilds    bool
 	wheelViewsChecked bool
 	wheelViewFailed   time.Time // when the last proof failed; retried at most once per check-in period
 	sample            contract.Sample
@@ -395,6 +396,10 @@ func (w *worker) start(ctx context.Context) error {
 	}
 	inv.ProjectNPM = true
 	inv.WheelImages = false
+	inv.IsolatedEnvironmentBuilds = "worker has no isolated build runtime"
+	if support, ok := w.cfg.Envs.(interface{ SupportsIsolatedBuilds() bool }); ok {
+		w.isolatesBuilds = support.SupportsIsolatedBuilds()
+	}
 	w.inventory = inv
 	if support, ok := w.cfg.Envs.(interface {
 		SupportsWheelImages() bool
@@ -899,6 +904,15 @@ func (w *worker) checkin() contract.Checkin {
 	if ready := w.wheelImagesReadyLocked(); w.inventory.WheelImages != ready {
 		w.inventory.WheelImages, w.sentInv = ready, false
 	}
+	if w.isolatesBuilds {
+		state := "waiting for protected copy-on-write views"
+		if w.inventory.WheelImages {
+			state = "ready"
+		}
+		if w.inventory.IsolatedEnvironmentBuilds != state {
+			w.inventory.IsolatedEnvironmentBuilds, w.sentInv = state, false
+		}
+	}
 	c := contract.Checkin{
 		Machine:            w.cfg.Node.Host,
 		Session:            w.session,
@@ -1117,6 +1131,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	inv.Tools, inv.ToolsAsked = w.inventory.Tools, w.inventory.ToolsAsked
 	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
 	inv.WheelImages = w.inventory.WheelImages
+	inv.IsolatedEnvironmentBuilds = w.inventory.IsolatedEnvironmentBuilds
 	inv.ProjectNPM = true
 	for i := range inv.Lanes {
 		for _, old := range w.inventory.Lanes {

@@ -25,8 +25,9 @@ Each file is limited to 1 MiB. Optional
 
 - **uv and requirements:** the builder installs a uv-managed CPython of the
   requested version (so `Python.h` is present for Triton and similar), then the
-  locked dependencies; your project source stays in the job's folder. Local
-  path dependencies must be installable packages.
+  locked dependencies. Use an exact commit for Git dependencies and a SHA-256
+  pin for a source archive. Local path dependencies are refused because the
+  builder uses the frozen lock and its companion instead of the job's files.
 - **Pixi:** workers run `pixi install --locked` with Pixi 0.81.0 and never
   solve. A stale lock, or one from an older Pixi, is refused at submission with
   `job_environment_invalid`; run `pixi lock` with 0.81.0 or later.
@@ -58,6 +59,18 @@ volume's disk floor. Worker images follow the regular cache eviction policy.
 Project scope is based on the submitting project name and the existing
 fleet credential, which grants access to the queue. See
 [native isolation](native-isolation.md) for the host trust boundary.
+
+## Reuse Python builds from source
+
+Workers advertising `isolated_environment_builds: ready` prepare
+`uv.lock` and pinned requirements before granting work. The build uses a
+private writable directory, system tools, read-only build tools and the
+network. The worker publishes the completed environment under a project and
+recipe identity. Jobs use attempt-owned copy-on-write views. The same rule
+applies to named Python locks used by an extension's main command or sidecars.
+Linux uses bubblewrap and macOS uses Seatbelt. Windows, Linux hosts without
+bubblewrap and workers without a usable copy-on-write view retain their
+ordinary preparation behavior.
 
 ## Discover CPU targets from locks
 
