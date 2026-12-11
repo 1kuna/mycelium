@@ -268,7 +268,7 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 	// A failed job's live attempt still stops through the move path.
 	if state != contract.StateSucceeded {
 		if a := w.attempt(store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})); a != nil && a.Executable() && a.Stop == nil {
-			a.Stop = &store.StopOrder{Cause: contract.StopCancel, At: w.now, Grace: q.window(a.Machine)}
+			w.orderStop(a, store.StopOrder{Cause: contract.StopCancel, Grace: q.window(a.Machine)})
 			if a.Unsent {
 				q.releaseAttempt(w, a, nil)
 			}
@@ -756,10 +756,10 @@ func (q *Queue) cancel(w *txn, j *store.Job, why string) {
 		wa := w.attempt(store.AttemptID(a.Ref))
 		switch {
 		case wa.ExpiredAt != nil && wa.EndedAt == nil:
-			wa.Stop = &store.StopOrder{Cause: contract.StopCancel, At: w.now}
+			w.orderStop(wa, store.StopOrder{Cause: contract.StopCancel})
 			q.settleExpiry(w, wa)
 		case wa.Executable() && (wa.Stop == nil || wa.Stop.Cause != contract.StopCancel):
-			wa.Stop = &store.StopOrder{Cause: contract.StopCancel, At: w.now, Grace: q.window(wa.Machine)}
+			w.orderStop(wa, store.StopOrder{Cause: contract.StopCancel, Grace: q.window(wa.Machine)})
 			if wa.Unsent {
 				q.releaseAttempt(w, wa, nil)
 			}
@@ -780,6 +780,15 @@ func (q *Queue) cancel(w *txn, j *store.Job, why string) {
 		return
 	}
 	q.settleCancel(w, j)
+}
+
+// orderStop commits the stop and fixes the release forecast on the first order.
+func (w *txn) orderStop(a *store.Attempt, stop store.StopOrder) {
+	stop.At = w.now
+	a.Stop = &stop
+	if a.ReleaseBy.IsZero() {
+		a.ReleaseBy = w.now.Add(stop.Grace + w.q.window(a.Machine))
+	}
 }
 
 // window is one control window for a machine: its measured check-in

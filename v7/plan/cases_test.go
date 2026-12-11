@@ -712,7 +712,7 @@ func TestProductionPlansAroundOverdueXPUStop(t *testing.T) {
 	hung := cardJob("hung", "xpu", 1, 2, 8, 20)
 	run(&m, &hung, t0.Add(-time.Hour), "xpu:0")
 	hung.State = contract.StateStopping
-	hung.Running.Stopping, hung.Running.StopAt, hung.Running.StopGrace = true, t0, m.Allowance
+	hung.Running.Stopping, hung.Running.ReleaseBy = true, t0.Add(2*m.Allowance)
 	m.Running[0] = *hung.Running
 	other := cardJob("other", "xpu", 1, 2, 8, 20)
 	run(&m, &other, t0.Add(-time.Hour), "xpu:1")
@@ -746,7 +746,7 @@ func TestProductionTakesIdleRouteDespiteOverdueXPUStop(t *testing.T) {
 	known(&hung, fast.ID, 0, time.Hour, time.Minute, 1)
 	run(&fast, &hung, t0.Add(-time.Hour), "xpu:0")
 	hung.State = contract.StateStopping
-	hung.Running.Stopping, hung.Running.StopAt, hung.Running.StopGrace = true, t0, fast.Allowance
+	hung.Running.Stopping, hung.Running.ReleaseBy = true, t0.Add(2*fast.Allowance)
 	fast.Running[0] = *hung.Running
 	prod := cardJob("prod", "xpu", 1, 2, 8, 20)
 	prod.Class = "production"
@@ -767,7 +767,7 @@ func TestProductionReplacesOneHolderAtATimeForShardedRoute(t *testing.T) {
 	stalled.Variants[0].Shardable = true
 	run(&m, &stalled, t0.Add(-time.Hour), "xpu:0", "xpu:1")
 	stalled.State = contract.StateStopping
-	stalled.Running.Stopping, stalled.Running.StopAt = true, t0.Add(-time.Minute)
+	stalled.Running.Stopping, stalled.Running.ReleaseBy = true, t0.Add(-time.Minute)
 	m.Running[0] = *stalled.Running
 	a, b := cardJob("a", "xpu", 1, 2, 8, 20), cardJob("b", "xpu", 1, 2, 8, 20)
 	run(&m, &a, t0.Add(-time.Hour), "xpu:2")
@@ -789,7 +789,7 @@ func TestProductionReplacesOverdueInteractiveStopOnAnotherHost(t *testing.T) {
 	server.Class = "interactive"
 	run(&original, &server, t0.Add(-time.Hour), "xpu:0")
 	server.State = contract.StateStopping
-	server.Running.Stopping, server.Running.StopAt = true, t0.Add(-time.Minute)
+	server.Running.Stopping, server.Running.ReleaseBy = true, t0.Add(-time.Minute)
 	original.Running[0] = *server.Running
 	batch := cardJob("batch", "xpu", 1, 2, 8, 20)
 	run(&other, &batch, t0.Add(-time.Hour), "xpu:0")

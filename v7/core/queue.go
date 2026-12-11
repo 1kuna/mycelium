@@ -268,7 +268,23 @@ func (q *Queue) load() error {
 			}
 			q.pieces[id] = out
 		}
-		if err := tx.Attempts("live=1", nil, func(a *store.Attempt) error { q.attempts[store.AttemptID(a.Ref)] = a; return nil }); err != nil {
+		if err := tx.Attempts("live=1", nil, func(a *store.Attempt) error {
+			// Older records have no measured window. Use the idle allowance
+			// so their forecasts also stay fixed after the queue opens.
+			if a.ReleaseBy.IsZero() {
+				switch {
+				case !a.WorkerStopAt.IsZero():
+					a.ReleaseBy = a.WorkerStopAt.Add(a.WorkerStopGrace + 3*idlePeriod)
+				case a.Stop != nil:
+					a.ReleaseBy = a.Stop.At.Add(a.Stop.Grace + 3*idlePeriod)
+				}
+				if r := a.Replacement; r != nil && r.Until.Before(a.ReleaseBy) {
+					a.ReleaseBy = r.Until
+				}
+			}
+			q.attempts[store.AttemptID(a.Ref)] = a
+			return nil
+		}); err != nil {
 			return err
 		}
 		if err := tx.Scan(store.Machines, "", nil, func(_ string, data []byte) error {

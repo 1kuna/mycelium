@@ -124,15 +124,15 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 		StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Exited: a.Phase == contract.PhaseExited,
 		Stopping: a.Stop != nil || inactive || !a.WorkerStopAt.IsZero(), Inactive: inactive,
 		UnconfirmedCustody: inactive && !q.machines[a.Machine].succeeds(a.Session),
-		Resumable:          a.Resumable, Backfill: a.Backfill, LastSave: a.LastSave, Class: a.Class,
+		Resumable:          a.Resumable, Backfill: a.Backfill, LastSave: a.LastSave, Class: a.Class, ReleaseBy: a.ReleaseBy,
 	}
 	if a.StartedAt != nil {
 		v.StartedAt = *a.StartedAt
 	}
 	if a.Stop != nil {
-		v.StopAt, v.StopGrace = a.Stop.At, a.Stop.Grace
+		v.StopAt = a.Stop.At
 	} else {
-		v.StopAt, v.StopGrace = a.WorkerStopAt, a.WorkerStopGrace
+		v.StopAt = a.WorkerStopAt
 	}
 	return v
 }
@@ -313,8 +313,8 @@ func (q *Queue) apply(p contract.Plan) error {
 		for _, sp := range p.Stops {
 			j := q.jobs[sp.Ref.Job]
 			wa := w.attempt(store.AttemptID(sp.Ref))
-			wa.Stop = &store.StopOrder{Cause: sp.Cause, Save: sp.Save && j.Spec.Resumable, Grace: sp.Grace,
-				At: w.now, For: sp.For, RAMAtReserve: sp.Cause == contract.StopMemory}
+			w.orderStop(wa, store.StopOrder{Cause: sp.Cause, Save: sp.Save && j.Spec.Resumable, Grace: sp.Grace,
+				For: sp.For, RAMAtReserve: sp.Cause == contract.StopMemory})
 			if wa.Unsent {
 				q.releaseAttempt(w, wa, nil)
 			} else {

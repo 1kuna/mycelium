@@ -75,7 +75,7 @@ type holder struct {
 	bounded   bool
 
 	stopOverdue bool
-	releaseBy   time.Time // forecast for a stop ordered by the queue or this pass
+	releaseBy   time.Time // forecast for a recorded stop or one ordered this pass
 }
 
 func (p *pass) newMachine(mv *contract.MachineView) *machine {
@@ -111,8 +111,8 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	for i := range mv.Running {
 		a := &mv.Running[i]
 		h := &holder{job: p.jobs[a.Ref.Job], a: a, commit: map[string]int64{}, cores: a.Cores, devices: a.Devices, wholeDev: a.Whole, stopping: a.Stopping, backfill: a.Backfill}
-		if h.stopping && !a.StopAt.IsZero() {
-			h.releaseBy = p.releaseBy(a, nil, mv.Allowance)
+		if h.stopping && !a.ReleaseBy.IsZero() {
+			h.releaseBy = a.ReleaseBy
 			h.stopOverdue = !p.now.Before(h.releaseBy)
 			m.overdueStops = m.overdueStops || h.stopOverdue && !a.UnconfirmedCustody
 		}

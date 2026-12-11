@@ -116,6 +116,8 @@ func TestProductionRoutesAroundOverdueXPULocalMemoryStop(t *testing.T) {
 	original := f.submit(xpuJob("local-memory-victim", "experiment", "xpu:0"))
 	other := f.submit(xpuJob("other-card", "deadline", "xpu:1"))
 	f.until("both cards are occupied", func() bool { return m.runs(original.ID) && m.runs(other.ID) })
+	f.step() // report the starts
+	f.step() // return to the idle check-in period before observing the stop
 	m.attempt(original.ID).localStop = contract.StopMemory
 	m.checkin()
 	prod := f.submit(xpuJob("prod", "production", ""))
@@ -186,9 +188,9 @@ func TestProductionReplacementStopAcrossHosts(t *testing.T) {
 			if stop.Cause != contract.StopPreempt || stop.Grace != 15*time.Second {
 				t.Fatalf("alternate stop = %+v, want 15s grace from the idle check-in period", stop)
 			}
-			// Stop delivery switches the alternate to busy check-ins. Its
-			// release forecast ages out before this cooperative drain finishes.
-			for f.clock.Now().Sub(ordered) < stop.Grace+5*time.Second {
+			// The drain outlasts its fixed release forecast but finishes
+			// before the extra window in the replacement cutoff.
+			for f.clock.Now().Sub(ordered) < 2*stop.Grace+2*time.Second {
 				f.step()
 				if extra := thirdHost.stopped(third.ID); extra != nil {
 					t.Fatalf("third stop at %s while alternate still draining: %+v", f.clock.Now().Sub(ordered), extra)
@@ -231,7 +233,7 @@ func TestProductionReplacementStopAcrossHosts(t *testing.T) {
 }
 
 func TestProductionReplacementStop(t *testing.T) {
-	for _, outcome := range []string{"late release", "late release after restart", "hung replacement", "idle route"} {
+	for _, outcome := range []string{"late release", "late release after restart", "hung replacement", "hung replacement after delayed check-in", "idle route"} {
 		t.Run(outcome, func(t *testing.T) {
 			three := xpuHost
 			three.devices = append(slices.Clone(three.devices), contract.Device{
@@ -252,14 +254,20 @@ func TestProductionReplacementStop(t *testing.T) {
 			prod := f.submit(xpuJob("prod", "production", ""))
 			f.until("production reclaims a replacement", func() bool { return m.stopped(replacement.ID) != nil })
 			stop := m.stopped(replacement.ID)
-			if stop.Cause != contract.StopPreempt || stop.Grace <= 2*time.Second {
-				t.Fatalf("replacement stop = %+v", stop)
+			if stop.Cause != contract.StopPreempt || stop.Grace != 3*time.Second {
+				t.Fatalf("replacement stop = %+v, want 3s grace", stop)
 			}
 			ordered := f.clock.Now()
 			// The test worker checks in every second, so its control
 			// window and this non-saving stop's grace are both 3s.
 			forecast := ordered.Add(2 * stop.Grace)
 			late := forecast.Add(2 * time.Second)
+			if outcome == "hung replacement after delayed check-in" {
+				f.step()
+				f.clock.Advance(5 * time.Second)
+				m.checkin() // the new 10s allowance must not move the committed forecast
+				f.tick()
+			}
 			for f.clock.Now().Before(late) {
 				f.step()
 				if outcome == "late release after restart" && f.clock.Now().Equal(forecast) {
@@ -274,7 +282,7 @@ func TestProductionReplacementStop(t *testing.T) {
 			}
 			victim, card, code := replacement, "xpu:1", 143
 			switch outcome {
-			case "hung replacement":
+			case "hung replacement", "hung replacement after delayed check-in":
 				f.step()
 				if extra := m.stopped(third.ID); extra == nil || extra.Cause != contract.StopPreempt {
 					t.Fatalf("hung replacement should permit the next stop after one extra control window, got %+v", extra)

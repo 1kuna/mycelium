@@ -548,7 +548,7 @@ type RunningAttempt struct {
 	LastSave           time.Time
 	Class              string
 
-	StopGrace time.Duration `json:"-"` // queue-ordered grace for the planner, valid when StopAt is set
+	ReleaseBy time.Time `json:"-"` // fixed release forecast from the queue's stop record
 }
 
 // JobView is one schedulable job as the planner sees it.

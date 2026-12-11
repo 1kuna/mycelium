@@ -107,10 +107,12 @@ evidence.
    release time. This prevents rolling waits and can cost an extra move if
    a cooperative holder exits late.
 
-   For ordinary placement (#3035), a worker-local stop starts its forecast
-   when the queue first sees that attempt report stopping. The queue keeps
-   that time across check-ins and restarts. A local RAM stop has zero grace,
-   so its forecast is the first observation plus one check-in allowance.
+   For ordinary placement (#3035), the queue stores the forecast deadline on
+   the attempt. The deadline is the order time plus the committed grace
+   and one check-in allowance measured at the order. For a worker-local
+   stop, use the first observation time and the allowance measured then.
+   A local RAM stop has zero grace. Later check-in gaps and restarts leave
+   the deadline fixed.
 2. **Replan around overdue holders and keep the room already won.** Start
    on exact room if it fits. Otherwise prefer a route that can open within
    the waiter's start deadline, if any, with stops already in progress. Route around

@@ -153,8 +153,8 @@ func (p *pass) settle() {
 }
 
 func (p *pass) releaseBy(a *contract.RunningAttempt, jv *contract.JobView, allowance time.Duration) time.Time {
-	if !a.StopAt.IsZero() {
-		return a.StopAt.Add(a.StopGrace + allowance)
+	if !a.ReleaseBy.IsZero() {
+		return a.ReleaseBy
 	}
 	return p.now.Add(p.grace(a, jv) + allowance)
 }

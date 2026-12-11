@@ -435,6 +435,7 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 					wa.WorkerStopGrace = time.Duration(2 * j.Checkpoint.SaveSeconds * float64(time.Second))
 				}
 			}
+			wa.ReleaseBy = w.now.Add(wa.WorkerStopGrace + q.window(wa.Machine))
 		}
 		recordWorkerStop(wa, r.StopKind, r.MemoryAtStop)
 		a = wa
