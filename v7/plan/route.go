@@ -284,12 +284,12 @@ func (p *pass) custodyBlock(r *route, other gone) *contract.Reason {
 	slices.SortFunc(holds, func(a, b *holder) int {
 		return cmp.Or(strings.Compare(a.a.Ref.Job, b.a.Ref.Job), cmp.Compare(a.a.Ref.Attempt, b.a.Ref.Attempt))
 	})
-	blockers, ok := r.m.release(r, other, holds)
+	rp, ok := r.m.planRelease(r, other, holds, nil)
 	if !ok {
 		return nil
 	}
-	refs := make([]string, 0, len(blockers))
-	for _, h := range blockers {
+	refs := make([]string, 0, len(rp.victims))
+	for _, h := range rp.victims {
 		refs = append(refs, fmt.Sprintf("%s/%d", h.a.Ref.Job, h.a.Ref.Attempt))
 	}
 	b := p.reason(contract.ReasonCustodyUnconfirmed, r.m.v.ID, nil, "previous attempts "+strings.Join(refs, ", "))
@@ -351,7 +351,7 @@ func (r *route) sizeDevices() string {
 func (p *pass) fenceOf(r *route, g gone) (*fence, bool) {
 	m := r.m
 	start := r.startOr(p.soon(m))
-	first, bf := p.refusingFence(r, start)
+	first, bf := p.refusingFence(r, start, g)
 	if first == nil && !bf || r.width == 0 {
 		return first, bf
 	}
@@ -365,7 +365,7 @@ func (p *pass) fenceOf(r *route, g gone) (*fence, bool) {
 		if slices.Equal(r.devices, tried) {
 			continue
 		}
-		f, needBF := p.refusingFence(r, start)
+		f, needBF := p.refusingFence(r, start, g)
 		if f == nil && !needBF {
 			return nil, false
 		}
@@ -381,16 +381,19 @@ func (p *pass) fenceOf(r *route, g gone) (*fence, bool) {
 	return first, false
 }
 
-func (p *pass) refusingFence(r *route, start time.Time) (*fence, bool) {
+func (p *pass) refusingFence(r *route, start time.Time, g gone) (*fence, bool) {
 	usedBF := false
 	for _, f := range r.m.fences {
 		if f.head.rank.compare(r.j.rank) < 0 {
-			ok, bf := f.admits(p, r, start)
+			ok, bf := f.admits(p, r, start, g)
 			if !ok {
 				return f, false
 			}
 			usedBF = usedBF || bf
 		}
+	}
+	if f := r.m.releaseClaimBlock(r, g); f != nil {
+		return f, false
 	}
 	return nil, usedBF
 }

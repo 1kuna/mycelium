@@ -248,6 +248,7 @@ func (q *Queue) requeue(w *txn, j *store.Job, why string) {
 // finish moves a job to a terminal state and keeps its files for retention.
 func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reason string) {
 	j.State, j.Diagnostic, j.Reason, j.FinishedAt = state, diag, reason, tptr(w.now)
+	j.HadReleaseClaim, j.AlternateYield = false, nil
 	w.note(j.ID, reason)
 	w.see = append(w.see, refs(stored(j.Spec))...)
 	w.see = append(w.see, refs(j.Outputs)...)
@@ -268,7 +269,7 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 	// A failed job's live attempt still stops through the move path.
 	if state != contract.StateSucceeded {
 		if a := w.attempt(store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})); a != nil && a.Executable() && a.Stop == nil {
-			a.Stop = &store.StopOrder{Cause: contract.StopCancel, At: w.now, Grace: q.window(a.Machine)}
+			q.orderStop(w, a, contract.Stop{Cause: contract.StopCancel})
 			if a.Unsent {
 				q.releaseAttempt(w, a, nil)
 			}
@@ -748,6 +749,7 @@ func (q *Queue) cancel(w *txn, j *store.Job, why string) {
 		return
 	}
 	j.CancelledAt = tptr(w.now)
+	j.HadReleaseClaim, j.AlternateYield = false, nil
 	w.note(j.ID, why)
 	for _, a := range q.attempts {
 		if a.Ref.Job != j.ID {
@@ -759,7 +761,15 @@ func (q *Queue) cancel(w *txn, j *store.Job, why string) {
 			wa.Stop = &store.StopOrder{Cause: contract.StopCancel, At: w.now}
 			q.settleExpiry(w, wa)
 		case wa.Executable() && (wa.Stop == nil || wa.Stop.Cause != contract.StopCancel):
-			wa.Stop = &store.StopOrder{Cause: contract.StopCancel, At: w.now, Grace: q.window(wa.Machine)}
+			prev := wa.Stop
+			wa.Stop = nil
+			q.orderStop(w, wa, contract.Stop{Cause: contract.StopCancel})
+			if prev != nil && !prev.ReleaseBy.IsZero() {
+				wa.Stop.ReleaseBy = prev.ReleaseBy
+				if prev.Window > 0 {
+					wa.Stop.Window = prev.Window
+				}
+			}
 			if wa.Unsent {
 				q.releaseAttempt(w, wa, nil)
 			}
@@ -780,6 +790,18 @@ func (q *Queue) cancel(w *txn, j *store.Job, why string) {
 		return
 	}
 	q.settleCancel(w, j)
+}
+
+func (q *Queue) orderStop(w *txn, a *store.Attempt, s contract.Stop) {
+	if a.Stop != nil {
+		return
+	}
+	window := q.window(a.Machine)
+	if s.Grace <= 0 {
+		s.Grace = contract.StopGrace(s.Save, 0, window)
+	}
+	a.Stop = &store.StopOrder{Cause: s.Cause, Save: s.Save, Grace: s.Grace, At: w.now,
+		ReleaseBy: w.now.Add(s.Grace + 2*window), Window: window, For: s.For, RAMAtReserve: s.Cause == contract.StopMemory}
 }
 
 // window is one control window for a machine: its measured check-in

@@ -270,6 +270,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	}
 	reply.CustodyProofs = true
 	m.period = reply.Period
+	reply.StopWindow = m.allowance()
 	reply.Off, reply.Leaving, reply.Needed, reply.Tools = m.rec.Off, m.rec.Leaving, q.neededKeys(), q.tools()
 	if reply.PrepareKey != "" {
 		reply.Period, m.period = busyPeriod, busyPeriod
@@ -436,6 +437,16 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		recordWorkerStop(wa, r.StopKind, r.MemoryAtStop)
 		a = wa
 	}
+	if t := r.StopTiming; r.Stopping && t != nil && t.Local && t.Window > 0 && t.Grace > 0 && t.Elapsed >= 0 && a.WorkerReleaseBy.IsZero() {
+		wa := w.attempt(id)
+		first := w.now.Add(-t.Elapsed)
+		if s := a.Stop; s != nil && !s.ReleaseBy.IsZero() && !first.Before(s.At) {
+			wa.WorkerReleaseBy = s.ReleaseBy
+		} else {
+			wa.WorkerReleaseBy = first.Add(t.Grace).Add(t.Window)
+		}
+		a = wa
+	}
 	if r.EnvironmentView != nil && (a.EnvironmentView == nil || *a.EnvironmentView != *r.EnvironmentView) {
 		a = w.attempt(id)
 		a.EnvironmentView = r.EnvironmentView
@@ -483,7 +494,7 @@ func stopDirective(a *store.Attempt) *contract.Directive {
 		if s.Kill {
 			return &contract.Directive{Ref: a.Ref, Action: contract.ActKill, Cause: s.Cause}
 		}
-		return &contract.Directive{Ref: a.Ref, Action: contract.ActStop, Save: s.Save, Grace: s.Grace, Cause: s.Cause}
+		return &contract.Directive{Ref: a.Ref, Action: contract.ActStop, Save: s.Save, Grace: s.Grace, StopWindow: s.Window, Cause: s.Cause}
 	}
 	return nil
 }
@@ -698,7 +709,7 @@ func (m *machine) awaitingRAM(s contract.Sample) bool {
 
 func (q *Queue) stopping(a *store.Attempt) bool {
 	m := q.machines[a.Machine]
-	return a.Stop != nil || !a.Executable() || m != nil && m.workerStops[a.Ref]
+	return a.Stop != nil || a.WorkerStop != "" || !a.Executable() || m != nil && m.workerStops[a.Ref]
 }
 
 // current returns the live, unended current attempt a worker report names.

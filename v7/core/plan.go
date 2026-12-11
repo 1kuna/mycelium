@@ -113,14 +113,17 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 	v := contract.RunningAttempt{
 		Ref: a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected,
 		StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Exited: a.Phase == contract.PhaseExited, Stopping: q.stopping(a), Inactive: inactive,
-		UnconfirmedCustody: inactive && !q.machines[a.Machine].succeeds(a.Session),
+		UnconfirmedCustody: a.Phase == contract.PhaseRecovering || inactive && !q.machines[a.Machine].succeeds(a.Session),
 		Resumable:          a.Resumable, Backfill: a.Backfill, LastSave: a.LastSave, Class: a.Class,
 	}
 	if a.StartedAt != nil {
 		v.StartedAt = *a.StartedAt
 	}
 	if a.Stop != nil {
-		v.StopAt = a.Stop.At
+		v.ReleaseBy = a.Stop.ReleaseBy
+	}
+	if !a.WorkerReleaseBy.IsZero() {
+		v.ReleaseBy = a.WorkerReleaseBy
 	}
 	return v
 }
@@ -164,9 +167,13 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 		StartBy: startBy(j, q.clock.Now()), GiveUpAt: s.GiveUpAt, Front: j.Front, Work: q.work(j), MemoryWork: memoryWork(j), Variants: q.variants[j.ID],
 		Inputs: q.inputKeys(j), Excluded: s.ExcludedMachines, Resumable: s.Resumable, Preemptible: s.Preemptible, Refused: j.Refused,
 		PlannedStops: j.PlannedStops, LastPlannedStop: j.LastPlannedStop, Running: running,
+		HadReleaseClaim: j.HadReleaseClaim, AlternateYield: j.AlternateYield,
 		Ready:     s.After == nil || j.Dependency != nil && j.Dependency.State == "ready",
 		Extension: s.Extension, Recheck: len(s.ExtensionCheck) > 0,
 		Ephemeral: s.WorkerData == contract.WorkerDataEphemeral,
+	}
+	if j.Starts == 0 {
+		v.AbsoluteStartBy = s.StartBy
 	}
 	if s.WallTime != "" {
 		if d, err := time.ParseDuration(s.WallTime); err == nil && d > 0 {
@@ -268,19 +275,29 @@ func (q *Queue) apply(p contract.Plan) error {
 			}
 			w.attempts[store.AttemptID(a.Ref)] = a
 			wj.State = contract.StateRunning
+			wj.HadReleaseClaim, wj.AlternateYield = false, nil
 			w.note(j.ID, "granted: "+st.Why)
 		}
 		for _, sp := range p.Stops {
 			j := q.jobs[sp.Ref.Job]
 			wa := w.attempt(store.AttemptID(sp.Ref))
-			wa.Stop = &store.StopOrder{Cause: sp.Cause, Save: sp.Save && j.Spec.Resumable, Grace: sp.Grace,
-				At: w.now, For: sp.For, RAMAtReserve: sp.Cause == contract.StopMemory}
+			sp.Save = sp.Save && j.Spec.Resumable
+			q.orderStop(w, wa, sp)
+			if sp.Alternate && !wa.Unsent {
+				ref := wa.Ref
+				w.job(sp.For).AlternateYield = &ref
+			}
 			if wa.Unsent {
 				q.releaseAttempt(w, wa, nil)
 			} else {
 				wa.MemoryAtStop = q.machines[wa.Machine].sample.MemoryAtStop(wa.Ref)
 				w.job(j.ID).State = contract.StateStopping
 				w.note(j.ID, "stop: "+string(sp.Cause))
+			}
+		}
+		for id := range p.ReleaseClaims {
+			if !w.jobOr(id).HadReleaseClaim {
+				w.job(id).HadReleaseClaim = true
 			}
 		}
 		for id, j := range q.jobs {

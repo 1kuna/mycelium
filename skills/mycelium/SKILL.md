@@ -87,6 +87,8 @@ A waiting job is alive and needs no resubmit; anything you must fix ends the job
 
 [Holds, classes and job reply fields](references/waiting.md).
 
+If a stopping job holds its GPU past the first release estimate, Mycelium can make room on another card and keeps that room for the waiting job until it can start.
+
 ## 7. Results
 
 `myce result JOB_ID --out DIR` fetches accepted files and verifies their size and SHA-256. Fetch within 72 hours, then check the content for your task. [Results](references/results.md).

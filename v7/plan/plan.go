@@ -18,7 +18,7 @@ import (
 
 // firstSave is a saving job's stop grace before its first measured save
 // (spec §2.5).
-const firstSave = 15 * time.Minute
+const firstSave = contract.FirstSaveGrace
 
 type planner struct{}
 
@@ -62,6 +62,7 @@ func newPass(s *contract.Snapshot) *pass {
 	p := &pass{s: s, now: s.Now, next: s.Now, byID: map[string]*machine{}, jobs: map[string]*job{},
 		running: map[string]int{}, group: map[string]int{}, out: contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{},
 			Prewarm: map[string]*contract.EnvironmentRecipe{}, PrewarmJobs: map[string][]string{}, Environments: map[string]contract.EnvironmentPreparation{}, DiskNeed: map[string]uint64{}}}
+	p.out.ReleaseClaims = map[string]contract.ReleaseClaim{}
 	for i, m := range s.Machines {
 		if a := s.Now.Add(m.Allowance); i == 0 || a.Before(p.next) {
 			p.next = a
@@ -142,13 +143,14 @@ func (p *pass) settle() {
 		case jv.State == contract.StatePaused:
 			p.out.Reasons[jv.ID] = contract.Reason{Code: contract.ReasonPaused, Owner: contract.OwnerYou,
 				Clears: "you resume it", Next: "myce resume " + jv.ID}
-		case jv.State == contract.StateStopping && jv.Running != nil:
-			from := jv.Running.StopAt
-			if from.IsZero() {
-				from = p.now
+		case jv.Running != nil && jv.Running.Stopping:
+			a := jv.Running
+			var by *time.Time
+			detail := "the grant still occupies room pending exact release"
+			if m := p.byID[a.Machine]; m != nil && m.v.Fresh && !a.UnconfirmedCustody && !a.Inactive && p.now.Before(a.ReleaseBy) {
+				by, detail = &a.ReleaseBy, ""
 			}
-			by := from.Add(p.grace(jv.Running, &jv) + p.allowance(jv.Running.Machine))
-			p.out.Reasons[jv.ID] = p.reason(contract.ReasonReleasing, jv.Running.Machine, &by, "")
+			p.out.Reasons[jv.ID] = p.reason(contract.ReasonReleasing, a.Machine, by, detail)
 		case jv.State == contract.StateQueued && jv.Running != nil:
 			by := p.now.Add(p.allowance(jv.Running.Machine))
 			p.out.Reasons[jv.ID] = p.reason(contract.ReasonStarting, jv.Running.Machine, &by, "")
@@ -156,19 +158,11 @@ func (p *pass) settle() {
 	}
 }
 
-// grace is the planned stop allowance. Work that does not save gets one
-// control window to exit. Saving adds its measured save time, or uses the
-// first-save allowance before any measurement.
-func (p *pass) grace(a *contract.RunningAttempt, jv *contract.JobView) time.Duration {
-	if !a.Resumable {
-		return p.allowance(a.Machine)
-	}
-	if jv != nil {
-		if save := p.saveTime(jv, a.Machine); save != contract.Unknown {
-			return save + p.allowance(a.Machine)
-		}
-	}
-	return firstSave
+// grace is the stop grace of a job's attempt: its measured save time plus
+// one check-in allowance, firstSave before its first measured save, and
+// one allowance for work that can't save.
+func (p *pass) grace(jv *contract.JobView, machine string) time.Duration {
+	return contract.StopGrace(jv.Resumable, p.saveTime(jv, machine), p.allowance(machine))
 }
 
 // allowance is a machine's measured check-in allowance: the bound on a wait
