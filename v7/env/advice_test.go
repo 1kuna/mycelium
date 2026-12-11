@@ -47,6 +47,37 @@ func TestResolveNamesWhyEachMachineCan(t *testing.T) {
 	}
 }
 
+func TestResolveDistinguishesUncheckedToolsFromMissingTools(t *testing.T) {
+	v := fleet()
+	v.Machines = v.Machines[1:]
+	inv := &v.Machines[0].Inventory
+	body, err := json.Marshal(resolveRequest{Spec: contract.Spec{Needs: contract.ResourceNeeds{Tools: []string{"tar", "zip"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(eligible bool, reason string) {
+		t.Helper()
+		out, err := Resolve(t.Context(), body, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := out.(ResolveReport)
+		if len(r.Targets) != 1 || r.Targets[0].Eligible != eligible || !strings.Contains(r.Targets[0].Reason, reason) ||
+			(r.Hold == nil) != eligible || (len(r.Resolved) == 1) != eligible {
+			t.Fatalf("want eligible=%v and reason containing %q, got %+v", eligible, reason, r)
+		}
+	}
+	check(true, "tools verified after submission: tar, zip")
+	inv.ToolsAsked = []string{"zip"}
+	check(false, "zip missing from")
+	inv.Tools = []string{"zip"}
+	check(true, "tools verified after submission: tar")
+	inv.Lanes = []contract.ExecutionLane{{Kind: inv.Kind, ToolsAsked: []string{"tar"}, Tools: []string{"zip"}}}
+	check(false, "tar missing from")
+	inv.Lanes[0].Tools = []string{"tar", "zip"}
+	check(true, "eligible")
+}
+
 func TestPortabilityByMachineKind(t *testing.T) {
 	x := fixtureExtension(t, "true")
 	v := fleet()

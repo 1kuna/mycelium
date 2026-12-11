@@ -40,6 +40,8 @@ myce spec check --resolve --entry NAME .mycelium/adapter.yaml
 myce spec check --smoke --entry NAME .mycelium/adapter.yaml -- python -c 'import app'
 ```
 
+For `needs.tools`, resolve lists otherwise eligible targets with unchecked tools and says which tools workers will verify after submission. Placement requires each tool to be reported on the target's PATH.
+
 [Portability recipes](references/portability.md): multi-platform locks, per-backend variants, pins, smoke caches.
 
 ## 3. Declare GPU and memory needs

@@ -139,6 +139,22 @@ func TestLockedNPMSidecarRequiresUpdatedWorker(t *testing.T) {
 	}
 }
 
+func TestPlacementRequiresReportedTools(t *testing.T) {
+	j := cpuJob("j", 1, 1)
+	j.Variants[0].Tools = []string{"tar"}
+	m := node("a", 8, 32)
+	for _, checked := range [][]string{nil, {"tar"}} {
+		m.Inventory.ToolsAsked = checked
+		if p := planChecked(t, snapshot([]contract.MachineView{m}, j)); startOf(p, j.ID) != nil {
+			t.Fatalf("started without a reported tool (checked %v): %+v", checked, p)
+		}
+	}
+	m.Inventory.Tools = []string{"tar"}
+	if p := planChecked(t, snapshot([]contract.MachineView{m}, j)); startOf(p, j.ID) == nil {
+		t.Fatalf("did not start with the tool reported: %+v", p)
+	}
+}
+
 func TestProjectNPMPlacementRequiresReadOnlyCache(t *testing.T) {
 	j := cpuJob("j", 2, 4)
 	j.Variants[0].Target.OS = ""

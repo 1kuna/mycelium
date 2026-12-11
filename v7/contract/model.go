@@ -53,6 +53,7 @@ type Inventory struct {
 	Personal    bool            `json:"personal,omitempty"`
 	Fingerprint string          `json:"fingerprint"`           // hardware + driver; a change resets setup estimates
 	Tools       []string        `json:"tools,omitempty"`       // which CheckinReply.Tools names this machine has on PATH; placement reads nothing else of PATH
+	ToolsAsked  []string        `json:"tools_asked,omitempty"` // names this worker has checked on PATH
 	Sandbox     []string        `json:"sandbox,omitempty"`     // bwrap | landlock | seatbelt
 	Containment string          `json:"containment"`           // cgroup-v2 | none
 	Role        string          `json:"role,omitempty"`        // installed role: node | services | interactive (MY-45, MY-62)
@@ -70,6 +71,7 @@ type Inventory struct {
 type ExecutionLane struct {
 	Kind          MachineKind `json:"kind"`
 	Tools         []string    `json:"tools,omitempty"`
+	ToolsAsked    []string    `json:"tools_asked,omitempty"` // names checked in this lane
 	Sandbox       []string    `json:"sandbox,omitempty"`
 	RAMPool       string      `json:"ram_pool,omitempty"`
 	ExclusiveGPU  bool        `json:"exclusive_gpu,omitempty"`
@@ -80,7 +82,7 @@ func (i Inventory) ExecutionLanes() []ExecutionLane {
 	if len(i.Lanes) != 0 {
 		return i.Lanes
 	}
-	return []ExecutionLane{{Kind: i.Kind, Tools: i.Tools, Sandbox: i.Sandbox}}
+	return []ExecutionLane{{Kind: i.Kind, Tools: i.Tools, ToolsAsked: i.ToolsAsked, Sandbox: i.Sandbox}}
 }
 
 func (i Inventory) Lane(t ExecutionTarget) (ExecutionLane, bool) {

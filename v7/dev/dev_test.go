@@ -52,6 +52,48 @@ func TestDevRunsCommandAndFetchesVerifiedOutput(t *testing.T) {
 	}
 }
 
+func TestDevResolvesAndPlacesJobThatNeedsTar(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	if err := os.Symlink(exe, filepath.Join(bin, "myce")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("V7DEV_AS_MYCE", "1")
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile("adapter.yaml", []byte(`project: example
+entries:
+  archive:
+    needs: {tools: [tar]}
+    source: {directory: input}
+    run:
+      command: [sh, -ec, "echo archived > payload.txt; tar -cf result.tar payload.txt"]
+    outputs: {result.tar: results}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir("input", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	var out, errOut bytes.Buffer
+	code := Session(ctx, []string{"--workers", "1", "--", "sh", "-ec", `
+myce spec check --resolve --entry archive adapter.yaml > preview.json
+grep 'verified after submission' preview.json
+myce run --adapter adapter.yaml --entry archive --wait --out result
+tar -xOf result/result.tar payload.txt
+myce spec check --resolve --entry archive adapter.yaml > verified.json
+grep '"reason": "eligible"' verified.json
+`}, strings.NewReader(""), &out, &errOut)
+	if code != 0 || !strings.Contains(out.String(), "\narchived\n") {
+		t.Fatalf("exit %d\nstdout %s\nstderr %s", code, &out, &errOut)
+	}
+}
+
 func TestDevRetriesUsingVerifiedSourceDigest(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {

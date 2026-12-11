@@ -125,7 +125,6 @@ type worker struct {
 	wheelViewsProven  bool // the cache and attempt volumes support copy-on-write views
 	wheelViewsChecked bool
 	wheelViewFailed   time.Time // when the last proof failed; retried at most once per check-in period
-	toolsAsked        []string  // every tool name the queue asked about this session
 	sample            contract.Sample
 	diskNeed          map[string]uint64 // accepted check-in: volume -> bytes needed above the floor
 	retiredCaches     []contract.RetiredCache
@@ -941,14 +940,9 @@ func (w *worker) checkin() contract.Checkin {
 	return c
 }
 
-// answerTools reports which tools the queue's jobs need (the reply's
-// Tools) are on this worker's PATH. Placement reads nothing else of PATH,
-// so the inventory carries only these, sent again only when one turns up.
-// Every reply looks again for the names it asks that this worker lacks, so
-// a tool installed after the first answer turns up on the next check-in (a
-// missing name costs about 16 µs over 16 PATH entries). Found names stay
-// reported for the session rather than resending the inventory to drop one
-// no live job names any more.
+// answerTools reports which requested tools were checked and which were found.
+// Missing tools are checked again while jobs request them, so a later install
+// becomes visible. Answers stay in inventory for the worker session.
 func (w *worker) answerTools(names []string) {
 	if probe, ok := w.cfg.Prober.(interface {
 		LaneTools(context.Context, []string) map[string][]string
@@ -970,36 +964,23 @@ func (w *worker) answerTools(names []string) {
 	found := onPath(missing) // file lookups, outside the lock
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	for _, n := range missing {
-		if !slices.Contains(w.toolsAsked, n) {
-			w.toolsAsked = append(w.toolsAsked, n)
-		}
-	}
-	if len(found) == 0 {
-		return
-	}
-	tools := append(slices.Clone(w.inventory.Tools), found...)
-	slices.Sort(tools)
-	w.inventory.Tools, w.sentInv = slices.Compact(tools), false
-	select {
-	case w.wake <- struct{}{}: // answer now: a job may be waiting on it
-	default:
+	if recordToolChecks(&w.inventory.ToolsAsked, &w.inventory.Tools, missing, found) {
+		w.sentInv = false
+		w.poke()
 	}
 }
 
 func (w *worker) answerLaneTools(probe interface {
+	// Only lanes that completed the check appear, even if no tool was found.
 	LaneTools(context.Context, []string) map[string][]string
 }, names []string) {
 	w.mu.Lock()
 	var missing []string
 	for _, name := range names {
-		if !slices.Contains(w.toolsAsked, name) || slices.ContainsFunc(w.inventory.Lanes, func(l contract.ExecutionLane) bool {
+		if slices.ContainsFunc(w.inventory.Lanes, func(l contract.ExecutionLane) bool {
 			return !slices.Contains(l.Tools, name)
 		}) {
 			missing = append(missing, name)
-		}
-		if !slices.Contains(w.toolsAsked, name) {
-			w.toolsAsked = append(w.toolsAsked, name)
 		}
 	}
 	w.mu.Unlock()
@@ -1011,15 +992,41 @@ func (w *worker) answerLaneTools(probe interface {
 	found := probe.LaneTools(ctx, missing)
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	for i := range w.inventory.Lanes {
-		l := &w.inventory.Lanes[i]
-		tools := append(slices.Clone(l.Tools), found[l.Kind.OS]...)
-		slices.Sort(tools)
-		tools = slices.Compact(tools)
-		if !slices.Equal(l.Tools, tools) {
-			l.Tools, w.sentInv = tools, false
+	lanes := slices.Clone(w.inventory.Lanes)
+	changed := false
+	for i := range lanes {
+		l := &lanes[i]
+		if tools, checked := found[l.Kind.OS]; checked {
+			if recordToolChecks(&l.ToolsAsked, &l.Tools, missing, tools) {
+				changed = true
+			}
 		}
 	}
+	if changed {
+		w.inventory.Lanes, w.sentInv = lanes, false
+		w.poke()
+	}
+}
+
+func recordToolChecks(asked, found *[]string, checked, present []string) bool {
+	// Replace the slices so a previously prepared check-in keeps its snapshot.
+	merge := func(dst *[]string, names []string) bool {
+		var added []string
+		for _, name := range names {
+			if !slices.Contains(*dst, name) {
+				added = append(added, name)
+			}
+		}
+		if len(added) == 0 {
+			return false
+		}
+		all := append(added, *dst...)
+		slices.Sort(all)
+		*dst = slices.Compact(all)
+		return true
+	}
+	askedChanged, foundChanged := merge(asked, checked), merge(found, present)
+	return askedChanged || foundChanged
 }
 
 // onPath is the names found as executables on this worker's PATH.
@@ -1099,14 +1106,14 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	}
 	w.mu.Lock()
 	// This is a probe refresh; discovered tool names remain valid.
-	inv.Tools = w.inventory.Tools
+	inv.Tools, inv.ToolsAsked = w.inventory.Tools, w.inventory.ToolsAsked
 	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
 	inv.WheelImages = w.inventory.WheelImages
 	inv.ProjectNPM = true
 	for i := range inv.Lanes {
 		for _, old := range w.inventory.Lanes {
 			if old.Kind.OS == inv.Lanes[i].Kind.OS && old.Kind.Arch == inv.Lanes[i].Kind.Arch {
-				inv.Lanes[i].Tools = old.Tools
+				inv.Lanes[i].Tools, inv.Lanes[i].ToolsAsked = old.Tools, old.ToolsAsked
 			}
 		}
 	}

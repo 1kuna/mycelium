@@ -1702,21 +1702,25 @@ func TestRestartNamesTheSessionTheQueueHolds(t *testing.T) {
 	}
 }
 
-// A check-in carries only the PATH facts placement reads: which of the
-// tools the queue's jobs name are on PATH, sent once when they turn up. A
-// tool installed after the first answer turns up on the next reply that
-// asks for it.
+// A check-in reports completed PATH checks, including misses. A tool
+// installed later is reported when a reply asks for it again.
 func TestCheckinsCarryOnlyTheToolsJobsName(t *testing.T) {
 	h := newHarness(t)
 	h.cycle()
-	if inv := h.api.last().Inventory; inv == nil || len(inv.Tools) != 0 {
+	if inv := h.api.last().Inventory; inv == nil || len(inv.Tools) != 0 || len(inv.ToolsAsked) != 0 {
 		t.Fatalf("first inventory %+v", inv)
+	}
+	h.api.push(contract.CheckinReply{Tools: []string{"myce-no-such-tool"}})
+	h.cycle()
+	h.cycle()
+	if inv := h.api.last().Inventory; inv == nil || len(inv.Tools) != 0 || !slices.Equal(inv.ToolsAsked, []string{"myce-no-such-tool"}) {
+		t.Fatalf("negative answer %+v", inv)
 	}
 	asked := contract.CheckinReply{Tools: []string{"myce-no-such-tool", "sh"}}
 	h.api.push(asked)
 	h.cycle() // the queue asks
 	h.cycle() // the worker answers
-	if inv := h.api.last().Inventory; inv == nil || !slices.Equal(inv.Tools, []string{"sh"}) {
+	if inv := h.api.last().Inventory; inv == nil || !slices.Equal(inv.Tools, []string{"sh"}) || !slices.Equal(inv.ToolsAsked, asked.Tools) {
 		t.Fatalf("answer %+v", inv)
 	}
 	h.api.push(asked, asked)
@@ -1735,6 +1739,31 @@ func TestCheckinsCarryOnlyTheToolsJobsName(t *testing.T) {
 	h.cycle() // the worker answers
 	if inv := h.api.last().Inventory; inv == nil || !slices.Equal(inv.Tools, []string{"myce-no-such-tool", "sh"}) {
 		t.Fatalf("a tool installed later: %+v", inv)
+	}
+}
+
+type laneToolResults map[string][]string
+
+func (p laneToolResults) LaneTools(context.Context, []string) map[string][]string { return p }
+
+func TestLaneToolChecksRequireAnAnswerFromTheLane(t *testing.T) {
+	h := newHarness(t)
+	h.w.inventory.Lanes = []contract.ExecutionLane{
+		{Kind: contract.MachineKind{OS: "windows"}},
+		{Kind: contract.MachineKind{OS: "linux"}},
+	}
+	h.w.sentInv = true
+	asked := []string{"tar"}
+	h.w.answerLaneTools(laneToolResults{"windows": nil}, asked)
+	lanes := h.w.inventory.Lanes
+	if h.w.sentInv || !slices.Equal(lanes[0].ToolsAsked, asked) || len(lanes[0].Tools) != 0 || len(lanes[1].ToolsAsked) != 0 {
+		t.Fatalf("one lane answered: %+v", lanes)
+	}
+	h.w.sentInv = true
+	h.w.answerLaneTools(laneToolResults{"windows": nil, "linux": asked}, asked)
+	lanes = h.w.inventory.Lanes
+	if h.w.sentInv || !slices.Equal(lanes[1].ToolsAsked, asked) || !slices.Equal(lanes[1].Tools, asked) {
+		t.Fatalf("both lanes answered: %+v", lanes)
 	}
 }
 
