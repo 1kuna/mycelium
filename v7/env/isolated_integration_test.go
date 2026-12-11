@@ -3,10 +3,13 @@
 package env
 
 import (
+	"bytes"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"mycelium/v7/contract"
@@ -17,6 +20,68 @@ import (
 func TestMain(m *testing.M) {
 	runtime.RunChild()
 	os.Exit(m.Run())
+}
+
+func TestIsolatedUVSourceBuild(t *testing.T) {
+	if os.Getenv("MYCE_TEST_REAL_UV") != "1" {
+		t.Skip("requires uv, build isolation, and public package downloads")
+	}
+	if _, err := exec.LookPath("uv"); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	run := runtime.New(runtime.Config{BuildDataRoot: root})
+	c := NewWithProjectWheels(root, nil, run, nil).(*Cache)
+	c.project.stagingBytes = 768 << 20
+	if reason := c.IsolatedBuildStatus(t.Context()); reason != "" {
+		t.Fatal(reason)
+	}
+	for _, kind := range []string{"registry", "git", "direct", "bad hash"} {
+		t.Run(kind, func(t *testing.T) {
+			fixture := kind
+			if kind == "bad hash" {
+				fixture = "registry"
+			}
+			r := sourceLockFixture(t, fixture)
+			if kind == "bad hash" {
+				digest := []byte("49b3a825280bd66b3aa83585ef59c4a8c82f2c8a522dbe754a8bc8d08c85c491")
+				if !bytes.Contains(r.Files["uv.lock"], digest) {
+					t.Fatal("fixture does not contain the expected docopt hash")
+				}
+				r.Files["uv.lock"] = bytes.ReplaceAll(r.Files["uv.lock"], digest, []byte(strings.Repeat("0", 64)))
+			}
+			r.ImageKey = isolatedImageKey(r, "fixture")
+			r.Key = r.ImageKey
+			if r.Key == "" {
+				t.Fatal("frozen lock did not select an isolated image")
+			}
+			built, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: r, BackgroundRAM: 4 << 30, OOMScoreAdj: 1000})
+			var cause *contract.CauseError
+			if kind == "bad hash" {
+				if !errors.As(err, &cause) || cause.Cause.Code != contract.CauseEnvironmentBuildFailed ||
+					!strings.Contains(strings.ToLower(cause.Cause.Reason), "hash mismatch") {
+					t.Fatalf("expected the actual installer error without withdrawing isolation: %v (%+v)", err, cause)
+				}
+				return
+			}
+			if err != nil {
+				if errors.As(err, &cause) {
+					t.Fatal(cause.Cause.Reason)
+				}
+				t.Fatal(err)
+			}
+			c.Release(built.Key)
+			warm, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: r, CacheOnly: true})
+			if err != nil || warm.Key != built.Key {
+				t.Fatalf("expected reuse of %s, got %s (%v)", built.Key, warm.Key, err)
+			}
+			c.Release(warm.Key)
+			python := filepath.Join(c.project.envDir(r.Key), "venv", "bin", "python")
+			if out, err := exec.CommandContext(t.Context(), python, "-c", "import docopt").CombinedOutput(); err != nil {
+				t.Fatalf("published interpreter: %v\n%s", err, out)
+			}
+		})
+	}
 }
 
 func TestCapableWorkerSharesPublicImageAcrossProjects(t *testing.T) {

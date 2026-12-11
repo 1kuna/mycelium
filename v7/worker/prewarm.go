@@ -1,8 +1,10 @@
 package worker
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"log"
 	"syscall"
 	"time"
 
@@ -83,8 +85,8 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	if err == nil {
 		w.cfg.Envs.Release(act.Key)
 	}
+	var detail string
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	w.preparation = nil
 	if cancellation := context.Cause(ctx); err != nil && !errors.Is(cancellation, context.Canceled) {
 		failure := causeOf(err, contract.CauseEnvironmentBuildFailed)
@@ -100,8 +102,12 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 			report.Detail = "waiting for host or disk headroom to retry the build"
 		case failure.Code == contract.CauseEnvironmentNotReady:
 			report.Detail = "waiting for the environment cache to become available"
+		case recipe.IsolatedImage() && failure.Code == contract.CauseIsolatedBuildUnavailable:
+			report.Detail = failure.Reason
+			w.isolatesBuilds = false
+			w.inventory.IsolatedEnvironmentBuilds, w.sentInv = report.Detail, false
 		default:
-			report.Detail = "environment build failed; check the lock and worker's package tools"
+			report.Detail = cmp.Or(failure.Reason, "environment build failed; check the lock and worker's package tools")
 			failure.Operation, failure.Code, failure.Reason = "environment", contract.CauseEnvironmentBuildFailed, report.Detail
 			report.Cause = failure
 		}
@@ -109,6 +115,11 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 			w.prepFailures = map[string]contract.EnvironmentPreparation{}
 		}
 		w.prepFailures[p.key] = report
+		detail = report.Detail
+	}
+	w.mu.Unlock()
+	if recipe.IsolatedImage() && detail != "" {
+		log.Printf("worker: isolated environment %s: %s", p.key, detail)
 	}
 	w.poke()
 }

@@ -276,7 +276,7 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 		return nil, err
 	}
 	proc := newProcess(r.host, &p, g, c.Leader, c.Birth)
-	if logs != nil {
+	if logs != nil && !p.Policy.IsolatedBuild {
 		// Done waits for the tail: whoever reads the exit next flushes and
 		// closes logs, so every byte the tree printed must be in it by then.
 		proc.drained = make(chan struct{})

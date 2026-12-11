@@ -844,7 +844,7 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 		retry := e.clock.Now().Add(time.Minute)
 		reports[host] = contract.EnvironmentPreparation{
 			State: contract.EnvironmentFailed, RetryAt: &retry, PrepareID: id,
-			Cause: &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed},
+			Cause: &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed, Reason: "uv sync: exit 1: hash mismatch"},
 		}
 		check(host)
 		if got := e.job(j.ID); got.Losses != losses {
@@ -876,7 +876,8 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 	fail(host, id, 3)
 	e.tick()
 	if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "infrastructure_retries_exhausted" ||
-		got.InfrastructureRetries != 2 || got.Losses != 3 || got.Attempt != 0 {
+		got.InfrastructureRetries != 2 || got.Losses != 3 || got.Attempt != 0 || got.ExecutionCause == nil ||
+		got.ExecutionCause.Reason != "uv sync: exit 1: hash mismatch" || !strings.Contains(got.Reason, got.ExecutionCause.Reason) {
 		t.Fatalf("cold build did not exhaust the budget without a grant: %+v", got)
 	}
 	for _, host := range hosts {

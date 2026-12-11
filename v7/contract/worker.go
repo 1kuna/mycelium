@@ -199,6 +199,10 @@ const CauseEnvironmentNotReady = "environment_not_ready"
 // evidence. The queue tries another route within its infrastructure budget.
 const CauseEnvironmentBuildFailed = "environment_failed"
 
+// CauseIsolatedBuildUnavailable is a worker-local loss of build isolation.
+// The worker withdraws the capability and settles the receipt without a job failure.
+const CauseIsolatedBuildUnavailable = "isolated_build_unavailable"
+
 type DirectiveAction string
 
 const (

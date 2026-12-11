@@ -3,10 +3,69 @@ package env
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"mycelium/v7/contract"
 )
+
+func sourceLockFixture(t *testing.T, kind string) contract.EnvironmentRecipe {
+	t.Helper()
+	r := contract.EnvironmentRecipe{Backend: "uv", LockFile: "uv.lock", Python: "3.12", Files: map[string][]byte{}}
+	for _, name := range []string{"pyproject.toml", "uv.lock"} {
+		data, err := os.ReadFile(filepath.Join("testdata", "uv-locks", kind, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Files[name] = data
+	}
+	return r
+}
+
+func TestUVSourceLocksSelectProjectImages(t *testing.T) {
+	// These locks were produced by uv lock from the adjacent manifests.
+	for _, kind := range []string{"direct", "registry", "git"} {
+		t.Run(kind, func(t *testing.T) {
+			r := sourceLockFixture(t, kind)
+			first := isolatedImageKey(r, "project-a")
+			if first == "" || first != isolatedImageKey(r, "project-a") || first == isolatedImageKey(r, "project-b") {
+				t.Fatalf("expected a reusable project-scoped image key, got %q", first)
+			}
+		})
+	}
+}
+
+func TestIsolatedInstallerDiagnostic(t *testing.T) {
+	lock := map[string][]byte{"requirements.txt": []byte("fixture @ https://user:lock%2Bpassword@example.invalid/source.tar.gz?sig=signed-value\n")}
+	var output installerOutput
+	output.Write([]byte("https://user:" + strings.Repeat("x", installerOutputLimit)))
+	output.Write([]byte("partial-credential@example.invalid/\nfailed to build fixture from https://example.invalid/hidden-path?token=remote-value\n"))
+	output.Write([]byte("backend stderr: lock+password signed-value\nAuthorization: Bearer header-value\nopen /private/worker/file: permission denied"))
+	err := isolatedInstallerFailure("sync", &buildStepExit{contract.Exit{Code: 1}}, output.String(), lock)
+	var cause *contract.CauseError
+	if !errors.As(err, &cause) || cause.Cause.Code != contract.CauseEnvironmentBuildFailed {
+		t.Fatalf("installer exit should keep its build retry: %v", err)
+	}
+	reason := cause.Cause.Reason
+	if len(reason) > installerOutputLimit || !strings.Contains(reason, "failed to build fixture") || !strings.Contains(reason, "permission denied") {
+		t.Errorf("wanted bounded installer error, got %q", reason)
+	}
+	for _, secret := range []string{"partial-credential", "lock+password", "signed-value", "hidden-path", "remote-value", "header-value", "/private/worker", "\n"} {
+		if strings.Contains(reason, secret) {
+			t.Errorf("failure detail includes %q: %q", secret, reason)
+		}
+	}
+
+	err = isolatedInstallerFailure("sync", &buildStepExit{contract.Exit{
+		Code: 125, Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "launcher_failed"},
+	}}, "bwrap: failed to create a namespace", nil)
+	if !errors.As(err, &cause) || cause.Cause.Code != contract.CauseIsolatedBuildUnavailable ||
+		!strings.Contains(cause.Cause.Reason, "failed to create a namespace") {
+		t.Errorf("expected an isolated capability failure: %v (%+v)", err, cause)
+	}
+}
 
 func TestPublicFrozenRequirementsShareAnImage(t *testing.T) {
 	r := pythonRequirements("example==1 --hash=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n")

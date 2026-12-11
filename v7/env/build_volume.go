@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"syscall"
 	"time"
@@ -108,4 +109,14 @@ func (c *Cache) probeBuildVolume(ctx context.Context) (err error) {
 
 func buildVolumeError(op string, err error) error {
 	return fmt.Errorf("isolated environment staging %s: %w", op, err)
+}
+
+func runBuildVolumeTool(ctx context.Context, name string, args ...string) error {
+	var output installerOutput
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stdout, cmd.Stderr = &output, &output
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("%s: %w", buildDiagnostic(name, output.String()), err)
+	}
+	return nil
 }

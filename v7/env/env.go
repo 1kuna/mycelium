@@ -138,8 +138,8 @@ func (c *Cache) IsolatedBuildStatus(ctx context.Context) string {
 	if err := checkBuildVolumeDependencies(); err != nil {
 		return err.Error()
 	}
-	if c.probeBuildVolume(ctx) != nil {
-		return "worker has no bounded staging for isolated builds"
+	if err := c.probeBuildVolume(ctx); err != nil {
+		return buildDiagnostic("worker has no bounded staging for isolated builds", err.Error())
 	}
 	return ""
 }
@@ -888,10 +888,14 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 	}
 	reading, _ := p.Reading()
 	if exit.Code != 0 || exit.Signaled {
-		return reading, fmt.Errorf("exit %d", exit.Code)
+		return reading, &buildStepExit{exit}
 	}
 	return reading, nil
 }
+
+type buildStepExit struct{ exit contract.Exit }
+
+func (e *buildStepExit) Error() string { return fmt.Sprintf("exit %d", e.exit.Code) }
 
 // qualify runs the variant's check against its bundled baseline on exactly
 // req.Devices, unless a passed check already matches their fingerprints.

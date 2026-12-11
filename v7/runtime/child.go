@@ -164,11 +164,17 @@ func supervise(path string) int {
 	if record, err = reserveRecord(exitPath(p.Dirs.Root)); err != nil {
 		return fault(fmt.Errorf("reserve the exit record: %w", err))
 	}
-	log, err := os.OpenFile(logPath(p.Dirs.Root), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return fault(err)
+	// Isolated builders stream bounded diagnostics to the worker. A raw
+	// spool beside the plan would let them write beyond the staging budget.
+	var log io.Writer = io.Discard
+	if !p.Policy.IsolatedBuild {
+		f, err := os.OpenFile(logPath(p.Dirs.Root), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return fault(err)
+		}
+		defer f.Close()
+		log = f
 	}
-	defer log.Close()
 	outR, outW, err := os.Pipe()
 	if err != nil {
 		return fault(err)

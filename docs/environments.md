@@ -84,7 +84,12 @@ worker inventory and `myce status`. Install it on the worker's `PATH` and
 restart the worker to rerun the capability probe. macOS uses Seatbelt and a
 preallocated APFS disk image. Windows and workers without these facilities
 or a usable copy-on-write view use ordinary preparation. Placement prefers
-an eligible isolated route for the same variant.
+an eligible isolated route for the same variant. If the isolated staging or
+sandbox fails, the worker reports the reason, withdraws isolated build
+support until restart, and the queue can use ordinary preparation without
+charging the job a retry. An installer failure follows the normal build
+retry policy. Status and the worker log include a limited, redacted
+installer diagnostic.
 
 ## Discover CPU targets from locks
 

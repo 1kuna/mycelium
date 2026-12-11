@@ -1,11 +1,65 @@
 package worker
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"log"
+	"strings"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
 )
+
+type failedPreparation struct {
+	fakeEnvs
+	cause contract.Cause
+}
+
+func (e failedPreparation) Prepare(context.Context, contract.EnvRequest) (contract.Activation, error) {
+	return contract.Activation{}, &contract.CauseError{Cause: e.cause, Err: errors.New("private installer output")}
+}
+
+func TestIsolatedPreparationFailureCheckin(t *testing.T) {
+	for _, tc := range []struct {
+		code, reason string
+		disable      bool
+	}{
+		{contract.CauseEnvironmentBuildFailed, "isolated Python installer: a pinned dependency could not build", false},
+		{contract.CauseIsolatedBuildUnavailable, "isolated build sandbox: permission denied", true},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			var logged bytes.Buffer
+			previous := log.Writer()
+			log.SetOutput(&logged)
+			t.Cleanup(func() { log.SetOutput(previous) })
+			h := newHarness(t)
+			w := h.w
+			w.inventory.IsolatedEnvironmentBuilds = "ready"
+			w.isolatesBuilds, w.wheelViewsProven, w.sentInv = true, true, true
+			w.cfg.Envs = failedPreparation{cause: contract.Cause{Operation: "environment", Class: "host", Code: tc.code, Reason: tc.reason}}
+			ctx, cancel := context.WithCancelCause(t.Context())
+			p := &preparation{key: "image", id: "request", ctx: ctx, cancel: cancel, done: make(chan struct{})}
+			w.buildEnvironment(ctx, p, contract.EnvironmentRecipe{Key: p.key, ImageKey: p.key}, 1)
+			c := w.checkin()
+			report := c.Environments[p.key]
+			if report.Detail != tc.reason || report.PrepareID != p.id {
+				t.Fatalf("expected the failure detail on the matching receipt: %+v", report)
+			}
+			if tc.disable {
+				if report.Cause != nil || c.Inventory == nil || c.Inventory.IsolatedEnvironmentBuilds != tc.reason || !c.Inventory.WheelImages {
+					t.Fatalf("expected only isolated builds to be disabled, with no retry charge: report %+v, inventory %+v", report, c.Inventory)
+				}
+			} else if report.Cause == nil || report.Cause.Code != tc.code || report.Cause.Reason != tc.reason || !w.isolatesBuilds {
+				t.Fatalf("expected a retryable build failure with the installer detail: %+v", report)
+			}
+			if got := logged.String(); !strings.Contains(got, tc.reason) || strings.Contains(got, "private installer output") {
+				t.Fatalf("expected only the public failure detail in the worker log: %q", got)
+			}
+		})
+	}
+}
 
 func TestPreparationTimeoutAndYield(t *testing.T) {
 	for _, name := range []string{"timeout", "yield"} {
