@@ -84,20 +84,34 @@ func TestLongGPUEnvironmentBuildLeavesCardAvailable(t *testing.T) {
 	m := f.machine("small-gpu-a")
 	s, key := gpuLock("slow environment")
 	s.Class, s.ExclusiveDevice = "production", true
+	s.StartWindow = "10s"
 	cold := f.submit(s)
 	f.step()
 	if j := f.job(cold.ID); j.Attempt != 0 || j.AssignedAt != nil {
 		t.Fatalf("cold recipe had a grant before build: %+v", j)
 	}
-	m.environments = map[string]contract.EnvironmentPreparation{key: {State: contract.EnvironmentBuilding}}
+	receipt := m.reply.PrepareID
+	if receipt == "" {
+		t.Fatal("background preparation was not offered a receipt")
+	}
+	started := f.clock.Now()
+	reportBuild := func() {
+		elapsed := f.clock.Now().Sub(started)
+		m.environments = map[string]contract.EnvironmentPreparation{key: {
+			State: contract.EnvironmentBuilding, PrepareID: receipt, BuildElapsed: &elapsed,
+		}}
+		m.checkin()
+	}
+	reportBuild()
 	quick := f.submit(gpu("independent GPU work", 8))
 	f.until("lower-ranked GPU work runs during the build", m.runsAny(quick.ID))
 	if err := m.exit(quick.ID, 0, nil); err != nil {
 		t.Fatal(err)
 	}
-	f.tick()
-	f.clock.Advance(31 * time.Minute)
-	m.checkin()
+	for f.clock.Now().Sub(started) < 30*time.Second {
+		f.step()
+		reportBuild()
+	}
 	f.tick()
 	assertPreparation(t, f.job(cold.ID), contract.EnvironmentBuilding)
 	m.ready, m.environments = []string{key}, nil
