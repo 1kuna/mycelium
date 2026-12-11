@@ -2,9 +2,9 @@
 // over contract.Queue, the status document and page, health alerts and
 // completion webhooks.
 //
-// The handler decodes strictly, maps refusals to the r6.77 error envelope
-// and keeps private causes out of every body. It never holds the queue lock
-// itself: each route makes one Queue call, and GET /api/ping makes none.
+// The handler accepts additive worker report fields, decodes consumer and
+// operator requests strictly, and keeps private causes out of the public
+// error envelope. It never holds the queue lock itself.
 package api
 
 import (
@@ -195,15 +195,26 @@ func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 // decode reads one JSON object with known fields only. It answers the
 // refusal itself and reports false when the body is unusable.
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
+	return decodeWith(w, r, v, strictJSON, messages[contract.CodeRequestInvalid])
+}
+
+// decodeWorker accepts additive fields so reports still reconcile custody
+// during rolling updates. Known fields still have to decode and validate.
+func decodeWorker(w http.ResponseWriter, r *http.Request, v any) bool {
+	return decodeWith(w, r, v, json.Unmarshal, "body must be one JSON object with valid field types")
+}
+
+func decodeWith(w http.ResponseWriter, r *http.Request, v any, parse func([]byte, any) error, message string) bool {
 	data, ok := readBody(w, r)
 	if !ok {
 		return false
 	}
-	err := strictJSON(data, v)
+	err := parse(data, v)
 	if err == nil {
 		return true
 	}
 	e := refusal(http.StatusBadRequest, contract.CodeRequestInvalid)
+	e.Message = message
 	e.Field = unknownField(err)
 	var typeErr *json.UnmarshalTypeError
 	if errors.As(err, &typeErr) && typeErr.Field != "" {

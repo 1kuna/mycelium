@@ -596,14 +596,31 @@ func TestCustody(t *testing.T) {
 			t.Fatalf("the current attempt's save: %v", err)
 		}
 	})
-	t.Run("a restarted worker adopts its running attempt", func(t *testing.T) {
+	t.Run("a newer restarted worker adopts its running attempt", func(t *testing.T) {
 		f := newFleet(t, cpuBox)
 		m := f.machine("cpu-a")
 		j := f.submit(command("adopted"))
 		f.until("running", m.runsAny(j.ID))
 		m.restartWorker()
-		m.checkin()
-		f.step()
+		a := m.attempt(j.ID)
+		report := struct {
+			contract.Checkin
+			FutureCapability bool `json:"future_capability"`
+		}{
+			Checkin: contract.Checkin{
+				Machine: m.id, Session: m.session, PreviousSession: m.prev, Version: "v7-next",
+				Sample:   m.sample(),
+				Attempts: []contract.AttemptReport{{Ref: a.ref, LiveTree: true, Phase: a.phase, Started: true, StartedAt: a.began}},
+			},
+			FutureCapability: true,
+		}
+		var reply contract.CheckinReply
+		if err := m.c.Call(f.ctx, http.MethodPost, "/api/workers/checkin", report, &reply); err != nil {
+			t.Fatalf("the newer worker's check-in: %v", err)
+		}
+		if len(reply.Stale) != 0 {
+			t.Fatalf("the adopted attempt was fenced: %v", reply.Stale)
+		}
 		if got := f.job(j.ID); got.State != contract.StateRunning || got.Attempt != 1 || got.Session != m.session {
 			t.Fatalf("after adoption %s attempt %d session %s", got.State, got.Attempt, got.Session)
 		}

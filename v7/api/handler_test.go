@@ -59,6 +59,7 @@ func TestRouteTable(t *testing.T) {
 		{call: call{method: "GET", path: "/api/ping"}, status: 200},
 		{call: call{method: "POST", path: "/api/jobs", body: spec}, status: 200},
 		{call: call{method: "POST", path: "/api/jobs", body: `{"name":"n","bogus":1}`}, status: 400, code: "request_invalid"},
+		{call: call{method: "POST", path: "/api/jobs", body: `{"name":"n","run":{"command":["true"],"bogus":1}}`}, status: 400, code: "request_invalid"},
 		{call: call{method: "POST", path: "/api/jobs", body: strings.TrimSuffix(spec, "}") + `,"diagnostics":{"reports":[{"path":"junit.xml","format":"pytest-junit"}]}}`}, status: 200}, // r6.77's field
 		{call: call{method: "POST", path: "/api/jobs", body: `{"name":"n","submission_key":"bad key!"}`}, status: 400, code: "submission_key_invalid", example: "error-submission-invalid.json"},
 		{call: call{method: "POST", path: "/api/jobs", body: `{"name":"n","submission_key":7}`}, status: 400, code: "submission_key_invalid"},
@@ -97,8 +98,10 @@ func TestRouteTable(t *testing.T) {
 		{call: call{method: "POST", path: "/api/workers/checkin", body: `{"machine":"m","session":"s","version":"v7","sample":{"at":"2026-12-08T12:00:00Z","pools":null,"free_cpus":1,"disk":null,"owner":{"personal":false,"lending_on":false,"owner_here":false,"on_external":false,"cool":false,"pressure":false}},"attempts":[]}`}, status: 200},
 		{call: call{method: "POST", path: "/api/workers/checkin", body: `{}`, header: map[string]string{contract.WorkerProtocolHeader: ""}}, status: 426, code: "worker_protocol_mismatch"},
 		{call: call{method: "POST", path: "/api/workers/m1/leave", body: `{"now":true}`}, status: 200},
+		{call: call{method: "POST", path: "/api/workers/m1/leave", body: `{"nwo":true}`}, status: 400, code: "request_invalid"},
 		{call: call{method: "POST", path: "/api/hosts/m1/maintenance", body: `{"machine":"m2","off":true}`}, status: 400, code: "host_control_invalid"},
 		{call: call{method: "POST", path: "/api/hosts/m1/maintenance", body: `{"off":true,"reason":"swap"}`}, status: 200},
+		{call: call{method: "POST", path: "/api/hosts/m1/maintenance", body: `{"off":true,"otp":true}`}, status: 400, code: "request_invalid"},
 		{call: call{method: "GET", path: "/api/nowhere"}, status: 404, code: "route_unknown"},
 	} {
 		w := serve(h, c.call)
@@ -121,6 +124,29 @@ func TestRouteTable(t *testing.T) {
 	}
 	if got := f.submitted[len(f.submitted)-1].NotifyTarget; got != "agent-1" {
 		t.Errorf("notify target %q", got)
+	}
+}
+
+func TestWorkerReportDecoding(t *testing.T) {
+	h := Handler(fixtureQueue(), fakeBlobs{}, Options{Token: token})
+	for _, tc := range []struct {
+		path, body string
+		status     int
+	}{
+		{"/api/workers/checkin", `{"inventory":{"future_capability":true},"attempts":[{"deletion":{"future_proof":true}}]}`, 200},
+		{"/api/workers/complete", `{"future_receipt":{}}`, 200},
+		{"/api/workers/checkpoint", `{"future_receipt":{}}`, 200},
+		{"/api/workers/log-batch", `{"future_cursor":1}`, 200},
+		{"/api/workers/sleep", `{"future_reason":"test"}`, 200},
+		{"/api/workers/checkin", `{"session":1,"future_capability":true}`, 400},
+		{"/api/workers/checkin", `{"future_capability":}`, 400},
+		{"/api/workers/checkin", `{} {}`, 400},
+		{"/api/workers/checkin", `{} ]`, 400},
+	} {
+		w := serve(h, call{method: "POST", path: tc.path, body: tc.body})
+		if w.Code != tc.status {
+			t.Errorf("%s with %s: status %d, want %d: %s", tc.path, tc.body, w.Code, tc.status, w.Body)
+		}
 	}
 }
 
@@ -480,8 +506,9 @@ func TestEveryJobFieldSatisfiesPinnedSchemas(t *testing.T) {
 		Extension: &contract.ExtensionSelection{Name: "x", Version: "1", Digest: strings.Repeat("b", 64)},
 		ApplicationProgress: &contract.ApplicationProgress{CadenceSeconds: 30, Completed: 3, Total: 4, Unit: "records", Attempt: 2, Machine: "m1", Session: "s1",
 			ReceivedAt: at, UpdatedAt: at, AgeSeconds: 5, Stale: true, StageIndex: &code, StageCount: &code, TotalWorkKnown: true},
-		ExecutionCause: &contract.Cause{Operation: "run", Class: "command_exit", Code: "c", ExitCode: &code},
-		OutputRefs:     contract.FileManifest{"out": ref}, FilesExpired: true,
+		ExecutionCause:  &contract.Cause{Operation: "run", Class: "command_exit", Code: "c", ExitCode: &code},
+		EnvironmentView: &contract.EnvironmentView{Method: "apfs_clonefile", Duration: time.Second},
+		OutputRefs:      contract.FileManifest{"out": ref}, FilesExpired: true,
 		ResumeFiles: &contract.FileCheckpoint{Generation: gen, Files: contract.FileManifest{"generation-2/w": ref}},
 		Checkpoint:  "", Pause: &contract.JobPause{Reason: "hold", Until: &at, Parent: "p"}, PauseRevision: 1,
 		Copies:              []contract.AttemptCopy{{Attempt: 1, Machine: "m0", Session: "s0", Progress: 1, ReleaseConfirmed: true}},
