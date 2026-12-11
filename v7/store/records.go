@@ -139,6 +139,7 @@ type Attempt struct {
 	Kept              contract.FileManifest        `json:"kept,omitempty"`
 	ResultTransferred bool                         `json:"result_transferred,omitempty"` // the queue committed an ephemeral attempt result
 	Deletion          *contract.DeletionReceipt    `json:"deletion,omitempty"`
+	EnvironmentView   *contract.EnvironmentView    `json:"environment_view,omitempty"`
 	LastSave          time.Time                    `json:"last_save,omitzero"`
 	Peaks             map[string]contract.PoolPeak `json:"peaks,omitempty"`
 	PeakSamples       map[string]uint64            `json:"peak_samples,omitempty"`

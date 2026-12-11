@@ -12,11 +12,107 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
+
+// viewUnavailable carries a consumer-facing reason without exposing build
+// errors, lock contents or worker paths in job status.
+type viewUnavailable string
+
+func (e viewUnavailable) Error() string { return string(e) }
+
+func (e viewUnavailable) Unwrap() error { return contract.ErrPublicViewUnavailable }
+
+func WheelImageReason(err error) string {
+	var unavailable viewUnavailable
+	switch {
+	case errors.As(err, &unavailable):
+		return string(unavailable)
+	case errors.Is(err, contract.ErrPublicEnvironment):
+		return "the lock did not resolve entirely to verified wheels from approved sources"
+	case errors.Is(err, contract.ErrPublicEnvironmentBuild):
+		return "verified wheel preparation failed. Check the attempt log"
+	case errors.Is(err, contract.ErrPublicViewUnavailable):
+		return "the worker could not create a copy-on-write environment view"
+	}
+	return ""
+}
+
+type viewStorage struct {
+	root, volume string
+	flags        uint64
+	dir          os.FileInfo
+}
+
+func wheelViewStorage(roots []string) ([]viewStorage, error) {
+	storage := make([]viewStorage, 0, len(roots))
+	for _, root := range roots {
+		dir, err := os.Stat(root)
+		if err != nil {
+			return nil, err
+		}
+		volume, flags, err := localfs.VolumeState(root)
+		if err != nil {
+			return nil, err
+		}
+		storage = append(storage, viewStorage{root: root, volume: volume, flags: flags, dir: dir})
+	}
+	return storage, nil
+}
+
+func sameViewStorage(a, b viewStorage) bool {
+	return a.root == b.root && a.volume == b.volume && a.flags == b.flags &&
+		os.SameFile(a.dir, b.dir) && a.dir.Mode() == b.dir.Mode()
+}
+
+// ProbeWheelViews verifies copy-on-write on both cache scopes and the attempt
+// volume. Only a successful proof on the same storage can be reused.
+// Invalidate withdraws the old proof before trying changed storage.
+func (c *Cache) ProbeWheelViews(ctx context.Context, viewRoot string, invalidate func()) error {
+	c.viewMu.Lock()
+	defer c.viewMu.Unlock()
+
+	roots := []string{filepath.Join(c.public.root, publicBuilds), filepath.Join(c.project.root, publicBuilds), filepath.Dir(viewRoot)}
+	storage, err := wheelViewStorage(roots)
+	if err == nil && slices.EqualFunc(storage, c.viewStorage, sameViewStorage) {
+		return ctx.Err()
+	}
+	if c.viewStorage != nil {
+		c.viewStorage = nil
+		invalidate()
+	}
+	if err != nil {
+		for _, root := range roots {
+			if err := os.MkdirAll(root, 0700); err != nil {
+				return err
+			}
+		}
+		storage, err = wheelViewStorage(roots)
+		if err != nil {
+			return err
+		}
+	}
+	req := contract.EnvRequest{ViewRoot: viewRoot, Isolation: "sandboxed"}
+	for _, cache := range []*Cache{c.public, c.project} {
+		if err := cache.probeView(ctx, req); err != nil {
+			return err
+		}
+	}
+	current, err := wheelViewStorage(roots)
+	if err != nil {
+		return err
+	}
+	if !slices.EqualFunc(storage, current, sameViewStorage) {
+		return errors.New("storage changed while proving wheel image support")
+	}
+	c.viewStorage = current
+	return nil
+}
 
 // probeView checks both volumes before starting a cold build. The sample
 // file forces Linux's reflink probe to exercise a real file.

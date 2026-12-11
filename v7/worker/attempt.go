@@ -89,6 +89,7 @@ func (a *attempt) report() contract.AttemptReport {
 		r.StopKind, r.MemoryAtStop = a.stop.cause, a.stop.reading
 	}
 	r.PrivateData = a.rec.PrivateData
+	r.EnvironmentView = a.rec.EnvironmentView
 	if a.phase == contract.PhaseReleased {
 		r.Deletion = a.rec.Deletion
 	} else {
@@ -206,7 +207,10 @@ func (w *worker) awaitRelease(a *attempt) {
 // prepareEnvironment tries an attempt-owned view before ordinary preparation.
 // The same launch request governs the fallback, including cache-only grants.
 func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contract.Activation, error) {
-	if (a.rec.PrivateData || req.Recipe.LockedWheels()) && req.Extension == nil && !req.Check && req.Recipe.LockFile != "" {
+	if req.Extension != nil || req.Check || req.Recipe.LockFile == "" {
+		return w.cfg.Envs.Prepare(a.launchCtx, req)
+	}
+	if a.rec.PrivateData || req.Recipe.LockedWheels() {
 		view := req
 		view.ViewRoot = filepath.Join(a.dirs.Scratch, "environment-view")
 		if err := removeAttemptTree(view.ViewRoot); err != nil {
@@ -237,13 +241,17 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contra
 		if req.Recipe.LockedWheels() {
 			return contract.Activation{}, err
 		}
-		if !errors.Is(err, contract.ErrPublicViewUnavailable) &&
-			!errors.Is(err, contract.ErrPublicEnvironment) &&
-			!errors.Is(err, contract.ErrPublicEnvironmentBuild) {
+		reason := env.WheelImageReason(err)
+		if reason == "" {
 			return contract.Activation{}, err
 		}
+		act, err = w.cfg.Envs.Prepare(a.launchCtx, req)
+		act.ViewReason = reason
+		return act, err
 	}
-	return w.cfg.Envs.Prepare(a.launchCtx, req)
+	act, err := w.cfg.Envs.Prepare(a.launchCtx, req)
+	act.ViewReason = "the worker data policy uses an ordinary environment"
+	return act, err
 }
 
 // launch stages, prepares and starts the command. It returns a result only
@@ -336,11 +344,21 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		}
 		began := w.clock.Now()
 		act, err = w.prepareEnvironment(a, req)
+		view := act.View
+		if reason := cmp.Or(act.ViewReason, env.WheelImageReason(err)); reason != "" {
+			view = &contract.EnvironmentView{Reason: reason}
+		}
+		w.mu.Lock()
+		a.rec.EnvironmentView = view
+		w.mu.Unlock()
 		if err != nil {
 			if l.CheckOnly && a.launchCtx.Err() == nil {
 				return w.checked(a, began, err)
 			}
 			cause := causeOf(err, contract.CauseEnvironmentBuildFailed)
+			if cause.Reason == "" {
+				cause.Reason = env.WheelImageReason(err)
+			}
 			if cause.Reason == "" {
 				if l.Extension != nil {
 					cause.Reason = fmt.Sprintf("environment or check for extension %s@%s", l.Extension.Name, l.Extension.Version)
@@ -410,7 +428,6 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		a.rec.Custody, a.rec.StartedAt, a.rec.Setup, a.rec.Staging, a.rec.Staged = &c, now, now.Sub(a.rec.Granted), staging, staged
-		a.rec.EnvironmentView = act.View
 		a.rec.ShieldsWheelCache = w.shieldsWheelCache
 		a.rec.LogBase = a.spool.length() // the tree's output follows; nothing of it runs yet
 		return writeRecord(w.cfg.Node.StateRoot, a.rec)
@@ -751,16 +768,17 @@ const causePublishPending = "checkpoint_publish_pending"
 // baseResult fills what every result carries. Caller holds w.mu.
 func (w *worker) baseResult(a *attempt) contract.AttemptResult {
 	return contract.AttemptResult{
-		Ref:         a.ref,
-		Machine:     w.cfg.Node.Host,
-		Session:     w.session,
-		Released:    true, // the tree is gone: exit was observed, or it never started
-		Setup:       a.rec.Setup,
-		Staging:     a.rec.Staging,
-		StagedBytes: a.rec.Staged,
-		Peaks:       peaks(a.reading, a.launch.Expected),
-		PeakSamples: a.reading.HighWater,
-		StartedAt:   a.mainStarted(),
+		Ref:             a.ref,
+		Machine:         w.cfg.Node.Host,
+		Session:         w.session,
+		Released:        true, // the tree is gone: exit was observed, or it never started
+		Setup:           a.rec.Setup,
+		Staging:         a.rec.Staging,
+		StagedBytes:     a.rec.Staged,
+		Peaks:           peaks(a.reading, a.launch.Expected),
+		PeakSamples:     a.reading.HighWater,
+		StartedAt:       a.mainStarted(),
+		EnvironmentView: a.rec.EnvironmentView,
 	}
 }
 

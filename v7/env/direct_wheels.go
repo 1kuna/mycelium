@@ -49,10 +49,6 @@ type wheelServer struct {
 	project  string
 }
 
-func (c *Cache) serveDirectWheels(ctx context.Context, scratch, key string, plan wheelPlan) ([]byte, *wheelServer, error) {
-	return c.serveWheels(ctx, scratch, key, "", plan)
-}
-
 func (c *Cache) serveWheels(ctx context.Context, scratch, key, project string, plan wheelPlan) ([]byte, *wheelServer, error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

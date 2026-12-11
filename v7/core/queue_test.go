@@ -2013,3 +2013,72 @@ func TestFanOutStatusExplainsIndividuallyHeldPieces(t *testing.T) {
 		t.Fatalf("pause reason = %q", got)
 	}
 }
+
+func TestSubmitWheelLockRequiresCapableWorkerOnRoute(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Variants, e.cfg.Planner = buildenv.Variants, plan.New()
+	e.reopen()
+	s := spec("python")
+	s.Environment = contract.Environment{Backend: "uv", Python: "3.12", LockFile: "pylock.toml", Files: map[string][]byte{
+		"pylock.toml": []byte("lock-version = '1.0'\ncreated-by = 'uv'\n[[packages]]\nname = 'fixture'\nversion = '1.0'\narchive = {url = 'https://files.pythonhosted.org/fixture-1.0-py3-none-any.whl', hashes = {sha256 = '" + strings.Repeat("a", 64) + "'}}\n"),
+	}}
+	refuses := func() {
+		t.Helper()
+		if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s}); code(err) != contract.CodeNoQualifiedTarget ||
+			!strings.Contains(err.Error(), "verified wheel image support") {
+			t.Fatalf("submit without wheel image support: %v", err)
+		}
+	}
+	refuses()
+	e.checkin("m1", "s1")
+	refuses()
+	inv := inventory
+	inv.WheelImages = true
+	if _, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m2", Session: "s2", Inventory: &inv,
+		Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8}}); err != nil {
+		t.Fatal(err)
+	}
+	s.ExcludedMachines = []string{"m2"}
+	refuses()
+	s.ExcludedMachines = nil
+	got := e.submit(s)
+	if got.State != contract.StateQueued {
+		t.Fatalf("job with a capable worker: %+v", got)
+	}
+	e.checkin("m2", "s2")
+	e.tick()
+	if job := e.job(got.ID); job.Hold == nil || job.Hold.Kind != contract.ReasonCantRunAnywhere {
+		t.Fatalf("job after the last worker lost wheel image support: %s", job.Reason)
+	}
+}
+
+func TestJobStatusReportsEnvironmentViewBeforeAndAfterCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		report *contract.EnvironmentView
+	}{
+		{"running", &contract.EnvironmentView{Reason: "no verified image is ready"}},
+		{"fast completion", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			job := e.submit(spec("echo"))
+			ref := e.start("m1", "s1")
+			view := &contract.EnvironmentView{Reason: "no verified image is ready"}
+			if tc.report != nil {
+				now := e.clock.Now()
+				e.checkin("m1", "s1", contract.AttemptReport{Ref: ref, Phase: contract.PhaseRunning, StartedAt: &now, EnvironmentView: tc.report})
+				if j := e.job(job.ID); j.EnvironmentView == nil || *j.EnvironmentView != *view {
+					t.Fatalf("running job view = %+v", j.EnvironmentView)
+				}
+			}
+			if err := e.q.Complete(e.ctx, contract.AttemptResult{Ref: ref, Machine: "m1", Session: "s1", Success: true, Released: true, EnvironmentView: view}); err != nil {
+				t.Fatal(err)
+			}
+			e.reopen()
+			if j := e.job(job.ID); j.State != contract.StateSucceeded || j.EnvironmentView == nil || *j.EnvironmentView != *view {
+				t.Fatalf("completed job state = %s, view = %+v", j.State, j.EnvironmentView)
+			}
+		})
+	}
+}

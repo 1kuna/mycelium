@@ -695,11 +695,14 @@ func staticMachine(m *machine) contract.MachineView {
 }
 
 func (q *Queue) checkFeasible(s contract.Spec, variants []contract.Variant) error {
+	reasons := map[string]bool{}
 	if len(q.machines) == 0 {
-		return nil
+		if !slices.ContainsFunc(variants, func(v contract.Variant) bool { return v.Environment.LockedWheels() }) {
+			return nil
+		}
+		reasons["no worker registered with verified wheel image support"] = true
 	}
 	j := q.staticJob(s)
-	reasons := map[string]bool{}
 	for _, m := range q.machines {
 		mv := staticMachine(m)
 		for i := range variants {

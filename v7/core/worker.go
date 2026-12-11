@@ -436,6 +436,10 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		recordWorkerStop(wa, r.StopKind, r.MemoryAtStop)
 		a = wa
 	}
+	if r.EnvironmentView != nil && (a.EnvironmentView == nil || *a.EnvironmentView != *r.EnvironmentView) {
+		a = w.attempt(id)
+		a.EnvironmentView = r.EnvironmentView
+	}
 	if !a.Reported || a.Phase != r.Phase || r.StartedAt != nil && a.StartedAt == nil {
 		wa := w.attempt(id)
 		wa.Reported, wa.Phase = true, r.Phase
@@ -759,6 +763,9 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 	return q.tx(func(w *txn) error {
 		a := w.attempt(store.AttemptID(r.Ref))
 		a.Kept, a.Phase = r.Kept, contract.PhaseExited
+		if r.EnvironmentView != nil {
+			a.EnvironmentView = r.EnvironmentView
+		}
 		if r.Released {
 			a.Released = true
 		}

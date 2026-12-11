@@ -402,7 +402,7 @@ func (w *worker) recover(ctx context.Context) error {
 	for _, rec := range recs {
 		if !rec.Released && rec.Result == nil && (rec.Custody != nil || rec.Launch.Check) {
 			var images []string
-			if rec.EnvironmentView != nil && rec.PublicEnvironment != "" {
+			if rec.EnvironmentView != nil && rec.EnvironmentView.Method != "" && rec.PublicEnvironment != "" {
 				images = append(images, rec.PublicEnvironment)
 			}
 			holds[rec.Ref] = w.cfg.Envs.HoldRecovered(images...)

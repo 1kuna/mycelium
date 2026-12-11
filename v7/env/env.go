@@ -60,6 +60,9 @@ type Cache struct {
 	recovered int // adopted commands can still open paths from either cache layout
 	keyLock   map[string]chan struct{}
 	toolMu    sync.Mutex // one pinned tool download at a time
+
+	viewMu      sync.Mutex // serializes capability proofs
+	viewStorage []viewStorage
 }
 
 const (
@@ -199,11 +202,14 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		return c.prepareLockedWheels(ctx, r)
 	}
 	if r.ViewRoot != "" {
-		if c.public == nil || r.Extension != nil || !publicPythonCandidate(r.Recipe) {
+		if c.public == nil || r.Extension != nil {
 			return contract.Activation{}, contract.ErrPublicViewUnavailable
 		}
+		if reason := publicWheelFinding(r.Recipe); reason != "" {
+			return contract.Activation{}, viewUnavailable(reason)
+		}
 		if runner, ok := c.run.(interface{ ProtectsPublicImages() bool }); ok && !runner.ProtectsPublicImages() {
-			return contract.Activation{}, contract.ErrPublicViewUnavailable
+			return contract.Activation{}, viewUnavailable("the worker cannot protect the shared wheel image cache")
 		}
 		view := r
 		view.Recipe.Key = publicRecipeKey(r.Recipe)
@@ -240,7 +246,7 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 	}
 	act, err := c.acquire(ctx, recipe, r, logs)
 	if err != nil {
-		return contract.Activation{}, err
+		return act, err
 	}
 	if r.Extension != nil {
 		// r6.77's order: the variant's setup once per cache, then its check
@@ -438,6 +444,10 @@ func environmentNotReady(reason string) error {
 // Claim it under the key lock so the sweep cannot evict it before launch.
 func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req contract.EnvRequest, logs io.Writer) (_ contract.Activation, err error) {
 	dir := c.envDir(r.Key)
+	var viewReason string
+	if req.ViewRoot != "" {
+		viewReason = "a shared environment is already ready"
+	}
 	if req.CacheOnly {
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -445,7 +455,9 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 			c.inUse[r.Key]++
 			now := time.Now()
 			_ = os.Chtimes(filepath.Join(dir, markerFile), now, now)
-			return activation(dir, m), nil
+			act := activation(dir, m)
+			act.ViewReason = viewReason
+			return act, nil
 		}
 		return contract.Activation{}, environmentNotReady("environment cache is no longer ready")
 	}
@@ -476,7 +488,9 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 	if m, err := readMarker(dir); err == nil && m.matches(r) {
 		now := time.Now()
 		_ = os.Chtimes(filepath.Join(dir, markerFile), now, now) // LastUsed for the sweep
-		return activation(dir, m), nil
+		act := activation(dir, m)
+		act.ViewReason = viewReason
+		return act, nil
 	}
 	if r.LockedNPM() && exists(dir) {
 		c.mu.Lock()
@@ -506,17 +520,18 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 			c.mu.Unlock()
 			return act, nil
 		}
-		if !errors.Is(viewErr, contract.ErrPublicViewUnavailable) &&
-			!errors.Is(viewErr, contract.ErrPublicEnvironment) &&
-			!errors.Is(viewErr, contract.ErrPublicEnvironmentBuild) {
+		viewReason = WheelImageReason(viewErr)
+		if viewReason == "" {
 			return contract.Activation{}, viewErr
 		}
 	}
 	m, err := c.build(ctx, r, req, logs)
 	if err != nil {
-		return contract.Activation{}, err
+		return contract.Activation{ViewReason: viewReason}, err
 	}
-	return activation(dir, m), nil
+	act := activation(dir, m)
+	act.ViewReason = viewReason
+	return act, nil
 }
 
 // measuredBytes is the size this key last built to, kept after eviction so

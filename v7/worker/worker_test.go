@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/core"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
 	"mycelium/v7/plan"
@@ -2178,7 +2179,8 @@ func TestCloneUnavailableUsesOrdinaryEnvironmentRequest(t *testing.T) {
 			}
 			a := h.w.newAttempt(contract.Launch{Ref: ref1, RetainEnvironment: shared}, record{Dirs: dirs, PrivateData: true})
 			act, err := h.w.prepareEnvironment(a, req)
-			if err != nil || act.View != nil || act.Key != "env" || len(envs.requests) != 2 {
+			if err != nil || act.View != nil || act.ViewReason != "the worker could not create a copy-on-write environment view" ||
+				act.Key != "env" || len(envs.requests) != 2 {
 				t.Fatalf("fallback = %+v, %v, requests=%+v", act, err, envs.requests)
 			}
 			first, fallback := envs.requests[0], envs.requests[1]
@@ -2229,7 +2231,7 @@ func TestDeletionReceiptIncludesAttemptView(t *testing.T) {
 func TestPrivateWheelCapabilityWaitsForOlderAttempts(t *testing.T) {
 	old := &attempt{phase: contract.PhaseRunning}
 	current := &attempt{phase: contract.PhaseRunning, rec: record{ShieldsWheelCache: true}}
-	w := &worker{shieldsWheelCache: true, attempts: map[contract.AttemptRef]*attempt{
+	w := &worker{shieldsWheelCache: true, wheelViewsProven: true, attempts: map[contract.AttemptRef]*attempt{
 		{Job: "legacy"}: old, {Job: "current"}: current,
 	}}
 	if w.wheelImagesReadyLocked() {
@@ -2238,5 +2240,143 @@ func TestPrivateWheelCapabilityWaitsForOlderAttempts(t *testing.T) {
 	old.phase = contract.PhaseReleased
 	if !w.wheelImagesReadyLocked() {
 		t.Fatal("the new worker's guarded attempts should allow project wheel images")
+	}
+}
+
+type wheelProbeEnvs struct {
+	fakeEnvs
+	probe func(context.Context, string) error
+}
+
+func (wheelProbeEnvs) SupportsWheelImages() bool { return true }
+
+func (e wheelProbeEnvs) ProbeWheelViews(ctx context.Context, root string, _ func()) error {
+	return e.probe(ctx, root)
+}
+
+func TestWheelImageInventoryNeedsProvenView(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"no view", contract.ErrPublicViewUnavailable},
+		{"copy on write", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.w.cfg.Envs = wheelProbeEnvs{probe: func(_ context.Context, root string) error {
+				if filepath.Dir(root) != attemptsDir(h.w.cfg.Node.StateRoot) {
+					t.Errorf("probe outside the attempt volume: %s", root)
+				}
+				return tc.err
+			}}
+			if err := h.w.start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if inv := h.w.checkin().Inventory; inv == nil || inv.WheelImages != (tc.err == nil) {
+				t.Fatalf("advertised wheel capability = %+v with probe error %v", inv, tc.err)
+			}
+			if !h.w.shieldsWheelCache {
+				t.Fatal("failure to clone must still record the runner's cache visibility protections")
+			}
+		})
+	}
+}
+
+func TestWheelImageInventoryRecoversAfterReadOnlyStartup(t *testing.T) {
+	h := newHarness(t)
+	q, err := core.Open(core.Config{
+		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(),
+		Variants: env.Variants, Register: env.Register,
+		LegacyFingerprint: func(contract.Spec) string { return "" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { q.Close() })
+
+	cfg := h.config()
+	cfg.API = q
+	attempts := attemptsDir(cfg.Node.StateRoot)
+	if err := os.MkdirAll(attempts, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(attempts, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(attempts, 0700) })
+	cfg.Envs = wheelProbeEnvs{probe: func(_ context.Context, root string) error {
+		st, err := os.Stat(filepath.Dir(root))
+		if err != nil {
+			return err
+		}
+		// Simulate a write denial even when the test runs with elevated permissions.
+		if st.Mode().Perm()&0200 == 0 {
+			return os.ErrPermission
+		}
+		return nil
+	}}
+	w, err := newWorker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	t.Cleanup(func() { stop(); w.wg.Wait() })
+	if err := w.start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	submit := contract.SubmitRequest{Spec: contract.Spec{
+		Name: "wheel job", Project: "fixture", Run: contract.RunSpec{Command: []string{"python"}},
+		Environment: contract.Environment{LockFile: "pylock.toml", Python: "3.12", Files: map[string][]byte{
+			"pylock.toml": fmt.Appendf(nil, `lock-version = "1.0"
+created-by = "uv"
+[[packages]]
+name = "fixture"
+version = "1.0"
+archive = {url = "https://files.pythonhosted.org/fixture-1.0-py3-none-any.whl", hashes = {sha256 = "%s"}}
+`, strings.Repeat("a", 64)),
+		}},
+	}}
+	w.cycle(ctx)
+	if _, err := q.Submit(ctx, submit); err == nil {
+		t.Fatal("accepted a wheel job while the only worker could not create a view")
+	} else if api := (*contract.APIError)(nil); !errors.As(err, &api) || api.Code != contract.CodeNoQualifiedTarget {
+		t.Fatalf("submit before storage recovery: %v", err)
+	}
+	if err := os.Chmod(attempts, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// A failed proof is not retried within one check-in period, whatever
+	// signals arrive; storage that never recovers must not cost a probe per sample.
+	probes := 0
+	probe := w.wheelViewProbe
+	w.wheelViewProbe = func(ctx context.Context, root string, withdraw func()) error {
+		probes++
+		return probe(ctx, root, withdraw)
+	}
+	for range 20 {
+		w.refreshWheelViews(ctx)
+	}
+	if probes != 0 {
+		t.Fatalf("retried a failed wheel view proof %d times within one period", probes)
+	}
+	h.clock.Advance(w.currentPeriod())
+	// A full sample rechecks wheel views even without an inventory signal.
+	h.prober.gate = make(chan struct{})
+	h.prober.entered = make(chan struct{}, 1)
+	sampled := make(chan struct{})
+	go func() {
+		defer close(sampled)
+		w.sampleLoop(ctx)
+	}()
+	defer func() { stop(); <-sampled }()
+	select {
+	case <-h.prober.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("sampler did not recheck wheel views")
+	}
+	w.cycle(ctx)
+	if _, err := q.Submit(ctx, submit); err != nil {
+		t.Fatalf("submit after storage recovery in the same session: %v", err)
 	}
 }

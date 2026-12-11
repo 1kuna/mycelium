@@ -49,7 +49,8 @@ func TestPublicRequirementsDoNotContactPrivateIndex(t *testing.T) {
 			req := contract.EnvRequest{ViewRoot: filepath.Join(home, "view"), Recipe: contract.EnvironmentRecipe{Backend: "uv", Python: python,
 				LockFile: "requirements.txt",
 				Files:    map[string][]byte{"requirements.txt": []byte(option + index.URL + "/simple/\nfixture==1.0\n")}}}
-			if _, err := cache.Prepare(t.Context(), req); !errors.Is(err, contract.ErrPublicViewUnavailable) {
+			if _, err := cache.Prepare(t.Context(), req); !errors.Is(err, contract.ErrPublicViewUnavailable) ||
+				!strings.Contains(WheelImageReason(err), "without index, include or source directives") {
 				t.Fatalf("requirements with an index or include directive: %v", err)
 			}
 			if hits.Load() != 0 || len(r.started()) != 0 {
@@ -59,13 +60,13 @@ func TestPublicRequirementsDoNotContactPrivateIndex(t *testing.T) {
 	}
 	req := contract.EnvironmentRecipe{Backend: "uv", Python: python, LockFile: "requirements.txt",
 		Files: map[string][]byte{"requirements.txt": []byte("fixture==1.0 " + "\\\n --hash=sha256:" + strings.Repeat("a", 64))}}
-	if !publicPythonCandidate(req) {
-		t.Fatal("ordinary multiline hash pin was rejected")
+	if reason := publicWheelFinding(req); reason != "" {
+		t.Fatalf("ordinary multiline hash pin was rejected: %s", reason)
 	}
 }
 
 func TestPublicWheelPlanRefusesLocalAndSourceDistributions(t *testing.T) {
-	if _, err := readWheelPlan([]byte("incomplete output")); !errors.Is(err, contract.ErrPublicEnvironmentBuild) || errors.Is(err, contract.ErrPublicEnvironment) {
+	if _, err := parseWheelPlan([]byte("incomplete output"), false); !errors.Is(err, contract.ErrPublicEnvironmentBuild) || errors.Is(err, contract.ErrPublicEnvironment) {
 		t.Fatalf("malformed tool output should allow retry: %v", err)
 	}
 	const header = "lock-version = '1.0'\ncreated-by = 'uv'\n[[packages]]\nname = 'fixture'\nversion = '1.0'\n"
@@ -83,7 +84,7 @@ func TestPublicWheelPlanRefusesLocalAndSourceDistributions(t *testing.T) {
 		{"unhashed wheel", "archive = {url = 'https://files.pythonhosted.org/fixture.whl'}", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := readWheelPlan([]byte(header + tt.artifact))
+			_, err := parseWheelPlan([]byte(header+tt.artifact), false)
 			if (err == nil) != tt.allowed || !tt.allowed && !errors.Is(err, contract.ErrPublicEnvironment) {
 				t.Fatalf("wheel admission: %v", err)
 			}
@@ -719,5 +720,86 @@ func TestWarmPublicViewSelection(t *testing.T) {
 				t.Fatalf("overlay activation = %+v", act)
 			}
 		})
+	}
+}
+
+func TestOrdinaryPythonLockExplainsMissingImage(t *testing.T) {
+	for _, tc := range []struct {
+		lock, reason string
+		files        map[string][]byte
+	}{
+		{"requirements.txt", "shared requirements builds need sha-256 pins", map[string][]byte{"requirements.txt": []byte("fixture==1.0\n")}},
+		{"uv.lock", "shared uv.lock builds need verified public registry wheels", map[string][]byte{
+			"uv.lock":        []byte("version = 1\n[[package]]\nname = 'fixture'\nsource = {registry = 'https://pypi.org/simple'}\nsdist = {url = 'https://files.pythonhosted.org/fixture.tar.gz', hash = 'sha256:" + strings.Repeat("a", 64) + "'}\n"),
+			"pyproject.toml": []byte("[project]\nname = 'job'\n"),
+		}},
+	} {
+		t.Run(tc.lock, func(t *testing.T) {
+			cache := newCacheWithClock(t.TempDir(), nil, &stepRunner{}, contract.SystemClock{})
+			req := contract.EnvRequest{Recipe: contract.EnvironmentRecipe{Backend: "uv", Python: "3.12", LockFile: tc.lock, Files: tc.files},
+				ViewRoot: filepath.Join(t.TempDir(), "view"), PrivateRoot: t.TempDir()}
+			if publicPythonRecipe(req.Recipe) {
+				t.Fatal("the recipe qualified for an ordinary retained install")
+			}
+			if _, err := cache.Prepare(t.Context(), req); !errors.Is(err, contract.ErrPublicViewUnavailable) ||
+				!strings.Contains(strings.ToLower(WheelImageReason(err)), tc.reason) {
+				t.Fatalf("image decision: %v", err)
+			}
+		})
+	}
+}
+
+func TestWheelViewProofTracksCacheAndAttemptStorage(t *testing.T) {
+	c := newCacheWithClock(t.TempDir(), nil, &stepRunner{}, contract.SystemClock{})
+	c.project = newCacheAt(ProjectWheelCache(c.root), nil, c.run, c.clock)
+	attempts := t.TempDir()
+	view := filepath.Join(attempts, "view")
+	probes := 0
+	for _, cache := range []*Cache{c.public, c.project} {
+		cache.cloneTree = func(context.Context, string, string) string {
+			probes++
+			return "clonefile"
+		}
+	}
+	invalidations := 0
+	check := func(want int) {
+		t.Helper()
+		if err := c.ProbeWheelViews(t.Context(), view, func() { invalidations++ }); err != nil {
+			t.Fatal(err)
+		}
+		if probes != want || invalidations != want/2-1 {
+			t.Fatalf("ran %d view probes and invalidated %d proofs, want %d probes and %d invalidations",
+				probes, invalidations, want, want/2-1)
+		}
+	}
+	check(2)
+	check(2)
+	for i, dir := range []string{filepath.Join(c.public.root, publicBuilds), filepath.Join(c.project.root, publicBuilds), attempts} {
+		if err := os.Rename(dir, filepath.Join(filepath.Dir(dir), filepath.Base(dir)+".old")); err != nil {
+			t.Fatal(err)
+		}
+		check(4 + 2*i)
+		check(4 + 2*i)
+	}
+}
+
+func TestFailedOrdinaryBuildKeepsWheelImageReason(t *testing.T) {
+	req := uvRecipe(t)
+	req.ViewRoot = filepath.Join(t.TempDir(), "view")
+	viewErr, ordinaryErr := errors.New("image build refused"), errors.New("ordinary build refused")
+	runner := &stepRunner{}
+	c := newCacheWithClock(t.TempDir(), nil, runner, contract.SystemClock{})
+	c.public.cloneTree = func(context.Context, string, string) string { return "clonefile" }
+	attemptedImage := false
+	runner.install = func(s contract.ProcessSpec) error {
+		if strings.HasPrefix(s.Workdir, filepath.Join(c.public.root, publicBuilds)+string(os.PathSeparator)) {
+			attemptedImage = true
+			return viewErr
+		}
+		return ordinaryErr
+	}
+	act, err := c.Prepare(t.Context(), req)
+	if !attemptedImage || !errors.Is(err, ordinaryErr) || act.ViewReason != "verified wheel preparation failed. Check the attempt log" {
+		t.Fatalf("tried image = %t, ordinary build error = %v, view reason = %q", attemptedImage, err, act.ViewReason)
 	}
 }

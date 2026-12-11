@@ -59,6 +59,8 @@ func publicRequirements(requirements string) bool {
 				return false
 			}
 		default:
+			// Ordinary retained installs and prewarm use uv directly.
+			// Require an authored digest at that boundary too.
 			if !pinnedRequirement.MatchString(line) || !strings.Contains(line, "--hash=sha256:") {
 				return false
 			}
@@ -112,32 +114,38 @@ func publicUVLock(lock, manifest []byte) bool {
 
 func publicRegistryURL(raw string) bool { return parsePublicRegistryURL(raw) != nil }
 
-// publicPythonCandidate bounds the recipes the worker resolves into a
-// wheel-only plan. Requirements resolution uses the default registry; direct
-// artifacts can be selected through the offline uv.lock export.
-func publicPythonCandidate(r contract.EnvironmentRecipe) bool {
-	if (r.Backend != "" && r.Backend != "uv") || !publicPython.MatchString(r.Python) ||
-		len(r.Assets) != 0 || len(r.Build) != 0 || r.Binary != "" {
-		return false
+// publicWheelFinding explains when a recipe cannot be resolved into a
+// wheel-only plan. Requirements use the default registry. The offline
+// uv.lock export can also select direct wheel artifacts.
+func publicWheelFinding(r contract.EnvironmentRecipe) string {
+	if (r.Backend != "" && r.Backend != "uv") || !publicPython.MatchString(r.Python) {
+		return "verified wheel images require uv and an explicit Python version"
+	}
+	if len(r.Assets) != 0 || len(r.Build) != 0 || r.Binary != "" {
+		return "verified wheel images cannot use custom build steps, staged assets or a binary"
 	}
 	switch path.Base(r.LockFile) {
 	case "requirements.txt":
 		raw := r.Files["requirements.txt"]
 		if len(r.Files) != 1 || len(raw) == 0 {
-			return false
+			return "verified requirements images need a standalone requirements.txt"
 		}
 		lines := strings.NewReplacer("\\\r\n", " ", "\\\n", " ").Replace(strings.TrimPrefix(string(raw), "\uFEFF"))
 		for line := range strings.SplitSeq(lines, "\n") {
 			line = strings.TrimSpace(strings.SplitN(line, "#", 2)[0])
 			if line != "" && !pinnedRequirement.MatchString(line) {
-				return false
+				return "verified requirements images need exact registry pins without index, include or source directives"
 			}
 		}
-		return true
+		return ""
 	case "uv.lock", "pyproject.toml":
-		return len(r.Files) == 2 && len(r.Files["uv.lock"]) != 0 && len(r.Files["pyproject.toml"]) != 0
+		if len(r.Files) != 2 || len(r.Files["uv.lock"]) == 0 || len(r.Files["pyproject.toml"]) == 0 {
+			return "verified uv.lock images need both uv.lock and pyproject.toml"
+		}
+		return ""
+	default:
+		return "the lock format does not support verified Python wheel images"
 	}
-	return false
 }
 
 func publicRecipeKey(r contract.EnvironmentRecipe) string {

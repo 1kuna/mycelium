@@ -206,14 +206,14 @@ archive = {url = %q, hashes = {sha256 = %q}}
 // Closing the broker on installer exit must unblock an upstream body read.
 func TestPublicWheelBrokerCancelsStalledRead(t *testing.T) {
 	const source = "https://files.pythonhosted.org/fixture-1.0-py3-none-any.whl"
-	plan, err := readWheelPlan(fmt.Appendf(nil, `
+	plan, err := parseWheelPlan(fmt.Appendf(nil, `
 lock-version = "1.0"
 created-by = "uv"
 [[packages]]
 name = "fixture"
 version = "1.0"
 archive = {url = %q, hashes = {sha256 = %q}}
-`, source, strings.Repeat("a", 64)))
+`, source, strings.Repeat("a", 64)), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,7 +233,7 @@ archive = {url = %q, hashes = {sha256 = %q}}
 	cache := newCacheWithClock(t.TempDir(), nil, nil, contract.SystemClock{})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	_, broker, err := cache.public.serveDirectWheels(ctx, t.TempDir(), strings.Repeat("a", 64), plan)
+	_, broker, err := cache.public.serveWheels(ctx, t.TempDir(), strings.Repeat("a", 64), "", plan)
 	if err != nil {
 		t.Fatal(err)
 	}
