@@ -325,14 +325,15 @@ type machine struct {
 
 // held is one attempt on a machine double.
 type held struct {
-	ref    contract.AttemptRef
-	launch contract.Launch
-	phase  contract.AttemptPhase
-	cause  *contract.Cause
-	stop   *contract.Directive
-	began  *time.Time    // when its command began, as a worker stamps it; nil if refused
-	foot   uint64        // RAM footprint the double reports
-	run    time.Duration // run time its result reports; 0 = a minute
+	ref       contract.AttemptRef
+	launch    contract.Launch
+	phase     contract.AttemptPhase
+	cause     *contract.Cause
+	stop      *contract.Directive
+	localStop contract.StopCause
+	began     *time.Time    // when its command began, as a worker stamps it; nil if refused
+	foot      uint64        // RAM footprint the double reports
+	run       time.Duration // run time its result reports; 0 = a minute
 }
 
 func (f *fleet) join(k kind, id string) *machine {
@@ -405,7 +406,8 @@ func (m *machine) tryCheckin() (contract.CheckinReply, error) {
 		c.Inventory = &inv
 	}
 	for _, a := range m.attempts {
-		c.Attempts = append(c.Attempts, contract.AttemptReport{Ref: a.ref, Phase: a.phase, Started: a.began != nil, StartedAt: a.began, Cause: a.cause})
+		c.Attempts = append(c.Attempts, contract.AttemptReport{Ref: a.ref, Phase: a.phase, Started: a.began != nil, StartedAt: a.began, Cause: a.cause,
+			Stopping: a.localStop != "", StopKind: a.localStop})
 	}
 	m.mu.Unlock()
 	reply, err := m.c.Checkin(m.f.ctx, c)

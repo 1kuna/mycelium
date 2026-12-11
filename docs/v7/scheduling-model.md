@@ -106,6 +106,11 @@ evidence.
    forecast. Report an overdue holder as still occupying room, with no new
    release time. This prevents rolling waits and can cost an extra move if
    a cooperative holder exits late.
+
+   For ordinary placement (#3035), a worker-local stop starts its forecast
+   when the queue first sees that attempt report stopping. The queue keeps
+   that time across check-ins and restarts. A local RAM stop has zero grace,
+   so its forecast is the first observation plus one check-in allowance.
 2. **Replan around overdue holders and keep the room already won.** Start
    on exact room if it fits. Otherwise prefer a route that can open within
    the waiter's start deadline, if any, with stops already in progress. Route around
@@ -125,18 +130,21 @@ evidence.
    is idle reserved cards and serial alternate moves during the wait. This
    prevents both duplicate displacement and lower ranks taking each freed card.
 
-   For ordinary production placement (#3035), the queue lets the job order
-   another replacement when the current replacement reports exact release or
-   reaches a fixed cutoff. The cutoff is the replacement's order time plus
-   its committed stop grace and two measured check-in windows, measured at
-   the order. The first window is part of the release forecast. The second
-   gives a late cooperative drain another check-in before the job can stop
-   more work. With a 3 s grace and a 3 s window, the forecast expires at 6 s.
-   A release at 8 s can start production on that card without another stop.
-   If the replacement still holds custody at 9 s, the next planning pass can
-   reclaim another holder when a fitting route still needs it. A drain that
-   reports release after the cutoff can still cost an extra stop. Idle routes
-   remain eligible throughout, and reuse requires exact release.
+   For ordinary production placement (#3035), the queue sets a replacement's
+   cutoff when it commits the stop, even if the original host is below its
+   RAM reserve. The cutoff is the replacement's order time plus its committed
+   stop grace and two check-in windows measured at the order. The second
+   window gives a late cooperative drain time to report release and refresh
+   capacity. Before the cutoff, another reclaim requires both exact release
+   and a fresh RAM sample from that host, newer than any sample received by
+   the time of release and without the released attempt's footprint.
+   With a 3 s grace and a 3 s window, the forecast expires at 6 s and the
+   cutoff is 9 s. A release at 8 s can start production on that card once
+   room is visible. If either report is still missing at 9 s, the next
+   planning pass can reclaim another holder when a fitting route still needs
+   it. A drain that takes longer than the cutoff can still cost an extra
+   stop. Idle routes remain eligible throughout, and reuse requires exact
+   release and measured room.
 3. **Settle from the observed exit and keep the stop as separate evidence.**
    A committed cancel closes publication and spends no retry. Otherwise an
    eligible success observed before the stop took effect can settle. A proven

@@ -458,17 +458,35 @@ func (p *pass) makeRoom(j *job, routes, open, wait []*route) bool {
 	return true
 }
 
-// overdueRoute asks whether an expired forecast could have opened a route.
-// Occupancy can withhold an otherwise eligible route, including one whose
-// only card is held by an overdue interactive stop.
+// overdueRoute identifies a replacement even while the original host is
+// short on RAM. Admission and reclaim still require measured fit on the
+// selected route.
 func overdueRoute(r *route) bool {
-	if !r.m.overdueStops || r.ruled != "" || r.m.block != nil || r.fence != nil || r.missing != nil || r.diskBlocked ||
+	m := r.m
+	if !m.overdueStops || r.ruled != "" || r.fence != nil || r.missing != nil || m.disk < r.scratch ||
 		r.block != nil && r.block.Code != contract.ReasonWaitingForRoom {
 		return false
 	}
-	_, ok := r.m.fit(r, func(h *holder) bool {
+	if m.block != nil && m.block.Code != contract.ReasonWaitingForRoom {
+		return false
+	}
+	g := func(h *holder) bool {
 		return h.releasing() || h.stopOverdue && !h.unconfirmedCustody()
-	})
+	}
+	if m.block != nil || m.slack("ram", g) < r.host {
+		live := 0
+		for _, d := range r.cands {
+			if d.off == "" && (d.pool != nil || d.d.Unified) {
+				live++
+			}
+		}
+		if live < r.width {
+			return false
+		}
+		_, ok := m.fitAfterHostRAM(r, g)
+		return ok
+	}
+	_, ok := m.fit(r, g)
 	return ok
 }
 

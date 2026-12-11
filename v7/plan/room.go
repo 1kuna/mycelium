@@ -384,7 +384,14 @@ func (m *machine) darwinJobSlots(g gone) int {
 // fits S on every pool it needs, its cores fit, and it gets its cards, with
 // the holders g marks treated as released. It returns the cards it gets.
 func (m *machine) fit(r *route, g gone) ([]string, bool) {
-	if m.pools["ram"] == nil || m.slack("ram", g) < r.host || m.cores(g)+1e-9 < r.cores {
+	if m.pools["ram"] == nil || m.slack("ram", g) < r.host {
+		return nil, false
+	}
+	return m.fitAfterHostRAM(r, g)
+}
+
+func (m *machine) fitAfterHostRAM(r *route, g gone) ([]string, bool) {
+	if m.cores(g)+1e-9 < r.cores {
 		return nil, false
 	}
 	if r.jobSlot && m.darwinJobSlots(g) < 1 {

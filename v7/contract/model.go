@@ -590,7 +590,7 @@ type JobView struct {
 
 	Ephemeral bool // job-owned data must stay under its attempt's private root
 
-	ReplacementUntil time.Time `json:"-"` // a still-held replacement defers further stops for this job
+	ReplacementUntil time.Time `json:"-"` // a replacement awaiting release or fresh capacity defers further stops for this job
 }
 
 type RouteKey struct {

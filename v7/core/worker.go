@@ -237,19 +237,12 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		return contract.CheckinReply{}, errorf("machine %s vanished", c.Machine)
 	}
 
-	workerStops := map[contract.AttemptRef]bool{}
-	for _, r := range c.Attempts {
-		if r.Stopping {
-			workerStops[r.Ref] = true
-		}
-	}
 	if changed || roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || m.awaitingRAM(m.sample) != m.awaitingRAM(c.Sample) ||
-		!maps.Equal(m.workerStops, workerStops) || !slices.Equal(m.ready, c.Ready) ||
+		!slices.Equal(m.ready, c.Ready) ||
 		m.prewarm != c.Prewarm || m.custodyIncomplete != custodyIncomplete || m.publicEnvironments != c.PublicEnvironments || !sameEnvironments(m.environments, c.Environments) {
 		q.kickLocked()
 	}
 	m.custodyIncomplete = custodyIncomplete
-	m.workerStops = workerStops
 	if !m.lastSeen.IsZero() {
 		m.gaps = append(m.gaps, now.Sub(m.lastSeen))
 		if len(m.gaps) > gapWindow {
@@ -431,8 +424,18 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		}
 		return &contract.Directive{Ref: a.Ref, Action: contract.ActRelease, ResultAccepted: a.ResultTransferred}, false
 	}
-	if r.Stopping && (r.StopKind != "" && a.WorkerStop != r.StopKind || a.MemoryAtStop == nil && r.MemoryAtStop != nil) {
+	localStop := r.Stopping && a.Stop == nil && a.WorkerStopAt.IsZero()
+	if r.Stopping && (localStop || r.StopKind != "" && a.WorkerStop != r.StopKind || a.MemoryAtStop == nil && r.MemoryAtStop != nil) {
 		wa := w.attempt(id)
+		if localStop {
+			wa.WorkerStopAt = w.now
+			if r.Phase == contract.PhaseSaving && r.StopKind != contract.StopMemory {
+				wa.WorkerStopGrace = firstSaveGrace
+				if j := w.jobOr(a.Ref.Job); j != nil && j.Checkpoint != nil && j.Checkpoint.SaveSeconds > 0 {
+					wa.WorkerStopGrace = time.Duration(2 * j.Checkpoint.SaveSeconds * float64(time.Second))
+				}
+			}
+		}
 		recordWorkerStop(wa, r.StopKind, r.MemoryAtStop)
 		a = wa
 	}
@@ -694,11 +697,6 @@ func grantOutgrewPool(a *store.Attempt, sample contract.Sample) bool {
 
 func (m *machine) awaitingRAM(s contract.Sample) bool {
 	return !m.rec.MemoryStopAt.IsZero() && !s.At.After(m.rec.MemoryStopAt)
-}
-
-func (q *Queue) stopping(a *store.Attempt) bool {
-	m := q.machines[a.Machine]
-	return a.Stop != nil || !a.Executable() || m != nil && m.workerStops[a.Ref]
 }
 
 // current returns the live, unended current attempt a worker report names.
