@@ -106,12 +106,13 @@ func testWindowsAttempt(t *testing.T, streams string) {
 	if err != nil || reading.Footprint["ram"] == 0 {
 		t.Fatalf("memory reading %+v, %v", reading, err)
 	}
+	stopAt := time.Now()
 	if err := p.Terminate(); err != nil {
 		t.Fatal(err)
 	}
 	select {
 	case exit := <-p.Done():
-		if exit.Code != 0 || exit.Cause != nil || exit.RAMPeak == 0 {
+		if exit.Code != 0 || exit.Cause != nil || exit.RAMPeak == 0 || !exit.CommandExitAt.After(stopAt) {
 			t.Fatalf("exit %+v, logs %s", exit, &logs)
 		}
 	case <-time.After(15 * time.Second):

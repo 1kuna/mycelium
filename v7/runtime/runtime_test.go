@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -261,6 +262,37 @@ func TestTerminateReachesMain(t *testing.T) {
 	}
 	if e := waitExitOf(t, proc, 10*time.Second); e.Code != 7 {
 		t.Fatalf("exit %+v", e)
+	}
+}
+
+func TestTerminateDuringStartup(t *testing.T) {
+	for _, duringRecord := range []bool{true, false} {
+		t.Run(fmt.Sprintf("custody_record_%t", duringRecord), func(t *testing.T) {
+			for range 8 {
+				s := spec(t, `touch ran; exec sleep 30`)
+				if duringRecord {
+					s.Record = func(c contract.Custody) error {
+						plan, err := readPlan(planPath(c.Dirs.Root))
+						if err != nil {
+							return err
+						}
+						p := newProcess(nil, plan, nil, c.Leader, c.Birth)
+						return p.Terminate()
+					}
+				}
+				p := start(t, New(Config{}), s)
+				if !duringRecord {
+					if err := p.Terminate(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				e := waitExitOf(t, p, 10*time.Second)
+				_, statErr := os.Stat(filepath.Join(s.Dirs.Work, "ran"))
+				if e.Cause != nil || duringRecord && (!e.StoppedBeforeStart || !errors.Is(statErr, os.ErrNotExist)) {
+					t.Fatalf("exit %+v, payload marker %v", e, statErr)
+				}
+			}
+		})
 	}
 }
 
@@ -611,11 +643,240 @@ func TestSidecarExitingEarlyFailsAttempt(t *testing.T) {
 	}
 }
 
-func TestMemoryCapKillsAsOOM(t *testing.T) {
+func TestReadinessStopPreservesEarlierSidecarFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fail bool
+	}{
+		{name: "sidecar exited before TERM", fail: true},
+		{name: "TERM while sidecar still runs"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for range 24 {
+				started, respond := make(chan struct{}), make(chan struct{})
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					close(started)
+					<-respond
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}))
+				exited, terms := make(chan struct{}), make(chan struct{})
+				type outcome struct {
+					cause   string
+					stopped bool
+				}
+				done := make(chan outcome, 1)
+				go func() {
+					cause, stopped := awaitReady(member{Name: "helper", Ready: server.URL, ReadyTimeout: time.Second}, exited, nil, terms)
+					done <- outcome{cause, stopped}
+				}()
+				<-started
+				if tc.fail {
+					close(exited)
+				}
+				close(terms)
+				close(respond)
+				got := <-done
+				server.Close()
+				if tc.fail && (got.stopped || got.cause != "sidecar helper exited before it was ready") ||
+					!tc.fail && (!got.stopped || got.cause != "") {
+					t.Fatalf("readiness settlement = %+v", got)
+				}
+			}
+		})
+	}
+}
+
+func TestReadinessStopPreservesPreviousSidecarFailure(t *testing.T) {
+	for _, exited := range []bool{true, false} {
+		t.Run(fmt.Sprintf("earlier_sidecar_exited_%t", exited), func(t *testing.T) {
+			checking, respond := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				once.Do(func() { close(checking) })
+				select {
+				case <-respond:
+				case <-r.Context().Done():
+				}
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}))
+			defer server.Close()
+			var replied sync.Once
+			unblock := func() { replied.Do(func() { close(respond) }) }
+			defer unblock()
+			s := spec(t, `touch ran; exit 0`)
+			s.Devices = []contract.Device{{ID: "xpu:0", Platform: "xpu", Selector: "0"}}
+			port := server.Listener.Addr().(*net.TCPAddr).Port
+			s.Sidecars = []contract.Sidecar{
+				{Name: "first", Command: []string{"/bin/sh", "-c", `trap 'exit 0' TERM; echo $$ > first.pid; until test -f fail-first; do sleep 0.02; done; exit 9`}},
+				{Name: "second", Command: []string{"/bin/sh", "-c", `exec sleep 30`}, Port: &port, Readiness: &contract.Readiness{Path: "/", Timeout: "10s"}},
+			}
+			p := start(t, New(Config{}), s)
+			select {
+			case <-checking:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the second sidecar never reached readiness")
+			}
+			if exited {
+				var pid int
+				waitFor(t, "first sidecar PID", func() bool {
+					data, _ := os.ReadFile(filepath.Join(s.Dirs.Work, "first.pid"))
+					pid, _ = strconv.Atoi(strings.TrimSpace(string(data)))
+					return pid > 0
+				})
+				if err := os.WriteFile(filepath.Join(s.Dirs.Work, "fail-first"), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				waitFor(t, "first sidecar reaped", func() bool { return !alive(pid) })
+			}
+			stopAt := time.Now()
+			if err := p.Terminate(); err != nil {
+				t.Fatal(err)
+			}
+			unblock()
+			e := waitExitOf(t, p, 10*time.Second)
+			if exited && (e.Cause == nil || e.Cause.Code != faultSidecar || !e.At.Before(stopAt)) ||
+				!exited && (e.Cause != nil || !e.StoppedBeforeStart) {
+				t.Fatalf("exit %+v, stop at %v", e, stopAt)
+			}
+		})
+	}
+}
+
+func TestXPUOrdinarySidecarStopEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		stop bool
+	}{
+		{name: "expected sidecar shutdown during SIGTERM", stop: true},
+		{name: "sidecar that exits independently retains fault"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := spec(t, `trap 'exit 7' TERM; touch main-ready; while true; do sleep 0.05; done`)
+			s.Devices = []contract.Device{{ID: "xpu:0", Platform: "xpu", Selector: "0"}}
+			s.Sidecars = []contract.Sidecar{{Name: "helper", Command: []string{"/bin/sh", "-c", `trap 'exit 0' TERM; touch sidecar-ready; until test -f sidecar-exit; do sleep 0.05; done; exit 9`}}}
+			p := start(t, New(Config{}), s)
+			for _, marker := range []string{"main-ready", "sidecar-ready"} {
+				waitFor(t, marker, func() bool { _, err := os.Stat(filepath.Join(s.Dirs.Work, marker)); return err == nil })
+			}
+			if tc.stop {
+				if err := p.Terminate(); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(filepath.Join(s.Dirs.Work, "sidecar-exit"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			e := waitExitOf(t, p, 10*time.Second)
+			if tc.stop && (e.Cause != nil || e.Code != 7) || !tc.stop && (e.Cause == nil || e.Cause.Code != faultSidecar) {
+				t.Fatalf("exit = %+v, cause = %+v", e, e.Cause)
+			}
+		})
+	}
+}
+
+func TestCommandExitPrecedesSidecarDrain(t *testing.T) {
+	for _, escalate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("escalate_%t", escalate), func(t *testing.T) {
+			s := spec(t, `until test -f finish-main; do sleep 0.05; done; exit 2`)
+			if !escalate {
+				s.Devices = []contract.Device{{ID: "xpu:0", Platform: "xpu", Selector: "0"}}
+			}
+			s.Sidecars = []contract.Sidecar{{Name: "helper", Command: []string{"/bin/sh", "-c",
+				`trap 'touch draining; until test -f finish-drain; do sleep 0.05; done; exit 0' TERM; touch ready; while true; do sleep 0.05; done`}}}
+			p := start(t, New(Config{}), s)
+			mark := func(name string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(s.Dirs.Work, name), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Cleanup(func() { _ = os.WriteFile(filepath.Join(s.Dirs.Work, "finish-drain"), nil, 0o600) })
+			waitFor(t, "sidecar ready", func() bool {
+				_, err := os.Stat(filepath.Join(s.Dirs.Work, "ready"))
+				return err == nil
+			})
+			mark("finish-main")
+			waitFor(t, "sidecar draining after the command exit", func() bool {
+				_, err := os.Stat(filepath.Join(s.Dirs.Work, "draining"))
+				return err == nil
+			})
+			stopAt := time.Now()
+			if err := p.Terminate(); err != nil {
+				t.Fatal(err)
+			}
+			if escalate {
+				if err := p.Kill(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				mark("finish-drain")
+			}
+			e := waitExitOf(t, p, 10*time.Second)
+			if e.Code != 2 || e.CommandExitAt.IsZero() || !e.CommandExitAt.Before(stopAt) {
+				t.Fatalf("exit = %+v, later stop at %v", e, stopAt)
+			}
+			if escalate {
+				adopted, err := New(Config{}).Adopt(context.Background(), p.Custody(), nil, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				disk := waitExitOf(t, adopted, 10*time.Second)
+				if disk.Code != e.Code || !disk.CommandExitAt.Equal(e.CommandExitAt) {
+					t.Fatalf("adopted exit = %+v, original exit = %+v", disk, e)
+				}
+			}
+		})
+	}
+}
+
+func TestSidecarExitBeforeTermSurvivesMainEscalation(t *testing.T) {
+	var logs logBuf
+	s := spec(t, `trap '' TERM; touch main-ready; while true; do sleep 0.05; done`)
+	s.Logs = &logs
+	s.Sidecars = []contract.Sidecar{{Name: "helper", Command: []string{"/bin/sh", "-c",
+		`trap 'exit 0' TERM; echo $$ > sidecar.pid; touch sidecar-ready; until test -f fail-sidecar; do sleep 0.05; done; exit 9`}}}
+	p := start(t, New(Config{}), s)
+	for _, marker := range []string{"main-ready", "sidecar-ready"} {
+		waitFor(t, marker, func() bool { _, err := os.Stat(filepath.Join(s.Dirs.Work, marker)); return err == nil })
+	}
+	var pid int
+	waitFor(t, "sidecar PID", func() bool {
+		data, _ := os.ReadFile(filepath.Join(s.Dirs.Work, "sidecar.pid"))
+		pid, _ = strconv.Atoi(strings.TrimSpace(string(data)))
+		return pid > 0
+	})
+	if err := os.WriteFile(filepath.Join(s.Dirs.Work, "fail-sidecar"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "sidecar reaped", func() bool { return !alive(pid) })
+	waitFor(t, "launcher observed sidecar exit", func() bool {
+		return strings.Contains(logs.String(), "sidecar helper exited before the command")
+	})
+	stopAt := time.Now()
+	if err := p.Terminate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	e := waitExitOf(t, p, 10*time.Second)
+	if e.Cause == nil || e.Cause.Code != faultSidecar || e.At.IsZero() || !e.At.Before(stopAt) {
+		t.Fatalf("exit = %+v, cause = %+v, stop at %v", e, e.Cause, stopAt)
+	}
+	adopted, err := New(Config{}).Adopt(context.Background(), p.Custody(), nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk := waitExitOf(t, adopted, 10*time.Second)
+	if disk.Cause == nil || disk.Cause.Code != faultSidecar || !disk.At.Equal(e.At) {
+		t.Fatalf("adopted exit = %+v, cause = %+v, original = %+v", disk, disk.Cause, e)
+	}
+}
+
+func TestMemoryCapReportsCapEvidence(t *testing.T) {
 	s := spec(t, `perl -e '$x = "a" x (64*1024*1024); sleep 30'`)
 	s.MemoryLimit = 16 << 20
 	e := waitExitOf(t, start(t, New(Config{}), s), 20*time.Second)
-	if !e.OOM || e.RAMPeak <= s.MemoryLimit {
+	if !e.CapExceeded || e.OOM || e.RAMPeak <= s.MemoryLimit {
 		t.Fatalf("exit %+v", e)
 	}
 }
@@ -730,5 +991,20 @@ func TestHideTargetsAndExclusion(t *testing.T) {
 		Config{StateRoot: stateRoot, Hide: []string{token}, Credentials: []string{stateCredential}}, "/bin/true", func(bool) bool { return false })
 	if err != nil || !slices.Equal(p.Policy.Hide, []string{token, stateCredential}) {
 		t.Fatalf("hide %v, %v", p.Policy.Hide, err)
+	}
+}
+
+func TestRuntimeRecordsSignalCrashAfterTerm(t *testing.T) {
+	s := spec(t, `trap 'kill -SEGV $$' TERM; touch ready; while :; do sleep 0.05; done`)
+	proc := start(t, New(Config{}), s)
+	waitFor(t, "attempt running", func() bool { _, err := os.Stat(filepath.Join(s.Dirs.Work, "ready")); return err == nil })
+	delivered := time.Now()
+	if err := proc.Terminate(); err != nil {
+		t.Fatal(err)
+	}
+	e := waitExitOf(t, proc, 10*time.Second)
+	wantCode := 128 + int(syscall.SIGSEGV)
+	if !e.Signaled || e.Killed || e.Code != wantCode || e.Cause != nil || !e.CommandExitAt.After(delivered) {
+		t.Fatalf("SIGSEGV after TERM exit = %+v, want Signaled=true Killed=false Code=%d CommandExitAt>%v", e, wantCode, delivered)
 	}
 }

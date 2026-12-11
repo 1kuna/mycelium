@@ -271,7 +271,7 @@ func TestReplay(t *testing.T) {
 						offers[d.Ref.Job], offerRound[d.Ref.Job] = dest, round
 					}
 				}
-			case contract.ActStop, contract.ActKill:
+			case contract.ActStop:
 				if a != nil && a.stop == nil {
 					dd := d
 					a.stop = &dd

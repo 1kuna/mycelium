@@ -102,7 +102,7 @@ func attemptMemory(a *store.Attempt) contract.AttemptMemory {
 		}
 	}
 	if kind != "" || a.Outcome == contract.OutcomeHostFault || a.Outcome == contract.OutcomeCancelled {
-		out.Stop = &contract.AttemptStop{Kind: kind, Outcome: a.Outcome, Cause: a.Cause, Readings: a.MemoryAtStop}
+		out.Stop = &contract.AttemptStop{Kind: kind, Outcome: a.Outcome, Cause: a.Cause, ExitFault: a.ExitFault, Readings: a.MemoryAtStop}
 	}
 	return out
 }

@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,8 +27,14 @@ var createWithLogon = windows.NewLazySystemDLL("advapi32.dll").NewProc("CreatePr
 var waitNamedPipe = kernel.NewProc("WaitNamedPipeW")
 
 type windowsLaunch struct {
-	Argv, Env []string
-	Dir       string
+	Argv, Env  []string
+	Dir        string
+	ExitHandle uintptr // duplicated into this launcher only
+}
+
+type windowsCommandExit struct {
+	At   int64
+	Code uint32
 }
 
 func startWindowsLauncher(launcher, pipe string, creds winaccount.Credentials) (windows.ProcessInformation, error) {
@@ -154,12 +161,31 @@ func runWindowsChild(pipe string) int {
 	cmd.Env, cmd.Dir = launch.Env, launch.Dir
 	cmd.Stdout, cmd.Stderr = conn, conn
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintln(conn, "start Windows command:", err)
+		return 1
+	}
+	// The command's kernel exit time remains available through this handle
+	// after Wait closes Go's handle. The payload cannot write the receipt.
+	command, _ := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(cmd.Process.Pid))
+	err = cmd.Wait()
+	if launch.ExitHandle != 0 {
+		evidence := os.NewFile(launch.ExitHandle, "command exit")
+		var created, exited, kernel, user windows.Filetime
+		if command != 0 && windows.GetProcessTimes(command, &created, &exited, &kernel, &user) == nil {
+			binary.Write(evidence, binary.LittleEndian, windowsCommandExit{exited.Nanoseconds(), uint32(cmd.ProcessState.ExitCode())})
+		}
+		evidence.Close()
+	}
+	if command != 0 {
+		windows.CloseHandle(command)
+	}
+	if err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
 			return exit.ExitCode()
 		}
-		fmt.Fprintln(conn, "start Windows command:", err)
+		fmt.Fprintln(conn, "wait for Windows command:", err)
 		return 1
 	}
 	return 0

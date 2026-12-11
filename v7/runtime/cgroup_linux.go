@@ -94,7 +94,7 @@ func newCgroup(slice string, p *plan) (*cgroupGroup, error) {
 		weight = 1
 	}
 	settings := [][2]string{{"cpu.weight", strconv.Itoa(weight)}, {"memory.oom.group", "1"}}
-	if p.MemoryLimit > 0 {
+	if p.MemoryLimit > 0 && !p.hasDevice("xpu") {
 		settings = append(settings, [2]string{"memory.max", strconv.FormatUint(p.MemoryLimit, 10)}, [2]string{"memory.swap.max", "0"})
 	}
 	for _, s := range settings {
@@ -349,9 +349,9 @@ func (g *cgroupGroup) peak() uint64 {
 	return n
 }
 
-func (g *cgroupGroup) oomKilled() bool {
+func (g *cgroupGroup) oomEvents() (killed, limit bool) {
 	ev, err := g.keyed("memory.events")
-	return err == nil && (ev["oom_kill"] > 0 || ev["oom_group_kill"] > 0)
+	return err == nil && (ev["oom_kill"] > 0 || ev["oom_group_kill"] > 0), err == nil && ev["oom"] > 0
 }
 
 func (g *cgroupGroup) close() {

@@ -46,6 +46,7 @@ type record struct {
 	// before (environment preparation) is not in the supervisor's log.
 	LogBase int64                   `json:"log_base,omitempty"`
 	Result  *contract.AttemptResult `json:"result,omitempty"` // set once settled, before delivery
+	Stop    *stopRecord             `json:"stop,omitempty"`
 }
 
 func custodyDir(stateRoot string) string { return filepath.Join(stateRoot, "custody") }
@@ -312,6 +313,28 @@ func writeRecord(stateRoot string, r record) error {
 		return err
 	}
 	return writeAtomic(recordPath(stateRoot, r.Ref), data)
+}
+
+func writeStopRecord(stateRoot string, r record) error {
+	data, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	path := recordPath(stateRoot, r.Ref)
+	f, err := os.OpenFile(path+".tmp", os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err = f.Write(data); err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	if err := os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	return localfs.SyncParent(path)
 }
 
 func removeRecord(stateRoot string, ref contract.AttemptRef) error {

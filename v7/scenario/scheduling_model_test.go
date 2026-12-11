@@ -111,8 +111,8 @@ func TestInteractivePreemption(t *testing.T) {
 			f.clock.Advance(stop.Grace - time.Nanosecond)
 			f.tick()
 			for _, d := range m.checkin().Directives {
-				if d.Ref == stop.Ref && d.Action == contract.ActKill {
-					t.Fatal("queue ordered a kill before the worker's grace elapsed")
+				if d.Ref == stop.Ref && d.Action != contract.ActStop {
+					t.Fatalf("unexpected directive before the worker's grace elapsed: %+v", d)
 				}
 			}
 			if m.runs(prod.ID) {

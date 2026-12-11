@@ -114,7 +114,10 @@ func broken(err error) bool {
 // attempt is no longer current (contract.ErrStale), which it returns.
 func (p *publisher) Run(ctx context.Context) error {
 	for {
-		if err := p.publish(ctx, false); errors.Is(err, contract.ErrStale) {
+		switch err := p.publish(ctx, false); {
+		case errors.Is(err, contract.ErrCheckpointCancelled):
+			return nil
+		case errors.Is(err, contract.ErrStale):
 			return err
 		}
 		select {
@@ -211,6 +214,10 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 		Ref: p.ref, Machine: p.machine, Session: p.session, SaveSeconds: m.Body.SaveSeconds, Marker: markerRef,
 		Checkpoint: contract.FileCheckpoint{Generation: gen, Files: m.Body.Files},
 	})
+	var api *contract.APIError
+	if errors.As(err, &api) && api.Code == contract.CodeCheckpointCancelled {
+		return contract.ErrCheckpointCancelled
+	}
 	if err != nil {
 		return err
 	}

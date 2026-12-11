@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"mycelium/v7/contract"
 )
 
@@ -39,7 +40,7 @@ type group interface {
 	memory() (uint64, float64, error) // RAM footprint by the counting rule, CPU seconds
 	peak() uint64                     // the kernel's high-water of the tree's RAM charge; 0 where it keeps none
 	contained() bool                  // the kernel enforces the attempt's memory cap
-	oomKilled() bool
+	oomEvents() (killed, limit bool)
 	close()
 }
 
@@ -47,13 +48,16 @@ type group interface {
 // the worker that started the tree, and written over the record file it
 // reserved (pending until then) for one that adopts it.
 type exitRecord struct {
-	Pending  bool       `json:"pending,omitempty"`
-	Code     int        `json:"code"`
-	Signaled bool       `json:"signaled,omitempty"`
-	Cause    string     `json:"cause,omitempty"`
-	Fault    string     `json:"fault,omitempty"`
-	Started  *time.Time `json:"started,omitempty"` // when main began, if it did
-	At       time.Time  `json:"at"`
+	Pending            bool       `json:"pending,omitempty"`
+	Code               int        `json:"code"`
+	Signaled           bool       `json:"signaled,omitempty"`
+	Killed             bool       `json:"killed,omitempty"`
+	Cause              string     `json:"cause,omitempty"`
+	Fault              string     `json:"fault,omitempty"`
+	Started            *time.Time `json:"started,omitempty"` // when main began, if it did
+	At                 time.Time  `json:"at"`
+	CommandExitAt      time.Time  `json:"command_exit_at,omitzero"`
+	StoppedBeforeStart bool       `json:"stopped_before_start,omitempty"`
 }
 
 // cause is the public cause of a fault the supervisor recorded.
@@ -91,11 +95,7 @@ type process struct {
 }
 
 func newProcess(h host, p *plan, g group, leader int, birth string) *process {
-	pr := &process{host: h, plan: p, g: g, leader: leader, birth: birth, finished: make(chan struct{}), gone: make(chan struct{}), high: map[string]uint64{}, clean: true}
-	if p.MemoryLimit > 0 && !g.contained() {
-		go pr.enforceCap()
-	}
-	return pr
+	return &process{host: h, plan: p, g: g, leader: leader, birth: birth, finished: make(chan struct{}), gone: make(chan struct{}), high: map[string]uint64{}, clean: true}
 }
 
 func (p *process) Ref() contract.AttemptRef { return p.plan.Ref }
@@ -126,6 +126,13 @@ func (p *process) Done() <-chan contract.Exit {
 // Terminate asks the attempt to save and exit: the supervisor relays it to
 // the main command, and the sidecars stop after main exits.
 func (p *process) Terminate() error {
+	return p.TerminateWithRecord(func() error { return nil })
+}
+
+// TerminateWithRecord orders the worker's journal and the stop against
+// starting a payload. A launcher that has yet to start sees the marker
+// even when the supervisor has not relayed the signal down its pipe.
+func (p *process) TerminateWithRecord(record func() error) error {
 	select {
 	case <-p.finished:
 		return nil
@@ -135,10 +142,46 @@ func (p *process) Terminate() error {
 	if err != nil || !alive {
 		return err
 	}
-	if err := syscall.Kill(p.leader, syscall.SIGTERM); err != nil && err != syscall.ESRCH {
+	return p.plan.withLaunchLock(os.O_RDWR, func(gate *os.File) error {
+		if err := record(); err != nil {
+			return err
+		}
+		if _, err := gate.WriteAt([]byte{launchCancelled}, 0); err != nil {
+			return err
+		}
+		if err := syscall.Kill(p.leader, syscall.SIGTERM); err != nil && err != syscall.ESRCH {
+			_, reset := gate.WriteAt([]byte{launchAllowed}, 0)
+			return errors.Join(err, reset)
+		}
+		return nil
+	})
+}
+
+const (
+	launchAllowed   = 'G'
+	launchCancelled = 'S'
+)
+
+// The worker writes the gate. The confined launcher only reads it. Each
+// opens its own descriptor so flock orders the launch and stop, including
+// a stop from a worker that adopted the supervisor after a restart.
+func (p *plan) withLaunchLock(mode int, run func(*os.File) error) error {
+	fd, err := unix.Open(launchGatePath(p.Dirs.Root), mode|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
 		return err
 	}
-	return nil
+	f := os.NewFile(uintptr(fd), "launch gate")
+	defer f.Close()
+	for {
+		err = unix.Flock(int(f.Fd()), unix.LOCK_EX)
+		if err != unix.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		return err
+	}
+	return run(f)
 }
 
 // Started is when the main command began, as the supervisor recorded it
@@ -321,6 +364,9 @@ func (p *process) relay(out io.Reader, logs io.Writer) {
 // watch waits for the supervisor, then removes whatever remains of the tree
 // and reports the exit.
 func (p *process) watch(wait func() error) {
+	if p.plan.MemoryLimit > 0 && (!p.g.contained() || p.plan.hasDevice("xpu")) {
+		go p.enforceCap()
+	}
 	wait()
 	exit := p.recordedExit()
 	if p.plan.hasDevice("xpu") {
@@ -338,7 +384,10 @@ func (p *process) watch(wait func() error) {
 		}
 	}
 	p.mu.Lock()
-	exit.OOM = p.capKilled || p.g.oomKilled()
+	killed, limit := p.g.oomEvents()
+	kernelCap := limit && p.plan.MemoryLimit > 0 && !p.plan.hasDevice("xpu")
+	exit.CapExceeded = p.capKilled || killed && kernelCap
+	exit.OOM = killed && !kernelCap
 	// Read before the group goes: an allocation and a kernel kill between
 	// two samples leave no reading of the peak but this one.
 	exit.RAMPeak = max(p.capRAM, p.g.peak())
@@ -402,7 +451,8 @@ func (p *process) recordedExit() contract.Exit {
 			}
 			p.mu.Unlock()
 		}
-		return contract.Exit{Code: rec.Code, Signaled: rec.Signaled, Cause: rec.cause(), At: rec.At}
+		return contract.Exit{Code: rec.Code, Signaled: rec.Signaled, Killed: rec.Killed, Cause: rec.cause(), At: rec.At,
+			CommandExitAt: rec.CommandExitAt, StoppedBeforeStart: rec.StoppedBeforeStart}
 	}
 	return contract.Exit{Code: -1, Signaled: true, Cause: &contract.Cause{Operation: "run", Class: "host", Code: contract.CauseExitUnknown}}
 }

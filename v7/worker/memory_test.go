@@ -153,7 +153,7 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 				if term, kill, _, _ := a.state(); term != 1 || kill != 0 {
 					t.Fatalf("XPU tree received another signal: TERM=%d KILL=%d", term, kill)
 				}
-				a.exit(contract.Exit{Code: 143, Signaled: true})
+				a.exit(contract.Exit{Code: 143, Signaled: true, CommandExitAt: h.clock.Now()})
 			} else if kill != 1 {
 				t.Fatalf("over-E attempt kept running on short RAM: TERM=%d KILL=%d", term, kill)
 			}
@@ -165,17 +165,18 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 			if p := res.Peaks["ram"]; !p.OverE || p.Bytes != over || p.Expected != expected {
 				t.Fatalf("wrong exit peak: %+v", p)
 			}
-			if res.StopKind != contract.StopMemory || res.MemoryAtStop == nil {
+			if res.StopKind != contract.StopMemory || res.MemoryAtStop == nil || res.MemoryStopAt.IsZero() {
 				t.Fatalf("result missing stop reading: %+v", res)
 			}
 			if p := res.MemoryAtStop.Pools["ram"]; p.FootprintBytes == nil || *p.FootprintBytes != over ||
 				p.FreeBytes != reserve || p.ReserveBytes != reserve || !p.Pressure {
 				t.Fatalf("wrong stop reading: %+v", p)
 			}
-			if res.Cause == nil || res.Cause.Code != contract.CauseMemoryOverExpected || !res.Cause.RAMAtReserve ||
+			if res.Outcome != contract.OutcomePlanned || res.Cause == nil || res.Cause.Code != contract.CauseMemoryOverExpected || !res.Cause.RAMAtReserve ||
+				res.ExitFault != nil ||
 				!strings.Contains(res.Cause.Reason, "footprint 84.39 GiB over its expected 84.00 GiB (free ") ||
 				!strings.Contains(res.Cause.Reason, "reserve 4.00 GiB") {
-				t.Fatalf("memory stop did not explain its reading: %+v", res.Cause)
+				t.Fatalf("memory stop did not explain its reading: outcome=%s cause=%+v exitFault=%+v", res.Outcome, res.Cause, res.ExitFault)
 			}
 		})
 	}

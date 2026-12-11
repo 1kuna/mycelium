@@ -185,7 +185,8 @@ func TestPlannedStopsChargeNothing(t *testing.T) {
 		if d := find(e.checkin("m1", "s1", running(r)), contract.ActStop); d == nil || !d.Save || d.Cause != contract.StopRank {
 			t.Fatal("no rank stop")
 		}
-		e.checkin("m1", "s1", contract.AttemptReport{Ref: r, Phase: contract.PhaseReleased, Started: true, StartedAt: &t0})
+		e.checkin("m1", "s1", contract.AttemptReport{Ref: r, Phase: contract.PhaseReleased, Started: true, StartedAt: &t0,
+			Stopping: true, StopKind: contract.StopRank, StopDelivered: true})
 	}
 	got := e.job(j.ID)
 	if got.Losses != 0 || got.InfrastructureRetries != 0 || got.State == contract.StateFailed {
@@ -1401,7 +1402,8 @@ func TestHostMaintenanceStopsAndReportsQuiescence(t *testing.T) {
 	if find(e.checkin("m1", "s1", running(r)), contract.ActStop) == nil {
 		t.Fatal("no maintenance stop")
 	}
-	e.checkin("m1", "s1", contract.AttemptReport{Ref: r, Phase: contract.PhaseReleased, Started: true, StartedAt: &t0})
+	e.checkin("m1", "s1", contract.AttemptReport{Ref: r, Phase: contract.PhaseReleased, Started: true, StartedAt: &t0,
+		Stopping: true, StopKind: contract.StopOff, StopDelivered: true})
 	e.checkin("m1", "s1")
 	if hs, _ := e.q.HostState(e.ctx, "m1"); !hs.Quiescent {
 		t.Fatalf("%+v", hs)

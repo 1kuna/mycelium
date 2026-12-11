@@ -114,14 +114,14 @@ func waitJobEmpty(h windows.Handle) {
 	}
 }
 
-func terminateJob(h windows.Handle) error {
+func terminateJob(h windows.Handle, code uint32) error {
 	if h == 0 {
 		return nil
 	}
 	if a, err := jobStats(h); err == nil && a.Active == 0 {
 		return nil
 	}
-	if err := windows.TerminateJobObject(h, 1); err != nil {
+	if err := windows.TerminateJobObject(h, code); err != nil {
 		return fmt.Errorf("terminate Windows Job Object: %w", err)
 	}
 	return nil

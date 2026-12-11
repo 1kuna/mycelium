@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -25,6 +26,9 @@ const childArg = "__myce_runtime"
 
 // goAhead is what Start writes to the supervisor once custody is recorded.
 const goAhead = "go\n"
+
+const supervisorReady = 'R'
+const exitRecorded = "recorded\n"
 
 // RunChild runs this process as an attempt child when it was started as
 // one, and never returns in that case. Every binary that uses the runner
@@ -86,14 +90,19 @@ func readPlan(path string) (*plan, error) {
 }
 
 // launchStatus is what the launcher reports to the supervisor on fd 3, one
-// JSON line each: the moment main began (Started), then how it ended.
+// JSON line each: the moment main began (Started), then the attempt's exit
+// evidence, before the launcher drains the remaining sidecars.
 type launchStatus struct {
-	Ready    bool       `json:"ready,omitempty"`
-	Started  *time.Time `json:"started,omitempty"`
-	Code     int        `json:"code"`
-	Signaled bool       `json:"signaled,omitempty"`
-	Cause    string     `json:"cause,omitempty"` // private text; the log has it too
-	Fault    string     `json:"fault,omitempty"` // public code when Mycelium, not the command, ended the attempt
+	Ready              bool       `json:"ready,omitempty"`
+	Started            *time.Time `json:"started,omitempty"`
+	Code               int        `json:"code"`
+	Signaled           bool       `json:"signaled,omitempty"`
+	Killed             bool       `json:"killed,omitempty"`
+	Cause              string     `json:"cause,omitempty"` // private text; the log has it too
+	Fault              string     `json:"fault,omitempty"` // public code when Mycelium, not the command, ended the attempt
+	At                 time.Time  `json:"at,omitzero"`
+	CommandExitAt      time.Time  `json:"command_exit_at,omitzero"`
+	StoppedBeforeStart bool       `json:"stopped_before_start,omitempty"`
 }
 
 // Public faults (contract.Exit.Cause).
@@ -114,9 +123,24 @@ func supervise(path string) int {
 	// restart nobody reads it, and the record file is what the next one reads.
 	syscall.CloseOnExec(3)
 	exits := os.NewFile(3, "exit")
+	terms := make(chan os.Signal, 1)
+	signal.Notify(terms, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	// A worker can restart while this tree is live. Losing its pipe does
+	// not end the supervisor or propagate an ignored signal to the payload.
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
+	if _, err := exits.Write([]byte{supervisorReady}); err != nil {
+		return 125
+	}
 	var record *os.File
+	recorded := false
 	finish := func(rec exitRecord) int {
-		rec.At = time.Now()
+		if recorded {
+			return rec.Code
+		}
+		recorded = true
+		if rec.At.IsZero() {
+			rec.At = time.Now()
+		}
 		data, _ := json.Marshal(rec)
 		exits.Write(append(data, '\n'))
 		exits.Close()
@@ -187,11 +211,6 @@ func supervise(path string) int {
 	if err != nil {
 		return fault(err)
 	}
-	terms := make(chan os.Signal, 1)
-	signal.Notify(terms, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
-	// Handled, not ignored: an ignored disposition would pass to the job at
-	// exec. A write to the worker's stream after it restarts must not end us.
-	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 	if p.Nice {
 		if err := setBackground(os.Getpid(), true); err != nil {
 			return fault(err)
@@ -232,8 +251,7 @@ func supervise(path string) int {
 			}
 		}
 	}()
-	var st launchStatus
-	var started *time.Time
+	var rec exitRecord
 	ended := false
 	ready := p.Policy.JobUser == ""
 	lines := bufio.NewScanner(statusR)
@@ -250,20 +268,27 @@ func supervise(path string) int {
 		case line.Started != nil:
 			// The worker reports this moment as the command's start. The exit
 			// record carries it too, for a worker that couldn't read this file.
-			started = line.Started
+			rec.Started = line.Started
 			if err := writeFileAtomic(startedPath(p.Dirs.Root), []byte(line.Started.Format(time.RFC3339Nano))); err != nil {
 				fmt.Fprintln(os.Stdout, "mycelium runtime: record the command's start:", err)
 			}
-		default:
-			st, ended = line, true
+		case !ended:
+			ended = true
+			rec.Code, rec.Signaled, rec.Cause, rec.Fault = line.Code, line.Signaled, line.Cause, line.Fault
+			rec.At = line.At
+			rec.CommandExitAt, rec.Killed, rec.StoppedBeforeStart = line.CommandExitAt, line.Killed, line.StoppedBeforeStart
+			finish(rec)
+			io.WriteString(ctl, exitRecorded)
 		}
 	}
 	waitErr := cmd.Wait()
-	rec := exitRecord{Started: started}
-	if ended {
-		rec.Code, rec.Signaled, rec.Cause, rec.Fault = st.Code, st.Signaled, st.Cause, st.Fault
-	} else {
+	if !ended {
 		rec.Code, rec.Cause, rec.Fault = exitCode(waitErr), "the confined launcher ended without a status", faultLauncher
+		if cmd.ProcessState != nil {
+			if ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+				rec.Signaled, rec.Killed = true, ws.Signal() == syscall.SIGKILL
+			}
+		}
 		if rec.Code == 0 {
 			rec.Code = 125
 		}
@@ -356,37 +381,124 @@ func launch(path string, jobUID bool) (int, error) {
 		if err := json.NewEncoder(status).Encode(launchStatus{Ready: true}); err != nil {
 			return 125, err
 		}
-		line, _ := input.ReadString('\n')
-		if line != goAhead {
-			return 125, errors.New("plain job supervisor ended before launch")
-		}
 	} else {
 		syscall.CloseOnExec(3) // members must not hold the status pipe open
 		status = os.NewFile(3, "status")
 	}
-	report := func(st launchStatus) (int, error) {
-		data, _ := json.Marshal(st)
-		status.Write(append(data, '\n'))
+	stopBeforeGo := false
+	if jobUID {
+		line, _ := input.ReadString('\n')
+		switch line {
+		case goAhead:
+		case "term\n":
+			stopBeforeGo = true
+		default:
+			return 125, errors.New("plain job supervisor ended before launch")
+		}
+	}
+	eof := make(chan struct{})
+	terms := make(chan struct{}, 1)
+	recorded := make(chan struct{}, 1)
+	go func() {
+		sc := bufio.NewScanner(input)
+		for sc.Scan() {
+			switch sc.Text() + "\n" {
+			case "term\n":
+				select {
+				case terms <- struct{}{}:
+				default:
+				}
+			case exitRecorded:
+				select {
+				case recorded <- struct{}{}:
+				default:
+				}
+			}
+		}
+		close(eof)
+	}()
+	reported := false
+	report := func(st launchStatus) {
+		if reported {
+			return
+		}
+		reported = true
+		if err := json.NewEncoder(status).Encode(st); err == nil {
+			// Cleanup can itself be killed. Preserve the result outside
+			// the launcher before asking the remaining processes to exit.
+			select {
+			case <-recorded:
+			case <-eof:
+			}
+		}
 		status.Close()
-		return st.Code, nil
+	}
+	if stopBeforeGo {
+		report(launchStatus{Code: 143, At: time.Now(), StoppedBeforeStart: true})
+		return 143, nil
 	}
 	type running struct {
-		name string
-		cmd  *exec.Cmd
-		done chan struct{}
+		name     string
+		cmd      *exec.Cmd
+		done     chan struct{}
+		exitedAt time.Time
 	}
 	var started []*running
-	start := func(m member) (*running, error) {
-		bin, err := lookPath(m.Argv[0], m.Env)
+	sidecarDone := make(chan struct{})
+	var sidecarOnce sync.Once
+	firstSidecarExit := func() *running {
+		var first *running
+		for _, r := range started {
+			select {
+			case <-r.done:
+				if first == nil || r.exitedAt.Before(first.exitedAt) {
+					first = r
+				}
+			default:
+			}
+		}
+		return first
+	}
+	stopped := errors.New("stop received before payload start")
+	sidecarFailed := errors.New("sidecar exited before payload start")
+	start := func(m member, sidecar bool) (*running, error) {
+		bin, lookupErr := lookPath(m.Argv[0], m.Env)
+		cmd := &exec.Cmd{Path: bin, Args: m.Argv, Env: m.Env, Dir: m.Dir, Stdout: os.Stdout, Stderr: os.Stdout, SysProcAttr: &syscall.SysProcAttr{Setpgid: true}}
+		err := p.withLaunchLock(os.O_RDONLY, func(gate *os.File) error {
+			if firstSidecarExit() != nil {
+				return sidecarFailed
+			}
+			select {
+			case <-terms:
+				return stopped
+			case <-eof:
+				return errors.New("supervisor gone before payload start")
+			default:
+			}
+			var order [1]byte
+			if _, err := gate.ReadAt(order[:], 0); err != nil {
+				return err
+			}
+			if order[0] == launchCancelled {
+				return stopped
+			}
+			if lookupErr != nil {
+				return lookupErr
+			}
+			return cmd.Start()
+		})
 		if err != nil {
 			return nil, err
 		}
-		cmd := &exec.Cmd{Path: bin, Args: m.Argv, Env: m.Env, Dir: m.Dir, Stdout: os.Stdout, Stderr: os.Stdout, SysProcAttr: &syscall.SysProcAttr{Setpgid: true}}
-		if err := cmd.Start(); err != nil {
-			return nil, err
-		}
 		r := &running{name: m.Name, cmd: cmd, done: make(chan struct{})}
-		go func() { cmd.Wait(); close(r.done) }()
+		go func() {
+			cmd.Wait()
+			r.exitedAt = time.Now()
+			close(r.done)
+			if sidecar {
+				sidecarOnce.Do(func() { close(sidecarDone) })
+			}
+		}()
 		started = append(started, r)
 		return r, nil
 	}
@@ -409,79 +521,117 @@ func launch(path string, jobUID bool) (int, error) {
 			stopAll(syscall.SIGKILL)
 		}
 	}
-	eof := make(chan struct{})
-	terms := make(chan struct{}, 1)
-	go func() {
-		sc := bufio.NewScanner(input)
-		for sc.Scan() {
-			if sc.Text() == "term" {
-				select {
-				case terms <- struct{}{}:
-				default:
-				}
-			}
-		}
-		close(eof)
-	}()
-	fail := func(fault, cause string) (int, error) {
+	fail := func(fault, cause string, at time.Time) (int, error) {
+		report(launchStatus{Code: 125, Cause: cause, Fault: fault, At: at})
 		fmt.Fprintln(os.Stdout, "mycelium:", cause)
 		endAll()
-		return report(launchStatus{Code: 125, Cause: cause, Fault: fault})
+		return 125, nil
 	}
-
+	beforeStart := func(err error, fault, cause string) (int, error) {
+		if r := firstSidecarExit(); r != nil {
+			return fail(faultSidecar, "sidecar "+r.name+" exited before the command", r.exitedAt)
+		}
+		if err == stopped {
+			report(launchStatus{Code: 143, At: time.Now(), StoppedBeforeStart: true})
+			stopAll(syscall.SIGTERM)
+			waitAll()
+			return 143, nil
+		}
+		return fail(fault, cause, time.Now())
+	}
 	for _, m := range p.Members[:len(p.Members)-1] {
-		r, err := start(m)
-		if err != nil {
-			return fail(faultSidecar, fmt.Sprintf("sidecar %s did not start: %v", m.Name, err))
+		if _, err := start(m, true); err != nil {
+			return beforeStart(err, faultSidecar, fmt.Sprintf("sidecar %s did not start: %v", m.Name, err))
 		}
 		if m.Ready != "" {
-			if cause := awaitReady(m, r.done, eof, terms); cause != "" {
-				return fail(faultSidecar, cause)
+			cause, stop := awaitReady(m, sidecarDone, eof, terms)
+			if stop {
+				return beforeStart(stopped, "", "")
+			}
+			if cause != "" {
+				return beforeStart(nil, faultSidecar, cause)
 			}
 		}
 	}
-	main, err := start(p.main())
+	main, err := start(p.main(), false)
 	if err != nil {
-		return fail(faultCommand, fmt.Sprintf("command did not start: %v", err))
+		return beforeStart(err, faultCommand, fmt.Sprintf("command did not start: %v", err))
 	}
 	now := time.Now()
 	if data, err := json.Marshal(launchStatus{Started: &now}); err == nil {
 		status.Write(append(data, '\n'))
 	}
 	cause := ""
-	sidecarExit := make(chan string, 1)
+	sidecarExit := make(chan *running, len(started)-1)
+	var sidecarStop, faultAt time.Time
+	observeSidecar := func(r *running) bool {
+		if !sidecarStop.IsZero() && !r.exitedAt.Before(sidecarStop) || !faultAt.IsZero() && !r.exitedAt.Before(faultAt) {
+			return false
+		}
+		cause, faultAt = "sidecar "+r.name+" exited before the command", r.exitedAt
+		return true
+	}
 	for _, r := range started[:len(started)-1] {
 		go func(r *running) {
 			select {
 			case <-r.done:
-				select {
-				case sidecarExit <- "sidecar " + r.name + " exited before the command":
-				default:
-				}
+				sidecarExit <- r
 			case <-main.done:
 			}
 		}(r)
 	}
+	code := 125
 	for waiting := true; waiting; {
 		select {
 		case <-main.done:
 			waiting = false
 		case <-terms:
 			if cooperative {
+				if sidecarStop.IsZero() {
+					sidecarStop = time.Now()
+				}
 				stopAll(syscall.SIGTERM)
 			} else {
 				syscall.Kill(-main.cmd.Process.Pid, syscall.SIGTERM)
 			}
-		case c := <-sidecarExit:
-			cause = c
-			fmt.Fprintln(os.Stdout, "mycelium:", c)
-			syscall.Kill(-main.cmd.Process.Pid, syscall.SIGTERM)
+		case r := <-sidecarExit:
+			if !reported && observeSidecar(r) {
+				// Persist the sidecar fault before signalling main so later
+				// escalation of an unresponsive main cannot erase it.
+				report(launchStatus{Code: 125, Cause: cause, Fault: faultSidecar, At: faultAt})
+				fmt.Fprintln(os.Stdout, "mycelium:", cause)
+				syscall.Kill(-main.cmd.Process.Pid, syscall.SIGTERM)
+			}
 		case <-eof:
 			endAll()
-			if cooperative {
-				return report(launchStatus{Code: 125, Cause: "supervisor gone", Fault: faultLauncher})
+			return 125, nil
+		}
+	}
+	if !reported {
+		for _, r := range started[:len(started)-1] {
+			select {
+			case <-r.done:
+				if r.exitedAt.Before(main.exitedAt) {
+					observeSidecar(r)
+				}
+			default:
 			}
-			return report(launchStatus{Code: 137, Signaled: true, Cause: "supervisor gone"})
+		}
+		st := launchStatus{Code: exitCode(main.cmd.ProcessState), Cause: cause, At: main.exitedAt, CommandExitAt: main.exitedAt}
+		if cause != "" {
+			st.Fault, st.At = faultSidecar, faultAt
+		}
+		if ws, ok := main.cmd.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			st.Code, st.Signaled = 128+int(ws.Signal()), true
+			st.Killed = ws.Signal() == syscall.SIGKILL
+		}
+		if cause != "" && st.Code == 0 {
+			st.Code = 125
+		}
+		code = st.Code
+		report(st)
+		if cause != "" {
+			fmt.Fprintln(os.Stdout, "mycelium:", cause)
 		}
 	}
 	for _, r := range started[:len(started)-1] {
@@ -502,41 +652,37 @@ func launch(path string, jobUID bool) (int, error) {
 		}
 		stopAll(syscall.SIGKILL)
 	}
-	st := launchStatus{Code: exitCode(main.cmd.ProcessState), Cause: cause}
-	if cause != "" {
-		st.Fault = faultSidecar
-	}
-	if ws, ok := main.cmd.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-		st.Code, st.Signaled = 128+int(ws.Signal()), true
-	}
-	if cause != "" && st.Code == 0 {
-		st.Code = 125
-	}
-	return report(st)
+	return code, nil
 }
 
 // awaitReady polls a sidecar's readiness URL until it answers 2xx, the
 // sidecar exits, the supervisor goes, or the authored timeout passes.
-func awaitReady(m member, exited, eof <-chan struct{}, terms <-chan struct{}) string {
+func awaitReady(m member, exited, eof <-chan struct{}, terms <-chan struct{}) (cause string, stopped bool) {
 	client := &http.Client{Timeout: time.Second}
 	deadline := time.After(m.ReadyTimeout)
+	exitedEarly := "sidecar " + m.Name + " exited before it was ready"
 	for {
 		resp, err := client.Get(m.Ready)
 		if err == nil {
 			resp.Body.Close()
 			if resp.StatusCode/100 == 2 {
-				return ""
+				return "", false
 			}
 		}
 		select {
 		case <-exited:
-			return "sidecar " + m.Name + " exited before it was ready"
+			return exitedEarly, false
 		case <-eof:
-			return "supervisor gone"
+			return "supervisor gone", false
 		case <-terms:
-			return "attempt stopped before its sidecars were ready"
+			select {
+			case <-exited:
+				return exitedEarly, false
+			default:
+				return "", true
+			}
 		case <-deadline:
-			return fmt.Sprintf("sidecar %s not ready within %s", m.Name, m.ReadyTimeout)
+			return fmt.Sprintf("sidecar %s not ready within %s", m.Name, m.ReadyTimeout), false
 		case <-time.After(100 * time.Millisecond):
 		}
 	}

@@ -156,6 +156,9 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if err == nil {
 		err = writeFileAtomic(planPath(s.Dirs.Root), data)
 	}
+	if err == nil {
+		err = writeFileAtomic(launchGatePath(s.Dirs.Root), []byte{launchAllowed})
+	}
 	if err == nil && p.Policy.JobUser != "" {
 		err = grantLaunchPlan(p)
 	}
@@ -223,14 +226,24 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	}
 	proc := newProcess(r.host, p, g, cmd.Process.Pid, birth)
 	proc.exits = exitR
-	if s.Record != nil {
+	// Custody can become visible to an adopter as soon as Record succeeds.
+	// Install the supervisor's TERM handler before making that possible.
+	var ready [1]byte
+	if _, err := io.ReadFull(exitR, ready[:]); err != nil || ready[0] != supervisorReady {
+		return abort(fmt.Errorf("runtime: supervisor did not acknowledge startup (%v)", err))
+	}
+	if s.RecordPrepared != nil {
+		if err := s.RecordPrepared(proc); err != nil {
+			return abort(fmt.Errorf("runtime: record prepared custody: %w", err))
+		}
+	} else if s.Record != nil {
 		if err := s.Record(proc.Custody()); err != nil {
 			return abort(fmt.Errorf("runtime: record custody: %w", err))
 		}
 	}
-	if _, err := io.WriteString(hold, goAhead); err != nil {
-		return abort(fmt.Errorf("runtime: release supervisor: %w", err))
-	}
+	// Once custody is published, a concurrent stop may already have ended
+	// the supervisor. Let the exact exit path report what happened.
+	io.WriteString(hold, goAhead)
 	hold.Close()
 	relayed := make(chan struct{})
 	go func() {
@@ -312,10 +325,11 @@ func (r *Runner) Exited(c contract.Custody) bool {
 	return err == nil && len(pids) == 0
 }
 
-func planPath(root string) string    { return filepath.Join(root, ".myce-plan.json") }
-func exitPath(root string) string    { return filepath.Join(root, ".myce-exit.json") }
-func startedPath(root string) string { return filepath.Join(root, ".myce-started") }
-func logPath(root string) string     { return filepath.Join(root, "output.log") }
+func planPath(root string) string       { return filepath.Join(root, ".myce-plan.json") }
+func exitPath(root string) string       { return filepath.Join(root, ".myce-exit.json") }
+func startedPath(root string) string    { return filepath.Join(root, ".myce-started") }
+func launchGatePath(root string) string { return filepath.Join(root, ".myce-launch-gate") }
+func logPath(root string) string        { return filepath.Join(root, "output.log") }
 
 // Read only the identity fields needed to inspect a legacy check tree.
 func legacyQualificationPlan(root string) (contract.AttemptRef, string, error) {

@@ -332,10 +332,11 @@ type MemoryPoolCharge struct {
 }
 
 type AttemptStop struct {
-	Kind     StopCause          `json:"kind,omitempty"`
-	Outcome  Outcome            `json:"outcome,omitempty"`
-	Cause    *Cause             `json:"cause,omitempty"`
-	Readings *MemoryStopReading `json:"readings,omitempty"`
+	Kind      StopCause          `json:"kind,omitempty"`
+	Outcome   Outcome            `json:"outcome,omitempty"`
+	Cause     *Cause             `json:"cause,omitempty"`
+	ExitFault *Cause             `json:"exit_fault,omitempty"`
+	Readings  *MemoryStopReading `json:"readings,omitempty"`
 }
 
 // Cancellation is the reply of both cancel routes (cancel-ack-v1 schema).
@@ -596,6 +597,12 @@ var ErrStale = errors.New("request_stale")
 // checkpoint contract (its marker, a file it names missing, changed or not
 // a regular file), so it can never be published.
 var ErrCheckpointInvalid = errors.New("checkpoint generation is invalid")
+
+// ErrCheckpointCancelled ends checkpoint publication while the attempt
+// can still report its result and exact release.
+var ErrCheckpointCancelled = errors.New("job was cancelled")
+
+const CodeCheckpointCancelled = "checkpoint_cancelled"
 
 // Error codes the consumer contract fixes (skill, Python client, and
 // docs/schemas/examples/error-*.json, which hold the exact bodies).

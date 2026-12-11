@@ -5,6 +5,7 @@ package runtime
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -171,6 +172,23 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		return abort(fmt.Errorf("create the Windows launcher pipe: %w", err))
 	}
 	defer listener.Close()
+	exitR, exitW, err := os.Pipe()
+	if err != nil {
+		return abort(fmt.Errorf("create the Windows exit pipe: %w", err))
+	}
+	var exitHandle windows.Handle
+	err = windows.DuplicateHandle(windows.CurrentProcess(), windows.Handle(exitW.Fd()), proc.Process,
+		&exitHandle, 0, false, windows.DUPLICATE_SAME_ACCESS)
+	exitW.Close()
+	if err != nil {
+		exitR.Close()
+		return abort(fmt.Errorf("share the Windows exit pipe: %w", err))
+	}
+	defer func() {
+		if exitR != nil {
+			exitR.Close()
+		}
+	}()
 	p := &windowsProcess{custody: contract.Custody{Ref: s.Ref, Leader: int(proc.ProcessId), Birth: mark, Group: jobPrefix + mark, Dirs: s.Dirs},
 		job: job, finished: make(chan struct{})}
 	if s.Record != nil {
@@ -188,12 +206,13 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	}
 	slices.Sort(vars)
 	output, err := sendWindowsLaunch(ctx, listener, windowsLaunch{
-		Argv: append([]string{exe}, s.Command[1:]...), Env: vars, Dir: dir,
+		Argv: append([]string{exe}, s.Command[1:]...), Env: vars, Dir: dir, ExitHandle: uintptr(exitHandle),
 	})
 	if err != nil {
 		return abort(err)
 	}
-	go p.watch(proc.Process, output, s.Logs)
+	go p.watch(proc.Process, exitR, output, s.Logs)
+	exitR = nil
 	return p, nil
 }
 
@@ -331,10 +350,13 @@ func (p *windowsProcess) Terminate() error {
 	return f.Close()
 }
 
+// Use an application-defined NTSTATUS to identify Job Object teardown.
+const forcedJobExit = 0xe0000001
+
 func (p *windowsProcess) Kill() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return terminateJob(p.job)
+	return terminateJob(p.job, forcedJobExit)
 }
 
 func (p *windowsProcess) Freeze() error   { return windows.ERROR_NOT_SUPPORTED }
@@ -359,7 +381,7 @@ func (p *windowsProcess) Reading() (contract.AttemptReading, error) {
 	return p.last, nil
 }
 
-func (p *windowsProcess) watch(process windows.Handle, output io.ReadCloser, logs io.Writer) {
+func (p *windowsProcess) watch(process windows.Handle, evidence io.ReadCloser, output io.ReadCloser, logs io.Writer) {
 	relayed := make(chan struct{})
 	go func() {
 		defer close(relayed)
@@ -373,14 +395,21 @@ func (p *windowsProcess) watch(process windows.Handle, output io.ReadCloser, log
 	_, waitErr := windows.WaitForSingleObject(process, windows.INFINITE)
 	var code uint32
 	err := windows.GetExitCodeProcess(process, &code)
+	var commandExit windowsCommandExit
+	var commandExitAt time.Time
+	if binary.Read(evidence, binary.LittleEndian, &commandExit) == nil && commandExit.At != 0 {
+		commandExitAt, code = time.Unix(0, commandExit.At), commandExit.Code
+	}
+	evidence.Close()
 	windows.CloseHandle(process)
 	_ = p.Kill()
 	waitJobEmpty(p.job)
 	<-relayed
 	_, _ = p.Reading()
 	p.mu.Lock()
-	p.exit = contract.Exit{Code: int(code), RAMPeak: jobPeak(p.job), At: time.Now()}
-	if waitErr != nil || err != nil {
+	p.exit = contract.Exit{Code: int(code), Killed: code == forcedJobExit, RAMPeak: jobPeak(p.job), At: time.Now(),
+		CommandExitAt: commandExitAt}
+	if commandExitAt.IsZero() && (waitErr != nil || err != nil || code == forcedJobExit) {
 		p.exit.Cause = &contract.Cause{Operation: "exit", Class: "host", Code: contract.CauseExitUnknown}
 	}
 	windows.CloseHandle(p.job)
