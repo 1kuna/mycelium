@@ -400,13 +400,9 @@ func (w *worker) start(ctx context.Context) error {
 		return fmt.Errorf("worker: recover public environment builds: %w", err)
 	}
 	inv.IsolatedEnvironmentBuilds = "worker has no isolated build runtime"
-	if support, ok := w.cfg.Envs.(interface{ IsolatedBuildStatus(context.Context) string }); ok {
-		reason := support.IsolatedBuildStatus(ctx)
-		w.isolatesBuilds = reason == ""
-		if reason == "" {
-			reason = "waiting for protected copy-on-write views"
-		}
-		inv.IsolatedEnvironmentBuilds = reason
+	buildProbe, probesBuilds := w.cfg.Envs.(interface{ IsolatedBuildStatus(context.Context) string })
+	if probesBuilds {
+		inv.IsolatedEnvironmentBuilds = "pending isolated build probe"
 	}
 	w.inventory = inv
 	if support, ok := w.cfg.Envs.(interface {
@@ -429,6 +425,21 @@ func (w *worker) start(ctx context.Context) error {
 	w.stopLogs = stop
 	w.wg.Add(1)
 	go w.sendLogs(logs)
+	if probesBuilds {
+		w.wg.Add(1)
+		go func() {
+			defer w.wg.Done()
+			reason := buildProbe.IsolatedBuildStatus(logs)
+			w.mu.Lock()
+			w.isolatesBuilds = reason == ""
+			if reason == "" {
+				reason = "waiting for protected copy-on-write views"
+			}
+			w.inventory.IsolatedEnvironmentBuilds, w.sentInv = reason, false
+			w.mu.Unlock()
+			w.poke()
+		}()
+	}
 	return nil
 }
 

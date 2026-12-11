@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 
@@ -59,20 +58,24 @@ func mountedBuildVolume(stage, work string) (bool, error) {
 // The supervisor must have released the installer before cleanup. Leave
 // the stage in place if the mount could not be detached.
 func removeBuildStage(stage string) error {
-	if err := detachBuildVolume(stage); err != nil {
+	return removeBuildStageContext(context.Background(), stage)
+}
+
+func removeBuildStageContext(ctx context.Context, stage string) error {
+	if err := detachBuildVolume(ctx, stage); err != nil {
 		return err
 	}
 	return os.RemoveAll(stage)
 }
 
-func detachBuildVolume(stage string) error {
+func detachBuildVolume(ctx context.Context, stage string) error {
 	work := filepath.Join(stage, "work")
 	mounted, err := mountedBuildVolume(stage, work)
 	if err != nil {
 		return err
 	}
 	if mounted {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		if err := unmountBuildVolume(ctx, work); err != nil {
 			return err
@@ -81,15 +84,18 @@ func detachBuildVolume(stage string) error {
 	return nil
 }
 
+var buildVolumeProbeKey = hash("isolated environment volume probe")
+
 // Exercise the installed runner and the mounted writable tree together.
-// Use the normal recovery directory so restarts also clean probe mounts.
+// Settle a prior probe before starting another one in the same stage.
 func (c *Cache) probeBuildVolume(ctx context.Context) (err error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(c.project.root, 0700); err != nil {
 		return err
 	}
-	stage := filepath.Join(c.project.root, publicBuilds, hash("isolated environment volume probe"))
+	stage := filepath.Join(c.project.root, publicBuilds, buildVolumeProbeKey)
 	if err := c.project.cleanPublicBuild(ctx, stage); err != nil {
 		return err
 	}
@@ -104,28 +110,45 @@ func (c *Cache) probeBuildVolume(ctx context.Context) (err error) {
 		return buildVolumeError("probe disk headroom", syscall.ENOSPC)
 	}
 	defer func() {
-		if cleanup := removeBuildStage(stage); cleanup != nil {
-			err = errors.Join(err, isolationSetupFailure(contract.BuildDiagnosticStaging, cleanup))
+		if !errors.Is(err, errBuildStepStillRunning) {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if cleanup := removeBuildStageContext(cleanupCtx, stage); cleanup != nil {
+				err = errors.Join(err, isolationSetupFailure(contract.BuildDiagnosticStaging, cleanup))
+			}
 		}
 	}()
-	volume, err := mountBuildVolume(ctx, stage, probeBytes)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Once mounting starts, let the bounded mount operation finish before
+	// cleanup inspects it. Killing an attaching helper can race the mount.
+	mountCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
+	volume, err := mountBuildVolume(mountCtx, stage, probeBytes)
+	cancel()
 	if err != nil {
 		return err
 	}
-	tool, work := filepath.Join(volume, "probe"), filepath.Join(volume, "build")
-	const marker = "myce-build-probe"
-	if err := writeIsolatedBuildTool(ctx, tool, strings.NewReader("#!/bin/sh\nprintf '%s' '"+marker+"' > .probe\n")); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
+	uv, err := c.project.stageIsolatedUV(ctx, volume)
+	if err != nil {
+		return isolationSetupFailure(contract.BuildDiagnosticMissingTool, err)
+	}
+	work := filepath.Join(volume, "build")
 	req := contract.EnvRequest{BackgroundRAM: 128 << 20, OOMScoreAdj: 1000}
-	if _, err := c.runIsolatedBuildStep(ctx, stage, work, []string{tool}, buildEnv(work, work), req); err != nil {
+	// Redirect inside the sandbox so the version check also proves the
+	// sandbox can write to the mounted build directory.
+	argv := []string{"/bin/sh", "-c", `exec "$1" --version > .probe`, "probe", uv}
+	if _, err := c.runIsolatedBuildStep(ctx, stage, work, uv, argv, buildEnv(work, work), req); err != nil {
 		return fmt.Errorf("isolated build probe: %w", err)
 	}
 	data, err := os.ReadFile(filepath.Join(work, ".probe"))
 	if err != nil {
 		return err
 	}
-	if string(data) != marker {
+	if len(data) == 0 {
 		return errors.New("isolated build probe did not write to the mounted stage")
 	}
 	return nil

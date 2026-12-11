@@ -3,13 +3,51 @@
 package runtime
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
 )
+
+func TestOldSupervisorCanStartIsolatedLauncher(t *testing.T) {
+	root := t.TempDir()
+	p := plan{Policy: policy{IsolatedBuild: true}, Members: []member{{Argv: []string{"/bin/sh", "-c", "exit 0"}, Dir: root}}}
+	data, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := planPath(root)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	input, keepOpen, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	defer keepOpen.Close()
+	status, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer status.Close()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, childArg, "launch", path)
+	cmd.Stdin, cmd.ExtraFiles = input, []*os.File{status}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("an old supervisor sends no go-ahead: %v (%s)", err, out)
+	}
+}
 
 func TestIsolatedBuildCannotReadAnotherAttempt(t *testing.T) {
 	state := t.TempDir()

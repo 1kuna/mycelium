@@ -40,12 +40,12 @@ func RunChild() {
 	case "supervise":
 		code = supervise(os.Args[3])
 	case "launch":
-		code, err = launch(os.Args[3], false)
+		code, err = launch(os.Args[3], false, false)
 	case "launch-isolated-build":
 		errOut = os.Stderr
-		code, err = launch(os.Args[3], false)
+		code, err = launch(os.Args[3], false, true)
 	case "launch-under-job-uid":
-		code, err = launch(os.Args[3], true)
+		code, err = launch(os.Args[3], true, true)
 	case "darwin-job-processes":
 		if len(os.Args) != 5 {
 			err = errors.New("job process action and UID required")
@@ -380,7 +380,7 @@ const sidecarGrace = 5 * time.Second
 // ready before main; one that exits early fails the attempt. "term" on stdin
 // asks main to save and exit; EOF means the supervisor is gone, so the
 // attempt ends now.
-func launch(path string, jobUID bool) (int, error) {
+func launch(path string, jobUID, handshake bool) (int, error) {
 	p, err := readPlan(path)
 	if err != nil {
 		return 125, err
@@ -399,7 +399,7 @@ func launch(path string, jobUID bool) (int, error) {
 		syscall.CloseOnExec(3) // members must not hold the status pipe open
 		status = os.NewFile(3, "status")
 	}
-	if jobUID || p.Policy.IsolatedBuild {
+	if handshake {
 		if err := json.NewEncoder(status).Encode(launchStatus{Ready: true}); err != nil {
 			return 125, err
 		}

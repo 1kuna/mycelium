@@ -82,10 +82,11 @@ file mounted with `fuse2fs`. The worker needs `mke2fs`, `fusermount3` and
 access to `/dev/fuse`. A missing tool such as `fuse2fs` appears by name in
 worker inventory and `myce status`. Install it on the worker's `PATH` and
 restart the worker to rerun the capability probe. macOS uses Seatbelt and a
-preallocated APFS disk image. The startup probe mounts the same kind of
-volume, writes to it through the build sandbox, and verifies and unmounts
-it before advertising isolated builds. Windows and workers without these facilities
-or a usable copy-on-write view use ordinary preparation. Placement prefers
+preallocated APFS disk image. Workers start reporting custody while the
+isolated build probe is pending. The probe runs the same pinned, verified uv
+as real isolated builds, writes its version through the sandbox, and unmounts
+the volume before advertising support. Windows and workers without these
+facilities or a usable copy-on-write view use ordinary preparation. Placement prefers
 an eligible isolated route for the same variant. If the isolated staging or
 sandbox fails, the worker reports the reason, withdraws isolated build
 support until restart, and the queue can use ordinary preparation without

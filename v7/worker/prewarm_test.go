@@ -12,6 +12,58 @@ import (
 	"mycelium/v7/contract"
 )
 
+type blockedBuildProbe struct {
+	fakeEnvs
+	entered, release chan struct{}
+}
+
+func (p blockedBuildProbe) IsolatedBuildStatus(ctx context.Context) string {
+	close(p.entered)
+	select {
+	case <-p.release:
+		return ""
+	case <-ctx.Done():
+		return ctx.Err().Error()
+	}
+}
+
+func TestIsolatedBuildProbeDoesNotBlockWorkerStartup(t *testing.T) {
+	h := newHarness(t)
+	probe := blockedBuildProbe{entered: make(chan struct{}), release: make(chan struct{})}
+	h.envs = probe
+	w, err := newWorker(h.config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started := make(chan error, 1)
+	go func() { started <- w.start(ctx) }()
+	<-probe.entered
+	select {
+	case err := <-started:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("probe blocked custody recovery and the first check-in")
+	}
+	defer func() { cancel(); w.wg.Wait() }()
+	if inv := w.checkin().Inventory; inv == nil || !strings.Contains(inv.IsolatedEnvironmentBuilds, "pending") {
+		t.Fatalf("expected pending isolation in the first inventory: %v", inv)
+	}
+	close(probe.release)
+	select {
+	case <-w.wake:
+	case <-time.After(time.Second):
+		t.Fatal("probe result did not wake check-in")
+	}
+	w.setWheelViewsProven(true)
+	if inv := w.checkin().Inventory; inv == nil || inv.IsolatedEnvironmentBuilds != "ready" {
+		t.Fatalf("expected ready after the probe and wheel views passed: %v", inv)
+	}
+}
+
 type failedPreparation struct {
 	fakeEnvs
 	cause contract.Cause

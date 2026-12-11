@@ -3,12 +3,18 @@
 package env
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -105,6 +111,7 @@ func TestCapableWorkerSharesPublicImageAcrossProjects(t *testing.T) {
 	script := `#!/bin/sh
 set -eu
 if (printf tampered >> "$0"); then exit 14; fi
+if [ "$1" = --version ]; then echo 'uv 0.8.22'; exit 0; fi
 case "$2" in
 venv)
 	mkdir -p "$UV_PROJECT_ENVIRONMENT/bin" "$UV_PROJECT_ENVIRONMENT/lib/python3.12/site-packages"
@@ -119,10 +126,11 @@ pip)
 *) exit 13 ;;
 esac
 `
-	if err := os.WriteFile(filepath.Join(bin, "uv"), []byte(script), 0700); err != nil {
+	if err := os.WriteFile(filepath.Join(bin, "uv"), []byte("#!/bin/sh\nexit 19\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	fixturePinnedUV(t, script)
 
 	run := runtime.New(runtime.Config{StateRoot: state, BuildDataRoot: filepath.Dir(root), PublicImages: PublicImageRoot(root), PrivateWheelCache: ProjectWheelCache(root)})
 	sweep := files.NewSweeper()
@@ -201,11 +209,18 @@ esac
 	}
 }
 
-type refusedBuildProbe struct{ contract.Runner }
+type refusedBuildProbe struct {
+	contract.Runner
+	t *testing.T
+}
 
 func (refusedBuildProbe) IsolatesBuilds() bool { return true }
 
-func (refusedBuildProbe) Start(context.Context, contract.ProcessSpec) (contract.Process, error) {
+func (p refusedBuildProbe) Start(_ context.Context, spec contract.ProcessSpec) (contract.Process, error) {
+	if len(spec.ReadRoots) != 1 || filepath.Base(spec.ReadRoots[0]) != "uv" ||
+		!strings.Contains(strings.Join(spec.Command, " "), "--version") {
+		p.t.Error("probe did not run the staged installer")
+	}
 	return nil, errors.New("fixture sandbox launch denied")
 }
 
@@ -213,8 +228,58 @@ func TestIsolatedBuildStatusRejectsSandboxLaunchFailure(t *testing.T) {
 	if reason := buildVolumeDependencyProblem(); reason != "" {
 		t.Skip(reason)
 	}
-	c := NewWithProjectWheels(t.TempDir(), nil, refusedBuildProbe{}, nil).(*Cache)
+	fixturePinnedUV(t, "#!/bin/sh\necho 'uv fixture'\n")
+	c := NewWithProjectWheels(t.TempDir(), nil, refusedBuildProbe{t: t}, nil).(*Cache)
 	if reason := c.IsolatedBuildStatus(t.Context()); reason != contract.BuildDiagnosticReason(contract.BuildDiagnosticSandbox) {
 		t.Fatalf("wanted a sandbox refusal in inventory, got %q", reason)
+	}
+}
+
+func fixturePinnedUV(t *testing.T, script string) {
+	t.Helper()
+	var archive bytes.Buffer
+	gz := gzip.NewWriter(&archive)
+	tw := tar.NewWriter(gz)
+	if err := tw.WriteHeader(&tar.Header{Name: "uv-dist/uv", Mode: 0755, Size: int64(len(script)), Typeflag: tar.TypeReg}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write([]byte(script)); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(tw.Close(), gz.Close()); err != nil {
+		t.Fatal(err)
+	}
+	key := goruntime.GOOS + "/" + goruntime.GOARCH
+	old, oldDigest, oldFetch := toolChecksums[key], isolatedUVChecksums[key], fetchTool
+	t.Cleanup(func() { toolChecksums[key], isolatedUVChecksums[key], fetchTool = old, oldDigest, oldFetch })
+	toolChecksums[key] = [2]string{fmt.Sprintf("%x", sha256.Sum256(archive.Bytes())), old[1]}
+	isolatedUVChecksums[key] = fmt.Sprintf("%x", sha256.Sum256([]byte(script)))
+	fetchTool = func(context.Context, string) (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(archive.Bytes())), nil
+	}
+}
+
+func TestStageIsolatedUVRejectsForgedCacheReceipt(t *testing.T) {
+	const script = "#!/bin/sh\necho 'uv fixture'\n"
+	fixturePinnedUV(t, script)
+	c := newCacheAt(t.TempDir(), nil, nil, nil)
+	release, _ := pinnedTool("uv", goruntime.GOOS, goruntime.GOARCH)
+	path, err := c.cachedTool(t.Context(), release, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := []byte("unverified uv")
+	if err := os.WriteFile(path, bad, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".sha256", []byte(fmt.Sprintf("%x", sha256.Sum256(bad))), 0600); err != nil {
+		t.Fatal(err)
+	}
+	uv, err := c.stageIsolatedUV(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(uv); err != nil || string(data) != script {
+		t.Fatalf("wanted the pinned executable after cache tampering, read %q (%v)", data, err)
 	}
 }
