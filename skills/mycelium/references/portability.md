@@ -5,7 +5,7 @@ Detail for "Use every machine" in [the guide](../SKILL.md#2-use-every-machine).
 ```sh
 myce portability                                                # what the fleet has
 myce portability --adapter .mycelium/adapter.yaml --entry NAME  # which machine kinds this entry covers
-myce spec check --resolve --entry NAME .mycelium/adapter.yaml   # which machines can take it now
+myce spec check --resolve --entry NAME .mycelium/adapter.yaml   # eligible targets and tools still to verify
 ```
 
 All three are read-only. Fix every uncovered target the report names that your code could run on.

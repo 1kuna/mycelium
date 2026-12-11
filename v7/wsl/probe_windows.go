@@ -72,7 +72,7 @@ func (p Probe) merge(ctx context.Context, s contract.Sample, err error, gpu bool
 }
 
 func (p Probe) LaneTools(ctx context.Context, names []string) map[string][]string {
-	out := map[string][]string{}
+	out := map[string][]string{"windows": nil}
 	for _, name := range names {
 		if filepath.Base(name) != name {
 			continue

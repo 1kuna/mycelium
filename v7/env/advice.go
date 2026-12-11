@@ -207,13 +207,21 @@ func fits(m contract.MachineView, v contract.Variant, s contract.Spec) (bool, st
 	case v.MinCPUCores > m.Inventory.LogicalCPUs:
 		return false, fmt.Sprintf("needs %d cores; machine has %d", v.MinCPUCores, m.Inventory.LogicalCPUs)
 	}
-	for _, tool := range v.Tools {
-		if !slices.Contains(lane.Tools, tool) { // a machine reports only tools live jobs name
-			return false, "no " + tool + " reported; machines look for a tool once a submitted job names it"
-		}
-	}
 	if v.Isolation == "sandboxed" && len(lane.Sandbox) == 0 {
 		return false, "no sandbox on this machine"
+	}
+	var unchecked []string
+	for _, tool := range v.Tools {
+		if slices.Contains(lane.Tools, tool) {
+			continue
+		}
+		if slices.Contains(lane.ToolsAsked, tool) {
+			return false, tool + " missing from this execution target's PATH"
+		}
+		unchecked = append(unchecked, tool)
+	}
+	if len(unchecked) > 0 {
+		return true, "eligible; tools verified after submission: " + strings.Join(unchecked, ", ")
 	}
 	return true, "eligible"
 }
