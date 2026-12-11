@@ -760,6 +760,27 @@ func TestProductionTakesIdleRouteDespiteOverdueXPUStop(t *testing.T) {
 	}
 }
 
+func TestProductionReplacesOneHolderAtATimeForShardedRoute(t *testing.T) {
+	m := node("a", 32, 128, card{"xpu:0", "xpu", 24}, card{"xpu:1", "xpu", 24}, card{"xpu:2", "xpu", 24}, card{"xpu:3", "xpu", 24})
+	m.Allowance = 3 * time.Second
+	stalled := cardJob("stalled", "xpu", 2, 2, 8, 20)
+	stalled.Variants[0].Shardable = true
+	run(&m, &stalled, t0.Add(-time.Hour), "xpu:0", "xpu:1")
+	stalled.State = contract.StateStopping
+	stalled.Running.Stopping, stalled.Running.StopAt = true, t0.Add(-time.Minute)
+	m.Running[0] = *stalled.Running
+	a, b := cardJob("a", "xpu", 1, 2, 8, 20), cardJob("b", "xpu", 1, 2, 8, 20)
+	run(&m, &a, t0.Add(-time.Hour), "xpu:2")
+	run(&m, &b, t0.Add(-time.Hour), "xpu:3")
+	prod := cardJob("prod", "xpu", 2, 2, 8, 40)
+	prod.Class, prod.Variants[0].Shardable = "production", true
+	s := snapshot([]contract.MachineView{m}, stalled, a, b, prod)
+	p := planChecked(t, s)
+	if len(p.Stops) != 1 || !p.Stops[0].Replacement || p.Stops[0].For != prod.ID || len(p.Starts) != 0 {
+		t.Fatalf("sharded replacement should begin with one stop: stops %+v, starts %+v", p.Stops, p.Starts)
+	}
+}
+
 // MY-30: making room picks the fewest stops across every card the
 // beneficiary can use. Two measured 8 GiB holders share cuda:0 and one
 // measured 16 GiB holder is on cuda:1; a 20 GiB production job can use

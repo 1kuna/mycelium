@@ -589,6 +589,8 @@ type JobView struct {
 	Recheck         bool                  // `myce extension check`: runs the check even where it failed
 
 	Ephemeral bool // job-owned data must stay under its attempt's private root
+
+	ReplacementUntil time.Time `json:"-"` // a still-held replacement defers further stops for this job
 }
 
 type RouteKey struct {
@@ -716,6 +718,8 @@ type Stop struct {
 	Save  bool          // ask a saving job to save and exit
 	Grace time.Duration // time allowed to exit after the worker signals the stop
 	For   string        // job ID the room is for, if any
+
+	Replacement bool `json:"-"` // this stop makes room around an overdue release
 }
 
 // Fence keeps room on one machine for a named head until its start.

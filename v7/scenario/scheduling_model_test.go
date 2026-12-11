@@ -67,17 +67,8 @@ func TestProductionRoutesAroundOverdueXPUMemoryStop(t *testing.T) {
 	f := newFleet(t, xpuHost)
 	m := f.machine("xpu-a")
 	m.reserve = 4 * gib
-	xpu := func(name, tier, device string) contract.Spec {
-		s := sized(class(gpu(name, 16), tier), 8)
-		s.Needs.Platform.Required = []string{"xpu"}
-		if device != "" {
-			s.Needs.GPU = &contract.GPUSelection{Devices: []string{device}}
-			s.RequirementReasons = map[string]string{"device": "exercise this card's memory pool"}
-		}
-		return s
-	}
-	hung := f.submit(xpu("memory-victim", "experiment", "xpu:0"))
-	other := f.submit(xpu("other-card", "deadline", "xpu:1"))
+	hung := f.submit(xpuJob("memory-victim", "experiment", "xpu:0"))
+	other := f.submit(xpuJob("other-card", "deadline", "xpu:1"))
 	f.until("both cards are occupied", func() bool { return m.runs(hung.ID) && m.runs(other.ID) })
 	m.ownerRAM = 61*gib - m.attempt(hung.ID).foot - m.attempt(other.ID).foot
 	f.until("RAM reserve orders a stop", func() bool { return m.stopped(hung.ID) != nil })
@@ -89,7 +80,7 @@ func TestProductionRoutesAroundOverdueXPUMemoryStop(t *testing.T) {
 	// memory victim will never report an exit in this scenario.
 	m.ownerRAM = 0
 	m.checkin()
-	prod := f.submit(xpu("prod", "production", ""))
+	prod := f.submit(xpuJob("prod", "production", ""))
 	f.tick()
 	if got := f.reason(prod.ID); got != contract.ReasonReleasing || m.stopped(other.ID) != nil {
 		t.Fatalf("within the forecast: production reason %q, other stop %+v", got, m.stopped(other.ID))
@@ -106,6 +97,80 @@ func TestProductionRoutesAroundOverdueXPUMemoryStop(t *testing.T) {
 	f.until("production starts after the other card releases", m.runsAny(prod.ID))
 	if cards := m.attempt(prod.ID).launch.Devices; !slices.Equal(cards, []string{"xpu:1"}) || m.attempt(hung.ID) == nil {
 		t.Fatalf("production cards %v, memory victim still held %v", cards, m.attempt(hung.ID) != nil)
+	}
+}
+
+func xpuJob(name, tier, device string) contract.Spec {
+	s := sized(class(gpu(name, 16), tier), 8)
+	s.Needs.Platform.Required = []string{"xpu"}
+	if device != "" {
+		s.Needs.GPU = &contract.GPUSelection{Devices: []string{device}}
+		s.RequirementReasons = map[string]string{"device": "exercise this card's memory pool"}
+	}
+	return s
+}
+
+func TestProductionReplacementStop(t *testing.T) {
+	for _, outcome := range []string{"late release", "late release after restart", "hung replacement", "idle route"} {
+		t.Run(outcome, func(t *testing.T) {
+			three := xpuHost
+			three.devices = append(slices.Clone(three.devices), contract.Device{
+				ID: "xpu:2", Platform: "xpu", Selector: "2", Fingerprint: "x2", MemoryBytes: 24 * gib,
+			})
+			f := newFleet(t, three)
+			m := f.machine("xpu-a")
+			m.reserve = 4 * gib
+			third := f.submit(xpuJob("third", "deadline", "xpu:2"))
+			replacement := f.submit(xpuJob("replacement", "experiment", "xpu:1"))
+			f.until("alternate cards are occupied", func() bool { return m.runs(replacement.ID) && m.runs(third.ID) })
+			original := f.submit(xpuJob("original", "experiment", "xpu:0"))
+			f.until("original card is occupied", m.runsAny(original.ID))
+			m.ownerRAM = 61*gib - m.attempt(original.ID).foot - m.attempt(replacement.ID).foot - m.attempt(third.ID).foot
+			f.until("RAM reserve orders original stop", func() bool { return m.stopped(original.ID) != nil })
+			m.ownerRAM = 0
+			m.checkin()
+			prod := f.submit(xpuJob("prod", "production", ""))
+			f.until("production reclaims a replacement", func() bool { return m.stopped(replacement.ID) != nil })
+			stop := m.stopped(replacement.ID)
+			if stop.Cause != contract.StopPreempt || stop.Grace <= 2*time.Second {
+				t.Fatalf("replacement stop = %+v", stop)
+			}
+			ordered := f.clock.Now()
+			// The test worker checks in every second, so its control
+			// window and this non-saving stop's grace are both 3s.
+			forecast := ordered.Add(2 * stop.Grace)
+			late := forecast.Add(2 * time.Second)
+			for f.clock.Now().Before(late) {
+				f.step()
+				if outcome == "late release after restart" && f.clock.Now().Equal(forecast) {
+					f.restart()
+					m.checkin()
+					f.tick()
+					m.checkin()
+				}
+				if extra := m.stopped(third.ID); extra != nil {
+					t.Fatalf("stopped the third card %s after the replacement order: %+v", f.clock.Now().Sub(ordered), extra)
+				}
+			}
+			victim, card, code := replacement, "xpu:1", 143
+			switch outcome {
+			case "hung replacement":
+				f.step()
+				if extra := m.stopped(third.ID); extra == nil || extra.Cause != contract.StopPreempt {
+					t.Fatalf("hung replacement should permit the next stop after one extra control window, got %+v", extra)
+				}
+				victim, card = third, "xpu:2"
+			case "idle route":
+				victim, card, code = third, "xpu:2", 0
+			}
+			if err := m.exit(victim.ID, code, nil); err != nil {
+				t.Fatal(err)
+			}
+			f.until("production starts after exact release", m.runsAny(prod.ID))
+			if cards := m.attempt(prod.ID).launch.Devices; !slices.Equal(cards, []string{card}) || m.attempt(original.ID) == nil {
+				t.Fatalf("production cards %v, want %s, original still held %v", cards, card, m.attempt(original.ID) != nil)
+			}
+		})
 	}
 }
 

@@ -145,6 +145,7 @@ type Attempt struct {
 	PeakSamples       map[string]uint64            `json:"peak_samples,omitempty"`
 	MemoryAtStop      *contract.MemoryStopReading  `json:"memory_at_stop,omitempty"`
 	WorkerStop        contract.StopCause           `json:"worker_stop,omitempty"`
+	Replacement       *ReplacementStop             `json:"replacement,omitempty"` // placement hold survives changes to Stop
 }
 
 // Live reports whether the attempt may still hold its machine.
@@ -162,6 +163,13 @@ type StopOrder struct {
 	For          string             `json:"for,omitempty"`
 	Kill         bool               `json:"kill,omitempty"`
 	RAMAtReserve bool               `json:"ram_at_reserve,omitempty"` // a planner memory move used a measured RAM shortage
+}
+
+// ReplacementStop defers more stops for a waiting job until this attempt
+// releases or the queue's extra observation window ends.
+type ReplacementStop struct {
+	For   string    `json:"for"`
+	Until time.Time `json:"until"`
 }
 
 // Submission binds (project, submission_key) to one job, or reserves the key

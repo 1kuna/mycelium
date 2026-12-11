@@ -74,6 +74,7 @@ func (q *Queue) snapshot() contract.Snapshot {
 	}
 	running := map[string][]contract.RunningAttempt{}
 	current := map[string]*contract.RunningAttempt{}
+	replacementUntil := map[string]time.Time{}
 	for _, a := range q.attempts {
 		j := q.jobs[a.Ref.Job]
 		ra := q.attemptView(a)
@@ -87,6 +88,9 @@ func (q *Queue) snapshot() contract.Snapshot {
 			}
 		}
 		running[a.Machine] = append(running[a.Machine], ra)
+		if r := a.Replacement; r != nil && r.Until.After(replacementUntil[r.For]) {
+			replacementUntil[r.For] = r.Until
+		}
 		if j != nil && a.Executable() && j.Attempt == a.Ref.Attempt {
 			c := ra
 			current[j.ID] = &c
@@ -100,7 +104,9 @@ func (q *Queue) snapshot() contract.Snapshot {
 		if len(j.Children) > 0 {
 			continue // a fan-out parent runs only through its pieces
 		}
-		s.Jobs = append(s.Jobs, q.jobView(j, current[j.ID]))
+		v := q.jobView(j, current[j.ID])
+		v.ReplacementUntil = replacementUntil[j.ID]
+		s.Jobs = append(s.Jobs, v)
 	}
 	slices.SortFunc(s.Jobs, func(a, b contract.JobView) int { return compare(a.ID, b.ID) })
 	return s
@@ -278,6 +284,11 @@ func (q *Queue) apply(p contract.Plan) error {
 			if wa.Unsent {
 				q.releaseAttempt(w, wa, nil)
 			} else {
+				if sp.Replacement {
+					// Give a cooperative drain one more check-in after its
+					// release forecast before stopping more work for this job.
+					wa.Replacement = &store.ReplacementStop{For: sp.For, Until: w.now.Add(sp.Grace + 2*q.window(wa.Machine))}
+				}
 				wa.MemoryAtStop = q.machines[wa.Machine].sample.MemoryAtStop(wa.Ref)
 				w.job(j.ID).State = contract.StateStopping
 				w.note(j.ID, "stop: "+string(sp.Cause))

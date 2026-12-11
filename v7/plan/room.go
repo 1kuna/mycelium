@@ -35,6 +35,8 @@ type machine struct {
 	startHeld bool
 	atReserve bool
 	released  bool // sample still includes RAM from a released attempt
+
+	overdueStops bool
 }
 
 type pool struct {
@@ -112,6 +114,7 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 		if h.stopping && !a.StopAt.IsZero() {
 			h.releaseBy = p.releaseBy(a, nil, mv.Allowance)
 			h.stopOverdue = !p.now.Before(h.releaseBy)
+			m.overdueStops = m.overdueStops || h.stopOverdue && !a.UnconfirmedCustody
 		}
 		h.tier = p.s.Policy.Tier("", a.Class)
 		if h.job != nil {
