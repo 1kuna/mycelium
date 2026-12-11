@@ -35,6 +35,7 @@ func (p *pass) place(j *job) {
 		return
 	}
 	p.blockedHere(j, routes)
+	routes = preferIsolatedRoutes(routes)
 	open := gateShared(routes)
 	var cold []*route
 	for _, r := range routes {

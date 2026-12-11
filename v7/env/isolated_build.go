@@ -22,19 +22,28 @@ import (
 )
 
 func isolatedImageKey(r contract.EnvironmentRecipe, project string) string {
-	if project == "" || r.LockedWheels() || r.Backend != "" && r.Backend != "uv" ||
+	if r.LockedWheels() || r.Backend != "" && r.Backend != "uv" ||
 		r.LockFile == "" || len(r.Build) != 0 || r.Binary != "" || len(r.Assets) != 0 {
 		return ""
 	}
+	public, err := imageRecipeScope(r)
+	if err != nil || !public && project == "" {
+		return ""
+	}
+	if public {
+		project = ""
+	}
 	r.PublicPackages = false
-	return hash(struct{ Project, Recipe string }{project, "isolated-python-image-v1:" + RecipeKey(r)})
+	return hash(struct{ Project, Recipe string }{project, "isolated-python-image-v2:" + RecipeKey(r)})
 }
 
 var fullCommit = regexp.MustCompile(`(?i)^[a-f0-9]{40}$`)
 var localRequirement = regexp.MustCompile(`(?i)(?:(?:^|[\s=@])(?:[.]{0,2}[/\\]|~[/\\]|[a-z]:[/\\])|(?:^|[\s=@+])file:)`)
 var requirementDirective = regexp.MustCompile(`^(?:-[rcef]|--(?:requirement|constraint|editable|find-links)(?:\s|=|$))`)
 var sourceArchiveHash = regexp.MustCompile(`(?i)^sha256:[a-f0-9]{64}$`)
-var requirementCommit = regexp.MustCompile(`(?i)@[a-f0-9]{40}(?:[#\s;]|$)`)
+var requirementsDirect = regexp.MustCompile(`^(?:[a-zA-Z0-9][a-zA-Z0-9._-]*(?:\[[a-zA-Z0-9,._-]+\])?\s*@\s*)?(\S+?)(?:\s*;[^@/\\]*?)?((?:\s+--hash=sha256:[a-fA-F0-9]{64})*)$`)
+var requirementComment = regexp.MustCompile(`(^|\s+)#.*$`)
+var pythonPackageSeparators = regexp.MustCompile(`[-_.]+`)
 
 func localLockSource(r contract.EnvironmentRecipe) bool {
 	for _, line := range strings.Split(string(r.Files["requirements.txt"]), "\n") {
@@ -77,65 +86,158 @@ func localLockSource(r contract.EnvironmentRecipe) bool {
 	return false
 }
 
-func validateImageRecipe(r contract.EnvironmentRecipe) error {
-	if !publicPython.MatchString(r.Python) {
-		return invalid("job_environment_invalid", "isolated Python builds require a Python version")
+func imageRecipeScope(r contract.EnvironmentRecipe) (public bool, err error) {
+	if !publicPython.MatchString(r.Python) || localLockSource(r) {
+		return false, invalid("job_environment_invalid", "isolated Python images require an explicit Python version and remote dependencies")
 	}
-	for name := range r.Files {
-		if name != "uv.lock" && name != "pyproject.toml" && name != "requirements.txt" {
-			return invalid("job_environment_invalid", "isolated Python builds require only their frozen lock and manifest")
+	switch path.Base(r.LockFile) {
+	case "requirements.txt":
+		if raw := r.Files["requirements.txt"]; len(r.Files) == 1 && len(raw) > 0 && frozenRequirements(string(raw)) {
+			// A public requirements image installs wheels only. Author an
+			// explicit archive URL or uv.lock for source builds.
+			return publicPythonRecipe(r), nil
+		}
+	case "uv.lock", "pyproject.toml":
+		if len(r.Files) == 2 {
+			return frozenUVLock(r)
 		}
 	}
+	return false, invalid("job_environment_invalid", "environment images require exact Python pins with SHA-256 hashes or full Git commits")
+}
+
+func frozenRequirements(requirements string) bool {
+	lines := strings.NewReplacer("\\\r\n", " ", "\\\n", " ").Replace(strings.TrimPrefix(requirements, "\uFEFF"))
+	for line := range strings.SplitSeq(lines, "\n") {
+		line = strings.TrimSpace(requirementComment.ReplaceAllString(line, ""))
+		if line == "" {
+			continue
+		}
+		if line[0] == '-' {
+			at := strings.IndexAny(line, " =\t")
+			if at < 0 {
+				return false
+			}
+			switch line[:at] {
+			case "-i", "--index-url", "--extra-index-url", "--index", "--default-index":
+				if networkArtifact(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line[at:]), "="))) != nil {
+					continue
+				}
+			}
+			return false
+		}
+		if pinnedRequirement.MatchString(line) && strings.Contains(line, "--hash=sha256:") {
+			continue
+		}
+		m := requirementsDirect.FindStringSubmatch(line)
+		if len(m) == 0 {
+			return false
+		}
+		if raw, git := strings.CutPrefix(m[1], "git+"); git {
+			u, err := url.Parse(raw)
+			if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http" && u.Scheme != "ssh") {
+				return false
+			}
+			at := strings.LastIndex(u.Path, "@")
+			if at < 0 || !fullCommit.MatchString(u.Path[at+1:]) {
+				return false
+			}
+			continue
+		}
+		u := networkArtifact(m[1])
+		if u == nil {
+			return false
+		}
+		digest, hasDigest := strings.CutPrefix(u.Fragment, "sha256=")
+		if m[2] == "" && !(hasDigest && wheelDigest.MatchString(digest)) {
+			return false
+		}
+	}
+	return true
+}
+
+func networkArtifact(raw string) *url.URL {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return nil
+	}
+	return u
+}
+
+func frozenUVLock(r contract.EnvironmentRecipe) (bool, error) {
+	type artifact struct{ Hash, URL string }
 	var lock struct {
-		Packages []struct {
-			Source map[string]string
-			Sdist  *struct {
-				Hash string
-				URL  string
-			}
-		} `toml:"package"`
-	}
-	if b := r.Files["uv.lock"]; len(b) != 0 {
-		if err := toml.Unmarshal(b, &lock); err != nil {
-			return invalid("job_environment_invalid", "invalid frozen uv.lock")
-		}
-		for _, pkg := range lock.Packages {
-			if raw := pkg.Source["git"]; raw != "" {
-				u, err := url.Parse(raw)
-				if err != nil || !fullCommit.MatchString(u.Fragment) {
-					return invalid("job_environment_invalid", "VCS dependencies must pin a full commit")
-				}
-			}
-			if sdist := pkg.Sdist; sdist != nil {
-				u, err := url.Parse(sdist.URL)
-				if err != nil || u.Host == "" || u.Scheme != "https" && u.Scheme != "http" || !sourceArchiveHash.MatchString(sdist.Hash) {
-					return invalid("job_environment_invalid", "source archives require network URLs and SHA-256 hashes")
-				}
-			}
+		Version int
+		Package []struct {
+			Name, Version string
+			Source        map[string]string
+			SDist         *artifact
+			Wheels        []artifact
 		}
 	}
-	for _, line := range strings.Split(string(r.Files["requirements.txt"]), "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "#") && strings.Contains(line, "git+") && !requirementCommit.MatchString(line) {
-			return invalid("job_environment_invalid", "VCS dependencies must pin a full commit")
+	var manifest struct {
+		Project struct{ Name string }
+	}
+	bad := invalid("job_environment_invalid", "uv.lock image requires a frozen project with exact versions, SHA-256 artifacts and full Git commits")
+	if toml.Unmarshal(r.Files["pyproject.toml"], &manifest) != nil || len(r.Files["pyproject.toml"]) == 0 ||
+		toml.Unmarshal(r.Files["uv.lock"], &lock) != nil || lock.Version != 1 || len(lock.Package) == 0 {
+		return false, bad
+	}
+	name := strings.ToLower(pythonPackageSeparators.ReplaceAllString(manifest.Project.Name, "-"))
+	public := publicPythonRecipe(r)
+	valid := func(a artifact) bool { return networkArtifact(a.URL) != nil && sourceArchiveHash.MatchString(a.Hash) }
+	for _, p := range lock.Package {
+		if len(p.Source) != 1 || p.Name == "" || p.Version == "" || !pinnedRequirement.MatchString("package=="+p.Version) {
+			return false, bad
+		}
+		if p.Name == name && (p.Source["editable"] == "." || p.Source["virtual"] == ".") {
+			continue // uv sync omits this project
+		}
+		if raw := p.Source["git"]; raw != "" {
+			u, err := url.Parse(raw)
+			if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http" && u.Scheme != "ssh") || !fullCommit.MatchString(u.Fragment) {
+				return false, bad
+			}
+			public = false
+			continue
+		}
+		if networkArtifact(p.Source["registry"]) == nil && networkArtifact(p.Source["url"]) == nil {
+			return false, bad
+		}
+		if len(p.Wheels) == 0 && p.SDist == nil {
+			return false, bad
+		}
+		if p.SDist != nil {
+			if !valid(*p.SDist) {
+				return false, bad
+			}
+			public = false
+		}
+		for _, wheel := range p.Wheels {
+			if !valid(wheel) {
+				return false, bad
+			}
 		}
 	}
-	return nil
+	return public, nil
 }
 
 // buildIsolated uses the same per-key lease and atomic publication as a wheel
 // image. The supervisor's plan and custody never sit in the writable subtree.
 func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs io.Writer) (_ marker, err error) {
 	r := req.Recipe
-	if err := validateImageRecipe(r); err != nil {
+	public, err := imageRecipeScope(r)
+	if err != nil {
 		return marker{}, invalidRecipe(err)
 	}
 	stage := filepath.Join(c.root, publicBuilds, r.Key)
 	if err := c.cleanPublicBuild(ctx, stage); err != nil {
 		return marker{}, err
 	}
-	defer func() { err = errors.Join(err, os.RemoveAll(stage)) }()
-	work := filepath.Join(stage, "work")
+	defer func() { err = errors.Join(err, removeBuildStage(stage)) }()
+	work, err := mountBuildVolume(ctx, stage, isolatedStagingBytes)
+	if err != nil {
+		return marker{}, err
+	}
 	image := filepath.Join(work, "image")
 	if err := os.MkdirAll(image, 0700); err != nil {
 		return marker{}, err
@@ -176,6 +278,10 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	m := marker{Key: r.Key, Backend: r.Backend, IsolatedBuild: true, WheelRecordsChecked: true,
 		Activation: map[string]string{"PATH": "venv/bin", "VIRTUAL_ENV": "venv"}}
 	run := func(args ...string) error {
+		if req.BuildRunning != nil {
+			req.BuildRunning(true)
+			defer req.BuildRunning(false)
+		}
 		spec := contract.ProcessSpec{
 			Ref: contract.AttemptRef{Job: "env-" + r.Key[:12]}, Dirs: contract.AttemptDirs{Root: stage, Work: work, Tmp: tmp, Scratch: tmp},
 			Workdir: work, Command: append([]string{uv, "--no-progress"}, args...), Env: environ,
@@ -194,7 +300,11 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	case "requirements.txt":
 		err = run("venv", "--no-project", "--python", r.Python, environ["UV_PROJECT_ENVIRONMENT"])
 		if err == nil {
-			err = run("pip", "sync", "--python", filepath.Join(image, "venv", "bin", "python"), "requirements.txt")
+			args := []string{"pip", "sync", "--python", filepath.Join(image, "venv", "bin", "python")}
+			if public {
+				args = append(args, "--only-binary", ":all:")
+			}
+			err = run(append(args, "requirements.txt")...)
 		}
 	}
 	if err != nil {
@@ -208,33 +318,68 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		return marker{}, fmt.Errorf("isolated Python image integrity: %w", err)
 	}
 	dst := c.envDir(r.Key)
-	if err := relocatePython(ctx, image, image, dst, overwrite); err != nil {
+	copyBytes, err := isolatedPublishBytes(ctx, image)
+	if err != nil {
 		return marker{}, err
 	}
 	if c.sweep != nil {
-		if err := c.sweep.Need(ctx, c.root, 0); err != nil {
+		if err := c.sweep.Need(ctx, c.root, copyBytes); err != nil {
 			return marker{}, err
 		}
+	}
+	publish := filepath.Join(stage, "publish")
+	if err := os.CopyFS(publish, os.DirFS(image)); err != nil {
+		return marker{}, err
+	}
+	if err := relocatePython(ctx, publish, image, dst, overwrite); err != nil {
+		return marker{}, err
 	}
 	if err := ctx.Err(); err != nil {
 		return marker{}, err
 	}
-	m.Build, m.Bytes = time.Since(start), treeBytes(image)
+	m.Build, m.Bytes = time.Since(start), treeBytes(publish)
 	data, err := json.Marshal(m)
 	if err != nil {
 		return marker{}, err
 	}
-	if err := writeFile(filepath.Join(image, markerFile), data); err != nil {
+	if err := writeFile(filepath.Join(publish, markerFile), data); err != nil {
 		return marker{}, err
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
 		return marker{}, err
 	}
-	if err := os.Rename(image, dst); err != nil {
+	if err := c.publishEnvironment(ctx, publish, func() error { return os.Rename(publish, dst) }); err != nil {
 		return marker{}, err
 	}
 	c.recordBytes(r.Key, m.Bytes)
 	return m, nil
+}
+
+// Bound the trusted copy as well. A sparse file can have a logical size
+// much greater than the backing volume. Allow for destination allocation
+// and metadata, and keep the copy within the same staging budget.
+func isolatedPublishBytes(ctx context.Context, image string) (uint64, error) {
+	const block = 16 << 10
+	bytes := uint64(block) // ready marker
+	err := filepath.WalkDir(image, func(_ string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		n := (uint64(info.Size()) + block - 1) / block * block
+		if bytes+n+block > isolatedStagingBytes {
+			return fmt.Errorf("environment image exceeds its staging disk budget")
+		}
+		bytes += n + block
+		return nil
+	})
+	return bytes, err
 }
 
 func validateIsolatedTree(ctx context.Context, image string) error {

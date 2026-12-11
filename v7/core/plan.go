@@ -68,7 +68,7 @@ func (q *Queue) planPass() error {
 // snapshot builds the planner's input from memory. The caller holds q.mu.
 func (q *Queue) snapshot() contract.Snapshot {
 	now := q.clock.Now()
-	s := contract.Snapshot{Now: now, Policy: q.policy, Usage: map[string]float64{}}
+	s := contract.Snapshot{Now: now, Policy: q.policy, Usage: map[string]float64{}, Needed: q.neededKeys()}
 	for p, u := range q.usage {
 		s.Usage[p] = decay(u, now).Seconds
 	}
@@ -288,15 +288,7 @@ func (q *Queue) apply(p contract.Plan) error {
 				continue // only a relative window, until the command starts
 			}
 			cur := w.jobOr(id)
-			state := p.Environments[id].State
-			preparing := state == contract.EnvironmentPending || state == contract.EnvironmentBuilding || state == contract.EnvironmentFailed
-			wait := cur.State == contract.StateQueued && cur.CancelledAt == nil && (preparing || capacityWait(p.Reasons[id].Code))
-			switch {
-			case wait && cur.StartWait == nil:
-				w.job(id).StartWait = tptr(w.now)
-			case !wait && cur.StartWait != nil:
-				endStartWait(w.job(id), w.now)
-			}
+			q.updateStartWait(w, cur, p)
 		}
 		return nil
 	})
@@ -304,6 +296,35 @@ func (q *Queue) apply(p contract.Plan) error {
 		q.plan = p
 	}
 	return err
+}
+
+func (q *Queue) updateStartWait(w *txn, j *store.Job, p contract.Plan) {
+	if j == nil {
+		return
+	}
+	state := p.Environments[j.ID].State
+	until := q.activeBuildUntil(p, j.ID, w.now)
+	wait := j.State == contract.StateQueued && j.CancelledAt == nil &&
+		(until != nil || (state == "" || state == contract.EnvironmentReady) && capacityWait(p.Reasons[j.ID].Code))
+	if j.StartWait != nil && (!wait || (until == nil) != (j.StartWaitUntil == nil) ||
+		j.StartWaitUntil != nil && w.now.After(*j.StartWaitUntil)) {
+		j = w.job(j.ID)
+		endStartWait(j, w.now)
+	}
+	if !wait || w.now.After(*startBy(j, w.now)) {
+		return
+	}
+	if j.StartWait == nil {
+		j = w.job(j.ID)
+		j.StartWait = tptr(w.now)
+	}
+	if !equalTime(j.StartWaitUntil, until) {
+		w.job(j.ID).StartWaitUntil = until
+	}
+}
+
+func equalTime(a, b *time.Time) bool {
+	return a == nil && b == nil || a != nil && b != nil && a.Equal(*b)
 }
 
 // producer is the job a waiting consumer's `after:` names: one piece of a

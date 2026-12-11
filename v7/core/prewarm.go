@@ -3,10 +3,35 @@ package core
 import (
 	"cmp"
 	"slices"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/store"
 )
+
+// activeBuildUntil accounts for the selected job's own recipe while its
+// worker is reporting live progress. Cap the stored pause even if check-ins
+// stop or the queue restarts before its next plan.
+func (q *Queue) activeBuildUntil(p contract.Plan, id string, now time.Time) *time.Time {
+	state := p.Environments[id]
+	m := q.machines[state.Machine]
+	r := p.Prewarm[state.Machine]
+	if state.State != contract.EnvironmentBuilding || state.BuildElapsed == nil || m == nil || r == nil ||
+		!slices.Contains(p.PrewarmJobs[state.Machine], id) || m.sample.MemoryStale || m.sample.AtDiskFloor() {
+		return nil
+	}
+	receipt := m.rec.Preparation
+	elapsed := *state.BuildElapsed
+	if receipt == nil || receipt.Key != r.Key || receipt.ID != state.PrepareID ||
+		elapsed < 0 || elapsed >= contract.EnvironmentBuildLimit {
+		return nil
+	}
+	until := m.lastSeen.Add(min(3*max(m.period, busyPeriod), contract.EnvironmentBuildLimit-elapsed))
+	if !now.Before(until) {
+		return nil
+	}
+	return &until
+}
 
 func allowsEnvironment(inv *contract.Inventory, v contract.Variant) bool {
 	if v.UsesWheelImages() && !inv.WheelImages || v.UsesIsolatedImages() && inv.IsolatedEnvironmentBuilds != "ready" {
@@ -71,9 +96,7 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 		return
 	}
 	p := m.Preparation
-	if !contract.PreparationSlotAvailable(c.Environments, r.Key) {
-		return
-	}
+	active := contract.OtherPreparation(c.Environments, r.Key)
 	if state.State == contract.EnvironmentBuilding {
 		reply.PrepareKey = r.Key
 		return
@@ -97,6 +120,15 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 		}
 	}
 	if len(jobs) == 0 {
+		return
+	}
+	if active != "" {
+		if q.neededKeys()[active] != "production" && slices.ContainsFunc(jobs, func(id string) bool {
+			return w.jobOr(id).Spec.Class == "production"
+		}) {
+			// Yield only. Keep the previous receipt until its builder exits.
+			reply.PrepareKey = r.Key
+		}
 		return
 	}
 	// Queue-first upgrades still offer unchanged recipes to older workers.

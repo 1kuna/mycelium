@@ -16,10 +16,13 @@ const preparationRetry = time.Minute
 var errPreparationPressure = errors.New("CPU, RAM or disk headroom needed by running work")
 
 type preparation struct {
-	key    string
-	id     string
-	cancel context.CancelCauseFunc
-	done   chan struct{}
+	key     string
+	id      string
+	started time.Time
+	running bool // inside the installer after disk admission and key acquisition
+	ctx     context.Context
+	cancel  context.CancelCauseFunc
+	done    chan struct{}
 }
 
 func (w *worker) applyPreparation(reply contract.CheckinReply) {
@@ -31,7 +34,8 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		}
 	}
 	if p := w.preparation; p != nil {
-		if _, needed := reply.Needed[p.key]; !needed || reply.Off != "" || reply.Leaving {
+		if _, needed := reply.Needed[p.key]; !needed || reply.Off != "" || reply.Leaving ||
+			reply.PrepareKey != "" && reply.PrepareKey != p.key {
 			p.cancel(context.Canceled)
 		}
 		return
@@ -50,16 +54,32 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		return
 	}
 	ctx, cancel := context.WithCancelCause(w.ctx)
-	p := &preparation{key: r.Key, id: reply.PrepareID, cancel: cancel, done: make(chan struct{})}
+	p := &preparation{key: r.Key, id: reply.PrepareID, started: w.clock.Now(), ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	delete(w.prepFailures, p.key)
 	w.preparation = p
+	deadline := w.clock.After(contract.EnvironmentBuildLimit)
+	go func() {
+		select {
+		case <-deadline:
+			cancel(context.DeadlineExceeded)
+		case <-ctx.Done():
+		}
+	}()
 	go w.buildEnvironment(ctx, p, *r, ram)
 }
 
 func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe contract.EnvironmentRecipe, ram uint64) {
 	defer close(p.done)
 	defer p.cancel(context.Canceled)
-	act, err := w.cfg.Envs.Prepare(ctx, contract.EnvRequest{Recipe: recipe, BackgroundRAM: ram, OOMScoreAdj: 1000})
+	act, err := w.cfg.Envs.Prepare(ctx, contract.EnvRequest{Recipe: recipe, BackgroundRAM: ram, OOMScoreAdj: 1000,
+		BuildRunning: func(running bool) {
+			w.mu.Lock()
+			p.running = running
+			w.mu.Unlock()
+			if running {
+				w.poke()
+			}
+		}})
 	if err == nil {
 		w.cfg.Envs.Release(act.Key)
 	}
@@ -71,6 +91,9 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		retry := w.clock.Now().Add(preparationRetry)
 		report := contract.EnvironmentPreparation{State: contract.EnvironmentFailed, RetryAt: &retry, PrepareID: p.id}
 		switch {
+		case errors.Is(cancellation, context.DeadlineExceeded):
+			report.Detail = "environment build exceeded its two-hour limit"
+			report.Cause = &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed, Reason: report.Detail}
 		case failure.LaunchFaultCode() != "":
 			report.Cause, report.Detail = failure, failure.Reason
 		case errors.Is(cancellation, errPreparationPressure) || errors.Is(err, syscall.ENOSPC) || failure.Class == "storage_full":

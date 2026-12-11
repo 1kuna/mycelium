@@ -44,7 +44,8 @@ type Job struct {
 
 	// StartWait is since when a production job's relative start window waits
 	// for room or for a release it caused; StartBy moves on meanwhile.
-	StartWait *time.Time `json:"start_wait,omitempty"`
+	StartWait      *time.Time `json:"start_wait,omitempty"`
+	StartWaitUntil *time.Time `json:"start_wait_until,omitempty"` // bounded by fresh evidence of a build
 
 	FinishedAt  *time.Time `json:"finished_at,omitempty"`
 	CancelledAt *time.Time `json:"cancelled_at,omitempty"`

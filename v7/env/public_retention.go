@@ -71,8 +71,13 @@ func IsolatedEnvironmentRetained(root, key string) bool {
 	if !wheelDigest.MatchString(key) {
 		return false
 	}
-	m, err := readMarker(filepath.Join(ProjectWheelCache(root), envsDir, key))
-	return err == nil && m.Key == key && m.IsolatedBuild && m.WheelRecordsChecked
+	for _, parent := range []string{PublicImageRoot(root), filepath.Join(ProjectWheelCache(root), envsDir)} {
+		m, err := readMarker(filepath.Join(parent, key))
+		if err == nil && m.Key == key && m.IsolatedBuild && m.WheelRecordsChecked {
+			return true
+		}
+	}
+	return false
 }
 
 func retainedWheelDigests(root, key string) ([]string, error) {

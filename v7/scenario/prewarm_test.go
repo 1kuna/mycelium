@@ -113,7 +113,7 @@ func assertPreparation(t *testing.T, j contract.Job, state string) {
 	}
 }
 
-func TestPendingPreparationPausesOnlyRelativeProductionWindow(t *testing.T) {
+func TestPendingPreparationDoesNotPauseProductionWindow(t *testing.T) {
 	f := newFleet(t, smallGPU)
 	m := f.machine("small-gpu-a")
 	relative, key := gpuLock("relative window")
@@ -133,10 +133,83 @@ func TestPendingPreparationPausesOnlyRelativeProductionWindow(t *testing.T) {
 	f.clock.Advance(10 * time.Second)
 	m.checkin()
 	f.tick()
-	assertPreparation(t, f.job(a.ID), contract.EnvironmentPending)
+	if got := f.job(a.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
+		t.Fatalf("pending build paused the production window: %s %s", got.State, got.DiagnosticCode)
+	}
 	if got := f.job(b.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
 		t.Fatalf("absolute start_by did not expire: %s %s", got.State, got.DiagnosticCode)
 	}
-	m.ready = []string{key}
-	f.until("relative production window resumes when image is ready", m.runsAny(a.ID))
+}
+
+func TestProductionPreparationTakesLowerClassSlot(t *testing.T) {
+	f := newFleet(t, smallGPU)
+	m := f.machine("small-gpu-a")
+	experiment, lower := gpuLock("experiment build")
+	f.submit(experiment)
+	f.step()
+	m.environments = map[string]contract.EnvironmentPreparation{lower: {State: contract.EnvironmentBuilding}}
+	m.checkin()
+	production, _ := gpuLock("production build")
+	production.Class = "production"
+	production.Environment.Files["uv.lock"] = []byte("version = 1\n# production\n")
+	variants, err := env.Variants(production, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	higher := variants[0].Environment.Key
+	f.submit(production)
+	f.step()
+	if m.reply.PrepareKey != higher {
+		t.Fatalf("worker should yield %q to build %q, got %q", lower, higher, m.reply.PrepareKey)
+	}
+}
+
+func TestProductionWindowPausesForFreshBuildOnly(t *testing.T) {
+	f := newFleet(t, smallGPU)
+	m := f.machine("small-gpu-a")
+	s, key := gpuLock("active build")
+	s.Class, s.StartWindow = "production", "5s"
+	j := f.submit(s)
+	f.step()
+	receipt := m.reply.PrepareID
+	if receipt == "" {
+		t.Fatal("background preparation was not offered a receipt")
+	}
+	for elapsed := time.Duration(0); elapsed < 10*time.Second; elapsed += time.Second {
+		m.environments = map[string]contract.EnvironmentPreparation{key: {
+			State: contract.EnvironmentBuilding, PrepareID: receipt, BuildElapsed: &elapsed,
+		}}
+		m.checkin()
+		f.step()
+	}
+	assertPreparation(t, f.job(j.ID), contract.EnvironmentBuilding)
+	f.clock.Advance(4 * time.Hour)
+	f.tick()
+	if got := f.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
+		t.Fatalf("stale build evidence paused the window: %s %s", got.State, got.DiagnosticCode)
+	}
+}
+
+func TestPreparationTimeoutSpendsOneRetry(t *testing.T) {
+	f := newFleet(t, smallGPU)
+	m := f.machine("small-gpu-a")
+	s, key := gpuLock("build timed out")
+	s.Class = "production"
+	j := f.submit(s)
+	f.step()
+	receipt := m.reply.PrepareID
+	if receipt == "" {
+		t.Fatal("background preparation was not offered a receipt")
+	}
+	retry := f.clock.Now().Add(time.Minute)
+	m.environments = map[string]contract.EnvironmentPreparation{key: {
+		State: contract.EnvironmentFailed, PrepareID: receipt, RetryAt: &retry,
+		Cause: &contract.Cause{Code: contract.CauseEnvironmentBuildFailed, Class: "host", Operation: "environment"},
+	}}
+	m.checkin()
+	m.checkin()
+	if got := f.job(j.ID); got.State != contract.StateQueued || got.InfrastructureRetries != 1 || got.Attempt != 0 {
+		t.Fatalf("expected one infrastructure retry from the receipt: state=%s retries=%d attempts=%d",
+			got.State, got.InfrastructureRetries, got.Attempt)
+	}
 }

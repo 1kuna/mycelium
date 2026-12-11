@@ -396,9 +396,17 @@ func (w *worker) start(ctx context.Context) error {
 	}
 	inv.ProjectNPM = true
 	inv.WheelImages = false
+	if err := w.cfg.Envs.RecoverBuilds(ctx); err != nil {
+		return fmt.Errorf("worker: recover public environment builds: %w", err)
+	}
 	inv.IsolatedEnvironmentBuilds = "worker has no isolated build runtime"
-	if support, ok := w.cfg.Envs.(interface{ SupportsIsolatedBuilds() bool }); ok {
-		w.isolatesBuilds = support.SupportsIsolatedBuilds()
+	if support, ok := w.cfg.Envs.(interface{ IsolatedBuildStatus(context.Context) string }); ok {
+		reason := support.IsolatedBuildStatus(ctx)
+		w.isolatesBuilds = reason == ""
+		if reason == "" {
+			reason = "waiting for protected copy-on-write views"
+		}
+		inv.IsolatedEnvironmentBuilds = reason
 	}
 	w.inventory = inv
 	if support, ok := w.cfg.Envs.(interface {
@@ -408,9 +416,6 @@ func (w *worker) start(ctx context.Context) error {
 		w.shieldsWheelCache = true
 		w.wheelViewProbe = support.ProbeWheelViews
 		w.refreshWheelViews(ctx)
-	}
-	if err := w.cfg.Envs.RecoverBuilds(ctx); err != nil {
-		return fmt.Errorf("worker: recover public environment builds: %w", err)
 	}
 	if err := w.recover(ctx); err != nil {
 		return err
@@ -932,7 +937,11 @@ func (w *worker) checkin() contract.Checkin {
 		if c.Environments == nil {
 			c.Environments = map[string]contract.EnvironmentPreparation{}
 		}
-		c.Environments[prep.key] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: prep.id}
+		report := contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: prep.id}
+		if elapsed := w.clock.Now().Sub(prep.started); prep.running && prep.ctx.Err() == nil && elapsed < contract.EnvironmentBuildLimit {
+			report.BuildElapsed = &elapsed
+		}
+		c.Environments[prep.key] = report
 	}
 	c.Sample.DarwinJobsUnavailable = unavailable
 	c.Sample.RetiredCaches = slices.Clone(w.retiredCaches)

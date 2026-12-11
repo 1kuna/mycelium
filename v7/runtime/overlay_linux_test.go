@@ -204,3 +204,24 @@ func TestProjectWheelOverlayMasksCacheBeforeBindingSelectedImage(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacySupervisorOverlayInvocation(t *testing.T) {
+	image := t.TempDir()
+	view := contract.EnvironmentOverlay{Image: image, Root: t.TempDir()}
+	r := New(Config{}).(*Runner)
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(view.Root, "work", "work"), 0700) })
+	if !r.PrepareOverlay(t.Context(), view, "unsandboxed") {
+		t.Skip("this host cannot mount an environment overlay with bubblewrap")
+	}
+	h := r.host.(linuxHost)
+	// An in-flight supervisor from the previous release can exec the new
+	// helper at the installed binary path with this single-view argv.
+	cmd := exec.CommandContext(t.Context(), h.tool, "--die-with-parent", "--unshare-user",
+		"--dev-bind", "/", "/", "--ro-bind", image, image, "--cap-add", "CAP_SYS_ADMIN",
+		"--cap-add", "CAP_DAC_OVERRIDE", "--cap-add", "CAP_FOWNER", "--cap-add", "CAP_SETPCAP",
+		"--", r.exe, childArg, "overlay", image, view.Root, "/bin/sh", "-ec", "echo upgraded")
+	out, err := cmd.CombinedOutput()
+	if err != nil || string(out) != "upgraded\n" {
+		t.Fatalf("legacy supervisor lost its launch during upgrade: %v, %s", err, out)
+	}
+}

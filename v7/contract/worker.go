@@ -153,24 +153,28 @@ type CheckinReply struct {
 }
 
 type EnvironmentPreparation struct {
-	Machine   string     `json:"machine,omitempty"`
-	State     string     `json:"state"`
-	Detail    string     `json:"detail,omitempty"`
-	RetryAt   *time.Time `json:"retry_at,omitempty"`
-	PrepareID string     `json:"prepare_id,omitempty"` // request that produced the reported build
-	Cause     *Cause     `json:"cause,omitempty"`      // absent for resource waits
+	Machine      string         `json:"machine,omitempty"`
+	State        string         `json:"state"`
+	Detail       string         `json:"detail,omitempty"`
+	RetryAt      *time.Time     `json:"retry_at,omitempty"`
+	BuildElapsed *time.Duration `json:"build_elapsed,omitempty"` // live build only, measured on the worker's clock
+	PrepareID    string         `json:"prepare_id,omitempty"`    // request that produced the reported build
+	Cause        *Cause         `json:"cause,omitempty"`         // absent for resource waits
 }
 
-// PreparationSlotAvailable reports whether the worker's serial builder can
-// work on key, including when it is already building that recipe.
-func PreparationSlotAvailable(reports map[string]EnvironmentPreparation, key string) bool {
+// OtherPreparation returns the recipe occupying the worker's serial builder
+// if it is different from the requested key.
+func OtherPreparation(reports map[string]EnvironmentPreparation, key string) string {
 	for active, report := range reports {
 		if active != key && report.State == EnvironmentBuilding {
-			return false
+			return active
 		}
 	}
-	return true
+	return ""
 }
+
+// EnvironmentBuildLimit bounds a background preparation, including downloads.
+const EnvironmentBuildLimit = 2 * time.Hour
 
 const (
 	EnvironmentPending  = "pending"

@@ -114,6 +114,7 @@ func NewWithProjectWheels(root string, sweep contract.Sweeper, run contract.Runn
 	c := newCacheWithClock(root, sweep, run, contract.SystemClock{})
 	c.project = newCacheAt(ProjectWheelCache(root), sweep, run, c.clock)
 	c.project.sharedWheels, c.project.getProjectWheel = c.public, get
+	c.project.publish = c.publish
 	return c
 }
 
@@ -122,9 +123,20 @@ func (c *Cache) SupportsWheelImages() bool {
 	return c.project != nil && c.project.getProjectWheel != nil && ok && protected.ProtectsWheelImages()
 }
 
-func (c *Cache) SupportsIsolatedBuilds() bool {
+func (c *Cache) hasIsolatedBuildRuntime() bool {
 	runner, ok := c.run.(interface{ IsolatesBuilds() bool })
 	return c.project != nil && ok && runner.IsolatesBuilds()
+}
+
+// IsolatedBuildStatus is empty when the runtime and staging storage passed.
+func (c *Cache) IsolatedBuildStatus(ctx context.Context) string {
+	if !c.hasIsolatedBuildRuntime() {
+		return "worker has no isolated build runtime"
+	}
+	if !buildVolumeAvailable() || c.probeBuildVolume(ctx) != nil {
+		return "worker has no bounded staging for isolated builds"
+	}
+	return ""
 }
 
 func newCacheWithClock(root string, sweep contract.Sweeper, run contract.Runner, clock contract.Clock) *Cache {
@@ -281,10 +293,14 @@ func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRe
 	case recipe.LockedWheels():
 		return c.prepareLockedWheels(ctx, r)
 	case recipe.IsolatedImage():
-		if !c.SupportsIsolatedBuilds() {
+		if !c.hasIsolatedBuildRuntime() || !buildVolumeAvailable() {
 			return contract.Activation{}, environmentNotReady("isolated environment builds are unavailable")
 		}
-		return c.project.preparePublic(ctx, r)
+		cache, err := c.isolatedImageCache(recipe)
+		if err != nil {
+			return contract.Activation{}, invalidRecipe(err)
+		}
+		return cache.preparePublic(ctx, r)
 	default:
 		if r.PrivateRoot != "" {
 			private := newCacheAt(r.PrivateRoot, nil, c.run, c.clock)
@@ -295,6 +311,17 @@ func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRe
 		}
 		return c.acquire(ctx, recipe, r, logs)
 	}
+}
+
+func (c *Cache) isolatedImageCache(recipe contract.EnvironmentRecipe) (*Cache, error) {
+	public, err := imageRecipeScope(recipe)
+	if err != nil {
+		return nil, err
+	}
+	if public {
+		return c.public, nil
+	}
+	return c.project, nil
 }
 
 // command resolves an extension variant's main command and sidecars for
@@ -693,7 +720,13 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 				return marker{}, fmt.Errorf("environment build: %w", err)
 			}
 		}
+		if req.BuildRunning != nil {
+			req.BuildRunning(true)
+		}
 		reading, err := c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req.OOMScoreAdj, req.BackgroundRAM, logs, filepath.Join(dir, stepFile), nil, "")
+		if req.BuildRunning != nil {
+			req.BuildRunning(false)
+		}
 		if err != nil {
 			if req.BackgroundRAM == 0 && ctx.Err() == nil { // a failed foreground build starts clean
 				os.RemoveAll(dir)
@@ -871,7 +904,13 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 	recorded := filepath.Join(act.Dir, ".myce-checks", id+".json")
 	if r.ExtensionCache != "" {
 		switch {
-		case r.Recipe.IsolatedImage() || r.Recipe.WheelProject != "":
+		case r.Recipe.IsolatedImage():
+			cache, err := c.isolatedImageCache(r.Recipe)
+			if err != nil {
+				return err
+			}
+			recorded = filepath.Join(cache.root, imageChecksDir, act.Key, id+".json")
+		case r.Recipe.WheelProject != "":
 			recorded = filepath.Join(c.project.root, imageChecksDir, act.Key, id+".json")
 		case r.Recipe.LockedWheels():
 			recorded = filepath.Join(c.public.root, imageChecksDir, act.Key, id+".json")

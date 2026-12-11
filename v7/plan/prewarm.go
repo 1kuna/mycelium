@@ -1,6 +1,25 @@
 package plan
 
-import "mycelium/v7/contract"
+import (
+	"slices"
+
+	"mycelium/v7/contract"
+)
+
+// The ordinary recipe remains eligible when the job has no isolated route
+// for that variant. A cold isolated route can prepare before a grant.
+func preferIsolatedRoutes(routes []*route) []*route {
+	isolated := map[int]bool{}
+	for _, r := range routes {
+		if r.v.UsesIsolatedImages() && r.ruled == "" && r.m.block == nil &&
+			(r.open() || r.block.Code == contract.ReasonWaitingForRoom) {
+			isolated[r.vi] = true
+		}
+	}
+	return slices.DeleteFunc(routes, func(r *route) bool {
+		return isolated[r.vi] && !r.v.UsesIsolatedImages()
+	})
+}
 
 // prewarm requests the best cold route before it can hold a fence or move
 // another job. One outstanding recipe per worker keeps builders serial.
@@ -53,8 +72,9 @@ func (p *pass) canChoosePreparation(r *route) bool {
 
 func (p *pass) canPrepare(r *route) bool {
 	state := r.m.v.Environments[r.missing.Key]
+	active := contract.OtherPreparation(r.m.v.Environments, r.missing.Key)
 	return r.m.v.Prewarm && !r.diskBlocked && !r.m.v.Sample.AtDiskFloor() &&
-		contract.PreparationSlotAvailable(r.m.v.Environments, r.missing.Key) &&
+		(active == "" || r.j.v.Class == "production" && p.s.Needed[active] != "production") &&
 		(state.RetryAt == nil || !p.now.Before(*state.RetryAt)) &&
 		(state.State == contract.EnvironmentBuilding || r.m.v.Sample.FreeCPUs >= 1 && r.m.slack("ram", nil) > 0)
 }

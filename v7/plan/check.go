@@ -111,6 +111,7 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 		fail("job %s: cant_run_anywhere is %v but every machine ruling it out is %v", id, rsn.Code == contract.ReasonCantRunAnywhere, all)
 	}
 	p.blockedHere(j, routes)
+	routes = preferIsolatedRoutes(routes)
 	open := gateShared(routes)
 	if started {
 		var r *route

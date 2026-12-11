@@ -554,6 +554,7 @@ type Snapshot struct {
 	Jobs     []JobView // queued, running, stopping and paused jobs
 	Policy   Policy
 	Usage    map[string]float64 // project -> decayed slot-seconds (24 h half-life)
+	Needed   map[string]string  `json:",omitempty"` // referenced cache key -> highest work class
 }
 
 type MachineView struct {

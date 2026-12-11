@@ -186,7 +186,11 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 			return contract.Activation{}, err
 		}
 		if (req.Recipe.LockedWheels() || req.Recipe.IsolatedImage()) && c.sweep != nil {
-			if err := c.sweep.Need(ctx, c.root, c.measuredBytes(key)); err != nil {
+			need := c.measuredBytes(key)
+			if req.Recipe.IsolatedImage() {
+				need += isolatedStagingBytes
+			}
+			if err := c.sweep.Need(ctx, c.root, need); err != nil {
 				return contract.Activation{}, err
 			}
 		}
@@ -274,6 +278,10 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 		argv := append([]string{uv, "--no-config", "--no-progress"}, args...)
 		// Resolver and installer diagnostics can include URLs supplied in
 		// a rejected lock. Record the step names and typed results instead.
+		if req.BuildRunning != nil {
+			req.BuildRunning(true)
+			defer req.BuildRunning(false)
+		}
 		reading, err := c.exec(ctx, argv, stage, env, nil, nil, network, req.OOMScoreAdj,
 			req.BackgroundRAM, io.Discard, filepath.Join(stage, stepFile), nil, "")
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
@@ -462,7 +470,7 @@ func (c *Cache) cleanPublicBuild(ctx context.Context, dir string) error {
 	if err := c.settle(ctx, dir, true, io.Discard); err != nil {
 		return err
 	}
-	return os.RemoveAll(dir)
+	return removeBuildStage(dir)
 }
 
 // RecoverBuilds runs before the worker can accept launches or start prewarm.

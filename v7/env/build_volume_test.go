@@ -1,0 +1,60 @@
+//go:build darwin || linux
+
+package env
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"syscall"
+	"testing"
+)
+
+func TestIsolatedStagingCannotExceedDiskBudget(t *testing.T) {
+	if !buildVolumeAvailable() {
+		t.Skip("the worker account lacks the bounded staging tools")
+	}
+	stage := t.TempDir()
+	work, err := mountBuildVolume(t.Context(), stage, 96<<20)
+	t.Cleanup(func() {
+		if err := removeBuildStage(stage); err != nil {
+			t.Error(err)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Several files cross the budget in one burst, with no intervening disk sample.
+	block := make([]byte, 1<<20)
+	var total int
+	var full bool
+	for i := range 128 {
+		err = os.WriteFile(filepath.Join(work, fmt.Sprint(i)), block, 0600)
+		if errors.Is(err, syscall.ENOSPC) {
+			full = true
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		total += len(block)
+	}
+	if !full || total == 0 || total > 96<<20 {
+		t.Fatalf("bounded volume accepted %d bytes, disk full=%v", total, full)
+	}
+}
+
+func TestIsolatedPublishRejectsOversizedSparseFile(t *testing.T) {
+	image := t.TempDir()
+	name := filepath.Join(image, "sparse")
+	if err := os.WriteFile(name, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(name, isolatedStagingBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := isolatedPublishBytes(t.Context(), image); err == nil {
+		t.Fatal("copy admitted a file larger than the staging budget")
+	}
+}

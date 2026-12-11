@@ -1098,3 +1098,23 @@ func TestExtensionPrewarmsBothNamedImagesBeforeGrant(t *testing.T) {
 		t.Fatalf("eviction must withdraw the grant, start=%+v prewarm=%+v", st, prep)
 	}
 }
+
+func TestSourceRecipePrefersColdIsolatedWorker(t *testing.T) {
+	legacy := node("legacy", 8, 32)
+	capable := node("capable", 8, 32)
+	capable.Inventory.IsolatedEnvironmentBuilds, capable.Prewarm = "ready", true
+	j := cpuJob("source recipe", 2, 4)
+	j.Ephemeral = true
+	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "ordinary", ImageKey: "isolated"}
+	p := planChecked(t, snapshot([]contract.MachineView{legacy, capable}, j))
+	if st, prep := startOf(p, j.ID), p.Prewarm[capable.ID]; st != nil || prep == nil || prep.Key != "isolated" {
+		t.Fatalf("must request the isolated image first: start=%+v preparation=%+v", st, prep)
+	}
+	capable.Ready = []string{"isolated"}
+	if st := startOf(planChecked(t, snapshot([]contract.MachineView{legacy, capable}, j)), j.ID); st == nil || st.Machine != capable.ID {
+		t.Fatalf("must use the prepared image: %+v", st)
+	}
+	if st := startOf(planChecked(t, snapshot([]contract.MachineView{legacy}, j)), j.ID); st == nil || st.Machine != legacy.ID {
+		t.Fatalf("standalone older worker should retain its ordinary route: %+v", st)
+	}
+}
