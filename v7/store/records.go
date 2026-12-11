@@ -45,6 +45,8 @@ type Job struct {
 	// StartWait is since when a production job's relative start window waits
 	// for room or for a release it caused; StartBy moves on meanwhile.
 	StartWait *time.Time `json:"start_wait,omitempty"`
+	// ReplacementRelease keeps a reclaim guarded after its attempt leaves the live ledger.
+	ReplacementRelease *ReplacementRelease `json:"replacement_release,omitempty"`
 
 	FinishedAt  *time.Time `json:"finished_at,omitempty"`
 	CancelledAt *time.Time `json:"cancelled_at,omitempty"`
@@ -132,6 +134,7 @@ type Attempt struct {
 	Reported          bool                         `json:"reported,omitempty"` // a check-in has listed it
 	App               *AppProgress                 `json:"-"`                  // volatile: the job's newest progress report, never stored
 	Stop              *StopOrder                   `json:"stop,omitempty"`
+	ReleaseBy         time.Time                    `json:"release_by,omitzero"` // deadline of the first observed or ordered stop
 	Outcome           contract.Outcome             `json:"outcome,omitempty"`
 	Cause             *contract.Cause              `json:"cause,omitempty"`
 	Released          bool                         `json:"released,omitempty"`
@@ -145,6 +148,9 @@ type Attempt struct {
 	PeakSamples       map[string]uint64            `json:"peak_samples,omitempty"`
 	MemoryAtStop      *contract.MemoryStopReading  `json:"memory_at_stop,omitempty"`
 	WorkerStop        contract.StopCause           `json:"worker_stop,omitempty"`
+	WorkerStopAt      time.Time                    `json:"worker_stop_at,omitzero"` // first queue observation of a worker-local stop
+	WorkerStopGrace   time.Duration                `json:"worker_stop_grace,omitempty"`
+	Replacement       *ReplacementStop             `json:"replacement,omitempty"` // placement hold survives changes to Stop
 }
 
 // Live reports whether the attempt may still hold its machine.
@@ -162,6 +168,20 @@ type StopOrder struct {
 	For          string             `json:"for,omitempty"`
 	Kill         bool               `json:"kill,omitempty"`
 	RAMAtReserve bool               `json:"ram_at_reserve,omitempty"` // a planner memory move used a measured RAM shortage
+}
+
+// ReplacementStop ties a waiting job's cutoff to a live attempt.
+type ReplacementStop struct {
+	For   string    `json:"for"`
+	Until time.Time `json:"until"`
+}
+
+// ReplacementRelease preserves the cutoff and the sample floor after exact release.
+type ReplacementRelease struct {
+	Ref         contract.AttemptRef `json:"ref"`
+	Machine     string              `json:"machine"`
+	SampleAfter time.Time           `json:"sample_after"`
+	Until       time.Time           `json:"until"`
 }
 
 // Submission binds (project, submission_key) to one job, or reserves the key

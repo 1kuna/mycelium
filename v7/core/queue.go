@@ -96,16 +96,15 @@ type Queue struct {
 
 // machine is one machine's durable record plus its live, volatile state.
 type machine struct {
-	rec         store.Machine
-	sample      contract.Sample
-	lastSeen    time.Time // zero: not heard from since the queue opened
-	period      time.Duration
-	gaps        []time.Duration
-	ready       []string
-	cached      []string
-	workerStops map[contract.AttemptRef]bool
-	reported    int // attempts listed by the last check-in
-	lost        bool
+	rec      store.Machine
+	sample   contract.Sample
+	lastSeen time.Time // zero: not heard from since the queue opened
+	period   time.Duration
+	gaps     []time.Duration
+	ready    []string
+	cached   []string
+	reported int // attempts listed by the last check-in
+	lost     bool
 
 	custodyIncomplete bool // the worker can report exact custody but cannot accept starts
 
@@ -269,7 +268,23 @@ func (q *Queue) load() error {
 			}
 			q.pieces[id] = out
 		}
-		if err := tx.Attempts("live=1", nil, func(a *store.Attempt) error { q.attempts[store.AttemptID(a.Ref)] = a; return nil }); err != nil {
+		if err := tx.Attempts("live=1", nil, func(a *store.Attempt) error {
+			// Older records have no measured window. Use the idle allowance
+			// so their forecasts also stay fixed after the queue opens.
+			if a.ReleaseBy.IsZero() {
+				switch {
+				case !a.WorkerStopAt.IsZero():
+					a.ReleaseBy = a.WorkerStopAt.Add(a.WorkerStopGrace + 3*idlePeriod)
+				case a.Stop != nil:
+					a.ReleaseBy = a.Stop.At.Add(a.Stop.Grace + 3*idlePeriod)
+				}
+				if r := a.Replacement; r != nil && r.Until.Before(a.ReleaseBy) {
+					a.ReleaseBy = r.Until
+				}
+			}
+			q.attempts[store.AttemptID(a.Ref)] = a
+			return nil
+		}); err != nil {
 			return err
 		}
 		if err := tx.Scan(store.Machines, "", nil, func(_ string, data []byte) error {
@@ -484,6 +499,11 @@ func (w *txn) commit() error {
 	q := w.q
 	if len(w.jobs)+len(w.attempts)+len(w.machines)+len(w.extra)+len(w.obs)+len(w.see)+len(w.usage) == 0 {
 		return nil
+	}
+	for _, a := range w.attempts {
+		if a.Released && a.Replacement != nil && w.now.Before(a.Replacement.Until) {
+			w.holdReplacementRelease(a)
+		}
 	}
 	_, err := q.db.Write(func(tx *store.Tx) error {
 		for _, id := range w.order {

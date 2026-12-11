@@ -706,6 +706,101 @@ func TestUnconfirmedCustodyKeepsItsCardWithoutFencingRelease(t *testing.T) {
 	}
 }
 
+func TestProductionPlansAroundOverdueXPUStop(t *testing.T) {
+	m := node("a", 32, 128, card{"xpu:0", "xpu", 32}, card{"xpu:1", "xpu", 32})
+	m.Allowance = 15 * time.Second
+	hung := cardJob("hung", "xpu", 1, 2, 8, 20)
+	run(&m, &hung, t0.Add(-time.Hour), "xpu:0")
+	hung.State = contract.StateStopping
+	hung.Running.Stopping, hung.Running.ReleaseBy = true, t0.Add(2*m.Allowance)
+	m.Running[0] = *hung.Running
+	other := cardJob("other", "xpu", 1, 2, 8, 20)
+	run(&m, &other, t0.Add(-time.Hour), "xpu:1")
+	prod := cardJob("prod", "xpu", 1, 2, 8, 20)
+	prod.Class = "production"
+	s := snapshot([]contract.MachineView{m}, hung, other, prod)
+	releaseBy := t0.Add(2 * m.Allowance)
+
+	s.Now = releaseBy.Add(-time.Nanosecond)
+	p := planChecked(t, s)
+	if r := p.Reasons[prod.ID]; r.Code != contract.ReasonReleasing || r.By == nil || !r.By.Equal(releaseBy) || len(p.Stops) != 0 || len(p.Starts) != 0 {
+		t.Fatalf("before the forecast: reason %+v, starts %+v, stops %+v", r, p.Starts, p.Stops)
+	}
+
+	s.Now = releaseBy
+	p = planChecked(t, s)
+	if len(p.Starts) != 0 || len(p.Stops) != 1 || p.Stops[0].Ref != other.Running.Ref ||
+		p.Stops[0].Cause != contract.StopPreempt || p.Stops[0].For != prod.ID {
+		t.Fatalf("at forecast expiry: starts %+v, stops %+v, reason %+v", p.Starts, p.Stops, p.Reasons[prod.ID])
+	}
+	if !slices.ContainsFunc(p.Fences, func(f contract.Fence) bool { return f.Head == prod.ID && f.Pool == "xpu:1" }) {
+		t.Fatalf("production should fence the other card: %+v", p.Fences)
+	}
+}
+
+func TestProductionTakesIdleRouteDespiteOverdueXPUStop(t *testing.T) {
+	fast := node("fast", 32, 128, card{"xpu:0", "xpu", 32})
+	fast.Allowance = 15 * time.Second
+	idle := node("idle", 32, 128, card{"xpu:0", "xpu", 32})
+	hung := cardJob("hung", "xpu", 1, 2, 8, 20)
+	known(&hung, fast.ID, 0, time.Hour, time.Minute, 1)
+	run(&fast, &hung, t0.Add(-time.Hour), "xpu:0")
+	hung.State = contract.StateStopping
+	hung.Running.Stopping, hung.Running.ReleaseBy = true, t0.Add(2*fast.Allowance)
+	fast.Running[0] = *hung.Running
+	prod := cardJob("prod", "xpu", 1, 2, 8, 20)
+	prod.Class = "production"
+	known(&prod, fast.ID, 0, time.Minute, time.Second, 1)
+	known(&prod, idle.ID, 0, time.Hour, time.Minute, 1)
+	s := snapshot([]contract.MachineView{fast, idle}, hung, prod)
+	s.Now = t0.Add(16 * time.Minute)
+	p := planChecked(t, s)
+	if st := startOf(p, prod.ID); st == nil || st.Machine != idle.ID || len(p.Stops) != 0 {
+		t.Fatalf("want start on idle route: start %+v, stops %+v, reason %+v", st, p.Stops, p.Reasons[prod.ID])
+	}
+}
+
+func TestProductionReplacesOneHolderAtATimeForShardedRoute(t *testing.T) {
+	m := node("a", 32, 128, card{"xpu:0", "xpu", 24}, card{"xpu:1", "xpu", 24}, card{"xpu:2", "xpu", 24}, card{"xpu:3", "xpu", 24})
+	m.Allowance = 3 * time.Second
+	stalled := cardJob("stalled", "xpu", 2, 2, 8, 20)
+	stalled.Variants[0].Shardable = true
+	run(&m, &stalled, t0.Add(-time.Hour), "xpu:0", "xpu:1")
+	stalled.State = contract.StateStopping
+	stalled.Running.Stopping, stalled.Running.ReleaseBy = true, t0.Add(-time.Minute)
+	m.Running[0] = *stalled.Running
+	a, b := cardJob("a", "xpu", 1, 2, 8, 20), cardJob("b", "xpu", 1, 2, 8, 20)
+	run(&m, &a, t0.Add(-time.Hour), "xpu:2")
+	run(&m, &b, t0.Add(-time.Hour), "xpu:3")
+	prod := cardJob("prod", "xpu", 2, 2, 8, 40)
+	prod.Class, prod.Variants[0].Shardable = "production", true
+	s := snapshot([]contract.MachineView{m}, stalled, a, b, prod)
+	p := planChecked(t, s)
+	if len(p.Stops) != 1 || !p.Stops[0].Replacement || p.Stops[0].For != prod.ID || len(p.Starts) != 0 {
+		t.Fatalf("sharded replacement should begin with one stop: stops %+v, starts %+v", p.Stops, p.Starts)
+	}
+}
+
+func TestProductionReplacesOverdueInteractiveStopOnAnotherHost(t *testing.T) {
+	original := node("a", 32, 128, card{"xpu:0", "xpu", 24})
+	other := node("b", 32, 128, card{"xpu:0", "xpu", 24})
+	original.Allowance, other.Allowance = 3*time.Second, 3*time.Second
+	server := cardJob("server", "xpu", 1, 2, 8, 20)
+	server.Class = "interactive"
+	run(&original, &server, t0.Add(-time.Hour), "xpu:0")
+	server.State = contract.StateStopping
+	server.Running.Stopping, server.Running.ReleaseBy = true, t0.Add(-time.Minute)
+	original.Running[0] = *server.Running
+	batch := cardJob("batch", "xpu", 1, 2, 8, 20)
+	run(&other, &batch, t0.Add(-time.Hour), "xpu:0")
+	prod := cardJob("prod", "xpu", 1, 2, 8, 20)
+	prod.Class = "production"
+	p := planChecked(t, snapshot([]contract.MachineView{original, other}, server, batch, prod))
+	if len(p.Stops) != 1 || p.Stops[0].Ref != batch.Running.Ref || !p.Stops[0].Replacement {
+		t.Fatalf("another host should supply a replacement for the overdue stop: %+v", p.Stops)
+	}
+}
+
 // MY-30: making room picks the fewest stops across every card the
 // beneficiary can use. Two measured 8 GiB holders share cuda:0 and one
 // measured 16 GiB holder is on cuda:1; a 20 GiB production job can use

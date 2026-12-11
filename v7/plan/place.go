@@ -101,7 +101,7 @@ func (p *pass) place(j *job) {
 		p.start(j, b, why)
 		return
 	}
-	if p.makeRoom(j, open, wait) {
+	if p.makeRoom(j, routes, open, wait) {
 		return
 	}
 	if len(wait) > 0 {
@@ -379,8 +379,8 @@ func gib(b int64) string { return fmt.Sprintf("%.1f GiB", float64(b)/(1<<30)) }
 // them would make it fit (memory v2 R2); higher-ranked work moves resumable
 // lower-ranked work; and portable work leaves the one machine that can run
 // a waiting job (MY-18, MY-26). It prefers the host whose release costs
-// least, and counts attempts already stopping as room on its way.
-func (p *pass) makeRoom(j *job, open, wait []*route) bool {
+// least, and counts attempts still within their release forecast as room on its way.
+func (p *pass) makeRoom(j *job, routes, open, wait []*route) bool {
 	onlyOne := p.machinesFor(j) == 1
 	type option struct {
 		r       *route
@@ -389,11 +389,11 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 		cost    time.Duration
 	}
 	var best *option
+	pending := (*holder).releasing
 	for _, r := range open {
 		if r.fence != nil || r.startable() {
 			continue
 		}
-		pending := (*holder).releasing
 		var cands []*holder
 		var causes []contract.StopCause
 		for _, h := range r.m.holders {
@@ -401,7 +401,13 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 				cands, causes = append(cands, h), append(causes, c)
 			}
 		}
-		victims, ok := r.m.release(r, pending, stopOrder(cands))
+		var victims []*holder
+		var ok bool
+		if len(cands) == 0 {
+			_, ok = r.m.fit(r, pending)
+		} else {
+			victims, ok = r.m.release(r, pending, stopOrder(cands))
+		}
 		if !ok {
 			continue
 		}
@@ -420,19 +426,68 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 	if best == nil {
 		return false
 	}
-	var grace time.Duration
-	for i, h := range best.victims {
-		grace = max(grace, p.stop(h, best.causes[i], j.v.ID))
+	replacing := len(best.victims) > 0 && j.v.Class == "production" &&
+		(!j.v.ReplacementUntil.IsZero() || slices.ContainsFunc(routes, overdueRoute))
+	if replacing && len(best.victims) > 1 {
+		best.victims = best.victims[:1]
 	}
-	for _, h := range best.r.m.holders {
-		if h.releasing() && h.job != nil && h.a != nil {
-			grace = max(grace, p.grace(h.a, h.job.v))
-		}
+	for i, h := range best.victims {
+		p.stop(h, best.causes[i], j.v.ID, replacing)
 	}
 	r := best.r
-	r.devices, _ = r.m.fit(r, (*holder).releasing)
-	p.head(j, r, contract.ReasonReleasing, p.now.Add(grace+r.m.v.Allowance), false, (*holder).releasing, "")
+	cards, fits := r.m.fit(r, pending)
+	if !fits {
+		return false // the rest of this route still needs room
+	}
+	r.devices = cards
+	var by time.Time
+	for _, h := range r.m.holders {
+		if !h.releasing() {
+			continue
+		}
+		forecast := h.releaseBy
+		if forecast.IsZero() {
+			forecast = p.soon(r.m)
+			if h.job != nil {
+				forecast = p.releaseBy(h.a, h.job.v, r.m.v.Allowance)
+			}
+		}
+		by = maxTime(by, forecast)
+	}
+	p.head(j, r, contract.ReasonReleasing, by, false, pending, "")
 	return true
+}
+
+// overdueRoute identifies a replacement even while the original host is
+// short on RAM. Admission and reclaim still require measured fit on the
+// selected route.
+func overdueRoute(r *route) bool {
+	m := r.m
+	if !m.overdueStops || r.ruled != "" || r.fence != nil || r.missing != nil || m.disk < r.scratch ||
+		r.block != nil && r.block.Code != contract.ReasonWaitingForRoom {
+		return false
+	}
+	if m.block != nil && m.block.Code != contract.ReasonWaitingForRoom {
+		return false
+	}
+	g := func(h *holder) bool {
+		return h.releasing() || h.stopOverdue && !h.unconfirmedCustody()
+	}
+	if m.block != nil || m.slack("ram", g) < r.host {
+		live := 0
+		for _, d := range r.cands {
+			if d.off == "" && (d.pool != nil || d.d.Unified) {
+				live++
+			}
+		}
+		if live < r.width {
+			return false
+		}
+		_, ok := m.fitAfterHostRAM(r, g)
+		return ok
+	}
+	_, ok := m.fit(r, g)
+	return ok
 }
 
 // worthMoving: a move must cost less than waiting. Production never waits
@@ -475,7 +530,7 @@ func preemptsLower(class string) bool {
 // rank. Preemptive tiers and reclaimable backfill can make room immediately.
 // The repeat-stop guard gives displaced jobs time to recoup their move cost.
 func (p *pass) cause(j *job, h *holder, onlyOne bool) (contract.StopCause, bool) {
-	if h.stopping || h.a == nil || h.job == nil {
+	if h.stopping || h.a == nil || h.job == nil || p.now.Before(j.v.ReplacementUntil) {
 		return "", false
 	}
 	if h.a.Class == "production" && j.v.Class != "production" || p.guarded(h) {
@@ -572,8 +627,8 @@ func stopOrder(hs []*holder) []*holder {
 	return out
 }
 
-// stop sends an attempt down the move path and returns its grace.
-func (p *pass) stop(h *holder, cause contract.StopCause, forJob string) time.Duration {
+// stop sends an attempt down the move path.
+func (p *pass) stop(h *holder, cause contract.StopCause, forJob string, replacement bool) {
 	h.stopping = true
 	var jv *contract.JobView
 	if h.job != nil {
@@ -583,8 +638,9 @@ func (p *pass) stop(h *holder, cause contract.StopCause, forJob string) time.Dur
 	if cause == contract.StopMemory && !h.a.Resumable {
 		grace = 0
 	}
-	p.out.Stops = append(p.out.Stops, contract.Stop{Ref: h.a.Ref, Cause: cause, Save: h.a.Resumable, Grace: grace, For: forJob})
-	return grace
+	h.releaseBy = p.now.Add(grace + p.allowance(h.a.Machine))
+	p.out.Stops = append(p.out.Stops, contract.Stop{Ref: h.a.Ref, Cause: cause, Save: h.a.Resumable,
+		Grace: grace, For: forJob, Replacement: replacement})
 }
 
 // stopForMemory moves one started attempt at the RAM reserve when the
@@ -606,7 +662,7 @@ func (p *pass) stopForMemory() {
 			}
 		}
 		if len(on) > 0 {
-			p.stop(stopOrder(on)[0], contract.StopMemory, "")
+			p.stop(stopOrder(on)[0], contract.StopMemory, "", false)
 		}
 	}
 }
