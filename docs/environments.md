@@ -88,8 +88,9 @@ an eligible isolated route for the same variant. If the isolated staging or
 sandbox fails, the worker reports the reason, withdraws isolated build
 support until restart, and the queue can use ordinary preparation without
 charging the job a retry. An installer failure follows the normal build
-retry policy. Status and the worker log include a limited, redacted
-installer diagnostic.
+retry policy. Status and the worker log report a fixed diagnostic with a
+stable code, such as `hash_mismatch` or `git_fetch_failed`. The worker
+discards raw installer output after classification.
 
 ## Discover CPU targets from locks
 

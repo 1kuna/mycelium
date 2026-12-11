@@ -23,11 +23,11 @@ func (e failedPreparation) Prepare(context.Context, contract.EnvRequest) (contra
 
 func TestIsolatedPreparationFailureCheckin(t *testing.T) {
 	for _, tc := range []struct {
-		code, reason string
-		disable      bool
+		code, detail, reason string
+		disable              bool
 	}{
-		{contract.CauseEnvironmentBuildFailed, "isolated Python installer: a pinned dependency could not build", false},
-		{contract.CauseIsolatedBuildUnavailable, "isolated build sandbox: permission denied", true},
+		{contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticBackend, contract.BuildDiagnosticReason(contract.BuildDiagnosticBackend), false},
+		{contract.CauseIsolatedBuildUnavailable, contract.BuildDiagnosticStaging, "bounded staging requires fuse2fs on PATH", true},
 	} {
 		t.Run(tc.code, func(t *testing.T) {
 			var logged bytes.Buffer
@@ -38,7 +38,12 @@ func TestIsolatedPreparationFailureCheckin(t *testing.T) {
 			w := h.w
 			w.inventory.IsolatedEnvironmentBuilds = "ready"
 			w.isolatesBuilds, w.wheelViewsProven, w.sentInv = true, true, true
-			w.cfg.Envs = failedPreparation{cause: contract.Cause{Operation: "environment", Class: "host", Code: tc.code, Reason: tc.reason}}
+			reason := tc.reason
+			if !tc.disable {
+				reason = "private installer output"
+			}
+			w.cfg.Envs = failedPreparation{cause: contract.Cause{Operation: "environment", Class: "host", Code: tc.code,
+				DetailCode: tc.detail, Reason: reason}}
 			ctx, cancel := context.WithCancelCause(t.Context())
 			p := &preparation{key: "image", id: "request", ctx: ctx, cancel: cancel, done: make(chan struct{})}
 			w.buildEnvironment(ctx, p, contract.EnvironmentRecipe{Key: p.key, ImageKey: p.key}, 1)
@@ -51,10 +56,11 @@ func TestIsolatedPreparationFailureCheckin(t *testing.T) {
 				if report.Cause != nil || c.Inventory == nil || c.Inventory.IsolatedEnvironmentBuilds != tc.reason || !c.Inventory.WheelImages {
 					t.Fatalf("expected only isolated builds to be disabled, with no retry charge: report %+v, inventory %+v", report, c.Inventory)
 				}
-			} else if report.Cause == nil || report.Cause.Code != tc.code || report.Cause.Reason != tc.reason || !w.isolatesBuilds {
+			} else if report.Cause == nil || report.Cause.Code != tc.code || report.Cause.DetailCode != tc.detail ||
+				report.Cause.Reason != tc.reason || !w.isolatesBuilds {
 				t.Fatalf("expected a retryable build failure with the installer detail: %+v", report)
 			}
-			if got := logged.String(); !strings.Contains(got, tc.reason) || strings.Contains(got, "private installer output") {
+			if got := logged.String(); !strings.Contains(got, tc.detail+": "+tc.reason) || strings.Contains(got, "private installer output") {
 				t.Fatalf("expected only the public failure detail in the worker log: %q", got)
 			}
 		})

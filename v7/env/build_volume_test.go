@@ -14,8 +14,8 @@ import (
 )
 
 func TestIsolatedStagingCannotExceedDiskBudget(t *testing.T) {
-	if err := checkBuildVolumeDependencies(); err != nil {
-		t.Skip(err)
+	if reason := buildVolumeDependencyProblem(); reason != "" {
+		t.Skip(reason)
 	}
 	stage := t.TempDir()
 	work, err := mountBuildVolume(t.Context(), stage, 96<<20)

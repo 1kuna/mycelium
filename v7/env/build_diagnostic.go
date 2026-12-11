@@ -2,30 +2,20 @@ package env
 
 import (
 	"errors"
-	"net/url"
-	"regexp"
-	"slices"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"mycelium/v7/contract"
 )
 
-// The supervisor streams installer output and the build keeps only its tail.
-// Discard a leading partial line so a cut cannot expose part of a URL or
-// credential that the redactor would recognize in the complete line.
+// The installer may print arbitrary data. Keep a bounded tail in memory for
+// classification and discard it once the failure is classified.
 const installerOutputLimit = 4096
 
-type installerOutput struct {
-	tail      []byte
-	truncated bool
-}
+type installerOutput struct{ tail []byte }
 
 func (o *installerOutput) Write(p []byte) (int, error) {
 	n := len(p)
 	if drop := len(o.tail) + n - installerOutputLimit; drop > 0 {
-		o.truncated = true
 		if drop < len(o.tail) {
 			o.tail = o.tail[:copy(o.tail, o.tail[drop:])]
 		} else {
@@ -36,99 +26,49 @@ func (o *installerOutput) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-func (o *installerOutput) String() string {
-	s := string(o.tail)
-	if o.truncated {
-		_, s, _ = strings.Cut(s, "\n")
+func isolatedBuildFailure(code, detail string, err error) *contract.CauseError {
+	return &contract.CauseError{
+		Cause: contract.Cause{Operation: "environment", Class: "host", Code: code,
+			DetailCode: detail, Reason: contract.BuildDiagnosticReason(detail)},
+		Err: err,
 	}
-	return s
 }
 
-var (
-	diagnosticURL   = regexp.MustCompile("(?i)[a-z][a-z0-9+.-]*://[^\\s<>\"'`]+")
-	diagnosticPath  = regexp.MustCompile("(^|[\\s<>\"'`=(])(/[^\\s<>\"'`]+)")
-	diagnosticAuth  = regexp.MustCompile(`(?im)\b(?:(?:proxy-)?authorization|password|passwd|(?:access[-_ ]|api[-_ ]?|auth[-_ ])?token|api[-_ ]?key|client[-_ ]secret)\s*[:=][^\r\n]*|\b(?:bearer|basic)[ \t]+[a-z0-9+/._=-]{8,}`)
-	diagnosticColor = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
-)
-
-func buildDiagnostic(operation, detail string) string {
-	detail = diagnosticColor.ReplaceAllString(detail, "")
-	detail = strings.Map(func(r rune) rune {
-		if r == '\n' || r == '\r' || r == '\t' || !unicode.IsControl(r) {
-			return r
-		}
-		return -1
-	}, detail)
-	detail = diagnosticURL.ReplaceAllString(detail, "[URL]")
-	detail = diagnosticPath.ReplaceAllString(detail, "${1}[path]")
-	detail = diagnosticAuth.ReplaceAllString(detail, "[redacted]")
-	detail = strings.Join(strings.Fields(detail), " ")
-	if detail == "" {
-		return operation
-	}
-	result := operation + ": " + detail
-	if len(result) > installerOutputLimit {
-		end := installerOutputLimit - len("…")
-		for !utf8.RuneStart(result[end]) {
-			end--
-		}
-		result = result[:end] + "…"
-	}
-	return result
+func isolationSetupFailure(detail string, err error) *contract.CauseError {
+	return isolatedBuildFailure(contract.CauseIsolatedBuildUnavailable, detail, err)
 }
 
-func isolatedBuildFailure(code, reason string, err error) error {
-	return &contract.CauseError{Cause: contract.Cause{Operation: "environment", Class: "host", Code: code, Reason: reason}, Err: err}
-}
-
-func isolationSetupFailure(operation string, err error) error {
-	return isolatedBuildFailure(contract.CauseIsolatedBuildUnavailable, buildDiagnostic(operation, err.Error()), err)
-}
-
-func isolatedInstallerFailure(command string, err error, output string, files map[string][]byte) error {
-	operation, code := "uv "+command, contract.CauseEnvironmentBuildFailed
+func isolatedInstallerFailure(err error, output installerOutput) error {
 	var exit *buildStepExit
 	if !errors.As(err, &exit) || exit.exit.Cause != nil && !exit.exit.OOM {
-		// The runtime identifies faults it owns separately from the
-		// package manager's exit. Keep the normal retry for installer errors.
-		code, operation = contract.CauseIsolatedBuildUnavailable, "launch isolated "+operation
+		return isolationSetupFailure(contract.BuildDiagnosticSandbox, err)
 	}
-	detail := diagnosticURL.ReplaceAllString(err.Error()+"\n"+diagnosticColor.ReplaceAllString(output, ""), "[URL]")
-	detail = redactBuildCredentials(detail, files)
-	return isolatedBuildFailure(code, buildDiagnostic(operation, detail), err)
+	return isolatedBuildFailure(contract.CauseEnvironmentBuildFailed, installerDiagnostic(output.tail), err)
 }
 
-// uv or a build backend can print an index credential outside the URL it
-// came from. Remove credentials supplied in recipe URLs from the tail too.
-func redactBuildCredentials(detail string, files map[string][]byte) string {
-	var secrets []string
-	for _, data := range files {
-		for _, raw := range diagnosticURL.FindAllString(string(data), -1) {
-			u, parseErr := url.Parse(raw)
-			if parseErr != nil {
-				continue
-			}
-			if u.User != nil {
-				password, _ := u.User.Password()
-				secrets = append(secrets, u.User.Username(), password)
-			}
-			for key, values := range u.Query() {
-				if key != "rev" || !fullCommit.MatchString(u.Fragment) {
-					secrets = append(secrets, values...)
-				}
-			}
-		}
+// Output can select a fixed finding. Only a typed runtime fault can change
+// the worker's capability or the job's retry policy.
+func installerDiagnostic(output []byte) string {
+	text := strings.ToLower(string(output))
+	switch {
+	case strings.Contains(text, "hash mismatch"), strings.Contains(text, "hashes do not match"):
+		return contract.BuildDiagnosticHashMismatch
+	case strings.Contains(text, "no space left on device"), strings.Contains(text, "disk quota exceeded"):
+		return contract.BuildDiagnosticDiskLimit
+	case strings.Contains(text, "connection refused"), strings.Contains(text, "failed to connect"),
+		strings.Contains(text, "could not resolve host"), strings.Contains(text, "name resolution"),
+		strings.Contains(text, "error sending request"), strings.Contains(text, "network is unreachable"):
+		return contract.BuildDiagnosticNetwork
+	case strings.Contains(text, "git operation failed"), strings.Contains(text, "failed to fetch commit"),
+		strings.Contains(text, "fatal: fetch-pack:"):
+		return contract.BuildDiagnosticGit
+	case strings.Contains(text, "command not found"), strings.Contains(text, "executable not found"),
+		strings.Contains(text, "no such file or directory") && strings.Contains(text, "error: command"),
+		strings.Contains(text, "can't find rust compiler"):
+		return contract.BuildDiagnosticMissingTool
+	case strings.Contains(text, "build backend"), strings.Contains(text, "failed to build"):
+		return contract.BuildDiagnosticBackend
+	default:
+		return contract.BuildDiagnosticUnknown
 	}
-	var replacements []string
-	for _, value := range secrets {
-		if value != "" {
-			replacements = append(replacements, value, url.QueryEscape(value), url.PathEscape(value))
-		}
-	}
-	slices.SortFunc(replacements, func(a, b string) int { return len(b) - len(a) })
-	pairs := make([]string, 0, 2*len(replacements))
-	for _, value := range replacements {
-		pairs = append(pairs, value, "[redacted]")
-	}
-	return strings.NewReplacer(pairs...).Replace(detail)
 }

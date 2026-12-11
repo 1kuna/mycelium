@@ -126,7 +126,8 @@ infrastructure loss.
   and its state. A route needs its main and sidecar images ready before it
   can receive a grant. If a worker loses build isolation, the job can use
   ordinary preparation without spending a retry. If the installer fails,
-  `execution_cause.reason` carries the redacted diagnostic.
+  `execution_cause.detail_code` and `execution_cause.reason` give the
+  classified failure and its fixed explanation.
 - `memory_attempts[]`, one per attempt in order:
   - `memory_peak`: `host_gb`, `device_gb`, `pools_gb` per pool, and
     `combined_host_gb` on unified memory. Declare from these.

@@ -59,7 +59,8 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 			var cause *contract.CauseError
 			if kind == "bad hash" {
 				if !errors.As(err, &cause) || cause.Cause.Code != contract.CauseEnvironmentBuildFailed ||
-					!strings.Contains(strings.ToLower(cause.Cause.Reason), "hash mismatch") {
+					cause.Cause.DetailCode != contract.BuildDiagnosticHashMismatch ||
+					cause.Cause.Reason != contract.BuildDiagnosticReason(contract.BuildDiagnosticHashMismatch) {
 					t.Fatalf("expected the actual installer error without withdrawing isolation: %v (%+v)", err, cause)
 				}
 				return
@@ -71,6 +72,9 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 				t.Fatal(err)
 			}
 			c.Release(built.Key)
+			// A grant for a published image can activate it after the
+			// staging tools disappear. Only cold builds need those tools.
+			t.Setenv("PATH", t.TempDir())
 			warm, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: r, CacheOnly: true})
 			if err != nil || warm.Key != built.Key {
 				t.Fatalf("expected reuse of %s, got %s (%v)", built.Key, warm.Key, err)

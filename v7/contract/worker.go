@@ -203,6 +203,45 @@ const CauseEnvironmentBuildFailed = "environment_failed"
 // The worker withdraws the capability and settles the receipt without a job failure.
 const CauseIsolatedBuildUnavailable = "isolated_build_unavailable"
 
+const (
+	BuildDiagnosticHashMismatch = "hash_mismatch"
+	BuildDiagnosticNetwork      = "registry_unreachable"
+	BuildDiagnosticBackend      = "build_backend_failed"
+	BuildDiagnosticMissingTool  = "build_tool_unavailable"
+	BuildDiagnosticDiskLimit    = "build_disk_limit"
+	BuildDiagnosticGit          = "git_fetch_failed"
+	BuildDiagnosticSandbox      = "build_sandbox_unavailable"
+	BuildDiagnosticStaging      = "build_staging_unavailable"
+	BuildDiagnosticIntegrity    = "build_image_verification_failed"
+	BuildDiagnosticUnknown      = "build_failure_unknown"
+)
+
+// BuildDiagnosticReason is the public description of an isolated build finding.
+func BuildDiagnosticReason(code string) string {
+	switch code {
+	case BuildDiagnosticHashMismatch:
+		return "a dependency hash did not match the lock"
+	case BuildDiagnosticNetwork:
+		return "the installer could not reach a package registry or download server"
+	case BuildDiagnosticBackend:
+		return "the Python build backend failed while preparing a dependency"
+	case BuildDiagnosticMissingTool:
+		return "a required build tool is unavailable"
+	case BuildDiagnosticDiskLimit:
+		return "the isolated build exceeded its staging disk limit"
+	case BuildDiagnosticGit:
+		return "the installer could not fetch a locked Git dependency"
+	case BuildDiagnosticSandbox:
+		return "the worker could not start the isolated build sandbox"
+	case BuildDiagnosticStaging:
+		return "the worker could not prepare bounded staging for isolated builds"
+	case BuildDiagnosticIntegrity:
+		return "the built Python image failed verification"
+	default:
+		return "the isolated environment build failed for an unknown reason"
+	}
+}
+
 type DirectiveAction string
 
 const (

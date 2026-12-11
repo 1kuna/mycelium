@@ -85,7 +85,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	if err == nil {
 		w.cfg.Envs.Release(act.Key)
 	}
-	var detail string
+	var detail, detailCode string
 	w.mu.Lock()
 	w.preparation = nil
 	if cancellation := context.Cause(ctx); err != nil && !errors.Is(cancellation, context.Canceled) {
@@ -104,9 +104,14 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 			report.Detail = "waiting for the environment cache to become available"
 		case recipe.IsolatedImage() && failure.Code == contract.CauseIsolatedBuildUnavailable:
 			report.Detail = failure.Reason
+			detailCode = failure.DetailCode
 			w.isolatesBuilds = false
 			w.inventory.IsolatedEnvironmentBuilds, w.sentInv = report.Detail, false
 		default:
+			if recipe.IsolatedImage() {
+				failure.DetailCode = cmp.Or(failure.DetailCode, contract.BuildDiagnosticUnknown)
+				failure.Reason = contract.BuildDiagnosticReason(failure.DetailCode)
+			}
 			report.Detail = cmp.Or(failure.Reason, "environment build failed; check the lock and worker's package tools")
 			failure.Operation, failure.Code, failure.Reason = "environment", contract.CauseEnvironmentBuildFailed, report.Detail
 			report.Cause = failure
@@ -116,9 +121,15 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		}
 		w.prepFailures[p.key] = report
 		detail = report.Detail
+		if report.Cause != nil {
+			detailCode = report.Cause.DetailCode
+		}
 	}
 	w.mu.Unlock()
 	if recipe.IsolatedImage() && detail != "" {
+		if detailCode != "" {
+			detail = detailCode + ": " + detail
+		}
 		log.Printf("worker: isolated environment %s: %s", p.key, detail)
 	}
 	w.poke()

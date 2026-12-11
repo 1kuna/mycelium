@@ -183,6 +183,7 @@ type Cause struct {
 	Operation    string `json:"operation"`
 	Class        string `json:"class"`
 	Code         string `json:"code,omitempty"`
+	DetailCode   string `json:"detail_code,omitempty"`    // classified detail, independent of the retry policy in Code
 	ExitCode     *int   `json:"exit_code,omitempty"`      // the command's own code, with class command_exit (r6.77's shape)
 	Reason       string `json:"reason,omitempty"`         // what happened, for people (r6.77's shape): a memory stop names its pool and bytes
 	RAMAtReserve bool   `json:"ram_at_reserve,omitempty"` // a worker memory stop used a measured RAM shortage

@@ -130,16 +130,29 @@ func (c *Cache) hasIsolatedBuildRuntime() bool {
 	return c.project != nil && ok && runner.IsolatesBuilds()
 }
 
+func (c *Cache) isolatedBuildPrerequisite(checkStaging bool) *contract.CauseError {
+	if !c.hasIsolatedBuildRuntime() {
+		cause := isolationSetupFailure(contract.BuildDiagnosticSandbox, nil)
+		cause.Cause.Reason = "worker has no isolated build runtime"
+		return cause
+	}
+	if checkStaging {
+		if reason := buildVolumeDependencyProblem(); reason != "" {
+			cause := isolationSetupFailure(contract.BuildDiagnosticStaging, nil)
+			cause.Cause.Reason = reason
+			return cause
+		}
+	}
+	return nil
+}
+
 // IsolatedBuildStatus is empty when the runtime and staging storage passed.
 func (c *Cache) IsolatedBuildStatus(ctx context.Context) string {
-	if !c.hasIsolatedBuildRuntime() {
-		return "worker has no isolated build runtime"
-	}
-	if err := checkBuildVolumeDependencies(); err != nil {
-		return err.Error()
+	if failure := c.isolatedBuildPrerequisite(true); failure != nil {
+		return failure.Cause.Reason
 	}
 	if err := c.probeBuildVolume(ctx); err != nil {
-		return buildDiagnostic("worker has no bounded staging for isolated builds", err.Error())
+		return contract.BuildDiagnosticReason(contract.BuildDiagnosticStaging)
 	}
 	return ""
 }
@@ -299,11 +312,9 @@ func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRe
 	case recipe.LockedWheels():
 		return c.prepareLockedWheels(ctx, r)
 	case recipe.IsolatedImage():
-		if !c.hasIsolatedBuildRuntime() {
-			return contract.Activation{}, environmentNotReady("isolated environment builds are unavailable")
-		}
-		if err := checkBuildVolumeDependencies(); err != nil {
-			return contract.Activation{}, environmentNotReady(err.Error())
+		// A cache-only activation uses a published image and needs no build volume.
+		if failure := c.isolatedBuildPrerequisite(!r.CacheOnly); failure != nil {
+			return contract.Activation{}, failure
 		}
 		cache, err := c.isolatedImageCache(recipe)
 		if err != nil {

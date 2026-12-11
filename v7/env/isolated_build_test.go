@@ -38,32 +38,45 @@ func TestUVSourceLocksSelectProjectImages(t *testing.T) {
 }
 
 func TestIsolatedInstallerDiagnostic(t *testing.T) {
-	lock := map[string][]byte{"requirements.txt": []byte("fixture @ https://user:lock%2Bpassword@example.invalid/source.tar.gz?sig=signed-value\n")}
 	var output installerOutput
 	output.Write([]byte("https://user:" + strings.Repeat("x", installerOutputLimit)))
 	output.Write([]byte("partial-credential@example.invalid/\nfailed to build fixture from https://example.invalid/hidden-path?token=remote-value\n"))
-	output.Write([]byte("backend stderr: lock+password signed-value\nAuthorization: Bearer header-value\nopen /private/worker/file: permission denied"))
-	err := isolatedInstallerFailure("sync", &buildStepExit{contract.Exit{Code: 1}}, output.String(), lock)
+	output.Write([]byte("open '/private/worker/customer project/report.fixture': permission denied\nopaque-customer-token-fixture"))
+	if n := len(output.tail); n != installerOutputLimit {
+		t.Fatalf("installer output tail has %d bytes", n)
+	}
+	err := isolatedInstallerFailure(&buildStepExit{contract.Exit{Code: 1}}, output)
 	var cause *contract.CauseError
-	if !errors.As(err, &cause) || cause.Cause.Code != contract.CauseEnvironmentBuildFailed {
-		t.Fatalf("installer exit should keep its build retry: %v", err)
+	if !errors.As(err, &cause) || cause.Cause.Code != contract.CauseEnvironmentBuildFailed ||
+		cause.Cause.DetailCode != contract.BuildDiagnosticBackend ||
+		cause.Cause.Reason != "the Python build backend failed while preparing a dependency" {
+		t.Fatalf("expected only the fixed backend diagnostic, got %v (%+v)", err, cause)
 	}
-	reason := cause.Cause.Reason
-	if len(reason) > installerOutputLimit || !strings.Contains(reason, "failed to build fixture") || !strings.Contains(reason, "permission denied") {
-		t.Errorf("wanted bounded installer error, got %q", reason)
-	}
-	for _, secret := range []string{"partial-credential", "lock+password", "signed-value", "hidden-path", "remote-value", "header-value", "/private/worker", "\n"} {
-		if strings.Contains(reason, secret) {
-			t.Errorf("failure detail includes %q: %q", secret, reason)
-		}
-	}
-
-	err = isolatedInstallerFailure("sync", &buildStepExit{contract.Exit{
+	err = isolatedInstallerFailure(&buildStepExit{contract.Exit{
 		Code: 125, Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "launcher_failed"},
-	}}, "bwrap: failed to create a namespace", nil)
+	}}, output)
 	if !errors.As(err, &cause) || cause.Cause.Code != contract.CauseIsolatedBuildUnavailable ||
-		!strings.Contains(cause.Cause.Reason, "failed to create a namespace") {
+		cause.Cause.DetailCode != contract.BuildDiagnosticSandbox ||
+		cause.Cause.Reason != contract.BuildDiagnosticReason(contract.BuildDiagnosticSandbox) {
 		t.Errorf("expected an isolated capability failure: %v (%+v)", err, cause)
+	}
+}
+
+func TestIsolatedInstallerDiagnosticCodes(t *testing.T) {
+	for _, tc := range []struct{ output, code string }{
+		{"Hash mismatch for fixture", contract.BuildDiagnosticHashMismatch},
+		{"error sending request for a package", contract.BuildDiagnosticNetwork},
+		{"error: command 'cc' failed: No such file or directory", contract.BuildDiagnosticMissingTool},
+		{"No space left on device", contract.BuildDiagnosticDiskLimit},
+		{"Failed to download and build fixture\nGit operation failed", contract.BuildDiagnosticGit},
+		{"opaque-customer-token-fixture", contract.BuildDiagnosticUnknown},
+	} {
+		err := isolatedInstallerFailure(&buildStepExit{contract.Exit{Code: 1}}, installerOutput{tail: []byte(tc.output)})
+		var cause *contract.CauseError
+		if !errors.As(err, &cause) || cause.Cause.Code != contract.CauseEnvironmentBuildFailed ||
+			cause.Cause.DetailCode != tc.code || cause.Cause.Reason != contract.BuildDiagnosticReason(tc.code) {
+			t.Errorf("expected fixed diagnostic %s, got %v (%+v)", tc.code, err, cause)
+		}
 	}
 }
 
