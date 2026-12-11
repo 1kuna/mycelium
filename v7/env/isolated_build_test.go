@@ -3,10 +3,82 @@ package env
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"mycelium/v7/contract"
 )
+
+func sourceLockFixture(t *testing.T, kind string) contract.EnvironmentRecipe {
+	t.Helper()
+	r := contract.EnvironmentRecipe{Backend: "uv", LockFile: "uv.lock", Python: "3.12", Files: map[string][]byte{}}
+	for _, name := range []string{"pyproject.toml", "uv.lock"} {
+		data, err := os.ReadFile(filepath.Join("testdata", "uv-locks", kind, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Files[name] = data
+	}
+	return r
+}
+
+func TestUVSourceLocksSelectProjectImages(t *testing.T) {
+	// These locks were produced by uv lock from the adjacent manifests.
+	for _, kind := range []string{"direct", "registry", "git"} {
+		t.Run(kind, func(t *testing.T) {
+			r := sourceLockFixture(t, kind)
+			first := isolatedImageKey(r, "project-a")
+			if first == "" || first != isolatedImageKey(r, "project-a") || first == isolatedImageKey(r, "project-b") {
+				t.Fatalf("expected a reusable project-scoped image key, got %q", first)
+			}
+		})
+	}
+}
+
+func TestIsolatedInstallerDiagnostic(t *testing.T) {
+	var output installerOutput
+	output.Write([]byte("https://user:" + strings.Repeat("x", installerOutputLimit)))
+	output.Write([]byte("partial-credential@example.invalid/\nfailed to build fixture from https://example.invalid/hidden-path?token=remote-value\n"))
+	output.Write([]byte("open '/private/worker/customer project/report.fixture': permission denied\nopaque-customer-token-fixture"))
+	if n := len(output.tail); n != installerOutputLimit {
+		t.Fatalf("installer output tail has %d bytes", n)
+	}
+	err := isolatedInstallerFailure(&buildStepExit{contract.Exit{Code: 1}}, output)
+	var cause *contract.CauseError
+	if !errors.As(err, &cause) || cause.Cause.Code != contract.CauseEnvironmentBuildFailed ||
+		cause.Cause.DetailCode != contract.BuildDiagnosticBackend ||
+		cause.Cause.Reason != "the Python build backend failed while preparing a dependency" {
+		t.Fatalf("expected only the fixed backend diagnostic, got %v (%+v)", err, cause)
+	}
+	err = isolatedInstallerFailure(&buildStepExit{contract.Exit{
+		Code: 125, Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "launcher_failed"},
+	}}, output)
+	if !errors.As(err, &cause) || cause.Cause.Code != contract.CauseIsolatedBuildUnavailable ||
+		cause.Cause.DetailCode != contract.BuildDiagnosticSandbox ||
+		cause.Cause.Reason != contract.BuildDiagnosticReason(contract.BuildDiagnosticSandbox) {
+		t.Errorf("expected an isolated capability failure: %v (%+v)", err, cause)
+	}
+}
+
+func TestIsolatedInstallerDiagnosticCodes(t *testing.T) {
+	for _, tc := range []struct{ output, code string }{
+		{"Hash mismatch for fixture", contract.BuildDiagnosticHashMismatch},
+		{"error sending request for a package", contract.BuildDiagnosticNetwork},
+		{"error: command 'cc' failed: No such file or directory", contract.BuildDiagnosticMissingTool},
+		{"No space left on device", contract.BuildDiagnosticDiskLimit},
+		{"Failed to download and build fixture\nGit operation failed", contract.BuildDiagnosticGit},
+		{"opaque-customer-token-fixture", contract.BuildDiagnosticUnknown},
+	} {
+		err := isolatedInstallerFailure(&buildStepExit{contract.Exit{Code: 1}}, installerOutput{tail: []byte(tc.output)})
+		var cause *contract.CauseError
+		if !errors.As(err, &cause) || cause.Cause.Code != contract.CauseEnvironmentBuildFailed ||
+			cause.Cause.DetailCode != tc.code || cause.Cause.Reason != contract.BuildDiagnosticReason(tc.code) {
+			t.Errorf("expected fixed diagnostic %s, got %v (%+v)", tc.code, err, cause)
+		}
+	}
+}
 
 func TestPublicFrozenRequirementsShareAnImage(t *testing.T) {
 	r := pythonRequirements("example==1 --hash=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n")

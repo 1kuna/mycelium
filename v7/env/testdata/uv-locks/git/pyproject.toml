@@ -1,0 +1,5 @@
+[project]
+name = "environment-fixture"
+version = "0.0.0"
+requires-python = ">=3.12,<3.13"
+dependencies = ["docopt @ git+https://github.com/docopt/docopt.git@8fea867d4220f1095dae9d6264ec5aa4031fb712"]

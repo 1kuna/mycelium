@@ -11,7 +11,7 @@ import (
 
 const hdiutil = "/usr/bin/hdiutil"
 
-func checkBuildVolumeDependencies() error { return nil }
+func buildVolumeDependencyProblem() string { return "" }
 
 func createBuildVolume(ctx context.Context, stage, work string, bytes uint64) error {
 	image := filepath.Join(stage, "staging.dmg")

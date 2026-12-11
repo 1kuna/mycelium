@@ -403,6 +403,38 @@ func TestPreparationTimeoutSpendsOneRetry(t *testing.T) {
 	}
 }
 
+func TestUnavailableIsolatedBuildReplansOrdinaryPreparation(t *testing.T) {
+	host := cpuBox
+	host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}
+	f := newFleet(t, host)
+	m := f.machine("cpu-a")
+	s := command("source build")
+	s.WorkerData = contract.WorkerDataEphemeral
+	s.Environment = contract.Environment{Backend: "uv", Python: "3.12", LockFile: "requirements.txt",
+		Files: map[string][]byte{"requirements.txt": []byte("fixture @ git+https://example.invalid/repository@0123456789abcdef0123456789abcdef01234567\n")}}
+	j := f.submit(s)
+	f.until("offer isolated preparation", func() bool { return m.reply.Recipe != nil && m.reply.Recipe.IsolatedImage() })
+	key, receipt := m.reply.PrepareKey, m.reply.PrepareID
+	if receipt == "" {
+		t.Fatal("isolated build did not get a receipt")
+	}
+	// A worker that loses build isolation withdraws the capability and
+	// settles that receipt without a job cause in the same check-in.
+	m.k.isolatedBuilds, m.sentInv = false, false
+	m.environments = map[string]contract.EnvironmentPreparation{key: {
+		State: contract.EnvironmentFailed, PrepareID: receipt, Detail: "isolated build sandbox unavailable",
+	}}
+	m.checkin()
+	f.until("grant ordinary preparation on the same worker", func() bool { return m.runs(j.ID) })
+	l := m.attempt(j.ID).launch
+	if l.Variant.Environment == nil || l.Variant.Environment.IsolatedImage() || l.CacheOnly {
+		t.Fatalf("expected an ordinary environment at grant: %+v", l)
+	}
+	if got := f.job(j.ID); got.InfrastructureRetries != 0 || got.Losses != 0 || got.ExecutionCause != nil {
+		t.Fatalf("worker capability loss charged the job: %+v", got)
+	}
+}
+
 func TestExtensionPrewarmsEveryNamedSourceImageBeforeGrant(t *testing.T) {
 	host := cpuBox
 	host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}

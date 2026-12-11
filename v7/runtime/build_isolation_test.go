@@ -3,6 +3,8 @@
 package runtime
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -44,5 +46,8 @@ func TestIsolatedBuildCannotReadAnotherAttempt(t *testing.T) {
 	}
 	if b, err := os.ReadFile(filepath.Join(s.Dirs.Work, "result")); err != nil || string(b) != "built" {
 		t.Fatalf("build could not write in its work directory: %q, %v", b, err)
+	}
+	if _, err := os.Stat(logPath(s.Dirs.Root)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("isolated build should not spool output outside its staging volume: %v", err)
 	}
 }

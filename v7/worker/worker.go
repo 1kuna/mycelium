@@ -564,7 +564,8 @@ func (w *worker) cycle(ctx context.Context) {
 	})
 	w.mu.Lock()
 	w.custodyProofs = reply.CustodyProofs
-	if c.Inventory != nil {
+	// A build can withdraw its capability while the old inventory is in flight.
+	if c.Inventory != nil && c.Inventory.IsolatedEnvironmentBuilds == w.inventory.IsolatedEnvironmentBuilds {
 		w.sentInv = true
 	}
 	// The queue holds the adopted attempts under this session now. Stop

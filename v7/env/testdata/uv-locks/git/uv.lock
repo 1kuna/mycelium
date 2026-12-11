@@ -1,0 +1,19 @@
+version = 1
+revision = 3
+requires-python = "==3.12.*"
+
+[[package]]
+name = "docopt"
+version = "0.6.2"
+source = { git = "https://github.com/docopt/docopt.git?rev=8fea867d4220f1095dae9d6264ec5aa4031fb712#8fea867d4220f1095dae9d6264ec5aa4031fb712" }
+
+[[package]]
+name = "environment-fixture"
+version = "0.0.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "docopt" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "docopt", git = "https://github.com/docopt/docopt.git?rev=8fea867d4220f1095dae9d6264ec5aa4031fb712" }]

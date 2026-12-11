@@ -11,17 +11,20 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func checkBuildVolumeDependencies() error {
+func buildVolumeDependencyProblem() string {
 	for _, name := range []string{"fuse2fs", "fusermount3", "mke2fs"} {
 		if _, err := exec.LookPath(name); err != nil {
-			return fmt.Errorf("bounded staging requires %s on PATH", name)
+			return "bounded staging requires " + name + " on PATH"
 		}
 	}
 	dev, err := os.OpenFile("/dev/fuse", os.O_RDWR, 0)
 	if err != nil {
-		return errors.New("bounded staging requires read and write access to /dev/fuse")
+		return "bounded staging requires read and write access to /dev/fuse"
 	}
-	return dev.Close()
+	if err := dev.Close(); err != nil {
+		return "bounded staging could not close /dev/fuse"
+	}
+	return ""
 }
 
 func createBuildVolume(ctx context.Context, stage, work string, bytes uint64) error {
@@ -39,7 +42,11 @@ func createBuildVolume(ctx context.Context, stage, work string, bytes uint64) er
 	if err := exec.CommandContext(ctx, "mke2fs", "-q", "-t", "ext4", "-F", "-m", "0", "-O", "^has_journal", "-E", owner, image).Run(); err != nil {
 		return buildVolumeError("format backing file", err)
 	}
-	if err := exec.CommandContext(ctx, "fuse2fs", image, work).Run(); err != nil {
+	// fuse2fs checks the new inode's mode while opening a file it just
+	// created. Git creates pack files read-only while writing through the
+	// creating descriptor. Let the kernel enforce normal open permissions
+	// on this private mount, and keep device nodes and set-ID disabled.
+	if err := exec.CommandContext(ctx, "fuse2fs", "-o", "fakeroot,default_permissions,nodev,nosuid", image, work).Run(); err != nil {
 		return buildVolumeError("mount backing file", err)
 	}
 	return nil

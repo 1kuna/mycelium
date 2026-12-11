@@ -207,6 +207,11 @@ func frozenUVLock(r contract.EnvironmentRecipe) (bool, error) {
 			return false, bad
 		}
 		if p.SDist != nil {
+			// uv puts a direct archive's URL in source.url and only its
+			// digest in sdist. Registry archives carry both under sdist.
+			if p.SDist.URL == "" {
+				p.SDist.URL = p.Source["url"]
+			}
 			if !valid(*p.SDist) {
 				return false, bad
 			}
@@ -231,23 +236,23 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	}
 	stage := filepath.Join(c.root, publicBuilds, r.Key)
 	if err := c.cleanPublicBuild(ctx, stage); err != nil {
-		return marker{}, err
+		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 	}
 	defer func() { err = errors.Join(err, removeBuildStage(stage)) }()
 	volume, err := mountBuildVolume(ctx, stage, c.stagingBytes)
 	if err != nil {
-		return marker{}, err
+		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 	}
 	// Grant only a child of the mounted filesystem. Its writable path
 	// ceases to exist if the mount goes away.
 	work := filepath.Join(volume, "build")
 	image := filepath.Join(work, "image")
 	if err := os.MkdirAll(image, 0700); err != nil {
-		return marker{}, err
+		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 	}
 	for name, data := range r.Files {
 		if err := os.WriteFile(filepath.Join(work, name), data, 0600); err != nil {
-			return marker{}, err
+			return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 		}
 	}
 	environ := buildEnv(work, work)
@@ -267,15 +272,15 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	}
 	uv, err := c.tool(ctx, "uv", environ["PATH"])
 	if err != nil {
-		return marker{}, err
+		return marker{}, isolatedBuildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticMissingTool, err)
 	}
 	uv, err = filepath.EvalSymlinks(uv)
 	if err != nil {
-		return marker{}, err
+		return marker{}, isolationSetupFailure(contract.BuildDiagnosticMissingTool, err)
 	}
 	tmp := environ["TMPDIR"]
 	if err := os.Mkdir(tmp, 0700); err != nil {
-		return marker{}, err
+		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 	}
 	start := time.Now()
 	m := marker{Key: r.Key, RecipeKey: RecipeKey(r), Backend: r.Backend, IsolatedBuild: true, WheelRecordsChecked: true,
@@ -285,16 +290,20 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			req.BuildRunning(true)
 			defer req.BuildRunning(false)
 		}
+		var output installerOutput
 		spec := contract.ProcessSpec{
 			Ref: contract.AttemptRef{Job: "env-" + r.Key[:12]}, Dirs: contract.AttemptDirs{Root: stage, Work: work, Tmp: tmp, Scratch: tmp},
 			Workdir: work, Command: append([]string{uv, "--no-progress"}, args...), Env: environ,
 			IsolatedBuild: true, Network: true, ReadRoots: []string{uv}, OOMScoreAdj: req.OOMScoreAdj,
-			Background: req.BackgroundRAM > 0, MemoryLimit: req.BackgroundRAM, Logs: io.Discard,
+			Background: req.BackgroundRAM > 0, MemoryLimit: req.BackgroundRAM, Logs: &output,
 		}
 		reading, err := c.runStep(ctx, spec, filepath.Join(stage, stepFile))
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
-		return err
+		if err == nil || ctx.Err() != nil {
+			return err
+		}
+		return isolatedInstallerFailure(err, output)
 	}
 	fmt.Fprintf(logs, "environment %s: building in isolation\n", short(r.Key))
 	switch path.Base(r.LockFile) {
@@ -311,18 +320,21 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		}
 	}
 	if err != nil {
-		return marker{}, fmt.Errorf("isolated Python build: %w", err)
+		return marker{}, err
 	}
 	// Check names and file types before any privileged read of a build result.
 	if err := validateIsolatedTree(ctx, image); err != nil {
-		return marker{}, err
+		return marker{}, isolatedBuildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, err)
 	}
 	if err := checkWheelRecords(ctx, image, m); err != nil {
-		return marker{}, fmt.Errorf("isolated Python image integrity: %w", err)
+		return marker{}, isolatedBuildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, err)
 	}
 	dst := c.envDir(r.Key)
 	copyBytes, err := isolatedPublishBytes(ctx, image, c.stagingBytes)
 	if err != nil {
+		if errors.Is(err, errIsolatedImageBudget) {
+			err = isolatedBuildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticDiskLimit, err)
+		}
 		return marker{}, err
 	}
 	if c.sweep != nil {
@@ -335,7 +347,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		return marker{}, err
 	}
 	if err := detachBuildVolume(stage); err != nil {
-		return marker{}, err
+		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 	}
 	if err := relocatePython(ctx, publish, image, dst, overwrite); err != nil {
 		return marker{}, err
@@ -361,6 +373,8 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	return m, nil
 }
 
+var errIsolatedImageBudget = errors.New("environment image exceeds its staging disk budget")
+
 // Bound the trusted copy as well. A sparse file can have a logical size
 // much greater than the backing volume. Allow for destination allocation
 // and metadata, and keep the copy within the same staging budget.
@@ -380,7 +394,7 @@ func isolatedPublishBytes(ctx context.Context, image string, budget uint64) (uin
 		}
 		n := (uint64(info.Size()) + block - 1) / block * block
 		if bytes+n+block > budget {
-			return fmt.Errorf("environment image exceeds its staging disk budget")
+			return errIsolatedImageBudget
 		}
 		bytes += n + block
 		return nil
