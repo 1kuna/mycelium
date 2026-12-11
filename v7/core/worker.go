@@ -626,7 +626,7 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 		if !a.Executable() || !a.Live() {
 			continue
 		}
-		if !allowsNPM(&inv, d.Launch.Variant) {
+		if !allowsEnvironment(&inv, d.Launch.Variant) {
 			if a.Unsent {
 				wa := w.attempt(id)
 				wa.Released = true

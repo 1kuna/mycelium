@@ -322,6 +322,10 @@ func (t *transfer) stored(ctx context.Context, p *pace, ref contract.FileRef) (b
 // Get downloads ref to dest, resuming a partial download with Range and
 // verifying size and SHA-256 before dest appears.
 func (t *transfer) Get(ctx context.Context, ref contract.FileRef, dest string) error {
+	return t.get(ctx, blobsPath+ref.SHA256, ref, dest)
+}
+
+func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRef, dest string) error {
 	if !validRef(ref) {
 		return ErrIntegrity
 	}
@@ -332,7 +336,7 @@ func (t *transfer) Get(ctx context.Context, ref contract.FileRef, dest string) e
 	p := &pace{}
 	fresh := false
 	for {
-		got, err := t.fetch(ctx, p, ref, part)
+		got, err := t.fetch(ctx, p, endpoint, ref, part)
 		if err == nil {
 			err = verifyPart(part, ref)
 			if err == nil {
@@ -363,7 +367,7 @@ func (t *transfer) Get(ctx context.Context, ref contract.FileRef, dest string) e
 
 // fetch appends the rest of the blob to part and reports whether any byte
 // arrived.
-func (t *transfer) fetch(ctx context.Context, p *pace, ref contract.FileRef, part string) (bool, error) {
+func (t *transfer) fetch(ctx context.Context, p *pace, endpoint string, ref contract.FileRef, part string) (bool, error) {
 	f, err := os.OpenFile(part, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return false, err
@@ -384,7 +388,7 @@ func (t *transfer) fetch(ctx context.Context, p *pace, ref contract.FileRef, par
 	if offset > 0 {
 		headers["Range"] = "bytes=" + strconv.FormatInt(offset, 10) + "-"
 	}
-	res, done, err := t.do(ctx, p, http.MethodGet, blobsPath+ref.SHA256, nil, 0, headers)
+	res, done, err := t.do(ctx, p, http.MethodGet, endpoint, nil, 0, headers)
 	if err != nil {
 		return false, err
 	}

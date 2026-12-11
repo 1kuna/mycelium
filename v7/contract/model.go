@@ -59,7 +59,8 @@ type Inventory struct {
 	SliceGB     float64         `json:"slice_gb,omitempty"`    // interactive: the RAM it lends at most
 	SliceCores  float64         `json:"slice_cores,omitempty"` // interactive: the CPU cores it lends at most
 
-	ProjectNPM bool `json:"project_npm,omitempty"` // worker supports the current locked npm cache and project links
+	WheelImages bool `json:"wheel_images,omitempty"` // supports explicit wheel images and hides project caches from other jobs
+	ProjectNPM  bool `json:"project_npm,omitempty"`  // worker supports the current locked npm cache and project links
 
 	DarwinJobSlots int `json:"darwin_job_slots,omitempty"` // provisioned plain-job accounts
 }
@@ -439,7 +440,7 @@ func (v Variant) RetainsPublicEnvironment(m *MachineView) bool {
 }
 
 func (v Variant) PreparesBeforeGrant(ephemeral bool, m *MachineView) bool {
-	return v.SharedGPUEnvironment() && (!ephemeral || v.RetainsPublicEnvironment(m))
+	return v.SharedGPUEnvironment() && (!ephemeral || v.Environment.LockedWheels() || v.RetainsPublicEnvironment(m))
 }
 
 // VariantKey is the stable variant identity: "os/arch/platform/cards".

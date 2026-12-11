@@ -29,6 +29,7 @@ type record struct {
 	Dirs                  contract.AttemptDirs      `json:"dirs"`
 	Granted               time.Time                 `json:"granted"`
 	Custody               *contract.Custody         `json:"custody,omitempty"` // set once the command started
+	ShieldsWheelCache     bool                      `json:"shields_wheel_cache,omitempty"`
 	JournalsQualification bool                      `json:"journals_qualification,omitempty"`
 	StartedAt             time.Time                 `json:"started_at,omitempty"`
 	Setup                 time.Duration             `json:"setup"`

@@ -61,6 +61,14 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 		r.PublicPackages = s.WorkerData == contract.WorkerDataEphemeral && publicPythonRecipe(r)
 		r.NodeLayerTargets = npmNodeLayerTargets(r)
 		r.Key = RecipeKey(r)
+		if r.LockedWheels() {
+			refs, err := ProjectWheelFiles(r.LockFile, r.Files)
+			findings = append(findings, err, wheelRecipeFindings(r))
+			if len(refs) > 0 {
+				r.WheelProject = s.Project
+			}
+			r.Key = publicRecipeKey(r)
+		}
 		recipe = &r
 	}
 	var out []contract.Variant
@@ -224,7 +232,11 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 			findings = append(findings, err)
 		}
 		for _, name := range slices.Sorted(maps.Keys(ev.Environments)) {
-			findings = append(findings, LockFindings(withExtensionFiles(ev.Environments[name], e))...)
+			r := withExtensionFiles(ev.Environments[name], e)
+			if r.LockedWheels() {
+				findings = append(findings, invalid("job_environment_invalid", "pylock.toml requires a project environment"))
+			}
+			findings = append(findings, LockFindings(r)...)
 		}
 		v := contract.Variant{Target: t, Exclusive: s.ExclusiveDevice, Extension: e.Digest, CPUCores: max(1, n.CPUCores), MinCPUCores: n.MinCPUCores,
 			MinHostBytes: gb(n.MinHostMemoryGB), FirstRunHost: gb(n.HostMemoryGB), Network: n.Network, Isolation: isolation, Tools: n.Tools}

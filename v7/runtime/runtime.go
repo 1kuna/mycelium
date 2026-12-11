@@ -52,6 +52,9 @@ type Config struct {
 	// PublicImages is read-only in every launched tree, including installers
 	// and extension checks. Builds stage outside this directory.
 	PublicImages string
+	// PrivateWheelCache stays hidden from payloads. An overlay lends only
+	// the selected image to its attempt's mount namespace.
+	PrivateWheelCache string
 	// EnvironmentCache is the worker-managed cache protected by Darwin ACLs.
 	EnvironmentCache string
 	// EnvironmentEntryParents contain the published environment trees. The
@@ -102,6 +105,10 @@ func (r *Runner) init() error {
 
 func (r *Runner) ProtectsPublicImages() bool {
 	return r.init() == nil && r.cfg.PublicImages != "" && r.host.protectsPublicImages()
+}
+
+func (r *Runner) ProtectsWheelImages() bool {
+	return r.cfg.PrivateWheelCache != "" && r.ProtectsPublicImages()
 }
 
 // Sandboxes names the confiners this host's runner uses, for the inventory.

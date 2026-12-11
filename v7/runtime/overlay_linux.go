@@ -38,6 +38,9 @@ func (r *Runner) PrepareOverlay(ctx context.Context, view contract.EnvironmentOv
 		Read:  canonicalAll(append(systemRoots(false), view.Image, r.exe)),
 		Write: []string{view.Root},
 	}}
+	if root := r.cfg.PrivateWheelCache; root != "" && within(canonical(root), view.Image) {
+		p.Policy.PrivateWheelCache = canonical(root)
+	}
 	argv, err := confineArgv(p, []string{"/bin/true"})
 	if err != nil {
 		return false

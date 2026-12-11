@@ -2225,3 +2225,18 @@ func TestDeletionReceiptIncludesAttemptView(t *testing.T) {
 		t.Fatalf("shared image was removed: %v", err)
 	}
 }
+
+func TestPrivateWheelCapabilityWaitsForOlderAttempts(t *testing.T) {
+	old := &attempt{phase: contract.PhaseRunning}
+	current := &attempt{phase: contract.PhaseRunning, rec: record{ShieldsWheelCache: true}}
+	w := &worker{shieldsWheelCache: true, attempts: map[contract.AttemptRef]*attempt{
+		{Job: "legacy"}: old, {Job: "current"}: current,
+	}}
+	if w.wheelImagesReadyLocked() {
+		t.Fatal("advertised the project cache while an inherited attempt could read it")
+	}
+	old.phase = contract.PhaseReleased
+	if !w.wheelImagesReadyLocked() {
+		t.Fatal("the new worker's guarded attempts should allow project wheel images")
+	}
+}

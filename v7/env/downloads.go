@@ -13,8 +13,9 @@ import (
 )
 
 const (
-	uvDownloadsKey       = "downloads/uv"
-	publicUVDownloadsKey = "downloads/public-uv"
+	uvDownloadsKey              = "downloads/uv"
+	publicUVDownloadsKey        = "downloads/public-uv-wheels"
+	retiredPublicUVDownloadsKey = "downloads/public-uv"
 )
 
 // uv copies packages into installed environments. Its download cache is

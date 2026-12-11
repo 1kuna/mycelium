@@ -20,7 +20,7 @@ Leave the class at its default unless the work fits another. Use `--class intera
 
 Submission checks everything it can up front and refuses with every problem it found: fix them all, then submit again. Keep the job ID and submission key. After an unconfirmed submit, rerun the same command with the same key. To rerun failed work, fix it, then pass a new `--key` and `--supersedes FAILED_JOB_ID`.
 
-[Runnable examples](references/quickstart.md). [Submit reference](references/submit.md): keys, environments, inputs, models, isolation, pieces.
+[Runnable examples](references/quickstart.md). [Submit reference](references/submit.md): keys, [private wheels](references/submit.md#prebuilt-python-wheels), inputs, models, isolation, pieces.
 
 On macOS workers configured for plain jobs, plain jobs can use `sandbox-exec`, `ps` and their own process groups. Use `chmod` to make job-created files read-only. The worker can still collect them as outputs.
 

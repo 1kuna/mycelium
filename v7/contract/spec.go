@@ -2,6 +2,7 @@ package contract
 
 import (
 	"encoding/json"
+	"path"
 	"slices"
 	"time"
 )
@@ -389,6 +390,7 @@ type ExtensionVariant struct {
 // equal keys build equal environments on equal targets.
 type EnvironmentRecipe struct {
 	Key              string            `json:"key" yaml:"-"`
+	WheelProject     string            `json:"wheel_project,omitempty" yaml:"-"`   // scope of uploaded wheel artifacts
 	PublicPackages   bool              `json:"public_packages,omitempty" yaml:"-"` // verified public lock, isolated from ordinary package caches
 	Platform         string            `json:"platform" yaml:"-"`
 	Backend          string            `json:"backend,omitempty" yaml:"backend,omitempty"`
@@ -407,6 +409,10 @@ type EnvironmentRecipe struct {
 	NodeLayerTargets []ExecutionTarget `json:"node_layer_targets,omitempty" yaml:"-"`
 	Launch           json.RawMessage   `json:"launch,omitempty" yaml:"-"`      // r6.77 internal; ignored by v7
 	Preparation      json.RawMessage   `json:"preparation,omitempty" yaml:"-"` // r6.77 internal; ignored by v7
+}
+
+func (r *EnvironmentRecipe) LockedWheels() bool {
+	return r != nil && (r.Backend == "" || r.Backend == "uv") && path.Base(r.LockFile) == "pylock.toml"
 }
 
 func (r *EnvironmentRecipe) LockedNPM() bool {

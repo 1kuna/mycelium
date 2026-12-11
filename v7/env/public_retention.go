@@ -40,14 +40,20 @@ func PublicRetention(root, key string) (retained, artifacts []string, err error)
 	if !wheelDigest.MatchString(key) {
 		return nil, nil, nil
 	}
-	root = filepath.Join(root, publicCacheDir)
-	m, err := readMarker(filepath.Join(root, envsDir, key))
-	if err == nil && m.Key == key && m.Public && m.WheelRecordsChecked {
-		retained = append(retained, contract.RetainedPublicEnvironment)
-		artifacts = append(artifacts, "environment:sha256:"+key)
-	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, nil, err
+	public := filepath.Join(root, publicCacheDir)
+	for _, image := range []struct{ root, scope string }{
+		{public, contract.RetainedPublicEnvironment},
+		{ProjectWheelCache(root), contract.RetainedProjectEnvironment},
+	} {
+		m, err := readMarker(filepath.Join(image.root, envsDir, key))
+		if err == nil && m.Key == key && m.Public && m.WheelRecordsChecked {
+			retained = append(retained, image.scope)
+			artifacts = append(artifacts, "environment:sha256:"+key)
+		} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, nil, err
+		}
 	}
+	root = public
 	wheels, err := retainedWheelDigests(root, key)
 	if err != nil {
 		return nil, nil, err

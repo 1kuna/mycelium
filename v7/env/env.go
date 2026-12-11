@@ -44,13 +44,16 @@ import (
 //	ext/DIGEST/                 an extension's files, for checks and builds
 //	downloads/                  the package managers' download caches
 type Cache struct {
-	root      string
-	run       contract.Runner
-	sweep     contract.Sweeper
-	clock     contract.Clock
-	public    *Cache
-	cloneTree func(context.Context, string, string) string
-	publish   func(context.Context, string, func() error) error
+	root            string
+	run             contract.Runner
+	sweep           contract.Sweeper
+	clock           contract.Clock
+	public          *Cache
+	project         *Cache
+	sharedWheels    *Cache
+	getProjectWheel func(context.Context, string, contract.FileRef, string) error
+	cloneTree       func(context.Context, string, string) string
+	publish         func(context.Context, string, func() error) error
 
 	mu        sync.Mutex
 	inUse     map[string]int
@@ -100,6 +103,19 @@ var _ contract.Environments = (*Cache)(nil)
 // New opens the cache at root and registers it with the machine's sweep.
 func New(root string, sweep contract.Sweeper, run contract.Runner) contract.Environments {
 	return newCacheWithClock(root, sweep, run, contract.SystemClock{})
+}
+
+func NewWithProjectWheels(root string, sweep contract.Sweeper, run contract.Runner,
+	get func(context.Context, string, contract.FileRef, string) error) contract.Environments {
+	c := newCacheWithClock(root, sweep, run, contract.SystemClock{})
+	c.project = newCacheAt(ProjectWheelCache(root), sweep, run, c.clock)
+	c.project.sharedWheels, c.project.getProjectWheel = c.public, get
+	return c
+}
+
+func (c *Cache) SupportsWheelImages() bool {
+	protected, ok := c.run.(interface{ ProtectsWheelImages() bool })
+	return c.project != nil && c.project.getProjectWheel != nil && ok && protected.ProtectsWheelImages()
 }
 
 func newCacheWithClock(root string, sweep contract.Sweeper, run contract.Runner, clock contract.Clock) *Cache {
@@ -179,6 +195,9 @@ func readMarker(dir string) (marker, error) {
 // exact lock when missing) and, when asked, qualifies the extension variant
 // for req.Target on req.Devices. The environment is held until Release.
 func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
+	if r.Recipe.LockedWheels() {
+		return c.prepareLockedWheels(ctx, r)
+	}
 	if r.ViewRoot != "" {
 		if c.public == nil || r.Extension != nil || !publicPythonCandidate(r.Recipe) {
 			return contract.Activation{}, contract.ErrPublicViewUnavailable
@@ -375,6 +394,9 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 
 // Release ends one Prepare's hold on its environments.
 func (c *Cache) Release(keys ...string) {
+	if c.project != nil {
+		c.project.Release(keys...)
+	}
 	if c.public != nil {
 		c.public.Release(keys...)
 	}
@@ -939,6 +961,12 @@ func (c *Cache) extensionDir(x *contract.Extension) (string, error) {
 // no longer counts, passed or failed.
 func (c *Cache) Ready(inv contract.Inventory) []string {
 	var out []string
+	if c.public != nil {
+		out = append(out, c.public.Ready(inv)...)
+	}
+	if c.project != nil {
+		out = append(out, c.project.Ready(inv)...)
+	}
 	failures, _ := filepath.Glob(filepath.Join(c.root, failedDir, "*.json"))
 	for _, f := range failures {
 		var ch check
@@ -996,7 +1024,7 @@ func (c *Cache) Entries() []contract.CacheEntry {
 			}
 		}
 	}
-	for _, key := range []string{uvDownloadsKey, publicUVDownloadsKey} {
+	for _, key := range []string{uvDownloadsKey, publicUVDownloadsKey, retiredPublicUVDownloadsKey} {
 		if downloads, ok := c.uvDownloads(key); ok {
 			out = append(out, downloads)
 		}
@@ -1030,7 +1058,7 @@ func (c *Cache) Entries() []contract.CacheEntry {
 // Remove evicts one environment that nothing holds. Its checks go with it,
 // so the next use rebuilds and requalifies.
 func (c *Cache) Remove(ctx context.Context, key string) error {
-	if key == uvDownloadsKey || key == publicUVDownloadsKey {
+	if key == uvDownloadsKey || key == publicUVDownloadsKey || key == retiredPublicUVDownloadsKey {
 		return c.removeUVDownloads(ctx, key)
 	}
 	if digest, ok := strings.CutPrefix(key, publicWheelDir+"/"); ok && wheelDigest.MatchString(digest) {

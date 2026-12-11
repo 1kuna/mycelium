@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -173,5 +174,33 @@ while true; do sleep 0.05; done
 				t.Fatalf("teardown changed lower: %q, %v", b, err)
 			}
 		})
+	}
+}
+
+func TestProjectWheelOverlayMasksCacheBeforeBindingSelectedImage(t *testing.T) {
+	cache := t.TempDir()
+	image := filepath.Join(cache, "images", "selected")
+	if err := os.MkdirAll(image, 0700); err != nil {
+		t.Fatal(err)
+	}
+	s := spec(t, "true")
+	s.EnvOverlay = &contract.EnvironmentOverlay{Image: image, Root: filepath.Join(s.Dirs.Scratch, "environment-view")}
+	for _, isolation := range []string{"unsandboxed", "sandboxed"} {
+		s.Isolation = isolation
+		p, err := buildPlan(s, Config{PrivateWheelCache: cache}, "/bin/sh", func(bool) bool { return false })
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Policy.Tool, p.Policy.Enforcer = "bwrap", "bwrap"
+		args, err := confineArgv(p, []string{"/bin/true"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hide := slices.IndexFunc(args, func(arg string) bool { return arg == "--tmpfs" })
+		bind := slices.IndexFunc(args, func(arg string) bool { return arg == "--ro-bind" })
+		if hide < 0 || hide+1 >= len(args) || args[hide+1] != canonical(cache) ||
+			bind <= hide || bind+2 >= len(args) || args[bind+1] != canonical(image) || args[bind+2] != canonical(image) {
+			t.Fatalf("%s exposed the wrong cache directories: %v", isolation, args)
+		}
 	}
 }

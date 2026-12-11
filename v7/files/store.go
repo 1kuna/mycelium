@@ -27,6 +27,7 @@ import (
 //	uploads/SHA256           a tus upload's accepted prefix
 //	uploads/SHA256.state     its size, accepted offset and hash state
 //	tmp/                     in-process writes before they verify
+//	project-wheels/SCOPE/SHA  immutable environment packages scoped to a project
 //
 // The store has no size of its own: the disk floor is its only limit.
 type Store struct {

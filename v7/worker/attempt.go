@@ -118,7 +118,7 @@ func (a *attempt) live() bool {
 // anything else so a crash at any later point leaves something to clean.
 func (w *worker) startLocked(l contract.Launch) {
 	rec := record{Ref: l.Ref, Session: w.session, Launch: l, Granted: w.clock.Now(),
-		PrivateData: l.WorkerData == contract.WorkerDataEphemeral, JournalsQualification: true}
+		PrivateData: l.WorkerData == contract.WorkerDataEphemeral, JournalsQualification: true, ShieldsWheelCache: w.shieldsWheelCache}
 	name, ok := attemptName(l.Ref)
 	if ok {
 		rec.Dirs = attemptDirs(w.cfg.Node.StateRoot, name)
@@ -206,7 +206,7 @@ func (w *worker) awaitRelease(a *attempt) {
 // prepareEnvironment tries an attempt-owned view before ordinary preparation.
 // The same launch request governs the fallback, including cache-only grants.
 func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contract.Activation, error) {
-	if a.rec.PrivateData && req.Extension == nil && !req.Check && req.Recipe.LockFile != "" {
+	if (a.rec.PrivateData || req.Recipe.LockedWheels()) && req.Extension == nil && !req.Check && req.Recipe.LockFile != "" {
 		view := req
 		view.ViewRoot = filepath.Join(a.dirs.Scratch, "environment-view")
 		if err := removeAttemptTree(view.ViewRoot); err != nil {
@@ -233,6 +233,9 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contra
 		}
 		if a.launchCtx.Err() != nil {
 			return contract.Activation{}, a.launchCtx.Err()
+		}
+		if req.Recipe.LockedWheels() {
+			return contract.Activation{}, err
 		}
 		if !errors.Is(err, contract.ErrPublicViewUnavailable) &&
 			!errors.Is(err, contract.ErrPublicEnvironment) &&
@@ -408,6 +411,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		defer w.mu.Unlock()
 		a.rec.Custody, a.rec.StartedAt, a.rec.Setup, a.rec.Staging, a.rec.Staged = &c, now, now.Sub(a.rec.Granted), staging, staged
 		a.rec.EnvironmentView = act.View
+		a.rec.ShieldsWheelCache = w.shieldsWheelCache
 		a.rec.LogBase = a.spool.length() // the tree's output follows; nothing of it runs yet
 		return writeRecord(w.cfg.Node.StateRoot, a.rec)
 	}

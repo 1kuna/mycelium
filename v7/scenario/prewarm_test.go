@@ -30,7 +30,7 @@ func TestGPUEnvironmentReadyWhileJobWaits(t *testing.T) {
 	s, _ := gpuLock("first piece")
 	s.WorkerData = contract.WorkerDataEphemeral
 	s.Environment = contract.Environment{Backend: "uv", Python: "3.12", LockFile: "requirements.txt",
-		Files: map[string][]byte{"requirements.txt": []byte("packaging==25.0\n")}}
+		Files: map[string][]byte{"requirements.txt": []byte("packaging==25.0 --hash=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n")}}
 	variants, err := env.Variants(s, nil)
 	if err != nil {
 		t.Fatal(err)

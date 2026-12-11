@@ -42,8 +42,8 @@ func RecipeKey(r contract.EnvironmentRecipe) string {
 		return npmCachePrefix + key
 	}
 	if r.PublicPackages {
-		// Old cache entries may have been writable by job commands.
-		return hash("public-packages-v1:" + key)
+		// A verified reuse key must never activate an earlier source build.
+		return hash("public-packages-v2:" + key)
 	}
 	return key
 }
@@ -84,6 +84,8 @@ func lockFiles(backend, lock string) ([]string, error) {
 		return []string{"pixi.lock", "pixi.toml"}, nil
 	case backend == "npm" && name == "package-lock.json":
 		return []string{"package-lock.json", "package.json"}, nil
+	case (backend == "" || backend == "uv") && name == wheelPlanFile:
+		return []string{wheelPlanFile}, nil
 	case (backend == "" || backend == "uv") && name == "requirements.txt":
 		return []string{"requirements.txt"}, nil
 	case (backend == "" || backend == "uv") && (name == "uv.lock" || name == "pyproject.toml"):
@@ -139,6 +141,11 @@ func plan(r contract.EnvironmentRecipe, dir, root string) ([]buildStep, error) {
 		if r.PublicPackages {
 			for i := range steps {
 				steps[i].argv = append(steps[i].argv, "--no-config")
+			}
+			install := &steps[len(steps)-1].argv
+			*install = append(*install, "--no-build")
+			if r.Files["uv.lock"] == nil {
+				*install = append(*install, "--require-hashes")
 			}
 		}
 	default:
