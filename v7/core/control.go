@@ -320,7 +320,7 @@ func (q *Queue) leave(w *txn, machine string, now bool) bool {
 // stop commits a move-path stop for one attempt.
 func (q *Queue) stop(w *txn, a *store.Attempt, cause contract.StopCause) {
 	j := w.job(a.Ref.Job)
-	a.Stop = &store.StopOrder{Cause: cause, Save: j.Spec.Resumable, Grace: q.grace(j, a.Machine), At: w.now}
+	w.orderStop(a, store.StopOrder{Cause: cause, Save: j.Spec.Resumable, Grace: q.grace(j, a.Machine)})
 	if a.Unsent {
 		q.releaseAttempt(w, a, nil)
 		return

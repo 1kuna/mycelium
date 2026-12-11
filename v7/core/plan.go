@@ -74,6 +74,7 @@ func (q *Queue) snapshot() contract.Snapshot {
 	}
 	running := map[string][]contract.RunningAttempt{}
 	current := map[string]*contract.RunningAttempt{}
+	replacementUntil := map[string]time.Time{}
 	for _, a := range q.attempts {
 		j := q.jobs[a.Ref.Job]
 		ra := q.attemptView(a)
@@ -87,6 +88,9 @@ func (q *Queue) snapshot() contract.Snapshot {
 			}
 		}
 		running[a.Machine] = append(running[a.Machine], ra)
+		if r := a.Replacement; r != nil && r.Until.After(replacementUntil[r.For]) {
+			replacementUntil[r.For] = r.Until
+		}
 		if j != nil && a.Executable() && j.Attempt == a.Ref.Attempt {
 			c := ra
 			current[j.ID] = &c
@@ -100,7 +104,12 @@ func (q *Queue) snapshot() contract.Snapshot {
 		if len(j.Children) > 0 {
 			continue // a fan-out parent runs only through its pieces
 		}
-		s.Jobs = append(s.Jobs, q.jobView(j, current[j.ID]))
+		v := q.jobView(j, current[j.ID])
+		v.ReplacementUntil = replacementUntil[j.ID]
+		if r := j.ReplacementRelease; r != nil && q.awaitingReplacementSample(r, now) && r.Until.After(v.ReplacementUntil) {
+			v.ReplacementUntil = r.Until
+		}
+		s.Jobs = append(s.Jobs, v)
 	}
 	slices.SortFunc(s.Jobs, func(a, b contract.JobView) int { return compare(a.ID, b.ID) })
 	return s
@@ -112,17 +121,47 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 	inactive := !a.Executable()
 	v := contract.RunningAttempt{
 		Ref: a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected,
-		StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Exited: a.Phase == contract.PhaseExited, Stopping: q.stopping(a), Inactive: inactive,
+		StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Exited: a.Phase == contract.PhaseExited,
+		Stopping: a.Stop != nil || inactive || !a.WorkerStopAt.IsZero(), Inactive: inactive,
 		UnconfirmedCustody: inactive && !q.machines[a.Machine].succeeds(a.Session),
-		Resumable:          a.Resumable, Backfill: a.Backfill, LastSave: a.LastSave, Class: a.Class,
+		Resumable:          a.Resumable, Backfill: a.Backfill, LastSave: a.LastSave, Class: a.Class, ReleaseBy: a.ReleaseBy,
 	}
 	if a.StartedAt != nil {
 		v.StartedAt = *a.StartedAt
 	}
 	if a.Stop != nil {
 		v.StopAt = a.Stop.At
+	} else {
+		v.StopAt = a.WorkerStopAt
 	}
 	return v
+}
+
+// holdReplacementRelease transfers the guard in the same transaction that
+// drops physical custody. A check-in sample can predate release in that check-in.
+func (w *txn) holdReplacementRelease(a *store.Attempt) {
+	r := a.Replacement
+	j := w.jobOr(r.For)
+	if j == nil || j.State != contract.StateQueued || j.ReplacementRelease != nil && !r.Until.After(j.ReplacementRelease.Until) {
+		return
+	}
+	floor := w.checkinSampleAt
+	if m := w.q.machines[a.Machine]; m != nil && m.sample.At.After(floor) {
+		floor = m.sample.At
+	}
+	w.job(j.ID).ReplacementRelease = &store.ReplacementRelease{Ref: a.Ref, Machine: a.Machine, SampleAfter: floor, Until: r.Until}
+}
+
+func (q *Queue) awaitingReplacementSample(r *store.ReplacementRelease, now time.Time) bool {
+	if !now.Before(r.Until) {
+		return false
+	}
+	m := q.machines[r.Machine]
+	if m == nil || m.sample.MemoryStale || !m.sample.At.After(r.SampleAfter) {
+		return true
+	}
+	return !slices.ContainsFunc(m.sample.Pools, func(p contract.Pool) bool { return p.Name == "ram" }) ||
+		slices.ContainsFunc(m.sample.Attempts, func(a contract.AttemptReading) bool { return a.Ref == r.Ref })
 }
 
 func compare(a, b string) int {
@@ -258,6 +297,7 @@ func (q *Queue) apply(p contract.Plan) error {
 		for order, st := range p.Starts {
 			j, m := q.jobs[st.Job], q.machines[st.Machine]
 			wj := w.job(j.ID)
+			wj.ReplacementRelease = nil
 			wj.Attempt = max(wj.Attempt, wj.LastGranted) + 1
 			v := q.variants[st.Job][st.Variant]
 			kind := m.rec.Inventory.KindFor(v.Target)
@@ -273,17 +313,25 @@ func (q *Queue) apply(p contract.Plan) error {
 		for _, sp := range p.Stops {
 			j := q.jobs[sp.Ref.Job]
 			wa := w.attempt(store.AttemptID(sp.Ref))
-			wa.Stop = &store.StopOrder{Cause: sp.Cause, Save: sp.Save && j.Spec.Resumable, Grace: sp.Grace,
-				At: w.now, For: sp.For, RAMAtReserve: sp.Cause == contract.StopMemory}
+			w.orderStop(wa, store.StopOrder{Cause: sp.Cause, Save: sp.Save && j.Spec.Resumable, Grace: sp.Grace,
+				For: sp.For, RAMAtReserve: sp.Cause == contract.StopMemory})
 			if wa.Unsent {
 				q.releaseAttempt(w, wa, nil)
 			} else {
+				if sp.Replacement {
+					// Give a cooperative drain one more check-in after its
+					// release forecast before stopping more work for this job.
+					wa.Replacement = &store.ReplacementStop{For: sp.For, Until: w.now.Add(sp.Grace + 2*q.window(wa.Machine))}
+				}
 				wa.MemoryAtStop = q.machines[wa.Machine].sample.MemoryAtStop(wa.Ref)
 				w.job(j.ID).State = contract.StateStopping
 				w.note(j.ID, "stop: "+string(sp.Cause))
 			}
 		}
 		for id, j := range q.jobs {
+			if r := j.ReplacementRelease; r != nil && !q.awaitingReplacementSample(r, w.now) {
+				w.job(id).ReplacementRelease = nil
+			}
 			if j.Spec.Class != "production" || j.StartBy == nil || j.Spec.StartBy != nil || j.Starts > 0 {
 				continue // only a relative window, until the command starts
 			}

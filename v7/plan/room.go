@@ -35,6 +35,8 @@ type machine struct {
 	startHeld bool
 	atReserve bool
 	released  bool // sample still includes RAM from a released attempt
+
+	overdueStops bool
 }
 
 type pool struct {
@@ -71,6 +73,9 @@ type holder struct {
 	seq       int       // this pass's start number on the machine; 0 for a live attempt
 	bound     time.Time // a start's end at its duration's upper bound
 	bounded   bool
+
+	stopOverdue bool
+	releaseBy   time.Time // forecast for a recorded stop or one ordered this pass
 }
 
 func (p *pass) newMachine(mv *contract.MachineView) *machine {
@@ -106,6 +111,11 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	for i := range mv.Running {
 		a := &mv.Running[i]
 		h := &holder{job: p.jobs[a.Ref.Job], a: a, commit: map[string]int64{}, cores: a.Cores, devices: a.Devices, wholeDev: a.Whole, stopping: a.Stopping, backfill: a.Backfill}
+		if h.stopping && !a.ReleaseBy.IsZero() {
+			h.releaseBy = a.ReleaseBy
+			h.stopOverdue = !p.now.Before(h.releaseBy)
+			m.overdueStops = m.overdueStops || h.stopOverdue && !a.UnconfirmedCustody
+		}
 		h.tier = p.s.Policy.Tier("", a.Class)
 		if h.job != nil {
 			h.tier = h.job.rank.tier
@@ -178,7 +188,9 @@ func (p *pass) describe(m *machine, h *holder) {
 	}
 	v := &h.job.v.Variants[vi]
 	h.wholeHost = v.Exclusive && v.Cards == 0
-	if h.a.UnconfirmedCustody {
+	// An overdue stop also invalidates the old run-time estimate. It
+	// cannot make this route look ready ahead of an actual opening.
+	if h.a.UnconfirmedCustody || h.stopOverdue {
 		return
 	}
 	e := p.estimate(h.job, vi, m)
@@ -196,7 +208,7 @@ func (p *pass) describe(m *machine, h *holder) {
 
 func (h *holder) unconfirmedCustody() bool { return h.a != nil && h.a.UnconfirmedCustody }
 
-func (h *holder) releasing() bool { return h.stopping && !h.unconfirmedCustody() }
+func (h *holder) releasing() bool { return h.stopping && !h.stopOverdue && !h.unconfirmedCustody() }
 
 func (h *holder) class() string {
 	if h.a != nil {
@@ -372,7 +384,14 @@ func (m *machine) darwinJobSlots(g gone) int {
 // fits S on every pool it needs, its cores fit, and it gets its cards, with
 // the holders g marks treated as released. It returns the cards it gets.
 func (m *machine) fit(r *route, g gone) ([]string, bool) {
-	if m.pools["ram"] == nil || m.slack("ram", g) < r.host || m.cores(g)+1e-9 < r.cores {
+	if m.pools["ram"] == nil || m.slack("ram", g) < r.host {
+		return nil, false
+	}
+	return m.fitAfterHostRAM(r, g)
+}
+
+func (m *machine) fitAfterHostRAM(r *route, g gone) ([]string, bool) {
+	if m.cores(g)+1e-9 < r.cores {
 		return nil, false
 	}
 	if r.jobSlot && m.darwinJobSlots(g) < 1 {
@@ -476,7 +495,7 @@ func (p *pass) reclaimable(r *route, h *holder) bool {
 // r's job cannot preempt or rank-move. Lower-tier work that cannot fit beside
 // it does not fence the machine's remaining room.
 func (p *pass) immovableInteractive(r *route, h *holder) bool {
-	if h.class() != "interactive" || h.stopping || h.ends {
+	if h.class() != "interactive" || h.stopping && !h.stopOverdue || h.ends {
 		return false
 	}
 	_, movable := p.cause(r.j, h, false)
@@ -722,7 +741,7 @@ type fence struct {
 	known       bool
 	dur         time.Duration // the head's expected duration, for behind_higher's bound
 	gone        map[*holder]bool
-	realBlocker bool // at least one awaited holder is a live non-stopping, non-backfill blocker
+	realBlocker bool // at least one awaited holder is neither releasing nor movable backfill
 	seq         int  // starts numbered after this are the fence's backfill
 	need        map[string]int64
 	cores       float64
@@ -733,16 +752,17 @@ type fence struct {
 func (m *machine) fenceFor(r *route, until time.Time, known bool, g gone) *fence {
 	f := &fence{head: r.j, r: r, until: until, known: known, dur: r.est.Duration, gone: map[*holder]bool{},
 		seq: m.started, need: r.need(r.devices), cores: r.cores}
+	pending := func(h *holder) bool { return h.releasing() || h.backfill && !h.stopOverdue }
 	for _, h := range m.holders {
 		if g(h) {
 			f.gone[h] = true
-			if !h.stopping && !h.backfill {
+			if !pending(h) {
 				f.realBlocker = true
 			}
 		}
 	}
 	if f.realBlocker {
-		withoutBlockers := func(h *holder) bool { return f.gone[h] && (h.stopping || h.backfill) }
+		withoutBlockers := func(h *holder) bool { return f.gone[h] && pending(h) }
 		_, alreadyReleasing := m.fit(r, withoutBlockers)
 		f.realBlocker = !alreadyReleasing
 	}
@@ -762,7 +782,7 @@ func (f *fence) released(h *holder) bool {
 // admits decides whether lower-ranked route r may start beside fence f:
 //  1. time-disjoint: r's upper bound ends before f's known start;
 //  2. room-disjoint: f's head still fits at its start beside r;
-//  3. movable backfill: while a real non-stopping blocker holds f, a movable
+//  3. movable backfill: while a real blocker holds f, a movable
 //     (resumable or preemptible) route that fits now borrows the idle room
 //     and is reclaimed immediately once real blockers finish.
 func (f *fence) admits(p *pass, r *route, start time.Time) (ok, asBackfill bool) {
