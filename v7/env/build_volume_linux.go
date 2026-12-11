@@ -11,18 +11,17 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func buildVolumeAvailable() bool {
+func checkBuildVolumeDependencies() error {
 	for _, name := range []string{"fuse2fs", "fusermount3", "mke2fs"} {
 		if _, err := exec.LookPath(name); err != nil {
-			return false
+			return fmt.Errorf("bounded staging requires %s on PATH", name)
 		}
 	}
 	dev, err := os.OpenFile("/dev/fuse", os.O_RDWR, 0)
 	if err != nil {
-		return false
+		return errors.New("bounded staging requires read and write access to /dev/fuse")
 	}
-	dev.Close()
-	return true
+	return dev.Close()
 }
 
 func createBuildVolume(ctx context.Context, stage, work string, bytes uint64) error {

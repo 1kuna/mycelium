@@ -314,6 +314,7 @@ type machine struct {
 	ownerRAM    uint64
 	deviceUsed  map[string]uint64 // device memory outside managed attempts
 	reserve     uint64
+	ownerCPUs   float64
 	ramPressure bool
 	ready       []string
 	cached      []string
@@ -353,7 +354,7 @@ func (f *fleet) machine(id string) *machine { return f.m[id] }
 
 func (m *machine) sample() contract.Sample {
 	used := m.ownerRAM
-	var cores float64
+	cores := m.ownerCPUs
 	cards := map[string]uint64{}
 	var readings []contract.AttemptReading
 	for _, a := range m.attempts {

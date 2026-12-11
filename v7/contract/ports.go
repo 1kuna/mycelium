@@ -270,13 +270,18 @@ type Evictable interface {
 }
 
 type CacheEntry struct {
-	Key      string
-	Volume   string // any path on the entry's volume
-	Bytes    uint64
-	InUse    bool // a live attempt holds it: never removed
-	LastUsed time.Time
-	Failure  bool // retained failure files
+	Key           string
+	ProtectionKey string // optional registered recipe key shared by project-scoped images
+	Volume        string // any path on the entry's volume
+	Bytes         uint64
+	InUse         bool // a live attempt holds it: never removed
+	LastUsed      time.Time
+	Failure       bool // retained failure files
 }
+
+// RegisteredImageProtection identifies an extension recipe independently of
+// which project uses it. Workers match it to their published image metadata.
+func RegisteredImageProtection(recipe string) string { return "registered-image:" + recipe }
 
 // ---- Runtime: package runtime ------------------------------------------
 

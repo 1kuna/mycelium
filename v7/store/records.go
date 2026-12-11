@@ -42,10 +42,9 @@ type Job struct {
 	StartBy       *time.Time         `json:"start_by,omitempty"`  // production start deadline, set when the job becomes ready
 	PausedAt      *time.Time         `json:"paused_at,omitempty"` // when the current pause began
 
-	// StartWait is since when a production job's relative start window waits
-	// for room or for a release it caused; StartBy moves on meanwhile.
+	// StartWait pauses the relative production window for capacity or a build.
 	StartWait      *time.Time `json:"start_wait,omitempty"`
-	StartWaitUntil *time.Time `json:"start_wait_until,omitempty"` // bounded by fresh evidence of a build
+	StartBuildWait *BuildWait `json:"start_build_wait,omitempty"`
 
 	FinishedAt  *time.Time `json:"finished_at,omitempty"`
 	CancelledAt *time.Time `json:"cancelled_at,omitempty"`
@@ -192,9 +191,17 @@ func SubmissionID(project, key string) string { return project + "\x00" + key }
 // Preparation is the durable receipt slot for a worker's one builder.
 // Jobs records the queued owners at the moment the queue requests the build.
 type Preparation struct {
-	ID   string   `json:"id"`
-	Key  string   `json:"key"`
-	Jobs []string `json:"jobs"`
+	ID            string    `json:"id"`
+	Key           string    `json:"key"`
+	Jobs          []string  `json:"jobs"`
+	Deadline      time.Time `json:"deadline"`                // fixed when the queue issues the receipt
+	ProgressUntil time.Time `json:"progress_until,omitzero"` // freshness of the latest installer report
+}
+
+// BuildWait links a paused start window to shared preparation progress.
+type BuildWait struct {
+	Machine string `json:"machine"`
+	Receipt string `json:"receipt"`
 }
 
 // Machine is a machine's durable identity and operator state. Live readings

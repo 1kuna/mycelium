@@ -9,7 +9,7 @@ import (
 
 var errBuildVolumeUnsupported = errors.New("worker has no bounded build volume support")
 
-func buildVolumeAvailable() bool { return false }
+func checkBuildVolumeDependencies() error { return errBuildVolumeUnsupported }
 
 func createBuildVolume(context.Context, string, string, uint64) error {
 	return errBuildVolumeUnsupported

@@ -69,17 +69,20 @@ Git or an explicit URL and SHA-256 for a source archive in
 `requirements.txt`. Public wheel images are shared. Private packages and
 source builds use a project and recipe identity. Jobs use attempt-owned
 copy-on-write views. The same rule applies to named Python locks used by
-an extension's main command or sidecars.
+an extension's main command or sidecars. Registration protects their images
+from cache trim between runs.
 
 The build can use system tools, read-only build tools, the network and a
 private writable volume. The worker reserves up to 16 GiB for the cold
 build volume above the disk floor, then checks headroom again before
 copying out the verified image. Linux uses bubblewrap and an ext4 backing
 file mounted with `fuse2fs`. The worker needs `mke2fs`, `fusermount3` and
-access to `/dev/fuse`. macOS uses Seatbelt and a preallocated APFS disk
-image. Windows and workers without these facilities or a usable
-copy-on-write view use ordinary preparation. Placement prefers an
-eligible isolated route for the same variant.
+access to `/dev/fuse`. A missing tool such as `fuse2fs` appears by name in
+worker inventory and `myce status`. Install it on the worker's `PATH` and
+restart the worker to rerun the capability probe. macOS uses Seatbelt and a
+preallocated APFS disk image. Windows and workers without these facilities
+or a usable copy-on-write view use ordinary preparation. Placement prefers
+an eligible isolated route for the same variant.
 
 ## Discover CPU targets from locks
 

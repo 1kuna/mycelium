@@ -72,11 +72,26 @@ func (p *pass) canChoosePreparation(r *route) bool {
 
 func (p *pass) canPrepare(r *route) bool {
 	state := r.m.v.Environments[r.missing.Key]
-	active := contract.OtherPreparation(r.m.v.Environments, r.missing.Key)
+	if state.RetryAt != nil && p.now.Before(*state.RetryAt) {
+		return false
+	}
+	if contract.OtherPreparation(r.m.v.Environments, r.missing.Key) != "" {
+		return p.canYieldPreparation(r)
+	}
 	return r.m.v.Prewarm && !r.diskBlocked && !r.m.v.Sample.AtDiskFloor() &&
-		(active == "" || r.j.v.Class == "production" && p.s.Needed[active] != "production") &&
-		(state.RetryAt == nil || !p.now.Before(*state.RetryAt)) &&
 		(state.State == contract.EnvironmentBuilding || r.m.v.Sample.FreeCPUs >= 1 && r.m.slack("ram", nil) > 0)
+}
+
+// Yielding the builder can free the very resources needed to admit its replacement.
+func (p *pass) canYieldPreparation(r *route) bool {
+	if !r.m.v.Prewarm || r.j.v.Class != "production" {
+		return false
+	}
+	if r.block != nil && r.block.Code != contract.ReasonMemoryReading && r.block.Code != contract.ReasonWaitingForRoom {
+		return false
+	}
+	active := contract.OtherPreparation(r.m.v.Environments, r.missing.Key)
+	return active != "" && p.s.Needed[active] != "production"
 }
 
 func (p *pass) readyEnvironment(j *job, r *route) {

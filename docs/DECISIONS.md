@@ -11,9 +11,10 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
   that the worker is running its installer. Waiting for the build slot,
   disk headroom or a retry consumes the window. Production preparations
   take precedence over lower classes for that slot. A build stops after
-  two hours and spends an infrastructure retry. Busy capacity pauses the
-  relative window under the existing placement rules. An absolute
-  `start_by` and `give_up_at` continue to run.
+  two hours and spends an infrastructure retry. A preparation receipt also
+  caps the pause at two hours from the queue's offer, even across a queue
+  restart. Busy capacity pauses the relative window under the existing
+  placement rules. An absolute `start_by` and `give_up_at` continue to run.
 
 <a id="my-75"></a>
 

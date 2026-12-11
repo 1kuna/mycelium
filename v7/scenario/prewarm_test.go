@@ -163,6 +163,7 @@ func TestProductionPreparationTakesLowerClassSlot(t *testing.T) {
 	f.submit(experiment)
 	f.step()
 	m.environments = map[string]contract.EnvironmentPreparation{lower: {State: contract.EnvironmentBuilding}}
+	m.ownerCPUs = float64(m.k.cpus)
 	m.checkin()
 	production, _ := gpuLock("production build")
 	production.Class = "production"
@@ -174,8 +175,82 @@ func TestProductionPreparationTakesLowerClassSlot(t *testing.T) {
 	higher := variants[0].Environment.Key
 	f.submit(production)
 	f.step()
-	if m.reply.PrepareKey != higher {
-		t.Fatalf("worker should yield %q to build %q, got %q", lower, higher, m.reply.PrepareKey)
+	if m.reply.PrepareKey != higher || m.reply.Recipe != nil {
+		t.Fatalf("worker should yield %q for %q with no free CPU, got key %q and recipe %v", lower, higher, m.reply.PrepareKey, m.reply.Recipe)
+	}
+	m.environments = nil
+	if r := m.checkin(); r.Recipe != nil {
+		t.Fatal("the freed slot admitted a build with no free CPU")
+	}
+	m.ownerCPUs = 0
+	m.checkin()
+	f.until("offer production preparation once resources return", func() bool {
+		return m.reply.Recipe != nil && m.reply.Recipe.Key == higher
+	})
+}
+
+func TestBuildHeartbeatsDoNotRewriteSharingJobs(t *testing.T) {
+	f := newFleet(t, smallGPU)
+	m := f.machine("small-gpu-a")
+	s, key := gpuLock("shared environment")
+	s.Class = "production"
+	a := f.submit(s)
+	s.Name = "second owner"
+	b := f.submit(s)
+	f.step()
+	receipt := m.reply.PrepareID
+	if receipt == "" {
+		t.Fatal("background preparation was not offered a receipt")
+	}
+	for i := range 2 {
+		elapsed := time.Duration(i+1) * time.Second
+		m.environments = map[string]contract.EnvironmentPreparation{key: {
+			State: contract.EnvironmentBuilding, PrepareID: receipt, BuildElapsed: &elapsed,
+		}}
+		f.clock.Advance(time.Second)
+		m.checkin()
+		f.tick()
+		for _, j := range []*contract.Job{&a, &b} {
+			got := f.job(j.ID)
+			assertPreparation(t, got, contract.EnvironmentBuilding)
+			if i == 1 && got.Revision != j.Revision {
+				t.Errorf("heartbeat rewrote job %s at revision %d, previously %d", got.ID, got.Revision, j.Revision)
+			}
+			*j = got
+		}
+	}
+}
+
+func TestPreparationReceiptBoundsProductionWindowAcrossRestart(t *testing.T) {
+	f := newFleet(t, smallGPU)
+	m := f.machine("small-gpu-a")
+	s, key := gpuLock("long preparation")
+	f.submit(s)
+	f.step()
+	receipt := m.reply.PrepareID
+	if receipt == "" {
+		t.Fatal("background preparation was not offered a receipt")
+	}
+	// A production job can join a build that has already used almost all
+	// of the receipt's time. The worker's reported elapsed time stays low.
+	f.clock.Advance(contract.EnvironmentBuildLimit - 8*time.Second)
+	elapsed := time.Second
+	m.environments = map[string]contract.EnvironmentPreparation{key: {
+		State: contract.EnvironmentBuilding, PrepareID: receipt, BuildElapsed: &elapsed,
+	}}
+	m.checkin()
+	s.Name, s.Class, s.StartWindow = "joined production", "production", "5s"
+	j := f.submit(s)
+	for i := range 16 {
+		if i == 6 {
+			assertPreparation(t, f.job(j.ID), contract.EnvironmentBuilding)
+			f.restart()
+			m.checkin()
+		}
+		f.step()
+	}
+	if got := f.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
+		t.Fatalf("fresh heartbeats extended the production window past the receipt deadline: %s %s", got.State, got.DiagnosticCode)
 	}
 }
 
@@ -252,11 +327,14 @@ variants:
 		"main/requirements.txt": []byte("example @ git+https://example.invalid/repository@0123456789abcdef0123456789abcdef01234567\n"),
 		"side/requirements.txt": []byte("companion @ https://example.invalid/companion.tar.gz#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"),
 	}}
-	var registered contract.Extension
-	if err := f.c.Call(f.ctx, http.MethodPost, "/api/extensions", ext, &registered); err != nil {
+	registered, err := env.Register(ext)
+	if err != nil {
 		t.Fatal(err)
 	}
-	s := contract.Spec{Name: "named source environments", Project: "example", Extension: "source-fixture@1", WorkerData: contract.WorkerDataEphemeral}
+	if err := f.c.Call(f.ctx, http.MethodPost, "/api/extensions", ext, nil); err != nil {
+		t.Fatal(err)
+	}
+	s := contract.Spec{Name: "named source environments", Project: "example", Class: "production", Extension: "source-fixture@1", WorkerData: contract.WorkerDataEphemeral}
 	j := f.submit(s)
 	for _, lock := range []string{"example @ git+", "companion @ https:"} {
 		f.until("offer the next isolated recipe", func() bool { return m.reply.Recipe != nil })
@@ -273,5 +351,18 @@ variants:
 	launch := m.attempt(j.ID).launch
 	if !launch.CacheOnly || !launch.Variant.UsesIsolatedImages() || len(launch.Variant.SidecarEnvironments) != 1 {
 		t.Fatalf("launch did not use the ready image set: %+v", launch.Variant)
+	}
+	if err := m.exit(j.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.job(j.ID); got.State != contract.StateSucceeded {
+		t.Fatalf("expected the production job to finish before checking registration protection: %s", got.State)
+	}
+	f.restart()
+	needed := m.checkin().Needed
+	for name, recipe := range registered.Variants[0].Environments {
+		if needed[recipe.Key] != "production" || needed[contract.RegisteredImageProtection(recipe.Key)] != "production" {
+			t.Errorf("registered environment %s lost production trim protection", name)
+		}
 	}
 }

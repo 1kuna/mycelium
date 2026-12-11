@@ -91,6 +91,7 @@ type marker struct {
 	Public              bool              `json:"public,omitempty"`
 	WheelRecordsChecked bool              `json:"wheel_records_checked,omitempty"`
 	IsolatedBuild       bool              `json:"isolated_build,omitempty"`
+	RecipeKey           string            `json:"recipe_key,omitempty"` // unscoped recipe for registered image protection
 }
 
 // check records one passed qualification and what it ran against.
@@ -134,7 +135,10 @@ func (c *Cache) IsolatedBuildStatus(ctx context.Context) string {
 	if !c.hasIsolatedBuildRuntime() {
 		return "worker has no isolated build runtime"
 	}
-	if !buildVolumeAvailable() || c.probeBuildVolume(ctx) != nil {
+	if err := checkBuildVolumeDependencies(); err != nil {
+		return err.Error()
+	}
+	if c.probeBuildVolume(ctx) != nil {
 		return "worker has no bounded staging for isolated builds"
 	}
 	return ""
@@ -295,8 +299,11 @@ func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRe
 	case recipe.LockedWheels():
 		return c.prepareLockedWheels(ctx, r)
 	case recipe.IsolatedImage():
-		if !c.hasIsolatedBuildRuntime() || !buildVolumeAvailable() {
+		if !c.hasIsolatedBuildRuntime() {
 			return contract.Activation{}, environmentNotReady("isolated environment builds are unavailable")
+		}
+		if err := checkBuildVolumeDependencies(); err != nil {
+			return contract.Activation{}, environmentNotReady(err.Error())
 		}
 		cache, err := c.isolatedImageCache(recipe)
 		if err != nil {
@@ -1183,6 +1190,9 @@ func (c *Cache) Entries() []contract.CacheEntry {
 				continue
 			}
 			entry.Bytes, entry.LastUsed = m.Bytes, info.ModTime()
+			if m.IsolatedBuild && m.RecipeKey != "" {
+				entry.ProtectionKey = contract.RegisteredImageProtection(m.RecipeKey)
+			}
 		} else if info, err := d.Info(); err == nil {
 			entry.Bytes, entry.LastUsed = treeBytes(dir), info.ModTime()
 		}

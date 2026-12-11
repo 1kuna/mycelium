@@ -278,7 +278,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		return marker{}, err
 	}
 	start := time.Now()
-	m := marker{Key: r.Key, Backend: r.Backend, IsolatedBuild: true, WheelRecordsChecked: true,
+	m := marker{Key: r.Key, RecipeKey: RecipeKey(r), Backend: r.Backend, IsolatedBuild: true, WheelRecordsChecked: true,
 		Activation: map[string]string{"PATH": "venv/bin", "VIRTUAL_ENV": "venv"}}
 	run := func(args ...string) error {
 		if req.BuildRunning != nil {

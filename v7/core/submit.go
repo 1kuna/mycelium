@@ -425,19 +425,25 @@ func (q *Queue) markReady(w *txn, j *store.Job) {
 // startBy is a production job's start deadline as of now. The relative
 // window is suspended while the plan waits for capacity or a required build
 // is progressing.
-func startBy(j *store.Job, now time.Time) *time.Time {
+func (q *Queue) startBy(j *store.Job, now time.Time) *time.Time {
 	if j.StartBy == nil || j.StartWait == nil {
 		return j.StartBy
 	}
-	if j.StartWaitUntil != nil && j.StartWaitUntil.Before(now) {
-		now = *j.StartWaitUntil
+	if build := j.StartBuildWait; build != nil {
+		m := q.machines[build.Machine]
+		if m == nil || m.rec.Preparation == nil || m.rec.Preparation.ID != build.Receipt {
+			return j.StartBy
+		}
+		if until := m.rec.Preparation.ProgressUntil; until.Before(now) {
+			now = until
+		}
 	}
 	return tptr(j.StartBy.Add(max(0, now.Sub(*j.StartWait))))
 }
 
 // endStartWait ends a capacity wait, keeping the deadline it moved to.
-func endStartWait(j *store.Job, now time.Time) {
-	j.StartBy, j.StartWait, j.StartWaitUntil = startBy(j, now), nil, nil
+func (q *Queue) endStartWait(j *store.Job, now time.Time) {
+	j.StartBy, j.StartWait, j.StartBuildWait = q.startBy(j, now), nil, nil
 }
 
 // capacityWait names the plan's waits that pause a relative start window:

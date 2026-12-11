@@ -222,6 +222,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			}
 		}
 		if m != nil {
+			q.recordBuildProgress(w, rec, c, m.period)
 			q.admitStarts(w, m, rec.Inventory, c, &reply)
 		}
 		if !q.settlePreparation(w, rec, c) {
@@ -270,7 +271,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	}
 	reply.CustodyProofs = true
 	m.period = reply.Period
-	reply.Off, reply.Leaving, reply.Needed, reply.Tools = m.rec.Off, m.rec.Leaving, q.neededKeys(), q.tools()
+	reply.Off, reply.Leaving, reply.Needed, reply.Tools = m.rec.Off, m.rec.Leaving, q.neededKeys(true), q.tools()
 	if reply.PrepareKey != "" {
 		reply.Period, m.period = busyPeriod, busyPeriod
 	}
@@ -378,6 +379,7 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 		rec = w.machine(c.Machine)
 		switch {
 		case c.Session != rec.Session:
+			q.endBuildWaits(w, rec)
 			rec.Leaving, rec.Previous, rec.Preparation = false, nil, nil
 			if m.succeeds(c.PreviousSession) {
 				rec.Previous = append(slices.Clone(m.rec.Previous), m.rec.Session)
@@ -949,7 +951,7 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time) {
 	}
 	a.StartedAt = tptr(w.now)
 	j := w.job(a.Ref.Job)
-	late := j.Starts == 0 && j.StartBy != nil && at.After(*startBy(j, w.now))
+	late := j.Starts == 0 && j.StartBy != nil && at.After(*q.startBy(j, w.now))
 	j.Starts++
 	j.Refused = maps.Clone(j.Refused)
 	delete(j.Refused, a.Machine)
@@ -978,7 +980,7 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		l.Command, l.Workdir, l.Env, l.Sidecars = e.Main.Command, e.Main.Workdir, e.Main.Env, e.Sidecars
 	}
 	if j.StartBy != nil && j.Starts == 0 {
-		l.StartBy = startBy(j, q.clock.Now())
+		l.StartBy = q.startBy(j, q.clock.Now())
 	}
 	ephemeral := s.WorkerData == contract.WorkerDataEphemeral
 	l.RetainEnvironment = ephemeral && v.RetainsPublicEnvironment(mv)

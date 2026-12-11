@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 	"mycelium/v7/runtime"
 )
 
@@ -46,7 +47,8 @@ esac
 
 	root := t.TempDir()
 	run := runtime.New(runtime.Config{BuildDataRoot: root, PublicImages: PublicImageRoot(root), PrivateWheelCache: ProjectWheelCache(root)})
-	c := NewWithProjectWheels(root, nil, run, nil).(*Cache)
+	sweep := files.NewSweeper()
+	c := NewWithProjectWheels(root, sweep, run, nil).(*Cache)
 	c.public.stagingBytes = 96 << 20
 	if reason := c.IsolatedBuildStatus(t.Context()); reason != "" {
 		t.Skip(reason)
@@ -57,6 +59,7 @@ esac
 
 	inv := contract.Inventory{IsolatedEnvironmentBuilds: "ready", WheelImages: true}
 	var shared string
+	var ordinary string
 	for i, project := range []string{"project-a", "project-b"} {
 		recipe := pythonRequirements("example==1 --hash=sha256:" + digest + "\n")
 		spec := contract.Spec{Project: project, WorkerData: contract.WorkerDataEphemeral,
@@ -70,6 +73,7 @@ esac
 			t.Fatal("capable worker did not select an isolated image")
 		}
 		if i == 0 {
+			ordinary = RecipeKey(recipe)
 			act, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: *selected})
 			if err != nil {
 				t.Fatal(err)
@@ -100,5 +104,21 @@ esac
 		if payload, err := os.ReadFile(filepath.Join(PublicImageRoot(root), shared, "venv", "payload")); err != nil || string(payload) != "public package\n" {
 			t.Fatalf("shared image was not published: %q, %v", payload, err)
 		}
+	}
+	// Extension registration protects the recipe independently of which
+	// consuming project's image was built from it.
+	sweep.SetNeeded(map[string]string{contract.RegisteredImageProtection(ordinary): "production"})
+	if err := sweep.Trim(t.Context(), root, true); err != nil {
+		t.Fatal(err)
+	}
+	if !IsolatedEnvironmentRetained(root, shared) {
+		t.Fatal("trim removed the image of a registered recipe")
+	}
+	sweep.SetNeeded(nil)
+	if err := sweep.Trim(t.Context(), root, true); err != nil {
+		t.Fatal(err)
+	}
+	if IsolatedEnvironmentRetained(root, shared) {
+		t.Fatal("trim retained an image with no protection")
 	}
 }

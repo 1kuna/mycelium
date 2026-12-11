@@ -12,8 +12,8 @@ import (
 )
 
 func TestIsolatedStagingCannotExceedDiskBudget(t *testing.T) {
-	if !buildVolumeAvailable() {
-		t.Skip("the worker account lacks the bounded staging tools")
+	if err := checkBuildVolumeDependencies(); err != nil {
+		t.Skip(err)
 	}
 	stage := t.TempDir()
 	work, err := mountBuildVolume(t.Context(), stage, 96<<20)

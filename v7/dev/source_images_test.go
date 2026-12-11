@@ -17,11 +17,14 @@ import (
 	goruntime "runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
+	"mycelium/v7/files"
 	"mycelium/v7/runtime"
 )
 
@@ -166,9 +169,12 @@ dependencies = [{ name = "archive-demo" }, { name = "git-demo" }]
 	workCtx, stopWorkers := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() { done <- dev.Workers(workCtx, server.URL) }()
-	t.Cleanup(func() {
+	stopAndWait := sync.OnceFunc(func() {
 		stopWorkers()
 		<-done
+	})
+	t.Cleanup(func() {
+		stopAndWait()
 		server.Close()
 		if err := dev.Close(); err != nil {
 			t.Error(err)
@@ -293,5 +299,27 @@ time.sleep(60)
 	secondExtension := attempt(extensionSpec)
 	if !slices.Equal(withSidecar.IsolatedEnvironments, secondExtension.IsolatedEnvironments) {
 		t.Fatalf("repeat extension source image receipt: %+v", secondExtension)
+	}
+
+	// Use the queue's protection after all jobs finish, against the actual
+	// worker images. Stop the disposable worker before opening its cache.
+	stopAndWait()
+	checkin, err := c.Checkin(ctx, contract.Checkin{Machine: "trim-fixture", Session: "trim-session", Inventory: &contract.Inventory{
+		Kind: contract.MachineKind{OS: goruntime.GOOS, Arch: goruntime.GOARCH},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheRoot := filepath.Join(root, "workers", "fake-1", "cache", "environments")
+	sweep := files.NewSweeper()
+	env.NewWithProjectWheels(cacheRoot, sweep, nil, nil)
+	sweep.SetNeeded(checkin.Needed)
+	if err := sweep.Trim(ctx, cacheRoot, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range withSidecar.IsolatedEnvironments {
+		if !env.IsolatedEnvironmentRetained(cacheRoot, key) {
+			t.Errorf("registered source image %s did not survive trim between jobs", key)
+		}
 	}
 }
