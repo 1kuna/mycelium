@@ -4,6 +4,7 @@ package env
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -26,11 +27,14 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 	if os.Getenv("MYCE_TEST_REAL_UV") != "1" {
 		t.Skip("requires uv, build isolation, and public package downloads")
 	}
-	if _, err := exec.LookPath("uv"); err != nil {
-		t.Fatal(err)
-	}
-	root := t.TempDir()
-	run := runtime.New(runtime.Config{BuildDataRoot: root})
+	state := t.TempDir()
+	cache := filepath.Join(state, "cache")
+	root := filepath.Join(cache, "environments")
+	run := runtime.New(runtime.Config{
+		StateRoot: state, BuildDataRoot: cache, Slice: runtime.WorkerSlice(os.Getenv("MYCE_TEST_WORKER_SLICE")),
+		PublicImages: PublicImageRoot(root), PrivateWheelCache: ProjectWheelCache(root),
+		EnvironmentCache: root, EnvironmentEntryParents: EnvironmentEntryParents(root),
+	})
 	c := NewWithProjectWheels(root, nil, run, nil).(*Cache)
 	c.project.stagingBytes = 768 << 20
 	if reason := c.IsolatedBuildStatus(t.Context()); reason != "" {
@@ -90,11 +94,17 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 
 func TestCapableWorkerSharesPublicImageAcrossProjects(t *testing.T) {
 	const digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	bin := t.TempDir()
+	state := t.TempDir()
+	root := filepath.Join(state, "cache", "environments")
+	bin := filepath.Join(root, "tools", "fixture")
+	if err := os.MkdirAll(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
 	// Synthetic installer. Run it through the native sandbox and real
 	// staging volume, publication and copy-on-write activation.
 	script := `#!/bin/sh
 set -eu
+if (printf tampered >> "$0"); then exit 14; fi
 case "$2" in
 venv)
 	mkdir -p "$UV_PROJECT_ENVIRONMENT/bin" "$UV_PROJECT_ENVIRONMENT/lib/python3.12/site-packages"
@@ -114,8 +124,7 @@ esac
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	root := t.TempDir()
-	run := runtime.New(runtime.Config{BuildDataRoot: root, PublicImages: PublicImageRoot(root), PrivateWheelCache: ProjectWheelCache(root)})
+	run := runtime.New(runtime.Config{StateRoot: state, BuildDataRoot: filepath.Dir(root), PublicImages: PublicImageRoot(root), PrivateWheelCache: ProjectWheelCache(root)})
 	sweep := files.NewSweeper()
 	c := NewWithProjectWheels(root, sweep, run, nil).(*Cache)
 	c.public.stagingBytes = 96 << 20
@@ -189,5 +198,23 @@ esac
 	}
 	if IsolatedEnvironmentRetained(root, shared) {
 		t.Fatal("trim retained an image with no protection")
+	}
+}
+
+type refusedBuildProbe struct{ contract.Runner }
+
+func (refusedBuildProbe) IsolatesBuilds() bool { return true }
+
+func (refusedBuildProbe) Start(context.Context, contract.ProcessSpec) (contract.Process, error) {
+	return nil, errors.New("fixture sandbox launch denied")
+}
+
+func TestIsolatedBuildStatusRejectsSandboxLaunchFailure(t *testing.T) {
+	if reason := buildVolumeDependencyProblem(); reason != "" {
+		t.Skip(reason)
+	}
+	c := NewWithProjectWheels(t.TempDir(), nil, refusedBuildProbe{}, nil).(*Cache)
+	if reason := c.IsolatedBuildStatus(t.Context()); reason != contract.BuildDiagnosticReason(contract.BuildDiagnosticSandbox) {
+		t.Fatalf("wanted a sandbox refusal in inventory, got %q", reason)
 	}
 }

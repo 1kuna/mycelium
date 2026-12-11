@@ -82,15 +82,18 @@ file mounted with `fuse2fs`. The worker needs `mke2fs`, `fusermount3` and
 access to `/dev/fuse`. A missing tool such as `fuse2fs` appears by name in
 worker inventory and `myce status`. Install it on the worker's `PATH` and
 restart the worker to rerun the capability probe. macOS uses Seatbelt and a
-preallocated APFS disk image. Windows and workers without these facilities
+preallocated APFS disk image. The startup probe mounts the same kind of
+volume, writes to it through the build sandbox, and verifies and unmounts
+it before advertising isolated builds. Windows and workers without these facilities
 or a usable copy-on-write view use ordinary preparation. Placement prefers
 an eligible isolated route for the same variant. If the isolated staging or
 sandbox fails, the worker reports the reason, withdraws isolated build
 support until restart, and the queue can use ordinary preparation without
 charging the job a retry. An installer failure follows the normal build
 retry policy. Status and the worker log report a fixed diagnostic with a
-stable code, such as `hash_mismatch` or `git_fetch_failed`. The worker
-discards raw installer output after classification.
+stable code, such as `hash_mismatch` or `git_fetch_failed`. The local worker
+log also records bounded sandbox setup errors. The worker discards raw
+installer output after classification.
 
 ## Discover CPU targets from locks
 

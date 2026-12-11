@@ -152,7 +152,11 @@ func (c *Cache) IsolatedBuildStatus(ctx context.Context) string {
 		return failure.Cause.Reason
 	}
 	if err := c.probeBuildVolume(ctx); err != nil {
-		return contract.BuildDiagnosticReason(contract.BuildDiagnosticStaging)
+		var failure *contract.CauseError
+		if errors.As(err, &failure) && failure.Cause.Code == contract.CauseIsolatedBuildUnavailable {
+			return failure.Cause.Reason
+		}
+		return isolationSetupFailure(contract.BuildDiagnosticStaging, err).Cause.Reason
 	}
 	return ""
 }

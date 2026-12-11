@@ -1,8 +1,11 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -12,6 +15,56 @@ import (
 
 	"mycelium/v7/contract"
 )
+
+func TestIsolatedBuildSetupDiagnosticsStayLocal(t *testing.T) {
+	for _, setupFails := range []bool{true, false} {
+		t.Run(strconv.FormatBool(setupFails), func(t *testing.T) {
+			root := t.TempDir()
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			tool := filepath.Join(root, "fixture-confiner")
+			script := "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n"
+			if setupFails {
+				script = "#!/bin/sh\nprintf 'fixture bind denied\\n%02000dignored-tail\\n' 0 >&2\nexit 125\n"
+			}
+			if err := os.WriteFile(tool, []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			p := plan{Exe: exe, Dirs: contract.AttemptDirs{Root: root},
+				Members: []member{{Dir: root, Argv: []string{"/bin/sh", "-c", "printf 'fixture installer stderr' >&2; exit 1"}}},
+				Policy:  policy{IsolatedBuild: true, Enforcer: "bwrap", Tool: tool}}
+			data, err := json.Marshal(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := planPath(root)
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			exit, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer exit.Close()
+			var stdout, stderr bytes.Buffer
+			cmd := exec.CommandContext(t.Context(), exe, childArg, "supervise", path)
+			cmd.ExtraFiles, cmd.Stdin = []*os.File{exit}, strings.NewReader(goAhead)
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := cmd.Run(); err == nil {
+				t.Fatal("fixture must fail")
+			}
+			if setupFails {
+				if !strings.Contains(stderr.String(), "fixture bind denied") || stderr.Len() > 1200 || stdout.Len() != 0 {
+					t.Fatalf("wanted bounded setup stderr in the local log only, got stderr length %d and stdout %q", stderr.Len(), &stdout)
+				}
+			} else if stderr.Len() != 0 || stdout.String() != "fixture installer stderr" {
+				t.Fatalf("installer output must stay in its own stream: stdout %q, stderr %q", &stdout, &stderr)
+			}
+		})
+	}
+}
 
 func TestLegacyReleaseCgroupProof(t *testing.T) {
 	root := t.TempDir()

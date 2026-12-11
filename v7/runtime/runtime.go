@@ -182,6 +182,11 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	cmd.Env = []string{}
 	cmd.Dir = s.Dirs.Root
 	cmd.SysProcAttr = attr
+	if s.IsolatedBuild {
+		// Supervisor diagnostics use the worker's local log, separate from
+		// installer output and the public exit cause.
+		cmd.Stderr = os.Stderr
+	}
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		g.close()

@@ -274,12 +274,15 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err != nil {
 		return marker{}, isolatedBuildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticMissingTool, err)
 	}
-	uv, err = filepath.EvalSymlinks(uv)
+	tool, err := os.Open(uv)
 	if err != nil {
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticMissingTool, err)
 	}
-	tmp := environ["TMPDIR"]
-	if err := os.Mkdir(tmp, 0700); err != nil {
+	// The pinned installer can live under the worker's private state root.
+	// Give the sandbox its own read-only copy on the bounded volume.
+	uv = filepath.Join(volume, "uv")
+	err = writeIsolatedBuildTool(ctx, uv, tool)
+	if err := errors.Join(err, tool.Close()); err != nil {
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 	}
 	start := time.Now()
@@ -290,20 +293,10 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			req.BuildRunning(true)
 			defer req.BuildRunning(false)
 		}
-		var output installerOutput
-		spec := contract.ProcessSpec{
-			Ref: contract.AttemptRef{Job: "env-" + r.Key[:12]}, Dirs: contract.AttemptDirs{Root: stage, Work: work, Tmp: tmp, Scratch: tmp},
-			Workdir: work, Command: append([]string{uv, "--no-progress"}, args...), Env: environ,
-			IsolatedBuild: true, Network: true, ReadRoots: []string{uv}, OOMScoreAdj: req.OOMScoreAdj,
-			Background: req.BackgroundRAM > 0, MemoryLimit: req.BackgroundRAM, Logs: &output,
-		}
-		reading, err := c.runStep(ctx, spec, filepath.Join(stage, stepFile))
+		reading, err := c.runIsolatedBuildStep(ctx, stage, work, append([]string{uv, "--no-progress"}, args...), environ, req)
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
-		if err == nil || ctx.Err() != nil {
-			return err
-		}
-		return isolatedInstallerFailure(err, output)
+		return err
 	}
 	fmt.Fprintf(logs, "environment %s: building in isolation\n", short(r.Key))
 	switch path.Base(r.LockFile) {
@@ -371,6 +364,32 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	}
 	c.recordBytes(r.Key, m.Bytes)
 	return m, nil
+}
+
+func writeIsolatedBuildTool(ctx context.Context, path string, src io.Reader) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0700)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(f, contextReader{ctx, src})
+	return errors.Join(err, f.Close())
+}
+
+func (c *Cache) runIsolatedBuildStep(ctx context.Context, stage, work string, argv []string, environ map[string]string, req contract.EnvRequest) (contract.AttemptReading, error) {
+	var output installerOutput
+	tmp := environ["TMPDIR"]
+	spec := contract.ProcessSpec{
+		Ref:     contract.AttemptRef{Job: "env-" + short(filepath.Base(stage))},
+		Dirs:    contract.AttemptDirs{Root: stage, Work: work, Tmp: tmp, Scratch: tmp},
+		Workdir: work, Command: argv, Env: environ, ReadRoots: []string{argv[0]},
+		IsolatedBuild: true, Network: true, OOMScoreAdj: req.OOMScoreAdj,
+		Background: req.BackgroundRAM > 0, MemoryLimit: req.BackgroundRAM, Logs: &output,
+	}
+	reading, err := c.runStep(ctx, spec, filepath.Join(stage, stepFile))
+	if err == nil || ctx.Err() != nil {
+		return reading, err
+	}
+	return reading, isolatedInstallerFailure(err, output)
 }
 
 var errIsolatedImageBudget = errors.New("environment image exceeds its staging disk budget")
