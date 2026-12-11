@@ -13,10 +13,10 @@ import (
 // rank, scarce-host yield, shared-host pressure, memory stops, upgrade
 // drains and maintenance all stop an attempt here, and a tree the queue
 // let go (stale, released, slept) ends through the same stopTreeLocked. A saving job gets
-// SIGTERM and its grace, then the tree is killed (XPU attempts are
-// cooperative and are not); non-saving work stops at once. The job keeps
-// its ID and key and spends no retry: the queue reads that from the
-// planned outcome.
+// SIGTERM and its save grace. Other planned moves can also allow time to
+// exit after SIGTERM. The worker kills the tree at the end of its grace
+// except on XPU, where it waits for cooperative exit. The job keeps its ID
+// and key and spends no retry: the queue reads that from the planned outcome.
 
 // firstSaveWindow is the grace before a job's first measured save. A first
 // save has no timing evidence: at 100 MB/s a 41 GiB save takes about seven
@@ -28,7 +28,7 @@ type stopReq struct {
 	cause        contract.StopCause
 	save         bool          // ask a saving job to save and exit
 	kill         bool          // kill the tree now
-	grace        time.Duration // bound on save-and-exit; 0 = the measured rule
+	grace        time.Duration // time to exit after SIGTERM; zero uses saveGrace only if saving
 	wall         bool          // the job's own wall time ran out
 	reading      *contract.MemoryStopReading
 	reason       string // a memory stop's pool, footprint, E, free and reserve

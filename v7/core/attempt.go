@@ -41,7 +41,7 @@ const usageHalfLife = 24 * time.Hour
 
 // priorityStop reports stops that count toward the two-stop guard.
 func priorityStop(c contract.StopCause) bool {
-	return c == contract.StopPreempt || c == contract.StopRank || c == contract.StopYield || c == contract.StopInteractiveTurn
+	return c == contract.StopPreempt || c == contract.StopRank || c == contract.StopYield
 }
 
 // endAttempt records how an attempt ended and settles its job. res carries
@@ -118,7 +118,6 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if j.Attempt != a.Ref.Attempt || j.State.Terminal() {
 		return
 	}
-	j.InteractiveTurn = ""
 	buildRefusal := a.Phase == contract.PhaseRefused && cause != nil && cause.Code == contract.CauseEnvironmentBuildFailed
 	switch {
 	case j.CancelledAt != nil:

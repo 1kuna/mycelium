@@ -87,9 +87,6 @@ func (q *Queue) tryRecover(w *txn, a *store.Attempt, r contract.AttemptReport) {
 		stop.At = w.now
 		recovered.Stop = &stop
 	}
-	if job.InteractiveTurn != a.Machine {
-		job.InteractiveTurn = ""
-	}
 	recovered.ExpiredAt = nil
 	w.note(j.ID, "recovered attempt custody")
 }

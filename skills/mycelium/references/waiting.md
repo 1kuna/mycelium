@@ -31,7 +31,7 @@ idle machines take the job.
 | `waiting_for_room` | mycelium | First in line for RAM, card memory or cores; the room is fenced for it. |
 | `behind_higher` | mycelium | A higher-ranked job needs the same room first. `hold.detail` names it. |
 | `faster_elsewhere` | mycelium | A faster route is expected to finish it sooner than a free slower one. |
-| `releasing` | mycelium | A stopped attempt is releasing its machine, such as an interactive server yielding your job its turn. |
+| `releasing` | mycelium | A stopping attempt still holds resources. The queue is waiting for exact release. |
 | `machine_silent` | mycelium | The only fitting machines missed check-ins. Assigned attempts keep their numbers through deploy gaps. After 75 seconds without contact, or 150 seconds during widespread silence, a reachable peer can retry from the last accepted checkpoint. |
 | `waiting_for_memory_reading` | mycelium | A fitting worker is checking in. Placement waits for a current host or card memory reading. |
 | `retrying` | mycelium | Requeued after an attempt ended; the next plan places it. |
@@ -86,21 +86,20 @@ what happened in words.
 Free capacity is used first, and any work that can run concurrently does. A
 higher tier moves lower-tier work only when that work can save
 (`resumable`) or restart (`preemptible`); the move spends no retry.
-Production and interactive make room at once; production can also move
-interactive work.
+Production and interactive can order lower-tier work to stop as soon as
+needed. Only production or higher-ranked work can preempt an interactive
+job. Competing batch work waits or uses another route.
 
 The highest-ranked waiting job fences the room it needs. Lower work
 backfills that room only when it finishes first (a learned duration or
 `advanced.wall_time`) or can move; the head reclaims movable borrowers when
 it starts. Other room stays open to anyone.
 
-An open-ended interactive server owes blocked batch work one turn: once the
-server has run long enough to pay for its move, the queue asks it to save or
-exit, runs the batch attempt, then gives the server its room back. Save or
-exit promptly on the stop signal. Within a
-tier, jobs order by readiness, deadline and age, and projects share by recent
-use and policy weight. Order your own work with `after:` and the right class,
-not with pauses or held-back submissions.
+On SIGTERM, an interactive job gets its full stop grace to finish its current
+request and exit. A job that does not save gets one control window based on
+the worker's check-in interval. Within a tier, jobs order by readiness,
+deadline and age, and projects share by recent use and policy weight. Order
+your own work with `after:` and the right class.
 
 Production must start within its start window (`start_window`, default 150 s,
 at most 1 h; or an absolute `start_by`). Waiting for busy capacity, or for a

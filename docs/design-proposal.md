@@ -75,9 +75,9 @@ qualified extension. Start with [START-HERE](START-HERE.md); the
   Unsupported hardware is reported, never silently replaced.
 - **Classes.** `production` work is never stopped for a lower class and can stop
   `experiment` work, the default. `interactive` lets serving jobs make room
-  ahead of other non-production work. A batch job that needs an interactive
-  resident's room earns a protected turn after sustained contention.
-  [MY-76](DECISIONS.md#my-76) · [v7 scheduling model](v7/scheduling-model.md)
+  ahead of other non-production work. Only production or higher-ranked work
+  can preempt an interactive job, which gets its full stop grace to exit.
+  [Interactive preemption ruling](DECISIONS.md#interactive-preemption-2026-12-11)
 - **Results.** Only outputs from an attempt that passed its checks become the
   result. `myce result` verifies each file's size and SHA-256 as it downloads.
 - **Saving progress.** The queue gives each attempt `MYCE_CHECKPOINT_DIR`. A job
@@ -393,7 +393,8 @@ critical maintenance.
   resumes from its last accepted save; XPU attempts stay cooperative. The worker publishes the final save
   after the process exits, and the next machine resumes from the newest accepted
   save.
-- Non-saving CPU work stops at once and restarts elsewhere.
+- A non-saving job stopped to make room gets one control window after SIGTERM
+  to exit. The worker measures that window from when it signals the job.
 - The job keeps its ID and key and spends no infrastructure retry or loss. After
   two planned displacements it gets a minimum run window before another
   priority stop.

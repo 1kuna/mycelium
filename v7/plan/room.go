@@ -465,13 +465,11 @@ func (m *machine) cardFree(d *device, r *route, g gone) bool {
 // reclaimable reports a live lower-ranked movable backfill holder that r's
 // head can stop immediately once real blockers finish.
 func (p *pass) reclaimable(r *route, h *holder) bool {
-	if !h.backfill || h.stopping || h.a == nil || h.job == nil {
+	if !h.backfill {
 		return false
 	}
-	if h.a.Class == "production" && r.j.v.Class != "production" || p.guarded(h) {
-		return false
-	}
-	return r.j.rank.compare(h.job.rank) < 0
+	_, ok := p.cause(r.j, h, false)
+	return ok
 }
 
 // immovableInteractive reports a running open-ended interactive resident that
@@ -483,25 +481,6 @@ func (p *pass) immovableInteractive(r *route, h *holder) bool {
 	}
 	_, movable := p.cause(r.j, h, false)
 	return !movable
-}
-
-// interactiveTurn grants a conflicting batch waiter one attempt after an
-// interactive resident has had time to make its placement worthwhile. The
-// wait starts at the overlap, so old queued work cannot evict a new server
-// immediately. A deployment on another route never calls for this stop.
-func (p *pass) interactiveTurn(j *job, h *holder) bool {
-	if preemptsLower(j.v.Class) || h.a.Class != "interactive" || h.a.Launching {
-		return false
-	}
-	m := p.byID[h.a.Machine]
-	waiting := later(j.v.WaitingSince, h.a.StartedAt)
-	cost := m.v.Allowance
-	if h.a.Resumable {
-		cost = max(cost, p.moveCost(h))
-	} else if e := p.estimate(h.job, h.a.Variant, m); e.Setup > 0 {
-		cost += e.Setup
-	}
-	return !p.now.Before(waiting.Add(cost))
 }
 
 func (p *pass) interactiveResidents(r *route) []string {

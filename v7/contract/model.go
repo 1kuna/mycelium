@@ -573,8 +573,6 @@ type JobView struct {
 	PinDevice       string
 	Resumable       bool
 	Preemptible     bool
-	WaitingSince    time.Time
-	InteractiveTurn string            // machine whose interactive resident yielded to this batch job
 	WallTime        time.Duration     // declared execution upper bound; 0 = unbounded
 	ResumeTargets   []ExecutionTarget // where its newest save may resume (resume_compatibility); nil: anywhere
 	PlannedStops    int
@@ -613,20 +611,16 @@ type Tier struct {
 // order projects and classes within those bands.
 func (p Policy) Tier(project, class string) int {
 	index := p.tierIndex(project, class)
-	band := p.InteractiveTurnTier()
+	band := max(2, len(p.Tiers)+1)
 	switch class {
 	case "production":
 		return index
 	case "interactive":
-		return band + 1 + index
+		return band + index
 	default:
-		return 2*band + 1 + index
+		return 2*band + index
 	}
 }
-
-// InteractiveTurnTier is the rank of the batch job for which an interactive
-// attempt has already released room. Production still goes first.
-func (p Policy) InteractiveTurnTier() int { return max(2, len(p.Tiers)+1) }
 
 func (p Policy) tierIndex(project, class string) int {
 	if len(p.Tiers) == 0 {
@@ -698,25 +692,24 @@ type Start struct {
 type StopCause string
 
 const (
-	StopPreempt         StopCause = "preempt"          // higher tier needs the room (MY-56)
-	StopRank            StopCause = "rank"             // higher-ranked same-tier waiting work (MY-70)
-	StopInteractiveTurn StopCause = "interactive_turn" // an interactive resident yields after sustained batch contention
-	StopYield           StopCause = "scarce_yield"     // portable work leaves a scarce host (MY-18, MY-26)
-	StopMemory          StopCause = "memory"           // memory v2 R4
-	StopOwner           StopCause = "owner"            // owner return / pressure (worker freezes first)
-	StopLeave           StopCause = "leave"
-	StopOff             StopCause = "maintenance"
-	StopUpgrade         StopCause = "upgrade"
-	StopCancel          StopCause = "cancel"
-	StopSplit           StopCause = "split" // network-split duplicate (keep the newest save)
-	StopPause           StopCause = "pause" // myce pause --yield
+	StopPreempt StopCause = "preempt"      // higher tier needs the room (MY-56)
+	StopRank    StopCause = "rank"         // higher-ranked same-tier waiting work (MY-70)
+	StopYield   StopCause = "scarce_yield" // portable work leaves a scarce host (MY-18, MY-26)
+	StopMemory  StopCause = "memory"       // memory v2 R4
+	StopOwner   StopCause = "owner"        // owner return / pressure (worker freezes first)
+	StopLeave   StopCause = "leave"
+	StopOff     StopCause = "maintenance"
+	StopUpgrade StopCause = "upgrade"
+	StopCancel  StopCause = "cancel"
+	StopSplit   StopCause = "split" // network-split duplicate (keep the newest save)
+	StopPause   StopCause = "pause" // myce pause --yield
 )
 
 type Stop struct {
 	Ref   AttemptRef
 	Cause StopCause
 	Save  bool          // ask a saving job to save and exit
-	Grace time.Duration // measured save time plus one control window
+	Grace time.Duration // time allowed to exit after the worker signals the stop
 	For   string        // job ID the room is for, if any
 }
 
