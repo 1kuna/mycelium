@@ -141,6 +141,23 @@ evidence.
    or task lease, including when repeated at the same reservation.
    This preserves real failures and ends fault loops at the cost of charging
    failures that happen during teardown.
+
+   Orchestrator decision 2026-12-10, updated 2026-12-11, implementation detail,
+   not a Zach ruling. This corrects the earlier rule for exit zero and forced
+   escalation. For an ordinary command, the worker journals delivery before
+   signalling SIGTERM. A command exit recorded before delivery settles
+   normally. A command exit recorded after delivery settles as the stop's
+   outcome, including exit zero after a checkpoint. Mycelium's own forced kill
+   after a stop it ordered is never a host fault: if the worker journaled an
+   escalation (kill after grace, or a RAM-protection kill) for a stop and no
+   command exit was recorded, the command was still running when Mycelium
+   killed it, so settle it as the stop's outcome. Missing proof of ordering
+   uses ordinary rules only when no escalation was journaled. An independently
+   recorded fatal signal or crash after delivery keeps its exit-fault evidence
+   while settling under the stop; only Mycelium's own `SIGTERM` or journaled
+   kill carries no fault. A sidecar failure recorded before delivery keeps its
+   cause. Confirmed kernel OOM evidence feeds memory learning even when the
+   attempt settles as a stop.
 4. **Keep the original stop through cancel, escalation and restart.** Record
    the first order durably and journal the worker's first effective stop,
    origin and absolute local escalation deadline before signalling. A cancel

@@ -91,6 +91,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if res != nil {
 		o.Run, o.Setup, o.Staging, o.StagedBytes, o.Peaks, o.CPUCores = res.Run, res.Setup, res.Staging, res.StagedBytes, res.Peaks, res.CPUCores
 		a.Peaks = res.Peaks
+		a.ExitFault = res.ExitFault
 		a.PeakSamples = mergePeakSamples(a.PeakSamples, res.PeakSamples, a.Expected)
 		recordWorkerStop(a, res.StopKind, res.MemoryAtStop)
 		if res.MemoryAtStop != nil && cause != nil && cause.RAMAtReserve {
@@ -107,6 +108,10 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	stripNonMemoryRAMRaise(&o, a)
 	excludeUnprovenMemoryStop(&o, a)
+	if outcome == contract.OutcomePlanned && (provenMemoryStop(a) || kernelMemoryFault(a.ExitFault)) {
+		// Preserve the stop outcome while giving R5 its independent evidence.
+		o.Outcome = contract.OutcomeJobFault
+	}
 	w.obs = append(w.obs, o)
 	q.chargeUsage(w, j.Spec.Project, a, o.Run)
 	if expired {
@@ -125,6 +130,15 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	case outcome == contract.OutcomeAccepted:
 		j.ExitCode, j.Cause, j.Outputs = res.ExitCode, nil, res.Outputs
 		q.finish(w, j, contract.StateSucceeded, "", "")
+	case outcome == contract.OutcomePlanned && a.ExitFault != nil:
+		q.settleStoppedFault(w, j, a)
+	case outcome == contract.OutcomePlanned && provenMemoryStop(a):
+		j.Cause = cause
+		if msg := q.memoryExceedsFleet(j, a); msg != "" {
+			q.finish(w, j, contract.StateFailed, "memory_exceeds_fleet", msg)
+			return
+		}
+		q.requeue(w, j, "memory stop: "+cmp.Or(cause.Reason, "over its expected peak"))
 	case outcome == contract.OutcomeJobFault && cause != nil && cause.Code == contract.CauseMemoryOverExpected:
 		// A memory stop is a move (spec §2.5): the job keeps its ID and
 		// spends no retry, and its next attempt waits for the raised E
@@ -205,6 +219,56 @@ func recordRefusal(j *store.Job, machine string) {
 	j.Refused = refused
 }
 
+func kernelMemoryFault(c *contract.Cause) bool { return c != nil && c.Code == "memory_killed" }
+
+// settleStoppedFault keeps stop disposition on the attempt while applying
+// the job's finite budget to independently established, retryable faults.
+func (q *Queue) settleStoppedFault(w *txn, j *store.Job, a *store.Attempt) {
+	cause := a.ExitFault
+	j.Cause = cause
+	if kernelMemoryFault(cause) {
+		if msg := q.memoryExceedsFleet(j, a); msg != "" {
+			q.finish(w, j, contract.StateFailed, "memory_exceeds_fleet", msg)
+			return
+		}
+		if j.Spec.MemoryLimitGB == nil && provenMemoryStop(a) && q.canRaiseRAM(j, a) {
+			q.requeue(w, j, "memory stop: kernel OOM raised the next reservation")
+			return
+		}
+	} else if cause.Class != "host" {
+		q.finish(w, j, contract.StateFailed, cause.Code, cmp.Or(cause.Reason, causeText(cause)))
+		return
+	}
+	if recordLoss(j) {
+		q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "infrastructure retries exhausted after "+causeText(cause))
+		return
+	}
+	q.requeue(w, j, "fault during stop: "+causeText(cause))
+}
+
+func (q *Queue) canRaiseRAM(j *store.Job, a *store.Attempt) bool {
+	pk := a.Peaks["ram"]
+	from := max(pk.Bytes, pk.Expected, a.Expected["ram"])
+	if from == 0 || a.Variant >= len(q.variants[j.ID]) || a.Variant < 0 {
+		return false
+	}
+	v, jv := q.variants[j.ID][a.Variant], q.staticJob(j.Spec)
+	for _, m := range q.machines {
+		mv := staticMachine(m)
+		if contract.VariantKeyOn(v, mv.Inventory.KindFor(v.Target)) != a.VariantKey {
+			continue
+		}
+		if ceil, why := plan.StaticFit(&jv, &v, &mv); why == "" && ceil > from {
+			for _, pool := range m.sample.Pools {
+				if pool.Name == "ram" && pool.Ceiling() > from {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // fenceMemoryStop requires RAM observed after the stopped tree exited.
 // A check-in can report release beside a sample from before that release.
 func (q *Queue) fenceMemoryStop(w *txn, a *store.Attempt, stoppedAt time.Time) {
@@ -268,7 +332,7 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 	// A failed job's live attempt still stops through the move path.
 	if state != contract.StateSucceeded {
 		if a := w.attempt(store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})); a != nil && a.Executable() && a.Stop == nil {
-			a.Stop = &store.StopOrder{Cause: contract.StopCancel, At: w.now, Grace: q.window(a.Machine)}
+			q.orderStop(w, a, contract.Stop{Cause: contract.StopCancel})
 			if a.Unsent {
 				q.releaseAttempt(w, a, nil)
 			}
@@ -633,7 +697,7 @@ func (q *Queue) memoryExceedsFleet(j *store.Job, a *store.Attempt) string {
 		return ""
 	}
 	pk, ok := a.Peaks["ram"]
-	if !ok || !pk.OverE {
+	if !ok || !pk.OverE && !pk.Killed {
 		return ""
 	}
 	from := max(pk.Bytes, pk.Expected)
@@ -756,10 +820,10 @@ func (q *Queue) cancel(w *txn, j *store.Job, why string) {
 		wa := w.attempt(store.AttemptID(a.Ref))
 		switch {
 		case wa.ExpiredAt != nil && wa.EndedAt == nil:
-			wa.Stop = &store.StopOrder{Cause: contract.StopCancel, At: w.now}
+			q.orderStop(w, wa, contract.Stop{Cause: contract.StopCancel})
 			q.settleExpiry(w, wa)
-		case wa.Executable() && (wa.Stop == nil || wa.Stop.Cause != contract.StopCancel):
-			wa.Stop = &store.StopOrder{Cause: contract.StopCancel, At: w.now, Grace: q.window(wa.Machine)}
+		case wa.Executable():
+			q.orderStop(w, wa, contract.Stop{Cause: contract.StopCancel})
 			if wa.Unsent {
 				q.releaseAttempt(w, wa, nil)
 			}
@@ -780,6 +844,18 @@ func (q *Queue) cancel(w *txn, j *store.Job, why string) {
 		return
 	}
 	q.settleCancel(w, j)
+}
+
+func (q *Queue) orderStop(w *txn, a *store.Attempt, s contract.Stop) {
+	if a.Stop != nil {
+		return // cancellation changes disposition through the job
+	}
+	window := q.window(a.Machine)
+	if s.Grace <= 0 {
+		s.Grace = contract.StopGrace(s.Save, 0, window)
+	}
+	a.Stop = &store.StopOrder{Cause: s.Cause, Save: s.Save, Grace: s.Grace, At: w.now,
+		Window: window, For: s.For, RAMAtReserve: s.Cause == contract.StopMemory}
 }
 
 // window is one control window for a machine: its measured check-in

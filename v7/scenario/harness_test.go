@@ -405,7 +405,11 @@ func (m *machine) tryCheckin() (contract.CheckinReply, error) {
 		c.Inventory = &inv
 	}
 	for _, a := range m.attempts {
-		c.Attempts = append(c.Attempts, contract.AttemptReport{Ref: a.ref, Phase: a.phase, Started: a.began != nil, StartedAt: a.began, Cause: a.cause})
+		r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Started: a.began != nil, StartedAt: a.began, Cause: a.cause}
+		if a.stop != nil {
+			r.Stopping, r.StopKind, r.StopDelivered = true, a.stop.Cause, true
+		}
+		c.Attempts = append(c.Attempts, r)
 	}
 	m.mu.Unlock()
 	reply, err := m.c.Checkin(m.f.ctx, c)
@@ -452,7 +456,7 @@ func (m *machine) tryCheckin() (contract.CheckinReply, error) {
 				m.attempts[d.Ref] = a
 				m.starts++
 			}
-		case contract.ActStop, contract.ActKill:
+		case contract.ActStop:
 			if a != nil && a.stop == nil {
 				dd := d
 				a.stop = &dd

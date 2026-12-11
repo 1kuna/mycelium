@@ -360,7 +360,10 @@ func darwinAdjustJobEnvironment(p *plan, home string) {
 
 func grantLaunchPlan(p *plan) error {
 	read := "user:" + p.Policy.JobUser + " allow read,readattr,readextattr,readsecurity"
-	return darwinACL(planPath(p.Dirs.Root), read, false)
+	if err := darwinACL(planPath(p.Dirs.Root), read, false); err != nil {
+		return err
+	}
+	return darwinACL(launchGatePath(p.Dirs.Root), read, false)
 }
 
 func checkDarwinJobIdentity(p *plan) error {

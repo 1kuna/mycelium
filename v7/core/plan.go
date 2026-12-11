@@ -56,6 +56,12 @@ func (q *Queue) planPass() error {
 	if learned && q.cfg.Learn != nil {
 		q.estimator, q.estAt = est, n
 	}
+	if q.cfg.Learn != nil && n != len(q.obs) {
+		// Settlement added evidence while learning ran. The next pass must
+		// learn it before granting a retry at the previous reservation.
+		q.kickLocked()
+		return nil
+	}
 	snap := q.snapshot()
 	if est != nil {
 		fillEstimates(&snap, est)
@@ -273,8 +279,8 @@ func (q *Queue) apply(p contract.Plan) error {
 		for _, sp := range p.Stops {
 			j := q.jobs[sp.Ref.Job]
 			wa := w.attempt(store.AttemptID(sp.Ref))
-			wa.Stop = &store.StopOrder{Cause: sp.Cause, Save: sp.Save && j.Spec.Resumable, Grace: sp.Grace,
-				At: w.now, For: sp.For, RAMAtReserve: sp.Cause == contract.StopMemory}
+			sp.Save = sp.Save && j.Spec.Resumable
+			q.orderStop(w, wa, sp)
 			if wa.Unsent {
 				q.releaseAttempt(w, wa, nil)
 			} else {

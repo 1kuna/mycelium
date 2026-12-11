@@ -365,7 +365,7 @@ func TestStopWithSavePublishesFinalAfterExit(t *testing.T) {
 	if r, _ := h.report(ref1); r.Phase != contract.PhaseSaving {
 		t.Fatalf("phase %s", r.Phase)
 	}
-	p.exit(contract.Exit{Code: 0})
+	p.exit(contract.Exit{Code: 143, Signaled: true, CommandExitAt: h.clock.Now().Add(time.Nanosecond)})
 	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 	res, _ := h.api.result()
 	if res.Outcome != contract.OutcomePlanned || res.Success || res.Cause.Code != string(contract.StopPreempt) {
@@ -406,7 +406,9 @@ func TestKillAfterGrace(t *testing.T) {
 		}
 		h.until(func() bool { _, k, _, _ := p.state(); return k == 1 }, false)
 		h.until(func() bool { _, ok := h.api.result(); return ok }, false)
-		if res, _ := h.api.result(); res.Outcome != contract.OutcomePlanned {
+		if res, _ := h.api.result(); res.Outcome != contract.OutcomePlanned ||
+			res.Cause == nil || res.Cause.Code != string(contract.StopLeave) ||
+			res.ExitFault != nil || res.StopKind != contract.StopLeave {
 			t.Fatalf("result: %+v", res)
 		}
 	}
@@ -444,9 +446,10 @@ func TestCancelWinsOverStop(t *testing.T) {
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{
 		{Ref: ref1, Action: contract.ActStop, Save: true, Grace: time.Hour, Cause: contract.StopRank},
-		{Ref: ref1, Action: contract.ActKill, Cause: contract.StopCancel},
+		{Ref: ref1, Action: contract.ActStop, Cause: contract.StopCancel},
 	}})
 	h.cycle()
+	h.runner.proc(0).exit(contract.Exit{Code: 2})
 	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 	if res, _ := h.api.result(); res.Outcome != contract.OutcomeCancelled {
 		t.Fatalf("result: %+v", res)
@@ -507,7 +510,7 @@ func TestOwnerStaysSavingJobMoves(t *testing.T) {
 	if term, _, frozen, _ := plain.state(); term != 0 || !frozen {
 		t.Fatal("non-saving job should stay frozen")
 	}
-	saving.exit(contract.Exit{Code: 0})
+	saving.exit(contract.Exit{Code: 143, Signaled: true, CommandExitAt: h.clock.Now().Add(time.Nanosecond)})
 	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 	if res, _ := h.api.result(); res.Outcome != contract.OutcomePlanned || res.Cause.Code != string(contract.StopOwner) {
 		t.Fatalf("result: %+v", res)
@@ -1145,7 +1148,7 @@ func TestOutputFaultsNameWhoseFault(t *testing.T) {
 }
 
 // A stale directive ends the tree through the stop path and preserves the
-// local files once it exits, sending no result. A plain tree is killed at once;
+// local files once it exits, sending no result. A plain tree gets one window;
 // an XPU tree, returning after a partition, is asked to stop and drains
 // cooperatively, never killed, and holds both of its cards until it exits.
 func TestStaleStopsAndPreserves(t *testing.T) {
@@ -1169,8 +1172,11 @@ func TestStaleStopsAndPreserves(t *testing.T) {
 			h.cycle()
 			p := h.runner.proc(0)
 			term, killed, _, _ := p.state()
-			if !xpu && killed != 1 {
-				t.Fatal("stale tree not killed")
+			if !xpu {
+				if term != 1 || killed != 0 {
+					t.Fatalf("stale tree: terminate %d kill %d", term, killed)
+				}
+				h.clock.Advance(time.Minute)
 			}
 			if xpu {
 				if term != 1 || killed != 0 {
@@ -1432,7 +1438,7 @@ func TestPlannedStopKeepsTheFinalSaveUntilPublished(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { os.Chmod(filepath.Join(dir, "generation-3"), 0o700) })
-			h.runner.proc(0).exit(contract.Exit{Code: 0, Signaled: false})
+			h.runner.proc(0).exit(contract.Exit{Code: 143, Signaled: true, CommandExitAt: h.clock.Now().Add(time.Nanosecond)})
 			if c.fix != nil {
 				h.until(func() bool {
 					r, ok := h.report(ref1)
@@ -1561,6 +1567,8 @@ func TestWallTime(t *testing.T) {
 	h.cycle()
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
 	h.clock.Advance(time.Hour)
+	h.until(func() bool { term, _, _, _ := h.runner.proc(0).state(); return term == 1 }, false)
+	h.clock.Advance(time.Minute)
 	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 	if res, _ := h.api.result(); res.Outcome != contract.OutcomeJobFault || res.Cause.Code != "wall_time_exceeded" {
 		t.Fatalf("result: %+v", res)
@@ -1600,9 +1608,10 @@ func TestSleepNoticeLetsAttemptsGo(t *testing.T) {
 	h.cycle()
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
 	h.w.signal(h.ctx, contract.SignalSleepSoon)
-	if _, killed, _, _ := h.runner.proc(0).state(); killed != 1 {
-		t.Fatal("attempt kept running after the sleep notice")
+	if term, killed, _, _ := h.runner.proc(0).state(); term != 1 || killed != 0 {
+		t.Fatalf("sleep teardown: terminate %d kill %d", term, killed)
 	}
+	h.clock.Advance(time.Minute)
 	h.until(h.gone(ref1), false)
 	if _, ok := h.api.result(); ok {
 		t.Fatal("a slept attempt sent a result")
@@ -2128,6 +2137,10 @@ func TestStaleEphemeralAttemptPreservesUnacceptedOutput(t *testing.T) {
 	}
 	h.api.push(contract.CheckinReply{Stale: []contract.AttemptRef{ref1}})
 	h.cycle()
+	if term, killed, _, _ := h.runner.proc(0).state(); term != 1 || killed != 0 {
+		t.Fatalf("stale tree: terminate %d kill %d", term, killed)
+	}
+	h.clock.Advance(time.Minute)
 	h.until(h.gone(ref1), false)
 	h.restart()
 	if b, err := os.ReadFile(output); err != nil || string(b) != "local result" {

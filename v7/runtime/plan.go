@@ -228,12 +228,12 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 	read := append(slices.Clone(s.ReadRoots), s.ExecRoots...)
 	if sandbox {
 		read = append(read, systemRoots(s.Network)...)
-		read = append(read, exe, planPath(s.Dirs.Root))
+		read = append(read, exe, planPath(s.Dirs.Root), launchGatePath(s.Dirs.Root))
 	}
 	pol.Read = canonicalAll(compact(read))
 	pol.InputPaths = canonicalAll(compact(s.InputPaths))
 	// Read grants are not in own: a hidden path inside one stays hidden.
-	own := append([]string{cfg.StateRoot, exe, planPath(s.Dirs.Root)}, pol.Write...)
+	own := append([]string{cfg.StateRoot, exe, planPath(s.Dirs.Root), launchGatePath(s.Dirs.Root)}, pol.Write...)
 	if p.Overlay != nil {
 		own = append(own, p.Overlay.Image)
 	}

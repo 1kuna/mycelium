@@ -716,6 +716,20 @@ type Stop struct {
 	For   string        // job ID the room is for, if any
 }
 
+// FirstSaveGrace covers a first save before the recipe has a measurement.
+const FirstSaveGrace = 15 * time.Minute
+
+// StopGrace fixes the shutdown window when a stop starts.
+func StopGrace(save bool, measured, window time.Duration) time.Duration {
+	if !save {
+		return window
+	}
+	if measured <= 0 {
+		return FirstSaveGrace
+	}
+	return measured + window
+}
+
 // Fence keeps room on one machine for a named head until its start.
 type Fence struct {
 	Machine string

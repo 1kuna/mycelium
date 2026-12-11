@@ -57,6 +57,7 @@ type fakeAPI struct {
 	logGate           chan struct{} // when set, AppendLogs waits on it: a slow link
 	busy              int           // the next n results are refused: retention is removing a named file
 	pendingCheckpoint bool          // the exact attempt's expired custody is awaiting proof
+	cancelCheckpoint  bool          // the exact attempt can still report its exit
 	saves             []contract.CheckpointPublication
 	forgot            bool // the queue forgot this machine: it refuses check-ins until one carries the inventory
 }
@@ -121,6 +122,9 @@ func (f *fakeAPI) PublishCheckpoint(_ context.Context, p contract.CheckpointPubl
 	}
 	if f.stale[p.Ref] || p.Session != f.session {
 		return contract.CheckpointAck{}, contract.ErrStale
+	}
+	if f.cancelCheckpoint {
+		return contract.CheckpointAck{}, &contract.APIError{Status: 409, Code: contract.CodeCheckpointCancelled}
 	}
 	if f.pendingCheckpoint {
 		f.ev.add("checkpoint pending")
@@ -195,11 +199,13 @@ type fakeProc struct {
 
 	mu         sync.Mutex
 	terminated int
+	termErrors int
 	killed     int
 	frozen     bool
 	background bool
 	thaws      int
 	started    time.Time
+	killExit   func() contract.Exit
 }
 
 func newProc(ref contract.AttemptRef, dirs contract.AttemptDirs, ev *events) *fakeProc {
@@ -217,15 +223,24 @@ func (p *fakeProc) Custody() contract.Custody {
 func (p *fakeProc) Done() <-chan contract.Exit { return p.done }
 func (p *fakeProc) Terminate() error {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.terminated++
-	p.mu.Unlock()
+	if p.termErrors > 0 {
+		p.termErrors--
+		return errors.New("temporary signal failure")
+	}
 	return nil
 }
 func (p *fakeProc) Kill() error {
 	p.mu.Lock()
 	p.killed++
+	onKill := p.killExit
 	p.mu.Unlock()
-	p.exit(contract.Exit{Code: -1, Signaled: true})
+	if onKill != nil {
+		p.exit(onKill())
+		return nil
+	}
+	p.exit(contract.Exit{Code: -1, Signaled: true, Cause: &contract.Cause{Operation: "run", Class: "host", Code: contract.CauseExitUnknown}})
 	return nil
 }
 func (p *fakeProc) Freeze() error {

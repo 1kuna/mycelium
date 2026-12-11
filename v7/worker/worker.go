@@ -131,6 +131,7 @@ type worker struct {
 	memoryAt          time.Time // when the last memory reading finished on this clock
 	owners            ownersPeak
 	period            time.Duration
+	stopWindow        time.Duration
 	custodyProofs     bool   // learned from a successful queue check-in
 	prevSession       string // the session the queue last bound; reported until a check-in carrying it succeeds
 	saved             bool   // this session is on disk for the next worker process
@@ -572,6 +573,7 @@ func (w *worker) cycle(ctx context.Context) {
 	if reply.Period > 0 {
 		w.period = reply.Period
 	}
+	w.stopWindow = reply.StopWindow
 	// Released attempts this check-in reported are acknowledged: forget them.
 	for _, r := range c.Attempts {
 		if r.Phase != contract.PhaseReleased {
@@ -929,6 +931,11 @@ func (w *worker) checkin() contract.Checkin {
 	}
 	for _, a := range w.attempts {
 		r := a.report()
+		if !a.stopFirst.Delivery.IsZero() {
+			r.StopDelivered = true
+			r.StopTiming = &contract.StopTiming{Local: a.stopFirst.Local, Elapsed: max(0, w.clock.Now().Sub(a.stopFirst.Started)),
+				Grace: a.stopFirst.Grace, Window: a.stopFirst.Window}
+		}
 		if w.custodyProofs {
 			if p, ok := a.proc.(interface{ LiveTree() bool }); ok && a.live() {
 				r.LiveTree = p.LiveTree()
@@ -1048,6 +1055,7 @@ func onPath(names []string) []string {
 func (w *worker) apply(reply contract.CheckinReply) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.retryStopsLocked()
 	for _, ref := range reply.Stale {
 		if a := w.attempts[ref]; a != nil {
 			w.abandonLocked(a, reply.CustodyProofs)
@@ -1062,11 +1070,7 @@ func (w *worker) apply(reply contract.CheckinReply) {
 			}
 		case contract.ActStop:
 			if a != nil {
-				w.haltLocked(a, stopReq{cause: d.Cause, save: d.Save, grace: d.Grace})
-			}
-		case contract.ActKill:
-			if a != nil {
-				w.haltLocked(a, stopReq{cause: d.Cause, kill: true})
+				w.haltLocked(a, stopReq{cause: d.Cause, save: d.Save, grace: d.Grace, window: d.StopWindow, ordered: true})
 			}
 		case contract.ActRelease:
 			if a != nil {

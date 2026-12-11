@@ -24,7 +24,7 @@ func (q *Queue) expireGrant(w *txn, a *store.Attempt) {
 	if j == nil || a.Stop != nil || j.CancelledAt != nil || a.StartedAt != nil && lossExhausted(j) {
 		// Settle the current job first, then record expiry so a peer offer
 		// can retire the lost machine's inventory even for an ordered stop.
-		q.endAttempt(w, a, q.stopOutcome(a), contactExpired, nil)
+		q.endAttempt(w, a, stopOutcome(a, j, contactExpired), contactExpired, nil)
 		a.ExpiredAt = a.EndedAt
 		return
 	}
@@ -34,7 +34,7 @@ func (q *Queue) expireGrant(w *txn, a *store.Attempt) {
 
 func (q *Queue) settleExpiry(w *txn, a *store.Attempt) {
 	if a.ExpiredAt != nil {
-		q.endAttempt(w, a, q.stopOutcome(a), contactExpired, nil)
+		q.endAttempt(w, a, stopOutcome(a, w.jobOr(a.Ref.Job), contactExpired), contactExpired, nil)
 	}
 }
 

@@ -123,28 +123,30 @@ type Attempt struct {
 	Class         string                           `json:"class"`
 	Resumable     bool                             `json:"resumable,omitempty"`
 
-	GrantedAt         time.Time                    `json:"granted_at"`
-	StartedAt         *time.Time                   `json:"started_at,omitempty"`
-	ExpiredAt         *time.Time                   `json:"expired_at,omitempty"`   // result authority suspended until recovery or a later offer
-	PeerOffered       bool                         `json:"peer_offered,omitempty"` // an expired attempt has a replacement offer on another machine
-	EndedAt           *time.Time                   `json:"ended_at,omitempty"`
-	Phase             contract.AttemptPhase        `json:"phase,omitempty"`
-	Reported          bool                         `json:"reported,omitempty"` // a check-in has listed it
-	App               *AppProgress                 `json:"-"`                  // volatile: the job's newest progress report, never stored
-	Stop              *StopOrder                   `json:"stop,omitempty"`
-	Outcome           contract.Outcome             `json:"outcome,omitempty"`
-	Cause             *contract.Cause              `json:"cause,omitempty"`
-	Released          bool                         `json:"released,omitempty"`
-	ReleaseSource     string                       `json:"release_source,omitempty"`
-	Kept              contract.FileManifest        `json:"kept,omitempty"`
-	ResultTransferred bool                         `json:"result_transferred,omitempty"` // the queue committed an ephemeral attempt result
-	Deletion          *contract.DeletionReceipt    `json:"deletion,omitempty"`
-	EnvironmentView   *contract.EnvironmentView    `json:"environment_view,omitempty"`
-	LastSave          time.Time                    `json:"last_save,omitzero"`
-	Peaks             map[string]contract.PoolPeak `json:"peaks,omitempty"`
-	PeakSamples       map[string]uint64            `json:"peak_samples,omitempty"`
-	MemoryAtStop      *contract.MemoryStopReading  `json:"memory_at_stop,omitempty"`
-	WorkerStop        contract.StopCause           `json:"worker_stop,omitempty"`
+	GrantedAt           time.Time                    `json:"granted_at"`
+	StartedAt           *time.Time                   `json:"started_at,omitempty"`
+	ExpiredAt           *time.Time                   `json:"expired_at,omitempty"`   // result authority suspended until recovery or a later offer
+	PeerOffered         bool                         `json:"peer_offered,omitempty"` // an expired attempt has a replacement offer on another machine
+	EndedAt             *time.Time                   `json:"ended_at,omitempty"`
+	Phase               contract.AttemptPhase        `json:"phase,omitempty"`
+	Reported            bool                         `json:"reported,omitempty"` // a check-in has listed it
+	App                 *AppProgress                 `json:"-"`                  // volatile: the job's newest progress report, never stored
+	Stop                *StopOrder                   `json:"stop,omitempty"`
+	Outcome             contract.Outcome             `json:"outcome,omitempty"`
+	Cause               *contract.Cause              `json:"cause,omitempty"`
+	Released            bool                         `json:"released,omitempty"`
+	ReleaseSource       string                       `json:"release_source,omitempty"`
+	Kept                contract.FileManifest        `json:"kept,omitempty"`
+	ResultTransferred   bool                         `json:"result_transferred,omitempty"` // the queue committed an ephemeral attempt result
+	Deletion            *contract.DeletionReceipt    `json:"deletion,omitempty"`
+	EnvironmentView     *contract.EnvironmentView    `json:"environment_view,omitempty"`
+	LastSave            time.Time                    `json:"last_save,omitzero"`
+	Peaks               map[string]contract.PoolPeak `json:"peaks,omitempty"`
+	PeakSamples         map[string]uint64            `json:"peak_samples,omitempty"`
+	MemoryAtStop        *contract.MemoryStopReading  `json:"memory_at_stop,omitempty"`
+	WorkerStop          contract.StopCause           `json:"worker_stop,omitempty"`
+	WorkerStopDelivered bool                         `json:"worker_stop_delivered,omitempty"`
+	ExitFault           *contract.Cause              `json:"exit_fault,omitempty"`
 }
 
 // Live reports whether the attempt may still hold its machine.
@@ -159,6 +161,7 @@ type StopOrder struct {
 	Save         bool               `json:"save,omitempty"`
 	Grace        time.Duration      `json:"grace,omitempty"`
 	At           time.Time          `json:"at"`
+	Window       time.Duration      `json:"window,omitempty"`
 	For          string             `json:"for,omitempty"`
 	Kill         bool               `json:"kill,omitempty"`
 	RAMAtReserve bool               `json:"ram_at_reserve,omitempty"` // a planner memory move used a measured RAM shortage

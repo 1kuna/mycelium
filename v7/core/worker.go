@@ -270,6 +270,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	}
 	reply.CustodyProofs = true
 	m.period = reply.Period
+	reply.StopWindow = m.allowance()
 	reply.Off, reply.Leaving, reply.Needed, reply.Tools = m.rec.Off, m.rec.Leaving, q.neededKeys(), q.tools()
 	if reply.PrepareKey != "" {
 		reply.Period, m.period = busyPeriod, busyPeriod
@@ -397,18 +398,18 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 // process that may still run.
 func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*contract.Directive, bool) {
 	id := store.AttemptID(a.Ref)
+	j := w.jobOr(a.Ref.Job)
 	alive := r.Phase != contract.PhaseExited && r.Phase != contract.PhaseReleased && r.Phase != contract.PhaseRefused
 	if a.ExpiredAt != nil && a.EndedAt == nil {
-		j := w.jobOr(a.Ref.Job)
 		if j != nil && j.CancelledAt == nil && j.Pause == nil {
 			switch r.Phase {
 			case contract.PhaseRecovering:
 				return nil, false // the worker cannot yet signal the tree
 			case contract.PhaseRunning, contract.PhaseFrozen, contract.PhaseSaving:
-				return stopDirective(a), false // still awaiting proof or a later offer
+				return stopDirective(a, j), false // still awaiting proof or a later offer
 			case contract.PhaseStaging, contract.PhasePreparing:
 				if a.Stop != nil {
-					return stopDirective(a), false
+					return stopDirective(a, j), false
 				}
 			}
 		}
@@ -431,9 +432,10 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		}
 		return &contract.Directive{Ref: a.Ref, Action: contract.ActRelease, ResultAccepted: a.ResultTransferred}, false
 	}
-	if r.Stopping && (r.StopKind != "" && a.WorkerStop != r.StopKind || a.MemoryAtStop == nil && r.MemoryAtStop != nil) {
+	if r.Stopping && (r.StopKind != "" && a.WorkerStop != r.StopKind || a.MemoryAtStop == nil && r.MemoryAtStop != nil || r.StopDelivered && !a.WorkerStopDelivered) {
 		wa := w.attempt(id)
 		recordWorkerStop(wa, r.StopKind, r.MemoryAtStop)
+		wa.WorkerStopDelivered = r.StopDelivered
 		a = wa
 	}
 	if r.EnvironmentView != nil && (a.EnvironmentView == nil || *a.EnvironmentView != *r.EnvironmentView) {
@@ -454,14 +456,14 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 	case contract.PhaseRefused:
 		wa := w.attempt(id)
 		wa.Released = true
-		outcome := q.stopOutcome(wa)
-		if outcome == contract.OutcomeHostFault {
-			switch {
-			case r.Cause.LaunchFaultCode() != "":
-				outcome = contract.OutcomeJobFault
-			case r.Cause != nil && placementState[r.Cause.Code]:
-				outcome = contract.OutcomePlanned
-			}
+		outcome := contract.OutcomeHostFault
+		switch {
+		case j != nil && j.CancelledAt != nil:
+			outcome = contract.OutcomeCancelled
+		case r.Cause.LaunchFaultCode() != "":
+			outcome = contract.OutcomeJobFault
+		case r.Cause != nil && placementState[r.Cause.Code]:
+			outcome = contract.OutcomePlanned
 		}
 		q.endAttempt(w, wa, outcome, r.Cause, nil)
 		if outcome == contract.OutcomeHostFault && r.Cause != nil && deterministic[r.Cause.Code] {
@@ -475,15 +477,16 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 	case contract.PhaseExited:
 		return nil, false // the result arrives through Complete
 	}
-	return stopDirective(a), false
+	return stopDirective(a, j), false
 }
 
-func stopDirective(a *store.Attempt) *contract.Directive {
+func stopDirective(a *store.Attempt, j *store.Job) *contract.Directive {
 	if s := a.Stop; s != nil {
-		if s.Kill {
-			return &contract.Directive{Ref: a.Ref, Action: contract.ActKill, Cause: s.Cause}
+		cause := s.Cause
+		if j != nil && j.CancelledAt != nil {
+			cause = contract.StopCancel
 		}
-		return &contract.Directive{Ref: a.Ref, Action: contract.ActStop, Save: s.Save, Grace: s.Grace, Cause: s.Cause}
+		return &contract.Directive{Ref: a.Ref, Action: contract.ActStop, Save: s.Save, Grace: s.Grace, StopWindow: s.Window, Cause: cause}
 	}
 	return nil
 }
@@ -496,18 +499,21 @@ func (q *Queue) releaseAttempt(w *txn, a *store.Attempt, cause *contract.Cause) 
 	}
 	a.Released = true
 	q.settleExpiry(w, a)
-	q.endAttempt(w, a, q.stopOutcome(a), cause, nil)
+	q.endAttempt(w, a, stopOutcome(a, w.jobOr(a.Ref.Job), cause), cause, nil)
 	q.afterRelease(w, a.Ref.Job)
 }
 
-// stopOutcome attributes an attempt that ended without a result. A stop the
-// queue ordered (pause, cancel, a planned move) settles as that stop however
-// the attempt went; only an end nobody asked for is a host fault.
-func (q *Queue) stopOutcome(a *store.Attempt) contract.Outcome {
+// stopOutcome handles release without a result. An unsent grant can be
+// withdrawn, but an order alone does not explain how a sent attempt exited.
+func stopOutcome(a *store.Attempt, j *store.Job, cause *contract.Cause) contract.Outcome {
 	switch {
-	case a.Stop != nil && a.Stop.Cause == contract.StopCancel:
+	case j != nil && j.CancelledAt != nil:
 		return contract.OutcomeCancelled
-	case a.Stop != nil:
+	case a.Unsent && a.Stop != nil || a.WorkerStopDelivered:
+		return contract.OutcomePlanned
+	case a.Stop != nil && (a.Stop.Cause == contract.StopPause || cause == contactExpired):
+		// Loss of custody can settle a pending move or explicit pause.
+		// A refusal or result with an observed cause is settled separately.
 		return contract.OutcomePlanned
 	}
 	return contract.OutcomeHostFault
@@ -737,6 +743,7 @@ func (q *Queue) publicationFence(ref contract.AttemptRef, machine, session strin
 func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 	q.mu.Lock()
 	err, epoch := q.publicationFence(r.Ref, r.Machine, r.Session), q.epoch
+	cancelled := err == nil && q.jobs[r.Ref.Job].CancelledAt != nil
 	q.mu.Unlock()
 	if err != nil {
 		return err
@@ -748,17 +755,24 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 	for name, ref := range r.Kept {
 		files["kept/"+name] = ref
 	}
-	statErr := q.statAll(ctx, "outputs", true, files)
+	var statErr error
+	if !cancelled {
+		statErr = q.statAll(ctx, "outputs", true, files)
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if err := q.publicationFence(r.Ref, r.Machine, r.Session); err != nil {
 		return err
 	}
-	if err := q.fenced("outputs", epoch, files); err != nil {
-		return err
-	}
-	if statErr != nil {
-		return statErr
+	if q.jobs[r.Ref.Job].CancelledAt != nil {
+		r.Outputs, r.Kept = nil, nil
+	} else {
+		if err := q.fenced("outputs", epoch, files); err != nil {
+			return err
+		}
+		if statErr != nil {
+			return statErr
+		}
 	}
 	return q.tx(func(w *txn) error {
 		a := w.attempt(store.AttemptID(r.Ref))
@@ -781,8 +795,6 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 			outcome = contract.OutcomeCancelled
 		case r.Success:
 			outcome = contract.OutcomeAccepted
-		case a.Stop != nil && outcome != contract.OutcomeJobFault:
-			outcome = q.stopOutcome(a)
 		case outcome == "" || outcome == contract.OutcomeAccepted:
 			outcome = contract.OutcomeJobFault
 		}
@@ -832,8 +844,12 @@ func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPubl
 		if err := q.publicationFence(p.Ref, p.Machine, p.Session); err != nil {
 			return contract.CheckpointAck{}, false, err
 		}
+		j := q.jobs[p.Ref.Job]
+		if j.CancelledAt != nil {
+			return contract.CheckpointAck{}, false, apiErr(409, contract.CodeCheckpointCancelled, "job was cancelled")
+		}
 		var accepted int64
-		if c := q.jobs[p.Ref.Job].Checkpoint; c != nil {
+		if c := j.Checkpoint; c != nil {
 			accepted = c.Generation
 		}
 		if p.Checkpoint.Generation <= accepted {

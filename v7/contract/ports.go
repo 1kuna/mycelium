@@ -316,6 +316,10 @@ type ProcessSpec struct {
 	// the tree's supervisor exists and before any job process runs; the job
 	// runs only after it returns nil, and an error ends the tree and Start.
 	Record func(Custody) error `json:"-"`
+	// RecordPrepared is Record with a process whose launch is still held.
+	// Runners with a launch gate pass it to the worker so delivery can be
+	// ordered against releasing that gate. Other runners call Record.
+	RecordPrepared func(Process) error `json:"-"`
 }
 
 // EnvironmentOverlay mounts a verified image at its published path inside
@@ -354,12 +358,16 @@ type Custody struct {
 }
 
 type Exit struct {
-	Code     int
-	Signaled bool
-	OOM      bool   // kernel memory kill
-	RAMPeak  uint64 // the kernel's high-water of the tree's RAM charge at exit, page cache included (cgroup memory.peak), or the reading that crossed a cap Mycelium enforces; 0 where neither exists
-	Cause    *Cause // set when Mycelium, not the command, ended the tree (launcher or sidecar failure), or lost its exit
-	At       time.Time
+	Code               int
+	Signaled           bool
+	Killed             bool   // the runtime observed SIGKILL or the equivalent forced job termination
+	OOM                bool   // kernel memory kill
+	CapExceeded        bool   // the runtime acted on the opt-in cap
+	RAMPeak            uint64 // the kernel's high-water of the tree's RAM charge at exit, page cache included (cgroup memory.peak), or the reading that crossed a cap Mycelium enforces; 0 where neither exists
+	Cause              *Cause // set when Mycelium, not the command, ended the tree (launcher or sidecar failure), or lost its exit
+	At                 time.Time
+	CommandExitAt      time.Time // recorded by the launcher when the command exited
+	StoppedBeforeStart bool      // the launcher handled SIGTERM before starting the command
 }
 
 // CauseExitUnknown is the host-class cause of an exit no record holds: the

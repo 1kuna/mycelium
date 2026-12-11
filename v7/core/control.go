@@ -10,9 +10,6 @@ import (
 	"mycelium/v7/store"
 )
 
-// firstSaveGrace bounds a saving job's stop before its first measured save.
-const firstSaveGrace = 15 * time.Minute
-
 // Cancel cancels a job by ID or unique prefix. It is idempotent.
 func (q *Queue) Cancel(ctx context.Context, id string) (contract.Cancellation, error) {
 	q.mu.Lock()
@@ -241,13 +238,11 @@ func (q *Queue) resume(w *txn, j *store.Job) {
 // grace is a stop's bound: the measured save time plus one control window,
 // or 15 minutes before the first measured save.
 func (q *Queue) grace(j *store.Job, machine string) time.Duration {
-	if !j.Spec.Resumable {
-		return q.window(machine)
+	var save time.Duration
+	if c := j.Checkpoint; c != nil {
+		save = time.Duration(c.SaveSeconds * float64(time.Second))
 	}
-	if c := j.Checkpoint; c != nil && c.SaveSeconds > 0 {
-		return time.Duration(c.SaveSeconds*float64(time.Second)) + q.window(machine)
-	}
-	return firstSaveGrace
+	return contract.StopGrace(j.Spec.Resumable, save, q.window(machine))
 }
 
 // Leave stops new work on a machine at once and moves its running work.
@@ -319,7 +314,7 @@ func (q *Queue) leave(w *txn, machine string, now bool) bool {
 // stop commits a move-path stop for one attempt.
 func (q *Queue) stop(w *txn, a *store.Attempt, cause contract.StopCause) {
 	j := w.job(a.Ref.Job)
-	a.Stop = &store.StopOrder{Cause: cause, Save: j.Spec.Resumable, Grace: q.grace(j, a.Machine), At: w.now}
+	q.orderStop(w, a, contract.Stop{Cause: cause, Save: j.Spec.Resumable, Grace: q.grace(j, a.Machine)})
 	if a.Unsent {
 		q.releaseAttempt(w, a, nil)
 		return

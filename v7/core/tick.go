@@ -15,7 +15,6 @@ func (q *Queue) Tick(ctx context.Context) error {
 	var lost []machineLoss
 	err := q.tx(func(w *txn) error {
 		lost = q.tickMachines(w)
-		q.tickStops(w)
 		q.tickJobs(w)
 		return nil
 	})
@@ -99,25 +98,6 @@ func maxTime(a, b, c time.Time) time.Time {
 		a = c
 	}
 	return a
-}
-
-// tickStops escalates other stops after their grace and one control window.
-// For priority moves the worker owns escalation, since only it knows when
-// it sent SIGTERM. XPU attempts are cooperative.
-func (q *Queue) tickStops(w *txn) {
-	for id := range q.attempts {
-		a := w.attemptOr(id)
-		s := a.Stop
-		if s == nil || s.Kill || priorityStop(s.Cause) || !a.Executable() || a.Target.Platform == "xpu" {
-			continue
-		}
-		if w.now.After(s.At.Add(s.Grace + q.window(a.Machine))) {
-			wa := w.attempt(id)
-			k := *wa.Stop
-			k.Kill = true
-			wa.Stop = &k
-		}
-	}
 }
 
 func (q *Queue) tickJobs(w *txn) {

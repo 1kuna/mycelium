@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"mycelium/v7/confine"
@@ -54,6 +55,8 @@ type attempt struct {
 	cause         *contract.Cause
 	proc          contract.Process
 	stop          *stopReq
+	stopFirst     stopRecord
+	stopTimer     bool
 	frozenAt      time.Time
 	reading       contract.AttemptReading
 	progress      *contract.ProgressReport
@@ -79,6 +82,11 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 	}
 	a.ctx, a.cancel = context.WithCancel(w.ctx)
 	a.launchCtx, a.stopLaunch = context.WithCancel(a.ctx)
+	if rec.Stop != nil {
+		a.stopFirst = *rec.Stop
+		r := rec.Stop.request()
+		a.stop = &r
+	}
 	return a
 }
 
@@ -86,7 +94,10 @@ func (a *attempt) report() contract.AttemptReport {
 	at := a.mainStarted()
 	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause, ApplicationProgress: a.progress}
 	if a.stop != nil {
-		r.StopKind, r.MemoryAtStop = a.stop.cause, a.stop.reading
+		r.StopKind, r.MemoryAtStop = a.stopFirst.Kind, a.stop.reading
+		if a.stop.ramAtReserve {
+			r.StopKind = contract.StopMemory
+		}
 	}
 	r.PrivateData = a.rec.PrivateData
 	r.EnvironmentView = a.rec.EnvironmentView
@@ -423,15 +434,24 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	}
 	// The job runs only once its custody is on disk, so a restart at any
 	// point either finds the tree to adopt or knows no job process ran.
-	spec.Record = func(c contract.Custody) error {
+	recordCustody := func(c contract.Custody, prepared contract.Process) error {
 		now := w.clock.Now()
 		w.mu.Lock()
 		defer w.mu.Unlock()
+		if err := a.launchCtx.Err(); err != nil {
+			return err
+		}
 		a.rec.Custody, a.rec.StartedAt, a.rec.Setup, a.rec.Staging, a.rec.Staged = &c, now, now.Sub(a.rec.Granted), staging, staged
 		a.rec.ShieldsWheelCache = w.shieldsWheelCache
 		a.rec.LogBase = a.spool.length() // the tree's output follows; nothing of it runs yet
-		return writeRecord(w.cfg.Node.StateRoot, a.rec)
+		if err := writeRecord(w.cfg.Node.StateRoot, a.rec); err != nil {
+			return err
+		}
+		a.proc = prepared
+		return nil
 	}
+	spec.Record = func(c contract.Custody) error { return recordCustody(c, nil) }
+	spec.RecordPrepared = func(p contract.Process) error { return recordCustody(p.Custody(), p) }
 	if res, stopped := w.interrupted(a); stopped {
 		return res
 	}
@@ -454,7 +474,10 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		return w.refuse(a, causeOf(err, "launch_failed"), err)
 	}
 	w.mu.Lock()
-	a.proc, a.phase = proc, contract.PhaseRunning
+	a.proc = proc
+	if a.phase != contract.PhaseSaving {
+		a.phase = contract.PhaseRunning
+	}
 	// Read it now: its growth from the start is measured, and memory
 	// readings run every detection period from here on.
 	select {
@@ -466,11 +489,9 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	}
 	switch {
 	case a.letGo:
-		w.stopTreeLocked(a, stopReq{})
+		w.requestStopLocked(a, stopReq{})
 	case a.stop != nil: // arrived while the command was being started
-		pending := *a.stop
-		a.stop = nil
-		w.haltLocked(a, pending)
+		w.signalStopLocked(a, false)
 	}
 	w.mu.Unlock()
 	w.poke()
@@ -510,7 +531,7 @@ func (w *worker) interrupted(a *attempt) (*contract.AttemptResult, bool) {
 		return nil, false
 	}
 	a.phase = contract.PhaseExited
-	outcome, cause := a.stop.outcome(nil)
+	outcome, cause := a.stop.outcome()
 	res := w.baseResult(a)
 	res.Outcome, res.Cause = outcome, cause
 	return &res, true
@@ -524,7 +545,8 @@ func (w *worker) interrupted(a *attempt) (*contract.AttemptResult, bool) {
 // error and every line before it (a failed build's own output) are sent
 // first: the owner reads why in the job's logs.
 func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.AttemptResult {
-	if res, stopped := w.interrupted(a); stopped {
+	if (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) && a.launchCtx.Err() != nil {
+		res, _ := w.interrupted(a)
 		return res
 	}
 	if err != nil {
@@ -538,9 +560,6 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 			if err := w.retry(a, func() error { return w.flushAttempt(a.ctx, a, true) }); err != nil && a.ctx.Err() == nil {
 				log.Printf("worker: %v: logs before the refusal: %v", a.ref, err)
 			}
-		}
-		if res, stopped := w.interrupted(a); stopped {
-			return res
 		}
 	}
 	w.mu.Lock()
@@ -634,12 +653,8 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 // and upload outputs (or keep_on_failure files). The result is recorded in
 // custody before delivery so a restart still sends it.
 func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult {
-	close(a.exited)
-	if a.pubStop != nil {
-		a.pubStop()
-		<-a.pubDone
-	}
 	w.mu.Lock()
+	close(a.exited)
 	a.phase = contract.PhaseExited
 	var stop *stopReq
 	if a.stop != nil {
@@ -647,10 +662,15 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		stop = &copy
 	}
 	reading := a.reading
+	first := a.stopFirst
 	res := w.baseResult(a)
 	res.Run = w.clock.Now().Sub(a.rec.StartedAt)
 	w.mu.Unlock()
 	w.poke()
+	if a.pubStop != nil {
+		a.pubStop()
+		<-a.pubDone
+	}
 	if a.ctx.Err() != nil {
 		return nil
 	}
@@ -661,15 +681,16 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		code := exit.Code
 		res.ExitCode = &code
 	}
-	switch {
-	case stop != nil:
-		res.Outcome, res.Cause = stop.outcome(res.Peaks)
-		res.StopKind, res.MemoryAtStop = stop.cause, stop.reading
-		if stop.cause == contract.StopMemory {
+	if stop != nil {
+		res.StopKind, res.MemoryAtStop = first.Kind, stop.reading
+		if first.Kind == contract.StopMemory || stop.ramAtReserve {
 			res.MemoryStopAt = w.clock.Now()
 		}
+	}
+	fault := exit.Cause
+	switch {
 	case exit.OOM:
-		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "memory_killed"}
+		fault = &contract.Cause{Operation: "run", Class: "job", Code: "memory_killed"}
 		peak := res.Peaks["ram"]
 		// A kill between two samples leaves the sampled peak short of what
 		// was charged, even zero; the kernel's own high-water is the rest.
@@ -677,12 +698,36 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		peak.Bytes, peak.Killed = max(peak.Bytes, exit.RAMPeak), true
 		peak.OverE = peak.Bytes > peak.Expected
 		res.Peaks["ram"] = peak
-	case exit.Cause != nil:
-		res.Outcome, res.Cause = contract.OutcomeJobFault, exit.Cause
-		if exit.Cause.Class == "host" {
-			res.Outcome = contract.OutcomeHostFault
-		}
-	case exit.Code == 0 && !exit.Signaled:
+	case exit.CapExceeded:
+		fault = &contract.Cause{Operation: "run", Class: "job", Code: "memory_cap_exceeded"}
+		peak := res.Peaks["ram"]
+		peak.Expected, peak.Bytes = a.launch.Expected["ram"], max(peak.Bytes, exit.RAMPeak)
+		res.Peaks["ram"] = peak
+	}
+	sidecarFault := exit.Cause != nil && exit.Cause.Code == "sidecar_failed"
+	unknownExit := exit.Cause != nil && exit.Cause.Code == contract.CauseExitUnknown
+	killedLauncher := exit.Cause != nil && exit.Cause.Code == "launcher_failed" && exit.Killed && !exit.At.Before(first.Escalation)
+	forcedKill := stop != nil && !first.Escalation.IsZero() && exit.CommandExitAt.IsZero() && (unknownExit || killedLauncher)
+	escalatedExit := !first.Escalation.IsZero() && !exit.CommandExitAt.IsZero() && !exit.CommandExitAt.Before(first.Escalation)
+	stopped := forcedKill || (stop != nil && escalatedExit) || stop != nil && !first.Delivery.IsZero() && (exit.CommandExitAt.After(first.Delivery) ||
+		(exit.StoppedBeforeStart || sidecarFault) && exit.At.After(first.Delivery))
+	if sidecarFault && (first.Delivery.IsZero() || !exit.At.After(first.Delivery)) {
+		stopped = false
+	}
+	if forcedKill && !exit.OOM && !exit.CapExceeded {
+		fault = nil
+	}
+	if (stopped || stop != nil && stop.cause == contract.StopCancel) && !forcedKill && fault == nil {
+		fault = stoppedExitFault(exit, escalatedExit)
+	}
+	switch {
+	case stop != nil && stop.cause == contract.StopCancel:
+		res.Outcome, res.Cause = stop.outcome()
+		res.ExitFault = fault
+	case stopped:
+		res.Outcome, res.Cause = stop.outcome()
+		res.ExitFault = fault
+	case exit.Code == 0 && !exit.Signaled && fault == nil:
 		res.Outcome, res.Success = contract.OutcomeAccepted, true
 		outputs, cause, err := w.uploadOutputs(a)
 		switch {
@@ -697,10 +742,15 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		default:
 			res.Outputs = outputs
 		}
+	case fault != nil:
+		res.Outcome, res.Cause = contract.OutcomeJobFault, fault
+		if fault.Class == "host" {
+			res.Outcome = contract.OutcomeHostFault
+		}
 	default: // the command's own failure: r6.77's command_exit cause, which clients read the code from
 		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "command", Class: "command_exit", ExitCode: res.ExitCode}
 	}
-	if a.pubDone != nil && !w.publishFinal(a, res.Outcome) {
+	if a.pubDone != nil && res.Outcome != contract.OutcomeCancelled && !w.publishFinal(a, res.Outcome) {
 		return nil
 	}
 	if res.Outcome == contract.OutcomeJobFault {
@@ -710,6 +760,30 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		return nil
 	}
 	return &res
+}
+
+// stoppedExitFault returns ExitFault evidence when an attempt settling under a
+// stop died from an independent fatal signal or crash rather than Mycelium's
+// SIGTERM or its own journaled kill escalation.
+func stoppedExitFault(exit contract.Exit, ownKill bool) *contract.Cause {
+	switch {
+	case exit.Killed:
+		if ownKill {
+			return nil
+		}
+		return &contract.Cause{Operation: "command", Class: "job", Code: "command_failed", Reason: "the command was forcibly killed"}
+	case exit.Signaled && exit.Code != 128+int(syscall.SIGTERM):
+		reason := "the command ended on a fatal signal"
+		if sig := exit.Code - 128; sig > 0 {
+			reason = fmt.Sprintf("the command ended on signal %d (%s)", sig, syscall.Signal(sig))
+		}
+		return &contract.Cause{Operation: "command", Class: "job", Code: "command_failed", Reason: reason}
+	case !exit.Signaled && uint32(exit.Code) >= 0xc0000000 && uint32(exit.Code) < 0xe0000000:
+		return &contract.Cause{Operation: "command", Class: "job", Code: "command_failed",
+			Reason: fmt.Sprintf("the command crashed (0x%08x)", uint32(exit.Code))}
+	default:
+		return nil
+	}
 }
 
 // publishFinal publishes the save the job made on its way out, after exit
@@ -733,7 +807,7 @@ func (w *worker) publishFinal(a *attempt, outcome contract.Outcome) bool {
 	for {
 		err := w.retry(a, func() error { return a.pub.Final(a.ctx) })
 		switch {
-		case err == nil:
+		case err == nil || errors.Is(err, contract.ErrCheckpointCancelled):
 		case a.ctx.Err() != nil || refused(err):
 			w.giveUp(a, "final checkpoint", err)
 			return false
@@ -965,7 +1039,8 @@ func refused(err error) bool {
 // change by asking again, nor will a local file error or an invalid
 // checkpoint; a lost connection or a 5xx will.
 func retryable(err error) bool {
-	if errors.Is(err, contract.ErrStale) || errors.Is(err, context.Canceled) || errors.Is(err, contract.ErrCheckpointInvalid) {
+	if errors.Is(err, contract.ErrStale) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, contract.ErrCheckpointInvalid) || errors.Is(err, contract.ErrCheckpointCancelled) {
 		return false
 	}
 	var api *contract.APIError

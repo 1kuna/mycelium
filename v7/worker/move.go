@@ -22,131 +22,215 @@ import (
 // save has no timing evidence: at 100 MB/s a 41 GiB save takes about seven
 // minutes, and reaching a safe point can take as long again (#2653). Then
 // the tree is killed and the last accepted save stays the resume point.
-const firstSaveWindow = 15 * time.Minute
+const firstSaveWindow = contract.FirstSaveGrace
 
 type stopReq struct {
 	cause        contract.StopCause
 	save         bool          // ask a saving job to save and exit
 	kill         bool          // kill the tree now
-	grace        time.Duration // time to exit after SIGTERM; zero uses saveGrace only if saving
-	wall         bool          // the job's own wall time ran out
+	grace        time.Duration // the queue's fixed shutdown allowance
+	window       time.Duration
+	ordered      bool
+	wall         bool // the job's own wall time ran out
 	reading      *contract.MemoryStopReading
 	reason       string // a memory stop's pool, footprint, E, free and reserve
 	ramAtReserve bool   // the worker's stop was ordered on a measured shortage
 }
 
-// saveGrace is the measured save time plus one control window, the time to
-// reach the job's next safe point, which the measured save also bounds.
-func saveGrace(l *contract.Launch) time.Duration {
-	if l.SaveTime <= 0 {
-		return firstSaveWindow
-	}
-	return 2 * l.SaveTime
+// stopRecord survives takeover. The journal timestamp precedes the
+// signal and the deadline never moves on a replay or a cancel.
+type stopRecord struct {
+	Kind         contract.StopCause          `json:"kind,omitempty"`
+	Local        bool                        `json:"local,omitempty"`
+	Save         bool                        `json:"save,omitempty"`
+	Wall         bool                        `json:"wall,omitempty"`
+	Started      time.Time                   `json:"started"`
+	Grace        time.Duration               `json:"grace"`
+	Deadline     time.Time                   `json:"deadline,omitzero"`
+	Window       time.Duration               `json:"window"`
+	Delivery     time.Time                   `json:"delivery,omitzero"`
+	Escalation   time.Time                   `json:"escalation,omitzero"`
+	Memory       *contract.MemoryStopReading `json:"memory,omitempty"`
+	RAMAtReserve bool                        `json:"ram_at_reserve,omitempty"`
+	Reason       string                      `json:"reason,omitempty"`
 }
 
-// outcome attributes an attempt that ended after a stop. Cancellation wins
-// over everything; an attempt over its expected peak is the job's fault and
-// teaches R5; the wall time is the job's own limit; every other stop is
-// planned and teaches nothing.
-func (r *stopReq) outcome(peaks map[string]contract.PoolPeak) (contract.Outcome, *contract.Cause) {
-	over := false
-	for _, p := range peaks {
-		over = over || p.OverE
-	}
+func (s *stopRecord) request() stopReq {
+	return stopReq{cause: s.Kind, save: s.Save, wall: s.Wall, reading: s.Memory, reason: s.Reason, ramAtReserve: s.RAMAtReserve}
+}
+
+func (r *stopReq) outcome() (contract.Outcome, *contract.Cause) {
 	switch {
 	case r.cause == contract.StopCancel:
 		return contract.OutcomeCancelled, &contract.Cause{Operation: "stop", Class: "cancelled", Code: string(contract.StopCancel)}
-	case r.cause == contract.StopMemory && (over || r.reason != ""):
-		return contract.OutcomeJobFault, &contract.Cause{Operation: "memory", Class: "job",
-			Code: contract.CauseMemoryOverExpected, Reason: r.reason, RAMAtReserve: r.ramAtReserve}
 	case r.wall:
 		return contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "wall_time_exceeded"}
+	case r.ramAtReserve:
+		return contract.OutcomePlanned, &contract.Cause{Operation: "memory", Class: "planned",
+			Code: contract.CauseMemoryOverExpected, Reason: r.reason, RAMAtReserve: true}
 	}
 	return contract.OutcomePlanned, &contract.Cause{Operation: "stop", Class: "planned", Code: string(r.cause)}
 }
 
-// haltLocked stops an attempt. A completion already seen wins; a second
-// stop can only turn into a cancellation or escalate to a kill.
 func (w *worker) haltLocked(a *attempt, r stopReq) {
+	if a.letGo || a.phase == contract.PhaseExited || a.phase == contract.PhaseReleased || a.phase == contract.PhaseRefused {
+		return
+	}
+	w.requestStopLocked(a, r)
+}
+
+// requestStopLocked handles running trees and teardown after custody was
+// fenced. No second request can change the first escalation deadline.
+func (w *worker) requestStopLocked(a *attempt, r stopReq) {
 	if r.reading == nil {
 		r.reading = w.sample.MemoryAtStop(a.ref)
 	}
-	switch {
-	case a.letGo || a.phase == contract.PhaseExited || a.phase == contract.PhaseReleased || a.phase == contract.PhaseRefused:
-		return
-	case a.stop != nil:
+	if a.stop == nil {
+		a.stop = &r
+		now := w.clock.Now()
+		window := r.window
+		if window <= 0 {
+			window = max(w.stopWindow, 3*time.Second, 3*w.period)
+		}
+		grace := r.grace
+		if grace <= 0 {
+			grace = contract.StopGrace(r.save, a.launch.SaveTime, window)
+		}
+		a.stopFirst = stopRecord{Kind: r.cause, Local: !r.ordered, Save: r.save, Wall: r.wall, Started: now,
+			Grace: grace, Window: window, Memory: r.reading, RAMAtReserve: r.ramAtReserve, Reason: r.reason}
+	} else {
 		if r.cause == contract.StopCancel {
-			a.stop.cause, a.stop.wall, a.stop.reading = contract.StopCancel, false, r.reading
+			a.stop.cause = contract.StopCancel
 		}
-		if r.kill && !a.stop.kill {
-			a.stop.kill = true
-			if r.reason != "" && a.stop.cause != contract.StopCancel {
-				a.stop.cause, a.stop.reason, a.stop.ramAtReserve, a.stop.wall = r.cause, r.reason, r.ramAtReserve, false
-				a.stop.reading = r.reading
-			}
-			if a.proc != nil && !a.xpu {
-				killTree(a)
-			}
+		if r.wall && !a.stop.wall || r.ramAtReserve && !a.stop.ramAtReserve {
+			w.addStopEvidenceLocked(a, r)
 		}
-		return
 	}
-	a.stop = &r
 	if a.proc == nil {
-		a.stopLaunch() // still staging or preparing: nothing runs yet
+		a.stopLaunch()
 		return
 	}
-	w.stopTreeLocked(a, r)
-	if r.save && !r.kill {
-		a.phase = contract.PhaseSaving
+	w.signalStopLocked(a, r.kill)
+}
+
+func (w *worker) addStopEvidenceLocked(a *attempt, r stopReq) {
+	first := a.stopFirst
+	if r.wall {
+		a.stop.wall, first.Wall = true, true
+	}
+	if r.ramAtReserve {
+		a.stop.ramAtReserve, a.stop.reading, a.stop.reason = true, r.reading, r.reason
+		first.RAMAtReserve, first.Memory, first.Reason = true, r.reading, r.reason
+	}
+	a.stopFirst = first
+	if a.rec.Stop != nil {
+		rec := a.rec
+		rec.Stop = &first
+		if err := writeStopRecord(w.cfg.Node.StateRoot, rec); err != nil {
+			log.Printf("worker: %v: stop evidence: %v", a.ref, err)
+		} else {
+			a.rec.Stop = rec.Stop
+		}
 	}
 }
 
-// stopTreeLocked is the one way the worker ends a running tree, for a stop
-// the queue ordered and for a tree it let go: SIGTERM, then a kill after
-// the grace (at once without one). An XPU tree is cooperative: a kernel
-// has no safe point we can prove, and a kill while one runs can wedge the
-// driver, so it gets SIGTERM and is waited for, even on a kill request.
-func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
-	if a.phase == contract.PhaseFrozen {
-		// A frozen tree can't reach a save point. A saving job thaws at
-		// background priority while the owner is still here (MY-65).
-		if err := a.proc.Thaw(r.save); err != nil {
-			log.Printf("worker: %v: thaw: %v", a.ref, err)
+func (w *worker) signalStopLocked(a *attempt, hard bool) {
+	if a.stopFirst.Delivery.IsZero() {
+		first := a.stopFirst
+		// A frozen launcher may be inside the launch lock. Let it complete
+		// the handoff before attempting delivery on the same lock.
+		if a.phase == contract.PhaseFrozen {
+			if err := a.proc.Thaw(first.Save); err != nil {
+				log.Printf("worker: %v: thaw: %v", a.ref, err)
+				if hard && !a.xpu {
+					w.killTreeLocked(a)
+				}
+				return
+			}
+			a.frozenAt, a.phase = time.Time{}, contract.PhaseRunning
 		}
-		a.frozenAt = time.Time{}
-		a.phase = contract.PhaseRunning
-	}
-	if r.kill && !a.xpu {
-		killTree(a)
-		return
-	}
-	if err := a.proc.Terminate(); err != nil {
-		log.Printf("worker: %v: terminate: %v", a.ref, err)
+		record := func() error {
+			delivered := w.clock.Now()
+			first.Delivery = delivered
+			first.Deadline = delivered.Add(first.Grace)
+			rec := a.rec
+			rec.Stop = &first
+			if err := writeStopRecord(w.cfg.Node.StateRoot, rec); err != nil {
+				log.Printf("worker: %v: stop journal: %v", a.ref, err)
+				if !hard {
+					return err
+				}
+			} else {
+				a.rec.Stop, a.stopFirst = rec.Stop, first
+			}
+			return nil
+		}
+		var err error
+		if ordered, ok := a.proc.(interface{ TerminateWithRecord(func() error) error }); ok {
+			err = ordered.TerminateWithRecord(record)
+		} else if err = record(); err == nil {
+			err = a.proc.Terminate()
+		}
+		if err != nil {
+			log.Printf("worker: %v: terminate: %v", a.ref, err)
+			if !a.stopFirst.Delivery.IsZero() {
+				a.stopFirst.Delivery, a.stopFirst.Deadline = time.Time{}, time.Time{}
+				failed := a.stopFirst
+				a.rec.Stop = &failed
+				if err := writeStopRecord(w.cfg.Node.StateRoot, a.rec); err != nil {
+					log.Printf("worker: %v: record failed delivery: %v", a.ref, err)
+				}
+			}
+			if !hard {
+				return
+			}
+		}
+		if first.Save && !hard {
+			a.phase = contract.PhaseSaving
+		}
 	}
 	if a.xpu {
 		return
 	}
-	grace := r.grace
-	if r.save && grace <= 0 {
-		grace = saveGrace(&a.launch)
-	}
-	if grace <= 0 {
-		killTree(a)
+	if hard {
+		w.killTreeLocked(a)
 		return
 	}
-	due := w.clock.After(grace) // registered now, so a clock advance can't miss it
+	w.escalateStopLocked(a)
+}
+
+func (w *worker) escalateStopLocked(a *attempt) {
+	if a.stopTimer || a.stopFirst.Delivery.IsZero() {
+		return
+	}
+	a.stopTimer = true
+	due := w.clock.After(max(0, a.stopFirst.Deadline.Sub(w.clock.Now())))
 	go func() {
 		select {
 		case <-due:
 			w.mu.Lock()
-			if a.live() {
-				killTree(a)
+			defer w.mu.Unlock()
+			if a.proc != nil && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased {
+				select {
+				case <-a.exited:
+				default:
+					w.killTreeLocked(a)
+				}
 			}
-			w.mu.Unlock()
 		case <-a.exited:
-		case <-a.ctx.Done(): // let go: abandonLocked ended the tree
+		case <-w.ctx.Done():
 		}
 	}()
+}
+
+// retryStopsLocked retries only requests for the exact tree we still own.
+// Adopted stops re-arm their original deadline after the first check-in.
+func (w *worker) retryStopsLocked() {
+	for _, a := range w.attempts {
+		if a.stop != nil && a.proc != nil && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased {
+			w.signalStopLocked(a, false)
+		}
+	}
 }
 
 // releaseLocked: the queue settled the attempt. Clean it and report it
@@ -171,15 +255,35 @@ func (w *worker) abandonLocked(a *attempt, keepReport bool) {
 	}
 	a.letGo, a.keepReport = true, keepReport
 	a.cancel()
-	if a.proc != nil && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased && (a.stop == nil || !a.xpu) {
-		w.stopTreeLocked(a, stopReq{})
+	if a.proc != nil && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased {
+		w.requestStopLocked(a, stopReq{})
 	}
 }
 
-func killTree(a *attempt) {
+func (w *worker) killTreeLocked(a *attempt) {
+	if a.xpu {
+		return
+	}
+	prior := a.stopFirst
+	if prior.Escalation.IsZero() {
+		first := prior
+		first.Escalation = w.clock.Now()
+		w.journalEscalationLocked(a, first)
+	}
 	if err := a.proc.Kill(); err != nil {
 		log.Printf("worker: %v: kill: %v", a.ref, err)
+		w.journalEscalationLocked(a, prior)
 	}
+}
+
+func (w *worker) journalEscalationLocked(a *attempt, first stopRecord) {
+	rec := a.rec
+	rec.Stop = &first
+	if err := writeStopRecord(w.cfg.Node.StateRoot, rec); err != nil {
+		log.Printf("worker: %v: escalation journal: %v", a.ref, err)
+		return
+	}
+	a.rec.Stop, a.stopFirst = rec.Stop, first
 }
 
 // ownerRule applies MY-65 and MY-72 to one sample. A personal machine its
@@ -224,7 +328,7 @@ func (w *worker) memoryRule(s contract.Sample) bool {
 		}
 		for _, r := range s.Attempts {
 			a := w.attempts[r.Ref]
-			if r.Incomplete || a == nil || !a.live() || a.mainStarted() == nil || a.stop != nil && a.stop.kill {
+			if r.Incomplete || a == nil || !a.live() || a.mainStarted() == nil || a.stop != nil && a.stop.ramAtReserve {
 				continue
 			}
 			e, ok := a.launch.Expected[p.Name]
