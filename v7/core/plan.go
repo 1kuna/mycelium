@@ -164,7 +164,6 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 		StartBy: startBy(j, q.clock.Now()), GiveUpAt: s.GiveUpAt, Front: j.Front, Work: q.work(j), MemoryWork: memoryWork(j), Variants: q.variants[j.ID],
 		Inputs: q.inputKeys(j), Excluded: s.ExcludedMachines, Resumable: s.Resumable, Preemptible: s.Preemptible, Refused: j.Refused,
 		PlannedStops: j.PlannedStops, LastPlannedStop: j.LastPlannedStop, Running: running,
-		WaitingSince: j.WaitingSince, InteractiveTurn: j.InteractiveTurn,
 		Ready:     s.After == nil || j.Dependency != nil && j.Dependency.State == "ready",
 		Extension: s.Extension, Recheck: len(s.ExtensionCheck) > 0,
 		Ephemeral: s.WorkerData == contract.WorkerDataEphemeral,
@@ -269,9 +268,6 @@ func (q *Queue) apply(p contract.Plan) error {
 			}
 			w.attempts[store.AttemptID(a.Ref)] = a
 			wj.State = contract.StateRunning
-			if wj.InteractiveTurn != st.Machine {
-				wj.InteractiveTurn = ""
-			}
 			w.note(j.ID, "granted: "+st.Why)
 		}
 		for _, sp := range p.Stops {
@@ -285,9 +281,6 @@ func (q *Queue) apply(p contract.Plan) error {
 				wa.MemoryAtStop = q.machines[wa.Machine].sample.MemoryAtStop(wa.Ref)
 				w.job(j.ID).State = contract.StateStopping
 				w.note(j.ID, "stop: "+string(sp.Cause))
-			}
-			if sp.Cause == contract.StopInteractiveTurn {
-				w.job(sp.For).InteractiveTurn = wa.Machine
 			}
 		}
 		for id, j := range q.jobs {

@@ -285,12 +285,8 @@ built whole. What package `plan` must do:
    move costs the measured save plus setup at the destination. One guard
    replaces every r6.77 back-off: after two planned stops, a job runs at
    least its measured move cost before another priority stop. Production
-   never yields to non-production. Work that can't save is never stopped for
-   rank. Persistent contention from batch work earns one protected batch
-   attempt on a route once its interactive resident has had time to recover
-   the cost of a move and a control window. The resident yields through the
-   same release path and returns at interactive rank. Production still has
-   priority over both.
+   never yields to non-production. Only production or higher-ranked work can
+   preempt interactive work. Lower-ranked jobs wait or use another route.
 8. **Every waiting job has one reason** (`contract.Reason`) with owner,
    clearing condition, and `By` when Mycelium owns it. "Can't run anywhere"
    only when every machine rules the job out; otherwise the reason is the one
@@ -329,7 +325,8 @@ maintenance:
   save). Then the tree is killed and the job resumes from its last accepted
   save. XPU attempts are cooperative and not killed. The worker publishes the
   final save after the process exits.
-- Non-saving work stops at once and restarts elsewhere.
+- A non-saving job stopped to make room gets one control window after
+  SIGTERM to exit before the worker can kill it.
 - The job keeps its ID and key and spends no retry. A completion seen before
   the stop wins; cancellation wins over both. Capacity is reused only after
   exact release, never after elapsed time.

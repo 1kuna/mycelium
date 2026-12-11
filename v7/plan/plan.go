@@ -147,7 +147,7 @@ func (p *pass) settle() {
 			if from.IsZero() {
 				from = p.now
 			}
-			by := from.Add(p.grace(&jv, jv.Running.Machine) + p.allowance(jv.Running.Machine))
+			by := from.Add(p.grace(jv.Running, &jv) + p.allowance(jv.Running.Machine))
 			p.out.Reasons[jv.ID] = p.reason(contract.ReasonReleasing, jv.Running.Machine, &by, "")
 		case jv.State == contract.StateQueued && jv.Running != nil:
 			by := p.now.Add(p.allowance(jv.Running.Machine))
@@ -156,15 +156,17 @@ func (p *pass) settle() {
 	}
 }
 
-// grace is the stop grace of a job's attempt: its measured save time plus
-// one check-in allowance, firstSave before its first measured save, and
-// nothing for work that can't save.
-func (p *pass) grace(jv *contract.JobView, machine string) time.Duration {
-	if !jv.Resumable {
-		return 0
+// grace is the planned stop allowance. Work that does not save gets one
+// control window to exit. Saving adds its measured save time, or uses the
+// first-save allowance before any measurement.
+func (p *pass) grace(a *contract.RunningAttempt, jv *contract.JobView) time.Duration {
+	if !a.Resumable {
+		return p.allowance(a.Machine)
 	}
-	if save := p.saveTime(jv, machine); save != contract.Unknown {
-		return save + p.allowance(machine)
+	if jv != nil {
+		if save := p.saveTime(jv, a.Machine); save != contract.Unknown {
+			return save + p.allowance(a.Machine)
+		}
 	}
 	return firstSave
 }

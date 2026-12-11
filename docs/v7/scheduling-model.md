@@ -69,14 +69,11 @@ head's estimated start. A backfill job's enforced wall limit supplies its
 own execution bound.
 
 Interactive work uses production's release path against lower tiers.
-Disjoint batch work keeps running beside an open-ended server. When a batch
-job can run only after an interactive resident yields, the server gets at
-least one control window and its estimated move cost when that is known.
-The queue then records a turn for the batch job and asks the server to save
-or exit. The turn survives a queue restart and protects that batch attempt
-from another interactive displacement. Production may still make room.
-The server returns to normal interactive priority when the batch attempt
-releases. [MY-76](../DECISIONS.md#my-76)
+Only production or higher-ranked work can preempt an interactive job. A
+competing batch job waits or uses another route, and disjoint work can
+share the same machine. The worker gives a preempted job its full stop
+grace after SIGTERM. For a job that does not save, that grace is one
+control window. [Interactive preemption ruling](../DECISIONS.md#interactive-preemption-2026-12-11)
 
 Every wait names who can clear it. A registered fleet with no statically
 compatible route returns an actionable submission error. Temporary
@@ -194,7 +191,7 @@ Resident task accounting needs the batch coverage rule at both replica
 creation and planner admission. [#3012](https://github.com/1kuna/mycelium/pull/3012)
 
 The same path handles mailbox drain, RAM pressure, preemption, rank reclaim,
-scarce-host yield, interactive turns, explicit yield, cancel, leave, owner
+scarce-host yield, explicit yield, cancel, leave, owner
 move, maintenance and stale-tree cleanup. A freeze alone gives no release
 forecast. Sleep transfers work under custody, then any returning tree uses
 the same cleanup path. Worker re-exec adopts trees. Upgrade drains use
@@ -232,7 +229,8 @@ trigger the same teardown. A refusal with no tree needs no signal.
 
 The fake-clock scenarios exercise a 15-piece XPU job that learns after one
 piece and then runs three pieces per card, safe backfill and exact release,
-single-card packing and minimum-width sharding, and an interactive server
-that makes room and gives a batch job its turn. The planner checks rank and
-resource invariants, and the scenarios cover fresh grant admission and
-memory failure attribution. [Scenario tests](../../v7/scenario/scheduling_model_test.go)
+single-card packing and minimum-width sharding, an exclusive experiment
+waiting for an interactive server's card, and planned stop grace when
+production takes that card. The planner checks rank and resource invariants,
+and the scenarios cover fresh grant admission and memory failure attribution.
+[Scenario tests](../../v7/scenario/scheduling_model_test.go)

@@ -77,6 +77,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - No machine is hard-reserved. Production priority on a GPU host covers only its GPU, not the whole machine. (MY-50)
 - When production needs a machine, Mycelium pauses lower-priority work there or moves it, so production doesn't wait. The consumer skill tells agents to save progress and explains the risk of not doing so. (MY-56)
 - Interactive is a job class for live serving and local models for agents. (MY-76)
+- Only production or higher-ranked work can preempt interactive work. A preempted interactive job gets its full stop grace after SIGTERM to finish its current request. ([2026-12-11](#interactive-preemption-2026-12-11))
 - Within one project and tier, work whose earlier stages are done goes ahead of that project's new root work.
 - Production approval names what the work needs or is compatible with (Mac, CUDA, Arm, x86), never a specific machine. (MY-51)
 - The robotics consumer's work ranks above the social-media consumer's; the queue policy weights it higher (revision 108). (MY-68)
@@ -100,6 +101,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - <a id="gpu-placement-2026-12-09"></a>2026-12-09, on the two-XPU host: “ive got a ton of gpu jobs for big models that i know need heavy compute. also the [two-XPU host] machine should have the ability to either shard across both cards for a model big enough or put jobs on separate cards where it makes sense. but it has to be intelligently crafted, not just a bunch of rules like [the previous release]”. Follow-up: “jobs should definitely squeeze onto one card when possible ... why shard 1 model across 2 cards when it fits on 1 and can batch twice (or more) on that one card? that's intelligent imo versus trying to shard across 2 cards with pcie as your bottleneck, makes no sense.” The two cards lack peer-to-peer DMA, so sharded work pays the PCIe transfer cost.
 
 - MY-76, direct from Zach, 2026-12-09: “yes add an interactive tier because that could work for spinning up local models for agents”.
+- <a id="interactive-preemption-2026-12-11"></a>2026-12-11, direct from Zach: “i meant yes for preemption whatever”, approving the recommendation after a lower-ranked experiment preempted a live model server with zero grace and interrupted its current request.
 </details>
 
 ### 4. Automatic and smart, with no arbitrary limits

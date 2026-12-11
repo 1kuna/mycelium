@@ -101,13 +101,14 @@ func maxTime(a, b, c time.Time) time.Time {
 	return a
 }
 
-// tickStops escalates a stop that outlived its grace and one control window
-// to a kill. XPU attempts are cooperative and never killed.
+// tickStops escalates other stops after their grace and one control window.
+// For priority moves the worker owns escalation, since only it knows when
+// it sent SIGTERM. XPU attempts are cooperative.
 func (q *Queue) tickStops(w *txn) {
 	for id := range q.attempts {
 		a := w.attemptOr(id)
 		s := a.Stop
-		if s == nil || s.Kill || !a.Executable() || a.Target.Platform == "xpu" {
+		if s == nil || s.Kill || priorityStop(s.Cause) || !a.Executable() || a.Target.Platform == "xpu" {
 			continue
 		}
 		if w.now.After(s.At.Add(s.Grace + q.window(a.Machine))) {

@@ -410,14 +410,7 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 			o.causes = append(o.causes, causes[slices.Index(cands, h)])
 			o.cost += p.moveCost(h)
 		}
-		immediate := len(o.victims) > 0
-		for i, h := range o.victims {
-			if !h.backfill && o.causes[i] != contract.StopInteractiveTurn {
-				immediate = false
-				break
-			}
-		}
-		if !preemptsLower(j.v.Class) && len(o.victims) > 0 && !immediate && !p.worthMoving(j, wait, o.cost) {
+		if !preemptsLower(j.v.Class) && slices.ContainsFunc(o.victims, func(h *holder) bool { return !h.backfill }) && !p.worthMoving(j, wait, o.cost) {
 			continue
 		}
 		if best == nil || o.cost < best.cost || o.cost == best.cost && p.tie(o.r, best.r) < 0 {
@@ -433,16 +426,12 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 	}
 	for _, h := range best.r.m.holders {
 		if h.releasing() && h.job != nil && h.a != nil {
-			grace = max(grace, p.grace(h.job.v, h.a.Machine))
+			grace = max(grace, p.grace(h.a, h.job.v))
 		}
 	}
 	r := best.r
 	r.devices, _ = r.m.fit(r, (*holder).releasing)
-	detail := ""
-	if slices.Contains(best.causes, contract.StopInteractiveTurn) || j.v.InteractiveTurn == r.m.v.ID {
-		detail = "interactive work yielding to waiting batch work"
-	}
-	p.head(j, r, contract.ReasonReleasing, p.now.Add(grace+r.m.v.Allowance), false, (*holder).releasing, detail)
+	p.head(j, r, contract.ReasonReleasing, p.now.Add(grace+r.m.v.Allowance), false, (*holder).releasing, "")
 	return true
 }
 
@@ -482,11 +471,9 @@ func preemptsLower(class string) bool {
 }
 
 // cause says whether a running attempt may be stopped for j, and why.
-// Production never yields to non-production; preemptive tiers (production and
-// interactive) preempt lower tiers immediately; movable backfill yields
-// immediately to any higher-ranked head; work that can't save is never
-// stopped for rank; the one guard protects a job that was stopped twice
-// until it has run its move's cost.
+// Production yields only to production, and interactive yields only to higher
+// rank. Preemptive tiers and reclaimable backfill can make room immediately.
+// The repeat-stop guard gives displaced jobs time to recoup their move cost.
 func (p *pass) cause(j *job, h *holder, onlyOne bool) (contract.StopCause, bool) {
 	if h.stopping || h.a == nil || h.job == nil {
 		return "", false
@@ -495,12 +482,10 @@ func (p *pass) cause(j *job, h *holder, onlyOne bool) (contract.StopCause, bool)
 		return "", false
 	}
 	hr, jr := h.job.rank, j.rank
-	if h.job.v.InteractiveTurn == h.a.Machine && j.v.Class != "production" {
+	if h.a.Class == "interactive" && jr.compare(hr) >= 0 {
 		return "", false
 	}
 	switch {
-	case p.interactiveTurn(j, h):
-		return contract.StopInteractiveTurn, true
 	case preemptsLower(j.v.Class) && h.a.Class != j.v.Class && hr.tier > jr.tier:
 		return contract.StopPreempt, true
 	case h.backfill && jr.compare(hr) < 0:
@@ -590,12 +575,13 @@ func stopOrder(hs []*holder) []*holder {
 // stop sends an attempt down the move path and returns its grace.
 func (p *pass) stop(h *holder, cause contract.StopCause, forJob string) time.Duration {
 	h.stopping = true
-	grace := time.Duration(0)
-	if h.a.Resumable {
-		grace = firstSave
-		if h.job != nil {
-			grace = p.grace(h.job.v, h.a.Machine)
-		}
+	var jv *contract.JobView
+	if h.job != nil {
+		jv = h.job.v
+	}
+	grace := p.grace(h.a, jv)
+	if cause == contract.StopMemory && !h.a.Resumable {
+		grace = 0
 	}
 	p.out.Stops = append(p.out.Stops, contract.Stop{Ref: h.a.Ref, Cause: cause, Save: h.a.Resumable, Grace: grace, For: forJob})
 	return grace

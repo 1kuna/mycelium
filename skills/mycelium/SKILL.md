@@ -16,7 +16,7 @@ myce run --entry report --notify TARGET
 
 An entry runs your committed `HEAD`: commit its source and lock, and ignore `.mycelium/receipts/` and your result folder. Put Mycelium flags before `--`. Write results inside the job's folder and declare them as outputs.
 
-Leave the class at its default unless the work fits another. Use `--class interactive` only for a server something uses live: a live-hardware service, or a local model server for agents. It ranks right after production and makes room by moving lower work, so batch work keeps a batch class ([classes](references/waiting.md#classes-and-preemption)).
+Leave the class at its default unless the work fits another. Use `--class interactive` only for live serving, such as a live-hardware service or a local model server for agents. Only production or higher-ranked jobs can preempt it. On SIGTERM, use the stop grace to finish the current request and exit. [Classes and preemption](references/waiting.md#classes-and-preemption)
 
 Submission checks everything it can up front and refuses with every problem it found: fix them all, then submit again. Keep the job ID and submission key. After an unconfirmed submit, rerun the same command with the same key. To rerun failed work, fix it, then pass a new `--key` and `--supersedes FAILED_JOB_ID`.
 

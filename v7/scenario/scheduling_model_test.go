@@ -63,6 +63,69 @@ func TestColdGPUCardReach(t *testing.T) {
 	}
 }
 
+func TestInteractivePreemption(t *testing.T) {
+	t.Run("exclusive experiment waits for the interactive card", func(t *testing.T) {
+		f := newFleet(t, smallGPU)
+		m := f.machine("small-gpu-a")
+		server := f.submit(sized(class(gpu("model-server", 6), "interactive"), 4))
+		f.until("interactive server starts", m.runsAny(server.ID))
+		spec := sized(gpu("exclusive-experiment", 6), 4)
+		spec.Advanced = &contract.Advanced{Exclusive: "device"}
+		batch := f.submit(spec)
+
+		// Both jobs' memory would fit. The experiment needs the whole card.
+		f.wait(time.Minute)
+		if stop := m.stopped(server.ID); stop != nil {
+			t.Fatalf("experiment stopped the interactive server: %+v", stop)
+		}
+		if got := f.state(batch.ID); got != contract.StateQueued {
+			t.Fatalf("experiment state = %s while the card is occupied, want queued", got)
+		}
+		if err := m.exit(server.ID, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+		f.until("experiment starts after exact release", m.runsAny(batch.ID))
+		if !m.attempt(batch.ID).launch.WholeDevices {
+			t.Fatal("experiment did not get an exclusive card")
+		}
+	})
+
+	for _, delay := range []time.Duration{0, 40 * time.Second} {
+		t.Run("production stop delivered after "+delay.String(), func(t *testing.T) {
+			f := newFleet(t, smallGPU)
+			m := f.machine("small-gpu-a")
+			server := f.submit(sized(class(gpu("model-server", 10), "interactive"), 4))
+			f.until("interactive server starts", m.runsAny(server.ID))
+			prod := f.submit(sized(class(gpu("production-job", 10), "production"), 4))
+			f.tick()
+			if got := f.state(server.ID); got != contract.StateStopping {
+				t.Fatalf("interactive state = %s, want stopping", got)
+			}
+			f.clock.Advance(delay)
+			f.tick()
+			m.checkin()
+			stop := m.stopped(server.ID)
+			if stop == nil || stop.Action != contract.ActStop || stop.Cause != contract.StopPreempt || stop.Save || stop.Grace <= 0 {
+				t.Fatalf("stop = %+v, want a graceful non-saving production preemption", stop)
+			}
+			f.clock.Advance(stop.Grace - time.Nanosecond)
+			f.tick()
+			for _, d := range m.checkin().Directives {
+				if d.Ref == stop.Ref && d.Action == contract.ActKill {
+					t.Fatal("queue ordered a kill before the worker's grace elapsed")
+				}
+			}
+			if m.runs(prod.ID) {
+				t.Fatal("production started while the server still held the card")
+			}
+			if err := m.exit(server.ID, 143, nil); err != nil {
+				t.Fatal(err)
+			}
+			f.until("production starts after exact release", m.runsAny(prod.ID))
+		})
+	}
+}
+
 // Fake-clock scenario tests encoding the unified placement and scheduling
 // model (docs/v7/scheduling-model.md). Every subtest is designed to fail on
 // the pre-model v7 implementation and pass under the unified model.
@@ -320,10 +383,9 @@ func TestSchedulingModel(t *testing.T) {
 		}
 	})
 
-	// 4. Interactive tier (MY-76): ranks below production and above deadline/batch,
-	// preempts lower-tier work immediately, restarts displaced work cleanly, and
-	// a long-lived interactive resident yields a turn to conflicting batch work.
-	t.Run("interactive takes room, yields one batch turn, and respects production", func(t *testing.T) {
+	// 4. Interactive ranks below production and above deadline and batch.
+	// Disjoint work can share a machine with an interactive resident.
+	t.Run("interactive takes room, shares it, and respects production", func(t *testing.T) {
 		unified := kind{name: "unified", os: "linux", arch: "arm64", cpus: 16, ramGB: 121, unified: true,
 			devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 121 * gib, Unified: true}}}
 		f := newFleet(t, unified)
@@ -381,24 +443,6 @@ func TestSchedulingModel(t *testing.T) {
 		}
 		_ = m.exit(prod.ID, 0, nil)
 		f.until("interactive resumes after production", m.runsAny(srv.ID))
-		f.until("persistent batch demand gets a turn", func() bool {
-			stop := m.stopped(srv.ID)
-			return stop != nil && stop.Cause == contract.StopInteractiveTurn
-		})
-		// The owed turn survives a queue restart between stop and release.
-		f.restart()
-		if err := m.exit(srv.ID, 143, nil); err != nil {
-			t.Fatal(err)
-		}
-		f.until("large experiment takes the room released for it", m.runsAny(exp.ID))
-		for range 4 {
-			f.step()
-		}
-		if m.stopped(exp.ID) != nil || m.runs(srv.ID) {
-			t.Fatal("interactive reclaimed the experiment's turn")
-		}
-		_ = m.exit(exp.ID, 0, nil)
-		f.until("interactive resumes when the experiment finishes", m.runsAny(srv.ID))
 	})
 
 	// 5. Never stuck: unrunnable submissions fail at submit with concrete fixes,

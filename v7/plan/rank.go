@@ -44,11 +44,7 @@ func compareDeadlines(a, b *time.Time) int {
 }
 
 func (p *pass) rankOf(jv *contract.JobView) rankKey {
-	tier := p.s.Policy.Tier(jv.Project, jv.Class)
-	if jv.InteractiveTurn != "" {
-		tier = p.s.Policy.InteractiveTurnTier()
-	}
-	return rankKey{tier: tier, weight: p.weight(jv.Project), usage: p.s.Usage[jv.Project],
+	return rankKey{tier: p.s.Policy.Tier(jv.Project, jv.Class), weight: p.weight(jv.Project), usage: p.s.Usage[jv.Project],
 		project: jv.Project, stage: jv.Stage, front: jv.Front, deadline: jv.Deadline, queued: jv.Queued, id: jv.ID}
 }
 

@@ -411,6 +411,30 @@ func TestKillAfterGrace(t *testing.T) {
 	}
 }
 
+func TestNonSavingPreemptionHonorsGrace(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.Class = "interactive"
+	})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	const grace = 10 * time.Second
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{
+		Ref: ref1, Action: contract.ActStop, Grace: grace, Cause: contract.StopPreempt,
+	}}})
+	h.cycle()
+	p := h.runner.proc(0)
+	if term, kill, _, _ := p.state(); term != 1 || kill != 0 {
+		t.Fatalf("after the stop directive: terminate=%d kill=%d", term, kill)
+	}
+	h.clock.Advance(grace - time.Nanosecond)
+	if _, kill, _, _ := p.state(); kill != 0 {
+		t.Fatal("killed before grace elapsed")
+	}
+	h.clock.Advance(time.Nanosecond)
+	h.until(func() bool { _, kill, _, _ := p.state(); return kill == 1 }, false)
+}
+
 // Cancellation wins over an earlier planned stop.
 func TestCancelWinsOverStop(t *testing.T) {
 	h := newHarness(t)
