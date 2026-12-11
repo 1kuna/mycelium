@@ -49,7 +49,8 @@ func TestPublicRequirementsDoNotContactPrivateIndex(t *testing.T) {
 			req := contract.EnvRequest{ViewRoot: filepath.Join(home, "view"), Recipe: contract.EnvironmentRecipe{Backend: "uv", Python: python,
 				LockFile: "requirements.txt",
 				Files:    map[string][]byte{"requirements.txt": []byte(option + index.URL + "/simple/\nfixture==1.0\n")}}}
-			if _, err := cache.Prepare(t.Context(), req); !errors.Is(err, contract.ErrPublicViewUnavailable) {
+			if _, err := cache.Prepare(t.Context(), req); !errors.Is(err, contract.ErrPublicViewUnavailable) ||
+				!strings.Contains(WheelImageReason(err), "without index, include or source directives") {
 				t.Fatalf("requirements with an index or include directive: %v", err)
 			}
 			if hits.Load() != 0 || len(r.started()) != 0 {
@@ -59,8 +60,8 @@ func TestPublicRequirementsDoNotContactPrivateIndex(t *testing.T) {
 	}
 	req := contract.EnvironmentRecipe{Backend: "uv", Python: python, LockFile: "requirements.txt",
 		Files: map[string][]byte{"requirements.txt": []byte("fixture==1.0 " + "\\\n --hash=sha256:" + strings.Repeat("a", 64))}}
-	if !publicPythonCandidate(req) {
-		t.Fatal("ordinary multiline hash pin was rejected")
+	if reason := publicWheelFinding(req); reason != "" {
+		t.Fatalf("ordinary multiline hash pin was rejected: %s", reason)
 	}
 }
 
@@ -724,11 +725,11 @@ func TestWarmPublicViewSelection(t *testing.T) {
 
 func TestOrdinaryPythonLockExplainsMissingImage(t *testing.T) {
 	for _, tc := range []struct {
-		lock  string
-		files map[string][]byte
+		lock, reason string
+		files        map[string][]byte
 	}{
-		{"requirements.txt", map[string][]byte{"requirements.txt": []byte("fixture==1.0\n")}},
-		{"uv.lock", map[string][]byte{
+		{"requirements.txt", "shared requirements builds need sha-256 pins", map[string][]byte{"requirements.txt": []byte("fixture==1.0\n")}},
+		{"uv.lock", "shared uv.lock builds need verified public registry wheels", map[string][]byte{
 			"uv.lock":        []byte("version = 1\n[[package]]\nname = 'fixture'\nsource = {registry = 'https://pypi.org/simple'}\nsdist = {url = 'https://files.pythonhosted.org/fixture.tar.gz', hash = 'sha256:" + strings.Repeat("a", 64) + "'}\n"),
 			"pyproject.toml": []byte("[project]\nname = 'job'\n"),
 		}},
@@ -741,7 +742,7 @@ func TestOrdinaryPythonLockExplainsMissingImage(t *testing.T) {
 				t.Fatal("the recipe qualified for an ordinary retained install")
 			}
 			if _, err := cache.Prepare(t.Context(), req); !errors.Is(err, contract.ErrPublicViewUnavailable) ||
-				!strings.Contains(WheelImageReason(err), "SHA-256-pinned registry requirements or a uv.lock with verified public wheels") {
+				!strings.Contains(strings.ToLower(WheelImageReason(err)), tc.reason) {
 				t.Fatalf("image decision: %v", err)
 			}
 		})

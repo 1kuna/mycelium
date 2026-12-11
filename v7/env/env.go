@@ -211,8 +211,11 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		return c.prepareLockedWheels(ctx, r)
 	}
 	if r.ViewRoot != "" {
-		if c.public == nil || r.Extension != nil || !publicPythonCandidate(r.Recipe) {
-			return contract.Activation{}, viewUnavailable("the recipe does not qualify for a verified Python wheel image")
+		if c.public == nil || r.Extension != nil {
+			return contract.Activation{}, contract.ErrPublicViewUnavailable
+		}
+		if reason := publicWheelFinding(r.Recipe); reason != "" {
+			return contract.Activation{}, viewUnavailable(reason)
 		}
 		if runner, ok := c.run.(interface{ ProtectsPublicImages() bool }); ok && !runner.ProtectsPublicImages() {
 			return contract.Activation{}, viewUnavailable("the worker cannot protect the shared wheel image cache")

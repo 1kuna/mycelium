@@ -155,7 +155,10 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 	if !ready {
 		if req.CacheOnly {
 			if req.PrivateRoot != "" && !publicPythonRecipe(req.Recipe) {
-				return contract.Activation{}, viewUnavailable("no verified image is ready. A shared build requires SHA-256-pinned registry requirements or a uv.lock with verified public wheels for every dependency")
+				if len(req.Recipe.Files["requirements.txt"]) != 0 {
+					return contract.Activation{}, viewUnavailable("no verified image is ready. Shared requirements builds need SHA-256 pins")
+				}
+				return contract.Activation{}, viewUnavailable("no verified image is ready. Shared uv.lock builds need verified public registry wheels for every dependency")
 			}
 			return contract.Activation{}, unavailableImage(req, "no verified wheel image is ready")
 		}
