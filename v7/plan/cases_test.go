@@ -781,6 +781,26 @@ func TestProductionReplacesOneHolderAtATimeForShardedRoute(t *testing.T) {
 	}
 }
 
+func TestProductionReplacesOverdueInteractiveStopOnAnotherHost(t *testing.T) {
+	original := node("a", 32, 128, card{"xpu:0", "xpu", 24})
+	other := node("b", 32, 128, card{"xpu:0", "xpu", 24})
+	original.Allowance, other.Allowance = 3*time.Second, 3*time.Second
+	server := cardJob("server", "xpu", 1, 2, 8, 20)
+	server.Class = "interactive"
+	run(&original, &server, t0.Add(-time.Hour), "xpu:0")
+	server.State = contract.StateStopping
+	server.Running.Stopping, server.Running.StopAt = true, t0.Add(-time.Minute)
+	original.Running[0] = *server.Running
+	batch := cardJob("batch", "xpu", 1, 2, 8, 20)
+	run(&other, &batch, t0.Add(-time.Hour), "xpu:0")
+	prod := cardJob("prod", "xpu", 1, 2, 8, 20)
+	prod.Class = "production"
+	p := planChecked(t, snapshot([]contract.MachineView{original, other}, server, batch, prod))
+	if len(p.Stops) != 1 || p.Stops[0].Ref != batch.Running.Ref || !p.Stops[0].Replacement {
+		t.Fatalf("another host should supply a replacement for the overdue stop: %+v", p.Stops)
+	}
+}
+
 // MY-30: making room picks the fewest stops across every card the
 // beneficiary can use. Two measured 8 GiB holders share cuda:0 and one
 // measured 16 GiB holder is on cuda:1; a 20 GiB production job can use

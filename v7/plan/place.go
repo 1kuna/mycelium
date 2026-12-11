@@ -101,7 +101,7 @@ func (p *pass) place(j *job) {
 		p.start(j, b, why)
 		return
 	}
-	if p.makeRoom(j, open, wait) {
+	if p.makeRoom(j, routes, open, wait) {
 		return
 	}
 	if len(wait) > 0 {
@@ -380,9 +380,8 @@ func gib(b int64) string { return fmt.Sprintf("%.1f GiB", float64(b)/(1<<30)) }
 // lower-ranked work; and portable work leaves the one machine that can run
 // a waiting job (MY-18, MY-26). It prefers the host whose release costs
 // least, and counts attempts still within their release forecast as room on its way.
-func (p *pass) makeRoom(j *job, open, wait []*route) bool {
+func (p *pass) makeRoom(j *job, routes, open, wait []*route) bool {
 	onlyOne := p.machinesFor(j) == 1
-	replacing := !j.v.ReplacementUntil.IsZero()
 	type option struct {
 		r       *route
 		victims []*holder
@@ -394,13 +393,6 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 	for _, r := range open {
 		if r.fence != nil || r.startable() {
 			continue
-		}
-		// Check whether an expired release once supplied a viable route.
-		// That counterfactual only labels stops, and never supplies room.
-		if !replacing && j.v.Class == "production" && r.m.overdueStops {
-			_, replacing = r.m.fit(r, func(h *holder) bool {
-				return pending(h) || h.stopOverdue && !h.unconfirmedCustody()
-			})
 		}
 		var cands []*holder
 		var causes []contract.StopCause
@@ -434,6 +426,8 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 	if best == nil {
 		return false
 	}
+	replacing := len(best.victims) > 0 && j.v.Class == "production" &&
+		(!j.v.ReplacementUntil.IsZero() || slices.ContainsFunc(routes, overdueRoute))
 	if replacing && len(best.victims) > 1 {
 		best.victims = best.victims[:1]
 	}
@@ -462,6 +456,20 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 	}
 	p.head(j, r, contract.ReasonReleasing, by, false, pending, "")
 	return true
+}
+
+// overdueRoute asks whether an expired forecast could have opened a route.
+// Occupancy can withhold an otherwise eligible route, including one whose
+// only card is held by an overdue interactive stop.
+func overdueRoute(r *route) bool {
+	if !r.m.overdueStops || r.ruled != "" || r.m.block != nil || r.fence != nil || r.missing != nil || r.diskBlocked ||
+		r.block != nil && r.block.Code != contract.ReasonWaitingForRoom {
+		return false
+	}
+	_, ok := r.m.fit(r, func(h *holder) bool {
+		return h.releasing() || h.stopOverdue && !h.unconfirmedCustody()
+	})
+	return ok
 }
 
 // worthMoving: a move must cost less than waiting. Production never waits
