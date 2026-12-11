@@ -60,6 +60,9 @@ type Cache struct {
 	recovered int // adopted commands can still open paths from either cache layout
 	keyLock   map[string]chan struct{}
 	toolMu    sync.Mutex // one pinned tool download at a time
+
+	viewMu      sync.Mutex // serializes capability proofs
+	viewStorage []viewStorage
 }
 
 const (
@@ -116,18 +119,6 @@ func NewWithProjectWheels(root string, sweep contract.Sweeper, run contract.Runn
 func (c *Cache) SupportsWheelImages() bool {
 	protected, ok := c.run.(interface{ ProtectsWheelImages() bool })
 	return c.project != nil && c.project.getProjectWheel != nil && ok && protected.ProtectsWheelImages()
-}
-
-// ProbeWheelViews exercises both image scopes on the actual cache and
-// attempt volumes before a worker offers verified wheel images.
-func (c *Cache) ProbeWheelViews(ctx context.Context, viewRoot string) error {
-	req := contract.EnvRequest{ViewRoot: viewRoot, Isolation: "sandboxed"}
-	for _, cache := range []*Cache{c.public, c.project} {
-		if err := cache.probeView(ctx, req); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func newCacheWithClock(root string, sweep contract.Sweeper, run contract.Runner, clock contract.Clock) *Cache {
@@ -255,7 +246,7 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 	}
 	act, err := c.acquire(ctx, recipe, r, logs)
 	if err != nil {
-		return contract.Activation{}, err
+		return act, err
 	}
 	if r.Extension != nil {
 		// r6.77's order: the variant's setup once per cache, then its check

@@ -99,7 +99,7 @@ type worker struct {
 	legacyReleases    []contract.LegacyRelease
 	environ           []string // the worker's own environment, read once; jobs get the filtered part
 	shieldsWheelCache bool     // this runner protects project wheels from its new attempts
-	wheelViewsProven  bool     // the actual cache and attempt volumes support copy-on-write views
+	wheelViewProbe    func(context.Context, string, func()) error
 
 	ctx context.Context // attempt goroutines live under it; it ends only at shutdown
 	wg  sync.WaitGroup
@@ -117,23 +117,25 @@ type worker struct {
 	// ledger replaces it with an open channel until contact verifies it.
 	launchReady chan struct{} // guarded by mu
 
-	mu            sync.Mutex
-	attempts      map[contract.AttemptRef]*attempt
-	inventory     contract.Inventory
-	sentInv       bool
-	readInv       bool     // inventory refresh requested by the probe
-	toolsAsked    []string // every tool name the queue asked about this session
-	sample        contract.Sample
-	diskNeed      map[string]uint64 // accepted check-in: volume -> bytes needed above the floor
-	retiredCaches []contract.RetiredCache
-	memoryAt      time.Time // when the last memory reading finished on this clock
-	owners        ownersPeak
-	period        time.Duration
-	custodyProofs bool   // learned from a successful queue check-in
-	prevSession   string // the session the queue last bound; reported until a check-in carrying it succeeds
-	saved         bool   // this session is on disk for the next worker process
-	tried         string // release version last tried, so a failing upgrade isn't retried every check-in
-	upgraded      bool
+	mu                sync.Mutex
+	attempts          map[contract.AttemptRef]*attempt
+	inventory         contract.Inventory
+	sentInv           bool
+	readInv           bool // inventory refresh requested by the probe
+	wheelViewsProven  bool // the cache and attempt volumes support copy-on-write views
+	wheelViewsChecked bool
+	toolsAsked        []string // every tool name the queue asked about this session
+	sample            contract.Sample
+	diskNeed          map[string]uint64 // accepted check-in: volume -> bytes needed above the floor
+	retiredCaches     []contract.RetiredCache
+	memoryAt          time.Time // when the last memory reading finished on this clock
+	owners            ownersPeak
+	period            time.Duration
+	custodyProofs     bool   // learned from a successful queue check-in
+	prevSession       string // the session the queue last bound; reported until a check-in carrying it succeeds
+	saved             bool   // this session is on disk for the next worker process
+	tried             string // release version last tried, so a failing upgrade isn't retried every check-in
+	upgraded          bool
 	// startMu is held across Runner.Start; reexec, set under it once the
 	// binary is replaced, keeps any further start from beginning.
 	startMu     sync.Mutex
@@ -321,10 +323,12 @@ func (w *worker) sampleLoop(ctx context.Context) {
 		w.mu.Unlock()
 		if !asleep {
 			began := w.clock.Now()
+			full = full || began.Sub(sampled) >= w.currentPeriod()
 			if readInv {
 				w.refreshInventory(ctx)
+			} else if full {
+				w.refreshWheelViews(ctx)
 			}
-			full = full || began.Sub(sampled) >= w.currentPeriod()
 			w.observe(ctx, full)
 			if took, period := w.clock.Now().Sub(began), w.currentPeriod(); took > period {
 				log.Printf("worker: sample took %s, longer than the %s check-in period; check-ins carried the previous sample", took.Round(time.Millisecond), period)
@@ -391,8 +395,15 @@ func (w *worker) start(ctx context.Context) error {
 	}
 	inv.ProjectNPM = true
 	inv.WheelImages = false
-	w.probeWheelSupport(ctx)
 	w.inventory = inv
+	if support, ok := w.cfg.Envs.(interface {
+		SupportsWheelImages() bool
+		ProbeWheelViews(context.Context, string, func()) error
+	}); ok && support.SupportsWheelImages() {
+		w.shieldsWheelCache = true
+		w.wheelViewProbe = support.ProbeWheelViews
+		w.refreshWheelViews(ctx)
+	}
 	if err := w.cfg.Envs.RecoverBuilds(ctx); err != nil {
 		return fmt.Errorf("worker: recover public environment builds: %w", err)
 	}
@@ -816,19 +827,31 @@ func (w *worker) phasesLocked() map[contract.AttemptRef]contract.AttemptPhase {
 	return out
 }
 
-func (w *worker) probeWheelSupport(ctx context.Context) {
-	support, ok := w.cfg.Envs.(interface {
-		SupportsWheelImages() bool
-		ProbeWheelViews(context.Context, string) error
-	})
-	w.shieldsWheelCache = ok && support.SupportsWheelImages()
-	if !w.shieldsWheelCache {
+// Refresh on the sampler so probing a new mount cannot delay check-ins.
+func (w *worker) refreshWheelViews(ctx context.Context) {
+	if w.wheelViewProbe == nil {
 		return
 	}
-	err := support.ProbeWheelViews(ctx, filepath.Join(attemptsDir(w.cfg.Node.StateRoot), "environment-view"))
-	w.wheelViewsProven = err == nil
-	if err != nil {
+	w.mu.Lock()
+	logFailure := !w.wheelViewsChecked || w.wheelViewsProven
+	w.wheelViewsChecked = true
+	w.mu.Unlock()
+	err := w.wheelViewProbe(ctx, filepath.Join(attemptsDir(w.cfg.Node.StateRoot), "environment-view"), func() {
+		w.setWheelViewsProven(false)
+	})
+	w.setWheelViewsProven(err == nil)
+	if err != nil && logFailure {
 		log.Printf("worker: verified wheel image view unavailable: %v", err)
+	}
+}
+
+func (w *worker) setWheelViewsProven(proven bool) {
+	w.mu.Lock()
+	changed := w.wheelViewsProven != proven
+	w.wheelViewsProven = proven
+	w.mu.Unlock()
+	if changed {
+		w.poke()
 	}
 }
 
@@ -1057,6 +1080,7 @@ func (w *worker) signal(ctx context.Context, s contract.HostSignal) {
 }
 
 func (w *worker) refreshInventory(ctx context.Context) {
+	w.refreshWheelViews(ctx)
 	inv, err := w.cfg.Prober.Inventory(ctx)
 	if err != nil {
 		log.Printf("worker: inventory: %v", err)

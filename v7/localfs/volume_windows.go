@@ -48,6 +48,21 @@ func Volume(path string) (string, error) {
 	return strings.ToLower(windows.UTF16ToString(id[:])), nil
 }
 
+// VolumeState includes the filesystem flags for the volume.
+func VolumeState(path string) (id string, flags uint64, err error) {
+	id, err = Volume(path)
+	if err != nil {
+		return "", 0, err
+	}
+	root, err := windows.UTF16PtrFromString(id)
+	if err != nil {
+		return "", 0, err
+	}
+	var fsFlags uint32
+	err = windows.GetVolumeInformation(root, nil, 0, nil, nil, &fsFlags, nil, 0)
+	return id, uint64(fsFlags), err
+}
+
 func Device(path string) (uint64, error) {
 	root, err := volumeRoot(path)
 	if err != nil {

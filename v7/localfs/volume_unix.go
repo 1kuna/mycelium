@@ -19,11 +19,17 @@ func Usage(path string) (free, total uint64, err error) {
 }
 
 func Volume(path string) (string, error) {
+	id, _, err := VolumeState(path)
+	return id, err
+}
+
+// VolumeState includes mount flags so a remount can invalidate a filesystem proof.
+func VolumeState(path string) (id string, flags uint64, err error) {
 	var st unix.Statfs_t
 	if err := unix.Statfs(path, &st); err != nil {
-		return "", err
+		return "", 0, err
 	}
-	return fmt.Sprintf("%x:%x", st.Fsid.Val[0], st.Fsid.Val[1]), nil
+	return fmt.Sprintf("%x:%x", st.Fsid.Val[0], st.Fsid.Val[1]), uint64(st.Flags), nil
 }
 
 func Device(path string) (uint64, error) {

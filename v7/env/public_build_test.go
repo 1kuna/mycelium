@@ -748,3 +748,58 @@ func TestOrdinaryPythonLockExplainsMissingImage(t *testing.T) {
 		})
 	}
 }
+
+func TestWheelViewProofTracksCacheAndAttemptStorage(t *testing.T) {
+	c := newCacheWithClock(t.TempDir(), nil, &stepRunner{}, contract.SystemClock{})
+	c.project = newCacheAt(ProjectWheelCache(c.root), nil, c.run, c.clock)
+	attempts := t.TempDir()
+	view := filepath.Join(attempts, "view")
+	probes := 0
+	for _, cache := range []*Cache{c.public, c.project} {
+		cache.cloneTree = func(context.Context, string, string) string {
+			probes++
+			return "clonefile"
+		}
+	}
+	invalidations := 0
+	check := func(want int) {
+		t.Helper()
+		if err := c.ProbeWheelViews(t.Context(), view, func() { invalidations++ }); err != nil {
+			t.Fatal(err)
+		}
+		if probes != want || invalidations != want/2-1 {
+			t.Fatalf("ran %d view probes and invalidated %d proofs, want %d probes and %d invalidations",
+				probes, invalidations, want, want/2-1)
+		}
+	}
+	check(2)
+	check(2)
+	for i, dir := range []string{filepath.Join(c.public.root, publicBuilds), filepath.Join(c.project.root, publicBuilds), attempts} {
+		if err := os.Rename(dir, filepath.Join(filepath.Dir(dir), filepath.Base(dir)+".old")); err != nil {
+			t.Fatal(err)
+		}
+		check(4 + 2*i)
+		check(4 + 2*i)
+	}
+}
+
+func TestFailedOrdinaryBuildKeepsWheelImageReason(t *testing.T) {
+	req := uvRecipe(t)
+	req.ViewRoot = filepath.Join(t.TempDir(), "view")
+	viewErr, ordinaryErr := errors.New("image build refused"), errors.New("ordinary build refused")
+	runner := &stepRunner{}
+	c := newCacheWithClock(t.TempDir(), nil, runner, contract.SystemClock{})
+	c.public.cloneTree = func(context.Context, string, string) string { return "clonefile" }
+	attemptedImage := false
+	runner.install = func(s contract.ProcessSpec) error {
+		if strings.HasPrefix(s.Workdir, filepath.Join(c.public.root, publicBuilds)+string(os.PathSeparator)) {
+			attemptedImage = true
+			return viewErr
+		}
+		return ordinaryErr
+	}
+	act, err := c.Prepare(t.Context(), req)
+	if !attemptedImage || !errors.Is(err, ordinaryErr) || act.ViewReason != "verified wheel preparation failed. Check the attempt log" {
+		t.Fatalf("tried image = %t, ordinary build error = %v, view reason = %q", attemptedImage, err, act.ViewReason)
+	}
+}
