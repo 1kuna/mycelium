@@ -208,7 +208,11 @@ func (w *worker) awaitRelease(a *attempt) {
 // The same launch request governs the fallback, including cache-only grants.
 func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contract.Activation, error) {
 	if a.launch.Variant.UsesIsolatedImages() || a.launch.Variant.UsesWheelImages() || req.Recipe.IsolatedImage() || req.Recipe.LockedWheels() {
-		req.ViewRoot = filepath.Join(a.dirs.Scratch, "environment-view")
+		views := environmentViewsRoot(a.dirs)
+		if err := removeAttemptTree(views); err != nil {
+			return contract.Activation{}, err
+		}
+		req.ViewRoot = filepath.Join(views, "main")
 		req.RecordPublicEnvironment = func(key string) error {
 			w.mu.Lock()
 			defer w.mu.Unlock()
@@ -427,6 +431,9 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		spec.ReadRoots = withRoot(spec.ReadRoots, python)
 		spec.ExecRoots = withRoot(spec.ExecRoots, python)
 		spec.ReadOnly = []string{cache, act.Dir}
+	}
+	if act.ExtensionRoot != "" {
+		spec.ReadRoots = withRoot(spec.ReadRoots, act.ExtensionRoot)
 	}
 	if npm != nil {
 		spec.ReadOnly = append(spec.ReadOnly, act.Dir)

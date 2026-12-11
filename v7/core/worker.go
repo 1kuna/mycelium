@@ -1037,6 +1037,7 @@ func (q *Queue) interruption(m *machine) time.Duration {
 // arrives. These refusals do not charge the job or the route for that race.
 var placementState = map[string]bool{
 	"device_busy": true, "device_unavailable": true, contract.CauseDarwinJobAccountUnavailable: true,
+	contract.CauseEnvironmentNotReady: true,
 }
 
 // deterministic are the launch refusals a rerun on the same machine meets

@@ -1,10 +1,21 @@
 package env
 
 import (
+	"errors"
 	"testing"
 
 	"mycelium/v7/contract"
 )
+
+func TestEvictedIsolatedImageRequiresPrewarm(t *testing.T) {
+	c := newCacheAt(t.TempDir(), nil, nil, nil)
+	recipe := contract.EnvironmentRecipe{Key: "isolated", ImageKey: "isolated"}
+	_, err := c.preparePublic(t.Context(), contract.EnvRequest{Recipe: recipe, CacheOnly: true, PrivateRoot: t.TempDir()})
+	var failure *contract.CauseError
+	if !errors.As(err, &failure) || failure.Cause.Code != contract.CauseEnvironmentNotReady {
+		t.Fatalf("evicted image must requeue for preparation, got %v", err)
+	}
+}
 
 func TestPythonLocksRefuseJobPaths(t *testing.T) {
 	for _, tc := range []struct {

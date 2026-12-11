@@ -447,6 +447,7 @@ type Activation struct {
 	Overlay         *EnvironmentOverlay
 	SidecarOverlays []EnvironmentOverlay
 	SidecarRoots    []string
+	ExtensionRoot   string           // materialized extension bundle
 	View            *EnvironmentView // copy-on-write view of a verified wheel image
 	ViewReason      string           // why ordinary preparation was used
 	Key             string

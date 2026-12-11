@@ -133,7 +133,7 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 		var ok bool
 		unlock, ok = c.tryLockKey(key)
 		if !ok {
-			return contract.Activation{}, unavailableImage(req, "verified wheel image cache key is busy")
+			return contract.Activation{}, unavailableImage(req, "environment image cache key is busy")
 		}
 	} else {
 		unlock, err = c.lockKeyContext(ctx, key)
@@ -155,13 +155,13 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 		(m.Public && !req.Recipe.IsolatedImage() || m.IsolatedBuild && req.Recipe.IsolatedImage())
 	if !ready {
 		if req.CacheOnly {
-			if req.PrivateRoot != "" && !publicPythonRecipe(req.Recipe) {
+			if req.PrivateRoot != "" && !isImageRecipe(req.Recipe) && !publicPythonRecipe(req.Recipe) {
 				if len(req.Recipe.Files["requirements.txt"]) != 0 {
 					return contract.Activation{}, viewUnavailable("no verified image is ready. Shared requirements builds need SHA-256 pins")
 				}
 				return contract.Activation{}, viewUnavailable("no verified image is ready. Shared uv.lock builds need verified public registry wheels for every dependency")
 			}
-			return contract.Activation{}, unavailableImage(req, "no verified wheel image is ready")
+			return contract.Activation{}, unavailableImage(req, "environment image is no longer ready")
 		}
 		if req.ViewRoot != "" {
 			if err := c.probeView(ctx, req); err != nil {

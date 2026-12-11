@@ -137,18 +137,17 @@ func stepExited(dir string, inspect interface{ Exited(contract.Custody) bool }) 
 	return inspect != nil && inspect.Exited(custody)
 }
 
-// QualificationExited uses the runtime's read-only exit proof. The worker
-// keeps the check directory until the supervised tree can no longer use it.
-func QualificationExited(root string, run interface{ Exited(contract.Custody) bool }) bool {
+// PreparationExited verifies that a preparation step can no longer use its directory.
+func PreparationExited(root string, run interface{ Exited(contract.Custody) bool }) bool {
 	return stepExited(root, run)
 }
 
-// FinishRecoveredQualification forgets the receipt only after exact exit.
+// FinishRecoveredPreparation forgets the receipt only after exact exit.
 // That lets directory cleanup resume across another restart.
-func FinishRecoveredQualification(root string, run contract.Runner) error {
+func FinishRecoveredPreparation(root string, run contract.Runner) error {
 	c := Cache{run: run}
 	if !c.buildInactive(root) {
-		return errors.New("qualification tree may still be running")
+		return errors.New("preparation tree may still be running")
 	}
 	err := os.Remove(filepath.Join(root, stepFile))
 	if errors.Is(err, fs.ErrNotExist) {

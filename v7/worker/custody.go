@@ -149,7 +149,8 @@ func AttemptTreesExited(stateRoot string, runner interface{ Exited(contract.Cust
 	}
 	for _, rec := range records {
 		if rec.Custody != nil && !runner.Exited(*rec.Custody) ||
-			!env.QualificationExited(qualificationRoot(rec.Dirs), runner) {
+			!env.PreparationExited(qualificationRoot(rec.Dirs), runner) ||
+			!env.PreparationExited(environmentViewsRoot(rec.Dirs), runner) {
 			return false, nil
 		}
 	}
@@ -221,18 +222,31 @@ func qualificationRoot(d contract.AttemptDirs) string {
 	return filepath.Join(d.Scratch, "qualification")
 }
 
+func environmentViewsRoot(d contract.AttemptDirs) string {
+	return filepath.Join(d.Scratch, "environment-views")
+}
+
+func hasImageSetup(l contract.Launch) bool {
+	return l.Extension != nil && (l.Variant.UsesIsolatedImages() || l.Variant.UsesWheelImages())
+}
+
 func (w *worker) prepareReplay(a *attempt) bool {
-	if a.launch.Check {
+	if a.launch.Check || hasImageSetup(a.launch) {
 		release := a.recoveredHold
 		a.recoveredHold = nil
-		defer release()
+		if release != nil {
+			defer release()
+		}
 		if !w.retryDeletion(a, func() error {
-			if !a.rec.JournalsQualification {
+			if a.launch.Check && !a.rec.JournalsQualification {
 				if err := w.checkLegacyQualification(a); err != nil {
 					return err
 				}
 			}
-			return env.FinishRecoveredQualification(qualificationRoot(a.dirs), w.cfg.Runner)
+			if err := env.FinishRecoveredPreparation(qualificationRoot(a.dirs), w.cfg.Runner); err != nil {
+				return err
+			}
+			return env.FinishRecoveredPreparation(environmentViewsRoot(a.dirs), w.cfg.Runner)
 		}) {
 			return false
 		}
@@ -402,7 +416,7 @@ func (w *worker) recover(ctx context.Context) error {
 	w.reportOrphans(recs)
 	holds := map[contract.AttemptRef]func(){}
 	for _, rec := range recs {
-		if !rec.Released && rec.Result == nil && (rec.Custody != nil || rec.Launch.Check) {
+		if !rec.Released && rec.Result == nil && (rec.Custody != nil || rec.Launch.Check || hasImageSetup(rec.Launch)) {
 			images := slices.Clone(rec.RetainedImages)
 			if rec.EnvironmentView != nil && rec.EnvironmentView.Method != "" && rec.PublicEnvironment != "" {
 				images = append(images, rec.PublicEnvironment)

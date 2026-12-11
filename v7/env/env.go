@@ -312,6 +312,7 @@ func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contrac
 	if err != nil {
 		return err
 	}
+	act.ExtensionRoot = extDir
 	main := v.Execution.Main
 	if len(main.Command) == 0 {
 		main.Command = x.Run // a single-recipe extension
@@ -443,7 +444,12 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 	env[contract.EnvPlatform] = r.Target.Platform
 	env["PYTHONDONTWRITEBYTECODE"] = "1"
 	fmt.Fprintf(logs, "extension setup %s@%s: %s\n", x.Name, x.Version, strings.Join(argv, " "))
-	if _, err := c.exec(ctx, argv, cache, env, nil, nil, true, r.OOMScoreAdj, 0, logs, "", &act, r.ViewRoot); err != nil {
+	var custody string
+	if r.ExtensionCache != "" {
+		// The view directory owns both the setup workspace and its receipt.
+		custody = filepath.Join(filepath.Dir(r.ViewRoot), stepFile)
+	}
+	if _, err := c.exec(ctx, argv, cache, env, nil, nil, true, r.OOMScoreAdj, 0, logs, custody, &act, r.ViewRoot); err != nil {
 		return fmt.Errorf("extension setup %s: %w", strings.Join(argv, " "), err)
 	}
 	rec, _ := json.Marshal(map[string]any{"argv": argv, "at": time.Now().UTC()})
@@ -793,8 +799,12 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 		return contract.AttemptReading{}, err
 	}
 	defer os.RemoveAll(tmp)
+	root := dir
+	if custody != "" {
+		root = filepath.Dir(custody)
+	}
 	spec := contract.ProcessSpec{Ref: contract.AttemptRef{Job: "env-" + rand.Text()[:12]},
-		Dirs: contract.AttemptDirs{Root: dir, Work: dir, Tmp: tmp, Scratch: tmp}, Command: argv, Workdir: dir,
+		Dirs: contract.AttemptDirs{Root: root, Work: dir, Tmp: tmp, Scratch: tmp}, Command: argv, Workdir: dir,
 		Env: env, Devices: devices, Sidecars: sidecars, Network: network, OOMScoreAdj: oomScore, Logs: logs,
 		Background: backgroundRAM > 0, MemoryLimit: backgroundRAM}
 	if spec.Background {

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -38,7 +39,7 @@ func TestEphemeralSourceImageReuse(t *testing.T) {
 			t.Skipf("%s is unavailable", tool)
 		}
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
 	defer cancel()
 	fixture := t.TempDir()
 	gitPackage := filepath.Join(fixture, "git-demo")
@@ -184,9 +185,9 @@ dependencies = [{ name = "archive-demo" }, { name = "git-demo" }]
 		Name: "source image fixture", Project: "fixture", WorkerData: contract.WorkerDataEphemeral,
 		Needs:       contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"fake"}}, MemoryGB: 1},
 		Run:         contract.RunSpec{Command: []string{"python", "-c", "import git_demo, archive_demo; assert git_demo.VALUE == archive_demo.VALUE == 42"}},
-		Environment: contract.Environment{LockFile: "uv.lock", Python: "3.12", Files: map[string][]byte{"uv.lock": lock, "pyproject.toml": projectManifest}},
+		Environment: contract.Environment{Backend: "uv", LockFile: "uv.lock", Python: "3.12", Files: map[string][]byte{"uv.lock": lock, "pyproject.toml": projectManifest}},
 	}
-	attempt := func() contract.DeletionReceipt {
+	attempt := func(spec contract.Spec) contract.DeletionReceipt {
 		t.Helper()
 		job, err := c.Submit(ctx, spec, "")
 		if err != nil {
@@ -212,17 +213,85 @@ dependencies = [{ name = "archive-demo" }, { name = "git-demo" }]
 			}
 		}
 	}
-	first := attempt()
+	first := attempt(spec)
 	if first.EnvironmentView == nil || len(first.IsolatedEnvironments) != 1 || !slices.Contains(first.Retained, contract.RetainedProjectEnvironment) {
 		t.Fatalf("first source image receipt: %+v", first)
+	}
+	// The extra comment gives the sidecar an independent frozen image key.
+	// The main command waits for a marker the sidecar writes after importing
+	// packages from its own environment.
+	extension := contract.Extension{Files: map[string][]byte{
+		"extension.yaml": fmt.Appendf(nil, `name: source-fixture
+version: "1"
+purpose: verify source-built main and sidecar environments
+variants:
+  - target: {os: %s, arch: %s, platform: fake}
+    needs: {memory_gb: 1}
+    environments:
+      main: {lock_file: main/uv.lock, python: '3.12'}
+      side: {lock_file: side/uv.lock, python: '3.12'}
+    setup: ['{env.main.python}', '{extension}/setup.py']
+    execution:
+      main:
+        environment: main
+        command: ['{env.main.python}', '{extension}/main.py', '{cache}/setup-ready']
+      sidecars:
+        - name: side
+          environment: side
+          command: ['{env.side.python}', '{extension}/side.py']
+`, goruntime.GOOS, goruntime.GOARCH),
+		"main/pyproject.toml": projectManifest,
+		"main/uv.lock":        lock,
+		"side/pyproject.toml": projectManifest,
+		"side/uv.lock":        append(bytes.Clone(lock), []byte("\n# sidecar image\n")...),
+		"setup.py": []byte(`import pathlib
+import archive_demo, git_demo
+
+assert archive_demo.VALUE == git_demo.VALUE == 42
+pathlib.Path("setup-ready").touch()
+`),
+		"main.py": []byte(`import pathlib, sys, time
+import archive_demo, git_demo
+
+assert archive_demo.VALUE == git_demo.VALUE == 42
+assert pathlib.Path(sys.argv[1]).is_file()
+for _ in range(100):
+    if pathlib.Path("side-ready").exists():
+        break
+    time.sleep(0.05)
+else:
+    raise RuntimeError("sidecar did not run from its image")
+`),
+		"side.py": []byte(`import pathlib, time
+import archive_demo, git_demo
+
+assert archive_demo.VALUE == git_demo.VALUE == 42
+pathlib.Path("side-ready").touch()
+time.sleep(60)
+`),
+	}}
+	if err := c.Call(ctx, http.MethodPost, "/api/extensions", extension, nil); err != nil {
+		t.Fatal(err)
+	}
+	extensionSpec := contract.Spec{
+		Name: "two source image fixture", Project: spec.Project, WorkerData: contract.WorkerDataEphemeral,
+		Extension: "source-fixture@1", Needs: spec.Needs,
+	}
+	withSidecar := attempt(extensionSpec)
+	if len(withSidecar.IsolatedEnvironments) != 2 || !slices.Contains(withSidecar.IsolatedEnvironments, first.IsolatedEnvironments[0]) {
+		t.Fatalf("extension source image receipt: %+v", withSidecar)
 	}
 	// The source server is now unreachable. A rebuild cannot succeed.
 	sources.Close()
 	warm := time.Now()
-	second := attempt()
+	second := attempt(spec)
 	if second.EnvironmentView == nil || !slices.Equal(first.IsolatedEnvironments, second.IsolatedEnvironments) ||
 		!slices.Equal(first.RetainedArtifacts, second.RetainedArtifacts) {
 		t.Fatalf("repeat source image receipt: %+v", second)
 	}
 	t.Logf("reused isolated image via %s, warm submit to deletion %s", second.EnvironmentView.Method, time.Since(warm))
+	secondExtension := attempt(extensionSpec)
+	if !slices.Equal(withSidecar.IsolatedEnvironments, secondExtension.IsolatedEnvironments) {
+		t.Fatalf("repeat extension source image receipt: %+v", secondExtension)
+	}
 }
