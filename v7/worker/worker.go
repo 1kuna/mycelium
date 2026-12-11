@@ -124,7 +124,8 @@ type worker struct {
 	readInv           bool // inventory refresh requested by the probe
 	wheelViewsProven  bool // the cache and attempt volumes support copy-on-write views
 	wheelViewsChecked bool
-	toolsAsked        []string // every tool name the queue asked about this session
+	wheelViewFailed   time.Time // when the last proof failed; retried at most once per check-in period
+	toolsAsked        []string  // every tool name the queue asked about this session
 	sample            contract.Sample
 	diskNeed          map[string]uint64 // accepted check-in: volume -> bytes needed above the floor
 	retiredCaches     []contract.RetiredCache
@@ -832,7 +833,12 @@ func (w *worker) refreshWheelViews(ctx context.Context) {
 	if w.wheelViewProbe == nil {
 		return
 	}
+	now := w.clock.Now()
 	w.mu.Lock()
+	if w.wheelViewsChecked && !w.wheelViewsProven && now.Sub(w.wheelViewFailed) < w.period {
+		w.mu.Unlock()
+		return
+	}
 	logFailure := !w.wheelViewsChecked || w.wheelViewsProven
 	w.wheelViewsChecked = true
 	w.mu.Unlock()
@@ -840,6 +846,11 @@ func (w *worker) refreshWheelViews(ctx context.Context) {
 		w.setWheelViewsProven(false)
 	})
 	w.setWheelViewsProven(err == nil)
+	if err != nil {
+		w.mu.Lock()
+		w.wheelViewFailed = w.clock.Now()
+		w.mu.Unlock()
+	}
 	if err != nil && logFailure {
 		log.Printf("worker: verified wheel image view unavailable: %v", err)
 	}

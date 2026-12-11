@@ -2346,6 +2346,21 @@ archive = {url = "https://files.pythonhosted.org/fixture-1.0-py3-none-any.whl", 
 	if err := os.Chmod(attempts, 0700); err != nil {
 		t.Fatal(err)
 	}
+	// A failed proof is not retried within one check-in period, whatever
+	// signals arrive; storage that never recovers must not cost a probe per sample.
+	probes := 0
+	probe := w.wheelViewProbe
+	w.wheelViewProbe = func(ctx context.Context, root string, withdraw func()) error {
+		probes++
+		return probe(ctx, root, withdraw)
+	}
+	for range 20 {
+		w.refreshWheelViews(ctx)
+	}
+	if probes != 0 {
+		t.Fatalf("retried a failed wheel view proof %d times within one period", probes)
+	}
+	h.clock.Advance(w.currentPeriod())
 	// A full sample rechecks wheel views even without an inventory signal.
 	h.prober.gate = make(chan struct{})
 	h.prober.entered = make(chan struct{}, 1)
