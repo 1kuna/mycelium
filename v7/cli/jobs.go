@@ -660,6 +660,13 @@ func file(ctx context.Context, s stdio, args []string) error {
 	if args[0] == "get" && *size < 0 {
 		return errors.New("get requires --size-bytes, SHA256 and a new destination")
 	}
+	if !*wheel {
+		var projectSet bool
+		f.Visit(func(flag *flag.Flag) { projectSet = projectSet || flag.Name == "project" })
+		if projectSet {
+			return errors.New("--project requires --wheel")
+		}
+	}
 	if *wheel && (args[0] != "put" || strings.TrimSpace(*project) == "" || strings.Contains(*project, "/") || !strings.HasSuffix(f.Arg(0), ".whl")) {
 		return errors.New("--wheel requires file put, a project and a .whl file")
 	}

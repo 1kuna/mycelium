@@ -66,18 +66,19 @@ const (
 )
 
 type AttemptReport struct {
-	Ref          AttemptRef         `json:"ref"`
-	LiveTree     bool               `json:"live_tree,omitempty"` // the runtime checked its exact process identity
-	Phase        AttemptPhase       `json:"phase"`
-	StopKind     StopCause          `json:"stop_kind,omitempty"`
-	MemoryAtStop *MemoryStopReading `json:"memory_at_stop,omitempty"`
-	Stopping     bool               `json:"stopping,omitempty"`   // the worker already initiated a stop
-	Started      bool               `json:"started"`              // the command itself began; the queue reads StartedAt
-	StartedAt    *time.Time         `json:"started_at,omitempty"` // when it began, by the worker's clock: the queue's only evidence of a start, and how it judges a start window
-	Cause        *Cause             `json:"cause,omitempty"`
-	Checkpoint   *FileCheckpoint    `json:"checkpoint,omitempty"`   // newest local generation not yet accepted
-	PrivateData  bool               `json:"private_data,omitempty"` // this worker staged all data under the attempt root
-	Deletion     *DeletionReceipt   `json:"deletion,omitempty"`
+	Ref             AttemptRef         `json:"ref"`
+	LiveTree        bool               `json:"live_tree,omitempty"` // the runtime checked its exact process identity
+	Phase           AttemptPhase       `json:"phase"`
+	StopKind        StopCause          `json:"stop_kind,omitempty"`
+	MemoryAtStop    *MemoryStopReading `json:"memory_at_stop,omitempty"`
+	Stopping        bool               `json:"stopping,omitempty"`   // the worker already initiated a stop
+	Started         bool               `json:"started"`              // the command itself began; the queue reads StartedAt
+	StartedAt       *time.Time         `json:"started_at,omitempty"` // when it began, by the worker's clock: the queue's only evidence of a start, and how it judges a start window
+	Cause           *Cause             `json:"cause,omitempty"`
+	Checkpoint      *FileCheckpoint    `json:"checkpoint,omitempty"`   // newest local generation not yet accepted
+	PrivateData     bool               `json:"private_data,omitempty"` // this worker staged all data under the attempt root
+	Deletion        *DeletionReceipt   `json:"deletion,omitempty"`
+	EnvironmentView *EnvironmentView   `json:"environment_view,omitempty"`
 	// ApplicationProgress is the job's own progress file, as last read.
 	ApplicationProgress *ProgressReport `json:"application_progress,omitempty"`
 }
@@ -111,10 +112,11 @@ const (
 	RetainedProjectEnvironment = "project_package_environment"
 )
 
-// EnvironmentView records the method and time to create a private activation.
+// EnvironmentView describes a copy-on-write activation or why it was skipped.
 type EnvironmentView struct {
-	Method   string        `json:"method"`
-	Duration time.Duration `json:"duration"`
+	Method   string        `json:"method,omitempty"`
+	Duration time.Duration `json:"duration,omitempty"`
+	Reason   string        `json:"reason,omitempty"`
 }
 
 // DeletionReceipt confirms removal of an attempt's local files and data-bearing
@@ -245,27 +247,28 @@ type Launch struct {
 // for the current attempt on its bound session (else ErrStale), verifies
 // every output ref exists in the store outside its lock, then commits.
 type AttemptResult struct {
-	Ref          AttemptRef          `json:"ref"`
-	Machine      string              `json:"machine"`
-	Session      string              `json:"session"`
-	Success      bool                `json:"success"`
-	StartedAt    *time.Time          `json:"started_at,omitempty"` // when the command itself began, as in AttemptReport
-	StopKind     StopCause           `json:"stop_kind,omitempty"`
-	MemoryAtStop *MemoryStopReading  `json:"memory_at_stop,omitempty"`
-	PeakSamples  map[string]uint64   `json:"peak_samples,omitempty"`
-	MemoryStopAt time.Time           `json:"memory_stop_at,omitzero"` // worker time when the memory-stopped tree was observed exited
-	ExitCode     *int                `json:"exit_code,omitempty"`
-	Cause        *Cause              `json:"cause,omitempty"`
-	Outcome      Outcome             `json:"outcome"`
-	Outputs      FileManifest        `json:"outputs,omitempty"`
-	Kept         FileManifest        `json:"kept,omitempty"` // keep_on_failure files
-	Peaks        map[string]PoolPeak `json:"peaks,omitempty"`
-	Run          time.Duration       `json:"run"`
-	Setup        time.Duration       `json:"setup"`   // grant to command start: staging + build + check
-	Staging      time.Duration       `json:"staging"` // the staging part of Setup; StagedBytes over it is the machine's staging rate
-	StagedBytes  uint64              `json:"staged_bytes"`
-	CPUCores     float64             `json:"cpu_cores"`
-	Released     bool                `json:"released"` // processes, devices and memory released exactly
+	Ref             AttemptRef          `json:"ref"`
+	Machine         string              `json:"machine"`
+	Session         string              `json:"session"`
+	Success         bool                `json:"success"`
+	StartedAt       *time.Time          `json:"started_at,omitempty"` // when the command itself began, as in AttemptReport
+	StopKind        StopCause           `json:"stop_kind,omitempty"`
+	MemoryAtStop    *MemoryStopReading  `json:"memory_at_stop,omitempty"`
+	PeakSamples     map[string]uint64   `json:"peak_samples,omitempty"`
+	MemoryStopAt    time.Time           `json:"memory_stop_at,omitzero"` // worker time when the memory-stopped tree was observed exited
+	ExitCode        *int                `json:"exit_code,omitempty"`
+	Cause           *Cause              `json:"cause,omitempty"`
+	Outcome         Outcome             `json:"outcome"`
+	Outputs         FileManifest        `json:"outputs,omitempty"`
+	Kept            FileManifest        `json:"kept,omitempty"` // keep_on_failure files
+	Peaks           map[string]PoolPeak `json:"peaks,omitempty"`
+	Run             time.Duration       `json:"run"`
+	Setup           time.Duration       `json:"setup"`   // grant to command start: staging + build + check
+	Staging         time.Duration       `json:"staging"` // the staging part of Setup; StagedBytes over it is the machine's staging rate
+	StagedBytes     uint64              `json:"staged_bytes"`
+	EnvironmentView *EnvironmentView    `json:"environment_view,omitempty"`
+	CPUCores        float64             `json:"cpu_cores"`
+	Released        bool                `json:"released"` // processes, devices and memory released exactly
 }
 
 // MemoryPeak is the public per-attempt peak in the job reply.

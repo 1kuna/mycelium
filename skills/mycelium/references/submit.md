@@ -94,6 +94,8 @@ declare weights as `model_snapshots`, and run a server as a native sidecar
 
 ### Prebuilt Python wheels
 
+For shared Python preparation, pin each requirements entry by version and SHA-256 or include verified public wheels in `uv.lock`. Check `environment_view.reason` in job status if the worker uses ordinary preparation.
+
 Upload each private wheel once using the same project name as the job.
 
 ```sh

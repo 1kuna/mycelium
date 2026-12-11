@@ -2178,7 +2178,8 @@ func TestCloneUnavailableUsesOrdinaryEnvironmentRequest(t *testing.T) {
 			}
 			a := h.w.newAttempt(contract.Launch{Ref: ref1, RetainEnvironment: shared}, record{Dirs: dirs, PrivateData: true})
 			act, err := h.w.prepareEnvironment(a, req)
-			if err != nil || act.View != nil || act.Key != "env" || len(envs.requests) != 2 {
+			if err != nil || act.View != nil || act.ViewReason != "the worker could not create a copy-on-write environment view" ||
+				act.Key != "env" || len(envs.requests) != 2 {
 				t.Fatalf("fallback = %+v, %v, requests=%+v", act, err, envs.requests)
 			}
 			first, fallback := envs.requests[0], envs.requests[1]
@@ -2229,7 +2230,7 @@ func TestDeletionReceiptIncludesAttemptView(t *testing.T) {
 func TestPrivateWheelCapabilityWaitsForOlderAttempts(t *testing.T) {
 	old := &attempt{phase: contract.PhaseRunning}
 	current := &attempt{phase: contract.PhaseRunning, rec: record{ShieldsWheelCache: true}}
-	w := &worker{shieldsWheelCache: true, attempts: map[contract.AttemptRef]*attempt{
+	w := &worker{shieldsWheelCache: true, wheelViewsProven: true, attempts: map[contract.AttemptRef]*attempt{
 		{Job: "legacy"}: old, {Job: "current"}: current,
 	}}
 	if w.wheelImagesReadyLocked() {
@@ -2238,5 +2239,45 @@ func TestPrivateWheelCapabilityWaitsForOlderAttempts(t *testing.T) {
 	old.phase = contract.PhaseReleased
 	if !w.wheelImagesReadyLocked() {
 		t.Fatal("the new worker's guarded attempts should allow project wheel images")
+	}
+}
+
+type wheelProbeEnvs struct {
+	fakeEnvs
+	probe func(context.Context, string) error
+}
+
+func (wheelProbeEnvs) SupportsWheelImages() bool { return true }
+
+func (e wheelProbeEnvs) ProbeWheelViews(ctx context.Context, root string) error {
+	return e.probe(ctx, root)
+}
+
+func TestWheelImageInventoryNeedsProvenView(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"no view", contract.ErrPublicViewUnavailable},
+		{"copy on write", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.w.cfg.Envs = wheelProbeEnvs{probe: func(_ context.Context, root string) error {
+				if filepath.Dir(root) != attemptsDir(h.w.cfg.Node.StateRoot) {
+					t.Errorf("probe outside the attempt volume: %s", root)
+				}
+				return tc.err
+			}}
+			if err := h.w.start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if inv := h.w.checkin().Inventory; inv == nil || inv.WheelImages != (tc.err == nil) {
+				t.Fatalf("advertised wheel capability = %+v with probe error %v", inv, tc.err)
+			}
+			if !h.w.shieldsWheelCache {
+				t.Fatal("failure to clone must still record the runner's cache visibility protections")
+			}
+		})
 	}
 }

@@ -59,6 +59,8 @@ func publicRequirements(requirements string) bool {
 				return false
 			}
 		default:
+			// Ordinary retained installs and prewarm use uv directly.
+			// Require an authored digest at that boundary too.
 			if !pinnedRequirement.MatchString(line) || !strings.Contains(line, "--hash=sha256:") {
 				return false
 			}

@@ -44,7 +44,7 @@ requires a verified image and a writable view.
 
 Confirm deletion in `worker_data_deletions["ATTEMPT"]` of
 `myce status JOB_ID --json`. Check `verified: true` and the `removed` scopes.
-`environment_view.method` identifies how a view was created. On repeat
+`environment_view.method` identifies how a view was created. Job status shows `environment_view.reason` when ordinary preparation was used. On repeat
 attempts on the same worker, check for a view and the same
 `environment:sha256:…` identity in `retained_artifacts`. The `retained`
 scopes are `project_package_environment` for an image containing uploaded

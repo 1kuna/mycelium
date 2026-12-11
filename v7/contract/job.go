@@ -89,12 +89,13 @@ type Job struct {
 	ReleaseConfirmed    bool                 `json:"release_confirmed,omitempty"`
 	Extension           *ExtensionSelection  `json:"extension,omitempty"` // the registered extension the job's attempts run, once one was granted
 
-	ExitCode       *int            `json:"exit_code,omitempty"`
-	ExecutionCause *Cause          `json:"execution_cause,omitempty"`
-	OutputRefs     FileManifest    `json:"output_refs,omitempty"`
-	FilesExpired   bool            `json:"files_expired,omitempty"`
-	ResumeFiles    *FileCheckpoint `json:"resume_files,omitempty"`
-	Checkpoint     string          `json:"checkpoint"` // always "": r6.77 required it and its projection emptied it
+	ExitCode        *int             `json:"exit_code,omitempty"`
+	ExecutionCause  *Cause           `json:"execution_cause,omitempty"`
+	EnvironmentView *EnvironmentView `json:"environment_view,omitempty"`
+	OutputRefs      FileManifest     `json:"output_refs,omitempty"`
+	FilesExpired    bool             `json:"files_expired,omitempty"`
+	ResumeFiles     *FileCheckpoint  `json:"resume_files,omitempty"`
+	Checkpoint      string           `json:"checkpoint"` // always "": r6.77 required it and its projection emptied it
 
 	Pause         *JobPause `json:"pause,omitempty"`
 	PauseRevision uint64    `json:"pause_revision"`

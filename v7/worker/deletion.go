@@ -47,7 +47,7 @@ func (w *worker) finishDeletion(a *attempt) {
 	w.mu.Unlock()
 	if rec.Deletion == nil {
 		receipt := &contract.DeletionReceipt{EnvironmentView: rec.EnvironmentView}
-		if rec.Launch.RetainEnvironment && rec.EnvironmentView == nil {
+		if rec.Launch.RetainEnvironment && (rec.EnvironmentView == nil || rec.EnvironmentView.Method == "") {
 			receipt.Retained = []string{contract.RetainedPublicEnvironment, contract.RetainedPublicDownloads}
 		}
 		rec = record{Ref: a.ref, Session: w.session, Dirs: a.dirs, PrivateData: true,

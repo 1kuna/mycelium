@@ -65,7 +65,7 @@ func TestPublicRequirementsDoNotContactPrivateIndex(t *testing.T) {
 }
 
 func TestPublicWheelPlanRefusesLocalAndSourceDistributions(t *testing.T) {
-	if _, err := readWheelPlan([]byte("incomplete output")); !errors.Is(err, contract.ErrPublicEnvironmentBuild) || errors.Is(err, contract.ErrPublicEnvironment) {
+	if _, err := parseWheelPlan([]byte("incomplete output"), false); !errors.Is(err, contract.ErrPublicEnvironmentBuild) || errors.Is(err, contract.ErrPublicEnvironment) {
 		t.Fatalf("malformed tool output should allow retry: %v", err)
 	}
 	const header = "lock-version = '1.0'\ncreated-by = 'uv'\n[[packages]]\nname = 'fixture'\nversion = '1.0'\n"
@@ -83,7 +83,7 @@ func TestPublicWheelPlanRefusesLocalAndSourceDistributions(t *testing.T) {
 		{"unhashed wheel", "archive = {url = 'https://files.pythonhosted.org/fixture.whl'}", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := readWheelPlan([]byte(header + tt.artifact))
+			_, err := parseWheelPlan([]byte(header+tt.artifact), false)
 			if (err == nil) != tt.allowed || !tt.allowed && !errors.Is(err, contract.ErrPublicEnvironment) {
 				t.Fatalf("wheel admission: %v", err)
 			}
@@ -717,6 +717,32 @@ func TestWarmPublicViewSelection(t *testing.T) {
 			} else if act.Dir != image || act.Overlay == nil ||
 				act.Overlay.Root != req.ViewRoot || act.Env["VIRTUAL_ENV"] != filepath.Join(image, "venv") {
 				t.Fatalf("overlay activation = %+v", act)
+			}
+		})
+	}
+}
+
+func TestOrdinaryPythonLockExplainsMissingImage(t *testing.T) {
+	for _, tc := range []struct {
+		lock  string
+		files map[string][]byte
+	}{
+		{"requirements.txt", map[string][]byte{"requirements.txt": []byte("fixture==1.0\n")}},
+		{"uv.lock", map[string][]byte{
+			"uv.lock":        []byte("version = 1\n[[package]]\nname = 'fixture'\nsource = {registry = 'https://pypi.org/simple'}\nsdist = {url = 'https://files.pythonhosted.org/fixture.tar.gz', hash = 'sha256:" + strings.Repeat("a", 64) + "'}\n"),
+			"pyproject.toml": []byte("[project]\nname = 'job'\n"),
+		}},
+	} {
+		t.Run(tc.lock, func(t *testing.T) {
+			cache := newCacheWithClock(t.TempDir(), nil, &stepRunner{}, contract.SystemClock{})
+			req := contract.EnvRequest{Recipe: contract.EnvironmentRecipe{Backend: "uv", Python: "3.12", LockFile: tc.lock, Files: tc.files},
+				ViewRoot: filepath.Join(t.TempDir(), "view"), PrivateRoot: t.TempDir()}
+			if publicPythonRecipe(req.Recipe) {
+				t.Fatal("the recipe qualified for an ordinary retained install")
+			}
+			if _, err := cache.Prepare(t.Context(), req); !errors.Is(err, contract.ErrPublicViewUnavailable) ||
+				!strings.Contains(WheelImageReason(err), "SHA-256-pinned registry requirements or a uv.lock with verified public wheels") {
+				t.Fatalf("image decision: %v", err)
 			}
 		})
 	}

@@ -26,10 +26,6 @@ type wheelPlan struct {
 	packages []map[string]any
 }
 
-func readWheelPlan(data []byte) (wheelPlan, error) {
-	return parseWheelPlan(data, false)
-}
-
 func parseWheelPlan(data []byte, authored bool) (wheelPlan, error) {
 	noWheel := fmt.Errorf("%w: every distribution must have a verified wheel", contract.ErrPublicEnvironment)
 	badPlan := fmt.Errorf("%w: uv did not produce a valid wheel plan", contract.ErrPublicEnvironmentBuild)
@@ -158,7 +154,10 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 	ready := readErr == nil && m.Key == key && m.Public && m.WheelRecordsChecked
 	if !ready {
 		if req.CacheOnly {
-			return contract.Activation{}, unavailableImage(req, "verified wheel image is no longer ready")
+			if req.PrivateRoot != "" && !publicPythonRecipe(req.Recipe) {
+				return contract.Activation{}, viewUnavailable("no verified image is ready. A shared build requires SHA-256-pinned registry requirements or a uv.lock with verified public wheels for every dependency")
+			}
+			return contract.Activation{}, unavailableImage(req, "no verified wheel image is ready")
 		}
 		if req.ViewRoot != "" {
 			if err := c.probeView(ctx, req); err != nil {
@@ -224,7 +223,7 @@ func unavailableImage(req contract.EnvRequest, reason string) error {
 	if req.Recipe.LockedWheels() {
 		return environmentNotReady(reason)
 	}
-	return contract.ErrPublicViewUnavailable
+	return viewUnavailable(reason)
 }
 
 func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs io.Writer) (_ marker, err error) {
@@ -306,22 +305,11 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 	if err != nil {
 		return marker{}, err
 	}
-	var plan wheelPlan
-	if authored {
-		plan, err = parseWheelPlan(b, true)
-	} else {
-		plan, err = readWheelPlan(b)
-	}
+	plan, err := parseWheelPlan(b, authored)
 	if err != nil {
 		return marker{}, err
 	}
-	var wheelLock []byte
-	var server *wheelServer
-	if r.WheelProject != "" {
-		wheelLock, server, err = c.serveWheels(ctx, stage, r.Key, r.WheelProject, plan)
-	} else {
-		wheelLock, server, err = c.serveDirectWheels(ctx, stage, r.Key, plan)
-	}
+	wheelLock, server, err := c.serveWheels(ctx, stage, r.Key, r.WheelProject, plan)
 	if err != nil {
 		return marker{}, err
 	}

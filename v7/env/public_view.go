@@ -18,6 +18,29 @@ import (
 	"mycelium/v7/contract"
 )
 
+// viewUnavailable carries a consumer-facing reason without exposing build
+// errors, lock contents or worker paths in job status.
+type viewUnavailable string
+
+func (e viewUnavailable) Error() string { return string(e) }
+
+func (e viewUnavailable) Unwrap() error { return contract.ErrPublicViewUnavailable }
+
+func WheelImageReason(err error) string {
+	var unavailable viewUnavailable
+	switch {
+	case errors.As(err, &unavailable):
+		return string(unavailable)
+	case errors.Is(err, contract.ErrPublicEnvironment):
+		return "the lock did not resolve entirely to verified wheels from approved sources"
+	case errors.Is(err, contract.ErrPublicEnvironmentBuild):
+		return "verified wheel preparation failed. Check the attempt log"
+	case errors.Is(err, contract.ErrPublicViewUnavailable):
+		return "the worker could not create a copy-on-write environment view"
+	}
+	return ""
+}
+
 // probeView checks both volumes before starting a cold build. The sample
 // file forces Linux's reflink probe to exercise a real file.
 func (c *Cache) probeView(ctx context.Context, req contract.EnvRequest) (err error) {

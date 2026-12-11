@@ -177,11 +177,6 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 	if r.ruled != "" {
 		return r
 	}
-	if v.Environment.LockedWheels() && !m.v.Inventory.WheelImages {
-		reason := p.reason(contract.ReasonPreparing, m.v.ID, nil, "waiting for a worker that supports verified wheel images")
-		r.block = &reason
-		return r
-	}
 	if v.UsesLockedNPM() && !m.v.Inventory.ProjectNPM {
 		by := p.soon(m)
 		reason := p.reason(contract.ReasonPreparing, m.v.ID, &by, "waiting for a worker that supports the locked npm cache")
@@ -461,6 +456,8 @@ func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.Machine
 		return "no variant for " + inv.Kind.OS + "/" + inv.Kind.Arch
 	case !v.AllowsNodeTarget(v.Target.On(lane.Kind)):
 		return "the locked Pixi Node layer does not cover this OS and architecture"
+	case v.Environment.LockedWheels() && !inv.WheelImages:
+		return "worker has no verified wheel image support"
 	case v.ProjectNPM() && !lane.SupportsReadOnlyCache():
 		return "the execution target cannot protect a read-only npm cache"
 	case !lane.Allows(*v):

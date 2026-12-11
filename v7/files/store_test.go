@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -318,4 +319,33 @@ func TestCompletedUploadCanRetryIndexCommit(t *testing.T) {
 	if _, err := store.readUpload(ref.SHA256); !missing(err) {
 		t.Fatalf("completed session still exists: %v", err)
 	}
+}
+
+func TestProjectWheelReuploadRepairsSameSizeCorruption(t *testing.T) {
+	q := newQueueSide(t)
+	contents := []byte("wheel archive")
+	ref := refOf(contents)
+	local := filepath.Join(t.TempDir(), "fixture.whl")
+	writeFile(t, local, contents)
+	f, err := os.Open(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	upload := func() {
+		t.Helper()
+		got, err := PutProjectWheel(t.Context(), q.srv.URL, "secret-token", q.srv.Client(), "project", f)
+		if err != nil || got != ref {
+			t.Fatalf("upload = %+v, %v", got, err)
+		}
+	}
+	upload()
+	parts := strings.Split(projectWheelURL("project", ref.SHA256), "/")
+	stored := q.store.projectWheelPath(parts[len(parts)-2], ref.SHA256)
+	writeFile(t, stored, make([]byte, len(contents)))
+	upload()
+	if err := verifyPart(stored, ref); err != nil {
+		t.Fatalf("reuploaded wheel is still corrupt: %v", err)
+	}
+	upload()
 }

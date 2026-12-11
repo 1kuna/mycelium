@@ -99,6 +99,7 @@ type worker struct {
 	legacyReleases    []contract.LegacyRelease
 	environ           []string // the worker's own environment, read once; jobs get the filtered part
 	shieldsWheelCache bool     // this runner protects project wheels from its new attempts
+	wheelViewsProven  bool     // the actual cache and attempt volumes support copy-on-write views
 
 	ctx context.Context // attempt goroutines live under it; it ends only at shutdown
 	wg  sync.WaitGroup
@@ -389,9 +390,8 @@ func (w *worker) start(ctx context.Context) error {
 		return fmt.Errorf("worker: inventory: %w", err)
 	}
 	inv.ProjectNPM = true
-	if support, ok := w.cfg.Envs.(interface{ SupportsWheelImages() bool }); ok {
-		w.shieldsWheelCache = support.SupportsWheelImages()
-	}
+	inv.WheelImages = false
+	w.probeWheelSupport(ctx)
 	w.inventory = inv
 	if err := w.cfg.Envs.RecoverBuilds(ctx); err != nil {
 		return fmt.Errorf("worker: recover public environment builds: %w", err)
@@ -816,10 +816,26 @@ func (w *worker) phasesLocked() map[contract.AttemptRef]contract.AttemptPhase {
 	return out
 }
 
+func (w *worker) probeWheelSupport(ctx context.Context) {
+	support, ok := w.cfg.Envs.(interface {
+		SupportsWheelImages() bool
+		ProbeWheelViews(context.Context, string) error
+	})
+	w.shieldsWheelCache = ok && support.SupportsWheelImages()
+	if !w.shieldsWheelCache {
+		return
+	}
+	err := support.ProbeWheelViews(ctx, filepath.Join(attemptsDir(w.cfg.Node.StateRoot), "environment-view"))
+	w.wheelViewsProven = err == nil
+	if err != nil {
+		log.Printf("worker: verified wheel image view unavailable: %v", err)
+	}
+}
+
 // Wait for inherited commands with older filesystem policies to leave
 // before the worker downloads its first project wheel or advertises an image.
 func (w *worker) wheelImagesReadyLocked() bool {
-	if !w.shieldsWheelCache {
+	if !w.wheelViewsProven {
 		return false
 	}
 	for _, a := range w.attempts {

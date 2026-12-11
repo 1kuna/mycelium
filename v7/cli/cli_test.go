@@ -126,6 +126,8 @@ func TestCLIGolden(t *testing.T) {
 		{name: "cancel usage", args: []string{"cancel"}, stderr: "usage: myce cancel", code: 2},
 		{name: "notify set", args: []string{"notify", "set", "orch", "--project", "p"}, stdin: "https://hooks.example/secret-path\n", stdout: "~/api/notify/receivers/p/orch"},
 		{name: "notify usage", args: []string{"notify", "set", "orch"}, stderr: "usage: myce notify set", code: 1},
+		{name: "project file put requires wheel", args: []string{"file", "put", "--project", "example", filepath.Join(dir, "in.txt")}, stderr: "--project requires --wheel", code: 1},
+		{name: "empty project file put requires wheel", args: []string{"file", "put", "--project=", filepath.Join(dir, "in.txt")}, stderr: "--project requires --wheel", code: 1},
 		{name: "file put", args: []string{"file", "put", filepath.Join(dir, "in.txt")}, stdout: `~"size_bytes":11`},
 		{name: "host off", args: []string{"host", "off", "m1", "--reason", "service"}, stdout: `~"off":true`},
 		{name: "host status wait", args: []string{"host", "status", "m1", "--wait"}, stdout: `~"quiescent":true`},

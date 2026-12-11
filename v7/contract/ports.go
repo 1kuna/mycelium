@@ -439,12 +439,13 @@ type EnvRequest struct {
 }
 
 type Activation struct {
-	Overlay *EnvironmentOverlay
-	View    *EnvironmentView // copy-on-write view of a verified public image
-	Key     string
-	Env     map[string]string // PATH and variables the environment adds
-	Dir     string
-	Build   time.Duration // measured; feeds the setup estimate
+	Overlay    *EnvironmentOverlay
+	View       *EnvironmentView // copy-on-write view of a verified wheel image
+	ViewReason string           // why ordinary preparation was used
+	Key        string
+	Env        map[string]string // PATH and variables the environment adds
+	Dir        string
+	Build      time.Duration // measured; feeds the setup estimate
 	// Extension work only: the variant's main command and sidecars with
 	// every placeholder resolved and the job's arguments appended.
 	Command     []string

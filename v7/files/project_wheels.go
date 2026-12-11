@@ -3,6 +3,7 @@ package files
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -75,8 +76,15 @@ func (s *Store) serveProjectWheel(w http.ResponseWriter, r *http.Request) {
 func (s *Store) putProjectWheel(ctx context.Context, src io.Reader, path string, ref contract.FileRef) error {
 	info, err := os.Lstat(path)
 	switch {
-	case err == nil && info.Mode().IsRegular() && info.Size() == ref.SizeBytes:
-		return localfs.SyncParent(path)
+	case err == nil && info.Mode().IsRegular():
+		if info.Size() == ref.SizeBytes {
+			switch err := verifyPart(path, ref); {
+			case err == nil:
+				return localfs.SyncParent(path)
+			case !errors.Is(err, ErrIntegrity):
+				return err
+			}
+		}
 	case err == nil:
 		return ErrIntegrity
 	case !missing(err):

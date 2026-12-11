@@ -137,6 +137,9 @@ archive = {url = "https://myce.invalid/wheels/%d/%s", hashes = {sha256 = "%s"}}
 				t.Fatalf("job %s: %s (%s)", job.ID, current.State, current.Reason)
 			}
 			if receipt, ok := current.WorkerDataDeletions[1]; ok && receipt.Verified {
+				if receipt.EnvironmentView != nil && (current.EnvironmentView == nil || *current.EnvironmentView != *receipt.EnvironmentView) {
+					t.Fatalf("job status view = %+v, deletion receipt view = %+v", current.EnvironmentView, receipt.EnvironmentView)
+				}
 				return receipt
 			}
 			select {
