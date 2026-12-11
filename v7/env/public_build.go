@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -26,7 +27,11 @@ type wheelPlan struct {
 }
 
 func readWheelPlan(data []byte) (wheelPlan, error) {
-	noWheel := fmt.Errorf("%w: uv did not resolve a public wheel for every distribution", contract.ErrPublicEnvironment)
+	return parseWheelPlan(data, false)
+}
+
+func parseWheelPlan(data []byte, authored bool) (wheelPlan, error) {
+	noWheel := fmt.Errorf("%w: every distribution must have a verified wheel", contract.ErrPublicEnvironment)
 	badPlan := fmt.Errorf("%w: uv did not produce a valid wheel plan", contract.ErrPublicEnvironmentBuild)
 	var raw struct {
 		Version  string           `toml:"lock-version"`
@@ -42,7 +47,7 @@ func readWheelPlan(data []byte) (wheelPlan, error) {
 		if pkg["name"] == nil || pkg["version"] == nil {
 			return wheelPlan{}, badPlan
 		}
-		if pkg["directory"] != nil || pkg["vcs"] != nil {
+		if pkg["directory"] != nil || pkg["vcs"] != nil || authored && pkg["sdist"] != nil {
 			return wheelPlan{}, noWheel
 		}
 		if index := pkg["index"]; index != nil {
@@ -63,8 +68,12 @@ func readWheelPlan(data []byte) (wheelPlan, error) {
 		// wheel package. Give uv only wheels when it selects for this host.
 		delete(pkg, "sdist")
 		for _, candidate := range wheelCandidates(pkg) {
-			if _, err := reportedWheel(candidate); err != nil {
+			wheel, err := reportedWheel(candidate)
+			if err != nil {
 				return wheelPlan{}, err
+			}
+			if wheel.size > 0 && !authored {
+				return wheelPlan{}, noWheel
 			}
 		}
 	}
@@ -93,6 +102,10 @@ func reportedWheel(candidate any) (directWheel, error) {
 	digest, _ := hashes["sha256"].(string)
 	if a["path"] != nil {
 		return directWheel{}, contract.ErrPublicEnvironment
+	}
+	u, err := url.Parse(source)
+	if err == nil && u.Host == projectWheelHost && wheelDigest.MatchString(digest) {
+		return projectWheel(u, strings.ToLower(digest))
 	}
 	return publicWheel(source, digest)
 }
@@ -124,7 +137,7 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 		var ok bool
 		unlock, ok = c.tryLockKey(key)
 		if !ok {
-			return contract.Activation{}, contract.ErrPublicViewUnavailable
+			return contract.Activation{}, unavailableImage(req, "verified wheel image cache key is busy")
 		}
 	} else {
 		unlock, err = c.lockKeyContext(ctx, key)
@@ -145,7 +158,7 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 	ready := readErr == nil && m.Key == key && m.Public && m.WheelRecordsChecked
 	if !ready {
 		if req.CacheOnly {
-			return contract.Activation{}, contract.ErrPublicViewUnavailable
+			return contract.Activation{}, unavailableImage(req, "verified wheel image is no longer ready")
 		}
 		if req.ViewRoot != "" {
 			if err := c.probeView(ctx, req); err != nil {
@@ -169,9 +182,14 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 		if err := ctx.Err(); err != nil {
 			return contract.Activation{}, err
 		}
+		if req.Recipe.LockedWheels() && c.sweep != nil {
+			if err := c.sweep.Need(ctx, c.root, c.measuredBytes(key)); err != nil {
+				return contract.Activation{}, err
+			}
+		}
 		m, err = c.buildPublic(ctx, req, logs)
 		if err != nil {
-			return contract.Activation{}, publicStep("could not build a verified public image", err, ctx)
+			return contract.Activation{}, publicStep("could not build a verified wheel image", err, ctx)
 		}
 	}
 
@@ -200,6 +218,13 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 		fmt.Fprintf(logs, "environment %s: private view prepared by %s in %s\n", short(key), act.View.Method, act.View.Duration.Round(time.Microsecond))
 	}
 	return act, nil
+}
+
+func unavailableImage(req contract.EnvRequest, reason string) error {
+	if req.Recipe.LockedWheels() {
+		return environmentNotReady(reason)
+	}
+	return contract.ErrPublicViewUnavailable
 }
 
 func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs io.Writer) (_ marker, err error) {
@@ -249,8 +274,9 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 		return err
 	}
 	if err := run(true, "venv", "--no-project", "--python", r.Python, prefix); err != nil {
-		return marker{}, fmt.Errorf("create public Python virtual environment: %w", err)
+		return marker{}, fmt.Errorf("create wheel image Python virtual environment: %w", err)
 	}
+	authored := r.LockedWheels()
 	requirements := len(r.Files["requirements.txt"]) != 0
 	var pinPython string
 	if requirements {
@@ -262,10 +288,15 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 		}
 		pinPython = filepath.Join(pinVenv, "bin", "python")
 	}
-	fmt.Fprintf(logs, "environment %s: resolving public wheels with uv\n", short(r.Key))
-	if requirements {
+	if !authored {
+		fmt.Fprintf(logs, "environment %s: resolving wheels with uv\n", short(r.Key))
+	}
+	switch {
+	case authored:
+		// The authored lock is already a wheel plan.
+	case requirements:
 		err = run(true, "pip", "compile", "--no-build", "--no-deps", "--python", python, "--format", "pylock.toml", "-o", wheelPlanFile, "requirements.txt")
-	} else {
+	default:
 		err = run(false, "export", "--offline", "--frozen", "--no-dev", "--no-emit-project", "--format", "pylock.toml", "-o", wheelPlanFile)
 	}
 	if err != nil {
@@ -275,11 +306,22 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 	if err != nil {
 		return marker{}, err
 	}
-	plan, err := readWheelPlan(b)
+	var plan wheelPlan
+	if authored {
+		plan, err = parseWheelPlan(b, true)
+	} else {
+		plan, err = readWheelPlan(b)
+	}
 	if err != nil {
 		return marker{}, err
 	}
-	wheelLock, server, err := c.serveDirectWheels(ctx, stage, r.Key, plan)
+	var wheelLock []byte
+	var server *wheelServer
+	if r.WheelProject != "" {
+		wheelLock, server, err = c.serveWheels(ctx, stage, r.Key, r.WheelProject, plan)
+	} else {
+		wheelLock, server, err = c.serveDirectWheels(ctx, stage, r.Key, plan)
+	}
 	if err != nil {
 		return marker{}, err
 	}
@@ -429,7 +471,15 @@ func (c *Cache) RecoverBuilds(ctx context.Context) error {
 	if c.public == nil {
 		return nil
 	}
-	root := filepath.Join(c.public.root, publicBuilds)
+	err := c.public.recoverWheelBuilds(ctx)
+	if c.project != nil {
+		err = errors.Join(err, c.project.recoverWheelBuilds(ctx))
+	}
+	return err
+}
+
+func (c *Cache) recoverWheelBuilds(ctx context.Context) error {
+	root := filepath.Join(c.root, publicBuilds)
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -440,7 +490,7 @@ func (c *Cache) RecoverBuilds(ctx context.Context) error {
 	for _, entry := range entries {
 		path := filepath.Join(root, entry.Name())
 		if entry.IsDir() && wheelDigest.MatchString(entry.Name()) {
-			err = errors.Join(err, c.public.cleanPublicBuild(ctx, path))
+			err = errors.Join(err, c.cleanPublicBuild(ctx, path))
 		} else if entry.IsDir() && strings.HasPrefix(entry.Name(), ".view-probe-") {
 			err = errors.Join(err, os.RemoveAll(path))
 		}

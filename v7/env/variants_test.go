@@ -148,3 +148,25 @@ func TestExtensionVariants(t *testing.T) {
 		t.Fatalf("extension compilation did not report all recipe findings: %v", err)
 	}
 }
+
+func TestEphemeralSourceDistributionIsAttemptLocal(t *testing.T) {
+	s := contract.Spec{WorkerData: contract.WorkerDataEphemeral, Environment: contract.Environment{
+		Backend: "uv", Python: "3.12", LockFile: "uv.lock", Files: map[string][]byte{
+			"pyproject.toml": []byte("[project]\nname = 'job'\n"),
+			"uv.lock": []byte(`version = 1
+[[package]]
+name = "fixture"
+version = "1.0"
+source = {registry = "https://pypi.org/simple"}
+sdist = {url = "https://files.pythonhosted.org/fixture-1.0.tar.gz", hash = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+`),
+		},
+	}}
+	vs, err := Variants(s, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vs[0].Environment.PublicPackages {
+		t.Fatal("an sdist-only project lock qualified for a retained environment")
+	}
+}

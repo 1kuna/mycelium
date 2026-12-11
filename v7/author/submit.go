@@ -162,12 +162,12 @@ func LockFiles(backend, lockFile string) ([]string, error) {
 		return nil, errors.New("npm requires package-lock.json")
 	case backend == "npm":
 		return []string{"package-lock.json", "package.json"}, nil
-	case name == "requirements.txt":
-		return []string{"requirements.txt"}, nil
+	case name == "requirements.txt" || name == "pylock.toml":
+		return []string{name}, nil
 	case name == "uv.lock" || name == "pyproject.toml":
 		return []string{"uv.lock", "pyproject.toml"}, nil
 	}
-	return nil, errors.New("lock_file must be uv.lock, pyproject.toml, or requirements.txt")
+	return nil, errors.New("lock_file must be uv.lock, pyproject.toml, requirements.txt, or pylock.toml")
 }
 
 // attachLock reads a relative inline lock and its companions from the

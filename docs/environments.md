@@ -12,6 +12,7 @@ Most jobs carry their own lock:
 ```yaml
 environment: {lock_file: uv.lock, python: '3.12'}                 # uv (with pyproject.toml)
 environment: {lock_file: requirements.txt, python: '3.12'}        # pinned pip requirements
+environment: {lock_file: pylock.toml, python: '3.12'}              # verified wheels
 environment: {backend: pixi, lock_file: pixi.lock}                # Pixi (with pixi.toml)
 environment: {backend: npm, lock_file: package-lock.json}         # npm (with package.json)
 ```
@@ -42,6 +43,21 @@ bubblewrap on eligible Linux workers.
 `myce status JOB --json` shows the frozen lock's digests as `environment_lock`.
 Without an environment, the command uses the worker's installed tools; list
 them in `needs.tools`.
+
+## Reuse prebuilt Python wheels
+
+[Upload and lock private wheels](../skills/mycelium/references/submit.md#prebuilt-python-wheels)
+under the submitting project. Workers verify every selected artifact against
+the SHA-256 pin before installing without build code or attempt files. The
+worker publishes the completed image and uses copy-on-write views for
+attempts. The queue keys images with uploaded wheels by project and recipe.
+Public-only wheel plans use shared image keys.
+
+Project wheel uploads are durable queue package assets and use the queue
+volume's disk floor. Worker images follow the regular cache eviction policy.
+Project scope is based on the submitting project name and the existing
+fleet credential, which grants access to the queue. See
+[native isolation](native-isolation.md) for the host trust boundary.
 
 ## Discover CPU targets from locks
 

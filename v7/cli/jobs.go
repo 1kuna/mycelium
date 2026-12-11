@@ -640,7 +640,7 @@ func notify(ctx context.Context, s stdio, args []string) error {
 }
 
 func file(ctx context.Context, s stdio, args []string) error {
-	const usage = "usage: myce file put [--project NAME] FILE | get --size-bytes N SHA256 DEST"
+	const usage = "usage: myce file put [--project NAME --wheel] FILE | get --size-bytes N SHA256 DEST"
 	if len(args) == 0 {
 		return errors.New(usage)
 	}
@@ -649,7 +649,8 @@ func file(ctx context.Context, s stdio, args []string) error {
 	}
 	f, a := newFlags(s, "file "+args[0])
 	size := f.Int64("size-bytes", -1, "expected file byte count for get")
-	f.String("project", "", "project the put belongs to")
+	project := f.String("project", "", "project the wheel belongs to")
+	wheel := f.Bool("wheel", false, "upload a private Python wheel")
 	if err := f.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -658,6 +659,9 @@ func file(ctx context.Context, s stdio, args []string) error {
 	}
 	if args[0] == "get" && *size < 0 {
 		return errors.New("get requires --size-bytes, SHA256 and a new destination")
+	}
+	if *wheel && (args[0] != "put" || strings.TrimSpace(*project) == "" || strings.Contains(*project, "/") || !strings.HasSuffix(f.Arg(0), ".whl")) {
+		return errors.New("--wheel requires file put, a project and a .whl file")
 	}
 	c, err := a.client()
 	if err != nil {
@@ -668,6 +672,13 @@ func file(ctx context.Context, s stdio, args []string) error {
 			return errors.New("destination exists")
 		}
 		return c.Get(ctx, contract.FileRef{SHA256: f.Arg(0), SizeBytes: *size}, f.Arg(1))
+	}
+	if *wheel {
+		ref, err := c.PutProjectWheel(ctx, *project, f.Arg(0))
+		if err != nil {
+			return err
+		}
+		return printJSON(s.out, ref)
 	}
 	ref, err := c.PutPath(ctx, f.Arg(0))
 	if err != nil {

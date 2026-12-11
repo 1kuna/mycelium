@@ -101,13 +101,14 @@ var (
 	// ErrPublicViewUnavailable lets the worker use its ordinary preparation
 	// path when an attempt cannot clone or has no verified image ready.
 	ErrPublicViewUnavailable  = errors.New("copy-on-write environment view unavailable")
-	ErrPublicEnvironment      = errors.New("environment is ineligible for public preparation")
-	ErrPublicEnvironmentBuild = errors.New("wheel-only public preparation failed")
+	ErrPublicEnvironment      = errors.New("environment is ineligible for verified wheel preparation")
+	ErrPublicEnvironmentBuild = errors.New("verified wheel preparation failed")
 )
 
 const (
-	RetainedPublicEnvironment = "public_package_environment"
-	RetainedPublicDownloads   = "public_package_downloads"
+	RetainedPublicEnvironment  = "public_package_environment"
+	RetainedPublicDownloads    = "public_package_downloads"
+	RetainedProjectEnvironment = "project_package_environment"
 )
 
 // EnvironmentView records the method and time to create a private activation.
@@ -122,7 +123,7 @@ type DeletionReceipt struct {
 	Machine           string           `json:"machine"`
 	At                time.Time        `json:"at"`
 	Removed           []string         `json:"removed"`
-	Retained          []string         `json:"retained,omitempty"`           // shared public-package caches outside the attempt's custody
+	Retained          []string         `json:"retained,omitempty"`           // verified package caches outside the attempt's custody
 	RetainedArtifacts []string         `json:"retained_artifacts,omitempty"` // cache identities, without worker paths
 	EnvironmentView   *EnvironmentView `json:"environment_view,omitempty"`
 	Verified          bool             `json:"verified"`

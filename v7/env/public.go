@@ -22,6 +22,7 @@ var (
 
 type directWheel struct {
 	source, filename, digest string
+	size                     int64 // positive for a project wheel
 }
 
 // Public package provenance is opt-in by proof. A project lock must name
@@ -58,7 +59,7 @@ func publicRequirements(requirements string) bool {
 				return false
 			}
 		default:
-			if !pinnedRequirement.MatchString(line) {
+			if !pinnedRequirement.MatchString(line) || !strings.Contains(line, "--hash=sha256:") {
 				return false
 			}
 		}
@@ -84,7 +85,8 @@ func publicUVLock(lock, manifest []byte) bool {
 		return false
 	}
 	valid := func(a artifact) bool {
-		return strings.HasPrefix(a.Hash, "sha256:") && publicRegistryURL(a.URL)
+		digest, ok := strings.CutPrefix(a.Hash, "sha256:")
+		return ok && wheelDigest.MatchString(digest) && publicRegistryURL(a.URL)
 	}
 	for _, p := range uv.Package {
 		if len(p.Source) != 1 {
@@ -95,12 +97,12 @@ func publicUVLock(lock, manifest []byte) bool {
 			// uv sync --no-install-project excludes this exact root.
 			continue
 		}
-		if !publicRegistryURL(p.Source["registry"]) || p.SDist == nil && len(p.Wheels) == 0 ||
+		if !publicRegistryURL(p.Source["registry"]) || len(p.Wheels) == 0 ||
 			p.SDist != nil && !valid(*p.SDist) {
 			return false
 		}
 		for _, a := range p.Wheels {
-			if !valid(a) {
+			if !valid(a) || !strings.HasSuffix(a.URL, ".whl") {
 				return false
 			}
 		}
@@ -140,6 +142,9 @@ func publicPythonCandidate(r contract.EnvironmentRecipe) bool {
 
 func publicRecipeKey(r contract.EnvironmentRecipe) string {
 	r.PublicPackages = false
+	if r.WheelProject != "" {
+		return hash(struct{ Project, Recipe string }{r.WheelProject, "wheel-image-v1:" + RecipeKey(r)})
+	}
 	return fmt.Sprintf("%x", sha256.Sum256([]byte("public-wheel-image-v1:"+RecipeKey(r))))
 }
 

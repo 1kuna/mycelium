@@ -46,14 +46,19 @@ type wheelServer struct {
 	fetches  sync.WaitGroup
 	wheels   map[string]*servedWheel
 	cache    *Cache
+	project  string
 }
 
 func (c *Cache) serveDirectWheels(ctx context.Context, scratch, key string, plan wheelPlan) ([]byte, *wheelServer, error) {
+	return c.serveWheels(ctx, scratch, key, "", plan)
+}
+
+func (c *Cache) serveWheels(ctx context.Context, scratch, key, project string, plan wheelPlan) ([]byte, *wheelServer, error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, nil, err
 	}
-	w := &wheelServer{listener: listener, wheels: make(map[string]*servedWheel), cache: c}
+	w := &wheelServer{listener: listener, wheels: make(map[string]*servedWheel), cache: c, project: project}
 	add := func(wheel directWheel) string {
 		path := "/" + rand.Text() + "/" + wheel.filename
 		w.wheels[path] = &servedWheel{wheel: wheel}
@@ -110,7 +115,11 @@ func (c *Cache) serveDirectWheels(ctx context.Context, scratch, key string, plan
 func (w *wheelServer) fetch(ctx context.Context, key, scratch string, entry *servedWheel) {
 	defer w.fetches.Done()
 	defer close(entry.done)
-	c := w.cache
+	if entry.wheel.size > 0 {
+		entry.file, entry.err = w.openProjectWheel(ctx, scratch, entry.wheel)
+		return
+	}
+	c := w.wheelCache()
 	if entry.err = c.recordWheelUse(key, entry.wheel.digest); entry.err != nil {
 		return
 	}
@@ -167,9 +176,29 @@ func (w *wheelServer) release() {
 			_ = entry.file.Close()
 		}
 		if entry.held {
-			w.cache.Release(publicWheelDir + "/" + entry.wheel.digest)
+			w.wheelCache().Release(publicWheelDir + "/" + entry.wheel.digest)
 		}
 	}
+}
+
+func (w *wheelServer) wheelCache() *Cache {
+	if w.cache.sharedWheels != nil {
+		return w.cache.sharedWheels
+	}
+	return w.cache
+}
+
+func (w *wheelServer) openProjectWheel(ctx context.Context, scratch string, wheel directWheel) (*os.File, error) {
+	if w.project == "" || w.cache.getProjectWheel == nil {
+		return nil, contract.ErrPublicEnvironment
+	}
+	ref := contract.FileRef{SHA256: wheel.digest, SizeBytes: wheel.size}
+	dest := filepath.Join(scratch, wheelDownloadFile+"-"+rand.Text())
+	if err := w.cache.getProjectWheel(ctx, w.project, ref, dest); err != nil {
+		return nil, fmt.Errorf("fetch project wheel %s: %w", wheel.filename, err)
+	}
+	defer os.Remove(dest)
+	return verifyCachedWheel(ctx, dest, wheel)
 }
 
 func (c *Cache) openDirectWheel(ctx context.Context, wheel directWheel, scratch string) (*os.File, error) {
@@ -216,7 +245,11 @@ func verifyCachedWheel(ctx context.Context, path string, wheel directWheel) (*os
 	}
 	info, err := f.Stat()
 	if err == nil {
-		err = verifyWheelBytes(ctx, f, wheel, info.Size(), io.Discard)
+		size := info.Size()
+		if wheel.size > 0 {
+			size = wheel.size
+		}
+		err = verifyWheelBytes(ctx, f, wheel, size, io.Discard)
 	}
 	if err != nil {
 		_ = f.Close()
@@ -236,10 +269,10 @@ func verifyWheelBytes(ctx context.Context, r io.Reader, wheel directWheel, size 
 		return err
 	}
 	if size >= 0 && n != size {
-		return fmt.Errorf("size mismatch for public wheel %s", wheel.filename)
+		return fmt.Errorf("size mismatch for wheel %s", wheel.filename)
 	}
 	if n == 0 || hex.EncodeToString(h.Sum(nil)) != wheel.digest {
-		return fmt.Errorf("%w: SHA-256 mismatch for public wheel %s", contract.ErrPublicEnvironment, wheel.filename)
+		return fmt.Errorf("%w: SHA-256 mismatch for wheel %s", contract.ErrPublicEnvironment, wheel.filename)
 	}
 	return nil
 }

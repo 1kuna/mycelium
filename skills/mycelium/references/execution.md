@@ -33,18 +33,24 @@ A sudden stop resumes from the last accepted generation.
 `advanced: {worker_data: ephemeral}` keeps a non-resumable job's staged
 source, inputs, models, outputs, scratch and logs in a private attempt folder
 that the worker deletes after the queue accepts the result. Eligible Python
-jobs can activate a writable, attempt-owned view of a verified public wheel
+jobs can activate a writable, attempt-owned view of a verified wheel
 image using APFS cloning, Linux reflinks, or a Linux OverlayFS view. Package
 installs into that view are private to the attempt. An attempt-local install
 or a cache-only grant can use an image that's already ready. The worker can
 build a new image when it admits a cold shared environment install. If no
-usable view is available, ordinary environment preparation applies.
+usable view is available, an ordinary lock uses ordinary environment
+preparation. A [`pylock.toml` wheel recipe](submit.md#prebuilt-python-wheels)
+requires a verified image and a writable view.
 
 Confirm deletion in `worker_data_deletions["ATTEMPT"]` of
 `myce status JOB_ID --json`. Check `verified: true` and the `removed` scopes.
-`environment_view.method` identifies how a view was created.
-`retained` and `retained_artifacts` list any shared cache scopes and verified
-identities left outside the attempt. The receipt arrives at the next
+`environment_view.method` identifies how a view was created. On repeat
+attempts on the same worker, check for a view and the same
+`environment:sha256:…` identity in `retained_artifacts`. The `retained`
+scopes are `project_package_environment` for an image containing uploaded
+wheels, `public_package_environment` for a public-only image and
+`public_package_downloads` for any verified public wheel downloads still cached.
+Uploaded wheel archives stay in the queue's project wheel store. The receipt arrives at the next
 successful worker check-in. Accepted queue files and logs follow their usual
 retention.
 

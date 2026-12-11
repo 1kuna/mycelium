@@ -8,7 +8,10 @@ import (
 	"mycelium/v7/store"
 )
 
-func allowsNPM(inv *contract.Inventory, v contract.Variant) bool {
+func allowsEnvironment(inv *contract.Inventory, v contract.Variant) bool {
+	if v.Environment.LockedWheels() && !inv.WheelImages {
+		return false
+	}
 	if !v.UsesLockedNPM() {
 		return true
 	}
@@ -88,7 +91,7 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 		if slices.ContainsFunc(q.variants[id], func(v contract.Variant) bool {
 			missing := v.MissingEnvironment(c.Ready)
 			return v.PreparesBeforeGrant(j.Spec.WorkerData == contract.WorkerDataEphemeral, &mv) &&
-				missing != nil && missing.Key == r.Key && allowsNPM(&m.Inventory, v)
+				missing != nil && missing.Key == r.Key && allowsEnvironment(&m.Inventory, v)
 		}) {
 			jobs = append(jobs, id)
 		}

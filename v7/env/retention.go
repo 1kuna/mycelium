@@ -51,9 +51,19 @@ func (c *Cache) HoldRecovered(publicKeys ...string) func() {
 		}
 		c.public.mu.Unlock()
 	}
+	if c.project != nil {
+		c.project.mu.Lock()
+		for _, key := range publicKeys {
+			c.project.inUse[key]++
+		}
+		c.project.mu.Unlock()
+	}
 	return func() {
 		if c.public != nil {
 			c.public.Release(publicKeys...)
+		}
+		if c.project != nil {
+			c.project.Release(publicKeys...)
 		}
 		c.mu.Lock()
 		c.recovered--

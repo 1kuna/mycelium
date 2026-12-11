@@ -120,10 +120,34 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 			storeVolume = func() string { return vol.ID }
 		}
 	}
+	checkInputs := files.CheckInputs(cfg.NASRoot)
 	q, err := core.Open(core.Config{
 		DB: cfg.DB, Clock: cfg.Clock, Blobs: blobs,
-		CheckInputs: files.CheckInputs(cfg.NASRoot),
-		Planner:     plan.New(), Learn: learn.Build, Variants: env.Variants, Register: env.Register,
+		CheckInputs: func(ctx context.Context, s contract.Spec) []error {
+			findings := checkInputs(ctx, s)
+			refs, err := env.ProjectWheelFiles(s.Environment.LockFile, s.Environment.Files)
+			if err != nil {
+				return findings // the variant compiler reports malformed wheel plans
+			}
+			checked := make(map[contract.FileRef]bool, len(refs))
+			for _, ref := range refs {
+				if checked[ref] {
+					continue
+				}
+				checked[ref] = true
+				present, err := blobs.ProjectWheelPresent(s.Project, ref)
+				if err != nil {
+					return append(findings, &contract.APIError{Status: 503, Code: contract.CodeFileStoreUnavailable,
+						Message: "project wheel storage is unavailable"})
+				}
+				if !present {
+					findings = append(findings, &contract.APIError{Status: 400, Code: "job_environment_invalid",
+						Message: "upload the project wheel with SHA-256 " + ref.SHA256 + " and the locked size before submitting"})
+				}
+			}
+			return findings
+		},
+		Planner: plan.New(), Learn: learn.Build, Variants: env.Variants, Register: env.Register,
 		LegacyFingerprint: author.LegacyFingerprint,
 		FileRetention:     cfg.Retention,
 		StoreHost:         storeHost, StoreVolume: storeVolume, StoreDemand: blobs.Demand,
@@ -292,19 +316,29 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	}
 	home, _ := os.UserHomeDir()
 	environments := filepath.Join(n.CacheRoot, "environments")
+	projectWheels := env.ProjectWheelCache(environments)
+	if err := os.MkdirAll(projectWheels, 0700); err != nil {
+		return err
+	}
 	runner := cfg.Runner
 	if runner == nil {
 		hidden, credentials := hiddenPaths(home, n)
 		runner = runtime.New(runtime.Config{StateRoot: n.StateRoot, Installed: cfg.Installed && !n.Personal, Slice: n.Slice, Hide: hidden, Credentials: credentials,
-			PublicImages: env.PublicImageRoot(environments), EnvironmentCache: environments,
+			PublicImages: env.PublicImageRoot(environments), PrivateWheelCache: projectWheels, EnvironmentCache: environments,
 			EnvironmentEntryParents: env.EnvironmentEntryParents(environments)})
 	}
 	sweeper := files.NewSweeper()
+	var getProjectWheel func(context.Context, string, contract.FileRef, string) error
+	if transfer, ok := cfg.Transfer.(interface {
+		GetProjectWheel(context.Context, string, contract.FileRef, string) error
+	}); ok {
+		getProjectWheel = transfer.GetProjectWheel
+	}
 	stager := files.NewStager(filepath.Join(n.CacheRoot, "inputs"), n.NASRoot, cfg.Transfer, sweeper,
 		files.WithHub("", filepath.Join(home, ".config", "myce", "secrets", "hf_token"), nil)) // r6.77's worker-local secret
 	return worker.Run(ctx, worker.Config{
 		Node: n, API: cfg.API, Runner: runner, Prober: cfg.Prober,
-		Envs:     env.New(environments, sweeper, runner),
+		Envs:     env.NewWithProjectWheels(environments, sweeper, runner, getProjectWheel),
 		Stager:   stager,
 		Transfer: cfg.Transfer, Sweeper: sweeper, Collect: files.Collect,
 		Publish: func(ref contract.AttemptRef, dir, session string) worker.Publisher {

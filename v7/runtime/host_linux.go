@@ -235,6 +235,9 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 			launcher = append(append(a, "--"), launcher...)
 			a = []string{pol.Tool, "--die-with-parent", "--unshare-user", "--dev-bind", "/", "/"}
 		}
+		if pol.PrivateWheelCache != "" {
+			a = append(a, "--tmpfs", pol.PrivateWheelCache)
+		}
 		a = append(a, "--ro-bind", p.Overlay.Image, p.Overlay.Image,
 			"--cap-add", "CAP_SYS_ADMIN", "--cap-add", "CAP_DAC_OVERRIDE",
 			"--cap-add", "CAP_FOWNER", "--cap-add", "CAP_SETPCAP")

@@ -48,15 +48,16 @@ type member struct {
 
 // policy is the one confinement description every platform enforces.
 type policy struct {
-	Sandbox      bool     `json:"sandbox"`
-	PlainPayload bool     `json:"plain_payload,omitempty"`
-	InputPaths   []string `json:"input_paths,omitempty"`
-	Network      bool     `json:"network"`
-	Write        []string `json:"write"`               // the attempt's own directories
-	Read         []string `json:"read,omitempty"`      // sandbox only: readable and executable roots
-	ReadOnly     []string `json:"read_only,omitempty"` // read-only even for plain commands
-	Hide         []string `json:"hide,omitempty"`      // never readable, whatever else is granted
-	Ports        []int    `json:"ports,omitempty"`
+	Sandbox           bool     `json:"sandbox"`
+	PlainPayload      bool     `json:"plain_payload,omitempty"`
+	InputPaths        []string `json:"input_paths,omitempty"`
+	Network           bool     `json:"network"`
+	Write             []string `json:"write"`                         // the attempt's own directories
+	Read              []string `json:"read,omitempty"`                // sandbox only: readable and executable roots
+	ReadOnly          []string `json:"read_only,omitempty"`           // read-only even for plain commands
+	PrivateWheelCache string   `json:"private_wheel_cache,omitempty"` // Linux overlay masks siblings before exposing its one image
+	Hide              []string `json:"hide,omitempty"`                // never readable, whatever else is granted
+	Ports             []int    `json:"ports,omitempty"`
 
 	// Set by the host when it admits the plan.
 	Enforcer string   `json:"enforcer,omitempty"` // seatbelt | bwrap | landlock
@@ -237,6 +238,16 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 		own = append(own, p.Overlay.Image)
 	}
 	pol.Hide = compact(append(hideTargets(canonicalAll(cfg.Hide), canonicalAll(own)), canonicalAll(compact(cfg.Credentials))...))
+	if cfg.PrivateWheelCache != "" {
+		cache := canonical(cfg.PrivateWheelCache)
+		if !within(cache, canonical(s.Dirs.Root)) {
+			if p.Overlay != nil && within(cache, p.Overlay.Image) {
+				pol.PrivateWheelCache = cache
+			} else {
+				pol.Hide = append(pol.Hide, cache)
+			}
+		}
+	}
 	p.Policy = pol
 	return p, nil
 }

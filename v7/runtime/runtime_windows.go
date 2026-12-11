@@ -27,6 +27,7 @@ import (
 type Config struct {
 	StateRoot, Slice        string
 	PublicImages            string
+	PrivateWheelCache       string
 	EnvironmentCache        string
 	EnvironmentEntryParents []string
 	Launcher                string

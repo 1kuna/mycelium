@@ -483,7 +483,7 @@ fi
 		AllowedMachines: []string{"fake-1"},
 		Needs:           contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"fake"}}, MemoryGB: 1, HostMemoryGB: 1},
 		Environment: contract.Environment{Backend: "uv", Python: "3.12", LockFile: "requirements.txt",
-			Files: map[string][]byte{"requirements.txt": []byte("packaging==25.0\n")}},
+			Files: map[string][]byte{"requirements.txt": []byte("packaging==25.0 --hash=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n")}},
 		Run: contract.RunSpec{Command: []string{"sh", "-ec", `
 			mkdir -p "$XDG_CACHE_HOME"
 			echo private > "$XDG_CACHE_HOME/data"
@@ -514,7 +514,7 @@ fi
 			t.Fatalf("%s: attempt tree remains: %v", name, err)
 		}
 	}
-	data, err := os.ReadFile(filepath.Join(m.node.CacheRoot, "environments", "downloads", "public-uv", "package"))
+	data, err := os.ReadFile(filepath.Join(m.node.CacheRoot, "environments", "downloads", "public-uv-wheels", "package"))
 	if err != nil || string(data) != "download\n" {
 		t.Fatalf("the worker should download the public package once: %q, %v", data, err)
 	}

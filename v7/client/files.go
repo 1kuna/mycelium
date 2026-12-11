@@ -14,8 +14,10 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 )
 
 // ChunkBytes is one tus PATCH. A lost reply costs at most one chunk.
@@ -38,6 +40,16 @@ func identify(f io.ReaderAt) (contract.FileRef, error) {
 	h := sha256.New()
 	n, err := io.Copy(h, io.NewSectionReader(f, 0, math.MaxInt64))
 	return contract.FileRef{SHA256: hex.EncodeToString(h.Sum(nil)), SizeBytes: n}, err
+}
+
+// PutProjectWheel saves a wheel in the project's package store.
+func (c *Client) PutProjectWheel(ctx context.Context, project, path string) (contract.FileRef, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return contract.FileRef{}, err
+	}
+	defer f.Close()
+	return files.PutProjectWheel(ctx, strings.TrimRight(c.base.String(), "/"), c.token, c.hc, project, f)
 }
 
 // PutPath uploads the local file at path (Put).

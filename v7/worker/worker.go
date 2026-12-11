@@ -91,13 +91,14 @@ func Run(ctx context.Context, cfg Config) error {
 }
 
 type worker struct {
-	stopLogs       context.CancelFunc // ends sendLogs
-	cfg            Config
-	clock          contract.Clock
-	session        string
-	ledger         string
-	legacyReleases []contract.LegacyRelease
-	environ        []string // the worker's own environment, read once; jobs get the filtered part
+	stopLogs          context.CancelFunc // ends sendLogs
+	cfg               Config
+	clock             contract.Clock
+	session           string
+	ledger            string
+	legacyReleases    []contract.LegacyRelease
+	environ           []string // the worker's own environment, read once; jobs get the filtered part
+	shieldsWheelCache bool     // this runner protects project wheels from its new attempts
 
 	ctx context.Context // attempt goroutines live under it; it ends only at shutdown
 	wg  sync.WaitGroup
@@ -388,6 +389,9 @@ func (w *worker) start(ctx context.Context) error {
 		return fmt.Errorf("worker: inventory: %w", err)
 	}
 	inv.ProjectNPM = true
+	if support, ok := w.cfg.Envs.(interface{ SupportsWheelImages() bool }); ok {
+		w.shieldsWheelCache = support.SupportsWheelImages()
+	}
 	w.inventory = inv
 	if err := w.cfg.Envs.RecoverBuilds(ctx); err != nil {
 		return fmt.Errorf("worker: recover public environment builds: %w", err)
@@ -812,6 +816,21 @@ func (w *worker) phasesLocked() map[contract.AttemptRef]contract.AttemptPhase {
 	return out
 }
 
+// Wait for inherited commands with older filesystem policies to leave
+// before the worker downloads its first project wheel or advertises an image.
+func (w *worker) wheelImagesReadyLocked() bool {
+	if !w.shieldsWheelCache {
+		return false
+	}
+	for _, a := range w.attempts {
+		if !a.rec.ShieldsWheelCache && a.rec.Result == nil &&
+			a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased && a.phase != contract.PhaseRefused {
+			return false
+		}
+	}
+	return true
+}
+
 func (w *worker) checkin() contract.Checkin {
 	w.mu.Lock()
 	inv := w.inventory
@@ -827,6 +846,9 @@ func (w *worker) checkin() contract.Checkin {
 	defer w.mu.Unlock()
 	if w.inventory.DarwinJobSlots != inv.DarwinJobSlots {
 		w.inventory.DarwinJobSlots, w.sentInv = inv.DarwinJobSlots, false
+	}
+	if ready := w.wheelImagesReadyLocked(); w.inventory.WheelImages != ready {
+		w.inventory.WheelImages, w.sentInv = ready, false
 	}
 	c := contract.Checkin{
 		Machine:            w.cfg.Node.Host,
@@ -1028,6 +1050,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	// This is a probe refresh; discovered tool names remain valid.
 	inv.Tools = w.inventory.Tools
 	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
+	inv.WheelImages = w.inventory.WheelImages
 	inv.ProjectNPM = true
 	for i := range inv.Lanes {
 		for _, old := range w.inventory.Lanes {

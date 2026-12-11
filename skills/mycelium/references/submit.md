@@ -92,6 +92,39 @@ Mycelium doesn't run container images. Lock the image's Python stack instead,
 declare weights as `model_snapshots`, and run a server as a native sidecar
 ([GPU recipes](gpu.md#one-card-batch-through-a-resident-model)).
 
+### Prebuilt Python wheels
+
+Upload each private wheel once using the same project name as the job.
+
+```sh
+myce file put --project example --wheel dist/example_pkg-1.0-py3-none-any.whl
+```
+
+The command prints `sha256` and `size_bytes`. Use a `pylock.toml` with a
+SHA-256 pin for every wheel, including public dependencies. Start with
+`uv export --frozen --no-dev --no-emit-project --format pylock.toml -o pylock.toml`.
+Keep compatible wheel entries and their markers, and remove source
+alternatives. For each private package, replace its source and index with a wheel
+`archive` like the one below. Use the uploaded wheel's filename and byte count
+in the URL and its digest in `hashes.sha256`.
+
+```toml
+lock-version = "1.0"
+created-by = "uv"
+
+[[packages]]
+name = "example-pkg"
+version = "1.0"
+archive = {url = "https://myce.invalid/wheels/1234/example_pkg-1.0-py3-none-any.whl", hashes = {sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}
+```
+
+Use `environment: {lock_file: pylock.toml, python: '3.12'}` in the entry,
+then submit with `myce run --entry NAME`. The worker resolves the upload
+through the queue and installs only verified wheels. It reuses the image
+within the supplying project. An image built entirely from public wheels
+can be shared. Use `advanced: {worker_data: ephemeral}` to request an
+[attempt deletion receipt](execution.md#ephemeral-worker-data).
+
 ## Sizes
 
 Leave sizes out unless you know the real peak; Mycelium measures every run.
