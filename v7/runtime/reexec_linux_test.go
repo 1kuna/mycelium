@@ -34,14 +34,15 @@ exec perl -e 'use POSIX;
 	if (fork()==0) {
 		POSIX::setsid() >= 0 or die "setsid: $!";
 		syscall(%d, %d, 0, 0, 0, 0) == 0 or die "prctl: $!";
-		$SIG{TERM}=sub {
-			$SIG{TERM}="DEFAULT";
-			open F, ">saving"; close F;
-			sleep 2;
-			open F, ">saved"; close F;
-			exit
-		};
+		my $stopping = 0;
+		$SIG{TERM}=sub { $stopping = 1 };
 		open F, ">child-ready"; print F "$$"; close F;
+		select(undef, undef, undef, 0.01) until $stopping;
+		$SIG{TERM}="DEFAULT";
+		open F, ">saving"; close F;
+		sleep 2;
+		open F, ">saved"; close F;
+		exit
 	}
 	sleep while 1;'`, unix.SYS_PRCTL, unix.PR_SET_DUMPABLE))
 	s.Devices = []contract.Device{{Platform: "xpu", Selector: "0"}}
