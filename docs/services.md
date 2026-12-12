@@ -132,8 +132,12 @@ repository and full 40-character commit.
 
 Choose `replicas` for an exact copy count or `slots` for a minimum concurrent
 capacity. A new replica-count deployment starts with one slot per copy.
-For slot requests the worker projects memory with llama.cpp and the gateway
-chooses a batch size against live memory. A matching configured alias reuses
+For slot requests the worker uses llama.cpp to size a first batch. It loads
+one slot, verifies a decode and records the peak. Each additional slot
+requires room for the projection from that measured peak plus the worker
+reserve. Retries reuse completed measurements. The gateway admits additional
+copies one at a time, checks live memory before each grant and publishes
+them together. A matching configured alias reuses
 its measured profiles. The response reports `model`, `revision`, `context`,
 ready `replicas`, `slots` and `requested_replicas`. Use the alias in
 `POST /v1/chat/completions`. Read `GET /v1/deployments` for live capacity,

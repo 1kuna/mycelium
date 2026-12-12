@@ -37,6 +37,7 @@ class PoolState:
         self.path = path
         self.owner = [client.url, project]
         self.deployment = None
+        self.high_water = {}
         if path.exists():
             saved = json.loads(path.read_bytes())
             if saved["owner"] != self.owner:
@@ -45,6 +46,7 @@ class PoolState:
             self.recipe = saved["recipe"]
             self.relay_key = saved["relay_key"]
             self.deployment = saved.get("deployment")
+            self.high_water = saved.get("high_water", {})
         else:
             self.keys = {}
             self.recipe = None
@@ -54,6 +56,7 @@ class PoolState:
         _atomic_local(self.path, json.dumps({
             "owner": self.owner, "recipe": self.recipe, "keys": self.keys, "relay_key": self.relay_key,
             "deployment": self.deployment,
+            "high_water": self.high_water,
         }).encode())
 
     def forget(self, key):
@@ -68,7 +71,25 @@ class PoolState:
                 continue
             client.cancel_submission(self.owner[1], key)
             self.forget(key)
+        if self.recipe != recipe:
+            self.high_water = {}
         self.recipe = recipe
+
+
+async def admit(client, job, replicas, deadline):
+    """A released probe may still be in the worker's last memory sample."""
+    delay = 0.25
+    while True:
+        if deadline and asyncio.get_running_loop().time() >= deadline:
+            raise TimeoutError("replica admission timed out")
+        try:
+            return await asyncio.to_thread(client.submit, job, replicas=replicas)
+        except ReplicaCapacityError as exc:
+            if ("awaiting a memory reading after release" not in exc.reason
+                    or asyncio.get_running_loop().time() + delay >= deadline):
+                raise
+            await asyncio.sleep(delay)
+            delay = min(2, delay * 2)
 
 
 class Replica:
@@ -327,7 +348,7 @@ class Gateway:
                 del self.state.keys[key]
         self.state.save()
 
-    async def grow(self, count, *, publish=True):
+    async def grow(self, count, *, publish=True, job=None, deadline=None):
         if self.releasing:
             return error(503, "release unconfirmed, retry replicas=0", available=len(self.live()))
         try:
@@ -346,8 +367,8 @@ class Gateway:
         self.state.save()
         self.submitted.clear()
         try:
-            parent = await asyncio.to_thread(self.client.submit, dict(self.job, submission_key=key),
-                                             replicas=count - have)
+            parent = await admit(self.client, dict(job or self.job, submission_key=key),
+                                 count - have, deadline or 0)
             self.sets[key] = parent["fan_out"]["children"]
         except ReplicaCapacityError as exc:
             self.state.forget(key)
@@ -369,7 +390,8 @@ class Gateway:
         finally:
             self.submitted.set()
         try:
-            await asyncio.wait_for(self.ready(), timeout=self.startup)
+            timeout = self.startup if deadline is None else deadline - asyncio.get_running_loop().time()
+            await asyncio.wait_for(self.ready(), timeout=timeout)
         except asyncio.CancelledError:
             await self.stop(key)
             raise
@@ -427,7 +449,7 @@ def environment_files(environment, directory):
         }
 
 
-def stage(client, job, directory, origin, cert, relay_key):
+def stage(client, job, directory, origin, cert, relay_key, *, relay=True):
     if b"PRIVATE KEY" in cert.read_bytes():
         raise ValueError("supply the public certificate chain separately from the key")
     run = job["run"]
@@ -439,13 +461,16 @@ def stage(client, job, directory, origin, cert, relay_key):
     with tempfile.TemporaryDirectory() as tmp:
         secret = Path(tmp, "relay.key")
         secret.write_text(relay_key)
-        inputs.update({"relay.py": Path(__file__).with_name("relay.py"), "relay.crt": cert, "relay.key": secret})
+        inputs["relay.key"] = secret
+        if relay:
+            inputs.update({"relay.py": Path(__file__).with_name("relay.py"), "relay.crt": cert})
         for name, source in inputs.items():
             files[name] = client.upload_file(source, project=job["project"], class_="interactive")
     job["class"] = "interactive"
     job["preemptible"] = True
     job.setdefault("needs", {})["network"] = True
-    run["command"] = [*run.get("command", ["python3"]), "relay.py", origin]
+    if relay:
+        run["command"] = [*run.get("command", ["python3"]), "relay.py", origin]
     return job
 
 

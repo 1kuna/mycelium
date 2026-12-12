@@ -12,8 +12,8 @@ import tempfile
 from aiohttp import web
 
 from .client import APIError, ReplicaCapacityError
-from .gguf import MAX_SLOTS, Model, Refusal, TARGETS, plan
-from .serving import Gateway, PoolState, answer, authorize, environment_files, error, recipe, restore, stage
+from .gguf import MAX_SLOTS, Model, Refusal, TARGETS, capacity, measured, memory, plan, project
+from .serving import Gateway, PoolState, admit, answer, authorize, environment_files, error, recipe, restore, stage
 
 
 def demand(body, *, deploy=False):
@@ -56,7 +56,7 @@ class Deployment:
         if any(isinstance(result, BaseException) for result in results):
             raise Refusal(503, "release_pending", "release unconfirmed, retry replicas=0")
 
-    async def resize(self, unit, count):
+    async def resize(self, unit, count, deadline=None):
         if count == 0:
             await self.release()
             return
@@ -68,34 +68,36 @@ class Deployment:
             raise Refusal(409, "replica_reloading", "a replica is draining or reloading", available=available)
         if unit == "replicas" and count < available:
             raise Refusal(409, "release_required", "release with replicas=0 before shrinking", available=available)
+        if available >= count:
+            return
+        if deadline is None:
+            deadline = asyncio.get_running_loop().time() + self.pools[0].startup
         previous = [set(pool.sets) for pool in self.pools]
         try:
             reason = "no more replicas fit"
             for pool in self.pools:
-                if available >= count:
-                    break
-                width = pool.slots if unit == "slots" else 1
-                copies = math.ceil((count - available) / width)
-                have = pool.requested
-                failure = await pool.grow(have + copies, publish=False)
-                if failure is not None:
-                    details = json.loads(failure.body)["error"]
-                    reason = details["message"]
-                    code = details.get("code", "startup_failed")
-                    if code != "replica_capacity":
-                        raise Refusal(failure.status, code, reason, available=current[unit])
-                    copies = max(0, details["available"] - have)
-                    if not copies:
-                        continue
-                    if pool is self.pools[-1]:
-                        available += copies * width
+                while available < count:
+                    try:
+                        job, fits = await next_copy(pool, deadline)
+                        width = pool.slots if unit == "slots" else 1
+                        if not fits or (pool is self.pools[-1] and available + fits * width < count):
+                            reason = "measured memory plus the worker reserve exceeds available room"
+                            available += fits * width
+                            break
+                        failure = await pool.grow(pool.requested + 1, publish=False, job=job, deadline=deadline)
+                    except Refusal as exc:
+                        if exc.status != 409:
+                            raise
+                        reason = str(exc)
                         break
-                    # A smaller first profile may fit alongside a second one.
-                    failure = await pool.grow(have + copies, publish=False)
                     if failure is not None:
-                        raise Refusal(409, "replica_capacity", "capacity changed during admission",
-                                      available=current[unit])
-                available += copies * width
+                        details = json.loads(failure.body)["error"]
+                        reason = details["message"]
+                        code = details.get("code", "startup_failed")
+                        if code != "replica_capacity":
+                            raise Refusal(failure.status, code, reason, available=current[unit])
+                        break
+                    available += width
             if available < count:
                 raise Refusal(409, "replica_capacity", reason, available=available, unit=unit)
             if any(len(pool.live()) != pool.requested for pool in self.pools):
@@ -113,6 +115,52 @@ class Deployment:
             raise
 
 
+async def machines_after(client, child, deadline):
+    """Wait only while a just-finished probe is still charged to a memory pool."""
+    while True:
+        status = await asyncio.to_thread(client.status, sections="machines")
+        machines = status["machines"]
+        if not child or not any(reading["ref"]["id"] == child for machine in machines
+                                for reading in machine["sample"].get("attempts") or []):
+            return machines
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise Refusal(409, "replica_capacity", "awaiting a memory reading after release")
+        await asyncio.sleep(min(remaining, 0.5))
+
+
+def check_room(batch, machines, targets):
+    if not capacity(batch, memory(machines, targets)):
+        raise Refusal(409, "replica_capacity", "measured memory plus the worker reserve exceeds available room",
+                      required_device_mib=batch[1], required_host_mib=batch[2])
+
+
+async def next_copy(pool, deadline):
+    needs = pool.job["needs"]
+    batch = (pool.slots, math.ceil(needs["memory_gb"] * 1024),
+             max(1, math.ceil(needs.get("host_memory_gb", 0) * 1024)))
+    state = pool.state
+    for child, replica in pool.live().items():
+        job = await asyncio.to_thread(pool.client.get, child)
+        if job["state"] != "running" or job["attempt"] != replica.attempt:
+            raise Refusal(409, "replica_reloading", "a replica changed during measurement")
+        for name, value in measured(job).items():
+            state.high_water[name] = max(value, state.high_water.get(name, 0))
+    if state.high_water:
+        state.save()
+        batch = project(batch, batch, state.high_water)
+    last = (state.deployment or {}).get("last_probe")
+    machines = await machines_after(pool.client, last, deadline)
+    fits = 0
+    for ram, cards in memory(machines, pool.job["targets"]):
+        device = max(batch[1], math.ceil(needs.get("min_device_memory_gb", 0) * 1024))
+        floor = math.ceil(needs.get("min_host_memory_gb", 0) * 1024)
+        host = max(batch[2], floor - device if cards is None else floor)
+        fits += capacity((pool.slots, device, host), [(ram, cards)])
+    job = dict(pool.job, needs=dict(needs, memory_gb=batch[1] / 1024, host_memory_gb=batch[2] / 1024))
+    return job, fits
+
+
 def worker_job(args, project, snapshot, targets):
     environment = json.loads(args.job.read_bytes())["environment"]
     environment_files(environment, args.job.parent)
@@ -125,36 +173,59 @@ def worker_job(args, project, snapshot, targets):
     }
 
 
-async def measure(client, args, state, snapshot, targets, context, slots):
-    job = worker_job(args, state.owner[1], snapshot, targets)
-    source = Path(__file__).with_name("llama.py")
-    ref = await asyncio.to_thread(client.upload_file, source, project=job["project"], class_="interactive")
+async def probe(client, state, job, deadline):
     key = "fit-" + secrets.token_hex(16)
-    job.update(submission_key=key, files={"llama.py": ref}, outputs={"fit.json": "results"},
-               run={"command": ["python3", "llama.py", "fit", snapshot["files"][0], str(context), str(slots)]})
     state.keys[key] = None
     state.save()
     try:
-        parent = await asyncio.to_thread(client.submit, job, replicas=1)
+        parent = await admit(client, dict(job, submission_key=key), 1, deadline)
         child = parent["fan_out"]["children"][0]
-        result = await asyncio.to_thread(client.wait, child, timeout=args.startup_timeout)
+        result = await asyncio.to_thread(client.wait, child, timeout=max(0, deadline - asyncio.get_running_loop().time()))
         if result["state"] != "succeeded":
             raise Refusal(422, "probe_failed", "worker could not stage or size this GGUF",
                           cause=result.get("diagnostic_code"))
-        with tempfile.TemporaryDirectory() as tmp:
-            path = await asyncio.to_thread(client.download_result, child, "fit.json", Path(tmp, "fit.json"))
-            profile = json.loads(path.read_bytes())
-        status = await asyncio.to_thread(client.status, sections="machines")
-        return plan(profile, status["machines"], targets, slots)
+        return result
     except ReplicaCapacityError as exc:
         raise Refusal(409, exc.code, exc.reason) from exc
     finally:
         await asyncio.to_thread(state.recover, client, None)
 
 
-async def engine(client, args, token, state, targets):
+async def measure(client, args, state, targets, slots, deadline):
     spec = state.deployment
-    width, device, host = spec["batch"]
+    if "profile" not in spec:
+        job = worker_job(args, state.owner[1], spec["snapshot"], targets)
+        source = Path(__file__).with_name("llama.py")
+        ref = await asyncio.to_thread(client.upload_file, source, project=job["project"], class_="interactive")
+        filename = spec["snapshot"]["files"][0]
+        job.update(files={"llama.py": ref}, outputs={"fit.json": "results"},
+                   run={"command": ["python3", "llama.py", "fit", filename, str(spec["context"]), str(slots)]})
+        result = await probe(client, state, job, deadline)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = await asyncio.to_thread(client.download_result, result["id"], "fit.json", Path(tmp, "fit.json"))
+            spec.update(profile=json.loads(path.read_bytes()), last_probe=result["id"], peaks=[])
+        state.save()
+    profile = spec["profile"]
+    machines = await machines_after(client, spec["last_probe"], deadline)
+    width = plan(profile, machines, targets, slots)[0]
+    for index in range(len(spec["peaks"]), width):
+        batch = profile[index]
+        if index:
+            batch = project(batch, profile[index - 1], spec["peaks"][-1])
+        check_room(batch, machines, targets)
+        job = await engine_job(client, args, state, targets, batch, relay=False)
+        result = await probe(client, state, job, deadline)
+        peak = measured(result)
+        spec["peaks"].append(peak)
+        spec.update(batch=project(profile[index], profile[index], peak), last_probe=result["id"])
+        state.save()
+        machines = await machines_after(client, result["id"], deadline)
+    return spec["batch"]
+
+
+async def engine_job(client, args, state, targets, batch, *, relay=True):
+    spec = state.deployment
+    width, device, host = batch
     alias, context = spec["model"], str(spec["context"])
     job = worker_job(args, state.owner[1], spec["snapshot"], targets)
     job["needs"].update(memory_gb=device / 1024, host_memory_gb=host / 1024)
@@ -166,7 +237,16 @@ async def engine(client, args, token, state, targets):
                                   context, str(width), alias, str(device), str(host)],
                       "readiness": {"path": "/health", "timeout": "15m"}}],
     }
-    job = await asyncio.to_thread(stage, client, job, args.job.parent, args.origin, args.cert, state.relay_key)
+    if all(t["platform"] == "cuda" for t in targets):
+        job["advanced"] = {"memory_limit_gb": (device + host) / 1024}
+    return await asyncio.to_thread(stage, client, job, args.job.parent, args.origin, args.cert, state.relay_key,
+                                   relay=relay)
+
+
+async def engine(client, args, token, state, targets):
+    spec = state.deployment
+    alias, width = spec["model"], spec["batch"][0]
+    job = await engine_job(client, args, state, targets, spec["batch"])
     await asyncio.to_thread(state.recover, client, recipe(job, alias, width))
     pool = Gateway(client, job, alias, token, state, width, args.startup_timeout)
     await pool.remove_finished()
@@ -250,6 +330,7 @@ class Deployments:
         model = Model.parse(body)
         snapshot = await model.resolve()
         async with self.lock:
+            deadline = asyncio.get_running_loop().time() + self.args.startup_timeout
             group = self.aliases.get(model.model)
             if group:
                 if group.context != model.context or group.pools[0].job["model_snapshots"]["chat"] != snapshot:
@@ -259,15 +340,22 @@ class Deployments:
                 state = PoolState(path, self.client, self.project)
                 await asyncio.to_thread(state.recover, self.client, None)
                 slots = min(count, MAX_SLOTS) if unit == "slots" else 1
-                batch = await measure(self.client, self.args, state, snapshot, self.targets, model.context, slots)
-                state.deployment = {"model": model.model, "context": model.context, "snapshot": snapshot, "batch": batch}
+                identity = {"model": model.model, "context": model.context, "snapshot": snapshot,
+                            "targets": self.targets, "slots": slots,
+                            "launcher": hashlib.sha256(Path(__file__).with_name("llama.py").read_bytes()).hexdigest()}
+                if not state.deployment or any(state.deployment.get(k) != v for k, v in identity.items()):
+                    state.deployment = identity
+                batch = await measure(self.client, self.args, state, self.targets, slots, deadline)
+                state.deployment["batch"] = batch
                 group = await engine(self.client, self.args, self.token, state, self.targets)
                 self.aliases[model.model] = group
             try:
-                await group.resize(unit, count)
+                await group.resize(unit, count, deadline)
                 return web.json_response(group.status())
             finally:
-                self.forget_empty(model.model, group)
+                if model.model != self.args.model and not group.pools[0].state.keys:
+                    # A retry after a refused admission should use the measured profile.
+                    self.aliases.pop(model.model)
 
     def forget_empty(self, name, group):
         if name != self.args.model and not group.pools[0].state.keys:
@@ -316,6 +404,6 @@ async def restore_deployments(client, args, token):
             name = state.deployment["model"]
             server.aliases[name] = group
             server.forget_empty(name, group)
-        else:
+        elif not state.deployment:
             path.unlink()
     return server
