@@ -32,6 +32,8 @@ In a fresh project, create the adapter with `myce init --entry report --output r
 
 Submit independent `pieces` together and chain dependent stages with `after`. Reserve `--class interactive` for live services. [Examples](references/quickstart.md) · [Inputs, keys, environments, isolation and pieces](references/submit.md) · [Classes](references/waiting.md#classes-and-preemption)
 
+On workers with a macOS plain-job account pool, each attempt gets a fresh UID. Use declared outputs or checkpoints to pass files between attempts.
+
 Keep the job ID and submission key. After an unconfirmed submission, repeat the same command with the same key. Fix all submission findings together.
 
 ## 3. Widen coverage

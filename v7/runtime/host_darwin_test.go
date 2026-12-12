@@ -1052,7 +1052,7 @@ func TestDarwinJobSlotWithheldWhenJournalAndMarkerWritesFail(t *testing.T) {
 	}
 }
 
-func TestDarwinPoolReusesCleanAccountAndFencesOldCustody(t *testing.T) {
+func TestDarwinPoolReplacesAccountAndFencesOldCustody(t *testing.T) {
 	pool := requireDisposableDarwinPool(t)
 	runner := New(Config{Installed: true})
 	if slots, unavailable := runner.(*Runner).DarwinJobSlots(); slots != len(pool.uids) || len(unavailable) != 0 {
@@ -1084,20 +1084,20 @@ test ! -e "$HOME/myce-fixture"
 test ! -e "$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)/myce-fixture"
 test ! -e "$(/usr/bin/getconf DARWIN_USER_CACHE_DIR)/myce-fixture"
 test ! -r "$MYCE_FIXTURE_OLDRESULT"
-: > reused
+: > started
 while [ ! -f finished ]; do /bin/sleep 0.02; done
 `)
 	second.PlainPayload = true
 	second.Env["MYCE_FIXTURE_OLDRESULT"] = previousResult
 	newRunner := New(Config{Installed: true})
 	active := start(t, newRunner, second)
-	waitFor(t, "reused account starts with clean files", func() bool {
-		_, err := os.Stat(filepath.Join(second.Dirs.Work, "reused"))
+	waitFor(t, "replacement account starts with clean files", func() bool {
+		_, err := os.Stat(filepath.Join(second.Dirs.Work, "started"))
 		return err == nil
 	})
 	before, after := old.(*process).plan.Policy, active.(*process).plan.Policy
-	if before.JobUID == 0 || before.JobUID != after.JobUID || before.JobLease == after.JobLease {
-		t.Fatal("account did not get a distinct lease for reuse")
+	if before.JobUID == 0 || after.JobUID == 0 || before.JobUID == after.JobUID || before.JobLease == after.JobLease {
+		t.Fatal("consecutive attempts did not get distinct accounts and leases")
 	}
 
 	// A re-exec can find the first attempt's custody while the next lease
@@ -1112,7 +1112,7 @@ while [ ! -f finished ]; do /bin/sleep 0.02; done
 	if len(pool.uids) > 1 {
 		concurrent := darwinTestSpec(t, "exit 0")
 		concurrent.PlainPayload = true
-		// Cleanup holds the UID lock while it resets files. The next start
+		// Retirement holds the UID lock while it fences old work. The next start
 		// must use an available account without waiting for that lock.
 		locked, unlock := make(chan struct{}), make(chan struct{})
 		release := sync.OnceFunc(func() { close(unlock) })

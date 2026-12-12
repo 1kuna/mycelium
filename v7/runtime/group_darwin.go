@@ -378,6 +378,8 @@ func darwinJobProcesses(action, rawUID string) error {
 	}
 	var sig syscall.Signal
 	switch action {
+	case "audit-peer":
+		return auditDarwinResidueAsPeer()
 	case "kill":
 		sig = syscall.SIGKILL
 	case "freeze":

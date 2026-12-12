@@ -3,15 +3,12 @@ package runtime
 import (
 	"encoding/json"
 	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
 	"testing"
-
-	"golang.org/x/sys/unix"
 )
 
 func TestDarwinRotationCountsReadableSiblingsOfOpaqueResidue(t *testing.T) {
@@ -42,27 +39,27 @@ func TestDarwinRotationCountsReadableSiblingsOfOpaqueResidue(t *testing.T) {
 	}
 }
 
-func TestDarwinRebootCleanupKeepsRosterAndPendingUIDs(t *testing.T) {
+func TestDarwinRebootAccountingKeepsRosterAndPendingUIDs(t *testing.T) {
 	const active, pending, clean, busy, replacement = uint32(1 << 30), uint32(1<<30 + 1), uint32(1<<30 + 2), uint32(1<<30 + 3), uint32(1<<30 + 4)
 	ledger := darwinRotationLedger{Pending: &darwinRetiredAccount{UID: pending, Replacement: replacement}, Retired: []darwinRetiredAccount{
 		{UID: active, Residue: []darwinResidue{{}}}, {UID: pending, Residue: []darwinResidue{{}}},
 		{UID: clean, Residue: []darwinResidue{{}}}, {UID: busy, Residue: []darwinResidue{{}}}, {UID: replacement, Residue: []darwinResidue{{}}},
 	}}
 	var pruned []uint32
-	ledger.sweepRetired([]uint32{active}, func(uid uint32) error {
+	ledger.refreshRetiredResidue([]uint32{active}, func(uid uint32) error {
 		if uid == busy {
 			return errors.New("account still has processes")
 		}
 		return nil
-	}, func(uid uint32, _ darwinResidue) bool {
+	}, func(uid uint32, dir darwinResidue) (darwinResidue, bool) {
 		pruned = append(pruned, uid)
-		return true
+		return dir, false
 	})
 	if !slices.Equal(pruned, []uint32{clean}) {
-		t.Fatalf("cleanup touched an active or pending UID: %v", pruned)
+		t.Fatalf("accounting inspected an active or pending UID: %v", pruned)
 	}
 	if err := verifyDarwinRetiredUID(uint32(os.Getuid())); err == nil {
-		t.Fatal("cleanup accepted a UID that still has an account")
+		t.Fatal("accounting accepted a UID that still has an account")
 	}
 }
 
@@ -168,7 +165,7 @@ func TestDarwinRetirementBudget(t *testing.T) {
 	status := ledger.status()
 	classes := status.UnmeasuredByClass
 	if status.Retired != 1 || status.KnownBytes != darwinRetirementBytes-1024 || status.Unmeasured != 9 ||
-		classes.LaunchServices != 2 || classes.MetalTemp != 3 || classes.MetalCache != 4 {
+		classes.UserDir != 2 || classes.Temp != 3 || classes.Cache != 4 {
 		t.Fatalf("status lost measured or opaque data: %+v", status)
 	}
 	if why := ledger.reserve([]darwinResidue{{Bytes: 1024, Unmeasured: darwinRetirementOpaque - status.Unmeasured}}); why != "" {
@@ -180,175 +177,108 @@ func TestDarwinRetirementBudget(t *testing.T) {
 	if why := ledger.reserve([]darwinResidue{{Unmeasured: darwinRetirementOpaque - status.Unmeasured + 1}}); !strings.Contains(why, "unmeasurable entries") {
 		t.Fatalf("opaque residue cap did not block rotation: %q", why)
 	}
-	ledger.Retired = make([]darwinRetiredAccount, darwinRetirementCount)
-	if why := ledger.reserve([]darwinResidue{{Unmeasured: 1}}); !strings.Contains(why, "retired UID limit") {
-		t.Fatalf("retired-UID cap did not block unmeasurable storage: %q", why)
+	ledger.Retired = make([]darwinRetiredAccount, 1001)
+	if why := ledger.reserve([]darwinResidue{{Unmeasured: 1}}); why != "" {
+		t.Fatalf("permanent UID reservations consumed the retained-data budget: %q", why)
 	}
 }
 
-func TestDarwinLeaseRepairRotatesWithSystemProtectedVault(t *testing.T) {
-	const uid = uint32(1<<31 - 1)
-	const vault = darwinLaunchServicesVault
-	root := darwinTestRoot(t)
-	cache := filepath.Join(root, "0")
-	temp := filepath.Join(root, "attempt", "tmp")
-	for _, dir := range []string{filepath.Join(cache, vault), temp} {
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			t.Fatal(err)
-		}
+func TestDarwinRetirementAuditsPublicPerUserData(t *testing.T) {
+	const vault = "com.apple.LaunchServices.dv"
+	for _, tc := range []struct {
+		name, file             string
+		mode                   os.FileMode
+		rootOpaque, peerOpaque bool
+		fail                   bool
+	}{
+		{name: "opaque vault", file: vault, mode: 0755, rootOpaque: true, peerOpaque: true},
+		{name: "opaque OS entry without a recognised name", file: "opaque-entry", mode: 0755, rootOpaque: true, peerOpaque: true},
+		{name: "peer-readable file", file: "prior-job.txt", mode: 0644, fail: true},
+		{name: "ordinary owner-only file", file: "owner-only.txt", mode: 0600},
+		{name: "readable look-alike vault", file: vault, mode: 0755, fail: true},
+		{name: "only the helper was denied", file: vault, mode: 0755, rootOpaque: true, fail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := t.TempDir()
+			path := filepath.Join(parent, tc.file)
+			if err := os.WriteFile(path, []byte("prior data"), tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			root, err := os.OpenRoot(parent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			info, err := root.Lstat(".")
+			if err != nil {
+				t.Fatal(err)
+			}
+			st := info.Sys().(*syscall.Stat_t)
+			probes := 0
+			err = auditDarwinPublicResidue(darwinOpaqueTree{root, tc.file, tc.rootOpaque}, st.Uid, parent, st, func(request darwinResidueProbe) error {
+				probes++
+				if request.Parent != parent || request.Inode != st.Ino || request.Device != st.Dev || !slices.Equal(request.Names, []string{tc.file}) {
+					t.Fatalf("peer audit lost the pinned directory or audited the wrong entry: %+v", request)
+				}
+				return verifyDarwinOpaqueResidue(darwinOpaqueTree{root, tc.file, tc.peerOpaque}, request.Names)
+			})
+			if (err != nil) != tc.fail || (probes != 0) != tc.rootOpaque {
+				t.Fatalf("unexpected retirement audit: probes=%d err=%v", probes, err)
+			}
+			if info, err := os.Stat(path); err != nil || info.Mode().Perm() != tc.mode {
+				t.Fatalf("audit changed old data: %v %v", info, err)
+			}
+		})
+	}
+}
+
+func TestDarwinRetirementAuditsPrivateCacheWithoutClearingIt(t *testing.T) {
+	cache := filepath.Join(t.TempDir(), "T")
+	if err := os.Mkdir(cache, 0700); err != nil {
+		t.Fatal(err)
+	}
+	fixture := filepath.Join(cache, "old-data")
+	if err := os.WriteFile(fixture, []byte("old data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	probe := func(darwinResidueProbe) error {
+		t.Fatal("the peer audit was invoked beneath an owner-only cache")
+		return nil
+	}
+	left, err := auditDarwinAccountDir(cache, uint32(os.Getuid()), probe)
+	if err != nil || left.Bytes == 0 || left.Name != "." {
+		t.Fatalf("private cache was not accounted for: %+v %v", left, err)
+	}
+	if got, err := os.ReadFile(fixture); err != nil || string(got) != "old data" {
+		t.Fatalf("read-only accounting changed the old cache: %q %v", got, err)
 	}
 	if err := os.Chmod(cache, 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(cache, "ordinary-file"), nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	pool := darwinJobPool{dir: root, uids: []uint32{uid}}
-	path := pool.leasePath(uid)
-	lease := darwinJobLease{Key: "old lease", Root: filepath.Dir(temp), Temp: "tmp", Worker: os.Getpid(), WorkerBorn: "old birth"}
-	if err := writeDarwinJobLease(path, lease); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { darwinSlotsUnavailable.Delete(path) })
-	fsRoot, err := os.OpenRoot(cache)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer fsRoot.Close()
-	protected := epermDarwinTree{Root: fsRoot, name: vault, parentUID: uid, parentFlags: unix.SF_NOUNLINK}
-	seal := func(os.FileInfo) error { return &os.PathError{Op: "chmod", Path: cache, Err: syscall.EPERM} }
-	if err := pool.repair(func(uint32) error { return seal(nil) }); !errors.Is(err, syscall.EPERM) || !darwinJobUnavailable(path) {
-		t.Fatalf("old reset did not quarantine the stale lease: %v", err)
-	}
-	rotated := false
-	if err := pool.repair(func(old uint32) error {
-		return resetDarwinJobDirectories(old, []string{cache}, func(dir string, uid uint32) ([]darwinResidue, error) {
-			return resetDarwinAccountTree(dir, uid, protected, seal)
-		}, func(retiring uint32, residue []darwinResidue) error {
-			if retiring != uid || len(residue) != 1 || residue[0].Name != vault || residue[0].Inode == 0 || residue[0].Unmeasured != 1 || !residue[0].OSProtected {
-				t.Fatalf("retiring the wrong UID or residue: %d %+v", retiring, residue)
-			}
-			rotated = true
-			return nil
-		})
-	}); err != nil || !rotated || darwinJobUnavailable(path) {
-		t.Fatalf("lease repair did not retire the quarantined UID: rotated=%t err=%v", rotated, err)
-	}
-	for _, removed := range []string{path, temp, filepath.Join(cache, "ordinary-file")} {
-		if _, err := os.Stat(removed); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("lease repair left %q: %v", filepath.Base(removed), err)
-		}
+	if _, err := auditDarwinAccountDir(cache, uint32(os.Getuid()), probe); err == nil {
+		t.Fatal("accepted a peer-searchable temp directory")
 	}
 }
 
-func TestDarwinRetirementRequiresSealOutsideOpaqueSystemVault(t *testing.T) {
-	const uid = uint32(1 << 30)
-	parent := t.TempDir()
-	if err := os.Chmod(parent, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(filepath.Join(parent, darwinLaunchServicesVault), 0755); err != nil {
-		t.Fatal(err)
-	}
-	root, err := os.OpenRoot(parent)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer root.Close()
-	for _, test := range []struct {
-		name  string
-		entry string
-		flags uint32
-		leaf  string
-	}{
-		{"mutable parent", darwinLaunchServicesVault, 0, "0"},
-		{"readable vault", "", unix.SF_NOUNLINK, "0"},
-		{"unexpected parent", darwinLaunchServicesVault, unix.SF_NOUNLINK, "T"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			tree := epermDarwinTree{Root: root, name: test.entry, parentUID: uid, parentFlags: test.flags}
-			left := []darwinResidue{{Parent: test.leaf, Name: darwinLaunchServicesVault}}
-			err := fenceDarwinRetiredDirectory(tree, uid, left, func(os.FileInfo) error { return syscall.EPERM })
-			if !errors.Is(err, syscall.EPERM) || left[0].OSProtected || left[0].Inode != 0 {
-				t.Fatalf("left unfenced residue eligible for rotation: %+v %v", left, err)
-			}
-		})
-	}
-}
-
-type epermDarwinTree struct {
+type darwinOpaqueTree struct {
 	*os.Root
-	name        string
-	parentUID   uint32
-	parentFlags uint32
+	name   string
+	opaque bool
 }
 
-func (r epermDarwinTree) FS() fs.FS { return epermDarwinFS{FS: r.Root.FS(), name: r.name} }
-
-func (r epermDarwinTree) RemoveAll(name string) error {
-	if name == r.name {
-		return syscall.EPERM
-	}
-	return r.Root.RemoveAll(name)
-}
-
-func (r epermDarwinTree) Lstat(name string) (os.FileInfo, error) {
-	if name == r.name {
+func (r darwinOpaqueTree) Lstat(name string) (os.FileInfo, error) {
+	if name == r.name && r.opaque {
 		return nil, syscall.EPERM
 	}
-	info, err := r.Root.Lstat(name)
-	if err != nil || name != "." {
-		return info, err
-	}
-	stat := *info.Sys().(*syscall.Stat_t)
-	stat.Uid, stat.Flags = r.parentUID, r.parentFlags
-	return darwinFixtureInfo{FileInfo: info, stat: stat}, nil
+	return r.Root.Lstat(name)
 }
 
-type darwinFixtureInfo struct {
-	os.FileInfo
-	stat syscall.Stat_t
-}
-
-func (info darwinFixtureInfo) Sys() any { return &info.stat }
-
-type epermDarwinFS struct {
-	fs.FS
-	name string
-}
-
-func (r epermDarwinFS) Open(name string) (fs.File, error) {
-	if name == r.name {
+func (r darwinOpaqueTree) Open(name string) (*os.File, error) {
+	if name == r.name && r.opaque {
 		return nil, syscall.EPERM
 	}
-	return r.FS.Open(name)
-}
-
-func TestDarwinResetDoesNotLeaveUserFilesOrFollowLinks(t *testing.T) {
-	root := t.TempDir()
-	cache := filepath.Join(root, "T")
-	fakeSystem := filepath.Join(cache, "com.apple.MTLCompilerService")
-	if err := os.MkdirAll(fakeSystem, 0700); err != nil {
-		t.Fatal(err)
-	}
-	outside := filepath.Join(root, "outside")
-	if err := os.WriteFile(outside, []byte("outside"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outside, filepath.Join(fakeSystem, "link")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(fakeSystem, "prior-job"), nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	left, err := resetDarwinAccountDir(cache, uint32(os.Getuid()))
-	if err != nil || len(left) != 0 {
-		t.Fatalf("an ordinary job-created directory was kept: %v, %v", left, err)
-	}
-	if _, err := os.Stat(fakeSystem); !os.IsNotExist(err) {
-		t.Fatalf("ordinary job data survived reset: %v", err)
-	}
-	if got, err := os.ReadFile(outside); err != nil || string(got) != "outside" {
-		t.Fatalf("reset followed a link beyond the per-user directory: %q %v", got, err)
-	}
+	return r.Root.Open(name)
 }

@@ -22,7 +22,6 @@ import (
 const (
 	darwinRotationLedgerPath = darwinRootDir + "/job-retirements"
 	darwinRotationStatusPath = darwinRootDir + "/job-retirement-status"
-	darwinRetirementCount    = 1000
 	darwinRetirementOpaque   = 1000
 	darwinRetirementBytes    = 1 << 30
 	darwinStagingGroup       = "nobody" // built-in macOS group, GID -2
@@ -30,13 +29,12 @@ const (
 )
 
 type darwinResidue struct {
-	Parent      string
-	Name        string
-	Bytes       uint64
-	Unmeasured  int
-	Device      int32
-	Inode       uint64
-	OSProtected bool `json:",omitempty"`
+	Parent     string
+	Name       string
+	Bytes      uint64
+	Unmeasured int
+	Device     int32
+	Inode      uint64
 }
 
 type darwinRetiredAccount struct {
@@ -73,11 +71,11 @@ func (ledger *darwinRotationLedger) status() contract.DarwinJobRetirement {
 			status.Unmeasured += residue.Unmeasured
 			switch filepath.Base(residue.Parent) {
 			case "0":
-				status.UnmeasuredByClass.LaunchServices += residue.Unmeasured
+				status.UnmeasuredByClass.UserDir += residue.Unmeasured
 			case "T":
-				status.UnmeasuredByClass.MetalTemp += residue.Unmeasured
+				status.UnmeasuredByClass.Temp += residue.Unmeasured
 			case "C":
-				status.UnmeasuredByClass.MetalCache += residue.Unmeasured
+				status.UnmeasuredByClass.Cache += residue.Unmeasured
 			}
 		}
 	}
@@ -86,9 +84,6 @@ func (ledger *darwinRotationLedger) status() contract.DarwinJobRetirement {
 
 func (ledger *darwinRotationLedger) reserve(residue []darwinResidue) string {
 	status := ledger.status()
-	if status.Retired >= darwinRetirementCount {
-		return "macOS job rotation stopped at the 1,000 retired UID limit"
-	}
 	for _, dir := range residue {
 		if dir.Bytes > darwinRetirementBytes || status.KnownBytes > darwinRetirementBytes-dir.Bytes {
 			return "macOS job rotation stopped at the 1 GiB retired storage limit"
@@ -129,7 +124,7 @@ func maintainDarwinRotations() error {
 		if err := ledger.finishPublishedReplacement(); err != nil {
 			return err
 		}
-		if err := ledger.cleanupAfterBoot(); err != nil {
+		if err := ledger.refreshResidueAfterBoot(); err != nil {
 			return err
 		}
 		return writeDarwinRotationStatus(ledger.status())
@@ -177,7 +172,7 @@ func (ledger *darwinRotationLedger) finishPublishedReplacement() error {
 	return ledger.recordPublishedReplacement()
 }
 
-func rotateDarwinJob(uid uint32, residue []darwinResidue) error {
+func rotateDarwinJob(uid uint32, dirs []string) error {
 	return withDarwinRotation(func(ledger *darwinRotationLedger) error {
 		roster, err := readDarwinRoster(darwinRoster)
 		if err != nil || !slices.Contains(roster, uid) {
@@ -188,9 +183,6 @@ func rotateDarwinJob(uid uint32, residue []darwinResidue) error {
 				return errors.New("another macOS job rotation needs recovery")
 			}
 			return ledger.publishReplacement()
-		}
-		if reason := ledger.reserve(residue); reason != "" {
-			return ledger.block(reason)
 		}
 		// statfs already includes every retained directory and vault in
 		// actual free bytes, even when the vault refuses a file-by-file sum.
@@ -212,6 +204,15 @@ func rotateDarwinJob(uid uint32, residue []darwinResidue) error {
 		if err != nil {
 			return err
 		}
+		residue, err := auditDarwinJobDirectories(uid, next, dirs)
+		if err != nil {
+			return err
+		}
+		if reason := ledger.reserve(residue); reason != "" {
+			return ledger.block(reason)
+		}
+		// Persist the isolation audit and replacement UID before touching the
+		// old account or the roster. A recovered transaction can finish it.
 		ledger.Pending = &darwinRetiredAccount{UID: uid, Replacement: next, Residue: residue}
 		if err := ledger.save(); err != nil {
 			return err
@@ -308,7 +309,7 @@ func darwinRotationIndex(roster []uint32, pending darwinRetiredAccount) (int, er
 	return old, nil
 }
 
-func (ledger *darwinRotationLedger) cleanupAfterBoot() error {
+func (ledger *darwinRotationLedger) refreshResidueAfterBoot() error {
 	boot, err := unix.SysctlTimeval("kern.boottime")
 	if err != nil || ledger.Boot == 0 || boot.Sec == ledger.Boot {
 		return err
@@ -318,7 +319,7 @@ func (ledger *darwinRotationLedger) cleanupAfterBoot() error {
 		return err
 	}
 	previous := ledger.status()
-	ledger.sweepRetired(roster, verifyDarwinRetiredUID, removeDarwinResidue)
+	ledger.refreshRetiredResidue(roster, verifyDarwinRetiredUID, measureDarwinRetiredResidue)
 	current := ledger.status()
 	if previous.KnownBytes != current.KnownBytes || previous.Unmeasured != current.Unmeasured {
 		ledger.Fault = ledger.reserve(nil)
@@ -330,9 +331,9 @@ func (ledger *darwinRotationLedger) cleanupAfterBoot() error {
 	return writeDarwinRotationStatus(ledger.status())
 }
 
-// Cleanup only touches a retired UID outside the active and pending roster.
-// The UID's directory-service record must be gone and its process census empty.
-func (ledger *darwinRotationLedger) sweepRetired(roster []uint32, verify func(uint32) error, remove func(uint32, darwinResidue) bool) {
+// Recount residue after macOS has had a chance to reclaim it. Preserve the
+// permanent UID reservation even if the directories have disappeared.
+func (ledger *darwinRotationLedger) refreshRetiredResidue(roster []uint32, verify func(uint32) error, measure func(uint32, darwinResidue) (darwinResidue, bool)) {
 	for i := range ledger.Retired {
 		account := &ledger.Retired[i]
 		uid := account.UID
@@ -342,9 +343,13 @@ func (ledger *darwinRotationLedger) sweepRetired(roster []uint32, verify func(ui
 		if err := verify(uid); err != nil {
 			continue
 		}
-		account.Residue = slices.DeleteFunc(account.Residue, func(dir darwinResidue) bool {
-			return remove(account.UID, dir)
-		})
+		left := account.Residue[:0]
+		for _, dir := range account.Residue {
+			if measured, present := measure(uid, dir); present {
+				left = append(left, measured)
+			}
+		}
+		account.Residue = left
 	}
 }
 
@@ -356,35 +361,31 @@ func verifyDarwinRetiredUID(uid uint32) error {
 	return darwinJobIdle(uid)
 }
 
-func removeDarwinResidue(uid uint32, dir darwinResidue) bool {
-	if dir.Inode == 0 || !darwinProtectedResidue(dir.Parent, dir.Name) {
-		return false
+func measureDarwinRetiredResidue(uid uint32, dir darwinResidue) (darwinResidue, bool) {
+	if dir.Inode == 0 || !filepath.IsLocal(dir.Name) || filepath.Base(dir.Name) != dir.Name {
+		return dir, true
 	}
 	if err := checkDarwinAccountDir(dir.Parent, uid); err != nil {
-		return errors.Is(err, os.ErrNotExist)
+		return dir, !errors.Is(err, os.ErrNotExist)
 	}
 	root, err := os.OpenRoot(dir.Parent)
 	if err != nil {
-		return false
+		return dir, true
 	}
 	defer root.Close()
 	info, err := root.Stat(".")
 	if err != nil || !info.IsDir() {
-		return false
+		return dir, true
 	}
 	st := info.Sys().(*syscall.Stat_t)
 	if st.Uid != uid || st.Dev != dir.Device || st.Ino != dir.Inode {
-		return false
+		return dir, true
 	}
-	if dir.OSProtected {
-		// The helper never sealed this parent. macOS owns vault cleanup.
-		_, err := root.Lstat(dir.Name)
-		return errors.Is(err, os.ErrNotExist)
+	if _, err := root.Lstat(dir.Name); errors.Is(err, os.ErrNotExist) {
+		return dir, false
 	}
-	if info.Mode().Perm() != 0700 {
-		return false
-	}
-	return root.RemoveAll(dir.Name) == nil
+	dir.Bytes, dir.Unmeasured = darwinResidueBytes(root.FS(), dir.Name)
+	return dir, true
 }
 
 func (ledger *darwinRotationLedger) block(reason string) error {
