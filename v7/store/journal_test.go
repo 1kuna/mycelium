@@ -959,6 +959,9 @@ func TestJournalExpiresAbandonedSeed(t *testing.T) {
 	if _, err := d.ApplyBatch(prepare(t, d, "client", func(*Tx) error { return nil })); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := d.JournalBatch(healthy, 1); err == nil {
+		t.Fatal("read retired history before reclamation")
+	}
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}

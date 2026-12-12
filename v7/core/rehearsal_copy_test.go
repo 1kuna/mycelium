@@ -2,6 +2,8 @@ package core
 
 import (
 	"crypto/sha256"
+	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,7 +14,70 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/memberfs"
 	"mycelium/v7/store"
+
+	"modernc.org/sqlite"
 )
+
+func TestJournalReclaimsOutsideQueueLock(t *testing.T) {
+	// Check the mutex from inside the SQLite DELETE, including any
+	// accidental reclamation by the small queue commit that expires a pin.
+	var q *Queue
+	var deleted int64
+	var locked bool
+	name := "observe_delete_" + newID()
+	sqlite.MustRegisterScalarFunction(name, 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		if q.mu.TryLock() {
+			q.mu.Unlock()
+		} else {
+			locked = true
+		}
+		deleted += args[0].(int64)
+		return nil, nil
+	})
+	e := newEnv(t)
+	q = e.q
+	defer func() { q = nil }()
+	data, _, err := q.db.Prepare(store.Operation{ID: "large"}, func(tx *store.Tx) ([]byte, error) {
+		return nil, tx.Put(store.Settings, "large", strings.Repeat("x", 1<<20))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err := q.db.StartJournalWithLimit(int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	paths := memberfs.Paths{Queue: filepath.Join(dir, "queue.db"), Log: filepath.Join(dir, "log.db")}
+	if _, err := j.BackupSeed(t.Context(), paths); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.db.ApplyBatch(data); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", e.cfg.DB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("CREATE TRIGGER observe_delete BEFORE DELETE ON migration_parts BEGIN SELECT " + name + "(length(old.batch)); END"); err != nil {
+		t.Fatal(err)
+	}
+	e.submit(spec("small"))
+	inline := deleted
+	if err := j.StopJournal(); err != nil {
+		t.Fatal(err)
+	}
+	if locked {
+		t.Fatal("journal reclamation held the queue lock")
+	}
+	if inline != 0 {
+		t.Fatalf("queue commit reclaimed %d bytes", inline)
+	}
+	if deleted != int64(len(data)) {
+		t.Fatalf("reclaimed %d of %d bytes outside the queue lock", deleted, len(data))
+	}
+}
 
 // Measure the pre-copy phase on a writable standalone source. Once the
 // copies are bound, only the Raft log can supply new entries.

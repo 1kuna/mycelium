@@ -412,8 +412,8 @@ new ID. Never resurrect an old vote from a backup.
 
 ### Migration disk budget
 
-The source keeps at most 4,096 commits and 64 MiB of encoded journal
-batches by default. Both limits are inclusive. `StartJournalWithLimit`
+The source permits at most 4,096 commits of replay lag and 64 MiB of
+encoded journal batches by default. Both limits are inclusive. `StartJournalWithLimit`
 sets a positive byte limit for a new migration. `StartJournal` resumes
 the persisted limit, including after a coordinator handoff. A writer
 reopening an older active journal accounts for existing batches before
@@ -425,11 +425,21 @@ The race run copied 70,246,400 bytes in 3.534 seconds, about 19 MiB/s.
 Round that slower rate down to 16 MiB/s and growth up to 4.2 MiB/s.
 For three sequential 30 MiB images, doubling the estimated retention gives
 `3 × 30 / 16 × 4.2 × 2 = 47.25 MiB`. Rounding up to a power of two gives
-64 MiB. A commit that exceeds the limit alone expires every earlier seed
-and commits the source change without retaining a second copy. Otherwise
-the writer retires the oldest batches and expires just the cursors that
-need them, in the same transaction. Expiry during publication requires a
-fresh backup.
+64 MiB. At 4.2 MiB/s that covers about 15 seconds of unacknowledged
+growth. Slower copies can expire. Qualifying the candidate disks at the
+intended image size and write rate remains open before activation.
+
+The writer advances the replay floor and expires cursors behind it in
+the source transaction. Retired bytes still count until SQLite can reuse
+their pages. If the next batch cannot fit, the source commits without a
+journal copy and fences every cursor that would need that batch. Expiry
+during backup or publication requires a fresh backup.
+
+The coordinator reclaims retired rows at takeover, before a new copy,
+after cursor updates and at shutdown. Each transaction releases the
+writer after at most 32 rows or 512 KiB. New batches larger than 128 KiB
+use multiple rows. An older indivisible BLOB above the step limit gets
+its own transaction. A restart resumes from the durable replay floor.
 
 Admission preserves the MY-58 free-space floor. For an encoded budget B,
 allow another `max(16 MiB, B/2)` for SQLite pages and indexes and
@@ -441,8 +451,7 @@ growth. Concurrent copies on the same volume share this accounting.
 
 These are admission estimates. The rehearsal sampled WAL growth from
 5,092,352 to 9,562,552 bytes. Long readers can delay checkpoints, and
-catch-up competes with new writes. Requalify each candidate disk using
-representative images, traffic and replay time before activation.
+catch-up competes with new writes. Include both in disk qualification.
 
 ### What the seal covers
 

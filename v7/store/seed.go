@@ -92,6 +92,9 @@ func (j *Journal) publishSeed(ctx context.Context, paths memberfs.Paths, link fu
 		return "", err
 	}
 	defer release()
+	if err := d.reclaimJournal(); err != nil {
+		return "", err
+	}
 	id := rand.Text()
 	dir := ".queue-seed-" + id
 	if err := root.Mkdir(dir, 0700); err != nil {
@@ -138,7 +141,7 @@ func (j *Journal) publishSeed(ctx context.Context, paths memberfs.Paths, link fu
 	}
 	published := false
 	defer func() {
-		if !published {
+		if !published && !errors.Is(err, errPublicationExpired) {
 			err = errors.Join(err, d.movePin(id, nil))
 		}
 	}()
@@ -195,16 +198,20 @@ func (d *DB) confirmSeed(root *os.Root, id, path string) error {
 		}
 		n, err := result.RowsAffected()
 		if err == nil && n != 1 {
-			reason := contract.Reason{
-				Code: contract.ReasonCustodyUnconfirmed, Owner: contract.OwnerOperator,
-				Detail: "The source journal expired the seed pin during publication",
-				Clears: "A new seed covers the retained journal.",
-				Next:   "Finish recovery of pending staging, then take a fresh backup.",
-			}
-			return &memberfs.BootstrapHold{Hold: reason.Hold(), Cause: errPublicationExpired}
+			return publicationExpired()
 		}
 		return err
 	})
+}
+
+func publicationExpired() error {
+	reason := contract.Reason{
+		Code: contract.ReasonCustodyUnconfirmed, Owner: contract.OwnerOperator,
+		Detail: "The source journal expired the seed pin during backup or publication",
+		Clears: "A new seed covers the retained journal.",
+		Next:   "Finish recovery of pending staging, then take a fresh backup.",
+	}
+	return &memberfs.BootstrapHold{Hold: reason.Hold(), Cause: errPublicationExpired}
 }
 
 // The source records each final name before copying. No search roots or
@@ -374,7 +381,13 @@ func (d *DB) copySeed(ctx context.Context, id string, dir *os.Root, created os.F
 	if err := copy.Close(); err != nil {
 		return err
 	}
-	return d.movePin(id, &base)
+	if err := d.movePin(id, &base); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return publicationExpired()
+		}
+		return err
+	}
+	return nil
 }
 
 // SeedPin recovers a published seed's replay identity after a lost reply.

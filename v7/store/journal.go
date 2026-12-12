@@ -59,7 +59,7 @@ func (d *DB) StartJournal() (*Journal, error) {
 // StartJournalWithLimit selects the encoded byte limit for a new journal.
 // A running migration keeps its original limit across restarts and handoffs.
 func (d *DB) StartJournalWithLimit(bytes int64) (*Journal, error) {
-	// Each of the 4,096 SQLite blobs is strictly smaller than 2 GiB.
+	// Allow up to 2 GiB per retained commit.
 	if bytes <= 0 || bytes > maxSeedLag*(2<<30) {
 		return nil, ErrJournalBudget
 	}
@@ -159,6 +159,9 @@ func (d *DB) startJournal(requested int64) (*Journal, error) {
 	}); err != nil {
 		return nil, err
 	}
+	if err := d.reclaimJournal(); err != nil {
+		return nil, err
+	}
 	d.owner = j
 	return d.owner, nil
 }
@@ -196,6 +199,16 @@ func (j *Journal) StopJournal() error {
 		if active != 0 {
 			return errors.New("store: migration still has active seeds or pending cleanup")
 		}
+		return d.trimJournal(tx)
+	}); err != nil {
+		return err
+	}
+	// No new pins can be admitted under migration.Lock. Writers with no
+	// pins only advance the floor, so final teardown has no BLOBs to free.
+	if err := d.reclaimJournal(); err != nil {
+		return err
+	}
+	if err := d.updateJournal(func(tx *sql.Tx) error {
 		_, err := tx.Exec(clearJournal)
 		return err
 	}); err != nil {
@@ -204,7 +217,7 @@ func (j *Journal) StopJournal() error {
 	return j.unlock()
 }
 
-const clearJournal = `DROP TABLE migration_budget;
+const clearJournal = `DROP TABLE migration_budget; DROP TABLE migration_parts;
 	DELETE FROM migration_journal; DELETE FROM migration_pins;
 	DROP TRIGGER forget_seed; DROP TABLE migration_seeds; DROP TABLE migration_cleanup`
 
@@ -285,7 +298,7 @@ func (d *DB) movePin(id string, applied *uint64) error {
 	if id == "" {
 		return errors.New("store: missing seed identity")
 	}
-	return d.updateJournal(func(tx *sql.Tx) error {
+	if err := d.updateJournal(func(tx *sql.Tx) error {
 		var old uint64
 		if err := tx.QueryRow("SELECT applied FROM migration_pins WHERE id=?", id).Scan(&old); err != nil {
 			return err
@@ -303,15 +316,16 @@ func (d *DB) movePin(id string, applied *uint64) error {
 			}
 		}
 		return d.trimJournal(tx)
-	})
+	}); err != nil {
+		return err
+	}
+	return d.reclaimJournal()
 }
 
 func (d *DB) trimJournal(tx *sql.Tx) error {
-	if _, err := tx.Exec(`UPDATE migration_pins SET applied=coalesce(
-		(SELECT min(applied) FROM migration_pins WHERE id<>''),?) WHERE id=''`, d.seq); err != nil {
-		return err
-	}
-	return deleteRetiredBatches(tx)
+	_, err := tx.Exec(`UPDATE migration_pins SET applied=coalesce(
+		(SELECT min(applied) FROM migration_pins WHERE id<>''),?) WHERE id=''`, d.seq)
+	return err
 }
 
 // Read the marker inside each writer's transaction. Even a handle opened
@@ -319,9 +333,9 @@ func (d *DB) trimJournal(tx *sql.Tx) error {
 func (d *DB) journaling(tx *sql.Tx) (bool, error) {
 	var tail, current uint64
 	var budgeted bool
-	err := tx.QueryRow(`SELECT coalesce((SELECT max(seq) FROM migration_journal), applied),
+	err := tx.QueryRow(`SELECT max(coalesce((SELECT max(seq) FROM migration_journal),0), applied),
 		coalesce((SELECT value FROM meta WHERE key='seq'),0),
-		EXISTS(SELECT 1 FROM sqlite_schema WHERE name='migration_budget')
+		(SELECT count(*) FROM sqlite_schema WHERE name IN ('migration_budget','migration_parts'))=2
 		FROM migration_pins WHERE id=''`).Scan(&tail, &current, &budgeted)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -368,8 +382,29 @@ func (t *Tx) journalWrite(c Commit) error {
 // corrupt record is a failed migration, never permission to skip ahead.
 func (d *DB) JournalBatch(id string, seq uint64) ([]byte, error) {
 	var data []byte
-	if err := d.r.QueryRow(`SELECT batch FROM migration_journal WHERE seq=?
-		AND EXISTS(SELECT 1 FROM migration_pins WHERE id=? AND id<>'')`, seq, id).Scan(&data); err != nil {
+	// Read the pin, floor and any pieces in one snapshot. Retired rows can
+	// still exist (even partially) until the coordinator reclaims them.
+	if err := d.Read(func(t *Tx) error {
+		err := t.tx.QueryRow(`SELECT batch FROM migration_journal WHERE seq=?
+			AND seq>(SELECT applied FROM migration_pins WHERE id='')
+			AND EXISTS(SELECT 1 FROM migration_pins WHERE id=? AND id<>'')`, seq, id).Scan(&data)
+		if err != nil || len(data) != 0 {
+			return err
+		}
+		rows, err := t.tx.Query("SELECT batch FROM migration_parts WHERE seq=? ORDER BY part", seq)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var part []byte
+			if err := rows.Scan(&part); err != nil {
+				return err
+			}
+			data = append(data, part...)
+		}
+		return rows.Err()
+	}); err != nil {
 		return nil, fmt.Errorf("store: journal sequence %d: %w", seq, err)
 	}
 	var b writeBatch

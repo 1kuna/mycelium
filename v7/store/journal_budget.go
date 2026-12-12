@@ -24,7 +24,9 @@ var ErrJournalBudget = errors.New("store: migration journal budget")
 func installBudget(tx *sql.Tx, seq uint64, requested int64) error {
 	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS migration_budget(
 		id INTEGER PRIMARY KEY CHECK(id=1), max_bytes INTEGER NOT NULL CHECK(max_bytes>0),
-		retained INTEGER NOT NULL CHECK(retained>=0))`); err != nil {
+		retained INTEGER NOT NULL CHECK(retained>=0));
+		CREATE TABLE IF NOT EXISTS migration_parts(
+			seq INTEGER NOT NULL, part INTEGER NOT NULL, batch BLOB NOT NULL, PRIMARY KEY(seq,part))`); err != nil {
 		return err
 	}
 	limit := requested
@@ -35,7 +37,8 @@ func installBudget(tx *sql.Tx, seq uint64, requested int64) error {
 	// ownership transfer. SQLite reads BLOB lengths without decoding them.
 	var retained int64
 	err := tx.QueryRow(`INSERT INTO migration_budget VALUES(1,?,
-		(SELECT coalesce(sum(length(batch)),0) FROM migration_journal))
+		(SELECT coalesce(sum(length(batch)),0) FROM migration_journal) +
+		(SELECT coalesce(sum(length(batch)),0) FROM migration_parts))
 		ON CONFLICT(id) DO UPDATE SET retained=excluded.retained
 		RETURNING max_bytes,retained`, limit).Scan(&limit, &retained)
 	if err != nil {
@@ -44,83 +47,122 @@ func installBudget(tx *sql.Tx, seq uint64, requested int64) error {
 	if requested != 0 && requested != limit {
 		return fmt.Errorf("%w: active limit is %d bytes", ErrJournalBudget, limit)
 	}
-	return expireJournal(tx, seq, retained-limit)
+	if retained > limit {
+		return retireThrough(tx, seq)
+	}
+	return nil
 }
 
+// A single SQLite DELETE walks every overflow page of a BLOB. Split large
+// batches on insertion so reclamation can yield the writer between pieces.
+// An empty journal row points to the ordered pieces of a checksummed batch.
+const journalPartBytes = 128 << 10
+
 func appendJournal(tx *sql.Tx, seq uint64, data []byte) error {
+	if seq > maxSeedLag {
+		if err := retireThrough(tx, seq-maxSeedLag); err != nil {
+			return err
+		}
+	}
 	var limit, retained int64
-	if err := tx.QueryRow("SELECT max_bytes,retained FROM migration_budget WHERE id=1").Scan(&limit, &retained); err != nil {
+	var pinned bool
+	if err := tx.QueryRow(`SELECT max_bytes,retained,EXISTS(SELECT 1 FROM migration_pins WHERE id<>'')
+		FROM migration_budget WHERE id=1`).Scan(&limit, &retained, &pinned); err != nil {
 		return err
 	}
 	size := int64(len(data))
-	if size > limit {
-		// Preserve the queue commit without writing a second, oversized
-		// copy into SQLite. Every older cursor needs a new seed.
+	if !pinned || size > limit-retained {
+		// Retired bytes stay charged until their pages are reusable. If the
+		// commit cannot fit, every existing pin would cross a replay gap.
 		return retireThrough(tx, seq)
 	}
-	if err := expireJournal(tx, seq, retained+size-limit); err != nil {
-		return err
+	batch := data
+	if size > journalPartBytes {
+		batch = nil
+		for offset := 0; offset < len(data); offset += journalPartBytes {
+			part := data[offset:min(offset+journalPartBytes, len(data))]
+			if _, err := tx.Exec("INSERT INTO migration_parts VALUES(?,?,?)", seq, offset, part); err != nil {
+				return err
+			}
+		}
 	}
-	if _, err := tx.Exec("INSERT INTO migration_journal(seq,batch) VALUES(?,?)", seq, data); err != nil {
+	if _, err := tx.Exec("INSERT INTO migration_journal(seq,batch) VALUES(?,coalesce(?,zeroblob(0)))", seq, batch); err != nil {
 		return err
 	}
 	_, err := tx.Exec("UPDATE migration_budget SET retained=retained+?", size)
 	return err
 }
 
-func expireJournal(tx *sql.Tx, seq uint64, excess int64) error {
-	var floor uint64
-	if seq > maxSeedLag {
-		floor = seq - maxSeedLag
-	}
-	if excess > 0 {
-		// Use the encoded lengths without retrieving the batch contents.
-		rows, err := tx.Query("SELECT seq,length(batch) FROM migration_journal ORDER BY seq")
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for excess > 0 && rows.Next() {
-			var retired uint64
-			var size int64
-			if err := rows.Scan(&retired, &size); err != nil {
-				return err
-			}
-			floor = max(floor, retired)
-			excess -= size
-		}
-		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-			return err
-		}
-		if excess > 0 {
-			return ErrJournalBudget
-		}
-	}
-	if floor == 0 {
-		return nil
-	}
-	return retireThrough(tx, floor)
-}
-
 func retireThrough(tx *sql.Tx, floor uint64) error {
 	if _, err := tx.Exec("DELETE FROM migration_pins WHERE id<>'' AND applied<?", floor); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("UPDATE migration_pins SET applied=? WHERE id='' AND applied<?", floor, floor); err != nil {
-		return err
-	}
-	return deleteRetiredBatches(tx)
+	_, err := tx.Exec("UPDATE migration_pins SET applied=? WHERE id='' AND applied<?", floor, floor)
+	return err
 }
 
-// Both acknowledgements and expiry advance the retained floor. Read lengths
-// directly from the table so SQLite need not load old BLOBs into a trigger.
-func deleteRetiredBatches(tx *sql.Tx) error {
-	const retired = " FROM migration_journal WHERE seq <= (SELECT applied FROM migration_pins WHERE id='')"
-	if _, err := tx.Exec("UPDATE migration_budget SET retained=retained-(SELECT coalesce(sum(length(batch)),0)" + retired + ")"); err != nil {
+// Only the coordinator reclaims pages, outside queue transactions. Snapshot
+// the floor once so a busy source cannot keep a caller chasing new writes.
+// The writer lock is released after each step, including during takeover.
+func (d *DB) reclaimJournal() error {
+	var floor uint64
+	if err := d.r.QueryRow("SELECT applied FROM migration_pins WHERE id=''").Scan(&floor); err != nil {
 		return err
 	}
-	_, err := tx.Exec("DELETE" + retired)
-	return err
+	if floor == 0 {
+		return nil
+	}
+	for _, table := range []string{"migration_parts", "migration_journal"} {
+		more := true
+		for more {
+			err := d.updateJournal(func(tx *sql.Tx) error {
+				var err error
+				more, err = reclaimStep(tx, table, floor)
+				return err
+			})
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// Bound both payload and statement count. A pre-budget BLOB is indivisible
+// and, if larger than the step size, gets a transaction to itself.
+func reclaimStep(tx *sql.Tx, table string, floor uint64) (bool, error) {
+	const maxRows = 32
+	const maxBytes = 4 * journalPartBytes
+	rows, err := tx.Query("SELECT rowid,length(batch) FROM "+table+" WHERE seq<=? ORDER BY seq LIMIT ?", floor, maxRows)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	var ids []int64
+	var total int64
+	more := false
+	for rows.Next() {
+		var id, size int64
+		if err := rows.Scan(&id, &size); err != nil {
+			return false, err
+		}
+		if len(ids) != 0 && total+size > maxBytes {
+			more = true
+			break
+		}
+		ids = append(ids, id)
+		total += size
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil || len(ids) == 0 {
+		return false, err
+	}
+	for _, id := range ids {
+		if _, err := tx.Exec("DELETE FROM "+table+" WHERE rowid=?", id); err != nil {
+			return false, err
+		}
+	}
+	_, err = tx.Exec("UPDATE migration_budget SET retained=retained-?", total)
+	return more || len(ids) == maxRows, err
 }
 
 // Capacity checks run only at admission, outside the queue writer. Charge
