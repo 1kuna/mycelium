@@ -150,7 +150,7 @@ func (l *Leader) write(ctx context.Context, priority shared.Priority, op store.O
 // when the caller cancelled after proposal or only a receipt changed.
 func (l *Leader) commit(ctx context.Context, priority shared.Priority, op store.Operation, decide func(decision) ([]byte, error), publish func()) (shared.Reply, error) {
 	// Reserve internal receipts even before the first operation in a stream.
-	if op.Round == 0 && (strings.HasPrefix(op.ID, checkinPrefix) || strings.HasPrefix(op.ID, completePrefix) || op.ID == schedulerID) {
+	if op.Round == 0 && (strings.HasPrefix(op.ID, checkinPrefix) || strings.HasPrefix(op.ID, completePrefix) || op.ID == schedulerID || op.ID == fileCallbackID) {
 		return shared.Reply{}, fieldErr(contract.CodeRequestInvalid, "operation_id", "reserved for internal queue operations")
 	}
 	var pending *txn

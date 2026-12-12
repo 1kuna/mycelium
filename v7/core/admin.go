@@ -539,6 +539,13 @@ func atoi64(s string) int64 {
 
 func unmarshal(data []byte, v any) error { return json.Unmarshal(data, v) }
 
+func (d decision) seeFile(ref contract.FileRef) error {
+	return d.change(func(w *txn) error {
+		w.see = append(w.see, ref)
+		return nil
+	})
+}
+
 // FileReused is a sender's reuse of stored bytes in place of an upload. It
 // names them like a commit does, so their retention age starts again and a
 // sweep scanning the index keeps them. The bytes are checked outside the
@@ -562,10 +569,7 @@ func (q *Queue) FileReused(ctx context.Context, ref contract.FileRef) (bool, err
 	if err := q.fenced("file", epoch, contract.FileManifest{"file": ref}); err != nil {
 		return false, err
 	}
-	return true, q.tx(func(w *txn) error {
-		w.see = append(w.see, ref)
-		return nil
-	})
+	return true, q.local().seeFile(ref)
 }
 
 // FileStored indexes bytes the store just placed, so an upload no job ever
@@ -577,8 +581,5 @@ func (q *Queue) FileReused(ctx context.Context, ref contract.FileRef) (bool, err
 func (q *Queue) FileStored(ctx context.Context, ref contract.FileRef) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.tx(func(w *txn) error {
-		w.see = append(w.see, ref)
-		return nil
-	})
+	return q.local().seeFile(ref)
 }
