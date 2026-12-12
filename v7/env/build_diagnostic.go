@@ -66,12 +66,14 @@ func installerFailure(key string, err error, output installerOutput, lock instal
 		return err
 	}
 	logInstallerFailure(key, err, output)
+	if errors.Is(err, syscall.ENOSPC) {
+		// The host refused local allocation. Background preparation waits
+		// for headroom; ENOSPC text from a completed installer is a finding.
+		return err
+	}
 	detail := installerDiagnostic(output.tail, lock)
 	if detail == contract.BuildDiagnosticLockVersion {
 		return lock.failure(version(), err)
-	}
-	if errors.Is(err, syscall.ENOSPC) {
-		detail = contract.BuildDiagnosticDiskLimit
 	}
 	if errors.Is(err, exec.ErrNotFound) {
 		detail = contract.BuildDiagnosticMissingTool
@@ -86,7 +88,8 @@ func installerDiagnostic(output []byte, lock installerLock) string {
 	switch {
 	case lock.rejectedBy(text):
 		return contract.BuildDiagnosticLockVersion
-	case strings.Contains(text, "hash mismatch"), strings.Contains(text, "hashes do not match"):
+	case strings.Contains(text, "hash mismatch"), strings.Contains(text, "hashes do not match"),
+		strings.Contains(text, "integrity checksum failed"), strings.Contains(text, "code eintegrity"):
 		return contract.BuildDiagnosticHashMismatch
 	case strings.Contains(text, "no space left on device"), strings.Contains(text, "disk quota exceeded"):
 		return contract.BuildDiagnosticDiskLimit

@@ -164,6 +164,7 @@ func TestIsolatedInstallerDiagnostic(t *testing.T) {
 func TestIsolatedInstallerDiagnosticCodes(t *testing.T) {
 	for _, tc := range []struct{ output, code string }{
 		{"Hash mismatch for fixture", contract.BuildDiagnosticHashMismatch},
+		{"npm error code EINTEGRITY\nnpm error integrity checksum failed", contract.BuildDiagnosticHashMismatch},
 		{"error sending request for a package", contract.BuildDiagnosticNetwork},
 		{"error: command 'cc' failed: No such file or directory", contract.BuildDiagnosticMissingTool},
 		{"No space left on device", contract.BuildDiagnosticDiskLimit},

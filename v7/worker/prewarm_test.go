@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"strings"
 	"syscall"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 )
 
 type blockedBuildProbe struct {
@@ -190,6 +192,19 @@ func TestPreparationHeadroomRequiresResourceRefusal(t *testing.T) {
 				t.Fatalf("expected a retryable installer failure, got %+v", report)
 			}
 		})
+	}
+}
+
+func TestPreparationInstallerStartupENOSPCWaitsForHeadroom(t *testing.T) {
+	w := newHarness(t).w
+	w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{err: fmt.Errorf("reserve supervisor record: %w", syscall.ENOSPC)})
+	ctx, cancel := context.WithCancelCause(t.Context())
+	p := &preparation{key: "ordinary", id: "request", cancel: cancel, done: make(chan struct{})}
+	w.buildEnvironment(ctx, p, contract.EnvironmentRecipe{Key: p.key, Build: []string{"/fixture-installer"}}, 1)
+	report := w.checkin().Environments[p.key]
+	if report.PrepareID != p.id || report.State != contract.EnvironmentFailed ||
+		report.Cause != nil || report.Detail != "waiting for host or disk headroom to retry the build" {
+		t.Fatalf("startup ENOSPC spent a build retry: %+v", report)
 	}
 }
 

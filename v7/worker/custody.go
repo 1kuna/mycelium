@@ -32,6 +32,7 @@ type record struct {
 	Custody               *contract.Custody         `json:"custody,omitempty"` // set once the command started
 	ShieldsWheelCache     bool                      `json:"shields_wheel_cache,omitempty"`
 	JournalsQualification bool                      `json:"journals_qualification,omitempty"`
+	PrivateInstallerLogs  bool                      `json:"private_installer_logs,omitempty"`
 	StartedAt             time.Time                 `json:"started_at,omitempty"`
 	Setup                 time.Duration             `json:"setup"`
 	Staging               time.Duration             `json:"staging"`
@@ -481,7 +482,7 @@ func (w *worker) recover(ctx context.Context) error {
 		var proc contract.Process
 		var sp *spool
 		if rec.Result == nil {
-			if sp, err = openSpool(rec.Dirs.Root); err == nil {
+			if sp, err = openAttemptSpool(rec); err == nil {
 				// The spool holds the tree's output up to where the last
 				// worker stopped reading; the rest is in the supervisor's log.
 				if proc, err = w.cfg.Runner.Adopt(ctx, *rec.Custody, sp, sp.length()-rec.LogBase); err != nil {
@@ -509,7 +510,7 @@ func (w *worker) recover(ctx context.Context) error {
 			a.mainAt = rec.Result.StartedAt
 		}
 		if a.spool = sp; sp == nil {
-			if a.spool, err = openSpool(rec.Dirs.Root); err != nil {
+			if a.spool, err = openAttemptSpool(rec); err != nil {
 				return err
 			}
 		}

@@ -213,16 +213,22 @@ func TestForgottenMachineSendsInventoryAgain(t *testing.T) {
 	}
 }
 
-type failedInstaller struct{ contract.Runner }
+type failedInstaller struct {
+	contract.Runner
+	output string
+	err    error
+}
 
-func (failedInstaller) Start(_ context.Context, spec contract.ProcessSpec) (contract.Process, error) {
-	_, _ = io.WriteString(spec.Logs, "Hash mismatch: private installer output\n")
-	return nil, errors.New("private installer error")
+func (f failedInstaller) Start(_ context.Context, spec contract.ProcessSpec) (contract.Process, error) {
+	_, _ = io.WriteString(spec.Logs, f.output)
+	return nil, f.err
 }
 
 func TestRefusedBuildSendsOnlyPublicFindingFirst(t *testing.T) {
 	h := newHarness(t)
-	h.w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{})
+	h.w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{
+		output: "Hash mismatch: private installer output\n", err: errors.New("private installer error"),
+	})
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
 		l.Variant.Environment = &contract.EnvironmentRecipe{Build: []string{"/fixture-installer"}}
 	})}})
@@ -1023,6 +1029,11 @@ func TestRestartPublishesAdoptedExitsFinalSave(t *testing.T) {
 // before the tree (environment preparation), so the queue's log has no gap
 // and no repeat.
 func TestRestartResumesAdoptedLog(t *testing.T) {
+	t.Run("current worker", func(t *testing.T) { testRestartResumesAdoptedLog(t, false) })
+	t.Run("older worker", func(t *testing.T) { testRestartResumesAdoptedLog(t, true) })
+}
+
+func testRestartResumesAdoptedLog(t *testing.T, legacy bool) {
 	h := newHarness(t)
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
 		l.Variant.Environment = &contract.EnvironmentRecipe{}
@@ -1034,6 +1045,19 @@ func TestRestartResumesAdoptedLog(t *testing.T) {
 	}
 	live := h.runner.proc(0)
 	h.runner.adopt[ref1] = live
+	want := "environment ready\none\ntwo\n"
+	if legacy {
+		// Treat the preparation prefix as an older worker's spool, which
+		// can contain raw installer output even though the job has started.
+		h.w.mu.Lock()
+		rec := h.w.attempts[ref1].rec
+		h.w.mu.Unlock()
+		rec.PrivateInstallerLogs = false
+		if err := writeRecord(h.root, rec); err != nil {
+			t.Fatal(err)
+		}
+		want = "one\ntwo\n"
+	}
 	h.restart()
 	h.runner.mu.Lock()
 	from, logs := h.runner.adoptFrom, h.runner.adoptLogs
@@ -1048,8 +1072,47 @@ func TestRestartResumesAdoptedLog(t *testing.T) {
 	h.api.mu.Lock()
 	got := strings.Join(h.api.logs, "")
 	h.api.mu.Unlock()
-	if got != "environment ready\none\ntwo\n" {
-		t.Fatalf("logs %q", got)
+	if got != want {
+		t.Fatalf("logs %q, want %q", got, want)
+	}
+}
+
+func TestRestartReplaysPrivateAttemptWithoutLegacyInstallerLogs(t *testing.T) {
+	h := newHarness(t)
+	h.cycle()
+	l := *start(ref1, func(l *contract.Launch) {
+		l.WorkerData = contract.WorkerDataEphemeral
+		l.Variant.Environment = &contract.EnvironmentRecipe{}
+	}).Launch
+	dirs := attemptDirs(h.root, "job-1-1")
+	if err := makeDirs(dirs); err != nil {
+		t.Fatal(err)
+	}
+	const private = "private installer text from the previous worker\n"
+	logPath := filepath.Join(dirs.Root, "log")
+	if err := os.WriteFile(logPath, []byte(private), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rec := record{Ref: ref1, Session: h.w.session, Launch: l, Dirs: dirs, Granted: h.clock.Now(), PrivateData: true}
+	if err := writeRecord(h.root, rec); err != nil {
+		t.Fatal(err)
+	}
+	h.restart()
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	if data, err := os.ReadFile(logPath); err != nil || !strings.HasPrefix(string(data), private) {
+		t.Fatalf("old bytes were not preserved locally: %q, %v", data, err)
+	}
+	if _, err := io.WriteString(h.runner.spec(0).Logs, "job output\n"); err != nil {
+		t.Fatal(err)
+	}
+	h.runner.proc(0).exit(contract.Exit{Code: 0})
+	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+	h.api.mu.Lock()
+	got := strings.Join(h.api.logs, "")
+	h.api.mu.Unlock()
+	if got != "environment ready\njob output\n" {
+		t.Fatalf("uploaded logs %q", got)
 	}
 }
 

@@ -120,7 +120,8 @@ func (a *attempt) live() bool {
 // anything else so a crash at any later point leaves something to clean.
 func (w *worker) startLocked(l contract.Launch) {
 	rec := record{Ref: l.Ref, Session: w.session, Launch: l, Granted: w.clock.Now(),
-		PrivateData: l.WorkerData == contract.WorkerDataEphemeral, JournalsQualification: true, ShieldsWheelCache: w.shieldsWheelCache}
+		PrivateData: l.WorkerData == contract.WorkerDataEphemeral, JournalsQualification: true,
+		PrivateInstallerLogs: true, ShieldsWheelCache: w.shieldsWheelCache}
 	name, ok := attemptName(l.Ref)
 	if ok {
 		rec.Dirs = attemptDirs(w.cfg.Node.StateRoot, name)
@@ -291,7 +292,10 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	if err := w.cfg.Sweeper.Need(a.launchCtx, a.dirs.Root, l.Variant.MinScratch); err != nil {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "storage_full", Code: "disk_headroom"}, err)
 	}
-	sp, err := openSpool(a.dirs.Root)
+	w.mu.Lock()
+	rec := a.rec
+	w.mu.Unlock()
+	sp, err := openAttemptSpool(rec)
 	if err != nil {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}, err)
 	}
