@@ -176,16 +176,26 @@ class MacJobPoolInstallTests(unittest.TestCase):
             ledger = support / "job-retirements"
             ledger.write_text(json.dumps({"Pending": {"UID": 1108937890, "Replacement": 1073741824}}))
             command = ["bash", script, "--refresh-helper", release]
-            (root / "at" / "at.deny").write_text("other-denied-user\n")
-            for _ in range(2):
-                refresh = subprocess.run(command, env=env, text=True, capture_output=True)
-                self.assertEqual(refresh.returncode, 0, refresh.stderr)
             names = ["_myce_job_rotate_1_a", "_myce_job_rotate_1_b", "_myce_job_rotate_2_a",
                      "_myce_job_rotate_2_b", "_myce_job_slot_1073741824"]
             policy = support / "job-scheduler-policy"
+            at_deny = root / "at" / "at.deny"
+            incomplete = "\n".join(["other-denied-user", *names])
+            at_deny.write_text(incomplete)
+            refresh = subprocess.run(command, env=env, text=True, capture_output=True)
+            self.assertNotEqual(refresh.returncode, 0)
+            self.assertIn("unterminated at deny entry", refresh.stderr)
+            self.assertEqual(at_deny.read_text(), incomplete)
+            self.assertFalse(policy.exists())
+            self.assertFalse((support / "job-helper").exists())
+
+            at_deny.write_text(incomplete + "\n")
+            for _ in range(2):
+                refresh = subprocess.run(command, env=env, text=True, capture_output=True)
+                self.assertEqual(refresh.returncode, 0, refresh.stderr)
             self.assertEqual(policy.read_text().splitlines(), names)
             self.assertEqual((root / "at" / "cron.deny").read_text().split(), names)
-            self.assertEqual((root / "at" / "at.deny").read_text().split(), ["other-denied-user", *names])
+            self.assertEqual(at_deny.read_text().split(), ["other-denied-user", *names])
             self.assertEqual(roster.read_text(), "1108937890\n1108937891\n")
 
             ledger.write_text(json.dumps({"Pending": None}))

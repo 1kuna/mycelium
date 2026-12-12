@@ -26,6 +26,11 @@ deny_scheduled_work() {
     elif [[ "$kind" == cron || -e "$deny" ]]; then
         if [[ -e "$deny" ]]; then
             [[ -f "$deny" ]] || fail "unexpected $kind deny file"
+            # at ignores an unterminated final entry even if grep matches it.
+            if [[ "$kind" == at && -s "$deny" ]]; then
+                status=$(/usr/bin/tail -c 1 "$deny" | /usr/bin/wc -l)
+                [[ "$status" -eq 1 ]] || fail "unterminated at deny entry"
+            fi
             status=0
             /usr/bin/grep -Fqx "$name" "$deny" || status=$?
             [[ "$status" -le 1 ]] || fail "cannot read the $kind deny list"
