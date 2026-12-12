@@ -1,6 +1,7 @@
 import importlib.util
+import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from mycelium import llama
 
@@ -54,7 +55,10 @@ class GGUFTests(unittest.TestCase):
             kind = dict(target, platforms=[target["platform"]], memory_layout="discrete" if cards else "unified")
             pools = [dict(pool="ram", free_bytes=ram << 20, reserve_bytes=100 << 20)]
             pools.extend(dict(pool=f"xpu:{i}", free_bytes=size << 20) for i, size in enumerate(cards))
-            return dict(inventory={"kind": kind}, fresh=True, lending=True, sample={"pools": pools})
+            devices = [dict(id=f"{target['platform']}:{i}", platform=target["platform"])
+                       for i in range(len(cards) or 1)]
+            return dict(inventory={"kind": kind, "devices": devices}, fresh=True, lending=True,
+                        sample={"pools": pools})
 
         profile = [(1, 500, 100), (2, 800, 200), (4, 1200, 300)]
         mac = machine(TARGETS[0], 1599)
@@ -62,10 +66,25 @@ class GGUFTests(unittest.TestCase):
         self.assertEqual(plan(profile, [mac, xpu], TARGETS, 4), profile[1])
         self.assertEqual(plan(profile, [machine(TARGETS[0], 1600)], TARGETS, 4), profile[2])
         self.assertEqual(plan(profile, [dict(xpu, disabled="maintenance")], TARGETS, 4), profile[0])
+        xpu = machine(TARGETS[2], 600, 1400, 1400, 810, 810)
+        xpu["devices_off"] = {"xpu:0": "off"}
+        xpu["inventory"]["devices"][1]["fault"] = "unavailable"
+        self.assertEqual(plan(profile, [xpu], TARGETS, 4), profile[1])
+        mac["devices_off"] = {"metal:0": "off"}
+        self.assertEqual(plan(profile, [mac], TARGETS, 2), profile[0])
+
+    def test_second_backend_must_preserve_both_margins(self):
+        with (patch.dict(os.environ, MYCE_PLATFORM="metal", MYCE_MODEL_CHAT="weights", MYCE_SIDECAR_PORT="8000"),
+              patch.object(llama, "install"), patch.object(llama.subprocess, "run") as project,
+              patch.object(llama.os, "execv") as start):
+            for device, host in ((1536, 512), (1024, 1536)):
+                project.return_value = Mock(stdout=f"Metal {device} 0 0\nHost {host} 0 0\n")
+                with self.assertRaisesRegex(ValueError, "exceeds the admitted memory"):
+                    llama.main("serve", "model.gguf", "8192", "1", "demo", "1536", "1536")
+            start.assert_not_called()
 
     def test_runtime_digest_checked_before_unpacking(self):
         from io import BytesIO
-        import os
         with (patch.dict(os.environ, MYCE_PLATFORM="metal", MYCE_GPU_COUNT="1"),
               patch.object(llama.platform, "machine", return_value="arm64"),
               patch.object(llama.urllib.request, "urlopen", return_value=BytesIO(b"broken")),
