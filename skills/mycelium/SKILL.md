@@ -38,6 +38,8 @@ Replica capacity includes room lower-tier resumable work can yield. Allow startu
 
 Give each gateway a private, stable `--state-file`. Reuse it after a crash to reconnect ready replicas and finish interrupted releases. Serve the TLS leaf first in the certificate chain.
 
+On a gateway with [model deployment](https://github.com/1kuna/mycelium/blob/main/docs/services.md#deploy-from-a-hugging-face-link) enabled, send an authenticated `PUT /v1/deployments` with `model` (alias), `repo` (official Hugging Face GGUF URL), full commit `revision`, per-agent `context`, optional `quantization`, and either `replicas` or `slots`. Use the returned alias for chat. Check `GET /v1/deployments` for ready slots. Resize with `PUT /v1/replicas`. Zero releases the pool and removes an on-demand alias. On refusal read `error.code`, `error.available` and `error.message`.
+
 On workers with a macOS plain-job account pool, each attempt gets a fresh UID. Use declared outputs or checkpoints to pass files between attempts.
 
 Keep the job ID and submission key. After an unconfirmed submission, repeat the same command with the same key. Fix all submission findings together.

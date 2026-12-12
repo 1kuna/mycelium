@@ -107,6 +107,60 @@ before the first byte on another engine. A visible stream has the worker's
 remaining stop grace to finish. If interrupted, its connection closes so
 the client can retry the complete turn.
 
+## Deploy from a Hugging Face link
+
+Enable `--deploy-context 272000` on the gateway to accept additional aliases
+at the same origin. Set this to the configured engine's verified native
+context per slot. Its job supplies the project, supported `targets`, Python
+3.12 environment with aiohttp, and pinned `model_snapshots.chat` selection.
+An optional `--extra-job FILE --extra-slots N` adds a second measured backend
+for the same project, alias, weights and context. Give the gateway exclusive
+use of the state file, its `.extra` journal and the adjacent `.models` directory.
+Keep the same primary job, slots, origin, certificate and state file when
+enabling deployment on an existing service.
+
+Use the same HTTPS origin and caller bearer as chat. Send
+`PUT /v1/deployments` with a JSON body like this, substituting a real
+repository and full 40-character commit.
+
+```json
+{
+  "model": "chat-large",
+  "repo": "https://huggingface.co/ggml-org/MODEL-GGUF",
+  "revision": "FULL_COMMIT",
+  "quantization": "Q4_K_M",
+  "context": 272000,
+  "slots": 10
+}
+```
+
+Choose `replicas` for an exact copy count or `slots` for a minimum concurrent
+capacity. A new replica-count deployment starts with one slot per copy.
+For slot requests the worker uses llama.cpp to size a first batch. It loads
+one slot, verifies a decode and records the peak. Each additional slot
+requires room for the projection from that measured peak plus the worker
+reserve. Retries reuse completed measurements. The gateway admits additional
+copies one at a time, checks live memory before each grant and publishes
+them together. A matching configured alias reuses
+its measured profiles. The response reports `model`, `revision`, `context`,
+ready `replicas`, `slots` and `requested_replicas`. Use the alias in
+`POST /v1/chat/completions`. Read `GET /v1/deployments` for live capacity,
+and `PUT /v1/replicas` with the alias and new count to grow. Zero replicas
+unloads a model and removes an on-demand alias. The configured alias
+retains its cold-start behavior. To shrink an existing set, release it
+and request the smaller count.
+
+Use public GGUF repositories from Qwen, ggml-org or HuggingFaceTB. Omit
+`quantization` when the revision offers one eligible selection. The gateway
+accepts top-level single files and complete numbered shards with LFS digests.
+The assigned worker stages the selected files in its verified snapshot
+cache and checks the digest of its fixed llama.cpp build for Metal on
+Apple silicon, Linux CUDA on arm64 or Linux SYCL on amd64. Include a target
+only where the worker has the required driver, libraries and disk budget.
+HTTP errors include `error.code`, `error.message` and `error.available`.
+Inspect `error.quantizations` for ambiguous selections or `error.max_context`
+when the request exceeds native context.
+
 ## Native job sidecars
 
 A job can start helper processes that live and die with its attempt:
