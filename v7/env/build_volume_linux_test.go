@@ -12,16 +12,14 @@ import (
 )
 
 func TestBuildVolumeAllowsGitPackCreation(t *testing.T) {
-	if reason := buildVolumeDependencyProblem(); reason != "" {
-		t.Skip(reason)
-	}
+	requireBuildVolume(t)
 	stage := t.TempDir()
 	t.Cleanup(func() {
 		if err := removeBuildStage(stage); err != nil {
 			t.Error(err)
 		}
 	})
-	work, err := mountBuildVolume(t.Context(), stage, 96<<20)
+	work, err := mountBuildVolume(t.Context(), stage, 96<<20, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

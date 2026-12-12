@@ -124,17 +124,9 @@ func (r *Runner) IsolatesBuilds() bool {
 // Sandboxes names the confiners this host's runner uses, for the inventory.
 func Sandboxes() []string { return detectSandboxes() }
 
-func launchResource(err error) string {
-	switch {
-	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
-		return contract.CauseDiskHeadroom
-	case errors.Is(err, syscall.ENOMEM):
-		return contract.CauseMemoryHeadroom
-	case errors.Is(err, syscall.EBUSY), errors.Is(err, syscall.ETXTBSY), errors.Is(err, syscall.EAGAIN),
-		errors.Is(err, syscall.EMFILE), errors.Is(err, syscall.ENFILE):
-		return launchBusy
-	}
-	return ""
+func busyResource(err error) bool {
+	return errors.Is(err, syscall.EBUSY) || errors.Is(err, syscall.ETXTBSY) ||
+		errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE)
 }
 
 func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
@@ -179,7 +171,8 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	}
 	// Without a cgroup's CPU weight, background work runs at the platform's
 	// background priority from its first instruction, inherited by the tree.
-	p.Nice = s.Background && !g.contained()
+	p.KernelGroup = g.contained()
+	p.Nice = s.Background && !p.KernelGroup
 	if p.spoolsLogs() {
 		if info, err := os.Stat(logPath(s.Dirs.Root)); err == nil {
 			p.LogStart = info.Size() // nothing appends to it until this supervisor runs
@@ -324,14 +317,15 @@ func waitForOverlayAttachment(ctx context.Context, pipe *os.File) (io.ReadCloser
 		if err := json.Unmarshal(line, &rec); err != nil {
 			return nil, fmt.Errorf("runtime: read overlay attachment status: %w", err)
 		}
+		if cause := rec.launchCause(); cause != nil {
+			err := contract.Exit{Cause: cause}.ResourceError()
+			if err == nil {
+				err = errors.New(rec.Cause)
+			}
+			return nil, &contract.CauseError{Cause: *cause, Err: err}
+		}
 		if rec.Fault == faultOverlay {
 			return nil, fmt.Errorf("%w: %s", contract.ErrPublicViewUnavailable, rec.Cause)
-		}
-		if rec.DiskFull {
-			return nil, fmt.Errorf("runtime: overlay launch setup: %w", syscall.ENOSPC)
-		}
-		if cause := launchCause(rec.Resource); cause != nil {
-			return nil, &contract.CauseError{Cause: *cause, Err: errors.New(rec.Cause)}
 		}
 		return nil, fmt.Errorf("runtime: overlay launch setup: %s", rec.Cause)
 	}

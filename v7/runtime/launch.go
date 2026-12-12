@@ -31,6 +31,16 @@ func launchError(err error, facility string) error {
 	return err
 }
 
+func launchResource(err error) string {
+	if code := contract.HeadroomCode(err); code != "" {
+		return code
+	}
+	if busyResource(err) {
+		return launchBusy
+	}
+	return ""
+}
+
 // Only these codes cross from private OS errors or a launcher's exit
 // record to a public reason. Never copy an error string from either.
 func launchCause(code string) *contract.Cause {

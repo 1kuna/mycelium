@@ -1,19 +1,27 @@
 package core
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"mycelium/v7/api"
+	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	buildenv "mycelium/v7/env"
 	"mycelium/v7/plan"
@@ -80,9 +88,140 @@ func TestCancelKeyBeforeSubmitReservesIt(t *testing.T) {
 	}
 }
 
+func TestKeyedReplayRetriesUnavailableBinding(t *testing.T) {
+	e := newEnv(t)
+	s := spec("echo")
+	s.SubmissionKey = "lost-reply"
+	first := e.submit(s) // committed, but the submitter lost this reply
+	opts := api.Options{Token: "fixture"}
+	old := api.Handler(e.q, e.blobs, opts)
+	e.reopen()
+	current := api.Handler(e.q, e.blobs, opts)
+	// The first replay hits the old queue after its read pool closed.
+	// The client must recover against the new queue with the original key.
+	var posts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && posts.Add(1) == 1 {
+			reply := httptest.NewRecorder()
+			old.ServeHTTP(reply, r)
+			if reply.Code != http.StatusServiceUnavailable || reply.Header().Get("X-Myce-Error-Code") != "submission_unavailable" {
+				t.Errorf("unavailable binding returned %d %s", reply.Code, reply.Body)
+			}
+			w.WriteHeader(reply.Code)
+			_, _ = reply.Body.WriteTo(w)
+			return
+		}
+		current.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	c, err := client.New(client.Config{Queue: srv.URL, Token: opts.Token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayed, err := c.Submit(t.Context(), s, "")
+	if err != nil || replayed.ID != first.ID || posts.Load() != 2 {
+		t.Fatalf("replayed %q, want %q after two posts, got %d: %v", replayed.ID, first.ID, posts.Load(), err)
+	}
+	e.reopen()
+	if err := e.q.db.Read(func(tx *store.Tx) error {
+		n, err := tx.Count(store.Jobs, "")
+		if err == nil && n != 1 {
+			t.Errorf("replay left %d durable jobs", n)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if again := e.submit(s); again.ID != first.ID {
+		t.Fatalf("reopen rebound the key to %s", again.ID)
+	}
+}
+
+func TestInvalidSubmissionNeverRebinds(t *testing.T) {
+	checkInvalidSubmission(t, "/api/jobs", func(s contract.Spec) any { return s })
+}
+
+func TestCancelKeyNeverReservesAnUnreadableBinding(t *testing.T) {
+	checkInvalidSubmission(t, "/api/jobs/cancel", func(s contract.Spec) any {
+		return map[string]string{"project": s.Project, "submission_key": s.SubmissionKey}
+	})
+}
+
+func checkInvalidSubmission(t *testing.T, path string, body func(contract.Spec) any) {
+	t.Helper()
+	e := newEnv(t)
+	s := spec("echo")
+	s.SubmissionKey = "key"
+	payload, err := json.Marshal(body(s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := e.submit(s)
+	other := e.submit(spec("sleep", "100"))
+	binding := store.Submission{Project: s.Project, Key: s.SubmissionKey, Fingerprint: store.Fingerprint(s)}
+	missing, wrong := binding, binding
+	missing.Job = original.ID[:6] // a prefix is never a binding
+	wrong.Job = other.ID
+	for name, row := range map[string]any{
+		"undecodable":          "invalid",
+		"no cancellation time": binding,
+		"missing job":          missing,
+		"another job":          wrong,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := e.q.write(func(tx *store.Tx) error {
+				return tx.Put(store.Submissions, store.SubmissionID(s.Project, s.SubmissionKey), row)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			e.reopen()
+			seq := e.q.db.Seq()
+			req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(payload))
+			req.Header.Set("Authorization", "Bearer fixture")
+			reply := httptest.NewRecorder()
+			api.Handler(e.q, e.blobs, api.Options{Token: "fixture"}).ServeHTTP(reply, req)
+			if reply.Code != http.StatusInternalServerError || reply.Header().Get("X-Myce-Error-Code") != "request_failed" {
+				t.Errorf("invalid binding should fail without a retry, got %d %s", reply.Code, reply.Body)
+			}
+			e.reopen()
+			if e.q.db.Seq() != seq || e.job(original.ID).State != contract.StateQueued || e.job(other.ID).State != contract.StateQueued {
+				t.Fatal("invalid binding changed durable queue state")
+			}
+		})
+	}
+}
+
+func TestCancelResolvesOnlyAnExactOrUniqueJob(t *testing.T) {
+	e := newEnv(t)
+	other := e.submit(spec("continue"))
+	if err := e.q.write(func(tx *store.Tx) error {
+		for _, id := range []string{"job", "job-long"} {
+			if err := tx.PutJob(&store.Job{ID: id, Spec: spec("done"), State: contract.StateSucceeded, FinishedAt: &t0}); err != nil {
+				return err
+			}
+		}
+		return tx.Put(store.Jobs, "bad", store.Job{ID: other.ID}, "p", 0, 0)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.q.Cancel(e.ctx, "jo"); code(err) != contract.CodeJobAmbiguous {
+		t.Fatalf("ambiguous prefix: %v", err)
+	}
+	for input, want := range map[string]string{"job": "job", "job-l": "job-long"} {
+		if c, err := e.q.Cancel(e.ctx, input); err != nil || c.JobID == nil || *c.JobID != want {
+			t.Fatalf("cancel %q: %+v %v", input, c, err)
+		}
+	}
+	if _, err := e.q.Cancel(e.ctx, "bad"); err == nil || e.job(other.ID).State != contract.StateQueued {
+		t.Fatal("a mismatched job row redirected cancellation")
+	}
+}
+
 func TestCancelRunningStaysPendingUntilExactRelease(t *testing.T) {
 	e := newEnv(t)
-	j := e.submit(spec("sleep", "100"))
+	s := spec("sleep", "100")
+	s.SubmissionKey = "cancel"
+	j := e.submit(s)
 	r := e.start("m1", "s1")
 	c, err := e.q.Cancel(e.ctx, j.ID[:6])
 	if err != nil || !c.WillNotRun || *c.Release != "pending" || c.State != string(contract.StateStopping) {
@@ -90,6 +229,13 @@ func TestCancelRunningStaysPendingUntilExactRelease(t *testing.T) {
 	}
 	if d := find(e.checkin("m1", "s1", running(r)), contract.ActStop); d == nil || d.Cause != contract.StopCancel {
 		t.Fatalf("no cancel stop directive")
+	}
+	e.reopen()
+	before := e.job(j.ID)
+	again, err := e.q.CancelKey(e.ctx, s.Project, s.SubmissionKey)
+	if err != nil || again.JobID == nil || *again.JobID != j.ID || *again.Release != "pending" ||
+		!again.AcknowledgedAt.Equal(*c.AcknowledgedAt) || e.job(j.ID).Revision != before.Revision {
+		t.Fatalf("repeat by key changed the cancellation: %+v %v", again, err)
 	}
 	e.clock.Advance(time.Hour) // elapsed time never confirms release
 	e.checkin("m1", "s1", running(r))
@@ -194,6 +340,36 @@ func TestPlannedStopsChargeNothing(t *testing.T) {
 	if e.stored(j.ID).PlannedStops != 4 {
 		t.Fatal("planned stops not counted for the two-stop guard")
 	}
+}
+
+func TestScarceYieldSurvivesRestart(t *testing.T) {
+	e := newEnv(t)
+	e.submit(spec("portable"))
+	ref := e.start("m1", "s1")
+	e.planner.stop(contract.Stop{Ref: ref, Cause: contract.StopYield, For: "waiter", Grace: time.Minute})
+	e.tick()
+	if d := find(e.checkin("m1", "s1", running(ref)), contract.ActStop); d == nil || d.Cause != contract.StopYield {
+		t.Fatalf("missing yield directive: %+v", d)
+	}
+	// Hold new grants until we have inspected both snapshots.
+	if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true}); err != nil {
+		t.Fatal(err)
+	}
+	e.checkin("m1", "s1", contract.AttemptReport{Ref: ref, Phase: contract.PhaseReleased, Started: true, StartedAt: &t0})
+	check := func(want string) {
+		t.Helper()
+		e.q.mu.Lock()
+		s := e.q.snapshot()
+		e.q.mu.Unlock()
+		if got := s.Jobs[0].YieldTo; got != want {
+			t.Fatalf("yielded to %q, want %q", got, want)
+		}
+	}
+	check("waiter")
+	e.reopen()
+	check("waiter")
+	e.start("m2", "s2")
+	check("")
 }
 
 func TestGiveUpAtAndStartByFailVisibly(t *testing.T) {
@@ -700,9 +876,14 @@ func TestEnvironmentBuildHostFailureRoutesElsewhere(t *testing.T) {
 	}
 }
 
-func TestEnvironmentHeadroomRefusalKeepsRetryBudget(t *testing.T) {
-	for _, code := range []string{contract.CauseDiskHeadroom, contract.CauseMemoryHeadroom} {
-		t.Run(code, func(t *testing.T) {
+func TestHeadroomRefusalKeepsRetryBudget(t *testing.T) {
+	for _, cause := range []*contract.Cause{
+		{Operation: "environment", Class: "host", Code: contract.CauseDiskHeadroom, Reason: "waiting for host headroom"},
+		{Operation: "environment", Class: "host", Code: contract.CauseMemoryHeadroom, Reason: "waiting for host headroom"},
+		// The worker's scratch-space check runs before it has an attempt spool.
+		{Operation: "staging", Class: "storage_full", Code: contract.CauseDiskHeadroom},
+	} {
+		t.Run(cause.Operation+"/"+cause.Code, func(t *testing.T) {
 			e := newEnv(t)
 			e.cfg.Planner = plan.New()
 			e.reopen()
@@ -715,7 +896,6 @@ func TestEnvironmentHeadroomRefusalKeepsRetryBudget(t *testing.T) {
 			if st == nil {
 				t.Fatal("machine was not offered the job")
 			}
-			cause := &contract.Cause{Operation: "environment", Class: "host", Code: code, Reason: "waiting for host headroom"}
 			reply := e.checkin("m1", "s1", contract.AttemptReport{Ref: st.Ref, Phase: contract.PhaseRefused, Cause: cause})
 			if retry := find(reply, contract.ActStart); retry != nil {
 				t.Fatalf("immediately retried on the machine waiting for headroom: %+v", retry)
@@ -726,7 +906,7 @@ func TestEnvironmentHeadroomRefusalKeepsRetryBudget(t *testing.T) {
 				t.Fatalf("headroom refusal state %s, retries %d, losses %d, starts %d, cause %+v",
 					got.State, got.InfrastructureRetries, got.Losses, got.Starts, got.ExecutionCause)
 			}
-			if code == contract.CauseMemoryHeadroom {
+			if cause.Code == contract.CauseMemoryHeadroom {
 				e.checkin("m2", "s2")
 				e.tick()
 				if retry := find(e.checkin("m2", "s2"), contract.ActStart); retry == nil || retry.Ref.Job != j.ID {
@@ -735,8 +915,15 @@ func TestEnvironmentHeadroomRefusalKeepsRetryBudget(t *testing.T) {
 				return
 			}
 			e.reopen()
+			e.checkin("m1", "s1")
+			e.tick()
 			if retry := find(e.checkin("m1", "s1"), contract.ActStart); retry != nil {
 				t.Fatal("the headroom wait did not survive a queue restart")
+			}
+			got = e.job(j.ID)
+			if got.ExecutionCause == nil || *got.ExecutionCause != *cause || got.Hold == nil || got.Hold.Scope != "m1" ||
+				!strings.Contains(got.Hold.Detail, cmp.Or(cause.Reason, cause.Code)) || e.lastObs().Outcome != contract.OutcomePlanned {
+				t.Fatalf("after restart: cause %+v, hold %+v, observation %s", got.ExecutionCause, got.Hold, e.lastObs().Outcome)
 			}
 			e.clock.Advance(contract.EnvironmentRetryDelay)
 			e.checkin("m1", "s1")
@@ -1009,6 +1196,81 @@ func TestPreviousWorkerCanStillPrewarmUnchangedRecipe(t *testing.T) {
 	e.tick()
 	if st := find(check("unchanged"), contract.ActStart); st == nil || st.Ref.Job != j.ID {
 		t.Fatalf("unchanged cache did not become startable on the previous worker: %+v", st)
+	}
+}
+
+func TestIsolatedPreparationAdmissionUsesRecipeAndMeasuredDisk(t *testing.T) {
+	const gib = 1 << 30
+	for _, tc := range []struct {
+		name     string
+		estimate uint64
+	}{
+		{name: "small"},
+		{name: "large", estimate: 5 * gib},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.cfg.Planner = plan.New()
+			e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+				return []contract.Variant{{
+					Target: contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}, CPUCores: 1,
+					Environment: &contract.EnvironmentRecipe{Key: "ordinary", ImageKey: "isolated", StagingEstimate: tc.estimate},
+				}}, nil
+			}
+			e.reopen()
+			inv := inventory
+			inv.Kind.OS, inv.Kind.Arch = "darwin", "arm64"
+			inv.WheelImages, inv.IsolatedEnvironmentBuilds = true, "ready"
+			req := contract.Checkin{Machine: "mac", Session: "session", Inventory: &inv, Prewarm: true,
+				PrewarmReceipts: true, BuildStaging: map[string]uint64{},
+				Sample: contract.Sample{FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 * gib}},
+					Disk: []contract.DiskVolume{{ID: "root", TotalBytes: 256 * gib, FreeBytes: 48 * gib, FloorBytes: 40 * gib}}}}
+			check := func() contract.CheckinReply {
+				t.Helper()
+				req.Sample.At = e.clock.Now()
+				r, err := e.q.Checkin(e.ctx, req)
+				if err != nil || find(r, contract.ActStart) != nil {
+					t.Fatalf("expected background preparation, got %+v, %v", r, err)
+				}
+				return r
+			}
+			check()
+			s := spec("x")
+			s.WorkerData = contract.WorkerDataEphemeral
+			j := e.submit(s)
+			e.tick()
+			reply := check()
+			if tc.estimate == 0 {
+				if reply.PrepareID == "" || reply.PrepareKey != "isolated" {
+					t.Fatalf("small recipe did not get a build receipt with 8 GiB above the floor: %+v", reply)
+				}
+				retry := e.clock.Now().Add(time.Minute)
+				req.BuildStaging = map[string]uint64{"isolated": 5 * gib}
+				req.Environments = map[string]contract.EnvironmentPreparation{"isolated": {
+					State: contract.EnvironmentFailed, PrepareID: reply.PrepareID, RetryAt: &retry,
+					Cause: &contract.Cause{Operation: "environment", Class: contract.BuildReservationGrew,
+						Code: contract.CauseEnvironmentBuildFailed, DetailCode: contract.BuildDiagnosticDiskLimit},
+				}}
+				check()
+				e.tick()
+				reply = check()
+			}
+			if reply.PrepareID != "" || reply.DiskNeed["root"] != 10*gib {
+				t.Fatalf("large reservation should wait for disk: %+v", reply)
+			}
+			got := e.job(j.ID)
+			want := fmt.Sprintf("waiting for disk headroom (%d bytes needed, %d bytes available above the floor)", 10*gib, 8*gib)
+			if got.Losses != 0 || got.EnvironmentPreparation == nil || got.EnvironmentPreparation.Detail != want {
+				t.Fatalf("expected byte counts and no infrastructure loss, got %+v", got)
+			}
+			e.clock.Advance(time.Minute)
+			req.Sample.Disk[0].FreeBytes = 50 * gib
+			check()
+			e.tick()
+			if r := check(); r.PrepareID == "" || r.PrepareKey != "isolated" {
+				t.Fatalf("build did not get an offer once its reservation fit: %+v", r)
+			}
+		})
 	}
 }
 
@@ -1356,6 +1618,38 @@ func TestSweptFilesInAWorkerReportAreUploadedAgain(t *testing.T) {
 	e.blobs.add(ref(7))
 	if err := result(); err != nil || e.job(r.Job).State != contract.StateSucceeded {
 		t.Fatalf("result uploaded again: %v", err)
+	}
+}
+
+func TestWaitDistinguishesUnavailableAndInvalidRows(t *testing.T) {
+	e := newEnv(t)
+	opts := api.Options{Token: "fixture"}
+	old := api.Handler(e.q, e.blobs, opts)
+	e.reopen()
+	if err := e.q.write(func(tx *store.Tx) error {
+		return tx.Put(store.Jobs, "bad", "invalid job row", "p", 0, 0)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	current := api.Handler(e.q, e.blobs, opts)
+	for _, tc := range []struct {
+		handler http.Handler
+		body    string
+		status  int
+		code    string
+	}{
+		{old, `{"ids":["job"],"seconds":25}`, 503, "status_unavailable"}, // closed subscription
+		{old, `{"ids":["job"]}`, 503, "status_unavailable"},              // closed read pool
+		{current, `{"ids":["bad"],"seconds":25}`, 500, "request_failed"},
+		{current, `{"ids":["missing"]}`, 404, contract.CodeJobUnknown},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/wait", strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer fixture")
+		reply := httptest.NewRecorder()
+		tc.handler.ServeHTTP(reply, req)
+		if reply.Code != tc.status || reply.Header().Get("X-Myce-Error-Code") != tc.code {
+			t.Errorf("wait %s: got %d %s, want %d %s", tc.body, reply.Code, reply.Body, tc.status, tc.code)
+		}
 	}
 }
 

@@ -14,12 +14,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"mycelium/v7/confine"
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
+	"mycelium/v7/files"
 	"mycelium/v7/procenv"
 )
 
@@ -135,21 +135,19 @@ func (w *worker) startLocked(l contract.Launch) {
 	w.owners.generation++
 	w.owners.paired = false
 	w.attempts[l.Ref] = a
-	if !ok {
-		a.phase, a.cause = contract.PhaseRefused, &contract.Cause{Operation: "start", Class: "host", Code: "attempt_identity_invalid"}
-		w.wg.Add(1)
-		go w.awaitAndEnd(a)
-		return
-	}
-	if err := writeRecord(w.cfg.Node.StateRoot, rec); err != nil {
-		log.Printf("worker: %s: custody record: %v", name, err)
-		a.phase, a.cause = contract.PhaseRefused, &contract.Cause{Operation: "start", Class: "host", Code: "custody_unwritable"}
-		w.wg.Add(1)
-		go w.awaitAndEnd(a)
-		return
-	}
 	w.wg.Add(1)
-	go w.life(a)
+	if !ok {
+		a.cause = &contract.Cause{Operation: "start", Class: "host", Code: "attempt_identity_invalid"}
+	} else if err := writeRecord(w.cfg.Node.StateRoot, rec); err != nil {
+		log.Printf("worker: %s: custody record: %v", name, err)
+		cause := &contract.Cause{Operation: "start", Class: "host", Code: "custody_unwritable"}
+		a.cause = cmp.Or(cause.Headroom(err), cause)
+	} else {
+		go w.life(a)
+		return
+	}
+	a.phase = contract.PhaseRefused
+	go w.awaitAndEnd(a)
 }
 
 // life is the attempt's whole path: launch, run, settle, deliver, release,
@@ -295,7 +293,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	if err := makeDirs(a.dirs); err != nil {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}, err)
 	}
-	if err := w.cfg.Sweeper.Need(a.launchCtx, a.dirs.Root, l.Variant.MinScratch); err != nil {
+	if err := files.CheckHeadroom(a.launchCtx, w.cfg.Sweeper, a.dirs.Root, l.Variant.MinScratch); err != nil {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "storage_full", Code: contract.CauseDiskHeadroom}, err)
 	}
 	w.mu.Lock()
@@ -546,6 +544,9 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	if res, stopped := w.interrupted(a); stopped {
 		return res
 	}
+	if pressure := cause.Headroom(err); pressure != nil {
+		cause = pressure
+	}
 	if err != nil {
 		if cause.Operation == "environment" {
 			log.Printf("worker: %v: %s: %s; error: %.1024q", a.ref, cause.Code, cause.DetailCode, environmentErrorText(err))
@@ -688,6 +689,15 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		code := exit.Code
 		res.ExitCode = &code
 	}
+	if stop == nil && exit.OOM {
+		// A kernel kill between samples can leave a zero reading. Keep
+		// the high-water for the next grant regardless of who owned the limit.
+		peak := res.Peaks["ram"]
+		peak.Expected = a.launch.Expected["ram"]
+		peak.Bytes, peak.Killed = max(peak.Bytes, exit.RAMPeak), true
+		peak.OverE = peak.Bytes > peak.Expected
+		res.Peaks["ram"] = peak
+	}
 	switch {
 	case stop != nil:
 		res.Outcome, res.Cause = stop.outcome(res.Peaks)
@@ -695,15 +705,12 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		if stop.cause == contract.StopMemory {
 			res.MemoryStopAt = w.clock.Now()
 		}
-	case exit.OOM:
+	case exit.MemoryLimitHit:
+		// The cap applies to the whole tree, including sidecar readiness.
 		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "memory_killed"}
-		peak := res.Peaks["ram"]
-		// A kill between two samples leaves the sampled peak short of what
-		// was charged, even zero; the kernel's own high-water is the rest.
-		peak.Expected = a.launch.Expected["ram"]
-		peak.Bytes, peak.Killed = max(peak.Bytes, exit.RAMPeak), true
-		peak.OverE = peak.Bytes > peak.Expected
-		res.Peaks["ram"] = peak
+	case exit.DiskFull || exit.OOM:
+		launch := contract.Cause{Operation: "launch", Class: "host"}
+		res.Outcome, res.Cause = contract.OutcomeHostFault, launch.Headroom(exit.ResourceError())
 	case exit.Cause != nil:
 		res.Outcome, res.Cause = contract.OutcomeJobFault, exit.Cause
 		if exit.Cause.Class == "host" {
@@ -1207,20 +1214,9 @@ func environmentFailure(cause *contract.Cause, err error) *contract.Cause {
 }
 
 func environmentHeadroom(cause *contract.Cause, err error) *contract.Cause {
-	// A completed build failure can be joined with a cleanup error.
-	if cause.Code == contract.CauseEnvironmentBuildFailed && cause.DetailCode != "" {
-		return nil
-	}
-	switch {
-	case errors.Is(err, syscall.ENOSPC) || cause.Class == "storage_full":
-		return &contract.Cause{Operation: "environment", Class: "storage_full", Code: contract.CauseDiskHeadroom,
-			Reason: "waiting for disk headroom to prepare the environment"}
-	case errors.Is(err, syscall.ENOMEM):
-		return &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseMemoryHeadroom,
-			Reason: "waiting for RAM headroom to prepare the environment"}
-	default:
-		return nil
-	}
+	c := *cause
+	c.Operation = "environment"
+	return c.Headroom(err)
 }
 
 func environmentErrorText(err error) string {

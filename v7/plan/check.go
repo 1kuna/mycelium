@@ -143,7 +143,7 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 				fail("job %s has no history but starts on %s/%d, not the tie order's %s/%d", id, r.m.v.ID, r.vi, first.m.v.ID, first.vi)
 			}
 		}
-		p.take(j, r, st.Devices)
+		p.take(r, st.Devices)
 		return
 	}
 	if rsn.Code != contract.ReasonFasterElsewhere && rsn.Code != contract.ReasonProjectLimit {

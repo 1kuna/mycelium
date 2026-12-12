@@ -37,7 +37,7 @@ func Deliver(ctx context.Context, q contract.Queue, hook string, allow []string,
 		q: q, dest: parseAllow(allow), clock: clock,
 		active: map[receiverKey]string{}, changed: make(chan struct{}, 1),
 	}
-	seq := q.WebhookSequence()
+	seq := q.EventSequence()
 	events, err := q.Events(ctx, seq)
 	if err != nil {
 		return err

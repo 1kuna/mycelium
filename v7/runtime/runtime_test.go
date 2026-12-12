@@ -251,14 +251,22 @@ func TestKillDuringForks(t *testing.T) {
 // Main's exit ends the attempt even when a background child lives on: the
 // exit is recorded and the child is killed with the tree.
 func TestMainExitEndsAttemptWithBackgroundChild(t *testing.T) {
-	s := spec(t, `sleep 300 & echo $! > bg; exit 4`)
+	s := spec(t, `
+sleep 300 & echo $! > bg
+perl -e 'use POSIX; if (fork()==0) { POSIX::setsid(); open F, ">>bg"; print F "$$\n"; close F; sleep 12 }'
+while [ "$(wc -l < bg)" -lt 2 ]; do sleep 0.01; done
+exit 4`)
 	e := waitExitOf(t, start(t, New(Config{}), s), 10*time.Second)
 	if e.Code != 4 {
 		t.Fatalf("exit %+v", e)
 	}
-	for _, pid := range readPids(t, filepath.Join(s.Dirs.Work, "bg")) {
+	pids := readPids(t, filepath.Join(s.Dirs.Work, "bg"))
+	if len(pids) != 2 {
+		t.Fatalf("expected an ordinary child and a detached child: %v", pids)
+	}
+	for _, pid := range pids {
 		if alive(pid) {
-			t.Fatalf("background child %d survived", pid)
+			t.Errorf("background child %d survived", pid)
 		}
 	}
 }
@@ -600,6 +608,48 @@ func TestOverlayStartupPreservesSupervisorDiskFull(t *testing.T) {
 			if err == nil || errors.Is(err, syscall.ENOSPC) != diskFull || errors.Is(err, contract.ErrPublicViewUnavailable) {
 				t.Fatalf("overlay setup error %v, want typed ENOSPC %t", err, diskFull)
 			}
+			var failure *contract.CauseError
+			if diskFull && (!errors.As(err, &failure) || failure.Cause.Code != contract.CauseDiskHeadroom || failure.Cause.Class != "host") {
+				t.Fatalf("lost the supervisor's disk refusal at overlay setup: %v", err)
+			}
+			if got := rec.cause(); diskFull != (got.Code == contract.CauseDiskHeadroom) {
+				t.Fatalf("adopted supervisor exit: %+v", got)
+			}
+		})
+	}
+}
+
+// A host resource refusal must survive the attachment handshake. Treating it
+// as an unavailable view would send the worker into another preparation.
+func TestOverlayResourcePrecedesViewFailure(t *testing.T) {
+	for _, tc := range []struct {
+		code string
+		err  error
+	}{
+		{contract.CauseDiskHeadroom, syscall.ENOSPC},
+		{contract.CauseMemoryHeadroom, syscall.ENOMEM},
+		{launchBusy, nil},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			exits, supervisor, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer exits.Close()
+			defer supervisor.Close()
+			rec := exitRecord{Fault: faultOverlay, Resource: tc.code, Cause: "private diagnostic"}
+			if err := json.NewEncoder(supervisor).Encode(rec); err != nil {
+				t.Fatal(err)
+			}
+			_, err = waitForOverlayAttachment(t.Context(), exits)
+			var failure *contract.CauseError
+			if !errors.As(err, &failure) || failure.Cause.Code != tc.code || failure.Cause.Class != "host" ||
+				strings.Contains(failure.Cause.Reason, rec.Cause) || errors.Is(err, contract.ErrPublicViewUnavailable) {
+				t.Fatalf("lost attachment resource: %v", err)
+			}
+			if tc.err != nil && !errors.Is(err, tc.err) {
+				t.Fatalf("lost %v: %v", tc.err, err)
+			}
 		})
 	}
 }
@@ -730,7 +780,7 @@ func TestMemoryCapKillsAsOOM(t *testing.T) {
 	s := spec(t, `perl -e '$x = "a" x (64*1024*1024); sleep 30'`)
 	s.MemoryLimit = 16 << 20
 	e := waitExitOf(t, start(t, New(Config{}), s), 20*time.Second)
-	if !e.OOM || e.RAMPeak <= s.MemoryLimit {
+	if !e.OOM || !e.MemoryLimitHit || e.RAMPeak <= s.MemoryLimit {
 		t.Fatalf("exit %+v", e)
 	}
 }

@@ -1,22 +1,19 @@
 #!/usr/bin/env python3
-"""Select changed Go packages and the v7 consumer and worker canaries."""
+"""Select changed Go packages, plus canaries for the quick gate."""
 
+import json
+import os
 import pathlib
+import re
 import subprocess
 import sys
 
 
-def output(*args):
-    return subprocess.check_output(args, text=True).splitlines()
+def output(*args, env=None):
+    return subprocess.check_output(args, text=True, env=env).splitlines()
 
 
-def select(base):
-    ancestor, = output("git", "merge-base", "HEAD", base)
-    paths = set(output("git", "diff", "--name-only", ancestor))
-    paths.update(output("git", "ls-files", "--others", "--exclude-standard"))
-
-    packages = set(output("go", "list", "-f", "{{.ImportPath}}", "./..."))
-    packages = {name.removeprefix("mycelium/") for name in packages}
+def affected_packages(paths: set[str], packages: set[str]) -> set[str]:
     changed = set()
     for path in paths:
         for directory in pathlib.PurePosixPath(path).parents:
@@ -29,13 +26,60 @@ def select(base):
         changed.update(("skills", "v7/cli"))
     if any(path.startswith(("docs/schemas/", "v7/contract/pinned/")) for path in paths):
         changed.update(("v7/api", "v7/contract", "v7/scenario"))
+    return changed & packages
+
+
+def test_files(target):
+    env = dict(os.environ, GOOS=target, GOARCH="amd64" if target == "windows" else "arm64",
+               CGO_ENABLED="1" if target == "darwin" else "0")
+    template = '{{.ImportPath}} {{join .TestGoFiles " "}} {{join .XTestGoFiles " "}}'
+    packages = {}
+    for line in output("go", "list", "-f", template, "./...", env=env):
+        name, *files = line.split()
+        packages[name.removeprefix("mycelium/")] = set(files)
+    if not packages:
+        raise ValueError(f"go list reported no packages for {target}")
+    return packages
+
+
+def release_packages(version: str):
+    """Run common tests on the signer and Linux-specific tests on Linux."""
+    darwin, linux = test_files("darwin"), test_files("linux")
+    changed = set(darwin) | set(linux)
+    commit = version.rpartition("-g")[2]
+    if re.fullmatch("[0-9a-f]{7,40}", commit) and subprocess.run(
+            ["git", "cat-file", "-e", commit + "^{commit}"], capture_output=True).returncode == 0:
+        paths = output("git", "diff", "--name-only", "--no-renames", commit, "HEAD")
+        changed = affected_packages(set(paths), changed)
+    selected = {"darwin": [], "linux": {}, "windows": [], "no_tests": []}
+    for name in sorted(changed):
+        local, remote = darwin.get(name, set()), linux.get(name, set())
+        if local:
+            selected["darwin"].append("./" + name)
+        if remote - local:
+            selected["linux"]["./" + name] = sorted(remote - local)
+        if not local and not remote:
+            if not any(pathlib.Path(name).glob("*_test.go")):
+                selected["no_tests"].append("./" + name)
+            elif test_files("windows").get(name):
+                selected["windows"].append("./" + name)
+            else:
+                raise ValueError(f"{name} has tests but none build on a release platform")
+    return selected
+
+
+def select(base):
+    ancestor, = output("git", "merge-base", "HEAD", base)
+    paths = set(output("git", "diff", "--name-only", "--no-renames", ancestor))
+    paths.update(output("git", "ls-files", "--others", "--exclude-standard"))
 
     selection = {
         "skills": ".",
         "v7/plan": ".",
         "v7/scenario": "^(TestPlacement|TestRestart|TestScenarioWorker|TestWait|TestJobRepliesSatisfyPinnedSchemas)$",
     }
-    for package in changed & packages:
+    packages = output("go", "list", "-f", "{{.ImportPath}}", "./...")
+    for package in affected_packages(paths, {name.removeprefix("mycelium/") for name in packages}):
         selection[package] = "."
     if any(path.startswith(("clients/python/", "skills/")) for path in paths):
         selection["@python-client"] = "."
@@ -43,5 +87,8 @@ def select(base):
 
 
 if __name__ == "__main__":
-    for package, pattern in select(sys.argv[1]):
-        print(f"{package}\t{pattern}")
+    if sys.argv[1] == "--release":
+        print(json.dumps(release_packages(sys.argv[2])))
+    else:
+        for package, pattern in select(sys.argv[1]):
+            print(f"{package}\t{pattern}")

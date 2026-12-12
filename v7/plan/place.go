@@ -35,6 +35,7 @@ func (p *pass) place(j *job) {
 		return
 	}
 	p.blockedHere(j, routes)
+	only := onlyCapableMachine(routes)
 	routes = preferIsolatedRoutes(routes)
 	open := gateShared(routes)
 	var cold []*route
@@ -70,12 +71,8 @@ func (p *pass) place(j *job) {
 	if len(cold) > 0 && !slices.ContainsFunc(open, (*route).startable) {
 		preparing = p.prewarm(j, cold)
 	}
-	if limit, ok := p.s.Policy.Limits[j.v.Project]; ok && p.running[j.v.Project] >= limit {
-		p.out.Reasons[id] = p.reason(contract.ReasonProjectLimit, "", nil, fmt.Sprintf("%d running", limit))
-		return
-	}
-	if limit := j.v.GroupLimit; limit > 0 && p.group[j.v.Group] >= limit {
-		p.out.Reasons[id] = p.reason(contract.ReasonProjectLimit, "", nil, fmt.Sprintf("fan-out max_concurrency %d", limit))
+	if limit := p.limit(j); limit != "" {
+		p.out.Reasons[id] = p.reason(contract.ReasonProjectLimit, "", nil, limit)
 		return
 	}
 	var now, wait, fenced []*route
@@ -103,7 +100,7 @@ func (p *pass) place(j *job) {
 		p.start(j, b, why)
 		return
 	}
-	if p.makeRoom(j, routes, open, wait) {
+	if p.makeRoom(j, routes, wait, only) {
 		return
 	}
 	if len(wait) > 0 {
@@ -156,6 +153,16 @@ func (p *pass) place(j *job) {
 			break
 		}
 	}
+}
+
+func (p *pass) limit(j *job) string {
+	if limit, ok := p.s.Policy.Limits[j.v.Project]; ok && p.running[j.v.Project] >= limit {
+		return fmt.Sprintf("%d running", limit)
+	}
+	if limit := j.v.GroupLimit; limit > 0 && p.group[j.v.Group] >= limit {
+		return fmt.Sprintf("fan-out max_concurrency %d", limit)
+	}
+	return ""
 }
 
 // ruledEverywhere reports a job every machine rules out, with what rules it
@@ -253,10 +260,10 @@ func (p *pass) start(j *job, r *route, why string) {
 	if placement := r.placement(nil); placement != "" {
 		why = placement + "; " + why
 	}
-	p.take(j, r, cards)
+	h := p.take(r, cards)
 	expected := map[string]uint64{}
 	sources := map[string]contract.MemorySource{}
-	for name, n := range r.need(cards) {
+	for name, n := range h.commit {
 		expected[name] = uint64(n)
 		source := r.est.CardSource
 		switch {
@@ -382,8 +389,7 @@ func gib(b int64) string { return fmt.Sprintf("%.1f GiB", float64(b)/(1<<30)) }
 // lower-ranked work; and portable work leaves the one machine that can run
 // a waiting job (MY-18, MY-26). It prefers the host whose release costs
 // least, and counts attempts still within their release forecast as room on its way.
-func (p *pass) makeRoom(j *job, routes, open, wait []*route) bool {
-	onlyOne := p.machinesFor(j) == 1
+func (p *pass) makeRoom(j *job, routes, wait []*route, only *machine) bool {
 	type option struct {
 		r       *route
 		victims []*holder
@@ -392,15 +398,17 @@ func (p *pass) makeRoom(j *job, routes, open, wait []*route) bool {
 	}
 	var best *option
 	pending := (*holder).releasing
-	for _, r := range open {
-		if r.fence != nil || r.startable() {
-			continue
-		}
-		var cands []*holder
-		var causes []contract.StopCause
-		for _, h := range r.m.holders {
-			if c, ok := p.cause(j, h, onlyOne); ok {
-				cands, causes = append(cands, h), append(causes, c)
+	var on *machine
+	var cands []*holder
+	var causes []contract.StopCause
+	for _, r := range wait {
+		// Variants on a machine share the same prospective victims.
+		if on != r.m {
+			on, cands, causes = r.m, nil, nil
+			for _, h := range on.holders {
+				if c, ok := p.cause(j, h, on == only); ok {
+					cands, causes = append(cands, h), append(causes, c)
+				}
 			}
 		}
 		var victims []*holder
@@ -416,7 +424,7 @@ func (p *pass) makeRoom(j *job, routes, open, wait []*route) bool {
 		o := &option{r: r, victims: victims}
 		for _, h := range victims {
 			o.causes = append(o.causes, causes[slices.Index(cands, h)])
-			o.cost += p.moveCost(h)
+			o.cost += p.moveCost(h.job.v, h.a.Machine)
 		}
 		if !preemptsLower(j.v.Class) && slices.ContainsFunc(o.victims, func(h *holder) bool { return !h.backfill }) && !p.worthMoving(j, wait, o.cost) {
 			continue
@@ -485,8 +493,7 @@ func overdueRoute(r *route) bool {
 		if live < r.width {
 			return false
 		}
-		_, ok := m.fitAfterHostRAM(r, g)
-		return ok
+		return m.fitsAfterHostRAM(r, g) && m.hasCards(r, g)
 	}
 	_, ok := m.fit(r, g)
 	return ok
@@ -500,25 +507,49 @@ func (p *pass) worthMoving(j *job, wait []*route, cost time.Duration) bool {
 		return false
 	}
 	for _, r := range wait {
-		if r.fence == nil && r.known && r.start.Sub(p.now) <= cost {
+		if r.known && r.start.Sub(p.now) <= cost {
 			return false
 		}
 	}
 	return true
 }
 
-// machinesFor counts the machines that don't rule a job out.
-func (p *pass) machinesFor(j *job) int {
-	n := 0
-	for _, m := range p.machines {
-		for vi := range j.v.Variants {
-			if ruleOut(j.v, &j.v.Variants[vi], m) == "" {
-				n++
-				break
-			}
+// A scarce machine is the only one that can fit the job's requirements.
+// Temporary holds and recipe preferences do not make a machine unique.
+func onlyCapableMachine(routes []*route) *machine {
+	var only *machine
+	for _, r := range routes {
+		if r.ruled != "" {
+			continue
 		}
+		if only != nil && only != r.m {
+			return nil
+		}
+		only = r.m
 	}
-	return n
+	return only
+}
+
+// Only the displaced job owes room to the waiter. Keep their ordinary
+// rank everywhere else and let them share the machine if both fit.
+func (p *pass) yieldFence(waiter *job) *fence {
+	if waiter == nil || waiter.v.State != contract.StateQueued || waiter.v.Running != nil || waiter.started != nil ||
+		!waiter.v.Ready || waiter.v.Reason != nil || p.limit(waiter) != "" {
+		return nil
+	}
+	options := p.placementRoutes(waiter)
+	only := onlyCapableMachine(options)
+	for _, next := range options {
+		if next.m != only || !next.open() || next.missing != nil || next.fence != nil {
+			continue
+		}
+		// Other holders from the same move can still be releasing.
+		if !only.fitsHost(next, (*holder).releasing) || !only.hasCards(next, (*holder).releasing) {
+			continue
+		}
+		return only.fenceFor(next, p.now, false, (*holder).releasing)
+	}
+	return nil
 }
 
 // preemptsLower reports classes whose tier immediately makes room over lower
@@ -558,57 +589,42 @@ func (p *pass) cause(j *job, h *holder, onlyOne bool) (contract.StopCause, bool)
 // guarded is the one guard: after two planned stops a job runs at least its
 // measured move cost before another priority stop.
 func (p *pass) guarded(h *holder) bool {
-	return h.job.v.PlannedStops >= 2 && p.now.Sub(h.a.StartedAt) < p.moveCost(h)
+	return h.job.v.PlannedStops >= 2 && p.now.Sub(h.a.StartedAt) < p.moveCost(h.job.v, h.a.Machine)
 }
 
-// routeMoveCost is the save plus cheapest known setup elsewhere for a route
-// considering movable backfill.
-func (p *pass) routeMoveCost(r *route) time.Duration {
-	save := p.saveTime(r.j.v, r.m.v.ID)
+// Backfill, displacement and the repeat-stop guard all use the same cost:
+// the save on this machine plus the cheapest known setup elsewhere.
+func (p *pass) moveCost(j *contract.JobView, machine string) time.Duration {
+	save := p.saveTime(j, machine)
 	if save == contract.Unknown {
 		save = firstSave
 	}
-	setup := time.Duration(math.MaxInt64)
-	for k, e := range r.j.v.Estimates {
-		if k.Machine != r.m.v.ID && e.Setup != contract.Unknown {
+	setup := contract.Unknown
+	for k, e := range j.Estimates {
+		if k.Machine != machine {
 			setup = min(setup, e.Setup)
 		}
 	}
-	if setup == math.MaxInt64 {
-		setup = 0
+	if setup == contract.Unknown {
+		return save
 	}
 	return save + setup
 }
 
-// moveCost is the measured save plus the cheapest known setup elsewhere.
-func (p *pass) moveCost(h *holder) time.Duration {
-	if h.job == nil || h.a == nil {
-		return firstSave
-	}
-	save := p.saveTime(h.job.v, h.a.Machine)
-	if save == contract.Unknown {
-		save = firstSave
-	}
-	setup := time.Duration(math.MaxInt64)
-	for k, e := range h.job.v.Estimates {
-		if k.Machine != h.a.Machine && e.Setup != contract.Unknown {
-			setup = min(setup, e.Setup)
-		}
-	}
-	if setup == math.MaxInt64 {
-		setup = 0
-	}
-	return save + setup
-}
-
-// elsewhere reports that a running job could run on another machine.
+// A peer can be occupied, but the displaced job must fit there once room
+// frees. Use the same estimates, devices and blockers as queued work.
 func (p *pass) elsewhere(h *holder) bool {
+	j := h.job
 	for _, m := range p.machines {
 		if m.v.ID == h.a.Machine || m.block != nil {
 			continue
 		}
-		for vi := range h.job.v.Variants {
-			if ruleOut(h.job.v, &h.job.v.Variants[vi], m) == "" {
+		for vi := range j.v.Variants {
+			r := p.eligibleRoute(j, vi, m, &j.v.Variants[vi], p.estimate(j, vi, m))
+			if !r.open() {
+				continue
+			}
+			if _, ok := m.fit(r, p.releasable(r)); ok {
 				return true
 			}
 		}
