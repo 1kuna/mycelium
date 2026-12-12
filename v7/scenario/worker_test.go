@@ -304,6 +304,13 @@ func TestLaunchFullCustodyDisk(t *testing.T) {
 		view, err := l.node.Queue.View(l.ctx)
 		return err == nil && len(view.Machines) == 2
 	})
+	for range 3 {
+		checkFullCustodyDisk(t, l)
+	}
+}
+
+func checkFullCustodyDisk(t *testing.T, l *live) {
+	t.Helper()
 	const machine = "fake-1"
 	// Hold the only route until its first journal write will hit a full disk.
 	if _, err := l.node.Queue.SetHostOff(l.ctx, contract.HostOff{Machine: machine, Off: true, Reason: "setup"}); err != nil {
@@ -329,6 +336,9 @@ func TestLaunchFullCustodyDisk(t *testing.T) {
 		j.ExecutionCause == nil || j.ExecutionCause.Operation != "start" || j.ExecutionCause.Code != contract.CauseDiskHeadroom ||
 		j.Hold == nil || j.Hold.Kind != contract.ReasonRetrying || j.Hold.By == nil || j.Hold.Detail != j.ExecutionCause.Reason {
 		t.Fatalf("first write: %s, attempts %d, starts %d, losses %d, cause %+v, hold %+v", j.State, j.Attempt, j.Starts, j.Losses, j.ExecutionCause, j.Hold)
+	}
+	if _, err := os.Lstat(tmp); !os.IsNotExist(err) {
+		t.Fatalf("failed custody write left %s: %v", tmp, err)
 	}
 }
 

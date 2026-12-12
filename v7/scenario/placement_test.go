@@ -28,6 +28,40 @@ func TestPressureOnlyStopDoesNotTeachMemory(t *testing.T) {
 	}
 }
 
+func TestLaunchHostOOMRaisesNextGrant(t *testing.T) {
+	f := newFleet(t, cpuBox)
+	m := f.machine("cpu-a")
+	j := f.submit(sized(command("spike"), 1))
+	f.until("initial grant", m.runsAny(j.ID))
+	a := m.attempt(j.ID)
+	if got := a.launch.Expected["ram"]; got != gib {
+		t.Fatalf("initial grant reserved %d bytes, want 1 GiB", got)
+	}
+	if err := f.c.Complete(f.ctx, contract.AttemptResult{Ref: a.ref, Machine: m.id, Session: m.session, Released: true, StartedAt: a.began,
+		Outcome: contract.OutcomeHostFault,
+		Cause:   &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseMemoryHeadroom, Reason: "the worker needs more RAM"},
+		Peaks:   map[string]contract.PoolPeak{"ram": {Bytes: 2 * gib, Expected: gib, OverE: true, Killed: true}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.until("wait for worker memory", func() bool { return f.reason(j.ID) == contract.ReasonRetrying })
+	j = f.job(j.ID)
+	if j.State != contract.StateQueued || j.Losses != 0 || j.InfrastructureRetries != 0 ||
+		j.ExecutionCause == nil || j.ExecutionCause.Code != contract.CauseMemoryHeadroom {
+		t.Fatalf("host OOM: %s, losses %d, retries %d, cause %+v", j.State, j.Losses, j.InfrastructureRetries, j.ExecutionCause)
+	}
+	if len(j.MemoryAttempts) != 1 || j.MemoryAttempts[0].MemoryPeak == nil || j.MemoryAttempts[0].MemoryPeak.HostGB != 2 {
+		t.Fatalf("lost kernel peak: %+v", j.MemoryAttempts)
+	}
+	f.restart()
+	f.clock.Advance(contract.EnvironmentRetryDelay)
+	m.checkin()
+	f.until("retry with more room", func() bool { a := m.attempt(j.ID); return a != nil && a.ref.Attempt == 2 })
+	if got := m.attempt(j.ID).launch.Expected["ram"]; got != 4*gib {
+		t.Fatalf("retry reserved %d bytes, want twice the 2 GiB kernel peak", got)
+	}
+}
+
 func TestMemoryLearningFollowsTheSubmittedRecipe(t *testing.T) {
 	f := newFleet(t, macGPU)
 	m := f.machine("mac-a")

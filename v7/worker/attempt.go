@@ -688,6 +688,15 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		code := exit.Code
 		res.ExitCode = &code
 	}
+	if stop == nil && exit.OOM {
+		// A kernel kill between samples can leave a zero reading. Keep
+		// the high-water for the next grant regardless of who owned the limit.
+		peak := res.Peaks["ram"]
+		peak.Expected = a.launch.Expected["ram"]
+		peak.Bytes, peak.Killed = max(peak.Bytes, exit.RAMPeak), true
+		peak.OverE = peak.Bytes > peak.Expected
+		res.Peaks["ram"] = peak
+	}
 	switch {
 	case stop != nil:
 		res.Outcome, res.Cause = stop.outcome(res.Peaks)
@@ -698,13 +707,6 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	case exit.MemoryLimitHit:
 		// The cap applies to the whole tree, including sidecar readiness.
 		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "memory_killed"}
-		peak := res.Peaks["ram"]
-		// A kill between two samples leaves the sampled peak short of what
-		// was charged, even zero; the kernel's own high-water is the rest.
-		peak.Expected = a.launch.Expected["ram"]
-		peak.Bytes, peak.Killed = max(peak.Bytes, exit.RAMPeak), true
-		peak.OverE = peak.Bytes > peak.Expected
-		res.Peaks["ram"] = peak
 	case exit.DiskFull || exit.OOM:
 		launch := contract.Cause{Operation: "launch", Class: "host"}
 		res.Outcome, res.Cause = contract.OutcomeHostFault, launch.Headroom(exit.ResourceError())

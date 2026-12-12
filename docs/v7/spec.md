@@ -824,7 +824,8 @@ carries directives. There is no launch-authorization round trip:
    worker waits one minute before retrying that job. Worker disk or memory
    shortages use the same wait without spending a retry, starting with the
    first custody write. Other eligible workers can take the job immediately.
-   A launch fault reported on exit follows the same rules. A kill at the
+   A launch fault reported on exit follows the same rules. A host OOM kill
+   also raises the next RAM reservation using the kernel peak. A kill at the
    job's own memory cap ends the job with `memory_killed` and the measured
    peak, even while a sidecar is still starting.
    Other host refusals before launch inform the success estimate without

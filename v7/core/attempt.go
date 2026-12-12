@@ -117,6 +117,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if len(o.Peaks) > 0 {
 		o.MemoryWork = memoryWork(j)
 	}
+	if headroom && cause.Code == contract.CauseMemoryHeadroom && o.Peaks["ram"].Killed {
+		// The wait costs no retry, but a kernel kill is evidence for R5.
+		// A refused allocation alone says nothing about this job's peak.
+		o.Outcome = contract.OutcomeHostFault
+	}
 	if j.Checkpoint != nil && j.Checkpoint.Attempt == a.Ref.Attempt {
 		o.SaveSeconds = j.Checkpoint.SaveSeconds
 	}

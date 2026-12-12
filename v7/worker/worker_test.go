@@ -296,7 +296,7 @@ func TestLaunchHeadroomBeforeAndAfterCustody(t *testing.T) {
 		{name: "allocation", err: syscall.ENOMEM, want: contract.CauseMemoryHeadroom},
 		{name: "supervisor space", exit: contract.Exit{Code: 125, DiskFull: true}, want: contract.CauseDiskHeadroom},
 		{name: "startup oom", exit: contract.Exit{Code: 137, OOM: true}, want: contract.CauseMemoryHeadroom},
-		{name: "host oom after main started", exit: contract.Exit{Code: 137, OOM: true}, started: true, want: contract.CauseMemoryHeadroom},
+		{name: "host oom after main started", exit: contract.Exit{Code: 137, OOM: true, RAMPeak: 2 << 30}, started: true, want: contract.CauseMemoryHeadroom},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
@@ -320,6 +320,12 @@ func TestLaunchHeadroomBeforeAndAfterCustody(t *testing.T) {
 				result, _ := h.api.result()
 				if result.Outcome != contract.OutcomeHostFault || (result.StartedAt != nil) != tc.started {
 					t.Fatalf("host pressure charged to the command or wrong start time: %+v", result)
+				}
+				if tc.exit.OOM {
+					peak := result.Peaks["ram"]
+					if !peak.Killed || peak.Bytes != tc.exit.RAMPeak || peak.Expected != 1<<30 || peak.OverE != (peak.Bytes > peak.Expected) {
+						t.Fatalf("host OOM lost kernel evidence: %+v", peak)
+					}
 				}
 				cause = result.Cause
 			}
