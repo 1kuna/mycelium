@@ -1146,6 +1146,8 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 	inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}}
 	receipts := false
 	reports := map[string]contract.EnvironmentPreparation{}
+	const tail = "Hash mismatch: private installer output"
+	var staleFor string
 	check := func(host string) contract.CheckinReply {
 		t.Helper()
 		inv.ProjectNPM = receipts
@@ -1156,6 +1158,10 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 			}}}
 		if report, ok := reports[host]; ok {
 			req.Environments = map[string]contract.EnvironmentPreparation{"locked-recipe": report}
+			req.PreparationLog = &contract.PreparationLog{PrepareID: report.PrepareID, Tail: tail}
+			if report.PrepareID == staleFor {
+				req.PreparationLog.PrepareID = "stale"
+			}
 		}
 		r, err := e.q.Checkin(e.ctx, req)
 		if err != nil || find(r, contract.ActStart) != nil {
@@ -1175,6 +1181,9 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	quiet := spec("quiet")
+	quiet.Class, quiet.Logs = "production", "none"
+	disabled := e.submit(quiet)
 	e.tick()
 	for _, host := range hosts {
 		if r := check(host); r.PrepareKey != "" {
@@ -1190,7 +1199,7 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 		e.tick()
 		for _, host := range hosts {
 			if r := check(host); r.PrepareID != "" {
-				if r.PrepareKey != "locked-recipe" || reports[host].State == contract.EnvironmentFailed {
+				if r.PrepareKey != "locked-recipe" || reports[host].State == contract.EnvironmentFailed || !r.PrepareLogs {
 					t.Fatalf("unexpected preparation on %s: %+v", host, r)
 				}
 				return host, r.PrepareID
@@ -1232,8 +1241,26 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 	if got := e.job(later.ID); got.Losses != 0 {
 		t.Fatalf("a later job inherited an unrelated failure: %+v", got)
 	}
+	if logs, err := e.q.Logs(e.ctx, later.ID, 0); err != nil || len(logs) != 0 {
+		t.Fatalf("a later job inherited another receipt's output: %+v, %v", logs, err)
+	}
+	if logs, err := e.q.Logs(e.ctx, j.ID, 0); err != nil || len(logs) != 1 || logs[0].Attempt != 0 ||
+		!strings.Contains(logs[0].Text, tail) || !strings.Contains(logs[0].Text, detail) {
+		t.Fatalf("expected one retained installer log after replay: %+v, %v", logs, err)
+	}
+	if got := e.job(disabled.ID); got.Losses != 1 {
+		t.Fatalf("disabled job did not share the receipt: %+v", got)
+	}
+	if logs, err := e.q.Logs(e.ctx, disabled.ID, 0); err != nil || len(logs) != 0 {
+		t.Fatalf("logged a disabled job on a shared receipt: %+v, %v", logs, err)
+	}
 	host, id := selectBuild()
+	staleFor = id
 	fail(host, id, 2)
+	if logs, err := e.q.Logs(e.ctx, j.ID, 0); err != nil || len(logs) != 2 ||
+		strings.Contains(logs[1].Text, tail) || !strings.Contains(logs[1].Text, detail) {
+		t.Fatalf("incorrect log receipt match: %+v, %v", logs, err)
+	}
 	host, id = selectBuild()
 	fail(host, id, 3)
 	e.tick()
@@ -1243,6 +1270,11 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 		t.Fatalf("cold build did not exhaust the budget without a grant: %+v", got)
 	}
 	history, err := e.q.Ledger(e.ctx, j.ID, 0, -1, 100)
+	for _, entry := range history.Entries {
+		if strings.Contains(entry.Reason, tail) {
+			t.Fatal("installer output reached shared history")
+		}
+	}
 	if err != nil || !slices.ContainsFunc(history.Entries, func(entry contract.LedgerEntry) bool {
 		return entry.Attempt == 0 && entry.State == "queued" && strings.Contains(entry.Reason, detail+": "+reason)
 	}) {

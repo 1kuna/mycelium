@@ -15,6 +15,7 @@ var errPreparationPressure = errors.New("CPU, RAM or disk headroom needed by run
 type preparation struct {
 	key     string
 	id      string
+	logs    bool
 	started time.Time
 	running bool // inside the installer after disk admission and key acquisition
 	ctx     context.Context
@@ -51,7 +52,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		return
 	}
 	ctx, cancel := context.WithCancelCause(w.ctx)
-	p := &preparation{key: r.Key, id: reply.PrepareID, started: w.clock.Now(), ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	p := &preparation{key: r.Key, id: reply.PrepareID, logs: reply.PrepareLogs, started: w.clock.Now(), ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	delete(w.prepFailures, p.key)
 	w.preparation = p
 	deadline := w.clock.After(contract.EnvironmentBuildLimit)
@@ -70,6 +71,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	defer p.cancel(context.Canceled)
 	isolated := recipe.IsolatedImage()
 	act, err := w.cfg.Envs.Prepare(ctx, contract.EnvRequest{Recipe: recipe, BackgroundRAM: ram, OOMScoreAdj: 1000,
+		BuildBudget: contract.EnvironmentBuildLimit,
 		BuildRunning: func(running bool) {
 			w.mu.Lock()
 			p.running = running
@@ -113,6 +115,9 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		}
 		if report.Cause != nil {
 			report.Detail = report.Cause.Reason
+			if _, tail := env.InstallerEvidence(err); p.logs && tail != "" {
+				w.prepLog = &contract.PreparationLog{PrepareID: p.id, Tail: tail}
+			}
 		}
 		if w.prepFailures == nil {
 			w.prepFailures = map[string]contract.EnvironmentPreparation{}

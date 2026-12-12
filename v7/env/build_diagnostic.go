@@ -10,8 +10,7 @@ import (
 	"mycelium/v7/contract"
 )
 
-// The installer may print arbitrary data. Keep a bounded tail in memory for
-// classification and discard it once the failure is classified.
+// Keep only a bounded tail for the worker and job logs.
 const installerOutputLimit = 4096
 
 type installerOutput struct{ tail []byte }
@@ -27,6 +26,16 @@ func (o *installerOutput) Write(p []byte) (int, error) {
 	}
 	o.tail = append(o.tail, p...)
 	return n, nil
+}
+
+// InstallerEvidence separates the fixed exit description used in status
+// from the installer output, which belongs only in worker and job logs.
+func InstallerEvidence(err error) (exit, tail string) {
+	var step *buildStepExit
+	if !errors.As(err, &step) || !completedInstallerFailure(step.exit) {
+		return "", ""
+	}
+	return step.Error(), step.tail
 }
 
 func buildFailure(code, detail string, err error) *contract.CauseError {
@@ -79,6 +88,8 @@ func installerFailure(key string, err error, output installerOutput, lock instal
 	}
 	if errors.Is(err, exec.ErrNotFound) {
 		detail = contract.BuildDiagnosticMissingTool
+	} else if detail == contract.BuildDiagnosticInstaller && !IsInstallerExit(err) {
+		detail = contract.BuildDiagnosticSetup
 	}
 	return buildFailure(contract.CauseEnvironmentBuildFailed, detail, err)
 }
@@ -90,6 +101,8 @@ func installerDiagnostic(output []byte, lock installerLock, version func() strin
 	switch {
 	case lock.rejectedBy(text, version):
 		return contract.BuildDiagnosticLockVersion
+	case strings.Contains(text, "when waiting for lock on") && strings.Contains(text, "timeout ("):
+		return contract.BuildDiagnosticLockTimeout
 	case strings.Contains(text, "hash mismatch"), strings.Contains(text, "hashes do not match"),
 		strings.Contains(text, "integrity checksum failed"), strings.Contains(text, "code eintegrity"):
 		return contract.BuildDiagnosticHashMismatch
@@ -109,6 +122,6 @@ func installerDiagnostic(output []byte, lock installerLock, version func() strin
 	case strings.Contains(text, "build backend"), strings.Contains(text, "failed to build"):
 		return contract.BuildDiagnosticBackend
 	default:
-		return contract.BuildDiagnosticUnknown
+		return contract.BuildDiagnosticInstaller
 	}
 }

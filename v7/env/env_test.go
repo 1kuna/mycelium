@@ -724,6 +724,8 @@ func TestOrdinaryBuildReportsNewerUVLock(t *testing.T) {
 			}
 			if steps := runner.started(); len(steps) != tc.steps || !slices.Equal(steps[0].Command, []string{uv, "--version"}) {
 				t.Fatalf("unexpected preflight steps: %v", steps)
+			} else if tc.background == 0 && steps[0].Env["UV_LOCK_TIMEOUT"] != "" {
+				t.Fatal("foreground installer inherited the prewarm lock timeout")
 			}
 		})
 	}
@@ -769,7 +771,7 @@ func TestNPM6LockRejectionDiagnostic(t *testing.T) {
 		if got := installerDiagnostic([]byte(output), lock, func() string { return "6.14.18" }); got != contract.BuildDiagnosticLockVersion {
 			t.Errorf("npm 6 output %q classified as %s", output, got)
 		}
-		if got := installerDiagnostic([]byte(output), lock, func() string { return "7.0.0" }); got != contract.BuildDiagnosticUnknown {
+		if got := installerDiagnostic([]byte(output), lock, func() string { return "7.0.0" }); got != contract.BuildDiagnosticInstaller {
 			t.Errorf("npm 7 output %q classified as %s", output, got)
 		}
 	}

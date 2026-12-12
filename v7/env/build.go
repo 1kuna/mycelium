@@ -12,7 +12,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/procenv"
@@ -229,14 +231,20 @@ func installBinary(r contract.EnvironmentRecipe, dir string) error {
 // buildEnv is the whole environment of a build (an environment's and an
 // extension's setup): the worker's allow-list every work process starts
 // from (procenv.Base, never its token), with caches under the cache root.
-func buildEnv(root, dir string) map[string]string {
+func buildEnv(root, dir string, budget time.Duration) map[string]string {
 	downloads := filepath.Join(root, "downloads")
-	return procenv.Base(os.Environ(), map[string]string{
+	environ := procenv.Base(os.Environ(), map[string]string{
 		"HOME": dir, "TMPDIR": filepath.Join(dir, ".tmp"), "LANG": "C.UTF-8",
 		"UV_CACHE_DIR": filepath.Join(downloads, "uv"), "UV_PYTHON_INSTALL_DIR": filepath.Join(root, "python"),
 		"UV_PROJECT_ENVIRONMENT": filepath.Join(dir, "venv"), "UV_LINK_MODE": "copy",
 		"PIXI_CACHE_DIR": filepath.Join(downloads, "pixi"), "PIXI_NO_PROGRESS": "true", "npm_config_update_notifier": "false",
 	})
+	// Two packages can share a Git checkout while uv fetches its submodules.
+	// Only prewarm enforces an outer deadline. Keep uv's default on a grant.
+	if budget > 0 {
+		environ["UV_LOCK_TIMEOUT"] = strconv.Itoa(int(budget / time.Second))
+	}
+	return environ
 }
 
 // expand replaces the literal argv placeholders: {extension}, {cache},

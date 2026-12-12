@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -136,6 +137,16 @@ func TestUVSourceLocksSelectProjectImages(t *testing.T) {
 	}
 }
 
+func TestUVGitLockWaitUsesBuildBudget(t *testing.T) {
+	// Packages from a single repository contend for the same lock while
+	// the first checkout fetches its submodules, even in a private cache.
+	work := t.TempDir()
+	seconds, err := strconv.Atoi(buildEnv(work, work, contract.EnvironmentBuildLimit)["UV_LOCK_TIMEOUT"])
+	if err != nil || time.Duration(seconds)*time.Second != contract.EnvironmentBuildLimit {
+		t.Fatalf("uv lock wait %ds, want the build budget %s: %v", seconds, contract.EnvironmentBuildLimit, err)
+	}
+}
+
 func TestIsolatedInstallerDiagnostic(t *testing.T) {
 	var output installerOutput
 	output.Write([]byte("https://user:" + strings.Repeat("x", installerOutputLimit)))
@@ -144,14 +155,14 @@ func TestIsolatedInstallerDiagnostic(t *testing.T) {
 	if n := len(output.tail); n != installerOutputLimit {
 		t.Fatalf("installer output tail has %d bytes", n)
 	}
-	err := isolatedInstallerFailure("fixture", &buildStepExit{contract.Exit{Code: 1}}, output, installerLock{})
+	err := isolatedInstallerFailure("fixture", &buildStepExit{exit: contract.Exit{Code: 1}}, output, installerLock{})
 	var cause *contract.CauseError
 	if !errors.As(err, &cause) || cause.Cause.Code != contract.CauseEnvironmentBuildFailed ||
 		cause.Cause.DetailCode != contract.BuildDiagnosticBackend ||
 		cause.Cause.Reason != contract.BuildDiagnosticReason(contract.BuildDiagnosticBackend) {
 		t.Fatalf("expected only the fixed backend diagnostic, got %v (%+v)", err, cause)
 	}
-	err = isolatedInstallerFailure("fixture", &buildStepExit{contract.Exit{
+	err = isolatedInstallerFailure("fixture", &buildStepExit{exit: contract.Exit{
 		Code: 125, Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "launcher_failed"},
 	}}, output, installerLock{})
 	if !errors.As(err, &cause) || cause.Cause.Code != contract.CauseIsolatedBuildUnavailable ||
@@ -169,9 +180,9 @@ func TestIsolatedInstallerDiagnosticCodes(t *testing.T) {
 		{"error: command 'cc' failed: No such file or directory", contract.BuildDiagnosticMissingTool},
 		{"No space left on device", contract.BuildDiagnosticDiskLimit},
 		{"Failed to download and build fixture\nGit operation failed", contract.BuildDiagnosticGit},
-		{"opaque-customer-token-fixture", contract.BuildDiagnosticUnknown},
+		{"opaque-customer-token-fixture", contract.BuildDiagnosticInstaller},
 	} {
-		err := isolatedInstallerFailure("fixture", &buildStepExit{contract.Exit{Code: 1}}, installerOutput{tail: []byte(tc.output)}, installerLock{})
+		err := isolatedInstallerFailure("fixture", &buildStepExit{exit: contract.Exit{Code: 1}}, installerOutput{tail: []byte(tc.output)}, installerLock{})
 		var cause *contract.CauseError
 		if !errors.As(err, &cause) || cause.Cause.Code != contract.CauseEnvironmentBuildFailed ||
 			cause.Cause.DetailCode != tc.code || cause.Cause.Reason != contract.BuildDiagnosticReason(tc.code) {

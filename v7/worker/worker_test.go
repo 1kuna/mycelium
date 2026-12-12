@@ -217,12 +217,16 @@ func TestForgottenMachineSendsInventoryAgain(t *testing.T) {
 
 type failedInstaller struct {
 	contract.Runner
-	output string
-	err    error
-	proc   contract.Process
+	lockTimeout *string
+	output      string
+	err         error
+	proc        contract.Process
 }
 
 func (f failedInstaller) Start(_ context.Context, spec contract.ProcessSpec) (contract.Process, error) {
+	if f.lockTimeout != nil {
+		*f.lockTimeout = spec.Env["UV_LOCK_TIMEOUT"]
+	}
 	_, _ = io.WriteString(spec.Logs, f.output)
 	return f.proc, f.err
 }
@@ -249,6 +253,36 @@ func TestRefusedBuildSendsOnlyPublicFindingFirst(t *testing.T) {
 	if report.Cause == nil || report.Cause.Code != contract.CauseEnvironmentBuildFailed ||
 		report.Cause.DetailCode != contract.BuildDiagnosticHashMismatch {
 		t.Fatalf("refusal did not carry the finding: %+v", report)
+	}
+}
+
+func TestRefusedBuildKeepsInstallerTailInJobLogs(t *testing.T) {
+	const output = "Hash mismatch: private installer output\n"
+	for _, mode := range []string{"", "none"} {
+		t.Run("logs="+mode, func(t *testing.T) {
+			h := newHarness(t)
+			p := newProc(ref1, contract.AttemptDirs{}, h.ev)
+			p.exit(contract.Exit{Code: 17})
+			h.w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{proc: p, output: output})
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				l.Logs = mode
+				l.Variant.Environment = &contract.EnvironmentRecipe{Build: []string{"/fixture-installer"}}
+			})}})
+			h.cycle()
+			h.until(h.phase(ref1, contract.PhaseRefused), false)
+			h.cycle()
+			report, _ := h.report(ref1)
+			want := contract.BuildDiagnosticReason(contract.BuildDiagnosticHashMismatch) + " (exit 17)"
+			if report.Cause == nil || report.Cause.Reason != want {
+				t.Fatalf("expected fixed finding and numeric exit, got %+v", report.Cause)
+			}
+			h.api.mu.Lock()
+			logs := strings.Join(h.api.logs, "")
+			h.api.mu.Unlock()
+			if strings.Contains(logs, output) != (mode != "none") {
+				t.Fatalf("wrong installer tail for logs=%q: %q", mode, logs)
+			}
+		})
 	}
 }
 

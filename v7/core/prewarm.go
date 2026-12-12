@@ -2,6 +2,7 @@ package core
 
 import (
 	"cmp"
+	"fmt"
 	"maps"
 	"slices"
 	"time"
@@ -120,6 +121,14 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, c contract.Checkin) 
 		return true // resource and cache waits carry a receipt but spend no retry
 	}
 	fault := failure.LaunchFaultCode()
+	var buildLog string
+	if failure.Code == contract.CauseEnvironmentBuildFailed {
+		buildLog = fmt.Sprintf("mycelium: environment build failed (%s): %s\n",
+			cmp.Or(failure.DetailCode, failure.Code), failure.Reason)
+		if output := c.PreparationLog; output != nil && output.PrepareID == p.ID {
+			buildLog += output.Tail + "\n"
+		}
+	}
 	for _, id := range p.Jobs {
 		j := w.jobOr(id)
 		if j == nil || j.State != contract.StateQueued || j.CancelledAt != nil {
@@ -130,9 +139,18 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, c contract.Checkin) 
 			j = w.job(id)
 			j.Cause = failure
 			q.finish(w, j, contract.StateFailed, fault, cmp.Or(failure.Reason, causeText(failure))+". Fix and resubmit.")
-		case failure.Code == contract.CauseEnvironmentBuildFailed &&
-			(failure.DetailCode != contract.BuildDiagnosticDiskLimit || failure.Class != contract.BuildReservationGrew):
-			q.retryEnvironmentBuild(w, w.job(id), m.ID, failure)
+		case failure.Code == contract.CauseEnvironmentBuildFailed:
+			if j.Spec.Logs != "none" {
+				// Commit attempt-zero logs and spend the receipt together.
+				// A replay cannot duplicate the tail or give it to a later job.
+				w.extra = append(w.extra, func(tx *store.Tx) error {
+					_, err := tx.Append(store.Logs, store.LogRow{Job: id, At: w.now, Text: buildLog}, id, w.now.UnixNano())
+					return err
+				})
+			}
+			if failure.DetailCode != contract.BuildDiagnosticDiskLimit || failure.Class != contract.BuildReservationGrew {
+				q.retryEnvironmentBuild(w, w.job(id), m.ID, failure)
+			}
 		case failure.Code == contract.CauseIsolatedBuildUnavailable:
 			w.job(id).Cause = failure
 			w.note(id, failure.DetailCode+": "+failure.Reason)
@@ -216,6 +234,10 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 		}
 	}
 	reply.PrepareKey, reply.PrepareID, reply.Recipe = r.Key, p.ID, r
+	reply.PrepareLogs = slices.ContainsFunc(p.Jobs, func(id string) bool {
+		j := w.jobOr(id)
+		return j != nil && j.State == contract.StateQueued && j.CancelledAt == nil && j.Spec.Logs != "none"
+	})
 }
 
 // A builder needs positive uncommitted RAM. Recheck the sample that would

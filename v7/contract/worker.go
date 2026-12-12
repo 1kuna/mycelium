@@ -41,6 +41,7 @@ type Checkin struct {
 	PrewarmReceipts    bool                              `json:"prewarm_receipts,omitempty"`    // reports the build request and typed failure
 	PublicEnvironments bool                              `json:"public_environments,omitempty"` // can retain read-only public environments for ephemeral jobs
 	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`        // active and failed builds by recipe key
+	PreparationLog     *PreparationLog                   `json:"preparation_log,omitempty"`     // private to the receipt's job logs, never a planner input
 	BuildStaging       map[string]uint64                 `json:"build_staging"`                 // isolated build sizes by needed key; absent on older workers
 }
 
@@ -149,9 +150,17 @@ type CheckinReply struct {
 	DiskNeed      map[string]uint64 `json:"disk_need,omitempty"` // volume ID -> bytes wanted above the floor
 	Tools         []string          `json:"tools,omitempty"`     // every needs.tools name of live jobs; the worker reports checked and found names in inventory
 
-	PrepareKey string             `json:"prepare_key,omitempty"` // this worker's next ranked environment build
-	PrepareID  string             `json:"prepare_id,omitempty"`  // durable request which the worker echoes
-	Recipe     *EnvironmentRecipe `json:"recipe,omitempty"`      // omitted when the worker already holds PrepareKey
+	PrepareKey  string             `json:"prepare_key,omitempty"`  // this worker's next ranked environment build
+	PrepareID   string             `json:"prepare_id,omitempty"`   // durable request which the worker echoes
+	PrepareLogs bool               `json:"prepare_logs,omitempty"` // a job on this receipt accepts logs
+	Recipe      *EnvironmentRecipe `json:"recipe,omitempty"`       // omitted when the worker already holds PrepareKey
+}
+
+// PreparationLog travels separately because EnvironmentPreparation also
+// appears in shared status and can outlive the receipt that produced it.
+type PreparationLog struct {
+	PrepareID string `json:"prepare_id"`
+	Tail      string `json:"tail"`
 }
 
 type EnvironmentPreparation struct {
@@ -249,7 +258,9 @@ const (
 	BuildDiagnosticSandbox      = "build_sandbox_unavailable"
 	BuildDiagnosticStaging      = "build_staging_unavailable"
 	BuildDiagnosticIntegrity    = "build_image_verification_failed"
-	BuildDiagnosticUnknown      = "build_failure_unknown"
+	BuildDiagnosticLockTimeout  = "build_lock_timeout"
+	BuildDiagnosticInstaller    = "installer_exit"
+	BuildDiagnosticSetup        = "build_setup_failed"
 	BuildDiagnosticLockVersion  = "lock_newer_than_worker_tool"
 	BuildDiagnosticTimeout      = "build_timed_out"
 )
@@ -269,6 +280,10 @@ func BuildDiagnosticReason(code string) string {
 		return "the environment build ran out of disk space"
 	case BuildDiagnosticGit:
 		return "the installer could not fetch a locked Git dependency"
+	case BuildDiagnosticLockTimeout:
+		return "the installer timed out waiting for a cache lock"
+	case BuildDiagnosticInstaller:
+		return "the environment installer exited unsuccessfully"
 	case BuildDiagnosticSandbox:
 		return "the worker could not start the isolated build sandbox"
 	case BuildDiagnosticStaging:
@@ -280,7 +295,7 @@ func BuildDiagnosticReason(code string) string {
 	case BuildDiagnosticTimeout:
 		return "the environment build exceeded its two-hour limit"
 	default:
-		return "the environment build failed for an unknown reason"
+		return "the worker could not complete environment setup"
 	}
 }
 
