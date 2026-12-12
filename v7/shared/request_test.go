@@ -332,6 +332,7 @@ func TestMismatchedAppliedReceiptWithdraws(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.untilProposed(r)
+	r.publish = func(uint64) { t.Fatal("published a mismatched receipt") }
 	apply := n.cfg.Apply
 	n.cfg.Apply = func(e pb.Entry) error {
 		if err := apply(e); err != nil {

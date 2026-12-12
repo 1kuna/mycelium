@@ -266,6 +266,11 @@ func (n *Node) handle(rd raft.Ready) error {
 		if n.progress.stopped() {
 			return ErrWithdrawn
 		}
+		if n.queue != nil {
+			if err := n.queue.publish(entry); err != nil {
+				return err
+			}
+		}
 		n.applied, n.appliedTerm = entry.Index, entry.Term
 	}
 	return nil

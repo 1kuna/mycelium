@@ -36,6 +36,7 @@ type Request struct {
 	op                        *store.Operation
 	fn                        func(*store.Tx) ([]byte, error)
 	receipt                   store.Receipt
+	publish                   func(uint64)
 }
 
 func (r *Request) Wait() (Reply, error) {
@@ -73,6 +74,23 @@ func (q *queueState) apply(e pb.Entry) error {
 	return err
 }
 
+// publish runs after the SQLite apply transaction has closed. Only the
+// leader that prepared this exact decision has private copies to install.
+func (q *queueState) publish(e pb.Entry) error {
+	p := q.pending
+	if p == nil || p.proposal != e.Index {
+		return nil
+	}
+	if p.term != e.Term || p.receipt.Operation != *p.op {
+		return ErrWithdrawn
+	}
+	if p.publish != nil {
+		p.publish(p.receipt.Seq)
+		p.publish = nil
+	}
+	return nil
+}
+
 func (q *queueState) stepDown() {
 	if q.lost != nil {
 		close(q.lost)
@@ -103,17 +121,17 @@ func (q *queueState) expire(now time.Time) {
 
 // Read starts a fresh safe ReadIndex before opening a SQLite snapshot.
 func (n *Node) Read(ctx context.Context, term uint64, fn func(*store.Tx) ([]byte, error)) (*Request, error) {
-	return n.admit(ctx, term, nil, fn)
+	return n.admit(ctx, term, nil, fn, nil)
 }
 
 // Write runs fn only after a fresh read barrier, so even retry receipts,
 // refusals and conflicts come from current state. The owner keeps driving
 // Tick and Step while the caller waits for the committed result.
 func (n *Node) Write(ctx context.Context, term uint64, op store.Operation, fn func(*store.Tx) ([]byte, error)) (*Request, error) {
-	return n.admit(ctx, term, &op, fn)
+	return n.admit(ctx, term, &op, fn, nil)
 }
 
-func (n *Node) admit(ctx context.Context, term uint64, op *store.Operation, fn func(*store.Tx) ([]byte, error)) (*Request, error) {
+func (n *Node) admit(ctx context.Context, term uint64, op *store.Operation, fn func(*store.Tx) ([]byte, error), publish func(uint64)) (*Request, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -134,7 +152,7 @@ func (n *Node) admit(ctx context.Context, term uint64, op *store.Operation, fn f
 	}
 	p := &Request{
 		ctx: ctx, stopped: n.progress.done, lost: q.lost, ready: make(chan struct{}),
-		term: term, token: n.nextContext(), deadline: now.Add(n.cfg.CommitTimeout), op: op, fn: fn,
+		term: term, token: n.nextContext(), deadline: now.Add(n.cfg.CommitTimeout), op: op, fn: fn, publish: publish,
 	}
 	q.pending = p
 	q.unconfirmed++
@@ -164,10 +182,6 @@ func (n *Node) advanceRequest(states []raft.ReadState) {
 	}
 	if p.proposal != 0 {
 		if n.applied >= p.proposal {
-			if p.receipt.Operation != *p.op {
-				n.progress.withdraw()
-				return
-			}
 			q.finish(Reply{Value: p.receipt.Outcome, Seq: p.receipt.Seq}, nil)
 		}
 		return
