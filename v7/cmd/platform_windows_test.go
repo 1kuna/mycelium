@@ -107,6 +107,7 @@ func TestWindowsSwitchOffWithWork(t *testing.T) {
 	defer ticks.Stop()
 	for {
 		if _, err := os.Stat(ready); err == nil {
+			t.Logf("checkpoint loop ready at %s", time.Now().Format(time.RFC3339Nano))
 			break
 		} else if !os.IsNotExist(err) {
 			t.Fatal(err)
