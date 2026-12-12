@@ -73,6 +73,8 @@ func replicaConstraint(r *route, d *device) string {
 		return r.ruled
 	case r.block != nil:
 		return cmp.Or(r.block.Detail, r.block.Code)
+	case !d.d.Unified && d.pool == nil && d.ceil >= r.card:
+		return "needs a current memory reading"
 	case !slices.Contains(r.cands, d):
 		return "device cannot provide " + gib(r.card) + " for this placement"
 	case r.missing != nil:

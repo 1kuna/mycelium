@@ -72,6 +72,21 @@ func TestCapacityAdviceRequiresRoomNow(t *testing.T) {
 	}
 }
 
+func TestReplicaRoomReportsMissingReading(t *testing.T) {
+	m := node("gpu", 8, 64, card{"xpu:0", "xpu", 24}, card{"xpu:1", "xpu", 24})
+	m.Sample.Pools = m.Sample.Pools[:2] // RAM and the first card only.
+	j := cardJob("replica", "xpu", 1, 1, 4, 16)
+	j.Class, j.Group, j.Replica = "interactive", "set", true
+	p := planChecked(t, snapshot([]contract.MachineView{m}, j))
+	if st := startOf(p, j.ID); st == nil || !slices.Equal(st.Devices, []string{"xpu:0"}) {
+		t.Fatalf("expected placement on measured card, got %+v", st)
+	}
+	key := contract.ReplicaLocation{Parent: j.Group, Machine: m.ID, Device: "xpu:1"}
+	if got := p.ReplicaReasons[key]; got != "needs a current memory reading" {
+		t.Fatalf("unmeasured card: %q", got)
+	}
+}
+
 func TestReplicaRoomUsesWholeShardSet(t *testing.T) {
 	m := node("gpu", 8, 64, card{"xpu:0", "xpu", 24}, card{"xpu:1", "xpu", 24})
 	j := cardJob("replica", "xpu", 1, 1, 4, 40)
