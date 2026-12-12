@@ -22,6 +22,63 @@ import (
 	"mycelium/v7/winaccount"
 )
 
+func TestWindowsLaunchStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		refuse       bool
+		legacyWorker bool
+	}{
+		{name: "native startup refusal", refuse: true},
+		{name: "command imitates the refusal"},
+		{name: "previous worker", legacyWorker: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			cmd := exec.Command("cmd.exe", "/d", "/c", "echo memory_headroom & exit /b 1")
+			cmd.Stdout, cmd.Stderr = &logs, &logs
+			var status *os.File
+			var writer windows.Handle
+			if !tc.legacyWorker {
+				var err error
+				status, writer, err = launchStatusPipe(windows.CurrentProcess())
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			start := (*exec.Cmd).Start
+			if tc.refuse {
+				start = func(*exec.Cmd) error {
+					return &os.PathError{Op: "start", Path: "fixture", Err: windows.ERROR_NOT_ENOUGH_MEMORY}
+				}
+			}
+			if exit := runWindowsCommand(cmd, writer, start); exit != 1 {
+				t.Fatalf("exit %d, logs %s", exit, &logs)
+			}
+			var cause *contract.Cause
+			if status != nil {
+				cause = windowsStartCause(status)
+			}
+			if tc.refuse {
+				if cause == nil || cause.Operation != "launch" || cause.Class != "host" || cause.Code != contract.CauseMemoryHeadroom {
+					t.Fatalf("lost startup refusal: %+v, logs %s", cause, &logs)
+				}
+			} else if cause != nil || !strings.Contains(logs.String(), contract.CauseMemoryHeadroom) {
+				t.Fatalf("command forged a refusal: %+v, logs %s", cause, &logs)
+			}
+		})
+	}
+	t.Run("previous launcher", func(t *testing.T) {
+		status, writer, err := launchStatusPipe(windows.CurrentProcess())
+		if err != nil {
+			t.Fatal(err)
+		}
+		windows.CloseHandle(writer)
+		if cause := windowsStartCause(status); cause != nil {
+			t.Fatalf("empty status changed the command exit: %+v", cause)
+		}
+	})
+}
+
 func TestWindowsAttempt(t *testing.T) {
 	t.Run("custody", func(t *testing.T) { testWindowsAttempt(t, "explicit") })
 	t.Run("toolchain-child", func(t *testing.T) { testWindowsAttempt(t, "default") })

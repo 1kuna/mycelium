@@ -187,8 +187,13 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 			return abort(fmt.Errorf("record Windows custody: %w", err))
 		}
 	}
+	status, writer, err := launchStatusPipe(proc.Process)
+	if err != nil {
+		return abort(fmt.Errorf("create Windows launch status pipe: %w", err))
+	}
 	p.started = time.Now()
 	if _, err := windows.ResumeThread(proc.Thread); err != nil {
+		status.Close()
 		return abort(fmt.Errorf("resume Windows launcher: %w", err))
 	}
 	var vars []string
@@ -197,12 +202,13 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	}
 	slices.Sort(vars)
 	output, err := sendWindowsLaunch(ctx, listener, windowsLaunch{
-		Argv: append([]string{exe}, s.Command[1:]...), Env: vars, Dir: dir,
+		Argv: append([]string{exe}, s.Command[1:]...), Env: vars, Dir: dir, Status: writer,
 	})
 	if err != nil {
+		status.Close()
 		return abort(err)
 	}
-	go p.watch(proc.Process, output, s.Logs)
+	go p.watch(proc.Process, output, status, s.Logs)
 	return p, nil
 }
 
@@ -374,7 +380,16 @@ func (p *windowsProcess) Reading() (contract.AttemptReading, error) {
 	return p.last, nil
 }
 
-func (p *windowsProcess) watch(process windows.Handle, output io.ReadCloser, logs io.Writer) {
+func windowsStartCause(status *os.File) *contract.Cause {
+	defer status.Close()
+	code, err := io.ReadAll(status)
+	if err != nil {
+		return nil
+	}
+	return launchCause(string(code))
+}
+
+func (p *windowsProcess) watch(process windows.Handle, output io.ReadCloser, status *os.File, logs io.Writer) {
 	relayed := make(chan struct{})
 	go func() {
 		defer close(relayed)
@@ -392,9 +407,10 @@ func (p *windowsProcess) watch(process windows.Handle, output io.ReadCloser, log
 	_ = p.Kill()
 	waitJobEmpty(p.job)
 	<-relayed
+	cause := windowsStartCause(status)
 	_, _ = p.Reading()
 	p.mu.Lock()
-	p.exit = contract.Exit{Code: int(code), RAMPeak: jobPeak(p.job), At: time.Now()}
+	p.exit = contract.Exit{Code: int(code), RAMPeak: jobPeak(p.job), At: time.Now(), Cause: cause}
 	if waitErr != nil || err != nil {
 		p.exit.Cause = &contract.Cause{Operation: "exit", Class: "host", Code: contract.CauseExitUnknown}
 	}

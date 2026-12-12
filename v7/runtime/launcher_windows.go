@@ -28,6 +28,23 @@ var waitNamedPipe = kernel.NewProc("WaitNamedPipeW")
 type windowsLaunch struct {
 	Argv, Env []string
 	Dir       string
+	Status    windows.Handle // non-inheritable writer in the suspended launcher
+}
+
+// Keep launch failures off the job's stdout/stderr pipe. Only the trusted
+// launcher receives this handle. An older launcher ignores the extra JSON
+// field and Windows closes its writer on exit.
+func launchStatusPipe(process windows.Handle) (*os.File, windows.Handle, error) {
+	var read, write, remote windows.Handle
+	if err := windows.CreatePipe(&read, &write, nil, 0); err != nil {
+		return nil, 0, err
+	}
+	defer windows.CloseHandle(write)
+	if err := windows.DuplicateHandle(windows.CurrentProcess(), write, process, &remote, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
+		windows.CloseHandle(read)
+		return nil, 0, err
+	}
+	return os.NewFile(uintptr(read), "Windows launch status"), remote, nil
 }
 
 func startWindowsLauncher(launcher, pipe string, creds winaccount.Credentials) (windows.ProcessInformation, error) {
@@ -154,12 +171,28 @@ func runWindowsChild(pipe string) int {
 	cmd.Env, cmd.Dir = launch.Env, launch.Dir
 	cmd.Stdout, cmd.Stderr = conn, conn
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-	if err := cmd.Run(); err != nil {
+	return runWindowsCommand(cmd, launch.Status, (*exec.Cmd).Start)
+}
+
+func runWindowsCommand(cmd *exec.Cmd, status windows.Handle, start func(*exec.Cmd) error) int {
+	err := start(cmd)
+	if status != 0 { // an older worker supplies only the log pipe
+		if code := launchResource(err); code != "" {
+			var written uint32
+			_ = windows.WriteFile(status, []byte(code), &written, nil)
+		}
+		windows.CloseHandle(status)
+	}
+	if err != nil {
+		fmt.Fprintln(cmd.Stderr, "start Windows command:", err)
+		return 1
+	}
+	if err := cmd.Wait(); err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
 			return exit.ExitCode()
 		}
-		fmt.Fprintln(conn, "start Windows command:", err)
+		fmt.Fprintln(cmd.Stderr, "wait for Windows command:", err)
 		return 1
 	}
 	return 0

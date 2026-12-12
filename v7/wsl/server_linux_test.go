@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/rpc"
 	"net/rpc/jsonrpc"
@@ -24,7 +25,20 @@ type testRunner struct {
 	prepareErr, releaseErr, recordErr error
 }
 
-type testProcess struct{ contract.Process }
+type testProcess struct {
+	contract.Process
+	custody contract.Custody
+	done    chan contract.Exit
+}
+
+func (p *testProcess) Ref() contract.AttemptRef   { return p.custody.Ref }
+func (p *testProcess) Custody() contract.Custody  { return p.custody }
+func (p *testProcess) Started() (time.Time, bool) { return time.Time{}, false }
+func (p *testProcess) Done() <-chan contract.Exit { return p.done }
+func (p *testProcess) Thaw(bool) error            { return nil }
+func (p *testProcess) Reading() (contract.AttemptReading, error) {
+	return contract.AttemptReading{Ref: p.Ref()}, nil
+}
 
 func (r *testRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	if r.prepareErr != nil {
@@ -41,6 +55,10 @@ func (r *testRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.
 	return &testProcess{}, nil
 }
 
+func (r *testRunner) Adopt(context.Context, contract.Custody, io.Writer, int64) (contract.Process, error) {
+	return nil, errors.New("no live process to adopt")
+}
+
 // Exercise net/rpc's actual JSON codec. A direct Server call would preserve
 // Go error types even if the wire lost every field of a refusal.
 func bridge(t *testing.T, r *testRunner) guestCall {
@@ -50,6 +68,11 @@ func bridge(t *testing.T, r *testRunner) guestCall {
 	if err := server.RegisterName("Guest", b); err != nil {
 		t.Fatal(err)
 	}
+	return connectBridge(t, server)
+}
+
+func connectBridge(t *testing.T, server *rpc.Server) guestCall {
+	t.Helper()
 	clientEnd, serverEnd := net.Pipe()
 	go server.ServeCodec(jsonrpc.NewServerCodec(serverEnd))
 	client := jsonrpc.NewClient(clientEnd)
@@ -61,20 +84,52 @@ func bridge(t *testing.T, r *testRunner) guestCall {
 
 type guestRunner struct {
 	contract.Runner
-	call guestCall
+	call            guestCall
+	stopAfterCommit context.CancelFunc
 }
 
 func (r guestRunner) Start(ctx context.Context, local contract.ProcessSpec) (contract.Process, error) {
 	guest := local
 	guest.Dirs = contract.AttemptDirs{Root: Mount + "/attempt"}
 	guest.Logs, guest.Record = nil, nil
-	_, err := startGuest(ctx, r.call, Begin{ID: "attempt", Spec: guest}, local)
-	return nil, err
+	c, err := startGuest(ctx, r.call, Begin{ID: "attempt", Spec: guest}, local)
+	if err != nil {
+		return nil, err
+	}
+	if r.stopAfterCommit != nil {
+		r.stopAfterCommit()
+	}
+	return &testProcess{custody: c}, nil // worker exits without collecting the guest result
+}
+
+func (r guestRunner) Adopt(ctx context.Context, c contract.Custody, _ io.Writer, _ int64) (contract.Process, error) {
+	guest := c
+	guest.Group = strings.TrimPrefix(c.Group, groupPrefix)
+	guest.Dirs = contract.AttemptDirs{Root: Mount + "/attempt"}
+	if err := r.call(ctx, "Adopt", Resume{"restart", guest}, new(bool)); err != nil {
+		return nil, err
+	}
+	var exit contract.Exit
+	if err := r.call(ctx, "Wait", "restart", &exit); err != nil {
+		return nil, err
+	}
+	p := &testProcess{custody: c, done: make(chan contract.Exit, 1)}
+	p.done <- exit
+	return p, nil
 }
 
 type settlement struct {
 	contract.Queue
 	released chan contract.AttemptReport
+	settled  context.CancelFunc
+}
+
+func (s settlement) Complete(ctx context.Context, res contract.AttemptResult) error {
+	err := s.Queue.Complete(ctx, res)
+	if err == nil && s.settled != nil {
+		s.settled()
+	}
+	return err
 }
 
 func (s settlement) Checkin(ctx context.Context, c contract.Checkin) (contract.CheckinReply, error) {
@@ -84,7 +139,7 @@ func (s settlement) Checkin(ctx context.Context, c contract.Checkin) (contract.C
 	}
 	for _, d := range reply.Directives {
 		for _, a := range c.Attempts {
-			if d.Action == contract.ActRelease && d.Ref == a.Ref && a.Phase == contract.PhaseRefused {
+			if s.released != nil && d.Action == contract.ActRelease && d.Ref == a.Ref && a.Phase == contract.PhaseRefused {
 				select {
 				case s.released <- a:
 				case <-ctx.Done():
@@ -192,13 +247,80 @@ func TestLaunchCauseOverBridge(t *testing.T) {
 				t.Fatalf("settled exit %+v, %v", exit, err)
 			}
 		}
-		if err := call(ctx, "Forget", req.ID, new(bool)); err != nil {
+		guest := recorded
+		guest.Group = strings.TrimPrefix(guest.Group, groupPrefix)
+		guest.Dirs = req.Spec.Dirs
+		other := guest
+		other.Birth = "different"
+		if err := call(ctx, "Adopt", Resume{"wrong", other}, new(bool)); err == nil {
+			t.Fatal("a different process inherited the failure")
+		}
+		for _, id := range []string{"new", "latest"} {
+			if err := call(ctx, "Adopt", Resume{id, guest}, new(bool)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := call(ctx, "Forget", "latest", new(bool)); err != nil {
 			t.Fatal(err)
 		}
-		if err := call(ctx, "Wait", req.ID, new(contract.Exit)); err == nil {
-			t.Fatal("collected launch still present")
+		for _, id := range []string{req.ID, "new", "latest"} {
+			if err := call(ctx, "Wait", id, new(contract.Exit)); err == nil {
+				t.Fatalf("collected failure still present under %s", id)
+			}
 		}
 	})
+}
+
+func TestWorkerRestartBeforeGuestFailureCollection(t *testing.T) {
+	want := contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseMemoryHeadroom, Reason: "worker memory is full"}
+	r := &testRunner{releaseErr: &contract.CauseError{Cause: want}}
+	b := &Server{runner: r, decisions: map[string]*decision{}, processes: map[string]contract.Process{}}
+	server := rpc.NewServer()
+	if err := server.RegisterName("Guest", b); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	clock := contract.SystemClock{}
+	node, err := dev.NewQueue(dev.QueueConfig{DB: filepath.Join(root, "queue.db"), Clock: clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	job, err := node.Queue.Submit(ctx, contract.SubmitRequest{Spec: contract.Spec{
+		Name: "guest", Project: "test", Run: contract.RunSpec{Command: []string{"true"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, stop := context.WithCancel(ctx)
+	defer stop()
+	cfg := dev.WorkerConfig{
+		Node:  contract.NodeConfig{Host: "worker", StateRoot: filepath.Join(root, "state"), CacheRoot: filepath.Join(root, "cache")},
+		Clock: clock, Prober: probe.Fake(4, 8, nil), Transfer: files.NewTransfer("", "", nil),
+		API: node.Queue, Runner: guestRunner{call: connectBridge(t, server), stopAfterCommit: stop},
+		Bound: func() {
+			if err := node.Queue.Tick(ctx); err != nil {
+				t.Error(err)
+			}
+		},
+	}
+	if err := dev.RunWorker(first, cfg); err != nil {
+		t.Fatal(err)
+	}
+	restarted, settled := context.WithCancel(ctx)
+	defer settled()
+	cfg.API = settlement{Queue: node.Queue, settled: settled}
+	cfg.Runner = guestRunner{call: connectBridge(t, server)}
+	cfg.Bound = nil
+	if err := dev.RunWorker(restarted, cfg); err != nil {
+		t.Fatal(err)
+	}
+	got, err := node.Queue.Job(ctx, job.ID)
+	if err != nil || got.ExecutionCause == nil || *got.ExecutionCause != want || got.Losses != 0 || got.State != contract.StateQueued {
+		t.Fatalf("settlement after restart: %s, cause %+v, losses %d, err %v", got.State, got.ExecutionCause, got.Losses, err)
+	}
 }
 
 func TestConfirmReplayRetainsExactProcess(t *testing.T) {
