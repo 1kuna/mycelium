@@ -464,7 +464,9 @@ type EnvRequest struct {
 	ViewLeaseRoot           string                 // attempt directory held against crash cleanup while a view is open
 	ViewFailed              func(reason string)    // report a host failure creating a launch view
 	ImageCopyRoot           string                 // attempt's directory within the masked project wheel cache
+	ForceImageCopy          bool                   // retry a launch whose prepared overlay could not attach
 	RecordPublicEnvironment func(key string) error // journal retention before writing shared artifacts
+	RecordReusedImageView   func(key string) error // journal a view of an existing image during preparation
 	CacheOnly               bool                   // refuse a missing recipe rather than building it
 	BuildRunning            func(bool)             // marks actual installer execution for background start-window accounting
 	BackgroundRAM           uint64                 // run a recipe only, in background priority, with this RAM limit
@@ -495,6 +497,7 @@ type Activation struct {
 	ExtensionRoot   string           // materialized extension bundle
 	View            *EnvironmentView // copy-on-write view of a verified wheel image
 	ViewReason      string           // why ordinary preparation was used
+	ViewStartFailed bool             // a prep process could not attach its view; release the held keys even on error
 	Key             string
 	Env             map[string]string // PATH and variables the environment adds
 	Dir             string

@@ -2608,6 +2608,163 @@ func TestRemoveReleasedAttemptWithVolatileWorkdir(t *testing.T) {
 
 type viewAndSidecarFallbackEnvs struct{ fakeEnvs }
 
+type lateLaunchViewEnvs struct {
+	fakeEnvs
+	preparationError bool
+	sidecarOnly      bool
+	copyErr          error
+}
+
+func (e lateLaunchViewEnvs) Prepare(_ context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	if req.ForceImageCopy {
+		return contract.Activation{Key: "image", Dir: "/copy", ImageCopies: []string{"/copy"}}, e.copyErr
+	}
+	if req.RecordReusedImageView != nil {
+		if err := req.RecordReusedImageView(strings.Repeat("a", 64)); err != nil {
+			return contract.Activation{}, err
+		}
+	}
+	if err := req.RecordPublicEnvironment(strings.Repeat("b", 64)); err != nil {
+		return contract.Activation{}, err
+	}
+	act := contract.Activation{View: &contract.EnvironmentView{Method: "overlayfs"}}
+	if e.preparationError {
+		act.ViewStartFailed = true
+		return act, fmt.Errorf("extension setup: %w", contract.ErrPublicViewUnavailable)
+	}
+	act.Key, act.Dir = "image", "/image"
+	if e.sidecarOnly {
+		act.View = nil
+		act.SidecarOverlays = []contract.EnvironmentOverlay{{Image: "/helper"}}
+	} else {
+		act.Overlay = &contract.EnvironmentOverlay{Image: act.Dir}
+	}
+	return act, nil
+}
+
+type lateLaunchViewRunner struct {
+	*fakeRunner
+	recorded bool
+	err      error
+}
+
+func (r lateLaunchViewRunner) Start(ctx context.Context, spec contract.ProcessSpec) (contract.Process, error) {
+	if spec.EnvOverlay != nil || len(spec.SidecarOverlays) > 0 {
+		if r.recorded {
+			if err := spec.Record(contract.Custody{Ref: spec.Ref, Dirs: spec.Dirs, Leader: 42}); err != nil {
+				return nil, err
+			}
+		}
+		if r.err != nil {
+			return nil, r.err
+		}
+		return nil, fmt.Errorf("attach mount: %w", contract.ErrPublicViewUnavailable)
+	}
+	return r.fakeRunner.Start(ctx, spec)
+}
+
+func TestLaunchRetriesLateViewFailureWithCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		prep, sidecar, recorded bool
+		err                     error
+	}{
+		{name: "main"}, {name: "sidecar", sidecar: true}, {name: "preparation", prep: true},
+		{name: "unrelated start error", err: errors.New("failed to start")},
+		{name: "custody already recorded", recorded: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.w.cfg.Envs = lateLaunchViewEnvs{preparationError: tc.prep, sidecarOnly: tc.sidecar}
+			h.w.cfg.Runner = lateLaunchViewRunner{fakeRunner: h.runner, recorded: tc.recorded, err: tc.err}
+			h.w.setWheelViewsProven(true)
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				l.WorkerData = contract.WorkerDataEphemeral
+				recipe := contract.EnvironmentRecipe{LockFile: "pylock.toml"}
+				if tc.sidecar {
+					l.Variant.SidecarEnvironments = []contract.EnvironmentRecipe{recipe}
+					l.Extension = &contract.Extension{}
+				} else {
+					l.Variant.Environment = &recipe
+				}
+			})}})
+			h.cycle()
+			h.until(func() bool { return h.phase(ref1, contract.PhaseRunning)() || h.phase(ref1, contract.PhaseRefused)() }, false)
+			if tc.recorded || tc.err != nil {
+				if h.runner.count() != 0 || !h.phase(ref1, contract.PhaseRefused)() {
+					t.Fatal("retried a start error without pre-custody view failure")
+				}
+				want := "launch_failed"
+				if tc.recorded {
+					want = contract.CauseEnvironmentNotReady
+				}
+				h.cycle()
+				if r, _ := h.report(ref1); r.Cause == nil || r.Cause.Code != want {
+					t.Fatalf("start refusal cause = %+v, want %s", r.Cause, want)
+				}
+				return
+			}
+			if h.runner.count() != 1 || len(h.runner.spec(0).ImageCopies) != 1 {
+				t.Fatalf("late view failure did not launch with a copy, successful starts = %d", h.runner.count())
+			}
+			recs, err := readRecords(h.root)
+			if err != nil || len(recs) != 1 || !slices.Equal(recs[0].RetainedImages, []string{strings.Repeat("b", 64)}) ||
+				len(recs[0].ImageViews) != 0 || recs[0].EnvironmentView == nil ||
+				recs[0].EnvironmentView.Method != "" || recs[0].EnvironmentView.Reason == "" {
+				t.Fatalf("custody after fallback = %+v, %v", recs, err)
+			}
+			h.w.mu.Lock()
+			inv := h.w.inventory
+			h.w.mu.Unlock()
+			if inv.WheelImages || inv.WheelImageViewFailure == "" {
+				t.Fatalf("late failure did not withdraw views: %+v", inv)
+			}
+		})
+	}
+}
+
+func TestExplicitExtensionCheckRetriesLateViewFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "copy works"},
+		{name: "view unavailable during retry", err: contract.ErrPublicViewUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.w.cfg.Envs = lateLaunchViewEnvs{preparationError: true, copyErr: tc.err}
+			h.w.setWheelViewsProven(true)
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				l.WorkerData = contract.WorkerDataEphemeral
+				l.Variant.Environment = &contract.EnvironmentRecipe{LockFile: "pylock.toml"}
+				l.Extension = &contract.Extension{}
+				l.Check, l.CheckOnly = true, true
+			})}})
+			h.cycle()
+			h.until(func() bool {
+				_, delivered := h.api.result()
+				return delivered || h.phase(ref1, contract.PhaseRefused)()
+			}, false)
+			if h.runner.count() != 0 {
+				t.Fatal("an explicit check started the main command")
+			}
+			got, delivered := h.api.result()
+			if tc.err == nil {
+				if !delivered || !got.Success || got.Outcome != contract.OutcomeAccepted {
+					t.Fatalf("fallback check result = %+v", got)
+				}
+				return
+			}
+			h.cycle()
+			r, _ := h.report(ref1)
+			if delivered || r.Cause == nil || r.Cause.Code != contract.CauseEnvironmentNotReady || r.Cause.Reason == "" {
+				t.Fatalf("unavailable view reported as a qualification verdict: result %+v, refusal %+v", got.Cause, r.Cause)
+			}
+		})
+	}
+}
+
 func (viewAndSidecarFallbackEnvs) Prepare(context.Context, contract.EnvRequest) (contract.Activation, error) {
 	return contract.Activation{
 		View:       &contract.EnvironmentView{Method: "overlayfs", Duration: time.Second},

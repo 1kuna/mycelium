@@ -211,6 +211,12 @@ func (w *worker) awaitRelease(a *attempt) {
 // The same launch request governs the fallback, including cache-only grants.
 func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contract.Activation, error) {
 	req.ViewFailed = w.withdrawWheelViews
+	req.RecordReusedImageView = func(key string) error {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		a.rec.ImageViews = appendUnique(a.rec.ImageViews, []string{key})
+		return writeRecord(w.cfg.Node.StateRoot, a.rec)
+	}
 	if a.launch.Variant.UsesIsolatedImages() || a.launch.Variant.UsesWheelImages() || req.Recipe.IsolatedImage() || req.Recipe.LockedWheels() {
 		views := environmentViewsRoot(a.dirs)
 		if err := removeAttemptTree(views); err != nil {
@@ -236,7 +242,7 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contra
 	if req.Extension != nil || req.Check || req.Recipe.LockFile == "" {
 		return w.cfg.Envs.Prepare(a.launchCtx, req)
 	}
-	if a.rec.PrivateData {
+	if a.rec.PrivateData && !req.ForceImageCopy {
 		view := req
 		view.ViewRoot = filepath.Join(a.dirs.Scratch, "environment-view")
 		if err := removeAttemptTree(view.ViewRoot); err != nil {
@@ -342,12 +348,42 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	if err := errors.Join(findings...); err != nil {
 		return w.refuse(a, causeOf(err, "staging_failed"), err)
 	}
+	result, lateViewErr := w.prepareAndStart(a, st, staged, staging, wd, devices, "")
+	if lateViewErr == nil {
+		return result
+	}
+	reason := env.WheelImageReason(lateViewErr)
+	w.withdrawWheelViews(reason)
+	w.mu.Lock()
+	a.rec.ImageViews = nil
+	a.rec.EnvironmentView = &contract.EnvironmentView{Reason: reason}
+	err = writeRecord(w.cfg.Node.StateRoot, a.rec)
+	w.mu.Unlock()
+	if err != nil {
+		return w.refuse(a, causeOf(err, "custody_unwritable"), err)
+	}
+	if err := environmentViewsIdle(w.cfg.Runner, a.dirs.Root); err != nil {
+		return w.refuse(a, unavailableLaunchView(reason), err)
+	}
+	fmt.Fprintf(a.spool, "environment: %s; retrying launch preparation\n", reason)
+	result, _ = w.prepareAndStart(a, st, staged, staging, wd, devices, reason)
+	return result
+}
+
+// prepareAndStart returns a retry signal only for a failed view attachment
+// before its process began. The caller can switch activation without staging again.
+func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, staging time.Duration, wd string, devices []contract.Device, fallbackReason string) (*contract.AttemptResult, error) {
+	if res, stopped := w.interrupted(a); stopped {
+		return res, nil
+	}
+	l := &a.launch
 	// One environment for the attempt's command and for the check that gates
 	// it (#2909): procenv.Attempt around whichever activation each runs in.
 	attemptEnv := func(act contract.Activation) map[string]string {
 		return procenv.Attempt(w.environ, l, a.dirs, act, st.Env, devices, w.cfg.Node.Host)
 	}
 	var act contract.Activation
+	var err error
 	npm := npmRecipe(l)
 	if l.Variant.Environment != nil || l.Extension != nil || l.Check {
 		w.setPhase(a, contract.PhasePreparing)
@@ -357,7 +393,8 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		req := contract.EnvRequest{Target: l.Variant.Target, Extension: l.Extension, Check: l.Check, Devices: devices, CacheOnly: l.CacheOnly,
 			HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: attemptEnv, Isolation: l.Variant.Isolation, OOMScoreAdj: l.OOMScoreAdj,
 			QualificationRoot: qualificationRoot(a.dirs), SidecarRecipes: l.Variant.SidecarEnvironments,
-			ViewLeaseRoot: a.dirs.Root}
+			ViewLeaseRoot:  a.dirs.Root,
+			ForceImageCopy: fallbackReason != ""}
 		if a.rec.PrivateData && !l.RetainEnvironment {
 			req.PrivateRoot = privateEnvironmentRoot(a.dirs)
 			if npm != nil {
@@ -373,8 +410,16 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		began := w.clock.Now()
 		act, err = w.prepareEnvironment(a, req)
 		defer act.CloseViews()
+		shared := req.PrivateRoot == "" || act.View != nil || l.Variant.UsesIsolatedImages() || l.Variant.UsesWheelImages()
+		if act.ViewStartFailed || err == nil && shared {
+			a.envKeys = append(a.envKeys, act.SidecarKeys...)
+			a.envKeys = append(a.envKeys, act.Key)
+		}
+		if fallbackReason == "" && act.ViewStartFailed && errors.Is(err, contract.ErrPublicViewUnavailable) {
+			return nil, err
+		}
 		view := act.View
-		if reason := cmp.Or(act.ViewReason, env.WheelImageReason(err)); reason != "" {
+		if reason := cmp.Or(fallbackReason, act.ViewReason, env.WheelImageReason(err)); reason != "" {
 			var reported contract.EnvironmentView
 			if act.View != nil {
 				reported = *act.View
@@ -386,22 +431,36 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		a.rec.EnvironmentView = view
 		w.mu.Unlock()
 		if err != nil {
-			cause := causeOf(err, contract.CauseEnvironmentBuildFailed)
-			if l.CheckOnly && errors.Is(err, env.ErrQualification) && a.launchCtx.Err() == nil {
-				return w.checked(a, began, err)
+			if errors.Is(err, contract.ErrPublicViewUnavailable) {
+				reason := cmp.Or(fallbackReason, env.WheelImageReason(err))
+				w.withdrawWheelViews(reason)
+				return w.refuse(a, unavailableLaunchView(reason), err), nil
 			}
-			return w.refuse(a, environmentFailure(cause, err), err)
-		}
-		if req.PrivateRoot == "" || act.View != nil || l.Variant.UsesIsolatedImages() || l.Variant.UsesWheelImages() {
-			a.envKeys = append(act.SidecarKeys, act.Key)
+			cause := causeOf(err, contract.CauseEnvironmentBuildFailed)
+			copyUnavailable := fallbackReason != "" && (cause.Class == "storage_full" || cause.Code == contract.CauseEnvironmentNotReady ||
+				errors.Is(err, syscall.ENOSPC))
+			if l.CheckOnly && !copyUnavailable && a.launchCtx.Err() == nil {
+				return w.checked(a, began, err), nil
+			}
+			if cause.Reason == "" {
+				cause.Reason = env.WheelImageReason(err)
+			}
+			if cause.Reason == "" {
+				if l.Extension != nil {
+					cause.Reason = fmt.Sprintf("environment or check for extension %s@%s", l.Extension.Name, l.Extension.Version)
+				} else {
+					cause.Reason = fmt.Sprintf("environment for lock %q", req.Recipe.LockFile)
+				}
+			}
+			return w.refuse(a, cause, err), nil
 		}
 		if l.CheckOnly {
-			return w.checked(a, began, nil)
+			return w.checked(a, began, nil), nil
 		}
 	}
 	if npm != nil {
 		if err := linkNPMModules(a.dirs.Work, l.Workdir, npm.LockFile, act.Dir); err != nil {
-			return w.refuse(a, environmentFailure(causeOf(err, contract.CauseEnvironmentBuildFailed), err), err)
+			return w.refuse(a, causeOf(err, contract.CauseEnvironmentBuildFailed), err), nil
 		}
 	}
 	command, sidecars := l.Command, l.Sidecars
@@ -465,12 +524,12 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		return writeRecord(w.cfg.Node.StateRoot, a.rec)
 	}
 	if res, stopped := w.interrupted(a); stopped {
-		return res
+		return res, nil
 	}
 	if l.StartBy != nil && w.clock.Now().After(*l.StartBy) {
 		// A production command never begins after its start window closed;
 		// the queue fails the job on the refusal.
-		return w.refuse(a, &contract.Cause{Operation: "start", Class: "job", Code: "start_deadline_exceeded"}, nil)
+		return w.refuse(a, &contract.Cause{Operation: "start", Class: "job", Code: "start_deadline_exceeded"}, nil), nil
 	}
 	// The tree must outlive this worker process (MY-55): it never ends with a context.
 	// An upgrade's re-exec waits for a start in flight: one between its
@@ -478,12 +537,23 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	w.startMu.Lock()
 	if w.reexec {
 		w.startMu.Unlock()
-		return nil // the next process launches it again from its record
+		return nil, nil // the next process launches it again from its record
 	}
 	proc, err := w.cfg.Runner.Start(context.WithoutCancel(a.ctx), spec)
 	w.startMu.Unlock()
 	if err != nil {
-		return w.refuse(a, causeOf(err, "launch_failed"), err)
+		if errors.Is(err, contract.ErrPublicViewUnavailable) {
+			w.mu.Lock()
+			unrecorded := a.rec.Custody == nil
+			w.mu.Unlock()
+			if fallbackReason == "" && proc == nil && unrecorded && (act.Overlay != nil || len(act.SidecarOverlays) > 0) {
+				return nil, err
+			}
+			reason := cmp.Or(fallbackReason, env.WheelImageReason(err))
+			w.withdrawWheelViews(reason)
+			return w.refuse(a, unavailableLaunchView(reason), err), nil
+		}
+		return w.refuse(a, causeOf(err, "launch_failed"), err), nil
 	}
 	w.mu.Lock()
 	a.proc, a.phase = proc, contract.PhaseRunning
@@ -506,7 +576,11 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	}
 	w.mu.Unlock()
 	w.poke()
-	return nil
+	return nil, nil
+}
+
+func unavailableLaunchView(reason string) *contract.Cause {
+	return &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentNotReady, Reason: reason}
 }
 
 // checked ends an extension check job (Launch.CheckOnly) with the check's

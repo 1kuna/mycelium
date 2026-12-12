@@ -268,11 +268,12 @@ func readMarker(dir string) (marker, error) {
 
 // Prepare makes the recipe's environment present (building it from the
 // exact lock when missing) and, when asked, qualifies the extension variant
-// for req.Target on req.Devices. The environment is held until Release.
+// for req.Target on req.Devices. The environment is held until Release,
+// including on a view attachment error so the caller can retry from that image.
 func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
 	image := r.Recipe.LockedWheels() || r.Recipe.IsolatedImage()
 	imageSidecar := slices.ContainsFunc(r.SidecarRecipes, isImageRecipe)
-	if r.ViewRoot != "" && !image && r.Extension == nil {
+	if r.ViewRoot != "" && !r.ForceImageCopy && !image && r.Extension == nil {
 		if c.public == nil {
 			return contract.Activation{}, contract.ErrPublicViewUnavailable
 		}
@@ -326,17 +327,23 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		if r.ViewRoot != "" && (image || imageSidecar) {
 			r.ExtensionCache = r.ViewRoot + "-extension-cache"
 		}
-		err = c.command(ctx, r, &act, logs)
-		if err == nil {
+		var viewStartFailed bool
+		if err = c.command(ctx, r, &act, logs); err == nil {
 			err = c.setup(ctx, r, act, logs)
-		}
-		if err == nil && r.Check {
-			if err = c.qualify(ctx, r, act, logs); err != nil {
-				err = fmt.Errorf("%w: %w", ErrQualification, err)
+			if err == nil && r.Check {
+				if err = c.qualify(ctx, r, act, logs); err != nil {
+					err = fmt.Errorf("%w: %w", ErrQualification, err)
+				}
 			}
+			viewStartFailed = (act.Overlay != nil || len(act.SidecarOverlays) > 0) &&
+				errors.Is(err, contract.ErrPublicViewUnavailable)
 		}
 		if err != nil {
 			act.CloseViews()
+			if viewStartFailed {
+				return contract.Activation{View: act.View, ViewReason: act.ViewReason,
+					ViewStartFailed: true, Key: act.Key, SidecarKeys: act.SidecarKeys}, err
+			}
 			c.Release(append(act.SidecarKeys, act.Key)...)
 			return contract.Activation{View: act.View, ViewReason: act.ViewReason}, err
 		}
@@ -360,6 +367,9 @@ func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRe
 		}
 		return cache.preparePublic(ctx, r)
 	default:
+		if r.ForceImageCopy {
+			r.ViewRoot = "" // ordinary recipes retry through their regular installer
+		}
 		if r.PrivateRoot != "" {
 			private := newCacheAt(r.PrivateRoot, nil, c.run, c.clock)
 			r.CacheOnly = false

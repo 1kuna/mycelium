@@ -44,6 +44,7 @@ type record struct {
 	EnvironmentView       *contract.EnvironmentView `json:"environment_view,omitempty"`
 	PublicEnvironment     string                    `json:"public_environment,omitempty"`
 	RetainedImages        []string                  `json:"retained_images,omitempty"`
+	ImageViews            []string                  `json:"image_views,omitempty"`
 	Deletion              *contract.DeletionReceipt `json:"deletion,omitempty"` // unset time means deletion is pending
 	// LogBase is the log spool's length when the tree started: what came
 	// before (environment preparation) is not in the supervisor's log.
@@ -274,10 +275,12 @@ func (w *worker) prepareReplay(a *attempt) bool {
 		defer w.mu.Unlock()
 		rec := a.rec
 		rec.JournalsQualification = true
+		rec.ImageViews = nil
 		if err := writeRecord(w.cfg.Node.StateRoot, rec); err != nil {
 			return err
 		}
 		a.rec.JournalsQualification = true
+		a.rec.ImageViews = nil
 		return nil
 	})
 }
@@ -429,7 +432,7 @@ func (w *worker) recover(ctx context.Context) error {
 	holds := map[contract.AttemptRef]func(){}
 	for _, rec := range recs {
 		if !rec.Released && rec.Result == nil && (rec.Custody != nil || rec.Launch.Check || hasImageSetup(rec.Launch)) {
-			images := slices.Clone(rec.RetainedImages)
+			images := appendUnique(slices.Clone(rec.RetainedImages), rec.ImageViews)
 			if rec.EnvironmentView != nil && rec.EnvironmentView.Method != "" && rec.PublicEnvironment != "" {
 				images = append(images, rec.PublicEnvironment)
 			}

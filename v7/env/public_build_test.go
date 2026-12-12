@@ -837,6 +837,77 @@ type wheelSupportRunner struct{ stepRunner }
 
 func (*wheelSupportRunner) ProtectsWheelImages() bool { return true }
 
+type lateViewStepRunner struct {
+	wheelSupportRunner
+	failStep string
+}
+
+func (*lateViewStepRunner) PrepareOverlay(context.Context, *contract.EnvironmentOverlay, string, string) error {
+	return nil
+}
+
+func (r *lateViewStepRunner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
+	if s.Command[0] == r.failStep && (s.EnvOverlay != nil || len(s.SidecarOverlays) != 0) {
+		return nil, fmt.Errorf("attach mount: %w", contract.ErrPublicViewUnavailable)
+	}
+	return r.wheelSupportRunner.Start(ctx, s)
+}
+
+func TestLateViewFailureDuringExtensionPreparation(t *testing.T) {
+	for _, tc := range []struct {
+		name, stage string
+		sidecar     bool
+	}{{"setup", "setup", false}, {"check", "check", false}, {"sidecar check", "check", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			runner := &lateViewStepRunner{failStep: tc.stage}
+			runner.install = func(s contract.ProcessSpec) error {
+				if output := s.Env[contract.EnvCheckOutput]; output != "" {
+					return os.WriteFile(output, []byte("same\n"), 0600)
+				}
+				return nil
+			}
+			c := NewWithProjectWheels(root, nil, runner, func(context.Context, string, contract.FileRef, string) error {
+				return errors.New("unexpected wheel download")
+			}).(*Cache)
+			c.public.cloneTree = func(context.Context, string, string) string { return "" }
+			recipe := contract.EnvironmentRecipe{LockFile: wheelPlanFile, Python: "3.12",
+				Files: map[string][]byte{wheelPlanFile: []byte("lock-version = '1.0'\ncreated-by = 'uv'\npackages = []\n")}}
+			key := publicRecipeKey(recipe)
+			image := c.public.envDir(key)
+			mustWrite(t, filepath.Join(image, markerFile), fmt.Appendf(nil, `{"key":%q,"public":true,"wheel_records_checked":true}`, key), 0600)
+			mustWrite(t, filepath.Join(image, "venv", "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
+			mustWrite(t, filepath.Join(image, "venv", "bin", "python"), nil, 0700)
+			x := fixtureExtension(t, "")
+			x.Variants[0].Setup = []string{"setup"}
+			x.Variants[0].Check = []string{"check"}
+			req := contract.EnvRequest{Recipe: recipe, Extension: x, Target: x.Variants[0].Target,
+				ViewRoot: filepath.Join(t.TempDir(), "view"), Check: true, JobEnv: attemptEnv(t, x),
+				ImageCopyRoot: filepath.Join(ProjectWheelCache(root), contract.ImageCopiesDir, "attempt")}
+			if tc.sidecar {
+				main := contract.EnvironmentRecipe{Build: []string{"main"}}
+				main.Key = RecipeKey(main)
+				mustWrite(t, filepath.Join(c.envDir(main.Key), markerFile), fmt.Appendf(nil, `{"key":%q}`, main.Key), 0600)
+				x.Variants[0].Environments["helper"] = recipe
+				x.Variants[0].Execution.Sidecars = []contract.Sidecar{{Name: "helper", Environment: "helper", Command: []string{"true"}}}
+				req.Recipe, req.SidecarRecipes = main, []contract.EnvironmentRecipe{recipe}
+			}
+			act, err := c.Prepare(t.Context(), req)
+			if !errors.Is(err, contract.ErrPublicViewUnavailable) || !act.ViewStartFailed {
+				t.Fatalf("late failure lost its retry signal: %+v, %v", act, err)
+			}
+			defer c.Release(append(act.SidecarKeys, act.Key)...)
+			req.ForceImageCopy = true
+			req.ViewRoot = filepath.Join(t.TempDir(), "retry")
+			act, err = c.Prepare(t.Context(), req)
+			if err != nil || act.Overlay != nil || len(act.ImageCopies) != 1 {
+				t.Fatalf("copy retry failed: %+v, %v", act, err)
+			}
+			c.Release(append(act.SidecarKeys, act.Key)...)
+		})
+	}
+}
+
 func TestLaunchCopyBudgetIncludesAllocation(t *testing.T) {
 	const block = 4096
 	source := t.TempDir()

@@ -129,7 +129,9 @@ Shared caches follow the worker's normal disk retention.
 
 For authored wheel locks and isolated images, Linux can use a writable
 launch copy when a view fails. The worker reserves disk headroom for each
-in-flight copy and removes the copy on release, including when it preserves
+in-flight copy. If a view fails to attach before setup, qualification or the
+main command starts, the worker prepares the copy and retries the launch.
+It removes the copy on release, including when it preserves
 other attempt files. The cache sweep can finish removing copies that were
 marked released before a worker restart. The receipt records the view
 failure and lists any newly built image that remains cached. An image
