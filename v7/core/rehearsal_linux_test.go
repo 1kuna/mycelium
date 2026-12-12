@@ -26,7 +26,7 @@ import (
 
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
-	"mycelium/v7/env"
+	environment "mycelium/v7/env"
 	"mycelium/v7/files"
 	"mycelium/v7/install"
 	"mycelium/v7/plan"
@@ -394,7 +394,7 @@ func startTrialWorker(t *testing.T, c *trialCluster) *trialWorker {
 	cfg := worker.Config{
 		Cluster: c.id, Node: contract.NodeConfig{Host: "worker", StateRoot: root, CacheRoot: cache},
 		API: a, Runner: runner, Clock: contract.SystemClock{}, Prober: probe.Fake(1, 8, nil),
-		Envs: env.New(filepath.Join(cache, "env"), sweep, runner), Sweeper: sweep, Transfer: transfer,
+		Envs: environment.New(filepath.Join(cache, "env"), sweep, runner), Sweeper: sweep, Transfer: transfer,
 		Stager: files.NewStager(filepath.Join(cache, "inputs"), "", transfer, sweep), Collect: files.Collect,
 		Publish: func(ref contract.AttemptRef, dir, session string) worker.Publisher {
 			return files.NewPublisher(transfer, a, "worker", session, dir, ref)
