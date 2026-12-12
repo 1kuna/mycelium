@@ -3,12 +3,15 @@ package store
 import (
 	"bytes"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"modernc.org/sqlite"
 )
 
 func TestBindingRequiresRegisteredDirectory(t *testing.T) {
@@ -84,6 +87,57 @@ func TestSeedIntegrityBeforeRecovery(t *testing.T) {
 			if seed, err := OpenSeed(path); err == nil {
 				seed.Close()
 				t.Fatal("opened a damaged seed for replay")
+			}
+		})
+	}
+}
+
+func TestIncompleteSeedFile(t *testing.T) {
+	for _, damage := range []string{"missing-marker", "truncated"} {
+		t.Run(damage, func(t *testing.T) {
+			root := t.TempDir()
+			d := batchDB(t, filepath.Join(root, "source.db"), time.Unix(1000, 0))
+			j := startJournal(t, d)
+			pin, path := backupSeed(t, j)
+			if err := pinTestSeed(t, d, "orphan", filepath.Join(root, "absent.db")); err != nil {
+				t.Fatal(err)
+			}
+			if err := j.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if damage == "missing-marker" {
+				db, err := sql.Open("sqlite", path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = db.Exec("DELETE FROM seed_pin")
+				if err := errors.Join(err, db.Close()); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				// Keep the SQLite header and application ID, lose the tail.
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Truncate(path, info.Size()/2); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := d.StartJournal()
+			var corrupt *sqlite.Error
+			if damage == "missing-marker" && !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("missing marker did not stop recovery: %v", err)
+			}
+			if damage == "truncated" && !errors.As(err, &corrupt) {
+				t.Fatalf("truncated image did not stop recovery: %v", err)
+			}
+			if pins, err := d.SeedPins(); err != nil || len(pins) != 2 || !slices.Contains(pins, pin) {
+				t.Fatalf("retired pins on incomplete inventory: %q %v", pins, err)
+			}
+			if seed, err := OpenSeed(path); err == nil {
+				seed.Close()
+				t.Fatal("opened an incomplete seed for replay")
 			}
 		})
 	}

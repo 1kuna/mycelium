@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
@@ -267,6 +268,10 @@ func TestJournalBackupWhileWriting(t *testing.T) {
 	if !reflect.DeepEqual(tableRows(t, seed, Settings), tableRows(t, d, Settings)) {
 		t.Fatal("seed missed concurrent writes")
 	}
+}
+
+func (j *Journal) backupSeed(ctx context.Context, path string, link func(string, string) error) (string, error) {
+	return j.publishSeed(ctx, path, link, (*os.Root).Rename)
 }
 
 func backupSeed(t *testing.T, j *Journal) (string, string) {
@@ -560,6 +565,119 @@ func TestExpiredLinkReplacement(t *testing.T) {
 	}
 }
 
+func TestInterruptedExpiryCleanup(t *testing.T) {
+	const crash = 42
+	now := time.Unix(1000, 0)
+	if dir := os.Getenv("MYCE_TEST_EXPIRY_DIR"); dir != "" {
+		d := batchDB(t, filepath.Join(filepath.Dir(dir), "source.db"), now)
+		j := startJournal(t, d)
+		_, err := j.publishSeed(t.Context(), filepath.Join(dir, "seed.db"), func(from, to string) error {
+			if err := os.Link(from, to); err != nil {
+				return err
+			}
+			id, err := SeedPin(to)
+			if err != nil {
+				return err
+			}
+			return d.movePin(id, nil)
+		}, func(root *os.Root, name, captured string) error {
+			// Exchange the leaf after the last check, then crash after capture.
+			if err := root.Remove(name); err != nil {
+				return err
+			}
+			if err := root.Link("live.db", name); err != nil {
+				return err
+			}
+			if err := root.Rename(name, captured); err != nil {
+				return err
+			}
+			if os.Getenv("MYCE_TEST_RELINK") != "" {
+				if err := root.Link(captured, name); err != nil {
+					return err
+				}
+			}
+			os.Exit(crash)
+			return nil
+		})
+		t.Fatalf("missed capture crash: %v", err)
+	}
+	for _, point := range []string{"captured", "relinked"} {
+		t.Run(point, func(t *testing.T) {
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			dir := filepath.Join(t.TempDir(), "publication")
+			must(os.Mkdir(dir, 0700))
+			live := filepath.Join(dir, "live.db")
+			must(os.WriteFile(live, []byte("live"), 0600))
+			original, err := os.Stat(live)
+			if err != nil {
+				t.Fatal(err)
+			}
+			env := []string{"MYCE_TEST_EXPIRY_DIR=" + dir}
+			if point == "relinked" {
+				env = append(env, "MYCE_TEST_RELINK=1")
+			}
+			runCrashChild(t, "TestInterruptedExpiryCleanup", crash, env...)
+			d := batchDB(t, filepath.Join(filepath.Dir(dir), "source.db"), now)
+			path := filepath.Join(dir, "seed.db")
+			if point == "captured" {
+				if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("capture still visible: %v", err)
+				}
+				stages, err := filepath.Glob(filepath.Join(dir, ".queue-seed-*"))
+				if err != nil || len(stages) != 1 {
+					t.Fatalf("missing private staging: %v %v", stages, err)
+				}
+				// Keep the private directory intact under a different parent,
+				// then replace just the private directory under the real parent.
+				stage := stages[0]
+				moved := dir + ".original"
+				oldStage := filepath.Join(moved, filepath.Base(stage))
+				must(os.Rename(dir, moved))
+				must(os.Mkdir(dir, 0700))
+				must(os.Rename(oldStage, stage))
+				if _, err := d.StartJournal(); !errors.Is(err, errSeedCleanup) {
+					t.Fatalf("accepted redirected parent: %v", err)
+				}
+				must(os.Rename(stage, oldStage))
+				must(os.Remove(dir))
+				must(os.Rename(moved, dir))
+				must(os.Rename(stage, stage+".saved"))
+				must(os.Mkdir(stage, 0700))
+				must(os.Link(live, filepath.Join(stage, "seed.db")))
+				if _, err := d.StartJournal(); !errors.Is(err, errSeedCleanup) {
+					t.Fatalf("accepted redirected staging: %v", err)
+				}
+				must(os.Remove(filepath.Join(stage, "seed.db")))
+				must(os.Remove(stage))
+				must(os.Rename(stage+".saved", stage))
+				must(os.WriteFile(path, []byte("new"), 0600))
+				if _, err := d.StartJournal(); !errors.Is(err, errSeedCleanup) || !errors.Is(err, os.ErrExist) {
+					t.Fatalf("accepted a conflicting destination: %v", err)
+				}
+				if data, err := os.ReadFile(path); err != nil || string(data) != "new" {
+					t.Fatalf("overwrote a newer destination: %v", err)
+				}
+				must(os.Remove(path))
+			}
+			j := startJournal(t, d)
+			if restored, err := os.Stat(path); err != nil || !os.SameFile(original, restored) {
+				t.Fatalf("lost captured replacement: %v", err)
+			}
+			if matches, err := filepath.Glob(filepath.Join(dir, ".queue-seed-*")); err != nil || len(matches) != 0 {
+				t.Fatalf("stranded private staging: %v %v", matches, err)
+			}
+			if err := j.StopJournal(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestExpiredLinkUsesRegisteredDirectory(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows may deny renaming an open directory")
@@ -589,7 +707,7 @@ func TestExpiredLinkUsesRegisteredDirectory(t *testing.T) {
 	if err := os.WriteFile(path, []byte("live"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := discardExpiredLink(root, "staged", "seed"); err != nil {
+	if err := discardExpiredLink(root, "staged", "seed", (*os.Root).Rename); err != nil {
 		t.Fatalf("cleanup lost the registered directory: %v", err)
 	}
 	if _, err := root.Stat("seed"); !errors.Is(err, os.ErrNotExist) {
