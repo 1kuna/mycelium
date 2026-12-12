@@ -338,7 +338,7 @@ class Deployments:
             else:
                 path = self.directory / (hashlib.sha256(model.model.encode()).hexdigest() + ".json")
                 state = PoolState(path, self.client, self.project)
-                await asyncio.to_thread(state.recover, self.client, None)
+                await asyncio.to_thread(state.recover, self.client, state.recipe)
                 slots = min(count, MAX_SLOTS) if unit == "slots" else 1
                 identity = {"model": model.model, "context": model.context, "snapshot": snapshot,
                             "targets": self.targets, "slots": slots,

@@ -258,6 +258,28 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 response = await http.post("/v1/chat/completions", json=request, headers=headers)
                 self.assertEqual(response.status, 404)
 
+                # A rolled-back first copy measured more than the calibration.
+                # Both a smaller retry and the original request need that peak.
+                ram = client.status.return_value["machines"][0]["sample"]["pools"][0]
+                ram["free_bytes"] = 9 << 30
+                client.submit.side_effect = [{"fan_out": {"children": [name]}}
+                                             for name in ("fit", "calibrate", "staged", "undersized")]
+                client.submit.reset_mock()
+                original_get = client.get.side_effect
+
+                def reading(child):
+                    result = original_get(child)
+                    if child == "staged":
+                        result["memory_attempts"][0]["memory_peak"]["pools_gb"]["ram"] = 5
+                        ram["free_bytes"] = 5 << 30
+                    return result
+
+                client.get.side_effect = reading
+                for replicas in (2, 1, 2):
+                    response = await http.put(path, json=dict(request, replicas=replicas), headers=headers)
+                    self.assertEqual(response.status, 409)
+                    self.assertEqual(client.submit.call_count, 3)
+
     async def test_resize_replaces_only_terminal_children(self):
         from mycelium.serving import Gateway, PoolState
 
