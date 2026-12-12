@@ -1,0 +1,143 @@
+"""Exercise the release gate locally with a fake toolchain and fleet."""
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import DEFAULT, Mock, patch
+
+spec = importlib.util.spec_from_file_location("deploy", Path(__file__).with_name("v7-deploy.py"))
+deploy = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(deploy)
+
+
+class ReleaseTests(unittest.TestCase):
+    def test_failed_checks_stop_before_publication(self):
+        for failure in ("vet", "test", "no-tests", "skipped"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                tool = root / "go"
+                tool.write_text("""#!/bin/sh
+case "$1" in
+    env) echo "$GOCACHE" ;;
+    vet|test)
+        echo "go $*"
+        if [ "$1" = "$FAIL_STEP" ]; then exit 7; fi
+        if [ "$1" = test ]; then
+            case "$FAIL_STEP" in
+                no-tests) echo '? mycelium/v7/plan [no test files]' ;;
+                skipped)
+                    echo '{"Action":"skip","Package":"mycelium/v7/plan","Test":"TestOnly"}'
+                    echo '{"Action":"pass","Package":"mycelium/v7/plan"}' ;;
+            esac
+        fi ;;
+    *) exit 2 ;;
+esac
+""")
+                tool.chmod(0o755)
+                env = dict(PATH=tmp + os.pathsep + os.environ["PATH"], GOCACHE=str(root / "cache"),
+                           FAIL_STEP=failure)
+                mac = Mock()
+                mac.system.return_value, mac.machine.return_value = "Darwin", "arm64"
+                fake = patch.multiple(deploy, platform=mac, build=DEFAULT, sign=DEFAULT, publish=DEFAULT,
+                                      clean_commit=Mock(return_value="123456789"),
+                                      status=Mock(return_value={"queue_release": "old"}), run=DEFAULT)
+                with fake as calls, patch.dict(os.environ, env), contextlib.redirect_stderr(io.StringIO()):
+                    calls["run"].return_value = json.dumps(
+                        {"darwin": ["./v7/plan"], "linux": {}, "windows": [], "no_tests": []})
+                    with self.assertRaisesRegex(ValueError, "release checks failed"):
+                        deploy.deploy({"ledger": tmp, "publisher_url": "https://example.test"}, 1)
+                    calls["publish"].assert_not_called()
+                    self.assertFalse(any("approve" in call.args for call in calls["run"].call_args_list))
+                log = next(root.glob("*/tests.log")).read_text()
+                if failure in ("no-tests", "skipped"):
+                    self.assertIn("requires a passing package", log)
+                elif failure == "test":
+                    self.assertIn("./v7/plan", log)
+                else:
+                    self.assertIn("go vet", log)
+
+    def test_release_requires_each_package_to_pass(self):
+        parser = Path(__file__).with_name("gate-test-output.py")
+        events = []
+        for name, expected in (("plan", 1), ("wsl", 0)):
+            event = {"Action": "pass", "Package": "mycelium/v7/" + name}
+            events.extend([dict(event, Test="TestFixture"), event])
+            proof = subprocess.run([sys.executable, parser, "./v7/plan", "./v7/wsl"],
+                                   input="".join(json.dumps(e) + "\n" for e in events),
+                                   text=True, capture_output=True)
+            self.assertEqual(proof.returncode, expected, proof.stderr)
+
+    def test_common_pass_cannot_substitute_for_linux_test(self):
+        parser = Path(__file__).with_name("gate-test-output.py")
+        package = {"Action": "pass", "Package": "mycelium/v7/probe"}
+        for linux, common, expected in (("skip", "pass", 1), ("pass", "pass", 0), ("pass", "fail", 1)):
+            events = [dict(package, Test="TestFloor", Action=common),
+                      dict(package, Test="TestLinuxPressureNotification", Action=linux), package]
+            proof = subprocess.run([sys.executable, parser, "./v7/probe", "--linux-files", "host_linux_test.go"],
+                                   input="".join(json.dumps(e) + "\n" for e in events),
+                                   text=True, capture_output=True)
+            self.assertEqual(proof.returncode, expected, proof.stderr)
+            if linux == "skip":
+                self.assertIn("Linux-only files host_linux_test.go", proof.stderr)
+
+    def test_linux_packages_require_a_successful_linux_gate(self):
+        selection = {"darwin": [], "linux": {"./v7/wsl": ["server_linux_test.go"]},
+                     "windows": [], "no_tests": ["./v7/localfs"]}
+        calls = []
+
+        def gate(argv, **kwargs):
+            calls.append((argv[2], kwargs["env"]["MYCE_GATE"]))
+            if argv[2] == "quick":
+                self.assertEqual(Path(argv[-1]).read_text(), "@release-linux\t./v7/wsl\tserver_linux_test.go\n")
+                return Mock(returncode=125)
+            return Mock(returncode=0)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(deploy, "run", return_value=json.dumps(selection)), \
+                patch.object(deploy.subprocess, "run", side_effect=gate):
+            log = Path(tmp) / "tests.log"
+            with self.assertRaisesRegex(ValueError, "exit 125"):
+                deploy.check_release("old", "commit", log)
+            self.assertIn("./v7/localfs: no test files", log.read_text())
+            self.assertEqual(calls, [("release", "native"), ("quick", "linux")])
+
+    def test_windows_evidence_requires_matching_commit_successful_workflow_and_job(self):
+        for head, workflow, result in (("other", "success", "success"), ("commit", "cancelled", "success"),
+                                      ("commit", "success", "skipped"), ("commit", "success", "success")):
+            evidence = {"headSha": head, "conclusion": workflow,
+                        "jobs": [{"name": "windows-commands", "conclusion": result}]}
+            with patch.object(deploy, "run", side_effect=['[{"databaseId": 7}]', json.dumps(evidence)]):
+                if head == "commit" and workflow == result == "success":
+                    deploy.check_windows("commit", ["./v7/cmd"], io.StringIO())
+                else:
+                    with self.assertRaisesRegex(ValueError, "no passing"):
+                        deploy.check_windows("commit", ["./v7/cmd"], io.StringIO())
+
+    def test_convergence_requires_one_complete_snapshot(self):
+        def snapshot(*machines):
+            return {"queue_release": "new",
+                    "hyphas": [{"id": name, "state": "idle", "version": "new"} for name in machines],
+                    "machines": [{"id": name, "fresh": True, "silent": False} for name in machines]}
+
+        # One worker's ID is also the name of the queue field in the receipt.
+        stale = snapshot("queue", "first")
+        stale["hyphas"][0]["state"] = "silent"
+        stale["machines"][0].update(fresh=False, silent=True)
+        off = snapshot("queue", "first")
+        off["hyphas"][0]["state"] = "off"
+        off["machines"][0].update(fresh=False, silent=True)
+        reads = [snapshot("first"), snapshot("queue"), None, stale, off, snapshot("queue", "first")]
+        with patch.object(deploy, "status", side_effect=reads) as status, patch.object(deploy.time, "sleep"):
+            receipt = deploy.convergence("cli", [], "new", {"queue", "first"}, 0, float("inf"))
+        self.assertEqual(status.call_count, len(reads))
+        self.assertTrue(receipt["all_converged"])
+        self.assertEqual([m["version"] for m in receipt["machines"]], ["new", "new"])
+
+
+if __name__ == "__main__":
+    unittest.main()

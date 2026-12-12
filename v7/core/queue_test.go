@@ -1623,6 +1623,38 @@ func TestSweptFilesInAWorkerReportAreUploadedAgain(t *testing.T) {
 	}
 }
 
+func TestWaitDistinguishesUnavailableAndInvalidRows(t *testing.T) {
+	e := newEnv(t)
+	opts := api.Options{Token: "fixture"}
+	old := api.Handler(e.q, e.blobs, opts)
+	e.reopen()
+	if err := e.q.write(func(tx *store.Tx) error {
+		return tx.Put(store.Jobs, "bad", "invalid job row", "p", 0, 0)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	current := api.Handler(e.q, e.blobs, opts)
+	for _, tc := range []struct {
+		handler http.Handler
+		body    string
+		status  int
+		code    string
+	}{
+		{old, `{"ids":["job"],"seconds":25}`, 503, "status_unavailable"}, // closed subscription
+		{old, `{"ids":["job"]}`, 503, "status_unavailable"},              // closed read pool
+		{current, `{"ids":["bad"],"seconds":25}`, 500, "request_failed"},
+		{current, `{"ids":["missing"]}`, 404, contract.CodeJobUnknown},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/wait", strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer fixture")
+		reply := httptest.NewRecorder()
+		tc.handler.ServeHTTP(reply, req)
+		if reply.Code != tc.status || reply.Header().Get("X-Myce-Error-Code") != tc.code {
+			t.Errorf("wait %s: got %d %s, want %d %s", tc.body, reply.Code, reply.Body, tc.status, tc.code)
+		}
+	}
+}
+
 func TestWaitWakesOnRevision(t *testing.T) {
 	e := newEnv(t)
 	j := e.submit(spec("x"))
