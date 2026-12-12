@@ -50,28 +50,28 @@ func (d *Driver) run() {
 	defer close(d.closed)
 	defer func() { d.closeErr = d.node.Close() }()
 	for !d.node.progress.stopped() {
+		// Give waiting control requests first refusal. Even if admission
+		// fails, always give peer traffic a turn before trying again.
+		if d.node.queue.pending == nil {
+			select {
+			case admit := <-d.control:
+				admit()
+			default:
+			}
+		}
 		control, background := d.control, d.background
 		if d.node.queue.pending != nil {
 			control, background = nil, nil
 		}
-		// Prefer already waiting control requests over background work.
-		// Keep peer traffic eligible even under sustained admission load.
 		select {
+		case <-d.node.progress.done:
+			return
 		case event := <-d.events:
 			event()
 		case admit := <-control:
 			admit()
-		default:
-			select {
-			case <-d.node.progress.done:
-				return
-			case event := <-d.events:
-				event()
-			case admit := <-control:
-				admit()
-			case admit := <-background:
-				admit()
-			}
+		case admit := <-background:
+			admit()
 		}
 	}
 }

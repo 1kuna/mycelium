@@ -39,11 +39,29 @@ func drive(t *testing.T, m *network, d *Driver) {
 func TestDriverSchedulesAfterCommit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := queueCluster(t)
-		n := m.campaign()
-		d := startDriver(n)
-		m.peers[1].node = nil
+		firstPeer := m.peers[1]
+		cfg := firstPeer.node.cfg
+		m.stop(1)
+		cfg.Apply, cfg.Applied = nil, 0
+		cfg.Transport = &link{1, m, make(chan struct{})}
+		d, err := OpenDriver(firstPeer.path, firstPeer.queuePath, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer d.Close()
+		for range 25 {
+			if err := d.Tick(); err != nil {
+				t.Fatal(err)
+			}
+			drive(t, m, d)
+			if d.LeaderTerm() != 0 {
+				break
+			}
+		}
 		term := d.LeaderTerm()
+		if term == 0 {
+			t.Fatal("driver failed to elect and apply a term barrier")
+		}
 		var order []string
 		write := func(ctx context.Context, id string, priority Priority) <-chan error {
 			result := make(chan error, 1)
@@ -74,7 +92,7 @@ func TestDriverSchedulesAfterCommit(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		if len(order) != 0 || n.queue.pending == nil {
+		if len(order) != 0 || d.node.queue.pending == nil {
 			t.Fatal("ran a writer before the first read barrier")
 		}
 		drive(t, m, d)
