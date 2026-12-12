@@ -283,6 +283,52 @@ func TestRefusedBuildWaitsForHostHeadroom(t *testing.T) {
 	}
 }
 
+func TestLaunchHeadroomBeforeAndAfterCustody(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		exit contract.Exit
+		want string
+	}{
+		{name: "overlay space", err: syscall.ENOSPC, want: contract.CauseDiskHeadroom},
+		{name: "quota", err: syscall.EDQUOT, want: contract.CauseDiskHeadroom},
+		{name: "allocation", err: syscall.ENOMEM, want: contract.CauseMemoryHeadroom},
+		{name: "supervisor space", exit: contract.Exit{Code: 125, DiskFull: true}, want: contract.CauseDiskHeadroom},
+		{name: "startup oom", exit: contract.Exit{Code: 137, OOM: true}, want: contract.CauseMemoryHeadroom},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.runner.waiting = true
+			if tc.err != nil {
+				h.w.cfg.Runner = failedInstaller{err: fmt.Errorf("private setup: %w", tc.err)}
+			}
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+			h.cycle()
+			var cause *contract.Cause
+			if tc.err != nil {
+				h.until(h.phase(ref1, contract.PhaseRefused), false)
+				h.cycle()
+				report, _ := h.report(ref1)
+				cause = report.Cause
+			} else {
+				h.until(h.phase(ref1, contract.PhaseRunning), false)
+				tc.exit.Cause = &contract.Cause{Operation: "launch", Class: "host", Code: "supervisor_failed"}
+				h.runner.proc(0).exit(tc.exit)
+				h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+				result, _ := h.api.result()
+				if result.Outcome != contract.OutcomeHostFault || result.StartedAt != nil {
+					t.Fatalf("setup failure charged to the command: %+v", result)
+				}
+				cause = result.Cause
+			}
+			if cause == nil || cause.Operation != "launch" || cause.Class != "host" || cause.Code != tc.want ||
+				cause.Reason == "" || strings.Contains(cause.Reason, "private") {
+				t.Fatalf("launch finding: %+v", cause)
+			}
+		})
+	}
+}
+
 // A launch the worker can't make is reported refused with a cause and
 // cleaned after the queue releases it.
 func TestRefusedLaunchReportsCause(t *testing.T) {

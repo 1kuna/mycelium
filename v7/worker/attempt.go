@@ -14,7 +14,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"mycelium/v7/confine"
@@ -541,6 +540,9 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	if res, stopped := w.interrupted(a); stopped {
 		return res
 	}
+	if pressure := cause.Headroom(err); pressure != nil {
+		cause = pressure
+	}
 	if err != nil {
 		if cause.Operation == "environment" {
 			log.Printf("worker: %v: %s: %s; error: %.1024q", a.ref, cause.Code, cause.DetailCode, environmentErrorText(err))
@@ -690,6 +692,11 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		if stop.cause == contract.StopMemory {
 			res.MemoryStopAt = w.clock.Now()
 		}
+	case exit.DiskFull || exit.OOM && res.StartedAt == nil:
+		// The supervisor ran out of space, or the launcher ran out of
+		// memory before the command began. A running job's cap is its own.
+		launch := contract.Cause{Operation: "launch", Class: "host"}
+		res.Outcome, res.Cause = contract.OutcomeHostFault, launch.Headroom(exit.ResourceError())
 	case exit.OOM:
 		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "memory_killed"}
 		peak := res.Peaks["ram"]
@@ -1202,20 +1209,9 @@ func environmentFailure(cause *contract.Cause, err error) *contract.Cause {
 }
 
 func environmentHeadroom(cause *contract.Cause, err error) *contract.Cause {
-	// A completed build failure can be joined with a cleanup error.
-	if cause.Code == contract.CauseEnvironmentBuildFailed && cause.DetailCode != "" {
-		return nil
-	}
-	switch {
-	case errors.Is(err, syscall.ENOSPC) || cause.Class == "storage_full":
-		return &contract.Cause{Operation: "environment", Class: "storage_full", Code: contract.CauseDiskHeadroom,
-			Reason: "waiting for disk headroom to prepare the environment"}
-	case errors.Is(err, syscall.ENOMEM):
-		return &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseMemoryHeadroom,
-			Reason: "waiting for RAM headroom to prepare the environment"}
-	default:
-		return nil
-	}
+	c := *cause
+	c.Operation = "environment"
+	return c.Headroom(err)
 }
 
 func environmentErrorText(err error) string {

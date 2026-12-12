@@ -61,8 +61,13 @@ func TestSweepFreesByTheOneDiskRule(t *testing.T) {
 		t.Fatalf("removed %v, want %v", cache.removed, want)
 	}
 	err := s.Need(context.Background(), vol, 10*gb)
-	if !errors.Is(err, ErrNoRoom) || causeCode(t, err).Class != "storage_full" {
+	if !errors.Is(err, ErrNoRoom) || causeCode(t, err).Class != "storage_full" || causeCode(t, err).Code != contract.CauseDiskHeadroom {
 		t.Fatalf("beyond every rebuildable entry: %v", err)
+	}
+	stager := NewStager(t.TempDir(), "", nil, s)
+	err = stager.need(t.Context(), vol, 10*gb)
+	if got := causeCode(t, err); got.Operation != "input_staging" || got.Class != "storage_full" || got.Code != contract.CauseDiskHeadroom {
+		t.Fatalf("staging lost the sweep's disk refusal: %+v", got)
 	}
 	if len(cache.entries) != 3 {
 		t.Fatalf("lost a production, queued or running entry: %v", cache.entries)

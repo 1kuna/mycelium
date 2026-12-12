@@ -54,11 +54,13 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	// preparation and launch all use the same headroom codes.
 	var headroom, launchRetry bool
 	if outcome == contract.OutcomeHostFault && cause != nil {
-		switch cause.Code {
-		case contract.CauseDiskHeadroom, contract.CauseMemoryHeadroom:
-			headroom, outcome = true, contract.OutcomePlanned
-		case "launch_busy", "launch_unavailable", "launcher_failed", "supervisor_failed":
-			launchRetry = cause.Operation == "launch" && cause.Class == "host"
+		if pressure := cause.Headroom(nil); pressure != nil {
+			headroom, cause, outcome = true, pressure, contract.OutcomePlanned
+		} else if cause.Operation == "launch" && cause.Class == "host" {
+			switch cause.Code {
+			case "launch_busy", "launch_unavailable", "launcher_failed", "supervisor_failed":
+				launchRetry = true
+			}
 		}
 	}
 	ended := w.now

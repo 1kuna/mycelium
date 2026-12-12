@@ -30,7 +30,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"mycelium/v7/contract"
@@ -1005,15 +1004,7 @@ type buildStepExit struct{ exit contract.Exit }
 
 func (e *buildStepExit) Error() string { return fmt.Sprintf("exit %d", e.exit.Code) }
 
-func (e *buildStepExit) Unwrap() error {
-	if e.exit.DiskFull {
-		return syscall.ENOSPC
-	}
-	if e.exit.OOM {
-		return syscall.ENOMEM
-	}
-	return nil
-}
+func (e *buildStepExit) Unwrap() error { return e.exit.ResourceError() }
 
 func completedInstallerFailure(exit contract.Exit) bool {
 	return exit.Code != 0 && !exit.Signaled && !exit.OOM && !exit.DiskFull && exit.Cause == nil

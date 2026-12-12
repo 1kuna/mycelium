@@ -51,10 +51,18 @@ type exitRecord struct {
 	Code     int        `json:"code"`
 	Signaled bool       `json:"signaled,omitempty"`
 	DiskFull bool       `json:"disk_full,omitempty"`
+	Resource string     `json:"resource,omitempty"`
 	Cause    string     `json:"cause,omitempty"`
 	Fault    string     `json:"fault,omitempty"`
 	Started  *time.Time `json:"started,omitempty"` // when main began, if it did
 	At       time.Time  `json:"at"`
+}
+
+func (r exitRecord) headroom() *contract.Cause {
+	if r.DiskFull {
+		r.Resource = contract.CauseDiskHeadroom
+	}
+	return contract.Cause{Operation: "launch", Class: "host", Code: r.Resource}.Headroom(nil)
 }
 
 // cause is the public cause of a fault the supervisor recorded.
@@ -65,6 +73,9 @@ func (r exitRecord) cause() *contract.Cause {
 	case faultCommand:
 		return &contract.Cause{Operation: "launch", Class: "job", Code: r.Fault}
 	case faultLauncher, faultSuper:
+		if pressure := r.headroom(); pressure != nil {
+			return pressure
+		}
 		return &contract.Cause{Operation: "launch", Class: "host", Code: r.Fault}
 	}
 	return nil

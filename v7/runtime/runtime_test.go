@@ -540,6 +540,13 @@ func TestOverlayStartupPreservesSupervisorDiskFull(t *testing.T) {
 			if err == nil || errors.Is(err, syscall.ENOSPC) != diskFull || errors.Is(err, contract.ErrPublicViewUnavailable) {
 				t.Fatalf("overlay setup error %v, want typed ENOSPC %t", err, diskFull)
 			}
+			var failure *contract.CauseError
+			if diskFull && (!errors.As(err, &failure) || failure.Cause.Code != contract.CauseDiskHeadroom || failure.Cause.Class != "host") {
+				t.Fatalf("lost the supervisor's disk refusal at overlay setup: %v", err)
+			}
+			if got := rec.cause(); diskFull != (got.Code == contract.CauseDiskHeadroom) {
+				t.Fatalf("adopted supervisor exit: %+v", got)
+			}
 		})
 	}
 }

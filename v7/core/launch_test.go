@@ -1,7 +1,9 @@
 package core
 
 import (
+	"fmt"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -9,6 +11,42 @@ import (
 	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
+
+// During a rolling upgrade an older stager reports only the storage class.
+// New workers also have the allocation error at the point of refusal.
+func TestStorageRefusalAlwaysCarriesHeadroom(t *testing.T) {
+	for _, errno := range []error{nil, syscall.ENOSPC, syscall.EDQUOT} {
+		t.Run(fmt.Sprint(errno), func(t *testing.T) {
+			e := newEnv(t)
+			e.cfg.Planner = plan.New()
+			e.reopen()
+			j := e.submit(spec("x"))
+			e.checkin("m1", "s1")
+			e.tick()
+			first := find(e.checkin("m1", "s1"), contract.ActStart)
+			if first == nil {
+				t.Fatal("missing offer")
+			}
+			cause := &contract.Cause{Operation: "input_staging", Class: "storage_full"}
+			if errno != nil {
+				cause = (&contract.Cause{Operation: "launch", Class: "host", Code: "launch_failed"}).Headroom(fmt.Errorf("setup: %w", errno))
+				if cause == nil || cause.Code != contract.CauseDiskHeadroom {
+					t.Fatalf("untyped launch refusal: %+v", cause)
+				}
+			}
+			e.checkin("m1", "s1", contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused, Cause: cause})
+			e.reopen()
+			e.checkin("m1", "s1")
+			e.tick()
+			got := e.job(j.ID)
+			if got.State != contract.StateQueued || got.Losses != 0 || got.ExecutionCause == nil ||
+				got.ExecutionCause.Code != contract.CauseDiskHeadroom || got.Hold == nil || got.Hold.Scope != "m1" ||
+				got.Hold.By == nil || !got.Hold.By.Equal(t0.Add(contract.EnvironmentRetryDelay)) {
+				t.Fatalf("disk refusal after restart: state %s, losses %d, cause %+v, hold %+v", got.State, got.Losses, got.ExecutionCause, got.Hold)
+			}
+		})
+	}
+}
 
 // A launch can fail before the worker takes custody (refusal) or after
 // (exit). The same host condition must lead to the same retry decision.
