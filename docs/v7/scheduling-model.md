@@ -38,6 +38,12 @@ recheck custody and current memory before launching a grant. [v7 spec](spec.md#2
    environment and a smaller host. Pack occupied hosts and cards by tightest
    fit before opening equivalent empty ones. [Placement objective](spec.md#24-placement-never-stuck-one-estimate-one-objective)
 
+When only one machine can fit a waiting job, portable work there can
+yield if it fits on another eligible machine once room frees. Both checks
+include the job's CPU and memory needs and whether the model fits on a
+compatible card or a supported set of cards.
+[Scarce-host yield](../design-proposal.md#scarce-host-yield)
+
 ## Waiting and release
 
 For a GPU job that shares its environment cache, the worker builds missing

@@ -824,7 +824,7 @@ func (p *pass) movableBackfill(r *route, f *fence, start time.Time) bool {
 	}
 	if f.known {
 		if jv.Resumable {
-			if !f.until.After(start.Add(p.routeMoveCost(r))) {
+			if !f.until.After(start.Add(p.moveCost(jv, r.m.v.ID))) {
 				return false
 			}
 		} else {

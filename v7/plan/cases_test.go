@@ -447,6 +447,30 @@ func TestScarceHostYield(t *testing.T) {
 	if r := p.Reasons["j"]; r.Code != contract.ReasonReleasing || r.Machine != "gpu" {
 		t.Fatalf("reason %+v", r)
 	}
+
+	// The peer supports the backend, but its card cannot hold j. It can
+	// take the portable CPU work, so the large card is still scarce.
+	small := node("small", 8, 64, card{"cuda:0", "cuda", 4})
+	p = planChecked(t, snapshot([]contract.MachineView{gpu, small}, portable, j))
+	if len(p.Stops) != 1 || p.Stops[0].Ref.Job != portable.ID || p.Stops[0].Cause != contract.StopYield {
+		t.Errorf("the only large card stayed blocked: stops %+v, reason %+v", p.Stops, p.Reasons[j.ID])
+	}
+	requeued := portable
+	requeued.State, requeued.Running = contract.StateQueued, nil
+	free := node("gpu", 8, 64, card{"cuda:0", "cuda", 24})
+	p = planChecked(t, snapshot([]contract.MachineView{free, small}, requeued, j))
+	work, moved := startOf(p, j.ID), startOf(p, portable.ID)
+	if work == nil || work.Machine != free.ID || moved == nil || moved.Machine != small.ID {
+		t.Errorf("expected both machines to run after release: %+v", p.Starts)
+	}
+
+	// A matching platform alone is not a destination for the displaced job.
+	for _, peer := range []contract.MachineView{node("few-cores", 4, 64), node("little-ram", 8, 4)} {
+		p = planChecked(t, snapshot([]contract.MachineView{gpu, peer}, portable, j))
+		if len(p.Stops) != 0 || p.Reasons[j.ID].Code != contract.ReasonWaitingForRoom {
+			t.Errorf("moved work that cannot fit on %s: stops %+v, reason %+v", peer.ID, p.Stops, p.Reasons[j.ID])
+		}
+	}
 }
 
 // Production room-making (memory v2 R2): release lower tiers on one host
