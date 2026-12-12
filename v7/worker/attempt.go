@@ -86,6 +86,11 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 func (a *attempt) report() contract.AttemptReport {
 	at := a.mainStarted()
 	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause, ApplicationProgress: a.progress}
+	// The first check-in after adoption can be the last chance to reclaim
+	// a grant before the queue offers its replacement.
+	if p, ok := a.proc.(interface{ LiveTree() bool }); ok && a.live() {
+		r.LiveTree = p.LiveTree()
+	}
 	if a.stop != nil {
 		r.StopKind, r.MemoryAtStop = a.stop.cause, a.stop.reading
 	}
