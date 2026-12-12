@@ -224,9 +224,17 @@ func (c *Cache) copyLaunchImage(ctx context.Context, source string, req contract
 	if err := ctx.Err(); err != nil {
 		return contract.Activation{}, err
 	}
+	defer func() {
+		if err != nil {
+			err = &contract.CauseError{Cause: contract.Cause{
+				Operation: "environment", Class: "host", Code: contract.CauseEnvironmentNotReady,
+				Reason: "the worker could not prepare a protected environment copy",
+			}, Err: err}
+		}
+	}()
 	parent := filepath.Join(ProjectWheelCache(filepath.Dir(c.root)), contract.ImageCopiesDir)
 	if req.ImageCopyRoot == "" || filepath.Dir(req.ImageCopyRoot) != parent {
-		return contract.Activation{}, viewUnavailable("the worker has no protected location for an environment copy")
+		return contract.Activation{}, errors.New("the worker has no protected location for an environment copy")
 	}
 	if c.sweep != nil {
 		if err := os.MkdirAll(parent, 0700); err != nil {

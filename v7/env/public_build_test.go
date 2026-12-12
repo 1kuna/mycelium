@@ -21,11 +21,13 @@ import (
 	"sort"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 )
 
 func TestPublicRequirementsDoNotContactPrivateIndex(t *testing.T) {
@@ -922,6 +924,50 @@ func TestLaunchCopyBudgetIncludesAllocation(t *testing.T) {
 	got, err := launchCopyBytes(t.Context(), source, block)
 	if minimum := uint64((32*2 + 4 + 1 + 2) * block); err != nil || got < minimum {
 		t.Fatalf("launch copy estimate %d, want at least %d: %v", got, minimum, err)
+	}
+}
+
+type failedLaunchCopyReservation struct {
+	sweeper
+	err error
+}
+
+func (s failedLaunchCopyReservation) Reserve(context.Context, string, uint64) (func(), error) {
+	return nil, s.err
+}
+
+func TestLaunchCopyFailuresReportEnvironmentNotReady(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		err           error
+		missingSource bool
+	}{
+		{name: "EIO", err: syscall.EIO},
+		{name: "reservation refused", err: &contract.CauseError{Cause: contract.Cause{Operation: "disk", Class: "storage_full"}, Err: files.ErrNoRoom}},
+		{name: "ENOSPC", err: syscall.ENOSPC},
+		{name: "source disappeared during copy", err: os.ErrNotExist, missingSource: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			source := t.TempDir()
+			var sw contract.Sweeper = &failedLaunchCopyReservation{err: tc.err}
+			if tc.missingSource {
+				source = filepath.Join(source, "missing")
+				sw = nil
+			}
+			c := newCacheAt(filepath.Join(root, "public"), sw, nil, contract.SystemClock{})
+			req := contract.EnvRequest{ViewRoot: filepath.Join(root, "view"),
+				ImageCopyRoot: filepath.Join(ProjectWheelCache(root), contract.ImageCopiesDir, "attempt")}
+			_, err := c.copyLaunchImage(t.Context(), source, req, marker{})
+			var failure *contract.CauseError
+			if !errors.Is(err, tc.err) || !errors.As(err, &failure) ||
+				failure.Cause.Code != contract.CauseEnvironmentNotReady || failure.Cause.Class != "host" || failure.Cause.Reason == "" {
+				t.Fatalf("launch copy error = %v, cause = %+v", err, failure)
+			}
+			if _, err := os.Stat(filepath.Join(req.ImageCopyRoot, filepath.Base(req.ViewRoot))); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("failed launch copy left a destination: %v", err)
+			}
+		})
 	}
 }
 

@@ -437,22 +437,10 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 				return w.refuse(a, unavailableLaunchView(reason), err), nil
 			}
 			cause := causeOf(err, contract.CauseEnvironmentBuildFailed)
-			copyUnavailable := fallbackReason != "" && (cause.Class == "storage_full" || cause.Code == contract.CauseEnvironmentNotReady ||
-				errors.Is(err, syscall.ENOSPC))
-			if l.CheckOnly && !copyUnavailable && a.launchCtx.Err() == nil {
+			if l.CheckOnly && errors.Is(err, env.ErrQualification) && a.launchCtx.Err() == nil {
 				return w.checked(a, began, err), nil
 			}
-			if cause.Reason == "" {
-				cause.Reason = env.WheelImageReason(err)
-			}
-			if cause.Reason == "" {
-				if l.Extension != nil {
-					cause.Reason = fmt.Sprintf("environment or check for extension %s@%s", l.Extension.Name, l.Extension.Version)
-				} else {
-					cause.Reason = fmt.Sprintf("environment for lock %q", req.Recipe.LockFile)
-				}
-			}
-			return w.refuse(a, cause, err), nil
+			return w.refuse(a, environmentFailure(cause, err), err), nil
 		}
 		if l.CheckOnly {
 			return w.checked(a, began, nil), nil
@@ -460,7 +448,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	}
 	if npm != nil {
 		if err := linkNPMModules(a.dirs.Work, l.Workdir, npm.LockFile, act.Dir); err != nil {
-			return w.refuse(a, causeOf(err, contract.CauseEnvironmentBuildFailed), err), nil
+			return w.refuse(a, environmentFailure(causeOf(err, contract.CauseEnvironmentBuildFailed), err), err), nil
 		}
 	}
 	command, sidecars := l.Command, l.Sidecars
@@ -1275,14 +1263,16 @@ func environmentFailure(cause *contract.Cause, err error) *contract.Cause {
 	if cause.LaunchFaultCode() != "" {
 		return cause
 	}
+	if cause.Code == contract.CauseEnvironmentNotReady {
+		// This operation already classified the failure. The underlying
+		// error may still identify the resource for local diagnostics.
+		cause.Reason = cmp.Or(cause.Reason, "the environment cache is no longer ready")
+		return cause
+	}
 	if headroom := environmentHeadroom(cause, err); headroom != nil {
 		return headroom
 	}
 	if cause.Code == contract.CauseIsolatedBuildUnavailable {
-		return cause
-	}
-	if cause.Code == contract.CauseEnvironmentNotReady {
-		cause.Reason = "the environment cache is no longer ready"
 		return cause
 	}
 	cause.Operation, cause.Code = "environment", contract.CauseEnvironmentBuildFailed

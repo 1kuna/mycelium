@@ -2724,12 +2724,16 @@ func TestLaunchRetriesLateViewFailureWithCopy(t *testing.T) {
 }
 
 func TestExplicitExtensionCheckRetriesLateViewFailure(t *testing.T) {
+	copyFailure := &contract.CauseError{Cause: contract.Cause{Operation: "environment", Class: "host",
+		Code: contract.CauseEnvironmentNotReady, Reason: "the worker could not prepare a protected environment copy"}, Err: syscall.ENOSPC}
 	for _, tc := range []struct {
 		name string
 		err  error
 	}{
 		{name: "copy works"},
 		{name: "view unavailable during retry", err: contract.ErrPublicViewUnavailable},
+		{name: "copy unavailable during retry", err: copyFailure},
+		{name: "check fails after copy", err: env.ErrQualification},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
@@ -2750,6 +2754,12 @@ func TestExplicitExtensionCheckRetriesLateViewFailure(t *testing.T) {
 				t.Fatal("an explicit check started the main command")
 			}
 			got, delivered := h.api.result()
+			if errors.Is(tc.err, env.ErrQualification) {
+				if !delivered || got.Outcome != contract.OutcomeJobFault || got.Cause == nil || got.Cause.Code != "qualification_failed" {
+					t.Fatalf("genuine check failure lost its verdict: %+v", got)
+				}
+				return
+			}
 			if tc.err == nil {
 				if !delivered || !got.Success || got.Outcome != contract.OutcomeAccepted {
 					t.Fatalf("fallback check result = %+v", got)
@@ -2760,6 +2770,9 @@ func TestExplicitExtensionCheckRetriesLateViewFailure(t *testing.T) {
 			r, _ := h.report(ref1)
 			if delivered || r.Cause == nil || r.Cause.Code != contract.CauseEnvironmentNotReady || r.Cause.Reason == "" {
 				t.Fatalf("unavailable view reported as a qualification verdict: result %+v, refusal %+v", got.Cause, r.Cause)
+			}
+			if tc.err == copyFailure && r.Cause.Reason != copyFailure.Cause.Reason {
+				t.Fatalf("copy refusal reason = %q, want %q", r.Cause.Reason, copyFailure.Cause.Reason)
 			}
 		})
 	}
