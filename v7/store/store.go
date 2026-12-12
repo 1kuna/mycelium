@@ -324,9 +324,20 @@ func (d *DB) publish(c Commit) {
 	}
 }
 
+const changesAfter = `SELECT seq, at, tbl, id, op, data FROM changes WHERE seq > ? ORDER BY seq, n`
+
 // Changes returns the commits after seq, oldest first, at most limit.
 func (d *DB) Changes(after uint64, limit int) ([]Commit, error) {
-	rows, err := d.r.Query(`SELECT seq, at, tbl, id, op, data FROM changes WHERE seq > ? ORDER BY seq, n`, after)
+	rows, err := d.r.Query(changesAfter, after)
+	if err != nil {
+		return nil, err
+	}
+	return readChanges(rows, limit)
+}
+
+// Changes reads the retained commits within this exact snapshot.
+func (t *Tx) Changes(after uint64, limit int) ([]Commit, error) {
+	rows, err := t.tx.Query(changesAfter, after)
 	if err != nil {
 		return nil, err
 	}

@@ -121,7 +121,7 @@ func (p leaderPruner) Write(fn func(*store.Tx) error) (uint64, error) {
 		return nil, nil
 	}, func(seq uint64) {
 		l.q.mu.Lock()
-		l.applied = seq
+		l.publishSequence(seq)
 		l.q.mu.Unlock()
 	})
 	if err == errNoPruning {
