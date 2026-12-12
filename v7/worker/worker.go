@@ -913,10 +913,18 @@ func (w *worker) checkin() contract.Checkin {
 	}); ok {
 		inv.DarwinJobSlots, unavailable = runner.DarwinJobSlots()
 	}
+	if runner, ok := w.cfg.Runner.(interface {
+		DarwinJobRetirement() contract.DarwinJobRetirement
+	}); ok {
+		inv.DarwinJobRetirement = runner.DarwinJobRetirement()
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.inventory.DarwinJobSlots != inv.DarwinJobSlots {
 		w.inventory.DarwinJobSlots, w.sentInv = inv.DarwinJobSlots, false
+	}
+	if w.inventory.DarwinJobRetirement != inv.DarwinJobRetirement {
+		w.inventory.DarwinJobRetirement, w.sentInv = inv.DarwinJobRetirement, false
 	}
 	if ready := w.wheelImagesReadyLocked(); w.inventory.WheelImages != ready {
 		w.inventory.WheelImages, w.sentInv = ready, false
@@ -1151,6 +1159,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	// This is a probe refresh; discovered tool names remain valid.
 	inv.Tools, inv.ToolsAsked = w.inventory.Tools, w.inventory.ToolsAsked
 	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
+	inv.DarwinJobRetirement = w.inventory.DarwinJobRetirement
 	inv.WheelImages = w.inventory.WheelImages
 	inv.IsolatedEnvironmentBuilds = w.inventory.IsolatedEnvironmentBuilds
 	inv.ProjectNPM = true
