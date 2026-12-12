@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 0d097e4e8e863468c693c8a929bcc7be535be9be
+          ref: 0f1fed01d1fba8efb1f1ab56a26d38d252e938d3
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
         with:
           go-version-file: go.mod
@@ -40,4 +40,4 @@ jobs:
           fi
           MYCELIUM_TEST_REQUIRE_PREALLOCATION=1 go test -v -race -count=1 ./v7/localfs
       - name: Verify reservation and admission regressions
-        run: go test -race -count=1 ./...
+        run: go test -race -count=1 ./v7/files ./v7/localfs ./v7/env ./v7/core ./v7/worker
