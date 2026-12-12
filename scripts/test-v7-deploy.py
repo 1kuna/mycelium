@@ -166,6 +166,50 @@ class MacJobPoolInstallTests(unittest.TestCase):
             self.assertFalse((Path(tmp) / "uid").exists())
             self.assertFalse((support / "job-pool").exists())
 
+    def test_refresh_provisions_scheduler_policy_for_new_and_pending_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script, release, support, env = self.install_fixture(root)
+            support.mkdir()
+            roster = support / "job-pool"
+            roster.write_text("1108937890\n1108937891\n")
+            ledger = support / "job-retirements"
+            ledger.write_text(json.dumps({"Pending": {"UID": 1108937890, "Replacement": 1073741824}}))
+            command = ["bash", script, "--refresh-helper", release]
+            names = ["_myce_job_rotate_1_a", "_myce_job_rotate_1_b", "_myce_job_rotate_2_a",
+                     "_myce_job_rotate_2_b", "_myce_job_slot_1073741824"]
+            policy = support / "job-scheduler-policy"
+            at_deny = root / "at" / "at.deny"
+            incomplete = "\n".join(["other-denied-user", *names])
+            at_deny.write_text(incomplete)
+            refresh = subprocess.run(command, env=env, text=True, capture_output=True)
+            self.assertNotEqual(refresh.returncode, 0)
+            self.assertIn("unterminated at deny entry", refresh.stderr)
+            self.assertEqual(at_deny.read_text(), incomplete)
+            self.assertFalse(policy.exists())
+            self.assertFalse((support / "job-helper").exists())
+
+            at_deny.write_text(incomplete + "\n")
+            for _ in range(2):
+                refresh = subprocess.run(command, env=env, text=True, capture_output=True)
+                self.assertEqual(refresh.returncode, 0, refresh.stderr)
+            self.assertEqual(policy.read_text().splitlines(), names)
+            self.assertEqual((root / "at" / "cron.deny").read_text().split(), names)
+            self.assertEqual(at_deny.read_text().split(), ["other-denied-user", *names])
+            self.assertEqual(roster.read_text(), "1108937890\n1108937891\n")
+
+            ledger.write_text(json.dumps({"Pending": None}))
+            refresh = subprocess.run(command, env=env, text=True, capture_output=True)
+            self.assertEqual(refresh.returncode, 0, refresh.stderr)
+            self.assertEqual(policy.read_text().splitlines(), names[:-1])
+
+            (root / "at" / "cron.allow").write_text(names[0] + "\n")
+            release.write_text("replacement must not be installed\n")
+            refresh = subprocess.run(command, env=env, text=True, capture_output=True)
+            self.assertNotEqual(refresh.returncode, 0)
+            self.assertIn("cron allow list", refresh.stderr)
+            self.assertNotEqual((support / "job-helper").read_bytes(), release.read_bytes())
+
     def install_fixture(self, root):
         source = Path(__file__).resolve().parent.parent / "deploy/macos-job-pool.sh"
         support = root / "support"
@@ -175,6 +219,7 @@ class MacJobPoolInstallTests(unittest.TestCase):
         (root / "at" / "jobs").mkdir()
         tool = tools / "tool"
         tool.write_text(f"#!{sys.executable}\n" + '''
+import json
 import os
 import shutil
 import sys
@@ -221,6 +266,9 @@ elif name == "find" and args[0] != "-x":
     for entry in Path(args[0]).iterdir():
         print(entry)
         break
+elif name == "plutil":
+    pending = json.loads(Path(args[-1]).read_text())["Pending"]
+    print(("(any)" if pending is None else "dictionary") if args[0] == "-type" else pending["Replacement"])
 ''')
         tool.chmod(0o700)
         script = source.read_text()
@@ -229,6 +277,10 @@ elif name == "find" and args[0] != "-x":
             shim = tools / Path(path).name
             shim.symlink_to(tool)
             script = script.replace(path, shlex.quote(str(shim)))
+        if not Path("/usr/bin/plutil").exists():
+            shim = tools / "plutil"
+            shim.symlink_to(tool)
+            script = script.replace("/usr/bin/plutil", shlex.quote(str(shim)))
         (tools / "uname").symlink_to(tool)
         script = (script.replace('"$EUID"', '"0"')
                   .replace("'/Library/Application Support/Mycelium'", shlex.quote(str(support)))

@@ -14,8 +14,71 @@ verify_release() {
     /usr/bin/codesign --verify --strict "-R=$requirement" "$1"
 }
 
+# Keep the host's existing scheduler permissions for every other user.
+deny_scheduled_work() {
+    local kind=$1 name=$2 allow="/var/at/$1.allow" deny="/var/at/$1.deny" status
+    [[ ! -L "$allow" && ! -L "$deny" ]] || fail "unexpected $kind policy symlink"
+    if [[ -e "$allow" ]]; then
+        [[ -f "$allow" ]] || fail "unexpected $kind allow file"
+        status=0
+        /usr/bin/grep -Fqx "$name" "$allow" || status=$?
+        [[ "$status" -eq 1 ]] || fail "cannot exclude $name from the $kind allow list"
+    elif [[ "$kind" == cron || -e "$deny" ]]; then
+        if [[ -e "$deny" ]]; then
+            [[ -f "$deny" ]] || fail "unexpected $kind deny file"
+            # at ignores an unterminated final entry even if grep matches it.
+            if [[ "$kind" == at && -s "$deny" ]]; then
+                status=$(/usr/bin/tail -c 1 "$deny" | /usr/bin/wc -l)
+                [[ "$status" -eq 1 ]] || fail "unterminated at deny entry"
+            fi
+            status=0
+            /usr/bin/grep -Fqx "$name" "$deny" || status=$?
+            [[ "$status" -le 1 ]] || fail "cannot read the $kind deny list"
+            [[ "$status" -ne 0 ]] || return 0
+        fi
+        printf '\n%s\n' "$name" >> "$deny"
+    fi
+}
+
+# The worker's LaunchAgent cannot access /var/at without a privacy prompt.
+# Pre-deny two alternating names per roster position from the administrator's
+# installer. The root helper reads only this list during rotations.
+provision_scheduler_policy() (
+    local slots=$1 policy name slot suffix pending uid
+    [[ "$slots" =~ ^[1-9][0-9]*$ ]] || fail "invalid scheduler policy slot count"
+    policy=$(/usr/bin/mktemp "$support/.job-scheduler-policy.XXXXXX")
+    trap '/bin/rm -f -- "$policy"' EXIT
+    for ((slot=1; slot<=slots; slot++)); do
+        for suffix in a b; do
+            printf '_myce_job_rotate_%s_%s\n' "$slot" "$suffix" >> "$policy"
+        done
+    done
+    if [[ -e "$support/job-retirements" ]]; then
+        pending=$(/usr/bin/plutil -type Pending "$support/job-retirements")
+        if [[ "$pending" == dictionary ]]; then
+            # A pending transaction from an earlier helper may have already
+            # imported a UID-derived name that it must keep on retry.
+            uid=$(/usr/bin/plutil -extract Pending.Replacement raw "$support/job-retirements")
+            [[ "$uid" =~ ^[0-9]{10}$ && "$uid" -ge 1073741824 && "$uid" -lt 2147483648 ]] ||
+                fail "invalid pending job UID"
+            printf '_myce_job_slot_%s\n' "$uid" >> "$policy"
+        elif [[ "$pending" != '(any)' ]]; then
+            fail "invalid pending job rotation"
+        fi
+    fi
+    while IFS= read -r name; do
+        [[ ! -e "/var/at/tabs/$name" ]] || fail "$name still has a crontab"
+        deny_scheduled_work cron "$name"
+        deny_scheduled_work at "$name"
+    done < "$policy"
+    /usr/sbin/chown root:wheel "$policy"
+    /bin/chmod 0644 "$policy"
+    /bin/mv -f "$policy" "$support/job-scheduler-policy"
+)
+
 # Existing supervisors can use either helper during a rolling release.
-# Refresh only that binary, without changing accounts, leases or processes.
+# Refresh the scheduler policy and binary without changing accounts, leases
+# or processes.
 if [[ "$#" -eq 2 && "$1" == --refresh-helper ]]; then
     [[ -d "$support" && ! -L "$support" && -O "$support" && -f "$roster" ]] ||
         fail "plain-job pool is not provisioned"
@@ -25,6 +88,7 @@ if [[ "$#" -eq 2 && "$1" == --refresh-helper ]]; then
     trap '/bin/rm -f -- "$helper"' EXIT
     /usr/bin/install -o root -g wheel -m 0755 "$2" "$helper"
     verify_release "$helper"
+    provision_scheduler_policy "$(/usr/bin/wc -l < "$roster" | /usr/bin/tr -d '[:space:]')"
     /bin/mv -f "$helper" "$support/job-helper"
     exit 0
 fi
@@ -78,24 +142,9 @@ fi
 [[ "$(/usr/bin/sort -u "$staged" | /usr/bin/wc -l)" -eq "$slots" ]] ||
     fail "duplicate UID in the job roster"
 
-# Locked accounts must not be able to schedule work after their process
-# tree exits. Preserve the host's existing permissions for all other users.
-deny_scheduled_work() {
-    local kind=$1 name=$2 allow="/var/at/$1.allow" deny="/var/at/$1.deny"
-    if [[ -f "$allow" ]]; then
-        if /usr/bin/grep -Fqx "$name" "$allow"; then
-            fail "$name appears in the $kind allow list"
-        fi
-    elif [[ "$kind" == cron || -f "$deny" ]]; then
-        if ! /usr/bin/grep -Fqx "$name" "$deny" 2>/dev/null; then
-            printf '\n%s\n' "$name" >> "$deny"
-        fi
-    fi
-}
-
 while IFS= read -r uid; do
     name=$(/usr/bin/id -un "$uid")
-    [[ "$name" =~ ^_myce_job_slot_[1-9][0-9]*$ && "$(/usr/bin/id -g "$name")" == "$gid" ]] ||
+    [[ "$name" =~ ^_myce_job_(slot_[1-9][0-9]*|rotate_[1-9][0-9]*_[ab])$ && "$(/usr/bin/id -g "$name")" == "$gid" ]] ||
         fail "UID $uid does not belong to the job group"
     root="/Users/$name"
     [[ "$(/usr/bin/dscl . -read "$root" NFSHomeDirectory)" == 'NFSHomeDirectory: /var/empty' &&
@@ -115,6 +164,7 @@ while IFS= read -r uid; do
     deny_scheduled_work cron "$name"
     deny_scheduled_work at "$name"
 done < "$staged"
+provision_scheduler_policy "$slots"
 
 /usr/bin/install -d -o "$worker" -g wheel -m 0700 "$support/job-leases"
 /usr/sbin/chown root:wheel "$staged"

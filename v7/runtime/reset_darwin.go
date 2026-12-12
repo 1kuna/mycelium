@@ -23,11 +23,11 @@ const darwinUserFolders = "/private/var/folders"
 
 // resetDarwinUserDirs runs as root through the installed helper. The worker
 // holds the old UID's lease lock until it has fenced the attempt workspace.
-func resetDarwinUserDirs(uid uint32) error {
-	if recovered, err := resumeDarwinRotation(uid); err != nil || recovered {
+func resetDarwinUserDirs(action context.Context, uid uint32) error {
+	if recovered, err := resumeDarwinRotation(action, uid); err != nil || recovered {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(action, 10*time.Second)
 	defer cancel()
 	if err := checkDarwinJobServices(uid); err != nil {
 		return err
@@ -39,7 +39,7 @@ func resetDarwinUserDirs(uid uint32) error {
 	if err := bootoutDarwinJob(ctx, uid); err != nil {
 		return err
 	}
-	return rotateDarwinJob(uid, dir)
+	return rotateDarwinJob(action, uid, dir)
 }
 
 func stopDarwinJobServices(uid uint32) error {
@@ -241,7 +241,7 @@ type darwinResidueProbe struct {
 	Names  []string
 }
 
-func probeDarwinResidue(peer uint32, request darwinResidueProbe) error {
+func probeDarwinResidue(action context.Context, peer uint32, request darwinResidueProbe) error {
 	group, err := user.LookupGroup(darwinJobGroup)
 	if err != nil {
 		return err
@@ -254,10 +254,11 @@ func probeDarwinResidue(peer uint32, request darwinResidueProbe) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(action, 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, darwinJobHelper, childArg, "darwin-job-processes", "audit-peer", strconv.FormatUint(uint64(peer), 10))
 	cmd.Dir, cmd.Env, cmd.Stdin = "/", []string{}, bytes.NewReader(data)
+	cmd.WaitDelay = time.Second
 	// Use the replacement's fresh real and effective UID with the job group,
 	// before it has an account or can be leased. Inherit no privileged groups.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: peer, Gid: uint32(gid)}}

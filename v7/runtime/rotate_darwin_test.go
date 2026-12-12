@@ -1,16 +1,132 @@
 package runtime
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
+
+func TestDarwinRotationConfirmsRetirementInLocalDirectoryService(t *testing.T) {
+	const old = "_myce_job_slot_1"
+	for _, fixture := range []struct {
+		name          string
+		before, after string
+		wantDeletes   int
+		wantError     bool
+	}{
+		{"local deletion confirmed despite stale name service", old, "", 1, false},
+		{"retry after record already deleted", "", "", 0, false},
+		{"record survives delete", old, old, 1, true},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			name, deletes := fixture.before, 0
+			err := retireDarwinLocalUID(func() (string, error) { return name, nil }, func(removed string) error {
+				if removed != old {
+					t.Fatalf("unexpected record targeted for removal: %q", removed)
+				}
+				deletes++
+				name = fixture.after
+				return nil
+			})
+			if (err != nil) != fixture.wantError || deletes != fixture.wantDeletes {
+				t.Fatalf("retirement returned %v after %d deletions", err, deletes)
+			}
+		})
+	}
+	refused := errors.New("directory service unavailable")
+	err := retireDarwinLocalUID(func() (string, error) { return "", refused }, func(string) error {
+		t.Fatal("directory-service failure was taken as permission to delete")
+		return nil
+	})
+	if !errors.Is(err, refused) {
+		t.Fatalf("directory-service failure was taken as absence: %v", err)
+	}
+}
+
+func TestDarwinRotationReadsNativeLocalUIDSearch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if name, err := lookupDarwinLocalUID(ctx, 0); err != nil || name != "root" {
+		t.Fatalf("local directory service returned %q, %v for root", name, err)
+	}
+	if name, err := lookupDarwinLocalUID(ctx, 1<<31-1); err != nil || name != "" {
+		t.Fatalf("local directory service returned %q, %v for the unused fixture UID", name, err)
+	}
+	if _, err := parseDarwinLocalUID([]byte("root UniqueID = ( 0 )\nother UniqueID = ( 0 )"), "0"); err == nil {
+		t.Fatal("ambiguous UID search was accepted")
+	}
+}
+
+func TestDarwinRotationUsesProvisionedNamesWithoutReusingUIDs(t *testing.T) {
+	old := darwinRetiredAccount{Replacement: 1073741824}
+	if old.replacementName() != "_myce_job_slot_1073741824" {
+		t.Fatal("pending legacy rotation lost its staged name")
+	}
+	a := darwinReplacementName(1, old.replacementName())
+	b := darwinReplacementName(1, a)
+	if a != "_myce_job_rotate_2_a" || b != "_myce_job_rotate_2_b" || darwinReplacementName(1, b) != a {
+		t.Fatalf("unexpected alternating slot names: %q, %q", a, b)
+	}
+}
+
+func TestDarwinRotationDeadlineReleasesLockAfterBlockingOpen(t *testing.T) {
+	const fixtureEnv = "MYCE_ROTATION_DEADLINE_FIXTURE"
+	if dir := os.Getenv(fixtureEnv); dir != "" {
+		_ = runDarwinRotationAction(250*time.Millisecond, func(context.Context) error {
+			lock, err := os.OpenFile(filepath.Join(dir, "ledger.lock"), os.O_CREATE|os.O_RDWR, 0600)
+			if err != nil {
+				return err
+			}
+			defer lock.Close()
+			if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
+				return err
+			}
+			if err := os.WriteFile(filepath.Join(dir, "held"), nil, 0600); err != nil {
+				return err
+			}
+			file, err := os.Open(filepath.Join(dir, "blocked-open"))
+			if err != nil {
+				return err
+			}
+			return file.Close()
+		})
+		os.Exit(1)
+	}
+	dir := t.TempDir()
+	if err := unix.Mkfifo(filepath.Join(dir, "blocked-open"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), fixtureEnv+"="+dir)
+	var exit *exec.ExitError
+	if out, err := cmd.CombinedOutput(); !errors.As(err, &exit) || exit.ExitCode() != 124 {
+		t.Fatalf("blocked helper did not exit at its deadline: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "held")); err != nil {
+		t.Fatal("blocked child did not acquire the lock:", err)
+	}
+	lock, err := os.OpenFile(filepath.Join(dir, "ledger.lock"), os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatal("helper exit did not release the lock:", err)
+	}
+}
 
 func TestDarwinRotationCountsReadableSiblingsOfOpaqueResidue(t *testing.T) {
 	if os.Getuid() == 0 {
