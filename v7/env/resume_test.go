@@ -250,7 +250,7 @@ func TestPublishedUVCacheMigration(t *testing.T) {
 		}
 	}
 	req.CacheOnly = true
-	release := c.HoldRecovered()
+	release := c.HoldRecovered(nil)
 	if err := c.PruneRetired(t.Context()); err == nil {
 		t.Fatal("migration should defer eviction of a potentially held environment")
 	}
@@ -376,7 +376,7 @@ func TestRetiredEnvironmentPruningWaitsForCustody(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(uncertain, stepFile), []byte("unreadable custody"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	release := c.HoldRecovered()
+	release := c.HoldRecovered(nil)
 	if err := c.PruneRetired(t.Context()); err != nil {
 		t.Fatal(err)
 	}

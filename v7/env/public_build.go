@@ -794,7 +794,12 @@ func (c *Cache) recoverWheelBuilds(ctx context.Context) error {
 		}
 		path := filepath.Join(root, entry.Name())
 		if entry.IsDir() && wheelDigest.MatchString(entry.Name()) {
+			unlock, ok := c.tryLockKey(entry.Name())
+			if !ok {
+				continue // the owning attempt will settle its journaled step
+			}
 			err = errors.Join(err, c.cleanPublicBuild(ctx, path))
+			unlock()
 		} else if entry.IsDir() && strings.HasPrefix(entry.Name(), ".view-probe-") {
 			err = errors.Join(err, os.RemoveAll(path))
 		}

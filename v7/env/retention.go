@@ -40,7 +40,20 @@ func (c *Cache) publishedEnvironments() ([]string, error) {
 // HoldRecovered protects legacy environments and the recorded public images
 // until custody settles. The legacy record lacks a list of individual keys.
 // The worker takes these holds before enabling its sweep or accepting grants.
-func (c *Cache) HoldRecovered(publicKeys ...string) func() {
+func (c *Cache) HoldRecovered(step *contract.Custody, publicKeys ...string) func() {
+	// Take the same recipe lock used by live installers. Private attempt
+	// directories have no shared key and are protected by the worker.
+	var unlock func()
+	if step != nil {
+		root := step.Dirs.Root
+		key := filepath.Base(root)
+		for _, cache := range []*Cache{c, c.public, c.project} {
+			if cache != nil && (root == cache.envDir(key) || root == filepath.Join(cache.root, publicBuilds, key)) {
+				unlock, _ = cache.tryLockKey(key)
+				break
+			}
+		}
+	}
 	c.mu.Lock()
 	c.recovered++
 	c.mu.Unlock()
@@ -59,6 +72,9 @@ func (c *Cache) HoldRecovered(publicKeys ...string) func() {
 		c.project.mu.Unlock()
 	}
 	return func() {
+		if unlock != nil {
+			unlock()
+		}
 		if c.public != nil {
 			c.public.Release(publicKeys...)
 		}

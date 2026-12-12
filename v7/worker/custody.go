@@ -566,8 +566,16 @@ func (w *worker) recover(ctx context.Context) error {
 			if rec.EnvironmentView != nil && rec.EnvironmentView.Method != "" && rec.PublicEnvironment != "" {
 				images = append(images, rec.PublicEnvironment)
 			}
-			holds[rec.Ref] = w.cfg.Envs.HoldRecovered(images...)
+			holds[rec.Ref] = w.cfg.Envs.HoldRecovered(rec.Preparation, images...)
 		}
+	}
+	// A step in the attempt journal belongs to replay. Startup cleanup
+	// must neither wait for it here nor discard its plan and exit receipt.
+	if err := w.cfg.Envs.RecoverBuilds(ctx); err != nil {
+		for _, release := range holds {
+			release()
+		}
+		return fmt.Errorf("worker: recover public environment builds: %w", err)
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()

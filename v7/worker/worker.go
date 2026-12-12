@@ -463,9 +463,6 @@ func (w *worker) start(ctx context.Context) error {
 	}
 	inv.ProjectNPM = true
 	inv.WheelImages = false
-	if err := w.cfg.Envs.RecoverBuilds(ctx); err != nil {
-		return fmt.Errorf("worker: recover public environment builds: %w", err)
-	}
 	inv.IsolatedEnvironmentBuilds = "worker has no isolated build runtime"
 	buildProbe, probesBuilds := w.cfg.Envs.(interface {
 		IsolatedBuildStatus(context.Context) *contract.Cause

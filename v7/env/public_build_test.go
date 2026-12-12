@@ -130,6 +130,14 @@ func TestPublicBuildRecoveryAndCancellation(t *testing.T) {
 	mustWrite(t, filepath.Join(stage, stepFile), b, 0600)
 	run.orphan = &scriptedProc{done: make(chan contract.Exit, 1)}
 	reopened := newCacheWithClock(cache.root, nil, run, contract.SystemClock{})
+	release := reopened.HoldRecovered(&rec)
+	if err := reopened.RecoverBuilds(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(stage, stepFile)); err != nil || len(run.adopted) != 0 {
+		t.Fatalf("startup took an attempt's installer: stat=%v adopted=%d", err, len(run.adopted))
+	}
+	release()
 	if err := reopened.RecoverBuilds(t.Context()); err != nil {
 		t.Fatal(err)
 	}
