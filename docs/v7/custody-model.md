@@ -98,7 +98,9 @@ host quiescence and preserve the legacy directory outside the active cache.
 After the old ID falls silent and a peer has been offered a replacement
 for every expired hold, `myce leave` can forget the old inventory. Each
 reservation stays associated with its old ID and still requires exact
-release if that identity returns.
+release if that identity returns. An exact report from a successor restores
+the predecessor session with the inventory. If the worker crashes before
+recording the handoff, its successor can still account for cleanup.
 
 Legacy `worker/restart` endings inferred release from a session change.
 Their sent grants keep a reservation and their outcome stays fenced. Legacy
