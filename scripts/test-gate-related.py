@@ -41,6 +41,19 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(len(selected), 7)
         self.assertTrue(all(pattern == "." for pattern in selected.values()))
 
+    def test_release_includes_embedded_inputs_and_drops_removed_packages(self):
+        paths = ["skills/mycelium/SKILL.md", "v7/removed/old.go", "v7/api/routes.go"]
+        packages = ["mycelium/skills", "mycelium/v7/cli", "mycelium/v7/api", "mycelium/v7/plan"]
+        with patch.object(selector.subprocess, "run") as git, patch.object(selector, "output", side_effect=[paths, packages]):
+            git.return_value.returncode = 0
+            self.assertEqual(selector.release_packages("v7.0.1-g123456789"), ["./skills", "./v7/api", "./v7/cli"])
+
+    def test_missing_release_commit_requires_all_packages(self):
+        self.assertEqual(selector.release_packages("unknown"), ["./..."])
+        with patch.object(selector.subprocess, "run") as git:
+            git.return_value.returncode = 1
+            self.assertEqual(selector.release_packages("v7.0.1-g123456789"), ["./..."])
+
 
 if __name__ == "__main__":
     unittest.main()
