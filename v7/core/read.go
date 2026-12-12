@@ -578,14 +578,21 @@ func (q *Queue) record(j *store.Job) contract.Job {
 	return out
 }
 
+func validateWait(r contract.WaitRequest) error {
+	if len(r.IDs) == 0 || len(r.IDs) > maxWaitIDs {
+		return fieldErr(contract.CodeRequestInvalid, "ids", "wait takes 1 to 256 job IDs")
+	}
+	return nil
+}
+
 // Wait returns as soon as any named job's revision passes the caller's
 // After value, or when Seconds pass.
 func (q *Queue) Wait(ctx context.Context, r contract.WaitRequest) (contract.WaitReply, error) {
-	if len(r.IDs) == 0 || len(r.IDs) > maxWaitIDs {
-		return contract.WaitReply{}, fieldErr(contract.CodeRequestInvalid, "ids", "wait takes 1 to 256 job IDs")
+	if err := validateWait(r); err != nil {
+		return contract.WaitReply{}, err
 	}
 	q.mu.Lock()
-	reply, moved, err := q.waitStates(r.IDs, r.After)
+	reply, moved, err := q.local().waitStates(r.IDs, r.After)
 	if err != nil || moved || r.Seconds <= 0 {
 		q.mu.Unlock()
 		return reply, err
@@ -623,15 +630,15 @@ func (q *Queue) Wait(ctx context.Context, r contract.WaitRequest) (contract.Wait
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	reply, _, err = q.waitStates(ids, r.After)
+	reply, _, err = q.local().waitStates(ids, r.After)
 	return reply, err
 }
 
-func (q *Queue) waitStates(ids []string, after map[string]uint64) (contract.WaitReply, bool, error) {
+func (q queueView) waitStates(ids []string, after map[string]uint64) (contract.WaitReply, bool, error) {
 	reply := contract.WaitReply{Jobs: []contract.WaitState{}}
 	moved := false
 	for _, id := range ids {
-		j, err := q.local().find(id)
+		j, err := q.find(id)
 		if err != nil {
 			return contract.WaitReply{}, false, err
 		}

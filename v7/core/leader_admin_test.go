@@ -180,3 +180,56 @@ func TestStandaloneViewRetentionDuringWrite(t *testing.T) {
 		t.Fatalf("next view retained expired job: %+v %v", later, err)
 	}
 }
+
+func TestLeaderFileScanAllowsCheckin(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t)
+		files := make([]contract.FileRef, 1024)
+		for i := range files {
+			files[i] = ref(i + 1)
+		}
+		if err := e.q.write(func(tx *store.Tx) error { return tx.SeeFiles(t0, files...) }); err != nil {
+			t.Fatal(err)
+		}
+		v := newVoters(t, e)
+		l := v.open(e.cfg)
+		resume := make(chan struct{})
+		paused := make(chan struct{})
+		var count int
+		var err error
+		go func() {
+			count, err = currentRows(t.Context(), l, func(q queueView) (int, error) {
+				n := 0
+				err := q.read(func(tx *store.Tx) error {
+					return tx.Scan(store.Files, "1 ORDER BY seen, id", nil, func(_ string, _ []byte) error {
+						n++
+						if n == len(files)/2 {
+							close(paused)
+							<-resume
+						}
+						return nil
+					})
+				})
+				return n, err
+			})
+		}()
+		v.drain()
+		select {
+		case <-paused:
+		default:
+			t.Fatalf("file scan never reached midpoint: %v", err)
+		}
+		if !l.q.mu.TryLock() {
+			close(resume)
+			v.drain()
+			t.Fatal("file scan held the queue lock")
+		}
+		l.q.mu.Unlock()
+		v.checkin(l, workerRound(1), false)
+		close(resume)
+		v.drain()
+		if err != nil || count != len(files) {
+			t.Fatalf("scan interrupted by check-in: %d %v", count, err)
+		}
+	})
+}

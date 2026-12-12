@@ -17,6 +17,9 @@ type Reply struct {
 	Value    []byte
 	Seq      uint64
 	Replayed bool
+	// A confirmed read may start a subscription. These signals end the
+	// subscription on step-down or withdrawal, even without another write.
+	Lost, Stopped <-chan struct{}
 }
 
 // Request is admitted by the Raft owner. Only Wait runs on the caller's
@@ -213,7 +216,7 @@ func (n *Node) advanceRequest(states []raft.ReadState) {
 		})
 		q.expire(n.cfg.Clock.Now())
 		if q.pending != nil && !n.progress.stopped() {
-			q.finish(Reply{Value: value, Seq: q.Seq()}, err)
+			q.finish(Reply{Value: value, Seq: q.Seq(), Lost: p.lost, Stopped: p.stopped}, err)
 		}
 		return
 	}
