@@ -317,17 +317,17 @@ func waitForOverlayAttachment(ctx context.Context, pipe *os.File) (io.ReadCloser
 		if err := json.Unmarshal(line, &rec); err != nil {
 			return nil, fmt.Errorf("runtime: read overlay attachment status: %w", err)
 		}
-		if cause := rec.launchCause(); cause != nil {
-			err := contract.Exit{Cause: cause}.ResourceError()
-			if err == nil {
-				err = errors.New(rec.Cause)
-			}
-			return nil, &contract.CauseError{Cause: *cause, Err: err}
-		}
-		if rec.Fault == faultOverlay {
+		// Before readiness the worker logs a refusal instead of settling a
+		// process exit. Keep the same public cause and private diagnostic.
+		cause := rec.cause()
+		if cause == nil && rec.Fault == faultOverlay {
 			return nil, fmt.Errorf("%w: %s", contract.ErrPublicViewUnavailable, rec.Cause)
 		}
-		return nil, fmt.Errorf("runtime: overlay launch setup: %s", rec.Cause)
+		if cause == nil {
+			cause = &contract.Cause{Operation: "launch", Class: "host", Code: faultSuper}
+		}
+		detail := fmt.Errorf("runtime: overlay launch setup: %s", rec.Cause)
+		return nil, &contract.CauseError{Cause: *cause, Err: errors.Join(detail, contract.Exit{Cause: cause}.ResourceError())}
 	}
 	if err := pipe.SetReadDeadline(time.Time{}); err != nil {
 		return nil, err

@@ -58,24 +58,20 @@ type exitRecord struct {
 	At       time.Time  `json:"at"`
 }
 
-func (r exitRecord) launchCause() *contract.Cause {
+// cause is the public cause of a fault the supervisor recorded.
+func (r exitRecord) cause() *contract.Cause {
 	if r.DiskFull {
 		r.Resource = contract.CauseDiskHeadroom
 	}
-	return launchCause(r.Resource)
-}
-
-// cause is the public cause of a fault the supervisor recorded.
-func (r exitRecord) cause() *contract.Cause {
+	if cause := launchCause(r.Resource); cause != nil {
+		return cause
+	}
 	switch r.Fault {
 	case faultSidecar:
 		return &contract.Cause{Operation: "sidecar", Class: "job", Code: r.Fault}
 	case faultCommand:
 		return &contract.Cause{Operation: "launch", Class: "job", Code: r.Fault}
 	case faultLauncher, faultSuper:
-		if cause := r.launchCause(); cause != nil {
-			return cause
-		}
 		return &contract.Cause{Operation: "launch", Class: "host", Code: r.Fault}
 	}
 	return nil
