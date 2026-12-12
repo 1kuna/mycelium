@@ -236,6 +236,33 @@ func TestIsolatedBuildStatusRejectsSandboxLaunchFailure(t *testing.T) {
 	}
 }
 
+func TestIsolatedBuildPreservesVerificationCancellation(t *testing.T) {
+	if reason := buildVolumeDependencyProblem(); reason != "" {
+		t.Skip(reason)
+	}
+	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+	c := newCacheAt(t.TempDir(), nil, &stepRunner{}, nil)
+	c.stagingBytes = 96 << 20
+	r := sourceLockFixture(t, "registry")
+	r.Key = isolatedImageKey(r, "fixture")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	installerFinished := false
+	_, err := c.buildIsolated(ctx, contract.EnvRequest{Recipe: r, BuildRunning: func(running bool) {
+		if !running {
+			installerFinished = true
+			cancel()
+		}
+	}}, io.Discard)
+	var cause *contract.CauseError
+	if !installerFinished || !errors.Is(err, context.Canceled) || errors.As(err, &cause) {
+		t.Fatalf("verification cancellation became a build failure: %v", err)
+	}
+	if _, err := os.Stat(c.envDir(r.Key)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("canceled build must not publish an image: %v", err)
+	}
+}
+
 func fixturePinnedUV(t *testing.T, script string) {
 	t.Helper()
 	var archive bytes.Buffer

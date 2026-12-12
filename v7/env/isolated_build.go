@@ -316,10 +316,13 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		return marker{}, err
 	}
 	// Check names and file types before any privileged read of a build result.
-	if err := validateIsolatedTree(ctx, image); err != nil {
-		return marker{}, isolatedBuildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, err)
+	if err = validateIsolatedTree(ctx, image); err == nil {
+		err = checkWheelRecords(ctx, image, m)
 	}
-	if err := checkWheelRecords(ctx, image, m); err != nil {
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return marker{}, err
+		}
 		return marker{}, isolatedBuildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, err)
 	}
 	dst := c.envDir(r.Key)
