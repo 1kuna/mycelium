@@ -291,6 +291,26 @@ func TestLandlockConfinement(t *testing.T) {
 	}
 }
 
+func TestBwrapSupervisorExitLeavesLauncherInControl(t *testing.T) {
+	for _, tc := range []struct {
+		sandbox, cooperative, dieWithParent bool
+	}{
+		{false, false, false},
+		{true, false, true},
+		{true, true, false},
+	} {
+		p := &plan{Policy: policy{Enforcer: "bwrap", Tool: "bwrap", Sandbox: tc.sandbox}}
+		if tc.cooperative {
+			p.Devices = []contract.Device{{Platform: "xpu"}}
+		}
+		args, err := confineArgv(p, []string{"launcher"})
+		if err != nil || slices.Contains(args, "--die-with-parent") != tc.dieWithParent ||
+			slices.Contains(args, "--unshare-pid") != tc.sandbox {
+			t.Fatalf("supervisor exit policy %+v: %v, %v", tc, args, err)
+		}
+	}
+}
+
 // Under bubblewrap, dynamically linked programs start on merged-/usr hosts,
 // where /bin and /lib64 are symlinks into /usr (seen: no sandboxed job could
 // start, the loader was missing), and the hidden token stays unreadable

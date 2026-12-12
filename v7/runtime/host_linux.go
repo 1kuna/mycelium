@@ -215,7 +215,15 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 	default:
 		return nil, fmt.Errorf("runtime: no confiner %q on Linux", pol.Enforcer)
 	}
-	a := []string{pol.Tool, "--die-with-parent", "--unshare-user"}
+	// Parent death stops a whole PID namespace. In the host namespace
+	// it can kill just the launcher, stranding its payload. Let the
+	// launcher drain its own groups on control-pipe EOF there, and on
+	// cooperative devices where termination must allow a save.
+	base := []string{pol.Tool, "--unshare-user"}
+	if pol.Sandbox && !p.hasDevice("xpu") {
+		base = append(base, "--die-with-parent")
+	}
+	a := slices.Clone(base)
 	bound := []string{"/"}
 	if pol.Sandbox {
 		a = append(a, "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try", "--cap-drop", "ALL")
@@ -283,7 +291,7 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 			// Mount before the PID sandbox enters its descendant user
 			// namespace. Its regular launcher then binds the merged view.
 			launcher = append(append(a, "--"), launcher...)
-			a = []string{pol.Tool, "--die-with-parent", "--unshare-user", "--dev-bind", "/", "/"}
+			a = append(base, "--dev-bind", "/", "/")
 		}
 		if pol.PrivateWheelCache != "" {
 			a = append(a, "--tmpfs", pol.PrivateWheelCache)
