@@ -67,10 +67,10 @@ func RunChild() {
 			err = errors.New("an overlay image, an attempt directory and a command are required")
 		} else {
 			args := append([]string{os.Args[3], os.Args[4], "--"}, os.Args[5:]...)
-			err = mountEnvironment(args)
+			err = mountEnvironment(args, false)
 		}
-	case "overlay-set":
-		err = mountEnvironment(os.Args[3:])
+	case "overlay-set", "overlay-probe":
+		err = mountEnvironment(os.Args[3:], os.Args[2] == "overlay-probe")
 	default:
 		err = fmt.Errorf("unknown runtime child %q", os.Args[2])
 	}

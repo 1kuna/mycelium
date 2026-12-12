@@ -256,7 +256,11 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 		if pol.PrivateWheelCache != "" {
 			a = append(a, "--tmpfs", pol.PrivateWheelCache)
 		}
-		overlay := []string{p.Exe, childArg, "overlay-set"}
+		entry := "overlay-set"
+		if p.overlayProbe {
+			entry = "overlay-probe"
+		}
+		overlay := []string{p.Exe, childArg, entry}
 		for _, view := range p.overlays() {
 			a = append(a, "--ro-bind", view.Image, view.Image)
 			overlay = append(overlay, view.Image, view.Root)

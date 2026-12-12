@@ -14,6 +14,36 @@ import (
 	"mycelium/v7/contract"
 )
 
+func TestOverlayProbeUsesDisposableWorkDirectories(t *testing.T) {
+	root := t.TempDir()
+	tool := filepath.Join(t.TempDir(), "bwrap")
+	script := `#!/bin/sh
+set -eu
+while [ "$1" != -- ]; do shift; done
+shift
+test "$3" = overlay-probe
+test "$5" != "$PWD"
+test -d "$5/upper"
+/bin/mkdir -p "$5/work/work/incompat/volatile"
+/bin/chmod 000 "$5/work/work/incompat/volatile" "$5/work/work/incompat" "$5/work/work"
+`
+	if err := os.WriteFile(tool, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{exe: "/bin/true", host: linuxHost{enforcer: "bwrap", tool: tool}}
+	r.once.Do(func() {})
+	view := contract.EnvironmentOverlay{Image: t.TempDir(), Root: root}
+	for range 2 {
+		if !r.PrepareOverlay(t.Context(), view, "unsandboxed") {
+			t.Fatal("overlay proof did not use its disposable mount")
+		}
+		entries, err := os.ReadDir(root)
+		if err != nil || len(entries) != 2 || entries[0].Name() != "upper" || entries[1].Name() != "work" {
+			t.Fatalf("probe left files in the attempt view: %v, %v", entries, err)
+		}
+	}
+}
+
 func TestEnvironmentOverlayInsideAttemptMountNamespace(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 is required for the rename syscall check")

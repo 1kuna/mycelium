@@ -37,6 +37,7 @@ type plan struct {
 	Overlay         *contract.EnvironmentOverlay  `json:"environment_overlay,omitempty"`
 	SidecarOverlays []contract.EnvironmentOverlay `json:"sidecar_overlays,omitempty"`
 	Exe             string                        `json:"exe"`
+	overlayProbe    bool                          // local capability check, never a persisted launch
 }
 
 func (p *plan) overlays() []contract.EnvironmentOverlay {

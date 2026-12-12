@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,7 +19,7 @@ import (
 
 // PrepareOverlay probes the actual lower and upper filesystems. User
 // namespaces alone do not imply that either supports an unprivileged overlay.
-func (r *Runner) PrepareOverlay(ctx context.Context, view contract.EnvironmentOverlay, isolation string) bool {
+func (r *Runner) PrepareOverlay(ctx context.Context, view contract.EnvironmentOverlay, isolation string) (ok bool) {
 	if err := r.init(); err != nil {
 		return false
 	}
@@ -32,8 +33,33 @@ func (r *Runner) PrepareOverlay(ctx context.Context, view contract.EnvironmentOv
 			return false
 		}
 	}
+	// Proving a mount must not flush the entire upper filesystem on unmount.
+	// A volatile mount leaves a marker that prevents reusing its workdir,
+	// so keep the proof on the same filesystem with disposable directories.
+	probe, err := os.MkdirTemp(view.Root, ".overlay-probe-")
+	if err != nil {
+		return false
+	}
+	defer func() {
+		// The kernel may leave mode-000 directories for its work and
+		// volatile marker. Open them for removal without following links.
+		_ = filepath.WalkDir(filepath.Join(probe, "work"), func(path string, entry fs.DirEntry, err error) error {
+			if err == nil && entry.IsDir() {
+				return os.Chmod(path, 0700)
+			}
+			return err
+		})
+		ok = os.RemoveAll(probe) == nil && ok
+	}()
+	for _, dir := range []string{"upper", "work"} {
+		if err := os.Mkdir(filepath.Join(probe, dir), 0700); err != nil {
+			return false
+		}
+	}
+	probeView := view
+	probeView.Root = probe
 	sandbox := isolation == "sandboxed" || isolation == "ci"
-	p := &plan{Exe: r.exe, Overlay: &view, Policy: policy{
+	p := &plan{Exe: r.exe, Overlay: &probeView, overlayProbe: true, Policy: policy{
 		Tool: h.tool, Enforcer: h.enforcer, Sandbox: sandbox,
 		Read:  canonicalAll(append(systemRoots(false), view.Image, r.exe)),
 		Write: []string{view.Root},
@@ -55,7 +81,7 @@ func (r *Runner) PrepareOverlay(ctx context.Context, view contract.EnvironmentOv
 
 // Executed only inside bubblewrap. Preserve the published path so absolute
 // venv launchers and package paths reach the same overlay for every member.
-func mountEnvironment(args []string) error {
+func mountEnvironment(args []string, probe bool) error {
 	if len(args) < 3 {
 		return errors.New("runtime: overlay needs an image, an attempt directory and a command")
 	}
@@ -67,6 +93,9 @@ func mountEnvironment(args []string) error {
 			return errors.New("runtime: unsupported overlay path")
 		}
 		data := "userxattr,lowerdir=" + image + ",upperdir=" + filepath.Join(root, "upper") + ",workdir=" + filepath.Join(root, "work")
+		if probe {
+			data += ",volatile"
+		}
 		if err := unix.Mount("overlay", image, "overlay", unix.MS_NOSUID|unix.MS_NODEV, data); err != nil {
 			return fmt.Errorf("mount environment overlay: %w", err)
 		}
