@@ -30,12 +30,13 @@ const (
 )
 
 type darwinResidue struct {
-	Parent     string
-	Name       string
-	Bytes      uint64
-	Unmeasured int
-	Device     int32
-	Inode      uint64
+	Parent      string
+	Name        string
+	Bytes       uint64
+	Unmeasured  int
+	Device      int32
+	Inode       uint64
+	OSProtected bool `json:",omitempty"`
 }
 
 type darwinRetiredAccount struct {
@@ -368,11 +369,19 @@ func removeDarwinResidue(uid uint32, dir darwinResidue) bool {
 	}
 	defer root.Close()
 	info, err := root.Stat(".")
-	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+	if err != nil || !info.IsDir() {
 		return false
 	}
 	st := info.Sys().(*syscall.Stat_t)
 	if st.Uid != uid || st.Dev != dir.Device || st.Ino != dir.Inode {
+		return false
+	}
+	if dir.OSProtected {
+		// The helper never sealed this parent. macOS owns vault cleanup.
+		_, err := root.Lstat(dir.Name)
+		return errors.Is(err, os.ErrNotExist)
+	}
+	if info.Mode().Perm() != 0700 {
 		return false
 	}
 	return root.RemoveAll(dir.Name) == nil

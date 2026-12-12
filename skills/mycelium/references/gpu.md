@@ -19,7 +19,8 @@ through [immediate replica admission](https://github.com/1kuna/mycelium/blob/mai
 In Python use `client.submit(job, replicas=N)` with a keyed preemptible
 interactive job. Catch `mycelium.ReplicaCapacityError` and report
 `error.available` and `error.reason` before choosing a smaller count.
-Check each sidecar's readiness before sending requests.
+Check each sidecar's readiness before sending requests. `myce status` shows
+replica process counts per device and why a device holds none.
 
 A llama.cpp server as a sidecar of a job that fits one XPU card:
 

@@ -46,7 +46,7 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 	}
 	fp := store.Fingerprint(submitted)
 	if r.Replicas {
-		fp = "replicas:" + fp
+		fp = replicaPrefix + fp
 	}
 	q.mu.Lock()
 	if keyErr == nil && foldErr == nil {

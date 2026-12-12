@@ -47,6 +47,20 @@ func TestReplicaAdmission(t *testing.T) {
 		return j
 	}
 	parent := submit()
+	replicas := func() []contract.ReplicaDevice {
+		t.Helper()
+		status, body := f.call("GET", "/api/status", nil)
+		var fleetStatus contract.CompactStatus
+		if status != 200 || json.Unmarshal(body, &fleetStatus) != nil || len(fleetStatus.Replicas) != 2 {
+			t.Fatalf("missing device status: %d %+v", status, fleetStatus.Replicas)
+		}
+		return fleetStatus.Replicas
+	}
+	for _, row := range replicas() {
+		if row.Starting != 1 || row.Running != 0 || row.Reason != "" {
+			t.Fatalf("immediately after admission: %+v", row)
+		}
+	}
 	first, second := parent.FanOut.Children[0], parent.FanOut.Children[1]
 	both := func() bool { return m.runs(first) && m.runs(second) }
 	f.until("both replicas start", both)
@@ -68,10 +82,35 @@ func TestReplicaAdmission(t *testing.T) {
 	if d := m.stopped(victim); d.Cause != contract.StopPreempt || d.Grace <= 0 || m.runs(incoming.ID) {
 		t.Fatalf("preemption before release: %+v", d)
 	}
+	device := m.attempt(victim).launch.Devices[0]
+	for _, row := range replicas() {
+		if row.Device == device && row.Draining != 1 {
+			t.Fatalf("before release: %+v", row)
+		}
+	}
 	if err := m.exit(victim, 143, nil); err != nil {
 		t.Fatal(err)
 	}
+	for _, row := range replicas() {
+		if row.Device == device && (row.Draining+row.Starting+row.Running != 0 || row.Reason == "") {
+			t.Fatalf("immediately after release: %+v", row)
+		}
+	}
 	f.until("production starts", m.runsAny(incoming.ID))
+	f.step()
+	f.tick()
+	for _, row := range replicas() {
+		if row.Parent != parent.ID || row.Machine != m.id {
+			t.Fatalf("wrong replica identity: %+v", row)
+		}
+		if row.Device == m.attempt(incoming.ID).launch.Devices[0] {
+			if row.Running != 0 || !strings.Contains(row.Reason, "production") {
+				t.Fatalf("empty card: %+v", row)
+			}
+		} else if row.Running != 1 || row.Reason != "" {
+			t.Fatalf("remaining replica: %+v", row)
+		}
+	}
 	if err := m.exit(incoming.ID, 0, nil); err != nil {
 		t.Fatal(err)
 	}

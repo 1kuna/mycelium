@@ -101,7 +101,6 @@ func (s *sweeper) Reserve(ctx context.Context, writes ...contract.DiskWrite) (co
 	}
 	return s.Need(ctx, writes[0].Path, bytes)
 }
-
 func newCache(t *testing.T) (*Cache, *execRunner, *sweeper) {
 	r, sw := &execRunner{}, &sweeper{}
 	c := New(t.TempDir(), sw, r).(*Cache)

@@ -44,6 +44,8 @@ type plan struct {
 
 func (p *plan) spoolsLogs() bool { return !p.StreamLogsOnly && !p.Policy.IsolatedBuild }
 
+func (p *plan) needsAttachment() bool { return p.PreparedOverlays || len(p.Policy.ImageCopies) > 0 }
+
 func (p *plan) overlays() []contract.EnvironmentOverlay {
 	if p.Overlay == nil {
 		return p.SidecarOverlays
@@ -70,8 +72,9 @@ type policy struct {
 	Write             []string `json:"write"`                         // the attempt's own directories
 	Read              []string `json:"read,omitempty"`                // sandbox only: readable and executable roots
 	ReadOnly          []string `json:"read_only,omitempty"`           // read-only even for plain commands
-	PrivateWheelCache string   `json:"private_wheel_cache,omitempty"` // Linux overlay masks siblings before exposing its one image
-	Hide              []string `json:"hide,omitempty"`                // never readable, whatever else is granted
+	PrivateWheelCache string   `json:"private_wheel_cache,omitempty"` // mask before exposing a selected overlay or launch copy
+	ImageCopies       []string `json:"image_copies,omitempty"`
+	Hide              []string `json:"hide,omitempty"` // never readable, whatever else is granted
 	Ports             []int    `json:"ports,omitempty"`
 
 	// Set by the host when it admits the plan.
@@ -284,10 +287,29 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 		own = append(own, s.ReadRoots...)
 	}
 	pol.Hide = compact(append(hideTargets(canonicalAll(compact(hidden)), canonicalAll(own)), canonicalAll(compact(cfg.Credentials))...))
+	if len(s.ImageCopies) > 0 && (cfg.PrivateWheelCache == "" || s.IsolatedBuild) {
+		return nil, fmt.Errorf("%w: runtime has no protected wheel cache for the launch", contract.ErrImageCopyUnavailable)
+	}
 	if cfg.PrivateWheelCache != "" {
 		cache := canonical(cfg.PrivateWheelCache)
+		copies := filepath.Join(cache, contract.ImageCopiesDir)
+		for _, path := range s.ImageCopies {
+			path = canonical(path)
+			rel, err := filepath.Rel(copies, path)
+			if err != nil || !filepath.IsLocal(rel) || filepath.Dir(rel) == "." || filepath.Dir(filepath.Dir(rel)) != "." {
+				return nil, fmt.Errorf("%w: invalid environment copy path", contract.ErrImageCopyUnavailable)
+			}
+			info, err := os.Stat(path)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %w", contract.ErrImageCopyUnavailable, err)
+			}
+			if !info.IsDir() {
+				return nil, fmt.Errorf("%w: environment copy is not a directory", contract.ErrImageCopyUnavailable)
+			}
+			pol.ImageCopies = append(pol.ImageCopies, path)
+		}
 		if !within(cache, canonical(s.Dirs.Root)) && !s.IsolatedBuild {
-			if slices.ContainsFunc(p.overlays(), func(o contract.EnvironmentOverlay) bool { return within(cache, o.Image) }) {
+			if len(pol.ImageCopies) > 0 || slices.ContainsFunc(p.overlays(), func(o contract.EnvironmentOverlay) bool { return within(cache, o.Image) }) {
 				pol.PrivateWheelCache = cache
 			} else {
 				pol.Hide = append(pol.Hide, cache)

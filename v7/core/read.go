@@ -526,7 +526,7 @@ func (q *Queue) record(j *store.Job) contract.Job {
 		out.Dependency = &bound
 	}
 	if len(j.Children) > 0 {
-		out.FanOut = &contract.FanOutState{Next: len(j.Children), Children: j.Children}
+		out.FanOut = &contract.FanOutState{Next: len(j.Children), Children: j.Children, Replicas: replicaSet(j)}
 	}
 	if j.Parent != "" {
 		out.Batch = &contract.BatchState{Parent: j.Parent, Pieces: []contract.FanOutPiece{{Key: j.Piece}}, Concurrency: 1}

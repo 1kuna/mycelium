@@ -261,6 +261,14 @@ func (w *worker) maintainDisk(ctx context.Context) {
 			if err := w.cfg.Envs.PruneRetired(ctx); err != nil && ctx.Err() == nil {
 				log.Printf("worker: retired environments: %v", err)
 			}
+			if w.cfg.Node.CacheRoot != "" {
+				copies := w.releasedImageCopies()
+				for _, e := range copies.Entries() {
+					if err := copies.Remove(ctx, e.Key); err != nil && ctx.Err() == nil {
+						log.Printf("worker: released environment copy: %v", err)
+					}
+				}
+			}
 			next = w.clock.After(time.Hour)
 			trim = true
 		case <-w.cfg.DiskTrim:
@@ -376,6 +384,9 @@ func (w *worker) watchingMemory() bool {
 // left in custody. It runs before the first check-in.
 func (w *worker) start(ctx context.Context) error {
 	w.ctx = ctx
+	if w.cfg.Node.CacheRoot != "" {
+		w.cfg.Sweeper.Register(w.releasedImageCopies())
+	}
 	dir := custodyDir(w.cfg.Node.StateRoot)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -584,7 +595,8 @@ func (w *worker) cycle(ctx context.Context) {
 	w.mu.Lock()
 	w.custodyProofs = reply.CustodyProofs
 	// A build can withdraw its capability while the old inventory is in flight.
-	if c.Inventory != nil && c.Inventory.IsolatedEnvironmentBuilds == w.inventory.IsolatedEnvironmentBuilds {
+	if c.Inventory != nil && c.Inventory.IsolatedEnvironmentBuilds == w.inventory.IsolatedEnvironmentBuilds &&
+		c.Inventory.WheelImages == w.inventory.WheelImages && c.Inventory.WheelImageViewFailure == w.inventory.WheelImageViewFailure {
 		w.sentInv = true
 	}
 	if !w.saved {
@@ -867,7 +879,7 @@ func (w *worker) refreshWheelViews(ctx context.Context) {
 	}
 	now := w.clock.Now()
 	w.mu.Lock()
-	if w.wheelViewsChecked && !w.wheelViewsProven && now.Sub(w.wheelViewFailed) < w.period {
+	if w.inventory.WheelImageViewFailure != "" || w.wheelViewsChecked && !w.wheelViewsProven && now.Sub(w.wheelViewFailed) < w.period {
 		w.mu.Unlock()
 		return
 	}
@@ -898,10 +910,26 @@ func (w *worker) setWheelViewsProven(proven bool) {
 	}
 }
 
+func (w *worker) withdrawWheelViews(launchCtx context.Context, reason string) {
+	w.mu.Lock()
+	if launchCtx.Err() != nil {
+		w.mu.Unlock()
+		return
+	}
+	first := w.inventory.WheelImageViewFailure == ""
+	w.inventory.WheelImageViewFailure = reason
+	w.inventory.WheelImages, w.sentInv = false, false
+	w.mu.Unlock()
+	if first {
+		log.Printf("worker: verified wheel image view unavailable: %s", reason)
+	}
+	w.poke()
+}
+
 // Wait for inherited commands with older filesystem policies to leave
 // before the worker downloads its first project wheel or advertises an image.
 func (w *worker) wheelImagesReadyLocked() bool {
-	if !w.wheelViewsProven {
+	if !w.wheelViewsProven || w.inventory.WheelImageViewFailure != "" {
 		return false
 	}
 	for _, a := range w.attempts {
@@ -948,7 +976,9 @@ func (w *worker) checkin() contract.Checkin {
 	}
 	if w.isolatesBuilds {
 		state := "waiting for protected copy-on-write views"
-		if w.inventory.WheelImages {
+		if w.inventory.WheelImageViewFailure != "" {
+			state = w.inventory.WheelImageViewFailure
+		} else if w.inventory.WheelImages {
 			state = "ready"
 		}
 		if w.inventory.IsolatedEnvironmentBuilds != state {
@@ -1174,6 +1204,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
 	inv.DarwinJobRetirement = w.inventory.DarwinJobRetirement
 	inv.WheelImages = w.inventory.WheelImages
+	inv.WheelImageViewFailure = w.inventory.WheelImageViewFailure
 	inv.IsolatedEnvironmentBuilds = w.inventory.IsolatedEnvironmentBuilds
 	inv.ProjectNPM = true
 	for i := range inv.Lanes {
