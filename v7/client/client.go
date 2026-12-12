@@ -399,15 +399,17 @@ func retryExhausted(r request, window time.Duration, cause error) error {
 func (r request) queueUnavailable(err error) bool {
 	var api *contract.APIError
 	if errors.As(err, &api) {
-		if r.isWait() && (api.Code == contract.CodeQueueStalled || api.Status == http.StatusRequestTimeout) {
+		if r.isWait() && api.Code == contract.CodeQueueStalled {
 			return true
 		}
 		switch api.Status {
+		case http.StatusRequestTimeout:
+			return r.isWait()
 		case http.StatusBadGateway, http.StatusGatewayTimeout:
 			return true
 		case http.StatusServiceUnavailable:
 			// Custody requires check-in, and a missing input requires upload.
-			return api.Code != contract.CodeCustodyPending && api.Code != contract.CodeFileStoreBusy
+			return r.isWait() || api.Code != contract.CodeCustodyPending && api.Code != contract.CodeFileStoreBusy
 		}
 		return false
 	}

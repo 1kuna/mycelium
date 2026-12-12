@@ -663,6 +663,9 @@ func (q *Queue) publish(c store.Commit) {
 	}
 }
 
+// EventSequence captures the current stream position without loading a view.
+func (q *Queue) EventSequence() uint64 { return q.db.Seq() }
+
 // Events delivers committed changes after seq, in order and without gaps.
 // A reader that falls behind continues from the change log, so a slow
 // reader never loses its stream. The channel closes when ctx ends or the
@@ -672,7 +675,7 @@ func (q *Queue) Events(ctx context.Context, after uint64) (<-chan contract.Event
 	q.evmu.Lock()
 	if q.subs == nil {
 		q.evmu.Unlock()
-		return nil, errorf("queue closed")
+		return nil, apiErr(503, "status_unavailable", "the queue is stopping, retry the subscription")
 	}
 	upTo := q.lastSeq
 	q.subs[s] = true

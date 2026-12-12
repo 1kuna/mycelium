@@ -455,7 +455,8 @@ class Client:
                     None, "", "request_failed", "queue_stopping", "client_rate_limited",
                     "observation_shed_control_pressure"}
             if policy == "wait":
-                return error.code != "job_reply_invalid" and (error.status in {408, 429} or error.status >= 500)
+                return error.code == "queue_stalled" or (
+                    error.code != "job_reply_invalid" and error.status in {408, 429, 502, 503, 504})
             return error.status in {429, 502, 503, 504} and error.code not in {
                 "job_reply_invalid", "file_blob_unavailable", "custody_pending", "file_store_busy"}
         return policy in {"read", "keyed", "upload", "wait"}

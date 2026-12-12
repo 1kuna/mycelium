@@ -143,6 +143,37 @@ func TestWaitRecoversAfterStall(t *testing.T) {
 	}
 }
 
+func TestWaitHTTPFailures(t *testing.T) {
+	for _, status := range []int{401, 404, 408, 429, 500, 501, 502, 503, 504} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			var calls atomic.Int64
+			mux := http.NewServeMux()
+			mux.HandleFunc(contract.RouteWait, func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 {
+					http.Error(w, http.StatusText(status), status)
+					return
+				}
+				fmt.Fprint(w, `{"jobs":[{"id":"job","revision":1,"state":"succeeded"}]}`)
+			})
+			c := testClient(t, mux)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			reply, err := c.Wait(ctx, contract.WaitRequest{IDs: []string{"job"}, Seconds: WaitSeconds})
+			switch status {
+			case 408, 429, 502, 503, 504:
+				if err != nil || calls.Load() != 2 || len(reply.Jobs) != 1 || reply.Jobs[0].State != contract.StateSucceeded {
+					t.Fatalf("wait after HTTP %d: %+v, %v", status, reply, err)
+				}
+			default:
+				var api *contract.APIError
+				if !errors.As(err, &api) || api.Status != status || calls.Load() != 1 {
+					t.Fatalf("expected immediate HTTP %d, got %v from %d calls", status, err, calls.Load())
+				}
+			}
+		})
+	}
+}
+
 func TestUnreachableQueueHonorsRetryWindow(t *testing.T) {
 	srv := httptest.NewServer(http.NotFoundHandler())
 	url := srv.URL

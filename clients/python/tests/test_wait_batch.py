@@ -6,11 +6,37 @@ from contextlib import redirect_stderr
 from urllib.error import HTTPError
 from urllib.parse import quote, unquote
 
-from mycelium import Client, QueueStalledError
+from mycelium import APIError, Client, QueueStalledError
 from test_adaptive import Clock, Reply
 
 
 class BatchWaitTests(unittest.TestCase):
+    def test_wait_http_failures(self):
+        for status in (401, 404, 408, 429, 500, 501, 502, 503, 504):
+            with self.subTest(status=status):
+                client = Client(token="fixture")
+                clock = client._clock = Clock()
+                client._jitter = lambda: 0
+                job = {"id": "job", "state": "succeeded", "revision": 1}
+                calls = []
+
+                def respond(request, **kwargs):
+                    calls.append(request.selector)
+                    if len(calls) == 1:
+                        raise HTTPError(request.full_url, status, "error", {}, Reply({"code": "request_failed"}))
+                    return Reply({"jobs": [job]} if request.selector == "/api/wait" else job)
+
+                client._urlopen = respond
+                if status in {408, 429, 502, 503, 504}:
+                    self.assertEqual(client.wait("job"), job)
+                    self.assertEqual(clock.sleeps, [1])
+                else:
+                    with self.assertRaises(APIError) as caught:
+                        client.wait("job")
+                    self.assertEqual(caught.exception.status, status)
+                    self.assertEqual(calls, ["/api/wait"])
+                    self.assertEqual(clock.sleeps, [])
+
     def test_wait_recovers_past_the_request_retry_window(self):
         client = Client(token="fixture")
         clock = client._clock = Clock()
