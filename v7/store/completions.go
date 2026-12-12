@@ -29,14 +29,10 @@ func completionDeliveryIndexes() []string {
 
 // migrateCompletions moves legacy receipts and retries into one row per job.
 // The migration and its marker commit together before delivery can start.
-func migrateCompletions(db *sql.DB, now time.Time) error {
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+func (t *Tx) migrateCompletions(now time.Time) error {
+	tx := t.tx
 	var migrated int
-	err = tx.QueryRow("SELECT value FROM meta WHERE key='completion_deliveries'").Scan(&migrated)
+	err := tx.QueryRow("SELECT value FROM meta WHERE key='completion_deliveries'").Scan(&migrated)
 	if err == nil {
 		return nil
 	}
@@ -53,7 +49,7 @@ func migrateCompletions(db *sql.DB, now time.Time) error {
 		FROM settings, json_each(settings.data) AS entry WHERE settings.id = ?`, legacyKey); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT INTO completion_deliveries(id, data, target, finished)
+	if _, err := t.insert(CompletionDeliveries, `INSERT INTO completion_deliveries(id, data, target, finished)
 		SELECT j.id, coalesce(r.outcome, '{}'),
 			j.project || '/' || json_extract(j.data, '$.notify'),
 			`+webhookTime("json_extract(j.data, '$.finished_at')")+`
@@ -65,13 +61,11 @@ func migrateCompletions(db *sql.DB, now time.Time) error {
 	if _, err := tx.Exec("DROP TABLE legacy_completion"); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("DELETE FROM settings WHERE id = ?", legacyKey); err != nil {
+	if _, err := t.remove(Settings, "id = ?", legacyKey); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("INSERT INTO meta VALUES ('completion_deliveries', 1)"); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err = t.insert("meta", "INSERT INTO meta VALUES ('completion_deliveries', 1)")
+	return err
 }
 
 func (t *Tx) updateCompletionJob(j *Job) error {

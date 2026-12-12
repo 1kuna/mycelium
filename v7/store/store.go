@@ -74,6 +74,7 @@ var appended = map[string][]string{
 func schema() []string {
 	out := []string{
 		`CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY, data BLOB NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS changes(seq INTEGER NOT NULL, n INTEGER NOT NULL, at INTEGER NOT NULL, tbl TEXT NOT NULL, id TEXT NOT NULL, op TEXT NOT NULL, data BLOB, PRIMARY KEY(seq, n))`,
 		`CREATE INDEX IF NOT EXISTS changes_at ON changes(at)`,
 	}
@@ -107,7 +108,7 @@ type Change struct {
 	Data  json.RawMessage `json:"data,omitempty"`
 }
 
-// Commit is one committed write: the unit P10 replicates.
+// Commit is the event stream view of one committed write.
 type Commit struct {
 	Seq     uint64    `json:"seq"`
 	At      time.Time `json:"at"`
@@ -152,10 +153,6 @@ func Open(path string, clock contract.Clock) (*DB, error) {
 			return nil, fmt.Errorf("store schema: %w", err)
 		}
 	}
-	if err := migrateCompletions(w, clock.Now()); err != nil {
-		w.Close()
-		return nil, fmt.Errorf("store completion migration: %w", err)
-	}
 	r, err := sql.Open("sqlite", dsn("mode=ro&_pragma=query_only(1)"))
 	if err != nil {
 		w.Close()
@@ -168,6 +165,10 @@ func Open(path string, clock contract.Clock) (*DB, error) {
 		return nil, err
 	}
 	d.seq = uint64(seq.Int64)
+	if _, err := d.Write(func(t *Tx) error { return t.migrateCompletions(clock.Now()) }); err != nil {
+		d.Close()
+		return nil, fmt.Errorf("store completion migration: %w", err)
+	}
 	return d, nil
 }
 
@@ -210,33 +211,40 @@ func (d *DB) Write(fn func(*Tx) error) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer tx.Rollback()
 	t := &Tx{tx: tx, write: true}
 	if err := fn(t); err != nil {
-		tx.Rollback()
 		return 0, err
 	}
 	if len(t.changes) == 0 {
 		return d.seq, tx.Commit()
 	}
 	c := Commit{Seq: d.seq + 1, At: d.clock.Now().UTC(), Changes: t.changes}
-	for n, ch := range c.Changes {
-		if _, err := tx.Exec(`INSERT INTO changes(seq, n, at, tbl, id, op, data) VALUES(?,?,?,?,?,?,?)`, c.Seq, n, c.At.UnixNano(), ch.Table, ch.ID, ch.Op, []byte(ch.Data)); err != nil {
-			tx.Rollback()
-			return 0, err
-		}
-	}
-	if _, err := tx.Exec(`INSERT INTO meta(key, value) VALUES('seq', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, c.Seq); err != nil {
-		tx.Rollback()
+	if err := t.record(c); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	d.publish(c)
+	return c.Seq, nil
+}
+
+func (t *Tx) record(c Commit) error {
+	for n, ch := range c.Changes {
+		if _, err := t.insert("changes", `INSERT INTO changes(seq, n, at, tbl, id, op, data) VALUES(?,?,?,?,?,?,?)`, c.Seq, n, c.At.UnixNano(), ch.Table, ch.ID, ch.Op, []byte(ch.Data)); err != nil {
+			return err
+		}
+	}
+	_, err := t.insert("meta", `INSERT INTO meta(key, value) VALUES('seq', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, c.Seq)
+	return err
+}
+
+func (d *DB) publish(c Commit) {
 	d.seq = c.Seq
 	for _, fn := range d.subs {
 		fn(c)
 	}
-	return c.Seq, nil
 }
 
 // Changes returns the commits after seq, oldest first, at most limit.
@@ -245,6 +253,10 @@ func (d *DB) Changes(after uint64, limit int) ([]Commit, error) {
 	if err != nil {
 		return nil, err
 	}
+	return readChanges(rows, limit)
+}
+
+func readChanges(rows *sql.Rows, limit int) ([]Commit, error) {
 	defer rows.Close()
 	var out []Commit
 	for rows.Next() {
@@ -267,18 +279,22 @@ func (d *DB) Changes(after uint64, limit int) ([]Commit, error) {
 	return out, rows.Err()
 }
 
-// Prune drops up to limit change-log entries committed before t and
-// reports how many it dropped; the caller repeats it so a long backlog never
-// holds the writer in one statement. Members further behind than that catch
-// up from a snapshot (P10).
+// Prune removes expired events in short transactions. Finish the last
+// sequence even when that takes the deleted row count past limit.
 func (d *DB) Prune(before time.Time, limit int) (int64, error) {
-	d.wmu.Lock()
-	defer d.wmu.Unlock()
-	res, err := d.w.Exec(`DELETE FROM changes WHERE rowid IN (SELECT rowid FROM changes WHERE at < ? LIMIT ?)`, before.UnixNano(), limit)
-	if err != nil {
-		return 0, err
+	var n int64
+	_, err := d.Write(func(t *Tx) (err error) {
+		n, err = t.Prune(before, limit)
+		return err
+	})
+	return n, err
+}
+
+func (t *Tx) Prune(before time.Time, limit int) (int64, error) {
+	if !t.write {
+		return 0, errReadOnly
 	}
-	return res.RowsAffected()
+	return t.remove("changes", "seq IN (SELECT seq FROM changes WHERE at < ? ORDER BY at LIMIT ?)", before.UnixNano(), limit)
 }
 
 // Tx is one transaction. Reads see the transaction's own writes.
@@ -286,6 +302,7 @@ type Tx struct {
 	tx      *sql.Tx
 	write   bool
 	changes []Change
+	batch   *writeBatch
 }
 
 var errReadOnly = errors.New("store: write in a read transaction")
@@ -310,7 +327,7 @@ func (t *Tx) Put(table, id string, v any, cols ...any) error {
 		marks += ",?"
 	}
 	q := fmt.Sprintf(`INSERT INTO %s(id, data%s) VALUES(%s) ON CONFLICT(id) DO UPDATE SET %s`, table, prefixed(names), marks, set)
-	if _, err := t.tx.Exec(q, append([]any{id, data}, cols...)...); err != nil {
+	if _, err := t.insert(table, q, append([]any{id, data}, cols...)...); err != nil {
 		return err
 	}
 	t.changes = append(t.changes, Change{Table: table, ID: id, Op: "put", Data: data})
@@ -325,11 +342,11 @@ func (t *Tx) Delete(table, id string) error {
 	if _, ok := keyed[table]; !ok {
 		return fmt.Errorf("store: delete from %s", table)
 	}
-	res, err := t.tx.Exec(`DELETE FROM `+table+` WHERE id=?`, id)
+	n, err := t.remove(table, "id=?", id)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n > 0 {
+	if n > 0 {
 		t.changes = append(t.changes, Change{Table: table, ID: id, Op: "delete"})
 	}
 	return nil
@@ -349,11 +366,7 @@ func (t *Tx) Append(table string, v any, cols ...any) (int64, error) {
 		return 0, err
 	}
 	marks := "?" + strings.Repeat(",?", len(names))
-	res, err := t.tx.Exec(fmt.Sprintf(`INSERT INTO %s(data%s) VALUES(%s)`, table, prefixed(names), marks), append([]any{data}, cols...)...)
-	if err != nil {
-		return 0, err
-	}
-	n, err := res.LastInsertId()
+	n, err := t.insert(table, fmt.Sprintf(`INSERT INTO %s(data%s) VALUES(%s)`, table, prefixed(names), marks), append([]any{data}, cols...)...)
 	if err != nil {
 		return 0, err
 	}
@@ -370,11 +383,10 @@ func (t *Tx) Exec(table, where string, args ...any) (int64, error) {
 	if _, ok := appended[table]; !ok {
 		return 0, fmt.Errorf("store: exec on %s", table)
 	}
-	res, err := t.tx.Exec(`DELETE FROM `+table+` WHERE `+where, args...)
+	n, err := t.remove(table, where, args...)
 	if err != nil {
 		return 0, err
 	}
-	n, _ := res.RowsAffected()
 	if n > 0 {
 		data, _ := json.Marshal(map[string]any{"where": where, "args": args})
 		t.changes = append(t.changes, Change{Table: table, ID: "*", Op: "delete", Data: data})
