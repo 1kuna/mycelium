@@ -979,13 +979,7 @@ func (w *worker) checkin() contract.Checkin {
 		c.Inventory = &inv
 	}
 	for _, a := range w.attempts {
-		r := a.report()
-		if w.custodyProofs {
-			if p, ok := a.proc.(interface{ LiveTree() bool }); ok && a.live() {
-				r.LiveTree = p.LiveTree()
-			}
-		}
-		c.Attempts = append(c.Attempts, r)
+		c.Attempts = append(c.Attempts, a.report())
 	}
 	slices.SortFunc(c.Attempts, func(x, y contract.AttemptReport) int { return compareRef(x.Ref, y.Ref) })
 	return c

@@ -42,6 +42,8 @@ uses the shorter measured report allowance. Task leases can use the same
 loss transition.
 
 A live proof is a held runtime handle whose process identity was checked.
+A worker includes that proof on its first check-in after adoption whenever
+the runtime can already verify the tree. Each check-in asks the runtime again.
 A pending result from an observed exit also proves custody. A recovering
 report proves neither. Expiry allows either proof to restore the latest
 offered attempt while any replacement is still unsent. Offering a newer
