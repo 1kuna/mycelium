@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -22,6 +23,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"mycelium/v7/contract"
 )
 
@@ -30,6 +33,9 @@ import (
 // and exits (the restart test).
 func TestMain(m *testing.M) {
 	RunChild()
+	if len(os.Args) >= 5 && os.Args[len(os.Args)-4] == "monitor-probe" {
+		os.Exit(probeMonitor())
+	}
 	switch os.Getenv("RUNTIME_TEST_ROLE") {
 	case "serve":
 		if d, err := time.ParseDuration(os.Getenv("RUNTIME_TEST_DELAY")); err == nil {
@@ -66,6 +72,94 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
+}
+
+// Stand in for sudo or bubblewrap at the actual exec boundary, before
+// either tool can close files itself. No nested sandbox or root required.
+func probeMonitor() int {
+	dir, err := os.Getwd()
+	if err != nil || dir != "/" {
+		fmt.Println("monitor cwd", dir, err)
+		return 1
+	}
+	entries, err := os.ReadDir("/dev/fd")
+	if err != nil {
+		fmt.Println(err)
+		return 1
+	}
+	for _, entry := range entries {
+		fd, err := strconv.Atoi(entry.Name())
+		if err != nil || fd < 3 {
+			continue
+		}
+		flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+		if err != unix.EBADF && (err != nil || flags&unix.FD_CLOEXEC == 0) {
+			fmt.Println("unexpected inherited fd", fd, err)
+			return 1
+		}
+	}
+	// Hold the monitor alive until the supervisor records its identity.
+	fmt.Fprintln(os.Stderr, `{"ready":true}`)
+	buf := make([]byte, len(goAhead))
+	if _, err := io.ReadFull(os.Stdin, buf); err != nil || string(buf) != goAhead {
+		fmt.Println("monitor handshake", err)
+		return 1
+	}
+	fmt.Fprintln(os.Stderr, `{"code":0}`)
+	return 0
+}
+
+func TestRelativePathUsesMemberDirectory(t *testing.T) {
+	dir := t.TempDir()
+	want := filepath.Join(dir, "member-tool")
+	if err := os.WriteFile(want, nil, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := lookPath("member-tool", []string{"PATH=."}, dir); err != nil || got != want {
+		t.Fatalf("resolved %q, %v, want %q", got, err, want)
+	}
+}
+
+func TestMonitorInheritance(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	// Use the job-account pipe layout with a substitute confiner on both OSes.
+	p := plan{
+		Exe:     "monitor-probe",
+		Dirs:    contract.AttemptDirs{Root: root},
+		Members: []member{{Dir: root}},
+		Policy:  policy{Enforcer: "bwrap", Tool: exe, JobUser: "probe"},
+	}
+	data, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(planPath(root), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	foreign, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer foreign.Close()
+	cmd := exec.CommandContext(t.Context(), exe, childArg, "supervise", planPath(root))
+	cmd.Dir = root
+	cmd.Env = []string{}
+	cmd.Stdin = strings.NewReader(goAhead)
+	// Leave a gap so ordinary pipe setup cannot overwrite the foreign fd.
+	cmd.ExtraFiles = make([]*os.File, 30)
+	exit, err := os.CreateTemp(root, "exit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exit.Close()
+	cmd.ExtraFiles[0], cmd.ExtraFiles[29] = exit, foreign
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("monitor: %v\n%s", err, out)
+	}
 }
 
 // testSlice is a delegated cgroup slice when the Linux test runs inside one,

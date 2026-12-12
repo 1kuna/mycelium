@@ -21,6 +21,21 @@ Every job gets a managed working folder, `TMPDIR` and scratch, a filtered
 environment without `MYCE_TOKEN`, its assigned devices, and cgroup or RSS
 memory enforcement.
 
+### Launch monitor guarantee
+
+On macOS, Linux and WSL2, the supervisor starts in `/` and starts the
+launch monitor there. Only the payload and its sidecars enter the job's
+working directory. Cleanup tools can rely on the root macOS `sudo` monitor
+and its monitor children inheriting no tenant working directory, open file
+or memory mapping. At exec it receives only three pipes for control, output
+and status. Exec discards the previous address space.
+
+Other launchers receive control, output and diagnostics, a separate status
+pipe and any prepared Linux environment mounts for that attempt. The
+supervisor itself keeps the attempt's exit channel, log, exit record and
+environment leases as needed. This guarantee covers inheritance, not files
+opened by the job or the monitor's own system resources.
+
 ### Worker credentials in unsandboxed jobs
 
 Plain and unsandboxed jobs can't read the Mycelium install root

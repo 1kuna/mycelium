@@ -14,9 +14,12 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"mycelium/v7/contract"
 )
@@ -129,6 +132,36 @@ const (
 	faultCopy     = "image_copy_attach_failed"
 )
 
+// The worker may itself have inherited files without FD_CLOEXEC. Go's
+// ExtraFiles maps the requested files but doesn't close those other files.
+// Sweep only in the fresh supervisor, never in the shared worker. Files
+// opened by the Go runtime since exec are close-on-exec and must stay open.
+func closeInheritedFiles(first int) error {
+	entries, err := os.ReadDir("/dev/fd")
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		fd, err := strconv.Atoi(entry.Name())
+		if err != nil || fd < first {
+			continue
+		}
+		flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+		if errors.Is(err, unix.EBADF) { // ReadDir closed its own descriptor.
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if flags&unix.FD_CLOEXEC == 0 {
+			if err := unix.Close(fd); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // supervise runs outside the confinement as the session leader. It keeps the
 // log file, relays the save request, and records the exit for the worker,
 // which may have restarted meanwhile. Every way it ends records an exit:
@@ -183,6 +216,15 @@ func supervise(path string) int {
 	}
 	if p.needsAttachment() != (line == attachAhead) {
 		return fault(errors.New("the worker and supervisor disagree on environment attachment"))
+	}
+	// Keep worker control, output, diagnostics and exit (0–3), then one
+	// mount and one lease per prepared overlay. Only mounts go to the launcher.
+	first := 4
+	if p.PreparedOverlays {
+		first += 2 * len(p.overlays())
+	}
+	if err := closeInheritedFiles(first); err != nil {
+		return fault(fmt.Errorf("close inherited supervisor files: %w", err))
 	}
 	if p.Policy.JobLease != "" {
 		if err := armDarwinJobLease(p); err != nil {
@@ -248,7 +290,10 @@ func supervise(path string) int {
 	}
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = []string{} // members get theirs from the plan, inside the confinement
-	cmd.Dir = p.main().Dir
+	// sudo and namespace monitors can outlive the launcher. Only members
+	// enter the working directory. Monitors inherit control (0), output (1),
+	// diagnostics or sudo status (2), and only the explicit extras below.
+	cmd.Dir = "/"
 	// The launcher sends both payload streams to stdout. Its own stderr
 	// and the confiner's setup diagnostics belong to the worker.
 	cmd.Stdout = outW
@@ -536,7 +581,7 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 		return st.Code, nil
 	}
 	start := func(m member) (*launchMember, error) {
-		bin, err := lookPath(m.Argv[0], m.Env)
+		bin, err := lookPath(m.Argv[0], m.Env, m.Dir)
 		if err != nil {
 			return nil, err
 		}
@@ -716,7 +761,7 @@ func awaitReady(m member, exited, eof <-chan struct{}, terms <-chan struct{}) st
 }
 
 // lookPath resolves a command with the member's own PATH.
-func lookPath(name string, env []string) (string, error) {
+func lookPath(name string, env []string, workdir string) (string, error) {
 	if strings.Contains(name, "/") {
 		return name, nil
 	}
@@ -724,6 +769,9 @@ func lookPath(name string, env []string) (string, error) {
 	for _, kv := range env {
 		if dirs, ok := strings.CutPrefix(kv, "PATH="); ok {
 			for _, dir := range filepath.SplitList(dirs) {
+				if !filepath.IsAbs(dir) {
+					dir = filepath.Join(workdir, dir)
+				}
 				path := filepath.Join(dir, name)
 				if info, err := os.Stat(path); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
 					return path, nil
