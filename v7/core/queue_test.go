@@ -1128,42 +1128,6 @@ func TestNPMGrantReplaysOnlyItsSavedVariantAfterUpgrade(t *testing.T) {
 	}
 }
 
-func TestPreparationLogMatchesReceiptAndJobPolicy(t *testing.T) {
-	e := newEnv(t)
-	e.checkin("worker", "session")
-	enabled := e.submit(spec("first"))
-	s := spec("second")
-	s.Logs = "none"
-	disabled := e.submit(s)
-	for _, id := range []string{"stale", "current"} {
-		p := &store.Preparation{ID: id, Key: "recipe", Jobs: []string{enabled.ID, disabled.ID}}
-		if err := e.q.tx(func(w *txn) error {
-			w.machine("worker").Preparation = p
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-		_, err := e.q.Checkin(e.ctx, contract.Checkin{
-			Machine: "worker", Session: "session",
-			Environments: map[string]contract.EnvironmentPreparation{"recipe": {
-				State: contract.EnvironmentFailed, PrepareID: id,
-				Cause: &contract.Cause{Code: contract.CauseEnvironmentBuildFailed, Reason: "installer failed"},
-			}},
-			PreparationLog: &contract.PreparationLog{PrepareID: "current", Tail: "installer output"},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	logs, err := e.q.Logs(e.ctx, enabled.ID, 0)
-	if err != nil || len(logs) != 2 || strings.Contains(logs[0].Text, "installer output") || !strings.Contains(logs[1].Text, "installer output") {
-		t.Fatalf("incorrect log receipt match: %+v, %v", logs, err)
-	}
-	if logs, err := e.q.Logs(e.ctx, disabled.ID, 0); err != nil || len(logs) != 0 {
-		t.Fatalf("logged a disabled job on a shared receipt: %+v, %v", logs, err)
-	}
-}
-
 func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
@@ -1183,6 +1147,7 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 	receipts := false
 	reports := map[string]contract.EnvironmentPreparation{}
 	const tail = "Hash mismatch: private installer output"
+	var staleFor string
 	check := func(host string) contract.CheckinReply {
 		t.Helper()
 		inv.ProjectNPM = receipts
@@ -1194,6 +1159,9 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 		if report, ok := reports[host]; ok {
 			req.Environments = map[string]contract.EnvironmentPreparation{"locked-recipe": report}
 			req.PreparationLog = &contract.PreparationLog{PrepareID: report.PrepareID, Tail: tail}
+			if report.PrepareID == staleFor {
+				req.PreparationLog.PrepareID = "stale"
+			}
 		}
 		r, err := e.q.Checkin(e.ctx, req)
 		if err != nil || find(r, contract.ActStart) != nil {
@@ -1213,6 +1181,9 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	quiet := spec("quiet")
+	quiet.Class, quiet.Logs = "production", "none"
+	disabled := e.submit(quiet)
 	e.tick()
 	for _, host := range hosts {
 		if r := check(host); r.PrepareKey != "" {
@@ -1277,8 +1248,19 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 		!strings.Contains(logs[0].Text, tail) || !strings.Contains(logs[0].Text, detail) {
 		t.Fatalf("expected one retained installer log after replay: %+v, %v", logs, err)
 	}
+	if got := e.job(disabled.ID); got.Losses != 1 {
+		t.Fatalf("disabled job did not share the receipt: %+v", got)
+	}
+	if logs, err := e.q.Logs(e.ctx, disabled.ID, 0); err != nil || len(logs) != 0 {
+		t.Fatalf("logged a disabled job on a shared receipt: %+v, %v", logs, err)
+	}
 	host, id := selectBuild()
+	staleFor = id
 	fail(host, id, 2)
+	if logs, err := e.q.Logs(e.ctx, j.ID, 0); err != nil || len(logs) != 2 ||
+		strings.Contains(logs[1].Text, tail) || !strings.Contains(logs[1].Text, detail) {
+		t.Fatalf("incorrect log receipt match: %+v, %v", logs, err)
+	}
 	host, id = selectBuild()
 	fail(host, id, 3)
 	e.tick()
