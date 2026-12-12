@@ -36,6 +36,7 @@ class PoolState:
     def __init__(self, path, client, project):
         self.path = path
         self.owner = [client.url, project]
+        self.deployment = None
         if path.exists():
             saved = json.loads(path.read_bytes())
             if saved["owner"] != self.owner:
@@ -43,6 +44,7 @@ class PoolState:
             self.keys = saved["keys"]
             self.recipe = saved["recipe"]
             self.relay_key = saved["relay_key"]
+            self.deployment = saved.get("deployment")
         else:
             self.keys = {}
             self.recipe = None
@@ -51,6 +53,7 @@ class PoolState:
     def save(self):
         _atomic_local(self.path, json.dumps({
             "owner": self.owner, "recipe": self.recipe, "keys": self.keys, "relay_key": self.relay_key,
+            "deployment": self.deployment,
         }).encode())
 
     def forget(self, key):
@@ -324,7 +327,7 @@ class Gateway:
                 del self.state.keys[key]
         self.state.save()
 
-    async def grow(self, count):
+    async def grow(self, count, *, publish=True):
         if self.releasing:
             return error(503, "release unconfirmed, retry replicas=0", available=len(self.live()))
         try:
@@ -373,10 +376,14 @@ class Gateway:
         except asyncio.TimeoutError:
             await self.stop(key)
             return error(503, "replica startup timed out", available=len(self.live()))
+        if publish:
+            self.publish(key)
+        return None
+
+    def publish(self, key):
         self.state.keys[key] = self.sets[key]
         self.state.save()
         self.published.update(self.sets[key])
-        return None
 
     async def chat(self, request):
         body = await self.read(request)
@@ -388,26 +395,28 @@ class Gateway:
                         return failure
         targets = sorted((replica for job, replica in self.live().items() if job in self.published),
                          key=lambda replica: len(replica.pending))
-        for index, replica in enumerate(targets):
-            if not replica.available:
-                continue
-            try:
-                return await replica.answer(request, body, targets[index + 1:])
-            except (ConnectionError, asyncio.TimeoutError):
-                continue
-        return error(503, "no ready replica could complete the request")
+        return await answer(request, body, targets)
+
+
+async def answer(request, body, targets):
+    for index, replica in enumerate(targets):
+        if not replica.available:
+            continue
+        try:
+            return await replica.answer(request, body, targets[index + 1:])
+        except (ConnectionError, asyncio.TimeoutError):
+            continue
+    return error(503, "no ready replica could complete the request")
 
 
 def prepare(client, path, origin, cert, relay_key):
     job = json.loads(path.read_text())
-    if b"PRIVATE KEY" in cert.read_bytes():
-        raise ValueError("supply the public certificate chain separately from the key")
-    run = job["run"]
-    if not any(s["name"] == "engine" and s.get("readiness") for s in run.get("sidecars", [])):
-        raise ValueError("configure an engine sidecar with a readiness check")
-    environment = job.get("environment", {})
+    return stage(client, job, path.parent, origin, cert, relay_key)
+
+
+def environment_files(environment, directory):
     if environment.get("lock_file") and "files" not in environment:
-        lock = path.parent / environment["lock_file"]
+        lock = directory / environment["lock_file"]
         names = {
             "uv.lock": ("uv.lock", "pyproject.toml"),
             "pyproject.toml": ("uv.lock", "pyproject.toml"),
@@ -416,8 +425,17 @@ def prepare(client, path, origin, cert, relay_key):
         environment["files"] = {
             name: base64.b64encode((lock.parent / name).read_bytes()).decode() for name in names
         }
+
+
+def stage(client, job, directory, origin, cert, relay_key):
+    if b"PRIVATE KEY" in cert.read_bytes():
+        raise ValueError("supply the public certificate chain separately from the key")
+    run = job["run"]
+    if not any(s["name"] == "engine" and s.get("readiness") for s in run.get("sidecars", [])):
+        raise ValueError("configure an engine sidecar with a readiness check")
+    environment_files(job.get("environment", {}), directory)
     files = job.setdefault("files", {})
-    inputs = {name: path.parent / src for name, src in job.pop("inputs", {}).items()}
+    inputs = {name: directory / src for name, src in job.pop("inputs", {}).items()}
     with tempfile.TemporaryDirectory() as tmp:
         secret = Path(tmp, "relay.key")
         secret.write_text(relay_key)
@@ -431,6 +449,10 @@ def prepare(client, path, origin, cert, relay_key):
     return job
 
 
+def recipe(job, model, slots):
+    return hashlib.sha256(json.dumps([job, model, slots], sort_keys=True).encode()).hexdigest()
+
+
 async def restore(client, args, token):
     project = json.loads(args.job.read_bytes())["project"]
     state = PoolState(args.state_file, client, project)
@@ -440,8 +462,7 @@ async def restore(client, args, token):
             # Finish interrupted releases even if a changed input can't be staged.
             await asyncio.to_thread(state.recover, client, state.recipe)
             job = await asyncio.to_thread(prepare, client, args.job, args.origin, args.cert, state.relay_key)
-            recipe = hashlib.sha256(json.dumps([job, args.model, args.slots], sort_keys=True).encode()).hexdigest()
-            await asyncio.to_thread(state.recover, client, recipe)
+            await asyncio.to_thread(state.recover, client, recipe(job, args.model, args.slots))
             gateway = Gateway(client, job, args.model, token, state, args.slots, args.startup_timeout)
             await gateway.remove_finished()
             return gateway
@@ -459,6 +480,9 @@ def main():
     parser.add_argument("--job", type=Path, required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--slots", type=int, required=True)
+    parser.add_argument("--deploy-context", type=int, help="enable GGUF deployments alongside this alias and context")
+    parser.add_argument("--extra-job", type=Path, help="another backend for the same alias")
+    parser.add_argument("--extra-slots", type=int)
     parser.add_argument("--startup-timeout", type=int, default=600, help="seconds to wait for all engines")
     parser.add_argument("--origin", required=True)
     parser.add_argument("--cert", type=Path, required=True)
@@ -466,6 +490,11 @@ def main():
     parser.add_argument("--token-file", type=Path, required=True)
     parser.add_argument("--state-file", type=Path, help="private local replica recovery file")
     args = parser.parse_args()
+    if (args.extra_job is None) != (args.extra_slots is None) or (
+            args.extra_job and (not args.deploy_context or args.extra_slots < 1)):
+        parser.error("use --extra-job and positive --extra-slots with --deploy-context")
+    if args.deploy_context is not None and args.deploy_context < 1:
+        parser.error("use a positive --deploy-context")
     url = urlsplit(args.origin)
     if (url.scheme != "https" or not url.hostname or url.path or url.query or url.fragment
             or url.username is not None or args.slots < 1 or args.startup_timeout < 1):
@@ -485,7 +514,11 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             parser.error("another gateway owns this state file")
-        gateway = asyncio.run(restore(client, args, token))
+        if args.deploy_context:
+            from .deployments import restore_deployments
+            gateway = asyncio.run(restore_deployments(client, args, token))
+        else:
+            gateway = asyncio.run(restore(client, args, token))
         web.run_app(gateway.app(), host=url.hostname, port=url.port or 443, ssl_context=tls,
                     access_log=None, handler_cancellation=True)
 

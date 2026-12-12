@@ -14,7 +14,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import urlsplit
 
 
@@ -80,6 +80,121 @@ def engine(origin):
 
 @unittest.skipUnless(importlib.util.find_spec("aiohttp"), "install the serving extra")
 class StartupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_mixed_capacity_rolls_back_only_growth(self):
+        from mycelium.client import APIError, ReplicaCapacityError
+        from mycelium.deployments import Deployment, Refusal
+        from mycelium.serving import Gateway, PoolState
+
+        client = Mock(url="test")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        job = {"project": "fixture", "model_snapshots": {"chat": {"repo": "a/b", "revision": "c"}}}
+
+        def pool(slots):
+            state = PoolState(Path(tmp.name, str(slots)), client, "fixture")
+            return Gateway(client, job, "demo", "caller", state, slots)
+
+        wide, narrow = pool(10), pool(1)
+        group = Deployment(272000, [wide, narrow])
+        wide.sets["existing"] = wide.state.keys["existing"] = ["old"]
+        wide.published.add("old")
+        wide.connected["old"] = Mock(available=True, pending={})
+
+        def refused(available):
+            return ReplicaCapacityError(APIError(409, '{"code":"replica_capacity"}'), available, "no room")
+
+        async def ready():
+            wide.connected["new"] = Mock(available=True, pending={}, ws=AsyncMock())
+            self.assertEqual(group.status()["slots"], 10)
+
+        wide.ready = ready
+        client.submit.side_effect = [refused(1), {"fan_out": {"children": ["new"]}}, refused(0)]
+        with self.assertRaises(Refusal) as raised:
+            await group.resize("slots", 21)
+        self.assertEqual(raised.exception.details["available"], 20)
+        self.assertEqual(wide.published, {"old"})
+        self.assertEqual(wide.state.keys, {"existing": ["old"]})
+        client.cancel_submission.assert_called_once()
+        self.assertNotEqual(client.cancel_submission.call_args.args[1], "existing")
+
+        narrow.connected["other"] = Mock(available=True, pending={})
+        narrow.published.add("other")
+        for i in range(64):
+            group.targets()[0].pending[i] = True
+        self.assertEqual([len(r.pending) for r in group.targets()], [59, 5])
+
+    async def test_deploy_resize_remove_and_recover(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        from mycelium.deployments import restore_deployments
+        from mycelium.gguf import Model
+        from mycelium.serving import Gateway, restore
+
+        client = Mock(url="test")
+        client.upload_file.return_value = {"sha256": "0" * 64, "size_bytes": 10}
+        client.get.side_effect = lambda job: {"id": job, "state": "running"}
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        snapshot = {"repo": "ggml-org/Test", "revision": "a" * 40, "files": ["test-Q4_K.gguf"]}
+        spec = {"project": "fixture", "model_snapshots": {"chat": snapshot}, "targets": [{"platform": "metal"}],
+                "environment": {"lock_file": "requirements.txt", "python": "3.12"},
+                "run": {"sidecars": [{"name": "engine", "readiness": {"path": "/health"}}]}}
+        args = SimpleNamespace(job=root / "job.json", state_file=root / "pool.json", slots=10,
+                               model="demo", cert=root / "public.crt", startup_timeout=10,
+                               origin="https://localhost", deploy_context=272000, extra_job=None)
+        args.job.write_text(json.dumps(spec))
+        args.cert.write_text("test")
+        (root / "requirements.txt").write_text("aiohttp==3.14.5")
+        old = await restore(client, args, "caller")
+        old.state.keys = {"existing": ["original"]}
+        old.state.save()
+        server = await restore_deployments(client, args, "caller")
+        primary = server.aliases["demo"].pools[0]
+        self.assertEqual(primary.state.relay_key, old.state.relay_key)
+        self.assertEqual(primary.sets, {"existing": ["original"]})
+        primary.connected["original"] = Mock(available=True, ws=AsyncMock())
+        request = dict(model="demo", repo="https://huggingface.co/ggml-org/Test",
+                       revision="a" * 40, context=272000, replicas=1)
+        headers = {"Authorization": "Bearer caller"}
+
+        async def ready(pool):
+            for children in pool.sets.values():
+                for child in children:
+                    pool.connected[child] = Mock(available=True, ws=AsyncMock())
+
+        client.submit.side_effect = [{"fan_out": {"children": [name]}} for name in ("one", "two")]
+        async with TestClient(TestServer(server.app())) as http:
+            with (patch.object(Model, "resolve", return_value=snapshot) as resolve,
+                  patch("mycelium.deployments.measure", return_value=(1, 2048, 1024)),
+                  patch.object(Gateway, "ready", ready)):
+                path = "/v1/deployments"
+                response = await http.put(path, json=request)
+                self.assertEqual(response.status, 401)
+                resolve.assert_not_called()
+                response = await http.put(path, json=request, headers=headers)
+                self.assertEqual((await response.json())["slots"], 10)
+                client.submit.assert_not_called()
+                request["model"] = "new"
+                response = await http.put(path, json=request, headers=headers)
+                self.assertEqual((await response.json())["replicas"], 1)
+                job = client.submit.call_args.args[0]
+                self.assertEqual(job["model_snapshots"]["chat"], snapshot)
+                self.assertEqual(job["class"], "interactive")
+                self.assertTrue(job["preemptible"])
+                self.assertEqual(job["run"]["sidecars"][0]["command"][:3], ["python3", "llama.py", "serve"])
+                self.assertEqual((await http.post("/v1/chat/completions", json=request)).status, 401)
+                resize = "/v1/replicas"
+                response = await http.put(resize, json={"model": "new", "replicas": 2}, headers=headers)
+                self.assertEqual((await response.json())["slots"], 2)
+                restored = await restore_deployments(client, args, "caller")
+                self.assertEqual(restored.aliases["new"].pools[0].published, {"one", "two"})
+                response = await http.put(resize, json={"model": "new", "replicas": 0}, headers=headers)
+                self.assertEqual((await response.json())["slots"], 0)
+                self.assertNotIn("new", server.aliases)
+                self.assertEqual(client.cancel_submission.call_count, 2)
+                response = await http.post("/v1/chat/completions", json=request, headers=headers)
+                self.assertEqual(response.status, 404)
+
     async def test_resize_replaces_only_terminal_children(self):
         from mycelium.serving import Gateway, PoolState
 
