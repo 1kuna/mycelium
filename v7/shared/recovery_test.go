@@ -2,6 +2,7 @@ package shared
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql/driver"
 	"errors"
 	"fmt"
@@ -10,6 +11,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/store"
 
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -87,30 +91,144 @@ func TestBlockedVoter(t *testing.T) {
 	}
 }
 
+func queueCluster(t *testing.T) *network {
+	t.Helper()
+	source, err := store.Open(filepath.Join(t.TempDir(), "source.db"), contract.NewFakeClock(time.Unix(900, 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	if _, err := source.Write(func(tx *store.Tx) error { return tx.Put(store.Settings, "first", true) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.StartJournal(); err != nil {
+		t.Fatal(err)
+	}
+	return newNetwork(t, source)
+}
+
 func TestRestartReplaysOnlyCommittedSuffix(t *testing.T) {
-	m := cluster(t)
-	leader := m.campaign()
-	m.propose(leader, "first")
-	m.drain()
-	interrupted := errors.New("crash after durable commit")
-	leader.cfg.Apply = func(pb.Entry) error { return interrupted }
-	m.propose(leader, "second")
-	var err error
-	for len(m.queue) > 0 && err == nil {
-		p := m.queue[0]
-		m.queue = m.queue[1:]
-		err = m.deliver(p)
+	for _, point := range []string{"before apply", "after apply"} {
+		t.Run(point, func(t *testing.T) {
+			m := queueCluster(t)
+			leader := m.campaign()
+			op := store.Operation{ID: "second", Digest: sha256.Sum256([]byte("submit"))}
+			batch, old, err := leader.queue.Prepare(op, func(tx *store.Tx) ([]byte, error) {
+				if err := tx.PutJob(&store.Job{ID: "job", State: contract.StateQueued}); err != nil {
+					return nil, err
+				}
+				return []byte("job"), tx.Ledger("job", contract.LedgerEntry{Kind: "state"})
+			})
+			if err != nil || old != nil {
+				t.Fatalf("prepare: %v %v", old, err)
+			}
+			interrupted := errors.New("crash after durable Raft commit")
+			apply := leader.cfg.Apply
+			leader.cfg.Apply = func(e pb.Entry) error {
+				if point == "after apply" {
+					if err := apply(e); err != nil {
+						return err
+					}
+				}
+				return interrupted
+			}
+			if err := leader.Propose(leader.LeaderTerm(), batch); err != nil {
+				t.Fatal(err)
+			}
+			if leader.queue.Seq() != 1 || leader.log.last == leader.log.hard.Commit {
+				t.Fatal("proposal admission advanced queue state")
+			}
+			for len(m.queue) > 0 && err == nil {
+				p := m.queue[0]
+				m.queue = m.queue[1:]
+				err = m.deliver(p)
+			}
+			if !errors.Is(err, interrupted) || leader.log.hard.Commit != leader.applied+1 || leader.LeaderTerm() != 0 {
+				t.Fatalf("missed committed suffix: %v", err)
+			}
+			m.queue = nil
+			for range 2 {
+				m.stop(1)
+				m.start(1)
+				checkQueueCopy(t, m.peers[1].node, op)
+			}
+			m.stop(1)
+			m.successor()
+			m.start(1)
+			m.advance(4)
+			for _, r := range m.peers[1:] {
+				checkQueueCopy(t, r.node, op)
+			}
+		})
 	}
-	if !errors.Is(err, interrupted) || leader.log.hard.Commit != m.peers[1].applied+1 {
-		t.Fatalf("missed committed suffix: %v", err)
+}
+
+func checkQueueCopy(t *testing.T, n *Node, op store.Operation) {
+	t.Helper()
+	if n.applied != n.log.hard.Commit || n.queue.Seq() != 2 {
+		t.Fatalf("member %d: applied %d, committed %d, seq %d", n.cfg.Member, n.applied, n.log.hard.Commit, n.queue.Seq())
 	}
-	m.queue = nil
-	for range 2 {
-		m.stop(1)
-		m.start(1)
-		if !slices.Equal(m.peers[1].values, []string{"first", "second"}) {
-			t.Fatalf("recovered %v", m.peers[1].values)
+	err := n.queue.Read(func(tx *store.Tx) error {
+		var first bool
+		if _, err := tx.Get(store.Settings, "first", &first); err != nil || !first {
+			return fmt.Errorf("lost seed fact: %v", err)
 		}
+		if job, err := tx.Job("job"); err != nil || job == nil || job.State != contract.StateQueued {
+			return fmt.Errorf("recovered job %+v: %v", job, err)
+		}
+		var receipt store.Receipt
+		if _, err := tx.Get("receipts", op.ID, &receipt); err != nil || receipt.Operation != op || receipt.Seq != 2 || string(receipt.Outcome) != "job" {
+			return fmt.Errorf("recovered receipt %+v: %v", receipt, err)
+		}
+		if rows, err := tx.Count(store.Ledger, ""); err != nil || rows != 1 {
+			return fmt.Errorf("recovered %d ledger rows: %v", rows, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, err := n.queue.Changes(1, 10)
+	if err != nil || len(events) != 1 || events[0].Seq != 2 || len(events[0].Changes) != 2 {
+		t.Fatalf("recovered events %+v: %v", events, err)
+	}
+}
+
+func TestQueueRejectsMismatchedLog(t *testing.T) {
+	m := queueCluster(t)
+	m.campaign()
+	for _, id := range []uint64{2, 3} {
+		r := m.peers[id]
+		n := r.node
+		m.stop(id)
+		// Pair the queue with a different log at the same identity.
+		// One is too short, the other has a different committed term.
+		path := filepath.Join(t.TempDir(), "other.db")
+		if err := Bootstrap(path, r.id, n.log.conf); err != nil {
+			t.Fatal(err)
+		}
+		if id == 3 {
+			log, err := openLog(path, r.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := log.persist(raft.Ready{
+				HardState: pb.HardState{Term: 3, Commit: 2},
+				Entries:   []pb.Entry{{Index: 2, Term: 3}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := log.db.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cfg := Config{Identity: r.id, Clock: m.clock, Transport: &link{id, m, make(chan struct{})},
+			LocalTimeout: time.Second, CommitTimeout: time.Second}
+		if other, err := OpenQueue(path, r.queuePath, cfg); err == nil {
+			other.Close()
+			t.Fatalf("member %d accepted a mismatched log", id)
+		}
+		m.start(id)
 	}
 }
 

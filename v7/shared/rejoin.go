@@ -2,6 +2,8 @@ package shared
 
 import (
 	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"slices"
@@ -35,20 +37,21 @@ func (n *Node) nextContext() []byte {
 	return fmt.Appendf(nil, "%s/%d/%d/%d", n.cfg.Cluster, n.cfg.Member, n.boot, n.counter)
 }
 
-// Reserve term zero on the wire for transport probes. Exercise the same
-// data-bearing append and acknowledgement paths as replication, even when
-// all voters have restarted and there is no leader yet. Neither the probe
-// nor its echo is a Raft message or can advance a log, term or commit.
+// Send one full, incompressible frame per peer per deadline. A small
+// packet passing through a damaged link cannot authorize a campaign.
 func (n *Node) probeVoters() error {
 	now := n.cfg.Clock.Now()
-	if !now.Before(n.probeUntil) {
-		n.probe = n.nextContext()
-		n.probeUntil = now.Add(n.cfg.CommitTimeout)
+	if now.Before(n.probeUntil) {
+		return nil
 	}
+	sum := sha256.Sum256(n.nextContext())
+	n.probe = sum[:]
+	n.probeUntil = now.Add(n.cfg.CommitTimeout)
+	padding := make([]byte, maxAppendFrame)
+	rand.Read(padding)
 	for _, id := range n.log.conf.Voters {
 		if id != n.cfg.Member {
-			msg := pb.Message{From: n.cfg.Member, To: id, Type: pb.MsgApp, Entries: []pb.Entry{{Data: n.probe}}}
-			if err := n.send(msg); err != nil {
+			if err := n.send(n.appendFrame(id, n.probe, 0, 0, padding)); err != nil {
 				return err
 			}
 		}
@@ -61,8 +64,8 @@ func (n *Node) handleProbe(m pb.Message) error {
 		return errors.New("shared: recovery probe requires voters")
 	}
 	switch {
-	case m.Type == pb.MsgApp && len(m.Entries) == 1 && len(m.Entries[0].Data) != 0:
-		return n.send(pb.Message{Type: pb.MsgAppResp, From: n.cfg.Member, To: m.From, Context: m.Entries[0].Data})
+	case m.Type == pb.MsgApp && len(m.Entries) == 1 && len(m.Context) == sha256.Size && m.Size() == maxAppendFrame:
+		return n.send(pb.Message{Type: pb.MsgAppResp, From: n.cfg.Member, To: m.From, Context: m.Context})
 	case m.Type == pb.MsgAppResp && len(m.Context) != 0 && !m.Reject:
 		if n.rejoining && bytes.Equal(m.Context, n.probe) && n.cfg.Clock.Now().Before(n.probeUntil) {
 			n.rejoining = false

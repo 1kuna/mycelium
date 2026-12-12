@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/store"
 
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -41,6 +42,7 @@ type Node struct {
 	cfg         Config
 	raw         *raft.RawNode
 	log         *logStore
+	queue       *store.DB
 	applied     uint64
 	appliedTerm uint64
 	progress    progress
@@ -49,9 +51,38 @@ type Node struct {
 	rejoining   bool
 	probe       []byte
 	probeUntil  time.Time
+	partial     *partialAppend
 }
 
 func Open(path string, cfg Config) (*Node, error) {
+	return openNode(path, cfg, 0)
+}
+
+// OpenQueue recovers a bound queue from its own applied position. The log
+// must contain that exact committed position before suffix replay starts.
+func OpenQueue(path, queuePath string, cfg Config) (*Node, error) {
+	if cfg.Applied != 0 || cfg.Apply != nil {
+		return nil, errors.New("shared: queue supplies its own state machine")
+	}
+	db, pos, err := store.OpenReplica(queuePath, cfg.Cluster, cfg.Member, cfg.Clock)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Applied = pos.Index
+	cfg.Apply = func(e pb.Entry) error {
+		_, err := db.ApplyEntry(store.Position{Index: e.Index, Term: e.Term}, e.Data)
+		return err
+	}
+	n, err := openNode(path, cfg, pos.Term)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	n.queue = db
+	return n, nil
+}
+
+func openNode(path string, cfg Config, appliedTerm uint64) (*Node, error) {
 	if cfg.Apply == nil || cfg.Clock == nil || cfg.Transport == nil || cfg.LocalTimeout <= 0 || cfg.CommitTimeout <= 0 {
 		return nil, errors.New("shared: incomplete member configuration")
 	}
@@ -63,18 +94,25 @@ func Open(path string, cfg Config) (*Node, error) {
 		log.db.Close()
 		return nil, errors.New("shared: invalid applied index")
 	}
+	if appliedTerm != 0 {
+		term, err := log.Term(cfg.Applied)
+		if err != nil || term != appliedTerm {
+			log.db.Close()
+			return nil, errors.New("shared: applied term does not match log")
+		}
+	}
 	raw, err := raft.NewRawNode(&raft.Config{
 		ID: cfg.Member, Storage: log, Applied: cfg.Applied,
 		HeartbeatTick: 1, ElectionTick: 10, PreVote: true, CheckQuorum: true,
 		StepDownOnRemoval: true, DisableProposalForwarding: true, ReadOnlyOption: raft.ReadOnlySafe,
-		MaxSizePerMsg: 1 << 20, MaxInflightBytes: 4 << 20, MaxInflightMsgs: 16,
-		MaxCommittedSizePerReady: 4 << 20, MaxUncommittedEntriesSize: 4 << 20,
+		MaxSizePerMsg: maxAppendFrame, MaxInflightBytes: maxDecisionBytes, MaxInflightMsgs: 16,
+		MaxCommittedSizePerReady: maxDecisionBytes, MaxUncommittedEntriesSize: maxDecisionBytes,
 	})
 	if err != nil {
 		log.db.Close()
 		return nil, err
 	}
-	n := &Node{cfg: cfg, raw: raw, log: log, applied: cfg.Applied}
+	n := &Node{cfg: cfg, raw: raw, log: log, applied: cfg.Applied, appliedTerm: appliedTerm}
 	n.progress.start(cfg)
 	if err := n.run(n.beginBoot); err != nil {
 		n.Close()
@@ -85,11 +123,15 @@ func Open(path string, cfg Config) (*Node, error) {
 
 func (n *Node) Close() error {
 	n.progress.withdraw()
+	if n.queue != nil {
+		return errors.Join(n.queue.Close(), n.log.db.Close())
+	}
 	return n.log.db.Close()
 }
 
 func (n *Node) Tick() error {
 	return n.run(func() error {
+		n.expirePartial(n.cfg.Clock.Now())
 		if n.rejoining {
 			// Age the follower's leader lease so it can vote for a
 			// successor, without triggering a local election.
@@ -120,7 +162,13 @@ func (n *Node) Step(from uint64, data []byte) error {
 		!slices.Contains(conf.Voters, from) && !slices.Contains(conf.Learners, from) {
 		return errors.New("shared: invalid peer address")
 	}
+	if m.Type == pb.MsgApp && len(data) > maxAppendFrame {
+		return errors.New("shared: oversized append frame")
+	}
 	if m.Term == 0 {
+		if m.Type == pb.MsgApp && m.Commit > 0 {
+			return n.run(func() error { return n.receivePart(m) })
+		}
 		return n.run(func() error { return n.handleProbe(m) })
 	}
 	switch m.Type {
@@ -145,6 +193,9 @@ func (n *Node) LeaderTerm() uint64 {
 func (n *Node) Propose(term uint64, data []byte) error {
 	if term == 0 || term != n.LeaderTerm() || len(data) == 0 || n.log.last != n.log.hard.Commit {
 		return ErrUnavailable
+	}
+	if len(data) > maxDecisionBytes-appendHeaderBytes {
+		return ErrDecisionTooLarge
 	}
 	return n.run(func() error { return n.raw.Propose(bytes.Clone(data)) })
 }
@@ -205,9 +256,18 @@ func (n *Node) handle(rd raft.Ready) error {
 }
 
 func (n *Node) send(msg pb.Message) error {
+	if msg.Type == pb.MsgApp && msg.Size() > maxDecisionBytes {
+		return ErrDecisionTooLarge
+	}
 	data, err := msg.Marshal()
 	if err != nil {
 		return err
+	}
+	if msg.Type == pb.MsgApp && len(data) > maxAppendFrame {
+		if msg.Term == 0 {
+			return errors.New("shared: oversized append frame")
+		}
+		return n.sendParts(msg.To, data)
 	}
 	n.cfg.Send(msg.To, data)
 	return nil

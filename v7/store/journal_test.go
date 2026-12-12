@@ -152,6 +152,17 @@ func TestJournalProcessCrash(t *testing.T) {
 	}
 }
 
+func runCrashChild(t *testing.T, test string, code int, env ...string) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+test+"$")
+	cmd.Env = append(os.Environ(), env...)
+	output, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != code {
+		t.Fatalf("child %s: %v %s", test, err, output)
+	}
+}
+
 func checkJournalCrash(t *testing.T, mode string, now time.Time, crash int) {
 	path := filepath.Join(t.TempDir(), "queue.db")
 	d := batchDB(t, path, now)
@@ -162,13 +173,7 @@ func checkJournalCrash(t *testing.T, mode string, now time.Time, crash int) {
 		if err := d.Close(); err != nil {
 			t.Fatal(err)
 		}
-		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestJournalProcessCrash$")
-		cmd.Env = append(os.Environ(), "MYCE_TEST_JOURNAL_CRASH="+point, "MYCE_TEST_JOURNAL_DB="+path, "MYCE_TEST_JOURNAL_MODE="+mode)
-		output, err := cmd.CombinedOutput()
-		var exit *exec.ExitError
-		if !errors.As(err, &exit) || exit.ExitCode() != crash {
-			t.Fatalf("child %s: %v %s", point, err, output)
-		}
+		runCrashChild(t, "TestJournalProcessCrash", crash, "MYCE_TEST_JOURNAL_CRASH="+point, "MYCE_TEST_JOURNAL_DB="+path, "MYCE_TEST_JOURNAL_MODE="+mode)
 		d = batchDB(t, path, now)
 		if d.Seq() != uint64(want) {
 			t.Fatalf("%s commit: seq=%d", point, d.Seq())

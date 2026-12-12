@@ -122,7 +122,7 @@ type Commit struct {
 type DB struct {
 	w, r  *sql.DB
 	clock contract.Clock
-	seed  bool
+	role  databaseRole
 
 	wmu  sync.Mutex // serializes writes and publication
 	seq  uint64
@@ -131,10 +131,18 @@ type DB struct {
 
 // Open opens or creates the database at path.
 func Open(path string, clock contract.Clock) (*DB, error) {
-	return open(path, clock, false)
+	return open(path, clock, standalone)
 }
 
-func open(path string, clock contract.Clock, seed bool) (*DB, error) {
+type databaseRole int
+
+const (
+	standalone databaseRole = iota
+	migrationSeed
+	replica
+)
+
+func open(path string, clock contract.Clock, role databaseRole) (*DB, error) {
 	if filepath.VolumeName(path) != "" {
 		abs, err := filepath.Abs(path)
 		if err != nil {
@@ -150,7 +158,7 @@ func open(path string, clock contract.Clock, seed bool) (*DB, error) {
 		return u.String()
 	}
 	mode := "rwc"
-	if seed {
+	if role != standalone {
 		mode = "rw"
 	}
 	w, err := sql.Open("sqlite", dsn("mode="+mode+"&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"))
@@ -163,11 +171,11 @@ func open(path string, clock contract.Clock, seed bool) (*DB, error) {
 		w.Close()
 		return nil, err
 	}
-	if (appID == seedAppID) != seed {
+	if (appID == seedAppID) != (role != standalone) {
 		w.Close()
 		return nil, errors.New("store: database role does not match seed marker")
 	}
-	if !seed {
+	if role == standalone {
 		for _, stmt := range schema() {
 			if _, err := w.Exec(stmt); err != nil {
 				w.Close()
@@ -180,14 +188,20 @@ func open(path string, clock contract.Clock, seed bool) (*DB, error) {
 		w.Close()
 		return nil, err
 	}
-	d := &DB{w: w, r: r, clock: clock, seed: seed}
+	d := &DB{w: w, r: r, clock: clock, role: role}
 	var seq sql.NullInt64
 	if err := w.QueryRow(`SELECT value FROM meta WHERE key='seq'`).Scan(&seq); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		d.Close()
 		return nil, err
 	}
 	d.seq = uint64(seq.Int64)
-	if seed {
+	if role == migrationSeed {
+		if err := checkSeed(w); err != nil {
+			d.Close()
+			return nil, err
+		}
+	}
+	if role != standalone {
 		return d, nil
 	}
 	if _, err := d.Write(func(t *Tx) error { return t.migrateCompletions(clock.Now()) }); err != nil {
@@ -230,7 +244,7 @@ func (d *DB) Read(fn func(*Tx) error) error {
 // next sequence number; a write with no changes commits nothing new and
 // returns the current sequence.
 func (d *DB) Write(fn func(*Tx) error) (uint64, error) {
-	if d.seed {
+	if d.role != standalone {
 		return 0, errSeed
 	}
 	d.wmu.Lock()

@@ -1,0 +1,141 @@
+package store
+
+import (
+	"database/sql/driver"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+
+	"modernc.org/sqlite"
+)
+
+func replicaSeed(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	source := batchDB(t, filepath.Join(root, "source.db"), time.Unix(1000, 0))
+	if err := source.StartJournal(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "copy.db")
+	if err := source.BackupSeed(t.Context(), "copy", path); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestReplicaFenceAndOrdering(t *testing.T) {
+	clock := contract.NewFakeClock(time.Unix(1000, 0))
+	path := replicaSeed(t)
+	stale, err := OpenSeed(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stale.Close()
+	if BindReplica(path, "group", 1, 1) == nil {
+		t.Fatal("accepted wrong seed sequence")
+	}
+	if err := BindReplica(path, "group", 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenSeed(path); err == nil {
+		t.Fatal("reopened bound copy for unindexed replay")
+	}
+	if _, err := Open(path, clock); err == nil {
+		t.Fatal("opened a standalone writer")
+	}
+	if _, _, err := OpenReplica(path, "other", 1, clock); err == nil {
+		t.Fatal("reused member across clusters")
+	}
+	if _, _, err := OpenReplica(path, "group", 2, clock); err == nil {
+		t.Fatal("reused another member's copy")
+	}
+	d, pos, err := OpenReplica(path, "group", 1, clock)
+	if err != nil || pos != (Position{1, 1}) {
+		t.Fatalf("opened at %+v: %v", pos, err)
+	}
+	defer d.Close()
+	write := prepare(t, d, "op", func(tx *Tx) error { return tx.Put(Settings, "fact", true) })
+	for _, handle := range []*DB{stale, d} {
+		if _, err := handle.ApplyBatch(write); err == nil {
+			t.Fatal("unindexed replay after binding")
+		}
+		if _, err := handle.Write(nil); !errors.Is(err, errSeed) || handle.StartJournal() == nil {
+			t.Fatal("opened standalone write path")
+		}
+	}
+	var commits []Commit
+	d.Subscribe(func(c Commit) { commits = append(commits, c) })
+	if _, err := d.ApplyEntry(Position{2, 3}, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []Position{{2, 3}, {4, 3}, {3, 2}} {
+		if _, err := d.ApplyEntry(p, write); err == nil {
+			t.Fatalf("accepted position %+v", p)
+		}
+	}
+	if _, err := d.ApplyEntry(Position{3, 3}, []byte("broken")); err == nil {
+		t.Fatal("accepted invalid batch")
+	}
+	if len(commits) != 0 || d.Seq() != 0 || len(tableRows(t, d, "receipts")) != 0 || len(tableRows(t, d, Settings)) != 0 {
+		t.Fatal("barrier or rejected entry published a change")
+	}
+	r, err := d.ApplyEntry(Position{3, 3}, write)
+	if err != nil || r.ID != "op" || r.Seq != 1 || len(commits) != 1 {
+		t.Fatalf("apply: %+v %v commits=%d", r, err, len(commits))
+	}
+	if _, err := d.ApplyEntry(Position{4, 3}, write); err == nil {
+		t.Fatal("accepted batch with stale base")
+	}
+}
+
+func TestReplicaProcessCrash(t *testing.T) {
+	const crash = 42
+	clock := contract.NewFakeClock(time.Unix(1000, 0))
+	if point := os.Getenv("MYCE_TEST_APPLY_CRASH"); point != "" {
+		sqlite.MustRegisterScalarFunction("exit_now", 0, func(*sqlite.FunctionContext, []driver.Value) (driver.Value, error) {
+			os.Exit(crash)
+			return nil, nil
+		})
+		d, _, err := OpenReplica(os.Getenv("MYCE_TEST_APPLY_DB"), "group", 1, clock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write := prepare(t, d, "op", func(tx *Tx) error { return tx.Put(Settings, "fact", true) })
+		if point == "before" {
+			if _, err := d.w.Exec(`CREATE TEMP TRIGGER crash AFTER UPDATE ON raft_applied BEGIN SELECT exit_now(); END`); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			d.Subscribe(func(Commit) { os.Exit(crash) })
+		}
+		_, err = d.ApplyEntry(Position{2, 2}, write)
+		t.Fatalf("missed crash boundary: %v", err)
+	}
+	path := replicaSeed(t)
+	if err := BindReplica(path, "group", 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	for want, point := range []string{"before", "after"} {
+		runCrashChild(t, t.Name(), crash, "MYCE_TEST_APPLY_CRASH="+point, "MYCE_TEST_APPLY_DB="+path)
+		d, pos, err := OpenReplica(path, "group", 1, clock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		index := uint64(1 + want)
+		if d.Seq() != uint64(want) || pos != (Position{index, index}) {
+			t.Fatalf("%s commit: seq=%d position=%+v", point, d.Seq(), pos)
+		}
+		for _, table := range []string{Settings, "changes", "receipts"} {
+			if n := len(tableRows(t, d, table)); n != want {
+				t.Fatalf("%s commit: %s has %d rows, want %d", point, table, n, want)
+			}
+		}
+		if err := d.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
