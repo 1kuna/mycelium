@@ -126,12 +126,15 @@ func redact(s string) string {
 var tokenInUse string
 
 // authority is where a queue command connects and with what credential.
-type authority struct{ config, queue, token, joining string }
+type authority struct {
+	config, queue, token, joining string
+	err                           io.Writer
+}
 
 func newFlags(s stdio, name string) (*flag.FlagSet, *authority) {
 	f := flag.NewFlagSet(name, flag.ContinueOnError)
 	f.SetOutput(s.err)
-	a := new(authority)
+	a := &authority{err: s.err}
 	f.StringVar(&a.config, "config", "", "installed config (default: installed worker, then queue)")
 	f.StringVar(&a.queue, "queue", os.Getenv(contract.EnvQueue), "queue address (default: installed config)")
 	f.StringVar(&a.token, "token", "", "fleet token (prefer installed config or MYCE_TOKEN)")
@@ -141,7 +144,7 @@ func newFlags(s stdio, name string) (*flag.FlagSet, *authority) {
 
 func (a *authority) client() (*client.Client, error) {
 	token := cmpOr(a.token, os.Getenv(contract.EnvToken))
-	c, err := client.Resolve(a.config, client.Config{Queue: a.queue, Token: token, JoiningFile: a.joining})
+	c, err := client.Resolve(a.config, client.Config{Queue: a.queue, Token: token, JoiningFile: a.joining, RetryOutput: a.err})
 	if err == nil {
 		tokenInUse = cmpOr(token, tokenInUse)
 	}
