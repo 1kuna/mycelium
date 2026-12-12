@@ -184,7 +184,7 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 			}
 			return contract.Activation{}, unavailableImage(req, "environment image is no longer ready")
 		}
-		if req.ViewRoot != "" {
+		if req.ViewRoot != "" && !req.ForceImageCopy && (!isImageRecipe(req.Recipe) || req.ImageCopyRoot == "") {
 			if err := c.probeView(ctx, req); err != nil {
 				return contract.Activation{}, err
 			}
@@ -237,19 +237,41 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 	// A published image does not expose the shared activation path.
 	act := contract.Activation{Key: key, Build: m.Build}
 	if req.ViewRoot != "" {
-		act, err = c.privateView(ctx, dir, req, m)
+		if req.ForceImageCopy {
+			act, err = c.copyLaunchImage(ctx, dir, req, m)
+		} else {
+			act, err = c.privateView(ctx, dir, req, m)
+			if errors.Is(err, contract.ErrPublicViewUnavailable) && ctx.Err() == nil {
+				reason := WheelImageReason(contract.ErrPublicViewUnavailable)
+				if req.ViewFailed != nil {
+					req.ViewFailed(reason)
+				}
+				if isImageRecipe(req.Recipe) {
+					act, err = c.copyLaunchImage(ctx, dir, req, m)
+					act.ViewReason = reason
+				}
+			}
+		}
 		if err != nil {
 			c.Release(key)
-			return contract.Activation{}, err
+			return act, err
 		}
-		if ready && req.RecordPublicEnvironment != nil {
-			if err := req.RecordPublicEnvironment(key); err != nil {
+		recordView := req.RecordReusedImageView
+		if recordView == nil {
+			recordView = req.RecordPublicEnvironment
+		}
+		if act.View != nil && ready && recordView != nil {
+			if err := recordView(key); err != nil {
 				act.CloseViews()
 				c.Release(key)
 				return contract.Activation{}, errors.Join(err, removePartialView(req.ViewRoot))
 			}
 		}
-		fmt.Fprintf(logs, "environment %s: private view prepared by %s in %s\n", short(key), act.View.Method, act.View.Duration.Round(time.Microsecond))
+		if act.View != nil {
+			fmt.Fprintf(logs, "environment %s: private view prepared by %s in %s\n", short(key), act.View.Method, act.View.Duration.Round(time.Microsecond))
+		} else {
+			fmt.Fprintf(logs, "environment %s: copied verified image for the attempt\n", short(key))
+		}
 	}
 	return act, nil
 }

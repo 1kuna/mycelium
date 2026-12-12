@@ -236,6 +236,18 @@ func TestEntryRunIncludesPortabilityInReceiptOutput(t *testing.T) {
 	}
 }
 
+func TestStatusPrintsWheelImageWithdrawal(t *testing.T) {
+	const reason = "the worker could not create a copy-on-write environment view"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"hyphas":[{"id":"worker-a","detail":%q,"wheel_image_view_failure":%q}]}`, "wheel images: "+reason, reason)
+	}))
+	defer srv.Close()
+	out, stderr, code := runCLI(t, srv.URL, "", "status")
+	if code != 0 || !strings.Contains(out, "worker-a") || !strings.Contains(out, reason) {
+		t.Fatalf("plain status exit %d: stdout %q, stderr %q", code, out, stderr)
+	}
+}
+
 // A wrong token is refused, and the refusal never echoes the token used.
 func TestUnauthenticated(t *testing.T) {
 	_, url := newFake(t)

@@ -183,10 +183,10 @@ func (c *Cache) privateView(ctx context.Context, source string, req contract.Env
 	start := c.clock.Now()
 	dest := req.ViewRoot
 	if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
-		return contract.Activation{}, err
+		return contract.Activation{}, errors.Join(contract.ErrPublicViewUnavailable, err)
 	}
 	if _, err := os.Lstat(dest); !errors.Is(err, fs.ErrNotExist) {
-		return contract.Activation{}, fmt.Errorf("attempt environment path already exists or is inaccessible")
+		return contract.Activation{}, fmt.Errorf("%w: attempt environment path already exists or is inaccessible", contract.ErrPublicViewUnavailable)
 	}
 	var overlay *contract.EnvironmentOverlay
 	defer func() {
@@ -200,22 +200,147 @@ func (c *Cache) privateView(ctx context.Context, source string, req contract.Env
 		}
 	}()
 	method, overlay, err := c.makeView(ctx, source, req)
+	if err == nil && overlay == nil {
+		err = relocatePython(ctx, dest, source, dest, overwrite)
+	}
+	if stopped := ctx.Err(); stopped != nil {
+		return contract.Activation{}, stopped
+	}
 	if err != nil {
-		return contract.Activation{}, err
+		return contract.Activation{}, errors.Join(contract.ErrPublicViewUnavailable, err)
 	}
 	activationRoot := dest
 	if overlay != nil {
 		activationRoot = overlay.Image
-	} else if err := relocatePython(ctx, dest, source, dest, overwrite); err != nil {
-		return contract.Activation{}, err
-	}
-	if err := ctx.Err(); err != nil {
-		return contract.Activation{}, err
 	}
 	act := activation(activationRoot, m)
 	act.View = &contract.EnvironmentView{Method: method, Duration: c.clock.Now().Sub(start)}
 	act.Overlay = overlay
 	return act, nil
+}
+
+// LaunchFallbackFailure reports an infrastructure failure at the fallback
+// boundary. The public reason also withdraws the worker's view capability.
+func LaunchFallbackFailure(err error, reason string, withdraw func(string)) error {
+	if err == nil {
+		return nil
+	}
+	if withdraw != nil {
+		withdraw(reason)
+	}
+	return &contract.CauseError{Cause: contract.Cause{
+		Operation: "environment", Class: "host", Code: contract.CauseEnvironmentNotReady, Reason: reason,
+	}, Err: err}
+}
+
+const ImageCopyUnavailableReason = "the worker could not verify access to the protected environment copy"
+
+// An authored wheel lock cannot go through the ordinary installer. Keep the
+// launch copy under the existing cache mask throughout copying and execution.
+func (c *Cache) copyLaunchImage(ctx context.Context, source string, req contract.EnvRequest, m marker) (_ contract.Activation, err error) {
+	if err := ctx.Err(); err != nil {
+		return contract.Activation{}, err
+	}
+	defer func() {
+		if ctx.Err() == nil {
+			err = LaunchFallbackFailure(err, "the worker could not prepare a protected environment copy", req.ViewFailed)
+		}
+	}()
+	parent := filepath.Join(ProjectWheelCache(filepath.Dir(c.root)), contract.ImageCopiesDir)
+	if req.ImageCopyRoot == "" || filepath.Dir(req.ImageCopyRoot) != parent {
+		return contract.Activation{}, errors.New("the worker has no protected location for an environment copy")
+	}
+	if err := ensureCopyDirectory(parent); err != nil {
+		return contract.Activation{}, err
+	}
+	if req.ResetImageCopies != nil {
+		if err := req.ResetImageCopies(); err != nil {
+			return contract.Activation{}, fmt.Errorf("clear previous environment copies: %w", err)
+		}
+	}
+	if err := ensureCopyDirectory(req.ImageCopyRoot); err != nil {
+		return contract.Activation{}, err
+	}
+	dest := filepath.Join(req.ImageCopyRoot, filepath.Base(req.ViewRoot))
+	if c.sweep != nil {
+		block, err := localfs.AllocationBlockSize(parent)
+		if err != nil {
+			return contract.Activation{}, err
+		}
+		bytes, err := launchCopyBytes(ctx, source, block)
+		if err != nil {
+			return contract.Activation{}, err
+		}
+		hold, err := c.sweep.Reserve(ctx, contract.DiskWrite{Path: dest, Bytes: bytes})
+		if err != nil {
+			return contract.Activation{}, err
+		}
+		defer hold.Release()
+	}
+	if err := os.Mkdir(dest, 0700); err != nil {
+		return contract.Activation{}, err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, removePartialView(dest))
+		}
+	}()
+	if err := os.CopyFS(dest, os.DirFS(source)); err != nil {
+		return contract.Activation{}, err
+	}
+	if err := relocatePython(ctx, dest, source, dest, overwrite); err != nil {
+		return contract.Activation{}, err
+	}
+	act := activation(dest, m)
+	act.ImageCopies = []string{dest}
+	return act, ctx.Err()
+}
+
+func ensureCopyDirectory(dir string) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("protected environment copy directory is not a real directory: %s", dir)
+	}
+	return nil
+}
+
+func launchCopyBytes(ctx context.Context, source string, block uint64) (uint64, error) {
+	// Round each entry to the destination's block size because CopyFS
+	// writes logical bytes, including any sparse or compressed data.
+	// Budget a further block per entry for metadata, plus the attempt directory.
+	if block == 0 {
+		return 0, errors.New("could not determine allocation block size for the launch copy")
+	}
+	total := block
+	err := filepath.WalkDir(source, func(_ string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		size := uint64(info.Size())
+		blocks := 1 + size/block
+		if size%block != 0 {
+			blocks++
+		}
+		if blocks > (^uint64(0)-total)/block {
+			return errors.New("launch copy size exceeds the disk accounting limit")
+		}
+		total += blocks * block
+		return nil
+	})
+	return total, err
 }
 
 // The kernel's work directory and volatile marker can be mode 000.

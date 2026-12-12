@@ -2435,6 +2435,111 @@ func TestRestartPreservesReleasedTreeWithoutDeletionAuthorization(t *testing.T) 
 	}
 }
 
+func TestPreservedReleaseRemovesLaunchCopy(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
+			h := newHarness(t)
+			h.api.custodyProofs = true
+			h.w.custodyProofs = true
+			h.w.cfg.Node.CacheRoot = t.TempDir()
+			dirs := attemptDirs(h.root, "job-1-1")
+			if err := makeDirs(dirs); err != nil {
+				t.Fatal(err)
+			}
+			output := filepath.Join(dirs.Work, "result")
+			if err := os.WriteFile(output, []byte("local result"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			copy := h.w.imageCopyRoot(dirs.Root)
+			if err := os.MkdirAll(filepath.Join(copy, "main"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			rec := record{Ref: ref1, Session: h.w.session, Dirs: dirs, PrivateData: true}
+			if !restart {
+				a := h.w.newAttempt(contract.Launch{Ref: ref1}, rec)
+				h.w.end(a)
+			} else {
+				rec.Released, rec.Preserved = true, true
+				if err := writeRecord(h.root, rec); err != nil {
+					t.Fatal(err)
+				}
+				cfg := h.w.cfg
+				h.stop()
+				h.w.wg.Wait()
+				w, err := newWorker(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, stop := context.WithCancel(t.Context())
+				defer func() { stop(); w.wg.Wait() }()
+				if err := w.start(ctx); err != nil {
+					t.Fatal(err)
+				}
+				h.w, h.ctx = w, ctx
+				h.until(h.gone(ref1), false)
+				if _, err := os.Stat(recordPath(h.root, ref1)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("release journal survived acknowledgement: %v", err)
+				}
+			}
+			if _, err := os.Stat(copy); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("released attempt retained its launch copy: %v", err)
+			}
+			if b, err := os.ReadFile(output); err != nil || string(b) != "local result" {
+				t.Fatalf("preserved result = %q, %v", b, err)
+			}
+		})
+	}
+}
+
+func TestSweepRemovesOnlyReleasedLaunchCopies(t *testing.T) {
+	h := newHarness(t)
+	h.stop()
+	h.w.wg.Wait()
+	cfg := h.config()
+	cfg.Node.CacheRoot = t.TempDir()
+	cfg.Sweeper = files.NewSweeper()
+	w, err := newWorker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveRef := contract.AttemptRef{Job: "job-1", Attempt: 2}
+	live := w.imageCopyRoot(attemptDirs(h.root, "job-1-2").Root)
+	released := w.imageCopyRoot(attemptDirs(h.root, "job-1-1").Root)
+	// Simulate a restart after the exact-release rename but before unlinking.
+	orphan := filepath.Join(filepath.Dir(filepath.Dir(released)), "released-launch-copies", "job-1-1")
+	unverified := w.imageCopyRoot(attemptDirs(h.root, "job-1-3").Root)
+	for _, copy := range []string{orphan, live, unverified} {
+		path := filepath.Join(copy, "main", "package")
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	liveDirs := attemptDirs(h.root, "job-1-2")
+	if err := writeRecord(h.root, record{Ref: liveRef, Session: h.w.session, Dirs: liveDirs,
+		Launch: contract.Launch{Ref: liveRef}}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	defer func() { stop(); w.wg.Wait() }()
+	if err := w.start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Sweeper.Trim(ctx, cfg.Node.CacheRoot, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(orphan); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("released launch copy survived sweep: %v", err)
+	}
+	for _, copy := range []string{live, unverified} {
+		if data, err := os.ReadFile(filepath.Join(copy, "main", "package")); err != nil || string(data) != "fixture" {
+			t.Fatalf("sweep touched a copy without release proof: %q, %v", data, err)
+		}
+	}
+}
+
 func TestStaleEphemeralAttemptPreservesUnacceptedOutput(t *testing.T) {
 	h := newHarness(t)
 	h.api.custodyProofs = true
@@ -2543,6 +2648,44 @@ func TestCloneUnavailableUsesOrdinaryEnvironmentRequest(t *testing.T) {
 	}
 }
 
+func TestLaunchViewFailureWithdrawsCapability(t *testing.T) {
+	h := newHarness(t)
+	w := h.w
+	w.isolatesBuilds = true
+	w.setWheelViewsProven(true)
+	if inv := w.checkin().Inventory; inv == nil || !inv.WheelImages || inv.IsolatedEnvironmentBuilds != "ready" {
+		t.Fatalf("initial inventory = %+v", inv)
+	}
+	reason := "the worker could not create a copy-on-write environment view"
+	w.withdrawWheelViews(t.Context(), reason)
+	// An already-started inventory probe can finish after the failure.
+	w.setWheelViewsProven(true)
+	if inv := w.checkin().Inventory; inv == nil || inv.WheelImages || inv.IsolatedEnvironmentBuilds != reason {
+		t.Fatalf("inventory after launch failure = %+v", inv)
+	}
+}
+
+func TestLaunchViewFailureReportsReasonWithoutIsolatedBuilds(t *testing.T) {
+	h := newHarness(t)
+	w := h.w
+	const stagingReason = "bounded staging requires fuse2fs on PATH"
+	const launchReason = "the worker could not create a copy-on-write environment view"
+	w.inventory.IsolatedEnvironmentBuilds = stagingReason
+	w.setWheelViewsProven(true)
+	if inv := w.checkin().Inventory; inv == nil || !inv.WheelImages {
+		t.Fatalf("initial inventory = %+v", inv)
+	}
+	w.withdrawWheelViews(t.Context(), launchReason)
+	w.setWheelViewsProven(true)
+	inv := w.checkin().Inventory
+	if inv == nil || inv.WheelImages || inv.IsolatedEnvironmentBuilds != stagingReason {
+		t.Fatalf("inventory after launch failure = %+v", inv)
+	}
+	if inv.WheelImageViewFailure != launchReason {
+		t.Fatalf("worker omitted the launch failure from inventory: %+v", inv)
+	}
+}
+
 func TestDeletionReceiptIncludesAttemptView(t *testing.T) {
 	h := newHarness(t)
 	h.w.cfg.Node.CacheRoot = t.TempDir()
@@ -2601,6 +2744,309 @@ func TestRemoveReleasedAttemptWithVolatileWorkdir(t *testing.T) {
 	}
 	if err := (&worker{}).removeReleasedTree(root); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type viewAndSidecarFallbackEnvs struct{ fakeEnvs }
+
+type forcedImageCopyEnvs struct{ contract.Environments }
+
+func (e forcedImageCopyEnvs) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	req.ForceImageCopy = true
+	return e.Environments.Prepare(ctx, req)
+}
+
+type isolatedImageFallbackRunner struct{ *fakeRunner }
+
+func (isolatedImageFallbackRunner) IsolatesBuilds() bool { return true }
+
+func TestUnusableCopyDirectoryWithdrawsWheelViews(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires the Linux protected copy location")
+	}
+	h := newHarness(t)
+	w := h.w
+	w.cfg.Node.CacheRoot = t.TempDir()
+	root := filepath.Join(w.cfg.Node.CacheRoot, "environments")
+	w.cfg.Envs = forcedImageCopyEnvs{env.NewWithProjectWheels(root, nil, isolatedImageFallbackRunner{h.runner}, nil)}
+	key := strings.Repeat("a", 64)
+	image := filepath.Join(env.PublicImageRoot(root), key)
+	if err := os.MkdirAll(image, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(image, ".myce-env.json"), fmt.Appendf(nil, `{"key":%q,"isolated_build":true,"wheel_records_checked":true}`, key), 0600); err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Join(env.ProjectWheelCache(root), contract.ImageCopiesDir)
+	if err := os.MkdirAll(filepath.Dir(parent), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(parent, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	w.setWheelViewsProven(true)
+	if inv := w.checkin().Inventory; inv == nil || !inv.WheelImages {
+		t.Fatalf("initial inventory = %+v", inv)
+	}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.WorkerData, l.CacheOnly = contract.WorkerDataEphemeral, true
+		l.Variant.Environment = &contract.EnvironmentRecipe{Key: key, ImageKey: key, LockFile: "requirements.txt", Python: "3.12",
+			Files: map[string][]byte{"requirements.txt": []byte("fixture==1 --hash=sha256:" + strings.Repeat("a", 64) + "\n")}}
+	})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRefused), false)
+	h.cycle()
+	r, _ := h.report(ref1)
+	w.mu.Lock()
+	inv := w.inventory
+	w.mu.Unlock()
+	if r.Cause == nil || r.Cause.Code != contract.CauseEnvironmentNotReady || r.Cause.Class != "host" ||
+		r.Cause.Reason == "" || inv.WheelImages || inv.WheelImageViewFailure != r.Cause.Reason || h.runner.count() != 0 {
+		t.Fatalf("copy location failure: cause = %+v, wheel views = %v, withdrawal = %q", r.Cause, inv.WheelImages, inv.WheelImageViewFailure)
+	}
+}
+
+type lateLaunchViewEnvs struct {
+	fakeEnvs
+	preparationError bool
+	sidecarOnly      bool
+	copyErr          error
+}
+
+func (e lateLaunchViewEnvs) Prepare(_ context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	if req.ForceImageCopy {
+		return contract.Activation{Key: "image", Dir: "/copy", ImageCopies: []string{"/copy"}}, e.copyErr
+	}
+	if req.RecordReusedImageView != nil {
+		if err := req.RecordReusedImageView(strings.Repeat("a", 64)); err != nil {
+			return contract.Activation{}, err
+		}
+	}
+	if err := req.RecordPublicEnvironment(strings.Repeat("b", 64)); err != nil {
+		return contract.Activation{}, err
+	}
+	act := contract.Activation{View: &contract.EnvironmentView{Method: "overlayfs"}}
+	if e.preparationError {
+		act.ViewStartFailed = true
+		return act, fmt.Errorf("extension setup: %w", contract.ErrPublicViewUnavailable)
+	}
+	act.Key, act.Dir = "image", "/image"
+	if e.sidecarOnly {
+		act.View = nil
+		act.SidecarOverlays = []contract.EnvironmentOverlay{{Image: "/helper"}}
+	} else {
+		act.Overlay = &contract.EnvironmentOverlay{Image: act.Dir}
+	}
+	return act, nil
+}
+
+type lateLaunchViewRunner struct {
+	*fakeRunner
+	recorded              bool
+	err, idleErr, copyErr error
+}
+
+func (r lateLaunchViewRunner) OverlayViewsIdle(string) error { return r.idleErr }
+
+func (r lateLaunchViewRunner) Start(ctx context.Context, spec contract.ProcessSpec) (contract.Process, error) {
+	if spec.EnvOverlay != nil || len(spec.SidecarOverlays) > 0 {
+		if r.recorded {
+			if err := spec.Record(contract.Custody{Ref: spec.Ref, Dirs: spec.Dirs, Leader: 42}); err != nil {
+				return nil, err
+			}
+		}
+		if r.err != nil {
+			return nil, r.err
+		}
+		return nil, fmt.Errorf("attach mount: %w", contract.ErrPublicViewUnavailable)
+	}
+	if len(spec.ImageCopies) > 0 && r.copyErr != nil {
+		return nil, r.copyErr
+	}
+	return r.fakeRunner.Start(ctx, spec)
+}
+
+func TestLaunchRetriesLateViewFailureWithCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		prep, sidecar, recorded bool
+		err, idleErr, copyErr   error
+	}{
+		{name: "main"}, {name: "sidecar", sidecar: true}, {name: "preparation", prep: true},
+		{name: "unrelated start error", err: errors.New("failed to start")},
+		{name: "custody already recorded", recorded: true},
+		{name: "previous view is not idle", idleErr: errors.New("view lease held")},
+		{name: "copy cannot be protected", copyErr: contract.ErrImageCopyUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.w.cfg.Envs = lateLaunchViewEnvs{preparationError: tc.prep, sidecarOnly: tc.sidecar}
+			h.w.cfg.Runner = lateLaunchViewRunner{fakeRunner: h.runner, recorded: tc.recorded, err: tc.err, idleErr: tc.idleErr, copyErr: tc.copyErr}
+			h.w.setWheelViewsProven(true)
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				l.WorkerData = contract.WorkerDataEphemeral
+				recipe := contract.EnvironmentRecipe{LockFile: "pylock.toml"}
+				if tc.sidecar {
+					l.Variant.SidecarEnvironments = []contract.EnvironmentRecipe{recipe}
+					l.Extension = &contract.Extension{}
+				} else {
+					l.Variant.Environment = &recipe
+				}
+			})}})
+			h.cycle()
+			h.until(func() bool { return h.phase(ref1, contract.PhaseRunning)() || h.phase(ref1, contract.PhaseRefused)() }, false)
+			if tc.recorded || tc.err != nil || tc.idleErr != nil || tc.copyErr != nil {
+				if h.runner.count() != 0 || !h.phase(ref1, contract.PhaseRefused)() {
+					t.Fatal("retried a start error without pre-custody view failure")
+				}
+				want := contract.CauseEnvironmentNotReady
+				if tc.err != nil {
+					want = "launch_failed"
+				}
+				h.cycle()
+				r, _ := h.report(ref1)
+				if r.Cause == nil || r.Cause.Code != want {
+					t.Fatalf("start refusal cause = %+v, want %s", r.Cause, want)
+				}
+				if want == contract.CauseEnvironmentNotReady {
+					h.w.mu.Lock()
+					inv := h.w.inventory
+					h.w.mu.Unlock()
+					if inv.WheelImages || inv.WheelImageViewFailure == "" || inv.WheelImageViewFailure != r.Cause.Reason {
+						t.Fatalf("fallback verification failure did not withdraw views: %+v", inv)
+					}
+				}
+				return
+			}
+			if h.runner.count() != 1 || len(h.runner.spec(0).ImageCopies) != 1 {
+				t.Fatalf("late view failure did not launch with a copy, successful starts = %d", h.runner.count())
+			}
+			recs, err := readRecords(h.root)
+			if err != nil || len(recs) != 1 || !slices.Equal(recs[0].RetainedImages, []string{strings.Repeat("b", 64)}) ||
+				len(recs[0].ImageViews) != 0 || recs[0].EnvironmentView == nil ||
+				recs[0].EnvironmentView.Method != "" || recs[0].EnvironmentView.Reason == "" {
+				t.Fatalf("custody after fallback = %+v, %v", recs, err)
+			}
+			h.w.mu.Lock()
+			inv := h.w.inventory
+			h.w.mu.Unlock()
+			if inv.WheelImages || inv.WheelImageViewFailure == "" {
+				t.Fatalf("late failure did not withdraw views: %+v", inv)
+			}
+		})
+	}
+}
+
+func TestExplicitExtensionCheckRetriesLateViewFailure(t *testing.T) {
+	copyFailure := &contract.CauseError{Cause: contract.Cause{Operation: "environment", Class: "host",
+		Code: contract.CauseEnvironmentNotReady, Reason: "the worker could not prepare a protected environment copy"}, Err: syscall.ENOSPC}
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "copy works"},
+		{name: "view unavailable during retry", err: contract.ErrPublicViewUnavailable},
+		{name: "copy unavailable during retry", err: copyFailure},
+		{name: "check fails after copy", err: env.ErrQualification},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.w.cfg.Envs = lateLaunchViewEnvs{preparationError: true, copyErr: tc.err}
+			h.w.setWheelViewsProven(true)
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				l.WorkerData = contract.WorkerDataEphemeral
+				l.Variant.Environment = &contract.EnvironmentRecipe{LockFile: "pylock.toml"}
+				l.Extension = &contract.Extension{}
+				l.Check, l.CheckOnly = true, true
+			})}})
+			h.cycle()
+			h.until(func() bool {
+				_, delivered := h.api.result()
+				return delivered || h.phase(ref1, contract.PhaseRefused)()
+			}, false)
+			if h.runner.count() != 0 {
+				t.Fatal("an explicit check started the main command")
+			}
+			got, delivered := h.api.result()
+			if errors.Is(tc.err, env.ErrQualification) {
+				if !delivered || got.Outcome != contract.OutcomeJobFault || got.Cause == nil || got.Cause.Code != "qualification_failed" {
+					t.Fatalf("genuine check failure lost its verdict: %+v", got)
+				}
+				return
+			}
+			if tc.err == nil {
+				if !delivered || !got.Success || got.Outcome != contract.OutcomeAccepted {
+					t.Fatalf("fallback check result = %+v", got)
+				}
+				return
+			}
+			h.cycle()
+			r, _ := h.report(ref1)
+			if delivered || r.Cause == nil || r.Cause.Code != contract.CauseEnvironmentNotReady || r.Cause.Reason == "" {
+				t.Fatalf("unavailable view reported as a qualification verdict: result %+v, refusal %+v", got.Cause, r.Cause)
+			}
+			if tc.err == copyFailure && r.Cause.Reason != copyFailure.Cause.Reason {
+				t.Fatalf("copy refusal reason = %q, want %q", r.Cause.Reason, copyFailure.Cause.Reason)
+			}
+		})
+	}
+}
+
+func (viewAndSidecarFallbackEnvs) Prepare(context.Context, contract.EnvRequest) (contract.Activation, error) {
+	return contract.Activation{
+		View:       &contract.EnvironmentView{Method: "overlayfs", Duration: time.Second},
+		ViewReason: "the worker could not create a copy-on-write environment view",
+	}, nil
+}
+
+func TestDeletionReceiptIncludesViewAndSidecarFallback(t *testing.T) {
+	h := newHarness(t)
+	h.w.cfg.Envs = viewAndSidecarFallbackEnvs{}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.WorkerData = contract.WorkerDataEphemeral
+		l.Extension = &contract.Extension{}
+	})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	h.runner.proc(0).exit(contract.Exit{Code: 0})
+	h.until(h.phase(ref1, contract.PhaseReleased), false)
+	h.cycle()
+	r, ok := h.report(ref1)
+	want := contract.EnvironmentView{Method: "overlayfs", Duration: time.Second,
+		Reason: "the worker could not create a copy-on-write environment view"}
+	if !ok || r.Deletion == nil || !r.Deletion.Verified || r.Deletion.EnvironmentView == nil || *r.Deletion.EnvironmentView != want {
+		t.Fatalf("deletion report lost the main view or sidecar fallback: %+v", r.Deletion)
+	}
+}
+
+func TestDeletionReceiptVerifiesRemovalOfProtectedLaunchCopy(t *testing.T) {
+	h := newHarness(t)
+	w := h.w
+	w.cfg.Node.CacheRoot = t.TempDir()
+	dirs := attemptDirs(w.cfg.Node.StateRoot, "job-1-1")
+	copy := filepath.Join(w.imageCopyRoot(dirs.Root), "main")
+	if err := os.MkdirAll(copy, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(copy, "package"), []byte("project package"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	l := contract.Launch{
+		Ref: ref1, RetainEnvironment: true,
+		Variant: contract.Variant{Environment: &contract.EnvironmentRecipe{LockFile: "uv.lock", ImageKey: strings.Repeat("a", 64), Key: strings.Repeat("a", 64)}},
+	}
+	view := contract.EnvironmentView{Reason: "the worker could not create a copy-on-write environment view"}
+	a := w.newAttempt(l, record{
+		Ref: ref1, Session: w.session, Launch: l, PrivateData: true, EnvironmentView: &view, Dirs: dirs,
+	})
+	w.finishDeletion(a)
+	got := a.rec.Deletion
+	if got == nil || !got.Verified || got.EnvironmentView == nil || *got.EnvironmentView != view ||
+		len(got.Retained) != 0 || len(got.RetainedArtifacts) != 0 || len(got.IsolatedEnvironments) != 0 {
+		t.Fatalf("unexpected fallback receipt: %+v", got)
+	}
+	if _, err := os.Stat(copy); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("verified receipt left a protected launch copy behind: %v", err)
 	}
 }
 

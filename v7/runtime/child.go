@@ -28,7 +28,7 @@ const childArg = "__myce_runtime"
 // goAhead is what Start writes to the supervisor once custody is recorded.
 const goAhead = "go\n"
 
-// Overlay launches attach in confinement before the worker records custody.
+// Environment mounts attach in confinement before the worker records custody.
 // The launcher still waits for goAhead before starting any payload.
 const (
 	attachAhead     = "attach\n"
@@ -126,6 +126,7 @@ const (
 	faultLauncher = "launcher_failed"       // the confined launcher ended without a status: the host's
 	faultSuper    = "supervisor_failed"     // the supervisor could not set the attempt up: the host's
 	faultOverlay  = "overlay_attach_failed" // private startup status before custody
+	faultCopy     = "image_copy_attach_failed"
 )
 
 // supervise runs outside the confinement as the session leader. It keeps the
@@ -180,8 +181,8 @@ func supervise(path string) int {
 	if err != nil {
 		return fault(err)
 	}
-	if p.PreparedOverlays != (line == attachAhead) {
-		return fault(errors.New("the worker and supervisor disagree on overlay preparation"))
+	if p.needsAttachment() != (line == attachAhead) {
+		return fault(errors.New("the worker and supervisor disagree on environment attachment"))
 	}
 	if p.Policy.JobLease != "" {
 		if err := armDarwinJobLease(p); err != nil {
@@ -322,7 +323,7 @@ func supervise(path string) int {
 	var st launchStatus
 	var started *time.Time
 	ended := false
-	ready := p.Policy.JobUser == "" && !p.Policy.IsolatedBuild && !p.PreparedOverlays
+	ready := p.Policy.JobUser == "" && !p.Policy.IsolatedBuild && !p.needsAttachment()
 	lines := bufio.NewScanner(statusR)
 	for lines.Scan() {
 		var line launchStatus
@@ -330,7 +331,7 @@ func supervise(path string) int {
 		case json.Unmarshal(lines.Bytes(), &line) != nil:
 		case line.Ready && !ready:
 			ready = true
-			if p.PreparedOverlays {
+			if p.needsAttachment() {
 				if _, err := io.WriteString(exits, attachmentReady); err != nil {
 					ctl.Close()
 					continue
@@ -340,8 +341,7 @@ func supervise(path string) int {
 					continue
 				}
 			}
-			// For a job account, its launcher now has the real UID. For an
-			// isolated build, no installer has run before this message.
+			// The launcher has finished confinement. No payload has run.
 			io.WriteString(ctl, goAhead)
 		case line.Started != nil:
 			// The worker reports this moment as the command's start. The exit
@@ -364,6 +364,11 @@ func supervise(path string) int {
 		rec.Resource, rec.DiskFull = st.Resource, st.Resource == contract.CauseDiskHeadroom
 	} else {
 		rec.Code, rec.Cause, rec.Fault = exitCode(waitErr), "the confined launcher ended without a status", faultLauncher
+		if !ready && len(p.Policy.ImageCopies) > 0 {
+			// Bubblewrap exits before invoking the launcher when it cannot
+			// install the private cache mask or a copy's bind mount.
+			rec.Cause, rec.Fault = "the confiner could not start with the protected environment copy", faultCopy
+		}
 		if len(setupStderr) > 0 {
 			rec.Cause = string(setupStderr)
 		}
@@ -474,7 +479,7 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 		syscall.CloseOnExec(3) // members must not hold the status pipe open
 		status = os.NewFile(3, "status")
 	}
-	if handshake || p.PreparedOverlays {
+	if handshake || p.needsAttachment() {
 		if err := json.NewEncoder(status).Encode(launchStatus{Ready: true}); err != nil {
 			return 125, err
 		}

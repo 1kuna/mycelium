@@ -129,6 +129,16 @@ on the first attempt. Pins without hashes require a fresh registry check
 on each attempt and cannot use a cache-only grant to activate an image.
 Shared caches follow the worker's normal disk retention.
 
+For authored wheel locks and isolated images, Linux can use a writable
+launch copy when a view fails. The worker reserves disk headroom for each
+in-flight copy. If a view fails to attach before setup, qualification or the
+main command starts, the worker prepares the copy and retries the launch.
+It removes the copy on release, including when it preserves
+other attempt files. The cache sweep can finish removing copies that were
+marked released before a worker restart. The receipt records the view
+failure and lists any newly built image that remains cached. An image
+already cached before the fallback does not appear as a retained launch artifact.
+
 In `myce status JOB_ID --json`, check `worker_data_deletions[ATTEMPT]` for
 `verified: true` and the `removed` scopes. `environment_view` records the clone
 method and preparation time. `retained` lists shared cache scopes and

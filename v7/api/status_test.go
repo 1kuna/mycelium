@@ -24,6 +24,30 @@ func TestStatusNamesMissingStagingDependency(t *testing.T) {
 	}
 }
 
+func TestStatusNamesWheelViewWithdrawalAndMissingStagingDependency(t *testing.T) {
+	v := statusFixture()
+	inv := &v.Machines[0].Inventory
+	inv.IsolatedEnvironmentBuilds = "bounded staging requires fuse2fs on PATH"
+	inv.WheelImageViewFailure = "the worker could not create a copy-on-write environment view"
+	m := Status(v, nil).Machines[0]
+	detail := m.Detail
+	if !strings.Contains(detail, "wheel images: "+inv.WheelImageViewFailure) ||
+		!strings.Contains(detail, "isolated builds: "+inv.IsolatedEnvironmentBuilds) {
+		t.Fatalf("missing capability reason in status: %q", detail)
+	}
+	data, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if fields["wheel_image_view_failure"] != inv.WheelImageViewFailure {
+		t.Fatalf("missing structured capability reason in status: %s", data)
+	}
+}
+
 // statusFixture: m1 runs production on cuda:0 and leaves cuda:1 idle beside
 // a ready job after a fresh check-in (a defect); m2 is silent with two
 // host-faulted jobs; m3 is off; one job waits on a NAS root; one is paused;

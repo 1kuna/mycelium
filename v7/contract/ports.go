@@ -333,6 +333,7 @@ type ProcessSpec struct {
 	EnvOverlay      *EnvironmentOverlay
 	SidecarOverlays []EnvironmentOverlay
 	OverlayStage    OverlayStage
+	ImageCopies     []string // grant only these launch copies from the otherwise masked cache
 	OverlayRoot     string   // extra trusted upper-directory root for extension preparation
 	ReadOnly        []string // forbid writing these paths even without a full sandbox
 	Background      bool     // shared host: background priority (MY-62)
@@ -356,6 +357,9 @@ const (
 	OverlayQualification
 	OverlayStageCount
 )
+
+// ImageCopiesDir is inside the project wheel cache, which sibling jobs cannot see.
+const ImageCopiesDir = "launch-copies"
 
 // EnvironmentOverlay mounts a verified image at its published path inside
 // the attempt namespace. Root owns the disposable upper and work directories.
@@ -476,7 +480,12 @@ type EnvRequest struct {
 	Isolation               string                 // confinement used for the optional environment view
 	ViewRoot                string                 // try a copy-on-write activation here for an ephemeral attempt
 	ViewLeaseRoot           string                 // attempt directory held against crash cleanup while a view is open
+	ViewFailed              func(reason string)    // report a host failure preparing a view or fallback copy
+	ImageCopyRoot           string                 // attempt's directory within the masked project wheel cache
+	ResetImageCopies        func() error           // clear previous copies once before the first replacement
+	ForceImageCopy          bool                   // retry a launch whose prepared overlay could not attach
 	RecordPublicEnvironment func(key string) error // journal retention before writing shared artifacts
+	RecordReusedImageView   func(key string) error // journal a view of an existing image during preparation
 	CacheOnly               bool                   // refuse a missing recipe rather than building it
 	BuildRunning            func(bool)             // marks actual installer execution for background start-window accounting
 	BackgroundRAM           uint64                 // run a recipe only, in background priority, with this RAM limit
@@ -502,10 +511,12 @@ type EnvRequest struct {
 type Activation struct {
 	Overlay         *EnvironmentOverlay
 	SidecarOverlays []EnvironmentOverlay
+	ImageCopies     []string // writable launch copies in the masked project wheel cache
 	SidecarRoots    []string
 	ExtensionRoot   string           // materialized extension bundle
 	View            *EnvironmentView // copy-on-write view of a verified wheel image
 	ViewReason      string           // why ordinary preparation was used
+	ViewStartFailed bool             // a prep process could not attach its view; release the held keys even on error
 	Key             string
 	Env             map[string]string // PATH and variables the environment adds
 	Dir             string
