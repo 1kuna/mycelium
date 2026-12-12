@@ -225,3 +225,141 @@ func TestReapSupervisorAfterWorkerReexec(t *testing.T) {
 		}
 	}
 }
+
+// Model a stale custody record after a replacement session leader has
+// itself exited. Only its child still carries the numeric SID.
+func TestSessionMissingLeaderRetainsCustody(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	cmd := exec.Command("sh", "-c", "cat <&3 >/dev/null 2>&1 & echo $!")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.ExtraFiles = []*os.File{reader}
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var child int
+	if _, err := fmt.Sscan(string(out), &child); err != nil {
+		t.Fatal(err)
+	}
+	s := spec(t, "true")
+	p, err := buildPlan(s, Config{}, "/bin/true", func(bool) bool { return false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(p)
+	if err := os.WriteFile(planPath(s.Dirs.Root), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	sid := cmd.Process.Pid
+	c := contract.Custody{Ref: s.Ref, Leader: sid, Birth: "old", Group: fmt.Sprintf("session:%d", sid), Dirs: s.Dirs}
+	r := New(Config{}).(*Runner)
+	if r.Exited(c) {
+		t.Fatal("released an ambiguous session")
+	}
+	proc, err := r.Adopt(t.Context(), c, nil, 0)
+	var failure *contract.CauseError
+	if proc != nil || !errors.As(err, &failure) || failure.Cause.Code != "custody_unresolved" {
+		t.Fatalf("adopted a leaderless session: %v", err)
+	}
+	if !alive(child) {
+		t.Fatal("signalled another session's child")
+	}
+}
+
+func TestSidecarPGIDReservedUntilLastSignal(t *testing.T) {
+	s := spec(t, `trap "touch term" TERM; touch ready; while [ ! -f finish ]; do sleep .02; done`)
+	s.Isolation = "unsandboxed"
+	s.Sidecars = []contract.Sidecar{{Name: "early", Command: []string{"sh", "-c",
+		`echo $$ > sidecar; while [ ! -f ready ]; do sleep .02; done; exit 1`}}}
+	p := start(t, New(Config{}), s)
+	waitFor(t, "main received sidecar failure", func() bool {
+		_, err := os.Stat(filepath.Join(s.Dirs.Work, "term"))
+		return err == nil
+	})
+	pids := readPids(t, filepath.Join(s.Dirs.Work, "sidecar"))
+	if len(pids) != 1 {
+		t.Fatal("missing sidecar PID")
+	}
+	if f, err := statFields(pids[0]); err != nil || f[0] != "Z" {
+		t.Errorf("launcher released the PGID before main exited: %v %v", f, err)
+	}
+	if err := os.WriteFile(filepath.Join(s.Dirs.Work, "finish"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if exit := waitExitOf(t, p, 10*time.Second); exit.Cause == nil || exit.Cause.Code != faultSidecar {
+		t.Fatalf("sidecar failure lost: %+v", exit)
+	}
+}
+
+type changedMembership struct {
+	cgroupGroup
+	pid int
+}
+
+func (g *changedMembership) members() ([]int, error) {
+	pid := g.pid
+	g.pid = 0
+	if pid == 0 {
+		return nil, nil
+	}
+	return []int{pid}, nil
+}
+
+func TestXPUCleanupRechecksCgroupAfterPin(t *testing.T) {
+	g := &changedMembership{pid: unrelatedSession(t)}
+	if err := waitForDeviceExit(g); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUnavailablePidfdRefusesLaunchAndAdoption(t *testing.T) {
+	h := linuxHost{enforcer: "landlock", probePidfd: func() error { return syscall.ENOSYS }}
+	r := &Runner{}
+	r.once.Do(func() { r.host = h })
+	s := spec(t, "true")
+	s.Record = func(contract.Custody) error {
+		t.Fatal("took custody without pidfd support")
+		return nil
+	}
+	_, err := r.Start(t.Context(), s)
+	var failure *contract.CauseError
+	if !errors.Is(err, syscall.ENOSYS) || !errors.As(err, &failure) || failure.Cause.Code != launchUnavailable {
+		t.Fatalf("launch refusal: %v", err)
+	}
+	_, err = h.openGroup(contract.Custody{}, &plan{})
+	if !errors.Is(err, syscall.ENOSYS) || !errors.As(err, &failure) || failure.Cause.Code != "custody_unresolved" {
+		t.Fatalf("adoption refusal: %v", err)
+	}
+}
+
+func TestSessionControlFailureRetainsCustody(t *testing.T) {
+	sid := unrelatedSession(t)
+	g := newSessionGroup(sid, nil)
+	var err error
+	g.birth, err = birthOf(sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.deliver = func(int, string, syscall.Signal) error { return syscall.EPERM }
+	p := newProcess(linuxHost{}, &plan{Dirs: contract.AttemptDirs{Root: t.TempDir()}}, g, sid, g.birth)
+	for _, err := range []error{p.Freeze(), p.Thaw(false), p.Kill()} {
+		var failure *contract.CauseError
+		if !errors.Is(err, syscall.EPERM) || !errors.As(err, &failure) || failure.Cause.Code != "custody_unresolved" {
+			t.Fatalf("process control failure lost: %v", err)
+		}
+	}
+	p.watch(func() error { return nil })
+	if _, err := p.Reading(); !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("lost cleanup failure: %v", err)
+	}
+	select {
+	case <-p.finished:
+		t.Fatal("released custody on cleanup failure")
+	default:
+	}
+}

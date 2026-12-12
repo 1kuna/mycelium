@@ -333,6 +333,26 @@ func TestLandlockConfinement(t *testing.T) {
 	}
 }
 
+func TestBwrapSupervisorExitLeavesLauncherInControl(t *testing.T) {
+	for _, tc := range []struct {
+		sandbox, cooperative, dieWithParent bool
+	}{
+		{false, false, false},
+		{true, false, true},
+		{true, true, false},
+	} {
+		p := &plan{Policy: policy{Enforcer: "bwrap", Tool: "bwrap", Sandbox: tc.sandbox}}
+		if tc.cooperative {
+			p.Devices = []contract.Device{{Platform: "xpu"}}
+		}
+		args, err := confineArgv(p, []string{"launcher"})
+		if err != nil || slices.Contains(args, "--die-with-parent") != tc.dieWithParent ||
+			slices.Contains(args, "--unshare-pid") != tc.sandbox {
+			t.Fatalf("supervisor exit policy %+v: %v, %v", tc, args, err)
+		}
+	}
+}
+
 // Under bubblewrap, dynamically linked programs start on merged-/usr hosts,
 // where /bin and /lib64 are symlinks into /usr (seen: no sandboxed job could
 // start, the loader was missing), and the hidden token stays unreadable
@@ -375,11 +395,15 @@ func TestWorkerSliceKeepsResolvedPaths(t *testing.T) {
 // listing and already be a zombie when read. Its child can repeat that race.
 func TestStoppedSubreaperWaitsForInFlightForks(t *testing.T) {
 	g := newSessionGroup(1, nil)
+	g.birth = "a"
 	table := []procInfo{{pid: 1, sid: 1, birth: "a"}}
 	check := func(want bool) {
 		t.Helper()
 		previous := g.reaper
-		pids := g.liveMembers(table)
+		pids, err := g.liveMembers(table)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if got := g.leaderAlone(pids, previous); got != want {
 			t.Fatalf("release supervisor = %v, want %v for %+v", got, want, table)
 		}

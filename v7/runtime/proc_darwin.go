@@ -30,11 +30,13 @@ func procTable() ([]procInfo, error) {
 			}
 			continue // a zombie or exiting: never a member
 		}
-		sid, err := unix.Getsid(pid)
+		// Capture identity before membership. A PID reused after this
+		// lookup will fail the birth check at signal time.
+		u, err := uniqueIDs(pid)
 		if err != nil {
 			continue
 		}
-		u, err := uniqueIDs(pid)
+		sid, err := unix.Getsid(pid)
 		if err != nil {
 			continue
 		}
@@ -162,6 +164,10 @@ func sameProcess(pid int, birth string) (bool, error) {
 
 // ReapInheritedChildren is currently only needed on Linux.
 func ReapInheritedChildren() error { return nil }
+
+func (r *launchMember) start() error   { return r.cmd.Start() }
+func (r *launchMember) observe() error { return waitExit(r.cmd.Process.Pid, "") }
+func (r *launchMember) release()       {}
 
 // waitExit blocks until the process with this birth identity exits. It need
 // not be our child (an adopted supervisor).

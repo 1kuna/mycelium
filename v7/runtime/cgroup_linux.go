@@ -270,7 +270,7 @@ func (g *cgroupGroup) keyed(file string) (map[string]uint64, error) {
 
 func (g *cgroupGroup) id() string { return "cgroup:" + g.path }
 
-func (g *cgroupGroup) started(int) {
+func (g *cgroupGroup) started(int, string) {
 	if g.fd != nil {
 		g.fd.Close()
 		g.fd = nil
@@ -399,7 +399,7 @@ func (g *cgroupGroup) attemptPath() string {
 }
 
 func (g *cgroupGroup) close() {
-	g.started(0)
+	g.started(0, "")
 	os.Remove(g.path)
 	if outer := g.attemptPath(); outer != g.path {
 		os.Remove(outer)

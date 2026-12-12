@@ -91,6 +91,49 @@ func sameProcess(pid int, birth string) (bool, error) {
 	return birth == "" || f[19] == birth, nil
 }
 
+// A seccomp policy may admit pidfd_open and deny pidfd_send_signal.
+func checkPidfd() error {
+	fd, err := unix.PidfdOpen(os.Getpid(), 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	return unix.PidfdSendSignal(fd, 0, nil, 0)
+}
+
+func signalProcess(pid int, birth string, sig syscall.Signal) error {
+	return signalMember(nil, pid, birth, sig)
+}
+
+// Pin before verifying membership and birth. Exit and reuse during either
+// check can only leave us with a dead handle.
+func signalMember(g group, pid int, birth string, sig syscall.Signal) error {
+	if pid <= 0 || birth == "" {
+		return nil
+	}
+	fd, err := unix.PidfdOpen(pid, 0)
+	if err == unix.ESRCH {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	if g != nil {
+		if member, err := stillMember(g, pid); err != nil || !member {
+			return err
+		}
+	}
+	current, err := birthOf(pid)
+	if err == nil && current == birth {
+		err = unix.PidfdSendSignal(fd, sig, nil, 0)
+	}
+	if err == unix.ESRCH {
+		return nil
+	}
+	return err
+}
+
 type inheritedChild struct {
 	birth  string
 	reaped chan struct{}
@@ -147,21 +190,28 @@ func track() error {
 // remaining children belong to this attempt. They cannot be reparented to
 // the worker after supervisor exit, so collect them here. Wait4 gives an
 // exact end condition even when a fork races the process table scan.
-func reapOrphans(cooperative bool) {
+func reapOrphans(cooperative bool) error {
 	for {
 		pid, err := unix.Wait4(-1, nil, unix.WNOHANG, nil)
 		switch {
 		case err == unix.EINTR || pid > 0:
 			continue
 		case err == unix.ECHILD:
-			return
+			return nil
 		case err != nil:
 			fmt.Fprintln(os.Stderr, "mycelium runtime: reap descendants:", err)
 			time.Sleep(capPeriod)
 			continue
 		}
 		if cooperative {
-			waitForDeviceExit(newSessionGroup(os.Getpid(), nil))
+			g := newSessionGroup(os.Getpid(), nil)
+			g.birth, err = birthOf(g.sid)
+			if err != nil {
+				return err
+			}
+			if err := waitForDeviceExit(g); err != nil {
+				return err
+			}
 			continue // collect the exited children
 		}
 		// Wait4 found live children. Signal this generation together,
@@ -175,9 +225,13 @@ func reapOrphans(cooperative bool) {
 		}
 		var children []int
 		for _, child := range table {
-			if child.ppid == os.Getpid() && !child.zombie && unix.Kill(child.pid, unix.SIGKILL) == nil {
-				children = append(children, child.pid)
+			if child.ppid != os.Getpid() || child.zombie {
+				continue
 			}
+			if err := signalProcess(child.pid, child.birth, syscall.SIGKILL); err != nil {
+				return err
+			}
+			children = append(children, child.pid)
 		}
 		if len(children) == 0 {
 			time.Sleep(capPeriod) // incomplete census or a child exiting during it
@@ -206,9 +260,30 @@ func waitExit(pid int, birth string) error {
 	if alive, err := sameProcess(pid, birth); err != nil || !alive {
 		return err
 	}
+	return pollExit(fd)
+}
+
+func (r *launchMember) start() error {
+	r.cmd.SysProcAttr.PidFD = &r.pidfd
+	if err := r.cmd.Start(); err != nil {
+		return err
+	}
+	if r.pidfd < 0 {
+		return custodyError(errors.New("member launch did not return a pidfd"))
+	}
+	return nil
+}
+
+func (r *launchMember) observe() error { return pollExit(r.pidfd) }
+func (r *launchMember) release()       { unix.Close(r.pidfd) }
+
+func pollExit(fd int) error {
 	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 	for {
 		_, err := unix.Poll(fds, -1)
+		if err == nil && fds[0].Revents&unix.POLLNVAL != 0 {
+			return unix.EBADF
+		}
 		if err != unix.EINTR {
 			return err
 		}

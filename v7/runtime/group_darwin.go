@@ -40,9 +40,8 @@ func (g *darwinUIDGroup) id() string {
 	return fmt.Sprintf("darwin-uid:%d:%d", g.uid, g.leader)
 }
 
-func (g *darwinUIDGroup) started(leader int) {
-	g.leader = leader
-	g.birth, _ = birthOf(leader)
+func (g *darwinUIDGroup) started(leader int, birth string) {
+	g.leader, g.birth = leader, birth
 }
 
 func (*darwinUIDGroup) contained() bool         { return false }
@@ -113,7 +112,7 @@ func (g *darwinUIDGroup) members() (pids []int, err error) {
 }
 
 func (g *darwinUIDGroup) changeLeader(sig syscall.Signal) error {
-	return signalDarwinProcess(g.leader, g.birth, sig)
+	return signalProcess(g.leader, g.birth, sig)
 }
 
 func (g *darwinUIDGroup) changeMonitor(sig syscall.Signal) error {
@@ -128,10 +127,19 @@ func (g *darwinUIDGroup) changeMonitor(sig syscall.Signal) error {
 	if err := json.Unmarshal(data, &m); err != nil {
 		return err
 	}
-	return signalDarwinProcess(m.PID, m.Birth, sig)
+	return signalProcess(m.PID, m.Birth, sig)
 }
 
-func signalDarwinProcess(pid int, birth string, sig syscall.Signal) error {
+func signalMember(g group, pid int, birth string, sig syscall.Signal) error {
+	if member, err := stillMember(g, pid); err != nil || !member {
+		return err
+	}
+	return signalProcess(pid, birth, sig)
+}
+
+// Darwin has no pidfd. Checking the kernel unique ID immediately before
+// kill narrows but cannot close the PID reuse window between the two calls.
+func signalProcess(pid int, birth string, sig syscall.Signal) error {
 	if pid <= 0 || birth == "" {
 		return nil
 	}

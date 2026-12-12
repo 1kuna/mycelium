@@ -22,9 +22,10 @@ import (
 // session where the host has none) and confines them with bubblewrap, or
 // with Landlock and seccomp where namespaces are refused.
 type linuxHost struct {
-	slice    string // "" = no containment
-	enforcer string // bwrap | landlock | ""
-	tool     string
+	probePidfd func() error
+	slice      string // "" = no containment
+	enforcer   string // bwrap | landlock | ""
+	tool       string
 }
 
 func grantLaunchPlan(*plan) error { return nil }
@@ -48,7 +49,7 @@ func newHost(cfg Config) (host, error) {
 		return nil, err
 	}
 	m := sandboxMode()
-	h := linuxHost{enforcer: m.enforcer, tool: m.tool}
+	h := linuxHost{enforcer: m.enforcer, tool: m.tool, probePidfd: checkPidfd}
 	if cfg.Slice != "" {
 		slice, err := setupSlice(cfg.Slice)
 		if err != nil {
@@ -109,7 +110,18 @@ func detectSandboxes() []string {
 	return nil
 }
 
+func (h linuxHost) checkControl() error {
+	probe := h.probePidfd
+	if probe == nil {
+		probe = checkPidfd
+	}
+	return probe()
+}
+
 func (h linuxHost) admit(p *plan) error {
+	if err := h.checkControl(); err != nil {
+		return fmt.Errorf("runtime: pidfd process control: %w", err)
+	}
 	switch {
 	case p.Policy.IsolatedBuild && h.enforcer != "bwrap":
 		return fmt.Errorf("runtime: isolated environment builds require bubblewrap")
@@ -147,6 +159,9 @@ func (h linuxHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
 }
 
 func (h linuxHost) openGroup(c contract.Custody, p *plan) (group, error) {
+	if err := h.checkControl(); err != nil {
+		return nil, custodyError(err)
+	}
 	if path, ok := strings.CutPrefix(c.Group, "cgroup:"); ok {
 		if h.slice == "" || !within(h.slice, path) || path == h.slice {
 			return nil, fmt.Errorf("runtime: custody cgroup %q is outside the worker slice", path)
@@ -158,7 +173,9 @@ func (h linuxHost) openGroup(c contract.Custody, p *plan) (group, error) {
 	if !ok || err != nil || n != c.Leader {
 		return nil, fmt.Errorf("runtime: custody group %q is not this attempt's session", c.Group)
 	}
-	return newSessionGroup(n, nil), nil
+	g := newSessionGroup(n, nil)
+	g.birth = c.Birth
+	return g, nil
 }
 
 func (linuxHost) devices(p *plan, pids []int, cuda computeMemory) (map[string]uint64, error) {
@@ -198,7 +215,15 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 	default:
 		return nil, fmt.Errorf("runtime: no confiner %q on Linux", pol.Enforcer)
 	}
-	a := []string{pol.Tool, "--die-with-parent", "--unshare-user"}
+	// Parent death stops a whole PID namespace. In the host namespace
+	// it can kill just the launcher, stranding its payload. Let the
+	// launcher drain its own groups on control-pipe EOF there, and on
+	// cooperative devices where termination must allow a save.
+	base := []string{pol.Tool, "--unshare-user"}
+	if pol.Sandbox && !p.hasDevice("xpu") {
+		base = append(base, "--die-with-parent")
+	}
+	a := slices.Clone(base)
 	bound := []string{"/"}
 	if pol.Sandbox {
 		a = append(a, "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try", "--cap-drop", "ALL")
@@ -266,7 +291,7 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 			// Mount before the PID sandbox enters its descendant user
 			// namespace. Its regular launcher then binds the merged view.
 			launcher = append(append(a, "--"), launcher...)
-			a = []string{pol.Tool, "--die-with-parent", "--unshare-user", "--dev-bind", "/", "/"}
+			a = append(base, "--dev-bind", "/", "/")
 		}
 		if pol.PrivateWheelCache != "" {
 			a = append(a, "--tmpfs", pol.PrivateWheelCache)

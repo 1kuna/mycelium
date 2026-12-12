@@ -242,7 +242,9 @@ func (darwinHost) openGroup(c contract.Custody, p *plan) (group, error) {
 	if !ok || err != nil || n != c.Leader {
 		return nil, fmt.Errorf("runtime: custody group %q is not this attempt's session", c.Group)
 	}
-	return newSessionGroup(n, markedBy(p.Policy.Mark)), nil
+	g := newSessionGroup(n, markedBy(p.Policy.Mark))
+	g.birth = c.Birth
+	return g, nil
 }
 
 // The supervisor writes its final exit only after the launcher can no
@@ -413,8 +415,8 @@ func seatbeltProfile(pol policy) string {
 }
 
 // The Seatbelt mark or leased UID keeps the tree after the supervisor exits.
-func track() error     { return nil }
-func reapOrphans(bool) {}
+func track() error           { return nil }
+func reapOrphans(bool) error { return nil }
 
 // confine is the Linux Landlock path; Seatbelt confines through sandbox-exec.
 func confine(string, []string) error { return fmt.Errorf("runtime: no Landlock confiner on macOS") }
