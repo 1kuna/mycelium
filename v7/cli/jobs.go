@@ -194,7 +194,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		if w.State.Terminal() {
 			out = s.out
 		}
-		if w.State == contract.StateFailed && w.Hold == nil && len(w.PieceHolds) == 0 {
+		if w.State == contract.StateFailed && w.Next == "" {
 			fmt.Fprintln(s.err, "check myce status", w.ID, "for the failure and next action")
 		}
 		_, err := fmt.Fprintln(out, waitLine(w))
@@ -402,8 +402,8 @@ func logs(ctx context.Context, s stdio, args []string) error {
 	err = drainLogs(ctx, c, j.ID, &cursor, print)
 	if err == nil && *followFlag {
 		_, err = waitJobs(ctx, c, []string{j.ID}, func(w contract.WaitState, changed bool) error {
-			if changed && (w.Hold != nil || len(w.PieceHolds) > 0) {
-				fmt.Fprintln(s.err, waitLine(w))
+			if err := reportHold(s, w, changed); err != nil {
+				return err
 			}
 			return drainLogs(ctx, c, j.ID, &cursor, print)
 		})
@@ -412,6 +412,14 @@ func logs(ctx context.Context, s stdio, args []string) error {
 		return fmt.Errorf("%w; resume with: myce logs %s --after %d", err, j.ID, cursor)
 	}
 	return nil
+}
+
+func reportHold(s stdio, w contract.WaitState, changed bool) error {
+	if !changed || w.Hold == nil && len(w.PieceHolds) == 0 {
+		return nil
+	}
+	_, err := fmt.Fprintln(s.err, waitLine(w))
+	return err
 }
 
 // drainLogs visits every log chunk after the cursor, with the fleet token

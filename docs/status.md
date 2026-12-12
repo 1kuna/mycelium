@@ -55,7 +55,9 @@ The same hold appears on batch and single-job waits, in health’s `waiting`
 rows and on `give_up_at` completions. A parent’s `piece_holds` pairs each
 distinct hold with its `count`. The job’s own time limit is independent of
 the hold’s automatic action deadline. The existing `kind` and `by` fields
-mirror `code` and `deadline`.
+mirror `code` and `deadline`. After expiry, the saved holds describe the
+last wait. The job, batch wait and completion carry recovery guidance in
+the top-level `next` field.
 
 On a Mac worker, `myce status` also reports a local route failure (for
 example a blocked Local Network permission) even when the queue is down.

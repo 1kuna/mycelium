@@ -275,6 +275,8 @@ def _json_default(value: Any) -> str:
 
 
 def _wait_notice(job: Mapping[str, Any]) -> str:
+    terminal = job["state"] in TERMINAL
+
     def describe(hold):
         text = f"{hold['code']} (owner {hold['owner']})"
         if hold.get("scope"):
@@ -282,7 +284,7 @@ def _wait_notice(job: Mapping[str, Any]) -> str:
         text += f": {hold['detail']}"
         if hold.get("deadline"):
             text += f" by {hold['deadline']}"
-        return f"{text}; next: {hold['next']}"
+        return text if terminal else f"{text}; next: {hold['next']}"
 
     parts = []
     if (hold := job.get("hold")) and hold.get("code"):
@@ -290,7 +292,11 @@ def _wait_notice(job: Mapping[str, Any]) -> str:
     for group in job.get("piece_holds", []):
         noun = "piece" if group["count"] == 1 else "pieces"
         parts.append(f"{group['count']} {noun}: {describe(group['hold'])}")
-    return ". ".join(parts)
+    notice = ". ".join(parts)
+    if notice and terminal:
+        recovery = job.get("next") or f"check myce status {job['id']} for recovery"
+        return f"Last wait: {notice}; next: {recovery}"
+    return notice
 
 
 def _failure_message(job):

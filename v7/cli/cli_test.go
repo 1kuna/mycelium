@@ -209,9 +209,13 @@ func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
 			want += " by 2026-01-02T03:04:05Z"
 		}
 		want += "; next: fixture action"
-		for _, args := range [][]string{{"status", jobID}, {"status"}, {"health"}, {"wait", jobID}, {"run", "--wait", "--", "true"}, {"logs", "--follow", jobID}} {
+		for _, args := range [][]string{
+			{"status", jobID}, {"status"}, {"health"}, {"wait", jobID}, {"run", "--wait", "--", "true"}, {"logs", "--follow", jobID},
+			{"extension", "check", "--gpu", "cpu", "--host", "m1", "fixture@1"},
+		} {
 			t.Run(reason.Code+"/"+strings.Join(args, " "), func(t *testing.T) {
 				f, url := newFake(t)
+				f.resolveEligible = true
 				f.add(contract.Job{ID: jobID, State: contract.StateQueued, Hold: h})
 				f.status.Jobs = []contract.CompactJob{{ID: jobID, State: contract.StateQueued, Hold: h}}
 				f.health.Waiting = []contract.WaitState{{ID: jobID, State: contract.StateQueued, Hold: h}}
@@ -224,10 +228,28 @@ func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
 					j.Hold, shown = h, true
 				}
 				out, diagnostic, code := runCLI(t, url, "", args...)
+				if args[0] == "extension" && (diagnostic != jobID+" queued. "+want+"\n" || !strings.Contains(out, "PASS check fixture@1")) {
+					t.Fatalf("extension check: %q %q", out, diagnostic)
+				}
 				if code != 0 || !strings.Contains(out+diagnostic, want) || args[0] == "logs" && out != "" {
 					t.Fatalf("exit %d: %q %q, want %q", code, out, diagnostic, want)
 				}
 			})
+		}
+	}
+}
+
+func TestWaitExpiryReportsRecoveryOnlyOnce(t *testing.T) {
+	h := contract.Reason{Code: contract.ReasonUpstream, Owner: contract.OwnerMycelium, Detail: "producer", Next: "nothing: it starts when the producer is accepted"}.Hold()
+	for _, args := range [][]string{{"wait", jobID}, {"status", jobID}, {"logs", "--follow", jobID}} {
+		f, url := newFake(t)
+		j := contract.Job{ID: jobID, State: contract.StateFailed, DiagnosticCode: "give_up_at_reached", Hold: h}
+		j.Next = j.FailureAction()
+		f.add(j)
+		out, diagnostic, _ := runCLI(t, url, "", args...)
+		text := out + diagnostic
+		if !strings.Contains(text, h.Summary()) || strings.Contains(text, h.Next) || strings.Count(text, "--supersedes "+j.ID) != 1 {
+			t.Errorf("%v: %s", args, text)
 		}
 	}
 }

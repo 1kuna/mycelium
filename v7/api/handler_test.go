@@ -503,7 +503,7 @@ func TestEveryJobFieldSatisfiesPinnedSchemas(t *testing.T) {
 			{Machine: "m2", Cause: contract.CapacityPin, Idle: true, Targets: []contract.ExecutionTarget{{OS: "linux", Arch: "amd64", Platform: "cpu"}},
 				Placement: []contract.PortabilityPlacement{{Field: "allowed_machines", Unreasoned: true}}},
 		}},
-		PieceHolds: []contract.PieceHold{{Count: 2, Hold: *hold}}, Hold: hold,
+		PieceHolds: []contract.PieceHold{{Count: 2, Hold: *hold}}, Hold: hold, Next: "resolve the blockers before retrying",
 		Queued: at, WaitingSince: at, Front: 1, Attempt: 2, Starts: 2, Losses: 1, InfrastructureRetries: 1, PreemptionCount: 1,
 		Machine: "m1", Session: "s1", AllocatedDevices: []string{"cuda:0"}, AssignedAt: &at, StartedAt: &at, FinishedAt: &at, CancelledAt: &at,
 		StartLatencySeconds: 1.5, Progress: gen, ReleaseConfirmed: true, ExitCode: &code, DeviceExclusive: &whole,

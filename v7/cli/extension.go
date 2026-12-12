@@ -280,7 +280,9 @@ func extensionCheck(ctx context.Context, s stdio, a *authority, r checkRequest) 
 	if err != nil {
 		return err
 	}
-	_, err = waitJobs(ctx, c, []string{job.ID}, func(contract.WaitState, bool) error { return nil })
+	_, err = waitJobs(ctx, c, []string{job.ID}, func(w contract.WaitState, changed bool) error {
+		return reportHold(s, w, changed)
+	})
 	if err != nil {
 		// Interrupted or lost: end the check rather than leave it queued.
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)

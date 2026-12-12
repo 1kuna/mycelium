@@ -121,7 +121,10 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 	for _, j := range v.Jobs {
 		waiting[j.ID] = j.State == contract.StateQueued
 		if !j.State.Terminal() && (project == "" || j.Spec.Project == project) && (j.Hold != nil || len(j.PieceHolds) > 0) {
-			out.Waiting = append(out.Waiting, contract.WaitState{ID: j.ID, State: j.State, Revision: j.Revision, Hold: j.Hold, PieceHolds: j.PieceHolds})
+			out.Waiting = append(out.Waiting, contract.WaitState{
+				ID: j.ID, State: j.State, Revision: j.Revision, Reason: j.Reason,
+				Hold: j.Hold, PieceHolds: j.PieceHolds, VariantAdvice: j.VariantAdvice,
+			})
 		}
 		if prep := j.EnvironmentPreparation; project == "" && waiting[j.ID] && prep != nil {
 			row := &machine(prep.Machine).row

@@ -28,7 +28,7 @@ func jobReason(j contract.Job) (reason, next string) {
 	if h := j.Hold; h != nil {
 		reason = cmpOr(h.Summary(), strings.ReplaceAll(h.Kind, "_", " "))
 		if j.State.Terminal() {
-			reason = clauses(". ", j.Reason, "Last wait: "+reason)
+			return clauses(". ", j.Reason, "Last wait: "+reason), ""
 		}
 		return reason, h.Next
 	}
@@ -67,13 +67,20 @@ func statusLine(j contract.Job) string {
 	}
 	parts := []string{head, clauses("; next: ", oneLine(reason), oneLine(next))}
 	for _, group := range j.PieceHolds {
-		parts = append(parts, fmt.Sprintf("%d %s: %s; next: %s", group.Count, plural(group.Count, "piece"), oneLine(group.Hold.Summary()), oneLine(group.Hold.Next)))
+		detail := oneLine(group.Hold.Summary())
+		if j.State.Terminal() {
+			detail = "last wait: " + detail
+		} else {
+			detail = clauses("; next: ", detail, oneLine(group.Hold.Next))
+		}
+		parts = append(parts, fmt.Sprintf("%d %s: %s", group.Count, plural(group.Count, "piece"), detail))
 	}
 	return clauses(". ", append(parts, environment, strings.Join(j.VariantAdvice, " "))...)
 }
 
 func waitLine(s contract.WaitState) string {
-	return s.ID + " " + statusLine(contract.Job{ID: s.ID, State: s.State, Reason: s.Reason, Hold: s.Hold, PieceHolds: s.PieceHolds, VariantAdvice: s.VariantAdvice})
+	line := statusLine(contract.Job{ID: s.ID, State: s.State, Reason: s.Reason, Hold: s.Hold, PieceHolds: s.PieceHolds, VariantAdvice: s.VariantAdvice})
+	return s.ID + " " + clauses("; next: ", line, s.Next)
 }
 
 // Delay reports need the time of this read and the number of actual starts.

@@ -281,7 +281,8 @@ func (q *Queue) project(j *store.Job) contract.Job {
 func (q *Queue) waitState(j *store.Job) contract.WaitState {
 	s := contract.WaitState{ID: j.ID, State: j.State, Revision: j.Revision, Reason: j.Reason}
 	if j.State.Terminal() {
-		s.Hold, s.PieceHolds = j.LastHold, j.PieceHolds
+		ended := q.record(j)
+		s.Hold, s.PieceHolds, s.Next = ended.Hold, ended.PieceHolds, ended.Next
 		return s
 	}
 	if len(j.Children) > 0 {
@@ -568,6 +569,9 @@ func (q *Queue) record(j *store.Job) contract.Job {
 	}
 	if j.Parent != "" {
 		out.Batch = &contract.BatchState{Parent: j.Parent, Pieces: []contract.FanOutPiece{{Key: j.Piece}}, Concurrency: 1}
+	}
+	if j.Diagnostic == "give_up_at_reached" || len(j.PieceHolds) > 0 {
+		out.Next = out.FailureAction()
 	}
 	return out
 }

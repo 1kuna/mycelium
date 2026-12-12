@@ -886,6 +886,67 @@ func TestDarwinJobAccountRefusalDoesNotChargeTheJob(t *testing.T) {
 	}
 }
 
+type waitCompletion struct {
+	ID         string `json:"job_id"`
+	Hold       *contract.Hold
+	PieceHolds []contract.PieceHold `json:"piece_holds"`
+	Next       string
+}
+
+// Capture real completion posts, including after the queue is reopened.
+func waitReceiver(t *testing.T, e *env) func() map[string]waitCompletion {
+	t.Helper()
+	events := make(chan waitCompletion, 2)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var event waitCompletion
+		if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
+			t.Error(err)
+		}
+		events <- event
+	}))
+	t.Cleanup(receiver.Close)
+	if err := e.q.SetReceiver(e.ctx, "p", "fixture", contract.Receiver{URL: receiver.URL}); err != nil {
+		t.Fatal(err)
+	}
+	return func() map[string]waitCompletion {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(e.ctx, 5*time.Second)
+		done := make(chan error, 1)
+		allow := []string{receiver.Listener.Addr().(*net.TCPAddr).IP.String()}
+		go func() { done <- api.Deliver(ctx, e.q, "", allow, e.clock) }()
+		defer func() {
+			cancel()
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		}()
+		seen := map[string]waitCompletion{}
+		for range 2 {
+			select {
+			case event := <-events:
+				if !strings.Contains(event.Next, "after all reported blockers clear, resubmit") ||
+					!strings.Contains(event.Next, "--supersedes "+event.ID) || strings.Contains(event.Next, "it starts") {
+					t.Errorf("completion action for %s: %s", event.ID, event.Next)
+				}
+				seen[event.ID] = event
+			case <-ctx.Done():
+				t.Fatal("missing completion", seen)
+			}
+		}
+		return seen
+	}
+}
+
+func submitExpiring(t *testing.T, e *env, s contract.Spec, at time.Time) contract.Job {
+	t.Helper()
+	s.Advanced = &contract.Advanced{GiveUpAt: &at}
+	j, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s, NotifyTarget: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return j
+}
+
 func TestWaitRecordAcrossSurfaces(t *testing.T) {
 	for _, tc := range []struct {
 		code  string
@@ -897,33 +958,10 @@ func TestWaitRecordAcrossSurfaces(t *testing.T) {
 	} {
 		t.Run(tc.code, func(t *testing.T) {
 			e := darwinEnv(t)
-			type completion struct {
-				ID         string `json:"job_id"`
-				Hold       *contract.Hold
-				PieceHolds []contract.PieceHold `json:"piece_holds"`
-				Next       string
-			}
-			events := make(chan completion, 2)
-			receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				var event completion
-				if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
-					t.Error(err)
-				}
-				events <- event
-			}))
-			defer receiver.Close()
-			if err := e.q.SetReceiver(e.ctx, "p", "fixture", contract.Receiver{URL: receiver.URL}); err != nil {
-				t.Fatal(err)
-			}
-			submit := func(s contract.Spec) contract.Job {
-				s.Advanced = &contract.Advanced{GiveUpAt: tptr(t0.Add(time.Minute))}
-				j, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s, NotifyTarget: "fixture"})
-				if err != nil {
-					t.Fatal(err)
-				}
-				return j
-			}
-			single, parent := submit(spec("single")), submit(fanOutSpec())
+			deliver := waitReceiver(t, e)
+			deadline := t0.Add(time.Minute)
+			single := submitExpiring(t, e, spec("single"), deadline)
+			parent := submitExpiring(t, e, fanOutSpec(), deadline)
 			inv := inventory
 			sample := contract.Sample{At: t0, FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}}
 			if tc.owner != contract.OwnerYou {
@@ -1000,33 +1038,111 @@ func TestWaitRecordAcrossSurfaces(t *testing.T) {
 			e.clock.Advance(time.Minute)
 			e.tick()
 			e.reopen()
-			ctx, cancel := context.WithTimeout(e.ctx, 5*time.Second)
-			done := make(chan error, 1)
-			allow := []string{receiver.Listener.Addr().(*net.TCPAddr).IP.String()}
-			go func() { done <- api.Deliver(ctx, e.q, "", allow, e.clock) }()
-			defer func() {
-				cancel()
-				if err := <-done; err != nil {
-					t.Error(err)
+			events := deliver()
+			for _, id := range []string{single.ID, parent.ID} {
+				event := events[id]
+				check("completion", id, event.Hold, event.PieceHolds)
+				if event.ID != id || event.Next == want.Next {
+					t.Errorf("completion for %s: %+v", id, event)
 				}
-			}()
-			seen := map[string]bool{}
-			for range 2 {
-				select {
-				case event := <-events:
-					check("completion", event.ID, event.Hold, event.PieceHolds)
-					if event.ID == single.ID && event.Next != want.Next || strings.Contains(event.Next, "resubmit") {
-						t.Errorf("completion action: %s", event.Next)
-					}
-					seen[event.ID] = true
-				case <-ctx.Done():
-					t.Fatal("missing completion", seen)
-				}
-			}
-			if !seen[single.ID] || !seen[parent.ID] {
-				t.Fatalf("completions: %v", seen)
 			}
 		})
+	}
+}
+
+func TestGiveUpUpstreamAndMixedPieceHolds(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	deliver := waitReceiver(t, e)
+	producer := spec("produce")
+	producer.Outputs = map[string]string{"out": "out"}
+	source := e.submit(producer)
+	run := e.start("m1", "s1")
+	dependency := &contract.PieceDependency{Job: source.ID, Outputs: map[string]string{"in": "out"}}
+	one, split := spec("consume"), fanOutSpec()
+	one.After, split.After = dependency, dependency
+	split.Needs.Tools = []string{"missing-tool"}
+	deadline := t0.Add(time.Second)
+	single := submitExpiring(t, e, one, deadline)
+	parent := submitExpiring(t, e, split, deadline)
+	first, second := parent.FanOut.Children[0], parent.FanOut.Children[1]
+	// The first piece expires waiting for the producer. The other resumes
+	// after acceptance and expires waiting for a compatible machine.
+	if _, err := e.q.Pause(e.ctx, second, contract.PauseJobRequest{Reason: "hold", Until: tptr(deadline.Add(time.Second))}); err != nil {
+		t.Fatal(err)
+	}
+	e.tick()
+	e.clock.Advance(time.Second)
+	e.tick()
+	upstream := e.job(single.ID).Hold
+	if upstream == nil || upstream.Code != contract.ReasonUpstream || !strings.Contains(upstream.Next, "it starts") {
+		t.Fatalf("upstream hold: %+v", upstream)
+	}
+	e.blobs.add(ref(7))
+	if err := e.complete("m1", "s1", run, true, "", contract.FileManifest{"out": ref(7)}); err != nil {
+		t.Fatal(err)
+	}
+	e.clock.Advance(time.Second)
+	e.tick()
+	blocked := e.job(second).Hold
+	if blocked == nil || blocked.Code != contract.ReasonCantRunAnywhere {
+		t.Fatalf("second wait: %+v", blocked)
+	}
+	e.tick()
+	e.reopen()
+	events := deliver()
+	if !reflect.DeepEqual(events[single.ID].Hold, upstream) || !reflect.DeepEqual(e.job(first).Hold, upstream) {
+		t.Fatalf("lost upstream wait: %+v", events)
+	}
+	want := []contract.PieceHold{{Count: 1, Hold: *upstream}, {Count: 1, Hold: *blocked}}
+	if got := events[parent.ID].PieceHolds; !reflect.DeepEqual(got, want) {
+		t.Fatalf("expired parent: %+v, want %+v", got, want)
+	}
+	batch, err := e.q.Wait(e.ctx, contract.WaitRequest{IDs: []string{single.ID, parent.ID}})
+	if err != nil || len(batch.Jobs) != 2 {
+		t.Fatalf("terminal wait: %+v %v", batch, err)
+	}
+	for _, row := range batch.Jobs {
+		if row.Next != events[row.ID].Next || e.job(row.ID).Next != row.Next {
+			t.Errorf("recovery differs across wait, completion and status: %+v", row)
+		}
+	}
+}
+
+func TestFanOutHealthMatchesStatusAndWaitWhileOnePieceRuns(t *testing.T) {
+	e := newEnv(t)
+	parent := e.submit(fanOutSpec())
+	e.start("m1", "s1")
+	e.tick()
+	srv := httptest.NewServer(api.Handler(e.q, e.blobs, api.Options{Token: "fixture"}))
+	defer srv.Close()
+	c, err := client.New(client.Config{Queue: srv.URL, Token: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := c.Job(e.ctx, parent.ID, "status")
+	if err != nil || status.Reason != "0/2 pieces accepted, 1 running, 1 queued" || len(status.PieceHolds) != 1 {
+		t.Fatalf("mixed parent: %q %+v %v", status.Reason, status.PieceHolds, err)
+	}
+	batch, err := c.Wait(e.ctx, contract.WaitRequest{IDs: []string{parent.ID}})
+	if err != nil || len(batch.Jobs) != 1 {
+		t.Fatalf("batch: %+v %v", batch, err)
+	}
+	for _, path := range []string{"/api/health", "/api/health?project=p"} {
+		var health contract.HealthReport
+		if err := c.Call(e.ctx, "GET", path, nil, &health); err != nil {
+			t.Fatal(err)
+		}
+		i := slices.IndexFunc(health.Waiting, func(row contract.WaitState) bool { return row.ID == parent.ID })
+		if i < 0 {
+			t.Fatalf("%s missing parent: %+v", path, health.Waiting)
+		}
+		for _, row := range []contract.WaitState{health.Waiting[i], batch.Jobs[0]} {
+			if row.Reason != status.Reason || !reflect.DeepEqual(row.PieceHolds, status.PieceHolds) {
+				t.Errorf("%s disagrees with status: %+v", path, row)
+			}
+		}
 	}
 }
 

@@ -366,6 +366,19 @@ class ExtensionClientTests(unittest.TestCase):
                 self.assertEqual(list(client.logs(job["id"], follow=True)), [])
                 self.assertEqual(err.getvalue(), f"example queued. {want}\nexample queued. 2 pieces: {want}\n")
 
+    def test_expired_wait_uses_recovery_instead_of_live_action(self):
+        client = Client(token="fixture")
+        hold = dict(code="waiting_on_upstream", owner="mycelium", detail="producer",
+                    next="nothing: it starts when the producer is accepted")
+        for fields in (dict(hold=hold), dict(piece_holds=[dict(count=1, hold=hold)])):
+            job = dict(id="example", state="failed", next="after recovery, resubmit with --supersedes example", **fields)
+            with patch.object(client, "_wait_batch", return_value=[job]), patch.object(client, "_read_job", return_value=job), \
+                 patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(client.wait(job["id"]), job)
+                self.assertIn(hold["code"], err.getvalue())
+                self.assertIn(job["next"], err.getvalue())
+                self.assertNotIn(hold["next"], err.getvalue())
+
     def test_wait_timeout_for_running_job_does_not_claim_waiting_for_hypha(self):
         client = Client(token="fixture")
         job = {"id": "12345678abcdef", "state": "running"}

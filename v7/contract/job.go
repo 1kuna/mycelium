@@ -59,6 +59,7 @@ type Job struct {
 	VariantAdvice  []string        `json:"variant_advice,omitempty"`
 	Portability    *JobPortability `json:"portability,omitempty"`
 	DiagnosticCode string          `json:"diagnostic_code,omitempty"`
+	Next           string          `json:"next,omitempty"` // recovery after expiry, distinct from the historical hold's action
 	Hold           *Hold           `json:"hold,omitempty"`
 	PieceHolds     []PieceHold     `json:"piece_holds,omitempty"`
 
@@ -399,6 +400,7 @@ type WaitReply struct {
 }
 
 type WaitState struct {
+	Next          string      `json:"next,omitempty"`
 	Hold          *Hold       `json:"hold,omitempty"`
 	PieceHolds    []PieceHold `json:"piece_holds,omitempty"`
 	ID            string      `json:"id"`
