@@ -1,12 +1,27 @@
 package store
 
 import (
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"strconv"
 
 	"mycelium/v7/contract"
 )
+
+// ReplicaID binds one member to the verified bootstrap manifest. SealedSeq
+// is the final standalone sequence, independent of the advancing apply cursor.
+type ReplicaID struct {
+	Cluster    string
+	Member     uint64
+	Generation string
+	Manifest   [sha256.Size]byte
+	SealedSeq  uint64
+}
+
+func (id ReplicaID) Valid() bool {
+	return id.Cluster != "" && id.Member != 0 && id.Generation != "" && id.Manifest != [sha256.Size]byte{}
+}
 
 // Position is local to a queue copy. Barriers advance it without consuming
 // a queue sequence. The sequence beside it binds both cursors on recovery.
@@ -31,8 +46,8 @@ func checkSeed(q interface{ QueryRow(string, ...any) *sql.Row }) error {
 // BindReplica binds a marked seed at the expected final sequence to one
 // member at the initial log position (index 1, term 1). Only the migration
 // coordinator can establish that the supplied seed and manifest match.
-func BindReplica(path, cluster string, member, seq uint64) error {
-	if cluster == "" || member == 0 {
+func BindReplica(path string, id ReplicaID) error {
+	if !id.Valid() {
 		return errors.New("store: missing replica identity")
 	}
 	d, err := OpenSeed(path)
@@ -40,7 +55,7 @@ func BindReplica(path, cluster string, member, seq uint64) error {
 		return err
 	}
 	defer d.Close()
-	if d.seq != seq {
+	if d.seq != id.SealedSeq {
 		return errors.New("store: seed is at the wrong sequence")
 	}
 	tx, err := d.w.Begin()
@@ -53,27 +68,30 @@ func BindReplica(path, cluster string, member, seq uint64) error {
 	}
 	if _, err := tx.Exec(`CREATE TABLE raft_applied(
 		id INTEGER PRIMARY KEY CHECK(id=1), cluster TEXT NOT NULL, member TEXT NOT NULL,
+		generation TEXT NOT NULL, manifest BLOB NOT NULL, sealed_seq INTEGER NOT NULL,
 		idx INTEGER NOT NULL, term INTEGER NOT NULL, seq INTEGER NOT NULL)`); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("INSERT INTO raft_applied VALUES(1,?,?,1,1,?)", cluster, strconv.FormatUint(member, 10), seq); err != nil {
+	if _, err := tx.Exec("INSERT INTO raft_applied VALUES(1,?,?,?,?,?,1,1,?)",
+		id.Cluster, strconv.FormatUint(id.Member, 10), id.Generation, id.Manifest[:], id.SealedSeq, d.seq); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
 // OpenReplica resumes a bound copy without running any local migrations.
-func OpenReplica(path, cluster string, member uint64, clock contract.Clock) (*DB, Position, error) {
-	if clock == nil {
-		return nil, Position{}, errors.New("store: replica requires a clock")
+func OpenReplica(path string, id ReplicaID, clock contract.Clock) (*DB, Position, error) {
+	if !id.Valid() || clock == nil {
+		return nil, Position{}, errors.New("store: replica requires a valid identity and clock")
 	}
 	d, err := open(path, clock, replica)
 	if err != nil {
 		return nil, Position{}, err
 	}
 	var p Position
-	err = d.w.QueryRow(`SELECT idx,term FROM raft_applied WHERE id=1 AND idx>0 AND term>0 AND cluster=? AND member=? AND seq=?`,
-		cluster, strconv.FormatUint(member, 10), d.seq).Scan(&p.Index, &p.Term)
+	err = d.w.QueryRow(`SELECT idx,term FROM raft_applied WHERE id=1 AND idx>0 AND term>0
+		AND cluster=? AND member=? AND generation=? AND manifest=? AND sealed_seq=? AND seq=?`,
+		id.Cluster, strconv.FormatUint(id.Member, 10), id.Generation, id.Manifest[:], id.SealedSeq, d.seq).Scan(&p.Index, &p.Term)
 	if err != nil {
 		d.Close()
 		return nil, Position{}, err

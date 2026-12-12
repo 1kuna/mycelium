@@ -43,7 +43,7 @@ func (l *link) Send(to uint64, data []byte) {
 func (l *link) Disconnect() { close(l.closed) }
 
 type replica struct {
-	id        Identity
+	id        store.ReplicaID
 	path      string
 	queuePath string
 	node      *Node
@@ -71,14 +71,22 @@ type network struct {
 }
 
 func cluster(t *testing.T) *network {
-	return newNetwork(t, nil)
+	return newNetwork(t, nil, testReplicaID(1))
 }
 
-func newNetwork(t *testing.T, source *store.DB) *network {
+func testReplicaID(member uint64) store.ReplicaID {
+	return store.ReplicaID{Cluster: "test", Member: member, Generation: "first", Manifest: sha256.Sum256([]byte("manifest"))}
+}
+
+func newNetwork(t *testing.T, source *store.DB, bootstrap store.ReplicaID) *network {
 	m := &network{t: t, clock: contract.NewFakeClock(time.Unix(1000, 0))}
 	conf := pb.ConfState{Voters: []uint64{1, 2, 3}, Learners: []uint64{4, 5}}
+	if source != nil {
+		bootstrap.SealedSeq = source.Seq()
+	}
 	for id := uint64(1); id <= 5; id++ {
-		r := &replica{id: Identity{"test", id}, path: filepath.Join(t.TempDir(), "raft.db"), applied: Genesis}
+		bootstrap.Member = id
+		r := &replica{id: bootstrap, path: filepath.Join(t.TempDir(), "raft.db"), applied: Genesis}
 		m.peers[id] = r
 		if err := Bootstrap(r.path, r.id, conf); err != nil {
 			t.Fatal(err)
@@ -88,7 +96,7 @@ func newNetwork(t *testing.T, source *store.DB) *network {
 			if _, err := source.BackupSeed(t.Context(), r.queuePath); err != nil {
 				t.Fatal(err)
 			}
-			if err := store.BindReplica(r.queuePath, r.id.Cluster, id, source.Seq()); err != nil {
+			if err := store.BindReplica(r.queuePath, r.id); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -102,7 +110,7 @@ func newNetwork(t *testing.T, source *store.DB) *network {
 func (m *network) start(id uint64) {
 	r := m.peers[id]
 	cfg := Config{
-		Identity: r.id, Clock: m.clock, Transport: &link{id, m, make(chan struct{})},
+		ReplicaID: r.id, Clock: m.clock, Transport: &link{id, m, make(chan struct{})},
 		LocalTimeout: 2 * time.Second, CommitTimeout: 4 * time.Second,
 	}
 	var err error
