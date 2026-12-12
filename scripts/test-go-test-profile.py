@@ -181,19 +181,24 @@ esac
             (root / 'go').write_text(f'''#!/bin/sh
 if [ "$1" = env ]; then echo {root}/go-build; exit 0; fi
 if [ "$1" = mod ]; then exit 0; fi
+printf '%s\\n' "$HOME" "$GOMODCACHE" > test-home
 printf '%s\\n' "$@" > args
 printf 'fixture output\\n'
 dd if=/dev/zero of="$GOCACHE/{OBJECT}" bs=1048576 count=2 2>/dev/null
 exit 7
 ''')
             (root / 'go').chmod(0o755)
-            env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH'], **CACHE_ENV)
+            env = dict(os.environ, HOME=str(root), PATH=str(root) + os.pathsep + os.environ['PATH'], **CACHE_ENV)
             for args in (['./...'], ['-timeout', '22m', './...'], ['-timeout=22m', './...']):
                 with self.subTest(args=args):
                     forwarded = [*args, '-args', 'dogfood argument with spaces']
                     run = subprocess.run(['bash', str(script), *forwarded], cwd=root, env=env,
                                          capture_output=True, text=True)
                     self.assertEqual(run.returncode, 7, run.stderr)
+                    home, modules = (root / 'test-home').read_text().splitlines()
+                    self.assertNotEqual(home, env['HOME'])
+                    self.assertFalse(Path(home).exists(), 'the failed run left its test home')
+                    self.assertEqual(modules, str(cache))
                     argv = (root / 'args').read_text().splitlines()
                     self.assertEqual(argv[-len(forwarded):], forwarded)
                     timeouts = [arg.split('=', 1)[1] if '=' in arg else argv[i+1]
@@ -209,7 +214,7 @@ exit 7
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / 'scripts').mkdir()
-            for name in ('gate.sh', 'gate-checks.sh', 'gate-go-cache.py'):
+            for name in ('gate.sh', 'gate-checks.sh', 'gate-go-cache.py', 'gate-test-home.sh'):
                 shutil.copy(source / name, root / 'scripts' / name)
             cache = fake_cache(root)
             stale = old_cache_entry(cache, OBJECT)
