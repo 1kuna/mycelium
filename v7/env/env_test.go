@@ -724,6 +724,8 @@ func TestOrdinaryBuildReportsNewerUVLock(t *testing.T) {
 			}
 			if steps := runner.started(); len(steps) != tc.steps || !slices.Equal(steps[0].Command, []string{uv, "--version"}) {
 				t.Fatalf("unexpected preflight steps: %v", steps)
+			} else if tc.background == 0 && steps[0].Env["UV_LOCK_TIMEOUT"] != "" {
+				t.Fatal("foreground installer inherited the prewarm lock timeout")
 			}
 		})
 	}

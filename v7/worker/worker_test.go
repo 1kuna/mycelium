@@ -252,6 +252,36 @@ func TestRefusedBuildSendsOnlyPublicFindingFirst(t *testing.T) {
 	}
 }
 
+func TestRefusedBuildKeepsInstallerTailInJobLogs(t *testing.T) {
+	const output = "Hash mismatch: private installer output\n"
+	for _, mode := range []string{"", "none"} {
+		t.Run("logs="+mode, func(t *testing.T) {
+			h := newHarness(t)
+			p := newProc(ref1, contract.AttemptDirs{}, h.ev)
+			p.exit(contract.Exit{Code: 17})
+			h.w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{proc: p, output: output})
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				l.Logs = mode
+				l.Variant.Environment = &contract.EnvironmentRecipe{Build: []string{"/fixture-installer"}}
+			})}})
+			h.cycle()
+			h.until(h.phase(ref1, contract.PhaseRefused), false)
+			h.cycle()
+			report, _ := h.report(ref1)
+			want := contract.BuildDiagnosticReason(contract.BuildDiagnosticHashMismatch) + " (exit 17)"
+			if report.Cause == nil || report.Cause.Reason != want {
+				t.Fatalf("expected fixed finding and numeric exit, got %+v", report.Cause)
+			}
+			h.api.mu.Lock()
+			logs := strings.Join(h.api.logs, "")
+			h.api.mu.Unlock()
+			if strings.Contains(logs, output) != (mode != "none") {
+				t.Fatalf("wrong installer tail for logs=%q: %q", mode, logs)
+			}
+		})
+	}
+}
+
 func TestRefusedBuildWaitsForHostHeadroom(t *testing.T) {
 	for _, resource := range []string{"disk", "memory"} {
 		t.Run(resource, func(t *testing.T) {
