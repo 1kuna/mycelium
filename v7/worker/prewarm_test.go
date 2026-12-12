@@ -198,6 +198,31 @@ func TestPreparationHeadroomRequiresResourceRefusal(t *testing.T) {
 	}
 }
 
+func TestPreparationInstallerEvidence(t *testing.T) {
+	for _, tc := range []struct{ output, code, want string }{
+		{"× Failed to download and build `fixture-client @\n│ git+https://user:private@example.invalid/repo\n╰─▶ Timeout (300s) when waiting for lock on\n   `downloads/uv/git-v0/locks/fixture`", "build_lock_timeout", "Timeout (300s) when waiting for lock"},
+		{"error: unsupported wheel ABI\nprivate output\n", "installer_exit", "unsupported wheel ABI"},
+		{"fatal: cannot open '/private/path with spaces'\nAuthorization: Bearer private\n", "installer_exit", "cannot open"},
+		{"", "installer_exit", "exit 1"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			h := newHarness(t)
+			proc := newProc(ref1, contract.AttemptDirs{}, h.ev)
+			proc.exit(contract.Exit{Code: 1})
+			h.w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{proc: proc, output: tc.output})
+			ctx, cancel := context.WithCancelCause(t.Context())
+			p := &preparation{key: "fixture", id: "request", cancel: cancel, done: make(chan struct{})}
+			h.w.buildEnvironment(ctx, p, contract.EnvironmentRecipe{Key: p.key, Build: []string{"/fixture-installer"}}, 1)
+			report := h.w.checkin().Environments[p.key]
+			c := report.Cause
+			if c == nil || c.DetailCode != tc.code || !strings.Contains(c.Reason, tc.want) ||
+				strings.Contains(c.Reason, "private") || report.Detail != c.Reason {
+				t.Fatalf("preparation lost installer evidence or exposed private output: %+v", c)
+			}
+		})
+	}
+}
+
 func TestPreparationInstallerStartupENOSPCWaitsForHeadroom(t *testing.T) {
 	for _, startup := range []string{"runner", "supervisor"} {
 		t.Run(startup, func(t *testing.T) {

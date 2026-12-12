@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -133,6 +134,16 @@ func TestUVSourceLocksSelectProjectImages(t *testing.T) {
 				t.Fatalf("expected a reusable project-scoped image key, got %q", first)
 			}
 		})
+	}
+}
+
+func TestUVGitLockWaitUsesBuildBudget(t *testing.T) {
+	// Packages from a single repository contend for the same lock while
+	// the first checkout fetches its submodules, even in a private cache.
+	work := t.TempDir()
+	seconds, err := strconv.Atoi(buildEnv(work, work)["UV_LOCK_TIMEOUT"])
+	if err != nil || time.Duration(seconds)*time.Second != contract.EnvironmentBuildLimit {
+		t.Fatalf("uv lock wait %ds, want the build budget %s: %v", seconds, contract.EnvironmentBuildLimit, err)
 	}
 }
 
