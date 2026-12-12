@@ -516,6 +516,7 @@ func TestScarceHostYieldLeavesSpareCardUsable(t *testing.T) {
 	waiter := cardJob("waiter", "cuda", 1, 2, 4, 20)
 	waiter.PinDevice, waiter.Allowed = "cuda:0", []string{a.ID}
 	busy := cardJob("busy", "cuda", 1, 2, 4, 24)
+	other.Project, busy.Project = "other", "other"
 	known(&older, a.ID, 0, contract.Unknown, contract.Unknown, 1)
 
 	run(&a, &older, t0.Add(-time.Hour), "cuda:0")
@@ -524,7 +525,9 @@ func TestScarceHostYieldLeavesSpareCardUsable(t *testing.T) {
 		a.Running[i].LastSave = t0.Add(-time.Minute)
 	}
 	run(&peer, &busy, t0.Add(-time.Hour), "cuda:0")
-	p := planChecked(t, snapshot([]contract.MachineView{a, peer}, older, other, busy, waiter))
+	before := snapshot([]contract.MachineView{a, peer}, older, other, busy, waiter)
+	before.Policy.Limits = map[string]int{waiter.Project: 2}
+	p := planChecked(t, before)
 	if len(p.Stops) != 2 {
 		t.Fatalf("expected a yield for each holder of the pinned card: %+v", p)
 	}
@@ -542,7 +545,9 @@ func TestScarceHostYieldLeavesSpareCardUsable(t *testing.T) {
 	run(&a, &other, t0.Add(-time.Hour), "cuda:0")
 	other.State, other.Running.Stopping, other.Running.ReleaseBy = contract.StateStopping, true, t0.Add(time.Minute)
 	a.Running[0] = *other.Running
-	p = planChecked(t, snapshot([]contract.MachineView{a, peer}, older, other, busy, waiter))
+	after := snapshot([]contract.MachineView{a, peer}, older, other, busy, waiter)
+	after.Policy = before.Policy
+	p = planChecked(t, after)
 	start := startOf(p, older.ID)
 	if start == nil || start.Machine != a.ID || len(start.Devices) != 1 || start.Devices[0] != "cuda:1" {
 		t.Fatalf("idle sibling card should run the yielded job during the other stop: starts %+v, reasons %+v", p.Starts, p.Reasons)
@@ -551,6 +556,31 @@ func TestScarceHostYieldLeavesSpareCardUsable(t *testing.T) {
 		return f.Head == waiter.ID && f.Pool == waiter.PinDevice
 	}) {
 		t.Fatalf("waiter lost its pinned card: %+v", p.Fences)
+	}
+
+	// With a bystander using one project slot, even the sibling card
+	// would take the waiter's last slot while the other holder exits.
+	bystander := cpuJob("bystander", 1, 2)
+	run(&peer, &bystander, t0.Add(-time.Second))
+	after.Machines[1] = peer
+	after.Jobs = append(after.Jobs, bystander)
+	p = planChecked(t, after)
+	if start := startOf(p, older.ID); start != nil || p.Reasons[waiter.ID].Code != contract.ReasonReleasing {
+		t.Fatalf("returning job took the waiter's project slot: start=%+v waiter=%+v", start, p.Reasons[waiter.ID])
+	}
+}
+
+func TestYieldPreservesSharedSlotsAcrossMachines(t *testing.T) {
+	gpu := node("gpu", 8, 64, card{"cuda:0", "cuda", 24})
+	peer := node("peer", 8, 64)
+	waiter := cardJob("waiter", "cuda", 1, 4, 8, 8)
+	older := cpuJob("older", 8, 8)
+	older.Queued, older.YieldTo = t0.Add(-2*time.Hour), waiter.ID
+	older.Group, waiter.Group = "pieces", "pieces"
+	older.GroupLimit, waiter.GroupLimit = 1, 1
+	p := planChecked(t, snapshot([]contract.MachineView{gpu, peer}, older, waiter))
+	if startOf(p, older.ID) != nil || startOf(p, waiter.ID) == nil {
+		t.Fatalf("returning job took the waiter's group slot on a peer: %+v", p.Starts)
 	}
 }
 
