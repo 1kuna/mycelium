@@ -123,6 +123,7 @@ type DB struct {
 	w, r  *sql.DB
 	clock contract.Clock
 	role  databaseRole
+	seed  *seedFile
 
 	wmu  sync.Mutex // serializes writes and publication
 	seq  uint64
@@ -169,11 +170,15 @@ func open(path string, clock contract.Clock, role databaseRole) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
+	return openDatabase(path, "", clock, role)
+}
+
+func openDatabase(path, options string, clock contract.Clock, role databaseRole) (*DB, error) {
 	mode := "rwc"
 	if role != standalone {
 		mode = "rw"
 	}
-	w, err := sql.Open("sqlite", sqliteDSN(path, "mode="+mode+"&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"))
+	w, err := sql.Open("sqlite", sqliteDSN(path, options+"mode="+mode+"&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"))
 	if err != nil {
 		return nil, err
 	}
@@ -195,7 +200,7 @@ func open(path string, clock contract.Clock, role databaseRole) (*DB, error) {
 			}
 		}
 	}
-	r, err := sql.Open("sqlite", sqliteDSN(path, "mode=ro&_pragma=query_only(1)"))
+	r, err := sql.Open("sqlite", sqliteDSN(path, options+"mode=ro&_pragma=query_only(1)"))
 	if err != nil {
 		w.Close()
 		return nil, err
@@ -227,6 +232,10 @@ func (d *DB) Close() error {
 	d.migration.Lock()
 	defer d.migration.Unlock()
 	err := errors.Join(d.r.Close(), d.w.Close())
+	if d.seed != nil {
+		err = errors.Join(err, d.seed.Close())
+		d.seed = nil
+	}
 	if d.owner != nil {
 		err = errors.Join(err, d.owner.unlock())
 	}

@@ -49,10 +49,10 @@ func checkSeed(q interface{ QueryRow(string, ...any) *sql.Row }) error {
 // BindReplica converts a confirmed seed to one member at index 1, term 1.
 // The coordinator must already have sealed the source and verified the manifest.
 func (j *Journal) BindReplica(path string, id ReplicaID) error {
-	return j.bindReplica(path, id, (*sql.Tx).Commit)
+	return j.bindReplica(path, id, openSeedAt, (*sql.Tx).Commit)
 }
 
-func (j *Journal) bindReplica(path string, id ReplicaID, commit func(*sql.Tx) error) error {
+func (j *Journal) bindReplica(path string, id ReplicaID, openSeed func(*os.Root, string) (*DB, error), commit func(*sql.Tx) error) error {
 	j.db.migration.Lock()
 	defer j.db.migration.Unlock()
 	if j.db.owner != j {
@@ -82,7 +82,7 @@ func (j *Journal) bindReplica(path string, id ReplicaID, commit func(*sql.Tx) er
 		return errors.New("store: expected a regular seed file")
 	}
 	// Verify in the transaction that consumes the seed below.
-	d, err := open(path, nil, migrationSeed)
+	d, err := openSeed(parent, filepath.Base(path))
 	if err != nil {
 		return err
 	}
@@ -128,12 +128,30 @@ func (j *Journal) bindReplica(path string, id ReplicaID, commit func(*sql.Tx) er
 		id.Cluster, strconv.FormatUint(id.Member, 10), id.Generation, id.Manifest[:], id.SealedSeq, d.seq); err != nil {
 		return err
 	}
+	// The connection is pinned even if the registered name has moved.
+	// Refuse to spend the pin until the original copy is back in place.
+	current, err := os.Lstat(path)
+	if err != nil || !os.SameFile(info, current) {
+		return errors.Join(errSeedDirectory, err)
+	}
+	if err := checkSeedDirectory(parent, path); err != nil {
+		return err
+	}
 	// Stage the whole binding before release. Commit the source first so
 	// recovery never needs a marker that has already disappeared. A crash
 	// between commits leaves an unbound, retired copy requiring a new seed.
 	if err := j.db.updateJournal(func(source *sql.Tx) error {
 		if j.db.seq != id.SealedSeq {
 			return errors.New("store: source moved past the seed seal")
+		}
+		// Recovery can still unlink a pending publication after its pin
+		// disappears. Never let it mistake a bound replica for an expired seed.
+		var pending bool
+		if err := source.QueryRow("SELECT EXISTS(SELECT 1 FROM migration_cleanup WHERE id=? OR path=?)", pin, path).Scan(&pending); err != nil {
+			return err
+		}
+		if pending {
+			return errSeedCleanup
 		}
 		result, err := source.Exec(`DELETE FROM migration_pins WHERE id=? AND id<>''
 			AND id IN (SELECT id FROM migration_seeds WHERE path=? AND directory=? AND published=1)`, pin, path, directory)

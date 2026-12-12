@@ -180,7 +180,7 @@ func TestInterruptedReplicaBinding(t *testing.T) {
 			t.Fatal(err)
 		}
 		if os.Getenv("MYCE_TEST_BIND_POINT") == "released" {
-			err := j.bindReplica(path, replicaID(), func(*sql.Tx) error {
+			err := j.bindReplica(path, replicaID(), openSeedAt, func(*sql.Tx) error {
 				os.Exit(crash)
 				return nil
 			})
@@ -281,5 +281,157 @@ func TestReplicaBindingRequiresPublication(t *testing.T) {
 	}
 	if _, err := j.db.JournalBatch(pin, 1); err != nil {
 		t.Fatalf("failed binding lost replay history: %v", err)
+	}
+}
+
+func TestBindingWaitsForCleanup(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Unix(1000, 0)
+	dbPath := filepath.Join(dir, "source.db")
+	d := batchDB(t, dbPath, now)
+	j := startJournal(t, d)
+	if _, err := d.w.Exec(`CREATE TEMP TRIGGER hold_cleanup BEFORE DELETE ON migration_cleanup
+		BEGIN SELECT RAISE(ABORT, 'cleanup interrupted'); END`); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "seed.db")
+	pin, err := j.BackupSeed(t.Context(), path)
+	if !errors.Is(err, errSeedCleanup) || pin == "" {
+		t.Fatalf("missed interrupted cleanup: %q %v", pin, err)
+	}
+	var published bool
+	if err := d.r.QueryRow("SELECT published FROM migration_seeds WHERE id=?", pin).Scan(&published); err != nil || !published {
+		t.Fatalf("cleanup did not fail after confirmation: %v", err)
+	}
+	if err := j.BindReplica(path, replicaID()); !errors.Is(err, errSeedCleanup) {
+		t.Fatalf("bound while cleanup could still unlink the replica: %v", err)
+	}
+	if err := j.AdvanceSeed(pin, 0); err != nil {
+		t.Fatalf("refusal spent the live pin: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	d = batchDB(t, dbPath, now)
+	j = startJournal(t, d)
+	if err := j.BindReplica(path, replicaID()); err != nil {
+		t.Fatalf("cleanup did not unblock binding: %v", err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	startJournal(t, d)
+	replica, _, err := OpenReplica(path, replicaID(), contract.NewFakeClock(now))
+	if err != nil {
+		t.Fatalf("recovery lost the bound replica: %v", err)
+	}
+	replica.Close()
+}
+
+func TestBindingDirectorySwapAtOpen(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows denies rename of locked SQLite ancestors")
+	}
+	source := batchDB(t, filepath.Join(t.TempDir(), "source.db"), time.Unix(1000, 0))
+	j := startJournal(t, source)
+	pin, path := backupSeed(t, j)
+	dir := filepath.Dir(path)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	openAfterSwap := func(root *os.Root, name string) (*DB, error) {
+		if err := os.Rename(dir, dir+".original"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if actual, err := SeedPin(path); err != nil || actual != pin {
+			t.Fatalf("replacement must be a valid matching seed: %q %v", actual, err)
+		}
+		d, err := openSeedAt(root, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertSQLiteFile(t, d, filepath.Join(dir+".original", name))
+		return d, nil
+	}
+	if err := j.bindReplica(path, replicaID(), openAfterSwap, (*sql.Tx).Commit); !errors.Is(err, errSeedDirectory) {
+		t.Fatalf("accepted a swapped publication directory: %v", err)
+	}
+	if err := j.AdvanceSeed(pin, 0); err != nil {
+		t.Fatalf("spent pin through replacement: %v", err)
+	}
+	if err := os.Rename(dir, dir+".replacement"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dir+".original", dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.BindReplica(path, replicaID()); err != nil {
+		t.Fatalf("cannot bind restored seed: %v", err)
+	}
+}
+
+func assertSQLiteFile(t *testing.T, d *DB, path string) {
+	t.Helper()
+	var opened string
+	if err := d.w.QueryRow("SELECT file FROM pragma_database_list WHERE name='main'").Scan(&opened); err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actual, err := os.Stat(opened)
+	if err != nil || !os.SameFile(actual, original) {
+		t.Fatalf("SQLite resolved the replacement: %v", err)
+	}
+}
+
+func TestSeedSQLiteKeepsDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows denies rename of locked SQLite ancestors")
+	}
+	d := batchDB(t, filepath.Join(t.TempDir(), "source.db"), time.Unix(1000, 0))
+	j := startJournal(t, d)
+	pin, path := backupSeed(t, j)
+	dir := filepath.Dir(path)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	seed, err := OpenSeed(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seed.Close()
+	if err := os.Rename(dir, dir+".original"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	assertSQLiteFile(t, seed, filepath.Join(dir+".original", filepath.Base(path)))
+	if actual, err := seedPinAt(root, filepath.Base(path)); err != nil || actual != pin {
+		t.Fatalf("lost pin after directory exchange: %q %v", actual, err)
+	}
+	if _, err := d.Write(func(tx *Tx) error { return tx.Put(Settings, "live", true) }); err != nil {
+		t.Fatal(err)
+	}
+	data, err := d.JournalBatch(pin, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := seed.ApplyBatch(data); err != nil {
+		t.Fatal(err)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Fatalf("SQLite created sidecars in the replacement: %v %v", files, err)
 	}
 }

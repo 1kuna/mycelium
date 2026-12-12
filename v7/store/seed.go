@@ -34,7 +34,12 @@ func seedPath(path string) (string, error) {
 // OpenSeed opens an existing marked copy without running schema changes
 // or independent migrations. Its sequence is the starting cursor for replay.
 func OpenSeed(path string) (*DB, error) {
-	d, err := open(path, nil, migrationSeed)
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	d, err := openSeedAt(root, filepath.Base(path))
 	if err != nil {
 		return nil, err
 	}
@@ -103,8 +108,7 @@ func (j *Journal) publishSeed(ctx context.Context, path string, link func(seedSt
 			err = errors.Join(err, d.movePin(id, nil))
 		}
 	}()
-	stagePath := filepath.Join(private.Name(), "seed.db")
-	if err := d.copySeed(ctx, id, stagePath, nil); err != nil {
+	if err := d.copySeed(ctx, id, private, nil); err != nil {
 		return "", err
 	}
 	if err := private.Chmod("seed.db", 0600); err != nil {
@@ -142,16 +146,8 @@ func (d *DB) confirmSeed(root *os.Root, id, path string) error {
 	if err := syncSeedDir(root); err != nil {
 		return err
 	}
-	original, err := root.Stat(".")
-	if err != nil {
+	if err := checkSeedDirectory(root, path); err != nil {
 		return err
-	}
-	current, err := os.Stat(filepath.Dir(path))
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(original, current) {
-		return errSeedCleanup
 	}
 	return d.updateJournal(func(tx *sql.Tx) error {
 		result, err := tx.Exec("UPDATE migration_seeds SET published=1 WHERE id=? AND path=?", id, path)
@@ -219,7 +215,7 @@ func (d *DB) checkPublication(dir *os.Root, id, path, directory string, publishe
 	if !info.Mode().IsRegular() {
 		return false, errors.New("store: expected a regular seed file")
 	}
-	actual, err := SeedPin(path)
+	actual, err := seedPinAt(dir, filepath.Base(path))
 	if err != nil {
 		return false, fmt.Errorf("store: read published seed pin: %w", err)
 	}
@@ -232,7 +228,12 @@ func (d *DB) checkPublication(dir *os.Root, id, path, directory string, publishe
 	return false, nil
 }
 
-func (d *DB) copySeed(ctx context.Context, id, path string, afterStep func() error) error {
+func (d *DB) copySeed(ctx context.Context, id string, dir *os.Root, afterStep func() error) error {
+	file, err := seedFileAt(dir, "seed.db")
+	if err != nil {
+		return err
+	}
+	defer file.Close()
 	conn, err := d.r.Conn(ctx)
 	if err != nil {
 		return err
@@ -253,7 +254,7 @@ func (d *DB) copySeed(ctx context.Context, id, path string, afterStep func() err
 		src := raw.(interface {
 			NewBackup(string) (*sqlite.Backup, error)
 		})
-		backup, err := src.NewBackup(path)
+		backup, err := src.NewBackup(sqliteDSN(file.path, file.options+"mode=rwc"))
 		if err != nil {
 			return err
 		}
@@ -277,7 +278,7 @@ func (d *DB) copySeed(ctx context.Context, id, path string, afterStep func() err
 	if err := tx.Rollback(); err != nil {
 		return err
 	}
-	copy, err := sql.Open("sqlite", path)
+	copy, err := sql.Open("sqlite", sqliteDSN(file.path, file.options+"mode=rw"))
 	if err != nil {
 		return err
 	}
@@ -331,11 +332,21 @@ func (d *DB) copySeed(ctx context.Context, id, path string, afterStep func() err
 // SeedPin recovers a published seed's replay identity after a lost reply.
 // Its source may since have expired the pin, in which case replay must fail.
 func SeedPin(path string) (string, error) {
-	path, err := sqlitePath(path)
+	root, err := os.OpenRoot(filepath.Dir(path))
 	if err != nil {
 		return "", err
 	}
-	seed, err := sql.Open("sqlite", sqliteDSN(path, "mode=ro&_pragma=query_only(1)"))
+	defer root.Close()
+	return seedPinAt(root, filepath.Base(path))
+}
+
+func seedPinAt(root *os.Root, name string) (string, error) {
+	file, err := seedFileAt(root, name)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	seed, err := sql.Open("sqlite", sqliteDSN(file.path, file.options+"mode=ro&_pragma=query_only(1)"))
 	if err != nil {
 		return "", err
 	}
