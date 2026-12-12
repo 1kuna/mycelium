@@ -356,6 +356,12 @@ next hourly pass. Turn offers back on with `myce host on HOST` after both
 checks pass. New environments receive the ACL before publication. Personal
 workers keep Seatbelt.
 
+If a shared search grant could expose worker storage, the worker reports
+`darwin_plain_job_fault` in machine inventory and stops taking plain jobs.
+Repair the protected path's permissions and reload the worker service with
+the approved release. Confirm a fresh inventory without the fault before
+qualifying plain jobs again.
+
 The worker proves the UID has no processes, revokes its grant to the attempt
 directory, and wipes its managed home, temp and Darwin per-user cache before
 returning the account to the pool. The worker may still collect files in the

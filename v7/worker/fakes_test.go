@@ -257,7 +257,8 @@ func (p *fakeProc) state() (terminated, killed int, frozen, background bool) {
 }
 
 type fakeRunner struct {
-	ev *events
+	ev       *events
+	startErr error
 
 	mu     sync.Mutex
 	starts []contract.ProcessSpec
@@ -277,6 +278,9 @@ type fakeRunner struct {
 func (r *fakeRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.startErr != nil {
+		return nil, r.startErr
+	}
 	p := newProc(s.Ref, s.Dirs, r.ev)
 	if r.waiting {
 		p.started = time.Time{}

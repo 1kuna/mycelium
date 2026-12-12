@@ -638,6 +638,13 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 		if !a.Executable() || !a.Live() {
 			continue
 		}
+		if fault := inv.PlainJobFault(d.Launch.Variant); a.Unsent && fault != "" {
+			wa := w.attempt(id)
+			wa.Released = true
+			q.endAttempt(w, wa, contract.OutcomeHostFault,
+				&contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseDarwinPlainJobIsolation, Reason: fault}, nil)
+			continue
+		}
 		if !allowsEnvironment(&inv, d.Launch.Variant) {
 			if a.Unsent {
 				wa := w.attempt(id)

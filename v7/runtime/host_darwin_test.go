@@ -764,6 +764,30 @@ func TestDarwinJobGrantsRejectProtectedPaths(t *testing.T) {
 	}
 }
 
+func TestDarwinSearchGrantsAcceptPrivateDirectoryWithDenyOnlyACL(t *testing.T) {
+	shared := t.TempDir()
+	private := filepath.Join(shared, "private-cache")
+	if err := os.Mkdir(private, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := darwinACL(private, "group:everyone deny write,file_inherit,directory_inherit", false); err != nil {
+		t.Fatal(err)
+	}
+	grants, err := darwinSearchGrants([]string{filepath.Join(shared, "launcher")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := darwinCheckSearchGrants(grants, []string{private}); err != nil {
+		t.Fatalf("deny-only ACL cannot add access: %v", err)
+	}
+	if err := darwinACL(private, "group:everyone allow search", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := darwinCheckSearchGrants(grants, []string{private}); err == nil {
+		t.Fatal("a search ACE can expose a private cache's entries")
+	}
+}
+
 func TestDarwinSearchGrantsKeepExistingJobOutOfCredentials(t *testing.T) {
 	requireDisposableDarwinPool(t)
 	storage := darwinTestRoot(t)

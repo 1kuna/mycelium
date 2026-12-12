@@ -14,6 +14,8 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+
+	"mycelium/v7/contract"
 )
 
 const (
@@ -128,6 +130,14 @@ type darwinSearchGrant struct {
 	info os.FileInfo
 }
 
+type darwinUnsafeSearchGrant struct {
+	parent string
+}
+
+func (*darwinUnsafeSearchGrant) Error() string {
+	return "plain macOS job search grant could expose protected worker storage"
+}
+
 func darwinSearchGrants(paths []string) ([]darwinSearchGrant, error) {
 	seen := map[string]bool{}
 	var grants []darwinSearchGrant
@@ -148,8 +158,7 @@ func darwinSearchGrants(paths []string) ([]darwinSearchGrant, error) {
 
 // Search permission can expose a sibling whose own mode allows access.
 // Before changing any ACL, require a private node below the nearest parent
-// we would open. A mode alone doesn't tell us whether an existing ACL grants
-// access. ls -e lists ACL metadata without opening the file's data.
+// we would open. Its ACL may deny more rights but must never add access.
 func darwinCheckSearchGrants(grants []darwinSearchGrant, hidden []string) error {
 	for _, protected := range hidden {
 		if !slices.ContainsFunc(grants, func(g darwinSearchGrant) bool { return darwinContains(g.path, protected) }) {
@@ -163,19 +172,13 @@ func darwinCheckSearchGrants(grants []darwinSearchGrant, hidden []string) error 
 			if err != nil {
 				return err
 			}
-			if slices.ContainsFunc(grants, func(g darwinSearchGrant) bool { return os.SameFile(g.info, info) }) {
-				return errors.New("plain macOS job search grant could expose protected worker storage")
+			for _, grant := range grants {
+				if os.SameFile(grant.info, info) {
+					return &darwinUnsafeSearchGrant{parent: grant.path}
+				}
 			}
-			if info.Mode().Perm()&0077 == 0 && info.Sys().(*syscall.Stat_t).Uid < 1<<30 {
-				cmd := exec.Command("/bin/ls", "-dblne", path)
-				cmd.Env = []string{}
-				out, err := cmd.Output()
-				if err != nil {
-					return fmt.Errorf("check macOS credential ACL metadata: %w", err)
-				}
-				if strings.Count(string(out), "\n") == 1 {
-					break // ls prints each ACL entry on its own line
-				}
+			if info.Mode().Perm()&0077 == 0 && info.Sys().(*syscall.Stat_t).Uid < 1<<30 && darwinACLCannotGrant(path) {
+				break
 			}
 		}
 	}
@@ -217,6 +220,15 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 		return err
 	}
 	if err := darwinCheckSearchGrants(search, p.Policy.Hide); err != nil {
+		var unsafe *darwinUnsafeSearchGrant
+		if errors.As(err, &unsafe) && (darwinContains(unsafe.parent, filepath.Dir(canonical(p.Dirs.Root))) ||
+			darwinContains(unsafe.parent, filepath.Dir(canonical(p.Exe)))) {
+			// Every launch needs the supervisor and the path to the attempt
+			// directory. An input-specific grant cannot quarantine a host.
+			return &contract.CauseError{Cause: contract.Cause{
+				Operation: "launch", Class: "host", Code: contract.CauseDarwinPlainJobIsolation, Reason: unsafe.Error(),
+			}, Err: unsafe}
+		}
 		return err
 	}
 	if err := pool.acquire(p); err != nil {

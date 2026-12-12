@@ -12,6 +12,8 @@ type Owner string
 // CauseDarwinJobAccountUnavailable reports a changed host capacity reading.
 const CauseDarwinJobAccountUnavailable = "darwin_job_account_unavailable"
 
+const CauseDarwinPlainJobIsolation = "darwin_plain_job_isolation"
+
 const (
 	OwnerYou          Owner = "you"           // the submitter
 	OwnerMachineOwner Owner = "machine_owner" // a personal or shared host's owner

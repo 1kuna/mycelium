@@ -29,7 +29,7 @@ type route struct {
 	wholeDev    bool
 	wholeHost   bool
 	cands       []*device // cards it may use, in ID order
-	ruled       string    // the machine can never run this variant: why
+	ruled       string    // the machine cannot run this variant: why
 	block       *contract.Reason
 	devices     []string // its cards now, or at its earliest start
 	fits        bool
@@ -39,6 +39,8 @@ type route struct {
 	prepare     bool
 	missing     *contract.EnvironmentRecipe // shared GPU recipe to build before a grant
 	backfill    bool                        // admitted as movable backfill behind a fence
+
+	isolationFault bool // a worker-wide plain-job refusal
 }
 
 func (r *route) open() bool      { return r.ruled == "" && r.block == nil }
@@ -159,6 +161,10 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 	v = &selected
 	r := &route{j: j, m: m, vi: vi, v: v, est: e, jobSlot: m.usesDarwinJobSlot(j, v)}
 	if r.ruled = ruleOut(j.v, v, m); r.ruled != "" {
+		return r
+	}
+	if fault := m.v.Inventory.PlainJobFault(*v); fault != "" {
+		r.ruled, r.isolationFault = fault, true
 		return r
 	}
 	r.sizeHost()

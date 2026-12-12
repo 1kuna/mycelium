@@ -2,6 +2,9 @@ package runtime
 
 /*
 #include <libproc.h>
+#include <sys/acl.h>
+#include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 int sandbox_check(pid_t pid, const char *operation, int type, ...);
@@ -20,6 +23,27 @@ static int myce_cwd(pid_t pid, char *path, size_t len) {
 	}
 	strlcpy(path, info.pvi_cdir.vip_path, len);
 	return 1;
+}
+
+// Only deny ACEs can coexist with an owner-only POSIX privacy barrier.
+// Treat unknown ACL metadata as an unproven barrier.
+static int myce_acl_cannot_grant(const char *path) {
+	acl_t acl = acl_get_file(path, ACL_TYPE_EXTENDED);
+	if (acl == NULL) return errno == ENOATTR;
+	acl_entry_t entry;
+	int id = ACL_FIRST_ENTRY;
+	int safe = 0;
+	for (;;) {
+		if (acl_get_entry(acl, id, &entry) != 0) {
+			safe = errno == EINVAL; // end of the ACL returned by the kernel
+			break;
+		}
+		acl_tag_t tag;
+		if (acl_get_tag_type(entry, &tag) != 0 || tag != ACL_EXTENDED_DENY) break;
+		id = ACL_NEXT_ENTRY;
+	}
+	acl_free(acl);
+	return safe;
 }
 */
 import "C"
@@ -43,6 +67,12 @@ import (
 )
 
 const sandboxExec = "/usr/bin/sandbox-exec"
+
+func darwinACLCannotGrant(path string) bool {
+	name := C.CString(path)
+	defer C.free(unsafe.Pointer(name))
+	return C.myce_acl_cannot_grant(name) != 0
+}
 
 func mountEnvironment([]string) error {
 	return fmt.Errorf("runtime: environment overlays require Linux")

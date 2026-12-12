@@ -330,6 +330,13 @@ func (q *Queue) apply(p contract.Plan) error {
 				w.note(j.ID, "stop: "+string(sp.Cause))
 			}
 		}
+		for _, id := range slices.Sorted(maps.Keys(p.Failures)) {
+			if j := w.job(id); j != nil && j.State == contract.StateQueued && j.CancelledAt == nil {
+				cause := p.Failures[id]
+				j.Cause = &cause
+				q.finish(w, j, contract.StateFailed, cause.Code, cause.Reason+". Ask the host operator to repair plain-job isolation, then resubmit.")
+			}
+		}
 		for id, j := range q.jobs {
 			if r := j.ReplacementRelease; r != nil && !q.awaitingReplacementSample(r, w.now) {
 				w.job(id).ReplacementRelease = nil

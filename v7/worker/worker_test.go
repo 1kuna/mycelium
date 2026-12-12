@@ -233,6 +233,30 @@ func TestRefusedBuildSendsItsLogsFirst(t *testing.T) {
 
 // A launch the worker can't make is reported refused with a cause and
 // cleaned after the queue releases it.
+func TestPlainJobIsolationRefusalWithheldInInventory(t *testing.T) {
+	h := newHarness(t)
+	const reason = "plain macOS job search grant could expose protected worker storage"
+	h.runner.startErr = &contract.CauseError{Cause: contract.Cause{
+		Operation: "launch", Class: "host", Code: contract.CauseDarwinPlainJobIsolation, Reason: reason,
+	}}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRefused), false)
+	h.cycle()
+	h.api.mu.Lock()
+	advertised := slices.ContainsFunc(h.api.checkins, func(c contract.Checkin) bool {
+		return c.Inventory != nil && c.Inventory.DarwinPlainJobFault == reason
+	})
+	h.api.mu.Unlock()
+	if !advertised {
+		t.Fatal("worker did not withdraw plain-job capacity")
+	}
+	r, _ := h.report(ref1)
+	if r.Cause == nil || r.Cause.Code != contract.CauseDarwinPlainJobIsolation || r.Cause.Reason != reason {
+		t.Fatalf("refusal lost its host cause: %+v", r)
+	}
+}
+
 func TestRefusedLaunchReportsCause(t *testing.T) {
 	h := newHarness(t)
 	h.w.cfg.Stager = fakeStager{err: errors.New("disk full")}

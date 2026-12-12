@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -604,6 +605,73 @@ func TestDarwinJobAccountRefusalDoesNotChargeTheJob(t *testing.T) {
 		if got := e.job(j.ID); got.State.Terminal() || got.Losses != 0 || got.InfrastructureRetries != 0 {
 			t.Fatalf("%s losses=%d retries=%d", got.State, got.Losses, got.InfrastructureRetries)
 		}
+	}
+}
+
+func TestDarwinPlainJobIsolationRefusal(t *testing.T) {
+	for _, peer := range []bool{false, true} {
+		t.Run(fmt.Sprintf("healthy peer=%t", peer), func(t *testing.T) {
+			e := newEnv(t)
+			e.cfg.Planner = plan.New()
+			e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
+				vs, err := cpuVariants(s, ext)
+				vs[0].Target.OS, vs[0].Target.Arch = "darwin", "arm64"
+				vs[0].Isolation = s.Isolation
+				return vs, err
+			}
+			e.reopen()
+			inv := inventory
+			inv.Kind.OS, inv.Kind.Arch, inv.DarwinJobSlots = "darwin", "arm64", 1
+			inv.Sandbox = []string{"seatbelt"}
+			checkin := func(machine string, reports ...contract.AttemptReport) contract.CheckinReply {
+				t.Helper()
+				sample := contract.Sample{At: e.clock.Now(), Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}, FreeCPUs: 8}
+				reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: machine, Session: "s1", Inventory: &inv, Sample: sample, Attempts: reports})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return reply
+			}
+			j := e.submit(spec("plain"))
+			checkin("mac")
+			e.tick()
+			first := find(checkin("mac"), contract.ActStart)
+			if first == nil || first.Ref.Job != j.ID {
+				t.Fatalf("first offer = %+v", first)
+			}
+			if peer {
+				checkin("peer")
+			}
+			const reason = "plain macOS job search grant could expose protected worker storage"
+			inv.DarwinPlainJobFault = reason
+			refusal := contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused,
+				Cause: &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseDarwinPlainJobIsolation, Reason: reason}}
+			checkin("mac", refusal)
+			e.tick()
+			if got := find(checkin("mac", refusal), contract.ActStart); got != nil {
+				t.Fatalf("unhealthy Mac got another plain offer: %+v", got)
+			}
+			if peer {
+				inv.DarwinPlainJobFault = ""
+				if got := find(checkin("peer"), contract.ActStart); got == nil || got.Ref.Job != j.ID {
+					t.Fatalf("healthy peer did not take over: %+v", got)
+				}
+			} else if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != contract.CauseDarwinPlainJobIsolation || !strings.Contains(got.Reason, reason) {
+				t.Fatalf("job did not fail with host reason: %+v", got)
+			}
+			if o := e.lastObs(); o.Outcome != contract.OutcomeHostFault {
+				t.Fatalf("isolation refusal classified as %s", o.Outcome)
+			}
+			isolated := spec("sandboxed")
+			isolated.Isolation = "sandboxed"
+			isolated.AllowedMachines = []string{"mac"}
+			sandboxed := e.submit(isolated)
+			inv.DarwinPlainJobFault = reason
+			e.tick()
+			if got := find(checkin("mac", refusal), contract.ActStart); got == nil || got.Ref.Job != sandboxed.ID {
+				t.Fatalf("scope of plain-job fault blocked a Seatbelt job: %+v", got)
+			}
+		})
 	}
 }
 

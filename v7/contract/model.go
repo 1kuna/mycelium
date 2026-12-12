@@ -64,7 +64,18 @@ type Inventory struct {
 	IsolatedEnvironmentBuilds string `json:"isolated_environment_builds,omitempty"` // ready, or the reason this worker cannot retain isolated builds
 	ProjectNPM                bool   `json:"project_npm,omitempty"`                 // worker supports the current locked npm cache and project links
 
-	DarwinJobSlots int `json:"darwin_job_slots,omitempty"` // provisioned plain-job accounts
+	DarwinJobSlots      int    `json:"darwin_job_slots,omitempty"`       // provisioned plain-job accounts
+	DarwinPlainJobFault string `json:"darwin_plain_job_fault,omitempty"` // an unsafe host-wide traversal grant
+}
+
+// PlainJobFault reports an isolation fault only for routes that would use a macOS job UID.
+func (i Inventory) PlainJobFault(v Variant) string {
+	if i.DarwinPlainJobFault != "" && v.Extension == "" && (v.Isolation == "" || v.Isolation == "unsandboxed") {
+		if lane, ok := i.Lane(v.Target); ok && lane.Kind.OS == "darwin" {
+			return i.DarwinPlainJobFault
+		}
+	}
+	return ""
 }
 
 // ExecutionLane qualifies targets under one machine's physical ledger.
@@ -709,6 +720,7 @@ type Plan struct {
 	Starts   []Start
 	Stops    []Stop
 	Reasons  map[string]Reason // every non-running, non-terminal job
+	Failures map[string]Cause  // jobs for which every route is ruled out, including a plain-job isolation refusal
 	Fences   []Fence
 	Idle     []IdleSlot
 	Capacity []CapacityAction

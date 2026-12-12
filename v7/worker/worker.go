@@ -575,8 +575,9 @@ func (w *worker) cycle(ctx context.Context) {
 	})
 	w.mu.Lock()
 	w.custodyProofs = reply.CustodyProofs
-	// A build can withdraw its capability while the old inventory is in flight.
-	if c.Inventory != nil && c.Inventory.IsolatedEnvironmentBuilds == w.inventory.IsolatedEnvironmentBuilds {
+	// A launch or build can withdraw its capability while an older snapshot is in flight.
+	if c.Inventory != nil && c.Inventory.IsolatedEnvironmentBuilds == w.inventory.IsolatedEnvironmentBuilds &&
+		c.Inventory.DarwinPlainJobFault == w.inventory.DarwinPlainJobFault {
 		w.sentInv = true
 	}
 	// The queue holds the adopted attempts under this session now. Stop
@@ -1151,6 +1152,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	// This is a probe refresh; discovered tool names remain valid.
 	inv.Tools, inv.ToolsAsked = w.inventory.Tools, w.inventory.ToolsAsked
 	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
+	inv.DarwinPlainJobFault = w.inventory.DarwinPlainJobFault
 	inv.WheelImages = w.inventory.WheelImages
 	inv.IsolatedEnvironmentBuilds = w.inventory.IsolatedEnvironmentBuilds
 	inv.ProjectNPM = true
