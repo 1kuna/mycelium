@@ -3,10 +3,13 @@ package shared
 import (
 	"bytes"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/memberfs"
 	"mycelium/v7/store"
 
 	"go.etcd.io/raft/v3"
@@ -56,10 +59,16 @@ type Node struct {
 }
 
 func Open(path string, cfg Config) (*Node, error) {
-	if err := checkMemberStorage(path, ""); err != nil {
+	root, err := memberfs.OpenLog(path)
+	if err != nil {
 		return nil, err
 	}
-	return openNode(path, cfg, 0)
+	defer root.Close()
+	name := filepath.Base(path)
+	if err := withBootstrapLock(root, name, (*os.File).Sync, nil); err != nil {
+		return nil, err
+	}
+	return openNode(root, name, cfg, 0)
 }
 
 // OpenQueue recovers a bound queue from its own applied position. The log
@@ -71,16 +80,22 @@ func OpenQueue(path, queuePath string, cfg Config) (*Node, error) {
 	if cfg.Applied != 0 || cfg.Apply != nil {
 		return nil, errors.New("shared: queue supplies its own state machine")
 	}
-	if err := checkMemberStorage(path, queuePath); err != nil {
+	roots, err := (memberfs.Paths{Log: path, Queue: queuePath}).Open()
+	if err != nil {
 		return nil, err
 	}
-	db, pos, err := store.OpenReplica(queuePath, cfg.ReplicaID, cfg.Clock)
+	defer roots.Close()
+	name := filepath.Base(path)
+	if err := withBootstrapLock(roots.Log, name, (*os.File).Sync, nil); err != nil {
+		return nil, err
+	}
+	db, pos, err := store.OpenReplicaAt(roots.Queue, filepath.Base(queuePath), cfg.ReplicaID, cfg.Clock)
 	if err != nil {
 		return nil, err
 	}
 	q := &queueState{DB: db}
 	cfg.Applied, cfg.Apply = pos.Index, q.apply
-	n, err := openNode(path, cfg, pos.Term)
+	n, err := openNode(roots.Log, name, cfg, pos.Term)
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -89,11 +104,11 @@ func OpenQueue(path, queuePath string, cfg Config) (*Node, error) {
 	return n, nil
 }
 
-func openNode(path string, cfg Config, appliedTerm uint64) (*Node, error) {
+func openNode(root *os.Root, name string, cfg Config, appliedTerm uint64) (*Node, error) {
 	if cfg.Apply == nil || cfg.Clock == nil || cfg.Transport == nil || cfg.LocalTimeout <= 0 || cfg.CommitTimeout <= 0 {
 		return nil, errors.New("shared: incomplete member configuration")
 	}
-	log, err := openLog(path, cfg.ReplicaID)
+	log, err := openLogAt(root, name, cfg.ReplicaID)
 	if err != nil {
 		return nil, err
 	}

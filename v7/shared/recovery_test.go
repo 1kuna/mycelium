@@ -220,6 +220,15 @@ func logPaths(path string) memberfs.Paths {
 
 // Log-only tests supply their own state machine and inject crash points
 // without binding a queue.
+func openLog(path string, id store.ReplicaID) (*logStore, error) {
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return openLogAt(root, filepath.Base(path), id)
+}
+
 func bootstrapLog(paths memberfs.Paths, id store.ReplicaID, conf pb.ConfState) error {
 	return bootstrap(paths, id, conf, (*os.File).Sync)
 }
@@ -454,6 +463,111 @@ func TestBootstrapParentSwap(t *testing.T) {
 	}
 }
 
+func TestQueueRejectsCopiedMember(t *testing.T) {
+	m := queueCluster(t)
+	m.campaign()
+	r := m.peers[2]
+	boot := r.node.boot
+	m.stop(2)
+	dir := filepath.Dir(r.path)
+	original := dir + ".original"
+	if err := os.Rename(dir, original); err != nil {
+		t.Fatal(err)
+	}
+	// Replace the entire member at its old path, including sidecars and
+	// bootstrap lock. Supply the exact configuration of the stopped voter.
+	if err := os.CopyFS(dir, os.DirFS(original)); err != nil {
+		t.Fatal(err)
+	}
+	queue := filepath.Join(original, filepath.Base(r.queuePath))
+	log := filepath.Join(original, filepath.Base(r.path))
+	reject := func(logPath, queuePath, role string) {
+		t.Helper()
+		cfg := Config{ReplicaID: r.id, Clock: m.clock, Transport: &link{2, m, make(chan struct{})},
+			LocalTimeout: time.Second, CommitTimeout: time.Second}
+		node, err := OpenQueue(logPath, queuePath, cfg)
+		if node != nil {
+			node.Close()
+		}
+		var hold *memberfs.BootstrapHold
+		if !errors.Is(err, memberfs.ErrMemberCopy) || !errors.As(err, &hold) ||
+			hold.Hold.Code != contract.ReasonCustodyUnconfirmed || !strings.Contains(hold.Hold.Detail, role+" database") ||
+			!strings.Contains(hold.Hold.Next, "Quarantine") {
+			t.Fatalf("missing copied %s hold: %v", role, err)
+		}
+	}
+	reject(r.path, r.queuePath, "queue")
+	reject(r.path, queue, "log")
+	reject(log, r.queuePath, "queue")
+	// A hard link keeps the inode but changes its WAL directory or basename.
+	other := filepath.Join(t.TempDir(), filepath.Base(log))
+	if err := os.Link(log, other); err != nil {
+		t.Fatal(err)
+	}
+	reject(other, queue, "log")
+	if err := os.Link(queue, queue+".alias"); err != nil {
+		t.Fatal(err)
+	}
+	reject(log, queue+".alias", "queue")
+	// A file-only restore retains both the parent and the filename.
+	if err := os.Rename(log, log+".original"); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(r.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(log, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	reject(log, queue, "log")
+	if err := os.Rename(log, log+".copy"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(log+".original", log); err != nil {
+		t.Fatal(err)
+	}
+	r.path, r.queuePath = log, queue
+	m.start(2)
+	if r.node.boot != boot+1 {
+		t.Fatal("refusal changed the original member's boot counter")
+	}
+}
+
+func TestReplicaRestartUsesProbedRoots(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows denies moving opened directories")
+	}
+	m := queueCluster(t)
+	m.stop(2)
+	r := m.peers[2]
+	roots, err := (memberfs.Paths{Log: r.path, Queue: r.queuePath}).Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer roots.Close()
+	dir := filepath.Dir(r.path)
+	if err := os.Rename(dir, dir+".original"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	queue, _, err := store.OpenReplicaAt(roots.Queue, filepath.Base(r.queuePath), r.id, m.clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer queue.Close()
+	log, err := openLogAt(roots.Log, filepath.Base(r.path), r.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.db.Close()
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Fatalf("restart touched the replacement directory: %v %v", files, err)
+	}
+}
+
 func TestQueueRejectsForeignBootstrap(t *testing.T) {
 	original := queueCluster(t)
 	original.campaign()
@@ -484,7 +598,12 @@ func TestQueueRejectsForeignBootstrap(t *testing.T) {
 			// manifest case. That leaves exactly one mismatched field.
 			setGeneration := func(generation string) {
 				t.Helper()
-				db, err := openDB(foreign.path)
+				root, err := os.OpenRoot(filepath.Dir(foreign.path))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer root.Close()
+				db, _, err := store.OpenRaftLog(root, filepath.Base(foreign.path))
 				if err != nil {
 					t.Fatal(err)
 				}

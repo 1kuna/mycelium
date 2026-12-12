@@ -6,10 +6,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"net/url"
-	"path/filepath"
+	"os"
 	"strconv"
 
+	"mycelium/v7/internal/memberfs"
 	"mycelium/v7/store"
 
 	"go.etcd.io/raft/v3"
@@ -56,29 +56,11 @@ func validateMembership(member uint64, conf pb.ConfState) error {
 	return nil
 }
 
-func openDB(path string) (*sql.DB, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return nil, err
-	}
-	name := filepath.ToSlash(abs)
-	if name[0] != '/' {
-		name = "/" + name
-	}
-	u := url.URL{Scheme: "file", Path: name, RawQuery: "mode=rw&_pragma=locking_mode(EXCLUSIVE)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"}
-	db, err := sql.Open("sqlite", u.String())
-	if err != nil {
-		return nil, err
-	}
-	db.SetMaxOpenConns(1)
-	return db, nil
-}
-
 var ErrInvalidBootstrap = errors.New("shared: invalid durable bootstrap")
 
 // The bootstrap contains only two tables and a single member row. Build
 // it in memory so SQLite never has to reopen a staged pathname or sidecar.
-func initializeLog(id store.ReplicaID, conf pb.ConfState) ([]byte, error) {
+func initializeLog(id store.ReplicaID, conf pb.ConfState, custody string) ([]byte, error) {
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
 		return nil, err
@@ -96,7 +78,7 @@ func initializeLog(id store.ReplicaID, conf pb.ConfState) ([]byte, error) {
 	}
 	defer tx.Rollback()
 	if _, err := tx.Exec(`CREATE TABLE member(cluster TEXT NOT NULL, id TEXT NOT NULL,
-		generation TEXT NOT NULL, manifest BLOB NOT NULL, sealed_seq INTEGER NOT NULL, config BLOB, hard BLOB);
+		generation TEXT NOT NULL, manifest BLOB NOT NULL, sealed_seq INTEGER NOT NULL, config BLOB, hard BLOB, custody TEXT NOT NULL);
 		CREATE TABLE entries(idx INTEGER PRIMARY KEY CHECK(idx>1), term INTEGER NOT NULL CHECK(term>0), data BLOB)`); err != nil {
 		return nil, err
 	}
@@ -108,8 +90,8 @@ func initializeLog(id store.ReplicaID, conf pb.ConfState) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec("INSERT INTO member VALUES(?,?,?,?,?,?,?)", id.Cluster,
-		strconv.FormatUint(id.Member, 10), id.Generation, id.Manifest[:], id.SealedSeq, config, hard); err != nil {
+	if _, err := tx.Exec("INSERT INTO member VALUES(?,?,?,?,?,?,?,?)", id.Cluster,
+		strconv.FormatUint(id.Member, 10), id.Generation, id.Manifest[:], id.SealedSeq, config, hard, custody); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -136,29 +118,33 @@ type logStore struct {
 	last uint64
 }
 
-func openLog(path string, id store.ReplicaID) (*logStore, error) {
+func openLogAt(root *os.Root, name string, id store.ReplicaID) (*logStore, error) {
 	if err := id.Validate(); err != nil {
 		return nil, errors.Join(ErrInvalidBootstrap, err)
 	}
-	db, err := openDB(path)
+	db, custody, err := store.OpenRaftLog(root, name)
 	if err != nil {
 		return nil, err
 	}
 	s := &logStore{db: db}
-	if err := s.load(id); err != nil {
+	if err := s.load(id, custody); err != nil {
 		return nil, errors.Join(ErrInvalidBootstrap, err, db.Close())
 	}
 	return s, nil
 }
 
-func (s *logStore) load(id store.ReplicaID) error {
+func (s *logStore) load(id store.ReplicaID, custody string) error {
 	var config, hard []byte
-	if err := s.db.QueryRow(`SELECT config,hard FROM member
+	var original bool
+	if err := s.db.QueryRow(`SELECT config,hard,custody=? FROM member
 		WHERE cluster=? AND id=? AND generation=? AND manifest=? AND sealed_seq=?
 		AND typeof(config)='blob' AND length(config)<=? AND typeof(hard)='blob' AND length(hard)<=?`,
-		id.Cluster, strconv.FormatUint(id.Member, 10), id.Generation, id.Manifest[:], id.SealedSeq,
-		maxConfigBytes, maxHardStateBytes).Scan(&config, &hard); err != nil {
+		custody, id.Cluster, strconv.FormatUint(id.Member, 10), id.Generation, id.Manifest[:], id.SealedSeq,
+		maxConfigBytes, maxHardStateBytes).Scan(&config, &hard, &original); err != nil {
 		return fmt.Errorf("shared: cannot recover matching bootstrap identity: %w", err)
+	}
+	if !original {
+		return memberfs.CopyHold("log")
 	}
 	if err := s.conf.Unmarshal(config); err != nil {
 		return err

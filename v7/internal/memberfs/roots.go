@@ -33,6 +33,8 @@ func StorageHold(role, dir string, err error) error {
 		next = "Restore free space or quota on this volume and retry. Preserve all queue files."
 	case errors.Is(err, os.ErrPermission):
 		next = "Restore the queue account's directory and file permissions and retry."
+	case errors.Is(err, errNoBirth):
+		next = "Use local storage that reports stable file and directory creation times. Keep the original member storage intact."
 	case unsupported(err):
 		next = "Use a local filesystem supporting hard links and user extended attributes, then retry."
 	}

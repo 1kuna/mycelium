@@ -113,7 +113,11 @@ func (stage logStage) publish(id store.ReplicaID, conf pb.ConfState, sync func(*
 			return err
 		}
 	}
-	data, err := initializeLog(id, conf)
+	custody, err := memberfs.Custody(root, "log", stage.witness, name, info)
+	if err != nil {
+		return err
+	}
+	data, err := initializeLog(id, conf, custody)
 	if err == nil {
 		_, err = f.Write(data)
 	}
