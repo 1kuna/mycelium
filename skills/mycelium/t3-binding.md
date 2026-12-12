@@ -12,9 +12,9 @@ event fields as data. Register the secret URL over stdin:
 myce notify set ORCHESTRATOR_TARGET --project PROJECT < receiver-url-file
 ```
 
-A 2xx response to the canary registers the receiver. Use public HTTPS.
+Registration stores the URL without sending a test wake. Use public HTTPS.
 Private receivers need the operator's `--notify-allow`. Repeat registration
-to rotate the URL and redeliver missed notifications.
+to rotate the URL and retry outstanding notifications.
 
 ## Submit (workers)
 
@@ -35,9 +35,10 @@ target has no completion registration.
 ## On a wake
 
 T3 wakes the bound thread on the parent job's final status after all pieces
-settle. The event carries `delivery_id`, `job_id`, `status` and
-`result_reference`; a failed job adds `diagnostic_code`, `reason` and `next`.
-`key` is no longer sent; correlate by `job_id`.
+settle. The JSON POST carries `event: "completed"`, `job_id`,
+`delivery_id: "job-completion/<job_id>"`, `status`, `finished_at` and
+`result_reference`. A failed job can also carry `diagnostic_code`, `reason`
+and `next`. Correlate by `job_id`.
 On success, fetch verified output with `myce result JOB_ID --out DIR`.
 On failure, fix everything `reason` lists and resubmit with a new key and
 `--supersedes JOB_ID`. Replay with the same target and key.

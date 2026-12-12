@@ -64,9 +64,7 @@ func TestSubmissionWebhookSurvivesQueueRestart(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if !bytes.Contains(body, []byte("receiver-canary/")) {
-			received <- delivery{r.URL.Path, body}
-		}
+		received <- delivery{r.URL.Path, body}
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer hook.Close()
