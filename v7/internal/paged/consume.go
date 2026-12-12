@@ -1,0 +1,127 @@
+package paged
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"io"
+	"strconv"
+)
+
+// ConsumeLogs is the streaming client for the queue's canonical log
+// response. Text fragments are provisional until complete. On a broken
+// stream discard the unfinished row and request after the returned cursor.
+func ConsumeLogs(src io.Reader, after int64, emit func(seq, attempt int64, text string, complete bool) error) (int64, error) {
+	reader := bufio.NewReaderSize(src, PageSize/2)
+	if !take(reader, "[") {
+		return after, ErrCorrupt
+	}
+	for count := 0; ; count++ {
+		next, err := reader.Peek(1)
+		if err != nil {
+			return after, io.ErrUnexpectedEOF
+		}
+		if next[0] == ']' {
+			if !take(reader, "]\n") {
+				return after, ErrCorrupt
+			}
+			if _, err := reader.ReadByte(); err != io.EOF {
+				return after, ErrCorrupt
+			}
+			return after, nil
+		}
+		if count >= 1000 || count != 0 && !take(reader, ",") {
+			return after, ErrCorrupt
+		}
+		seq, err := number(reader, `{"seq":`)
+		if err != nil || seq <= after {
+			return after, ErrCorrupt
+		}
+		attempt, err := number(reader, `"attempt":`)
+		if err != nil || attempt < 0 || !take(reader, `"text":"`) {
+			return after, ErrCorrupt
+		}
+		for {
+			text, last, err := fragment(reader)
+			if err != nil {
+				return after, err
+			}
+			if last && !take(reader, `"}`) {
+				return after, io.ErrUnexpectedEOF
+			}
+			if err := emit(seq, attempt, text, last); err != nil {
+				return after, err
+			}
+			if last {
+				break
+			}
+		}
+		after = seq
+	}
+}
+
+func take(r *bufio.Reader, want string) bool {
+	part, err := r.Peek(len(want))
+	if err != nil || string(part) != want {
+		return false
+	}
+	r.Discard(len(want))
+	return true
+}
+
+func number(r *bufio.Reader, prefix string) (int64, error) {
+	if !take(r, prefix) {
+		return 0, ErrCorrupt
+	}
+	digits, err := r.ReadSlice(',')
+	if err != nil || len(digits) > 20 {
+		return 0, ErrCorrupt
+	}
+	return strconv.ParseInt(string(digits[:len(digits)-1]), 10, 64)
+}
+
+// Decode a bounded JSON substring. Leave an incomplete escape or rune
+// in the reader so it can be decoded intact in the next fragment.
+func fragment(r *bufio.Reader) (string, bool, error) {
+	p, err := r.Peek(r.Size())
+	if len(p) == 0 {
+		return "", false, io.ErrUnexpectedEOF
+	}
+	end := 0
+	last := false
+	for end < len(p) {
+		i := bytes.IndexAny(p[end:], `\"`)
+		if i < 0 {
+			end = runePrefix(p)
+			break
+		}
+		end += i
+		if p[end] == '"' {
+			last = true
+			break
+		}
+		if end+1 >= len(p) {
+			break
+		}
+		width := 2
+		if p[end+1] == 'u' {
+			width = 6
+		}
+		if end+width > len(p) {
+			break
+		}
+		end += width
+	}
+	if !last && (end == 0 || err != nil) {
+		return "", false, io.ErrUnexpectedEOF
+	}
+	quoted := make([]byte, end+2)
+	quoted[0], quoted[end+1] = '"', '"'
+	copy(quoted[1:], p[:end])
+	var text string
+	if err := json.Unmarshal(quoted, &text); err != nil {
+		return "", false, err
+	}
+	r.Discard(end)
+	return text, last, nil
+}

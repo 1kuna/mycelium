@@ -1,0 +1,488 @@
+// Package paged stages the queue's immutable local projection. Only the
+// active row is switched at publication. Readers and snapshot writers
+// release SQLite before every call to an external consumer.
+package paged
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	_ "modernc.org/sqlite"
+	"mycelium/v7/localfs"
+)
+
+const (
+	PageSize  = 64 << 10
+	Format    = 1
+	batchSize = 64
+	poolSize  = 32 << 20
+	// One stream has one decoded page, driver copies, JSON escaping
+	// scratch, the sink buffer and transport copies. Keep four slots
+	// available for control reads even at bulk saturation.
+	streamBytes    = 1 << 20
+	controlReserve = 4 * streamBytes
+	workBytes      = 2 << 20
+)
+
+var (
+	ErrBusy    = errors.New("paged: admission limit reached")
+	ErrCorrupt = errors.New("paged: invalid or corrupt generation")
+	ErrBase    = errors.New("paged: incompatible base or position")
+	ErrMissing = errors.New("paged: missing fact")
+)
+
+// Space selects an index. Large natural keys, like any other variable
+// field, are paged values under stable logical row ordinals. Physical
+// object and generation numbers never enter the logical root.
+type Space uint16
+
+const (
+	Configuration Space = iota + 1
+	Fact
+	History
+	Receipt
+	Fence
+	Event
+	Log
+	Counter
+	Piece
+)
+
+type Key struct {
+	Space               Space
+	Owner, Seq, Ordinal uint64
+}
+
+func (k Key) bytes() []byte {
+	b, _ := binary.Append(nil, binary.BigEndian, k)
+	return b
+}
+
+type Record struct {
+	Key
+	Attribute int64 // e.g. attempt number for a log
+	Size      int64
+	Digest    [32]byte
+}
+
+type Position struct {
+	Index, Term, Sequence uint64
+}
+
+type Root struct {
+	Cluster [16]byte
+	Version uint16
+	Position
+	Count, Bytes int64
+	Digest       [32]byte
+}
+
+type generation struct {
+	id int64
+	Root
+}
+
+type Limits struct {
+	// DiskBytes is the reserved SQLite footprint, including WAL headroom.
+	DiskBytes, PinnedBytes int64
+	Lifetime               time.Duration
+}
+
+type Store struct {
+	db     *sql.DB
+	lock   *os.File
+	limits Limits
+	writer sync.Mutex
+	mu     sync.Mutex
+	head   generation
+	pins   map[int64]int
+	stats  Stats
+	closed bool
+	// Only used to select intern candidates. Equality always checks bytes.
+	bucket func([32]byte) [32]byte
+}
+
+const schema = `
+CREATE TABLE generations(id INTEGER PRIMARY KEY);
+CREATE TABLE active(singleton INTEGER PRIMARY KEY CHECK(singleton=1), gen INTEGER NOT NULL, root BLOB NOT NULL);
+CREATE TABLE objects(id INTEGER PRIMARY KEY, size INTEGER NOT NULL, digest BLOB, bucket BLOB);
+CREATE INDEX candidates ON objects(bucket,size,id);
+CREATE TABLE pages(object INTEGER NOT NULL, n INTEGER NOT NULL,
+    data BLOB NOT NULL CHECK(length(data) BETWEEN 1 AND 65536), PRIMARY KEY(object,n));
+CREATE TABLE facts(gen INTEGER NOT NULL, k BLOB NOT NULL CHECK(length(k)=26),
+    attr INTEGER NOT NULL, object INTEGER NOT NULL, PRIMARY KEY(gen,k));
+CREATE INDEX owners ON facts(object,gen,k);
+INSERT INTO generations VALUES(1);`
+
+// Open owns a dedicated projection directory. The process lock makes
+// in-memory reader pins authoritative until the last handle closes.
+func Open(dir string, cluster [16]byte, limits Limits) (*Store, error) {
+	const walReserve = 16 << 20
+	if cluster == [16]byte{} || limits.DiskBytes <= walReserve || limits.PinnedBytes <= 0 || limits.Lifetime <= 0 {
+		return nil, ErrBase
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	lock, err := os.OpenFile(filepath.Join(abs, "projection.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := localfs.TryLock(lock); err != nil {
+		lock.Close()
+		return nil, err
+	}
+	path := filepath.ToSlash(filepath.Join(abs, "projection.db"))
+	if filepath.VolumeName(abs) != "" {
+		path = "/" + path
+	}
+	// All reads and writes are short statements on one private connection.
+	// Long scans resume by index, so checkpoints can recycle the WAL.
+	dsn := url.URL{Scheme: "file", Path: path, RawQuery: fmt.Sprintf("mode=rwc&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=cache_size(-8192)&_pragma=mmap_size(0)&_pragma=wal_autocheckpoint(256)&_pragma=journal_size_limit(4194304)&_pragma=max_page_count(%d)", (limits.DiskBytes-walReserve)/4096)}
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		lock.Close()
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	s := &Store{db: db, lock: lock, limits: limits, pins: make(map[int64]int), bucket: func(d [32]byte) [32]byte { return d }}
+	if err := s.load(cluster); err != nil {
+		s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) load(cluster [16]byte) error {
+	var tables, pageSize int
+	if err := s.db.QueryRow("PRAGMA page_size").Scan(&pageSize); err != nil {
+		return err
+	}
+	if pageSize != 4096 {
+		return ErrBase
+	}
+	if err := s.db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE type='table'").Scan(&tables); err != nil {
+		return err
+	}
+	if tables == 0 {
+		initial := Root{Cluster: cluster, Version: Format}
+		initial.Digest = sha256.Sum256(nil)
+		raw, _ := binary.Append(nil, binary.BigEndian, initial)
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := tx.Exec(schema); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("INSERT INTO active VALUES(1,1,?)", raw); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	var raw []byte
+	if err := s.db.QueryRow("SELECT gen,root FROM active JOIN generations ON id=gen WHERE singleton=1").Scan(&s.head.id, &raw); err != nil {
+		return err
+	}
+	n, err := binary.Decode(raw, binary.BigEndian, &s.head.Root)
+	if err != nil || n != len(raw) || s.head.Count < 0 || s.head.Bytes < 0 {
+		return ErrCorrupt
+	}
+	if s.head.Cluster != cluster || s.head.Version != Format {
+		return ErrBase
+	}
+	return nil
+}
+
+func (s *Store) Close() error {
+	if !s.writer.TryLock() {
+		return ErrBusy
+	}
+	defer s.writer.Unlock()
+	s.mu.Lock()
+	if len(s.pins) != 0 {
+		s.mu.Unlock()
+		return ErrBusy
+	}
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	s.mu.Unlock()
+	return errors.Join(s.db.Close(), s.lock.Close())
+}
+
+func (s *Store) Current() Root {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.head.Root
+}
+
+// A batch has one owner. An error, including a failed write that the
+// caller ignores, poisons the entire private generation.
+type Batch struct {
+	store *Store
+	ctx   context.Context
+	id    int64
+	err   error
+}
+
+func (b *Batch) fail(err error) error {
+	if b.err == nil {
+		b.err = err
+	}
+	return b.err
+}
+
+// Update clones only the ordered reference index. Shared content and
+// retained older versions are never expanded into the new generation.
+func (s *Store) Update(ctx context.Context, base Root, next Position, fn func(*Batch) error) error {
+	return s.stage(ctx, base, next, nil, fn)
+}
+
+func (s *Store) stage(ctx context.Context, base Root, next Position, snapshot *Root, fn func(*Batch) error) error {
+	if !s.writer.TryLock() {
+		return ErrBusy
+	}
+	defer s.writer.Unlock()
+	pool := preparation
+	if snapshot != nil {
+		pool = apply
+	}
+	if !s.reserve(pool, workBytes, false) {
+		return ErrBusy
+	}
+	defer s.release(pool, workBytes)
+	s.mu.Lock()
+	old := s.head
+	s.mu.Unlock()
+	if base != old.Root || next.Index <= base.Index || next.Term == 0 || next.Term < base.Term || next.Sequence < base.Sequence {
+		return ErrBase
+	}
+	b := &Batch{store: s, ctx: ctx}
+	defer func() { b.err = ErrBase }()
+	if err := s.db.QueryRowContext(ctx, "INSERT INTO generations DEFAULT VALUES RETURNING id").Scan(&b.id); err != nil {
+		return err
+	}
+	if snapshot == nil {
+		if err := b.clone(old.id); err != nil {
+			return err
+		}
+	}
+	if err := fn(b); err != nil {
+		return err
+	}
+	if b.err != nil {
+		return b.err
+	}
+	g := generation{id: b.id, Root: Root{Cluster: base.Cluster, Version: Format, Position: next}}
+	if err := s.measure(ctx, &g); err != nil {
+		return err
+	}
+	if snapshot != nil && *snapshot != g.Root {
+		return ErrCorrupt
+	}
+	raw, _ := binary.Append(nil, binary.BigEndian, g.Root)
+	// A single autocommit statement moves the complete root including
+	// position, receipt and event indexes. No disk I/O under the pin lock.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	res, err := s.db.Exec("UPDATE active SET gen=?,root=? WHERE singleton=1 AND gen=?", b.id, raw, old.id)
+	if err != nil {
+		return err
+	}
+	changed, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed != 1 {
+		return ErrBase
+	}
+	s.mu.Lock()
+	s.head = g
+	s.mu.Unlock()
+	return nil
+}
+
+func (b *Batch) clone(from int64) error {
+	after := Key{}.bytes()
+	for {
+		res, err := b.store.db.ExecContext(b.ctx, `INSERT INTO facts SELECT ?,k,attr,object FROM facts
+            WHERE gen=? AND k>? ORDER BY k LIMIT ?`, b.id, from, after, batchSize)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil || n < batchSize {
+			return err
+		}
+		if err := b.store.db.QueryRowContext(b.ctx, "SELECT k FROM facts WHERE gen=? ORDER BY k DESC LIMIT 1", b.id).Scan(&after); err != nil {
+			return err
+		}
+	}
+}
+
+func (s *Store) measure(ctx context.Context, g *generation) error {
+	h := sha256.New()
+	var key Key
+	for {
+		row, _, err := s.next(ctx, g.id, key)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if row.Size > math.MaxInt64-g.Bytes {
+			return ErrCorrupt
+		}
+		g.Bytes += row.Size
+		g.Count++
+		binary.Write(h, binary.BigEndian, row)
+		key = row.Key
+	}
+	g.Digest = [32]byte(h.Sum(nil))
+	return nil
+}
+
+// Put streams exactly size bytes. No reader call is made from a SQL
+// transaction. Unlinked objects from failed writes are collected later.
+func (b *Batch) Put(k Key, attr, size int64, src io.Reader) error {
+	if b.err != nil {
+		return b.err
+	}
+	if size < 0 || !valid(k, attr) {
+		return b.fail(ErrCorrupt)
+	}
+	if !b.store.reserve(ingress, workBytes, false) {
+		return b.fail(ErrBusy)
+	}
+	defer b.store.release(ingress, workBytes)
+	id, err := b.put(size, src)
+	if err != nil {
+		return b.fail(err)
+	}
+	return b.bind(k, attr, id)
+}
+
+func (b *Batch) put(size int64, src io.Reader) (int64, error) {
+	db := b.store.db
+	var id int64
+	if err := db.QueryRowContext(b.ctx, "INSERT INTO objects(size) VALUES(?) RETURNING id", size).Scan(&id); err != nil {
+		return 0, err
+	}
+	h := sha256.New()
+	buf := make([]byte, min(size, PageSize))
+	for offset := int64(0); offset < size; {
+		if err := b.ctx.Err(); err != nil {
+			return 0, err
+		}
+		part := buf[:min(size-offset, PageSize)]
+		if _, err := io.ReadFull(src, part); err != nil {
+			return 0, err
+		}
+		h.Write(part)
+		if _, err := db.ExecContext(b.ctx, "INSERT INTO pages VALUES(?,?,?)", id, offset/PageSize, part); err != nil {
+			return 0, err
+		}
+		offset += int64(len(part))
+	}
+	sum := [32]byte(h.Sum(nil))
+	bucket := b.store.bucket(sum)
+	var candidate int64
+	for {
+		err := db.QueryRowContext(b.ctx, "SELECT id FROM objects WHERE bucket=? AND size=? AND id>? ORDER BY id LIMIT 1", bucket[:], size, candidate).Scan(&candidate)
+		if errors.Is(err, sql.ErrNoRows) {
+			break
+		}
+		if err != nil {
+			return 0, err
+		}
+		match, err := b.same(id, candidate, size)
+		if err != nil {
+			return 0, err
+		}
+		if match {
+			return candidate, nil
+		}
+	}
+	_, err := db.ExecContext(b.ctx, "UPDATE objects SET digest=?,bucket=? WHERE id=?", sum[:], bucket[:], id)
+	return id, err
+}
+
+func (b *Batch) same(id, candidate, size int64) (bool, error) {
+	for offset := int64(0); offset < size; {
+		var a, c []byte
+		err := b.store.db.QueryRowContext(b.ctx, `SELECT a.data,c.data FROM pages a JOIN pages c ON c.n=a.n
+            WHERE a.object=? AND c.object=? AND a.n=?`, id, candidate, offset/PageSize).Scan(&a, &c)
+		if err != nil {
+			return false, err
+		}
+		if int64(len(a)) != min(size-offset, PageSize) {
+			return false, ErrCorrupt
+		}
+		if !bytes.Equal(a, c) {
+			return false, nil
+		}
+		offset += int64(len(a))
+	}
+	return true, nil
+}
+
+func valid(k Key, attr int64) bool {
+	if k.Space < Configuration || k.Space > Piece {
+		return false
+	}
+	if k.Space == Log {
+		return k.Seq > 0 && k.Seq <= math.MaxInt64 && k.Ordinal == 0 && attr >= 0
+	}
+	return true
+}
+
+func (b *Batch) bind(k Key, attr, id int64) error {
+	_, err := b.store.db.ExecContext(b.ctx, `INSERT INTO facts VALUES(?,?,?,?)
+        ON CONFLICT(gen,k) DO UPDATE SET attr=excluded.attr,object=excluded.object`, b.id, k.bytes(), attr, id)
+	return b.fail(err)
+}
+
+// Link takes the current immutable value of source, even if source is
+// subsequently replaced or deleted in this batch.
+func (b *Batch) Link(k Key, attr int64, source Key) error {
+	if b.err != nil {
+		return b.err
+	}
+	if !valid(k, attr) {
+		return b.fail(ErrCorrupt)
+	}
+	var id int64
+	if err := b.store.db.QueryRowContext(b.ctx, "SELECT object FROM facts WHERE gen=? AND k=?", b.id, source.bytes()).Scan(&id); err != nil {
+		return b.fail(err)
+	}
+	return b.bind(k, attr, id)
+}
+
+func (b *Batch) Delete(k Key) error {
+	if b.err != nil {
+		return b.err
+	}
+	_, err := b.store.db.ExecContext(b.ctx, "DELETE FROM facts WHERE gen=? AND k=?", b.id, k.bytes())
+	return b.fail(err)
+}
