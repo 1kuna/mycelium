@@ -35,6 +35,16 @@ func statFields(pid int) ([]string, error) {
 }
 
 func procTable() ([]procInfo, error) {
+	return readProcTable(true)
+}
+
+// A non-dumpable child can have a root-owned /proc directory. Subreapers
+// select descendants by parentage and must see every link in the chain.
+func childTable() ([]procInfo, error) {
+	return readProcTable(false)
+}
+
+func readProcTable(ownUID bool) ([]procInfo, error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return nil, err
@@ -46,8 +56,10 @@ func procTable() ([]procInfo, error) {
 		if err != nil {
 			continue
 		}
-		if info, err := e.Info(); err != nil || int(info.Sys().(*syscall.Stat_t).Uid) != uid {
-			continue
+		if ownUID {
+			if info, err := e.Info(); err != nil || int(info.Sys().(*syscall.Stat_t).Uid) != uid {
+				continue
+			}
 		}
 		f, err := statFields(pid)
 		if err != nil {
@@ -130,9 +142,38 @@ func reapChild(pid int) {
 	}
 }
 
-// Keep orphans under the supervisor even after setsid and a double fork.
+// Keep orphans under this subreaper even after setsid and a double fork.
 func track() error {
 	return unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
+}
+
+// Pin the process before checking its identity from the scan.
+func signalDeviceProcess(pid int, birth string) error {
+	fd, err := unix.PidfdOpen(pid, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	if alive, err := sameProcess(pid, birth); err != nil || !alive {
+		return err
+	}
+	return unix.PidfdSendSignal(fd, unix.SIGTERM, nil, 0)
+}
+
+// After the launcher has collected its direct commands, wait for any
+// remaining children without sending further signals. This includes
+// checkpoint writers orphaned while their parent was shutting down.
+func waitForOrphans() {
+	for {
+		_, err := unix.Wait4(-1, nil, 0, nil)
+		if err == unix.ECHILD {
+			return
+		}
+		if err != nil && err != unix.EINTR {
+			fmt.Fprintln(os.Stderr, "mycelium runtime: wait for descendants:", err)
+			time.Sleep(capPeriod)
+		}
+	}
 }
 
 // Only the supervisor calls this, after waiting for its launcher. Its

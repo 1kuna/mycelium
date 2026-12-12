@@ -86,14 +86,7 @@ func (g *sessionGroup) scan() ([]int, error) {
 			}
 		}
 	}
-	for grew := true; grew; {
-		grew = false
-		for _, p := range table {
-			if !p.zombie && !in[p.pid] && in[p.ppid] {
-				in[p.pid], grew = true, true
-			}
-		}
-	}
+	includeDescendants(table, in)
 	known := map[int]string{}
 	var out []int
 	for _, p := range table {
@@ -104,6 +97,17 @@ func (g *sessionGroup) scan() ([]int, error) {
 	}
 	g.known = known
 	return out, nil
+}
+
+func includeDescendants(table []procInfo, in map[int]bool) {
+	for grew := true; grew; {
+		grew = false
+		for _, p := range table {
+			if !p.zombie && !in[p.pid] && in[p.ppid] {
+				in[p.pid], grew = true, true
+			}
+		}
+	}
 }
 
 func (g *sessionGroup) signal(sig syscall.Signal, pids []int) {

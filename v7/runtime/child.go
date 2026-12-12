@@ -449,8 +449,8 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 	if err != nil {
 		return 125, err
 	}
-	// Handled and dropped (never ignored, which members would inherit): only
-	// main receives the save request, and only through stdin.
+	// Handled and dropped (never ignored, which members would inherit).
+	// The supervisor sends save requests through stdin.
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 	input := bufio.NewReader(os.Stdin)
 	var status *os.File
@@ -498,24 +498,31 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 		started = append(started, r)
 		return r, nil
 	}
-	stopAll := func(sig syscall.Signal) {
+	killAll := func() {
 		for _, r := range started {
-			syscall.Kill(-r.cmd.Process.Pid, sig)
+			syscall.Kill(-r.cmd.Process.Pid, syscall.SIGKILL)
 		}
 	}
 	cooperative := p.hasDevice("xpu")
-	waitAll := func() {
-		for _, r := range started {
-			<-r.done
+	if cooperative {
+		// Keep even double-forked children under the launcher while main
+		// and sidecars are alive and may be waiting for them to save.
+		if err := track(); err != nil {
+			return 125, err
 		}
 	}
 	endAll := func() {
-		if cooperative {
-			stopAll(syscall.SIGTERM)
-			waitAll()
-		} else {
-			stopAll(syscall.SIGKILL)
+		if !cooperative {
+			killAll()
+			return
 		}
+		// Snapshot before the first TERM. A checkpoint writer spawned
+		// in response to the stop must be allowed to finish.
+		terminateChildren()
+		for _, r := range started {
+			<-r.done
+		}
+		waitForOrphans()
 	}
 	eof := make(chan struct{})
 	terms := make(chan struct{}, 1)
@@ -570,20 +577,15 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 			}
 		}(r)
 	}
-	for waiting := true; waiting; {
+wait:
+	for {
 		select {
 		case <-main.done:
-			waiting = false
+			break wait
 		case <-terms:
-			if cooperative {
-				stopAll(syscall.SIGTERM)
-			} else {
-				syscall.Kill(-main.cmd.Process.Pid, syscall.SIGTERM)
-			}
 		case c := <-sidecarExit:
 			cause = c
 			fmt.Fprintln(os.Stdout, "mycelium:", c)
-			syscall.Kill(-main.cmd.Process.Pid, syscall.SIGTERM)
 		case <-eof:
 			endAll()
 			if cooperative {
@@ -591,13 +593,18 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 			}
 			return report(launchStatus{Code: 137, Signaled: true, Cause: "supervisor gone"})
 		}
-	}
-	for _, r := range started[:len(started)-1] {
-		syscall.Kill(-r.cmd.Process.Pid, syscall.SIGTERM)
+		if cooperative {
+			// Stop together. A sidecar exiting during the stop is expected.
+			break wait
+		}
+		syscall.Kill(-main.cmd.Process.Pid, syscall.SIGTERM)
 	}
 	if cooperative {
-		waitAll()
+		endAll()
 	} else {
+		for _, r := range started[:len(started)-1] {
+			syscall.Kill(-r.cmd.Process.Pid, syscall.SIGTERM)
+		}
 		deadline := time.NewTimer(sidecarGrace)
 		defer deadline.Stop()
 	drain:
@@ -608,7 +615,7 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 				break drain
 			}
 		}
-		stopAll(syscall.SIGKILL)
+		killAll()
 	}
 	st := launchStatus{Code: exitCode(main.cmd.ProcessState), Cause: cause}
 	if cause != "" {

@@ -22,6 +22,142 @@ type reexecFixture struct {
 	Zombie  int
 }
 
+// A checkpoint writer started in response to TERM uses the default handler.
+// It must be able to finish, even if the save outlives the main process.
+func TestXPUStopAllowsCheckpointWriter(t *testing.T) {
+	for _, mode := range []string{"wait", "orphan"} {
+		t.Run(mode, func(t *testing.T) {
+			s := spec(t, `
+exec perl -e '
+	my $stopping = 0;
+	$SIG{TERM}=sub { $stopping = 1 };
+	open F, ">ready"; close F;
+	select(undef, undef, undef, 0.01) until $stopping;
+	$SIG{TERM}="DEFAULT";
+	my $writer=fork();
+	if ($writer==0) {
+		sleep 1;
+		open F, ">saved"; close F;
+		exit
+	}
+	waitpid($writer, 0) if $ENV{MODE} eq "wait";
+	exit 7;'`)
+			s.Env["MODE"] = mode
+			s.Devices = []contract.Device{{Platform: "xpu", Selector: "0"}}
+			p := start(t, New(Config{}), s)
+			waitFor(t, "checkpoint handler installed", func() bool {
+				_, err := os.Stat(filepath.Join(s.Dirs.Work, "ready"))
+				return err == nil
+			})
+			if err := p.Terminate(); err != nil {
+				t.Fatal(err)
+			}
+			if exit := waitExitOf(t, p, 10*time.Second); exit.Code != 7 || exit.Cause != nil {
+				t.Fatalf("cooperative stop: %+v", exit)
+			}
+			if _, err := os.Stat(filepath.Join(s.Dirs.Work, "saved")); err != nil {
+				t.Fatalf("checkpoint writer did not finish: %v", err)
+			}
+		})
+	}
+}
+
+// Main exits as soon as its detached child begins saving. The child
+// restores the default handler so a duplicate TERM interrupts the save.
+func TestXPUStopDoesNotInterruptSave(t *testing.T) {
+	s := spec(t, fmt.Sprintf(`
+exec perl -e 'use POSIX;
+	$SIG{TERM}=sub {
+		select(undef, undef, undef, 0.01) until -e "saving";
+		exit 7
+	};
+	if (fork()==0) {
+		POSIX::setsid() >= 0 or die "setsid: $!";
+		syscall(%d, %d, 0, 0, 0, 0) == 0 or die "prctl: $!";
+		my $stopping = 0;
+		$SIG{TERM}=sub { $stopping = 1 };
+		open F, ">child-ready"; print F "$$"; close F;
+		select(undef, undef, undef, 0.01) until $stopping;
+		$SIG{TERM}="DEFAULT";
+		open F, ">saving"; close F;
+		sleep 2;
+		open F, ">saved"; close F;
+		exit
+	}
+	sleep while 1;'`, unix.SYS_PRCTL, unix.PR_SET_DUMPABLE))
+	s.Devices = []contract.Device{{Platform: "xpu", Selector: "0"}}
+	p := start(t, New(Config{}), s)
+	waitDetached(t, s.Dirs.Work, "child")
+	if err := p.Terminate(); err != nil {
+		t.Fatal(err)
+	}
+	if exit := waitExitOf(t, p, 10*time.Second); exit.Code != 7 || exit.Cause != nil {
+		t.Fatalf("cooperative stop: %+v", exit)
+	}
+	if _, err := os.Stat(filepath.Join(s.Dirs.Work, "saved")); err != nil {
+		t.Fatalf("detached child's save was interrupted: %v", err)
+	}
+}
+
+func waitDetached(t *testing.T, dir, name string) {
+	t.Helper()
+	var child []int
+	waitFor(t, name+" detached child ready", func() bool {
+		child = readPids(t, filepath.Join(dir, name+"-ready"))
+		return len(child) == 1
+	})
+	fd, err := unix.PidfdOpen(child[0], 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		// Unblock only this child on a failed assertion.
+		unix.PidfdSendSignal(fd, unix.SIGTERM, nil, 0)
+		unix.Close(fd)
+	})
+}
+
+// Both main and a sidecar wait for their detached children to save.
+// No process can time out and make a missed signal look successful.
+func TestXPUExplicitStopReachesDetachedChild(t *testing.T) {
+	s := spec(t, `
+exec perl -e 'use POSIX;
+	my $name = $ENV{ROLE};
+	my $child;
+	$SIG{TERM}=sub {
+		waitpid($child, 0);
+		exit 1 unless -e "$name-saved";
+		open F, ">$name-finished"; close F;
+		exit 7
+	};
+	$child=fork();
+	if ($child==0) {
+		POSIX::setsid() >= 0 or die "setsid: $!";
+		$SIG{TERM}=sub { open F, ">$name-saved"; close F; exit };
+		open F, ">$name-ready"; print F "$$"; close F;
+	}
+	sleep while 1;'`)
+	s.Env["ROLE"] = "main"
+	s.Sidecars = []contract.Sidecar{{Name: "helper", Command: s.Command, Env: map[string]string{"ROLE": "helper"}}}
+	s.Devices = []contract.Device{{Platform: "xpu", Selector: "0"}}
+	p := start(t, New(Config{}), s)
+	names := []string{"main", "helper"}
+	for _, name := range names {
+		waitDetached(t, s.Dirs.Work, name)
+	}
+	if err := p.Terminate(); err != nil {
+		t.Fatal(err)
+	}
+	if exit := waitExitOf(t, p, 5*time.Second); exit.Code != 7 || exit.Cause != nil {
+		t.Fatalf("cooperative stop: %+v", exit)
+	}
+	for _, name := range names {
+		if _, err := os.Stat(filepath.Join(s.Dirs.Work, name+"-finished")); err != nil {
+			t.Errorf("%s did not observe its child saving: %v", name, err)
+		}
+	}
+}
+
 // The detached parent saves only after its child has also received TERM.
 // Waiting for just the first generation before signalling the next deadlocks.
 func TestDetachedXPUChildGetsTimeToExit(t *testing.T) {

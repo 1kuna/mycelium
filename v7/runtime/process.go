@@ -134,8 +134,8 @@ func (p *process) Done() <-chan contract.Exit {
 	return ch
 }
 
-// Terminate asks the attempt to save and exit: the supervisor relays it to
-// the main command, and the sidecars stop after main exits.
+// Terminate asks the attempt to save and exit. XPU members stop together.
+// Other attempts stop their sidecars after main exits.
 func (p *process) Terminate() error {
 	select {
 	case <-p.finished:
@@ -371,6 +371,27 @@ func (p *process) watch(wait func() error) {
 		<-p.drained
 	}
 	close(p.finished)
+}
+
+// Take one snapshot of this launcher's descendants, including members
+// that changed process group or session. Each row carries its birth identity.
+func terminateChildren() {
+	table, err := childTable()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "mycelium runtime: list XPU descendants:", err)
+		return
+	}
+	self := os.Getpid()
+	in := map[int]bool{self: true}
+	includeDescendants(table, in)
+	for _, p := range table {
+		if p.pid == self || !in[p.pid] {
+			continue
+		}
+		if err := signalDeviceProcess(p.pid, p.birth); err != nil && err != syscall.ESRCH {
+			fmt.Fprintln(os.Stderr, "mycelium runtime: signal XPU descendant:", err)
+		}
+	}
 }
 
 // Give every XPU descendant SIGTERM before waiting. A parent may need
