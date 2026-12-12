@@ -93,7 +93,9 @@ Commit first. On a development machine that sends gates to the fleet, set
 `git config --local mycelium.gate linux` once for the checkout and its
 worktrees. Both `scripts/gate.sh quick [BASE]` and `scripts/gate.sh full`
 then run on a Linux worker of either architecture. Quick computes its package
-selection locally. The command streams the run and returns its exit status.
+selection locally. Commit adapter changes before running either gate.
+The command streams the run and requires the verified `gate-result.txt`
+for the requested mode. Expired or missing results fail the gate.
 Use `MYCE_GATE=native` for a single native run, or set the Git option to
 `native` to restore local checks. Worker jobs always run their gates in place.
 
