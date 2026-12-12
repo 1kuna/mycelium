@@ -309,6 +309,13 @@ func TestScenarioWorker(t *testing.T) {
 			t.Fatal(err)
 		}
 		l.eventually("released", 20*time.Second, func() bool { return l.job(j.ID).ReleaseConfirmed })
+		reply, err := l.c.Cancel(l.ctx, j.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reply.Release == nil || *reply.Release != "confirmed" {
+			t.Fatalf("cancellation after release: %+v", reply)
+		}
 	})
 	t.Run("a sleep notice resumes the job on the other machine from its last save", func(t *testing.T) {
 		t.Parallel()
