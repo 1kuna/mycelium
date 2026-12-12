@@ -112,10 +112,22 @@ func TestCancelledProposalKeepsItsPlace(t *testing.T) {
 	if _, err := r.Wait(); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
+	// The uncommitted log alone would reject another writer. Run expiry
+	// and check ownership directly before delivering any append replies.
+	if err := n.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if n.queue.pending != r {
+		t.Fatal("cancellation released the pending proposal before commit")
+	}
+	pending(t, r)
 	if _, err := n.Write(t.Context(), n.LeaderTerm(), op, neverExecute); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("discarded an unresolved proposal: %v", err)
 	}
 	m.drain()
+	if n.queue.pending != nil || r.receipt.Operation != op {
+		t.Fatal("commit did not settle the cancelled proposal")
+	}
 	retry, err := n.Write(t.Context(), n.LeaderTerm(), op, neverExecute)
 	if err != nil {
 		t.Fatal(err)
@@ -146,6 +158,36 @@ func (m *network) holdReadAck() packet {
 	}
 	m.t.Fatal("missing read heartbeat response")
 	return packet{}
+}
+
+func TestReadIndexWaitsForLocalApply(t *testing.T) {
+	m := queueCluster(t)
+	n := m.campaign()
+	calls := 0
+	r, err := n.Read(t.Context(), n.LeaderTerm(), func(*store.Tx) ([]byte, error) {
+		calls++
+		return []byte("current"), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Hold the local apply watermark one entry behind the real quorum
+	// response. Draining the network leaves no second ReadState to retry.
+	committed := n.log.hard.Commit
+	n.applied = committed - 1
+	m.drain()
+	if r.readIndex != committed || calls != 0 {
+		t.Fatalf("read index %d, applied %d, callback calls %d", r.readIndex, n.applied, calls)
+	}
+	pending(t, r)
+	n.applied = committed
+	n.advanceRequest(nil)
+	if calls != 1 || n.queue.pending != nil {
+		t.Fatal("catching up did not complete the waiting read exactly once")
+	}
+	if result, err := r.Wait(); err != nil || string(result.Value) != "current" {
+		t.Fatalf("read after apply: %+v %v", result, err)
+	}
 }
 
 func TestReadIndexFreshness(t *testing.T) {
