@@ -52,6 +52,12 @@ func pageCount(tls *libc.TLS, ctx uintptr, _ int32, _ uintptr) {
 
 func TestBridgeLegacyPageReads(t *testing.T) {
 	d := batchDB(t, filepath.Join(t.TempDir(), "source.db"), time.Unix(100, 0))
+	// Keep the overflow pages in the WAL. After checkpoint SQLite may
+	// bypass the pager entirely with direct file reads, invisible to
+	// both cache counters.
+	if _, err := d.w.Exec("PRAGMA wal_autocheckpoint=0"); err != nil {
+		t.Fatal(err)
+	}
 	manifest := outputManifest(7)
 	if _, err := d.w.Exec("INSERT INTO jobs(id,data) VALUES('child',?)", manifest); err != nil {
 		t.Fatal(err)
