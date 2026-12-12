@@ -140,7 +140,21 @@ func (p *pass) placementRoutes(j *job) []*route {
 	for _, m := range p.machines {
 		for vi := range j.v.Variants {
 			r := p.routeNow(j, vi, m)
-			if r.open() && !r.fits {
+			// A running lease can return capacity. When every account is
+			// withheld, even the last running job exiting cannot clear it.
+			if r.jobSlot && r.ruled == "" && len(m.v.Sample.DarwinJobsUnavailable) >= m.v.Inventory.DarwinJobSlots &&
+				(r.block == nil || r.block.Code == contract.ReasonWaitingForRoom) {
+				by := m.v.Sample.DarwinRepair.RetryAt
+				if by.IsZero() {
+					by = p.now.Add(contract.DarwinRepairInterval)
+				}
+				b := p.reason(contract.ReasonDarwinRepair, m.v.ID, &by, m.v.DarwinCleanupDetail())
+				if next := m.v.DarwinCleanupNext(); next != "" {
+					b = p.reason(contract.ReasonDarwinJobCleanup, m.v.ID, nil, b.Detail)
+					b.Next = next
+				}
+				r.block = &b
+			} else if r.open() && !r.fits {
 				p.forecast(r)
 			}
 			out = append(out, r)

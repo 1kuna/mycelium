@@ -276,6 +276,31 @@ def _json_default(value: Any) -> str:
     raise TypeError(f"cannot encode {type(value).__name__} as JSON")
 
 
+def _wait_notice(job: Mapping[str, Any]) -> str:
+    def describe(hold):
+        text = f"{hold['code']} (owner {hold['owner']})"
+        if hold.get("scope"):
+            text += f" on {hold['scope']}"
+        text += f": {hold['detail']}"
+        if hold.get("deadline"):
+            text += f" by {hold['deadline']}"
+        return f"{text}; next: {hold['next']}"
+
+    parts = []
+    if (hold := job.get("hold")) and hold.get("code"):
+        parts.append(describe(hold))
+    for group in job.get("piece_holds", []):
+        parts.append(f"{group['count']} piece(s): {describe(group['hold'])}")
+    return ". ".join(parts)
+
+
+def _report_wait(job, previous):
+    notice = _wait_notice(job)
+    if notice and notice != previous:
+        print(f"{job['id']} {job['state']}. {notice}", file=sys.stderr)
+    return notice
+
+
 def _job_reply(reply: Any) -> dict[str, Any]:
     if not isinstance(reply, dict) or any(
             not isinstance(reply.get(field), str) or not reply[field]
@@ -1346,7 +1371,7 @@ class Client:
         pending = dict.fromkeys(ids)
         if len(pending) > 256:
             raise ValueError("wait accepts at most 256 distinct job IDs")
-        jobs, results = {}, {}
+        jobs, results, notices = {}, {}, {}
         owner_end = None if timeout is None or timeout == math.inf else self._clock.monotonic() + timeout
         end = owner_end
         recovery = _QueueRecovery(self._clock, self._jitter)
@@ -1357,7 +1382,7 @@ class Client:
             if job is None:
                 return TimeoutError(f"timed out waiting for job {job_id}; status unavailable; job was not cancelled")
             fallback = "waiting for a hypha to take this job" if job["state"] == "queued" else "still in progress"
-            reason = job.get("reason") or fallback
+            reason = _wait_notice(job) or job.get("reason") or fallback
             return TimeoutError(f"timed out waiting for job {job['id']}; job is still {job['state']}: {reason}")
 
         def refresh_deadline():
@@ -1392,6 +1417,7 @@ class Client:
                     if "spec" not in row and "spec" in jobs.get(original, {}):
                         row["spec"] = jobs[original]["spec"]
                     jobs[original] = row
+                    notices[row["id"]] = _report_wait(row, notices.get(row["id"]))
                 refresh_deadline()
                 for original, row in zip(batch, observations):
                     observed = row
@@ -1440,6 +1466,7 @@ class Client:
         if after < 0:
             raise ValueError("after must be nonnegative")
         path = f"/api/jobs/{quote(job_id, safe='')}/logs"
+        notice = None
         pace = Pace(self.poll_interval or 0, self._jitter)
         while True:
             started = self._clock.monotonic()
@@ -1451,7 +1478,9 @@ class Client:
                 continue
             if not follow:
                 return
-            if self._read_job(job_id, wait=True)["state"] in TERMINAL:
+            job = self._read_job(job_id, wait=True)
+            notice = _report_wait(job, notice)
+            if job["state"] in TERMINAL:
                 follow = False
                 continue
             pace.observe(self._clock.monotonic() - started, bool(chunks))

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/smoketest"
@@ -192,6 +193,43 @@ func runCLI(t *testing.T, url, stdin string, args ...string) (string, string, in
 	var out, errOut bytes.Buffer
 	code := Main(args, strings.NewReader(stdin), &out, &errOut)
 	return out.String(), errOut.String(), code
+}
+
+func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
+	deadline := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	for _, reason := range []contract.Reason{
+		{Code: contract.ReasonDarwinRepair, Owner: contract.OwnerMycelium, By: &deadline},
+		{Code: contract.ReasonDarwinJobCleanup, Owner: contract.OwnerOperator},
+		{Code: contract.ReasonCantRunAnywhere, Owner: contract.OwnerYou},
+	} {
+		reason.Detail, reason.Next, reason.Machine = "fixture detail", "fixture action", "fixture scope"
+		h := reason.Hold()
+		want := h.Code + " (owner " + string(h.Owner) + ") on fixture scope: fixture detail"
+		if h.Deadline != nil {
+			want += " by 2026-01-02T03:04:05Z"
+		}
+		want += "; next: fixture action"
+		for _, args := range [][]string{{"status", jobID}, {"status"}, {"health"}, {"wait", jobID}, {"run", "--wait", "--", "true"}, {"logs", "--follow", jobID}} {
+			t.Run(reason.Code+"/"+strings.Join(args, " "), func(t *testing.T) {
+				f, url := newFake(t)
+				f.add(contract.Job{ID: jobID, State: contract.StateQueued, Hold: h})
+				f.status.Jobs = []contract.CompactJob{{ID: jobID, State: contract.StateQueued, Hold: h}}
+				f.health.Waiting = []contract.WaitState{{ID: jobID, State: contract.StateQueued, Hold: h}}
+				shown := false
+				f.finish = func(j *contract.Job) {
+					if shown {
+						j.State, j.Hold = contract.StateSucceeded, nil
+						return
+					}
+					j.Hold, shown = h, true
+				}
+				out, diagnostic, code := runCLI(t, url, "", args...)
+				if code != 0 || !strings.Contains(out+diagnostic, want) || args[0] == "logs" && out != "" {
+					t.Fatalf("exit %d: %q %q, want %q", code, out, diagnostic, want)
+				}
+			})
+		}
+	}
 }
 
 func TestWaitStallIsNotAJobFailure(t *testing.T) {

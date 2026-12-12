@@ -122,6 +122,8 @@ const webhookTimeout = 10 * time.Second
 
 // webhookEvent is the completion payload.
 type webhookEvent struct {
+	Hold            *contract.Hold        `json:"hold,omitempty"`
+	PieceHolds      []contract.PieceHold  `json:"piece_holds,omitempty"`
 	ID              string                `json:"delivery_id"`
 	Event           string                `json:"event"`
 	JobID           string                `json:"job_id"`

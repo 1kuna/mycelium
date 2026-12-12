@@ -9,8 +9,7 @@ import (
 	"mycelium/v7/contract"
 )
 
-// Job is one job's stored facts. Reasons, status and estimates are never
-// stored; they are computed when asked.
+// Job stores facts, including the final wait diagnosis of an expired job.
 type Job struct {
 	ID           string            `json:"id"`
 	Spec         contract.Spec     `json:"spec"` // folded and validated; no Advanced
@@ -60,11 +59,13 @@ type Job struct {
 	// CancelAcked is when a cancel first reached this job after it had
 	// already finished: the job stays as it finished, and every cancel-ack
 	// echoes this time (r6.77's acknowledged_at). Nothing else reads it.
-	CancelAcked *time.Time      `json:"cancel_acked_at,omitempty"`
-	ExitCode    *int            `json:"exit_code,omitempty"`
-	Cause       *contract.Cause `json:"cause,omitempty"`
-	Reason      string          `json:"reason,omitempty"` // terminal or cancellation text
-	Diagnostic  string          `json:"diagnostic_code,omitempty"`
+	CancelAcked *time.Time           `json:"cancel_acked_at,omitempty"`
+	ExitCode    *int                 `json:"exit_code,omitempty"`
+	Cause       *contract.Cause      `json:"cause,omitempty"`
+	Reason      string               `json:"reason,omitempty"` // terminal or cancellation text
+	Diagnostic  string               `json:"diagnostic_code,omitempty"`
+	LastHold    *contract.Hold       `json:"last_hold,omitempty"`
+	PieceHolds  []contract.PieceHold `json:"piece_holds,omitempty"`
 
 	Outputs    contract.FileManifest     `json:"outputs,omitempty"`
 	Checkpoint *Checkpoint               `json:"checkpoint,omitempty"` // newest accepted generation

@@ -23,10 +23,10 @@ func TestStatusDistinguishesPauseFromPlacement(t *testing.T) {
 	}
 	at, _, ok := strings.Cut(strings.TrimPrefix(diagnostic, "client time "), " · ")
 	observed, err := time.Parse(time.RFC3339, at)
-	if !ok || err != nil || diagnostic != "client time "+at+" · starts 0 · owner you\n" {
+	if !ok || err != nil || diagnostic != "client time "+at+" · starts 0 · owner consumer\n" {
 		t.Fatalf("missing observation or owner action: %s", diagnostic)
 	}
-	if line := waitLine(contract.WaitState{ID: j.ID, State: j.State, Reason: j.Hold.Kind}); !strings.Contains(line, "myce status demo") {
+	if line := waitLine(contract.WaitState{ID: j.ID, State: j.State, Hold: j.Hold}); !strings.Contains(line, "myce resume demo") {
 		t.Fatalf("paused wait: %s", line)
 	}
 	if _, diagnostic, code := runCLI(t, url, "", "status", j.ID, "--json"); code != 0 || diagnostic != "" {

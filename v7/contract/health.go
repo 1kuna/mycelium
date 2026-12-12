@@ -1,16 +1,49 @@
 package contract
 
-import "time"
+import (
+	"fmt"
+	"time"
+)
 
 const CapacityWindow = 24 * time.Hour
 
 const (
-	CapacityDisk    = "storage_floor"
-	CapacityMemory  = "memory"
-	CapacityOwner   = "owner_busy"
-	CapacityVariant = "missing_variant"
-	CapacityPin     = "restrictive_pin"
+	CapacityDarwinCleanup = ReasonDarwinJobCleanup
+	CapacityDisk          = "storage_floor"
+	CapacityMemory        = "memory"
+	CapacityOwner         = "owner_busy"
+	CapacityVariant       = "missing_variant"
+	CapacityPin           = "restrictive_pin"
 )
+
+// Keep helper output, paths and account names out of all shared views.
+func (m MachineView) DarwinCleanupDetail() string {
+	n := len(m.Sample.DarwinJobsUnavailable)
+	if n == 0 {
+		return ""
+	}
+	detail := fmt.Sprintf("plain macOS job accounts withheld for cleanup (%d of %d)", n, m.Inventory.DarwinJobSlots)
+	switch m.Sample.DarwinRepair.Operation {
+	case "delete":
+		return detail + ": account deletion failed"
+	case "repair":
+		return detail + ": account repair failed"
+	}
+	return detail
+}
+
+func (m MachineView) DarwinCleanupNext() string {
+	if !m.Sample.DarwinRepair.Repeated {
+		return ""
+	}
+	switch m.Sample.DarwinRepair.Operation {
+	case "delete":
+		return "check the worker log and review macOS privacy permissions for account deletion"
+	case "repair":
+		return "check the worker log for recurring account repair errors"
+	}
+	return ""
+}
 
 // CapacityAction is a route that could start in isolation after this change.
 // Bytes is the additional headroom that route needs.
@@ -37,6 +70,7 @@ type CapacityMiss struct {
 }
 
 type HealthReport struct {
+	Waiting  []WaitState      `json:"waiting,omitempty"`
 	From     time.Time        `json:"from"`
 	Now      time.Time        `json:"now"`
 	Project  string           `json:"project,omitempty"`

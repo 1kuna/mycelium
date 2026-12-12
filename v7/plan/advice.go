@@ -41,7 +41,7 @@ func (p *pass) advise() map[*machine]map[string]contract.IdleSlot {
 	for _, j := range p.order {
 		reason := p.out.Reasons[j.v.ID]
 		switch reason.Code {
-		case contract.ReasonCantRunAnywhere, contract.ReasonWaitingForRoom, contract.ReasonBehindHigher,
+		case contract.ReasonCantRunAnywhere, contract.ReasonWaitingForRoom, contract.ReasonDarwinJobCleanup, contract.ReasonDarwinRepair, contract.ReasonBehindHigher,
 			contract.ReasonMachineSilent, contract.ReasonMemoryReading, contract.ReasonMachineOff, contract.ReasonOwnerBusy, contract.ReasonFasterElsewhere:
 		default:
 			continue

@@ -341,6 +341,31 @@ class ExtensionClientTests(unittest.TestCase):
                 cancel.assert_not_called()
                 self.assertEqual(job["state"], "queued")
 
+    def test_wait_and_log_follow_render_identical_holds(self):
+        for code, owner in (("darwin_job_repair", "mycelium"), ("darwin_job_cleanup", "operator"),
+                            ("cant_run_anywhere", "consumer")):
+            client = Client(token="fixture")
+            client._clock = Clock()
+            deadline = "2026-01-02T03:04:05Z" if owner == "mycelium" else None
+            hold = dict(code=code, owner=owner, detail="fixture detail", next="fixture action",
+                        deadline=deadline, scope="fixture scope")
+            job = dict(id="example", state="queued", hold=hold)
+            want = f"{code} (owner {owner}) on fixture scope: fixture detail"
+            if deadline:
+                want += f" by {deadline}"
+            want += "; next: fixture action"
+            with patch.object(client, "_wait_batch", side_effect=pending_long_poll(client._clock, job)), \
+                 patch("sys.stderr", new_callable=io.StringIO) as err:
+                with self.assertRaises(TimeoutError) as caught:
+                    client.wait(job["id"], timeout=1)
+                self.assertIn(want, str(caught.exception))
+                self.assertEqual(err.getvalue(), f"example queued. {want}\n")
+            parent = dict(id="example", state="queued", piece_holds=[dict(count=2, hold=hold)])
+            with patch.object(client, "_read_job", side_effect=[job, job, parent, dict(id="example", state="succeeded")]), \
+                 patch.object(client, "_call", return_value=[]), patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(list(client.logs(job["id"], follow=True)), [])
+                self.assertEqual(err.getvalue(), f"example queued. {want}\nexample queued. 2 piece(s): {want}\n")
+
     def test_wait_timeout_for_running_job_does_not_claim_waiting_for_hypha(self):
         client = Client(token="fixture")
         job = {"id": "12345678abcdef", "state": "running"}

@@ -94,6 +94,9 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 		fmt.Fprintf(&text, "Webhook delivery retrying after failure (%d submission, %d completion).\n",
 			w.SubmissionRetrying, w.CompletionRetrying)
 	}
+	for _, w := range report.Waiting {
+		fmt.Fprintln(&text, waitLine(w))
+	}
 	for _, m := range report.Machines {
 		if report.Project == "" {
 			fmt.Fprintf(&text, "\n%s  idle slot-hours %.2f defect / %.2f opportunity / %.2f legitimate\n",
@@ -114,7 +117,7 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 			}
 		}
 		if len(m.Actions) == 0 {
-			fmt.Fprintln(&text, "  No action identified for current waiting jobs.")
+			fmt.Fprintln(&text, "  No single capacity change would admit a waiting job here.")
 		}
 		for _, cause := range slices.Sorted(maps.Keys(m.Missed)) {
 			fmt.Fprintf(&text, "  %d %s blocked by %s in this window.\n", m.Missed[cause], plural(m.Missed[cause], "job"), strings.ReplaceAll(cause, "_", " "))

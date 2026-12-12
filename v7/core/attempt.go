@@ -407,6 +407,12 @@ func (q *Queue) settleParent(w *txn, id string) {
 		for _, finding := range slices.Sorted(maps.Keys(out.findings)) {
 			reason += "; " + finding
 		}
+		index := map[holdKey]int{}
+		for _, key := range failed {
+			if h := out.ends[key].hold; h != nil {
+				p.PieceHolds = groupHold(p.PieceHolds, index, *h)
+			}
+		}
 		q.finish(w, p, contract.StateFailed, "pieces_failed", reason)
 	}
 }
@@ -442,6 +448,7 @@ type accepted struct {
 
 // pieceEnd is how one finished piece ended.
 type pieceEnd struct {
+	hold      *contract.Hold
 	exec      contract.AttemptRef
 	state     contract.JobState
 	cancelled bool
@@ -471,7 +478,7 @@ func (a *accepted) count(c *store.Job) {
 	}
 	a.done[c.ID] = true
 	a.ran = a.ran || c.Attempt > 0
-	end := pieceEnd{exec: contract.AttemptRef{Job: c.ID, Attempt: c.Attempt}, state: c.State, cancelled: c.CancelledAt != nil}
+	end := pieceEnd{hold: c.LastHold, exec: contract.AttemptRef{Job: c.ID, Attempt: c.Attempt}, state: c.State, cancelled: c.CancelledAt != nil}
 	if c.FinishedAt != nil {
 		end.at = *c.FinishedAt
 	}

@@ -66,14 +66,16 @@ Test a restore before declaring `resumable`. A resume stays on the target that w
 
 ## 6. Wait
 
-With `--notify TARGET`, hand back the IDs and let completion wake the project once all pieces settle. Deduplicate by `delivery_id`. For interactive work use `myce wait JOB_ID`, which exits 1 on failure or cancellation.
+With `--notify TARGET`, hand back the IDs and let completion wake the project once all pieces settle. Deduplicate by `delivery_id`. If `give_up_at` expires, the completion retains the last hold. Resolve it before retrying. For interactive work use `myce wait JOB_ID`, which exits 1 on failure or cancellation.
 
 ## 7. Read why a job waits or stopped
 
 **Before relaying a delay, run `myce status JOB_ID` again.** Quote the ID, client time, state, start count and current reason. A granted attempt can fail to start. Read `--json` for `hold`, `execution_cause` and `portability`, or `--history` for past attempts.
 
+Wait, attached runs, log followers, Python waits and health show the same `hold` with `code`, `owner`, `detail`, `next` and `deadline`. Parents group identical child holds by count in `piece_holds`.
+
 - **Paused** work stays paused until `myce resume JOB_ID` or the pause expires. For `needs_you`, fix what `hold.detail` names and read `myce logs JOB_ID` before resuming.
-- **Queued** work is alive: keep its ID and key, resubmit nothing, and act only when `hold.owner` is you.
+- **Queued** work is alive: keep its ID and key, resubmit nothing, and follow `hold.next` for `consumer` holds. For `mycelium`, wait for automatic action by `deadline`. Send `operator` holds to the operator with the job ID. Repeated macOS account repair failures need investigation and have no forecast.
 - **Environment build failed** before the first attempt? Read the finding and installer exit in `myce status JOB_ID`, then the installer output in `myce logs JOB_ID` if logging is enabled.
 - **Failed** work: do the `next:` line `myce status JOB_ID` prints. A launch refused for a cause in your job (save, input, lock, working folder) fails it. With logging enabled, the log ends `mycelium: launch refused (CODE): ERROR`.
 

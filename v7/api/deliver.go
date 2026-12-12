@@ -268,6 +268,7 @@ func (d *deliverer) pass(ctx context.Context) (time.Time, error) {
 		event := webhookEvent{ID: "job-completion/" + job.ID, Event: contract.EventCompleted, JobID: job.ID,
 			State: string(job.State), FinishedAt: job.FinishedAt, ResultReference: job.OutputRefs}
 		if job.State == contract.StateFailed {
+			event.Hold, event.PieceHolds = job.Hold, job.PieceHolds
 			event.DiagnosticCode, event.Reason, event.Next = job.DiagnosticCode, job.Reason, job.FailureAction()
 		}
 		hooks[key] = webhook{receiverKey: key, id: job.ID, payload: event, expires: completion.Expires, outcome: completion.Outcome}

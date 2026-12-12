@@ -25,8 +25,12 @@ var idleWords = map[contract.JobState]string{
 
 // jobReason is the job's one current reason and its owner's next action.
 func jobReason(j contract.Job) (reason, next string) {
-	if h := j.Hold; h != nil && (j.State == contract.StateQueued || j.State == contract.StatePaused) {
-		return cmpOr(h.Reason, strings.ReplaceAll(h.Kind, "_", " ")), h.Next
+	if h := j.Hold; h != nil {
+		reason = cmpOr(h.Summary(), strings.ReplaceAll(h.Kind, "_", " "))
+		if j.State.Terminal() {
+			reason = clauses(". ", j.Reason, "Last wait: "+reason)
+		}
+		return reason, h.Next
 	}
 	if j.Reason != "" {
 		return j.Reason, ""
@@ -61,16 +65,15 @@ func statusLine(j contract.Job) string {
 		c != nil && c.Operation == "environment" && c.DetailCode != "" && !strings.Contains(reason, c.DetailCode) {
 		environment = clauses(". ", environment, fmt.Sprintf("Environment failure (%s): %s", c.DetailCode, oneLine(c.Reason)))
 	}
-	return clauses(". ", head, clauses("; next: ", oneLine(reason), oneLine(next)), environment, strings.Join(j.VariantAdvice, " "))
+	parts := []string{head, clauses("; next: ", oneLine(reason), oneLine(next))}
+	for _, group := range j.PieceHolds {
+		parts = append(parts, fmt.Sprintf("%d %s: %s; next: %s", group.Count, plural(group.Count, "piece"), oneLine(group.Hold.Summary()), oneLine(group.Hold.Next)))
+	}
+	return clauses(". ", append(parts, environment, strings.Join(j.VariantAdvice, " "))...)
 }
 
 func waitLine(s contract.WaitState) string {
-	line := s.ID + " " + statusLine(contract.Job{ID: s.ID, State: s.State, Reason: s.Reason, VariantAdvice: s.VariantAdvice})
-	owner, _ := contract.ReasonOwner(s.Reason)
-	if s.State == contract.StatePaused || s.State == contract.StateQueued && owner != "" && owner != contract.OwnerMycelium {
-		line += ". Check myce status " + s.ID + " for the hold and next action"
-	}
-	return line
+	return s.ID + " " + statusLine(contract.Job{ID: s.ID, State: s.State, Reason: s.Reason, Hold: s.Hold, PieceHolds: s.PieceHolds, VariantAdvice: s.VariantAdvice})
 }
 
 // Delay reports need the time of this read and the number of actual starts.
@@ -162,7 +165,7 @@ func fleetSummary(s contract.CompactStatus) (state, sentence, next string) {
 		}
 	}
 	for _, j := range append(slices.Clone(s.Jobs), s.Paused...) {
-		if j.Next != "" {
+		if j.Next != "" && (j.Hold == nil || j.Hold.Owner != contract.OwnerMycelium) {
 			attention("job "+j.ID+" "+string(j.State)+": "+j.Reason, j.Next)
 		}
 	}

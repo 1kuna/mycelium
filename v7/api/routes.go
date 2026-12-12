@@ -1,7 +1,6 @@
 package api
 
 import (
-	"cmp"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -150,26 +149,15 @@ func (s *server) job(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Query().Get("view") == "wait" && !j.State.Terminal() {
 		reply(w, struct {
-			ID     string            `json:"id"`
-			State  contract.JobState `json:"state"`
-			Reason string            `json:"reason,omitempty"`
-		}{j.ID, j.State, waitReason(j)})
+			ID         string               `json:"id"`
+			State      contract.JobState    `json:"state"`
+			Reason     string               `json:"reason,omitempty"`
+			Hold       *contract.Hold       `json:"hold,omitempty"`
+			PieceHolds []contract.PieceHold `json:"piece_holds,omitempty"`
+		}{j.ID, j.State, j.Reason, j.Hold, j.PieceHolds})
 		return
 	}
 	reply(w, publicJob(j))
-}
-
-// waitReason is the one-line reason a waiting caller prints: the hold's
-// reason and its next action, as r6.77's wait view did.
-func waitReason(j contract.Job) string {
-	if j.Hold == nil {
-		return j.Reason
-	}
-	text := cmp.Or(j.Hold.Reason, j.Hold.Kind)
-	if j.Hold.Next != "" {
-		text += "; next: " + j.Hold.Next
-	}
-	return text
 }
 
 func (s *server) ledger(w http.ResponseWriter, r *http.Request) {

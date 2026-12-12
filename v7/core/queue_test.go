@@ -10,10 +10,12 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -884,7 +886,151 @@ func TestDarwinJobAccountRefusalDoesNotChargeTheJob(t *testing.T) {
 	}
 }
 
-func TestDarwinJobAccountReleasedBeforeResultUploadCompletes(t *testing.T) {
+func TestWaitRecordAcrossSurfaces(t *testing.T) {
+	for _, tc := range []struct {
+		code  string
+		owner contract.Owner
+	}{
+		{contract.ReasonDarwinRepair, contract.OwnerMycelium},
+		{contract.ReasonDarwinJobCleanup, contract.OwnerOperator},
+		{contract.ReasonCantRunAnywhere, contract.OwnerYou},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			e := darwinEnv(t)
+			type completion struct {
+				ID         string `json:"job_id"`
+				Hold       *contract.Hold
+				PieceHolds []contract.PieceHold `json:"piece_holds"`
+				Next       string
+			}
+			events := make(chan completion, 2)
+			receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var event completion
+				if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
+					t.Error(err)
+				}
+				events <- event
+			}))
+			defer receiver.Close()
+			if err := e.q.SetReceiver(e.ctx, "p", "fixture", contract.Receiver{URL: receiver.URL}); err != nil {
+				t.Fatal(err)
+			}
+			submit := func(s contract.Spec) contract.Job {
+				s.Advanced = &contract.Advanced{GiveUpAt: tptr(t0.Add(time.Minute))}
+				j, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s, NotifyTarget: "fixture"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return j
+			}
+			single, parent := submit(spec("single")), submit(fanOutSpec())
+			inv := inventory
+			sample := contract.Sample{At: t0, FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}}
+			if tc.owner != contract.OwnerYou {
+				inv.Kind.OS, inv.Kind.Arch, inv.DarwinJobSlots = "darwin", "arm64", 1
+				sample.DarwinJobsUnavailable = []contract.AttemptRef{{}}
+				sample.DarwinRepair = contract.DarwinRepair{Operation: "delete", Repeated: tc.owner == contract.OwnerOperator, RetryAt: t0.Add(time.Hour)}
+			}
+			if _, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "fixture", Session: "s1", Inventory: &inv, Sample: sample}); err != nil {
+				t.Fatal(err)
+			}
+			e.tick()
+			want := e.job(single.ID).Hold
+			if want == nil || want.Code != tc.code || want.Owner != tc.owner || want.Detail == "" || want.Next == "" ||
+				(want.Deadline != nil) != (tc.owner == contract.OwnerMycelium) {
+				t.Fatalf("invalid diagnosis: %+v", want)
+			}
+			pieces := []contract.PieceHold{{Count: 2, Hold: *want}}
+			check := func(surface, id string, h *contract.Hold, groups []contract.PieceHold) {
+				t.Helper()
+				if id == parent.ID {
+					if !reflect.DeepEqual(groups, pieces) {
+						t.Errorf("%s parent: %+v, want %+v", surface, groups, pieces)
+					}
+				} else if !reflect.DeepEqual(h, want) {
+					t.Errorf("%s %s: %+v, want %+v", surface, id, h, want)
+				}
+			}
+			srv := httptest.NewServer(api.Handler(e.q, e.blobs, api.Options{Token: "fixture"}))
+			defer srv.Close()
+			c, err := client.New(client.Config{Queue: srv.URL, Token: "fixture"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids := append([]string{single.ID, parent.ID}, parent.FanOut.Children...)
+			for _, id := range ids {
+				for _, view := range []string{"status", "wait"} {
+					j, err := c.Job(e.ctx, id, view)
+					if err != nil {
+						t.Fatal(err)
+					}
+					check(view, id, j.Hold, j.PieceHolds)
+				}
+			}
+			batch, err := c.Wait(e.ctx, contract.WaitRequest{IDs: ids})
+			if err != nil || len(batch.Jobs) != len(ids) {
+				t.Fatalf("batch: %+v %v", batch, err)
+			}
+			for _, row := range batch.Jobs {
+				check("batch", row.ID, row.Hold, row.PieceHolds)
+			}
+			var fleet contract.CompactStatus
+			if err := c.Call(e.ctx, "GET", "/api/status", nil, &fleet); err != nil {
+				t.Fatal(err)
+			}
+			if len(fleet.Jobs) != len(ids) || tc.owner == contract.OwnerOperator && !strings.HasPrefix(fleet.Detail, "attention:") {
+				t.Fatalf("fleet: %+v", fleet)
+			}
+			for _, row := range fleet.Jobs {
+				check("fleet", row.ID, row.Hold, row.PieceHolds)
+			}
+			if tc.owner != contract.OwnerYou && !strings.Contains(fleet.Machines[0].Detail, want.Detail) {
+				t.Errorf("fleet machine lost the cleanup diagnosis: %+v", fleet.Machines)
+			}
+			var health contract.HealthReport
+			if err := c.Call(e.ctx, "GET", "/api/health", nil, &health); err != nil {
+				t.Fatal(err)
+			}
+			if len(health.Waiting) != len(ids) {
+				t.Fatalf("health: %+v", health)
+			}
+			for _, row := range health.Waiting {
+				check("health", row.ID, row.Hold, row.PieceHolds)
+			}
+			e.clock.Advance(time.Minute)
+			e.tick()
+			e.reopen()
+			ctx, cancel := context.WithTimeout(e.ctx, 5*time.Second)
+			done := make(chan error, 1)
+			allow := []string{receiver.Listener.Addr().(*net.TCPAddr).IP.String()}
+			go func() { done <- api.Deliver(ctx, e.q, "", allow, e.clock) }()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			}()
+			seen := map[string]bool{}
+			for range 2 {
+				select {
+				case event := <-events:
+					check("completion", event.ID, event.Hold, event.PieceHolds)
+					if event.ID == single.ID && event.Next != want.Next || strings.Contains(event.Next, "resubmit") {
+						t.Errorf("completion action: %s", event.Next)
+					}
+					seen[event.ID] = true
+				case <-ctx.Done():
+					t.Fatal("missing completion", seen)
+				}
+			}
+			if !seen[single.ID] || !seen[parent.ID] {
+				t.Fatalf("completions: %v", seen)
+			}
+		})
+	}
+}
+
+func darwinEnv(t *testing.T) *env {
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
@@ -893,6 +1039,11 @@ func TestDarwinJobAccountReleasedBeforeResultUploadCompletes(t *testing.T) {
 		return variants, err
 	}
 	e.reopen()
+	return e
+}
+
+func TestDarwinJobAccountReleasedBeforeResultUploadCompletes(t *testing.T) {
+	e := darwinEnv(t)
 	inv := inventory
 	inv.Kind.OS, inv.Kind.Arch = "darwin", "arm64"
 	inv.DarwinJobSlots = 1

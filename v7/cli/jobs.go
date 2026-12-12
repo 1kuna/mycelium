@@ -99,6 +99,11 @@ func status(ctx context.Context, s stdio, args []string) error {
 		}
 	}
 	_, err = fmt.Fprintf(s.out, "next: %s\n", next)
+	for _, j := range append(view.Jobs, view.Paused...) {
+		if err == nil && (j.Hold != nil || len(j.PieceHolds) > 0) {
+			_, err = fmt.Fprintln(s.out, waitLine(contract.WaitState{ID: j.ID, State: j.State, Reason: j.Reason, Hold: j.Hold, PieceHolds: j.PieceHolds}))
+		}
+	}
 	for _, row := range view.Replicas {
 		if err != nil {
 			return err
@@ -396,7 +401,10 @@ func logs(ctx context.Context, s stdio, args []string) error {
 	}
 	err = drainLogs(ctx, c, j.ID, &cursor, print)
 	if err == nil && *followFlag {
-		_, err = waitJobs(ctx, c, []string{j.ID}, func(contract.WaitState, bool) error {
+		_, err = waitJobs(ctx, c, []string{j.ID}, func(w contract.WaitState, changed bool) error {
+			if changed && (w.Hold != nil || len(w.PieceHolds) > 0) {
+				fmt.Fprintln(s.err, waitLine(w))
+			}
 			return drainLogs(ctx, c, j.ID, &cursor, print)
 		})
 	}

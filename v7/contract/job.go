@@ -60,6 +60,7 @@ type Job struct {
 	Portability    *JobPortability `json:"portability,omitempty"`
 	DiagnosticCode string          `json:"diagnostic_code,omitempty"`
 	Hold           *Hold           `json:"hold,omitempty"`
+	PieceHolds     []PieceHold     `json:"piece_holds,omitempty"`
 
 	Queued       time.Time `json:"queued"`
 	WaitingSince time.Time `json:"waiting_since"`
@@ -167,15 +168,24 @@ func (j Job) Public() Job {
 	return j
 }
 
+// PieceHold counts children with an identical wait.
+type PieceHold struct {
+	Count int  `json:"count"`
+	Hold  Hold `json:"hold"`
+}
+
 // Hold is the wire form of a waiting job's Reason (see reason.go).
 type Hold struct {
+	Code     string     `json:"code"`
+	Deadline *time.Time `json:"deadline"`
+	// Existing clients also read code and deadline as kind and by.
 	Kind   string     `json:"kind"`
 	Owner  Owner      `json:"owner"`
 	Reason string     `json:"reason"`
 	Clears string     `json:"clears"`
 	By     *time.Time `json:"by,omitempty"`
 	Next   string     `json:"next"`
-	Detail string     `json:"detail,omitempty"`
+	Detail string     `json:"detail"`
 	Scope  string     `json:"scope,omitempty"` // machine the reason is scoped to; "" = every machine
 }
 
@@ -389,13 +399,15 @@ type WaitReply struct {
 }
 
 type WaitState struct {
-	ID            string     `json:"id"`
-	State         JobState   `json:"state"`
-	Reason        string     `json:"reason,omitempty"`
-	VariantAdvice []string   `json:"variant_advice,omitempty"`
-	Revision      uint64     `json:"revision"`
-	Spec          *WaitSpec  `json:"spec,omitempty"`
-	StartedAt     *time.Time `json:"started_at,omitempty"`
+	Hold          *Hold       `json:"hold,omitempty"`
+	PieceHolds    []PieceHold `json:"piece_holds,omitempty"`
+	ID            string      `json:"id"`
+	State         JobState    `json:"state"`
+	Reason        string      `json:"reason,omitempty"`
+	VariantAdvice []string    `json:"variant_advice,omitempty"`
+	Revision      uint64      `json:"revision"`
+	Spec          *WaitSpec   `json:"spec,omitempty"`
+	StartedAt     *time.Time  `json:"started_at,omitempty"`
 }
 
 type WaitSpec struct {
@@ -502,18 +514,20 @@ type FleetNumbers struct {
 }
 
 type CompactJob struct {
-	ID            string     `json:"id"`
-	Name          string     `json:"name"`
-	Project       string     `json:"project"`
-	SubmissionKey string     `json:"submission_key,omitempty"`
-	Class         string     `json:"class,omitempty"`
-	State         JobState   `json:"state"`
-	Attempt       int        `json:"attempt,omitempty"`
-	Machine       string     `json:"machine,omitempty"`
-	Since         *time.Time `json:"since,omitempty"`
-	Reason        string     `json:"reason,omitempty"`
-	Next          string     `json:"next,omitempty"`
-	VariantAdvice []string   `json:"variant_advice,omitempty"`
+	Hold          *Hold       `json:"hold,omitempty"`
+	PieceHolds    []PieceHold `json:"piece_holds,omitempty"`
+	ID            string      `json:"id"`
+	Name          string      `json:"name"`
+	Project       string      `json:"project"`
+	SubmissionKey string      `json:"submission_key,omitempty"`
+	Class         string      `json:"class,omitempty"`
+	State         JobState    `json:"state"`
+	Attempt       int         `json:"attempt,omitempty"`
+	Machine       string      `json:"machine,omitempty"`
+	Since         *time.Time  `json:"since,omitempty"`
+	Reason        string      `json:"reason,omitempty"`
+	Next          string      `json:"next,omitempty"`
+	VariantAdvice []string    `json:"variant_advice,omitempty"`
 }
 
 type CompactMachine struct {

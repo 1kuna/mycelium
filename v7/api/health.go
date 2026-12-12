@@ -120,6 +120,9 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 	fresh := map[string]bool{}
 	for _, j := range v.Jobs {
 		waiting[j.ID] = j.State == contract.StateQueued
+		if !j.State.Terminal() && (project == "" || j.Spec.Project == project) && (j.Hold != nil || len(j.PieceHolds) > 0) {
+			out.Waiting = append(out.Waiting, contract.WaitState{ID: j.ID, State: j.State, Revision: j.Revision, Hold: j.Hold, PieceHolds: j.PieceHolds})
+		}
 		if prep := j.EnvironmentPreparation; project == "" && waiting[j.ID] && prep != nil {
 			row := &machine(prep.Machine).row
 			if row.Environments == nil {
@@ -128,6 +131,7 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 			row.Environments[prep.State]++
 		}
 	}
+	slices.SortFunc(out.Waiting, func(a, b contract.WaitState) int { return strings.Compare(a.ID, b.ID) })
 	for _, m := range v.Machines {
 		fresh[m.ID] = m.Fresh && !m.Silent && m.Off == ""
 	}
