@@ -361,27 +361,45 @@ func (p *process) watch(wait func() error) {
 	close(p.finished)
 }
 
-// Give every XPU descendant SIGTERM before waiting. A parent may need
-// its children to finish before it can save and exit.
+// deviceSignals remembers successful TERM deliveries by PID and start time.
+// Sending TERM twice can interrupt a child that has already begun saving.
+type deviceSignals map[int]string
+
+func (sent deviceSignals) terminate(pid int, birth string) {
+	if sent[pid] != birth && signalDeviceProcess(pid, birth) == nil {
+		sent[pid] = birth
+	}
+}
+
+// The subreaper owns every descendant, even after setsid or a double fork.
+func (sent deviceSignals) terminateChildren() {
+	table, err := childTable()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "mycelium runtime: list XPU descendants:", err)
+		return
+	}
+	self := os.Getpid()
+	in := map[int]bool{self: true}
+	includeDescendants(table, in)
+	for _, p := range table {
+		if p.pid != self && in[p.pid] {
+			sent.terminate(p.pid, p.birth)
+		}
+	}
+}
+
+// A lost supervisor can leave descendants behind in the worker's group.
 func waitForDeviceExit(g group) {
-	sent := map[int]string{}
+	sent := make(deviceSignals)
 	for {
 		pids, err := g.members()
-		empty := err == nil
-		for _, pid := range pids {
-			if pid == os.Getpid() {
-				continue // the Linux subreaper is in the session it is draining
-			}
-			empty = false
-			birth, err := birthOf(pid)
-			if err == nil && sent[pid] != birth {
-				if err := syscall.Kill(pid, syscall.SIGTERM); err == nil {
-					sent[pid] = birth
-				}
-			}
-		}
-		if empty {
+		if err == nil && len(pids) == 0 {
 			return
+		}
+		for _, pid := range pids {
+			if birth, err := birthOf(pid); err == nil {
+				sent.terminate(pid, birth)
+			}
 		}
 		time.Sleep(capPeriod)
 	}

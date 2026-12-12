@@ -344,7 +344,11 @@ func supervise(path string) int {
 	}
 	waitErr := cmd.Wait()
 	if !p.KernelGroup {
-		reapOrphans(p.hasDevice("xpu"))
+		var sent deviceSignals
+		if p.hasDevice("xpu") {
+			sent = make(deviceSignals)
+		}
+		reapOrphans(sent)
 	}
 	rec := exitRecord{Started: started}
 	if ended {
@@ -511,22 +515,23 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 			killAll()
 			return
 		}
-		groups := make(map[int]bool, len(started))
-		for _, r := range started {
+		// Signal the whole tree before waiting for anyone. A member may
+		// wait for a detached child or fork while a scan is in flight.
+		sent := make(deviceSignals)
+		sent.terminateChildren()
+		retry := time.NewTicker(capPeriod)
+		defer retry.Stop()
+		for pending := started; len(pending) > 0; {
 			select {
-			case <-r.done:
-			default:
-				pgid := r.cmd.Process.Pid
-				syscall.Kill(-pgid, syscall.SIGTERM)
-				groups[pgid] = true
+			case <-pending[0].done:
+				pending = pending[1:]
+			case <-retry.C:
+				sent.terminateChildren()
 			}
 		}
-		if len(groups) > 0 {
-			terminateDetached(groups)
-		}
-		for _, r := range started {
-			<-r.done
-		}
+		// All Cmd.Wait calls have finished. Keep signal ownership in
+		// this PID namespace until the last saving child has exited.
+		reapOrphans(sent)
 	}
 	eof := make(chan struct{})
 	terms := make(chan struct{}, 1)

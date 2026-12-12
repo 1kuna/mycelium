@@ -35,6 +35,16 @@ func statFields(pid int) ([]string, error) {
 }
 
 func procTable() ([]procInfo, error) {
+	return readProcTable(true)
+}
+
+// A non-dumpable child can have a root-owned /proc directory. Subreapers
+// select descendants by parentage and must see every link in the chain.
+func childTable() ([]procInfo, error) {
+	return readProcTable(false)
+}
+
+func readProcTable(ownUID bool) ([]procInfo, error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return nil, err
@@ -46,8 +56,10 @@ func procTable() ([]procInfo, error) {
 		if err != nil {
 			continue
 		}
-		if info, err := e.Info(); err != nil || int(info.Sys().(*syscall.Stat_t).Uid) != uid {
-			continue
+		if ownUID {
+			if info, err := e.Info(); err != nil || int(info.Sys().(*syscall.Stat_t).Uid) != uid {
+				continue
+			}
 		}
 		f, err := statFields(pid)
 		if err != nil {
@@ -130,47 +142,28 @@ func reapChild(pid int) {
 	}
 }
 
-// Keep orphans under the supervisor even after setsid and a double fork.
+// Keep orphans under this subreaper even after setsid and a double fork.
 func track() error {
 	return unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
 }
 
-// The launcher's group signals miss children that called setsid or setpgid.
-// Include only descendants of this launcher and pin each process while
-// checking that it still has the identity observed in the scan.
-func terminateDetached(groups map[int]bool) {
-	table, err := procTable()
+// Pin the process before checking its identity from the scan.
+func signalDeviceProcess(pid int, birth string) error {
+	fd, err := unix.PidfdOpen(pid, 0)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "mycelium runtime: list XPU descendants:", err)
-		return
+		return err
 	}
-	self := os.Getpid()
-	in := map[int]bool{self: true}
-	includeDescendants(table, in)
-	for _, p := range table {
-		if p.pid == self || !in[p.pid] {
-			continue
-		}
-		pgid, err := unix.Getpgid(p.pid)
-		if err != nil || groups[pgid] {
-			continue
-		}
-		fd, err := unix.PidfdOpen(p.pid, 0)
-		if err != nil {
-			continue
-		}
-		if live, _ := sameProcess(p.pid, p.birth); live {
-			unix.PidfdSendSignal(fd, unix.SIGTERM, nil, 0)
-		}
-		unix.Close(fd)
+	defer unix.Close(fd)
+	if alive, err := sameProcess(pid, birth); err != nil || !alive {
+		return err
 	}
+	return unix.PidfdSendSignal(fd, unix.SIGTERM, nil, 0)
 }
 
-// Only the supervisor calls this, after waiting for its launcher. Its
-// remaining children belong to this attempt. They cannot be reparented to
-// the worker after supervisor exit, so collect them here. Wait4 gives an
-// exact end condition even when a fork races the process table scan.
-func reapOrphans(cooperative bool) {
+// Called by a subreaper only after all its Cmd.Wait calls have returned.
+// Wait4 gives an exact end condition even when a fork races the scan.
+// XPU drains keep the same signal history as the original stop.
+func reapOrphans(sent deviceSignals) {
 	for {
 		pid, err := unix.Wait4(-1, nil, unix.WNOHANG, nil)
 		switch {
@@ -183,8 +176,9 @@ func reapOrphans(cooperative bool) {
 			time.Sleep(capPeriod)
 			continue
 		}
-		if cooperative {
-			waitForDeviceExit(newSessionGroup(os.Getpid(), nil))
+		if sent != nil {
+			sent.terminateChildren()
+			time.Sleep(capPeriod)
 			continue // collect the exited children
 		}
 		// Wait4 found live children. Signal this generation together,

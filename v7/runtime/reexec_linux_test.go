@@ -25,7 +25,7 @@ type reexecFixture struct {
 // Main exits as soon as its detached child begins saving. The child
 // restores the default handler so a duplicate TERM interrupts the save.
 func TestXPUStopDoesNotInterruptSave(t *testing.T) {
-	s := spec(t, `
+	s := spec(t, fmt.Sprintf(`
 exec perl -e 'use POSIX;
 	$SIG{TERM}=sub {
 		select(undef, undef, undef, 0.01) until -e "saving";
@@ -33,6 +33,7 @@ exec perl -e 'use POSIX;
 	};
 	if (fork()==0) {
 		POSIX::setsid() >= 0 or die "setsid: $!";
+		syscall(%d, %d, 0, 0, 0, 0) == 0 or die "prctl: $!";
 		$SIG{TERM}=sub {
 			$SIG{TERM}="DEFAULT";
 			open F, ">saving"; close F;
@@ -42,7 +43,7 @@ exec perl -e 'use POSIX;
 		};
 		open F, ">child-ready"; print F "$$"; close F;
 	}
-	sleep while 1;'`)
+	sleep while 1;'`, unix.SYS_PRCTL, unix.PR_SET_DUMPABLE))
 	s.Devices = []contract.Device{{Platform: "xpu", Selector: "0"}}
 	p := start(t, New(Config{}), s)
 	waitDetached(t, s.Dirs.Work, "child")
