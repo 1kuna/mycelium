@@ -47,6 +47,7 @@ func TestMain(m *testing.M) {
 
 type voterBoot struct {
 	Root  string
+	Dir   string
 	ID    store.ReplicaID
 	Peers [4]string // indexed by Raft member, zero unused
 }
@@ -162,7 +163,9 @@ func TestVoterProcess(t *testing.T) {
 	if err := json.NewDecoder(os.Stdin).Decode(&boot); err != nil {
 		t.Fatal(err)
 	}
-	listener, err := net.FileListener(os.NewFile(3, "voter"))
+	socket := os.NewFile(3, "voter")
+	listener, err := net.FileListener(socket)
+	socket.Close()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +184,7 @@ func TestVoterProcess(t *testing.T) {
 			go link.sendLoop(ctx, c, uint64(member), fmt.Sprintf("%s/step/%d", url, id))
 		}
 	}
-	d, err := shared.OpenDriver("log.db", "queue.db", shared.Config{ReplicaID: boot.ID,
+	d, err := shared.OpenDriver(filepath.Join(boot.Dir, "log.db"), filepath.Join(boot.Dir, "queue.db"), shared.Config{ReplicaID: boot.ID,
 		Clock: contract.SystemClock{}, Transport: link, LocalTimeout: 5 * time.Second, CommitTimeout: 5 * time.Second})
 	if err != nil {
 		t.Fatal(err)
@@ -200,6 +203,8 @@ func TestVoterProcess(t *testing.T) {
 		value, err := v.serve(r.Context(), r.PathValue("method"), r.Body)
 		if errors.Is(err, shared.ErrUnavailable) {
 			w.WriteHeader(http.StatusServiceUnavailable)
+		} else if code(err) == contract.CodeMachineSessionConflict {
+			w.WriteHeader(http.StatusConflict)
 		} else if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 		} else {
@@ -278,12 +283,12 @@ func startTrial(t *testing.T) *trialCluster {
 		if err := shared.Bootstrap(filepath.Join(dir, "log.db"), id, conf); err != nil {
 			t.Fatal(err)
 		}
-		config, err := json.Marshal(voterBoot{Root: root, ID: id, Peers: c.peers})
+		config, err := json.Marshal(voterBoot{Root: root, Dir: dir, ID: id, Peers: c.peers})
 		if err != nil {
 			t.Fatal(err)
 		}
 		cmd := exec.Command(os.Args[0], "-test.run=^TestVoterProcess$")
-		cmd.Dir, cmd.Stdin = dir, bytes.NewReader(config)
+		cmd.Stdin = bytes.NewReader(config)
 		cmd.Env = append(os.Environ(), "MYCE_TEST_VOTER=1")
 		cmd.ExtraFiles = []*os.File{sockets[member]}
 		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
@@ -331,6 +336,9 @@ func (c *trialCluster) call(ctx context.Context, method string, in, out any) (in
 				continue
 			}
 			defer res.Body.Close()
+			if res.StatusCode == http.StatusConflict {
+				return 0, &contract.APIError{Code: contract.CodeMachineSessionConflict}
+			}
 			if res.StatusCode != http.StatusOK {
 				msg, _ := io.ReadAll(res.Body)
 				return 0, fmt.Errorf("%s: %s", method, msg)
@@ -428,6 +436,7 @@ func TestVoterFailover(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { release.Close() })
+			var serving int
 			submit := func(key string) contract.Job {
 				t.Helper()
 				// Append from the actual command, independently of queue counters.
@@ -435,9 +444,11 @@ func TestVoterFailover(t *testing.T) {
 if [ "$3" = held ]; then read -r proceed < "$2"; fi`, "trial", ledger, gate, key)
 				s.Logs, s.SubmissionKey = "none", key
 				var j contract.Job
-				if _, err := c.call(ctx, "submit", contract.SubmitRequest{Spec: s}, &j); err != nil {
+				member, err := c.call(ctx, "submit", contract.SubmitRequest{Spec: s}, &j)
+				if err != nil {
 					t.Fatal(err)
 				}
+				serving = member
 				return j
 			}
 			held := submit("held")
@@ -450,6 +461,9 @@ if [ "$3" = held ]; then read -r proceed < "$2"; fi`, "trial", ledger, gate, key
 				t.Fatal("worker did not start the held command")
 			}
 			queued := submit("queued")
+			if serving != leader {
+				t.Fatal("leader changed before the requested failure")
+			}
 			if queued.State != contract.StateQueued || a.lost == nil {
 				t.Fatalf("missing queued work or lost reply: %+v", queued)
 			}
@@ -485,8 +499,8 @@ if [ "$3" = held ]; then read -r proceed < "$2"; fi`, "trial", ledger, gate, key
 			}
 			// The original round is now stale. It must never mint a new start.
 			var stale contract.CheckinReply
-			if _, err := c.call(ctx, "checkin", *a.lost, &stale); err == nil || len(stale.Directives) > 0 {
-				t.Fatalf("accepted old start round: %+v", stale)
+			if _, err := c.call(ctx, "checkin", *a.lost, &stale); code(err) != contract.CodeMachineSessionConflict || len(stale.Directives) > 0 {
+				t.Fatalf("expected stale round refusal: %+v %v", stale, err)
 			}
 			if _, err := fmt.Fprintln(release, "release"); err != nil {
 				t.Fatal(err)
