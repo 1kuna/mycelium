@@ -5,9 +5,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"os"
 	"testing"
 	"time"
 
+	"mycelium/v7/files"
 	"mycelium/v7/store"
 
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -38,6 +40,84 @@ func pending(t *testing.T, r *Request) {
 	case <-r.ready:
 		t.Fatalf("premature reply: %+v, %v", r.reply, r.err)
 	default:
+	}
+}
+
+func TestLargeDecisionReplay(t *testing.T) {
+	m := queueCluster(t)
+	leader := m.campaign()
+	op := store.Operation{ID: "large"}
+	value := bytes.Repeat([]byte("x"), 1<<20)
+	r, err := leader.Write(t.Context(), leader.LeaderTerm(), op, func(tx *store.Tx) ([]byte, error) {
+		return value, tx.Put(store.Settings, op.ID, true)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.untilProposed(r)
+	entries, err := leader.log.Entries(r.proposal, r.proposal+1, maxAppendFrame)
+	if err != nil || len(entries) != 1 || len(entries[0].Data) != sha256.Size {
+		t.Fatalf("large receipt was not ordered by digest: %v", err)
+	}
+	// One voter loses access between append and apply. It must stop at
+	// the previous sequence, then replay the committed digest on restart.
+	follower := m.peers[2].node
+	follower.queue.decisions, err = files.OpenDecisions(t.TempDir(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for len(m.queue) > 0 && err == nil {
+		p := m.queue[0]
+		m.queue = m.queue[1:]
+		err = m.deliver(p)
+	}
+	if !errors.Is(err, os.ErrNotExist) || !follower.progress.stopped() ||
+		follower.log.hard.Commit != r.proposal || follower.applied != r.proposal-1 || follower.queue.Seq() != 1 {
+		t.Fatalf("missing decision advanced follower or failed to withdraw: %v", err)
+	}
+	m.drain()
+	if got, err := r.Wait(); err != nil || !bytes.Equal(got.Value, value) {
+		t.Fatalf("healthy majority lost receipt: %v", err)
+	}
+	m.stop(2)
+	m.start(2)
+	for _, peer := range m.peers[1:] {
+		n := peer.node
+		_, receipt, err := n.queue.Prepare(op, neverExecute)
+		if err != nil || n.applied != r.proposal || receipt == nil || receipt.Seq != 2 ||
+			!bytes.Equal(receipt.Outcome, value) {
+			t.Fatalf("member %d lost the committed decision: %v", peer.id.Member, err)
+		}
+	}
+}
+
+func TestDecisionStorageFailure(t *testing.T) {
+	m := queueCluster(t)
+	leader := m.campaign()
+	last := leader.log.last
+	full, err := files.OpenDecisions(t.TempDir(), ^uint64(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	leader.queue.decisions = full
+	r, err := leader.Write(t.Context(), leader.LeaderTerm(), store.Operation{ID: "large"}, func(tx *store.Tx) ([]byte, error) {
+		return make([]byte, maxAppendFrame), tx.Put(store.Settings, "failed", true)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.drain()
+	if _, err := r.Wait(); err == nil || leader.log.last != last || leader.queue.Seq() != 1 {
+		t.Fatalf("ordered decision despite storage failure: %v", err)
+	}
+	// A small control transaction can still commit without shared storage.
+	r, err = leader.Write(t.Context(), leader.LeaderTerm(), store.Operation{ID: "control"}, queueJob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.drain()
+	if reply, err := r.Wait(); err != nil || reply.Seq != 2 {
+		t.Fatalf("storage failure blocked control: %v", err)
 	}
 }
 

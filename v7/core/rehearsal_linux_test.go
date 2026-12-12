@@ -183,8 +183,13 @@ func TestVoterProcess(t *testing.T) {
 			go link.sendLoop(ctx, c, uint64(member), fmt.Sprintf("%s/step/%d", url, id))
 		}
 	}
+	decisions, err := files.OpenDecisions(boot.Root, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
 	d, err := shared.OpenDriver(filepath.Join(boot.Dir, "log.db"), filepath.Join(boot.Dir, "queue.db"), shared.Config{ReplicaID: boot.ID,
-		Clock: contract.SystemClock{}, Transport: link, LocalTimeout: 5 * time.Second, CommitTimeout: 5 * time.Second})
+		Decisions: decisions,
+		Clock:     contract.SystemClock{}, Transport: link, LocalTimeout: 5 * time.Second, CommitTimeout: 5 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}

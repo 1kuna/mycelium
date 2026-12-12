@@ -970,11 +970,19 @@ func (q *Queue) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 func (q *Queue) Sleep(ctx context.Context, n contract.SleepNotice) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if err := q.local().sleep(n); err != nil {
+		return err
+	}
+	q.machines[n.Machine].lost = true
+	return nil
+}
+
+func (q decision) sleep(n contract.SleepNotice) error {
 	m := q.machines[n.Machine]
 	if m == nil || m.rec.Session != n.Session {
 		return contract.ErrStale
 	}
-	err := q.tx(func(w *txn) error {
+	return q.change(func(w *txn) error {
 		for id, a := range q.attempts {
 			if a.Machine == n.Machine && a.Session == n.Session && a.Executable() {
 				a = w.attempt(id)
@@ -986,10 +994,6 @@ func (q *Queue) Sleep(ctx context.Context, n contract.SleepNotice) error {
 		}
 		return nil
 	})
-	if err == nil {
-		m.lost = true
-	}
-	return err
 }
 
 // started records that the attempt's command began at the worker's stamp

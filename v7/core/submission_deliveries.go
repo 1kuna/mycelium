@@ -71,7 +71,11 @@ func (q queueView) failedSubmissions() (n int, err error) {
 // RecordSubmissionDelivery removes acknowledged or expired obligations.
 // Failure stays with the obligation so attempts also survive a restart.
 func (q *Queue) RecordSubmissionDelivery(ctx context.Context, id string, result contract.WebhookOutcome) error {
-	return q.write(func(tx *store.Tx) error {
+	return q.write(submissionOutcome(id, result))
+}
+
+func submissionOutcome(id string, result contract.WebhookOutcome) func(*store.Tx) error {
+	return func(tx *store.Tx) error {
 		if result.Delivered || result.Expired {
 			return tx.Delete(store.SubmissionDeliveries, id)
 		}
@@ -82,7 +86,7 @@ func (q *Queue) RecordSubmissionDelivery(ctx context.Context, id string, result 
 		}
 		d.Outcome = result
 		return tx.Put(store.SubmissionDeliveries, id, d)
-	})
+	}
 }
 
 func (q *Queue) resultRetention() time.Duration {

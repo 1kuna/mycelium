@@ -73,6 +73,20 @@ func OnReused(fn func(context.Context, contract.FileRef) (bool, error)) StoreOpt
 // OpenStore opens (creating) the store at root. floor is the free space the
 // volume keeps; 0 uses the volume's measured Floor.
 func OpenStore(root string, floor uint64, opts ...StoreOption) (*Store, error) {
+	s, err := initStore(root, floor, opts...)
+	if err != nil {
+		return nil, err
+	}
+	// In-process writes that never verified are garbage after a restart.
+	if entries, err := os.ReadDir(filepath.Join(root, "tmp")); err == nil {
+		for _, e := range entries {
+			os.Remove(filepath.Join(root, "tmp", e.Name()))
+		}
+	}
+	return s, nil
+}
+
+func initStore(root string, floor uint64, opts ...StoreOption) (*Store, error) {
 	s := &Store{root: root, floor: floor, disk: usage, writers: map[string]*writer{}, pressure: make(chan struct{}, 1)}
 	for _, o := range opts {
 		o(s)
@@ -80,12 +94,6 @@ func OpenStore(root string, floor uint64, opts ...StoreOption) (*Store, error) {
 	for _, dir := range []string{"blobs", "uploads", "tmp"} {
 		if err := os.MkdirAll(filepath.Join(root, dir), 0o700); err != nil {
 			return nil, err
-		}
-	}
-	// In-process writes that never verified are garbage after a restart.
-	if entries, err := os.ReadDir(filepath.Join(root, "tmp")); err == nil {
-		for _, e := range entries {
-			os.Remove(filepath.Join(root, "tmp", e.Name()))
 		}
 	}
 	return s, nil

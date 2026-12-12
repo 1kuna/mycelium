@@ -3,8 +3,10 @@ package shared
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"time"
 
+	"mycelium/v7/files"
 	"mycelium/v7/store"
 
 	"go.etcd.io/raft/v3"
@@ -71,13 +73,27 @@ func (r *Request) Wait() (Reply, error) {
 
 type queueState struct {
 	*store.DB
+	decisions   *files.DecisionStore
 	lost        chan struct{}
 	pending     *Request
 	unconfirmed int
 }
 
 func (q *queueState) apply(e pb.Entry) error {
-	receipt, err := q.ApplyEntry(store.Position{Index: e.Index, Term: e.Term}, e.Data)
+	// Barriers are empty. An inline batch always has a checksum plus a
+	// nonempty body, so exactly one digest unambiguously names a batch.
+	data := e.Data
+	if len(data) == sha256.Size {
+		batch, err := q.decisions.Read([sha256.Size]byte(data))
+		if err != nil {
+			return err
+		}
+		if len(batch) == 0 {
+			return files.ErrIntegrity
+		}
+		data = batch
+	}
+	receipt, err := q.ApplyEntry(store.Position{Index: e.Index, Term: e.Term}, data)
 	if p := q.pending; err == nil && p != nil && p.proposal == e.Index && p.term == e.Term {
 		p.receipt = receipt
 	}
@@ -218,6 +234,13 @@ func (n *Node) advanceRequest(states []raft.ReadState) {
 		return
 	}
 	batch, existing, err := q.Prepare(*p.op, p.fn)
+	// Bound every queue proposal to one frame, including change rows and
+	// receipts. Prepare has released both the queue and SQLite writer locks.
+	if err == nil && len(batch) > maxAppendFrame-appendHeaderBytes {
+		var digest [sha256.Size]byte
+		digest, err = q.decisions.Put(p.ctx, batch)
+		batch = digest[:]
+	}
 	q.expire(n.cfg.Clock.Now())
 	if q.pending == nil || n.progress.stopped() {
 		return

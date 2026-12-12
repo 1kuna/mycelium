@@ -258,7 +258,7 @@ func TestInterruptedReseed(t *testing.T) {
 		t.Fatalf("retry reused interrupted log: %v", err)
 	}
 	m.stop(2)
-	cfg := Config{ReplicaID: id, Clock: m.clock, Transport: &link{2, m, make(chan struct{})},
+	cfg := Config{ReplicaID: id, Clock: m.clock, Decisions: m.decisions, Transport: &link{2, m, make(chan struct{})},
 		LocalTimeout: time.Second, CommitTimeout: time.Second}
 	if n, err := OpenQueue(torn, peer.queuePath, cfg); !errors.Is(err, ErrInvalidBootstrap) {
 		if n != nil {
@@ -433,7 +433,7 @@ func TestQueueRejectsForeignBootstrap(t *testing.T) {
 			// Match the configured identity to each file in turn. Both
 			// persistent bindings must independently reject the swap.
 			for _, expected := range []store.ReplicaID{local.id, foreign.id} {
-				cfg := Config{ReplicaID: expected, Clock: other.clock, Transport: &link{2, other, make(chan struct{})},
+				cfg := Config{ReplicaID: expected, Clock: other.clock, Decisions: other.decisions, Transport: &link{2, other, make(chan struct{})},
 					LocalTimeout: time.Second, CommitTimeout: time.Second}
 				if n, err := OpenQueue(foreign.path, local.queuePath, cfg); err == nil {
 					n.Close()
@@ -480,7 +480,7 @@ func TestQueueRejectsMismatchedLog(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		cfg := Config{ReplicaID: r.id, Clock: m.clock, Transport: &link{id, m, make(chan struct{})},
+		cfg := Config{ReplicaID: r.id, Clock: m.clock, Decisions: m.decisions, Transport: &link{id, m, make(chan struct{})},
 			LocalTimeout: time.Second, CommitTimeout: time.Second}
 		if other, err := OpenQueue(path, r.queuePath, cfg); err == nil {
 			other.Close()
