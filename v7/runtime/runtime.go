@@ -366,23 +366,20 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 		return nil, fmt.Errorf("runtime: adopt %s/%d: plan: %w", c.Ref.Job, c.Ref.Attempt, err)
 	}
 	var p plan
-	if err := json.Unmarshal(data, &p); err != nil || p.Ref != c.Ref {
+	if err := json.Unmarshal(data, &p); err != nil || p.Ref != c.Ref || p.Dirs.Root != c.Dirs.Root {
 		return nil, fmt.Errorf("runtime: adopt %s/%d: plan does not match custody", c.Ref.Job, c.Ref.Attempt)
 	}
 	g, err := r.host.openGroup(c, &p)
 	if err != nil {
 		return nil, err
 	}
-	alive, err := sameProcess(c.Leader, c.Birth)
-	if err != nil {
-		return nil, err
+	alive, err := leaderAlive(g, c.Leader, c.Birth)
+	if err == nil && !alive {
+		err = checkSession(g)
 	}
-	if !alive {
-		if session, ok := g.(*sessionGroup); ok {
-			if _, err := session.members(); err != nil {
-				return nil, custodyError(err)
-			}
-		}
+	if err != nil {
+		releaseHandle(g)
+		return nil, custodyError(err)
 	}
 	proc := newProcess(r.host, &p, g, c.Leader, c.Birth)
 	if logs != nil && p.spoolsLogs() {
@@ -414,18 +411,18 @@ func (r *Runner) Exited(c contract.Custody) bool {
 	if err != nil || json.Unmarshal(data, &p) != nil || p.Ref != c.Ref || p.Dirs.Root != c.Dirs.Root {
 		return false
 	}
-	alive, err := sameProcess(c.Leader, c.Birth)
-	if err != nil || alive {
-		return false
-	}
 	g, err := r.host.openGroup(c, &p)
 	if err != nil {
 		return false
 	}
-	pids, err := g.members()
-	if s, ok := g.(*sessionGroup); ok && s.unsure != 0 {
+	defer releaseHandle(g)
+	if alive, err := leaderAlive(g, c.Leader, c.Birth); err != nil || alive {
 		return false
 	}
+	if err := checkSession(g); err != nil {
+		return false
+	}
+	pids, err := g.members()
 	return err == nil && len(pids) == 0
 }
 

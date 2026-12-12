@@ -153,6 +153,9 @@ func supervise(path string) int {
 			fmt.Fprintln(log, line)
 			fmt.Fprintln(os.Stdout, line)
 		}
+		if p != nil {
+			rec.Drained = p.Reaper
+		}
 		rec.At = time.Now()
 		data, _ := json.Marshal(rec)
 		exits.Write(append(data, '\n'))
@@ -279,8 +282,12 @@ func supervise(path string) int {
 	// A cgroup survives the supervisor. Leave its teardown to the worker,
 	// which can reach even members hidden from a process table scan.
 	if !p.KernelGroup {
-		if err := track(); err != nil {
+		lock, err := track(p)
+		if err != nil {
 			return fault(err)
+		}
+		if lock != nil {
+			defer lock.Close()
 		}
 	}
 	if err := cmd.Start(); err != nil {
@@ -357,6 +364,7 @@ func supervise(path string) int {
 	waitErr := cmd.Wait()
 	if !p.KernelGroup {
 		if err := reapOrphans(p.hasDevice("xpu")); err != nil {
+			p.Reaper = "" // a failure is not a drain receipt
 			return fault(err)
 		}
 	}

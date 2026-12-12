@@ -29,8 +29,7 @@ type host interface {
 	devices(p *plan, pids []int, cuda computeMemory) (map[string]uint64, error) // device memory per Device.ID
 }
 
-// group is an attempt's whole tree: a cgroup, or a session plus every
-// descendant seen in it.
+// group controls one launch, including descendants that leave its session.
 type group interface {
 	id() string
 	started(leader int, birth string)
@@ -49,6 +48,7 @@ type group interface {
 // the worker that started the tree, and written over the record file it
 // reserved (pending until then) for one that adopts it.
 type exitRecord struct {
+	Drained  string     `json:"drained,omitempty"`
 	Pending  bool       `json:"pending,omitempty"`
 	Code     int        `json:"code"`
 	Signaled bool       `json:"signaled,omitempty"`
@@ -96,7 +96,11 @@ type process struct {
 	high       map[string]uint64
 	clean      bool
 	cleanupErr error
-	capRAM     uint64 // the reading that crossed the cap
+	controlErr error
+	controlMu  sync.Mutex
+	retry      func() error // serialized with newer requests, superseded on escalation
+	receipt    bool         // watch observed the matching subreaper receipt on the live stream or disk
+	capRAM     uint64       // the reading that crossed the cap
 	started    time.Time
 }
 
@@ -119,8 +123,8 @@ func (p *process) LiveTree() bool {
 	if p.birth == "" {
 		return false
 	}
-	live, err := sameProcess(p.leader, p.birth)
-	return err == nil && live
+	live, err := leaderAlive(p.g, p.leader, p.birth)
+	return err == nil && live && p.CustodyIssue() == ""
 }
 
 // Done delivers the exit to every caller once the whole tree is gone.
@@ -136,15 +140,69 @@ func (p *process) Done() <-chan contract.Exit {
 // Terminate asks the attempt to save and exit: the supervisor relays it to
 // the main command, and the sidecars stop after main exits.
 func (p *process) Terminate() error {
+	return p.control(func() error { return signalLeader(p) })
+}
+
+// Retain a failed command even when the worker has already committed the
+// stop. Never replay an old TERM after a kill, or a freeze after a thaw.
+func (p *process) control(fn func() error) error {
+	p.controlMu.Lock()
+	defer p.controlMu.Unlock()
+	retrying := p.retry != nil
+	err := p.apply(fn)
+	if err != nil && !retrying {
+		go p.retryControl()
+	}
+	return err
+}
+
+func (p *process) apply(fn func() error) error {
 	select {
-	case <-p.finished:
+	case <-p.gone:
 		return nil
 	default:
 	}
-	if p.g.contained() {
-		return custodyError(signalMember(p.g, p.leader, p.birth, syscall.SIGTERM))
+	err := custodyError(fn())
+	p.mu.Lock()
+	p.controlErr = err
+	p.mu.Unlock()
+	p.retry = nil
+	if err != nil {
+		p.retry = fn
 	}
-	return custodyError(signalProcess(p.leader, p.birth, syscall.SIGTERM))
+	return err
+}
+
+func (p *process) retryControl() {
+	for {
+		select {
+		case <-p.gone:
+			return
+		case <-time.After(capPeriod):
+		}
+		p.controlMu.Lock()
+		done := p.retry == nil || p.apply(p.retry) == nil
+		p.controlMu.Unlock()
+		if done {
+			return
+		}
+	}
+}
+
+// CustodyIssue deliberately exports only a bounded cause, never an OS
+// diagnostic, a process identity or a local path.
+func (p *process) CustodyIssue() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch {
+	case errors.Is(p.cleanupErr, errMissingDrain):
+		return contract.CustodySupervisorLost
+	case p.cleanupErr != nil:
+		return contract.CustodyCleanupFailed
+	case p.controlErr != nil:
+		return contract.CustodyControlFailed
+	}
+	return ""
 }
 
 // Started is when the main command began, as the supervisor recorded it
@@ -170,12 +228,14 @@ func (p *process) Kill() error {
 	if p.plan.hasDevice("xpu") {
 		return p.Terminate()
 	}
-	return custodyError(p.g.kill())
+	return p.control(p.g.kill)
 }
 
-func (p *process) Freeze() error { return custodyError(p.g.freeze()) }
+func (p *process) Freeze() error { return p.control(p.g.freeze) }
 
-func (p *process) Thaw(background bool) error { return custodyError(p.g.thaw(background)) }
+func (p *process) Thaw(background bool) error {
+	return p.control(func() error { return p.g.thaw(background) })
+}
 
 // Reading is the attempt's footprint by memory v2's counting rule: RAM as
 // the platform counts it, plus device memory per discrete card, or added to
@@ -237,6 +297,9 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.controlErr != nil {
+		err = p.controlErr
+	}
 	if p.cleanupErr != nil {
 		err = p.cleanupErr
 	}
@@ -332,12 +395,24 @@ func custodyError(err error) error {
 		return nil
 	}
 	var typed *contract.CauseError
-	if errors.As(err, &typed) && typed.Cause.Code == "custody_unresolved" {
+	if errors.As(err, &typed) && typed.Cause.Code == contract.CauseCustodyUnresolved {
 		return err
 	}
+	cause := contract.Cause{Operation: "cleanup", Class: "host", Code: contract.CauseCustodyUnresolved}
+	if errors.Is(err, errMissingDrain) {
+		cause.DetailCode = contract.CustodySupervisorLost
+	}
 	return &contract.CauseError{
-		Cause: contract.Cause{Operation: "cleanup", Class: "host", Code: "custody_unresolved"},
+		Cause: cause,
 		Err:   err,
+	}
+}
+
+var errMissingDrain = errors.New("supervisor lost before recording child drain")
+
+func releaseHandle(g group) {
+	if h, ok := g.(interface{ releaseHandle() }); ok {
+		h.releaseHandle()
 	}
 }
 
@@ -361,29 +436,34 @@ func (p *process) watch(wait func() error) {
 	var exited *exec.ExitError
 	if err := wait(); err != nil && !errors.As(err, &exited) {
 		p.retain(err)
-		return
+		// Cmd.Wait cannot run twice. Retry the independent identity wait.
+		for waitExit(p.leader, p.birth) != nil {
+			time.Sleep(capPeriod)
+		}
 	}
 	exit := p.recordedExit()
 	cleanup := p.g.kill
-	if p.plan.hasDevice("xpu") {
+	switch {
+	case p.plan.Reaper != "":
+		cleanup = func() error {
+			if p.receipt {
+				return nil
+			}
+			return checkSession(p.g)
+		}
+	case p.plan.hasDevice("xpu"):
 		cleanup = func() error { return waitForDeviceExit(p.g) }
 	}
 	if err := cleanup(); err != nil {
 		p.retain(err)
-		// A launcher can still be exiting on EOF when its supervisor
-		// dies. While membership is unproven, scans send no signals.
-		// Only an empty scan, a finished drain or a settled lease lets go.
-		for err != nil && (errors.Is(err, errUnprovenSession) || errors.Is(err, context.DeadlineExceeded) || p.plan.Policy.JobUser != "") {
-			time.Sleep(capPeriod)
+		for delay := capPeriod; err != nil; delay = min(2*delay, 5*time.Second) {
+			time.Sleep(delay)
 			err = cleanup()
-		}
-		if err != nil {
-			return
 		}
 	}
 	killed, atLimit := p.g.oomKilled()
 	p.mu.Lock()
-	p.cleanupErr = nil
+	p.cleanupErr, p.controlErr = nil, nil
 	exit.OOM = p.capRAM > 0 || killed
 	exit.MemoryLimitHit = p.capRAM > 0 || atLimit && p.plan.MemoryLimit > 0
 	// Read before the group goes: an allocation and a kernel kill between
@@ -393,9 +473,11 @@ func (p *process) watch(wait func() error) {
 	if exit.At.IsZero() {
 		exit.At = time.Now()
 	}
-	p.g.close()
-	p.exit = exit
+	p.controlMu.Lock()
 	close(p.gone)
+	p.g.close()
+	p.controlMu.Unlock()
+	p.exit = exit
 	if p.drained != nil {
 		<-p.drained
 	}
@@ -465,6 +547,12 @@ func (p *process) recordedExit() contract.Exit {
 		if json.Unmarshal(data, &rec) != nil || rec.Pending {
 			continue
 		}
+		if p.plan.Reaper != "" {
+			if rec.Drained != p.plan.Reaper || rec.At.IsZero() {
+				continue
+			}
+			p.receipt = true
+		}
 		// Keep the diagnostic on the worker. Passing the worker's stderr
 		// to a long-lived supervisor could hold its pipe across a restart.
 		if !p.plan.Policy.IsolatedBuild && rec.Fault != "" && rec.Cause != "" {
@@ -500,9 +588,7 @@ func (p *process) enforceCap() {
 			p.mu.Lock()
 			p.capRAM = ram
 			p.mu.Unlock()
-			if err := p.Kill(); err != nil {
-				p.retain(err)
-			}
+			_ = p.Kill() // control retains and retries any failure
 			return
 		}
 	}
@@ -527,4 +613,32 @@ func ManagedPIDs(attempts []contract.Process) (map[int]bool, bool) {
 		}
 	}
 	return excluded, true
+}
+
+func processUsage(pids []int, usage map[int]float64, gone *float64) (uint64, float64, error) {
+	var total uint64
+	var failed error
+	seen := map[int]bool{}
+	for _, pid := range pids {
+		bytes, cpu, err := procUsage(pid)
+		if err != nil {
+			if err != syscall.ESRCH && failed == nil {
+				failed = err
+			}
+			continue
+		}
+		total += bytes
+		usage[pid] = max(usage[pid], cpu)
+		seen[pid] = true
+	}
+	var cpu float64
+	for pid, c := range usage {
+		if seen[pid] {
+			cpu += c
+		} else {
+			*gone += c
+			delete(usage, pid)
+		}
+	}
+	return total, cpu + *gone, failed
 }

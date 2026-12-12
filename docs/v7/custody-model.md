@@ -5,8 +5,46 @@ process. A successor names the session whose durable custody it read. An
 **attempt** is a job and an increasing grant number. A **grant** commits
 resources on one machine. The queue commits a start offer before replying.
 A re-executed worker waits for its first reconciliation before relaunching a
-pre-start record. A **tree** is the process group identified by the runtime's
-durable custody.
+pre-start record. A **tree** is the set of processes the runtime can prove belong to one
+launch of the attempt.
+
+## Process ownership
+
+On Linux a delegated worker starts the supervisor directly in a fresh
+cgroup v2 leaf. The leaf owns the attempt, including detached processes.
+Keep its directory open, match its identity on adoption and write
+`cgroup.kill` through that handle for forced stops. For cooperative delivery
+pin a pidfd first and verify membership again through the leaf. Never
+escalate XPU beyond TERM.
+
+Linux workers without delegation can run all job kinds when the kernel
+supports pidfds, child enumeration and subreaping. The supervisor outside
+confinement is the per-launch subreaper. It keeps the launcher and any
+orphans beneath one root even across setsid, double fork and worker exec.
+The launcher holds each direct child waitable through its last group
+signal. Only members of this private session can join those groups.
+
+The worker pins the supervisor and verifies that it holds the launch's
+exclusive record lock. For each edge, pin candidate children, read the
+kernel's child list again, then verify the parent handle is still live.
+Signal through the pinned handles only. A listing can miss a fork, so
+emptiness is never a release proof. After the launcher exits the supervisor
+collects generations through wait until the kernel reports ECHILD. Only
+then can its generation-specific receipt prove drain. A setup failure before
+any child starts can issue the same receipt.
+
+A restarted worker checks the same launch identity and receipt. Losing the
+subreaper without a receipt leaves no way to disprove a detached survivor.
+Keep the reservation and files. Retry transient failures, report
+`custody_unresolved` with the affected attempt and operator action in
+`myce status` and `myce health`, and withhold live proof. Restore process
+control and restart the worker to retry adoption. If the receipt is lost,
+drain other work and arrange an operator-approved host reboot. A changed
+Linux boot ID proves every process from that launch has exited.
+
+On macOS the kernel mark or leased job UID identifies escaped children.
+The unique-ID check immediately before signalling leaves a small recheck
+window. Windows uses Job Objects.
 
 ## Scope and threat model
 

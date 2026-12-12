@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -39,33 +38,6 @@ func statFields(pid int) ([]string, error) {
 // Field 20 counts the whole thread group, including the zombie leader.
 func deadThreadGroup(f []string) bool {
 	return (f[0] == "Z" || f[0] == "X") && f[17] == "1"
-}
-
-func procTable() ([]procInfo, error) {
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		return nil, err
-	}
-	uid := os.Getuid()
-	out := make([]procInfo, 0, len(entries))
-	for _, e := range entries {
-		pid, err := strconv.Atoi(e.Name())
-		if err != nil {
-			continue
-		}
-		if info, err := e.Info(); err != nil || int(info.Sys().(*syscall.Stat_t).Uid) != uid {
-			continue
-		}
-		f, err := statFields(pid)
-		if err != nil {
-			continue // exited since the directory was read
-		}
-		ppid, _ := strconv.Atoi(f[1])
-		sid, _ := strconv.Atoi(f[3])
-		out = append(out, procInfo{pid: pid, ppid: ppid, sid: sid, birth: f[19],
-			zombie: deadThreadGroup(f), stopped: f[0] == "T"})
-	}
-	return out, nil
 }
 
 // birthOf is the start time in clock ticks since boot (stat field 22).
@@ -101,10 +73,6 @@ func checkPidfd() error {
 	return unix.PidfdSendSignal(fd, 0, nil, 0)
 }
 
-func signalProcess(pid int, birth string, sig syscall.Signal) error {
-	return signalMember(nil, pid, birth, sig)
-}
-
 // Pin before verifying membership and birth. Exit and reuse during either
 // check can only leave us with a dead handle.
 func signalMember(g group, pid int, birth string, sig syscall.Signal) error {
@@ -119,10 +87,8 @@ func signalMember(g group, pid int, birth string, sig syscall.Signal) error {
 		return err
 	}
 	defer unix.Close(fd)
-	if g != nil {
-		if member, err := stillMember(g, pid); err != nil || !member {
-			return err
-		}
+	if member, err := stillMember(g, pid); err != nil || !member {
+		return err
 	}
 	current, err := birthOf(pid)
 	if err == nil && current == birth {
@@ -146,24 +112,27 @@ var inheritedChildren map[int]inheritedChild
 // worker's pre-existing direct children are ours to reap here. New launches
 // are still waited on by their exec.Cmd. This sends no signals.
 func ReapInheritedChildren() error {
-	table, err := procTable()
+	pids, err := children(os.Getpid())
 	if err != nil {
 		return err
 	}
 	children := make(map[int]inheritedChild)
-	for _, p := range table {
-		if p.ppid != os.Getpid() {
+	for pid := range pids {
+		fields, err := statFields(pid)
+		if err == syscall.ESRCH {
 			continue
 		}
-		if p.zombie {
-			// This also collects historical zombies whose custody is gone.
-			reapChild(p.pid)
+		if err != nil {
+			return err
+		}
+		if deadThreadGroup(fields) {
+			reapChild(pid)
 			continue
 		}
-		child := inheritedChild{birth: p.birth, reaped: make(chan struct{})}
-		children[p.pid] = child
+		child := inheritedChild{birth: fields[19], reaped: make(chan struct{})}
+		children[pid] = child
 		go func() {
-			reapChild(p.pid)
+			reapChild(pid)
 			close(child.reaped)
 		}()
 	}
@@ -177,67 +146,6 @@ func reapChild(pid int) {
 		_, err := unix.Wait4(pid, &status, 0, nil)
 		if err != unix.EINTR && (err != nil || status.Exited() || status.Signaled()) {
 			return
-		}
-	}
-}
-
-// Keep orphans under the supervisor even after setsid and a double fork.
-func track() error {
-	return unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
-}
-
-// Only the supervisor calls this, after waiting for its launcher. Its
-// remaining children belong to this attempt. They cannot be reparented to
-// the worker after supervisor exit, so collect them here. Wait4 gives an
-// exact end condition even when a fork races the process table scan.
-func reapOrphans(cooperative bool) error {
-	for {
-		pid, err := unix.Wait4(-1, nil, unix.WNOHANG, nil)
-		switch {
-		case err == unix.EINTR || pid > 0:
-			continue
-		case err == unix.ECHILD:
-			return nil
-		case err != nil:
-			fmt.Fprintln(os.Stderr, "mycelium runtime: reap descendants:", err)
-			time.Sleep(capPeriod)
-			continue
-		}
-		if cooperative {
-			g := newSessionGroup(os.Getpid(), nil)
-			g.birth, err = birthOf(g.sid)
-			if err != nil {
-				return err
-			}
-			if err := waitForDeviceExit(g); err != nil {
-				return err
-			}
-			continue // collect the exited children
-		}
-		// Wait4 found live children. Signal this generation together,
-		// then collect it before checking for newly inherited children.
-		// Only this loop reaps them, so the PIDs stay reserved.
-		table, err := procTable()
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "mycelium runtime: list descendants:", err)
-			time.Sleep(capPeriod)
-			continue
-		}
-		var children []int
-		for _, child := range table {
-			if child.ppid != os.Getpid() || child.zombie {
-				continue
-			}
-			if err := signalProcess(child.pid, child.birth, syscall.SIGKILL); err != nil {
-				return err
-			}
-			children = append(children, child.pid)
-		}
-		if len(children) == 0 {
-			time.Sleep(capPeriod) // incomplete census or a child exiting during it
-		}
-		for _, pid := range children {
-			reapChild(pid)
 		}
 	}
 }

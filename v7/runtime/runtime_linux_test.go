@@ -220,6 +220,9 @@ func TestCgroupOOMAttribution(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(g.path, "memory.peak"), []byte(strconv.Itoa(limit)), 0600); err != nil {
 				t.Fatal(err)
 			}
+			if err := os.WriteFile(filepath.Join(g.path, "cgroup.events"), []byte("populated 0\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
 			p := newProcess(nil, plan, g, 0, "")
 			p.watch(func() error { return nil })
 			exit := <-p.Done()
@@ -391,37 +394,6 @@ func TestWorkerSliceKeepsResolvedPaths(t *testing.T) {
 	}
 }
 
-// /proc lists PIDs before reading their state. A child can fork after the
-// listing and already be a zombie when read. Its child can repeat that race.
-func TestStoppedSubreaperWaitsForInFlightForks(t *testing.T) {
-	g := newSessionGroup(1, nil)
-	g.birth = "a"
-	table := []procInfo{{pid: 1, sid: 1, birth: "a"}}
-	check := func(want bool) {
-		t.Helper()
-		previous := g.reaper
-		pids, err := g.liveMembers(table)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := g.leaderAlone(pids, previous); got != want {
-			t.Fatalf("release supervisor = %v, want %v for %+v", got, want, table)
-		}
-	}
-	check(false)
-	table[0].stopped = true
-	check(false)
-	table = append(table, procInfo{pid: 2, ppid: 1, sid: 2, birth: "b", zombie: true})
-	check(false)
-	table = append(table, procInfo{pid: 3, ppid: 1, sid: 3, birth: "c", zombie: true})
-	check(false)
-	table = append(table, procInfo{pid: 4, ppid: 1, sid: 4, birth: "d"})
-	check(false)
-	table[3].zombie = true
-	check(false)
-	check(true)
-}
-
 func TestSessionKillsForkingThreadsAfterLeaderExit(t *testing.T) {
 	// Fork after the leader exits, then allocate only in the surviving
 	// thread so the child cannot put the attempt over its cap.
@@ -476,80 +448,20 @@ ctypes.CDLL(None).pthread_exit(None)
 	}
 }
 
-// Force exactly one successor between each /proc listing and SIGSTOP. At
-// most one process can fork, and it only does so at the test's request.
-func TestKillBoundsPerpetualForks(t *testing.T) {
-	s := spec(t, `exec perl -e '
-		while (1) {
-			open F, ">ready" or die $!; close F;
-			select(undef, undef, undef, 0.001) while -e "ready";
-			my $child = fork();
-			die $! unless defined $child;
-			# Leave the parent to Kill. A normal exit of main would let
-			# the launcher tear down the group before the next scan.
-			if ($child) { sleep 20; exit }
-		}'`)
-	s.Isolation = "unsandboxed"
-	p := start(t, New(Config{}), s).(*process)
-	ready := filepath.Join(s.Dirs.Work, "ready")
-	waitFor(t, "first generation", func() bool {
-		_, err := os.Stat(ready)
-		return err == nil
-	})
-
-	// The membership callback sees our own PID once per snapshot, after
-	// the table is read and before any member is signalled.
-	g := p.g.(*sessionGroup)
-	stop := make(chan struct{})
-	generations := 0
-	g.mu.Lock()
-	g.marked = func(pid int) (bool, bool) {
-		if pid != os.Getpid() {
-			return false, true
-		}
-		select {
-		case <-stop:
-			return false, true
-		default:
-		}
-		if err := os.Remove(ready); err != nil {
-			t.Error(err)
-			return false, true
-		}
-		for {
-			if _, err := os.Stat(ready); err == nil {
-				generations++
-				return false, true
-			}
-			select {
-			case <-stop:
-				return false, true
-			case <-time.After(time.Millisecond):
-			}
-		}
+// A stopped supervisor cannot collect the exit receipt. Kill must
+// resume it and leave it alive to collect a concurrently forking payload.
+func TestKillResumesStoppedSubreaper(t *testing.T) {
+	s := spec(t, "touch ready; while true; do sleep .05; done")
+	p := start(t, New(Config{}), s)
+	waitFor(t, "payload started", func() bool { _, err := os.Stat(filepath.Join(s.Dirs.Work, "ready")); return err == nil })
+	if err := p.Freeze(); err != nil {
+		t.Fatal(err)
 	}
-	g.mu.Unlock()
-
-	result := make(chan error, 1)
-	timer := time.NewTimer(3 * time.Second)
-	defer timer.Stop()
-	go func() { result <- p.Kill() }()
-	select {
-	case err := <-result:
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Errorf("Kill while successors are still being born returned %v", err)
-		}
-		select {
-		case <-p.finished:
-			t.Error("reported a completed attempt with a live successor")
-		default:
-		}
-	case <-timer.C:
-		t.Error("Kill did not return within the teardown bound")
+	if err := p.Kill(); err != nil {
+		t.Fatal(err)
 	}
-	close(stop)
-	waitExitOf(t, p, 10*time.Second)
-	if generations < 2 {
-		t.Errorf("only %d generations forked", generations)
+	waitExitOf(t, p, 3*time.Second)
+	if !New(Config{}).(*Runner).Exited(p.Custody()) {
+		t.Fatal("subreaper did not record its drain")
 	}
 }

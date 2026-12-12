@@ -107,7 +107,11 @@ exec perl -e 'use POSIX;
 type fixtureCgroupHost struct{ host }
 
 func (fixtureCgroupHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
-	return &cgroupGroup{path: p.Dirs.Work}, &syscall.SysProcAttr{Setsid: true}, nil
+	g := &cgroupGroup{path: p.Dirs.Work}
+	if err := os.WriteFile(filepath.Join(g.path, "cgroup.events"), []byte("populated 0\n"), 0600); err != nil {
+		return nil, nil, err
+	}
+	return g, &syscall.SysProcAttr{Setsid: true}, g.pin()
 }
 
 func TestCgroupCleanupReachesNonDumpableChild(t *testing.T) {
@@ -337,50 +341,47 @@ func TestUnavailablePidfdRefusesLaunchAndAdoption(t *testing.T) {
 	}
 }
 
+type failedControls struct{ group }
+
+func (failedControls) freeze() error   { return syscall.EPERM }
+func (failedControls) thaw(bool) error { return syscall.EPERM }
+func (failedControls) kill() error     { return syscall.EPERM }
+
 func TestSessionControlFailureRetainsCustody(t *testing.T) {
-	sid := unrelatedSession(t)
-	g := newSessionGroup(sid, nil)
-	var err error
-	g.birth, err = birthOf(sid)
-	if err != nil {
-		t.Fatal(err)
-	}
-	g.deliver = func(int, string, syscall.Signal) error { return syscall.EPERM }
-	p := newProcess(linuxHost{}, &plan{Dirs: contract.AttemptDirs{Root: t.TempDir()}}, g, sid, g.birth)
+	g := failedControls{&reaperGroup{rebooted: true}}
+	p := newProcess(linuxHost{}, &plan{Dirs: spec(t, "true").Dirs}, g, 1, "birth")
+	defer close(p.gone)
 	for _, err := range []error{p.Freeze(), p.Thaw(false), p.Kill()} {
 		var failure *contract.CauseError
-		if !errors.Is(err, syscall.EPERM) || !errors.As(err, &failure) || failure.Cause.Code != "custody_unresolved" {
+		if !errors.Is(err, syscall.EPERM) || !errors.As(err, &failure) || failure.Cause.Code != "custody_unresolved" || p.CustodyIssue() != contract.CustodyControlFailed {
 			t.Fatalf("process control failure lost: %v", err)
 		}
 	}
-	p.watch(func() error { return nil })
 	if _, err := p.Reading(); !errors.Is(err, syscall.EPERM) {
-		t.Fatalf("lost cleanup failure: %v", err)
+		t.Fatalf("lost control failure: %v", err)
 	}
 	select {
 	case <-p.finished:
-		t.Fatal("released custody on cleanup failure")
+		t.Fatal("released custody on control failure")
 	default:
 	}
 }
 
-// The first row was read before its parent exited. PID 12 has since
-// been allocated to an attempt member. The child never belonged to it.
+// A stale listing claims that another session's process is a child of
+// this parent. Only an edge verified after pinning can authorize delivery.
 func TestParentReuseCannotAuthorizeChild(t *testing.T) {
-	g := newSessionGroup(11, nil)
-	g.birth = "root"
-	members, err := g.liveMembers([]procInfo{
-		{pid: 31, ppid: 12, sid: 30, birth: "foreign"},
-		{pid: 11, sid: 11, birth: "root"},
-		{pid: 12, ppid: 11, sid: 11, birth: "replacement"},
-	})
+	parent, foreign := unrelatedSession(t), unrelatedSession(t)
+	fd, err := unix.PidfdOpen(parent, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, pid := range members {
-		if pid == 31 {
-			t.Fatal("stale parent number authorized an unrelated child")
-		}
+	defer unix.Close(fd)
+	err = visitChildren(parent, fd, map[int]bool{foreign: true}, func(pid, fd int) error {
+		t.Fatal("stale parent number authorized an unrelated child")
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -404,6 +405,9 @@ func (g *transientCleanup) kill() error {
 func TestWatcherResumesAfterTransientCleanup(t *testing.T) {
 	g := &transientCleanup{cgroupGroup: cgroupGroup{path: t.TempDir()}, failed: make(chan struct{}), retry: make(chan struct{})}
 	p := newProcess(linuxHost{}, &plan{Dirs: spec(t, "true").Dirs}, g, 1, "birth")
+	if err := g.pin(); err != nil {
+		t.Fatal(err)
+	}
 	go p.watch(func() error { return nil })
 	<-g.failed
 	waitFor(t, "cleanup failure retained", func() bool {
@@ -414,6 +418,9 @@ func TestWatcherResumesAfterTransientCleanup(t *testing.T) {
 	case <-p.finished:
 		t.Fatal("released before proving exit")
 	default:
+	}
+	if p.CustodyIssue() != contract.CustodyCleanupFailed {
+		t.Error("missing typed cleanup failure")
 	}
 	close(g.retry)
 	waitExitOf(t, p, 3*time.Second)
@@ -439,16 +446,7 @@ func TestAdoptCannotForgetDetachedOrphan(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "launcher exited after supervisor", func() bool {
-		table, err := procTable()
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, row := range table {
-			if row.sid == c.Leader && !row.zombie {
-				return false
-			}
-		}
-		return true
+		return syscall.Kill(-c.Leader, 0) == syscall.ESRCH
 	})
 	if !alive(child) {
 		t.Fatal("fixture lost its detached child")

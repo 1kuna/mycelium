@@ -20,6 +20,7 @@ import (
 // plan is everything the supervisor and launcher need, written to the
 // attempt root before the supervisor starts. Adopt reads it back.
 type plan struct {
+	Reaper      string               `json:"reaper,omitempty"` // Linux boot and launch identity without a cgroup
 	Ref         contract.AttemptRef  `json:"ref"`
 	Dirs        contract.AttemptDirs `json:"dirs"`
 	Members     []member             `json:"members"` // sidecars in start order, then main (last)

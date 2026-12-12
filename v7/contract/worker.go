@@ -69,6 +69,14 @@ const (
 	PhaseRefused    AttemptPhase = "refused"  // never launched; Cause says why
 )
 
+const (
+	CauseCustodyUnresolved = "custody_unresolved"
+	CustodySupervisorLost  = "supervisor_lost"
+	CustodyControlFailed   = "process_control_failed"
+	CustodyCleanupFailed   = "cleanup_failed"
+	CustodyAdoptionFailed  = "adoption_failed"
+)
+
 type AttemptReport struct {
 	Ref             AttemptRef         `json:"ref"`
 	LiveTree        bool               `json:"live_tree,omitempty"` // the runtime checked its exact process identity

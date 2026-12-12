@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -24,9 +25,12 @@ const cgroupRoot = "/sys/fs/cgroup"
 // cgroupGroup is one attempt's cgroup under the worker slice: memory cap,
 // CPU weight, freeze and exact kill by the kernel.
 type cgroupGroup struct {
-	path   string
-	fd     *os.File // held until the supervisor is placed (CLONE_INTO_CGROUP)
-	weight int
+	path     string
+	fd       *os.File // held until the supervisor is placed (CLONE_INTO_CGROUP)
+	weight   int
+	root     *os.Root // pinned across every control operation, including concurrent close
+	identity string
+	absent   bool
 }
 
 // setupSlice prepares the delegated slice: the worker moves itself into a
@@ -97,7 +101,11 @@ func newCgroup(slice string, p *plan) (*cgroupGroup, error) {
 		g.close()
 		return nil, err
 	}
-	fd, err := os.Open(g.path)
+	if err := g.pin(); err != nil {
+		g.close()
+		return nil, err
+	}
+	fd, err := g.root.Open(".")
 	if err != nil {
 		g.close()
 		return nil, err
@@ -134,6 +142,56 @@ func (g *cgroupGroup) configure(weight int, limit uint64) error {
 		return err
 	}
 	return g.write("memory.swap.max", "0")
+}
+
+// Pin the leaf before inspecting its identity. Keep all subsequent
+// membership reads and signal writes relative to this directory.
+func (g *cgroupGroup) pin() error {
+	boot, err := bootID()
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(g.path)
+	if err != nil {
+		return err
+	}
+	info, err := root.Stat(".")
+	if err != nil {
+		root.Close()
+		return err
+	}
+	g.root = root
+	g.identity = boot + "." + strconv.FormatUint(info.Sys().(*syscall.Stat_t).Ino, 10)
+	return nil
+}
+
+func (h linuxHost) openCgroup(c contract.Custody, p *plan) (*cgroupGroup, error) {
+	id, path, versioned := strings.Cut(strings.TrimPrefix(c.Group, "cgroup:"), ":")
+	if !versioned {
+		path, id = id, ""
+	}
+	g := &cgroupGroup{path: path, weight: cpuWeight(p.Cores), identity: id}
+	if h.slice == "" || g.attemptPath() != filepath.Join(h.slice, attemptCgroup(c.Ref)) || filepath.Clean(path) != path {
+		return nil, errors.New("cgroup does not belong to this attempt")
+	}
+	if err := g.pin(); err != nil {
+		if !os.IsNotExist(err) {
+			return nil, err
+		}
+		g.absent = true
+		return g, nil
+	}
+	if versioned && g.identity != id {
+		g.releaseHandle()
+		return nil, errors.New("attempt cgroup was replaced")
+	}
+	return g, nil
+}
+
+func (g *cgroupGroup) releaseHandle() {
+	if g.root != nil {
+		g.root.Close()
+	}
 }
 
 func attemptCgroup(ref contract.AttemptRef) string {
@@ -246,14 +304,32 @@ func cpuWeight(cores float64) int {
 }
 
 func (g *cgroupGroup) write(file, value string) error {
-	if err := os.WriteFile(filepath.Join(g.path, file), []byte(value), 0); err != nil {
+	if g.absent {
+		return nil
+	}
+	var err error
+	if g.root != nil {
+		err = g.root.WriteFile(file, []byte(value), 0)
+	} else {
+		err = os.WriteFile(filepath.Join(g.path, file), []byte(value), 0)
+	}
+	if err != nil {
 		return fmt.Errorf("runtime: %s: %w", file, err)
 	}
 	return nil
 }
 
 func (g *cgroupGroup) keyed(file string) (map[string]uint64, error) {
-	f, err := os.Open(filepath.Join(g.path, file))
+	if g.absent {
+		return nil, os.ErrNotExist
+	}
+	var f *os.File
+	var err error
+	if g.root != nil {
+		f, err = g.root.Open(file)
+	} else {
+		f, err = os.Open(filepath.Join(g.path, file))
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -268,7 +344,7 @@ func (g *cgroupGroup) keyed(file string) (map[string]uint64, error) {
 	return out, sc.Err()
 }
 
-func (g *cgroupGroup) id() string { return "cgroup:" + g.path }
+func (g *cgroupGroup) id() string { return "cgroup:" + g.identity + ":" + g.path }
 
 func (g *cgroupGroup) started(int, string) {
 	if g.fd != nil {
@@ -280,18 +356,20 @@ func (g *cgroupGroup) started(int, string) {
 func (g *cgroupGroup) contained() bool { return true }
 
 func (g *cgroupGroup) members() ([]int, error) {
-	data, err := os.ReadFile(filepath.Join(g.path, "cgroup.procs"))
-	if os.IsNotExist(err) {
+	if g.absent {
 		return nil, nil
 	}
+	data, err := g.root.ReadFile("cgroup.procs")
 	if err != nil {
 		return nil, err
 	}
 	var out []int
 	for _, f := range strings.Fields(string(data)) {
-		if pid, err := strconv.Atoi(f); err == nil {
-			out = append(out, pid)
+		pid, err := strconv.Atoi(f)
+		if err != nil || pid <= 0 {
+			return nil, errors.New("invalid cgroup member")
 		}
+		out = append(out, pid)
 	}
 	return out, nil
 }
@@ -300,16 +378,17 @@ func (g *cgroupGroup) members() ([]int, error) {
 // it asynchronously after freeze and kill requests.
 func (g *cgroupGroup) waitEvent(key string, want uint64) error {
 	pause := time.Millisecond
+	deadline := time.Now().Add(2 * time.Second)
 	for {
 		ev, err := g.keyed("cgroup.events")
-		if os.IsNotExist(err) {
-			return nil
-		}
 		if err != nil {
 			return err
 		}
-		if ev[key] == want {
+		if value, ok := ev[key]; ok && value == want {
 			return nil
+		}
+		if time.Now().After(deadline) {
+			return context.DeadlineExceeded
 		}
 		time.Sleep(pause)
 		pause = min(2*pause, 50*time.Millisecond)
@@ -335,7 +414,7 @@ func (g *cgroupGroup) thaw(background bool) error {
 }
 
 func (g *cgroupGroup) kill() error {
-	if _, err := os.Stat(g.path); os.IsNotExist(err) {
+	if g.absent {
 		return nil
 	}
 	if err := g.write("cgroup.kill", "1"); err != nil {
@@ -365,7 +444,10 @@ func (g *cgroupGroup) memory() (uint64, float64, error) {
 // peak is memory.peak: every byte charged to the cgroup, page cache too, so
 // at most the counting rule's own peak plus cache (Linux 5.19 and later).
 func (g *cgroupGroup) peak() uint64 {
-	data, err := os.ReadFile(filepath.Join(g.path, "memory.peak"))
+	if g.root == nil {
+		return 0
+	}
+	data, err := g.root.ReadFile("memory.peak")
 	if err != nil {
 		return 0
 	}
@@ -400,6 +482,17 @@ func (g *cgroupGroup) attemptPath() string {
 
 func (g *cgroupGroup) close() {
 	g.started(0, "")
+	if g.absent {
+		return
+	}
+	if g.root != nil {
+		defer g.releaseHandle()
+		pinned, err := g.root.Stat(".")
+		current, statErr := os.Stat(g.path)
+		if err != nil || statErr != nil || !os.SameFile(pinned, current) {
+			return
+		}
+	}
 	os.Remove(g.path)
 	if outer := g.attemptPath(); outer != g.path {
 		os.Remove(outer)

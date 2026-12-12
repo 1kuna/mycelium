@@ -149,7 +149,8 @@ func (h linuxHost) protectsPublicImages() bool { return h.enforcer == "bwrap" }
 
 func (h linuxHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
 	if h.slice == "" {
-		return newSessionGroup(0, nil), &syscall.SysProcAttr{Setsid: true}, nil
+		g, err := newReaper(p)
+		return g, &syscall.SysProcAttr{Setsid: true}, err
 	}
 	g, err := newCgroup(h.slice, p)
 	if err != nil {
@@ -162,20 +163,12 @@ func (h linuxHost) openGroup(c contract.Custody, p *plan) (group, error) {
 	if err := h.checkControl(); err != nil {
 		return nil, custodyError(err)
 	}
-	if path, ok := strings.CutPrefix(c.Group, "cgroup:"); ok {
-		if h.slice == "" || !within(h.slice, path) || path == h.slice {
-			return nil, fmt.Errorf("runtime: custody cgroup %q is outside the worker slice", path)
-		}
-		return &cgroupGroup{path: path, weight: cpuWeight(p.Cores)}, nil
+	if strings.HasPrefix(c.Group, "cgroup:") {
+		g, err := h.openCgroup(c, p)
+		return g, custodyError(err)
 	}
-	sid, ok := strings.CutPrefix(c.Group, "session:")
-	n, err := strconv.Atoi(sid)
-	if !ok || err != nil || n != c.Leader {
-		return nil, fmt.Errorf("runtime: custody group %q is not this attempt's session", c.Group)
-	}
-	g := newSessionGroup(n, nil)
-	g.birth = c.Birth
-	return g, nil
+	g, err := openReaper(c, p)
+	return g, custodyError(err)
 }
 
 func (linuxHost) devices(p *plan, pids []int, cuda computeMemory) (map[string]uint64, error) {
