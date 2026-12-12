@@ -41,7 +41,7 @@ func coldFixture(t *testing.T) (*Store, *ColdTier, *coldInventory, *contract.Fak
 		t.Fatal(err)
 	}
 	s.disk = func(string) (uint64, uint64, error) { return 9000, 10000, nil }
-	c := s.WithColdTier(t.TempDir(), "", 100, index, clock)
+	c := s.WithColdTier(t.TempDir(), "", 100, index, clock, nil)
 	c.disk = func(*os.Root) (uint64, uint64, error) { return 9000, 10000, nil }
 	return s, c, index, clock
 }
@@ -133,7 +133,7 @@ func TestColdTierRestartAtEveryDemotionStep(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			next := restarted.WithColdTier(c.path, "", c.floor, index, clock)
+			next := restarted.WithColdTier(c.path, "", c.floor, index, clock, nil)
 			next.disk = c.disk
 			forceCold(restarted)
 			readBlob(t, restarted, ref, contents)

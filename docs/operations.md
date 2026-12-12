@@ -390,6 +390,55 @@ environment. Keep credential files owner-only and free of ACLs that expose them
 when a job can traverse their parent directories. Set the existing worker's
 `service.log` to mode `0600` before enabling plain jobs.
 
+### Share a queue host's disk with a worker
+
+On Linux with the unified cgroup hierarchy, put a measured I/O budget on
+the whole `myce-worker.service`. The worker process, attempt cgroups, and
+foreground and prewarm environment builders all share it. Keep the queue
+service in its own cgroup. The queue's background NAS copies use the
+[file-store copy budget](#configure-a-v7-queue-cold-tier).
+
+With new grants held, identify the block device that services SQLite and
+any competing hot store, attempt workspace or cache. Confirm the kernel
+accounts for the traffic at that device's major and minor numbers in
+`io.stat`, especially for LVM or other stacked storage. Measure available
+read and write headroom with representative concurrent traffic on an
+isolated host. Reserve room for SQLite syncs and accepted queue traffic
+before allocating bandwidth to the worker and the NAS copy loop. The
+usable budget depends on the device, filesystem writeback and I/O mix.
+
+After approval for a trial, use the installed services' user manager.
+With `device` set to the measured block device path, `devno` to its
+major:minor, and `read_bps` and `write_bps` to positive byte rates:
+
+```sh
+systemctl --user set-property --runtime myce-worker.service \
+  "IOReadBandwidthMax=$device $read_bps" \
+  "IOWriteBandwidthMax=$device $write_bps"
+bash deploy/check-queue-host-io.sh "$devno" "$read_bps" "$write_bps"
+```
+
+The readback requires cgroup v2 with the I/O controller available to
+the user manager. Keep grants held if kernel readback fails or worker
+and build I/O fails to show up on the capped device. A systemd property
+alone doesn't verify enforcement. Co-located workers without this Linux
+controller need independently protected storage before serving work on
+a shared queue disk.
+
+Record the prior bandwidth settings before a trial. Restore them through
+the same user manager if the trial fails. If neither limit was previously
+set, pass `IOReadBandwidthMax=` and `IOWriteBandwidthMax=` to clear the
+trial rates. Recheck `io.max`. Persist a validated configuration with
+`set-property` without `--runtime`. Leave the worker's existing attempt
+cgroups and running processes in place throughout.
+
+Verify with one controlled attempt and concurrent cold-tier copying.
+Require SQLite syncs at or below about 100 ms, zero check-in deadlines
+missed across the fleet, and measured progress from the attempt and
+copy loop. A bandwidth limit only regulates attributed block I/O.
+Buffered writeback, device flushes and other queue loads still need to
+fit the observed latency budget.
+
 ### Configure a v7 queue cold tier
 
 The queue keeps its database, uploads and newly published blobs on its local
@@ -410,6 +459,12 @@ or beside the database. A zero `min_free_bytes` uses the configured volume's
 normal floor. For a cold tier this setting applies to the share. Local
 admission still uses the queue host's volume floor.
 
+Set `nas_copy_bytes_per_second` in the same file to pace background NAS
+copies. One budget covers cold-tier preparation, checkpoint mirroring and
+legacy upload recovery together. The queue reads it at startup. An omitted
+or zero value leaves copying unpaced. The limit is on application bytes
+issued in small chunks. Use the device measurements below to choose it.
+
 For SMB, the queue host's CIFS client must send SMB FLUSH and the storage
 server must honor it. The supported setup uses Samba `strict sync = yes`,
 ext4 with its ordered journal and write barriers, and storage that honors
@@ -428,8 +483,10 @@ unavailable. Both tiers follow the same default 72-hour retention. Protect
 cold-only blobs with your storage backup if the share's underlying volume can
 be lost.
 
-Create `file-store.pause` beside the database to fence local reclamation by
-the tierer. Keep it present until the release and mount have been verified.
+Create `file-store.pause` beside the database to defer new demotions,
+interrupt a preparing copy at its next read, and fence local reclamation.
+The pause can't interrupt an outstanding kernel I/O request. Keep it
+present until the release and mount have been verified.
 After removing it, confirm the queue logs a verified demotion when local
 space needs headroom, and fetch an affected blob by SHA-256.
 

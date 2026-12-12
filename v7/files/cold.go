@@ -35,6 +35,7 @@ type ColdTier struct {
 	floor       uint64
 	index       ColdIndex
 	clock       contract.Clock
+	budget      *NASCopyBudget
 	pending     map[string]coldCopy
 	locks       [256]sync.Mutex // only cold maintenance takes these
 	restoring   atomic.Bool
@@ -51,9 +52,9 @@ type coldCopy struct {
 }
 
 // WithColdTier attaches the configured secondary volume before serving.
-func (s *Store) WithColdTier(path, mount string, floor uint64, index ColdIndex, clock contract.Clock) *ColdTier {
+func (s *Store) WithColdTier(path, mount string, floor uint64, index ColdIndex, clock contract.Clock, budget *NASCopyBudget) *ColdTier {
 	c := &ColdTier{hot: s, path: path, mount: mount, floor: floor, index: index, clock: clock,
-		pending: make(map[string]coldCopy), disk: coldUsage, flush: flushColdFile}
+		budget: budget, pending: make(map[string]coldCopy), disk: coldUsage, flush: flushColdFile}
 	c.open = c.openVolume
 	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context) error {
 		return verifyColdFile(ctx, root, path, ref, c.mount != "")
@@ -66,6 +67,8 @@ func (s *Store) WithColdTier(path, mount string, floor uint64, index ColdIndex, 
 // writeback before making a NAS copy the only one. A queue restart discards
 // this evidence and starts the waiting period again.
 const coldMinAge = 30 * time.Minute
+
+var errColdPaused = errors.New("cold tier paused")
 
 // An os.Root keeps operations on the checked share even if it is detached.
 // Opening an unmounted directory is harmless, and checkVolume rejects it.
@@ -211,6 +214,9 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, 
 			break
 		}
 		prepared, removed, err := c.demoteOne(ctx, root, ref, paused)
+		if errors.Is(err, errColdPaused) {
+			break
+		}
 		if err != nil && !errors.Is(err, ErrNoRoom) {
 			return count, reclaimed, fmt.Errorf("blob %s: %w", ref.SHA256, err)
 		}
@@ -305,7 +311,7 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 		}
 	}
 	if current == nil {
-		if err := c.copy(ctx, root, src, path, ref); err != nil {
+		if err := c.copy(ctx, root, src, path, ref, paused); err != nil {
 			return false, false, err
 		}
 		current, err = root.Lstat(path)
@@ -317,7 +323,7 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 	return true, false, nil
 }
 
-func (c *ColdTier) copy(ctx context.Context, root *os.Root, src *os.File, path string, ref contract.FileRef) error {
+func (c *ColdTier) copy(ctx context.Context, root *os.Root, src *os.File, path string, ref contract.FileRef, paused func() bool) error {
 	if err := c.checkVolume(root); err != nil {
 		return err
 	}
@@ -350,7 +356,7 @@ func (c *ColdTier) copy(ctx context.Context, root *os.Root, src *os.File, path s
 	}
 	defer root.Remove(tmp)
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, h), contextReader{ctx, src})
+	n, err := io.Copy(io.MultiWriter(f, h), c.budget.reader(ctx, coldSource{src, paused}))
 	if err == nil && (n != ref.SizeBytes || hex.EncodeToString(h.Sum(nil)) != ref.SHA256) {
 		err = ErrIntegrity
 	}
@@ -360,7 +366,25 @@ func (c *ColdTier) copy(ctx context.Context, root *os.Root, src *os.File, path s
 	if err := errors.Join(err, f.Close()); err != nil {
 		return err
 	}
+	if paused() {
+		return errColdPaused
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return root.Rename(tmp, path)
+}
+
+type coldSource struct {
+	io.Reader
+	paused func() bool
+}
+
+func (r coldSource) Read(p []byte) (int, error) {
+	if r.paused() {
+		return 0, errColdPaused
+	}
+	return r.Reader.Read(p)
 }
 
 // Samba must honor SMB FLUSH. On the supported ext4 share, flushing the

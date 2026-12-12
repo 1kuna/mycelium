@@ -14,10 +14,11 @@ import (
 // With a mount, Root is the cold volume and the database directory is hot.
 // Migrate imports sessions left by the former NAS-primary release once.
 type FileStoreConfig struct {
-	Root         string `json:"root"`
-	Mount        string `json:"mount,omitempty"`
-	MinFreeBytes uint64 `json:"min_free_bytes,omitempty"`
-	Migrate      bool   `json:"migrate,omitempty"`
+	Root                  string `json:"root"`
+	Mount                 string `json:"mount,omitempty"`
+	MinFreeBytes          uint64 `json:"min_free_bytes,omitempty"`
+	Migrate               bool   `json:"migrate,omitempty"`
+	NASCopyBytesPerSecond int64  `json:"nas_copy_bytes_per_second,omitempty"`
 }
 
 func ReadFileStoreConfig(db string) (FileStoreConfig, error) {
@@ -36,6 +37,9 @@ func ReadFileStoreConfig(db string) (FileStoreConfig, error) {
 }
 
 func (c FileStoreConfig) validate(local string) error {
+	if c.NASCopyBytesPerSecond < 0 {
+		return errors.New("nas_copy_bytes_per_second must be nonnegative")
+	}
 	if c.Root == "" {
 		if c.Mount != "" || c.Migrate {
 			return errors.New("file-store.json needs a root for a mounted store or upload restoration")
