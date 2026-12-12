@@ -46,10 +46,20 @@ class Deployment:
         primary = self.pools[0]
         snapshot = primary.job["model_snapshots"]["chat"]
         ready = [len(pool.published & pool.live().keys()) for pool in self.pools]
-        return {"model": primary.model, "repo": snapshot["repo"], "revision": snapshot["revision"],
-                "context": self.context, "replicas": sum(ready),
-                "slots": sum(pool.slots * count for pool, count in zip(self.pools, ready)),
-                "requested_replicas": sum(pool.requested for pool in self.pools)}
+        status = {"model": primary.model, "repo": snapshot["repo"], "revision": snapshot["revision"],
+                  "context": self.context, "replicas": sum(ready),
+                  "slots": sum(pool.slots * count for pool, count in zip(self.pools, ready)),
+                  "requested_replicas": sum(pool.requested for pool in self.pools)}
+        changes = [pool.replacement for pool in self.pools if pool.replacement]
+        if changes:
+            status["replacement"] = "failed" if "failed" in changes else "starting"
+        return status
+
+    def check_replacement(self):
+        status = self.status()
+        if "replacement" in status:
+            raise Refusal(409, "replica_reloading", "engine replacement " + status["replacement"],
+                          available=status["replicas"])
 
     async def release(self):
         results = await asyncio.gather(*(pool.release() for pool in self.pools), return_exceptions=True)
@@ -59,23 +69,28 @@ class Deployment:
     async def reserve(self, unit, count):
         # Existing backend-specific copies count toward the target. Queue
         # new demand on the configured primary recipe across all its targets.
+        self.check_replacement()
         for pool in self.pools:
             await pool.remove_finished()
             if pool.releasing:
                 raise Refusal(503, "release_pending", "release unconfirmed, retry replicas=0")
-        targets = []
-        for pool in self.pools:
-            keep = min(count, pool.requested) if unit == "replicas" else pool.requested
-            targets.append(keep)
+        targets = [0] * len(self.pools)
+        # Keep serving copies before waiting copies, across backends too.
+        if unit == "replicas":
+            for i, pool in enumerate(self.pools):
+                targets[i] = min(count, len(pool.live()))
+                count -= targets[i]
+        for i, pool in enumerate(self.pools):
+            keep = min(count, pool.requested - targets[i]) if unit == "replicas" else pool.requested
+            targets[i] += keep
             count -= keep * (pool.slots if unit == "slots" else 1)
         if count > 0:
             targets[0] += math.ceil(count / self.pools[0].slots) if unit == "slots" else count
         for pool, target in zip(self.pools, targets):
-            if not target:
-                await pool.release()
+            if not target and not pool.requested:
                 continue
             job = pool.job
-            if target != pool.requested and (pool.live() or pool.state.high_water):
+            if target > pool.requested and (pool.live() or pool.state.high_water):
                 job, _ = await measured_copy(pool)
             await pool.reserve(target, job)
 
@@ -83,6 +98,7 @@ class Deployment:
         if count == 0:
             await self.release()
             return
+        self.check_replacement()
         for pool in self.pools:
             await pool.remove_finished()
         current = self.status()
@@ -313,6 +329,9 @@ class Deployments:
         app.router.add_put("/v1/replicas", self.scale)
         app.router.add_post("/v1/chat/completions", self.chat)
         app.router.add_get("/replica/{job}/{attempt:[0-9]+}", self.connect)
+        for group in self.aliases.values():
+            for pool in group.pools:
+                app.on_startup.append(pool.start_replacement)
         app.on_shutdown.append(self.shutdown)
         return app
 
