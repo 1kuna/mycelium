@@ -66,6 +66,11 @@ func statusLine(j contract.Job) string {
 		environment = clauses(". ", environment, fmt.Sprintf("Environment failure (%s): %s", c.DetailCode, oneLine(c.Reason)))
 	}
 	parts := []string{head, clauses("; next: ", oneLine(reason), oneLine(next))}
+	for _, copy := range j.Copies {
+		if copy.Hold != nil && (copy.Attempt != j.Attempt || j.State.Terminal()) {
+			parts = append(parts, clauses("; next: ", oneLine(copy.Hold.Summary()), oneLine(copy.Hold.Next)))
+		}
+	}
 	for _, group := range j.PieceHolds {
 		detail := oneLine(group.Hold.Summary())
 		if j.State.Terminal() {
@@ -185,16 +190,4 @@ func fleetSummary(s contract.CompactStatus) (state, sentence, next string) {
 		attention(fmt.Sprintf("alerts active in %d kinds", len(s.Alerts)), "myce status --sections alerts")
 	}
 	return state, sentence, next
-}
-
-func printCustody(out io.Writer, alerts []contract.Alert) error {
-	for _, a := range alerts {
-		if a.Code != contract.CauseCustodyUnresolved {
-			continue
-		}
-		if _, err := fmt.Fprintf(out, "%s (%s) %s. Next: %s.\n", a.Code, a.DetailCode, oneLine(a.Text), oneLine(a.Next)); err != nil {
-			return err
-		}
-	}
-	return nil
 }

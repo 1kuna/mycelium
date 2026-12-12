@@ -38,15 +38,30 @@ any child starts can issue the same receipt.
 
 A restarted worker checks the same launch identity and receipt. Losing the
 subreaper without a receipt leaves no way to disprove a detached survivor.
-Keep the reservation and files. Retry transient failures, report
-`custody_unresolved` with the affected attempt and operator action in
-`myce status` and `myce health`, and withhold live proof. Restore process
+Keep the reservation and files. Retry transient failures and withhold live
+proof. Project the typed custody cause as the shared operator hold in
+`myce status` and `myce health`. Include the exact attempt, machine and
+next action. Keep an older copy's hold visible after another copy finishes. Restore process
 control and restart the worker to retry adoption. If the receipt is lost,
 drain other work and arrange an operator-approved host reboot. A changed
 Linux boot ID proves every process from that launch has exited.
 For a legacy launch with no boot ID the first adoption records the
-observed boot against the exact custody record. Legacy session numbers
-and populated unversioned cgroup paths cannot authorize a signal.
+observed boot against the exact custody record. An in-place upgrade
+pins the old supervisor, checks that it is a waitable direct child with
+the supervisor invocation and open reserved exit inode, then checks
+liveness. For a legacy cgroup verify that supervisor in the pinned leaf.
+Without this proof, retain the normal exit watcher, log tail and result
+delivery. Withhold signals until proof is available. A completed legacy
+subreaper receipt or an observed empty leaf settles natural completion.
+
+The supervisor reserves a temporary receipt beside the pending record.
+Sync the final receipt, rename it and sync the directory before publishing
+the exit to the worker. Journal each attempt's active environment process
+before launch, including steps in private caches. Cancellation retains
+custody until exit. Worker shutdown can leave the journal for replay.
+A failed WSL kill stays pending across readings until the guest confirms it.
+A kernel without child enumeration can still run delegated jobs. The
+worker advertises the missing capability when it has no delegation.
 Without a delegated CPU controller the tree inherits its launch priority.
 Resuming it uses pidfds and preserves that priority.
 

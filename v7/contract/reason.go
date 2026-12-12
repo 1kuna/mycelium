@@ -53,6 +53,9 @@ const (
 )
 
 var reasonOwners = map[string]Owner{
+	CustodyLegacyUnverified: OwnerOperator, CustodyProofFailed: OwnerOperator,
+	CustodyContainmentLost: OwnerOperator, CustodySupervisorLost: OwnerOperator,
+	CustodyCleanupFailed: OwnerOperator, CustodyControlFailed: OwnerOperator, CustodyAdoptionFailed: OwnerOperator,
 	ReasonDarwinRepair: OwnerMycelium, ReasonDarwinJobCleanup: OwnerOperator,
 	ReasonStarting: OwnerMycelium, ReasonWaitingForRoom: OwnerMycelium, ReasonBehindHigher: OwnerMycelium,
 	ReasonFasterElsewhere: OwnerMycelium, ReasonPreparing: OwnerMycelium, ReasonReleasing: OwnerMycelium,

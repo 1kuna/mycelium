@@ -94,8 +94,8 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 		}
 	}
 	for _, a := range v.Alerts {
-		if a.Code == contract.CauseCustodyUnresolved && (project == "" || a.Ref != nil && projects[a.Ref.Job] == project) {
-			out.CustodyIssues = append(out.CustodyIssues, a)
+		if a.Hold != nil && a.Ref != nil && (project == "" || projects[a.Ref.Job] == project) {
+			out.Waiting = append(out.Waiting, contract.WaitState{ID: a.Ref.Job, State: contract.StateStopping, Hold: a.Hold, Reason: a.Hold.Code})
 		}
 	}
 	inScope := func(job, observedProject, cause string) bool {

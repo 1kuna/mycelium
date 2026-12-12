@@ -690,9 +690,13 @@ func TestCustodyLeaveForgetsStoppedMachineAfterReplacement(t *testing.T) {
 	if len(reply.Stale) != 0 || !custodyHeld(e, original) {
 		t.Fatalf("interrupted rebind lost custody: %+v", reply)
 	}
-	if issues := e.job(j.ID).CustodyIssues; len(issues) != 1 || issues[0].Ref == nil || *issues[0].Ref != original ||
-		issues[0].DetailCode != contract.CustodyAdoptionFailed || issues[0].Next == "" {
-		t.Fatalf("lost the old copy's custody issue after replacement: %+v", issues)
+	if copies := e.job(j.ID).Copies; len(copies) != 1 || copies[0].Attempt != original.Attempt ||
+		copies[0].Hold == nil || copies[0].Hold.Code != contract.CustodyAdoptionFailed || copies[0].Hold.Next == "" {
+		t.Fatalf("lost the old copy's custody hold after replacement: %+v", copies)
+	}
+	if v, err := e.q.View(e.ctx); err != nil || len(v.Alerts) != 1 || v.Alerts[0].Ref == nil ||
+		*v.Alerts[0].Ref != original || v.Alerts[0].Hold == nil || v.Alerts[0].Hold.Code != contract.CustodyAdoptionFailed {
+		t.Fatalf("lost fleet hold for old copy: %+v, %v", v.Alerts, err)
 	}
 	if err := e.complete("m1", "s3", original, true, "", nil); !errors.Is(err, contract.ErrStale) {
 		t.Fatalf("cleanup reactivated the original offer: %v", err)
@@ -703,7 +707,7 @@ func TestCustodyLeaveForgetsStoppedMachineAfterReplacement(t *testing.T) {
 		t.Fatalf("missing cleanup acknowledgement: %+v", reply)
 	}
 	e.reopen()
-	if got := e.job(j.ID); got.Attempt != next.Ref.Attempt || got.State != contract.StateSucceeded || len(got.CustodyIssues) != 0 || custodyHeld(e, original) {
+	if got := e.job(j.ID); got.Attempt != next.Ref.Attempt || got.State != contract.StateSucceeded || len(got.Copies) != 0 || custodyHeld(e, original) {
 		t.Fatalf("cleanup changed the result or stranded the reservation: attempt %d, state %s, held %t", got.Attempt, got.State, custodyHeld(e, original))
 	}
 }
@@ -874,15 +878,14 @@ func TestCustodyIssueSurvivesRestartUntilRecovery(t *testing.T) {
 	e.checkin("m1", "s1", report)
 	e.reopen()
 	v, err := e.q.View(e.ctx)
-	if err != nil || len(v.Alerts) != 1 || v.Alerts[0].DetailCode != contract.CustodyControlFailed ||
-		v.Alerts[0].Next == "" || strings.Contains(v.Alerts[0].Text, "private diagnostic") {
-		t.Fatalf("fleet custody %+v, %v", v.Alerts, err)
-	}
-	if issues := e.job(j.ID).CustodyIssues; len(issues) != 1 || issues[0].Code != contract.CauseCustodyUnresolved {
-		t.Fatalf("job custody %+v", issues)
+	h := e.job(j.ID).Hold
+	if err != nil || len(v.Jobs) != 1 || h == nil || v.Jobs[0].Hold == nil || *v.Jobs[0].Hold != *h ||
+		h.Code != contract.CustodyControlFailed || h.Owner != contract.OwnerOperator || h.Next == "" ||
+		h.Clears == "" || h.Deadline != nil || h.Scope != "m1" || strings.Contains(h.Detail, "private diagnostic") {
+		t.Fatalf("fleet and job custody hold %+v, %v", h, err)
 	}
 	e.checkin("m1", "s1", running(start.Ref))
-	if len(e.job(j.ID).CustodyIssues) != 0 || !custodyHeld(e, start.Ref) {
+	if e.job(j.ID).Hold != nil || !custodyHeld(e, start.Ref) {
 		t.Fatal("recovery did not clear just the issue")
 	}
 }

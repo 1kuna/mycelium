@@ -243,11 +243,11 @@ func (w *worker) preparationObserver(a *attempt) env.StepCustody {
 	return env.StepCustody{
 		Lifetime: w.ctx,
 		Record: func(step *contract.Custody) error {
-			w.mu.Lock()
+			w.lockRecord(a)
 			defer w.mu.Unlock()
 			rec := a.rec
 			rec.Preparation = step
-			if err := writeRecord(w.cfg.Node.StateRoot, rec); err != nil {
+			if err := w.writeRecordLocked(a, rec); err != nil {
 				return err
 			}
 			a.rec.Preparation = step

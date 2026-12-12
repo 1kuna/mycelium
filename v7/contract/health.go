@@ -71,12 +71,11 @@ type CapacityMiss struct {
 
 type HealthReport struct {
 	Waiting  []WaitState      `json:"waiting,omitempty"`
-	CustodyIssues []Alert          `json:"custody_issues,omitempty"`
-	From          time.Time        `json:"from"`
-	Now           time.Time        `json:"now"`
-	Project       string           `json:"project,omitempty"`
-	Machines      []MachineHealth  `json:"machines"`
-	Webhooks      *WebhookFailures `json:"webhooks,omitempty"`
+	From     time.Time        `json:"from"`
+	Now      time.Time        `json:"now"`
+	Project  string           `json:"project,omitempty"`
+	Machines []MachineHealth  `json:"machines"`
+	Webhooks *WebhookFailures `json:"webhooks,omitempty"`
 }
 
 // WebhookFailures counts obligations still owed after a failed attempt.

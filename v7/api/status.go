@@ -258,8 +258,8 @@ func idleNext(s contract.CompactStatus) string {
 }
 
 func alertNext(a contract.Alert) string {
-	if a.Next != "" {
-		return a.Next
+	if a.Hold != nil {
+		return a.Hold.Next
 	}
 	switch a.Code {
 	case "machine_silent":
