@@ -40,10 +40,12 @@ accelerators as components (MY-06).
 3. **Progress can move.** A job that saves progress continues on another
    compatible machine from its last accepted save. Results are attempt-specific,
    so stale executions are rejected, and output writes must be safe to repeat.
-4. **One local network, one queue authority.** No peer network or replicated
-   registry. The approved [shared-queue design](design-queue-beyond-one-host.md)
-   (MY-40) moves that authority to a NAS database with a renewable coordinator
-   turn; until its stage 3 cutover the single SQLite queue is authoritative.
+4. **One local network, one transactional queue.** Standalone SQLite owns
+   decisions until the sealed cutover. In the [shared queue](design-queue-consensus.md)
+   (MY-40), trusted members keep complete replicas. Three ordinary machines
+   vote. The leader handles all current reads and writes and issues starts
+   only after two durable copies and local apply. Payload files stay on
+   independent shared storage. Loss of quorum pauses decisions.
 5. **One machine is one hypha.** One worker owns the machine and shares its CPU
    and RAM once ([one machine, one worker](#one-machine-one-worker)).
 6. **Plain native commands.** Native processes, environments and sidecars are
@@ -685,6 +687,6 @@ placement and verified file transport.
 
 Later: one job across several machines (#69), wider resource vision (#17, #22),
 automatic dependency detection for arbitrary projects, and the
-[shared-queue](design-queue-beyond-one-host.md) stages (MY-40). Joining and
+[shared-queue](design-queue-consensus.md) cutover (MY-40). Joining and
 leaving keep improving under the [seamless-membership design](design-seamless-membership.md)
 (MY-65).

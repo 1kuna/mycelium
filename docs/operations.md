@@ -749,9 +749,9 @@ Use the installer, service manager, a verified stopped-state backup and SQLite
 integrity checking. There is no `myce backup` or `myce restore` command.
 The database holds project receiver URLs and credential digests. Make every
 backup or copy owner-only: run `sqlite3 .backup` and any copy under `umask
-077`, check the result is mode `0600` in a `0700` directory, and treat
-shared-queue replicas and the shared PostgreSQL database, its grants, its
-backups and any statement or parameter logging as carrying the full URLs.
+077`, check the result is mode `0600` in a `0700` directory, and protect
+[shared-queue](design-queue-consensus.md) replicas, Raft logs, migration
+journals, snapshots and staging copies as carrying the full URLs.
 Rehearse on an isolated queue fixture before an authorized cutover. Measure disk
 headroom, transfer and verification time, and restore/rejoin time for the actual
 roots; derive downtime and recovery expectations from that rehearsal.
@@ -773,9 +773,10 @@ Inventory the active configuration and every referenced root. Preserve privately
   learned curves, live policy, maintenance and release approvals. Paused jobs,
   their reason/expiry/revision and waiting qualification jobs are live state;
   preserve them with their original submission keys, inputs and queue age.
-- Queue file store (`blobs/`, `uploads/` and `tmp/` beside the v7 database by
-  default), the configured cold-tier blob root and mount, retained logs and
-  any other referenced roots.
+- Queue file store (`blobs/`, `project-wheels/`, `uploads/` and `tmp/`
+  beside the v7 database by default), the configured cold-tier root and
+  mount, accepted upload prefixes and state, expiry and restoration
+  markers, retained logs and any other referenced roots.
 - Joining identity (`DB.joining` by default), certificate/private key, enrollment
   authority and existing credential. An identity change invalidates existing pins.
 - Saved config, catalogs, policy/bootstrap files, publisher trust, credential
@@ -784,7 +785,8 @@ Inventory the active configuration and every referenced root. Preserve privately
 
 Shared checkpoints/models stay on their existing storage with relative
 assignments. Configure destination-local mount roots and preserve worker spools
-and identities in place. Across operating systems, preserve configuration meaning
+and identities in place. Never restore an older worker ledger under the same
+identity. Across operating systems, preserve configuration meaning
 and permissions; generate native service metadata rather than copying units.
 
 ### Consistent copy and restore

@@ -158,7 +158,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - Adding a supported machine type takes one command. (MY-08)
 - The CUDA node keeps a 4 GB owner memory reserve. (MY-48)
 - The owner's personal machines, including the RTX 4090 Windows desktop, lend compute only while the owner switches them on. They're off by default, with a simple on/off app (#2682). On lends fully: the owner's own use doesn't freeze or move the work, and Off is the only thing that takes it away. This replaces MY-57's "entirely off limits". (MY-72)
-- The queue is shared across machines, so nothing is lost when one goes down and every machine adds to the collective rather than becoming a new dependency. Simplest and best first. The approved design is [design-queue-beyond-one-host.md](design-queue-beyond-one-host.md). (MY-40)
+- Spread queue state across fleet machines. Make decisions transactional so two machines cannot start the same attempt and losing one machine preserves the whole queue. Simplest and best first. [Implementation contract](design-queue-consensus.md). (MY-40)
 
 <details><summary>Sources</summary>
 
@@ -167,7 +167,8 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - MY-48, 2026-11-12: “[the CUDA node] let’s do 4gb”.
 - MY-57, 2026-11-25: “no the 4090 is entirely off limits”.
 - MY-72, 2026-12-02, superseding MY-57: “i want to have mycelium on my personal PC but i want to be able to just turn it on when im away and my pc is on and turn it off when im using it and just off by default honestly.” Same message, on the laptop: “maybe a "enable while closed and plugged in" or something”. Timing: “add it to the plan to have soon”; not joined yet. 2026-12-03, picking the app's design: “i mix between A and C, but i'm leaning C.” On the owner's own activity: “for touching the trackpad i think keep it running even if im using it. sometimes i'll watch youtube while agents use my gpu for harder work”.
-- MY-40, 2026-11-09: “i want the queue to be something the machines share rather than just running on one machine. … that way if a machine goes down, nothing is truly lost.” 2026-11-25: “every machine is meant to be additive to the collective not just cripple it” and “i want simplest and best before we start trying to be cute and safe”. Approving the revised design: “you can implement the shared queue idk what you had to ask me but i trust you got it right”.
+- MY-40, 2026-12-12, current ruling. “the information is spread across the entire organism. So it shouldn't just be sitting on one node. It should be split across all nodes and find a way to... balance that so it's... sort of transactional, so there's no collisions... if one machine goes down, it doesn't take down that part of the queue”
+  Earlier direction, 2026-11-09. “i want the queue to be something the machines share rather than just running on one machine. … that way if a machine goes down, nothing is truly lost.” 2026-11-25. “every machine is meant to be additive to the collective not just cripple it” and “i want simplest and best before we start trying to be cute and safe”. On the earlier design, “you can implement the shared queue idk what you had to ask me but i trust you got it right”.
 
 </details>
 

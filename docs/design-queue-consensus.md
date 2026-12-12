@@ -1,34 +1,30 @@
 # A queue that survives the loss of one fleet machine
 
-Proposal for [MY-40](DECISIONS.md#my-40) and
+Implementation contract for [MY-40](DECISIONS.md#my-40) and
 [#1176](https://github.com/1kuna/mycelium/issues/1176), 2026-12-12.
-It would replace the PostgreSQL turn in the
-[approved design](design-queue-beyond-one-host.md) and
-[P10](v7/spec.md#p10-my-40-shared-authority-later). This requires revising
-[v7 §1, item 7](v7/spec.md#1-hard-constraints) to permit peer voting.
-Today one SQLite queue still makes every decision.
+This is the [v7 P10 design](v7/spec.md#p10-my-40-shared-authority).
+Standalone SQLite remains authoritative until the sealed cutover.
 
 ## Decision
 
 Run one Raft group inside `myce queue`. Give **every trusted queue member
 a complete local SQLite copy**. Three ordinary fleet machines vote. A
 decision needs durable log entries on **two of the three**. The elected
-leader orders writes. Other members serve reads, route requests and catch
-up independently. All can still run jobs. This fits in one binary with
-the existing shared storage for payload files.
+leader handles every authoritative read and write. Other members route
+requests and catch up independently. All can still run jobs. This fits in
+one binary with independent shared storage for payload files.
 
 For example, two voters record an offer to start attempt 7. The leader
 dies before the reply arrives. The third voter has only seen attempt 6.
 It cannot win the other survivor's vote with its shorter log. The next
 leader recovers the offer and can resend 7 to its custodian. A machine
-asleep throughout this exchange must catch up before answering a current
-read. This is how the fleet knows about a start even when some members
-are unreachable. Waiting for every copy would let one sleeping machine
+asleep throughout this exchange learns of 7 on rejoin and asks the leader
+for current state. Waiting for every copy would let one sleeping machine
 stop the queue.
 
 The [disk incident](https://github.com/1kuna/mycelium/issues/3024) showed
 that a live process with a blocked disk can miss check-ins across the fleet.
-The approved PostgreSQL design lets a single survivor work while it can
+The earlier PostgreSQL design lets a single survivor work while it can
 reach the database. All writes still wait for that database's disk. Giving
 PostgreSQL synchronous replicas, elections and fencing would require
 operating another cluster. Sharding by job would need cross-shard commits
@@ -40,21 +36,28 @@ briefly pauses decisions for an election and client reconnection. With
 just one voter available, workers can continue existing commands and
 spool reports. New decisions wait. A lone survivor cannot distinguish
 a power failure from a partition in which the other two are serving.
-Qualify three ordinary machines that can normally stay reachable together
-before switching. A one-machine
-queue remains useful for development and small installations. It has no
-single-loss guarantee.
+Standalone installations have no single-loss guarantee.
 
 ## Membership and access
 
-- Choose the three on independent local disks using observed uptime, link
-  latency and durable write latency **under job load**. Reserve space for
-  log growth and snapshot replacement above the fleet disk floor. Separate
-  worker lending from queue membership. Going Off, sleeping or losing
-  Wi-Fi leaves the voting configuration in place.
+- Choose three ordinary machines with independent local disks. Qualify
+  **all three pairs** with the third offline, each survivor leading in
+  turn, under concurrent job and storage load. Measure sustained joint
+  uptime, link loss, durable writes, elections and reconnects. Include
+  common power and network dependencies in the private placement record.
+  Machines on Wi-Fi or with disk contention start as learners until they
+  pass. Reserve log and snapshot space above the fleet disk floor.
+- **MY-45 deployment assumption.** Keep the existing placement of always-on
+  project services and on-demand jobs under [MY-45](DECISIONS.md#my-45).
+  Turning a worker Off leaves its voting configuration in place. To survive
+  one loss, all three queue services normally need to run together, even
+  between jobs. Confirm that the owner accepts these background services
+  as fleet infrastructure on the two additional machines, including any
+  change to sleep policy. Keep standalone authority until the policy and
+  measured availability both support the trio.
 - Enroll other trusted machines as Raft **learners**. A learner receives the
-  same records without voting or leading. An intermittent Mac can serve
-  local history between sleeps. A personal PC can be a client only. Joining
+  same records without voting or leading. An intermittent Mac can catch
+  up between sleeps. A personal PC can be a client only. Joining
   as a worker alone grants no access to replica files or peer credentials.
   Protect copies, snapshots and peer keys like the source database, which
   contains private receiver URLs. Authenticate peers with mutual TLS bound
@@ -69,8 +72,8 @@ single-loss guarantee.
   endpoints before cutover. Learn member addresses and certificate pins
   through the existing pinned connection. Cache them across restarts.
   Discovery supplies hints only. Try another endpoint on a bounded dial or
-  progress timeout, even when the local member is stuck. Forward mutations
-  to the leader once with the original request identity and deadline.
+  progress timeout, even when the local member is stuck. Forward current
+  reads and mutations once with the original request identity and deadline.
   Account for direct URL overrides and joining files as well as defaults.
 
 ## One transaction from plan to reply
@@ -92,16 +95,38 @@ subscribers. Streaming that notification leaves a crash window. Also,
 unordered `LIMIT`, and `Prune` can remove part of a sequence. Replaying
 today's `changes` alone cannot reconstruct the database.
 
-Capture a versioned batch **before** local commit. Include the base and
-next queue sequence, operation identity and request digest, outcome,
-leader-assigned time, ordered row images with typed index values, exact
-append numbers and exact deleted keys. Preserve integer precision, nulls,
-registration order and sequence high-water marks. Capture secondary effects
-such as completion delivery rows once. Apply raw rows without rerunning
-policy, SQL selection, clocks, ID generation or callbacks. Route direct
-writes in health, retention, file sweeps and startup migrations through the
-same path. Followers opening a database must never schedule, expire work,
-send notifications or run data migrations on their own.
+Capture a versioned batch **before** local commit. Every batch has a base
+and next queue sequence, operation identity, request digest, outcome and
+assigned time. A new receipt alone consumes a sequence, including a round
+that resends an offer. Reading an existing receipt consumes none.
+
+Use the same representation for migration, replication and snapshots.
+
+- Record the ordered effects of each statement. Include table, key,
+  complete row image and every indexed column, or the exact keys removed.
+  Encode SQLite storage classes explicitly. Preserve NULL, signed 64-bit
+  INTEGER, the bits of REAL, and the lengths and bytes of TEXT and BLOB.
+  Keep embedded zeroes, empty values and JSON bytes intact.
+- Preserve explicit append IDs and each table's `sqlite_sequence` value
+  even after pruning the last row. Preserve source `rowid` where order
+  depends on it, including [legacy extensions](../v7/store/records.go)
+  and [submission delivery ties](../v7/store/webhooks.go). Include
+  schema version, `meta`, settings, migration markers, event cursors,
+  session fences and receipt retirement watermarks.
+- Include [completion rows](../v7/store/completions.go), submission
+  deliveries, retry state and receiver changes in the same batch as their
+  cause. Capture writes from health, retention, sweeps and migrations too.
+  Apply exact effects once. Followers never rerun selection predicates,
+  policy, ID generation, callbacks, migrations or outbound delivery.
+- For [worker logs](../v7/worker/logs.go), commit a byte cursor per attempt
+  and stream with each append. Send the starting offset and original
+  bytes losslessly. Validate the byte count before text conversion.
+  Check custody and append only at the committed cursor. On overlap, gap
+  or lost reply, return the cursor and rebuild the next chunk from that
+  byte in the same append-only spool.
+  Rebinding preserves the cursor. Preserve the existing exclusion of
+  private installer output. Extra output between retries cannot duplicate
+  a prefix or change a previously accepted batch.
 
 ### Commit path
 
@@ -131,30 +156,37 @@ send notifications or run data migrations on their own.
    write or successful `Propose` alone authorizes nothing.
 4. **Apply.** Apply committed entries in index order. Commit each batch's
    rows, operation receipt, queue sequence, event records and applied Raft
-   index together in SQLite. Configuration entries persist the resulting
-   membership from `ApplyConfChange` with that index. Empty and configuration
-   entries advance only the Raft index. Skip applied indexes on recovery. A gap,
+   index together in SQLite. For a membership entry, persist the complete
+   `ConfState` from `ApplyConfChange` and applied index atomically. Empty
+   and membership entries advance only the Raft index. On restart load
+   the applied configuration and index from the same generation, including
+   both voter sets during a swap. Replay only the committed suffix. A gap,
    wrong base or invalid format stops service on that member. Publish the
    matching memory state under `q.mu`, then wake readers and advance Raft.
    Readers must see matching SQLite and memory versions or retry.
 5. **Reply.** Match the applied operation and digest to the caller. On
-   leadership loss, discard unproposed requests and suppress pending directives.
+   leadership loss, drop unproposed work and suppress pending directives.
    A timeout can mean the proposal committed. Check the receipt inside
    the writer before retrying and reject a different digest for the same
    ID. Preserve submission keys, cancellation tombstones and conflict
-   checks. Give retryable calls such as log batches stable IDs. Retain
+   checks. Give retryable calls stable IDs or stream offsets. Retain
    receipts through the retry lifetime and reject retired IDs. Surface
    ambiguous outcomes to callers that supplied no replay identity.
    Dispatch webhooks from committed obligations with stable delivery IDs
    and the existing at-least-once semantics.
 
-For current reads, including absence, waits and refusals, obtain a fresh
-quorum-backed `ReadIndex` (`ReadOnlySafe`) and apply through it before
-reading. A learner can then serve history locally. The leader serves
-volatile placement views. Resume waits by queue sequence, taking a fresh
-snapshot if the history was pruned. An isolated member may expose explicitly
-stale diagnostics with its applied position. It cannot confirm work or
-release resources. Wall clocks never establish authority.
+### Current reads
+
+Only the leader answers authoritative requests, including history, waits,
+negative lookups, duplicate receipts and refusals. For a read, obtain a
+fresh quorum-backed `ReadIndex` (`ReadOnlySafe`). Give each call, including
+each retry, a unique context made from cluster and member IDs, a durable
+boot incarnation and a per-boot counter. Match the exact context and term,
+apply through the returned index, then read a consistent view. Drop late
+responses after timeout or term change. Resume waits by queue sequence,
+taking a fresh snapshot if history was pruned. Followers and learners
+serve only explicitly stale local diagnostics with their applied position.
+They forward current requests or return retryable unavailability.
 
 ## What a start commits
 
@@ -170,16 +202,40 @@ Keep [v7 custody](v7/custody-model.md) and the two existing decisions.
    A resend carries the same `AttemptRef` to the same custodian or its
    reconciled successor on that machine. A peer needs a new attempt.
 
-Bind replies to cluster, term, machine, session and check-in round. Drop
-late replies to superseded requests or older terms. Commit a per-session
-high-water mark with custody decisions to fence reordered inventories.
-Even when a resend changes no rows, require a fresh read barrier and
-rebuild directives against current custody. A cached receipt cannot
-authorize a start, stop or release.
+### Fence every check-in round
+
+Each session sends one inventory at a time with an increasing round.
+Retries reuse the exact request. Bind replies to cluster, term, machine,
+ledger, session and round. Accept a reply only once for the outstanding
+round. Finish journaling its starts before taking the next inventory.
+Ignore superseded replies and terms older than the latest observed.
+
+The writer checks the bound session and last committed round before
+interpreting an omission, updating contact or releasing anything.
+
+| Incoming round | Decision |
+| --- | --- |
+| Older | Reject as stale. |
+| Equal | Reject a different digest. For identical bytes return the stored reconciliation receipt only. Never reconcile twice or replay action directives. The worker takes a fresh inventory for its next round. |
+| Newer | Reconcile once. Commit the round, digest, receipt and all resulting custody changes together before replying. **Every start-bearing reply, including a resend of an unchanged offer, requires this commit and local apply.** |
+
+Track first arrival for a prospective new round independently of the
+writer so a stall cannot spend the worker's custody window. Validate that
+arrival against the session and round fence before using it. Duplicates
+cannot extend contact. A successor proves ledger continuity. Commit the
+new binding, its first round and retirement of the predecessor together.
+Retain retired session fences across restart, expiry and leave. A delayed
+predecessor inventory cannot rebind, prove omission or refresh custody.
+Durably record the intended successor before sending the rebind so even
+a crash after a lost reply leaves enough evidence to reconcile the handoff.
 
 The [worker](../v7/worker/attempt.go) holds its exclusive ledger lock,
 records the launch before staging and records supervisor custody before
-allowing execution. Sync the record and its parent directory on replacement.
+allowing execution. Replace the current [journal write](../v7/worker/custody.go)
+with a synced temporary file, atomic rename and parent directory sync,
+or the platform's durable equivalent.
+Apply this to session handoff and ledger identity too. Fail closed on
+write or sync error. Persist cleanup before reporting release by omission.
 On restart adopt a proven tree, deliver a recorded exit or reconcile a
 proven pre-start record. Ambiguous execution needs custody resolution.
 It cannot authorize a second launch.
@@ -190,14 +246,16 @@ command ran. A crash can leave an authorized attempt that never ran. A
 disconnected tree can overlap a later **different** attempt. Only the
 current attempt can publish, and external effects must remain repeat-safe.
 
-Rebuild reservations, session ancestry and fences before serving. Collect
-fresh samples before placing work. Give workers the existing 75-second
-reconnect window from listener readiness and the extra window for widespread
-silence. Preserve recorded expiries and the bounded `custody_pending`
-window. Live-tree or pending-exit proof can recover an expired attempt
-before settlement or a replacement offer. Cancellation closes publication
-immediately. Only exact release frees the old reservation. Keep individual
-task lease fences inside replicas. Settle observations, usage, losses and
+On every election, apply the term barrier and rebuild reservations,
+session ancestry and fences. Start the 75-second reconnect window only
+when the new leader can actually reconcile worker check-ins. Count
+widespread silence for the existing extra window from that point. Collect
+fresh samples before placement. Preserve recorded expiries and the
+bounded `custody_pending` window. Live-tree or pending-exit proof can
+recover an expired attempt before settlement or a replacement offer.
+Cancellation closes publication immediately. Only exact release frees
+the old reservation. Keep individual task lease fences inside replicas.
+Settle observations, usage, losses and
 retry counters once with the outcome. Elections and planned stops spend
 zero retries. An expired pre-start offer costs no retry. Production still
 gets at most two infrastructure requeues. Other jobs fail on the third
@@ -206,7 +264,7 @@ receipts and launch refusals.
 
 ## Files stay outside Raft
 
-Keep the approved independent NAS backing for shared-mode payloads. Require
+Use independent NAS backing for shared-mode payloads. Require
 at least two ordinary members able to serve that storage so a voter, mount
 or gateway loss cannot strand files. Route file traffic directly to healthy
 file endpoints with separate capacity and timeouts. Keep share scans out
@@ -221,7 +279,10 @@ an acknowledged shared upload.
   new offset only if the session generation and previous offset still match.
   Acknowledge after commit. A retry reads the committed offset.
   Use relative names across mounts. An old writer can leave orphan bytes
-  but cannot overwrite another writer's prefix.
+  but cannot overwrite another writer's prefix. Preserve project scope
+  for [private wheels](../v7/files/project_wheels.go). A wheel upload
+  needs durable bytes and a committed project, digest and size binding
+  before acknowledgement. All authoritative metadata goes through the leader.
 - Verify durable size and SHA-256 before publishing a complete blob.
   Commit only references, locations, generations and receipts. Recheck
   the exact attempt, session, checkpoint generation and file fence after
@@ -240,20 +301,35 @@ an acknowledged shared upload.
 | Event | Required behavior |
 | --- | --- |
 | Follower disk hangs or a learner sleeps | Bound each peer's send queue, in-flight bytes and snapshot bandwidth independently. The leader and healthy voter keep committing. A slow reader cannot pin the log. |
-| Leader dies or its disk hangs | The other two elect and serve without waiting for the disk call to return. Run heartbeats through the synchronous Raft loop so blocked persistence stops them. Cover stalls outside that loop with the watchdog below. |
-| Leader disk is persistently slow | Measure local sync and end-to-end decision latency under load. Transfer leadership to a caught-up healthy voter before repeated misses. If transfer stalls, use the same watchdog. Suppress campaigning while unhealthy. |
+| Leader dies or its disk hangs | The other two elect and serve without waiting for the disk call to return. Run heartbeats through the synchronous Raft loop so blocked persistence stops them. |
+| Leader disk is persistently slow | Transfer leadership to a caught-up healthy voter before repeated misses. If transfer stalls, the progress deadline still applies. |
+| Appends stall while heartbeats succeed | Withdraw the leader at the outstanding commit deadline. The healthy pair elects and commits without the former leader. |
 | Partition or split brain | Only a majority can elect and commit. An isolated former leader cannot pass a fresh read barrier. Two majorities intersect and Raft's log freshness rule preserves committed entries. On healing, higher terms fence the old leader and conflicting uncommitted suffixes are replaced. Retry uncertain operations by ID. |
 | All voters restart or quorum is lost | Recover original IDs, votes, log, configuration and applied position. Wait for a majority, elect, commit the term barrier and replay before serving. Never bootstrap from the reachable subset or promote a learner by itself. Permanent majority loss requires fenced disaster recovery and may lose state beyond the surviving backup. |
 
-**A live network thread can hide a frozen writer.** An independent watchdog
-times local preparation, persistence and apply with outstanding work.
-Exclude idle periods, peer waits and file transfers. If a local operation
-exceeds the measured budget, close admission and peer traffic and discard
-queued sends without acquiring `q.mu` or touching disk. Leave the worker
-running. Restart only the queue role from durable state after storage has
-recovered. Raft still requires a quorum throughout. Expose voter health,
-role, term, commit and apply lag, local sync latency and handover cause
-so an operator can distinguish an election from a stalled disk.
+### Bound the time a stalled leader can hold the queue
+
+An independent watchdog uses monotonic time. Time local preparation,
+persistence and apply while work is outstanding. Separately, arm a
+**commit deadline** from proposal admission until the commit index reaches
+that proposal, including the new-term barrier and membership changes.
+Include peer waits. [Heartbeats can satisfy quorum checks](https://github.com/etcd-io/raft/blob/v3.6.0/raft.go#L1571-L1599)
+even when appends fail. Heartbeats, reads, retries, new requests and
+client timeouts never reset the oldest outstanding deadline. Idle time
+and out-of-band file transfers cannot trip it.
+
+Set finite budgets from the worst healthy loaded pair before activation.
+Require detection plus election, replay and client reconnection to fit
+inside 75 seconds in rehearsal. On either breach, stop serving and close
+peer traffic, including heartbeats and buffered sends, independently of
+`q.mu`, the Raft loop and disk. Leave the worker running. Discard the
+old leader loop before rejoining from durable state as a follower.
+Suppress campaigns until local storage and replication recover. Only a
+new election can restore leadership. If the remaining pair cannot commit,
+wait for quorum. Expose role, term, outstanding commit age, apply lag,
+local sync latency and handover cause.
+
+### Rejoin
 
 For rejoin, replay retained entries or stream a checksummed snapshot plus
 the suffix. Build it off-lock from one SQLite read point with cluster and
@@ -268,34 +344,43 @@ new ID. Never resurrect an old vote from a backup.
 ## Moving the live queue
 
 1. **Prepare under the single writer.** Ship replayable batches, endpoint
-   support and fencing first. Check previous-release interoperability.
-   Require every participant to understand the format before activation
-   and gate future format changes on committed member capabilities.
-   Preserve a verified, independent
-   [recovery generation](operations.md#preserve-one-complete-generation),
-   including catalogs and relative lock files, trust, policy, approvals,
-   pins, private roots, cold files, upload state and worker spools. Rehearse
-   with disposable data.
-2. **Pre-copy.** Pin the complete journal and referenced generations. Take
+   support, durable launch records and round fencing first. Check
+   previous-release interoperability. Require capable members and workers
+   before activation. Gate future format changes on committed member
+   capabilities. Rehearse with disposable data and preserve an independent
+   [recovery generation](operations.md#preserve-one-complete-generation).
+2. **Pre-copy.** Enable the migration journal before taking the backup.
+   Every standalone source transaction writes its complete replay batch
+   and sequence in the **same SQLite transaction** as its facts. A crash
+   leaves both or neither. Pin that journal and referenced generations. Take
    a SQLite online backup at sequence B. Mark three new roots as cluster
    members so a restart cannot open them as standalone writers. Seed them
    from the same verified image and membership manifest. While SQLite alone
    serves, stream complete changes after B and copy and verify payloads.
-   Disable shadow scheduling, deliveries, expiry and file cleanup. Verify
-   logical row digests, append counters, keys, attempts and file manifests
-   at matching sequences. A gap requires a new seed. Until the final
+   Disable scheduling, deliveries, expiry and file cleanup on the seeds.
+   Verify logical row digests, append counters, keys, attempts and file
+   manifests at matching sequences. A gap requires a new seed. Until the final
    sequence is verified, source loss still requires single-queue recovery.
-3. **Seal once.** Pause new requests, offer delivery, timers, retention,
-   uploads and all other writers. Drain in-flight transactions and record
-   final sequence F. Workers keep running and spool reports. Stop and
-   disable the old service, prove its listeners and restart paths fenced
-   and persist a retired-authority marker checked at startup. Quarantine
-   the source root against automatic or manual reuse. Reconcile
-   final changes, removals, accepted upload prefixes and checkpoint floors.
-   Require integrity checks and exact matches through F on all three
-   seeds. Verify every required file from another member. Any mismatch
-   keeps admission closed.
-4. **Activate.** Bootstrap one cluster from the sealed F snapshot, using
+3. **Reconcile workers before activation.** Freeze offers and finish or
+   invalidate outstanding directive rounds. Each upgraded worker reconciles
+   its current launch journal with the source. Match ledger, session, last
+   round, grants, trees, exits, pending data and exact releases. Establish
+   the stream cursors at a verified boundary after the last legacy log
+   batches settle. Every worker with possible launch custody must reconcile
+   before activation. A missing worker with unresolved custody blocks the
+   switch. Require returning idle workers to upgrade and reconcile first.
+   Never restore an older ledger under the same identity. Lost custody
+   storage requires a fresh identity and independent proof to release
+   old reservations.
+4. **Seal once.** Pause requests, timers, delivery, retention, uploads,
+   demotion and every other writer. Drain in-flight operations and record
+   final sequence F. Workers keep running and spool subsequent reports.
+   Stop and disable the old service, verify listener and restart fences,
+   and persist a retired-authority marker checked at startup. Reconcile
+   additions and removals against the final manifest below. Require
+   integrity checks and exact matches through F on all three seeds. Verify
+   every required file from another member. Any gap keeps admission closed.
+5. **Activate.** Bootstrap one cluster from the sealed F snapshot, using
    one cluster ID and identical initial voter configuration. Commit an
    activation record naming F and the manifest digest. Start queue writes
    at F + 1. Admit check-ins first. Reconcile outstanding offers, running
@@ -303,13 +388,37 @@ new ID. Never resurrect an old vote from a backup.
    reservations under the existing loss rules while other machines resume
    placement. Verify alternate endpoints with the original host offline.
    Lift only holds made for this switch.
-5. **Recover forward.** Before activation, the source can resume only after
+6. **Recover forward.** Before activation, the source can resume only after
    positively fencing all seeds and proving they never served. Treat an
    uncertain activation as live. After activation, repair from the quorum.
-   For a rehearsed return to one writer, quiesce again, commit a terminal
-   seal, fence every shared writer and export the latest applied state
-   and matching files into the current release. Verify that generation
-   before serving. The pre-switch backup cannot contain later decisions.
+   A lossless return to one writer requires a surviving quorum. Quiesce
+   again, commit a terminal seal, fence every shared writer and export the
+   latest applied state and matching files into the current release. Verify
+   that generation before serving. Permanent majority loss can make this
+   impossible. An older backup can lose acknowledged decisions.
+
+### What the seal covers
+
+Bind F to a digest of the complete private manifest. Enumerate durable
+namespaces independently of the file index. Include unreferenced retained
+uploads and filesystem-only acknowledgements. Refuse an unclassified root.
+
+- SQLite facts, journal tail, counters, markers, delivery obligations,
+  receipts, policy, approvals, worker bindings and reconciliation evidence.
+- Hot and cold blobs, [project wheels](../v7/files/project_wheels.go)
+  under each project scope, checkpoint generations, markers, mirrors,
+  resume floors, shared inputs, models and retained logs. Check digest,
+  size, scope, generation and retention state.
+- Every upload's acknowledged prefix, offset, expected size, saved hash
+  state and expiry time. Rehash exactly the acknowledged bytes. Include
+  pending upload restorations, restoration markers, tombstones and
+  `.expired` markers on both tiers. Populate shared metadata for these
+  namespaces before opening admission. A stale pre-copy cannot resurrect
+  a removed object.
+- Configuration and custom roots, catalogs with relative lock files,
+  joining and enrollment identities, credentials, pins, publisher trust,
+  service settings and permissions. Preserve current worker identities,
+  journals and spools in place. Bind their reconciliation points to F.
 
 ## Proof required before deployment
 
@@ -322,9 +431,19 @@ commands, a temporary shared directory and actual CLI and Python clients.
 Use process exits and storage barriers at named boundaries. Both passes
 must run on a laptop without Docker, a GPU or a NAS.
 
-- Replay real store operations into clean databases. Cover typed columns,
-  legacy rows, append IDs, bounded deletes, event pruning and delivery
-  receipts. Compare full logical content and indexed query results.
+- Replay into clean databases. Cover all storage classes, legacy ordering,
+  pruning to empty then appending, migration markers, receipt-only rounds
+  and delivery side effects. Crash through source journal commit. Compare
+  logical content, indexed queries and next IDs. Lose a log acknowledgement,
+  append more output and restart the worker. Require the exact byte stream.
+- Lose the start reply to round 10. Round 11 resends and launches once.
+  Elect a new leader, cancel, then deliver the duplicate empty inventory
+  from round 11 and the older round 10. Require the reservation to remain
+  held until exact cleanup. Repeat across rebind with delayed predecessor
+  messages, a lost rebind reply and a conflicting equal round. Simulate
+  power loss by dropping unsynced state around each journal write, sync,
+  rename, directory sync and supervisor go-ahead. Verify adoption or safe
+  pre-start recovery and zero duplicate executions.
 - Race submits, cancel-by-key, plans, lost offers, duplicate check-ins,
   worker re-exec, replacement versus recovery, checkpoint versus cancel,
   task leases and completion. Crash before persistence, after one durable copy,
@@ -343,10 +462,19 @@ must run on a laptop without Docker, a GPU or a NAS.
   Interrupt snapshot install and rejoin past compaction. Compare canonical
   state digests at equal applied indexes and check recorded operation
   histories against a serial queue respecting real-time completion order.
+  Reuse a delayed read response across retry, election and restart. It
+  must never satisfy a fresh barrier.
+- Drop the leader's append traffic to both peers while delivering heartbeats
+  and their replies. Keep the other pair connected. Require a new leader
+  and a committed write within budget before healing. Repeat for the term
+  barrier. Delay readiness and verify each new leader gives workers the
+  full reconnect window from reconciliation readiness.
 - Block file verification and snapshot transfers. Prove unrelated check-ins
   and cancellation progress. Exercise different mount roots, lost PATCH
   replies, interrupted uploads, delayed unlink after re-upload and final
-  checkpoint replay. Rehearse each cutover interruption and the sealed
+  checkpoint replay. Omit a project wheel, alter a prefix, drop an expiry
+  marker and present a stale ledger in separate runs. Each must block
+  activation. Rehearse each cutover interruption and the sealed
   return with new writes after activation. Prove submit, wait, cancel,
   checkpoint resume and verified fetch through planned handover and crash
   with the source outside the three voters and offline.
