@@ -58,20 +58,30 @@ func TestBusyExecutableIsAHostFailure(t *testing.T) {
 				s.Sidecars = []contract.Sidecar{{Name: "helper", Command: []string{path}}}
 			}
 			r := New(Config{})
+			var logs, replay logBuf
+			s.Logs = &logs
 			p := start(t, r, s)
-			check := func(p contract.Process) {
+			check := func(p contract.Process, output *logBuf) {
 				t.Helper()
 				exit := waitExitOf(t, p, 10*time.Second)
-				if c := exit.Cause; c == nil || c.Class != "host" || c.Code != "launch_busy" || c.Reason == "" || strings.Contains(c.Reason, path) {
+				c := exit.Cause
+				if c == nil || c.Class != "host" || c.Code != "launch_busy" || c.Reason == "" || strings.Contains(c.Reason, path) {
 					t.Fatalf("busy %s: %+v", role, c)
 				}
+				if got := output.String(); got != "mycelium: "+c.Code+": "+c.Reason+"\n" {
+					t.Fatalf("busy %s log %q", role, got)
+				}
 			}
-			check(p)
-			adopted, err := r.Adopt(t.Context(), p.Custody(), nil, 0)
+			check(p, &logs)
+			adopted, err := r.Adopt(t.Context(), p.Custody(), &replay, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
-			check(adopted)
+			check(adopted, &replay)
+			record, err := os.ReadFile(exitPath(s.Dirs.Root))
+			if err != nil || !bytes.Contains(record, []byte(path)) {
+				t.Fatalf("private exit record lost the executable diagnostic: %v", err)
+			}
 			if _, err := os.Stat(filepath.Join(s.Dirs.Work, "ran")); !os.IsNotExist(err) {
 				t.Fatalf("command ran despite a busy %s: %v", role, err)
 			}
