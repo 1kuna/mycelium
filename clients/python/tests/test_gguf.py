@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 from mycelium import llama
 
 if importlib.util.find_spec("aiohttp"):
-    from mycelium.gguf import Model, Refusal, TARGETS, plan
+    from mycelium.gguf import Model, Refusal, TARGETS, capacity, measured, plan, project
 
 
 def shard(name):
@@ -64,6 +64,10 @@ class GGUFTests(unittest.TestCase):
         mac = machine(TARGETS[0], 1599)
         xpu = machine(TARGETS[2], 500, 810, 820)
         self.assertEqual(plan(profile, [mac, xpu], TARGETS, 4), profile[1])
+        cpu = machine(TARGETS[0], 16000)
+        cpu["inventory"].update(devices=None)
+        cpu["inventory"]["kind"]["platforms"] = ["cpu"]
+        self.assertEqual(plan(profile, [cpu, mac, xpu], TARGETS, 4), profile[1])
         self.assertEqual(plan(profile, [machine(TARGETS[0], 1600)], TARGETS, 4), profile[2])
         self.assertEqual(plan(profile, [dict(xpu, disabled="maintenance")], TARGETS, 4), profile[0])
         xpu = machine(TARGETS[2], 600, 1400, 1400, 810, 810)
@@ -82,6 +86,24 @@ class GGUFTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "exceeds the admitted memory"):
                     llama.main("serve", "model.gguf", "8192", "1", "demo", "1536", "1536")
             start.assert_not_called()
+
+    def test_measure_one_step_before_growing(self):
+        attempt = {"attempt": 1, "memory_peak": {"pools_gb": {"ram": 41}},
+                   "memory_envelope": {"pools": {"ram": {}}}}
+        job = {"attempt": 1, "memory_attempts": [attempt]}
+        peak = measured(job)
+        projected = project((5, 36 * 1024, 4 * 1024), (4, 30 * 1024, 4 * 1024), peak)
+        self.assertGreater(sum(projected[1:]), 48 * 1024)
+        self.assertEqual(capacity(projected, [(48 * 1024, None)]), 0)
+        with self.assertRaises(ValueError):
+            project((10, 63000, 5000), (4, 30000, 4000), peak)
+        with self.assertRaises(Refusal):
+            measured(dict(job, attempt=2))
+        attempt["memory_envelope"]["pools"]["xpu:0"] = {}
+        with self.assertRaises(Refusal):
+            measured(job)
+        attempt["memory_peak"]["pools_gb"]["xpu:0"] = 2
+        self.assertEqual(project((2, 2000, 4000), (1, 1000, 4000), measured(job)), (2, 4096, 41 * 1024))
 
     def test_runtime_digest_checked_before_unpacking(self):
         from io import BytesIO

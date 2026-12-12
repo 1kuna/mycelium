@@ -80,16 +80,22 @@ def reservation(args):
 def verify(alias, context, slots, *relay):
     headers = {"Authorization": "Bearer " + Path("relay.key").read_text().strip()}
 
-    def read(path):
-        request = urllib.request.Request(os.environ["MYCE_SIDECAR_ENGINE_URL"] + path, headers=headers)
-        with urllib.request.urlopen(request, timeout=15) as response:
+    def read(path, data=None):
+        request = urllib.request.Request(os.environ["MYCE_SIDECAR_ENGINE_URL"] + path, headers=headers, data=data)
+        with urllib.request.urlopen(request, timeout=120) as response:
             return json.load(response)
 
     model = read("/v1/models")["data"][0]
     if (model["id"] != alias or model["meta"]["n_ctx"] != int(context)
             or model["meta"]["n_ctx_train"] < int(context) or read("/props")["total_slots"] != int(slots)):
         raise ValueError("engine did not provide the requested native context and slots")
-    os.execv(sys.executable, [sys.executable, *relay])
+    if relay:
+        os.execv(sys.executable, [sys.executable, *relay])
+    # A calibration run exits after decode so the queue captures its full peak.
+    headers["Content-Type"] = "application/json"
+    body = {"model": alias, "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 1}
+    if not read("/v1/chat/completions", json.dumps(body).encode()).get("choices"):
+        raise ValueError("engine failed the warm-up request")
 
 
 def main(mode, filename, context, slots, *params):
@@ -98,13 +104,9 @@ def main(mode, filename, context, slots, *params):
     install()
     if mode == "fit":
         profile = []
-        width = 1
-        while True:
+        for width in range(1, slots + 1):
             device, host = reservation(arguments(model, context, width))
             profile.append((width, device, host))
-            if width == slots:
-                break
-            width = min(width * 2, slots)
         Path("fit.json").write_text(json.dumps(profile))
         return
 

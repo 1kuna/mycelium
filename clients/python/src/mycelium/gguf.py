@@ -121,12 +121,16 @@ def memory(machines, targets):
         kind = machine["inventory"]["kind"]
         platforms = {t["platform"] for t in targets if t["os"] == kind["os"] and t["arch"] == kind["arch"]}
         off = machine.get("devices_off") or {}
-        usable = {d["id"] for d in machine["inventory"].get("devices", [])
+        usable = {d["id"] for d in machine["inventory"].get("devices") or []
                   if d["platform"] in platforms and not off.get(d["id"]) and not d.get("fault")}
-        if not usable:
+        if not usable or machine["sample"].get("memory_stale"):
             continue
-        pools = {p["pool"]: max(0, p["free_bytes"] - p.get("reserve_bytes", 0)) // (1 << 20)
-                 for p in machine["sample"]["pools"]}
+        pools = {}
+        for pool in machine["sample"].get("pools") or []:
+            reserve = pool.get("reserve_bytes", 0)
+            ceiling = pool.get("capacity_bytes", pool["free_bytes"]) - pool.get("owners_peak_bytes", 0)
+            free = max(0, min(pool["free_bytes"], ceiling) - reserve)
+            pools[pool["pool"]] = 0 if pool.get("pressure") else free // (1 << 20)
         ram = pools.get("ram", 0)
         if kind["memory_layout"] == "unified":
             yield ram, None
@@ -134,24 +138,59 @@ def memory(machines, targets):
             yield ram, [pools.get(name, 0) for name in usable]
 
 
+def capacity(batch, free):
+    _, device, host = batch
+    fits = 0
+    for ram, cards in free:
+        if cards is None:
+            fits += ram // (device + host)
+        else:
+            fits += min(ram // host, sum(card // device for card in cards))
+    return fits
+
+
+def measured(job):
+    """Read the current attempt only. A missing device reading is not zero."""
+    for attempt in job.get("memory_attempts") or []:
+        if attempt["attempt"] != job["attempt"]:
+            continue
+        pools = (attempt.get("memory_peak") or {}).get("pools_gb") or {}
+        expected = (attempt.get("memory_envelope") or {}).get("pools") or {}
+        if not expected or "ram" not in pools or not expected.keys() <= pools.keys():
+            break
+        if any(value <= 0 or not math.isfinite(value) for value in pools.values()):
+            break
+        return {name: math.ceil(gib * 1024) for name, gib in pools.items()}
+    raise Refusal(409, "memory_unmeasured", "waiting for a measured peak for the current attempt")
+
+
+def project(batch, previous, peak):
+    """Scale from the observed high water, keeping the loader's estimate as a floor."""
+    width, device, host = batch
+    _, last_device, last_host = previous
+    if width not in (previous[0], previous[0] + 1):
+        raise ValueError("measure each intermediate slot count")
+    if len(peak) == 1:
+        total = math.ceil(peak["ram"] * (device + host) / (last_device + last_host))
+        return width, device, max(host, peak["ram"] - device, total - device)
+    card = max(value for name, value in peak.items() if name != "ram")
+    return (width, max(device, card, math.ceil(card * device / last_device)),
+            max(host, peak["ram"], math.ceil(peak["ram"] * host / last_host)))
+
+
 def plan(profile, machines, targets, slots):
     """Pick a common batch size. Only the queue can commit actual grants."""
     free = list(memory(machines, targets))
     # Try the widest batch first. A narrower one can also reach smaller devices.
     best = None
-    capacity = 0
+    best_slots = 0
     for width, device, host in reversed(profile):
         copies = math.ceil(slots / width)
-        fits = 0
-        for ram, cards in free:
-            if cards is None:
-                fits += ram // (device + host)
-            else:
-                fits += min(ram // host, sum(card // device for card in cards))
+        fits = capacity((width, device, host), free)
         if fits >= copies:
             return width, device, host
-        if fits * width > capacity:
-            capacity = fits * width
+        if fits * width > best_slots:
+            best_slots = fits * width
             best = width, device, host
     # Even if the snapshot was full, let the planner decide and report why.
     return best or profile[0]
