@@ -2657,7 +2657,7 @@ func TestLaunchViewFailureWithdrawsCapability(t *testing.T) {
 		t.Fatalf("initial inventory = %+v", inv)
 	}
 	reason := "the worker could not create a copy-on-write environment view"
-	w.withdrawWheelViews(reason)
+	w.withdrawWheelViews(t.Context(), reason)
 	// An already-started inventory probe can finish after the failure.
 	w.setWheelViewsProven(true)
 	if inv := w.checkin().Inventory; inv == nil || inv.WheelImages || inv.IsolatedEnvironmentBuilds != reason {
@@ -2675,7 +2675,7 @@ func TestLaunchViewFailureReportsReasonWithoutIsolatedBuilds(t *testing.T) {
 	if inv := w.checkin().Inventory; inv == nil || !inv.WheelImages {
 		t.Fatalf("initial inventory = %+v", inv)
 	}
-	w.withdrawWheelViews(launchReason)
+	w.withdrawWheelViews(t.Context(), launchReason)
 	w.setWheelViewsProven(true)
 	inv := w.checkin().Inventory
 	if inv == nil || inv.WheelImages || inv.IsolatedEnvironmentBuilds != stagingReason {

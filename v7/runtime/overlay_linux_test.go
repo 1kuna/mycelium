@@ -449,6 +449,60 @@ func TestProtectedCopyVerificationRefusesLaunch(t *testing.T) {
 	}
 }
 
+type failedTeardownHost struct {
+	host
+	err error
+}
+
+func (h failedTeardownHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
+	g, attr, err := h.host.newGroup(p)
+	if err != nil {
+		return nil, nil, err
+	}
+	return failedTeardownGroup{g, h.err}, attr, nil
+}
+
+type failedTeardownGroup struct {
+	group
+	err error
+}
+
+func (g failedTeardownGroup) kill() error {
+	return errors.Join(g.group.kill(), g.err)
+}
+
+func TestProtectedCopyAttachmentCauseSurvivesFailedTeardown(t *testing.T) {
+	const bindRefusal = "protected copy bind refused"
+	tool := filepath.Join(t.TempDir(), "bwrap")
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\necho '"+bindRefusal+"' >&2\nexit 125\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := t.TempDir()
+	copy := filepath.Join(cache, contract.ImageCopiesDir, "attempt", "main")
+	if err := os.MkdirAll(copy, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cleanupErr := errors.New("group teardown unconfirmed")
+	r := &Runner{cfg: Config{PrivateWheelCache: cache}, exe: exe,
+		host: failedTeardownHost{linuxHost{enforcer: "bwrap", tool: tool}, cleanupErr}}
+	r.once.Do(func() {})
+	s := spec(t, "touch ran")
+	s.ImageCopies = []string{copy}
+	s.Record = func(contract.Custody) error {
+		t.Fatal("recorded custody before attachment")
+		return nil
+	}
+	proc, err := r.Start(t.Context(), s)
+	if proc != nil || !errors.Is(err, contract.ErrImageCopyUnavailable) || !errors.Is(err, cleanupErr) ||
+		!strings.Contains(err.Error(), bindRefusal) {
+		t.Fatalf("expected the bind refusal and unconfirmed teardown, process=%v error=%v", proc, err)
+	}
+}
+
 func TestProjectWheelOverlayMasksCacheBeforeBindingSelectedImage(t *testing.T) {
 	cache := t.TempDir()
 	image := filepath.Join(cache, "images", "selected")

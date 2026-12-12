@@ -339,7 +339,7 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 				errors.Is(err, contract.ErrPublicViewUnavailable)
 		}
 		if err != nil {
-			if errors.Is(err, contract.ErrImageCopyUnavailable) {
+			if errors.Is(err, contract.ErrImageCopyUnavailable) && ctx.Err() == nil {
 				act.ViewReason = cmp.Or(act.ViewReason, ImageCopyUnavailableReason)
 				err = LaunchFallbackFailure(err, ImageCopyUnavailableReason, r.ViewFailed)
 			}

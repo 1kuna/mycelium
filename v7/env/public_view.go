@@ -200,17 +200,18 @@ func (c *Cache) privateView(ctx context.Context, source string, req contract.Env
 		}
 	}()
 	method, overlay, err := c.makeView(ctx, source, req)
+	if err == nil && overlay == nil {
+		err = relocatePython(ctx, dest, source, dest, overwrite)
+	}
+	if stopped := ctx.Err(); stopped != nil {
+		return contract.Activation{}, stopped
+	}
 	if err != nil {
 		return contract.Activation{}, errors.Join(contract.ErrPublicViewUnavailable, err)
 	}
 	activationRoot := dest
 	if overlay != nil {
 		activationRoot = overlay.Image
-	} else if err := relocatePython(ctx, dest, source, dest, overwrite); err != nil {
-		return contract.Activation{}, errors.Join(contract.ErrPublicViewUnavailable, err)
-	}
-	if err := ctx.Err(); err != nil {
-		return contract.Activation{}, err
 	}
 	act := activation(activationRoot, m)
 	act.View = &contract.EnvironmentView{Method: method, Duration: c.clock.Now().Sub(start)}
@@ -241,7 +242,9 @@ func (c *Cache) copyLaunchImage(ctx context.Context, source string, req contract
 		return contract.Activation{}, err
 	}
 	defer func() {
-		err = LaunchFallbackFailure(err, "the worker could not prepare a protected environment copy", req.ViewFailed)
+		if ctx.Err() == nil {
+			err = LaunchFallbackFailure(err, "the worker could not prepare a protected environment copy", req.ViewFailed)
+		}
 	}()
 	parent := filepath.Join(ProjectWheelCache(filepath.Dir(c.root)), contract.ImageCopiesDir)
 	if req.ImageCopyRoot == "" || filepath.Dir(req.ImageCopyRoot) != parent {

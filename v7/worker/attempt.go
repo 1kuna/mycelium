@@ -213,7 +213,7 @@ func (w *worker) awaitRelease(a *attempt) {
 // prepareEnvironment tries an attempt-owned view before ordinary preparation.
 // The same launch request governs the fallback, including cache-only grants.
 func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contract.Activation, error) {
-	req.ViewFailed = w.withdrawWheelViews
+	req.ViewFailed = func(reason string) { w.withdrawWheelViews(a.launchCtx, reason) }
 	req.RecordReusedImageView = func(key string) error {
 		w.mu.Lock()
 		defer w.mu.Unlock()
@@ -355,8 +355,11 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	if lateViewErr == nil {
 		return result
 	}
+	if res, stopped := w.interrupted(a); stopped {
+		return res
+	}
 	reason := env.WheelImageReason(lateViewErr)
-	w.withdrawWheelViews(reason)
+	w.withdrawWheelViews(a.launchCtx, reason)
 	w.mu.Lock()
 	a.rec.ImageViews = nil
 	a.rec.EnvironmentView = &contract.EnvironmentView{Reason: reason}
@@ -417,6 +420,9 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		if act.ViewStartFailed || err == nil && shared {
 			a.envKeys = append(a.envKeys, act.SidecarKeys...)
 			a.envKeys = append(a.envKeys, act.Key)
+		}
+		if res, stopped := w.interrupted(a); stopped {
+			return res, nil
 		}
 		if fallbackReason == "" && act.ViewStartFailed && errors.Is(err, contract.ErrPublicViewUnavailable) {
 			return nil, err
@@ -569,7 +575,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 }
 
 func (w *worker) refuseViewFallback(a *attempt, reason string, err error) *contract.AttemptResult {
-	failure := env.LaunchFallbackFailure(err, reason, w.withdrawWheelViews)
+	failure := env.LaunchFallbackFailure(err, reason, func(reason string) { w.withdrawWheelViews(a.launchCtx, reason) })
 	return w.refuse(a, causeOf(failure, contract.CauseEnvironmentNotReady), failure)
 }
 

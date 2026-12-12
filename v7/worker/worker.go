@@ -910,8 +910,12 @@ func (w *worker) setWheelViewsProven(proven bool) {
 	}
 }
 
-func (w *worker) withdrawWheelViews(reason string) {
+func (w *worker) withdrawWheelViews(launchCtx context.Context, reason string) {
 	w.mu.Lock()
+	if launchCtx.Err() != nil {
+		w.mu.Unlock()
+		return
+	}
 	first := w.inventory.WheelImageViewFailure == ""
 	w.inventory.WheelImageViewFailure = reason
 	w.inventory.WheelImages, w.sentInv = false, false

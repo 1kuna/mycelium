@@ -253,9 +253,15 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		exitR.Close()
 		if p.needsAttachment() {
 			if cleanupErr := g.kill(); cleanupErr != nil {
-				// Keep the failure out of the fallback if attachments may
-				// still be in use.
-				err = fmt.Errorf("settle failed environment attachment (%v): %w", err, cleanupErr)
+				if errors.Is(err, contract.ErrImageCopyUnavailable) {
+					// A failed copy attachment is a host wait and never
+					// triggers another launch on this attempt.
+					err = errors.Join(err, fmt.Errorf("confirm environment attachment teardown: %w", cleanupErr))
+				} else {
+					// Keep overlay errors out of the fallback while
+					// attachments may still be in use.
+					err = fmt.Errorf("settle failed environment attachment (%v): %w", err, cleanupErr)
+				}
 			}
 		} else if p.Policy.JobUser != "" {
 			err = errors.Join(err, g.kill())

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
@@ -21,6 +22,77 @@ import (
 func TestMain(m *testing.M) {
 	run.RunChild()
 	os.Exit(m.Run())
+}
+
+type stoppingViewRunner struct {
+	isolatedImageFallbackRunner
+	preparing chan struct{}
+}
+
+func (r stoppingViewRunner) PrepareOverlay(ctx context.Context, _ *contract.EnvironmentOverlay, _, _ string) error {
+	close(r.preparing)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestStopDuringEnvironmentViewPreparation(t *testing.T) {
+	// Use the overlay preparation path regardless of reflink support.
+	dir := t.TempDir()
+	writeCopyTestFile(t, filepath.Join(dir, "cp"), "#!/bin/sh\nexit 1\n", 0700)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	for _, tc := range []struct {
+		cause   contract.StopCause
+		outcome contract.Outcome
+	}{
+		{contract.StopCancel, contract.OutcomeCancelled},
+		{contract.StopPreempt, contract.OutcomePlanned},
+	} {
+		t.Run(string(tc.cause), func(t *testing.T) {
+			h := newHarness(t)
+			w := h.w
+			w.cfg.Node.CacheRoot = t.TempDir()
+			root := filepath.Join(w.cfg.Node.CacheRoot, "environments")
+			runner := stoppingViewRunner{isolatedImageFallbackRunner{h.runner}, make(chan struct{})}
+			w.cfg.Envs = env.NewWithProjectWheels(root, nil, runner, nil)
+			key := strings.Repeat("a", 64)
+			image := filepath.Join(env.PublicImageRoot(root), key)
+			writeCopyTestFile(t, filepath.Join(image, ".myce-env.json"),
+				fmt.Sprintf(`{"key":%q,"isolated_build":true,"wheel_records_checked":true}`, key), 0600)
+			w.setWheelViewsProven(true)
+			if inv := w.checkin().Inventory; inv == nil || !inv.WheelImages {
+				t.Fatalf("initial wheel-image eligibility: %+v", inv)
+			}
+
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				l.WorkerData, l.CacheOnly = contract.WorkerDataEphemeral, true
+				l.Variant.Environment = &contract.EnvironmentRecipe{Key: key, ImageKey: key, LockFile: "requirements.txt", Python: "3.12",
+					Files: map[string][]byte{"requirements.txt": []byte("fixture==1 --hash=sha256:" + strings.Repeat("a", 64) + "\n")}}
+			})}})
+			h.cycle()
+			select {
+			case <-runner.preparing:
+			case <-time.After(5 * time.Second):
+				t.Fatal("attempt did not begin preparing an overlay")
+			}
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{{
+				Ref: ref1, Action: contract.ActStop, Cause: tc.cause,
+			}}})
+			h.cycle()
+			h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+			if got, _ := h.api.result(); got.Outcome != tc.outcome || got.Cause == nil ||
+				got.Cause.Code != string(tc.cause) || h.runner.count() != 0 {
+				t.Fatalf("stopped preparation settled as %+v with %d payload starts", got, h.runner.count())
+			}
+			w.checkin()
+			w.mu.Lock()
+			inv := w.inventory
+			w.mu.Unlock()
+			if !inv.WheelImages || inv.WheelImageViewFailure != "" {
+				t.Fatalf("stop withdrew wheel images: eligible=%v reason=%q", inv.WheelImages, inv.WheelImageViewFailure)
+			}
+		})
+	}
 }
 
 func TestProtectedImageCopyMountFailure(t *testing.T) {
