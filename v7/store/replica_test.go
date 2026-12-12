@@ -89,7 +89,7 @@ func TestReplicaFenceAndOrdering(t *testing.T) {
 		if _, err := handle.ApplyBatch(write); err == nil {
 			t.Fatal("unindexed replay after binding")
 		}
-		_, journalErr := handle.StartJournal(nil)
+		_, journalErr := handle.StartJournal()
 		if _, err := handle.Write(nil); !errors.Is(err, errSeed) || !errors.Is(journalErr, errSeed) {
 			t.Fatal("opened standalone write path")
 		}

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"fmt"
@@ -18,9 +19,9 @@ import (
 	"modernc.org/sqlite"
 )
 
-func startJournal(t *testing.T, d *DB, saved ...string) *Journal {
+func startJournal(t *testing.T, d *DB) *Journal {
 	t.Helper()
-	j, err := d.StartJournal(func() ([]string, error) { return saved, nil })
+	j, err := d.StartJournal()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +36,7 @@ func TestJournalSeed(t *testing.T) {
 	if _, err := (&Journal{db: d}).BackupSeed(t.Context(), copyPath); !errors.Is(err, errJournalOwner) {
 		t.Fatal("published an unjournaled seed")
 	}
-	if err := d.pinSeed("unowned"); err == nil {
+	if err := d.pinSeed("unowned", copyPath); err == nil {
 		t.Fatal("pinned without a journal")
 	}
 	if _, err := d.Write(func(tx *Tx) error {
@@ -87,7 +88,7 @@ func TestJournalSeed(t *testing.T) {
 	if d.Seq() != 2 {
 		t.Fatalf("source migration sequence %d", d.Seq())
 	}
-	startJournal(t, d, copyPath)
+	startJournal(t, d)
 	if n, err := d.Prune(now.Add(time.Second), 1); err != nil || n != 2 {
 		t.Fatalf("pruned %d, want a complete sequence: %v", n, err)
 	}
@@ -181,7 +182,7 @@ func checkJournalCrash(t *testing.T, mode string, now time.Time, crash int) {
 	path := filepath.Join(t.TempDir(), "queue.db")
 	d := batchDB(t, path, now)
 	startJournal(t, d)
-	if err := d.pinSeed("crash"); err != nil {
+	if err := d.pinSeed("crash", path+".seed"); err != nil {
 		t.Fatal(err)
 	}
 	for want, point := range []string{"before", "after"} {
@@ -220,10 +221,10 @@ func TestJournalBackupWhileWriting(t *testing.T) {
 		t.Fatal(err)
 	}
 	startJournal(t, d)
-	if err := d.pinSeed("copy"); err != nil {
+	path := filepath.Join(root, "seed.db")
+	if err := d.pinSeed("copy", path); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(root, "seed.db")
 	steps := 0
 	err := d.copySeed(t.Context(), "copy", path, func() error {
 		steps++
@@ -273,13 +274,12 @@ func TestRecoverSeedPinsAfterCrash(t *testing.T) {
 	now := time.Unix(1000, 0).UTC()
 	if path := os.Getenv("MYCE_TEST_PIN_SOURCE"); path != "" {
 		source := batchDB(t, path, now)
-		j := startJournal(t, source, os.Getenv("MYCE_TEST_SAVED_PATH"))
-		if _, err := j.BackupSeed(t.Context(), filepath.Join(filepath.Dir(path), "orphan.db")); err != nil {
-			t.Fatal(err)
-		}
-		// This root will be abandoned. Recovery keeps only the copy
-		// included in the coordinator's published inventory.
-		os.Exit(crash)
+		j := startJournal(t, source)
+		_, err := j.backupSeed(t.Context(), path+".orphan", func(string, string) error {
+			os.Exit(crash)
+			return nil
+		})
+		t.Fatalf("missed pre-link crash: %v", err)
 	}
 
 	path := filepath.Join(t.TempDir(), "queue.db")
@@ -292,28 +292,44 @@ func TestRecoverSeedPinsAfterCrash(t *testing.T) {
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}
-	runCrashChild(t, t.Name(), crash, "MYCE_TEST_PIN_SOURCE="+path, "MYCE_TEST_SAVED_PATH="+savedPath)
+	runCrashChild(t, t.Name(), crash, "MYCE_TEST_PIN_SOURCE="+path)
 	d = batchDB(t, path, now)
 	pins, err := d.SeedPins()
 	if err != nil || len(pins) != 2 || !slices.Contains(pins, saved) || slices.Contains(pins, "") {
 		t.Fatalf("could not recover the saved and orphan pins: %q %v", pins, err)
 	}
-	if _, err := d.StartJournal(nil); err == nil {
-		t.Fatal("admitted backups before reconciliation")
+	dir := filepath.Dir(savedPath)
+	if err := os.Rename(dir, dir+".offline"); err != nil {
+		t.Fatal(err)
 	}
-	unavailable := errors.New("inventory unavailable")
-	if _, err := d.StartJournal(func() ([]string, error) { return nil, unavailable }); !errors.Is(err, unavailable) {
-		t.Fatalf("ignored unreadable inventory: %v", err)
+	if _, err := d.StartJournal(); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ignored unavailable inventory directory: %v", err)
 	}
-	if _, err := d.StartJournal(func() ([]string, error) {
-		return []string{savedPath, path}, nil // a standalone source is not a seed
-	}); err == nil {
+	if err := os.Rename(dir+".offline", dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(savedPath, savedPath+".aside"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.StartJournal(); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("forgot a confirmed publication: %v", err)
+	}
+	if err := batchDB(t, savedPath, now).Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.StartJournal(); err == nil {
 		t.Fatal("reconciled from an invalid seed inventory")
+	}
+	if err := os.Remove(savedPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(savedPath+".aside", savedPath); err != nil {
+		t.Fatal(err)
 	}
 	if after, err := d.SeedPins(); err != nil || !slices.Equal(after, pins) {
 		t.Fatalf("failed recovery changed pins: %q %v", after, err)
 	}
-	j = startJournal(t, d, savedPath)
+	j = startJournal(t, d)
 	if after, err := d.SeedPins(); err != nil || !slices.Equal(after, []string{saved}) {
 		t.Fatalf("reconciliation left pins %q: %v", after, err)
 	}
@@ -328,6 +344,152 @@ func TestRecoverSeedPinsAfterCrash(t *testing.T) {
 	}
 	if err := j.StopJournal(); err != nil || d.Seq() != 1 {
 		t.Fatalf("could not stop the idle journal after recovery: %v", err)
+	}
+}
+
+func TestIncompleteSeedInventory(t *testing.T) {
+	root := t.TempDir()
+	d := batchDB(t, filepath.Join(root, "queue.db"), time.Unix(1000, 0))
+	j := startJournal(t, d)
+	// Two pre-link crashes. The first pin sorts before the unavailable
+	// directory so an eager release would lose history on partial failure.
+	if err := d.pinSeed("first", filepath.Join(root, "seed.db")); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.pinSeed("second", filepath.Join(root, "offline", "seed.db")); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.StartJournal(); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("treated directory failure as an absent link: %v", err)
+	}
+	if _, err := d.w.Exec("DELETE FROM migration_seeds WHERE id='second'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.StartJournal(); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("accepted incomplete source inventory: %v", err)
+	}
+	if pins, err := d.SeedPins(); err != nil || !slices.Equal(pins, []string{"first", "second"}) {
+		t.Fatalf("retired a pin on partial inventory: %q %v", pins, err)
+	}
+}
+
+func TestSeedInventoryAcrossGenerations(t *testing.T) {
+	d := batchDB(t, filepath.Join(t.TempDir(), "queue.db"), time.Unix(1000, 0))
+	j := startJournal(t, d)
+	first, firstPath := backupSeed(t, j)
+	if _, err := d.Write(func(tx *Tx) error { return tx.Put(Settings, "first", true) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	j = startJournal(t, d)
+	second, _ := backupSeed(t, j) // same basename in a different directory
+	if _, err := d.Write(func(tx *Tx) error { return tx.Put(Settings, "second", true) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// A readable but incorrect pin must not redirect recovery to another
+	// generation, even when the new value names a real, live backup.
+	replacePin := func(id string) {
+		t.Helper()
+		copy, err := sql.Open("sqlite", firstPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = copy.Exec("UPDATE seed_pin SET pin=?", id)
+		if err := errors.Join(err, copy.Close()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replacePin(second)
+	if _, err := d.StartJournal(); err == nil {
+		t.Fatal("accepted a different live pin in the earlier generation")
+	}
+	replacePin(first)
+	startJournal(t, d)
+	for i, pin := range []string{first, second} {
+		if _, err := d.JournalBatch(pin, uint64(i+1)); err != nil {
+			t.Fatalf("lost generation %d: %v", i, err)
+		}
+	}
+}
+
+func TestSeedParentSync(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory fsync is Unix-specific")
+	}
+	root := t.TempDir()
+	d := batchDB(t, filepath.Join(root, "queue.db"), time.Unix(1000, 0))
+	j := startJournal(t, d)
+	dir := filepath.Join(root, "published")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "seed.db")
+	pin, err := j.backupSeed(t.Context(), path, func(from, to string) error {
+		if err := os.Link(from, to); err != nil {
+			return err
+		}
+		// Only a real parent sync strictly after link will see this error.
+		return os.Rename(dir, dir+".offline")
+	})
+	if !errors.Is(err, os.ErrNotExist) || pin == "" {
+		t.Fatalf("acknowledged seed without post-link directory sync: %q %v", pin, err)
+	}
+	check := func(want bool) {
+		t.Helper()
+		var confirmed bool
+		err := d.r.QueryRow("SELECT published FROM migration_seeds WHERE id=?", pin).Scan(&confirmed)
+		if err != nil || confirmed != want {
+			t.Fatalf("publication confirmed=%v, want %v: %v", confirmed, want, err)
+		}
+	}
+	check(false)
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dir+".offline", dir); err != nil {
+		t.Fatal(err)
+	}
+	startJournal(t, d)
+	check(true)
+}
+
+func TestSeedExpiresAtPublication(t *testing.T) {
+	root := t.TempDir()
+	d := batchDB(t, filepath.Join(root, "queue.db"), time.Unix(1000, 0))
+	j := startJournal(t, d)
+	path := filepath.Join(root, "expired.db")
+	pin, err := j.backupSeed(t.Context(), path, func(from, to string) error {
+		for i := range maxSeedLag + 1 {
+			if _, err := d.Write(func(tx *Tx) error { return tx.Put(Settings, "step", i) }); err != nil {
+				return err
+			}
+		}
+		return os.Link(from, to)
+	})
+	if err == nil || pin == "" {
+		t.Fatalf("acknowledged expired publication: %q %v", pin, err)
+	}
+	if actual, err := SeedPin(path); err != nil || actual != pin {
+		t.Fatalf("did not reach publication: %q %v", actual, err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	j = startJournal(t, d)
+	if _, err := d.JournalBatch(pin, d.Seq()); err == nil {
+		t.Fatal("recovered an expired pin")
+	}
+	fresh, _ := backupSeed(t, j)
+	if fresh == pin || j.AdvanceSeed(fresh, d.Seq()) != nil {
+		t.Fatal("could not reseed after expiry")
 	}
 }
 
@@ -354,7 +516,7 @@ func TestSeedCrashAtPublication(t *testing.T) {
 		if pins, err := d.SeedPins(); err != nil || len(pins) != 1 {
 			t.Fatalf("%s link: missing committed pin: %q %v", point, pins, err)
 		}
-		j, err := d.StartJournal(func() ([]string, error) { return filepath.Glob(path + ".seed") })
+		j, err := d.StartJournal()
 		if err != nil {
 			t.Fatalf("%s link: recovery failed: %v", point, err)
 		}
@@ -402,10 +564,7 @@ func TestJournalHandoffDrainsPublication(t *testing.T) {
 			runtime.Gosched()
 		}
 		for _, source := range []*DB{d, other} {
-			_, err := source.StartJournal(func() ([]string, error) {
-				t.Error("recovered while publication was in flight")
-				return nil, nil
-			})
+			_, err := source.StartJournal()
 			if !errors.Is(err, errJournalOwner) {
 				return fmt.Errorf("overlapping recovery: %v", err)
 			}
@@ -418,10 +577,8 @@ func TestJournalHandoffDrainsPublication(t *testing.T) {
 	if err := <-closed; err != nil {
 		t.Fatal(err)
 	}
-	// The successor knows the publication directory, never the return value.
-	next, err := d.StartJournal(func() ([]string, error) {
-		return filepath.Glob(filepath.Join(filepath.Dir(seed), "*.db"))
-	})
+	// The successor has only the source database.
+	next, err := d.StartJournal()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -457,7 +614,7 @@ func TestJournalCrashAfterRelease(t *testing.T) {
 	if len(tableRows(t, d, "migration_pins")) != 1 {
 		t.Fatal("crash did not leave just the journal boundary")
 	}
-	j, err := d.StartJournal(nil)
+	j, err := d.StartJournal()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -471,8 +628,8 @@ func TestJournalExpiresAbandonedSeed(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "queue.db")
 	d := batchDB(t, path, now)
 	j := startJournal(t, d)
-	abandoned, abandonedPath := backupSeed(t, j)
-	healthy, healthyPath := backupSeed(t, j)
+	abandoned, _ := backupSeed(t, j)
+	healthy, _ := backupSeed(t, j)
 	for i := range maxSeedLag {
 		if _, err := d.Write(func(tx *Tx) error { return tx.Put(Settings, "step", i) }); err != nil {
 			t.Fatal(err)
@@ -496,7 +653,7 @@ func TestJournalExpiresAbandonedSeed(t *testing.T) {
 		t.Fatal(err)
 	}
 	d = batchDB(t, path, now)
-	j = startJournal(t, d, healthyPath, abandonedPath)
+	j = startJournal(t, d)
 	if j.AdvanceSeed(abandoned, d.Seq()) == nil || j.ReleaseSeed(abandoned) == nil {
 		t.Fatal("expired pin still owns the journal after restart")
 	}
@@ -532,8 +689,8 @@ func TestJournalRetiresOnlyAcknowledgedHistory(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "queue.db")
 	d := batchDB(t, path, now)
 	j := startJournal(t, d)
-	fast, fastPath := backupSeed(t, j)
-	slow, slowPath := backupSeed(t, j)
+	fast, _ := backupSeed(t, j)
+	slow, _ := backupSeed(t, j)
 	for i := range 3 {
 		if _, err := d.Write(func(tx *Tx) error { return tx.Put(Settings, fmt.Sprint(i), true) }); err != nil {
 			t.Fatal(err)
@@ -549,7 +706,7 @@ func TestJournalRetiresOnlyAcknowledgedHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	d = batchDB(t, path, now)
-	j = startJournal(t, d, fastPath, slowPath)
+	j = startJournal(t, d)
 	if err := j.AdvanceSeed(slow, 2); err != nil {
 		t.Fatal(err)
 	}

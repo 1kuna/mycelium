@@ -39,8 +39,24 @@ func (j *Journal) backupSeed(ctx context.Context, path string, link func(string,
 	if d.owner != j {
 		return "", errJournalOwner
 	}
+	path, err = filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	// A crash before link must not associate an existing file with this
+	// new pin. Link itself still enforces no replacement at publication.
+	if _, err := os.Lstat(path); err == nil {
+		return "", os.ErrExist
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	dir, err := os.MkdirTemp(filepath.Dir(path), ".queue-seed-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(dir)
 	id := rand.Text()
-	if err := d.pinSeed(id); err != nil {
+	if err := d.pinSeed(id, path); err != nil {
 		return "", err
 	}
 	published := false
@@ -49,11 +65,6 @@ func (j *Journal) backupSeed(ctx context.Context, path string, link func(string,
 			err = errors.Join(err, d.movePin(id, nil))
 		}
 	}()
-	dir, err := os.MkdirTemp(filepath.Dir(path), ".queue-seed-")
-	if err != nil {
-		return "", err
-	}
-	defer os.RemoveAll(dir)
 	staged := filepath.Join(dir, "seed.db")
 	if err := d.copySeed(ctx, id, staged, nil); err != nil {
 		return "", err
@@ -65,7 +76,84 @@ func (j *Journal) backupSeed(ctx context.Context, path string, link func(string,
 		return "", err
 	}
 	published = true
-	return id, localfs.SyncParent(path)
+	return id, d.confirmSeed(id, path)
+}
+
+// A link may survive a crash even if the owner never returned its pin.
+// Acknowledge it only after the directory entry is durable and the source
+// still holds the pin. Source writes may have expired it during publication.
+func (d *DB) confirmSeed(id, path string) error {
+	if err := localfs.SyncParent(path); err != nil {
+		return err
+	}
+	return d.updateJournal(func(tx *sql.Tx) error {
+		result, err := tx.Exec("UPDATE migration_seeds SET published=1 WHERE id=? AND path=?", id, path)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err == nil && n != 1 {
+			return errors.New("store: seed expired during publication")
+		}
+		return err
+	})
+}
+
+// The source records each final name before copying. No search roots or
+// filename patterns are supplied at restart. Only a missing, unconfirmed
+// link in a readable directory can be an orphan.
+func (d *DB) recoverSeeds() error {
+	pins, err := d.SeedPins()
+	if err != nil {
+		return err
+	}
+	var orphans []string
+	for _, id := range pins {
+		var path string
+		var published bool
+		if err := d.r.QueryRow("SELECT path,published FROM migration_seeds WHERE id=?", id).Scan(&path, &published); err != nil {
+			return fmt.Errorf("store: missing seed inventory: %w", err)
+		}
+		// Resolve just this registered name in its open directory. A lost
+		// parent is an inventory failure, never evidence of a missing link.
+		dir, err := os.OpenRoot(filepath.Dir(path))
+		if err != nil {
+			return err
+		}
+		info, err := dir.Lstat(filepath.Base(path))
+		if closeErr := dir.Close(); closeErr != nil {
+			return closeErr
+		}
+		if !published && errors.Is(err, os.ErrNotExist) {
+			orphans = append(orphans, id)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return errors.New("store: expected a regular seed file")
+		}
+		actual, err := SeedPin(path)
+		if err != nil {
+			return fmt.Errorf("store: read published seed pin: %w", err)
+		}
+		if actual != id {
+			return errors.New("store: published seed pin differs from source inventory")
+		}
+		if !published {
+			if err := d.confirmSeed(id, path); err != nil {
+				return err
+			}
+		}
+	}
+	// A partial inventory must never authorize pruning any replay history.
+	for _, id := range orphans {
+		if err := d.movePin(id, nil); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+	}
+	return nil
 }
 
 func (d *DB) copySeed(ctx context.Context, id, path string, afterStep func() error) error {
@@ -131,7 +219,7 @@ func (d *DB) copySeed(ctx context.Context, id, path string, afterStep func() err
 	}
 	// The source holds the pinned suffix. A seed needs only its own facts
 	// and client receipts, never a second copy of the source journal.
-	if _, err := copy.ExecContext(ctx, "DELETE FROM migration_journal; DELETE FROM migration_pins"); err != nil {
+	if _, err := copy.ExecContext(ctx, clearJournal); err != nil {
 		return err
 	}
 	// This table belongs only to the staged copy. Commit it in the main
