@@ -429,6 +429,18 @@ func TestIsolatedBuildRetriesWithMeasuredDisk(t *testing.T) {
 		if err := os.WriteFile(payload, nil, 0600); err != nil {
 			return err
 		}
+		if goruntime.GOOS == "linux" {
+			if spec.Env["UV_LINK_MODE"] != "hardlink" {
+				t.Fatal("isolated install would duplicate unpacked wheels")
+			}
+			cache := spec.Env["UV_CACHE_DIR"]
+			if err := os.MkdirAll(cache, 0700); err != nil {
+				return err
+			}
+			if err := os.Link(payload, filepath.Join(cache, "wheel-file")); err != nil {
+				return err
+			}
+		}
 		return os.Truncate(payload, payloadBytes)
 	}}
 	root := t.TempDir()

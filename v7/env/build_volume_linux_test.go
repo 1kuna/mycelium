@@ -2,6 +2,7 @@ package env
 
 import (
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -11,6 +12,28 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/runtime"
 )
+
+func TestIsolatedBuildRejectsLinksOutsideWheelCache(t *testing.T) {
+	requireBuildVolume(t)
+	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+	runner := &stepRunner{install: func(spec contract.ProcessSpec) error {
+		venv := spec.Env["UV_PROJECT_ENVIRONMENT"]
+		if err := os.Rename(filepath.Join(spec.Workdir, "venv"), venv); err != nil {
+			return err
+		}
+		return os.Link(filepath.Join(venv, "bin", "python"), filepath.Join(spec.Workdir, "alias"))
+	}}
+	c := newCacheAt(t.TempDir(), nil, runner, nil)
+	c.stagingBytes = 96 << 20
+	r := sourceLockFixture(t, "registry")
+	r.Key = isolatedImageKey(r, "fixture")
+	_, err := c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r}, io.Discard)
+	var failure *contract.CauseError
+	if !errors.As(err, &failure) || failure.Cause.DetailCode != contract.BuildDiagnosticIntegrity ||
+		!strings.Contains(failure.Err.Error(), "hard link") {
+		t.Fatalf("expected rejection of surviving hard link, got %v", err)
+	}
+}
 
 func TestIsolatedBuildGitLockExcludesSecondOpen(t *testing.T) {
 	requireBuildVolume(t)
