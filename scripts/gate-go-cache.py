@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Use worker-owned attempt scratch, or trim the local shared Go cache."""
+"""Prepare the native Go toolchain and its worker or local build cache."""
 import fcntl
 import os
 from pathlib import Path
@@ -121,6 +121,14 @@ def run(command, root, lock, cap):
 def main(command):
     if not command:
         raise ValueError("usage: gate-go-cache.py COMMAND [ARGS ...]")
+    if sys.platform == "darwin":
+        # Workers expose the Pixi bin directory without running activation
+        # hooks. Use Apple's shims and the selected developer tools' SDK for
+        # every cgo invocation, including the race detector and its linker.
+        sdk = subprocess.check_output(
+            ["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True
+        ).strip()
+        os.environ.update(CC="/usr/bin/clang", CXX="/usr/bin/clang++", SDKROOT=sdk)
     if os.environ.get("MYCE_JOB_ID"):
         scratch = Path(os.environ.get("MYCE_SCRATCH_DIR", ""))
         if not scratch.is_absolute() or not scratch.is_dir():
