@@ -51,6 +51,7 @@ type Node struct {
 	rejoining   bool
 	probe       []byte
 	probeUntil  time.Time
+	partial     *partialAppend
 }
 
 func Open(path string, cfg Config) (*Node, error) {
@@ -104,7 +105,7 @@ func openNode(path string, cfg Config, appliedTerm uint64) (*Node, error) {
 		ID: cfg.Member, Storage: log, Applied: cfg.Applied,
 		HeartbeatTick: 1, ElectionTick: 10, PreVote: true, CheckQuorum: true,
 		StepDownOnRemoval: true, DisableProposalForwarding: true, ReadOnlyOption: raft.ReadOnlySafe,
-		MaxSizePerMsg: 1 << 20, MaxInflightBytes: 4 << 20, MaxInflightMsgs: 16,
+		MaxSizePerMsg: maxAppendFrame, MaxInflightBytes: 4 << 20, MaxInflightMsgs: 16,
 		MaxCommittedSizePerReady: 4 << 20, MaxUncommittedEntriesSize: 4 << 20,
 	})
 	if err != nil {
@@ -130,6 +131,9 @@ func (n *Node) Close() error {
 
 func (n *Node) Tick() error {
 	return n.run(func() error {
+		if n.partial != nil && !n.cfg.Clock.Now().Before(n.partial.until) {
+			n.partial = nil
+		}
 		if n.rejoining {
 			// Age the follower's leader lease so it can vote for a
 			// successor, without triggering a local election.
@@ -160,7 +164,13 @@ func (n *Node) Step(from uint64, data []byte) error {
 		!slices.Contains(conf.Voters, from) && !slices.Contains(conf.Learners, from) {
 		return errors.New("shared: invalid peer address")
 	}
+	if m.Type == pb.MsgApp && len(data) > maxAppendFrame {
+		return errors.New("shared: oversized append frame")
+	}
 	if m.Term == 0 {
+		if m.Type == pb.MsgApp && m.Commit > 0 {
+			return n.run(func() error { return n.receivePart(m) })
+		}
 		return n.run(func() error { return n.handleProbe(m) })
 	}
 	switch m.Type {
@@ -248,6 +258,12 @@ func (n *Node) send(msg pb.Message) error {
 	data, err := msg.Marshal()
 	if err != nil {
 		return err
+	}
+	if msg.Type == pb.MsgApp && len(data) > maxAppendFrame {
+		if msg.Term == 0 {
+			return errors.New("shared: oversized append frame")
+		}
+		return n.sendParts(msg.To, data)
 	}
 	n.cfg.Send(msg.To, data)
 	return nil

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -65,7 +66,7 @@ type network struct {
 	clock *contract.FakeClock
 	peers [6]*replica // IDs 1..3 vote, 4..5 learn
 	queue []packet
-	drop  func(from, to uint64, kind pb.MessageType) bool
+	drop  func(packet) bool
 }
 
 func cluster(t *testing.T) *network {
@@ -132,7 +133,7 @@ func (m *network) deliver(p packet) error {
 	default:
 	}
 	n := m.peers[p.to].node
-	if n == nil || n.progress.stopped() || m.drop != nil && m.drop(p.link.from, p.to, p.kind) {
+	if n == nil || n.progress.stopped() || m.drop != nil && m.drop(p) {
 		return nil
 	}
 	return n.Step(p.link.from, p.data)
@@ -244,8 +245,8 @@ func TestMinorityAndLearnersCannotCommit(t *testing.T) {
 	m.propose(old, "committed")
 	m.drain()
 	term := old.LeaderTerm()
-	m.drop = func(from, to uint64, _ pb.MessageType) bool {
-		return (from == 2 || from == 3) != (to == 2 || to == 3)
+	m.drop = func(p packet) bool {
+		return (p.link.from == 2 || p.link.from == 3) != (p.to == 2 || p.to == 3)
 	}
 	m.propose(old, "abandoned")
 	m.drain()
@@ -281,13 +282,23 @@ func TestMinorityAndLearnersCannotCommit(t *testing.T) {
 func TestWithdrawnLeaderRejoinsAsFollower(t *testing.T) {
 	m := cluster(t)
 	old := m.campaign()
-	m.drop = func(from, to uint64, kind pb.MessageType) bool { return from == 1 && kind == pb.MsgApp }
+	m.drop = func(p packet) bool { return p.link.from == 1 && p.kind == pb.MsgApp }
 	m.propose(old, "stalled")
 	m.advance(40)
 	if !old.progress.stopped() {
 		t.Fatal("missed withdrawal")
 	}
 	m.stop(1)
+	// Small messages now get through in both directions, including small
+	// appends. Only maximum-sized outbound frames are still lost.
+	dropped := 0
+	m.drop = func(p packet) bool {
+		if p.link.from == 1 && p.kind == pb.MsgApp && len(p.data) == maxAppendFrame {
+			dropped++
+			return true
+		}
+		return false
+	}
 	m.start(1)
 	rejoined := m.peers[1].node
 	if err := rejoined.Campaign(); !errors.Is(err, ErrUnavailable) {
@@ -308,11 +319,14 @@ func TestWithdrawnLeaderRejoinsAsFollower(t *testing.T) {
 	m.propose(next, "healthy")
 	m.drain()
 	m.check(1, "healthy")
+	if dropped != 2 {
+		t.Fatalf("dropped %d full frames, want one per remote voter", dropped)
+	}
 	if err := rejoined.Campaign(); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("inbound replication cleared a broken outbound path: %v", err)
 	}
 	m.drop = nil
-	m.advance(1)
+	m.advance(41)
 	m.stop(next.cfg.Member)
 	// Expire the remaining voter's lease while member 1 is still
 	// following. Then member 1 can win an explicit fresh election.
@@ -354,19 +368,76 @@ func TestProbeReplyMustBeFresh(t *testing.T) {
 		t.Fatal("expected voter probe response")
 	}
 	m.clock.Advance(4 * time.Second)
-	for _, test := range []string{"expired", "previous boot"} {
-		if test == "previous boot" {
-			m.stop(1)
-			m.start(1)
-			if err := m.peers[1].node.Tick(); err != nil {
-				t.Fatal(err)
-			}
-		}
+	reject := func(test string) {
+		t.Helper()
 		if err := m.deliver(reply); err != nil {
 			t.Fatal(err)
 		}
 		if err := m.peers[1].node.Campaign(); !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("%s probe authorized a campaign: %v", test, err)
+		}
+	}
+	reject("expired")
+	if err := m.peers[1].node.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.queue) != 2 {
+		t.Fatal("expected a fresh probe to both voters after expiry")
+	}
+	reject("superseded in same boot")
+	m.stop(1)
+	m.start(1)
+	if err := m.peers[1].node.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	reject("previous boot")
+	m.drain()
+	if m.peers[1].node.rejoining {
+		t.Fatal("fresh reply failed to release the fence")
+	}
+}
+
+func TestLargeAppendFrames(t *testing.T) {
+	m := cluster(t)
+	leader := m.campaign()
+	value := strings.Repeat("large", maxAppendFrame/2)
+	m.propose(leader, value)
+	var parts []packet
+	for _, p := range m.queue {
+		if p.kind == pb.MsgApp && p.to == 2 {
+			parts = append(parts, p)
+		}
+	}
+	if len(parts) != 3 || len(parts[0].data) != maxAppendFrame || len(parts[1].data) != maxAppendFrame || len(parts[2].data) > maxAppendFrame {
+		t.Fatal("append did not use the probed frame bound")
+	}
+	follower := m.peers[2].node
+	last := follower.log.last
+	pending := len(m.queue)
+	for _, i := range []int{0, 2, 0, 1} {
+		if err := m.deliver(parts[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if follower.log.last != last || len(m.queue) != pending {
+		t.Fatal("partial append reached Raft")
+	}
+	var corrupt pb.Message
+	if err := corrupt.Unmarshal(parts[2].data); err != nil {
+		t.Fatal(err)
+	}
+	corrupt.Entries[0].Data[0] ^= 1
+	data, err := corrupt.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if follower.Step(1, data) == nil || follower.log.last != last || len(m.queue) != pending {
+		t.Fatal("corrupt append reached Raft")
+	}
+	m.drain()
+	for _, r := range m.peers[1:] {
+		if !slices.Equal(r.values, []string{value}) {
+			t.Fatalf("member %d failed to apply exactly one complete large entry", r.id.Member)
 		}
 	}
 }
@@ -376,11 +447,11 @@ func TestDroppedAppendsWithLiveHeartbeats(t *testing.T) {
 		t.Run(fmt.Sprintf("barrier=%t", barrier), func(t *testing.T) {
 			m := cluster(t)
 			beats := 0
-			drop := func(from, to uint64, kind pb.MessageType) bool {
-				if to == 1 && kind == pb.MsgHeartbeatResp {
+			drop := func(p packet) bool {
+				if p.to == 1 && p.kind == pb.MsgHeartbeatResp {
 					beats++
 				}
-				return from == 1 && kind == pb.MsgApp
+				return p.link.from == 1 && p.kind == pb.MsgApp
 			}
 			if barrier {
 				m.drop = drop
