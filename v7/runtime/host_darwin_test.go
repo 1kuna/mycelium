@@ -19,6 +19,44 @@ import (
 	scheduler "mycelium/v7/plan"
 )
 
+func TestDarwinLaunchGroupPermissionError(t *testing.T) {
+	// Hold both children waitable so the group cannot be reused between checks.
+	startCat := func(pgid int) (*launchMember, func()) {
+		t.Helper()
+		cmd := exec.Command("/bin/cat")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: pgid}
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := &launchMember{cmd: cmd}
+		if err := r.start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			stdin.Close()
+			cmd.Wait()
+		})
+		return r, func() {
+			stdin.Close()
+			if err := r.observe(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	leader, exitLeader := startCat(0)
+	pgid := leader.cmd.Process.Pid
+	_, exitPeer := startCat(pgid)
+	exitLeader()
+	if launchGroupGone(pgid, syscall.EPERM) {
+		t.Fatal("ignored a permission failure with a live group member")
+	}
+	exitPeer()
+	if err := leader.signal(0); err != nil {
+		t.Fatalf("zombie-only group failed the final signal check: %v", err)
+	}
+}
+
 func TestLegacyQualificationSupervisorDirectory(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {

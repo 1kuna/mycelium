@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 	"syscall"
@@ -106,6 +107,7 @@ func (u uniqueInfo) birth() string { return strconv.FormatUint(u.Unique, 10) }
 const (
 	sysProcInfo       = 336 // SYS_proc_info
 	procInfoListPIDs  = 1   // PROC_INFO_CALL_LISTPIDS
+	procPgrpOnly      = 2   // PROC_PGRP_ONLY
 	procUIDOnly       = 4   // PROC_UID_ONLY
 	pidShortBSDInfo   = 13  // PROC_PIDT_SHORTBSDINFO
 	procInfoPIDInfo   = 2   // PROC_INFO_CALL_PIDINFO
@@ -168,6 +170,29 @@ func ReapInheritedChildren() error { return nil }
 func (r *launchMember) start() error   { return r.cmd.Start() }
 func (r *launchMember) observe() error { return waitExit(r.cmd.Process.Pid, "") }
 func (r *launchMember) release()       {}
+
+// Darwin's killpg1 skips zombies and returns EPERM when it finds no
+// signalable member. Keep the leader waitable to reserve the PGID and
+// accept EPERM only for a group verifiably made up of zombies.
+func launchGroupGone(pgid int, err error) bool {
+	if err != syscall.EPERM {
+		return err == syscall.ESRCH
+	}
+	pids, err := listPids(procPgrpOnly, uint32(pgid))
+	if err != nil || !slices.Contains(pids, pgid) {
+		return false
+	}
+	for _, pid := range pids {
+		k, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+		if err != nil || k.Eproc.Pgid != int32(pgid) || k.Proc.P_stat != 5 { // SZOMB
+			return false
+		}
+	}
+	// A live member could have forked before becoming a zombie during
+	// the checks. Require the same group after observing every exit.
+	after, err := listPids(procPgrpOnly, uint32(pgid))
+	return err == nil && slices.Equal(pids, after)
+}
 
 // waitExit blocks until the process with this birth identity exits. It need
 // not be our child (an adopted supervisor).
