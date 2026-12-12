@@ -27,6 +27,17 @@ After a lost reply, repeat the identical request with its key. The controller
 must check readiness and cancel the parent if startup fails. After admission
 each piece can yield and restart independently.
 
+## Queued replica admission
+
+Use `POST /api/jobs/replicas/queue` with the same spec to keep the request
+in the queue until capacity opens. In Python use
+`client.submit(job, replicas=N, queue_replicas=True)`. The reply includes
+the parent and all N children. Copies start independently as they fit.
+Production comes first, followed by interactive requests in normal rank
+order, then lower tiers. A replica may displace resumable work and waits
+for non-saving attempts to finish. Each mode needs its own submission key.
+Cancel the parent to withdraw the whole request.
+
 ## Chat gateway
 
 Run one project process per served model on a machine reachable by clients
@@ -83,9 +94,12 @@ submission records. By default it lives under `~/.local/state/mycelium/serving`
 and is keyed by the absolute job file path. Use `--state-file PATH` for a
 stable location across releases. Run one gateway per file on Linux or macOS.
 After a crash, restart with the same file. The gateway retries interrupted
-cancellations before serving and adopts ready sets with matching configuration.
-Changing the job, certificate, origin, model or slot count releases old sets
-on restart. A clean shutdown requests release.
+cancellations before serving and adopts matching sets, including queued
+copies. For a change of engine size, first send a queued request for the
+desired replica count. Restart with the revised job and slot count using
+the same state file. The gateway queues the replacement and records its
+children before releasing the old sets. Allow time for exact release,
+a fresh memory sample and engine startup.
 
 Use the origin plus `/v1` as the OpenAI base URL and the caller token as
 the API key. `GET /v1/models` lists the alias. The first chat request starts
@@ -97,8 +111,16 @@ one copy. To size the pool in advance, send an authenticated
   reuses them. Growth returns success after all new engines are ready.
   HTTP 409 reports total `error.available` and the reason in `error.message`.
   A startup timeout cancels the new set and returns HTTP 503.
-- `{"model":"chat","replicas":0}` releases all sets. To shrink, release
-  and request the smaller count.
+- `{"model":"chat","replicas":4,"queue":true}` keeps four copies requested
+  even across a clean gateway restart. HTTP 202 reports `requested_replicas`
+  and the currently ready `replicas` and `slots`. Each ready copy can serve
+  immediately. Repeat to check progress or replace terminal copies. HTTP 200
+  means the count is ready. Use a smaller positive count with `queue: true`
+  to shrink. The gateway keeps whole sets that fit and queues any replacement
+  before cancelling a larger set.
+- `{"model":"chat","replicas":0}` cancels both waiting and running sets.
+  Release a persistent pool this way before retiring its gateway. A pool
+  started only with immediate admission releases on clean shutdown.
 
 Chats go to the ready engine with the fewest outstanding requests. When
 production takes a device, its relay drains and the replacement attempt
@@ -147,8 +169,10 @@ ready `replicas`, `slots` and `requested_replicas`. Use the alias in
 `POST /v1/chat/completions`. Read `GET /v1/deployments` for live capacity,
 and `PUT /v1/replicas` with the alias and new count to grow. Zero replicas
 unloads a model and removes an on-demand alias. The configured alias
-retains its cold-start behavior. To shrink an existing set, release it
-and request the smaller count.
+retains its cold-start behavior. After initial measurement, use
+`queue: true` on `PUT /v1/replicas` to wait for room or shrink a pool.
+On a two-backend service, existing copies on both backends count toward
+the request. Queued growth uses the primary job's targets.
 
 Use public GGUF repositories from Qwen, ggml-org or HuggingFaceTB. Omit
 `quantization` when the revision offers one eligible selection. The gateway
