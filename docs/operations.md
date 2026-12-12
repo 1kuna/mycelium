@@ -253,39 +253,48 @@ contents. Mention anything you skipped or had to change. Point them to
 
 ## Deploy a v7 hotfix
 
-On the signing Mac, check out the v7 commit to deploy and run:
+On the signing Mac, use a clean checkout of the v7 commit to deploy and run:
 
 ```sh
 python3 scripts/v7-deploy.py DEPLOY_CONFIG
 ```
 
-It takes the commit to every machine, and running attempts keep running
-(6.4 s end to end on a one-worker shadow fleet). Nothing is tested before the
-deploy. The command:
+Running attempts keep running. The command performs these steps in order.
 
 1. Builds Linux amd64, Linux arm64 and macOS arm64 in parallel, stamped
    `v7.0.YYYYMMDDHHMMSS-gCOMMIT`.
 2. Signs the Mac binary with the Developer ID identity and the identifier
    `io.github.1kuna.mycelium`. It uses `MYCE_DEVELOPER_ID`, or else this Mac's
    Developer ID Application identity in the keychain, and never prints either.
-3. Publishes over one SSH round trip. The artifacts go into a private folder on
+3. Runs `go vet ./...` and tests the Go packages affected since the running
+   queue release, including embedded skills and schemas. A module change or
+   unknown base selects every package. The signing Mac runs native tests.
+   Packages with Linux-specific tests also run through the Linux fleet gate.
+   The Linux run must pass at least one test from the Linux-specific files
+   of each routed package. For the Windows-only command tests, the signing
+   Mac uses `gh` to verify that both the `main-quick` workflow and its
+   `windows-commands` job passed on the main push of this exact commit.
+   The test log lists packages with no test files. Each selected package
+   with tests must pass with at least one passing test on each selected
+   platform. Missing results, an all-skipped package, a failed check or a
+   change of checkout or running release stops publication.
+4. Publishes over one SSH round trip. The artifacts go into a private folder on
    the publisher, the publisher signs the manifest with its own key (the key
    never leaves it), and the folder moves into place under the version.
-4. Approves the release. The queue fetches its own artifact from the publisher,
+5. Approves the release. The queue fetches its own artifact from the publisher,
    checks it against the signed manifest, replaces its binary and re-executes in
    place. If it can't fetch the artifact, or the bytes don't match, the approval
    is refused and nothing changes. Only once the queue runs the release does it
    name it in check-in replies. Each worker then upgrades at its next check-in,
    1 to 5 s later, and re-executes in place, adopting its running attempts.
-5. Reads `myce status` every 0.5 s until the queue and every machine that was
-   checking in run the release. It then prints a receipt: each machine's
-   version and how many seconds after the start it converged. The receipt is
+6. Reads `myce status` every 0.5 s until one snapshot shows the queue and every
+   machine that was checking in at approval running the release with a fresh
+   check-in. The receipt
+   lists each machine's final version and the time in seconds from the start
+   to its first observation on the new version. The receipt is
    kept with the test log in `~/.local/state/mycelium/deploys/VERSION/`.
    It exits 1 when part of the fleet hasn't converged after `--timeout`
    seconds (default 300). The receipt names those machines and their state.
-6. Then runs `go vet ./v7/...` and the tests of the v7 packages changed since
-   the running release's commit. The tests only report; they never hold or
-   undo the rollout. `--skip-tests` leaves them out.
 
 `DEPLOY_CONFIG` is a private JSON file. Never commit it:
 
@@ -390,6 +399,83 @@ environment. Keep credential files owner-only and free of ACLs that expose them
 when a job can traverse their parent directories. Set the existing worker's
 `service.log` to mode `0600` before enabling plain jobs.
 
+### Share a queue host's disk with a worker
+
+On Linux with the unified cgroup hierarchy, put a measured I/O budget on
+the whole worker service. The installed unit is `myce-worker.service`.
+The worker process, attempt cgroups, and
+foreground and prewarm environment builders all share it. Keep the queue
+service in its own cgroup. The queue's background NAS copies use the
+[file-store copy budget](#configure-a-v7-queue-cold-tier).
+
+With new grants held, identify the block device that services SQLite and
+any competing hot store, attempt workspace or cache. Confirm the kernel
+accounts for the traffic at that device's major and minor numbers in
+`io.stat`, especially for LVM or other stacked storage. Measure available
+read and write headroom with representative concurrent traffic on an
+isolated host. Reserve room for SQLite syncs and accepted queue traffic
+before allocating bandwidth to the worker and the NAS copy loop. The
+usable budget depends on the device, filesystem writeback and I/O mix.
+
+Before the queue-host trial, rehearse on another Linux host with both
+streams active and the scratch API unavailable. Put a stop marker on
+host-local tmpfs. Make the scratch writer check it between bounded
+writes and link the scratch queue's `file-store.pause` to the same marker.
+Initially leave the marker absent. From a host-local watchdog create it
+at the first SQLite sync over 100 ms or first missed fleet check-in.
+Require both streams to stop issuing bulk I/O within one second of the
+marker in the rehearsal. Record the time to each stream's final I/O or
+pass return. An already-submitted syscall can finish after the bound
+or remain blocked. Treat a missed abort bound as a failed trial and keep
+grants held.
+
+For an approved trial, keep production grants held and wait for existing
+attempts, environment builds, and their staged writes on the queue host
+to finish naturally. Keep the existing host I/O settings. With the
+scratch writer and the trial demotion idle, record a passive baseline of
+at least ten minutes and 300 production SQLite syncs under ordinary
+fleet check-ins. Every production SQLite sync must be at or below 100 ms
+and every expected fleet worker must check in on time before adding any
+trial I/O.
+
+Use a private scratch queue with one worker and only the approved
+attempt submitted. Verify that admission fence before arming its
+one-shot writer. Put the scratch worker in a dedicated user unit and the
+scratch queue and demoter outside that unit. Both must use the shared
+device being tested. Set `worker_unit` to the unit that actually runs the
+scratch worker, `writer_pid` to its parked writer's PID, `device` to the
+measured block device path, `devno` to its major:minor, and `read_bps`
+and `write_bps` to positive byte rates:
+
+```sh
+systemctl --user set-property --runtime "$worker_unit" \
+  "IOReadBandwidthMax=$device $read_bps" \
+  "IOWriteBandwidthMax=$device $write_bps"
+bash deploy/check-queue-host-io.sh "$worker_unit" "$writer_pid" "$devno" "$read_bps" "$write_bps"
+```
+
+Readback checks the actual writer PID's cgroup v2 membership and the
+limits and counters of its capped parent. With the scratch worker
+otherwise idle, save the counters, let the parked writer perform one
+small synced write to its trial workspace and park again, then repeat
+readback. Require `wbytes` to rise on `devno` before arming sustained
+writes. Check build I/O on that device if the recipe builds an
+environment. Co-located workers need the controller or independently
+protected storage before serving work on a shared queue disk.
+
+Record the prior bandwidth settings before a trial. Restore them through
+the same user manager if the trial fails. If neither limit was previously
+set, pass `IOReadBandwidthMax=` and `IOWriteBandwidthMax=` to clear the
+trial rates. Recheck `io.max`. Persist a validated configuration with
+`set-property` without `--runtime`. Leave the worker's existing attempt
+cgroups and running processes in place throughout.
+
+Require at least ten minutes of concurrent attempt writes and cold-tier
+copying in the trial, with at least 300 production SQLite sync samples,
+a maximum sync of 100 ms, zero missed fleet check-ins, and measured
+progress from both streams. Apply and check the approved budget on the
+installed worker unit before reopening production grants.
+
 ### Configure a v7 queue cold tier
 
 The queue keeps its database, uploads and newly published blobs on its local
@@ -410,6 +496,25 @@ or beside the database. A zero `min_free_bytes` uses the configured volume's
 normal floor. For a cold tier this setting applies to the share. Local
 admission still uses the queue host's volume floor.
 
+Set `nas_copy_bytes_per_second` in the same file to pace background NAS
+copies. One budget covers cold-tier preparation, checkpoint mirroring and
+legacy upload recovery together. The queue reads it at startup. An omitted
+or zero value leaves copying unpaced. The limit is on application bytes
+issued in small chunks. Use the
+[shared disk measurements](#share-a-queue-hosts-disk-with-a-worker)
+to choose it.
+
+Stage a candidate separately and validate it with the release binary
+before installing it and before any queue restart or release approval:
+
+```sh
+RELEASE_MYCE queue check-file-store --db "$queue_db" --candidate "$candidate"
+```
+
+Use the same candidate bytes for the installation. The preflight uses
+startup validation and needs neither the database nor access to the
+share. Mount and storage verification still follow below.
+
 For SMB, the queue host's CIFS client must send SMB FLUSH and the storage
 server must honor it. The supported setup uses Samba `strict sync = yes`,
 ext4 with its ordered journal and write barriers, and storage that honors
@@ -428,8 +533,10 @@ unavailable. Both tiers follow the same default 72-hour retention. Protect
 cold-only blobs with your storage backup if the share's underlying volume can
 be lost.
 
-Create `file-store.pause` beside the database to fence local reclamation by
-the tierer. Keep it present until the release and mount have been verified.
+Create `file-store.pause` beside the database to defer new demotions,
+interrupt a preparing copy at its next read, and fence local reclamation.
+The pause can't interrupt an outstanding kernel I/O request. Keep it
+present until the release and mount have been verified.
 After removing it, confirm the queue logs a verified demotion when local
 space needs headroom, and fetch an affected blob by SHA-256.
 

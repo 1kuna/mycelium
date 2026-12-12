@@ -44,11 +44,35 @@ func priorityStop(c contract.StopCause) bool {
 	return c == contract.StopPreempt || c == contract.StopRank || c == contract.StopYield
 }
 
+func yieldedTo(a *store.Attempt) string {
+	if a.Outcome == contract.OutcomePlanned && a.Stop != nil && a.Stop.Cause == contract.StopYield {
+		return a.Stop.For
+	}
+	return ""
+}
+
 // endAttempt records how an attempt ended and settles its job. res carries
 // the worker's measurements when it reported a result.
 func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, cause *contract.Cause, res *contract.AttemptResult) {
 	if a.EndedAt != nil {
 		return
+	}
+	// Refusals and exits describe the same worker conditions. Staging,
+	// preparation and launch all use the same headroom codes.
+	var headroom, launchWait, launchRetry bool
+	if outcome == contract.OutcomeHostFault && cause != nil {
+		if pressure := cause.Headroom(nil); pressure != nil {
+			headroom, cause, outcome = true, pressure, contract.OutcomePlanned
+		} else if cause.Operation == "launch" && cause.Class == "host" {
+			switch cause.Code {
+			case contract.CauseLaunchBusy:
+				launchWait, outcome = true, contract.OutcomePlanned
+			case contract.CauseDarwinPlainJobIsolation:
+				launchWait = a.Phase == contract.PhaseRefused && a.StartedAt == nil
+			case "launch_unavailable", "launcher_failed", "supervisor_failed":
+				launchRetry = true
+			}
+		}
 	}
 	ended := w.now
 	expired := a.ExpiredAt != nil
@@ -103,6 +127,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	if len(o.Peaks) > 0 {
 		o.MemoryWork = memoryWork(j)
+	}
+	if headroom && cause.Code == contract.CauseMemoryHeadroom && o.Peaks["ram"].Killed {
+		// The wait costs no retry, but a kernel kill is evidence for R5.
+		// A refused allocation alone says nothing about this job's peak.
+		o.Outcome = contract.OutcomeHostFault
 	}
 	if j.Checkpoint != nil && j.Checkpoint.Attempt == a.Ref.Attempt {
 		o.SaveSeconds = j.Checkpoint.SaveSeconds
@@ -165,22 +194,19 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		q.finish(w, j, contract.StateFailed, "command_failed", "the command failed")
 	case outcome == contract.OutcomeHostFault && buildRefusal:
 		q.retryEnvironmentBuild(w, j, a.Machine, cause)
-	case outcome == contract.OutcomePlanned && a.Phase == contract.PhaseRefused && cause.IsEnvironmentHeadroom():
+	case headroom || launchWait:
 		j.Cause = cause
-		wait := make(map[string]time.Time, len(j.EnvironmentHeadroomUntil)+1)
-		for machine, until := range j.EnvironmentHeadroomUntil {
-			if until.After(w.now) {
-				wait[machine] = until
-			}
-		}
-		wait[a.Machine] = w.now.Add(contract.EnvironmentRetryDelay)
-		j.EnvironmentHeadroomUntil = wait
+		deferWorker(j, a.Machine, cause, w.now)
 		q.requeue(w, j, cmp.Or(cause.Reason, causeText(cause)))
-	case outcome == contract.OutcomeHostFault && a.StartedAt != nil:
+	case outcome == contract.OutcomeHostFault && (launchRetry || a.StartedAt != nil):
 		j.Cause = cause
 		if recordLoss(j) {
 			q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "infrastructure retries exhausted after "+causeText(cause))
 			return
+		}
+		if launchRetry {
+			recordRefusal(j, a.Machine)
+			deferWorker(j, a.Machine, cause, w.now)
 		}
 		q.requeue(w, j, "lost: "+causeText(cause))
 	case outcome == contract.OutcomePlanned && a.Stop != nil && a.Stop.Cause == contract.StopPause && j.Pause != nil:
@@ -194,6 +220,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			if a.Stop.Cause == contract.StopPreempt {
 				j.Preemptions++
 			}
+			j.YieldTo = yieldedTo(a)
 		}
 		q.requeue(w, j, string(outcome)+": "+causeText(cause))
 	}
@@ -220,6 +247,20 @@ func recordRefusal(j *store.Job, machine string) {
 	}
 	refused[machine]++
 	j.Refused = refused
+}
+
+// Keep the deadline and public cause for each worker independently. The
+// job's most recent cause may belong to a different worker by the next pass.
+func deferWorker(j *store.Job, machine string, cause *contract.Cause, now time.Time) {
+	wait := map[string]time.Time{machine: now.Add(contract.EnvironmentRetryDelay)}
+	reasons := map[string]string{machine: cmp.Or(cause.Reason, causeText(cause))}
+	for id, until := range j.EnvironmentHeadroomUntil {
+		if id != machine && until.After(now) {
+			wait[id] = until
+			reasons[id] = j.RetryReasons[id]
+		}
+	}
+	j.EnvironmentHeadroomUntil, j.RetryReasons = wait, reasons
 }
 
 // fenceMemoryStop requires RAM observed after the stopped tree exited.

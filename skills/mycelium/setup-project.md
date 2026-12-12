@@ -47,9 +47,9 @@ Exit the shell to remove the dev queue.
 3. Switch callers to that command or Python `client.run_entry`.
 4. Pick the entry's [class](references/waiting.md#classes-and-preemption).
 
-Keep accepted keys and receipts to avoid duplicate work. Keep explicit
-production targets until each machine kind passes output comparison and
-`myce parity add` (MY-19, MY-51).
+Keep accepted keys and receipts to avoid duplicate work. List explicit
+production targets with [accepted output parity](SKILL.md#1-run-every-job-on-every-machine-it-can)
+(MY-19, MY-51).
 
 ## Install the agent skill
 

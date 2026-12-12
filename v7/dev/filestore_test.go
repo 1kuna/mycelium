@@ -23,12 +23,15 @@ func TestQueueFileStoreConfigurationSurvivesRestart(t *testing.T) {
 	local := t.TempDir()
 	db := filepath.Join(local, "queue.db")
 	shared := t.TempDir()
-	if err := os.WriteFile(filepath.Join(local, "file-store.json"), []byte(fmt.Sprintf(`{"root": %q}`, shared)), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(local, "file-store.json"), []byte(fmt.Sprintf(`{"root": %q, "nas_copy_bytes_per_second": 1000000}`, shared)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	c, err := ReadFileStoreConfig(db)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if c.NASCopyBytesPerSecond != 1000000 {
+		t.Fatalf("loaded copy budget %d bytes/s", c.NASCopyBytesPerSecond)
 	}
 	const credential = "file-store-test"
 	cfg := QueueConfig{
@@ -117,5 +120,15 @@ func TestQueueFileStoreConfigurationSurvivesRestart(t *testing.T) {
 				t.Fatalf("new hot upload has %q, %v", got, err)
 			}
 		})
+	}
+}
+
+func TestQueueFileStoreRefusesNegativeNASCopyBudget(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "file-store.json"), []byte(`{"nas_copy_bytes_per_second": -1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadFileStoreConfig(filepath.Join(dir, "queue.db")); err == nil {
+		t.Fatal("accepted a negative NAS copy budget")
 	}
 }

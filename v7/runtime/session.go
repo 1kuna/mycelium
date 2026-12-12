@@ -3,6 +3,9 @@
 package runtime
 
 import (
+	"context"
+	"fmt"
+	"runtime"
 	"strconv"
 	"sync"
 	"syscall"
@@ -14,6 +17,7 @@ type procInfo struct {
 	pid, ppid, sid int
 	birth          string // start identity; guards PID reuse
 	zombie         bool
+	stopped        bool // Linux group stop observed in /proc
 	unready        bool // listed but not yet readable: just forked (macOS); anyone's, perhaps the attempt's
 }
 
@@ -30,9 +34,13 @@ type sessionGroup struct {
 	marked  func(pid int) (member, sure bool) // the kernel's per-attempt mark; nil where the platform has none
 	known   map[int]string                    // pid -> birth of members seen
 	cpu     map[int]float64
-	cpuGone float64 // CPU seconds of members that exited
-	unsure  int     // processes the last scan couldn't place: unready, or their mark unreadable
-	done    bool    // observed empty after the leader exited: never scan again
+	cpuGone float64     // CPU seconds of members that exited
+	unsure  int         // processes the last scan couldn't place: unready, or their mark unreadable
+	reaper  reaperState // Linux supervisor and its direct zombies in the last scan
+	done    bool        // observed empty after the leader exited: never scan again
+
+	killMu sync.Mutex // independent of process-table reads under mu
+	drain  *sessionDrain
 }
 
 func newSessionGroup(sid int, marked func(pid int) (member, sure bool)) *sessionGroup {
@@ -47,10 +55,10 @@ func (g *sessionGroup) started(leader int) {
 	g.mu.Unlock()
 }
 
-func (g *sessionGroup) contained() bool { return false }
-func (g *sessionGroup) oomKilled() bool { return false }
-func (g *sessionGroup) peak() uint64    { return 0 }
-func (g *sessionGroup) close()          {}
+func (g *sessionGroup) contained() bool         { return false }
+func (g *sessionGroup) oomKilled() (bool, bool) { return false, false }
+func (g *sessionGroup) peak() uint64            { return 0 }
+func (g *sessionGroup) close()                  {}
 
 func (g *sessionGroup) members() ([]int, error) {
 	g.mu.Lock()
@@ -67,13 +75,24 @@ func (g *sessionGroup) scan() ([]int, error) {
 	if err != nil {
 		return nil, err
 	}
+	return g.liveMembers(table), nil
+}
+
+func (g *sessionGroup) liveMembers(table []procInfo) []int {
 	in := map[int]bool{}
 	g.unsure = 0
+	g.reaper = reaperState{}
 	for _, p := range table {
+		if p.pid == g.sid {
+			g.reaper.stopped = p.stopped
+		}
 		switch {
 		case p.unready:
 			g.unsure++
 		case p.zombie:
+			if p.ppid == g.sid {
+				g.reaper.zombies++
+			}
 		case p.sid == g.sid || g.known[p.pid] == p.birth:
 			in[p.pid] = true
 		case g.marked != nil:
@@ -103,7 +122,7 @@ func (g *sessionGroup) scan() ([]int, error) {
 		}
 	}
 	g.known = known
-	return out, nil
+	return out
 }
 
 func (g *sessionGroup) signal(sig syscall.Signal, pids []int) {
@@ -153,30 +172,90 @@ func (g *sessionGroup) thaw(background bool) error {
 	return first
 }
 
-// kill stops and kills every member until none remains. A process too new
-// to read, or one whose mark became unreadable as it exited, may be a member
-// or a member's child: the tree is empty only once a scan finds no member
-// and places every process.
+// A new generation can race every scan. Bound the caller's wait even if
+// a scan itself stalls. Keep one drain running until it proves the session
+// empty, so a timeout never abandons a stopped supervisor and its children.
+const sessionKillTimeout = 2 * time.Second
+
+type sessionDrain struct {
+	done chan struct{}
+	err  error
+}
+
 func (g *sessionGroup) kill() error {
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	g.killMu.Lock()
+	d := g.drain
+	if d == nil {
+		d = &sessionDrain{done: make(chan struct{})}
+		g.drain = d
+		go func() {
+			d.err = g.killMembers()
+			g.killMu.Lock()
+			g.drain = nil
+			close(d.done)
+			g.killMu.Unlock()
+		}()
+	}
+	g.killMu.Unlock()
+	select {
+	case <-d.done:
+		return d.err
+	case <-time.After(sessionKillTimeout):
+		return fmt.Errorf("runtime: could not confirm session teardown within %s: %w", sessionKillTimeout, context.DeadlineExceeded)
+	}
+}
+
+func (g *sessionGroup) killMembers() error {
 	pause := time.Millisecond
+	var previous reaperState
 	for {
-		pids, err := g.scan()
-		if err != nil {
+		g.mu.Lock()
+		empty, err := g.killPass(previous)
+		previous = g.reaper
+		g.mu.Unlock()
+		if empty || err != nil {
 			return err
 		}
-		if len(pids) == 0 && g.unsure == 0 {
-			if alive, _ := sameProcess(g.sid, ""); !alive {
-				g.done = true
-			}
-			return nil
-		}
-		g.signal(syscall.SIGSTOP, pids)
-		g.signal(syscall.SIGKILL, pids)
-		time.Sleep(pause) // the kernel reaps and readies asynchronously; wait for the table to show it
+		time.Sleep(pause)
 		pause = min(2*pause, 50*time.Millisecond)
 	}
+}
+
+// An unreadable process may be a member or a member's child. Only report
+// an empty tree once a scan finds no member and places every process.
+func (g *sessionGroup) killPass(previous reaperState) (bool, error) {
+	pids, err := g.scan()
+	if err != nil {
+		return false, err
+	}
+	if len(pids) == 0 && g.unsure == 0 {
+		if alive, _ := sameProcess(g.sid, ""); !alive {
+			g.done = true
+		}
+		return true, nil
+	}
+	g.signal(syscall.SIGSTOP, pids)
+	alone := g.leaderAlone(pids, previous)
+	for _, pid := range pids {
+		if pid != g.sid || alone {
+			syscall.Kill(pid, syscall.SIGKILL)
+		}
+	}
+	return false, nil
+}
+
+// A stopped Linux subreaper cannot collect its dead children. Each live
+// child present at the start of a scan must therefore appear as either a
+// live member or a new zombie, even if it forked after /proc was listed.
+// Only a second scan with the same zombies proves no such fork was missed.
+type reaperState struct {
+	stopped bool
+	zombies int
+}
+
+func (g *sessionGroup) leaderAlone(pids []int, previous reaperState) bool {
+	return len(pids) == 1 && pids[0] == g.sid &&
+		(runtime.GOOS != "linux" || g.reaper.stopped && g.reaper == previous)
 }
 
 func (g *sessionGroup) memory() (uint64, float64, error) {

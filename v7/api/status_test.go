@@ -157,6 +157,21 @@ func TestOkHeadline(t *testing.T) {
 	}
 }
 
+func TestStatusAfterResumeBeforeReplan(t *testing.T) {
+	for _, code := range []string{contract.ReasonPaused, contract.ReasonNeedsYou} {
+		v := contract.View{
+			Jobs: []contract.Job{{ID: "job", State: contract.StateQueued}},
+			Plan: contract.Plan{Reasons: map[string]contract.Reason{
+				"job": {Code: code, Owner: contract.OwnerYou, Next: "myce resume job"},
+			}},
+		}
+		s := Status(v, nil)
+		if len(s.Jobs) != 1 || s.Jobs[0].Reason != "" || s.Jobs[0].Next != "" || strings.Contains(s.Detail, "myce resume") {
+			t.Errorf("status still shows %s after resume: %+v", code, s)
+		}
+	}
+}
+
 func TestCompactStatusCountsPendingReleasesSeparately(t *testing.T) {
 	v := statusFixture()
 	v.Machines[0].Running = append(v.Machines[0].Running,

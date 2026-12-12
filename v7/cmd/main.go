@@ -47,6 +47,8 @@ func main() {
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		switch {
+		case len(args) > 1 && args[0] == "queue" && args[1] == "check-file-store":
+			return roleExit(stderr, checkFileStore(args[2:], stdout, stderr))
 		case args[0] == "queue":
 			err := queueRole(args[1:])
 			if errors.Is(err, errUpgraded) {
@@ -62,6 +64,24 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 	}
 	return cli.Main(args, stdin, stdout, stderr)
+}
+
+func checkFileStore(args []string, stdout, stderr io.Writer) error {
+	f := flag.NewFlagSet("queue check-file-store", flag.ContinueOnError)
+	f.SetOutput(stderr)
+	db := f.String("db", "", "absolute path of the destination queue database")
+	candidate := f.String("candidate", "", "file store configuration to validate")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if !filepath.IsAbs(*db) || *candidate == "" || f.NArg() != 0 {
+		return errors.New("usage: myce queue check-file-store --db ABSOLUTE_DB_PATH --candidate FILE")
+	}
+	if _, err := dev.ReadFileStoreCandidate(*db, *candidate); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintln(stdout, "file store configuration verified")
+	return err
 }
 
 func roleExit(stderr io.Writer, err error) int {

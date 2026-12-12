@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Use the worker cache as supplied, or trim the local shared Go cache."""
+"""Use worker-owned attempt scratch, or trim the local shared Go cache."""
 import fcntl
 import os
 from pathlib import Path
@@ -122,8 +122,11 @@ def main(command):
     if not command:
         raise ValueError("usage: gate-go-cache.py COMMAND [ARGS ...]")
     if os.environ.get("MYCE_JOB_ID"):
-        if not Path(os.environ.get("GOCACHE", "")).is_absolute():
-            raise ValueError("Mycelium gate requires the worker-managed GOCACHE")
+        scratch = Path(os.environ.get("MYCE_SCRATCH_DIR", ""))
+        if not scratch.is_absolute() or not scratch.is_dir():
+            raise ValueError("Mycelium gate requires the worker's absolute scratch directory")
+        # v7 gives each attempt a private scratch tree, removed on release.
+        os.environ.update(GOCACHE=str(scratch / "go-build"), GOTMPDIR=str(scratch))
         os.execvp(command[0], command)
 
     cap = int(float(os.environ.get("GATE_GOCACHE_CAP_GB", "15")) * (1 << 30))

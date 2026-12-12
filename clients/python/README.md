@@ -46,7 +46,9 @@ client.download_results(job["id"], "accepted")  # verified {name: path}
   `project=` and `before=` page and filter it. `client.get(id)`,
   `client.list(project=...)` and `client.ledger(id)` read jobs.
 - `client.wait_many([a, b])` waits for up to 256 jobs in one call and returns
-  them in input order.
+  them in input order. Both wait methods retry queue stalls, transport
+  timeouts and restarts until completion or the wait or job deadline.
+  A timeout leaves the jobs running. Resume with the same IDs.
 - Put a stable `submission_key` in the spec before the first request; the same
   spec and key return the same job, a changed spec raises `APIError` 409
   `submission_key_conflict`.
@@ -60,12 +62,11 @@ client.download_results(job["id"], "accepted")  # verified {name: path}
 - `upload_file`, `submit_and_wait` (keyed, retried) and `download_result`
   move files with size and SHA-256 checks.
 
-Calls have no fixed deadline. A stalled queue raises `QueueStalledError`
-(`queue_stalled`, a `TimeoutError`); reads and keyed submissions are safe to
-repeat. `Client(timeout=...)` and `Client(transfer_timeout=...)` set your own
-bounds; stalled transfers raise `TransferStalledError`. `APIError` keeps the
-HTTP status and body; error statuses are never retried, and unkeyed writes are
-never replayed.
+Outside waits, a stalled queue can raise `QueueStalledError` (`queue_stalled`,
+a `TimeoutError`). Reads and keyed submissions are safe to repeat.
+`Client(timeout=...)` and `Client(transfer_timeout=...)` set your own bounds.
+Stalled transfers raise `TransferStalledError`. `APIError` keeps the HTTP
+status and body. Unkeyed writes are never replayed.
 
 ## Installed queue authority
 

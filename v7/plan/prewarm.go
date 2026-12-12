@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"fmt"
 	"slices"
 
 	"mycelium/v7/contract"
@@ -51,7 +52,8 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 	case !m.Prewarm:
 		state.Detail = "waiting for the worker to support background preparation"
 	case r.preparationDiskBlocked():
-		state.Detail = "waiting for disk headroom"
+		state.Detail = fmt.Sprintf("waiting for disk headroom (%d bytes needed, %d bytes available above the floor)",
+			r.preparationDisk(), max(0, r.m.disk))
 	}
 	p.out.Environments[j.v.ID] = state
 	if p.canChoosePreparation(r) {
@@ -95,7 +97,11 @@ func (p *pass) canPrepare(r *route) bool {
 func (r *route) preparationDiskBlocked() bool {
 	m := r.m
 	return r.diskBlocked || m.v.Sample.AtDiskFloor() ||
-		m.v.Environments[r.missing.Key].State != contract.EnvironmentBuilding && m.disk < clampBytes(r.missing.PreparationDisk(r.v.MinScratch))
+		m.v.Environments[r.missing.Key].State != contract.EnvironmentBuilding && m.disk < clampBytes(r.preparationDisk())
+}
+
+func (r *route) preparationDisk() uint64 {
+	return r.missing.PreparationDisk(r.v.MinScratch, r.m.v.BuildStaging)
 }
 
 func (p *pass) readyEnvironment(j *job, r *route) {
@@ -107,7 +113,7 @@ func (p *pass) readyEnvironment(j *job, r *route) {
 func (p *pass) waitForEnvironment(j *job, r *route) {
 	if r.preparationDiskBlocked() {
 		m := r.m.v.ID
-		p.out.DiskNeed[m] = max(p.out.DiskNeed[m], r.missing.PreparationDisk(r.v.MinScratch))
+		p.out.DiskNeed[m] = max(p.out.DiskNeed[m], r.preparationDisk())
 	}
 	if r.block != nil {
 		p.out.Reasons[j.v.ID] = *r.block

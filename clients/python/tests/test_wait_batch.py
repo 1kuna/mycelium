@@ -1,14 +1,73 @@
 """Consumer batching and mixed-version wait journeys with an injected clock."""
+import io
 import json
 import unittest
+from contextlib import redirect_stderr
 from urllib.error import HTTPError
 from urllib.parse import quote, unquote
 
-from mycelium import Client
+from mycelium import APIError, Client, QueueStalledError
 from test_adaptive import Clock, Reply
 
 
 class BatchWaitTests(unittest.TestCase):
+    def test_wait_http_failures(self):
+        for status in (401, 404, 408, 429, 500, 501, 502, 503, 504):
+            with self.subTest(status=status):
+                client = Client(token="fixture")
+                clock = client._clock = Clock()
+                client._jitter = lambda: 0
+                job = {"id": "job", "state": "succeeded", "revision": 1}
+                calls = []
+
+                def respond(request, **kwargs):
+                    calls.append(request.selector)
+                    if len(calls) == 1:
+                        raise HTTPError(request.full_url, status, "error", {}, Reply({"code": "request_failed"}))
+                    return Reply({"jobs": [job]} if request.selector == "/api/wait" else job)
+
+                client._urlopen = respond
+                if status in {408, 429, 502, 503, 504}:
+                    self.assertEqual(client.wait("job"), job)
+                    self.assertEqual(clock.sleeps, [1])
+                else:
+                    with self.assertRaises(APIError) as caught:
+                        client.wait("job")
+                    self.assertEqual(caught.exception.status, status)
+                    self.assertEqual(calls, ["/api/wait"])
+                    self.assertEqual(clock.sleeps, [])
+
+    def test_wait_recovers_past_the_request_retry_window(self):
+        client = Client(token="fixture")
+        clock = client._clock = Clock()
+        client._jitter = lambda: 0
+        polls, reads = [], []
+        job = {"id": "job", "state": "failed", "reason": "command exited", "revision": 2}
+
+        def respond(request, **kwargs):
+            if request.selector == "/api/wait":
+                after = json.loads(request.data)["after"]
+                polls.append(after)
+                if not after:
+                    return Reply({"jobs": [{"id": "job", "state": "running", "revision": 1}]})
+                if len(polls) == 2:
+                    raise TimeoutError("wait response timed out")
+                if clock.now < 125:
+                    self.assertEqual(after, {"job": 1})
+                    raise ConnectionRefusedError()
+                return Reply({"jobs": [job]})
+            reads.append(request.selector)
+            if len(reads) == 1:
+                raise QueueStalledError("GET", request.selector, 7, 4)
+            return Reply(job)
+
+        client._urlopen = respond
+        with redirect_stderr(io.StringIO()) as notice:
+            self.assertEqual(client.wait("job", timeout=180), job)
+        self.assertEqual(reads, ["/api/jobs/job?view=wait"] * 2)
+        self.assertEqual(clock.sleeps[:5], [1, 2, 4, 8, 10])
+        self.assertEqual(notice.getvalue().count("still waiting"), 1)
+
     def test_single_and_many_unchanged_jobs_use_one_wait(self):
         for ids in (["job-0"], ["job/one"], [f"job-{n}" for n in range(12)]):
             with self.subTest(ids=ids):

@@ -3,12 +3,280 @@ package files
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
+
+func TestCopyAdmissionsReserveSharedVolumeHeadroom(t *testing.T) {
+	volume := t.TempDir()
+	s := NewSweeper()
+	s.(*sweeper).disk = func(string) (uint64, uint64, error) { return 46 * gib, 1000 * gib, nil }
+	var wg sync.WaitGroup
+	admitted := make(chan contract.DiskReservation, 2)
+	for i := range 2 {
+		wg.Go(func() {
+			write := contract.DiskWrite{Path: filepath.Join(volume, strconv.Itoa(i)), Bytes: 4 * gib}
+			reservation, err := s.Reserve(t.Context(), write)
+			if err == nil {
+				admitted <- reservation
+			} else if !errors.Is(err, ErrNoRoom) {
+				t.Errorf("unexpected admission error: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	if n := len(admitted); n != 1 {
+		t.Fatalf("%d concurrent copies admitted against 6 GiB of headroom", n)
+	}
+	if err := CheckHeadroom(t.Context(), s, volume, 3*gib); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("non-copy demand ignored the reservation: %v", err)
+	}
+	(<-admitted).Release()
+	reservation, err := s.Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(volume, "next"), Bytes: 4 * gib})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reservation.Release()
+}
+
+func TestReservationDoesNotSpendSpaceFreedByPendingWrite(t *testing.T) {
+	volume := t.TempDir()
+	s := NewSweeper().(*sweeper)
+	free := uint64(40*gib + 12*mib)
+	s.disk = func(string) (uint64, uint64, error) { return free, 1000 * gib, nil }
+	path := filepath.Join(volume, "publication")
+	hold, err := s.Reserve(t.Context(), contract.DiskWrite{Path: path, Bytes: 8 * mib})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Release()
+	if err := os.WriteFile(path, make([]byte, 8*mib), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a pending writer replacing its file as free space is sampled.
+	// An allocation scan taken before this sample still sees the old blocks.
+	s.disk = func(string) (uint64, uint64, error) {
+		return free, 1000 * gib, os.Truncate(path, 0)
+	}
+	next, err := s.Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(volume, "competing"), Bytes: 8 * mib})
+	if err == nil {
+		next.Release()
+	}
+	if !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("12 MiB of headroom admitted two 8 MiB holds: %v", err)
+	}
+}
+
+func TestReservationReleasesOnlyCompletedPreallocation(t *testing.T) {
+	volume := t.TempDir()
+	s := NewSweeper().(*sweeper)
+	free := uint64(40*gib + 20*mib)
+	s.disk = func(string) (uint64, uint64, error) { return free, 1000 * gib, nil }
+	backing := filepath.Join(volume, "backing")
+	hold, err := s.Reserve(t.Context(),
+		contract.DiskWrite{Path: backing, Bytes: 8 * mib},
+		contract.DiskWrite{Path: filepath.Join(volume, "publication"), Bytes: 8 * mib})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Release()
+	if _, err := hold.Allocate(backing, 8*mib, func() (bool, error) {
+		free -= 8 * mib
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckHeadroom(t.Context(), s, volume, 4*mib); err != nil {
+		t.Fatalf("completed allocation still counted against the hold: %v", err)
+	}
+	if err := CheckHeadroom(t.Context(), s, volume, 5*mib); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("pending publication lost its hold: %v", err)
+	}
+	hold.Release()
+	if err := CheckHeadroom(t.Context(), s, volume, 12*mib); err != nil {
+		t.Fatalf("cleanup did not release the remaining hold: %v", err)
+	}
+}
+
+func TestAllocationAndAdmissionShareOneHandoff(t *testing.T) {
+	volume := t.TempDir()
+	path := filepath.Join(volume, "backing")
+	s := NewSweeper().(*sweeper)
+	free := uint64(40*gib + 12*mib)
+	s.disk = func(string) (uint64, uint64, error) { return free, 1000 * gib, nil }
+	hold, err := s.Reserve(t.Context(), contract.DiskWrite{Path: path, Bytes: 8 * mib})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Release()
+	result := make(chan error, 1)
+	_, err = hold.Allocate(path, 8*mib, func() (bool, error) {
+		free -= 8 * mib
+		// An admission must never sample between the syscall and the hold adjustment.
+		if s.spaceMu.TryLock() {
+			s.spaceMu.Unlock()
+			t.Error("admission could sample an allocation while it was still reserved")
+		}
+		go func() { result <- CheckHeadroom(t.Context(), s, volume, 4*mib) }()
+		return true, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; err != nil {
+		t.Fatalf("physical allocation was counted twice: %v", err)
+	}
+}
+
+func TestInputDownloadHoldsBytesThroughFailure(t *testing.T) {
+	volume := t.TempDir()
+	s := NewSweeper().(*sweeper)
+	s.disk = func(string) (uint64, uint64, error) { return 40*gib + 12*mib, 1000 * gib, nil }
+	stager := NewStager(volume, "", nil, s)
+	ref := contract.FileRef{SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SizeBytes: 8 * mib}
+	dir := t.TempDir()
+	failure := errors.New("interrupted download")
+	_, _, err := stager.file(t.Context(), ref, dir, func(dest string) error {
+		if err := os.WriteFile(dest, []byte("partial"), 0600); err != nil {
+			return err
+		}
+		if err := CheckHeadroom(t.Context(), s, volume, 8*mib); !errors.Is(err, ErrNoRoom) {
+			t.Fatalf("competing write ignored active download: %v", err)
+		}
+		return failure
+	})
+	if !errors.Is(err, failure) {
+		t.Fatalf("download error = %v", err)
+	}
+	if err := CheckHeadroom(t.Context(), s, volume, 12*mib); err != nil {
+		t.Fatalf("cleanup leaked a download hold: %v", err)
+	}
+}
+
+func TestConcurrentBuildLeavesTooLittleForTinyInputAndRestore(t *testing.T) {
+	volume := t.TempDir()
+	block, err := localfs.AllocationBlockSize(volume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const buildBytes = 8 * mib
+	s := NewSweeper().(*sweeper)
+	s.disk = func(string) (uint64, uint64, error) {
+		return 40*gib + buildBytes + block, 1000 * gib, nil
+	}
+	build, err := s.Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(volume, "build"), Bytes: buildBytes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer build.Release()
+	stager := NewStager(volume, "", nil, s)
+	ref := contract.FileRef{SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SizeBytes: 1}
+	dir := t.TempDir()
+	_, _, err = stager.file(t.Context(), ref, dir, func(string) error {
+		t.Fatal("admitted an input whose block and metadata do not fit")
+		return nil
+	})
+	if !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("tiny input error = %v", err)
+	}
+	l := contract.Launch{Resumable: true, Resume: &contract.FileCheckpoint{
+		Generation: 1, Files: contract.FileManifest{"generation-1/state": ref},
+	}}
+	budget, err := RestoreDiskBytes(volume, l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if budget < 7*block {
+		t.Fatalf("restore budget %d omitted file blocks, directory or markers", budget)
+	}
+	if err := CheckHeadroom(t.Context(), s, volume, budget); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("tiny restore error = %v", err)
+	}
+	build.Release()
+	if err := CheckHeadroom(t.Context(), s, volume, budget); err != nil {
+		t.Fatalf("restore after build released its hold: %v", err)
+	}
+}
+
+func TestStartupReservationNeverEvictsOrSpendsAnotherHold(t *testing.T) {
+	volume := t.TempDir()
+	s := NewSweeper().(*sweeper)
+	var freed uint64
+	cache := &shelf{freed: &freed, entries: []contract.CacheEntry{{Key: "idle", Volume: volume, Bytes: 8 * mib}}}
+	s.Register(cache)
+	s.disk = func(string) (uint64, uint64, error) { return 40*gib + 12*mib + freed, 1000 * gib, nil }
+	build, err := s.Need(t.Context(), volume, 8*mib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer build.Release()
+	write := contract.DiskWrite{Path: filepath.Join(volume, "probe"), Bytes: 8 * mib, NoEvict: true}
+	if probe, err := s.Reserve(t.Context(), write); !errors.Is(err, ErrNoRoom) {
+		if probe != nil {
+			probe.Release()
+		}
+		t.Fatalf("startup probe should be refused: %v", err)
+	}
+	if len(cache.removed) != 0 {
+		t.Fatalf("startup probe evicted cache: %v", cache.removed)
+	}
+	build.Release()
+	probe, err := s.Reserve(t.Context(), write)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe.Release()
+}
+
+func TestReservationRejectsOverlappingTargets(t *testing.T) {
+	s := NewSweeper().(*sweeper)
+	s.disk = func(string) (uint64, uint64, error) { return 48 * gib, 1000 * gib, nil }
+	dir := filepath.Join(t.TempDir(), "publish")
+	release, err := s.Reserve(t.Context(), contract.DiskWrite{Path: dir, Bytes: mib})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release.Release()
+	if _, err := s.Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(dir, "payload"), Bytes: mib}); !errors.Is(err, errReservationOverlap) {
+		t.Fatalf("overlapping hold was admitted: %v", err)
+	}
+}
+
+func TestReservationFollowsFilesystemCaseSensitivity(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "probe"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, probeErr := os.Stat(filepath.Join(root, "PROBE"))
+	if probeErr != nil && !errors.Is(probeErr, os.ErrNotExist) {
+		t.Fatal(probeErr)
+	}
+	s := NewSweeper().(*sweeper)
+	s.disk = func(string) (uint64, uint64, error) { return 48 * gib, 1000 * gib, nil }
+	first, err := s.Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(root, "publish"), Bytes: mib})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Release()
+	second, err := s.Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(root, "PUBLISH"), Bytes: mib})
+	if second != nil {
+		defer second.Release()
+	}
+	if probeErr == nil && !errors.Is(err, errReservationOverlap) {
+		t.Fatalf("case-insensitive alias was not rejected: %v", err)
+	}
+	if probeErr != nil && err != nil {
+		t.Fatalf("distinct target on case-sensitive volume was rejected: %v", err)
+	}
+}
 
 // shelf is an Evictable whose removals free bytes on a fake disk.
 type shelf struct {
@@ -50,19 +318,24 @@ func TestSweepFreesByTheOneDiskRule(t *testing.T) {
 	total := uint64(1000) * gb // floor 40 GiB
 	s.disk = func(string) (uint64, uint64, error) { return 40*gb + freed, total, nil }
 
-	if err := s.Need(context.Background(), vol+"/not-yet", 0); err != nil || len(cache.removed) != 0 {
+	if err := CheckHeadroom(context.Background(), s, vol+"/not-yet", 0); err != nil || len(cache.removed) != 0 {
 		t.Fatalf("the floor holds: removed %v, %v", cache.removed, err)
 	}
-	if err := s.Need(context.Background(), vol, 4*gb); err != nil {
+	if err := CheckHeadroom(context.Background(), s, vol, 4*gb); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"idle-old", "idle-new", "old-fail", "new-fail"}
 	if !reflect.DeepEqual(cache.removed, want) {
 		t.Fatalf("removed %v, want %v", cache.removed, want)
 	}
-	err := s.Need(context.Background(), vol, 10*gb)
-	if !errors.Is(err, ErrNoRoom) || causeCode(t, err).Class != "storage_full" {
+	err := CheckHeadroom(context.Background(), s, vol, 10*gb)
+	if !errors.Is(err, ErrNoRoom) || causeCode(t, err).Class != "storage_full" || causeCode(t, err).Code != contract.CauseDiskHeadroom {
 		t.Fatalf("beyond every rebuildable entry: %v", err)
+	}
+	stager := NewStager(t.TempDir(), "", nil, s)
+	_, err = stager.reserve(t.Context(), vol, 10*gb)
+	if got := causeCode(t, err); got.Operation != "input_staging" || got.Class != "storage_full" || got.Code != contract.CauseDiskHeadroom {
+		t.Fatalf("staging lost the sweep's disk refusal: %+v", got)
 	}
 	if len(cache.entries) != 3 {
 		t.Fatalf("lost a production, queued or running entry: %v", cache.entries)
@@ -97,10 +370,10 @@ func TestSweepUnderFloorKeepsQueuedAndProductionEntries(t *testing.T) {
 	s.Register(cache)
 	s.SetNeeded(map[string]string{"queued-input": "experiment", "production-environment": "production"})
 	s.disk = func(string) (uint64, uint64, error) { return 36*gb + freed, 1000 * gb, nil }
-	if err := s.Need(context.Background(), vol, gb); err != nil || freed != 5*gb {
+	if err := CheckHeadroom(context.Background(), s, vol, gb); err != nil || freed != 5*gb {
 		t.Fatalf("could not stage after reclaiming idle entries: %v, removed %v", err, cache.removed)
 	}
-	if err := s.Need(context.Background(), vol, 2*gb); !errors.Is(err, ErrNoRoom) || freed != 5*gb {
+	if err := CheckHeadroom(context.Background(), s, vol, 2*gb); !errors.Is(err, ErrNoRoom) || freed != 5*gb {
 		t.Fatalf("reclaimed held entries: %v, removed %v", err, cache.removed)
 	}
 }

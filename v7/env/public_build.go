@@ -190,14 +190,12 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 		if err := ctx.Err(); err != nil {
 			return contract.Activation{}, err
 		}
-		if (req.Recipe.LockedWheels() || req.Recipe.IsolatedImage()) && c.sweep != nil {
-			need := c.measuredBytes(key)
-			if req.Recipe.IsolatedImage() {
-				need += c.stagingBytes
-			}
-			if err := c.sweep.Need(ctx, c.root, need); err != nil {
+		if req.Recipe.LockedWheels() && c.sweep != nil {
+			hold, err := c.sweep.Need(ctx, c.root, c.measuredBytes(key))
+			if err != nil {
 				return contract.Activation{}, err
 			}
+			defer hold.Release()
 		}
 		if req.Recipe.IsolatedImage() {
 			m, err = c.buildIsolated(ctx, req, logs)

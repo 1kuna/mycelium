@@ -206,6 +206,5 @@ accepted, and receives them by digest; cancelling a parent cancels its
 dependents. Submit every stage you know about now. See
 [pieces](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#plain-command-pieces).
 
-Production approval names kinds of machine (OS, architecture, platform), never
-hosts (MY-51). A project adds a kind with `myce parity add` after an output
-comparison on a machine of that kind.
+After comparing outputs on a new machine kind (OS, architecture, platform),
+[record its production approval](../SKILL.md#1-run-every-job-on-every-machine-it-can) (MY-51).

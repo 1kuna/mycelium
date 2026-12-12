@@ -168,15 +168,17 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 				continue
 			}
 			if old.Session != c.Session {
-				switch {
-				case related && m.succeeds(old.Session):
-					w.attempt(id).Session = c.Session
-				case present && c.PreviousSession == old.Session && !old.Executable():
-					// This record proves custody for the attempt alone.
-					w.attempt(id).Session = c.Session
-				default:
+				inherited := related && m.succeeds(old.Session)
+				exact := present && c.PreviousSession == old.Session && !old.Executable()
+				if !inherited && !exact {
 					continue
 				}
+				if m == nil {
+					// Leave retired the inventory. Restore the proven
+					// predecessor until the worker saves its new session.
+					rec.Previous = []string{old.Session}
+				}
+				w.attempt(id).Session = c.Session
 			}
 			a := w.attemptOr(id)
 			if present {
@@ -240,7 +242,9 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 
 	if changed || roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || m.awaitingRAM(m.sample) != m.awaitingRAM(c.Sample) ||
 		!slices.Equal(m.ready, c.Ready) ||
-		m.prewarm != c.Prewarm || m.custodyIncomplete != custodyIncomplete || m.publicEnvironments != c.PublicEnvironments || !sameEnvironments(m.environments, c.Environments) {
+		m.prewarm != c.Prewarm || m.custodyIncomplete != custodyIncomplete || m.publicEnvironments != c.PublicEnvironments ||
+		!sameEnvironments(m.environments, c.Environments) || !maps.Equal(m.buildStaging, c.BuildStaging) ||
+		(m.buildStaging == nil) != (c.BuildStaging == nil) {
 		q.kickLocked()
 	}
 	m.custodyIncomplete = custodyIncomplete
@@ -252,6 +256,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	}
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
 	m.prewarm, m.environments = c.Prewarm, c.Environments
+	m.buildStaging = c.BuildStaging
 	m.publicEnvironments = c.PublicEnvironments
 	for _, r := range c.Attempts {
 		if a := q.attempts[store.AttemptID(r.Ref)]; a != nil && a.Session == c.Session && r.ApplicationProgress != nil {
@@ -466,7 +471,7 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 			switch {
 			case r.Cause.LaunchFaultCode() != "":
 				outcome = contract.OutcomeJobFault
-			case r.Cause.IsEnvironmentHeadroom() || r.Cause != nil && placementState[r.Cause.Code]:
+			case r.Cause != nil && placementState[r.Cause.Code]:
 				outcome = contract.OutcomePlanned
 			}
 		}
@@ -585,7 +590,7 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 			return v.FreeBytes >= v.FloorBytes && v.FreeBytes-v.FloorBytes >= scratch
 		}
 		if x.ID != y.ID || x.FloorBytes != y.FloorBytes || x.TotalBytes != y.TotalBytes ||
-			x.FreeBytes>>30 != y.FreeBytes>>30 || fits(x) != fits(y) {
+			x.FreeBytes>>30 != y.FreeBytes>>30 || scratch > 0 && x.FreeBytes != y.FreeBytes || fits(x) != fits(y) {
 			return true
 		}
 	}

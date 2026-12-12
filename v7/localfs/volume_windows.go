@@ -16,6 +16,9 @@ func Usage(path string) (free, total uint64, err error) {
 	return free, total, err
 }
 
+// Use a conservative cluster size for portable write estimates.
+func AllocationBlockSize(string) (uint64, error) { return 64 << 10, nil }
+
 func volumeRoot(path string) (string, error) {
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {

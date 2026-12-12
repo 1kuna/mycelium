@@ -63,8 +63,7 @@ type holder struct {
 	devices   []string
 	wholeDev  bool
 	wholeHost bool
-	end       time.Time
-	ends      bool
+	end       time.Time // zero when the attempt has no future finish estimate
 	stopping  bool
 	backfill  bool // admitted as movable backfill behind a fence
 	ramHold   int64
@@ -165,11 +164,7 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 		pl.slack = min(pl.slack, pl.ceil-commits[name])
 		pl.reach = max(0, pl.slack+commits[name])
 	}
-	cores := float64(mv.Inventory.LogicalCPUs)
-	if mv.Role == "interactive" && mv.Inventory.SliceCores > 0 {
-		cores = min(cores, mv.Inventory.SliceCores) // a shared host lends only its slice
-	}
-	m.cpu = min(cores-charged, mv.Sample.FreeCPUs-unlisted)
+	m.cpu = min(cpuCapacity(mv)-charged, mv.Sample.FreeCPUs-unlisted)
 	m.sortHolders()
 	m.block = p.blockOf(m)
 	return m
@@ -201,8 +196,16 @@ func (p *pass) describe(m *machine, h *holder) {
 		}
 		start = p.now.Add(e.Setup)
 	}
+	h.forecastEnd(start, e, p.now)
+}
+
+// Once a live attempt outlasts its forecast, its end is unknown. Treating
+// it as due now would keep a free peer waiting on every pass.
+func (h *holder) forecastEnd(start time.Time, e contract.Estimate, now time.Time) {
 	if d := expectedRun(h.job.v, e); d != contract.Unknown {
-		h.end, h.ends = later(start.Add(d), p.now), true
+		if end := start.Add(d); end.After(now) {
+			h.end = end
+		}
 	}
 }
 
@@ -230,16 +233,9 @@ func (h *holder) jobID() string {
 	return ""
 }
 
-func later(a, b time.Time) time.Time {
-	if a.Before(b) {
-		return b
-	}
-	return a
-}
-
 func (m *machine) sortHolders() {
 	slices.SortStableFunc(m.holders, func(a, b *holder) int {
-		return cmp.Or(compareBool(!a.ends, !b.ends), a.end.Compare(b.end))
+		return cmp.Or(compareBool(a.end.IsZero(), b.end.IsZero()), a.end.Compare(b.end))
 	})
 	for i, h := range m.holders {
 		h.pos = i
@@ -322,7 +318,9 @@ func (p *pass) scarcities() {
 // gone marks holders treated as released for a room question.
 type gone func(*holder) bool
 
-func endedBy(t time.Time) gone { return func(h *holder) bool { return h.ends && !h.end.After(t) } }
+func endedBy(t time.Time) gone {
+	return func(h *holder) bool { return !h.end.IsZero() && !h.end.After(t) }
+}
 
 func every(*holder) bool { return true }
 
@@ -349,6 +347,15 @@ func (m *machine) slack(name string, g gone) int64 {
 		}
 	}
 	return s
+}
+
+// A shared host can lend at most its slice even after every job releases.
+func cpuCapacity(m *contract.MachineView) float64 {
+	cores := float64(m.Inventory.LogicalCPUs)
+	if m.Role == "interactive" && m.Inventory.SliceCores > 0 {
+		return min(cores, m.Inventory.SliceCores)
+	}
+	return cores
 }
 
 func (m *machine) cores(g gone) float64 {
@@ -384,29 +391,8 @@ func (m *machine) darwinJobSlots(g gone) int {
 // fits S on every pool it needs, its cores fit, and it gets its cards, with
 // the holders g marks treated as released. It returns the cards it gets.
 func (m *machine) fit(r *route, g gone) ([]string, bool) {
-	if m.pools["ram"] == nil || m.slack("ram", g) < r.host {
+	if !m.fitsHost(r, g) {
 		return nil, false
-	}
-	return m.fitAfterHostRAM(r, g)
-}
-
-func (m *machine) fitAfterHostRAM(r *route, g gone) ([]string, bool) {
-	if m.cores(g)+1e-9 < r.cores {
-		return nil, false
-	}
-	if r.jobSlot && m.darwinJobSlots(g) < 1 {
-		return nil, false
-	}
-	if r.guestRAM != "" && (m.pools[r.guestRAM] == nil || m.slack(r.guestRAM, g) < r.host) {
-		return nil, false
-	}
-	for _, h := range m.holders {
-		if g != nil && g(h) {
-			continue
-		}
-		if h.wholeHost || r.wholeHost {
-			return nil, false
-		}
 	}
 	if r.width == 0 {
 		return nil, true
@@ -416,6 +402,45 @@ func (m *machine) fitAfterHostRAM(r *route, g gone) ([]string, bool) {
 		return nil, false
 	}
 	return cardIDs(cards[:r.width]), true
+}
+
+func (m *machine) fitsHost(r *route, g gone) bool {
+	return m.pools["ram"] != nil && m.slack("ram", g) >= r.host && m.fitsAfterHostRAM(r, g)
+}
+
+func (m *machine) fitsAfterHostRAM(r *route, g gone) bool {
+	if m.cores(g)+1e-9 < r.cores {
+		return false
+	}
+	if r.jobSlot && m.darwinJobSlots(g) < 1 {
+		return false
+	}
+	if r.guestRAM != "" && (m.pools[r.guestRAM] == nil || m.slack(r.guestRAM, g) < r.host) {
+		return false
+	}
+	for _, h := range m.holders {
+		if g != nil && g(h) {
+			continue
+		}
+		if h.wholeHost || r.wholeHost {
+			return false
+		}
+	}
+	return true
+}
+
+// A fence only needs to know whether enough cards fit, not their pack order.
+func (m *machine) hasCards(r *route, g gone) bool {
+	needed := r.width
+	for _, d := range r.cands {
+		if m.cardFree(d, r, g) {
+			needed--
+			if needed == 0 {
+				return true
+			}
+		}
+	}
+	return needed == 0
 }
 
 func cardIDs(cards []*device) []string {
@@ -495,7 +520,7 @@ func (p *pass) reclaimable(r *route, h *holder) bool {
 // r's job cannot preempt or rank-move. Lower-tier work that cannot fit beside
 // it does not fence the machine's remaining room.
 func (p *pass) immovableInteractive(r *route, h *holder) bool {
-	if h.class() != "interactive" || h.stopping && !h.stopOverdue || h.ends {
+	if h.class() != "interactive" || h.stopping && !h.stopOverdue || !h.end.IsZero() {
 		return false
 	}
 	_, movable := p.cause(r.j, h, false)
@@ -518,9 +543,8 @@ func (p *pass) interactiveResidents(r *route) []string {
 // releasedBy marks every holder expected to end by until plus any lower-ranked
 // movable backfill holder r's head will reclaim at its start.
 func (p *pass) releasedBy(r *route, until time.Time) gone {
-	return func(h *holder) bool {
-		return h.ends && !h.end.After(until) || p.reclaimable(r, h)
-	}
+	ends := endedBy(until)
+	return func(h *holder) bool { return ends(h) || p.reclaimable(r, h) }
 }
 
 // earliest is R3's t*: the first time S, plus the commitments of real blockers
@@ -533,53 +557,52 @@ func (p *pass) earliest(r *route) (time.Time, []string, gone, bool) {
 	if _, ok := m.fit(r, reclaim); ok {
 		return time.Time{}, nil, nil, false
 	}
-	for k := 1; k <= len(m.holders); k++ {
-		if !m.holders[k-1].ends {
+	for i, blocker := range m.holders {
+		if blocker.end.IsZero() {
 			break
 		}
-		if p.reclaimable(r, m.holders[k-1]) {
+		if p.reclaimable(r, blocker) {
 			continue
 		}
-		g := func(h *holder) bool { return h.pos < k || p.reclaimable(r, h) }
+		g := func(h *holder) bool { return h.pos <= i || p.reclaimable(r, h) }
 		if cards, ok := m.fit(r, g); ok {
-			return later(m.holders[k-1].end, p.now), cards, g, true
+			return blocker.end, cards, g, true
 		}
 	}
 	return time.Time{}, nil, nil, false
 }
 
-// take debits a route's room as a holder of this pass.
-func (p *pass) take(j *job, r *route, cards []string) *holder {
+// take commits a start. Only committed starts enter the forecast.
+func (p *pass) take(r *route, cards []string) *holder {
 	m := r.m
+	h := &holder{}
+	p.hold(r, cards, h)
 	m.started++
-	h := r.holder(cards, p.now, m.started)
-	h.job, h.tier = j, j.rank.tier
-	m.hold(h)
-	m.disk -= r.scratch
-	if d := expectedRun(j.v, r.est); d != contract.Unknown && r.est.Setup != contract.Unknown {
-		h.end, h.ends = p.now.Add(r.est.Setup).Add(d), true
+	h.backfill = r.backfill
+	h.bound, h.bounded = r.upper(p.now)
+	if r.est.Setup != contract.Unknown {
+		h.forecastEnd(p.now.Add(r.est.Setup), r.est, p.now)
 	}
 	m.sortHolders()
 	r.devices = cards
-	p.running[j.v.Project]++
-	if j.v.Group != "" {
-		p.group[j.v.Group]++
+	r.j.started = r
+	return h
+}
+
+// Starts and fence probes charge the same machine and concurrency slots.
+// Probes reuse the machine's scratch holder and undo the charge in place.
+func (p *pass) hold(r *route, cards []string, h *holder) {
+	m := r.m
+	charges := h.commit
+	if charges == nil {
+		charges = map[string]int64{}
 	}
-	j.started = r
-	return h
-}
-
-// holder is the room the route would hold on cards, started at start, as
-// start number seq on its machine.
-func (r *route) holder(cards []string, start time.Time, seq int) *holder {
-	h := &holder{commit: r.need(cards), cores: r.cores, devices: cards, wholeDev: r.wholeDev, wholeHost: r.wholeHost, backfill: r.backfill, seq: seq, jobSlot: r.jobSlot}
-	h.ramHold = h.commit["ram"]
-	h.bound, h.bounded = r.upper(start)
-	return h
-}
-
-// hold debits a holder's room; unhold gives back the last one held.
-func (m *machine) hold(h *holder) {
+	clear(charges)
+	r.charge(charges, cards)
+	*h = holder{job: r.j, tier: r.j.rank.tier, commit: charges, ramHold: r.host, cores: r.cores, devices: cards,
+		wholeDev: r.wholeDev, wholeHost: r.wholeHost, seq: m.started + 1, jobSlot: r.jobSlot}
+	p.countRunning(r.j.v, 1)
+	m.disk -= r.scratch
 	for name, n := range h.commit {
 		if pl := m.pools[name]; pl != nil {
 			pl.slack -= n
@@ -592,7 +615,10 @@ func (m *machine) hold(h *holder) {
 	m.holders = append(m.holders, h)
 }
 
-func (m *machine) unhold(h *holder) {
+func (p *pass) unhold(r *route, h *holder) {
+	m := r.m
+	p.countRunning(r.j.v, -1)
+	m.disk += r.scratch
 	for name, n := range h.commit {
 		if pl := m.pools[name]; pl != nil {
 			pl.slack += n
@@ -716,7 +742,7 @@ func (m *machine) releaseOn(r *route, g gone, hs []*holder) ([]*holder, bool) {
 // whose release makes it fit.
 func (p *pass) awaited(r *route) gone {
 	m := r.m
-	ends := func(h *holder) bool { return h.ends || p.reclaimable(r, h) }
+	ends := func(h *holder) bool { return !h.end.IsZero() || p.reclaimable(r, h) }
 	var unbounded []*holder
 	for _, h := range m.holders {
 		if !ends(h) && !h.unconfirmedCustody() && !p.immovableInteractive(r, h) {
@@ -779,37 +805,6 @@ func (f *fence) released(h *holder) bool {
 	return f.gone[h]
 }
 
-// admits decides whether lower-ranked route r may start beside fence f:
-//  1. time-disjoint: r's upper bound ends before f's known start;
-//  2. room-disjoint: f's head still fits at its start beside r;
-//  3. movable backfill: while a real blocker holds f, a movable
-//     (resumable or preemptible) route that fits now borrows the idle room
-//     and is reclaimed immediately once real blockers finish.
-func (f *fence) admits(p *pass, r *route, start time.Time) (ok, asBackfill bool) {
-	if f.known && r.endsBy(start, f.until) {
-		return true, false
-	}
-	m := r.m
-	h := &m.borrower
-	charges := h.commit
-	if charges == nil {
-		charges = map[string]int64{}
-	}
-	clear(charges)
-	r.charge(charges, r.devices)
-	*h = holder{commit: charges, cores: r.cores, devices: r.devices, wholeDev: r.wholeDev, wholeHost: r.wholeHost, seq: m.started + 1, jobSlot: r.jobSlot}
-	m.hold(h)
-	_, roomOK := m.fit(f.r, f.released)
-	m.unhold(h)
-	if roomOK {
-		return true, false
-	}
-	if p.movableBackfill(r, f, start) {
-		return true, true
-	}
-	return false, false
-}
-
 func (p *pass) movableBackfill(r *route, f *fence, start time.Time) bool {
 	if !r.fits || !f.realBlocker {
 		return false
@@ -823,7 +818,7 @@ func (p *pass) movableBackfill(r *route, f *fence, start time.Time) bool {
 	}
 	if f.known {
 		if jv.Resumable {
-			if !f.until.After(start.Add(p.routeMoveCost(r))) {
+			if !f.until.After(start.Add(p.moveCost(jv, r.m.v.ID))) {
 				return false
 			}
 		} else {

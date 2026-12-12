@@ -42,6 +42,8 @@ uses the shorter measured report allowance. Task leases can use the same
 loss transition.
 
 A live proof is a held runtime handle whose process identity was checked.
+A worker includes that proof on its first check-in after adoption whenever
+the runtime can already verify the tree. Each check-in asks the runtime again.
 A pending result from an observed exit also proves custody. A recovering
 report proves neither. Expiry allows either proof to restore the latest
 offered attempt while any replacement is still unsent. Offering a newer
@@ -76,10 +78,13 @@ unless its complete custody ledger has the identity recorded with the
 original offer and the attempt is already settled.
 
 The worker records the ledger identity inside the custody directory and
-holds an exclusive lock on the worker state root. It journals a launch
-before staging or starting a process and accounts for that record during
-recovery before checking in. A launch can leave the inventory only after
-cleanup. The queue pins the ledger identity at the first start offer and
+holds an exclusive lock on the worker state root. The ledger records the
+initial session before registration, so a successor can name it even if
+the first reply was lost. On rebind the worker keeps naming its predecessor
+until it has saved the new session and updated the attempt records.
+It journals each launch before staging and accounts for it during recovery
+before checking in. A launch can leave the inventory only after cleanup.
+The queue pins the ledger identity at the first start offer and
 rejects a replaced ledger under a known machine ID. A worker with a fresh
 machine ID has no authority over the old machine's reservations. Inventory
 can establish cleanup without reopening the result fence.
@@ -98,7 +103,9 @@ host quiescence and preserve the legacy directory outside the active cache.
 After the old ID falls silent and a peer has been offered a replacement
 for every expired hold, `myce leave` can forget the old inventory. Each
 reservation stays associated with its old ID and still requires exact
-release if that identity returns.
+release if that identity returns. An exact report from a successor restores
+the predecessor session with the inventory. If the worker crashes before
+recording the handoff, its successor can still account for cleanup.
 
 Legacy `worker/restart` endings inferred release from a session change.
 Their sent grants keep a reservation and their outcome stays fenced. Legacy

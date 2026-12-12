@@ -38,6 +38,15 @@ recheck custody and current memory before launching a grant. [v7 spec](spec.md#2
    environment and a smaller host. Pack occupied hosts and cards by tightest
    fit before opening equivalent empty ones. [Placement objective](spec.md#24-placement-never-stuck-one-estimate-one-objective)
 
+When only one machine can fit a waiting job, portable work there can
+yield if it fits on another eligible machine once room frees. Both checks
+include the CPU cores the machine lends, host memory and whether the model
+fits on a compatible card or a supported set of cards. After exact release,
+the displaced job leaves room for the job it yielded to, even if the
+displaced job queued first. Both start when they fit together. The queue
+recovers the waiter from the last stop order after a restart.
+[Scarce-host yield](../design-proposal.md#scarce-host-yield)
+
 ## Waiting and release
 
 For a GPU job that shares its environment cache, the worker builds missing
@@ -65,8 +74,10 @@ A movable borrower is resumable or explicitly preemptible and must still be
 eligible for planned stops. Once ordinary blockers clear, the head reclaims
 the borrowers and waits for their exact release. Releasing capacity can
 still admit disjoint work. Learned duration forecasts inform routing and the
-head's estimated start. A backfill job's enforced wall limit supplies its
-own execution bound.
+head's estimated start. If an attempt still holds room at its predicted
+finish, its finish time becomes unknown. A waiting job can then use a free
+peer, or keep its place and recheck at the next report. A backfill job's
+enforced wall limit supplies its own execution bound.
 
 Interactive work uses production's release path against lower tiers.
 Only production or higher-ranked work can preempt an interactive job. A

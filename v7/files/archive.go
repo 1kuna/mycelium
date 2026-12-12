@@ -3,12 +3,15 @@ package files
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"errors"
 	"io"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+
+	"mycelium/v7/localfs"
 )
 
 // untarFile unpacks a tar (gzip when gz) into dest, writing at most limit
@@ -17,26 +20,16 @@ import (
 // symlinks must point inside the tree, and only folders, regular files and
 // such symlinks are accepted.
 func untarFile(archive, dest string, gz bool, limit int64) error {
-	f, err := os.Open(archive)
+	tr, closeArchive, err := openArchive(archive, gz)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	var r io.Reader = f
-	if gz {
-		z, err := gzip.NewReader(f)
-		if err != nil {
-			return err
-		}
-		defer z.Close()
-		r = z
-	}
+	defer closeArchive()
 	root, err := os.OpenRoot(dest)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
-	tr := tar.NewReader(r)
 	var written int64
 	for {
 		h, err := tr.Next()
@@ -64,20 +57,20 @@ func untarFile(archive, dest string, gz bool, limit int64) error {
 				return err
 			}
 		case tar.TypeReg:
+			if h.Size > limit-written {
+				return errArchiveSize
+			}
 			out, err := root.OpenFile(filepath.FromSlash(name), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, h.FileInfo().Mode().Perm()|0o600)
 			if err != nil {
 				return err
 			}
-			n, err := io.Copy(out, io.LimitReader(tr, limit-written+1))
+			n, err := io.Copy(out, tr)
 			written += n
 			if cerr := out.Close(); err == nil {
 				err = cerr
 			}
 			if err != nil {
 				return err
-			}
-			if written > limit {
-				return errors.New("archive unpacks to more than its declared size")
 			}
 		case tar.TypeSymlink:
 			target := path.Join(path.Dir(name), h.Linkname)
@@ -89,6 +82,62 @@ func untarFile(archive, dest string, gz bool, limit int64) error {
 			}
 		default:
 			return errors.New("archive entry is not a folder, file or symlink")
+		}
+	}
+}
+
+var errArchiveSize = errors.New("archive unpacks to more than its declared size")
+
+func openArchive(path string, gz bool) (*tar.Reader, func(), error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !gz {
+		return tar.NewReader(f), func() { f.Close() }, nil
+	}
+	z, err := gzip.NewReader(f)
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	return tar.NewReader(z), func() { z.Close(); f.Close() }, nil
+}
+
+func archiveDiskBytes(ctx context.Context, archive, volume string, gz bool, limit int64) (uint64, error) {
+	budget, err := localfs.NewWriteBudget(volume)
+	if err != nil {
+		return 0, err
+	}
+	tr, closeArchive, err := openArchive(archive, gz)
+	if err != nil {
+		return 0, err
+	}
+	defer closeArchive()
+	for {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		h, err := tr.Next()
+		if err == io.EOF {
+			return budget.Bytes, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+		var size uint64
+		switch h.Typeflag {
+		case tar.TypeReg:
+			if h.Size > limit {
+				return 0, errArchiveSize
+			}
+			limit -= h.Size
+			size = uint64(h.Size)
+		case tar.TypeSymlink:
+			size = uint64(len(h.Linkname))
+		}
+		if err := budget.Add(path.Clean(h.Name), size); err != nil {
+			return 0, err
 		}
 	}
 }

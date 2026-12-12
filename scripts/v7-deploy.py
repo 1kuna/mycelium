@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """Deploy the checked-out v7 commit to the whole fleet in one command.
 
-Build every target in parallel, sign the Mac binary, publish and sign the
-release on the publisher, approve it, then wait while the queue installs it
-on itself and each worker converges. Print a receipt of each machine's
-version and time. Tests run after the approval and only report: they never
-hold the rollout (docs/operations.md#deploy-a-v7-hotfix).
+Build every target in parallel, sign the Mac binary and check the changes
+since the running release. Only then publish, approve and wait for the queue
+and workers to converge. See docs/operations.md#deploy-a-v7-hotfix.
 """
 import argparse
 import base64
@@ -16,11 +14,9 @@ import os
 from pathlib import Path
 import platform
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 
 IDENTIFIER = 'io.github.1kuna.mycelium'
@@ -47,14 +43,15 @@ def developer_id():
 
 
 def build(out, version):
-    procs = []
-    for osname, arch, cgo in TARGETS:
+    def target(spec):
+        osname, arch, cgo = spec
         env = dict(os.environ, GOOS=osname, GOARCH=arch, CGO_ENABLED=cgo, GOWORK='off')
-        procs.append(subprocess.Popen(
-            ['go', 'build', '-trimpath', '-ldflags', f'-X main.version={version}',
-             '-o', str(out / f'myce-{osname}-{arch}'), './v7/cmd'], env=env))
-    if any(p.wait() for p in procs):
-        raise ValueError('build failed')
+        run('go', 'build', '-trimpath', '-ldflags', f'-X main.version={version}',
+            '-o', str(out / f'myce-{osname}-{arch}'), './v7/cmd', capture=False, env=env)
+
+    # Join every build before cleaning up the output directory, even on failure.
+    with ThreadPoolExecutor(max_workers=len(TARGETS)) as pool:
+        list(pool.map(target, TARGETS))
 
 
 def sign(binary, version):
@@ -106,24 +103,93 @@ def status(cli, auth):
         return None  # the queue is restarting into the release
 
 
-def changed_packages(previous):
-    """Packages under v7 changed since the running release's commit; all of v7 when that is unknown."""
-    commit = previous.rpartition('-g')[2] if '-g' in previous else ''
-    if not commit or subprocess.run(['git', 'cat-file', '-e', commit + '^{commit}'], capture_output=True).returncode:
-        return ['./v7/...']
-    files = run('git', 'diff', '--name-only', f'{commit}..HEAD', '--', 'v7').split()
-    return sorted({'./' + str(Path(f).parent) for f in files if f.endswith('.go')})
+def clean_commit() -> str:
+    if run('git', 'status', '--porcelain').strip():
+        raise ValueError('uncommitted release inputs; deploy a clean commit')
+    return run('git', 'rev-parse', 'HEAD').strip()
 
 
-def tests(packages, log):
-    """go vet plus the touched packages' tests: report only."""
-    commands = [['go', 'vet', './v7/...']] + ([['go', 'test', *packages]] if packages else [])
-    with log.open('w') as out:
-        codes = [subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT).returncode for cmd in commands]
-    return 'PASS' if not any(codes) else 'FAIL'
+def check_windows(commit, packages, out):
+    # The commands lane runs the Windows-only tests using an installed runner.
+    if packages != ['./v7/cmd']:
+        raise ValueError(f'no Windows check for {packages}')
+    gh = ['gh', 'run', '--repo', '1kuna/mycelium']
+    runs = json.loads(run(*gh, 'list', '--workflow', 'main-quick.yml', '--event', 'push', '--branch', 'main',
+                          '--commit', commit, '--limit', '1', '--json', 'databaseId'))
+    if not runs:
+        raise ValueError(f'no main-quick run for {commit}')
+    evidence = json.loads(run(*gh, 'view', str(runs[0]['databaseId']), '--json', 'headSha,conclusion,jobs'))
+    if evidence['headSha'] != commit or evidence.get('conclusion') != 'success' or not any(
+            job['name'] == 'windows-commands' and job['conclusion'] == 'success' for job in evidence['jobs']):
+        raise ValueError(f'no passing windows-commands check for {commit}')
+    print(f'windows: ./v7/cmd passed in main-quick run {runs[0]["databaseId"]}', file=out)
 
 
-def deploy(cfg, skip_tests, timeout):
+def check_release(previous: str, commit: str, log: Path) -> list[str]:
+    packages = json.loads(run(sys.executable, 'scripts/gate-related.py', '--release', previous))
+    print(f'checking release (log: {log})', file=sys.stderr, flush=True)
+    with log.open('w') as out, tempfile.TemporaryDirectory() as tmp:
+        def gate(target, *args):
+            print(f'{target}: {" ".join(packages[target])}', file=out, flush=True)
+            result = subprocess.run(['bash', 'scripts/gate.sh', *args], stdout=out, stderr=subprocess.STDOUT,
+                                    env=dict(os.environ, MYCE_GATE='native' if target == 'darwin' else 'linux'))
+            if result.returncode:
+                raise ValueError(f'release checks failed (exit {result.returncode}), see {log}')
+
+        for package in packages['no_tests']:
+            print(f'{package}: no test files on any platform', file=out, flush=True)
+        gate('darwin', 'release', *packages['darwin'])
+        if packages['linux']:
+            selection = Path(tmp) / 'release.tsv'
+            selection.write_text(''.join(f'@release-linux\t{package}\t{",".join(files)}\n'
+                                         for package, files in packages['linux'].items()))
+            gate('linux', 'quick', '--selection', str(selection))
+        if packages['windows']:
+            check_windows(commit, packages['windows'], out)
+    return sorted(set(packages['darwin'] + packages['windows']).union(packages['linux']))
+
+
+def fresh_workers(snapshot):
+    # An off worker can still check in. The compact state alone cannot
+    # distinguish that worker from one that has stopped reporting.
+    return {m['id'] for m in snapshot.get('machines') or [] if m.get('fresh') and not m.get('silent')}
+
+
+def convergence(cli, auth, version, expected, start, deadline):
+    """Keep first-seen times, but require one complete status snapshot."""
+    queue_time = None
+    seen = {}
+    final = {}
+    complete = False
+    while time.monotonic() < deadline:
+        final = status(cli, auth) or {}
+        if final.get('queue_release') == version:
+            now = round(time.monotonic() - start, 1)
+            if queue_time is None:
+                queue_time = now
+            fresh = fresh_workers(final)
+            current = {m['id'] for m in final.get('hyphas') or []
+                       if m['id'] in fresh and m.get('version') == version and m.get('state') not in WAITING}
+            for machine in current:
+                seen.setdefault(machine, now)
+            if expected <= current:
+                complete = True
+                break
+        time.sleep(POLL)
+
+    fresh = fresh_workers(final)
+    machines = {m['id']: m for m in final.get('hyphas') or []}
+    for name in sorted(expected - machines.keys()):
+        machines[name] = {'state': 'missing'}
+    return {
+        'all_converged': complete,
+        'queue': {'version': final.get('queue_release'), 'converged_s': queue_time},
+        'machines': [{'machine': name, 'version': m.get('version', ''), 'state': m.get('state', ''),
+                      'fresh': name in fresh, 'converged_s': seen.get(name)} for name, m in machines.items()],
+    }
+
+
+def deploy(cfg, timeout):
     start = time.monotonic()
     phases = {}
 
@@ -134,28 +200,39 @@ def deploy(cfg, skip_tests, timeout):
 
     if (platform.system(), platform.machine()) != ('Darwin', 'arm64'):
         raise ValueError('run on the signing Mac (macOS arm64)')
-    if run('git', 'status', '--porcelain', '--', 'v7', 'go.mod', 'go.sum').strip():
-        raise ValueError('v7 has uncommitted changes; deploy a commit')
-    commit = run('git', 'rev-parse', 'HEAD').strip()
+    commit = clean_commit()
     version = f"v7.0.{datetime.now(timezone.utc):%Y%m%d%H%M%S}-g{commit[:9]}"
     auth = ['--config', cfg['myce_config']] if cfg.get('myce_config') else []
-    out = Path(tempfile.mkdtemp(prefix='myce-deploy-'))
     ledger = Path(cfg.get('ledger', Path.home() / '.local/state/mycelium/deploys')).expanduser() / version
     ledger.mkdir(parents=True)
     print(f'deploying {version}', file=sys.stderr, flush=True)
-    try:
+    with tempfile.TemporaryDirectory(prefix='myce-deploy-') as tmp:
+        out = Path(tmp)
         t = time.monotonic()
         build(out, version)
         t = mark('build', t)
         cli = str(out / 'myce-darwin-arm64')
         sign(out / 'myce-darwin-arm64', version)
         t = mark('sign', t)
+        initial = status(cli, auth)
+        if initial is None:
+            raise ValueError('queue status unreadable before tests')
+        previous = initial['queue_release']
+        log = ledger / 'tests.log'
+        packages = check_release(previous, commit, log)
+        t = mark('tests', t)
+        if clean_commit() != commit:
+            raise ValueError('checkout changed during release checks')
+        if (status(cli, auth) or {}).get('queue_release') != previous:
+            raise ValueError('queue release changed or unreadable during release checks')
         publish(cfg, out, version)
         t = mark('publish', t)
         before = status(cli, auth)
-        if before is None:
-            raise ValueError('queue status unreadable before approval')
-        expected = {m['id'] for m in before.get('hyphas') or [] if m.get('state') not in WAITING}
+        if before is None or before.get('queue_release') != previous:
+            raise ValueError('queue release changed or unreadable before approval')
+        if before.get('hyphas') and not before.get('machines'):
+            raise ValueError('queue omitted machine freshness before approval')
+        expected = fresh_workers(before)
         approve = [cli, 'release', 'approve', '--release-manifest', str(out / 'release.json'),
                    '--release-key', str(out / 'public.pem'), '--release-url',
                    cfg['publisher_url'].rstrip('/') + '/' + version, *auth]
@@ -164,62 +241,30 @@ def deploy(cfg, skip_tests, timeout):
         run(*approve)
         approved = t = mark('approve', t)
 
-        result = {}
-        if not skip_tests:
-            packages = changed_packages(before.get('queue_release', ''))
-            log = ledger / 'tests.log'
-            worker = threading.Thread(target=lambda: result.update(tests=tests(packages, log), packages=packages, log=str(log)))
-            worker.start()
-
-        converged = {}
-        while time.monotonic() - approved < timeout:
-            s = status(cli, auth)
-            now = round(time.monotonic() - start, 1)
-            if s and s.get('queue_release') == version:
-                converged.setdefault('queue', now)
-                for m in s.get('hyphas') or []:
-                    if m.get('version') == version:
-                        converged.setdefault(m['id'], now)
-                if expected <= converged.keys():
-                    break
-            time.sleep(POLL)
+        receipt = convergence(cli, auth, version, expected, start, approved + timeout)
         mark('converge', t)
-        final = status(cli, auth) or {}
-        machines = [{'machine': m['id'], 'version': m.get('version', ''), 'state': m.get('state', ''),
-                     'converged_s': converged.get(m['id'])} for m in final.get('hyphas') or []]
-        receipt = {'version': version, 'commit': commit, 'phases_s': phases,
-                   'queue': {'version': final.get('queue_release'), 'converged_s': converged.get('queue')},
-                   'machines': machines,
-                   'total_s': max([v for v in converged.values()] or [round(time.monotonic() - start, 1)]),
-                   'all_converged': 'queue' in converged and expected <= converged.keys()}
+        receipt.update(version=version, commit=commit, phases_s=phases, tests='PASS', packages=packages,
+                       log=str(log), total_s=round(time.monotonic() - start, 1))
         print(f"queue {receipt['queue']['version']} at {receipt['queue']['converged_s']} s", file=sys.stderr)
-        for m in machines:
-            when = f"at {m['converged_s']} s" if m['converged_s'] is not None else f"not converged ({m['state']})"
+        for m in receipt['machines']:
+            when = f"at {m['converged_s']} s" if m['fresh'] and m['version'] == version and m['converged_s'] is not None else f"not converged ({m['state']})"
             print(f"{m['machine']} {m['version']} {when}", file=sys.stderr)
         print(f"deployed {version} to {'every machine' if receipt['all_converged'] else 'part of the fleet'} "
               f"in {receipt['total_s']} s", file=sys.stderr, flush=True)
-        if not skip_tests:
-            print('tests running after the deploy (report only)...', file=sys.stderr, flush=True)
-            worker.join()
-            receipt.update(result)
-            tested = ' '.join(result['packages']) or 'nothing (no v7 package changed since the running release)'
-            print(f"tests {result['tests']}: go vet ./v7/..., go test {tested} ({result['log']})", file=sys.stderr)
         (ledger / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
         print(json.dumps(receipt, indent=2))
         return 0 if receipt['all_converged'] else 1
-    finally:
-        shutil.rmtree(out)  # rebuildable; the release itself lives on the publisher
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('config', type=Path, help='private deploy config (JSON; see docs/operations.md#deploy-a-v7-hotfix)')
-    p.add_argument('--skip-tests', action='store_true', help='skip the report-only tests after the deploy')
     p.add_argument('--timeout', type=float, default=300,
                    help='seconds to wait for convergence after approval before printing a partial receipt')
     args = p.parse_args()
     cfg = json.loads(args.config.read_text())
-    return deploy(cfg, args.skip_tests, args.timeout)
+    os.environ.update(GOENV='off', GOWORK='off', GOFLAGS='')
+    return deploy(cfg, args.timeout)
 
 
 if __name__ == '__main__':

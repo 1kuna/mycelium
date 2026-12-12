@@ -35,11 +35,11 @@ type group interface {
 	members() ([]int, error)
 	freeze() error
 	thaw(background bool) error
-	kill() error                      // exact: returns once no member remains
+	kill() error                      // success proves no member remains
 	memory() (uint64, float64, error) // RAM footprint by the counting rule, CPU seconds
 	peak() uint64                     // the kernel's high-water of the tree's RAM charge; 0 where it keeps none
 	contained() bool                  // the kernel enforces the attempt's memory cap
-	oomKilled() bool
+	oomKilled() (killed, atLimit bool)
 	close()
 }
 
@@ -51,6 +51,7 @@ type exitRecord struct {
 	Code     int        `json:"code"`
 	Signaled bool       `json:"signaled,omitempty"`
 	DiskFull bool       `json:"disk_full,omitempty"`
+	Resource string     `json:"resource,omitempty"`
 	Cause    string     `json:"cause,omitempty"`
 	Fault    string     `json:"fault,omitempty"`
 	Started  *time.Time `json:"started,omitempty"` // when main began, if it did
@@ -59,6 +60,12 @@ type exitRecord struct {
 
 // cause is the public cause of a fault the supervisor recorded.
 func (r exitRecord) cause() *contract.Cause {
+	if r.DiskFull {
+		r.Resource = contract.CauseDiskHeadroom
+	}
+	if cause := launchCause(r.Resource); cause != nil {
+		return cause
+	}
 	switch r.Fault {
 	case faultSidecar:
 		return &contract.Cause{Operation: "sidecar", Class: "job", Code: r.Fault}
@@ -83,20 +90,19 @@ type process struct {
 	drained  chan struct{} // an adopted tree's log tail has written all of it; nil without one
 	exit     contract.Exit
 
-	mu        sync.Mutex
-	high      map[string]uint64
-	clean     bool
-	capKilled bool
-	capRAM    uint64 // the reading that crossed the cap
-	started   time.Time
+	mu      sync.Mutex
+	high    map[string]uint64
+	clean   bool
+	capRAM  uint64 // the reading that crossed the cap
+	started time.Time
 }
 
 func newProcess(h host, p *plan, g group, leader int, birth string) *process {
-	pr := &process{host: h, plan: p, g: g, leader: leader, birth: birth, finished: make(chan struct{}), gone: make(chan struct{}), high: map[string]uint64{}, clean: true}
-	if p.MemoryLimit > 0 && !g.contained() {
-		go pr.enforceCap()
+	return &process{
+		host: h, plan: p, g: g, leader: leader, birth: birth,
+		finished: make(chan struct{}), gone: make(chan struct{}),
+		high: map[string]uint64{}, clean: true,
 	}
-	return pr
 }
 
 func (p *process) Ref() contract.AttemptRef { return p.plan.Ref }
@@ -322,24 +328,29 @@ func relay(out io.Reader, logs io.Writer) {
 // watch waits for the supervisor, then removes whatever remains of the tree
 // and reports the exit.
 func (p *process) watch(wait func() error) {
+	// Only a released or adopted supervisor has a watcher to end sampling.
+	// A failed custody write must leave neither a payload nor a cap monitor.
+	if p.plan.MemoryLimit > 0 && !p.g.contained() {
+		go p.enforceCap()
+	}
 	wait()
 	exit := p.recordedExit()
 	if p.plan.hasDevice("xpu") {
-		p.waitForDeviceExit()
+		waitForDeviceExit(p.g)
 	} else {
 		err := p.g.kill()
-		if err != nil && p.plan.Policy.JobUser != "" {
-			// Keep custody until the identity is empty. An unavailable
-			// controller must not let a new worker reuse this attempt.
-			fmt.Fprintln(os.Stderr, "mycelium runtime: cleanup plain macOS job:", err)
-			for err != nil {
-				time.Sleep(capPeriod)
-				err = p.g.kill()
-			}
+		// A caller can time out waiting for Kill. The watcher must still
+		// keep custody until the session or leased job identity is empty.
+		for err != nil && (p.plan.Policy.JobUser != "" || errors.Is(err, context.DeadlineExceeded)) {
+			fmt.Fprintln(os.Stderr, "mycelium runtime: cleanup:", err)
+			time.Sleep(capPeriod)
+			err = p.g.kill()
 		}
 	}
+	killed, atLimit := p.g.oomKilled()
 	p.mu.Lock()
-	exit.OOM = p.capKilled || p.g.oomKilled()
+	exit.OOM = p.capRAM > 0 || killed
+	exit.MemoryLimitHit = p.capRAM > 0 || atLimit && p.plan.MemoryLimit > 0
 	// Read before the group goes: an allocation and a kernel kill between
 	// two samples leave no reading of the peak but this one.
 	exit.RAMPeak = max(p.capRAM, p.g.peak())
@@ -356,16 +367,18 @@ func (p *process) watch(wait func() error) {
 	close(p.finished)
 }
 
-// A supervisor exit can leave descendants behind. Give XPU descendants
-// SIGTERM and retain custody until the group is empty.
-func (p *process) waitForDeviceExit() {
-	var sent = map[int]string{}
+// Give every XPU descendant SIGTERM before waiting. A parent may need
+// its children to finish before it can save and exit.
+func waitForDeviceExit(g group) {
+	sent := map[int]string{}
 	for {
-		pids, err := p.g.members()
-		if err == nil && len(pids) == 0 {
-			return
-		}
+		pids, err := g.members()
+		empty := err == nil
 		for _, pid := range pids {
+			if pid == os.Getpid() {
+				continue // the Linux subreaper is in the session it is draining
+			}
+			empty = false
 			birth, err := birthOf(pid)
 			if err == nil && sent[pid] != birth {
 				if err := syscall.Kill(pid, syscall.SIGTERM); err == nil {
@@ -373,7 +386,10 @@ func (p *process) waitForDeviceExit() {
 				}
 			}
 		}
-		<-time.After(capPeriod)
+		if empty {
+			return
+		}
+		time.Sleep(capPeriod)
 	}
 }
 
@@ -396,6 +412,11 @@ func (p *process) recordedExit() contract.Exit {
 		if json.Unmarshal(data, &rec) != nil || rec.Pending {
 			continue
 		}
+		// Keep the diagnostic on the worker. Passing the worker's stderr
+		// to a long-lived supervisor could hold its pipe across a restart.
+		if !p.plan.Policy.IsolatedBuild && rec.Fault != "" && rec.Cause != "" {
+			fmt.Fprintf(os.Stderr, "mycelium runtime: %.64q: %.1024q\n", rec.Fault, rec.Cause)
+		}
 		if rec.Started != nil {
 			p.mu.Lock()
 			if p.started.IsZero() {
@@ -410,7 +431,7 @@ func (p *process) recordedExit() contract.Exit {
 
 // capPeriod is memory v2's attempt sampling cadence (the worker's measured
 // 200 ms RAM sampler); it bounds overshoot to the growth rate times it.
-const capPeriod = 200 * time.Millisecond
+const capPeriod = contract.MemoryPeriod
 
 // enforceCap kills an attempt over its opt-in cap where the kernel does not
 // contain the pool, and reports it as a memory kill.
@@ -424,7 +445,7 @@ func (p *process) enforceCap() {
 		ram, _, err := p.g.memory()
 		if err == nil && ram > p.plan.MemoryLimit {
 			p.mu.Lock()
-			p.capKilled, p.capRAM = true, ram
+			p.capRAM = ram
 			p.mu.Unlock()
 			p.Kill()
 			return

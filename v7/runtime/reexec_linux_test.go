@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,12 +12,131 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"mycelium/v7/contract"
 )
 
 type reexecFixture struct {
 	Custody contract.Custody
 	Zombie  int
+}
+
+// The detached parent saves only after its child has also received TERM.
+// Waiting for just the first generation before signalling the next deadlocks.
+func TestDetachedXPUChildGetsTimeToExit(t *testing.T) {
+	s := spec(t, `
+perl -e 'use POSIX;
+	if (fork()==0) {
+		POSIX::setsid();
+		my $child = fork();
+		if ($child == 0) {
+			$SIG{TERM}=sub { open F, ">child-saved"; close F; exit };
+			open F, ">child-ready"; close F;
+			sleep 12;
+			exit;
+		}
+		$SIG{TERM}=sub {
+			waitpid($child, 0);
+			exit unless -e "child-saved";
+			open F, ">saved"; print F "saved"; close F; exit
+		};
+		open F, ">ready"; close F;
+		sleep 12;
+	}'
+while [ ! -f ready ] || [ ! -f child-ready ]; do sleep 0.01; done
+exit 7`)
+	s.Devices = []contract.Device{{Platform: "xpu", Selector: "0"}}
+	p := start(t, New(Config{}), s)
+	if exit := waitExitOf(t, p, 10*time.Second); exit.Code != 7 {
+		t.Fatalf("exit %+v", exit)
+	}
+	if data, err := os.ReadFile(filepath.Join(s.Dirs.Work, "saved")); err != nil || string(data) != "saved" {
+		t.Fatalf("cooperative exit incomplete: %q, %v", data, err)
+	}
+}
+
+// The launcher forwards TERM to its detached rank. A second TERM after
+// the rank restores its default handler would interrupt the save.
+func TestXPUStopLetsLauncherForwardTERM(t *testing.T) {
+	s := spec(t, `
+exec perl -e 'use POSIX;
+    alarm 8;
+    my $stopping = 0;
+    $SIG{TERM} = sub { $stopping = 1 };
+    my $child = fork();
+    die "fork: $!" unless defined $child;
+    if ($child == 0) {
+        POSIX::setsid() >= 0 or die "setsid: $!";
+        open F, ">rank-ready"; close F;
+        select(undef, undef, undef, 0.01) until $stopping;
+        $SIG{TERM} = "DEFAULT";
+        select(undef, undef, undef, 1.5);
+        open F, ">rank-saved"; close F;
+        exit 0;
+    }
+    select(undef, undef, undef, 0.01) until $stopping;
+    # Tear down coordination before signalling the rank.
+    select(undef, undef, undef, 0.25);
+    kill "TERM", -$child;
+    waitpid($child, 0);
+    exit(128 + ($? & 127)) if $? & 127;
+    exit 7;'
+`)
+	s.Devices = []contract.Device{{Platform: "xpu", Selector: "0"}}
+	p := start(t, New(Config{}), s)
+	waitFor(t, "detached rank ready", func() bool {
+		_, err := os.Stat(filepath.Join(s.Dirs.Work, "rank-ready"))
+		return err == nil
+	})
+	if err := p.Terminate(); err != nil {
+		t.Fatal(err)
+	}
+	exit := waitExitOf(t, p, 10*time.Second)
+	_, err := os.Stat(filepath.Join(s.Dirs.Work, "rank-saved"))
+	if exit.Code == 143 && os.IsNotExist(err) {
+		t.Fatal("worker checkpoint interrupted by a second TERM")
+	}
+	if exit.Code != 7 || err != nil {
+		t.Fatalf("cooperative stop exit=%+v, saved=%v", exit, err)
+	}
+}
+
+// Use the real cgroup controller with a file fixture so this runs without
+// systemd delegation. The detached process observes the worker's kill write.
+type fixtureCgroupHost struct{ host }
+
+func (fixtureCgroupHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
+	return &cgroupGroup{path: p.Dirs.Work}, &syscall.SysProcAttr{Setsid: true}, nil
+}
+
+func TestCgroupCleanupReachesNonDumpableChild(t *testing.T) {
+	r := &Runner{}
+	if err := r.init(); err != nil {
+		t.Fatal(err)
+	}
+	r.host = fixtureCgroupHost{r.host}
+	s := spec(t, fmt.Sprintf(`
+perl -e 'use POSIX;
+	if (fork()==0) {
+		POSIX::setsid();
+		syscall(%d, %d, 0, 0, 0, 0) == 0 or die "prctl: $!";
+		close STDOUT; close STDERR;
+		open F, ">ready"; close F;
+		for (1..500) {
+			if (-s "cgroup.kill") { open F, ">observed"; close F; exit }
+			select(undef, undef, undef, 0.01);
+		}
+	}'
+while [ ! -f ready ]; do sleep 0.01; done
+exit 4`, unix.SYS_PRCTL, unix.PR_SET_DUMPABLE))
+	if exit := waitExitOf(t, start(t, r, s), 10*time.Second); exit.Code != 4 {
+		t.Fatalf("exit %+v", exit)
+	}
+	waitFor(t, "non-dumpable child sees cgroup.kill", func() bool {
+		_, err := os.Stat(filepath.Join(s.Dirs.Work, "observed"))
+		return err == nil
+	})
 }
 
 func TestReapSupervisorAfterWorkerReexec(t *testing.T) {

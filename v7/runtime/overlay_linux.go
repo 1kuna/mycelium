@@ -247,7 +247,7 @@ func mountEnvironment(args []string, attach bool) error {
 		if attach {
 			if err := unix.MoveMount(fd, "", unix.AT_FDCWD, image, unix.MOVE_MOUNT_F_EMPTY_PATH); err != nil {
 				err := fmt.Errorf("attach environment overlay: %w", err)
-				status, _ := json.Marshal(launchStatus{Code: 125, Cause: err.Error(), Fault: faultOverlay})
+				status, _ := json.Marshal(launchStatus{Code: 125, Cause: err.Error(), Fault: faultOverlay, Resource: contract.HeadroomCode(err)})
 				// Launches have a status pipe. The disposable proof instead
 				// reads stderr and ignores status.
 				_, _ = unix.Write(3, append(status, '\n'))

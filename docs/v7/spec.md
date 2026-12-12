@@ -819,6 +819,16 @@ carries directives. There is no launch-authorization round trip:
    a typed cause. A job fault ends the job and sends one completion. An
    environment build failure without evidence of a job fault counts against
    the infrastructure retry budget and prefers another eligible machine.
+   An unavailable launcher, launcher failure or supervisor failure
+   uses that same budget, even before the command starts. The affected
+   worker waits one minute before retrying that job. A busy launcher and
+   disk or memory shortages use the same wait without spending a retry,
+   starting with the first custody write. Other eligible workers can take
+   the job immediately.
+   A launch fault reported on exit follows the same rules. A host OOM kill
+   also raises the next RAM reservation using the kernel peak. A kill at the
+   job's own memory cap ends the job with `memory_killed` and the measured
+   peak, even while a sidecar is still starting.
    Other host refusals before launch inform the success estimate without
    spending that budget. For background builds, a preparation receipt binds
    the failure to the waiting jobs and lets the queue count it once across

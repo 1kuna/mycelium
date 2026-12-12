@@ -90,9 +90,16 @@ type sweeper struct {
 func (s *sweeper) Register(e contract.Evictable)            { s.registered = append(s.registered, e) }
 func (s *sweeper) SetNeeded(map[string]string)              {}
 func (s *sweeper) Trim(context.Context, string, bool) error { return nil }
-func (s *sweeper) Need(_ context.Context, _ string, b uint64) error {
+func (s *sweeper) Need(_ context.Context, _ string, b uint64) (contract.DiskReservation, error) {
 	s.needs = append(s.needs, b)
-	return nil
+	return fakeDiskReservation{}, nil
+}
+func (s *sweeper) Reserve(ctx context.Context, writes ...contract.DiskWrite) (contract.DiskReservation, error) {
+	var bytes uint64
+	for _, write := range writes {
+		bytes += write.Bytes
+	}
+	return s.Need(ctx, writes[0].Path, bytes)
 }
 
 func newCache(t *testing.T) (*Cache, *execRunner, *sweeper) {
@@ -768,3 +775,10 @@ func TestNPM6LockRejectionDiagnostic(t *testing.T) {
 		}
 	}
 }
+
+type fakeDiskReservation struct{}
+
+func (fakeDiskReservation) Allocate(_ string, _ uint64, allocate func() (bool, error)) (bool, error) {
+	return allocate()
+}
+func (fakeDiskReservation) Release() {}

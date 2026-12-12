@@ -1,7 +1,7 @@
 // Package client is the Go HTTP client for the queue: every consumer route,
 // the worker protocol (contract.WorkerAPI) and verified file transfer
-// (contract.Transfer). Healthy calls have no fixed timeout. Replay-safe
-// requests have a bounded recovery window when the queue is unavailable.
+// (contract.Transfer). Healthy calls have no fixed timeout. Wait uses the
+// caller's deadline for recovery. Other replay-safe calls use a bounded window.
 package client
 
 import (
@@ -280,6 +280,8 @@ type request struct {
 	hold         time.Duration
 }
 
+func (r request) isWait() bool { return r.method+" "+r.path == contract.RouteWait }
+
 // Call sends one JSON request and decodes the reply into out: an io.Writer
 // receives the raw body, *[]byte gets it, anything else is JSON-decoded.
 func (c *Client) Call(ctx context.Context, method, path string, in, out any) error {
@@ -322,12 +324,6 @@ func (c *Client) do(ctx context.Context, r request, out any) error {
 // can be retried even for writes.
 func (c *Client) exchange(ctx context.Context, r request, read func(*http.Response) error) error {
 	recovery := ctx
-	var cancel context.CancelFunc
-	defer func() {
-		if cancel != nil {
-			cancel()
-		}
-	}()
 	delay := c.period
 	var last error
 	for {
@@ -347,13 +343,19 @@ func (c *Client) exchange(ctx context.Context, r request, read func(*http.Respon
 			retryAfter = api.RetryAfter
 		}
 		rateLimited := api != nil && api.Status == http.StatusTooManyRequests
-		if !rateLimited && (!r.replay || !queueUnavailable(err)) {
+		if !rateLimited && (!r.replay || !r.queueUnavailable(err)) {
 			return err
 		}
-		if !rateLimited && cancel == nil {
-			recovery, cancel = context.WithTimeout(ctx, c.retryWindow)
+		if !rateLimited && last == nil {
+			notice := "myce: queue stalled or unreachable, still waiting for job status"
+			if !r.isWait() {
+				var cancel context.CancelFunc
+				recovery, cancel = context.WithTimeout(ctx, c.retryWindow)
+				defer cancel()
+				notice = "myce: queue appears to be restarting; retrying"
+			}
 			c.retryMu.Lock()
-			fmt.Fprintln(c.retryOutput, "myce: queue appears to be restarting; retrying")
+			fmt.Fprintln(c.retryOutput, notice)
 			c.retryMu.Unlock()
 		}
 		pause := max(delay, retryAfter)
@@ -394,15 +396,20 @@ func retryExhausted(r request, window time.Duration, cause error) error {
 	return fmt.Errorf("%s %s: queue still unavailable after %s of retries: %w", r.method, r.path, window, cause)
 }
 
-func queueUnavailable(err error) bool {
+func (r request) queueUnavailable(err error) bool {
 	var api *contract.APIError
 	if errors.As(err, &api) {
+		if r.isWait() && api.Code == contract.CodeQueueStalled {
+			return true
+		}
 		switch api.Status {
+		case http.StatusRequestTimeout:
+			return r.isWait()
 		case http.StatusBadGateway, http.StatusGatewayTimeout:
 			return true
 		case http.StatusServiceUnavailable:
 			// Custody requires check-in, and a missing input requires upload.
-			return api.Code != contract.CodeCustodyPending && api.Code != contract.CodeFileStoreBusy
+			return r.isWait() || api.Code != contract.CodeCustodyPending && api.Code != contract.CodeFileStoreBusy
 		}
 		return false
 	}
@@ -429,7 +436,9 @@ func (c *Client) watchedAttempt(ctx context.Context, r request, read func(*http.
 	}
 	var stall *StalledError
 	if err != nil && errors.As(context.Cause(ctx), &stall) {
-		if r.replay && queueUnavailable(stall.cause) {
+		// A failed wait probe can carry a permanent error (e.g. auth).
+		// Only a genuine lack of progress is a retryable stall.
+		if r.replay && stall.cause != nil && (r.isWait() || r.queueUnavailable(stall.cause)) {
 			return stall.cause
 		}
 		return stall.api(r)
