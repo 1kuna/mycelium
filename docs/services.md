@@ -38,6 +38,14 @@ order, then lower tiers. A replica may displace resumable work and waits
 for non-saving attempts to finish. Each mode needs its own submission key.
 Cancel the parent to withdraw the whole request.
 
+When a replica needs room from work already running, the queue protects
+the remaining capacity only if a started attempt is forecast to free enough
+room within 15 minutes. A missing, more distant or expired forecast lets
+lower-ranked jobs use the spare capacity. The queue checks rank again at
+each opening. A checkpoint or stop already ordered protects the opening
+through its release deadline. While preparing a required image, each copy
+can hold a distinct opening on its selected worker.
+
 ## Chat gateway
 
 Run one project process per served model on a machine reachable by clients
@@ -97,9 +105,14 @@ After a crash, restart with the same file. The gateway retries interrupted
 cancellations before serving and adopts matching sets, including queued
 copies. For a change of engine size, first send a queued request for the
 desired replica count. Restart with the revised job and slot count using
-the same state file. The gateway queues the replacement and records its
-children before releasing the old sets. Allow time for exact release,
-a fresh memory sample and engine startup.
+the same state file. Keep the alias, weights and origin consistent.
+The old engines reconnect and serve while the replacements start. Both
+sets need room at once. The gateway switches traffic only after every
+new relay connects, records the new set, then releases the old engines.
+If submission fails or the new set misses `--startup-timeout`, the old
+set keeps serving. A positive resize request then reports HTTP 409 with
+the ready count. Restart with the same state file to retry or restore
+the previous configuration.
 
 Use the origin plus `/v1` as the OpenAI base URL and the caller token as
 the API key. `GET /v1/models` lists the alias. The first chat request starts
@@ -116,8 +129,8 @@ one copy. To size the pool in advance, send an authenticated
   and the currently ready `replicas` and `slots`. Each ready copy can serve
   immediately. Repeat to check progress or replace terminal copies. HTTP 200
   means the count is ready. Use a smaller positive count with `queue: true`
-  to shrink. The gateway keeps whole sets that fit and queues any replacement
-  before cancelling a larger set.
+  to shrink. The gateway keeps ready copies in place, cancelling waiting
+  copies first. If cancellation times out, repeat the desired count.
 - `{"model":"chat","replicas":0}` cancels both waiting and running sets.
   Release a persistent pool this way before retiring its gateway. A pool
   started only with immediate admission releases on clean shutdown.
