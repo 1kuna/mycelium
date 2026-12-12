@@ -1873,6 +1873,53 @@ func TestUpgradeRetriesOnlyTransientFailures(t *testing.T) {
 	}
 }
 
+func TestRestartAfterLostRegistrationReply(t *testing.T) {
+	h := newHarness(t)
+	q, err := core.Open(core.Config{
+		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(),
+		Variants: env.Variants, Register: env.Register,
+		LegacyFingerprint: func(contract.Spec) string { return "" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+
+	// The queue commits the first registration, but the worker never sees
+	// the reply and has no launch record or saved session to adopt.
+	first := h.w.checkin()
+	first.LedgerComplete = h.w.ledgerComplete()
+	if _, err := q.Checkin(h.ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	restart := func() {
+		t.Helper()
+		h.restart()
+		h.w.cfg.API = q
+		h.cycle()
+		select {
+		case <-h.w.bound:
+		default:
+			t.Fatal("successor could not bind immediately with the original ledger")
+		}
+	}
+	// The second worker can check in, but cannot save its own session.
+	block := sessionPath(h.root) + ".tmp"
+	if err := os.Mkdir(block, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	restart()
+	h.clock.Advance(h.w.currentPeriod())
+	h.cycle()
+	if err := os.Remove(block); err != nil {
+		t.Fatal(err)
+	}
+	restart()
+	if got, err := os.ReadFile(sessionPath(h.root)); err != nil || string(got) != h.w.session {
+		t.Fatalf("successor session was not recorded: %v", err)
+	}
+}
+
 // A restarted worker names the session the queue holds, with or without
 // attempts and however often it restarts, so it takes over at once (seen
 // live: an upgraded idle worker, and a twice-restarted one, were refused as
