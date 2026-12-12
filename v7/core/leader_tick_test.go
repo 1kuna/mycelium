@@ -235,9 +235,24 @@ func TestLeaderCoalescesReplans(t *testing.T) {
 			l.requestReplan()
 		}
 		l.q.mu.Unlock()
-		v.drain()
-		if l.scheduler.Round != 1 || l.replanPending {
-			t.Fatal("pending requests did not share a planner pass")
+		// Deliver Raft messages while the planner runs. If coalescing breaks,
+		// extra planners block on planMu, which prevents synctest.Wait
+		// from returning until the first proposal has committed.
+		idle := make(chan struct{})
+		go func() {
+			synctest.Wait()
+			close(idle)
+		}()
+		for {
+			select {
+			case p := <-v.wire:
+				v.deliver(p)
+			case <-idle:
+				if l.scheduler.Round != 1 || l.replanPending {
+					t.Fatalf("pending requests did not share a planner pass: %d rounds", l.scheduler.Round)
+				}
+				return
+			}
 		}
 	})
 }
