@@ -119,13 +119,28 @@ type machine struct {
 	buildStaging       map[string]uint64
 }
 
-// Open opens the queue database, creating it in an empty state root.
-func Open(cfg Config) (*Queue, error) {
+func newQueue(cfg Config) (*Queue, error) {
 	if cfg.Clock == nil || cfg.Planner == nil || cfg.Variants == nil || cfg.Register == nil || cfg.LegacyFingerprint == nil {
 		return nil, errors.New("core: Clock, Planner, Variants, Register and LegacyFingerprint are required")
 	}
 	if cfg.FileRetention < 0 {
 		cfg.FileRetention = DefaultFileRetention
+	}
+	return &Queue{
+		cfg: cfg, clock: cfg.Clock,
+		jobs: map[string]*store.Job{}, variants: map[string][]contract.Variant{}, pieces: map[string]accepted{}, specRefusals: map[string]*contract.APIError{},
+		attempts: map[string]*store.Attempt{}, machines: map[string]*machine{},
+		exts: map[string]contract.Extension{}, latestExt: map[string]string{}, extensionUse: map[string]time.Time{}, usage: map[string]store.Use{},
+		condemned: map[string]bool{}, fence: map[string]uint64{},
+		subs: map[*subscriber]bool{}, contacts: map[string]machineContact{},
+	}, nil
+}
+
+// Open opens the queue database, creating it in an empty state root.
+func Open(cfg Config) (*Queue, error) {
+	q, err := newQueue(cfg)
+	if err != nil {
+		return nil, err
 	}
 	if err := claimStateRoot(filepath.Dir(cfg.DB), filepath.Base(cfg.DB)); err != nil {
 		return nil, err
@@ -134,19 +149,12 @@ func Open(cfg Config) (*Queue, error) {
 	if err != nil {
 		return nil, err
 	}
-	q := &Queue{
-		cfg: cfg, db: db, clock: cfg.Clock,
-		jobs: map[string]*store.Job{}, variants: map[string][]contract.Variant{}, pieces: map[string]accepted{}, specRefusals: map[string]*contract.APIError{},
-		attempts: map[string]*store.Attempt{}, machines: map[string]*machine{},
-		exts: map[string]contract.Extension{}, latestExt: map[string]string{}, extensionUse: map[string]time.Time{}, usage: map[string]store.Use{},
-		condemned: map[string]bool{}, fence: map[string]uint64{},
-		subs: map[*subscriber]bool{}, contacts: map[string]machineContact{},
-	}
+	q.db = db
 	if err := q.migrateCustody(); err != nil {
 		db.Close()
 		return nil, err
 	}
-	if err := q.load(); err != nil {
+	if err := db.Read(q.load); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -229,129 +237,127 @@ func claimStateRoot(dir, dbName string) error {
 	return os.WriteFile(marker, []byte(contract.StateFormat), 0o644)
 }
 
-func (q *Queue) load() error {
-	return q.db.Read(func(tx *store.Tx) error {
-		if err := tx.Jobs("live=1", nil, func(j *store.Job) error {
-			j.MemoryRecipe = memoryRecipe(j.Spec)
-			q.jobs[j.ID] = j
-			return nil
-		}); err != nil {
-			return err
-		}
-		parents := map[string]*store.Job{}
-		for _, j := range q.jobs {
-			// Released attempts leave the live ledger. Restore a pending
-			// handoff once, while loading the queue, from the last grant.
-			if j.PlannedStops > 0 && (j.State == contract.StateQueued || j.State == contract.StatePaused) {
-				var a store.Attempt
-				id := store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})
-				if _, err := tx.Get(store.Attempts, id, &a); err != nil {
-					return err
-				}
-				j.YieldTo = yieldedTo(&a)
-			}
-			var parent *store.Job
-			if j.Parent != "" {
-				parent = q.jobs[j.Parent]
-				if parent == nil {
-					if p, ok := parents[j.Parent]; ok {
-						parent = p
-					} else {
-						var err error
-						parent, err = tx.Job(j.Parent)
-						if err != nil {
-							return err
-						}
-						parents[j.Parent] = parent
-					}
-				}
-			}
-			j.WorkRecipe = workRecipe(j, parent)
-		}
-		for id, j := range q.jobs {
-			if len(j.Children) == 0 {
-				continue
-			}
-			out := newAccepted()
-			for _, cid := range j.Children {
-				c, err := tx.Job(cid)
-				if err != nil {
-					return err
-				}
-				if c != nil && c.State.Terminal() {
-					out.count(c)
-				}
-			}
-			q.pieces[id] = out
-		}
-		if err := tx.Attempts("live=1", nil, func(a *store.Attempt) error {
-			// Older records have no measured window. Use the idle allowance
-			// so their forecasts also stay fixed after the queue opens.
-			if a.ReleaseBy.IsZero() {
-				switch {
-				case !a.WorkerStopAt.IsZero():
-					a.ReleaseBy = a.WorkerStopAt.Add(a.WorkerStopGrace + 3*idlePeriod)
-				case a.Stop != nil:
-					a.ReleaseBy = a.Stop.At.Add(a.Stop.Grace + 3*idlePeriod)
-				}
-				if r := a.Replacement; r != nil && r.Until.Before(a.ReleaseBy) {
-					a.ReleaseBy = r.Until
-				}
-			}
-			q.attempts[store.AttemptID(a.Ref)] = a
-			return nil
-		}); err != nil {
-			return err
-		}
-		if err := tx.Scan(store.Machines, "", nil, func(_ string, data []byte) error {
-			m := &machine{}
-			if err := json.Unmarshal(data, &m.rec); err != nil {
+func (q *Queue) load(tx *store.Tx) error {
+	if err := tx.Jobs("live=1", nil, func(j *store.Job) error {
+		j.MemoryRecipe = memoryRecipe(j.Spec)
+		q.jobs[j.ID] = j
+		return nil
+	}); err != nil {
+		return err
+	}
+	parents := map[string]*store.Job{}
+	for _, j := range q.jobs {
+		// Released attempts leave the live ledger. Restore a pending
+		// handoff once, while loading the queue, from the last grant.
+		if j.PlannedStops > 0 && (j.State == contract.StateQueued || j.State == contract.StatePaused) {
+			var a store.Attempt
+			id := store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})
+			if _, err := tx.Get(store.Attempts, id, &a); err != nil {
 				return err
 			}
-			q.machines[m.rec.ID] = m
-			q.bindContact(&m.rec)
-			return nil
-		}); err != nil {
-			return err
+			j.YieldTo = yieldedTo(&a)
 		}
-		if err := tx.ExtensionsInRegistrationOrder(func(e contract.Extension) {
-			q.exts[e.Digest] = e
-			q.latestExt[e.Name] = e.Digest
-		}); err != nil {
-			return err
+		var parent *store.Job
+		if j.Parent != "" {
+			parent = q.jobs[j.Parent]
+			if parent == nil {
+				if p, ok := parents[j.Parent]; ok {
+					parent = p
+				} else {
+					var err error
+					parent, err = tx.Job(j.Parent)
+					if err != nil {
+						return err
+					}
+					parents[j.Parent] = parent
+				}
+			}
 		}
-		if err := tx.ProductionExtensionUses(q.clock.Now().Add(-extensionProductionRetention), q.recordExtensionUse); err != nil {
-			return err
+		j.WorkRecipe = workRecipe(j, parent)
+	}
+	for id, j := range q.jobs {
+		if len(j.Children) == 0 {
+			continue
 		}
-		if err := tx.Scan(store.Usage, "", nil, func(id string, data []byte) error {
-			var u store.Use
-			err := json.Unmarshal(data, &u)
-			q.usage[id] = u
-			return err
-		}); err != nil {
-			return err
+		out := newAccepted()
+		for _, cid := range j.Children {
+			c, err := tx.Job(cid)
+			if err != nil {
+				return err
+			}
+			if c != nil && c.State.Terminal() {
+				out.count(c)
+			}
 		}
-		if err := q.loadObservations(tx); err != nil {
-			return err
+		q.pieces[id] = out
+	}
+	if err := tx.Attempts("live=1", nil, func(a *store.Attempt) error {
+		// Older records have no measured window. Use the idle allowance
+		// so their forecasts also stay fixed after the queue opens.
+		if a.ReleaseBy.IsZero() {
+			switch {
+			case !a.WorkerStopAt.IsZero():
+				a.ReleaseBy = a.WorkerStopAt.Add(a.WorkerStopGrace + 3*idlePeriod)
+			case a.Stop != nil:
+				a.ReleaseBy = a.Stop.At.Add(a.Stop.Grace + 3*idlePeriod)
+			}
+			if r := a.Replacement; r != nil && r.Until.Before(a.ReleaseBy) {
+				a.ReleaseBy = r.Until
+			}
 		}
-		var doc store.PolicyDoc
-		if _, err := tx.Get(store.Policies, "policy", &doc); err != nil {
-			return err
-		}
-		p, err := parsePolicy([]byte(doc.YAML))
-		if err != nil {
-			return err
-		}
-		p.Revision = doc.Revision
-		q.policy, q.policyDoc = p, doc
-		if _, err := tx.Get(store.Settings, contract.SettingRelease, &q.fleet); err != nil {
-			return err
-		}
-		for id, j := range q.jobs {
-			q.compile(id, j.Spec)
-		}
+		q.attempts[store.AttemptID(a.Ref)] = a
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	if err := tx.Scan(store.Machines, "", nil, func(_ string, data []byte) error {
+		m := &machine{}
+		if err := json.Unmarshal(data, &m.rec); err != nil {
+			return err
+		}
+		q.machines[m.rec.ID] = m
+		q.bindContact(&m.rec)
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := tx.ExtensionsInRegistrationOrder(func(e contract.Extension) {
+		q.exts[e.Digest] = e
+		q.latestExt[e.Name] = e.Digest
+	}); err != nil {
+		return err
+	}
+	if err := tx.ProductionExtensionUses(q.clock.Now().Add(-extensionProductionRetention), q.recordExtensionUse); err != nil {
+		return err
+	}
+	if err := tx.Scan(store.Usage, "", nil, func(id string, data []byte) error {
+		var u store.Use
+		err := json.Unmarshal(data, &u)
+		q.usage[id] = u
+		return err
+	}); err != nil {
+		return err
+	}
+	if err := q.loadObservations(tx); err != nil {
+		return err
+	}
+	var doc store.PolicyDoc
+	if _, err := tx.Get(store.Policies, "policy", &doc); err != nil {
+		return err
+	}
+	p, err := parsePolicy([]byte(doc.YAML))
+	if err != nil {
+		return err
+	}
+	p.Revision = doc.Revision
+	q.policy, q.policyDoc = p, doc
+	if _, err := tx.Get(store.Settings, contract.SettingRelease, &q.fleet); err != nil {
+		return err
+	}
+	for id, j := range q.jobs {
+		q.compile(id, j.Spec)
+	}
+	return nil
 }
 
 // compile runs the variant compiler for job id. A spec it refuses after
@@ -433,6 +439,7 @@ type txn struct {
 	rows            map[string]*store.Job // finished rows read for this write before q.mu (read-only)
 	checkinSampleAt time.Time             // incoming sample, still unpublished during reconciliation
 	kick            bool
+	fleet           *contract.FleetRelease
 }
 
 // tx runs fn and commits its changes. The caller holds q.mu.
@@ -587,6 +594,9 @@ func (w *txn) persist(tx *store.Tx) error {
 // install publishes the private copies under q.mu after durable apply.
 func (w *txn) install() {
 	q := w.q
+	if w.fleet != nil {
+		q.fleet = *w.fleet
+	}
 	if q.named != nil {
 		for _, r := range w.see {
 			q.named[r.SHA256] = true

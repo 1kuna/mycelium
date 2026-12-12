@@ -43,11 +43,18 @@ type writeBatch struct {
 	Counters       map[string]int64
 }
 
+// Sequence reads the exact queue version visible to this transaction.
+func (t *Tx) Sequence() (uint64, error) {
+	var seq uint64
+	err := t.tx.QueryRow("SELECT coalesce((SELECT value FROM meta WHERE key='seq'),0)").Scan(&seq)
+	return seq, err
+}
+
 // Compare with the durable base inside the transaction too. A second handle
 // can have a stale in-memory sequence after a different writer commits.
 func (d *DB) checkBase(tx *sql.Tx) error {
-	var seq uint64
-	if err := tx.QueryRow("SELECT coalesce((SELECT value FROM meta WHERE key='seq'),0)").Scan(&seq); err != nil {
+	seq, err := (&Tx{tx: tx}).Sequence()
+	if err != nil {
 		return err
 	}
 	if seq != d.seq {

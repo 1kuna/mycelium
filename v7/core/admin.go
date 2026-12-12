@@ -174,28 +174,46 @@ func (q *Queue) write(fn func(*store.Tx) error) error {
 
 // Setting returns an opaque setting, or nil when unset.
 func (q *Queue) Setting(ctx context.Context, key string) ([]byte, error) {
-	var v json.RawMessage
+	var v []byte
 	err := q.db.Read(func(tx *store.Tx) error {
-		_, err := tx.Get(store.Settings, key, &v)
+		var err error
+		v, err = readSetting(tx, key)
 		return err
 	})
 	return v, err
 }
 
+func readSetting(tx *store.Tx, key string) ([]byte, error) {
+	var v json.RawMessage
+	_, err := tx.Get(store.Settings, key, &v)
+	return v, err
+}
+
 // SetSetting stores an opaque JSON setting; an empty value deletes it.
 func (q *Queue) SetSetting(ctx context.Context, key string, value []byte) error {
+	change, err := settingChange(key, value)
+	if err != nil {
+		return err
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.tx(change)
+}
+
+func settingChange(key string, value []byte) (func(*txn) error, error) {
 	if key == "" || len(value) > 0 && !json.Valid(value) {
-		return fieldErr(contract.CodeRequestInvalid, "setting", "a setting has a key and a JSON value")
+		return nil, fieldErr(contract.CodeRequestInvalid, "setting", "a setting has a key and a JSON value")
 	}
 	var release contract.FleetRelease
 	if key == contract.SettingRelease && len(value) > 0 {
 		if err := json.Unmarshal(value, &release); err != nil {
-			return fieldErr(contract.CodeRequestInvalid, "setting", "the fleet release setting is not a release")
+			return nil, fieldErr(contract.CodeRequestInvalid, "setting", "the fleet release setting is not a release")
 		}
 	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	err := q.tx(func(w *txn) error {
+	return func(w *txn) error {
+		if key == contract.SettingRelease {
+			w.fleet = &release
+		}
 		w.extra = append(w.extra, func(tx *store.Tx) error {
 			if len(value) == 0 {
 				return tx.Delete(store.Settings, key)
@@ -203,11 +221,7 @@ func (q *Queue) SetSetting(ctx context.Context, key string, value []byte) error 
 			return tx.Put(store.Settings, key, json.RawMessage(value))
 		})
 		return nil
-	})
-	if err == nil && key == contract.SettingRelease {
-		q.fleet = release
-	}
-	return err
+	}, nil
 }
 
 // SetReceiver registers a project's webhook receiver. The write publishes
