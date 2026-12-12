@@ -437,12 +437,15 @@ type txn struct {
 
 // tx runs fn and commits its changes. The caller holds q.mu.
 func (q *Queue) tx(fn func(w *txn) error) error {
-	w := &txn{q: q, now: q.clock.Now(), jobs: map[string]*store.Job{}, before: map[string]contract.JobState{},
-		attempts: map[string]*store.Attempt{}, machines: map[string]*store.Machine{}, notes: map[string]string{}, pieces: map[string]accepted{}, usage: map[string]store.Use{}}
-	if err := fn(w); err != nil {
+	w, err := q.stage(fn)
+	if err != nil || w == nil {
 		return err
 	}
-	return w.commit()
+	if _, err := q.db.Write(w.persist); err != nil {
+		return err
+	}
+	w.install()
+	return nil
 }
 
 // job returns the writable copy of a job, loading a terminal one from the
@@ -512,66 +515,78 @@ func (w *txn) machine(id string) *store.Machine {
 
 func (w *txn) note(job, reason string) { w.notes[job] = reason }
 
-func (w *txn) commit() error {
-	q := w.q
+// stage computes the private copies for one decision. The caller holds
+// q.mu and discards the whole transaction on any preparation failure.
+func (q *Queue) stage(fn func(*txn) error) (*txn, error) {
+	w := &txn{q: q, now: q.clock.Now(), jobs: map[string]*store.Job{}, before: map[string]contract.JobState{},
+		attempts: map[string]*store.Attempt{}, machines: map[string]*store.Machine{}, notes: map[string]string{}, pieces: map[string]accepted{}, usage: map[string]store.Use{}}
+	if err := fn(w); err != nil {
+		return nil, err
+	}
 	if len(w.jobs)+len(w.attempts)+len(w.machines)+len(w.extra)+len(w.obs)+len(w.see)+len(w.usage) == 0 {
-		return nil
+		return nil, nil
 	}
 	for _, a := range w.attempts {
 		if a.Released && a.Replacement != nil && w.now.Before(a.Replacement.Until) {
 			w.holdReplacementRelease(a)
 		}
 	}
-	_, err := q.db.Write(func(tx *store.Tx) error {
-		for _, id := range w.order {
-			j := w.jobs[id]
-			j.Revision++
-			if err := tx.PutJob(j); err != nil {
-				return err
-			}
-			if w.before[id] != j.State || w.notes[id] != "" {
-				e := contract.LedgerEntry{At: w.now, Attempt: j.Attempt, Kind: "state", State: string(j.State), Reason: w.notes[id]}
-				if a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: id, Attempt: j.Attempt})); a != nil {
-					e.Machine, e.Session = a.Machine, a.Session
-				}
-				if err := tx.Ledger(id, e); err != nil {
-					return err
-				}
-			}
-		}
-		for _, a := range w.attempts {
-			if err := tx.PutAttempt(a); err != nil {
-				return err
-			}
-		}
-		for _, m := range w.machines {
-			if err := tx.PutMachine(m); err != nil {
-				return err
-			}
-		}
-		for project, usage := range w.usage {
-			if err := tx.Put(store.Usage, project, usage); err != nil {
-				return err
-			}
-		}
-		for _, o := range w.obs {
-			if err := tx.Observe(o); err != nil {
-				return err
-			}
-		}
-		if err := tx.SeeFiles(w.now, w.see...); err != nil {
+	return w, nil
+}
+
+// persist writes the same row effects in an ordinary store write or a
+// rollback-only preparation. It reads the current attempt ledger under q.mu.
+func (w *txn) persist(tx *store.Tx) error {
+	for _, id := range w.order {
+		j := w.jobs[id]
+		j.Revision++
+		if err := tx.PutJob(j); err != nil {
 			return err
 		}
-		for _, fn := range w.extra {
-			if err := fn(tx); err != nil {
+		if w.before[id] != j.State || w.notes[id] != "" {
+			e := contract.LedgerEntry{At: w.now, Attempt: j.Attempt, Kind: "state", State: string(j.State), Reason: w.notes[id]}
+			if a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: id, Attempt: j.Attempt})); a != nil {
+				e.Machine, e.Session = a.Machine, a.Session
+			}
+			if err := tx.Ledger(id, e); err != nil {
 				return err
 			}
 		}
-		return nil
-	})
-	if err != nil {
+	}
+	for _, a := range w.attempts {
+		if err := tx.PutAttempt(a); err != nil {
+			return err
+		}
+	}
+	for _, m := range w.machines {
+		if err := tx.PutMachine(m); err != nil {
+			return err
+		}
+	}
+	for project, usage := range w.usage {
+		if err := tx.Put(store.Usage, project, usage); err != nil {
+			return err
+		}
+	}
+	for _, o := range w.obs {
+		if err := tx.Observe(o); err != nil {
+			return err
+		}
+	}
+	if err := tx.SeeFiles(w.now, w.see...); err != nil {
 		return err
 	}
+	for _, fn := range w.extra {
+		if err := fn(tx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// install publishes the private copies under q.mu after durable apply.
+func (w *txn) install() {
+	q := w.q
 	if q.named != nil {
 		for _, r := range w.see {
 			q.named[r.SHA256] = true
@@ -620,7 +635,6 @@ func (w *txn) commit() error {
 	if w.kick || len(w.jobs)+len(w.attempts) > 0 {
 		q.kickLocked()
 	}
-	return nil
 }
 
 // storedJob reads one job row; nil when unknown.
