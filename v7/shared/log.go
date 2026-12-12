@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 
+	"mycelium/v7/localfs"
 	"mycelium/v7/store"
 
 	"go.etcd.io/raft/v3"
@@ -40,7 +41,7 @@ func validateConfig(id store.ReplicaID, conf pb.ConfState) error {
 	return nil
 }
 
-func openDB(path string) (*sql.DB, error) {
+func openDB(path, journal string) (*sql.DB, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
@@ -49,7 +50,7 @@ func openDB(path string) (*sql.DB, error) {
 	if name[0] != '/' {
 		name = "/" + name
 	}
-	u := url.URL{Scheme: "file", Path: name, RawQuery: "mode=rw&_pragma=locking_mode(EXCLUSIVE)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"}
+	u := url.URL{Scheme: "file", Path: name, RawQuery: "mode=rw&_pragma=locking_mode(EXCLUSIVE)&_pragma=journal_mode(" + journal + ")&_pragma=synchronous(FULL)"}
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		return nil, err
@@ -58,24 +59,47 @@ func openDB(path string) (*sql.DB, error) {
 	return db, nil
 }
 
+var ErrInvalidBootstrap = errors.New("shared: invalid durable bootstrap")
+
 // Bootstrap creates one new member's log. All members must be provisioned
 // from the same manifest. A partial creation cannot be mistaken for a join.
 func Bootstrap(path string, id store.ReplicaID, conf pb.ConfState) error {
 	if err := validateConfig(id, conf); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	// A previous process may have left an uncommitted log and sidecars.
+	// Never reopen them or replace an existing member's term and vote.
+	dir, err := os.MkdirTemp(filepath.Dir(path), ".raft-")
 	if err != nil {
 		return err
 	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	db, err := openDB(path)
+	defer os.Remove(dir)
+	staged := filepath.Join(dir, "raft.db")
+	f, err := os.OpenFile(staged, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer os.Remove(staged)
+	err = initializeLog(staged, id, conf)
+	if err == nil {
+		err = f.Sync()
+	}
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	if err := os.Link(staged, path); err != nil {
+		return err
+	}
+	return localfs.SyncParent(path)
+}
+
+func initializeLog(path string, id store.ReplicaID, conf pb.ConfState) (err error) {
+	// Publish a self-contained database. Only the active member uses WAL.
+	db, err := openDB(path, "DELETE")
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
 	tx, err := db.Begin()
 	if err != nil {
 		return err
@@ -111,14 +135,13 @@ type logStore struct {
 }
 
 func openLog(path string, id store.ReplicaID) (*logStore, error) {
-	db, err := openDB(path)
+	db, err := openDB(path, "WAL")
 	if err != nil {
 		return nil, err
 	}
 	s := &logStore{db: db}
 	if err := s.load(id); err != nil {
-		db.Close()
-		return nil, err
+		return nil, errors.Join(ErrInvalidBootstrap, err, db.Close())
 	}
 	return s, nil
 }

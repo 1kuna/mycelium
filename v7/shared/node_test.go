@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -71,14 +72,14 @@ type network struct {
 }
 
 func cluster(t *testing.T) *network {
-	return newNetwork(t, nil, testReplicaID(1))
+	return newNetwork(t, t.TempDir(), nil, testReplicaID(1))
 }
 
 func testReplicaID(member uint64) store.ReplicaID {
 	return store.ReplicaID{Cluster: "test", Member: member, Generation: "first", Manifest: sha256.Sum256([]byte("manifest"))}
 }
 
-func newNetwork(t *testing.T, source *store.DB, bootstrap store.ReplicaID) *network {
+func newNetwork(t *testing.T, root string, source *store.DB, bootstrap store.ReplicaID) *network {
 	m := &network{t: t, clock: contract.NewFakeClock(time.Unix(1000, 0))}
 	conf := pb.ConfState{Voters: []uint64{1, 2, 3}, Learners: []uint64{4, 5}}
 	var journal *store.Journal
@@ -92,7 +93,11 @@ func newNetwork(t *testing.T, source *store.DB, bootstrap store.ReplicaID) *netw
 	}
 	for id := uint64(1); id <= 5; id++ {
 		bootstrap.Member = id
-		r := &replica{id: bootstrap, path: filepath.Join(t.TempDir(), "raft.db"), applied: Genesis}
+		dir := filepath.Join(root, fmt.Sprint(id))
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		r := &replica{id: bootstrap, path: filepath.Join(dir, "raft.db"), applied: Genesis}
 		m.peers[id] = r
 		if err := Bootstrap(r.path, r.id, conf); err != nil {
 			t.Fatal(err)
