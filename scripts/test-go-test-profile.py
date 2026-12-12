@@ -36,6 +36,87 @@ def fake_cache(root):
 
 
 class GoTestProfileTests(unittest.TestCase):
+    def linux_gate(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        scripts = root / 'scripts'
+        scripts.mkdir()
+        shutil.copy(Path(__file__).with_name('gate.sh'), scripts)
+        (scripts / 'gate-related.py').write_text('import sys\nprint(sys.argv[1])\n')
+        (scripts / 'gate-go-cache.py').write_text('raise SystemExit(12)\n')
+        (root / '.mycelium').mkdir()
+        (root / '.mycelium/adapter.yaml').write_text('committed\n')
+        (root / 'input.tsv').write_text('chosen\n')
+        myce = root / 'myce'
+        myce.write_text("""#!/bin/sh
+[ -z "$MYCE_NOTIFY" ] || exit 6
+echo "$1 $2 $3"
+[ "$4" = --out ] || exit 0
+if [ "$6" = --input ]; then
+    path=${7#gate-selection.tsv=}
+    cat "$path"
+    echo "$path"
+fi
+case "$RESULT" in
+    failed) exit 7 ;;
+    expired) exit 125 ;;
+    missing) exit 0 ;;
+    *) echo "gate $RESULT: exit=0" > "$5/gate-result.txt" ;;
+esac
+""")
+        myce.chmod(0o755)
+        for args in (['init', '-q'], ['config', '--local', 'mycelium.gate', 'linux'],
+                     ['add', '-A'], ['-c', 'user.name=fixture', '-c', 'user.email=test@example.invalid',
+                                     'commit', '-qm', 'fixture']):
+            subprocess.run(['git', *args], cwd=root, check=True)
+        env = {k: v for k, v in os.environ.items() if not k.startswith('MYCE_')}
+        env.update(PATH=str(root) + os.pathsep + env['PATH'], MYCE_NOTIFY='fixture')
+
+        def run(*args, result='failed', **settings):
+            return subprocess.run(['bash', 'scripts/gate.sh', *args], cwd=root, capture_output=True,
+                                  text=True, env=dict(env, RESULT=result, **settings))
+
+        return root, run
+
+    def test_linux_gate_dispatch(self):
+        root, run = self.linux_gate()
+        quick = run('quick', 'base')
+        self.assertEqual(quick.returncode, 7, quick.stderr)
+        command, base, selection = quick.stdout.splitlines()
+        self.assertEqual(command, 'run --entry mycelium-gate-quick')
+        self.assertEqual(base, 'base')
+        self.assertFalse(Path(selection).exists())
+        explicit = run('quick', '--selection', 'input.tsv', result='quick')
+        self.assertEqual(explicit.returncode, 0, explicit.stderr)
+        self.assertEqual(explicit.stdout.splitlines()[1], 'chosen')
+        self.assertTrue((root / 'input.tsv').exists())
+        full = run('full', result='full')
+        self.assertEqual(full.returncode, 0, full.stderr)
+        self.assertEqual(full.stdout.strip(), 'run --entry mycelium-gate-full-linux')
+        for settings in ({'MYCE_JOB_ID': 'job'}, {'MYCE_GATE': 'native'}):
+            self.assertEqual(run('full', **settings).returncode, 12)
+
+    def test_linux_gate_requires_the_requested_result(self):
+        _, run = self.linux_gate()
+        for mode in ('quick', 'full'):
+            wrong = 'full' if mode == 'quick' else 'quick'
+            for result in ('expired', 'missing', wrong):
+                with self.subTest(mode=mode, result=result):
+                    gate = run(mode, result=result)
+                    self.assertNotEqual(gate.returncode, 0, gate.stdout + gate.stderr)
+                    if result == 'expired':
+                        self.assertEqual(gate.returncode, 125)
+
+    def test_linux_gate_refuses_dirty_adapter_before_submission(self):
+        root, run = self.linux_gate()
+        (root / '.mycelium/adapter.yaml').write_text('edited command\n')
+        for mode in ('quick', 'full'):
+            gate = run(mode, result=mode)
+            self.assertNotEqual(gate.returncode, 0)
+            self.assertIn('adapter', gate.stderr)
+            self.assertEqual(gate.stdout, '')
+
     def test_gate_wrapper(self):
         script = Path(__file__).resolve().with_name('gate-profile.sh')
         with tempfile.TemporaryDirectory() as folder:

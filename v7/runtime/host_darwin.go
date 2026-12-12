@@ -363,8 +363,9 @@ func seatbeltProfile(pol policy) string {
 	return b.String()
 }
 
-// track: the Seatbelt mark keeps the tree, with no tracker in the supervisor.
-func track(*plan) {}
+// The Seatbelt mark or leased UID keeps the tree after the supervisor exits.
+func track() error     { return nil }
+func reapOrphans(bool) {}
 
 // confine is the Linux Landlock path; Seatbelt confines through sandbox-exec.
 func confine(string, []string) error { return fmt.Errorf("runtime: no Landlock confiner on macOS") }

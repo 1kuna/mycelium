@@ -173,7 +173,14 @@ func (g *sessionGroup) kill() error {
 			return nil
 		}
 		g.signal(syscall.SIGSTOP, pids)
-		g.signal(syscall.SIGKILL, pids)
+		for _, pid := range pids {
+			// Keep the stopped supervisor until it is the only member.
+			// On Linux it inherits children forked after this scan, even
+			// when both parents die and a child leaves the session.
+			if pid != g.sid || len(pids) == 1 {
+				syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
 		time.Sleep(pause) // the kernel reaps and readies asynchronously; wait for the table to show it
 		pause = min(2*pause, 50*time.Millisecond)
 	}

@@ -116,6 +116,7 @@ type machine struct {
 	prewarm            bool
 	publicEnvironments bool
 	environments       map[string]contract.EnvironmentPreparation
+	buildStaging       map[string]uint64
 }
 
 // Open opens the queue database, creating it in an empty state root.
@@ -239,6 +240,16 @@ func (q *Queue) load() error {
 		}
 		parents := map[string]*store.Job{}
 		for _, j := range q.jobs {
+			// Released attempts leave the live ledger. Restore a pending
+			// handoff once, while loading the queue, from the last grant.
+			if j.PlannedStops > 0 && (j.State == contract.StateQueued || j.State == contract.StatePaused) {
+				var a store.Attempt
+				id := store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})
+				if _, err := tx.Get(store.Attempts, id, &a); err != nil {
+					return err
+				}
+				j.YieldTo = yieldedTo(&a)
+			}
 			var parent *store.Job
 			if j.Parent != "" {
 				parent = q.jobs[j.Parent]
@@ -440,16 +451,18 @@ func (w *txn) job(id string) *store.Job {
 	if j, ok := w.jobs[id]; ok {
 		return j
 	}
-	j := w.q.jobs[id]
+	j := w.q.lookup(id)
 	if j == nil {
-		j = w.q.storedJob(id)
-		if j == nil {
-			return nil
-		}
+		return nil
 	}
+	return w.edit(j)
+}
+
+// edit takes the first writable copy of an already resolved job.
+func (w *txn) edit(j *store.Job) *store.Job {
 	c := *j
-	w.jobs[id], w.before[id] = &c, j.State
-	w.order = append(w.order, id)
+	w.jobs[j.ID], w.before[j.ID] = &c, j.State
+	w.order = append(w.order, j.ID)
 	return &c
 }
 

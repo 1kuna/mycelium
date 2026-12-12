@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
@@ -41,6 +42,46 @@ func readEnvFile(t *testing.T, env map[string]string, key, rel string) string {
 		t.Fatalf("%s/%s: %v", key, rel, err)
 	}
 	return string(data)
+}
+
+func TestStageArchiveCountsDownloadedBytesOnce(t *testing.T) {
+	cache, nas := t.TempDir(), t.TempDir()
+	payload := make([]byte, 7*mib)
+	rand.Read(payload[:4*mib])
+	archive := tarGz(t, map[string]string{"data/a.txt": string(payload)})
+	writeFile(t, filepath.Join(nas, "corpus.tar.gz"), archive)
+	ref := refOf(archive)
+	sweep := NewSweeper().(*sweeper)
+	sampledAfterDownload := false
+	sweep.disk = func(string) (uint64, uint64, error) {
+		free := uint64(40*gib + 12*mib)
+		archives, err := filepath.Glob(filepath.Join(cache, "tmp", "tree-*", "data.archive"))
+		if err != nil {
+			return 0, 0, err
+		}
+		for _, name := range archives {
+			info, err := os.Stat(name)
+			if err != nil {
+				return 0, 0, err
+			}
+			free -= uint64(info.Size())
+			sampledAfterDownload = true
+		}
+		return free, 1000 * gib, nil
+	}
+	stager := NewStager(cache, nas, nil, sweep)
+	staged, err := stager.Stage(t.Context(), contract.Launch{SharedInputs: map[string]contract.SharedInput{
+		"corpus": {NAS: "corpus.tar.gz", SHA256: ref.SHA256, SizeBytes: ref.SizeBytes, Archive: "tar.gz", UnpackedBytes: int64(len(payload))},
+	}}, t.TempDir())
+	if err != nil {
+		t.Fatalf("12 MiB should fit a roughly 4 MiB archive and its 7 MiB tree: %v", err)
+	}
+	if !sampledAfterDownload {
+		t.Fatal("unpack admission did not sample free space after the download")
+	}
+	if got := readEnvFile(t, staged.Env, "MYCE_INPUT_CORPUS", "data/a.txt"); got != string(payload) {
+		t.Fatal("unpacked artifact differs from the source")
+	}
 }
 
 func TestStageArchiveAndManifestTreesFromTheNAS(t *testing.T) {

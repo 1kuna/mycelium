@@ -203,6 +203,20 @@ archive = {url = %q, hashes = {sha256 = %q}}
 	}
 }
 
+type stalledWheelBody struct {
+	ctx                context.Context
+	started, cancelled chan struct{}
+}
+
+func (b stalledWheelBody) Read([]byte) (int, error) {
+	// The broker can cancel between receiving headers and reading the body.
+	// Signal from the read itself so this test always exercises a stalled read.
+	close(b.started)
+	<-b.ctx.Done()
+	close(b.cancelled)
+	return 0, b.ctx.Err()
+}
+
 // Closing the broker on installer exit must unblock an upstream body read.
 func TestPublicWheelBrokerCancelsStalledRead(t *testing.T) {
 	const source = "https://files.pythonhosted.org/fixture-1.0-py3-none-any.whl"
@@ -221,14 +235,8 @@ archive = {url = %q, hashes = {sha256 = %q}}
 	t.Cleanup(func() { http.DefaultTransport = original })
 	started, cancelled := make(chan struct{}), make(chan struct{})
 	http.DefaultTransport = wheelTransport(func(req *http.Request) (*http.Response, error) {
-		body, writer := io.Pipe()
-		close(started)
-		go func() {
-			<-req.Context().Done()
-			close(cancelled)
-			_ = writer.CloseWithError(req.Context().Err())
-		}()
-		return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+		body := stalledWheelBody{req.Context(), started, cancelled}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(body)}, nil
 	})
 	cache := newCacheWithClock(t.TempDir(), nil, nil, contract.SystemClock{})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
