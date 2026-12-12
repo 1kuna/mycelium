@@ -320,8 +320,9 @@ func TestMachinesSectionKeepsR677Shape(t *testing.T) {
 		Machines: []contract.MachineView{
 			{ID: "gpu-host", Fresh: true, Version: "v7.0.20261208-gabc123", Inventory: contract.Inventory{Kind: xpu, RAMBytes: 64 << 30,
 				Devices: []contract.Device{{ID: "xpu:0", Platform: "xpu", MemoryBytes: 24 << 30}, {ID: "xpu:1", Platform: "xpu", MemoryBytes: 24 << 30}}},
-				Sample: contract.Sample{At: t0.Add(-time.Second)},
-				Ready:  []string{"qualified:d1/linux/amd64/xpu/1", "check_failed:d2/linux/amd64/xpu/1"}},
+				Sample:       contract.Sample{At: t0.Add(-time.Second)},
+				BuildCleanup: &contract.BuildCleanupHold{Cause: contract.Cause{Code: contract.CauseBuildCleanup}, Owner: contract.OwnerOperator, Next: "inspect worker logs"},
+				Ready:        []string{"qualified:d1/linux/amd64/xpu/1", "check_failed:d2/linux/amd64/xpu/1"}},
 			{ID: "phantom", Silent: true, Inventory: contract.Inventory{Kind: contract.MachineKind{Platforms: []string{"cpu"}}}},
 		},
 		Extensions: []contract.Extension{
@@ -344,6 +345,9 @@ func TestMachinesSectionKeepsR677Shape(t *testing.T) {
 		t.Fatalf("machines %+v", doc.Machines)
 	}
 	m := doc.Machines[0]
+	if h := m.BuildCleanup; h == nil || h.Cause.Code != contract.CauseBuildCleanup || h.Owner != contract.OwnerOperator || h.Next == "" || doc.Machines[1].BuildCleanup != nil {
+		t.Errorf("machine cleanup hold: %+v", h)
+	}
 	if m.Release == nil || m.Release.Commit != "abc123" || len(m.Devices) != 2 || m.GPU != "xpu" {
 		t.Errorf("host row %+v", m)
 	}

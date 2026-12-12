@@ -937,7 +937,7 @@ func TestDarwinSearchGrantsWithPrivateACL(t *testing.T) {
 	}
 	for _, acl := range []string{"", "group:everyone deny write,file_inherit,directory_inherit", "group:everyone allow search"} {
 		if acl != "" {
-			if err := darwinACL(private, acl, false); err != nil {
+			if err := darwinACL(t.Context(), private, acl, false); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -1037,7 +1037,7 @@ done
 	if err := os.Chmod(credential, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := darwinACL(credential, "group:"+darwinJobGroup+" allow read", false); err != nil {
+	if err := darwinACL(t.Context(), credential, "group:"+darwinJobGroup+" allow read", false); err != nil {
 		t.Fatal(err)
 	}
 	refuse()

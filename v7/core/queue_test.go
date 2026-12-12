@@ -2307,7 +2307,7 @@ func TestHostProfilePreparation(t *testing.T) {
 	}
 	s := spec("x")
 	s.WorkerData = contract.WorkerDataEphemeral
-	e.submit(s)
+	job := e.submit(s)
 	e.tick()
 	req.SupportsSharedHost = false
 	if r := check(); r.Recipe != nil {
@@ -2338,16 +2338,44 @@ func TestHostProfilePreparation(t *testing.T) {
 	if _, err := e.q.SetHostOff(e.ctx, set); code(err) != "host_not_drained" {
 		t.Fatalf("edited profile during builder cleanup: %v", err)
 	}
-	req.Environments, req.BuildRAM = nil, 0
+	if _, err := e.q.Cancel(e.ctx, job.ID); err != nil {
+		t.Fatal(err)
+	}
 	req.BuildCleanup = true
+	req.Environments = map[string]contract.EnvironmentPreparation{"isolated": {
+		State: contract.EnvironmentBuilding, PrepareID: r.PrepareID, CleanupElapsed: 4 * time.Minute,
+		Cause: &contract.Cause{Code: contract.CauseBuildCleanup, Class: "host", Operation: "environment"},
+	}}
+	check()
+	hold := func() *contract.BuildCleanupHold {
+		t.Helper()
+		st, err := e.q.HostState(e.ctx, "mac")
+		if err != nil || st.Quiescent || len(st.Running) != 0 {
+			t.Fatalf("cleanup after cancellation: %+v %v", st, err)
+		}
+		v, err := e.q.View(e.ctx)
+		if err != nil || len(v.Machines) != 1 || !reflect.DeepEqual(v.Machines[0].BuildCleanup, st.BuildCleanup) {
+			t.Fatalf("machine cleanup differs from host: %+v %v", v.Machines, err)
+		}
+		return st.BuildCleanup
+	}
+	if h := hold(); h == nil || h.Cause.Code != contract.CauseBuildCleanup || h.ReservedBytes != want.GrantBytes ||
+		h.Owner != contract.OwnerMycelium || h.By == nil || !h.By.Equal(e.clock.Now().Add(time.Minute)) {
+		t.Fatalf("missing cleanup deadline: %+v", h)
+	}
+	e.clock.Advance(time.Minute)
+	if h := hold(); h == nil || h.Owner != contract.OwnerOperator || h.Next == "" || h.ReservedBytes != want.GrantBytes {
+		t.Fatalf("missing cleanup escalation: %+v", h)
+	}
+	req.Environments, req.BuildRAM = nil, 0
 	check()
 	if _, err := e.q.SetHostOff(e.ctx, set); code(err) != "host_not_drained" {
 		t.Fatalf("ignored outstanding installer cleanup: %v", err)
 	}
 	req.BuildCleanup = false
 	check()
-	if _, err := e.q.SetHostOff(e.ctx, set); err != nil {
-		t.Fatalf("drain after builder cleanup: %v", err)
+	if st, err := e.q.SetHostOff(e.ctx, set); err != nil || st.BuildCleanup != nil || !st.Quiescent {
+		t.Fatalf("drain after builder cleanup: %+v %v", st, err)
 	}
 }
 

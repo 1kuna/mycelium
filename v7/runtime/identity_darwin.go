@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"mycelium/v7/contract"
+	"mycelium/v7/procenv"
 )
 
 const (
@@ -68,24 +69,24 @@ func darwinJobAccount(uid uint32) (*user.User, error) {
 	return u, nil
 }
 
-func darwinACL(path, entry string, recursive bool) error {
-	return darwinChmodACL(path, recursive, "+a", entry)
+func darwinACL(ctx context.Context, path, entry string, recursive bool) error {
+	return darwinChmodACLContext(ctx, path, recursive, "+a", entry)
 }
 
-func darwinChmodACL(path string, recursive bool, change ...string) error {
-	return darwinChmodACLContext(context.Background(), path, recursive, change...)
-}
-
-func darwinChmodACLContext(ctx context.Context, path string, recursive bool, change ...string) error {
-	cmd := exec.CommandContext(ctx, "/bin/chmod", append(change, path)...)
+func darwinACLCommand(ctx context.Context, path string, recursive bool, change ...string) *exec.Cmd {
 	if recursive {
 		// chmod -R -P visits symlinks without walking into them, but still
 		// changes their targets. Skip the links before invoking chmod so a
 		// writable work tree cannot grant access to the read-only cache.
 		args := []string{"-P", path, "!", "-type", "l", "-exec", "/bin/chmod"}
 		args = append(args, change...)
-		cmd = exec.CommandContext(ctx, "/usr/bin/find", append(args, "{}", "+")...)
+		return procenv.CommandContext(ctx, "/usr/bin/find", append(args, "{}", "+")...)
 	}
+	return procenv.CommandContext(ctx, "/bin/chmod", append(change, path)...)
+}
+
+func darwinChmodACLContext(ctx context.Context, path string, recursive bool, change ...string) error {
+	cmd := darwinACLCommand(ctx, path, recursive, change...)
 	cmd.Env = []string{}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("configure plain macOS job ACL for %s: %w: %s", path, err, strings.TrimSpace(string(out)))
@@ -93,10 +94,10 @@ func darwinChmodACLContext(ctx context.Context, path string, recursive bool, cha
 	return nil
 }
 
-func darwinDirectoryACL(path, entry string) error {
+func darwinDirectoryACL(ctx context.Context, path, entry string) error {
 	// Put the directory-only rights in a separate ACE so chmod does not
 	// combine them with the worker ACE that files inherit.
-	cmd := exec.Command("/usr/bin/find", "-P", path, "-type", "d", "-exec", "/bin/chmod", "+a#", "0", entry, "{}", "+")
+	cmd := procenv.CommandContext(ctx, "/usr/bin/find", "-P", path, "-type", "d", "-exec", "/bin/chmod", "+a#", "0", entry, "{}", "+")
 	cmd.Env = []string{}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("configure plain macOS directory ACL for %s: %w: %s", path, err, strings.TrimSpace(string(out)))
@@ -224,6 +225,7 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 		return err
 	}
 
+	ctx := procenv.WithBackground(context.Background(), p.Background)
 	shared := "group:" + darwinJobGroup
 	read := " allow read,execute,readattr,readextattr,readsecurity"
 	job := "user:" + p.Policy.JobUser
@@ -239,26 +241,26 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 	grantWritableTree := func(path string) error {
 		// The slot needs access to worker-owned staged nodes. Its own
 		// files use POSIX owner bits, including after chmod removes write.
-		if err := darwinChmodACL(path, true, "+a#", "0", job+" allow "+write); err != nil {
+		if err := darwinChmodACLContext(ctx, path, true, "+a#", "0", job+" allow "+write); err != nil {
 			return err
 		}
-		if err := darwinACL(path, workerRead, true); err != nil {
+		if err := darwinACL(ctx, path, workerRead, true); err != nil {
 			return err
 		}
-		return darwinDirectoryACL(path, workerDirectory)
+		return darwinDirectoryACL(ctx, path, workerDirectory)
 	}
 	root := canonical(p.Dirs.Root)
 	// The recycled UID only gains search through this worker-owned gate.
 	// Do not rely on an inherited ACL or a preexisting mode at this path.
-	if err := darwinFenceAttempt(root); err != nil {
+	if err := darwinFenceAttempt(ctx, root); err != nil {
 		return err
 	}
-	if err := darwinACL(root, job+" allow search", false); err != nil {
+	if err := darwinACL(ctx, root, job+" allow search", false); err != nil {
 		return err
 	}
 	for _, path := range p.Policy.ReadOnly {
 		if within(root, path) {
-			if err := darwinChmodACL(path, true, "+a#", "0", darwinCacheDeny); err != nil {
+			if err := darwinChmodACLContext(ctx, path, true, "+a#", "0", darwinCacheDeny); err != nil {
 				return err
 			}
 		}
@@ -277,16 +279,16 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 			if err != nil {
 				return err
 			}
-			if err := darwinACL(privateInputs, job+" deny delete", false); err != nil {
+			if err := darwinACL(ctx, privateInputs, job+" deny delete", false); err != nil {
 				return err
 			}
-			if err := darwinACL(dir, job+" allow "+edit+",delete_child", false); err != nil {
+			if err := darwinACL(ctx, dir, job+" allow "+edit+",delete_child", false); err != nil {
 				return err
 			}
-			if err := darwinACL(dir, workerRead, false); err != nil {
+			if err := darwinACL(ctx, dir, workerRead, false); err != nil {
 				return err
 			}
-			if err := darwinChmodACL(dir, false, "+a#", "0", workerDirectory); err != nil {
+			if err := darwinChmodACLContext(ctx, dir, false, "+a#", "0", workerDirectory); err != nil {
 				return err
 			}
 			for _, entry := range entries {
@@ -316,7 +318,7 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 		if info.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
 			continue // system-managed toolchain paths keep their installed permissions
 		}
-		if err := darwinACL(path, principal+read, info.IsDir()); err != nil {
+		if err := darwinACL(ctx, path, principal+read, info.IsDir()); err != nil {
 			return err
 		}
 	}
@@ -328,7 +330,7 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 		if within(root, grant.path) {
 			principal = job
 		}
-		if err := darwinACL(grant.path, principal+" allow search", false); err != nil {
+		if err := darwinACL(ctx, grant.path, principal+" allow search", false); err != nil {
 			return err
 		}
 	}
@@ -358,7 +360,8 @@ func darwinAdjustJobEnvironment(p *plan, home string) {
 
 func grantLaunchPlan(p *plan) error {
 	read := "user:" + p.Policy.JobUser + " allow read,readattr,readextattr,readsecurity"
-	return darwinACL(planPath(p.Dirs.Root), read, false)
+	ctx := procenv.WithBackground(context.Background(), p.Background)
+	return darwinACL(ctx, planPath(p.Dirs.Root), read, false)
 }
 
 func checkDarwinJobIdentity(p *plan) error {

@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/procenv"
 )
 
 // PrepareOverlay creates one mount and keeps detached attachments for setup,
@@ -75,7 +76,7 @@ func (r *Runner) PrepareOverlay(ctx context.Context, view *contract.EnvironmentO
 	sender := os.NewFile(uintptr(fds[1]), "environment overlay sender")
 	argv := []string{h.tool, "--die-with-parent", "--unshare-user", "--dev-bind", "/", "/", "--ro-bind", image, image}
 	argv = appendOverlayCaps(argv)
-	cmd := exec.CommandContext(ctx, argv[0], append(argv[1:], "--", r.exe, childArg, "overlay-open", image, root)...)
+	cmd := procenv.CommandContext(ctx, argv[0], append(argv[1:], "--", r.exe, childArg, "overlay-open", image, root)...)
 	cmd.Env, cmd.Dir = []string{}, "/"
 	// The helper's copy of the lease survives a worker crash until the
 	// helper closes its mounts and socket. A replay can then remove the view.
@@ -110,7 +111,7 @@ func (r *Runner) PrepareOverlay(ctx context.Context, view *contract.EnvironmentO
 	if err != nil {
 		return err
 	}
-	cmd = exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd = procenv.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Env, cmd.Dir = []string{}, "/"
 	// The proof runs only /bin/true. It may hold the lease until it exits
 	// even if the worker dies during the probe.

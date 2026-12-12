@@ -25,6 +25,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
 	"mycelium/v7/localfs"
+	"mycelium/v7/procenv"
 )
 
 func isolatedImageKey(r contract.EnvironmentRecipe, project string) string {
@@ -358,7 +359,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		environ["UV_LINK_MODE"] = "hardlink"
 	}
 	if runtime.GOOS == "darwin" {
-		if out, err := buildCommand(ctx, "/usr/bin/xcode-select", "-p").Output(); err == nil {
+		if out, err := procenv.CommandContext(ctx, "/usr/bin/xcode-select", "-p").Output(); err == nil {
 			dir := strings.TrimSpace(string(out))
 			environ["DEVELOPER_DIR"] = dir
 			environ["PATH"] = joinPath(filepath.Join(dir, "usr", "bin"), environ["PATH"])

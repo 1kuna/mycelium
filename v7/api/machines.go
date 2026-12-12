@@ -26,14 +26,15 @@ type machineRow struct {
 	Suspect          bool              `json:"suspect,omitempty"`
 	Disabled         string            `json:"disabled,omitempty"`
 
-	Role       string                    `json:"role,omitempty"`
-	Fresh      bool                      `json:"fresh"`
-	Silent     bool                      `json:"silent"`
-	Lending    bool                      `json:"lending"`
-	Inventory  contract.Inventory        `json:"inventory"`
-	Sample     contract.Sample           `json:"sample"`
-	Running    []contract.RunningAttempt `json:"running,omitempty"`
-	DevicesOff map[string]string         `json:"devices_off,omitempty"`
+	Role         string                     `json:"role,omitempty"`
+	Fresh        bool                       `json:"fresh"`
+	Silent       bool                       `json:"silent"`
+	Lending      bool                       `json:"lending"`
+	Inventory    contract.Inventory         `json:"inventory"`
+	Sample       contract.Sample            `json:"sample"`
+	Running      []contract.RunningAttempt  `json:"running,omitempty"`
+	BuildCleanup *contract.BuildCleanupHold `json:"build_cleanup,omitempty"`
+	DevicesOff   map[string]string          `json:"devices_off,omitempty"`
 }
 
 // machineRelease is r6.77's RunningRelease: the release the worker runs.
@@ -99,7 +100,7 @@ func machineRowOf(v contract.View, m contract.MachineView) machineRow {
 	r := machineRow{ID: m.ID, HostID: m.ID, Devices: []machineDevice{}, GPU: "cpu",
 		TotalMemoryGB: float64(m.Inventory.RAMBytes) / gib, Suspect: m.Silent, Disabled: m.Off,
 		Role: m.Role, Fresh: m.Fresh, Silent: m.Silent, Lending: m.Lending, Inventory: m.Inventory, Sample: m.Sample,
-		Running: m.Running, DevicesOff: m.DevicesOff}
+		Running: m.Running, DevicesOff: m.DevicesOff, BuildCleanup: m.BuildCleanup}
 	if m.Version != "" {
 		r.Release = &machineRelease{Version: m.Version}
 		if _, c, ok := strings.Cut(m.Version, "-g"); ok {

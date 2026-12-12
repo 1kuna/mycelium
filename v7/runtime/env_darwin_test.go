@@ -8,12 +8,49 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"golang.org/x/sys/unix"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/procenv"
 )
+
+func TestSharedHostACLHelpers(t *testing.T) {
+	if len(os.Args) > 2 && os.Args[len(os.Args)-2] == "--" {
+		if bg, err := unix.Getpriority(4, 0); err != nil || bg != 1 {
+			t.Fatalf("find child background=%d: %v", bg, err)
+		}
+		return
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	for recursive, tool := range map[bool]string{false: "/bin/chmod", true: "/usr/bin/find"} {
+		if cmd := darwinACLCommand(t.Context(), root, recursive); cmd.Path != tool {
+			t.Fatalf("ordinary ACL command: %v", cmd.Args)
+		}
+		cmd := darwinACLCommand(procenv.WithBackground(t.Context(), true), root, recursive, "-test.run=^TestSharedHostACLHelpers$", "--")
+		if cmd.Path != self || len(cmd.Args) < 4 || cmd.Args[1] != procenv.BackgroundArg || cmd.Args[2] != tool {
+			t.Fatalf("shared ACL command: %v", cmd.Args)
+		}
+		if recursive {
+			// Substitute a self-reporting child for chmod under the real find.
+			index := slices.Index(cmd.Args, "/bin/chmod")
+			if index < 0 {
+				t.Fatalf("missing chmod: %v", cmd.Args)
+			}
+			cmd.Args[index] = self
+			cmd.Env = []string{}
+			if out, err := cmd.CombinedOutput(); err != nil || !bytes.Contains(out, []byte("PASS")) {
+				t.Fatalf("recursive ACL helper: %v: %s", err, out)
+			}
+		}
+	}
+}
 
 func TestRecursiveJobACLStaysInsideWorkTree(t *testing.T) {
 	work, cache := t.TempDir(), t.TempDir()
@@ -25,7 +62,7 @@ func TestRecursiveJobACLStaysInsideWorkTree(t *testing.T) {
 		t.Fatal(err)
 	}
 	principal := "user:" + account.Username
-	if err := darwinACL(cache, principal+" deny write", false); err != nil {
+	if err := darwinACL(t.Context(), cache, principal+" deny write", false); err != nil {
 		t.Fatal(err)
 	}
 	acl := func(path string) []byte {
@@ -37,7 +74,7 @@ func TestRecursiveJobACLStaysInsideWorkTree(t *testing.T) {
 		return out
 	}
 	before := acl(cache)
-	if err := darwinChmodACL(work, true, "+a#", "0", principal+" allow write"); err != nil {
+	if err := darwinChmodACLContext(t.Context(), work, true, "+a#", "0", principal+" allow write"); err != nil {
 		t.Fatal(err)
 	}
 	if after := acl(cache); !bytes.Equal(after, before) {
@@ -49,7 +86,7 @@ func TestRecursiveJobACLStaysInsideWorkTree(t *testing.T) {
 	if err := os.Symlink("missing", filepath.Join(work, "dangling")); err != nil {
 		t.Fatal(err)
 	}
-	if err := darwinACL(work, principal+" allow read,readattr,file_inherit,directory_inherit", true); err != nil {
+	if err := darwinACL(t.Context(), work, principal+" allow read,readattr,file_inherit,directory_inherit", true); err != nil {
 		t.Fatal(err)
 	}
 }

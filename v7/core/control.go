@@ -453,10 +453,34 @@ func (q *Queue) readHostState(machine string) (contract.HostState, error) {
 	return q.hostState(machine), nil
 }
 
+// The worker reports elapsed time so queue and worker clocks need not agree.
+// Escalate even between check-ins. Only a new report can release the RAM.
+func (m *machine) buildCleanupHold(now time.Time) *contract.BuildCleanupHold {
+	if m.buildRAM == 0 {
+		return nil
+	}
+	for _, report := range m.environments {
+		if report.Cause == nil || report.Cause.Code != contract.CauseBuildCleanup {
+			continue
+		}
+		by := m.lastSeen.Add(5*time.Minute - report.CleanupElapsed)
+		hold := &contract.BuildCleanupHold{Cause: *report.Cause, ReservedBytes: m.buildRAM}
+		if now.Before(by) {
+			hold.Owner, hold.By = contract.OwnerMycelium, &by
+		} else {
+			hold.Owner = contract.OwnerOperator
+			hold.Next = "Drain the host and inspect worker logs for the stalled installer. Confirm cleanup before resuming."
+		}
+		return hold
+	}
+	return nil
+}
+
 func (q *Queue) hostState(id string) contract.HostState {
 	m := q.machines[id]
 	s := contract.HostState{Machine: id, InteractiveReserveGB: m.rec.InteractiveReserveGB, Role: m.rec.Inventory.Role, SliceGB: m.rec.Inventory.SliceGB, SliceCores: m.rec.Inventory.SliceCores, Off: m.rec.Off, DevicesOff: m.rec.DevicesOff}
 	now := q.clock.Now()
+	s.BuildCleanup = m.buildCleanupHold(now)
 	for _, a := range q.attempts {
 		if a.Machine == id {
 			s.Running = append(s.Running, a.Ref)

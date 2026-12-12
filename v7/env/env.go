@@ -286,9 +286,7 @@ func readMarker(dir string) (marker, error) {
 // for req.Target on req.Devices. The environment is held until Release,
 // including on a view attachment error so the caller can retry from that image.
 func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
-	if r.SharedHost {
-		ctx = context.WithValue(ctx, sharedBuildKey{}, true)
-	}
+	ctx = procenv.WithBackground(ctx, r.SharedHost)
 	image := r.Recipe.LockedWheels() || r.Recipe.IsolatedImage()
 	imageSidecar := slices.ContainsFunc(r.SidecarRecipes, isImageRecipe)
 	if r.ViewRoot != "" && !r.ForceImageCopy && !image && r.Extension == nil {

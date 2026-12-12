@@ -207,7 +207,8 @@ type HostOff struct {
 }
 
 type HostState struct {
-	InteractiveReserveGB uint64 `json:"interactive_reserve_gb,omitempty"` // queue override, separate from the installed role
+	BuildCleanup         *BuildCleanupHold `json:"build_cleanup,omitempty"`
+	InteractiveReserveGB uint64            `json:"interactive_reserve_gb,omitempty"` // queue override, separate from the installed role
 
 	Machine    string            `json:"machine"`
 	Role       string            `json:"role,omitempty"`        // node | services | interactive, as last reported (or imported from r6.77)
@@ -217,6 +218,15 @@ type HostState struct {
 	DevicesOff map[string]string `json:"devices_off,omitempty"`
 	Quiescent  bool              `json:"quiescent"` // fresh report shows no known work or cleanup
 	Running    []AttemptRef      `json:"running,omitempty"`
+}
+
+// BuildCleanupHold belongs to the host even after the requesting job leaves.
+type BuildCleanupHold struct {
+	Cause         Cause      `json:"cause"`
+	ReservedBytes uint64     `json:"reserved_bytes"`
+	Owner         Owner      `json:"owner"`
+	By            *time.Time `json:"by,omitempty"`
+	Next          string     `json:"next,omitempty"`
 }
 
 type ParityApproval struct {

@@ -13,17 +13,17 @@ import (
 var errPreparationPressure = errors.New("CPU, RAM or disk headroom needed by running work")
 
 type preparation struct {
-	limits  *contract.PreparationLimits
-	cleanup bool
-	ram     uint64
-	key     string
-	id      string
-	logs    bool
-	started time.Time
-	running bool // inside the installer after disk admission and key acquisition
-	ctx     context.Context
-	cancel  context.CancelCauseFunc
-	done    chan struct{}
+	limits       *contract.PreparationLimits
+	cleanupSince time.Time
+	ram          uint64
+	key          string
+	id           string
+	logs         bool
+	started      time.Time
+	running      bool // inside the installer after disk admission and key acquisition
+	ctx          context.Context
+	cancel       context.CancelCauseFunc
+	done         chan struct{}
 }
 
 func (w *worker) applyPreparation(reply contract.CheckinReply) {
@@ -95,7 +95,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	if errors.As(err, &pending) {
 		w.buildCleanup = append(w.buildCleanup, pending)
 		if p.limits != nil {
-			p.cleanup = true
+			p.cleanupSince = w.clock.Now()
 			w.mu.Unlock()
 			w.poke()
 			return

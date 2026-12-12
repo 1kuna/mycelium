@@ -1,9 +1,13 @@
 package env
 
-import "context"
+import (
+	"context"
+
+	"mycelium/v7/procenv"
+)
 
 func clonePublicTree(ctx context.Context, source, dest string) string {
-	if buildCommand(ctx, "cp", "-a", "--reflink=always", "--", source, dest).Run() == nil {
+	if procenv.CommandContext(ctx, "cp", "-a", "--reflink=always", "--", source, dest).Run() == nil {
 		return "reflink"
 	}
 	return ""

@@ -10,6 +10,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
+	"mycelium/v7/procenv"
 )
 
 const buildVolumeBacking = "staging.ext4"
@@ -44,21 +45,21 @@ func createBuildVolume(ctx context.Context, stage, work string, bytes uint64, ho
 	}
 	// Discard would punch holes in the already reserved backing file.
 	owner := fmt.Sprintf("nodiscard,root_owner=%d:%d", os.Geteuid(), os.Getegid())
-	if err := buildCommand(ctx, "mke2fs", "-q", "-t", "ext4", "-F", "-m", "0", "-O", "^has_journal", "-E", owner, image).Run(); err != nil {
+	if err := procenv.CommandContext(ctx, "mke2fs", "-q", "-t", "ext4", "-F", "-m", "0", "-O", "^has_journal", "-E", owner, image).Run(); err != nil {
 		return buildVolumeError("format backing file", err)
 	}
 	// fuse2fs checks the new inode's mode while opening a file it just
 	// created. Git creates pack files read-only while writing through the
 	// creating descriptor. Let the kernel enforce normal open permissions
 	// on this private mount, and keep device nodes and set-ID disabled.
-	if err := buildCommand(ctx, "fuse2fs", "-o", "fakeroot,default_permissions,nodev,nosuid", image, work).Run(); err != nil {
+	if err := procenv.CommandContext(ctx, "fuse2fs", "-o", "fakeroot,default_permissions,nodev,nosuid", image, work).Run(); err != nil {
 		return buildVolumeError("mount backing file", err)
 	}
 	return nil
 }
 
 func unmountBuildVolume(ctx context.Context, work string) error {
-	if err := buildCommand(ctx, "fusermount3", "-u", work).Run(); err != nil {
+	if err := procenv.CommandContext(ctx, "fusermount3", "-u", work).Run(); err != nil {
 		return buildVolumeError("detach backing file", err)
 	}
 	return nil

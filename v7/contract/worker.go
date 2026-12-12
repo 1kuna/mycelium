@@ -191,13 +191,14 @@ type PreparationLog struct {
 }
 
 type EnvironmentPreparation struct {
-	Machine      string         `json:"machine,omitempty"`
-	State        string         `json:"state"`
-	Detail       string         `json:"detail,omitempty"`
-	RetryAt      *time.Time     `json:"retry_at,omitempty"`
-	BuildElapsed *time.Duration `json:"build_elapsed,omitempty"` // live build only, measured on the worker's clock
-	PrepareID    string         `json:"prepare_id,omitempty"`    // request that produced the reported build
-	Cause        *Cause         `json:"cause,omitempty"`         // absent for resource waits
+	Machine        string         `json:"machine,omitempty"`
+	State          string         `json:"state"`
+	Detail         string         `json:"detail,omitempty"`
+	RetryAt        *time.Time     `json:"retry_at,omitempty"`
+	CleanupElapsed time.Duration  `json:"cleanup_elapsed,omitempty"` // time waiting for installer stop and exit on the worker
+	BuildElapsed   *time.Duration `json:"build_elapsed,omitempty"`   // live build only, measured on the worker's clock
+	PrepareID      string         `json:"prepare_id,omitempty"`      // request that produced the reported build
+	Cause          *Cause         `json:"cause,omitempty"`           // absent for resource waits
 }
 
 // OtherPreparation returns the recipe occupying the worker's serial builder

@@ -453,12 +453,13 @@ func TestPreparationCleanupHold(t *testing.T) {
 			}
 			w.applyPreparation(reply)
 			w.stopPreparation()
+			h.clock.Advance(6 * time.Minute)
 			c := w.checkin()
 			report, occupied := c.Environments["env"]
 			if !c.BuildCleanup || occupied != shared || !shared && c.BuildRAM != 0 {
 				t.Fatalf("cleanup or slot: %+v, shared=%v", c, shared)
 			}
-			if shared && (c.BuildRAM != 2<<30 || report.Cause == nil || report.Cause.Code != contract.CauseBuildCleanup) {
+			if shared && (c.BuildRAM != 2<<30 || report.CleanupElapsed != 6*time.Minute || report.Cause == nil || report.Cause.Code != contract.CauseBuildCleanup) {
 				t.Fatalf("missing cleanup hold: %+v", c)
 			}
 			exit <- contract.Exit{Signaled: true}

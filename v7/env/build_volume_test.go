@@ -16,6 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/procenv"
 )
 
 // A Linux job can see /dev/fuse and the tools, but NoNewPrivs prevents
@@ -59,12 +60,12 @@ func TestSharedBuildHelperPriority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cmd := buildCommand(t.Context(), self); cmd.Path != self {
+	if cmd := procenv.CommandContext(t.Context(), self); cmd.Path != self {
 		t.Fatal("ordinary helper priority changed")
 	}
-	ctx, cancel := context.WithCancel(context.WithValue(t.Context(), sharedBuildKey{}, true))
+	ctx, cancel := context.WithCancel(procenv.WithBackground(t.Context(), true))
 	cancel()
-	cmd := buildCommand(context.WithoutCancel(ctx), self, "-test.run=^TestSharedBuildHelperPriority$")
+	cmd := procenv.CommandContext(context.WithoutCancel(ctx), self, "-test.run=^TestSharedBuildHelperPriority$")
 	cmd.Env = append(os.Environ(), "MYCE_TEST_BUILD_HELPER=1")
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("detached helper: %v: %s", err, output)

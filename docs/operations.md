@@ -1120,7 +1120,8 @@ in the same sequence. The installed role and slice still apply.
 The queue prefers ordinary hosts that can start the work. On shared hosts
 macOS runs the supervisor and its descendants at background priority, including
 installers, extension setup and checks, sidecars and the main command. Build
-volume helpers also run in the background. Linux and WSL use minimum cgroup
+volume helpers, macOS cache and job permission tools, and Linux overlay
+helpers also run in the background. Linux and WSL use minimum cgroup
 CPU weight or nice 19. CPU lending follows the
 OS scheduler and any installed slice.
 
@@ -1133,9 +1134,13 @@ is refused. An owner burst can delay a start or yield a background build.
 The installed reserve continues to govern memory stops for running attempts.
 
 An isolated installer that takes over two seconds to stop leaves a cleanup
-hold. On shared hosts the worker reports `build_cleanup_pending` and keeps
-the builder's RAM reserved until both the stop call and the tree have
-finished. Wait for quiescence before changing the profile.
+hold. On shared hosts, `myce host status HOST` and `myce status --json --sections machines`
+show `build_cleanup` with cause `build_cleanup_pending`, reserved bytes, owner
+and deadline, even after the requesting job leaves. After five minutes
+the owner changes to `operator`. Follow `next` by draining the host with
+`myce host off HOST` and inspecting the worker logs for the stalled installer.
+The worker keeps the RAM reserved until both the stop call and the installer
+tree finish. Confirm quiescence before changing the profile or resuming.
 
 ### Network and discovery
 

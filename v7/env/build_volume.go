@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"syscall"
 	"time"
@@ -14,19 +13,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
 	"mycelium/v7/localfs"
-	"mycelium/v7/procenv"
 )
-
-// Carry the launch policy through staging, publication and detached cleanup.
-type sharedBuildKey struct{}
-
-func buildCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, name, args...)
-	if ctx.Value(sharedBuildKey{}) == true {
-		procenv.Background(cmd)
-	}
-	return cmd
-}
 
 // The installer may write only on the bounded volume. Account for the
 // backing file before mounting it so installer writes cannot consume new

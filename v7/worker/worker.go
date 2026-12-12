@@ -1194,7 +1194,7 @@ func (w *worker) checkin() contract.Checkin {
 	// exit still prevents a drain, and a shared builder keeps its RAM.
 	w.buildCleanup = slices.DeleteFunc(w.buildCleanup, (*env.BuildCleanupPending).Settled)
 	c.BuildCleanup = len(w.buildCleanup) > 0
-	if p := w.preparation; p != nil && p.cleanup && !c.BuildCleanup {
+	if p := w.preparation; p != nil && !p.cleanupSince.IsZero() && !c.BuildCleanup {
 		w.preparation = nil
 	}
 	c.Environments = maps.Clone(w.prepFailures)
@@ -1205,8 +1205,9 @@ func (w *worker) checkin() contract.Checkin {
 			c.Environments = map[string]contract.EnvironmentPreparation{}
 		}
 		report := contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: prep.id}
-		if prep.cleanup {
-			report.Cause = &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseBuildCleanup, Reason: "waiting for the isolated installer to exit"}
+		if !prep.cleanupSince.IsZero() {
+			report.CleanupElapsed = w.clock.Now().Sub(prep.cleanupSince)
+			report.Cause = &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseBuildCleanup, Reason: "waiting for the isolated installer stop and exit to finish"}
 			report.Detail = report.Cause.Reason
 		}
 		if elapsed := w.clock.Now().Sub(prep.started); prep.running && prep.ctx.Err() == nil && elapsed < contract.EnvironmentBuildLimit {
