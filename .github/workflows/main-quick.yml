@@ -59,6 +59,8 @@ jobs:
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version-file: go.mod
+      - name: Check offline smoke under the hosted runner's default namespace policy
+        run: &offline-smoke go test -v -race -count=1 ./v7/author ./v7/cli -run '^Test(CLIGolden|.*Smoke.*)$'
       - name: Exercise real bounded build volumes outside restricted jobs
         env:
           MYCE_TEST_REQUIRE_FUSE: "1"
@@ -73,6 +75,8 @@ jobs:
           sudo apt-get install -y bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           go test -v -race -count=1 ./v7/worker ./v7/runtime -run '^Test(StopDuringEnvironmentViewPreparation|ProtectedImageCopyMountFailure|ProtectedCopyAttachmentCauseSurvivesFailedTeardown)$'
+      - name: Check offline smoke with user namespaces enabled
+        run: *offline-smoke
 
   windows:
     name: windows-${{ matrix.check }}
