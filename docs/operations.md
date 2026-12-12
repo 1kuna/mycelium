@@ -270,6 +270,8 @@ Running attempts keep running. The command performs these steps in order.
    queue release, including embedded skills and schemas. A module change or
    unknown base selects every package. The signing Mac runs native tests.
    Packages with Linux-specific tests also run through the Linux fleet gate.
+   For the Windows-only command tests, the signing Mac uses `gh` to verify
+   the `windows-commands` job from the main push of this exact commit.
    The test log lists packages with no test files. Each selected package
    with tests must pass with at least one passing test on each selected
    platform. Missing results, an all-skipped package, a failed check or a

@@ -30,7 +30,8 @@ def affected_packages(paths: set[str], packages: set[str]) -> set[str]:
 
 
 def test_files(target):
-    env = dict(os.environ, GOOS=target, GOARCH="arm64", CGO_ENABLED="1" if target == "darwin" else "0")
+    env = dict(os.environ, GOOS=target, GOARCH="amd64" if target == "windows" else "arm64",
+               CGO_ENABLED="1" if target == "darwin" else "0")
     template = '{{.ImportPath}} {{join .TestGoFiles " "}} {{join .XTestGoFiles " "}}'
     packages = {}
     for line in output("go", "list", "-f", template, "./...", env=env):
@@ -50,7 +51,7 @@ def release_packages(version: str):
             ["git", "cat-file", "-e", commit + "^{commit}"], capture_output=True).returncode == 0:
         paths = output("git", "diff", "--name-only", "--no-renames", commit, "HEAD")
         changed = affected_packages(set(paths), changed)
-    selected = {"darwin": [], "linux": [], "no_tests": []}
+    selected = {"darwin": [], "linux": [], "windows": [], "no_tests": []}
     for name in sorted(changed):
         local, remote = darwin.get(name, set()), linux.get(name, set())
         if local:
@@ -58,9 +59,12 @@ def release_packages(version: str):
         if remote - local:
             selected["linux"].append("./" + name)
         if not local and not remote:
-            if any(pathlib.Path(name).glob("*_test.go")):
+            if not any(pathlib.Path(name).glob("*_test.go")):
+                selected["no_tests"].append("./" + name)
+            elif test_files("windows").get(name):
+                selected["windows"].append("./" + name)
+            else:
                 raise ValueError(f"{name} has tests but none build on a release platform")
-            selected["no_tests"].append("./" + name)
     return selected
 
 

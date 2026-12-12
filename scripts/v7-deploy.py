@@ -109,7 +109,23 @@ def clean_commit() -> str:
     return run('git', 'rev-parse', 'HEAD').strip()
 
 
-def check_release(previous: str, log: Path) -> list[str]:
+def check_windows(commit, packages, out):
+    # The commands lane runs the Windows-only tests using an installed runner.
+    if packages != ['./v7/cmd']:
+        raise ValueError(f'no Windows check for {packages}')
+    gh = ['gh', 'run', '--repo', '1kuna/mycelium']
+    runs = json.loads(run(*gh, 'list', '--workflow', 'main-quick.yml', '--event', 'push', '--branch', 'main',
+                          '--commit', commit, '--limit', '1', '--json', 'databaseId'))
+    if not runs:
+        raise ValueError(f'no main-quick run for {commit}')
+    evidence = json.loads(run(*gh, 'view', str(runs[0]['databaseId']), '--json', 'headSha,jobs'))
+    if evidence['headSha'] != commit or not any(
+            job['name'] == 'windows-commands' and job['conclusion'] == 'success' for job in evidence['jobs']):
+        raise ValueError(f'no passing windows-commands check for {commit}')
+    print(f'windows: ./v7/cmd passed in main-quick run {runs[0]["databaseId"]}', file=out)
+
+
+def check_release(previous: str, commit: str, log: Path) -> list[str]:
     packages = json.loads(run(sys.executable, 'scripts/gate-related.py', '--release', previous))
     print(f'checking release (log: {log})', file=sys.stderr, flush=True)
     with log.open('w') as out, tempfile.TemporaryDirectory() as tmp:
@@ -127,7 +143,9 @@ def check_release(previous: str, log: Path) -> list[str]:
             selection = Path(tmp) / 'release.tsv'
             selection.write_text(''.join(f'@release-linux\t{package}\n' for package in packages['linux']))
             gate('linux', 'quick', '--selection', str(selection))
-    return sorted(set(packages['darwin'] + packages['linux']))
+        if packages['windows']:
+            check_windows(commit, packages['windows'], out)
+    return sorted(set(packages['darwin'] + packages['linux'] + packages['windows']))
 
 
 def fresh_workers(snapshot):
@@ -200,7 +218,7 @@ def deploy(cfg, timeout):
             raise ValueError('queue status unreadable before tests')
         previous = initial['queue_release']
         log = ledger / 'tests.log'
-        packages = check_release(previous, log)
+        packages = check_release(previous, commit, log)
         t = mark('tests', t)
         if clean_commit() != commit:
             raise ValueError('checkout changed during release checks')

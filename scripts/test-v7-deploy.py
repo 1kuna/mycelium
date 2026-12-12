@@ -48,7 +48,8 @@ esac
                                       clean_commit=Mock(return_value="123456789"),
                                       status=Mock(return_value={"queue_release": "old"}), run=DEFAULT)
                 with fake as calls, patch.dict(os.environ, env), contextlib.redirect_stderr(io.StringIO()):
-                    calls["run"].return_value = json.dumps({"darwin": ["./v7/plan"], "linux": [], "no_tests": []})
+                    calls["run"].return_value = json.dumps(
+                        {"darwin": ["./v7/plan"], "linux": [], "windows": [], "no_tests": []})
                     with self.assertRaisesRegex(ValueError, "release checks failed"):
                         deploy.deploy({"ledger": tmp, "publisher_url": "https://example.test"}, 1)
                     calls["publish"].assert_not_called()
@@ -73,7 +74,7 @@ esac
             self.assertEqual(proof.returncode, expected, proof.stderr)
 
     def test_linux_packages_require_a_successful_linux_gate(self):
-        selection = {"darwin": [], "linux": ["./v7/wsl"], "no_tests": ["./v7/localfs"]}
+        selection = {"darwin": [], "linux": ["./v7/wsl"], "windows": [], "no_tests": ["./v7/localfs"]}
         calls = []
 
         def gate(argv, **kwargs):
@@ -87,9 +88,19 @@ esac
                 patch.object(deploy.subprocess, "run", side_effect=gate):
             log = Path(tmp) / "tests.log"
             with self.assertRaisesRegex(ValueError, "exit 125"):
-                deploy.check_release("old", log)
+                deploy.check_release("old", "commit", log)
             self.assertIn("./v7/localfs: no test files", log.read_text())
             self.assertEqual(calls, [("release", "native"), ("quick", "linux")])
+
+    def test_windows_evidence_must_match_commit_and_successful_job(self):
+        for head, result in (("other", "success"), ("commit", "skipped"), ("commit", "success")):
+            evidence = {"headSha": head, "jobs": [{"name": "windows-commands", "conclusion": result}]}
+            with patch.object(deploy, "run", side_effect=['[{"databaseId": 7}]', json.dumps(evidence)]):
+                if head == "commit" and result == "success":
+                    deploy.check_windows("commit", ["./v7/cmd"], io.StringIO())
+                else:
+                    with self.assertRaisesRegex(ValueError, "no passing"):
+                        deploy.check_windows("commit", ["./v7/cmd"], io.StringIO())
 
     def test_convergence_requires_one_complete_snapshot(self):
         def snapshot(*machines):

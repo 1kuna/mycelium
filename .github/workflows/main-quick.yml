@@ -105,7 +105,7 @@ jobs:
             diskpart /s $diskpart
             $env:MYCE_TEST_SECOND_VOLUME = "${letter}:\"
             if ($env:MYCE_TEST_CHECK -eq 'commands') {
-              go test -v -count=1 -timeout=8m ./v7/cmd -run '^TestWindows(PlainCommands|SwitchOffWithWork)$'
+              go test -json -count=1 -timeout=8m ./v7/cmd | python scripts/gate-test-output.py ./v7/cmd
             } else {
               go test -v -count=1 -timeout=3m ./v7/install -run '^TestWindowsInterruptedStorageMove$'
             }

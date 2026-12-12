@@ -51,17 +51,21 @@ class SelectorTests(unittest.TestCase):
             self.assertEqual(selected["linux"], [])
 
     def test_release_routes_linux_tests_and_lists_truly_testless_packages(self):
-        common = ["mycelium/v7/localfs", "mycelium/v7/winaccount", "mycelium/v7/contract/pinned"]
+        common = ["mycelium/v7/localfs", "mycelium/v7/winaccount", "mycelium/v7/contract/pinned", "mycelium/v7/cmd"]
         darwin = common + ["mycelium/v7/wsl", "mycelium/v7/runtime runtime_test.go"]
         linux = common + ["mycelium/v7/wsl server_linux_test.go", "mycelium/v7/runtime runtime_test.go env_linux_test.go"]
         for version in ("unknown", "v7.0.1-g123456789"):
-            with patch.object(selector.subprocess, "run") as git, patch.object(
-                    selector, "output", side_effect=[darwin, linux, ["go.mod"]]) as calls:
+            outputs = [darwin, linux]
+            if version != "unknown":
+                outputs.append(["go.mod"])
+            outputs.append(["mycelium/v7/cmd platform_windows_test.go"])
+            with patch.object(selector.subprocess, "run") as git, patch.object(selector, "output", side_effect=outputs) as calls:
                 git.return_value.returncode = 0
                 selected = selector.release_packages(version)
                 self.assertEqual([c.kwargs["env"]["GOOS"] for c in calls.call_args_list[:2]], ["darwin", "linux"])
                 self.assertEqual(selected["darwin"], ["./v7/runtime"])
                 self.assertEqual(selected["linux"], ["./v7/runtime", "./v7/wsl"])
+                self.assertEqual(selected["windows"], ["./v7/cmd"])
                 self.assertEqual(selected["no_tests"], ["./v7/contract/pinned", "./v7/localfs", "./v7/winaccount"])
 
     def test_release_refuses_unrunnable_test_files(self):
