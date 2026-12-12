@@ -330,6 +330,16 @@ func TestTailRule(t *testing.T) {
 	if startOf(p, "j") != nil || len(p.Fences) == 0 {
 		t.Fatalf("starts %+v fences %+v", p.Starts, p.Fences)
 	}
+	// The fast machine is still occupied at the predicted end. Waiting
+	// for it again would leave the slow machine idle indefinitely.
+	for _, elapsed := range []time.Duration{5 * time.Minute, time.Hour} {
+		s := snapshot([]contract.MachineView{fast, slow}, busy, work("j"))
+		s.Now = t0.Add(elapsed)
+		p = planChecked(t, s)
+		if st := startOf(p, "j"); st == nil || st.Machine != "slow" || len(p.Fences) != 0 {
+			t.Fatalf("after %v: starts %+v, fences %+v, reason %+v", elapsed, p.Starts, p.Fences, p.Reasons["j"])
+		}
+	}
 	jobs := []contract.JobView{busy, work("j")}
 	for i := range 10 {
 		b := work("k" + string(rune('a'+i)))
