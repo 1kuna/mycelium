@@ -9,7 +9,50 @@ import (
 	"testing"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/runtime"
 )
+
+func TestIsolatedBuildGitLockExcludesSecondOpen(t *testing.T) {
+	requireBuildVolume(t)
+	run := runtime.New(runtime.Config{}).(*runtime.Runner)
+	if !run.IsolatesBuilds() {
+		if os.Getenv("MYCE_TEST_REQUIRE_BWRAP") == "1" {
+			t.Fatal("requires bubblewrap")
+		}
+		t.Skip("requires bubblewrap")
+	}
+	stage := t.TempDir()
+	t.Cleanup(func() {
+		if err := removeBuildStage(stage); err != nil {
+			t.Error(err)
+		}
+	})
+	volume, err := mountBuildVolume(t.Context(), stage, 96<<20, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// uv publishes a temporary lock file by hard link when renameat2
+	// with RENAME_NOREPLACE is unavailable. It locks the original fd.
+	const script = `
+		set -eu
+		dir="$UV_CACHE_DIR/git-v0/locks"
+		mkdir -p "$dir"
+		exec 9>"$dir/tmp"
+		ln "$dir/tmp" "$dir/repo"
+		rm "$dir/tmp"
+		flock -x 9
+		status=0
+		flock -n -E 42 "$dir/repo" true || status=$?
+		test "$status" = 42
+	`
+	work := filepath.Join(volume, "build")
+	c := &Cache{run: run}
+	_, err = c.runIsolatedBuildStep(t.Context(), stage, work, "/bin/sh", []string{"/bin/sh", "-c", script},
+		buildEnv(work, work), contract.EnvRequest{}, installerLock{})
+	if err != nil {
+		t.Fatalf("Git cache lock did not exclude a second open: %v", err)
+	}
+}
 
 func TestBuildVolumeAllowsGitPackCreation(t *testing.T) {
 	requireBuildVolume(t)
