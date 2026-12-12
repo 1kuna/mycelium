@@ -34,6 +34,12 @@ func statFields(pid int) ([]string, error) {
 	return f, nil
 }
 
+// A leader can exit via pthread_exit while its siblings still fork.
+// Field 20 counts the whole thread group, including the zombie leader.
+func deadThreadGroup(f []string) bool {
+	return (f[0] == "Z" || f[0] == "X") && f[17] == "1"
+}
+
 func procTable() ([]procInfo, error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
@@ -56,7 +62,7 @@ func procTable() ([]procInfo, error) {
 		ppid, _ := strconv.Atoi(f[1])
 		sid, _ := strconv.Atoi(f[3])
 		out = append(out, procInfo{pid: pid, ppid: ppid, sid: sid, birth: f[19],
-			zombie: f[0] == "Z" || f[0] == "X", stopped: f[0] == "T"})
+			zombie: deadThreadGroup(f), stopped: f[0] == "T"})
 	}
 	return out, nil
 }
@@ -78,7 +84,7 @@ func sameProcess(pid int, birth string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if f[0] == "Z" || f[0] == "X" {
+	if deadThreadGroup(f) {
 		return false, nil
 	}
 	return birth == "" || f[19] == birth, nil

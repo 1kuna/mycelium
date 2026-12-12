@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -201,19 +202,39 @@ func TestCgroupOOMAttribution(t *testing.T) {
 		killed, atLimit bool
 	}{
 		{"host victim", "oom 0\noom_kill 1\n", true, false},
-		{"attempt cap", "oom 1\noom_kill 1\n", true, true},
-		{"group kill", "oom 1\noom_group_kill 1\n", true, true},
+		{"local allocation failure then host kill", "oom 1\noom_kill 1\noom_group_kill 0\n", true, false},
+		{"attempt cap", "oom 1\noom_kill 1\noom_group_kill 1\n", true, true},
+		{"group event without a victim", "oom 1\noom_group_kill 1\n", true, false},
 		{"allocation failed without a kill", "oom 1\noom_kill 0\n", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			g := &cgroupGroup{path: t.TempDir()}
+			plan := &plan{Dirs: contract.AttemptDirs{Root: t.TempDir()}, MemoryLimit: limit}
+			slice := t.TempDir()
+			g, err := newCgroup(slice, plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			outer := filepath.Join(slice, attemptCgroup(plan.Ref))
+			for _, dir := range []string{outer, g.path} {
+				// The fixture creates regular files where cgroupfs supplies controls.
+				control := filepath.Join(dir, "memory.oom.group")
+				if err := os.Chmod(control, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := os.ReadFile(control); err != nil || string(got) != "1" {
+					t.Fatalf("missing group kill boundary at %s: %q, %v", dir, got, err)
+				}
+			}
+			if filepath.Dir(g.path) != outer {
+				t.Fatal("memory limit shares the host kill boundary")
+			}
 			if err := os.WriteFile(filepath.Join(g.path, "memory.events"), []byte(tc.events), 0600); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.WriteFile(filepath.Join(g.path, "memory.peak"), []byte(strconv.Itoa(limit)), 0600); err != nil {
 				t.Fatal(err)
 			}
-			p := newProcess(nil, &plan{Dirs: contract.AttemptDirs{Root: t.TempDir()}, MemoryLimit: limit}, g, 0, "")
+			p := newProcess(nil, plan, g, 0, "")
 			p.watch(func() error { return nil })
 			exit := <-p.Done()
 			if exit.OOM != tc.killed || exit.MemoryLimitHit != tc.atLimit || exit.RAMPeak != limit {
@@ -354,6 +375,51 @@ func TestStoppedSubreaperWaitsForInFlightForks(t *testing.T) {
 	table[3].zombie = true
 	check(false)
 	check(true)
+}
+
+func TestSessionKillsForkingThreadsAfterLeaderExit(t *testing.T) {
+	// Keep one child at a time. Bound the fixture even on a broken drain.
+	s := spec(t, `exec python3 -c '
+import ctypes, os, threading, time
+def worker():
+    with open("pids", "w", buffering=1) as out:
+        print(os.getpid(), file=out)
+        for _ in range(100):
+            child = os.fork()
+            if not child:
+                time.sleep(.05)
+                os._exit(0)
+            print(child, file=out)
+            os.waitpid(child, 0)
+threading.Thread(target=worker).start()
+ctypes.CDLL(None).pthread_exit(None)
+'`)
+	s.Isolation = "unsandboxed"
+	p := start(t, New(Config{}), s)
+	path := filepath.Join(s.Dirs.Work, "pids")
+	waitFor(t, "zombie leader with a forking sibling", func() bool {
+		pids := readPids(t, path)
+		if len(pids) < 3 {
+			return false
+		}
+		f, err := statFields(pids[0])
+		return err == nil && f[0] == "Z" && f[17] != "1"
+	})
+	leader := readPids(t, path)[0]
+	if live, err := sameProcess(leader, ""); err != nil || !live {
+		t.Errorf("thread group considered dead: %v", err)
+	}
+	if err := p.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	waitExitOf(t, p, 5*time.Second)
+	for _, pid := range readPids(t, path) {
+		f, err := statFields(pid)
+		if err == syscall.ESRCH || err == nil && f[0] == "Z" && f[17] == "1" {
+			continue
+		}
+		t.Errorf("descendant %d survived session cleanup: %v, %v", pid, f, err)
+	}
 }
 
 // Force exactly one successor between each /proc listing and SIGSTOP. At
