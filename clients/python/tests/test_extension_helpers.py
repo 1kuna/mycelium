@@ -293,7 +293,7 @@ class ExtensionClientTests(unittest.TestCase):
 
     def test_run_failed_job_points_to_logs_and_never_downloads(self):
         client = Client(token="fixture")
-        with patch.object(client, "submit_and_wait", return_value={"id": "12345678abcdef", "state": "failed", "reason": "execution failed"}), \
+        with patch.object(client, "submit_and_wait", return_value={"id": "12345678abcdef", "state": "failed", "attempt": 1, "reason": "execution failed"}), \
              patch.object(client, "_download_ref") as download:
             with self.assertRaises(APIError) as caught:
                 client.run("example@1", inputs={}, outputs="results", project="demo", key="stable")
@@ -302,6 +302,15 @@ class ExtensionClientTests(unittest.TestCase):
             self.assertNotIn("HTTP", str(caught.exception))
             self.assertIn("myce logs 12345678", str(caught.exception))
             download.assert_not_called()
+
+    def test_run_before_launch_uses_terminal_action_without_traceback(self):
+        client = Client(token="fixture")
+        for state, action in (("failed", "use accepted upstream outputs"), ("cancelled", "check the producer"), ("failed", "")):
+            job = dict(id="consumer", state=state, attempt=0, reason=f"upstream {state}", next=action)
+            with patch.object(client, "submit_and_wait", return_value=job), self.assertRaises(APIError) as caught:
+                client.run("example@1", inputs={}, outputs="results", project="demo", key="stable")
+            self.assertIn(action or "myce status consumer", str(caught.exception))
+            self.assertNotIn("myce logs", str(caught.exception))
 
     def test_run_rejects_unsafe_paths(self):
         client = Client(token="fixture")

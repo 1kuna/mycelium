@@ -135,7 +135,8 @@ func compactJob(j contract.Job) contract.CompactJob {
 	}
 	switch {
 	case j.State.Terminal():
-		c.Since = j.FinishedAt
+		c.Since, c.Reason, c.Next = j.FinishedAt, j.Reason, j.Next
+		return c
 	case j.StartedAt != nil:
 		c.Since = j.StartedAt
 	case j.AssignedAt != nil:
@@ -147,7 +148,7 @@ func compactJob(j contract.Job) contract.CompactJob {
 	}
 	if j.Hold != nil {
 		c.Reason, c.Next = j.Hold.Summary(), j.Hold.Next
-	} else if j.State != contract.StateRunning && !j.State.Terminal() {
+	} else if j.State != contract.StateRunning {
 		c.Reason = j.Reason
 	}
 	return c

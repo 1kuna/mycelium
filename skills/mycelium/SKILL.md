@@ -76,6 +76,7 @@ Wait, attached runs, log followers, Python waits, extension checks and health sh
 
 - **Paused** work stays paused until `myce resume JOB_ID` or the pause expires. For `needs_you`, fix what `hold.detail` names and read `myce logs JOB_ID` before resuming.
 - **Queued** work is alive: keep its ID and key, resubmit nothing, and follow `hold.next` for `consumer` holds. For `mycelium`, wait for automatic action by `deadline`. Send `operator` holds to the operator with the job ID. Repeated macOS account repair failures need investigation and have no forecast.
+- **Upstream failure or cancellation** before launch: follow the job’s top-level `next` to recover the producer’s outputs if the work is still needed.
 - **Environment build failed** before the first attempt? Read the finding and installer exit in `myce status JOB_ID`, then the installer output in `myce logs JOB_ID` if logging is enabled.
 - **Failed** work: do the `next:` line `myce status JOB_ID` prints. A launch refused for a cause in your job (save, input, lock, working folder) fails it. With logging enabled, the log ends `mycelium: launch refused (CODE): ERROR`.
 

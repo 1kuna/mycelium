@@ -570,7 +570,8 @@ func (q *Queue) record(j *store.Job) contract.Job {
 	if j.Parent != "" {
 		out.Batch = &contract.BatchState{Parent: j.Parent, Pieces: []contract.FanOutPiece{{Key: j.Piece}}, Concurrency: 1}
 	}
-	if j.Diagnostic == "give_up_at_reached" || len(j.PieceHolds) > 0 {
+	if j.Diagnostic == "give_up_at_reached" || len(j.PieceHolds) > 0 ||
+		j.Diagnostic == "upstream_failed" || j.Diagnostic == "upstream_cancelled" || j.Diagnostic == contract.CodeResultExpired {
 		out.Next = out.FailureAction()
 	}
 	return out

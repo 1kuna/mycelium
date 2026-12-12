@@ -301,7 +301,9 @@ def _wait_notice(job: Mapping[str, Any]) -> str:
 
 def _failure_message(job):
     short = job["id"][:8]
-    advice = _wait_notice(job) or f"run myce logs {short} for the traceback"
+    advice = _wait_notice(job) or job.get("next")
+    if not advice:
+        advice = f"run myce logs {short} for the traceback" if job.get("attempt") else f"check myce status {short} for recovery"
     return f"job {short} {job['state']}: {job.get('reason', '')}; {advice}"
 
 
@@ -823,7 +825,7 @@ class Client:
         """Upload, submit/wait by key, and download the extension's declared outputs.
 
         Retry identical inputs/extension/project/class/key after a lost response.
-        Returns the accepted job; failures include a short-ID log command.
+        Returns the accepted job; failures include recovery guidance.
         """
         if not extension or not key or not project or not str(outputs):
             raise ValueError("run requires extension, outputs directory, key and project")

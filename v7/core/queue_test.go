@@ -629,6 +629,11 @@ func TestUpstreamFailureAndCancellationReachConsumers(t *testing.T) {
 	if got := e.job(cj2.ID); got.State != contract.StateCancelled {
 		t.Fatalf("consumer of cancelled producer: %s", got.State)
 	}
+	for _, id := range []string{cj.ID, cj2.ID} {
+		if got := e.job(id); got.Attempt != 0 || !strings.Contains(got.Next, "accepted outputs") {
+			t.Errorf("%s before launch: attempt %d, next %q", got.DiagnosticCode, got.Attempt, got.Next)
+		}
+	}
 
 	// A production stage submitted after its producer failed or was
 	// cancelled settles in the same write, as r6.77's did, and stays settled
@@ -1106,6 +1111,28 @@ func TestGiveUpUpstreamAndMixedPieceHolds(t *testing.T) {
 	for _, row := range batch.Jobs {
 		if row.Next != events[row.ID].Next || e.job(row.ID).Next != row.Next {
 			t.Errorf("recovery differs across wait, completion and status: %+v", row)
+		}
+	}
+	srv := httptest.NewServer(api.Handler(e.q, e.blobs, api.Options{Token: "fixture"}))
+	defer srv.Close()
+	c, err := client.New(client.Config{Queue: srv.URL, Token: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{"detail=full", "jobs=all"} {
+		var history contract.CompactStatus
+		if err := c.Call(e.ctx, "GET", "/api/status?"+query, nil, &history); err != nil {
+			t.Fatal(err)
+		}
+		for _, job := range batch.Jobs {
+			i := slices.IndexFunc(history.Jobs, func(row contract.CompactJob) bool { return row.ID == job.ID })
+			if i < 0 {
+				t.Fatalf("%s missing %s", query, job.ID)
+			}
+			row := history.Jobs[i]
+			if row.Reason != job.Reason || row.Next != job.Next || !reflect.DeepEqual(row.Hold, job.Hold) || !reflect.DeepEqual(row.PieceHolds, job.PieceHolds) {
+				t.Errorf("%s history: %+v, want terminal wait %+v", query, row, job)
+			}
 		}
 	}
 }
