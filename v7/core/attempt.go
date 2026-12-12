@@ -176,6 +176,14 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		wait[a.Machine] = w.now.Add(contract.EnvironmentRetryDelay)
 		j.EnvironmentHeadroomUntil = wait
 		q.requeue(w, j, cmp.Or(cause.Reason, causeText(cause)))
+	case outcome == contract.OutcomeHostFault && a.Phase == contract.PhaseRefused && opaqueLaunchRefusal(cause):
+		j.Cause = cause
+		recordRefusal(j, a.Machine)
+		if recordLoss(j) {
+			q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "infrastructure retries exhausted after "+causeText(cause))
+			return
+		}
+		q.requeue(w, j, "launch refused: "+causeText(cause))
 	case outcome == contract.OutcomeHostFault && a.StartedAt != nil:
 		j.Cause = cause
 		if recordLoss(j) {
@@ -197,6 +205,15 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		}
 		q.requeue(w, j, string(outcome)+": "+causeText(cause))
 	}
+}
+
+// These codes have no preflight capable of proving whether the route is
+// still unsafe. Prefer other hosts and enforce the normal retry budget.
+// Older workers reported job search grants as host faults. Only the new
+// job-class report establishes a submitter-owned failure.
+func opaqueLaunchRefusal(cause *contract.Cause) bool {
+	return cause != nil && (cause.Code == "launch_failed" || cause.Code == "attempt_dirs" ||
+		cause.Code == "custody_unwritable" || cause.Code == contract.CauseDarwinJobSearchGrant)
 }
 
 func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, cause *contract.Cause) {

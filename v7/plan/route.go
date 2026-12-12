@@ -29,7 +29,7 @@ type route struct {
 	wholeDev    bool
 	wholeHost   bool
 	cands       []*device // cards it may use, in ID order
-	ruled       string    // the machine can never run this variant: why
+	ruled       string    // the machine cannot run this variant: why
 	block       *contract.Reason
 	devices     []string // its cards now, or at its earliest start
 	fits        bool
@@ -217,6 +217,11 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 			}
 		}
 		r.cands = m.uncontestedFirst(j, r.cands)
+	}
+	if fault := m.v.Inventory.PlainJobFault(*v); fault != "" {
+		reason := p.reason(contract.ReasonDarwinPlainJobIsolation, m.v.ID, nil, fault)
+		r.block = &reason
+		return r
 	}
 	if m.block != nil {
 		r.block = m.block

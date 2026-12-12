@@ -471,9 +471,6 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 			}
 		}
 		q.endAttempt(w, wa, outcome, r.Cause, nil)
-		if outcome == contract.OutcomeHostFault && r.Cause != nil && deterministic[r.Cause.Code] {
-			q.refused(w, w.job(a.Ref.Job), a.Machine, r.Cause)
-		}
 		q.afterRelease(w, a.Ref.Job)
 		return &contract.Directive{Ref: a.Ref, Action: contract.ActRelease}, false
 	case contract.PhaseReleased:
@@ -636,6 +633,13 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 		id := store.AttemptID(d.Ref)
 		a := w.attemptOr(id)
 		if !a.Executable() || !a.Live() {
+			continue
+		}
+		if fault := inv.PlainJobFault(d.Launch.Variant); a.Unsent && fault != "" {
+			wa := w.attempt(id)
+			wa.Released = true
+			q.endAttempt(w, wa, contract.OutcomeHostFault,
+				&contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseDarwinPlainJobIsolation, Reason: fault}, nil)
 			continue
 		}
 		if !allowsEnvironment(&inv, d.Launch.Variant) {
@@ -1040,44 +1044,6 @@ func (q *Queue) interruption(m *machine) time.Duration {
 var placementState = map[string]bool{
 	"device_busy": true, "device_unavailable": true, contract.CauseDarwinJobAccountUnavailable: true,
 	contract.CauseEnvironmentNotReady: true,
-}
-
-// deterministic are the launch refusals a rerun on the same machine meets
-// again. Environment builds use typed recipe faults or the infrastructure
-// budget instead.
-var deterministic = map[string]bool{"launch_failed": true, "attempt_dirs": true, "custody_unwritable": true}
-
-// refused records a deterministic launch refusal. A machine that refused
-// the job twice running can't run it; once that holds on every machine that
-// can, the job fails with that finding instead of being granted again on
-// every pass (spec 2.4, item 10).
-func (q *Queue) refused(w *txn, j *store.Job, machine string, cause *contract.Cause) {
-	if j == nil || j.State.Terminal() || j.CancelledAt != nil {
-		return
-	}
-	recordRefusal(j, machine)
-	compatible := 0
-	for id, m := range q.machines {
-		if !slices.ContainsFunc(q.variants[j.ID], func(v contract.Variant) bool {
-			lane, ok := m.rec.Inventory.Lane(v.Target)
-			return ok && lane.Allows(v)
-		}) {
-			continue
-		}
-		if j.Refused[id] < 2 {
-			return
-		}
-		compatible++
-	}
-	if compatible > 0 {
-		j.Cause = cause
-		detail := cause.Code
-		if cause.Reason != "" {
-			detail = cause.Reason
-		}
-		q.finish(w, j, contract.StateFailed, cause.Code,
-			"every machine that can run this job refused its launch twice ("+detail+"). Check the job's logs, fix the cause, and resubmit.")
-	}
 }
 
 // retainProgress keeps an attempt's newest application progress report

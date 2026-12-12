@@ -66,6 +66,7 @@ type Inventory struct {
 
 	DarwinJobSlots      int                 `json:"darwin_job_slots,omitempty"` // provisioned plain-job accounts
 	DarwinJobRetirement DarwinJobRetirement `json:"darwin_job_retirement,omitzero"`
+	DarwinPlainJobFault string              `json:"darwin_plain_job_fault,omitempty"` // why the worker withheld plain-job capacity
 }
 
 // DarwinJobRetirement describes permanently retired slot UIDs and what
@@ -83,6 +84,16 @@ type DarwinUnmeasuredResidue struct {
 	LaunchServices int `json:"launch_services,omitempty"`
 	MetalTemp      int `json:"metal_temp,omitempty"`
 	MetalCache     int `json:"metal_cache,omitempty"`
+}
+
+// PlainJobFault reports an isolation fault only for routes that would use a macOS job UID.
+func (i Inventory) PlainJobFault(v Variant) string {
+	if i.DarwinPlainJobFault != "" && v.Extension == "" && (v.Isolation == "" || v.Isolation == "unsandboxed") {
+		if lane, ok := i.Lane(v.Target); ok && lane.Kind.OS == "darwin" {
+			return i.DarwinPlainJobFault
+		}
+	}
+	return ""
 }
 
 // ExecutionLane qualifies targets under one machine's physical ledger.

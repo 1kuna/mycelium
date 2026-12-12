@@ -76,6 +76,10 @@ what happened in words.
   generic build failure is the machine's: the job runs again elsewhere with no
   waiting period. A missing or invalid save (`checkpoint_floor_missing`),
   input, source, lock or working folder is the job's: it ends `failed`.
+  `darwin_plain_job_isolation` withdraws the worker's plain macOS capacity.
+  The job can run on another eligible worker or wait for the host operator
+  to repair the layout. A job input that needs an unsafe search grant fails
+  with `darwin_job_search_grant`. Fix the input and resubmit.
 - **Your command's exit:** `exit_code`, and any `keep_on_failure` files
   ([results](results.md#keep-files-on-failure)).
 

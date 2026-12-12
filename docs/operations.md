@@ -356,6 +356,22 @@ next hourly pass. Turn offers back on with `myce host on HOST` after both
 checks pass. New environments receive the ACL before publication. Personal
 workers keep Seatbelt.
 
+If a shared grant overlaps worker storage or could expose it through search,
+the worker reports `darwin_plain_job_fault` in inventory and stops taking plain
+jobs. Repair the protected path's permissions. The worker probes its layout in
+the background and restores plain-job capacity after a successful check. If
+the probe times out, the worker withdraws plain-job capacity and continues
+reporting custody. Queued jobs can run elsewhere while capacity is withdrawn.
+An unsafe grant needed only by a job input fails that job with
+`darwin_job_search_grant`. Confirm a fresh inventory without the fault before
+qualifying plain jobs again.
+
+During a queue-first upgrade, an older worker may report an unclassified
+`launch_failed` or a host-class `darwin_job_search_grant`. The queue handles
+these as infrastructure failures under the usual retry budget. The updated
+worker reports an input refusal as a job fault and a layout refusal through
+inventory.
+
 The worker proves the attempt's processes have exited, revokes its grant to
 the attempt directory, and wipes its home, temp and Darwin per-user caches.
 The helper tears down the UID's launchd domain and allows up to ten seconds

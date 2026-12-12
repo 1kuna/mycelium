@@ -316,6 +316,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	}
 	home, _ := os.UserHomeDir()
 	environments := filepath.Join(n.CacheRoot, "environments")
+	inputs := filepath.Join(n.CacheRoot, "inputs")
 	projectWheels := env.ProjectWheelCache(environments)
 	if err := os.MkdirAll(projectWheels, 0700); err != nil {
 		return err
@@ -325,7 +326,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		hidden, credentials := hiddenPaths(home, n)
 		runner = runtime.New(runtime.Config{StateRoot: n.StateRoot, Installed: cfg.Installed && !n.Personal, Slice: n.Slice, Hide: hidden, Credentials: credentials,
 			PublicImages: env.PublicImageRoot(environments), PrivateWheelCache: projectWheels, EnvironmentCache: environments, BuildDataRoot: n.CacheRoot,
-			EnvironmentEntryParents: env.EnvironmentEntryParents(environments)})
+			EnvironmentEntryParents: env.EnvironmentEntryParents(environments), InputCache: inputs})
 	}
 	sweeper := files.NewSweeper()
 	var getProjectWheel func(context.Context, string, contract.FileRef, string) error
@@ -334,7 +335,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	}); ok {
 		getProjectWheel = transfer.GetProjectWheel
 	}
-	stager := files.NewStager(filepath.Join(n.CacheRoot, "inputs"), n.NASRoot, cfg.Transfer, sweeper,
+	stager := files.NewStager(inputs, n.NASRoot, cfg.Transfer, sweeper,
 		files.WithHub("", filepath.Join(home, ".config", "myce", "secrets", "hf_token"), nil)) // r6.77's worker-local secret
 	return worker.Run(ctx, worker.Config{
 		Node: n, API: cfg.API, Runner: runner, Prober: cfg.Prober,

@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"os/user"
@@ -758,9 +759,274 @@ func TestDarwinJobGrantsRejectProtectedPaths(t *testing.T) {
 		}
 		// There is no job account or writable directory. A first ACL
 		// mutation would fail with a different error.
-		if err := (darwinHost{}).prepJobDirectories(p, nil); err == nil || !strings.Contains(err.Error(), "grant overlaps protected worker storage") {
+		var fault *contract.CauseError
+		if err := (darwinHost{}).prepJobDirectories(p, nil); !errors.As(err, &fault) || !strings.Contains(fault.Cause.Reason, "grant overlaps protected worker storage") {
 			t.Fatalf("expected preflight refusal for %q: %v", read, err)
 		}
+	}
+}
+
+func TestDarwinDirectGrantOverlap(t *testing.T) {
+	state, readRoot := darwinTestRoot(t), darwinTestRoot(t)
+	secret := filepath.Join(readRoot, "credential")
+	if err := os.WriteFile(secret, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Installed: true, StateRoot: state, Credentials: []string{secret}}
+	r := New(cfg).(*Runner)
+	const overlap = "plain macOS job grant overlaps protected worker storage"
+	t.Run("configured root", func(t *testing.T) {
+		if got := r.DarwinPlainJobFault([]string{readRoot}); got != overlap {
+			t.Errorf("self-check missed the host overlap: %q", got)
+		}
+		s := spec(t, "")
+		s.ReadRoots = []string{readRoot}
+		p, err := buildPlan(s, cfg, r.exe, r.host.renumbers)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = r.host.(darwinHost).prepJobDirectories(p, nil)
+		var fault *contract.CauseError
+		if !errors.As(err, &fault) || fault.Cause.Class != "host" || fault.Cause.Code != contract.CauseDarwinPlainJobIsolation || fault.Cause.Reason != overlap {
+			t.Errorf("want typed host overlap, got %v", err)
+		}
+		if got := r.DarwinPlainJobFault(nil); got != overlap {
+			t.Errorf("self-check forgot the overlapping path found at launch: %q", got)
+		}
+	})
+	t.Run("job input", func(t *testing.T) {
+		s := spec(t, "")
+		s.InputPaths = []string{readRoot}
+		p, err := buildPlan(s, cfg, r.exe, r.host.renumbers)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = r.host.(darwinHost).prepJobDirectories(p, nil)
+		var fault *contract.CauseError
+		if !errors.As(err, &fault) || fault.Cause.Class != "job" || fault.Cause.Code != contract.CauseDarwinJobSearchGrant {
+			t.Errorf("want typed input overlap, got %v", err)
+		}
+	})
+	if err := os.Rename(readRoot, filepath.Join(state, "retired-read-root")); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.DarwinPlainJobFault([]string{readRoot}); got != "" {
+		t.Fatalf("repaired direct grant still withheld: %q", got)
+	}
+}
+
+func TestDarwinSearchGrantsAcceptPrivateDirectoryWithDenyOnlyACL(t *testing.T) {
+	shared := t.TempDir()
+	private := filepath.Join(shared, "private-cache")
+	if err := os.Mkdir(private, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := darwinACL(private, "group:everyone deny write,file_inherit,directory_inherit", false); err != nil {
+		t.Fatal(err)
+	}
+	grants, err := darwinSearchGrants([]string{filepath.Join(shared, "launcher")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := darwinCheckSearchGrants(grants, []string{private}); err != nil {
+		t.Fatalf("deny-only ACL cannot add access: %v", err)
+	}
+	if err := darwinACL(private, "group:everyone allow search", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := darwinCheckSearchGrants(grants, []string{private}); err == nil {
+		t.Fatal("a search ACE can expose a private cache's entries")
+	}
+}
+
+func TestDarwinSearchGrantsAcceptHealthyWorkerTree(t *testing.T) {
+	worker := darwinTestRoot(t)
+	cacheRoot := filepath.Join(worker, "cache")
+	if err := os.Mkdir(cacheRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := darwinACL(cacheRoot, "group:everyone deny write,file_inherit,directory_inherit", false); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(cacheRoot, "project-wheels")
+	if err := os.Mkdir(cache, 0700); err != nil {
+		t.Fatal(err)
+	}
+	hidden := []string{cache, filepath.Join(worker, "config.json"), filepath.Join(worker, "credential")}
+	for _, path := range hidden[1:] {
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	grants, err := darwinSearchGrants([]string{filepath.Join(worker, "launcher")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range append(hidden, filepath.Join(worker, "missing")) {
+		if err := darwinCheckSearchGrants(grants, []string{path}); err != nil {
+			t.Errorf("healthy %s failed preflight: %v", filepath.Base(path), err)
+		}
+	}
+}
+
+func TestDarwinACLRejectsReplacementInode(t *testing.T) {
+	path := filepath.Join(darwinTestRoot(t), "credential")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := darwinACL(path, "group:everyone deny write", false); err != nil {
+		t.Fatal(err)
+	}
+	if darwinACLCannotGrant(path, info) {
+		t.Fatal("a deny-only ACL on another inode cannot prove the original stat's privacy")
+	}
+}
+
+func TestDarwinLaunchClassifiesUnsafeInputSearch(t *testing.T) {
+	cache := darwinTestRoot(t)
+	shared := filepath.Join(cache, "job-input")
+	if err := os.Mkdir(shared, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// The hidden file depends on this private parent. Only this job needs
+	// the parent searched so it can access its staged input.
+	protected, input := filepath.Join(shared, "credential"), filepath.Join(shared, "input")
+	for _, path := range []string{protected, input} {
+		if err := os.WriteFile(path, nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := buildPlan(spec(t, ""), Config{Credentials: []string{protected}}, "/bin/true", func(bool) bool { return false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Policy.InputPaths = []string{input}
+	// A refusal must occur before the pool or any ACL mutation is needed.
+	err = (darwinHost{inputCache: cache}).prepJobDirectories(p, nil)
+	var fault *contract.CauseError
+	if !errors.As(err, &fault) || fault.Cause.Code != contract.CauseDarwinJobSearchGrant || fault.Cause.Class != "job" {
+		t.Fatalf("expected a job-owned input search refusal, got %#v (%v)", fault, err)
+	}
+}
+
+func TestDarwinPlainJobLayoutSelfCheck(t *testing.T) {
+	for _, sharedCache := range []bool{true, false} {
+		t.Run(fmt.Sprintf("common input cache=%t", sharedCache), func(t *testing.T) {
+			state := darwinTestRoot(t)
+			storage := darwinTestRoot(t)
+			protected, data := filepath.Join(storage, "credential"), filepath.Join(storage, "data")
+			if err := os.WriteFile(protected, nil, 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(data, 0700); err != nil {
+				t.Fatal(err)
+			}
+			cfg := Config{Installed: true, StateRoot: state, Credentials: []string{protected}}
+			if sharedCache {
+				cfg.InputCache = storage
+			}
+			r := New(cfg).(*Runner)
+			if err := r.init(); err != nil {
+				t.Fatal(err)
+			}
+			const faultReason = "plain macOS job search grant could expose protected worker storage"
+			if before := r.DarwinPlainJobFault(nil); sharedCache && before != faultReason {
+				t.Fatalf("fresh worker advertised a known unsafe cache: %q", before)
+			} else if !sharedCache && before != "" {
+				t.Fatalf("healthy baseline refused: %q", before)
+			}
+			s := spec(t, "")
+			if sharedCache {
+				s.InputPaths = []string{data}
+			} else {
+				// A worker-managed activation adds a read root at launch.
+				s.ReadRoots = []string{data}
+			}
+			p, err := buildPlan(s, cfg, r.exe, r.host.renumbers)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = r.host.(darwinHost).prepJobDirectories(p, nil)
+			var fault *contract.CauseError
+			if !errors.As(err, &fault) || fault.Cause.Code != contract.CauseDarwinPlainJobIsolation ||
+				fault.Cause.Class != "host" || fault.Cause.Reason != faultReason {
+				t.Fatalf("expected typed host refusal, got %#v (%v)", fault, err)
+			}
+			if got := r.DarwinPlainJobFault(nil); got != faultReason {
+				t.Fatalf("worker advertised the still-unsafe layout: %q", got)
+			}
+			if err := os.Chmod(protected, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if got := r.DarwinPlainJobFault(nil); got != "" {
+				t.Fatalf("corrected layout did not pass: %q", got)
+			}
+		})
+	}
+}
+
+func TestDarwinSearchGrantsRejectAlreadySearchableCredentials(t *testing.T) {
+	for _, acl := range []bool{false, true} {
+		name := "mode"
+		if acl {
+			name = "acl"
+		}
+		t.Run(name, func(t *testing.T) {
+			shared := darwinTestRoot(t)
+			if err := os.Chmod(shared, 0711); err != nil {
+				t.Fatal(err)
+			}
+			storage := filepath.Join(shared, "storage")
+			if err := os.Mkdir(storage, 0700); err != nil {
+				t.Fatal(err)
+			}
+			secret := filepath.Join(storage, "fixture-credential")
+			if err := os.WriteFile(secret, nil, 0644); err != nil {
+				t.Fatal(err)
+			}
+			if acl {
+				if err := darwinACL(storage, "group:everyone allow list,search", false); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.Chmod(storage, 0711); err != nil {
+				t.Fatal(err)
+			}
+			if err := darwinCheckSearchGrants(nil, []string{secret}); err == nil {
+				t.Fatal("pre-existing access to the credential passed preflight")
+			}
+		})
+	}
+}
+
+func TestDarwinInputSearchGrantDoesNotQuarantineHost(t *testing.T) {
+	storage := darwinTestRoot(t)
+	input := filepath.Join(storage, "input")
+	secret := filepath.Join(storage, "credential")
+	for _, name := range []string{input, secret} {
+		if err := os.WriteFile(name, nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := darwinTestSpec(t, "exit 0")
+	s.InputPaths = []string{input}
+	p, err := buildPlan(s, Config{Credentials: []string{secret}}, "/bin/true", func(bool) bool { return false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var refusal *contract.CauseError
+	err = (darwinHost{}).prepJobDirectories(p, nil)
+	if !errors.As(err, &refusal) || refusal.Cause.Code != contract.CauseDarwinJobSearchGrant {
+		t.Fatalf("an input-specific grant should only refuse this route: %v", err)
 	}
 }
 

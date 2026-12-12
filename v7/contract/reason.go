@@ -12,6 +12,11 @@ type Owner string
 // CauseDarwinJobAccountUnavailable reports a changed host capacity reading.
 const CauseDarwinJobAccountUnavailable = "darwin_job_account_unavailable"
 
+const CauseDarwinPlainJobIsolation = "darwin_plain_job_isolation"
+
+// CauseDarwinJobSearchGrant rejects an unsafe traversal grant required by a job input.
+const CauseDarwinJobSearchGrant = "darwin_job_search_grant"
+
 const (
 	OwnerYou          Owner = "you"           // the submitter
 	OwnerMachineOwner Owner = "machine_owner" // a personal or shared host's owner
@@ -38,14 +43,15 @@ const (
 	ReasonMemoryReading = "waiting_for_memory_reading" // a fitting route needs a current memory sample. By: control window.
 
 	// Owned by someone else: Next names their action.
-	ReasonPaused             = "paused"              // you: myce resume
-	ReasonNeedsYou           = "needs_you"           // you: fix spec, inputs, lock or recipe (Detail says which)
-	ReasonCantRunAnywhere    = "cant_run_anywhere"   // you: every machine rules it out; add a variant or relax a requirement
-	ReasonMachineOff         = "machine_off"         // operator: host or device maintenance / off-limits
-	ReasonCustodyUnconfirmed = "custody_unconfirmed" // operator: a past reservation lacks exact release evidence
-	ReasonOwnerBusy          = "owner_busy"          // machine_owner: lending off or owner pressure
-	ReasonProjectLimit       = "project_limit"       // policy_owner: project limit or fan-out concurrency
-	ReasonStorageDown        = "storage_unavailable" // operator: a declared NAS root is unreachable
+	ReasonPaused                  = "paused"                     // you: myce resume
+	ReasonNeedsYou                = "needs_you"                  // you: fix spec, inputs, lock or recipe (Detail says which)
+	ReasonCantRunAnywhere         = "cant_run_anywhere"          // you: every machine rules it out; add a variant or relax a requirement
+	ReasonDarwinPlainJobIsolation = CauseDarwinPlainJobIsolation // operator: the worker withdrew plain job capacity
+	ReasonMachineOff              = "machine_off"                // operator: host or device maintenance / off-limits
+	ReasonCustodyUnconfirmed      = "custody_unconfirmed"        // operator: a past reservation lacks exact release evidence
+	ReasonOwnerBusy               = "owner_busy"                 // machine_owner: lending off or owner pressure
+	ReasonProjectLimit            = "project_limit"              // policy_owner: project limit or fan-out concurrency
+	ReasonStorageDown             = "storage_unavailable"        // operator: a declared NAS root is unreachable
 )
 
 var reasonOwners = map[string]Owner{
@@ -53,7 +59,7 @@ var reasonOwners = map[string]Owner{
 	ReasonFasterElsewhere: OwnerMycelium, ReasonPreparing: OwnerMycelium, ReasonReleasing: OwnerMycelium,
 	ReasonMachineSilent: OwnerMycelium, ReasonMemoryReading: OwnerMycelium, ReasonRetrying: OwnerMycelium, ReasonUpstream: OwnerMycelium,
 	ReasonPaused: OwnerYou, ReasonNeedsYou: OwnerYou, ReasonCantRunAnywhere: OwnerYou,
-	ReasonMachineOff: OwnerOperator, ReasonCustodyUnconfirmed: OwnerOperator, ReasonOwnerBusy: OwnerMachineOwner,
+	ReasonMachineOff: OwnerOperator, ReasonDarwinPlainJobIsolation: OwnerOperator, ReasonCustodyUnconfirmed: OwnerOperator, ReasonOwnerBusy: OwnerMachineOwner,
 	ReasonProjectLimit: OwnerPolicy, ReasonStorageDown: OwnerOperator,
 }
 

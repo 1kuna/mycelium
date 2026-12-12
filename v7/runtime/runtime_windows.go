@@ -30,6 +30,7 @@ type Config struct {
 	PrivateWheelCache       string
 	BuildDataRoot           string
 	EnvironmentCache        string
+	InputCache              string
 	EnvironmentEntryParents []string
 	Launcher                string
 	Hide                    []string

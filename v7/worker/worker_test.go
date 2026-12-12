@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -285,6 +286,132 @@ func TestRefusedBuildWaitsForHostHeadroom(t *testing.T) {
 
 // A launch the worker can't make is reported refused with a cause and
 // cleaned after the queue releases it.
+func TestPlainJobIsolationRefusalWithheldInInventory(t *testing.T) {
+	for _, repaired := range []bool{false, true} {
+		t.Run(fmt.Sprintf("repaired before refusal check-in=%t", repaired), func(t *testing.T) {
+			h := newHarness(t)
+			reason := "plain macOS job search grant could expose protected worker storage"
+			var layoutFault atomic.Pointer[string]
+			if !repaired {
+				layoutFault.Store(&reason)
+			}
+			h.w.cfg.Runner = &plainLayoutTestRunner{Runner: h.runner, probe: func() string {
+				if fault := layoutFault.Load(); fault != nil {
+					return *fault
+				}
+				return ""
+			}}
+			h.runner.startErr = &contract.CauseError{Cause: contract.Cause{
+				Operation: "launch", Class: "host", Code: contract.CauseDarwinPlainJobIsolation, Reason: reason,
+			}}
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+			h.cycle()
+			h.until(func() bool {
+				r, ok := h.report(ref1)
+				return ok && r.Phase == contract.PhaseRefused
+			}, false)
+			r, _ := h.report(ref1)
+			if r.Cause == nil || r.Cause.Code != contract.CauseDarwinPlainJobIsolation || r.Cause.Reason != reason {
+				t.Fatalf("check-in lost the typed refusal: %+v", r)
+			}
+			if !repaired {
+				h.api.mu.Lock()
+				advertised := slices.ContainsFunc(h.api.checkins, func(c contract.Checkin) bool {
+					return c.Inventory != nil && c.Inventory.DarwinPlainJobFault == reason
+				})
+				h.api.mu.Unlock()
+				if !advertised {
+					t.Fatal("worker did not advertise the host fault")
+				}
+				layoutFault.Store(nil)
+			}
+			h.until(func() bool {
+				h.w.mu.Lock()
+				defer h.w.mu.Unlock()
+				return wInventorySentHealthy(h.w)
+			}, false)
+		})
+	}
+}
+
+func TestStalledPlainJobProbeKeepsCheckinsReportingCustody(t *testing.T) {
+	h := newHarness(t)
+	entered, release, fresh := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	unblock, verify := sync.OnceFunc(func() { close(release) }), sync.OnceFunc(func() { close(fresh) })
+	defer unblock()
+	defer verify()
+	var probes atomic.Int32
+	h.w.cfg.Runner = &plainLayoutTestRunner{Runner: h.runner, probe: func() string {
+		if probes.Add(1) == 1 {
+			close(entered)
+			<-release
+		} else {
+			<-fresh
+		}
+		return ""
+	}}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	done := make(chan struct{})
+	go func() {
+		h.cycle()
+		close(done)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("layout probe never began")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("a stalled layout probe blocked the heartbeat")
+	}
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	h.clock.Advance(10 * time.Second)
+	h.until(func() bool {
+		inv := h.api.last().Inventory
+		return inv != nil && inv.DarwinPlainJobFault == "macOS plain-job layout probe timed out"
+	}, false)
+	r, ok := h.report(ref1)
+	if !ok || r.Phase != contract.PhaseRunning {
+		t.Fatalf("heartbeat lost running attempt during the stalled probe: %+v", r)
+	}
+	if got := probes.Load(); got != 1 {
+		t.Fatalf("started %d probes while the first was still blocked", got)
+	}
+	unblock()
+	h.until(func() bool { return probes.Load() == 2 }, false)
+	h.w.mu.Lock()
+	fault := h.w.inventory.DarwinPlainJobFault
+	h.w.mu.Unlock()
+	if fault != "macOS plain-job layout probe timed out" {
+		t.Fatalf("a late result restored capacity before a fresh check: %q", fault)
+	}
+	verify()
+	h.until(func() bool {
+		h.w.mu.Lock()
+		defer h.w.mu.Unlock()
+		return wInventorySentHealthy(h.w)
+	}, false)
+}
+
+func wInventorySentHealthy(w *worker) bool {
+	return w.sentInv && w.inventory.DarwinPlainJobFault == "" && w.darwinPlainRefusal == nil
+}
+
+type plainLayoutTestRunner struct {
+	contract.Runner
+	probe func() string
+}
+
+func (r *plainLayoutTestRunner) DarwinJobSlots() (int, []contract.AttemptRef) {
+	return 1, nil
+}
+
+func (r *plainLayoutTestRunner) DarwinPlainJobFault([]string) string {
+	return r.probe()
+}
+
 func TestRefusedLaunchReportsCause(t *testing.T) {
 	h := newHarness(t)
 	h.w.cfg.Stager = fakeStager{err: errors.New("disk full")}

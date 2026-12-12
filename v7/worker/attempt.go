@@ -283,6 +283,12 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	if res, stopped := w.interrupted(a); stopped {
 		return res
 	}
+	w.mu.Lock()
+	fault := w.inventory.PlainJobFault(l.Variant)
+	w.mu.Unlock()
+	if fault != "" {
+		return w.refuse(a, &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseDarwinPlainJobIsolation, Reason: fault}, nil)
+	}
 	devices, cause := w.devicesFor(a)
 	if cause != nil {
 		return w.refuse(a, cause, nil)
@@ -463,10 +469,31 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		w.startMu.Unlock()
 		return nil // the next process launches it again from its record
 	}
+	w.mu.Lock()
+	fault = w.inventory.PlainJobFault(l.Variant)
+	w.mu.Unlock()
+	if fault != "" {
+		w.startMu.Unlock()
+		return w.refuse(a, &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseDarwinPlainJobIsolation, Reason: fault}, errors.New(fault))
+	}
 	proc, err := w.cfg.Runner.Start(context.WithoutCancel(a.ctx), spec)
+	var launchCause *contract.Cause
+	if err != nil {
+		launchCause = causeOf(err, "launch_failed")
+		if launchCause.Code == contract.CauseDarwinPlainJobIsolation {
+			w.mu.Lock()
+			w.darwinPlainRefusal = launchCause
+			w.setDarwinPlainFaultLocked(launchCause.Reason)
+			w.mu.Unlock()
+			w.poke()
+		}
+		if launchCause.Code == contract.CauseDarwinPlainJobIsolation || launchCause.Code == contract.CauseDarwinJobSearchGrant {
+			err = errors.New(launchCause.Reason)
+		}
+	}
 	w.startMu.Unlock()
 	if err != nil {
-		return w.refuse(a, causeOf(err, "launch_failed"), err)
+		return w.refuse(a, launchCause, err)
 	}
 	w.mu.Lock()
 	a.proc, a.phase = proc, contract.PhaseRunning
@@ -490,6 +517,12 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	w.mu.Unlock()
 	w.poke()
 	return nil
+}
+
+func (w *worker) setDarwinPlainFaultLocked(reason string) {
+	if w.inventory.DarwinPlainJobFault != reason {
+		w.inventory.DarwinPlainJobFault, w.sentInv = reason, false
+	}
 }
 
 // checked ends an extension check job (Launch.CheckOnly) with the check's

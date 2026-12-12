@@ -63,6 +63,7 @@ type Config struct {
 	BuildDataRoot     string // worker data that an isolated build may never read
 	// EnvironmentCache is the worker-managed cache protected by Darwin ACLs.
 	EnvironmentCache string
+	InputCache       string // root of the worker-managed shared input and model cache
 	// EnvironmentEntryParents contain the published environment trees. The
 	// cache grants reads on each entry independently of a job launch.
 	EnvironmentEntryParents []string

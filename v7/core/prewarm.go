@@ -171,7 +171,7 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 		if slices.ContainsFunc(q.variants[id], func(v contract.Variant) bool {
 			v = v.ForInventory(m.Inventory)
 			missing := v.MissingBeforeGrant(j.Spec.WorkerData == contract.WorkerDataEphemeral, &mv, c.Ready)
-			return missing != nil && missing.Key == r.Key && allowsEnvironment(&m.Inventory, v) &&
+			return missing != nil && missing.Key == r.Key && m.Inventory.PlainJobFault(v) == "" && allowsEnvironment(&m.Inventory, v) &&
 				!slices.ContainsFunc(c.Sample.Disk, func(vol contract.DiskVolume) bool {
 					return vol.FreeBytes-vol.FloorBytes < missing.PreparationDisk(v.MinScratch)
 				})

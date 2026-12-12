@@ -128,6 +128,21 @@ type darwinSearchGrant struct {
 	info os.FileInfo
 }
 
+type darwinUnsafeJobGrant struct {
+	path   string
+	direct bool
+}
+
+func (err *darwinUnsafeJobGrant) Error() string {
+	if err.direct {
+		return "plain macOS job grant overlaps protected worker storage"
+	}
+	if err.path == "" {
+		return "plain macOS job lacks a private barrier for protected worker storage"
+	}
+	return "plain macOS job search grant could expose protected worker storage"
+}
+
 func darwinSearchGrants(paths []string) ([]darwinSearchGrant, error) {
 	seen := map[string]bool{}
 	var grants []darwinSearchGrant
@@ -146,78 +161,90 @@ func darwinSearchGrants(paths []string) ([]darwinSearchGrant, error) {
 	return grants, nil
 }
 
-// Search permission can expose a sibling whose own mode allows access.
-// Before changing any ACL, require a private node below the nearest parent
-// we would open. A mode alone doesn't tell us whether an existing ACL grants
-// access. ls -e lists ACL metadata without opening the file's data.
+// Every protected path needs a private node even when its ancestors require
+// no new search grants. An ACL on that node may deny additional rights.
 func darwinCheckSearchGrants(grants []darwinSearchGrant, hidden []string) error {
+protectedPaths:
 	for _, protected := range hidden {
-		if !slices.ContainsFunc(grants, func(g darwinSearchGrant) bool { return darwinContains(g.path, protected) }) {
-			continue
-		}
 		for path := protected; path != "/"; path = filepath.Dir(path) {
 			info, err := os.Stat(path)
 			if errors.Is(err, os.ErrNotExist) {
-				break // no credential at the configured path
+				continue protectedPaths // no credential at the configured path
 			}
 			if err != nil {
 				return err
 			}
-			if slices.ContainsFunc(grants, func(g darwinSearchGrant) bool { return os.SameFile(g.info, info) }) {
-				return errors.New("plain macOS job search grant could expose protected worker storage")
+			for _, grant := range grants {
+				if os.SameFile(grant.info, info) {
+					return &darwinUnsafeJobGrant{path: grant.path}
+				}
 			}
-			if info.Mode().Perm()&0077 == 0 && info.Sys().(*syscall.Stat_t).Uid < 1<<30 {
-				cmd := exec.Command("/bin/ls", "-dblne", path)
-				cmd.Env = []string{}
-				out, err := cmd.Output()
-				if err != nil {
-					return fmt.Errorf("check macOS credential ACL metadata: %w", err)
-				}
-				if strings.Count(string(out), "\n") == 1 {
-					break // ls prints each ACL entry on its own line
-				}
+			if info.Mode().Perm()&0077 == 0 && info.Sys().(*syscall.Stat_t).Uid < 1<<30 && darwinACLCannotGrant(path, info) {
+				continue protectedPaths
 			}
 		}
+		return &darwinUnsafeJobGrant{}
 	}
 	return nil
 }
 
-func darwinCheckJobGrants(p *plan, read []string) error {
-	for _, path := range append(slices.Concat(p.Policy.Write, read, p.Policy.ReadOnly), canonical(planPath(p.Dirs.Root))) {
-		for _, hidden := range p.Policy.Hide {
-			if darwinContains(path, hidden) || darwinContains(hidden, path) {
-				return errors.New("plain macOS job grant overlaps protected worker storage")
+func darwinCheckPlainJobGrants(hidden, direct, searchPaths []string) ([]darwinSearchGrant, error) {
+	for _, path := range direct {
+		for _, protected := range hidden {
+			if darwinContains(path, protected) || darwinContains(protected, path) {
+				return nil, &darwinUnsafeJobGrant{path: path, direct: true}
 			}
 		}
 	}
-	for _, dir := range p.Policy.Write {
-		if darwinContains(dir, canonical(p.Dirs.Root)) {
-			return errors.New("plain macOS job write grant overlaps the attempt's control files")
-		}
+	search, err := darwinSearchGrants(searchPaths)
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	if err := darwinCheckSearchGrants(search, hidden); err != nil {
+		return nil, err
+	}
+	return search, nil
 }
 
 func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 	shared := "group:" + darwinJobGroup
 	read := " allow read,execute,readattr,readextattr,readsecurity"
-	paths := append(slices.Clone(p.Policy.InputPaths), canonical(p.Exe))
+	attemptRoot, exe := canonical(p.Dirs.Root), canonical(p.Exe)
+	planFile := canonical(planPath(attemptRoot))
+	paths := append(slices.Clone(p.Policy.InputPaths), exe)
+	sharedPaths := []string{exe, planFile}
 	for _, path := range p.Policy.Read {
 		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 			continue // optional toolchains and operator read roots
 		}
 		paths = append(paths, path)
+		if !within(attemptRoot, path) {
+			sharedPaths = append(sharedPaths, path)
+		}
+	}
+	sharedDirect := slices.Clone(sharedPaths)
+	for _, path := range p.Policy.ReadOnly {
+		if !within(attemptRoot, path) {
+			sharedDirect = append(sharedDirect, path)
+		}
+	}
+	// The common cache ancestry belongs to the host. A deeper search
+	// grant used solely by this input remains job-specific.
+	if h.inputCache != "" && slices.ContainsFunc(p.Policy.InputPaths, func(path string) bool {
+		return darwinContains(h.inputCache, filepath.Dir(path))
+	}) {
+		sharedPaths = append(sharedPaths, filepath.Join(h.inputCache, ".myce-probe"))
 	}
 	readPaths := compact(paths)
-	if err := darwinCheckJobGrants(p, readPaths); err != nil {
-		return err
-	}
-	search, err := darwinSearchGrants(append(slices.Clone(readPaths), canonical(planPath(p.Dirs.Root))))
+	direct := append(slices.Concat(sharedDirect, p.Policy.Write, readPaths, p.Policy.ReadOnly), planFile)
+	search, err := darwinCheckPlainJobGrants(p.Policy.Hide, direct, append(slices.Clone(readPaths), planFile))
 	if err != nil {
-		return err
+		return h.classifyPlainJobGrant(err, sharedDirect, sharedPaths)
 	}
-	if err := darwinCheckSearchGrants(search, p.Policy.Hide); err != nil {
-		return err
+	for _, path := range p.Policy.Write {
+		if darwinContains(path, attemptRoot) {
+			return errors.New("plain macOS job write grant overlaps the attempt's control files")
+		}
 	}
 	if err := pool.acquire(p); err != nil {
 		return err

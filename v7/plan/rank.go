@@ -64,21 +64,22 @@ func below(a, b rankKey) bool {
 // reasonText holds each code's clearing condition and the owner's next
 // action. Codes and owners are fixed by the contract.
 var reasonText = map[string][2]string{
-	contract.ReasonStarting:           {"the worker reports the attempt started", "nothing: Mycelium launches it"},
-	contract.ReasonWaitingForRoom:     {"its room frees at its earliest start", "nothing: its fence holds the room"},
-	contract.ReasonBehindHigher:       {"the higher-ranked job ahead of it starts", "nothing: it follows in rank order"},
-	contract.ReasonFasterElsewhere:    {"the faster route opens", "nothing: the faster route is expected to finish it first"},
-	contract.ReasonPreparing:          {"its staging, environment build and check finish", "nothing: Mycelium prepares it"},
-	contract.ReasonReleasing:          {"the stopped attempts release exactly", "nothing: Mycelium waits for exact release"},
-	contract.ReasonMachineSilent:      {"the machine checks in again or is declared lost", "nothing: Mycelium requeues after the loss allowance"},
-	contract.ReasonMemoryReading:      {"the worker reports a current memory reading", "wait for the next memory reading"},
-	contract.ReasonRetrying:           {"the next plan pass places it", "nothing"},
-	contract.ReasonUpstream:           {"its producer's result is accepted", "nothing: it starts when the producer is accepted"},
-	contract.ReasonCantRunAnywhere:    {"a machine that meets every requirement joins, or the job's needs change", "add a variant or relax a requirement"},
-	contract.ReasonMachineOff:         {"the operator turns the machine or device back on", "myce host on"},
-	contract.ReasonCustodyUnconfirmed: {"the previous reservations are verified released", "operator verifies exact release with the worker that held custody"},
-	contract.ReasonOwnerBusy:          {"the owner lends the machine or the owner's use falls", "switch lending on, or wait for the owner"},
-	contract.ReasonProjectLimit:       {"a running job of the project finishes", "raise the project's limit in the policy, or wait"},
+	contract.ReasonStarting:                {"the worker reports the attempt started", "nothing: Mycelium launches it"},
+	contract.ReasonWaitingForRoom:          {"its room frees at its earliest start", "nothing: its fence holds the room"},
+	contract.ReasonBehindHigher:            {"the higher-ranked job ahead of it starts", "nothing: it follows in rank order"},
+	contract.ReasonFasterElsewhere:         {"the faster route opens", "nothing: the faster route is expected to finish it first"},
+	contract.ReasonPreparing:               {"its staging, environment build and check finish", "nothing: Mycelium prepares it"},
+	contract.ReasonReleasing:               {"the stopped attempts release exactly", "nothing: Mycelium waits for exact release"},
+	contract.ReasonMachineSilent:           {"the machine checks in again or is declared lost", "nothing: Mycelium requeues after the loss allowance"},
+	contract.ReasonMemoryReading:           {"the worker reports a current memory reading", "wait for the next memory reading"},
+	contract.ReasonRetrying:                {"the next plan pass places it", "nothing"},
+	contract.ReasonUpstream:                {"its producer's result is accepted", "nothing: it starts when the producer is accepted"},
+	contract.ReasonCantRunAnywhere:         {"a machine that meets every requirement joins, or the job's needs change", "add a variant or relax a requirement"},
+	contract.ReasonDarwinPlainJobIsolation: {"the worker passes its plain-job isolation check", "ask the host operator to repair plain-job isolation"},
+	contract.ReasonMachineOff:              {"the operator turns the machine or device back on", "myce host on"},
+	contract.ReasonCustodyUnconfirmed:      {"the previous reservations are verified released", "operator verifies exact release with the worker that held custody"},
+	contract.ReasonOwnerBusy:               {"the owner lends the machine or the owner's use falls", "switch lending on, or wait for the owner"},
+	contract.ReasonProjectLimit:            {"a running job of the project finishes", "raise the project's limit in the policy, or wait"},
 }
 
 // reason builds a contract reason. by is required for Mycelium codes; a

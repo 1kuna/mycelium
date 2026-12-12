@@ -133,7 +133,7 @@ func TestWorkerReportDecoding(t *testing.T) {
 		path, body string
 		status     int
 	}{
-		{"/api/workers/checkin", `{"inventory":{"future_capability":true},"attempts":[{"deletion":{"future_proof":true}}]}`, 200},
+		{"/api/workers/checkin", `{"inventory":{"future_capability":true,"darwin_preflight_passed":{"old":2}},"attempts":[{"deletion":{"future_proof":true},"cause":{"code":"darwin_job_search_grant","class":"host","preflight":"old","preflight_generation":2}}]}`, 200},
 		{"/api/workers/complete", `{"future_receipt":{}}`, 200},
 		{"/api/workers/checkpoint", `{"future_receipt":{}}`, 200},
 		{"/api/workers/log-batch", `{"future_cursor":1}`, 200},
