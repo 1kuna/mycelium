@@ -18,12 +18,12 @@ import (
 // The installer may write only on the bounded volume. Account for the
 // backing file before mounting it so installer writes cannot consume new
 // space on the worker volume between disk samples.
-func mountBuildVolume(ctx context.Context, stage string, bytes uint64) (string, error) {
+func mountBuildVolume(ctx context.Context, stage string, bytes uint64, allocated func()) (string, error) {
 	work := filepath.Join(stage, "work")
 	if err := os.MkdirAll(work, 0700); err != nil {
 		return "", err
 	}
-	if err := createBuildVolume(ctx, stage, work, bytes); err != nil {
+	if err := createBuildVolume(ctx, stage, work, bytes, allocated); err != nil {
 		return "", err
 	}
 	mounted, err := mountedBuildVolume(stage, work)
@@ -127,7 +127,7 @@ func (c *Cache) probeBuildVolume(ctx context.Context) (err error) {
 	// Once mounting starts, let the bounded mount operation finish before
 	// cleanup inspects it. Killing an attaching helper can race the mount.
 	mountCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
-	volume, err := mountBuildVolume(mountCtx, stage, probeBytes)
+	volume, err := mountBuildVolume(mountCtx, stage, probeBytes, nil)
 	cancel()
 	if err != nil {
 		return err

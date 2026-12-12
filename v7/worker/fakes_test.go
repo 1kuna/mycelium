@@ -421,8 +421,8 @@ func (fakeSweeper) Register(contract.Evictable)                {}
 func (fakeSweeper) Need(context.Context, string, uint64) error { return nil }
 func (fakeSweeper) SetNeeded(map[string]string)                {}
 func (fakeSweeper) Trim(context.Context, string, bool) error   { return nil }
-func (fakeSweeper) Reserve(context.Context, ...contract.DiskWrite) (func(), error) {
-	return func() {}, nil
+func (fakeSweeper) Reserve(context.Context, ...contract.DiskWrite) (contract.DiskReservation, error) {
+	return fakeDiskReservation{}, nil
 }
 
 type fakeSweeper struct{}
@@ -703,3 +703,8 @@ func start(ref contract.AttemptRef, mod ...func(*contract.Launch)) contract.Dire
 func resumable(l *contract.Launch) { l.Resumable = true }
 
 var _ io.Writer = (*spool)(nil)
+
+type fakeDiskReservation struct{}
+
+func (fakeDiskReservation) Allocated(string) {}
+func (fakeDiskReservation) Release()         {}

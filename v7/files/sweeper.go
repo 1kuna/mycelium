@@ -3,7 +3,6 @@ package files
 import (
 	"context"
 	"errors"
-	"maps"
 	"sort"
 	"sync"
 
@@ -54,7 +53,7 @@ func (s *sweeper) Need(ctx context.Context, volume string, bytes uint64) error {
 	return err
 }
 
-func (s *sweeper) Reserve(ctx context.Context, writes ...contract.DiskWrite) (func(), error) {
+func (s *sweeper) Reserve(ctx context.Context, writes ...contract.DiskWrite) (contract.DiskReservation, error) {
 	reservation, volume, err := newDiskReservation(writes)
 	if err != nil {
 		return nil, err
@@ -63,14 +62,35 @@ func (s *sweeper) Reserve(ctx context.Context, writes ...contract.DiskWrite) (fu
 	if err != nil {
 		return nil, err
 	}
-	return sync.OnceFunc(func() {
-		s.spaceMu.Lock()
-		defer s.spaceMu.Unlock()
-		delete(s.reserved[dev], reservation)
-		if len(s.reserved[dev]) == 0 {
-			delete(s.reserved, dev)
+	return &heldDiskReservation{sweep: s, device: dev, reservation: reservation}, nil
+}
+
+type heldDiskReservation struct {
+	sweep       *sweeper
+	device      uint64
+	reservation *diskReservation
+}
+
+func (h *heldDiskReservation) Allocated(path string) {
+	h.sweep.spaceMu.Lock()
+	defer h.sweep.spaceMu.Unlock()
+	for i := range h.reservation.writes {
+		write := &h.reservation.writes[i]
+		if write.Path == path {
+			h.reservation.total -= write.Bytes
+			write.Bytes = 0
+			return
 		}
-	}), nil
+	}
+}
+
+func (h *heldDiskReservation) Release() {
+	h.sweep.spaceMu.Lock()
+	defer h.sweep.spaceMu.Unlock()
+	delete(h.sweep.reserved[h.device], h.reservation)
+	if len(h.sweep.reserved[h.device]) == 0 {
+		delete(h.sweep.reserved, h.device)
+	}
 }
 
 func fitsAboveFloor(bytes uint64) func(free, total uint64) bool {
@@ -95,22 +115,11 @@ func (s *sweeper) sweep(ctx context.Context, volume string, enough func(free, to
 		return 0, err
 	}
 	fits := func() (bool, error) {
-		// Scan only the owned write paths, outside the admission lock. A hold
-		// added during the scan is charged in full until the next sample.
-		s.spaceMu.Lock()
-		holds := maps.Clone(s.reserved[dev])
-		s.spaceMu.Unlock()
-		pending := make(map[*diskReservation]uint64, len(holds))
-		for hold := range holds {
-			pending[hold] = hold.unallocated(ctx, dev)
-		}
 		s.spaceMu.Lock()
 		defer s.spaceMu.Unlock()
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		// Sample free space after scanning allocations so subsequent writes
-		// can only make this calculation conservative.
 		free, total, err := s.disk(path)
 		if err != nil {
 			return false, err
@@ -119,11 +128,7 @@ func (s *sweeper) sweep(ctx context.Context, volume string, enough func(free, to
 			if reserve != nil && hold.overlaps(reserve) {
 				return false, errReservationOverlap
 			}
-			bytes, sampled := pending[hold]
-			if !sampled {
-				bytes = hold.total
-			}
-			free -= min(free, bytes)
+			free -= min(free, hold.total)
 		}
 		if !enough(free, total) {
 			return false, nil

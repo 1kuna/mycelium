@@ -3,18 +3,15 @@ package files
 import (
 	"context"
 	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strconv"
 	"sync"
 	"testing"
-	"testing/fstest"
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/localfs"
 )
 
 func TestCopyAdmissionsReserveSharedVolumeHeadroom(t *testing.T) {
@@ -22,7 +19,7 @@ func TestCopyAdmissionsReserveSharedVolumeHeadroom(t *testing.T) {
 	s := NewSweeper()
 	s.(*sweeper).disk = func(string) (uint64, uint64, error) { return 46 * gib, 1000 * gib, nil }
 	var wg sync.WaitGroup
-	admitted := make(chan func(), 2)
+	admitted := make(chan contract.DiskReservation, 2)
 	for i := range 2 {
 		wg.Go(func() {
 			write := contract.DiskWrite{Path: filepath.Join(volume, strconv.Itoa(i)), Bytes: 4 * gib}
@@ -41,120 +38,68 @@ func TestCopyAdmissionsReserveSharedVolumeHeadroom(t *testing.T) {
 	if err := s.Need(t.Context(), volume, 3*gib); !errors.Is(err, ErrNoRoom) {
 		t.Fatalf("non-copy demand ignored the reservation: %v", err)
 	}
-	(<-admitted)()
+	(<-admitted).Release()
 	reservation, err := s.Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(volume, "next"), Bytes: 4 * gib})
 	if err != nil {
 		t.Fatal(err)
 	}
-	reservation()
+	reservation.Release()
 }
 
-func TestReservationCreditsPreallocatedBytes(t *testing.T) {
+func TestReservationDoesNotSpendSpaceFreedByPendingWrite(t *testing.T) {
 	volume := t.TempDir()
 	s := NewSweeper().(*sweeper)
-	free := uint64(40*gib + 8*mib)
+	free := uint64(40*gib + 12*mib)
 	s.disk = func(string) (uint64, uint64, error) { return free, 1000 * gib, nil }
-	stage := filepath.Join(volume, "staging")
-	build, err := s.Reserve(t.Context(), contract.DiskWrite{Path: stage, Bytes: 4 * mib})
+	path := filepath.Join(volume, "publication")
+	hold, err := s.Reserve(t.Context(), contract.DiskWrite{Path: path, Bytes: 8 * mib})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer build()
-
-	if err := os.WriteFile(stage, make([]byte, 2*mib), 0600); err != nil {
+	defer hold.Release()
+	if err := os.WriteFile(path, make([]byte, 8*mib), 0600); err != nil {
 		t.Fatal(err)
 	}
-	free -= 2 * mib
-	copy, err := s.Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(volume, "copy"), Bytes: 2 * mib})
-	if err != nil {
-		t.Fatalf("preallocated staging was double counted: %v", err)
+	// Simulate a pending writer replacing its file as free space is sampled.
+	// An allocation scan taken before this sample still sees the old blocks.
+	s.disk = func(string) (uint64, uint64, error) {
+		return free, 1000 * gib, os.Truncate(path, 0)
 	}
-	defer copy()
-	if err := s.Need(t.Context(), volume, 3*mib); !errors.Is(err, ErrNoRoom) {
-		t.Fatalf("pending writes should still hold 4 MiB: %v", err)
+	next, err := s.Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(volume, "competing"), Bytes: 8 * mib})
+	if err == nil {
+		next.Release()
 	}
+	if !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("12 MiB of headroom admitted two 8 MiB holds: %v", err)
+	}
+}
 
-	build()
-	build()
+func TestReservationReleasesOnlyCompletedPreallocation(t *testing.T) {
+	volume := t.TempDir()
+	s := NewSweeper().(*sweeper)
+	free := uint64(40*gib + 20*mib)
+	s.disk = func(string) (uint64, uint64, error) { return free, 1000 * gib, nil }
+	backing := filepath.Join(volume, "backing")
+	hold, err := s.Reserve(t.Context(),
+		contract.DiskWrite{Path: backing, Bytes: 8 * mib},
+		contract.DiskWrite{Path: filepath.Join(volume, "publication"), Bytes: 8 * mib})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Release()
+	free -= 8 * mib // the filesystem has accepted the backing allocation
+	hold.Allocated(backing)
+	hold.Allocated(backing) // an allocation can only release its own target once
+	if err := s.Need(t.Context(), volume, 4*mib); err != nil {
+		t.Fatalf("completed allocation still counted against the hold: %v", err)
+	}
 	if err := s.Need(t.Context(), volume, 5*mib); !errors.Is(err, ErrNoRoom) {
-		t.Fatalf("releasing the build should leave the copy's hold: %v", err)
+		t.Fatalf("pending publication lost its hold: %v", err)
 	}
-	copy()
-	if err := s.Need(t.Context(), volume, 6*mib); err != nil {
-		t.Fatalf("releasing both holds should leave all 6 MiB of free headroom: %v", err)
+	hold.Release()
+	if err := s.Need(t.Context(), volume, 12*mib); err != nil {
+		t.Fatalf("cleanup did not release the remaining hold: %v", err)
 	}
-}
-
-func TestReservationCreditsAnInProgressPublication(t *testing.T) {
-	volume := t.TempDir()
-	s := NewSweeper().(*sweeper)
-	const budget = 96 * mib
-	free := uint64(40*gib + 256*mib)
-	s.disk = func(string) (uint64, uint64, error) { return free, 1000 * gib, nil }
-	stage := filepath.Join(volume, "staging")
-	publish := filepath.Join(volume, "publish")
-	build, err := s.Reserve(t.Context(),
-		contract.DiskWrite{Path: stage, Bytes: budget},
-		contract.DiskWrite{Path: publish, Bytes: budget})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer build()
-	if err := os.WriteFile(stage, make([]byte, budget), 0600); err != nil {
-		t.Fatal(err)
-	}
-	free -= budget
-	source := observedPublication{
-		FS: fstest.MapFS{"payload": {Data: make([]byte, 64*mib)}},
-		midCopy: func() {
-			free -= 32 * mib
-			// A write that leaves 80 MiB fits beside the pending 64 MiB.
-			if err := s.Need(t.Context(), volume, free-40*gib-80*mib); err != nil {
-				t.Fatalf("competing admission with room for the rest of publication: %v", err)
-			}
-			if err := s.Need(t.Context(), volume, free-40*gib-48*mib); !errors.Is(err, ErrNoRoom) {
-				t.Fatalf("competing admission should leave room to finish publication: %v", err)
-			}
-		},
-	}
-	if err := localfs.CopyDiskTree(publish, source); err != nil {
-		t.Fatal(err)
-	}
-	if free != 40*gib+128*mib {
-		t.Fatal("publication did not check admission mid-copy")
-	}
-}
-
-type observedPublication struct {
-	fs.FS
-	midCopy func()
-}
-
-func (s observedPublication) Open(name string) (fs.File, error) {
-	f, err := s.FS.Open(name)
-	if err != nil || name != "payload" {
-		return f, err
-	}
-	return &observedPublicationFile{File: f, midCopy: s.midCopy}, nil
-}
-
-type observedPublicationFile struct {
-	fs.File
-	read    int
-	midCopy func()
-}
-
-func (f *observedPublicationFile) Read(b []byte) (int, error) {
-	const halfway = 32 * mib
-	if f.read == halfway {
-		f.midCopy()
-	}
-	if f.read < halfway {
-		b = b[:min(len(b), halfway-f.read)]
-	}
-	n, err := f.File.Read(b)
-	f.read += n
-	return n, err
 }
 
 func TestReservationRejectsOverlappingTargets(t *testing.T) {
@@ -165,9 +110,37 @@ func TestReservationRejectsOverlappingTargets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer release()
+	defer release.Release()
 	if _, err := s.Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(dir, "payload"), Bytes: mib}); !errors.Is(err, errReservationOverlap) {
-		t.Fatalf("overlapping hold could credit the same file twice: %v", err)
+		t.Fatalf("overlapping hold was admitted: %v", err)
+	}
+}
+
+func TestReservationFollowsFilesystemCaseSensitivity(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "probe"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, probeErr := os.Stat(filepath.Join(root, "PROBE"))
+	if probeErr != nil && !errors.Is(probeErr, os.ErrNotExist) {
+		t.Fatal(probeErr)
+	}
+	s := NewSweeper().(*sweeper)
+	s.disk = func(string) (uint64, uint64, error) { return 48 * gib, 1000 * gib, nil }
+	first, err := s.Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(root, "publish"), Bytes: mib})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Release()
+	second, err := s.Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(root, "PUBLISH"), Bytes: mib})
+	if second != nil {
+		defer second.Release()
+	}
+	if probeErr == nil && !errors.Is(err, errReservationOverlap) {
+		t.Fatalf("case-insensitive alias was not rejected: %v", err)
+	}
+	if probeErr != nil && err != nil {
+		t.Fatalf("distinct target on case-sensitive volume was rejected: %v", err)
 	}
 }
 

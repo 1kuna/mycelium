@@ -1,10 +1,8 @@
 package localfs
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
-	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -16,39 +14,6 @@ func Usage(path string) (free, total uint64, err error) {
 	}
 	err = windows.GetDiskFreeSpaceEx(name, &free, &total, nil)
 	return free, total, err
-}
-
-// AllocatedBytes reports the device and allocated bytes of a uniquely
-// linked regular file. Directory metadata does not earn a credit.
-func AllocatedBytes(path string, info os.FileInfo) (device, bytes uint64) {
-	if info.IsDir() {
-		device, _ = Device(path)
-		return device, 0
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return 0, 0
-	}
-	defer file.Close()
-	handle := windows.Handle(file.Fd())
-	var id windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(handle, &id); err != nil {
-		return 0, 0
-	}
-	var stat struct {
-		allocationSize int64
-		endOfFile      int64
-		numberOfLinks  uint32
-		deletePending  byte
-		directory      byte
-		_              [2]byte
-	}
-	if err := windows.GetFileInformationByHandleEx(handle, windows.FileStandardInfo,
-		(*byte)(unsafe.Pointer(&stat)), uint32(unsafe.Sizeof(stat))); err == nil &&
-		stat.numberOfLinks == 1 && stat.allocationSize > 0 {
-		bytes = uint64(stat.allocationSize)
-	}
-	return uint64(id.VolumeSerialNumber), bytes
 }
 
 func volumeRoot(path string) (string, error) {

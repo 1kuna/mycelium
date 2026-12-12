@@ -18,7 +18,7 @@ func TestIsolatedStagingCannotExceedDiskBudget(t *testing.T) {
 		t.Skip(reason)
 	}
 	stage := t.TempDir()
-	work, err := mountBuildVolume(t.Context(), stage, 96<<20)
+	work, err := mountBuildVolume(t.Context(), stage, 96<<20, nil)
 	t.Cleanup(func() {
 		if err := removeBuildStage(stage); err != nil {
 			t.Error(err)
@@ -56,7 +56,7 @@ func TestIsolatedPublishRejectsOversizedSparseFile(t *testing.T) {
 	if err := os.Truncate(name, contract.EnvironmentBuildStagingBytes+1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := isolatedPublishBytes(t.Context(), image, contract.EnvironmentBuildStagingBytes); err == nil {
+	if _, err := isolatedPublishBytes(t.Context(), image, contract.EnvironmentBuildStagingBytes, nil); err == nil {
 		t.Fatal("copy admitted a file larger than the staging budget")
 	}
 }

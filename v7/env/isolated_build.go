@@ -301,16 +301,18 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	measured := c.measuredBytes(r.Key)
 	staging := min(c.stagingBytes, r.IsolatedStagingBytes(measured))
 	publish := filepath.Join(stage, "publish")
+	backing := filepath.Join(stage, buildVolumeBacking)
+	var hold contract.DiskReservation
 	if c.sweep != nil {
-		release, err := c.sweep.Reserve(ctx,
-			contract.DiskWrite{Path: filepath.Join(stage, buildVolumeBacking), Bytes: staging},
+		hold, err = c.sweep.Reserve(ctx,
+			contract.DiskWrite{Path: backing, Bytes: staging},
 			contract.DiskWrite{Path: publish, Bytes: staging})
 		if err != nil {
 			return marker{}, err
 		}
 		// Release after staging cleanup. Any backing file left for recovery
 		// already occupies disk and the installer cannot write outside it.
-		defer release()
+		defer hold.Release()
 	}
 	installer, err := c.isolatedUV(ctx)
 	if err != nil {
@@ -330,7 +332,12 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			}
 		}
 	}()
-	volume, err := mountBuildVolume(ctx, stage, staging)
+	var backingAllocated, publicationAllocated func()
+	if hold != nil {
+		backingAllocated = func() { hold.Allocated(backing) }
+		publicationAllocated = func() { hold.Allocated(publish) }
+	}
+	volume, err := mountBuildVolume(ctx, stage, staging, backingAllocated)
 	if err != nil {
 		if errors.Is(err, syscall.ENOSPC) {
 			return marker{}, err
@@ -414,12 +421,55 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		return marker{}, buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, err)
 	}
 	dst := c.envDir(r.Key)
-	copyBytes, err := isolatedPublishBytes(ctx, image, c.stagingBytes)
-	if err != nil {
+	copySize := func(relocated map[string][]byte) (uint64, error) {
+		size, err := isolatedPublishBytes(ctx, image, c.stagingBytes, relocated)
 		if errors.Is(err, errIsolatedImageBudget) {
 			err = buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticDiskLimit, err)
 		}
+		return size, err
+	}
+	copyBytes, err := copySize(nil)
+	if err != nil {
 		return marker{}, err
+	}
+	// Calculate the relocated contents before allocating the publication
+	// tree. Each file is copied directly to its final size.
+	relocated := make(map[string][]byte)
+	m.Bytes = treeBytes(image)
+	resolvedImage, err := filepath.EvalSymlinks(image)
+	if err != nil {
+		return marker{}, err
+	}
+	err = relocatePython(ctx, image, image, dst, func(name string, contents []byte) error {
+		resolved, err := filepath.EvalSymlinks(name)
+		if err != nil {
+			return err
+		}
+		relative, err := filepath.Rel(resolvedImage, resolved)
+		if err != nil {
+			return err
+		}
+		info, err := os.Stat(resolved)
+		if err != nil {
+			return err
+		}
+		key := filepath.ToSlash(relative)
+		previousSize := uint64(info.Size())
+		if previous, ok := relocated[key]; ok {
+			previousSize = uint64(len(previous))
+		}
+		relocated[key] = contents
+		m.Bytes = m.Bytes - previousSize + uint64(len(contents))
+		return nil
+	})
+	if err != nil {
+		return marker{}, err
+	}
+	if len(relocated) != 0 {
+		copyBytes, err = copySize(relocated)
+		if err != nil {
+			return marker{}, err
+		}
 	}
 	if copyBytes > staging {
 		next := copyBytes
@@ -446,7 +496,21 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			return marker{}, syscall.ENOSPC
 		}
 	}
-	if err := localfs.CopyDiskTree(publish, os.DirFS(image)); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
+		return marker{}, err
+	}
+	if err := os.Mkdir(publish, 0777); err != nil {
+		return marker{}, err
+	}
+	m.Build = time.Since(start)
+	data, err := json.Marshal(m)
+	if err != nil {
+		return marker{}, err
+	}
+	if err := os.WriteFile(filepath.Join(publish, markerFile), data, 0600); err != nil {
+		return marker{}, err
+	}
+	if err := localfs.CopyDiskTree(ctx, publish, os.DirFS(image), relocated, publicationAllocated); err != nil {
 		return marker{}, err
 	}
 	if err := detachBuildVolume(ctx, stage); err != nil {
@@ -455,21 +519,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		}
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 	}
-	if err := relocatePython(ctx, publish, image, dst, localfs.OverwriteInPlace); err != nil {
-		return marker{}, err
-	}
 	if err := ctx.Err(); err != nil {
-		return marker{}, err
-	}
-	m.Build, m.Bytes = time.Since(start), treeBytes(publish)
-	data, err := json.Marshal(m)
-	if err != nil {
-		return marker{}, err
-	}
-	if err := writeFile(filepath.Join(publish, markerFile), data); err != nil {
-		return marker{}, err
-	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
 		return marker{}, err
 	}
 	if err := c.publishEnvironment(ctx, publish, func() error { return os.Rename(publish, dst) }); err != nil {
@@ -553,10 +603,10 @@ var errIsolatedImageBudget = errors.New("environment image exceeds its staging d
 // Bound the trusted copy as well. A sparse file can have a logical size
 // much greater than the backing volume. Allow for destination allocation
 // and metadata, and keep the copy within the same staging budget.
-func isolatedPublishBytes(ctx context.Context, image string, budget uint64) (uint64, error) {
+func isolatedPublishBytes(ctx context.Context, image string, budget uint64, relocated map[string][]byte) (uint64, error) {
 	const block = 16 << 10
 	bytes := uint64(block) // ready marker
-	err := filepath.WalkDir(image, func(_ string, entry fs.DirEntry, err error) error {
+	err := filepath.WalkDir(image, func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -567,7 +617,17 @@ func isolatedPublishBytes(ctx context.Context, image string, budget uint64) (uin
 		if err != nil {
 			return err
 		}
-		n := (uint64(info.Size()) + block - 1) / block * block
+		size := info.Size()
+		if len(relocated) != 0 {
+			relative, err := filepath.Rel(image, name)
+			if err != nil {
+				return err
+			}
+			if contents, ok := relocated[filepath.ToSlash(relative)]; ok {
+				size = int64(len(contents))
+			}
+		}
+		n := (uint64(size) + block - 1) / block * block
 		if bytes+n+block > budget {
 			return errIsolatedImageBudget
 		}

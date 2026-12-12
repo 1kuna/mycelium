@@ -261,14 +261,22 @@ type Staged struct {
 type Sweeper interface {
 	Register(e Evictable)
 	Need(ctx context.Context, path string, bytes uint64) error // path: any path on the volume
-	Reserve(ctx context.Context, writes ...DiskWrite) (release func(), err error)
+	Reserve(ctx context.Context, writes ...DiskWrite) (DiskReservation, error)
 	Trim(ctx context.Context, path string, all bool) error // restore cache headroom, or reclaim all idle entries
 	SetNeeded(needed map[string]string)                    // CheckinReply.Needed: protected cache keys
 }
 
-// DiskWrite reserves space for a new private file or directory tree. Targets
-// in one reservation share a volume. Writes must allocate their own blocks
-// and retain those blocks until no further writes to the file are needed.
+// DiskReservation holds the pending writes against the floor until release.
+type DiskReservation interface {
+	// Allocated releases the hold for the exact path passed to Reserve once
+	// the filesystem has allocated all blocks that the write will require.
+	// If preallocation is unavailable, keep the hold until cleanup.
+	Allocated(path string)
+	Release()
+}
+
+// DiskWrite reserves space for a new private file or directory tree.
+// Targets in one reservation share a volume.
 type DiskWrite struct {
 	Path  string
 	Bytes uint64

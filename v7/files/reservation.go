@@ -1,7 +1,6 @@
 package files
 
 import (
-	"context"
 	"errors"
 	"io/fs"
 	"math"
@@ -17,15 +16,20 @@ var errReservationOverlap = errors.New("disk reservations overlap")
 var errReservationTargetExists = errors.New("disk reservation target must be new")
 
 type diskReservation struct {
-	writes []contract.DiskWrite
+	writes []reservationWrite
 	total  uint64
+}
+
+type reservationWrite struct {
+	contract.DiskWrite
+	key string
 }
 
 func newDiskReservation(writes []contract.DiskWrite) (*diskReservation, string, error) {
 	if len(writes) == 0 {
 		return nil, "", errors.New("disk reservation needs a write target")
 	}
-	r := &diskReservation{writes: make([]contract.DiskWrite, 0, len(writes))}
+	r := &diskReservation{writes: make([]reservationWrite, 0, len(writes))}
 	var volume string
 	var dev uint64
 	for _, write := range writes {
@@ -54,16 +58,17 @@ func newDiskReservation(writes []contract.DiskWrite) (*diskReservation, string, 
 		} else if targetDev != dev {
 			return nil, "", errors.New("disk reservation targets must share a volume")
 		}
-		write.Path = filepath.Join(parent, rel)
+		target := filepath.Join(parent, rel)
+		key := localfs.ReservationPathKey(parent, target)
 		for _, other := range r.writes {
-			if pathsOverlap(write.Path, other.Path) {
+			if pathsOverlap(key, other.key) {
 				return nil, "", errReservationOverlap
 			}
 		}
 		if write.Bytes > math.MaxUint64-r.total {
 			return nil, "", errors.New("disk reservation is too large")
 		}
-		r.writes = append(r.writes, write)
+		r.writes = append(r.writes, reservationWrite{DiskWrite: write, key: key})
 		r.total += write.Bytes
 	}
 	return r, volume, nil
@@ -81,7 +86,7 @@ func (r *diskReservation) checkNewTargets() error {
 func (r *diskReservation) overlaps(other *diskReservation) bool {
 	for _, a := range r.writes {
 		for _, b := range other.writes {
-			if pathsOverlap(a.Path, b.Path) {
+			if pathsOverlap(a.key, b.key) {
 				return true
 			}
 		}
@@ -92,34 +97,4 @@ func (r *diskReservation) overlaps(other *diskReservation) bool {
 func pathsOverlap(a, b string) bool {
 	return a == b || strings.HasPrefix(a, b+string(filepath.Separator)) ||
 		strings.HasPrefix(b, a+string(filepath.Separator))
-}
-
-func (r *diskReservation) unallocated(ctx context.Context, dev uint64) uint64 {
-	var pending uint64
-	for _, write := range r.writes {
-		left := write.Bytes
-		_ = filepath.WalkDir(write.Path, func(path string, entry fs.DirEntry, err error) error {
-			if err != nil || ctx.Err() != nil || left == 0 {
-				return fs.SkipAll
-			}
-			if !entry.IsDir() && !entry.Type().IsRegular() {
-				return nil
-			}
-			info, err := entry.Info()
-			if err != nil {
-				return fs.SkipAll
-			}
-			device, bytes := localfs.AllocatedBytes(path, info)
-			if device != dev {
-				if entry.IsDir() {
-					return fs.SkipDir
-				}
-				return nil
-			}
-			left -= min(left, bytes)
-			return nil
-		})
-		pending += left
-	}
-	return pending
 }

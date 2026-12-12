@@ -39,14 +39,3 @@ func Device(path string) (uint64, error) {
 	}
 	return uint64(info.Sys().(*syscall.Stat_t).Dev), nil
 }
-
-// AllocatedBytes reports the device and allocated blocks of a uniquely
-// linked regular file. Directory metadata does not earn a credit.
-func AllocatedBytes(_ string, info os.FileInfo) (device, bytes uint64) {
-	st := info.Sys().(*syscall.Stat_t)
-	device = uint64(st.Dev)
-	if info.Mode().IsRegular() && st.Nlink == 1 && st.Blocks > 0 {
-		bytes = uint64(st.Blocks) * 512
-	}
-	return device, bytes
-}

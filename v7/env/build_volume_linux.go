@@ -7,8 +7,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 
-	"golang.org/x/sys/unix"
+	"mycelium/v7/localfs"
 )
 
 const buildVolumeBacking = "staging.ext4"
@@ -29,13 +30,16 @@ func buildVolumeDependencyProblem() string {
 	return ""
 }
 
-func createBuildVolume(ctx context.Context, stage, work string, bytes uint64) error {
+func createBuildVolume(ctx context.Context, stage, work string, bytes uint64, allocated func()) error {
 	image := filepath.Join(stage, buildVolumeBacking)
 	file, err := os.OpenFile(image, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	if err != nil {
 		return buildVolumeError("create backing file", err)
 	}
-	err = reserveBuildVolume(int(file.Fd()), bytes)
+	preallocated, err := localfs.Preallocate(file, int64(bytes))
+	if err == nil && !preallocated {
+		err = syscall.ENOTSUP
+	}
 	if err := errors.Join(err, file.Close()); err != nil {
 		return buildVolumeError("reserve backing file", err)
 	}
@@ -43,6 +47,9 @@ func createBuildVolume(ctx context.Context, stage, work string, bytes uint64) er
 	owner := fmt.Sprintf("nodiscard,root_owner=%d:%d", os.Geteuid(), os.Getegid())
 	if err := exec.CommandContext(ctx, "mke2fs", "-q", "-t", "ext4", "-F", "-m", "0", "-O", "^has_journal", "-E", owner, image).Run(); err != nil {
 		return buildVolumeError("format backing file", err)
+	}
+	if allocated != nil {
+		allocated()
 	}
 	// fuse2fs checks the new inode's mode while opening a file it just
 	// created. Git creates pack files read-only while writing through the
@@ -52,26 +59,6 @@ func createBuildVolume(ctx context.Context, stage, work string, bytes uint64) er
 		return buildVolumeError("mount backing file", err)
 	}
 	return nil
-}
-
-func reserveBuildVolume(fd int, bytes uint64) error {
-	var st unix.Statfs_t
-	if err := unix.Fstatfs(fd, &st); err != nil {
-		return err
-	}
-	if st.Type == unix.BTRFS_SUPER_MAGIC {
-		// Rewrite the reserved extents in place while the backing file is
-		// private. Set this before allocating any extents.
-		const noCopyOnWrite = 0x00800000 // FS_NOCOW_FL
-		flags, err := unix.IoctlGetInt(fd, unix.FS_IOC_GETFLAGS)
-		if err != nil {
-			return err
-		}
-		if err := unix.IoctlSetPointerInt(fd, unix.FS_IOC_SETFLAGS, flags|noCopyOnWrite); err != nil {
-			return err
-		}
-	}
-	return unix.Fallocate(fd, 0, 0, int64(bytes))
 }
 
 func unmountBuildVolume(ctx context.Context, work string) error {

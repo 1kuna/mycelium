@@ -21,7 +21,7 @@ func TestBuildVolumeAllowsGitPackCreation(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	work, err := mountBuildVolume(t.Context(), stage, 96<<20)
+	work, err := mountBuildVolume(t.Context(), stage, 96<<20, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

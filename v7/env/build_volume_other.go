@@ -13,7 +13,7 @@ const buildVolumeBacking = "staging"
 
 func buildVolumeDependencyProblem() string { return errBuildVolumeUnsupported.Error() }
 
-func createBuildVolume(context.Context, string, string, uint64) error {
+func createBuildVolume(context.Context, string, string, uint64, func()) error {
 	return errBuildVolumeUnsupported
 }
 
