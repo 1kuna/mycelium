@@ -22,6 +22,46 @@ type reexecFixture struct {
 	Zombie  int
 }
 
+// A checkpoint writer started in response to TERM uses the default handler.
+// It must be able to finish, even if the save outlives the main process.
+func TestXPUStopAllowsCheckpointWriter(t *testing.T) {
+	for _, mode := range []string{"wait", "orphan"} {
+		t.Run(mode, func(t *testing.T) {
+			s := spec(t, `
+exec perl -e '
+	my $stopping = 0;
+	$SIG{TERM}=sub { $stopping = 1 };
+	open F, ">ready"; close F;
+	select(undef, undef, undef, 0.01) until $stopping;
+	$SIG{TERM}="DEFAULT";
+	my $writer=fork();
+	if ($writer==0) {
+		sleep 1;
+		open F, ">saved"; close F;
+		exit
+	}
+	waitpid($writer, 0) if $ENV{MODE} eq "wait";
+	exit 7;'`)
+			s.Env["MODE"] = mode
+			s.Devices = []contract.Device{{Platform: "xpu", Selector: "0"}}
+			p := start(t, New(Config{}), s)
+			waitFor(t, "checkpoint handler installed", func() bool {
+				_, err := os.Stat(filepath.Join(s.Dirs.Work, "ready"))
+				return err == nil
+			})
+			if err := p.Terminate(); err != nil {
+				t.Fatal(err)
+			}
+			if exit := waitExitOf(t, p, 10*time.Second); exit.Code != 7 || exit.Cause != nil {
+				t.Fatalf("cooperative stop: %+v", exit)
+			}
+			if _, err := os.Stat(filepath.Join(s.Dirs.Work, "saved")); err != nil {
+				t.Fatalf("checkpoint writer did not finish: %v", err)
+			}
+		})
+	}
+}
+
 // Main exits as soon as its detached child begins saving. The child
 // restores the default handler so a duplicate TERM interrupts the save.
 func TestXPUStopDoesNotInterruptSave(t *testing.T) {
