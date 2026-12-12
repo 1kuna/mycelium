@@ -199,7 +199,7 @@ func TestDarwinRetirementAuditsPublicPerUserData(t *testing.T) {
 		{name: "only the helper was denied", file: vault, mode: 0755, rootOpaque: true, fail: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			parent := t.TempDir()
+			parent := darwinTestRoot(t)
 			path := filepath.Join(parent, tc.file)
 			if err := os.WriteFile(path, []byte("prior data"), tc.mode); err != nil {
 				t.Fatal(err)
@@ -236,7 +236,7 @@ func TestDarwinRetirementAuditsPublicPerUserData(t *testing.T) {
 }
 
 func TestDarwinRetirementAuditsPrivateCacheWithoutClearingIt(t *testing.T) {
-	cache := filepath.Join(t.TempDir(), "T")
+	cache := filepath.Join(darwinTestRoot(t), "T")
 	if err := os.Mkdir(cache, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -254,6 +254,15 @@ func TestDarwinRetirementAuditsPrivateCacheWithoutClearingIt(t *testing.T) {
 	}
 	if got, err := os.ReadFile(fixture); err != nil || string(got) != "old data" {
 		t.Fatalf("read-only accounting changed the old cache: %q %v", got, err)
+	}
+	if err := darwinChmodACL(cache, false, "+a", "everyone allow search"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auditDarwinAccountDir(cache, uint32(os.Getuid()), probe); err == nil {
+		t.Fatal("accepted an owner-only temp directory whose ACL grants search")
+	}
+	if err := darwinChmodACL(cache, false, "-N"); err != nil {
+		t.Fatal(err)
 	}
 	if err := os.Chmod(cache, 0755); err != nil {
 		t.Fatal(err)
