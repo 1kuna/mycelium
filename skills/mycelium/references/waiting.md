@@ -117,6 +117,9 @@ background build pauses it while the worker is running its installer and
 reporting progress, up to two hours from the queue's preparation offer.
 Waiting for a build slot, disk headroom or a retry
 consumes the window. `start_by` and `give_up_at` never pause.
+For a cold isolated Python build, `myce status` shows the bytes needed
+and the bytes available above the disk floor. A `build_disk_limit` failure
+can retry with a larger reservation learned by the worker.
 Infrastructure interruptions requeue it at most
 twice; its own failures don't retry. Other classes fail at the third
 infrastructure loss.

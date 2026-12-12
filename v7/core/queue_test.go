@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -1184,6 +1185,81 @@ func TestPreviousWorkerCanStillPrewarmUnchangedRecipe(t *testing.T) {
 	e.tick()
 	if st := find(check("unchanged"), contract.ActStart); st == nil || st.Ref.Job != j.ID {
 		t.Fatalf("unchanged cache did not become startable on the previous worker: %+v", st)
+	}
+}
+
+func TestIsolatedPreparationAdmissionUsesRecipeAndMeasuredDisk(t *testing.T) {
+	const gib = 1 << 30
+	for _, tc := range []struct {
+		name     string
+		estimate uint64
+	}{
+		{name: "small"},
+		{name: "large", estimate: 5 * gib},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.cfg.Planner = plan.New()
+			e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+				return []contract.Variant{{
+					Target: contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}, CPUCores: 1,
+					Environment: &contract.EnvironmentRecipe{Key: "ordinary", ImageKey: "isolated", StagingEstimate: tc.estimate},
+				}}, nil
+			}
+			e.reopen()
+			inv := inventory
+			inv.Kind.OS, inv.Kind.Arch = "darwin", "arm64"
+			inv.WheelImages, inv.IsolatedEnvironmentBuilds = true, "ready"
+			req := contract.Checkin{Machine: "mac", Session: "session", Inventory: &inv, Prewarm: true,
+				PrewarmReceipts: true, BuildStaging: map[string]uint64{},
+				Sample: contract.Sample{FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 * gib}},
+					Disk: []contract.DiskVolume{{ID: "root", TotalBytes: 256 * gib, FreeBytes: 48 * gib, FloorBytes: 40 * gib}}}}
+			check := func() contract.CheckinReply {
+				t.Helper()
+				req.Sample.At = e.clock.Now()
+				r, err := e.q.Checkin(e.ctx, req)
+				if err != nil || find(r, contract.ActStart) != nil {
+					t.Fatalf("expected background preparation, got %+v, %v", r, err)
+				}
+				return r
+			}
+			check()
+			s := spec("x")
+			s.WorkerData = contract.WorkerDataEphemeral
+			j := e.submit(s)
+			e.tick()
+			reply := check()
+			if tc.estimate == 0 {
+				if reply.PrepareID == "" || reply.PrepareKey != "isolated" {
+					t.Fatalf("small recipe did not get a build receipt with 8 GiB above the floor: %+v", reply)
+				}
+				retry := e.clock.Now().Add(time.Minute)
+				req.BuildStaging = map[string]uint64{"isolated": 5 * gib}
+				req.Environments = map[string]contract.EnvironmentPreparation{"isolated": {
+					State: contract.EnvironmentFailed, PrepareID: reply.PrepareID, RetryAt: &retry,
+					Cause: &contract.Cause{Operation: "environment", Class: contract.BuildReservationGrew,
+						Code: contract.CauseEnvironmentBuildFailed, DetailCode: contract.BuildDiagnosticDiskLimit},
+				}}
+				check()
+				e.tick()
+				reply = check()
+			}
+			if reply.PrepareID != "" || reply.DiskNeed["root"] != 10*gib {
+				t.Fatalf("large reservation should wait for disk: %+v", reply)
+			}
+			got := e.job(j.ID)
+			want := fmt.Sprintf("waiting for disk headroom (%d bytes needed, %d bytes available above the floor)", 10*gib, 8*gib)
+			if got.Losses != 0 || got.EnvironmentPreparation == nil || got.EnvironmentPreparation.Detail != want {
+				t.Fatalf("expected byte counts and no infrastructure loss, got %+v", got)
+			}
+			e.clock.Advance(time.Minute)
+			req.Sample.Disk[0].FreeBytes = 50 * gib
+			check()
+			e.tick()
+			if r := check(); r.PrepareID == "" || r.PrepareKey != "isolated" {
+				t.Fatalf("build did not get an offer once its reservation fit: %+v", r)
+			}
+		})
 	}
 }
 

@@ -2174,9 +2174,9 @@ type recordingDiskSweep struct {
 	needed chan uint64
 }
 
-func (s recordingDiskSweep) Need(_ context.Context, _ string, want uint64) error {
+func (s recordingDiskSweep) Need(_ context.Context, _ string, want uint64) (contract.DiskReservation, error) {
 	s.needed <- want
-	return nil
+	return fakeDiskReservation{}, nil
 }
 
 func TestDiskPressureWakesMaintenanceBetweenHourlyPasses(t *testing.T) {
