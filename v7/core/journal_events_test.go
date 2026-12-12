@@ -19,8 +19,18 @@ import (
 
 func TestJournalEventReadsOutsideQueueLock(t *testing.T) {
 	e := newEnv(t)
-	// Instrument the real event reader's SQLite connection. Pause it
-	// inside the first row read, before any event reaches the consumer.
+	j, err := e.q.db.StartJournal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if _, err := j.BackupSeed(t.Context(), memberfs.Paths{Queue: filepath.Join(dir, "queue.db"), Log: filepath.Join(dir, "log.db")}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen with a durable migration pin. Install the probe only after
+	// backup, which also reads the initial custody migration change.
+	// Pause inside the first event read, before delivery to the client.
 	path := filepath.ToSlash(e.cfg.DB)
 	name := "observe_change_" + newID()
 	started, release := make(chan struct{}), make(chan struct{})
@@ -28,7 +38,11 @@ func TestJournalEventReadsOutsideQueueLock(t *testing.T) {
 	sqlite.MustRegisterScalarFunction(name, 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
 		if reads.Add(1) == 1 {
 			close(started)
-			<-release
+			select {
+			case <-release:
+			case <-time.After(30 * time.Second):
+				return nil, context.DeadlineExceeded
+			}
 		}
 		return args[0], nil
 	})
@@ -43,14 +57,6 @@ func TestJournalEventReadsOutsideQueueLock(t *testing.T) {
 	})
 	e.reopen()
 	q := e.q
-	j, err := q.db.StartJournal()
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	if _, err := j.BackupSeed(t.Context(), memberfs.Paths{Queue: filepath.Join(dir, "queue.db"), Log: filepath.Join(dir, "log.db")}); err != nil {
-		t.Fatal(err)
-	}
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
 	const siblings = 128
