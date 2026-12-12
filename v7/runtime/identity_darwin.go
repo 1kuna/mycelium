@@ -177,7 +177,7 @@ protectedPaths:
 					return &darwinUnsafeSearchGrant{parent: grant.path}
 				}
 			}
-			if info.Mode().Perm()&0077 == 0 && info.Sys().(*syscall.Stat_t).Uid < 1<<30 && darwinACLCannotGrant(path) {
+			if info.Mode().Perm()&0077 == 0 && info.Sys().(*syscall.Stat_t).Uid < 1<<30 && darwinACLCannotGrant(path, info) {
 				continue protectedPaths
 			}
 		}

@@ -33,11 +33,11 @@ func (p *pass) place(j *job) {
 	if detail, all := ruledEverywhere(routes); all {
 		p.out.Reasons[id] = p.reason(contract.ReasonCantRunAnywhere, "", nil, detail)
 		for _, r := range routes {
-			if r.isolationFault {
+			if r.launchFault != nil {
 				if p.out.Failures == nil {
 					p.out.Failures = map[string]contract.Cause{}
 				}
-				p.out.Failures[id] = contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseDarwinPlainJobIsolation, Reason: r.ruled}
+				p.out.Failures[id] = *r.launchFault
 				break
 			}
 		}

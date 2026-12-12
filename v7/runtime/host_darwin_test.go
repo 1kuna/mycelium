@@ -788,6 +788,36 @@ func TestDarwinSearchGrantsAcceptPrivateDirectoryWithDenyOnlyACL(t *testing.T) {
 	}
 }
 
+func TestDarwinSearchGrantsAcceptHealthyWorkerTree(t *testing.T) {
+	worker := darwinTestRoot(t)
+	cacheRoot := filepath.Join(worker, "cache")
+	if err := os.Mkdir(cacheRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := darwinACL(cacheRoot, "group:everyone deny write,file_inherit,directory_inherit", false); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(cacheRoot, "project-wheels")
+	if err := os.Mkdir(cache, 0700); err != nil {
+		t.Fatal(err)
+	}
+	hidden := []string{cache, filepath.Join(worker, "config.json"), filepath.Join(worker, "credential")}
+	for _, path := range hidden[1:] {
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	grants, err := darwinSearchGrants([]string{filepath.Join(worker, "launcher")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range append(hidden, filepath.Join(worker, "missing")) {
+		if err := darwinCheckSearchGrants(grants, []string{path}); err != nil {
+			t.Errorf("healthy %s failed preflight: %v", filepath.Base(path), err)
+		}
+	}
+}
+
 func TestDarwinSearchGrantsRejectAlreadySearchableCredentials(t *testing.T) {
 	for _, acl := range []bool{false, true} {
 		name := "mode"

@@ -202,7 +202,8 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 		ID: j.ID, Project: s.Project, Class: s.Class, State: j.State, Queued: j.Queued, Deadline: s.Deadline,
 		StartBy: q.startBy(j, q.clock.Now()), GiveUpAt: s.GiveUpAt, Front: j.Front, Work: q.work(j), MemoryWork: memoryWork(j), Variants: q.variants[j.ID],
 		Inputs: q.inputKeys(j), Excluded: s.ExcludedMachines, Resumable: s.Resumable, Preemptible: s.Preemptible, Refused: j.Refused,
-		PlannedStops: j.PlannedStops, LastPlannedStop: j.LastPlannedStop, Running: running,
+		LaunchRefusals: j.LaunchRefusals,
+		PlannedStops:   j.PlannedStops, LastPlannedStop: j.LastPlannedStop, Running: running,
 		Ready:     s.After == nil || j.Dependency != nil && j.Dependency.State == "ready",
 		Extension: s.Extension, Recheck: len(s.ExtensionCheck) > 0,
 		Ephemeral: s.WorkerData == contract.WorkerDataEphemeral,
@@ -334,7 +335,11 @@ func (q *Queue) apply(p contract.Plan) error {
 			if j := w.job(id); j != nil && j.State == contract.StateQueued && j.CancelledAt == nil {
 				cause := p.Failures[id]
 				j.Cause = &cause
-				q.finish(w, j, contract.StateFailed, cause.Code, cause.Reason+". Ask the host operator to repair plain-job isolation, then resubmit.")
+				reason := deterministicRefusalReason(&cause)
+				if cause.Code == contract.CauseDarwinPlainJobIsolation {
+					reason = cause.Reason + ". Ask the host operator to repair plain-job isolation, then resubmit."
+				}
+				q.finish(w, j, contract.StateFailed, cause.Code, reason)
 			}
 		}
 		for id, j := range q.jobs {

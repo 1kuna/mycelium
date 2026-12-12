@@ -3,6 +3,7 @@ package runtime
 /*
 #include <libproc.h>
 #include <sys/acl.h>
+#include <sys/stat.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,9 +28,14 @@ static int myce_cwd(pid_t pid, char *path, size_t len) {
 
 // Only deny ACEs can coexist with an owner-only POSIX privacy barrier.
 // Treat unknown ACL metadata as an unproven barrier.
-static int myce_acl_cannot_grant(const char *path) {
+static int myce_acl_cannot_grant(const char *path, dev_t dev, ino_t ino) {
 	acl_t acl = acl_get_file(path, ACL_TYPE_EXTENDED);
-	if (acl == NULL) return errno == ENOATTR;
+	if (acl == NULL) {
+		if (errno != ENOATTR && errno != ENOENT) return 0;
+		// macOS can return ENOENT for an existing file with no ACL.
+		struct stat info;
+		return stat(path, &info) == 0 && info.st_dev == dev && info.st_ino == ino;
+	}
 	acl_entry_t entry;
 	int id = ACL_FIRST_ENTRY;
 	int safe = 0;
@@ -68,10 +74,11 @@ import (
 
 const sandboxExec = "/usr/bin/sandbox-exec"
 
-func darwinACLCannotGrant(path string) bool {
+func darwinACLCannotGrant(path string, info os.FileInfo) bool {
 	name := C.CString(path)
 	defer C.free(unsafe.Pointer(name))
-	return C.myce_acl_cannot_grant(name) != 0
+	st := info.Sys().(*syscall.Stat_t)
+	return C.myce_acl_cannot_grant(name, C.dev_t(st.Dev), C.ino_t(st.Ino)) != 0
 }
 
 func mountEnvironment([]string) error {

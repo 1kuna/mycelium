@@ -684,17 +684,65 @@ func TestDeterministicRefusalDoesNotCountIneligiblePeer(t *testing.T) {
 	s := spec("one-eligible")
 	s.AllowedMachines = []string{"m1"}
 	j := e.submit(s)
-	for range 2 {
-		e.tick()
-		start := find(e.checkin("m1", "s1"), contract.ActStart)
-		if start == nil || start.Ref.Job != j.ID {
-			t.Fatalf("no offer to the eligible machine: %+v", start)
-		}
-		e.checkin("m1", "s1", contract.AttemptReport{Ref: start.Ref, Phase: contract.PhaseRefused,
-			Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "launch_failed"}})
+	e.tick()
+	start := find(e.checkin("m1", "s1"), contract.ActStart)
+	if start == nil || start.Ref.Job != j.ID {
+		t.Fatalf("no offer to the eligible machine: %+v", start)
 	}
-	if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "launch_failed" {
+	const reason = "plain macOS job search grant could expose protected worker storage"
+	e.checkin("m1", "s1", contract.AttemptReport{Ref: start.Ref, Phase: contract.PhaseRefused,
+		Cause: &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseDarwinJobSearchGrant, Reason: reason}})
+	if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != contract.CauseDarwinJobSearchGrant || !strings.Contains(got.Reason, reason) {
 		t.Fatalf("ineligible peer masked deterministic refusal: state=%s diagnostic=%q", got.State, got.DiagnosticCode)
+	}
+}
+
+func TestDeterministicRefusalWaitsForInteractivePeer(t *testing.T) {
+	for _, free := range []float64{0, 8} {
+		t.Run(fmt.Sprintf("peer cores=%g", free), func(t *testing.T) {
+			e := newEnv(t)
+			e.cfg.Planner = plan.New()
+			e.reopen()
+			peer := func(cores float64) contract.CheckinReply {
+				t.Helper()
+				inv := inventory
+				inv.Role = "interactive"
+				r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m2", Session: "s2", Inventory: &inv,
+					Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: cores,
+						Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return r
+			}
+			j := e.submit(spec("interactive-peer"))
+			e.checkin("m1", "s1")
+			e.tick()
+			first := find(e.checkin("m1", "s1"), contract.ActStart)
+			if first == nil {
+				t.Fatal("ordinary host was not offered the job")
+			}
+			peer(free)
+			e.checkin("m1", "s1", contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused,
+				Cause: &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseDarwinJobSearchGrant}})
+			e.reopen()
+			e.checkin("m1", "s1")
+			peer(free)
+			e.tick()
+			if got := find(e.checkin("m1", "s1"), contract.ActStart); got != nil {
+				t.Fatalf("deterministically refused route was offered again: %+v", got)
+			}
+			if free == 0 {
+				if got := e.job(j.ID); got.State != contract.StateQueued {
+					t.Fatalf("job did not wait for its only remaining route: %s", got.State)
+				}
+				peer(8)
+				e.tick()
+			}
+			if got := find(peer(8), contract.ActStart); got == nil || got.Ref.Job != j.ID {
+				t.Fatalf("available interactive host did not take over: %+v", got)
+			}
+		})
 	}
 }
 

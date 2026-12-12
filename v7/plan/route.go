@@ -40,7 +40,7 @@ type route struct {
 	missing     *contract.EnvironmentRecipe // shared GPU recipe to build before a grant
 	backfill    bool                        // admitted as movable backfill behind a fence
 
-	isolationFault bool // a worker-wide plain-job refusal
+	launchFault *contract.Cause // a permanent refusal of this job's route
 }
 
 func (r *route) open() bool      { return r.ruled == "" && r.block == nil }
@@ -164,7 +164,12 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 		return r
 	}
 	if fault := m.v.Inventory.PlainJobFault(*v); fault != "" {
-		r.ruled, r.isolationFault = fault, true
+		r.ruled = fault
+		r.launchFault = &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseDarwinPlainJobIsolation, Reason: fault}
+		return r
+	}
+	if cause, refused := j.v.LaunchRefusals[m.v.ID]; refused {
+		r.ruled, r.launchFault = cmp.Or(cause.Reason, cause.Code), &cause
 		return r
 	}
 	r.sizeHost()
@@ -458,6 +463,9 @@ func ruleOut(jv *contract.JobView, v *contract.Variant, m *machine) string {
 // whether a deterministic refusal can try another machine. A compatible route
 // can still be busy, withheld by its owner, or waiting for an environment.
 func LaunchCompatible(j *contract.JobView, v contract.Variant, m *contract.MachineView) bool {
+	if _, refused := j.LaunchRefusals[m.ID]; refused {
+		return false
+	}
 	v = v.ForInventory(m.Inventory)
 	if m.Inventory.PlainJobFault(v) != "" || ruleOut(j, &v, &machine{v: m}) != "" {
 		return false

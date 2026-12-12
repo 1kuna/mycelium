@@ -35,6 +35,8 @@ type Job struct {
 	// Refused counts each machine's host-side launch refusals for this job
 	// since its last start there.
 	Refused map[string]int `json:"refused,omitempty"`
+	// LaunchRefusals excludes a host for this job after a deterministic refusal.
+	LaunchRefusals map[string]contract.Cause `json:"launch_refusals,omitempty"`
 
 	Pause         *contract.JobPause `json:"pause,omitempty"`
 	PauseRevision uint64             `json:"pause_revision"`

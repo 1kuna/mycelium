@@ -619,6 +619,7 @@ type RunningAttempt struct {
 // JobView is one schedulable job as the planner sees it.
 type JobView struct {
 	Refused         map[string]int // recent launch refusals by machine for this job
+	LaunchRefusals  map[string]Cause
 	ID              string
 	Project         string
 	Class           string // production | interactive | deadline | experiment | ci | test | batch | rollout | eval

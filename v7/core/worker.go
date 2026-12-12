@@ -1058,38 +1058,32 @@ var deterministic = map[string]bool{
 	contract.CauseDarwinJobSearchGrant: true,
 }
 
-// refused records a deterministic launch refusal. A machine that refused
-// the job twice running can't run it; once that holds on every machine that
-// can, the job fails with that finding instead of being granted again on
-// every pass (spec 2.4, item 10).
+// A deterministic launch refusal removes this machine from consideration
+// for the job. Other eligible machines can take it once they have room.
 func (q *Queue) refused(w *txn, j *store.Job, machine string, cause *contract.Cause) {
 	if j == nil || j.State.Terminal() || j.CancelledAt != nil {
 		return
 	}
-	recordRefusal(j, machine)
+	j.LaunchRefusals = maps.Clone(j.LaunchRefusals)
+	if j.LaunchRefusals == nil {
+		j.LaunchRefusals = map[string]contract.Cause{}
+	}
+	j.LaunchRefusals[machine] = *cause
 	jv := q.jobView(j, nil)
-	compatible := 0
-	for id, m := range q.machines {
+	for _, m := range q.machines {
 		mv := q.machineView(m, w.now, nil)
-		if !slices.ContainsFunc(jv.Variants, func(v contract.Variant) bool {
+		if slices.ContainsFunc(jv.Variants, func(v contract.Variant) bool {
 			return plan.LaunchCompatible(&jv, v, &mv)
 		}) {
-			continue
-		}
-		if j.Refused[id] < 2 {
 			return
 		}
-		compatible++
 	}
-	if compatible > 0 {
-		j.Cause = cause
-		detail := cause.Code
-		if cause.Reason != "" {
-			detail = cause.Reason
-		}
-		q.finish(w, j, contract.StateFailed, cause.Code,
-			"every machine that can run this job refused its launch twice ("+detail+"). Check the job's logs, fix the cause, and resubmit.")
-	}
+	j.Cause = cause
+	q.finish(w, j, contract.StateFailed, cause.Code, deterministicRefusalReason(cause))
+}
+
+func deterministicRefusalReason(cause *contract.Cause) string {
+	return "no eligible machine remains after a launch refusal (" + cmp.Or(cause.Reason, cause.Code) + "). Check the job's logs, fix the cause, and resubmit."
 }
 
 // retainProgress keeps an attempt's newest application progress report
