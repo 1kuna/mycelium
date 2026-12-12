@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/store"
 
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -40,11 +41,12 @@ func (l *link) Send(to uint64, data []byte) {
 func (l *link) Disconnect() { close(l.closed) }
 
 type replica struct {
-	id      Identity
-	path    string
-	node    *Node
-	applied uint64
-	values  []string
+	id        Identity
+	path      string
+	queuePath string
+	node      *Node
+	applied   uint64
+	values    []string
 }
 
 func (r *replica) apply(e pb.Entry) error {
@@ -67,6 +69,10 @@ type network struct {
 }
 
 func cluster(t *testing.T) *network {
+	return newNetwork(t, nil)
+}
+
+func newNetwork(t *testing.T, source *store.DB) *network {
 	m := &network{t: t, clock: contract.NewFakeClock(time.Unix(1000, 0))}
 	conf := pb.ConfState{Voters: []uint64{1, 2, 3}, Learners: []uint64{4, 5}}
 	for id := uint64(1); id <= 5; id++ {
@@ -74,6 +80,15 @@ func cluster(t *testing.T) *network {
 		m.peers[id] = r
 		if err := Bootstrap(r.path, r.id, conf); err != nil {
 			t.Fatal(err)
+		}
+		if source != nil {
+			r.queuePath = filepath.Join(filepath.Dir(r.path), "queue.db")
+			if err := source.BackupSeed(t.Context(), fmt.Sprint(id), r.queuePath); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.BindReplica(r.queuePath, r.id.Cluster, id, source.Seq()); err != nil {
+				t.Fatal(err)
+			}
 		}
 		m.start(id)
 		t.Cleanup(func() { m.stop(id) })
@@ -84,14 +99,20 @@ func cluster(t *testing.T) *network {
 
 func (m *network) start(id uint64) {
 	r := m.peers[id]
-	n, err := Open(r.path, Config{
+	cfg := Config{
 		Identity: r.id, Clock: m.clock, Transport: &link{id, m, make(chan struct{})},
-		Applied: r.applied, Apply: r.apply, LocalTimeout: 2 * time.Second, CommitTimeout: 4 * time.Second,
-	})
+		LocalTimeout: 2 * time.Second, CommitTimeout: 4 * time.Second,
+	}
+	var err error
+	if r.queuePath != "" {
+		r.node, err = OpenQueue(r.path, r.queuePath, cfg)
+	} else {
+		cfg.Applied, cfg.Apply = r.applied, r.apply
+		r.node, err = Open(r.path, cfg)
+	}
 	if err != nil {
 		m.t.Fatal(err)
 	}
-	r.node = n
 }
 
 func (m *network) stop(id uint64) {

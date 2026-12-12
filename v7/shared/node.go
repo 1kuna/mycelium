@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/store"
 
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -41,6 +42,7 @@ type Node struct {
 	cfg         Config
 	raw         *raft.RawNode
 	log         *logStore
+	queue       *store.DB
 	applied     uint64
 	appliedTerm uint64
 	progress    progress
@@ -52,6 +54,34 @@ type Node struct {
 }
 
 func Open(path string, cfg Config) (*Node, error) {
+	return openNode(path, cfg, 0)
+}
+
+// OpenQueue recovers a bound queue from its own applied position. The log
+// must contain that exact committed position before suffix replay starts.
+func OpenQueue(path, queuePath string, cfg Config) (*Node, error) {
+	if cfg.Applied != 0 || cfg.Apply != nil {
+		return nil, errors.New("shared: queue supplies its own state machine")
+	}
+	db, pos, err := store.OpenReplica(queuePath, cfg.Cluster, cfg.Member, cfg.Clock)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Applied = pos.Index
+	cfg.Apply = func(e pb.Entry) error {
+		_, err := db.ApplyEntry(store.Position{Index: e.Index, Term: e.Term}, e.Data)
+		return err
+	}
+	n, err := openNode(path, cfg, pos.Term)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	n.queue = db
+	return n, nil
+}
+
+func openNode(path string, cfg Config, appliedTerm uint64) (*Node, error) {
 	if cfg.Apply == nil || cfg.Clock == nil || cfg.Transport == nil || cfg.LocalTimeout <= 0 || cfg.CommitTimeout <= 0 {
 		return nil, errors.New("shared: incomplete member configuration")
 	}
@@ -62,6 +92,13 @@ func Open(path string, cfg Config) (*Node, error) {
 	if cfg.Applied < Genesis || cfg.Applied > log.hard.Commit {
 		log.db.Close()
 		return nil, errors.New("shared: invalid applied index")
+	}
+	if appliedTerm != 0 {
+		term, err := log.Term(cfg.Applied)
+		if err != nil || term != appliedTerm {
+			log.db.Close()
+			return nil, errors.New("shared: applied term does not match log")
+		}
 	}
 	raw, err := raft.NewRawNode(&raft.Config{
 		ID: cfg.Member, Storage: log, Applied: cfg.Applied,
@@ -74,7 +111,7 @@ func Open(path string, cfg Config) (*Node, error) {
 		log.db.Close()
 		return nil, err
 	}
-	n := &Node{cfg: cfg, raw: raw, log: log, applied: cfg.Applied}
+	n := &Node{cfg: cfg, raw: raw, log: log, applied: cfg.Applied, appliedTerm: appliedTerm}
 	n.progress.start(cfg)
 	if err := n.run(n.beginBoot); err != nil {
 		n.Close()
@@ -85,6 +122,9 @@ func Open(path string, cfg Config) (*Node, error) {
 
 func (n *Node) Close() error {
 	n.progress.withdraw()
+	if n.queue != nil {
+		return errors.Join(n.queue.Close(), n.log.db.Close())
+	}
 	return n.log.db.Close()
 }
 

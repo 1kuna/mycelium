@@ -11,7 +11,7 @@ import (
 // Journal bookkeeping is local to the migration source. The empty ID is
 // the retained lower boundary. Named rows protect independent seed cursors.
 func (d *DB) updateJournal(fn func(*sql.Tx) error) error {
-	if d.seed {
+	if d.role != standalone {
 		return errSeed
 	}
 	d.wmu.Lock()

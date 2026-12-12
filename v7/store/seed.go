@@ -15,18 +15,18 @@ import (
 
 const seedAppID = 0x4d594353 // MYCS in the SQLite file header
 
-var errSeed = errors.New("store: a migration seed accepts replay only")
+var errSeed = errors.New("store: standalone write unavailable on a seed or replica")
 
 // OpenSeed opens an existing marked copy without running schema changes
 // or independent migrations. Its sequence is the starting cursor for replay.
 func OpenSeed(path string) (*DB, error) {
-	return open(path, nil, true)
+	return open(path, nil, migrationSeed)
 }
 
 // BackupSeed takes an online backup on the reader pool without holding the
 // writer. Publish only a marked, self-contained file, never over an old root.
 func (d *DB) BackupSeed(ctx context.Context, id, path string) (err error) {
-	if d.seed {
+	if d.role != standalone {
 		return errSeed
 	}
 	if err := d.pinSeed(id); err != nil {

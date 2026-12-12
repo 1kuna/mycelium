@@ -80,7 +80,7 @@ func counters(tx *sql.Tx) (map[string]int64, error) {
 // rolls it back before returning the proposal. A retry returns its durable
 // receipt instead, without invoking fn or taking another sequence.
 func (d *DB) Prepare(op Operation, fn func(*Tx) ([]byte, error)) ([]byte, *Receipt, error) {
-	if d.seed {
+	if d.role == migrationSeed {
 		return nil, nil, errSeed
 	}
 	if op.ID == "" || !utf8.ValidString(op.ID) {
@@ -158,16 +158,29 @@ func (b *writeBatch) decode(data []byte) error {
 	return nil
 }
 
-// ApplyBatch installs an ordered decision, including the receipt and event
-// rows. The caller must establish commit before calling this on a member.
+// ApplyBatch installs an ordered decision on a standalone writer or seed.
+// Bound replicas require an indexed ApplyEntry instead.
 func (d *DB) ApplyBatch(data []byte) (Receipt, error) {
+	if d.role == replica {
+		return Receipt{}, errors.New("store: replica requires a committed log position")
+	}
+	return d.apply(data, nil)
+}
+
+func (d *DB) apply(data []byte, p *Position) (Receipt, error) {
+	barrier := p != nil && len(data) == 0
 	var b writeBatch
-	if err := b.decode(data); err != nil {
-		return Receipt{}, err
+	if !barrier {
+		if err := b.decode(data); err != nil {
+			return Receipt{}, err
+		}
+		if p != nil && b.JournalOnly {
+			return Receipt{}, errors.New("store: migration record in Raft log")
+		}
 	}
 	d.wmu.Lock()
 	defer d.wmu.Unlock()
-	if b.Base != d.seq {
+	if !barrier && b.Base != d.seq {
 		return Receipt{}, fmt.Errorf("store: batch base %d, have %d", b.Base, d.seq)
 	}
 	tx, err := d.w.Begin()
@@ -178,45 +191,68 @@ func (d *DB) ApplyBatch(data []byte) (Receipt, error) {
 	if err := d.checkBase(tx); err != nil {
 		return Receipt{}, err
 	}
-	journal, err := d.journaling(tx)
-	if err != nil {
-		return Receipt{}, err
-	}
-	for _, e := range b.Effects {
-		if err := e.apply(tx); err != nil {
+	if d.role == migrationSeed {
+		if err := checkSeed(tx); err != nil {
 			return Receipt{}, err
 		}
 	}
-	if err := b.verify(tx); err != nil {
+	c := Commit{Seq: d.seq}
+	if !barrier {
+		c, err = d.install(tx, &b, data)
+		if err != nil {
+			return Receipt{}, err
+		}
+	}
+	if p != nil {
+		if err := p.advance(tx, d.seq, c.Seq); err != nil {
+			return Receipt{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		return Receipt{}, err
+	}
+	if !barrier {
+		d.publish(c)
+	}
+	return b.Receipt, nil
+}
+
+func (d *DB) install(tx *sql.Tx, b *writeBatch, data []byte) (Commit, error) {
+	journal, err := d.journaling(tx)
+	if err != nil {
+		return Commit{}, err
+	}
+	for _, e := range b.Effects {
+		if err := e.apply(tx); err != nil {
+			return Commit{}, err
+		}
+	}
+	if err := b.verify(tx); err != nil {
+		return Commit{}, err
 	}
 	if !b.JournalOnly {
 		if err := b.Receipt.save(tx); err != nil {
-			return Receipt{}, err
+			return Commit{}, err
 		}
 	}
 	if journal {
 		if err := appendJournal(tx, b.Receipt.Seq, data); err != nil {
-			return Receipt{}, err
+			return Commit{}, err
 		}
 	}
 	c := Commit{Seq: b.Receipt.Seq, At: time.Unix(0, b.At).UTC()}
 	rows, err := tx.Query("SELECT seq, at, tbl, id, op, data FROM changes WHERE seq=? ORDER BY n", c.Seq)
 	if err != nil {
-		return Receipt{}, err
+		return Commit{}, err
 	}
 	events, err := readChanges(rows, 1)
 	if err != nil {
-		return Receipt{}, err
+		return Commit{}, err
 	}
 	if len(events) != 0 {
 		c.Changes = events[0].Changes
 	}
-	if err := tx.Commit(); err != nil {
-		return Receipt{}, err
-	}
-	d.publish(c)
-	return b.Receipt, nil
+	return c, nil
 }
 
 func (r Receipt) save(tx *sql.Tx) error {
