@@ -1,0 +1,80 @@
+package core
+
+import (
+	"cmp"
+	"fmt"
+	"strings"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/store"
+)
+
+func validateReplicas(s contract.Spec, preflight error) error {
+	if preflight != nil {
+		return preflight
+	}
+	if s.Class != "interactive" || !s.Preemptible || s.SubmissionKey == "" || s.FanOut == nil || s.After != nil {
+		return apiErr(400, "job_spec_invalid", "replicas require a keyed, preemptible interactive fan-out without dependencies")
+	}
+	for _, p := range s.FanOut.Pieces {
+		if len(p.Args) != 0 {
+			return apiErr(400, "job_spec_invalid", "replicas must use the same command")
+		}
+	}
+	for name := range s.Files {
+		if strings.HasPrefix(name, piecePrefix) {
+			return apiErr(400, "job_spec_invalid", "replicas must use the same inputs")
+		}
+	}
+	return nil
+}
+
+func noRoom(available int, why string) error {
+	return &contract.APIError{Status: 409, Code: "replica_capacity", Available: &available,
+		Message: fmt.Sprintf("can start %d replicas now: %s", available, why)}
+}
+
+// grantReplicas runs normal placement with the proposed children in the
+// snapshot. Only their grants belong to this transaction. In particular a
+// proposed stop is neither available capacity nor permission to issue it.
+// The regular pass after commit handles the rest of the queue.
+func (q *Queue) grantReplicas(w *txn, jobs []*store.Job, variants []contract.Variant) error {
+	s := q.snapshot()
+	parent := jobs[0]
+	for _, child := range jobs[1:] {
+		v := q.jobView(child, nil)
+		v.Variants = variants
+		v.Group, v.GroupLimit = parent.ID, parent.Spec.FanOut.MaxConcurrency
+		s.Jobs = append(s.Jobs, v)
+	}
+	if q.estimator != nil {
+		fillEstimates(&s, q.estimator)
+	}
+	p := q.cfg.Planner.Plan(s)
+	available := 0
+	for order, st := range p.Starts {
+		if child := w.jobs[st.Job]; child != nil && child.Parent == parent.ID {
+			w.grant(st, order, child, variants[st.Variant])
+			available++
+		}
+	}
+	for _, child := range jobs[1:] {
+		if child.State != contract.StateRunning {
+			r := p.Reasons[child.ID]
+			why := cmp.Or(r.Detail, r.Clears, r.Code, "no device available")
+			for _, m := range s.Machines {
+				if m.ID != r.Machine {
+					continue
+				}
+				for _, a := range m.Running {
+					if a.Class == "production" {
+						why += " (production work holds resources on this machine)"
+						break
+					}
+				}
+			}
+			return noRoom(available, why)
+		}
+	}
+	return nil
+}

@@ -9,6 +9,20 @@ The queue-hosted model catalog, its `/v1` and `/models/NAME` endpoints, the
 names one receives the generic unknown-route, field or command error. Run the
 server as a sidecar instead, as below.
 
+## Immediate replica admission
+
+A service controller with queue access submits a regular job spec to
+`POST /api/jobs/replicas`. Use a unique submission key, `class: interactive`,
+`preemptible: true` and one `fan_out.pieces` key per identical copy. All
+copies start from the same command and inputs, without an upstream dependency.
+
+The queue either grants every piece together or returns HTTP 409 with
+`code: replica_capacity`, an integer `available` and the placement reason
+in `error`. A refusal creates no work and leaves the key free. After a lost
+reply, repeat the identical request with its key. A grant reserves room for
+startup. The controller must check readiness and cancel the parent if startup
+fails. After admission each piece can yield and restart independently.
+
 ## Native job sidecars
 
 A job can start helper processes that live and die with its attempt:
