@@ -103,7 +103,7 @@ func openNode(path string, cfg Config, appliedTerm uint64) (*Node, error) {
 		ID: cfg.Member, Storage: log, Applied: cfg.Applied,
 		HeartbeatTick: 1, ElectionTick: 10, PreVote: true, CheckQuorum: true,
 		StepDownOnRemoval: true, DisableProposalForwarding: true, ReadOnlyOption: raft.ReadOnlySafe,
-		MaxSizePerMsg: maxAppendFrame, MaxInflightBytes: maxDecisionBytes, MaxInflightMsgs: 16,
+		MaxSizePerMsg: maxAppendFrame, MaxInflightBytes: maxChunkBytes, MaxInflightMsgs: 16,
 		MaxCommittedSizePerReady: maxDecisionBytes, MaxUncommittedEntriesSize: maxDecisionBytes,
 	})
 	if err != nil {
