@@ -125,6 +125,11 @@ func (m *Mirror) Run(ctx context.Context, q contract.Queue) error {
 				changed = true
 			case e, ok := <-events:
 				if !ok {
+					// A term-bound queue can stop serving while the
+					// mirror is still needed. Surface that to its owner.
+					if source, ok := q.(interface{ EventStreamError() error }); ok && ctx.Err() == nil {
+						return source.EventStreamError()
+					}
 					return nil
 				}
 				changed = e.Kind == "job"

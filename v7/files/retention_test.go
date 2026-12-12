@@ -223,3 +223,29 @@ func eventually(t *testing.T, what string, cond func() bool) {
 		}
 	}
 }
+
+type endedMirrorQueue struct {
+	viewQueue
+	cause error
+}
+
+func (q endedMirrorQueue) Events(context.Context, uint64) (<-chan contract.Event, error) {
+	events := make(chan contract.Event)
+	close(events)
+	return events, nil
+}
+
+func (q endedMirrorQueue) EventStreamError() error { return q.cause }
+
+func TestMirrorReportsLostSubscription(t *testing.T) {
+	q := endedMirrorQueue{cause: errors.New("serving term ended")}
+	m := NewMirror(nil, t.TempDir(), contract.NewFakeClock(time.Now()), nil)
+	if err := m.Run(t.Context(), q); !errors.Is(err, q.cause) {
+		t.Fatalf("mirror silently lost its subscription: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := m.Run(ctx, q); err != nil {
+		t.Fatalf("cancelled mirror reported term loss: %v", err)
+	}
+}

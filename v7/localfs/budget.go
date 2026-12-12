@@ -47,3 +47,8 @@ func (b *WriteBudget) Add(name string, size uint64) error {
 	b.Bytes += (content + metadata) * b.block
 	return nil
 }
+
+// DiskFloor is the MY-58 free-space reserve shared by jobs and queue migration.
+func DiskFloor(total uint64) uint64 {
+	return max(min(40<<30, total/4), total/100, 256<<20)
+}

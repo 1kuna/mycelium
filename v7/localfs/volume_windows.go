@@ -1,6 +1,7 @@
 package localfs
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -78,4 +79,24 @@ func Device(path string) (uint64, error) {
 	var serial uint32
 	err = windows.GetVolumeInformation(name, nil, 0, &serial, nil, nil, nil, 0)
 	return uint64(serial), err
+}
+
+// VolumeUsage measures the local volume by the GUID of the held handle.
+func VolumeUsage(file *os.File) (id string, free, total uint64, err error) {
+	const volumeNameGUID = 1
+	var buf [32768]uint16
+	n, err := windows.GetFinalPathNameByHandle(windows.Handle(file.Fd()), &buf[0], uint32(len(buf)), volumeNameGUID)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	if n >= uint32(len(buf)) {
+		return "", 0, 0, windows.ERROR_INSUFFICIENT_BUFFER
+	}
+	prefix, _, ok := strings.Cut(windows.UTF16ToString(buf[:n]), "}\\")
+	if !ok {
+		return "", 0, 0, windows.ERROR_INVALID_NAME
+	}
+	id = strings.ToLower(prefix + "}\\")
+	free, total, err = Usage(id)
+	return id, free, total, err
 }

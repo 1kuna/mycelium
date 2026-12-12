@@ -22,7 +22,9 @@ type Leader struct {
 	q             *Queue
 	driver        *shared.Driver
 	term          uint64
-	applied       uint64          // queue sequence of the memory image, guarded by q.mu
+	applied       uint64        // queue sequence of the memory image, guarded by q.mu
+	changed       chan struct{} // closed on publication, guarded by q.mu
+	lost, stopped <-chan struct{}
 	scheduler     store.Operation // internal receipt stream, guarded by q.planMu
 	replanPending bool            // guarded by q.mu
 }
@@ -73,9 +75,11 @@ func loadLeader(ctx context.Context, cfg Config, d *shared.Driver, term uint64) 
 	}); err != nil {
 		return nil, err
 	}
-	if _, err := l.read(ctx, func(*store.Tx) ([]byte, error) { return nil, nil }); err != nil {
+	barrier, err := l.read(ctx, func(*store.Tx) ([]byte, error) { return nil, nil })
+	if err != nil {
 		return nil, err
 	}
+	l.lost, l.stopped = barrier.Lost, barrier.Stopped
 	q.openedAt = q.clock.Now()
 	return l, nil
 }
@@ -127,8 +131,8 @@ func (l *Leader) CapacityHistory(from, through time.Time) ([]contract.CapacityMi
 
 // A caller waiting behind publication must leave q.mu free for the owner,
 // including after cancellation.
-func (l *Leader) read(ctx context.Context, fn func(*store.Tx) ([]byte, error)) ([]byte, error) {
-	reply, err := l.driver.Read(ctx, l.term, func(tx *store.Tx) ([]byte, error) {
+func (l *Leader) read(ctx context.Context, fn func(*store.Tx) ([]byte, error)) (shared.Reply, error) {
+	return l.driver.Read(ctx, l.term, func(tx *store.Tx) ([]byte, error) {
 		l.q.mu.Lock()
 		defer l.q.mu.Unlock()
 		if err := l.checkImage(tx); err != nil {
@@ -136,7 +140,6 @@ func (l *Leader) read(ctx context.Context, fn func(*store.Tx) ([]byte, error)) (
 		}
 		return fn(tx)
 	})
-	return reply.Value, err
 }
 
 func (l *Leader) write(ctx context.Context, priority shared.Priority, op store.Operation, decide func(decision) ([]byte, error)) (shared.Reply, error) {
@@ -147,7 +150,7 @@ func (l *Leader) write(ctx context.Context, priority shared.Priority, op store.O
 // when the caller cancelled after proposal or only a receipt changed.
 func (l *Leader) commit(ctx context.Context, priority shared.Priority, op store.Operation, decide func(decision) ([]byte, error), publish func()) (shared.Reply, error) {
 	// Reserve internal receipts even before the first operation in a stream.
-	if op.Round == 0 && (strings.HasPrefix(op.ID, checkinPrefix) || strings.HasPrefix(op.ID, completePrefix) || op.ID == schedulerID) {
+	if op.Round == 0 && (strings.HasPrefix(op.ID, checkinPrefix) || strings.HasPrefix(op.ID, completePrefix) || op.ID == schedulerID || op.ID == fileCallbackID) {
 		return shared.Reply{}, fieldErr(contract.CodeRequestInvalid, "operation_id", "reserved for internal queue operations")
 	}
 	var pending *txn
@@ -179,7 +182,7 @@ func (l *Leader) commit(ctx context.Context, priority shared.Priority, op store.
 		if publish != nil {
 			publish()
 		}
-		l.applied = seq
+		l.publishSequence(seq)
 	})
 }
 
@@ -209,7 +212,8 @@ func WithOperationID(ctx context.Context, id string) context.Context {
 }
 
 func (l *Leader) Setting(ctx context.Context, key string) ([]byte, error) {
-	return l.read(ctx, func(tx *store.Tx) ([]byte, error) { return readSetting(tx, key) })
+	reply, err := l.read(ctx, func(tx *store.Tx) ([]byte, error) { return readSetting(tx, key) })
+	return reply.Value, err
 }
 
 func (l *Leader) SetSetting(ctx context.Context, key string, value []byte) error {

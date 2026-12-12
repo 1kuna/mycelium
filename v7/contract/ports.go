@@ -77,10 +77,11 @@ type Queue interface {
 	// outside every lock.
 	FileStored(ctx context.Context, ref FileRef) error
 
-	// Events delivers committed changes after commit, in order and without
-	// gaps, from After: a reader that falls behind continues from the change
-	// log. The channel closes only when ctx ends or the queue closes. Wait
-	// long-polls, webhooks and health alerts read it.
+	// Events delivers committed changes in order, catching up from retained
+	// history. Standalone starts after the cursor. A term-bound subscription
+	// replays the cursor commit inclusively on reconnect: use (Seq, Index)
+	// to deduplicate a partially delivered commit. The channel closes on
+	// cancellation, queue shutdown or the end of the serving term.
 	EventSequence() uint64
 	Events(ctx context.Context, after uint64) (<-chan Event, error)
 
@@ -108,6 +109,7 @@ type View struct {
 
 type Event struct {
 	Seq      uint64    `json:"seq"`
+	Index    int       `json:"index,omitempty"` // zero-based within a replicated commit
 	At       time.Time `json:"at"`
 	Kind     string    `json:"kind"` // job | machine | alert | policy | receiver | submission
 	Job      string    `json:"job,omitempty"`

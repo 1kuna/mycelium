@@ -42,16 +42,16 @@ func seedFileAt(root *os.Root, name string) (*seedFile, error) {
 		return nil, err
 	}
 	info, err := root.Lstat(name)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err != nil {
 		return nil, err
 	}
-	if info != nil && !info.Mode().IsRegular() {
+	if !info.Mode().IsRegular() {
 		return nil, errSeedDirectory
 	}
 	seedFiles.Lock()
 	defer seedFiles.Unlock()
 	for existing := range seedFiles.open {
-		if info == nil || !os.SameFile(info, existing.identity) {
+		if !os.SameFile(info, existing.identity) {
 			continue
 		}
 		if existing.name != name || !os.SameFile(parent, existing.parent) {
@@ -69,10 +69,7 @@ func seedFileAt(root *os.Root, name string) (*seedFile, error) {
 	if err != nil {
 		return nil, errors.Join(errSeedDirectory, err, file.closeHandles())
 	}
-	// A fresh backup is private until both SQLite connections close.
-	if info != nil {
-		seedFiles.open[file] = true
-	}
+	seedFiles.open[file] = true
 	return file, nil
 }
 
@@ -176,7 +173,12 @@ func checkSeedDirectory(root *os.Root, path string) error {
 	if err != nil {
 		return err
 	}
-	current, err := os.Stat(filepath.Dir(path))
+	currentRoot, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return errors.Join(errSeedDirectory, err)
+	}
+	defer currentRoot.Close()
+	current, err := currentRoot.Stat(".")
 	if err != nil {
 		return err
 	}

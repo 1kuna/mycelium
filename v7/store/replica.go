@@ -139,15 +139,6 @@ func (j *Journal) bindReplica(paths memberfs.Paths, id ReplicaID, openSeed func(
 		id.Cluster, strconv.FormatUint(id.Member, 10), id.Generation, id.Manifest[:], id.SealedSeq, d.seq); err != nil {
 		return err
 	}
-	// The connection is pinned even if the registered name has moved.
-	// Refuse to spend the pin until the original copy is back in place.
-	current, err := os.Lstat(path)
-	if err != nil || !os.SameFile(info, current) {
-		return errors.Join(errSeedDirectory, err)
-	}
-	if err := checkSeedDirectory(parent, path); err != nil {
-		return err
-	}
 	// Stage the whole binding before release. Commit the source first so
 	// recovery never needs a marker that has already disappeared. A crash
 	// between commits leaves an unbound, retired copy requiring a new seed.
@@ -163,6 +154,23 @@ func (j *Journal) bindReplica(paths memberfs.Paths, id ReplicaID, openSeed func(
 		}
 		if pending {
 			return errSeedCleanup
+		}
+		// Verification can take long enough for either directory to move.
+		// Recheck both probed roots and the exact seed before retiring its pin.
+		if err := checkSeedDirectory(roots.Log, paths.Log); err != nil {
+			return memberfs.StorageHold("log", filepath.Dir(paths.Log), err)
+		}
+		if paths.Queue != path {
+			if err := checkSeedDirectory(parent, paths.Queue); err != nil {
+				return memberfs.StorageHold("queue", filepath.Dir(paths.Queue), err)
+			}
+		}
+		if err := checkSeedDirectory(parent, path); err != nil {
+			return memberfs.StorageHold("queue", parent.Name(), err)
+		}
+		current, err := parent.Lstat(filepath.Base(path))
+		if err != nil || !os.SameFile(info, current) {
+			return memberfs.StorageHold("queue", parent.Name(), errors.Join(errSeedDirectory, err))
 		}
 		result, err := source.Exec(`DELETE FROM migration_pins WHERE id=? AND id<>''
 			AND id IN (SELECT id FROM migration_seeds WHERE path=? AND directory=? AND published=1)`, pin, path, directory)

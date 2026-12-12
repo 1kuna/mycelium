@@ -242,7 +242,14 @@ func TestJournalBackupWhileWriting(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer dir.Close()
-	err = d.copySeed(t.Context(), "copy", dir, func() error {
+	if err := dir.WriteFile("seed.db", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	created, err := dir.Stat("seed.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = d.copySeed(t.Context(), "copy", dir, created, func() error {
 		steps++
 		if steps == 1 && runtime.GOOS != "windows" {
 			if err := os.Rename(root, root+".moved"); err != nil {
@@ -951,6 +958,9 @@ func TestJournalExpiresAbandonedSeed(t *testing.T) {
 	}
 	if _, err := d.ApplyBatch(prepare(t, d, "client", func(*Tx) error { return nil })); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := d.JournalBatch(healthy, 1); err == nil {
+		t.Fatal("read retired history before reclamation")
 	}
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
