@@ -211,6 +211,12 @@ func pinLegacySupervisor(root string, leader int, birth string) (int, error) {
 }
 
 func holdsExitRecord(root string, leader int) bool {
+	// The worker's direct children include other supervisors and tools.
+	// Require the inherited supervisor invocation as well as the open file.
+	cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", leader))
+	if err != nil || !strings.HasSuffix(string(cmdline), "\x00"+childArg+"\x00supervise\x00"+planPath(root)+"\x00") {
+		return false
+	}
 	record, err := os.Stat(exitPath(root))
 	if err != nil || !record.Mode().IsRegular() {
 		return false

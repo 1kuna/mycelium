@@ -159,13 +159,15 @@ func supervise(path string) int {
 		}
 		rec.At = time.Now()
 		data, _ := json.Marshal(rec)
-		exits.Write(append(data, '\n'))
-		exits.Close()
 		if record != nil {
 			if err := publishRecord(record, exitPath(p.Dirs.Root), writeReserved(record, data)); err != nil {
 				fmt.Fprintln(os.Stderr, "mycelium runtime: record the exit:", err)
 			}
 		}
+		// A setup refusal lets the worker tear down the supervisor
+		// immediately. Publish the drain before handing it that decision.
+		exits.Write(append(data, '\n'))
+		exits.Close()
 		return rec.Code
 	}
 	fault := func(err error) int {
@@ -518,11 +520,9 @@ func RunProcessGroup(ctx context.Context, cmd *exec.Cmd) error {
 	var err error
 	select {
 	case err = <-observed:
+		err = errors.Join(err, member.signal(syscall.SIGKILL))
 	case <-ctx.Done():
-		err = ctx.Err()
-	}
-	if killErr := member.signal(syscall.SIGKILL); killErr != nil {
-		err = errors.Join(err, killErr)
+		err = errors.Join(ctx.Err(), member.signal(syscall.SIGKILL), <-observed)
 	}
 	waitErr := cmd.Wait()
 	if err != nil {

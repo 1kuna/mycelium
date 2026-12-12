@@ -4,6 +4,7 @@ package wsl
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/rpc"
@@ -143,6 +144,17 @@ type Reading struct {
 	Started      time.Time
 	LiveTree     bool
 	CustodyIssue string
+}
+
+// AttemptReading.Incomplete is local to each sampler and omitted from
+// JSON. Reconstitute it from the guest's typed failure at the bridge.
+func (r *Reading) UnmarshalJSON(data []byte) error {
+	type wire Reading
+	if err := json.Unmarshal(data, (*wire)(r)); err != nil {
+		return err
+	}
+	r.Attempt.Incomplete = r.CustodyIssue != ""
+	return nil
 }
 
 type Guest struct {

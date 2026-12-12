@@ -311,6 +311,22 @@ myce result "$job" --out result
 	}
 }
 
+// A background holder of the command's stdout must be stopped before
+// cmd.Wait starts its pipe timeout, while the group leader is waitable.
+func TestDevGroupStopsBeforeWait(t *testing.T) {
+	var output bytes.Buffer
+	code, err := runChild(t.Context(), []string{"sh", "-c", "sleep 10 & exit 0"}, "", "", "", nil, &output, &output)
+	if code != 0 || err != nil {
+		t.Fatalf("group exit: %d, %v", code, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	code, err = runChild(ctx, []string{"sleep", "10"}, "", "", "", nil, &output, &output)
+	if code != 130 || err != nil {
+		t.Fatalf("cancelled group exit: %d, %v", code, err)
+	}
+}
+
 func TestDevExitCodeAndUsage(t *testing.T) {
 	var out bytes.Buffer
 	if code := Session(context.Background(), []string{"--workers", "1", "--", "sh", "-c", "exit 7"}, strings.NewReader(""), &out, &out); code != 7 {

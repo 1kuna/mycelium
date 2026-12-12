@@ -266,6 +266,16 @@ func TestSessionMissingLeaderRetainsCustody(t *testing.T) {
 	if r.Exited(c) {
 		t.Fatal("released an ambiguous session")
 	}
+	stamp := filepath.Join(s.Dirs.Root, ".myce-legacy-boot")
+	if _, err := os.Stat(stamp); !os.IsNotExist(err) {
+		t.Fatalf("read-only maintenance wrote the boot fence: %v", err)
+	}
+	if r.RecoveredPreparationExited(c) {
+		t.Fatal("replay released an ambiguous preparation")
+	}
+	if _, err := os.Stat(stamp); err != nil {
+		t.Fatalf("preparation replay did not record its boot: %v", err)
+	}
 	proc, err := r.Adopt(t.Context(), c, nil, 0)
 	var failure *contract.CauseError
 	if proc != nil || !errors.As(err, &failure) || failure.Cause.Code != "custody_unresolved" {
@@ -274,7 +284,6 @@ func TestSessionMissingLeaderRetainsCustody(t *testing.T) {
 	if !alive(child) {
 		t.Fatal("signalled another session's child")
 	}
-	stamp := filepath.Join(s.Dirs.Root, ".myce-legacy-boot")
 	data, err = os.ReadFile(stamp)
 	if err != nil || r.Exited(c) {
 		t.Fatalf("legacy adoption lost its boot fence: %v", err)
@@ -520,8 +529,18 @@ func TestCgroupControlStaysOnPinnedLeaf(t *testing.T) {
 	}
 	p.Cgroup = ""
 	c.Group = "cgroup:" + g.path
-	if _, err := h.openGroup(c, p, false); err == nil {
-		t.Fatal("a legacy path authorized a populated replacement")
+	legacy, err := h.openGroup(c, p, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.close()
+	for _, err := range []error{legacy.freeze(), legacy.thaw(false), legacy.kill()} {
+		if !errors.Is(err, errLegacyOwnership) {
+			t.Fatalf("legacy control of a populated replacement: %v", err)
+		}
+	}
+	if pids, err := legacy.members(); len(pids) != 0 || !errors.Is(err, errLegacyOwnership) {
+		t.Fatalf("unverified leaf supplied signal targets: %v, %v", pids, err)
 	}
 	if _, err := os.Stat(filepath.Join(g.path, "cgroup.kill")); !os.IsNotExist(err) {
 		t.Fatal("replacement received a stop")

@@ -10,8 +10,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -25,15 +27,16 @@ const cgroupRoot = "/sys/fs/cgroup"
 // cgroupGroup is one attempt's cgroup under the worker slice: memory cap,
 // CPU weight, freeze and exact kill by the kernel.
 type cgroupGroup struct {
-	parent      *os.Root // outer attempt, owns cpu.weight
-	path        string
-	fd          *os.File // held until the supervisor is placed (CLONE_INTO_CGROUP)
-	weight      int
-	root        *os.Root // pinned across every control operation, including concurrent close
-	identity    string
-	observeOnly bool // legacy leaf without a verified supervisor
-	absent      bool
-	receipt     string // written before removing the empty leaf
+	parent   *os.Root // outer attempt, owns cpu.weight
+	path     string
+	fd       *os.File // held until the supervisor is placed (CLONE_INTO_CGROUP)
+	weight   int
+	root     *os.Root // pinned across every control operation, including concurrent close
+	identity string
+	legacy   *contract.Custody
+	verified atomic.Bool // verified the legacy supervisor in this pinned leaf
+	absent   bool
+	receipt  string // written before removing the empty leaf
 }
 
 // setupSlice prepares the delegated slice: the worker moves itself into a
@@ -205,6 +208,7 @@ func (h linuxHost) openCgroup(c contract.Custody, p *plan) (*cgroupGroup, error)
 	if h.slice == "" || g.attemptPath() != filepath.Join(h.slice, attemptCgroup(c.Ref)) || filepath.Clean(path) != path {
 		return nil, errors.New("cgroup does not belong to this attempt")
 	}
+	g.receipt = cgroupReceipt(c.Dirs.Root)
 	if versioned {
 		if c.Group != p.Cgroup {
 			return nil, errors.New("cgroup identity differs from the launch plan")
@@ -217,12 +221,14 @@ func (h linuxHost) openCgroup(c contract.Custody, p *plan) (*cgroupGroup, error)
 		if !ok || len(recorded) != len(boot) {
 			return nil, errors.New("invalid cgroup boot identity")
 		}
-		g.receipt = cgroupReceipt(c.Dirs.Root)
-		receipt, _ := os.ReadFile(g.receipt)
-		if recorded != boot || string(receipt) == c.Group {
+		if recorded != boot {
 			g.absent = true
 			return g, nil
 		}
+	}
+	if receipt, _ := os.ReadFile(g.receipt); string(receipt) == c.Group {
+		g.absent = true
+		return g, nil
 	}
 	if err := g.pin(); err != nil {
 		if !os.IsNotExist(err) {
@@ -234,20 +240,8 @@ func (h linuxHost) openCgroup(c contract.Custody, p *plan) (*cgroupGroup, error)
 		return nil, errMissingLeaf
 	}
 	if !versioned {
-		// Keep the old custody ID for replay. A verified supervisor in
-		// this pinned leaf establishes which generation the path names.
-		// Otherwise observe population only, including natural completion.
+		g.legacy = &c
 		g.identity = ""
-		fd, err := pinLegacySupervisor(c.Dirs.Root, c.Leader, c.Birth)
-		if err == nil {
-			defer unix.Close(fd)
-			member, memberErr := stillMember(g, c.Leader)
-			live, liveErr := running(fd)
-			if member && live && memberErr == nil && liveErr == nil {
-				return g, nil
-			}
-		}
-		g.observeOnly = true
 		return g, nil
 	}
 	if g.identity != id {
@@ -379,7 +373,7 @@ func (g *cgroupGroup) write(file, value string) error {
 	if g.absent {
 		return nil
 	}
-	if g.observeOnly {
+	if !g.authorized() {
 		return errLegacyOwnership
 	}
 	if g.root == nil {
@@ -431,12 +425,41 @@ func (g *cgroupGroup) members() ([]int, error) {
 	if g.absent {
 		return nil, nil
 	}
-	if g.observeOnly {
+	if !g.authorized() {
 		if empty, err := g.empty(); err != nil || !empty {
 			return nil, errors.Join(errLegacyOwnership, err)
 		}
 		return nil, nil
 	}
+	return g.readMembers()
+}
+
+// The previous worker can exec before its supervisor reserves the exit
+// file. Retry the proof on demand. Once verified, the open directory
+// remains authoritative even if the supervisor subsequently exits.
+func (g *cgroupGroup) authorized() bool {
+	c := g.legacy
+	if c == nil || g.verified.Load() {
+		return true
+	}
+	fd, err := pinLegacySupervisor(c.Dirs.Root, c.Leader, c.Birth)
+	if err != nil {
+		return false
+	}
+	defer unix.Close(fd)
+	members, err := g.readMembers()
+	if err != nil || !slices.Contains(members, c.Leader) {
+		return false
+	}
+	live, err := running(fd)
+	if err != nil || !live {
+		return false
+	}
+	g.verified.Store(true)
+	return true
+}
+
+func (g *cgroupGroup) readMembers() ([]int, error) {
 	data, err := g.root.ReadFile("cgroup.procs")
 	if err != nil {
 		return nil, err
@@ -502,7 +525,7 @@ func (g *cgroupGroup) thaw(background bool) error {
 	if g.absent {
 		return nil
 	}
-	if g.observeOnly {
+	if !g.authorized() {
 		return errLegacyOwnership
 	}
 	weight := g.weight
@@ -594,7 +617,7 @@ func (g *cgroupGroup) close() {
 	}
 	if g.root != nil {
 		defer g.releaseHandle()
-		if g.observeOnly {
+		if !g.authorized() {
 			return
 		}
 		pinned, err := g.root.Stat(".")
