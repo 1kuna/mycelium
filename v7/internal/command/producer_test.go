@@ -1,0 +1,188 @@
+package command
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"mycelium/v7/contract"
+)
+
+var clientRoutes = map[string]Op{
+	contract.RouteSubmit: Submit, contract.RouteSubmitNotify: SubmitNotify,
+	contract.RouteReplicas: Replicas, contract.RouteQueueReplicas: QueueReplicas,
+	contract.RoutePause: Pause, contract.RouteResume: Resume,
+	contract.RouteCancel: Cancel, contract.RouteCancelKey: CancelKey,
+	contract.RouteReceiver: SetReceiver, contract.RouteExtensionAdd: AddExtension,
+	contract.RouteHostOff: SetHostOff, contract.RoutePolicySet: SetPolicy,
+	contract.RouteParityAdd: SetParity, contract.RouteParityDel: RemoveParity,
+	contract.RouteCheckin: Checkin, contract.RouteComplete: Complete,
+	contract.RouteCheckpoint: PublishCheckpoint, contract.RouteLogBatch: AppendLogs,
+	contract.RouteSleep: Sleep, contract.RouteLeave: Leave,
+}
+
+// Check the registration sites independently of queueAuthority. A second
+// route to an existing method or a new store hook must also get a producer.
+// Keep the registration syntax deliberately narrow and fail on new forms.
+func TestCommandProducers(t *testing.T) {
+	expected := map[string]bool{}
+	for pattern := range clientRoutes {
+		expected[pattern] = true
+	}
+	for _, pattern := range []string{
+		contract.RouteInvite, contract.RouteRedeem, contract.RouteReleaseSet,
+		contract.RouteBlob, contract.RouteResumeFile, contract.RoutePreflight, contract.RouteUploads, wheelRoute,
+		// Read-only routes and submux mounts.
+		contract.RoutePing, contract.RouteJob, contract.RouteJobLedger, contract.RouteJobLogs,
+		contract.RouteWait, contract.RouteStatus, contract.RouteHealth, contract.RouteStatusPage,
+		contract.RouteResolve, contract.RoutePortability, contract.RouteExtensionGet, contract.RouteExtensions,
+		contract.RouteHostState, contract.RoutePolicyGet, contract.RouteParityList,
+		contract.RouteInputClaim, contract.RouteRelease, contract.RouteArtifact,
+		"GET /api/files/project-wheels/{scope}/{hash}",
+		"/api/files/", "/api/invites", "/api/invites/", "/api/fleet/", "/api/dev/",
+	} {
+		expected[pattern] = true
+	}
+	hooks := map[string]Op{"OnStored": FileStored, "OnReused": FileReused, "OnCapacityRefused": RecordStoreRefusal}
+	// Count each call once, including branches that reach the same hook
+	// through a shared helper. A new caller or an extra call fails closed.
+	sites := map[string]bool{
+		"serveBlob.reused": true, "Put.stored": true, "place.stored": true,
+		"Put.place": true, "finishUpload.place": true,
+		"create.finishUpload": true, "patch.finishUpload": true,
+		"create.createUpload": true, "serveProjectWheel.putProjectWheel": true,
+		"admitRequest.refused": true, "reserve.refused": true,
+		"servePreflight.admitRequest/preflight": true,
+		"Put.reserve/upload":                    true, "createUpload.reserve/upload": true,
+		"putProjectWheel.reserve/upload": true, "restoreUpload.reserve/upload_restore": true,
+	}
+	set := token.NewFileSet()
+	names := map[string]string{}
+	var sources []*ast.File
+	for _, pkg := range []string{"contract", "api", "files", "install"} {
+		paths, err := filepath.Glob("../../" + pkg + "/*.go")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range paths {
+			if strings.HasSuffix(path, "_test.go") {
+				continue
+			}
+			f, err := parser.ParseFile(set, path, nil, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, decl := range f.Decls {
+				group, ok := decl.(*ast.GenDecl)
+				if !ok || group.Tok != token.CONST {
+					continue
+				}
+				for _, spec := range group.Specs {
+					value := spec.(*ast.ValueSpec)
+					if len(value.Values) != 1 {
+						continue
+					}
+					literal, ok := value.Values[0].(*ast.BasicLit)
+					if ok && literal.Kind == token.STRING {
+						names[pkg+"."+value.Names[0].Name], err = strconv.Unquote(literal.Value)
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+			}
+			if pkg != "contract" {
+				sources = append(sources, f)
+			}
+		}
+	}
+	for _, f := range sources {
+		pkg := f.Name.Name
+		var caller string
+		ast.Inspect(f, func(node ast.Node) bool {
+			if fn, ok := node.(*ast.FuncDecl); ok {
+				caller = fn.Name.Name
+				if pkg == "files" && fn.Type.Results != nil && types.ExprString(fn.Type.Results.List[0].Type) == "StoreOption" {
+					if hooks[caller] == 0 {
+						t.Errorf("unclassified file callback %s", caller)
+					}
+					delete(hooks, caller)
+				}
+			}
+			call, ok := node.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			if pkg == "files" {
+				site := caller + "." + sel.Sel.Name
+				switch sel.Sel.Name {
+				case "reserve", "admitRequest":
+					if len(call.Args) != 2 {
+						return true
+					} // Stager and sweeper
+					site += "/" + routeLiteral(t, pkg, names, call.Args[1])
+				case "stored":
+					if len(call.Args) != 1 {
+						return true
+					} // transfer.stored
+				case "reused", "refused", "place", "finishUpload", "createUpload", "putProjectWheel":
+				default:
+					site = ""
+				}
+				if site != "" {
+					if !sites[site] {
+						t.Errorf("%s: unclassified callback site %s", set.Position(call.Pos()), site)
+					}
+					delete(sites, site)
+				}
+			}
+			if sel.Sel.Name != "HandleFunc" && sel.Sel.Name != "Handle" && sel.Sel.Name != "advice" {
+				return true
+			}
+			// advice registers its parameter. Count both concrete callers.
+			if types.ExprString(call.Fun) == "s.mux.HandleFunc" && types.ExprString(call.Args[0]) == "route" {
+				return true
+			}
+			pattern := routeLiteral(t, pkg, names, call.Args[0])
+			if !expected[pattern] {
+				t.Errorf("%s: unclassified HTTP origin %q", set.Position(call.Pos()), pattern)
+			}
+			delete(expected, pattern)
+			return true
+		})
+	}
+	if len(expected) != 0 || len(hooks) != 0 || len(sites) != 0 {
+		t.Fatalf("stale origin inventory: %v %v %v", expected, hooks, sites)
+	}
+}
+
+func routeLiteral(t *testing.T, pkg string, names map[string]string, expr ast.Expr) string {
+	t.Helper()
+	switch v := expr.(type) {
+	case *ast.BasicLit:
+		value, err := strconv.Unquote(v.Value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return value
+	case *ast.BinaryExpr:
+		if v.Op == token.ADD {
+			return routeLiteral(t, pkg, names, v.X) + routeLiteral(t, pkg, names, v.Y)
+		}
+	case *ast.Ident:
+		return names[pkg+"."+v.Name]
+	case *ast.SelectorExpr:
+		return names[types.ExprString(v)]
+	}
+	t.Fatalf("unrecognized route registration %s", types.ExprString(expr))
+	return ""
+}
