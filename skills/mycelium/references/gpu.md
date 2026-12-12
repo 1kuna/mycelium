@@ -16,6 +16,9 @@ Mycelium sets `MYCE_DEVICE`, `MYCE_DEVICES`, `MYCE_GPU_COUNT`, `CUDA_VISIBLE_DEV
 
 A service controller can request an exact number of interactive copies
 through [immediate replica admission](https://github.com/1kuna/mycelium/blob/main/docs/services.md#immediate-replica-admission).
+In Python use `client.submit(job, replicas=N)` with a keyed preemptible
+interactive job. Catch `mycelium.ReplicaCapacityError` and report
+`error.available` and `error.reason` before choosing a smaller count.
 Check each sidecar's readiness before sending requests. `myce status` shows
 replica process counts per device and why a device holds none.
 

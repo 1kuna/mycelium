@@ -42,6 +42,11 @@ assert result["state"] == "succeeded", result.get("reason")
 client.download_results(job["id"], "accepted")  # verified {name: path}
 ```
 
+- `client.submit(job, replicas=2)` requests two identical copies of a keyed,
+  preemptible interactive job. Check both servers for readiness after the
+  grant. Catch `mycelium.ReplicaCapacityError` to read `error.available` and
+  `error.reason`. A submission key conflict raises `APIError` with code
+  `submission_key_conflict`.
 - `client.status()` returns the compact view; `sections=`, `jobs="all"`,
   `project=` and `before=` page and filter it. `client.get(id)`,
   `client.list(project=...)` and `client.ledger(id)` read jobs.
