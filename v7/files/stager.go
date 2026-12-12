@@ -265,13 +265,20 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 		if in.Archive != "tar" && in.Archive != "tar.gz" || in.UnpackedBytes <= 0 {
 			return "", 0, fail("input_staging", "invalid", "", errors.New("a shared archive is tar or tar.gz with unpacked_bytes"))
 		}
-		bytes, err = fileDiskBytes(s.root, "tmp/tree/archive", uint64(max(in.SizeBytes, 0)))
 		build = func(tmp string, reserve func(uint64) error) (uint64, error) {
 			archive := tmp + ".archive"
+			release, err := s.reserveFile(ctx, tmp, "archive", uint64(max(ref.SizeBytes, 0)))
+			if err != nil {
+				return 0, err
+			}
+			defer release()
 			defer os.Remove(archive)
 			if err := s.fetchInput(ctx, in.NAS, ref)(archive); err != nil {
 				return 0, err
 			}
+			// The verified archive needs no further writes. Free space already
+			// reflects its blocks, so only the unpacked tree needs a hold now.
+			release()
 			gz := in.Archive == "tar.gz"
 			bytes, err := archiveDiskBytes(ctx, archive, tmp, gz, in.UnpackedBytes)
 			if err != nil {
