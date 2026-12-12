@@ -93,6 +93,14 @@ func (a *attempt) report() contract.AttemptReport {
 	if p, ok := a.proc.(interface{ LiveTree() bool }); ok && a.live() {
 		r.LiveTree = p.LiveTree()
 	}
+	// Cleanup can outlive cancellation, expiry and a replacement offer.
+	// Keep reporting it even when letGo suppresses live proof.
+	if p, ok := a.proc.(interface{ CustodyIssue() string }); ok && a.phase != contract.PhaseReleased && a.phase != contract.PhaseExited {
+		if issue := p.CustodyIssue(); issue != "" {
+			r.LiveTree = false
+			r.Cause = &contract.Cause{Operation: "cleanup", Class: "host", Code: contract.CauseCustodyUnresolved, DetailCode: issue}
+		}
+	}
 	if a.stop != nil {
 		r.StopKind, r.MemoryAtStop = a.stop.cause, a.stop.reading
 	}

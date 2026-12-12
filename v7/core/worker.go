@@ -416,6 +416,27 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 // process that may still run.
 func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*contract.Directive, bool) {
 	id := store.AttemptID(a.Ref)
+	// Track physical custody independently of the result fence. A settled
+	// copy can still occupy its machine after a peer has completed the job.
+	issue := ""
+	if r.Phase == contract.PhaseRecovering {
+		issue = contract.CustodyAdoptionFailed
+	}
+	if r.Cause != nil && r.Cause.Code == contract.CauseCustodyUnresolved {
+		switch r.Cause.DetailCode {
+		case contract.CustodySupervisorLost, contract.CustodyControlFailed, contract.CustodyAdoptionFailed:
+			issue = r.Cause.DetailCode
+		default:
+			issue = contract.CustodyCleanupFailed
+		}
+	}
+	if issue != a.CustodyIssue {
+		a = w.attempt(id)
+		a.CustodyIssue, a.CustodySince = issue, time.Time{}
+		if issue != "" {
+			a.CustodySince = w.now
+		}
+	}
 	alive := r.Phase != contract.PhaseExited && r.Phase != contract.PhaseReleased && r.Phase != contract.PhaseRefused
 	if a.ExpiredAt != nil && a.EndedAt == nil {
 		j := w.jobOr(a.Ref.Job)

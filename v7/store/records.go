@@ -113,6 +113,8 @@ type AppProgress struct {
 // Attempt is one grant of a job to a machine session. It stays live until
 // the worker proves exact release.
 type Attempt struct {
+	CustodyIssue  string                           `json:"custody_issue,omitempty"`
+	CustodySince  time.Time                        `json:"custody_since,omitzero"`
 	Ref           contract.AttemptRef              `json:"ref"`
 	Machine       string                           `json:"machine"`
 	Session       string                           `json:"session"`

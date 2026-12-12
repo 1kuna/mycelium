@@ -50,10 +50,11 @@ func (s JobState) Terminal() bool {
 // The queue reads it with the stored spec whole (completion delivery reads
 // supersedes); every reply carries Public's projection instead.
 type Job struct {
-	ID       string   `json:"id"`
-	State    JobState `json:"state"`
-	Spec     Spec     `json:"spec"`
-	Revision uint64   `json:"revision"`
+	CustodyIssues []Alert  `json:"custody_issues,omitempty"`
+	ID            string   `json:"id"`
+	State         JobState `json:"state"`
+	Spec          Spec     `json:"spec"`
+	Revision      uint64   `json:"revision"`
 
 	Reason         string          `json:"reason,omitempty"`
 	VariantAdvice  []string        `json:"variant_advice,omitempty"`
@@ -550,11 +551,14 @@ type CompactLocal struct {
 }
 
 type Alert struct {
-	Code    string    `json:"code"`
-	Owner   Owner     `json:"owner"`
-	Machine string    `json:"machine,omitempty"`
-	Since   time.Time `json:"since"`
-	Text    string    `json:"text"`
+	Ref        *AttemptRef `json:"ref,omitempty"`
+	DetailCode string      `json:"detail_code,omitempty"`
+	Next       string      `json:"next,omitempty"`
+	Code       string      `json:"code"`
+	Owner      Owner       `json:"owner"`
+	Machine    string      `json:"machine,omitempty"`
+	Since      time.Time   `json:"since"`
+	Text       string      `json:"text"`
 }
 
 // APIError is every error body: {"error": text, "code": code, "field"?}.

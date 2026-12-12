@@ -59,6 +59,9 @@ func status(ctx context.Context, s stdio, args []string) error {
 		if _, err := fmt.Fprintln(s.out, j.ID, statusLine(j)); err != nil {
 			return err
 		}
+		if err := printCustody(s.out, j.CustodyIssues); err != nil {
+			return err
+		}
 		if guidance := jobGuidance(j, time.Now()); guidance != "" {
 			if _, err := fmt.Fprintln(s.err, guidance); err != nil {
 				return err
@@ -89,6 +92,9 @@ func status(ctx context.Context, s stdio, args []string) error {
 	}
 	state, sentence, next := fleetSummary(view)
 	if _, err := fmt.Fprintf(s.out, "%s: %s.\n", state, sentence); err != nil {
+		return err
+	}
+	if err := printCustody(s.out, view.Alerts); err != nil {
 		return err
 	}
 	for _, m := range view.Machines {

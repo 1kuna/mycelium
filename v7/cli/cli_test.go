@@ -586,3 +586,26 @@ func onlyReceipt(t *testing.T) string {
 	}
 	return receipts[0]
 }
+
+func TestCustodyIssueOnCommandLine(t *testing.T) {
+	issues := []contract.Alert{{Code: contract.CauseCustodyUnresolved, DetailCode: contract.CustodySupervisorLost, Text: "Job held attempt 1 on worker", Next: "verify host restart"}}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/status":
+			json.NewEncoder(w).Encode(contract.CompactStatus{Alerts: issues})
+		case "/api/health":
+			json.NewEncoder(w).Encode(contract.HealthReport{CustodyIssues: issues})
+		case "/api/jobs/held":
+			json.NewEncoder(w).Encode(contract.Job{ID: "held", State: contract.StateRunning, CustodyIssues: issues})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	for _, args := range [][]string{{"status"}, {"status", "held"}, {"health"}} {
+		out, diag, code := runCLI(t, srv.URL, "", args...)
+		if code != 0 || !strings.Contains(out, issues[0].DetailCode) || !strings.Contains(out, issues[0].Text) || !strings.Contains(out, issues[0].Next) {
+			t.Fatalf("%v exit %d, output %q, %q", args, code, out, diag)
+		}
+	}
+}

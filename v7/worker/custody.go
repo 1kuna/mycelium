@@ -589,6 +589,11 @@ func (w *worker) recover(ctx context.Context) error {
 			w.prevSession = rec.Session
 			a := w.newAttempt(rec.Launch, rec)
 			a.phase, a.recoveredHold = contract.PhaseRecovering, holds[rec.Ref]
+			a.cause = &contract.Cause{Operation: "adopt", Class: "host", Code: contract.CauseCustodyUnresolved, DetailCode: contract.CustodyAdoptionFailed}
+			var failure *contract.CauseError
+			if errors.As(err, &failure) && failure.Cause.DetailCode == contract.CustodySupervisorLost {
+				a.cause.DetailCode = contract.CustodySupervisorLost
+			}
 			w.attempts[rec.Ref] = a
 			w.wg.Go(func() { w.releaseRecoveredAttempt(a) })
 			continue
@@ -688,7 +693,7 @@ func (w *worker) releaseRecoveredAttempt(a *attempt) {
 		if err := w.rememberReleaseLocked(a, true); err != nil {
 			return err
 		}
-		a.phase = contract.PhaseReleased
+		a.phase, a.cause = contract.PhaseReleased, nil
 		hold, a.recoveredHold = a.recoveredHold, nil
 		return nil
 	}) {

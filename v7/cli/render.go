@@ -186,3 +186,15 @@ func fleetSummary(s contract.CompactStatus) (state, sentence, next string) {
 	}
 	return state, sentence, next
 }
+
+func printCustody(out io.Writer, alerts []contract.Alert) error {
+	for _, a := range alerts {
+		if a.Code != contract.CauseCustodyUnresolved {
+			continue
+		}
+		if _, err := fmt.Fprintf(out, "%s (%s) %s. Next: %s.\n", a.Code, a.DetailCode, oneLine(a.Text), oneLine(a.Next)); err != nil {
+			return err
+		}
+	}
+	return nil
+}

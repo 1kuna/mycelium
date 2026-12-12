@@ -374,6 +374,11 @@ func supervise(path string) int {
 		rec.Resource, rec.DiskFull = st.Resource, st.Resource == contract.CauseDiskHeadroom
 	} else {
 		rec.Code, rec.Cause, rec.Fault = exitCode(waitErr), "the confined launcher ended without a status", faultLauncher
+		if state := cmd.ProcessState; state != nil {
+			if ws, ok := state.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+				rec.Code, rec.Signaled = 128+int(ws.Signal()), true
+			}
+		}
 		if !ready && len(p.Policy.ImageCopies) > 0 {
 			// Bubblewrap exits before invoking the launcher when it cannot
 			// install the private cache mask or a copy's bind mount.

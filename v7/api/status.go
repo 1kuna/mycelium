@@ -258,6 +258,9 @@ func idleNext(s contract.CompactStatus) string {
 }
 
 func alertNext(a contract.Alert) string {
+	if a.Next != "" {
+		return a.Next
+	}
 	switch a.Code {
 	case "machine_silent":
 		return "check that " + a.Machine + " is up and its worker running"

@@ -69,3 +69,20 @@ func TestProjectHealthClipsAndDeduplicatesObservedSlotHours(t *testing.T) {
 		t.Fatalf("health %+v", m)
 	}
 }
+
+func TestCustodyIssuesInStatusAndHealth(t *testing.T) {
+	ref := contract.AttemptRef{Job: "held", Attempt: 2}
+	issue := contract.Alert{Code: contract.CauseCustodyUnresolved, DetailCode: contract.CustodySupervisorLost, Machine: "worker", Ref: &ref, Owner: contract.OwnerOperator, Text: "missing receipt", Next: "verify host restart"}
+	v := contract.View{At: t0, Alerts: []contract.Alert{issue}, Jobs: []contract.Job{{ID: ref.Job, Spec: contract.Spec{Project: "project"}, State: contract.StateSucceeded}}}
+	if s := Status(v, nil); len(s.Alerts) != 1 || alertNext(s.Alerts[0]) != issue.Next {
+		t.Fatalf("missing fleet alert %+v", s)
+	}
+	for _, project := range []string{"", "project"} {
+		if h := healthOf(v, project); !slices.Equal(h.CustodyIssues, v.Alerts) {
+			t.Fatalf("missing health issue %+v", h)
+		}
+	}
+	if h := healthOf(v, "another"); len(h.CustodyIssues) != 0 {
+		t.Fatal("cross-project custody report")
+	}
+}

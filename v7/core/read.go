@@ -258,6 +258,9 @@ func (q *Queue) project(j *store.Job) contract.Job {
 		if a.Ref.Job != j.ID {
 			continue
 		}
+		if a.CustodyIssue != "" {
+			out.CustodyIssues = append(out.CustodyIssues, custodyAlert(a))
+		}
 		if a.Ref.Attempt == j.Attempt {
 			cur = a
 		} else {
@@ -312,6 +315,25 @@ func groupHold(groups []contract.PieceHold, index map[holdKey]int, h contract.Ho
 	}
 	index[key] = len(groups)
 	return append(groups, contract.PieceHold{Count: 1, Hold: h})
+}
+
+func custodyAlert(a *store.Attempt) contract.Alert {
+	ref := a.Ref
+	reason := "the worker cannot confirm process cleanup"
+	next := "Check the worker log and restore process control. Cleanup retries automatically"
+	switch a.CustodyIssue {
+	case contract.CustodySupervisorLost:
+		reason = "the supervisor exited without proof that all children exited"
+		next = "Preserve the attempt files. Drain other work and arrange an approved host reboot to prove exit"
+	case contract.CustodyControlFailed:
+		reason = "the worker could not deliver a process control request"
+	case contract.CustodyAdoptionFailed:
+		reason = "the worker could not verify the recorded process tree"
+		next = "Restore access to the custody records and process controls, then restart the worker to retry adoption"
+	}
+	return contract.Alert{Code: contract.CauseCustodyUnresolved, DetailCode: a.CustodyIssue, Owner: contract.OwnerOperator,
+		Ref: &ref, Machine: a.Machine, Since: a.CustodySince, Next: next,
+		Text: fmt.Sprintf("Job %s attempt %d on %s retains custody because %s", ref.Job, ref.Attempt, a.Machine, reason)}
 }
 
 // pieceStatus explains the remaining pieces using the live children and
@@ -516,6 +538,9 @@ func (q queueView) view(seq uint64) (contract.View, error) {
 	running := map[string][]contract.RunningAttempt{}
 	for _, a := range q.attempts {
 		running[a.Machine] = append(running[a.Machine], q.attemptView(a))
+		if a.CustodyIssue != "" {
+			v.Alerts = append(v.Alerts, custodyAlert(a))
+		}
 	}
 	for _, m := range q.machines {
 		v.Machines = append(v.Machines, q.machineView(m, now, running[m.rec.ID]))

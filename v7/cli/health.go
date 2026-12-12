@@ -97,6 +97,9 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 	for _, w := range report.Waiting {
 		fmt.Fprintln(&text, waitLine(w))
 	}
+	if err := printCustody(&text, report.CustodyIssues); err != nil {
+		return err
+	}
 	for _, m := range report.Machines {
 		if report.Project == "" {
 			fmt.Fprintf(&text, "\n%s  idle slot-hours %.2f defect / %.2f opportunity / %.2f legitimate\n",

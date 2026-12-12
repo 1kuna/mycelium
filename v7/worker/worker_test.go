@@ -794,7 +794,8 @@ func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	if r, ok := h.report(ref1); !ok || r.Phase != contract.PhaseRunning || !r.Started {
 		t.Fatalf("adopted attempt: %+v", r)
 	}
-	if r, ok := h.report(ref2); !ok || r.Phase != contract.PhaseRecovering {
+	if r, ok := h.report(ref2); !ok || r.Phase != contract.PhaseRecovering ||
+		r.Cause == nil || r.Cause.Code != contract.CauseCustodyUnresolved || r.Cause.DetailCode != contract.CustodyAdoptionFailed {
 		t.Fatalf("unverified custody report = %+v", r)
 	}
 	if _, err := os.Stat(deadDirs.Root); err != nil {
