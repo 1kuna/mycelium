@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,78 @@ import (
 
 	"mycelium/v7/contract"
 )
+
+func TestLaunchRequiresKernelIsolation(t *testing.T) {
+	r := &Runner{}
+	r.once.Do(func() { r.host = linuxHost{} })
+	for _, isolation := range []string{"", "unsandboxed", "sandboxed", "ci"} {
+		s := spec(t, "touch ran")
+		s.Isolation = isolation
+		s.Record = func(contract.Custody) error {
+			t.Fatal("took custody without a kernel boundary")
+			return nil
+		}
+		_, err := r.Start(t.Context(), s)
+		var failure *contract.CauseError
+		if !errors.As(err, &failure) || failure.Cause.Class != "host" || failure.Cause.Code != "launch_unavailable" {
+			t.Fatalf("isolation %q: %v", isolation, err)
+		}
+	}
+}
+
+// Linux refuses exec while a writer holds the executable open (ETXTBSY).
+func TestBusyExecutableIsAHostFailure(t *testing.T) {
+	for _, role := range []string{"command", "sidecar"} {
+		t.Run(role, func(t *testing.T) {
+			s := spec(t, "touch ran")
+			if err := os.Mkdir(s.Dirs.Work, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(s.Dirs.Work, "tool")
+			if err := os.WriteFile(path, []byte("#!/bin/sh\ntouch ran\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			writer, err := os.OpenFile(path, os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer writer.Close()
+			if role == "command" {
+				s.Command = []string{path}
+			} else {
+				s.Sidecars = []contract.Sidecar{{Name: "helper", Command: []string{path}}}
+			}
+			r := New(Config{})
+			var logs, replay logBuf
+			s.Logs = &logs
+			p := start(t, r, s)
+			check := func(p contract.Process, output *logBuf) {
+				t.Helper()
+				exit := waitExitOf(t, p, 10*time.Second)
+				c := exit.Cause
+				if c == nil || c.Class != "host" || c.Code != "launch_busy" || c.Reason == "" || strings.Contains(c.Reason, path) {
+					t.Fatalf("busy %s: %+v", role, c)
+				}
+				if got := output.String(); got != "mycelium: "+c.Code+": "+c.Reason+"\n" {
+					t.Fatalf("busy %s log %q", role, got)
+				}
+			}
+			check(p, &logs)
+			adopted, err := r.Adopt(t.Context(), p.Custody(), &replay, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(adopted, &replay)
+			record, err := os.ReadFile(exitPath(s.Dirs.Root))
+			if err != nil || !bytes.Contains(record, []byte(path)) {
+				t.Fatalf("private exit record lost the executable diagnostic: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(s.Dirs.Work, "ran")); !os.IsNotExist(err) {
+				t.Fatalf("command ran despite a busy %s: %v", role, err)
+			}
+		})
+	}
+}
 
 func TestIsolatedBuildSetupDiagnosticsStayLocal(t *testing.T) {
 	for _, setupFails := range []bool{true, false} {

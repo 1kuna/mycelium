@@ -33,8 +33,9 @@ worker explicitly hides. Pass any access a job needs as a declared input.
   enforces the worker account's file permissions and ACLs. Workers without
   the job helper keep the Seatbelt profile, which denies those paths and
   refuses setuid tools such as `sudo` and `crontab`.
-- **Linux:** Landlock (ABI 2 or later) denies reads of those paths and implies
-  `no_new_privs`. A worker without Landlock logs that it can't withhold them.
+- **Linux:** bubblewrap masks those paths. On workers using Landlock, the
+  kernel denies reads of those paths and enforces `no_new_privs`. A worker
+  without either facility refuses the launch.
   Files created during the job directly in a parent of a denied path (such as
   `~/.gitconfig` rewritten by rename) aren't readable by that job.
 
@@ -96,6 +97,23 @@ or namespace policy change.
 
 `myce host clear-isolation HOST` clears a host's isolation hold after you
 repair the job-specific path or grant it named.
+
+## Launch failures
+
+The runtime reports OS resource failures with operation `launch`, class
+`host` and a fixed public reason. During start these are refusals. If a Unix
+supervisor already owns the attempt, its exit record carries the finding
+across a worker restart.
+
+| Code | What the worker observed |
+| --- | --- |
+| `disk_headroom` | The disk or its quota was full. |
+| `memory_headroom` | The OS could not allocate memory. |
+| `launch_busy` | A file was busy or the OS reached a file or process limit. |
+| `launch_unavailable` | The worker could not initialize the runtime, enforce isolation or start its trusted launcher. |
+
+The runtime uses OS errors for these findings. A command's output and
+exit code cannot select a host failure.
 
 ## Declaring outbound access
 

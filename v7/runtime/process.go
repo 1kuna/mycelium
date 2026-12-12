@@ -58,24 +58,20 @@ type exitRecord struct {
 	At       time.Time  `json:"at"`
 }
 
-func (r exitRecord) headroom() *contract.Cause {
+// cause is the public cause of a fault the supervisor recorded.
+func (r exitRecord) cause() *contract.Cause {
 	if r.DiskFull {
 		r.Resource = contract.CauseDiskHeadroom
 	}
-	return contract.Cause{Operation: "launch", Class: "host", Code: r.Resource}.Headroom(nil)
-}
-
-// cause is the public cause of a fault the supervisor recorded.
-func (r exitRecord) cause() *contract.Cause {
+	if cause := launchCause(r.Resource); cause != nil {
+		return cause
+	}
 	switch r.Fault {
 	case faultSidecar:
 		return &contract.Cause{Operation: "sidecar", Class: "job", Code: r.Fault}
 	case faultCommand:
 		return &contract.Cause{Operation: "launch", Class: "job", Code: r.Fault}
 	case faultLauncher, faultSuper:
-		if pressure := r.headroom(); pressure != nil {
-			return pressure
-		}
 		return &contract.Cause{Operation: "launch", Class: "host", Code: r.Fault}
 	}
 	return nil
@@ -417,6 +413,11 @@ func (p *process) recordedExit() contract.Exit {
 		var rec exitRecord
 		if json.Unmarshal(data, &rec) != nil || rec.Pending {
 			continue
+		}
+		// Keep the diagnostic on the worker. Passing the worker's stderr
+		// to a long-lived supervisor could hold its pipe across a restart.
+		if !p.plan.Policy.IsolatedBuild && rec.Fault != "" && rec.Cause != "" {
+			fmt.Fprintf(os.Stderr, "mycelium runtime: %.64q: %.1024q\n", rec.Fault, rec.Cause)
 		}
 		if rec.Started != nil {
 			p.mu.Lock()

@@ -65,9 +65,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			headroom, cause, outcome = true, pressure, contract.OutcomePlanned
 		} else if cause.Operation == "launch" && cause.Class == "host" {
 			switch cause.Code {
+			case contract.CauseLaunchBusy:
+				launchWait, outcome = true, contract.OutcomePlanned
 			case contract.CauseDarwinPlainJobIsolation:
 				launchWait = a.Phase == contract.PhaseRefused && a.StartedAt == nil
-			case "launch_busy", "launch_unavailable", "launcher_failed", "supervisor_failed":
+			case "launch_unavailable", "launcher_failed", "supervisor_failed":
 				launchRetry = true
 			}
 		}

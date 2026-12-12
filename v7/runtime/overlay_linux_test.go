@@ -157,6 +157,55 @@ printf checkpoint > "$CHECKPOINT/save"`, contract.OverlayMain},
 	}
 }
 
+func TestSandboxExitBeforeOverlayReadiness(t *testing.T) {
+	const detail = "private sandbox setup diagnostic"
+	tool := filepath.Join(t.TempDir(), "sandbox")
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\necho '"+detail+"' >&2\nexit 125\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{}
+	r.once.Do(func() { r.exe, r.host = exe, linuxHost{enforcer: "bwrap", tool: tool} })
+	s := spec(t, "touch ran")
+	var logs logBuf
+	s.Logs = &logs
+	s.Record = func(contract.Custody) error {
+		t.Fatal("recorded custody before attachment")
+		return nil
+	}
+	// The sandbox exits before consuming the mount or lease descriptors.
+	view := &contract.EnvironmentOverlay{Image: t.TempDir(), Root: filepath.Join(s.Dirs.Scratch, "view")}
+	t.Cleanup(func() { view.Close() })
+	view.Mounts[contract.OverlayMain], err = os.Open(view.Image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view.Lease, err = os.Open(s.Dirs.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.EnvOverlay = view
+	_, err = r.Start(t.Context(), s)
+	var failure *contract.CauseError
+	if !errors.As(err, &failure) || failure.Cause.Operation != "launch" || failure.Cause.Class != "host" ||
+		failure.Cause.Code != faultLauncher || errors.Is(err, contract.ErrPublicViewUnavailable) {
+		t.Fatalf("expected a typed launcher refusal, got %v", err)
+	}
+	if failure.Err == nil || !strings.Contains(failure.Err.Error(), detail) {
+		t.Fatalf("missing private sandbox diagnostic: %v", failure.Err)
+	}
+	spool, err := os.ReadFile(logPath(s.Dirs.Root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(logs.String()+failure.Error()+failure.Cause.Reason, detail) || string(spool) != "mycelium: "+faultLauncher+"\n" {
+		t.Fatalf("public refusal %+v, stream %q, spool %q", failure.Cause, logs.String(), spool)
+	}
+}
+
 func TestOverlayAttachmentFailureBeforeCustody(t *testing.T) {
 	s := spec(t, "touch ran")
 	view := contract.EnvironmentOverlay{Image: t.TempDir(), Root: filepath.Join(s.Dirs.Scratch, "view")}
