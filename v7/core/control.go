@@ -397,6 +397,10 @@ func (q *Queue) SetHostOff(ctx context.Context, r contract.HostOff) (contract.Ho
 func (q *Queue) HostState(ctx context.Context, machine string) (contract.HostState, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	return q.readHostState(machine)
+}
+
+func (q *Queue) readHostState(machine string) (contract.HostState, error) {
 	if q.machines[machine] == nil {
 		return contract.HostState{}, apiErr(404, "machine_unknown", "machine is unknown")
 	}
