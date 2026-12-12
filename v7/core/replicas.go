@@ -42,15 +42,17 @@ func noRoom(available int, why string) error {
 }
 
 // grantReplicas runs normal placement with the proposed children in the
-// snapshot. Only their grants belong to this transaction. In particular a
-// proposed stop is neither available capacity nor permission to issue it.
-// The regular pass after commit handles the rest of the queue.
+// snapshot. Commit the set's grants and checkpoint requests together.
+// A child waiting for a save gets no attempt until normal placement sees
+// release and a fresh reading. Unrelated plan actions stay out of this tx.
 func (q *Queue) grantReplicas(w *txn, jobs []*store.Job, variants []contract.Variant) error {
 	s := q.snapshot()
 	parent := jobs[0]
+	s.AdmitReplicas = parent.ID
 	for _, child := range jobs[1:] {
 		v := q.jobView(child, nil)
 		v.Variants = variants
+		v.Replica = true // the new parent is not in q.jobs until commit
 		v.Group, v.GroupLimit = parent.ID, parent.Spec.FanOut.MaxConcurrency
 		s.Jobs = append(s.Jobs, v)
 	}
@@ -66,7 +68,12 @@ func (q *Queue) grantReplicas(w *txn, jobs []*store.Job, variants []contract.Var
 		}
 	}
 	for _, child := range jobs[1:] {
-		if child.State != contract.StateRunning {
+		if p.Reasons[child.ID].Code == contract.ReasonReleasing {
+			available++
+		}
+	}
+	for _, child := range jobs[1:] {
+		if child.State != contract.StateRunning && p.Reasons[child.ID].Code != contract.ReasonReleasing {
 			r := p.Reasons[child.ID]
 			why := cmp.Or(r.Detail, r.Clears, r.Code, "no device available")
 			for _, m := range s.Machines {
@@ -81,6 +88,11 @@ func (q *Queue) grantReplicas(w *txn, jobs []*store.Job, variants []contract.Var
 				}
 			}
 			return noRoom(available, why)
+		}
+	}
+	for _, sp := range p.Stops {
+		if child := w.jobs[sp.For]; child != nil && child.Parent == parent.ID {
+			q.applyStop(w, sp)
 		}
 	}
 	return nil

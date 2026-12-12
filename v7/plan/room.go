@@ -73,8 +73,9 @@ type holder struct {
 	bound     time.Time // a start's end at its duration's upper bound
 	bounded   bool
 
-	stopOverdue bool
-	releaseBy   time.Time // forecast for a recorded stop or one ordered this pass
+	stopOverdue  bool
+	forAdmission bool      // this pass ordered a save for the proposed replica set
+	releaseBy    time.Time // forecast for a recorded stop or one ordered this pass
 }
 
 func (p *pass) newMachine(mv *contract.MachineView) *machine {
