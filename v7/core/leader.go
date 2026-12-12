@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 
 	"mycelium/v7/shared"
@@ -74,20 +75,26 @@ func (l *Leader) read(ctx context.Context, fn func(*store.Tx) ([]byte, error)) (
 	return reply.Value, err
 }
 
-func (l *Leader) write(ctx context.Context, priority shared.Priority, op store.Operation, change func(*txn) error) error {
+func (l *Leader) write(ctx context.Context, priority shared.Priority, op store.Operation, decide func(decision) ([]byte, error)) (shared.Reply, error) {
 	var pending *txn
-	_, err := l.driver.Write(ctx, l.term, priority, op, func(tx *store.Tx) ([]byte, error) {
+	return l.driver.Write(ctx, l.term, priority, op, func(tx *store.Tx) ([]byte, error) {
 		l.q.mu.Lock()
 		defer l.q.mu.Unlock()
 		if err := l.checkImage(tx); err != nil {
 			return nil, err
 		}
-		w, err := l.q.stage(change)
-		if err != nil || w == nil {
-			return nil, err
+		var outcome []byte
+		staged, err := l.q.stage(func(w *txn) error {
+			d := decision{boundView(l.q, tx), func(change func(*txn) error) error { return change(w) }}
+			var err error
+			outcome, err = decide(d)
+			return err
+		})
+		if err != nil || staged == nil {
+			return outcome, err
 		}
-		pending = w
-		return nil, w.persist(tx)
+		pending = staged
+		return outcome, staged.persist(tx)
 	}, func(seq uint64) {
 		l.q.mu.Lock()
 		defer l.q.mu.Unlock()
@@ -96,7 +103,24 @@ func (l *Leader) write(ctx context.Context, priority shared.Priority, op store.O
 		}
 		l.applied = seq
 	})
-	return err
+}
+
+func boundView(q *Queue, tx *store.Tx) queueView {
+	return queueView{q, func(fn func(*store.Tx) error) error { return fn(tx) }}
+}
+
+// Hash the same wire request the owner will execute, including the method.
+// Decode into fresh storage so cancellation can return the caller's buffers.
+func ownRequest[T any](ctx context.Context, method string, request T) (store.Operation, T, error) {
+	var owned T
+	data, err := json.Marshal(request)
+	if err != nil {
+		return store.Operation{}, owned, err
+	}
+	id, _ := ctx.Value(operationIDKey{}).(string)
+	op := store.Operation{ID: id, Digest: sha256.Sum256(append([]byte(method+"/"), data...))}
+	err = json.Unmarshal(data, &owned)
+	return op, owned, err
 }
 
 type operationIDKey struct{}
@@ -123,5 +147,8 @@ func (l *Leader) SetSetting(ctx context.Context, key string, value []byte) error
 	h.Write(value)
 	op := store.Operation{ID: id}
 	copy(op.Digest[:], h.Sum(nil))
-	return l.write(ctx, shared.Control, op, change)
+	_, err = l.write(ctx, shared.Control, op, func(d decision) ([]byte, error) {
+		return nil, d.change(change)
+	})
+	return err
 }

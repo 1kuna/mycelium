@@ -16,7 +16,9 @@ func (q *Queue) kickLocked() {
 	// next plan commits. Counts come directly from the read's custody.
 	q.plan.ReplicaReasons = nil
 	q.dirty = true
-	if q.planning || q.closed {
+	// Only the standalone queue can commit a local background pass.
+	// A term image must submit its plans through the owner.
+	if q.db == nil || q.planning || q.closed {
 		return
 	}
 	q.planning = true
