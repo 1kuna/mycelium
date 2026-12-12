@@ -219,13 +219,12 @@ archive = {url = %q, hashes = {sha256 = %q}}
 	}
 	original := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = original })
-	started, cancelled := make(chan struct{}), make(chan struct{})
+	started := make(chan context.Context, 1)
 	http.DefaultTransport = wheelTransport(func(req *http.Request) (*http.Response, error) {
 		body, writer := io.Pipe()
-		close(started)
+		started <- req.Context()
 		go func() {
 			<-req.Context().Done()
-			close(cancelled)
 			_ = writer.CloseWithError(req.Context().Err())
 		}()
 		return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
@@ -253,8 +252,9 @@ archive = {url = %q, hashes = {sha256 = %q}}
 			done <- err
 		}()
 	}
+	var upstream context.Context
 	select {
-	case <-started:
+	case upstream = <-started:
 	case err := <-done:
 		t.Fatalf("broker did not start the download: %v", err)
 	case <-ctx.Done():
@@ -263,10 +263,8 @@ archive = {url = %q, hashes = {sha256 = %q}}
 	if err := broker.close(); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-cancelled:
-	default:
-		t.Fatal("broker closed without cancelling the upstream body")
+	if !errors.Is(upstream.Err(), context.Canceled) {
+		t.Fatalf("broker closed without cancelling the upstream request: %v", upstream.Err())
 	}
 	<-done
 	if ctx.Err() != nil {
