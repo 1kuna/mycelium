@@ -2402,6 +2402,23 @@ func TestCloneUnavailableUsesOrdinaryEnvironmentRequest(t *testing.T) {
 	}
 }
 
+func TestLaunchViewFailureWithdrawsCapability(t *testing.T) {
+	h := newHarness(t)
+	w := h.w
+	w.isolatesBuilds = true
+	w.setWheelViewsProven(true)
+	if inv := w.checkin().Inventory; inv == nil || !inv.WheelImages || inv.IsolatedEnvironmentBuilds != "ready" {
+		t.Fatalf("initial inventory = %+v", inv)
+	}
+	reason := "the worker could not create a copy-on-write environment view"
+	w.withdrawWheelViews(reason)
+	// An already-started inventory probe can finish after the failure.
+	w.setWheelViewsProven(true)
+	if inv := w.checkin().Inventory; inv == nil || inv.WheelImages || inv.IsolatedEnvironmentBuilds != reason {
+		t.Fatalf("inventory after launch failure = %+v", inv)
+	}
+}
+
 func TestDeletionReceiptIncludesAttemptView(t *testing.T) {
 	h := newHarness(t)
 	h.w.cfg.Node.CacheRoot = t.TempDir()

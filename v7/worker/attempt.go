@@ -209,6 +209,7 @@ func (w *worker) awaitRelease(a *attempt) {
 // prepareEnvironment tries an attempt-owned view before ordinary preparation.
 // The same launch request governs the fallback, including cache-only grants.
 func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contract.Activation, error) {
+	req.ViewFailed = w.withdrawWheelViews
 	if a.launch.Variant.UsesIsolatedImages() || a.launch.Variant.UsesWheelImages() || req.Recipe.IsolatedImage() || req.Recipe.LockedWheels() {
 		views := environmentViewsRoot(a.dirs)
 		if err := removeAttemptTree(views); err != nil {
@@ -428,7 +429,10 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		python := filepath.Join(cache, "python")
 		spec.ReadRoots = withRoot(spec.ReadRoots, python)
 		spec.ExecRoots = withRoot(spec.ExecRoots, python)
-		spec.ReadOnly = []string{cache, act.Dir}
+		spec.ReadOnly = []string{cache}
+		if rel, err := filepath.Rel(a.dirs.Root, act.Dir); err != nil || !filepath.IsLocal(rel) {
+			spec.ReadOnly = append(spec.ReadOnly, act.Dir)
+		}
 	}
 	if act.ExtensionRoot != "" {
 		spec.ReadRoots = withRoot(spec.ReadRoots, act.ExtensionRoot)

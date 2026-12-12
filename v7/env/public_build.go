@@ -219,18 +219,38 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 	act := contract.Activation{Key: key, Build: m.Build}
 	if req.ViewRoot != "" {
 		act, err = c.privateView(ctx, dir, req, m)
+		if err != nil && ctx.Err() == nil {
+			reason := WheelImageReason(contract.ErrPublicViewUnavailable)
+			if errors.Is(err, contract.ErrPublicViewUnavailable) && req.ViewFailed != nil {
+				req.ViewFailed(reason)
+			}
+			if isImageRecipe(req.Recipe) {
+				act, err = c.copyPrivateImage(ctx, dir, req.ViewRoot+"-copy", m)
+				act.ViewReason = reason
+			} else if WheelImageReason(err) == "" {
+				err = viewUnavailable(reason)
+			}
+		}
 		if err != nil {
 			c.Release(key)
-			return contract.Activation{}, err
+			return act, err
 		}
 		if ready && req.RecordPublicEnvironment != nil {
 			if err := req.RecordPublicEnvironment(key); err != nil {
 				act.CloseViews()
 				c.Release(key)
-				return contract.Activation{}, errors.Join(err, removePartialView(req.ViewRoot))
+				root := req.ViewRoot
+				if act.View == nil {
+					root = act.Dir
+				}
+				return contract.Activation{}, errors.Join(err, removePartialView(root))
 			}
 		}
-		fmt.Fprintf(logs, "environment %s: private view prepared by %s in %s\n", short(key), act.View.Method, act.View.Duration.Round(time.Microsecond))
+		if act.View != nil {
+			fmt.Fprintf(logs, "environment %s: private view prepared by %s in %s\n", short(key), act.View.Method, act.View.Duration.Round(time.Microsecond))
+		} else {
+			fmt.Fprintf(logs, "environment %s: copied verified image into the attempt\n", short(key))
+		}
 	}
 	return act, nil
 }

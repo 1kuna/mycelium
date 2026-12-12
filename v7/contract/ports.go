@@ -457,6 +457,7 @@ type EnvRequest struct {
 	Isolation               string                 // confinement used for the optional environment view
 	ViewRoot                string                 // try a copy-on-write activation here for an ephemeral attempt
 	ViewLeaseRoot           string                 // attempt directory held against crash cleanup while a view is open
+	ViewFailed              func(reason string)    // report a host failure creating a launch view
 	RecordPublicEnvironment func(key string) error // journal retention before writing shared artifacts
 	CacheOnly               bool                   // refuse a missing recipe rather than building it
 	BuildRunning            func(bool)             // marks actual installer execution for background start-window accounting

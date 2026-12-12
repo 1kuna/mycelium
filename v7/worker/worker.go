@@ -126,6 +126,7 @@ type worker struct {
 	isolatesBuilds    bool
 	wheelViewsChecked bool
 	wheelViewFailed   time.Time // when the last proof failed; retried at most once per check-in period
+	wheelViewFailure  string    // a proved capability failed at launch
 	sample            contract.Sample
 	diskNeed          map[string]uint64 // accepted check-in: volume -> bytes needed above the floor
 	retiredCaches     []contract.RetiredCache
@@ -863,7 +864,7 @@ func (w *worker) refreshWheelViews(ctx context.Context) {
 	}
 	now := w.clock.Now()
 	w.mu.Lock()
-	if w.wheelViewsChecked && !w.wheelViewsProven && now.Sub(w.wheelViewFailed) < w.period {
+	if w.wheelViewFailure != "" || w.wheelViewsChecked && !w.wheelViewsProven && now.Sub(w.wheelViewFailed) < w.period {
 		w.mu.Unlock()
 		return
 	}
@@ -894,10 +895,21 @@ func (w *worker) setWheelViewsProven(proven bool) {
 	}
 }
 
+func (w *worker) withdrawWheelViews(reason string) {
+	w.mu.Lock()
+	first := w.wheelViewFailure == ""
+	w.wheelViewFailure, w.sentInv = reason, false
+	w.mu.Unlock()
+	if first {
+		log.Printf("worker: verified wheel image view unavailable: %s", reason)
+	}
+	w.poke()
+}
+
 // Wait for inherited commands with older filesystem policies to leave
 // before the worker downloads its first project wheel or advertises an image.
 func (w *worker) wheelImagesReadyLocked() bool {
-	if !w.wheelViewsProven {
+	if !w.wheelViewsProven || w.wheelViewFailure != "" {
 		return false
 	}
 	for _, a := range w.attempts {
@@ -938,7 +950,9 @@ func (w *worker) checkin() contract.Checkin {
 	}
 	if w.isolatesBuilds {
 		state := "waiting for protected copy-on-write views"
-		if w.inventory.WheelImages {
+		if w.wheelViewFailure != "" {
+			state = w.wheelViewFailure
+		} else if w.inventory.WheelImages {
 			state = "ready"
 		}
 		if w.inventory.IsolatedEnvironmentBuilds != state {

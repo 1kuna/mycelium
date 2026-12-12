@@ -727,6 +727,46 @@ func TestWarmPublicViewSelection(t *testing.T) {
 	}
 }
 
+func TestReadyImageCopiesIntoAttemptWhenViewUnavailable(t *testing.T) {
+	for _, isolated := range []bool{false, true} {
+		t.Run(fmt.Sprintf("isolated=%t", isolated), func(t *testing.T) {
+			c := newCacheAt(t.TempDir(), nil, nil, contract.SystemClock{})
+			c.cloneTree = func(context.Context, string, string) string { return "" }
+			r := contract.EnvironmentRecipe{Key: strings.Repeat("a", 64), LockFile: "pylock.toml"}
+			if isolated {
+				r.ImageKey, r.LockFile = r.Key, "uv.lock"
+			}
+			image := c.envDir(r.Key)
+			stamp, err := json.Marshal(marker{Key: r.Key, Public: !isolated, IsolatedBuild: isolated,
+				WheelRecordsChecked: true, Activation: map[string]string{"VIRTUAL_ENV": "venv"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mustWrite(t, filepath.Join(image, markerFile), stamp, 0600)
+			mustWrite(t, filepath.Join(image, "venv", "bin", "python"), []byte("fixture"), 0700)
+			mustWrite(t, filepath.Join(image, "venv", "pyvenv.cfg"), []byte("home = "+image+"\n"), 0600)
+			dest := filepath.Join(t.TempDir(), "view")
+			var reported string
+			act, err := c.preparePublic(t.Context(), contract.EnvRequest{Recipe: r, CacheOnly: true, ViewRoot: dest,
+				ViewFailed: func(reason string) { reported = reason }, RecordPublicEnvironment: func(string) error { return nil }})
+			dest += "-copy"
+			if err != nil || act.Dir != dest || act.Overlay != nil || act.View != nil || act.ViewReason == "" || reported != act.ViewReason {
+				t.Fatalf("attempt-local activation = %+v, %v", act, err)
+			}
+			cfg, err := os.ReadFile(filepath.Join(dest, "venv", "pyvenv.cfg"))
+			if err != nil || string(cfg) != "home = "+dest+"\n" {
+				t.Fatalf("attempt-local config = %q, %v", cfg, err)
+			}
+			mustWrite(t, filepath.Join(dest, "venv", "bin", "python"), []byte("changed"), 0700)
+			original, err := os.ReadFile(filepath.Join(image, "venv", "bin", "python"))
+			if err != nil || string(original) != "fixture" {
+				t.Fatalf("copy changed retained image = %q, %v", original, err)
+			}
+			c.Release(act.Key)
+		})
+	}
+}
+
 func TestOrdinaryPythonLockExplainsMissingImage(t *testing.T) {
 	for _, tc := range []struct {
 		lock, reason string

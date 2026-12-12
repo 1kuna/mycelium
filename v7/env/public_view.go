@@ -183,7 +183,7 @@ func (c *Cache) privateView(ctx context.Context, source string, req contract.Env
 	start := c.clock.Now()
 	dest := req.ViewRoot
 	if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
-		return contract.Activation{}, err
+		return contract.Activation{}, errors.Join(contract.ErrPublicViewUnavailable, err)
 	}
 	if _, err := os.Lstat(dest); !errors.Is(err, fs.ErrNotExist) {
 		return contract.Activation{}, fmt.Errorf("attempt environment path already exists or is inaccessible")
@@ -201,7 +201,7 @@ func (c *Cache) privateView(ctx context.Context, source string, req contract.Env
 	}()
 	method, overlay, err := c.makeView(ctx, source, req)
 	if err != nil {
-		return contract.Activation{}, err
+		return contract.Activation{}, errors.Join(contract.ErrPublicViewUnavailable, err)
 	}
 	activationRoot := dest
 	if overlay != nil {
@@ -216,6 +216,34 @@ func (c *Cache) privateView(ctx context.Context, source string, req contract.Env
 	act.View = &contract.EnvironmentView{Method: method, Duration: c.clock.Now().Sub(start)}
 	act.Overlay = overlay
 	return act, nil
+}
+
+// An authored wheel lock cannot go through the ordinary installer. Copy the
+// verified image into the attempt and bind its launchers to that private path.
+func (c *Cache) copyPrivateImage(ctx context.Context, source, dest string, m marker) (_ contract.Activation, err error) {
+	if err := ctx.Err(); err != nil {
+		return contract.Activation{}, err
+	}
+	if c.sweep != nil {
+		if err := c.sweep.Need(ctx, filepath.Dir(dest), m.Bytes); err != nil {
+			return contract.Activation{}, err
+		}
+	}
+	if err := os.Mkdir(dest, 0700); err != nil {
+		return contract.Activation{}, err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, removePartialView(dest))
+		}
+	}()
+	if err := os.CopyFS(dest, os.DirFS(source)); err != nil {
+		return contract.Activation{}, err
+	}
+	if err := relocatePython(ctx, dest, source, dest, overwrite); err != nil {
+		return contract.Activation{}, err
+	}
+	return activation(dest, m), ctx.Err()
 }
 
 // The kernel's work directory and volatile marker can be mode 000.
