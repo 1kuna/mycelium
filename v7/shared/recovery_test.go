@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -242,7 +243,7 @@ func TestInterruptedReseed(t *testing.T) {
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("torn log became visible: %v", err)
 	}
-	// Hold the torn inode independently while retry reclaims both private names.
+	// Hold the torn inode independently while retry reclaims staging.
 	torn := filepath.Join(dir, "torn.db")
 	if err := os.Link(path+".witness", torn); err != nil {
 		t.Fatal(err)
@@ -299,20 +300,21 @@ func TestBootstrapSyncCrash(t *testing.T) {
 		err := bootstrap(path, id, conf, func(f *os.File) error {
 			step++
 			info, err := f.Stat()
-			if err != nil || info.IsDir() != (step > 1) {
+			cleanup := os.Getenv("MYCE_TEST_LOG_STEP") == "cleanup"
+			if err != nil || info.IsDir() != (step > 1 || cleanup) {
 				t.Fatalf("unexpected sync %d: %v", step, err)
 			}
 			if err := f.Sync(); err != nil {
 				return err
 			}
-			if fmt.Sprint(step) == os.Getenv("MYCE_TEST_LOG_STEP") {
+			if cleanup || fmt.Sprint(step) == os.Getenv("MYCE_TEST_LOG_STEP") {
 				os.Exit(crash)
 			}
 			return nil
 		})
 		t.Fatalf("missed sync boundary: %v", err)
 	}
-	for step := 1; step <= 3; step++ {
+	for step := 1; step <= 4; step++ {
 		path := filepath.Join(t.TempDir(), "raft.db")
 		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestBootstrapSyncCrash$")
 		cmd.Env = append(os.Environ(), "MYCE_TEST_LOG_SYNC="+path, fmt.Sprintf("MYCE_TEST_LOG_STEP=%d", step))
@@ -322,12 +324,28 @@ func TestBootstrapSyncCrash(t *testing.T) {
 			t.Fatalf("missed sync %d: %v %s", step, err, out)
 		}
 		pending, err := filepath.Glob(path + ".pending-*")
-		if err != nil || (len(pending) == 1) != (step < 3) {
+		if err != nil || len(pending) > 1 || (len(pending) == 1) != (step < 4) {
 			t.Fatalf("wrong staging at sync %d: %v %v", step, pending, err)
 		}
 		for suffix, present := range map[string]bool{"": step > 1, ".witness": step < 3} {
 			if _, err := os.Stat(path + suffix); (present && err != nil) || (!present && !errors.Is(err, os.ErrNotExist)) {
 				t.Fatalf("wrong publication at sync %d for %q: %v", step, suffix, err)
+			}
+		}
+		if step == 1 {
+			// The log never reached its public name. Kill recovery again
+			// just after it unlinks the abandoned witness.
+			retry := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestBootstrapSyncCrash$")
+			retry.Env = append(os.Environ(), "MYCE_TEST_LOG_SYNC="+path, "MYCE_TEST_LOG_STEP=cleanup")
+			out, err := retry.CombinedOutput()
+			if !errors.As(err, &exit) || exit.ExitCode() != crash {
+				t.Fatalf("missed recovery unlink: %v %s", err, out)
+			}
+			if _, err := os.Stat(path + ".witness"); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("witness survived first unlink: %v", err)
+			}
+			if _, err := os.Stat(pending[0]); err != nil {
+				t.Fatalf("lost attempt proof before second unlink: %v", err)
 			}
 		}
 		err = Bootstrap(path, id, conf)
@@ -541,5 +559,113 @@ func TestPersistReplacesSuffixAtomically(t *testing.T) {
 	}
 	if log.last != 3 || log.hard != replacement.HardState || log.persist(replacement) == nil {
 		t.Fatal("failed to replace just the uncommitted suffix")
+	}
+}
+
+func TestBootstrapAttemptOwnership(t *testing.T) {
+	id := testReplicaID(1)
+	conf := pb.ConfState{Voters: []uint64{1, 2, 3}}
+	for _, kind := range []string{"foreign pair", "lone pending", "different attempt", "extra pending"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "raft.db")
+			witness := path + ".witness"
+			pending := path + ".pending-foreign"
+			switch kind {
+			case "foreign pair", "lone pending":
+				if err := os.WriteFile(pending, []byte("foreign"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if kind == "foreign pair" {
+					if err := os.Link(pending, witness); err != nil {
+						t.Fatal(err)
+					}
+				}
+			default:
+				interrupt := errors.New("stop before publication")
+				if err := bootstrap(path, id, conf, func(*os.File) error { return interrupt }); !errors.Is(err, interrupt) {
+					t.Fatal(err)
+				}
+				original, err := filepath.Glob(path + ".pending-*")
+				if err != nil || len(original) != 1 {
+					t.Fatalf("expected one pending attempt: %v %v", original, err)
+				}
+				if kind == "different attempt" {
+					if err := os.Rename(original[0], pending); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := os.Link(original[0], pending); err != nil {
+					t.Fatal(err)
+				}
+			}
+			files, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := Bootstrap(path, id, conf); !errors.Is(err, ErrInvalidBootstrap) {
+					t.Fatalf("accepted %s: %v", kind, err)
+				}
+			}
+			for _, file := range files {
+				if _, err := os.Stat(filepath.Join(dir, file.Name())); err != nil {
+					t.Fatalf("reclaimed %s: %v", kind, err)
+				}
+			}
+			if names, err := filepath.Glob(path + ".pending-*"); err != nil || len(names) > 2 {
+				t.Fatalf("accumulated abandoned logs: %v %v", names, err)
+			}
+		})
+	}
+}
+
+func TestBootstrapBounds(t *testing.T) {
+	id := testReplicaID(1)
+	id.Cluster = strings.Repeat("c", store.MaxIdentityBytes)
+	id.Generation = strings.Repeat("g", store.MaxIdentityBytes)
+	conf := pb.ConfState{Voters: []uint64{1, 2, 3}}
+	for member := 4; member <= maxMembers; member++ {
+		conf.Learners = append(conf.Learners, uint64(member))
+	}
+	for _, field := range []string{"cluster", "generation", "members"} {
+		bad, group := id, conf
+		switch field {
+		case "cluster":
+			bad.Cluster += "c"
+		case "generation":
+			bad.Generation += "g"
+		case "members":
+			group.Learners = append(group.Learners, maxMembers+1)
+		}
+		dir := t.TempDir()
+		if err := Bootstrap(filepath.Join(dir, "raft.db"), bad, group); !errors.Is(err, ErrInvalidBootstrap) {
+			t.Fatalf("unbounded %s: %v", field, err)
+		}
+		if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+			t.Fatalf("created staging for oversized %s: %v %v", field, files, err)
+		}
+	}
+	for _, field := range []string{"config", "hard"} {
+		path := filepath.Join(t.TempDir(), "raft.db")
+		if err := Bootstrap(path, id, conf); err != nil {
+			t.Fatal(err)
+		}
+		log, err := openLog(path, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Append well-formed unknown protobuf fields so unmarshal alone
+		// would accept this unbounded durable record.
+		padding := strings.Repeat("\x78\x01", maxConfigBytes)
+		_, err = log.db.Exec("UPDATE member SET "+field+"=cast("+field+"||? AS BLOB)", []byte(padding))
+		if err := errors.Join(err, log.db.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if reopened, err := openLog(path, id); !errors.Is(err, ErrInvalidBootstrap) {
+			if reopened != nil {
+				reopened.db.Close()
+			}
+			t.Fatalf("read oversized %s: %v", field, err)
+		}
 	}
 }

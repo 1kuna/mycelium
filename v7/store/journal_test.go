@@ -1079,8 +1079,8 @@ func TestExpiryPinsPrivateDirectory(t *testing.T) {
 		}
 		return captureSeed(s)
 	})
-	if !errors.Is(err, errPublicationExpired) || errors.Is(err, errSeedCleanup) {
-		t.Fatalf("failed cleanup through pinned roots: %v", err)
+	if !errors.Is(err, errPublicationExpired) || !errors.Is(err, errSeedCleanup) {
+		t.Fatalf("did not report the moved staging directory: %v", err)
 	}
 	if data, err := os.ReadFile(path); err != nil || string(data) != "replacement" {
 		t.Fatalf("lost replacement after staging moved: %v", err)
@@ -1090,5 +1090,27 @@ func TestExpiryPinsPrivateDirectory(t *testing.T) {
 	}
 	if files, err := os.ReadDir(moved); err != nil || len(files) != 0 {
 		t.Fatalf("left private files in moved staging: %v %v", files, err)
+	}
+}
+
+func TestFailedStagingRemoval(t *testing.T) {
+	dir := t.TempDir()
+	d := batchDB(t, filepath.Join(dir, "source.db"), time.Unix(1000, 0))
+	j := startJournal(t, d)
+	path := filepath.Join(dir, "copy.db")
+	pin, err := j.publishSeed(t.Context(), path, func(s seedStage, file string) error {
+		if err := s.private.WriteFile("unrelated", []byte("keep"), 0600); err != nil {
+			return err
+		}
+		return linkSeed(s, file)
+	}, captureSeed)
+	if !errors.Is(err, errSeedCleanup) || pin == "" {
+		t.Fatalf("hid failed staging removal: %q %v", pin, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, ".queue-seed-"+pin, "unrelated")); err != nil || string(data) != "keep" {
+		t.Fatalf("lost unrelated file: %s %v", data, err)
+	}
+	if actual, err := SeedPin(path); err != nil || actual != pin {
+		t.Fatalf("lost confirmed publication: %q %v", actual, err)
 	}
 }

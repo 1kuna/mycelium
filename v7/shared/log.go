@@ -21,8 +21,17 @@ import (
 // must find the original identity and hard state, never bootstrap new votes.
 const Genesis = 1
 
+// Bound both the in-memory bootstrap and recovery from disk. Each uint64
+// uses at most ten varint bytes plus a tag, including unpacked protobufs.
+const (
+	maxMembers        = 256
+	maxConfigBytes    = maxMembers * 11
+	maxHardStateBytes = 3 * 11
+)
+
 func validateConfig(id store.ReplicaID, conf pb.ConfState) error {
-	if !id.Valid() || len(conf.Voters) != 3 || len(conf.VotersOutgoing)+len(conf.LearnersNext) != 0 || conf.AutoLeave {
+	if !id.Valid() || len(conf.Voters) != 3 || len(conf.Learners) > maxMembers-3 ||
+		len(conf.VotersOutgoing)+len(conf.LearnersNext) != 0 || conf.AutoLeave {
 		return errors.New("shared: invalid initial configuration")
 	}
 	seen := make(map[uint64]bool)
@@ -121,6 +130,9 @@ type logStore struct {
 }
 
 func openLog(path string, id store.ReplicaID) (*logStore, error) {
+	if !id.Valid() {
+		return nil, ErrInvalidBootstrap
+	}
 	db, err := openDB(path)
 	if err != nil {
 		return nil, err
@@ -135,8 +147,10 @@ func openLog(path string, id store.ReplicaID) (*logStore, error) {
 func (s *logStore) load(id store.ReplicaID) error {
 	var config, hard []byte
 	if err := s.db.QueryRow(`SELECT config,hard FROM member
-		WHERE cluster=? AND id=? AND generation=? AND manifest=? AND sealed_seq=?`,
-		id.Cluster, strconv.FormatUint(id.Member, 10), id.Generation, id.Manifest[:], id.SealedSeq).Scan(&config, &hard); err != nil {
+		WHERE cluster=? AND id=? AND generation=? AND manifest=? AND sealed_seq=?
+		AND typeof(config)='blob' AND length(config)<=? AND typeof(hard)='blob' AND length(hard)<=?`,
+		id.Cluster, strconv.FormatUint(id.Member, 10), id.Generation, id.Manifest[:], id.SealedSeq,
+		maxConfigBytes, maxHardStateBytes).Scan(&config, &hard); err != nil {
 		return fmt.Errorf("shared: cannot recover matching bootstrap identity: %w", err)
 	}
 	if err := s.conf.Unmarshal(config); err != nil {

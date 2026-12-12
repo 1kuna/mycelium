@@ -91,7 +91,9 @@ func (j *Journal) publishSeed(ctx context.Context, path string, link func(seedSt
 	pending := false
 	defer func() {
 		if !pending {
-			stage.remove()
+			if cleanupErr := stage.remove(); cleanupErr != nil {
+				err = errors.Join(err, cleanupErr)
+			}
 		}
 	}()
 	if err := d.pinSeed(id, path, root); err != nil {

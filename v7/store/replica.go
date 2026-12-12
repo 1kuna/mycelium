@@ -22,8 +22,12 @@ type ReplicaID struct {
 	SealedSeq  uint64
 }
 
+const MaxIdentityBytes = 256
+
 func (id ReplicaID) Valid() bool {
-	return id.Cluster != "" && id.Member != 0 && id.Generation != "" && id.Manifest != [sha256.Size]byte{}
+	return id.Cluster != "" && len(id.Cluster) <= MaxIdentityBytes &&
+		id.Generation != "" && len(id.Generation) <= MaxIdentityBytes &&
+		id.Member != 0 && id.Manifest != [sha256.Size]byte{}
 }
 
 // Position is local to a queue copy. Barriers advance it without consuming
