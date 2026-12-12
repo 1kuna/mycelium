@@ -704,10 +704,12 @@ func TestReplicatedSampleOrder(t *testing.T) {
 	l := *start(ref1).Launch
 	l.PlannedOn = contract.PlanSample{Session: h.w.session, Sequence: h.w.sample.Sequence}
 	a := h.w.newAttempt(l, record{})
-	h.w.attempts[a.ref] = a
 	peer := *start(contract.AttemptRef{Job: "peer", Attempt: 1}).Launch
 	peer.Expected["ram"] = 6 << 30
+	h.w.mu.Lock()
+	h.w.attempts[a.ref] = a
 	h.w.attempts[peer.Ref] = h.w.newAttempt(peer, record{})
+	h.w.mu.Unlock()
 	if err := h.w.admitStart(a); err != nil {
 		t.Fatal("re-evaluated the planned sample")
 	}
