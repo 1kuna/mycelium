@@ -45,9 +45,22 @@ func (l *Leader) Tick(ctx context.Context) error {
 // A refused reservation need not wait for the next tick. Start the pass
 // from publication, even if the caller has already lost its reply. Never
 // wait for the scheduler or for learning on the Raft owner.
+func (l *Leader) requestReplan() {
+	if l.replanPending {
+		return
+	}
+	l.replanPending = true
+	go l.replan()
+}
+
+// Consume the pending bit only after acquiring the scheduler. All
+// refusals queued behind a stalled pass share the next snapshot.
 func (l *Leader) replan() {
 	l.q.planMu.Lock()
 	defer l.q.planMu.Unlock()
+	l.q.mu.Lock()
+	l.replanPending = false
+	l.q.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), busyPeriod)
 	defer cancel()
 	_ = l.plan(ctx) // the next tick retries if this term could not commit

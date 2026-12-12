@@ -64,6 +64,12 @@ func startGuest(ctx context.Context, call guestCall, req Begin, local contract.P
 	}
 	c := reply.Custody
 	c.Dirs, c.Group = local.Dirs, groupPrefix+c.Group
+	// Begin leaves the Linux supervisor suspended. Pair its footprint
+	// with host and guest free RAM while Windows records custody. Wait
+	// and log collection start only after a successful decision.
+	if local.Observe != nil {
+		local.Observe(newProcess(ctx, call, contract.SystemClock{}, req.ID, c))
+	}
 	var err error
 	if local.Record != nil {
 		err = local.Record(c)

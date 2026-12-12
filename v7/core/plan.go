@@ -202,7 +202,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 	v := contract.MachineView{
 		ID: m.rec.ID, Version: m.rec.Version, Inventory: m.rec.Inventory, Sample: m.sample, Role: m.rec.Inventory.Role,
 		Fresh: !silent && !m.lastSeen.IsZero(), Silent: silent, Allowance: allowance,
-		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: m.awaitingRAM(m.sample),
+		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: awaitingRAM(&m.rec, m.sample),
 		CustodyIncomplete: m.custodyIncomplete,
 		Prewarm:           m.prewarm, PublicEnvironments: m.publicEnvironments, Environments: m.environments, BuildStaging: m.buildStaging,
 	}

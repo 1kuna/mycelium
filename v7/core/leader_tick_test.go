@@ -153,6 +153,95 @@ func TestLeaderReservationRecovery(t *testing.T) {
 	}
 }
 
+func TestLeaderReservationStorm(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t)
+		j := e.submit(spec("run"))
+		synctest.Wait()
+		e.cfg.Planner = plan.New()
+		v := newVoters(t, e)
+		l := v.open(e.cfg)
+		c := workerRound(1)
+		c.Sample.Sequence = 7
+		v.checkin(l, c, false)
+		v.tickQueue(l)
+		c.Round++
+		first := find(v.checkin(l, c, false), contract.ActStart)
+		if first == nil {
+			t.Fatal("missing first grant")
+		}
+		c.Round++
+		c.Sample.Sequence = 8
+		c.Attempts = []contract.AttemptReport{{Ref: first.Ref, Phase: contract.PhaseRefused, RefusedSequence: 8, Cause: &contract.ErrLaunchRAM.Cause}}
+		before := l.scheduler.Round
+		v.checkin(l, c, false)
+		if l.scheduler.Round != before {
+			t.Fatal("replanned on the invalidating sample")
+		}
+		v.tickQueue(l)
+		if len(l.q.attempts) != 0 {
+			t.Fatal("tick reused the invalidating sample")
+		}
+		before = l.scheduler.Round
+		c.Round++
+		c.Sample.Sequence++
+		v.checkin(l, c, false)
+		if l.scheduler.Round != before+1 {
+			t.Fatal("missed the fresh sample after refusal")
+		}
+		// The worker can still be cleaning up the first reservation.
+		// Every heartbeat names the retired ref alongside fresh capacity.
+		var second *contract.Directive
+		for range 6 {
+			c.Round++
+			c.Sample.Sequence++
+			second = find(v.checkin(l, c, false), contract.ActStart)
+		}
+		if l.scheduler.Round != before+1 || second == nil || second.Ref.Attempt != 2 {
+			t.Fatal("retired refusal triggered another pass")
+		}
+		// Good readings alternate with a loss right at release. An
+		// election must preserve the per-job limit on immediate retries.
+		l = v.failover(e.cfg)
+		c.Round++
+		c.Sample.Sequence += 2
+		c.Attempts = []contract.AttemptReport{{Ref: second.Ref, Phase: contract.PhaseRefused, RefusedSequence: c.Sample.Sequence - 1, Cause: &contract.ErrLaunchRAM.Cause}}
+		v.checkin(l, c, false)
+		if l.scheduler.Round != 0 || l.q.jobs[j.ID].State != contract.StateQueued {
+			t.Fatal("alternating RAM caused another immediate grant")
+		}
+		e.clock.Advance(busyPeriod)
+		c.Round++
+		c.Sample.Sequence++
+		c.Sample.At = e.clock.Now()
+		c.Attempts = nil
+		v.checkin(l, c, false)
+		v.tickQueue(l)
+		c.Round++
+		third := find(v.checkin(l, c, false), contract.ActStart)
+		if third == nil || third.Ref != (contract.AttemptRef{Job: j.ID, Attempt: 3}) {
+			t.Fatal("regular scheduler did not resume the job")
+		}
+	})
+}
+
+func TestLeaderCoalescesReplans(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t)
+		v := newVoters(t, e)
+		l := v.open(e.cfg)
+		l.q.mu.Lock()
+		for range 20 {
+			l.requestReplan()
+		}
+		l.q.mu.Unlock()
+		v.drain()
+		if l.scheduler.Round != 1 || l.replanPending {
+			t.Fatal("pending requests did not share a planner pass")
+		}
+	})
+}
+
 func runningResult(t *testing.T) (*env, *voters, *Leader, contract.AttemptResult) {
 	t.Helper()
 	e := newEnv(t)

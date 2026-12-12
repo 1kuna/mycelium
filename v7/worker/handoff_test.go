@@ -596,7 +596,43 @@ func TestReplicatedExactFit(t *testing.T) {
 	}
 }
 
+// Deliver the second grant while the peer is still live. A separate
+// release-time probe would now be blocked with the peer in its process
+// list, and finish only after the peer has given up its reservation.
 func TestReplicatedExitDuringSample(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, api := replicatedWorker(t)
+		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+		h.cycle()
+		synctest.Wait()
+		peer := h.runner.proc(0)
+		second := contract.AttemptRef{Job: "peer", Attempt: 1}
+		gate := make(chan struct{})
+		api.edit = func(r *contract.CheckinReply) {
+			h.prober.gate = gate
+			h.prober.set(func(s *contract.Sample) {
+				s.Attempts = []contract.AttemptReading{{Ref: ref1, Footprint: map[string]uint64{"ram": 1 << 26}}}
+			})
+			r.Directives = []contract.Directive{start(second)}
+		}
+		h.cycle()
+		synctest.Wait()
+		peer.exit(contract.Exit{})
+		synctest.Wait()
+		if !h.phase(ref1, contract.PhaseExited)() {
+			t.Fatal("peer did not exit during release")
+		}
+		close(gate)
+		synctest.Wait()
+		if h.runner.count() != 2 {
+			t.Fatalf("release rejected the exited peer's reading: starts=%d memory probes=%d", h.runner.count(), h.prober.memoryReads)
+		}
+	})
+}
+
+// The regular sampler can also finish after a peer exits but before
+// delivery. Use the newer sample without charging a retired reservation.
+func TestReplicatedCompletedPeerSample(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, api := replicatedWorker(t)
 		h.w.cfg.Prober = footprintProbe{h.prober}
@@ -727,7 +763,7 @@ func TestReplicatedRefusalRefresh(t *testing.T) {
 		}
 		h.w.cycle(h.ctx)
 		r, ok := h.report(ref1)
-		if !ok || !r.Cause.ReservationSuperseded() || api.sent.Sample.MemoryStale || api.sent.Sample.Sequence <= before || api.sent.Sample.Pools[0].Pressure {
+		if !ok || !r.Cause.ReservationSuperseded() || r.RefusedSequence != before || api.sent.Sample.MemoryStale || api.sent.Sample.Sequence <= before || api.sent.Sample.Pools[0].Pressure {
 			t.Fatalf("missing refreshed reservation refusal: %+v", api.sent)
 		}
 	})

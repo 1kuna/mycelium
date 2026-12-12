@@ -259,7 +259,7 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 	m := q.machines[c.Machine]
 	custodyIncomplete := c.Ledger != "" && !c.LedgerComplete
 
-	if changed || roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || m.awaitingRAM(m.sample) != m.awaitingRAM(c.Sample) ||
+	if changed || roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || awaitingRAM(&m.rec, m.sample) != awaitingRAM(&m.rec, c.Sample) ||
 		!slices.Equal(m.ready, c.Ready) ||
 		m.prewarm != c.Prewarm || m.custodyIncomplete != custodyIncomplete || m.publicEnvironments != c.PublicEnvironments ||
 		!sameEnvironments(m.environments, c.Environments) || !maps.Equal(m.buildStaging, c.BuildStaging) ||
@@ -396,6 +396,7 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 		switch {
 		case c.Session != rec.Session:
 			q.endBuildWaits(w, rec)
+			rec.RAMFloor = 0
 			rec.Leaving, rec.Previous, rec.Preparation = false, nil, nil
 			if m.succeeds(c.PreviousSession) {
 				rec.Previous = append(slices.Clone(m.rec.Previous), m.rec.Session)
@@ -491,6 +492,13 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 				outcome = contract.OutcomeJobFault
 			case r.Cause != nil && placementState[r.Cause.Code]:
 				outcome = contract.OutcomePlanned
+			}
+		}
+		if w.preparing != nil && outcome == contract.OutcomeHostFault && r.Cause.ReservationSuperseded() {
+			m := w.machine(wa.Machine)
+			m.RAMFloor = max(m.RAMFloor, r.RefusedSequence)
+			if wa.PlannedOn.Session == wa.Session {
+				m.RAMFloor = max(m.RAMFloor, wa.PlannedOn.Sequence)
 			}
 		}
 		q.endAttempt(w, wa, outcome, r.Cause, nil)
@@ -630,7 +638,13 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 		return true
 	})
 	sample := c.Sample
-	if len(starts) == 0 || c.Ledger != "" && !c.LedgerComplete || m.awaitingRAM(sample) || sample.MemoryStale {
+	// Reconciliation can advance the refusal floor or bind a successor
+	// in the transaction that also decides this offer.
+	rec := &m.rec
+	if staged := w.machines[c.Machine]; w.preparing != nil && staged != nil {
+		rec = staged
+	}
+	if len(starts) == 0 || c.Ledger != "" && !c.LedgerComplete || awaitingRAM(rec, sample) || sample.MemoryStale {
 		return
 	}
 	expected := map[contract.AttemptRef]map[string]uint64{}
@@ -724,8 +738,9 @@ func grantOutgrewPool(a *store.Attempt, sample contract.Sample) bool {
 	return false
 }
 
-func (m *machine) awaitingRAM(s contract.Sample) bool {
-	return !m.rec.MemoryStopAt.IsZero() && !s.At.After(m.rec.MemoryStopAt)
+func awaitingRAM(m *store.Machine, s contract.Sample) bool {
+	return m.RAMFloor != 0 && s.Sequence <= m.RAMFloor ||
+		!m.MemoryStopAt.IsZero() && !s.At.After(m.MemoryStopAt)
 }
 
 // current returns the live, unended current attempt a worker report names.

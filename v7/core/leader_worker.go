@@ -196,14 +196,9 @@ func (l *Leader) Checkin(ctx context.Context, request contract.Checkin) (contrac
 		q.contactMu.Unlock()
 		q.publishCheckin(c, arrived, changed, &reply)
 		m := q.machines[c.Machine]
-		for _, r := range c.Attempts {
-			if r.Phase == contract.PhaseRefused && r.Cause.ReservationSuperseded() {
-				m.replanRAM = true
-			}
-		}
-		if m.replanRAM && !c.Sample.MemoryStale {
+		if m.replanRAM && !c.Sample.MemoryStale && !awaitingRAM(&m.rec, c.Sample) {
 			m.replanRAM = false
-			go l.replan()
+			l.requestReplan()
 		}
 	})
 	if errors.Is(err, store.ErrOperationConflict) {

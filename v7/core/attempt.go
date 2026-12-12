@@ -197,7 +197,15 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		q.retryEnvironmentBuild(w, j, a.Machine, cause)
 	case headroom || launchWait || environmentWait:
 		j.Cause = cause
-		if w.preparing == nil || a.Phase != contract.PhaseRefused || !cause.ReservationSuperseded() {
+		if w.preparing != nil && a.Phase == contract.PhaseRefused && cause.ReservationSuperseded() {
+			// Only retiring a live grant earns an immediate pass. Alternating
+			// readings may invalidate its replacement too. Let the regular
+			// scheduler handle that case until the next busy heartbeat.
+			if !w.now.Before(j.LastRAMRetry.Add(busyPeriod)) {
+				j.LastRAMRetry = w.now
+				w.replanRAM = a.Machine
+			}
+		} else {
 			deferWorker(j, a.Machine, cause, w.now)
 		}
 		q.requeue(w, j, cmp.Or(cause.Reason, causeText(cause)))

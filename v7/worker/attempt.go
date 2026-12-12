@@ -51,24 +51,25 @@ type attempt struct {
 	replay  bool     // a pre-start record recovered from another worker
 
 	// Guarded by worker.mu.
-	writing       chan struct{} // non-nil while a replicated record is being synced
-	rec           record
-	phase         contract.AttemptPhase
-	mainAt        *time.Time // when the command itself began (Process.Started); nil until it has
-	cause         *contract.Cause
-	proc          contract.Process
-	supervisor    contract.Process // suspended launch or environment step charged to this grant
-	stop          *stopReq
-	frozenAt      time.Time
-	reading       contract.AttemptReading
-	progress      *contract.ProgressReport
-	checkpoint    *contract.FileCheckpoint
-	settled       bool // the queue has the result
-	cleaning      bool // end has begun: nothing reads the attempt's files any more
-	letGo         bool // stale, slept or released while held: clean, then forget
-	keepReport    bool // report "released" until a check-in acknowledges it
-	releaseOnce   sync.Once
-	recoveredHold func() // environment hold while an unadopted tree may still exist
+	writing         chan struct{} // non-nil while a replicated record is being synced
+	rec             record
+	phase           contract.AttemptPhase
+	mainAt          *time.Time // when the command itself began (Process.Started); nil until it has
+	cause           *contract.Cause
+	proc            contract.Process
+	supervisor      contract.Process // suspended launch or environment step charged to this grant
+	refusedSequence uint64
+	stop            *stopReq
+	frozenAt        time.Time
+	reading         contract.AttemptReading
+	progress        *contract.ProgressReport
+	checkpoint      *contract.FileCheckpoint
+	settled         bool // the queue has the result
+	cleaning        bool // end has begun: nothing reads the attempt's files any more
+	letGo           bool // stale, slept or released while held: clean, then forget
+	keepReport      bool // report "released" until a check-in acknowledges it
+	releaseOnce     sync.Once
+	recoveredHold   func() // environment hold while an unadopted tree may still exist
 }
 
 func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
@@ -97,6 +98,9 @@ func (a *attempt) report() contract.AttemptReport {
 	}
 	if a.stop != nil {
 		r.StopKind, r.MemoryAtStop = a.stop.cause, a.stop.reading
+	}
+	if a.phase == contract.PhaseRefused && a.cause.ReservationSuperseded() {
+		r.RefusedSequence = a.refusedSequence
 	}
 	r.PrivateData = a.rec.PrivateData
 	r.EnvironmentView = a.rec.EnvironmentView
@@ -781,7 +785,9 @@ func (w *worker) admitStart(a *attempt) error {
 			running = append(running, contract.RunningAttempt{Ref: ref, Expected: held.launch.Expected})
 		}
 	}
-	if !plan.ReservationFits(w.sample, running) {
+	lane, _ := w.inventory.Lane(a.launch.Variant.Target)
+	if !plan.ReservationFits(w.sample, running, lane.RAMPool) {
+		a.refusedSequence = w.sample.Sequence
 		return contract.ErrLaunchRAM
 	}
 	return nil

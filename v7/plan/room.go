@@ -82,10 +82,14 @@ type holder struct {
 // about to launch. An exited peer has no commitment. Its bytes still count
 // against measured free until the allocator returns them. The planner's
 // extra wait for a post-release reading applies only to new placements.
-func ReservationFits(sample contract.Sample, running []contract.RunningAttempt) bool {
+func ReservationFits(sample contract.Sample, running []contract.RunningAttempt, guestRAM string) bool {
 	m := accountMemory(&contract.MachineView{Sample: sample, Running: running})
 	ram := m.pools["ram"]
-	return ram != nil && !m.startHeld && ram.slack >= 0
+	if ram == nil || m.startHeld || ram.slack < 0 {
+		return false
+	}
+	guest := m.pools[guestRAM]
+	return guestRAM == "" || guest != nil && guest.slack >= 0
 }
 
 // accountMemory charges a single paired reading for placement and release.

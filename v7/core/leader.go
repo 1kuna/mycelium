@@ -19,11 +19,12 @@ import (
 // the databases and outlives this image. Never expose the inner Queue as a
 // standalone authority or reuse it after a leadership change.
 type Leader struct {
-	q         *Queue
-	driver    *shared.Driver
-	term      uint64
-	applied   uint64          // queue sequence of the memory image, guarded by q.mu
-	scheduler store.Operation // internal receipt stream, guarded by q.planMu
+	q             *Queue
+	driver        *shared.Driver
+	term          uint64
+	applied       uint64          // queue sequence of the memory image, guarded by q.mu
+	scheduler     store.Operation // internal receipt stream, guarded by q.planMu
+	replanPending bool            // guarded by q.mu
 }
 
 // queueAuthority includes the file store callbacks and cold index reads
