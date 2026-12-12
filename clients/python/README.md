@@ -1,10 +1,18 @@
 # Mycelium Python client
 
-Python 3.10+, no runtime dependencies (extra: `yaml`).
+Python 3.10+, no required dependencies. Extras include `yaml` and `serving`.
 
 ```sh
 python -m pip install './clients/python[yaml]'
 python -m pip install 'mycelium-client[yaml] @ git+https://github.com/OWNER/mycelium.git@REF#subdirectory=clients/python'
+```
+
+For an authenticated OpenAI-compatible endpoint, install
+`'./clients/python[serving]'` and follow the [chat gateway guide](../../docs/services.md#chat-gateway).
+Run its preemption test from the repository root with an installed CLI and that extra:
+
+```sh
+PYTHONPATH=clients/python/src:clients/python/tests myce dev --workers 2 -- env MYCE_TEST_SERVING=1 python -m unittest test_serving
 ```
 
 ## Run an adapter entry

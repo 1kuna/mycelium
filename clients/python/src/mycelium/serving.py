@@ -1,0 +1,386 @@
+"""Project-owned HTTPS endpoint for preemptible, batched chat replicas."""
+import argparse
+import asyncio
+import base64
+import contextlib
+import hmac
+import itertools
+import json
+import os
+from pathlib import Path
+import secrets
+import ssl
+import tempfile
+from urllib.parse import urlsplit
+
+from aiohttp import web, WSMsgType
+
+from .client import APIError, Client, ReplicaCapacityError
+
+
+def authorize(request, token):
+    expected = b"Bearer " + token.encode()
+    if not token or not hmac.compare_digest(request.headers.get("Authorization", "").encode(), expected):
+        raise web.HTTPUnauthorized()
+
+
+def error(status, message, **details):
+    return web.json_response({"error": {"message": message, **details}}, status=status)
+
+
+class Replica:
+    """One outbound connection multiplexes all the engine's batched requests."""
+
+    def __init__(self, ws, attempt):
+        self.ws = ws
+        self.attempt = attempt
+        self.ids = itertools.count()
+        self.pending = {}
+        self.draining = False
+
+    def deliver(self, key, frame):
+        queue = self.pending.get(key)
+        if queue is None:
+            return
+        if queue.full():
+            # One stalled reader must not block the other streams.
+            while not queue.empty():
+                queue.get_nowait()
+            frame = {"error": True}
+            self.pending.pop(key)
+        queue.put_nowait(frame)
+
+    async def receive(self):
+        try:
+            async for message in self.ws:
+                if message.type == WSMsgType.BINARY:
+                    key = int.from_bytes(message.data[:8], "big")
+                    data = message.data[8:]
+                elif message.type == WSMsgType.TEXT:
+                    data = message.json()
+                    if data.get("drain"):
+                        self.draining = True
+                        for key in list(self.pending):
+                            self.deliver(key, data)
+                        continue
+                    key = data["id"]
+                else:
+                    break
+                self.deliver(key, data)
+        finally:
+            for key in list(self.pending):
+                self.deliver(key, {"error": True})
+
+    async def answer(self, request, body, alternatives):
+        key = next(self.ids)
+        queue = self.pending[key] = asyncio.Queue(maxsize=256)
+        stream = None
+        status = None
+        streaming = False
+        finished = False
+        try:
+            await self.ws.send_json({"id": key, "body": body})
+            chunks = bytearray()
+            while True:
+                frame = await asyncio.wait_for(queue.get(), timeout=600)
+                if isinstance(frame, bytes):
+                    if streaming and stream is None:
+                        stream = web.StreamResponse(status=status, headers={"Content-Type": "text/event-stream"})
+                        await stream.prepare(request)
+                    if stream is None:
+                        chunks.extend(frame)
+                    else:
+                        await stream.write(frame)
+                elif frame.get("drain"):
+                    if stream is None and any(r.available for r in alternatives):
+                        raise ConnectionError("replica draining")
+                elif frame.get("error"):
+                    raise ConnectionError("replica lost")
+                elif frame.get("done"):
+                    if status is None:
+                        raise ConnectionError("missing response headers")
+                    finished = True
+                    if stream is not None:
+                        await stream.write_eof()
+                        return stream
+                    return web.Response(body=bytes(chunks), status=status, content_type="application/json")
+                else:
+                    status = frame["status"]
+                    streaming = frame["stream"]
+        except (ConnectionError, asyncio.TimeoutError):
+            if stream is None:
+                raise
+            # A visible stream cannot switch generations. Signal truncation.
+            if request.transport:
+                request.transport.abort()
+            return stream
+        finally:
+            self.pending.pop(key, None)
+            if not finished and not self.ws.closed:
+                with contextlib.suppress(ConnectionError):
+                    await self.ws.send_json({"id": key, "cancel": True})
+
+    @property
+    def available(self):
+        return not self.draining and not self.ws.closed
+
+
+class Gateway:
+    def __init__(self, client, job, model, token, relay_key, slots, startup=600):
+        self.client = client
+        self.job = job
+        self.model = model
+        self.token = token
+        self.relay_key = relay_key
+        self.slots = slots
+        self.startup = startup
+        self.admission = asyncio.Lock()
+        self.submitted = asyncio.Event()
+        self.submitted.set()
+        self.sets = {}
+        self.releasing = set()
+        self.published = set()
+        self.connected = {}
+        self.changed = asyncio.Event()
+
+    def app(self):
+        app = web.Application(client_max_size=8 << 20)
+        app.router.add_get("/v1/models", self.models)
+        app.router.add_put("/v1/replicas", self.scale)
+        app.router.add_post("/v1/chat/completions", self.chat)
+        app.router.add_get("/replica/{job}/{attempt:[0-9]+}", self.connect)
+        app.on_shutdown.append(self.shutdown)
+        return app
+
+    async def models(self, request):
+        authorize(request, self.token)
+        return web.json_response({"object": "list", "data": [
+            {"id": self.model, "object": "model", "owned_by": "mycelium"}]})
+
+    async def read(self, request):
+        authorize(request, self.token)
+        try:
+            body = await request.json()
+        except ValueError:
+            raise web.HTTPBadRequest(text="invalid JSON")
+        if not isinstance(body, dict) or body.get("model") != self.model:
+            raise web.HTTPBadRequest(text="unknown model")
+        return body
+
+    async def connect(self, request):
+        authorize(request, self.relay_key)
+        job = request.match_info["job"]
+        attempt = int(request.match_info["attempt"])
+        # The worker can be ready before a lost submit reply is replayed.
+        if not any(job in children for children in self.sets.values()):
+            await self.submitted.wait()
+        if not any(job in children for children in self.sets.values()):
+            raise web.HTTPForbidden()
+        current = await asyncio.to_thread(self.client.get, job)
+        if current["state"] != "running" or current["attempt"] != attempt:
+            raise web.HTTPConflict()
+        ws = web.WebSocketResponse(heartbeat=15)
+        await ws.prepare(request)
+        if not any(job in children for children in self.sets.values()):
+            await ws.close()
+            return ws
+        previous = self.connected.get(job)
+        if previous and previous.attempt >= attempt:
+            await ws.close()
+            return ws
+        replica = self.connected[job] = Replica(ws, attempt)
+        self.changed.set()
+        try:
+            if previous:
+                await previous.ws.close()
+            await replica.receive()
+        finally:
+            if self.connected.get(job) is replica:
+                del self.connected[job]
+                self.changed.set()
+        return ws
+
+    async def ready(self):
+        while len(self.live()) < self.requested:
+            self.changed.clear()
+            await self.changed.wait()
+
+    def live(self):
+        return {job: replica for job, replica in self.connected.items() if replica.available}
+
+    @property
+    def requested(self):
+        return sum(len(children) for children in self.sets.values())
+
+    async def stop(self, key):
+        self.releasing.add(key)
+        children = self.sets.pop(key, ())
+        self.published.difference_update(children)
+        try:
+            await asyncio.to_thread(self.client.cancel_submission, self.job["project"], key)
+            self.releasing.remove(key)
+        except (OSError, RuntimeError):
+            raise web.HTTPServiceUnavailable(text="release unconfirmed, retry replicas=0") from None
+        finally:
+            for job in children:
+                replica = self.connected.pop(job, None)
+                if replica:
+                    await replica.ws.close()
+            self.changed.set()
+
+    async def release(self):
+        results = await asyncio.gather(*(self.stop(key) for key in self.sets.keys() | self.releasing),
+                                       return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+
+    async def shutdown(self, app):
+        async with self.admission:
+            await self.release()
+
+    async def scale(self, request):
+        body = await self.read(request)
+        if set(body) == {"model", "agents"} and type(body["agents"]) is int and body["agents"] > 0:
+            count = (body["agents"] + self.slots - 1) // self.slots
+        elif set(body) == {"model", "replicas"}:
+            count = body["replicas"]
+        else:
+            return error(400, "supply replicas or agents")
+        if type(count) is not int or not 0 <= count <= 256:
+            return error(400, "request between 0 and 256 replicas")
+        async with self.admission:
+            if count == 0:
+                await self.release()
+            else:
+                failure = await self.grow(count)
+                if failure is not None:
+                    return failure
+            return web.json_response({"model": self.model, "replicas": count, "slots": count * self.slots})
+
+    async def grow(self, count):
+        have = len(self.live())
+        if self.releasing:
+            return error(503, "release unconfirmed, retry replicas=0", available=have)
+        if have != self.requested:
+            return error(409, "a replica is draining or reloading", available=have)
+        if count == have:
+            return None
+        if count < have:
+            return error(409, "release the current set with replicas=0 before shrinking", available=have)
+        key = "serve-" + secrets.token_hex(16)
+        self.submitted.clear()
+        try:
+            parent = await asyncio.to_thread(self.client.submit, dict(self.job, submission_key=key),
+                                             replicas=count - have)
+            self.sets[key] = parent["fan_out"]["children"]
+        except ReplicaCapacityError as exc:
+            message = f"{have} already serving. {exc.reason}" if have else exc.reason
+            return error(409, message, code=exc.code, available=have + exc.available)
+        except asyncio.CancelledError:
+            # Key cancellation fences the submit even if its thread is still running.
+            await self.stop(key)
+            raise
+        except APIError as exc:
+            if exc.status >= 500:
+                await self.stop(key)
+            return error(exc.status, "queue rejected the replica request", code=exc.code)
+        except (OSError, RuntimeError):
+            await self.stop(key)
+            return error(503, "queue unavailable during startup", available=have)
+        finally:
+            self.submitted.set()
+        try:
+            await asyncio.wait_for(self.ready(), timeout=self.startup)
+        except asyncio.CancelledError:
+            await self.stop(key)
+            raise
+        except asyncio.TimeoutError:
+            await self.stop(key)
+            return error(503, "replica startup timed out", available=len(self.live()))
+        self.published.update(self.sets[key])
+        return None
+
+    async def chat(self, request):
+        body = await self.read(request)
+        if not self.published:
+            async with self.admission:
+                if not self.requested:
+                    failure = await self.grow(1)
+                    if failure is not None:
+                        return failure
+        targets = sorted((replica for job, replica in self.live().items() if job in self.published),
+                         key=lambda replica: len(replica.pending))
+        for index, replica in enumerate(targets):
+            if not replica.available:
+                continue
+            try:
+                return await replica.answer(request, body, targets[index + 1:])
+            except (ConnectionError, asyncio.TimeoutError):
+                continue
+        return error(503, "no ready replica could complete the request")
+
+
+def prepare(client, path, origin, cert, relay_key):
+    job = json.loads(path.read_text())
+    if b"PRIVATE KEY" in cert.read_bytes():
+        raise ValueError("supply the public certificate chain separately from the key")
+    run = job["run"]
+    if not any(s["name"] == "engine" and s.get("readiness") for s in run.get("sidecars", [])):
+        raise ValueError("configure an engine sidecar with a readiness check")
+    environment = job.get("environment", {})
+    if environment.get("lock_file") and "files" not in environment:
+        lock = path.parent / environment["lock_file"]
+        names = {
+            "uv.lock": ("uv.lock", "pyproject.toml"),
+            "pyproject.toml": ("uv.lock", "pyproject.toml"),
+            "pixi.lock": ("pixi.lock", "pixi.toml"),
+        }.get(lock.name, (lock.name,))
+        environment["files"] = {
+            name: base64.b64encode((lock.parent / name).read_bytes()).decode() for name in names
+        }
+    files = job.setdefault("files", {})
+    inputs = {name: path.parent / src for name, src in job.pop("inputs", {}).items()}
+    with tempfile.TemporaryDirectory() as tmp:
+        secret = Path(tmp, "relay.key")
+        secret.write_text(relay_key)
+        inputs.update({"relay.py": Path(__file__).with_name("relay.py"), "relay.crt": cert, "relay.key": secret})
+        for name, source in inputs.items():
+            files[name] = client.upload_file(source, project=job["project"], class_="interactive")
+    job["class"] = "interactive"
+    job["preemptible"] = True
+    job.setdefault("needs", {})["network"] = True
+    run["command"] = [*run.get("command", ["python3"]), "relay.py", origin]
+    return job
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--job", type=Path, required=True)
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--slots", type=int, required=True)
+    parser.add_argument("--startup-timeout", type=int, default=600, help="seconds to wait for all engines")
+    parser.add_argument("--origin", required=True)
+    parser.add_argument("--cert", type=Path, required=True)
+    parser.add_argument("--key", type=Path, required=True)
+    parser.add_argument("--token-file", type=Path, required=True)
+    args = parser.parse_args()
+    url = urlsplit(args.origin)
+    if (url.scheme != "https" or not url.hostname or url.path or url.query or url.fragment
+            or url.username is not None or args.slots < 1 or args.startup_timeout < 1):
+        parser.error("use an HTTPS origin without a path, positive slots and a positive startup timeout")
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(args.cert, args.key)
+    token = args.token_file.read_text().strip()
+    if not token:
+        parser.error("empty access token")
+    client = Client(timeout=60) if os.environ.get("MYCE_QUEUE") else Client.from_installed(timeout=60)
+    relay_key = secrets.token_hex(32)
+    job = prepare(client, args.job, args.origin, args.cert, relay_key)
+    gateway = Gateway(client, job, args.model, token, relay_key, args.slots, args.startup_timeout)
+    web.run_app(gateway.app(), host=url.hostname, port=url.port or 443, ssl_context=tls,
+                access_log=None, handler_cancellation=True)
+
+
+if __name__ == "__main__":
+    main()
