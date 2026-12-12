@@ -21,12 +21,12 @@ func (s *Store) Replace(ctx context.Context, base Root, next Position, fn func(*
 
 // View is local to the batch and observes its earlier edits.
 func (b *Batch) View() *View {
-	return &View{store: b.store, ctx: b.ctx, gen: generation{id: b.id}}
+	return &View{step: b.step, store: b.store, ctx: b.ctx, gen: generation{id: b.id}}
 }
 
 // Seek is inclusive, including the minimum signed rowid in an index.
 func (v *View) Seek(key Key) (Record, error) {
-	row := v.store.db.QueryRowContext(v.ctx, `SELECT k,attr,object,size,digest FROM facts LEFT JOIN objects ON object=id
+	row := v.sql().QueryRowContext(v.ctx, `SELECT k,attr,object,size,digest FROM facts LEFT JOIN objects ON object=id
 		WHERE gen=? AND k>=? ORDER BY k LIMIT 1`, v.gen.id, key.bytes())
 	r, _, err := scan(row)
 	return r, err
@@ -36,7 +36,7 @@ func (v *View) Seek(key Key) (Record, error) {
 func (v *View) Last(space Space, owner uint64) (Record, error) {
 	first := Key{Space: space, Owner: owner}
 	last := Key{Space: space, Owner: owner, Seq: ^uint64(0), Ordinal: ^uint64(0)}
-	row := v.store.db.QueryRowContext(v.ctx, `SELECT k,attr,object,size,digest FROM facts LEFT JOIN objects ON object=id
+	row := v.sql().QueryRowContext(v.ctx, `SELECT k,attr,object,size,digest FROM facts LEFT JOIN objects ON object=id
 		WHERE gen=? AND k BETWEEN ? AND ? ORDER BY k DESC LIMIT 1`, v.gen.id, first.bytes(), last.bytes())
 	r, _, err := scan(row)
 	return r, err

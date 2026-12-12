@@ -346,3 +346,73 @@ func TestPagedAdmission(t *testing.T) {
 	}
 	checkReleased(t, s)
 }
+
+func TestPagedPrivateStep(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir)
+	key := Key{Space: Fact, Owner: 1}
+	update(t, s, func(b *Batch) error { return put(b, key, "original") })
+	base := s.Current()
+	binding := Binding{Base: base, Next: Position{2, 1, 2}, Command: sha256.Sum256([]byte("request"))}
+	advance := func(b *Batch, c *Cursor) (bool, error) {
+		c.Ordinal++
+		return true, put(b, key, "replaced")
+	}
+	ctx := t.Context()
+	if seal, done, err := s.Step(ctx, binding, 0, advance); err != nil || done || seal.Steps != 1 {
+		t.Fatalf("clone: %+v %v", seal, err)
+	}
+	interrupted := errors.New("interrupted")
+	if _, _, err := s.Step(ctx, binding, 0, func(b *Batch, c *Cursor) (bool, error) {
+		if _, err := advance(b, c); err != nil {
+			return false, err
+		}
+		return false, interrupted
+	}); !errors.Is(err, interrupted) {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = open(t, dir)
+	if err := s.Collect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Step(ctx, binding, 0, func(b *Batch, c *Cursor) (bool, error) {
+		return false, b.Put(key, 0, 64*PageSize+1, pattern(0))
+	}); !errors.Is(err, ErrBusy) {
+		t.Fatalf("over-budget step: %v", err)
+	}
+	partial, done, err := s.Step(ctx, binding, 0, func(b *Batch, c *Cursor) (bool, error) {
+		var got bytes.Buffer
+		if err := b.View().Copy(key, &got); err != nil {
+			return false, err
+		}
+		if got.String() != "original" || c.Ordinal != 0 {
+			t.Fatal("torn checkpoint")
+		}
+		return advance(b, c)
+	})
+	if err != nil || done || partial.Steps != 2 {
+		t.Fatalf("resume: %+v %v", partial, err)
+	}
+	if err := s.Publish(ctx, binding, partial); err == nil {
+		t.Fatal("published unfinished work")
+	}
+	if _, err := s.db.Exec("UPDATE pages SET data=? WHERE object=(SELECT object FROM facts JOIN private_work USING(gen) WHERE k=?)", []byte("corrupt!"), key.bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Step(ctx, binding, 0, advance); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("accepted corrupt private value: %v", err)
+	}
+	if _, err := s.db.Exec("UPDATE private_work SET state=zeroblob(length(state))"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Step(ctx, binding, 0, advance); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("accepted corrupt checkpoint: %v", err)
+	}
+	checkValue(t, s, key, "original")
+	if s.Current() != base {
+		t.Fatal("damaged private state became visible")
+	}
+}

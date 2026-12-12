@@ -58,6 +58,7 @@ func (s *Store) release(p pool, n int64) {
 // View is valid only inside its Read callback, on one goroutine. A slow
 // reader holds one pin and no open SQLite cursor between page fetches.
 type View struct {
+	step    *stepTx
 	store   *Store
 	ctx     context.Context
 	gen     generation
@@ -170,7 +171,11 @@ func (s *Store) Subscribe(ctx context.Context, after Key, deliver func(context.C
 }
 
 func (s *Store) next(ctx context.Context, gen int64, after Key) (Record, int64, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT k,attr,object,size,digest FROM facts LEFT JOIN objects ON object=id
+	return nextRecord(ctx, s.db, gen, after)
+}
+
+func nextRecord(ctx context.Context, db statements, gen int64, after Key) (Record, int64, error) {
+	row := db.QueryRowContext(ctx, `SELECT k,attr,object,size,digest FROM facts LEFT JOIN objects ON object=id
         WHERE gen=? AND k>? ORDER BY k LIMIT 1`, gen, after.bytes())
 	return scan(row)
 }
@@ -197,14 +202,14 @@ func scan(row *sql.Row) (Record, int64, error) {
 // Next returns one metadata record after a stable exclusive cursor.
 // In particular events resume by (sequence, ordinal) within a commit.
 func (v *View) Next(after Key) (Record, error) {
-	r, _, err := v.store.next(v.ctx, v.gen.id, after)
+	r, _, err := nextRecord(v.ctx, v.sql(), v.gen.id, after)
 	return r, err
 }
 
 // Copy streams the logical value. A consumer must discard partial output
 // on error, including a digest failure at the end of a record.
 func (v *View) Copy(k Key, dst io.Writer) error {
-	row := v.store.db.QueryRowContext(v.ctx, `SELECT k,attr,object,size,digest FROM facts LEFT JOIN objects ON object=id
+	row := v.sql().QueryRowContext(v.ctx, `SELECT k,attr,object,size,digest FROM facts LEFT JOIN objects ON object=id
         WHERE gen=? AND k=?`, v.gen.id, k.bytes())
 	r, id, err := scan(row)
 	if errors.Is(err, io.EOF) {
@@ -213,10 +218,13 @@ func (v *View) Copy(k Key, dst io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if err := v.step.charge(r.Size); err != nil {
+		return err
+	}
 	h := sha256.New()
 	for offset := int64(0); offset < r.Size; {
 		var page []byte
-		err := v.store.db.QueryRowContext(v.ctx, "SELECT data FROM pages WHERE object=? AND n=?", id, offset/PageSize).Scan(&page)
+		err := v.sql().QueryRowContext(v.ctx, "SELECT data FROM pages WHERE object=? AND n=?", id, offset/PageSize).Scan(&page)
 		if err != nil {
 			return err
 		}
@@ -261,7 +269,15 @@ func (s *Store) Collect(ctx context.Context) error {
 		keep = append(keep, id)
 	}
 	s.mu.Unlock()
-	query := "SELECT id FROM generations WHERE id NOT IN (?" + strings.Repeat(",?", len(keep)-1) + ") LIMIT 1"
+	query := "SELECT id FROM generations WHERE id NOT IN (?" + strings.Repeat(",?", len(keep)-1) + ")"
+	var hasWork bool
+	if err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='private_work')").Scan(&hasWork); err != nil {
+		return err
+	}
+	if hasWork {
+		query += " AND id NOT IN (SELECT gen FROM private_work UNION SELECT base FROM private_work)"
+	}
+	query += " LIMIT 1"
 	for {
 		var id int64
 		err := s.db.QueryRowContext(ctx, query, keep...).Scan(&id)
