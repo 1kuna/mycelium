@@ -247,12 +247,19 @@ func procUsage(pid int) (uint64, float64, error) {
 			seen++
 		}
 	}
-	if seen != 2 {
-		return 0, 0, fmt.Errorf("/proc/%d/status lacks RssAnon or RssShmem", pid)
+	if err := sc.Err(); err != nil {
+		return 0, 0, err
 	}
 	f, err := statFields(pid)
 	if err != nil {
 		return 0, 0, err
+	}
+	// A leader that called pthread_exit has dropped its address space.
+	// Keep its CPU time and the rest of the session's memory sample.
+	if f[0] == "Z" || f[0] == "X" {
+		bytes = 0
+	} else if seen != 2 {
+		return 0, 0, fmt.Errorf("/proc/%d/status lacks RssAnon or RssShmem", pid)
 	}
 	var ticks float64
 	for _, i := range []int{11, 12, 13, 14} { // utime stime cutime cstime

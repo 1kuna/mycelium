@@ -374,11 +374,20 @@ func (g *cgroupGroup) peak() uint64 {
 }
 
 func (g *cgroupGroup) oomKilled() (killed, atLimit bool) {
-	// oom counts failed allocations even without a kill. oom_kill
-	// counts all victims. Only a group kill at the cap proves its origin.
 	ev, err := g.keyed("memory.events")
-	killed = err == nil && (ev["oom_kill"] > 0 || ev["oom_group_kill"] > 0)
-	return killed, killed && g.attemptPath() != g.path && ev["oom_kill"] > 0 && ev["oom_group_kill"] > 0
+	if err != nil {
+		return false, false
+	}
+	groups, counted := ev["oom_group_kill"]
+	victim := ev["oom_kill"] > 0
+	// A nested limit with a group counter distinguishes a host victim
+	// even after a failed local allocation. Older kernels and single-level
+	// custody record only local OOMs and victims as evidence of a cap hit.
+	local := ev["oom"] > 0
+	if counted && g.attemptPath() != g.path {
+		local = groups > 0
+	}
+	return victim || groups > 0, victim && local
 }
 
 // Custody records the leaf. Uncapped and pre-upgrade attempts have one level.

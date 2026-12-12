@@ -200,34 +200,20 @@ func TestCgroupOOMAttribution(t *testing.T) {
 		name            string
 		events          string
 		killed, atLimit bool
+		adopted         bool
 	}{
-		{"host victim", "oom 0\noom_kill 1\n", true, false},
-		{"local allocation failure then host kill", "oom 1\noom_kill 1\noom_group_kill 0\n", true, false},
-		{"attempt cap", "oom 1\noom_kill 1\noom_group_kill 1\n", true, true},
-		{"group event without a victim", "oom 1\noom_group_kill 1\n", true, false},
-		{"allocation failed without a kill", "oom 1\noom_kill 0\n", false, false},
+		{"host victim", "oom 0\noom_kill 1\n", true, false, false},
+		{"local allocation failure then host kill", "oom 1\noom_kill 1\noom_group_kill 0\n", true, false, false},
+		{"attempt cap", "oom 1\noom_kill 1\noom_group_kill 1\n", true, true, false},
+		{"group event without a victim", "oom 1\noom_group_kill 1\n", true, false, false},
+		{"allocation failed without a kill", "oom 1\noom_kill 0\n", false, false, false},
+		{"cap without group counter", "oom 1\noom_kill 1\n", true, true, false},
+		{"adopted cap", "oom 1\noom_kill 1\noom_group_kill 1\n", true, true, true},
+		{"adopted host victim", "oom 0\noom_kill 1\noom_group_kill 1\n", true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			plan := &plan{Dirs: contract.AttemptDirs{Root: t.TempDir()}, MemoryLimit: limit}
-			slice := t.TempDir()
-			g, err := newCgroup(slice, plan)
-			if err != nil {
-				t.Fatal(err)
-			}
-			outer := filepath.Join(slice, attemptCgroup(plan.Ref))
-			for _, dir := range []string{outer, g.path} {
-				// The fixture creates regular files where cgroupfs supplies controls.
-				control := filepath.Join(dir, "memory.oom.group")
-				if err := os.Chmod(control, 0600); err != nil {
-					t.Fatal(err)
-				}
-				if got, err := os.ReadFile(control); err != nil || string(got) != "1" {
-					t.Fatalf("missing group kill boundary at %s: %q, %v", dir, got, err)
-				}
-			}
-			if filepath.Dir(g.path) != outer {
-				t.Fatal("memory limit shares the host kill boundary")
-			}
+			g := oomFixture(t, plan, tc.adopted)
 			if err := os.WriteFile(filepath.Join(g.path, "memory.events"), []byte(tc.events), 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -242,6 +228,41 @@ func TestCgroupOOMAttribution(t *testing.T) {
 			}
 		})
 	}
+}
+
+func oomFixture(t *testing.T, p *plan, adopted bool) *cgroupGroup {
+	t.Helper()
+	slice := t.TempDir()
+	outer := filepath.Join(slice, attemptCgroup(p.Ref))
+	if adopted {
+		if err := os.Mkdir(outer, 0700); err != nil {
+			t.Fatal(err)
+		}
+		c := contract.Custody{Group: "cgroup:" + outer}
+		opened, err := (linuxHost{slice: slice}).openGroup(c, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return opened.(*cgroupGroup)
+	}
+	g, err := newCgroup(slice, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{outer, g.path} {
+		// The fixture creates regular files where cgroupfs supplies controls.
+		control := filepath.Join(dir, "memory.oom.group")
+		if err := os.Chmod(control, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(control); err != nil || string(got) != "1" {
+			t.Fatalf("missing group kill boundary at %s: %q, %v", dir, got, err)
+		}
+	}
+	if filepath.Dir(g.path) != outer {
+		t.Fatal("memory limit shares the host kill boundary")
+	}
+	return g
 }
 
 // A cgroup memory cap kills inside its attempt only: a sibling attempt and
@@ -408,6 +429,12 @@ ctypes.CDLL(None).pthread_exit(None)
 	leader := readPids(t, path)[0]
 	if live, err := sameProcess(leader, ""); err != nil || !live {
 		t.Errorf("thread group considered dead: %v", err)
+	}
+	if rss, _, err := procUsage(leader); err != nil || rss != 0 {
+		t.Errorf("exited leader RSS = %d, err = %v", rss, err)
+	}
+	if rss, _, err := p.(*process).g.memory(); err != nil || rss == 0 {
+		t.Errorf("session cap sample lost live members: RSS = %d, err = %v", rss, err)
 	}
 	if err := p.Kill(); err != nil {
 		t.Fatal(err)
