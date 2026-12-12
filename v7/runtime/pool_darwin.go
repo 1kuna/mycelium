@@ -411,8 +411,8 @@ func darwinFenceAttempt(root string) error {
 	return darwinChmodACL(root, false, "-N")
 }
 
-// A retired attempt may still be publishing or preserving output. Leave
-// its workspace intact but prevent the next user of this UID traversing it.
+// A retired attempt may still be publishing or preserving output. Revoke
+// job access to the workspace before replacing its UID.
 func resetDarwinJob(uid uint32, lease darwinJobLease, resetAccount func(uint32) error) error {
 	if err := darwinJobIdle(uid); err != nil {
 		if stopErr := darwinJobHelperAction("bootout", uid); stopErr != nil {

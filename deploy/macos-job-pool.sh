@@ -55,6 +55,11 @@ if [[ -e "$roster" ]]; then
     /bin/cat "$roster" > "$staged"
 else
     [[ ! -e "$support/job-retirements" ]] || fail "restore the roster that belongs to the retirement ledger"
+    if [[ -e "$support/job-leases" || -L "$support/job-leases" ]]; then
+        [[ -d "$support/job-leases" && ! -L "$support/job-leases" ]] || fail "invalid job lease directory"
+        prior_lease=$(/usr/bin/find "$support/job-leases" -mindepth 1 -maxdepth 1 -print -quit)
+        [[ -z "$prior_lease" ]] || fail "restore the roster that belongs to the installed lease state"
+    fi
     for ((i=1; i<=slots; i++)); do
         name="_myce_job_slot_$i"
         if ! /usr/bin/dscl . -read "/Users/$name" UniqueID >/dev/null 2>&1; then
@@ -109,9 +114,6 @@ while IFS= read -r uid; do
         fail "$name still has at jobs"
     deny_scheduled_work cron "$name"
     deny_scheduled_work at "$name"
-    if [[ ! -e "$roster" ]]; then
-        "$helper" __myce_runtime darwin-job-processes reset "$uid"
-    fi
 done < "$staged"
 
 /usr/bin/install -d -o "$worker" -g wheel -m 0700 "$support/job-leases"
@@ -121,6 +123,8 @@ done < "$staged"
 # An installed helper can rotate a slot while a repeat install is running.
 # Never replace that roster with the older snapshot used above for validation.
 if ! $existing_roster; then
+    # These locked accounts have never been leased. Publish their first roster
+    # without running retirement, which requires existing slot custody.
     /bin/mv -f "$staged" "$roster"
 fi
 echo "Provisioned $slots locked plain-job accounts."
