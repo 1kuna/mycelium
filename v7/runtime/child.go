@@ -35,13 +35,17 @@ func RunChild() {
 	}
 	var err error
 	code := 0
+	errOut := os.Stdout
 	switch os.Args[2] {
 	case "supervise":
 		code = supervise(os.Args[3])
 	case "launch":
-		code, err = launch(os.Args[3], false)
+		code, err = launch(os.Args[3], false, false)
+	case "launch-isolated-build":
+		errOut = os.Stderr
+		code, err = launch(os.Args[3], false, true)
 	case "launch-under-job-uid":
-		code, err = launch(os.Args[3], true)
+		code, err = launch(os.Args[3], true, true)
 	case "darwin-job-processes":
 		if len(os.Args) != 5 {
 			err = errors.New("job process action and UID required")
@@ -71,7 +75,7 @@ func RunChild() {
 		err = fmt.Errorf("unknown runtime child %q", os.Args[2])
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stdout, "mycelium runtime:", err) // the attempt's log stream
+		fmt.Fprintln(errOut, "mycelium runtime:", err)
 		if code == 0 {
 			code = 125
 		}
@@ -139,6 +143,7 @@ func supervise(path string) int {
 	}
 	fault := func(err error) int {
 		fmt.Fprintln(os.Stdout, "mycelium runtime:", err) // the attempt's log stream
+		fmt.Fprintf(os.Stderr, "mycelium runtime: supervisor setup: %.1024q\n", err.Error())
 		return finish(exitRecord{Code: 125, Cause: err.Error(), Fault: faultSuper})
 	}
 	// Nothing of the job runs before the worker has recorded this tree's
@@ -183,7 +188,11 @@ func supervise(path string) int {
 	if err != nil {
 		return fault(err)
 	}
-	argv, err := confineArgv(p, []string{p.Exe, childArg, "launch", path})
+	launchCommand := "launch"
+	if p.Policy.IsolatedBuild {
+		launchCommand = "launch-isolated-build"
+	}
+	argv, err := confineArgv(p, []string{p.Exe, childArg, launchCommand, path})
 	if err != nil {
 		return fault(err)
 	}
@@ -191,12 +200,17 @@ func supervise(path string) int {
 	cmd.Env = []string{} // members get theirs from the plan, inside the confinement
 	cmd.Dir = p.main().Dir
 	cmd.Stdout, cmd.Stderr = outW, outW
+	var setupStderr sandboxSetupOutput
 	if p.Policy.JobUser != "" {
 		// sudo closes extra file descriptors. Its stderr belongs to the
 		// launcher. The payload receives its usual combined output stream.
 		cmd.Stderr = statusW
 	} else {
 		cmd.ExtraFiles = []*os.File{statusW}
+		if p.Policy.IsolatedBuild {
+			cmd.Stderr = &setupStderr
+			cmd.WaitDelay = time.Second
+		}
 	}
 	ctl, err := cmd.StdinPipe()
 	if err != nil {
@@ -250,7 +264,7 @@ func supervise(path string) int {
 	var st launchStatus
 	var started *time.Time
 	ended := false
-	ready := p.Policy.JobUser == ""
+	ready := p.Policy.JobUser == "" && !p.Policy.IsolatedBuild
 	lines := bufio.NewScanner(statusR)
 	for lines.Scan() {
 		var line launchStatus
@@ -258,9 +272,8 @@ func supervise(path string) int {
 		case json.Unmarshal(lines.Bytes(), &line) != nil:
 		case line.Ready && !ready:
 			ready = true
-			// Release work only after the launcher has its real job UID.
-			// If the supervisor died earlier, EOF prevents a late sudo
-			// child from starting work after cleanup.
+			// For a job account, its launcher now has the real UID. For an
+			// isolated build, no installer has run before this message.
 			io.WriteString(ctl, goAhead)
 		case line.Started != nil:
 			// The worker reports this moment as the command's start. The exit
@@ -283,11 +296,25 @@ func supervise(path string) int {
 			rec.Code = 125
 		}
 	}
+	if p.Policy.IsolatedBuild && rec.Fault != "" {
+		if !ready && len(setupStderr) > 0 {
+			fmt.Fprintf(os.Stderr, "worker: isolated build sandbox setup: %q\n", setupStderr)
+		} else {
+			fmt.Fprintf(os.Stderr, "worker: isolated build sandbox setup: %.1024q\n", rec.Cause)
+		}
+	}
 	// Output still buffered from main reaches the log; a holder that escaped
 	// the launcher cannot keep the record from being written.
 	outR.SetReadDeadline(time.Now().Add(time.Second))
 	<-copied
 	return finish(rec)
+}
+
+type sandboxSetupOutput []byte
+
+func (b *sandboxSetupOutput) Write(p []byte) (int, error) {
+	*b = append(*b, p[:min(len(p), 1024-len(*b))]...)
+	return len(p), nil
 }
 
 type jobMonitor struct {
@@ -353,7 +380,7 @@ const sidecarGrace = 5 * time.Second
 // ready before main; one that exits early fails the attempt. "term" on stdin
 // asks main to save and exit; EOF means the supervisor is gone, so the
 // attempt ends now.
-func launch(path string, jobUID bool) (int, error) {
+func launch(path string, jobUID, handshake bool) (int, error) {
 	p, err := readPlan(path)
 	if err != nil {
 		return 125, err
@@ -368,16 +395,18 @@ func launch(path string, jobUID bool) (int, error) {
 		if err := checkDarwinJobIdentity(p); err != nil {
 			return 125, err
 		}
+	} else {
+		syscall.CloseOnExec(3) // members must not hold the status pipe open
+		status = os.NewFile(3, "status")
+	}
+	if handshake {
 		if err := json.NewEncoder(status).Encode(launchStatus{Ready: true}); err != nil {
 			return 125, err
 		}
 		line, _ := input.ReadString('\n')
 		if line != goAhead {
-			return 125, errors.New("plain job supervisor ended before launch")
+			return 125, errors.New("the supervisor ended before launch")
 		}
-	} else {
-		syscall.CloseOnExec(3) // members must not hold the status pipe open
-		status = os.NewFile(3, "status")
 	}
 	report := func(st launchStatus) (int, error) {
 		data, _ := json.Marshal(st)

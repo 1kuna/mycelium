@@ -2,6 +2,7 @@ package env
 
 import (
 	"errors"
+	"log"
 	"strings"
 
 	"mycelium/v7/contract"
@@ -35,6 +36,10 @@ func isolatedBuildFailure(code, detail string, err error) *contract.CauseError {
 }
 
 func isolationSetupFailure(detail string, err error) *contract.CauseError {
+	var exit *buildStepExit
+	if err != nil && !errors.As(err, &exit) {
+		log.Printf("worker: isolated build setup %s: %.1024q", detail, err.Error())
+	}
 	return isolatedBuildFailure(contract.CauseIsolatedBuildUnavailable, detail, err)
 }
 

@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"mycelium/v7/contract"
 	"mycelium/v7/files"
 	"mycelium/v7/localfs"
 )
@@ -57,20 +58,20 @@ func mountedBuildVolume(stage, work string) (bool, error) {
 // The supervisor must have released the installer before cleanup. Leave
 // the stage in place if the mount could not be detached.
 func removeBuildStage(stage string) error {
-	if err := detachBuildVolume(stage); err != nil {
+	if err := detachBuildVolume(context.Background(), stage); err != nil {
 		return err
 	}
 	return os.RemoveAll(stage)
 }
 
-func detachBuildVolume(stage string) error {
+func detachBuildVolume(ctx context.Context, stage string) error {
 	work := filepath.Join(stage, "work")
 	mounted, err := mountedBuildVolume(stage, work)
 	if err != nil {
 		return err
 	}
 	if mounted {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		if err := unmountBuildVolume(ctx, work); err != nil {
 			return err
@@ -79,15 +80,18 @@ func detachBuildVolume(stage string) error {
 	return nil
 }
 
-// Prove that the storage and mount tools work for this worker account.
-// Use the normal recovery directory so restarts also clean probe mounts.
+var buildVolumeProbeKey = hash("isolated environment volume probe")
+
+// Exercise the installed runner and the mounted writable tree together.
+// Settle a prior probe before starting another one in the same stage.
 func (c *Cache) probeBuildVolume(ctx context.Context) (err error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(c.project.root, 0700); err != nil {
 		return err
 	}
-	stage := filepath.Join(c.project.root, publicBuilds, hash("isolated environment volume probe"))
+	stage := filepath.Join(c.project.root, publicBuilds, buildVolumeProbeKey)
 	if err := c.project.cleanPublicBuild(ctx, stage); err != nil {
 		return err
 	}
@@ -101,9 +105,53 @@ func (c *Cache) probeBuildVolume(ctx context.Context) (err error) {
 	if free < files.Floor(total)+probeBytes {
 		return buildVolumeError("probe disk headroom", syscall.ENOSPC)
 	}
-	defer func() { err = errors.Join(err, removeBuildStage(stage)) }()
-	_, err = mountBuildVolume(ctx, stage, probeBytes)
-	return err
+	// Resolve and verify the download before opening a mount. A network
+	// wait or cancellation then holds no mounted probe volume.
+	installer, err := c.project.isolatedUV(ctx)
+	if err != nil {
+		return isolationSetupFailure(contract.BuildDiagnosticMissingTool, err)
+	}
+	defer func() {
+		if !errors.Is(err, errBuildStepStillRunning) {
+			if cleanup := removeBuildStage(stage); cleanup != nil {
+				err = errors.Join(err, isolationSetupFailure(contract.BuildDiagnosticStaging, cleanup))
+			}
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Once mounting starts, let the bounded mount operation finish before
+	// cleanup inspects it. Killing an attaching helper can race the mount.
+	mountCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
+	volume, err := mountBuildVolume(mountCtx, stage, probeBytes)
+	cancel()
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	uv, err := installer.stage(ctx, volume)
+	if err != nil {
+		return isolationSetupFailure(contract.BuildDiagnosticMissingTool, err)
+	}
+	work := filepath.Join(volume, "build")
+	req := contract.EnvRequest{BackgroundRAM: 128 << 20, OOMScoreAdj: 1000}
+	// Redirect inside the sandbox so the version check also proves the
+	// sandbox can write to the mounted build directory.
+	argv := []string{"/bin/sh", "-c", `exec "$1" --version > .probe`, "probe", uv}
+	if _, err := c.runIsolatedBuildStep(ctx, stage, work, uv, argv, buildEnv(work, work), req); err != nil {
+		return fmt.Errorf("isolated build probe: %w", err)
+	}
+	data, err := os.ReadFile(filepath.Join(work, ".probe"))
+	if err != nil {
+		return err
+	}
+	if len(data) == 0 {
+		return errors.New("isolated build probe did not write to the mounted stage")
+	}
+	return nil
 }
 
 func buildVolumeError(op string, err error) error {

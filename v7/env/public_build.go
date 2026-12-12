@@ -495,6 +495,9 @@ func (c *Cache) recoverWheelBuilds(ctx context.Context) error {
 		return err
 	}
 	for _, entry := range entries {
+		if entry.Name() == buildVolumeProbeKey {
+			continue // recovered by the background isolated build probe
+		}
 		path := filepath.Join(root, entry.Name())
 		if entry.IsDir() && wheelDigest.MatchString(entry.Name()) {
 			err = errors.Join(err, c.cleanPublicBuild(ctx, path))

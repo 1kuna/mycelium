@@ -7,9 +7,51 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 )
+
+type stalledBuildStep struct {
+	contract.Process
+	done chan contract.Exit
+}
+
+func (p stalledBuildStep) Done() <-chan contract.Exit { return p.done }
+func (p stalledBuildStep) Kill() error                { return nil }
+
+type stalledBuildRunner struct{ contract.Runner }
+
+func (stalledBuildRunner) Start(_ context.Context, spec contract.ProcessSpec) (contract.Process, error) {
+	if err := spec.Record(contract.Custody{Dirs: spec.Dirs}); err != nil {
+		return nil, err
+	}
+	return stalledBuildStep{done: make(chan contract.Exit)}, nil
+}
+
+func TestCanceledIsolatedStepPreservesUnsettledCustody(t *testing.T) {
+	root := t.TempDir()
+	custody := filepath.Join(root, stepFile)
+	c := newCacheAt(root, nil, stalledBuildRunner{}, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	ended := make(chan error, 1)
+	go func() {
+		_, err := c.runStep(ctx, contract.ProcessSpec{IsolatedBuild: true, Dirs: contract.AttemptDirs{Root: root}}, custody)
+		ended <- err
+	}()
+	select {
+	case err := <-ended:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("cancellation lost the deadline: %v", err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("waiting for a canceled build exceeded its deadline")
+	}
+	if _, err := os.Stat(custody); err != nil {
+		t.Fatalf("the still-running build lost custody: %v", err)
+	}
+}
 
 func sourceLockFixture(t *testing.T, kind string) contract.EnvironmentRecipe {
 	t.Helper()

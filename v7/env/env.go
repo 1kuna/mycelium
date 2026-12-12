@@ -56,11 +56,11 @@ type Cache struct {
 	publish         func(context.Context, string, func() error) error
 	stagingBytes    uint64 // capacity of a cold isolated build volume
 
-	mu        sync.Mutex
-	inUse     map[string]int
-	recovered int // adopted commands can still open paths from either cache layout
-	keyLock   map[string]chan struct{}
-	toolMu    sync.Mutex // one pinned tool download at a time
+	mu         sync.Mutex
+	inUse      map[string]int
+	recovered  int // adopted commands can still open paths from either cache layout
+	keyLock    map[string]chan struct{}
+	buildTools *Cache // pinned tools shared by public and project image builds
 
 	viewMu      sync.Mutex // serializes capability proofs
 	viewStorage []viewStorage
@@ -116,6 +116,7 @@ func NewWithProjectWheels(root string, sweep contract.Sweeper, run contract.Runn
 	c := newCacheWithClock(root, sweep, run, contract.SystemClock{})
 	c.project = newCacheAt(ProjectWheelCache(root), sweep, run, c.clock)
 	c.project.sharedWheels, c.project.getProjectWheel = c.public, get
+	c.public.buildTools, c.project.buildTools = c, c
 	c.project.publish = c.publish
 	return c
 }
@@ -148,11 +149,36 @@ func (c *Cache) isolatedBuildPrerequisite(checkStaging bool) *contract.CauseErro
 
 // IsolatedBuildStatus is empty when the runtime and staging storage passed.
 func (c *Cache) IsolatedBuildStatus(ctx context.Context) string {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	done := make(chan string, 1)
+	go func() { done <- c.isolatedBuildStatus(ctx) }()
+	select {
+	case reason := <-done:
+		return reason
+	case <-ctx.Done():
+		// Let the background work finish detaching its mount on shutdown.
+		// Leave a stage that cannot be cleaned in time for the next probe.
+		cleanup := time.NewTimer(40 * time.Second) // allow settling a mount and its bounded detach
+		defer cleanup.Stop()
+		select {
+		case <-done:
+		case <-cleanup.C:
+		}
+		return "isolated build probe did not finish before its deadline"
+	}
+}
+
+func (c *Cache) isolatedBuildStatus(ctx context.Context) string {
 	if failure := c.isolatedBuildPrerequisite(true); failure != nil {
 		return failure.Cause.Reason
 	}
 	if err := c.probeBuildVolume(ctx); err != nil {
-		return contract.BuildDiagnosticReason(contract.BuildDiagnosticStaging)
+		var failure *contract.CauseError
+		if errors.As(err, &failure) && failure.Cause.Code == contract.CauseIsolatedBuildUnavailable {
+			return failure.Cause.Reason
+		}
+		return isolationSetupFailure(contract.BuildDiagnosticStaging, err).Cause.Reason
 	}
 	return ""
 }
@@ -814,12 +840,15 @@ func (c *Cache) settle(ctx context.Context, dir string, kill bool, logs io.Write
 	if p, err := c.run.Adopt(ctx, cust, logs, 0); err == nil && p != nil {
 		fmt.Fprintf(logs, "environment %s: waiting for the build step a previous worker started\n", short(filepath.Base(dir)))
 		if kill {
-			_ = p.Kill()
-		}
-		select {
-		case <-p.Done():
-		case <-ctx.Done():
-			return ctx.Err()
+			if err := stopBuildStep(ctx, p); err != nil {
+				return err
+			}
+		} else {
+			select {
+			case <-p.Done():
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
 	} else if !c.buildInactive(dir) {
 		return errors.New("environment build may still be running")
@@ -886,22 +915,53 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 	if err != nil {
 		return contract.AttemptReading{}, err
 	}
-	if custody != "" {
-		defer os.Remove(custody) // the tree is gone on every return below
-	}
 	var exit contract.Exit
+	var canceled error
 	select {
 	case exit = <-p.Done():
 	case <-ctx.Done():
-		_ = p.Kill()
-		<-p.Done()
-		return contract.AttemptReading{}, ctx.Err()
+		canceled = ctx.Err()
+		if spec.IsolatedBuild {
+			stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := stopBuildStep(stopCtx, p); err != nil {
+				return contract.AttemptReading{}, errors.Join(ctx.Err(), errBuildStepStillRunning)
+			}
+		} else {
+			_ = p.Kill()
+			<-p.Done()
+		}
+	}
+	if custody != "" {
+		_ = os.Remove(custody)
+	}
+	if canceled != nil {
+		return contract.AttemptReading{}, canceled
 	}
 	reading, _ := p.Reading()
 	if exit.Code != 0 || exit.Signaled {
 		return reading, &buildStepExit{exit}
 	}
 	return reading, nil
+}
+
+var errBuildStepStillRunning = errors.New("isolated build did not stop before the cleanup deadline")
+
+func stopBuildStep(ctx context.Context, p contract.Process) error {
+	killReturned := make(chan struct{})
+	go func() { _ = p.Kill(); close(killReturned) }()
+	// Do not release custody if the kill itself could still be in flight.
+	select {
+	case <-killReturned:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-p.Done():
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 type buildStepExit struct{ exit contract.Exit }

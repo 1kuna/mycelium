@@ -2,6 +2,9 @@ package env
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -238,7 +241,15 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err := c.cleanPublicBuild(ctx, stage); err != nil {
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 	}
-	defer func() { err = errors.Join(err, removeBuildStage(stage)) }()
+	installer, err := c.isolatedUV(ctx)
+	if err != nil {
+		return marker{}, isolationSetupFailure(contract.BuildDiagnosticMissingTool, err)
+	}
+	defer func() {
+		if !errors.Is(err, errBuildStepStillRunning) {
+			err = errors.Join(err, removeBuildStage(stage))
+		}
+	}()
 	volume, err := mountBuildVolume(ctx, stage, c.stagingBytes)
 	if err != nil {
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
@@ -270,17 +281,9 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			environ["PATH"] = joinPath(filepath.Join(dir, "usr", "bin"), environ["PATH"])
 		}
 	}
-	uv, err := c.tool(ctx, "uv", environ["PATH"])
-	if err != nil {
-		return marker{}, isolatedBuildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticMissingTool, err)
-	}
-	uv, err = filepath.EvalSymlinks(uv)
+	uv, err := installer.stage(ctx, volume)
 	if err != nil {
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticMissingTool, err)
-	}
-	tmp := environ["TMPDIR"]
-	if err := os.Mkdir(tmp, 0700); err != nil {
-		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 	}
 	start := time.Now()
 	m := marker{Key: r.Key, RecipeKey: RecipeKey(r), Backend: r.Backend, IsolatedBuild: true, WheelRecordsChecked: true,
@@ -290,20 +293,10 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			req.BuildRunning(true)
 			defer req.BuildRunning(false)
 		}
-		var output installerOutput
-		spec := contract.ProcessSpec{
-			Ref: contract.AttemptRef{Job: "env-" + r.Key[:12]}, Dirs: contract.AttemptDirs{Root: stage, Work: work, Tmp: tmp, Scratch: tmp},
-			Workdir: work, Command: append([]string{uv, "--no-progress"}, args...), Env: environ,
-			IsolatedBuild: true, Network: true, ReadRoots: []string{uv}, OOMScoreAdj: req.OOMScoreAdj,
-			Background: req.BackgroundRAM > 0, MemoryLimit: req.BackgroundRAM, Logs: &output,
-		}
-		reading, err := c.runStep(ctx, spec, filepath.Join(stage, stepFile))
+		reading, err := c.runIsolatedBuildStep(ctx, stage, work, uv, append([]string{uv, "--no-progress"}, args...), environ, req)
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
-		if err == nil || ctx.Err() != nil {
-			return err
-		}
-		return isolatedInstallerFailure(err, output)
+		return err
 	}
 	fmt.Fprintf(logs, "environment %s: building in isolation\n", short(r.Key))
 	switch path.Base(r.LockFile) {
@@ -346,7 +339,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err := os.CopyFS(publish, os.DirFS(image)); err != nil {
 		return marker{}, err
 	}
-	if err := detachBuildVolume(stage); err != nil {
+	if err := detachBuildVolume(ctx, stage); err != nil {
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 	}
 	if err := relocatePython(ctx, publish, image, dst, overwrite); err != nil {
@@ -371,6 +364,64 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	}
 	c.recordBytes(r.Key, m.Bytes)
 	return m, nil
+}
+
+type isolatedUVSource struct{ path, digest string }
+
+func (c *Cache) isolatedUV(ctx context.Context) (isolatedUVSource, error) {
+	release, ok := pinnedTool("uv", runtime.GOOS, runtime.GOARCH)
+	digest := isolatedUVChecksums[runtime.GOOS+"/"+runtime.GOARCH]
+	if !ok || digest == "" {
+		return isolatedUVSource{}, errors.New("isolated builds require a pinned uv release for this platform")
+	}
+	cache := c.buildTools
+	if cache == nil {
+		cache = c
+	}
+	path, err := cache.cachedTool(ctx, release, digest)
+	return isolatedUVSource{path, digest}, err
+}
+
+func (source isolatedUVSource) stage(ctx context.Context, volume string) (string, error) {
+	src, err := os.Open(source.path)
+	if err != nil {
+		return "", err
+	}
+	defer src.Close()
+	// Bind only the staged copy. Verify the bytes that cross into the sandbox.
+	uv := filepath.Join(volume, "uv")
+	f, err := os.OpenFile(uv, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0700)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	_, err = io.Copy(io.MultiWriter(f, h), contextReader{ctx, src})
+	if err := errors.Join(err, f.Close()); err != nil {
+		return "", err
+	}
+	if hex.EncodeToString(h.Sum(nil)) != source.digest {
+		return "", errors.New("staged uv executable checksum differs")
+	}
+	return uv, nil
+}
+
+func (c *Cache) runIsolatedBuildStep(ctx context.Context, stage, work, uv string, argv []string, environ map[string]string, req contract.EnvRequest) (contract.AttemptReading, error) {
+	var output installerOutput
+	tmp := environ["TMPDIR"]
+	spec := contract.ProcessSpec{
+		// A delayed kill must keep targeting the old build's cgroup even
+		// if another launch later uses the same stage.
+		Ref:     contract.AttemptRef{Job: "env-" + rand.Text()},
+		Dirs:    contract.AttemptDirs{Root: stage, Work: work, Tmp: tmp, Scratch: tmp},
+		Workdir: work, Command: argv, Env: environ, ReadRoots: []string{uv},
+		IsolatedBuild: true, Network: true, OOMScoreAdj: req.OOMScoreAdj,
+		Background: req.BackgroundRAM > 0, MemoryLimit: req.BackgroundRAM, Logs: &output,
+	}
+	reading, err := c.runStep(ctx, spec, filepath.Join(stage, stepFile))
+	if err == nil || ctx.Err() != nil {
+		return reading, err
+	}
+	return reading, isolatedInstallerFailure(err, output)
 }
 
 var errIsolatedImageBudget = errors.New("environment image exceeds its staging disk budget")

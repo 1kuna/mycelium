@@ -31,6 +31,13 @@ var toolChecksums = map[string][2]string{
 	"linux/amd64":  {"741ff1f5742c5a4a25d2f829e8395355e43f7a5ae2ebc6368e9ae2df0efb69cf", "7aa3ec39aecceff9062fa2ed4d42cbaa0bdc25ddea727d048e061cf188d434f6"},
 }
 
+// Digests of the uv executables extracted from the verified vendor archives.
+var isolatedUVChecksums = map[string]string{
+	"darwin/arm64": "718d37a860e11a2e41cb16fbbcddf8188a60f769c80bb9be8d9e2ae9d41c9c08",
+	"linux/arm64":  "774e2e7e95389267bb58383c9d2af3aa4a422c8d37cd684712772bbba5530c9a",
+	"linux/amd64":  "a261804d9493a96e7eebf13bcffc1b7ecc87dbd7da9a2800af94c20182d1a70d",
+}
+
 func pinnedTool(name, goos, arch string) (toolRelease, bool) {
 	sums, ok := toolChecksums[goos+"/"+arch]
 	machine := map[string]string{"amd64": "x86_64", "arm64": "aarch64"}[arch]
@@ -86,28 +93,44 @@ func (c *Cache) tool(ctx context.Context, name, searchPath string) (string, erro
 	if !ok {
 		return "", fmt.Errorf("%s is not on the environment build PATH", name)
 	}
-	c.toolMu.Lock()
-	defer c.toolMu.Unlock()
+	return c.cachedTool(ctx, r, "")
+}
+
+func (c *Cache) cachedTool(ctx context.Context, r toolRelease, digest string) (string, error) {
+	unlock, err := c.lockKeyContext(ctx, "tools/"+r.name)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
 	dir := filepath.Join(c.root, "tools", r.name+"-"+r.version)
 	exe := filepath.Join(dir, r.name)
-	if receipt, err := os.ReadFile(exe + ".sha256"); err == nil && fileDigest(exe) == string(receipt) {
+	expected := digest
+	if expected == "" {
+		receipt, _ := os.ReadFile(exe + ".sha256")
+		expected = string(receipt)
+	}
+	if expected != "" && fileDigest(ctx, exe) == expected {
 		return exe, nil
 	}
 	body, err := fetchTool(ctx, r.url)
 	if err != nil {
-		return "", fmt.Errorf("%s is not on the worker's PATH and its pinned release did not download: %w", name, err)
+		return "", fmt.Errorf("pinned %s release did not download: %w", r.name, err)
 	}
 	data, err := io.ReadAll(io.LimitReader(body, 128<<20+1))
 	body.Close()
 	if err != nil || len(data) > 128<<20 {
-		return "", fmt.Errorf("pinned %s archive is incomplete or too large", name)
+		return "", fmt.Errorf("pinned %s archive is incomplete or too large", r.name)
 	}
 	if sum := sha256.Sum256(data); hex.EncodeToString(sum[:]) != r.sha256 {
-		return "", fmt.Errorf("pinned %s archive checksum differs", name)
+		return "", fmt.Errorf("pinned %s archive checksum differs", r.name)
 	}
 	bin, err := archiveFile(data, r.name)
 	if err != nil {
-		return "", fmt.Errorf("pinned %s archive: %w", name, err)
+		return "", fmt.Errorf("pinned %s archive: %w", r.name, err)
+	}
+	sum := sha256.Sum256(bin)
+	if digest != "" && hex.EncodeToString(sum[:]) != digest {
+		return "", fmt.Errorf("pinned %s executable checksum differs", r.name)
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
@@ -119,18 +142,17 @@ func (c *Cache) tool(ctx context.Context, name, searchPath string) (string, erro
 	if err := os.Rename(tmp, exe); err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(bin)
 	return exe, os.WriteFile(exe+".sha256", []byte(hex.EncodeToString(sum[:])), 0o600)
 }
 
-func fileDigest(path string) string {
+func fileDigest(ctx context.Context, path string) string {
 	f, err := os.Open(path)
 	if err != nil {
 		return ""
 	}
 	defer f.Close()
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	if _, err := io.Copy(h, contextReader{ctx, f}); err != nil {
 		return ""
 	}
 	return hex.EncodeToString(h.Sum(nil))

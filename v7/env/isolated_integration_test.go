@@ -3,14 +3,22 @@
 package env
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
@@ -26,11 +34,14 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 	if os.Getenv("MYCE_TEST_REAL_UV") != "1" {
 		t.Skip("requires uv, build isolation, and public package downloads")
 	}
-	if _, err := exec.LookPath("uv"); err != nil {
-		t.Fatal(err)
-	}
-	root := t.TempDir()
-	run := runtime.New(runtime.Config{BuildDataRoot: root})
+	state := t.TempDir()
+	cache := filepath.Join(state, "cache")
+	root := filepath.Join(cache, "environments")
+	run := runtime.New(runtime.Config{
+		StateRoot: state, BuildDataRoot: cache, Slice: runtime.WorkerSlice(os.Getenv("MYCE_TEST_WORKER_SLICE")),
+		PublicImages: PublicImageRoot(root), PrivateWheelCache: ProjectWheelCache(root),
+		EnvironmentCache: root, EnvironmentEntryParents: EnvironmentEntryParents(root),
+	})
 	c := NewWithProjectWheels(root, nil, run, nil).(*Cache)
 	c.project.stagingBytes = 768 << 20
 	if reason := c.IsolatedBuildStatus(t.Context()); reason != "" {
@@ -90,11 +101,18 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 
 func TestCapableWorkerSharesPublicImageAcrossProjects(t *testing.T) {
 	const digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	bin := t.TempDir()
+	state := t.TempDir()
+	root := filepath.Join(state, "cache", "environments")
+	bin := filepath.Join(root, "tools", "fixture")
+	if err := os.MkdirAll(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
 	// Synthetic installer. Run it through the native sandbox and real
 	// staging volume, publication and copy-on-write activation.
 	script := `#!/bin/sh
 set -eu
+if (printf tampered >> "$0"); then exit 14; fi
+if [ "$1" = --version ]; then echo 'uv 0.8.22'; exit 0; fi
 case "$2" in
 venv)
 	mkdir -p "$UV_PROJECT_ENVIRONMENT/bin" "$UV_PROJECT_ENVIRONMENT/lib/python3.12/site-packages"
@@ -109,13 +127,13 @@ pip)
 *) exit 13 ;;
 esac
 `
-	if err := os.WriteFile(filepath.Join(bin, "uv"), []byte(script), 0700); err != nil {
+	if err := os.WriteFile(filepath.Join(bin, "uv"), []byte("#!/bin/sh\nexit 19\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	fixturePinnedUV(t, script)
 
-	root := t.TempDir()
-	run := runtime.New(runtime.Config{BuildDataRoot: root, PublicImages: PublicImageRoot(root), PrivateWheelCache: ProjectWheelCache(root)})
+	run := runtime.New(runtime.Config{StateRoot: state, BuildDataRoot: filepath.Dir(root), PublicImages: PublicImageRoot(root), PrivateWheelCache: ProjectWheelCache(root)})
 	sweep := files.NewSweeper()
 	c := NewWithProjectWheels(root, sweep, run, nil).(*Cache)
 	c.public.stagingBytes = 96 << 20
@@ -190,4 +208,115 @@ esac
 	if IsolatedEnvironmentRetained(root, shared) {
 		t.Fatal("trim retained an image with no protection")
 	}
+}
+
+type refusedBuildProbe struct {
+	contract.Runner
+	t *testing.T
+}
+
+func (refusedBuildProbe) IsolatesBuilds() bool { return true }
+
+func (p refusedBuildProbe) Start(_ context.Context, spec contract.ProcessSpec) (contract.Process, error) {
+	if len(spec.ReadRoots) != 1 || filepath.Base(spec.ReadRoots[0]) != "uv" ||
+		!strings.Contains(strings.Join(spec.Command, " "), "--version") {
+		p.t.Error("probe did not run the staged installer")
+	}
+	return nil, errors.New("fixture sandbox launch denied")
+}
+
+func TestIsolatedBuildStatusRejectsSandboxLaunchFailure(t *testing.T) {
+	if reason := buildVolumeDependencyProblem(); reason != "" {
+		t.Skip(reason)
+	}
+	fixturePinnedUV(t, "#!/bin/sh\necho 'uv fixture'\n")
+	c := NewWithProjectWheels(t.TempDir(), nil, refusedBuildProbe{t: t}, nil).(*Cache)
+	if reason := c.IsolatedBuildStatus(t.Context()); reason != contract.BuildDiagnosticReason(contract.BuildDiagnosticSandbox) {
+		t.Fatalf("wanted a sandbox refusal in inventory, got %q", reason)
+	}
+}
+
+func fixturePinnedUV(t *testing.T, script string) {
+	t.Helper()
+	var archive bytes.Buffer
+	gz := gzip.NewWriter(&archive)
+	tw := tar.NewWriter(gz)
+	if err := tw.WriteHeader(&tar.Header{Name: "uv-dist/uv", Mode: 0755, Size: int64(len(script)), Typeflag: tar.TypeReg}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write([]byte(script)); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(tw.Close(), gz.Close()); err != nil {
+		t.Fatal(err)
+	}
+	key := goruntime.GOOS + "/" + goruntime.GOARCH
+	old, oldDigest, oldFetch := toolChecksums[key], isolatedUVChecksums[key], fetchTool
+	t.Cleanup(func() { toolChecksums[key], isolatedUVChecksums[key], fetchTool = old, oldDigest, oldFetch })
+	toolChecksums[key] = [2]string{fmt.Sprintf("%x", sha256.Sum256(archive.Bytes())), old[1]}
+	isolatedUVChecksums[key] = fmt.Sprintf("%x", sha256.Sum256([]byte(script)))
+	fetchTool = func(context.Context, string) (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(archive.Bytes())), nil
+	}
+}
+
+func TestStageIsolatedUVRejectsForgedCacheReceipt(t *testing.T) {
+	const script = "#!/bin/sh\necho 'uv fixture'\n"
+	fixturePinnedUV(t, script)
+	c := newCacheAt(t.TempDir(), nil, nil, nil)
+	release, _ := pinnedTool("uv", goruntime.GOOS, goruntime.GOARCH)
+	path, err := c.cachedTool(t.Context(), release, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := []byte("unverified uv")
+	if err := os.WriteFile(path, bad, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".sha256", []byte(fmt.Sprintf("%x", sha256.Sum256(bad))), 0600); err != nil {
+		t.Fatal(err)
+	}
+	installer, err := c.isolatedUV(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	uv, err := installer.stage(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(uv); err != nil || string(data) != script {
+		t.Fatalf("wanted the pinned executable after cache tampering, read %q (%v)", data, err)
+	}
+}
+
+func TestBuildProbeFetchesInstallerBeforeMounting(t *testing.T) {
+	if reason := buildVolumeDependencyProblem(); reason != "" {
+		t.Skip(reason)
+	}
+	fixturePinnedUV(t, "#!/bin/sh\necho uv\n")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c := NewWithProjectWheels(t.TempDir(), nil, refusedBuildProbe{t: t}, nil).(*Cache)
+	stage := filepath.Join(c.project.root, publicBuilds, buildVolumeProbeKey)
+	fetching := make(chan error, 1)
+	fetchTool = func(ctx context.Context, _ string) (io.ReadCloser, error) {
+		_, err := os.Stat(stage)
+		fetching <- err
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	result := make(chan string, 1)
+	go func() { result <- c.IsolatedBuildStatus(ctx) }()
+	select {
+	case err := <-fetching:
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("installer download held a staging directory: %v", err)
+		}
+	case reason := <-result:
+		t.Fatalf("probe exited before fetching the installer: %s", reason)
+	case <-time.After(10 * time.Second):
+		t.Error("probe did not fetch the installer")
+	}
+	cancel()
+	<-result
 }
