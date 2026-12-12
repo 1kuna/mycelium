@@ -181,13 +181,15 @@ type Hold struct {
 
 // Cause is a typed, public cause for an attempt end. Never a private error text.
 type Cause struct {
-	Operation    string `json:"operation"`
-	Class        string `json:"class"`
-	Code         string `json:"code,omitempty"`
-	DetailCode   string `json:"detail_code,omitempty"`    // classified detail, independent of the retry policy in Code
-	ExitCode     *int   `json:"exit_code,omitempty"`      // the command's own code, with class command_exit (r6.77's shape)
-	Reason       string `json:"reason,omitempty"`         // what happened, for people (r6.77's shape): a memory stop names its pool and bytes
-	RAMAtReserve bool   `json:"ram_at_reserve,omitempty"` // a worker memory stop used a measured RAM shortage
+	Operation           string `json:"operation"`
+	Class               string `json:"class"`
+	Code                string `json:"code,omitempty"`
+	DetailCode          string `json:"detail_code,omitempty"`          // classified detail, independent of the retry policy in Code
+	Preflight           string `json:"preflight,omitempty"`            // the worker's check that failed
+	PreflightGeneration uint64 `json:"preflight_generation,omitempty"` // the pass required before retrying this route
+	ExitCode            *int   `json:"exit_code,omitempty"`            // the command's own code, with class command_exit (r6.77's shape)
+	Reason              string `json:"reason,omitempty"`               // what happened, for people (r6.77's shape): a memory stop names its pool and bytes
+	RAMAtReserve        bool   `json:"ram_at_reserve,omitempty"`       // a worker memory stop used a measured RAM shortage
 }
 
 // LaunchFaultCode identifies a refusal that another route cannot repair.

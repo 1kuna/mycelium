@@ -117,26 +117,27 @@ type worker struct {
 	// ledger replaces it with an open channel until contact verifies it.
 	launchReady chan struct{} // guarded by mu
 
-	mu                sync.Mutex
-	attempts          map[contract.AttemptRef]*attempt
-	inventory         contract.Inventory
-	sentInv           bool
-	readInv           bool // inventory refresh requested by the probe
-	wheelViewsProven  bool // the cache and attempt volumes support copy-on-write views
-	isolatesBuilds    bool
-	wheelViewsChecked bool
-	wheelViewFailed   time.Time // when the last proof failed; retried at most once per check-in period
-	sample            contract.Sample
-	diskNeed          map[string]uint64 // accepted check-in: volume -> bytes needed above the floor
-	retiredCaches     []contract.RetiredCache
-	memoryAt          time.Time // when the last memory reading finished on this clock
-	owners            ownersPeak
-	period            time.Duration
-	custodyProofs     bool   // learned from a successful queue check-in
-	prevSession       string // the session the queue last bound; reported until a check-in carrying it succeeds
-	saved             bool   // this session is on disk for the next worker process
-	tried             string // release version last tried, so a failing upgrade isn't retried every check-in
-	upgraded          bool
+	mu                 sync.Mutex
+	attempts           map[contract.AttemptRef]*attempt
+	inventory          contract.Inventory
+	darwinPlainRefusal *contract.Cause
+	sentInv            bool
+	readInv            bool // inventory refresh requested by the probe
+	wheelViewsProven   bool // the cache and attempt volumes support copy-on-write views
+	isolatesBuilds     bool
+	wheelViewsChecked  bool
+	wheelViewFailed    time.Time // when the last proof failed; retried at most once per check-in period
+	sample             contract.Sample
+	diskNeed           map[string]uint64 // accepted check-in: volume -> bytes needed above the floor
+	retiredCaches      []contract.RetiredCache
+	memoryAt           time.Time // when the last memory reading finished on this clock
+	owners             ownersPeak
+	period             time.Duration
+	custodyProofs      bool   // learned from a successful queue check-in
+	prevSession        string // the session the queue last bound; reported until a check-in carrying it succeeds
+	saved              bool   // this session is on disk for the next worker process
+	tried              string // release version last tried, so a failing upgrade isn't retried every check-in
+	upgraded           bool
 	// startMu is held across Runner.Start; reexec, set under it once the
 	// binary is replaced, keeps any further start from beginning.
 	startMu     sync.Mutex
@@ -577,7 +578,8 @@ func (w *worker) cycle(ctx context.Context) {
 	w.custodyProofs = reply.CustodyProofs
 	// A launch or build can withdraw its capability while an older snapshot is in flight.
 	if c.Inventory != nil && c.Inventory.IsolatedEnvironmentBuilds == w.inventory.IsolatedEnvironmentBuilds &&
-		c.Inventory.DarwinPlainJobFault == w.inventory.DarwinPlainJobFault {
+		c.Inventory.DarwinPlainJobFault == w.inventory.DarwinPlainJobFault &&
+		maps.Equal(c.Inventory.DarwinPreflightPassed, w.inventory.DarwinPreflightPassed) {
 		w.sentInv = true
 	}
 	// The queue holds the adopted attempts under this session now. Stop
@@ -914,8 +916,20 @@ func (w *worker) checkin() contract.Checkin {
 	}); ok {
 		inv.DarwinJobSlots, unavailable = runner.DarwinJobSlots()
 	}
+	var plainRefusal *contract.Cause
+	if runner, ok := w.cfg.Runner.(interface {
+		DarwinPlainJobPreflight() (*contract.Cause, map[string]uint64)
+	}); ok {
+		plainRefusal, inv.DarwinPreflightPassed = runner.DarwinPlainJobPreflight()
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if !maps.Equal(w.inventory.DarwinPreflightPassed, inv.DarwinPreflightPassed) {
+		w.inventory.DarwinPreflightPassed, w.sentInv = inv.DarwinPreflightPassed, false
+	}
+	if w.darwinPlainRefusal == nil || inv.PreflightPassed(*w.darwinPlainRefusal) {
+		w.setDarwinPlainRefusalLocked(plainRefusal)
+	}
 	if w.inventory.DarwinJobSlots != inv.DarwinJobSlots {
 		w.inventory.DarwinJobSlots, w.sentInv = inv.DarwinJobSlots, false
 	}
@@ -1153,6 +1167,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	inv.Tools, inv.ToolsAsked = w.inventory.Tools, w.inventory.ToolsAsked
 	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
 	inv.DarwinPlainJobFault = w.inventory.DarwinPlainJobFault
+	inv.DarwinPreflightPassed = w.inventory.DarwinPreflightPassed
 	inv.WheelImages = w.inventory.WheelImages
 	inv.IsolatedEnvironmentBuilds = w.inventory.IsolatedEnvironmentBuilds
 	inv.ProjectNPM = true

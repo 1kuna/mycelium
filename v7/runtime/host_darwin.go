@@ -5,6 +5,7 @@ package runtime
 #include <sys/acl.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -28,27 +29,39 @@ static int myce_cwd(pid_t pid, char *path, size_t len) {
 
 // Only deny ACEs can coexist with an owner-only POSIX privacy barrier.
 // Treat unknown ACL metadata as an unproven barrier.
-static int myce_acl_cannot_grant(const char *path, dev_t dev, ino_t ino) {
-	acl_t acl = acl_get_file(path, ACL_TYPE_EXTENDED);
-	if (acl == NULL) {
-		if (errno != ENOATTR && errno != ENOENT) return 0;
-		// macOS can return ENOENT for an existing file with no ACL.
-		struct stat info;
-		return stat(path, &info) == 0 && info.st_dev == dev && info.st_ino == ino;
+static int myce_same_acl_file(struct stat *st, dev_t dev, ino_t ino, mode_t mode, uid_t uid) {
+	return st->st_dev == dev && st->st_ino == ino && st->st_mode == mode && st->st_uid == uid;
+}
+
+static int myce_acl_cannot_grant(const char *path, dev_t dev, ino_t ino, mode_t mode, uid_t uid) {
+	int fd = open(path, O_EVTONLY | O_CLOEXEC);
+	if (fd < 0) return 0;
+	struct stat st;
+	if (fstat(fd, &st) != 0 || !myce_same_acl_file(&st, dev, ino, mode, uid)) {
+		close(fd);
+		return 0;
 	}
-	acl_entry_t entry;
-	int id = ACL_FIRST_ENTRY;
+	acl_t acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
 	int safe = 0;
-	for (;;) {
-		if (acl_get_entry(acl, id, &entry) != 0) {
-			safe = errno == EINVAL; // end of the ACL returned by the kernel
-			break;
+	if (acl == NULL) {
+		// macOS can return ENOENT for an existing file with no ACL.
+		safe = errno == ENOATTR || errno == ENOENT;
+	} else {
+		acl_entry_t entry;
+		int id = ACL_FIRST_ENTRY;
+		for (;;) {
+			if (acl_get_entry(acl, id, &entry) != 0) {
+				safe = errno == EINVAL; // end of the ACL returned by the kernel
+				break;
+			}
+			acl_tag_t tag;
+			if (acl_get_tag_type(entry, &tag) != 0 || tag != ACL_EXTENDED_DENY) break;
+			id = ACL_NEXT_ENTRY;
 		}
-		acl_tag_t tag;
-		if (acl_get_tag_type(entry, &tag) != 0 || tag != ACL_EXTENDED_DENY) break;
-		id = ACL_NEXT_ENTRY;
+		acl_free(acl);
 	}
-	acl_free(acl);
+	safe = safe && stat(path, &st) == 0 && myce_same_acl_file(&st, dev, ino, mode, uid);
+	close(fd);
 	return safe;
 }
 */
@@ -78,7 +91,7 @@ func darwinACLCannotGrant(path string, info os.FileInfo) bool {
 	name := C.CString(path)
 	defer C.free(unsafe.Pointer(name))
 	st := info.Sys().(*syscall.Stat_t)
-	return C.myce_acl_cannot_grant(name, C.dev_t(st.Dev), C.ino_t(st.Ino)) != 0
+	return C.myce_acl_cannot_grant(name, C.dev_t(st.Dev), C.ino_t(st.Ino), C.mode_t(st.Mode), C.uid_t(st.Uid)) != 0
 }
 
 func mountEnvironment([]string) error {
@@ -92,6 +105,7 @@ type darwinHost struct {
 	installed    bool
 	cacheRoot    string
 	entryParents []string
+	preflight    *darwinPreflightJournal
 }
 
 func newHost(cfg Config) (host, error) {
@@ -99,7 +113,7 @@ func newHost(cfg Config) (host, error) {
 		return nil, fmt.Errorf("runtime: Seatbelt unavailable: %w", err)
 	}
 	return darwinHost{installed: cfg.Installed, cacheRoot: canonical(cfg.EnvironmentCache),
-		entryParents: canonicalAll(cfg.EnvironmentEntryParents)}, nil
+		entryParents: canonicalAll(cfg.EnvironmentEntryParents), preflight: openDarwinPreflight(cfg)}, nil
 }
 
 // WorkerSlice: macOS has no cgroups.

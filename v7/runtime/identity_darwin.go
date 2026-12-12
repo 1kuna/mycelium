@@ -131,7 +131,7 @@ type darwinSearchGrant struct {
 }
 
 type darwinUnsafeSearchGrant struct {
-	parent string
+	parent, protected string
 }
 
 func (err *darwinUnsafeSearchGrant) Error() string {
@@ -174,14 +174,14 @@ protectedPaths:
 			}
 			for _, grant := range grants {
 				if os.SameFile(grant.info, info) {
-					return &darwinUnsafeSearchGrant{parent: grant.path}
+					return &darwinUnsafeSearchGrant{parent: grant.path, protected: protected}
 				}
 			}
 			if info.Mode().Perm()&0077 == 0 && info.Sys().(*syscall.Stat_t).Uid < 1<<30 && darwinACLCannotGrant(path, info) {
 				continue protectedPaths
 			}
 		}
-		return &darwinUnsafeSearchGrant{}
+		return &darwinUnsafeSearchGrant{protected: protected}
 	}
 	return nil
 }
@@ -232,9 +232,13 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 			darwinContains(unsafe.parent, filepath.Dir(canonical(p.Exe))) {
 			code = contract.CauseDarwinPlainJobIsolation
 		}
-		return &contract.CauseError{Cause: contract.Cause{
+		cause := contract.Cause{
 			Operation: "launch", Class: "host", Code: code, Reason: unsafe.Error(),
-		}, Err: unsafe}
+		}
+		if h.preflight != nil {
+			h.preflight.refused(&cause, unsafe)
+		}
+		return &contract.CauseError{Cause: cause, Err: unsafe}
 	}
 	if err := pool.acquire(p); err != nil {
 		return err

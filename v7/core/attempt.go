@@ -163,6 +163,14 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		q.finish(w, j, contract.StateFailed, "command_failed", "the command failed")
 	case outcome == contract.OutcomeHostFault && buildRefusal:
 		q.retryEnvironmentBuild(w, j, a.Machine, cause)
+	case outcome == contract.OutcomeHostFault && a.Phase == contract.PhaseRefused && opaqueLaunchRefusal(cause):
+		j.Cause = cause
+		recordRefusal(j, a.Machine)
+		if recordLoss(j) {
+			q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "infrastructure retries exhausted after "+causeText(cause))
+			return
+		}
+		q.requeue(w, j, "launch refused: "+causeText(cause))
 	case outcome == contract.OutcomeHostFault && a.StartedAt != nil:
 		j.Cause = cause
 		if recordLoss(j) {
@@ -184,6 +192,12 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		}
 		q.requeue(w, j, string(outcome)+": "+causeText(cause))
 	}
+}
+
+// These codes have no preflight capable of proving whether the route is
+// still unsafe. Prefer other hosts and enforce the normal retry budget.
+func opaqueLaunchRefusal(cause *contract.Cause) bool {
+	return cause != nil && (cause.Code == "launch_failed" || cause.Code == "attempt_dirs" || cause.Code == "custody_unwritable")
 }
 
 func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, cause *contract.Cause) {

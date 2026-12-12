@@ -236,8 +236,12 @@ func TestRefusedBuildSendsItsLogsFirst(t *testing.T) {
 func TestPlainJobIsolationRefusalWithheldInInventory(t *testing.T) {
 	h := newHarness(t)
 	const reason = "plain macOS job search grant could expose protected worker storage"
+	const proof = "shared-search-preflight"
+	runner := &preflightTestRunner{Runner: h.runner}
+	h.w.cfg.Runner = runner
 	h.runner.startErr = &contract.CauseError{Cause: contract.Cause{
 		Operation: "launch", Class: "host", Code: contract.CauseDarwinPlainJobIsolation, Reason: reason,
+		Preflight: proof, PreflightGeneration: 1,
 	}}
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 	h.cycle()
@@ -255,6 +259,20 @@ func TestPlainJobIsolationRefusalWithheldInInventory(t *testing.T) {
 	if r.Cause == nil || r.Cause.Code != contract.CauseDarwinPlainJobIsolation || r.Cause.Reason != reason {
 		t.Fatalf("refusal lost its host cause: %+v", r)
 	}
+	runner.passed = map[string]uint64{proof: 1}
+	h.cycle()
+	if inv := h.api.last().Inventory; inv == nil || inv.DarwinPlainJobFault != "" || !inv.PreflightPassed(*r.Cause) {
+		t.Fatalf("worker did not publish the verified repair: %+v", inv)
+	}
+}
+
+type preflightTestRunner struct {
+	contract.Runner
+	passed map[string]uint64
+}
+
+func (r *preflightTestRunner) DarwinPlainJobPreflight() (*contract.Cause, map[string]uint64) {
+	return nil, r.passed
 }
 
 func TestRefusedLaunchReportsCause(t *testing.T) {

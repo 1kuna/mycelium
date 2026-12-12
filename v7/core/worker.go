@@ -472,7 +472,7 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 			}
 		}
 		q.endAttempt(w, wa, outcome, r.Cause, nil)
-		if outcome == contract.OutcomeHostFault && r.Cause != nil && deterministic[r.Cause.Code] {
+		if outcome == contract.OutcomeHostFault && r.Cause != nil && r.Cause.Code == contract.CauseDarwinJobSearchGrant {
 			q.refused(w, w.job(a.Ref.Job), a.Machine, r.Cause)
 		}
 		q.afterRelease(w, a.Ref.Job)
@@ -962,6 +962,8 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time) {
 	j.Starts++
 	j.Refused = maps.Clone(j.Refused)
 	delete(j.Refused, a.Machine)
+	j.LaunchRefusals = maps.Clone(j.LaunchRefusals)
+	delete(j.LaunchRefusals, a.Machine)
 	w.note(j.ID, "started")
 	if late && j.Attempt == a.Ref.Attempt && !j.State.Terminal() && j.CancelledAt == nil {
 		q.finish(w, j, contract.StateFailed, "start_deadline_exceeded", "production start deadline exceeded")
@@ -1048,14 +1050,6 @@ func (q *Queue) interruption(m *machine) time.Duration {
 var placementState = map[string]bool{
 	"device_busy": true, "device_unavailable": true, contract.CauseDarwinJobAccountUnavailable: true,
 	contract.CauseEnvironmentNotReady: true,
-}
-
-// deterministic are the launch refusals a rerun on the same machine meets
-// again. Environment builds use typed recipe faults or the infrastructure
-// budget instead.
-var deterministic = map[string]bool{
-	"launch_failed": true, "attempt_dirs": true, "custody_unwritable": true,
-	contract.CauseDarwinJobSearchGrant: true,
 }
 
 // A deterministic launch refusal removes this machine from consideration

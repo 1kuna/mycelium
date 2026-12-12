@@ -484,7 +484,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		launchCause = causeOf(err, "launch_failed")
 		if launchCause.Code == contract.CauseDarwinPlainJobIsolation {
 			w.mu.Lock()
-			w.inventory.DarwinPlainJobFault, w.sentInv = launchCause.Reason, false
+			w.setDarwinPlainRefusalLocked(launchCause)
 			w.mu.Unlock()
 			w.poke()
 		}
@@ -518,6 +518,17 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	w.mu.Unlock()
 	w.poke()
 	return nil
+}
+
+func (w *worker) setDarwinPlainRefusalLocked(cause *contract.Cause) {
+	w.darwinPlainRefusal = cause
+	reason := ""
+	if cause != nil {
+		reason = cause.Reason
+	}
+	if w.inventory.DarwinPlainJobFault != reason {
+		w.inventory.DarwinPlainJobFault, w.sentInv = reason, false
+	}
 }
 
 // checked ends an extension check job (Launch.CheckOnly) with the check's

@@ -168,7 +168,7 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 		r.launchFault = &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseDarwinPlainJobIsolation, Reason: fault}
 		return r
 	}
-	if cause, refused := j.v.LaunchRefusals[m.v.ID]; refused {
+	if cause, refused := j.v.LaunchRefusals[m.v.ID]; refused && !m.v.Inventory.PreflightPassed(cause) {
 		r.ruled, r.launchFault = cmp.Or(cause.Reason, cause.Code), &cause
 		return r
 	}
@@ -463,7 +463,7 @@ func ruleOut(jv *contract.JobView, v *contract.Variant, m *machine) string {
 // whether a deterministic refusal can try another machine. A compatible route
 // can still be busy, withheld by its owner, or waiting for an environment.
 func LaunchCompatible(j *contract.JobView, v contract.Variant, m *contract.MachineView) bool {
-	if _, refused := j.LaunchRefusals[m.ID]; refused {
+	if cause, refused := j.LaunchRefusals[m.ID]; refused && !m.Inventory.PreflightPassed(cause) {
 		return false
 	}
 	v = v.ForInventory(m.Inventory)

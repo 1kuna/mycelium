@@ -818,6 +818,77 @@ func TestDarwinSearchGrantsAcceptHealthyWorkerTree(t *testing.T) {
 	}
 }
 
+func TestDarwinACLRejectsReplacementInode(t *testing.T) {
+	path := filepath.Join(darwinTestRoot(t), "credential")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := darwinACL(path, "group:everyone deny write", false); err != nil {
+		t.Fatal(err)
+	}
+	if darwinACLCannotGrant(path, info) {
+		t.Fatal("a deny-only ACL on another inode cannot prove the original stat's privacy")
+	}
+}
+
+func TestDarwinPreflightRequiresFreshRepairAfterRestart(t *testing.T) {
+	state := darwinTestRoot(t)
+	parent := darwinTestRoot(t)
+	protected := filepath.Join(parent, "credential")
+	if err := os.WriteFile(protected, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	grants, err := darwinSearchGrants([]string{filepath.Join(parent, "input")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure := func() *darwinUnsafeSearchGrant {
+		t.Helper()
+		var fault *darwinUnsafeSearchGrant
+		if err := darwinCheckSearchGrants(grants, []string{protected}); !errors.As(err, &fault) {
+			t.Fatalf("expected unsafe grant, got %v", err)
+		}
+		return fault
+	}
+	cfg := Config{Installed: true, StateRoot: state}
+	journal := openDarwinPreflight(cfg)
+	launch := contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseDarwinPlainJobIsolation, Reason: "fixture preflight"}
+	journal.refused(&launch, failure())
+	journal = openDarwinPreflight(cfg)
+	fault, passed := journal.verify()
+	if fault == nil || fault.Preflight != launch.Preflight || passed[launch.Preflight] != 0 {
+		t.Fatalf("unchanged preflight advanced after restart: %+v, %v", fault, passed)
+	}
+	if err := os.Chmod(protected, 0600); err != nil {
+		t.Fatal(err)
+	}
+	fault, passed = journal.verify()
+	if fault != nil || passed[launch.Preflight] != launch.PreflightGeneration {
+		t.Fatalf("corrected preflight did not advance: %+v, %v", fault, passed)
+	}
+	if err := os.Chmod(protected, 0644); err != nil {
+		t.Fatal(err)
+	}
+	journal = openDarwinPreflight(cfg)
+	next := launch
+	journal.refused(&next, failure())
+	fault, passed = journal.verify()
+	if fault == nil || next.Preflight != launch.Preflight || next.PreflightGeneration != launch.PreflightGeneration+1 ||
+		(contract.Inventory{DarwinPreflightPassed: passed}).PreflightPassed(next) {
+		t.Fatalf("a previous repair released a new refusal: %+v, %v", next, passed)
+	}
+}
+
 func TestDarwinSearchGrantsRejectAlreadySearchableCredentials(t *testing.T) {
 	for _, acl := range []bool{false, true} {
 		name := "mode"

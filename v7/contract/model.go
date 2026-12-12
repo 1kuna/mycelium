@@ -64,8 +64,14 @@ type Inventory struct {
 	IsolatedEnvironmentBuilds string `json:"isolated_environment_builds,omitempty"` // ready, or the reason this worker cannot retain isolated builds
 	ProjectNPM                bool   `json:"project_npm,omitempty"`                 // worker supports the current locked npm cache and project links
 
-	DarwinJobSlots      int    `json:"darwin_job_slots,omitempty"`       // provisioned plain-job accounts
-	DarwinPlainJobFault string `json:"darwin_plain_job_fault,omitempty"` // an unsafe host-wide traversal grant
+	DarwinJobSlots        int               `json:"darwin_job_slots,omitempty"`       // provisioned plain-job accounts
+	DarwinPlainJobFault   string            `json:"darwin_plain_job_fault,omitempty"` // an unsafe host-wide traversal grant
+	DarwinPreflightPassed map[string]uint64 `json:"darwin_preflight_passed,omitempty"`
+}
+
+// PreflightPassed reports a fresh pass of the same check that refused a launch.
+func (i Inventory) PreflightPassed(c Cause) bool {
+	return c.PreflightGeneration != 0 && i.DarwinPreflightPassed[c.Preflight] >= c.PreflightGeneration
 }
 
 // PlainJobFault reports an isolation fault only for routes that would use a macOS job UID.

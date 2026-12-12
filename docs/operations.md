@@ -358,9 +358,10 @@ workers keep Seatbelt.
 
 If a shared search grant could expose worker storage, the worker reports
 `darwin_plain_job_fault` in machine inventory and stops taking plain jobs.
-Repair the protected path's permissions and reload the worker service with
-the approved release. Confirm a fresh inventory without the fault before
-qualifying plain jobs again.
+Repair the protected path's permissions. The worker repeats the failed check
+and restores plain-job offers when it passes. A job-specific refusal only
+withholds that job's route until the same check passes. Confirm a fresh
+inventory without the fault before qualifying plain jobs again.
 
 The worker proves the UID has no processes, revokes its grant to the attempt
 directory, and wipes its managed home, temp and Darwin per-user cache before

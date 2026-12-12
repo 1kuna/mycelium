@@ -746,6 +746,49 @@ func TestDeterministicRefusalWaitsForInteractivePeer(t *testing.T) {
 	}
 }
 
+func TestDeterministicRefusalClearsAfterVerifiedRepair(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	const proof = "failed-search-preflight"
+	check := func(passed map[string]uint64, reports ...contract.AttemptReport) contract.CheckinReply {
+		t.Helper()
+		inv := inventory
+		inv.DarwinPreflightPassed = passed
+		r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, Attempts: reports,
+			Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8,
+				Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	j := e.submit(spec("repair"))
+	check(nil)
+	e.tick()
+	first := find(check(nil), contract.ActStart)
+	if first == nil || first.Ref.Job != j.ID {
+		t.Fatalf("initial launch offer = %+v", first)
+	}
+	e.checkin("m2", "s2")
+	check(nil, contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused,
+		Cause: &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseDarwinJobSearchGrant, Preflight: proof, PreflightGeneration: 2}})
+	e.reopen()
+	e.clock.Advance(30 * 24 * time.Hour)
+	other := map[string]uint64{"another-preflight": 3, proof: 1}
+	check(other)
+	e.tick()
+	if got := find(check(other), contract.ActStart); got != nil {
+		t.Fatalf("unrelated or older preflight re-enabled unsafe route: %+v", got)
+	}
+	verified := map[string]uint64{proof: 2}
+	check(verified)
+	e.tick()
+	if got := find(check(verified), contract.ActStart); got == nil || got.Ref.Job != j.ID {
+		t.Fatalf("verified repair did not let the queued job return to the host: %+v", got)
+	}
+}
+
 func TestDarwinJobAccountReleasedBeforeResultUploadCompletes(t *testing.T) {
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
