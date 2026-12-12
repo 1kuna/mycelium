@@ -51,6 +51,7 @@ type exitRecord struct {
 	Code     int        `json:"code"`
 	Signaled bool       `json:"signaled,omitempty"`
 	DiskFull bool       `json:"disk_full,omitempty"`
+	Resource string     `json:"resource,omitempty"`
 	Cause    string     `json:"cause,omitempty"`
 	Fault    string     `json:"fault,omitempty"`
 	Started  *time.Time `json:"started,omitempty"` // when main began, if it did
@@ -65,6 +66,12 @@ func (r exitRecord) cause() *contract.Cause {
 	case faultCommand:
 		return &contract.Cause{Operation: "launch", Class: "job", Code: r.Fault}
 	case faultLauncher, faultSuper:
+		if r.DiskFull {
+			return launchCause(contract.CauseDiskHeadroom)
+		}
+		if cause := launchCause(r.Resource); cause != nil {
+			return cause
+		}
 		return &contract.Cause{Operation: "launch", Class: "host", Code: r.Fault}
 	}
 	return nil

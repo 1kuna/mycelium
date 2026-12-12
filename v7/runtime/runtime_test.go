@@ -450,6 +450,58 @@ func TestJobWaitsForRecordedCustody(t *testing.T) {
 	}
 }
 
+func TestHostPressureWhileRecordingCustody(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		code string
+	}{
+		{syscall.ENOSPC, contract.CauseDiskHeadroom},
+		{syscall.ENOMEM, contract.CauseMemoryHeadroom},
+		{syscall.EMFILE, "launch_busy"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			s := spec(t, "touch ran")
+			s.Record = func(c contract.Custody) error {
+				return &os.PathError{Op: "write", Path: "private-record", Err: tc.err}
+			}
+			_, err := New(Config{}).Start(t.Context(), s)
+			var failure *contract.CauseError
+			if !errors.Is(err, tc.err) || !errors.As(err, &failure) {
+				t.Fatalf("lost host cause or OS error: %v", err)
+			}
+			c := failure.Cause
+			if c.Operation != "launch" || c.Class != "host" || c.Code != tc.code || c.Reason == "" ||
+				strings.Contains(c.Reason, "private-record") || c.LaunchFaultCode() != "" {
+				t.Fatalf("public cause %+v", c)
+			}
+			if _, err := os.Stat(filepath.Join(s.Dirs.Work, "ran")); !os.IsNotExist(err) {
+				t.Fatalf("payload ran after a failed custody write: %v", err)
+			}
+		})
+	}
+}
+
+func TestLaunchCauseFromPreviousSupervisor(t *testing.T) {
+	for _, tc := range []struct {
+		record string
+		class  string
+		code   string
+	}{
+		{`{"fault":"supervisor_failed","disk_full":true}`, "host", contract.CauseDiskHeadroom},
+		{`{"fault":"launcher_failed","cause":"no space left on device"}`, "host", faultLauncher},
+		{`{"fault":"command_not_started","cause":"text file busy"}`, "job", faultCommand},
+		{`{"fault":"sidecar_failed","cause":"cannot allocate memory"}`, "job", faultSidecar},
+	} {
+		var record exitRecord
+		if err := json.Unmarshal([]byte(tc.record), &record); err != nil {
+			t.Fatal(err)
+		}
+		if c := record.cause(); c == nil || c.Class != tc.class || c.Code != tc.code {
+			t.Errorf("record %s gave %+v", tc.record, c)
+		}
+	}
+}
+
 // syncBuffer is a log writer the test reads while the runtime writes it.
 type syncBuffer struct {
 	mu sync.Mutex

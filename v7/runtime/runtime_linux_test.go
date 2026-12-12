@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,68 @@ import (
 
 	"mycelium/v7/contract"
 )
+
+func TestLaunchRequiresKernelIsolation(t *testing.T) {
+	r := &Runner{}
+	r.once.Do(func() { r.host = linuxHost{} })
+	for _, isolation := range []string{"", "unsandboxed", "sandboxed", "ci"} {
+		s := spec(t, "touch ran")
+		s.Isolation = isolation
+		s.Record = func(contract.Custody) error {
+			t.Fatal("took custody without a kernel boundary")
+			return nil
+		}
+		_, err := r.Start(t.Context(), s)
+		var failure *contract.CauseError
+		if !errors.As(err, &failure) || failure.Cause.Class != "host" || failure.Cause.Code != "launch_unavailable" {
+			t.Fatalf("isolation %q: %v", isolation, err)
+		}
+	}
+}
+
+// Linux refuses exec while a writer holds the executable open (ETXTBSY).
+func TestBusyExecutableIsAHostFailure(t *testing.T) {
+	for _, role := range []string{"command", "sidecar"} {
+		t.Run(role, func(t *testing.T) {
+			s := spec(t, "touch ran")
+			if err := os.Mkdir(s.Dirs.Work, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(s.Dirs.Work, "tool")
+			if err := os.WriteFile(path, []byte("#!/bin/sh\ntouch ran\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			writer, err := os.OpenFile(path, os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer writer.Close()
+			if role == "command" {
+				s.Command = []string{path}
+			} else {
+				s.Sidecars = []contract.Sidecar{{Name: "helper", Command: []string{path}}}
+			}
+			r := New(Config{})
+			p := start(t, r, s)
+			check := func(p contract.Process) {
+				t.Helper()
+				exit := waitExitOf(t, p, 10*time.Second)
+				if c := exit.Cause; c == nil || c.Class != "host" || c.Code != "launch_busy" || c.Reason == "" || strings.Contains(c.Reason, path) {
+					t.Fatalf("busy %s: %+v", role, c)
+				}
+			}
+			check(p)
+			adopted, err := r.Adopt(t.Context(), p.Custody(), nil, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(adopted)
+			if _, err := os.Stat(filepath.Join(s.Dirs.Work, "ran")); !os.IsNotExist(err) {
+				t.Fatalf("command ran despite a busy %s: %v", role, err)
+			}
+		})
+	}
+}
 
 func TestIsolatedBuildSetupDiagnosticsStayLocal(t *testing.T) {
 	for _, setupFails := range []bool{true, false} {

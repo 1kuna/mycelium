@@ -50,7 +50,19 @@ const saveRequest = ".myce-stop"
 
 var protectWindowsWorker = sync.OnceValue(localfs.ProtectWindowsProcess)
 
-func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
+func launchResource(err error) string {
+	switch {
+	case errors.Is(err, windows.ERROR_DISK_FULL), errors.Is(err, windows.ERROR_HANDLE_DISK_FULL), errors.Is(err, windows.ERROR_DISK_QUOTA_EXCEEDED):
+		return contract.CauseDiskHeadroom
+	case errors.Is(err, windows.ERROR_NOT_ENOUGH_MEMORY), errors.Is(err, windows.ERROR_OUTOFMEMORY), errors.Is(err, windows.ERROR_COMMITMENT_LIMIT):
+		return contract.CauseMemoryHeadroom
+	case errors.Is(err, windows.ERROR_SHARING_VIOLATION), errors.Is(err, windows.ERROR_BUSY), errors.Is(err, windows.ERROR_TOO_MANY_OPEN_FILES):
+		return launchBusy
+	}
+	return ""
+}
+
+func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	if s.IsolatedBuild {
 		return nil, errors.New("runtime: isolated environment builds are unavailable on Windows")
 	}
@@ -112,7 +124,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	}
 	creds, err := winaccount.Load()
 	if err != nil {
-		return nil, err
+		return nil, launchError(err, launchUnavailable)
 	}
 	launcher := r.config.Launcher
 	if launcher == "" {
@@ -132,7 +144,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	proc, err := startWindowsLauncher(launcher, pipe, creds)
 	if err != nil {
 		windows.CloseHandle(job)
-		return nil, err
+		return nil, launchError(err, launchUnavailable)
 	}
 	defer windows.CloseHandle(proc.Thread)
 	abort := func(err error) (contract.Process, error) {
@@ -267,6 +279,7 @@ func windowsExecutable(name, dir, path string) (string, error) {
 			}
 		}
 	}
+	var busy error
 	for _, candidate := range candidates {
 		if filepath.Ext(candidate) == "" {
 			candidate += ".exe"
@@ -276,7 +289,12 @@ func windowsExecutable(name, dir, path string) (string, error) {
 		}
 		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
 			return candidate, nil
+		} else if launchResource(err) != "" {
+			busy = err
 		}
+	}
+	if busy != nil {
+		return "", busy
 	}
 	return "", fmt.Errorf("Windows runtime: executable %q is unavailable; use cmd.exe or PowerShell explicitly for scripts", name)
 }

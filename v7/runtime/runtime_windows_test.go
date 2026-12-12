@@ -130,6 +130,12 @@ func testWindowsAttempt(t *testing.T, streams string) {
 	if _, err := r.Start(context.Background(), spec); err == nil || !strings.Contains(err.Error(), "custody refused") {
 		t.Fatalf("record failure: %v", err)
 	}
+	spec.Record = func(contract.Custody) error { return windows.ERROR_DISK_FULL }
+	_, err = r.Start(t.Context(), spec)
+	var failure *contract.CauseError
+	if !errors.Is(err, windows.ERROR_DISK_FULL) || !errors.As(err, &failure) || failure.Cause.Class != "host" || failure.Cause.Code != contract.CauseDiskHeadroom {
+		t.Fatalf("disk pressure while recording Windows custody: %v", err)
+	}
 }
 
 func waitForTestPath(t *testing.T, path string, p contract.Process, logs *bytes.Buffer) {

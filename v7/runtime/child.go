@@ -17,6 +17,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"mycelium/v7/contract"
 )
 
 // childArg marks a re-execution of this binary as an attempt's supervisor,
@@ -116,6 +118,7 @@ type launchStatus struct {
 	Signaled bool       `json:"signaled,omitempty"`
 	Cause    string     `json:"cause,omitempty"` // private text; the log has it too
 	Fault    string     `json:"fault,omitempty"` // public code when Mycelium, not the command, ended the attempt
+	Resource string     `json:"resource,omitempty"`
 }
 
 // Public faults (contract.Exit.Cause).
@@ -154,7 +157,8 @@ func supervise(path string) int {
 	fault := func(err error) int {
 		fmt.Fprintln(os.Stdout, "mycelium runtime:", err) // the attempt's log stream
 		fmt.Fprintf(os.Stderr, "mycelium runtime: supervisor setup: %.1024q\n", err.Error())
-		return finish(exitRecord{Code: 125, Cause: err.Error(), Fault: faultSuper, DiskFull: errors.Is(err, syscall.ENOSPC)})
+		resource := launchResource(err)
+		return finish(exitRecord{Code: 125, Cause: err.Error(), Fault: faultSuper, Resource: resource, DiskFull: resource == contract.CauseDiskHeadroom})
 	}
 	// Nothing of the job runs before the worker has recorded this tree's
 	// custody: without it a restarted worker could not adopt or end it.
@@ -340,6 +344,7 @@ func supervise(path string) int {
 	rec := exitRecord{Started: started}
 	if ended {
 		rec.Code, rec.Signaled, rec.Cause, rec.Fault = st.Code, st.Signaled, st.Cause, st.Fault
+		rec.Resource, rec.DiskFull = st.Resource, st.Resource == contract.CauseDiskHeadroom
 	} else {
 		rec.Code, rec.Cause, rec.Fault = exitCode(waitErr), "the confined launcher ended without a status", faultLauncher
 		if rec.Code == 0 {
@@ -517,26 +522,32 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 		}
 		close(eof)
 	}()
-	fail := func(fault, cause string) (int, error) {
-		fmt.Fprintln(os.Stdout, "mycelium:", cause)
+	fail := func(fault string, err error) (int, error) {
+		fmt.Fprintln(os.Stdout, "mycelium:", err)
 		endAll()
-		return report(launchStatus{Code: 125, Cause: cause, Fault: fault})
+		resource := launchResource(err)
+		if resource != "" {
+			// A previous supervisor still recognizes the host fault when
+			// it reads a new launcher's status and ignores Resource.
+			fault = faultLauncher
+		}
+		return report(launchStatus{Code: 125, Cause: err.Error(), Fault: fault, Resource: resource})
 	}
 
 	for _, m := range p.Members[:len(p.Members)-1] {
 		r, err := start(m)
 		if err != nil {
-			return fail(faultSidecar, fmt.Sprintf("sidecar %s did not start: %v", m.Name, err))
+			return fail(faultSidecar, fmt.Errorf("sidecar %s did not start: %w", m.Name, err))
 		}
 		if m.Ready != "" {
 			if cause := awaitReady(m, r.done, eof, terms); cause != "" {
-				return fail(faultSidecar, cause)
+				return fail(faultSidecar, errors.New(cause))
 			}
 		}
 	}
 	main, err := start(p.main())
 	if err != nil {
-		return fail(faultCommand, fmt.Sprintf("command did not start: %v", err))
+		return fail(faultCommand, fmt.Errorf("command did not start: %w", err))
 	}
 	now := time.Now()
 	if data, err := json.Marshal(launchStatus{Started: &now}); err == nil {
@@ -641,15 +652,21 @@ func lookPath(name string, env []string) (string, error) {
 	if strings.Contains(name, "/") {
 		return name, nil
 	}
+	var busy error
 	for _, kv := range env {
 		if dirs, ok := strings.CutPrefix(kv, "PATH="); ok {
 			for _, dir := range filepath.SplitList(dirs) {
 				path := filepath.Join(dir, name)
 				if info, err := os.Stat(path); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
 					return path, nil
+				} else if launchResource(err) != "" {
+					busy = err
 				}
 			}
 		}
+	}
+	if busy != nil {
+		return "", busy
 	}
 	return "", fmt.Errorf("%s: not found on the job's PATH", name)
 }

@@ -124,11 +124,22 @@ func (r *Runner) IsolatesBuilds() bool {
 // Sandboxes names the confiners this host's runner uses, for the inventory.
 func Sandboxes() []string { return detectSandboxes() }
 
-// Start launches one attempt's tree. The returned process is running; its
-// Done reports the main command's exit after the whole tree is gone.
-func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
+func launchResource(err error) string {
+	switch {
+	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
+		return contract.CauseDiskHeadroom
+	case errors.Is(err, syscall.ENOMEM):
+		return contract.CauseMemoryHeadroom
+	case errors.Is(err, syscall.EBUSY), errors.Is(err, syscall.ETXTBSY), errors.Is(err, syscall.EAGAIN),
+		errors.Is(err, syscall.EMFILE), errors.Is(err, syscall.ENFILE):
+		return launchBusy
+	}
+	return ""
+}
+
+func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	if err := r.init(); err != nil {
-		return nil, err
+		return nil, launchError(err, launchUnavailable)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -150,7 +161,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		return nil, err
 	}
 	if err := r.host.admit(p); err != nil {
-		return nil, err
+		return nil, launchError(err, launchUnavailable)
 	}
 	views := (&plan{Overlay: s.EnvOverlay, SidecarOverlays: s.SidecarOverlays}).overlays()
 	var mounts, leases []*os.File
@@ -229,7 +240,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if err != nil {
 		exitR.Close()
 		g.close()
-		return nil, fmt.Errorf("runtime: start supervisor: %w", err)
+		return nil, launchError(fmt.Errorf("runtime: start supervisor: %w", err), launchUnavailable)
 	}
 	for _, mount := range mounts {
 		_ = mount.Close()
@@ -318,6 +329,9 @@ func waitForOverlayAttachment(ctx context.Context, pipe *os.File) (io.ReadCloser
 		}
 		if rec.DiskFull {
 			return nil, fmt.Errorf("runtime: overlay launch setup: %w", syscall.ENOSPC)
+		}
+		if cause := launchCause(rec.Resource); cause != nil {
+			return nil, &contract.CauseError{Cause: *cause, Err: errors.New(rec.Cause)}
 		}
 		return nil, fmt.Errorf("runtime: overlay launch setup: %s", rec.Cause)
 	}
