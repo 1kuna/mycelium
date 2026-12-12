@@ -145,26 +145,35 @@ const (
 	replica
 )
 
-func open(path string, clock contract.Clock, role databaseRole) (*DB, error) {
+func sqlitePath(path string) (string, error) {
 	if filepath.VolumeName(path) != "" {
 		abs, err := filepath.Abs(path)
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 		path = filepath.ToSlash(abs)
 		if !strings.HasPrefix(path, "/") {
 			path = "/" + path // SQLite expects file:///C:/..., not file://C:...
 		}
 	}
-	dsn := func(query string) string {
-		u := url.URL{Scheme: "file", Path: path, RawQuery: query + "&_pragma=busy_timeout(10000)"}
-		return u.String()
+	return path, nil
+}
+
+func sqliteDSN(path, query string) string {
+	u := url.URL{Scheme: "file", Path: path, RawQuery: query + "&_pragma=busy_timeout(10000)"}
+	return u.String()
+}
+
+func open(path string, clock contract.Clock, role databaseRole) (*DB, error) {
+	path, err := sqlitePath(path)
+	if err != nil {
+		return nil, err
 	}
 	mode := "rwc"
 	if role != standalone {
 		mode = "rw"
 	}
-	w, err := sql.Open("sqlite", dsn("mode="+mode+"&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"))
+	w, err := sql.Open("sqlite", sqliteDSN(path, "mode="+mode+"&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"))
 	if err != nil {
 		return nil, err
 	}
@@ -186,7 +195,7 @@ func open(path string, clock contract.Clock, role databaseRole) (*DB, error) {
 			}
 		}
 	}
-	r, err := sql.Open("sqlite", dsn("mode=ro&_pragma=query_only(1)"))
+	r, err := sql.Open("sqlite", sqliteDSN(path, "mode=ro&_pragma=query_only(1)"))
 	if err != nil {
 		w.Close()
 		return nil, err
