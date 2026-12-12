@@ -17,11 +17,13 @@ import (
 	goruntime "runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
+	"mycelium/v7/localfs"
 	"mycelium/v7/runtime"
 )
 
@@ -263,30 +265,15 @@ func TestIsolatedBuildPreservesVerificationCancellation(t *testing.T) {
 	}
 }
 
-type canceledCopyAdmission struct {
-	contract.Sweeper
-	cancel context.CancelFunc
-	calls  int
-}
-
-func (s *canceledCopyAdmission) Need(context.Context, string, uint64) error {
-	s.calls++
-	if s.calls == 2 {
-		s.cancel()
-	}
-	return nil
-}
-
 func TestIsolatedBuildPreservesPublicationCancellation(t *testing.T) {
 	if reason := buildVolumeDependencyProblem(); reason != "" {
 		t.Skip(reason)
 	}
 	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
 	for _, tc := range []struct {
-		name            string
-		detach, publish bool
+		name    string
+		publish bool
 	}{
-		{name: "detach canceled", detach: true},
 		{name: "publisher killed"},
 		{name: "rename committed", publish: true},
 	} {
@@ -304,16 +291,12 @@ func TestIsolatedBuildPreservesPublicationCancellation(t *testing.T) {
 			r.Key = isolatedImageKey(r, "fixture")
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			if tc.detach {
-				c.sweep = &canceledCopyAdmission{cancel: cancel}
-			} else {
-				c.publish = func(_ context.Context, _ string, rename func() error) error {
-					cancel()
-					if tc.publish {
-						return rename()
-					}
-					return errors.New("signal: killed")
+			c.publish = func(_ context.Context, _ string, rename func() error) error {
+				cancel()
+				if tc.publish {
+					return rename()
 				}
+				return errors.New("signal: killed")
 			}
 			_, err := c.buildIsolated(ctx, contract.EnvRequest{Recipe: r}, io.Discard)
 			if ctx.Err() == nil || err != context.Canceled {
@@ -391,6 +374,107 @@ func TestIsolatedBuildRetriesWithMeasuredDisk(t *testing.T) {
 	p, err := os.Stat(filepath.Join(c.envDir(r.Key), "venv", "payload"))
 	if err != nil || p.Size() != payloadBytes {
 		t.Fatalf("retry did not publish full payload: %v, %v", p, err)
+	}
+}
+
+func TestIsolatedBuildGrowsAfterStagingFills(t *testing.T) {
+	if reason := buildVolumeDependencyProblem(); reason != "" {
+		t.Skip(reason)
+	}
+	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+	runner := &stepRunner{}
+	runner.install = func(spec contract.ProcessSpec) error {
+		f, err := os.Create(filepath.Join(spec.Workdir, "installer-scratch"))
+		if err != nil {
+			return err
+		}
+		_, err = io.CopyN(f, zeroes{}, 1100<<20)
+		if err = errors.Join(err, f.Close()); errors.Is(err, syscall.ENOSPC) {
+			runner.fail = true
+			fmt.Fprintln(spec.Logs, "No space left on device")
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		runner.fail = false
+		venv := spec.Env["UV_PROJECT_ENVIRONMENT"]
+		if err := os.Rename(filepath.Join(spec.Workdir, "venv"), venv); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(venv, "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
+	}
+	c := newCacheAt(t.TempDir(), nil, runner, contract.SystemClock{})
+	c.stagingBytes = 2 << 30
+	r := sourceLockFixture(t, "registry")
+	selectIsolatedRecipe(&r, "fixture")
+	r = r.SelectImage()
+	req := contract.EnvRequest{Recipe: r}
+	_, err := c.preparePublic(t.Context(), req)
+	var failure *contract.CauseError
+	if !errors.As(err, &failure) || failure.Cause.DetailCode != contract.BuildDiagnosticDiskLimit ||
+		failure.Cause.Class != contract.BuildReservationGrew {
+		t.Fatalf("full staging did not request a larger reservation: %v", err)
+	}
+	got := c.measuredBytes(r.Key)
+	act, err := c.preparePublic(t.Context(), req)
+	if err != nil {
+		t.Fatalf("build needed another corrective retry after reserving %d staging bytes: %v", got, err)
+	}
+	c.Release(act.Key)
+	if got != c.stagingBytes {
+		t.Fatalf("first overflow reserved %d staging bytes, want %d", got, c.stagingBytes)
+	}
+}
+
+type zeroes struct{}
+
+func (zeroes) Read(b []byte) (int, error) {
+	clear(b)
+	return len(b), nil
+}
+
+func TestIsolatedBuildHoldsDiskHeadroomDuringInstaller(t *testing.T) {
+	if reason := buildVolumeDependencyProblem(); reason != "" {
+		t.Skip(reason)
+	}
+	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+	root := t.TempDir()
+	sweep := files.NewSweeper()
+	c := newCacheAt(root, sweep, &stepRunner{}, contract.SystemClock{})
+	r := sourceLockFixture(t, "registry")
+	selectIsolatedRecipe(&r, "fixture")
+	r = r.SelectImage()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var probeErr error
+	var competing uint64
+	_, err := c.buildIsolated(ctx, contract.EnvRequest{Recipe: r, BuildRunning: func(running bool) {
+		if !running {
+			cancel()
+			return
+		}
+		free, total, err := localfs.Usage(root)
+		if err != nil {
+			probeErr = err
+			return
+		}
+		const spare = 256 << 20
+		if free <= files.Floor(total)+spare {
+			probeErr = fmt.Errorf("fixture lacks headroom after mount: %d bytes free", free)
+			return
+		}
+		competing = free - files.Floor(total) - spare
+		probeErr = sweep.Need(t.Context(), root, competing)
+	}}, io.Discard)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("build fixture did not reach the installer: %v", err)
+	}
+	if !errors.Is(probeErr, files.ErrNoRoom) {
+		t.Fatalf("competing %d-byte admission should have been refused during staging: %v", competing, probeErr)
+	}
+	if err := sweep.Need(t.Context(), root, competing); err != nil {
+		t.Fatalf("canceled build did not release the headroom: %v", err)
 	}
 }
 

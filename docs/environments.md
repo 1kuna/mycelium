@@ -82,11 +82,16 @@ sizes recorded in `uv.lock`, including wheels for other platforms.
 The factor covers downloading, unpacking and building. Locks without sizes
 start with 1 GiB. Admission reserves room above the disk floor for the build
 volume and a verified copy of the same size. Each has a 16 GiB ceiling.
+The worker holds that room until the build and its staging cleanup finish,
+so competing admissions share the same disk budget.
 Status gives the required and available bytes when the build is waiting for
 disk. When a build outgrows its reservation, it reports `build_disk_limit`
-and retries with the measured size when the worker can increase the reservation.
-An installer that fills the volume before finishing only provides a lower
-bound, so the worker grows the next reservation from the observed usage.
+and retries when the worker can increase the reservation. A first complete
+image that is too large to publish gives the next build an exact copy
+requirement. If the installer fills the volume before finishing or a later
+measurement outgrows the reservation again, the worker grows the staging
+budget by at least four times, capped at 16 GiB. A build that hits the ceiling
+counts against the normal build retry budget.
 Linux uses bubblewrap and an ext4 backing
 file mounted with `fuse2fs`. The worker needs `mke2fs`, `fusermount3` and
 access to `/dev/fuse`. A missing tool such as `fuse2fs` appears by name in

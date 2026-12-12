@@ -24,6 +24,7 @@ import (
 
 	"github.com/pelletier/go-toml/v2"
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 	"mycelium/v7/localfs"
 )
 
@@ -296,9 +297,13 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	measured := c.measuredBytes(r.Key)
 	staging := min(c.stagingBytes, r.IsolatedStagingBytes(measured))
 	if c.sweep != nil {
-		if err := c.sweep.Need(ctx, c.root, 2*staging); err != nil {
+		release, err := c.sweep.Reserve(ctx, c.root, 2*staging)
+		if err != nil {
 			return marker{}, err
 		}
+		// Release after staging cleanup. Any backing file left for recovery
+		// already occupies disk and the installer cannot write outside it.
+		defer release()
 	}
 	installer, err := c.isolatedUV(ctx)
 	if err != nil {
@@ -387,9 +392,9 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		var failure *contract.CauseError
 		if errors.As(err, &failure) && failure.Cause.DetailCode == contract.BuildDiagnosticDiskLimit {
 			if free, _, statErr := localfs.Usage(volume); statErr == nil && free < staging/8 {
-				// An interrupted install only gives a lower bound. Grow
-				// from the observed usage with room for the write that failed.
-				return marker{}, c.recordDiskOverage(r.Key, staging, 2*(staging-free), err)
+				// A full staging volume only gives a lower bound. Grow
+				// geometrically so each corrective build covers more ground.
+				return marker{}, c.recordDiskOverage(r.Key, staging, 4*staging, err)
 			}
 		}
 		return marker{}, err
@@ -410,7 +415,13 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		return marker{}, err
 	}
 	if copyBytes > staging {
-		return marker{}, c.recordDiskOverage(r.Key, staging, copyBytes, errIsolatedImageBudget)
+		next := copyBytes
+		if measured != 0 {
+			// A first complete image gives an exact copy requirement.
+			// Keep further corrections bounded even if successive builds grow.
+			next = max(next, 4*staging)
+		}
+		return marker{}, c.recordDiskOverage(r.Key, staging, next, errIsolatedImageBudget)
 	}
 	free, _, err := localfs.Usage(volume)
 	if err != nil {
@@ -418,8 +429,14 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	}
 	used := staging - min(staging, free)
 	if c.sweep != nil {
-		if err := c.sweep.Need(ctx, c.root, copyBytes); err != nil {
+		// Recheck physical room in case something outside the sweeper wrote
+		// to the volume. The verified copy is already covered by our hold.
+		free, total, err := localfs.Usage(c.root)
+		if err != nil {
 			return marker{}, err
+		}
+		if free < files.Floor(total)+copyBytes {
+			return marker{}, files.ErrNoRoom
 		}
 	}
 	publish := filepath.Join(stage, "publish")

@@ -207,12 +207,12 @@ type buildAdmission struct {
 
 func (*buildAdmission) Register(contract.Evictable) {}
 
-func (s *buildAdmission) Need(_ context.Context, _ string, want uint64) error {
+func (s *buildAdmission) Reserve(_ context.Context, _ string, want uint64) (func(), error) {
 	if s.first == 0 {
 		s.first = want
 	}
 	s.want = want
-	return s.err
+	return func() {}, s.err
 }
 
 func TestColdIsolatedImageReservesStagingRoom(t *testing.T) {
@@ -238,6 +238,26 @@ func TestColdIsolatedImageReservesStagingRoom(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(6 << 30)
+}
+
+func TestIsolatedStagingCeilingStopsCorrectiveRetries(t *testing.T) {
+	c := newCacheAt(t.TempDir(), nil, nil, nil)
+	const key = "fixture"
+	staging := uint64(512 << 20)
+	for _, want := range []uint64{2 << 30, 8 << 30, contract.EnvironmentBuildStagingBytes} {
+		err := c.recordDiskOverage(key, staging, 4*staging, errIsolatedImageBudget)
+		var failure *contract.CauseError
+		if !errors.As(err, &failure) || failure.Cause.Class != contract.BuildReservationGrew || c.measuredBytes(key) != want {
+			t.Fatalf("staging %d should grow to %d: measured %d, error %v", staging, want, c.measuredBytes(key), err)
+		}
+		staging = want
+	}
+	err := c.recordDiskOverage(key, staging, 4*staging, errIsolatedImageBudget)
+	var failure *contract.CauseError
+	if !errors.As(err, &failure) || failure.Cause.DetailCode != contract.BuildDiagnosticDiskLimit ||
+		failure.Cause.Class == contract.BuildReservationGrew || c.measuredBytes(key) != staging {
+		t.Fatalf("ceiling should count as a disk limit failure: measured %d, error %v", c.measuredBytes(key), err)
+	}
 }
 
 func TestEvictedIsolatedImageRequiresPrewarm(t *testing.T) {

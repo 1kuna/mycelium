@@ -260,9 +260,10 @@ type Staged struct {
 // above the disk floor (MY-58).
 type Sweeper interface {
 	Register(e Evictable)
-	Need(ctx context.Context, path string, bytes uint64) error // path: any path on the volume
-	Trim(ctx context.Context, path string, all bool) error     // restore cache headroom, or reclaim all idle entries
-	SetNeeded(needed map[string]string)                        // CheckinReply.Needed: protected cache keys
+	Need(ctx context.Context, path string, bytes uint64) error                          // path: any path on the volume
+	Reserve(ctx context.Context, path string, bytes uint64) (release func(), err error) // hold headroom for an in-flight write
+	Trim(ctx context.Context, path string, all bool) error                              // restore cache headroom, or reclaim all idle entries
+	SetNeeded(needed map[string]string)                                                 // CheckinReply.Needed: protected cache keys
 }
 
 type Evictable interface {
