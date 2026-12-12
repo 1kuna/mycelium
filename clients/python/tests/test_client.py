@@ -1116,6 +1116,12 @@ class ClientIdentityTests(unittest.TestCase):
         for n in [0, True, 257]:
             with self.assertRaises(ValueError):
                 client.submit(job, replicas=n)
+        with patch.object(client, "_call", return_value={"id": "queued"}) as call:
+            client.submit(job, replicas=2, queue_replicas=True)
+            self.assertEqual(call.call_args.args[:2], ("POST", "/api/jobs/replicas/queue"))
+            self.assertEqual(call.call_args.args[2], json.loads(requests[0].data))
+        with self.assertRaises(ValueError):
+            client.submit(job, queue_replicas=True)
 
     def test_keyed_notify_submission_preserves_binding_across_endpoints(self):
         first, second = "https://first.invalid", "https://second.invalid"

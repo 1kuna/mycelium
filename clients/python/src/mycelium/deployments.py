@@ -13,7 +13,7 @@ from aiohttp import web
 
 from .client import APIError, ReplicaCapacityError
 from .gguf import MAX_SLOTS, Model, Refusal, TARGETS, capacity, measured, memory, plan, project
-from .serving import Gateway, PoolState, admit, answer, authorize, environment_files, error, recipe, restore, stage
+from .serving import Gateway, PoolState, admit, answer, authorize, environment_files, error, restore, stage
 
 
 def demand(body, *, deploy=False):
@@ -55,6 +55,29 @@ class Deployment:
         results = await asyncio.gather(*(pool.release() for pool in self.pools), return_exceptions=True)
         if any(isinstance(result, BaseException) for result in results):
             raise Refusal(503, "release_pending", "release unconfirmed, retry replicas=0")
+
+    async def reserve(self, unit, count):
+        # Existing backend-specific copies count toward the target. Queue
+        # new demand on the configured primary recipe across all its targets.
+        for pool in self.pools:
+            await pool.remove_finished()
+            if pool.releasing:
+                raise Refusal(503, "release_pending", "release unconfirmed, retry replicas=0")
+        targets = []
+        for pool in self.pools:
+            keep = min(count, pool.requested) if unit == "replicas" else pool.requested
+            targets.append(keep)
+            count -= keep * (pool.slots if unit == "slots" else 1)
+        if count > 0:
+            targets[0] += math.ceil(count / self.pools[0].slots) if unit == "slots" else count
+        for pool, target in zip(self.pools, targets):
+            if not target:
+                await pool.release()
+                continue
+            job = pool.job
+            if target != pool.requested and (pool.live() or pool.state.high_water):
+                job, _ = await measured_copy(pool)
+            await pool.reserve(target, job)
 
     async def resize(self, unit, count, deadline=None):
         if count == 0:
@@ -135,7 +158,7 @@ def check_room(batch, machines, targets):
                       required_device_mib=batch[1], required_host_mib=batch[2])
 
 
-async def next_copy(pool, deadline):
+async def measured_copy(pool):
     needs = pool.job["needs"]
     batch = (pool.slots, math.ceil(needs["memory_gb"] * 1024),
              max(1, math.ceil(needs.get("host_memory_gb", 0) * 1024)))
@@ -149,6 +172,14 @@ async def next_copy(pool, deadline):
     if state.high_water:
         state.save()
         batch = project(batch, batch, state.high_water)
+    job = dict(pool.job, needs=dict(needs, memory_gb=batch[1] / 1024, host_memory_gb=batch[2] / 1024))
+    return job, batch
+
+
+async def next_copy(pool, deadline):
+    job, batch = await measured_copy(pool)
+    needs = job["needs"]
+    state = pool.state
     last = (state.deployment or {}).get("last_probe")
     machines = await machines_after(pool.client, last, deadline)
     fits = 0
@@ -157,7 +188,6 @@ async def next_copy(pool, deadline):
         floor = math.ceil(needs.get("min_host_memory_gb", 0) * 1024)
         host = max(batch[2], floor - device if cards is None else floor)
         fits += capacity((pool.slots, device, host), [(ram, cards)])
-    job = dict(pool.job, needs=dict(needs, memory_gb=batch[1] / 1024, host_memory_gb=batch[2] / 1024))
     return job, fits
 
 
@@ -188,7 +218,7 @@ async def probe(client, state, job, deadline):
     except ReplicaCapacityError as exc:
         raise Refusal(409, exc.code, exc.reason) from exc
     finally:
-        await asyncio.to_thread(state.recover, client, None)
+        await asyncio.to_thread(state.recover, client)
 
 
 async def measure(client, args, state, targets, slots, deadline):
@@ -247,9 +277,8 @@ async def engine(client, args, token, state, targets):
     spec = state.deployment
     alias, width = spec["model"], spec["batch"][0]
     job = await engine_job(client, args, state, targets, spec["batch"])
-    await asyncio.to_thread(state.recover, client, recipe(job, alias, width))
     pool = Gateway(client, job, alias, token, state, width, args.startup_timeout)
-    await pool.remove_finished()
+    await pool.restore_sets()
     return Deployment(spec["context"], [pool])
 
 
@@ -289,7 +318,7 @@ class Deployments:
 
     async def shutdown(self, app):
         async with self.lock:
-            await asyncio.gather(*(group.release() for group in self.aliases.values()))
+            await asyncio.gather(*(pool.shutdown(app) for group in self.aliases.values() for pool in group.pools))
 
     async def connect(self, request):
         header = request.headers.get("Authorization", "").encode()
@@ -338,7 +367,7 @@ class Deployments:
             else:
                 path = self.directory / (hashlib.sha256(model.model.encode()).hexdigest() + ".json")
                 state = PoolState(path, self.client, self.project)
-                await asyncio.to_thread(state.recover, self.client, state.recipe)
+                await asyncio.to_thread(state.recover, self.client)
                 slots = min(count, MAX_SLOTS) if unit == "slots" else 1
                 identity = {"model": model.model, "context": model.context, "snapshot": snapshot,
                             "targets": self.targets, "slots": slots,
@@ -365,13 +394,18 @@ class Deployments:
     async def scale(self, request):
         body = await self.read(request)
         unit, count = demand(body)
-        if body.keys() != {"model"}:
+        queue = body.pop("queue", False)
+        if type(queue) is not bool or body.keys() != {"model"}:
             raise Refusal(400, "invalid_count", "supply a model and count")
         async with self.lock:
             group = self.lookup(body["model"])
-            await group.resize(unit, count)
+            if queue and count:
+                await group.reserve(unit, count)
+            else:
+                await group.resize(unit, count)
             self.forget_empty(body["model"], group)
-            return web.json_response(group.status())
+            status = group.status()
+            return web.json_response(status, status=202 if queue and status[unit] < count else 200)
 
     async def chat(self, request):
         body = await self.read(request)
@@ -398,7 +432,7 @@ async def restore_deployments(client, args, token):
     server = Deployments(client, args, token, pools)
     for path in server.directory.glob("*.json"):
         state = PoolState(path, client, server.project)
-        await asyncio.to_thread(state.recover, client, state.recipe)
+        await asyncio.to_thread(state.recover, client)
         if state.keys:
             group = await engine(client, args, token, state, server.targets)
             name = state.deployment["model"]

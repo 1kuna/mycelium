@@ -31,13 +31,14 @@ def error(status, message, **details):
 
 
 class PoolState:
-    """A key is durable before submit. Only fully ready sets survive a crash."""
+    """Journal each submit before sending it and each release before cancelling."""
 
     def __init__(self, path, client, project):
         self.path = path
         self.owner = [client.url, project]
         self.deployment = None
         self.high_water = {}
+        self.persistent = False
         if path.exists():
             saved = json.loads(path.read_bytes())
             if saved["owner"] != self.owner:
@@ -47,6 +48,7 @@ class PoolState:
             self.relay_key = saved["relay_key"]
             self.deployment = saved.get("deployment")
             self.high_water = saved.get("high_water", {})
+            self.persistent = saved.get("persistent", False)
         else:
             self.keys = {}
             self.recipe = None
@@ -57,23 +59,21 @@ class PoolState:
             "owner": self.owner, "recipe": self.recipe, "keys": self.keys, "relay_key": self.relay_key,
             "deployment": self.deployment,
             "high_water": self.high_water,
+            "persistent": self.persistent,
         }).encode())
 
     def forget(self, key):
         del self.keys[key]
         self.save()
 
-    def recover(self, client, recipe):
+    def recover(self, client):
         # None means the submit may have committed, or a release was in
         # progress. Cancellation by key also fences a late submit.
         for key, children in list(self.keys.items()):
-            if children and self.recipe == recipe:
+            if children:
                 continue
             client.cancel_submission(self.owner[1], key)
             self.forget(key)
-        if self.recipe != recipe:
-            self.high_water = {}
-        self.recipe = recipe
 
 
 async def admit(client, job, replicas, deadline):
@@ -296,10 +296,14 @@ class Gateway:
     async def release(self):
         # Record the whole release before issuing its first queue operation.
         keys = self.sets.keys() | self.releasing
-        if not keys:
+        if not keys and not self.state.persistent:
             return
+        self.state.persistent = False
         self.state.keys = dict.fromkeys(keys)
         self.state.save()
+        await self.stop_sets(keys)
+
+    async def stop_sets(self, keys):
         results = await asyncio.gather(*(self.stop(key) for key in keys), return_exceptions=True)
         for result in results:
             if isinstance(result, BaseException):
@@ -307,10 +311,16 @@ class Gateway:
 
     async def shutdown(self, app):
         async with self.admission:
-            await self.release()
+            if self.state.persistent:
+                await asyncio.gather(*(replica.ws.close() for replica in list(self.connected.values())))
+            else:
+                await self.release()
 
     async def scale(self, request):
         body = await self.read(request)
+        queue = body.pop("queue", False)
+        if type(queue) is not bool:
+            return error(400, "queue must be a boolean")
         if set(body) == {"model", "agents"} and type(body["agents"]) is int and body["agents"] > 0:
             count = (body["agents"] + self.slots - 1) // self.slots
         elif set(body) == {"model", "replicas"}:
@@ -323,9 +333,14 @@ class Gateway:
             if count == 0:
                 await self.release()
             else:
-                failure = await self.grow(count)
+                failure = await self.grow(count, queue=queue)
                 if failure is not None:
                     return failure
+            if queue:
+                ready = len(self.live())
+                return web.json_response({"model": self.model, "requested_replicas": count,
+                                          "replicas": ready, "slots": ready * self.slots},
+                                         status=202 if ready < count else 200)
             return web.json_response({"model": self.model, "replicas": count, "slots": count * self.slots})
 
     async def remove_finished(self):
@@ -348,47 +363,32 @@ class Gateway:
                 del self.state.keys[key]
         self.state.save()
 
-    async def grow(self, count, *, publish=True, job=None, deadline=None):
+    async def grow(self, count, *, publish=True, job=None, deadline=None, queue=False):
         if self.releasing:
             return error(503, "release unconfirmed, retry replicas=0", available=len(self.live()))
         try:
             await self.remove_finished()
         except REQUEST_ERRORS:
             return error(503, "queue unavailable while checking replicas", available=len(self.live()))
-        have = len(self.live())
-        if have != self.requested:
+        have = self.requested if queue else len(self.live())
+        if not queue and have != self.requested:
             return error(409, "a replica is draining or reloading", available=have)
-        if count == have:
-            return None
-        if count < have:
+        if count < have and not queue:
             return error(409, "release the current set with replicas=0 before shrinking", available=have)
-        key = "serve-" + secrets.token_hex(16)
-        self.state.keys[key] = None
-        self.state.save()
-        self.submitted.clear()
         try:
-            parent = await admit(self.client, dict(job or self.job, submission_key=key),
-                                 count - have, deadline or 0)
-            self.sets[key] = parent["fan_out"]["children"]
+            if queue:
+                await self.reserve(count, job or self.job)
+                return None
+            if count == have:
+                return None
+            key = await self.submit_set(job or self.job, count - have, deadline=deadline)
         except ReplicaCapacityError as exc:
-            self.state.forget(key)
             message = f"{have} already serving. {exc.reason}" if have else exc.reason
             return error(409, message, code=exc.code, available=have + exc.available)
-        except asyncio.CancelledError:
-            # Key cancellation fences the submit even if its thread is still running.
-            await self.stop(key)
-            raise
         except APIError as exc:
-            if exc.status >= 500:
-                await self.stop(key)
-            else:
-                self.state.forget(key)
             return error(exc.status, "queue rejected the replica request", code=exc.code)
         except (OSError, RuntimeError):
-            await self.stop(key)
-            return error(503, "queue unavailable during startup", available=have)
-        finally:
-            self.submitted.set()
+            return error(503, "queue unavailable during startup", available=len(self.live()))
         try:
             timeout = self.startup if deadline is None else deadline - asyncio.get_running_loop().time()
             await asyncio.wait_for(self.ready(), timeout=timeout)
@@ -401,6 +401,66 @@ class Gateway:
         if publish:
             self.publish(key)
         return None
+
+    async def submit_set(self, job, count, *, queue=False, deadline=None):
+        key = "serve-" + secrets.token_hex(16)
+        self.state.keys[key] = None
+        self.state.save()
+        self.submitted.clear()
+        try:
+            spec = dict(job, submission_key=key)
+            if queue:
+                parent = await asyncio.to_thread(self.client.submit, spec, replicas=count, queue_replicas=True)
+            else:
+                parent = await admit(self.client, spec, count, deadline or 0)
+            self.sets[key] = parent["fan_out"]["children"]
+            return key
+        except APIError as exc:
+            if exc.status >= 500:
+                await self.stop(key)
+            else:
+                self.state.forget(key)
+            raise
+        except (asyncio.CancelledError, OSError, RuntimeError):
+            # Key cancellation fences the submit even if its thread is still running.
+            await self.stop(key)
+            raise
+        finally:
+            self.submitted.set()
+
+    async def reserve(self, count, job, *, replacement=None):
+        # Keep whole sets when shrinking. Queue any missing copies before
+        # releasing even one parent, including on a change of engine recipe.
+        retire = []
+        for key, children in self.sets.items():
+            if replacement is None and len(children) <= count:
+                count -= len(children)
+            else:
+                retire.append(key)
+        new = await self.submit_set(job, count, queue=True) if count else None
+        # One atomic journal change decides which side survives a crash.
+        if replacement is not None:
+            self.state.recipe = replacement
+            self.state.high_water = {}
+        self.state.persistent = True
+        for key in retire:
+            self.state.keys[key] = None
+        if new:
+            self.publish(new)
+        else:
+            self.state.save()
+        if retire:
+            await self.stop_sets(retire)
+
+    async def restore_sets(self):
+        await self.remove_finished()
+        current = recipe(self.job, self.model, self.slots)
+        if current != self.state.recipe:
+            if self.requested:
+                await self.reserve(self.requested, self.job, replacement=current)
+            else:
+                self.state.recipe = current
+                self.state.high_water = {}
 
     def publish(self, key):
         self.state.keys[key] = self.sets[key]
@@ -485,11 +545,10 @@ async def restore(client, args, token):
     while True:
         try:
             # Finish interrupted releases even if a changed input can't be staged.
-            await asyncio.to_thread(state.recover, client, state.recipe)
+            await asyncio.to_thread(state.recover, client)
             job = await asyncio.to_thread(prepare, client, args.job, args.origin, args.cert, state.relay_key)
-            await asyncio.to_thread(state.recover, client, recipe(job, args.model, args.slots))
             gateway = Gateway(client, job, args.model, token, state, args.slots, args.startup_timeout)
-            await gateway.remove_finished()
+            await gateway.restore_sets()
             return gateway
         except REQUEST_ERRORS as exc:
             if not Client._retryable(exc, "keyed"):

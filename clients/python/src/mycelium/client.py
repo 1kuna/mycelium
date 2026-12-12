@@ -44,6 +44,7 @@ TERMINAL = {"succeeded", "failed", "cancelled"}
 _READER_ORIGINS = {"job_spec", "extension"}
 _NOTIFY_SUBMIT_PATH = "/api/jobs/notify"
 _REPLICA_SUBMIT_PATH = "/api/jobs/replicas"
+_REPLICA_QUEUE_PATH = "/api/jobs/replicas/queue"
 QUEUE_RETRY_WINDOW = 120.0
 
 
@@ -596,7 +597,8 @@ class Client:
         retry_read = retry and (replay_safe or method in {"GET", "HEAD"})
         replay_safe = replay_safe or method == "POST" and (
             path in {"/api/wait", "/api/resolve", "/api/files/preflight", "/api/extensions"}
-            or path in {"/api/jobs", _NOTIFY_SUBMIT_PATH, _REPLICA_SUBMIT_PATH} and bool(body and body.get("submission_key")))
+            or path in {"/api/jobs", _NOTIFY_SUBMIT_PATH, _REPLICA_SUBMIT_PATH, _REPLICA_QUEUE_PATH}
+            and bool(body and body.get("submission_key")))
         def attempt(remaining: float | None) -> Any:
             def run() -> Any:
                 with self._open_request(request, timeout=remaining, replay_safe=replay_safe) as response:
@@ -687,20 +689,25 @@ class Client:
         return True
 
     def submit(self, job: Mapping[str, Any] | str | Path, *, timeout: float | None = None,
-               notify: str | None = None, replicas: int | None = None) -> dict[str, Any]:
+               notify: str | None = None, replicas: int | None = None,
+               queue_replicas: bool = False) -> dict[str, Any]:
         """Submit a mapping, YAML text, or a pathlib.Path to a YAML file.
 
         notify names a registered completion receiver for the job's project.
         replicas requests immediate, all-or-nothing admission of that many
-        copies of a keyed preemptible interactive job.
+        copies of a keyed preemptible interactive job. With queue_replicas=True
+        the copies wait in rank order and can start independently.
 
         after={"job": parent_id, "outputs": {local: "KEY/OUTPUT_NAME"}}
         waits for the whole fan-out parent. Set after.piece for early single-piece
         readiness on an ordinary job. fan_out may accompany the whole-parent form.
         """
         if not isinstance(job, Mapping):
-            return self.submit_yaml(job, timeout=timeout, notify=notify, replicas=replicas)
+            return self.submit_yaml(job, timeout=timeout, notify=notify, replicas=replicas,
+                                    queue_replicas=queue_replicas)
         spec = _normalize(job)
+        if type(queue_replicas) is not bool or (queue_replicas and replicas is None):
+            raise ValueError("queue_replicas requires a boolean and a replica count")
         if replicas is not None:
             if type(replicas) is not int or not 1 <= replicas <= 256 or not spec.get("submission_key"):
                 raise ValueError("replicas requires an integer from 1 to 256 and a submission_key")
@@ -714,6 +721,8 @@ class Client:
         budget = self.timeout if timeout is None else timeout
         end = None if budget is None else self._clock.monotonic() + budget
         def attempt(remaining):
+            if queue_replicas:
+                return self._call("POST", _REPLICA_QUEUE_PATH, spec, timeout=remaining, retry=False)
             if replicas is not None:
                 try:
                     return self._call("POST", _REPLICA_SUBMIT_PATH, spec, timeout=remaining, retry=False)
@@ -741,7 +750,8 @@ class Client:
                              expired=lambda: TimeoutError("timed out submitting keyed job; retry the same key"))
 
     def submit_yaml(self, source: str | Path, *, timeout: float | None = None,
-                    notify: str | None = None, replicas: int | None = None) -> dict[str, Any]:
+                    notify: str | None = None, replicas: int | None = None,
+                    queue_replicas: bool = False) -> dict[str, Any]:
         """Load YAML safely. Pass Path for a file, str for YAML text."""
         try:
             import yaml
@@ -751,7 +761,8 @@ class Client:
         job = yaml.safe_load(text)
         if not isinstance(job, Mapping):
             raise ValueError("job YAML must contain one mapping")
-        return self.submit({**job, "authoring_origin": "job_spec"}, timeout=timeout, notify=notify, replicas=replicas)
+        return self.submit({**job, "authoring_origin": "job_spec"}, timeout=timeout, notify=notify,
+                           replicas=replicas, queue_replicas=queue_replicas)
 
     def submit_and_wait(self, job: Mapping[str, Any], *, timeout: float | None = None,
                         notify: str | None = None) -> dict[str, Any]:
