@@ -305,12 +305,16 @@ dependencies = [{name = "fixture"}]
 }
 
 func fixtureWheel(t *testing.T, name string) []byte {
+	return fixtureWheelWithMain(t, name, "print(__version__)")
+}
+
+func fixtureWheelWithMain(t *testing.T, name, main string) []byte {
 	t.Helper()
 	var data bytes.Buffer
 	z := zip.NewWriter(&data)
 	dist := name + "-1.0.dist-info/"
 	files := map[string]string{
-		name + "/__init__.py":     "__version__ = '1.0'\ndef main():\n    print(__version__)\n",
+		name + "/__init__.py":     "__version__ = '1.0'\ndef main():\n    " + main + "\n",
 		dist + "METADATA":         fmt.Sprintf("Metadata-Version: 2.1\nName: %s\nVersion: 1.0\n", name),
 		dist + "WHEEL":            "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
 		dist + "entry_points.txt": "[console_scripts]\n" + name + " = " + name + ":main\n",
@@ -418,7 +422,13 @@ func TestPublicRequirementPinsUseUV(t *testing.T) {
 		{"direct pin", "fixture @ " + source + "#sha256=" + digest, true},
 		{"registry pin", "fixture==1.0 --hash=sha256:" + digest, true},
 		{"different hash", "fixture @ " + source + " --hash=sha256:" + strings.Repeat("0", 64), false},
-		{"unpinned registry", "fixture==1.0", false},
+		{"broker supplies missing hash", "fixture==1.0", true},
+		{"different version", "fixture==2.0", false},
+		{"unresolved registry pin", "missing==1.0", false},
+		{"wrong authored registry hash", "fixture==1.0 \\\n --hash=sha256:" + strings.Repeat("0", 64), false},
+		{"mixed duplicate with wrong hash", "fixture==1.0 --hash=sha256:" + strings.Repeat("0", 64) + "\nfixture==1.0", false},
+		{"comment cannot hide a hash", "# comment \\\nfixture==1.0 --hash=sha256:" + strings.Repeat("0", 64) + "\nfixture==1.0", false},
+		{"bare CR after comment", "# comment\rfixture==1.0 --hash=sha256:" + strings.Repeat("0", 64) + "\rfixture==1.0\r", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			stage := t.TempDir()

@@ -15,7 +15,7 @@ import (
 
 var (
 	publicPython       = regexp.MustCompile(`^[0-9]+\.[0-9]+(\.[0-9]+)?$`)
-	pinnedRequirement  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*(\[[a-zA-Z0-9,._-]+\])?\s*==\s*[a-zA-Z0-9][a-zA-Z0-9.!+_-]*(\s*;[^@/\\-]*[a-zA-Z0-9'"_ )])?(\s+--hash=sha256:[a-fA-F0-9]{64})*$`)
+	pinnedRequirement  = regexp.MustCompile(`^([a-zA-Z0-9][a-zA-Z0-9._-]*)(\[[a-zA-Z0-9,._-]+\])?\s*==\s*[a-zA-Z0-9][a-zA-Z0-9.!+_-]*(\s*;[^@/\\-]*[a-zA-Z0-9'"_ )])?(\s+--hash=sha256:[a-fA-F0-9]{64})*$`)
 	wheelFilename      = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9._+!-]*\.whl$`)
 	githubReleaseWheel = regexp.MustCompile(`^/[^/]+/[^/]+/releases/download/[^/]+/[^/]+\.whl$`)
 	wheelDigest        = regexp.MustCompile(`^[a-fA-F0-9]{64}$`)

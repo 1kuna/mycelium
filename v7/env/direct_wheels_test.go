@@ -78,7 +78,7 @@ func TestDirectWheelCache(t *testing.T) {
 			clock := contract.NewFakeClock(time.Unix(1_000_000, 0))
 			c := newCacheWithClock(t.TempDir(), nil, nil, clock).public
 			scratch := t.TempDir()
-			f, err := c.openDirectWheel(t.Context(), wheel, scratch)
+			f, err := c.openDirectWheel(t.Context(), wheel, scratch, true)
 			if errors.Is(err, contract.ErrPublicEnvironment) != tc.permanent || (err == nil) != tc.success {
 				t.Fatalf("download: %v", err)
 			}
@@ -90,7 +90,7 @@ func TestDirectWheelCache(t *testing.T) {
 			} else {
 				f.Close()
 				clock.Advance(time.Hour)
-				f, err = c.openDirectWheel(t.Context(), wheel, scratch)
+				f, err = c.openDirectWheel(t.Context(), wheel, scratch, true)
 				if err != nil {
 					t.Fatal(err)
 				}
