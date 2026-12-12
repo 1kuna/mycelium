@@ -42,6 +42,10 @@ assert result["state"] == "succeeded", result.get("reason")
 client.download_results(job["id"], "accepted")  # verified {name: path}
 ```
 
+- `client.submit(job, replicas=2)` requests two identical copies of a keyed,
+  preemptible interactive job. Check both servers for readiness after the
+  grant. On a capacity refusal, `APIError.status` is 409 and
+  `json.loads(error.body)` gives `available` and `error`.
 - `client.status()` returns the compact view; `sections=`, `jobs="all"`,
   `project=` and `before=` page and filter it. `client.get(id)`,
   `client.list(project=...)` and `client.ledger(id)` read jobs.

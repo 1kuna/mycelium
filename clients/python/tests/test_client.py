@@ -1085,6 +1085,31 @@ if __name__ == "__main__":
 
 
 class ClientIdentityTests(unittest.TestCase):
+    def test_replica_admission_never_falls_back_to_queued_submission(self):
+        first, second = "https://first.invalid", "https://second.invalid"
+        client = Client(first + "," + second, "fixture", timeout=4)
+        requests = []
+
+        def respond(request, **kwargs):
+            requests.append(request)
+            if request.full_url.startswith(first):
+                raise HTTPError(request.full_url, 503, "fixture", {}, Reply(b"{}"))
+            body = b'{"code":"replica_capacity","available":1,"error":"production holds the device"}'
+            raise HTTPError(request.full_url, 409, "fixture", {}, Reply(body))
+
+        client._urlopen = respond
+        job = {"submission_key": "pool", "class": "interactive", "preemptible": True}
+        with self.assertRaises(APIError) as refused:
+            client.submit(job, replicas=2)
+        self.assertEqual(json.loads(refused.exception.body)["available"], 1)
+        self.assertEqual([r.full_url for r in requests], [url + "/api/jobs/replicas" for url in (first, second)])
+        self.assertEqual(requests[0].data, requests[1].data)
+        self.assertEqual(json.loads(requests[0].data)["fan_out"]["pieces"], [{"key": "0"}, {"key": "1"}])
+        self.assertNotIn("fan_out", job)
+        for n in [0, True, 257]:
+            with self.assertRaises(ValueError):
+                client.submit(job, replicas=n)
+
     def test_keyed_notify_submission_preserves_binding_across_endpoints(self):
         first, second = "https://first.invalid", "https://second.invalid"
         client = Client(first + "," + second, "fixture", timeout=4)
