@@ -258,6 +258,51 @@ func TestPreparedCancelPublishesOnlyAfterApply(t *testing.T) {
 		q.attempts[id].Stop.Cause != contract.StopCancel {
 		t.Fatal("installed cancellation differs from the committed decision")
 	}
+	var attempt store.Attempt
+	err = q.db.Read(func(tx *store.Tx) error {
+		_, err := tx.Get(store.Attempts, id, &attempt)
+		return err
+	})
+	if err != nil || attempt.Stop == nil || *attempt.Stop != *q.attempts[id].Stop {
+		t.Fatalf("durable stop differs from published attempt: %+v %v", attempt.Stop, err)
+	}
+}
+
+func TestLateStandaloneWriteFailureDoesNotPublish(t *testing.T) {
+	e := newEnv(t)
+	job := e.submit(spec("run"))
+	id := store.AttemptID(e.start("m1", "s1"))
+	q := e.q
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	base, revision := q.db.Seq(), q.jobs[job.ID].Revision
+	var notifications atomic.Int32
+	q.db.Subscribe(func(store.Commit) { notifications.Add(1) })
+	fault := errors.New("late write failure")
+	err := q.tx(func(w *txn) error {
+		q.cancel(w, w.job(job.ID), "cancel requested")
+		w.extra = append(w.extra, func(tx *store.Tx) error {
+			j, err := tx.Job(job.ID)
+			if err != nil || j == nil || j.CancelledAt == nil {
+				t.Fatalf("missing staged cancellation: %v", err)
+			}
+			var a store.Attempt
+			if _, err := tx.Get(store.Attempts, id, &a); err != nil || a.Stop == nil {
+				t.Fatalf("missing staged stop: %v", err)
+			}
+			return fault
+		})
+		return nil
+	})
+	if !errors.Is(err, fault) {
+		t.Fatalf("late write error: %v", err)
+	}
+	if q.jobs[job.ID].Revision != revision || q.jobs[job.ID].CancelledAt != nil || q.attempts[id].Stop != nil {
+		t.Fatal("failed standalone write changed live memory")
+	}
+	if q.db.Seq() != base || q.storedJob(job.ID).CancelledAt != nil || notifications.Load() != 0 {
+		t.Fatal("failed standalone write committed or notified subscribers")
+	}
 }
 
 func TestCancelRunningStaysPendingUntilExactRelease(t *testing.T) {
