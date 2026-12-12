@@ -249,7 +249,7 @@ func TestJournalBackupWhileWriting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = d.copySeed(t.Context(), "copy", dir, created, func() error {
+	err = d.copySeed(t.Context(), seedStage{dir, dir, "copy", path}, created, func() error {
 		steps++
 		if steps == 1 && runtime.GOOS != "windows" {
 			if err := os.Rename(root, root+".moved"); err != nil {

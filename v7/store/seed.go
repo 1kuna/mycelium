@@ -153,7 +153,7 @@ func (j *Journal) publishSeed(ctx context.Context, paths memberfs.Paths, link fu
 			err = errors.Join(err, d.movePin(id, nil))
 		}
 	}()
-	if err := d.copySeed(ctx, id, private, created, nil); err != nil {
+	if err := d.copySeed(ctx, stage, created, nil); err != nil {
 		return "", err
 	}
 	if err := checkStaged(); err != nil {
@@ -288,8 +288,8 @@ func (d *DB) checkPublication(dir *os.Root, id, path, directory string, publishe
 	return false, nil
 }
 
-func (d *DB) copySeed(ctx context.Context, id string, dir *os.Root, created os.FileInfo, afterStep func() error) error {
-	file, err := seedFileAt(dir, "seed.db")
+func (d *DB) copySeed(ctx context.Context, stage seedStage, created os.FileInfo, afterStep func() error) error {
+	file, err := seedFileAt(stage.private, "seed.db")
 	if err != nil {
 		return err
 	}
@@ -368,12 +368,16 @@ func (d *DB) copySeed(ctx context.Context, id string, dir *os.Root, created os.F
 	}
 	// This table belongs only to the staged copy. Commit it in the main
 	// file before the link makes the seed visible to the next coordinator.
-	if _, err := copy.ExecContext(ctx, `CREATE TABLE seed_pin(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-		pin TEXT NOT NULL CHECK(pin<>''), checksum BLOB NOT NULL)`); err != nil {
+	custody, err := memberfs.StagedCustody(stage.parent, stage.private, "seed", "seed.db", filepath.Base(stage.path), created)
+	if err != nil {
 		return err
 	}
-	sum := source.rolling.withPin(id)
-	if _, err := copy.ExecContext(ctx, "INSERT INTO seed_pin VALUES(1,?,?)", id, sum[:]); err != nil {
+	if _, err := copy.ExecContext(ctx, `CREATE TABLE seed_pin(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+		pin TEXT NOT NULL CHECK(pin<>''), checksum BLOB NOT NULL, custody TEXT NOT NULL)`); err != nil {
+		return err
+	}
+	sum := source.rolling.withPin(stage.id)
+	if _, err := copy.ExecContext(ctx, "INSERT INTO seed_pin VALUES(1,?,?,?)", stage.id, sum[:], custody); err != nil {
 		return err
 	}
 	if _, err := copy.ExecContext(ctx, fmt.Sprintf("PRAGMA application_id=%d", seedAppID)); err != nil {
@@ -383,13 +387,13 @@ func (d *DB) copySeed(ctx context.Context, id string, dir *os.Root, created os.F
 	if err != nil {
 		return err
 	}
-	if pin != id || staged.ordered != source.ordered {
+	if pin != stage.id || staged.ordered != source.ordered {
 		return errors.New("store: backup differs from source snapshot")
 	}
 	if err := copy.Close(); err != nil {
 		return err
 	}
-	return d.movePin(id, &base)
+	return d.movePin(stage.id, &base)
 }
 
 // SeedPin recovers a published seed's replay identity after a lost reply.

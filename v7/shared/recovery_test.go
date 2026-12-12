@@ -1,8 +1,10 @@
 package shared
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"fmt"
@@ -532,6 +534,121 @@ func TestQueueRejectsCopiedMember(t *testing.T) {
 	if r.node.boot != boot+1 {
 		t.Fatal("refusal changed the original member's boot counter")
 	}
+}
+
+func staleWALAlias(t *testing.T, path string) (alias string, original []byte) {
+	t.Helper()
+	// Save a real committed WAL frame, then checkpoint a newer
+	// version of the same page into the original database.
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA user_version=1"); err != nil {
+		t.Fatal(err)
+	}
+	wal, err := os.ReadFile(path + "-wal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec("PRAGMA user_version=2")
+	if err := errors.Join(err, db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	original, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias = filepath.Join(t.TempDir(), filepath.Base(path))
+	if err := os.Link(path, alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(alias+"-wal", wal, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Positive control on a disposable copy: the same WAL really
+	// does supersede the main file on a normal writable open.
+	control := filepath.Join(t.TempDir(), "control.db")
+	if err := os.WriteFile(control, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(control+"-wal", wal, 0600); err != nil {
+		t.Fatal(err)
+	}
+	check, err := sql.Open("sqlite", control)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var version int
+	err = check.QueryRow("PRAGMA user_version").Scan(&version)
+	if err := errors.Join(err, check.Close()); err != nil || version != 1 {
+		t.Fatalf("invalid stale WAL fixture: version=%d err=%v", version, err)
+	}
+	checkpointed, err := os.ReadFile(control)
+	if err != nil || bytes.Equal(original, checkpointed) {
+		t.Fatalf("writable control failed to checkpoint the WAL: %v", err)
+	}
+	return alias, original
+}
+
+func TestQueueRejectsStaleAliasWAL(t *testing.T) {
+	m := queueCluster(t)
+	m.campaign()
+	m.stop(2)
+	r := m.peers[2]
+	source, err := store.Open(filepath.Join(t.TempDir(), "source.db"), m.clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	j, err := source.StartJournal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := logPaths(filepath.Join(t.TempDir(), "log.db"))
+	if _, err := j.BackupSeed(t.Context(), seed); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ role, path string }{
+		{"queue", r.queuePath}, {"log", r.path}, {"seed", seed.Queue},
+	} {
+		t.Run(tc.role, func(t *testing.T) {
+			alias, original := staleWALAlias(t, tc.path)
+			var err error
+			if tc.role == "seed" {
+				var opened *store.DB
+				opened, err = store.OpenSeed(alias)
+				if opened != nil {
+					opened.Close()
+				}
+			} else {
+				log, queue := r.path, r.queuePath
+				if tc.role == "log" {
+					log = alias
+				} else {
+					queue = alias
+				}
+				cfg := Config{ReplicaID: r.id, Clock: m.clock, Transport: &link{2, m, make(chan struct{})},
+					LocalTimeout: time.Second, CommitTimeout: time.Second}
+				var node *Node
+				node, err = OpenQueue(log, queue, cfg)
+				if node != nil {
+					node.Close()
+				}
+			}
+			after, readErr := os.ReadFile(tc.path)
+			if readErr != nil || !bytes.Equal(original, after) {
+				t.Fatalf("stale %s WAL changed original on refusal: %v", tc.role, readErr)
+			}
+			var hold *memberfs.BootstrapHold
+			if !errors.Is(err, memberfs.ErrMemberCopy) || !errors.As(err, &hold) || hold.Hold.Code != contract.ReasonCustodyUnconfirmed {
+				t.Fatalf("missing %s alias hold: %v", tc.role, err)
+			}
+		})
+	}
+	m.start(2)
 }
 
 func TestReplicaRestartUsesProbedRoots(t *testing.T) {

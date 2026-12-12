@@ -11,8 +11,30 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/v7/internal/memberfs"
+
 	"modernc.org/sqlite"
 )
+
+func TestSeedWithoutCustodyRequiresFreshBackup(t *testing.T) {
+	_, path := replicaSeed(t)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec("ALTER TABLE seed_pin DROP COLUMN custody")
+	if err := errors.Join(err, db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	seed, err := OpenSeed(path)
+	if seed != nil {
+		seed.Close()
+	}
+	var hold *memberfs.BootstrapHold
+	if !errors.As(err, &hold) || !strings.Contains(hold.Hold.Next, "fresh backup") {
+		t.Fatalf("missing seed custody recovery hold: %v", err)
+	}
+}
 
 func TestBindingRequiresRegisteredDirectory(t *testing.T) {
 	source := batchDB(t, filepath.Join(t.TempDir(), "source.db"), time.Unix(1000, 0))
@@ -44,7 +66,7 @@ func TestSeedIntegrityBeforeRecovery(t *testing.T) {
 		{"class", "UPDATE files SET seen=CAST(seen AS TEXT)", "seed row checksum mismatch"},
 		{"counter", "UPDATE sqlite_sequence SET seq=seq+1", "seed row checksum mismatch"},
 		{"schema", "DROP INDEX files_seen", "seed row checksum mismatch"},
-		{"structure", "PRAGMA ignore_check_constraints=ON; INSERT INTO seed_pin SELECT 2,pin,checksum FROM seed_pin", "seed integrity check"},
+		{"structure", "PRAGMA ignore_check_constraints=ON; INSERT INTO seed_pin SELECT 2,pin,checksum,custody FROM seed_pin", "seed integrity check"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()

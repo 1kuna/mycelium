@@ -159,6 +159,58 @@ func (f *seedFile) pool(path, query string) (*sql.DB, error) {
 	return sql.OpenDB(seedConnector{db.Driver(), f, dsn}), nil
 }
 
+// Closing even a rejected writable SQLite connection can checkpoint a
+// stale alias WAL into the original inode. Use mode=ro, not just query_only,
+// and include committed WAL frames in the check (immutable would skip them).
+// Keep the same registry reference and directory through both opens.
+func (f *seedFile) preflight(root *os.Root, role string) error {
+	custody, err := memberfs.Custody(root, role, f.name, f.identity)
+	if err != nil {
+		return err
+	}
+	reader, err := f.pool(f.path, "mode=ro&_pragma=query_only(1)")
+	if err != nil {
+		return err
+	}
+	err = checkCustody(reader, role, custody)
+	if err := errors.Join(err, reader.Close()); err != nil {
+		return err
+	}
+	current, err := memberfs.Custody(root, role, f.name, f.identity)
+	if err != nil {
+		return err
+	}
+	if current != custody {
+		return memberfs.CopyHold(role)
+	}
+	return nil
+}
+
+func checkCustody(reader *sql.DB, role, custody string) error {
+	var query string
+	switch role {
+	case "log":
+		query = "SELECT custody=? FROM member"
+	case "queue":
+		query = "SELECT custody=? FROM raft_applied WHERE id=1"
+	case "seed":
+		if err := checkSeed(reader); err != nil {
+			return err
+		}
+		query = "SELECT custody=? FROM seed_pin WHERE singleton=1"
+	default:
+		return errSeedDirectory
+	}
+	var original bool
+	if err := reader.QueryRow(query, custody).Scan(&original); err != nil {
+		return memberfs.CustodyHold(role, err)
+	}
+	if !original {
+		return memberfs.CopyHold(role)
+	}
+	return nil
+}
+
 // OpenRaftLog keeps SQLite and its WAL on the probed root using the same
 // descriptor lifetime and alias checks as the member queue.
 func OpenRaftLog(root *os.Root, name string) (*sql.DB, string, error) {
@@ -167,6 +219,9 @@ func OpenRaftLog(root *os.Root, name string) (*sql.DB, string, error) {
 		return nil, "", err
 	}
 	defer file.Close()
+	if err := file.preflight(root, "log"); err != nil {
+		return nil, "", err
+	}
 	db, err := file.pool(file.path, "mode=rw&_pragma=locking_mode(EXCLUSIVE)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)")
 	if err != nil {
 		return nil, "", err
@@ -175,7 +230,7 @@ func OpenRaftLog(root *os.Root, name string) (*sql.DB, string, error) {
 	if err := db.Ping(); err != nil {
 		return nil, "", errors.Join(err, db.Close())
 	}
-	custody, err := memberfs.Custody(root, "log", name, name, file.identity)
+	custody, err := memberfs.Custody(root, "log", name, file.identity)
 	if err != nil {
 		return nil, "", errors.Join(err, db.Close())
 	}
@@ -190,6 +245,13 @@ func openMemberAt(root *os.Root, name string, clock contract.Clock, role databas
 	file, err := seedFileAt(root, name)
 	if err != nil {
 		return nil, err
+	}
+	kind := "queue"
+	if role == migrationSeed {
+		kind = "seed"
+	}
+	if err := file.preflight(root, kind); err != nil {
+		return nil, errors.Join(err, file.Close())
 	}
 	d, err := openDatabase(file.path, file, clock, role)
 	if err != nil {

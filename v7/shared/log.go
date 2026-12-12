@@ -124,7 +124,7 @@ func openLogAt(root *os.Root, name string, id store.ReplicaID) (*logStore, error
 	}
 	db, custody, err := store.OpenRaftLog(root, name)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(ErrInvalidBootstrap, err)
 	}
 	s := &logStore{db: db}
 	if err := s.load(id, custody); err != nil {

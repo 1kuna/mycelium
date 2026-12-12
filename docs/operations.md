@@ -662,6 +662,12 @@ permissions as indicated and retry. For an unsupported operation, check
 the filesystem and mount options. Keep a published seed and its source
 pin together while repairing storage.
 
+For a `custody_unconfirmed` hold naming a seed, quarantine the suspect
+copy with its sidecars. Resume replay only on the original published
+seed. If the seed predates custody records or its identity cannot be
+verified, finish pending staging recovery and take a fresh backup.
+Opening an alias writable can checkpoint a stale WAL into the original.
+
 For a `custody_unconfirmed` hold naming a queue or log database, stop
 that member. Quarantine the suspect copy with its SQLite sidecars and
 bootstrap evidence. Verify the original queue, log, directories, member
