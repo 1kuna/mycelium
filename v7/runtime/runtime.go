@@ -32,6 +32,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"mycelium/v7/contract"
@@ -168,8 +169,10 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	// Without a cgroup's CPU weight, background work runs at the platform's
 	// background priority from its first instruction, inherited by the tree.
 	p.Nice = s.Background && !g.contained()
-	if info, err := os.Stat(logPath(s.Dirs.Root)); err == nil {
-		p.LogStart = info.Size() // nothing appends to it until this supervisor runs
+	if p.spoolsLogs() {
+		if info, err := os.Stat(logPath(s.Dirs.Root)); err == nil {
+			p.LogStart = info.Size() // nothing appends to it until this supervisor runs
+		}
 	}
 	data, err := json.Marshal(p)
 	if err == nil {
@@ -313,6 +316,9 @@ func waitForOverlayAttachment(ctx context.Context, pipe *os.File) (io.ReadCloser
 		if rec.Fault == faultOverlay {
 			return nil, fmt.Errorf("%w: %s", contract.ErrPublicViewUnavailable, rec.Cause)
 		}
+		if rec.DiskFull {
+			return nil, fmt.Errorf("runtime: overlay launch setup: %w", syscall.ENOSPC)
+		}
 		return nil, fmt.Errorf("runtime: overlay launch setup: %s", rec.Cause)
 	}
 	if err := pipe.SetReadDeadline(time.Time{}); err != nil {
@@ -351,7 +357,7 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 		return nil, err
 	}
 	proc := newProcess(r.host, &p, g, c.Leader, c.Birth)
-	if logs != nil && !p.Policy.IsolatedBuild {
+	if logs != nil && p.spoolsLogs() {
 		// Done waits for the tail: whoever reads the exit next flushes and
 		// closes logs, so every byte the tree printed must be in it by then.
 		proc.drained = make(chan struct{})

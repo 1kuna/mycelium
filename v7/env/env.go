@@ -30,6 +30,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"mycelium/v7/contract"
@@ -105,6 +106,9 @@ type check struct {
 }
 
 var _ contract.Environments = (*Cache)(nil)
+
+// ErrQualification identifies a failure in the extension's check itself.
+var ErrQualification = errors.New("extension qualification failed")
 
 // New opens the cache at root and registers it with the machine's sweep.
 func New(root string, sweep contract.Sweeper, run contract.Runner) contract.Environments {
@@ -327,7 +331,9 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 			err = c.setup(ctx, r, act, logs)
 		}
 		if err == nil && r.Check {
-			err = c.qualify(ctx, r, act, logs)
+			if err = c.qualify(ctx, r, act, logs); err != nil {
+				err = fmt.Errorf("%w: %w", ErrQualification, err)
+			}
 		}
 		if err != nil {
 			act.CloseViews()
@@ -526,14 +532,15 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 	env[contract.EnvExtensionName], env[contract.EnvExtensionVersion] = x.Name, x.Version
 	env[contract.EnvPlatform] = r.Target.Platform
 	env["PYTHONDONTWRITEBYTECODE"] = "1"
-	fmt.Fprintf(logs, "extension setup %s@%s: %s\n", x.Name, x.Version, strings.Join(argv, " "))
+	fmt.Fprintf(logs, "extension setup %s@%s\n", x.Name, x.Version)
 	var custody string
 	if r.ExtensionCache != "" {
 		// The view directory owns both the setup workspace and its receipt.
 		custody = filepath.Join(filepath.Dir(r.ViewRoot), stepFile)
 	}
-	if _, err := c.exec(ctx, argv, cache, env, nil, nil, true, r.OOMScoreAdj, 0, logs, custody, &act, r.ViewRoot, contract.OverlaySetup); err != nil {
-		return fmt.Errorf("extension setup %s: %w", strings.Join(argv, " "), err)
+	var output installerOutput
+	if _, err := c.exec(ctx, argv, cache, env, nil, nil, true, r.OOMScoreAdj, 0, &output, custody, &act, r.ViewRoot, contract.OverlaySetup); err != nil {
+		return installerFailure(act.Key, err, output, installerLock{}, nil)
 	}
 	rec, _ := json.Marshal(map[string]any{"argv": argv, "at": time.Now().UTC()})
 	return writeFile(done, rec)
@@ -766,28 +773,36 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	}
 	for _, step := range steps {
 		argv := step.argv
+		tool := argv[0]
 		stepEnv := maps.Clone(env)
 		activation := absoluteActivation(dir, m.Activation)
 		maps.Copy(stepEnv, activation)
 		stepEnv["PATH"] = joinPath(activation["PATH"], env["PATH"])
-		fmt.Fprintf(logs, "environment %s: %s\n", short(r.Key), strings.Join(argv, " "))
 		if !filepath.IsAbs(argv[0]) && !strings.ContainsAny(argv[0], "/\\") {
 			if argv[0], err = c.tool(ctx, argv[0], stepEnv["PATH"]); err != nil {
-				return marker{}, fmt.Errorf("environment build: %w", err)
+				return marker{}, installerFailure(r.Key, err, installerOutput{}, installerLock{}, nil)
 			}
 		}
+		lock := readInstallerLock(r, tool)
+		version, err := c.preflightInstaller(ctx, argv[0], dir, stepEnv, req, lock)
+		if err != nil {
+			return marker{}, err
+		}
+		var output installerOutput
+		fmt.Fprintf(logs, "environment %s: running build step\n", short(r.Key))
 		if req.BuildRunning != nil {
 			req.BuildRunning(true)
 		}
-		reading, err := c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req.OOMScoreAdj, req.BackgroundRAM, logs, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain)
+		reading, err := c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req.OOMScoreAdj, req.BackgroundRAM, &output, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain)
 		if req.BuildRunning != nil {
 			req.BuildRunning(false)
 		}
 		if err != nil {
+			err = installerFailure(r.Key, err, output, lock, version)
 			if req.BackgroundRAM == 0 && ctx.Err() == nil { // a failed foreground build starts clean
 				os.RemoveAll(dir)
 			}
-			return marker{}, fmt.Errorf("environment build %s: %w", strings.Join(argv, " "), err)
+			return marker{}, err
 		}
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
@@ -803,7 +818,10 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	if uv {
 		if err := checkWheelRecords(ctx, dir, m); err != nil {
 			_ = os.RemoveAll(dir)
-			return marker{}, fmt.Errorf("environment build integrity: %w", err)
+			if errors.Is(err, ctx.Err()) {
+				return marker{}, err
+			}
+			return marker{}, buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, err)
 		}
 		m.WheelRecordsChecked = true
 	}
@@ -847,7 +865,8 @@ func (c *Cache) settle(ctx context.Context, dir string, kill bool, logs io.Write
 	if err := json.Unmarshal(b, &cust); err != nil || cust.Dirs.Root != dir {
 		return errors.New("environment build custody is unreadable or names another directory")
 	}
-	if p, err := c.run.Adopt(ctx, cust, logs, 0); err == nil && p != nil {
+	// An older worker may have left raw installer output in its spool.
+	if p, err := c.run.Adopt(ctx, cust, nil, 0); err == nil && p != nil {
 		fmt.Fprintf(logs, "environment %s: waiting for the build step a previous worker started\n", short(filepath.Base(dir)))
 		if kill {
 			if _, err := stopBuildStep(ctx, p, p.Done()); err != nil {
@@ -895,10 +914,11 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 	if custody != "" {
 		root = filepath.Dir(custody)
 	}
+	_, installer := logs.(*installerOutput)
 	spec := contract.ProcessSpec{Ref: contract.AttemptRef{Job: "env-" + rand.Text()[:12]},
 		Dirs: contract.AttemptDirs{Root: root, Work: dir, Tmp: tmp, Scratch: tmp}, Command: argv, Workdir: dir,
 		Env: env, Devices: devices, Sidecars: sidecars, Network: network, OOMScoreAdj: oomScore, Logs: logs,
-		Background: backgroundRAM > 0, MemoryLimit: backgroundRAM}
+		Background: backgroundRAM > 0, MemoryLimit: backgroundRAM, StreamLogsOnly: installer}
 	if spec.Background {
 		spec.Env["ONEAPI_DEVICE_SELECTOR"] = "*:cpu"
 		spec.Env["HIP_VISIBLE_DEVICES"] = ""
@@ -956,7 +976,7 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 		return contract.AttemptReading{}, canceled
 	}
 	reading, _ := p.Reading()
-	if exit.Code != 0 || exit.Signaled {
+	if exit.Code != 0 || exit.Signaled || exit.DiskFull || exit.OOM {
 		return reading, &buildStepExit{exit}
 	}
 	return reading, nil
@@ -985,8 +1005,18 @@ type buildStepExit struct{ exit contract.Exit }
 
 func (e *buildStepExit) Error() string { return fmt.Sprintf("exit %d", e.exit.Code) }
 
+func (e *buildStepExit) Unwrap() error {
+	if e.exit.DiskFull {
+		return syscall.ENOSPC
+	}
+	if e.exit.OOM {
+		return syscall.ENOMEM
+	}
+	return nil
+}
+
 func completedInstallerFailure(exit contract.Exit) bool {
-	return exit.Code != 0 && !exit.Signaled && !exit.OOM && exit.Cause == nil
+	return exit.Code != 0 && !exit.Signaled && !exit.OOM && !exit.DiskFull && exit.Cause == nil
 }
 
 // IsInstallerExit reports a failure recorded from the installer itself.

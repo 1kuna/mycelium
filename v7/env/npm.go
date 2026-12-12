@@ -14,28 +14,31 @@ import (
 
 // npmLockFindings uses only frozen recipe inputs. Differences here hold on
 // every worker, so they are job faults even before a package manager runs.
-func npmLockFindings(r contract.EnvironmentRecipe) []string {
-	var findings []string
+func npmLockFindings(r contract.EnvironmentRecipe) []error {
+	var findings []error
+	add := func(message string) {
+		findings = append(findings, invalid("job_environment_invalid", message))
+	}
 	_, pixiLock := r.Files["pixi.lock"]
 	_, pixiManifest := r.Files["pixi.toml"]
 	if pixiLock || pixiManifest {
 		var workspace map[string]any
 		switch b := r.Files["pixi.toml"]; {
 		case len(b) == 0:
-			findings = append(findings, "the npm Node layer needs a nonempty pixi.toml beside package-lock.json")
+			add("the npm Node layer needs a nonempty pixi.toml beside package-lock.json")
 		case toml.Unmarshal(b, &workspace) != nil:
-			findings = append(findings, "pixi.toml must be valid TOML")
+			add("pixi.toml must be valid TOML")
 		}
 		if b := r.Files["pixi.lock"]; len(b) == 0 {
-			findings = append(findings, "the npm Node layer needs a nonempty pixi.lock beside package-lock.json")
+			add("the npm Node layer needs a nonempty pixi.lock beside package-lock.json")
 		} else if finding := pixiLockFinding(b); finding != "" {
-			findings = append(findings, finding+" Regenerate it with pixi lock.")
+			add(finding + " Regenerate it with pixi lock.")
 		}
 	}
 
 	var manifest map[string]json.RawMessage
 	if b := r.Files["package.json"]; len(b) > 0 && (json.Unmarshal(b, &manifest) != nil || manifest == nil) {
-		findings = append(findings, "package.json must be a valid JSON object")
+		add("package.json must be a valid JSON object")
 	}
 
 	var lock struct {
@@ -45,13 +48,16 @@ func npmLockFindings(r contract.EnvironmentRecipe) []string {
 	if b := r.Files["package-lock.json"]; len(b) > 0 {
 		switch {
 		case json.Unmarshal(b, &lock) != nil:
-			findings = append(findings, "package-lock.json must be valid npm lock JSON")
-		case lock.Version < 1 || lock.Version > 3:
-			findings = append(findings, fmt.Sprintf("package-lock.json has unsupported lockfileVersion %d. Regenerate it with npm install.", lock.Version))
+			add("package-lock.json must be valid npm lock JSON")
+		case lock.Version < 1:
+			add(fmt.Sprintf("package-lock.json has unsupported lockfileVersion %d. Regenerate it with npm install.", lock.Version))
+		case lock.Version > 3:
+			findings = append(findings, invalid(contract.BuildDiagnosticLockVersion,
+				fmt.Sprintf("package-lock.json has lockfileVersion %d. Mycelium supports npm lockfile versions up to 3.", lock.Version)))
 		}
 		for _, entry := range lock.Packages {
 			if entry == nil {
-				findings = append(findings, "package-lock.json packages entries must be objects. Regenerate it with npm install.")
+				add("package-lock.json packages entries must be objects. Regenerate it with npm install.")
 				break
 			}
 		}

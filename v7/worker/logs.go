@@ -56,6 +56,22 @@ func openSpool(root string) (*spool, error) {
 	return s, nil
 }
 
+func openAttemptSpool(rec record) (*spool, error) {
+	s, err := openSpool(rec.Dirs.Root)
+	if err != nil || rec.PrivateInstallerLogs {
+		return s, err
+	}
+	// An older worker could mix private installer output into everything
+	// before the command's logs. Keep those bytes on disk and skip them on
+	// upload. The spool's length still tracks how far to resume adoption.
+	preparationEnd := rec.LogBase
+	if rec.Custody == nil {
+		preparationEnd = s.size
+	}
+	s.sent = max(s.sent, min(preparationEnd, s.size))
+	return s, nil
+}
+
 func (s *spool) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

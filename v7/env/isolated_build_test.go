@@ -95,7 +95,7 @@ func TestIsolatedInstallerExitSurvivesCancellation(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			c := newCacheAt(stage, nil, exitingInstallerRunner{cancel: cancel, exit: tc.exit}, nil)
-			_, err := c.runIsolatedBuildStep(ctx, stage, stage, "uv", []string{"uv"}, nil, contract.EnvRequest{})
+			_, err := c.runIsolatedBuildStep(ctx, stage, stage, "uv", []string{"uv"}, nil, contract.EnvRequest{}, installerLock{})
 			if !tc.hash {
 				if !errors.Is(err, context.Canceled) {
 					t.Fatalf("a stopped build must surface cancellation: %v", err)
@@ -144,16 +144,16 @@ func TestIsolatedInstallerDiagnostic(t *testing.T) {
 	if n := len(output.tail); n != installerOutputLimit {
 		t.Fatalf("installer output tail has %d bytes", n)
 	}
-	err := isolatedInstallerFailure(&buildStepExit{contract.Exit{Code: 1}}, output)
+	err := isolatedInstallerFailure("fixture", &buildStepExit{contract.Exit{Code: 1}}, output, installerLock{})
 	var cause *contract.CauseError
 	if !errors.As(err, &cause) || cause.Cause.Code != contract.CauseEnvironmentBuildFailed ||
 		cause.Cause.DetailCode != contract.BuildDiagnosticBackend ||
-		cause.Cause.Reason != "the Python build backend failed while preparing a dependency" {
+		cause.Cause.Reason != contract.BuildDiagnosticReason(contract.BuildDiagnosticBackend) {
 		t.Fatalf("expected only the fixed backend diagnostic, got %v (%+v)", err, cause)
 	}
-	err = isolatedInstallerFailure(&buildStepExit{contract.Exit{
+	err = isolatedInstallerFailure("fixture", &buildStepExit{contract.Exit{
 		Code: 125, Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "launcher_failed"},
-	}}, output)
+	}}, output, installerLock{})
 	if !errors.As(err, &cause) || cause.Cause.Code != contract.CauseIsolatedBuildUnavailable ||
 		cause.Cause.DetailCode != contract.BuildDiagnosticSandbox ||
 		cause.Cause.Reason != contract.BuildDiagnosticReason(contract.BuildDiagnosticSandbox) {
@@ -164,13 +164,14 @@ func TestIsolatedInstallerDiagnostic(t *testing.T) {
 func TestIsolatedInstallerDiagnosticCodes(t *testing.T) {
 	for _, tc := range []struct{ output, code string }{
 		{"Hash mismatch for fixture", contract.BuildDiagnosticHashMismatch},
+		{"npm error code EINTEGRITY\nnpm error integrity checksum failed", contract.BuildDiagnosticHashMismatch},
 		{"error sending request for a package", contract.BuildDiagnosticNetwork},
 		{"error: command 'cc' failed: No such file or directory", contract.BuildDiagnosticMissingTool},
 		{"No space left on device", contract.BuildDiagnosticDiskLimit},
 		{"Failed to download and build fixture\nGit operation failed", contract.BuildDiagnosticGit},
 		{"opaque-customer-token-fixture", contract.BuildDiagnosticUnknown},
 	} {
-		err := isolatedInstallerFailure(&buildStepExit{contract.Exit{Code: 1}}, installerOutput{tail: []byte(tc.output)})
+		err := isolatedInstallerFailure("fixture", &buildStepExit{contract.Exit{Code: 1}}, installerOutput{tail: []byte(tc.output)}, installerLock{})
 		var cause *contract.CauseError
 		if !errors.As(err, &cause) || cause.Cause.Code != contract.CauseEnvironmentBuildFailed ||
 			cause.Cause.DetailCode != tc.code || cause.Cause.Reason != contract.BuildDiagnosticReason(tc.code) {

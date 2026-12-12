@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -213,22 +215,71 @@ func TestForgottenMachineSendsInventoryAgain(t *testing.T) {
 	}
 }
 
-// A failed environment build's output and error reach the queue before the
-// refusal does: the queue ends the attempt on the refusal and takes no logs
-// after it, and the owner reads why in the job's logs.
-func TestRefusedBuildSendsItsLogsFirst(t *testing.T) {
+type failedInstaller struct {
+	contract.Runner
+	output string
+	err    error
+	proc   contract.Process
+}
+
+func (f failedInstaller) Start(_ context.Context, spec contract.ProcessSpec) (contract.Process, error) {
+	_, _ = io.WriteString(spec.Logs, f.output)
+	return f.proc, f.err
+}
+
+func TestRefusedBuildSendsOnlyPublicFindingFirst(t *testing.T) {
 	h := newHarness(t)
-	h.w.cfg.Envs = fakeEnvs{fail: errors.New("environment build uv sync: exit 1")}
+	h.w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{
+		output: "Hash mismatch: private installer output\n", err: errors.New("private installer error"),
+	})
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
-		l.Variant.Environment = &contract.EnvironmentRecipe{}
+		l.Variant.Environment = &contract.EnvironmentRecipe{Build: []string{"/fixture-installer"}}
 	})}})
 	h.cycle()
 	h.until(h.phase(ref1, contract.PhaseRefused), false)
 	h.api.mu.Lock()
 	logs := strings.Join(h.api.logs, "")
 	h.api.mu.Unlock()
-	if !strings.Contains(logs, "error: build output\nmycelium: launch refused (environment_failed): environment build uv sync: exit 1\n") {
+	if !strings.Contains(logs, "mycelium: launch refused (hash_mismatch): a dependency hash did not match the lock\n") ||
+		strings.Contains(logs, "private installer") {
 		t.Fatalf("logs at the refusal: %q", logs)
+	}
+	h.cycle()
+	report, _ := h.report(ref1)
+	if report.Cause == nil || report.Cause.Code != contract.CauseEnvironmentBuildFailed ||
+		report.Cause.DetailCode != contract.BuildDiagnosticHashMismatch {
+		t.Fatalf("refusal did not carry the finding: %+v", report)
+	}
+}
+
+func TestRefusedBuildWaitsForHostHeadroom(t *testing.T) {
+	for _, resource := range []string{"disk", "memory"} {
+		t.Run(resource, func(t *testing.T) {
+			h := newHarness(t)
+			runner := failedInstaller{err: fmt.Errorf("private installer path: %w", syscall.ENOSPC)}
+			if resource == "memory" {
+				p := newProc(ref1, contract.AttemptDirs{}, h.ev)
+				p.exit(contract.Exit{Code: 137, Signaled: true, OOM: true})
+				runner = failedInstaller{proc: p}
+			}
+			h.w.cfg.Envs = env.New(t.TempDir(), nil, runner)
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				l.Variant.Environment = &contract.EnvironmentRecipe{Build: []string{"/fixture-installer"}}
+			})}})
+			h.cycle()
+			h.until(h.phase(ref1, contract.PhaseRefused), false)
+			h.cycle()
+			report, _ := h.report(ref1)
+			if report.Cause == nil || report.Cause.Code != resource+"_headroom" || report.Cause.Operation != "environment" {
+				t.Fatalf("resource refusal does not report a headroom wait: %+v", report.Cause)
+			}
+			h.api.mu.Lock()
+			logs := strings.Join(h.api.logs, "")
+			h.api.mu.Unlock()
+			if !strings.Contains(logs, report.Cause.Reason) || strings.Contains(logs, "private installer path") {
+				t.Fatalf("headroom refusal log %q", logs)
+			}
+		})
 	}
 }
 
@@ -1012,7 +1063,13 @@ func TestRestartPublishesAdoptedExitsFinalSave(t *testing.T) {
 // before the tree (environment preparation), so the queue's log has no gap
 // and no repeat.
 func TestRestartResumesAdoptedLog(t *testing.T) {
+	t.Run("current worker", func(t *testing.T) { testRestartResumesAdoptedLog(t, false) })
+	t.Run("older worker", func(t *testing.T) { testRestartResumesAdoptedLog(t, true) })
+}
+
+func testRestartResumesAdoptedLog(t *testing.T, legacy bool) {
 	h := newHarness(t)
+	h.api.logsOffline = legacy
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
 		l.Variant.Environment = &contract.EnvironmentRecipe{}
 	})}})
@@ -1023,7 +1080,23 @@ func TestRestartResumesAdoptedLog(t *testing.T) {
 	}
 	live := h.runner.proc(0)
 	h.runner.adopt[ref1] = live
+	want := "environment ready\none\ntwo\n"
+	if legacy {
+		// Treat the preparation prefix as an older worker's spool, which
+		// can contain raw installer output even though the job has started.
+		h.w.mu.Lock()
+		rec := h.w.attempts[ref1].rec
+		h.w.mu.Unlock()
+		rec.PrivateInstallerLogs = false
+		if err := writeRecord(h.root, rec); err != nil {
+			t.Fatal(err)
+		}
+		want = "one\ntwo\n"
+	}
 	h.restart()
+	h.api.mu.Lock()
+	h.api.logsOffline = false
+	h.api.mu.Unlock()
 	h.runner.mu.Lock()
 	from, logs := h.runner.adoptFrom, h.runner.adoptLogs
 	h.runner.mu.Unlock()
@@ -1037,8 +1110,47 @@ func TestRestartResumesAdoptedLog(t *testing.T) {
 	h.api.mu.Lock()
 	got := strings.Join(h.api.logs, "")
 	h.api.mu.Unlock()
-	if got != "environment ready\none\ntwo\n" {
-		t.Fatalf("logs %q", got)
+	if got != want {
+		t.Fatalf("logs %q, want %q", got, want)
+	}
+}
+
+func TestRestartReplaysPrivateAttemptWithoutLegacyInstallerLogs(t *testing.T) {
+	h := newHarness(t)
+	h.cycle()
+	l := *start(ref1, func(l *contract.Launch) {
+		l.WorkerData = contract.WorkerDataEphemeral
+		l.Variant.Environment = &contract.EnvironmentRecipe{}
+	}).Launch
+	dirs := attemptDirs(h.root, "job-1-1")
+	if err := makeDirs(dirs); err != nil {
+		t.Fatal(err)
+	}
+	const private = "private installer text from the previous worker\n"
+	logPath := filepath.Join(dirs.Root, "log")
+	if err := os.WriteFile(logPath, []byte(private), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rec := record{Ref: ref1, Session: h.w.session, Launch: l, Dirs: dirs, Granted: h.clock.Now(), PrivateData: true}
+	if err := writeRecord(h.root, rec); err != nil {
+		t.Fatal(err)
+	}
+	h.restart()
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	if data, err := os.ReadFile(logPath); err != nil || !strings.HasPrefix(string(data), private) {
+		t.Fatalf("old bytes were not preserved locally: %q, %v", data, err)
+	}
+	if _, err := io.WriteString(h.runner.spec(0).Logs, "job output\n"); err != nil {
+		t.Fatal(err)
+	}
+	h.runner.proc(0).exit(contract.Exit{Code: 0})
+	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+	h.api.mu.Lock()
+	got := strings.Join(h.api.logs, "")
+	h.api.mu.Unlock()
+	if got != "environment ready\njob output\n" {
+		t.Fatalf("uploaded logs %q", got)
 	}
 }
 

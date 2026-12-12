@@ -268,6 +268,11 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 	env := buildEnv(stage, stage)
 	uv, err := c.tool(ctx, "uv", env["PATH"])
 	if err != nil {
+		return marker{}, installerFailure(r.Key, err, installerOutput{}, installerLock{}, nil)
+	}
+	lock := readInstallerLock(r, "uv")
+	version, err := c.preflightInstaller(ctx, uv, stage, env, req, lock)
+	if err != nil {
 		return marker{}, err
 	}
 	env["UV_PYTHON_INSTALL_DIR"] = filepath.Join(image, "python")
@@ -283,14 +288,15 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 			req.BuildRunning(true)
 			defer req.BuildRunning(false)
 		}
+		var output installerOutput
 		reading, err := c.exec(ctx, argv, stage, env, nil, nil, network, req.OOMScoreAdj,
-			req.BackgroundRAM, io.Discard, filepath.Join(stage, stepFile), nil, "", contract.OverlayMain)
+			req.BackgroundRAM, &output, filepath.Join(stage, stepFile), nil, "", contract.OverlayMain)
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
-		if ctx.Err() != nil {
+		if ctx.Err() != nil && !IsInstallerExit(err) && !buildResourceRefusal(err) {
 			return context.Cause(ctx)
 		}
-		return err
+		return installerFailure(r.Key, err, output, lock, version)
 	}
 	if err := run(true, "venv", "--no-project", "--python", r.Python, prefix); err != nil {
 		return marker{}, fmt.Errorf("create wheel image Python virtual environment: %w", err)
@@ -406,7 +412,10 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 }
 
 func publicStep(message string, err error, ctx context.Context) error {
-	if cause := context.Cause(ctx); cause != nil {
+	if buildResourceRefusal(err) {
+		return err
+	}
+	if cause := context.Cause(ctx); cause != nil && !IsInstallerExit(err) {
 		return cause
 	}
 	return fmt.Errorf("%w: %s: %w", contract.ErrPublicEnvironmentBuild, message, err)

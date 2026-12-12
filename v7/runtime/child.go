@@ -154,7 +154,7 @@ func supervise(path string) int {
 	fault := func(err error) int {
 		fmt.Fprintln(os.Stdout, "mycelium runtime:", err) // the attempt's log stream
 		fmt.Fprintf(os.Stderr, "mycelium runtime: supervisor setup: %.1024q\n", err.Error())
-		return finish(exitRecord{Code: 125, Cause: err.Error(), Fault: faultSuper})
+		return finish(exitRecord{Code: 125, Cause: err.Error(), Fault: faultSuper, DiskFull: errors.Is(err, syscall.ENOSPC)})
 	}
 	// Nothing of the job runs before the worker has recorded this tree's
 	// custody: without it a restarted worker could not adopt or end it.
@@ -183,10 +183,10 @@ func supervise(path string) int {
 	if record, err = reserveRecord(exitPath(p.Dirs.Root)); err != nil {
 		return fault(fmt.Errorf("reserve the exit record: %w", err))
 	}
-	// Isolated builders stream bounded diagnostics to the worker. A raw
-	// spool beside the plan would let them write beyond the staging budget.
+	// Installer output belongs in the worker's bounded diagnostics, outside
+	// the published environment and its staging budget.
 	var log io.Writer = io.Discard
-	if !p.Policy.IsolatedBuild {
+	if p.spoolsLogs() {
 		f, err := os.OpenFile(logPath(p.Dirs.Root), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
 			return fault(err)

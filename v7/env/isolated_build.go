@@ -236,7 +236,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	// Classify after cleanup. A killed helper may report only its signal,
 	// while a recorded installer exit still describes a completed failure.
 	defer func() {
-		if canceled := ctx.Err(); canceled != nil && !IsInstallerExit(err) {
+		if canceled := ctx.Err(); canceled != nil && !IsInstallerExit(err) && !buildResourceRefusal(err) {
 			err = canceled
 		}
 	}()
@@ -244,6 +244,10 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	public, err := imageRecipeScope(r)
 	if err != nil {
 		return marker{}, invalidRecipe(err)
+	}
+	lock := readInstallerLock(r, "uv")
+	if err := lock.preflight(pinnedUVVersion); err != nil {
+		return marker{}, err
 	}
 	stage := filepath.Join(c.root, publicBuilds, r.Key)
 	if err := c.cleanPublicBuild(ctx, stage); err != nil {
@@ -310,7 +314,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			req.BuildRunning(true)
 			defer req.BuildRunning(false)
 		}
-		reading, err := c.runIsolatedBuildStep(ctx, stage, work, uv, append([]string{uv, "--no-progress"}, args...), environ, req)
+		reading, err := c.runIsolatedBuildStep(ctx, stage, work, uv, append([]string{uv, "--no-progress"}, args...), environ, req, lock)
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
 		return err
@@ -337,13 +341,13 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		err = checkWheelRecords(ctx, image, m)
 	}
 	if err != nil {
-		return marker{}, isolatedBuildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, err)
+		return marker{}, buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, err)
 	}
 	dst := c.envDir(r.Key)
 	copyBytes, err := isolatedPublishBytes(ctx, image, c.stagingBytes)
 	if err != nil {
 		if errors.Is(err, errIsolatedImageBudget) {
-			err = isolatedBuildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticDiskLimit, err)
+			err = buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticDiskLimit, err)
 		}
 		return marker{}, err
 	}
@@ -425,7 +429,7 @@ func (source isolatedUVSource) stage(ctx context.Context, volume string) (string
 	return uv, nil
 }
 
-func (c *Cache) runIsolatedBuildStep(ctx context.Context, stage, work, uv string, argv []string, environ map[string]string, req contract.EnvRequest) (contract.AttemptReading, error) {
+func (c *Cache) runIsolatedBuildStep(ctx context.Context, stage, work, uv string, argv []string, environ map[string]string, req contract.EnvRequest, lock installerLock) (contract.AttemptReading, error) {
 	var output installerOutput
 	tmp := environ["TMPDIR"]
 	spec := contract.ProcessSpec{
@@ -441,7 +445,7 @@ func (c *Cache) runIsolatedBuildStep(ctx context.Context, stage, work, uv string
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return reading, err
 	}
-	return reading, isolatedInstallerFailure(err, output)
+	return reading, isolatedInstallerFailure(req.Recipe.Key, err, output, lock)
 }
 
 var errIsolatedImageBudget = errors.New("environment image exceeds its staging disk budget")
