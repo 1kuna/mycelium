@@ -10,40 +10,16 @@ import (
 	"mycelium/v7/store"
 )
 
-// ReadIndex precedes the local snapshot. The snapshot can be newer, but
-// must still match this term's published memory. The projection releases
-// q.mu before reading history, pieces, logs or ledger rows on the same tx.
-// Neither that work nor the portability callback occupies the Raft owner.
 func currentJob[T any](ctx context.Context, l *Leader, id string, project func(queueView, *store.Job) (T, error)) (T, error) {
-	var zero, out T
-	if _, err := l.read(ctx, func(*store.Tx) ([]byte, error) { return nil, nil }); err != nil {
-		return zero, err
-	}
-	err := l.driver.LocalSnapshot(func(tx *store.Tx) error {
-		l.q.mu.Lock()
-		if err := l.checkImage(tx); err != nil {
-			l.q.mu.Unlock()
-			return err
-		}
-		view := boundView(l.q, tx)
+	return currentView(ctx, l, func(view queueView) (T, error) {
 		j, err := view.find(id)
 		if err != nil {
-			l.q.mu.Unlock()
-			return err
+			view.mu.Unlock()
+			var zero T
+			return zero, err
 		}
-		out, err = project(view, j)
-		return err
+		return project(view, j)
 	})
-	if ctx.Err() != nil {
-		return zero, ctx.Err()
-	}
-	if l.driver.LeaderTerm() != l.term {
-		return zero, shared.ErrUnavailable
-	}
-	if err != nil {
-		return zero, err
-	}
-	return out, nil
 }
 
 func (l *Leader) Job(ctx context.Context, id string) (contract.Job, error) {

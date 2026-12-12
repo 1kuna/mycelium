@@ -5,8 +5,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"time"
 
+	"mycelium/v7/contract"
 	"mycelium/v7/shared"
 	"mycelium/v7/store"
 )
@@ -21,6 +24,20 @@ type Leader struct {
 	applied uint64 // queue sequence of the memory image, guarded by q.mu
 }
 
+// queueAuthority includes the file store callbacks and cold index reads
+// wired directly by the node, in addition to the API and scheduler.
+type queueAuthority interface {
+	contract.Queue
+	FileReused(context.Context, contract.FileRef) (bool, error)
+	RecordStoreRefusal(machine, stage, remedy string, bytes uint64) error
+	IndexedFile(sha string) (contract.FileRef, bool, error)
+	OldestFiles() ([]contract.FileRef, error)
+}
+
+var _ queueAuthority = (*Queue)(nil)
+
+var errIncompleteLeader = errors.New("core: replicated queue does not implement every authority operation")
+
 // OpenLeader rebuilds from a local SQLite snapshot without blocking the
 // Raft owner. A fresh quorum barrier must confirm the same term and version.
 func OpenLeader(ctx context.Context, cfg Config, d *shared.Driver) (*Leader, error) {
@@ -28,6 +45,13 @@ func OpenLeader(ctx context.Context, cfg Config, d *shared.Driver) (*Leader, err
 	if term == 0 {
 		return nil, shared.ErrUnavailable
 	}
+	if _, complete := any((*Leader)(nil)).(queueAuthority); !complete {
+		return nil, errIncompleteLeader
+	}
+	return loadLeader(ctx, cfg, d, term)
+}
+
+func loadLeader(ctx context.Context, cfg Config, d *shared.Driver, term uint64) (*Leader, error) {
 	q, err := newQueue(cfg)
 	if err != nil {
 		return nil, err
@@ -61,8 +85,43 @@ func (l *Leader) checkImage(tx *store.Tx) error {
 	return nil
 }
 
-// Only owner callbacks acquire q.mu. A caller waiting behind publication
-// must leave the mutex free for the owner, including after cancellation.
+// currentView matches published memory with a quorum-backed snapshot.
+// project takes ownership of q.mu and releases it before any bulk work.
+// Never expose a partial result if the term ends during projection.
+func currentView[T any](ctx context.Context, l *Leader, project func(queueView) (T, error)) (T, error) {
+	var out T
+	err := l.driver.CurrentSnapshot(ctx, l.term, func(tx *store.Tx) error {
+		l.q.mu.Lock()
+		if err := l.checkImage(tx); err != nil {
+			l.q.mu.Unlock()
+			return err
+		}
+		var err error
+		out, err = project(boundView(l.q, tx))
+		return err
+	})
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	return out, nil
+}
+
+func (l *Leader) View(ctx context.Context) (contract.View, error) {
+	return currentView(ctx, l, func(q queueView) (contract.View, error) {
+		return q.view(l.applied)
+	})
+}
+
+func (l *Leader) CapacityHistory(from, through time.Time) ([]contract.CapacityMiss, error) {
+	return currentView(context.Background(), l, func(q queueView) ([]contract.CapacityMiss, error) {
+		q.mu.Unlock()
+		return q.capacityHistory(from, through)
+	})
+}
+
+// A caller waiting behind publication must leave q.mu free for the owner,
+// including after cancellation.
 func (l *Leader) read(ctx context.Context, fn func(*store.Tx) ([]byte, error)) ([]byte, error) {
 	reply, err := l.driver.Read(ctx, l.term, func(tx *store.Tx) ([]byte, error) {
 		l.q.mu.Lock()

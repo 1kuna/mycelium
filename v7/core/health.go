@@ -104,8 +104,12 @@ func (q *Queue) RecordStoreRefusal(machine, stage, remedy string, bytes uint64) 
 }
 
 func (q *Queue) CapacityHistory(from, through time.Time) ([]contract.CapacityMiss, error) {
+	return q.local().capacityHistory(from, through)
+}
+
+func (q queueView) capacityHistory(from, through time.Time) ([]contract.CapacityMiss, error) {
 	var out []contract.CapacityMiss
-	err := q.db.Read(func(tx *store.Tx) error {
+	err := q.read(func(tx *store.Tx) error {
 		return tx.Scan(store.CapacityMisses, "at >= ? AND at <= ?", []any{from.UnixNano(), through.UnixNano()}, func(_ string, data []byte) error {
 			var miss contract.CapacityMiss
 			if err := json.Unmarshal(data, &miss); err != nil {
