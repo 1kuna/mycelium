@@ -50,16 +50,15 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if a.EndedAt != nil {
 		return
 	}
-	// The launcher reports the same conditions by refusal before custody
-	// and by result afterwards. Classify them before recording the observation.
-	launchRetry := false
-	headroom := outcome == contract.OutcomePlanned && a.Phase == contract.PhaseRefused && cause.IsEnvironmentHeadroom()
-	if outcome == contract.OutcomeHostFault && cause != nil && cause.Operation == "launch" && cause.Class == "host" {
+	// Refusals and exits describe the same worker conditions. Staging,
+	// preparation and launch all use the same headroom codes.
+	var headroom, launchRetry bool
+	if outcome == contract.OutcomeHostFault && cause != nil {
 		switch cause.Code {
 		case contract.CauseDiskHeadroom, contract.CauseMemoryHeadroom:
 			headroom, outcome = true, contract.OutcomePlanned
 		case "launch_busy", "launch_unavailable", "launcher_failed", "supervisor_failed":
-			launchRetry = true
+			launchRetry = cause.Operation == "launch" && cause.Class == "host"
 		}
 	}
 	ended := w.now
