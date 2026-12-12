@@ -51,6 +51,14 @@ func (q *Queue) planPass() error {
 	q.refreshEstimator()
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	publish, err := q.local().stagePlan()
+	if err == nil {
+		publish()
+	}
+	return err
+}
+
+func (q decision) stagePlan() (func(), error) {
 	snap := q.snapshot()
 	if q.estimator != nil {
 		fillEstimates(&snap, q.estimator)
@@ -336,12 +344,12 @@ func (q *Queue) applyStop(w *txn, sp contract.Stop) {
 	}
 }
 
-// apply commits a plan computed in the same hold of q.mu, and pauses or
+// apply stages a plan computed in the same hold of q.mu, and pauses or
 // resumes each production start window by what the job now waits on. The
 // caller holds q.mu.
-func (q *Queue) apply(p contract.Plan) error {
+func (q decision) apply(p contract.Plan) (func(), error) {
 	spells := projectIdleSlots(p, q.capacitySpells)
-	err := q.tx(func(w *txn) error {
+	err := q.change(func(w *txn) error {
 		recordCapacityChanges(w, q.plan, p)
 		recordClosedCapacitySpells(w, q.plan.At, q.capacitySpells, spells)
 		for order, st := range p.Starts {
@@ -362,11 +370,10 @@ func (q *Queue) apply(p contract.Plan) error {
 		}
 		return nil
 	})
-	if err == nil {
+	return func() {
 		q.plan = p
 		q.capacitySpells = spells
-	}
-	return err
+	}, err
 }
 
 func (q *Queue) updateStartWait(w *txn, j *store.Job, p contract.Plan) {

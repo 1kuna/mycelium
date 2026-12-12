@@ -19,10 +19,11 @@ import (
 // the databases and outlives this image. Never expose the inner Queue as a
 // standalone authority or reuse it after a leadership change.
 type Leader struct {
-	q       *Queue
-	driver  *shared.Driver
-	term    uint64
-	applied uint64 // queue sequence of the memory image, guarded by q.mu
+	q         *Queue
+	driver    *shared.Driver
+	term      uint64
+	applied   uint64          // queue sequence of the memory image, guarded by q.mu
+	scheduler store.Operation // internal receipt stream, guarded by q.planMu
 }
 
 // queueAuthority includes the file store callbacks and cold index reads
@@ -57,7 +58,7 @@ func loadLeader(ctx context.Context, cfg Config, d *shared.Driver, term uint64) 
 	if err != nil {
 		return nil, err
 	}
-	l := &Leader{q: q, driver: d, term: term}
+	l := &Leader{q: q, driver: d, term: term, scheduler: store.Operation{ID: schedulerID, Session: newID()}}
 	if err := d.LocalSnapshot(func(tx *store.Tx) error {
 		seq, err := tx.Sequence()
 		if err != nil {
@@ -144,10 +145,9 @@ func (l *Leader) write(ctx context.Context, priority shared.Priority, op store.O
 // commit publishes volatile inputs alongside the installed rows, even
 // when the caller cancelled after proposal or only a receipt changed.
 func (l *Leader) commit(ctx context.Context, priority shared.Priority, op store.Operation, decide func(decision) ([]byte, error), publish func()) (shared.Reply, error) {
-	// An ordinary operation must never occupy a worker's receipt slot,
-	// including before the machine first joins.
-	if op.Round == 0 && strings.HasPrefix(op.ID, checkinPrefix) {
-		return shared.Reply{}, fieldErr(contract.CodeRequestInvalid, "operation_id", "checkin/ is reserved for worker rounds")
+	// Reserve internal receipts even before the first operation in a stream.
+	if op.Round == 0 && (strings.HasPrefix(op.ID, checkinPrefix) || strings.HasPrefix(op.ID, completePrefix) || op.ID == schedulerID) {
+		return shared.Reply{}, fieldErr(contract.CodeRequestInvalid, "operation_id", "reserved for internal queue operations")
 	}
 	var pending *txn
 	return l.driver.Write(ctx, l.term, priority, op, func(tx *store.Tx) ([]byte, error) {

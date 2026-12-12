@@ -49,6 +49,10 @@ func replicatedWorker(t *testing.T) (*harness, *roundAPI) {
 	h.w.wg.Wait()
 	h.root = t.TempDir()
 	h.api.custodyProofs = true
+	// A real offer requires measured RAM in the check-in.
+	h.prober.set(func(s *contract.Sample) {
+		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 8 << 30, FreeBytes: 6 << 30, ReserveBytes: 1 << 30}}
+	})
 	api := &roundAPI{fakeAPI: h.api, term: 4}
 	h.bootReplicated(api)
 	return h, api
@@ -275,6 +279,77 @@ func testRetryBeforeCommit(t *testing.T, outage time.Duration) {
 	h.cycle()
 	if !h.gone(ref1)() {
 		t.Fatal("started after the outstanding sample expired")
+	}
+}
+
+type samplingStager struct {
+	fakeStager
+	sample func()
+}
+
+func (s samplingStager) Stage(ctx context.Context, l contract.Launch, dir string) (contract.Staged, error) {
+	s.sample()
+	return s.fakeStager.Stage(ctx, l, dir)
+}
+
+func TestReplicatedStartRAM(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		free                      uint64
+		duringSetup, stale, allow bool
+	}{
+		{name: "at reserve", free: 1 << 30},
+		{name: "short by one byte", free: 2<<30 - 1},
+		{name: "exact fit", free: 2 << 30, allow: true},
+		{name: "lost during setup", free: 2<<30 - 1, duringSetup: true},
+		{name: "aged during setup", free: 6 << 30, duringSetup: true, stale: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h, api := replicatedWorker(t)
+				sample := func() {
+					h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = tc.free })
+					h.w.observe(h.ctx, false)
+					if tc.stale {
+						h.clock.Advance(time.Minute)
+					}
+				}
+				staged := false
+				h.w.cfg.Stager = samplingStager{sample: func() {
+					staged = true
+					if tc.duringSetup {
+						sample()
+					}
+				}}
+				api.edit = func(r *contract.CheckinReply) {
+					if !tc.duringSetup {
+						sample()
+					}
+					r.Directives = []contract.Directive{start(ref1)}
+				}
+				h.cycle()
+				api.edit = nil
+				synctest.Wait()
+				if c := api.sent; c.Retry || c.Sample.MemoryStale || c.Sample.Pools[0].FreeBytes != 6<<30 {
+					t.Fatal("expected a fresh round with ample room")
+				}
+				if tc.allow {
+					if h.runner.count() != 1 {
+						t.Fatal("refused a reservation that still fits")
+					}
+					return
+				}
+				h.cycle()
+				r, ok := h.report(ref1)
+				if !ok || r.Phase != contract.PhaseRefused || r.Started || r.Cause == nil ||
+					r.Cause.Code != contract.CauseMemoryHeadroom || r.Cause.Operation != "launch" || h.runner.count() != 0 {
+					t.Fatalf("missing RAM refusal before start: %+v", r)
+				}
+				if staged != tc.duringSetup {
+					t.Fatal("staged despite superseded RAM")
+				}
+			})
+		})
 	}
 }
 

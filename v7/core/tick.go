@@ -12,30 +12,43 @@ import (
 // Tick applies custody expiry and clocked stops, then replans.
 func (q *Queue) Tick(ctx context.Context) error {
 	q.mu.Lock()
-	var lost []machineLoss
-	err := q.tx(func(w *txn) error {
-		lost = q.tickMachines(w)
-		q.tickStops(w)
-		q.tickJobs(w)
-		return nil
-	})
+	lost, err := q.local().stageTick()
 	if err == nil {
-		for _, l := range lost {
-			q.machines[l.machine].lost = true
-		}
+		q.publishLosses(lost)
 	}
 	q.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	for _, l := range lost {
-		log.Printf("queue: machine %q lost: last check-in %v, last contact %v, deadline %v",
-			l.machine, l.lastSeen.UTC(), l.contact.UTC(), l.deadline.UTC())
-	}
+	logLosses(lost)
 	if err := q.prune(); err != nil {
 		return err
 	}
 	return q.planPass()
+}
+
+func (q decision) stageTick() ([]machineLoss, error) {
+	var lost []machineLoss
+	err := q.change(func(w *txn) error {
+		lost = q.tickMachines(w)
+		q.tickStops(w)
+		q.tickJobs(w)
+		return nil
+	})
+	return lost, err
+}
+
+func (q *Queue) publishLosses(lost []machineLoss) {
+	for _, l := range lost {
+		q.machines[l.machine].lost = true
+	}
+}
+
+func logLosses(lost []machineLoss) {
+	for _, l := range lost {
+		log.Printf("queue: machine %q lost: last check-in %v, last contact %v, deadline %v",
+			l.machine, l.lastSeen.UTC(), l.contact.UTC(), l.deadline.UTC())
+	}
 }
 
 type machineLoss struct {
@@ -179,7 +192,17 @@ func (q *Queue) startMissed(w *txn, j *store.Job) bool {
 // transactions: after downtime the backlog is large, and every check-in's
 // commit waits for the writer.
 func (q *Queue) prune() error {
-	if _, err := q.db.Write(func(tx *store.Tx) error {
+	return q.pruneWith(q.db)
+}
+
+type pruningStore interface {
+	Read(func(*store.Tx) error) error
+	Write(func(*store.Tx) error) (uint64, error)
+	Prune(time.Time, int) (int64, error)
+}
+
+func (q *Queue) pruneWith(db pruningStore) error {
+	if _, err := db.Write(func(tx *store.Tx) error {
 		return tx.ExpireCompletions(q.clock.Now().Add(-contract.WebhookRetention), pruneBatch)
 	}); err != nil {
 		return err
@@ -189,7 +212,7 @@ func (q *Queue) prune() error {
 	}
 	cutoff := q.clock.Now().Add(-q.cfg.FileRetention)
 	for {
-		n, err := q.db.Prune(cutoff, pruneBatch)
+		n, err := db.Prune(cutoff, pruneBatch)
 		if err != nil {
 			return err
 		}
@@ -197,10 +220,10 @@ func (q *Queue) prune() error {
 			break
 		}
 	}
-	if err := q.pruneCapacity(); err != nil {
+	if err := q.pruneCapacity(db); err != nil {
 		return err
 	}
-	return q.pruneLogs(cutoff.UnixNano())
+	return pruneLogs(db, cutoff.UnixNano())
 }
 
 // logCursor is the last finished job, in finish order, whose logs are gone.
@@ -218,9 +241,9 @@ const logCursorSetting = "core.logs.pruned"
 // once its finish passes retention. Jobs are walked in finish order from
 // the durable cursor; each write deletes at most pruneBatch rows found
 // through the job index, and moves the cursor past the jobs it emptied.
-func (q *Queue) pruneLogs(cutoff int64) error {
+func pruneLogs(db pruningStore, cutoff int64) error {
 	var cur logCursor
-	if err := q.db.Read(func(tx *store.Tx) error {
+	if err := db.Read(func(tx *store.Tx) error {
 		_, err := tx.Get(store.Settings, logCursorSetting, &cur)
 		return err
 	}); err != nil {
@@ -228,7 +251,7 @@ func (q *Queue) pruneLogs(cutoff int64) error {
 	}
 	for {
 		var next []logCursor
-		if err := q.db.Read(func(tx *store.Tx) error {
+		if err := db.Read(func(tx *store.Tx) error {
 			return tx.FinishedJobs(cur.Finished, cur.Job, cutoff, pruneJobs, func(id string, at int64) error {
 				next = append(next, logCursor{Finished: at, Job: id})
 				return nil
@@ -241,7 +264,7 @@ func (q *Queue) pruneLogs(cutoff int64) error {
 		}
 		for len(next) > 0 {
 			var emptied int
-			_, err := q.db.Write(func(tx *store.Tx) error {
+			_, err := db.Write(func(tx *store.Tx) error {
 				emptied = 0
 				for left := int64(pruneBatch); emptied < len(next) && left > 0; {
 					n, err := tx.Exec(store.Logs, "n IN (SELECT n FROM logs WHERE job = ? LIMIT ?)", next[emptied].Job, left)

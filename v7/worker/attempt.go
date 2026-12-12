@@ -316,6 +316,9 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	if cause != nil {
 		return w.refuse(a, cause, nil)
 	}
+	if cause := w.ramRefusal(a); cause != nil {
+		return w.refuse(a, cause, nil)
+	}
 	if err := makeDirs(a.dirs); err != nil {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}, err)
 	}
@@ -424,6 +427,11 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		}
 		if l.Variant.Environment != nil {
 			req.Recipe = *l.Variant.Environment
+		}
+		if l.Check {
+			if cause := w.ramRefusal(a); cause != nil {
+				return w.refuse(a, cause, nil), nil
+			}
 		}
 		began := w.clock.Now()
 		act, err = w.prepareEnvironment(a, req)
@@ -546,6 +554,10 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	if w.reexec {
 		w.startMu.Unlock()
 		return nil, nil // the next process launches it again from its record
+	}
+	if cause := w.ramRefusal(a); cause != nil {
+		w.startMu.Unlock()
+		return w.refuse(a, cause, nil), nil
 	}
 	proc, err := w.cfg.Runner.Start(context.WithoutCancel(a.ctx), spec)
 	w.startMu.Unlock()
@@ -694,6 +706,32 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	return nil
 }
 
+// A tree let go holds resources until it exits (an XPU tree drains cooperatively).
+func (a *attempt) holdsResources() bool {
+	return a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased && a.phase != contract.PhaseRefused && (!a.letGo || a.proc != nil)
+}
+
+// A newer sample can supersede the leader's inventory during the round
+// or during setup. Charge other reservations even before they have a tree.
+func (w *worker) ramRefusal(a *attempt) *contract.Cause {
+	if w.cfg.Cluster == "" {
+		return nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	expected := map[contract.AttemptRef]map[string]uint64{a.ref: {"ram": a.launch.Expected["ram"]}}
+	for ref, other := range w.attempts {
+		if other != a && other.holdsResources() {
+			expected[ref] = other.launch.Expected
+		}
+	}
+	if w.clock.Now().Sub(w.memoryAt) <= w.period && w.sample.PoolsRoom(a.ref, expected, nil) {
+		return nil
+	}
+	return &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseMemoryHeadroom,
+		Reason: "current RAM readings do not confirm room for the reservation"}
+}
+
 // devicesFor resolves the launch's devices against this machine's inventory
 // and refuses a device that is gone, faulted, or held by another live
 // attempt it can't share by the planner's own rule (contract.SharesDevice).
@@ -702,9 +740,7 @@ func (w *worker) devicesFor(a *attempt) ([]contract.Device, *contract.Cause) {
 	defer w.mu.Unlock()
 	held := map[string]bool{}
 	for _, other := range w.attempts {
-		// A tree let go holds its cards until it exits (an XPU tree drains cooperatively).
-		holds := other.phase != contract.PhaseExited && other.phase != contract.PhaseReleased && other.phase != contract.PhaseRefused && (!other.letGo || other.proc != nil)
-		if other != a && holds &&
+		if other != a && other.holdsResources() &&
 			!contract.SharesDevice(other.launch.WholeDevices, a.launch.WholeDevices) {
 			for _, id := range other.launch.Devices {
 				held[id] = true
