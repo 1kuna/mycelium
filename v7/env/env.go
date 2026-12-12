@@ -147,6 +147,8 @@ func (c *Cache) isolatedBuildPrerequisite(checkStaging bool) *contract.CauseErro
 	return nil
 }
 
+const buildProbeDeadlineReason = "isolated build probe did not finish before its deadline"
+
 // IsolatedBuildStatus is empty when the runtime and staging storage passed.
 func (c *Cache) IsolatedBuildStatus(ctx context.Context) string {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -165,7 +167,7 @@ func (c *Cache) IsolatedBuildStatus(ctx context.Context) string {
 		case <-done:
 		case <-cleanup.C:
 		}
-		return "isolated build probe did not finish before its deadline"
+		return buildProbeDeadlineReason
 	}
 }
 
@@ -174,6 +176,9 @@ func (c *Cache) isolatedBuildStatus(ctx context.Context) string {
 		return failure.Cause.Reason
 	}
 	if err := c.probeBuildVolume(ctx); err != nil {
+		if err == ctx.Err() {
+			return buildProbeDeadlineReason
+		}
 		var failure *contract.CauseError
 		if errors.As(err, &failure) && failure.Cause.Code == contract.CauseIsolatedBuildUnavailable {
 			return failure.Cause.Reason

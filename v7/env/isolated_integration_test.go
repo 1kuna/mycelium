@@ -394,13 +394,17 @@ func TestBuildProbeFetchesInstallerBeforeMounting(t *testing.T) {
 	stage := filepath.Join(c.project.root, publicBuilds, buildVolumeProbeKey)
 	fetching := make(chan error, 1)
 	fetchTool = func(ctx context.Context, _ string) (io.ReadCloser, error) {
-		_, err := os.Stat(stage)
-		fetching <- err
-		<-ctx.Done()
-		return nil, ctx.Err()
+		body, response := io.Pipe()
+		go func() {
+			_, err := os.Stat(stage)
+			fetching <- err
+			<-ctx.Done()
+			response.CloseWithError(ctx.Err())
+		}()
+		return body, nil
 	}
-	result := make(chan string, 1)
-	go func() { result <- c.IsolatedBuildStatus(ctx) }()
+	result := make(chan error, 1)
+	go func() { result <- c.probeBuildVolume(ctx) }()
 	select {
 	case err := <-fetching:
 		if !errors.Is(err, os.ErrNotExist) {
@@ -412,5 +416,7 @@ func TestBuildProbeFetchesInstallerBeforeMounting(t *testing.T) {
 		t.Error("probe did not fetch the installer")
 	}
 	cancel()
-	<-result
+	if err := <-result; err != context.Canceled {
+		t.Fatalf("probe cancellation was reported as a setup failure: %v", err)
+	}
 }

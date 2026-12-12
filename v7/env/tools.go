@@ -118,8 +118,11 @@ func (c *Cache) cachedTool(ctx context.Context, r toolRelease, digest string) (s
 	}
 	data, err := io.ReadAll(io.LimitReader(body, 128<<20+1))
 	body.Close()
-	if err != nil || len(data) > 128<<20 {
-		return "", fmt.Errorf("pinned %s archive is incomplete or too large", r.name)
+	if err != nil {
+		return "", fmt.Errorf("read pinned %s archive: %w", r.name, err)
+	}
+	if len(data) > 128<<20 {
+		return "", fmt.Errorf("pinned %s archive is too large", r.name)
 	}
 	if sum := sha256.Sum256(data); hex.EncodeToString(sum[:]) != r.sha256 {
 		return "", fmt.Errorf("pinned %s archive checksum differs", r.name)

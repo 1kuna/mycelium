@@ -61,18 +61,20 @@ func TestDevExtensionFailedCheckDecidedOncePerRoute(t *testing.T) {
 d=$(myce extension add fixture | cut -d' ' -f3)
 printf 'name: by-digest\nproject: p\nextension: fixture@1\nextension_digest: %s\nneeds: {platform: fake}\n' "$d" > job.yaml
 id=$(myce submit job.yaml)
-i=0
-until myce status "$id" | grep -q 'cant run anywhere'; do i=$((i+1)); [ $i -lt 200 ] || exit 3; sleep 0.1; done
-myce status "$id"
+until myce status "$id" > status.log && grep -q 'cant run anywhere' status.log; do sleep 0.25; done
+cat status.log
 wc -l < checks.log > held.count
 myce extension check --gpu fake --device 0 --host fake-1 --digest "$d" fixture@1 || true`
 	var out, errOut bytes.Buffer
+	// Let the session deadline bound the wait across both workers and the
+	// explicit recheck. Each worker must report its check through the queue.
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	code := Session(ctx, []string{"--", "sh", "-c", script}, strings.NewReader(""), &out, &errOut)
 	want := "the qualification check of extension fixture@1 failed on " + runtime.GOOS + "/" + runtime.GOARCH + "/fake/1"
 	if code != 0 || !strings.Contains(out.String(), want) {
-		t.Fatalf("exit %d, missing %q\nstdout %s\nstderr %s", code, want, out.String(), errOut.String())
+		status, _ := os.ReadFile(filepath.Join(dir, "status.log"))
+		t.Fatalf("exit %d, missing %q\nstdout %s\nstderr %s\nlatest status %s", code, want, out.String(), errOut.String(), status)
 	}
 	held, _ := os.ReadFile(filepath.Join(dir, "held.count"))
 	all, _ := os.ReadFile(filepath.Join(dir, "checks.log"))

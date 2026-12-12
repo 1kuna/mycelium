@@ -109,6 +109,9 @@ func (c *Cache) probeBuildVolume(ctx context.Context) (err error) {
 	// wait or cancellation then holds no mounted probe volume.
 	installer, err := c.project.isolatedUV(ctx)
 	if err != nil {
+		if canceled := ctx.Err(); canceled != nil && errors.Is(err, canceled) {
+			return canceled
+		}
 		return isolationSetupFailure(contract.BuildDiagnosticMissingTool, err)
 	}
 	defer func() {
