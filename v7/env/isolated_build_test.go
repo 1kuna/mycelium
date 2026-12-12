@@ -38,7 +38,7 @@ func TestCanceledIsolatedStepPreservesUnsettledCustody(t *testing.T) {
 	defer cancel()
 	ended := make(chan error, 1)
 	go func() {
-		_, err := c.runStep(ctx, contract.ProcessSpec{IsolatedBuild: true, Dirs: contract.AttemptDirs{Root: root}}, custody)
+		_, err := c.runStep(ctx, contract.ProcessSpec{IsolatedBuild: true, Dirs: contract.AttemptDirs{Root: root}}, custody, true)
 		ended <- err
 	}()
 	select {

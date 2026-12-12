@@ -39,7 +39,9 @@ type Checkin struct {
 	Cached          []string        `json:"cached,omitempty"`    // input cache keys
 	Attempts        []AttemptReport `json:"attempts"`            // every attempt this worker holds, including released ones not yet acknowledged
 
-	Prewarm            bool                              `json:"prewarm,omitempty"`             // understands GPU environment preparation
+	Prewarm            bool                              `json:"prewarm,omitempty"` // understands GPU environment preparation
+	SharedHost         bool                              `json:"shared_host,omitempty"`
+	BuildRAM           uint64                            `json:"build_ram,omitempty"`           // active shared builder's reservation
 	PrewarmReceipts    bool                              `json:"prewarm_receipts,omitempty"`    // reports the build request and typed failure
 	PublicEnvironments bool                              `json:"public_environments,omitempty"` // can retain read-only public environments for ephemeral jobs
 	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`        // active and failed builds by recipe key
@@ -150,6 +152,13 @@ type CheckinBinding struct {
 	Replayed bool   `json:"replayed,omitempty"`
 }
 
+// PreparationLimits bounds one background builder on a shared host.
+// GrantBytes is its share after the queue charges all live grants.
+type PreparationLimits struct {
+	ReserveBytes uint64 `json:"reserve_bytes"`
+	GrantBytes   uint64 `json:"grant_bytes"`
+}
+
 // CheckinReply carries directives. Directives are idempotent by Ref.
 type CheckinReply struct {
 	Binding       *CheckinBinding   `json:"binding,omitempty"`
@@ -166,10 +175,11 @@ type CheckinReply struct {
 	DiskNeed      map[string]uint64 `json:"disk_need,omitempty"` // volume ID -> bytes wanted above the floor
 	Tools         []string          `json:"tools,omitempty"`     // every needs.tools name of live jobs; the worker reports checked and found names in inventory
 
-	PrepareKey  string             `json:"prepare_key,omitempty"`  // this worker's next ranked environment build
-	PrepareID   string             `json:"prepare_id,omitempty"`   // durable request which the worker echoes
-	PrepareLogs bool               `json:"prepare_logs,omitempty"` // a job on this receipt accepts logs
-	Recipe      *EnvironmentRecipe `json:"recipe,omitempty"`       // omitted when the worker already holds PrepareKey
+	PrepareLimits *PreparationLimits `json:"prepare_limits,omitempty"`
+	PrepareKey    string             `json:"prepare_key,omitempty"`  // this worker's next ranked environment build
+	PrepareID     string             `json:"prepare_id,omitempty"`   // durable request which the worker echoes
+	PrepareLogs   bool               `json:"prepare_logs,omitempty"` // a job on this receipt accepts logs
+	Recipe        *EnvironmentRecipe `json:"recipe,omitempty"`       // omitted when the worker already holds PrepareKey
 }
 
 // PreparationLog travels separately because EnvironmentPreparation also
@@ -344,40 +354,41 @@ type PlanSample struct {
 
 // Launch is everything a worker needs to run one exact attempt.
 type Launch struct {
-	PlannedOn        PlanSample               `json:"planned_on,omitzero"`
-	Ref              AttemptRef               `json:"ref"`
-	Project          string                   `json:"project"`
-	Class            string                   `json:"class"`
-	Command          []string                 `json:"command"`
-	Args             []string                 `json:"args,omitempty"` // an extension's job arguments, appended to its resolved main command
-	Workdir          string                   `json:"workdir,omitempty"`
-	Env              map[string]string        `json:"env,omitempty"` // run.env only; the worker adds MYCE_* and filters
-	Sidecars         []Sidecar                `json:"sidecars,omitempty"`
-	Variant          Variant                  `json:"variant"`
-	Devices          []string                 `json:"devices,omitempty"`
-	WholeDevices     bool                     `json:"whole_devices,omitempty"` // no other attempt shares its devices (SharesDevice)
-	Cores            float64                  `json:"cores"`
-	Expected         map[string]uint64        `json:"expected"` // pool -> E; the worker's own stop rule uses it
-	OOMScoreAdj      int                      `json:"oom_score_adj,omitempty"`
-	MemoryLimit      uint64                   `json:"memory_limit,omitempty"` // opt-in hard cap
-	WallTime         time.Duration            `json:"wall_time,omitempty"`
-	Inputs           FileManifest             `json:"inputs,omitempty"` // uploaded and dependency files, by destination
-	SharedInputs     map[string]SharedInput   `json:"shared_inputs,omitempty"`
-	Models           map[string]ModelSnapshot `json:"model_snapshots,omitempty"`
-	Source           *FileRef                 `json:"source,omitempty"` // frozen source bundle (prepare_source)
-	Outputs          map[string]string        `json:"outputs,omitempty"`
-	KeepOnFailure    []KeepFile               `json:"keep_on_failure,omitempty"`
-	Resumable        bool                     `json:"resumable"`
-	CheckpointPolicy string                   `json:"checkpoint_policy,omitempty"` // local_files sets MYCE_CHECKPOINT_PROTOCOL
-	Resume           *FileCheckpoint          `json:"resume,omitempty"`            // newest accepted generation
-	SaveTime         time.Duration            `json:"save_time,omitempty"`         // measured; 0 = none yet
-	Interruption     time.Duration            `json:"interruption"`                // host's measured mean time between interruptions
-	Logs             string                   `json:"logs,omitempty"`
-	WorkerData       string                   `json:"worker_data,omitempty"`
-	Extension        *Extension               `json:"extension,omitempty"`
-	Check            bool                     `json:"check,omitempty"`      // run the variant's qualification check before the command
-	CheckOnly        bool                     `json:"check_only,omitempty"` // an extension check job: run the check again and nothing else
-	StartBy          *time.Time               `json:"start_by,omitempty"`   // production: the command may not begin after this
+	InteractiveReserveGB uint64                   `json:"interactive_reserve_gb,omitempty"` // positive on queue-profiled hosts
+	PlannedOn            PlanSample               `json:"planned_on,omitzero"`
+	Ref                  AttemptRef               `json:"ref"`
+	Project              string                   `json:"project"`
+	Class                string                   `json:"class"`
+	Command              []string                 `json:"command"`
+	Args                 []string                 `json:"args,omitempty"` // an extension's job arguments, appended to its resolved main command
+	Workdir              string                   `json:"workdir,omitempty"`
+	Env                  map[string]string        `json:"env,omitempty"` // run.env only; the worker adds MYCE_* and filters
+	Sidecars             []Sidecar                `json:"sidecars,omitempty"`
+	Variant              Variant                  `json:"variant"`
+	Devices              []string                 `json:"devices,omitempty"`
+	WholeDevices         bool                     `json:"whole_devices,omitempty"` // no other attempt shares its devices (SharesDevice)
+	Cores                float64                  `json:"cores"`
+	Expected             map[string]uint64        `json:"expected"` // pool -> E; the worker's own stop rule uses it
+	OOMScoreAdj          int                      `json:"oom_score_adj,omitempty"`
+	MemoryLimit          uint64                   `json:"memory_limit,omitempty"` // opt-in hard cap
+	WallTime             time.Duration            `json:"wall_time,omitempty"`
+	Inputs               FileManifest             `json:"inputs,omitempty"` // uploaded and dependency files, by destination
+	SharedInputs         map[string]SharedInput   `json:"shared_inputs,omitempty"`
+	Models               map[string]ModelSnapshot `json:"model_snapshots,omitempty"`
+	Source               *FileRef                 `json:"source,omitempty"` // frozen source bundle (prepare_source)
+	Outputs              map[string]string        `json:"outputs,omitempty"`
+	KeepOnFailure        []KeepFile               `json:"keep_on_failure,omitempty"`
+	Resumable            bool                     `json:"resumable"`
+	CheckpointPolicy     string                   `json:"checkpoint_policy,omitempty"` // local_files sets MYCE_CHECKPOINT_PROTOCOL
+	Resume               *FileCheckpoint          `json:"resume,omitempty"`            // newest accepted generation
+	SaveTime             time.Duration            `json:"save_time,omitempty"`         // measured; 0 = none yet
+	Interruption         time.Duration            `json:"interruption"`                // host's measured mean time between interruptions
+	Logs                 string                   `json:"logs,omitempty"`
+	WorkerData           string                   `json:"worker_data,omitempty"`
+	Extension            *Extension               `json:"extension,omitempty"`
+	Check                bool                     `json:"check,omitempty"`      // run the variant's qualification check before the command
+	CheckOnly            bool                     `json:"check_only,omitempty"` // an extension check job: run the check again and nothing else
+	StartBy              *time.Time               `json:"start_by,omitempty"`   // production: the command may not begin after this
 
 	CacheOnly         bool `json:"cache_only,omitempty"`         // this grant cannot build required shared recipes
 	RetainEnvironment bool `json:"retain_environment,omitempty"` // the ephemeral job uses a read-only public recipe

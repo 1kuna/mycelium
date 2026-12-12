@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -177,7 +178,8 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 		reply.PrepareKey = r.Key
 		return
 	}
-	if c.Sample.AtDiskFloor() || !q.preparationRAM(w, m, c.Sample) {
+	shared := m.InteractiveReserveGB > 0 || m.Inventory.Role == "interactive"
+	if c.Sample.AtDiskFloor() || shared && !c.SharedHost || !q.preparationRAM(w, m, c.Sample) {
 		return
 	}
 	mv := contract.MachineView{Inventory: m.Inventory, PublicEnvironments: c.PublicEnvironments}
@@ -212,6 +214,22 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 	}
 	if c.Sample.FreeCPUs < 1 {
 		return
+	}
+	if shared {
+		// Pending starts already own their expected growth, including offers
+		// the worker has not yet received. Reserve only what remains.
+		var running []contract.RunningAttempt
+		for id := range q.attempts {
+			a := w.attemptOr(id)
+			if a.Machine == m.ID && a.Live() {
+				running = append(running, contract.RunningAttempt{Ref: a.Ref, Expected: a.Expected})
+			}
+		}
+		ram := plan.PreparationRAM(c.Sample, running)
+		if ram == 0 || awaitingRAM(m, c.Sample) {
+			return
+		}
+		reply.PrepareLimits = &contract.PreparationLimits{ReserveBytes: m.InteractiveReserveGB << 30, GrantBytes: ram}
 	}
 	// Queue-first upgrades still offer unchanged recipes to older workers.
 	// Their failure reports do not identify a request or distinguish resource

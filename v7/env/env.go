@@ -1008,10 +1008,10 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 	if req.PrepareStep != nil {
 		defer req.PrepareStep(&spec)()
 	}
-	return c.runStep(ctx, spec, custody)
+	return c.runStep(ctx, spec, custody, false)
 }
 
-func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody string) (contract.AttemptReading, error) {
+func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody string, boundedStop bool) (contract.AttemptReading, error) {
 	if custody != "" {
 		admit := spec.Record
 		spec.Record = func(c contract.Custody) error {
@@ -1036,7 +1036,7 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 	case exit = <-done:
 	case <-ctx.Done():
 		canceled = ctx.Err()
-		if spec.IsolatedBuild {
+		if boundedStop {
 			stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			exit, err = stopBuildStep(stopCtx, p, done)

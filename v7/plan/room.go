@@ -92,11 +92,21 @@ func ReservationFits(sample contract.Sample, running []contract.RunningAttempt, 
 	return guestRAM == "" || guest != nil && guest.slack >= 0
 }
 
+// PreparationRAM is the room left after all existing grants. A builder
+// has no paired footprint and must wait for a post-release reading.
+func PreparationRAM(sample contract.Sample, running []contract.RunningAttempt) uint64 {
+	m := accountMemory(&contract.MachineView{Sample: sample, Running: running})
+	if sample.MemoryStale || m.startHeld || m.released {
+		return 0
+	}
+	return uint64(max(0, m.slack("ram", nil)))
+}
+
 // accountMemory charges a single paired reading for placement and release.
 func accountMemory(mv *contract.MachineView) *machine {
 	m := &machine{v: mv, pools: map[string]*pool{}}
 	for _, pl := range mv.Sample.Pools {
-		m.pools[pl.Name] = &pool{ceil: clampBytes(pl.Ceiling()), slack: clampBytes(pl.FreeBytes) - clampBytes(pl.ReserveBytes)}
+		m.pools[pl.Name] = &pool{ceil: clampBytes(pl.Ceiling()), slack: clampBytes(pl.FreeBytes) - clampBytes(pl.AdmissionReserve())}
 		m.startHeld = m.startHeld || pl.BlocksStart()
 		m.atReserve = m.atReserve || pl.AtReserve()
 	}
@@ -139,6 +149,11 @@ func accountMemory(mv *contract.MachineView) *machine {
 			unlisted += a.Cores
 		}
 		m.holders = append(m.holders, h)
+	}
+	// The builder has no attempt reading to credit against its reservation.
+	if mv.BuildRAM > 0 && m.pools["ram"] != nil {
+		commits["ram"] += clampBytes(mv.BuildRAM)
+		m.pools["ram"].slack -= clampBytes(mv.BuildRAM)
 	}
 	m.released = len(readings) > 0
 	for name, pl := range m.pools {
@@ -354,7 +369,7 @@ func every(*holder) bool { return true }
 func (m *machine) ramCapacity() int64 {
 	for _, p := range m.v.Sample.Pools {
 		if p.Name == "ram" {
-			return clampBytes(p.CapacityBytes - min(p.CapacityBytes, p.ReserveBytes))
+			return clampBytes(p.AdmissionCapacity())
 		}
 	}
 	return clampBytes(m.v.Inventory.RAMBytes)

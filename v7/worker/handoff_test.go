@@ -463,6 +463,27 @@ func qualificationStart() contract.Directive {
 	})
 }
 
+func TestSharedQualificationRAM(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.prober.set(func(s *contract.Sample) {
+			s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 16 << 30, FreeBytes: 12 << 30}}
+		})
+		runner := &admissionRunner{h: h, dropAt: "check"}
+		h.w.cfg.Envs = env.New(t.TempDir(), nil, runner)
+		d := qualificationStart()
+		d.Launch.InteractiveReserveGB = 1
+		h.api.push(contract.CheckinReply{Directives: []contract.Directive{d}})
+		h.cycle()
+		synctest.Wait()
+		h.cycle()
+		report, ok := h.report(ref1)
+		if !ok || !report.Cause.ReservationSuperseded() || len(runner.released) != 1 || runner.released[0] != "setup" {
+			t.Fatalf("setup/check did not recheck the shared reserve: released=%v report=%+v", runner.released, report)
+		}
+	})
+}
+
 func TestReplicatedQualificationRAM(t *testing.T) {
 	for _, step := range []string{"setup", "check"} {
 		t.Run(step, func(t *testing.T) {

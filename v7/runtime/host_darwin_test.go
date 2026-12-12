@@ -1187,3 +1187,30 @@ while [ ! -f finished ]; do /bin/sleep 0.02; done
 		t.Fatalf("the active lease did not survive old custody cleanup: %+v", e)
 	}
 }
+
+// The outer job already owns the Seatbelt profile. Use a fixture at the
+// confiner boundary, as in TestMonitorInheritance, so the real supervisor
+// and launcher run without trying to install a second profile.
+type fixtureHost struct {
+	darwinHost
+	tool string
+}
+
+func (h fixtureHost) admit(p *plan) error {
+	p.Policy.Tool = h.tool
+	return nil
+}
+
+func FixtureRunner(t *testing.T) contract.Runner {
+	t.Helper()
+	tool := filepath.Join(t.TempDir(), "confiner")
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\nshift 2\nexec \"$@\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{}
+	if err := r.init(); err != nil {
+		t.Fatal(err)
+	}
+	r.host = fixtureHost{tool: tool}
+	return struct{ contract.Runner }{r}
+}

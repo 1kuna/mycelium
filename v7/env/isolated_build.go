@@ -605,7 +605,10 @@ func (c *Cache) runIsolatedBuildStep(ctx context.Context, stage, work, uv string
 	if req.PrepareStep != nil {
 		defer req.PrepareStep(&spec)()
 	}
-	reading, err := c.runStep(ctx, spec, filepath.Join(stage, stepFile))
+	// Startup probes can defer cleanup to recovery. A worker-owned build
+	// must keep reporting custody until the installer has actually exited.
+	probe := req.BuildRunning == nil && req.PrepareStep == nil
+	reading, err := c.runStep(ctx, spec, filepath.Join(stage, stepFile), probe)
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return reading, err
 	}

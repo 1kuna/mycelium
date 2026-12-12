@@ -97,14 +97,14 @@ func (p *pass) canPrepare(r *route) bool {
 	if state.State == contract.EnvironmentBuilding {
 		return true
 	}
-	if m.slack("ram", nil) <= 0 {
+	if m.v.BuildRAM == 0 && m.slack("ram", nil) <= 0 {
 		return false
 	}
 	if active := contract.OtherPreparation(m.v.Environments, r.missing.Key); active != "" {
 		// Yield can free the CPU needed to admit the replacement.
 		return r.j.v.Class == "production" && p.s.Needed[active] != "production"
 	}
-	return m.v.Sample.FreeCPUs >= 1
+	return m.v.BuildRAM == 0 && m.v.Sample.FreeCPUs >= 1
 }
 
 func (r *route) preparationDiskBlocked() bool {

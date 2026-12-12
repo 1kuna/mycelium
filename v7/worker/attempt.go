@@ -231,8 +231,15 @@ func (w *worker) awaitRelease(a *attempt) {
 // prepareEnvironment tries an attempt-owned view before ordinary preparation.
 // The same launch request governs the fallback, including cache-only grants.
 func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contract.Activation, error) {
-	if w.cfg.Cluster != "" {
+	shared := w.sharedHost(a)
+	if shared || w.cfg.Cluster != "" {
 		req.PrepareStep = func(spec *contract.ProcessSpec) func() {
+			if shared {
+				// Priority is independent of prewarm's CPU-only environment.
+				// Qualification must keep the grant's devices and sidecars.
+				spec.Background = true
+				spec.MemoryLimit = a.launch.MemoryLimit
+			}
 			spec.Record = func(contract.Custody) error { return w.admitStart(a) }
 			return w.trackSupervisor(a, spec)
 		}
@@ -506,7 +513,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		EnvOverlay:      act.Overlay,
 		SidecarOverlays: act.SidecarOverlays,
 		ImageCopies:     act.ImageCopies,
-		Background:      w.cfg.Node.Role == "interactive",
+		Background:      w.sharedHost(a),
 		Logs:            a.spool,
 
 		PlainPayload: l.Extension == nil,
@@ -564,7 +571,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		return nil, nil // the next process launches it again from its record
 	}
 	var untrack func()
-	if w.cfg.Cluster != "" {
+	if w.sharedHost(a) || w.cfg.Cluster != "" {
 		untrack = w.trackSupervisor(a, &spec)
 	}
 	proc, err := w.cfg.Runner.Start(context.WithoutCancel(a.ctx), spec)
@@ -763,11 +770,15 @@ func (w *worker) trackSupervisor(a *attempt, spec *contract.ProcessSpec) func() 
 	}
 }
 
+func (w *worker) sharedHost(a *attempt) bool {
+	return a.launch.InteractiveReserveGB > 0 || w.cfg.Node.Role == "interactive"
+}
+
 // Record calls this with custody on disk and the supervisor still suspended.
 // The grant already accounts for its own sample. A successor session starts
 // its sequence over, so its readings always supersede inherited grants.
 func (w *worker) admitStart(a *attempt) error {
-	if w.cfg.Cluster == "" {
+	if w.cfg.Cluster == "" && !w.sharedHost(a) {
 		return nil
 	}
 	w.mu.Lock()
@@ -776,7 +787,7 @@ func (w *worker) admitStart(a *attempt) error {
 		return context.Canceled
 	}
 	planned := a.launch.PlannedOn
-	if planned.Session == w.session && w.sample.Sequence <= planned.Sequence {
+	if !w.sharedHost(a) && planned.Session == w.session && w.sample.Sequence <= planned.Sequence {
 		return nil
 	}
 	var running []contract.RunningAttempt
@@ -786,7 +797,8 @@ func (w *worker) admitStart(a *attempt) error {
 		}
 	}
 	lane, _ := w.inventory.Lane(a.launch.Variant.Target)
-	if !plan.ReservationFits(w.sample, running, lane.RAMPool) {
+	sample := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB)
+	if !plan.ReservationFits(sample, running, lane.RAMPool) {
 		a.refusedSequence = w.sample.Sequence
 		return contract.ErrLaunchRAM
 	}

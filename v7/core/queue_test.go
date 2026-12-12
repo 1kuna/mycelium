@@ -2192,6 +2192,236 @@ func TestPolicyRevisionAndLedger(t *testing.T) {
 	}
 }
 
+func TestHostProfileMaintenance(t *testing.T) {
+	e := newEnv(t)
+	e.checkin("m1", "s1")
+	set := contract.HostOff{Machine: "m1", Action: "profile", InteractiveReserveGB: 8}
+	if _, err := e.q.SetHostOff(e.ctx, set); code(err) != "host_not_drained" {
+		t.Fatalf("changed a live host: %v", err)
+	}
+	if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range []func(*contract.HostOff){
+		func(r *contract.HostOff) { r.Action = "" },
+		func(r *contract.HostOff) { r.Action = "clear_profile" },
+		func(r *contract.HostOff) { r.Device = "card" },
+		func(r *contract.HostOff) { r.Stop = true },
+		func(r *contract.HostOff) { r.InteractiveReserveGB = 0 },
+		func(r *contract.HostOff) { r.InteractiveReserveGB = 33 },
+	} {
+		bad := set
+		change(&bad)
+		if _, err := e.q.SetHostOff(e.ctx, bad); code(err) != "host_control_invalid" {
+			t.Fatalf("accepted %+v: %v", bad, err)
+		}
+	}
+	st, err := e.q.SetHostOff(e.ctx, set)
+	if err != nil || st.Off == "" || st.InteractiveReserveGB != set.InteractiveReserveGB {
+		t.Fatalf("profile %+v: %v", st, err)
+	}
+	e.reopen()
+	e.checkin("m1", "s1")
+	st, err = e.q.HostState(e.ctx, "m1")
+	if err != nil || st.Off == "" || st.InteractiveReserveGB != set.InteractiveReserveGB {
+		t.Fatalf("lost profile after restart: %+v %v", st, err)
+	}
+	st, err = e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Action: "clear_profile"})
+	if err != nil || st.Off == "" || st.InteractiveReserveGB != 0 {
+		t.Fatalf("clear profile %+v: %v", st, err)
+	}
+}
+
+func TestHostProfileInstalledSlice(t *testing.T) {
+	e := newEnv(t)
+	inv := inventory
+	inv.Role, inv.SliceGB, inv.SliceCores = "interactive", 4, 2
+	req := contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, SharedHost: true,
+		Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{
+			{Name: "ram", CapacityBytes: inv.RAMBytes, SliceBytes: 4 << 30, FreeBytes: 24 << 30, ReserveBytes: 4 << 30},
+		}}}
+	check := func() {
+		t.Helper()
+		c := req
+		c.Sample.Pools = slices.Clone(req.Sample.Pools)
+		if _, err := e.q.Checkin(e.ctx, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check()
+	if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true}); err != nil {
+		t.Fatal(err)
+	}
+	set := contract.HostOff{Machine: "m1", Action: "profile", InteractiveReserveGB: 12}
+	if _, err := e.q.SetHostOff(e.ctx, set); err != nil {
+		t.Fatal(err)
+	}
+	e.q.mu.Lock()
+	mv := e.q.machineView(e.q.machines["m1"], e.clock.Now(), nil)
+	e.q.mu.Unlock()
+	ram := mv.Sample.Pools[0]
+	if mv.Inventory.SliceCores != 2 || ram.CapacityBytes != inv.RAMBytes || ram.AdmissionReserve() != 12<<30 || ram.Ceiling() != 4<<30 {
+		t.Fatalf("got %+v, cores %v", ram, mv.Inventory.SliceCores)
+	}
+	req.Sample.Pools[0].OwnersPeakBytes = 20 << 30
+	check()
+	if _, err := e.q.SetHostOff(e.ctx, set); code(err) != "host_control_invalid" {
+		t.Fatalf("accepted zero effective capacity: %v", err)
+	}
+}
+
+func TestHostProfilePreparation(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+		return []contract.Variant{{
+			Target: contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}, CPUCores: 1,
+			Environment: &contract.EnvironmentRecipe{Key: "ordinary", ImageKey: "isolated"},
+		}}, nil
+	}
+	e.reopen()
+	inv := inventory
+	inv.Kind.OS, inv.Kind.Arch = "darwin", "arm64"
+	inv.WheelImages, inv.IsolatedEnvironmentBuilds = true, "ready"
+	req := contract.Checkin{Machine: "mac", Session: "s", Inventory: &inv, Prewarm: true, PrewarmReceipts: true, SharedHost: true,
+		Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{
+			{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30},
+		}}}
+	check := func() contract.CheckinReply {
+		t.Helper()
+		c := req
+		c.Sample.Pools = slices.Clone(req.Sample.Pools)
+		r, err := e.q.Checkin(e.ctx, c)
+		if err != nil || find(r, contract.ActStart) != nil {
+			t.Fatalf("check-in: %+v %v", r, err)
+		}
+		return r
+	}
+	check()
+	off := contract.HostOff{Machine: "mac", Off: true}
+	set := contract.HostOff{Machine: "mac", Action: "profile", InteractiveReserveGB: 12}
+	for _, r := range []contract.HostOff{off, set, {Machine: "mac"}} {
+		if _, err := e.q.SetHostOff(e.ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := spec("x")
+	s.WorkerData = contract.WorkerDataEphemeral
+	e.submit(s)
+	e.tick()
+	req.SharedHost = false
+	if r := check(); r.Recipe != nil {
+		t.Fatal("sent an unbounded build to a previous worker")
+	}
+	req.SharedHost = true
+	check()
+	e.tick()
+	req.Sample.Pools[0].FreeBytes = 12 << 30
+	if r := check(); r.Recipe != nil {
+		t.Fatal("ignored owner burst after planning")
+	}
+	e.tick()
+	req.Sample.Pools[0].FreeBytes = 15 << 30
+	check()
+	e.tick()
+	r := check()
+	want := contract.PreparationLimits{ReserveBytes: 12 << 30, GrantBytes: 3 << 30}
+	if r.Recipe == nil || r.PrepareLimits == nil || *r.PrepareLimits != want {
+		t.Fatalf("build offer %+v, limits %+v", r, r.PrepareLimits)
+	}
+	if st, err := e.q.SetHostOff(e.ctx, off); err != nil || st.Quiescent {
+		t.Fatalf("outstanding offer counted as drained: %+v %v", st, err)
+	}
+	req.Environments = map[string]contract.EnvironmentPreparation{"isolated": {State: contract.EnvironmentBuilding, PrepareID: r.PrepareID}}
+	req.BuildRAM = want.GrantBytes
+	check()
+	if _, err := e.q.SetHostOff(e.ctx, set); code(err) != "host_not_drained" {
+		t.Fatalf("edited profile during builder cleanup: %v", err)
+	}
+	req.Environments, req.BuildRAM = nil, 0
+	check()
+	if _, err := e.q.SetHostOff(e.ctx, set); err != nil {
+		t.Fatalf("drain after builder cleanup: %v", err)
+	}
+}
+
+func TestHostProfileAdmission(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
+		v, err := cpuVariants(s, ext)
+		v[0].FirstRunHost = 2 << 30
+		return v, err
+	}
+	e.reopen()
+	e.checkin("m1", "s1")
+	for _, request := range []contract.HostOff{
+		{Machine: "m1", Off: true},
+		{Machine: "m1", Action: "profile", InteractiveReserveGB: 8},
+		{Machine: "m1"},
+	} {
+		if _, err := e.q.SetHostOff(e.ctx, request); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.submit(spec("one"))
+	e.tick()
+	// An owner burst between planning and the first offer must withhold it.
+	sample := contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 << 30, FreeBytes: 9 << 30}}}
+	reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", SharedHost: true, Sample: sample})
+	if err != nil || find(reply, contract.ActStart) != nil || sample.Pools[0].InteractiveReserveBytes != 0 {
+		t.Fatalf("burst or changed raw sample: %+v %v", reply, err)
+	}
+	reply = e.checkin("m1", "s1")
+	d := find(reply, contract.ActStart)
+	if d == nil || d.Launch.InteractiveReserveGB != 8 {
+		t.Fatalf("missing shared grant: %+v", reply)
+	}
+	if again := find(e.checkin("m1", "s1"), contract.ActStart); again == nil || again.Launch.InteractiveReserveGB != 8 {
+		t.Fatal("redelivery lost shared host priority")
+	}
+}
+
+func TestUnsharedPlacementAfterProfileRemoval(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	e.checkin("m1", "s1")
+	e.submit(spec("one"))
+	snapshot := func() contract.Snapshot {
+		e.q.mu.Lock()
+		defer e.q.mu.Unlock()
+		return e.q.snapshot()
+	}
+	before := snapshot()
+	for _, r := range []contract.HostOff{
+		{Machine: "m1", Off: true}, {Machine: "m1", Action: "profile", InteractiveReserveGB: 8},
+		{Machine: "m1", Action: "clear_profile"}, {Machine: "m1"},
+	} {
+		if _, err := e.q.SetHostOff(e.ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	after := snapshot()
+	if !reflect.DeepEqual(before.Machines, after.Machines) {
+		t.Fatal("profile leaked into unshared placement inputs")
+	}
+	placement := func(s contract.Snapshot) []byte {
+		p := e.cfg.Planner.Plan(s)
+		if len(p.Starts) != 1 {
+			t.Fatalf("expected a placement: %+v", p)
+		}
+		data, err := json.Marshal(p.Starts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	if !bytes.Equal(placement(before), placement(after)) {
+		t.Fatal("unshared placement changed")
+	}
+}
+
 func TestHostMaintenanceStopsAndReportsQuiescence(t *testing.T) {
 	e := newEnv(t)
 	j := e.submit(spec("x"))
@@ -2199,6 +2429,9 @@ func TestHostMaintenanceStopsAndReportsQuiescence(t *testing.T) {
 	hs, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true, Stop: true, Reason: "v7 cutover"})
 	if err != nil || hs.Off != "v7 cutover" || hs.Quiescent {
 		t.Fatalf("%+v %v", hs, err)
+	}
+	if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Action: "clear_profile"}); code(err) != "host_not_drained" {
+		t.Fatalf("changed a profile during drain: %v", err)
 	}
 	if find(e.checkin("m1", "s1", running(r)), contract.ActStop) == nil {
 		t.Fatal("no maintenance stop")

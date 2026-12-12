@@ -358,6 +358,9 @@ func (q *Queue) SetHostOff(ctx context.Context, r contract.HostOff) (contract.Ho
 	if q.machines[r.Machine] == nil {
 		return contract.HostState{}, apiErr(404, "machine_unknown", "machine is unknown")
 	}
+	if r.Action != "" || r.InteractiveReserveGB != 0 {
+		return q.setHostProfile(r)
+	}
 	reason := r.Reason
 	if r.Off && reason == "" {
 		reason = "maintenance"
@@ -392,6 +395,49 @@ func (q *Queue) SetHostOff(ctx context.Context, r contract.HostOff) (contract.Ho
 	return q.hostState(r.Machine), nil
 }
 
+// A drained host has no launch or build outstanding under the old profile.
+func (q *Queue) setHostProfile(r contract.HostOff) (contract.HostState, error) {
+	if r.Device != "" || r.Off || r.Stop || r.ExpectedReturn != nil || r.Reason != "" {
+		return contract.HostState{}, apiErr(400, "host_control_invalid", "a profile cannot change maintenance")
+	}
+	m := q.machines[r.Machine]
+	switch r.Action {
+	case "profile":
+		if r.InteractiveReserveGB == 0 || r.InteractiveReserveGB > m.rec.Inventory.RAMBytes>>30 {
+			return contract.HostState{}, apiErr(400, "host_control_invalid", "set a positive reserve within the host's RAM")
+		}
+	case "clear_profile":
+		if r.InteractiveReserveGB != 0 {
+			return contract.HostState{}, apiErr(400, "host_control_invalid", "omit the reserve when removing a profile")
+		}
+	default:
+		return contract.HostState{}, apiErr(400, "host_control_invalid", "expected profile or clear_profile")
+	}
+	st := q.hostState(r.Machine)
+	if st.Off == "" || !st.Quiescent {
+		return contract.HostState{}, apiErr(409, "host_not_drained", "take the host off and wait for it to become quiescent")
+	}
+	if r.Action == "profile" {
+		if !m.sharedHost {
+			return contract.HostState{}, apiErr(409, "worker_upgrade_required", "the worker must support shared host profiles")
+		}
+		sample := m.sample.WithInteractiveReserve(r.InteractiveReserveGB)
+		if sample.MemoryStale || !slices.ContainsFunc(sample.Pools, func(p contract.Pool) bool {
+			return p.Name == "ram" && p.Ceiling() > 0
+		}) {
+			return contract.HostState{}, apiErr(400, "host_control_invalid", "need a current RAM reading with capacity above the owner peak and reserves")
+		}
+	}
+	if err := q.tx(func(w *txn) error {
+		w.machine(r.Machine).InteractiveReserveGB = r.InteractiveReserveGB
+		w.kick = true
+		return nil
+	}); err != nil {
+		return contract.HostState{}, err
+	}
+	return q.hostState(r.Machine), nil
+}
+
 // HostState reports maintenance and whether a fresh report shows the
 // machine holds no known work or cleanup.
 func (q *Queue) HostState(ctx context.Context, machine string) (contract.HostState, error) {
@@ -409,7 +455,7 @@ func (q *Queue) readHostState(machine string) (contract.HostState, error) {
 
 func (q *Queue) hostState(id string) contract.HostState {
 	m := q.machines[id]
-	s := contract.HostState{Machine: id, Role: m.rec.Inventory.Role, SliceGB: m.rec.Inventory.SliceGB, SliceCores: m.rec.Inventory.SliceCores, Off: m.rec.Off, DevicesOff: m.rec.DevicesOff}
+	s := contract.HostState{Machine: id, InteractiveReserveGB: m.rec.InteractiveReserveGB, Role: m.rec.Inventory.Role, SliceGB: m.rec.Inventory.SliceGB, SliceCores: m.rec.Inventory.SliceCores, Off: m.rec.Off, DevicesOff: m.rec.DevicesOff}
 	now := q.clock.Now()
 	for _, a := range q.attempts {
 		if a.Machine == id {
@@ -417,6 +463,6 @@ func (q *Queue) hostState(id string) contract.HostState {
 		}
 	}
 	fresh := !m.lastSeen.IsZero() && now.Sub(m.lastSeen) <= m.allowance()
-	s.Quiescent = fresh && len(s.Running) == 0 && m.reported == 0
+	s.Quiescent = fresh && len(s.Running) == 0 && m.reported == 0 && !m.preparing && !m.custodyIncomplete
 	return s
 }

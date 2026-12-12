@@ -145,8 +145,13 @@ func TestCPUMeterKeepsLastReadingAcrossUnchangedCounters(t *testing.T) {
 // An interactive host reports its slice with its inventory, so the queue
 // keeps the CPU cap the cutover imported once the worker checks in.
 func TestInteractiveInventoryReportsItsSlice(t *testing.T) {
-	inv, err := Local(contract.NodeConfig{Role: "interactive", SliceGB: 6, SliceCores: 3}).Inventory(context.Background())
+	probe := Local(contract.NodeConfig{Role: "interactive", SliceGB: 6, SliceCores: 3})
+	inv, err := probe.Inventory(context.Background())
 	if err != nil || inv.Role != "interactive" || inv.SliceGB != 6 || inv.SliceCores != 3 {
 		t.Fatalf("inventory role %q slice %v GB %v cores: %v", inv.Role, inv.SliceGB, inv.SliceCores, err)
+	}
+	s, err := probe.Memory(t.Context(), nil)
+	if err != nil || len(s.Pools) == 0 || s.Pools[0].CapacityBytes != inv.RAMBytes || s.Pools[0].SliceBytes != 6<<30 {
+		t.Fatalf("physical pool and slice: %+v %v", s.Pools, err)
 	}
 }
