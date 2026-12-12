@@ -18,7 +18,7 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"strconv"
-	"sync"
+	"strings"
 	"syscall"
 	"time"
 
@@ -103,7 +103,7 @@ func executable() (string, error) {
 // queueRole serves the queue: plain HTTP on Listen for this machine, and
 // the pinned TLS endpoint on JoiningListen that other machines join and
 // work through, announced over mDNS (discovery grants no trust). It runs
-// the approved release first. During re-exec the kernel holds new connections
+// the approved release first. During handoff the kernel holds new connections
 // on the same two listening sockets until the new queue can serve them.
 func queueRole(args []string) error {
 	var hook string
@@ -122,82 +122,156 @@ func queueRole(args []string) error {
 	if len(allow) == 0 {
 		allow = n.NotifyAllow
 	}
-	listeners, err := listenQueue(n.Listen, n.JoiningListen)
+	exe, err := executable()
 	if err != nil {
 		return err
 	}
-	defer listeners.close()
+	sockets, err := queueFiles(n.Listen, n.JoiningListen)
+	if err != nil || len(sockets.files) == 0 {
+		return err
+	}
+	defer sockets.close()
+	if sockets.mode == candidate {
+		exe, _ = strings.CutSuffix(exe, ".pending")
+	}
 	fileStore, err := dev.ReadFileStoreConfig(n.DB)
 	if err != nil {
 		return err
 	}
 	cfg := dev.QueueConfig{DB: n.DB, FileStore: fileStore, Clock: contract.SystemClock{}, Retention: n.FileRetention, NASRoot: n.NASRoot, Hook: hook, NotifyAllow: allow,
 		API: api.Options{Token: token, Release: version, Local: &contract.CompactLocal{Queue: n.Queue, Host: n.Host}}}
-	if err := serveQueue(cfg, listeners); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	action, err := sockets.serveQueue(ctx, cfg, exe)
+	if err != nil || action == 0 || ctx.Err() != nil {
 		return err
 	}
-	if len(listeners.saved) > 0 {
-		return reexecWithListeners(listeners.saved)
+	if sockets.report != nil {
+		_, err := sockets.report.Write([]byte{action})
+		return err
 	}
-	return nil
+	if action == legacy {
+		sockets.close()
+		return reexec()
+	}
+	return sockets.supervise(ctx, exe, os.Args[1:])
 }
 
-// serveQueue closes the servers and database before queueRole execs the
-// replacement. Only the listening sockets survive an upgrade.
-func serveQueue(cfg dev.QueueConfig, listeners *queueListeners) error {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+// serveQueue returns an upgrade request only after all responses and the DB
+// are closed. The service's copies of the TCP sockets remain open.
+func (s queueSockets) serveQueue(ctx context.Context, cfg dev.QueueConfig, exe string) (action byte, err error) {
 	q, err := dev.NewQueue(cfg)
 	if err != nil {
-		stop()
-		return err
+		return 0, err
 	}
-	defer q.Close()
-	defer stop()
+	defer func() { err = errors.Join(err, q.Close()) }()
 	cert, pin, err := install.LoadIdentity(install.IdentityPath(filepath.Dir(cfg.DB)))
 	if err != nil {
-		return err
+		return 0, err
 	}
-	exe, err := executable()
-	if err != nil {
-		return err
-	}
-	upgrade := make(chan struct{})
-	self := &install.Self{Running: version, Exe: exe, Restart: sync.OnceFunc(func() { close(upgrade) })}
-	if restart, err := self.Converge(ctx, q.Queue); restart && err == nil {
-		return listeners.save()
-	} else if err != nil {
+	upgrade := make(chan struct{}, 1)
+	self := &install.Self{Running: version, Exe: exe, Candidate: s.mode == candidate, Restart: func() { upgrade <- struct{}{} }}
+	if s.mode == resume {
+		if err := install.WithholdRelease(ctx, q.Queue); err != nil {
+			return 0, err
+		}
+	} else if restart, err := self.Converge(ctx, q.Queue); err != nil {
+		if self.Candidate {
+			return 0, err
+		}
 		fmt.Fprintln(os.Stderr, "myce queue: approved release not installed:", err)
+	} else if restart {
+		return upgradeAction(self), nil
 	}
-	join, fleet := install.Handlers(q.Queue, pin, cfg.API.Token, self) // they need the open queue
+
 	o := cfg.API
-	o.Fingerprint, o.Join, o.Fleet = pin, join, fleet
-	srv := &http.Server{Handler: q.HandlerWith(o), ReadHeaderTimeout: 5 * time.Second}
-	defer srv.Close()
-	errs := make(chan error, 3)
-	serve := func(l net.Listener) {
-		if err := srv.Serve(l); !errors.Is(err, http.ErrServerClosed) {
-			errs <- err
+	o.Fingerprint = pin
+	o.Join, o.Fleet = install.Handlers(q.Queue, pin, o.Token, self)
+	handler := q.HandlerWith(o)
+	listeners, err := s.listeners()
+	if err != nil {
+		return 0, err
+	}
+	if s.report != nil {
+		if err := confirmQueue(s.report, os.Stdin); err != nil {
+			for _, l := range listeners {
+				l.Close()
+			}
+			return 0, err
 		}
 	}
-	q.Queue.StartServing()
-	go serve(listeners.plain)
-	if l := listeners.joining; l != nil {
-		go serve(tls.NewListener(l, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}))
-		if unadvertise, err := install.Advertise(l.Addr().(*net.TCPAddr).Port, pin); err == nil {
-			defer unadvertise()
+	if len(listeners) == 2 {
+		if stop, err := install.Advertise(listeners[1].Addr().(*net.TCPAddr).Port, pin); err == nil {
+			defer stop()
 		} else {
 			fmt.Fprintln(os.Stderr, "myce queue: mDNS announcement unavailable:", err)
 		}
 	}
-	go func() { errs <- q.Run(ctx) }()
-	select {
-	case <-upgrade:
-		return listeners.save()
-	case <-ctx.Done():
-		return nil
-	case err := <-errs:
-		return err
+	q.Queue.StartServing()
+	ctx, cancel := context.WithCancel(ctx)
+	errs := make(chan error, 3)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		errs <- q.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	for {
+		if len(listeners) == 2 {
+			listeners[1] = tls.NewListener(listeners[1], &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}})
+		}
+		srv := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
+		for _, l := range listeners {
+			go func() {
+				if err := srv.Serve(l); !errors.Is(err, http.ErrServerClosed) {
+					errs <- err
+				}
+			}()
+		}
+		select {
+		case <-upgrade:
+			if drainQueue(ctx, srv, upgrade, 30*time.Second) {
+				return upgradeAction(self), nil
+			}
+			listeners, err = s.listeners()
+			if err != nil {
+				return 0, err
+			}
+		case <-ctx.Done():
+			srv.Close()
+			return 0, nil
+		case err := <-errs:
+			srv.Close()
+			return 0, err
+		}
 	}
+}
+
+func upgradeAction(self *install.Self) byte {
+	if self.Handoff {
+		return handoff
+	}
+	return legacy
+}
+
+// Stop accepting, but never tear down an active write. If the deadline
+// expires, resume serving on fresh listener copies while the old requests
+// finish. Only then attempt another drain with the same approved binary.
+func drainQueue(ctx context.Context, srv *http.Server, upgrade chan<- struct{}, limit time.Duration) bool {
+	deadline, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	if err := srv.Shutdown(deadline); err == nil {
+		return true
+	}
+	go func() {
+		if srv.Shutdown(ctx) == nil {
+			upgrade <- struct{}{}
+		}
+	}()
+	return false
 }
 
 // workerRole runs this machine's worker against the queue its install

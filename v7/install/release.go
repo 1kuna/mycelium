@@ -21,6 +21,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 
 	"golang.org/x/mod/semver"
 
@@ -47,6 +48,7 @@ type Artifact struct {
 type Manifest struct {
 	Version        string     `json:"version"`
 	WorkerProtocol string     `json:"worker_protocol"`
+	QueueHandoff   bool       `json:"queue_handoff,omitempty"`
 	Artifacts      []Artifact `json:"artifacts"`
 }
 
@@ -128,15 +130,31 @@ type Approval struct {
 }
 
 // Self is the queue's own upgrade. The queue runs an approved release
-// before any worker is sent it: approval replaces the queue's binary and
-// restarts it, and the restarted queue (Converge) then names the release in
+// before any worker is sent it: approval stages the queue's binary and
+// starts it, and the replacement queue (Converge) then names the release in
 // check-in replies. So no worker downloads through a queue that is about to
 // restart, and a publisher the queue can't fetch from refuses the approval
 // before anything is stored.
 type Self struct {
-	Running string // this binary's release
-	Exe     string // its installed path, replaced in place
-	Restart func() // the approved binary is at Exe: restart into it
+	Running   string // this binary's release
+	Exe       string // its installed path, replaced in place
+	Restart   func() // the approved binary is ready for a restart
+	Candidate bool   // starting the verified replacement before it takes over
+	Handoff   bool   // the staged binary accepts inherited queue sockets
+}
+
+// Keep the installed binary runnable until its replacement reports ready.
+// Older releases must start without any inherited listeners.
+func (s *Self) replace(next string, m Manifest) error {
+	dest := s.Exe
+	if m.QueueHandoff {
+		dest += ".pending"
+	}
+	if err := os.Rename(next, dest); err != nil {
+		return err
+	}
+	s.Handoff = m.QueueHandoff
+	return nil
 }
 
 func fleetHandler(q contract.Queue, self *Self) http.Handler {
@@ -160,9 +178,17 @@ func fleetHandler(q contract.Queue, self *Self) http.Handler {
 			reply(w, r)
 		}
 	})
+	var approval sync.Mutex
+	restarting := false
 	m.HandleFunc("POST /api/fleet/release", func(w http.ResponseWriter, req *http.Request) {
 		var a Approval
 		if !decode(w, req, &a) {
+			return
+		}
+		approval.Lock()
+		defer approval.Unlock()
+		if restarting {
+			apiError(w, 409, "release_refused", "the approved release is starting; check myce status before approving another")
 			return
 		}
 		old, ok, err := current(req.Context())
@@ -190,7 +216,7 @@ func fleetHandler(q contract.Queue, self *Self) http.Handler {
 			return
 		}
 		if next != "" {
-			if err := os.Rename(next, self.Exe); err != nil {
+			if err := self.replace(next, r.Manifest); err != nil {
 				apiError(w, 500, "request_failed", "release stored, but the queue binary was not replaced: "+err.Error())
 				return
 			}
@@ -203,6 +229,7 @@ func fleetHandler(q contract.Queue, self *Self) http.Handler {
 		w.Write(body)
 		if next != "" {
 			http.NewResponseController(w).Flush()
+			restarting = true
 			self.Restart()
 		}
 	})
@@ -260,10 +287,13 @@ func (r Release) targets() map[string]contract.ReleaseTarget {
 }
 
 // Converge runs before the queue serves. When the approved release is not
-// the one running, it puts the approved binary at Exe and returns true:
+// the one running, it stages the approved binary and returns true:
 // restart into it. When it is the one running, workers are sent it.
 func (s *Self) Converge(ctx context.Context, q contract.Queue) (restart bool, err error) {
 	raw, err := q.Setting(ctx, contract.SettingRelease)
+	if s.Candidate && err == nil && len(raw) == 0 {
+		return false, errors.New("no approval for the replacement queue")
+	}
 	if err != nil || len(raw) == 0 {
 		return false, err
 	}
@@ -271,13 +301,19 @@ func (s *Self) Converge(ctx context.Context, q contract.Queue) (restart bool, er
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return false, err
 	}
+	if s.Candidate && !r.Manifest.QueueHandoff {
+		return false, errors.New("the approved release does not declare queue handoff support")
+	}
 	if r.Manifest.Version != s.Running {
+		if s.Candidate {
+			return false, fmt.Errorf("replacement reports %s, expected %s", s.Running, r.Manifest.Version)
+		}
 		next, err := s.stage(ctx, r)
 		if err != nil {
 			return false, err
 		}
 		defer os.Remove(next)
-		return true, os.Rename(next, s.Exe)
+		return true, s.replace(next, r.Manifest)
 	}
 	if len(r.Targets) > 0 {
 		return false, nil
@@ -285,6 +321,25 @@ func (s *Self) Converge(ctx context.Context, q contract.Queue) (restart bool, er
 	r.Targets = r.targets()
 	value, _ := json.Marshal(r)
 	return false, q.SetSetting(ctx, contract.SettingRelease, value)
+}
+
+// WithholdRelease leaves approval intact for investigation or a later
+// upgrade. Workers must not take a version the queue could not start.
+func WithholdRelease(ctx context.Context, q contract.Queue) error {
+	raw, err := q.Setting(ctx, contract.SettingRelease)
+	if err != nil || len(raw) == 0 {
+		return err
+	}
+	var r Release
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return err
+	}
+	if len(r.Targets) == 0 {
+		return nil
+	}
+	r.Targets = nil
+	value, _ := json.Marshal(r)
+	return q.SetSetting(ctx, contract.SettingRelease, value)
 }
 
 // stage fetches this machine's artifact of r from the publisher to Exe.next
@@ -498,7 +553,7 @@ func manifestCmd(args []string, stderr io.Writer) error {
 			return errors.New("assembly receipt does not match its retained SHA-256")
 		}
 	}
-	m := Manifest{Version: *version, WorkerProtocol: contract.WorkerProtocol}
+	m := Manifest{Version: *version, WorkerProtocol: contract.WorkerProtocol, QueueHandoff: true}
 	for _, t := range Targets {
 		name := "myce-" + t.OS + "-" + t.Arch
 		ref, err := client.Identify(filepath.Join(*dir, name))

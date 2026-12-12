@@ -389,3 +389,33 @@ func TestApprovalUpgradesQueueFirst(t *testing.T) {
 }
 
 func runtimeTarget() string { return goruntime.GOOS + "/" + goruntime.GOARCH }
+
+func TestQueueReleaseHandoffRequiresSignedCapability(t *testing.T) {
+	dir := t.TempDir()
+	s := &Self{Exe: filepath.Join(dir, "queue")}
+	write := func(path, value string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(value), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(path, want string) {
+		t.Helper()
+		if b, err := os.ReadFile(path); err != nil || string(b) != want {
+			t.Fatalf("want %q at %s, got %s (%v)", want, path, b, err)
+		}
+	}
+	write(s.Exe, "installed")
+	next := s.Exe + ".next"
+	write(next, "candidate")
+	if err := s.replace(next, Manifest{QueueHandoff: true}); err != nil || !s.Handoff {
+		t.Fatalf("handoff: %v", err)
+	}
+	check(s.Exe, "installed")
+	check(s.Exe+".pending", "candidate")
+	write(next, "legacy")
+	if err := s.replace(next, Manifest{}); err != nil || s.Handoff {
+		t.Fatalf("legacy downgrade: %v", err)
+	}
+	check(s.Exe, "legacy")
+}
