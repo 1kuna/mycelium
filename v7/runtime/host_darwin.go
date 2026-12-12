@@ -48,6 +48,10 @@ func mountEnvironment([]string, bool) error {
 	return fmt.Errorf("runtime: environment overlays require Linux")
 }
 
+func openEnvironmentOverlay([]string) error {
+	return fmt.Errorf("runtime: environment overlays require Linux")
+}
+
 // darwinHost groups attempts by session and confines them with Seatbelt.
 // macOS has no kernel memory containment: the RAM pool is uncontained and
 // the opt-in cap is enforced from readings.

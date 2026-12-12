@@ -147,6 +147,16 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if err := r.host.admit(p); err != nil {
 		return nil, err
 	}
+	views := (&plan{Overlay: s.EnvOverlay, SidecarOverlays: s.SidecarOverlays}).overlays()
+	var mounts, leases []*os.File
+	for _, view := range views {
+		if s.OverlayStage >= contract.OverlayStageCount || view.Mounts[s.OverlayStage] == nil || view.Lease == nil {
+			return nil, fmt.Errorf("%w: prepared overlay attachment missing", contract.ErrPublicViewUnavailable)
+		}
+		mounts = append(mounts, view.Mounts[s.OverlayStage])
+		leases = append(leases, view.Lease)
+	}
+	p.PreparedOverlays = len(mounts) > 0
 	g, attr, err := r.host.newGroup(p)
 	if err != nil {
 		return nil, err
@@ -207,13 +217,16 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		g.close()
 		return nil, err
 	}
-	cmd.ExtraFiles = []*os.File{exitW}
+	cmd.ExtraFiles = append(append([]*os.File{exitW}, mounts...), leases...)
 	err = cmd.Start()
 	exitW.Close()
 	if err != nil {
 		exitR.Close()
 		g.close()
 		return nil, fmt.Errorf("runtime: start supervisor: %w", err)
+	}
+	for _, mount := range mounts {
+		_ = mount.Close()
 	}
 	g.started(cmd.Process.Pid)
 	abort := func(err error) (contract.Process, error) {

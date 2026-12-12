@@ -3,10 +3,13 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -14,32 +17,123 @@ import (
 	"mycelium/v7/contract"
 )
 
-func TestOverlayProbeUsesDisposableWorkDirectories(t *testing.T) {
+func TestRootlessVolatileOverlayKernel(t *testing.T) {
+	for release, want := range map[string]bool{"4.19.0": false, "5.9.0": false, "5.10.120": false, "5.11.0-rc2": true, "6.1.0-custom": true, "7.0.0": true, "unknown": false} {
+		if got := supportsRootlessVolatileOverlay(release); got != want {
+			t.Errorf("supports release %s = %t, want %t", release, got, want)
+		}
+	}
+}
+
+func TestPrepareOverlayReportsMountError(t *testing.T) {
 	root := t.TempDir()
 	tool := filepath.Join(t.TempDir(), "bwrap")
-	script := `#!/bin/sh
-set -eu
-while [ "$1" != -- ]; do shift; done
-shift
-test "$3" = overlay-probe
-test "$5" != "$PWD"
-test -d "$5/upper"
-/bin/mkdir -p "$5/work/work/incompat/volatile"
-/bin/chmod 000 "$5/work/work/incompat/volatile" "$5/work/work/incompat" "$5/work/work"
-`
+	script := "#!/bin/sh\necho 'mount environment overlay: invalid argument' >&2\nexit 125\n"
 	if err := os.WriteFile(tool, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
 	r := &Runner{exe: "/bin/true", host: linuxHost{enforcer: "bwrap", tool: tool}}
 	r.once.Do(func() {})
-	view := contract.EnvironmentOverlay{Image: t.TempDir(), Root: root}
-	for range 2 {
-		if !r.PrepareOverlay(t.Context(), view, "unsandboxed") {
-			t.Fatal("overlay proof did not use its disposable mount")
+	view := contract.EnvironmentOverlay{Image: t.TempDir(), Root: filepath.Join(root, "view")}
+	err := r.PrepareOverlay(t.Context(), &view, root, "unsandboxed")
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || !strings.Contains(err.Error(), "mount environment overlay: invalid argument") {
+		t.Fatalf("lost mount error: %v", err)
+	}
+	if err := r.OverlayViewsIdle(root); err != nil {
+		t.Fatalf("failed mount leaked scratch lease: %v", err)
+	}
+}
+
+func cleanOverlayTestView(t *testing.T, root string) {
+	t.Helper()
+	t.Cleanup(func() { _ = makeOverlayTestWorkRemovable(root) })
+}
+
+func makeOverlayTestWorkRemovable(root string) error {
+	return filepath.WalkDir(filepath.Join(root, "work"), func(path string, entry fs.DirEntry, err error) error {
+		if err == nil && entry.IsDir() {
+			return os.Chmod(path, 0700)
 		}
-		entries, err := os.ReadDir(root)
-		if err != nil || len(entries) != 2 || entries[0].Name() != "upper" || entries[1].Name() != "work" {
-			t.Fatalf("probe left files in the attempt view: %v, %v", entries, err)
+		return err
+	})
+}
+
+func requireOverlay(t *testing.T, r *Runner, view *contract.EnvironmentOverlay, scratch, isolation string) {
+	t.Helper()
+	cleanOverlayTestView(t, view.Root)
+	if err := r.PrepareOverlay(t.Context(), view, scratch, isolation); err != nil {
+		if os.Getenv("MYCE_TEST_REQUIRE_OVERLAY") == "1" {
+			t.Fatal(err)
+		}
+		t.Skipf("host cannot prepare a volatile environment overlay: %v", err)
+	}
+	t.Cleanup(view.Close)
+}
+
+func TestPreparedEnvironmentOverlayStages(t *testing.T) {
+	scratch, image, sidecar := t.TempDir(), t.TempDir(), t.TempDir()
+	for _, dir := range []string{image, sidecar} {
+		if err := os.WriteFile(filepath.Join(dir, "data"), []byte("lower"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := New(Config{}).(*Runner)
+	main := contract.EnvironmentOverlay{Image: image, Root: filepath.Join(scratch, "main")}
+	side := contract.EnvironmentOverlay{Image: sidecar, Root: filepath.Join(scratch, "sidecar")}
+	requireOverlay(t, r, &main, scratch, "sandboxed")
+	requireOverlay(t, r, &side, scratch, "sandboxed")
+	for _, stage := range []struct {
+		name, isolation, script string
+		stage                   contract.OverlayStage
+	}{
+		{"setup", "unsandboxed", `test "$(cat "$IMAGE/data")" = lower
+printf setup > "$IMAGE/data"
+printf setup > "$SIDE/data"`, contract.OverlaySetup},
+		{"qualification", "sandboxed", `test "$(cat "$IMAGE/data")" = setup
+test "$(cat "$SIDE/data")" = setup
+printf qualified > "$IMAGE/data"
+printf qualified > "$SIDE/data"`, contract.OverlayQualification},
+		{"main", "sandboxed", `test "$(cat "$IMAGE/data")" = qualified
+test "$(cat "$SIDE/data")" = qualified
+while [ ! -f "$SIDE/ready" ]; do sleep 0.01; done
+for fd in 4 5 6 7; do
+	test ! -e "/proc/self/fd/$fd"
+done
+printf output > result
+printf checkpoint > "$CHECKPOINT/save"`, contract.OverlayMain},
+	} {
+		t.Run(stage.name, func(t *testing.T) {
+			s := spec(t, "set -eu\n"+stage.script)
+			s.Env["IMAGE"], s.Env["SIDE"], s.Env["CHECKPOINT"] = image, sidecar, s.Dirs.Checkpoint
+			s.Isolation, s.OverlayRoot, s.OverlayStage = stage.isolation, scratch, stage.stage
+			s.EnvOverlay, s.SidecarOverlays = &main, []contract.EnvironmentOverlay{side}
+			s.ReadRoots = []string{image, sidecar}
+			if stage.stage == contract.OverlayMain {
+				s.Sidecars = []contract.Sidecar{{Name: "helper", Command: []string{"/bin/sh", "-ec",
+					`test "$(cat "$SIDE/data")" = qualified; touch "$SIDE/ready"; exec sleep 10`}}}
+			}
+			logs := &logBuf{}
+			s.Logs = logs
+			p := start(t, r, s)
+			if e := waitExitOf(t, p, 5*time.Second); e.Code != 0 {
+				t.Fatalf("overlay stage failed: %+v\n%s", e, logs.String())
+			}
+			if stage.stage == contract.OverlayMain {
+				for path, want := range map[string]string{
+					filepath.Join(s.Dirs.Work, "result"):     "output",
+					filepath.Join(s.Dirs.Checkpoint, "save"): "checkpoint",
+				} {
+					if b, err := os.ReadFile(path); err != nil || string(b) != want {
+						t.Fatalf("durable file missing after overlay teardown: %q, %v", b, err)
+					}
+				}
+			}
+		})
+	}
+	for _, dir := range []string{image, sidecar} {
+		if b, err := os.ReadFile(filepath.Join(dir, "data")); err != nil || string(b) != "lower" {
+			t.Fatalf("lower changed across stages: %q, %v", b, err)
 		}
 	}
 }
@@ -93,13 +187,7 @@ if [ "$ISOLATION" = unsandboxed ]; then printf 'ordinary write\n' > "$OUTSIDE"; 
 			for _, name := range []string{"first", "second"} {
 				overlay := &contract.EnvironmentOverlay{Image: image, Root: filepath.Join(s.Dirs.Scratch, name)}
 				s.EnvOverlay = overlay
-				t.Cleanup(func() { _ = os.Chmod(filepath.Join(overlay.Root, "work", "work"), 0700) })
-				if !r.PrepareOverlay(t.Context(), *s.EnvOverlay, isolation) {
-					if name == "second" {
-						t.Fatal("the first overlay prevented a second view of the same lower")
-					}
-					t.Skip("this host cannot mount an environment overlay with bubblewrap")
-				}
+				requireOverlay(t, r, overlay, s.Dirs.Scratch, isolation)
 				p := start(t, r, s)
 				if exit := waitExitOf(t, p, 5*time.Second); exit.Code != 0 {
 					t.Fatalf("overlay launch: %+v\n%s", exit, logs.String())
@@ -148,10 +236,10 @@ while true; do sleep 0.05; done
 			view := &contract.EnvironmentOverlay{Image: image, Root: filepath.Join(s.Dirs.Scratch, "environment-view")}
 			s.EnvOverlay = view
 			r := New(Config{}).(*Runner)
-			t.Cleanup(func() { _ = os.Chmod(filepath.Join(view.Root, "work", "work"), 0700) })
-			if !r.PrepareOverlay(t.Context(), *view, s.Isolation) {
-				t.Skip("this host cannot mount an environment overlay with bubblewrap")
-			}
+			probe := contract.EnvironmentOverlay{Image: image, Root: t.TempDir()}
+			requireOverlay(t, r, &probe, "", s.Isolation)
+			probe.Close()
+			cleanOverlayTestView(t, view.Root)
 			data, err := json.Marshal(s)
 			if err != nil {
 				t.Fatal(err)
@@ -162,9 +250,9 @@ while true; do sleep 0.05; done
 			}
 			cmd := exec.CommandContext(t.Context(), self)
 			cmd.Env = append(os.Environ(), "RUNTIME_TEST_ROLE=worker", "RUNTIME_TEST_SPEC="+string(data))
-			out, err := cmd.Output()
+			out, err := cmd.CombinedOutput()
 			if err != nil {
-				t.Fatalf("worker: %v", err)
+				t.Fatalf("worker: %v: %s", err, out)
 			}
 			var custody contract.Custody
 			if err := json.Unmarshal(out, &custody); err != nil {
@@ -182,6 +270,9 @@ while true; do sleep 0.05; done
 			if b, err := os.ReadFile(lower); err != nil || string(b) != "lower" {
 				t.Fatalf("lower while overlay was live: %q, %v", b, err)
 			}
+			if err := r.OverlayViewsIdle(s.Dirs.Root); err == nil {
+				t.Fatal("live overlay did not retain a scratch lease")
+			}
 			if stop == "cancel" {
 				if err := proc.Terminate(); err != nil {
 					t.Fatal(err)
@@ -197,8 +288,27 @@ while true; do sleep 0.05; done
 					t.Fatalf("crashed supervisor exit: %+v", e)
 				}
 			}
-			if !r.Exited(custody) || !r.PrepareOverlay(t.Context(), *view, s.Isolation) {
-				t.Fatal("the stopped attempt retained runtime custody or its overlay")
+			if !r.Exited(custody) || r.OverlayViewsIdle(s.Dirs.Root) != nil {
+				t.Fatal("the stopped attempt retained runtime custody or its overlay lease")
+			}
+			h := r.host.(linuxHost)
+			args := appendOverlayCaps([]string{"--die-with-parent", "--unshare-user", "--dev-bind", "/", "/", "--ro-bind", image, image})
+			cmd = exec.CommandContext(t.Context(), h.tool, append(args, "--", r.exe, childArg, "overlay-open", image, view.Root)...)
+			if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "mount environment overlay: invalid argument") {
+				t.Fatalf("marked volatile workdir was not rejected: %v, %s", err, out)
+			}
+			if err := makeOverlayTestWorkRemovable(view.Root); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.RemoveAll(view.Root); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.PrepareOverlay(t.Context(), view, s.Dirs.Root, s.Isolation); err != nil {
+				t.Fatalf("fresh upper and work after recovery: %v", err)
+			}
+			defer view.Close()
+			if files, err := os.ReadDir(filepath.Join(view.Root, "upper")); err != nil || len(files) != 0 {
+				t.Fatalf("old upper survived recovery: %v, %v", files, err)
 			}
 			if b, err := os.ReadFile(lower); err != nil || string(b) != "lower" {
 				t.Fatalf("teardown changed lower: %q, %v", b, err)
@@ -239,9 +349,14 @@ func TestLegacySupervisorOverlayInvocation(t *testing.T) {
 	image := t.TempDir()
 	view := contract.EnvironmentOverlay{Image: image, Root: t.TempDir()}
 	r := New(Config{}).(*Runner)
-	t.Cleanup(func() { _ = os.Chmod(filepath.Join(view.Root, "work", "work"), 0700) })
-	if !r.PrepareOverlay(t.Context(), view, "unsandboxed") {
-		t.Skip("this host cannot mount an environment overlay with bubblewrap")
+	probe := contract.EnvironmentOverlay{Image: image, Root: t.TempDir()}
+	requireOverlay(t, r, &probe, "", "unsandboxed")
+	probe.Close()
+	cleanOverlayTestView(t, view.Root)
+	for _, dir := range []string{"upper", "work"} {
+		if err := os.Mkdir(filepath.Join(view.Root, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	h := r.host.(linuxHost)
 	// An in-flight supervisor from the previous release can exec the new

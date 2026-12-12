@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,90 +17,250 @@ import (
 	"mycelium/v7/contract"
 )
 
-// PrepareOverlay probes the actual lower and upper filesystems. User
-// namespaces alone do not imply that either supports an unprivileged overlay.
-func (r *Runner) PrepareOverlay(ctx context.Context, view contract.EnvironmentOverlay, isolation string) (ok bool) {
+// PrepareOverlay creates one mount and keeps detached attachments for setup,
+// qualification and execution. A failed mount still carries its diagnostic.
+func (r *Runner) PrepareOverlay(ctx context.Context, view *contract.EnvironmentOverlay, leaseRoot, isolation string) (err error) {
 	if err := r.init(); err != nil {
-		return false
+		return err
 	}
-	view.Image, view.Root = canonical(view.Image), canonical(view.Root)
 	h := r.host.(linuxHost)
-	if h.enforcer != "bwrap" || strings.ContainsAny(view.Image+view.Root, `\,:`) {
-		return false
+	if h.enforcer != "bwrap" {
+		return errors.New("runtime: environment overlay requires bubblewrap")
 	}
-	for _, dir := range []string{"upper", "work"} {
-		if err := os.MkdirAll(filepath.Join(view.Root, dir), 0700); err != nil {
-			return false
-		}
+	var kernel unix.Utsname
+	if err := unix.Uname(&kernel); err != nil {
+		return err
 	}
-	// Proving a mount must not flush the entire upper filesystem on unmount.
-	// A volatile mount leaves a marker that prevents reusing its workdir,
-	// so keep the proof on the same filesystem with disposable directories.
-	probe, err := os.MkdirTemp(view.Root, ".overlay-probe-")
+	if release := unix.ByteSliceToString(kernel.Release[:]); !supportsRootlessVolatileOverlay(release) {
+		return fmt.Errorf("runtime: volatile overlay with userxattr requires Linux 5.11 or later (found %s)", release)
+	}
+	image, root := canonical(view.Image), canonical(view.Root)
+	if strings.ContainsAny(image+root, `\,:`) {
+		return errors.New("runtime: unsupported overlay path")
+	}
+	if err := os.MkdirAll(root, 0700); err != nil {
+		return err
+	}
+	if leaseRoot == "" {
+		leaseRoot = root
+	}
+	lease, err := os.Open(leaseRoot)
 	if err != nil {
-		return false
+		return err
 	}
+	prepared := contract.EnvironmentOverlay{Image: image, Root: root, Lease: lease}
 	defer func() {
-		// The kernel may leave mode-000 directories for its work and
-		// volatile marker. Open them for removal without following links.
-		_ = filepath.WalkDir(filepath.Join(probe, "work"), func(path string, entry fs.DirEntry, err error) error {
-			if err == nil && entry.IsDir() {
-				return os.Chmod(path, 0700)
-			}
-			return err
-		})
-		ok = os.RemoveAll(probe) == nil && ok
+		if err != nil {
+			prepared.Close()
+		}
 	}()
+	if err := unix.Flock(int(lease.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+		return fmt.Errorf("lease environment view: %w", err)
+	}
 	for _, dir := range []string{"upper", "work"} {
-		if err := os.Mkdir(filepath.Join(probe, dir), 0700); err != nil {
-			return false
+		// A volatile workdir cannot be reused. Recovery must settle the
+		// previous attempt and remove its view, including both directories.
+		if err := os.Mkdir(filepath.Join(root, dir), 0700); err != nil {
+			return err
 		}
 	}
-	probeView := view
-	probeView.Root = probe
-	sandbox := isolation == "sandboxed" || isolation == "ci"
-	p := &plan{Exe: r.exe, Overlay: &probeView, overlayProbe: true, Policy: policy{
-		Tool: h.tool, Enforcer: h.enforcer, Sandbox: sandbox,
-		Read:  canonicalAll(append(systemRoots(false), view.Image, r.exe)),
-		Write: []string{view.Root},
-	}}
-	if root := r.cfg.PrivateWheelCache; root != "" && within(canonical(root), view.Image) {
-		p.Policy.PrivateWheelCache = canonical(root)
-	}
-	argv, err := confineArgv(p, []string{"/bin/true"})
-	if err != nil {
-		return false
-	}
-	// Match the runtime's namespace probe budget. This runs no job code.
+
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Env, cmd.Dir = []string{}, view.Root
-	return cmd.Run() == nil
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fds[0])
+	sender := os.NewFile(uintptr(fds[1]), "environment overlay sender")
+	argv := []string{h.tool, "--die-with-parent", "--unshare-user", "--dev-bind", "/", "/", "--ro-bind", image, image}
+	argv = appendOverlayCaps(argv)
+	cmd := exec.CommandContext(ctx, argv[0], append(argv[1:], "--", r.exe, childArg, "overlay-open", image, root)...)
+	cmd.Env, cmd.Dir = []string{}, root
+	// The helper's copy of the lease survives a worker crash until the
+	// helper closes its mounts and socket. A replay can then remove the view.
+	cmd.ExtraFiles = []*os.File{sender, lease}
+	err = runOverlayCommand(ctx, cmd)
+	sender.Close()
+	if err != nil {
+		return err
+	}
+
+	// The extra attachment tests the actual sandbox and attach path with
+	// no job code. The other three still refer to this same superblock.
+	fdsReceived, err := receiveOverlays(fds[0])
+	if err != nil {
+		return err
+	}
+	for i := range prepared.Mounts {
+		prepared.Mounts[i] = os.NewFile(uintptr(fdsReceived[i]), "environment mount")
+	}
+	proof := os.NewFile(uintptr(fdsReceived[len(fdsReceived)-1]), "environment mount proof")
+	defer proof.Close()
+	probeView := contract.EnvironmentOverlay{Image: image, Root: root}
+	p := &plan{Exe: r.exe, Overlay: &probeView, PreparedOverlays: true, Policy: policy{
+		Tool: h.tool, Enforcer: h.enforcer, Sandbox: isolation == "sandboxed" || isolation == "ci",
+		Read:  canonicalAll(append(systemRoots(false), image, r.exe)),
+		Write: []string{root},
+	}}
+	if cache := r.cfg.PrivateWheelCache; cache != "" && within(canonical(cache), image) {
+		p.Policy.PrivateWheelCache = canonical(cache)
+	}
+	argv, err = confineArgv(p, []string{"/bin/true"})
+	if err != nil {
+		return err
+	}
+	cmd = exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Env, cmd.Dir = []string{}, root
+	// The proof runs only /bin/true. It may hold the lease until it exits
+	// even if the worker dies during the probe.
+	cmd.ExtraFiles = []*os.File{nil, proof, lease}
+	if err := runOverlayCommand(ctx, cmd); err != nil {
+		return err
+	}
+	view.Mounts, view.Lease = prepared.Mounts, prepared.Lease
+	return nil
+}
+
+func runOverlayCommand(ctx context.Context, cmd *exec.Cmd) error {
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		return fmt.Errorf("runtime: environment overlay: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func supportsRootlessVolatileOverlay(release string) bool {
+	parts := strings.SplitN(release, ".", 3)
+	if len(parts) < 2 {
+		return false
+	}
+	major, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return false
+	}
+	minor, err := strconv.Atoi(parts[1])
+	return err == nil && (major > 5 || major == 5 && minor >= 11)
+}
+
+// OverlayViewsIdle checks for mount creators or supervisors in the handoff
+// window before a preparation or main process has journaled its custody.
+func (r *Runner) OverlayViewsIdle(root string) error {
+	dir, err := os.Open(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	if err := unix.Flock(int(dir.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return fmt.Errorf("environment overlays may still be mounted: %w", err)
+	}
+	return nil
+}
+
+const overlayAttachments = int(contract.OverlayStageCount) + 1 // includes the mount proof
+
+func receiveOverlays(socket int) ([]int, error) {
+	var payload [1]byte
+	control := make([]byte, unix.CmsgSpace(4*overlayAttachments))
+	n, size, flags, _, err := unix.Recvmsg(socket, payload[:], control, unix.MSG_CMSG_CLOEXEC)
+	if err != nil {
+		return nil, err
+	}
+	header, data, _, err := unix.ParseOneSocketControlMessage(control[:size])
+	if err != nil {
+		return nil, fmt.Errorf("runtime: receive environment mount: %w", err)
+	}
+	mounts, err := unix.ParseUnixRights(&unix.SocketControlMessage{Header: header, Data: data})
+	if err != nil {
+		return nil, err
+	}
+	if n != 1 || payload[0] != 1 || flags&unix.MSG_CTRUNC != 0 || len(mounts) != overlayAttachments {
+		for _, fd := range mounts {
+			unix.Close(fd)
+		}
+		return nil, errors.New("runtime: invalid environment mount attachment")
+	}
+	return mounts, nil
+}
+
+// openEnvironmentOverlay runs only inside the privileged, rootless mount
+// helper. Moving each detached attachment into a launch namespace consumes
+// that attachment. All attachments share one volatile overlay superblock.
+func openEnvironmentOverlay(args []string) error {
+	if len(args) != 2 {
+		return errors.New("runtime: overlay open needs an image and an attempt directory")
+	}
+	image, root := args[0], args[1]
+	goruntime.LockOSThread()
+	if err := mountOverlay(image, root, true); err != nil {
+		return err
+	}
+	var mounts []int
+	defer func() {
+		for _, fd := range mounts {
+			unix.Close(fd)
+		}
+	}()
+	for range overlayAttachments {
+		fd, err := unix.OpenTree(unix.AT_FDCWD, image, unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC)
+		if err != nil {
+			return fmt.Errorf("open environment mount: %w", err)
+		}
+		mounts = append(mounts, fd)
+	}
+	if err := unix.Sendmsg(3, []byte{1}, unix.UnixRights(mounts...), nil, 0); err != nil {
+		return fmt.Errorf("send environment mounts: %w", err)
+	}
+	return nil
+}
+
+func mountOverlay(image, root string, volatile bool) error {
+	if strings.ContainsAny(image+root, `\,:`) {
+		return errors.New("runtime: unsupported overlay path")
+	}
+	data := "userxattr,lowerdir=" + image + ",upperdir=" + filepath.Join(root, "upper") + ",workdir=" + filepath.Join(root, "work")
+	if volatile {
+		data += ",volatile"
+	}
+	if err := unix.Mount("overlay", image, "overlay", unix.MS_NOSUID|unix.MS_NODEV, data); err != nil {
+		return fmt.Errorf("mount environment overlay: %w", err)
+	}
+	return nil
 }
 
 // Executed only inside bubblewrap. Preserve the published path so absolute
 // venv launchers and package paths reach the same overlay for every member.
-func mountEnvironment(args []string, probe bool) error {
+func mountEnvironment(args []string, attach bool) error {
 	if len(args) < 3 {
 		return errors.New("runtime: overlay needs an image, an attempt directory and a command")
 	}
 	// Capabilities are per thread. Exec from the same thread that drops them.
 	goruntime.LockOSThread()
-	for len(args) > 2 && args[0] != "--" {
-		image, root := args[0], args[1]
-		if strings.ContainsAny(image+root, `\,:`) {
-			return errors.New("runtime: unsupported overlay path")
+	for fd := 4; len(args) > 1 && args[0] != "--"; fd++ {
+		image := args[0]
+		if attach {
+			if err := unix.MoveMount(fd, "", unix.AT_FDCWD, image, unix.MOVE_MOUNT_F_EMPTY_PATH); err != nil {
+				return fmt.Errorf("attach environment overlay: %w", err)
+			}
+			unix.Close(fd)
+			args = args[1:]
+		} else {
+			if len(args) < 3 {
+				break
+			}
+			if err := mountOverlay(image, args[1], false); err != nil {
+				return err
+			}
+			args = args[2:]
 		}
-		data := "userxattr,lowerdir=" + image + ",upperdir=" + filepath.Join(root, "upper") + ",workdir=" + filepath.Join(root, "work")
-		if probe {
-			data += ",volatile"
-		}
-		if err := unix.Mount("overlay", image, "overlay", unix.MS_NOSUID|unix.MS_NODEV, data); err != nil {
-			return fmt.Errorf("mount environment overlay: %w", err)
-		}
-		args = args[2:]
 	}
+
 	if len(args) < 2 || args[0] != "--" {
 		return errors.New("runtime: missing command after environment overlays")
 	}

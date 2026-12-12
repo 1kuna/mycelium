@@ -179,6 +179,7 @@ esac
 		if err != nil {
 			t.Fatal(err)
 		}
+		act.CloseViews()
 		c.Release(act.Key)
 		if act.Key != shared || retained != shared || act.View == nil {
 			t.Fatalf("%s did not activate the same retained image: %+v, receipt %q", project, act, retained)

@@ -69,8 +69,10 @@ func RunChild() {
 			args := append([]string{os.Args[3], os.Args[4], "--"}, os.Args[5:]...)
 			err = mountEnvironment(args, false)
 		}
-	case "overlay-set", "overlay-probe":
-		err = mountEnvironment(os.Args[3:], os.Args[2] == "overlay-probe")
+	case "overlay-open":
+		err = openEnvironmentOverlay(os.Args[3:])
+	case "overlay-set", "overlay-attach":
+		err = mountEnvironment(os.Args[3:], os.Args[2] == "overlay-attach")
 	default:
 		err = fmt.Errorf("unknown runtime child %q", os.Args[2])
 	}
@@ -196,6 +198,29 @@ func supervise(path string) int {
 	if err != nil {
 		return fault(err)
 	}
+	var mounts, leases []*os.File
+	if p.PreparedOverlays {
+		n := len(p.overlays())
+		for i := range n {
+			fd := 4 + i
+			syscall.CloseOnExec(fd)
+			file := os.NewFile(uintptr(fd), "environment mount")
+			mounts = append(mounts, file)
+		}
+		for i := range n {
+			fd := 4 + n + i
+			syscall.CloseOnExec(fd)
+			leases = append(leases, os.NewFile(uintptr(fd), "environment view lease"))
+		}
+		defer func() {
+			for _, mount := range mounts {
+				_ = mount.Close()
+			}
+			for _, lease := range leases {
+				_ = lease.Close()
+			}
+		}()
+	}
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = []string{} // members get theirs from the plan, inside the confinement
 	cmd.Dir = p.main().Dir
@@ -206,7 +231,7 @@ func supervise(path string) int {
 		// launcher. The payload receives its usual combined output stream.
 		cmd.Stderr = statusW
 	} else {
-		cmd.ExtraFiles = []*os.File{statusW}
+		cmd.ExtraFiles = append([]*os.File{statusW}, mounts...)
 		if p.Policy.IsolatedBuild {
 			cmd.Stderr = &setupStderr
 			cmd.WaitDelay = time.Second
@@ -229,6 +254,9 @@ func supervise(path string) int {
 	track(p)
 	if err := cmd.Start(); err != nil {
 		return fault(err)
+	}
+	for _, mount := range mounts {
+		_ = mount.Close()
 	}
 	if p.Policy.JobUser != "" {
 		if err := recordJobMonitor(p.Dirs.Root, cmd.Process.Pid); err != nil {
