@@ -260,10 +260,10 @@ func (p *pass) start(j *job, r *route, why string) {
 	if placement := r.placement(nil); placement != "" {
 		why = placement + "; " + why
 	}
-	p.take(j, r, cards)
+	h := p.take(r, cards)
 	expected := map[string]uint64{}
 	sources := map[string]contract.MemorySource{}
-	for name, n := range r.need(cards) {
+	for name, n := range h.commit {
 		expected[name] = uint64(n)
 		source := r.est.CardSource
 		switch {
@@ -493,8 +493,7 @@ func overdueRoute(r *route) bool {
 		if live < r.width {
 			return false
 		}
-		_, ok := m.fitAfterHostRAM(r, g)
-		return ok
+		return m.fitsAfterHostRAM(r, g) && m.hasCards(r, g)
 	}
 	_, ok := m.fit(r, g)
 	return ok
@@ -545,7 +544,7 @@ func (p *pass) yieldFence(waiter *job) *fence {
 			continue
 		}
 		// Other holders from the same move can still be releasing.
-		if _, ok := only.fit(next, (*holder).releasing); !ok {
+		if !only.fitsHost(next, (*holder).releasing) || !only.hasCards(next, (*holder).releasing) {
 			continue
 		}
 		return only.fenceFor(next, p.now, false, (*holder).releasing)
