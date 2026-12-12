@@ -23,12 +23,10 @@ private. Use installed authority for operator commands.
 
 ### Shared orchestration hosts
 
-A machine running agents or interactive tools can also be a worker. Measure its
-external-memory history and owner bursts, then use the [shared-host profile](#shared-interactive-hosts)
-with positive CPU/RAM allowances. Keep ordinary fitting machines first; permit
-light native CPU work inside the shared host's limits. Do not clear an existing
-drain to make a setup appear ready. Hard CPU shares and pressure yielding require
-the separate qualification described there.
+A machine running agents or interactive tools can lend spare capacity.
+Measure the extra memory its owner needs during busy periods, then set a
+[shared-host profile](#shared-interactive-hosts). Check existing maintenance
+holds before enabling lending.
 
 ### 1. Check prerequisites on every machine
 
@@ -1033,19 +1031,18 @@ myce host status HOST [--wait] [--history]
 myce host off HOST [--wait] [--timeout 30s]       # finish running work, take no more
 myce host off HOST --stop [--wait]                # take no more; requeue running work
 myce host on HOST                                 # undo off
-myce host placement HOST --last-resort=true|false # use only when nothing else fits
-myce host role HOST --role node|services|interactive
+myce host profile HOST --shared=true --interactive-reserve-gb BURST_GIB
+myce host profile HOST --shared=false
 myce host off HOST DEVICE --reason TEXT
 myce host on HOST DEVICE
 ```
 
 Production waits when its eligible hosts are disabled. Explicit start and
-give-up deadlines still apply. Resume only maintenance you created. Host status shows current health, release,
-room, attempts and holds. Use `--history` to diagnose a fault with retained
-device evidence or worker telemetry. The previous queue returns its full
-report until upgraded. With `--wait`, host maintenance reports
-whether the queue has confirmed that the host is quiescent. A timeout leaves
-custody as recorded by the queue.
+give-up deadlines still apply. Resume only maintenance you created. Host status shows the installed
+role and slice, interactive reserve, attempts and holds. With `--wait`, host
+maintenance waits for a fresh report proving quiescence. A timeout leaves
+custody as recorded by the queue. See [shared interactive hosts](#shared-interactive-hosts)
+for the profile sequence.
 
 ### Whole-machine validation
 
@@ -1127,23 +1124,48 @@ a timer.
 
 ### Shared interactive hosts
 
-A machine people also use can lend spare capacity. Read its external-memory
-history in [status](status.md) and measure the extra RAM a representative owner
-burst needs. Take the host off with `myce host off HOST --wait`. Set the CPU and
-memory allowances through the owner API at `POST /api/hosts/HOST/maintenance`
-with `action: budget`, `cpu_budget_cores`, and `memory_budget_gb`. Then apply
-the measured reserve and resume the host:
+Use the normal queue-first release to install shared-host support. Subsequent
+profile edits take effect live. Choose a positive whole number of GiB for
+`BURST_GIB` based on the extra memory the owner needs during a busy period.
 
 ```sh
+myce host off HOST --wait --timeout 30m
 myce host profile HOST --shared=true --interactive-reserve-gb BURST_GIB
+myce host status HOST
 myce host on HOST
 ```
 
-The profile makes the host last-resort. When the owner's memory or CPU
-pressure rises, the queue stops new work there and moves running jobs, which
-resume elsewhere and return after a quiet period. Missing pressure samples
-withhold new work; status `shared_host_reason` says why. `--shared=false`
-removes the profile.
+Let attempts finish naturally. A timeout leaves maintenance in force.
+Resume the wait with `myce host status HOST --wait --timeout 30m`. The queue
+requires a fresh, quiescent worker, including cleanup and any outstanding
+environment build offer. Check `interactive_reserve_gb` before resuming
+lending. To remove the override, use `myce host profile HOST --shared=false`
+in the same sequence. The installed role and slice still apply.
+
+The queue prefers ordinary hosts that can start the work. On shared hosts
+macOS runs the supervisor and its descendants at background priority, including
+installers, extension setup and checks, sidecars and the main command. Build
+volume helpers, macOS cache and job permission tools, and Linux overlay
+helpers also run in the background. Linux and WSL use minimum cgroup
+CPU weight or nice 19. CPU lending follows the
+OS scheduler and any installed slice.
+
+Admission keeps the larger of the installed and interactive reserves free.
+The queue subtracts it once from physical RAM, accounts for owner usage and
+job commitments, and caps lending at any installed slice. For example, a
+4 GiB slice can still lend 4 GiB with a 12 GiB reserve when physical room
+permits. A profile that leaves zero capacity above the recorded owner peak
+is refused. An owner burst can delay a start or yield a background build.
+The installed reserve continues to govern memory stops for running attempts.
+
+An isolated installer that takes over two seconds to stop leaves a cleanup
+hold. On shared hosts, `myce host status HOST` and `myce status --json --sections machines`
+show `build_cleanup` with cause `build_cleanup_pending`, reserved bytes, owner
+and deadline, even after the requesting job leaves. After five minutes
+the owner changes to `operator`. Follow `next` by draining the host with
+`myce host off HOST` and inspecting the worker logs for the stalled installer.
+The worker keeps the RAM reserved until both the stop call and the installer
+tree finish. Confirm quiescence before changing the profile or resuming.
 
 ### Network and discovery
 

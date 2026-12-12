@@ -20,7 +20,7 @@ import (
 	"mycelium/v7/contract"
 )
 
-const hostUsage = "usage: myce host off|on|status HOST [DEVICE] [flags]"
+const hostUsage = "usage: myce host off|on|status HOST [DEVICE] [flags] | myce host profile HOST --shared=true|false [flags]"
 
 // host turns a machine or one device off or on, or reads its state; --wait
 // reads until fresh reports show no known work or cleanup left.
@@ -29,7 +29,7 @@ func host(ctx context.Context, s stdio, args []string) error {
 		return errors.New(hostUsage)
 	}
 	action := args[0]
-	if action != "off" && action != "on" && action != "status" {
+	if action != "off" && action != "on" && action != "status" && action != "profile" {
 		return fail(2, "unknown command %q\n%s", "host "+action, hostUsage)
 	}
 	f, a := newFlags(s, "host "+action)
@@ -37,11 +37,15 @@ func host(ctx context.Context, s stdio, args []string) error {
 	var waitFlag, history bool
 	var expected string
 	timeout := 30 * time.Second
-	if action != "on" {
+	if action == "off" || action == "status" {
 		f.BoolVar(&waitFlag, "wait", false, "wait for fresh workers and zero known work/cleanup")
 		f.DurationVar(&timeout, "timeout", timeout, "bounded wait; timeout never releases custody")
 	}
-	if action == "status" {
+	var shared bool
+	if action == "profile" {
+		f.BoolVar(&shared, "shared", false, "enable or remove the queue's shared host profile")
+		f.Uint64Var(&r.InteractiveReserveGB, "interactive-reserve-gb", 0, "minimum available GiB to leave for the owner")
+	} else if action == "status" {
 		f.BoolVar(&history, "history", false, "include retained history")
 	} else {
 		f.StringVar(&r.Reason, "reason", "", "maintenance reason shown to affected jobs")
@@ -52,6 +56,15 @@ func host(ctx context.Context, s stdio, args []string) error {
 	}
 	if err := parseMixed(f, args[1:]); err != nil {
 		return err
+	}
+	if action == "profile" {
+		if !isSet(f, "shared") || f.NArg() != 1 {
+			return errors.New(hostUsage)
+		}
+		r.Action = "clear_profile"
+		if shared {
+			r.Action = "profile"
+		}
 	}
 	device := f.NArg() == 2 && action != "status"
 	if !device && f.NArg() != 1 {

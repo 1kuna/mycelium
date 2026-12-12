@@ -192,6 +192,14 @@ func compare(a, b string) int {
 	return 0
 }
 
+func admissionInventory(rec *store.Machine) contract.Inventory {
+	inv := rec.Inventory
+	if rec.InteractiveReserveGB > 0 {
+		inv.Role = "interactive"
+	}
+	return inv
+}
+
 func (q *Queue) machineView(m *machine, now time.Time, running []contract.RunningAttempt) contract.MachineView {
 	allowance := m.allowance()
 	elapsed, silentAfter := now.Sub(m.lastSeen), m.period+m.period/2
@@ -199,12 +207,18 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		elapsed, silentAfter = now.Sub(q.openedAt), machineLossGrace
 	}
 	silent := m.lost || elapsed > silentAfter
+	inv := admissionInventory(&m.rec)
 	v := contract.MachineView{
-		ID: m.rec.ID, Version: m.rec.Version, Inventory: m.rec.Inventory, Sample: m.sample, Role: m.rec.Inventory.Role,
+		ID: m.rec.ID, Version: m.rec.Version, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role,
 		Fresh: !silent && !m.lastSeen.IsZero(), Silent: silent, Allowance: allowance,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: awaitingRAM(&m.rec, m.sample),
 		CustodyIncomplete: m.custodyIncomplete,
-		Prewarm:           m.prewarm, PublicEnvironments: m.publicEnvironments, Environments: m.environments, BuildStaging: m.buildStaging,
+		Prewarm:           m.prewarm,
+		BuildCleanup:      m.buildCleanupHold(now),
+		BuildRAM:          m.buildRAM, PublicEnvironments: m.publicEnvironments, Environments: m.environments, BuildStaging: m.buildStaging,
+	}
+	if v.Off == "" && m.rec.InteractiveReserveGB > 0 && !m.supportsSharedHost {
+		v.Off = "worker upgrade required for shared host profile"
 	}
 	if v.Off == "" && m.rec.Leaving {
 		v.Off = "leaving"

@@ -141,7 +141,8 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 	err := d.change(func(w *txn) error {
 		w.checkinSampleAt = c.Sample.At
 		rec := q.checkinMachine(w, m, c)
-		envMachine := contract.MachineView{Inventory: rec.Inventory, PublicEnvironments: c.PublicEnvironments}
+		c.Sample = c.Sample.WithInteractiveReserve(rec.InteractiveReserveGB)
+		envMachine := contract.MachineView{Inventory: admissionInventory(rec), PublicEnvironments: c.PublicEnvironments}
 		for _, proof := range c.LegacyReleases {
 			if q.attempts[store.AttemptID(proof.Ref)] == nil {
 				reply.ReleaseAcks = append(reply.ReleaseAcks, proof.Ref) // a previous acknowledgement may have been lost
@@ -259,7 +260,13 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 	m := q.machines[c.Machine]
 	custodyIncomplete := c.Ledger != "" && !c.LedgerComplete
 
-	if changed || roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || awaitingRAM(&m.rec, m.sample) != awaitingRAM(&m.rec, c.Sample) ||
+	preparing := reply.Recipe != nil || c.BuildCleanup || c.BuildRAM > 0 || contract.OtherPreparation(c.Environments, "") != ""
+	buildRAM := c.BuildRAM
+	if reply.PrepareLimits != nil {
+		buildRAM = reply.PrepareLimits.GrantBytes
+	}
+	if changed || m.buildRAM != buildRAM || m.rec.InteractiveReserveGB > 0 && m.supportsSharedHost != c.SupportsSharedHost ||
+		roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || awaitingRAM(&m.rec, m.sample) != awaitingRAM(&m.rec, c.Sample) ||
 		!slices.Equal(m.ready, c.Ready) ||
 		m.prewarm != c.Prewarm || m.custodyIncomplete != custodyIncomplete || m.publicEnvironments != c.PublicEnvironments ||
 		!sameEnvironments(m.environments, c.Environments) || !maps.Equal(m.buildStaging, c.BuildStaging) ||
@@ -275,6 +282,7 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 	}
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
 	m.prewarm, m.environments = c.Prewarm, c.Environments
+	m.preparing, m.buildRAM, m.supportsSharedHost = preparing, buildRAM, c.SupportsSharedHost
 	m.buildStaging = c.BuildStaging
 	m.publicEnvironments = c.PublicEnvironments
 	for _, r := range c.Attempts {
@@ -644,11 +652,14 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 	if staged := w.machines[c.Machine]; w.preparing != nil && staged != nil {
 		rec = staged
 	}
-	if len(starts) == 0 || c.Ledger != "" && !c.LedgerComplete || awaitingRAM(rec, sample) || sample.MemoryStale {
+	if len(starts) == 0 || rec.InteractiveReserveGB > 0 && !c.SupportsSharedHost || c.Ledger != "" && !c.LedgerComplete || awaitingRAM(rec, sample) || sample.MemoryStale {
 		return
 	}
 	expected := map[contract.AttemptRef]map[string]uint64{}
 	exclusive := map[contract.AttemptRef][]string{}
+	if c.BuildRAM > 0 {
+		expected[contract.AttemptRef{}] = map[string]uint64{"ram": c.BuildRAM}
+	}
 	expired := map[string][]*store.Attempt{}
 	hold := func(a *store.Attempt) {
 		expected[a.Ref] = a.Expected
@@ -1070,6 +1081,7 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		l.SaveTime = time.Duration(c.SaveSeconds * float64(time.Second))
 	}
 	if m := q.machines[a.Machine]; m != nil {
+		l.InteractiveReserveGB = m.rec.InteractiveReserveGB
 		if len(m.rec.Inventory.Lanes) != 0 && a.Target.OS != "" {
 			l.Variant.Target = a.Target
 		}

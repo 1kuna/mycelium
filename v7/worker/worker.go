@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 	"mycelium/v7/files"
 )
 
@@ -158,6 +159,7 @@ type worker struct {
 	blockedSaid bool // the macOS Local Network hint was logged for this outage
 
 	preparation  *preparation
+	buildCleanup []*env.BuildCleanupPending
 	prepLog      *contract.PreparationLog // serial builder's last failure until a successful check-in
 	prepFailures map[string]contract.EnvironmentPreparation
 	needed       map[string]string // immutable keys from the latest check-in reply
@@ -895,7 +897,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		w.checkRecoveredExits()
 	}
 	w.mu.Lock()
-	idle, generation := len(w.attempts) == 0, w.owners.generation
+	idle, generation := len(w.attempts) == 0 && (w.preparation == nil || w.preparation.limits == nil), w.owners.generation
 	probeGeneration, paired := w.probeGeneration, w.unpaired == 0
 	var procs []contract.Process
 	var steps map[contract.AttemptRef]contract.AttemptRef
@@ -1182,18 +1184,32 @@ func (w *worker) checkin() contract.Checkin {
 		Ready:              ready,
 		Prewarm:            true,
 		PrewarmReceipts:    true,
+		SupportsSharedHost: true,
 		PublicEnvironments: true,
 		BuildStaging:       buildStaging,
 		Cached:             cached,
 		Attempts:           []contract.AttemptReport{},
 	}
+	// Ordinary builders free their slot at the stop deadline. An outstanding
+	// exit still prevents a drain, and a shared builder keeps its RAM.
+	w.buildCleanup = slices.DeleteFunc(w.buildCleanup, (*env.BuildCleanupPending).Settled)
+	c.BuildCleanup = len(w.buildCleanup) > 0
+	if p := w.preparation; p != nil && !p.cleanupSince.IsZero() && !c.BuildCleanup {
+		w.preparation = nil
+	}
 	c.Environments = maps.Clone(w.prepFailures)
 	c.PreparationLog = w.prepLog
 	if prep := w.preparation; prep != nil {
+		c.BuildRAM = w.sharedBuildRAM()
 		if c.Environments == nil {
 			c.Environments = map[string]contract.EnvironmentPreparation{}
 		}
 		report := contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: prep.id}
+		if !prep.cleanupSince.IsZero() {
+			report.CleanupElapsed = w.clock.Now().Sub(prep.cleanupSince)
+			report.Cause = &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseBuildCleanup, Reason: "waiting for the isolated installer stop and exit to finish"}
+			report.Detail = report.Cause.Reason
+		}
 		if elapsed := w.clock.Now().Sub(prep.started); prep.running && prep.ctx.Err() == nil && elapsed < contract.EnvironmentBuildLimit {
 			report.BuildElapsed = &elapsed
 		}

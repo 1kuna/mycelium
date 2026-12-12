@@ -39,7 +39,10 @@ type Checkin struct {
 	Cached          []string        `json:"cached,omitempty"`    // input cache keys
 	Attempts        []AttemptReport `json:"attempts"`            // every attempt this worker holds, including released ones not yet acknowledged
 
-	Prewarm            bool                              `json:"prewarm,omitempty"`             // understands GPU environment preparation
+	Prewarm            bool                              `json:"prewarm,omitempty"`       // understands GPU environment preparation
+	BuildCleanup       bool                              `json:"build_cleanup,omitempty"` // waiting for an isolated installer to exit
+	SupportsSharedHost bool                              `json:"supports_shared_host,omitempty"`
+	BuildRAM           uint64                            `json:"build_ram,omitempty"`           // active shared builder's reservation
 	PrewarmReceipts    bool                              `json:"prewarm_receipts,omitempty"`    // reports the build request and typed failure
 	PublicEnvironments bool                              `json:"public_environments,omitempty"` // can retain read-only public environments for ephemeral jobs
 	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`        // active and failed builds by recipe key
@@ -150,6 +153,13 @@ type CheckinBinding struct {
 	Replayed bool   `json:"replayed,omitempty"`
 }
 
+// PreparationLimits bounds one background builder on a shared host.
+// GrantBytes is its share after the queue charges all live grants.
+type PreparationLimits struct {
+	ReserveBytes uint64 `json:"reserve_bytes"`
+	GrantBytes   uint64 `json:"grant_bytes"`
+}
+
 // CheckinReply carries directives. Directives are idempotent by Ref.
 type CheckinReply struct {
 	Binding       *CheckinBinding   `json:"binding,omitempty"`
@@ -166,10 +176,11 @@ type CheckinReply struct {
 	DiskNeed      map[string]uint64 `json:"disk_need,omitempty"` // volume ID -> bytes wanted above the floor
 	Tools         []string          `json:"tools,omitempty"`     // every needs.tools name of live jobs; the worker reports checked and found names in inventory
 
-	PrepareKey  string             `json:"prepare_key,omitempty"`  // this worker's next ranked environment build
-	PrepareID   string             `json:"prepare_id,omitempty"`   // durable request which the worker echoes
-	PrepareLogs bool               `json:"prepare_logs,omitempty"` // a job on this receipt accepts logs
-	Recipe      *EnvironmentRecipe `json:"recipe,omitempty"`       // omitted when the worker already holds PrepareKey
+	PrepareLimits *PreparationLimits `json:"prepare_limits,omitempty"`
+	PrepareKey    string             `json:"prepare_key,omitempty"`  // this worker's next ranked environment build
+	PrepareID     string             `json:"prepare_id,omitempty"`   // durable request which the worker echoes
+	PrepareLogs   bool               `json:"prepare_logs,omitempty"` // a job on this receipt accepts logs
+	Recipe        *EnvironmentRecipe `json:"recipe,omitempty"`       // omitted when the worker already holds PrepareKey
 }
 
 // PreparationLog travels separately because EnvironmentPreparation also
@@ -180,13 +191,14 @@ type PreparationLog struct {
 }
 
 type EnvironmentPreparation struct {
-	Machine      string         `json:"machine,omitempty"`
-	State        string         `json:"state"`
-	Detail       string         `json:"detail,omitempty"`
-	RetryAt      *time.Time     `json:"retry_at,omitempty"`
-	BuildElapsed *time.Duration `json:"build_elapsed,omitempty"` // live build only, measured on the worker's clock
-	PrepareID    string         `json:"prepare_id,omitempty"`    // request that produced the reported build
-	Cause        *Cause         `json:"cause,omitempty"`         // absent for resource waits
+	Machine        string         `json:"machine,omitempty"`
+	State          string         `json:"state"`
+	Detail         string         `json:"detail,omitempty"`
+	RetryAt        *time.Time     `json:"retry_at,omitempty"`
+	CleanupElapsed time.Duration  `json:"cleanup_elapsed,omitempty"` // time waiting for installer stop and exit on the worker
+	BuildElapsed   *time.Duration `json:"build_elapsed,omitempty"`   // live build only, measured on the worker's clock
+	PrepareID      string         `json:"prepare_id,omitempty"`      // request that produced the reported build
+	Cause          *Cause         `json:"cause,omitempty"`           // absent for resource waits
 }
 
 // OtherPreparation returns the recipe occupying the worker's serial builder
@@ -243,6 +255,8 @@ const (
 	EnvironmentReady    = "ready"
 	EnvironmentFailed   = "failed"
 )
+
+const CauseBuildCleanup = "build_cleanup_pending"
 
 const CauseEnvironmentNotReady = "environment_not_ready"
 
@@ -344,6 +358,8 @@ type PlanSample struct {
 
 // Launch is everything a worker needs to run one exact attempt.
 type Launch struct {
+	InteractiveReserveGB uint64 `json:"interactive_reserve_gb,omitempty"` // positive on queue-profiled hosts
+
 	PlannedOn        PlanSample               `json:"planned_on,omitzero"`
 	Ref              AttemptRef               `json:"ref"`
 	Project          string                   `json:"project"`

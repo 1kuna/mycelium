@@ -290,6 +290,8 @@ func (t *Tx) ProductionExtensionUses(since time.Time, fn func(string, time.Time)
 // Machine is a machine's durable identity and operator state. Live readings
 // stay in memory.
 type Machine struct {
+	InteractiveReserveGB uint64 `json:"interactive_reserve_gb,omitempty"`
+
 	ID             string             `json:"id"`
 	Session        string             `json:"session,omitempty"`
 	Ledger         string             `json:"ledger,omitempty"`

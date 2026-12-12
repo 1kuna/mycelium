@@ -756,7 +756,7 @@ func (c *Cache) cleanPublicBuild(ctx context.Context, dir string) error {
 	if err := c.settle(ctx, dir, true, io.Discard); err != nil {
 		return err
 	}
-	return removeBuildStage(dir)
+	return removeBuildStage(ctx, dir)
 }
 
 // RecoverBuilds runs before the worker can accept launches or start prewarm.

@@ -115,6 +115,9 @@ type machine struct {
 	custodyIncomplete bool // the worker can report exact custody but cannot accept starts
 
 	prewarm            bool
+	supportsSharedHost bool
+	preparing          bool // offered or still held, including cancellation
+	buildRAM           uint64
 	publicEnvironments bool
 	environments       map[string]contract.EnvironmentPreparation
 	buildStaging       map[string]uint64

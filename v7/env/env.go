@@ -286,6 +286,7 @@ func readMarker(dir string) (marker, error) {
 // for req.Target on req.Devices. The environment is held until Release,
 // including on a view attachment error so the caller can retry from that image.
 func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
+	ctx = procenv.WithBackground(ctx, r.SharedHost)
 	image := r.Recipe.LockedWheels() || r.Recipe.IsolatedImage()
 	imageSidecar := slices.ContainsFunc(r.SidecarRecipes, isImageRecipe)
 	if r.ViewRoot != "" && !r.ForceImageCopy && !image && r.Extension == nil {
@@ -1041,7 +1042,7 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 			defer cancel()
 			exit, err = stopBuildStep(stopCtx, p, done)
 			if err != nil {
-				return contract.AttemptReading{}, errors.Join(ctx.Err(), errBuildStepStillRunning)
+				return contract.AttemptReading{}, errors.Join(ctx.Err(), err)
 			}
 		} else {
 			_ = p.Kill()
@@ -1071,20 +1072,45 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 
 var errBuildStepStillRunning = errors.New("isolated build did not stop before the cleanup deadline")
 
+// BuildCleanupPending preserves evidence after the bounded stop returns.
+// Both the kill and the process tree must finish before releasing a grant.
+type BuildCleanupPending struct {
+	KillReturned <-chan struct{}
+	Exited       <-chan contract.Exit
+}
+
+func (*BuildCleanupPending) Error() string { return errBuildStepStillRunning.Error() }
+func (*BuildCleanupPending) Unwrap() error { return errBuildStepStillRunning }
+
+// Settled consumes the exit receipt once. Discard this hold on success.
+func (p *BuildCleanupPending) Settled() bool {
+	select {
+	case <-p.KillReturned:
+	default:
+		return false
+	}
+	select {
+	case <-p.Exited:
+		return true
+	default:
+		return false
+	}
+}
+
 func stopBuildStep(ctx context.Context, p contract.Process, done <-chan contract.Exit) (contract.Exit, error) {
 	killReturned := make(chan struct{})
 	go func() { _ = p.Kill(); close(killReturned) }()
-	// Do not release custody if the kill itself could still be in flight.
+	pending := &BuildCleanupPending{KillReturned: killReturned, Exited: done}
 	select {
 	case <-killReturned:
 	case <-ctx.Done():
-		return contract.Exit{}, ctx.Err()
+		return contract.Exit{}, errors.Join(ctx.Err(), pending)
 	}
 	select {
 	case exit := <-done:
 		return exit, nil
 	case <-ctx.Done():
-		return contract.Exit{}, ctx.Err()
+		return contract.Exit{}, errors.Join(ctx.Err(), pending)
 	}
 }
 

@@ -175,7 +175,9 @@ func (p *process) Kill() error {
 
 func (p *process) Freeze() error { return custodyError(p.g.freeze()) }
 
-func (p *process) Thaw(background bool) error { return custodyError(p.g.thaw(background)) }
+func (p *process) Thaw(background bool) error {
+	return custodyError(p.g.thaw(background || p.plan.Background))
+}
 
 // Reading is the attempt's footprint by memory v2's counting rule: RAM as
 // the platform counts it, plus device memory per discrete card, or added to

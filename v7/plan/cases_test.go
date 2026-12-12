@@ -1,6 +1,9 @@
 package plan
 
 import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -764,6 +767,52 @@ func TestCheckCatchesBrokenPlans(t *testing.T) {
 		if errs := Check(c.s, p); (len(errs) == 0) != (c.name == "nothing") {
 			t.Errorf("%s: %v", c.name, errs)
 		}
+	}
+}
+
+// Compare the whole serialized plan with the same fixture run on the
+// parent revision f58c2ffeb, including cold preparation and RAM placement.
+func TestUnsharedParentPlacement(t *testing.T) {
+	ordinary := node("a", 8, 32)
+	ordinary.Sample.Pools[0].ReserveBytes = 4 * gb
+	ordinary.Sample.Pools[0].OwnersPeakBytes = 12 * gb
+	active := cpuJob("active", 2, 8)
+	run(&ordinary, &active, t0.Add(-time.Minute))
+	gpu := node("b", 12, 64, card{"cuda:0", "cuda", 24})
+	gpu.Prewarm = true
+	cold := cardJob("cold", "cuda", 1, 2, 8, 12)
+	cold.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "image"}
+	s := snapshot([]contract.MachineView{ordinary, gpu}, active, cold, cpuJob("fits", 2, 8), cpuJob("larger", 4, 12), cpuJob("waiting", 8, 48))
+	data, err := json.Marshal(planChecked(t, s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const parent = "1b988d36cb6e93734775eefabf4d057de9b13a8ebc46b138fdf27be10c870b4c"
+	if fmt.Sprintf("%x", sha256.Sum256(data)) != parent {
+		t.Fatalf("ordinary placement diverged from parent: %s", data)
+	}
+}
+
+func TestInteractiveRAMReserve(t *testing.T) {
+	m := node("shared", 16, 64)
+	m.Role, m.Inventory.Role, m.Inventory.SliceCores = "interactive", "interactive", 3
+	ram := &m.Sample.Pools[0]
+	ram.ReserveBytes, ram.InteractiveReserveBytes, ram.SliceBytes = gb, 8*gb, 4*gb
+	large := cpuJob("large", 1, 5)
+	if p := planChecked(t, snapshot([]contract.MachineView{m}, large)); len(p.Starts) != 0 || p.Reasons[large.ID].Code != contract.ReasonCantRunAnywhere {
+		t.Fatalf("oversized job on a shared host: %+v", p)
+	}
+	m.BuildRAM = 4 * gb
+	if p := planChecked(t, snapshot([]contract.MachineView{m}, cpuJob("waiting", 1, 1))); len(p.Starts) != 0 {
+		t.Fatalf("reserved the builder's RAM twice: %+v", p)
+	}
+	m.BuildRAM = 0
+	resident := cpuJob("resident", 1, 2)
+	run(&m, &resident, t0.Add(-time.Minute))
+	ram.FreeBytes = 7 * gb
+	m.Sample.Attempts[0].HighWater = map[string]uint64{"ram": 3 * gb}
+	if p := planChecked(t, snapshot([]contract.MachineView{m}, resident, cpuJob("waiting", 1, 1))); len(p.Starts)+len(p.Stops) != 0 {
+		t.Fatalf("owner burst should only block admission: %+v", p)
 	}
 }
 

@@ -46,7 +46,7 @@ func TestIsolatedBuildGitLockExcludesSecondOpen(t *testing.T) {
 	}
 	stage := t.TempDir()
 	t.Cleanup(func() {
-		if err := removeBuildStage(stage); err != nil {
+		if err := removeBuildStage(t.Context(), stage); err != nil {
 			t.Error(err)
 		}
 	})
@@ -81,7 +81,7 @@ func TestBuildVolumeAllowsGitPackCreation(t *testing.T) {
 	requireBuildVolume(t)
 	stage := t.TempDir()
 	t.Cleanup(func() {
-		if err := removeBuildStage(stage); err != nil {
+		if err := removeBuildStage(t.Context(), stage); err != nil {
 			t.Error(err)
 		}
 	})

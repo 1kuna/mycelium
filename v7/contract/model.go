@@ -167,6 +167,9 @@ type Device struct {
 
 // Pool is one memory pool (memory v2): host RAM, or one discrete card.
 type Pool struct {
+	SliceBytes              uint64 `json:"slice_bytes,omitempty"`
+	InteractiveReserveBytes uint64 `json:"interactive_reserve_bytes,omitempty"`
+
 	Name            string `json:"pool"` // "ram" or a Device.ID
 	CapacityBytes   uint64 `json:"capacity_bytes"`
 	FreeBytes       uint64 `json:"free_bytes"`    // raw available memory
@@ -198,15 +201,50 @@ func (p Pool) AtReserve() bool {
 	return !p.legacy && p.Name == "ram" && p.FreeBytes <= p.ReserveBytes
 }
 
+// WithInteractiveReserve raises the admission floor on a private copy.
+func (s Sample) WithInteractiveReserve(gb uint64) Sample {
+	if gb == 0 {
+		return s
+	}
+	s.Pools = slices.Clone(s.Pools)
+	for i := range s.Pools {
+		if s.Pools[i].Name == "ram" {
+			s.Pools[i].InteractiveReserveBytes = gb << 30
+		}
+	}
+	return s
+}
+
+// AdmissionReserve protects a burst of interactive use without moving the
+// worker's memory-stop threshold.
+func (p Pool) AdmissionReserve() uint64 {
+	return max(p.ReserveBytes, p.InteractiveReserveBytes)
+}
+
 // BlocksStart includes OS pressure, which can signal stalls even with room.
 func (p Pool) BlocksStart() bool {
+	if p.InteractiveReserveBytes > 0 && p.FreeBytes <= p.InteractiveReserveBytes {
+		return true
+	}
 	return p.AtReserve() || !p.legacy && p.Name == "ram" && p.Pressure
+}
+
+// AdmissionCapacity is the hardware and owner limit before live usage.
+func (p Pool) AdmissionCapacity() uint64 {
+	return p.limit(p.CapacityBytes - min(p.CapacityBytes, p.AdmissionReserve()))
+}
+
+func (p Pool) limit(bytes uint64) uint64 {
+	if p.SliceBytes > 0 {
+		return min(bytes, p.SliceBytes)
+	}
+	return bytes
 }
 
 // Ceiling is the absolute admission ceiling before this fleet's commitments.
 func (p Pool) Ceiling() uint64 {
-	afterReserve := p.CapacityBytes - min(p.CapacityBytes, p.ReserveBytes)
-	return afterReserve - min(afterReserve, p.OwnersPeakBytes)
+	afterReserve := p.CapacityBytes - min(p.CapacityBytes, p.AdmissionReserve())
+	return p.limit(afterReserve - min(afterReserve, p.OwnersPeakBytes))
 }
 
 // MemoryCharge is R1's commitment and its portion not already reflected in
@@ -243,7 +281,7 @@ func (s Sample) PoolsRoom(candidate AttemptRef, expected map[AttemptRef]map[stri
 		if !ok {
 			return false
 		}
-		free, ceiling := p.FreeBytes-min(p.FreeBytes, p.ReserveBytes), p.Ceiling()
+		free, ceiling := p.FreeBytes-min(p.FreeBytes, p.AdmissionReserve()), p.Ceiling()
 		holders, hasWhole := 0, false
 		for ref, poolsMap := range expected {
 			e, ok := poolsMap[name]
@@ -616,8 +654,10 @@ type MachineView struct {
 
 	CustodyIncomplete bool // worker cannot verify its local launch ledger
 
-	Prewarm            bool // worker supports environment builds outside a grant
-	PublicEnvironments bool // worker can retain read-only public environments for ephemeral jobs
+	BuildCleanup       *BuildCleanupHold `json:",omitempty"`
+	BuildRAM           uint64            `json:",omitempty"` // shared builder holds this RAM until cleanup
+	Prewarm            bool              // worker supports environment builds outside a grant
+	PublicEnvironments bool              // worker can retain read-only public environments for ephemeral jobs
 	Environments       map[string]EnvironmentPreparation
 	BuildStaging       map[string]uint64
 }

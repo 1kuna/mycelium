@@ -381,6 +381,99 @@ func TestPreparationSurvivesMissingRAMReading(t *testing.T) {
 	}
 }
 
+type measuredBuilder struct {
+	fakeEnvs
+	request chan contract.EnvRequest
+}
+
+func (b measuredBuilder) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	b.request <- req
+	<-ctx.Done()
+	return contract.Activation{}, ctx.Err()
+}
+
+func TestPreparationRechecksSharedGrant(t *testing.T) {
+	h := newHarness(t)
+	w := h.w
+	builder := measuredBuilder{request: make(chan contract.EnvRequest, 1)}
+	w.cfg.Envs = builder
+	w.memoryAt = h.clock.Now()
+	w.sample = contract.Sample{FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 << 30, FreeBytes: 30 << 30}}}
+	limits := &contract.PreparationLimits{ReserveBytes: 12 << 30, GrantBytes: 3 << 30}
+	reply := contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: "env"}, PrepareKey: "env", PrepareLimits: limits}
+	defer w.stopPreparation()
+	if ram := w.preparationRAM(w.sample, limits); ram != 3<<30 {
+		t.Fatalf("exceeded queue grant: %d bytes", ram)
+	}
+	w.sample.Pools[0].FreeBytes = 13 << 30
+	w.applyPreparation(reply)
+	select {
+	case req := <-builder.request:
+		if !req.SharedHost || req.BackgroundRAM != 1<<30 {
+			t.Fatalf("builder received %d bytes", req.BackgroundRAM)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("builder did not start")
+	}
+	c := w.checkin()
+	if !c.SupportsSharedHost || c.BuildRAM != 1<<30 || c.Environments["env"].State != contract.EnvironmentBuilding {
+		t.Fatalf("build reservation missing: %+v", c)
+	}
+	w.mu.Lock()
+	p := w.preparation
+	w.checkPreparation(contract.Sample{Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 << 30, FreeBytes: 12 << 30}}}, true)
+	w.mu.Unlock()
+	if context.Cause(p.ctx) != errPreparationPressure {
+		t.Fatal("builder ignored reserve pressure")
+	}
+}
+
+type cleanupBuilder struct {
+	fakeEnvs
+	pending *env.BuildCleanupPending
+}
+
+func (b cleanupBuilder) Prepare(ctx context.Context, _ contract.EnvRequest) (contract.Activation, error) {
+	<-ctx.Done()
+	return contract.Activation{}, errors.Join(ctx.Err(), b.pending)
+}
+
+func TestPreparationCleanupHold(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		t.Run(fmt.Sprintf("shared=%v", shared), func(t *testing.T) {
+			h := newHarness(t)
+			w := h.w
+			killed, exit := make(chan struct{}), make(chan contract.Exit, 1)
+			w.cfg.Envs = cleanupBuilder{pending: &env.BuildCleanupPending{KillReturned: killed, Exited: exit}}
+			w.memoryAt = h.clock.Now()
+			w.sample = contract.Sample{FreeCPUs: 2, Pools: []contract.Pool{{Name: "ram", CapacityBytes: 16 << 30, FreeBytes: 12 << 30}}}
+			reply := contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: "env"}, PrepareKey: "env"}
+			if shared {
+				reply.PrepareLimits = &contract.PreparationLimits{GrantBytes: 2 << 30, ReserveBytes: 8 << 30}
+			}
+			w.applyPreparation(reply)
+			w.stopPreparation()
+			h.clock.Advance(6 * time.Minute)
+			c := w.checkin()
+			report, occupied := c.Environments["env"]
+			if !c.BuildCleanup || occupied != shared || !shared && c.BuildRAM != 0 {
+				t.Fatalf("cleanup or slot: %+v, shared=%v", c, shared)
+			}
+			if shared && (c.BuildRAM != 2<<30 || report.CleanupElapsed != 6*time.Minute || report.Cause == nil || report.Cause.Code != contract.CauseBuildCleanup) {
+				t.Fatalf("missing cleanup hold: %+v", c)
+			}
+			exit <- contract.Exit{Signaled: true}
+			if !w.checkin().BuildCleanup {
+				t.Fatal("released before kill returned")
+			}
+			close(killed)
+			if c := w.checkin(); c.BuildCleanup || c.BuildRAM != 0 || len(c.Environments) != 0 {
+				t.Fatalf("stale cleanup hold: %+v", c)
+			}
+		})
+	}
+}
+
 func TestPreparationTimeoutAndYield(t *testing.T) {
 	for _, name := range []string{"timeout", "yield"} {
 		t.Run(name, func(t *testing.T) {

@@ -101,6 +101,7 @@ func TestRouteTable(t *testing.T) {
 		{call: call{method: "POST", path: "/api/workers/m1/leave", body: `{"nwo":true}`}, status: 400, code: "request_invalid"},
 		{call: call{method: "POST", path: "/api/hosts/m1/maintenance", body: `{"machine":"m2","off":true}`}, status: 400, code: "host_control_invalid"},
 		{call: call{method: "POST", path: "/api/hosts/m1/maintenance", body: `{"off":true,"reason":"swap"}`}, status: 200},
+		{call: call{method: "POST", path: "/api/hosts/m1/maintenance", body: `{"action":"profile","interactive_reserve_gb":8}`}, status: 200},
 		{call: call{method: "POST", path: "/api/hosts/m1/maintenance", body: `{"off":true,"otp":true}`}, status: 400, code: "request_invalid"},
 		{call: call{method: "GET", path: "/api/nowhere"}, status: 404, code: "route_unknown"},
 	} {

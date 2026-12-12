@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -395,7 +396,7 @@ func darwinJobIdle(uid uint32) error {
 	return nil
 }
 
-func darwinFenceAttempt(root string) error {
+func darwinFenceAttempt(ctx context.Context, root string) error {
 	info, err := os.Lstat(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -409,7 +410,7 @@ func darwinFenceAttempt(root string) error {
 	if err := os.Chmod(root, 0700); err != nil {
 		return err
 	}
-	return darwinChmodACL(root, false, "-N")
+	return darwinChmodACLContext(ctx, root, false, "-N")
 }
 
 // A retired attempt may still be publishing or preserving output. Revoke
@@ -420,7 +421,7 @@ func resetDarwinJob(uid uint32, lease darwinJobLease, resetAccount func(uint32) 
 			return errors.Join(err, stopErr)
 		}
 	}
-	if err := darwinFenceAttempt(lease.Root); err != nil {
+	if err := darwinFenceAttempt(context.Background(), lease.Root); err != nil {
 		return err
 	}
 	root, err := os.OpenRoot(lease.Root)

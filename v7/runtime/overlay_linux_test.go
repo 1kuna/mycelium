@@ -18,6 +18,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/procenv"
 )
 
 func TestRootlessVolatileOverlayKernel(t *testing.T) {
@@ -29,23 +30,39 @@ func TestRootlessVolatileOverlayKernel(t *testing.T) {
 }
 
 func TestPrepareOverlayReportsMountError(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		t.Run(fmt.Sprintf("shared=%v", shared), func(t *testing.T) {
+			testOverlayMountError(t, shared)
+		})
+	}
+}
+
+func testOverlayMountError(t *testing.T, shared bool) {
 	root := t.TempDir()
 	tool := filepath.Join(t.TempDir(), "bwrap")
-	script := "#!/bin/sh\necho 'mount environment overlay: invalid argument' >&2\nexit 125\n"
+	script := "#!/bin/sh\necho \"mount environment overlay: invalid argument, nice=$(nice)\" >&2\nexit 125\n"
 	if err := os.WriteFile(tool, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
 	r := &Runner{exe: "/bin/true", host: linuxHost{enforcer: "bwrap", tool: tool}}
 	r.once.Do(func() {})
 	view := contract.EnvironmentOverlay{Image: t.TempDir(), Root: filepath.Join(root, "view")}
-	err := r.PrepareOverlay(t.Context(), &view, root, "unsandboxed")
+	err := r.PrepareOverlay(procenv.WithBackground(t.Context(), shared), &view, root, "unsandboxed")
 	var kernel unix.Utsname
 	if err := unix.Uname(&kernel); err != nil {
 		t.Fatal(err)
 	}
 	if supportsRootlessVolatileOverlay(unix.ByteSliceToString(kernel.Release[:])) {
 		var exit *exec.ExitError
-		if !errors.As(err, &exit) || !strings.Contains(err.Error(), "mount environment overlay: invalid argument") {
+		priority, priorityErr := unix.Getpriority(unix.PRIO_PROCESS, 0)
+		if priorityErr != nil {
+			t.Fatal(priorityErr)
+		}
+		want := 20 - priority
+		if shared {
+			want = 19
+		}
+		if !errors.As(err, &exit) || !strings.Contains(err.Error(), fmt.Sprintf("mount environment overlay: invalid argument, nice=%d", want)) {
 			t.Fatalf("lost mount error: %v", err)
 		}
 	} else if err == nil || !strings.Contains(err.Error(), "requires Linux 5.11") {

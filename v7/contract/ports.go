@@ -195,6 +195,9 @@ type WebhookOutcome struct {
 }
 
 type HostOff struct {
+	Action               string `json:"action,omitempty"` // profile or clear_profile, empty for off/on
+	InteractiveReserveGB uint64 `json:"interactive_reserve_gb,omitempty"`
+
 	Machine        string     `json:"machine"`
 	Device         string     `json:"device,omitempty"` // one device; "" = whole host
 	Off            bool       `json:"off"`
@@ -204,6 +207,9 @@ type HostOff struct {
 }
 
 type HostState struct {
+	BuildCleanup         *BuildCleanupHold `json:"build_cleanup,omitempty"`
+	InteractiveReserveGB uint64            `json:"interactive_reserve_gb,omitempty"` // queue override, separate from the installed role
+
 	Machine    string            `json:"machine"`
 	Role       string            `json:"role,omitempty"`        // node | services | interactive, as last reported (or imported from r6.77)
 	SliceGB    float64           `json:"slice_gb,omitempty"`    // interactive: the RAM it lends at most, likewise
@@ -212,6 +218,15 @@ type HostState struct {
 	DevicesOff map[string]string `json:"devices_off,omitempty"`
 	Quiescent  bool              `json:"quiescent"` // fresh report shows no known work or cleanup
 	Running    []AttemptRef      `json:"running,omitempty"`
+}
+
+// BuildCleanupHold belongs to the host even after the requesting job leaves.
+type BuildCleanupHold struct {
+	Cause         Cause      `json:"cause"`
+	ReservedBytes uint64     `json:"reserved_bytes"`
+	Owner         Owner      `json:"owner"`
+	By            *time.Time `json:"by,omitempty"`
+	Next          string     `json:"next,omitempty"`
 }
 
 type ParityApproval struct {
@@ -480,6 +495,7 @@ type Environments interface {
 }
 
 type EnvRequest struct {
+	SharedHost              bool                   // also lower the priority of staging and view helpers
 	ExtensionCache          string                 // private runtime setup cache when using attempt-owned views
 	SidecarRecipes          []EnvironmentRecipe    // keys selected by placement for the named sidecar environments
 	Isolation               string                 // confinement used for the optional environment view

@@ -4,6 +4,7 @@ package env
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -12,7 +13,10 @@ import (
 	"syscall"
 	"testing"
 
+	"golang.org/x/sys/unix"
+
 	"mycelium/v7/contract"
+	"mycelium/v7/procenv"
 )
 
 // A Linux job can see /dev/fuse and the tools, but NoNewPrivs prevents
@@ -39,12 +43,41 @@ func requireBuildVolume(t *testing.T) {
 	t.Skip(reason)
 }
 
+// Re-exec the same way as the volume formatter, mount and detach tools.
+func TestSharedBuildHelperPriority(t *testing.T) {
+	if os.Getenv("MYCE_TEST_BUILD_HELPER") == "1" {
+		which := unix.PRIO_PROCESS
+		if runtime.GOOS == "darwin" {
+			which = 4
+		} // PRIO_DARWIN_PROCESS
+		// Linux getpriority returns 20 - nice. Darwin reports the background bit.
+		if got, err := unix.Getpriority(which, 0); err != nil || got != 1 {
+			t.Fatalf("priority %d: %v", got, err)
+		}
+		return
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cmd := procenv.CommandContext(t.Context(), self); cmd.Path != self {
+		t.Fatal("ordinary helper priority changed")
+	}
+	ctx, cancel := context.WithCancel(procenv.WithBackground(t.Context(), true))
+	cancel()
+	cmd := procenv.CommandContext(context.WithoutCancel(ctx), self, "-test.run=^TestSharedBuildHelperPriority$")
+	cmd.Env = append(os.Environ(), "MYCE_TEST_BUILD_HELPER=1")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("detached helper: %v: %s", err, output)
+	}
+}
+
 func TestIsolatedStagingCannotExceedDiskBudget(t *testing.T) {
 	requireBuildVolume(t)
 	stage := t.TempDir()
 	work, err := mountBuildVolume(t.Context(), stage, 96<<20, nil)
 	t.Cleanup(func() {
-		if err := removeBuildStage(stage); err != nil {
+		if err := removeBuildStage(t.Context(), stage); err != nil {
 			t.Error(err)
 		}
 	})

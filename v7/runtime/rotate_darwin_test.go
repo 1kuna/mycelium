@@ -377,13 +377,13 @@ func TestDarwinRetirementAuditsPrivateCacheWithoutClearingIt(t *testing.T) {
 	if got, err := os.ReadFile(fixture); err != nil || string(got) != "old data" {
 		t.Fatalf("read-only accounting changed the old cache: %q %v", got, err)
 	}
-	if err := darwinChmodACL(cache, false, "+a", "everyone allow search"); err != nil {
+	if err := darwinChmodACLContext(t.Context(), cache, false, "+a", "everyone allow search"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := auditDarwinAccountContainer(parent, uint32(os.Getuid()), probe); err == nil {
 		t.Fatal("accepted an owner-only temp directory whose ACL grants search")
 	}
-	if err := darwinChmodACL(cache, false, "-N"); err != nil {
+	if err := darwinChmodACLContext(t.Context(), cache, false, "-N"); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(cache, 0755); err != nil {

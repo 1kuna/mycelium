@@ -937,7 +937,7 @@ func TestDarwinSearchGrantsWithPrivateACL(t *testing.T) {
 	}
 	for _, acl := range []string{"", "group:everyone deny write,file_inherit,directory_inherit", "group:everyone allow search"} {
 		if acl != "" {
-			if err := darwinACL(private, acl, false); err != nil {
+			if err := darwinACL(t.Context(), private, acl, false); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -1037,7 +1037,7 @@ done
 	if err := os.Chmod(credential, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := darwinACL(credential, "group:"+darwinJobGroup+" allow read", false); err != nil {
+	if err := darwinACL(t.Context(), credential, "group:"+darwinJobGroup+" allow read", false); err != nil {
 		t.Fatal(err)
 	}
 	refuse()
@@ -1185,5 +1185,80 @@ while [ ! -f finished ]; do /bin/sleep 0.02; done
 	}
 	if e := waitExitOf(t, active, 15*time.Second); e.Code != 0 {
 		t.Fatalf("the active lease did not survive old custody cleanup: %+v", e)
+	}
+}
+
+// The outer job already owns the Seatbelt profile. Use a fixture at the
+// confiner boundary, as in TestMonitorInheritance, so the real supervisor
+// and launcher run without trying to install a second profile.
+type fixtureHost struct {
+	darwinHost
+	tool string
+}
+
+func (h fixtureHost) admit(p *plan) error {
+	if !p.Background {
+		return errors.New("shared host launched a foreground process")
+	}
+	p.Policy.Tool = h.tool
+	return nil
+}
+
+func FixtureRunner(t *testing.T) contract.Runner {
+	t.Helper()
+	tool := filepath.Join(t.TempDir(), "confiner")
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\nshift 2\nexec \"$@\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{}
+	if err := r.init(); err != nil {
+		t.Fatal(err)
+	}
+	r.host = fixtureHost{tool: tool}
+	return struct{ contract.Runner }{r}
+}
+
+func TestSharedHostThaw(t *testing.T) {
+	// Darwin's get_background_proc reads the calling task's policy.
+	// Only the member itself can report its internal background flag.
+	if os.Getenv("MYCE_TEST_THAW") == "1" {
+		for _, phase := range []string{"before", "after"} {
+			if phase == "after" {
+				waitFor(t, "resume", func() bool { _, err := os.Stat("resume"); return err == nil })
+			}
+			if bg, err := unix.Getpriority(prioDarwinProcess, 0); err != nil || bg != 1 {
+				t.Fatalf("%s thaw: priority %d: %v", phase, bg, err)
+			}
+			if err := os.WriteFile(phase, []byte("background"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := spec(t, "")
+	s.Command = []string{self, "-test.run=^TestSharedHostThaw$"}
+	s.Background = true
+	s.Env["MYCE_TEST_THAW"] = "1"
+	var logs logBuf
+	s.Logs = &logs
+	proc := start(t, FixtureRunner(t), s)
+	file := func(name string) string { return filepath.Join(s.Dirs.Work, name) }
+	waitFor(t, "background member", func() bool { _, err := os.Stat(file("before")); return err == nil })
+	if err := proc.Freeze(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file("resume"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := proc.Thaw(false); err != nil {
+		t.Fatal(err)
+	}
+	exit := waitExitOf(t, proc, 15*time.Second)
+	if _, err := os.Stat(file("after")); err != nil || exit.Code != 0 {
+		t.Fatalf("thaw: %+v, %v, %s", exit, err, logs.String())
 	}
 }

@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -460,6 +461,55 @@ func qualificationStart() contract.Directive {
 			Execution: contract.ExecutionSpec{Main: contract.ExecutionMember{Command: []string{"run"}}},
 			Baselines: map[string]contract.ExtensionBaseline{"extension:fixture": {Input: "in", Output: "out", Measure: "exact"}},
 		}}}
+	})
+}
+
+func TestSharedLaunchChargesBuilder(t *testing.T) {
+	w := &worker{attempts: make(map[contract.AttemptRef]*attempt)}
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	w.preparation = &preparation{limits: &contract.PreparationLimits{ReserveBytes: 12 << 30, GrantBytes: 2 << 30}, ram: 2 << 30, ctx: ctx, cancel: cancel}
+	d := start(ref1)
+	d.Launch.InteractiveReserveGB = 12
+	d.Launch.Expected["ram"] = 4 << 30
+	a := &attempt{ref: ref1, launch: *d.Launch, launchCtx: t.Context()}
+	w.attempts[ref1] = a
+	w.sample = contract.Sample{Pools: []contract.Pool{{Name: "ram", CapacityBytes: 64 << 30, FreeBytes: 18 << 30}}}
+	if err := w.admitStart(a); err != nil {
+		t.Fatalf("exact fit: %v", err)
+	}
+	w.sample.Pools[0].FreeBytes -= 1 << 30
+	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) {
+		t.Fatalf("released job after owner burst: %v", err)
+	}
+	cancel(errPreparationPressure)
+	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) {
+		t.Fatalf("released job during builder cleanup: %v", err)
+	}
+	w.preparation = nil
+	if err := w.admitStart(a); err != nil {
+		t.Fatalf("reservation survived cleanup: %v", err)
+	}
+}
+
+func TestSharedQualificationRAM(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.prober.set(func(s *contract.Sample) {
+			s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 16 << 30, FreeBytes: 12 << 30}}
+		})
+		runner := &admissionRunner{h: h, dropAt: "check"}
+		h.w.cfg.Envs = env.New(t.TempDir(), nil, runner)
+		d := qualificationStart()
+		d.Launch.InteractiveReserveGB = 1
+		h.api.push(contract.CheckinReply{Directives: []contract.Directive{d}})
+		h.cycle()
+		synctest.Wait()
+		h.cycle()
+		report, ok := h.report(ref1)
+		if !ok || !report.Cause.ReservationSuperseded() || len(runner.released) != 1 || runner.released[0] != "setup" {
+			t.Fatalf("setup/check did not recheck the shared reserve: released=%v report=%+v", runner.released, report)
+		}
 	})
 }
 
