@@ -259,3 +259,38 @@ func TestReplicaAdmissionConcurrent(t *testing.T) {
 		t.Fatalf("%d grants for two competing pools", granted)
 	}
 }
+
+func TestReplicaAdmissionBetweenReleaseAndSample(t *testing.T) {
+	single := xpuHost
+	single.devices = single.devices[:1]
+	f := newFleet(t, single)
+	first := f.machine("xpu-a")
+	single.devices = xpuHost.devices[1:]
+	second := f.join(single, "xpu-b")
+
+	saving := f.submit(resumable(xpuJob("saving", "experiment", "xpu:0")))
+	other := f.submit(xpuJob("nonresumable", "experiment", "xpu:1"))
+	f.until("both running", func() bool { return first.runs(saving.ID) && second.runs(other.ID) })
+	f.step()
+	s := replicaSpec("single")
+	s.FanOut.Pieces = s.FanOut.Pieces[:1]
+	status, body := f.call("POST", "/api/jobs/replicas", s)
+	if status != 200 {
+		t.Fatalf("admission %d %s", status, body)
+	}
+	f.until("save ordered", func() bool { return first.stopped(saving.ID) != nil })
+	if !first.stopped(saving.ID).Save || second.stopped(other.ID) != nil {
+		t.Fatal("unexpected admission stop")
+	}
+	if ack, err := first.save(saving.ID, 1, "state"); err != nil || !ack.Accepted {
+		t.Fatalf("save %+v: %v", ack, err)
+	}
+	if err := first.exit(saving.ID, 143, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.tick()
+	second.checkin()
+	if extra := second.stopped(other.ID); extra != nil {
+		t.Fatalf("replica stopped nonresumable experiment between release and next sample: %+v", extra)
+	}
+}

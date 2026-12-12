@@ -52,6 +52,7 @@ func (q *Queue) grantReplicas(w *txn, jobs []*store.Job, variants []contract.Var
 	for _, child := range jobs[1:] {
 		v := q.jobView(child, nil)
 		v.Variants = variants
+		v.Replica = true // the new parent is not in q.jobs until commit
 		v.Group, v.GroupLimit = parent.ID, parent.Spec.FanOut.MaxConcurrency
 		s.Jobs = append(s.Jobs, v)
 	}

@@ -411,7 +411,7 @@ func (p *pass) makeRoom(j *job, routes, wait []*route, only *machine) bool {
 		if on != r.m {
 			on, cands, causes = r.m, nil, nil
 			for _, h := range on.holders {
-				if c, ok := p.cause(j, h, on == only); ok && (!admitting || c == contract.StopPreempt && h.a.Resumable) {
+				if c, ok := p.cause(j, h, on == only); ok && (!admitting || c == contract.StopPreempt) {
 					cands, causes = append(cands, h), append(causes, c)
 				}
 			}
@@ -578,6 +578,11 @@ func preemptsLower(class string) bool {
 // The repeat-stop guard gives displaced jobs time to recoup their move cost.
 func (p *pass) cause(j *job, h *holder, onlyOne bool) (contract.StopCause, bool) {
 	if h.stopping || h.a == nil || h.job == nil || p.now.Before(j.v.ReplacementUntil) {
+		return "", false
+	}
+	// A replica can be replanned between a save and the next sample,
+	// or after yielding its own device. Every move still requires a save.
+	if j.v.Replica && !h.a.Resumable {
 		return "", false
 	}
 	if h.a.Class == "production" && j.v.Class != "production" || p.guarded(h) {
