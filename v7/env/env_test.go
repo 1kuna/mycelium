@@ -267,7 +267,9 @@ func TestNPMBuild(t *testing.T) {
 	if info, err := os.Stat(modules); err != nil || !info.IsDir() || act.Env["NODE_PATH"] != modules {
 		t.Fatalf("empty npm lock did not produce a usable directory: %v", err)
 	}
-	if act.Key != recipe.Key || len(runner.started()) != 1 || !slices.Contains(c.Ready(contract.Inventory{}), recipe.Key) {
+	steps := runner.started()
+	if act.Key != recipe.Key || len(steps) != 2 || !slices.Equal(steps[0].Command[1:], []string{"--version"}) ||
+		steps[1].Command[1] != "ci" || !slices.Contains(c.Ready(contract.Inventory{}), recipe.Key) {
 		t.Fatal("previous worker's build was not replaced by a current npm build")
 	}
 	if saved, err := os.ReadFile(filepath.Join(legacyDir, markerFile)); err != nil || !bytes.Equal(saved, legacyMarker) {
@@ -701,6 +703,8 @@ func TestPackageManagerLockPreflight(t *testing.T) {
 	}{
 		{"pixi", pinnedPixiVersion, "pixi.lock", "version: 99", "pixi.lock format 99"},
 		{"npm", "6.14.18", "package-lock.json", `{"lockfileVersion":3,"packages":{"":{},"node_modules/fixture":{}}}`, "format 3 requires npm 7"},
+		{"npm", "6.14.18", "package-lock.json", `{"lockfileVersion":3,"packages":{"node_modules/fixture-dependency":{"version":"1.0.0"}}}`, "format 3 requires npm 7"},
+		{"npm", "7.0.0", "package-lock.json", `{"lockfileVersion":3,"packages":{"node_modules/fixture-dependency":{"version":"1.0.0"}}}`, ""},
 		{"npm", "6.14.18", "package-lock.json", `{"lockfileVersion":2,"packages":{"":{},"node_modules/fixture":{}},"dependencies":{"fixture":{}}}`, ""},
 	} {
 		t.Run(tc.tool+"/"+tc.lock+"/"+tc.want, func(t *testing.T) {
@@ -719,5 +723,22 @@ func TestPackageManagerLockPreflight(t *testing.T) {
 				t.Fatalf("preflight failed to report the lock version: %+v, %v", failure, err)
 			}
 		})
+	}
+}
+
+func TestNPM6LockRejectionDiagnostic(t *testing.T) {
+	lock := readInstallerLock(contract.EnvironmentRecipe{Files: map[string][]byte{
+		"package-lock.json": []byte(`{"lockfileVersion":3,"packages":{"node_modules/fixture-dependency":{"version":"1.0.0"}}}`),
+	}}, "npm")
+	for _, output := range []string{
+		"npm ERR! Cannot read properties of undefined (reading 'fixture-dependency')\n",
+		"npm ERR! Cannot read property 'fixture-dependency' of undefined\n",
+	} {
+		if got := installerDiagnostic([]byte(output), lock, func() string { return "6.14.18" }); got != contract.BuildDiagnosticLockVersion {
+			t.Errorf("npm 6 output %q classified as %s", output, got)
+		}
+		if got := installerDiagnostic([]byte(output), lock, func() string { return "7.0.0" }); got != contract.BuildDiagnosticUnknown {
+			t.Errorf("npm 7 output %q classified as %s", output, got)
+		}
 	}
 }

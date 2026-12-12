@@ -965,7 +965,7 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 		return contract.AttemptReading{}, canceled
 	}
 	reading, _ := p.Reading()
-	if exit.Code != 0 || exit.Signaled {
+	if exit.Code != 0 || exit.Signaled || exit.DiskFull || exit.OOM {
 		return reading, &buildStepExit{exit}
 	}
 	return reading, nil
@@ -998,11 +998,14 @@ func (e *buildStepExit) Unwrap() error {
 	if e.exit.DiskFull {
 		return syscall.ENOSPC
 	}
+	if e.exit.OOM {
+		return syscall.ENOMEM
+	}
 	return nil
 }
 
 func completedInstallerFailure(exit contract.Exit) bool {
-	return exit.Code != 0 && !exit.Signaled && !exit.OOM && exit.Cause == nil
+	return exit.Code != 0 && !exit.Signaled && !exit.OOM && !exit.DiskFull && exit.Cause == nil
 }
 
 // IsInstallerExit reports a failure recorded from the installer itself.

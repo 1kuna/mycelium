@@ -176,6 +176,9 @@ func OtherPreparation(reports map[string]EnvironmentPreparation, key string) str
 // EnvironmentBuildLimit bounds a background preparation, including downloads.
 const EnvironmentBuildLimit = 2 * time.Hour
 
+// EnvironmentRetryDelay gives a worker time to recover headroom before trying again.
+const EnvironmentRetryDelay = time.Minute
+
 // EnvironmentBuildStagingBytes is the reserved size of a cold isolated build volume.
 const EnvironmentBuildStagingBytes = 16 << 30
 
@@ -194,6 +197,11 @@ const (
 )
 
 const CauseEnvironmentNotReady = "environment_not_ready"
+
+const (
+	CauseDiskHeadroom   = "disk_headroom"
+	CauseMemoryHeadroom = "memory_headroom"
+)
 
 // CauseEnvironmentBuildFailed is a setup failure without recipe-wide
 // evidence. The queue tries another route within its infrastructure budget.

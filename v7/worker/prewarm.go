@@ -4,16 +4,11 @@ import (
 	"context"
 	"errors"
 	"log"
-	"syscall"
 	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 )
-
-// A failed package manager or a resource refusal must not loop at the
-// worker check-in rate. Later ranked keys can build during this cooldown.
-const preparationRetry = time.Minute
 
 var errPreparationPressure = errors.New("CPU, RAM or disk headroom needed by running work")
 
@@ -93,18 +88,19 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		failure := causeOf(err, contract.CauseEnvironmentBuildFailed)
 		// Keep a completed failure when cancellation or cleanup races with it.
 		buildFailed := failure.Code == contract.CauseEnvironmentBuildFailed && failure.DetailCode != "" || env.IsInstallerExit(err)
+		headroom := environmentHeadroom(failure, err)
 		// Isolated build helpers can report a signal without wrapping cancellation.
 		pressureStoppedBuild := errors.Is(cancellation, errPreparationPressure) &&
 			(isolated || errors.Is(err, context.Canceled) || errors.Is(err, errPreparationPressure))
-		retry := w.clock.Now().Add(preparationRetry)
+		retry := w.clock.Now().Add(contract.EnvironmentRetryDelay)
 		report := contract.EnvironmentPreparation{State: contract.EnvironmentFailed, RetryAt: &retry, PrepareID: p.id}
 		switch {
-		case !buildFailed && errors.Is(cancellation, context.DeadlineExceeded):
+		case !buildFailed && headroom == nil && errors.Is(cancellation, context.DeadlineExceeded):
 			report.Cause = &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed,
 				DetailCode: contract.BuildDiagnosticTimeout, Reason: contract.BuildDiagnosticReason(contract.BuildDiagnosticTimeout)}
 		case failure.LaunchFaultCode() != "":
 			report.Cause, report.Detail = failure, failure.Reason
-		case !buildFailed && (pressureStoppedBuild || errors.Is(err, syscall.ENOSPC) || failure.Class == "storage_full"):
+		case !buildFailed && (pressureStoppedBuild || headroom != nil):
 			report.Detail = "waiting for host or disk headroom to retry the build"
 		case failure.Code == contract.CauseEnvironmentNotReady:
 			report.Detail = "waiting for the environment cache to become available"

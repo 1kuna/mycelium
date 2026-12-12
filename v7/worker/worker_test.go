@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -247,6 +248,37 @@ func TestRefusedBuildSendsOnlyPublicFindingFirst(t *testing.T) {
 	if report.Cause == nil || report.Cause.Code != contract.CauseEnvironmentBuildFailed ||
 		report.Cause.DetailCode != contract.BuildDiagnosticHashMismatch {
 		t.Fatalf("refusal did not carry the finding: %+v", report)
+	}
+}
+
+func TestRefusedBuildWaitsForHostHeadroom(t *testing.T) {
+	for _, resource := range []string{"disk", "memory"} {
+		t.Run(resource, func(t *testing.T) {
+			h := newHarness(t)
+			runner := failedInstaller{err: fmt.Errorf("private installer path: %w", syscall.ENOSPC)}
+			if resource == "memory" {
+				p := newProc(ref1, contract.AttemptDirs{}, h.ev)
+				p.exit(contract.Exit{Code: 137, Signaled: true, OOM: true})
+				runner = failedInstaller{proc: p}
+			}
+			h.w.cfg.Envs = env.New(t.TempDir(), nil, runner)
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				l.Variant.Environment = &contract.EnvironmentRecipe{Build: []string{"/fixture-installer"}}
+			})}})
+			h.cycle()
+			h.until(h.phase(ref1, contract.PhaseRefused), false)
+			h.cycle()
+			report, _ := h.report(ref1)
+			if report.Cause == nil || report.Cause.Code != resource+"_headroom" || report.Cause.Operation != "environment" {
+				t.Fatalf("resource refusal does not report a headroom wait: %+v", report.Cause)
+			}
+			h.api.mu.Lock()
+			logs := strings.Join(h.api.logs, "")
+			h.api.mu.Unlock()
+			if !strings.Contains(logs, report.Cause.Reason) || strings.Contains(logs, "private installer path") {
+				t.Fatalf("headroom refusal log %q", logs)
+			}
+		})
 	}
 }
 

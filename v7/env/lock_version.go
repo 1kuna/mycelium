@@ -30,10 +30,9 @@ const (
 )
 
 type installerLock struct {
-	tool, filename  string
-	format          uint64
-	rollingCutoffs  bool
-	npmPackagesOnly bool
+	tool, filename string
+	format         uint64
+	rollingCutoffs bool
 }
 
 func readInstallerLock(recipe contract.EnvironmentRecipe, tool string) installerLock {
@@ -70,22 +69,17 @@ func readInstallerLock(recipe contract.EnvironmentRecipe, tool string) installer
 	case "npm":
 		if data := recipe.Files["package-lock.json"]; len(data) != 0 {
 			var lock struct {
-				Version      uint64                     `json:"lockfileVersion"`
-				Packages     map[string]json.RawMessage `json:"packages"`
-				Dependencies map[string]json.RawMessage `json:"dependencies"`
+				Version uint64 `json:"lockfileVersion"`
 			}
 			if json.Unmarshal(data, &lock) == nil {
-				// npm 6 can read the legacy dependency tree in v2 locks.
-				// v3 can omit it entirely in favor of the packages map.
-				return installerLock{tool: tool, filename: "package-lock.json", format: lock.Version,
-					npmPackagesOnly: lock.Version == 3 && len(lock.Dependencies) == 0 && len(lock.Packages) > 1}
+				return installerLock{tool: tool, filename: "package-lock.json", format: lock.Version}
 			}
 		}
 	}
 	return installerLock{}
 }
 
-func (l installerLock) rejectedBy(output string) bool {
+func (l installerLock) rejectedBy(output string, version func() string) bool {
 	switch l.tool {
 	case "uv":
 		return l.format > pinnedUVLockFormat && strings.Contains(output, "uses an unsupported schema version") ||
@@ -95,7 +89,12 @@ func (l installerLock) rejectedBy(output string) bool {
 		return l.format > 0 && strings.Contains(output, "lock-file version") &&
 			strings.Contains(output, "is newer than supported")
 	case "npm":
-		return l.format > 0 && strings.Contains(output, "unsupported lockfile version")
+		if l.format > 0 && strings.Contains(output, "unsupported lockfile version") {
+			return true
+		}
+		missingTree := strings.Contains(output, "npm err! cannot read properties of undefined (reading '") ||
+			strings.Contains(output, "npm err! cannot read property '") && strings.Contains(output, "' of undefined")
+		return l.format == 3 && missingTree && (version == nil || semver.Compare("v"+version(), "v7.0.0") < 0)
 	}
 	return false
 }
@@ -110,7 +109,7 @@ func (l installerLock) failure(version string, err error) *contract.CauseError {
 	case l.rollingCutoffs && l.format == pinnedUVLockFormat:
 		failure.Cause.Reason = fmt.Sprintf("uv.lock uses rolling per-package cutoffs that require uv %s or newer and cannot be read by %s",
 			uvRollingCutoffVersion, worker)
-	case l.npmPackagesOnly:
+	case l.tool == "npm" && l.format == 3:
 		failure.Cause.Reason = fmt.Sprintf("package-lock.json format 3 requires npm 7 or newer and cannot be read by %s", worker)
 	default:
 		failure.Cause.Reason = fmt.Sprintf("%s format %d is newer than %s can read", l.filename, l.format, worker)
@@ -146,7 +145,7 @@ func (c *Cache) installerVersion(ctx context.Context, argv0, dir string, environ
 }
 
 func (l installerLock) needsVersionProbe() bool {
-	return l.rollingCutoffs || l.npmPackagesOnly || l.tool == "uv" && l.format > pinnedUVLockFormat ||
+	return l.rollingCutoffs || l.tool == "npm" && l.format == 3 || l.tool == "uv" && l.format > pinnedUVLockFormat ||
 		l.tool == "pixi" && l.format > pinnedPixiLockFormat
 }
 
@@ -172,7 +171,7 @@ func (l installerLock) preflight(version string) error {
 	case l.tool == "uv" && version == pinnedUVVersion && l.format > pinnedUVLockFormat,
 		l.tool == "pixi" && version == pinnedPixiVersion && l.format > pinnedPixiLockFormat,
 		l.rollingCutoffs && semver.Compare("v"+version, "v"+uvRollingCutoffVersion) < 0,
-		l.npmPackagesOnly && semver.Major("v"+version) != "" && semver.Compare("v"+version, "v7.0.0") < 0:
+		l.tool == "npm" && l.format == 3 && semver.Major("v"+version) != "" && semver.Compare("v"+version, "v7.0.0") < 0:
 		return l.failure(version, nil)
 	}
 	return nil

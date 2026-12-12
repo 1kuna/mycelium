@@ -290,7 +290,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}, err)
 	}
 	if err := w.cfg.Sweeper.Need(a.launchCtx, a.dirs.Root, l.Variant.MinScratch); err != nil {
-		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "storage_full", Code: "disk_headroom"}, err)
+		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "storage_full", Code: contract.CauseDiskHeadroom}, err)
 	}
 	w.mu.Lock()
 	rec := a.rec
@@ -1175,7 +1175,13 @@ func causeOf(err error, code string) *contract.Cause {
 }
 
 func environmentFailure(cause *contract.Cause, err error) *contract.Cause {
-	if cause.LaunchFaultCode() != "" || cause.Code == contract.CauseIsolatedBuildUnavailable {
+	if cause.LaunchFaultCode() != "" {
+		return cause
+	}
+	if headroom := environmentHeadroom(cause, err); headroom != nil {
+		return headroom
+	}
+	if cause.Code == contract.CauseIsolatedBuildUnavailable {
 		return cause
 	}
 	if cause.Code == contract.CauseEnvironmentNotReady {
@@ -1185,14 +1191,28 @@ func environmentFailure(cause *contract.Cause, err error) *contract.Cause {
 	cause.Operation, cause.Code = "environment", contract.CauseEnvironmentBuildFailed
 	if cause.DetailCode == "" {
 		cause.DetailCode = contract.BuildDiagnosticUnknown
-		if errors.Is(err, syscall.ENOSPC) || cause.Class == "storage_full" {
-			cause.DetailCode = contract.BuildDiagnosticDiskLimit
-		}
 	}
 	if cause.DetailCode != contract.BuildDiagnosticLockVersion || cause.Reason == "" {
 		cause.Reason = contract.BuildDiagnosticReason(cause.DetailCode)
 	}
 	return cause
+}
+
+func environmentHeadroom(cause *contract.Cause, err error) *contract.Cause {
+	// A completed build failure can be joined with a cleanup error.
+	if cause.Code == contract.CauseEnvironmentBuildFailed && cause.DetailCode != "" {
+		return nil
+	}
+	switch {
+	case errors.Is(err, syscall.ENOSPC) || cause.Class == "storage_full":
+		return &contract.Cause{Operation: "environment", Class: "storage_full", Code: contract.CauseDiskHeadroom,
+			Reason: "waiting for disk headroom to prepare the environment"}
+	case errors.Is(err, syscall.ENOMEM):
+		return &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseMemoryHeadroom,
+			Reason: "waiting for RAM headroom to prepare the environment"}
+	default:
+		return nil
+	}
 }
 
 func environmentErrorText(err error) string {

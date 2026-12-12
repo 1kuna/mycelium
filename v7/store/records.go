@@ -35,6 +35,8 @@ type Job struct {
 	// Refused counts each machine's host-side launch refusals for this job
 	// since its last start there.
 	Refused map[string]int `json:"refused,omitempty"`
+	// EnvironmentHeadroomUntil gives a worker time to recover after it refuses preparation.
+	EnvironmentHeadroomUntil map[string]time.Time `json:"environment_headroom_until,omitempty"`
 
 	Pause         *contract.JobPause `json:"pause,omitempty"`
 	PauseRevision uint64             `json:"pause_revision"`

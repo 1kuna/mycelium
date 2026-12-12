@@ -48,7 +48,7 @@ func isolationSetupFailure(detail string, err error) *contract.CauseError {
 
 func isolatedInstallerFailure(key string, err error, output installerOutput, lock installerLock) error {
 	var exit *buildStepExit
-	if !errors.Is(err, syscall.ENOSPC) && (!errors.As(err, &exit) || exit.exit.Cause != nil && !exit.exit.OOM) {
+	if !buildResourceRefusal(err) && (!errors.As(err, &exit) || exit.exit.Cause != nil) {
 		if len(output.tail) > 0 {
 			logInstallerFailure(key, err, output)
 		}
@@ -61,17 +61,20 @@ func logInstallerFailure(key string, err error, output installerOutput) {
 	log.Printf("worker: environment %q: installer failed: %.1024q; output tail: %q", short(key), err.Error(), output.tail)
 }
 
+func buildResourceRefusal(err error) bool {
+	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.ENOMEM)
+}
+
 func installerFailure(key string, err error, output installerOutput, lock installerLock, version func() string) error {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
 	logInstallerFailure(key, err, output)
-	if errors.Is(err, syscall.ENOSPC) {
-		// The host refused local allocation. Background preparation waits
-		// for headroom; ENOSPC text from a completed installer is a finding.
+	if buildResourceRefusal(err) {
+		// A typed host allocation failure asks the worker to wait for headroom.
 		return err
 	}
-	detail := installerDiagnostic(output.tail, lock)
+	detail := installerDiagnostic(output.tail, lock, version)
 	if detail == contract.BuildDiagnosticLockVersion {
 		return lock.failure(version(), err)
 	}
@@ -83,10 +86,10 @@ func installerFailure(key string, err error, output installerOutput, lock instal
 
 // Output can select a fixed finding. Only a typed runtime fault can change
 // the worker's capability or the job's retry policy.
-func installerDiagnostic(output []byte, lock installerLock) string {
+func installerDiagnostic(output []byte, lock installerLock, version func() string) string {
 	text := strings.ToLower(string(output))
 	switch {
-	case lock.rejectedBy(text):
+	case lock.rejectedBy(text, version):
 		return contract.BuildDiagnosticLockVersion
 	case strings.Contains(text, "hash mismatch"), strings.Contains(text, "hashes do not match"),
 		strings.Contains(text, "integrity checksum failed"), strings.Contains(text, "code eintegrity"):

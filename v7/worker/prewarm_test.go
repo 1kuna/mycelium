@@ -210,9 +210,18 @@ func TestPreparationInstallerStartupENOSPCWaitsForHeadroom(t *testing.T) {
 			}
 			h.w.cfg.Envs = env.New(t.TempDir(), nil, runner)
 			ctx, cancel := context.WithCancelCause(t.Context())
-			checkPreparationWaitsForDisk(t, h.w, ctx, cancel, contract.EnvironmentRecipe{Key: "ordinary", Build: []string{"/fixture-installer"}})
+			checkPreparationWaitsForHeadroom(t, h.w, ctx, cancel, contract.EnvironmentRecipe{Key: "ordinary", Build: []string{"/fixture-installer"}})
 		})
 	}
+}
+
+func TestPreparationInstallerOOMWaitsForHeadroom(t *testing.T) {
+	h := newHarness(t)
+	p := newProc(ref1, contract.AttemptDirs{}, h.ev)
+	p.exit(contract.Exit{Code: 137, Signaled: true, OOM: true})
+	h.w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{proc: p})
+	ctx, cancel := context.WithCancelCause(t.Context())
+	checkPreparationWaitsForHeadroom(t, h.w, ctx, cancel, contract.EnvironmentRecipe{Key: "ordinary", Build: []string{"/fixture-installer"}})
 }
 
 type installerWithReadingHook struct {
@@ -242,7 +251,7 @@ func TestPreparationWheelVerificationCanceledForPressureWaitsForHeadroom(t *test
 	h.w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{proc: installerWithReadingHook{
 		Process: p, afterExit: func() { cancel(errPreparationPressure) },
 	}})
-	checkPreparationWaitsForDisk(t, h.w, ctx, cancel, contract.EnvironmentRecipe{
+	checkPreparationWaitsForHeadroom(t, h.w, ctx, cancel, contract.EnvironmentRecipe{
 		Key: "ordinary", Backend: "uv", LockFile: "uv.lock", Python: "3.12",
 		Files: map[string][]byte{
 			"uv.lock":                          []byte("version = 1\n"),
@@ -253,7 +262,7 @@ func TestPreparationWheelVerificationCanceledForPressureWaitsForHeadroom(t *test
 	})
 }
 
-func checkPreparationWaitsForDisk(t *testing.T, w *worker, ctx context.Context, cancel context.CancelCauseFunc, recipe contract.EnvironmentRecipe) {
+func checkPreparationWaitsForHeadroom(t *testing.T, w *worker, ctx context.Context, cancel context.CancelCauseFunc, recipe contract.EnvironmentRecipe) {
 	t.Helper()
 	p := &preparation{key: recipe.Key, id: "request", cancel: cancel, done: make(chan struct{})}
 	w.buildEnvironment(ctx, p, recipe, 1)

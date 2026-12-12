@@ -292,7 +292,7 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 			req.BackgroundRAM, &output, filepath.Join(stage, stepFile), nil, "")
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
-		if ctx.Err() != nil && !IsInstallerExit(err) {
+		if ctx.Err() != nil && !IsInstallerExit(err) && !buildResourceRefusal(err) {
 			return context.Cause(ctx)
 		}
 		return installerFailure(r.Key, err, output, lock, version)
@@ -411,6 +411,9 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 }
 
 func publicStep(message string, err error, ctx context.Context) error {
+	if buildResourceRefusal(err) {
+		return err
+	}
 	if cause := context.Cause(ctx); cause != nil && !IsInstallerExit(err) {
 		return cause
 	}

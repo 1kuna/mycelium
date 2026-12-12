@@ -700,6 +700,54 @@ func TestEnvironmentBuildHostFailureRoutesElsewhere(t *testing.T) {
 	}
 }
 
+func TestEnvironmentHeadroomRefusalKeepsRetryBudget(t *testing.T) {
+	for _, code := range []string{contract.CauseDiskHeadroom, contract.CauseMemoryHeadroom} {
+		t.Run(code, func(t *testing.T) {
+			e := newEnv(t)
+			e.cfg.Planner = plan.New()
+			e.reopen()
+			s := spec("x")
+			s.Class = "production"
+			j := e.submit(s)
+			e.checkin("m1", "s1")
+			e.tick()
+			st := find(e.checkin("m1", "s1"), contract.ActStart)
+			if st == nil {
+				t.Fatal("machine was not offered the job")
+			}
+			cause := &contract.Cause{Operation: "environment", Class: "host", Code: code, Reason: "waiting for host headroom"}
+			reply := e.checkin("m1", "s1", contract.AttemptReport{Ref: st.Ref, Phase: contract.PhaseRefused, Cause: cause})
+			if retry := find(reply, contract.ActStart); retry != nil {
+				t.Fatalf("immediately retried on the machine waiting for headroom: %+v", retry)
+			}
+			got := e.job(j.ID)
+			if got.State != contract.StateQueued || got.InfrastructureRetries != 0 || got.Losses != 0 || got.Starts != 0 ||
+				got.ExecutionCause == nil || *got.ExecutionCause != *cause {
+				t.Fatalf("headroom refusal state %s, retries %d, losses %d, starts %d, cause %+v",
+					got.State, got.InfrastructureRetries, got.Losses, got.Starts, got.ExecutionCause)
+			}
+			if code == contract.CauseMemoryHeadroom {
+				e.checkin("m2", "s2")
+				e.tick()
+				if retry := find(e.checkin("m2", "s2"), contract.ActStart); retry == nil || retry.Ref.Job != j.ID {
+					t.Fatalf("available peer was not offered the job during the wait: %+v", retry)
+				}
+				return
+			}
+			e.reopen()
+			if retry := find(e.checkin("m1", "s1"), contract.ActStart); retry != nil {
+				t.Fatal("the headroom wait did not survive a queue restart")
+			}
+			e.clock.Advance(contract.EnvironmentRetryDelay)
+			e.checkin("m1", "s1")
+			e.tick()
+			if retry := find(e.checkin("m1", "s1"), contract.ActStart); retry == nil || retry.Ref.Job != j.ID {
+				t.Fatalf("worker was not offered the job after the headroom wait: %+v", retry)
+			}
+		})
+	}
+}
+
 func TestNPMGrantReplaysOnlyItsSavedVariantAfterUpgrade(t *testing.T) {
 	for _, osName := range []string{"linux", "darwin"} {
 		t.Run(osName, func(t *testing.T) {
