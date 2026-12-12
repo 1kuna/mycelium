@@ -58,6 +58,8 @@ const (
 	Log
 	Counter
 	Piece
+	Column // typed SQLite cells in logical source order
+	Lookup // secondary index entries referencing the indexed cells
 )
 
 type Key struct {
@@ -102,22 +104,26 @@ type Limits struct {
 }
 
 type Store struct {
-	db       *sql.DB
-	lock     *os.File
-	limits   Limits
-	writer   sync.Mutex
-	snapshot sync.Mutex
-	mu       sync.Mutex
-	head     generation
-	changed  chan struct{}
-	pins     map[int64]int
-	stats    Stats
-	closed   bool
+	db        *sql.DB
+	lock      *os.File
+	dir, file os.FileInfo
+	limits    Limits
+	writer    sync.Mutex
+	snapshot  sync.Mutex
+	mu        sync.Mutex
+	head      generation
+	changed   chan struct{}
+	pins      map[int64]int
+	stats     Stats
+	closed    bool
 	// Only used to select intern candidates. Equality always checks bytes.
 	bucket func([32]byte) [32]byte
 }
 
+// The seed application ID fences the legacy standalone opener before
+// it can initialize its schema in a paged database.
 const schema = `
+PRAGMA application_id=0x4d594353;
 CREATE TABLE generations(id INTEGER PRIMARY KEY);
 CREATE TABLE active(singleton INTEGER PRIMARY KEY CHECK(singleton=1), gen INTEGER NOT NULL, root BLOB NOT NULL);
 CREATE TABLE objects(id INTEGER PRIMARY KEY, size INTEGER NOT NULL, digest BLOB, bucket BLOB);
@@ -132,6 +138,10 @@ INSERT INTO generations VALUES(1);`
 // Open owns a dedicated projection directory. The process lock makes
 // in-memory reader pins authoritative until the last handle closes.
 func Open(dir string, cluster [16]byte, limits Limits) (*Store, error) {
+	return openStore(dir, cluster, limits, nil)
+}
+
+func openStore(dir string, cluster [16]byte, limits Limits, seal *Root) (*Store, error) {
 	const walReserve = 16 << 20
 	if cluster == [16]byte{} || limits.DiskBytes <= walReserve || limits.SnapshotBytes <= 0 ||
 		limits.SnapshotBytes >= (limits.DiskBytes-walReserve)/2 || limits.PinnedBytes <= 0 || limits.Lifetime <= 0 {
@@ -159,6 +169,14 @@ func Open(dir string, cluster [16]byte, limits Limits) (*Store, error) {
 	dsn := url.URL{Scheme: "file", Path: path, RawQuery: fmt.Sprintf("mode=rwc&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"+
 		"&_pragma=cache_size(-8192)&_pragma=mmap_size(0)&_pragma=wal_autocheckpoint(256)"+
 		"&_pragma=journal_size_limit(4194304)&_pragma=max_page_count(%d)", pages)}
+	before, err := os.Lstat(filepath.Join(abs, "projection.db"))
+	if err == nil {
+		if err := checkRole(abs, dsn, before, seal); err != nil {
+			return nil, errors.Join(err, lock.Close())
+		}
+	} else if !os.IsNotExist(err) || seal != nil {
+		return nil, errors.Join(err, lock.Close())
+	}
 	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		lock.Close()
@@ -173,6 +191,14 @@ func Open(dir string, cluster [16]byte, limits Limits) (*Store, error) {
 	if err := s.load(cluster, pages); err != nil {
 		s.Close()
 		return nil, err
+	}
+	s.dir, err = os.Stat(abs)
+	if err == nil {
+		s.file, err = os.Lstat(filepath.Join(abs, "projection.db"))
+	}
+	if err != nil || !s.file.Mode().IsRegular() || before != nil && !os.SameFile(before, s.file) {
+		s.Close()
+		return nil, errors.Join(ErrBase, err)
 	}
 	return s, nil
 }
@@ -275,10 +301,10 @@ func (b *Batch) fail(err error) error {
 // Update clones only the ordered reference index. Shared content and
 // retained older versions are never expanded into the new generation.
 func (s *Store) Update(ctx context.Context, base Root, next Position, fn func(*Batch) error) error {
-	return s.stage(ctx, base, next, nil, fn)
+	return s.stage(ctx, base, next, nil, true, fn)
 }
 
-func (s *Store) stage(ctx context.Context, base Root, next Position, snapshot *Root, fn func(*Batch) error) error {
+func (s *Store) stage(ctx context.Context, base Root, next Position, snapshot *Root, clone bool, fn func(*Batch) error) error {
 	if !s.writer.TryLock() {
 		return ErrBusy
 	}
@@ -302,7 +328,7 @@ func (s *Store) stage(ctx context.Context, base Root, next Position, snapshot *R
 	if err := s.db.QueryRowContext(ctx, "INSERT INTO generations DEFAULT VALUES RETURNING id").Scan(&b.id); err != nil {
 		return err
 	}
-	if snapshot == nil {
+	if clone {
 		if err := b.clone(old.id); err != nil {
 			return err
 		}
@@ -496,7 +522,7 @@ func (b *Batch) same(id, candidate, size int64) (bool, error) {
 }
 
 func valid(k Key, attr int64) bool {
-	if k.Space < Configuration || k.Space > Piece {
+	if k.Space < Configuration || k.Space > Lookup {
 		return false
 	}
 	if k.Space == Log {

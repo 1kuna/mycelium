@@ -1,0 +1,306 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/binary"
+	"errors"
+	"io"
+	"math"
+	"slices"
+
+	"mycelium/v7/internal/paged"
+)
+
+// Format 1 stores a signed rowid in sort order. The column ordinal comes
+// from the original schema, including the n alias on append tables.
+const signBit = uint64(1) << 63
+
+var storageClasses = []string{"null", "integer", "real", "text", "blob"}
+
+func columnKey(table string, row int64, col int) paged.Key {
+	return paged.Key{Space: paged.Column, Owner: uint64(slices.Index(sourceTables, table) + 1), Seq: uint64(row) ^ signBit, Ordinal: uint64(col)}
+}
+
+func indexed(table string, col int) bool {
+	return table != "sqlite_schema" && col > 0 && sourceColumns(table)[col] != "data"
+}
+
+func lookupKey(key paged.Key, digest [32]byte) paged.Key {
+	return paged.Key{Space: paged.Lookup, Owner: key.Owner<<8 | key.Ordinal, Seq: binary.BigEndian.Uint64(digest[:]), Ordinal: key.Seq}
+}
+
+func putColumn(b *paged.Batch, table string, row int64, col int, class string, bits uint64, size int64, data io.Reader) error {
+	key := columnKey(table, row, col)
+	attr := int64(slices.Index(storageClasses, class))
+	if attr < 0 || key.Owner == 0 {
+		return paged.ErrCorrupt
+	}
+	if class == "integer" || class == "real" {
+		data = bytes.NewReader(binary.LittleEndian.AppendUint64(nil, bits))
+		size = 8
+	}
+	if !indexed(table, col) {
+		return b.Put(key, attr, size, data)
+	}
+	view := b.View()
+	prior, err := view.Seek(key)
+	if err != nil && err != io.EOF {
+		return err
+	}
+	if prior.Key == key {
+		if err := b.Delete(lookupKey(key, prior.Digest)); err != nil {
+			return err
+		}
+	}
+	h := sha256.New()
+	if err := b.Put(key, attr, size, io.TeeReader(data, h)); err != nil {
+		return err
+	}
+	return b.Link(lookupKey(key, [32]byte(h.Sum(nil))), attr, key)
+}
+
+// ConvertSeed can restart after either side of a replay commit. Conversion
+// reads a single verified seed snapshot and replaces the private index.
+// The old projection stays readable until the new digest matches.
+func (seed *DB) ConvertSeed(ctx context.Context, dst *paged.Store) error {
+	if seed.role != migrationSeed {
+		return errSeed
+	}
+	if err := dst.Collect(ctx); err != nil {
+		return err
+	}
+	return seed.Read(func(t *Tx) error {
+		if err := checkSeed(t.tx); err != nil {
+			return err
+		}
+		_, want, err := verifySeed(ctx, t.tx)
+		if err != nil {
+			return err
+		}
+		seq, err := t.Sequence()
+		if err != nil {
+			return err
+		}
+		base := dst.Current()
+		if base.Sequence > seq || base.Term > 1 {
+			return paged.ErrBase
+		}
+		next := paged.Position{Index: base.Index + 1, Term: 1, Sequence: seq}
+		return dst.Replace(ctx, base, next, func(b *paged.Batch) error {
+			got, err := scanSource(ctx, t.tx, func(table string, row int64, col int, class string, bits uint64, size int64, data io.Reader) error {
+				return putColumn(b, table, row, col, class, bits, size, data)
+			})
+			if err != nil {
+				return err
+			}
+			actual, err := PagedDigest(b.View())
+			if err != nil {
+				return err
+			}
+			if want != got || actual != want.ordered {
+				return ErrManifest
+			}
+			return nil
+		})
+	})
+}
+
+// CatchUp consumes every intervening journal sequence. A gap is fatal,
+// including when an otherwise complete seed has lost its source pin.
+func (j *Journal) CatchUp(ctx context.Context, seed *DB, dst *paged.Store) error {
+	if seed.role != migrationSeed {
+		return errSeed
+	}
+	var pin string
+	if err := seed.r.QueryRowContext(ctx, "SELECT pin FROM seed_pin WHERE singleton=1").Scan(&pin); err != nil {
+		return err
+	}
+	tail := j.db.Seq()
+	for seed.Seq() < tail {
+		if err := j.ReplayNext(ctx, seed); err != nil {
+			return err
+		}
+	}
+	if err := seed.ConvertSeed(ctx, dst); err != nil {
+		return err
+	}
+	return j.AdvanceSeed(pin, dst.Current().Sequence)
+}
+
+// PagedDigest replays the original hash framing directly from immutable
+// cells. It is independent of the projection digest and local object IDs.
+func PagedDigest(v *paged.View) ([32]byte, error) {
+	ordered, row := sha256.New(), sha256.New()
+	cursor := paged.Key{Space: paged.Column}
+	var columns []string
+	var table string
+	var count int
+	var indexes int64
+	for {
+		r, err := v.Next(cursor)
+		if err == io.EOF || err == nil && r.Space != paged.Column {
+			break
+		}
+		if err != nil {
+			return [32]byte{}, err
+		}
+		if r.Owner == 0 || r.Owner > uint64(len(sourceTables)) || r.Attribute < 0 || r.Attribute >= int64(len(storageClasses)) {
+			return [32]byte{}, paged.ErrCorrupt
+		}
+		if r.Owner != cursor.Owner || r.Seq != cursor.Seq {
+			if count != len(columns) {
+				return [32]byte{}, paged.ErrCorrupt
+			}
+			if count != 0 {
+				ordered.Write(row.Sum(nil))
+			}
+			row.Reset()
+			table = sourceTables[r.Owner-1]
+			columns = sourceColumns(table)
+			row.Write([]byte(table + "\x00"))
+			count = 0
+		}
+		if int(r.Ordinal) != count || count >= len(columns) {
+			return [32]byte{}, paged.ErrCorrupt
+		}
+		class := storageClasses[r.Attribute]
+		// The source hash includes rowid as a cell. Check that the index
+		// also addresses that row, even when the sort order is unchanged.
+		if columns[count] == "rowid" || columns[count] == "n" && table != "changes" {
+			want := sha256.Sum256(binary.LittleEndian.AppendUint64(nil, r.Seq^signBit))
+			if class != "integer" || r.Digest != want {
+				return [32]byte{}, paged.ErrCorrupt
+			}
+		}
+		if class == "null" && r.Size != 0 {
+			return [32]byte{}, paged.ErrCorrupt
+		}
+		row.Write([]byte(class))
+		var header [16]byte
+		if class == "integer" || class == "real" {
+			if r.Size != 8 {
+				return [32]byte{}, paged.ErrCorrupt
+			}
+			if err := v.Copy(r.Key, row); err != nil {
+				return [32]byte{}, err
+			}
+			row.Write(header[:8])
+		} else {
+			binary.LittleEndian.PutUint64(header[8:], uint64(r.Size))
+			row.Write(header[:])
+			if err := v.Copy(r.Key, row); err != nil {
+				return [32]byte{}, err
+			}
+		}
+		if indexed(table, count) {
+			key := lookupKey(r.Key, r.Digest)
+			index, err := v.Seek(key)
+			if err != nil || index.Key != key || index.Attribute != r.Attribute || index.Size != r.Size || index.Digest != r.Digest {
+				return [32]byte{}, errors.Join(paged.ErrCorrupt, err)
+			}
+			indexes++
+		}
+		count++
+		cursor = r.Key
+	}
+	if count != len(columns) {
+		return [32]byte{}, paged.ErrCorrupt
+	}
+	if count != 0 {
+		ordered.Write(row.Sum(nil))
+	}
+	cursor = paged.Key{Space: paged.Lookup}
+	for {
+		r, err := v.Next(cursor)
+		if err == io.EOF || err == nil && r.Space != paged.Lookup {
+			break
+		}
+		if err != nil {
+			return [32]byte{}, err
+		}
+		indexes--
+		cursor = r.Key
+	}
+	if indexes != 0 {
+		return [32]byte{}, paged.ErrCorrupt
+	}
+	return [32]byte(ordered.Sum(nil)), nil
+}
+
+type matchBytes struct {
+	want     []byte
+	mismatch bool
+}
+
+func (m *matchBytes) Write(p []byte) (int, error) {
+	if !bytes.HasPrefix(m.want, p) {
+		m.mismatch = true
+	} else {
+		m.want = m.want[len(p):]
+	}
+	return len(p), nil
+}
+
+// LookupRows streams equal keys in source rowid order. A hash prefix
+// narrows the scan, then the actual class and bytes decide equality.
+func LookupRows(v *paged.View, table, name string, value any, visit func(int64) error) error {
+	col := slices.Index(sourceColumns(table), name)
+	if !indexed(table, col) {
+		return paged.ErrBase
+	}
+	var c cell
+	if err := c.Scan(value); err != nil {
+		return err
+	}
+	if c.Class == "integer" || c.Class == "real" {
+		c.Bytes = binary.LittleEndian.AppendUint64(nil, c.Bits)
+	}
+	key := lookupKey(columnKey(table, math.MinInt64, col), sha256.Sum256(c.Bytes))
+	attr := int64(slices.Index(storageClasses, c.Class))
+	r, err := v.Seek(key)
+	for err == nil && r.Space == key.Space && r.Owner == key.Owner && r.Seq == key.Seq {
+		if r.Attribute == attr && r.Size == int64(len(c.Bytes)) {
+			m := matchBytes{want: c.Bytes}
+			if err := v.Copy(r.Key, &m); err != nil {
+				return err
+			}
+			if !m.mismatch && len(m.want) == 0 {
+				if err := visit(int64(r.Ordinal ^ signBit)); err != nil {
+					return err
+				}
+			}
+		}
+		r, err = v.Next(r.Key)
+	}
+	if err == io.EOF {
+		return nil
+	}
+	return err
+}
+
+func findRow(v *paged.View, table, name, id string) (int64, error) {
+	var row int64
+	found := false
+	err := LookupRows(v, table, name, id, func(n int64) error {
+		if found {
+			return paged.ErrCorrupt
+		}
+		row, found = n, true
+		return nil
+	})
+	if err == nil && !found {
+		return 0, sql.ErrNoRows
+	}
+	return row, err
+}
+
+func CopyColumn(v *paged.View, table string, row int64, name string, dst io.Writer) error {
+	col := slices.Index(sourceColumns(table), name)
+	if col < 0 {
+		return paged.ErrBase
+	}
+	return v.Copy(columnKey(table, row, col), dst)
+}

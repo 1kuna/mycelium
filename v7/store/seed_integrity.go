@@ -5,11 +5,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash"
-	"slices"
 )
 
 // Compare ordered SHA-256 digests at the two points with a matching source
@@ -29,28 +27,25 @@ func (sum rowChecksum) withPin(pin string) rowChecksum {
 	return sum
 }
 
-func queueDigest(ctx context.Context, tx *sql.Tx) (seedDigest, error) {
-	var digest seedDigest
-	h := sha256.New()
-	// Ignore physical b-tree placement and the two roles' private bookkeeping.
-	const schema = `SELECT type,name,tbl_name,sql FROM sqlite_schema
+const sourceSchema = `SELECT type,name,tbl_name,sql FROM sqlite_schema
 		WHERE tbl_name NOT IN ('migration_seeds','migration_cleanup','migration_budget','migration_parts',
 			'migration_members','migration_seals','seed_pin')
 		AND name<>'forget_seed'
 		ORDER BY type,name`
-	if err := digest.rolling.fold(ctx, tx, h, "sqlite_schema", schema); err != nil {
-		return seedDigest{}, err
-	}
-	tables := []string{"changes", "meta", "receipts", "sqlite_sequence"}
-	for table := range keyed {
-		tables = append(tables, table)
-	}
-	for table := range appended {
-		tables = append(tables, table)
-	}
-	slices.Sort(tables)
-	for _, table := range tables {
-		if err := digest.rolling.fold(ctx, tx, h, table, "SELECT rowid,* FROM "+table+" ORDER BY rowid"); err != nil {
+
+func queueDigest(ctx context.Context, tx *sql.Tx) (seedDigest, error) {
+	return scanSource(ctx, tx, nil)
+}
+
+func scanSource(ctx context.Context, tx *sql.Tx, visit visitColumn) (seedDigest, error) {
+	var digest seedDigest
+	h := sha256.New()
+	for _, table := range sourceTables {
+		query := "SELECT rowid,* FROM " + table + " ORDER BY rowid"
+		if table == "sqlite_schema" {
+			query = sourceSchema
+		}
+		if err := digest.rolling.scan(ctx, tx, h, visit, table, query); err != nil {
 			return seedDigest{}, err
 		}
 	}
@@ -58,47 +53,8 @@ func queueDigest(ctx context.Context, tx *sql.Tx) (seedDigest, error) {
 	return digest, nil
 }
 
-// Each row hash includes its table, rowid and SQLite storage classes. Lengths
-// preserve arbitrary text and blobs, including embedded zeroes and empty bytes.
 func (sum *rowChecksum) fold(ctx context.Context, tx *sql.Tx, ordered hash.Hash, table, query string, args ...any) error {
-	rows, err := tx.QueryContext(ctx, query, args...)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	cols, err := rows.Columns()
-	if err != nil {
-		return err
-	}
-	values := make([]cell, len(cols))
-	dest := make([]any, len(values))
-	for i := range values {
-		dest[i] = &values[i]
-	}
-	h := sha256.New()
-	var buf [sha256.Size]byte
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return err
-		}
-		h.Reset()
-		h.Write([]byte(table + "\x00"))
-		for _, c := range values {
-			h.Write([]byte(c.Class))
-			binary.LittleEndian.PutUint64(buf[:8], c.Bits)
-			binary.LittleEndian.PutUint64(buf[8:16], uint64(len(c.Bytes)))
-			h.Write(buf[:16])
-			h.Write(c.Bytes)
-		}
-		row := h.Sum(buf[:0])
-		if ordered != nil {
-			ordered.Write(row)
-		}
-		for i, b := range row {
-			sum[i] ^= b
-		}
-	}
-	return rows.Err()
+	return sum.scan(ctx, tx, ordered, nil, table, query, args...)
 }
 
 // XOR out the before-images and XOR in the after-images, once per row even

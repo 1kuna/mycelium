@@ -163,7 +163,7 @@ func Open(cfg Config) (*Queue, error) {
 		return nil, err
 	}
 	q.lastSeq = db.Seq()
-	db.Subscribe(q.publish)
+	db.SubscribeStream(q.publish)
 	if err := q.resolveOpened(); err != nil {
 		q.Close()
 		return nil, err
@@ -725,12 +725,15 @@ func (q *Queue) publish(c store.Commit) {
 		if s.lagging {
 			continue
 		}
-		select {
-		case s.live <- c:
-		default:
-			s.lagging = true
-			s.behind <- struct{}{} // empty: the reader drains it before lagging clears
+		if c.Changes != nil {
+			select {
+			case s.live <- c:
+				continue
+			default:
+			}
 		}
+		s.lagging = true
+		s.behind <- struct{}{} // empty: the reader drains it before lagging clears
 	}
 }
 
@@ -772,24 +775,11 @@ func (q *Queue) Events(ctx context.Context, after uint64) (<-chan contract.Event
 		}
 		for {
 			// What live didn't carry, up to upTo, is in the change log.
-			for after < upTo {
-				commits, err := q.db.Changes(after, 256)
-				if err != nil {
+			if after < upTo {
+				if err := q.db.VisitChanges(ctx, after, upTo, send); err != nil {
 					return
 				}
-				sent := 0
-				for _, c := range commits {
-					if c.Seq > upTo {
-						break
-					}
-					if !send(c) {
-						return
-					}
-					sent++
-				}
-				if sent == 0 {
-					break // pruned past retention: nothing older to read
-				}
+				after = upTo
 			}
 			select {
 			case c, ok := <-s.live:

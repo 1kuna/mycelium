@@ -33,7 +33,7 @@ var ErrOperationConflict = errors.New("store: operation ID reused for a differen
 // HasEffects lets internal maintenance skip a proposal when its prepared
 // statements affected no rows. Client calls still require a receipt.
 func (t *Tx) HasEffects() bool {
-	return t.batch != nil && len(t.batch.Effects) != 0
+	return t.batch != nil && len(t.batch.Effects) != 0 || t.stream != nil && t.stream.changed
 }
 
 // Bump the schema version for changes to the table or column layout in
@@ -231,7 +231,7 @@ func (d *DB) apply(data []byte, p *Position) (Receipt, error) {
 		return Receipt{}, err
 	}
 	if !barrier {
-		d.publish(c)
+		d.publish(c, false)
 	}
 	return b.Receipt, nil
 }

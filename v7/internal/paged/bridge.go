@@ -1,0 +1,200 @@
+package paged
+
+import (
+	"context"
+	"database/sql"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net/url"
+	"os"
+	"path/filepath"
+
+	"mycelium/v7/internal/memberfs"
+)
+
+// Replace builds a fresh index from a verified seed. Reuse the object
+// store so old pins and interrupted conversion can coexist with staging.
+func (s *Store) Replace(ctx context.Context, base Root, next Position, fn func(*Batch) error) error {
+	return s.stage(ctx, base, next, nil, false, fn)
+}
+
+// View is local to the batch and observes its earlier edits.
+func (b *Batch) View() *View {
+	return &View{store: b.store, ctx: b.ctx, gen: generation{id: b.id}}
+}
+
+// Seek is inclusive, including the minimum signed rowid in an index.
+func (v *View) Seek(key Key) (Record, error) {
+	row := v.store.db.QueryRowContext(v.ctx, `SELECT k,attr,object,size,digest FROM facts LEFT JOIN objects ON object=id
+		WHERE gen=? AND k>=? ORDER BY k LIMIT 1`, v.gen.id, key.bytes())
+	r, _, err := scan(row)
+	return r, err
+}
+
+// Last finds the greatest rowid in a table without walking earlier rows.
+func (v *View) Last(space Space, owner uint64) (Record, error) {
+	first := Key{Space: space, Owner: owner}
+	last := Key{Space: space, Owner: owner, Seq: ^uint64(0), Ordinal: ^uint64(0)}
+	row := v.store.db.QueryRowContext(v.ctx, `SELECT k,attr,object,size,digest FROM facts LEFT JOIN objects ON object=id
+		WHERE gen=? AND k BETWEEN ? AND ? ORDER BY k DESC LIMIT 1`, v.gen.id, first.bytes(), last.bytes())
+	r, _, err := scan(row)
+	return r, err
+}
+
+// Freeze excludes publication through the seal transaction. Recheck the
+// actual projection file and directory again at the pin retirement point.
+func (s *Store) Freeze(ctx context.Context, fn func(*View, func() error) error) error {
+	if !s.writer.TryLock() {
+		return ErrBusy
+	}
+	defer s.writer.Unlock()
+	return s.Read(ctx, func(v *View) error {
+		check := func() error {
+			if err := v.ctx.Err(); err != nil {
+				return err
+			}
+			dir := filepath.Dir(s.lock.Name())
+			current, err := os.Stat(dir)
+			if err != nil || !os.SameFile(current, s.dir) {
+				return errors.Join(ErrBase, err)
+			}
+			file, err := os.Lstat(filepath.Join(dir, "projection.db"))
+			if err != nil || !os.SameFile(file, s.file) {
+				return errors.Join(ErrBase, err)
+			}
+			return nil
+		}
+		if err := check(); err != nil {
+			return err
+		}
+		return fn(v, check)
+	})
+}
+
+// Verify recomputes the logical root and checks the bytes behind every
+// reference. This includes secondary indexes and retained piece outputs.
+func (v *View) Verify() error {
+	g := generation{id: v.gen.id, Root: Root{Cluster: v.gen.Cluster, Version: v.gen.Version, Position: v.gen.Position}}
+	if err := v.store.measure(v.ctx, &g); err != nil {
+		return err
+	}
+	if g.Root != v.Root() {
+		return ErrCorrupt
+	}
+	var cursor Key
+	for {
+		r, object, err := v.store.next(v.ctx, v.gen.id, cursor)
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		first, err := v.store.first(v.ctx, v.gen.id, object)
+		if err != nil {
+			return err
+		}
+		if first == r.Key {
+			if err := v.Copy(r.Key, io.Discard); err != nil {
+				return err
+			}
+		}
+		cursor = r.Key
+	}
+}
+
+// BindWriter records the externally verified terminal root once. The
+// binding is local and never travels to another member in a snapshot.
+func (s *Store) BindWriter(ctx context.Context, expected Root) error {
+	return s.Freeze(ctx, func(v *View, check func() error) error {
+		if expected != v.Root() || expected.Index == 0 {
+			return ErrBase
+		}
+		if err := v.Verify(); err != nil {
+			return err
+		}
+		if err := check(); err != nil {
+			return err
+		}
+		custody, err := writerCustody(filepath.Dir(s.lock.Name()), s.file)
+		if err != nil {
+			return err
+		}
+		raw, _ := binary.Append(nil, binary.BigEndian, expected)
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := tx.Exec("CREATE TABLE writer(id INTEGER PRIMARY KEY CHECK(id=1), root BLOB NOT NULL, custody TEXT NOT NULL)"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("INSERT INTO writer VALUES(1,?,?)", raw, custody); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+}
+
+func writerCustody(dir string, info os.FileInfo) (string, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	return memberfs.Custody(root, "projection", "projection.db", info)
+}
+
+// Check the stored seal and physical custody read-only before a writable
+// SQLite connection can checkpoint an alias's WAL into the original.
+func checkRole(dir string, dsn url.URL, info os.FileInfo, seal *Root) error {
+	if !info.Mode().IsRegular() {
+		return ErrBase
+	}
+	dsn.RawQuery = "mode=ro&_pragma=query_only(1)"
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	var writer bool
+	if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='writer')").Scan(&writer); err != nil {
+		return err
+	}
+	if writer != (seal != nil) {
+		return ErrBase
+	}
+	if !writer {
+		return nil
+	}
+	custody, err := writerCustody(dir, info)
+	if err != nil {
+		return err
+	}
+	raw, _ := binary.Append(nil, binary.BigEndian, *seal)
+	var ok bool
+	if err := db.QueryRow("SELECT root=? AND custody=? FROM writer WHERE id=1", raw, custody).Scan(&ok); err != nil {
+		return err
+	}
+	if !ok {
+		return ErrBase
+	}
+	return nil
+}
+
+func OpenWriter(dir string, limits Limits, seal Root) (*Store, error) {
+	if seal.Index == 0 || seal.Version != Format {
+		return nil, ErrBase
+	}
+	s, err := openStore(dir, seal.Cluster, limits, &seal)
+	if err != nil {
+		return nil, err
+	}
+	current := s.Current()
+	if current.Index < seal.Index || current.Term != seal.Term || current.Sequence < seal.Sequence ||
+		current.Index-seal.Index != current.Sequence-seal.Sequence || current.Index == seal.Index && current != seal {
+		return nil, errors.Join(ErrBase, s.Close())
+	}
+	return s, nil
+}

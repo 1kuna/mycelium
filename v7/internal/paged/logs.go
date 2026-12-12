@@ -25,6 +25,7 @@ func (s *Store) Logs(barrier Barrier) http.Handler {
 		after, err := cursor(r)
 		if err != nil {
 			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Myce-Error-Code", "job_logs_invalid_cursor")
 			w.WriteHeader(http.StatusBadRequest)
 			io.WriteString(w, `{"code":"job_logs_invalid_cursor","error":"log cursor must be a nonnegative integer"}`+"\n")
 			return
@@ -44,6 +45,18 @@ func (s *Store) Logs(barrier Barrier) http.Handler {
 		defer s.release(response, streamBytes)
 		owner, index, err := barrier(ctx, r.PathValue("id"))
 		if err != nil {
+			var api *contract.APIError
+			if errors.Is(err, ErrMissing) || errors.As(err, &api) && api.Code == contract.CodeJobUnknown {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Myce-Error-Code", contract.CodeJobUnknown)
+				w.WriteHeader(http.StatusNotFound)
+				json.NewEncoder(w).Encode(map[string]any{
+					"code": contract.CodeJobUnknown, "error": "job is unknown",
+					"job_id": r.PathValue("id"), "project": nil, "submission_key": nil, "state": "unknown",
+					"will_not_run": nil, "release": nil, "acknowledged_at": nil,
+				})
+				return
+			}
 			unavailable(w)
 			return
 		}
@@ -80,6 +93,7 @@ func cursor(r *http.Request) (uint64, error) {
 
 func unavailable(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Myce-Error-Code", "status_unavailable")
 	w.WriteHeader(http.StatusServiceUnavailable)
 	io.WriteString(w, `{"code":"status_unavailable","error":"queue status could not be read"}`+"\n")
 }
@@ -118,6 +132,9 @@ func (s *Store) ForwardLogs(peer string, client *http.Client) http.Handler {
 		}
 		defer resp.Body.Close()
 		w.Header().Set("Content-Type", "application/json")
+		if code := resp.Header.Get("X-Myce-Error-Code"); code != "" {
+			w.Header().Set("X-Myce-Error-Code", code)
+		}
 		w.WriteHeader(resp.StatusCode)
 		buf := make([]byte, PageSize)
 		for {

@@ -83,7 +83,7 @@ func columns(table string, deleting bool) []string {
 }
 
 func (t *Tx) insert(table, stmt string, args ...any) (int64, error) {
-	if t.batch == nil {
+	if t.batch == nil && t.stream == nil {
 		res, err := t.tx.Exec(stmt, args...)
 		if err != nil {
 			return 0, err
@@ -96,12 +96,15 @@ func (t *Tx) insert(table, stmt string, args ...any) (int64, error) {
 
 func (t *Tx) remove(table, where string, args ...any) (int64, error) {
 	stmt := "DELETE FROM " + table + " WHERE " + where
-	if t.batch == nil {
+	if t.batch == nil && t.stream == nil {
 		res, err := t.tx.Exec(stmt, args...)
 		if err != nil {
 			return 0, err
 		}
 		return res.RowsAffected()
+	}
+	if t.stream != nil && (table == "changes" || appended[table] != nil) {
+		return t.stream.remove(table, where, args...)
 	}
 	count, _, err := t.capture(table, true, stmt, args...)
 	return count, err
@@ -120,19 +123,31 @@ func (t *Tx) capture(table string, deleting bool, stmt string, args ...any) (cou
 	}
 	defer rows.Close()
 	for rows.Next() {
-		e := effect{Table: table, Delete: deleting, Values: make([]cell, len(names))}
-		dest := []any{&e.RowID}
-		for i := range e.Values {
-			dest = append(dest, &e.Values[i])
-		}
-		if err := rows.Scan(dest...); err != nil {
+		e, err := scanEffect(rows, table, deleting, len(names))
+		if err != nil {
 			return 0, 0, err
 		}
-		t.batch.Effects = append(t.batch.Effects, e)
+		if t.stream != nil {
+			if err := t.stream.add(e); err != nil {
+				return 0, 0, err
+			}
+		} else {
+			t.batch.Effects = append(t.batch.Effects, e)
+		}
 		last = e.RowID
 		count++
 	}
 	return count, last, rows.Err()
+}
+
+func scanEffect(rows *sql.Rows, table string, deleting bool, width int) (effect, error) {
+	e := effect{Table: table, Delete: deleting, Values: make([]cell, width)}
+	dest := []any{&e.RowID}
+	for i := range e.Values {
+		dest = append(dest, &e.Values[i])
+	}
+	err := rows.Scan(dest...)
+	return e, err
 }
 
 func (e effect) apply(tx *sql.Tx) error {

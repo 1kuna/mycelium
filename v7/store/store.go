@@ -125,9 +125,10 @@ type DB struct {
 	role  databaseRole
 	seed  *seedFile
 
-	wmu  sync.Mutex // serializes writes and publication
-	seq  uint64
-	subs []func(Commit)
+	wmu     sync.Mutex // serializes writes and publication
+	seq     uint64
+	subs    []func(Commit)
+	streams []func(Commit)
 
 	migration sync.RWMutex // drains seed copies before ownership changes
 	owner     *Journal
@@ -253,6 +254,15 @@ func (d *DB) Subscribe(fn func(Commit)) {
 	d.subs = append(d.subs, fn)
 }
 
+// SubscribeStream delivers ordinary commits inline. For journaled writes
+// it sends only the durable cursor (nil Changes), so even a queue with no
+// event readers never reconstructs a fan-out on the writer.
+func (d *DB) SubscribeStream(fn func(Commit)) {
+	d.wmu.Lock()
+	defer d.wmu.Unlock()
+	d.streams = append(d.streams, fn)
+}
+
 // Read runs fn in a read transaction: a consistent snapshot of the database.
 func (d *DB) Read(fn func(*Tx) error) error {
 	tx, err := d.r.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
@@ -283,27 +293,32 @@ func (d *DB) Write(fn func(*Tx) error) (uint64, error) {
 		return 0, err
 	}
 	if journal {
-		t.batch = &writeBatch{Format: batchFormat, Schema: batchSchema, Base: d.seq}
+		t.stream, err = beginCapture(tx, d.seq+1)
+		if err != nil {
+			return 0, err
+		}
 	}
 	if err := fn(t); err != nil {
 		return 0, err
 	}
-	if len(t.changes) == 0 && (!journal || len(t.batch.Effects) == 0) {
+	if len(t.changes) == 0 && (!journal || !t.stream.changed) {
 		return d.seq, tx.Commit()
 	}
 	c := Commit{Seq: d.seq + 1, At: d.clock.Now().UTC(), Changes: t.changes}
-	if err := t.record(c); err != nil {
-		return 0, err
-	}
 	if journal {
-		if err := t.journalWrite(c); err != nil {
+		if len(d.subs) != 0 {
+			t.stream.notify = &c.Changes
+		}
+		if err := t.stream.finish(t, c); err != nil {
 			return 0, err
 		}
+	} else if err := t.record(c); err != nil {
+		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
-	d.publish(c)
+	d.publish(c, journal)
 	return c.Seq, nil
 }
 
@@ -317,14 +332,46 @@ func (t *Tx) record(c Commit) error {
 	return err
 }
 
-func (d *DB) publish(c Commit) {
+func (d *DB) publish(c Commit, streamed bool) {
 	d.seq = c.Seq
+	stream := c
+	if streamed {
+		stream.Changes = nil
+	}
+	for _, fn := range d.streams {
+		fn(stream)
+	}
 	for _, fn := range d.subs {
 		fn(c)
 	}
 }
 
 const changesAfter = `SELECT seq, at, tbl, id, op, data FROM changes WHERE seq > ? ORDER BY seq, n`
+
+// VisitChanges walks a fixed committed range one row at a time. Release
+// the SQLite snapshot before yielding to a potentially blocked reader.
+// The ordinal distinguishes siblings that share a commit sequence.
+func (d *DB) VisitChanges(ctx context.Context, after, through uint64, visit func(Commit) bool) error {
+	seq, ordinal := after+1, int64(-1)
+	for {
+		var at int64
+		var ch Change
+		var data []byte
+		err := d.r.QueryRowContext(ctx, `SELECT seq,n,at,tbl,id,op,data FROM changes
+			WHERE (seq,n)>(?,?) AND seq<=? ORDER BY seq,n LIMIT 1`, seq, ordinal, through).
+			Scan(&seq, &ordinal, &at, &ch.Table, &ch.ID, &ch.Op, &data)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		ch.Data = data
+		if !visit(Commit{Seq: seq, At: time.Unix(0, at).UTC(), Changes: []Change{ch}}) {
+			return context.Canceled
+		}
+	}
+}
 
 // Changes returns the commits after seq, oldest first, at most limit.
 func (d *DB) Changes(after uint64, limit int) ([]Commit, error) {
@@ -372,7 +419,7 @@ func readChanges(rows *sql.Rows, limit int) ([]Commit, error) {
 func (d *DB) Prune(before time.Time, limit int) (int64, error) {
 	var n int64
 	_, err := d.Write(func(t *Tx) (err error) {
-		if t.batch != nil {
+		if t.stream != nil {
 			n, err = t.Prune(before, limit)
 		} else {
 			n, err = t.remove("changes", "rowid IN (SELECT rowid FROM changes WHERE at < ? LIMIT ?)", before.UnixNano(), limit)
@@ -397,6 +444,7 @@ type Tx struct {
 	write   bool
 	changes []Change
 	batch   *writeBatch
+	stream  *journalCapture
 }
 
 var errReadOnly = errors.New("store: write in a read transaction")
@@ -424,8 +472,7 @@ func (t *Tx) Put(table, id string, v any, cols ...any) error {
 	if _, err := t.insert(table, q, append([]any{id, data}, cols...)...); err != nil {
 		return err
 	}
-	t.changes = append(t.changes, Change{Table: table, ID: id, Op: "put", Data: data})
-	return nil
+	return t.change(Change{Table: table, ID: id, Op: "put", Data: data})
 }
 
 // Delete removes the row id of table, recorded as an explicit delete.
@@ -441,7 +488,7 @@ func (t *Tx) Delete(table, id string) error {
 		return err
 	}
 	if n > 0 {
-		t.changes = append(t.changes, Change{Table: table, ID: id, Op: "delete"})
+		return t.change(Change{Table: table, ID: id, Op: "delete"})
 	}
 	return nil
 }
@@ -464,8 +511,7 @@ func (t *Tx) Append(table string, v any, cols ...any) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	t.changes = append(t.changes, Change{Table: table, ID: fmt.Sprint(n), Op: "append", Data: data})
-	return n, nil
+	return n, t.change(Change{Table: table, ID: fmt.Sprint(n), Op: "append", Data: data})
 }
 
 // Exec runs a bulk statement on an append-only table (retention pruning).
@@ -483,7 +529,7 @@ func (t *Tx) Exec(table, where string, args ...any) (int64, error) {
 	}
 	if n > 0 {
 		data, _ := json.Marshal(map[string]any{"where": where, "args": args})
-		t.changes = append(t.changes, Change{Table: table, ID: "*", Op: "delete", Data: data})
+		return n, t.change(Change{Table: table, ID: "*", Op: "delete", Data: data})
 	}
 	return n, nil
 }
