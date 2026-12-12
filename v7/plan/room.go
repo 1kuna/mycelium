@@ -814,7 +814,9 @@ func (p *pass) movableBackfill(r *route, f *fence, start time.Time) bool {
 	if preemptsLower(jv.Class) || jv.PlannedStops >= 2 {
 		return false
 	}
-	if !jv.Resumable && !jv.Preemptible {
+	// A replica cannot reclaim a non-saving backfill, even if the job
+	// ordinarily permits a restart from scratch.
+	if !jv.Resumable && (!jv.Preemptible || f.head.v.Replica) {
 		return false
 	}
 	if f.known {

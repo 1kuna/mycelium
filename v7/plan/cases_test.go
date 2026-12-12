@@ -85,6 +85,34 @@ func TestGPUBuildBesideSiblingWork(t *testing.T) {
 	}
 }
 
+func TestReplicaKeepsOpeningDuringPreparation(t *testing.T) {
+	m := node("a", 16, 128, card{"cuda:0", "cuda", 24})
+	m.Prewarm = true
+	replica := cardJob("replica", "cuda", 1, 4, 16, 20)
+	replica.Class, replica.Replica, replica.Group = "interactive", true, "pool"
+	replica.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "new-engine"}
+	batch := cardJob("batch", "cuda", 1, 4, 16, 20)
+	batch.Variants[0].Exclusive = true
+	p := planChecked(t, snapshot([]contract.MachineView{m}, batch, replica, cpuJob("other", 2, 2)))
+	if p.Prewarm[m.ID] == nil || startOf(p, batch.ID) != nil || startOf(p, "other") == nil {
+		t.Fatalf("lost the device or blocked disjoint work: %+v", p)
+	}
+}
+
+func TestReplicaCannotReclaimRestartOnlyBackfill(t *testing.T) {
+	m := node("a", 10, 64)
+	holder := cpuJob("holder", 6, 4)
+	run(&m, &holder, t0.Add(-time.Minute))
+	replica := cpuJob("replica", 10, 4)
+	replica.Class, replica.Replica, replica.Group = "interactive", true, "pool"
+	batch := cpuJob("batch", 4, 4)
+	batch.Preemptible = true
+	p := planChecked(t, snapshot([]contract.MachineView{m}, holder, batch, replica))
+	if len(p.Stops) != 0 || startOf(p, batch.ID) != nil {
+		t.Fatalf("admitted backfill the replica cannot move: %+v", p)
+	}
+}
+
 func TestSharedPreparationDoesNotSpendRetryOnFailedHost(t *testing.T) {
 	a := node("a", 16, 128, card{"cuda:0", "cuda", 24})
 	b := node("b", 16, 128, card{"cuda:0", "cuda", 24})

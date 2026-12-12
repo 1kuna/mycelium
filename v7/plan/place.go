@@ -294,9 +294,7 @@ func (p *pass) start(j *job, r *route, why string) {
 // earliest start, and its reason is bounded by that start.
 func (p *pass) head(j *job, r *route, code string, until time.Time, known bool, g gone, detail string) {
 	p.readyEnvironment(j, r)
-	f := r.m.fenceFor(r, until, known, g)
-	r.m.fences = append(r.m.fences, f)
-	p.out.Fences = append(p.out.Fences, outFences(r.m, f)...)
+	p.fenceRoom(r, until, known, g)
 	if placement := r.placement(g); placement != "" {
 		if detail != "" {
 			detail = placement + "; " + detail
@@ -305,6 +303,12 @@ func (p *pass) head(j *job, r *route, code string, until time.Time, known bool, 
 		}
 	}
 	p.out.Reasons[j.v.ID] = p.reason(code, r.m.v.ID, &until, detail)
+}
+
+func (p *pass) fenceRoom(r *route, until time.Time, known bool, g gone) {
+	f := r.m.fenceFor(r, until, known, g)
+	r.m.fences = append(r.m.fences, f)
+	p.out.Fences = append(p.out.Fences, outFences(r.m, f)...)
 }
 
 func outFences(m *machine, f *fence) []contract.Fence {

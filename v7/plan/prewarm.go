@@ -22,8 +22,8 @@ func preferIsolatedRoutes(routes []*route) []*route {
 	})
 }
 
-// prewarm requests the best cold route before it can hold a fence or move
-// another job. One outstanding recipe per worker keeps builders serial.
+// prewarm requests the best cold route. One outstanding recipe per worker
+// keeps builders serial.
 func (p *pass) prewarm(j *job, cold []*route) *route {
 	var shared, available []*route
 	for _, r := range cold {
@@ -132,6 +132,11 @@ func (p *pass) waitForEnvironment(j *job, r *route) {
 		reason.Clears, reason.Next = "its environment and the required room are ready", "Mycelium prepares the environment and waits for room"
 		p.out.Reasons[j.v.ID] = reason
 		return
+	}
+	// A replacement can need a new image. Keep its opening while the
+	// worker prepares it, or an exclusive job could take the released card.
+	if j.v.Replica && r.fence == nil && p.canChoosePreparation(r) {
+		p.fenceRoom(r, p.now, true, p.releasedBy(r, p.now))
 	}
 	reason := p.reason(contract.ReasonPreparing, r.m.v.ID, &by, "waiting for a cached environment before granting the attempt")
 	reason.Clears, reason.Next = "the worker publishes the completed environment", "Mycelium prepares the environment"

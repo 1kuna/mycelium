@@ -370,9 +370,10 @@ type ResumeJobRequest struct {
 // SubmitRequest is a decoded POST /api/jobs (or /api/jobs/notify, whose
 // X-Myce-Completion-Target header becomes NotifyTarget).
 type SubmitRequest struct {
-	Spec         Spec
-	NotifyTarget string
-	Replicas     bool // require all initial grants in the submission transaction
+	Spec          Spec
+	NotifyTarget  string
+	Replicas      bool // require all initial grants in the submission transaction
+	QueueReplicas bool // commit the replica set for normal ranked placement
 }
 
 // WaitRequest is POST /api/wait: up to 256 IDs, long-polled up to Seconds.

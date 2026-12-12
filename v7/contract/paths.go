@@ -34,6 +34,8 @@ const (
 	RoutePreflight    = "POST /api/files/preflight"    // FileManifest -> {ok}; 507 file_store_capacity
 	RouteResumeFile   = "GET /api/files/checkpoint/resume/{hash}"
 
+	RouteQueueReplicas = "POST /api/jobs/replicas/queue" // place interactive copies as room opens
+
 	// Worker (v7 protocol; WorkerProtocolHeader required).
 	RouteCheckin    = "POST /api/workers/checkin"
 	RouteComplete   = "POST /api/workers/complete"
