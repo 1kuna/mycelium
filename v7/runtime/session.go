@@ -38,6 +38,9 @@ type sessionGroup struct {
 	unsure  int         // processes the last scan couldn't place: unready, or their mark unreadable
 	reaper  reaperState // Linux supervisor and its direct zombies in the last scan
 	done    bool        // observed empty after the leader exited: never scan again
+
+	killMu sync.Mutex // independent of process-table reads under mu
+	drain  *sessionDrain
 }
 
 func newSessionGroup(sid int, marked func(pid int) (member, sure bool)) *sessionGroup {
@@ -169,33 +172,57 @@ func (g *sessionGroup) thaw(background bool) error {
 	return first
 }
 
-// A new generation can race every scan. Keep the stopped subreaper and
-// the known membership on timeout so a retry can still drain the tree.
+// A new generation can race every scan. Bound the caller's wait even if
+// a scan itself stalls. Keep one drain running until it proves the session
+// empty, so a timeout never abandons a stopped supervisor and its children.
 const sessionKillTimeout = 2 * time.Second
 
-// kill stops and kills every member until none remains. A process too new
-// to read, or one whose mark became unreadable as it exited, may be a member
-// or a member's child: the tree is empty only once a scan finds no member
-// and places every process.
-func (g *sessionGroup) kill() error {
-	deadline := time.Now().Add(sessionKillTimeout)
-	pause := time.Millisecond
-	var previous reaperState
-	for time.Now().Before(deadline) {
-		if g.mu.TryLock() {
-			empty, err := g.killPass(previous)
-			previous = g.reaper
-			g.mu.Unlock()
-			if empty || err != nil {
-				return err
-			}
-		}
-		time.Sleep(min(pause, time.Until(deadline)))
-		pause = min(2*pause, 50*time.Millisecond)
-	}
-	return fmt.Errorf("runtime: could not confirm session teardown within %s: %w", sessionKillTimeout, context.DeadlineExceeded)
+type sessionDrain struct {
+	done chan struct{}
+	err  error
 }
 
+func (g *sessionGroup) kill() error {
+	g.killMu.Lock()
+	d := g.drain
+	if d == nil {
+		d = &sessionDrain{done: make(chan struct{})}
+		g.drain = d
+		go func() {
+			d.err = g.killMembers()
+			g.killMu.Lock()
+			g.drain = nil
+			close(d.done)
+			g.killMu.Unlock()
+		}()
+	}
+	g.killMu.Unlock()
+	select {
+	case <-d.done:
+		return d.err
+	case <-time.After(sessionKillTimeout):
+		return fmt.Errorf("runtime: could not confirm session teardown within %s: %w", sessionKillTimeout, context.DeadlineExceeded)
+	}
+}
+
+func (g *sessionGroup) killMembers() error {
+	pause := time.Millisecond
+	var previous reaperState
+	for {
+		g.mu.Lock()
+		empty, err := g.killPass(previous)
+		previous = g.reaper
+		g.mu.Unlock()
+		if empty || err != nil {
+			return err
+		}
+		time.Sleep(pause)
+		pause = min(2*pause, 50*time.Millisecond)
+	}
+}
+
+// An unreadable process may be a member or a member's child. Only report
+// an empty tree once a scan finds no member and places every process.
 func (g *sessionGroup) killPass(previous reaperState) (bool, error) {
 	pids, err := g.scan()
 	if err != nil {

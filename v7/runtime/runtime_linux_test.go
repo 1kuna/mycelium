@@ -293,7 +293,9 @@ func TestKillBoundsPerpetualForks(t *testing.T) {
 			select(undef, undef, undef, 0.001) while -e "ready";
 			my $child = fork();
 			die $! unless defined $child;
-			exit if $child;
+			# Leave the parent to Kill. A normal exit of main would let
+			# the launcher tear down the group before the next scan.
+			if ($child) { sleep 20; exit }
 		}'`)
 	s.Isolation = "unsandboxed"
 	p := start(t, New(Config{}), s).(*process)
@@ -345,11 +347,8 @@ func TestKillBoundsPerpetualForks(t *testing.T) {
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("Kill while successors are still being born returned %v", err)
 		}
-		if generations < 2 {
-			t.Errorf("only %d generations forked", generations)
-		}
 		select {
-		case <-p.Done():
+		case <-p.finished:
 			t.Error("reported a completed attempt with a live successor")
 		default:
 		}
@@ -357,8 +356,8 @@ func TestKillBoundsPerpetualForks(t *testing.T) {
 		t.Error("Kill did not return within the teardown bound")
 	}
 	close(stop)
-	if err := p.Kill(); err != nil {
-		t.Fatal(err)
-	}
 	waitExitOf(t, p, 10*time.Second)
+	if generations < 2 {
+		t.Errorf("only %d generations forked", generations)
+	}
 }
