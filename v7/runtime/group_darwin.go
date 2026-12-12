@@ -130,11 +130,26 @@ func (g *darwinUIDGroup) changeMonitor(sig syscall.Signal) error {
 	return signalProcess(m.PID, m.Birth, sig)
 }
 
-func signalMember(g group, pid int, birth string, sig syscall.Signal) error {
+type deviceStops map[int]string
+
+func (deviceStops) close() {}
+
+func (sent deviceStops) terminate(g group, pid int) error {
+	birth, err := birthOf(pid)
+	if err == syscall.ESRCH || err == nil && sent[pid] == birth {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	if member, err := stillMember(g, pid); err != nil || !member {
 		return err
 	}
-	return signalProcess(pid, birth, sig)
+	if err := signalProcess(pid, birth, syscall.SIGTERM); err != nil {
+		return err
+	}
+	sent[pid] = birth
+	return nil
 }
 
 // Darwin has no pidfd. Checking the kernel unique ID immediately before

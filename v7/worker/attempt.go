@@ -58,6 +58,7 @@ type attempt struct {
 	proc          contract.Process
 	stop          *stopReq
 	frozenAt      time.Time
+	pausePending  bool // a partial freeze or thaw needs reconciling with the next owner sample
 	reading       contract.AttemptReading
 	progress      *contract.ProgressReport
 	checkpoint    *contract.FileCheckpoint

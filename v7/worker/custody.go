@@ -240,7 +240,15 @@ func (w *worker) prepareReplay(a *attempt) bool {
 		if release != nil {
 			defer release()
 		}
-		if !w.retryCustody(a, func() error {
+		if !w.retryCustody(a, func() (err error) {
+			defer func() {
+				w.mu.Lock()
+				defer w.mu.Unlock()
+				a.cause = nil
+				if err != nil {
+					a.cause = &contract.Cause{Operation: "preparation", Class: "host", Code: contract.CauseCustodyUnresolved, DetailCode: contract.CustodyCleanupFailed}
+				}
+			}()
 			if a.launch.Check && !a.rec.JournalsQualification {
 				if err := w.checkLegacyQualification(a); err != nil {
 					return err
@@ -591,8 +599,8 @@ func (w *worker) recover(ctx context.Context) error {
 			a.phase, a.recoveredHold = contract.PhaseRecovering, holds[rec.Ref]
 			a.cause = &contract.Cause{Operation: "adopt", Class: "host", Code: contract.CauseCustodyUnresolved, DetailCode: contract.CustodyAdoptionFailed}
 			var failure *contract.CauseError
-			if errors.As(err, &failure) && failure.Cause.DetailCode == contract.CustodySupervisorLost {
-				a.cause.DetailCode = contract.CustodySupervisorLost
+			if errors.As(err, &failure) && failure.Cause.Code == contract.CauseCustodyUnresolved && failure.Cause.DetailCode != "" {
+				a.cause.DetailCode = failure.Cause.DetailCode
 			}
 			w.attempts[rec.Ref] = a
 			w.wg.Go(func() { w.releaseRecoveredAttempt(a) })

@@ -42,6 +42,34 @@ func bootID() (string, error) {
 	return id, nil
 }
 
+// Legacy launches had no boot identity. Record the first adoption on a
+// given boot so a later reboot can settle even a lost legacy supervisor.
+// Exited is also used by read-only cache and maintenance probes.
+func legacyReboot(c contract.Custody, adopting bool) (bool, error) {
+	boot, err := bootID()
+	if err != nil {
+		return false, err
+	}
+	var stamp struct {
+		Custody contract.Custody
+		Boot    string
+	}
+	path := filepath.Join(c.Dirs.Root, ".myce-legacy-boot")
+	data, err := os.ReadFile(path)
+	if err == nil && json.Unmarshal(data, &stamp) == nil && stamp.Custody == c && len(stamp.Boot) == len(boot) {
+		return stamp.Boot != boot, nil
+	}
+	if !adopting {
+		return false, nil
+	}
+	stamp.Custody, stamp.Boot = c, boot
+	data, err = json.Marshal(stamp)
+	if err != nil {
+		return false, err
+	}
+	return false, writeFileAtomic(path, data)
+}
+
 func newReaper(p *plan) (*reaperGroup, error) {
 	boot, err := bootID()
 	if err != nil {
@@ -368,12 +396,8 @@ func checkSession(g group) error {
 // children. __WALL includes non-SIGCHLD clone children. Even a scan that
 // misses a concurrent fork cannot manufacture ECHILD.
 func reapOrphans(lock *os.File, cooperative bool) {
-	sent := map[int]int{}
-	defer func() {
-		for _, fd := range sent {
-			unix.Close(fd)
-		}
-	}()
+	sent := deviceStops{}
+	defer sent.close()
 	// Dropping the subreaper on a transient error would strand orphans
 	// outside any known tree. Flag the lock for workers (including an
 	// adopter) and retain the children until wait proves their exit.
@@ -389,7 +413,7 @@ func reapOrphans(lock *os.File, cooperative bool) {
 	}
 }
 
-func drainChildren(cooperative bool, sent map[int]int) error {
+func drainChildren(cooperative bool, sent deviceStops) error {
 	self := os.Getpid()
 	fd, err := unix.PidfdOpen(self, 0)
 	if err != nil {
@@ -410,23 +434,7 @@ func drainChildren(cooperative bool, sent map[int]int) error {
 			if !cooperative {
 				return sendPinned(child, unix.SIGKILL)
 			}
-			if previous, ok := sent[pid]; ok {
-				if live, err := running(previous); err != nil || live {
-					return err
-				}
-				unix.Close(previous)
-				delete(sent, pid)
-			}
-			held, err := unix.FcntlInt(uintptr(child), unix.F_DUPFD_CLOEXEC, 0)
-			if err != nil {
-				return err
-			}
-			if err := sendPinned(child, unix.SIGTERM); err != nil {
-				unix.Close(held)
-				return err
-			}
-			sent[pid] = held
-			return nil
+			return sent.sendOnce(pid, child)
 		})
 		if err != nil {
 			return err
@@ -449,4 +457,49 @@ func leaderAlive(g group, leader int, birth string) (bool, error) {
 		return false, err
 	}
 	return stillMember(g, leader)
+}
+
+// Keep the exact signalled generations across scans and cleanup retries.
+// A second TERM could interrupt a cooperative save after handlers reset.
+type deviceStops map[int]int
+
+func (sent deviceStops) close() {
+	for _, fd := range sent {
+		unix.Close(fd)
+	}
+}
+
+func (sent deviceStops) terminate(g group, pid int) error {
+	fd, err := unix.PidfdOpen(pid, 0)
+	if err == unix.ESRCH {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	if member, err := stillMember(g, pid); err != nil || !member {
+		return err
+	}
+	return sent.sendOnce(pid, fd)
+}
+
+func (sent deviceStops) sendOnce(pid, child int) error {
+	if previous, ok := sent[pid]; ok {
+		if live, err := running(previous); err != nil || live {
+			return err
+		}
+		unix.Close(previous)
+		delete(sent, pid)
+	}
+	held, err := unix.FcntlInt(uintptr(child), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	if err := sendPinned(child, unix.SIGTERM); err != nil {
+		unix.Close(held)
+		return err
+	}
+	sent[pid] = held
+	return nil
 }

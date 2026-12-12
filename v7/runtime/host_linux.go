@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -159,11 +160,27 @@ func (h linuxHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
 	return g, &syscall.SysProcAttr{Setsid: true, UseCgroupFD: true, CgroupFD: int(g.fd.Fd())}, nil
 }
 
-func (h linuxHost) openGroup(c contract.Custody, p *plan) (group, error) {
+func (h linuxHost) openGroup(c contract.Custody, p *plan, adopting bool) (group, error) {
 	if err := h.checkControl(); err != nil {
 		return nil, custodyError(err)
 	}
-	if strings.HasPrefix(c.Group, "cgroup:") {
+	delegated := strings.HasPrefix(c.Group, "cgroup:")
+	if delegated != p.KernelGroup || delegated && p.Reaper != "" {
+		return nil, custodyError(errors.New("recorded containment differs from the launch plan"))
+	}
+	if p.Cgroup == "" && p.Reaper == "" {
+		rebooted, err := legacyReboot(c, adopting)
+		if err != nil {
+			return nil, custodyError(err)
+		}
+		if rebooted {
+			if delegated {
+				return &cgroupGroup{path: strings.TrimPrefix(c.Group, "cgroup:"), absent: true}, nil
+			}
+			return &reaperGroup{root: c.Dirs.Root, leader: c.Leader, birth: c.Birth, rebooted: true}, nil
+		}
+	}
+	if delegated {
 		g, err := h.openCgroup(c, p)
 		return g, custodyError(err)
 	}

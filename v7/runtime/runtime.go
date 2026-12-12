@@ -369,7 +369,7 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 	if err := json.Unmarshal(data, &p); err != nil || p.Ref != c.Ref || p.Dirs.Root != c.Dirs.Root {
 		return nil, fmt.Errorf("runtime: adopt %s/%d: plan does not match custody", c.Ref.Job, c.Ref.Attempt)
 	}
-	g, err := r.host.openGroup(c, &p)
+	g, err := r.host.openGroup(c, &p, true)
 	if err != nil {
 		return nil, err
 	}
@@ -411,7 +411,7 @@ func (r *Runner) Exited(c contract.Custody) bool {
 	if err != nil || json.Unmarshal(data, &p) != nil || p.Ref != c.Ref || p.Dirs.Root != c.Dirs.Root {
 		return false
 	}
-	g, err := r.host.openGroup(c, &p)
+	g, err := r.host.openGroup(c, &p, false)
 	if err != nil {
 		return false
 	}

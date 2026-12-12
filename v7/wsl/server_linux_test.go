@@ -353,3 +353,23 @@ func TestConfirmReplayRetainsExactProcess(t *testing.T) {
 		t.Fatalf("aborted start changed custody: starts=%d, err=%v", r.starts, err)
 	}
 }
+
+type blockedGuest struct{ testProcess }
+
+func (*blockedGuest) CustodyIssue() string { return contract.CustodySupervisorLost }
+func (*blockedGuest) Reading() (contract.AttemptReading, error) {
+	return contract.AttemptReading{}, errors.New("local diagnostic")
+}
+
+func TestCustodyIssueOverBridge(t *testing.T) {
+	b := &Server{processes: map[string]contract.Process{"guest": &blockedGuest{}}}
+	server := rpc.NewServer()
+	if err := server.RegisterName("Guest", b); err != nil {
+		t.Fatal(err)
+	}
+	var sample Reading
+	err := connectBridge(t, server)(t.Context(), "Reading", "guest", &sample)
+	if err != nil || sample.CustodyIssue != contract.CustodySupervisorLost || sample.LiveTree || !sample.Attempt.Incomplete {
+		t.Fatalf("lost guest custody failure: %+v, %v", sample, err)
+	}
+}

@@ -703,6 +703,27 @@ func TestOwnerReturnFreezesAndThaws(t *testing.T) {
 	}
 }
 
+type partialFreeze struct{ *fakeProc }
+
+func (p partialFreeze) Freeze() error {
+	p.fakeProc.Freeze()
+	return syscall.EAGAIN
+}
+
+func TestOwnerReturnPartialFreezeIsUndone(t *testing.T) {
+	h := newHarness(t)
+	p := partialFreeze{newProc(ref1, contract.AttemptDirs{}, nil)}
+	a := &attempt{ref: ref1, phase: contract.PhaseRunning, proc: p}
+	h.w.mu.Lock()
+	defer h.w.mu.Unlock()
+	h.w.attempts[ref1] = a
+	h.w.ownerRule(contract.Sample{Owner: contract.OwnerPresence{Personal: true, OwnerHere: true}})
+	h.w.ownerRule(contract.Sample{})
+	if _, _, frozen, _ := p.state(); frozen || a.pausePending {
+		t.Fatal("owner left with an unconfirmed freeze outstanding")
+	}
+}
+
 // Owner stays a full pause: a saving job thaws at background priority,
 // saves and moves; a non-saving one stays frozen.
 func TestOwnerStaysSavingJobMoves(t *testing.T) {
@@ -1036,6 +1057,10 @@ func TestUpgradeDuringQualificationRetainsCustody(t *testing.T) {
 			if r, ok := h.report(ref1); !ok || r.Phase != contract.PhaseStaging || h.runner.count() != 0 {
 				t.Fatalf("handoff released or replayed a live qualification: %+v", r)
 			}
+			h.until(func() bool {
+				r, ok := h.report(ref1)
+				return ok && r.Cause != nil && r.Cause.Code == contract.CauseCustodyUnresolved
+			}, true)
 			exited.Store(true)
 			if cancelled {
 				h.until(func() bool {

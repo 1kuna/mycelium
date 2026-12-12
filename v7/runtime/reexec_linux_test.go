@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -273,6 +274,19 @@ func TestSessionMissingLeaderRetainsCustody(t *testing.T) {
 	if !alive(child) {
 		t.Fatal("signalled another session's child")
 	}
+	stamp := filepath.Join(s.Dirs.Root, ".myce-legacy-boot")
+	data, err = os.ReadFile(stamp)
+	if err != nil || r.Exited(c) {
+		t.Fatalf("legacy adoption lost its boot fence: %v", err)
+	}
+	boot, err := bootID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior := strings.Replace(string(data), boot, "00000000-0000-0000-0000-000000000000", 1)
+	if err := os.WriteFile(stamp, []byte(prior), 0600); err != nil || !r.Exited(c) {
+		t.Fatalf("previous boot retained a legacy session: %v", err)
+	}
 }
 
 func TestSidecarPGIDReservedUntilLastSignal(t *testing.T) {
@@ -316,7 +330,9 @@ func (g *changedMembership) members() ([]int, error) {
 
 func TestXPUCleanupRechecksCgroupAfterPin(t *testing.T) {
 	g := &changedMembership{pid: unrelatedSession(t)}
-	if err := waitForDeviceExit(g); err != nil {
+	sent := deviceStops{}
+	defer sent.close()
+	if err := waitForDeviceExit(g, sent); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -335,7 +351,7 @@ func TestUnavailablePidfdRefusesLaunchAndAdoption(t *testing.T) {
 	if !errors.Is(err, syscall.ENOSYS) || !errors.As(err, &failure) || failure.Cause.Code != launchUnavailable {
 		t.Fatalf("launch refusal: %v", err)
 	}
-	_, err = h.openGroup(contract.Custody{}, &plan{})
+	_, err = h.openGroup(contract.Custody{}, &plan{}, false)
 	if !errors.Is(err, syscall.ENOSYS) || !errors.As(err, &failure) || failure.Cause.Code != "custody_unresolved" {
 		t.Fatalf("adoption refusal: %v", err)
 	}
@@ -469,19 +485,23 @@ func TestAdoptCannotForgetDetachedOrphan(t *testing.T) {
 
 func TestCgroupControlStaysOnPinnedLeaf(t *testing.T) {
 	slice := t.TempDir()
-	p := &plan{Ref: contract.AttemptRef{Job: "job", Attempt: 1}}
+	p := &plan{Ref: contract.AttemptRef{Job: "job", Attempt: 1}, KernelGroup: true, Dirs: spec(t, "true").Dirs}
 	g, err := newCgroup(slice, p)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer g.close()
-	c := contract.Custody{Ref: p.Ref, Group: g.id()}
+	c := contract.Custody{Ref: p.Ref, Group: g.id(), Dirs: p.Dirs}
 	first := g.path + "-retired"
 	if err := os.WriteFile(filepath.Join(g.path, "cgroup.events"), []byte("populated 0\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Rename(g.path, first); err != nil {
 		t.Fatal(err)
+	}
+	h := linuxHost{slice: slice}
+	if _, err := h.openGroup(c, p, false); !errors.Is(err, errMissingLeaf) {
+		t.Fatalf("missing path released without drain: %v", err)
 	}
 	if err := os.Mkdir(g.path, 0700); err != nil {
 		t.Fatal(err)
@@ -495,12 +515,12 @@ func TestCgroupControlStaysOnPinnedLeaf(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(first, "cgroup.kill")); err != nil {
 		t.Fatal("original leaf did not receive the stop")
 	}
-	h := linuxHost{slice: slice}
-	if _, err := h.openGroup(c, p); err == nil {
+	if _, err := h.openGroup(c, p, false); !errors.Is(err, errMissingLeaf) {
 		t.Fatal("adopted the replacement leaf")
 	}
+	p.Cgroup = ""
 	c.Group = "cgroup:" + g.path
-	if _, err := h.openGroup(c, p); err == nil {
+	if _, err := h.openGroup(c, p, false); err == nil {
 		t.Fatal("a legacy path authorized a populated replacement")
 	}
 	if _, err := os.Stat(filepath.Join(g.path, "cgroup.kill")); !os.IsNotExist(err) {
@@ -545,5 +565,36 @@ func TestReaperNeedsMatchingDrainOrNewBoot(t *testing.T) {
 	adopted, err := openReaper(contract.Custody{Dirs: s.Dirs, Group: "reaper:" + p.Reaper}, p)
 	if err != nil || adopted.receipt() != nil {
 		t.Fatalf("previous boot retained: %v", err)
+	}
+}
+
+func TestCgroupReceiptSurvivesRemoval(t *testing.T) {
+	s := spec(t, "true")
+	p := &plan{Ref: s.Ref, Dirs: s.Dirs, KernelGroup: true}
+	h := linuxHost{slice: t.TempDir()}
+	g, err := newCgroup(h.slice, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := contract.Custody{Ref: s.Ref, Group: g.id(), Dirs: s.Dirs}
+	if err := os.WriteFile(filepath.Join(g.path, "cgroup.events"), []byte("populated 0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	g.close()
+	// The file fixture has ordinary files in place of kernel attributes.
+	if err := os.Rename(g.path, g.path+".gone"); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := h.openGroup(c, p, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.close()
+	if members, err := opened.members(); err != nil || len(members) != 0 {
+		t.Fatalf("lost exact empty receipt: %v, %v", members, err)
+	}
+	p.Reaper = "different containment"
+	if _, err := h.openGroup(c, p, false); err == nil {
+		t.Fatal("mixed containment records allowed adoption")
 	}
 }

@@ -107,13 +107,13 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 // has no safe point we can prove, and a kill while one runs can wedge the
 // driver, so it gets SIGTERM and is waited for, even on a kill request.
 func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
-	if a.phase == contract.PhaseFrozen {
+	if a.phase == contract.PhaseFrozen || a.pausePending {
 		// A frozen tree can't reach a save point. A saving job thaws at
 		// background priority while the owner is still here (MY-65).
 		if err := a.proc.Thaw(r.save); err != nil {
 			log.Printf("worker: %v: thaw: %v", a.ref, err)
 		}
-		a.frozenAt = time.Time{}
+		a.frozenAt, a.pausePending = time.Time{}, false
 		a.phase = contract.PhaseRunning
 	}
 	if r.kill && !a.xpu {
@@ -197,18 +197,20 @@ func (w *worker) ownerRule(s contract.Sample) {
 			continue
 		}
 		switch {
-		case a.phase == contract.PhaseRunning && here && !a.xpu:
+		case (a.phase == contract.PhaseRunning || a.pausePending) && here && !a.xpu:
 			if err := a.proc.Freeze(); err != nil {
+				a.pausePending = true
 				log.Printf("worker: %v: freeze: %v", a.ref, err)
 				continue
 			}
-			a.phase, a.frozenAt = contract.PhaseFrozen, now
-		case a.phase == contract.PhaseFrozen && !here:
+			a.phase, a.frozenAt, a.pausePending = contract.PhaseFrozen, now, false
+		case (a.phase == contract.PhaseFrozen || a.pausePending) && !here:
 			if err := a.proc.Thaw(false); err != nil {
+				a.pausePending = true
 				log.Printf("worker: %v: thaw: %v", a.ref, err)
 				continue
 			}
-			a.phase, a.frozenAt = contract.PhaseRunning, time.Time{}
+			a.phase, a.frozenAt, a.pausePending = contract.PhaseRunning, time.Time{}, false
 		case a.phase == contract.PhaseFrozen && a.launch.Resumable && pause > 0 && now.Sub(a.frozenAt) >= pause:
 			w.haltLocked(a, stopReq{cause: contract.StopOwner, save: true})
 		}

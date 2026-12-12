@@ -32,6 +32,7 @@ type cgroupGroup struct {
 	root     *os.Root // pinned across every control operation, including concurrent close
 	identity string
 	absent   bool
+	receipt  string // written before removing the empty leaf
 }
 
 // setupSlice prepares the delegated slice: the worker moves itself into a
@@ -112,6 +113,8 @@ func newCgroup(slice string, p *plan) (*cgroupGroup, error) {
 		return nil, err
 	}
 	g.fd = fd
+	p.Cgroup = g.id()
+	g.receipt = cgroupReceipt(p.Dirs.Root)
 	return g, nil
 }
 
@@ -182,36 +185,65 @@ func (g *cgroupGroup) pin() error {
 	return nil
 }
 
+func cgroupReceipt(root string) string {
+	if root == "" {
+		return ""
+	}
+	return filepath.Join(root, ".myce-empty-cgroup")
+}
+
 func (h linuxHost) openCgroup(c contract.Custody, p *plan) (*cgroupGroup, error) {
 	id, path, versioned := strings.Cut(strings.TrimPrefix(c.Group, "cgroup:"), ":")
 	if !versioned {
 		path, id = id, ""
+		if p.Cgroup != "" {
+			return nil, errors.New("missing recorded cgroup identity")
+		}
 	}
 	g := &cgroupGroup{path: path, weight: cpuWeight(p.Cores), identity: id}
 	if h.slice == "" || g.attemptPath() != filepath.Join(h.slice, attemptCgroup(c.Ref)) || filepath.Clean(path) != path {
 		return nil, errors.New("cgroup does not belong to this attempt")
 	}
+	if versioned {
+		if c.Group != p.Cgroup {
+			return nil, errors.New("cgroup identity differs from the launch plan")
+		}
+		boot, err := bootID()
+		if err != nil {
+			return nil, err
+		}
+		recorded, _, ok := strings.Cut(id, ".")
+		if !ok || len(recorded) != len(boot) {
+			return nil, errors.New("invalid cgroup boot identity")
+		}
+		g.receipt = cgroupReceipt(c.Dirs.Root)
+		receipt, _ := os.ReadFile(g.receipt)
+		if recorded != boot || string(receipt) == c.Group {
+			g.absent = true
+			return g, nil
+		}
+	}
 	if err := g.pin(); err != nil {
 		if !os.IsNotExist(err) {
 			return nil, err
 		}
-		g.absent = true
-		return g, nil
+		return nil, errMissingLeaf
 	}
 	if !versioned {
 		// An old path without a kernel identity cannot authorize a
 		// signal. Once it is empty it is safe to settle without a write.
 		empty, err := g.empty()
 		g.releaseHandle()
+		g.identity = ""
 		if err != nil || !empty {
-			return nil, errors.Join(errors.New("legacy cgroup has no pinned identity"), err)
+			return nil, errors.Join(errMissingLeaf, err)
 		}
 		g.absent = true
 		return g, nil
 	}
 	if g.identity != id {
 		g.releaseHandle()
-		return nil, errors.New("attempt cgroup was replaced")
+		return nil, errMissingLeaf
 	}
 	return g, nil
 }
@@ -367,7 +399,12 @@ func (g *cgroupGroup) keyed(file string) (map[string]uint64, error) {
 	return out, sc.Err()
 }
 
-func (g *cgroupGroup) id() string { return "cgroup:" + g.identity + ":" + g.path }
+func (g *cgroupGroup) id() string {
+	if g.identity == "" {
+		return "cgroup:" + g.path
+	}
+	return "cgroup:" + g.identity + ":" + g.path
+}
 
 func (g *cgroupGroup) started(int, string) {
 	if g.fd != nil {
@@ -535,6 +572,14 @@ func (g *cgroupGroup) close() {
 		current, statErr := os.Stat(g.path)
 		if err != nil || statErr != nil || !os.SameFile(pinned, current) {
 			return
+		}
+		// A restart can race removal and journaling the result. Leave the
+		// empty leaf available as evidence if the receipt cannot be saved.
+		if g.receipt != "" {
+			empty, err := g.empty()
+			if err != nil || !empty || writeFileAtomic(g.receipt, []byte(g.id())) != nil {
+				return
+			}
 		}
 	}
 	os.Remove(g.path)

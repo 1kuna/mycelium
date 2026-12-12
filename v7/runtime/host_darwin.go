@@ -228,7 +228,7 @@ func (h darwinHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
 	return newSessionGroup(0, markedBy(p.Policy.Mark)), &syscall.SysProcAttr{Setsid: true}, nil
 }
 
-func (darwinHost) openGroup(c contract.Custody, p *plan) (group, error) {
+func (darwinHost) openGroup(c contract.Custody, p *plan, adopting bool) (group, error) {
 	if p.Policy.Enforcer == "darwin-uid" {
 		g := newDarwinUIDGroup(c.Leader, p)
 		if c.Group != g.id() {

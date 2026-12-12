@@ -15,7 +15,10 @@ cgroup v2 leaf. The leaf owns the attempt, including detached processes.
 Keep its directory open, match its identity on adoption and write
 `cgroup.kill` through that handle for forced stops. For cooperative delivery
 pin a pidfd first and verify membership again through the leaf. Never
-escalate XPU beyond TERM.
+escalate XPU beyond TERM. The plan and custody record agree on the
+attempt path, Linux boot ID and cgroup inode. Record the empty leaf
+before removing it. A missing or replaced leaf without that receipt
+holds custody until identity can be restored or the boot changes.
 
 Linux workers without delegation can run all job kinds when the kernel
 supports pidfds, child enumeration and subreaping. The supervisor outside
@@ -41,6 +44,11 @@ Keep the reservation and files. Retry transient failures, report
 control and restart the worker to retry adoption. If the receipt is lost,
 drain other work and arrange an operator-approved host reboot. A changed
 Linux boot ID proves every process from that launch has exited.
+For a legacy launch with no boot ID the first adoption records the
+observed boot against the exact custody record. Legacy session numbers
+and populated unversioned cgroup paths cannot authorize a signal.
+Without a delegated CPU controller the tree inherits its launch priority.
+Resuming it uses pidfds and preserves that priority.
 
 On macOS the kernel mark or leased job UID identifies escaped children.
 The unique-ID check immediately before signalling leaves a small recheck

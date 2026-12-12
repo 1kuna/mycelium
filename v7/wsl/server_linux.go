@@ -321,6 +321,16 @@ func (b *Server) Reading(id string, out *Reading) error {
 	if tree, ok := p.(interface{ LiveTree() bool }); ok {
 		out.LiveTree = tree.LiveTree()
 	}
+	if state, ok := p.(interface{ CustodyIssue() string }); ok {
+		out.CustodyIssue = state.CustodyIssue()
+		if out.CustodyIssue != "" {
+			// net/rpc drops the entire reply on error. Carry the failure
+			// in the sample so the Windows worker can report the cause.
+			out.LiveTree = false
+			out.Attempt.Incomplete, out.Attempt.Clean = true, false
+			return nil
+		}
+	}
 	return err
 }
 

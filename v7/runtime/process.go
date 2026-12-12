@@ -25,7 +25,7 @@ type host interface {
 	protectsPublicImages() bool
 	renumbers(sandbox bool) bool
 	newGroup(p *plan) (group, *syscall.SysProcAttr, error)
-	openGroup(c contract.Custody, p *plan) (group, error)
+	openGroup(c contract.Custody, p *plan, adopting bool) (group, error)
 	devices(p *plan, pids []int, cuda computeMemory) (map[string]uint64, error) // device memory per Device.ID
 }
 
@@ -92,18 +92,19 @@ type process struct {
 	drained  chan struct{} // an adopted tree's log tail has written all of it; nil without one
 	exit     contract.Exit
 
-	mu         sync.Mutex
-	high       map[string]uint64
-	clean      bool
-	cleanupErr error
-	controlErr error
-	proofErr   error
-	membersErr error
-	controlMu  sync.Mutex
-	retry      func() error // serialized with newer requests, superseded on escalation
-	receipt    bool         // watch observed the matching subreaper receipt on the live stream or disk
-	capRAM     uint64       // the reading that crossed the cap
-	started    time.Time
+	mu          sync.Mutex
+	high        map[string]uint64
+	clean       bool
+	cleanupErr  error
+	controlErr  error
+	proofErr    error
+	membersErr  error
+	controlMu   sync.Mutex
+	thawPending *bool        // background setting to restore before cooperative termination
+	retry       func() error // serialized with newer requests, superseded on escalation
+	receipt     bool         // watch observed the matching subreaper receipt on the live stream or disk
+	capRAM      uint64       // the reading that crossed the cap
+	started     time.Time
 }
 
 func newProcess(h host, p *plan, g group, leader int, birth string) *process {
@@ -145,7 +146,14 @@ func (p *process) Done() <-chan contract.Exit {
 // Terminate asks the attempt to save and exit: the supervisor relays it to
 // the main command, and the sidecars stop after main exits.
 func (p *process) Terminate() error {
-	return p.control(func() error { return signalLeader(p) })
+	return p.control(func() error {
+		if p.thawPending != nil {
+			if err := p.thaw(*p.thawPending); err != nil {
+				return err
+			}
+		}
+		return signalLeader(p)
+	})
 }
 
 // Retain a failed command even when the worker has already committed the
@@ -238,10 +246,24 @@ func (p *process) Kill() error {
 	return p.control(p.g.kill)
 }
 
-func (p *process) Freeze() error { return p.control(p.g.freeze) }
+func (p *process) Freeze() error {
+	return p.control(func() error {
+		p.thawPending = nil
+		return p.g.freeze()
+	})
+}
 
 func (p *process) Thaw(background bool) error {
-	return p.control(func() error { return p.g.thaw(background) })
+	return p.control(func() error { return p.thaw(background) })
+}
+
+func (p *process) thaw(background bool) error {
+	err := p.g.thaw(background)
+	p.thawPending = nil
+	if err != nil {
+		p.thawPending = &background
+	}
+	return err
 }
 
 // Reading is the attempt's footprint by memory v2's counting rule: RAM as
@@ -409,6 +431,8 @@ func custodyError(err error) error {
 	cause := contract.Cause{Operation: "cleanup", Class: "host", Code: contract.CauseCustodyUnresolved}
 	if errors.Is(err, errMissingDrain) {
 		cause.DetailCode = contract.CustodySupervisorLost
+	} else if errors.Is(err, errMissingLeaf) {
+		cause.DetailCode = contract.CustodyContainmentLost
 	}
 	return &contract.CauseError{
 		Cause: cause,
@@ -416,6 +440,7 @@ func custodyError(err error) error {
 	}
 }
 
+var errMissingLeaf = errors.New("recorded cgroup missing or replaced without proof of exit")
 var errMissingDrain = errors.New("supervisor lost before recording child drain")
 
 func releaseHandle(g group) {
@@ -460,7 +485,9 @@ func (p *process) watch(wait func() error) {
 			return checkSession(p.g)
 		}
 	case p.plan.hasDevice("xpu"):
-		cleanup = func() error { return waitForDeviceExit(p.g) }
+		sent := deviceStops{}
+		defer sent.close()
+		cleanup = func() error { return waitForDeviceExit(p.g, sent) }
 	}
 	if err := cleanup(); err != nil {
 		p.retain(err)
@@ -494,35 +521,21 @@ func (p *process) watch(wait func() error) {
 
 // Give every XPU descendant SIGTERM before waiting. A parent may need
 // its children to finish before it can save and exit.
-func waitForDeviceExit(g group) error {
-	sent := map[int]string{}
+func waitForDeviceExit(g group, sent deviceStops) error {
 	for {
 		pids, err := g.members()
 		if err != nil {
 			return custodyError(err)
 		}
-		empty := true
 		for _, pid := range pids {
 			if pid == os.Getpid() {
 				return custodyError(errors.New("worker appeared in attempt membership"))
 			}
-			empty = false
-			birth, err := birthOf(pid)
-			if err == syscall.ESRCH {
-				continue
-			}
-			if err != nil {
+			if err := sent.terminate(g, pid); err != nil {
 				return custodyError(err)
 			}
-			if sent[pid] == birth {
-				continue
-			}
-			if err := signalMember(g, pid, birth, syscall.SIGTERM); err != nil {
-				return custodyError(err)
-			}
-			sent[pid] = birth
 		}
-		if empty {
+		if len(pids) == 0 {
 			return nil
 		}
 		time.Sleep(capPeriod)

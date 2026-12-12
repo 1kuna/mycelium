@@ -98,9 +98,10 @@ type Control struct {
 }
 
 type Reading struct {
-	Attempt  contract.AttemptReading
-	Started  time.Time
-	LiveTree bool
+	Attempt      contract.AttemptReading
+	Started      time.Time
+	LiveTree     bool
+	CustodyIssue string
 }
 
 type Guest struct {
