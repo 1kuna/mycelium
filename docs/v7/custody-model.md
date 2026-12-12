@@ -75,10 +75,13 @@ unless its complete custody ledger has the identity recorded with the
 original offer and the attempt is already settled.
 
 The worker records the ledger identity inside the custody directory and
-holds an exclusive lock on the worker state root. It journals a launch
-before staging or starting a process and accounts for that record during
-recovery before checking in. A launch can leave the inventory only after
-cleanup. The queue pins the ledger identity at the first start offer and
+holds an exclusive lock on the worker state root. The ledger records the
+initial session before registration, so a successor can name it even if
+the first reply was lost. On rebind the worker keeps naming its predecessor
+until it has saved the new session and updated the attempt records.
+It journals each launch before staging and accounts for it during recovery
+before checking in. A launch can leave the inventory only after cleanup.
+The queue pins the ledger identity at the first start offer and
 rejects a replaced ledger under a known machine ID. A worker with a fresh
 machine ID has no authority over the old machine's reservations. Inventory
 can establish cleanup without reopening the result fence.
