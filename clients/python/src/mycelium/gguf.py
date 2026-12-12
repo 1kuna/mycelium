@@ -120,14 +120,18 @@ def memory(machines, targets):
             continue
         kind = machine["inventory"]["kind"]
         platforms = {t["platform"] for t in targets if t["os"] == kind["os"] and t["arch"] == kind["arch"]}
-        if platforms.intersection(kind["platforms"]):
-            pools = {p["pool"]: max(0, p["free_bytes"] - p.get("reserve_bytes", 0)) // (1 << 20)
-                     for p in machine["sample"]["pools"]}
-            ram = pools.pop("ram", 0)
-            if kind["memory_layout"] == "unified":
-                yield ram, None
-            else:
-                yield ram, [size for name, size in pools.items() if name.partition(":")[0] in platforms]
+        off = machine.get("devices_off") or {}
+        usable = {d["id"] for d in machine["inventory"].get("devices", [])
+                  if d["platform"] in platforms and not off.get(d["id"]) and not d.get("fault")}
+        if not usable:
+            continue
+        pools = {p["pool"]: max(0, p["free_bytes"] - p.get("reserve_bytes", 0)) // (1 << 20)
+                 for p in machine["sample"]["pools"]}
+        ram = pools.get("ram", 0)
+        if kind["memory_layout"] == "unified":
+            yield ram, None
+        else:
+            yield ram, [pools.get(name, 0) for name in usable]
 
 
 def plan(profile, machines, targets, slots):

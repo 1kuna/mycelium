@@ -71,6 +71,12 @@ def footprint(args):
     return device, host
 
 
+def reservation(args):
+    # Preserve workspace, driver, Python and server headroom on every backend.
+    device, host = footprint(args)
+    return device + 512, host + 1024
+
+
 def verify(alias, context, slots, *relay):
     headers = {"Authorization": "Bearer " + Path("relay.key").read_text().strip()}
 
@@ -94,10 +100,8 @@ def main(mode, filename, context, slots, *params):
         profile = []
         width = 1
         while True:
-            device, host = footprint(arguments(model, context, width))
-            # The loader reports buffer MiB. Reserve room for backend workspaces,
-            # driver context, Python and the HTTP server in the first grant.
-            profile.append((width, device + 512, host + 1024))
+            device, host = reservation(arguments(model, context, width))
+            profile.append((width, device, host))
             if width == slots:
                 break
             width = min(width * 2, slots)
@@ -106,7 +110,7 @@ def main(mode, filename, context, slots, *params):
 
     alias, device_limit, host_limit = params
     args = arguments(model, context, slots)
-    device, host = footprint(args)
+    device, host = reservation(args)
     if device > int(device_limit) or host > int(host_limit):
         raise ValueError("backend projection exceeds the admitted memory")
     binary = "llama-b13171/llama-server"
