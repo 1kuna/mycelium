@@ -107,6 +107,10 @@ exec %[4]q "$@"
 			runner := run.New(run.Config{PrivateWheelCache: cache, PublicImages: env.PublicImageRoot(root)})
 			w := h.w
 			w.cfg.API, w.cfg.Runner, w.cfg.Node.CacheRoot = q, runner, filepath.Dir(root)
+			w.mu.Lock()
+			w.inventory.Sandbox = []string{"bwrap"}
+			w.inventory.RAMBytes = 8 << 30
+			w.mu.Unlock()
 			w.cfg.Envs = forcedImageCopyEnvs{env.NewWithProjectWheels(root, nil, runner,
 				func(context.Context, string, contract.FileRef, string) error {
 					return errors.New("the reused fixture should not download wheels")
