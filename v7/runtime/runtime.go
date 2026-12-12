@@ -32,6 +32,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"mycelium/v7/contract"
@@ -314,6 +315,9 @@ func waitForOverlayAttachment(ctx context.Context, pipe *os.File) (io.ReadCloser
 		}
 		if rec.Fault == faultOverlay {
 			return nil, fmt.Errorf("%w: %s", contract.ErrPublicViewUnavailable, rec.Cause)
+		}
+		if rec.DiskFull {
+			return nil, fmt.Errorf("runtime: overlay launch setup: %w", syscall.ENOSPC)
 		}
 		return nil, fmt.Errorf("runtime: overlay launch setup: %s", rec.Cause)
 	}

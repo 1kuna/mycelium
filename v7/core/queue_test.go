@@ -748,6 +748,30 @@ func TestEnvironmentHeadroomRefusalKeepsRetryBudget(t *testing.T) {
 	}
 }
 
+func TestEnvironmentHeadroomWaitCountsAgainstStartWindow(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	s := spec("x")
+	s.Class, s.StartWindow = "production", "30s"
+	j := e.submit(s)
+	e.checkin("m1", "s1")
+	e.tick()
+	st := find(e.checkin("m1", "s1"), contract.ActStart)
+	if st == nil {
+		t.Fatal("machine was not offered the job")
+	}
+	e.checkin("m1", "s1", contract.AttemptReport{Ref: st.Ref, Phase: contract.PhaseRefused,
+		Cause: &contract.Cause{Operation: "environment", Class: "storage_full", Code: contract.CauseDiskHeadroom}})
+	e.tick()
+	e.clock.Advance(31 * time.Second)
+	e.checkin("m1", "s1")
+	e.tick()
+	if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" || got.InfrastructureRetries != 0 {
+		t.Fatalf("after the start window: state %s, diagnostic %q, retries %d", got.State, got.DiagnosticCode, got.InfrastructureRetries)
+	}
+}
+
 func TestNPMGrantReplaysOnlyItsSavedVariantAfterUpgrade(t *testing.T) {
 	for _, osName := range []string{"linux", "darwin"} {
 		t.Run(osName, func(t *testing.T) {
