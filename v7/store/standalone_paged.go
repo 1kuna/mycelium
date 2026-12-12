@@ -146,19 +146,104 @@ func updatePaged(ctx context.Context, s *paged.Store, at int64, fn func(*PagedTx
 	next.Index++
 	next.Sequence++
 	return s.Update(ctx, base, next, func(b *paged.Batch) error {
-		t := &PagedTx{b: b, seq: int64(next.Sequence), at: at}
-		if err := fn(t); err != nil {
-			return err
-		}
-		if t.err != nil {
-			return t.err
-		}
-		row, err := t.upsert("meta", "key", "seq")
-		if err != nil {
-			return err
-		}
-		return t.scalar("meta", row, 2, t.seq)
+		_, err := EditPaged(b, next.Sequence, at, &paged.Cursor{}, func(t *PagedTx) (bool, error) {
+			return true, fn(t)
+		})
+		return err
 	})
+}
+
+// EditPaged runs one part of a logical write. The change ordinal resumes
+// across durable steps. Only the last part installs the new sequence.
+func EditPaged(b *paged.Batch, seq uint64, at int64, cursor *paged.Cursor, fn func(*PagedTx) (bool, error)) (bool, error) {
+	if seq > math.MaxInt64 || cursor.Change > math.MaxInt64 {
+		return false, paged.ErrBase
+	}
+	t := &PagedTx{b: b, seq: int64(seq), at: at, ordinal: int64(cursor.Change)}
+	done, err := fn(t)
+	if err != nil {
+		return false, err
+	}
+	if t.err != nil {
+		return false, t.err
+	}
+	cursor.Change = uint64(t.ordinal)
+	if !done {
+		return false, nil
+	}
+	row, err := t.upsert("meta", "key", "seq")
+	if err != nil {
+		return false, err
+	}
+	return true, t.scalar("meta", row, 2, t.seq)
+}
+
+// PagedGet uses the same ordered, byte-checked lookup as the writer.
+func PagedGet(v *paged.View, table, id string, dst io.Writer) (bool, error) {
+	row, err := findRow(v, table, "id", id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, CopyColumn(v, table, row, "data", dst)
+}
+
+// MatchNext scans one registration in source rowid order. Leave After on
+// the prior row until the entire value has passed its digest check.
+func MatchNext(v *paged.View, table string, c *paged.Cursor, fields ...[2]string) (matches uint8, more bool, err error) {
+	first := columnKey(table, math.MinInt64, 0)
+	key := c.After
+	if key == (paged.Key{}) {
+		key = first
+	}
+	r, err := v.Seek(key)
+	if err == io.EOF || err == nil && (r.Space != first.Space || r.Owner != first.Owner) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	if r.Ordinal != 0 {
+		return 0, false, paged.ErrCorrupt
+	}
+	data := columnKey(table, int64(r.Seq^signBit), slices.Index(sourceColumns(table), "data"))
+	matches, done, err := v.MatchStrings(data, &c.Scan, fields...)
+	if done {
+		c.After = r.Key
+		c.After.Ordinal = math.MaxUint64
+	}
+	return matches, true, err
+}
+
+func (t *PagedTx) Delete(table, id string) error {
+	if _, ok := keyed[table]; !ok {
+		return t.fail(paged.ErrBase)
+	}
+	row, err := findRow(t.b.View(), table, "id", id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return t.fail(err)
+	}
+	for col := range sourceColumns(table) {
+		key := columnKey(table, row, col)
+		if indexed(table, col) {
+			r, err := t.b.View().Seek(key)
+			if err != nil || r.Key != key {
+				return t.fail(errors.Join(err, paged.ErrCorrupt))
+			}
+			if err := t.b.Delete(lookupKey(key, r.Digest)); err != nil {
+				return t.fail(err)
+			}
+		}
+		if err := t.b.Delete(key); err != nil {
+			return t.fail(err)
+		}
+	}
+	return t.fail(t.change(table, row, id, "delete"))
 }
 
 func (t *PagedTx) scalar(table string, row int64, col int, value any) error {
@@ -219,6 +304,9 @@ func (t *PagedTx) change(table string, row int64, id, op string) error {
 		}
 	}
 	t.ordinal++
+	if op == "delete" {
+		return t.scalar("changes", n, 7, nil)
+	}
 	return t.b.Link(columnKey("changes", n, 7), int64(slices.Index(storageClasses, "blob")), columnKey(table, row, 2))
 }
 

@@ -151,8 +151,12 @@ func (v *View) snapshot(dst io.Writer) error {
 }
 
 func (s *Store) first(ctx context.Context, gen, obj int64) (Key, error) {
+	return firstKey(ctx, s.db, gen, obj)
+}
+
+func firstKey(ctx context.Context, db statements, gen, obj int64) (Key, error) {
 	var raw []byte
-	if err := s.db.QueryRowContext(ctx, "SELECT k FROM facts WHERE object=? AND gen=? ORDER BY k LIMIT 1", obj, gen).Scan(&raw); err != nil {
+	if err := db.QueryRowContext(ctx, "SELECT k FROM facts WHERE object=? AND gen=? ORDER BY k LIMIT 1", obj, gen).Scan(&raw); err != nil {
 		return Key{}, err
 	}
 	var key Key

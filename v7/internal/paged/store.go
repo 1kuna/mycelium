@@ -285,6 +285,7 @@ func (s *Store) Current() Root {
 // A batch has one owner. An error, including a failed write that the
 // caller ignores, poisons the entire private generation.
 type Batch struct {
+	step  *stepTx
 	store *Store
 	ctx   context.Context
 	id    int64
@@ -367,18 +368,22 @@ func (s *Store) stage(ctx context.Context, base Root, next Position, snapshot *R
 	if changed != 1 {
 		return ErrBase
 	}
+	s.publish(g)
+	return nil
+}
+
+func (s *Store) publish(g generation) {
 	s.mu.Lock()
 	s.head = g
 	close(s.changed)
 	s.changed = make(chan struct{})
 	s.mu.Unlock()
-	return nil
 }
 
 func (b *Batch) clone(from int64) error {
 	after := Key{}.bytes()
 	for {
-		res, err := b.store.db.ExecContext(b.ctx, `INSERT INTO facts SELECT ?,k,attr,object FROM facts
+		res, err := b.sql().ExecContext(b.ctx, `INSERT INTO facts SELECT ?,k,attr,object FROM facts
             WHERE gen=? AND k>? ORDER BY k LIMIT ?`, b.id, from, after, batchSize)
 		if err != nil {
 			return err
@@ -387,7 +392,7 @@ func (b *Batch) clone(from int64) error {
 		if err != nil || n < batchSize {
 			return err
 		}
-		if err := b.store.db.QueryRowContext(b.ctx, "SELECT k FROM facts WHERE gen=? ORDER BY k DESC LIMIT 1", b.id).Scan(&after); err != nil {
+		if err := b.sql().QueryRowContext(b.ctx, "SELECT k FROM facts WHERE gen=? ORDER BY k DESC LIMIT 1", b.id).Scan(&after); err != nil {
 			return err
 		}
 	}
@@ -458,7 +463,10 @@ func (b *Batch) Put(k Key, attr, size int64, src io.Reader) error {
 }
 
 func (b *Batch) put(size int64, src io.Reader) (int64, error) {
-	db := b.store.db
+	if err := b.step.charge(size); err != nil {
+		return 0, err
+	}
+	db := b.sql()
 	var id int64
 	if err := db.QueryRowContext(b.ctx, "INSERT INTO objects(size) VALUES(?) RETURNING id", size).Scan(&id); err != nil {
 		return 0, err
@@ -481,6 +489,12 @@ func (b *Batch) put(size int64, src io.Reader) (int64, error) {
 	}
 	sum := [32]byte(h.Sum(nil))
 	bucket := b.store.bucket(sum)
+	// Private steps never walk an unbounded intern bucket. Explicit links
+	// still share objects and the logical digest ignores physical IDs.
+	if b.step != nil {
+		_, err := db.ExecContext(b.ctx, "UPDATE objects SET digest=? WHERE id=?", sum[:], id)
+		return id, err
+	}
 	var candidate int64
 	for {
 		err := db.QueryRowContext(b.ctx, "SELECT id FROM objects WHERE bucket=? AND size=? AND id>? ORDER BY id LIMIT 1", bucket[:], size, candidate).Scan(&candidate)
@@ -505,7 +519,7 @@ func (b *Batch) put(size int64, src io.Reader) (int64, error) {
 func (b *Batch) same(id, candidate, size int64) (bool, error) {
 	for offset := int64(0); offset < size; {
 		var a, c []byte
-		err := b.store.db.QueryRowContext(b.ctx, `SELECT a.data,c.data FROM pages a JOIN pages c ON c.n=a.n
+		err := b.sql().QueryRowContext(b.ctx, `SELECT a.data,c.data FROM pages a JOIN pages c ON c.n=a.n
             WHERE a.object=? AND c.object=? AND a.n=?`, id, candidate, offset/PageSize).Scan(&a, &c)
 		if err != nil {
 			return false, err
@@ -532,8 +546,11 @@ func valid(k Key, attr int64) bool {
 }
 
 func (b *Batch) bind(k Key, attr, id int64) error {
-	_, err := b.store.db.ExecContext(b.ctx, `INSERT INTO facts VALUES(?,?,?,?)
+	_, err := b.sql().ExecContext(b.ctx, `INSERT INTO facts VALUES(?,?,?,?)
         ON CONFLICT(gen,k) DO UPDATE SET attr=excluded.attr,object=excluded.object`, b.id, k.bytes(), attr, id)
+	if err == nil && b.step != nil {
+		err = b.step.effect(b, k, false)
+	}
 	return b.fail(err)
 }
 
@@ -547,7 +564,7 @@ func (b *Batch) Link(k Key, attr int64, source Key) error {
 		return b.fail(ErrCorrupt)
 	}
 	var id int64
-	if err := b.store.db.QueryRowContext(b.ctx, "SELECT object FROM facts WHERE gen=? AND k=?", b.id, source.bytes()).Scan(&id); err != nil {
+	if err := b.sql().QueryRowContext(b.ctx, "SELECT object FROM facts WHERE gen=? AND k=?", b.id, source.bytes()).Scan(&id); err != nil {
 		return b.fail(err)
 	}
 	return b.bind(k, attr, id)
@@ -557,6 +574,11 @@ func (b *Batch) Delete(k Key) error {
 	if b.err != nil {
 		return b.err
 	}
-	_, err := b.store.db.ExecContext(b.ctx, "DELETE FROM facts WHERE gen=? AND k=?", b.id, k.bytes())
+	if b.step != nil {
+		if err := b.step.effect(b, k, true); err != nil {
+			return b.fail(err)
+		}
+	}
+	_, err := b.sql().ExecContext(b.ctx, "DELETE FROM facts WHERE gen=? AND k=?", b.id, k.bytes())
 	return b.fail(err)
 }
