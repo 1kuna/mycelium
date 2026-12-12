@@ -27,13 +27,20 @@ In-service binary upgrades use the existing custody handoff.
 | State | Transition |
 | --- | --- |
 | Granted | The planner reserves room. A check-in can offer the grant or the queue can withdraw it while it is unsent. |
-| Offered | The bound session or a successor stages, runs or delivers the same attempt. A lost reply is replayed by attempt number. |
+| Offered | The bound session or a successor stages, runs or delivers the same attempt. A fresh check-in can resend the same offer after a lost reply. |
 | Expired | Loss suspends a sent grant's result authority and lets a peer acquire a grant. The original still reserves its machine. |
 | Settled | An outcome, a terminal job decision, the recovery deadline, or a later start offer closes the result fence. No settled attempt can become current again. |
 | Released | The exact custodian accounts for cleanup or the queue withdraws an unsent grant. Release drops the reservation. |
 
-The loss deadline is 75 seconds after the last bound or successor check-in
-arrival, with a full window from listener readiness on restart. Observed
+The [shared queue](../design-queue-consensus.md#fence-every-check-in-round)
+commits a round before every start, including resends. Equal rounds cannot
+repeat reconciliation. Older rounds and retired predecessor sessions
+cannot prove release or refresh contact. An older worker ledger must never
+be restored under the same identity.
+
+The loss deadline is 75 seconds after the last fresh bound or successor
+check-in arrival. Allow the full window from standalone listener readiness
+or, on each election, from the leader's readiness to reconcile. Observed
 deploy gaps reached 50 seconds and workers check in every 1–5 seconds. The
 extra 25 seconds covers five slow check-ins. If a majority of two or more
 machines fall silent, allow one more window for a queue-side outage. Loss
@@ -103,9 +110,10 @@ host quiescence and preserve the legacy directory outside the active cache.
 After the old ID falls silent and a peer has been offered a replacement
 for every expired hold, `myce leave` can forget the old inventory. Each
 reservation stays associated with its old ID and still requires exact
-release if that identity returns. An exact report from a successor restores
-the predecessor session with the inventory. If the worker crashes before
-recording the handoff, its successor can still account for cleanup.
+release if that identity returns. An exact report from a successor can
+account for the predecessor's inventory. In shared mode the worker saves
+the intended handoff before sending it. A crash or lost reply leaves the
+successor able to account for cleanup without reviving a retired session.
 
 Legacy `worker/restart` endings inferred release from a session change.
 Their sent grants keep a reservation and their outcome stays fenced. Legacy
