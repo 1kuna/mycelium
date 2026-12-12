@@ -51,7 +51,7 @@ func newVoters(t *testing.T, e *env) *voters {
 		if _, err := journal.BackupSeed(t.Context(), queuePath); err != nil {
 			t.Fatal(err)
 		}
-		if err := store.BindReplica(queuePath, id); err != nil {
+		if err := journal.BindReplica(queuePath, id); err != nil {
 			t.Fatal(err)
 		}
 		if err := shared.Bootstrap(logPath, id, conf); err != nil {

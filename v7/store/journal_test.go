@@ -348,7 +348,10 @@ func TestRecoverSeedPinsAfterCrash(t *testing.T) {
 }
 
 func TestIncompleteSeedInventory(t *testing.T) {
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	d := batchDB(t, filepath.Join(root, "queue.db"), time.Unix(1000, 0))
 	j := startJournal(t, d)
 	// Two pre-link crashes. The first pin sorts before the unavailable
@@ -466,19 +469,25 @@ func TestSeedExpiresAtPublication(t *testing.T) {
 	d := batchDB(t, filepath.Join(root, "queue.db"), time.Unix(1000, 0))
 	j := startJournal(t, d)
 	path := filepath.Join(root, "expired.db")
+	var linked string
 	pin, err := j.backupSeed(t.Context(), path, func(from, to string) error {
 		for i := range maxSeedLag + 1 {
 			if _, err := d.Write(func(tx *Tx) error { return tx.Put(Settings, "step", i) }); err != nil {
 				return err
 			}
 		}
-		return os.Link(from, to)
+		if err := os.Link(from, to); err != nil {
+			return err
+		}
+		var err error
+		linked, err = SeedPin(to)
+		return err
 	})
-	if err == nil || pin == "" {
+	if !errors.Is(err, errPublicationExpired) || pin == "" {
 		t.Fatalf("acknowledged expired publication: %q %v", pin, err)
 	}
-	if actual, err := SeedPin(path); err != nil || actual != pin {
-		t.Fatalf("did not reach publication: %q %v", actual, err)
+	if linked != pin {
+		t.Fatalf("did not reach publication: %q", linked)
 	}
 	if err := j.Close(); err != nil {
 		t.Fatal(err)
@@ -487,9 +496,95 @@ func TestSeedExpiresAtPublication(t *testing.T) {
 	if _, err := d.JournalBatch(pin, d.Seq()); err == nil {
 		t.Fatal("recovered an expired pin")
 	}
-	fresh, _ := backupSeed(t, j)
-	if fresh == pin || j.AdvanceSeed(fresh, d.Seq()) != nil {
-		t.Fatal("could not reseed after expiry")
+	fresh, err := j.BackupSeed(t.Context(), path)
+	if err != nil || fresh == pin || j.AdvanceSeed(fresh, d.Seq()) != nil {
+		t.Fatalf("could not reseed at the same path after expiry: %v", err)
+	}
+}
+
+func TestExpiredLinkReplacement(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "copy.db")
+	d := batchDB(t, filepath.Join(root, "source.db"), time.Unix(1000, 0))
+	j := startJournal(t, d)
+	_, err := j.backupSeed(t.Context(), path, func(from, to string) error {
+		if err := os.Link(from, to); err != nil {
+			return err
+		}
+		id, err := SeedPin(to)
+		if err != nil {
+			return err
+		}
+		if err := d.movePin(id, nil); err != nil {
+			return err
+		}
+		if err := os.Remove(to); err != nil {
+			return err
+		}
+		return os.WriteFile(to, []byte("replacement"), 0600)
+	})
+	if !errors.Is(err, errPublicationExpired) {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "replacement" {
+		t.Fatalf("expiry removed a replacement: %v", err)
+	}
+}
+
+func TestSeedRedirectedParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symlinks can require elevated privileges")
+	}
+	const crash = 42
+	now := time.Unix(1000, 0)
+	if root := os.Getenv("MYCE_TEST_REDIRECT_ROOT"); root != "" {
+		j := startJournal(t, batchDB(t, filepath.Join(root, "source.db"), now))
+		_, err := j.backupSeed(t.Context(), filepath.Join(root, "alias", "copy.db"), func(from, to string) error {
+			if err := os.Link(from, to); err != nil {
+				return err
+			}
+			os.Exit(crash)
+			return nil
+		})
+		t.Fatalf("missed publication crash: %v", err)
+	}
+	for _, redirect := range []string{"alias", "original"} {
+		root := t.TempDir()
+		original := filepath.Join(root, "original")
+		if err := os.Mkdir(original, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(original, filepath.Join(root, "alias")); err != nil {
+			t.Fatal(err)
+		}
+		runCrashChild(t, t.Name(), crash, "MYCE_TEST_REDIRECT_ROOT="+root)
+		pin, err := SeedPin(filepath.Join(original, "copy.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		parent := filepath.Join(root, redirect)
+		if err := os.Rename(parent, parent+".aside"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(t.TempDir(), parent); err != nil {
+			t.Fatal(err)
+		}
+		d := batchDB(t, filepath.Join(root, "source.db"), now)
+		if redirect == "original" {
+			if _, err := d.StartJournal(); err == nil {
+				t.Fatal("followed a redirect of the registered directory")
+			}
+			if err := os.Remove(parent); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(parent+".aside", parent); err != nil {
+				t.Fatal(err)
+			}
+		}
+		j := startJournal(t, d)
+		if err := j.AdvanceSeed(pin, 0); err != nil {
+			t.Fatalf("lost replay pin after redirect of %s: %v", redirect, err)
+		}
 	}
 }
 

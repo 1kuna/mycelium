@@ -236,13 +236,17 @@ func (d *DB) movePin(id string, applied *uint64) error {
 				return err
 			}
 		}
-		if _, err := tx.Exec(`UPDATE migration_pins SET applied=coalesce(
-			(SELECT min(applied) FROM migration_pins WHERE id<>''),?) WHERE id=''`, d.seq); err != nil {
-			return err
-		}
-		_, err := tx.Exec("DELETE FROM migration_journal WHERE seq <= (SELECT applied FROM migration_pins WHERE id='')")
-		return err
+		return d.trimJournal(tx)
 	})
+}
+
+func (d *DB) trimJournal(tx *sql.Tx) error {
+	if _, err := tx.Exec(`UPDATE migration_pins SET applied=coalesce(
+		(SELECT min(applied) FROM migration_pins WHERE id<>''),?) WHERE id=''`, d.seq); err != nil {
+		return err
+	}
+	_, err := tx.Exec("DELETE FROM migration_journal WHERE seq <= (SELECT applied FROM migration_pins WHERE id='')")
+	return err
 }
 
 // Read the marker inside each writer's transaction. Even a handle opened

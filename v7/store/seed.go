@@ -17,6 +17,21 @@ import (
 const seedAppID = 0x4d594353 // MYCS in the SQLite file header
 
 var errSeed = errors.New("store: standalone write unavailable on a seed or replica")
+var errPublicationExpired = errors.New("store: seed expired during publication")
+
+// Register the resolved parent, even when the caller uses a movable alias.
+// The final name belongs to the seed and must never be followed as a link.
+func seedPath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(abs))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(parent, filepath.Base(abs)), nil
+}
 
 // OpenSeed opens an existing marked copy without running schema changes
 // or independent migrations. Its sequence is the starting cursor for replay.
@@ -39,7 +54,7 @@ func (j *Journal) backupSeed(ctx context.Context, path string, link func(string,
 	if d.owner != j {
 		return "", errJournalOwner
 	}
-	path, err = filepath.Abs(path)
+	path, err = seedPath(path)
 	if err != nil {
 		return "", err
 	}
@@ -76,7 +91,31 @@ func (j *Journal) backupSeed(ctx context.Context, path string, link func(string,
 		return "", err
 	}
 	published = true
-	return id, d.confirmSeed(id, path)
+	err = d.confirmSeed(id, path)
+	if errors.Is(err, errPublicationExpired) {
+		err = errors.Join(err, discardExpiredLink(staged, path))
+	}
+	return id, err
+}
+
+// Only undo our own failed publication. A sync error leaves the link and
+// live pin for recovery, and a completed seed is never replaced on retry.
+func discardExpiredLink(staged, path string) error {
+	original, err := os.Lstat(staged)
+	if err != nil {
+		return err
+	}
+	current, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(original, current) {
+		return errors.New("store: expired seed destination changed")
+	}
+	if err := os.Remove(path); err != nil {
+		return err
+	}
+	return localfs.SyncParent(path)
 }
 
 // A link may survive a crash even if the owner never returned its pin.
@@ -93,7 +132,7 @@ func (d *DB) confirmSeed(id, path string) error {
 		}
 		n, err := result.RowsAffected()
 		if err == nil && n != 1 {
-			return errors.New("store: seed expired during publication")
+			return errPublicationExpired
 		}
 		return err
 	})
@@ -113,6 +152,13 @@ func (d *DB) recoverSeeds() error {
 		var published bool
 		if err := d.r.QueryRow("SELECT path,published FROM migration_seeds WHERE id=?", id).Scan(&path, &published); err != nil {
 			return fmt.Errorf("store: missing seed inventory: %w", err)
+		}
+		resolved, err := seedPath(path)
+		if err != nil {
+			return err
+		}
+		if resolved != path {
+			return errors.New("store: seed directory redirected")
 		}
 		// Resolve just this registered name in its open directory. A lost
 		// parent is an inventory failure, never evidence of a missing link.
