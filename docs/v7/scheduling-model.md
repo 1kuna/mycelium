@@ -65,8 +65,10 @@ A movable borrower is resumable or explicitly preemptible and must still be
 eligible for planned stops. Once ordinary blockers clear, the head reclaims
 the borrowers and waits for their exact release. Releasing capacity can
 still admit disjoint work. Learned duration forecasts inform routing and the
-head's estimated start. A backfill job's enforced wall limit supplies its
-own execution bound.
+head's estimated start. If an attempt still holds room at its predicted
+finish, its finish time becomes unknown. A waiting job can then use a free
+peer, or keep its place and recheck at the next report. A backfill job's
+enforced wall limit supplies its own execution bound.
 
 Interactive work uses production's release path against lower tiers.
 Only production or higher-ranked work can preempt an interactive job. A

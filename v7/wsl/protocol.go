@@ -3,6 +3,10 @@
 package wsl
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"net/rpc"
 	"time"
 
 	"mycelium/v7/contract"
@@ -13,16 +17,74 @@ const (
 	Mount   = "/mnt/mycelium"
 	RAMPool = "wsl-ram"
 	Binary  = "/usr/local/libexec/myce"
+
+	groupPrefix = "wsl:"
 )
 
 type Begin struct {
 	ID   string
 	Spec contract.ProcessSpec
+	// Older workers treat any successful reply as permission to record
+	// custody. Only return a structured refusal to a worker that expects it.
+	ReportCause bool
+}
+
+type Prepared struct {
+	contract.Custody                 // retain the original JSON shape for successful starts
+	Refused          *contract.Cause `json:"refused,omitempty"`
 }
 
 type Confirm struct {
-	ID     string
-	Commit bool
+	ID      string
+	Commit  bool
+	Refused *contract.Cause `json:"refused,omitempty"`
+}
+
+// Send only the public launch finding across the bridge. net/rpc reduces
+// returned errors to text, which would lose the code used for settlement.
+func launchCause(err error) *contract.Cause {
+	var typed *contract.CauseError
+	if !errors.As(err, &typed) {
+		return nil
+	}
+	c := typed.Cause
+	return &contract.Cause{Operation: c.Operation, Class: c.Class, Code: c.Code, Reason: c.Reason}
+}
+
+type guestCall func(context.Context, string, any, any) error
+
+func startGuest(ctx context.Context, call guestCall, req Begin, local contract.ProcessSpec) (contract.Custody, error) {
+	req.ReportCause = true
+	var reply Prepared
+	if err := call(ctx, "Begin", req, &reply); err != nil {
+		return contract.Custody{}, fmt.Errorf("prepare WSL attempt: %w", err)
+	}
+	if reply.Refused != nil {
+		return contract.Custody{}, &contract.CauseError{Cause: *reply.Refused}
+	}
+	c := reply.Custody
+	c.Dirs, c.Group = local.Dirs, groupPrefix+c.Group
+	var err error
+	if local.Record != nil {
+		err = local.Record(c)
+	}
+	decision := Confirm{ID: req.ID, Commit: err == nil, Refused: launchCause(err)}
+	confirmErr := call(ctx, "Confirm", decision, new(bool))
+	if err != nil {
+		return contract.Custody{}, err
+	}
+	if confirmErr != nil && transportError(confirmErr) {
+		// Replay the same decision after a broken pipe. The bridge keeps
+		// the resulting process under the original ID until it is collected.
+		_ = call(ctx, "Confirm", decision, new(bool))
+	}
+	// Custody is durable. A lost reply must not discard a running command.
+	return c, nil
+}
+
+func transportError(err error) bool {
+	var serverErr rpc.ServerError
+	return !errors.As(err, &serverErr)
 }
 
 type Resume struct {
