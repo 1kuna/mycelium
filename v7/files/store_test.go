@@ -13,13 +13,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"mycelium/v7/contract"
 )
 
-// cutTransport breaks the first PATCH after half its body and records every
-// PATCH's offset and every Range asked.
+// cutTransport breaks the first PATCH or GET after half its body and
+// records every PATCH's offset and every Range asked.
 type cutTransport struct {
 	base    http.RoundTripper
 	mu      sync.Mutex
@@ -29,7 +30,7 @@ type cutTransport struct {
 }
 
 type cutBody struct {
-	r    io.Reader
+	io.ReadCloser
 	left int64
 }
 
@@ -37,11 +38,10 @@ func (b *cutBody) Read(p []byte) (int, error) {
 	if b.left <= 0 {
 		return 0, errors.New("connection cut")
 	}
-	n, err := b.r.Read(p[:min(int64(len(p)), b.left)])
+	n, err := b.ReadCloser.Read(p[:min(int64(len(p)), b.left)])
 	b.left -= int64(n)
 	return n, err
 }
-func (b *cutBody) Close() error { return nil }
 
 func (c *cutTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	c.mu.Lock()
@@ -50,14 +50,19 @@ func (c *cutTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		c.offsets = append(c.offsets, off)
 		if !c.cut {
 			c.cut = true
-			r.Body = &cutBody{r: r.Body, left: r.ContentLength / 2}
+			r.Body = &cutBody{ReadCloser: r.Body, left: r.ContentLength / 2}
 		}
 	}
 	if v := r.Header.Get("Range"); v != "" {
 		c.ranges = append(c.ranges, v)
 	}
 	c.mu.Unlock()
-	return c.base.RoundTrip(r)
+	res, err := c.base.RoundTrip(r)
+	if err == nil && r.Method == http.MethodGet && !c.cut && res.ContentLength > 1 {
+		c.cut = true
+		res.Body = &cutBody{ReadCloser: res.Body, left: res.ContentLength / 2}
+	}
+	return res, err
 }
 
 func TestUploadCutAtHalfResumesFromServerOffset(t *testing.T) {
@@ -216,7 +221,7 @@ func TestBlobHeadExactLengthETagAndRangeResume(t *testing.T) {
 	if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) {
 		t.Fatal("resumed download differs")
 	}
-	if len(cut.ranges) != 1 || cut.ranges[0] != "bytes=30000-" {
+	if len(cut.ranges) != 2 || cut.ranges[0] != "bytes=30000-" || cut.ranges[1] != "bytes=65000-" {
 		t.Fatalf("ranges %v", cut.ranges)
 	}
 
@@ -233,6 +238,181 @@ func TestBlobHeadExactLengthETagAndRangeResume(t *testing.T) {
 	var api *contract.APIError
 	if err := tr.Get(context.Background(), refOf([]byte("absent")), dest+"2"); !errors.As(err, &api) || api.Status != 404 {
 		t.Fatalf("missing file: %v", err)
+	}
+}
+
+func TestFullDownloadReplacesFailedPartialBeforePublishing(t *testing.T) {
+	q := newQueueSide(t)
+	data := pattern(4096)
+	ref := refOf(data)
+	if err := q.store.Put(t.Context(), bytes.NewReader(data), ref); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"sync", "full partial", "write"} {
+		t.Run(name, func(t *testing.T) {
+			dest := filepath.Join(t.TempDir(), "blob")
+			if name == "full partial" {
+				writeFile(t, dest+".myce-part", data)
+			}
+			// Keep the failed inode alive. Its bytes can still look correct in
+			// the page cache, and another sync on that inode can succeed.
+			failed := dest + ".failed"
+			injected := false
+			inject := func(f *os.File) error {
+				if err := os.Link(f.Name(), failed); err != nil {
+					t.Fatal(err)
+				}
+				injected = true
+				return syscall.EIO
+			}
+			tr := NewTransfer(q.srv.URL, "secret-token", q.srv.Client()).(*transfer)
+			rewritten := 0
+			tr.writePart = func(f *os.File, b []byte) (int, error) {
+				if name == "write" && !injected {
+					n, err := f.Write(b[:1])
+					if err != nil {
+						t.Fatal(err)
+					}
+					return n, inject(f)
+				}
+				n, err := f.Write(b)
+				if injected {
+					rewritten += n
+				}
+				return n, err
+			}
+			tr.syncPart = func(f *os.File) error {
+				if _, err := os.Stat(dest); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("published before sync")
+				}
+				if !injected {
+					return inject(f)
+				}
+				return f.Sync()
+			}
+			if err := tr.Get(t.Context(), ref, dest); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(dest); err != nil || !bytes.Equal(got, data) || rewritten != len(data) {
+				t.Fatalf("published %d bytes after rewriting %d: %v", len(got), rewritten, err)
+			}
+			old, err := os.Stat(failed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if published, err := os.Stat(dest); err != nil || os.SameFile(old, published) {
+				t.Fatalf("expected a new file after local failure: %v", err)
+			}
+		})
+	}
+}
+
+func TestInputDownloadReleasesStagingAfterPersistentLocalFailure(t *testing.T) {
+	q := newQueueSide(t)
+	data := pattern(4096)
+	ref := refOf(data)
+	if err := q.store.Put(t.Context(), bytes.NewReader(data), ref); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		op          string
+		err         error
+		class, code string
+	}{
+		{"sync", syscall.EIO, "io_error", ""},
+		{"sync", syscall.ENOSPC, "host", contract.CauseDiskHeadroom},
+		{"write", syscall.EIO, "io_error", ""},
+		{"write", syscall.ENOSPC, "host", contract.CauseDiskHeadroom},
+		{"dev-full", syscall.ENOSPC, "host", contract.CauseDiskHeadroom},
+	} {
+		t.Run(tc.op+"/"+tc.class, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			tr := NewTransfer(q.srv.URL, "secret-token", q.srv.Client()).(*transfer)
+			attempts := 0
+			attempt := func() {
+				attempts++
+				if attempts > 2 {
+					cancel() // bound a regression in the transport retry loop
+				}
+			}
+			switch tc.op {
+			case "sync":
+				tr.syncPart = func(*os.File) error {
+					attempt()
+					return tc.err
+				}
+			case "write":
+				tr.writePart = func(f *os.File, b []byte) (int, error) {
+					attempt()
+					n, err := f.Write(b[:1]) // progress must not reset the retry bound
+					if err != nil {
+						t.Fatal(err)
+					}
+					return n, tc.err
+				}
+			case "dev-full":
+				full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+				if errors.Is(err, os.ErrNotExist) {
+					t.Skip("requires /dev/full")
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer full.Close()
+				tr.writePart = func(_ *os.File, b []byte) (int, error) {
+					attempt()
+					return full.Write(b)
+				}
+			}
+			sweep := NewSweeper().(*sweeper)
+			sweep.disk = func(string) (uint64, uint64, error) { return 40*gib + 12*mib, 1000 * gib, nil }
+			s := NewStager(t.TempDir(), "", tr, sweep)
+			work := t.TempDir()
+			_, err := s.Stage(ctx, contract.Launch{Inputs: contract.FileManifest{"input": ref}}, work)
+			cause, ok := CauseOf(err)
+			if attempts != 2 || !errors.Is(err, tc.err) || !ok || cause.Class != tc.class || cause.Code != tc.code {
+				t.Fatalf("after %d attempts: cause %+v, err %v", attempts, cause, err)
+			}
+			key := contract.FileKey(ref)
+			for _, path := range []string{filepath.Join(s.root, key), filepath.Join(work, "input")} {
+				if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("published unsynced input %s: %v", path, err)
+				}
+			}
+			lock := s.keyLock(key)
+			if !lock.TryLock() {
+				t.Fatal("download retained the cache lock")
+			}
+			lock.Unlock()
+			if err := CheckHeadroom(t.Context(), sweep, s.root, 12*mib); err != nil {
+				t.Fatalf("download retained its reservation: %v", err)
+			}
+		})
+	}
+}
+
+func TestFullDownloadDiscardsLastFailedPartial(t *testing.T) {
+	q := newQueueSide(t)
+	data := pattern(4096)
+	ref := refOf(data)
+	if err := q.store.Put(t.Context(), bytes.NewReader(data), ref); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(t.TempDir(), "blob")
+	attempts := 0
+	q.t.(*transfer).syncPart = func(*os.File) error {
+		attempts++
+		if attempts > 2 {
+			t.Fatal("repeated a persistent writeback failure")
+		}
+		return syscall.EIO
+	}
+	if err := q.t.Get(t.Context(), ref, dest); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("Get: %v", err)
+	}
+	if _, err := os.Stat(dest + ".myce-part"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("next download could reuse the failed partial: %v", err)
 	}
 }
 

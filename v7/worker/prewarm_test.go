@@ -23,13 +23,13 @@ type blockedBuildProbe struct {
 	entered, release chan struct{}
 }
 
-func (p blockedBuildProbe) IsolatedBuildStatus(ctx context.Context) string {
+func (p blockedBuildProbe) IsolatedBuildStatus(ctx context.Context) *contract.Cause {
 	close(p.entered)
 	select {
 	case <-p.release:
-		return ""
+		return nil
 	case <-ctx.Done():
-		return ctx.Err().Error()
+		return &contract.Cause{Reason: ctx.Err().Error()}
 	}
 }
 
@@ -67,6 +67,40 @@ func TestIsolatedBuildProbeDoesNotBlockWorkerStartup(t *testing.T) {
 	w.setWheelViewsProven(true)
 	if inv := w.checkin().Inventory; inv == nil || inv.IsolatedEnvironmentBuilds != "ready" {
 		t.Fatalf("expected ready after the probe and wheel views passed: %v", inv)
+	}
+}
+
+type busyBuildProbe struct {
+	fakeEnvs
+	calls int
+}
+
+func (p *busyBuildProbe) IsolatedBuildStatus(context.Context) *contract.Cause {
+	p.calls++
+	if p.calls == 1 {
+		return (contract.Cause{Operation: "environment"}).Headroom(syscall.ENOSPC)
+	}
+	return nil
+}
+
+func TestIsolatedBuildProbeRecoversAfterReservation(t *testing.T) {
+	h := newHarness(t)
+	h.envs = &busyBuildProbe{}
+	h.restart()
+	w := h.w
+	for _, want := range []string{"disk space", "ready"} {
+		select {
+		case <-w.wake:
+		case <-time.After(time.Second):
+			t.Fatalf("probe did not publish %q", want)
+		}
+		w.mu.Lock()
+		w.wheelViewsProven = true
+		w.mu.Unlock()
+		if inv := w.checkin().Inventory; inv == nil || !strings.Contains(inv.IsolatedEnvironmentBuilds, want) {
+			t.Fatalf("wanted %q, got %+v", want, inv)
+		}
+		h.clock.Advance(w.currentPeriod())
 	}
 }
 

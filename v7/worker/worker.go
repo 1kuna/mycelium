@@ -416,7 +416,9 @@ func (w *worker) start(ctx context.Context) error {
 		return fmt.Errorf("worker: recover public environment builds: %w", err)
 	}
 	inv.IsolatedEnvironmentBuilds = "worker has no isolated build runtime"
-	buildProbe, probesBuilds := w.cfg.Envs.(interface{ IsolatedBuildStatus(context.Context) string })
+	buildProbe, probesBuilds := w.cfg.Envs.(interface {
+		IsolatedBuildStatus(context.Context) *contract.Cause
+	})
 	if probesBuilds {
 		inv.IsolatedEnvironmentBuilds = "pending isolated build probe"
 	}
@@ -449,15 +451,32 @@ func (w *worker) start(ctx context.Context) error {
 		w.wg.Add(1)
 		go func() {
 			defer w.wg.Done()
-			reason := buildProbe.IsolatedBuildStatus(logs)
-			w.mu.Lock()
-			w.isolatesBuilds = reason == ""
-			if reason == "" {
-				reason = "waiting for protected copy-on-write views"
+			for logs.Err() == nil {
+				failure := buildProbe.IsolatedBuildStatus(logs)
+				var retry <-chan time.Time
+				if failure != nil && failure.Headroom(nil) != nil {
+					retry = w.clock.After(w.currentPeriod())
+				}
+				reason := "waiting for protected copy-on-write views"
+				if failure != nil {
+					reason = failure.Reason
+				}
+				w.mu.Lock()
+				w.isolatesBuilds = failure == nil
+				if w.inventory.IsolatedEnvironmentBuilds != reason {
+					w.inventory.IsolatedEnvironmentBuilds, w.sentInv = reason, false
+					w.poke()
+				}
+				w.mu.Unlock()
+				if retry == nil {
+					return
+				}
+				select {
+				case <-logs.Done():
+					return
+				case <-retry:
+				}
 			}
-			w.inventory.IsolatedEnvironmentBuilds, w.sentInv = reason, false
-			w.mu.Unlock()
-			w.poke()
 		}()
 	}
 	return nil

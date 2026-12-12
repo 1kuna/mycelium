@@ -317,6 +317,31 @@ func TestRefusedBuildWaitsForHostHeadroom(t *testing.T) {
 	}
 }
 
+func TestCheckOnlyHostRefusalWaitsForHeadroom(t *testing.T) {
+	h := newHarness(t)
+	cause := contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseMemoryHeadroom, Reason: "waiting for RAM"}
+	h.w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{err: &contract.CauseError{Cause: cause}})
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.Check, l.CheckOnly = true, true
+		l.Variant.Environment = &contract.EnvironmentRecipe{Binary: "check", Files: map[string][]byte{"extension/check": []byte("fixture")}}
+		l.Extension = &contract.Extension{Name: "fixture", Digest: strings.Repeat("a", 64), Variants: []contract.ExtensionVariant{{
+			Target: l.Variant.Target, Check: []string{"check"},
+			Execution: contract.ExecutionSpec{Main: contract.ExecutionMember{Command: []string{"run"}}},
+			Baselines: map[string]contract.ExtensionBaseline{"extension:fixture": {Input: "in", Output: "out", Measure: "exact"}},
+		}}}
+	})}})
+	h.cycle()
+	h.until(func() bool {
+		_, delivered := h.api.result()
+		return delivered || h.phase(ref1, contract.PhaseRefused)()
+	}, false)
+	h.cycle()
+	report, _ := h.report(ref1)
+	if got, delivered := h.api.result(); delivered || report.Cause == nil || report.Cause.Code != cause.Code {
+		t.Fatalf("host refusal became a check verdict: result %+v, report %+v", got, report.Cause)
+	}
+}
+
 func TestLaunchHeadroomBeforeAndAfterCustody(t *testing.T) {
 	disk := &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseDiskHeadroom, Reason: "the worker ran out of disk space during launch"}
 	for _, tc := range []struct {
