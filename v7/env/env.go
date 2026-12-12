@@ -1086,8 +1086,9 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 	if spec.IsolatedBuild {
 		canceled = ctx.Err()
 	}
-	// A recorded installer failure can arrive as the builder is yielding.
-	if canceled != nil && !completedInstallerFailure(exit) {
+	// An isolated installer can record its own failure as it yields. For
+	// ordinary steps the stop result belongs to the cancellation request.
+	if canceled != nil && (!spec.IsolatedBuild || !completedInstallerFailure(exit)) {
 		return contract.AttemptReading{}, canceled
 	}
 	reading, _ := p.Reading()
