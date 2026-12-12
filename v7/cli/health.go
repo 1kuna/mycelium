@@ -109,8 +109,10 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 		for _, a := range m.Actions {
 			if a.Requests > 0 {
 				fmt.Fprintf(&text, "  %s. Could have cleared the disk check for %d refused %s.\n", a.Action, a.Requests, plural(a.Requests, "request"))
-			} else {
+			} else if a.Jobs > 0 {
 				fmt.Fprintf(&text, "  %s. Could admit %d waiting %s.\n", a.Action, a.Jobs, plural(a.Jobs, "job"))
+			} else {
+				fmt.Fprintf(&text, "  %s.\n", a.Action)
 			}
 		}
 		if len(m.Actions) == 0 {

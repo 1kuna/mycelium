@@ -1,16 +1,49 @@
 package contract
 
-import "time"
+import (
+	"fmt"
+	"time"
+)
 
 const CapacityWindow = 24 * time.Hour
 
 const (
-	CapacityDisk    = "storage_floor"
-	CapacityMemory  = "memory"
-	CapacityOwner   = "owner_busy"
-	CapacityVariant = "missing_variant"
-	CapacityPin     = "restrictive_pin"
+	CapacityDisk          = "storage_floor"
+	CapacityMemory        = "memory"
+	CapacityOwner         = "owner_busy"
+	CapacityVariant       = "missing_variant"
+	CapacityPin           = "restrictive_pin"
+	CapacityDarwinCleanup = "darwin_job_cleanup"
 )
+
+const DarwinDeletionFault = "macOS job account deletion failed during rotation"
+
+func (m *MachineView) DarwinCleanupNext() string {
+	next := "Ask the operator to check the worker log for account repair errors"
+	if m.Inventory.DarwinJobRetirement.Fault == DarwinDeletionFault {
+		next += " and review macOS privacy permissions for account deletion"
+	}
+	return next
+}
+
+// A cleanup marker withholds a slot even when the helper has no storage
+// fault to report. Ordinary running leases are accounted for separately.
+func (m *MachineView) DarwinCleanupDetail() string {
+	n := len(m.Sample.DarwinJobsUnavailable)
+	fault := m.Inventory.DarwinJobRetirement.Fault
+	if n == 0 {
+		return fault
+	}
+	detail := fmt.Sprintf("plain macOS job accounts withheld for cleanup or repair (%d of %d)", n, m.Inventory.DarwinJobSlots)
+	if fault != "" {
+		detail += ": " + fault
+	}
+	return detail
+}
+
+func (m *MachineView) DarwinCleanupAction() string {
+	return m.DarwinCleanupDetail() + ". " + m.DarwinCleanupNext()
+}
 
 // CapacityAction is a route that could start in isolation after this change.
 // Bytes is the additional headroom that route needs.

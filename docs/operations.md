@@ -376,6 +376,14 @@ The helper tears down the UID's launchd domain and allows up to ten seconds
 for known system helpers to exit. Unrecognized processes keep the slot
 quarantined. The worker can still collect the attempt's retained outputs.
 
+`myce health` reports withheld accounts as `darwin_job_cleanup`. Only jobs that
+could start with one repaired account count as eligible. Compare the machine's
+`sample.darwin_jobs_unavailable` attempt references with its running attempts.
+The worker retries repair on startup and hourly. Check its service log for
+`repair plain macOS job accounts`. If deletion fails, check macOS privacy logs
+for a blocked Directory Service request. One pending replacement can block
+the rest of the pool.
+
 The helper gives each released slot a fresh locked UID. Its read-only audit
 requires the old temp and cache directories to restrict traversal to their
 owner. The audit follows searchable directories throughout the per-user

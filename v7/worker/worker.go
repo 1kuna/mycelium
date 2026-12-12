@@ -130,6 +130,7 @@ type worker struct {
 	sample            contract.Sample
 	diskNeed          map[string]uint64 // accepted check-in: volume -> bytes needed above the floor
 	retiredCaches     []contract.RetiredCache
+	darwinRepairFault string
 	memoryAt          time.Time // when the last memory reading finished on this clock
 	reportFreshMemory bool      // the last check-in carried an old memory reading
 	owners            ownersPeak
@@ -249,9 +250,19 @@ func (w *worker) maintainDisk(ctx context.Context) {
 			return
 		case <-next:
 			if accounts, ok := w.cfg.Runner.(interface{ RepairDarwinJobSlots() error }); ok {
+				var fault string
 				if err := accounts.RepairDarwinJobSlots(); err != nil {
 					log.Printf("worker: repair plain macOS job accounts: %v", err)
+					// Helper stderr may contain private paths. Publish only
+					// the failed operation, never its raw diagnostics.
+					fault = "macOS job account repair failed"
+					if strings.Contains(err.Error(), "retire macOS job account:") {
+						fault = contract.DarwinDeletionFault
+					}
 				}
+				w.mu.Lock()
+				w.darwinRepairFault = fault
+				w.mu.Unlock()
 			}
 			if err := w.pruneR677Caches(ctx); err != nil && ctx.Err() == nil {
 				log.Printf("worker: retired r6.77 caches: %v", err)
@@ -969,6 +980,9 @@ func (w *worker) checkin() contract.Checkin {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if len(unavailable) > 0 && inv.DarwinJobRetirement.Fault == "" {
+		inv.DarwinJobRetirement.Fault = w.darwinRepairFault
+	}
 	if w.inventory.DarwinJobSlots != inv.DarwinJobSlots {
 		w.inventory.DarwinJobSlots, w.sentInv = inv.DarwinJobSlots, false
 	}

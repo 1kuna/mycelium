@@ -1382,7 +1382,7 @@ func TestDarwinJobSlotsAreSharedByPlainAttemptsOnly(t *testing.T) {
 	if len(p.Capacity) != 1 || p.Capacity[0].Job != b.ID || p.Capacity[0].Cause != "darwin_job_cleanup" {
 		t.Fatalf("repair should admit just the waiting plain job: %+v", p.Capacity)
 	}
-	m.Inventory.DarwinJobRetirement.Fault = "account deletion failed"
+	m.Inventory.DarwinJobRetirement.Fault = contract.DarwinDeletionFault
 	m.Sample.FreeCPUs = 0
 	p = planChecked(t, snapshot([]contract.MachineView{m}, b))
 	if len(p.Capacity) != 0 {
@@ -1390,7 +1390,7 @@ func TestDarwinJobSlotsAreSharedByPlainAttemptsOnly(t *testing.T) {
 	}
 	m.Sample.FreeCPUs = 8
 	p = planChecked(t, snapshot([]contract.MachineView{m}, b))
-	if !strings.Contains(p.Reasons[b.ID].Detail, "account deletion failed") ||
+	if !strings.Contains(p.Reasons[b.ID].Detail, "account deletion failed") || !strings.Contains(p.Reasons[b.ID].Next, "privacy") ||
 		len(p.Capacity) != 1 || !strings.Contains(p.Capacity[0].Action, "account deletion failed") {
 		t.Fatalf("lost the retirement failure: %+v, %+v", p.Reasons[b.ID], p.Capacity)
 	}

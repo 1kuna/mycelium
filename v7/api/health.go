@@ -130,6 +130,12 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 	}
 	for _, m := range v.Machines {
 		fresh[m.ID] = m.Fresh && !m.Silent && m.Off == ""
+		// Report failed cleanup even when another constraint prevents a
+		// start. Only the planner can count jobs that repair would admit.
+		if project == "" && fresh[m.ID] && len(m.Sample.DarwinJobsUnavailable) > 0 {
+			key := actionKey{contract.CapacityDarwinCleanup, m.DarwinCleanupAction()}
+			machine(m.ID).actions[key] = map[string]uint64{}
+		}
 	}
 	for _, a := range v.Plan.Capacity {
 		if !waiting[a.Job] || !fresh[a.Machine] || !inScope(a.Job, a.Project, a.Cause) {

@@ -303,6 +303,9 @@ func (p *pass) forecast(r *route) {
 			}
 			b := p.reason(contract.ReasonWaitingForRoom, m.v.ID, &by, detail)
 			b.Clears, b.Next = "a fresh reading shows enough room", "wait for a capacity change"
+			if r.jobSlot && m.jobSlots < 1 && len(m.v.Sample.DarwinJobsUnavailable) > 0 {
+				b.Clears, b.Next = "the worker reports a usable plain macOS job account and enough room", m.v.DarwinCleanupNext()
+			}
 			r.block = &b
 			return
 		}
