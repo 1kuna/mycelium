@@ -168,38 +168,48 @@ func TestCommandFileOrigins(t *testing.T) {
 	var spool bytes.Buffer
 	type pair struct{ origin, callback Op }
 	seen := map[pair]int{}
-	trace := func(callback Op, size uint64) {
-		facts := choices
-		facts.Callback = callback
-		facts.UploadedBytes = size
+	trace := func(facts Facts) Facts {
 		var wire, restored bytes.Buffer
 		if err := in.Encode(&wire, bytes.NewReader(spool.Bytes()), facts); err != nil {
-			t.Errorf("file origin %d callback %d: %v", in.Op, callback, err)
-			return
+			t.Errorf("file origin %d callback %d: %v", in.Op, facts.Callback, err)
+			return Facts{}
 		}
 		got, f, err := Decode(&restored, &wire)
 		if err != nil || got != in || f != facts || !bytes.Equal(restored.Bytes(), spool.Bytes()) {
 			t.Errorf("file callback lost original input: %v", err)
 		}
-		seen[pair{in.Op, callback}]++
+		seen[pair{in.Op, facts.Callback}]++
+		return f
+	}
+	file := func(callback Op, ref contract.FileRef) {
+		facts := choices
+		facts.Callback, facts.UploadedBytes = callback, uint64(ref.SizeBytes)
+		trace(facts)
 	}
 	hooks := []files.StoreOption{
 		files.OnStored(func(ref contract.FileRef) error {
-			trace(FileStored, uint64(ref.SizeBytes))
+			file(FileStored, ref)
 			return nil
 		}),
 		files.OnReused(func(_ context.Context, ref contract.FileRef) (bool, error) {
 			if spool.String() != ref.SHA256 {
 				t.Error("HEAD captured derived data")
 			}
-			trace(FileReused, uint64(ref.SizeBytes))
+			file(FileReused, ref)
 			return true, nil
 		}),
 		files.OnCapacityRefused(func(stage, remedy string, n uint64) {
-			if (stage == "preflight") != (in.Op == Preflight) || remedy == "" {
-				t.Errorf("unexpected refusal: %s", stage)
+			facts := choices
+			if err := facts.SetRefusal(in.Op, 7, stage, remedy, n); err != nil {
+				t.Errorf("unexpected refusal: %s %v", stage, err)
+				return
 			}
-			trace(RecordStoreRefusal, n)
+			replayed := trace(facts)
+			req, err := replayed.RefusalRequest(in.Op, "queue")
+			want := Request{Op: RecordStoreRefusal, First: "queue", Second: stage, Third: remedy, RefusedBytes: n}
+			if err != nil || replayed.StoreMachine != 7 || req != want {
+				t.Errorf("lost refusal: %+v want %+v: %v", req, want, err)
+			}
 		}),
 	}
 	store, err := files.OpenStore(t.TempDir(), 1, hooks...)

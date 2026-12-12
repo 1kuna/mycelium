@@ -76,6 +76,7 @@ const (
 	ChangeVersion            Op = 60
 	ChangeMembership         Op = 61
 	Seal                     Op = 62
+	RestoreUpload            Op = 63
 )
 
 var (
@@ -139,7 +140,7 @@ func (op Op) shape() shape {
 		RecordCompletionDelivery, RecordSubmissionDelivery, HealthPass, HealthResult,
 		UploadProgress, MoveFile, ResolveOpened, MigrateCustody, ReconcileRelease,
 		IssueEpoch, RetireEpoch, PruneReceipts, TermBarrier, Activate, ChangeVersion,
-		ChangeMembership, Seal:
+		ChangeMembership, Seal, RestoreUpload:
 		return fixed
 	}
 	return 0
@@ -147,19 +148,69 @@ func (op Op) shape() shape {
 
 // A file callback adds a fixed verdict to the initiating input. In
 // particular, a preflight refusal never serializes the manifest again.
-func (op Op) allowsCallback(callback Op) bool {
-	switch callback {
+func (op Op) allowsCallback(f Facts) bool {
+	if f.Callback == RecordStoreRefusal {
+		return op.refusalStage() != "" && f.StoreMachine != 0 && f.Remedy > 0 && int(f.Remedy) < len(remedies)
+	}
+	if f.StoreMachine != 0 || f.RefusedBytes != 0 || f.Remedy != 0 {
+		return false
+	}
+	switch f.Callback {
 	case 0:
 		return true
 	case FileReused:
 		return op == RenewBlob || op == RenewResume
-	case RecordStoreRefusal:
-		return op == Preflight || op == ProjectWheel || op == UploadMetadata
 	case FileStored:
 		return op == UploadMetadata || op == AppendUpload
 	default:
 		return false
 	}
+}
+
+// Wire codes for the store's capacity decisions. Both an impossible upload
+// and a temporary reservation conflict report zero refused bytes.
+var remedies = [...]string{
+	"",
+	"Reduce the input or output size to fit above the file-store floor",
+	"Wait for active uploads to release their reservations",
+	"free",
+}
+
+func (op Op) refusalStage() string {
+	switch op {
+	case Preflight:
+		return "preflight"
+	case ProjectWheel, UploadMetadata:
+		return "upload"
+	case RestoreUpload:
+		return "upload_restore"
+	}
+	return ""
+}
+
+// SetRefusal binds the store machine's committed ordinal and verdict to
+// the original spool. A maintenance restore has no external input bytes.
+func (f *Facts) SetRefusal(origin Op, machine uint64, stage, remedy string, n uint64) error {
+	if machine == 0 || stage == "" || stage != origin.refusalStage() || remedy == "" {
+		return ErrFormat
+	}
+	for code, text := range remedies {
+		if remedy == text {
+			f.Callback, f.StoreMachine, f.Remedy, f.RefusedBytes = RecordStoreRefusal, machine, uint8(code), n
+			return nil
+		}
+	}
+	return ErrFormat
+}
+
+// RefusalRequest restores the direct callback fields after resolving
+// StoreMachine against the pinned base.
+func (f Facts) RefusalRequest(origin Op, machine string) (Request, error) {
+	if f.Callback != RecordStoreRefusal || !origin.allowsCallback(f) {
+		return Request{}, ErrFormat
+	}
+	return Request{Op: RecordStoreRefusal, First: machine, Second: origin.refusalStage(),
+		Third: remedies[f.Remedy], RefusedBytes: f.RefusedBytes}, nil
 }
 
 const wheelRoute = "PUT /api/files/project-wheels/{scope}/{hash}"

@@ -49,6 +49,18 @@ func TestCommandProducers(t *testing.T) {
 		expected[pattern] = true
 	}
 	hooks := map[string]Op{"OnStored": FileStored, "OnReused": FileReused, "OnCapacityRefused": RecordStoreRefusal}
+	// Count each call once, including branches that reach the same hook
+	// through a shared helper. A new caller or an extra call fails closed.
+	sites := map[string]bool{
+		"serveBlob.reused": true, "Put.stored": true, "place.stored": true,
+		"Put.place": true, "finishUpload.place": true,
+		"create.finishUpload": true, "patch.finishUpload": true,
+		"create.createUpload": true, "serveProjectWheel.putProjectWheel": true,
+		"admitRequest.refused": true, "reserve.refused": true,
+		"servePreflight.admitRequest/preflight": true,
+		"Put.reserve/upload":                    true, "createUpload.reserve/upload": true,
+		"putProjectWheel.reserve/upload": true, "restoreUpload.reserve/upload_restore": true,
+	}
 	set := token.NewFileSet()
 	names := map[string]string{}
 	var sources []*ast.File
@@ -91,19 +103,49 @@ func TestCommandProducers(t *testing.T) {
 	}
 	for _, f := range sources {
 		pkg := f.Name.Name
+		var caller string
 		ast.Inspect(f, func(node ast.Node) bool {
-			if fn, ok := node.(*ast.FuncDecl); ok && pkg == "files" && fn.Type.Results != nil && types.ExprString(fn.Type.Results.List[0].Type) == "StoreOption" {
-				if hooks[fn.Name.Name] == 0 {
-					t.Errorf("unclassified file callback %s", fn.Name)
+			if fn, ok := node.(*ast.FuncDecl); ok {
+				caller = fn.Name.Name
+				if pkg == "files" && fn.Type.Results != nil && types.ExprString(fn.Type.Results.List[0].Type) == "StoreOption" {
+					if hooks[caller] == 0 {
+						t.Errorf("unclassified file callback %s", caller)
+					}
+					delete(hooks, caller)
 				}
-				delete(hooks, fn.Name.Name)
 			}
 			call, ok := node.(*ast.CallExpr)
 			if !ok {
 				return true
 			}
 			sel, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok || (sel.Sel.Name != "HandleFunc" && sel.Sel.Name != "Handle" && sel.Sel.Name != "advice") {
+			if !ok {
+				return true
+			}
+			if pkg == "files" {
+				site := caller + "." + sel.Sel.Name
+				switch sel.Sel.Name {
+				case "reserve", "admitRequest":
+					if len(call.Args) != 2 {
+						return true
+					} // Stager and sweeper
+					site += "/" + routeLiteral(t, pkg, names, call.Args[1])
+				case "stored":
+					if len(call.Args) != 1 {
+						return true
+					} // transfer.stored
+				case "reused", "refused", "place", "finishUpload", "createUpload", "putProjectWheel":
+				default:
+					site = ""
+				}
+				if site != "" {
+					if !sites[site] {
+						t.Errorf("%s: unclassified callback site %s", set.Position(call.Pos()), site)
+					}
+					delete(sites, site)
+				}
+			}
+			if sel.Sel.Name != "HandleFunc" && sel.Sel.Name != "Handle" && sel.Sel.Name != "advice" {
 				return true
 			}
 			// advice registers its parameter. Count both concrete callers.
@@ -118,8 +160,8 @@ func TestCommandProducers(t *testing.T) {
 			return true
 		})
 	}
-	if len(expected) != 0 || len(hooks) != 0 {
-		t.Fatalf("stale origin inventory: %v %v", expected, hooks)
+	if len(expected) != 0 || len(hooks) != 0 || len(sites) != 0 {
+		t.Fatalf("stale origin inventory: %v %v %v", expected, hooks, sites)
 	}
 }
 
