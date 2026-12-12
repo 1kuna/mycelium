@@ -76,7 +76,7 @@ func (r *Runner) PrepareOverlay(ctx context.Context, view *contract.EnvironmentO
 	argv := []string{h.tool, "--die-with-parent", "--unshare-user", "--dev-bind", "/", "/", "--ro-bind", image, image}
 	argv = appendOverlayCaps(argv)
 	cmd := exec.CommandContext(ctx, argv[0], append(argv[1:], "--", r.exe, childArg, "overlay-open", image, root)...)
-	cmd.Env, cmd.Dir = []string{}, root
+	cmd.Env, cmd.Dir = []string{}, "/"
 	// The helper's copy of the lease survives a worker crash until the
 	// helper closes its mounts and socket. A replay can then remove the view.
 	cmd.ExtraFiles = []*os.File{sender, lease}
@@ -111,7 +111,7 @@ func (r *Runner) PrepareOverlay(ctx context.Context, view *contract.EnvironmentO
 		return err
 	}
 	cmd = exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Env, cmd.Dir = []string{}, root
+	cmd.Env, cmd.Dir = []string{}, "/"
 	// The proof runs only /bin/true. It may hold the lease until it exits
 	// even if the worker dies during the probe.
 	cmd.ExtraFiles = []*os.File{nil, proof, lease}

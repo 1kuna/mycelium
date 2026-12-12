@@ -201,7 +201,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	// would act outside the sandbox. The launcher gives each member its own
 	// environment from the plan, inside the confinement.
 	cmd.Env = []string{}
-	cmd.Dir = s.Dirs.Root
+	cmd.Dir = "/"
 	cmd.SysProcAttr = attr
 	if s.IsolatedBuild {
 		// Supervisor diagnostics use the worker's local log, separate from
