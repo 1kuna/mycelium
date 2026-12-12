@@ -442,6 +442,25 @@ type txn struct {
 	fleet           *contract.FleetRelease
 }
 
+// queueView binds lookups to the same snapshot as a decision or reply.
+// Standalone callers open ordinary reads. The leader supplies the owner's
+// preparation transaction or a version-checked read snapshot.
+type queueView struct {
+	*Queue
+	read func(func(*store.Tx) error) error
+}
+
+// decision uses the same policy with immediate standalone commits or
+// private staging for a single replicated proposal.
+type decision struct {
+	queueView
+	change func(func(*txn) error) error
+}
+
+func (q *Queue) local() decision {
+	return decision{queueView{q, q.db.Read}, q.tx}
+}
+
 // tx runs fn and commits its changes. The caller holds q.mu.
 func (q *Queue) tx(fn func(w *txn) error) error {
 	w, err := q.stage(fn)

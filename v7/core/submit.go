@@ -36,6 +36,50 @@ const (
 // Submit creates a job, or returns the one already bound to its
 // (project, submission_key). The binding is committed before the reply.
 func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.Job, error) {
+	a := foldSubmission(r)
+	local := q.local()
+	q.mu.Lock()
+	if j, err := local.replay(a); j != nil || err != nil {
+		return local.readJob(j, err)
+	}
+	q.mu.Unlock()
+	if err := q.prepareSubmission(ctx, a); err != nil {
+		return contract.Job{}, err
+	}
+	if r.Replicas {
+		q.planMu.Lock()
+		defer q.planMu.Unlock()
+		q.refreshEstimator()
+	}
+	for {
+		rows, err := local.producerRows(a.spec.After)
+		if err != nil {
+			return contract.Job{}, err
+		}
+		q.mu.Lock()
+		j, err := local.admit(a, rows)
+		if err != errProducerChanged {
+			return local.readJob(j, err)
+		}
+		q.mu.Unlock()
+	}
+}
+
+type admission struct {
+	request         contract.SubmitRequest
+	submitted       contract.Spec
+	fp              string
+	foldErr, keyErr error
+
+	spec      contract.Spec
+	variants  []contract.Variant
+	files     contract.FileManifest
+	epoch     uint64
+	preflight error
+	jobs      []*store.Job
+}
+
+func foldSubmission(r contract.SubmitRequest) *admission {
 	// A keyed repeat wins over every preparation error, as in r6.77: fold
 	// and check the key, answer a bound key, and only then validate.
 	submitted := r.Spec
@@ -50,13 +94,11 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 	} else if r.QueueReplicas {
 		fp = replicaPrefix + "queue:" + fp
 	}
-	q.mu.Lock()
-	if keyErr == nil && foldErr == nil {
-		if j, err := q.replay(submitted, fp); j != nil || err != nil {
-			return q.readJob(j, err)
-		}
-	}
-	q.mu.Unlock()
+	return &admission{request: r, submitted: submitted, fp: fp, foldErr: foldErr, keyErr: keyErr}
+}
+
+func (q *Queue) prepareSubmission(ctx context.Context, a *admission) error {
+	r, submitted, foldErr, keyErr := a.request, a.submitted, a.foldErr, a.keyErr
 	spec, specErr := prepare(submitted)
 	q.mu.Lock()
 	ext, extErr := q.resolveExtension(&spec)
@@ -80,7 +122,7 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 	files := stored(spec)
 	filesErr := q.statAll(ctx, "files", false, files)
 	if fileStoreUnavailable(filesErr) {
-		return contract.Job{}, filesErr
+		return filesErr
 	}
 	var inputErrs []error
 	if q.cfg.CheckInputs != nil {
@@ -89,77 +131,68 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 	preflight := contract.ValidationErrors(append([]error{foldErr, keyErr, specErr, extErr, variantsErr, feasibleErr, filesErr}, inputErrs...)...)
 	if r.Replicas || r.QueueReplicas {
 		if err := validateReplicas(spec, preflight); err != nil {
-			return contract.Job{}, err
+			return err
 		}
 	} else if spec.After == nil && r.NotifyTarget == "" && preflight != nil {
-		return contract.Job{}, preflight
+		return preflight
 	}
-	if r.Replicas {
-		q.planMu.Lock()
-		defer q.planMu.Unlock()
-		q.refreshEstimator()
-	}
-	var jobs []*store.Job
+	a.spec, a.variants, a.files, a.epoch, a.preflight = spec, variants, files, epoch, preflight
 	if preflight == nil {
-		jobs = prepareJobs(spec, fp, r.NotifyTarget)
+		a.jobs = prepareJobs(spec, a.fp, r.NotifyTarget)
 	}
-
-	for {
-		rows, err := q.producerRows(spec.After)
-		if err != nil {
-			return contract.Job{}, err
-		}
-		q.mu.Lock()
-		if keyErr == nil && foldErr == nil {
-			if j, err := q.replay(submitted, fp); j != nil || err != nil {
-				return q.readJob(j, err)
-			}
-		}
-		if !q.rowsCurrent(rows) {
-			q.mu.Unlock()
-			continue // the producer finished since its rows were read
-		}
-		var j *store.Job
-		err = q.tx(func(w *txn) error {
-			w.rows = rows
-			// Check the current registration under the same lock as the job
-			// commit, since a receiver can change its event type.
-			notifyErr := q.checkCompletionTarget(ctx, spec.Project, r.NotifyTarget)
-			var producerErr error
-			if spec.After != nil {
-				producerErr = q.checkProducer(w, spec)
-			}
-			if err := contract.ValidationErrors(preflight, notifyErr, producerErr); err != nil {
-				return err
-			}
-			if err := q.fenced("files", epoch, files); err != nil {
-				return err
-			}
-			j = q.createJobs(w, jobs)
-			if r.Replicas {
-				if err := q.grantReplicas(w, jobs, variants); err != nil {
-					return err
-				}
-			}
-			w.extra = append(w.extra, func(tx *store.Tx) error {
-				return enqueueSubmissionDeliveries(tx, j)
-			})
-			if spec.SubmissionKey != "" {
-				w.extra = append(w.extra, func(tx *store.Tx) error {
-					return tx.PutSubmission(&store.Submission{Project: spec.Project, Key: spec.SubmissionKey, Fingerprint: fp, Job: j.ID})
-				})
-			}
-			return nil
-		})
-		return q.readJob(j, err)
-	}
+	return nil
 }
 
-func (q *Queue) checkCompletionTarget(ctx context.Context, project, target string) error {
+var errProducerChanged = errors.New("producer finished during admission")
+
+func (q decision) admit(a *admission, rows map[string]*store.Job) (*store.Job, error) {
+	if j, err := q.replay(a); j != nil || err != nil {
+		return j, err
+	}
+	if !q.rowsCurrent(rows) {
+		return nil, errProducerChanged
+	}
+	spec, r, fp := a.spec, a.request, a.fp
+	var j *store.Job
+	err := q.change(func(w *txn) error {
+		w.rows = rows
+		// Check the current registration under the same lock as the job
+		// commit, since a receiver can change its event type.
+		notifyErr := q.checkCompletionTarget(spec.Project, r.NotifyTarget)
+		var producerErr error
+		if spec.After != nil {
+			producerErr = q.checkProducer(w, spec)
+		}
+		if err := contract.ValidationErrors(a.preflight, notifyErr, producerErr); err != nil {
+			return err
+		}
+		if err := q.fenced("files", a.epoch, a.files); err != nil {
+			return err
+		}
+		j = q.createJobs(w, a.jobs)
+		if r.Replicas {
+			if err := q.grantReplicas(w, a.jobs, a.variants); err != nil {
+				return err
+			}
+		}
+		w.extra = append(w.extra, func(tx *store.Tx) error {
+			return enqueueSubmissionDeliveries(tx, j)
+		})
+		if spec.SubmissionKey != "" {
+			w.extra = append(w.extra, func(tx *store.Tx) error {
+				return tx.PutSubmission(&store.Submission{Project: spec.Project, Key: spec.SubmissionKey, Fingerprint: fp, Job: j.ID})
+			})
+		}
+		return nil
+	})
+	return j, err
+}
+
+func (q queueView) checkCompletionTarget(project, target string) error {
 	if target == "" {
 		return nil
 	}
-	receiver, err := q.Receiver(ctx, project, target)
+	receiver, err := q.receiver(project, target)
 	var api *contract.APIError
 	if err != nil && !(errors.As(err, &api) && api.Status == 404) {
 		return err
@@ -175,12 +208,12 @@ func (q *Queue) checkCompletionTarget(ctx context.Context, project, target strin
 // against once its producer has left memory: the producer and, when that
 // fan-out has finished, the piece the edge selects. A live producer is
 // read from memory instead.
-func (q *Queue) producerRows(a *contract.PieceDependency) (map[string]*store.Job, error) {
+func (q queueView) producerRows(a *contract.PieceDependency) (map[string]*store.Job, error) {
 	rows := map[string]*store.Job{}
 	if a == nil {
 		return rows, nil
 	}
-	return rows, q.db.Read(func(tx *store.Tx) error {
+	return rows, q.read(func(tx *store.Tx) error {
 		return readProducer(tx, a, rows)
 	})
 }
@@ -223,8 +256,9 @@ func (q *Queue) rowsCurrent(rows map[string]*store.Job) bool {
 // replay finds the job a keyed submit whose key is already bound or
 // reserved answers with. spec is the folded spec as submitted. A binding
 // imported from r6.77 is matched by r6.77's own as-submitted fingerprint.
-func (q *Queue) replay(spec contract.Spec, fp string) (*store.Job, error) {
-	if spec.SubmissionKey == "" {
+func (q decision) replay(a *admission) (*store.Job, error) {
+	spec, fp := a.submitted, a.fp
+	if a.keyErr != nil || a.foldErr != nil || spec.SubmissionKey == "" {
 		return nil, nil
 	}
 	sub, j, err := q.submission(spec.Project, spec.SubmissionKey)
@@ -233,7 +267,7 @@ func (q *Queue) replay(spec contract.Spec, fp string) (*store.Job, error) {
 		return nil, err
 	case j == nil:
 		// Cancelled before submission: the key binds to a cancelled job.
-		err = q.tx(func(w *txn) error {
+		err = q.change(func(w *txn) error {
 			now := w.now
 			j = &store.Job{ID: newID(), Spec: contract.Spec{Project: sub.Project, SubmissionKey: sub.Key}, State: contract.StateCancelled,
 				Queued: now, CancelledAt: sub.CancelledAt, FinishedAt: tptr(now), Reason: "cancelled before submission"}
@@ -251,10 +285,10 @@ func (q *Queue) replay(spec contract.Spec, fp string) (*store.Job, error) {
 
 // submission resolves a key and its exact job in one snapshot. Only an
 // absent row permits a new binding. A reservation has no job yet.
-func (q *Queue) submission(project, key string) (*store.Submission, *store.Job, error) {
+func (q queueView) submission(project, key string) (*store.Submission, *store.Job, error) {
 	var s *store.Submission
 	var j *store.Job
-	err := q.db.Read(func(tx *store.Tx) error {
+	err := q.read(func(tx *store.Tx) error {
 		var err error
 		s, err = tx.Submission(project, key)
 		if err != nil || s == nil || s.Job == "" {

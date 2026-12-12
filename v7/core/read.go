@@ -19,7 +19,7 @@ import (
 const maxWaitIDs = 256
 
 // find resolves a job ID or unique prefix. The caller holds q.mu.
-func (q *Queue) find(id string) (*store.Job, error) {
+func (q queueView) find(id string) (*store.Job, error) {
 	if id == "" {
 		return nil, apiErr(404, contract.CodeJobUnknown, "job is unknown")
 	}
@@ -31,7 +31,7 @@ func (q *Queue) find(id string) (*store.Job, error) {
 	var matched string
 	var row []byte
 	var ambiguous bool
-	err := q.db.Read(func(tx *store.Tx) error {
+	err := q.read(func(tx *store.Tx) error {
 		return tx.Scan(store.Jobs, "id >= ? AND id < ? ORDER BY id LIMIT 2", []any{id, id + "\xff"}, func(jid string, data []byte) error {
 			if matched == "" {
 				matched, row = jid, data
@@ -74,12 +74,12 @@ func (q *Queue) lookup(id string) *store.Job {
 // Job answers GET /api/jobs/{id}.
 func (q *Queue) Job(ctx context.Context, id string) (contract.Job, error) {
 	q.mu.Lock()
-	return q.readJob(q.find(id))
+	return q.local().readJob(q.local().find(id))
 }
 
 // readJob snapshots the detailed reply and releases q.mu before doing
 // eligibility checks or reading retained attempts and pieces.
-func (q *Queue) readJob(j *store.Job, err error) (contract.Job, error) {
+func (q queueView) readJob(j *store.Job, err error) (contract.Job, error) {
 	if err != nil {
 		q.mu.Unlock()
 		return contract.Job{}, err
@@ -175,12 +175,12 @@ func (f family) release(p pieceFact) string {
 // job at submit, so each is materialized, its job the wave) with its
 // registered dependents, and every piece and dependent job as a member with
 // its release. It reads finished pieces' rows outside q.mu.
-func (q *Queue) results(out contract.Job, f family) contract.Job {
+func (q queueView) results(out contract.Job, f family) contract.Job {
 	if out.FanOut == nil {
 		return out
 	}
 	if len(f.stored) > 0 {
-		q.db.Read(func(tx *store.Tx) error {
+		q.read(func(tx *store.Tx) error {
 			for _, cid := range f.stored {
 				if c, err := tx.Job(cid); err == nil && c != nil {
 					f.pieces = append(f.pieces, factOf(c, c.Piece))
@@ -343,12 +343,12 @@ func attemptCopy(ck *store.Checkpoint, a *store.Attempt) contract.AttemptCopy {
 // history adds a job's stored attempts to its reply: the files failed
 // attempts kept, and the current attempt once it is no longer live. It
 // reads the job's own attempt rows through the job index, outside q.mu.
-func (q *Queue) history(out contract.Job, lastGranted int) contract.Job {
+func (q queueView) history(out contract.Job, lastGranted int) contract.Job {
 	if out.Attempt == 0 {
 		return out
 	}
 	live := out.Machine != ""
-	q.db.Read(func(tx *store.Tx) error {
+	q.read(func(tx *store.Tx) error {
 		var ck *store.Checkpoint
 		if !live {
 			if j, err := tx.Job(out.ID); err == nil && j != nil {
@@ -587,7 +587,7 @@ func (q *Queue) waitStates(ids []string, after map[string]uint64) (contract.Wait
 	reply := contract.WaitReply{Jobs: []contract.WaitState{}}
 	moved := false
 	for _, id := range ids {
-		j, err := q.find(id)
+		j, err := q.local().find(id)
 		if err != nil {
 			return contract.WaitReply{}, false, err
 		}
@@ -615,14 +615,18 @@ func (q *Queue) waitStates(ids []string, after map[string]uint64) (contract.Wait
 // Logs returns a job's log chunks after seq.
 func (q *Queue) Logs(ctx context.Context, id string, after int64) ([]contract.Log, error) {
 	q.mu.Lock()
-	j, err := q.find(id)
+	j, err := q.local().find(id)
 	q.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
+	return q.local().logs(j.ID, after)
+}
+
+func (q queueView) logs(id string, after int64) ([]contract.Log, error) {
 	out := []contract.Log{}
-	err = q.db.Read(func(tx *store.Tx) error {
-		return tx.Scan(store.Logs, "job = ? AND n > ? ORDER BY n LIMIT 1000", []any{j.ID, after}, func(n string, data []byte) error {
+	err := q.read(func(tx *store.Tx) error {
+		return tx.Scan(store.Logs, "job = ? AND n > ? ORDER BY n LIMIT 1000", []any{id, after}, func(n string, data []byte) error {
 			var row store.LogRow
 			if err := unmarshal(data, &row); err != nil {
 				return err
@@ -640,7 +644,7 @@ func (q *Queue) Logs(ctx context.Context, id string, after int64) ([]contract.Lo
 // imported at cutover starts its v7 ledger later, without r6.77's entries.
 func (q *Queue) Ledger(ctx context.Context, id string, after, highWater, limit int) (contract.LedgerPage, error) {
 	q.mu.Lock()
-	j, err := q.find(id)
+	j, err := q.local().find(id)
 	var queued time.Time
 	if err == nil {
 		id, queued = j.ID, j.Queued
@@ -649,11 +653,15 @@ func (q *Queue) Ledger(ctx context.Context, id string, after, highWater, limit i
 	if err != nil {
 		return contract.LedgerPage{}, err
 	}
+	return q.local().ledger(id, queued, after, highWater, limit)
+}
+
+func (q queueView) ledger(id string, queued time.Time, after, highWater, limit int) (contract.LedgerPage, error) {
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
 	page := contract.LedgerPage{JobID: id, Entries: []contract.LedgerEntry{}, HighWater: max(highWater, 0), Next: after}
-	err = q.db.Read(func(tx *store.Tx) error {
+	err := q.read(func(tx *store.Tx) error {
 		if highWater < 0 {
 			if err := tx.Scan(store.Ledger, "job = ? ORDER BY n DESC LIMIT 1", []any{id}, func(n string, _ []byte) error {
 				page.HighWater = int(atoi64(n))

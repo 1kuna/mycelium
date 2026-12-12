@@ -239,9 +239,13 @@ func (q *Queue) SetReceiver(ctx context.Context, project, name string, r contrac
 
 // Receiver returns a project's registered webhook receiver.
 func (q *Queue) Receiver(ctx context.Context, project, name string) (contract.Receiver, error) {
+	return q.local().receiver(project, name)
+}
+
+func (q queueView) receiver(project, name string) (contract.Receiver, error) {
 	var r contract.Receiver
 	found := false
-	err := q.db.Read(func(tx *store.Tx) (err error) {
+	err := q.read(func(tx *store.Tx) (err error) {
 		found, err = tx.Get(store.Receivers, project+"/"+name, &r)
 		return err
 	})
