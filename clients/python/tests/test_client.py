@@ -615,13 +615,14 @@ else:
 
     @classmethod
     def setUpClass(cls):
+        cli = os.environ.get("MYCE_TEST_CLI")
+        if not cli:
+            raise unittest.SkipTest("set MYCE_TEST_CLI to a prebuilt v7 myce to run the dev integration tests")
+        executable = Path(cli).resolve(strict=True)
         cls.directory = tempfile.TemporaryDirectory(prefix="myce-python-")
         cls.root = Path(cls.directory.name)
         binary = cls.root / "myce"
-        if cli := os.environ.get("MYCE_TEST_CLI"):
-            binary.symlink_to(Path(cli).resolve())
-        else:
-            subprocess.run(["go", "build", "-o", str(binary), "./v7/cmd"], cwd=ROOT, check=True, timeout=120)
+        binary.symlink_to(executable)
         cls.output = (cls.root / "dev.log").open("w+")
         # Dev exports its private endpoint to its child once every worker is ready.
         authority = cls.root / "authority"

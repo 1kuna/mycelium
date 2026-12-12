@@ -121,5 +121,12 @@ SIGINT; use it on the main thread. See the
 PYTHONPATH=clients/python/src python3 -m unittest discover -s clients/python/tests -v
 ```
 
-Tests build the v7 CLI and run against a temporary `myce dev`. Set
-`MYCE_TEST_CLI` to reuse a v7 binary you already built.
+Discovery skips the `myce dev` integration tests by default. To include
+them, point `MYCE_TEST_CLI` at a prebuilt v7 CLI. For an installed CLI, run
+
+```sh
+MYCE_TEST_CLI="$(command -v myce)" PYTHONPATH=clients/python/src python3 -m unittest discover -s clients/python/tests -v
+```
+
+The full gate and quick gates that select the Python client supply the CLI
+they build from the checkout.
