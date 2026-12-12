@@ -8,10 +8,9 @@ import (
 	"fmt"
 )
 
-// StartJournal pins every subsequent write for a migration. The marker
-// precedes the online backup and survives a process restart. Repeating this
-// call preserves the original boundary and every retained batch.
-func (d *DB) StartJournal() error {
+// Journal bookkeeping is local to the migration source. The empty ID is
+// the retained lower boundary. Named rows protect independent seed cursors.
+func (d *DB) updateJournal(fn func(*sql.Tx) error) error {
 	if d.seed {
 		return errSeed
 	}
@@ -25,7 +24,7 @@ func (d *DB) StartJournal() error {
 	if err := d.checkBase(tx); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("INSERT INTO meta(key,value) VALUES('journal_from',?) ON CONFLICT DO NOTHING", d.seq); err != nil {
+	if err := fn(tx); err != nil {
 		return err
 	}
 	if _, err := d.journaling(tx); err != nil {
@@ -34,13 +33,96 @@ func (d *DB) StartJournal() error {
 	return tx.Commit()
 }
 
+// StartJournal pins subsequent writes before the first online backup.
+// Repeating the call preserves the original boundary and all seed pins.
+func (d *DB) StartJournal() error {
+	return d.updateJournal(func(tx *sql.Tx) error {
+		_, err := tx.Exec("INSERT INTO migration_pins VALUES('',?) ON CONFLICT DO NOTHING", d.seq)
+		return err
+	})
+}
+
+// StopJournal ends an abandoned or sealed migration after its last seed
+// has been explicitly released.
+func (d *DB) StopJournal() error {
+	return d.updateJournal(func(tx *sql.Tx) error {
+		var active int
+		if err := tx.QueryRow("SELECT count(*) FROM migration_pins WHERE id<>''").Scan(&active); err != nil {
+			return err
+		}
+		if active != 0 {
+			return errors.New("store: migration still has active seeds")
+		}
+		_, err := tx.Exec("DELETE FROM migration_journal; DELETE FROM migration_pins")
+		return err
+	})
+}
+
+func (d *DB) pinSeed(id string) error {
+	if id == "" {
+		return errors.New("store: missing seed identity")
+	}
+	return d.updateJournal(func(tx *sql.Tx) error {
+		active, err := d.journaling(tx)
+		if err != nil {
+			return err
+		}
+		if !active {
+			return errors.New("store: seed requires a journal")
+		}
+		_, err = tx.Exec("INSERT INTO migration_pins VALUES(?,?)", id, d.seq)
+		return err
+	})
+}
+
+// AdvanceSeed records a verified durable apply point. Each independently
+// replaying copy needs its own unique pin. A copy may be offline indefinitely.
+func (d *DB) AdvanceSeed(id string, applied uint64) error {
+	return d.movePin(id, &applied)
+}
+
+// ReleaseSeed retires a seed that will never again need this journal.
+func (d *DB) ReleaseSeed(id string) error {
+	return d.movePin(id, nil)
+}
+
+func (d *DB) movePin(id string, applied *uint64) error {
+	if id == "" {
+		return errors.New("store: missing seed identity")
+	}
+	return d.updateJournal(func(tx *sql.Tx) error {
+		var old uint64
+		if err := tx.QueryRow("SELECT applied FROM migration_pins WHERE id=?", id).Scan(&old); err != nil {
+			return err
+		}
+		if applied == nil {
+			if _, err := tx.Exec("DELETE FROM migration_pins WHERE id=?", id); err != nil {
+				return err
+			}
+		} else {
+			if *applied < old || *applied > d.seq {
+				return errors.New("store: seed cursor outside source history")
+			}
+			if _, err := tx.Exec("UPDATE migration_pins SET applied=? WHERE id=?", *applied, id); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(`UPDATE migration_pins SET applied=coalesce(
+			(SELECT min(applied) FROM migration_pins WHERE id<>''),?) WHERE id=''`, d.seq); err != nil {
+			return err
+		}
+		_, err := tx.Exec("DELETE FROM migration_journal WHERE seq <= (SELECT applied FROM migration_pins WHERE id='')")
+		return err
+	})
+}
+
 // Read the marker inside each writer's transaction. Even a handle opened
 // before StartJournal must either capture its changes or fail the write.
 func (d *DB) journaling(tx *sql.Tx) (bool, error) {
 	var tail, current uint64
-	err := tx.QueryRow(`SELECT coalesce((SELECT max(seq) FROM migration_journal), value),
+	err := tx.QueryRow(`SELECT coalesce((SELECT max(seq) FROM migration_journal), applied),
 		coalesce((SELECT value FROM meta WHERE key='seq'),0)
-		FROM meta WHERE key='journal_from'`).Scan(&tail, &current)
+		FROM migration_pins WHERE id=''`).Scan(&tail, &current)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -63,6 +145,9 @@ func (t *Tx) journalWrite(c Commit) error {
 	}
 	op := Operation{ID: fmt.Sprintf("standalone/%d", c.Seq), Digest: sha256.Sum256(effects)}
 	b.Receipt = Receipt{Operation: op, Seq: c.Seq}
+	// The batch owns this receipt. Only externally retryable operations
+	// need a separate row that can outlive migration history.
+	b.JournalOnly = true
 	b.At = c.At.UnixNano()
 	b.Counters, err = counters(t.tx)
 	if err != nil {
@@ -70,9 +155,6 @@ func (t *Tx) journalWrite(c Commit) error {
 	}
 	data, err := b.encode()
 	if err != nil {
-		return err
-	}
-	if err := b.Receipt.save(t.tx); err != nil {
 		return err
 	}
 	return appendJournal(t.tx, c.Seq, data)

@@ -38,6 +38,7 @@ type writeBatch struct {
 	Base           uint64
 	At             int64 // Unix nanoseconds, assigned once by the writer
 	Receipt        Receipt
+	JournalOnly    bool `json:",omitzero"` // internal source identity, no client retry
 	Effects        []effect
 	Counters       map[string]int64
 }
@@ -189,8 +190,10 @@ func (d *DB) ApplyBatch(data []byte) (Receipt, error) {
 	if err := b.verify(tx); err != nil {
 		return Receipt{}, err
 	}
-	if err := b.Receipt.save(tx); err != nil {
-		return Receipt{}, err
+	if !b.JournalOnly {
+		if err := b.Receipt.save(tx); err != nil {
+			return Receipt{}, err
+		}
 	}
 	if journal {
 		if err := appendJournal(tx, b.Receipt.Seq, data); err != nil {
