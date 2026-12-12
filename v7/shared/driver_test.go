@@ -69,7 +69,7 @@ func TestDriverSchedulesAfterCommit(t *testing.T) {
 				reply, err := d.Write(ctx, term, priority, store.Operation{ID: id}, func(tx *store.Tx) ([]byte, error) {
 					order = append(order, id)
 					return []byte(id), tx.Put(store.Settings, id, true)
-				})
+				}, nil)
 				if err == nil && string(reply.Value) != id {
 					err = errors.New("wrong receipt")
 				}
@@ -140,7 +140,7 @@ func TestDriverBoundsControlBurst(t *testing.T) {
 				_, err := d.Write(t.Context(), term, Background, store.Operation{ID: id}, func(*store.Tx) ([]byte, error) {
 					turns = append(turns, reads)
 					return nil, nil
-				})
+				}, nil)
 				results <- err
 			}()
 		}
@@ -153,6 +153,117 @@ func TestDriverBoundsControlBurst(t *testing.T) {
 		}
 		if reads != readers || !slices.Equal(turns, []int{8, 16}) {
 			t.Fatalf("background turns after %v reads, total %d", turns, reads)
+		}
+	})
+}
+
+func TestDriverChargesRefusedControlTurns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := queueCluster(t)
+		d := startDriver(m.campaign())
+		m.peers[1].node = nil
+		defer d.Close()
+		term := d.LeaderTerm()
+		var order []string
+		record := func(name string) func(*store.Tx) ([]byte, error) {
+			return func(*store.Tx) ([]byte, error) {
+				order = append(order, name)
+				return nil, nil
+			}
+		}
+		results := make(chan error, 3)
+		go func() {
+			_, err := d.Read(t.Context(), term, record("first"))
+			results <- err
+		}()
+		synctest.Wait()
+		// A nil callback is refused by the owner before issuing ReadIndex.
+		// Each refusal must still spend a turn while logs are waiting.
+		refused := make(chan error, 7)
+		go func() {
+			_, err := d.Write(t.Context(), term, Background, store.Operation{ID: "logs"}, record("logs"), nil)
+			results <- err
+		}()
+		for range 7 {
+			go func() {
+				_, err := d.Read(t.Context(), term, nil)
+				refused <- err
+			}()
+		}
+		synctest.Wait()
+		go func() {
+			_, err := d.Read(t.Context(), term, record("next"))
+			results <- err
+		}()
+		drive(t, m, d)
+		for range 7 {
+			if err := <-refused; !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("expected refused control: %v", err)
+			}
+		}
+		for range 3 {
+			if err := <-results; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !slices.Equal(order, []string{"first", "logs", "next"}) {
+			t.Fatalf("refused controls skipped the budget: %v", order)
+		}
+	})
+}
+
+func TestDriverPublishesCancelledCommitOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := queueCluster(t)
+		n := m.campaign()
+		d := startDriver(n)
+		m.peers[1].node = nil
+		defer d.Close()
+		term := d.LeaderTerm()
+		op := store.Operation{ID: "publish"}
+		var published []uint64
+		publish := func(seq uint64) {
+			if seq != n.queue.Seq() || n.raw.BasicStatus().Applied >= n.queue.pending.proposal {
+				t.Error("publication outside the SQLite apply to Raft advance interval")
+			}
+			select {
+			case <-n.queue.pending.ready:
+				t.Error("replied before publication")
+			default:
+			}
+			published = append(published, seq)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := d.Write(ctx, term, Control, op, func(tx *store.Tx) ([]byte, error) {
+				return []byte("outcome"), tx.Put(store.Settings, "value", true)
+			}, publish)
+			done <- err
+		}()
+		synctest.Wait()
+		ack := m.holdReadAck()
+		if err := d.Step(ack.link.from, ack.data); err != nil {
+			t.Fatal(err)
+		}
+		if n.queue.pending.proposal == 0 || len(published) != 0 {
+			t.Fatal("expected an unpublished proposal")
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		go func() {
+			reply, err := d.Write(t.Context(), term, Control, op, neverExecute, publish)
+			if err == nil && (!reply.Replayed || string(reply.Value) != "outcome") {
+				err = errors.New("missing replayed outcome")
+			}
+			done <- err
+		}()
+		drive(t, m, d)
+		if err := <-done; err != nil || !slices.Equal(published, []uint64{2}) {
+			t.Fatalf("published sequences %v: %v", published, err)
 		}
 	})
 }
@@ -174,7 +285,7 @@ func TestDriverFencesQueuedCalls(t *testing.T) {
 				}()
 				synctest.Wait()
 				go func() {
-					_, err := d.Write(t.Context(), term, Background, store.Operation{ID: "late"}, neverExecute)
+					_, err := d.Write(t.Context(), term, Background, store.Operation{ID: "late"}, neverExecute, nil)
 					results <- err
 				}()
 				synctest.Wait()

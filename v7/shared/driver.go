@@ -139,14 +139,18 @@ func (d *Driver) Step(from uint64, data []byte) error {
 }
 
 func (d *Driver) Read(ctx context.Context, term uint64, fn func(*store.Tx) ([]byte, error)) (Reply, error) {
-	return d.submit(ctx, term, Control, nil, fn)
+	return d.submit(ctx, term, Control, nil, fn, nil)
 }
 
-func (d *Driver) Write(ctx context.Context, term uint64, priority Priority, op store.Operation, fn func(*store.Tx) ([]byte, error)) (Reply, error) {
-	return d.submit(ctx, term, priority, &op, fn)
+// Write prepares private copies in fn. On a new commit, publish installs
+// them at the applied queue sequence before Raft advances or a reply can
+// escape. It must be local and bounded. It can run after cancellation, so
+// both callbacks must own their data independently of the waiting caller.
+func (d *Driver) Write(ctx context.Context, term uint64, priority Priority, op store.Operation, fn func(*store.Tx) ([]byte, error), publish func(uint64)) (Reply, error) {
+	return d.submit(ctx, term, priority, &op, fn, publish)
 }
 
-func (d *Driver) submit(ctx context.Context, term uint64, priority Priority, op *store.Operation, fn func(*store.Tx) ([]byte, error)) (Reply, error) {
+func (d *Driver) submit(ctx context.Context, term uint64, priority Priority, op *store.Operation, fn func(*store.Tx) ([]byte, error), publish func(uint64)) (Reply, error) {
 	queue := &d.control
 	if priority == Background {
 		queue = &d.background
@@ -162,7 +166,7 @@ func (d *Driver) submit(ctx context.Context, term uint64, priority Priority, op 
 	stopped := d.node.progress.done
 	d.mu.Lock()
 	entry := queue.PushBack(func() {
-		r, err := d.node.admit(ctx, term, op, fn)
+		r, err := d.node.admit(ctx, term, op, fn, publish)
 		result <- admission{r, err}
 	})
 	d.mu.Unlock()
