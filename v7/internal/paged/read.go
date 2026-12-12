@@ -2,9 +2,9 @@ package paged
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io"
 	"strings"
@@ -209,6 +209,122 @@ func (v *View) Next(after Key) (Record, error) {
 // Copy streams the logical value. A consumer must discard partial output
 // on error, including a digest failure at the end of a record.
 func (v *View) Copy(k Key, dst io.Writer) error {
+	return v.copyValue(k, dst, nil)
+}
+
+// StringScan retains only top-level registration identifiers. Each has
+// at most 64 ASCII bytes, even when escaped as six-byte JSON sequences.
+// A bundled file can occupy arbitrarily many pages inside one string.
+type StringScan struct {
+	Offset                int64
+	Hash                  digestState
+	Depth                 uint32
+	Quoted, Escape, Value bool
+	Length                uint16
+	Token                 [2 + 6*64]byte
+	Field, Matches        uint8
+}
+
+// MatchStrings compares up to eight named string fields in a stored JSON
+// object. Bit i corresponds to fields[i]. Never expose a partial match.
+func (v *View) MatchStrings(k Key, scan *StringScan, fields ...[2]string) (uint8, bool, error) {
+	if len(fields) > 8 {
+		return 0, false, ErrBase
+	}
+	dst := stringMatcher{scan, fields}
+	if err := v.copyValue(k, &dst, scan); err != nil {
+		return 0, false, err
+	}
+	if scan.Offset != 0 {
+		return 0, false, nil
+	}
+	if scan.Quoted || scan.Depth != 0 {
+		return 0, false, ErrCorrupt
+	}
+	matches := scan.Matches
+	*scan = StringScan{}
+	return matches, true, nil
+}
+
+type stringMatcher struct {
+	*StringScan
+	fields [][2]string
+}
+
+// Rows are already encoded JSON. Skip nested objects and unselected
+// strings lexically, including escapes split across a checkpoint. Only
+// complete, bounded keys and selected values go to the JSON decoder.
+func (m *stringMatcher) Write(p []byte) (int, error) {
+	for _, ch := range p {
+		if m.Quoted {
+			if m.Depth == 1 && (!m.Value || m.Field != 0) && int(m.Length) <= len(m.Token) {
+				if int(m.Length) < len(m.Token) {
+					m.Token[m.Length] = ch
+				}
+				m.Length++ // saturate one past capacity: a prefix can never match
+			}
+			switch {
+			case m.Escape:
+				m.Escape = false
+			case ch == '\\':
+				m.Escape = true
+			case ch == '"':
+				m.Quoted = false
+				if m.Depth == 1 && m.Length > 1 {
+					if err := m.compare(); err != nil {
+						return 0, err
+					}
+				}
+			}
+			continue
+		}
+		switch ch {
+		case '{', '[':
+			m.Depth++
+		case '}', ']':
+			if m.Depth == 0 {
+				return 0, ErrCorrupt
+			}
+			m.Depth--
+		case ':', ',':
+			if m.Depth == 1 {
+				m.Value = ch == ':'
+			}
+		case '"':
+			m.Quoted = true
+			m.Length = 1
+			m.Token[0] = ch
+		}
+	}
+	return len(p), nil
+}
+
+func (m *stringMatcher) compare() error {
+	var token string
+	if int(m.Length) <= len(m.Token) {
+		if err := json.Unmarshal(m.Token[:m.Length], &token); err != nil {
+			return ErrCorrupt
+		}
+	}
+	if !m.Value {
+		m.Field = 0
+		for i, f := range m.fields {
+			if strings.EqualFold(token, f[0]) {
+				m.Field = 1 << i
+				m.Matches &^= m.Field
+			}
+		}
+		return nil
+	}
+	for i, f := range m.fields {
+		if m.Field == 1<<i && token == f[1] {
+			m.Matches |= m.Field
+		}
+	}
+	return nil
+}
+
+func (v *View) copyValue(k Key, dst io.Writer, partial *StringScan) error {
 	row := v.sql().QueryRowContext(v.ctx, `SELECT k,attr,object,size,digest FROM facts LEFT JOIN objects ON object=id
         WHERE gen=? AND k=?`, v.gen.id, k.bytes())
 	r, id, err := scan(row)
@@ -218,11 +334,23 @@ func (v *View) Copy(k Key, dst io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := v.step.charge(r.Size); err != nil {
+	var state digestState
+	var offset int64
+	end := r.Size
+	if partial != nil {
+		offset, state = partial.Offset, partial.Hash
+		if v.step != nil {
+			end = min(end, offset+v.step.pages*PageSize)
+		}
+	}
+	if err := v.step.charge(end - offset); err != nil {
 		return err
 	}
-	h := sha256.New()
-	for offset := int64(0); offset < r.Size; {
+	h, err := state.resume()
+	if err != nil {
+		return err
+	}
+	for offset < end {
 		var page []byte
 		err := v.sql().QueryRowContext(v.ctx, "SELECT data FROM pages WHERE object=? AND n=?", id, offset/PageSize).Scan(&page)
 		if err != nil {
@@ -236,6 +364,13 @@ func (v *View) Copy(k Key, dst io.Writer) error {
 			return err
 		}
 		offset += int64(len(page))
+	}
+	if partial != nil {
+		if offset < r.Size {
+			partial.Offset = offset
+			return partial.Hash.save(h)
+		}
+		partial.Offset = 0
 	}
 	if r.Digest != [32]byte(h.Sum(nil)) {
 		return ErrCorrupt

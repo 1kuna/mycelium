@@ -190,27 +190,31 @@ func PagedGet(v *paged.View, table, id string, dst io.Writer) (bool, error) {
 	return true, CopyColumn(v, table, row, "data", dst)
 }
 
-// NextData visits a single keyed row, including legacy registrations in
-// source rowid order. The cursor always points past the entire prior row.
-func NextData(v *paged.View, table string, after *paged.Key, dst io.Writer) (bool, error) {
+// MatchNext scans one registration in source rowid order. Leave After on
+// the prior row until the entire value has passed its digest check.
+func MatchNext(v *paged.View, table string, c *paged.Cursor, fields ...[2]string) (matches uint8, more bool, err error) {
 	first := columnKey(table, math.MinInt64, 0)
-	key := *after
+	key := c.After
 	if key == (paged.Key{}) {
 		key = first
 	}
 	r, err := v.Seek(key)
 	if err == io.EOF || err == nil && (r.Space != first.Space || r.Owner != first.Owner) {
-		return false, nil
+		return 0, false, nil
 	}
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
 	if r.Ordinal != 0 {
-		return false, paged.ErrCorrupt
+		return 0, false, paged.ErrCorrupt
 	}
-	*after = r.Key
-	after.Ordinal = math.MaxUint64
-	return true, CopyColumn(v, table, int64(r.Seq^signBit), "data", dst)
+	data := columnKey(table, int64(r.Seq^signBit), slices.Index(sourceColumns(table), "data"))
+	matches, done, err := v.MatchStrings(data, &c.Scan, fields...)
+	if done {
+		c.After = r.Key
+		c.After.Ordinal = math.MaxUint64
+	}
+	return matches, true, err
 }
 
 func (t *PagedTx) Delete(table, id string) error {

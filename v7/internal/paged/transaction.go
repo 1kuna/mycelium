@@ -33,6 +33,7 @@ type Seal struct {
 type Cursor struct {
 	Phase, Ordinal, Change uint64
 	After                  Key
+	Scan                   StringScan
 }
 
 type statements interface {

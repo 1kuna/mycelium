@@ -234,13 +234,12 @@ func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 	case command.SetReceiver:
 		r := a.value.(contract.Receiver)
 		r.Registration = derivedID(f.Seed, "receiver", 0)
-		var old contract.Receiver
-		more, err := nextRegistration(v, c, store.Receivers, &old)
+		matches, more, err := store.MatchNext(v, store.Receivers, c, [2]string{"registration", r.Registration})
 		if err != nil {
 			return false, err
 		}
 		if more {
-			if old.Registration == r.Registration {
+			if matches != 0 {
 				return false, command.ErrConflict
 			}
 			return false, nil
@@ -254,31 +253,39 @@ func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 	return false, command.ErrFormat
 }
 
-func nextRegistration(v *paged.View, c *paged.Cursor, table string, out any) (bool, error) {
-	var raw bytes.Buffer
-	more, err := store.NextData(v, table, &c.After, &raw)
-	if err != nil || !more {
-		return false, err
-	}
-	return true, json.Unmarshal(raw.Bytes(), out)
-}
-
 func (a *adminCommand) register(v *paged.View, t *store.PagedTx, c *paged.Cursor, f command.Facts) (bool, error) {
 	x := a.value.(contract.Extension)
-	if c.Phase == 1 {
-		var old struct{ Name, Version, Digest string }
-		more, err := nextRegistration(v, c, store.Extensions, &old)
+	const (
+		scan      = 1
+		files     = 2
+		duplicate = 3
+	)
+	if c.Phase == duplicate {
+		// The final scan may have spent the entire page budget. Finish
+		// the receipt-only transaction in a fresh step.
+		return true, nil
+	}
+	if c.Phase == scan {
+		const (
+			name = 1 << iota
+			version
+			digest
+		)
+		matches, more, err := store.MatchNext(v, store.Extensions, c, [2]string{"name", x.Name}, [2]string{"version", x.Version}, [2]string{"digest", x.Digest})
 		if err != nil {
 			return false, err
 		}
 		if !more {
-			c.Phase++
+			c.Phase = files
 			return false, nil
 		}
-		if old.Name == x.Name && old.Version == x.Version && old.Digest != x.Digest {
+		if matches == name|version {
 			return false, command.ErrConflict
 		}
-		return old.Digest == x.Digest, nil
+		if matches&digest != 0 {
+			c.Phase = duplicate
+		}
+		return false, nil
 	}
 	if c.Ordinal < uint64(len(a.files)) {
 		ref := a.files[c.Ordinal]

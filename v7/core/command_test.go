@@ -242,6 +242,69 @@ variants:
 		t.Fatal(err)
 	}
 
+	t.Run("migrated bundled lock", func(t *testing.T) {
+		ctx := t.Context()
+		// The standalone row includes four expanded recipes and is larger
+		// than an executor step even for the next tiny registration.
+		migrated, _, _ := migrateCommands(t, e)
+		var legacy bytes.Buffer
+		if err := migrated.data.Read(ctx, func(v *paged.View) error {
+			_, err := store.PagedGet(v, store.Extensions, got.Digest, &legacy)
+			return err
+		}); err != nil || legacy.Len() <= 64*paged.PageSize {
+			t.Fatalf("legacy row: %d bytes, %v", legacy.Len(), err)
+		}
+		tiny := contract.Extension{Files: map[string][]byte{"extension.yaml": []byte("name: tiny\nversion: '1'\npurpose: test\nplatforms: [cpu]\nrun: [tiny]\n")}}
+		input, wire := captureAdmin(t, command.Request{Op: command.AddExtension}, tiny)
+		t.Logf("migrated %d bytes before %d-byte registration", legacy.Len(), len(wire))
+		register := func(input command.Input, src io.Reader) {
+			t.Helper()
+			x, _, err := migrated.begin(ctx, input, src, testChoices(migrated), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := x.publish(ctx, input, finishCommand(t, x)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		register(input, bytes.NewReader(wire))
+		register(in, io.NewSectionReader(spool, 0, command.MaxBody))
+		want, err := environment.Register(tiny)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := migrated.data.Read(ctx, func(v *paged.View) error {
+			var row store.RegisteredExtension
+			ok, err := pagedRow(v, store.Extensions, want.Digest, &row)
+			if err != nil || !ok || row.Name != want.Name {
+				t.Fatalf("missing new registration: %v", err)
+			}
+			var after bytes.Buffer
+			if _, err := store.PagedGet(v, store.Extensions, got.Digest, &after); err != nil || !bytes.Equal(legacy.Bytes(), after.Bytes()) {
+				t.Fatalf("duplicate rewrote original registration: %v", err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// The same name and version with different contents must still conflict.
+		tiny.Files["extension.yaml"] = bytes.ReplaceAll(tiny.Files["extension.yaml"], []byte("tiny"), []byte("demo"))
+		input, wire = captureAdmin(t, command.Request{Op: command.AddExtension}, tiny)
+		x, _, err := migrated.begin(ctx, input, bytes.NewReader(wire), testChoices(migrated), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for {
+			_, done, err := x.step(ctx)
+			if err != nil || done {
+				if !errors.Is(err, command.ErrConflict) || migrated.data.Current() != x.binding.Base {
+					t.Fatalf("version conflict: %v", err)
+				}
+				break
+			}
+		}
+	})
 }
 
 // The only constructor for the command path. Upgraded members have a
@@ -623,15 +686,14 @@ func runAdminHistory(t *testing.T, dir string, upgrade bool) {
 	}
 }
 
-func TestCommandStandaloneHistory(t *testing.T) {
+func migrateCommands(t *testing.T, source *env) (*executor, *store.Journal, *store.DB) {
+	t.Helper()
 	ctx := t.Context()
-	source := newEnv(t)
-	source.q.cfg.Register = environment.Register
 	j, err := source.q.db.StartJournal()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer j.Close()
+	t.Cleanup(func() { j.Close() })
 	dir := t.TempDir()
 	paths := memberfs.Paths{Queue: filepath.Join(dir, "queue.db"), Log: filepath.Join(dir, "log.db")}
 	if _, err := j.BackupSeed(ctx, paths); err != nil {
@@ -641,11 +703,19 @@ func TestCommandStandaloneHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer seed.Close()
+	t.Cleanup(func() { seed.Close() })
 	replica := testExecutor(t, t.TempDir(), false)
 	if err := seed.ConvertSeed(ctx, replica.data); err != nil {
 		t.Fatal(err)
 	}
+	return replica, j, seed
+}
+
+func TestCommandStandaloneHistory(t *testing.T) {
+	ctx := t.Context()
+	source := newEnv(t)
+	source.q.cfg.Register = environment.Register
+	replica, j, seed := migrateCommands(t, source)
 	ref := testExecutor(t, t.TempDir(), false)
 	digest := func(s *paged.Store) [32]byte {
 		var sum [32]byte
@@ -686,7 +756,7 @@ func TestCommandStandaloneHistory(t *testing.T) {
 	setting := command.Request{Op: command.SetSetting, First: "example"}
 	apply(setting, true, source.q.SetSetting(ctx, setting.First, []byte("true")))
 	rev := uint64(0)
-	_, err = source.q.SetPolicy(ctx, []byte(DefaultPolicy), rev)
+	_, err := source.q.SetPolicy(ctx, []byte(DefaultPolicy), rev)
 	apply(command.Request{Op: command.SetPolicy}, contract.PolicyUpdate{ExpectedRevision: &rev, YAML: DefaultPolicy}, err)
 	ext := contract.Extension{Files: map[string][]byte{"extension.yaml": []byte("name: demo\nversion: '1'\npurpose: test\nplatforms: [cpu]\nrun: [demo]\n")}}
 	_, err = source.q.AddExtension(ctx, ext)
