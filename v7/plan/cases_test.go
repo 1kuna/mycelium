@@ -435,6 +435,7 @@ func TestScarceHostYield(t *testing.T) {
 	gpu, cpu := node("gpu", 8, 64, card{"cuda:0", "cuda", 24}), node("cpu", 8, 64)
 	portable := cpuJob("portable", 8, 8)
 	portable.Resumable = true
+	portable.Queued = t0.Add(-2 * time.Hour)
 	run(&gpu, &portable, t0.Add(-time.Hour))
 	gpu.Running[0].LastSave = t0.Add(-time.Minute)
 	other := cpuJob("other", 8, 8) // keeps the cpu machine busy so portable can't simply be preferred there
@@ -446,6 +447,62 @@ func TestScarceHostYield(t *testing.T) {
 	}
 	if r := p.Reasons["j"]; r.Code != contract.ReasonReleasing || r.Machine != "gpu" {
 		t.Fatalf("reason %+v", r)
+	}
+
+	// After exact release the older job still ranks first. Starting it
+	// back on the same machine would order another yield next pass.
+	requeued := portable
+	requeued.State, requeued.Running = contract.StateQueued, nil
+	requeued.PlannedStops, requeued.LastPlannedStop, requeued.YieldTo = 1, t0, p.Stops[0].For
+	free := node("gpu", 8, 64, card{"cuda:0", "cuda", 24})
+	p = planChecked(t, snapshot([]contract.MachineView{free, cpu}, requeued, other, j))
+	if work := startOf(p, j.ID); work == nil || work.Machine != free.ID || startOf(p, portable.ID) != nil {
+		t.Errorf("the older job took back the host it yielded: %+v", p.Starts)
+	}
+	unrelated := requeued
+	unrelated.YieldTo = "another-job"
+	p = planChecked(t, snapshot([]contract.MachineView{free, cpu}, unrelated, other, j))
+	if st := startOf(p, portable.ID); st == nil || st.Machine != free.ID {
+		t.Errorf("an unrelated stop changed the rank order: %+v", p.Starts)
+	}
+	// A fresh reading can leave enough room for both, or the waiter
+	// can be blocked independently. In either case use the free cores.
+	roomy := node("gpu", 12, 64, card{"cuda:0", "cuda", 24})
+	p = planChecked(t, snapshot([]contract.MachineView{roomy, cpu}, requeued, other, j))
+	if len(p.Starts) != 2 {
+		t.Errorf("yield prevented concurrent starts: %+v", p.Starts)
+	}
+	blocked := j
+	blocked.EnvironmentHeadroomUntil = map[string]time.Time{free.ID: t0.Add(time.Minute)}
+	p = planChecked(t, snapshot([]contract.MachineView{free, cpu}, requeued, other, blocked))
+	if st := startOf(p, portable.ID); st == nil || st.Machine != free.ID {
+		t.Errorf("a retry held usable room: %+v", p.Starts)
+	}
+
+	// The peer supports the backend, but its card cannot hold j. It can
+	// take the portable CPU work, so the large card is still scarce.
+	small := node("small", 8, 64, card{"cuda:0", "cuda", 4})
+	p = planChecked(t, snapshot([]contract.MachineView{gpu, small}, portable, j))
+	if len(p.Stops) != 1 || p.Stops[0].Ref.Job != portable.ID || p.Stops[0].Cause != contract.StopYield {
+		t.Errorf("the only large card stayed blocked: stops %+v, reason %+v", p.Stops, p.Reasons[j.ID])
+	}
+	j.EnvironmentHeadroomUntil = map[string]time.Time{small.ID: t0.Add(time.Minute)}
+	p = planChecked(t, snapshot([]contract.MachineView{gpu, small}, portable, j))
+	if len(p.Stops) != 1 || p.Stops[0].Cause != contract.StopYield {
+		t.Errorf("a retry made the undersized card look capable: %+v", p.Reasons[j.ID])
+	}
+	p = planChecked(t, snapshot([]contract.MachineView{free, small}, requeued, j))
+	work, moved := startOf(p, j.ID), startOf(p, portable.ID)
+	if work == nil || work.Machine != free.ID || moved == nil || moved.Machine != small.ID {
+		t.Errorf("expected both machines to run after release: %+v", p.Starts)
+	}
+
+	// A matching platform alone is not a destination for the displaced job.
+	for _, peer := range []contract.MachineView{node("few-cores", 4, 64), node("little-ram", 8, 4)} {
+		p = planChecked(t, snapshot([]contract.MachineView{gpu, peer}, portable, j))
+		if len(p.Stops) != 0 || p.Reasons[j.ID].Code != contract.ReasonWaitingForRoom {
+			t.Errorf("moved work that cannot fit on %s: stops %+v, reason %+v", peer.ID, p.Stops, p.Reasons[j.ID])
+		}
 	}
 }
 
@@ -609,11 +666,28 @@ func TestCheckCatchesBrokenPlans(t *testing.T) {
 func TestInteractiveHostLendsOnlyItsSlice(t *testing.T) {
 	m := node("shared", 16, 64)
 	m.Role, m.Inventory.Role, m.Inventory.SliceCores = "interactive", "interactive", 3
-	if s := startOf(planChecked(t, snapshot([]contract.MachineView{m}, cpuJob("big", 4, 2))), "big"); s != nil {
-		t.Fatalf("start %+v beyond the 3-core slice", s)
+	big := cpuJob("big", 4, 2)
+	p := planChecked(t, snapshot([]contract.MachineView{m}, big))
+	if r := p.Reasons[big.ID]; len(p.Starts) != 0 || r.Code != contract.ReasonCantRunAnywhere || !strings.Contains(r.Detail, "cores") {
+		t.Fatalf("a 4-core job cannot fit a 3-core slice: %+v", p)
 	}
 	if s := startOf(planChecked(t, snapshot([]contract.MachineView{m}, cpuJob("small", 2, 2))), "small"); s == nil {
 		t.Fatal("a job within the slice did not start")
+	}
+	busy := cpuJob("busy", 1, 2)
+	run(&m, &busy, t0.Add(-time.Minute))
+	within := cpuJob("within", 3, 2)
+	p = planChecked(t, snapshot([]contract.MachineView{m}, busy, within))
+	if r := p.Reasons[within.ID]; len(p.Starts) != 0 || r.Code != contract.ReasonWaitingForRoom {
+		t.Fatalf("a job that fits the full slice should wait for release: %+v", p)
+	}
+	// An admitted job can outgrow the slice as its actual use is learned.
+	within.Estimates = map[contract.RouteKey]contract.Estimate{
+		{Machine: m.ID}: {Cores: 3.5, PeakHost: 2 * gb},
+	}
+	p = planChecked(t, snapshot([]contract.MachineView{m}, busy, within))
+	if r := p.Reasons[within.ID]; r.Code != contract.ReasonCantRunAnywhere {
+		t.Fatalf("releasing the busy core cannot supply 3.5 cores: %+v", r)
 	}
 }
 

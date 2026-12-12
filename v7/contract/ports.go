@@ -260,9 +260,27 @@ type Staged struct {
 // above the disk floor (MY-58).
 type Sweeper interface {
 	Register(e Evictable)
-	Need(ctx context.Context, path string, bytes uint64) error // path: any path on the volume
-	Trim(ctx context.Context, path string, all bool) error     // restore cache headroom, or reclaim all idle entries
-	SetNeeded(needed map[string]string)                        // CheckinReply.Needed: protected cache keys
+	Need(ctx context.Context, path string, bytes uint64) (DiskReservation, error) // volume-wide hold
+	Reserve(ctx context.Context, writes ...DiskWrite) (DiskReservation, error)
+	Trim(ctx context.Context, path string, all bool) error // restore cache headroom, or reclaim all idle entries
+	SetNeeded(needed map[string]string)                    // CheckinReply.Needed: protected cache keys
+}
+
+// DiskReservation holds the pending writes against the floor until release.
+type DiskReservation interface {
+	// Allocate converts part of a private target's hold into physical space.
+	// The callback runs with admissions paused and returns true only if
+	// those bytes are physically allocated. Keep any remainder until cleanup.
+	Allocate(path string, bytes uint64, allocate func() (bool, error)) (bool, error)
+	Release()
+}
+
+// DiskWrite reserves space for a new private file or directory tree.
+// Targets in one reservation share a volume.
+type DiskWrite struct {
+	Path    string
+	Bytes   uint64
+	NoEvict bool // startup admission may only use currently free space
 }
 
 type Evictable interface {

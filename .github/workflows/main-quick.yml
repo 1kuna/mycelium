@@ -47,6 +47,26 @@ jobs:
           python3 scripts/check-doc-links.py
           CHECKS
 
+  build-volume:
+    if: github.repository == '1kuna/mycelium'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+      - name: Exercise real bounded build volumes outside restricted jobs
+        env:
+          MYCE_TEST_REQUIRE_FUSE: "1"
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y fuse2fs fuse3 e2fsprogs
+          go test -v -race -count=1 ./v7/env -run '^Test(BuildVolumeAllowsGitPackCreation|IsolatedStagingCannotExceedDiskBudget|IsolatedBuildStatusRejectsSandboxLaunchFailure|IsolatedBuildPreserves(Verification|Publication)Cancellation)$'
+
   windows:
     name: windows-${{ matrix.check }}
     strategy:

@@ -18,6 +18,14 @@ func Usage(path string) (free, total uint64, err error) {
 	return uint64(st.Bavail) * uint64(st.Bsize), uint64(st.Blocks) * uint64(st.Bsize), nil
 }
 
+func AllocationBlockSize(path string) (uint64, error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(path, &st); err != nil {
+		return 0, err
+	}
+	return uint64(st.Bsize), nil
+}
+
 func Volume(path string) (string, error) {
 	id, _, err := VolumeState(path)
 	return id, err
@@ -38,4 +46,13 @@ func Device(path string) (uint64, error) {
 		return 0, err
 	}
 	return uint64(info.Sys().(*syscall.Stat_t).Dev), nil
+}
+
+// hasAllocatedBlocks verifies physical blocks instead of the logical length.
+func hasAllocatedBlocks(file *os.File, size int64) (bool, error) {
+	info, err := file.Stat()
+	if err != nil {
+		return false, err
+	}
+	return info.Sys().(*syscall.Stat_t).Blocks*512 >= size, nil
 }

@@ -15,6 +15,7 @@ import (
 
 	"mycelium/v7/confine"
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 // Publisher runs beside one resumable attempt: it restores the newest
@@ -242,7 +243,7 @@ func (p *publisher) put(ctx context.Context, name string) (contract.FileRef, err
 // acknowledge records generation gen as accepted and retires the
 // generations below it.
 func (p *publisher) acknowledge(gen int64, markerRef contract.FileRef) error {
-	data, _ := json.Marshal(acceptedRecord{Protocol: contract.CheckpointProtocolFiles, Generation: gen, Marker: markerRef})
+	data := acceptedMarker(gen, markerRef)
 	if err := writeAtomicAt(filepath.Join(p.dir, contract.CheckpointAccepted), data, time.Time{}, checkpointStatusMode); err != nil {
 		return err
 	}
@@ -285,6 +286,43 @@ func generationNumber(name string) (int64, bool) {
 		return 0, false
 	}
 	return n, true
+}
+
+// RestoreDiskBytes budgets the generation's files and both atomic markers.
+func RestoreDiskBytes(dir string, l contract.Launch) (uint64, error) {
+	if !l.Resumable || l.Resume == nil {
+		return 0, nil
+	}
+	budget, err := localfs.NewWriteBudget(dir)
+	if err != nil {
+		return 0, err
+	}
+	for name, ref := range l.Resume.Files {
+		if err := budget.Add(name, uint64(max(ref.SizeBytes, 0))); err != nil {
+			return 0, err
+		}
+	}
+	data, ref := restoreMarker(l)
+	if err := budget.Add(contract.CheckpointMarker, uint64(len(data))); err != nil {
+		return 0, err
+	}
+	if err := budget.Add(contract.CheckpointAccepted, uint64(len(acceptedMarker(l.Resume.Generation, ref)))); err != nil {
+		return 0, err
+	}
+	return budget.Bytes, nil
+}
+
+func restoreMarker(l contract.Launch) ([]byte, contract.FileRef) {
+	var m marker
+	m.Protocol = contract.CheckpointProtocolFiles
+	m.Body.Generation, m.Body.Files, m.Body.SaveSeconds = l.Resume.Generation, l.Resume.Files, l.SaveTime.Seconds()
+	data, _ := json.Marshal(m)
+	return data, contract.FileRef{SHA256: sha256Hex(data), SizeBytes: int64(len(data))}
+}
+
+func acceptedMarker(generation int64, ref contract.FileRef) []byte {
+	data, _ := json.Marshal(acceptedRecord{Protocol: contract.CheckpointProtocolFiles, Generation: generation, Marker: ref})
+	return data
 }
 
 // Restore places l.Resume in dir. Files already present with matching bytes
@@ -331,12 +369,9 @@ func (p *publisher) Restore(ctx context.Context, l contract.Launch) error {
 	if len(findings) > 0 {
 		return errors.Join(findings...)
 	}
-	var m marker
-	m.Protocol = contract.CheckpointProtocolFiles
-	m.Body.Generation, m.Body.Files, m.Body.SaveSeconds = cp.Generation, cp.Files, l.SaveTime.Seconds()
-	data, _ := json.Marshal(m)
+	data, markerRef := restoreMarker(l)
 	if err := writeAtomic(filepath.Join(dir, contract.CheckpointMarker), data); err != nil {
 		return err
 	}
-	return p.acknowledge(cp.Generation, contract.FileRef{SHA256: sha256Hex(data), SizeBytes: int64(len(data))})
+	return p.acknowledge(cp.Generation, markerRef)
 }
