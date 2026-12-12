@@ -53,6 +53,63 @@ func TestCanceledIsolatedStepPreservesUnsettledCustody(t *testing.T) {
 	}
 }
 
+type exitingInstallerRunner struct {
+	contract.Runner
+	cancel context.CancelFunc
+	exit   contract.Exit
+}
+
+type exitingInstaller struct {
+	stalledBuildStep
+	exit contract.Exit
+}
+
+func (p exitingInstaller) Kill() error {
+	p.done <- p.exit
+	return nil
+}
+
+func (p exitingInstaller) Reading() (contract.AttemptReading, error) {
+	return contract.AttemptReading{}, nil
+}
+
+func (r exitingInstallerRunner) Start(_ context.Context, spec contract.ProcessSpec) (contract.Process, error) {
+	_, _ = spec.Logs.Write([]byte("hash mismatch"))
+	r.cancel()
+	return exitingInstaller{stalledBuildStep: stalledBuildStep{done: make(chan contract.Exit, 1)}, exit: r.exit}, nil
+}
+
+func TestIsolatedInstallerExitSurvivesCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		exit contract.Exit
+		hash bool
+	}{
+		{name: "recorded command exit", exit: contract.Exit{Code: 1}, hash: true},
+		{name: "signaled", exit: contract.Exit{Code: 137, Signaled: true}},
+		{name: "OOM", exit: contract.Exit{Code: 1, OOM: true}},
+		{name: "runtime exit", exit: contract.Exit{Code: 1, Cause: &contract.Cause{Code: contract.CauseExitUnknown}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stage := t.TempDir()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c := newCacheAt(stage, nil, exitingInstallerRunner{cancel: cancel, exit: tc.exit}, nil)
+			_, err := c.runIsolatedBuildStep(ctx, stage, stage, "uv", []string{"uv"}, nil, contract.EnvRequest{})
+			if !tc.hash {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("a stopped build must surface cancellation: %v", err)
+				}
+				return
+			}
+			var cause *contract.CauseError
+			if !errors.As(err, &cause) || cause.Cause.Code != contract.CauseEnvironmentBuildFailed || cause.Cause.DetailCode != contract.BuildDiagnosticHashMismatch {
+				t.Fatalf("the installer exited with a bad hash before stopping: %v", err)
+			}
+		})
+	}
+}
+
 func sourceLockFixture(t *testing.T, kind string) contract.EnvironmentRecipe {
 	t.Helper()
 	r := contract.EnvironmentRecipe{Backend: "uv", LockFile: "uv.lock", Python: "3.12", Files: map[string][]byte{}}

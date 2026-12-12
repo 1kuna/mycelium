@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net/url"
 	"os"
 	"os/exec"
@@ -232,6 +233,13 @@ func frozenUVLock(r contract.EnvironmentRecipe) (bool, error) {
 // buildIsolated uses the same per-key lease and atomic publication as a wheel
 // image. The supervisor's plan and custody never sit in the writable subtree.
 func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs io.Writer) (_ marker, err error) {
+	// Classify after cleanup. A killed helper may report only its signal,
+	// while a recorded installer exit still describes a completed failure.
+	defer func() {
+		if canceled := ctx.Err(); canceled != nil && !IsInstallerExit(err) {
+			err = canceled
+		}
+	}()
 	r := req.Recipe
 	public, err := imageRecipeScope(r)
 	if err != nil {
@@ -246,8 +254,17 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticMissingTool, err)
 	}
 	defer func() {
-		if !errors.Is(err, errBuildStepStillRunning) {
-			err = errors.Join(err, removeBuildStage(stage))
+		if errors.Is(err, errBuildStepStillRunning) {
+			return
+		}
+		// A fresh, bounded detach can finish cleanup after cancellation
+		// interrupted the publication detach.
+		if cleanup := removeBuildStage(stage); cleanup != nil {
+			if ctx.Err() != nil {
+				log.Printf("worker: isolated environment %s: staging cleanup deferred: %.1024q", short(r.Key), cleanup.Error())
+			} else {
+				err = errors.Join(err, cleanup)
+			}
 		}
 	}()
 	volume, err := mountBuildVolume(ctx, stage, c.stagingBytes)
@@ -316,10 +333,10 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		return marker{}, err
 	}
 	// Check names and file types before any privileged read of a build result.
-	if err := validateIsolatedTree(ctx, image); err != nil {
-		return marker{}, isolatedBuildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, err)
+	if err = validateIsolatedTree(ctx, image); err == nil {
+		err = checkWheelRecords(ctx, image, m)
 	}
-	if err := checkWheelRecords(ctx, image, m); err != nil {
+	if err != nil {
 		return marker{}, isolatedBuildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, err)
 	}
 	dst := c.envDir(r.Key)
@@ -340,6 +357,9 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		return marker{}, err
 	}
 	if err := detachBuildVolume(ctx, stage); err != nil {
+		if canceled := ctx.Err(); canceled != nil {
+			return marker{}, canceled
+		}
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 	}
 	if err := relocatePython(ctx, publish, image, dst, overwrite); err != nil {
@@ -418,7 +438,7 @@ func (c *Cache) runIsolatedBuildStep(ctx context.Context, stage, work, uv string
 		Background: req.BackgroundRAM > 0, MemoryLimit: req.BackgroundRAM, Logs: &output,
 	}
 	reading, err := c.runStep(ctx, spec, filepath.Join(stage, stepFile))
-	if err == nil || ctx.Err() != nil {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return reading, err
 	}
 	return reading, isolatedInstallerFailure(err, output)

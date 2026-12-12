@@ -799,7 +799,7 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 	if !hasRAM {
 		w.owners.paired = false
 	}
-	w.checkPreparation(s)
+	w.checkPreparation(s, hasRAM)
 	if w.memoryRule(s) {
 		w.poke()
 	}
