@@ -125,9 +125,17 @@ func expectedRun(j *contract.JobView, e contract.Estimate) time.Duration {
 	return e.Duration
 }
 
+func (p *pass) routes(j *job) []*route {
+	routes := p.placementRoutes(j)
+	if j.v.YieldTo != "" {
+		p.honorYield(routes, p.jobs[j.v.YieldTo])
+	}
+	return routes
+}
+
 // Only real placement needs a forecast. Openings and advice ask whether
 // a route can start now, including all higher-ranked fences.
-func (p *pass) routes(j *job) []*route {
+func (p *pass) placementRoutes(j *job) []*route {
 	out := make([]*route, 0, len(p.machines)*len(j.v.Variants))
 	for _, m := range p.machines {
 		for vi := range j.v.Variants {
@@ -159,6 +167,18 @@ func (r *route) sizeHost() {
 }
 
 func (p *pass) variantNow(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate) *route {
+	r := p.eligibleRoute(j, vi, m, v, e)
+	if !r.open() {
+		return r
+	}
+	if cards, ok := m.fit(r, nil); ok {
+		r.fits, r.devices, r.start, r.known = true, cards, p.now, true
+		r.fence, r.backfill = p.fenceOf(r, nil)
+	}
+	return r
+}
+
+func (p *pass) eligibleRoute(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate) *route {
 	if v.Environment != nil || len(v.SidecarEnvironments) != 0 {
 		selected := v.ForInventory(m.v.Inventory)
 		v = &selected
@@ -185,6 +205,12 @@ func (p *pass) variantNow(j *job, vi int, m *machine, v *contract.Variant, e con
 	if r.ruled != "" {
 		return r
 	}
+	// A temporary block must not hide a permanent device mismatch.
+	if v.Cards > 0 {
+		if r.ruled = r.sizeDevices(); r.ruled != "" {
+			return r
+		}
+	}
 	if until := j.v.EnvironmentHeadroomUntil[m.v.ID]; p.now.Before(until) {
 		reason := p.reason(contract.ReasonRetrying, m.v.ID, &until, "the worker could not prepare or launch the job")
 		reason.Clears = "the worker's retry delay expires"
@@ -200,9 +226,6 @@ func (p *pass) variantNow(j *job, vi int, m *machine, v *contract.Variant, e con
 	}
 	r.missing = v.MissingBeforeGrant(j.v.Ephemeral, m.v, m.v.Ready)
 	if v.Cards > 0 {
-		if r.ruled = r.sizeDevices(); r.ruled != "" {
-			return r
-		}
 		var off string
 		live := 0
 		for _, d := range r.cands {
@@ -247,11 +270,11 @@ func (p *pass) variantNow(j *job, vi int, m *machine, v *contract.Variant, e con
 		return r
 	}
 	r.prepare = !contract.Prepared(*v, m.v.Ready)
-	if cards, ok := m.fit(r, nil); ok {
-		r.fits, r.devices, r.start, r.known = true, cards, p.now, true
-		r.fence, r.backfill = p.fenceOf(r, nil)
-	}
 	return r
+}
+
+func (p *pass) releasable(r *route) gone {
+	return func(h *holder) bool { return !h.unconfirmedCustody() && !p.immovableInteractive(r, h) }
 }
 
 // forecast finds the first opening for a route that lacks room now.
@@ -259,7 +282,7 @@ func (p *pass) forecast(r *route) {
 	m := r.m
 	var g gone
 	if r.start, r.devices, g, r.known = p.earliest(r); !r.known {
-		nonInteractive := func(h *holder) bool { return !h.unconfirmedCustody() && !p.immovableInteractive(r, h) }
+		nonInteractive := p.releasable(r)
 		cards, reach := m.fit(r, nonInteractive)
 		if !reach {
 			if r.block = p.custodyBlock(r, nonInteractive); r.block != nil {
