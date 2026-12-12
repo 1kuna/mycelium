@@ -174,10 +174,26 @@ variants:
 				t.Fatal(err)
 			}
 			id := job.ID
+			var settledReason string
 			h.until(func() bool {
-				job, err = q.Job(h.ctx, id)
-				return err != nil || job.ExecutionCause != nil || job.State.Terminal()
+				var page contract.LedgerPage
+				page, err = q.Ledger(h.ctx, id, 0, -1, 100)
+				if err != nil {
+					return true
+				}
+				for _, entry := range page.Entries {
+					state := contract.JobState(entry.State)
+					if entry.Attempt == 1 && (state == contract.StateQueued || state.Terminal()) {
+						settledReason = entry.Reason
+						return true
+					}
+				}
+				return false
 			}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			job, err = q.Job(h.ctx, id)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -200,9 +216,9 @@ variants:
 			}
 			if job.State != contract.StateQueued || job.ExecutionCause == nil ||
 				job.ExecutionCause.Code != contract.CauseEnvironmentNotReady || job.Starts != 0 ||
-				job.Losses != 0 || job.InfrastructureRetries != 0 || failedCheck {
-				t.Fatalf("copy mount failure: state=%s cause=%+v starts=%d losses=%d retries=%d ready=%v",
-					job.State, job.ExecutionCause, job.Starts, job.Losses, job.InfrastructureRetries, ready)
+				job.Losses != 0 || job.InfrastructureRetries != 0 || failedCheck || strings.Contains(settledReason, "launcher_failed") {
+				t.Fatalf("copy mount failure: state=%s cause=%+v starts=%d losses=%d retries=%d ready=%v ledger=%q",
+					job.State, job.ExecutionCause, job.Starts, job.Losses, job.InfrastructureRetries, ready, settledReason)
 			}
 
 			// Even if the worker recovers view capability immediately, the
