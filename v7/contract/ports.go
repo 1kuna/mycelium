@@ -346,6 +346,9 @@ type ProcessSpec struct {
 	// the tree's supervisor exists and before any job process runs; the job
 	// runs only after it returns nil, and an error ends the tree and Start.
 	Record func(Custody) error `json:"-"`
+	// Observe makes a suspended local supervisor available to the memory
+	// sampler before Record. It conveys no authority to run the command.
+	Observe func(Process) `json:"-"`
 }
 
 // OverlayStage selects a one-use attachment of the attempt's environment view.
@@ -444,9 +447,6 @@ type Prober interface {
 	// MemoryPeriod while an attempt runs beside a pool the kernel doesn't
 	// contain.
 	Memory(ctx context.Context, attempts []Process) (Sample, error)
-	// LaunchRAM pairs current attempt footprints with a final host RAM
-	// reading, without waiting for device availability after that reading.
-	LaunchRAM(ctx context.Context, attempts []Process) (Sample, error)
 	Signals() <-chan HostSignal
 	// AllowSleep lets an announced sleep proceed once the worker has sent
 	// its notice (macOS holds sleep up to 30 s for it).
@@ -497,11 +497,11 @@ type EnvRequest struct {
 	Recipe                  EnvironmentRecipe
 	Target                  ExecutionTarget
 	Extension               *Extension
-	Check                   bool                // run the variant's check (qualification) after building
-	Recheck                 bool                // run the check even when a passed one is recorded (an extension check job)
-	CheckTimeout            time.Duration       // bounds the check command itself; 0 = none
-	QualificationRoot       string              // attempt-owned work and custody for a supervised check
-	AdmitStep               func(Custody) error // after step custody, before the supervisor releases the command
+	Check                   bool                      // run the variant's check (qualification) after building
+	Recheck                 bool                      // run the check even when a passed one is recorded (an extension check job)
+	CheckTimeout            time.Duration             // bounds the check command itself; 0 = none
+	QualificationRoot       string                    // attempt-owned work and custody for a supervised check
+	PrepareStep             func(*ProcessSpec) func() // install release checks and return cleanup for this step
 	OOMScoreAdj             int
 	Devices                 []Device // only these cards (#2832)
 	HostFingerprint         string   // a CPU variant's check requalifies when it changes

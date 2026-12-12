@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -90,6 +91,66 @@ func TestLeaderPlanPublication(t *testing.T) {
 		v.tickQueue(l)
 		v.offer(l, 5, contract.AttemptRef{Job: job.ID, Attempt: 2})
 	})
+}
+
+func TestLeaderReservationRecovery(t *testing.T) {
+	for _, stale := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			e := newEnv(t)
+			s := spec("run")
+			s.Class, s.StartWindow = "production", "30s"
+			job := e.submit(s)
+			synctest.Wait()
+			e.cfg.Planner = plan.New()
+			v := newVoters(t, e)
+			l := v.open(e.cfg)
+			c := workerRound(1)
+			c.Sample.Sequence = 7
+			v.checkin(l, c, false)
+			v.tickQueue(l)
+			l = v.failover(e.cfg)
+			c.Round, c.Sample.Sequence = 2, 9
+			offer := find(v.checkin(l, c, false), contract.ActStart)
+			if offer == nil || offer.Launch.PlannedOn != (contract.PlanSample{Session: c.Session, Sequence: 7}) {
+				t.Fatalf("lost the original plan sample across election: %+v", offer)
+			}
+			e.clock.Advance(5 * time.Second)
+			c.Round, c.Sample.Sequence = 3, 11
+			c.Sample.At, c.Sample.MemoryStale = e.clock.Now(), stale
+			c.Attempts = []contract.AttemptReport{{Ref: offer.Ref, Phase: contract.PhaseRefused, Cause: &contract.ErrLaunchRAM.Cause}}
+			v.checkin(l, c, false)
+			if stale {
+				if l.q.jobs[job.ID].State != contract.StateQueued || !l.q.plan.At.IsZero() {
+					t.Fatal("replanned against pre-refusal capacity")
+				}
+				c.Round++
+				c.Sample.MemoryStale = false
+				c.Sample.Sequence++
+				c.Attempts = nil
+				v.checkin(l, c, false)
+			}
+			// No tick or clock advance. The first recovered reading must
+			// produce a committed replacement inside the original window.
+			planned := c.Sample.Sequence
+			c.Round++
+			c.Sample.Sequence++
+			c.Attempts = nil
+			retry := find(v.checkin(l, c, false), contract.ActStart)
+			if retry == nil || retry.Ref.Job != job.ID || retry.Ref.Attempt != 2 || retry.Launch.PlannedOn.Sequence != planned {
+				t.Fatalf("no immediate replacement on recovered RAM (stale=%t): %+v", stale, retry)
+			}
+			if by := retry.Launch.StartBy; by == nil || !by.After(e.clock.Now()) || by.After(t0.Add(30*time.Second)) {
+				t.Fatalf("lost the original start window: %v", by)
+			}
+			c.Round++
+			now := e.clock.Now()
+			c.Attempts = []contract.AttemptReport{{Ref: retry.Ref, Phase: contract.PhaseRunning, Started: true, StartedAt: &now}}
+			v.checkin(l, c, false)
+			if j := l.q.jobs[job.ID]; j.Starts != 1 || j.Losses != 0 || j.InfraRetries != 0 || j.State != contract.StateRunning {
+				t.Fatalf("recovery charged for the refused reservation: %+v", j)
+			}
+		})
+	}
 }
 
 func runningResult(t *testing.T) (*env, *voters, *Leader, contract.AttemptResult) {

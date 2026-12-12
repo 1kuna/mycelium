@@ -432,7 +432,14 @@ func TestAdoptReplaysOnlyItsOwnTreesOutput(t *testing.T) {
 func TestJobWaitsForRecordedCustody(t *testing.T) {
 	s := spec(t, `touch ran`)
 	ran := func() bool { _, err := os.Stat(filepath.Join(s.Dirs.Work, "ran")); return err == nil }
+	var suspended contract.Process
+	s.Observe = func(p contract.Process) { suspended = p }
 	s.Record = func(c contract.Custody) error {
+		if suspended == nil || suspended.Ref() != c.Ref {
+			t.Error("missing suspended supervisor before custody")
+		} else if reading, err := suspended.Reading(); err != nil || reading.Footprint["ram"] == 0 {
+			t.Errorf("missing supervisor footprint: %+v, %v", reading, err)
+		}
 		if c.Leader == 0 || c.Ref != s.Ref {
 			t.Errorf("custody %+v", c)
 		}

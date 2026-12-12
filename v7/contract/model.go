@@ -270,6 +270,7 @@ func (s Sample) PoolsRoom(candidate AttemptRef, expected map[AttemptRef]map[stri
 
 // Sample is one live reading, taken together.
 type Sample struct {
+	Sequence       uint64          `json:"sequence,omitempty"` // monotone within the reporting worker session
 	LocalProcesses []ProcessMemory `json:"-"`
 	At             time.Time       `json:"at"`
 	MemoryStale    bool            `json:"memory_stale,omitempty"` // the sampler missed its check-in period

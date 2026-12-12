@@ -286,6 +286,9 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	}
 	proc := newProcess(r.host, p, g, cmd.Process.Pid, birth)
 	proc.exits = exits
+	if s.Observe != nil {
+		s.Observe(proc)
+	}
 	if s.Record != nil {
 		if err := s.Record(proc.Custody()); err != nil {
 			return abort(fmt.Errorf("runtime: record custody: %w", err))

@@ -182,6 +182,9 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	defer listener.Close()
 	p := &windowsProcess{custody: contract.Custody{Ref: s.Ref, Leader: int(proc.ProcessId), Birth: mark, Group: jobPrefix + mark, Dirs: s.Dirs},
 		job: job, finished: make(chan struct{})}
+	if s.Observe != nil {
+		s.Observe(p)
+	}
 	if s.Record != nil {
 		if err := s.Record(p.custody); err != nil {
 			return abort(fmt.Errorf("record Windows custody: %w", err))

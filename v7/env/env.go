@@ -992,7 +992,7 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 	_, installer := logs.(*installerOutput)
 	spec := contract.ProcessSpec{Ref: contract.AttemptRef{Job: "env-" + rand.Text()[:12]},
 		Dirs: contract.AttemptDirs{Root: root, Work: dir, Tmp: tmp, Scratch: tmp}, Command: argv, Workdir: dir,
-		Env: env, Devices: devices, Sidecars: sidecars, Network: network, OOMScoreAdj: req.OOMScoreAdj, Logs: logs, Record: req.AdmitStep,
+		Env: env, Devices: devices, Sidecars: sidecars, Network: network, OOMScoreAdj: req.OOMScoreAdj, Logs: logs,
 		Background: backgroundRAM > 0, MemoryLimit: backgroundRAM, StreamLogsOnly: installer}
 	if spec.Background {
 		spec.Env["ONEAPI_DEVICE_SELECTOR"] = "*:cpu"
@@ -1004,6 +1004,9 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 		spec.OverlayRoot = filepath.Dir(viewRoot)
 		spec.OverlayStage = stage
 		spec.ReadRoots = append([]string{act.Dir}, act.SidecarRoots...)
+	}
+	if req.PrepareStep != nil {
+		defer req.PrepareStep(&spec)()
 	}
 	return c.runStep(ctx, spec, custody)
 }

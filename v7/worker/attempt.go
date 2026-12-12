@@ -21,6 +21,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
+	"mycelium/v7/plan"
 	"mycelium/v7/procenv"
 )
 
@@ -56,6 +57,7 @@ type attempt struct {
 	mainAt        *time.Time // when the command itself began (Process.Started); nil until it has
 	cause         *contract.Cause
 	proc          contract.Process
+	supervisor    contract.Process // suspended launch or environment step charged to this grant
 	stop          *stopReq
 	frozenAt      time.Time
 	reading       contract.AttemptReading
@@ -226,7 +228,10 @@ func (w *worker) awaitRelease(a *attempt) {
 // The same launch request governs the fallback, including cache-only grants.
 func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contract.Activation, error) {
 	if w.cfg.Cluster != "" {
-		req.AdmitStep = func(contract.Custody) error { return w.admitStart(a) }
+		req.PrepareStep = func(spec *contract.ProcessSpec) func() {
+			spec.Record = func(contract.Custody) error { return w.admitStart(a) }
+			return w.trackSupervisor(a, spec)
+		}
 	}
 	req.ViewFailed = func(reason string) { w.withdrawWheelViews(a.launchCtx, reason) }
 	req.RecordReusedImageView = func(key string) error {
@@ -554,9 +559,16 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		w.startMu.Unlock()
 		return nil, nil // the next process launches it again from its record
 	}
+	var untrack func()
+	if w.cfg.Cluster != "" {
+		untrack = w.trackSupervisor(a, &spec)
+	}
 	proc, err := w.cfg.Runner.Start(context.WithoutCancel(a.ctx), spec)
 	w.startMu.Unlock()
 	if err != nil {
+		if untrack != nil {
+			untrack()
+		}
 		if errors.Is(err, contract.ErrImageCopyUnavailable) {
 			return w.refuseViewFallback(a, env.ImageCopyUnavailableReason, err), nil
 		}
@@ -574,6 +586,9 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	}
 	w.mu.Lock()
 	a.proc, a.phase = proc, contract.PhaseRunning
+	if untrack != nil {
+		defer untrack()
+	}
 	// Read it now: its growth from the start is measured, and memory
 	// readings run every detection period from here on.
 	w.requestSample()
@@ -665,7 +680,9 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	if pressure != nil {
 		cause = pressure
 	}
-	w.refreshAfterLaunchFault(cause)
+	if !cause.ReservationSuperseded() {
+		w.refreshAfterLaunchFault(cause)
+	}
 	if err != nil {
 		if cause.Operation == "environment" {
 			log.Printf("worker: %v: %s: %s; error: %.1024q", a.ref, cause.Code, cause.DetailCode, environmentErrorText(err))
@@ -696,6 +713,15 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	}
 	w.mu.Lock()
 	a.phase, a.cause = contract.PhaseRefused, cause
+	if cause.ReservationSuperseded() {
+		// A heartbeat can race the refresh. Keep proving custody, but
+		// do not let an in-flight probe masquerade as post-refusal.
+		w.probeGeneration++
+		w.refreshRAM = true
+		w.requestSample()
+		w.mu.Unlock()
+		return nil
+	}
 	w.mu.Unlock()
 	w.poke()
 	return nil
@@ -706,54 +732,59 @@ func (a *attempt) holdsResources() bool {
 	return a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased && a.phase != contract.PhaseRefused && (!a.letGo || a.proc != nil)
 }
 
-// The supervisor is suspended and custody is on disk. Read RAM here:
-// preparation can outlast the check-in sample and the reply can shorten
-// the period. A probe must leave the heartbeat free to report custody.
+// A step has its own runtime identity, but spends its parent grant. Between
+// entering Start and seeing the supervisor, a probe cannot pair host free
+// with its footprint. Discard that capacity reading and sample again.
+func (w *worker) trackSupervisor(a *attempt, spec *contract.ProcessSpec) func() {
+	w.mu.Lock()
+	w.probeGeneration++
+	w.unpaired++
+	w.mu.Unlock()
+	spec.Observe = func(p contract.Process) {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		w.unpaired--
+		a.supervisor = p
+		w.requestSample()
+	}
+	return func() {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if a.supervisor == nil {
+			w.unpaired--
+		}
+		a.supervisor = nil
+		w.probeGeneration++
+		w.requestSample()
+	}
+}
+
+// Record calls this with custody on disk and the supervisor still suspended.
+// The grant already accounts for its own sample. A successor session starts
+// its sequence over, so its readings always supersede inherited grants.
 func (w *worker) admitStart(a *attempt) error {
 	if w.cfg.Cluster == "" {
 		return nil
 	}
 	w.mu.Lock()
-	var procs []contract.Process
-	for _, other := range w.attempts {
-		if other.live() {
-			procs = append(procs, other.proc)
-		}
-	}
-	w.mu.Unlock()
-	s, err := w.cfg.Prober.LaunchRAM(a.launchCtx, procs)
-	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.attempts[a.ref] != a || a.launchCtx.Err() != nil {
 		return context.Canceled
 	}
-	expected := map[contract.AttemptRef]map[string]uint64{a.ref: {"ram": a.launch.Expected["ram"]}}
-	for ref, other := range w.attempts {
-		if other != a && other.holdsResources() {
-			expected[ref] = other.launch.Expected
-		}
-	}
-	// Use the same owner ceiling and incomplete-reading rule as the sampler.
-	s.Pools = slices.Clone(s.Pools)
-	for i := range s.Pools {
-		if s.Pools[i].Name == "ram" {
-			s.Pools[i].OwnersPeakBytes = slices.Max(w.owners.hours[:])
-		}
-	}
-	s.Attempts = slices.Clone(s.Attempts)
-	for i, r := range s.Attempts {
-		if r.Incomplete {
-			r.Footprint = nil
-			if other := w.attempts[r.Ref]; other != nil {
-				r.HighWater = other.reading.HighWater
-			}
-			s.Attempts[i] = r
-		}
-	}
-	if err == nil && s.PoolsRoom(a.ref, expected, nil) {
+	planned := a.launch.PlannedOn
+	if planned.Session == w.session && w.sample.Sequence <= planned.Sequence {
 		return nil
 	}
-	return contract.ErrLaunchRAM
+	var running []contract.RunningAttempt
+	for ref, held := range w.attempts {
+		if held.holdsResources() {
+			running = append(running, contract.RunningAttempt{Ref: ref, Expected: held.launch.Expected})
+		}
+	}
+	if !plan.ReservationFits(w.sample, running) {
+		return contract.ErrLaunchRAM
+	}
+	return nil
 }
 
 // devicesFor resolves the launch's devices against this machine's inventory

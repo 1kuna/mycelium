@@ -39,6 +39,23 @@ func (l *Leader) Tick(ctx context.Context) error {
 	if err := q.pruneWith(leaderPruner{l, ctx}); err != nil {
 		return err
 	}
+	return l.plan(ctx)
+}
+
+// A refused reservation need not wait for the next tick. Start the pass
+// from publication, even if the caller has already lost its reply. Never
+// wait for the scheduler or for learning on the Raft owner.
+func (l *Leader) replan() {
+	l.q.planMu.Lock()
+	defer l.q.planMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), busyPeriod)
+	defer cancel()
+	_ = l.plan(ctx) // the next tick retries if this term could not commit
+}
+
+// The caller holds planMu across learning and the scheduler proposal.
+func (l *Leader) plan(ctx context.Context) error {
+	q := l.q
 	for {
 		q.refreshEstimator()
 		var publish func()

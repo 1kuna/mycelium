@@ -9,8 +9,14 @@ import (
 // process runs. Installers must preserve it just like a kernel refusal.
 var ErrLaunchRAM = &CauseError{Cause: Cause{
 	Operation: "launch", Class: "host", Code: CauseMemoryHeadroom,
-	Reason: "current RAM readings do not confirm room for the reservation",
+	DetailCode: "reservation_superseded", Reason: "current RAM readings do not confirm room for the reservation",
 }}
+
+// ReservationSuperseded distinguishes a changed sample from an allocation
+// failure. Only the former can be retried on the very next reading.
+func (c *Cause) ReservationSuperseded() bool {
+	return c != nil && c.Code == CauseMemoryHeadroom && c.DetailCode == ErrLaunchRAM.Cause.DetailCode
+}
 
 // HeadroomCode classifies an allocation refusal without inspecting private
 // error text. The same error can cross the runner, file and installer ports.

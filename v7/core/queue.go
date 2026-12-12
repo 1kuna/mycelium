@@ -101,15 +101,16 @@ type Queue struct {
 
 // machine is one machine's durable record plus its live, volatile state.
 type machine struct {
-	rec      store.Machine
-	sample   contract.Sample
-	lastSeen time.Time // zero: not heard from since the queue opened
-	period   time.Duration
-	gaps     []time.Duration
-	ready    []string
-	cached   []string
-	reported int // attempts listed by the last check-in
-	lost     bool
+	rec       store.Machine
+	sample    contract.Sample
+	lastSeen  time.Time // zero: not heard from since the queue opened
+	period    time.Duration
+	gaps      []time.Duration
+	ready     []string
+	cached    []string
+	reported  int  // attempts listed by the last check-in
+	replanRAM bool // a replicated reservation was refused pending a fresh reading
+	lost      bool
 
 	custodyIncomplete bool // the worker can report exact custody but cannot accept starts
 

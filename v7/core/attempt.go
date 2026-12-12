@@ -197,7 +197,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		q.retryEnvironmentBuild(w, j, a.Machine, cause)
 	case headroom || launchWait || environmentWait:
 		j.Cause = cause
-		deferWorker(j, a.Machine, cause, w.now)
+		if w.preparing == nil || a.Phase != contract.PhaseRefused || !cause.ReservationSuperseded() {
+			deferWorker(j, a.Machine, cause, w.now)
+		}
 		q.requeue(w, j, cmp.Or(cause.Reason, causeText(cause)))
 	case outcome == contract.OutcomeHostFault && (launchRetry || a.StartedAt != nil):
 		j.Cause = cause
