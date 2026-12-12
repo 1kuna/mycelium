@@ -409,7 +409,7 @@ func TestPreparationRechecksSharedGrant(t *testing.T) {
 	w.applyPreparation(reply)
 	select {
 	case req := <-builder.request:
-		if req.BackgroundRAM != 1<<30 {
+		if !req.SharedHost || req.BackgroundRAM != 1<<30 {
 			t.Fatalf("builder received %d bytes", req.BackgroundRAM)
 		}
 	case <-time.After(time.Second):
@@ -425,6 +425,51 @@ func TestPreparationRechecksSharedGrant(t *testing.T) {
 	w.mu.Unlock()
 	if context.Cause(p.ctx) != errPreparationPressure {
 		t.Fatal("builder ignored reserve pressure")
+	}
+}
+
+type cleanupBuilder struct {
+	fakeEnvs
+	pending *env.BuildCleanupPending
+}
+
+func (b cleanupBuilder) Prepare(ctx context.Context, _ contract.EnvRequest) (contract.Activation, error) {
+	<-ctx.Done()
+	return contract.Activation{}, errors.Join(ctx.Err(), b.pending)
+}
+
+func TestPreparationCleanupHold(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		t.Run(fmt.Sprintf("shared=%v", shared), func(t *testing.T) {
+			h := newHarness(t)
+			w := h.w
+			killed, exit := make(chan struct{}), make(chan contract.Exit, 1)
+			w.cfg.Envs = cleanupBuilder{pending: &env.BuildCleanupPending{KillReturned: killed, Exited: exit}}
+			w.memoryAt = h.clock.Now()
+			w.sample = contract.Sample{FreeCPUs: 2, Pools: []contract.Pool{{Name: "ram", CapacityBytes: 16 << 30, FreeBytes: 12 << 30}}}
+			reply := contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: "env"}, PrepareKey: "env"}
+			if shared {
+				reply.PrepareLimits = &contract.PreparationLimits{GrantBytes: 2 << 30, ReserveBytes: 8 << 30}
+			}
+			w.applyPreparation(reply)
+			w.stopPreparation()
+			c := w.checkin()
+			report, occupied := c.Environments["env"]
+			if !c.BuildCleanup || occupied != shared || !shared && c.BuildRAM != 0 {
+				t.Fatalf("cleanup or slot: %+v, shared=%v", c, shared)
+			}
+			if shared && (c.BuildRAM != 2<<30 || report.Cause == nil || report.Cause.Code != contract.CauseBuildCleanup) {
+				t.Fatalf("missing cleanup hold: %+v", c)
+			}
+			exit <- contract.Exit{Signaled: true}
+			if !w.checkin().BuildCleanup {
+				t.Fatal("released before kill returned")
+			}
+			close(killed)
+			if c := w.checkin(); c.BuildCleanup || c.BuildRAM != 0 || len(c.Environments) != 0 {
+				t.Fatalf("stale cleanup hold: %+v", c)
+			}
+		})
 	}
 }
 

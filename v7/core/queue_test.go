@@ -2339,6 +2339,12 @@ func TestHostProfilePreparation(t *testing.T) {
 		t.Fatalf("edited profile during builder cleanup: %v", err)
 	}
 	req.Environments, req.BuildRAM = nil, 0
+	req.BuildCleanup = true
+	check()
+	if _, err := e.q.SetHostOff(e.ctx, set); code(err) != "host_not_drained" {
+		t.Fatalf("ignored outstanding installer cleanup: %v", err)
+	}
+	req.BuildCleanup = false
 	check()
 	if _, err := e.q.SetHostOff(e.ctx, set); err != nil {
 		t.Fatalf("drain after builder cleanup: %v", err)

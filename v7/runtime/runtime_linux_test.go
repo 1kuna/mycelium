@@ -553,3 +553,35 @@ func TestKillBoundsPerpetualForks(t *testing.T) {
 		t.Errorf("only %d generations forked", generations)
 	}
 }
+
+// Check every supervisor thread as well as a payload descendant. Changing
+// just the Go process leader's nice leaves other threads at normal priority.
+func TestSharedHostNiceFallback(t *testing.T) {
+	s := spec(t, `nice > priority; exec /bin/sleep 60`)
+	s.Background = true
+	proc := start(t, New(Config{}), s)
+	file := filepath.Join(s.Dirs.Work, "priority")
+	waitFor(t, "nice output", func() bool { data, _ := os.ReadFile(file); return len(data) > 0 })
+	data, err := os.ReadFile(file)
+	if err != nil || strings.TrimSpace(string(data)) != "19" {
+		t.Fatalf("payload nice %q: %v", data, err)
+	}
+	dir := filepath.Join("/proc", strconv.Itoa(proc.Custody().Leader), "task")
+	tasks, err := os.ReadDir(dir)
+	if err != nil || len(tasks) < 2 {
+		t.Fatalf("supervisor threads: %d, %v", len(tasks), err)
+	}
+	for _, task := range tasks {
+		tid, err := strconv.Atoi(task.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		priority, err := syscall.Getpriority(syscall.PRIO_PROCESS, tid)
+		if err == syscall.ESRCH {
+			continue
+		}
+		if err != nil || priority != 1 {
+			t.Fatalf("thread %d nice %d: %v", tid, 20-priority, err)
+		}
+	}
+}

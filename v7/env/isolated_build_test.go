@@ -34,29 +34,23 @@ func (r stalledBuildRunner) Start(_ context.Context, spec contract.ProcessSpec) 
 	return stalledBuildStep{done: r.done}, nil
 }
 
-func TestWorkerBuildCancellationWaitsForExit(t *testing.T) {
+func TestWorkerBuildCancellationDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		root := t.TempDir()
 		runner := stalledBuildRunner{done: make(chan contract.Exit, 1)}
 		c := newCacheAt(root, nil, runner, nil)
 		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		ended := make(chan error, 1)
-		go func() {
-			req := contract.EnvRequest{BuildRunning: func(bool) {}}
-			_, err := c.runIsolatedBuildStep(ctx, root, root, "uv", []string{"uv"}, nil, req, installerLock{})
-			ended <- err
-		}()
-		synctest.Wait()
 		cancel()
-		time.Sleep(3 * time.Second)
-		synctest.Wait()
-		if len(ended) > 0 {
-			t.Fatal("released builder before exit")
+		start := time.Now()
+		req := contract.EnvRequest{BuildRunning: func(bool) {}, BackgroundRAM: 1 << 30}
+		_, err := c.runIsolatedBuildStep(ctx, root, root, "uv", []string{"uv"}, nil, req, installerLock{})
+		var pending *BuildCleanupPending
+		if time.Since(start) != 2*time.Second || !errors.Is(err, context.Canceled) || !errors.As(err, &pending) || pending.Settled() {
+			t.Fatalf("cancellation after %s: %v", time.Since(start), err)
 		}
 		runner.done <- contract.Exit{Signaled: true}
-		if err := <-ended; !errors.Is(err, context.Canceled) {
-			t.Fatal(err)
+		if !pending.Settled() {
+			t.Fatal("missed late exit")
 		}
 	})
 }
@@ -69,7 +63,7 @@ func TestCanceledIsolatedStepPreservesUnsettledCustody(t *testing.T) {
 	defer cancel()
 	ended := make(chan error, 1)
 	go func() {
-		_, err := c.runStep(ctx, contract.ProcessSpec{IsolatedBuild: true, Dirs: contract.AttemptDirs{Root: root}}, custody, true)
+		_, err := c.runStep(ctx, contract.ProcessSpec{IsolatedBuild: true, Dirs: contract.AttemptDirs{Root: root}}, custody)
 		ended <- err
 	}()
 	select {

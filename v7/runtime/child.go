@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -22,6 +23,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/procenv"
 )
 
 // childArg marks a re-execution of this binary as an attempt's supervisor,
@@ -42,6 +44,17 @@ const (
 // one, and never returns in that case. Every binary that uses the runner
 // (myce, and test binaries through TestMain) calls it first in main.
 func RunChild() {
+	if len(os.Args) >= 4 && os.Args[1] == procenv.BackgroundArg {
+		// Linux nice is per thread. Exec on the same thread that changed
+		// priority, before Go starts any threads in the target program.
+		runtime.LockOSThread()
+		err := setBackground(0, true)
+		if err == nil {
+			err = unix.Exec(os.Args[2], os.Args[3:], os.Environ())
+		}
+		fmt.Fprintln(os.Stderr, "mycelium runtime: background launch:", err)
+		os.Exit(125)
+	}
 	if len(os.Args) < 4 || os.Args[1] != childArg {
 		return
 	}
@@ -316,11 +329,6 @@ func supervise(path string) int {
 	// Handled, not ignored: an ignored disposition would pass to the job at
 	// exec. A write to the worker's stream after it restarts must not end us.
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
-	if p.Nice {
-		if err := setBackground(os.Getpid(), true); err != nil {
-			return fault(err)
-		}
-	}
 	// A cgroup survives the supervisor. Leave its teardown to the worker,
 	// which can reach even members hidden from a process table scan.
 	if !p.KernelGroup {

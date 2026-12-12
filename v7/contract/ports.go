@@ -485,6 +485,7 @@ type Environments interface {
 }
 
 type EnvRequest struct {
+	SharedHost              bool                   // also lower the priority of staging and view helpers
 	ExtensionCache          string                 // private runtime setup cache when using attempt-owned views
 	SidecarRecipes          []EnvironmentRecipe    // keys selected by placement for the named sidecar environments
 	Isolation               string                 // confinement used for the optional environment view

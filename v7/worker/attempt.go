@@ -232,6 +232,7 @@ func (w *worker) awaitRelease(a *attempt) {
 // The same launch request governs the fallback, including cache-only grants.
 func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contract.Activation, error) {
 	shared := w.sharedHost(a)
+	req.SharedHost = shared
 	if shared || w.cfg.Cluster != "" {
 		req.PrepareStep = func(spec *contract.ProcessSpec) func() {
 			if shared {
@@ -798,7 +799,7 @@ func (w *worker) admitStart(a *attempt) error {
 	}
 	lane, _ := w.inventory.Lane(a.launch.Variant.Target)
 	sample := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB)
-	if !plan.ReservationFits(sample, running, lane.RAMPool) {
+	if !plan.ReservationFits(sample, running, w.sharedBuildRAM(), lane.RAMPool) {
 		a.refusedSequence = w.sample.Sequence
 		return contract.ErrLaunchRAM
 	}

@@ -1,6 +1,9 @@
 package plan
 
 import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -764,6 +767,29 @@ func TestCheckCatchesBrokenPlans(t *testing.T) {
 		if errs := Check(c.s, p); (len(errs) == 0) != (c.name == "nothing") {
 			t.Errorf("%s: %v", c.name, errs)
 		}
+	}
+}
+
+// Compare the whole serialized plan with the same fixture run on the
+// parent revision f58c2ffeb, including cold preparation and RAM placement.
+func TestUnsharedParentPlacement(t *testing.T) {
+	ordinary := node("a", 8, 32)
+	ordinary.Sample.Pools[0].ReserveBytes = 4 * gb
+	ordinary.Sample.Pools[0].OwnersPeakBytes = 12 * gb
+	active := cpuJob("active", 2, 8)
+	run(&ordinary, &active, t0.Add(-time.Minute))
+	gpu := node("b", 12, 64, card{"cuda:0", "cuda", 24})
+	gpu.Prewarm = true
+	cold := cardJob("cold", "cuda", 1, 2, 8, 12)
+	cold.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "image"}
+	s := snapshot([]contract.MachineView{ordinary, gpu}, active, cold, cpuJob("fits", 2, 8), cpuJob("larger", 4, 12), cpuJob("waiting", 8, 48))
+	data, err := json.Marshal(planChecked(t, s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const parent = "1b988d36cb6e93734775eefabf4d057de9b13a8ebc46b138fdf27be10c870b4c"
+	if fmt.Sprintf("%x", sha256.Sum256(data)) != parent {
+		t.Fatalf("ordinary placement diverged from parent: %s", data)
 	}
 }
 

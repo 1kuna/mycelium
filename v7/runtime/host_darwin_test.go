@@ -1217,3 +1217,21 @@ func FixtureRunner(t *testing.T) contract.Runner {
 	r.host = fixtureHost{tool: tool}
 	return struct{ contract.Runner }{r}
 }
+
+func TestSharedHostThaw(t *testing.T) {
+	s := spec(t, `echo $$ > pid; exec /bin/sleep 60`)
+	s.Background = true
+	proc := start(t, FixtureRunner(t), s)
+	path := filepath.Join(s.Dirs.Work, "pid")
+	waitFor(t, "background member", func() bool { return len(readPids(t, path)) == 1 })
+	pid := readPids(t, path)[0]
+	if err := proc.Freeze(); err != nil {
+		t.Fatal(err)
+	}
+	if err := proc.Thaw(false); err != nil {
+		t.Fatal(err)
+	}
+	if bg, err := unix.Getpriority(prioDarwinProcess, pid); err != nil || bg != 1 {
+		t.Fatalf("thawed priority %d: %v", bg, err)
+	}
+}

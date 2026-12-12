@@ -14,6 +14,7 @@ var errPreparationPressure = errors.New("CPU, RAM or disk headroom needed by run
 
 type preparation struct {
 	limits  *contract.PreparationLimits
+	cleanup bool
 	ram     uint64
 	key     string
 	id      string
@@ -75,7 +76,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	defer close(p.done)
 	defer p.cancel(context.Canceled)
 	isolated := recipe.IsolatedImage()
-	act, err := w.cfg.Envs.Prepare(ctx, contract.EnvRequest{Recipe: recipe, BackgroundRAM: ram, OOMScoreAdj: 1000,
+	act, err := w.cfg.Envs.Prepare(ctx, contract.EnvRequest{Recipe: recipe, SharedHost: p.limits != nil, BackgroundRAM: ram, OOMScoreAdj: 1000,
 		BuildBudget: contract.EnvironmentBuildLimit,
 		BuildRunning: func(running bool) {
 			w.mu.Lock()
@@ -90,6 +91,16 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	}
 	var reported *contract.Cause
 	w.mu.Lock()
+	var pending *env.BuildCleanupPending
+	if errors.As(err, &pending) {
+		w.buildCleanup = append(w.buildCleanup, pending)
+		if p.limits != nil {
+			p.cleanup = true
+			w.mu.Unlock()
+			w.poke()
+			return
+		}
+	}
 	w.preparation = nil
 	if cancellation := context.Cause(ctx); err != nil && !errors.Is(cancellation, context.Canceled) {
 		failure := causeOf(err, contract.CauseEnvironmentBuildFailed)
@@ -145,6 +156,15 @@ func (w *worker) stopPreparation() {
 		p.cancel(context.Canceled)
 		<-p.done
 	}
+}
+
+// The builder has no paired footprint. Charge its full grant through
+// cancellation and cleanup, both locally and in the queue. Caller holds w.mu.
+func (w *worker) sharedBuildRAM() uint64 {
+	if p := w.preparation; p != nil && p.limits != nil {
+		return p.ram
+	}
+	return 0
 }
 
 // preparationRAM is the uncommitted physical RAM. Every live attempt keeps

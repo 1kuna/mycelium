@@ -39,7 +39,8 @@ type Checkin struct {
 	Cached          []string        `json:"cached,omitempty"`    // input cache keys
 	Attempts        []AttemptReport `json:"attempts"`            // every attempt this worker holds, including released ones not yet acknowledged
 
-	Prewarm            bool                              `json:"prewarm,omitempty"` // understands GPU environment preparation
+	Prewarm            bool                              `json:"prewarm,omitempty"`       // understands GPU environment preparation
+	BuildCleanup       bool                              `json:"build_cleanup,omitempty"` // waiting for an isolated installer to exit
 	SupportsSharedHost bool                              `json:"supports_shared_host,omitempty"`
 	BuildRAM           uint64                            `json:"build_ram,omitempty"`           // active shared builder's reservation
 	PrewarmReceipts    bool                              `json:"prewarm_receipts,omitempty"`    // reports the build request and typed failure
@@ -253,6 +254,8 @@ const (
 	EnvironmentReady    = "ready"
 	EnvironmentFailed   = "failed"
 )
+
+const CauseBuildCleanup = "build_cleanup_pending"
 
 const CauseEnvironmentNotReady = "environment_not_ready"
 

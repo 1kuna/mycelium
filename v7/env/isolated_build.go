@@ -13,7 +13,6 @@ import (
 	"log"
 	"net/url"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -275,7 +274,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	// Classify after cleanup. A killed helper may report only its signal,
 	// while a recorded installer exit still describes a completed failure.
 	defer func() {
-		if canceled := ctx.Err(); canceled != nil && !IsInstallerExit(err) && !buildResourceRefusal(err) {
+		if canceled := ctx.Err(); canceled != nil && !errors.Is(err, errBuildStepStillRunning) && !IsInstallerExit(err) && !buildResourceRefusal(err) {
 			err = canceled
 		}
 	}()
@@ -318,7 +317,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		}
 		// A fresh, bounded detach can finish cleanup after cancellation
 		// interrupted the publication detach.
-		if cleanup := removeBuildStage(stage); cleanup != nil {
+		if cleanup := removeBuildStage(ctx, stage); cleanup != nil {
 			if ctx.Err() != nil {
 				log.Printf("worker: isolated environment %s: staging cleanup deferred: %.1024q", short(r.Key), cleanup.Error())
 			} else {
@@ -359,7 +358,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		environ["UV_LINK_MODE"] = "hardlink"
 	}
 	if runtime.GOOS == "darwin" {
-		if out, err := exec.CommandContext(ctx, "/usr/bin/xcode-select", "-p").Output(); err == nil {
+		if out, err := buildCommand(ctx, "/usr/bin/xcode-select", "-p").Output(); err == nil {
 			dir := strings.TrimSpace(string(out))
 			environ["DEVELOPER_DIR"] = dir
 			environ["PATH"] = joinPath(filepath.Join(dir, "usr", "bin"), environ["PATH"])
@@ -605,10 +604,7 @@ func (c *Cache) runIsolatedBuildStep(ctx context.Context, stage, work, uv string
 	if req.PrepareStep != nil {
 		defer req.PrepareStep(&spec)()
 	}
-	// Startup probes can defer cleanup to recovery. A worker-owned build
-	// must keep reporting custody until the installer has actually exited.
-	probe := req.BuildRunning == nil && req.PrepareStep == nil
-	reading, err := c.runStep(ctx, spec, filepath.Join(stage, stepFile), probe)
+	reading, err := c.runStep(ctx, spec, filepath.Join(stage, stepFile))
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return reading, err
 	}

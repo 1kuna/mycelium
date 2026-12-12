@@ -36,6 +36,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/procenv"
 )
 
 const overlaySetupTimeout = 10 * time.Second
@@ -169,10 +170,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if err != nil {
 		return nil, err
 	}
-	// Without a cgroup's CPU weight, background work runs at the platform's
-	// background priority from its first instruction, inherited by the tree.
 	p.KernelGroup = g.contained()
-	p.Nice = s.Background && !p.KernelGroup
 	if p.spoolsLogs() {
 		if info, err := os.Stat(logPath(s.Dirs.Root)); err == nil {
 			p.LogStart = info.Size() // nothing appends to it until this supervisor runs
@@ -195,6 +193,9 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		os.Remove(jobMonitorPath(s.Dirs.Root))
 	}
 	cmd := exec.Command(r.exe, childArg, "supervise", planPath(s.Dirs.Root))
+	if p.Background && !p.KernelGroup {
+		procenv.Background(cmd)
+	}
 	// No environment at all, the job's or the worker's: the supervisor and
 	// the confiner it starts run before any isolation, so a loader or
 	// runtime setting there (LD_PRELOAD, DYLD_INSERT_LIBRARIES, GODEBUG)
