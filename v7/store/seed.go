@@ -28,9 +28,16 @@ func OpenSeed(path string) (*DB, error) {
 // writer. Publish only a marked, self-contained file, never over an old root.
 // Persist the returned pin with this copy. Each backup gets a fresh ID so
 // a delayed acknowledgement or cleanup can never move a replacement pin.
-func (d *DB) BackupSeed(ctx context.Context, path string) (pin string, err error) {
-	if d.role != standalone {
-		return "", errSeed
+func (j *Journal) BackupSeed(ctx context.Context, path string) (string, error) {
+	return j.backupSeed(ctx, path, os.Link)
+}
+
+func (j *Journal) backupSeed(ctx context.Context, path string, link func(string, string) error) (pin string, err error) {
+	d := j.db
+	d.migration.RLock()
+	defer d.migration.RUnlock()
+	if d.owner != j {
+		return "", errJournalOwner
 	}
 	id := rand.Text()
 	if err := d.pinSeed(id); err != nil {
@@ -39,7 +46,7 @@ func (d *DB) BackupSeed(ctx context.Context, path string) (pin string, err error
 	published := false
 	defer func() {
 		if !published {
-			err = errors.Join(err, d.ReleaseSeed(id))
+			err = errors.Join(err, d.movePin(id, nil))
 		}
 	}()
 	dir, err := os.MkdirTemp(filepath.Dir(path), ".queue-seed-")
@@ -54,7 +61,7 @@ func (d *DB) BackupSeed(ctx context.Context, path string) (pin string, err error
 	if err := os.Chmod(staged, 0600); err != nil {
 		return "", err
 	}
-	if err := os.Link(staged, path); err != nil {
+	if err := link(staged, path); err != nil {
 		return "", err
 	}
 	published = true
@@ -133,5 +140,5 @@ func (d *DB) copySeed(ctx context.Context, id, path string, afterStep func() err
 	if err := copy.Close(); err != nil {
 		return err
 	}
-	return d.AdvanceSeed(id, base)
+	return d.movePin(id, &base)
 }

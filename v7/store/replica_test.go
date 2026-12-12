@@ -22,11 +22,9 @@ func replicaSeed(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
 	source := batchDB(t, filepath.Join(root, "source.db"), time.Unix(1000, 0))
-	if err := source.StartJournal(); err != nil {
-		t.Fatal(err)
-	}
+	j := startJournal(t, source)
 	path := filepath.Join(root, "copy.db")
-	if _, err := source.BackupSeed(t.Context(), path); err != nil {
+	if _, err := j.BackupSeed(t.Context(), path); err != nil {
 		t.Fatal(err)
 	}
 	return path
@@ -87,7 +85,8 @@ func TestReplicaFenceAndOrdering(t *testing.T) {
 		if _, err := handle.ApplyBatch(write); err == nil {
 			t.Fatal("unindexed replay after binding")
 		}
-		if _, err := handle.Write(nil); !errors.Is(err, errSeed) || handle.StartJournal() == nil {
+		_, journalErr := handle.StartJournal(nil)
+		if _, err := handle.Write(nil); !errors.Is(err, errSeed) || !errors.Is(journalErr, errSeed) {
 			t.Fatal("opened standalone write path")
 		}
 	}

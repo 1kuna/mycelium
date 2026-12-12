@@ -81,7 +81,13 @@ func testReplicaID(member uint64) store.ReplicaID {
 func newNetwork(t *testing.T, source *store.DB, bootstrap store.ReplicaID) *network {
 	m := &network{t: t, clock: contract.NewFakeClock(time.Unix(1000, 0))}
 	conf := pb.ConfState{Voters: []uint64{1, 2, 3}, Learners: []uint64{4, 5}}
+	var journal *store.Journal
 	if source != nil {
+		var err error
+		journal, err = source.StartJournal(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
 		bootstrap.SealedSeq = source.Seq()
 	}
 	for id := uint64(1); id <= 5; id++ {
@@ -93,7 +99,7 @@ func newNetwork(t *testing.T, source *store.DB, bootstrap store.ReplicaID) *netw
 		}
 		if source != nil {
 			r.queuePath = filepath.Join(filepath.Dir(r.path), "queue.db")
-			if _, err := source.BackupSeed(t.Context(), r.queuePath); err != nil {
+			if _, err := journal.BackupSeed(t.Context(), r.queuePath); err != nil {
 				t.Fatal(err)
 			}
 			if err := store.BindReplica(r.queuePath, r.id); err != nil {
