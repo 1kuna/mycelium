@@ -59,12 +59,14 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	// Refusals and exits describe the same worker conditions. Staging,
 	// preparation and launch all use the same headroom codes.
-	var headroom, launchRetry bool
+	var headroom, launchWait, launchRetry bool
 	if outcome == contract.OutcomeHostFault && cause != nil {
 		if pressure := cause.Headroom(nil); pressure != nil {
 			headroom, cause, outcome = true, pressure, contract.OutcomePlanned
 		} else if cause.Operation == "launch" && cause.Class == "host" {
 			switch cause.Code {
+			case contract.CauseDarwinPlainJobIsolation:
+				launchWait = a.Phase == contract.PhaseRefused && a.StartedAt == nil
 			case "launch_busy", "launch_unavailable", "launcher_failed", "supervisor_failed":
 				launchRetry = true
 			}
@@ -190,7 +192,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		q.finish(w, j, contract.StateFailed, "command_failed", "the command failed")
 	case outcome == contract.OutcomeHostFault && buildRefusal:
 		q.retryEnvironmentBuild(w, j, a.Machine, cause)
-	case headroom:
+	case headroom || launchWait:
 		j.Cause = cause
 		deferWorker(j, a.Machine, cause, w.now)
 		q.requeue(w, j, cmp.Or(cause.Reason, causeText(cause)))

@@ -14,6 +14,7 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+	"mycelium/v7/contract"
 )
 
 const (
@@ -164,7 +165,7 @@ func darwinCheckSearchGrants(grants []darwinSearchGrant, hidden []string) error 
 				return err
 			}
 			if slices.ContainsFunc(grants, func(g darwinSearchGrant) bool { return os.SameFile(g.info, info) }) {
-				return errors.New("plain macOS job search grant could expose protected worker storage")
+				return darwinJobLayoutRefusal("plain macOS job search grant could expose protected worker storage")
 			}
 			if info.Mode().Perm()&0077 == 0 && info.Sys().(*syscall.Stat_t).Uid < 1<<30 {
 				cmd := exec.Command("/bin/ls", "-dblne", path)
@@ -186,7 +187,7 @@ func darwinCheckJobGrants(p *plan, read []string) error {
 	for _, path := range append(slices.Concat(p.Policy.Write, read, p.Policy.ReadOnly), canonical(planPath(p.Dirs.Root))) {
 		for _, hidden := range p.Policy.Hide {
 			if darwinContains(path, hidden) || darwinContains(hidden, path) {
-				return errors.New("plain macOS job grant overlaps protected worker storage")
+				return darwinJobLayoutRefusal("plain macOS job grant overlaps protected worker storage")
 			}
 		}
 	}
@@ -198,9 +199,13 @@ func darwinCheckJobGrants(p *plan, read []string) error {
 	return nil
 }
 
-func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
-	shared := "group:" + darwinJobGroup
-	read := " allow read,execute,readattr,readextattr,readsecurity"
+func darwinJobLayoutRefusal(reason string) error {
+	return &contract.CauseError{Cause: contract.Cause{
+		Operation: "launch", Class: "host", Code: contract.CauseDarwinPlainJobIsolation, Reason: reason,
+	}, Err: errors.New(reason)}
+}
+
+func darwinJobDirectoryGrants(p *plan) ([]string, []darwinSearchGrant, error) {
 	paths := append(slices.Clone(p.Policy.InputPaths), canonical(p.Exe))
 	for _, path := range p.Policy.Read {
 		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
@@ -210,13 +215,21 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 	}
 	readPaths := compact(paths)
 	if err := darwinCheckJobGrants(p, readPaths); err != nil {
-		return err
+		return nil, nil, err
 	}
 	search, err := darwinSearchGrants(append(slices.Clone(readPaths), canonical(planPath(p.Dirs.Root))))
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	if err := darwinCheckSearchGrants(search, p.Policy.Hide); err != nil {
+		return nil, nil, err
+	}
+	return readPaths, search, nil
+}
+
+func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
+	readPaths, search, err := darwinJobDirectoryGrants(p)
+	if err != nil {
 		return err
 	}
 	if err := pool.acquire(p); err != nil {
@@ -228,6 +241,8 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 		return err
 	}
 
+	shared := "group:" + darwinJobGroup
+	read := " allow read,execute,readattr,readextattr,readsecurity"
 	job := "user:" + p.Policy.JobUser
 	edit := "read,write,append,execute,readattr,writeattr,readextattr,writeextattr,readsecurity"
 	write := edit + ",delete,delete_child"

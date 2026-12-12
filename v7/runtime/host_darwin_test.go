@@ -14,7 +14,9 @@ import (
 
 	"golang.org/x/sys/unix"
 	"mycelium/v7/contract"
+	"mycelium/v7/core"
 	"mycelium/v7/env"
+	"mycelium/v7/plan"
 )
 
 func TestLegacyQualificationSupervisorDirectory(t *testing.T) {
@@ -747,6 +749,7 @@ func TestDarwinJobGrantsRejectProtectedPaths(t *testing.T) {
 	if err := os.WriteFile(secret, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
+	var refusal *contract.CauseError
 	for _, read := range []string{filepath.Dir(secret), filepath.Join(s.Dirs.Root, "PROTECTED")} {
 		if _, err := os.Stat(read); os.IsNotExist(err) {
 			continue // this volume distinguishes the differently spelled name
@@ -758,9 +761,128 @@ func TestDarwinJobGrantsRejectProtectedPaths(t *testing.T) {
 		}
 		// There is no job account or writable directory. A first ACL
 		// mutation would fail with a different error.
-		if err := (darwinHost{}).prepJobDirectories(p, nil); err == nil || !strings.Contains(err.Error(), "grant overlaps protected worker storage") {
-			t.Fatalf("expected preflight refusal for %q: %v", read, err)
+		if err := (darwinHost{}).prepJobDirectories(p, nil); !errors.As(err, &refusal) ||
+			refusal.Cause.Class != "host" || refusal.Cause.Operation != "launch" || refusal.Cause.Code != contract.CauseDarwinPlainJobIsolation ||
+			!strings.Contains(refusal.Cause.Reason, "grant overlaps protected worker storage") {
+			t.Fatalf("expected typed launch refusal for %q: %v", read, err)
 		}
+	}
+	t.Run("settlement", func(t *testing.T) {
+		clock := contract.NewFakeClock(time.Now())
+		ctx := t.Context()
+		target := contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}
+		queue, err := core.Open(core.Config{
+			DB: filepath.Join(t.TempDir(), "queue.db"), Clock: clock, Planner: plan.New(),
+			Variants: func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+				return []contract.Variant{{Target: target, CPUCores: 1}}, nil
+			},
+			Register:          func(e contract.Extension) (contract.Extension, error) { return e, nil },
+			LegacyFingerprint: func(contract.Spec) string { return "" },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { queue.Close() })
+		job, err := queue.Submit(ctx, contract.SubmitRequest{Spec: contract.Spec{
+			Name: "fixture", Project: "fixture", Class: "production", Run: contract.RunSpec{Command: []string{"true"}},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		inv := contract.Inventory{Kind: contract.MachineKind{OS: target.OS, Arch: target.Arch, Platforms: []string{target.Platform}},
+			LogicalCPUs: 8, RAMBytes: 16 << 30, DarwinJobSlots: 1}
+		checkin := func(machine string, attempts ...contract.AttemptReport) []contract.Directive {
+			t.Helper()
+			r, err := queue.Checkin(ctx, contract.Checkin{Machine: machine, Session: "session", Inventory: &inv, Attempts: attempts,
+				Sample: contract.Sample{At: clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: inv.RAMBytes}}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return r.Directives
+		}
+		tick := func() {
+			t.Helper()
+			if err := queue.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		checkin("m1")
+		tick()
+		var ref contract.AttemptRef
+		for _, directive := range checkin("m1") {
+			if directive.Action == contract.ActStart {
+				ref = directive.Ref
+			}
+		}
+		if ref.Job != job.ID {
+			t.Fatalf("missing launch offer for %s: %+v", job.ID, ref)
+		}
+		checkin("m1", contract.AttemptReport{Ref: ref, Phase: contract.PhaseRefused, Cause: &refusal.Cause})
+		tick()
+		for _, directive := range checkin("m1") {
+			if directive.Action == contract.ActStart {
+				t.Fatalf("layout refusal was immediately re-offered: %+v", directive.Ref)
+			}
+		}
+		got, err := queue.Job(ctx, job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.State != contract.StateQueued || got.InfrastructureRetries != 0 || got.Losses != 0 ||
+			got.ExecutionCause == nil || *got.ExecutionCause != refusal.Cause || got.Hold == nil ||
+			got.Hold.Scope != "m1" || got.Hold.By == nil || !got.Hold.By.Equal(clock.Now().Add(contract.EnvironmentRetryDelay)) {
+			t.Fatalf("layout refusal did not settle as a machine wait: state=%s retries=%d losses=%d cause=%+v hold=%+v",
+				got.State, got.InfrastructureRetries, got.Losses, got.ExecutionCause, got.Hold)
+		}
+		checkin("m2")
+		tick()
+		for _, directive := range checkin("m2") {
+			if directive.Action == contract.ActStart && directive.Ref.Job == job.ID {
+				return
+			}
+		}
+		t.Fatal("layout refusal blocked an eligible peer")
+	})
+}
+
+func TestDarwinPlainLaunchWithPublishedPixiEnvironment(t *testing.T) {
+	state := darwinTestRoot(t)
+	cache := filepath.Join(state, "environments")
+	entry := filepath.Join(env.EnvironmentEntryParents(cache)[0], "pixi-fixture")
+	bin := filepath.Join(entry, ".pixi", "envs", "default", "bin")
+	private := env.ProjectWheelCache(cache)
+	for _, dir := range []string{bin, private} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tool := filepath.Join(bin, "fixture")
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{StateRoot: state, EnvironmentCache: cache, PublicImages: env.PublicImageRoot(cache),
+		EnvironmentEntryParents: env.EnvironmentEntryParents(cache), PrivateWheelCache: private}
+	r := New(cfg).(*Runner)
+	if err := r.init(); err != nil {
+		t.Fatal(err)
+	}
+	s := darwinTestSpec(t, "")
+	s.PlainPayload, s.Command = true, []string{tool}
+	s.ReadRoots, s.ExecRoots = []string{entry}, []string{entry}
+	if err := os.Mkdir(s.Dirs.Work, 0700); err != nil {
+		t.Fatal(err)
+	}
+	p, err := buildPlan(s, cfg, r.exe, r.host.renumbers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Exercise the real job-UID launch guard without changing a shared pool.
+	if _, _, err := darwinJobDirectoryGrants(p); err != nil {
+		t.Fatalf("ordinary Pixi activation refused: %v", err)
+	}
+	if exit := waitExitOf(t, start(t, r, s), 5*time.Second); exit.Code != 0 {
+		t.Fatalf("ordinary Pixi activation did not launch: %+v", exit)
 	}
 }
 
@@ -810,7 +932,9 @@ done
 			proc.Kill()
 			t.Fatal("search ACL could expose the credential to the running job")
 		}
-		if !strings.Contains(err.Error(), "search grant could expose protected worker storage") {
+		var refusal *contract.CauseError
+		if !errors.As(err, &refusal) || refusal.Cause.Code != contract.CauseDarwinPlainJobIsolation ||
+			!strings.Contains(refusal.Cause.Reason, "search grant could expose protected worker storage") {
 			t.Fatal(err)
 		}
 	}
