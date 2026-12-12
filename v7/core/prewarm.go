@@ -179,7 +179,10 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 		return
 	}
 	shared := m.InteractiveReserveGB > 0 || m.Inventory.Role == "interactive"
-	if c.Sample.AtDiskFloor() || shared && !c.SharedHost || !q.preparationRAM(w, m, c.Sample) {
+	if c.Sample.AtDiskFloor() || shared && !c.SupportsSharedHost {
+		return
+	}
+	if !shared && !q.preparationRAM(w, m, c.Sample) {
 		return
 	}
 	mv := contract.MachineView{Inventory: m.Inventory, PublicEnvironments: c.PublicEnvironments}
@@ -226,6 +229,9 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 			}
 		}
 		ram := plan.PreparationRAM(c.Sample, running)
+		if staged := w.machines[m.ID]; staged != nil {
+			m = staged
+		}
 		if ram == 0 || awaitingRAM(m, c.Sample) {
 			return
 		}

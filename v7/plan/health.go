@@ -80,7 +80,8 @@ func (p *pass) capacityRAM(j *job, vi int, m *machine) {
 	// Recover the two independent limits before the minimum: sampled free
 	// minus reserve/holds, and the owner-adjusted ceiling minus commitments.
 	raw := clampBytes(ram.FreeBytes) - clampBytes(ram.AdmissionReserve())
-	var committed, held int64
+	committed := clampBytes(m.v.BuildRAM)
+	held := committed
 	for _, h := range m.holders {
 		committed += h.commit["ram"]
 		held += h.ramHold

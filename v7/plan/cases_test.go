@@ -776,6 +776,11 @@ func TestInteractiveRAMReserve(t *testing.T) {
 	if p := planChecked(t, snapshot([]contract.MachineView{m}, large)); len(p.Starts) != 0 || p.Reasons[large.ID].Code != contract.ReasonCantRunAnywhere {
 		t.Fatalf("oversized job on a shared host: %+v", p)
 	}
+	m.BuildRAM = 4 * gb
+	if p := planChecked(t, snapshot([]contract.MachineView{m}, cpuJob("waiting", 1, 1))); len(p.Starts) != 0 {
+		t.Fatalf("reserved the builder's RAM twice: %+v", p)
+	}
+	m.BuildRAM = 0
 	resident := cpuJob("resident", 1, 2)
 	run(&m, &resident, t0.Add(-time.Minute))
 	ram.FreeBytes = 7 * gb

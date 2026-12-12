@@ -418,7 +418,7 @@ func (q *Queue) setHostProfile(r contract.HostOff) (contract.HostState, error) {
 		return contract.HostState{}, apiErr(409, "host_not_drained", "take the host off and wait for it to become quiescent")
 	}
 	if r.Action == "profile" {
-		if !m.sharedHost {
+		if !m.supportsSharedHost {
 			return contract.HostState{}, apiErr(409, "worker_upgrade_required", "the worker must support shared host profiles")
 		}
 		sample := m.sample.WithInteractiveReserve(r.InteractiveReserveGB)

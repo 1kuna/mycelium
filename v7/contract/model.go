@@ -654,7 +654,7 @@ type MachineView struct {
 
 	CustodyIncomplete bool // worker cannot verify its local launch ledger
 
-	BuildRAM           uint64 // shared builder holds this RAM until cleanup
+	BuildRAM           uint64 `json:",omitempty"` // shared builder holds this RAM until cleanup
 	Prewarm            bool   // worker supports environment builds outside a grant
 	PublicEnvironments bool   // worker can retain read-only public environments for ephemeral jobs
 	Environments       map[string]EnvironmentPreparation

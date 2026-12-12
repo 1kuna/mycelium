@@ -1182,7 +1182,7 @@ func (w *worker) checkin() contract.Checkin {
 		Ready:              ready,
 		Prewarm:            true,
 		PrewarmReceipts:    true,
-		SharedHost:         true,
+		SupportsSharedHost: true,
 		PublicEnvironments: true,
 		BuildStaging:       buildStaging,
 		Cached:             cached,

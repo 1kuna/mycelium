@@ -1197,6 +1197,9 @@ type fixtureHost struct {
 }
 
 func (h fixtureHost) admit(p *plan) error {
+	if !p.Background {
+		return errors.New("shared host launched a foreground process")
+	}
 	p.Policy.Tool = h.tool
 	return nil
 }

@@ -416,7 +416,7 @@ func TestPreparationRechecksSharedGrant(t *testing.T) {
 		t.Fatal("builder did not start")
 	}
 	c := w.checkin()
-	if !c.SharedHost || c.BuildRAM != 1<<30 || c.Environments["env"].State != contract.EnvironmentBuilding {
+	if !c.SupportsSharedHost || c.BuildRAM != 1<<30 || c.Environments["env"].State != contract.EnvironmentBuilding {
 		t.Fatalf("build reservation missing: %+v", c)
 	}
 	w.mu.Lock()

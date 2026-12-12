@@ -2236,7 +2236,7 @@ func TestHostProfileInstalledSlice(t *testing.T) {
 	e := newEnv(t)
 	inv := inventory
 	inv.Role, inv.SliceGB, inv.SliceCores = "interactive", 4, 2
-	req := contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, SharedHost: true,
+	req := contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, SupportsSharedHost: true,
 		Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{
 			{Name: "ram", CapacityBytes: inv.RAMBytes, SliceBytes: 4 << 30, FreeBytes: 24 << 30, ReserveBytes: 4 << 30},
 		}}}
@@ -2283,7 +2283,7 @@ func TestHostProfilePreparation(t *testing.T) {
 	inv := inventory
 	inv.Kind.OS, inv.Kind.Arch = "darwin", "arm64"
 	inv.WheelImages, inv.IsolatedEnvironmentBuilds = true, "ready"
-	req := contract.Checkin{Machine: "mac", Session: "s", Inventory: &inv, Prewarm: true, PrewarmReceipts: true, SharedHost: true,
+	req := contract.Checkin{Machine: "mac", Session: "s", Inventory: &inv, Prewarm: true, PrewarmReceipts: true, SupportsSharedHost: true,
 		Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{
 			{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30},
 		}}}
@@ -2309,11 +2309,11 @@ func TestHostProfilePreparation(t *testing.T) {
 	s.WorkerData = contract.WorkerDataEphemeral
 	e.submit(s)
 	e.tick()
-	req.SharedHost = false
+	req.SupportsSharedHost = false
 	if r := check(); r.Recipe != nil {
 		t.Fatal("sent an unbounded build to a previous worker")
 	}
-	req.SharedHost = true
+	req.SupportsSharedHost = true
 	check()
 	e.tick()
 	req.Sample.Pools[0].FreeBytes = 12 << 30
@@ -2368,7 +2368,7 @@ func TestHostProfileAdmission(t *testing.T) {
 	e.tick()
 	// An owner burst between planning and the first offer must withhold it.
 	sample := contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 << 30, FreeBytes: 9 << 30}}}
-	reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", SharedHost: true, Sample: sample})
+	reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", SupportsSharedHost: true, Sample: sample})
 	if err != nil || find(reply, contract.ActStart) != nil || sample.Pools[0].InteractiveReserveBytes != 0 {
 		t.Fatalf("burst or changed raw sample: %+v %v", reply, err)
 	}
@@ -2387,6 +2387,9 @@ func TestUnsharedPlacementAfterProfileRemoval(t *testing.T) {
 	e.cfg.Planner = plan.New()
 	e.reopen()
 	e.checkin("m1", "s1")
+	// Keep the background planner from consuming the job between snapshots.
+	e.q.planMu.Lock()
+	defer e.q.planMu.Unlock()
 	e.submit(spec("one"))
 	snapshot := func() contract.Snapshot {
 		e.q.mu.Lock()
@@ -2404,7 +2407,7 @@ func TestUnsharedPlacementAfterProfileRemoval(t *testing.T) {
 	}
 	after := snapshot()
 	if !reflect.DeepEqual(before.Machines, after.Machines) {
-		t.Fatal("profile leaked into unshared placement inputs")
+		t.Fatalf("profile leaked into unshared placement inputs: before=%+v after=%+v", before.Machines, after.Machines)
 	}
 	placement := func(s contract.Snapshot) []byte {
 		p := e.cfg.Planner.Plan(s)

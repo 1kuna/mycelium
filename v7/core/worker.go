@@ -265,7 +265,7 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 	if reply.PrepareLimits != nil {
 		buildRAM = reply.PrepareLimits.GrantBytes
 	}
-	if changed || m.buildRAM != buildRAM || m.rec.InteractiveReserveGB > 0 && m.sharedHost != c.SharedHost ||
+	if changed || m.buildRAM != buildRAM || m.rec.InteractiveReserveGB > 0 && m.supportsSharedHost != c.SupportsSharedHost ||
 		roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || awaitingRAM(&m.rec, m.sample) != awaitingRAM(&m.rec, c.Sample) ||
 		!slices.Equal(m.ready, c.Ready) ||
 		m.prewarm != c.Prewarm || m.custodyIncomplete != custodyIncomplete || m.publicEnvironments != c.PublicEnvironments ||
@@ -282,7 +282,7 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 	}
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
 	m.prewarm, m.environments = c.Prewarm, c.Environments
-	m.preparing, m.buildRAM, m.sharedHost = preparing, buildRAM, c.SharedHost
+	m.preparing, m.buildRAM, m.supportsSharedHost = preparing, buildRAM, c.SupportsSharedHost
 	m.buildStaging = c.BuildStaging
 	m.publicEnvironments = c.PublicEnvironments
 	for _, r := range c.Attempts {
@@ -652,7 +652,7 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 	if staged := w.machines[c.Machine]; w.preparing != nil && staged != nil {
 		rec = staged
 	}
-	if len(starts) == 0 || rec.InteractiveReserveGB > 0 && !c.SharedHost || c.Ledger != "" && !c.LedgerComplete || awaitingRAM(rec, sample) || sample.MemoryStale {
+	if len(starts) == 0 || rec.InteractiveReserveGB > 0 && !c.SupportsSharedHost || c.Ledger != "" && !c.LedgerComplete || awaitingRAM(rec, sample) || sample.MemoryStale {
 		return
 	}
 	expected := map[contract.AttemptRef]map[string]uint64{}

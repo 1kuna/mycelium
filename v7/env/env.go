@@ -1036,9 +1036,13 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 	case exit = <-done:
 	case <-ctx.Done():
 		canceled = ctx.Err()
-		if boundedStop {
-			stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
+		if spec.IsolatedBuild {
+			stopCtx := context.Background()
+			if boundedStop {
+				var cancel context.CancelFunc
+				stopCtx, cancel = context.WithTimeout(stopCtx, 2*time.Second)
+				defer cancel()
+			}
 			exit, err = stopBuildStep(stopCtx, p, done)
 			if err != nil {
 				return contract.AttemptReading{}, errors.Join(ctx.Err(), errBuildStepStillRunning)

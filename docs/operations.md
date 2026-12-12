@@ -1006,19 +1006,18 @@ myce host status HOST [--wait] [--history]
 myce host off HOST [--wait] [--timeout 30s]       # finish running work, take no more
 myce host off HOST --stop [--wait]                # take no more; requeue running work
 myce host on HOST                                 # undo off
-myce host placement HOST --last-resort=true|false # use only when nothing else fits
-myce host role HOST --role node|services|interactive
+myce host profile HOST --shared=true --interactive-reserve-gb BURST_GIB
+myce host profile HOST --shared=false
 myce host off HOST DEVICE --reason TEXT
 myce host on HOST DEVICE
 ```
 
 Production waits when its eligible hosts are disabled. Explicit start and
-give-up deadlines still apply. Resume only maintenance you created. Host status shows current health, release,
-room, attempts and holds. Use `--history` to diagnose a fault with retained
-device evidence or worker telemetry. The previous queue returns its full
-report until upgraded. With `--wait`, host maintenance reports
-whether the queue has confirmed that the host is quiescent. A timeout leaves
-custody as recorded by the queue.
+give-up deadlines still apply. Resume only maintenance you created. Host status shows the installed
+role and slice, interactive reserve, attempts and holds. With `--wait`, host
+maintenance waits for a fresh report proving quiescence. A timeout leaves
+custody as recorded by the queue. See [shared interactive hosts](#shared-interactive-hosts)
+for the profile sequence.
 
 ### Whole-machine validation
 

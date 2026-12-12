@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
@@ -21,13 +22,43 @@ type stalledBuildStep struct {
 func (p stalledBuildStep) Done() <-chan contract.Exit { return p.done }
 func (p stalledBuildStep) Kill() error                { return nil }
 
-type stalledBuildRunner struct{ contract.Runner }
+type stalledBuildRunner struct {
+	contract.Runner
+	done chan contract.Exit
+}
 
-func (stalledBuildRunner) Start(_ context.Context, spec contract.ProcessSpec) (contract.Process, error) {
+func (r stalledBuildRunner) Start(_ context.Context, spec contract.ProcessSpec) (contract.Process, error) {
 	if err := spec.Record(contract.Custody{Dirs: spec.Dirs}); err != nil {
 		return nil, err
 	}
-	return stalledBuildStep{done: make(chan contract.Exit)}, nil
+	return stalledBuildStep{done: r.done}, nil
+}
+
+func TestWorkerBuildCancellationWaitsForExit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		runner := stalledBuildRunner{done: make(chan contract.Exit, 1)}
+		c := newCacheAt(root, nil, runner, nil)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ended := make(chan error, 1)
+		go func() {
+			req := contract.EnvRequest{BuildRunning: func(bool) {}}
+			_, err := c.runIsolatedBuildStep(ctx, root, root, "uv", []string{"uv"}, nil, req, installerLock{})
+			ended <- err
+		}()
+		synctest.Wait()
+		cancel()
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		if len(ended) > 0 {
+			t.Fatal("released builder before exit")
+		}
+		runner.done <- contract.Exit{Signaled: true}
+		if err := <-ended; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestCanceledIsolatedStepPreservesUnsettledCustody(t *testing.T) {
@@ -96,7 +127,7 @@ func TestIsolatedInstallerExitSurvivesCancellation(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			c := newCacheAt(stage, nil, exitingInstallerRunner{cancel: cancel, exit: tc.exit}, nil)
-			_, err := c.runIsolatedBuildStep(ctx, stage, stage, "uv", []string{"uv"}, nil, contract.EnvRequest{}, installerLock{})
+			_, err := c.runIsolatedBuildStep(ctx, stage, stage, "uv", []string{"uv"}, nil, contract.EnvRequest{BuildRunning: func(bool) {}}, installerLock{})
 			if !tc.hash {
 				if !errors.Is(err, context.Canceled) {
 					t.Fatalf("a stopped build must surface cancellation: %v", err)

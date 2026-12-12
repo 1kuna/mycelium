@@ -216,7 +216,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		Prewarm:           m.prewarm,
 		BuildRAM:          m.buildRAM, PublicEnvironments: m.publicEnvironments, Environments: m.environments, BuildStaging: m.buildStaging,
 	}
-	if v.Off == "" && m.rec.InteractiveReserveGB > 0 && !m.sharedHost {
+	if v.Off == "" && m.rec.InteractiveReserveGB > 0 && !m.supportsSharedHost {
 		v.Off = "worker upgrade required for shared host profile"
 	}
 	if v.Off == "" && m.rec.Leaving {
