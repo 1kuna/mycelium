@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -97,6 +98,7 @@ func TestWindowsSwitchOffWithWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Logf("submitted checkpoint fixture %s at %s", j.ID, time.Now().Format(time.RFC3339Nano))
 	// The script's readiness file proves PowerShell reached the checkpoint
 	// loop, independently of when the queue receives the start report.
 	attempt := filepath.Join(trial.root, "attempts", j.ID+"-1")
@@ -105,6 +107,7 @@ func TestWindowsSwitchOffWithWork(t *testing.T) {
 	defer ticks.Stop()
 	for {
 		if _, err := os.Stat(ready); err == nil {
+			t.Logf("checkpoint loop ready at %s", time.Now().Format(time.RFC3339Nano))
 			break
 		} else if !os.IsNotExist(err) {
 			t.Fatal(err)
@@ -209,6 +212,33 @@ type windowsTrialWorker struct {
 	err    error
 }
 
+type windowsTrialClient struct {
+	*client.Client
+	t    *testing.T
+	last string
+}
+
+func (c *windowsTrialClient) Checkin(ctx context.Context, in contract.Checkin) (contract.CheckinReply, error) {
+	reply, err := c.Client.Checkin(ctx, in)
+	var trace strings.Builder
+	fmt.Fprintf(&trace, "ledger complete=%t, memory stale=%t, pools=%d, period=%s, error=%v",
+		in.LedgerComplete, in.Sample.MemoryStale, len(in.Sample.Pools), reply.Period, err)
+	for _, d := range reply.Directives {
+		fmt.Fprintf(&trace, ", directive %s/%d=%s", d.Ref.Job, d.Ref.Attempt, d.Action)
+	}
+	for _, a := range in.Attempts {
+		fmt.Fprintf(&trace, ", attempt %s/%d=%s started=%t", a.Ref.Job, a.Ref.Attempt, a.Phase, a.Started)
+		if a.Cause != nil {
+			fmt.Fprintf(&trace, " cause=%s", a.Cause.Code)
+		}
+	}
+	if line := trace.String(); line != c.last {
+		c.t.Logf("worker check-in at %s: %s", time.Now().Format(time.RFC3339Nano), line)
+		c.last = line
+	}
+	return reply, err
+}
+
 func startWindowsTrial(t *testing.T, tray io.Reader) (*client.Client, *windowsTrialWorker) {
 	t.Helper()
 	var root string
@@ -237,6 +267,7 @@ func startWindowsTrial(t *testing.T, tray io.Reader) (*client.Client, *windowsTr
 	bound := make(chan struct{})
 	cfg.Bound = func() { close(bound) }
 	if tray != nil {
+		cfg.API = &windowsTrialClient{Client: c, t: t}
 		go watchWindowsSwitch(run, cfg, bound, tray, io.Discard)
 	}
 	w := &windowsTrialWorker{root: node.StateRoot, exited: make(chan struct{})}
