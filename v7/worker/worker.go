@@ -138,9 +138,9 @@ type worker struct {
 	saved             bool   // this session is on disk for the next worker process
 	tried             string // release version last tried, so a failing upgrade isn't retried every check-in
 	upgraded          bool
-	// startMu is held across Runner.Start; reexec, set under it once the
-	// binary is replaced, keeps any further start from beginning.
-	startMu     sync.Mutex
+	// Independent starts share the lock. Re-exec takes it exclusively to
+	// finish every custody handoff and prevent new ones.
+	startMu     sync.RWMutex
 	reexec      bool
 	left        bool // the queue says this machine is leaving, and it holds no attempt
 	asleep      bool // a sleep notice went out: no check-in until the machine wakes

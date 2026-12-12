@@ -458,13 +458,13 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	// The tree must outlive this worker process (MY-55): it never ends with a context.
 	// An upgrade's re-exec waits for a start in flight: one between its
 	// custody record and the go-ahead would leave a supervisor that ran nothing.
-	w.startMu.Lock()
+	w.startMu.RLock()
 	if w.reexec {
-		w.startMu.Unlock()
+		w.startMu.RUnlock()
 		return nil // the next process launches it again from its record
 	}
 	proc, err := w.cfg.Runner.Start(context.WithoutCancel(a.ctx), spec)
-	w.startMu.Unlock()
+	w.startMu.RUnlock()
 	if err != nil {
 		return w.refuse(a, causeOf(err, "launch_failed"), err)
 	}

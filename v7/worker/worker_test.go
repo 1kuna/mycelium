@@ -935,6 +935,29 @@ func TestStoppedWorkerChecksExtensionSetupCustody(t *testing.T) {
 	}
 }
 
+func TestIndependentStartsOverlap(t *testing.T) {
+	h := newHarness(t)
+	h.runner.recorded, h.runner.proceed = make(chan struct{}, 2), make(chan struct{})
+	defer close(h.runner.proceed)
+	ref2 := contract.AttemptRef{Job: "job-2", Attempt: 1}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1), start(ref2)}})
+	h.cycle()
+	// Both supervisors must reach durable custody before either gets its go-ahead.
+	for range 2 {
+		select {
+		case <-h.runner.recorded:
+		case <-time.After(3 * time.Second):
+			t.Fatal("one pending start blocked the other grant")
+		}
+	}
+	h.runner.proceed <- struct{}{}
+	h.until(func() bool { return h.phase(ref1, contract.PhaseRunning)() || h.phase(ref2, contract.PhaseRunning)() }, false)
+	h.cycle()
+	if attempts := h.api.last().Attempts; len(attempts) != 2 || attempts[0].Started == attempts[1].Started {
+		t.Fatalf("expected one running and one pending grant: %+v", attempts)
+	}
+}
+
 func TestUpgradeKeepsCustodyLockUntilReexec(t *testing.T) {
 	h := newHarness(t)
 	h.stop()

@@ -276,8 +276,6 @@ type fakeRunner struct {
 }
 
 func (r *fakeRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.Process, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	p := newProc(s.Ref, s.Dirs, r.ev)
 	if r.waiting {
 		p.started = time.Time{}
@@ -292,21 +290,19 @@ func (r *fakeRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.
 		<-r.proceed
 	}
 	// As the runtime does, the job runs only with its custody on disk.
-	if recs, _ := readRecords(filepath.Dir(filepath.Dir(s.Dirs.Root))); !slicesContainsCustody(recs, s.Ref) {
+	data, err := os.ReadFile(recordPath(filepath.Dir(filepath.Dir(s.Dirs.Root)), s.Ref))
+	if err != nil {
+		return nil, err
+	}
+	var rec record
+	if json.Unmarshal(data, &rec) != nil || rec.Ref != s.Ref || rec.Custody == nil || *rec.Custody != p.Custody() {
 		return nil, errors.New("job would run before its custody was recorded")
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.starts, r.procs = append(r.starts, s), append(r.procs, p)
 	r.ev.add("start")
 	return p, nil
-}
-
-func slicesContainsCustody(recs []record, ref contract.AttemptRef) bool {
-	for _, r := range recs {
-		if r.Ref == ref && r.Custody != nil {
-			return true
-		}
-	}
-	return false
 }
 
 func (r *fakeRunner) Adopt(_ context.Context, c contract.Custody, logs io.Writer, from int64) (contract.Process, error) {
