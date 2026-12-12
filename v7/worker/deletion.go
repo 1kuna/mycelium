@@ -118,7 +118,11 @@ func (w *worker) retryCustody(a *attempt, op func() error) bool {
 		if err == nil {
 			return true
 		}
-		log.Printf("worker: %v: custody update pending: %v", a.ref, err)
+		if w.cfg.Cluster == "" {
+			log.Printf("worker: %v: deletion pending: %v", a.ref, err)
+		} else {
+			log.Printf("worker: %v: custody update pending: %v", a.ref, err)
+		}
 		select {
 		case <-w.ctx.Done():
 			return false

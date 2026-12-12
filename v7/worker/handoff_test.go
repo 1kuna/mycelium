@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
@@ -327,7 +328,60 @@ func TestReplicatedRebindFailure(t *testing.T) {
 	h.cycle()
 	h.expectBound(true)
 	recs, err := readRecords(h.root)
-	if err != nil || len(recs) != 1 || recs[0].Session != h.w.session || len(h.runner.starts) != 1 {
+	if err != nil || len(recs) != 1 || recs[0].Session != h.w.session || h.runner.count() != 1 {
 		t.Fatalf("failed to rebind the running attempt exactly once: %v", err)
 	}
+}
+
+func TestReplicatedResultAndRelease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, api := replicatedWorker(t)
+		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+		h.cycle()
+		synctest.Wait()
+		block := recordPath(h.root, ref1) + ".tmp"
+		failWrite := func() {
+			if err := os.Mkdir(block, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		retry := func() {
+			if err := os.Remove(block); err != nil {
+				t.Fatal(err)
+			}
+			h.clock.Advance(firstPeriod)
+			synctest.Wait()
+		}
+		failWrite()
+		h.runner.proc(0).exit(contract.Exit{})
+		synctest.Wait()
+		if _, ok := api.result(); ok {
+			t.Fatal("delivered a result before recording it")
+		}
+		retry()
+		if _, ok := api.result(); !ok {
+			t.Fatal("lost the result on retry")
+		}
+		failWrite()
+		api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease}}})
+		h.cycle()
+		synctest.Wait()
+		if !h.phase(ref1, contract.PhaseExited)() {
+			t.Fatal("released custody before recording it")
+		}
+		retry()
+		if !h.phase(ref1, contract.PhaseReleased)() {
+			t.Fatal("lost release on retry")
+		}
+		api.drop = 1
+		h.cycle()
+		if h.gone(ref1)() {
+			t.Fatal("forgot release before acknowledgement")
+		}
+		api.edit = func(r *contract.CheckinReply) { r.Binding.Replayed = true }
+		h.cycle()
+		if !h.gone(ref1)() {
+			t.Fatal("missed the replayed release acknowledgement")
+		}
+	})
 }

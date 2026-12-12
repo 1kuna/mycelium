@@ -635,33 +635,34 @@ func (w *worker) releaseRecoveredAttempt(a *attempt) {
 	if !w.retryCustody(a, func() error { return w.releaseImageCopy(a.dirs.Root) }) {
 		return
 	}
-	if !w.rememberRelease(a, true) {
+	var hold func()
+	if !w.retryCustody(a, func() error {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if err := w.rememberReleaseLocked(a, true); err != nil {
+			return err
+		}
+		a.phase = contract.PhaseReleased
+		hold, a.recoveredHold = a.recoveredHold, nil
+		return nil
+	}) {
 		return
 	}
-	w.mu.Lock()
-	a.phase = contract.PhaseReleased
-	hold := a.recoveredHold
-	a.recoveredHold = nil
-	w.mu.Unlock()
 	hold()
 	w.poke()
 }
 
-// rememberRelease replaces the launch payload with an exact exit receipt.
+// rememberReleaseLocked replaces the launch payload with an exact exit receipt.
 // A re-exec before the check-in acknowledgement can resend that receipt.
-func (w *worker) rememberRelease(a *attempt, preserve bool) bool {
-	return w.retryCustody(a, func() error {
-		w.mu.Lock()
-		defer w.mu.Unlock()
-		rec := record{Ref: a.ref, Dirs: a.dirs, Session: a.rec.Session, Released: true, Preserved: preserve, DeleteTree: !preserve}
-		if err := w.writeRecord(rec); err != nil {
-			if w.cfg.Cluster != "" {
-				return err
-			}
-			log.Printf("worker: %v: write release custody: %v", a.ref, err)
-			return nil
+func (w *worker) rememberReleaseLocked(a *attempt, preserve bool) error {
+	rec := record{Ref: a.ref, Dirs: a.dirs, Session: a.rec.Session, Released: true, Preserved: preserve, DeleteTree: !preserve}
+	if err := w.writeRecord(rec); err != nil {
+		if w.cfg.Cluster != "" {
+			return err
 		}
-		a.rec = rec
+		log.Printf("worker: %v: write release custody: %v", a.ref, err)
 		return nil
-	})
+	}
+	a.rec = rec
+	return nil
 }

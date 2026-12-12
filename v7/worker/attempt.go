@@ -1206,13 +1206,15 @@ func (w *worker) end(a *attempt) {
 		w.finishDeletion(a)
 		return
 	}
-	w.mu.Lock()
-	recordRelease := a.dirs.Root != "" && (w.custodyProofs || w.cfg.Cluster != "")
-	if recordRelease {
+	if !w.retryCustody(a, func() error {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if a.dirs.Root == "" || !w.custodyProofs && w.cfg.Cluster == "" {
+			return nil
+		}
 		a.keepReport = true
-	}
-	w.mu.Unlock()
-	if recordRelease && !w.rememberRelease(a, keep) {
+		return w.rememberReleaseLocked(a, keep)
+	}) {
 		return
 	}
 	switch {
