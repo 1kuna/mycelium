@@ -47,7 +47,7 @@ QUEUE_RETRY_WINDOW = 120.0
 
 
 class _QueueRecovery:
-    """Bound consecutive failures while leaving healthy requests untimed."""
+    """Back off across consecutive failures, bounded by the caller for waits."""
 
     def __init__(self, clock, jitter):
         self.clock = clock
@@ -70,15 +70,18 @@ class _QueueRecovery:
             return owner_end
         return self.deadline if owner_end is None else min(self.deadline, owner_end)
 
-    def pause(self, error, owner_end, started):
+    def pause(self, error, owner_end, started, *, waiting=False):
         now = self.clock.monotonic()
         if isinstance(error, APIError) and error.status == 429:
             self.pressure.observe(now - started)
             delay = self.pressure.next(now, error=error)
         else:
-            if self.deadline is None:
-                self.deadline = now + QUEUE_RETRY_WINDOW
-                print("myce: queue appears to be restarting; retrying", file=sys.stderr)
+            if self.last_error is None:
+                if waiting:
+                    print("myce: queue stalled or unreachable, still waiting for job status", file=sys.stderr)
+                else:
+                    self.deadline = now + QUEUE_RETRY_WINDOW
+                    print("myce: queue appears to be restarting; retrying", file=sys.stderr)
             self.last_error = error
             factor = 1 + self.jitter()
             delay = max(min(10.0, self.delay * factor), getattr(error, "retry_after", 0) * factor)
@@ -431,11 +434,11 @@ class Client:
             return False
         if isinstance(error, QueueStalledError):
             cause = error.cause
-            # A progress probe reaching an unavailable listener is different
-            # from a queue reporting that its lock has stopped advancing.
+            if cause is None:
+                return policy == "wait"
             if isinstance(cause, URLError) and not isinstance(cause.reason, OSError):
                 return False
-            return cause is not None and Client._retryable(cause, policy)
+            return Client._retryable(cause, policy)
         cause = error.reason if isinstance(error, URLError) else error
         if isinstance(cause, ssl.SSLError):
             # Only known broken-record/connection failures are recoverable.
@@ -452,7 +455,8 @@ class Client:
                     None, "", "request_failed", "queue_stopping", "client_rate_limited",
                     "observation_shed_control_pressure"}
             if policy == "wait":
-                return error.code != "job_reply_invalid" and (error.status in {408, 429} or error.status >= 500)
+                return error.code == "queue_stalled" or (
+                    error.code != "job_reply_invalid" and error.status in {408, 429, 502, 503, 504})
             return error.status in {429, 502, 503, 504} and error.code not in {
                 "job_reply_invalid", "file_blob_unavailable", "custody_pending", "file_store_busy"}
         return policy in {"read", "keyed", "upload", "wait"}
@@ -1329,10 +1333,7 @@ class Client:
                     end = job_end if end is None else min(end, job_end)
 
         def remaining_budget():
-            if recovery.expired(end):
-                raise recovery.error() from recovery.last_error
-            attempt_end = recovery.end(end)
-            remaining = math.inf if attempt_end is None else attempt_end - self._clock.monotonic()
+            remaining = math.inf if end is None else end - self._clock.monotonic()
             if remaining <= 0:
                 raise timed_out()
             return remaining
@@ -1347,7 +1348,7 @@ class Client:
                 after = {key: jobs[key]["revision"] for key in batch if key in jobs}
                 # Allow a transport recovery period for transit beyond the hold.
                 transport_timeout = max(self.timeout or 0, seconds + RECOVERY_PERIOD)
-                observations = self._wait_batch(batch, after, seconds, transport_timeout, deadline=recovery.end(end))
+                observations = self._wait_batch(batch, after, seconds, transport_timeout, deadline=end)
                 for original, row in zip(batch, observations):
                     if "spec" not in row and "spec" in jobs.get(original, {}):
                         row["spec"] = jobs[original]["spec"]
@@ -1359,7 +1360,7 @@ class Client:
                         try:
                             budget = min(self.timeout or math.inf, remaining_budget())
                             observed = self._read_job(row["id"], timeout=budget if math.isfinite(budget) else None,
-                                                      wait=True, deadline=recovery.end(end))
+                                                      wait=True, deadline=end)
                         except REQUEST_ERRORS as error:
                             if not self._retryable(error, "wait"):
                                 raise
@@ -1384,8 +1385,8 @@ class Client:
                 failure = error
             if failure is not None:
                 remaining_budget()
-                recovery.pause(failure, end, started)
-            elif recovery.deadline is not None:
+                recovery.pause(failure, end, started, waiting=True)
+            elif recovery.last_error is not None:
                 recovery = _QueueRecovery(self._clock, self._jitter)
 
         return [results[job_id] for job_id in ids]
