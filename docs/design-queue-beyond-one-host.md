@@ -5,6 +5,9 @@ Approved design for [MY-40](DECISIONS.md#my-40) and
 [single-queue design](design-proposal.md) stays in force until the stage 3
 cutover.
 
+The [fleet replication proposal](design-queue-consensus.md) revisits where
+commits live and what must stay online after the loss of one disk or machine.
+
 ## Recommendation
 
 Use the NAS to keep one authoritative record of queue changes. Run a small
