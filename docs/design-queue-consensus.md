@@ -177,16 +177,26 @@ Use the same representation for migration, replication and snapshots.
 
 ### Current reads
 
-Only the leader answers authoritative requests, including history, waits,
+Only the leader admits authoritative requests, including history, waits,
 negative lookups, duplicate receipts and refusals. For a read, obtain a
 fresh quorum-backed `ReadIndex` (`ReadOnlySafe`). Give each call, including
 each retry, a unique context made from cluster and member IDs, a durable
 boot incarnation and a per-boot counter. Match the exact context and term,
-apply through the returned index, then read a consistent view. Drop late
-responses after timeout or term change. Resume waits by queue sequence,
+then apply through the returned index locally. Use a SQLite snapshot whose
+queue sequence matches the published memory image. Retry on mismatch.
+Drop timed-out responses. Resume waits by queue sequence,
 taking a fresh snapshot if history was pruned. Followers and learners
 serve only explicitly stale local diagnostics with their applied position.
 They forward current requests or return retryable unavailability.
+
+### Completing a read after step-down
+
+The quorum confirms leadership after the read begins. The returned index
+covers every write committed before the call, and those entries stay
+committed across elections. A matching snapshot taken after local apply
+therefore gives a linearizable answer even if leadership changes before
+the reply. The read can finish without checking the term again. Every
+new call needs its own quorum confirmation.
 
 ## What a start commits
 
@@ -456,8 +466,8 @@ must run on a laptop without Docker, a GPU or a NAS.
   including a lost reply and a retry budget one loss from exhaustion.
 - Freeze each voter in turn in local reads, sync and apply with sockets
   open. Require completed new decisions **before unblocking it**. Partition
-  the old leader, then isolate all three. Require zero authoritative
-  answers or new offers on the minority. Replay delayed replies, swap a
+  the old leader, then isolate all three. Require the minority to reject
+  new authoritative reads and offers. Replay delayed replies, swap a
   voter across a crash in joint consensus, then restart the entire group.
   Interrupt snapshot install and rejoin past compaction. Compare canonical
   state digests at equal applied indexes and check recorded operation

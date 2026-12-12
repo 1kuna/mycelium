@@ -365,3 +365,27 @@ func TestDriverFencesQueuedCalls(t *testing.T) {
 		})
 	}
 }
+
+func TestDriverSnapshotWithdrawal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := queueCluster(t)
+		n := m.campaign()
+		d := startDriver(n)
+		m.peers[1].node = nil
+		defer d.Close()
+		done := make(chan error, 1)
+		release := make(chan struct{})
+		go func() {
+			done <- d.CurrentSnapshot(t.Context(), d.LeaderTerm(), func(*store.Tx) error {
+				<-release
+				return nil
+			})
+		}()
+		drive(t, m, d)
+		n.progress.withdraw()
+		close(release)
+		if err := <-done; !errors.Is(err, ErrWithdrawn) {
+			t.Fatalf("snapshot escaped withdrawal: %v", err)
+		}
+	})
+}

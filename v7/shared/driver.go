@@ -142,6 +142,24 @@ func (d *Driver) Read(ctx context.Context, term uint64, fn func(*store.Tx) ([]by
 	return d.submit(ctx, term, Control, nil, fn, nil)
 }
 
+// CurrentSnapshot runs a potentially long read off the owner after ReadIndex
+// and local apply. A later step-down cannot undo those commits. Callers
+// combining the snapshot with memory must match their queue sequences.
+func (d *Driver) CurrentSnapshot(ctx context.Context, term uint64, fn func(*store.Tx) error) error {
+	_, err := d.Read(ctx, term, func(*store.Tx) ([]byte, error) { return nil, nil })
+	if err != nil {
+		return err
+	}
+	err = d.LocalSnapshot(fn)
+	if d.node.progress.stopped() {
+		return ErrWithdrawn
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
 // LocalSnapshot lets a new leader rebuild private state outside the Raft
 // owner. The snapshot can be stale. Validate its sequence with Read before
 // publishing it or using it to answer a request.

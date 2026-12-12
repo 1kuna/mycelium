@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -111,12 +112,42 @@ func (v *voters) open(cfg Config) *Leader {
 	v.t.Helper()
 	var l *Leader
 	var err error
-	go func() { l, err = OpenLeader(v.t.Context(), cfg, v.drivers[1]) }()
+	// Exercise individual routes while the public constructor requires
+	// the full authority. Keep the actual load and quorum barrier.
+	d := v.drivers[1]
+	go func() { l, err = loadLeader(v.t.Context(), cfg, d, d.LeaderTerm()) }()
 	v.drain()
 	if err != nil || l == nil {
 		v.t.Fatalf("open leader: %v", err)
 	}
 	return l
+}
+
+func TestLeaderAuthorityCoverage(t *testing.T) {
+	standalone := reflect.TypeFor[*Queue]()
+	authority := reflect.TypeFor[queueAuthority]()
+	for i := range standalone.NumMethod() {
+		name := standalone.Method(i).Name
+		if name == "StartServing" || name == "Close" {
+			continue // local queue lifecycle
+		}
+		if _, ok := authority.MethodByName(name); !ok {
+			t.Errorf("authority gate omits %s", name)
+		}
+	}
+}
+
+func TestOpenLeaderRequiresAllRoutes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t)
+		v := newVoters(t, e)
+		l, err := drive(v, func() (*Leader, error) {
+			return OpenLeader(t.Context(), e.cfg, v.drivers[1])
+		})
+		if l != nil || !errors.Is(err, errIncompleteLeader) {
+			t.Fatalf("opened incomplete authority on an elected voter: %v", err)
+		}
+	})
 }
 
 func (v *voters) holdProposal() {
@@ -225,6 +256,76 @@ func TestLeaderSettingPublication(t *testing.T) {
 		v.drain()
 		if err := <-done; !errors.Is(err, shared.ErrUnavailable) {
 			t.Fatalf("stale image proposed a write: %v", err)
+		}
+	})
+}
+
+func TestLeaderStatusSnapshot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t)
+		ctx := t.Context()
+		if err := e.q.RecordStoreRefusal("worker", "upload", "retry", 123); err != nil {
+			t.Fatal(err)
+		}
+		v := newVoters(t, e)
+		l, stale := v.open(e.cfg), v.open(e.cfg)
+		submit := func(id string) contract.Job {
+			j, err := drive(v, func() (contract.Job, error) {
+				return l.Submit(WithOperationID(ctx, id), contract.SubmitRequest{Spec: spec(id)})
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return j
+		}
+		kept, live := submit("first"), submit("second")
+		if _, err := drive(v, func() (contract.Cancellation, error) {
+			return l.Cancel(WithOperationID(ctx, "cancel"), kept.ID)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		view, err := drive(v, func() (contract.View, error) { return l.View(ctx) })
+		if err != nil || view.Seq != l.applied || view.Retained != 1 || len(view.Jobs) != 2 {
+			t.Fatalf("status lost committed rows or version: %+v %v", view, err)
+		}
+		states := map[string]contract.JobState{}
+		for _, j := range view.Jobs {
+			states[j.ID] = j.State
+		}
+		if states[live.ID] != contract.StateQueued || states[kept.ID] != contract.StateCancelled {
+			t.Fatalf("wrong status snapshot: %v", states)
+		}
+		history, err := drive(v, func() ([]contract.CapacityMiss, error) {
+			return l.CapacityHistory(t0, t0)
+		})
+		if err != nil || len(history) != 1 || history[0].Bytes != 123 {
+			t.Fatalf("missing capacity history: %+v %v", history, err)
+		}
+		if got, err := drive(v, func() (contract.View, error) { return stale.View(ctx) }); !errors.Is(err, shared.ErrUnavailable) || len(got.Jobs) != 0 {
+			t.Fatalf("mixed old memory with current SQLite: %+v %v", got, err)
+		}
+	})
+}
+
+func TestLeaderDropsLateStatus(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t)
+		v := newVoters(t, e)
+		l := v.open(e.cfg)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var out string
+		var err error
+		go func() {
+			out, err = currentView(ctx, l, func(q queueView) (string, error) {
+				q.mu.Unlock()
+				cancel()
+				return "late", nil
+			})
+		}()
+		v.drain()
+		if out != "" || !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled projection escaped: %q %v", out, err)
 		}
 	})
 }

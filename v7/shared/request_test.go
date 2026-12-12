@@ -257,6 +257,13 @@ func TestMinorityCannotServeReceipt(t *testing.T) {
 	default:
 		t.Fatal("missed buffered reply")
 	}
+	read, err := n.Read(t.Context(), n.LeaderTerm(), func(*store.Tx) ([]byte, error) {
+		return []byte("confirmed"), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.drain()
 	m.drop = func(p packet) bool {
 		return (p.link.from == 2 || p.link.from == 3) != (p.to == 2 || p.to == 3)
 	}
@@ -267,6 +274,9 @@ func TestMinorityCannotServeReceipt(t *testing.T) {
 	m.drain()
 	pending(t, retry)
 	m.advance(30)
+	if got, err := read.Wait(); err != nil || string(got.Value) != "confirmed" || got.Seq != 2 {
+		t.Fatalf("lost confirmed read: %+v %v", got, err)
+	}
 	for _, r := range []*Request{first, retry} {
 		if _, err := r.Wait(); !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("lost term served a reply: %v", err)

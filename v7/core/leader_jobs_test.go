@@ -234,7 +234,7 @@ func TestLeaderJobControl(t *testing.T) {
 	})
 }
 
-func TestLeaderJobReadFences(t *testing.T) {
+func TestLeaderJobReadIndex(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := newEnv(t)
 		j := e.submit(spec("job"))
@@ -255,8 +255,16 @@ func TestLeaderJobReadFences(t *testing.T) {
 		if err := <-done; code(err) != contract.CodeJobUnknown {
 			t.Fatalf("negative lookup: %v", err)
 		}
-		go func() { _, err := l.Job(t.Context(), j.ID); done <- err }()
+		var got contract.Job
+		go func() {
+			var err error
+			got, err = l.Job(t.Context(), j.ID)
+			done <- err
+		}()
 		v.drain()
+		if len(done) != 0 {
+			t.Fatal("job returned before portability finished")
+		}
 		if !l.q.mu.TryLock() {
 			t.Fatal("portability held queue lock")
 		}
@@ -270,8 +278,11 @@ func TestLeaderJobReadFences(t *testing.T) {
 			t.Fatal(err)
 		}
 		close(blocked)
-		if err := <-done; !errors.Is(err, shared.ErrUnavailable) {
-			t.Fatalf("job escaped after term loss: %v", err)
+		if err := <-done; err != nil || got.ID != j.ID || got.State != j.State {
+			t.Fatalf("lost quorum-confirmed job after step-down: %+v %v", got, err)
+		}
+		if _, err := l.Job(t.Context(), j.ID); !errors.Is(err, shared.ErrUnavailable) {
+			t.Fatalf("former leader admitted a new lookup: %v", err)
 		}
 	})
 }

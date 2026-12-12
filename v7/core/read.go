@@ -463,12 +463,16 @@ func (q *Queue) tier(s contract.Spec) *contract.PriorityPolicyRef {
 // jobs that finished within retention.
 func (q *Queue) View(ctx context.Context) (contract.View, error) {
 	q.mu.Lock()
+	return q.local().view(q.db.Seq())
+}
+
+func (q queueView) view(seq uint64) (contract.View, error) {
 	now := q.clock.Now()
 	v := contract.View{At: now, Plan: q.plan, Policy: q.policy}
 	for slot, since := range q.capacitySpells {
 		v.CapacitySpells = append(v.CapacitySpells, slot.spell(since, q.plan.At))
 	}
-	v.Seq = q.db.Seq()
+	v.Seq = seq
 	live := map[string]bool{}
 	for _, j := range q.jobs {
 		v.Jobs = append(v.Jobs, q.project(j))
@@ -487,7 +491,7 @@ func (q *Queue) View(ctx context.Context) (contract.View, error) {
 	q.mu.Unlock()
 
 	v.ResultRetention = q.resultRetention()
-	err := q.db.Read(func(tx *store.Tx) error {
+	err := q.read(func(tx *store.Tx) error {
 		return tx.Jobs("live=0 AND finished >= ?", []any{now.Add(-v.ResultRetention).UnixNano()}, func(j *store.Job) error {
 			if !live[j.ID] {
 				v.Jobs = append(v.Jobs, q.record(j))
