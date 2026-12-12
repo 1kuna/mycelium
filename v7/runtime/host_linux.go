@@ -22,9 +22,10 @@ import (
 // session where the host has none) and confines them with bubblewrap, or
 // with Landlock and seccomp where namespaces are refused.
 type linuxHost struct {
-	slice    string // "" = no containment
-	enforcer string // bwrap | landlock | ""
-	tool     string
+	probePidfd func() error
+	slice      string // "" = no containment
+	enforcer   string // bwrap | landlock | ""
+	tool       string
 }
 
 func grantLaunchPlan(*plan) error { return nil }
@@ -48,7 +49,7 @@ func newHost(cfg Config) (host, error) {
 		return nil, err
 	}
 	m := sandboxMode()
-	h := linuxHost{enforcer: m.enforcer, tool: m.tool}
+	h := linuxHost{enforcer: m.enforcer, tool: m.tool, probePidfd: checkPidfd}
 	if cfg.Slice != "" {
 		slice, err := setupSlice(cfg.Slice)
 		if err != nil {
@@ -109,7 +110,18 @@ func detectSandboxes() []string {
 	return nil
 }
 
+func (h linuxHost) checkControl() error {
+	probe := h.probePidfd
+	if probe == nil {
+		probe = checkPidfd
+	}
+	return probe()
+}
+
 func (h linuxHost) admit(p *plan) error {
+	if err := h.checkControl(); err != nil {
+		return fmt.Errorf("runtime: pidfd process control: %w", err)
+	}
 	switch {
 	case p.Policy.IsolatedBuild && h.enforcer != "bwrap":
 		return fmt.Errorf("runtime: isolated environment builds require bubblewrap")
@@ -147,6 +159,9 @@ func (h linuxHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
 }
 
 func (h linuxHost) openGroup(c contract.Custody, p *plan) (group, error) {
+	if err := h.checkControl(); err != nil {
+		return nil, custodyError(err)
+	}
 	if path, ok := strings.CutPrefix(c.Group, "cgroup:"); ok {
 		if h.slice == "" || !within(h.slice, path) || path == h.slice {
 			return nil, fmt.Errorf("runtime: custody cgroup %q is outside the worker slice", path)
@@ -160,7 +175,7 @@ func (h linuxHost) openGroup(c contract.Custody, p *plan) (group, error) {
 	}
 	g := newSessionGroup(n, nil)
 	g.birth = c.Birth
-	return g, g.checkLeader()
+	return g, nil
 }
 
 func (linuxHost) devices(p *plan, pids []int, cuda computeMemory) (map[string]uint64, error) {

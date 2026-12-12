@@ -355,6 +355,9 @@ func waitForEnvironmentAttachment(ctx context.Context, pipe *os.File) (io.ReadCl
 // (contract.CauseExitUnknown) when there is none, so its files and its
 // result are never discarded as if the job had not run.
 func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, from int64) (contract.Process, error) {
+	if c.Leader <= 0 || c.Birth == "" {
+		return nil, custodyError(errors.New("missing supervisor identity"))
+	}
 	if err := r.init(); err != nil {
 		return nil, err
 	}
@@ -373,6 +376,13 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 	alive, err := sameProcess(c.Leader, c.Birth)
 	if err != nil {
 		return nil, err
+	}
+	if !alive {
+		if session, ok := g.(*sessionGroup); ok {
+			if _, err := session.members(); err != nil {
+				return nil, custodyError(err)
+			}
+		}
 	}
 	proc := newProcess(r.host, &p, g, c.Leader, c.Birth)
 	if logs != nil && p.spoolsLogs() {

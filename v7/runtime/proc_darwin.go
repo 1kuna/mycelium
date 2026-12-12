@@ -165,6 +165,10 @@ func sameProcess(pid int, birth string) (bool, error) {
 // ReapInheritedChildren is currently only needed on Linux.
 func ReapInheritedChildren() error { return nil }
 
+func (r *launchMember) start() error   { return r.cmd.Start() }
+func (r *launchMember) observe() error { return waitExit(r.cmd.Process.Pid, "") }
+func (r *launchMember) release()       {}
+
 // waitExit blocks until the process with this birth identity exits. It need
 // not be our child (an adopted supervisor).
 func waitExit(pid int, birth string) error {

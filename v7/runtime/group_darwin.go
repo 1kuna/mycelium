@@ -130,6 +130,15 @@ func (g *darwinUIDGroup) changeMonitor(sig syscall.Signal) error {
 	return signalProcess(m.PID, m.Birth, sig)
 }
 
+func signalMember(g group, pid int, birth string, sig syscall.Signal) error {
+	if member, err := stillMember(g, pid); err != nil || !member {
+		return err
+	}
+	return signalProcess(pid, birth, sig)
+}
+
+// Darwin has no pidfd. Checking the kernel unique ID immediately before
+// kill narrows but cannot close the PID reuse window between the two calls.
 func signalProcess(pid int, birth string, sig syscall.Signal) error {
 	if pid <= 0 || birth == "" {
 		return nil

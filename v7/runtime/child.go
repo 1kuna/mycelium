@@ -356,7 +356,9 @@ func supervise(path string) int {
 	}
 	waitErr := cmd.Wait()
 	if !p.KernelGroup {
-		reapOrphans(p.hasDevice("xpu"))
+		if err := reapOrphans(p.hasDevice("xpu")); err != nil {
+			return fault(err)
+		}
 	}
 	rec := exitRecord{Started: started}
 	if ended {
@@ -456,6 +458,28 @@ func writeReserved(f *os.File, data []byte) error {
 // exited. Sidecars have no save path, so the grace buys only log output.
 const sidecarGrace = 5 * time.Second
 
+// A direct child left waitable reserves its PID and hence its PGID. Observe
+// exits without reaping until the launcher has sent its last group signal.
+// Linux also holds the pidfd returned at launch for the entire interval.
+type launchMember struct {
+	name       string
+	cmd        *exec.Cmd
+	done       chan struct{}
+	observeErr error
+	pidfd      int
+}
+
+func (r *launchMember) signal(sig syscall.Signal) error {
+	if r.cmd.ProcessState != nil {
+		return custodyError(errors.New("member group leader was already reaped"))
+	}
+	err := syscall.Kill(-r.cmd.Process.Pid, sig)
+	if err == syscall.ESRCH {
+		return nil
+	}
+	return err
+}
+
 // launch runs inside the confinement. Sidecars start in order and must be
 // ready before main; one that exits early fails the attempt. "term" on stdin
 // asks main to save and exit; EOF means the supervisor is gone, so the
@@ -488,35 +512,51 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 			return 125, errors.New("the supervisor ended before launch")
 		}
 	}
+	var started []*launchMember
+	var controlErr error
 	report := func(st launchStatus) (int, error) {
+		for _, r := range started {
+			select {
+			case <-r.done:
+				controlErr = errors.Join(controlErr, r.observeErr)
+				if r.observeErr == nil && r.cmd.ProcessState == nil {
+					r.cmd.Wait()
+				}
+			default:
+			}
+			r.release()
+		}
+		if controlErr != nil {
+			st = launchStatus{Code: 125, Fault: faultLauncher, Cause: controlErr.Error()}
+		}
 		data, _ := json.Marshal(st)
 		status.Write(append(data, '\n'))
 		status.Close()
 		return st.Code, nil
 	}
-	type running struct {
-		name string
-		cmd  *exec.Cmd
-		done chan struct{}
-	}
-	var started []*running
-	start := func(m member) (*running, error) {
+	start := func(m member) (*launchMember, error) {
 		bin, err := lookPath(m.Argv[0], m.Env)
 		if err != nil {
 			return nil, err
 		}
 		cmd := &exec.Cmd{Path: bin, Args: m.Argv, Env: m.Env, Dir: m.Dir, Stdout: os.Stdout, Stderr: os.Stdout, SysProcAttr: &syscall.SysProcAttr{Setpgid: true}}
-		if err := cmd.Start(); err != nil {
+		r := &launchMember{name: m.Name, cmd: cmd, done: make(chan struct{})}
+		if err := r.start(); err != nil {
 			return nil, err
 		}
-		r := &running{name: m.Name, cmd: cmd, done: make(chan struct{})}
-		go func() { cmd.Wait(); close(r.done) }()
+		go func() {
+			r.observeErr = r.observe()
+			close(r.done)
+		}()
 		started = append(started, r)
 		return r, nil
 	}
+	send := func(r *launchMember, sig syscall.Signal) {
+		controlErr = errors.Join(controlErr, r.signal(sig))
+	}
 	stopAll := func(sig syscall.Signal) {
 		for _, r := range started {
-			syscall.Kill(-r.cmd.Process.Pid, sig)
+			send(r, sig)
 		}
 	}
 	cooperative := p.hasDevice("xpu")
@@ -580,7 +620,7 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 	cause := ""
 	sidecarExit := make(chan string, 1)
 	for _, r := range started[:len(started)-1] {
-		go func(r *running) {
+		go func(r *launchMember) {
 			select {
 			case <-r.done:
 				select {
@@ -599,11 +639,11 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 			if cooperative {
 				stopAll(syscall.SIGTERM)
 			} else {
-				syscall.Kill(-main.cmd.Process.Pid, syscall.SIGTERM)
+				send(main, syscall.SIGTERM)
 			}
 		case c := <-sidecarExit:
 			cause = c
-			syscall.Kill(-main.cmd.Process.Pid, syscall.SIGTERM)
+			send(main, syscall.SIGTERM)
 		case <-eof:
 			endAll()
 			if cooperative {
@@ -613,7 +653,7 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 		}
 	}
 	for _, r := range started[:len(started)-1] {
-		syscall.Kill(-r.cmd.Process.Pid, syscall.SIGTERM)
+		send(r, syscall.SIGTERM)
 	}
 	if cooperative {
 		waitAll()
@@ -630,6 +670,10 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 		}
 		stopAll(syscall.SIGKILL)
 	}
+	if main.observeErr != nil {
+		return report(launchStatus{Code: 125, Fault: faultLauncher})
+	}
+	main.cmd.Wait()
 	st := launchStatus{Code: exitCode(main.cmd.ProcessState), Cause: cause}
 	if cause != "" {
 		st.Fault = faultSidecar

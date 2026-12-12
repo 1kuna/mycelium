@@ -10,6 +10,8 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -90,11 +92,12 @@ type process struct {
 	drained  chan struct{} // an adopted tree's log tail has written all of it; nil without one
 	exit     contract.Exit
 
-	mu      sync.Mutex
-	high    map[string]uint64
-	clean   bool
-	capRAM  uint64 // the reading that crossed the cap
-	started time.Time
+	mu         sync.Mutex
+	high       map[string]uint64
+	clean      bool
+	cleanupErr error
+	capRAM     uint64 // the reading that crossed the cap
+	started    time.Time
 }
 
 func newProcess(h host, p *plan, g group, leader int, birth string) *process {
@@ -138,7 +141,10 @@ func (p *process) Terminate() error {
 		return nil
 	default:
 	}
-	return signalProcess(p.leader, p.birth, syscall.SIGTERM)
+	if p.g.contained() {
+		return custodyError(signalMember(p.g, p.leader, p.birth, syscall.SIGTERM))
+	}
+	return custodyError(signalProcess(p.leader, p.birth, syscall.SIGTERM))
 }
 
 // Started is when the main command began, as the supervisor recorded it
@@ -164,12 +170,12 @@ func (p *process) Kill() error {
 	if p.plan.hasDevice("xpu") {
 		return p.Terminate()
 	}
-	return p.g.kill()
+	return custodyError(p.g.kill())
 }
 
-func (p *process) Freeze() error { return p.g.freeze() }
+func (p *process) Freeze() error { return custodyError(p.g.freeze()) }
 
-func (p *process) Thaw(background bool) error { return p.g.thaw(background) }
+func (p *process) Thaw(background bool) error { return custodyError(p.g.thaw(background)) }
 
 // Reading is the attempt's footprint by memory v2's counting rule: RAM as
 // the platform counts it, plus device memory per discrete card, or added to
@@ -231,6 +237,9 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.cleanupErr != nil {
+		err = p.cleanupErr
+	}
 	complete := err == nil && perr == nil && derr == nil
 	p.clean = p.clean && complete
 	high := map[string]uint64{}
@@ -318,6 +327,29 @@ func relay(out io.Reader, logs io.Writer) {
 	}
 }
 
+func custodyError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var typed *contract.CauseError
+	if errors.As(err, &typed) && typed.Cause.Code == "custody_unresolved" {
+		return err
+	}
+	return &contract.CauseError{
+		Cause: contract.Cause{Operation: "cleanup", Class: "host", Code: "custody_unresolved"},
+		Err:   err,
+	}
+}
+
+// Leave Done open and the custody record intact until cleanup is proven.
+// Reading exposes the failure to the worker while it retains the attempt.
+func (p *process) retain(err error) {
+	p.mu.Lock()
+	p.cleanupErr = custodyError(err)
+	p.mu.Unlock()
+	fmt.Fprintln(os.Stderr, "mycelium runtime: custody unresolved:", err)
+}
+
 // watch waits for the supervisor, then removes whatever remains of the tree
 // and reports the exit.
 func (p *process) watch(wait func() error) {
@@ -326,22 +358,32 @@ func (p *process) watch(wait func() error) {
 	if p.plan.MemoryLimit > 0 && !p.g.contained() {
 		go p.enforceCap()
 	}
-	wait()
+	var exited *exec.ExitError
+	if err := wait(); err != nil && !errors.As(err, &exited) {
+		p.retain(err)
+		return
+	}
 	exit := p.recordedExit()
+	cleanup := p.g.kill
 	if p.plan.hasDevice("xpu") {
-		waitForDeviceExit(p.g)
-	} else {
-		err := p.g.kill()
-		// A caller can time out waiting for Kill. The watcher must still
-		// keep custody until the session or leased job identity is empty.
-		for err != nil && (p.plan.Policy.JobUser != "" || errors.Is(err, context.DeadlineExceeded)) {
-			fmt.Fprintln(os.Stderr, "mycelium runtime: cleanup:", err)
+		cleanup = func() error { return waitForDeviceExit(p.g) }
+	}
+	if err := cleanup(); err != nil {
+		p.retain(err)
+		// A launcher can still be exiting on EOF when its supervisor
+		// dies. While membership is unproven, scans send no signals.
+		// Only an empty scan, a finished drain or a settled lease lets go.
+		for err != nil && (errors.Is(err, errUnprovenSession) || errors.Is(err, context.DeadlineExceeded) || p.plan.Policy.JobUser != "") {
 			time.Sleep(capPeriod)
-			err = p.g.kill()
+			err = cleanup()
+		}
+		if err != nil {
+			return
 		}
 	}
 	killed, atLimit := p.g.oomKilled()
 	p.mu.Lock()
+	p.cleanupErr = nil
 	exit.OOM = p.capRAM > 0 || killed
 	exit.MemoryLimitHit = p.capRAM > 0 || atLimit && p.plan.MemoryLimit > 0
 	// Read before the group goes: an allocation and a kernel kill between
@@ -362,35 +404,46 @@ func (p *process) watch(wait func() error) {
 
 // Give every XPU descendant SIGTERM before waiting. A parent may need
 // its children to finish before it can save and exit.
-func waitForDeviceExit(g group) {
+func waitForDeviceExit(g group) error {
 	sent := map[int]string{}
 	for {
 		pids, err := g.members()
-		empty := err == nil
+		if err != nil {
+			return custodyError(err)
+		}
+		empty := true
 		for _, pid := range pids {
 			if pid == os.Getpid() {
 				continue // the Linux subreaper is in the session it is draining
 			}
 			empty = false
-			var birth string
-			if session, ok := g.(*sessionGroup); ok {
-				session.mu.Lock()
-				birth = session.known[pid]
-				session.mu.Unlock()
-			} else {
-				birth, _ = birthOf(pid)
+			birth, err := birthOf(pid)
+			if err == syscall.ESRCH {
+				continue
 			}
-			if birth != "" && sent[pid] != birth {
-				if err := signalProcess(pid, birth, syscall.SIGTERM); err == nil {
-					sent[pid] = birth
-				}
+			if err != nil {
+				return custodyError(err)
 			}
+			if sent[pid] == birth {
+				continue
+			}
+			if err := signalMember(g, pid, birth, syscall.SIGTERM); err != nil {
+				return custodyError(err)
+			}
+			sent[pid] = birth
 		}
 		if empty {
-			return
+			return nil
 		}
 		time.Sleep(capPeriod)
 	}
+}
+
+// A PID read from cgroup.procs can be reused before the first birth
+// lookup. Prove membership again with the delivery identity pinned.
+func stillMember(g group, pid int) (bool, error) {
+	pids, err := g.members()
+	return slices.Contains(pids, pid), err
 }
 
 // recordedExit is the exit the supervisor recorded: sent on its exit channel
@@ -447,7 +500,9 @@ func (p *process) enforceCap() {
 			p.mu.Lock()
 			p.capRAM = ram
 			p.mu.Unlock()
-			p.Kill()
+			if err := p.Kill(); err != nil {
+				p.retain(err)
+			}
 			return
 		}
 	}

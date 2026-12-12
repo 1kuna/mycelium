@@ -333,11 +333,15 @@ func TestWorkerSliceKeepsResolvedPaths(t *testing.T) {
 // listing and already be a zombie when read. Its child can repeat that race.
 func TestStoppedSubreaperWaitsForInFlightForks(t *testing.T) {
 	g := newSessionGroup(1, nil)
+	g.birth = "a"
 	table := []procInfo{{pid: 1, sid: 1, birth: "a"}}
 	check := func(want bool) {
 		t.Helper()
 		previous := g.reaper
-		pids := g.liveMembers(table)
+		pids, err := g.liveMembers(table)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if got := g.leaderAlone(pids, previous); got != want {
 			t.Fatalf("release supervisor = %v, want %v for %+v", got, want, table)
 		}
