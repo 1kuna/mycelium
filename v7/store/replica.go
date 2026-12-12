@@ -136,7 +136,7 @@ func (j *Journal) bindReplica(paths memberfs.Paths, id ReplicaID, digest func([3
 	}); err != nil {
 		return err
 	}
-	custody, err := memberfs.Custody(parent, "queue", filepath.Base(path), filepath.Base(path), info)
+	custody, err := memberfs.Custody(parent, "queue", filepath.Base(path), info)
 	if err != nil {
 		return err
 	}
@@ -263,7 +263,7 @@ func OpenReplicaAt(root *os.Root, name string, id ReplicaID, clock contract.Cloc
 	if err != nil {
 		return nil, Position{}, err
 	}
-	custody, err := memberfs.Custody(root, "queue", name, name, d.seed.identity)
+	custody, err := memberfs.Custody(root, "queue", name, d.seed.identity)
 	if err != nil {
 		return nil, Position{}, errors.Join(err, d.Close())
 	}

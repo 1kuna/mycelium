@@ -1051,9 +1051,12 @@ creation time and those of its parent directory. Seed inventory,
 cleanup and pending bootstrap claims use the same identity across a
 remount. Device numbers serve only to check the live mount. Each
 database also records the basename that selects
-its SQLite sidecars. Provisioning measures the staged log before linking
-it to that basename. Restart checks both records through the opened roots
-before Raft can vote or replay. A directory rename preserves the binding.
+its SQLite sidecars. The staged seed and log record the destination
+directory and basename before publication. Replay and restart check each
+database through its opened root using a read-only SQLite connection
+that sees committed WAL frames. Even closing a rejected writable connection
+could checkpoint an alias's stale WAL into the original file. A directory
+rename preserves the binding.
 A copy, replacement file or hard link with a different sidecar location
 fails closed even with the original configuration. Quarantine the copy
 and recover the original storage. Candidate disks must provide stable
