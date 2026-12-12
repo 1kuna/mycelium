@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -103,4 +104,36 @@ func TestPagedReadBarrier(t *testing.T) {
 		}
 	}
 	checkReleased(t, s)
+}
+
+func TestPagedUnknownLogs(t *testing.T) {
+	want, err := os.ReadFile("../../../docs/schemas/examples/error-job-unknown.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, want); err != nil {
+		t.Fatal(err)
+	}
+	s := open(t, t.TempDir())
+	for _, missing := range []error{ErrMissing, &contract.APIError{Status: 404, Code: contract.CodeJobUnknown}} {
+		leader := httptest.NewServer(s.Logs(func(context.Context, string) (uint64, uint64, error) {
+			return 0, 0, missing
+		}))
+		defer leader.Close()
+		peer := httptest.NewServer(s.ForwardLogs(leader.URL, leader.Client()))
+		defer peer.Close()
+		for _, server := range []*httptest.Server{leader, peer} {
+			resp, err := server.Client().Get(server.URL + "/api/jobs/example-unknown-id/logs")
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil || resp.StatusCode != 404 || resp.Header.Get("X-Myce-Error-Code") != contract.CodeJobUnknown ||
+				!bytes.Equal(bytes.TrimSpace(data), compact.Bytes()) {
+				t.Fatalf("unknown job: %d %s %v", resp.StatusCode, data, err)
+			}
+		}
+	}
 }

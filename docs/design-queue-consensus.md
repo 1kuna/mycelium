@@ -1159,7 +1159,11 @@ fixtures. Never mix row batches and commands in one Raft history.
    Retain #3174, #3200 and #3210 read barriers and #3213 file fences.
 9. **Verified preparation and durable chunks.** Extend #3155–#3159 in
    the new harness. Implement Raft snapshot transfer and installation
-   using slice 2. Interrupt membership changes, segment sync, reservation
+   using slice 2. Before installation, independently bind the expected
+   Raft index, term, queue sequence and logical root to the committed
+   snapshot boundary. Reject a same-cluster snapshot with a substituted
+   position or root even after its transport checksum is recomputed.
+   Interrupt membership changes, segment sync, reservation
    resolution, suffix replacement, append responses and compaction.
    Inject stale chunks. Deny preparation agreement and require zero
    command proposals. Separate the preparing and logging majorities, kill the

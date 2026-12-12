@@ -44,6 +44,18 @@ func (s *Store) Logs(barrier Barrier) http.Handler {
 		defer s.release(response, streamBytes)
 		owner, index, err := barrier(ctx, r.PathValue("id"))
 		if err != nil {
+			var api *contract.APIError
+			if errors.Is(err, ErrMissing) || errors.As(err, &api) && api.Code == contract.CodeJobUnknown {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Myce-Error-Code", contract.CodeJobUnknown)
+				w.WriteHeader(http.StatusNotFound)
+				json.NewEncoder(w).Encode(map[string]any{
+					"code": contract.CodeJobUnknown, "error": "job is unknown",
+					"job_id": r.PathValue("id"), "project": nil, "submission_key": nil, "state": "unknown",
+					"will_not_run": nil, "release": nil, "acknowledged_at": nil,
+				})
+				return
+			}
 			unavailable(w)
 			return
 		}
@@ -118,6 +130,9 @@ func (s *Store) ForwardLogs(peer string, client *http.Client) http.Handler {
 		}
 		defer resp.Body.Close()
 		w.Header().Set("Content-Type", "application/json")
+		if code := resp.Header.Get("X-Myce-Error-Code"); code != "" {
+			w.Header().Set("X-Myce-Error-Code", code)
+		}
 		w.WriteHeader(resp.StatusCode)
 		buf := make([]byte, PageSize)
 		for {
