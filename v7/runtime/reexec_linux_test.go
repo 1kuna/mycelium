@@ -363,3 +363,102 @@ func TestSessionControlFailureRetainsCustody(t *testing.T) {
 	default:
 	}
 }
+
+// The first row was read before its parent exited. PID 12 has since
+// been allocated to an attempt member. The child never belonged to it.
+func TestParentReuseCannotAuthorizeChild(t *testing.T) {
+	g := newSessionGroup(11, nil)
+	g.birth = "root"
+	members, err := g.liveMembers([]procInfo{
+		{pid: 31, ppid: 12, sid: 30, birth: "foreign"},
+		{pid: 11, sid: 11, birth: "root"},
+		{pid: 12, ppid: 11, sid: 11, birth: "replacement"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pid := range members {
+		if pid == 31 {
+			t.Fatal("stale parent number authorized an unrelated child")
+		}
+	}
+}
+
+type transientCleanup struct {
+	cgroupGroup
+	failed chan struct{}
+	retry  chan struct{}
+}
+
+func (g *transientCleanup) kill() error {
+	select {
+	case <-g.failed:
+		<-g.retry
+		return nil
+	default:
+		close(g.failed)
+		return syscall.EAGAIN
+	}
+}
+
+func TestWatcherResumesAfterTransientCleanup(t *testing.T) {
+	g := &transientCleanup{cgroupGroup: cgroupGroup{path: t.TempDir()}, failed: make(chan struct{}), retry: make(chan struct{})}
+	p := newProcess(linuxHost{}, &plan{Dirs: spec(t, "true").Dirs}, g, 1, "birth")
+	go p.watch(func() error { return nil })
+	<-g.failed
+	waitFor(t, "cleanup failure retained", func() bool {
+		_, err := p.Reading()
+		return errors.Is(err, syscall.EAGAIN)
+	})
+	select {
+	case <-p.finished:
+		t.Fatal("released before proving exit")
+	default:
+	}
+	close(g.retry)
+	waitExitOf(t, p, 3*time.Second)
+}
+
+func TestAdoptCannotForgetDetachedOrphan(t *testing.T) {
+	s := spec(t, `perl -e 'use POSIX; if (fork()==0) {
+		POSIX::setsid() >= 0 or die $!;
+		close STDOUT; close STDERR;
+		open F, ">orphan"; print F "$$\n"; close F;
+		for (1..1500) { exit if -f "release"; select(undef, undef, undef, .01) }
+	}'
+	exec sleep 15`)
+	s.Isolation = "unsandboxed"
+	r := New(Config{}).(*Runner)
+	proc := start(t, r, s)
+	c := proc.Custody()
+	path := filepath.Join(s.Dirs.Work, "orphan")
+	waitFor(t, "detached child", func() bool { return len(readPids(t, path)) == 1 })
+	child := readPids(t, path)[0]
+	defer os.WriteFile(filepath.Join(s.Dirs.Work, "release"), nil, 0600)
+	if err := syscall.Kill(c.Leader, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "launcher exited after supervisor", func() bool {
+		table, err := procTable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range table {
+			if row.sid == c.Leader && !row.zombie {
+				return false
+			}
+		}
+		return true
+	})
+	if !alive(child) {
+		t.Fatal("fixture lost its detached child")
+	}
+	if r.Exited(c) {
+		t.Error("empty session released a live detached child")
+	}
+	adopted, err := r.Adopt(t.Context(), c, nil, 0)
+	var failure *contract.CauseError
+	if adopted != nil || !errors.As(err, &failure) || failure.Cause.Code != "custody_unresolved" {
+		t.Fatalf("fresh adoption forgot its detached child: %v", err)
+	}
+}
