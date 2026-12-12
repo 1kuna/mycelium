@@ -27,7 +27,11 @@ import (
 )
 
 func fail(operation, class, code string, err error) error {
-	return &contract.CauseError{Cause: contract.Cause{Operation: operation, Class: class, Code: code}, Err: err}
+	cause := contract.Cause{Operation: operation, Class: class, Code: code}
+	if pressure := cause.Headroom(err); pressure != nil {
+		cause = *pressure
+	}
+	return &contract.CauseError{Cause: cause, Err: err}
 }
 
 // CauseOf returns the typed cause of err, if it has one.

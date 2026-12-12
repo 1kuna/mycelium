@@ -120,6 +120,36 @@ func TestAttemptInheritsOOMScore(t *testing.T) {
 	}
 }
 
+func TestCgroupOOMAttribution(t *testing.T) {
+	const limit = 64 << 20
+	for _, tc := range []struct {
+		name            string
+		events          string
+		killed, atLimit bool
+	}{
+		{"host victim", "oom 0\noom_kill 1\n", true, false},
+		{"attempt cap", "oom 1\noom_kill 1\n", true, true},
+		{"group kill", "oom 1\noom_group_kill 1\n", true, true},
+		{"allocation failed without a kill", "oom 1\noom_kill 0\n", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := &cgroupGroup{path: t.TempDir()}
+			if err := os.WriteFile(filepath.Join(g.path, "memory.events"), []byte(tc.events), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(g.path, "memory.peak"), []byte(strconv.Itoa(limit)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			p := newProcess(nil, &plan{Dirs: contract.AttemptDirs{Root: t.TempDir()}, MemoryLimit: limit}, g, 0, "")
+			p.watch(func() error { return nil })
+			exit := <-p.Done()
+			if exit.OOM != tc.killed || exit.MemoryLimitHit != tc.atLimit || exit.RAMPeak != limit {
+				t.Fatalf("exit %+v for events %q", exit, tc.events)
+			}
+		})
+	}
+}
+
 // A cgroup memory cap kills inside its attempt only: a sibling attempt and
 // the worker keep running.
 func TestCgroupCapKillsOnlyItsAttempt(t *testing.T) {
@@ -135,7 +165,7 @@ func TestCgroupCapKillsOnlyItsAttempt(t *testing.T) {
 	hog := spec(t, `perl -e '$x = "a" x (256*1024*1024); sleep 30'`)
 	hog.MemoryLimit = 64 << 20
 	// The kill lands between samples; memory.peak still shows the charge.
-	if e := waitExitOf(t, start(t, r, hog), 20*time.Second); !e.OOM || e.RAMPeak < hog.MemoryLimit/2 {
+	if e := waitExitOf(t, start(t, r, hog), 20*time.Second); !e.OOM || !e.MemoryLimitHit || e.RAMPeak < hog.MemoryLimit/2 {
 		t.Fatalf("exit %+v", e)
 	}
 	select {

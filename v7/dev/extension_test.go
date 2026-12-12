@@ -13,6 +13,46 @@ import (
 	"time"
 )
 
+// A new variant entry must be checkable before its first submission. Advice
+// should neither register the extension nor leave behind a submission receipt.
+func TestDevVariantEntryAdvice(t *testing.T) {
+	extensionFixture(t, "exit 1")
+	if err := os.Mkdir(".mycelium", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	adapter := `project: p
+entries:
+  fixture:
+    source: {directory: fixture}
+    variants:
+      - target: {os: ` + runtime.GOOS + `, arch: ` + runtime.GOARCH + `, platform: fake}
+        environments: {tools: {build: [sh, -c, 'mkdir -p {root}/bin']}}
+        execution: {main: {command: [sh, '{extension}/run.sh'], environment: tools}}
+        checks: {qualification: [sh, '{extension}/check.sh']}
+        baselines: {'extension:fixture': {input: in.txt, output: out.txt, measure: exact, native: n, variation: v}}
+`
+	if err := os.WriteFile(".mycelium/adapter.yaml", []byte(adapter), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	script := `set -e
+myce portability --entry fixture
+myce spec check --resolve --entry fixture
+mv .mycelium/adapter.yaml custom.yaml
+myce spec check --resolve custom.yaml
+myce extension list > registry.json`
+	if code := Session(t.Context(), []string{"--", "sh", "-c", script}, strings.NewReader(""), &out, &errOut); code != 0 ||
+		!strings.Contains(out.String(), "checks on first use") || !strings.Contains(out.String(), `"eligible": true`) {
+		t.Fatalf("advice exit %d, stdout %s, stderr %s", code, out.String(), errOut.String())
+	}
+	if b, err := os.ReadFile("registry.json"); err != nil || strings.Contains(string(b), "fixture") {
+		t.Fatalf("registry after advice: %s, %v", b, err)
+	}
+	if _, err := os.Stat(".mycelium/receipts"); !os.IsNotExist(err) {
+		t.Fatalf("advice created receipt storage: %v", err)
+	}
+}
+
 // r6.77's extension surface on the real queue, API and workers: a folder is
 // added, a job naming the exact digest submits and runs (the cutover
 // regression: imported digests were not found), and `myce extension check`

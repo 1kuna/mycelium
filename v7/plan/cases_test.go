@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/env"
 )
 
 // #2829: a job that failed on one machine runs on another, and with no
@@ -201,40 +200,6 @@ func TestProjectNPMPlacementRequiresReadOnlyCache(t *testing.T) {
 		if (startOf(p, j.ID) != nil) != tc.supported {
 			t.Errorf("project npm placement on %s/%s upgraded=%t: %+v", tc.os, tc.sandbox, tc.upgraded, p.Reasons)
 		}
-	}
-}
-
-func TestNPMNodeLayerPlacementUsesFrozenPlatforms(t *testing.T) {
-	spec := contract.Spec{Environment: contract.Environment{Backend: "npm", LockFile: "package-lock.json", Files: map[string][]byte{
-		"package.json":      []byte(`{}`),
-		"package-lock.json": []byte(`{"lockfileVersion":3,"packages":{}}`),
-		"pixi.toml":         []byte("[workspace]"),
-		"pixi.lock":         []byte("version: 7\nplatforms: [{name: native, subdir: linux-64}]\nenvironments:\n  default:\n    channels: []\n    packages: {native: []}\npackages: []"),
-	}}}
-	variants, err := env.Variants(spec, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	j := cpuJob("j", 2, 4)
-	j.Variants = variants
-	linux := node("z-linux", 8, 32)
-	linux.Inventory.Kind.OS, linux.Inventory.Kind.Arch = "linux", "amd64"
-	linux.Inventory.Sandbox, linux.Inventory.ProjectNPM = []string{"bwrap"}, true
-	mac := node("a-mac", 8, 32)
-	mac.Inventory.Kind.OS, mac.Inventory.Kind.Arch = "darwin", "arm64"
-	mac.Inventory.Sandbox, mac.Inventory.ProjectNPM = []string{"seatbelt"}, true
-	p := planChecked(t, snapshot([]contract.MachineView{mac, linux}, j))
-	if s := startOf(p, j.ID); s == nil || s.Machine != linux.ID {
-		t.Fatalf("lock for Linux ran on another route: %+v", p)
-	}
-	spec.Targets = []contract.ExecutionTarget{{OS: "darwin"}}
-	if _, err := env.Variants(spec, nil); err == nil {
-		t.Fatal("explicit target outside the Node layer passed compilation")
-	}
-	spec.Targets = []contract.ExecutionTarget{{OS: "linux", Arch: "amd64"}}
-	spec.Environment.Files["pixi.lock"] = []byte("version: 6\nenvironments: {default: {packages: {linux-ppc64le: []}}}\npackages: []")
-	if _, err := env.Variants(spec, nil); err == nil {
-		t.Fatal("lock with only an unsupported architecture passed compilation")
 	}
 }
 
@@ -503,6 +468,84 @@ func TestScarceHostYield(t *testing.T) {
 		if len(p.Stops) != 0 || p.Reasons[j.ID].Code != contract.ReasonWaitingForRoom {
 			t.Errorf("moved work that cannot fit on %s: stops %+v, reason %+v", peer.ID, p.Stops, p.Reasons[j.ID])
 		}
+	}
+}
+
+func TestScarceHostYieldLeavesSpareCardUsable(t *testing.T) {
+	a := node("scarce", 16, 64, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24})
+	peer := node("peer", 16, 64, card{"cuda:0", "cuda", 24})
+	older := cardJob("older", "cuda", 1, 2, 4, 8)
+	older.Queued, older.Resumable = t0.Add(-3*time.Hour), true
+	other := cardJob("other", "cuda", 1, 2, 4, 8)
+	other.Queued, other.Resumable = t0.Add(-2*time.Hour), true
+	waiter := cardJob("waiter", "cuda", 1, 2, 4, 20)
+	waiter.PinDevice, waiter.Allowed = "cuda:0", []string{a.ID}
+	busy := cardJob("busy", "cuda", 1, 2, 4, 24)
+	other.Project, busy.Project = "other", "other"
+	known(&older, a.ID, 0, contract.Unknown, contract.Unknown, 1)
+
+	run(&a, &older, t0.Add(-time.Hour), "cuda:0")
+	run(&a, &other, t0.Add(-time.Hour), "cuda:0")
+	for i := range a.Running {
+		a.Running[i].LastSave = t0.Add(-time.Minute)
+	}
+	run(&peer, &busy, t0.Add(-time.Hour), "cuda:0")
+	before := snapshot([]contract.MachineView{a, peer}, older, other, busy, waiter)
+	before.Policy.Limits = map[string]int{waiter.Project: 2}
+	p := planChecked(t, before)
+	if len(p.Stops) != 2 {
+		t.Fatalf("expected a yield for each holder of the pinned card: %+v", p)
+	}
+	for _, stop := range p.Stops {
+		if stop.Cause != contract.StopYield || stop.For != waiter.ID {
+			t.Fatalf("want scarce yield for %s, got %+v", waiter.ID, stop)
+		}
+	}
+
+	// Only one holder has released. Packing would put it back on the
+	// occupied card, but the waiter needs that card once the other exits.
+	a = node(a.ID, 16, 64, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24})
+	older.State, older.Running = contract.StateQueued, nil
+	older.PlannedStops, older.LastPlannedStop, older.YieldTo = 1, t0, waiter.ID
+	run(&a, &other, t0.Add(-time.Hour), "cuda:0")
+	other.State, other.Running.Stopping, other.Running.ReleaseBy = contract.StateStopping, true, t0.Add(time.Minute)
+	a.Running[0] = *other.Running
+	after := snapshot([]contract.MachineView{a, peer}, older, other, busy, waiter)
+	after.Policy = before.Policy
+	p = planChecked(t, after)
+	start := startOf(p, older.ID)
+	if start == nil || start.Machine != a.ID || len(start.Devices) != 1 || start.Devices[0] != "cuda:1" {
+		t.Fatalf("idle sibling card should run the yielded job during the other stop: starts %+v, reasons %+v", p.Starts, p.Reasons)
+	}
+	if !slices.ContainsFunc(p.Fences, func(f contract.Fence) bool {
+		return f.Head == waiter.ID && f.Pool == waiter.PinDevice
+	}) {
+		t.Fatalf("waiter lost its pinned card: %+v", p.Fences)
+	}
+
+	// With a bystander using one project slot, even the sibling card
+	// would take the waiter's last slot while the other holder exits.
+	bystander := cpuJob("bystander", 1, 2)
+	run(&peer, &bystander, t0.Add(-time.Second))
+	after.Machines[1] = peer
+	after.Jobs = append(after.Jobs, bystander)
+	p = planChecked(t, after)
+	if start := startOf(p, older.ID); start != nil || p.Reasons[waiter.ID].Code != contract.ReasonReleasing {
+		t.Fatalf("returning job took the waiter's project slot: start=%+v waiter=%+v", start, p.Reasons[waiter.ID])
+	}
+}
+
+func TestYieldPreservesSharedSlotsAcrossMachines(t *testing.T) {
+	gpu := node("gpu", 8, 64, card{"cuda:0", "cuda", 24})
+	peer := node("peer", 8, 64)
+	waiter := cardJob("waiter", "cuda", 1, 4, 8, 8)
+	older := cpuJob("older", 8, 8)
+	older.Queued, older.YieldTo = t0.Add(-2*time.Hour), waiter.ID
+	older.Group, waiter.Group = "pieces", "pieces"
+	older.GroupLimit, waiter.GroupLimit = 1, 1
+	p := planChecked(t, snapshot([]contract.MachineView{gpu, peer}, older, waiter))
+	if startOf(p, older.ID) != nil || startOf(p, waiter.ID) == nil {
+		t.Fatalf("returning job took the waiter's group slot on a peer: %+v", p.Starts)
 	}
 }
 

@@ -41,7 +41,6 @@ type Queue interface {
 	Extensions(ctx context.Context) ([]Extension, error)
 	SetReceiver(ctx context.Context, project, name string, r Receiver) error
 	Receiver(ctx context.Context, project, name string) (Receiver, error)
-	WebhookSequence() uint64
 	CompletionHeads(ctx context.Context, now time.Time) (heads []CompletionDelivery, nextRetry time.Time, err error)
 	FailedCompletions(ctx context.Context, now time.Time) (int, error)
 	RecordCompletionDelivery(ctx context.Context, id string, result WebhookOutcome) error
@@ -82,6 +81,7 @@ type Queue interface {
 	// gaps, from After: a reader that falls behind continues from the change
 	// log. The channel closes only when ctx ends or the queue closes. Wait
 	// long-polls, webhooks and health alerts read it.
+	EventSequence() uint64
 	Events(ctx context.Context, after uint64) (<-chan Event, error)
 
 	// Tick runs the clocked decisions (loss, give_up_at, start windows,
@@ -409,13 +409,14 @@ type Custody struct {
 }
 
 type Exit struct {
-	Code     int
-	Signaled bool
-	OOM      bool   // kernel memory kill
-	DiskFull bool   // supervisor setup could not allocate disk space
-	RAMPeak  uint64 // the kernel's high-water of the tree's RAM charge at exit, page cache included (cgroup memory.peak), or the reading that crossed a cap Mycelium enforces; 0 where neither exists
-	Cause    *Cause // set when Mycelium, not the command, ended the tree (launcher or sidecar failure), or lost its exit
-	At       time.Time
+	Code           int
+	Signaled       bool
+	OOM            bool   // killed by the kernel or sampled memory enforcement
+	MemoryLimitHit bool   // the attempt's own cap caused the kill
+	DiskFull       bool   // supervisor setup could not allocate disk space
+	RAMPeak        uint64 // the kernel's high-water of the tree's RAM charge at exit, page cache included (cgroup memory.peak), or the reading that crossed a cap Mycelium enforces; 0 where neither exists
+	Cause          *Cause // set when Mycelium, not the command, ended the tree (launcher or sidecar failure), or lost its exit
+	At             time.Time
 }
 
 // CauseExitUnknown is the host-class cause of an exit no record holds: the

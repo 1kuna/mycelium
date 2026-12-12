@@ -1,0 +1,58 @@
+package contract
+
+import (
+	"errors"
+	"syscall"
+)
+
+// HeadroomCode classifies an allocation refusal without inspecting private
+// error text. The same error can cross the runner, file and installer ports.
+func HeadroomCode(err error) string {
+	for _, target := range diskExhausted {
+		if errors.Is(err, target) {
+			return CauseDiskHeadroom
+		}
+	}
+	for _, target := range memoryExhausted {
+		if errors.Is(err, target) {
+			return CauseMemoryHeadroom
+		}
+	}
+	return ""
+}
+
+// Headroom returns the public worker condition behind a failure, or nil.
+// A completed installer or job finding takes priority over cleanup errors.
+func (c Cause) Headroom(err error) *Cause {
+	if c.LaunchFaultCode() != "" || c.Code == CauseEnvironmentBuildFailed && c.DetailCode != "" {
+		return nil
+	}
+	if c.Code == CauseDiskHeadroom || c.Code == CauseMemoryHeadroom {
+		return &c
+	}
+	code := HeadroomCode(err)
+	switch {
+	case code == CauseMemoryHeadroom:
+		return &Cause{Operation: c.Operation, Class: "host", Code: code, Reason: "the worker needs more RAM"}
+	case code == CauseDiskHeadroom || c.Class == "storage_full":
+		class := "host"
+		if c.Class == "storage_full" {
+			class = c.Class
+		}
+		return &Cause{Operation: c.Operation, Class: class, Code: CauseDiskHeadroom, Reason: "the worker needs more disk space"}
+	}
+	return nil
+}
+
+// ResourceError carries the supervisor's allocation evidence through the
+// same error path as a synchronous setup failure. Callers distinguish a
+// job's own memory-limit kill from a launcher or installer running out.
+func (e Exit) ResourceError() error {
+	switch {
+	case e.DiskFull || e.Cause != nil && e.Cause.Code == CauseDiskHeadroom:
+		return syscall.ENOSPC
+	case e.OOM || e.Cause != nil && e.Cause.Code == CauseMemoryHeadroom:
+		return syscall.ENOMEM
+	}
+	return nil
+}

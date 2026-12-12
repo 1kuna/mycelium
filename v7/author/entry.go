@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,6 +16,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 	"mycelium/v7/localfs"
 )
 
@@ -23,20 +25,24 @@ var keyRule = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 // readEntry reads the adapter (default .mycelium/adapter.yaml under the
 // working directory, which is the project root) and selects one entry.
 func readEntry(adapterPath, name string, narrow *string) (selected, string, error) {
+	if adapterPath == "" {
+		adapterPath = filepath.Join(".mycelium", "adapter.yaml")
+	}
+	data, err := os.ReadFile(adapterPath)
+	if err != nil {
+		return selected{}, "", refusal(64, "adapter_invalid: cannot read adapter")
+	}
+	return decodeEntry(data, adapterPath, name, narrow)
+}
+
+func decodeEntry(data []byte, adapterPath, name string, narrow *string) (selected, string, error) {
 	root, err := os.Getwd()
 	if err != nil {
 		return selected{}, "", err
 	}
-	if adapterPath == "" {
-		adapterPath = filepath.Join(root, ".mycelium", "adapter.yaml")
-	}
 	abs, err := filepath.Abs(adapterPath)
 	if err != nil {
 		return selected{}, "", err
-	}
-	data, err := os.ReadFile(abs)
-	if err != nil {
-		return selected{}, "", refusal(64, "adapter_invalid: cannot read adapter")
 	}
 	a, err := decodeAdapter(data)
 	if err != nil {
@@ -168,31 +174,57 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string) (contract.
 	return sub, nil
 }
 
-// EntrySpec freezes an adapter for read-only advice, using scratch space
-// because there is no submission to resume.
-func EntrySpec(ctx context.Context, adapterPath, entry string, o contract.Overrides) (spec contract.Spec, err error) {
-	p, root, err := readEntry(adapterPath, entry, o.Platform)
+// Advice freezes a job for read-only checks. Variant entries need their
+// local recipe even before the first submission registers that digest.
+func Advice(ctx context.Context, path, entry string, platform *string) (sub contract.Submission, err error) {
+	data, adapter, err := readSpec(path, entry)
 	if err != nil {
-		return spec, err
+		return sub, err
 	}
-	pl, err := newPlan(ctx, root, p, o)
+	if !adapter {
+		return decodeBatch(data)
+	}
+	p, root, err := decodeEntry(data, path, entry, platform)
 	if err != nil {
-		return spec, err
+		return sub, err
+	}
+	pl, err := newPlan(ctx, root, p, contract.Overrides{Platform: platform})
+	if err != nil {
+		return sub, err
 	}
 	key, err := pl.identify(ctx, "")
 	if err != nil {
-		return spec, err
+		return sub, err
 	}
 	stage, err := os.MkdirTemp("", "myce-advice-")
 	if err != nil {
-		return spec, err
+		return sub, err
 	}
 	defer func() { err = errors.Join(err, os.RemoveAll(stage)) }()
 	f, err := pl.freeze(ctx, stage, key)
 	if err != nil {
-		return spec, err
+		return sub, err
 	}
-	return f.spec.contract(), nil
+	sub.Spec = f.spec.contract()
+	if f.extension == nil {
+		return sub, nil
+	}
+	x, err := env.Register(*f.extension)
+	if err != nil {
+		return sub, refusal(64, "adapter_invalid: "+err.Error())
+	}
+	// Register derived the digest and environment keys from the frozen
+	// bundle. Advice needs the locks, never the source or baseline bytes.
+	x.Files = nil
+	for _, variant := range x.Variants {
+		for _, recipe := range variant.Environments {
+			maps.DeleteFunc(recipe.Files, func(name string, _ []byte) bool {
+				return strings.HasPrefix(name, "extension/")
+			})
+		}
+	}
+	sub.Extension = &x
+	return sub, nil
 }
 
 // prepare freezes into a private stage and publishes it with its receipt
@@ -298,11 +330,15 @@ func Batch(path string) (contract.Submission, error) {
 	if err != nil {
 		return contract.Submission{}, err
 	}
+	return decodeBatch(data)
+}
+
+func decodeBatch(data []byte) (contract.Submission, error) {
 	var s spec
-	if err = strict(data, &s); err != nil {
+	if err := strict(data, &s); err != nil {
 		return contract.Submission{}, err
 	}
-	if err = s.fold(); err != nil {
+	if err := s.fold(); err != nil {
 		return contract.Submission{}, err
 	}
 	s.AuthoringOrigin = "job_spec"
@@ -352,17 +388,31 @@ func Command(o contract.Overrides, cmd []string, gpu string, cpu int, project, c
 	return s, nil
 }
 
-// Check is the offline `myce spec check FILE`: an adapter (one entry, or
-// every entry when entry is "") or a batch job file, read strictly.
-func Check(path, entry string) error {
+// Both static and live checks recognize an adapter by its entries, regardless
+// of filename. Each path still decodes the entire document strictly.
+func readSpec(path, entry string) ([]byte, bool, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return nil, false, err
 	}
 	var probe struct {
 		Entries any `yaml:"entries"`
 	}
-	if err := yaml.Unmarshal(data, &probe); err == nil && probe.Entries != nil {
+	adapter := yaml.Unmarshal(data, &probe) == nil && probe.Entries != nil
+	if !adapter && entry != "" {
+		return nil, false, refusal(64, "--entry requires an adapter file")
+	}
+	return data, adapter, nil
+}
+
+// Check is the offline `myce spec check FILE`: an adapter (one entry, or
+// every entry when entry is "") or a batch job file, read strictly.
+func Check(path, entry string) error {
+	data, adapter, err := readSpec(path, entry)
+	if err != nil {
+		return err
+	}
+	if adapter {
 		a, err := decodeAdapter(data)
 		if err != nil {
 			return refusal(64, "adapter_invalid: "+err.Error())
@@ -374,9 +424,6 @@ func Check(path, entry string) error {
 		}
 		return nil
 	}
-	if entry != "" {
-		return refusal(64, "--entry requires an adapter file")
-	}
-	_, err = Batch(path)
+	_, err = decodeBatch(data)
 	return err
 }

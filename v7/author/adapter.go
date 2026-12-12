@@ -360,13 +360,12 @@ func (p *selected) narrow(want string) error {
 		if p.Native != nil {
 			return slices.ContainsFunc(p.Native.Variants, func(v extensionVariant) bool { return v.Target.Platform == c })
 		}
-		n := p.Needs
-		cpu := slices.Equal(n.Platform.Required, []string{"cpu"}) || n.CPUCores > 0 && !n.Platform.Any && len(n.Platform.Required)+len(n.Platform.Preferred) == 0
+		platform := p.Needs.Platform
 		if c == "cpu" {
-			if !cpu && !p.AllowCPUFallback {
+			if !slices.Contains(platform.Required, c) && !slices.Contains(platform.Preferred, c) && !p.AllowCPUFallback {
 				return false
 			}
-		} else if cpu || len(n.Platform.Required) > 0 && !slices.Contains(n.Platform.Required, c) {
+		} else if len(platform.Required) > 0 && !slices.Contains(platform.Required, c) {
 			return false
 		}
 		return len(p.Targets) == 0 || slices.ContainsFunc(p.Targets, func(t target) bool { return t.Platform == "" || t.Platform == c })
