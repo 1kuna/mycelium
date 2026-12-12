@@ -170,7 +170,7 @@ class MacJobPoolInstallTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             script, release, support, env = self.install_fixture(root)
-            support.mkdir()
+            support.mkdir(mode=0o755)
             roster = support / "job-pool"
             roster.write_text("1108937890\n1108937891\n")
             ledger = support / "job-retirements"
