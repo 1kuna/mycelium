@@ -1,25 +1,11 @@
 package store
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 
 	"golang.org/x/sys/windows"
 )
-
-func seedDirectoryID(dir *os.Root) (string, error) {
-	f, err := dir.Open(".")
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	var info windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &info); err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("%x:%x:%x", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow), nil
-}
 
 // Deny rename/delete of the private directory for the duration of the
 // two-name operation. Verify the locked handle against both opened roots.

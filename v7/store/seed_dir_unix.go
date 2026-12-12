@@ -3,22 +3,10 @@
 package store
 
 import (
-	"fmt"
-	"os"
 	"path/filepath"
-	"syscall"
 
 	"golang.org/x/sys/unix"
 )
-
-func seedDirectoryID(dir *os.Root) (string, error) {
-	info, err := dir.Stat(".")
-	if err != nil {
-		return "", err
-	}
-	stat := info.Sys().(*syscall.Stat_t)
-	return fmt.Sprintf("%x:%x", stat.Dev, stat.Ino), nil
-}
 
 func (s seedStage) withDirectories(fn func(parent, private int) error) error {
 	parent, err := s.parent.Open(".")

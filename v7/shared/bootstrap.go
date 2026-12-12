@@ -34,9 +34,9 @@ func withBootstrapLock(root *os.Root, name string, sync func(*os.File) error, pu
 	if err != nil {
 		return err
 	}
-	identity, err := memberfs.LockIdentity(lock)
+	identity, err := memberfs.LockIdentity(root, lockName, lockInfo)
 	if err != nil {
-		return err
+		return memberfs.StorageHold("log", root.Name(), err)
 	}
 	stage := logStage{root: root, name: name, witness: name + ".witness", lock: lockInfo, identity: identity}
 	if err := stage.matches(lockName, lockInfo); err != nil {
