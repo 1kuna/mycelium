@@ -44,6 +44,11 @@ type Node struct {
 	applied     uint64
 	appliedTerm uint64
 	progress    progress
+	boot        uint64
+	counter     uint64
+	rejoining   bool
+	probe       []byte
+	probeUntil  time.Time
 }
 
 func Open(path string, cfg Config) (*Node, error) {
@@ -71,7 +76,7 @@ func Open(path string, cfg Config) (*Node, error) {
 	}
 	n := &Node{cfg: cfg, raw: raw, log: log, applied: cfg.Applied}
 	n.progress.start(cfg)
-	if err := n.run(func() error { return nil }); err != nil {
+	if err := n.run(n.beginBoot); err != nil {
 		n.Close()
 		return nil, err
 	}
@@ -85,12 +90,23 @@ func (n *Node) Close() error {
 
 func (n *Node) Tick() error {
 	return n.run(func() error {
+		if n.rejoining {
+			// Age the follower's leader lease so it can vote for a
+			// successor, without triggering a local election.
+			n.raw.TickQuiesced()
+			return n.probeVoters()
+		}
 		n.raw.Tick()
 		return nil
 	})
 }
 
-func (n *Node) Campaign() error { return n.run(n.raw.Campaign) }
+func (n *Node) Campaign() error {
+	if n.rejoining || !slices.Contains(n.log.conf.Voters, n.cfg.Member) {
+		return ErrUnavailable
+	}
+	return n.run(n.raw.Campaign)
+}
 
 // Step receives a message from an authenticated peer of this cluster.
 // Proposals enter only through the local writer.
@@ -103,6 +119,9 @@ func (n *Node) Step(from uint64, data []byte) error {
 	if m.To != n.cfg.Member || m.From != from || from == m.To ||
 		!slices.Contains(conf.Voters, from) && !slices.Contains(conf.Learners, from) {
 		return errors.New("shared: invalid peer address")
+	}
+	if m.Term == 0 {
+		return n.run(func() error { return n.handleProbe(m) })
 	}
 	switch m.Type {
 	case pb.MsgApp, pb.MsgAppResp, pb.MsgVote, pb.MsgVoteResp, pb.MsgPreVote, pb.MsgPreVoteResp, pb.MsgHeartbeat, pb.MsgHeartbeatResp:
@@ -166,11 +185,9 @@ func (n *Node) handle(rd raft.Ready) error {
 	}
 	n.progress.committed(n.log.hard.Commit)
 	for _, msg := range rd.Messages {
-		data, err := msg.Marshal()
-		if err != nil {
+		if err := n.send(msg); err != nil {
 			return err
 		}
-		n.cfg.Send(msg.To, data)
 	}
 	for _, entry := range rd.CommittedEntries {
 		if entry.Index != n.applied+1 || entry.Index > n.log.hard.Commit || entry.Type != pb.EntryNormal {
@@ -184,5 +201,14 @@ func (n *Node) handle(rd raft.Ready) error {
 		}
 		n.applied, n.appliedTerm = entry.Index, entry.Term
 	}
+	return nil
+}
+
+func (n *Node) send(msg pb.Message) error {
+	data, err := msg.Marshal()
+	if err != nil {
+		return err
+	}
+	n.cfg.Send(msg.To, data)
 	return nil
 }

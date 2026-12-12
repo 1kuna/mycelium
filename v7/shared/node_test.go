@@ -78,6 +78,7 @@ func cluster(t *testing.T) *network {
 		m.start(id)
 		t.Cleanup(func() { m.stop(id) })
 	}
+	m.advance(1) // exchange boot probes before the first explicit campaign
 	return m
 }
 
@@ -153,15 +154,19 @@ func (m *network) campaign() *Node {
 }
 
 func (m *network) successor() *Node {
+	return m.elect(m.peers[2:4])
+}
+
+func (m *network) elect(voters []*replica) *Node {
 	for range 70 {
 		m.advance(1)
-		for _, r := range m.peers[2:4] {
+		for _, r := range voters {
 			if r.node.LeaderTerm() != 0 {
 				return r.node
 			}
 		}
 	}
-	m.t.Fatal("healthy pair failed to elect and apply its barrier")
+	m.t.Fatal("voters failed to elect and apply a term barrier")
 	return nil
 }
 
@@ -225,20 +230,124 @@ func TestMinorityAndLearnersCannotCommit(t *testing.T) {
 	m.drain()
 	m.check(1, "committed")
 	next := m.successor()
-	m.propose(next, "replacement")
-	m.drain()
-	if err := old.Propose(term, []byte("stale")); !errors.Is(err, ErrUnavailable) {
+	if next.LeaderTerm() <= term || next.log.last != next.log.hard.Commit {
+		t.Fatal("expected a ready leader in a newer term with no outstanding proposal")
+	}
+	if err := next.Propose(term, []byte("stale")); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("stale term accepted: %v", err)
 	}
+	m.propose(next, "replacement")
+	m.drain()
 	m.drop = nil
 	m.advance(5)
 	m.check(1, "committed", "replacement")
+	term = next.LeaderTerm()
 	for id := uint64(1); id <= 5; id++ {
 		m.stop(id)
+	}
+	for id := uint64(1); id <= 5; id++ {
 		m.start(id)
 	}
+	restarted := m.elect(m.peers[1:4])
+	if restarted.LeaderTerm() <= term {
+		t.Fatal("restart failed to establish a fresh term")
+	}
+	m.propose(restarted, "after restart")
+	m.drain()
+	m.check(1, "committed", "replacement", "after restart")
+}
+
+func TestWithdrawnLeaderRejoinsAsFollower(t *testing.T) {
+	m := cluster(t)
+	old := m.campaign()
+	m.drop = func(from, to uint64, kind pb.MessageType) bool { return from == 1 && kind == pb.MsgApp }
+	m.propose(old, "stalled")
 	m.advance(40)
-	m.check(1, "committed", "replacement")
+	if !old.progress.stopped() {
+		t.Fatal("missed withdrawal")
+	}
+	m.stop(1)
+	m.start(1)
+	rejoined := m.peers[1].node
+	if err := rejoined.Campaign(); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("reopened straight into a campaign: %v", err)
+	}
+	// Give only the old leader enough ticks to win an election. Its log
+	// is longer and vote traffic passes, but appends are still broken.
+	for range 30 {
+		if err := rejoined.Tick(); err != nil {
+			t.Fatal(err)
+		}
+		m.drain()
+		if rejoined.raw.BasicStatus().RaftState != raft.StateFollower {
+			t.Fatal("automatic campaign before replication recovered")
+		}
+	}
+	next := m.successor()
+	m.propose(next, "healthy")
+	m.drain()
+	m.check(1, "healthy")
+	if err := rejoined.Campaign(); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("inbound replication cleared a broken outbound path: %v", err)
+	}
+	m.drop = nil
+	m.advance(1)
+	m.stop(next.cfg.Member)
+	// Expire the remaining voter's lease while member 1 is still
+	// following. Then member 1 can win an explicit fresh election.
+	for _, r := range m.peers[2:4] {
+		if r.node == nil {
+			continue
+		}
+		for range 10 {
+			if err := r.node.Tick(); err != nil {
+				t.Fatal(err)
+			}
+			m.drain()
+		}
+	}
+	if err := rejoined.Campaign(); err != nil {
+		t.Fatal(err)
+	}
+	m.drain()
+	m.propose(rejoined, "recovered")
+	m.drain()
+	m.start(next.cfg.Member)
+	m.advance(3)
+	m.check(1, "healthy", "recovered")
+}
+
+func TestProbeReplyMustBeFresh(t *testing.T) {
+	m := cluster(t)
+	m.stop(1)
+	m.start(1)
+	if err := m.peers[1].node.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.deliver(m.queue[0]); err != nil {
+		t.Fatal(err)
+	}
+	reply := m.queue[len(m.queue)-1]
+	m.queue = nil
+	if reply.kind != pb.MsgAppResp || reply.to != 1 {
+		t.Fatal("expected voter probe response")
+	}
+	m.clock.Advance(4 * time.Second)
+	for _, test := range []string{"expired", "previous boot"} {
+		if test == "previous boot" {
+			m.stop(1)
+			m.start(1)
+			if err := m.peers[1].node.Tick(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := m.deliver(reply); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.peers[1].node.Campaign(); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("%s probe authorized a campaign: %v", test, err)
+		}
+	}
 }
 
 func TestDroppedAppendsWithLiveHeartbeats(t *testing.T) {
