@@ -103,6 +103,7 @@ var (
 	// ErrPublicViewUnavailable lets the worker use its ordinary preparation
 	// path when an attempt cannot clone or has no verified image ready.
 	ErrPublicViewUnavailable  = errors.New("copy-on-write environment view unavailable")
+	ErrImageCopyUnavailable   = errors.New("protected environment copy unavailable at launch")
 	ErrPublicEnvironment      = errors.New("environment is ineligible for verified wheel preparation")
 	ErrPublicEnvironmentBuild = errors.New("verified wheel preparation failed")
 )
@@ -223,6 +224,7 @@ const CauseEnvironmentNotReady = "environment_not_ready"
 const (
 	CauseDiskHeadroom   = "disk_headroom"
 	CauseMemoryHeadroom = "memory_headroom"
+	CauseLaunchBusy     = "launch_busy"
 )
 
 // CauseEnvironmentBuildFailed is a setup failure without recipe-wide

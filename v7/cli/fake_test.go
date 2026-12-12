@@ -28,6 +28,7 @@ type fakeAPI struct {
 	blobs           map[string][]byte
 	finish          func(j *contract.Job)
 	interruptUpload bool
+	resolveEligible bool
 	cancel          contract.Cancellation
 	status          contract.CompactStatus
 	health          contract.HealthReport
@@ -173,7 +174,7 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case route == "GET /api/policy":
 		send(w, map[string]any{"revision": 3, "yaml": "tiers: [[production], ['*']]\n"})
 	case route == "POST /api/resolve":
-		send(w, map[string]any{"targets": []map[string]any{{"machine": "m1", "eligible": false}}})
+		send(w, map[string]any{"targets": []map[string]any{{"machine": "m1", "eligible": f.resolveEligible}}})
 	default: // host maintenance, parity, policy set, receivers, portability: echo
 		send(w, map[string]any{"route": route, "body": json.RawMessage(body)})
 	}

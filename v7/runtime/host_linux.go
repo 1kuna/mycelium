@@ -113,6 +113,8 @@ func (h linuxHost) admit(p *plan) error {
 	switch {
 	case p.Policy.IsolatedBuild && h.enforcer != "bwrap":
 		return fmt.Errorf("runtime: isolated environment builds require bubblewrap")
+	case len(p.Policy.ImageCopies) > 0 && (h.enforcer != "bwrap" || p.Policy.PrivateWheelCache == ""):
+		return fmt.Errorf("%w: runtime requires bubblewrap to protect the copy", contract.ErrImageCopyUnavailable)
 	case h.enforcer == "":
 		return fmt.Errorf("runtime: this host has no kernel boundary for the token file: install bubblewrap or enable Landlock")
 	case p.Overlay != nil && h.enforcer != "bwrap":
@@ -242,6 +244,16 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 			a = append(a, "--ro-bind", "/dev/null", h)
 		}
 	}
+	var copyBinds []string
+	for _, dir := range pol.ImageCopies {
+		copyBinds = append(copyBinds, "--bind", dir, dir)
+	}
+	if p.Overlay == nil && pol.PrivateWheelCache != "" {
+		a = append(a, "--tmpfs", pol.PrivateWheelCache)
+	}
+	if p.Overlay == nil || pol.Sandbox {
+		a = append(a, copyBinds...)
+	}
 	if p.Overlay != nil {
 		if pol.Sandbox {
 			// Mount before the PID sandbox enters its descendant user
@@ -252,6 +264,7 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 		if pol.PrivateWheelCache != "" {
 			a = append(a, "--tmpfs", pol.PrivateWheelCache)
 		}
+		a = append(a, copyBinds...)
 		entry := "overlay-set"
 		if p.PreparedOverlays {
 			entry = "overlay-attach"

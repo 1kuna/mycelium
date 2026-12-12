@@ -10,6 +10,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestDarwinRotationCountsReadableSiblingsOfOpaqueResidue(t *testing.T) {
@@ -184,9 +186,9 @@ func TestDarwinRetirementBudget(t *testing.T) {
 	}
 }
 
-func TestDarwinLeaseRepairRotatesAfterProtectedCacheEPERM(t *testing.T) {
+func TestDarwinLeaseRepairRotatesWithSystemProtectedVault(t *testing.T) {
 	const uid = uint32(1<<31 - 1)
-	const vault = "com.apple.LaunchServices.dv"
+	const vault = darwinLaunchServicesVault
 	root := darwinTestRoot(t)
 	cache := filepath.Join(root, "0")
 	temp := filepath.Join(root, "attempt", "tmp")
@@ -194,6 +196,9 @@ func TestDarwinLeaseRepairRotatesAfterProtectedCacheEPERM(t *testing.T) {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := os.Chmod(cache, 0755); err != nil {
+		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(cache, "ordinary-file"), nil, 0600); err != nil {
 		t.Fatal(err)
@@ -210,18 +215,17 @@ func TestDarwinLeaseRepairRotatesAfterProtectedCacheEPERM(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer fsRoot.Close()
-	protected := epermDarwinTree{Root: fsRoot, name: vault}
-	if err := pool.repair(func(uint32) error { return protected.RemoveAll(vault) }); !errors.Is(err, syscall.EPERM) || !darwinJobUnavailable(path) {
+	protected := epermDarwinTree{Root: fsRoot, name: vault, parentUID: uid, parentFlags: unix.SF_NOUNLINK}
+	seal := func(os.FileInfo) error { return &os.PathError{Op: "chmod", Path: cache, Err: syscall.EPERM} }
+	if err := pool.repair(func(uint32) error { return seal(nil) }); !errors.Is(err, syscall.EPERM) || !darwinJobUnavailable(path) {
 		t.Fatalf("old reset did not quarantine the stale lease: %v", err)
 	}
 	rotated := false
 	if err := pool.repair(func(old uint32) error {
 		return resetDarwinJobDirectories(old, []string{cache}, func(dir string, uid uint32) ([]darwinResidue, error) {
-			return resetDarwinAccountTree(dir, uid, protected)
-		}, func(string, uint32) (*syscall.Stat_t, error) {
-			return &syscall.Stat_t{Dev: 7, Ino: 11}, nil
+			return resetDarwinAccountTree(dir, uid, protected, seal)
 		}, func(retiring uint32, residue []darwinResidue) error {
-			if retiring != uid || len(residue) != 1 || residue[0].Name != vault || residue[0].Inode != 11 || residue[0].Unmeasured != 1 {
+			if retiring != uid || len(residue) != 1 || residue[0].Name != vault || residue[0].Inode == 0 || residue[0].Unmeasured != 1 || !residue[0].OSProtected {
 				t.Fatalf("retiring the wrong UID or residue: %d %+v", retiring, residue)
 			}
 			rotated = true
@@ -237,9 +241,46 @@ func TestDarwinLeaseRepairRotatesAfterProtectedCacheEPERM(t *testing.T) {
 	}
 }
 
+func TestDarwinRetirementRequiresSealOutsideOpaqueSystemVault(t *testing.T) {
+	const uid = uint32(1 << 30)
+	parent := t.TempDir()
+	if err := os.Chmod(parent, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(parent, darwinLaunchServicesVault), 0755); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	for _, test := range []struct {
+		name  string
+		entry string
+		flags uint32
+		leaf  string
+	}{
+		{"mutable parent", darwinLaunchServicesVault, 0, "0"},
+		{"readable vault", "", unix.SF_NOUNLINK, "0"},
+		{"unexpected parent", darwinLaunchServicesVault, unix.SF_NOUNLINK, "T"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			tree := epermDarwinTree{Root: root, name: test.entry, parentUID: uid, parentFlags: test.flags}
+			left := []darwinResidue{{Parent: test.leaf, Name: darwinLaunchServicesVault}}
+			err := fenceDarwinRetiredDirectory(tree, uid, left, func(os.FileInfo) error { return syscall.EPERM })
+			if !errors.Is(err, syscall.EPERM) || left[0].OSProtected || left[0].Inode != 0 {
+				t.Fatalf("left unfenced residue eligible for rotation: %+v %v", left, err)
+			}
+		})
+	}
+}
+
 type epermDarwinTree struct {
 	*os.Root
-	name string
+	name        string
+	parentUID   uint32
+	parentFlags uint32
 }
 
 func (r epermDarwinTree) FS() fs.FS { return epermDarwinFS{FS: r.Root.FS(), name: r.name} }
@@ -255,8 +296,21 @@ func (r epermDarwinTree) Lstat(name string) (os.FileInfo, error) {
 	if name == r.name {
 		return nil, syscall.EPERM
 	}
-	return r.Root.Lstat(name)
+	info, err := r.Root.Lstat(name)
+	if err != nil || name != "." {
+		return info, err
+	}
+	stat := *info.Sys().(*syscall.Stat_t)
+	stat.Uid, stat.Flags = r.parentUID, r.parentFlags
+	return darwinFixtureInfo{FileInfo: info, stat: stat}, nil
 }
+
+type darwinFixtureInfo struct {
+	os.FileInfo
+	stat syscall.Stat_t
+}
+
+func (info darwinFixtureInfo) Sys() any { return &info.stat }
 
 type epermDarwinFS struct {
 	fs.FS

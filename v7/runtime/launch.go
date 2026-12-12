@@ -1,0 +1,58 @@
+package runtime
+
+import (
+	"cmp"
+	"context"
+	"errors"
+
+	"mycelium/v7/contract"
+)
+
+const launchUnavailable = "launch_unavailable"
+
+// Start reports worker resource failures separately from a deterministic
+// launch refusal. Preserve the original error for local setup and cleanup.
+func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
+	p, err := r.start(ctx, s)
+	return p, launchError(err, "")
+}
+
+func launchError(err error, facility string) error {
+	var typed *contract.CauseError
+	if err == nil || errors.As(err, &typed) {
+		return err
+	}
+	if cause := launchCause(cmp.Or(launchResource(err), facility)); cause != nil {
+		return &contract.CauseError{Cause: *cause, Err: err}
+	}
+	return err
+}
+
+func launchResource(err error) string {
+	if code := contract.HeadroomCode(err); code != "" {
+		return code
+	}
+	if busyResource(err) {
+		return contract.CauseLaunchBusy
+	}
+	return ""
+}
+
+// Only these codes cross from private OS errors or a launcher's exit
+// record to a public reason. Never copy an error string from either.
+func launchCause(code string) *contract.Cause {
+	c := &contract.Cause{Operation: "launch", Class: "host", Code: code}
+	switch code {
+	case contract.CauseDiskHeadroom:
+		c.Reason = "the worker ran out of disk space during launch"
+	case contract.CauseMemoryHeadroom:
+		c.Reason = "the worker ran out of memory during launch"
+	case contract.CauseLaunchBusy:
+		c.Reason = "the worker could not acquire a file or process resource during launch"
+	case launchUnavailable:
+		c.Reason = "the worker's required launch or isolation facility is unavailable"
+	default:
+		return nil
+	}
+	return c
+}

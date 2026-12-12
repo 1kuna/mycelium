@@ -157,6 +157,55 @@ printf checkpoint > "$CHECKPOINT/save"`, contract.OverlayMain},
 	}
 }
 
+func TestSandboxExitBeforeOverlayReadiness(t *testing.T) {
+	const detail = "private sandbox setup diagnostic"
+	tool := filepath.Join(t.TempDir(), "sandbox")
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\necho '"+detail+"' >&2\nexit 125\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{}
+	r.once.Do(func() { r.exe, r.host = exe, linuxHost{enforcer: "bwrap", tool: tool} })
+	s := spec(t, "touch ran")
+	var logs logBuf
+	s.Logs = &logs
+	s.Record = func(contract.Custody) error {
+		t.Fatal("recorded custody before attachment")
+		return nil
+	}
+	// The sandbox exits before consuming the mount or lease descriptors.
+	view := &contract.EnvironmentOverlay{Image: t.TempDir(), Root: filepath.Join(s.Dirs.Scratch, "view")}
+	t.Cleanup(func() { view.Close() })
+	view.Mounts[contract.OverlayMain], err = os.Open(view.Image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view.Lease, err = os.Open(s.Dirs.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.EnvOverlay = view
+	_, err = r.Start(t.Context(), s)
+	var failure *contract.CauseError
+	if !errors.As(err, &failure) || failure.Cause.Operation != "launch" || failure.Cause.Class != "host" ||
+		failure.Cause.Code != faultLauncher || errors.Is(err, contract.ErrPublicViewUnavailable) {
+		t.Fatalf("expected a typed launcher refusal, got %v", err)
+	}
+	if failure.Err == nil || !strings.Contains(failure.Err.Error(), detail) {
+		t.Fatalf("missing private sandbox diagnostic: %v", failure.Err)
+	}
+	spool, err := os.ReadFile(logPath(s.Dirs.Root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(logs.String()+failure.Error()+failure.Cause.Reason, detail) || string(spool) != "mycelium: "+faultLauncher+"\n" {
+		t.Fatalf("public refusal %+v, stream %q, spool %q", failure.Cause, logs.String(), spool)
+	}
+}
+
 func TestOverlayAttachmentFailureBeforeCustody(t *testing.T) {
 	s := spec(t, "touch ran")
 	view := contract.EnvironmentOverlay{Image: t.TempDir(), Root: filepath.Join(s.Dirs.Scratch, "view")}
@@ -371,6 +420,86 @@ while true; do sleep 0.05; done
 				t.Fatalf("teardown changed lower: %q, %v", b, err)
 			}
 		})
+	}
+}
+
+func TestProtectedCopyVerificationRefusesLaunch(t *testing.T) {
+	cache := t.TempDir()
+	copy := filepath.Join(cache, contract.ImageCopiesDir, "attempt", "main")
+	s := spec(t, "true")
+	s.ImageCopies = []string{copy}
+	plan := func(cache string) (*plan, error) {
+		return buildPlan(s, Config{PrivateWheelCache: cache}, "/bin/sh", func(bool) bool { return false })
+	}
+	if _, err := plan(""); !errors.Is(err, contract.ErrImageCopyUnavailable) {
+		t.Fatalf("missing cache mask: %v", err)
+	}
+	if _, err := plan(cache); !errors.Is(err, contract.ErrImageCopyUnavailable) || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing copy: %v", err)
+	}
+	if err := os.MkdirAll(copy, 0700); err != nil {
+		t.Fatal(err)
+	}
+	p, err := plan(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := (linuxHost{enforcer: "landlock"}).admit(p); !errors.Is(err, contract.ErrImageCopyUnavailable) {
+		t.Fatalf("missing bubblewrap: %v", err)
+	}
+}
+
+type failedTeardownHost struct {
+	host
+	err error
+}
+
+func (h failedTeardownHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
+	g, attr, err := h.host.newGroup(p)
+	if err != nil {
+		return nil, nil, err
+	}
+	return failedTeardownGroup{g, h.err}, attr, nil
+}
+
+type failedTeardownGroup struct {
+	group
+	err error
+}
+
+func (g failedTeardownGroup) kill() error {
+	return errors.Join(g.group.kill(), g.err)
+}
+
+func TestProtectedCopyAttachmentCauseSurvivesFailedTeardown(t *testing.T) {
+	const bindRefusal = "protected copy bind refused"
+	tool := filepath.Join(t.TempDir(), "bwrap")
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\necho '"+bindRefusal+"' >&2\nexit 125\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := t.TempDir()
+	copy := filepath.Join(cache, contract.ImageCopiesDir, "attempt", "main")
+	if err := os.MkdirAll(copy, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cleanupErr := errors.New("group teardown unconfirmed")
+	r := &Runner{cfg: Config{PrivateWheelCache: cache}, exe: exe,
+		host: failedTeardownHost{linuxHost{enforcer: "bwrap", tool: tool}, cleanupErr}}
+	r.once.Do(func() {})
+	s := spec(t, "touch ran")
+	s.ImageCopies = []string{copy}
+	s.Record = func(contract.Custody) error {
+		t.Fatal("recorded custody before attachment")
+		return nil
+	}
+	proc, err := r.Start(t.Context(), s)
+	if proc != nil || !errors.Is(err, contract.ErrImageCopyUnavailable) || !errors.Is(err, cleanupErr) ||
+		!strings.Contains(err.Error(), bindRefusal) {
+		t.Fatalf("expected the bind refusal and unconfirmed teardown, process=%v error=%v", proc, err)
 	}
 }
 

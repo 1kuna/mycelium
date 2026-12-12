@@ -65,9 +65,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			headroom, cause, outcome = true, pressure, contract.OutcomePlanned
 		} else if cause.Operation == "launch" && cause.Class == "host" {
 			switch cause.Code {
+			case contract.CauseLaunchBusy:
+				launchWait, outcome = true, contract.OutcomePlanned
 			case contract.CauseDarwinPlainJobIsolation:
 				launchWait = a.Phase == contract.PhaseRefused && a.StartedAt == nil
-			case "launch_busy", "launch_unavailable", "launcher_failed", "supervisor_failed":
+			case "launch_unavailable", "launcher_failed", "supervisor_failed":
 				launchRetry = true
 			}
 		}
@@ -148,6 +150,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		return
 	}
 	buildRefusal := a.Phase == contract.PhaseRefused && cause != nil && cause.Code == contract.CauseEnvironmentBuildFailed
+	environmentWait := outcome == contract.OutcomePlanned && a.Phase == contract.PhaseRefused && cause != nil && cause.Code == contract.CauseEnvironmentNotReady
 	switch {
 	case j.CancelledAt != nil:
 		q.settleCancel(w, j)
@@ -192,7 +195,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		q.finish(w, j, contract.StateFailed, "command_failed", "the command failed")
 	case outcome == contract.OutcomeHostFault && buildRefusal:
 		q.retryEnvironmentBuild(w, j, a.Machine, cause)
-	case headroom || launchWait:
+	case headroom || launchWait || environmentWait:
 		j.Cause = cause
 		deferWorker(j, a.Machine, cause, w.now)
 		q.requeue(w, j, cmp.Or(cause.Reason, causeText(cause)))

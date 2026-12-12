@@ -65,7 +65,14 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y fuse2fs fuse3 e2fsprogs
-          go test -v -race -count=1 ./v7/env -run '^Test(BuildVolumeAllowsGitPackCreation|IsolatedStagingCannotExceedDiskBudget|IsolatedBuildStatusRejectsSandboxLaunchFailure|IsolatedBuildPreserves(Verification|Publication)Cancellation)$'
+          go test -v -race -count=1 ./v7/env -run '^Test(BuildVolumeAllowsGitPackCreation|IsolatedStagingCannotExceedDiskBudget|IsolatedBuild.*)$'
+      - name: Exercise environment view stops and copy attachment failures
+        env:
+          MYCE_TEST_REQUIRE_BWRAP: "1"
+        run: |
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          go test -v -race -count=1 ./v7/worker ./v7/runtime -run '^Test(StopDuringEnvironmentViewPreparation|ProtectedImageCopyMountFailure|ProtectedCopyAttachmentCauseSurvivesFailedTeardown)$'
 
   windows:
     name: windows-${{ matrix.check }}

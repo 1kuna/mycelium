@@ -187,6 +187,38 @@ func TestPublicFrozenRequirementsShareAnImage(t *testing.T) {
 	}
 }
 
+func TestPipCompileRequirements(t *testing.T) {
+	data, err := os.ReadFile("testdata/pip-compile/requirements.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ending := range []string{"\n", "\r\n", "\r"} {
+		lock := strings.ReplaceAll(string(data), "\n", ending)
+		if ending == "\r\n" {
+			lock = "\uFEFF" + lock
+		}
+		r := pythonRequirements(lock)
+		variants, err := Variants(contract.Spec{WorkerData: contract.WorkerDataEphemeral,
+			Environment: contract.Environment{LockFile: r.LockFile, Python: r.Python, Files: r.Files}}, nil)
+		if err != nil {
+			t.Fatalf("submit preflight rejected pip-compile output with %q endings: %v", ending, err)
+		}
+		r = *variants[0].Environment
+		if reason := publicWheelFinding(r); reason != "" {
+			t.Fatalf("wheel resolution rejected pip-compile output: %s", reason)
+		}
+		if !r.PublicPackages || r.ImageKey == "" {
+			t.Fatal("pip-compile pins must qualify for public reuse")
+		}
+		// uv treats bare CR as a line ending, including after a comment.
+		withInclude := pythonRequirements(lock + "# generated" + ending + "-r other.txt" + ending)
+		if len(LockFindings(withInclude)) == 0 || publicWheelFinding(withInclude) == "" ||
+			publicPythonRecipe(withInclude) || isolatedImageKey(withInclude, "fixture") != "" {
+			t.Errorf("an include after a comment escaped validation with %q endings", ending)
+		}
+	}
+}
+
 func TestUnfrozenRequirementsCannotSelectRetainedImage(t *testing.T) {
 	for _, line := range []string{"example>=1", "example==1", "example @ https://example.invalid/example-1.tar.gz", "example @ git+https://example.invalid/example@main"} {
 		if key := isolatedImageKey(pythonRequirements(line+"\n"), "project-a"); key != "" {
@@ -280,6 +312,11 @@ func TestPythonLocksRefuseJobPaths(t *testing.T) {
 		name, contents string
 	}{
 		{"requirements.txt", "fixture @ file:///job/source\n"},
+		{"requirements.txt", "# comment \\\n-r job/requirements.txt\n"},
+		{"requirements.txt", "fixture @ \\\n    file:///job/source\n"},
+		{"requirements.txt", "fixture @ \\\r\n    ../job/archive.tar.gz\n"},
+		{"requirements.txt", "fixture @ \\\n    job/archive.tar.gz\n"},
+		{"requirements.txt", "--requirement \\\n    job/requirements.txt\n"},
 		{"requirements.txt", "-r../job/requirements.txt\n"},
 		{"requirements.txt", "../job/archive.tar.gz\n"},
 		{"requirements.txt", "fixture @ git+file:///job/repo@main\n"},

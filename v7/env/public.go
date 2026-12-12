@@ -3,6 +3,7 @@ package env
 import (
 	"crypto/sha256"
 	"fmt"
+	"iter"
 	"net/url"
 	"path"
 	"regexp"
@@ -42,13 +43,29 @@ func publicPythonRecipe(r contract.EnvironmentRecipe) bool {
 	return publicUVLock(r.Files["uv.lock"], r.Files["pyproject.toml"])
 }
 
-func publicRequirements(requirements string) bool {
-	requirements = strings.NewReplacer("\\\r\n", " ", "\\\n", " ").Replace(requirements)
-	for _, line := range strings.Split(requirements, "\n") {
-		line = strings.TrimSpace(strings.SplitN(line, "#", 2)[0])
-		if line == "" {
-			continue
+// uv accepts LF, CRLF and bare CR as line endings, including in comments.
+var requirementNewlines = strings.NewReplacer("\r\n", "\n", "\r", "\n")
+
+// Match a comment through its last character so a backslash in a comment
+// cannot hide the next requirement. A URL fragment belongs to its URL.
+var requirementLayout = regexp.MustCompile(`(?m)(?:^|[ \t]+)#.*$|\\\n`)
+
+// Submission and every reuse decision see the same logical requirements.
+func requirementLines(raw string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		lines := requirementNewlines.Replace(strings.TrimPrefix(raw, "\uFEFF"))
+		lines = requirementLayout.ReplaceAllString(lines, " ")
+		for line := range strings.SplitSeq(lines, "\n") {
+			line = strings.TrimSpace(line)
+			if line != "" && !yield(line) {
+				return
+			}
 		}
+	}
+}
+
+func publicRequirements(requirements string) bool {
+	for line := range requirementLines(requirements) {
 		flag, value, found := strings.Cut(line, "=")
 		if i := strings.IndexAny(line, " \t"); i >= 0 && (!found || i < len(flag)) {
 			flag, value = line[:i], strings.TrimSpace(line[i:])
@@ -130,10 +147,8 @@ func publicWheelFinding(r contract.EnvironmentRecipe) string {
 		if len(r.Files) != 1 || len(raw) == 0 {
 			return "verified requirements images need a standalone requirements.txt"
 		}
-		lines := strings.NewReplacer("\\\r\n", " ", "\\\n", " ").Replace(strings.TrimPrefix(string(raw), "\uFEFF"))
-		for line := range strings.SplitSeq(lines, "\n") {
-			line = strings.TrimSpace(strings.SplitN(line, "#", 2)[0])
-			if line != "" && !pinnedRequirement.MatchString(line) {
+		for line := range requirementLines(string(raw)) {
+			if !pinnedRequirement.MatchString(line) {
 				return "verified requirements images need exact registry pins without index, include or source directives"
 			}
 		}

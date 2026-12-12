@@ -16,7 +16,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const darwinUserFolders = "/private/var/folders"
+const (
+	darwinUserFolders         = "/private/var/folders"
+	darwinLaunchServicesVault = "com.apple.LaunchServices.dv"
+)
 
 // resetDarwinUserDirs runs as root through the installed helper. The worker
 // holds the old UID's lease lock until it has fenced the attempt workspace.
@@ -36,11 +39,11 @@ func resetDarwinUserDirs(uid uint32) error {
 	if err := bootoutDarwinJob(ctx, uid); err != nil {
 		return err
 	}
-	return resetDarwinJobDirectories(uid, dirs, resetDarwinAccountDir, sealDarwinRetiredDirectory, rotateDarwinJob)
+	return resetDarwinJobDirectories(uid, dirs, resetDarwinAccountDir, rotateDarwinJob)
 }
 
 func resetDarwinJobDirectories(uid uint32, dirs []string, clear func(string, uint32) ([]darwinResidue, error),
-	seal func(string, uint32) (*syscall.Stat_t, error), rotate func(uint32, []darwinResidue) error,
+	rotate func(uint32, []darwinResidue) error,
 ) error {
 	var residue []darwinResidue
 	for _, dir := range dirs {
@@ -50,15 +53,6 @@ func resetDarwinJobDirectories(uid uint32, dirs []string, clear func(string, uin
 		left, err := clear(dir, uid)
 		if err != nil {
 			return err
-		}
-		if len(left) != 0 {
-			sealed, err := seal(dir, uid)
-			if err != nil {
-				return err
-			}
-			for i := range left {
-				left[i].Device, left[i].Inode = sealed.Dev, sealed.Ino
-			}
 		}
 		residue = append(residue, left...)
 	}
@@ -122,30 +116,58 @@ func bootoutDarwinJob(ctx context.Context, uid uint32) error {
 	}
 }
 
-func sealDarwinRetiredDirectory(dir string, uid uint32) (*syscall.Stat_t, error) {
-	if err := checkDarwinAccountDir(dir, uid); err != nil {
-		return nil, err
-	}
-	info, err := os.Lstat(dir)
+func fenceDarwinRetiredDirectory(root darwinResetTree, uid uint32, residue []darwinResidue, seal func(os.FileInfo) error) error {
+	info, err := root.Lstat(".")
 	if err != nil {
-		return nil, err
+		return err
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	if !info.IsDir() || st.Uid != uid {
+		return errors.New("unexpected ownership of Darwin per-user directory")
+	}
+	// macOS protects the LaunchServices data vault even from the root helper.
+	// Its system no-unlink parent can be 0755 and refuse permission changes.
+	// Leave that parent alone only when the vault is the sole survivor and
+	// the kernel still denies even its metadata. The ledger retires the UID
+	// because entitled LaunchServices tools can read state for their own UID.
+	osProtected := false
+	if len(residue) == 1 && filepath.Base(residue[0].Parent) == "0" && residue[0].Name == darwinLaunchServicesVault &&
+		st.Flags&unix.SF_NOUNLINK != 0 && info.Mode().Perm() == 0755 {
+		_, err := root.Lstat(darwinLaunchServicesVault)
+		osProtected = errors.Is(err, syscall.EPERM)
+	}
+	if !osProtected {
+		if err := seal(info); err != nil {
+			return err
+		}
+	}
+	for i := range residue {
+		residue[i].Device, residue[i].Inode = st.Dev, st.Ino
+		residue[i].OSProtected = osProtected
+	}
+	return nil
+}
+
+func sealDarwinRetiredDirectory(dir string, uid uint32, info os.FileInfo) error {
+	if err := checkDarwinAccountDir(dir, uid); err != nil {
+		return err
 	}
 	if info.Mode().Perm() != 0700 {
 		if err := os.Chmod(dir, 0700); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	if err := darwinChmodACL(dir, false, "-N"); err != nil {
-		return nil, err
+		return err
 	}
 	sealed, err := os.Lstat(dir)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if !os.SameFile(info, sealed) || !sealed.IsDir() || sealed.Mode().Perm() != 0700 || sealed.Sys().(*syscall.Stat_t).Uid != uid {
-		return nil, errors.New("macOS protected directory changed while fencing the retired UID")
+		return errors.New("macOS protected directory changed while fencing the retired UID")
 	}
-	return sealed.Sys().(*syscall.Stat_t), nil
+	return nil
 }
 
 func darwinAccountDirs(ctx context.Context, uid uint32) ([]string, error) {
@@ -189,7 +211,7 @@ func checkDarwinAccountDir(dir string, uid uint32) error {
 
 func darwinProtectedResidue(dir, name string) bool {
 	switch filepath.Base(dir) + "/" + name {
-	case "0/com.apple.LaunchServices.dv", "T/com.apple.MTLCompilerService", "C/com.apple.MTLCompilerService":
+	case "0/" + darwinLaunchServicesVault, "T/com.apple.MTLCompilerService", "C/com.apple.MTLCompilerService":
 		return true
 	}
 	return false
@@ -201,7 +223,9 @@ func resetDarwinAccountDir(dir string, uid uint32) ([]darwinResidue, error) {
 		return nil, err
 	}
 	defer root.Close()
-	return resetDarwinAccountTree(dir, uid, root)
+	return resetDarwinAccountTree(dir, uid, root, func(info os.FileInfo) error {
+		return sealDarwinRetiredDirectory(dir, uid, info)
+	})
 }
 
 type darwinResetTree interface {
@@ -210,7 +234,7 @@ type darwinResetTree interface {
 	Lstat(string) (os.FileInfo, error)
 }
 
-func resetDarwinAccountTree(dir string, uid uint32, root darwinResetTree) ([]darwinResidue, error) {
+func resetDarwinAccountTree(dir string, uid uint32, root darwinResetTree, seal func(os.FileInfo) error) ([]darwinResidue, error) {
 	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
 		return nil, err
@@ -237,6 +261,11 @@ func resetDarwinAccountTree(dir string, uid uint32, root darwinResetTree) ([]dar
 			left := darwinResidue{Parent: dir, Name: name}
 			left.Bytes, left.Unmeasured = darwinResidueBytes(root.FS(), name)
 			residue = append(residue, left)
+		}
+	}
+	if len(residue) != 0 {
+		if err := fenceDarwinRetiredDirectory(root, uid, residue, seal); err != nil {
+			return nil, err
 		}
 	}
 	return residue, nil
