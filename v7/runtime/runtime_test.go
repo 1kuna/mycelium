@@ -474,6 +474,7 @@ func TestHostPressureWhileRecordingCustody(t *testing.T) {
 		{syscall.ENOSPC, contract.CauseDiskHeadroom},
 		{syscall.ENOMEM, contract.CauseMemoryHeadroom},
 		{syscall.EMFILE, "launch_busy"},
+		{syscall.EAGAIN, "launch_busy"},
 	} {
 		t.Run(tc.code, func(t *testing.T) {
 			s := spec(t, "touch ran")
@@ -579,12 +580,17 @@ func TestExitSurvivesAnUnwritableRecord(t *testing.T) {
 // and reports the host's fault.
 func TestUnreservableRecordIsTheHostsFault(t *testing.T) {
 	s := spec(t, `touch ran`)
+	var logs logBuf
+	s.Logs = &logs
 	if err := os.MkdirAll(filepath.Join(exitPath(s.Dirs.Root), "x"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	e := waitExitOf(t, start(t, New(Config{}), s), 10*time.Second)
 	if e.Cause == nil || e.Cause.Class != "host" || e.Cause.Code != faultSuper {
 		t.Fatalf("exit %+v cause %+v", e, e.Cause)
+	}
+	if got := logs.String(); got != "mycelium: "+e.Cause.Code+"\n" {
+		t.Fatalf("supervisor setup log %q", got)
 	}
 	if _, err := os.Stat(filepath.Join(s.Dirs.Work, "ran")); err == nil {
 		t.Fatal("the job ran without a reserved exit record")
@@ -628,7 +634,7 @@ func TestOverlayResourcePrecedesViewFailure(t *testing.T) {
 	}{
 		{contract.CauseDiskHeadroom, syscall.ENOSPC},
 		{contract.CauseMemoryHeadroom, syscall.ENOMEM},
-		{launchBusy, nil},
+		{contract.CauseLaunchBusy, nil},
 	} {
 		t.Run(tc.code, func(t *testing.T) {
 			exits, supervisor, err := os.Pipe()

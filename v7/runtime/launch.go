@@ -8,10 +8,7 @@ import (
 	"mycelium/v7/contract"
 )
 
-const (
-	launchBusy        = "launch_busy"
-	launchUnavailable = "launch_unavailable"
-)
+const launchUnavailable = "launch_unavailable"
 
 // Start reports worker resource failures separately from a deterministic
 // launch refusal. Preserve the original error for local setup and cleanup.
@@ -36,7 +33,7 @@ func launchResource(err error) string {
 		return code
 	}
 	if busyResource(err) {
-		return launchBusy
+		return contract.CauseLaunchBusy
 	}
 	return ""
 }
@@ -50,7 +47,7 @@ func launchCause(code string) *contract.Cause {
 		c.Reason = "the worker ran out of disk space during launch"
 	case contract.CauseMemoryHeadroom:
 		c.Reason = "the worker ran out of memory during launch"
-	case launchBusy:
+	case contract.CauseLaunchBusy:
 		c.Reason = "the worker could not acquire a file or process resource during launch"
 	case launchUnavailable:
 		c.Reason = "the worker's required launch or isolation facility is unavailable"
