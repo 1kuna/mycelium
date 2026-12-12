@@ -484,9 +484,11 @@ func TestDecisionSizeLimit(t *testing.T) {
 	leader := m.campaign()
 	last := leader.log.last
 	data := make([]byte, maxDecisionBytes+1)
-	if err := leader.Propose(leader.LeaderTerm(), data); !errors.Is(err, ErrDecisionTooLarge) ||
-		leader.log.last != last || len(m.queue) != 0 {
-		t.Fatalf("oversized proposal entered Raft: %v", err)
+	for _, size := range []int{len(data), maxDecisionBytes - appendHeaderBytes + 1} {
+		if err := leader.Propose(leader.LeaderTerm(), data[:size]); !errors.Is(err, ErrDecisionTooLarge) ||
+			leader.log.last != last || len(m.queue) != 0 {
+			t.Fatalf("%d-byte proposal entered Raft: %v", size, err)
+		}
 	}
 	// A maximum admitted payload must fit even the widest envelope.
 	const wide = ^uint64(0)
@@ -495,8 +497,17 @@ func TestDecisionSizeLimit(t *testing.T) {
 	if msg.Size() > maxDecisionBytes {
 		t.Fatalf("insufficient append header reserve: %d", msg.Size())
 	}
+	msg.Entries[0].Data = data
+	if err := leader.send(msg); !errors.Is(err, ErrDecisionTooLarge) || len(m.queue) != 0 {
+		t.Fatalf("oversized append reached transport: %v", err)
+	}
 
 	follower := m.peers[2].node
+	// A zero tag is invalid protobuf. Oversize must win before decoding
+	// even when the sender's message type cannot be determined.
+	if err := follower.Step(1, data[:maxAppendFrame+1]); !errors.Is(err, ErrFrameTooLarge) {
+		t.Fatalf("oversized ingress reached decoder: %v", err)
+	}
 	sum := sha256.Sum256(data)
 	step := func(part pb.Message) error {
 		t.Helper()

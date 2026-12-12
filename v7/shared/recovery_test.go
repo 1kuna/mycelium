@@ -113,14 +113,14 @@ func TestRestartReplaysOnlyCommittedSuffix(t *testing.T) {
 			m := queueCluster(t)
 			leader := m.campaign()
 			op := store.Operation{ID: "second", Digest: sha256.Sum256([]byte("submit"))}
-			batch, old, err := leader.queue.Prepare(op, func(tx *store.Tx) ([]byte, error) {
+			req, err := leader.Write(t.Context(), leader.LeaderTerm(), op, func(tx *store.Tx) ([]byte, error) {
 				if err := tx.PutJob(&store.Job{ID: "job", State: contract.StateQueued}); err != nil {
 					return nil, err
 				}
 				return []byte("job"), tx.Ledger("job", contract.LedgerEntry{Kind: "state"})
 			})
-			if err != nil || old != nil {
-				t.Fatalf("prepare: %v %v", old, err)
+			if err != nil {
+				t.Fatal(err)
 			}
 			interrupted := errors.New("crash after durable Raft commit")
 			apply := leader.cfg.Apply
@@ -132,9 +132,7 @@ func TestRestartReplaysOnlyCommittedSuffix(t *testing.T) {
 				}
 				return interrupted
 			}
-			if err := leader.Propose(leader.LeaderTerm(), batch); err != nil {
-				t.Fatal(err)
-			}
+			m.untilProposed(req)
 			if leader.queue.Seq() != 1 || leader.log.last == leader.log.hard.Commit {
 				t.Fatal("proposal admission advanced queue state")
 			}
@@ -146,6 +144,9 @@ func TestRestartReplaysOnlyCommittedSuffix(t *testing.T) {
 			if !errors.Is(err, interrupted) || leader.log.hard.Commit != leader.applied+1 || leader.LeaderTerm() != 0 {
 				t.Fatalf("missed committed suffix: %v", err)
 			}
+			if _, err := req.Wait(); !errors.Is(err, ErrWithdrawn) {
+				t.Fatalf("reply escaped interrupted apply: %v", err)
+			}
 			m.queue = nil
 			for range 2 {
 				m.stop(1)
@@ -153,7 +154,15 @@ func TestRestartReplaysOnlyCommittedSuffix(t *testing.T) {
 				checkQueueCopy(t, m.peers[1].node, op)
 			}
 			m.stop(1)
-			m.successor()
+			next := m.successor()
+			retry, err := next.Write(t.Context(), next.LeaderTerm(), op, neverExecute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.drain()
+			if result, err := retry.Wait(); err != nil || !result.Replayed || result.Seq != 2 || string(result.Value) != "job" {
+				t.Fatalf("lost reply recovered as %+v: %v", result, err)
+			}
 			m.start(1)
 			m.advance(4)
 			for _, r := range m.peers[1:] {
