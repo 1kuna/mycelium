@@ -50,6 +50,7 @@ type attempt struct {
 	replay  bool     // a pre-start record recovered from another worker
 
 	// Guarded by worker.mu.
+	writing       chan struct{} // non-nil while a replicated record is being synced
 	rec           record
 	phase         contract.AttemptPhase
 	mainAt        *time.Time // when the command itself began (Process.Started); nil until it has
@@ -139,7 +140,7 @@ func (w *worker) startLocked(l contract.Launch) {
 	w.wg.Add(1)
 	if !ok {
 		a.cause = &contract.Cause{Operation: "start", Class: "host", Code: "attempt_identity_invalid"}
-	} else if err := writeRecord(w.cfg.Node.StateRoot, rec); err != nil {
+	} else if err := w.writeRecordLocked(a, rec); err != nil {
 		log.Printf("worker: %s: custody record: %v", name, err)
 		cause := &contract.Cause{Operation: "start", Class: "host", Code: "custody_unwritable"}
 		a.cause = cmp.Or(cause.Headroom(err), cause)
@@ -175,14 +176,25 @@ func (w *worker) life(a *attempt) {
 		res = w.settle(a, exit)
 	}
 	if res != nil {
-		w.mu.Lock()
-		if a.rec.Result == nil {
-			a.rec.Result = res
-			if err := writeRecord(w.cfg.Node.StateRoot, a.rec); err != nil {
+		if !w.retryCustody(a, func() error {
+			w.lockRecord(a)
+			defer w.mu.Unlock()
+			if a.rec.Result != nil {
+				return nil
+			}
+			rec := a.rec
+			rec.Result = res
+			if err := w.writeRecordLocked(a, rec); err != nil {
+				if w.cfg.Cluster != "" {
+					return err
+				}
 				log.Printf("worker: %v: custody record: %v", a.ref, err)
 			}
+			a.rec.Result = res
+			return nil
+		}) {
+			return
 		}
-		w.mu.Unlock()
 		w.deliver(a, *res)
 	}
 	if w.ctx.Err() != nil {
@@ -215,10 +227,10 @@ func (w *worker) awaitRelease(a *attempt) {
 func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contract.Activation, error) {
 	req.ViewFailed = func(reason string) { w.withdrawWheelViews(a.launchCtx, reason) }
 	req.RecordReusedImageView = func(key string) error {
-		w.mu.Lock()
+		w.lockRecord(a)
 		defer w.mu.Unlock()
 		a.rec.ImageViews = appendUnique(a.rec.ImageViews, []string{key})
-		return writeRecord(w.cfg.Node.StateRoot, a.rec)
+		return w.writeRecordLocked(a, a.rec)
 	}
 	if a.launch.Variant.UsesIsolatedImages() || a.launch.Variant.UsesWheelImages() || req.Recipe.IsolatedImage() || req.Recipe.LockedWheels() {
 		views := environmentViewsRoot(a.dirs)
@@ -233,12 +245,12 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contra
 		}
 		req.ViewRoot = filepath.Join(views, "main")
 		req.RecordPublicEnvironment = func(key string) error {
-			w.mu.Lock()
+			w.lockRecord(a)
 			defer w.mu.Unlock()
 			if !slices.Contains(a.rec.RetainedImages, key) {
 				a.rec.RetainedImages = append(slices.Clone(a.rec.RetainedImages), key)
 			}
-			return writeRecord(w.cfg.Node.StateRoot, a.rec)
+			return w.writeRecordLocked(a, a.rec)
 		}
 		return w.cfg.Envs.Prepare(a.launchCtx, req)
 	}
@@ -252,10 +264,10 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contra
 			return contract.Activation{}, err
 		}
 		view.RecordPublicEnvironment = func(key string) error {
-			w.mu.Lock()
+			w.lockRecord(a)
 			defer w.mu.Unlock()
 			a.rec.PublicEnvironment = key
-			return writeRecord(w.cfg.Node.StateRoot, a.rec)
+			return w.writeRecordLocked(a, a.rec)
 		}
 		act, err := w.cfg.Envs.Prepare(a.launchCtx, view)
 		if err == nil {
@@ -360,10 +372,10 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	}
 	reason := env.WheelImageReason(lateViewErr)
 	w.withdrawWheelViews(a.launchCtx, reason)
-	w.mu.Lock()
+	w.lockRecord(a)
 	a.rec.ImageViews = nil
 	a.rec.EnvironmentView = &contract.EnvironmentView{Reason: reason}
-	err = writeRecord(w.cfg.Node.StateRoot, a.rec)
+	err = w.writeRecordLocked(a, a.rec)
 	w.mu.Unlock()
 	if err != nil {
 		return w.refuseViewFallback(a, "the worker could not record the environment view fallback", err)
@@ -512,12 +524,12 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	// point either finds the tree to adopt or knows no job process ran.
 	spec.Record = func(c contract.Custody) error {
 		now := w.clock.Now()
-		w.mu.Lock()
+		w.lockRecord(a)
 		defer w.mu.Unlock()
 		a.rec.Custody, a.rec.StartedAt, a.rec.Setup, a.rec.Staging, a.rec.Staged = &c, now, now.Sub(a.rec.Granted), staging, staged
 		a.rec.ShieldsWheelCache = w.shieldsWheelCache
 		a.rec.LogBase = a.spool.length() // the tree's output follows; nothing of it runs yet
-		return writeRecord(w.cfg.Node.StateRoot, a.rec)
+		return w.writeRecordLocked(a, a.rec)
 	}
 	if res, stopped := w.interrupted(a); stopped {
 		return res, nil
@@ -1158,7 +1170,7 @@ func (w *worker) settlePrivateInstall(a *attempt) bool {
 	if a.dirs.Root == "" {
 		return true
 	}
-	return w.retryDeletion(a, func() error {
+	return w.retryCustody(a, func() error {
 		if err := env.SettlePrivateBuilds(w.ctx, privateEnvironmentRoot(a.dirs), w.cfg.Runner, io.Discard); err != nil {
 			return err
 		}
@@ -1173,7 +1185,7 @@ func (w *worker) settlePrivateInstall(a *attempt) bool {
 // refused: directories, logs and custody record. A released attempt is
 // reported once more as released; anything else is forgotten at once.
 func (w *worker) end(a *attempt) {
-	w.mu.Lock()
+	w.lockRecord(a)
 	a.cleaning = true
 	w.mu.Unlock()
 	if a.spool != nil {
@@ -1195,16 +1207,21 @@ func (w *worker) end(a *attempt) {
 		w.finishDeletion(a)
 		return
 	}
-	w.mu.Lock()
-	if a.dirs.Root != "" && w.custodyProofs {
+	if !w.retryCustody(a, func() error {
+		w.lockRecord(a)
+		defer w.mu.Unlock()
+		if a.dirs.Root == "" || !w.custodyProofs && w.cfg.Cluster == "" {
+			return nil
+		}
 		a.keepReport = true
-		w.rememberRelease(a, keep)
+		return w.rememberReleaseLocked(a, keep)
+	}) {
+		return
 	}
-	w.mu.Unlock()
 	switch {
 	case a.dirs.Root == "":
 	case keep:
-		if !w.retryDeletion(a, func() error {
+		if !w.retryCustody(a, func() error {
 			if err := w.releaseImageCopy(a.dirs.Root); err != nil {
 				return err
 			}
@@ -1213,13 +1230,13 @@ func (w *worker) end(a *attempt) {
 			return
 		}
 	default:
-		if !w.retryDeletion(a, func() error { return w.removeReleasedTree(a.dirs.Root) }) {
+		if !w.retryCustody(a, func() error { return w.removeReleasedTree(a.dirs.Root) }) {
 			return
 		}
 	}
 	w.mu.Lock()
 	if !a.rec.Released {
-		if err := removeRecord(w.cfg.Node.StateRoot, a.ref); err != nil {
+		if err := w.removeRecordLocked(a.ref); err != nil {
 			log.Printf("worker: %v: custody record: %v", a.ref, err)
 		}
 	}

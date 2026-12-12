@@ -157,6 +157,38 @@ func TestLeaderCheckinOffer(t *testing.T) {
 	})
 }
 
+func TestLeaderCheckinRetryBeforeCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t)
+		c := workerRound(1)
+		if _, err := e.q.Checkin(t.Context(), c); err != nil {
+			t.Fatal(err)
+		}
+		j := e.submit(spec("waiting"))
+		e.tick()
+		synctest.Wait()
+		v := newVoters(t, e)
+		l := v.open(e.cfg)
+		id := store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: 1})
+		c.Retry = true // first transmission never reached a voter
+		got := v.checkin(l, c, false)
+		if len(got.Directives) != 0 || !l.q.attempts[id].Unsent || !l.q.machines[c.Machine].sample.MemoryStale {
+			t.Fatal("retry authorized a start or published old capacity as fresh")
+		}
+		c.Retry = false
+		v.checkin(l, c, true) // original delivery arrived late
+		c.Round++
+		got = v.checkin(l, c, false)
+		if len(got.Directives) != 1 || got.Directives[0].Action != contract.ActStart {
+			t.Fatal("fresh capacity failed to release the waiting offer")
+		}
+		c.Retry = true
+		v.checkin(l, c, true) // committed reply was lost
+		c.Sample.Pools[0].FreeBytes--
+		v.rejectCheckin(l, c)
+	})
+}
+
 func TestLeaderCheckinSuccession(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := newEnv(t)
@@ -179,6 +211,11 @@ func TestLeaderCheckinSuccession(t *testing.T) {
 		v.checkin(l, next, false)
 		l = v.open(e.cfg)
 		v.checkin(l, next, true)
+		// The second session still names the first in its custody handoff.
+		// Only the second session can be the next worker's predecessor.
+		skipped := workerRound(1)
+		skipped.Session, skipped.PreviousSession = "third", first.Session
+		v.rejectCheckin(l, skipped)
 		next.Round, next.PreviousSession = 2, ""
 		v.checkin(l, next, false)
 		l = v.failover(e.cfg)

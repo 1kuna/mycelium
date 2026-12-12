@@ -272,12 +272,13 @@ func (c *Client) Redact(s string) string {
 // after a lost reply: reads, keyed submissions and idempotent cancels. Hold
 // is how long the queue holds the reply on purpose (a long-poll).
 type request struct {
-	method, path string
-	body         []byte
-	header       http.Header
-	replay       bool
-	stream       bool
-	hold         time.Duration
+	method, path  string
+	body          []byte
+	header        http.Header
+	replay        bool
+	singleAttempt bool
+	stream        bool
+	hold          time.Duration
 }
 
 func (r request) isWait() bool { return r.method+" "+r.path == contract.RouteWait }
@@ -343,6 +344,9 @@ func (c *Client) exchange(ctx context.Context, r request, read func(*http.Respon
 			retryAfter = api.RetryAfter
 		}
 		rateLimited := api != nil && api.Status == http.StatusTooManyRequests
+		if r.singleAttempt {
+			return err
+		}
 		if !rateLimited && (!r.replay || !r.queueUnavailable(err)) {
 			return err
 		}

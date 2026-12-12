@@ -215,7 +215,10 @@ Keep [v7 custody](v7/custody-model.md) and the two existing decisions.
 ### Fence every check-in round
 
 Each session sends one inventory at a time with an increasing round.
-Retries reuse the exact request. Bind replies to cluster, term, machine,
+Retries reuse the exact inventory. A delivery flag outside its digest
+marks retries so a leader seeing the round for the first time treats
+capacity as stale. Only a fresh round can authorize starts.
+Bind replies to cluster, term, machine,
 ledger, session and round. Accept a reply only once for the outstanding
 round. Finish journaling its starts before taking the next inventory.
 Ignore superseded replies and terms older than the latest observed.

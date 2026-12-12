@@ -41,6 +41,7 @@ type Publisher interface {
 }
 
 type Config struct {
+	Cluster  string // expected replicated queue identity, empty for standalone
 	Node     contract.NodeConfig
 	API      contract.WorkerAPI
 	Runner   contract.Runner
@@ -97,6 +98,9 @@ type worker struct {
 	clock             contract.Clock
 	session           string
 	ledger            string
+	rounds            workerRounds
+	rebinding         chan bool            // owned by the check-in loop
+	syncFile          func(*os.File) error // replicated journals
 	legacyReleases    []contract.LegacyRelease
 	environ           []string // the worker's own environment, read once; jobs get the filtered part
 	shieldsWheelCache bool     // this runner protects project wheels from its new attempts
@@ -165,7 +169,7 @@ func newWorker(cfg Config) (*worker, error) {
 	if _, err := rand.Read(id[:]); err != nil {
 		return nil, err
 	}
-	return &worker{
+	w := &worker{
 		cfg:         cfg,
 		clock:       cfg.Clock,
 		session:     hex.EncodeToString(id[:]),
@@ -178,7 +182,11 @@ func newWorker(cfg Config) (*worker, error) {
 		launchReady: make(chan struct{}),
 		attempts:    map[contract.AttemptRef]*attempt{},
 		period:      firstPeriod,
-	}, nil
+	}
+	if cfg.Cluster != "" {
+		w.syncFile = (*os.File).Sync
+	}
+	return w, nil
 }
 
 func (w *worker) run(ctx context.Context) error {
@@ -397,11 +405,9 @@ func (w *worker) start(ctx context.Context) error {
 		return err
 	}
 	w.ledger = prior
-	if w.ledger == "" {
-		w.ledger = w.session
-		if err := writeAtomic(filepath.Join(dir, ledgerName), []byte(w.ledger)); err != nil {
-			return fmt.Errorf("worker: initialize custody ledger: %w", err)
-		}
+	predecessor, err := w.initLedger(dir)
+	if err != nil {
+		return fmt.Errorf("worker: initialize custody ledger: %w", err)
 	}
 	if w.legacyReleases, err = readLegacyReleases(dir); err != nil {
 		log.Printf("worker: legacy custody: %v", err)
@@ -436,7 +442,9 @@ func (w *worker) start(ctx context.Context) error {
 	}
 	// The last session the queue accepted wins over the one custody
 	// records: a second restart before custody was rebound names it.
-	if b, err := os.ReadFile(sessionPath(w.cfg.Node.StateRoot)); err == nil && len(b) > 0 {
+	if predecessor != "" {
+		w.prevSession = predecessor
+	} else if b, err := os.ReadFile(sessionPath(w.cfg.Node.StateRoot)); err == nil && len(b) > 0 {
 		w.prevSession = string(b)
 	} else if errors.Is(err, os.ErrNotExist) && w.prevSession == "" {
 		// The ledger records the first session before it contacts the
@@ -578,15 +586,10 @@ func (w *worker) cycle(ctx context.Context) {
 	if asleep {
 		return
 	}
-	c := w.checkin()
-	c.LedgerComplete = w.ledgerComplete()
-	if !c.LedgerComplete {
-		w.setLaunchReady(false)
-	}
-	if c.LedgerComplete && len(w.legacyReleases) > 0 {
-		probe, cancel := context.WithTimeout(ctx, w.currentPeriod())
-		c.LegacyReleases = w.verifiedLegacyReleases(probe)
-		cancel()
+	c, err := w.nextCheckin(ctx)
+	if err != nil {
+		log.Printf("worker: prepare check-in: %v", err)
+		return
 	}
 	// Leave room to retry before the queue can declare this worker lost.
 	// Queue-wide progress can continue while this heartbeat is stuck.
@@ -595,6 +598,9 @@ func (w *worker) cycle(ctx context.Context) {
 	cancel()
 	if err != nil {
 		if api := (*contract.APIError)(nil); errors.As(err, &api) && api.Code == contract.CodeMachineUnknown {
+			if c.Inventory == nil {
+				w.rounds.pending = nil // refused before reconciliation
+			}
 			w.mu.Lock()
 			w.sentInv = false // the queue forgot this machine: introduce it again
 			w.mu.Unlock()
@@ -607,6 +613,16 @@ func (w *worker) cycle(ctx context.Context) {
 			}
 		}
 		return
+	}
+	if w.cfg.Cluster != "" {
+		if err := w.confirmRound(c, reply); err != nil {
+			log.Printf("worker: confirm check-in: %v", err)
+			return
+		}
+		if c.Session != w.session {
+			w.poke()
+			return
+		}
 	}
 	w.blockedSaid = false
 	w.legacyReleases = slices.DeleteFunc(w.legacyReleases, func(r contract.LegacyRelease) bool {
@@ -627,8 +643,13 @@ func (w *worker) cycle(ctx context.Context) {
 	}
 	// Checking in without a predecessor tells the queue to forget it.
 	// Keep naming it until both the session and custody records are current.
-	if c.PreviousSession != "" && w.rebindLocked() && w.saved {
-		w.prevSession = ""
+	if c.PreviousSession != "" {
+		if w.rebindLocked() && w.saved {
+			w.prevSession = ""
+		} else if w.cfg.Cluster != "" {
+			w.mu.Unlock()
+			return
+		}
 	}
 	if reply.Period > 0 {
 		w.period = reply.Period
@@ -642,7 +663,7 @@ func (w *worker) cycle(ctx context.Context) {
 			if !slices.Contains(reply.DeletionAcks, r.Ref) {
 				continue
 			}
-			if err := removeRecord(w.cfg.Node.StateRoot, r.Ref); err != nil {
+			if err := w.removeRecordLocked(r.Ref); err != nil {
 				log.Printf("worker: %v: remove acknowledged deletion record: %v", r.Ref, err)
 				continue
 			}
@@ -650,21 +671,38 @@ func (w *worker) cycle(ctx context.Context) {
 			continue
 		}
 		if a := w.attempts[r.Ref]; r.Deletion == nil && a != nil && (a.rec.Released || a.recoveredHold == nil && a.rec.Custody != nil && a.rec.Result == nil) {
-			if err := removeRecord(w.cfg.Node.StateRoot, r.Ref); err != nil {
+			if err := w.removeRecordLocked(r.Ref); err != nil {
 				log.Printf("worker: %v: remove released custody: %v", r.Ref, err)
 				continue
 			}
 		}
 		delete(w.attempts, r.Ref)
 	}
+	if w.cfg.Cluster != "" && reply.Binding.Replayed {
+		// A receipt proves reconciliation only. Wait for current directives
+		// before releasing recovered launches or changing cache protection.
+		w.mu.Unlock()
+		w.poke()
+		return
+	}
 	w.needed = reply.Needed
 	w.mu.Unlock()
 	w.cfg.Sweeper.SetNeeded(reply.Needed)
 	w.requestDisk(c.Sample.Disk, reply.DiskNeed)
 	w.answerTools(reply.Tools)
+	ready := c.LedgerComplete
+	if w.cfg.Cluster != "" && (c.Retry || c.Sample.MemoryStale || w.clock.Now().After(w.rounds.freshUntil)) {
+		reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
+			return d.Action == contract.ActStart
+		})
+		ready = false
+		if !c.Sample.MemoryStale {
+			w.poke()
+		}
+	}
 	w.apply(reply)
 	w.applyPreparation(reply)
-	w.setLaunchReady(c.LedgerComplete)
+	w.setLaunchReady(ready)
 	select {
 	case <-w.bound:
 	default:
@@ -713,14 +751,56 @@ func (w *worker) requestDisk(volumes []contract.DiskVolume, need map[string]uint
 // the previous one. It reports whether every record now names it. Caller
 // holds w.mu.
 func (w *worker) rebindLocked() bool {
+	if w.cfg.Cluster == "" {
+		return w.rebindRecordsLocked()
+	}
+	if w.rebinding != nil {
+		select {
+		case ok := <-w.rebinding:
+			w.rebinding = nil
+			return ok
+		default:
+			return false
+		}
+	}
+	// Keep sending custody heartbeats if the disk stalls. Only this loop
+	// consumes the result, and no launch is released until it succeeds.
+	done := make(chan bool, 1)
+	w.rebinding = done
+	timeout := w.clock.After(w.period)
+	w.wg.Go(func() {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		done <- w.rebindRecordsLocked()
+	})
+	w.mu.Unlock()
+	defer w.mu.Lock()
+	select {
+	case ok := <-done:
+		w.rebinding = nil
+		return ok
+	case <-timeout:
+		w.poke()
+		return false
+	case <-w.ctx.Done():
+		return false
+	}
+}
+
+func (w *worker) rebindRecordsLocked() bool {
 	ok := true
-	for _, a := range w.attempts {
+	// A replicated write drops w.mu, so don't carry a map iterator across it.
+	for _, a := range slices.Collect(maps.Values(w.attempts)) {
 		if a.cleaning || a.rec.Dirs.Root == "" || a.rec.Session == w.session {
+			continue
+		}
+		if a.writing != nil || w.attempts[a.ref] != a {
+			ok = false
 			continue
 		}
 		rec := a.rec
 		rec.Session = w.session
-		if err := writeRecord(w.cfg.Node.StateRoot, rec); err != nil {
+		if err := w.writeRecordLocked(a, rec); err != nil {
 			log.Printf("worker: %v: custody record: %v", a.ref, err)
 			ok = false
 			continue
@@ -1038,6 +1118,9 @@ func (w *worker) checkin() contract.Checkin {
 	c.Sample.DarwinJobsUnavailable = unavailable
 	c.Sample.RetiredCaches = slices.Clone(w.retiredCaches)
 	c.Sample.MemoryStale = w.clock.Now().Sub(w.memoryAt) > w.period
+	if w.cfg.Cluster != "" {
+		w.rounds.freshUntil = w.memoryAt.Add(w.period)
+	}
 	w.reportFreshMemory = c.Sample.MemoryStale
 	if !w.sentInv {
 		inv := w.inventory

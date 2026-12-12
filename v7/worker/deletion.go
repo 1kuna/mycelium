@@ -56,16 +56,16 @@ func (w *worker) finishDeletion(a *attempt) {
 		rec = record{Ref: a.ref, Session: w.session, Dirs: a.dirs, PrivateData: true,
 			PublicEnvironment: rec.PublicEnvironment, RetainedImages: appendUnique(slices.Clone(rec.RetainedImages), rec.ImageViews),
 			Deletion: receipt}
-		if !w.retryDeletion(a, func() error { return writeRecord(w.cfg.Node.StateRoot, rec) }) {
+		if !w.retryCustody(a, func() error { return w.writeRecord(rec) }) {
 			return
 		}
 	}
 	if !rec.Deletion.Verified {
-		if !w.retryDeletion(a, func() error { return w.removeReleasedTree(a.dirs.Root) }) {
+		if !w.retryCustody(a, func() error { return w.removeReleasedTree(a.dirs.Root) }) {
 			return
 		}
 		var retained, artifacts, isolated []string
-		if !w.retryDeletion(a, func() error {
+		if !w.retryCustody(a, func() error {
 			retained, artifacts, isolated = nil, nil, nil
 			root := filepath.Join(w.cfg.Node.CacheRoot, "environments")
 			for _, key := range appendUnique(slices.Clone(rec.RetainedImages), []string{rec.PublicEnvironment}) {
@@ -91,7 +91,7 @@ func (w *worker) finishDeletion(a *attempt) {
 		rec.Deletion = &receipt
 		rec.PublicEnvironment = ""
 		rec.RetainedImages = nil
-		if !w.retryDeletion(a, func() error { return writeRecord(w.cfg.Node.StateRoot, rec) }) {
+		if !w.retryCustody(a, func() error { return w.writeRecord(rec) }) {
 			return
 		}
 	}
@@ -112,13 +112,17 @@ func appendUnique(dst, src []string) []string {
 
 // A temporary local filesystem error leaves the journal in place. Try at
 // the normal contact period and preserve it if this process shuts down.
-func (w *worker) retryDeletion(a *attempt, op func() error) bool {
+func (w *worker) retryCustody(a *attempt, op func() error) bool {
 	for {
 		err := op()
 		if err == nil {
 			return true
 		}
-		log.Printf("worker: %v: deletion pending: %v", a.ref, err)
+		if w.cfg.Cluster == "" {
+			log.Printf("worker: %v: deletion pending: %v", a.ref, err)
+		} else {
+			log.Printf("worker: %v: custody update pending: %v", a.ref, err)
+		}
 		select {
 		case <-w.ctx.Done():
 			return false
