@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -41,7 +43,7 @@ func coldFixture(t *testing.T) (*Store, *ColdTier, *coldInventory, *contract.Fak
 		t.Fatal(err)
 	}
 	s.disk = func(string) (uint64, uint64, error) { return 9000, 10000, nil }
-	c := s.WithColdTier(t.TempDir(), "", 100, index, clock)
+	c := s.WithColdTier(t.TempDir(), "", 100, index, clock, nil)
 	c.disk = func(*os.Root) (uint64, uint64, error) { return 9000, 10000, nil }
 	return s, c, index, clock
 }
@@ -133,7 +135,7 @@ func TestColdTierRestartAtEveryDemotionStep(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			next := restarted.WithColdTier(c.path, "", c.floor, index, clock)
+			next := restarted.WithColdTier(c.path, "", c.floor, index, clock, nil)
 			next.disk = c.disk
 			forceCold(restarted)
 			readBlob(t, restarted, ref, contents)
@@ -523,25 +525,10 @@ func TestColdTierRestorationMakesRoomForUpload(t *testing.T) {
 	if err := c.RestoreUploads(); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	passes := make(chan struct{})
-	finished := make(chan struct{})
-	c.clock = coldPassClock{clock, passes, ctx.Done()}
-	go func() {
-		defer close(finished)
-		c.Run(ctx, noPause)
-	}()
-	defer func() { cancel(); <-finished }()
-	awaitPass := func() {
-		t.Helper()
-		select {
-		case <-passes:
-		case <-time.After(5 * time.Second):
-			t.Fatal("cold maintenance did not reach the next wait")
-		}
+	if err := c.restoreUploads(t.Context()); err == nil {
+		t.Fatal("legacy upload unexpectedly fit before cold demotion")
 	}
-	awaitPass()
+	runCold(t, c, 0)
 	if w := tusRequest(s, http.MethodHead, legacy.SHA256, legacy); w.Code != http.StatusServiceUnavailable {
 		t.Errorf("legacy offset was exposed during restoration: %d", w.Code)
 	}
@@ -563,11 +550,132 @@ func TestColdTierRestorationMakesRoomForUpload(t *testing.T) {
 		t.Errorf("larger blob crossed the NAS floor: %v", err)
 	}
 	clock.Advance(coldMinAge)
-	awaitPass()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	passes, finished := make(chan struct{}), make(chan struct{})
+	c.clock = coldPassClock{clock, passes, ctx.Done()}
+	go func() {
+		defer close(finished)
+		c.runUploadRestoration(ctx)
+	}()
+	defer func() { cancel(); <-finished }()
+	select {
+	case <-passes:
+	case <-ctx.Done():
+		t.Fatal("upload recovery did not reach its retry wait")
+	}
+	runCold(t, c, 1)
+	select {
+	case <-finished:
+	case <-ctx.Done():
+		t.Fatal("reclaiming a hot blob did not wake upload recovery")
+	}
 	assertHot(t, s, big, true)
 	assertHot(t, s, small, false)
 	if w := tusRequest(s, http.MethodHead, legacy.SHA256, legacy); w.Code != http.StatusOK || w.Header().Get("Upload-Offset") != "6" {
 		t.Fatalf("legacy upload did not resume after demotion: %d %s", w.Code, w.Header().Get("Upload-Offset"))
+	}
+}
+
+func TestColdTierRetentionAndRecoveryDuringPacedCopy(t *testing.T) {
+	s, c, index, clock := coldFixture(t)
+	nas, err := OpenStore(c.path, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := refOf([]byte("resume a legacy upload"))
+	seedUpload(t, nas, legacy, "resume")
+	if err := c.RestoreUploads(); err != nil {
+		t.Fatal(err)
+	}
+
+	body := strings.Repeat("large cold blob", 40)
+	copying := putHot(t, s, index, body)
+	var neighbor contract.FileRef
+	for i := 0; i < 10000; i++ {
+		data := fmt.Sprintf("unrelated blob %d", i)
+		if ref := refOf([]byte(data)); shardNumber(ref.SHA256) == shardNumber(copying.SHA256) {
+			neighbor = putHot(t, s, index, data)
+			break
+		}
+	}
+	if neighbor.SHA256 == "" {
+		t.Fatal("could not build a same-shard fixture")
+	}
+	s.disk = func(string) (uint64, uint64, error) { return 500, 10000, nil }
+	c.budget = NewNASCopyBudget(1000, advancingCopyClock{clock})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	_, release, ok := s.tryWriter(ctx, legacy.SHA256)
+	if !ok {
+		cancel()
+		t.Fatal("could not hold the legacy upload writer")
+	}
+	release = sync.OnceFunc(release)
+	defer release()
+	started, resume := make(chan struct{}), make(chan struct{})
+	passes, finished := make(chan struct{}), make(chan struct{})
+	c.clock = coldPassClock{clock, passes, ctx.Done()}
+	var block sync.Once
+	go func() {
+		defer close(finished)
+		c.Run(ctx, func() bool {
+			if _, err := os.Stat(filepath.Join(c.path, "tmp", "cold-tier.partial")); err == nil {
+				block.Do(func() {
+					close(started)
+					select {
+					case <-resume:
+					case <-ctx.Done():
+					}
+				})
+			}
+			return false
+		})
+	}()
+	defer func() {
+		cancel()
+		<-finished
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("demotion did not reach its paced copy")
+	}
+
+	for _, ref := range []contract.FileRef{neighbor, copying} {
+		if err := s.Remove(ctx, ref); err != nil {
+			t.Fatalf("expiry while copy is paused: %v", err)
+		}
+		assertHot(t, s, ref, false)
+	}
+	select {
+	case <-passes: // only recovery can get to its timer while the copy is paused
+	case <-ctx.Done():
+		t.Fatal("upload recovery waited for the paced copy")
+	}
+	release()
+	clock.Advance(time.Minute)
+	retry := time.NewTicker(10 * time.Millisecond)
+	defer retry.Stop()
+	for {
+		w := tusRequest(s, http.MethodHead, legacy.SHA256, legacy)
+		if w.Code == http.StatusOK && w.Header().Get("Upload-Offset") == "6" {
+			break
+		}
+		select {
+		case <-retry.C:
+		case <-ctx.Done():
+			t.Fatalf("legacy upload did not resume while the copy was paused: %d %s", w.Code, w.Body)
+		}
+	}
+
+	close(resume)
+	select {
+	case <-passes:
+	case <-ctx.Done():
+		t.Fatal("demotion did not complete its pass")
+	}
+	if _, err := os.Stat(blobPath(c.path, copying.SHA256)); !missing(err) {
+		t.Fatalf("in-flight copy republished expired bytes: %v", err)
 	}
 }
 

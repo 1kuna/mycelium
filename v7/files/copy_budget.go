@@ -1,0 +1,79 @@
+package files
+
+import (
+	"context"
+	"io"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+// NASCopyBudget paces background copies sharing the queue's local disk. It
+// spaces bounded reads across all copy streams and never holds the permit
+// while a stream is blocked in disk or NAS I/O.
+type NASCopyBudget struct {
+	clock contract.Clock
+	gate  chan struct{}
+	next  time.Time // protected by gate
+	rate  int64
+	chunk int
+}
+
+// NewNASCopyBudget returns a shared budget, or nil when pacing is disabled.
+func NewNASCopyBudget(bytesPerSecond int64, clock contract.Clock) *NASCopyBudget {
+	if bytesPerSecond <= 0 {
+		return nil
+	}
+	return &NASCopyBudget{
+		clock: clock, gate: make(chan struct{}, 1), rate: bytesPerSecond,
+		chunk: int(max(1, min(64<<10, bytesPerSecond/100))),
+	}
+}
+
+func (b *NASCopyBudget) reader(ctx context.Context, src io.Reader) io.Reader {
+	r := contextReader{ctx, src}
+	if b == nil {
+		return r
+	}
+	return budgetReader{budget: b, src: r}
+}
+
+type budgetReader struct {
+	budget *NASCopyBudget
+	src    contextReader
+}
+
+func (r budgetReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, r.src.ctx.Err()
+	}
+	p = p[:min(len(p), r.budget.chunk)]
+	if err := r.budget.permit(r.src.ctx, len(p)); err != nil {
+		return 0, err
+	}
+	return r.src.Read(p)
+}
+
+func (b *NASCopyBudget) permit(ctx context.Context, size int) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case b.gate <- struct{}{}:
+	}
+	defer func() { <-b.gate }()
+	if delay := b.next.Sub(b.clock.Now()); delay > 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-b.clock.After(delay):
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Charge the requested bytes before the read and discard unused time
+	// when idle, so the next pass cannot spend accumulated credit.
+	ns := int64(size) * int64(time.Second)
+	b.next = b.clock.Now().Add(time.Duration(1 + (ns-1)/b.rate))
+	return nil
+}
