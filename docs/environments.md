@@ -96,6 +96,12 @@ stable code, such as `hash_mismatch` or `git_fetch_failed`. The local worker
 log also records bounded sandbox setup errors. The worker discards raw
 installer output after classification.
 
+If a Linux worker cannot create a launch view for an authored wheel lock
+or isolated image, the attempt uses a writable copy inside the masked
+wheel cache. The worker withdraws view support and reports the failure in
+inventory and `myce status`. A worker restart can restore support after a
+fresh view probe succeeds.
+
 ## Discover CPU targets from locks
 
 A non-production CPU entry with no `targets` runs where its lock covers:

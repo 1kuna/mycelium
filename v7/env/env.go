@@ -430,6 +430,7 @@ func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contrac
 		}
 		act.SidecarKeys = append(act.SidecarKeys, sa.Key)
 		act.SidecarRoots = append(act.SidecarRoots, sa.Dir)
+		act.ImageCopies = append(act.ImageCopies, sa.ImageCopies...)
 		if sa.Overlay != nil {
 			if act.Overlay != nil && sa.Overlay.Image == act.Overlay.Image ||
 				slices.ContainsFunc(act.SidecarOverlays, func(o contract.EnvironmentOverlay) bool { return o.Image == sa.Overlay.Image }) {
@@ -925,6 +926,7 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 	}
 	if act != nil && viewRoot != "" {
 		spec.EnvOverlay, spec.SidecarOverlays = act.Overlay, act.SidecarOverlays
+		spec.ImageCopies = act.ImageCopies
 		spec.OverlayRoot = filepath.Dir(viewRoot)
 		spec.OverlayStage = stage
 		spec.ReadRoots = append([]string{act.Dir}, act.SidecarRoots...)

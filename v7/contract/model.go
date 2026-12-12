@@ -61,6 +61,7 @@ type Inventory struct {
 	SliceCores  float64         `json:"slice_cores,omitempty"` // interactive: the CPU cores it lends at most
 
 	WheelImages               bool   `json:"wheel_images,omitempty"`                // supports explicit wheel images and hides project caches from other jobs
+	WheelImageViewFailure     string `json:"wheel_image_view_failure,omitempty"`    // launch failure that withdrew wheel image support
 	IsolatedEnvironmentBuilds string `json:"isolated_environment_builds,omitempty"` // ready, or the reason this worker cannot retain isolated builds
 	ProjectNPM                bool   `json:"project_npm,omitempty"`                 // worker supports the current locked npm cache and project links
 

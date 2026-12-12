@@ -117,6 +117,8 @@ func (h linuxHost) admit(p *plan) error {
 		return fmt.Errorf("runtime: this host has no kernel boundary for the token file: install bubblewrap or enable Landlock")
 	case p.Overlay != nil && h.enforcer != "bwrap":
 		return fmt.Errorf("runtime: environment overlay requires bubblewrap")
+	case len(p.Policy.ImageCopies) > 0 && (h.enforcer != "bwrap" || p.Policy.PrivateWheelCache == ""):
+		return fmt.Errorf("runtime: protected environment copies require bubblewrap")
 	case h.enforcer != "bwrap" && len(p.Policy.ReadOnly) > 0:
 		return fmt.Errorf("runtime: a read-only worker cache requires bubblewrap")
 	case h.enforcer == "landlock" && p.Policy.Sandbox && !p.Policy.Network && len(p.Policy.Ports) > 0:
@@ -246,6 +248,16 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 			a = append(a, "--ro-bind", "/dev/null", h)
 		}
 	}
+	var copyBinds []string
+	for _, dir := range pol.ImageCopies {
+		copyBinds = append(copyBinds, "--bind", dir, dir)
+	}
+	if p.Overlay == nil && pol.PrivateWheelCache != "" {
+		a = append(a, "--tmpfs", pol.PrivateWheelCache)
+	}
+	if p.Overlay == nil || pol.Sandbox {
+		a = append(a, copyBinds...)
+	}
 	if p.Overlay != nil {
 		if pol.Sandbox {
 			// Mount before the PID sandbox enters its descendant user
@@ -256,6 +268,7 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 		if pol.PrivateWheelCache != "" {
 			a = append(a, "--tmpfs", pol.PrivateWheelCache)
 		}
+		a = append(a, copyBinds...)
 		entry := "overlay-set"
 		if p.PreparedOverlays {
 			entry = "overlay-attach"

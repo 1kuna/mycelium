@@ -727,10 +727,11 @@ func TestWarmPublicViewSelection(t *testing.T) {
 	}
 }
 
-func TestReadyImageCopiesIntoAttemptWhenViewUnavailable(t *testing.T) {
+func TestReadyImageUsesProtectedCopyWhenViewUnavailable(t *testing.T) {
 	for _, isolated := range []bool{false, true} {
 		t.Run(fmt.Sprintf("isolated=%t", isolated), func(t *testing.T) {
-			c := newCacheAt(t.TempDir(), nil, nil, contract.SystemClock{})
+			cacheRoot := t.TempDir()
+			c := newCacheAt(filepath.Join(cacheRoot, publicCacheDir), nil, nil, contract.SystemClock{})
 			c.cloneTree = func(context.Context, string, string) string { return "" }
 			r := contract.EnvironmentRecipe{Key: strings.Repeat("a", 64), LockFile: "pylock.toml"}
 			if isolated {
@@ -745,13 +746,19 @@ func TestReadyImageCopiesIntoAttemptWhenViewUnavailable(t *testing.T) {
 			mustWrite(t, filepath.Join(image, markerFile), stamp, 0600)
 			mustWrite(t, filepath.Join(image, "venv", "bin", "python"), []byte("fixture"), 0700)
 			mustWrite(t, filepath.Join(image, "venv", "pyvenv.cfg"), []byte("home = "+image+"\n"), 0600)
-			dest := filepath.Join(t.TempDir(), "view")
+			view := filepath.Join(t.TempDir(), "view")
+			copyRoot := filepath.Join(ProjectWheelCache(cacheRoot), contract.ImageCopiesDir, "attempt")
 			var reported string
-			act, err := c.preparePublic(t.Context(), contract.EnvRequest{Recipe: r, CacheOnly: true, ViewRoot: dest,
-				ViewFailed: func(reason string) { reported = reason }, RecordPublicEnvironment: func(string) error { return nil }})
-			dest += "-copy"
-			if err != nil || act.Dir != dest || act.Overlay != nil || act.View != nil || act.ViewReason == "" || reported != act.ViewReason {
+			var journaled bool
+			act, err := c.preparePublic(t.Context(), contract.EnvRequest{Recipe: r, CacheOnly: true, ViewRoot: view, ImageCopyRoot: copyRoot,
+				ViewFailed: func(reason string) { reported = reason }, RecordPublicEnvironment: func(string) error { journaled = true; return nil }})
+			dest := filepath.Join(copyRoot, filepath.Base(view))
+			if err != nil || act.Dir != dest || !slices.Equal(act.ImageCopies, []string{dest}) || act.Overlay != nil || act.View != nil ||
+				act.ViewReason == "" || reported != act.ViewReason {
 				t.Fatalf("attempt-local activation = %+v, %v", act, err)
+			}
+			if journaled {
+				t.Error("fallback journaled a pre-existing image as a retained launch artifact")
 			}
 			cfg, err := os.ReadFile(filepath.Join(dest, "venv", "pyvenv.cfg"))
 			if err != nil || string(cfg) != "home = "+dest+"\n" {
@@ -764,6 +771,65 @@ func TestReadyImageCopiesIntoAttemptWhenViewUnavailable(t *testing.T) {
 			}
 			c.Release(act.Key)
 		})
+	}
+}
+
+func TestColdWheelImageJournalsOnlyTheBuildBeforeLaunchFallback(t *testing.T) {
+	req := uvRecipe(t)
+	req.Recipe.LockFile = wheelPlanFile
+	req.Recipe.Files = map[string][]byte{
+		wheelPlanFile: []byte("lock-version = '1.0'\ncreated-by = 'uv'\npackages = []\n"),
+	}
+	req.Recipe.Key = publicRecipeKey(req.Recipe)
+	req.ViewRoot = filepath.Join(t.TempDir(), "view")
+	var events []string
+	req.RecordPublicEnvironment = func(key string) error {
+		if key != req.Recipe.Key {
+			t.Fatalf("journaled image %q", key)
+		}
+		events = append(events, "journal")
+		return nil
+	}
+	req.ViewFailed = func(string) { events = append(events, "withdraw") }
+	installerError := errors.New("installer failed")
+	var buildError error
+	runner := &stepRunner{install: func(s contract.ProcessSpec) error {
+		if slices.Contains(s.Command, "venv") {
+			prefix := s.Command[len(s.Command)-1]
+			mustWrite(t, filepath.Join(prefix, "bin", "python"), nil, 0700)
+			mustWrite(t, filepath.Join(prefix, "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
+			return os.MkdirAll(filepath.Join(prefix, "lib", "python3.12", "site-packages"), 0700)
+		}
+		events = append(events, "install")
+		return buildError
+	}}
+	cache := newCacheWithClock(t.TempDir(), nil, runner, contract.SystemClock{})
+	req.ImageCopyRoot = filepath.Join(ProjectWheelCache(cache.root), contract.ImageCopiesDir, "attempt")
+	cache.public.cloneTree = func(context.Context, string, string) string {
+		events = append(events, "view")
+		return ""
+	}
+	req.CacheOnly = true
+	unlock := cache.public.lockKey(req.Recipe.Key)
+	_, err := cache.public.preparePublic(t.Context(), req)
+	unlock()
+	if err == nil || len(events) != 0 {
+		t.Fatalf("busy image lock produced events %v and error %v", events, err)
+	}
+	req.CacheOnly, buildError = false, installerError
+	if _, err := cache.public.preparePublic(t.Context(), req); !errors.Is(err, installerError) ||
+		!slices.Equal(events, []string{"journal", "install"}) {
+		t.Fatalf("failed build produced events %v and error %v", events, err)
+	}
+	events, buildError = nil, nil
+	act, err := cache.public.preparePublic(t.Context(), req)
+	if err != nil || len(act.ImageCopies) != 1 || !slices.Equal(events, []string{"journal", "install", "view", "withdraw"}) {
+		t.Fatalf("successful build and fallback produced %+v, events %v and error %v", act, events, err)
+	}
+	defer cache.Release(act.Key)
+	_, artifacts, err := PublicRetention(cache.root, act.Key)
+	if err != nil || !slices.Equal(artifacts, []string{"environment:sha256:" + act.Key}) {
+		t.Fatalf("published image retention evidence = %v, %v", artifacts, err)
 	}
 }
 

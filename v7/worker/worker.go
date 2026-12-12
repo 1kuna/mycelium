@@ -126,7 +126,6 @@ type worker struct {
 	isolatesBuilds    bool
 	wheelViewsChecked bool
 	wheelViewFailed   time.Time // when the last proof failed; retried at most once per check-in period
-	wheelViewFailure  string    // a proved capability failed at launch
 	sample            contract.Sample
 	diskNeed          map[string]uint64 // accepted check-in: volume -> bytes needed above the floor
 	retiredCaches     []contract.RetiredCache
@@ -578,7 +577,8 @@ func (w *worker) cycle(ctx context.Context) {
 	w.mu.Lock()
 	w.custodyProofs = reply.CustodyProofs
 	// A build can withdraw its capability while the old inventory is in flight.
-	if c.Inventory != nil && c.Inventory.IsolatedEnvironmentBuilds == w.inventory.IsolatedEnvironmentBuilds {
+	if c.Inventory != nil && c.Inventory.IsolatedEnvironmentBuilds == w.inventory.IsolatedEnvironmentBuilds &&
+		c.Inventory.WheelImages == w.inventory.WheelImages && c.Inventory.WheelImageViewFailure == w.inventory.WheelImageViewFailure {
 		w.sentInv = true
 	}
 	// The queue holds the adopted attempts under this session now. Stop
@@ -864,7 +864,7 @@ func (w *worker) refreshWheelViews(ctx context.Context) {
 	}
 	now := w.clock.Now()
 	w.mu.Lock()
-	if w.wheelViewFailure != "" || w.wheelViewsChecked && !w.wheelViewsProven && now.Sub(w.wheelViewFailed) < w.period {
+	if w.inventory.WheelImageViewFailure != "" || w.wheelViewsChecked && !w.wheelViewsProven && now.Sub(w.wheelViewFailed) < w.period {
 		w.mu.Unlock()
 		return
 	}
@@ -897,8 +897,9 @@ func (w *worker) setWheelViewsProven(proven bool) {
 
 func (w *worker) withdrawWheelViews(reason string) {
 	w.mu.Lock()
-	first := w.wheelViewFailure == ""
-	w.wheelViewFailure, w.sentInv = reason, false
+	first := w.inventory.WheelImageViewFailure == ""
+	w.inventory.WheelImageViewFailure = reason
+	w.inventory.WheelImages, w.sentInv = false, false
 	w.mu.Unlock()
 	if first {
 		log.Printf("worker: verified wheel image view unavailable: %s", reason)
@@ -909,7 +910,7 @@ func (w *worker) withdrawWheelViews(reason string) {
 // Wait for inherited commands with older filesystem policies to leave
 // before the worker downloads its first project wheel or advertises an image.
 func (w *worker) wheelImagesReadyLocked() bool {
-	if !w.wheelViewsProven || w.wheelViewFailure != "" {
+	if !w.wheelViewsProven || w.inventory.WheelImageViewFailure != "" {
 		return false
 	}
 	for _, a := range w.attempts {
@@ -950,8 +951,8 @@ func (w *worker) checkin() contract.Checkin {
 	}
 	if w.isolatesBuilds {
 		state := "waiting for protected copy-on-write views"
-		if w.wheelViewFailure != "" {
-			state = w.wheelViewFailure
+		if w.inventory.WheelImageViewFailure != "" {
+			state = w.inventory.WheelImageViewFailure
 		} else if w.inventory.WheelImages {
 			state = "ready"
 		}
@@ -1183,6 +1184,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
 	inv.DarwinJobRetirement = w.inventory.DarwinJobRetirement
 	inv.WheelImages = w.inventory.WheelImages
+	inv.WheelImageViewFailure = w.inventory.WheelImageViewFailure
 	inv.IsolatedEnvironmentBuilds = w.inventory.IsolatedEnvironmentBuilds
 	inv.ProjectNPM = true
 	for i := range inv.Lanes {

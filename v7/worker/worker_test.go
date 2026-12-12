@@ -2419,6 +2419,27 @@ func TestLaunchViewFailureWithdrawsCapability(t *testing.T) {
 	}
 }
 
+func TestLaunchViewFailureReportsReasonWithoutIsolatedBuilds(t *testing.T) {
+	h := newHarness(t)
+	w := h.w
+	const stagingReason = "bounded staging requires fuse2fs on PATH"
+	const launchReason = "the worker could not create a copy-on-write environment view"
+	w.inventory.IsolatedEnvironmentBuilds = stagingReason
+	w.setWheelViewsProven(true)
+	if inv := w.checkin().Inventory; inv == nil || !inv.WheelImages {
+		t.Fatalf("initial inventory = %+v", inv)
+	}
+	w.withdrawWheelViews(launchReason)
+	w.setWheelViewsProven(true)
+	inv := w.checkin().Inventory
+	if inv == nil || inv.WheelImages || inv.IsolatedEnvironmentBuilds != stagingReason {
+		t.Fatalf("inventory after launch failure = %+v", inv)
+	}
+	if inv.WheelImageViewFailure != launchReason {
+		t.Fatalf("worker omitted the launch failure from inventory: %+v", inv)
+	}
+}
+
 func TestDeletionReceiptIncludesAttemptView(t *testing.T) {
 	h := newHarness(t)
 	h.w.cfg.Node.CacheRoot = t.TempDir()
@@ -2477,6 +2498,37 @@ func TestRemoveReleasedAttemptWithVolatileWorkdir(t *testing.T) {
 	}
 	if err := (&worker{}).removeReleasedTree(root); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDeletionReceiptVerifiesRemovalOfProtectedLaunchCopy(t *testing.T) {
+	h := newHarness(t)
+	w := h.w
+	w.cfg.Node.CacheRoot = t.TempDir()
+	dirs := attemptDirs(w.cfg.Node.StateRoot, "job-1-1")
+	copy := filepath.Join(w.imageCopyRoot(dirs.Root), "main")
+	if err := os.MkdirAll(copy, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(copy, "package"), []byte("project package"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	l := contract.Launch{
+		Ref: ref1, RetainEnvironment: true,
+		Variant: contract.Variant{Environment: &contract.EnvironmentRecipe{LockFile: "uv.lock", ImageKey: strings.Repeat("a", 64), Key: strings.Repeat("a", 64)}},
+	}
+	view := contract.EnvironmentView{Reason: "the worker could not create a copy-on-write environment view"}
+	a := w.newAttempt(l, record{
+		Ref: ref1, Session: w.session, Launch: l, PrivateData: true, EnvironmentView: &view, Dirs: dirs,
+	})
+	w.finishDeletion(a)
+	got := a.rec.Deletion
+	if got == nil || !got.Verified || got.EnvironmentView == nil || *got.EnvironmentView != view ||
+		len(got.Retained) != 0 || len(got.RetainedArtifacts) != 0 || len(got.IsolatedEnvironments) != 0 {
+		t.Fatalf("unexpected fallback receipt: %+v", got)
+	}
+	if _, err := os.Stat(copy); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("verified receipt left a protected launch copy behind: %v", err)
 	}
 }
 

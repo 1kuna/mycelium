@@ -186,7 +186,7 @@ func (c *Cache) privateView(ctx context.Context, source string, req contract.Env
 		return contract.Activation{}, errors.Join(contract.ErrPublicViewUnavailable, err)
 	}
 	if _, err := os.Lstat(dest); !errors.Is(err, fs.ErrNotExist) {
-		return contract.Activation{}, fmt.Errorf("attempt environment path already exists or is inaccessible")
+		return contract.Activation{}, fmt.Errorf("%w: attempt environment path already exists or is inaccessible", contract.ErrPublicViewUnavailable)
 	}
 	var overlay *contract.EnvironmentOverlay
 	defer func() {
@@ -207,7 +207,7 @@ func (c *Cache) privateView(ctx context.Context, source string, req contract.Env
 	if overlay != nil {
 		activationRoot = overlay.Image
 	} else if err := relocatePython(ctx, dest, source, dest, overwrite); err != nil {
-		return contract.Activation{}, err
+		return contract.Activation{}, errors.Join(contract.ErrPublicViewUnavailable, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return contract.Activation{}, err
@@ -218,17 +218,25 @@ func (c *Cache) privateView(ctx context.Context, source string, req contract.Env
 	return act, nil
 }
 
-// An authored wheel lock cannot go through the ordinary installer. Copy the
-// verified image into the attempt and bind its launchers to that private path.
-func (c *Cache) copyPrivateImage(ctx context.Context, source, dest string, m marker) (_ contract.Activation, err error) {
+// An authored wheel lock cannot go through the ordinary installer. Keep the
+// launch copy under the existing cache mask throughout copying and execution.
+func (c *Cache) copyLaunchImage(ctx context.Context, source string, req contract.EnvRequest, m marker) (_ contract.Activation, err error) {
 	if err := ctx.Err(); err != nil {
 		return contract.Activation{}, err
 	}
+	parent := filepath.Join(ProjectWheelCache(filepath.Dir(c.root)), contract.ImageCopiesDir)
+	if req.ImageCopyRoot == "" || filepath.Dir(req.ImageCopyRoot) != parent {
+		return contract.Activation{}, viewUnavailable("the worker has no protected location for an environment copy")
+	}
 	if c.sweep != nil {
-		if err := c.sweep.Need(ctx, filepath.Dir(dest), m.Bytes); err != nil {
+		if err := c.sweep.Need(ctx, parent, m.Bytes); err != nil {
 			return contract.Activation{}, err
 		}
 	}
+	if err := os.MkdirAll(req.ImageCopyRoot, 0700); err != nil {
+		return contract.Activation{}, err
+	}
+	dest := filepath.Join(req.ImageCopyRoot, filepath.Base(req.ViewRoot))
 	if err := os.Mkdir(dest, 0700); err != nil {
 		return contract.Activation{}, err
 	}
@@ -243,7 +251,9 @@ func (c *Cache) copyPrivateImage(ctx context.Context, source, dest string, m mar
 	if err := relocatePython(ctx, dest, source, dest, overwrite); err != nil {
 		return contract.Activation{}, err
 	}
-	return activation(dest, m), ctx.Err()
+	act := activation(dest, m)
+	act.ImageCopies = []string{dest}
+	return act, ctx.Err()
 }
 
 // The kernel's work directory and volatile marker can be mode 000.

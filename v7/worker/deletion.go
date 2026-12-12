@@ -47,7 +47,8 @@ func (w *worker) finishDeletion(a *attempt) {
 	w.mu.Unlock()
 	if rec.Deletion == nil {
 		receipt := &contract.DeletionReceipt{EnvironmentView: rec.EnvironmentView}
-		if rec.Launch.RetainEnvironment && (rec.EnvironmentView == nil || rec.EnvironmentView.Method == "") {
+		if rec.Launch.RetainEnvironment && !rec.Launch.Variant.UsesWheelImages() && !rec.Launch.Variant.UsesIsolatedImages() &&
+			(rec.EnvironmentView == nil || rec.EnvironmentView.Method == "") {
 			receipt.Retained = []string{contract.RetainedPublicEnvironment, contract.RetainedPublicDownloads}
 		}
 		rec = record{Ref: a.ref, Session: w.session, Dirs: a.dirs, PrivateData: true,
@@ -129,6 +130,11 @@ func (w *worker) removeReleasedTree(root string) error {
 	if err := environmentViewsIdle(w.cfg.Runner, root); err != nil {
 		return err
 	}
+	if root != "" {
+		if err := removeAttemptTree(w.imageCopyRoot(root)); err != nil {
+			return err
+		}
+	}
 	err := removeAttemptTree(root)
 	if !errors.Is(err, fs.ErrPermission) {
 		return err
@@ -146,6 +152,11 @@ func (w *worker) removeReleasedTree(root string) error {
 		return fmt.Errorf("attempt tree still present or unreadable after helper removal: %v", err)
 	}
 	return nil
+}
+
+func (w *worker) imageCopyRoot(attemptRoot string) string {
+	cache := env.ProjectWheelCache(filepath.Join(w.cfg.Node.CacheRoot, "environments"))
+	return filepath.Join(cache, contract.ImageCopiesDir, filepath.Base(attemptRoot))
 }
 
 // Try deleting with the installed permissions first. Darwin workers can

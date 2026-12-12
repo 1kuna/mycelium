@@ -315,6 +315,7 @@ type ProcessSpec struct {
 	EnvOverlay      *EnvironmentOverlay
 	SidecarOverlays []EnvironmentOverlay
 	OverlayStage    OverlayStage
+	ImageCopies     []string // grant only these launch copies from the otherwise masked cache
 	OverlayRoot     string   // extra trusted upper-directory root for extension preparation
 	ReadOnly        []string // forbid writing these paths even without a full sandbox
 	Background      bool     // shared host: background priority (MY-62)
@@ -338,6 +339,9 @@ const (
 	OverlayQualification
 	OverlayStageCount
 )
+
+// ImageCopiesDir is inside the project wheel cache, which sibling jobs cannot see.
+const ImageCopiesDir = "launch-copies"
 
 // EnvironmentOverlay mounts a verified image at its published path inside
 // the attempt namespace. Root owns the disposable upper and work directories.
@@ -458,6 +462,7 @@ type EnvRequest struct {
 	ViewRoot                string                 // try a copy-on-write activation here for an ephemeral attempt
 	ViewLeaseRoot           string                 // attempt directory held against crash cleanup while a view is open
 	ViewFailed              func(reason string)    // report a host failure creating a launch view
+	ImageCopyRoot           string                 // attempt's directory within the masked project wheel cache
 	RecordPublicEnvironment func(key string) error // journal retention before writing shared artifacts
 	CacheOnly               bool                   // refuse a missing recipe rather than building it
 	BuildRunning            func(bool)             // marks actual installer execution for background start-window accounting
@@ -484,6 +489,7 @@ type EnvRequest struct {
 type Activation struct {
 	Overlay         *EnvironmentOverlay
 	SidecarOverlays []EnvironmentOverlay
+	ImageCopies     []string // writable launch copies in the masked project wheel cache
 	SidecarRoots    []string
 	ExtensionRoot   string           // materialized extension bundle
 	View            *EnvironmentView // copy-on-write view of a verified wheel image

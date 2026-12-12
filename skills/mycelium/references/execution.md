@@ -38,13 +38,20 @@ commit pins and hashed source archives can reuse the resulting image. The
 attempt activates a writable view using APFS cloning, Linux reflinks, or
 Linux OverlayFS. Package installs into that view are private to the attempt.
 A [`pylock.toml` wheel recipe](submit.md#prebuilt-python-wheels) requires a
-verified image and a writable view.
+verified image. If a Linux worker cannot create a launch view for a wheel
+recipe or isolated image, the attempt uses a writable copy protected from
+other attempts. The worker reports the failure in `myce status` and stops
+advertising views until a fresh probe succeeds after restart.
 
 Confirm deletion in `worker_data_deletions["ATTEMPT"]` of
 `myce status JOB_ID --json`. Check `verified: true` and the `removed` scopes.
-`environment_view.method` identifies how a view was created. Job status shows `environment_view.reason` when ordinary preparation was used. On repeat
+`environment_view.method` identifies how a view was created. Job status
+shows `environment_view.reason` when preparation used a different path. On repeat
 attempts on the same worker, check for a view and the same
 `environment:sha256:…` identity in `retained_artifacts`.
+For a launch copy, the worker verifies its deletion with the attempt. The
+receipt lists a newly built image if it remains cached. A pre-existing
+image used to make the copy is omitted from the receipt.
 `isolated_environments` lists the retained image digests built without
 access to attempt files. The `retained` scopes include
 `project_package_environment` for a project-scoped image,

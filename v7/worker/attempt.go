@@ -11,6 +11,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -215,6 +216,12 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contra
 		if err := removeAttemptTree(views); err != nil {
 			return contract.Activation{}, err
 		}
+		if runtime.GOOS == "linux" {
+			req.ImageCopyRoot = w.imageCopyRoot(a.dirs.Root)
+			if err := removeAttemptTree(req.ImageCopyRoot); err != nil {
+				return contract.Activation{}, err
+			}
+		}
 		req.ViewRoot = filepath.Join(views, "main")
 		req.RecordPublicEnvironment = func(key string) error {
 			w.mu.Lock()
@@ -414,6 +421,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		ExecRoots:       append(withRoot(w.cfg.Node.ExecRoots, act.Dir), act.SidecarRoots...),
 		EnvOverlay:      act.Overlay,
 		SidecarOverlays: act.SidecarOverlays,
+		ImageCopies:     act.ImageCopies,
 		Background:      w.cfg.Node.Role == "interactive",
 		Logs:            a.spool,
 
@@ -430,7 +438,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		spec.ReadRoots = withRoot(spec.ReadRoots, python)
 		spec.ExecRoots = withRoot(spec.ExecRoots, python)
 		spec.ReadOnly = []string{cache}
-		if rel, err := filepath.Rel(a.dirs.Root, act.Dir); err != nil || !filepath.IsLocal(rel) {
+		if !slices.Contains(act.ImageCopies, act.Dir) {
 			spec.ReadOnly = append(spec.ReadOnly, act.Dir)
 		}
 	}
