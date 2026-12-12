@@ -424,7 +424,7 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 	}
 	if r.Cause != nil && r.Cause.Code == contract.CauseCustodyUnresolved {
 		switch r.Cause.DetailCode {
-		case contract.CustodySupervisorLost, contract.CustodyControlFailed, contract.CustodyAdoptionFailed:
+		case contract.CustodySupervisorLost, contract.CustodyControlFailed, contract.CustodyAdoptionFailed, contract.CustodyProofFailed:
 			issue = r.Cause.DetailCode
 		default:
 			issue = contract.CustodyCleanupFailed

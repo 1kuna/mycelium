@@ -325,6 +325,9 @@ func custodyAlert(a *store.Attempt) contract.Alert {
 	case contract.CustodySupervisorLost:
 		reason = "the supervisor exited without proof that all children exited"
 		next = "Preserve the attempt files. Drain other work and arrange an approved host reboot to prove exit"
+	case contract.CustodyProofFailed:
+		reason = "the worker could not verify process membership"
+		next = "Check the worker log and restore access to the host process controls. The worker retries verification"
 	case contract.CustodyControlFailed:
 		reason = "the worker could not deliver a process control request"
 	case contract.CustodyAdoptionFailed:

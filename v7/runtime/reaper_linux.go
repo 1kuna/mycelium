@@ -73,7 +73,12 @@ func openReaper(c contract.Custody, p *plan) (*reaperGroup, error) {
 	return g, nil
 }
 
-func (g *reaperGroup) id() string                    { return "reaper:" + g.key }
+func (g *reaperGroup) id() string {
+	if g.key == "" {
+		return "session:" + strconv.Itoa(g.leader)
+	}
+	return "reaper:" + g.key
+}
 func (g *reaperGroup) started(pid int, birth string) { g.leader, g.birth = pid, birth }
 func (*reaperGroup) contained() bool                 { return false }
 func (*reaperGroup) peak() uint64                    { return 0 }
@@ -140,7 +145,11 @@ func (g *reaperGroup) pin() (int, error) {
 		lock := unix.Flock_t{Type: unix.F_WRLCK}
 		err = unix.FcntlFlock(f.Fd(), unix.F_GETLK, &lock)
 		if err == nil && lock.Type == unix.F_WRLCK && int(lock.Pid) == g.leader {
-			return fd, nil
+			info, statErr := f.Stat()
+			if statErr == nil && info.Size() == 0 {
+				return fd, nil
+			}
+			err = errors.Join(errors.New("subreaper retrying child drain"), statErr)
 		}
 	}
 	unix.Close(fd)
@@ -358,19 +367,35 @@ func checkSession(g group) error {
 // After the confiner exits, only this supervisor can reap its remaining
 // children. __WALL includes non-SIGCHLD clone children. Even a scan that
 // misses a concurrent fork cannot manufacture ECHILD.
-func reapOrphans(cooperative bool) error {
-	self := os.Getpid()
-	fd, err := unix.PidfdOpen(self, 0)
-	if err != nil {
-		return err
-	}
-	defer unix.Close(fd)
+func reapOrphans(lock *os.File, cooperative bool) {
 	sent := map[int]int{}
 	defer func() {
 		for _, fd := range sent {
 			unix.Close(fd)
 		}
 	}()
+	// Dropping the subreaper on a transient error would strand orphans
+	// outside any known tree. Flag the lock for workers (including an
+	// adopter) and retain the children until wait proves their exit.
+	for {
+		err := drainChildren(cooperative, sent)
+		if err == nil {
+			return
+		}
+		if markErr := lock.Truncate(1); markErr != nil {
+			fmt.Fprintln(os.Stderr, "mycelium runtime: mark blocked child drain:", markErr)
+		}
+		time.Sleep(capPeriod)
+	}
+}
+
+func drainChildren(cooperative bool, sent map[int]int) error {
+	self := os.Getpid()
+	fd, err := unix.PidfdOpen(self, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
 	for {
 		pid, err := unix.Wait4(-1, nil, unix.WNOHANG|unix.WALL, nil)
 		switch {
@@ -396,8 +421,12 @@ func reapOrphans(cooperative bool) error {
 			if err != nil {
 				return err
 			}
+			if err := sendPinned(child, unix.SIGTERM); err != nil {
+				unix.Close(held)
+				return err
+			}
 			sent[pid] = held
-			return sendPinned(child, unix.SIGTERM)
+			return nil
 		})
 		if err != nil {
 			return err

@@ -70,6 +70,7 @@ const (
 )
 
 const (
+	CustodyProofFailed     = "ownership_check_failed"
 	CauseCustodyUnresolved = "custody_unresolved"
 	CustodySupervisorLost  = "supervisor_lost"
 	CustodyControlFailed   = "process_control_failed"

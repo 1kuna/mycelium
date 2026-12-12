@@ -19,7 +19,7 @@ import (
 )
 
 // linuxHost groups attempts in cgroups under the worker slice (or by
-// session where the host has none) and confines them with bubblewrap, or
+// subreaper where the host has none) and confines them with bubblewrap, or
 // with Landlock and seccomp where namespaces are refused.
 type linuxHost struct {
 	probePidfd func() error

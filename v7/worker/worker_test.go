@@ -3329,3 +3329,19 @@ archive = {url = "https://files.pythonhosted.org/fixture-1.0-py3-none-any.whl", 
 		t.Fatalf("submit after storage recovery in the same session: %v", err)
 	}
 }
+
+type unresolvedProcess struct{ *fakeProc }
+
+func (unresolvedProcess) CustodyIssue() string { return contract.CustodyControlFailed }
+
+func TestCustodyFailureReportedEvenAfterStaleStop(t *testing.T) {
+	p := &fakeProc{verified: true}
+	a := attempt{ref: ref1, phase: contract.PhaseRunning, proc: unresolvedProcess{p}}
+	for _, stale := range []bool{false, true} {
+		a.letGo = stale
+		r := a.report()
+		if r.LiveTree || r.Cause == nil || r.Cause.Code != contract.CauseCustodyUnresolved || r.Cause.DetailCode != contract.CustodyControlFailed {
+			t.Fatalf("stale=%t, report=%+v", stale, r)
+		}
+	}
+}

@@ -281,8 +281,9 @@ func supervise(path string) int {
 	}
 	// A cgroup survives the supervisor. Leave its teardown to the worker,
 	// which can reach even members hidden from a process table scan.
+	var lock *os.File
 	if !p.KernelGroup {
-		lock, err := track(p)
+		lock, err = track(p)
 		if err != nil {
 			return fault(err)
 		}
@@ -363,10 +364,7 @@ func supervise(path string) int {
 	}
 	waitErr := cmd.Wait()
 	if !p.KernelGroup {
-		if err := reapOrphans(p.hasDevice("xpu")); err != nil {
-			p.Reaper = "" // a failure is not a drain receipt
-			return fault(err)
-		}
+		reapOrphans(lock, p.hasDevice("xpu"))
 	}
 	rec := exitRecord{Started: started}
 	if ended {

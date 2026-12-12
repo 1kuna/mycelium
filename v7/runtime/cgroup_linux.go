@@ -25,6 +25,7 @@ const cgroupRoot = "/sys/fs/cgroup"
 // cgroupGroup is one attempt's cgroup under the worker slice: memory cap,
 // CPU weight, freeze and exact kill by the kernel.
 type cgroupGroup struct {
+	parent   *os.Root // outer attempt, owns cpu.weight
 	path     string
 	fd       *os.File // held until the supervisor is placed (CLONE_INTO_CGROUP)
 	weight   int
@@ -121,13 +122,18 @@ func newCgroup(slice string, p *plan) (*cgroupGroup, error) {
 const limitLeaf = "limit"
 
 func (g *cgroupGroup) configure(weight int, limit uint64) error {
-	if err := g.write("cpu.weight", strconv.Itoa(weight)); err != nil {
+	// Setup runs before CLONE_INTO_CGROUP. Runtime controls always
+	// require the pinned root.
+	write := func(file, value string) error {
+		return os.WriteFile(filepath.Join(g.path, file), []byte(value), 0)
+	}
+	if err := write("cpu.weight", strconv.Itoa(weight)); err != nil {
 		return err
 	}
-	if err := g.write("memory.oom.group", "1"); err != nil || limit == 0 {
+	if err := write("memory.oom.group", "1"); err != nil || limit == 0 {
 		return err
 	}
-	if err := g.write("cgroup.subtree_control", "+memory"); err != nil {
+	if err := write("cgroup.subtree_control", "+memory"); err != nil {
 		return err
 	}
 	leaf := filepath.Join(g.path, limitLeaf)
@@ -135,13 +141,13 @@ func (g *cgroupGroup) configure(weight int, limit uint64) error {
 		return fmt.Errorf("runtime: attempt memory cgroup: %w", err)
 	}
 	g.path = leaf
-	if err := g.write("memory.oom.group", "1"); err != nil {
+	if err := write("memory.oom.group", "1"); err != nil {
 		return err
 	}
-	if err := g.write("memory.max", strconv.FormatUint(limit, 10)); err != nil {
+	if err := write("memory.max", strconv.FormatUint(limit, 10)); err != nil {
 		return err
 	}
-	return g.write("memory.swap.max", "0")
+	return write("memory.swap.max", "0")
 }
 
 // Pin the leaf before inspecting its identity. Keep all subsequent
@@ -151,16 +157,27 @@ func (g *cgroupGroup) pin() error {
 	if err != nil {
 		return err
 	}
-	root, err := os.OpenRoot(g.path)
+	parent, err := os.OpenRoot(g.attemptPath())
 	if err != nil {
 		return err
+	}
+	root := parent
+	if g.attemptPath() != g.path {
+		root, err = parent.OpenRoot(limitLeaf)
+		if err != nil {
+			parent.Close()
+			return err
+		}
 	}
 	info, err := root.Stat(".")
 	if err != nil {
 		root.Close()
+		if root != parent {
+			parent.Close()
+		}
 		return err
 	}
-	g.root = root
+	g.root, g.parent = root, parent
 	g.identity = boot + "." + strconv.FormatUint(info.Sys().(*syscall.Stat_t).Ino, 10)
 	return nil
 }
@@ -181,7 +198,18 @@ func (h linuxHost) openCgroup(c contract.Custody, p *plan) (*cgroupGroup, error)
 		g.absent = true
 		return g, nil
 	}
-	if versioned && g.identity != id {
+	if !versioned {
+		// An old path without a kernel identity cannot authorize a
+		// signal. Once it is empty it is safe to settle without a write.
+		empty, err := g.empty()
+		g.releaseHandle()
+		if err != nil || !empty {
+			return nil, errors.Join(errors.New("legacy cgroup has no pinned identity"), err)
+		}
+		g.absent = true
+		return g, nil
+	}
+	if g.identity != id {
 		g.releaseHandle()
 		return nil, errors.New("attempt cgroup was replaced")
 	}
@@ -189,6 +217,9 @@ func (h linuxHost) openCgroup(c contract.Custody, p *plan) (*cgroupGroup, error)
 }
 
 func (g *cgroupGroup) releaseHandle() {
+	if g.parent != nil && g.parent != g.root {
+		g.parent.Close()
+	}
 	if g.root != nil {
 		g.root.Close()
 	}
@@ -307,29 +338,17 @@ func (g *cgroupGroup) write(file, value string) error {
 	if g.absent {
 		return nil
 	}
-	var err error
-	if g.root != nil {
-		err = g.root.WriteFile(file, []byte(value), 0)
-	} else {
-		err = os.WriteFile(filepath.Join(g.path, file), []byte(value), 0)
+	if g.root == nil {
+		return errors.New("missing pinned cgroup")
 	}
-	if err != nil {
-		return fmt.Errorf("runtime: %s: %w", file, err)
-	}
-	return nil
+	return g.root.WriteFile(file, []byte(value), 0)
 }
 
 func (g *cgroupGroup) keyed(file string) (map[string]uint64, error) {
-	if g.absent {
+	if g.absent || g.root == nil {
 		return nil, os.ErrNotExist
 	}
-	var f *os.File
-	var err error
-	if g.root != nil {
-		f, err = g.root.Open(file)
-	} else {
-		f, err = os.Open(filepath.Join(g.path, file))
-	}
+	f, err := g.root.Open(file)
 	if err != nil {
 		return nil, err
 	}
@@ -338,7 +357,11 @@ func (g *cgroupGroup) keyed(file string) (map[string]uint64, error) {
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		if k, v, ok := strings.Cut(sc.Text(), " "); ok {
-			out[k], _ = strconv.ParseUint(v, 10, 64)
+			n, err := strconv.ParseUint(v, 10, 64)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = n
 		}
 	}
 	return out, sc.Err()
@@ -371,7 +394,25 @@ func (g *cgroupGroup) members() ([]int, error) {
 		}
 		out = append(out, pid)
 	}
+	if len(out) == 0 {
+		empty, err := g.empty()
+		if err != nil {
+			return nil, err
+		}
+		if !empty {
+			return nil, errors.New("populated cgroup with no visible members")
+		}
+	}
 	return out, nil
+}
+
+func (g *cgroupGroup) empty() (bool, error) {
+	ev, err := g.keyed("cgroup.events")
+	if err != nil {
+		return false, err
+	}
+	populated, ok := ev["populated"]
+	return ok && populated == 0, nil
 }
 
 // waitEvent waits until cgroup.events shows key at want. The kernel updates
@@ -403,11 +444,14 @@ func (g *cgroupGroup) freeze() error {
 }
 
 func (g *cgroupGroup) thaw(background bool) error {
+	if g.absent {
+		return nil
+	}
 	weight := g.weight
 	if background {
 		weight = 1
 	}
-	if err := os.WriteFile(filepath.Join(g.attemptPath(), "cpu.weight"), []byte(strconv.Itoa(weight)), 0); err != nil {
+	if err := g.parent.WriteFile("cpu.weight", []byte(strconv.Itoa(weight)), 0); err != nil {
 		return err
 	}
 	return g.write("cgroup.freeze", "0")

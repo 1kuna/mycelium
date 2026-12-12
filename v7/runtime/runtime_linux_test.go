@@ -241,7 +241,12 @@ func oomFixture(t *testing.T, p *plan, adopted bool) *cgroupGroup {
 		if err := os.Mkdir(outer, 0700); err != nil {
 			t.Fatal(err)
 		}
-		c := contract.Custody{Group: "cgroup:" + outer}
+		leaf := &cgroupGroup{path: outer}
+		if err := leaf.pin(); err != nil {
+			t.Fatal(err)
+		}
+		c := contract.Custody{Group: leaf.id()}
+		leaf.releaseHandle()
 		opened, err := (linuxHost{slice: slice}).openGroup(c, p)
 		if err != nil {
 			t.Fatal(err)

@@ -441,7 +441,13 @@ func TestAdoptCannotForgetDetachedOrphan(t *testing.T) {
 	path := filepath.Join(s.Dirs.Work, "orphan")
 	waitFor(t, "detached child", func() bool { return len(readPids(t, path)) == 1 })
 	child := readPids(t, path)[0]
-	defer os.WriteFile(filepath.Join(s.Dirs.Work, "release"), nil, 0600)
+	defer func() {
+		if err := os.WriteFile(filepath.Join(s.Dirs.Work, "release"), nil, 0600); err != nil {
+			t.Error(err)
+			return
+		}
+		waitFor(t, "fixture child exits", func() bool { return !alive(child) })
+	}()
 	if err := syscall.Kill(c.Leader, syscall.SIGKILL); err != nil {
 		t.Fatal(err)
 	}
@@ -458,5 +464,86 @@ func TestAdoptCannotForgetDetachedOrphan(t *testing.T) {
 	var failure *contract.CauseError
 	if adopted != nil || !errors.As(err, &failure) || failure.Cause.Code != "custody_unresolved" {
 		t.Fatalf("fresh adoption forgot its detached child: %v", err)
+	}
+}
+
+func TestCgroupControlStaysOnPinnedLeaf(t *testing.T) {
+	slice := t.TempDir()
+	p := &plan{Ref: contract.AttemptRef{Job: "job", Attempt: 1}}
+	g, err := newCgroup(slice, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.close()
+	c := contract.Custody{Ref: p.Ref, Group: g.id()}
+	first := g.path + "-retired"
+	if err := os.WriteFile(filepath.Join(g.path, "cgroup.events"), []byte("populated 0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(g.path, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(g.path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(g.path, "cgroup.events"), []byte("populated 1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.kill(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(first, "cgroup.kill")); err != nil {
+		t.Fatal("original leaf did not receive the stop")
+	}
+	h := linuxHost{slice: slice}
+	if _, err := h.openGroup(c, p); err == nil {
+		t.Fatal("adopted the replacement leaf")
+	}
+	c.Group = "cgroup:" + g.path
+	if _, err := h.openGroup(c, p); err == nil {
+		t.Fatal("a legacy path authorized a populated replacement")
+	}
+	if _, err := os.Stat(filepath.Join(g.path, "cgroup.kill")); !os.IsNotExist(err) {
+		t.Fatal("replacement received a stop")
+	}
+}
+
+func TestReaperRetriesUnverifiedStop(t *testing.T) {
+	s := spec(t, "trap 'exit 7' TERM; touch ready; while true; do sleep .05; done")
+	p := start(t, New(Config{}), s).(*process)
+	waitFor(t, "trap installed", func() bool { _, err := os.Stat(filepath.Join(s.Dirs.Work, "ready")); return err == nil })
+	lock := reaperLock(s.Dirs.Root, p.plan.Reaper)
+	if err := os.Rename(lock, lock+".held"); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Terminate(); err == nil || p.LiveTree() || p.CustodyIssue() != contract.CustodyControlFailed {
+		t.Fatalf("unverified stop: %v, %s", err, p.CustodyIssue())
+	}
+	if err := os.Rename(lock+".held", lock); err != nil {
+		t.Fatal(err)
+	}
+	if exit := waitExitOf(t, p, 5*time.Second); exit.Code != 7 || p.CustodyIssue() != "" {
+		t.Fatalf("recovered stop exit=%+v issue=%s", exit, p.CustodyIssue())
+	}
+}
+
+func TestReaperNeedsMatchingDrainOrNewBoot(t *testing.T) {
+	s := spec(t, "true")
+	p := &plan{Dirs: s.Dirs}
+	g, err := newReaper(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(exitRecord{Drained: "an earlier step", At: time.Now()})
+	if err := os.WriteFile(exitPath(g.root), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(g.receipt(), errMissingDrain) {
+		t.Fatal("accepted a stale receipt")
+	}
+	p.Reaper = "00000000-0000-0000-0000-000000000000.previous"
+	adopted, err := openReaper(contract.Custody{Dirs: s.Dirs, Group: "reaper:" + p.Reaper}, p)
+	if err != nil || adopted.receipt() != nil {
+		t.Fatalf("previous boot retained: %v", err)
 	}
 }

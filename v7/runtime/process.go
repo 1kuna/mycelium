@@ -97,6 +97,8 @@ type process struct {
 	clean      bool
 	cleanupErr error
 	controlErr error
+	proofErr   error
+	membersErr error
 	controlMu  sync.Mutex
 	retry      func() error // serialized with newer requests, superseded on escalation
 	receipt    bool         // watch observed the matching subreaper receipt on the live stream or disk
@@ -124,6 +126,9 @@ func (p *process) LiveTree() bool {
 		return false
 	}
 	live, err := leaderAlive(p.g, p.leader, p.birth)
+	p.mu.Lock()
+	p.proofErr = err
+	p.mu.Unlock()
 	return err == nil && live && p.CustodyIssue() == ""
 }
 
@@ -195,12 +200,14 @@ func (p *process) CustodyIssue() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	switch {
-	case errors.Is(p.cleanupErr, errMissingDrain):
+	case errors.Is(p.cleanupErr, errMissingDrain) || errors.Is(p.proofErr, errMissingDrain):
 		return contract.CustodySupervisorLost
 	case p.cleanupErr != nil:
 		return contract.CustodyCleanupFailed
 	case p.controlErr != nil:
 		return contract.CustodyControlFailed
+	case p.proofErr != nil || p.membersErr != nil:
+		return contract.CustodyProofFailed
 	}
 	return ""
 }
@@ -297,6 +304,7 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.membersErr = perr
 	if p.controlErr != nil {
 		err = p.controlErr
 	}
@@ -463,7 +471,7 @@ func (p *process) watch(wait func() error) {
 	}
 	killed, atLimit := p.g.oomKilled()
 	p.mu.Lock()
-	p.cleanupErr, p.controlErr = nil, nil
+	p.cleanupErr, p.controlErr, p.proofErr, p.membersErr = nil, nil, nil, nil
 	exit.OOM = p.capRAM > 0 || killed
 	exit.MemoryLimitHit = p.capRAM > 0 || atLimit && p.plan.MemoryLimit > 0
 	// Read before the group goes: an allocation and a kernel kill between
@@ -496,7 +504,7 @@ func waitForDeviceExit(g group) error {
 		empty := true
 		for _, pid := range pids {
 			if pid == os.Getpid() {
-				continue // the Linux subreaper is in the session it is draining
+				return custodyError(errors.New("worker appeared in attempt membership"))
 			}
 			empty = false
 			birth, err := birthOf(pid)
