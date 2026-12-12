@@ -36,6 +36,53 @@ def fake_cache(root):
 
 
 class GoTestProfileTests(unittest.TestCase):
+    def test_linux_gate_dispatch(self):
+        """A configured checkout offloads both gates and preserves the job's failure."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            subprocess.run(['git', 'init', '-q', folder], check=True)
+            subprocess.run(['git', 'config', '--local', 'mycelium.gate', 'linux'], cwd=root, check=True)
+            scripts = root / 'scripts'
+            scripts.mkdir()
+            for name in ('gate.sh', 'gate-fleet-quick.sh'):
+                shutil.copy(Path(__file__).with_name(name), scripts / name)
+            (scripts / 'gate-related.py').write_text('import sys\nprint(sys.argv[1])\n')
+            (scripts / 'gate-go-cache.py').write_text('raise SystemExit(12)\n')
+            myce = root / 'myce'
+            myce.write_text('''#!/bin/sh
+[ -z "$MYCE_NOTIFY" ] || exit 6
+echo "$1 $2 $3 $4"
+if [ "$5" = --input ]; then
+    path=${6#gate-selection.tsv=}
+    cat "$path"
+    echo "$path"
+fi
+exit 7
+''')
+            myce.chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if not k.startswith('MYCE_')}
+            env['PATH'] = folder + os.pathsep + env['PATH']
+            env['MYCE_NOTIFY'] = 'fixture'
+            gate = ['bash', 'scripts/gate.sh']
+            quick = subprocess.run([*gate, 'quick', 'base'], cwd=root, env=env, capture_output=True, text=True)
+            self.assertEqual(quick.returncode, 7, quick.stderr)
+            command, base, selection = quick.stdout.splitlines()
+            self.assertEqual(command, 'run --wait --entry mycelium-gate-quick')
+            self.assertEqual(base, 'base')
+            self.assertFalse(Path(selection).exists())
+            (root / 'input.tsv').write_text('chosen\n')
+            explicit = subprocess.run([*gate, 'quick', '--selection', 'input.tsv'], cwd=root,
+                                      env=env, capture_output=True, text=True)
+            self.assertEqual(explicit.returncode, 7, explicit.stderr)
+            self.assertEqual(explicit.stdout.splitlines()[1], 'chosen')
+            self.assertTrue((root / 'input.tsv').exists())
+            full = subprocess.run([*gate, 'full'], cwd=root, env=env, capture_output=True, text=True)
+            self.assertEqual(full.returncode, 7, full.stderr)
+            self.assertEqual(full.stdout.strip(), 'run --wait --entry mycelium-gate-full-linux')
+            for settings in ({'MYCE_JOB_ID': 'job'}, {'MYCE_GATE': 'native'}):
+                native = subprocess.run([*gate, 'full'], cwd=root, env={**env, **settings})
+                self.assertEqual(native.returncode, 12)
+
     def test_gate_wrapper(self):
         script = Path(__file__).resolve().with_name('gate-profile.sh')
         with tempfile.TemporaryDirectory() as folder:

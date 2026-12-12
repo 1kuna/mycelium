@@ -1,19 +1,35 @@
 #!/usr/bin/env bash
-# Fleet quick gate (MY-37 fallback when the development host is busy).
-# Usage: scripts/gate-fleet-quick.sh [BASE]   (BASE defaults to origin/main)
-# Submits one Linux leg (mycelium-gate-quick) and one Darwin arm64 leg
-# (mycelium-gate-quick-darwin)
-# with the same related-test selection; exits 0 only when both legs succeed.
+# Usage: scripts/gate-fleet-quick.sh [--linux] [BASE|--selection FILE]
+# Run the Linux leg alone or both Linux and Darwin. Propagate failures.
 # Commit first: each leg's source is HEAD.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
+linux=false
+if [[ ${1:-} == --linux ]]; then
+  linux=true
+  shift
+fi
+if [[ ${1:-} == --selection ]]; then
+  [[ $# == 2 && -s $2 ]] || exit 2
+  selection=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+else
+  (( $# <= 1 )) || exit 2
+  scratch=$(mktemp -d "${TMPDIR:-/tmp}/myce-selection.XXXXXXXX")
+  trap 'rm -rf -- "$scratch"' EXIT
+  selection="$scratch/gate-selection.tsv"
+  export GOCACHE="$scratch/go-build" GOTMPDIR="$scratch"
+  if $linux; then export GOOS=linux; fi
+  (cd "$repo" && python3 scripts/gate-related.py "${1:-origin/main}") > "$selection"
+fi
 cd "$repo"
-base=$(git merge-base HEAD "${1:-origin/main}")
-mkdir -p .reports
-python3 scripts/gate-related.py "$base" > .reports/gate-selection.tsv
+if $linux; then
+  unset MYCE_NOTIFY
+  myce run --wait --entry mycelium-gate-quick --input "gate-selection.tsv=$selection"
+  exit
+fi
 jobs=()
 for entry in mycelium-gate-quick mycelium-gate-quick-darwin; do
-  receipt=$(myce run --entry "$entry" --input gate-selection.tsv=.reports/gate-selection.tsv)
+  receipt=$(myce run --entry "$entry" --input "gate-selection.tsv=$selection")
   job=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["job_id"])' <<<"$receipt")
   echo "$entry: job $job"
   jobs+=("$job")
