@@ -101,6 +101,45 @@ func TestCheck(t *testing.T) {
 	}
 }
 
+func TestAdviceKeepsLockAndIdentityWithoutBuildSources(t *testing.T) {
+	t.Chdir(project(t, "http-stage", false))
+	const path = "examples/adapters/http-stage.yaml"
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A build command bundles the full source a second time in recipe.Files.
+	adapter := strings.Replace(string(data), "backend: uv", "build: [sh, build.sh]", 1)
+	if err := os.WriteFile(path, []byte(adapter), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sub, err := Advice(t.Context(), path, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := sub.Extension
+	if x == nil || x.Digest == "" || x.Digest != sub.Spec.ExtensionDigest || len(x.Files) != 0 {
+		t.Fatal("advice must retain the exact extension identity and omit its source")
+	}
+	r := x.Variants[0].Environments["app"]
+	if _, ok := r.Files["requirements.txt"]; !ok || len(r.Files) != 1 || r.Key == "" || len(r.Build) == 0 {
+		t.Fatal("advice must carry only the environment key and lock")
+	}
+}
+
+func TestNarrowEntryToDeclaredCPU(t *testing.T) {
+	for _, platforms := range []string{"[cuda, cpu]", "{preferred: [metal, cpu]}"} {
+		a, err := decodeAdapter([]byte("project: p\nentries:\n  demo:\n    run: {command: [demo]}\n    needs: {platform: " + platforms + "}\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := a.selectEntry("demo", "cpu")
+		if err != nil || !reflect.DeepEqual(p.Needs.Platform, platform{Required: []string{"cpu"}}) {
+			t.Fatalf("narrow %s to CPU: %+v, %v", platforms, p.Needs.Platform, err)
+		}
+	}
+}
+
 func TestEntryCollectsNPMRecipeFindings(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)

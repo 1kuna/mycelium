@@ -37,7 +37,7 @@ each missing input, path or tool with the side that must fix it:
 
 ```sh
 myce spec check --resolve --files-from ./inputs job.yaml
-myce spec check --resolve --entry NAME .mycelium/adapter.yaml
+myce spec check --resolve --entry NAME
 ```
 
 `--inspect-nas` adds whether each worker can see declared NAS inputs.

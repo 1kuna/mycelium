@@ -68,10 +68,11 @@ and fix. Any recipe change clears the skips. Targets that are listed must
 name the OS and architecture. Production entries keep explicit targets until each machine kind has accepted
 output parity (MY-19, MY-51).
 
-Before authoring, `myce portability --adapter .mycelium/adapter.yaml --entry
-NAME` shows coverage, and `myce spec check --resolve --entry NAME
-.mycelium/adapter.yaml` shows which machines can take it now. Record any hard
-requirement as `advanced.pin`.
+Before submitting, run `myce portability --entry NAME` for coverage and
+`myce spec check --resolve --entry NAME` for current eligibility. Both read
+`.mycelium/adapter.yaml` and check local variants before registration. To use
+another file, pass `--adapter FILE` to portability or append `FILE` to the
+resolve command. Record any hard placement pin as `advanced.pin`.
 
 ### Probe a software capability instead of pinning a host
 
@@ -85,7 +86,7 @@ entries:
   app-build:
     variants:
       - target: {os: darwin, arch: arm64, platform: cpu}
-        needs: {platform: cpu, tools: [xcodebuild, xcrun]}
+        needs: {tools: [xcodebuild, xcrun]}
         execution: {main: {command: [sh, '{extension}/build.sh']}}
         checks:
           qualification: [sh, '{extension}/scripts/check-xcode.sh']
