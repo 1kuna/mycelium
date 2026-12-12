@@ -236,7 +236,10 @@ class _UploadResponse(http.client.HTTPResponse):
 
 
 class ProgressConnection:
-    def __init__(self, *args, progress_deadline=None, upload_timing=None, **kwargs):
+    def __init__(self, *args, progress_deadline=None, header_deadline=None, upload_timing=None, **kwargs):
+        self._body_deadline = progress_deadline
+        if header_deadline is not None:
+            progress_deadline = header_deadline if progress_deadline is None else min(progress_deadline, header_deadline)
         self._progress_deadline = progress_deadline
         self._upload_timing = upload_timing
         if upload_timing is not None:
@@ -256,7 +259,11 @@ class ProgressConnection:
         if isinstance(raw, _ProgressSocket) and raw._adaptive:
             raw._read_progress = Progress()
             raw._set_timeout(None)
-        return super().getresponse()
+        response = super().getresponse()
+        if isinstance(raw, _ProgressSocket) and 200 <= response.status < 300:
+            # After reconnection the owner and wire progress bound the transfer.
+            raw._deadline = self._body_deadline
+        return response
 
     def _transfer_context(self, context):
         return context if isinstance(context, _TLSContext) else _TLSContext(context, self._progress_deadline is not None or self.timeout is None, self._progress_deadline, self._upload_timing)
@@ -312,6 +319,7 @@ def file_connection(connection, request):
     options = {}
     if getattr(request, "_mycelium_file_transfer", False):
         options.update(progress_deadline=getattr(request, "_mycelium_transfer_deadline", None),
+                       header_deadline=getattr(request, "_mycelium_header_deadline", None),
                        upload_timing=getattr(request, "_mycelium_upload_timing", None))
     connect_timeout = getattr(request, "_mycelium_connect_timeout", None)
     if connect_timeout is None:

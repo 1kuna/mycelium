@@ -201,6 +201,7 @@ type fakeProc struct {
 	background bool
 	thaws      int
 	started    time.Time
+	verified   bool // runtime has checked the live process identity
 }
 
 func newProc(ref contract.AttemptRef, dirs contract.AttemptDirs, ev *events) *fakeProc {
@@ -243,6 +244,12 @@ func (p *fakeProc) Thaw(background bool) error {
 	return nil
 }
 func (p *fakeProc) Reading() (contract.AttemptReading, error) { return contract.AttemptReading{}, nil }
+
+func (p *fakeProc) LiveTree() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.verified
+}
 
 // Started: the fake's main begins with the tree unless a test set it.
 func (p *fakeProc) Started() (time.Time, bool) {

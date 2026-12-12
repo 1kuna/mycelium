@@ -603,6 +603,7 @@ func TestOwnerStaysSavingJobMoves(t *testing.T) {
 // previous_session; a tree that cannot be adopted is preserved.
 func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	h := newHarness(t)
+	h.api.custodyProofs = true
 	ref2 := contract.AttemptRef{Job: "job-2", Attempt: 3}
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1), start(ref2)}})
 	h.cycle()
@@ -615,6 +616,10 @@ func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	deadDirs := attemptDirs(h.root, "job-2-3")
 	h.runner.adopt[ref1] = live
 	h.restart()
+	h.clock.Advance(75 * time.Second) // contact expired, a peer grant can still be withdrawn
+	live.mu.Lock()
+	live.verified = true
+	live.mu.Unlock()
 	if term, killed, _, _ := live.state(); term != 0 || killed != 0 {
 		t.Fatal("shutdown touched a running tree")
 	}
@@ -625,13 +630,25 @@ func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	}
 	h.cycle()
 	c := h.api.last()
-	if c.PreviousSession != old || c.Session == old {
-		t.Fatalf("sessions: previous %q session %q, old %q", c.PreviousSession, c.Session, old)
-	}
 	if err := os.Chmod(custodyDir(h.root), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if c.PreviousSession != old || c.Session == old {
+		t.Fatalf("sessions: previous %q session %q, old %q", c.PreviousSession, c.Session, old)
+	}
+	if r, ok := h.report(ref1); !ok || !r.LiveTree {
+		t.Fatalf("first check-in omitted the adopted tree's proof: %+v", r)
+	}
+	if r, ok := h.report(ref2); !ok || r.LiveTree {
+		t.Fatalf("first check-in must distinguish unverified custody: %+v", r)
+	}
+	live.mu.Lock()
+	live.verified = false
+	live.mu.Unlock()
 	h.cycle()
+	if r, ok := h.report(ref1); !ok || r.LiveTree {
+		t.Fatalf("reused an earlier live proof: %+v", r)
+	}
 	if h.api.last().PreviousSession != old {
 		t.Fatal("previous_session dropped while custody still named it")
 	}
@@ -1853,6 +1870,53 @@ func TestUpgradeRetriesOnlyTransientFailures(t *testing.T) {
 		if calls != c.wantCalls || w.upgraded != (c.wantCalls == 2) {
 			t.Errorf("after %v: %d calls, upgraded %v", c.first, calls, w.upgraded)
 		}
+	}
+}
+
+func TestRestartAfterLostRegistrationReply(t *testing.T) {
+	h := newHarness(t)
+	q, err := core.Open(core.Config{
+		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(),
+		Variants: env.Variants, Register: env.Register,
+		LegacyFingerprint: func(contract.Spec) string { return "" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+
+	// The queue commits the first registration, but the worker never sees
+	// the reply and has no launch record or saved session to adopt.
+	first := h.w.checkin()
+	first.LedgerComplete = h.w.ledgerComplete()
+	if _, err := q.Checkin(h.ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	restart := func() {
+		t.Helper()
+		h.restart()
+		h.w.cfg.API = q
+		h.cycle()
+		select {
+		case <-h.w.bound:
+		default:
+			t.Fatal("successor could not bind immediately with the original ledger")
+		}
+	}
+	// The second worker can check in, but cannot save its own session.
+	block := sessionPath(h.root) + ".tmp"
+	if err := os.Mkdir(block, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	restart()
+	h.clock.Advance(h.w.currentPeriod())
+	h.cycle()
+	if err := os.Remove(block); err != nil {
+		t.Fatal(err)
+	}
+	restart()
+	if got, err := os.ReadFile(sessionPath(h.root)); err != nil || string(got) != h.w.session {
+		t.Fatalf("successor session was not recorded: %v", err)
 	}
 }
 

@@ -168,15 +168,17 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 				continue
 			}
 			if old.Session != c.Session {
-				switch {
-				case related && m.succeeds(old.Session):
-					w.attempt(id).Session = c.Session
-				case present && c.PreviousSession == old.Session && !old.Executable():
-					// This record proves custody for the attempt alone.
-					w.attempt(id).Session = c.Session
-				default:
+				inherited := related && m.succeeds(old.Session)
+				exact := present && c.PreviousSession == old.Session && !old.Executable()
+				if !inherited && !exact {
 					continue
 				}
+				if m == nil {
+					// Leave retired the inventory. Restore the proven
+					// predecessor until the worker saves its new session.
+					rec.Previous = []string{old.Session}
+				}
+				w.attempt(id).Session = c.Session
 			}
 			a := w.attemptOr(id)
 			if present {

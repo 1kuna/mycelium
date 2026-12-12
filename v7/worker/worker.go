@@ -423,6 +423,10 @@ func (w *worker) start(ctx context.Context) error {
 	// records: a second restart before custody was rebound names it.
 	if b, err := os.ReadFile(sessionPath(w.cfg.Node.StateRoot)); err == nil && len(b) > 0 {
 		w.prevSession = string(b)
+	} else if errors.Is(err, os.ErrNotExist) && w.prevSession == "" {
+		// The ledger records the first session before it contacts the
+		// queue. Its registration may have committed without a reply.
+		w.prevSession = prior
 	}
 	logs, stop := context.WithCancel(ctx)
 	w.stopLogs = stop
@@ -582,17 +586,13 @@ func (w *worker) cycle(ctx context.Context) {
 	if c.Inventory != nil && c.Inventory.IsolatedEnvironmentBuilds == w.inventory.IsolatedEnvironmentBuilds {
 		w.sentInv = true
 	}
-	// The queue holds the adopted attempts under this session now. Stop
-	// naming the previous one only once custody names this one: the queue
-	// keeps the sessions custody may name until a check-in without one.
-	if c.PreviousSession != "" && w.rebindLocked() {
-		w.prevSession = ""
-	}
 	if !w.saved {
-		// The next worker process on this machine (an upgrade's exec, a
-		// restart) names this session and takes over at once, instead of
-		// being refused as a second worker for the whole allowance.
 		w.saved = writeAtomic(sessionPath(w.cfg.Node.StateRoot), []byte(w.session)) == nil
+	}
+	// Checking in without a predecessor tells the queue to forget it.
+	// Keep naming it until both the session and custody records are current.
+	if c.PreviousSession != "" && w.rebindLocked() && w.saved {
+		w.prevSession = ""
 	}
 	if reply.Period > 0 {
 		w.period = reply.Period
@@ -989,13 +989,7 @@ func (w *worker) checkin() contract.Checkin {
 		c.Inventory = &inv
 	}
 	for _, a := range w.attempts {
-		r := a.report()
-		if w.custodyProofs {
-			if p, ok := a.proc.(interface{ LiveTree() bool }); ok && a.live() {
-				r.LiveTree = p.LiveTree()
-			}
-		}
-		c.Attempts = append(c.Attempts, r)
+		c.Attempts = append(c.Attempts, a.report())
 	}
 	slices.SortFunc(c.Attempts, func(x, y contract.AttemptReport) int { return compareRef(x.Ref, y.Ref) })
 	return c

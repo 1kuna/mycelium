@@ -9,10 +9,12 @@ The [bound orchestrator thread](../t3-binding.md) gets one completion wake
 per submitted job; a job with pieces wakes it once, after its pieces settle.
 For interactive use, `myce wait JOB_A JOB_B` follows up to 256 jobs, and
 Python uses `client.wait(id)` or `client.wait_many([...])`. `--timeout` and
-interrupts stop watching only; the job keeps running. Queue calls have no
-fixed timeout: one fails with `queue_stalled` only when the queue stops making
-progress. Then read status once and repeat the call; reads are safe, and
-submission is safe with the same key. Honor `Retry-After` on 429.
+interrupts stop watching only; the job keeps running. During a queue restart,
+the CLI and Python client print a retry notice and back off for up to two
+minutes. They retry reads, waits, keyed submissions and idempotent cancellation
+requests. Results resume from the received offset and verify size and SHA-256
+before publishing each file. If the queue reports a stall, read status before
+repeating the call. Reuse the same submission key after an unconfirmed submit.
 
 ## Holds
 
@@ -41,7 +43,7 @@ observed by the planner.
 | `releasing` | mycelium | A stopping attempt still holds resources. The queue is waiting for exact release. |
 | `machine_silent` | mycelium | The only fitting machines missed check-ins. Assigned attempts keep their numbers through deploy gaps. After 75 seconds without contact, or 150 seconds during widespread silence, a reachable peer can retry from the last accepted checkpoint. |
 | `waiting_for_memory_reading` | mycelium | A fitting worker is checking in. Placement waits for a current host or card memory reading. |
-| `retrying` | mycelium | Requeued after an attempt ended; the next plan places it. |
+| `retrying` | mycelium | Requeued after an attempt ended, or a worker asked for a retry delay (launch or environment-preparation headroom). Mycelium places it again automatically once an eligible worker's delay has passed; other eligible workers can take it sooner. |
 | `waiting_on_upstream` | mycelium | Its `after:` producer isn't accepted yet. Check the producer. |
 | `paused` | you | Resume it when ready, or wait for the pause to expire. |
 | `needs_you` | you | Fix the spec, inputs, lock or recipe that `hold.detail` names. |

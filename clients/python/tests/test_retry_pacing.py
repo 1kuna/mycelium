@@ -24,7 +24,7 @@ class RetryPacingTests(unittest.TestCase):
                 sleep = clock.sleep
 
                 def pause(delay):
-                    self.assertAlmostEqual(delay, min(1.0, 3 - clock.now))
+                    self.assertAlmostEqual(delay, min(2 ** (len(attempts) - 1), 3 - clock.now))
                     sleep(delay)
 
                 clock.sleep = pause
@@ -37,7 +37,7 @@ class RetryPacingTests(unittest.TestCase):
                 client._urlopen = respond
                 with self.assertRaises(TimeoutError):
                     client.get("job")
-                self.assertEqual(len(attempts), 3)
+                self.assertEqual(len(attempts), 2)
                 self.assertEqual(clock.now, 3)
                 pace = Pace(jitter=lambda: 0)
                 pace.observe(elapsed)
@@ -170,16 +170,27 @@ class RetryPacingTests(unittest.TestCase):
                             self.assertEqual(clock.sleeps, [])
 
     def test_unkeyed_write_is_never_replayed(self):
-        for action in (lambda client: client.submit({"name": "once"}),
-                       lambda client: client.cancel("job")):
-            client = Client(token="fixture")
-            client._clock = Clock()
-            calls = []
-            def respond(request, **kwargs):
-                calls.append(request)
-                raise HTTPError(request.full_url, 503, "busy", {"Retry-After": "1"}, io.BytesIO(b'{}'))
-            client._urlopen = respond
-            with self.assertRaises(APIError):
-                action(client)
-            self.assertEqual(len(calls), 1)
-            self.assertEqual(client._clock.sleeps, [])
+        client = Client(token="fixture")
+        client._clock = Clock()
+        calls = []
+        def respond(request, **kwargs):
+            calls.append(request)
+            raise HTTPError(request.full_url, 503, "busy", {"Retry-After": "1"}, io.BytesIO(b'{}'))
+        client._urlopen = respond
+        with self.assertRaises(APIError):
+            client.submit({"name": "once"})
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(client._clock.sleeps, [])
+
+    def test_idempotent_cancel_is_replayed(self):
+        client = Client(token="fixture")
+        client._clock, client._jitter = Clock(), lambda: 0
+        calls = []
+        def respond(request, **kwargs):
+            calls.append((request.method, request.selector, request.data))
+            if len(calls) == 1:
+                raise ConnectionResetError("lost cancellation acknowledgement")
+            return Reply({"will_not_run": True})
+        client._urlopen = respond
+        self.assertTrue(client.cancel("job")["will_not_run"])
+        self.assertEqual(calls, [("POST", "/api/jobs/job/cancel", b"{}")] * 2)
