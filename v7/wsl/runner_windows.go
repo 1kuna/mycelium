@@ -76,6 +76,7 @@ type process struct {
 	mu      sync.Mutex
 	started time.Time
 	last    contract.AttemptReading
+	kill    killRequest
 	issue   string
 	lost    bool
 	liveAt  time.Time // freshness of the bridge's exact process proof
@@ -170,7 +171,7 @@ func (p *process) Started() (time.Time, bool) {
 func (p *process) LiveTree() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return !p.lost && p.issue == "" && !p.liveAt.IsZero() && p.clock.Now().Sub(p.liveAt) <= time.Second
+	return !p.lost && p.kill.issue(p.issue) == "" && !p.liveAt.IsZero() && p.clock.Now().Sub(p.liveAt) <= time.Second
 }
 
 func (p *process) CustodyIssue() string {
@@ -179,7 +180,7 @@ func (p *process) CustodyIssue() string {
 	if p.lost {
 		return contract.CustodyAdoptionFailed
 	}
-	return p.issue
+	return p.kill.issue(p.issue)
 }
 
 func (p *process) Reading() (contract.AttemptReading, error) {
@@ -239,7 +240,9 @@ func (p *process) control(action string, background bool) error {
 	return p.conn.Call(ctx, "Control", Control{p.id, action, background}, new(bool))
 }
 
-func (p *process) Terminate() error           { return p.control("terminate", false) }
-func (p *process) Kill() error                { return p.control("kill", false) }
+func (p *process) Terminate() error { return p.control("terminate", false) }
+func (p *process) Kill() error {
+	return p.kill.send(p.conn.lifetime, p.finished, func() error { return p.control("kill", false) })
+}
 func (p *process) Freeze() error              { return p.control("freeze", false) }
 func (p *process) Thaw(background bool) error { return p.control("thaw", background) }

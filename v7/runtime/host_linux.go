@@ -119,7 +119,20 @@ func (h linuxHost) checkControl() error {
 	return probe()
 }
 
+// MissingChildEnumeration prevents subreaper launches only. Delegated
+// workers control their leaves directly through cgroup v2.
+func MissingChildEnumeration(slice string) bool {
+	if slice != "" {
+		return false
+	}
+	_, err := children(os.Getpid())
+	return err != nil
+}
+
 func (h linuxHost) admit(p *plan) error {
+	if MissingChildEnumeration(h.slice) {
+		return errors.New("runtime: enable kernel child enumeration or delegate a cgroup v2 slice")
+	}
 	if err := h.checkControl(); err != nil {
 		return fmt.Errorf("runtime: pidfd process control: %w", err)
 	}

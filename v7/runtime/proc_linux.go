@@ -114,7 +114,23 @@ var inheritedChildren map[int]inheritedChild
 func ReapInheritedChildren() error {
 	pids, err := children(os.Getpid())
 	if err != nil {
-		return err
+		// CONFIG_PROC_CHILDREN is optional. waitid checks the direct
+		// relationship without collecting the child or authorizing signals.
+		entries, err := os.ReadDir("/proc")
+		if err != nil {
+			return err
+		}
+		pids = make(map[int]bool)
+		for _, entry := range entries {
+			pid, err := strconv.Atoi(entry.Name())
+			if err != nil || pid <= 0 {
+				continue
+			}
+			var info unix.Siginfo
+			if err := unix.Waitid(unix.P_PID, pid, &info, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT, nil); err == nil {
+				pids[pid] = true
+			}
+		}
 	}
 	children := make(map[int]inheritedChild)
 	for pid := range pids {

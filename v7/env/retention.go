@@ -122,10 +122,13 @@ func (c *Cache) PruneRetired(ctx context.Context) error {
 // record, and keep it if the runtime cannot prove the tree empty.
 func (c *Cache) buildInactive(dir string) bool {
 	inspect, _ := c.run.(interface{ Exited(contract.Custody) bool })
-	return stepExited(dir, inspect)
+	if inspect == nil {
+		return stepExited(dir, nil)
+	}
+	return stepExited(dir, inspect.Exited)
 }
 
-func stepExited(dir string, inspect interface{ Exited(contract.Custody) bool }) bool {
+func stepExited(dir string, inspect func(contract.Custody) bool) bool {
 	b, err := os.ReadFile(filepath.Join(dir, stepFile))
 	if errors.Is(err, fs.ErrNotExist) {
 		return true
@@ -134,19 +137,24 @@ func stepExited(dir string, inspect interface{ Exited(contract.Custody) bool }) 
 	if err != nil || json.Unmarshal(b, &custody) != nil || custody.Dirs.Root != dir {
 		return false
 	}
-	return inspect != nil && inspect.Exited(custody)
+	return inspect != nil && inspect(custody)
 }
 
 // PreparationExited verifies that a preparation step can no longer use its directory.
 func PreparationExited(root string, run interface{ Exited(contract.Custody) bool }) bool {
-	return stepExited(root, run)
+	return stepExited(root, run.Exited)
 }
 
 // FinishRecoveredPreparation forgets the receipt only after exact exit.
 // That lets directory cleanup resume across another restart.
 func FinishRecoveredPreparation(root string, run contract.Runner) error {
-	c := Cache{run: run}
-	if !c.buildInactive(root) {
+	if !stepExited(root, func(c contract.Custody) bool {
+		if replay, ok := run.(interface{ RecoveredPreparationExited(contract.Custody) bool }); ok {
+			return replay.RecoveredPreparationExited(c)
+		}
+		check, ok := run.(interface{ Exited(contract.Custody) bool })
+		return ok && check.Exited(c)
+	}) {
 		return errors.New("preparation tree may still be running")
 	}
 	err := os.Remove(filepath.Join(root, stepFile))

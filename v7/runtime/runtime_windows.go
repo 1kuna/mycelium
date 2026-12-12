@@ -41,10 +41,12 @@ func (r *Runner) ProtectsPublicImages() bool { return false }
 
 type Runner struct{ config Config }
 
-func New(config Config) contract.Runner { return &Runner{config: config} }
-func Sandboxes() []string               { return nil }
-func WorkerSlice(string) string         { return "" }
-func ReapInheritedChildren() error      { return nil }
+func New(config Config) contract.Runner   { return &Runner{config: config} }
+func Sandboxes() []string                 { return nil }
+func MissingChildEnumeration(string) bool { return false }
+
+func WorkerSlice(string) string    { return "" }
+func ReapInheritedChildren() error { return nil }
 
 const saveRequest = ".myce-stop"
 

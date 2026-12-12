@@ -127,6 +127,8 @@ func newHost(cfg Config) (host, error) {
 }
 
 // WorkerSlice: macOS has no cgroups.
+func MissingChildEnumeration(string) bool { return false }
+
 func WorkerSlice(string) string { return "" }
 
 func detectSandboxes() []string {

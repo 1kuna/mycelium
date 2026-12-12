@@ -598,3 +598,69 @@ func TestCgroupReceiptSurvivesRemoval(t *testing.T) {
 		t.Fatal("mixed containment records allowed adoption")
 	}
 }
+
+func TestLegacyObservationCannotSignalAnotherChild(t *testing.T) {
+	s := spec(t, "true")
+	p, err := buildPlan(s, Config{}, "/bin/true", func(bool) bool { return false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(p)
+	if err := os.WriteFile(planPath(s.Dirs.Root), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("sh", "-c", "read line")
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	birth, err := birthOf(cmd.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := contract.Custody{Ref: s.Ref, Leader: cmd.Process.Pid, Birth: birth, Group: fmt.Sprintf("session:%d", cmd.Process.Pid), Dirs: s.Dirs}
+	proc, err := New(Config{}).Adopt(t.Context(), c, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proc.Terminate(); !errors.Is(err, errLegacyOwnership) || proc.(*process).CustodyIssue() != contract.CustodyLegacyUnverified {
+		t.Errorf("unverified legacy control: %v", err)
+	}
+	data, _ = json.Marshal(exitRecord{Code: 7, At: time.Now()})
+	if err := writeFileAtomic(exitPath(s.Dirs.Root), data); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fmt.Fprintln(input, "finished"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("unrelated child was signalled: %v", err)
+	}
+	if exit := waitExitOf(t, proc, 3*time.Second); exit.Code != 7 || exit.Cause != nil {
+		t.Fatalf("lost the recorded legacy result: %+v", exit)
+	}
+}
+
+func TestDrainReceiptReplacesPendingInode(t *testing.T) {
+	path := exitPath(t.TempDir())
+	f, err := reserveRecord(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(exitRecord{At: time.Now(), Drained: "generation"})
+	if err := publishRecord(f, path, writeReserved(f, data)); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(path)
+	if err != nil || os.SameFile(before, after) {
+		t.Fatalf("overwrote pending record: %v", err)
+	}
+}

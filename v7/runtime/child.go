@@ -5,6 +5,7 @@ package runtime
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -161,10 +162,9 @@ func supervise(path string) int {
 		exits.Write(append(data, '\n'))
 		exits.Close()
 		if record != nil {
-			if err := writeReserved(record, data); err != nil {
+			if err := publishRecord(record, exitPath(p.Dirs.Root), writeReserved(record, data)); err != nil {
 				fmt.Fprintln(os.Stderr, "mycelium runtime: record the exit:", err)
 			}
-			record.Close()
 		}
 		return rec.Code
 	}
@@ -195,8 +195,7 @@ func supervise(path string) int {
 	if err := setOOMScore(p.OOMScoreAdj); err != nil {
 		return fault(fmt.Errorf("set oom_score_adj: %w", err))
 	}
-	// The record's room is taken before the job runs, so a job that fills
-	// the disk can't take it: the exit is later written over it in place.
+	// Reserve room before the job can fill the disk.
 	if record, err = reserveRecord(exitPath(p.Dirs.Root)); err != nil {
 		return fault(fmt.Errorf("reserve the exit record: %w", err))
 	}
@@ -433,20 +432,23 @@ func jobMonitorPath(root string) string { return filepath.Join(root, ".myce-job-
 // record takes.
 const recordRoom = 4096
 
-// reserveRecord creates the exit record file holding a pending record
-// padded to recordRoom, and keeps it open for writeReserved.
+// Publish a pending marker while the final receipt has its own reserved
+// blocks in the same directory. A crash can never expose a torn drain.
 func reserveRecord(path string) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0o600)
+	data, _ := json.Marshal(exitRecord{Pending: true})
+	if err := writeFileAtomic(path, data); err != nil {
+		return nil, err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".myce-exit-*")
 	if err != nil {
 		return nil, err
 	}
-	data, _ := json.Marshal(exitRecord{Pending: true})
-	if err := writeReserved(f, data); err != nil {
-		f.Close()
-		return nil, err
+	if err = writeReserved(f, data); err == nil {
+		err = f.Sync()
 	}
-	if err := f.Sync(); err != nil {
+	if err != nil {
 		f.Close()
+		os.Remove(f.Name())
 		return nil, err
 	}
 	return f, nil
@@ -490,6 +492,43 @@ func (r *launchMember) signal(sig syscall.Signal) error {
 		return nil
 	}
 	return err
+}
+
+// RunProcessGroup runs a dev command in a fresh group. Observe the exit
+// without reaping the child until after the last group signal, just as the
+// launcher does for a job's commands.
+func RunProcessGroup(ctx context.Context, cmd *exec.Cmd) error {
+	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.Setpgid || cmd.SysProcAttr.Pgid != 0 {
+		return errors.New("dev command needs its own process group")
+	}
+	member := launchMember{cmd: cmd}
+	if err := member.start(); err != nil {
+		if cmd.Process != nil {
+			_ = member.signal(syscall.SIGKILL)
+			_ = cmd.Wait()
+		}
+		return err
+	}
+	observed := make(chan error, 1)
+	go func() {
+		err := member.observe()
+		member.release()
+		observed <- err
+	}()
+	var err error
+	select {
+	case err = <-observed:
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	if killErr := member.signal(syscall.SIGKILL); killErr != nil {
+		err = errors.Join(err, killErr)
+	}
+	waitErr := cmd.Wait()
+	if err != nil {
+		return err
+	}
+	return waitErr
 }
 
 // launch runs inside the confinement. Sidecars start in order and must be

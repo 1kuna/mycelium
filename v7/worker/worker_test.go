@@ -3370,3 +3370,75 @@ func TestCustodyFailureReportedEvenAfterStaleStop(t *testing.T) {
 		}
 	}
 }
+
+type lostPreparation struct {
+	contract.Process
+	stopped chan struct{}
+	done    chan contract.Exit
+}
+
+func (p lostPreparation) Done() <-chan contract.Exit { return p.done }
+func (p lostPreparation) CustodyIssue() string       { return contract.CustodySupervisorLost }
+func (p lostPreparation) Kill() error {
+	close(p.stopped)
+	return errors.New("lost supervisor")
+}
+
+type lostInstaller struct {
+	contract.Runner
+	step lostPreparation
+}
+
+func (r lostInstaller) Start(_ context.Context, spec contract.ProcessSpec) (contract.Process, error) {
+	err := spec.Record(contract.Custody{Ref: spec.Ref, Dirs: spec.Dirs, Leader: 42, Birth: "lost"})
+	return r.step, err
+}
+
+func TestPrivatePreparationLostSupervisorSurvivesShutdown(t *testing.T) {
+	h := newHarness(t)
+	h.api.custodyProofs = true
+	step := lostPreparation{stopped: make(chan struct{}), done: make(chan contract.Exit)}
+	h.w.cfg.Envs = env.New(t.TempDir(), nil, lostInstaller{step: step})
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.Variant.Environment = &contract.EnvironmentRecipe{Build: []string{"/fixture-installer"}}
+	})}})
+	h.cycle()
+	h.until(func() bool {
+		r, ok := h.report(ref1)
+		return ok && r.Cause != nil && r.Cause.DetailCode == contract.CustodySupervisorLost
+	}, true)
+	h.api.push(contract.CheckinReply{Stale: []contract.AttemptRef{ref1}})
+	h.cycle()
+	select {
+	case <-step.stopped:
+	case <-time.After(time.Second):
+		t.Fatal("missing preparation stop")
+	}
+	h.stop()
+	ended := make(chan struct{})
+	go func() { h.w.wg.Wait(); close(ended) }()
+	select {
+	case <-ended:
+	case <-time.After(3 * time.Second):
+		t.Fatal("preparation wedged shutdown")
+	}
+	recs, err := readRecords(h.root)
+	if err != nil || len(recs) != 1 || recs[0].Preparation == nil || recs[0].Result != nil {
+		t.Fatalf("lost pending preparation: %+v %v", recs, err)
+	}
+	pending := *recs[0].Preparation
+	if _, err := os.Stat(filepath.Join(pending.Dirs.Root, ".myce-build-step.json")); err != nil {
+		t.Fatal(err)
+	}
+	var exited atomic.Bool
+	h.runner.exited = func(c contract.Custody) bool { return c == pending && exited.Load() }
+	h.restart()
+	h.api.push(contract.CheckinReply{Stale: []contract.AttemptRef{ref1}})
+	h.cycle()
+	h.until(func() bool {
+		r, ok := h.report(ref1)
+		return ok && r.Cause != nil && r.Cause.Code == contract.CauseCustodyUnresolved
+	}, true)
+	exited.Store(true)
+	h.until(h.phase(ref1, contract.PhaseReleased), true)
+}

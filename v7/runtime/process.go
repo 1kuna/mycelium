@@ -45,8 +45,7 @@ type group interface {
 }
 
 // exitRecord is what the supervisor records when the attempt ends: sent to
-// the worker that started the tree, and written over the record file it
-// reserved (pending until then) for one that adopts it.
+// the worker that started the tree and atomically published for an adopter.
 type exitRecord struct {
 	Drained  string     `json:"drained,omitempty"`
 	Pending  bool       `json:"pending,omitempty"`
@@ -208,6 +207,8 @@ func (p *process) CustodyIssue() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	switch {
+	case errors.Is(p.proofErr, errLegacyOwnership) || errors.Is(p.controlErr, errLegacyOwnership) || errors.Is(p.cleanupErr, errLegacyOwnership):
+		return contract.CustodyLegacyUnverified
 	case errors.Is(p.cleanupErr, errMissingDrain) || errors.Is(p.proofErr, errMissingDrain):
 		return contract.CustodySupervisorLost
 	case p.cleanupErr != nil:
@@ -479,8 +480,9 @@ func (p *process) watch(wait func() error) {
 	}
 	exit := p.recordedExit()
 	cleanup := p.g.kill
+	_, reaper := p.g.(interface{ receipt() error })
 	switch {
-	case p.plan.Reaper != "":
+	case reaper:
 		cleanup = func() error {
 			if p.receipt {
 				return nil
@@ -498,6 +500,10 @@ func (p *process) watch(wait func() error) {
 			time.Sleep(delay)
 			err = cleanup()
 		}
+	}
+	if exit.Cause != nil && exit.Cause.Code == contract.CauseExitUnknown && p.exits == nil {
+		// A retry may have obtained the previously unreadable receipt.
+		exit = p.recordedExit()
 	}
 	killed, atLimit := p.g.oomKilled()
 	p.mu.Lock()

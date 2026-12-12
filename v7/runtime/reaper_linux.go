@@ -75,9 +75,6 @@ func newReaper(p *plan) (*reaperGroup, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := children(os.Getpid()); err != nil {
-		return nil, fmt.Errorf("kernel child enumeration: %w", err)
-	}
 	p.Reaper = boot + "." + rand.Text()
 	return &reaperGroup{root: p.Dirs.Root, key: p.Reaper, cpu: map[int]float64{}}, nil
 }
@@ -85,11 +82,6 @@ func newReaper(p *plan) (*reaperGroup, error) {
 func openReaper(c contract.Custody, p *plan) (*reaperGroup, error) {
 	g := &reaperGroup{root: c.Dirs.Root, key: p.Reaper, leader: c.Leader, birth: c.Birth, cpu: map[int]float64{}}
 	if c.Group == "session:"+strconv.Itoa(c.Leader) && g.key == "" {
-		// Pre-upgrade sessions have no safe signal target. Only a completed
-		// supervisor record can establish that it collected the orphans.
-		if err := g.receipt(); err != nil {
-			return nil, errLegacyOwnership
-		}
 		return g, nil
 	}
 	boot, token, ok := strings.Cut(g.key, ".")
@@ -152,8 +144,14 @@ func track(p *plan) (*os.File, error) {
 // Pin *before* asking the kernel who holds this launch's lock. If the
 // holder exits after F_GETLK, delivery can only reach a dead pidfd.
 func (g *reaperGroup) pin() (int, error) {
-	if g.rebooted || g.key == "" {
-		return -1, g.receipt()
+	if g.rebooted {
+		return -1, nil
+	}
+	if g.key == "" {
+		if g.receipt() == nil {
+			return -1, nil
+		}
+		return pinLegacySupervisor(g.root, g.leader, g.birth)
 	}
 	fd, err := unix.PidfdOpen(g.leader, 0)
 	if err == unix.ESRCH {
@@ -188,6 +186,47 @@ func (g *reaperGroup) pin() (int, error) {
 		return -1, nil
 	}
 	return -1, errors.Join(errors.New("cannot verify launch lock"), err)
+}
+
+// Across an in-place upgrade the previous supervisor is still a direct
+// child. Only that supervisor holds the attempt's reserved exit record.
+// Check both kernel relationships after opening the pidfd, then check
+// liveness last so neither lookup can refer to a replacement process.
+func pinLegacySupervisor(root string, leader int, birth string) (int, error) {
+	fd, err := unix.PidfdOpen(leader, 0)
+	if err != nil {
+		return -1, errors.Join(errLegacyOwnership, err)
+	}
+	var info unix.Siginfo
+	err = unix.Waitid(unix.P_PIDFD, fd, &info, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT, nil)
+	if err == nil && holdsExitRecord(root, leader) {
+		same, statErr := sameProcess(leader, birth)
+		live, pollErr := running(fd)
+		if same && live && statErr == nil && pollErr == nil {
+			return fd, nil
+		}
+	}
+	unix.Close(fd)
+	return -1, errLegacyOwnership
+}
+
+func holdsExitRecord(root string, leader int) bool {
+	record, err := os.Stat(exitPath(root))
+	if err != nil || !record.Mode().IsRegular() {
+		return false
+	}
+	dir := fmt.Sprintf("/proc/%d/fd", leader)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		f, err := os.Stat(filepath.Join(dir, entry.Name()))
+		if err == nil && os.SameFile(record, f) {
+			return true
+		}
+	}
+	return false
 }
 
 // children is a list of candidates only. The kernel exposes one child list
@@ -366,7 +405,7 @@ func (g *reaperGroup) kill() error {
 		if err == nil && !alive {
 			return nil
 		}
-		if errors.Is(err, errMissingDrain) {
+		if errors.Is(err, errMissingDrain) || errors.Is(err, errLegacyOwnership) {
 			return err
 		}
 		if time.Now().After(stop) {

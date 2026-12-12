@@ -56,6 +56,7 @@ type attempt struct {
 	mainAt        *time.Time // when the command itself began (Process.Started); nil until it has
 	cause         *contract.Cause
 	proc          contract.Process
+	preparing     contract.Process
 	stop          *stopReq
 	frozenAt      time.Time
 	pausePending  bool // a partial freeze or thaw needs reconciling with the next owner sample
@@ -96,7 +97,11 @@ func (a *attempt) report() contract.AttemptReport {
 	}
 	// Cleanup can outlive cancellation, expiry and a replacement offer.
 	// Keep reporting it even when letGo suppresses live proof.
-	if p, ok := a.proc.(interface{ CustodyIssue() string }); ok && a.phase != contract.PhaseReleased && a.phase != contract.PhaseExited {
+	observed := a.proc
+	if observed == nil {
+		observed = a.preparing
+	}
+	if p, ok := observed.(interface{ CustodyIssue() string }); ok && a.phase != contract.PhaseReleased && a.phase != contract.PhaseExited {
 		if issue := p.CustodyIssue(); issue != "" {
 			r.LiveTree = false
 			r.Cause = &contract.Cause{Operation: "cleanup", Class: "host", Code: contract.CauseCustodyUnresolved, DetailCode: issue}
@@ -234,6 +239,7 @@ func (w *worker) awaitRelease(a *attempt) {
 // prepareEnvironment tries an attempt-owned view before ordinary preparation.
 // The same launch request governs the fallback, including cache-only grants.
 func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contract.Activation, error) {
+	ctx := env.WithStepCustody(a.launchCtx, w.preparationObserver(a))
 	req.ViewFailed = func(reason string) { w.withdrawWheelViews(a.launchCtx, reason) }
 	req.RecordReusedImageView = func(key string) error {
 		w.lockRecord(a)
@@ -261,10 +267,10 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contra
 			}
 			return w.writeRecordLocked(a, a.rec)
 		}
-		return w.cfg.Envs.Prepare(a.launchCtx, req)
+		return w.cfg.Envs.Prepare(ctx, req)
 	}
 	if req.Extension != nil || req.Check || req.Recipe.LockFile == "" {
-		return w.cfg.Envs.Prepare(a.launchCtx, req)
+		return w.cfg.Envs.Prepare(ctx, req)
 	}
 	if a.rec.PrivateData && !req.ForceImageCopy {
 		view := req
@@ -278,7 +284,7 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contra
 			a.rec.PublicEnvironment = key
 			return w.writeRecordLocked(a, a.rec)
 		}
-		act, err := w.cfg.Envs.Prepare(a.launchCtx, view)
+		act, err := w.cfg.Envs.Prepare(ctx, view)
 		if err == nil {
 			if act.View == nil && req.PrivateRoot == "" {
 				return act, nil // shared preparation used the ordinary activation
@@ -299,11 +305,11 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contra
 		if reason == "" {
 			return contract.Activation{}, err
 		}
-		act, err = w.cfg.Envs.Prepare(a.launchCtx, req)
+		act, err = w.cfg.Envs.Prepare(ctx, req)
 		act.ViewReason = reason
 		return act, err
 	}
-	act, err := w.cfg.Envs.Prepare(a.launchCtx, req)
+	act, err := w.cfg.Envs.Prepare(ctx, req)
 	act.ViewReason = "the worker data policy uses an ordinary environment"
 	return act, err
 }

@@ -30,6 +30,7 @@ type record struct {
 	Dirs                  contract.AttemptDirs      `json:"dirs"`
 	Granted               time.Time                 `json:"granted"`
 	Custody               *contract.Custody         `json:"custody,omitempty"` // set once the command started
+	Preparation           *contract.Custody         `json:"preparation,omitempty"`
 	ShieldsWheelCache     bool                      `json:"shields_wheel_cache,omitempty"`
 	JournalsQualification bool                      `json:"journals_qualification,omitempty"`
 	PrivateInstallerLogs  bool                      `json:"private_installer_logs,omitempty"`
@@ -151,6 +152,7 @@ func AttemptTreesExited(stateRoot string, runner interface{ Exited(contract.Cust
 	}
 	for _, rec := range records {
 		if rec.Custody != nil && !runner.Exited(*rec.Custody) ||
+			rec.Preparation != nil && !runner.Exited(*rec.Preparation) ||
 			!env.PreparationExited(qualificationRoot(rec.Dirs), runner) ||
 			!env.PreparationExited(environmentViewsRoot(rec.Dirs), runner) ||
 			environmentViewsIdle(runner, rec.Dirs.Root) != nil {
@@ -233,8 +235,62 @@ func hasImageSetup(l contract.Launch) bool {
 	return l.Extension != nil && (l.Variant.UsesIsolatedImages() || l.Variant.UsesWheelImages())
 }
 
+func preparationIssue() *contract.Cause {
+	return &contract.Cause{Operation: "preparation", Class: "host", Code: contract.CauseCustodyUnresolved, DetailCode: contract.CustodyCleanupFailed}
+}
+
+func (w *worker) preparationObserver(a *attempt) env.StepCustody {
+	return env.StepCustody{
+		Lifetime: w.ctx,
+		Record: func(step *contract.Custody) error {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			rec := a.rec
+			rec.Preparation = step
+			if err := writeRecord(w.cfg.Node.StateRoot, rec); err != nil {
+				return err
+			}
+			a.rec.Preparation = step
+			return nil
+		},
+		Observe: func(p contract.Process, stopping bool) {
+			w.mu.Lock()
+			a.preparing, a.cause = p, nil
+			if stopping {
+				a.cause = preparationIssue()
+			}
+			w.mu.Unlock()
+			w.poke()
+		},
+	}
+}
+
+// An installer can live outside the attempt folder. Keep its exact
+// identity in the worker ledger until the step has actually drained.
+func (w *worker) recoverStep(a *attempt, step contract.Custody) error {
+	owner := w.preparationObserver(a)
+	p, err := w.cfg.Runner.Adopt(w.ctx, step, nil, 0)
+	if err != nil {
+		if check, ok := w.cfg.Runner.(interface{ Exited(contract.Custody) bool }); !ok || !check.Exited(step) {
+			return err
+		}
+	} else {
+		owner.Observe(p, true)
+		if err := p.Kill(); err != nil {
+			log.Printf("worker: %v: stop recovered preparation: %v", a.ref, err)
+		}
+		select {
+		case <-w.ctx.Done():
+			return w.ctx.Err()
+		case <-p.Done():
+			owner.Observe(nil, false)
+		}
+	}
+	return owner.Record(nil)
+}
+
 func (w *worker) prepareReplay(a *attempt) bool {
-	if a.launch.Check || hasImageSetup(a.launch) {
+	if a.rec.Preparation != nil || a.launch.Check || hasImageSetup(a.launch) {
 		release := a.recoveredHold
 		a.recoveredHold = nil
 		if release != nil {
@@ -246,9 +302,18 @@ func (w *worker) prepareReplay(a *attempt) bool {
 				defer w.mu.Unlock()
 				a.cause = nil
 				if err != nil {
-					a.cause = &contract.Cause{Operation: "preparation", Class: "host", Code: contract.CauseCustodyUnresolved, DetailCode: contract.CustodyCleanupFailed}
+					a.cause = preparationIssue()
+					var failure *contract.CauseError
+					if errors.As(err, &failure) && failure.Cause.Code == contract.CauseCustodyUnresolved && failure.Cause.DetailCode != "" {
+						a.cause.DetailCode = failure.Cause.DetailCode
+					}
 				}
 			}()
+			if a.rec.Preparation != nil {
+				if err := w.recoverStep(a, *a.rec.Preparation); err != nil {
+					return err
+				}
+			}
 			if a.launch.Check && !a.rec.JournalsQualification {
 				if err := w.checkLegacyQualification(a); err != nil {
 					return err
@@ -501,7 +566,7 @@ func (w *worker) recover(ctx context.Context) error {
 	w.reportOrphans(recs)
 	holds := map[contract.AttemptRef]func(){}
 	for _, rec := range recs {
-		if !rec.Released && rec.Result == nil && (rec.Custody != nil || rec.Launch.Check || hasImageSetup(rec.Launch)) {
+		if !rec.Released && rec.Result == nil && (rec.Custody != nil || rec.Preparation != nil || rec.Launch.Check || hasImageSetup(rec.Launch)) {
 			images := appendUnique(slices.Clone(rec.RetainedImages), rec.ImageViews)
 			if rec.EnvironmentView != nil && rec.EnvironmentView.Method != "" && rec.PublicEnvironment != "" {
 				images = append(images, rec.PublicEnvironment)

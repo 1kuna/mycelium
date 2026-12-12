@@ -44,21 +44,22 @@ func (t ExecutionTarget) On(k MachineKind) ExecutionTarget {
 
 // Inventory changes rarely: on boot, driver change or device fault.
 type Inventory struct {
-	Kind        MachineKind     `json:"kind"`
-	Lanes       []ExecutionLane `json:"lanes,omitempty"`
-	LogicalCPUs int             `json:"logical_cpus"`
-	RAMBytes    uint64          `json:"ram_bytes"`
-	Devices     []Device        `json:"devices"`
-	Chassis     string          `json:"chassis"` // desktop | laptop | server; laptop or battery => personal
-	Personal    bool            `json:"personal,omitempty"`
-	Fingerprint string          `json:"fingerprint"`           // hardware + driver; a change resets setup estimates
-	Tools       []string        `json:"tools,omitempty"`       // which CheckinReply.Tools names this machine has on PATH; placement reads nothing else of PATH
-	ToolsAsked  []string        `json:"tools_asked,omitempty"` // names this worker has checked on PATH
-	Sandbox     []string        `json:"sandbox,omitempty"`     // bwrap | landlock | seatbelt
-	Containment string          `json:"containment"`           // cgroup-v2 | none
-	Role        string          `json:"role,omitempty"`        // installed role: node | services | interactive (MY-45, MY-62)
-	SliceGB     float64         `json:"slice_gb,omitempty"`    // interactive: the RAM it lends at most
-	SliceCores  float64         `json:"slice_cores,omitempty"` // interactive: the CPU cores it lends at most
+	Kind                    MachineKind     `json:"kind"`
+	Lanes                   []ExecutionLane `json:"lanes,omitempty"`
+	LogicalCPUs             int             `json:"logical_cpus"`
+	RAMBytes                uint64          `json:"ram_bytes"`
+	Devices                 []Device        `json:"devices"`
+	Chassis                 string          `json:"chassis"` // desktop | laptop | server; laptop or battery => personal
+	Personal                bool            `json:"personal,omitempty"`
+	Fingerprint             string          `json:"fingerprint"`           // hardware + driver; a change resets setup estimates
+	Tools                   []string        `json:"tools,omitempty"`       // which CheckinReply.Tools names this machine has on PATH; placement reads nothing else of PATH
+	ToolsAsked              []string        `json:"tools_asked,omitempty"` // names this worker has checked on PATH
+	Sandbox                 []string        `json:"sandbox,omitempty"`     // bwrap | landlock | seatbelt
+	MissingChildEnumeration bool            `json:"missing_child_enumeration,omitempty"`
+	Containment             string          `json:"containment"`           // cgroup-v2 | none
+	Role                    string          `json:"role,omitempty"`        // installed role: node | services | interactive (MY-45, MY-62)
+	SliceGB                 float64         `json:"slice_gb,omitempty"`    // interactive: the RAM it lends at most
+	SliceCores              float64         `json:"slice_cores,omitempty"` // interactive: the CPU cores it lends at most
 
 	WheelImages               bool   `json:"wheel_images,omitempty"`                // supports explicit wheel images and hides project caches from other jobs
 	WheelImageViewFailure     string `json:"wheel_image_view_failure,omitempty"`    // launch failure that withdrew wheel image support

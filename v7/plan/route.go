@@ -552,6 +552,8 @@ func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.Machine
 	switch {
 	case !ok:
 		return "no variant for " + inv.Kind.OS + "/" + inv.Kind.Arch
+	case inv.MissingChildEnumeration:
+		return "enable Linux child enumeration or delegate a cgroup v2 slice"
 	case !v.AllowsNodeTarget(v.Target.On(lane.Kind)):
 		return "the locked Pixi Node layer does not cover this OS and architecture"
 	case v.UsesWheelImages() && !inv.WheelImages:
