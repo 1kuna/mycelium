@@ -179,6 +179,11 @@ func TestLeaderCheckinSuccession(t *testing.T) {
 		v.checkin(l, next, false)
 		l = v.open(e.cfg)
 		v.checkin(l, next, true)
+		// The second session still names the first in its custody handoff.
+		// Only the second session can be the next worker's predecessor.
+		skipped := workerRound(1)
+		skipped.Session, skipped.PreviousSession = "third", first.Session
+		v.rejectCheckin(l, skipped)
 		next.Round, next.PreviousSession = 2, ""
 		v.checkin(l, next, false)
 		l = v.failover(e.cfg)

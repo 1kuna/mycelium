@@ -240,7 +240,7 @@ func (w *worker) prepareReplay(a *attempt) bool {
 		if release != nil {
 			defer release()
 		}
-		if !w.retryDeletion(a, func() error {
+		if !w.retryCustody(a, func() error {
 			if a.launch.Check && !a.rec.JournalsQualification {
 				if err := w.checkLegacyQualification(a); err != nil {
 					return err
@@ -259,7 +259,7 @@ func (w *worker) prepareReplay(a *attempt) bool {
 		// Keep the private installer journal until Prepare or end settles it.
 		reset = a.dirs.Work
 	}
-	return w.retryDeletion(a, func() error {
+	return w.retryCustody(a, func() error {
 		if err := environmentViewsIdle(w.cfg.Runner, a.dirs.Root); err != nil {
 			return err
 		}
@@ -276,7 +276,7 @@ func (w *worker) prepareReplay(a *attempt) bool {
 		rec := a.rec
 		rec.JournalsQualification = true
 		rec.ImageViews = nil
-		if err := writeRecord(w.cfg.Node.StateRoot, rec); err != nil {
+		if err := w.writeRecord(rec); err != nil {
 			return err
 		}
 		a.rec.JournalsQualification = true
@@ -337,33 +337,48 @@ func makeDirs(d contract.AttemptDirs) error {
 
 // writeRecord replaces the record atomically. It is a small local file, so
 // it is written while the worker's lock is held.
-func writeRecord(stateRoot string, r record) error {
+func (w *worker) writeRecord(r record) error {
 	data, err := json.Marshal(r)
 	if err != nil {
 		return err
 	}
-	return writeAtomic(recordPath(stateRoot, r.Ref), data)
+	return replaceFile(recordPath(w.cfg.Node.StateRoot, r.Ref), data, w.cfg.Cluster != "")
 }
 
-func removeRecord(stateRoot string, ref contract.AttemptRef) error {
+func (w *worker) removeRecord(ref contract.AttemptRef) error {
 	if _, ok := attemptName(ref); !ok {
 		return nil
 	}
-	if err := os.Remove(recordPath(stateRoot, ref)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	path := recordPath(w.cfg.Node.StateRoot, ref)
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
+	}
+	if w.cfg.Cluster != "" {
+		return localfs.SyncParent(path)
 	}
 	return nil
 }
 
 func writeAtomic(path string, data []byte) error {
+	return replaceFile(path, data, false)
+}
+
+func replaceFile(path string, data []byte, durable bool) error {
 	tmp := path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
 	_, err = f.Write(data)
+	if err == nil && durable {
+		err = f.Sync()
+	}
 	if err = errors.Join(err, f.Close()); err == nil {
-		err = os.Rename(tmp, path)
+		if durable {
+			err = localfs.RenameDurable(tmp, path)
+		} else {
+			err = os.Rename(tmp, path)
+		}
 	}
 	if err != nil {
 		_ = os.Remove(tmp)
@@ -479,7 +494,7 @@ func (w *worker) recover(ctx context.Context) error {
 			w.wg.Add(1)
 			go func() {
 				defer w.wg.Done()
-				if w.retryDeletion(a, func() error {
+				if w.retryCustody(a, func() error {
 					if preserve {
 						return w.releaseImageCopy(a.dirs.Root)
 					}
@@ -567,7 +582,7 @@ func (w *worker) recover(ctx context.Context) error {
 		}
 		// The record on disk already names this attempt; rewriting it only
 		// refreshes it, so a full disk never keeps the worker from starting.
-		if err := writeRecord(w.cfg.Node.StateRoot, a.rec); err != nil {
+		if err := w.writeRecord(a.rec); err != nil {
 			log.Printf("worker: %v: custody record: %v", rec.Ref, err)
 		}
 		w.attempts[rec.Ref] = a
@@ -617,11 +632,13 @@ func (w *worker) releaseRecoveredAttempt(a *attempt) {
 		return
 	case <-a.exited:
 	}
-	if !w.retryDeletion(a, func() error { return w.releaseImageCopy(a.dirs.Root) }) {
+	if !w.retryCustody(a, func() error { return w.releaseImageCopy(a.dirs.Root) }) {
+		return
+	}
+	if !w.rememberRelease(a, true) {
 		return
 	}
 	w.mu.Lock()
-	w.rememberRelease(a, true)
 	a.phase = contract.PhaseReleased
 	hold := a.recoveredHold
 	a.recoveredHold = nil
@@ -632,12 +649,19 @@ func (w *worker) releaseRecoveredAttempt(a *attempt) {
 
 // rememberRelease replaces the launch payload with an exact exit receipt.
 // A re-exec before the check-in acknowledgement can resend that receipt.
-// Caller holds w.mu.
-func (w *worker) rememberRelease(a *attempt, preserve bool) {
-	rec := record{Ref: a.ref, Dirs: a.dirs, Session: a.rec.Session, Released: true, Preserved: preserve, DeleteTree: !preserve}
-	if err := writeRecord(w.cfg.Node.StateRoot, rec); err != nil {
-		log.Printf("worker: %v: write release custody: %v", a.ref, err)
-		return
-	}
-	a.rec = rec
+func (w *worker) rememberRelease(a *attempt, preserve bool) bool {
+	return w.retryCustody(a, func() error {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		rec := record{Ref: a.ref, Dirs: a.dirs, Session: a.rec.Session, Released: true, Preserved: preserve, DeleteTree: !preserve}
+		if err := w.writeRecord(rec); err != nil {
+			if w.cfg.Cluster != "" {
+				return err
+			}
+			log.Printf("worker: %v: write release custody: %v", a.ref, err)
+			return nil
+		}
+		a.rec = rec
+		return nil
+	})
 }
