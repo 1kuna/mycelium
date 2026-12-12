@@ -16,22 +16,30 @@ const (
 // Bytes is the additional headroom that route needs.
 type CapacityAction struct {
 	Machine, Job, Cause, Action string
+	Project                     string
 	Bytes                       uint64
+	Slots                       []string // available CPU pool or devices for a variant or pin change
 }
 
+// CapacityMiss records a block observation, a refusal, or a closed project
+// idle spell (when Slot is set). A spell ends at At and begins at Since.
 type CapacityMiss struct {
 	At      time.Time `json:"at"`
 	Machine string    `json:"machine"`
 	Job     string    `json:"job,omitempty"`
+	Project string    `json:"project,omitempty"`
 	Cause   string    `json:"cause"`
 	Refusal string    `json:"refusal,omitempty"`
 	Remedy  string    `json:"remedy,omitempty"`
 	Bytes   uint64    `json:"bytes,omitempty"`
+	Slot    string    `json:"slot,omitempty"`
+	Since   time.Time `json:"since,omitzero"`
 }
 
 type HealthReport struct {
 	From     time.Time        `json:"from"`
 	Now      time.Time        `json:"now"`
+	Project  string           `json:"project,omitempty"`
 	Machines []MachineHealth  `json:"machines"`
 	Webhooks *WebhookFailures `json:"webhooks,omitempty"`
 }
@@ -43,12 +51,13 @@ type WebhookFailures struct {
 }
 
 type MachineHealth struct {
-	ID        string          `json:"id"`
-	Idle      IdleHours       `json:"idle_slot_hours"`
-	Missed    map[string]int  `json:"missed_jobs"`
-	Refusals  map[string]int  `json:"storage_refusals"`
-	Actions   []HealthAction  `json:"actions"`
-	Processes []ProcessMemory `json:"local_processes,omitempty"`
+	ID          string              `json:"id"`
+	Idle        IdleHours           `json:"idle_slot_hours"`
+	Missed      map[string]int      `json:"missed_jobs"`
+	Refusals    map[string]int      `json:"storage_refusals"`
+	Actions     []HealthAction      `json:"actions"`
+	Processes   []ProcessMemory     `json:"local_processes,omitempty"`
+	BlockedJobs map[string][]string `json:"blocked_jobs,omitempty"` // for project health, by cause
 
 	Environments map[string]int `json:"waiting_job_environments,omitempty"`
 }

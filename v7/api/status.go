@@ -273,7 +273,7 @@ func unreasonedPin(s contract.Spec) bool {
 	if a := s.Advanced; a != nil && a.Pin != nil && (a.Pin.Host != "" || a.Pin.Device != "") && strings.TrimSpace(a.Pin.Reason) == "" {
 		return true
 	}
-	return len(s.AllowedMachines) > 0 && strings.TrimSpace(s.RequirementReasons["allowed_machines"]) == ""
+	return len(s.AllowedMachines) > 0 && !s.HasPlacementReason("allowed_machines")
 }
 
 type spell struct {

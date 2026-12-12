@@ -147,6 +147,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return fmt.Errorf("submit failed (project %s, submission key %s): %w", spec.Project, spec.SubmissionKey, err)
 	}
+	_ = printPortability(s.err, job.Portability)
 	if *detach || *target != "" {
 		_, err = fmt.Fprintln(s.out, job.ID)
 		return err
@@ -161,14 +162,15 @@ func cleanName(name string) bool {
 // receipt is what an entry run prints; author.RecordJob records the job
 // in the checkout's receipt.
 type receipt struct {
-	Key             string                `json:"key"`
-	Project         string                `json:"project"`
-	JobID           string                `json:"job_id,omitempty"`
-	Status          contract.JobState     `json:"status"`
-	FilesExpired    bool                  `json:"files_expired,omitempty"`
-	ResultReference contract.FileManifest `json:"result_reference,omitempty"`
-	Spec            contract.Spec         `json:"spec"`
-	Uploads         map[string]string     `json:"uploads"`
+	Key             string                   `json:"key"`
+	Project         string                   `json:"project"`
+	JobID           string                   `json:"job_id,omitempty"`
+	Status          contract.JobState        `json:"status"`
+	FilesExpired    bool                     `json:"files_expired,omitempty"`
+	ResultReference contract.FileManifest    `json:"result_reference,omitempty"`
+	Portability     *contract.JobPortability `json:"portability,omitempty"`
+	Spec            contract.Spec            `json:"spec"`
+	Uploads         map[string]string        `json:"uploads"`
 }
 
 // runEntry uploads an entry's local files, submits it once per checkout at a
@@ -198,13 +200,14 @@ func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string,
 		return err
 	}
 	r := receipt{Key: sub.Spec.SubmissionKey, Project: sub.Spec.Project, JobID: job.ID, Status: job.State,
-		FilesExpired: job.FilesExpired, ResultReference: job.OutputRefs, Spec: sub.Spec, Uploads: uploads}
+		FilesExpired: job.FilesExpired, ResultReference: job.OutputRefs, Portability: job.Portability, Spec: sub.Spec, Uploads: uploads}
 	if sub.Receipt != "" {
 		if err := author.RecordJob(sub.Receipt, job); err != nil {
 			return err
 		}
 	}
 	unlock()
+	_ = printPortability(s.err, job.Portability)
 	if !waiting {
 		if err := printJSON(s.out, r); err != nil {
 			return err

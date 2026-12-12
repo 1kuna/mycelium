@@ -55,10 +55,11 @@ type Job struct {
 	Spec     Spec     `json:"spec"`
 	Revision uint64   `json:"revision"`
 
-	Reason         string   `json:"reason,omitempty"`
-	VariantAdvice  []string `json:"variant_advice,omitempty"`
-	DiagnosticCode string   `json:"diagnostic_code,omitempty"`
-	Hold           *Hold    `json:"hold,omitempty"`
+	Reason         string          `json:"reason,omitempty"`
+	VariantAdvice  []string        `json:"variant_advice,omitempty"`
+	Portability    *JobPortability `json:"portability,omitempty"`
+	DiagnosticCode string          `json:"diagnostic_code,omitempty"`
+	Hold           *Hold           `json:"hold,omitempty"`
 
 	Queued       time.Time `json:"queued"`
 	WaitingSince time.Time `json:"waiting_since"`

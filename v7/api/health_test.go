@@ -25,7 +25,7 @@ func TestHealthCountsUniqueJobsAndWindowedStorageRefusals(t *testing.T) {
 		{At: t0.Add(-time.Hour), Machine: "m1", Cause: "storage_floor", Refusal: "preflight"},
 		{At: t0.Add(-time.Hour), Machine: "m1", Cause: "storage_floor", Refusal: "upload"},
 	}
-	out := healthOf(v)
+	out := healthOf(v, "")
 	m := out.Machines[0]
 	if m.ID != "m1" || m.Idle.Defect != 3 || m.Idle.Opportunity != 3 || m.Missed["storage_floor"] != 3 ||
 		m.Refusals["preflight"] != 1 || m.Refusals["upload"] != 1 ||
@@ -34,5 +34,38 @@ func TestHealthCountsUniqueJobsAndWindowedStorageRefusals(t *testing.T) {
 	}
 	if got := out.Machines[1]; got.Missed["missing_variant"] != 1 || len(got.Actions) != 1 || got.Actions[0].Jobs != 1 {
 		t.Fatalf("unexpected variant advice %+v", got)
+	}
+}
+
+func TestProjectHealthClipsAndDeduplicatesObservedSlotHours(t *testing.T) {
+	ago := func(hours time.Duration) time.Time { return t0.Add(-hours * time.Hour) }
+	spell := func(project, slot string, from, through time.Duration) contract.CapacityMiss {
+		return contract.CapacityMiss{Project: project, Machine: "m1", Slot: slot, Since: ago(from), At: ago(through)}
+	}
+	view := contract.View{
+		At:   t0,
+		Jobs: []contract.Job{{ID: "retained", Spec: contract.Spec{Project: "example"}}},
+		CapacityHistory: []contract.CapacityMiss{
+			spell("example", "cpu", 30, 22),
+			spell("example", "cpu", 23, 20),
+			spell("another", "cpu", 20, 0),
+			{At: ago(22), Machine: "m1", Job: "pruned-job", Project: "example", Cause: contract.CapacityPin},
+			{At: ago(20), Machine: "m1", Job: "retained", Cause: contract.CapacityVariant},
+			{At: ago(25), Machine: "m1", Job: "old", Project: "example", Cause: contract.CapacityVariant},
+			{At: ago(1), Machine: "m1", Job: "other-project", Project: "another", Cause: contract.CapacityPin},
+		},
+		CapacitySpells: []contract.CapacityMiss{
+			spell("example", "cpu", 23, 20), // same interval was committed after the view was read
+			spell("example", "metal:0", 2, 0),
+		},
+	}
+	out := healthOf(view, "example")
+	if len(out.Machines) != 1 {
+		t.Fatalf("machines %+v", out.Machines)
+	}
+	m := out.Machines[0]
+	if m.Idle.Opportunity != 6 || !slices.Equal(m.BlockedJobs[contract.CapacityPin], []string{"pruned-job"}) ||
+		!slices.Equal(m.BlockedJobs[contract.CapacityVariant], []string{"retained"}) {
+		t.Fatalf("health %+v", m)
 	}
 }

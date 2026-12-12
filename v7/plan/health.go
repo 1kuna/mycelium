@@ -9,19 +9,20 @@ import (
 
 type capacityKey struct{ machine, job, cause, action string }
 
-func (p *pass) capacity(j *job, m *machine, cause, action string, bytes uint64) {
+func (p *pass) capacity(j *job, m *machine, cause, action string, bytes uint64) *contract.CapacityAction {
 	key := capacityKey{m.v.ID, j.v.ID, cause, action}
 	if i, ok := p.capacityIndex[key]; ok {
 		p.out.Capacity[i].Bytes = min(p.out.Capacity[i].Bytes, bytes)
-		return
+		return &p.out.Capacity[i]
 	}
 	if p.capacityIndex == nil {
 		p.capacityIndex = map[capacityKey]int{}
 	}
 	p.capacityIndex[key] = len(p.out.Capacity)
 	p.out.Capacity = append(p.out.Capacity, contract.CapacityAction{
-		Machine: m.v.ID, Job: j.v.ID, Cause: cause, Action: action, Bytes: bytes,
+		Machine: m.v.ID, Job: j.v.ID, Project: j.v.Project, Cause: cause, Action: action, Bytes: bytes,
 	})
+	return &p.out.Capacity[len(p.out.Capacity)-1]
 }
 
 // Test one change at a time against the same room, fences, and eligibility

@@ -76,7 +76,7 @@ Submit with `--notify TARGET` and hand back the job IDs; the completion is your 
 
 ## 6. Read why a job waits or stopped
 
-`myce status JOB_ID` prints the job's one reason, its owner and the next action. `--json` adds `hold` (`kind`, `owner`, `next`, `detail`), `variant_advice` and `execution_cause`. `--history` prints the retained attempt evidence.
+`myce status JOB_ID` prints the job's one reason, its owner and the next action. `--json` adds `hold` (`kind`, `owner`, `next`, `detail`), `variant_advice`, `portability` and `execution_cause`. `--history` prints the retained attempt evidence.
 
 A waiting job is alive and needs no resubmit; anything you must fix ends the job `failed` instead.
 

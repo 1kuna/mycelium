@@ -103,6 +103,7 @@ type View struct {
 	Alerts          []Alert
 	Retained        int
 	CapacityHistory []CapacityMiss
+	CapacitySpells  []CapacityMiss // current project idle spells through the latest plan
 }
 
 type Event struct {

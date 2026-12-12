@@ -147,7 +147,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 			}
 			return findings
 		},
-		Planner: plan.New(), Learn: learn.Build, Variants: env.Variants, Register: env.Register,
+		Planner: plan.New(), Learn: learn.Build, Variants: env.Variants, Register: env.Register, Portability: env.JobPortability,
 		LegacyFingerprint: author.LegacyFingerprint,
 		FileRetention:     cfg.Retention,
 		StoreHost:         storeHost, StoreVolume: storeVolume, StoreDemand: blobs.Demand,

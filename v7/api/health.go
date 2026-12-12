@@ -8,17 +8,24 @@ import (
 	"math"
 	"net/http"
 	"slices"
+	"strings"
+	"time"
 
 	"mycelium/v7/contract"
 )
 
 func (s *server) health(w http.ResponseWriter, r *http.Request) {
+	project := r.URL.Query().Get("project")
+	if r.URL.Query().Has("project") && (strings.TrimSpace(project) == "" || strings.Contains(project, "/")) {
+		fail(w, refusal(http.StatusBadRequest, "health_project_invalid"))
+		return
+	}
 	v, err := s.q.View(r.Context())
 	if err == nil {
 		v.CapacityHistory, err = s.q.CapacityHistory(v.At.Add(-contract.CapacityWindow), v.At)
 	}
 	var webhooks *contract.WebhookFailures
-	if err == nil {
+	if err == nil && project == "" {
 		webhooks, err = webhookFailures(r.Context(), s.q, v)
 	}
 	if err != nil {
@@ -27,7 +34,7 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
-	report := healthOf(v)
+	report := healthOf(v, project)
 	report.Webhooks = webhooks
 	_ = json.NewEncoder(w).Encode(report)
 }
@@ -48,8 +55,8 @@ func (m *machineCapacity) miss(cause, job string) {
 	m.misses[cause][job] = true
 }
 
-func healthOf(v contract.View) contract.HealthReport {
-	out := contract.HealthReport{From: v.At.Add(-contract.CapacityWindow), Now: v.At, Machines: []contract.MachineHealth{}}
+func healthOf(v contract.View, project string) contract.HealthReport {
+	out := contract.HealthReport{From: v.At.Add(-contract.CapacityWindow), Now: v.At, Project: project, Machines: []contract.MachineHealth{}}
 	machines := map[string]*machineCapacity{}
 	machine := func(id string) *machineCapacity {
 		if m := machines[id]; m != nil {
@@ -62,22 +69,36 @@ func healthOf(v contract.View) contract.HealthReport {
 		machines[id] = m
 		return m
 	}
-	for _, m := range v.Machines {
-		machine(m.ID)
-	}
-	for _, s := range idleSpells(v) {
-		idle := &machine(s.machine).row.Idle
-		switch {
-		case s.defect:
-			idle.Defect += s.hours
-		case s.opportunity:
-			idle.Opportunity += s.hours
-		default:
-			idle.Legitimate += s.hours
+	projects := map[string]string{}
+	if project == "" {
+		for _, m := range v.Machines {
+			machine(m.ID)
+		}
+		for _, s := range idleSpells(v) {
+			idle := &machine(s.machine).row.Idle
+			switch {
+			case s.defect:
+				idle.Defect += s.hours
+			case s.opportunity:
+				idle.Opportunity += s.hours
+			default:
+				idle.Legitimate += s.hours
+			}
+		}
+	} else {
+		for _, j := range v.Jobs {
+			projects[j.ID] = j.Spec.Project
+		}
+		for id, hours := range projectIdleHours(v, project, out.From) {
+			machine(id).row.Idle.Opportunity = hours
 		}
 	}
+	inScope := func(job, observedProject, cause string) bool {
+		return project == "" || cmp.Or(observedProject, projects[job]) == project &&
+			(cause == contract.CapacityVariant || cause == contract.CapacityPin)
+	}
 	for _, miss := range v.CapacityHistory {
-		if miss.At.Before(out.From) || miss.At.After(out.Now) {
+		if miss.Slot != "" || miss.At.Before(out.From) || miss.At.After(out.Now) || !inScope(miss.Job, miss.Project, miss.Cause) {
 			continue
 		}
 		m := machine(miss.Machine)
@@ -99,7 +120,7 @@ func healthOf(v contract.View) contract.HealthReport {
 	fresh := map[string]bool{}
 	for _, j := range v.Jobs {
 		waiting[j.ID] = j.State == contract.StateQueued
-		if prep := j.EnvironmentPreparation; waiting[j.ID] && prep != nil {
+		if prep := j.EnvironmentPreparation; project == "" && waiting[j.ID] && prep != nil {
 			row := &machine(prep.Machine).row
 			if row.Environments == nil {
 				row.Environments = map[string]int{}
@@ -111,7 +132,7 @@ func healthOf(v contract.View) contract.HealthReport {
 		fresh[m.ID] = m.Fresh && !m.Silent && m.Off == ""
 	}
 	for _, a := range v.Plan.Capacity {
-		if !waiting[a.Job] || !fresh[a.Machine] {
+		if !waiting[a.Job] || !fresh[a.Machine] || !inScope(a.Job, a.Project, a.Cause) {
 			continue
 		}
 		m := machine(a.Machine)
@@ -129,6 +150,12 @@ func healthOf(v contract.View) contract.HealthReport {
 		m := machines[id]
 		for cause, jobs := range m.misses {
 			m.row.Missed[cause] = len(jobs)
+			if project != "" {
+				if m.row.BlockedJobs == nil {
+					m.row.BlockedJobs = map[string][]string{}
+				}
+				m.row.BlockedJobs[cause] = slices.Sorted(maps.Keys(jobs))
+			}
 		}
 		for k, jobs := range m.actions {
 			var bytes uint64
@@ -149,6 +176,46 @@ func healthOf(v contract.View) contract.HealthReport {
 		out.Machines = append(out.Machines, m.row)
 	}
 	return out
+}
+
+func projectIdleHours(v contract.View, project string, from time.Time) map[string]float64 {
+	type slot struct{ machine, id string }
+	type span struct{ start, end time.Time }
+	spans := map[slot][]span{}
+	for _, evidence := range [][]contract.CapacityMiss{v.CapacityHistory, v.CapacitySpells} {
+		for _, e := range evidence {
+			if e.Project != project || e.Slot == "" || e.Since.IsZero() {
+				continue
+			}
+			start, end := e.Since, e.At
+			if start.Before(from) {
+				start = from
+			}
+			if end.After(v.At) {
+				end = v.At
+			}
+			if end.After(start) {
+				key := slot{e.Machine, e.Slot}
+				spans[key] = append(spans[key], span{start, end})
+			}
+		}
+	}
+	hours := map[string]float64{}
+	for key, intervals := range spans {
+		slices.SortFunc(intervals, func(a, b span) int { return a.start.Compare(b.start) })
+		var through time.Time
+		for _, interval := range intervals {
+			start := interval.start
+			if through.After(start) {
+				start = through
+			}
+			if interval.end.After(start) {
+				hours[key.machine] += interval.end.Sub(start).Hours()
+				through = interval.end
+			}
+		}
+	}
+	return hours
 }
 
 func actionText(k actionKey, bytes uint64) string {

@@ -24,6 +24,13 @@ when it expects to clear it, and a wait past `by` is Mycelium's defect.
 `variant_advice` sits beside the hold whenever an authoring change would let
 idle machines take the job.
 
+`portability` reports `eligible_machines` out of `fleet_machines` under the
+project's placement policy. Each `blocked` entry names a `machine`, `cause`
+(`missing_variant` or `restrictive_pin`) and execution `targets`. A
+`placement` entry names the selector `field` and carries `unreasoned: true`
+when the selector has no reason. `idle: true` indicates a current opportunity
+observed by the planner.
+
 | Kind | Owner | Meaning and next step |
 | --- | --- | --- |
 | `starting` | mycelium | Placed; the launch is in flight. Wait. |
@@ -150,3 +157,8 @@ every piece settles and lists each distinct piece error.
 CPU) beside the job that waits while it sits idle, with that job's reason code
 and the idle hours. `opportunity: true` marks a slot the job could use after
 an authoring change; read that job's `variant_advice` for the change.
+
+`myce health --project PROJECT --json` reports each machine's
+`blocked_jobs` by cause and `idle_slot_hours.opportunity` for that project in
+the last 24 hours. Hours count planner observations once per slot within a
+project. Projects can have opportunities on the same slot.

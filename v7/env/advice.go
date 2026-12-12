@@ -1,6 +1,7 @@
 package env
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -196,7 +197,7 @@ func fits(m contract.MachineView, v contract.Variant, s contract.Spec) (bool, st
 		return false, "machine is off: " + m.Off
 	case m.Silent:
 		return false, "machine missed its check-ins"
-	case len(s.AllowedMachines) > 0 && !slices.Contains(s.AllowedMachines, m.ID) || slices.Contains(s.ExcludedMachines, m.ID):
+	case outsideAllowList(s, m.ID) || slices.Contains(s.ExcludedMachines, m.ID):
 		return false, "excluded by the job's machine list"
 	case v.MinHostBytes > m.Inventory.RAMBytes:
 		return false, fmt.Sprintf("needs %.1f GB RAM; machine has %.1f", gbOf(v.MinHostBytes), gbOf(m.Inventory.RAMBytes))
@@ -227,6 +228,154 @@ func fits(m contract.MachineView, v contract.Variant, s contract.Spec) (bool, st
 }
 
 func gbOf(b uint64) float64 { return float64(b) / (1 << 30) }
+
+func outsideAllowList(s contract.Spec, machine string) bool {
+	return len(s.AllowedMachines) > 0 && !slices.Contains(s.AllowedMachines, machine)
+}
+
+// JobPortability is the small coverage summary in submit and job status.
+// It uses resolve's static eligibility checks. Only the planner's observation
+// of an authoring opportunity can add the idle marker.
+func JobPortability(j contract.Job, variants []contract.Variant, x *contract.Extension, view contract.View) *contract.JobPortability {
+	s := j.Spec
+	if len(view.Machines) == 0 || len(s.Run.Command) == 0 && s.Execution == nil && s.Extension == "" && s.ExtensionDigest == "" {
+		return nil
+	}
+	if len(variants) == 0 {
+		variants, _ = Variants(s, x)
+		if len(variants) == 0 {
+			return nil
+		}
+	}
+	// Try the submitted variants without the machine or device selectors.
+	// A target selector is applied at compilation, so remove it there too.
+	unpinned := s
+	unpinned.AllowedMachines, unpinned.ExcludedMachines = nil, nil
+	unpinned.RequirementReasons = nil
+	var unfiltered []contract.Variant
+	if len(s.Targets) > 0 {
+		unpinned.Targets = nil
+		unfiltered, _ = Variants(unpinned, x)
+	}
+	allow, restricted := view.Policy.Allow[s.Project]
+	report := &contract.JobPortability{}
+	for _, m := range view.Machines {
+		if restricted && !slices.Contains(allow, m.ID) {
+			continue
+		}
+		report.FleetMachines++
+		// Count registered coverage independently of whether the worker is
+		// online at this instant.
+		available := m.Fresh && m.Off == "" && !m.Silent
+		m.Off, m.Silent = "", false
+		if slices.ContainsFunc(variants, func(v contract.Variant) bool {
+			ok, _ := fits(m, v, s)
+			return ok
+		}) {
+			report.EligibleMachines++
+			continue
+		}
+		if block := portabilityBlock(m, s, unpinned, variants, unfiltered); block != nil {
+			block.Idle = available && hasIdleOpportunity(j, m.ID, view.Plan)
+			report.Blocked = append(report.Blocked, *block)
+		}
+	}
+	if len(report.Blocked) == 0 {
+		return nil
+	}
+	slices.SortFunc(report.Blocked, func(a, b contract.PortabilityBlock) int { return cmp.Compare(a.Machine, b.Machine) })
+	return report
+}
+
+func fittingTargets(m contract.MachineView, variants []contract.Variant, s contract.Spec) []contract.ExecutionTarget {
+	var targets []contract.ExecutionTarget
+	for _, v := range variants {
+		if ok, _ := fits(m, v, s); ok {
+			targets = append(targets, concrete(v.Target, m))
+		}
+	}
+	return sortedTargets(targets)
+}
+
+func portabilityBlock(m contract.MachineView, s, unpinned contract.Spec, variants, unfiltered []contract.Variant) *contract.PortabilityBlock {
+	block := &contract.PortabilityBlock{Machine: m.ID, Cause: contract.CapacityPin}
+	add := func(field string) {
+		block.Placement = append(block.Placement, contract.PortabilityPlacement{Field: field, Unreasoned: !s.HasPlacementReason(field)})
+	}
+	if outsideAllowList(s, m.ID) {
+		add("allowed_machines")
+	}
+	if slices.Contains(s.ExcludedMachines, m.ID) {
+		add("excluded_machines")
+	}
+	// Keep the device pin when checking what removing the machine lists
+	// alone would allow.
+	machineRelaxed := unpinned
+	machineRelaxed.RequirementReasons = s.RequirementReasons
+	targets := fittingTargets(m, variants, machineRelaxed)
+	if len(targets) == 0 {
+		targets = fittingTargets(m, variants, unpinned)
+		if len(targets) > 0 {
+			add("device")
+		}
+	}
+	if len(targets) == 0 {
+		targets = fittingTargets(m, unfiltered, machineRelaxed)
+		if len(targets) > 0 {
+			add("targets")
+		} else if targets = fittingTargets(m, unfiltered, unpinned); len(targets) > 0 {
+			add("targets")
+			add("device")
+		}
+	}
+	if len(targets) > 0 {
+		block.Targets = targets
+		return block
+	}
+	if slices.ContainsFunc(variants, func(v contract.Variant) bool {
+		return offers(m, v.Target) && v.AllowsNodeTarget(concrete(v.Target, m))
+	}) {
+		return nil // an existing variant is vetoed by another requirement
+	}
+	for _, lane := range m.Inventory.ExecutionLanes() {
+		if !slices.ContainsFunc(variants, lane.Allows) {
+			continue
+		}
+		for _, platform := range lane.Kind.Platforms {
+			targets = append(targets, contract.ExecutionTarget{OS: lane.Kind.OS, Arch: lane.Kind.Arch, Platform: platform})
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	block.Cause, block.Targets = contract.CapacityVariant, sortedTargets(targets)
+	return block
+}
+
+func sortedTargets(targets []contract.ExecutionTarget) []contract.ExecutionTarget {
+	slices.SortFunc(targets, func(a, b contract.ExecutionTarget) int {
+		return cmp.Or(cmp.Compare(a.OS, b.OS), cmp.Compare(a.Arch, b.Arch), cmp.Compare(a.Platform, b.Platform))
+	})
+	return slices.Compact(targets)
+}
+
+func hasIdleOpportunity(j contract.Job, machine string, plan contract.Plan) bool {
+	if j.State != contract.StateQueued {
+		return false
+	}
+	for _, slot := range plan.Idle {
+		if slot.Machine != machine || !slot.Opportunity {
+			continue
+		}
+		for _, a := range plan.Capacity {
+			if a.Machine == machine && slices.Contains(a.Slots, slot.Slot) &&
+				(a.Job == j.ID || j.FanOut != nil && slices.Contains(j.FanOut.Children, a.Job)) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // ---- Portability ---------------------------------------------------------
 
