@@ -11,7 +11,7 @@ import (
 )
 
 // CopyDiskTree prepares the destination at its final size before copying data.
-// The allocator converts each file’s reserved bytes into physical blocks.
+// The allocator converts each file's reserved bytes into physical blocks.
 // If allocation is unsupported, the caller holds the remaining budget.
 func CopyDiskTree(ctx context.Context, dest string, source fs.FS, replacements map[string][]byte, allocate func(*os.File, int64) (bool, error)) error {
 	type copyFile struct {
@@ -98,6 +98,6 @@ func fillDiskFile(path string, reader io.Reader, size int64) error {
 	if err != nil {
 		return err
 	}
-	_, err = io.CopyN(f, reader, size)
+	_, err = io.CopyN(struct{ io.Writer }{f}, reader, size)
 	return errors.Join(err, f.Close())
 }
