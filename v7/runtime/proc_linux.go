@@ -140,10 +140,6 @@ func track() error {
 // the worker after supervisor exit, so collect them here. Wait4 gives an
 // exact end condition even when a fork races the process table scan.
 func reapOrphans(cooperative bool) {
-	sig := syscall.SIGKILL
-	if cooperative {
-		sig = syscall.SIGTERM
-	}
 	for {
 		pid, err := unix.Wait4(-1, nil, unix.WNOHANG, nil)
 		switch {
@@ -156,6 +152,10 @@ func reapOrphans(cooperative bool) {
 			time.Sleep(capPeriod)
 			continue
 		}
+		if cooperative {
+			waitForDeviceExit(newSessionGroup(os.Getpid(), nil))
+			continue // collect the exited children
+		}
 		// Wait4 found live children. Signal this generation together,
 		// then collect it before checking for newly inherited children.
 		// Only this loop reaps them, so the PIDs stay reserved.
@@ -167,7 +167,7 @@ func reapOrphans(cooperative bool) {
 		}
 		var children []int
 		for _, child := range table {
-			if child.ppid == os.Getpid() && !child.zombie && unix.Kill(child.pid, sig) == nil {
+			if child.ppid == os.Getpid() && !child.zombie && unix.Kill(child.pid, unix.SIGKILL) == nil {
 				children = append(children, child.pid)
 			}
 		}

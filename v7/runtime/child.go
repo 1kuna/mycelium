@@ -263,8 +263,12 @@ func supervise(path string) int {
 			return fault(err)
 		}
 	}
-	if err := track(); err != nil {
-		return fault(err)
+	// A cgroup survives the supervisor. Leave its teardown to the worker,
+	// which can reach even members hidden from a process table scan.
+	if !p.KernelGroup {
+		if err := track(); err != nil {
+			return fault(err)
+		}
 	}
 	if err := cmd.Start(); err != nil {
 		return fault(err)
@@ -339,7 +343,9 @@ func supervise(path string) int {
 		}
 	}
 	waitErr := cmd.Wait()
-	reapOrphans(p.hasDevice("xpu"))
+	if !p.KernelGroup {
+		reapOrphans(p.hasDevice("xpu"))
+	}
 	rec := exitRecord{Started: started}
 	if ended {
 		rec.Code, rec.Signaled, rec.Cause, rec.Fault = st.Code, st.Signaled, st.Cause, st.Fault
