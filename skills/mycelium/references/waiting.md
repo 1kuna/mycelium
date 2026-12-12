@@ -8,13 +8,17 @@ A field your queue doesn't return is unknown, not false.
 The [bound orchestrator thread](../t3-binding.md) gets one completion wake
 per submitted job; a job with pieces wakes it once, after its pieces settle.
 For interactive use, `myce wait JOB_A JOB_B` follows up to 256 jobs, and
-Python uses `client.wait(id)` or `client.wait_many([...])`. `--timeout` and
-interrupts stop watching only; the job keeps running. During a queue restart,
-the CLI and Python client print a retry notice and back off for up to two
-minutes. They retry reads, waits, keyed submissions and idempotent cancellation
-requests. Results resume from the received offset and verify size and SHA-256
-before publishing each file. If the queue reports a stall, read status before
-repeating the call. Reuse the same submission key after an unconfirmed submit.
+Python uses `client.wait(id)` or `client.wait_many([...])`. Waits back off
+through queue stalls, transport timeouts and restarts until a reply or the
+wait deadline. Keep the job running through a retry notice. `myce wait` exits
+0 on success, 1 on failure or cancellation, 2 on a usage or API error, 3 on
+`--timeout` and 4 on interruption. After a timeout or interruption, wait again
+with the same IDs.
+
+Other reads, keyed submissions and idempotent cancellations retry a queue
+restart for up to two minutes. Results resume from the received offset and
+verify size and SHA-256 before publication. Reuse the same submission key
+after an unconfirmed submit.
 
 ## Holds
 

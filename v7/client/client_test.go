@@ -103,6 +103,46 @@ func TestQueueStalledOnlyWhenProgressStops(t *testing.T) {
 	}
 }
 
+// A live queue that stops committing trips the progress watch. Wait must
+// keep the same revisions through recovery, even past a normal call's limit.
+func TestWaitRecoversAfterStall(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var calls atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/ping", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"queue_progress":{"releases":7,"waiting":2,"p99_ms":1}}`)
+	})
+	mux.HandleFunc(contract.RouteWait, func(w http.ResponseWriter, r *http.Request) {
+		var req contract.WaitRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.IDs) != 1 || req.IDs[0] != "job" || req.After["job"] != 7 {
+			t.Errorf("wait request: %+v, %v", req, err)
+		}
+		switch calls.Add(1) {
+		case 1:
+			select {
+			case <-r.Context().Done():
+			case <-ctx.Done():
+				t.Error("progress watch did not interrupt the stalled poll")
+			}
+		case 2:
+			http.Error(w, "request timed out", http.StatusRequestTimeout)
+		default:
+			fmt.Fprint(w, `{"jobs":[{"id":"job","revision":8,"state":"succeeded"}]}`)
+		}
+	})
+	c := testClient(t, mux)
+	var notice bytes.Buffer
+	c.retryOutput, c.retryWindow = &notice, time.Millisecond
+	reply, err := c.Wait(ctx, contract.WaitRequest{IDs: []string{"job"}, After: map[string]uint64{"job": 7}})
+	if err != nil || len(reply.Jobs) != 1 || reply.Jobs[0].State != contract.StateSucceeded || reply.Jobs[0].Revision != 8 {
+		t.Fatalf("wait after stall: %+v, %v", reply, err)
+	}
+	if calls.Load() != 3 || strings.Count(notice.String(), "\n") != 1 || !strings.Contains(notice.String(), "still waiting") {
+		t.Fatalf("%d requests, notice %q", calls.Load(), notice.String())
+	}
+}
+
 func TestUnreachableQueueHonorsRetryWindow(t *testing.T) {
 	srv := httptest.NewServer(http.NotFoundHandler())
 	url := srv.URL
@@ -117,6 +157,11 @@ func TestUnreachableQueueHonorsRetryWindow(t *testing.T) {
 	}
 	if elapsed := time.Since(started); elapsed < c.retryWindow || elapsed > time.Second {
 		t.Fatalf("retry took %s", elapsed)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*c.retryWindow)
+	defer cancel()
+	if _, err := c.Wait(ctx, contract.WaitRequest{IDs: []string{"x"}}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("wait should stop at the caller's deadline: %v", err)
 	}
 }
 

@@ -259,10 +259,11 @@ and routes receive generic unknown-command or unknown-route errors.
 ## Logs, ledger and waiting
 
 `myce logs JOB [--follow]` prints output. `myce wait JOB...` follows up to 256
-jobs and exits 0 on success; `--timeout` bounds watching, not the job. Calls
-have no fixed request timeout and fail with `queue_stalled` only when the
-queue stops making progress; reads, and submissions with the same key, are
-safe to repeat. `myce status JOB --history` prints retained execution history as JSON.
+jobs through queue stalls and restarts. It exits 0 on success, 1 on failure
+or cancellation, 2 on a usage or API error, 3 on `--timeout` and 4 on
+interruption. A timeout or interruption leaves the jobs running. Resume the
+wait with the same IDs. `myce status JOB --history` prints retained execution
+history as JSON.
 
 ## Containers
 

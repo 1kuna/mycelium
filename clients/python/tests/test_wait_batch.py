@@ -1,14 +1,47 @@
 """Consumer batching and mixed-version wait journeys with an injected clock."""
+import io
 import json
 import unittest
+from contextlib import redirect_stderr
 from urllib.error import HTTPError
 from urllib.parse import quote, unquote
 
-from mycelium import Client
+from mycelium import Client, QueueStalledError
 from test_adaptive import Clock, Reply
 
 
 class BatchWaitTests(unittest.TestCase):
+    def test_wait_recovers_past_the_request_retry_window(self):
+        client = Client(token="fixture")
+        clock = client._clock = Clock()
+        client._jitter = lambda: 0
+        polls, reads = [], []
+        job = {"id": "job", "state": "failed", "reason": "command exited", "revision": 2}
+
+        def respond(request, **kwargs):
+            if request.selector == "/api/wait":
+                after = json.loads(request.data)["after"]
+                polls.append(after)
+                if not after:
+                    return Reply({"jobs": [{"id": "job", "state": "running", "revision": 1}]})
+                if len(polls) == 2:
+                    raise TimeoutError("wait response timed out")
+                if clock.now < 125:
+                    self.assertEqual(after, {"job": 1})
+                    raise ConnectionRefusedError()
+                return Reply({"jobs": [job]})
+            reads.append(request.selector)
+            if len(reads) == 1:
+                raise QueueStalledError("GET", request.selector, 7, 4)
+            return Reply(job)
+
+        client._urlopen = respond
+        with redirect_stderr(io.StringIO()) as notice:
+            self.assertEqual(client.wait("job", timeout=180), job)
+        self.assertEqual(reads, ["/api/jobs/job?view=wait"] * 2)
+        self.assertEqual(clock.sleeps[:5], [1, 2, 4, 8, 10])
+        self.assertEqual(notice.getvalue().count("still waiting"), 1)
+
     def test_single_and_many_unchanged_jobs_use_one_wait(self):
         for ids in (["job-0"], ["job/one"], [f"job-{n}" for n in range(12)]):
             with self.subTest(ids=ids):
