@@ -25,13 +25,16 @@ func preferIsolatedRoutes(routes []*route) []*route {
 // prewarm requests the best cold route. One outstanding recipe per worker
 // keeps builders serial.
 func (p *pass) prewarm(j *job, cold []*route) *route {
-	var shared, available []*route
+	var shared, available, openings []*route
 	for _, r := range cold {
 		if !p.canChoosePreparation(r) {
 			continue
 		}
 		selected := p.out.Prewarm[r.m.v.ID]
 		available = append(available, r)
+		if j.v.Replica && r.fits && r.fence == nil {
+			openings = append(openings, r)
+		}
 		if r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding || selected != nil {
 			shared = append(shared, r)
 		}
@@ -41,6 +44,11 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 		r, _ = p.best(cold)
 	} else if common, _ := p.best(shared); common != nil && j.v.Refused[common.m.v.ID] == j.v.Refused[r.m.v.ID] {
 		r = common // share a build when doing so does not repeat a failed route
+	}
+	// An earlier copy can already own the last opening beside a shared
+	// build. Prefer another worker that can prepare and hold this copy.
+	if len(openings) > 0 && (!r.fits || r.fence != nil) {
+		r, _ = p.best(openings)
 	}
 	m := r.m.v
 	state, ok := m.Environments[r.missing.Key]
