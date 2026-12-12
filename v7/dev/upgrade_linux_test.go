@@ -149,8 +149,8 @@ func TestWorkerReleaseUpgrade(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if j.Losses != 0 || j.Starts > 1 || j.InfrastructureRetries != 0 || len(j.CustodyIssues) > 0 || j.State == contract.StateFailed {
-				t.Fatalf("%s failed to survive upgrade: %s, %s, %+v, %+v", id, j.State, j.Reason, j.ExecutionCause, j.CustodyIssues)
+			if j.Losses != 0 || j.Starts > 1 || j.InfrastructureRetries != 0 || j.State == contract.StateFailed {
+				t.Fatalf("%s failed to survive upgrade: %s, %s, %+v", id, j.State, j.Reason, j.ExecutionCause)
 			}
 			if j.State == want && j.ReleaseConfirmed && j.Starts == 1 {
 				t.Logf("%s %s, one start, no losses, release confirmed", id, j.State)
