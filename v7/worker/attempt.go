@@ -220,13 +220,13 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contra
 	if a.launch.Variant.UsesIsolatedImages() || a.launch.Variant.UsesWheelImages() || req.Recipe.IsolatedImage() || req.Recipe.LockedWheels() {
 		views := environmentViewsRoot(a.dirs)
 		if err := removeAttemptTree(views); err != nil {
-			return contract.Activation{}, err
+			reason := "the worker could not clear the previous environment view"
+			return contract.Activation{ViewReason: reason}, env.LaunchFallbackFailure(err, reason, req.ViewFailed)
 		}
 		if runtime.GOOS == "linux" {
-			req.ImageCopyRoot = w.imageCopyRoot(a.dirs.Root)
-			if err := removeAttemptTree(req.ImageCopyRoot); err != nil {
-				return contract.Activation{}, err
-			}
+			root := w.imageCopyRoot(a.dirs.Root)
+			req.ImageCopyRoot = root
+			req.ResetImageCopies = sync.OnceValue(func() error { return removeAttemptTree(root) })
 		}
 		req.ViewRoot = filepath.Join(views, "main")
 		req.RecordPublicEnvironment = func(key string) error {
@@ -360,10 +360,10 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	err = writeRecord(w.cfg.Node.StateRoot, a.rec)
 	w.mu.Unlock()
 	if err != nil {
-		return w.refuse(a, causeOf(err, "custody_unwritable"), err)
+		return w.refuseViewFallback(a, "the worker could not record the environment view fallback", err)
 	}
 	if err := environmentViewsIdle(w.cfg.Runner, a.dirs.Root); err != nil {
-		return w.refuse(a, unavailableLaunchView(reason), err)
+		return w.refuseViewFallback(a, "the worker could not verify that the previous environment view is idle", err)
 	}
 	fmt.Fprintf(a.spool, "environment: %s; retrying launch preparation\n", reason)
 	result, _ = w.prepareAndStart(a, st, staged, staging, wd, devices, reason)
@@ -433,8 +433,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		if err != nil {
 			if errors.Is(err, contract.ErrPublicViewUnavailable) {
 				reason := cmp.Or(fallbackReason, env.WheelImageReason(err))
-				w.withdrawWheelViews(reason)
-				return w.refuse(a, unavailableLaunchView(reason), err), nil
+				return w.refuseViewFallback(a, reason, err), nil
 			}
 			cause := causeOf(err, contract.CauseEnvironmentBuildFailed)
 			if l.CheckOnly && errors.Is(err, env.ErrQualification) && a.launchCtx.Err() == nil {
@@ -530,6 +529,9 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	proc, err := w.cfg.Runner.Start(context.WithoutCancel(a.ctx), spec)
 	w.startMu.Unlock()
 	if err != nil {
+		if errors.Is(err, contract.ErrImageCopyUnavailable) {
+			return w.refuseViewFallback(a, env.ImageCopyUnavailableReason, err), nil
+		}
 		if errors.Is(err, contract.ErrPublicViewUnavailable) {
 			w.mu.Lock()
 			unrecorded := a.rec.Custody == nil
@@ -538,8 +540,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 				return nil, err
 			}
 			reason := cmp.Or(fallbackReason, env.WheelImageReason(err))
-			w.withdrawWheelViews(reason)
-			return w.refuse(a, unavailableLaunchView(reason), err), nil
+			return w.refuseViewFallback(a, reason, err), nil
 		}
 		return w.refuse(a, causeOf(err, "launch_failed"), err), nil
 	}
@@ -567,8 +568,9 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	return nil, nil
 }
 
-func unavailableLaunchView(reason string) *contract.Cause {
-	return &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentNotReady, Reason: reason}
+func (w *worker) refuseViewFallback(a *attempt, reason string, err error) *contract.AttemptResult {
+	failure := env.LaunchFallbackFailure(err, reason, w.withdrawWheelViews)
+	return w.refuse(a, causeOf(failure, contract.CauseEnvironmentNotReady), failure)
 }
 
 // checked ends an extension check job (Launch.CheckOnly) with the check's

@@ -331,7 +331,7 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		if err = c.command(ctx, r, &act, logs); err == nil {
 			err = c.setup(ctx, r, act, logs)
 			if err == nil && r.Check {
-				if err = c.qualify(ctx, r, act, logs); err != nil {
+				if err = c.qualify(ctx, r, act, logs); err != nil && !errors.Is(err, contract.ErrImageCopyUnavailable) {
 					err = fmt.Errorf("%w: %w", ErrQualification, err)
 				}
 			}
@@ -339,6 +339,10 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 				errors.Is(err, contract.ErrPublicViewUnavailable)
 		}
 		if err != nil {
+			if errors.Is(err, contract.ErrImageCopyUnavailable) {
+				act.ViewReason = cmp.Or(act.ViewReason, ImageCopyUnavailableReason)
+				err = LaunchFallbackFailure(err, ImageCopyUnavailableReason, r.ViewFailed)
+			}
 			act.CloseViews()
 			if viewStartFailed {
 				return contract.Activation{View: act.View, ViewReason: act.ViewReason,
@@ -554,6 +558,9 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 	}
 	var output installerOutput
 	if _, err := c.exec(ctx, argv, cache, env, nil, nil, true, r.OOMScoreAdj, 0, &output, custody, &act, r.ViewRoot, contract.OverlaySetup); err != nil {
+		if errors.Is(err, contract.ErrImageCopyUnavailable) {
+			return err
+		}
 		return installerFailure(act.Key, err, output, installerLock{}, nil)
 	}
 	rec, _ := json.Marshal(map[string]any{"argv": argv, "at": time.Now().UTC()})
@@ -1092,7 +1099,7 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 		return fmt.Errorf("qualification check failed on this machine: %s", cmp.Or(ch.Failed, "see the earlier check's log"))
 	}
 	fail := func(err error) error {
-		if ctx.Err() == nil && !errors.Is(err, contract.ErrPublicViewUnavailable) {
+		if ctx.Err() == nil && !errors.Is(err, contract.ErrPublicViewUnavailable) && !errors.Is(err, contract.ErrImageCopyUnavailable) {
 			rec, _ := json.Marshal(check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint, At: time.Now().UTC(), Failed: err.Error()})
 			if os.MkdirAll(filepath.Dir(failed), 0700) == nil {
 				_ = writeFile(failed, rec)

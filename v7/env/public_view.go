@@ -218,6 +218,22 @@ func (c *Cache) privateView(ctx context.Context, source string, req contract.Env
 	return act, nil
 }
 
+// LaunchFallbackFailure reports an infrastructure failure at the fallback
+// boundary. The public reason also withdraws the worker's view capability.
+func LaunchFallbackFailure(err error, reason string, withdraw func(string)) error {
+	if err == nil {
+		return nil
+	}
+	if withdraw != nil {
+		withdraw(reason)
+	}
+	return &contract.CauseError{Cause: contract.Cause{
+		Operation: "environment", Class: "host", Code: contract.CauseEnvironmentNotReady, Reason: reason,
+	}, Err: err}
+}
+
+const ImageCopyUnavailableReason = "the worker could not verify access to the protected environment copy"
+
 // An authored wheel lock cannot go through the ordinary installer. Keep the
 // launch copy under the existing cache mask throughout copying and execution.
 func (c *Cache) copyLaunchImage(ctx context.Context, source string, req contract.EnvRequest, m marker) (_ contract.Activation, err error) {
@@ -225,21 +241,21 @@ func (c *Cache) copyLaunchImage(ctx context.Context, source string, req contract
 		return contract.Activation{}, err
 	}
 	defer func() {
-		if err != nil {
-			err = &contract.CauseError{Cause: contract.Cause{
-				Operation: "environment", Class: "host", Code: contract.CauseEnvironmentNotReady,
-				Reason: "the worker could not prepare a protected environment copy",
-			}, Err: err}
-		}
+		err = LaunchFallbackFailure(err, "the worker could not prepare a protected environment copy", req.ViewFailed)
 	}()
 	parent := filepath.Join(ProjectWheelCache(filepath.Dir(c.root)), contract.ImageCopiesDir)
 	if req.ImageCopyRoot == "" || filepath.Dir(req.ImageCopyRoot) != parent {
 		return contract.Activation{}, errors.New("the worker has no protected location for an environment copy")
 	}
-	if c.sweep != nil {
-		if err := os.MkdirAll(parent, 0700); err != nil {
-			return contract.Activation{}, err
+	if err := ensureCopyDirectory(parent); err != nil {
+		return contract.Activation{}, err
+	}
+	if req.ResetImageCopies != nil {
+		if err := req.ResetImageCopies(); err != nil {
+			return contract.Activation{}, fmt.Errorf("clear previous environment copies: %w", err)
 		}
+	}
+	if c.sweep != nil {
 		block, err := localfs.AllocationBlockSize(parent)
 		if err != nil {
 			return contract.Activation{}, err
@@ -254,7 +270,7 @@ func (c *Cache) copyLaunchImage(ctx context.Context, source string, req contract
 		}
 		defer release()
 	}
-	if err := os.MkdirAll(req.ImageCopyRoot, 0700); err != nil {
+	if err := ensureCopyDirectory(req.ImageCopyRoot); err != nil {
 		return contract.Activation{}, err
 	}
 	dest := filepath.Join(req.ImageCopyRoot, filepath.Base(req.ViewRoot))
@@ -275,6 +291,20 @@ func (c *Cache) copyLaunchImage(ctx context.Context, source string, req contract
 	act := activation(dest, m)
 	act.ImageCopies = []string{dest}
 	return act, ctx.Err()
+}
+
+func ensureCopyDirectory(dir string) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("protected environment copy directory is not a real directory: %s", dir)
+	}
+	return nil
 }
 
 func launchCopyBytes(ctx context.Context, source string, block uint64) (uint64, error) {

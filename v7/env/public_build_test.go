@@ -3,6 +3,7 @@ package env
 import (
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -793,6 +794,10 @@ func TestColdWheelImageJournalsOnlyTheBuildBeforeLaunchFallback(t *testing.T) {
 		return nil
 	}
 	req.ViewFailed = func(string) { events = append(events, "withdraw") }
+	req.ResetImageCopies = func() error {
+		events = append(events, "clear previous copies")
+		return nil
+	}
 	installerError := errors.New("installer failed")
 	var buildError error
 	runner := &stepRunner{install: func(s contract.ProcessSpec) error {
@@ -825,7 +830,7 @@ func TestColdWheelImageJournalsOnlyTheBuildBeforeLaunchFallback(t *testing.T) {
 	}
 	events, buildError = nil, nil
 	act, err := cache.public.preparePublic(t.Context(), req)
-	if err != nil || len(act.ImageCopies) != 1 || !slices.Equal(events, []string{"journal", "install", "view", "withdraw"}) {
+	if err != nil || len(act.ImageCopies) != 1 || !slices.Equal(events, []string{"journal", "install", "view", "withdraw", "clear previous copies"}) {
 		t.Fatalf("successful build and fallback produced %+v, events %v and error %v", act, events, err)
 	}
 	defer cache.Release(act.Key)
@@ -842,6 +847,7 @@ func (*wheelSupportRunner) ProtectsWheelImages() bool { return true }
 type lateViewStepRunner struct {
 	wheelSupportRunner
 	failStep string
+	failCopy bool
 }
 
 func (*lateViewStepRunner) PrepareOverlay(context.Context, *contract.EnvironmentOverlay, string, string) error {
@@ -849,6 +855,9 @@ func (*lateViewStepRunner) PrepareOverlay(context.Context, *contract.Environment
 }
 
 func (r *lateViewStepRunner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
+	if r.failCopy && s.Command[0] == r.failStep && len(s.ImageCopies) > 0 {
+		return nil, contract.ErrImageCopyUnavailable
+	}
 	if s.Command[0] == r.failStep && (s.EnvOverlay != nil || len(s.SidecarOverlays) != 0) {
 		return nil, fmt.Errorf("attach mount: %w", contract.ErrPublicViewUnavailable)
 	}
@@ -900,6 +909,17 @@ func TestLateViewFailureDuringExtensionPreparation(t *testing.T) {
 			}
 			defer c.Release(append(act.SidecarKeys, act.Key)...)
 			req.ForceImageCopy = true
+			req.ViewRoot = filepath.Join(t.TempDir(), "unavailable-copy")
+			var withdrawal string
+			req.ViewFailed = func(reason string) { withdrawal = reason }
+			runner.failCopy = true
+			_, err = c.Prepare(t.Context(), req)
+			var failure *contract.CauseError
+			if errors.Is(err, ErrQualification) || !errors.As(err, &failure) ||
+				failure.Cause.Code != contract.CauseEnvironmentNotReady || withdrawal == "" || withdrawal != failure.Cause.Reason {
+				t.Fatalf("unusable copy reported as a setup or check failure: %v, withdrawal %q", err, withdrawal)
+			}
+			runner.failCopy = false
 			req.ViewRoot = filepath.Join(t.TempDir(), "retry")
 			act, err = c.Prepare(t.Context(), req)
 			if err != nil || act.Overlay != nil || len(act.ImageCopies) != 1 {
@@ -937,34 +957,80 @@ func (s failedLaunchCopyReservation) Reserve(context.Context, string, uint64) (f
 }
 
 func TestLaunchCopyFailuresReportEnvironmentNotReady(t *testing.T) {
+	cleanupError := errors.New("could not remove the previous copy")
 	for _, tc := range []struct {
-		name          string
-		err           error
-		missingSource bool
+		name           string
+		err            error
+		reservationErr error
+		setup          func(*testing.T, string, *contract.EnvRequest)
 	}{
-		{name: "EIO", err: syscall.EIO},
-		{name: "reservation refused", err: &contract.CauseError{Cause: contract.Cause{Operation: "disk", Class: "storage_full"}, Err: files.ErrNoRoom}},
-		{name: "ENOSPC", err: syscall.ENOSPC},
-		{name: "source disappeared during copy", err: os.ErrNotExist, missingSource: true},
+		{name: "protected location verification", setup: func(t *testing.T, _ string, req *contract.EnvRequest) {
+			req.ImageCopyRoot = filepath.Join(t.TempDir(), "unprotected")
+		}},
+		{name: "symlinked copy directory", setup: func(t *testing.T, source string, req *contract.EnvRequest) {
+			if runtime.GOOS == "windows" {
+				t.Skip("requires Unix symlinks")
+			}
+			parent := filepath.Dir(req.ImageCopyRoot)
+			if err := os.MkdirAll(filepath.Dir(parent), 0700); err != nil {
+				t.Fatal(err)
+			}
+			outside := t.TempDir()
+			if err := os.Symlink(outside, parent); err != nil {
+				t.Fatal(err)
+			}
+			mustWrite(t, filepath.Join(source, "venv", "pyvenv.cfg"), nil, 0600)
+			mustWrite(t, filepath.Join(source, "venv", "bin", "python"), nil, 0700)
+			t.Cleanup(func() {
+				if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+					t.Errorf("copy wrote outside the protected cache: %v, %v", entries, err)
+				}
+			})
+		}},
+		{name: "directory preparation", setup: func(t *testing.T, _ string, req *contract.EnvRequest) {
+			mustWrite(t, filepath.Dir(req.ImageCopyRoot), nil, 0600)
+		}},
+		{name: "previous copy cleanup", err: cleanupError, setup: func(_ *testing.T, _ string, req *contract.EnvRequest) {
+			req.ResetImageCopies = func() error { return cleanupError }
+		}},
+		{name: "EIO", reservationErr: syscall.EIO},
+		{name: "reservation refused", reservationErr: &contract.CauseError{Cause: contract.Cause{Operation: "disk", Class: "storage_full"}, Err: files.ErrNoRoom}},
+		{name: "ENOSPC", reservationErr: syscall.ENOSPC},
+		{name: "source disappeared during copy", err: os.ErrNotExist, setup: func(t *testing.T, source string, _ *contract.EnvRequest) {
+			if err := os.Remove(source); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "copied Python environment is incomplete", err: os.ErrNotExist, setup: func(t *testing.T, source string, _ *contract.EnvRequest) {
+			mustWrite(t, filepath.Join(source, "package"), []byte("fixture"), 0600)
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			source := t.TempDir()
-			var sw contract.Sweeper = &failedLaunchCopyReservation{err: tc.err}
-			if tc.missingSource {
-				source = filepath.Join(source, "missing")
-				sw = nil
+			var sw contract.Sweeper
+			if tc.reservationErr != nil {
+				sw = &failedLaunchCopyReservation{err: tc.reservationErr}
 			}
 			c := newCacheAt(filepath.Join(root, "public"), sw, nil, contract.SystemClock{})
+			var withdrawal string
 			req := contract.EnvRequest{ViewRoot: filepath.Join(root, "view"),
-				ImageCopyRoot: filepath.Join(ProjectWheelCache(root), contract.ImageCopiesDir, "attempt")}
+				ImageCopyRoot: filepath.Join(ProjectWheelCache(root), contract.ImageCopiesDir, "attempt"),
+				ViewFailed:    func(reason string) { withdrawal = reason }}
+			if tc.setup != nil {
+				tc.setup(t, source, &req)
+			}
 			_, err := c.copyLaunchImage(t.Context(), source, req, marker{})
 			var failure *contract.CauseError
-			if !errors.Is(err, tc.err) || !errors.As(err, &failure) ||
+			want := cmp.Or(tc.err, tc.reservationErr)
+			if want != nil && !errors.Is(err, want) || !errors.As(err, &failure) ||
 				failure.Cause.Code != contract.CauseEnvironmentNotReady || failure.Cause.Class != "host" || failure.Cause.Reason == "" {
 				t.Fatalf("launch copy error = %v, cause = %+v", err, failure)
 			}
-			if _, err := os.Stat(filepath.Join(req.ImageCopyRoot, filepath.Base(req.ViewRoot))); !errors.Is(err, os.ErrNotExist) {
+			if withdrawal != failure.Cause.Reason {
+				t.Errorf("withdrawal = %q, want refusal reason %q", withdrawal, failure.Cause.Reason)
+			}
+			if _, err := os.Stat(filepath.Join(req.ImageCopyRoot, filepath.Base(req.ViewRoot))); !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 				t.Fatalf("failed launch copy left a destination: %v", err)
 			}
 		})

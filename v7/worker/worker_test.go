@@ -2608,6 +2608,63 @@ func TestRemoveReleasedAttemptWithVolatileWorkdir(t *testing.T) {
 
 type viewAndSidecarFallbackEnvs struct{ fakeEnvs }
 
+type forcedImageCopyEnvs struct{ contract.Environments }
+
+func (e forcedImageCopyEnvs) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	req.ForceImageCopy = true
+	return e.Environments.Prepare(ctx, req)
+}
+
+type isolatedImageFallbackRunner struct{ *fakeRunner }
+
+func (isolatedImageFallbackRunner) IsolatesBuilds() bool { return true }
+
+func TestUnusableCopyDirectoryWithdrawsWheelViews(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires the Linux protected copy location")
+	}
+	h := newHarness(t)
+	w := h.w
+	w.cfg.Node.CacheRoot = t.TempDir()
+	root := filepath.Join(w.cfg.Node.CacheRoot, "environments")
+	w.cfg.Envs = forcedImageCopyEnvs{env.NewWithProjectWheels(root, nil, isolatedImageFallbackRunner{h.runner}, nil)}
+	key := strings.Repeat("a", 64)
+	image := filepath.Join(env.PublicImageRoot(root), key)
+	if err := os.MkdirAll(image, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(image, ".myce-env.json"), fmt.Appendf(nil, `{"key":%q,"isolated_build":true,"wheel_records_checked":true}`, key), 0600); err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Join(env.ProjectWheelCache(root), contract.ImageCopiesDir)
+	if err := os.MkdirAll(filepath.Dir(parent), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(parent, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	w.setWheelViewsProven(true)
+	if inv := w.checkin().Inventory; inv == nil || !inv.WheelImages {
+		t.Fatalf("initial inventory = %+v", inv)
+	}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.WorkerData, l.CacheOnly = contract.WorkerDataEphemeral, true
+		l.Variant.Environment = &contract.EnvironmentRecipe{Key: key, ImageKey: key, LockFile: "requirements.txt", Python: "3.12",
+			Files: map[string][]byte{"requirements.txt": []byte("fixture==1 --hash=sha256:" + strings.Repeat("a", 64) + "\n")}}
+	})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRefused), false)
+	h.cycle()
+	r, _ := h.report(ref1)
+	w.mu.Lock()
+	inv := w.inventory
+	w.mu.Unlock()
+	if r.Cause == nil || r.Cause.Code != contract.CauseEnvironmentNotReady || r.Cause.Class != "host" ||
+		r.Cause.Reason == "" || inv.WheelImages || inv.WheelImageViewFailure != r.Cause.Reason || h.runner.count() != 0 {
+		t.Fatalf("copy location failure: cause = %+v, wheel views = %v, withdrawal = %q", r.Cause, inv.WheelImages, inv.WheelImageViewFailure)
+	}
+}
+
 type lateLaunchViewEnvs struct {
 	fakeEnvs
 	preparationError bool
@@ -2644,9 +2701,11 @@ func (e lateLaunchViewEnvs) Prepare(_ context.Context, req contract.EnvRequest) 
 
 type lateLaunchViewRunner struct {
 	*fakeRunner
-	recorded bool
-	err      error
+	recorded              bool
+	err, idleErr, copyErr error
 }
+
+func (r lateLaunchViewRunner) OverlayViewsIdle(string) error { return r.idleErr }
 
 func (r lateLaunchViewRunner) Start(ctx context.Context, spec contract.ProcessSpec) (contract.Process, error) {
 	if spec.EnvOverlay != nil || len(spec.SidecarOverlays) > 0 {
@@ -2660,6 +2719,9 @@ func (r lateLaunchViewRunner) Start(ctx context.Context, spec contract.ProcessSp
 		}
 		return nil, fmt.Errorf("attach mount: %w", contract.ErrPublicViewUnavailable)
 	}
+	if len(spec.ImageCopies) > 0 && r.copyErr != nil {
+		return nil, r.copyErr
+	}
 	return r.fakeRunner.Start(ctx, spec)
 }
 
@@ -2667,16 +2729,18 @@ func TestLaunchRetriesLateViewFailureWithCopy(t *testing.T) {
 	for _, tc := range []struct {
 		name                    string
 		prep, sidecar, recorded bool
-		err                     error
+		err, idleErr, copyErr   error
 	}{
 		{name: "main"}, {name: "sidecar", sidecar: true}, {name: "preparation", prep: true},
 		{name: "unrelated start error", err: errors.New("failed to start")},
 		{name: "custody already recorded", recorded: true},
+		{name: "previous view is not idle", idleErr: errors.New("view lease held")},
+		{name: "copy cannot be protected", copyErr: contract.ErrImageCopyUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
 			h.w.cfg.Envs = lateLaunchViewEnvs{preparationError: tc.prep, sidecarOnly: tc.sidecar}
-			h.w.cfg.Runner = lateLaunchViewRunner{fakeRunner: h.runner, recorded: tc.recorded, err: tc.err}
+			h.w.cfg.Runner = lateLaunchViewRunner{fakeRunner: h.runner, recorded: tc.recorded, err: tc.err, idleErr: tc.idleErr, copyErr: tc.copyErr}
 			h.w.setWheelViewsProven(true)
 			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
 				l.WorkerData = contract.WorkerDataEphemeral
@@ -2690,17 +2754,26 @@ func TestLaunchRetriesLateViewFailureWithCopy(t *testing.T) {
 			})}})
 			h.cycle()
 			h.until(func() bool { return h.phase(ref1, contract.PhaseRunning)() || h.phase(ref1, contract.PhaseRefused)() }, false)
-			if tc.recorded || tc.err != nil {
+			if tc.recorded || tc.err != nil || tc.idleErr != nil || tc.copyErr != nil {
 				if h.runner.count() != 0 || !h.phase(ref1, contract.PhaseRefused)() {
 					t.Fatal("retried a start error without pre-custody view failure")
 				}
-				want := "launch_failed"
-				if tc.recorded {
-					want = contract.CauseEnvironmentNotReady
+				want := contract.CauseEnvironmentNotReady
+				if tc.err != nil {
+					want = "launch_failed"
 				}
 				h.cycle()
-				if r, _ := h.report(ref1); r.Cause == nil || r.Cause.Code != want {
+				r, _ := h.report(ref1)
+				if r.Cause == nil || r.Cause.Code != want {
 					t.Fatalf("start refusal cause = %+v, want %s", r.Cause, want)
+				}
+				if want == contract.CauseEnvironmentNotReady {
+					h.w.mu.Lock()
+					inv := h.w.inventory
+					h.w.mu.Unlock()
+					if inv.WheelImages || inv.WheelImageViewFailure == "" || inv.WheelImageViewFailure != r.Cause.Reason {
+						t.Fatalf("fallback verification failure did not withdraw views: %+v", inv)
+					}
 				}
 				return
 			}

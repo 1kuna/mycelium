@@ -462,8 +462,9 @@ type EnvRequest struct {
 	Isolation               string                 // confinement used for the optional environment view
 	ViewRoot                string                 // try a copy-on-write activation here for an ephemeral attempt
 	ViewLeaseRoot           string                 // attempt directory held against crash cleanup while a view is open
-	ViewFailed              func(reason string)    // report a host failure creating a launch view
+	ViewFailed              func(reason string)    // report a host failure preparing a view or fallback copy
 	ImageCopyRoot           string                 // attempt's directory within the masked project wheel cache
+	ResetImageCopies        func() error           // clear previous copies once before the first replacement
 	ForceImageCopy          bool                   // retry a launch whose prepared overlay could not attach
 	RecordPublicEnvironment func(key string) error // journal retention before writing shared artifacts
 	RecordReusedImageView   func(key string) error // journal a view of an existing image during preparation

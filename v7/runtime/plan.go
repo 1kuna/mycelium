@@ -285,7 +285,7 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 	}
 	pol.Hide = compact(append(hideTargets(canonicalAll(compact(hidden)), canonicalAll(own)), canonicalAll(compact(cfg.Credentials))...))
 	if len(s.ImageCopies) > 0 && (cfg.PrivateWheelCache == "" || s.IsolatedBuild) {
-		return nil, fmt.Errorf("runtime: environment copies require a protected wheel cache")
+		return nil, fmt.Errorf("%w: runtime has no protected wheel cache for the launch", contract.ErrImageCopyUnavailable)
 	}
 	if cfg.PrivateWheelCache != "" {
 		cache := canonical(cfg.PrivateWheelCache)
@@ -294,7 +294,14 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 			path = canonical(path)
 			rel, err := filepath.Rel(copies, path)
 			if err != nil || !filepath.IsLocal(rel) || filepath.Dir(rel) == "." || filepath.Dir(filepath.Dir(rel)) != "." {
-				return nil, fmt.Errorf("runtime: invalid environment copy path")
+				return nil, fmt.Errorf("%w: invalid environment copy path", contract.ErrImageCopyUnavailable)
+			}
+			info, err := os.Stat(path)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %w", contract.ErrImageCopyUnavailable, err)
+			}
+			if !info.IsDir() {
+				return nil, fmt.Errorf("%w: environment copy is not a directory", contract.ErrImageCopyUnavailable)
 			}
 			pol.ImageCopies = append(pol.ImageCopies, path)
 		}

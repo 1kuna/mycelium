@@ -374,6 +374,32 @@ while true; do sleep 0.05; done
 	}
 }
 
+func TestProtectedCopyVerificationRefusesLaunch(t *testing.T) {
+	cache := t.TempDir()
+	copy := filepath.Join(cache, contract.ImageCopiesDir, "attempt", "main")
+	s := spec(t, "true")
+	s.ImageCopies = []string{copy}
+	plan := func(cache string) (*plan, error) {
+		return buildPlan(s, Config{PrivateWheelCache: cache}, "/bin/sh", func(bool) bool { return false })
+	}
+	if _, err := plan(""); !errors.Is(err, contract.ErrImageCopyUnavailable) {
+		t.Fatalf("missing cache mask: %v", err)
+	}
+	if _, err := plan(cache); !errors.Is(err, contract.ErrImageCopyUnavailable) || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing copy: %v", err)
+	}
+	if err := os.MkdirAll(copy, 0700); err != nil {
+		t.Fatal(err)
+	}
+	p, err := plan(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := (linuxHost{enforcer: "landlock"}).admit(p); !errors.Is(err, contract.ErrImageCopyUnavailable) {
+		t.Fatalf("missing bubblewrap: %v", err)
+	}
+}
+
 func TestProjectWheelOverlayMasksCacheBeforeBindingSelectedImage(t *testing.T) {
 	cache := t.TempDir()
 	image := filepath.Join(cache, "images", "selected")

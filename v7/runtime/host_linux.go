@@ -113,12 +113,12 @@ func (h linuxHost) admit(p *plan) error {
 	switch {
 	case p.Policy.IsolatedBuild && h.enforcer != "bwrap":
 		return fmt.Errorf("runtime: isolated environment builds require bubblewrap")
+	case len(p.Policy.ImageCopies) > 0 && (h.enforcer != "bwrap" || p.Policy.PrivateWheelCache == ""):
+		return fmt.Errorf("%w: runtime requires bubblewrap to protect the copy", contract.ErrImageCopyUnavailable)
 	case h.enforcer == "":
 		return fmt.Errorf("runtime: this host has no kernel boundary for the token file: install bubblewrap or enable Landlock")
 	case p.Overlay != nil && h.enforcer != "bwrap":
 		return fmt.Errorf("runtime: environment overlay requires bubblewrap")
-	case len(p.Policy.ImageCopies) > 0 && (h.enforcer != "bwrap" || p.Policy.PrivateWheelCache == ""):
-		return fmt.Errorf("runtime: protected environment copies require bubblewrap")
 	case h.enforcer != "bwrap" && len(p.Policy.ReadOnly) > 0:
 		return fmt.Errorf("runtime: a read-only worker cache requires bubblewrap")
 	case h.enforcer == "landlock" && p.Policy.Sandbox && !p.Policy.Network && len(p.Policy.Ports) > 0:
