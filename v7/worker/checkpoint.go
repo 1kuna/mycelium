@@ -41,9 +41,11 @@ func (w *worker) restore(a *attempt) (uint64, error) {
 	for _, ref := range cp.Files {
 		total += uint64(max(ref.SizeBytes, 0))
 	}
-	if err := w.cfg.Sweeper.Need(a.launchCtx, a.dirs.Checkpoint, total); err != nil {
+	hold, err := w.cfg.Sweeper.Need(a.launchCtx, a.dirs.Checkpoint, total)
+	if err != nil {
 		return 0, err
 	}
+	defer hold.Release()
 	return total, a.pub.Restore(a.launchCtx, a.launch)
 }
 

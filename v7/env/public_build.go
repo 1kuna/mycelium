@@ -186,9 +186,11 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 			return contract.Activation{}, err
 		}
 		if req.Recipe.LockedWheels() && c.sweep != nil {
-			if err := c.sweep.Need(ctx, c.root, c.measuredBytes(key)); err != nil {
+			hold, err := c.sweep.Need(ctx, c.root, c.measuredBytes(key))
+			if err != nil {
 				return contract.Activation{}, err
 			}
+			defer hold.Release()
 		}
 		if req.Recipe.IsolatedImage() {
 			m, err = c.buildIsolated(ctx, req, logs)

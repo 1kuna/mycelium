@@ -472,9 +472,9 @@ func TestIsolatedBuildHoldsDiskHeadroomDuringInstaller(t *testing.T) {
 		aboveFloor := free - files.Floor(total)
 		// The backing file has already been charged to free space. Leave
 		// enough for the pending copy and confirm another write fits.
-		fitsErr = sweep.Need(t.Context(), root, aboveFloor-3*staging/2)
+		fitsErr = files.CheckHeadroom(t.Context(), sweep, root, aboveFloor-3*staging/2)
 		competing = aboveFloor - staging/2
-		probeErr = sweep.Need(t.Context(), root, competing)
+		probeErr = files.CheckHeadroom(t.Context(), sweep, root, competing)
 	}}, io.Discard)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("build fixture did not reach the installer: %v", err)
@@ -485,7 +485,7 @@ func TestIsolatedBuildHoldsDiskHeadroomDuringInstaller(t *testing.T) {
 	if fitsErr != nil {
 		t.Fatalf("competing admission with room for the pending copy was refused: %v", fitsErr)
 	}
-	if err := sweep.Need(t.Context(), root, competing); err != nil {
+	if err := files.CheckHeadroom(t.Context(), sweep, root, competing); err != nil {
 		t.Fatalf("canceled build did not release the headroom: %v", err)
 	}
 }

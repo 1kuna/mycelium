@@ -18,12 +18,12 @@ import (
 // The installer may write only on the bounded volume. Account for the
 // backing file before mounting it so installer writes cannot consume new
 // space on the worker volume between disk samples.
-func mountBuildVolume(ctx context.Context, stage string, bytes uint64, allocated func()) (string, error) {
+func mountBuildVolume(ctx context.Context, stage string, bytes uint64, hold contract.DiskReservation) (string, error) {
 	work := filepath.Join(stage, "work")
 	if err := os.MkdirAll(work, 0700); err != nil {
 		return "", err
 	}
-	if err := createBuildVolume(ctx, stage, work, bytes, allocated); err != nil {
+	if err := createBuildVolume(ctx, stage, work, bytes, hold); err != nil {
 		return "", err
 	}
 	mounted, err := mountedBuildVolume(stage, work)
@@ -41,6 +41,23 @@ func mountBuildVolume(ctx context.Context, stage string, bytes uint64, allocated
 		return "", errors.New("isolated environment build volume exceeds its disk budget")
 	}
 	return work, nil
+}
+
+func allocateBuildBacking(hold contract.DiskReservation, path string, bytes uint64, allocate func() (bool, error)) error {
+	var allocated bool
+	var err error
+	if hold != nil {
+		allocated, err = hold.Allocate(path, bytes, allocate)
+	} else {
+		allocated, err = allocate()
+	}
+	if err == nil && !allocated {
+		err = syscall.ENOTSUP
+	}
+	if err != nil {
+		return buildVolumeError("reserve backing file", err)
+	}
+	return nil
 }
 
 func mountedBuildVolume(stage, work string) (bool, error) {

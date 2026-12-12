@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 	"mycelium/v7/procenv"
 )
 
@@ -648,15 +649,15 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 			return contract.Activation{}, environmentNotReady("an adopted attempt may still be using the legacy npm cache")
 		}
 	}
-	if c.sweep != nil {
-		need := c.measuredBytes(r.Key)
-		if req.ViewRoot != "" && c.public != nil {
-			// A public image may have replaced this recipe's ordinary build,
-			// so its last published size counts too.
-			need = max(need, c.public.measuredBytes(publicRecipeKey(r)))
-		}
-		if err := c.sweep.Need(ctx, c.root, need); err != nil {
-			return contract.Activation{}, err
+	need := c.measuredBytes(r.Key)
+	if req.ViewRoot != "" && c.public != nil {
+		// A public image may have replaced this recipe's ordinary build,
+		// so its last published size counts too.
+		need = max(need, c.public.measuredBytes(publicRecipeKey(r)))
+		if c.sweep != nil {
+			if err := files.CheckHeadroom(ctx, c.sweep, c.root, need); err != nil {
+				return contract.Activation{}, err
+			}
 		}
 	}
 	if req.ViewRoot != "" {
@@ -673,7 +674,15 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 			return contract.Activation{}, viewErr
 		}
 	}
-	m, err := c.build(ctx, r, req, logs)
+	var hold contract.DiskReservation
+	if c.sweep != nil {
+		hold, err = c.sweep.Need(ctx, c.root, need)
+		if err != nil {
+			return contract.Activation{}, err
+		}
+		defer hold.Release()
+	}
+	m, err := c.build(ctx, r, req, logs, hold)
 	if err != nil {
 		return contract.Activation{ViewReason: viewReason}, err
 	}
@@ -743,7 +752,7 @@ func writeFile(p string, b []byte) error {
 // uv can write a wheel's installed metadata before it finishes copying
 // the payload. A later sync trusts the metadata, so an unpublished uv
 // install must start clean. Shared package downloads survive the reset.
-func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req contract.EnvRequest, logs io.Writer) (_ marker, err error) {
+func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req contract.EnvRequest, logs io.Writer, hold contract.DiskReservation) (_ marker, err error) {
 	dir := c.envDir(r.Key)
 	custom := len(r.Build) > 0
 	npm := r.LockedNPM()
@@ -854,7 +863,10 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 			return marker{}, err
 		}
 		if c.sweep != nil {
-			if err := c.sweep.Need(ctx, c.root, 0); err != nil {
+			// The installer is done. Use physical free space for the
+			// final floor check instead of charging its entire write twice.
+			hold.Release()
+			if err := files.CheckHeadroom(ctx, c.sweep, c.root, 0); err != nil {
 				return marker{}, err
 			}
 		}

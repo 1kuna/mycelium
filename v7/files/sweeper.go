@@ -45,11 +45,17 @@ func (s *sweeper) Register(e contract.Evictable) {
 // rebuildable entry nobody is using went.
 var ErrNoRoom = errors.New("not enough disk above the floor")
 
-// Need frees idle entries on volume until bytes fit above its floor.
-// Running, queued and registered extension references are protected.
-// Bytes 0 restores the floor.
-func (s *sweeper) Need(ctx context.Context, volume string, bytes uint64) error {
-	_, err := s.sweep(ctx, volume, fitsAboveFloor(bytes), true, nil)
+// Need reserves bytes on the volume for writes without an exclusive target.
+func (s *sweeper) Need(ctx context.Context, volume string, bytes uint64) (contract.DiskReservation, error) {
+	return s.reserve(ctx, volume, &diskReservation{total: bytes})
+}
+
+// CheckHeadroom reclaims space for an advisory check with no ensuing write.
+func CheckHeadroom(ctx context.Context, s contract.Sweeper, volume string, bytes uint64) error {
+	hold, err := s.Need(ctx, volume, bytes)
+	if err == nil {
+		hold.Release()
+	}
 	return err
 }
 
@@ -58,6 +64,10 @@ func (s *sweeper) Reserve(ctx context.Context, writes ...contract.DiskWrite) (co
 	if err != nil {
 		return nil, err
 	}
+	return s.reserve(ctx, volume, reservation)
+}
+
+func (s *sweeper) reserve(ctx context.Context, volume string, reservation *diskReservation) (contract.DiskReservation, error) {
 	dev, err := s.sweep(ctx, volume, fitsAboveFloor(reservation.total), true, reservation)
 	if err != nil {
 		return nil, err
@@ -71,17 +81,28 @@ type heldDiskReservation struct {
 	reservation *diskReservation
 }
 
-func (h *heldDiskReservation) Allocated(path string) {
+func (h *heldDiskReservation) Allocate(path string, bytes uint64, allocate func() (bool, error)) (bool, error) {
 	h.sweep.spaceMu.Lock()
 	defer h.sweep.spaceMu.Unlock()
+	if _, active := h.sweep.reserved[h.device][h.reservation]; !active {
+		return false, errors.New("disk reservation was released")
+	}
 	for i := range h.reservation.writes {
 		write := &h.reservation.writes[i]
-		if write.Path == path {
-			h.reservation.total -= write.Bytes
-			write.Bytes = 0
-			return
+		if write.Path != path {
+			continue
 		}
+		if bytes > write.Bytes {
+			return false, errors.New("allocation exceeds disk reservation")
+		}
+		ok, err := allocate()
+		if ok && err == nil {
+			h.reservation.total -= bytes
+			write.Bytes -= bytes
+		}
+		return ok, err
 	}
+	return false, errors.New("path is outside disk reservation")
 }
 
 func (h *heldDiskReservation) Release() {

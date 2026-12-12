@@ -27,6 +27,8 @@ func Preallocate(file *os.File, size int64) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	err = file.Truncate(size)
-	return err == nil, err
+	if err := file.Truncate(size); err != nil {
+		return false, err
+	}
+	return hasAllocatedBlocks(file, size)
 }

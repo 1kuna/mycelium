@@ -44,5 +44,8 @@ func Preallocate(file *os.File, size int64) (bool, error) {
 	if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EINVAL) {
 		return false, nil
 	}
-	return err == nil, err
+	if err != nil {
+		return false, err
+	}
+	return hasAllocatedBlocks(file, size)
 }

@@ -332,12 +332,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			}
 		}
 	}()
-	var backingAllocated, publicationAllocated func()
-	if hold != nil {
-		backingAllocated = func() { hold.Allocated(backing) }
-		publicationAllocated = func() { hold.Allocated(publish) }
-	}
-	volume, err := mountBuildVolume(ctx, stage, staging, backingAllocated)
+	volume, err := mountBuildVolume(ctx, stage, staging, hold)
 	if err != nil {
 		if errors.Is(err, syscall.ENOSPC) {
 			return marker{}, err
@@ -510,7 +505,17 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err := os.WriteFile(filepath.Join(publish, markerFile), data, 0600); err != nil {
 		return marker{}, err
 	}
-	if err := localfs.CopyDiskTree(ctx, publish, os.DirFS(image), relocated, publicationAllocated); err != nil {
+	// Convert only file payloads to physical space. The remaining hold
+	// covers filesystem metadata, including recursive publication ACLs.
+	var allocatePublication func(*os.File, int64) (bool, error)
+	if hold != nil {
+		allocatePublication = func(file *os.File, size int64) (bool, error) {
+			return hold.Allocate(publish, uint64(size), func() (bool, error) {
+				return localfs.Preallocate(file, size)
+			})
+		}
+	}
+	if err := localfs.CopyDiskTree(ctx, publish, os.DirFS(image), relocated, allocatePublication); err != nil {
 		return marker{}, err
 	}
 	if err := detachBuildVolume(ctx, stage); err != nil {

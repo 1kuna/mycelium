@@ -35,7 +35,7 @@ func TestCopyAdmissionsReserveSharedVolumeHeadroom(t *testing.T) {
 	if n := len(admitted); n != 1 {
 		t.Fatalf("%d concurrent copies admitted against 6 GiB of headroom", n)
 	}
-	if err := s.Need(t.Context(), volume, 3*gib); !errors.Is(err, ErrNoRoom) {
+	if err := CheckHeadroom(t.Context(), s, volume, 3*gib); !errors.Is(err, ErrNoRoom) {
 		t.Fatalf("non-copy demand ignored the reservation: %v", err)
 	}
 	(<-admitted).Release()
@@ -87,18 +87,76 @@ func TestReservationReleasesOnlyCompletedPreallocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer hold.Release()
-	free -= 8 * mib // the filesystem has accepted the backing allocation
-	hold.Allocated(backing)
-	hold.Allocated(backing) // an allocation can only release its own target once
-	if err := s.Need(t.Context(), volume, 4*mib); err != nil {
+	if _, err := hold.Allocate(backing, 8*mib, func() (bool, error) {
+		free -= 8 * mib
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckHeadroom(t.Context(), s, volume, 4*mib); err != nil {
 		t.Fatalf("completed allocation still counted against the hold: %v", err)
 	}
-	if err := s.Need(t.Context(), volume, 5*mib); !errors.Is(err, ErrNoRoom) {
+	if err := CheckHeadroom(t.Context(), s, volume, 5*mib); !errors.Is(err, ErrNoRoom) {
 		t.Fatalf("pending publication lost its hold: %v", err)
 	}
 	hold.Release()
-	if err := s.Need(t.Context(), volume, 12*mib); err != nil {
+	if err := CheckHeadroom(t.Context(), s, volume, 12*mib); err != nil {
 		t.Fatalf("cleanup did not release the remaining hold: %v", err)
+	}
+}
+
+func TestAllocationAndAdmissionShareOneHandoff(t *testing.T) {
+	volume := t.TempDir()
+	path := filepath.Join(volume, "backing")
+	s := NewSweeper().(*sweeper)
+	free := uint64(40*gib + 12*mib)
+	s.disk = func(string) (uint64, uint64, error) { return free, 1000 * gib, nil }
+	hold, err := s.Reserve(t.Context(), contract.DiskWrite{Path: path, Bytes: 8 * mib})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Release()
+	result := make(chan error, 1)
+	_, err = hold.Allocate(path, 8*mib, func() (bool, error) {
+		free -= 8 * mib
+		// An admission must never sample between the syscall and the hold adjustment.
+		if s.spaceMu.TryLock() {
+			s.spaceMu.Unlock()
+			t.Error("admission could sample an allocation while it was still reserved")
+		}
+		go func() { result <- CheckHeadroom(t.Context(), s, volume, 4*mib) }()
+		return true, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; err != nil {
+		t.Fatalf("physical allocation was counted twice: %v", err)
+	}
+}
+
+func TestInputDownloadHoldsBytesThroughFailure(t *testing.T) {
+	volume := t.TempDir()
+	s := NewSweeper().(*sweeper)
+	s.disk = func(string) (uint64, uint64, error) { return 40*gib + 12*mib, 1000 * gib, nil }
+	stager := NewStager(volume, "", nil, s)
+	ref := contract.FileRef{SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SizeBytes: 8 * mib}
+	dir := t.TempDir()
+	failure := errors.New("interrupted download")
+	_, _, err := stager.file(t.Context(), ref, dir, func(dest string) error {
+		if err := os.WriteFile(dest, []byte("partial"), 0600); err != nil {
+			return err
+		}
+		if err := CheckHeadroom(t.Context(), s, volume, 8*mib); !errors.Is(err, ErrNoRoom) {
+			t.Fatalf("competing write ignored active download: %v", err)
+		}
+		return failure
+	})
+	if !errors.Is(err, failure) {
+		t.Fatalf("download error = %v", err)
+	}
+	if err := CheckHeadroom(t.Context(), s, volume, 12*mib); err != nil {
+		t.Fatalf("cleanup leaked a download hold: %v", err)
 	}
 }
 
@@ -184,17 +242,17 @@ func TestSweepFreesByTheOneDiskRule(t *testing.T) {
 	total := uint64(1000) * gb // floor 40 GiB
 	s.disk = func(string) (uint64, uint64, error) { return 40*gb + freed, total, nil }
 
-	if err := s.Need(context.Background(), vol+"/not-yet", 0); err != nil || len(cache.removed) != 0 {
+	if err := CheckHeadroom(context.Background(), s, vol+"/not-yet", 0); err != nil || len(cache.removed) != 0 {
 		t.Fatalf("the floor holds: removed %v, %v", cache.removed, err)
 	}
-	if err := s.Need(context.Background(), vol, 4*gb); err != nil {
+	if err := CheckHeadroom(context.Background(), s, vol, 4*gb); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"idle-old", "idle-new", "old-fail", "new-fail"}
 	if !reflect.DeepEqual(cache.removed, want) {
 		t.Fatalf("removed %v, want %v", cache.removed, want)
 	}
-	err := s.Need(context.Background(), vol, 10*gb)
+	err := CheckHeadroom(context.Background(), s, vol, 10*gb)
 	if !errors.Is(err, ErrNoRoom) || causeCode(t, err).Class != "storage_full" {
 		t.Fatalf("beyond every rebuildable entry: %v", err)
 	}
@@ -231,10 +289,10 @@ func TestSweepUnderFloorKeepsQueuedAndProductionEntries(t *testing.T) {
 	s.Register(cache)
 	s.SetNeeded(map[string]string{"queued-input": "experiment", "production-environment": "production"})
 	s.disk = func(string) (uint64, uint64, error) { return 36*gb + freed, 1000 * gb, nil }
-	if err := s.Need(context.Background(), vol, gb); err != nil || freed != 5*gb {
+	if err := CheckHeadroom(context.Background(), s, vol, gb); err != nil || freed != 5*gb {
 		t.Fatalf("could not stage after reclaiming idle entries: %v, removed %v", err, cache.removed)
 	}
-	if err := s.Need(context.Background(), vol, 2*gb); !errors.Is(err, ErrNoRoom) || freed != 5*gb {
+	if err := CheckHeadroom(context.Background(), s, vol, 2*gb); !errors.Is(err, ErrNoRoom) || freed != 5*gb {
 		t.Fatalf("reclaimed held entries: %v, removed %v", err, cache.removed)
 	}
 }

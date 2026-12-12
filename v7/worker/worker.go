@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 )
 
 // Publisher matches files.Publisher, declared here so worker imports no other piece.
@@ -273,7 +274,7 @@ func (w *worker) maintainDisk(ctx context.Context) {
 		disk, need := w.sample.Disk, w.diskNeed
 		w.mu.Unlock()
 		sweep := func(path string, bytes uint64) {
-			if err := w.cfg.Sweeper.Need(ctx, path, bytes); err != nil && ctx.Err() == nil {
+			if err := files.CheckHeadroom(ctx, w.cfg.Sweeper, path, bytes); err != nil && ctx.Err() == nil {
 				log.Printf("worker: disk floor: %v", err)
 			}
 		}

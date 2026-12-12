@@ -26,22 +26,27 @@ func TestCopyDiskTreePreallocatesFinalContents(t *testing.T) {
 	dest := filepath.Join(root, "publish")
 	path := filepath.Join(dest, "launcher")
 	replacement := bytes.Repeat([]byte{1}, 1<<20)
-	released := false
-	err = CopyDiskTree(t.Context(), dest, source, map[string][]byte{"launcher": replacement}, func() {
-		released = true
+	allocated := false
+	err = CopyDiskTree(t.Context(), dest, source, map[string][]byte{"launcher": replacement}, func(file *os.File, size int64) (bool, error) {
+		var err error
+		allocated, err = Preallocate(file, size)
+		if err != nil || !allocated {
+			return allocated, err
+		}
 		data, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if len(data) != len(replacement) || !bytes.Equal(data, make([]byte, len(replacement))) {
-			t.Fatal("publication released before it reserved the final file size")
+			t.Fatal("publication was not preallocated at the final file size")
 		}
+		return true, nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if released != supported {
-		t.Fatalf("release = %v, filesystem preallocation supported = %v", released, supported)
+	if allocated != supported {
+		t.Fatalf("allocated = %v, filesystem preallocation supported = %v", allocated, supported)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil || !bytes.Equal(data, replacement) {

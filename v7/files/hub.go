@@ -35,8 +35,8 @@ func (s *Stager) model(ctx context.Context, m contract.ModelSnapshot, dir string
 		return "", 0, err
 	}
 	key := contract.ModelKey(m)
-	return s.tree(ctx, key, dir, 0, func(tmp string) (uint64, error) {
-		return s.hub.snapshot(ctx, m, tmp, func(n uint64) error { return s.need(ctx, s.root, n) })
+	return s.tree(ctx, key, dir, 0, func(tmp string, reserve func(uint64) error) (uint64, error) {
+		return s.hub.snapshot(ctx, m, tmp, reserve)
 	})
 }
 

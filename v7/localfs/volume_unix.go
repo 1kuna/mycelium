@@ -39,3 +39,12 @@ func Device(path string) (uint64, error) {
 	}
 	return uint64(info.Sys().(*syscall.Stat_t).Dev), nil
 }
+
+// hasAllocatedBlocks verifies physical blocks instead of the logical length.
+func hasAllocatedBlocks(file *os.File, size int64) (bool, error) {
+	info, err := file.Stat()
+	if err != nil {
+		return false, err
+	}
+	return info.Sys().(*syscall.Stat_t).Blocks*512 >= size, nil
+}

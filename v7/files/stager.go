@@ -156,9 +156,11 @@ func (s *Stager) stageSource(ctx context.Context, ref contract.FileRef, dir stri
 	if err != nil {
 		return n, err
 	}
-	if err := s.need(ctx, dir, uint64(ref.SizeBytes)); err != nil {
+	release, err := s.reserve(ctx, dir, uint64(ref.SizeBytes))
+	if err != nil {
 		return n, err
 	}
+	defer release()
 	if err := untarFile(path, dir, false, ref.SizeBytes); err != nil {
 		var disk *os.PathError
 		if errors.As(err, &disk) {
@@ -177,9 +179,11 @@ func (s *Stager) stageFile(ctx context.Context, ref contract.FileRef, dir, dest 
 	if err != nil {
 		return n, err
 	}
-	if err := s.need(ctx, dir, uint64(ref.SizeBytes)); err != nil {
+	release, err := s.reserve(ctx, dir, uint64(ref.SizeBytes))
+	if err != nil {
 		return n, err
 	}
+	defer release()
 	return n, placeCopy(path, filepath.Join(dir, filepath.FromSlash(dest)))
 }
 
@@ -235,7 +239,7 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 		bytes = manifestBytes(in.Manifest)
 		build = func(tmp string) (uint64, error) { return s.copyTree(in.NAS, in.Manifest, tmp) }
 	case in.ManifestFile != "":
-		bytes = uint64(in.UnpackedBytes)
+		bytes = uint64(max(in.UnpackedBytes, ref.SizeBytes, 0))
 		build = func(tmp string) (uint64, error) {
 			m, err := s.readManifest(in.ManifestFile, ref, in.UnpackedBytes)
 			if err != nil {
@@ -248,7 +252,7 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 		if in.Archive != "tar" && in.Archive != "tar.gz" || in.UnpackedBytes <= 0 {
 			return "", 0, fail("input_staging", "invalid", "", errors.New("a shared archive is tar or tar.gz with unpacked_bytes"))
 		}
-		bytes = uint64(in.UnpackedBytes + in.SizeBytes)
+		bytes = uint64(in.UnpackedBytes) + uint64(max(in.SizeBytes, 0))
 		build = func(tmp string) (uint64, error) {
 			archive := tmp + ".archive"
 			defer os.Remove(archive)
@@ -266,7 +270,7 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 		}
 		return s.file(ctx, ref, dir, s.fetchInput(ctx, in.NAS, ref))
 	}
-	return s.tree(ctx, key, dir, bytes, build)
+	return s.tree(ctx, key, dir, bytes, func(tmp string, _ func(uint64) error) (uint64, error) { return build(tmp) })
 }
 
 // fetchInput writes one verified file from the NAS, or from the queue
@@ -389,15 +393,16 @@ func (s *Stager) keyLock(key string) *sync.Mutex {
 	return l
 }
 
-// need asks the sweep for room on path's volume.
-func (s *Stager) need(ctx context.Context, path string, bytes uint64) error {
+// reserve holds room on path's volume until the writer and cleanup finish.
+func (s *Stager) reserve(ctx context.Context, path string, bytes uint64) (func(), error) {
 	if s.sweep == nil {
-		return nil
+		return func() {}, nil
 	}
-	if err := s.sweep.Need(ctx, path, bytes); err != nil {
-		return fail("input_staging", "storage_full", "", err)
+	hold, err := s.sweep.Need(ctx, path, bytes)
+	if err != nil {
+		return nil, fail("input_staging", "storage_full", "", err)
 	}
-	return nil
+	return hold.Release, nil
 }
 
 // file returns the cached file for ref, fetching it on a miss.
@@ -414,9 +419,11 @@ func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fet
 		touch(path)
 		return path, 0, nil
 	}
-	if err := s.need(ctx, s.root, uint64(ref.SizeBytes)); err != nil {
+	release, err := s.reserve(ctx, s.root, uint64(ref.SizeBytes))
+	if err != nil {
 		return "", 0, err
 	}
+	defer release()
 	work, err := os.MkdirTemp(filepath.Join(s.root, "tmp"), "file-")
 	if err != nil {
 		return "", 0, err
@@ -438,7 +445,7 @@ func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fet
 // tree returns the cached tree for key, building it on a miss. bytes is
 // the room asked of the sweep first; a build that learns its size later asks
 // itself.
-func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build func(string) (uint64, error)) (string, uint64, error) {
+func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build func(string, func(uint64) error) (uint64, error)) (string, uint64, error) {
 	lock := s.keyLock(key)
 	lock.Lock()
 	defer lock.Unlock()
@@ -450,7 +457,20 @@ func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build 
 		touch(path)
 		return path, 0, nil
 	}
-	if err := s.need(ctx, s.root, bytes); err != nil {
+	var releases []func()
+	defer func() {
+		for _, release := range releases {
+			release()
+		}
+	}()
+	reserve := func(bytes uint64) error {
+		release, err := s.reserve(ctx, s.root, bytes)
+		if err == nil {
+			releases = append(releases, release)
+		}
+		return err
+	}
+	if err := reserve(bytes); err != nil {
 		return "", 0, err
 	}
 	work, err := os.MkdirTemp(filepath.Join(s.root, "tmp"), "tree-")
@@ -462,7 +482,7 @@ func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build 
 	if err := os.MkdirAll(tmp, 0o755); err != nil {
 		return "", 0, err
 	}
-	n, err := build(tmp)
+	n, err := build(tmp, reserve)
 	if err != nil {
 		return "", 0, err
 	}

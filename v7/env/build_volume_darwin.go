@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"syscall"
+
+	"mycelium/v7/contract"
 )
 
 const hdiutil = "/usr/bin/hdiutil"
@@ -14,22 +16,24 @@ const buildVolumeBacking = "staging.dmg"
 
 func buildVolumeDependencyProblem() string { return "" }
 
-func createBuildVolume(ctx context.Context, stage, work string, bytes uint64, allocated func()) error {
+func createBuildVolume(ctx context.Context, stage, work string, bytes uint64, hold contract.DiskReservation) error {
 	image := filepath.Join(stage, buildVolumeBacking)
 	args := []string{"create", "-quiet", "-sectors", strconv.FormatUint(bytes/512, 10), "-type", "UDIF",
 		"-nospotlight", "-fs", "Case-sensitive APFS", "-volname", "Mycelium environment build", image}
-	if err := exec.CommandContext(ctx, hdiutil, args...).Run(); err != nil {
-		return buildVolumeError("create backing file", err)
-	}
-	info, err := os.Stat(image)
-	if err != nil {
+	if err := allocateBuildBacking(hold, image, bytes, func() (bool, error) {
+		if err := exec.CommandContext(ctx, hdiutil, args...).Run(); err != nil {
+			return false, err
+		}
+		info, err := os.Stat(image)
+		if err != nil {
+			return false, err
+		}
+		if uint64(info.Size()) != bytes || uint64(info.Sys().(*syscall.Stat_t).Blocks)*512 < bytes {
+			return false, syscall.ENOSPC
+		}
+		return true, nil
+	}); err != nil {
 		return err
-	}
-	if uint64(info.Size()) != bytes || uint64(info.Sys().(*syscall.Stat_t).Blocks)*512 < bytes {
-		return buildVolumeError("reserve backing file", syscall.ENOSPC)
-	}
-	if allocated != nil {
-		allocated()
 	}
 	if err := exec.CommandContext(ctx, hdiutil, "attach", "-quiet", "-nobrowse", "-owners", "on", "-mountpoint", work, image).Run(); err != nil {
 		return buildVolumeError("mount backing file", err)

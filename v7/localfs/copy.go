@@ -11,16 +11,16 @@ import (
 )
 
 // CopyDiskTree prepares the destination at its final size before copying data.
-// It calls allocated only if all file extents were reserved by the filesystem.
-// Otherwise the caller keeps its hold until copying and cleanup finish.
-func CopyDiskTree(ctx context.Context, dest string, source fs.FS, replacements map[string][]byte, allocated func()) error {
+// The allocator converts each file’s reserved bytes into physical blocks.
+// If allocation is unsupported, the caller holds the remaining budget.
+func CopyDiskTree(ctx context.Context, dest string, source fs.FS, replacements map[string][]byte, allocate func(*os.File, int64) (bool, error)) error {
 	type copyFile struct {
 		name string
 		path string
 		size int64
 	}
 	var files []copyFile
-	preallocated := allocated != nil
+	canPreallocate := allocate != nil
 	err := fs.WalkDir(source, ".", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -59,8 +59,8 @@ func CopyDiskTree(ctx context.Context, dest string, source fs.FS, replacements m
 		if err != nil {
 			return err
 		}
-		if preallocated && size > 0 {
-			preallocated, err = Preallocate(f, size)
+		if canPreallocate && size > 0 {
+			canPreallocate, err = allocate(f, size)
 		}
 		files = append(files, copyFile{name, path, size})
 		return errors.Join(err, f.Close())
@@ -70,9 +70,6 @@ func CopyDiskTree(ctx context.Context, dest string, source fs.FS, replacements m
 	}
 	if err := ctx.Err(); err != nil {
 		return err
-	}
-	if preallocated {
-		allocated()
 	}
 	for _, file := range files {
 		if err := ctx.Err(); err != nil {

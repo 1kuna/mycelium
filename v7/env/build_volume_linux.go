@@ -7,8 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"syscall"
 
+	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
 )
 
@@ -30,26 +30,22 @@ func buildVolumeDependencyProblem() string {
 	return ""
 }
 
-func createBuildVolume(ctx context.Context, stage, work string, bytes uint64, allocated func()) error {
+func createBuildVolume(ctx context.Context, stage, work string, bytes uint64, hold contract.DiskReservation) error {
 	image := filepath.Join(stage, buildVolumeBacking)
-	file, err := os.OpenFile(image, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
-	if err != nil {
-		return buildVolumeError("create backing file", err)
-	}
-	preallocated, err := localfs.Preallocate(file, int64(bytes))
-	if err == nil && !preallocated {
-		err = syscall.ENOTSUP
-	}
-	if err := errors.Join(err, file.Close()); err != nil {
-		return buildVolumeError("reserve backing file", err)
+	if err := allocateBuildBacking(hold, image, bytes, func() (bool, error) {
+		file, err := os.OpenFile(image, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+		if err != nil {
+			return false, err
+		}
+		preallocated, err := localfs.Preallocate(file, int64(bytes))
+		return preallocated, errors.Join(err, file.Close())
+	}); err != nil {
+		return err
 	}
 	// Discard would punch holes in the already reserved backing file.
 	owner := fmt.Sprintf("nodiscard,root_owner=%d:%d", os.Geteuid(), os.Getegid())
 	if err := exec.CommandContext(ctx, "mke2fs", "-q", "-t", "ext4", "-F", "-m", "0", "-O", "^has_journal", "-E", owner, image).Run(); err != nil {
 		return buildVolumeError("format backing file", err)
-	}
-	if allocated != nil {
-		allocated()
 	}
 	// fuse2fs checks the new inode's mode while opening a file it just
 	// created. Git creates pack files read-only while writing through the
