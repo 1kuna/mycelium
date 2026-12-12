@@ -84,7 +84,7 @@ func newNetwork(t *testing.T, source *store.DB, bootstrap store.ReplicaID) *netw
 	var journal *store.Journal
 	if source != nil {
 		var err error
-		journal, err = source.StartJournal(nil)
+		journal, err = source.StartJournal()
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -49,11 +49,9 @@ type Journal struct {
 
 var errJournalOwner = errors.New("store: migration journal ownership conflict")
 
-// StartJournal calls listSeeds under exclusive ownership after the previous
-// owner's copies have drained. It must list all published, unbound seed paths
-// and exclude staging directories. A nil list function is valid only with no
-// pins to reconcile. It must not call back into migration operations.
-func (d *DB) StartJournal(listSeeds func() ([]string, error)) (*Journal, error) {
+// StartJournal drains the previous owner, then reconciles every destination
+// recorded by the source before admitting another backup.
+func (d *DB) StartJournal() (*Journal, error) {
 	if d.role != standalone {
 		return nil, errSeed
 	}
@@ -86,37 +84,18 @@ func (d *DB) StartJournal(listSeeds func() ([]string, error)) (*Journal, error) 
 		}
 		return nil, err
 	}
-	pins, err := d.SeedPins()
-	if err != nil {
+	if err := d.recoverSeeds(); err != nil {
 		return nil, err
 	}
-	if len(pins) > 0 {
-		if listSeeds == nil {
-			return nil, errors.New("store: existing seeds require reconciliation")
-		}
-		paths, err := listSeeds()
-		if err != nil {
-			return nil, err
-		}
-		// Verify the entire inventory before releasing even one orphan.
-		saved := make(map[string]bool, len(paths))
-		for _, path := range paths {
-			id, err := SeedPin(path)
-			if err != nil {
-				return nil, fmt.Errorf("store: read published seed pin: %w", err)
-			}
-			saved[id] = true
-		}
-		for _, id := range pins {
-			if !saved[id] {
-				if err := d.movePin(id, nil); err != nil && !errors.Is(err, sql.ErrNoRows) {
-					return nil, err
-				}
-			}
-		}
-	}
 	if err := d.updateJournal(func(tx *sql.Tx) error {
-		_, err := tx.Exec("INSERT INTO migration_pins VALUES('',?) ON CONFLICT DO NOTHING", d.seq)
+		// Only migration sources have this inventory. Expiry and explicit
+		// release retire the destination in the same transaction as its pin.
+		_, err := tx.Exec(`CREATE TABLE IF NOT EXISTS migration_seeds(
+			id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, published INTEGER NOT NULL);
+			CREATE TRIGGER IF NOT EXISTS forget_seed AFTER DELETE ON migration_pins BEGIN
+				DELETE FROM migration_seeds WHERE id=old.id;
+			END;
+			INSERT INTO migration_pins VALUES('',?) ON CONFLICT DO NOTHING`, d.seq)
 		return err
 	}); err != nil {
 		return nil, err
@@ -157,7 +136,7 @@ func (j *Journal) StopJournal() error {
 		if active != 0 {
 			return errors.New("store: migration still has active seeds")
 		}
-		_, err := tx.Exec("DELETE FROM migration_journal; DELETE FROM migration_pins")
+		_, err := tx.Exec(clearJournal)
 		return err
 	}); err != nil {
 		return err
@@ -165,7 +144,10 @@ func (j *Journal) StopJournal() error {
 	return j.unlock()
 }
 
-func (d *DB) pinSeed(id string) error {
+const clearJournal = `DELETE FROM migration_journal; DELETE FROM migration_pins;
+	DROP TRIGGER forget_seed; DROP TABLE migration_seeds`
+
+func (d *DB) pinSeed(id, path string) error {
 	if id == "" {
 		return errors.New("store: missing seed identity")
 	}
@@ -176,6 +158,15 @@ func (d *DB) pinSeed(id string) error {
 		}
 		if !active {
 			return errors.New("store: seed requires a journal")
+		}
+		result, err := tx.Exec("INSERT INTO migration_seeds VALUES(?,?,0) ON CONFLICT(path) DO NOTHING", id, path)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			return os.ErrExist
 		}
 		_, err = tx.Exec("INSERT INTO migration_pins VALUES(?,?)", id, d.seq)
 		return err

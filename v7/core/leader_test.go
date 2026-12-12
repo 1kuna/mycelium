@@ -39,7 +39,7 @@ func newVoters(t *testing.T, e *env) *voters {
 	t.Helper()
 	v := &voters{t: t, wire: make(chan peerFrame, 256)}
 	source := e.q.db
-	journal, err := source.StartJournal(nil)
+	journal, err := source.StartJournal()
 	if err != nil {
 		t.Fatal(err)
 	}
