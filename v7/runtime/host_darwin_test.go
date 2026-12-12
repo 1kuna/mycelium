@@ -767,8 +767,12 @@ func TestDarwinJobGrantsRejectProtectedPaths(t *testing.T) {
 }
 
 func TestDarwinDirectGrantOverlap(t *testing.T) {
-	state, readRoot := darwinTestRoot(t), darwinTestRoot(t)
-	secret := filepath.Join(readRoot, "credential")
+	state, unsafeRoot, safeRoot := darwinTestRoot(t), darwinTestRoot(t), darwinTestRoot(t)
+	readRoot := filepath.Join(state, "configured-read-root")
+	if err := os.Symlink(unsafeRoot, readRoot); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(unsafeRoot, "credential")
 	if err := os.WriteFile(secret, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -790,8 +794,8 @@ func TestDarwinDirectGrantOverlap(t *testing.T) {
 		if !errors.As(err, &fault) || fault.Cause.Class != "host" || fault.Cause.Code != contract.CauseDarwinPlainJobIsolation || fault.Cause.Reason != overlap {
 			t.Errorf("want typed host overlap, got %v", err)
 		}
-		if got := r.DarwinPlainJobFault(nil); got != overlap {
-			t.Errorf("self-check forgot the overlapping path found at launch: %q", got)
+		if got := r.DarwinPlainJobFault([]string{readRoot}); got != overlap {
+			t.Errorf("self-check missed the remaining overlap: %q", got)
 		}
 	})
 	t.Run("job input", func(t *testing.T) {
@@ -807,11 +811,15 @@ func TestDarwinDirectGrantOverlap(t *testing.T) {
 			t.Errorf("want typed input overlap, got %v", err)
 		}
 	})
-	if err := os.Rename(readRoot, filepath.Join(state, "retired-read-root")); err != nil {
+	replacement := filepath.Join(state, "replacement-read-root")
+	if err := os.Symlink(safeRoot, replacement); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, readRoot); err != nil {
 		t.Fatal(err)
 	}
 	if got := r.DarwinPlainJobFault([]string{readRoot}); got != "" {
-		t.Fatalf("repaired direct grant still withheld: %q", got)
+		t.Fatalf("repointed read root still withheld: %q", got)
 	}
 }
 
@@ -949,7 +957,7 @@ func TestDarwinPlainJobLayoutSelfCheck(t *testing.T) {
 			if sharedCache {
 				s.InputPaths = []string{data}
 			} else {
-				// A worker-managed activation adds a read root at launch.
+				// An operator-configured read root also requires ancestor search.
 				s.ReadRoots = []string{data}
 			}
 			p, err := buildPlan(s, cfg, r.exe, r.host.renumbers)
@@ -962,13 +970,13 @@ func TestDarwinPlainJobLayoutSelfCheck(t *testing.T) {
 				fault.Cause.Class != "host" || fault.Cause.Reason != faultReason {
 				t.Fatalf("expected typed host refusal, got %#v (%v)", fault, err)
 			}
-			if got := r.DarwinPlainJobFault(nil); got != faultReason {
+			if got := r.DarwinPlainJobFault(s.ReadRoots); got != faultReason {
 				t.Fatalf("worker advertised the still-unsafe layout: %q", got)
 			}
 			if err := os.Chmod(protected, 0600); err != nil {
 				t.Fatal(err)
 			}
-			if got := r.DarwinPlainJobFault(nil); got != "" {
+			if got := r.DarwinPlainJobFault(s.ReadRoots); got != "" {
 				t.Fatalf("corrected layout did not pass: %q", got)
 			}
 		})

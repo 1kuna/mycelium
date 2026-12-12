@@ -120,6 +120,8 @@ type worker struct {
 	mu                 sync.Mutex
 	attempts           map[contract.AttemptRef]*attempt
 	inventory          contract.Inventory
+	readyEnvironments  cacheInventory
+	cachedInputs       cacheInventory
 	darwinPlainProbing bool
 	darwinPlainRefusal *contract.Cause // most recent launch refusal since the last layout probe
 	sentInv            bool
@@ -913,29 +915,27 @@ func (w *worker) wheelImagesReadyLocked() bool {
 }
 
 func (w *worker) checkin() contract.Checkin {
-	w.mu.Lock()
-	inv := w.inventory
-	w.mu.Unlock()
-	ready, cached := w.cfg.Envs.Ready(inv), w.cfg.Stager.Cached()
+	var slots int
+	var retirement contract.DarwinJobRetirement
 	var unavailable []contract.AttemptRef
 	if runner, ok := w.cfg.Runner.(interface {
 		DarwinJobSlots() (int, []contract.AttemptRef)
 	}); ok {
-		inv.DarwinJobSlots, unavailable = runner.DarwinJobSlots()
+		slots, unavailable = runner.DarwinJobSlots()
 	}
 	if runner, ok := w.cfg.Runner.(interface {
 		DarwinJobRetirement() contract.DarwinJobRetirement
 	}); ok {
-		inv.DarwinJobRetirement = runner.DarwinJobRetirement()
+		retirement = runner.DarwinJobRetirement()
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.probeDarwinPlainLayoutLocked(inv.DarwinJobSlots)
-	if w.inventory.DarwinJobSlots != inv.DarwinJobSlots {
-		w.inventory.DarwinJobSlots, w.sentInv = inv.DarwinJobSlots, false
+	w.probeDarwinPlainLayoutLocked(slots)
+	if w.inventory.DarwinJobSlots != slots {
+		w.inventory.DarwinJobSlots, w.sentInv = slots, false
 	}
-	if w.inventory.DarwinJobRetirement != inv.DarwinJobRetirement {
-		w.inventory.DarwinJobRetirement, w.sentInv = inv.DarwinJobRetirement, false
+	if w.inventory.DarwinJobRetirement != retirement {
+		w.inventory.DarwinJobRetirement, w.sentInv = retirement, false
 	}
 	if ready := w.wheelImagesReadyLocked(); w.inventory.WheelImages != ready {
 		w.inventory.WheelImages, w.sentInv = ready, false
@@ -949,6 +949,7 @@ func (w *worker) checkin() contract.Checkin {
 			w.inventory.IsolatedEnvironmentBuilds, w.sentInv = state, false
 		}
 	}
+	inv, readReady := w.inventory, w.cfg.Envs.Ready
 	c := contract.Checkin{
 		Machine:            w.cfg.Node.Host,
 		Session:            w.session,
@@ -956,11 +957,11 @@ func (w *worker) checkin() contract.Checkin {
 		Ledger:             w.ledger,
 		Version:            w.cfg.Version,
 		Sample:             w.sample,
-		Ready:              ready,
+		Ready:              w.cacheInventoryLocked(&w.readyEnvironments, func() []string { return readReady(inv) }),
 		Prewarm:            true,
 		PrewarmReceipts:    true,
 		PublicEnvironments: true,
-		Cached:             cached,
+		Cached:             w.cacheInventoryLocked(&w.cachedInputs, w.cfg.Stager.Cached),
 		Attempts:           []contract.AttemptReport{},
 	}
 	c.Environments = maps.Clone(w.prepFailures)
@@ -1182,6 +1183,11 @@ func (w *worker) refreshInventory(ctx context.Context) {
 				inv.Lanes[i].Tools, inv.Lanes[i].ToolsAsked = old.Tools, old.ToolsAsked
 			}
 		}
+	}
+	if inv.Fingerprint != w.inventory.Fingerprint || !slices.EqualFunc(inv.Devices, w.inventory.Devices, func(a, b contract.Device) bool {
+		return a.ID == b.ID && a.Fingerprint == b.Fingerprint
+	}) {
+		w.readyEnvironments.invalidate()
 	}
 	w.inventory, w.sentInv = inv, false
 	w.mu.Unlock()

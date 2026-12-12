@@ -5,20 +5,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sync"
 
 	"mycelium/v7/contract"
 )
 
-// A managed cache entry can require a search grant below the common cache
-// parents. Recheck that host path after a launch discovers it. The common
-// layout is probed from disk even when a worker has just started.
-type darwinPlainJobLayout struct {
-	mu    sync.Mutex
-	fault *darwinUnsafeJobGrant
-}
-
-func (h darwinHost) classifyPlainJobGrant(err error, sharedDirect, sharedSearch []string) error {
+func classifyDarwinPlainJobGrant(err error, sharedDirect, sharedSearch []string) error {
 	var unsafe *darwinUnsafeJobGrant
 	if !errors.As(err, &unsafe) {
 		return err
@@ -36,11 +27,6 @@ func (h darwinHost) classifyPlainJobGrant(err error, sharedDirect, sharedSearch 
 			Reason: "an unsafe job input grant: " + unsafe.Error(),
 		}, Err: unsafe}
 	}
-	if h.plainLayout != nil {
-		h.plainLayout.mu.Lock()
-		h.plainLayout.fault = unsafe
-		h.plainLayout.mu.Unlock()
-	}
 	return &contract.CauseError{Cause: contract.Cause{
 		Operation: "launch", Class: "host", Code: contract.CauseDarwinPlainJobIsolation, Reason: unsafe.Error(),
 	}, Err: unsafe}
@@ -50,12 +36,11 @@ func (h darwinHost) classifyPlainJobGrant(err error, sharedDirect, sharedSearch 
 // a slot. The worker only calls it for an installed plain-job pool.
 func (r *Runner) DarwinPlainJobFault(readRoots []string) string {
 	const unproven = "could not verify the macOS plain-job layout"
+	if !r.cfg.Installed || r.cfg.StateRoot == "" {
+		return ""
+	}
 	if err := r.init(); err != nil {
 		return unproven
-	}
-	h := r.host.(darwinHost)
-	if h.plainLayout == nil {
-		return ""
 	}
 	cfg := r.cfg
 	dirs := []string{cfg.StateRoot, filepath.Join(cfg.StateRoot, "attempts"), cfg.InputCache}
@@ -64,16 +49,6 @@ func (r *Runner) DarwinPlainJobFault(readRoots []string) string {
 		dirs = append(dirs, cfg.EnvironmentEntryParents...)
 	}
 
-	h.plainLayout.mu.Lock()
-	fault := h.plainLayout.fault
-	h.plainLayout.mu.Unlock()
-	if fault != nil {
-		if fault.direct {
-			readRoots = append(slices.Clone(readRoots), fault.path)
-		} else {
-			dirs = append(dirs, fault.path)
-		}
-	}
 	direct := compact([]string{r.exe, canonical(cfg.PublicImages)})
 	paths := []string{r.exe}
 	for _, path := range canonicalAll(dirs) {

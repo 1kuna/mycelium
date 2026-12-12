@@ -239,7 +239,7 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 	direct := append(slices.Concat(sharedDirect, p.Policy.Write, readPaths, p.Policy.ReadOnly), planFile)
 	search, err := darwinCheckPlainJobGrants(p.Policy.Hide, direct, append(slices.Clone(readPaths), planFile))
 	if err != nil {
-		return h.classifyPlainJobGrant(err, sharedDirect, sharedPaths)
+		return classifyDarwinPlainJobGrant(err, sharedDirect, sharedPaths)
 	}
 	for _, path := range p.Policy.Write {
 		if darwinContains(path, attemptRoot) {

@@ -118,7 +118,6 @@ type darwinHost struct {
 	cacheRoot    string
 	inputCache   string
 	entryParents []string
-	plainLayout  *darwinPlainJobLayout
 }
 
 func newHost(cfg Config) (host, error) {
@@ -127,9 +126,6 @@ func newHost(cfg Config) (host, error) {
 	}
 	h := darwinHost{installed: cfg.Installed, cacheRoot: canonical(cfg.EnvironmentCache),
 		entryParents: canonicalAll(cfg.EnvironmentEntryParents), inputCache: canonical(cfg.InputCache)}
-	if cfg.Installed && cfg.StateRoot != "" {
-		h.plainLayout = &darwinPlainJobLayout{}
-	}
 	return h, nil
 }
 

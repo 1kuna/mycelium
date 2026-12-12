@@ -395,6 +395,89 @@ func TestStalledPlainJobProbeKeepsCheckinsReportingCustody(t *testing.T) {
 	}, false)
 }
 
+func TestStalledCacheInventoryKeepsCheckinsReportingCustody(t *testing.T) {
+	for _, name := range []string{"environments", "inputs"} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			entered, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			var stall atomic.Bool
+			var blockedScans atomic.Int32
+			scan := func() []string {
+				if !stall.Load() {
+					return []string{"old"}
+				}
+				if blockedScans.Add(1) == 1 {
+					close(entered)
+				}
+				<-release
+				return []string{"fresh"}
+			}
+			ready, cached := func() []string { return []string{"environment"} }, func() []string { return []string{"input"} }
+			keys, otherKeys, other := func(c contract.Checkin) []string { return c.Ready }, func(c contract.Checkin) []string { return c.Cached }, "input"
+			if name == "environments" {
+				ready = scan
+			} else {
+				cached = scan
+				keys, otherKeys, other = otherKeys, keys, "environment"
+			}
+			h.w.cfg.Envs = cacheInventoryTestEnvs{ready: ready}
+			h.w.cfg.Stager = cacheInventoryTestStager{cached: cached}
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+			h.cycle()
+			h.until(func() bool { return slices.Contains(keys(h.api.last()), "old") }, false)
+			stall.Store(true)
+			done := make(chan struct{})
+			go func() {
+				h.cycle()
+				close(done)
+			}()
+			defer func() { unblock(); <-done }()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("a stalled cache inventory read blocked the heartbeat")
+			}
+			// An earlier scan can still be finishing, so check in until the
+			// stalled scan starts.
+			h.until(func() bool {
+				select {
+				case <-entered:
+					return true
+				default:
+					return false
+				}
+			}, false)
+			h.clock.Advance(2 * h.w.currentPeriod())
+			h.until(func() bool {
+				c := h.api.last()
+				r, ok := h.report(ref1)
+				return len(keys(c)) == 0 && slices.Contains(otherKeys(c), other) && ok && r.Phase == contract.PhaseRunning
+			}, false)
+			if got := blockedScans.Load(); got != 1 {
+				t.Fatalf("started %d scans while the first was still blocked", got)
+			}
+			unblock()
+			h.until(func() bool { return slices.Contains(keys(h.api.last()), "fresh") }, false)
+		})
+	}
+}
+
+type cacheInventoryTestEnvs struct {
+	fakeEnvs
+	ready func() []string
+}
+
+func (e cacheInventoryTestEnvs) Ready(contract.Inventory) []string { return e.ready() }
+
+type cacheInventoryTestStager struct {
+	fakeStager
+	cached func() []string
+}
+
+func (s cacheInventoryTestStager) Cached() []string { return s.cached() }
+
 func wInventorySentHealthy(w *worker) bool {
 	return w.sentInv && w.inventory.DarwinPlainJobFault == "" && w.darwinPlainRefusal == nil
 }
