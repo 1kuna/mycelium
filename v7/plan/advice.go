@@ -72,7 +72,10 @@ func (p *pass) advise() map[*machine]map[string]contract.IdleSlot {
 					continue
 				}
 				if diagnose && (a.code == missingVariant || a.code == restrictivePin) {
-					p.capacity(j, m, a.code, a.action, 0)
+					action := p.capacity(j, m, a.code, a.action, 0)
+					if !slices.Contains(action.Slots, a.slot) {
+						action.Slots = append(action.Slots, a.slot)
+					}
 				}
 				if slots[m] == nil {
 					slots[m] = map[string]contract.IdleSlot{}
@@ -156,8 +159,8 @@ func (p *pass) opportunities(j *job, m *machine) []opportunity {
 	candidate := *j
 	candidate.v = &jobView
 	hostPin := (jobView.PinHost != "" && jobView.PinHost != m.v.ID) ||
-		(jobView.Allowed != nil && !slices.Contains(jobView.Allowed, m.v.ID))
-	jobView.PinHost, jobView.PinDevice, jobView.Allowed = "", "", nil
+		(jobView.Allowed != nil && !slices.Contains(jobView.Allowed, m.v.ID)) || slices.Contains(jobView.Excluded, m.v.ID)
+	jobView.PinHost, jobView.PinDevice, jobView.Allowed, jobView.Excluded = "", "", nil, nil
 	matching := map[string]bool{}
 	var out []opportunity
 	for vi, v := range j.v.Variants {

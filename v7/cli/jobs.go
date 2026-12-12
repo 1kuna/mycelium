@@ -56,8 +56,10 @@ func status(ctx context.Context, s stdio, args []string) error {
 		if err := json.Unmarshal(raw, &j); err != nil {
 			return err
 		}
-		_, err = fmt.Fprintln(s.out, j.ID, statusLine(j))
-		return err
+		if _, err := fmt.Fprintln(s.out, j.ID, statusLine(j)); err != nil {
+			return err
+		}
+		return printPortability(s.out, j.Portability)
 	}
 	q := url.Values{}
 	if *sections != "" {
@@ -572,6 +574,7 @@ func submit(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return err
 	}
+	_ = printPortability(s.err, job.Portability)
 	_, err = fmt.Fprintln(s.out, job.ID)
 	return err
 }

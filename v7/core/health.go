@@ -8,12 +8,12 @@ import (
 	"mycelium/v7/store"
 )
 
-type missKey struct{ machine, job, cause string }
+type missKey struct{ machine, job, cause, project string }
 
 func capacityKeys(p contract.Plan) map[missKey]bool {
 	keys := make(map[missKey]bool, len(p.Capacity))
 	for _, a := range p.Capacity {
-		keys[missKey{a.Machine, a.Job, a.Cause}] = true
+		keys[missKey{a.Machine, a.Job, a.Cause, a.Project}] = true
 	}
 	return keys
 }
@@ -24,12 +24,62 @@ func recordCapacityChanges(w *txn, previous, current contract.Plan) {
 	old, next := capacityKeys(previous), capacityKeys(current)
 	for k := range old {
 		if !next[k] {
-			w.recordCapacity(contract.CapacityMiss{At: previous.At, Machine: k.machine, Job: k.job, Cause: k.cause})
+			w.recordCapacity(contract.CapacityMiss{At: previous.At, Machine: k.machine, Job: k.job, Cause: k.cause, Project: k.project})
 		}
 	}
 	for k := range next {
 		if !old[k] {
-			w.recordCapacity(contract.CapacityMiss{At: current.At, Machine: k.machine, Job: k.job, Cause: k.cause})
+			w.recordCapacity(contract.CapacityMiss{At: current.At, Machine: k.machine, Job: k.job, Cause: k.cause, Project: k.project})
+		}
+	}
+}
+
+type capacitySlot struct{ machine, slot string }
+
+type projectSlot struct {
+	capacitySlot
+	project string
+}
+
+func (s projectSlot) spell(since, through time.Time) contract.CapacityMiss {
+	return contract.CapacityMiss{Machine: s.machine, Project: s.project, Slot: s.slot, Since: since, At: through}
+}
+
+// Reuse the fleet idle ledger's classified slots and the planner's per-job
+// evidence. One slot can be useful to several projects at once. Within a
+// project it counts only once even when several jobs or changes could use it.
+func projectIdleSlots(p contract.Plan, previous map[projectSlot]time.Time) map[projectSlot]time.Time {
+	idle := map[capacitySlot]bool{}
+	for _, s := range p.Idle {
+		if s.Opportunity {
+			idle[capacitySlot{s.Machine, s.Slot}] = true
+		}
+	}
+	next := map[projectSlot]time.Time{}
+	for _, a := range p.Capacity {
+		if a.Project == "" {
+			continue
+		}
+		for _, slot := range a.Slots {
+			s := capacitySlot{a.Machine, slot}
+			if !idle[s] {
+				continue
+			}
+			key := projectSlot{s, a.Project}
+			since := previous[key]
+			if since.IsZero() {
+				since = p.At
+			}
+			next[key] = since
+		}
+	}
+	return next
+}
+
+func recordClosedCapacitySpells(w *txn, through time.Time, previous, next map[projectSlot]time.Time) {
+	for slot, since := range previous {
+		if _, open := next[slot]; !open && through.After(since) {
+			w.recordCapacity(slot.spell(since, through))
 		}
 	}
 }

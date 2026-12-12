@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strings"
@@ -60,6 +61,56 @@ func statusLine(j contract.Job) string {
 
 func waitLine(s contract.WaitState) string {
 	return s.ID + " " + statusLine(contract.Job{ID: s.ID, State: s.State, Reason: s.Reason, VariantAdvice: s.VariantAdvice})
+}
+
+func printPortability(out io.Writer, p *contract.JobPortability) error {
+	if p == nil {
+		return nil
+	}
+	var missing, idle int
+	var reasoned, unreasoned []string
+	targets, fields := map[string]bool{}, map[string]bool{}
+	for _, block := range p.Blocked {
+		if block.Cause == contract.CapacityVariant {
+			missing++
+			if block.Idle {
+				idle++
+			}
+			for _, t := range block.Targets {
+				targets[t.OS+"/"+t.Arch+"/"+t.Platform] = true
+			}
+		}
+		noReason := false
+		for _, placement := range block.Placement {
+			if placement.Unreasoned {
+				fields[placement.Field] = true
+				noReason = true
+			}
+		}
+		if noReason {
+			unreasoned = append(unreasoned, block.Machine)
+		} else if len(block.Placement) > 0 {
+			reasoned = append(reasoned, block.Machine)
+		}
+	}
+	line := []string{fmt.Sprintf("Portability: %d of %d fleet %s eligible", p.EligibleMachines, p.FleetMachines, plural(p.FleetMachines, "machine"))}
+	if missing > 0 {
+		capacity := fmt.Sprintf("%d %s", missing, plural(missing, "machine"))
+		if idle == missing {
+			capacity = fmt.Sprintf("%d idle %s", idle, plural(idle, "machine"))
+		} else if idle > 0 {
+			capacity += fmt.Sprintf(", %d with idle capacity", idle)
+		}
+		line = append(line, fmt.Sprintf("Add and test variants for %s (%s)", capacity, strings.Join(slices.Sorted(maps.Keys(targets)), ", ")))
+	}
+	if len(unreasoned) > 0 {
+		line = append(line, fmt.Sprintf("Placement without a reason (%s) blocks %s", strings.Join(slices.Sorted(maps.Keys(fields)), ", "), strings.Join(unreasoned, ", ")))
+	}
+	if len(reasoned) > 0 {
+		line = append(line, fmt.Sprintf("Placement blocks %s, review if flexible", strings.Join(reasoned, ", ")))
+	}
+	_, err := fmt.Fprintln(out, strings.Join(line, ". ")+".")
+	return err
 }
 
 // fleetSummary is the fleet's state, its counts and the first thing that

@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,21 +22,32 @@ import (
 func health(ctx context.Context, s stdio, args []string) error {
 	f, auth := newFlags(s, "health")
 	asJSON := f.Bool("json", false, "print capacity actions and counts as JSON")
+	project := f.String("project", "", "show portability opportunities for this project's jobs")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
 	if f.NArg() != 0 {
-		return errors.New("usage: myce health [--json]")
+		return errors.New("usage: myce health [--project PROJECT] [--json]")
 	}
 	c, err := auth.client()
 	if err != nil {
 		return err
 	}
 	var report contract.HealthReport
-	if err := c.Call(ctx, http.MethodGet, "/api/health", nil, &report); err != nil {
+	path := "/api/health"
+	if isSet(f, "project") {
+		path += "?" + (url.Values{"project": {*project}}).Encode()
+	}
+	if err := c.Call(ctx, http.MethodGet, path, nil, &report); err != nil {
 		return err
 	}
-	addLocalProcesses(&report, auth.config, c.Queue())
+	if isSet(f, "project") {
+		if report.Project == "" || report.Project != *project {
+			return errors.New("queue did not return project-scoped health")
+		}
+	} else {
+		addLocalProcesses(&report, auth.config, c.Queue())
+	}
 	if *asJSON {
 		return printJSON(s.out, report)
 	}
@@ -68,15 +80,27 @@ func addLocalProcesses(report *contract.HealthReport, config, queue string) {
 
 func printHealth(out io.Writer, report contract.HealthReport) error {
 	var text strings.Builder
-	fmt.Fprintf(&text, "Capacity evidence for the last %.0f h. Eligible jobs are counted individually and may share the same capacity.\n",
-		report.Now.Sub(report.From).Hours())
+	window := report.Now.Sub(report.From).Hours()
+	if report.Project != "" {
+		fmt.Fprintf(&text, "Portability opportunities for project %s in the last %.0f h. Jobs may share the same idle capacity.\n",
+			report.Project, window)
+		if len(report.Machines) == 0 {
+			fmt.Fprintln(&text, "  No jobs blocked by missing variants or restrictive placement.")
+		}
+	} else {
+		fmt.Fprintf(&text, "Capacity evidence for the last %.0f h. Eligible jobs are counted individually and may share the same capacity.\n", window)
+	}
 	if w := report.Webhooks; w != nil {
 		fmt.Fprintf(&text, "Webhook delivery retrying after failure (%d submission, %d completion).\n",
 			w.SubmissionRetrying, w.CompletionRetrying)
 	}
 	for _, m := range report.Machines {
-		fmt.Fprintf(&text, "\n%s  idle slot-hours %.2f defect / %.2f opportunity / %.2f legitimate\n",
-			m.ID, m.Idle.Defect, m.Idle.Opportunity, m.Idle.Legitimate)
+		if report.Project == "" {
+			fmt.Fprintf(&text, "\n%s  idle slot-hours %.2f defect / %.2f opportunity / %.2f legitimate\n",
+				m.ID, m.Idle.Defect, m.Idle.Opportunity, m.Idle.Legitimate)
+		} else {
+			fmt.Fprintf(&text, "\n%s  %.2f observed idle slot-hours the project could have used\n", m.ID, m.Idle.Opportunity)
+		}
 		for _, state := range []string{contract.EnvironmentPending, contract.EnvironmentBuilding, contract.EnvironmentReady, contract.EnvironmentFailed} {
 			if n := m.Environments[state]; n > 0 {
 				fmt.Fprintf(&text, "  Environment %s for %d waiting %s.\n", state, n, plural(n, "job"))
@@ -94,6 +118,9 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 		}
 		for _, cause := range slices.Sorted(maps.Keys(m.Missed)) {
 			fmt.Fprintf(&text, "  %d %s blocked by %s in this window.\n", m.Missed[cause], plural(m.Missed[cause], "job"), strings.ReplaceAll(cause, "_", " "))
+			if jobs := m.BlockedJobs[cause]; len(jobs) > 0 {
+				fmt.Fprintf(&text, "    %s\n", strings.Join(jobs, ", "))
+			}
 		}
 		for _, stage := range slices.Sorted(maps.Keys(m.Refusals)) {
 			fmt.Fprintf(&text, "  %d storage-floor refusals at %s in this window.\n", m.Refusals[stage], stage)

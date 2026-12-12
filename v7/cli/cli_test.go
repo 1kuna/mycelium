@@ -191,6 +191,23 @@ func TestHealthPrintsRetryingWebhooks(t *testing.T) {
 	}
 }
 
+func TestEntryRunIncludesPortabilityInReceiptOutput(t *testing.T) {
+	f, url := newFake(t)
+	f.keys["portability"] = jobID
+	f.add(contract.Job{ID: jobID, State: contract.StateQueued, Portability: &contract.JobPortability{
+		FleetMachines: 2, EligibleMachines: 1, Blocked: []contract.PortabilityBlock{
+			{Machine: "mac", Cause: contract.CapacityVariant, Targets: []contract.ExecutionTarget{{OS: "darwin", Arch: "arm64", Platform: "metal"}}},
+		},
+	}})
+	t.Chdir(project(t))
+	stdout, stderr, code := runCLI(t, url, "", "run", "--entry", "report", "--key", "portability")
+	var r receipt
+	if err := json.Unmarshal([]byte(stdout), &r); code != 0 || err != nil || r.Portability == nil ||
+		r.Portability.EligibleMachines != 1 || !strings.Contains(stderr, "darwin/arm64/metal") {
+		t.Fatalf("exit %d stdout %q stderr %q decode %v", code, stdout, stderr, err)
+	}
+}
+
 // A wrong token is refused, and the refusal never echoes the token used.
 func TestUnauthenticated(t *testing.T) {
 	_, url := newFake(t)

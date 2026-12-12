@@ -63,11 +63,7 @@ func (q *Queue) Job(ctx context.Context, id string) (contract.Job, error) {
 		q.mu.Unlock()
 		return contract.Job{}, err
 	}
-	out := q.project(j)
-	fam := q.livePieces(j)
-	lastGranted := max(j.Attempt, j.LastGranted)
-	q.mu.Unlock()
-	return q.results(q.history(out, lastGranted), fam), nil
+	return q.readJob(j), nil
 }
 
 // reply is the detailed reply for a job a write just committed. The caller
@@ -79,10 +75,29 @@ func (q *Queue) reply(id string) contract.Job {
 		q.mu.Unlock()
 		return contract.Job{ID: id}
 	}
+	return q.readJob(j)
+}
+
+// readJob snapshots the detailed reply and releases q.mu before doing
+// eligibility checks or reading retained attempts and pieces.
+func (q *Queue) readJob(j *store.Job) contract.Job {
 	out := q.project(j)
 	fam := q.livePieces(j)
 	lastGranted := max(j.Attempt, j.LastGranted)
+	var view contract.View
+	var variants []contract.Variant
+	var ext *contract.Extension
+	if q.cfg.Portability != nil {
+		view = contract.View{At: q.clock.Now(), Plan: q.plan, Policy: q.policy}
+		for _, m := range q.machines {
+			view.Machines = append(view.Machines, q.machineView(m, view.At, nil))
+		}
+		variants, ext = q.variants[j.ID], q.extensionFor(j.Spec)
+	}
 	q.mu.Unlock()
+	if q.cfg.Portability != nil {
+		out.Portability = q.cfg.Portability(out, variants, ext, view)
+	}
 	return q.results(q.history(out, lastGranted), fam)
 }
 
@@ -444,6 +459,9 @@ func (q *Queue) View(ctx context.Context) (contract.View, error) {
 	q.mu.Lock()
 	now := q.clock.Now()
 	v := contract.View{At: now, Plan: q.plan, Policy: q.policy}
+	for slot, since := range q.capacitySpells {
+		v.CapacitySpells = append(v.CapacitySpells, slot.spell(since, q.plan.At))
+	}
 	v.Seq = q.db.Seq()
 	live := map[string]bool{}
 	for _, j := range q.jobs {

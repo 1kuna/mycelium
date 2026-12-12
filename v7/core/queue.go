@@ -35,6 +35,7 @@ type Config struct {
 	Planner     contract.Planner
 	Learn       func(obs []contract.Observation, now time.Time) contract.Estimator
 	Variants    contract.VariantCompiler
+	Portability contract.JobPortabilityFunc
 	Register    func(contract.Extension) (contract.Extension, error) // validates an extension and computes its digest
 	// LegacyFingerprint is r6.77's fingerprint of a folded spec as
 	// submitted; keyed bindings imported from r6.77 are matched by it.
@@ -79,6 +80,8 @@ type Queue struct {
 	named        map[string]bool   // files commits named while CondemnFiles scans the index; nil otherwise
 	sweep        sync.Mutex        // serializes changes to the active file sweep
 	sweepBefore  time.Time         // index cutoff of the active sweep
+
+	capacitySpells map[projectSlot]time.Time // first observation of each project's open idle spell
 
 	// Check-in arrivals must be recorded even when the queue writer stalls.
 	// contactMu protects only this in-memory registry and never acquires mu.
