@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/smoketest"
 )
 
 const jobID = "new00000000000000000000000000001" // the fake's first submitted job
@@ -145,6 +146,9 @@ func TestCLIGolden(t *testing.T) {
 		{name: "unknown", args: []string{"frobnicate"}, stderr: "unknown command", code: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if slices.Contains(tc.args, "--smoke") {
+				smoketest.Require(t)
+			}
 			f, url := newFake(t)
 			for _, j := range []contract.Job{running, queued, done, failed, expired} {
 				f.add(j)
@@ -279,6 +283,7 @@ func TestInit(t *testing.T) {
 }
 
 func TestLockedEntrySmokeMatchesSubmission(t *testing.T) {
+	smoketest.Require(t)
 	f, url := newFake(t)
 	f.resolveEligible = true
 	dir := t.TempDir()
