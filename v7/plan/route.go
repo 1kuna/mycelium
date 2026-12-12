@@ -126,11 +126,11 @@ func expectedRun(j *contract.JobView, e contract.Estimate) time.Duration {
 }
 
 func (p *pass) routes(j *job) []*route {
-	routes := p.placementRoutes(j)
 	if j.v.YieldTo != "" {
-		p.honorYield(routes, p.jobs[j.v.YieldTo])
+		j.yield = p.yieldFence(p.jobs[j.v.YieldTo])
+		defer func() { j.yield = nil }()
 	}
-	return routes
+	return p.placementRoutes(j)
 }
 
 // Only real placement needs a forecast. Openings and advice ask whether
@@ -387,7 +387,7 @@ func (r *route) sizeDevices() string {
 	return ""
 }
 
-// fenceOf is the first higher-ranked head's fence that refuses r, plus
+// fenceOf is the first applicable fence that refuses r, plus
 // whether admission relied on movable backfill. Before accepting movable
 // backfill or refusing r, card jobs try every other fitting card set and
 // prefer one admitted cleanly without backfill (MY-70).
@@ -433,6 +433,11 @@ func (p *pass) refusingFence(r *route, start time.Time) (*fence, bool) {
 				return f, false
 			}
 			usedBF = usedBF || bf
+		}
+	}
+	if f := r.j.yield; f != nil && f.r.m == r.m {
+		if ok, _ := f.admits(p, r, start); !ok {
+			return f, false
 		}
 	}
 	return nil, usedBF

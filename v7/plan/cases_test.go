@@ -534,6 +534,8 @@ func TestScarceHostYieldLeavesSpareCardUsable(t *testing.T) {
 		}
 	}
 
+	// Only one holder has released. Packing would put it back on the
+	// occupied card, but the waiter needs that card once the other exits.
 	a = node(a.ID, 16, 64, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24})
 	older.State, older.Running = contract.StateQueued, nil
 	older.PlannedStops, older.LastPlannedStop, older.YieldTo = 1, t0, waiter.ID

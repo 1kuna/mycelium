@@ -54,6 +54,7 @@ type job struct {
 	v       *contract.JobView
 	rank    rankKey
 	only    *machine // the one machine it could start on now, if exactly one
+	yield   *fence   // room owed to the named waiter while choosing this job's route
 	started *route
 	here    map[string]contract.Reason // what blocks it on each machine
 }
