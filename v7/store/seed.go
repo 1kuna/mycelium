@@ -18,7 +18,7 @@ import (
 const seedAppID = 0x4d594353 // MYCS in the SQLite file header
 
 var errSeed = errors.New("store: standalone write unavailable on a seed or replica")
-var errPublicationExpired = errors.New("store: seed expired during publication")
+var errPublicationExpired = errors.New("store: seed pin expired")
 
 // Register the resolved parent, even when the caller uses a movable alias.
 // The final name belongs to the seed and must never be followed as a link.
@@ -207,7 +207,7 @@ func (d *DB) confirmSeed(root *os.Root, id, path string) error {
 func publicationExpired() error {
 	reason := contract.Reason{
 		Code: contract.ReasonCustodyUnconfirmed, Owner: contract.OwnerOperator,
-		Detail: "The source journal expired the seed pin during backup or publication",
+		Detail: "The source journal no longer holds the seed pin",
 		Clears: "A new seed covers the retained journal.",
 		Next:   "Finish recovery of pending staging, then take a fresh backup.",
 	}
@@ -381,13 +381,7 @@ func (d *DB) copySeed(ctx context.Context, id string, dir *os.Root, created os.F
 	if err := copy.Close(); err != nil {
 		return err
 	}
-	if err := d.movePin(id, &base); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return publicationExpired()
-		}
-		return err
-	}
-	return nil
+	return d.movePin(id, &base)
 }
 
 // SeedPin recovers a published seed's replay identity after a lost reply.

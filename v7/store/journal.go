@@ -301,6 +301,9 @@ func (d *DB) movePin(id string, applied *uint64) error {
 	if err := d.updateJournal(func(tx *sql.Tx) error {
 		var old uint64
 		if err := tx.QueryRow("SELECT applied FROM migration_pins WHERE id=?", id).Scan(&old); err != nil {
+			if applied != nil && errors.Is(err, sql.ErrNoRows) {
+				return publicationExpired()
+			}
 			return err
 		}
 		if applied == nil {
@@ -385,9 +388,18 @@ func (d *DB) JournalBatch(id string, seq uint64) ([]byte, error) {
 	// Read the pin, floor and any pieces in one snapshot. Retired rows can
 	// still exist (even partially) until the coordinator reclaims them.
 	if err := d.Read(func(t *Tx) error {
-		err := t.tx.QueryRow(`SELECT batch FROM migration_journal WHERE seq=?
+		// Distinguish an expired pin from a missing sequence on a live pin.
+		var found bool
+		err := t.tx.QueryRow(`SELECT seq IS NOT NULL,batch FROM migration_pins
+			LEFT JOIN migration_journal ON seq=?
 			AND seq>(SELECT applied FROM migration_pins WHERE id='')
-			AND EXISTS(SELECT 1 FROM migration_pins WHERE id=? AND id<>'')`, seq, id).Scan(&data)
+			WHERE id=? AND id<>''`, seq, id).Scan(&found, &data)
+		if errors.Is(err, sql.ErrNoRows) {
+			return publicationExpired()
+		}
+		if err == nil && !found {
+			return sql.ErrNoRows
+		}
 		if err != nil || len(data) != 0 {
 			return err
 		}

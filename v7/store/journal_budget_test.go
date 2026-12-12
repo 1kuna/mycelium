@@ -51,9 +51,16 @@ func TestJournalByteBoundary(t *testing.T) {
 	if _, err := d.Write(func(tx *Tx) error { return tx.Put(Settings, "next", true) }); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.JournalBatch(slow, 2); err == nil {
-		t.Fatal("slow pin survived cumulative byte expiry before takeover")
+	requireExpired := func(op string, err error) {
+		t.Helper()
+		var hold *memberfs.BootstrapHold
+		if !errors.Is(err, errPublicationExpired) || !errors.As(err, &hold) ||
+			hold.Hold.Code != contract.ReasonCustodyUnconfirmed || !strings.Contains(hold.Hold.Next, "fresh backup") {
+			t.Fatalf("%s missing fresh-backup hold: %v", op, err)
+		}
 	}
+	_, err = d.JournalBatch(slow, 2)
+	requireExpired("JournalBatch", err)
 	// Even the cursor at 1 cannot cross a gap at 2. The first batch
 	// still occupies the entire budget until the coordinator returns.
 	if pins, err := d.SeedPins(); err != nil || len(pins) != 0 {
@@ -69,9 +76,7 @@ func TestJournalByteBoundary(t *testing.T) {
 	if j.disk.limit != uint64(limit) {
 		t.Fatal("forgot persisted limit")
 	}
-	if err := j.AdvanceSeed(fast, 2); err == nil {
-		t.Fatal("takeover revived a cursor across a gap")
-	}
+	requireExpired("AdvanceSeed", j.AdvanceSeed(fast, 2))
 	checkJournalBytes(t, d, 0)
 	current, _ := backupSeed(t, j)
 	if _, err := d.Write(func(tx *Tx) error {
