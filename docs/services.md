@@ -16,12 +16,16 @@ A service controller with queue access submits a regular job spec to
 `preemptible: true` and one `fan_out.pieces` key per identical copy. All
 copies start from the same command and inputs, without an upstream dependency.
 
-The queue either grants every piece together or returns HTTP 409 with
+The queue either admits every piece together or returns HTTP 409 with
 `code: replica_capacity`, an integer `available` and the placement reason
-in `error`. A refusal creates no work and leaves the key free. After a lost
-reply, repeat the identical request with its key. A grant reserves room for
-startup. The controller must check readiness and cancel the parent if startup
-fails. After admission each piece can yield and restart independently.
+in `error`. A refusal creates no work, orders no stops and leaves the key
+free. Availability includes room the planner can reclaim from lower-tier
+resumable attempts. Admission orders those attempts to save. A piece using
+that room waits for release and fresh measurements before it starts.
+
+After a lost reply, repeat the identical request with its key. The controller
+must check readiness and cancel the parent if startup fails. After admission
+each piece can yield and restart independently.
 
 ## Chat gateway
 

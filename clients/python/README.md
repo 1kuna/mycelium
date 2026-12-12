@@ -51,8 +51,9 @@ client.download_results(job["id"], "accepted")  # verified {name: path}
 ```
 
 - `client.submit(job, replicas=2)` requests two identical copies of a keyed,
-  preemptible interactive job. Check both servers for readiness after the
-  grant. Catch `mycelium.ReplicaCapacityError` to read `error.available` and
+  preemptible interactive job. A copy may wait for a lower-tier attempt to
+  save and release its device. Check both servers for readiness after
+  admission. Catch `mycelium.ReplicaCapacityError` to read `error.available` and
   `error.reason`. A submission key conflict raises `APIError` with code
   `submission_key_conflict`.
 - `client.status()` returns the compact view; `sections=`, `jobs="all"`,

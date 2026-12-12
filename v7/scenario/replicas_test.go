@@ -173,6 +173,67 @@ func TestReplicaRefusalDiscardsStop(t *testing.T) {
 	f.until("normal placement preempts the experiment", func() bool { return m.stopped(holder.ID) != nil })
 }
 
+func TestReplicaAdmissionReclaimsResumableWork(t *testing.T) {
+	f := newFleet(t, xpuHost)
+	m := f.machine("xpu-a")
+	a := f.submit(resumable(xpuJob("train-a", "experiment", "")))
+	b := f.submit(resumable(xpuJob("train-b", "experiment", "")))
+	f.until("both cards busy", func() bool { return m.runs(a.ID) && m.runs(b.ID) })
+	f.step()
+	const path = "/api/jobs/replicas"
+	s := replicaSpec("reclaim")
+	s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: "third"})
+	status, body := f.call("POST", path, s)
+	var refusal contract.APIError
+	if status != 409 || json.Unmarshal(body, &refusal) != nil || refusal.Available == nil || *refusal.Available != 2 {
+		t.Fatalf("capacity response %d %s", status, body)
+	}
+	f.step()
+	if m.stopped(a.ID) != nil || m.stopped(b.ID) != nil {
+		t.Fatal("a refused set ordered saves")
+	}
+	s.FanOut.Pieces = s.FanOut.Pieces[:2]
+	status, body = f.call("POST", path, s)
+	var parent contract.Job
+	if status != 200 || json.Unmarshal(body, &parent) != nil || parent.FanOut == nil || len(parent.FanOut.Children) != 2 {
+		t.Fatalf("admission %d %s", status, body)
+	}
+	if code, reply := f.call("POST", path, replicaSpec("competing")); code != 409 {
+		t.Fatalf("double-booked releasing cards: %d %s", code, reply)
+	}
+	f.until("save orders", func() bool { return m.stopped(a.ID) != nil && m.stopped(b.ID) != nil })
+	for _, id := range parent.FanOut.Children {
+		if f.state(id) != contract.StateQueued || m.runs(id) {
+			t.Fatal("granted before the previous owner released")
+		}
+	}
+	for _, id := range []string{a.ID, b.ID} {
+		if d := m.stopped(id); !d.Save || d.Cause != contract.StopPreempt || d.Grace <= 0 {
+			t.Fatalf("expected interactive save: %+v", d)
+		}
+		if ack, err := m.save(id, 1, "state"); err != nil || !ack.Accepted {
+			t.Fatalf("save %+v: %v", ack, err)
+		}
+		if err := m.exit(id, 143, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range parent.FanOut.Children {
+		f.until("replica takes released card", m.runsAny(id))
+	}
+	for _, id := range parent.FanOut.Children {
+		if err := m.exit(id, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{a.ID, b.ID} {
+		f.until("experiment resumes", m.runsAny(id))
+		if l := m.attempt(id).launch; l.Resume == nil || l.Resume.Generation != 1 {
+			t.Fatalf("lost checkpoint: %+v", l.Resume)
+		}
+	}
+}
+
 func TestReplicaAdmissionConcurrent(t *testing.T) {
 	f := newFleet(t, xpuHost)
 	outcomes := make(chan error, 2)

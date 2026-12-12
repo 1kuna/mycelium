@@ -398,6 +398,11 @@ func (p *pass) makeRoom(j *job, routes, wait []*route, only *machine) bool {
 	}
 	var best *option
 	pending := (*holder).releasing
+	admitting := p.s.AdmitReplicas != "" && j.v.Group == p.s.AdmitReplicas
+	if admitting {
+		// Other stops can be overdue or already owed to another set.
+		pending = func(h *holder) bool { return h.forAdmission && h.releasing() }
+	}
 	var on *machine
 	var cands []*holder
 	var causes []contract.StopCause
@@ -406,7 +411,7 @@ func (p *pass) makeRoom(j *job, routes, wait []*route, only *machine) bool {
 		if on != r.m {
 			on, cands, causes = r.m, nil, nil
 			for _, h := range on.holders {
-				if c, ok := p.cause(j, h, on == only); ok {
+				if c, ok := p.cause(j, h, on == only); ok && (!admitting || c == contract.StopPreempt && h.a.Resumable) {
 					cands, causes = append(cands, h), append(causes, c)
 				}
 			}
@@ -443,6 +448,7 @@ func (p *pass) makeRoom(j *job, routes, wait []*route, only *machine) bool {
 	}
 	for i, h := range best.victims {
 		p.stop(h, best.causes[i], j.v.ID, replacing)
+		h.forAdmission = admitting
 	}
 	r := best.r
 	cards, fits := r.m.fit(r, pending)
@@ -464,7 +470,15 @@ func (p *pass) makeRoom(j *job, routes, wait []*route, only *machine) bool {
 		}
 		by = maxTime(by, forecast)
 	}
-	p.head(j, r, contract.ReasonReleasing, by, false, pending, "")
+	if admitting {
+		// A forecast fence can be shared by successive waiters. Here every
+		// copy must fit concurrently. Charge its cards, RAM, cores and limits
+		// in this preview only. Actual starts still require measured release.
+		p.take(r, cards)
+		p.out.Reasons[j.v.ID] = p.reason(contract.ReasonReleasing, r.m.v.ID, &by, "")
+	} else {
+		p.head(j, r, contract.ReasonReleasing, by, false, pending, "")
+	}
 	return true
 }
 
