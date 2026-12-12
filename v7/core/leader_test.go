@@ -38,7 +38,7 @@ type voters struct {
 
 func newVoters(t *testing.T, e *env) *voters {
 	t.Helper()
-	v := &voters{t: t, wire: make(chan peerFrame, 256)}
+	v := &voters{t: t, wire: make(chan peerFrame, 2*shared.MaxDecisionFrames)}
 	source := e.q.db
 	journal, err := source.StartJournal()
 	if err != nil {

@@ -207,7 +207,12 @@ func (n *Node) order(term uint64, data []byte) error {
 	if len(data) > maxDecisionBytes-appendHeaderBytes {
 		return ErrDecisionTooLarge
 	}
-	return n.raw.Propose(bytes.Clone(data))
+	if n.queue == nil {
+		// Custom callers own their buffers. PrepareDecision already
+		// returned an immutable, privately owned entry.
+		data = bytes.Clone(data)
+	}
+	return n.raw.Propose(data)
 }
 
 func (n *Node) run(step func() error) error {
@@ -280,6 +285,22 @@ func (n *Node) send(msg pb.Message) error {
 	if msg.Type == pb.MsgApp && msg.Size() > maxDecisionBytes {
 		return ErrDecisionTooLarge
 	}
+	// Raft permits one entry larger than MaxSizePerMsg. Keep its immutable
+	// data separate so protobuf never copies the full decision per peer.
+	if msg.Type == pb.MsgApp && msg.Term != 0 && len(msg.Entries) == 1 && len(msg.Entries[0].Data) > maxAppendFrame {
+		entry := msg.Entries[0]
+		data := entry.Data
+		entry.Data = nil
+		msg.Entries = []pb.Entry{entry}
+		header, err := msg.Marshal()
+		if err != nil {
+			return err
+		}
+		if len(header) > appendHeaderBytes {
+			return ErrDecisionTooLarge
+		}
+		return n.sendParts(msg.To, header, data)
+	}
 	data, err := msg.Marshal()
 	if err != nil {
 		return err
@@ -288,7 +309,7 @@ func (n *Node) send(msg pb.Message) error {
 		if msg.Term == 0 {
 			return ErrFrameTooLarge
 		}
-		return n.sendParts(msg.To, data)
+		return n.sendParts(msg.To, nil, data)
 	}
 	n.cfg.Send(msg.To, data)
 	return nil

@@ -2,18 +2,91 @@ package shared
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"mycelium/v7/api"
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
+	"mycelium/v7/files"
 	"mycelium/v7/store"
 
 	pb "go.etcd.io/raft/v3/raftpb"
 )
+
+// Drive the real HTTP decoder, extension validator, captured SQLite write
+// and Raft transport without depending on the unfinished core authority.
+type registrationQueue struct {
+	contract.Queue
+	m      *network
+	leader *Node
+	id     string
+}
+
+func (q *registrationQueue) AddExtension(ctx context.Context, in contract.Extension) (contract.ExtensionRegistration, error) {
+	ext, err := env.Register(in)
+	if err != nil {
+		return contract.ExtensionRegistration{}, err
+	}
+	q.id = ext.Digest
+	r, err := q.leader.Write(ctx, q.leader.LeaderTerm(), store.Operation{ID: q.id}, func(tx *store.Tx) ([]byte, error) {
+		return nil, tx.Put(store.Extensions, q.id, store.RegisteredExtension{Extension: ext, RegistrationOrder: 2})
+	})
+	if err != nil {
+		return contract.ExtensionRegistration{}, err
+	}
+	q.m.drain()
+	_, err = r.Wait()
+	return contract.ExtensionRegistration{OK: err == nil}, err
+}
+
+func TestMaxRegistrationHTTP(t *testing.T) {
+	m := queueCluster(t)
+	q := &registrationQueue{m: m, leader: m.campaign()}
+	blobs, err := files.OpenStore(t.TempDir(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := api.Handler(q, blobs, api.Options{Token: "test"})
+	doc := []byte("name: demo\nversion: '1'\npurpose: Max request\nplatforms: [cpu]\nrun: [python]\n")
+	prefix := `{"files":{"extension.yaml":"` + base64.StdEncoding.EncodeToString(doc) + `","payload":"`
+	const suffix = `"}}`
+	space := contract.MaxRequestBody - len(prefix) - len(suffix)
+	// Stream the largest whole base64 value and pad the request to the
+	// last accepted byte. No second request-sized test buffer is needed.
+	block := strings.Repeat("A", 1<<20)
+	body := []io.Reader{strings.NewReader(prefix)}
+	for remaining := space / 4 * 4; remaining > 0; remaining -= len(block) {
+		body = append(body, strings.NewReader(block[:min(remaining, len(block))]))
+	}
+	body = append(body, strings.NewReader(suffix+strings.Repeat(" ", space%4)))
+	req := httptest.NewRequest(http.MethodPost, "/api/extensions", io.MultiReader(body...))
+	req.Header.Set("Authorization", "Bearer test")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("maximum HTTP registration failed: %d %s", w.Code, w.Body.String())
+	}
+	for _, peer := range m.peers[1:4] {
+		var row store.RegisteredExtension
+		err := peer.node.queue.Read(func(tx *store.Tx) error {
+			_, err := tx.Get(store.Extensions, q.id, &row)
+			return err
+		})
+		if err != nil || row.Digest != q.id || len(row.Files["payload"]) != space/4*3 ||
+			bytes.Count(row.Files["payload"], []byte{0}) != space/4*3 {
+			t.Fatalf("member %d lost maximum registration: %v", peer.id.Member, err)
+		}
+	}
+}
 
 func TestChunkedRegistration(t *testing.T) {
 	m := queueCluster(t)
@@ -32,6 +105,15 @@ variants:
       run: {lock_file: uv.lock, python: "3.12"}
     execution:
       main: {command: [python], environment: run}
+  - target: {os: linux, arch: arm64, platform: cpu}
+    environments: {run: {lock_file: uv.lock, python: "3.12"}}
+    execution: {main: {command: [python], environment: run}}
+  - target: {os: darwin, arch: arm64, platform: cpu}
+    environments: {run: {lock_file: uv.lock, python: "3.12"}}
+    execution: {main: {command: [python], environment: run}}
+  - target: {os: windows, arch: amd64, platform: cpu}
+    environments: {run: {lock_file: uv.lock, python: "3.12"}}
+    execution: {main: {command: [python], environment: run}}
 `, version)
 		ext, err := env.Register(contract.Extension{Files: map[string][]byte{
 			"extension.yaml": []byte(doc), "uv.lock": lock, "pyproject.toml": []byte("[project]\nname = 'demo'\n"),
@@ -56,7 +138,7 @@ variants:
 		for _, peer := range m.peers[1:] {
 			n := peer.node
 			entries, err := n.log.Entries(index, index+1, maxDecisionBytes)
-			if err != nil || len(entries) != 1 || len(entries[0].Data) <= maxChunkBytes ||
+			if err != nil || len(entries) != 1 || len(entries[0].Data) >= 2*len(lock) || bytes.Count(entries[0].Data, lock) != 1 ||
 				n.log.last != index || n.applied != index || n.queue.Seq() != seq {
 				t.Fatalf("member %d did not commit one complete registration: %v", peer.id.Member, err)
 			}
@@ -65,9 +147,13 @@ variants:
 				_, err := tx.Get(store.Extensions, ext.Digest, &got)
 				return err
 			})
-			if err != nil || got.RegistrationOrder != seq || len(got.Variants) != 1 ||
-				!bytes.Equal(got.Files["uv.lock"], lock) || !bytes.Equal(got.Variants[0].Environments["run"].Files["uv.lock"], lock) {
+			if err != nil || got.RegistrationOrder != seq || len(got.Variants) != 4 || !bytes.Equal(got.Files["uv.lock"], lock) {
 				t.Fatalf("member %d lost registration bytes: %v", peer.id.Member, err)
+			}
+			for _, variant := range got.Variants {
+				if !bytes.Equal(variant.Environments["run"].Files["uv.lock"], lock) {
+					t.Fatalf("member %d lost lock for %v", peer.id.Member, variant.Target)
+				}
 			}
 		}
 		retry, err := leader.Write(t.Context(), leader.LeaderTerm(), op, neverExecute)
@@ -245,7 +331,7 @@ func TestChunkedDecisionCap(t *testing.T) {
 	term := leader.LeaderTerm()
 	// Short IDs leave spare header space. A sender cannot use it to
 	// exceed the proposal limit, even with valid chunk and message hashes.
-	const limit = 16<<20 - appendHeaderBytes
+	const limit = 2*contract.MaxRequestBody - appendHeaderBytes
 	data := make([]byte, limit+1)
 	for _, size := range []int{limit + 1, limit} {
 		msg := pb.Message{Type: pb.MsgApp, From: 1, To: 2, Term: term, LogTerm: term, Index: last, Commit: last,
@@ -254,6 +340,9 @@ func TestChunkedDecisionCap(t *testing.T) {
 			t.Fatal(err)
 		}
 		frames := m.queue
+		if len(frames) == 0 || len(frames) > MaxDecisionFrames {
+			t.Fatalf("maximum decision needs %d frames, queue holds %d", len(frames), MaxDecisionFrames)
+		}
 		m.queue = nil
 		m.deliverFrames(frames[:len(frames)-1])
 		err := m.deliver(frames[len(frames)-1])

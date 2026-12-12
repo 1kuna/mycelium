@@ -6,6 +6,9 @@ import (
 	"errors"
 	"time"
 
+	"mycelium/v7/contract"
+	"mycelium/v7/store"
+
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -15,19 +18,24 @@ import (
 const (
 	maxAppendFrame = 1 << 20
 	maxChunkBytes  = 4 << 20
-	// A 1 MiB lock appears in both the extension and recipe, then in
-	// the change history, with two layers of base64. Bound the entire
-	// encoded append separately and reserve the widest Raft headers.
-	maxDecisionBytes  = 16 << 20
+	// One 64 MiB HTTP envelope for distinct input bytes, plus one for
+	// generated row data, history references and the receipt. Targets
+	// share files by digest. Reserve the widest Raft headers inside it.
+	maxDecisionBytes  = 2 * contract.MaxRequestBody
 	appendHeaderBytes = 128
+
+	// MaxDecisionFrames is the per-peer queue space for one complete send.
+	// Each 4 MiB chunk takes four full frames and a short header spill.
+	MaxDecisionFrames = (maxDecisionBytes / maxChunkBytes) * (maxChunkBytes/maxAppendFrame + 1)
 )
 
-var ErrDecisionTooLarge = errors.New("shared: decision exceeds the encoded append limit")
+var ErrDecisionTooLarge = store.ErrDecisionTooLarge
 
 // Term zero never enters Raft. For a fragmented append, Index is the byte
-// offset, Commit the total length and Context the complete message digest.
-// For a multi-chunk append the first frame of each fixed-size chunk also
-// carries that chunk's digest. No frame straddles a chunk boundary.
+// offset and Commit the total length. Context starts with the SHA-256 of
+// header and data. Frame zero carries the detached header, if any. Each
+// chunk of a multi-chunk append adds its own digest at the end of its first
+// frame's Context. No frame straddles a chunk boundary.
 // Recovery probes use the same framing with total zero.
 func (n *Node) appendFrame(to uint64, token []byte, offset, total int, data []byte) pb.Message {
 	if total > maxChunkBytes {
@@ -51,13 +59,24 @@ func (n *Node) appendFrame(to uint64, token []byte, offset, total int, data []by
 	return m
 }
 
-func (n *Node) sendParts(to uint64, data []byte) error {
-	sum := sha256.Sum256(data)
+func appendDigest(header, data []byte) []byte {
+	h := sha256.New()
+	h.Write(header)
+	h.Write(data)
+	return h.Sum(nil)
+}
+
+func (n *Node) sendParts(to uint64, header, data []byte) error {
+	sum := appendDigest(header, data)
 	for offset := 0; offset < len(data); {
 		if n.progress.stopped() {
 			return ErrWithdrawn
 		}
-		part := n.appendFrame(to, sum[:], offset, len(data), data[offset:])
+		token := sum
+		if offset == 0 {
+			token = append(token, header...)
+		}
+		part := n.appendFrame(to, token, offset, len(data), data[offset:])
 		if err := n.send(part); err != nil {
 			return err
 		}
@@ -71,6 +90,7 @@ func (n *Node) sendParts(to uint64, data []byte) error {
 // the original message. Never acknowledge or step a partial append.
 type partialAppend struct {
 	from, total         uint64
+	header              []byte
 	sum, chunkSum, data []byte
 	until               time.Time
 }
@@ -90,7 +110,9 @@ func (n *Node) receivePart(m pb.Message) error {
 	if startChunk {
 		contextSize += sha256.Size
 	}
-	if m.Commit <= maxAppendFrame || len(m.Context) != contextSize || len(m.Entries) != 1 ||
+	headerSize := len(m.Context) - contextSize
+	if m.Commit <= maxAppendFrame || headerSize < 0 || headerSize > appendHeaderBytes ||
+		headerSize != 0 && m.Index != 0 || len(m.Entries) != 1 ||
 		len(m.Entries[0].Data) == 0 || m.Size() > maxAppendFrame {
 		return errors.New("shared: invalid append frame")
 	}
@@ -102,7 +124,7 @@ func (n *Node) receivePart(m pb.Message) error {
 		if m.Index != 0 {
 			return nil
 		}
-		p = &partialAppend{from: m.From, total: m.Commit, sum: digest,
+		p = &partialAppend{from: m.From, total: m.Commit, sum: digest, header: m.Context[sha256.Size : sha256.Size+headerSize],
 			data: make([]byte, 0, m.Commit), until: now.Add(n.cfg.CommitTimeout)}
 		n.partial = p
 	}
@@ -118,7 +140,7 @@ func (n *Node) receivePart(m pb.Message) error {
 		return ErrDecisionTooLarge
 	}
 	if startChunk {
-		p.chunkSum = m.Context[sha256.Size:]
+		p.chunkSum = m.Context[sha256.Size+headerSize:]
 	}
 	p.data = append(p.data, part...)
 	if len(p.data) == chunkEnd && p.chunkSum != nil {
@@ -132,13 +154,22 @@ func (n *Node) receivePart(m pb.Message) error {
 		return nil
 	}
 	n.partial = nil
-	sum := sha256.Sum256(p.data)
-	if !bytes.Equal(sum[:], p.sum) {
+	if !bytes.Equal(appendDigest(p.header, p.data), p.sum) {
 		return errors.New("shared: corrupt append")
 	}
 	var msg pb.Message
-	if err := msg.Unmarshal(p.data); err != nil {
-		return err
+	if len(p.header) == 0 {
+		if len(p.data) > maxChunkBytes {
+			return ErrDecisionTooLarge
+		}
+		if err := msg.Unmarshal(p.data); err != nil {
+			return err
+		}
+	} else {
+		if err := msg.Unmarshal(p.header); err != nil || len(msg.Entries) != 1 || len(msg.Entries[0].Data) != 0 {
+			return errors.New("shared: invalid append header")
+		}
+		msg.Entries[0].Data = p.data
 	}
 	if msg.From != p.from || msg.To != n.cfg.Member || msg.Type != pb.MsgApp || msg.Term == 0 {
 		return errors.New("shared: invalid reassembled append")
