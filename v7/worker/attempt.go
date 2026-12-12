@@ -246,6 +246,7 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contra
 			ownsView := act.Dir == view.ViewRoot ||
 				act.Overlay != nil && act.Overlay.Root == view.ViewRoot && act.Overlay.Image == act.Dir
 			if act.View == nil || !ownsView {
+				act.CloseViews()
 				w.cfg.Envs.Release(act.Key)
 				return contract.Activation{}, errors.New("public environment did not return an attempt-owned view")
 			}
@@ -342,7 +343,8 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		w.mu.Unlock()
 		req := contract.EnvRequest{Target: l.Variant.Target, Extension: l.Extension, Check: l.Check, Devices: devices, CacheOnly: l.CacheOnly,
 			HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: attemptEnv, Isolation: l.Variant.Isolation, OOMScoreAdj: l.OOMScoreAdj,
-			QualificationRoot: qualificationRoot(a.dirs), SidecarRecipes: l.Variant.SidecarEnvironments}
+			QualificationRoot: qualificationRoot(a.dirs), SidecarRecipes: l.Variant.SidecarEnvironments,
+			ViewLeaseRoot: a.dirs.Root}
 		if a.rec.PrivateData && !l.RetainEnvironment {
 			req.PrivateRoot = privateEnvironmentRoot(a.dirs)
 			if npm != nil {
@@ -357,6 +359,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		}
 		began := w.clock.Now()
 		act, err = w.prepareEnvironment(a, req)
+		defer act.CloseViews()
 		view := act.View
 		if reason := cmp.Or(act.ViewReason, env.WheelImageReason(err)); reason != "" {
 			view = &contract.EnvironmentView{Reason: reason}
