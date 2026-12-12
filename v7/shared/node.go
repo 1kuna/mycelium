@@ -56,14 +56,23 @@ type Node struct {
 }
 
 func Open(path string, cfg Config) (*Node, error) {
+	if err := checkMemberStorage(path, ""); err != nil {
+		return nil, err
+	}
 	return openNode(path, cfg, 0)
 }
 
 // OpenQueue recovers a bound queue from its own applied position. The log
 // must contain that exact committed position before suffix replay starts.
 func OpenQueue(path, queuePath string, cfg Config) (*Node, error) {
+	if queuePath == "" {
+		return nil, errors.New("shared: missing queue path")
+	}
 	if cfg.Applied != 0 || cfg.Apply != nil {
 		return nil, errors.New("shared: queue supplies its own state machine")
+	}
+	if err := checkMemberStorage(path, queuePath); err != nil {
+		return nil, err
 	}
 	db, pos, err := store.OpenReplica(queuePath, cfg.ReplicaID, cfg.Clock)
 	if err != nil {

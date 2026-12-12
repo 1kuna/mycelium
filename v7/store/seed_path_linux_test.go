@@ -31,7 +31,7 @@ func TestSeedWALDescriptorReuse(t *testing.T) {
 	}
 	original := first.seed.dir
 	fd := int(original.Fd())
-	if err := j.BindReplica(a, replicaID()); err != nil {
+	if err := j.BindReplica(seedPaths(a), replicaID()); err != nil {
 		t.Fatal(err)
 	}
 	replicaA, _, err := OpenReplica(a, replicaID(), contract.NewFakeClock(now))

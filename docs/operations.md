@@ -647,6 +647,35 @@ for a proof whose `observed_at` follows activation. This read works outside
 fleet upgrades. A pending, late, failed, unmanaged or missing row leaves
 activation unverified. See [queue runtime status](status.md#queue-runtime).
 
+### Recover interrupted replicated bootstrap
+
+Seed publication, replica binding, log bootstrap and replicated startup
+each probe both member directories for hard links and user extended
+attributes. A `storage_unavailable` hold names the failing directory
+and reports the operating system error. Restore free space, quota or
+permissions as indicated and retry. For an unsupported operation, check
+the filesystem and mount options. Keep a published seed and its source
+pin together while repairing storage.
+
+Bootstrap normally recovers its own interrupted attempt. An empty file
+left before attribute installation goes into a private
+`.bootstrap-quarantine-*` directory and retry starts with a fresh file.
+Keep that directory for inspection. A conflicting attempt attribute
+leaves the file in place and raises a custody hold.
+
+For a `custody_unconfirmed` bootstrap hold, read the filenames and reason
+in the hold detail. Stop bootstrap and startup attempts for that member.
+Create a new private quarantine directory on the same filesystem. Move
+the unverified staging files for the named log into it together, preserving
+hard links and attributes. These are the `.witness`, `.pending-*` and
+matching `.new` names. Check for additional pending names if the hold
+reports duplicates. Never delete the files. Keep the published log,
+queue database, SQLite sidecars and `.bootstrap.lock` in place.
+
+Retry the same operation with the verified member configuration. A
+missing or invalid published database requires the normal fenced recovery
+procedure. Keep quarantined files out of service.
+
 ## Rolling fleet upgrades
 
 [The deploy command](#deploy-a-v7-hotfix) approves the release.

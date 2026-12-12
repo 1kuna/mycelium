@@ -28,7 +28,7 @@ func TestBindingRequiresRegisteredDirectory(t *testing.T) {
 	if err := os.Link(filepath.Join(dir+".original", filepath.Base(path)), path); err != nil {
 		t.Fatal(err)
 	}
-	if j.BindReplica(path, replicaID()) == nil {
+	if j.BindReplica(seedPaths(path), replicaID()) == nil {
 		t.Fatal("bound through an unregistered directory")
 	}
 	if err := j.AdvanceSeed(pin, 0); err != nil {
@@ -192,7 +192,7 @@ func TestSeedIntegrityAcrossReplay(t *testing.T) {
 	}
 	id := replicaID()
 	id.SealedSeq = source.Seq()
-	if err := j.BindReplica(path, id); err != nil {
+	if err := j.BindReplica(seedPaths(path), id); err != nil {
 		t.Fatalf("verified replay failed to bind: %v", err)
 	}
 }
@@ -264,7 +264,7 @@ func TestBindingChecksSourceContents(t *testing.T) {
 	}
 	id := replicaID()
 	id.SealedSeq = source.Seq()
-	if err := j.BindReplica(path, id); err == nil || !strings.Contains(err.Error(), "differs from sealed source") {
+	if err := j.BindReplica(seedPaths(path), id); err == nil || !strings.Contains(err.Error(), "differs from sealed source") {
 		t.Fatalf("accepted divergent seed at matching sequence: %v", err)
 	}
 	if _, err := source.JournalBatch(pin, 1); err != nil {
