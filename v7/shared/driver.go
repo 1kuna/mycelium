@@ -142,6 +142,13 @@ func (d *Driver) Read(ctx context.Context, term uint64, fn func(*store.Tx) ([]by
 	return d.submit(ctx, term, Control, nil, fn, nil)
 }
 
+// LocalSnapshot lets a new leader rebuild private state outside the Raft
+// owner. The snapshot can be stale. Validate its sequence with Read before
+// publishing it or using it to answer a request.
+func (d *Driver) LocalSnapshot(fn func(*store.Tx) error) error {
+	return d.node.queue.Read(fn)
+}
+
 // Write prepares private copies in fn. On a new commit, publish installs
 // them at the applied queue sequence before Raft advances or a reply can
 // escape. It must be local and bounded. It can run after cancellation, so
