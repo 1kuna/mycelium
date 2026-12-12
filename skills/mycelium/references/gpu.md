@@ -1,6 +1,6 @@
 # GPU work
 
-Detail for "Declare GPU and memory needs" in [the guide](../SKILL.md#3-declare-gpu-and-memory-needs).
+Detail for "Declare GPU and memory needs" in [the guide](../SKILL.md#4-declare-gpu-and-memory-needs).
 
 ## How a job gets cards
 

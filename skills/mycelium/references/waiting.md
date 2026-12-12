@@ -1,6 +1,6 @@
 # Waiting
 
-Detail for "Wait" and "Read why a job waits or stopped" in [the guide](../SKILL.md#6-read-why-a-job-waits-or-stopped).
+Detail for "Wait" and "Read why a job waits or stopped" in [the guide](../SKILL.md#7-read-why-a-job-waits-or-stopped).
 A field your queue doesn't return is unknown, not false.
 
 ## Wait

@@ -1,6 +1,6 @@
 # Make a job portable
 
-Detail for "Use every machine" in [the guide](../SKILL.md#2-use-every-machine).
+Detail for "Run every job on every machine it can" in [the guide](../SKILL.md#1-run-every-job-on-every-machine-it-can).
 
 ```sh
 myce portability                                                # what the fleet has

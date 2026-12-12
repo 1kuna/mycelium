@@ -1,6 +1,6 @@
 # Submit
 
-Detail for "Submit" in [the guide](../SKILL.md#1-submit).
+Detail for "Submit" in [the guide](../SKILL.md#2-submit).
 
 ## Ways to submit
 
@@ -141,7 +141,7 @@ can be shared. Use `advanced: {worker_data: ephemeral}` to request an
 Leave sizes out unless you know the real peak; Mycelium measures every run.
 A command with no `needs` runs on CPU. `cpu_cores` sets the thread count the
 job gets (`MYCE_CPUS`, `OMP_NUM_THREADS` and similar). GPU and memory
-declarations are covered in [the guide](../SKILL.md#3-declare-gpu-and-memory-needs).
+declarations are covered in [the guide](../SKILL.md#4-declare-gpu-and-memory-needs).
 
 Set a hard minimum only when the job cannot run below it, with the reason:
 

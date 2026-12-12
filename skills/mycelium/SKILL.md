@@ -5,9 +5,35 @@ description: "Use for fleet compute: run work on every machine it fits, declare 
 
 # Mycelium
 
-Mycelium runs plain commands on every fleet machine that fits them: Linux and macOS, CPU, CUDA, Intel XPU and Apple Metal. Every backend and machine kind your work accepts is more capacity it can start on now. Use the installed `myce` or Python `Client.from_installed()` ([set up a project](setup-project.md)). Try anything against a disposable queue with fake GPUs in `myce dev -- sh`.
+Mycelium runs plain commands on every fleet machine that fits them: Linux and macOS, CPU, CUDA, Intel XPU and Apple Metal. Use the installed `myce` or Python `Client.from_installed()` ([set up a project](setup-project.md)). Try anything against a disposable queue with fake GPUs in `myce dev -- sh`.
 
-## 1. Submit
+## 1. Run every job on every machine it can
+
+Machines sit idle while work queues behind GPU-only entries, pins with no reason and missing memory figures. Every entry you write or touch, by default:
+
+- **Has a variant for every target it runs on correctly**: `cpu`, `metal`, `cuda` and `xpu`, even when slower, since an idle machine starts it now. One recipe that reads `MYCE_DEVICE` (`cuda:0`, `xpu:0`, `mps`, `cpu`) covers several backends with `needs: {platform: [cuda, xpu, metal, cpu]}`; a backend that needs its own command or environment gets its own `variants` item.
+- **Locks for every OS and architecture** (Linux x86_64 and aarch64, macOS arm64), so CPU work fits every machine. Windows PCs take a `target: {os: windows, arch: amd64, platform: cpu}` variant and, through WSL2, `linux/amd64` CPU and CUDA work.
+- **Tests each variant once**, with one real run on its target (`myce run --entry NAME --platform metal` narrows one run).
+- **Leaves out only a target that gives wrong or unacceptable results**, such as a production path quality-validated on one backend, with the reason written beside the entry.
+- **Pins only for architecture or data residency**, as `advanced.pin` with the reason. Delete `targets`, `allowed_machines` and `excluded_machines` that carry none.
+- **Declares its real memory peak** ([section 4](#4-declare-gpu-and-memory-needs)), so it packs beside other work.
+
+Split independent items into `pieces:`, chain stages with `after:`, and submit all known work at once so the queue places it in parallel.
+
+Check coverage before submitting:
+
+```sh
+myce health                                                       # idle slot-hours per machine, and the changes that would admit waiting jobs
+myce portability --adapter .mycelium/adapter.yaml --entry NAME    # machine kinds this entry covers
+myce spec check --resolve --entry NAME .mycelium/adapter.yaml     # eligible targets; tools workers verify after submission
+myce spec check --smoke --entry NAME .mycelium/adapter.yaml -- python -c 'import app'
+```
+
+After submitting, act on every portability advice item: `variant_advice` in `myce status JOB_ID` and `myce wait JOB_ID`, and, if present, advice in the submit reply and a per-project rollup. For your own jobs, add and test the variant, relax the pin or declare the real peak, recheck with `--resolve`, and resubmit. Actions for a machine's owner or operator (switch lending on, free memory or disk) go to them.
+
+[Portability recipes](references/portability.md): multi-platform locks, per-backend variants, pins, smoke caches.
+
+## 2. Submit
 
 ```sh
 myce init --entry report --output report.json -- python scripts/report.py
@@ -24,27 +50,7 @@ Submission checks everything it can up front and refuses with every problem it f
 
 On macOS workers configured for plain jobs, plain jobs can use `sandbox-exec`, `ps` and their own process groups. Use `chmod` to make job-created files read-only. The worker can still collect them as outputs.
 
-## 2. Use every machine
-
-- **Accept every backend your code runs on.** `needs: {platform: [cuda, xpu, metal, cpu]}` lists them; `platform: any` means every accelerator. Read the device from `MYCE_DEVICE` (`cuda:0`, `xpu:0`, `mps`, `cpu`) instead of hard-coding one. When a backend needs its own command or environment, give the entry one `variants` item per backend.
-- **Lock for every OS and architecture** (Linux x86_64 and aarch64, macOS arm64), so CPU work fits every machine. Run Windows builds and tests through a `target: {os: windows, arch: amd64, platform: cpu}` variant; Windows PCs also take `linux/amd64` CPU and CUDA work through WSL2.
-- **Fan out.** Split independent items into `pieces:` and chain stages with `after:`. Submit all known work at once so the queue places it in parallel.
-- **Pin only for architecture or data residency.** Write it as `advanced.pin` with the reason. Delete `targets`, `allowed_machines` and `excluded_machines` that carry no such reason.
-- **Act on the advice when work waits.** `myce health` (`--json` for fields) lists each machine's idle slot-hours and the actions that would admit waiting jobs, with the count each unlocks. `myce status JOB_ID` and `myce wait JOB_ID` print a job's `variant_advice`, such as `2 machines have unused capacity. Add and test a variant targeting xpu.` For your own jobs, add the variant, relax the pin or declare the real peak; test the change, check it with `myce spec check --resolve`, and resubmit. Actions for a machine's owner or operator (switch lending on, free memory or disk) go to them.
-
-Before submitting, see where an entry can run and smoke-test its frozen source locally:
-
-```sh
-myce portability --adapter .mycelium/adapter.yaml --entry NAME
-myce spec check --resolve --entry NAME .mycelium/adapter.yaml
-myce spec check --smoke --entry NAME .mycelium/adapter.yaml -- python -c 'import app'
-```
-
-For `needs.tools`, resolve lists otherwise eligible targets with unchecked tools and says which tools workers will verify after submission. Placement requires each tool to be reported on the target's PATH.
-
-[Portability recipes](references/portability.md): multi-platform locks, per-backend variants, pins, smoke caches.
-
-## 3. Declare GPU and memory needs
+## 4. Declare GPU and memory needs
 
 Mycelium measures every run's peak and sizes later runs of the same frozen recipe (command, environment and inputs) from it. Pieces of one job share their base recipe, so the first piece to finish sizes its siblings. Declarations size only the first run, so declare the real peak and never pad it: an inflated figure keeps the job off machines it fits. Take it from a finished job's `memory_attempts[].memory_peak` (`pools_gb` per pool; `combined_host_gb` on unified memory).
 
@@ -58,7 +64,7 @@ Mycelium measures every run's peak and sizes later runs of the same frozen recip
 
 [GPU recipes](references/gpu.md): a single-card model server, sharding, a card to yourself.
 
-## 4. Save progress
+## 5. Save progress
 
 Machines leave and memory stops move jobs; a job without a checkpoint then starts over. Personal Macs and Windows PCs lend only while their owner switches them On, and switching Off moves their jobs. Higher tiers move checkpointed work to make room, and only movable or time-bounded work backfills room a higher-ranked job is waiting for, so a resumable job with an `advanced.wall_time` reaches more capacity.
 
@@ -70,11 +76,11 @@ myce init --resumable --entry train --output metrics.json -- python train.py
 
 Read the save before working. Check `checkpoint.due()` and `StopSignal` after each bounded unit, and on a stop signal save and exit. Mark a job resumable only after you have tested a restore. [Checkpoint recipes](references/execution.md#checkpoints).
 
-## 5. Wait
+## 6. Wait
 
 Submit with `--notify TARGET` and hand back the job IDs; the completion is your signal, so leave polling out. The [registered receiver](t3-binding.md) wakes the project once per job, after all its pieces settle; deduplicate on `delivery_id`. A failed job's completion carries `diagnostic_code`, `reason` (every problem found) and `next`: fix everything listed and resubmit. In an interactive session, use `myce wait JOB_ID`; it exits 1 on failure.
 
-## 6. Read why a job waits or stopped
+## 7. Read why a job waits or stopped
 
 `myce status JOB_ID` prints the job's one reason, its owner and the next action. `--json` adds `hold` (`kind`, `owner`, `next`, `detail`), `variant_advice`, `portability` and `execution_cause`. `--history` prints the retained attempt evidence.
 
@@ -87,7 +93,7 @@ A waiting job is alive and needs no resubmit; anything you must fix ends the job
 
 [Holds, classes and job reply fields](references/waiting.md).
 
-## 7. Results
+## 8. Results
 
 `myce result JOB_ID --out DIR` fetches accepted files and verifies their size and SHA-256. Fetch within 72 hours, then check the content for your task. [Results](references/results.md).
 
