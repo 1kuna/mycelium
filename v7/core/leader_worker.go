@@ -195,6 +195,11 @@ func (l *Leader) Checkin(ctx context.Context, request contract.Checkin) (contrac
 		q.contacts[c.Machine] = b
 		q.contactMu.Unlock()
 		q.publishCheckin(c, arrived, changed, &reply)
+		m := q.machines[c.Machine]
+		if m.replanRAM && !c.Sample.MemoryStale && !awaitingRAM(&m.rec, c.Sample) {
+			m.replanRAM = false
+			l.requestReplan()
+		}
 	})
 	if errors.Is(err, store.ErrOperationConflict) {
 		return contract.CheckinReply{}, apiErr(409, contract.CodeMachineSessionConflict, "stale or conflicting worker round")

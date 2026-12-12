@@ -289,6 +289,9 @@ func (r *fakeRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.
 	if r.waiting {
 		p.started = time.Time{}
 	}
+	if s.Observe != nil {
+		s.Observe(p)
+	}
 	if s.Record != nil {
 		if err := s.Record(p.Custody()); err != nil {
 			return nil, err

@@ -64,10 +64,6 @@ func (f *FakeProber) Memory(ctx context.Context, attempts []contract.Process) (c
 	return f.Sample(ctx, attempts)
 }
 
-func (f *FakeProber) LaunchRAM(ctx context.Context, attempts []contract.Process) (contract.Sample, error) {
-	return f.Sample(ctx, attempts)
-}
-
 // Sample reports the fake pools less the attempts' real footprints.
 func (f *FakeProber) Sample(ctx context.Context, attempts []contract.Process) (contract.Sample, error) {
 	s := contract.Sample{At: time.Now(), FreeCPUs: float64(f.inv.LogicalCPUs)}

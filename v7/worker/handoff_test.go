@@ -42,6 +42,11 @@ func (api *roundAPI) Checkin(ctx context.Context, c contract.Checkin) (contract.
 	if api.edit != nil {
 		api.edit(&reply)
 	}
+	for _, d := range reply.Directives {
+		if d.Launch != nil && d.Launch.PlannedOn.Session == "" {
+			d.Launch.PlannedOn = contract.PlanSample{Session: c.Session, Sequence: c.Sample.Sequence}
+		}
+	}
 	return reply, nil
 }
 
@@ -284,10 +289,6 @@ func testRetryBeforeCommit(t *testing.T, outage time.Duration) {
 	}
 }
 
-func (p *fakeProber) LaunchRAM(ctx context.Context, attempts []contract.Process) (contract.Sample, error) {
-	return p.Memory(ctx, attempts)
-}
-
 type samplingStager struct {
 	fakeStager
 	sample func()
@@ -341,7 +342,15 @@ func TestReplicatedStartRAM(t *testing.T) {
 					}
 					return
 				}
-				h.cycle()
+				select {
+				case <-h.w.wake:
+				default:
+				}
+				h.w.observe(h.ctx, true)
+				if len(h.w.wake) == 0 && h.phase(ref1, contract.PhaseRefused)() {
+					t.Fatal("post-refusal sample did not wake the heartbeat")
+				}
+				h.w.cycle(h.ctx)
 				r, ok := h.report(ref1)
 				if !ok || r.Phase != contract.PhaseRefused || r.Started || r.Cause == nil ||
 					r.Cause.Code != contract.CauseMemoryHeadroom || r.Cause.Operation != "launch" || h.runner.count() != 0 {
@@ -365,8 +374,8 @@ func TestReplicatedIdleStart(t *testing.T) {
 		if api.sent.Sample.MemoryStale || h.clock.Now().Sub(api.sent.Sample.At) != 2*time.Second || h.w.currentPeriod() != time.Second {
 			t.Fatal("expected a valid idle sample followed by a busy period")
 		}
-		if h.runner.count() != 1 || h.prober.memoryReads != 1 {
-			t.Fatalf("idle offer needs one fresh launch reading: starts=%d readings=%d", h.runner.count(), h.prober.memoryReads)
+		if h.runner.count() != 1 || h.prober.memoryReads != 0 || api.sent.Sample.Sequence == 0 {
+			t.Fatalf("idle offer must use its planned sample: starts=%d readings=%d", h.runner.count(), h.prober.memoryReads)
 		}
 	})
 }
@@ -377,10 +386,18 @@ func TestReplicatedStopDuringRAMProbe(t *testing.T) {
 		gate := make(chan struct{})
 		resume := sync.OnceFunc(func() { close(gate) })
 		defer resume()
-		api.edit = func(r *contract.CheckinReply) {
-			h.prober.gate = gate
-			r.Directives = []contract.Directive{start(ref1)}
+		writes := 0
+		h.w.syncFile = func(f *os.File) error {
+			if f.Name() == recordPath(h.root, ref1)+".tmp" {
+				writes++
+				if writes == 2 {
+					h.prober.gate = gate
+					h.w.observe(h.ctx, false)
+				}
+			}
+			return f.Sync()
 		}
+		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 		h.cycle()
 		api.edit = nil
 		synctest.Wait()
@@ -404,25 +421,46 @@ type admissionRunner struct {
 	contract.Runner
 	h                  *harness
 	dropAt             string
+	holdCheck          bool
+	check              *fakeProc
 	prepared, released []string
 }
 
 func (r *admissionRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	cmd := s.Command[0]
 	r.prepared = append(r.prepared, cmd)
-	if r.dropAt == cmd {
-		// The periodic sampler has not observed the change.
-		r.h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 2<<30 - 1 })
-	}
 	p := newProc(s.Ref, s.Dirs, r.h.ev)
+	if s.Observe != nil {
+		s.Observe(p)
+	}
+	if r.dropAt == cmd {
+		r.h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 2<<30 - 1 })
+		r.h.w.observe(r.h.ctx, false)
+	}
 	if s.Record != nil {
 		if err := s.Record(p.Custody()); err != nil {
 			return nil, err
 		}
 	}
 	r.released = append(r.released, cmd)
-	p.exit(contract.Exit{})
+	if r.holdCheck && cmd == "check" {
+		r.check = p
+	} else {
+		p.exit(contract.Exit{})
+	}
 	return p, nil
+}
+
+func qualificationStart() contract.Directive {
+	return start(ref1, func(l *contract.Launch) {
+		l.Check, l.CheckOnly = true, true
+		l.Variant.Environment = &contract.EnvironmentRecipe{Binary: "check", Files: map[string][]byte{"extension/check": []byte("fixture")}}
+		l.Extension = &contract.Extension{Name: "fixture", Digest: strings.Repeat("a", 64), Variants: []contract.ExtensionVariant{{
+			Target: l.Variant.Target, Setup: []string{"setup"}, Check: []string{"check"},
+			Execution: contract.ExecutionSpec{Main: contract.ExecutionMember{Command: []string{"run"}}},
+			Baselines: map[string]contract.ExtensionBaseline{"extension:fixture": {Input: "in", Output: "out", Measure: "exact"}},
+		}}}
+	})
 }
 
 func TestReplicatedQualificationRAM(t *testing.T) {
@@ -432,23 +470,15 @@ func TestReplicatedQualificationRAM(t *testing.T) {
 				h, api := replicatedWorker(t)
 				runner := &admissionRunner{h: h, dropAt: step}
 				h.w.cfg.Envs = env.New(t.TempDir(), nil, runner)
-				api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
-					l.Check, l.CheckOnly = true, true
-					l.Variant.Environment = &contract.EnvironmentRecipe{Binary: "check", Files: map[string][]byte{"extension/check": []byte("fixture")}}
-					l.Extension = &contract.Extension{Name: "fixture", Digest: strings.Repeat("a", 64), Variants: []contract.ExtensionVariant{{
-						Target: l.Variant.Target, Setup: []string{"setup"}, Check: []string{"check"},
-						Execution: contract.ExecutionSpec{Main: contract.ExecutionMember{Command: []string{"run"}}},
-						Baselines: map[string]contract.ExtensionBaseline{"extension:fixture": {Input: "in", Output: "out", Measure: "exact"}},
-					}}}
-				})}})
+				api.push(contract.CheckinReply{Directives: []contract.Directive{qualificationStart()}})
 				h.cycle()
 				synctest.Wait()
 				h.cycle()
 				r, ok := h.report(ref1)
 				_, verdict := h.api.result()
 				if len(runner.prepared) == 0 || runner.prepared[len(runner.prepared)-1] != step ||
-					len(runner.released) != len(runner.prepared)-1 || h.prober.memoryReads != len(runner.prepared) ||
-					!ok || r.Started || r.Phase != contract.PhaseRefused || r.Cause == nil || r.Cause.Code != contract.CauseMemoryHeadroom || verdict {
+					len(runner.released) != len(runner.prepared)-1 || h.prober.memoryReads != 1 ||
+					!ok || r.Started || r.Phase != contract.PhaseRefused || r.Cause == nil || !r.Cause.ReservationSuperseded() || verdict {
 					t.Fatalf("missed RAM refusal at %s release: prepared=%v released=%v report=%+v verdict=%t", step, runner.prepared, runner.released, r, verdict)
 				}
 			})
@@ -465,6 +495,7 @@ func TestReplicatedRAMDuringCustodySync(t *testing.T) {
 				writes++
 				if writes == 2 { // suspended supervisor, after the initial grant
 					h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = true })
+					h.w.observe(h.ctx, false)
 				}
 			}
 			return f.Sync()
@@ -501,6 +532,241 @@ func TestReplicatedConcurrentReservations(t *testing.T) {
 		r, ok := h.report(second)
 		if !ok || r.Cause == nil || r.Cause.Code != contract.CauseMemoryHeadroom || h.runner.count() != 1 {
 			t.Fatalf("ignored the other reservation: %+v", r)
+		}
+	})
+}
+
+// The host free reading already excludes each supervisor's resident pages.
+// Supply a footprint only for trees actually passed to the sampler.
+type footprintProbe struct {
+	contract.Prober
+}
+
+func (p footprintProbe) Memory(ctx context.Context, procs []contract.Process) (contract.Sample, error) {
+	s, err := p.Prober.Memory(ctx, procs)
+	for _, proc := range procs {
+		s.Attempts = append(s.Attempts, contract.AttemptReading{
+			Ref: proc.Ref(), Footprint: map[string]uint64{"ram": 1 << 26}, Clean: true,
+		})
+	}
+	return s, err
+}
+
+func TestReplicatedExactFit(t *testing.T) {
+	for _, concurrent := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			h, api := replicatedWorker(t)
+			h.w.cfg.Prober = footprintProbe{h.prober}
+			grant := ref1
+			trees := uint64(1)
+			if concurrent {
+				runner := &admissionRunner{h: h, holdCheck: true}
+				h.w.cfg.Envs = env.New(t.TempDir(), nil, runner)
+				api.push(contract.CheckinReply{Directives: []contract.Directive{qualificationStart()}})
+				h.cycle()
+				synctest.Wait()
+				if runner.check == nil {
+					t.Fatal("qualification did not launch")
+				}
+				defer runner.check.exit(contract.Exit{})
+				grant.Job = "peer"
+				trees++
+			}
+			writes := 0
+			h.w.syncFile = func(f *os.File) error {
+				if f.Name() == recordPath(h.root, grant)+".tmp" {
+					writes++
+					if writes == 2 {
+						h.prober.set(func(s *contract.Sample) {
+							s.Pools[0].FreeBytes = 1<<30 + trees*(1<<30-1<<26)
+						})
+						h.w.observe(h.ctx, false)
+					}
+				}
+				return f.Sync()
+			}
+			api.push(contract.CheckinReply{Directives: []contract.Directive{start(grant)}})
+			h.cycle()
+			synctest.Wait()
+			s := h.w.sample
+			if s.Sequence != api.sent.Sample.Sequence+1 || uint64(len(s.Attempts)) != trees || h.runner.count() != 1 {
+				t.Fatalf("double-charged a supervisor or missed its sample (qualification=%t): %+v", concurrent, s)
+			}
+		})
+	}
+}
+
+// Deliver the second grant while the peer is still live. A separate
+// release-time probe would now be blocked with the peer in its process
+// list, and finish only after the peer has given up its reservation.
+func TestReplicatedExitDuringSample(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, api := replicatedWorker(t)
+		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+		h.cycle()
+		synctest.Wait()
+		peer := h.runner.proc(0)
+		second := contract.AttemptRef{Job: "peer", Attempt: 1}
+		gate := make(chan struct{})
+		api.edit = func(r *contract.CheckinReply) {
+			h.prober.gate = gate
+			h.prober.set(func(s *contract.Sample) {
+				s.Attempts = []contract.AttemptReading{{Ref: ref1, Footprint: map[string]uint64{"ram": 1 << 26}}}
+			})
+			r.Directives = []contract.Directive{start(second)}
+		}
+		h.cycle()
+		synctest.Wait()
+		peer.exit(contract.Exit{})
+		synctest.Wait()
+		if !h.phase(ref1, contract.PhaseExited)() {
+			t.Fatal("peer did not exit during release")
+		}
+		close(gate)
+		synctest.Wait()
+		if h.runner.count() != 2 {
+			t.Fatalf("release rejected the exited peer's reading: starts=%d memory probes=%d", h.runner.count(), h.prober.memoryReads)
+		}
+	})
+}
+
+// The regular sampler can also finish after a peer exits but before
+// delivery. Use the newer sample without charging a retired reservation.
+func TestReplicatedCompletedPeerSample(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, api := replicatedWorker(t)
+		h.w.cfg.Prober = footprintProbe{h.prober}
+		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+		h.cycle()
+		synctest.Wait()
+		second := contract.AttemptRef{Job: "peer", Attempt: 1}
+		api.edit = func(r *contract.CheckinReply) {
+			gate := make(chan struct{})
+			h.prober.gate = gate
+			h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 2 << 30 })
+			go h.w.observe(h.ctx, false)
+			synctest.Wait()
+			h.runner.proc(0).exit(contract.Exit{})
+			synctest.Wait()
+			if !h.phase(ref1, contract.PhaseExited)() {
+				t.Fatal("peer did not exit while the sampler was blocked")
+			}
+			close(gate)
+			synctest.Wait()
+			r.Directives = []contract.Directive{start(second)}
+		}
+		h.cycle()
+		synctest.Wait()
+		if len(h.w.sample.Attempts) != 1 || h.runner.count() != 2 {
+			t.Fatal("an unmatched reading from the exited peer refused a valid grant")
+		}
+	})
+}
+
+func TestReplicatedUnpairedSample(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, _ := replicatedWorker(t)
+		h.cycle()
+		seq := h.w.sample.Sequence
+		gate := make(chan struct{})
+		h.prober.gate = gate
+		go h.w.observe(h.ctx, false)
+		synctest.Wait()
+		a := h.w.newAttempt(*start(ref1).Launch, record{})
+		h.w.attempts[ref1] = a
+		var spec contract.ProcessSpec
+		defer h.w.trackSupervisor(a, &spec)()
+		close(gate)
+		synctest.Wait()
+		h.w.observe(h.ctx, false)
+		if h.w.sample.Sequence != seq {
+			t.Fatal("published a probe without the new supervisor's footprint")
+		}
+		spec.Observe(newProc(ref1, a.dirs, h.ev))
+		h.w.observe(h.ctx, false)
+		if h.w.sample.Sequence != seq+1 {
+			t.Fatal("sampler did not resume after pairing")
+		}
+	})
+}
+
+func TestReplicatedSampleOrder(t *testing.T) {
+	h, _ := replicatedWorker(t)
+	h.cycle()
+	first := h.w.sample.Sequence
+	h.w.observe(h.ctx, false)
+	h.cycle()
+	if first == 0 || h.w.sample.Sequence != first+2 {
+		t.Fatal("full and memory samples did not share one sequence")
+	}
+	// The old grant fits by itself. Only a later sample can invalidate
+	// it on account of another reservation, including after a restart.
+	l := *start(ref1).Launch
+	l.PlannedOn = contract.PlanSample{Session: h.w.session, Sequence: h.w.sample.Sequence}
+	a := h.w.newAttempt(l, record{})
+	peer := *start(contract.AttemptRef{Job: "peer", Attempt: 1}).Launch
+	peer.Expected["ram"] = 6 << 30
+	h.w.mu.Lock()
+	h.w.attempts[a.ref] = a
+	h.w.attempts[peer.Ref] = h.w.newAttempt(peer, record{})
+	h.w.mu.Unlock()
+	if err := h.w.admitStart(a); err != nil {
+		t.Fatal("re-evaluated the planned sample")
+	}
+	a.launch.PlannedOn.Session = "predecessor"
+	if h.w.admitStart(a) != contract.ErrLaunchRAM {
+		t.Fatal("a successor reused the predecessor's sample sequence")
+	}
+}
+
+func TestReplicatedRefusalRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, api := replicatedWorker(t)
+		flush := make(chan struct{})
+		h.api.logGate = flush
+		api.edit = func(r *contract.CheckinReply) {
+			h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = true })
+			h.w.observe(h.ctx, false)
+			r.Directives = []contract.Directive{start(ref1)}
+		}
+		h.cycle()
+		api.edit = nil
+		synctest.Wait()
+		// Hold the refusal log flush while a sample begins. Neither the
+		// supervisor wake nor this old probe can satisfy the fresh request.
+		select {
+		case <-h.w.sampleWake:
+		default:
+		}
+		gate := make(chan struct{})
+		h.prober.gate = gate
+		go h.w.observe(h.ctx, false)
+		synctest.Wait()
+		close(flush)
+		synctest.Wait()
+		if len(h.w.sampleWake) == 0 || !h.phase(ref1, contract.PhaseRefused)() {
+			t.Fatal("RAM refusal did not request a sample")
+		}
+		close(gate)
+		synctest.Wait()
+		h.w.cycle(h.ctx)
+		if !api.sent.Sample.MemoryStale {
+			t.Fatal("heartbeat advertised pre-refusal capacity")
+		}
+		before := api.sent.Sample.Sequence
+		select {
+		case <-h.w.wake:
+		default:
+		}
+		h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = false })
+		h.w.observe(h.ctx, true)
+		if len(h.w.wake) == 0 {
+			t.Fatal("fresh reading did not wake the heartbeat")
+		}
+		h.w.cycle(h.ctx)
+		r, ok := h.report(ref1)
+		if !ok || !r.Cause.ReservationSuperseded() || r.RefusedSequence != before || api.sent.Sample.MemoryStale || api.sent.Sample.Sequence <= before || api.sent.Sample.Pools[0].Pressure {
+			t.Fatalf("missing refreshed reservation refusal: %+v", api.sent)
 		}
 	})
 }

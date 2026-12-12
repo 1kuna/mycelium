@@ -15,8 +15,10 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/dev"
+	"mycelium/v7/env"
 	"mycelium/v7/files"
 	"mycelium/v7/probe"
+	"mycelium/v7/worker"
 )
 
 type testRunner struct {
@@ -37,14 +39,18 @@ func (p *testProcess) Started() (time.Time, bool) { return time.Time{}, false }
 func (p *testProcess) Done() <-chan contract.Exit { return p.done }
 func (p *testProcess) Thaw(bool) error            { return nil }
 func (p *testProcess) Reading() (contract.AttemptReading, error) {
-	return contract.AttemptReading{Ref: p.Ref()}, nil
+	return contract.AttemptReading{Ref: p.Ref(), Footprint: map[string]uint64{"ram": 1 << 26}, Clean: true}, nil
 }
 
 func (r *testRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	if r.prepareErr != nil {
 		return nil, r.prepareErr
 	}
-	if err := s.Record(contract.Custody{Ref: s.Ref, Dirs: s.Dirs}); err != nil {
+	p := &testProcess{custody: contract.Custody{Ref: s.Ref, Dirs: s.Dirs}}
+	if s.Observe != nil {
+		s.Observe(p)
+	}
+	if err := s.Record(p.Custody()); err != nil {
 		r.recordErr = err
 		return nil, err
 	}
@@ -52,7 +58,7 @@ func (r *testRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.
 		return nil, r.releaseErr
 	}
 	r.starts++
-	return &testProcess{}, nil
+	return p, nil
 }
 
 func (r *testRunner) Adopt(context.Context, contract.Custody, io.Writer, int64) (contract.Process, error) {
@@ -191,6 +197,116 @@ func TestGuestRefusalReachesSettlement(t *testing.T) {
 		}
 	case err := <-done:
 		t.Fatalf("worker stopped before the queue settled the refusal: %v", err)
+	}
+}
+
+// Hold local custody open until a heartbeat pairs a real bridge reading
+// with the increase in host or guest memory use during preparation.
+type preparingGuest struct {
+	guestRunner
+	paired chan struct{}
+	ctx    context.Context
+}
+
+func (g preparingGuest) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
+	record := s.Record
+	s.Record = func(c contract.Custody) error {
+		select {
+		case <-g.paired:
+			return record(c)
+		case <-g.ctx.Done():
+			return g.ctx.Err()
+		}
+	}
+	return g.guestRunner.Start(ctx, s)
+}
+
+type guestProbe struct {
+	contract.Prober
+	short string
+}
+
+func (p guestProbe) Inventory(ctx context.Context) (contract.Inventory, error) {
+	inv, err := p.Prober.Inventory(ctx)
+	inv.Lanes = []contract.ExecutionLane{{Kind: inv.Kind, RAMPool: RAMPool}}
+	return inv, err
+}
+
+func (p guestProbe) Sample(ctx context.Context, procs []contract.Process) (contract.Sample, error) {
+	s, err := p.Prober.Sample(ctx, procs)
+	s.Pools = append(s.Pools, contract.Pool{Name: RAMPool, CapacityBytes: 4 << 30, FreeBytes: 4 << 30})
+	if len(procs) > 0 {
+		for i, pool := range s.Pools {
+			if pool.Name == p.short {
+				s.Pools[i].FreeBytes = 1<<30 - 1<<26 - 1
+			}
+		}
+	}
+	return s, err
+}
+
+type guestAdmission struct {
+	contract.WorkerAPI
+	paired  chan struct{}
+	cancel  context.CancelFunc
+	offered bool
+	refusal contract.AttemptReport
+}
+
+func (a *guestAdmission) Checkin(_ context.Context, c contract.Checkin) (contract.CheckinReply, error) {
+	r := contract.CheckinReply{CustodyProofs: true, Period: 100 * time.Millisecond, Binding: &contract.CheckinBinding{
+		Cluster: "test", Term: 1, Machine: c.Machine, Session: c.Session, Round: c.Round, Ledger: c.Ledger,
+	}}
+	if !a.offered && c.Sample.Sequence > 0 && !c.Sample.MemoryStale {
+		a.offered = true
+		ref := contract.AttemptRef{Job: "guest", Attempt: 1}
+		r.Directives = []contract.Directive{{Action: contract.ActStart, Ref: ref, Launch: &contract.Launch{
+			Ref: ref, Project: "test", Command: []string{"true"}, Logs: "none", Cores: 1,
+			Variant:   contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Platform: "cpu"}},
+			PlannedOn: contract.PlanSample{Session: c.Session, Sequence: c.Sample.Sequence},
+			Expected:  map[string]uint64{"ram": 1 << 30, RAMPool: 1 << 30},
+		}}}
+	}
+	for _, reading := range c.Sample.Attempts {
+		if reading.Footprint["ram"] == 1<<26 && reading.Footprint[RAMPool] == 1<<26 {
+			select {
+			case <-a.paired:
+			default:
+				close(a.paired)
+			}
+		}
+	}
+	for _, attempt := range c.Attempts {
+		if attempt.Phase == contract.PhaseRefused {
+			a.refusal = attempt
+			a.cancel()
+		}
+	}
+	return r, nil
+}
+
+func TestGuestReservationDuringPrepare(t *testing.T) {
+	for _, short := range []string{"ram", RAMPool} {
+		t.Run(short, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			server := &testRunner{}
+			api := &guestAdmission{paired: make(chan struct{}), cancel: cancel}
+			runner := preparingGuest{guestRunner: guestRunner{call: bridge(t, server), stopAfterCommit: cancel}, paired: api.paired, ctx: ctx}
+			sweep := files.NewSweeper()
+			transfer := files.NewTransfer("", "", nil)
+			cache := t.TempDir()
+			err := worker.Run(ctx, worker.Config{
+				Cluster: "test", Node: contract.NodeConfig{Host: "worker", StateRoot: t.TempDir(), CacheRoot: cache},
+				API: api, Runner: runner, Clock: contract.SystemClock{}, Prober: guestProbe{probe.Fake(4, 8, nil), short},
+				Envs: env.New(filepath.Join(cache, "env"), sweep, runner), Sweeper: sweep, Transfer: transfer,
+				Stager: files.NewStager(filepath.Join(cache, "inputs"), "", transfer, sweep), Collect: files.Collect,
+				Publish: func(contract.AttemptRef, string, string) worker.Publisher { return nil },
+			})
+			if err != nil || server.starts != 0 || !api.refusal.Cause.ReservationSuperseded() || api.refusal.RefusedSequence == 0 {
+				t.Fatalf("guest missed newer %s reading before release: err=%v starts=%d report=%+v", short, err, server.starts, api.refusal)
+			}
+		})
 	}
 }
 

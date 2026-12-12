@@ -202,7 +202,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 	v := contract.MachineView{
 		ID: m.rec.ID, Version: m.rec.Version, Inventory: m.rec.Inventory, Sample: m.sample, Role: m.rec.Inventory.Role,
 		Fresh: !silent && !m.lastSeen.IsZero(), Silent: silent, Allowance: allowance,
-		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: m.awaitingRAM(m.sample),
+		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: awaitingRAM(&m.rec, m.sample),
 		CustodyIncomplete: m.custodyIncomplete,
 		Prewarm:           m.prewarm, PublicEnvironments: m.publicEnvironments, Environments: m.environments, BuildStaging: m.buildStaging,
 	}
@@ -319,6 +319,9 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 		Ref: contract.AttemptRef{Job: wj.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
 		Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, kind), Target: v.Target.On(kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
 		Expected: st.Expected, MemorySources: st.MemorySources, GrantOrder: order, Unsent: true, Backfill: st.Backfill, UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, GrantedAt: w.now,
+	}
+	if w.preparing != nil {
+		a.PlannedOn = contract.PlanSample{Session: m.rec.Session, Sequence: m.sample.Sequence}
 	}
 	w.attempts[store.AttemptID(a.Ref)] = a
 	wj.State = contract.StateRunning

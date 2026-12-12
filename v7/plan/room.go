@@ -78,27 +78,27 @@ type holder struct {
 	releaseBy    time.Time // forecast for a recorded stop or one ordered this pass
 }
 
-func (p *pass) newMachine(mv *contract.MachineView) *machine {
-	m := &machine{v: mv, pools: map[string]*pool{}, unified: mv.Inventory.Kind.MemoryLayout == "unified",
-		jobSlots: max(0, mv.Inventory.DarwinJobSlots-len(mv.Sample.DarwinJobsUnavailable)), disk: math.MaxInt64, diskCeil: math.MaxInt64}
+// ReservationFits checks RAM for grants already held, including the one
+// about to launch. An exited peer has no commitment. Its bytes still count
+// against measured free until the allocator returns them. The planner's
+// extra wait for a post-release reading applies only to new placements.
+func ReservationFits(sample contract.Sample, running []contract.RunningAttempt, guestRAM string) bool {
+	m := accountMemory(&contract.MachineView{Sample: sample, Running: running})
+	ram := m.pools["ram"]
+	if ram == nil || m.startHeld || ram.slack < 0 {
+		return false
+	}
+	guest := m.pools[guestRAM]
+	return guestRAM == "" || guest != nil && guest.slack >= 0
+}
+
+// accountMemory charges a single paired reading for placement and release.
+func accountMemory(mv *contract.MachineView) *machine {
+	m := &machine{v: mv, pools: map[string]*pool{}}
 	for _, pl := range mv.Sample.Pools {
 		m.pools[pl.Name] = &pool{ceil: clampBytes(pl.Ceiling()), slack: clampBytes(pl.FreeBytes) - clampBytes(pl.ReserveBytes)}
 		m.startHeld = m.startHeld || pl.BlocksStart()
 		m.atReserve = m.atReserve || pl.AtReserve()
-	}
-	for i := range mv.Inventory.Devices {
-		d := &mv.Inventory.Devices[i]
-		dev := &device{d: d, pool: m.pools[d.ID], ceil: int64(d.MemoryBytes), off: mv.DevicesOff[d.ID]}
-		if dev.off == "" && d.Fault != "" {
-			dev.off = "device fault: " + d.Fault
-		}
-		m.devices = append(m.devices, dev)
-		m.cards = m.cards || d.Platform != "cpu"
-	}
-	slices.SortFunc(m.devices, func(a, b *device) int { return compareStrings(a.d.ID, b.d.ID) })
-	for _, vol := range mv.Sample.Disk {
-		m.disk = min(m.disk, int64(vol.FreeBytes)-int64(vol.FloorBytes))
-		m.diskCeil = min(m.diskCeil, int64(vol.TotalBytes)-int64(vol.FloorBytes))
 	}
 	readings := map[contract.AttemptRef]*contract.AttemptReading{}
 	for i := range mv.Sample.Attempts {
@@ -110,26 +110,7 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	commits := map[string]int64{}
 	for i := range mv.Running {
 		a := &mv.Running[i]
-		h := &holder{job: p.jobs[a.Ref.Job], a: a, commit: map[string]int64{}, cores: a.Cores, devices: a.Devices, wholeDev: a.Whole, stopping: a.Stopping, backfill: a.Backfill}
-		if h.stopping && !a.ReleaseBy.IsZero() {
-			h.releaseBy = a.ReleaseBy
-			h.stopOverdue = !p.now.Before(h.releaseBy)
-			m.overdueStops = m.overdueStops || h.stopOverdue && !a.UnconfirmedCustody
-		}
-		h.tier = p.s.Policy.Tier("", a.Class)
-		if h.job != nil {
-			h.tier = h.job.rank.tier
-		}
-		var variant *contract.Variant
-		if h.job != nil && a.Variant >= 0 && a.Variant < len(h.job.v.Variants) {
-			variant = &h.job.v.Variants[a.Variant]
-		}
-		// A tree that has exited can still hold result custody. Its account
-		// has been returned or is already withheld by the cleanup sample.
-		h.jobSlot = !a.Exited && m.usesDarwinJobSlot(h.job, variant) && !slices.Contains(mv.Sample.DarwinJobsUnavailable, a.Ref)
-		if h.jobSlot {
-			m.jobSlots--
-		}
+		h := &holder{a: a, commit: map[string]int64{}, cores: a.Cores, devices: a.Devices, wholeDev: a.Whole, stopping: a.Stopping, backfill: a.Backfill}
 		reading := readings[a.Ref]
 		delete(readings, a.Ref)
 		for name, e := range a.Expected {
@@ -157,7 +138,6 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 		if reading == nil {
 			unlisted += a.Cores
 		}
-		p.describe(m, h)
 		m.holders = append(m.holders, h)
 	}
 	m.released = len(readings) > 0
@@ -166,6 +146,52 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 		pl.reach = max(0, pl.slack+commits[name])
 	}
 	m.cpu = min(cpuCapacity(mv)-charged, mv.Sample.FreeCPUs-unlisted)
+	return m
+}
+
+func (p *pass) newMachine(mv *contract.MachineView) *machine {
+	m := accountMemory(mv)
+	m.unified = mv.Inventory.Kind.MemoryLayout == "unified"
+	m.jobSlots = max(0, mv.Inventory.DarwinJobSlots-len(mv.Sample.DarwinJobsUnavailable))
+	m.disk, m.diskCeil = math.MaxInt64, math.MaxInt64
+	for i := range mv.Inventory.Devices {
+		d := &mv.Inventory.Devices[i]
+		dev := &device{d: d, pool: m.pools[d.ID], ceil: int64(d.MemoryBytes), off: mv.DevicesOff[d.ID]}
+		if dev.off == "" && d.Fault != "" {
+			dev.off = "device fault: " + d.Fault
+		}
+		m.devices = append(m.devices, dev)
+		m.cards = m.cards || d.Platform != "cpu"
+	}
+	slices.SortFunc(m.devices, func(a, b *device) int { return compareStrings(a.d.ID, b.d.ID) })
+	for _, vol := range mv.Sample.Disk {
+		m.disk = min(m.disk, int64(vol.FreeBytes)-int64(vol.FloorBytes))
+		m.diskCeil = min(m.diskCeil, int64(vol.TotalBytes)-int64(vol.FloorBytes))
+	}
+	for _, h := range m.holders {
+		a := h.a
+		h.job = p.jobs[a.Ref.Job]
+		if h.stopping && !a.ReleaseBy.IsZero() {
+			h.releaseBy = a.ReleaseBy
+			h.stopOverdue = !p.now.Before(h.releaseBy)
+			m.overdueStops = m.overdueStops || h.stopOverdue && !a.UnconfirmedCustody
+		}
+		h.tier = p.s.Policy.Tier("", a.Class)
+		if h.job != nil {
+			h.tier = h.job.rank.tier
+		}
+		var variant *contract.Variant
+		if h.job != nil && a.Variant >= 0 && a.Variant < len(h.job.v.Variants) {
+			variant = &h.job.v.Variants[a.Variant]
+		}
+		// A tree that has exited can still hold result custody. Its account
+		// has been returned or is already withheld by the cleanup sample.
+		h.jobSlot = !a.Exited && m.usesDarwinJobSlot(h.job, variant) && !slices.Contains(mv.Sample.DarwinJobsUnavailable, a.Ref)
+		if h.jobSlot {
+			m.jobSlots--
+		}
+		p.describe(m, h)
+	}
 	m.sortHolders()
 	m.block = p.blockOf(m)
 	return m

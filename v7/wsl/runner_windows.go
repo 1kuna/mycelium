@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"mycelium/v7/contract"
@@ -26,7 +25,7 @@ func (r *Runner) Start(ctx context.Context, local contract.ProcessSpec) (contrac
 	}
 	s := local
 	s.Dirs, s.Workdir = r.Guest.dirs(s.Dirs), r.Guest.translate(s.Workdir)
-	s.Record, s.Logs = nil, nil
+	s.Record, s.Logs, s.Observe = nil, nil, nil
 	s.Env = maps.Clone(local.Env)
 	for k, v := range s.Env {
 		s.Env[k] = r.Guest.translate(v)
@@ -64,22 +63,8 @@ func (r *Runner) Exited(c contract.Custody) bool {
 	return r.Guest.Call(ctx, "Exited", r.Guest.custody(c), &exited) == nil && exited
 }
 
-type process struct {
-	conn     *Client
-	clock    contract.Clock
-	id       string
-	custody  contract.Custody
-	finished chan struct{}
-	exit     contract.Exit
-
-	mu      sync.Mutex
-	started time.Time
-	last    contract.AttemptReading
-	liveAt  time.Time // freshness of the bridge's exact process proof
-}
-
 func (r *Runner) process(c contract.Custody, id string, logs io.Writer, from int64) *process {
-	p := &process{conn: r.Guest, clock: r.Clock, id: id, custody: c, finished: make(chan struct{})}
+	p := newProcess(r.Guest.lifetime, r.Guest.Call, r.Clock, id, c)
 	go p.watch(logs, from)
 	return p
 }
@@ -103,7 +88,7 @@ func (p *process) watch(logs io.Writer, from int64) {
 	}()
 	for {
 		var exit contract.Exit
-		err := p.conn.Call(p.conn.lifetime, "Wait", p.id, &exit)
+		err := p.call(p.lifetime, "Wait", p.id, &exit)
 		if err == nil {
 			p.exit = exit
 			break
@@ -113,16 +98,16 @@ func (p *process) watch(logs io.Writer, from int64) {
 			return
 		}
 		select {
-		case <-p.conn.lifetime.Done():
+		case <-p.lifetime.Done():
 			return
 		case <-time.After(time.Second):
 		}
 	}
 	_, _ = p.Reading()
 	settled = true
-	ctx, cancel := context.WithTimeout(p.conn.lifetime, time.Second)
+	ctx, cancel := context.WithTimeout(p.lifetime, time.Second)
 	defer cancel()
-	_ = p.conn.Call(ctx, "Forget", p.id, new(bool))
+	_ = p.call(ctx, "Forget", p.id, new(bool))
 }
 
 func tailLogs(path string, logs io.Writer, from int64, drain <-chan struct{}) {
@@ -150,73 +135,3 @@ func tailLogs(path string, logs io.Writer, from int64, drain <-chan struct{}) {
 		}
 	}
 }
-
-func (p *process) Ref() contract.AttemptRef  { return p.custody.Ref }
-func (p *process) Custody() contract.Custody { return p.custody }
-func (p *process) Started() (time.Time, bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.started, !p.started.IsZero()
-}
-
-// LiveTree uses the proof obtained with the latest guest reading, so
-// building a check-in does not wait on the bridge under the worker lock.
-func (p *process) LiveTree() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return !p.liveAt.IsZero() && p.clock.Now().Sub(p.liveAt) <= time.Second
-}
-
-func (p *process) Reading() (contract.AttemptReading, error) {
-	select {
-	case <-p.finished:
-		return p.last, nil
-	default:
-	}
-	ctx, cancel := context.WithTimeout(p.conn.lifetime, time.Second)
-	defer cancel()
-	var reading Reading
-	at := p.clock.Now()
-	if err := p.conn.Call(ctx, "Reading", p.id, &reading); err != nil {
-		return contract.AttemptReading{Ref: p.Ref()}, err
-	}
-	for _, sample := range []map[string]uint64{reading.Attempt.Footprint, reading.Attempt.HighWater} {
-		if ram, ok := sample["ram"]; ok {
-			sample[RAMPool] = ram
-		}
-	}
-	p.mu.Lock()
-	p.started, p.last = reading.Started, reading.Attempt
-	if reading.LiveTree {
-		p.liveAt = at
-	} else {
-		p.liveAt = time.Time{}
-	}
-	p.mu.Unlock()
-	return reading.Attempt, nil
-}
-
-func (p *process) Done() <-chan contract.Exit {
-	ch := make(chan contract.Exit, 1)
-	go func() {
-		<-p.finished
-		ch <- p.exit
-	}()
-	return ch
-}
-
-func (p *process) control(action string, background bool) error {
-	select {
-	case <-p.finished:
-		return nil
-	default:
-	}
-	ctx, cancel := context.WithTimeout(p.conn.lifetime, time.Second)
-	defer cancel()
-	return p.conn.Call(ctx, "Control", Control{p.id, action, background}, new(bool))
-}
-
-func (p *process) Terminate() error           { return p.control("terminate", false) }
-func (p *process) Kill() error                { return p.control("kill", false) }
-func (p *process) Freeze() error              { return p.control("freeze", false) }
-func (p *process) Thaw(background bool) error { return p.control("thaw", background) }

@@ -111,6 +111,7 @@ type machine struct {
 	reported int // attempts listed by the last check-in
 	lost     bool
 
+	replanRAM         bool // a replicated reservation was refused pending a fresh reading
 	custodyIncomplete bool // the worker can report exact custody but cannot accept starts
 
 	prewarm            bool
@@ -440,6 +441,7 @@ type txn struct {
 	preparing       *store.Tx             // leader's rollback-only transaction
 	lookupErr       error
 	checkinSampleAt time.Time // incoming sample, still unpublished during reconciliation
+	replanRAM       string    // machine that retired a superseded grant in this transaction
 	kick            bool
 	fleet           *contract.FleetRelease
 }
@@ -675,6 +677,9 @@ func (w *txn) install() {
 		if q.db != nil {
 			q.bindContact(m)
 		}
+	}
+	if w.replanRAM != "" {
+		q.machines[w.replanRAM].replanRAM = true
 	}
 	for project, usage := range w.usage {
 		q.usage[project] = usage

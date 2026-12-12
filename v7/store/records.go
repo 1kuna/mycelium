@@ -54,6 +54,9 @@ type Job struct {
 	// ReplacementRelease keeps a reclaim guarded after its attempt leaves the live ledger.
 	ReplacementRelease *ReplacementRelease `json:"replacement_release,omitempty"`
 
+	// Limit immediate placement retries across grants and leader changes.
+	LastRAMRetry time.Time `json:"last_ram_retry,omitzero"`
+
 	FinishedAt  *time.Time `json:"finished_at,omitempty"`
 	CancelledAt *time.Time `json:"cancelled_at,omitempty"`
 	// CancelAcked is when a cancel first reached this job after it had
@@ -113,6 +116,7 @@ type AppProgress struct {
 // Attempt is one grant of a job to a machine session. It stays live until
 // the worker proves exact release.
 type Attempt struct {
+	PlannedOn     contract.PlanSample              `json:"planned_on,omitzero"`
 	Ref           contract.AttemptRef              `json:"ref"`
 	Machine       string                           `json:"machine"`
 	Session       string                           `json:"session"`
@@ -300,6 +304,7 @@ type Machine struct {
 	FirstSeen      time.Time          `json:"first_seen"`
 	Preparation    *Preparation       `json:"preparation,omitempty"`
 	MemoryStopAt   time.Time          `json:"memory_stop_at,omitzero"` // worker clock; admit only on a later RAM reading
+	RAMFloor       uint64             `json:"ram_floor,omitempty"`     // superseded reservation in this session
 }
 
 // File is one entry of the file reference index. Seen is the latest time a

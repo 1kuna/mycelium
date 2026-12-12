@@ -31,13 +31,14 @@ type Server struct {
 }
 
 type decision struct {
-	once    sync.Once
-	commit  chan Confirm
-	done    chan struct{}
-	proc    contract.Process
-	err     error
-	custody contract.Custody
-	failed  *contract.Exit // committed, but the guest could not release the supervisor
+	once       sync.Once
+	commit     chan Confirm
+	done       chan struct{}
+	supervisor contract.Process // readable during Begin, never a control target
+	proc       contract.Process
+	err        error
+	custody    contract.Custody
+	failed     *contract.Exit // committed, but the guest could not release the supervisor
 }
 
 const socket = "/run/mycelium/bridge.sock"
@@ -128,6 +129,11 @@ func (b *Server) Begin(req Begin, reply *Prepared) error {
 	b.mu.Unlock()
 	ready := make(chan contract.Custody, 1)
 	committed := false
+	s.Observe = func(p contract.Process) {
+		b.mu.Lock()
+		d.supervisor = p
+		b.mu.Unlock()
+	}
 	s.Record = func(c contract.Custody) error {
 		b.mu.Lock()
 		d.custody = c
@@ -160,6 +166,7 @@ func (b *Server) Begin(req Begin, reply *Prepared) error {
 		if p != nil {
 			b.processes[req.ID] = p
 		}
+		d.supervisor = nil
 		d.proc, d.err = p, err
 		if committed && p == nil && err != nil {
 			// Windows has a durable record and will call Wait even if
@@ -311,9 +318,14 @@ func (b *Server) Forget(id string, _ *bool) error {
 }
 
 func (b *Server) Reading(id string, out *Reading) error {
-	p, err := b.process(id)
-	if err != nil {
-		return err
+	b.mu.Lock()
+	p := b.processes[id]
+	if d := b.decisions[id]; d != nil {
+		p = d.supervisor
+	}
+	b.mu.Unlock()
+	if p == nil {
+		return errors.New("unknown WSL process")
 	}
 	attempt, err := p.Reading()
 	out.Attempt = attempt

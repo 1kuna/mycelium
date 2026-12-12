@@ -139,6 +139,9 @@ type worker struct {
 	repairAccounts    []contract.AttemptRef
 	memoryAt          time.Time // when the last memory reading finished on this clock
 	reportFreshMemory bool      // the last check-in carried an old memory reading
+	probeGeneration   uint64    // changes invalidate a probe in flight
+	unpaired          int       // launches awaiting a measurable supervisor
+	refreshRAM        bool      // send the first reading taken after a reservation refusal
 	owners            ownersPeak
 	period            time.Duration
 	custodyProofs     bool   // learned from a successful queue check-in
@@ -893,15 +896,42 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	}
 	w.mu.Lock()
 	idle, generation := len(w.attempts) == 0, w.owners.generation
+	probeGeneration, paired := w.probeGeneration, w.unpaired == 0
 	var procs []contract.Process
+	var steps map[contract.AttemptRef]contract.AttemptRef
 	var read []files
 	for _, a := range w.attempts {
 		if a.live() {
 			procs = append(procs, a.proc)
 			read = append(read, files{a: a})
+		} else if a.supervisor != nil {
+			procs = append(procs, a.supervisor)
+			if steps == nil {
+				steps = make(map[contract.AttemptRef]contract.AttemptRef)
+			}
+			steps[a.supervisor.Ref()] = a.ref
 		}
 	}
 	w.mu.Unlock()
+	apply := func(s contract.Sample) {
+		if steps != nil {
+			s.Attempts = slices.Clone(s.Attempts)
+			for i, r := range s.Attempts {
+				if ref, ok := steps[r.Ref]; ok {
+					s.Attempts[i].Ref = ref
+				}
+			}
+		}
+		// Keep local pressure and owner rules active even when this probe
+		// straddled a launch and cannot establish room for another grant.
+		if !paired || probeGeneration != w.probeGeneration {
+			s.MemoryStale = true
+			if w.unpaired == 0 {
+				w.requestSample()
+			}
+		}
+		w.applyLocked(s, full, idle && generation == w.owners.generation)
+	}
 	if !full {
 		s, err := w.cfg.Prober.Memory(ctx, procs)
 		if err != nil {
@@ -910,7 +940,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		}
 		w.mu.Lock()
 		defer w.mu.Unlock()
-		w.applyLocked(s, false, idle && generation == w.owners.generation)
+		apply(s)
 		return
 	}
 	// Small local files the job writes, read outside the lock. A file that
@@ -945,13 +975,16 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		}
 		f.a.checkpoint = f.checkpoint
 	}
-	w.applyLocked(s, true, idle && generation == w.owners.generation)
+	apply(s)
 }
 
 // applyLocked takes the sample's attempt readings and applies the owner
 // rule (on a full sample) and the memory rule.
 func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
-	w.memoryAt = w.clock.Now()
+	paired := w.cfg.Cluster == "" || !s.MemoryStale
+	if paired {
+		w.memoryAt = w.clock.Now()
+	}
 	s.Pools, s.Attempts = slices.Clone(s.Pools), slices.Clone(s.Attempts)
 	hasRAM := false
 	for i := range s.Pools {
@@ -992,16 +1025,22 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 			s.Attempts[i] = r
 		}
 	}
-	if full {
-		w.sample = s
-	} else {
-		w.sample.At, w.sample.Pools, w.sample.Attempts = s.At, s.Pools, s.Attempts
-	}
-	if w.reportFreshMemory {
-		// A heartbeat can miss each fresh sample when the two loops run at
-		// the same cadence. Report recovery now so the queue can offer work.
-		w.reportFreshMemory = false
-		w.poke()
+	if paired {
+		if w.cfg.Cluster != "" {
+			s.Sequence = w.sample.Sequence + 1
+		}
+		if full {
+			w.sample = s
+		} else {
+			w.sample.Sequence = s.Sequence
+			w.sample.At, w.sample.Pools, w.sample.Attempts = s.At, s.Pools, s.Attempts
+		}
+		if w.refreshRAM || w.reportFreshMemory {
+			// A heartbeat can miss each fresh sample when the two loops run
+			// at the same cadence. Report recovery immediately.
+			w.refreshRAM, w.reportFreshMemory = false, false
+			w.poke()
+		}
 	}
 	before := w.phasesLocked()
 	if full {
@@ -1168,7 +1207,7 @@ func (w *worker) checkin() contract.Checkin {
 		}
 	}
 	c.Sample.RetiredCaches = slices.Clone(w.retiredCaches)
-	c.Sample.MemoryStale = w.clock.Now().Sub(w.memoryAt) > w.period
+	c.Sample.MemoryStale = w.refreshRAM || w.clock.Now().Sub(w.memoryAt) > w.period
 	if w.cfg.Cluster != "" {
 		w.rounds.freshUntil = w.memoryAt.Add(w.period)
 	}

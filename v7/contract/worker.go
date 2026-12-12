@@ -70,6 +70,7 @@ const (
 )
 
 type AttemptReport struct {
+	RefusedSequence uint64             `json:"refused_sequence,omitempty"` // reading that invalidated the reservation
 	Ref             AttemptRef         `json:"ref"`
 	LiveTree        bool               `json:"live_tree,omitempty"` // the runtime checked its exact process identity
 	Phase           AttemptPhase       `json:"phase"`
@@ -334,8 +335,16 @@ type Directive struct {
 	Cause          StopCause       `json:"cause,omitempty"`
 }
 
+// PlanSample identifies the worker reading used to grant a reservation.
+// A successor can inherit custody, but starts its own sequence at one.
+type PlanSample struct {
+	Session  string `json:"session"`
+	Sequence uint64 `json:"sequence"`
+}
+
 // Launch is everything a worker needs to run one exact attempt.
 type Launch struct {
+	PlannedOn        PlanSample               `json:"planned_on,omitzero"`
 	Ref              AttemptRef               `json:"ref"`
 	Project          string                   `json:"project"`
 	Class            string                   `json:"class"`
