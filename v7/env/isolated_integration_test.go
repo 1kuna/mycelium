@@ -172,15 +172,19 @@ esac
 			}
 		}
 		attempt := t.TempDir()
+		view := filepath.Join(attempt, "view")
 		var retained string
 		act, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: *selected, CacheOnly: true,
-			ViewRoot: filepath.Join(attempt, "view"), PrivateRoot: attempt,
+			ViewRoot: view, PrivateRoot: attempt,
 			RecordPublicEnvironment: func(key string) error { retained = key; return nil }})
 		if err != nil {
 			t.Fatal(err)
 		}
 		act.CloseViews()
 		c.Release(act.Key)
+		if err := removePartialView(view); err != nil {
+			t.Fatal(err)
+		}
 		if act.Key != shared || retained != shared || act.View == nil {
 			t.Fatalf("%s did not activate the same retained image: %+v, receipt %q", project, act, retained)
 		}

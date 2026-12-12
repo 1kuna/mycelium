@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -10,7 +11,6 @@ import (
 	goruntime "runtime"
 	"strconv"
 	"strings"
-	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -65,7 +65,7 @@ func (r *Runner) PrepareOverlay(ctx context.Context, view *contract.EnvironmentO
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, overlaySetupTimeout)
 	defer cancel()
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
@@ -246,7 +246,12 @@ func mountEnvironment(args []string, attach bool) error {
 		image := args[0]
 		if attach {
 			if err := unix.MoveMount(fd, "", unix.AT_FDCWD, image, unix.MOVE_MOUNT_F_EMPTY_PATH); err != nil {
-				return fmt.Errorf("attach environment overlay: %w", err)
+				err := fmt.Errorf("attach environment overlay: %w", err)
+				status, _ := json.Marshal(launchStatus{Code: 125, Cause: err.Error(), Fault: faultOverlay})
+				// Launches have a status pipe. The disposable proof instead
+				// reads stderr and ignores status.
+				_, _ = unix.Write(3, append(status, '\n'))
+				return err
 			}
 			unix.Close(fd)
 			args = args[1:]

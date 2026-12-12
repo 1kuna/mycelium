@@ -26,6 +26,13 @@ const childArg = "__myce_runtime"
 // goAhead is what Start writes to the supervisor once custody is recorded.
 const goAhead = "go\n"
 
+// Overlay launches attach in confinement before the worker records custody.
+// The launcher still waits for goAhead before starting any payload.
+const (
+	attachAhead     = "attach\n"
+	attachmentReady = "attached\n"
+)
+
 // RunChild runs this process as an attempt child when it was started as
 // one, and never returns in that case. Every binary that uses the runner
 // (myce, and test binaries through TestMain) calls it first in main.
@@ -113,10 +120,11 @@ type launchStatus struct {
 
 // Public faults (contract.Exit.Cause).
 const (
-	faultSidecar  = "sidecar_failed"      // a sidecar didn't start, wasn't ready, or exited first: the job's
-	faultCommand  = "command_not_started" // the main command couldn't be executed: the job's
-	faultLauncher = "launcher_failed"     // the confined launcher ended without a status: the host's
-	faultSuper    = "supervisor_failed"   // the supervisor could not set the attempt up: the host's
+	faultSidecar  = "sidecar_failed"        // a sidecar didn't start, wasn't ready, or exited first: the job's
+	faultCommand  = "command_not_started"   // the main command couldn't be executed: the job's
+	faultLauncher = "launcher_failed"       // the confined launcher ended without a status: the host's
+	faultSuper    = "supervisor_failed"     // the supervisor could not set the attempt up: the host's
+	faultOverlay  = "overlay_attach_failed" // private startup status before custody
 )
 
 // supervise runs outside the confinement as the session leader. It keeps the
@@ -150,13 +158,17 @@ func supervise(path string) int {
 	}
 	// Nothing of the job runs before the worker has recorded this tree's
 	// custody: without it a restarted worker could not adopt or end it.
-	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-	if line != goAhead {
+	worker := bufio.NewReader(os.Stdin)
+	line, _ := worker.ReadString('\n')
+	if line != goAhead && line != attachAhead {
 		return fault(errors.New("the worker ended before it recorded the attempt"))
 	}
 	p, err := readPlan(path)
 	if err != nil {
 		return fault(err)
+	}
+	if p.PreparedOverlays != (line == attachAhead) {
+		return fault(errors.New("the worker and supervisor disagree on overlay preparation"))
 	}
 	if p.Policy.JobLease != "" {
 		if err := armDarwinJobLease(p); err != nil {
@@ -292,7 +304,7 @@ func supervise(path string) int {
 	var st launchStatus
 	var started *time.Time
 	ended := false
-	ready := p.Policy.JobUser == "" && !p.Policy.IsolatedBuild
+	ready := p.Policy.JobUser == "" && !p.Policy.IsolatedBuild && !p.PreparedOverlays
 	lines := bufio.NewScanner(statusR)
 	for lines.Scan() {
 		var line launchStatus
@@ -300,6 +312,16 @@ func supervise(path string) int {
 		case json.Unmarshal(lines.Bytes(), &line) != nil:
 		case line.Ready && !ready:
 			ready = true
+			if p.PreparedOverlays {
+				if _, err := io.WriteString(exits, attachmentReady); err != nil {
+					ctl.Close()
+					continue
+				}
+				if line, _ := worker.ReadString('\n'); line != goAhead {
+					ctl.Close()
+					continue
+				}
+			}
 			// For a job account, its launcher now has the real UID. For an
 			// isolated build, no installer has run before this message.
 			io.WriteString(ctl, goAhead)
@@ -427,7 +449,7 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 		syscall.CloseOnExec(3) // members must not hold the status pipe open
 		status = os.NewFile(3, "status")
 	}
-	if handshake {
+	if handshake || p.PreparedOverlays {
 		if err := json.NewEncoder(status).Encode(launchStatus{Ready: true}); err != nil {
 			return 125, err
 		}

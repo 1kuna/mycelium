@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -13,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"mycelium/v7/contract"
 )
@@ -36,9 +39,17 @@ func TestPrepareOverlayReportsMountError(t *testing.T) {
 	r.once.Do(func() {})
 	view := contract.EnvironmentOverlay{Image: t.TempDir(), Root: filepath.Join(root, "view")}
 	err := r.PrepareOverlay(t.Context(), &view, root, "unsandboxed")
-	var exit *exec.ExitError
-	if !errors.As(err, &exit) || !strings.Contains(err.Error(), "mount environment overlay: invalid argument") {
-		t.Fatalf("lost mount error: %v", err)
+	var kernel unix.Utsname
+	if err := unix.Uname(&kernel); err != nil {
+		t.Fatal(err)
+	}
+	if supportsRootlessVolatileOverlay(unix.ByteSliceToString(kernel.Release[:])) {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || !strings.Contains(err.Error(), "mount environment overlay: invalid argument") {
+			t.Fatalf("lost mount error: %v", err)
+		}
+	} else if err == nil || !strings.Contains(err.Error(), "requires Linux 5.11") {
+		t.Fatalf("old kernel did not reject the overlay before calling the mount helper: %v", err)
 	}
 	if err := r.OverlayViewsIdle(root); err != nil {
 		t.Fatalf("failed mount leaked scratch lease: %v", err)
@@ -112,6 +123,14 @@ printf checkpoint > "$CHECKPOINT/save"`, contract.OverlayMain},
 			if stage.stage == contract.OverlayMain {
 				s.Sidecars = []contract.Sidecar{{Name: "helper", Command: []string{"/bin/sh", "-ec",
 					`test "$(cat "$SIDE/data")" = qualified; touch "$SIDE/ready"; exec sleep 10`}}}
+				s.Record = func(contract.Custody) error {
+					for _, path := range []string{filepath.Join(s.Dirs.Work, "result"), filepath.Join(side.Root, "upper", "ready")} {
+						if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+							return fmt.Errorf("payload or sidecar ran before custody: %s: %v", path, err)
+						}
+					}
+					return nil
+				}
 			}
 			logs := &logBuf{}
 			s.Logs = logs
@@ -135,6 +154,44 @@ printf checkpoint > "$CHECKPOINT/save"`, contract.OverlayMain},
 		if b, err := os.ReadFile(filepath.Join(dir, "data")); err != nil || string(b) != "lower" {
 			t.Fatalf("lower changed across stages: %q, %v", b, err)
 		}
+	}
+}
+
+func TestOverlayAttachmentFailureBeforeCustody(t *testing.T) {
+	s := spec(t, "touch ran")
+	view := contract.EnvironmentOverlay{Image: t.TempDir(), Root: filepath.Join(s.Dirs.Scratch, "view")}
+	r := New(Config{}).(*Runner)
+	requireOverlay(t, r, &view, s.Dirs.Root, s.Isolation)
+
+	// The preparation proof passed. Give the actual launch an fd that
+	// MoveMount cannot attach, to exercise the post-proof failure.
+	if err := view.Mounts[contract.OverlayMain].Close(); err != nil {
+		t.Fatal(err)
+	}
+	invalid, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer invalid.Close()
+	view.Mounts[contract.OverlayMain] = invalid
+	s.EnvOverlay = &view
+	recorded := false
+	s.Record = func(contract.Custody) error {
+		recorded = true
+		return nil
+	}
+	proc, err := r.Start(t.Context(), s)
+	if proc != nil {
+		waitExitOf(t, proc, 5*time.Second)
+	}
+	if !errors.Is(err, contract.ErrPublicViewUnavailable) || !strings.Contains(err.Error(), "attach environment overlay") {
+		t.Fatalf("launch did not return the attachment failure: %v", err)
+	}
+	if recorded {
+		t.Fatal("a failed attachment recorded a payload tree")
+	}
+	if _, err := os.Stat(filepath.Join(s.Dirs.Work, "ran")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("command ran without its view: %v", err)
 	}
 }
 
