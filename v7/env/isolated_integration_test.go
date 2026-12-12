@@ -140,7 +140,7 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 	})
 	c := NewWithProjectWheels(root, nil, run, nil).(*Cache)
 	c.project.stagingBytes = 768 << 20
-	if reason := c.IsolatedBuildStatus(t.Context()); reason != "" {
+	if reason := c.IsolatedBuildStatus(t.Context()); reason != nil {
 		t.Fatal(reason)
 	}
 	for _, kind := range []string{"registry", "git", "direct", "bad hash"} {
@@ -234,7 +234,7 @@ esac
 	sweep := files.NewSweeper()
 	c := NewWithProjectWheels(root, sweep, run, nil).(*Cache)
 	c.public.stagingBytes = 96 << 20
-	if reason := c.IsolatedBuildStatus(t.Context()); reason != "" {
+	if reason := c.IsolatedBuildStatus(t.Context()); reason != nil {
 		t.Skip(reason)
 	}
 	if err := c.ProbeWheelViews(t.Context(), filepath.Join(root, "attempts", "probe"), func() {}); err != nil {
@@ -331,8 +331,8 @@ func TestIsolatedBuildStatusRejectsSandboxLaunchFailure(t *testing.T) {
 	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\necho 'uv fixture'\n")
 	c := NewWithProjectWheels(t.TempDir(), nil, refusedBuildProbe{t: t}, nil).(*Cache)
-	if reason := c.IsolatedBuildStatus(t.Context()); reason != contract.BuildDiagnosticReason(contract.BuildDiagnosticSandbox) {
-		t.Fatalf("wanted a sandbox refusal in inventory, got %q", reason)
+	if reason := c.IsolatedBuildStatus(t.Context()); reason == nil || reason.Reason != contract.BuildDiagnosticReason(contract.BuildDiagnosticSandbox) {
+		t.Fatalf("wanted a sandbox refusal in inventory, got %+v", reason)
 	}
 }
 

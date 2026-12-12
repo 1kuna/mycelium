@@ -608,22 +608,51 @@ func TestFailedCheckDoesNotQualify(t *testing.T) {
 	x := fixtureExtension(t, `echo different > "$MYCE_CHECK_OUTPUT"`)
 	v := x.Variants[0]
 	c, _, _ := newCache(t)
-	_, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: x, Check: true, JobEnv: attemptEnv(t, x)})
-	if err == nil || !strings.Contains(err.Error(), "differs from native baseline") {
+	req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: x, Check: true, JobEnv: attemptEnv(t, x)}
+	_, err := c.Prepare(t.Context(), req)
+	if !errors.Is(err, ErrQualification) || !strings.Contains(err.Error(), "differs from native baseline") {
 		t.Fatalf("failed check: %v", err)
+	}
+	if _, err := c.Prepare(t.Context(), req); !errors.Is(err, ErrQualification) || !strings.Contains(err.Error(), "failed on this machine") {
+		t.Fatalf("genuine failure was not cached: %v", err)
 	}
 	if slices.ContainsFunc(c.Ready(contract.Inventory{}), func(k string) bool { return strings.HasPrefix(k, "qualified:") }) {
 		t.Fatal("failed check qualified")
 	}
 }
 
-type unavailableCheckView struct{ contract.Runner }
+type refusedCheck struct {
+	contract.Runner
+	err error
+}
 
-func (r unavailableCheckView) Start(ctx context.Context, spec contract.ProcessSpec) (contract.Process, error) {
+func (r refusedCheck) Start(ctx context.Context, spec contract.ProcessSpec) (contract.Process, error) {
 	if spec.Env[contract.EnvCheckOutput] != "" {
-		return nil, contract.ErrPublicViewUnavailable
+		return nil, r.err
 	}
 	return r.Runner.Start(ctx, spec)
+}
+
+func TestQualificationRecoversAfterHostRefusal(t *testing.T) {
+	for _, code := range []string{contract.CauseDiskHeadroom, contract.CauseMemoryHeadroom} {
+		t.Run(code, func(t *testing.T) {
+			x := fixtureExtension(t, `cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
+			v := x.Variants[0]
+			c, runner, _ := newCache(t)
+			req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: x, Check: true, JobEnv: attemptEnv(t, x)}
+			refusal := &contract.CauseError{Cause: contract.Cause{Operation: "launch", Class: "host", Code: code}}
+			c.run = refusedCheck{runner, refusal}
+			if _, err := c.Prepare(t.Context(), req); !errors.Is(err, refusal) || errors.Is(err, ErrQualification) {
+				t.Errorf("check-only job would receive a verdict for a host refusal: %v", err)
+			}
+			c.run = runner
+			act, err := c.Prepare(t.Context(), req)
+			if err != nil {
+				t.Fatalf("host refusal prevented recovery: %v", err)
+			}
+			c.Release(append(act.SidecarKeys, act.Key)...)
+		})
+	}
 }
 
 func TestQualificationCanRetryAfterViewAttachmentFailure(t *testing.T) {
@@ -631,7 +660,7 @@ func TestQualificationCanRetryAfterViewAttachmentFailure(t *testing.T) {
 	v := x.Variants[0]
 	c, runner, _ := newCache(t)
 	req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: x, Check: true, JobEnv: attemptEnv(t, x)}
-	c.run = unavailableCheckView{runner}
+	c.run = refusedCheck{runner, contract.ErrPublicViewUnavailable}
 	if _, err := c.Prepare(t.Context(), req); !errors.Is(err, contract.ErrPublicViewUnavailable) {
 		t.Fatalf("lost typed view failure: %v", err)
 	}

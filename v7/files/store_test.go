@@ -236,6 +236,34 @@ func TestBlobHeadExactLengthETagAndRangeResume(t *testing.T) {
 	}
 }
 
+func TestFullDownloadRetriesFailedSyncBeforePublishing(t *testing.T) {
+	q := newQueueSide(t)
+	data := pattern(4096)
+	ref := refOf(data)
+	if err := q.store.Put(t.Context(), bytes.NewReader(data), ref); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(t.TempDir(), "blob")
+	tr := NewTransfer(q.srv.URL, "secret-token", q.srv.Client()).(*transfer)
+	syncs := 0
+	tr.syncPart = func(f *os.File) error {
+		if _, err := os.Stat(dest); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("published before sync")
+		}
+		syncs++
+		if syncs == 1 {
+			return errors.New("writeback failed")
+		}
+		return f.Sync()
+	}
+	if err := tr.Get(t.Context(), ref, dest); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(dest); err != nil || !bytes.Equal(got, data) || syncs != 2 {
+		t.Fatalf("published %d bytes after %d sync attempts: %v", len(got), syncs, err)
+	}
+}
+
 func TestCapacityRefusesOnlyBelowTheFloor(t *testing.T) {
 	var extra uint64
 	q := newQueueSide(t)

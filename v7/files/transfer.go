@@ -31,9 +31,10 @@ const (
 )
 
 type transfer struct {
-	base  string
-	token string
-	hc    *http.Client
+	base     string
+	token    string
+	hc       *http.Client
+	syncPart func(*os.File) error
 }
 
 // NewTransfer returns the client- and worker-side transfer over a queue's
@@ -42,7 +43,7 @@ func NewTransfer(base, token string, hc *http.Client) contract.Transfer {
 	if hc == nil {
 		hc = http.DefaultClient
 	}
-	return &transfer{base: strings.TrimRight(base, "/"), token: token, hc: hc}
+	return &transfer{base: strings.TrimRight(base, "/"), token: token, hc: hc, syncPart: (*os.File).Sync}
 }
 
 // pace is one Put or Get's evidence: answered service time, abandonments,
@@ -382,7 +383,8 @@ func (t *transfer) fetch(ctx context.Context, p *pace, endpoint string, ref cont
 		offset = 0
 	}
 	if offset == ref.SizeBytes {
-		return false, nil
+		// A previous write can reach full length before Sync fails.
+		return false, t.syncPart(f)
 	}
 	headers := map[string]string{}
 	if offset > 0 {
@@ -411,7 +413,7 @@ func (t *transfer) fetch(ctx context.Context, p *pace, endpoint string, ref cont
 	}
 	n, err := io.Copy(f, io.LimitReader(res.Body, ref.SizeBytes-offset))
 	if err == nil {
-		err = f.Sync()
+		err = t.syncPart(f)
 	}
 	return n > 0, err
 }

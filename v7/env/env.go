@@ -154,11 +154,22 @@ func (c *Cache) isolatedBuildPrerequisite(checkStaging bool) *contract.CauseErro
 
 const buildProbeDeadlineReason = "isolated build probe did not finish before its deadline"
 
-// IsolatedBuildStatus is empty when the runtime and staging storage passed.
-func (c *Cache) IsolatedBuildStatus(ctx context.Context) string {
+// A runner across a process boundary can return just the public cause,
+// without the underlying system error.
+func preparationHeadroom(err error) *contract.Cause {
+	cause := contract.Cause{Operation: "environment"}
+	var failure *contract.CauseError
+	if errors.As(err, &failure) {
+		cause = failure.Cause
+	}
+	return cause.Headroom(err)
+}
+
+// IsolatedBuildStatus returns nil when the runtime and staging storage passed.
+func (c *Cache) IsolatedBuildStatus(ctx context.Context) *contract.Cause {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	done := make(chan string, 1)
+	done := make(chan *contract.Cause, 1)
 	go func() { done <- c.isolatedBuildStatus(ctx) }()
 	select {
 	case reason := <-done:
@@ -172,25 +183,28 @@ func (c *Cache) IsolatedBuildStatus(ctx context.Context) string {
 		case <-done:
 		case <-cleanup.C:
 		}
-		return buildProbeDeadlineReason
+		return &contract.Cause{Code: contract.CauseIsolatedBuildUnavailable, Reason: buildProbeDeadlineReason}
 	}
 }
 
-func (c *Cache) isolatedBuildStatus(ctx context.Context) string {
+func (c *Cache) isolatedBuildStatus(ctx context.Context) *contract.Cause {
 	if failure := c.isolatedBuildPrerequisite(true); failure != nil {
-		return failure.Cause.Reason
+		return &failure.Cause
 	}
 	if err := c.probeBuildVolume(ctx); err != nil {
 		if err == ctx.Err() {
-			return buildProbeDeadlineReason
+			return &contract.Cause{Code: contract.CauseIsolatedBuildUnavailable, Reason: buildProbeDeadlineReason}
+		}
+		if cause := preparationHeadroom(err); cause != nil {
+			return cause
 		}
 		var failure *contract.CauseError
 		if errors.As(err, &failure) && failure.Cause.Code == contract.CauseIsolatedBuildUnavailable {
-			return failure.Cause.Reason
+			return &failure.Cause
 		}
-		return isolationSetupFailure(contract.BuildDiagnosticStaging, err).Cause.Reason
+		return &isolationSetupFailure(contract.BuildDiagnosticStaging, err).Cause
 	}
-	return ""
+	return nil
 }
 
 func newCacheWithClock(root string, sweep contract.Sweeper, run contract.Runner, clock contract.Clock) *Cache {
@@ -336,7 +350,7 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		if err = c.command(ctx, r, &act, logs); err == nil {
 			err = c.setup(ctx, r, act, logs)
 			if err == nil && r.Check {
-				if err = c.qualify(ctx, r, act, logs); err != nil && !errors.Is(err, contract.ErrImageCopyUnavailable) && contract.HeadroomCode(err) == "" {
+				if err = c.qualify(ctx, r, act, logs); err != nil && qualificationFailure(err) {
 					err = fmt.Errorf("%w: %w", ErrQualification, err)
 				}
 			}
@@ -1079,6 +1093,11 @@ func IsInstallerExit(err error) bool {
 	return errors.As(err, &exit) && completedInstallerFailure(exit.exit)
 }
 
+func qualificationFailure(err error) bool {
+	return !errors.Is(err, contract.ErrPublicViewUnavailable) &&
+		!errors.Is(err, contract.ErrImageCopyUnavailable) && preparationHeadroom(err) == nil
+}
+
 // qualify runs the variant's check against its bundled baseline on exactly
 // req.Devices, unless a passed check already matches their fingerprints.
 func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract.Activation, logs io.Writer) error {
@@ -1131,8 +1150,7 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 		return fmt.Errorf("qualification check failed on this machine: %s", cmp.Or(ch.Failed, "see the earlier check's log"))
 	}
 	fail := func(err error) error {
-		if ctx.Err() == nil && !errors.Is(err, contract.ErrPublicViewUnavailable) &&
-			!errors.Is(err, contract.ErrImageCopyUnavailable) && contract.HeadroomCode(err) == "" {
+		if ctx.Err() == nil && qualificationFailure(err) {
 			rec, _ := json.Marshal(check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint, At: time.Now().UTC(), Failed: err.Error()})
 			if os.MkdirAll(filepath.Dir(failed), 0700) == nil {
 				_ = writeFile(failed, rec)
