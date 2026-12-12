@@ -1347,6 +1347,9 @@ func TestDarwinJobSlotsAreSharedByPlainAttemptsOnly(t *testing.T) {
 	if reason := p.Reasons[b.ID]; !strings.Contains(reason.Detail, "job accounts are in use") {
 		t.Fatalf("waiting job has wrong reason: %+v", reason)
 	}
+	if len(p.Capacity) != 0 {
+		t.Fatalf("an occupied account needs no repair: %+v", p.Capacity)
+	}
 
 	run(&m, &a, t0.Add(-time.Minute))
 	p = planChecked(t, snapshot([]contract.MachineView{m}, a, b, sandboxed))
@@ -1373,6 +1376,25 @@ func TestDarwinJobSlotsAreSharedByPlainAttemptsOnly(t *testing.T) {
 	if startOf(p, b.ID) != nil || startOf(p, sandboxed.ID) == nil {
 		t.Fatalf("a quarantined account should hold only the plain job: %+v", p.Starts)
 	}
+	if reason := p.Reasons[b.ID]; !strings.Contains(reason.Detail, "1 of 1") || !strings.Contains(reason.Next, "worker log") {
+		t.Fatalf("missing cleanup diagnosis for a worker without a retirement fault: %+v", reason)
+	}
+	if len(p.Capacity) != 1 || p.Capacity[0].Job != b.ID || p.Capacity[0].Cause != "darwin_job_cleanup" {
+		t.Fatalf("repair should admit just the waiting plain job: %+v", p.Capacity)
+	}
+	m.Inventory.DarwinJobRetirement.Fault = "account deletion failed"
+	m.Sample.FreeCPUs = 0
+	p = planChecked(t, snapshot([]contract.MachineView{m}, b))
+	if len(p.Capacity) != 0 {
+		t.Fatalf("repair alone cannot free CPU: %+v", p.Capacity)
+	}
+	m.Sample.FreeCPUs = 8
+	p = planChecked(t, snapshot([]contract.MachineView{m}, b))
+	if !strings.Contains(p.Reasons[b.ID].Detail, "account deletion failed") ||
+		len(p.Capacity) != 1 || !strings.Contains(p.Capacity[0].Action, "account deletion failed") {
+		t.Fatalf("lost the retirement failure: %+v, %+v", p.Reasons[b.ID], p.Capacity)
+	}
+	m.Inventory.DarwinJobRetirement.Fault = ""
 	m.Sample.DarwinJobsUnavailable = nil
 	p = planChecked(t, snapshot([]contract.MachineView{m}, b, sandboxed))
 	if startOf(p, b.ID) == nil {

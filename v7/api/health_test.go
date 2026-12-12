@@ -2,11 +2,34 @@ package api
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
 )
+
+func TestHealthShowsDarwinCleanupEvenWithOtherBlockers(t *testing.T) {
+	v := statusFixture()
+	m := &v.Machines[0]
+	m.Inventory.DarwinJobSlots = 2
+	m.Sample.DarwinJobsUnavailable = []contract.AttemptRef{{Job: "old", Attempt: 1}}
+	actions := healthOf(v, "").Machines[0].Actions
+	if len(actions) != 1 || actions[0].Jobs != 0 || !strings.Contains(actions[0].Action, "worker log") {
+		t.Fatalf("expected a repair action without claiming a start: %+v", actions)
+	}
+	if detail := Status(v, nil).Machines[0].Detail; !strings.Contains(detail, "1 of 2") {
+		t.Fatalf("missing withheld accounts: %s", detail)
+	}
+	v.Plan.Capacity = []contract.CapacityAction{{Machine: m.ID, Job: "wait-room", Cause: actions[0].Cause, Action: actions[0].Action}}
+	if got := healthOf(v, "").Machines[0].Actions; len(got) != 1 || got[0].Jobs != 1 {
+		t.Fatalf("expected a single action with its eligible job: %+v", got)
+	}
+	m.Silent = true
+	if got := healthOf(v, "").Machines[0].Actions; len(got) != 0 {
+		t.Fatalf("advised repair from a stale sample: %+v", got)
+	}
+}
 
 func TestHealthCountsUniqueJobsAndWindowedStorageRefusals(t *testing.T) {
 	v := statusFixture()
