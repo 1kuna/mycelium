@@ -168,7 +168,8 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	}
 	// Without a cgroup's CPU weight, background work runs at the platform's
 	// background priority from its first instruction, inherited by the tree.
-	p.Nice = s.Background && !g.contained()
+	p.KernelGroup = g.contained()
+	p.Nice = s.Background && !p.KernelGroup
 	if p.spoolsLogs() {
 		if info, err := os.Stat(logPath(s.Dirs.Root)); err == nil {
 			p.LogStart = info.Size() // nothing appends to it until this supervisor runs
