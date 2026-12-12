@@ -112,6 +112,51 @@ func TestDriverSchedulesAfterCommit(t *testing.T) {
 	})
 }
 
+func TestDriverBoundsControlBurst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := queueCluster(t)
+		d := startDriver(m.campaign())
+		m.peers[1].node = nil
+		defer d.Close()
+		term := d.LeaderTerm()
+		// Hold the first barrier while both classes queue. Keep control
+		// backlogged across two background turns, with no clock advance.
+		const readers = 17
+		results := make(chan error, readers+2)
+		reads := 0
+		var turns []int
+		for range readers {
+			go func() {
+				_, err := d.Read(t.Context(), term, func(*store.Tx) ([]byte, error) {
+					reads++
+					return nil, nil
+				})
+				results <- err
+			}()
+		}
+		synctest.Wait()
+		for _, id := range []string{"log", "maintenance"} {
+			go func() {
+				_, err := d.Write(t.Context(), term, Background, store.Operation{ID: id}, func(*store.Tx) ([]byte, error) {
+					turns = append(turns, reads)
+					return nil, nil
+				})
+				results <- err
+			}()
+		}
+		synctest.Wait()
+		drive(t, m, d)
+		for range readers + 2 {
+			if err := <-results; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if reads != readers || !slices.Equal(turns, []int{8, 16}) {
+			t.Fatalf("background turns after %v reads, total %d", turns, reads)
+		}
+	})
+}
+
 func TestDriverFencesQueuedCalls(t *testing.T) {
 	for _, stop := range []string{"step down", "withdraw"} {
 		t.Run(stop, func(t *testing.T) {

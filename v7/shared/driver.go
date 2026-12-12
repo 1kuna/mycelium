@@ -1,7 +1,9 @@
 package shared
 
 import (
+	"container/list"
 	"context"
+	"sync"
 	"sync/atomic"
 
 	"mycelium/v7/store"
@@ -16,16 +18,24 @@ const (
 	Background
 )
 
+// Count turns rather than elapsed time so the bound also holds during a
+// burst at one clock instant. Under contention control gets eight of nine.
+const controlBurst = 8
+
 // Driver gives a queue node one Raft owner. Peer messages and ticks can
 // advance an in-flight decision while the requesting goroutine waits.
 type Driver struct {
-	node       *Node
-	term       atomic.Uint64
-	events     chan func()
-	control    chan func()
-	background chan func()
-	closed     chan struct{}
-	closeErr   error
+	node     *Node
+	term     atomic.Uint64
+	events   chan func()
+	wake     chan struct{}
+	closed   chan struct{}
+	closeErr error
+
+	// mu protects the two waiting lists, never Raft or SQLite work.
+	mu                  sync.Mutex
+	control, background list.List
+	controls            int
 }
 
 func OpenDriver(path, queuePath string, cfg Config) (*Driver, error) {
@@ -39,39 +49,53 @@ func OpenDriver(path, queuePath string, cfg Config) (*Driver, error) {
 func startDriver(n *Node) *Driver {
 	d := &Driver{
 		node: n, events: make(chan func()), closed: make(chan struct{}),
-		control: make(chan func()), background: make(chan func()),
+		wake: make(chan struct{}, 1),
 	}
 	d.term.Store(n.LeaderTerm())
 	go d.run()
 	return d
 }
 
+// next takes the oldest waiter in the selected class. Count every turn,
+// including refusals, so a flood of stale requests cannot starve a peer.
+func (d *Driver) next() func() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.background.Len() > 0 && (d.control.Len() == 0 || d.controls >= controlBurst) {
+		d.controls = 0
+		return d.background.Remove(d.background.Front()).(func())
+	}
+	if d.control.Len() > 0 {
+		d.controls = min(d.controls+1, controlBurst)
+		return d.control.Remove(d.control.Front()).(func())
+	}
+	return nil
+}
+
 func (d *Driver) run() {
 	defer close(d.closed)
 	defer func() { d.closeErr = d.node.Close() }()
 	for !d.node.progress.stopped() {
-		// Give waiting control requests first refusal. Even if admission
-		// fails, always give peer traffic a turn before trying again.
+		var wake <-chan struct{}
 		if d.node.queue.pending == nil {
-			select {
-			case admit := <-d.control:
+			if admit := d.next(); admit != nil {
 				admit()
-			default:
+				// A rejected or cancelled request must also yield to peers.
+				select {
+				case event := <-d.events:
+					event()
+				default:
+				}
+				continue
 			}
-		}
-		control, background := d.control, d.background
-		if d.node.queue.pending != nil {
-			control, background = nil, nil
+			wake = d.wake
 		}
 		select {
 		case <-d.node.progress.done:
 			return
 		case event := <-d.events:
 			event()
-		case admit := <-control:
-			admit()
-		case admit := <-background:
-			admit()
+		case <-wake:
 		}
 	}
 }
@@ -123,9 +147,9 @@ func (d *Driver) Write(ctx context.Context, term uint64, priority Priority, op s
 }
 
 func (d *Driver) submit(ctx context.Context, term uint64, priority Priority, op *store.Operation, fn func(*store.Tx) ([]byte, error)) (Reply, error) {
-	queue := d.control
+	queue := &d.control
 	if priority == Background {
-		queue = d.background
+		queue = &d.background
 	}
 	if term == 0 || term != d.LeaderTerm() {
 		return Reply{}, ErrUnavailable
@@ -136,16 +160,22 @@ func (d *Driver) submit(ctx context.Context, term uint64, priority Priority, op 
 	}
 	result := make(chan admission, 1)
 	stopped := d.node.progress.done
-	select {
-	case <-ctx.Done():
-		return Reply{}, ctx.Err()
-	case <-stopped:
-		return Reply{}, ErrWithdrawn
-	case queue <- func() {
+	d.mu.Lock()
+	entry := queue.PushBack(func() {
 		r, err := d.node.admit(ctx, term, op, fn)
 		result <- admission{r, err}
-	}:
+	})
+	d.mu.Unlock()
+	select {
+	case d.wake <- struct{}{}:
+	default:
 	}
+	defer func() {
+		// Remove is a no-op once the owner has taken the request.
+		d.mu.Lock()
+		queue.Remove(entry)
+		d.mu.Unlock()
+	}()
 	select {
 	case <-ctx.Done():
 		return Reply{}, ctx.Err()
