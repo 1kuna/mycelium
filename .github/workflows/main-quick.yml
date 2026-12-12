@@ -74,6 +74,7 @@ jobs:
         run: |
           sudo apt-get install -y bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          MYCE_TEST_REQUIRE_FUSE=1 go test -v -race -count=1 ./v7/env -run '^TestIsolatedBuildGitLockExcludesSecondOpen$'
           go test -v -race -count=1 ./v7/worker ./v7/runtime -run '^Test(StopDuringEnvironmentViewPreparation|ProtectedImageCopyMountFailure|ProtectedCopyAttachmentCauseSurvivesFailedTeardown)$'
       - name: Check offline smoke with user namespaces enabled
         run: *offline-smoke

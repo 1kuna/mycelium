@@ -218,6 +218,13 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 		bound = append(append([]string{}, pol.Read...), pol.Write...)
 		a = append(a, rootLinks("/", bound)...)
 		if pol.IsolatedBuild {
+			// On fuse2fs uv publishes a new Git lock by hard link. The
+			// original fd and a second open can then both hold LOCK_EX.
+			// Give only the pinned uv's lock directory a private tmpfs.
+			// Repository data stays on the reserved build volume.
+			locks := filepath.Join(p.Dirs.Work, "downloads", "uv", "git-v0", "locks")
+			a = append(a, "--size", "1048576", "--tmpfs", locks)
+
 			// systemd-resolved commonly puts the resolver file behind a
 			// symlink in /etc. Only bind its canonical, read-only target.
 			if target := canonical("/etc/resolv.conf"); target != "/etc/resolv.conf" && slices.Contains(pol.Read, target) {
