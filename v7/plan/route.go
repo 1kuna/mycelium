@@ -125,20 +125,24 @@ func expectedRun(j *contract.JobView, e contract.Estimate) time.Duration {
 	return e.Duration
 }
 
-// routes evaluates every variant of a job on every machine.
+// Only real placement needs a forecast. Openings and advice ask whether
+// a route can start now, including all higher-ranked fences.
 func (p *pass) routes(j *job) []*route {
 	out := make([]*route, 0, len(p.machines)*len(j.v.Variants))
 	for _, m := range p.machines {
 		for vi := range j.v.Variants {
-			out = append(out, p.evaluate(j, vi, m))
+			r := p.routeNow(j, vi, m)
+			if r.open() && !r.fits {
+				p.forecast(r)
+			}
+			out = append(out, r)
 		}
 	}
 	return out
 }
 
-func (p *pass) evaluate(j *job, vi int, m *machine) *route {
-	v := &j.v.Variants[vi]
-	return p.evaluateVariant(j, vi, m, v, p.estimate(j, vi, m))
+func (p *pass) routeNow(j *job, vi int, m *machine) *route {
+	return p.variantNow(j, vi, m, &j.v.Variants[vi], p.estimate(j, vi, m))
 }
 
 func (r *route) sizeHost() {
@@ -154,9 +158,11 @@ func (r *route) sizeHost() {
 	r.guestRAM = lane.RAMPool
 }
 
-func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate) *route {
-	selected := v.ForInventory(m.v.Inventory)
-	v = &selected
+func (p *pass) variantNow(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate) *route {
+	if v.Environment != nil || len(v.SidecarEnvironments) != 0 {
+		selected := v.ForInventory(m.v.Inventory)
+		v = &selected
+	}
 	r := &route{j: j, m: m, vi: vi, v: v, est: e, jobSlot: m.usesDarwinJobSlot(j, v)}
 	if r.ruled = ruleOut(j.v, v, m); r.ruled != "" {
 		return r
@@ -180,8 +186,9 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 		return r
 	}
 	if until := j.v.EnvironmentHeadroomUntil[m.v.ID]; p.now.Before(until) {
-		reason := p.reason(contract.ReasonPreparing, m.v.ID, &until, "waiting for headroom to prepare the environment")
-		reason.Clears, reason.Next = "the environment retry delay elapses", "Mycelium can retry preparation"
+		reason := p.reason(contract.ReasonRetrying, m.v.ID, &until, "the worker could not prepare or launch the job")
+		reason.Clears = "the worker's retry delay expires"
+		reason.Next = "Mycelium retries automatically on an eligible worker"
 		r.block = &reason
 		return r
 	}
@@ -240,15 +247,23 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 		return r
 	}
 	r.prepare = !contract.Prepared(*v, m.v.Ready)
-	var g gone // what has released by the route's start
 	if cards, ok := m.fit(r, nil); ok {
 		r.fits, r.devices, r.start, r.known = true, cards, p.now, true
-	} else if r.start, r.devices, g, r.known = p.earliest(r); !r.known {
+		r.fence, r.backfill = p.fenceOf(r, nil)
+	}
+	return r
+}
+
+// forecast finds the first opening for a route that lacks room now.
+func (p *pass) forecast(r *route) {
+	m := r.m
+	var g gone
+	if r.start, r.devices, g, r.known = p.earliest(r); !r.known {
 		nonInteractive := func(h *holder) bool { return !h.unconfirmedCustody() && !p.immovableInteractive(r, h) }
 		cards, reach := m.fit(r, nonInteractive)
 		if !reach {
 			if r.block = p.custodyBlock(r, nonInteractive); r.block != nil {
-				return r
+				return
 			}
 			by := p.soon(m)
 			detail := short(r)
@@ -266,12 +281,11 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 			b := p.reason(contract.ReasonWaitingForRoom, m.v.ID, &by, detail)
 			b.Clears, b.Next = "a fresh reading shows enough room", "wait for a capacity change"
 			r.block = &b
-			return r
+			return
 		}
 		r.devices, g = cards, nonInteractive
 	}
 	r.fence, r.backfill = p.fenceOf(r, g)
-	return r
 }
 
 // custodyBlock names the reservations a route needs released by their

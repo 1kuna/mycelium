@@ -103,11 +103,11 @@ type process struct {
 }
 
 func newProcess(h host, p *plan, g group, leader int, birth string) *process {
-	pr := &process{host: h, plan: p, g: g, leader: leader, birth: birth, finished: make(chan struct{}), gone: make(chan struct{}), high: map[string]uint64{}, clean: true}
-	if p.MemoryLimit > 0 && !g.contained() {
-		go pr.enforceCap()
+	return &process{
+		host: h, plan: p, g: g, leader: leader, birth: birth,
+		finished: make(chan struct{}), gone: make(chan struct{}),
+		high: map[string]uint64{}, clean: true,
 	}
-	return pr
 }
 
 func (p *process) Ref() contract.AttemptRef { return p.plan.Ref }
@@ -333,6 +333,11 @@ func relay(out io.Reader, logs io.Writer) {
 // watch waits for the supervisor, then removes whatever remains of the tree
 // and reports the exit.
 func (p *process) watch(wait func() error) {
+	// Only a released or adopted supervisor has a watcher to end sampling.
+	// A failed custody write must leave neither a payload nor a cap monitor.
+	if p.plan.MemoryLimit > 0 && !p.g.contained() {
+		go p.enforceCap()
+	}
 	wait()
 	exit := p.recordedExit()
 	if p.plan.hasDevice("xpu") {
@@ -421,7 +426,7 @@ func (p *process) recordedExit() contract.Exit {
 
 // capPeriod is memory v2's attempt sampling cadence (the worker's measured
 // 200 ms RAM sampler); it bounds overshoot to the growth rate times it.
-const capPeriod = 200 * time.Millisecond
+const capPeriod = contract.MemoryPeriod
 
 // enforceCap kills an attempt over its opt-in cap where the kernel does not
 // contain the pool, and reports it as a memory kill.

@@ -20,8 +20,6 @@ import (
 	"mycelium/v7/contract"
 )
 
-const groupPrefix = "wsl:"
-
 func CommandLine(ctx context.Context, args ...string) *exec.Cmd {
 	dir, err := windows.GetSystemDirectory()
 	if err != nil {

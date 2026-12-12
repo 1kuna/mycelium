@@ -31,6 +31,32 @@ func TestFailedRouteRunsElsewhereThenReturns(t *testing.T) {
 	}
 }
 
+func TestWorkerRetryWait(t *testing.T) {
+	a, b := node("a", 8, 32), node("b", 8, 32)
+	j := cpuJob("retry", 2, 4)
+	until := t0.Add(contract.EnvironmentRetryDelay)
+	j.EnvironmentHeadroomUntil = map[string]time.Time{a.ID: until}
+	s := snapshot([]contract.MachineView{a, b}, j)
+	if st := startOf(planChecked(t, s), j.ID); st == nil || st.Machine != b.ID {
+		t.Fatalf("worker delay blocked an eligible peer: %+v", st)
+	}
+
+	s.Jobs[0].EnvironmentHeadroomUntil[b.ID] = until.Add(time.Minute)
+	for _, recipe := range []*contract.EnvironmentRecipe{nil, {Key: "env"}} {
+		s.Jobs[0].Variants[0].Environment = recipe
+		p := planChecked(t, s)
+		r := p.Reasons[j.ID]
+		if len(p.Starts) != 0 || r.Code != contract.ReasonRetrying || r.Machine != a.ID || r.By == nil || !r.By.Equal(until) ||
+			!strings.Contains(r.Clears, "retry delay") || !strings.Contains(r.Next, "automatically") {
+			t.Fatalf("want automatic retry on the first eligible worker, got %+v", r)
+		}
+	}
+	s.Now = until
+	if st := startOf(planChecked(t, s), j.ID); st == nil || st.Machine != a.ID || !st.Prepare {
+		t.Fatalf("expected preparation to resume at the deadline: %+v", st)
+	}
+}
+
 // #2843: a 71 GB build with 150 GB free above the floor is not refused.
 func TestLargeBuildIsNotRefused(t *testing.T) {
 	m := node("a", 8, 64)
@@ -329,6 +355,16 @@ func TestTailRule(t *testing.T) {
 	}
 	if startOf(p, "j") != nil || len(p.Fences) == 0 {
 		t.Fatalf("starts %+v fences %+v", p.Starts, p.Fences)
+	}
+	// The fast machine is still occupied at the predicted end. Waiting
+	// for it again would leave the slow machine idle indefinitely.
+	for _, elapsed := range []time.Duration{5 * time.Minute, time.Hour} {
+		s := snapshot([]contract.MachineView{fast, slow}, busy, work("j"))
+		s.Now = t0.Add(elapsed)
+		p = planChecked(t, s)
+		if st := startOf(p, "j"); st == nil || st.Machine != "slow" || len(p.Fences) != 0 {
+			t.Fatalf("after %v: starts %+v, fences %+v, reason %+v", elapsed, p.Starts, p.Fences, p.Reasons["j"])
+		}
 	}
 	jobs := []contract.JobView{busy, work("j")}
 	for i := range 10 {

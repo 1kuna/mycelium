@@ -322,12 +322,6 @@ func (c *Client) do(ctx context.Context, r request, out any) error {
 // can be retried even for writes.
 func (c *Client) exchange(ctx context.Context, r request, read func(*http.Response) error) error {
 	recovery := ctx
-	var cancel context.CancelFunc
-	defer func() {
-		if cancel != nil {
-			cancel()
-		}
-	}()
 	delay := c.period
 	var last error
 	for {
@@ -350,8 +344,10 @@ func (c *Client) exchange(ctx context.Context, r request, read func(*http.Respon
 		if !rateLimited && (!r.replay || !queueUnavailable(err)) {
 			return err
 		}
-		if !rateLimited && cancel == nil {
+		if !rateLimited && recovery == ctx {
+			var cancel context.CancelFunc
 			recovery, cancel = context.WithTimeout(ctx, c.retryWindow)
+			defer cancel() // runs once: recovery differs from ctx afterwards
 			c.retryMu.Lock()
 			fmt.Fprintln(c.retryOutput, "myce: queue appears to be restarting; retrying")
 			c.retryMu.Unlock()
