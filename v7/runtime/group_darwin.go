@@ -267,7 +267,7 @@ func (g *darwinUIDGroup) close() {
 		if g.lease != lease.Key {
 			return nil
 		}
-		return retireDarwinJobLease(path, g.uid, lease)
+		return retireDarwinJobLease(path, g.uid, lease, resetDarwinAccount)
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "mycelium runtime: return plain job account to pool:", err)

@@ -128,10 +128,15 @@ func (r *Runner) RepairDarwinJobSlots() error {
 	if err != nil || pool == nil {
 		return err
 	}
-	var failures error
+	var maintainErr error
 	if _, err := os.Stat(darwinRotationLedgerPath); !errors.Is(err, os.ErrNotExist) {
-		failures = darwinJobHelperAction("maintain", pool.uids[0])
+		maintainErr = darwinJobHelperAction("maintain", pool.uids[0])
 	}
+	return errors.Join(maintainErr, pool.repair(resetDarwinAccount))
+}
+
+func (pool *darwinJobPool) repair(resetAccount func(uint32) error) error {
+	var failures error
 	for _, uid := range pool.uids {
 		err := pool.tryLease(uid, func(path string, previous darwinJobLease) error {
 			if previous.Key != "" {
@@ -139,12 +144,12 @@ func (r *Runner) RepairDarwinJobSlots() error {
 				if err != nil || !idle {
 					return err
 				}
-				return retireDarwinJobLease(path, uid, previous)
+				return retireDarwinJobLease(path, uid, previous, resetAccount)
 			}
 			if !darwinJobUnavailable(path) {
 				return nil
 			}
-			return setDarwinJobAvailability(path, resetDarwinAccount(uid))
+			return setDarwinJobAvailability(path, resetAccount(uid))
 		})
 		if errors.Is(err, unix.EWOULDBLOCK) {
 			continue
@@ -259,7 +264,7 @@ func (pool *darwinJobPool) reclaimAttempt(root string) error {
 			if !idle {
 				return errors.New("previous plain macOS job lease still owns this attempt")
 			}
-			return retireDarwinJobLease(path, uid, lease)
+			return retireDarwinJobLease(path, uid, lease, resetDarwinAccount)
 		}); err != nil {
 			return err
 		}
@@ -274,8 +279,8 @@ func darwinAccountUnavailable(failures error) error {
 	}
 }
 
-func retireDarwinJobLease(path string, uid uint32, lease darwinJobLease) error {
-	err := resetDarwinJob(uid, lease)
+func retireDarwinJobLease(path string, uid uint32, lease darwinJobLease, resetAccount func(uint32) error) error {
+	err := resetDarwinJob(uid, lease, resetAccount)
 	if err == nil {
 		err = os.Remove(path)
 	}
@@ -408,7 +413,7 @@ func darwinFenceAttempt(root string) error {
 
 // A retired attempt may still be publishing or preserving output. Leave
 // its workspace intact but prevent the next user of this UID traversing it.
-func resetDarwinJob(uid uint32, lease darwinJobLease) error {
+func resetDarwinJob(uid uint32, lease darwinJobLease, resetAccount func(uint32) error) error {
 	if err := darwinJobIdle(uid); err != nil {
 		if stopErr := darwinJobHelperAction("bootout", uid); stopErr != nil {
 			return errors.Join(err, stopErr)
@@ -426,7 +431,7 @@ func resetDarwinJob(uid uint32, lease darwinJobLease) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return resetDarwinAccount(uid)
+	return resetAccount(uid)
 }
 
 func resetDarwinAccount(uid uint32) error {

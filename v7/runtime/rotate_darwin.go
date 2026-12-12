@@ -23,14 +23,19 @@ const (
 	darwinRotationLedgerPath = darwinRootDir + "/job-retirements"
 	darwinRotationStatusPath = darwinRootDir + "/job-retirement-status"
 	darwinRetirementCount    = 1000
+	darwinRetirementOpaque   = 1000
 	darwinRetirementBytes    = 1 << 30
+	darwinStagingGroup       = "nobody" // built-in macOS group, GID -2
+	darwinStagingGID         = "-2"     // Directory Service's signed representation
 )
 
 type darwinResidue struct {
-	Parent   string
-	Name     string
-	Bytes    uint64
-	Measured bool
+	Parent     string
+	Name       string
+	Bytes      uint64
+	Unmeasured int
+	Device     int32
+	Inode      uint64
 }
 
 type darwinRetiredAccount struct {
@@ -64,8 +69,14 @@ func (ledger *darwinRotationLedger) status() contract.DarwinJobRetirement {
 	for _, account := range ledger.Retired {
 		for _, residue := range account.Residue {
 			status.KnownBytes += residue.Bytes
-			if !residue.Measured {
-				status.Unmeasured++
+			status.Unmeasured += residue.Unmeasured
+			switch filepath.Base(residue.Parent) {
+			case "0":
+				status.UnmeasuredByClass.LaunchServices += residue.Unmeasured
+			case "T":
+				status.UnmeasuredByClass.MetalTemp += residue.Unmeasured
+			case "C":
+				status.UnmeasuredByClass.MetalCache += residue.Unmeasured
 			}
 		}
 	}
@@ -82,6 +93,10 @@ func (ledger *darwinRotationLedger) reserve(residue []darwinResidue) string {
 			return "macOS job rotation stopped at the 1 GiB retired storage limit"
 		}
 		status.KnownBytes += dir.Bytes
+		status.Unmeasured += dir.Unmeasured
+	}
+	if status.Unmeasured > darwinRetirementOpaque {
+		return "macOS job rotation stopped at the limit of 1,000 unmeasurable entries"
 	}
 	return ""
 }
@@ -130,9 +145,6 @@ func resumeDarwinRotation(uid uint32) (bool, error) {
 	}
 	var recovered bool
 	err := withDarwinRotation(func(ledger *darwinRotationLedger) error {
-		if err := ledger.cleanupAfterBoot(); err != nil {
-			return err
-		}
 		if ledger.Pending != nil && ledger.Pending.UID == uid {
 			if err := ledger.publishReplacement(); err != nil {
 				return err
@@ -156,6 +168,9 @@ func (ledger *darwinRotationLedger) finishPublishedReplacement() error {
 	}
 	idx, err := darwinRotationIndex(roster, *ledger.Pending)
 	if err != nil || idx >= 0 {
+		return err
+	}
+	if err := finishDarwinReplacement(ledger.Pending.Replacement); err != nil {
 		return err
 	}
 	return ledger.recordPublishedReplacement()
@@ -230,28 +245,45 @@ func (ledger *darwinRotationLedger) publishReplacement() error {
 	if err != nil {
 		return err
 	}
-	if idx >= 0 {
-		if err := darwinJobIdle(old.UID); err != nil {
+	if idx < 0 {
+		if err := finishDarwinReplacement(old.Replacement); err != nil {
 			return err
 		}
-		if err := provisionDarwinReplacement(old.Replacement); err != nil {
-			return err
-		}
-		// A worker holding a stale snapshot of the roster cannot claim an
-		// old slot once its account is gone. Keep its UID in the ledger.
-		if err := removeDarwinRetiredAccount(old.UID); err != nil {
-			return err
-		}
-		roster[idx] = old.Replacement
-		var lines strings.Builder
-		for _, uid := range roster {
-			fmt.Fprintln(&lines, uid)
-		}
-		if err := commitDarwinPoolFile(darwinRoster, []byte(lines.String()), 0644); err != nil {
+		return ledger.recordPublishedReplacement()
+	}
+	if err := darwinJobIdle(old.UID); err != nil {
+		return err
+	}
+	roster[idx] = old.Replacement
+	if err := runDarwinReplacement(
+		func() error { return stageDarwinReplacement(old.Replacement) },
+		func() error { return removeDarwinRetiredAccount(old.UID) },
+		func() error { return commitDarwinRoster(roster) },
+		func() error { return activateDarwinReplacement(old.Replacement) },
+	); err != nil {
+		return err
+	}
+	return ledger.recordPublishedReplacement()
+}
+
+func runDarwinReplacement(stage, retire, publish, activate func() error) error {
+	// Lease acquisition requires both the roster and the job group. Publish
+	// the roster first so an interruption before activation leaves sudo access
+	// disabled. The final Directory Service change makes the UID usable.
+	for _, step := range []func() error{stage, retire, publish, activate} {
+		if err := step(); err != nil {
 			return err
 		}
 	}
-	return ledger.recordPublishedReplacement()
+	return nil
+}
+
+func commitDarwinRoster(roster []uint32) error {
+	var lines strings.Builder
+	for _, uid := range roster {
+		fmt.Fprintln(&lines, uid)
+	}
+	return commitDarwinPoolFile(darwinRoster, []byte(lines.String()), 0644)
 }
 
 func (ledger *darwinRotationLedger) recordPublishedReplacement() error {
@@ -280,29 +312,14 @@ func (ledger *darwinRotationLedger) cleanupAfterBoot() error {
 	if err != nil || ledger.Boot == 0 || boot.Sec == ledger.Boot {
 		return err
 	}
-	previous := ledger.status()
-	for i := range ledger.Retired {
-		account := &ledger.Retired[i]
-		if err := darwinJobIdle(account.UID); err != nil {
-			continue
-		}
-		account.Residue = slices.DeleteFunc(account.Residue, func(dir darwinResidue) bool {
-			if !darwinProtectedResidue(dir.Parent, dir.Name) {
-				return false
-			}
-			if err := checkDarwinAccountDir(dir.Parent, account.UID); err != nil {
-				return errors.Is(err, os.ErrNotExist)
-			}
-			root, err := os.OpenRoot(dir.Parent)
-			if err != nil {
-				return false
-			}
-			defer root.Close()
-			return root.RemoveAll(dir.Name) == nil
-		})
+	roster, err := readDarwinRoster(darwinRoster)
+	if err != nil {
+		return err
 	}
+	previous := ledger.status()
+	ledger.sweepRetired(roster, verifyDarwinRetiredUID, removeDarwinResidue)
 	current := ledger.status()
-	if previous.KnownBytes != current.KnownBytes {
+	if previous.KnownBytes != current.KnownBytes || previous.Unmeasured != current.Unmeasured {
 		ledger.Fault = ledger.reserve(nil)
 	}
 	ledger.Boot = boot.Sec
@@ -310,6 +327,55 @@ func (ledger *darwinRotationLedger) cleanupAfterBoot() error {
 		return err
 	}
 	return writeDarwinRotationStatus(ledger.status())
+}
+
+// Cleanup only touches a retired UID outside the active and pending roster.
+// The UID's directory-service record must be gone and its process census empty.
+func (ledger *darwinRotationLedger) sweepRetired(roster []uint32, verify func(uint32) error, remove func(uint32, darwinResidue) bool) {
+	for i := range ledger.Retired {
+		account := &ledger.Retired[i]
+		uid := account.UID
+		if slices.Contains(roster, uid) || ledger.Pending != nil && (ledger.Pending.UID == uid || ledger.Pending.Replacement == uid) {
+			continue
+		}
+		if err := verify(uid); err != nil {
+			continue
+		}
+		account.Residue = slices.DeleteFunc(account.Residue, func(dir darwinResidue) bool {
+			return remove(account.UID, dir)
+		})
+	}
+}
+
+func verifyDarwinRetiredUID(uid uint32) error {
+	id := strconv.FormatUint(uint64(uid), 10)
+	if _, err := user.LookupId(id); !errors.As(err, new(user.UnknownUserIdError)) {
+		return errors.Join(errors.New("retired macOS UID still has an account"), err)
+	}
+	return darwinJobIdle(uid)
+}
+
+func removeDarwinResidue(uid uint32, dir darwinResidue) bool {
+	if dir.Inode == 0 || !darwinProtectedResidue(dir.Parent, dir.Name) {
+		return false
+	}
+	if err := checkDarwinAccountDir(dir.Parent, uid); err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	root, err := os.OpenRoot(dir.Parent)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	info, err := root.Stat(".")
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+		return false
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	if st.Uid != uid || st.Dev != dir.Device || st.Ino != dir.Inode {
+		return false
+	}
+	return root.RemoveAll(dir.Name) == nil
 }
 
 func (ledger *darwinRotationLedger) block(reason string) error {
@@ -347,23 +413,31 @@ func commitDarwinPoolFile(path string, data []byte, mode os.FileMode) error {
 	return localfs.RenameDurable(f.Name(), path)
 }
 
-func provisionDarwinReplacement(uid uint32) error {
+func stageDarwinReplacement(uid uint32) error {
 	id := strconv.FormatUint(uint64(uid), 10)
 	name := "_myce_job_slot_" + id
-	if _, err := user.LookupId(id); errors.As(err, new(user.UnknownUserIdError)) {
-		group, err := user.LookupGroup(darwinJobGroup)
-		if err != nil {
-			return err
-		}
-		if err := importDarwinReplacement(id, name, group.Gid); err != nil {
-			return err
-		}
-	} else if err != nil {
+	staging, err := user.LookupGroup(darwinStagingGroup)
+	if err != nil {
 		return err
 	}
-	u, err := darwinJobAccount(uid)
-	if err != nil || u.Username != name {
-		return errors.Join(errors.New("replacement UID does not resolve to its managed account"), err)
+	if u, err := user.LookupId(id); err == nil {
+		if u.Username != name || u.Gid != staging.Gid {
+			return errors.New("existing replacement UID is not a staged macOS job account")
+		}
+		// Discard an interrupted import outside the job group before trying
+		// again. The staging identity has never been eligible for a job.
+		if err := deleteDarwinJobRecord(uid, name); err != nil {
+			return err
+		}
+	} else if !errors.As(err, new(user.UnknownUserIdError)) {
+		return err
+	}
+	if err := importDarwinReplacement(id, name, darwinStagingGID); err != nil {
+		return err
+	}
+	u, err := user.LookupId(id)
+	if err != nil || u.Username != name || u.Gid != staging.Gid || u.Uid != id || u.HomeDir != "/var/empty" {
+		return errors.Join(errors.New("replacement UID does not resolve to its locked staging account"), err)
 	}
 	cmd := exec.Command("/usr/bin/dscl", ".", "-read", "/Users/"+name)
 	cmd.Env = []string{}
@@ -380,9 +454,18 @@ func provisionDarwinReplacement(uid uint32) error {
 	if err != nil {
 		return err
 	}
+	jobs, err := user.LookupGroup(darwinJobGroup)
+	if err != nil {
+		return err
+	}
 	groups, err := u.GroupIds()
-	if err != nil || slices.Contains(groups, admin.Gid) {
-		return errors.Join(errors.New("replacement account could have administrator access"), err)
+	if err != nil || slices.Contains(groups, admin.Gid) || slices.Contains(groups, jobs.Gid) {
+		return errors.Join(errors.New("replacement account could have administrator or job-group access"), err)
+	}
+	token := exec.Command("/usr/sbin/sysadminctl", "-secureTokenStatus", name)
+	token.Env = []string{"LC_ALL=C"}
+	if out, err := token.CombinedOutput(); err != nil || !strings.HasSuffix(strings.TrimSpace(string(out)), "Secure token is DISABLED for user "+name) {
+		return errors.Join(errors.New("could not verify the replacement account lacks a secure token"), err)
 	}
 	if err := denyDarwinScheduledWork("cron", name); err != nil {
 		return err
@@ -391,6 +474,39 @@ func provisionDarwinReplacement(uid uint32) error {
 		return err
 	}
 	return darwinJobIdle(uid)
+}
+
+func activateDarwinReplacement(uid uint32) error {
+	group, err := user.LookupGroup(darwinJobGroup)
+	if err != nil {
+		return err
+	}
+	name := "_myce_job_slot_" + strconv.FormatUint(uint64(uid), 10)
+	cmd := exec.Command("/usr/bin/dscl", ".", "-change", "/Users/"+name, "PrimaryGroupID", darwinStagingGID, group.Gid)
+	cmd.Env = []string{}
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("authorize validated macOS job account: %w", err)
+	}
+	if u, err := darwinJobAccount(uid); err != nil || u.Username != name {
+		return errors.Join(errors.New("replacement UID did not join the macOS job group"), err)
+	}
+	return nil
+}
+
+// A published roster entry may still be outside the group if the helper
+// stopped before activation. Discard that staged account and validate again.
+// A UID already in the group was validated and may have become a live slot.
+func finishDarwinReplacement(uid uint32) error {
+	if u, err := darwinJobAccount(uid); err == nil {
+		if u.Username != "_myce_job_slot_"+strconv.FormatUint(uint64(uid), 10) {
+			return errors.New("published replacement UID has an unexpected account")
+		}
+		return nil
+	}
+	if err := stageDarwinReplacement(uid); err != nil {
+		return err
+	}
+	return activateDarwinReplacement(uid)
 }
 
 func importDarwinReplacement(id, name, gid string) error {
@@ -449,15 +565,19 @@ func removeDarwinRetiredAccount(uid uint32) error {
 	if err != nil {
 		return err
 	}
+	return deleteDarwinJobRecord(uid, u.Username)
+}
+
+func deleteDarwinJobRecord(uid uint32, name string) error {
 	if err := darwinJobIdle(uid); err != nil {
 		return err
 	}
-	cmd := exec.Command("/usr/bin/dscl", ".", "-delete", "/Users/"+u.Username)
+	cmd := exec.Command("/usr/bin/dscl", ".", "-delete", "/Users/"+name)
 	cmd.Env = []string{}
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("retire macOS job account: %w", err)
 	}
-	if _, err := user.LookupId(u.Uid); !errors.As(err, new(user.UnknownUserIdError)) {
+	if _, err := user.LookupId(strconv.FormatUint(uint64(uid), 10)); !errors.As(err, new(user.UnknownUserIdError)) {
 		return errors.Join(errors.New("retired UID still has a directory-service record"), err)
 	}
 	return nil

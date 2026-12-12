@@ -71,10 +71,18 @@ type Inventory struct {
 // DarwinJobRetirement describes permanently retired slot UIDs and what
 // remains in their protected storage. Free disk already includes its use.
 type DarwinJobRetirement struct {
-	Retired    int    `json:"retired"`
-	KnownBytes uint64 `json:"known_bytes"`
-	Unmeasured int    `json:"unmeasured"`
-	Fault      string `json:"fault,omitempty"`
+	Retired           int                     `json:"retired"`
+	KnownBytes        uint64                  `json:"known_bytes"`
+	Unmeasured        int                     `json:"unmeasured"`
+	UnmeasuredByClass DarwinUnmeasuredResidue `json:"unmeasured_by_class,omitzero"`
+	Fault             string                  `json:"fault,omitempty"`
+}
+
+// DarwinUnmeasuredResidue counts unreadable files or subtrees by cache class.
+type DarwinUnmeasuredResidue struct {
+	LaunchServices int `json:"launch_services,omitempty"`
+	MetalTemp      int `json:"metal_temp,omitempty"`
+	MetalCache     int `json:"metal_cache,omitempty"`
 }
 
 // ExecutionLane qualifies targets under one machine's physical ledger.

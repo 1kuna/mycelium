@@ -36,18 +36,28 @@ func resetDarwinUserDirs(uid uint32) error {
 	if err := bootoutDarwinJob(ctx, uid); err != nil {
 		return err
 	}
+	return resetDarwinJobDirectories(uid, dirs, resetDarwinAccountDir, sealDarwinRetiredDirectory, rotateDarwinJob)
+}
+
+func resetDarwinJobDirectories(uid uint32, dirs []string, clear func(string, uint32) ([]darwinResidue, error),
+	seal func(string, uint32) (*syscall.Stat_t, error), rotate func(uint32, []darwinResidue) error,
+) error {
 	var residue []darwinResidue
 	for _, dir := range dirs {
 		if err := darwinJobIdle(uid); err != nil {
 			return err
 		}
-		left, err := resetDarwinAccountDir(dir, uid)
+		left, err := clear(dir, uid)
 		if err != nil {
 			return err
 		}
 		if len(left) != 0 {
-			if err := sealDarwinRetiredDirectory(dir, uid); err != nil {
+			sealed, err := seal(dir, uid)
+			if err != nil {
 				return err
+			}
+			for i := range left {
+				left[i].Device, left[i].Inode = sealed.Dev, sealed.Ino
 			}
 		}
 		residue = append(residue, left...)
@@ -55,7 +65,7 @@ func resetDarwinUserDirs(uid uint32) error {
 	if len(residue) == 0 {
 		return nil
 	}
-	return rotateDarwinJob(uid, residue)
+	return rotate(uid, residue)
 }
 
 func stopDarwinJobServices(uid uint32) error {
@@ -112,20 +122,30 @@ func bootoutDarwinJob(ctx context.Context, uid uint32) error {
 	}
 }
 
-func sealDarwinRetiredDirectory(dir string, uid uint32) error {
+func sealDarwinRetiredDirectory(dir string, uid uint32) (*syscall.Stat_t, error) {
 	if err := checkDarwinAccountDir(dir, uid); err != nil {
-		return err
+		return nil, err
 	}
 	info, err := os.Lstat(dir)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if info.Mode().Perm() != 0700 {
 		if err := os.Chmod(dir, 0700); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return darwinChmodACL(dir, false, "-N")
+	if err := darwinChmodACL(dir, false, "-N"); err != nil {
+		return nil, err
+	}
+	sealed, err := os.Lstat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(info, sealed) || !sealed.IsDir() || sealed.Mode().Perm() != 0700 || sealed.Sys().(*syscall.Stat_t).Uid != uid {
+		return nil, errors.New("macOS protected directory changed while fencing the retired UID")
+	}
+	return sealed.Sys().(*syscall.Stat_t), nil
 }
 
 func darwinAccountDirs(ctx context.Context, uid uint32) ([]string, error) {
@@ -181,6 +201,16 @@ func resetDarwinAccountDir(dir string, uid uint32) ([]darwinResidue, error) {
 		return nil, err
 	}
 	defer root.Close()
+	return resetDarwinAccountTree(dir, uid, root)
+}
+
+type darwinResetTree interface {
+	FS() fs.FS
+	RemoveAll(string) error
+	Lstat(string) (os.FileInfo, error)
+}
+
+func resetDarwinAccountTree(dir string, uid uint32, root darwinResetTree) ([]darwinResidue, error) {
 	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
 		return nil, err
@@ -205,24 +235,26 @@ func resetDarwinAccountDir(dir string, uid uint32) ([]darwinResidue, error) {
 				return nil, statErr
 			}
 			left := darwinResidue{Parent: dir, Name: name}
-			left.Bytes, left.Measured = darwinResidueBytes(root, name)
+			left.Bytes, left.Unmeasured = darwinResidueBytes(root.FS(), name)
 			residue = append(residue, left)
 		}
 	}
 	return residue, nil
 }
 
-func darwinResidueBytes(root *os.Root, name string) (uint64, bool) {
-	var bytes uint64
-	err := fs.WalkDir(root.FS(), name, func(path string, entry fs.DirEntry, err error) error {
+func darwinResidueBytes(root fs.FS, name string) (bytes uint64, unmeasured int) {
+	_ = fs.WalkDir(root, name, func(_ string, entry fs.DirEntry, err error) error {
 		if err != nil {
-			return err
+			unmeasured++
+			return nil
 		}
 		info, err := entry.Info()
 		if err == nil {
 			bytes += uint64(info.Sys().(*syscall.Stat_t).Blocks) * 512
+		} else {
+			unmeasured++
 		}
-		return err
+		return nil
 	})
-	return bytes, err == nil
+	return bytes, unmeasured
 }

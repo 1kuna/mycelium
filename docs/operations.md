@@ -366,11 +366,18 @@ When macOS prevents removing protected LaunchServices or Metal cache state,
 the helper fences the directory and replaces the slot with a fresh locked
 UID. Keep the root-owned `job-retirements` ledger with the roster across
 upgrades and restore them together. Retired UIDs stay reserved. Machine
-inventory reports their count, measured bytes and the number of directories
-whose size macOS withheld. Retained data already counts against filesystem
+inventory reports their count, measured bytes and counts of unreadable files
+or subtrees by cache class. Retained data already counts against filesystem
 free space. Rotation stops at 1,000 retired UIDs, when another rotation would
-exceed 1 GiB of measurable residue, or at the 40 GiB free-space floor. The
-worker retries protected cleanup during maintenance after a reboot.
+exceed 1 GiB of measurable residue or 1,000 unmeasurable entries, or at the
+40 GiB free-space floor. Maintenance after a reboot only attempts cleanup of
+recorded, still-fenced directories of retired UIDs that have no account,
+processes, or entry in the pool roster or pending rotation.
+
+Replacement accounts start locked and outside the job group. The helper
+checks login, group and secure-token state before publishing the roster.
+Membership in the job group activates the new slot. Recovery discards a
+partially created staging account and repeats validation.
 
 Refresh the verified root helper before upgrading the worker. Its `reset`,
 `bootout`, and `maintain` operations use the existing root helper rule in
