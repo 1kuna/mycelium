@@ -46,6 +46,8 @@ type Position struct {
 	Index, Term uint64
 }
 
+var errSeedBound = errors.New("store: seed already bound to a Raft member")
+
 // Keep the seed application ID so standalone startup stays fenced. Check
 // the binding inside every unindexed replay too: an already-open seed
 // handle must lose write access as soon as provisioning commits.
@@ -55,7 +57,17 @@ func checkSeed(q interface{ QueryRow(string, ...any) *sql.Row }) error {
 		return err
 	}
 	if bound {
-		return errors.New("store: seed already bound to a Raft member")
+		var cluster, member string
+		if err := q.QueryRow("SELECT cluster,member FROM raft_applied WHERE id=1").Scan(&cluster, &member); err != nil {
+			return errors.Join(errSeedBound, err)
+		}
+		reason := contract.Reason{
+			Code: contract.ReasonCustodyUnconfirmed, Owner: contract.OwnerOperator,
+			Detail: fmt.Sprintf("This queue is already provisioned for member %s in cluster %q.", member, cluster),
+			Clears: "The original queue and log match the assigned member and issued generation.",
+			Next:   "Verify the original queue and log against the source issuance record and seal. If both match the assigned member, continue with the next member. Otherwise keep activation closed and recover the original member.",
+		}
+		return &memberfs.BootstrapHold{Hold: reason.Hold(), Cause: errSeedBound}
 	}
 	return nil
 }
@@ -151,7 +163,7 @@ func (j *Journal) bindReplica(paths memberfs.Paths, id ReplicaID, digest func([3
 			return err
 		}
 		if pending {
-			return errSeedCleanup
+			return provisionHold(errSeedCleanup)
 		}
 		// Verification can take long enough for either directory to move.
 		// Recheck both probed roots and the exact seed before retiring its pin.
@@ -180,7 +192,7 @@ func (j *Journal) bindReplica(paths memberfs.Paths, id ReplicaID, digest func([3
 			return err
 		}
 		if n != 1 {
-			return errors.New("store: binding requires a live confirmed seed at its registered path")
+			return publicationExpired()
 		}
 		// Spend the member and generation with the pin, before the seed
 		// commit. Even a crash between databases cannot recycle a vote.
@@ -206,6 +218,18 @@ func (j *Journal) bindReplica(paths memberfs.Paths, id ReplicaID, digest func([3
 	})
 	if spent && err != nil {
 		return provisionHold(errors.Join(ErrMemberSpent, err))
+	}
+	// An occupied log may belong to a member already issued by this source.
+	// Consult the ledger before advising a retry with the same ID.
+	if errors.Is(err, os.ErrExist) {
+		var issued bool
+		if lookupErr := j.db.r.QueryRow("SELECT EXISTS(SELECT 1 FROM migration_members WHERE cluster=? AND member=?)",
+			id.Cluster, strconv.FormatUint(id.Member, 10)).Scan(&issued); lookupErr != nil {
+			return provisionHold(errors.Join(lookupErr, os.ErrExist))
+		}
+		if issued {
+			return provisionHold(errors.Join(ErrMemberSpent, os.ErrExist))
+		}
 	}
 	if !spent && err == nil {
 		return errors.New("store: log publisher skipped seed binding")

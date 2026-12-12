@@ -292,8 +292,10 @@ func TestReplicaBindingRequiresPublication(t *testing.T) {
 	if _, err := j.db.w.Exec("UPDATE migration_seeds SET published=0 WHERE id=?", pin); err != nil {
 		t.Fatal(err)
 	}
-	if j.bindFixture(seedPaths(path), replicaID()) == nil {
-		t.Fatal("bound an unconfirmed publication")
+	var hold *memberfs.BootstrapHold
+	if err := j.bindFixture(seedPaths(path), replicaID()); !errors.Is(err, errPublicationExpired) ||
+		!errors.As(err, &hold) || !strings.Contains(hold.Hold.Next, "fresh backup") {
+		t.Fatalf("missing unconfirmed publication hold: %v", err)
 	}
 	if err := j.Close(); err != nil {
 		t.Fatal(err)
@@ -329,8 +331,10 @@ func TestBindingWaitsForCleanup(t *testing.T) {
 	if err := d.r.QueryRow("SELECT published FROM migration_seeds WHERE id=?", pin).Scan(&published); err != nil || !published {
 		t.Fatalf("cleanup did not fail after confirmation: %v", err)
 	}
-	if err := j.bindFixture(seedPaths(path), replicaID()); !errors.Is(err, errSeedCleanup) {
-		t.Fatalf("bound while cleanup could still unlink the replica: %v", err)
+	var hold *memberfs.BootstrapHold
+	if err := j.bindFixture(seedPaths(path), replicaID()); !errors.Is(err, errSeedCleanup) ||
+		!errors.As(err, &hold) || !strings.Contains(hold.Hold.Next, "finish cleanup") {
+		t.Fatalf("missing pending cleanup hold: %v", err)
 	}
 	if err := j.AdvanceSeed(pin, 0); err != nil {
 		t.Fatalf("refusal spent the live pin: %v", err)

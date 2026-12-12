@@ -182,6 +182,23 @@ func TestProvisionDestination(t *testing.T) {
 	if err != nil || id.Member != 1 {
 		t.Fatalf("refusal spent sealed voter ID: %v", err)
 	}
+	_, err = provision(1)
+	var hold *memberfs.BootstrapHold
+	if !errors.As(err, &hold) || hold.Hold.Code != contract.ReasonCustodyUnconfirmed ||
+		!strings.Contains(hold.Hold.Detail, "already provisioned for member 1") ||
+		!strings.Contains(hold.Hold.Next, "continue with the next member") {
+		t.Fatalf("missing same-path recovery hold: %v", err)
+	}
+	paths.Queue = filepath.Join(t.TempDir(), "new.db")
+	pin, err = j.BackupSeed(t.Context(), paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = provision(1)
+	reject(err, store.ErrMemberSpent, "Recover the original member")
+	if !errors.Is(err, os.ErrExist) || strings.Contains(err.Error(), "Retry the same member ID") {
+		t.Fatalf("unsafe occupied-log recovery: %v", err)
+	}
 }
 
 func TestProvisionRechecksAfterStaging(t *testing.T) {

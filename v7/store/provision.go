@@ -64,6 +64,10 @@ func provisionHold(err error) error {
 	if errors.Is(err, ErrMemberSpent) {
 		reason.Clears = "The original member is recovered or a new cluster is sealed."
 		reason.Next = "Recover the original member from its verified storage. If lost, keep activation closed and plan a new cluster with a new seal."
+	} else if errors.Is(err, errSeedCleanup) {
+		reason.Detail = "Seed publication cleanup is still pending."
+		reason.Clears = "Journal recovery has completed cleanup and confirmed the seed."
+		reason.Next = "Restart the migration journal to finish cleanup. Verify the seed pin before retrying provisioning."
 	}
 	return &memberfs.BootstrapHold{Hold: reason.Hold(), Cause: err}
 }
