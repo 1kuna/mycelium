@@ -788,6 +788,61 @@ func TestDarwinSearchGrantsAcceptPrivateDirectoryWithDenyOnlyACL(t *testing.T) {
 	}
 }
 
+func TestDarwinSearchGrantsRejectAlreadySearchableCredentials(t *testing.T) {
+	for _, acl := range []bool{false, true} {
+		name := "mode"
+		if acl {
+			name = "acl"
+		}
+		t.Run(name, func(t *testing.T) {
+			shared := darwinTestRoot(t)
+			if err := os.Chmod(shared, 0711); err != nil {
+				t.Fatal(err)
+			}
+			storage := filepath.Join(shared, "storage")
+			if err := os.Mkdir(storage, 0700); err != nil {
+				t.Fatal(err)
+			}
+			secret := filepath.Join(storage, "fixture-credential")
+			if err := os.WriteFile(secret, nil, 0644); err != nil {
+				t.Fatal(err)
+			}
+			if acl {
+				if err := darwinACL(storage, "group:everyone allow list,search", false); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.Chmod(storage, 0711); err != nil {
+				t.Fatal(err)
+			}
+			if err := darwinCheckSearchGrants(nil, []string{secret}); err == nil {
+				t.Fatal("pre-existing access to the credential passed preflight")
+			}
+		})
+	}
+}
+
+func TestDarwinInputSearchGrantDoesNotQuarantineHost(t *testing.T) {
+	storage := darwinTestRoot(t)
+	input := filepath.Join(storage, "input")
+	secret := filepath.Join(storage, "credential")
+	for _, name := range []string{input, secret} {
+		if err := os.WriteFile(name, nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := darwinTestSpec(t, "exit 0")
+	s.InputPaths = []string{input}
+	p, err := buildPlan(s, Config{Credentials: []string{secret}}, "/bin/true", func(bool) bool { return false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var refusal *contract.CauseError
+	err = (darwinHost{}).prepJobDirectories(p, nil)
+	if !errors.As(err, &refusal) || refusal.Cause.Code != contract.CauseDarwinJobSearchGrant {
+		t.Fatalf("an input-specific grant should only refuse this route: %v", err)
+	}
+}
+
 func TestDarwinSearchGrantsKeepExistingJobOutOfCredentials(t *testing.T) {
 	requireDisposableDarwinPool(t)
 	storage := darwinTestRoot(t)

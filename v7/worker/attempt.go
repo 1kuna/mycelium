@@ -487,6 +487,8 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 			w.inventory.DarwinPlainJobFault, w.sentInv = launchCause.Reason, false
 			w.mu.Unlock()
 			w.poke()
+		}
+		if launchCause.Code == contract.CauseDarwinPlainJobIsolation || launchCause.Code == contract.CauseDarwinJobSearchGrant {
 			err = errors.New(launchCause.Reason)
 		}
 	}

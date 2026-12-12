@@ -14,6 +14,9 @@ const CauseDarwinJobAccountUnavailable = "darwin_job_account_unavailable"
 
 const CauseDarwinPlainJobIsolation = "darwin_plain_job_isolation"
 
+// CauseDarwinJobSearchGrant excludes a job-specific traversal grant on a host.
+const CauseDarwinJobSearchGrant = "darwin_job_search_grant"
+
 const (
 	OwnerYou          Owner = "you"           // the submitter
 	OwnerMachineOwner Owner = "machine_owner" // a personal or shared host's owner

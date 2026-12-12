@@ -675,6 +675,29 @@ func TestDarwinPlainJobIsolationRefusal(t *testing.T) {
 	}
 }
 
+func TestDeterministicRefusalDoesNotCountIneligiblePeer(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	e.checkin("m1", "s1")
+	e.checkin("m2", "s2")
+	s := spec("one-eligible")
+	s.AllowedMachines = []string{"m1"}
+	j := e.submit(s)
+	for range 2 {
+		e.tick()
+		start := find(e.checkin("m1", "s1"), contract.ActStart)
+		if start == nil || start.Ref.Job != j.ID {
+			t.Fatalf("no offer to the eligible machine: %+v", start)
+		}
+		e.checkin("m1", "s1", contract.AttemptReport{Ref: start.Ref, Phase: contract.PhaseRefused,
+			Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "launch_failed"}})
+	}
+	if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "launch_failed" {
+		t.Fatalf("ineligible peer masked deterministic refusal: state=%s diagnostic=%q", got.State, got.DiagnosticCode)
+	}
+}
+
 func TestDarwinJobAccountReleasedBeforeResultUploadCompletes(t *testing.T) {
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()

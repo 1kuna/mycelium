@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -1052,7 +1053,10 @@ var placementState = map[string]bool{
 // deterministic are the launch refusals a rerun on the same machine meets
 // again. Environment builds use typed recipe faults or the infrastructure
 // budget instead.
-var deterministic = map[string]bool{"launch_failed": true, "attempt_dirs": true, "custody_unwritable": true}
+var deterministic = map[string]bool{
+	"launch_failed": true, "attempt_dirs": true, "custody_unwritable": true,
+	contract.CauseDarwinJobSearchGrant: true,
+}
 
 // refused records a deterministic launch refusal. A machine that refused
 // the job twice running can't run it; once that holds on every machine that
@@ -1063,11 +1067,12 @@ func (q *Queue) refused(w *txn, j *store.Job, machine string, cause *contract.Ca
 		return
 	}
 	recordRefusal(j, machine)
+	jv := q.jobView(j, nil)
 	compatible := 0
 	for id, m := range q.machines {
-		if !slices.ContainsFunc(q.variants[j.ID], func(v contract.Variant) bool {
-			lane, ok := m.rec.Inventory.Lane(v.Target)
-			return ok && lane.Allows(v)
+		mv := q.machineView(m, w.now, nil)
+		if !slices.ContainsFunc(jv.Variants, func(v contract.Variant) bool {
+			return plan.LaunchCompatible(&jv, v, &mv)
 		}) {
 			continue
 		}

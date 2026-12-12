@@ -134,7 +134,10 @@ type darwinUnsafeSearchGrant struct {
 	parent string
 }
 
-func (*darwinUnsafeSearchGrant) Error() string {
+func (err *darwinUnsafeSearchGrant) Error() string {
+	if err.parent == "" {
+		return "plain macOS job lacks a private barrier for protected worker storage"
+	}
 	return "plain macOS job search grant could expose protected worker storage"
 }
 
@@ -156,18 +159,15 @@ func darwinSearchGrants(paths []string) ([]darwinSearchGrant, error) {
 	return grants, nil
 }
 
-// Search permission can expose a sibling whose own mode allows access.
-// Before changing any ACL, require a private node below the nearest parent
-// we would open. Its ACL may deny more rights but must never add access.
+// Every protected path needs a private node even when its ancestors require
+// no new search grants. An ACL on that node may deny additional rights.
 func darwinCheckSearchGrants(grants []darwinSearchGrant, hidden []string) error {
+protectedPaths:
 	for _, protected := range hidden {
-		if !slices.ContainsFunc(grants, func(g darwinSearchGrant) bool { return darwinContains(g.path, protected) }) {
-			continue
-		}
 		for path := protected; path != "/"; path = filepath.Dir(path) {
 			info, err := os.Stat(path)
 			if errors.Is(err, os.ErrNotExist) {
-				break // no credential at the configured path
+				continue protectedPaths // no credential at the configured path
 			}
 			if err != nil {
 				return err
@@ -178,9 +178,10 @@ func darwinCheckSearchGrants(grants []darwinSearchGrant, hidden []string) error 
 				}
 			}
 			if info.Mode().Perm()&0077 == 0 && info.Sys().(*syscall.Stat_t).Uid < 1<<30 && darwinACLCannotGrant(path) {
-				break
+				continue protectedPaths
 			}
 		}
+		return &darwinUnsafeSearchGrant{}
 	}
 	return nil
 }
@@ -221,15 +222,19 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 	}
 	if err := darwinCheckSearchGrants(search, p.Policy.Hide); err != nil {
 		var unsafe *darwinUnsafeSearchGrant
-		if errors.As(err, &unsafe) && (darwinContains(unsafe.parent, filepath.Dir(canonical(p.Dirs.Root))) ||
-			darwinContains(unsafe.parent, filepath.Dir(canonical(p.Exe)))) {
-			// Every launch needs the supervisor and the path to the attempt
-			// directory. An input-specific grant cannot quarantine a host.
-			return &contract.CauseError{Cause: contract.Cause{
-				Operation: "launch", Class: "host", Code: contract.CauseDarwinPlainJobIsolation, Reason: unsafe.Error(),
-			}, Err: unsafe}
+		if !errors.As(err, &unsafe) {
+			return err
 		}
-		return err
+		code := contract.CauseDarwinJobSearchGrant
+		// Every launch needs the supervisor and the path to the attempt.
+		// An input-specific grant only rules out this job's route.
+		if unsafe.parent == "" || darwinContains(unsafe.parent, filepath.Dir(canonical(p.Dirs.Root))) ||
+			darwinContains(unsafe.parent, filepath.Dir(canonical(p.Exe))) {
+			code = contract.CauseDarwinPlainJobIsolation
+		}
+		return &contract.CauseError{Cause: contract.Cause{
+			Operation: "launch", Class: "host", Code: code, Reason: unsafe.Error(),
+		}, Err: unsafe}
 	}
 	if err := pool.acquire(p); err != nil {
 		return err

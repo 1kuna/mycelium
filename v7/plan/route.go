@@ -454,6 +454,18 @@ func ruleOut(jv *contract.JobView, v *contract.Variant, m *machine) string {
 	return ""
 }
 
+// LaunchCompatible applies placement's hard feasibility rules when deciding
+// whether a deterministic refusal can try another machine. A compatible route
+// can still be busy, withheld by its owner, or waiting for an environment.
+func LaunchCompatible(j *contract.JobView, v contract.Variant, m *contract.MachineView) bool {
+	v = v.ForInventory(m.Inventory)
+	if m.Inventory.PlainJobFault(v) != "" || ruleOut(j, &v, &machine{v: m}) != "" {
+		return false
+	}
+	_, why := StaticFit(j, &v, m)
+	return why == ""
+}
+
 func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.MachineView) string {
 	inv := &m.Inventory
 	lane, ok := inv.Lane(v.Target)
