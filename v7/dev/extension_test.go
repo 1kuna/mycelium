@@ -101,7 +101,7 @@ func TestDevExtensionFailedCheckDecidedOncePerRoute(t *testing.T) {
 d=$(myce extension add fixture | cut -d' ' -f3)
 printf 'name: by-digest\nproject: p\nextension: fixture@1\nextension_digest: %s\nneeds: {platform: fake}\n' "$d" > job.yaml
 id=$(myce submit job.yaml)
-until myce status "$id" > status.log && grep -q 'cant run anywhere' status.log; do sleep 0.25; done
+until myce status "$id" > status.log && grep -q 'cant_run_anywhere' status.log; do sleep 0.25; done
 cat status.log
 wc -l < checks.log > held.count
 myce extension check --gpu fake --device 0 --host fake-1 --digest "$d" fixture@1 || true`

@@ -14,8 +14,9 @@ import (
 )
 
 func TestBootstrapFilesystemProbe(t *testing.T) {
-	queue, log := t.TempDir(), t.TempDir()
-	paths := Paths{Queue: filepath.Join(queue, "queue.db"), Log: filepath.Join(log, "raft.db")}
+	paths := Paths{Queue: filepath.Join(t.TempDir(), "queue.db"), Log: filepath.Join(t.TempDir(), "raft.db")}
+	// TempDir can retain repeated separators that Join cleans from the probe paths.
+	queue, log := filepath.Dir(paths.Queue), filepath.Dir(paths.Log)
 	for _, tc := range []struct {
 		role, dir string
 		cause     error
