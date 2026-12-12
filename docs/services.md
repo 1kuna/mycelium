@@ -23,6 +23,86 @@ reply, repeat the identical request with its key. A grant reserves room for
 startup. The controller must check readiness and cancel the parent if startup
 fails. After admission each piece can yield and restart independently.
 
+## Chat gateway
+
+Run one project process per served model on a machine reachable by clients
+and workers. Install `'./clients/python[serving]'` and configure the
+[Python client's queue access](../clients/python/README.md#installed-queue-authority).
+Give the gateway a TLS certificate for its HTTPS origin, a separate private
+key and a file containing a random bearer token for callers. Anyone with
+that token can chat, allocate capacity and release it.
+
+```sh
+python -m mycelium.serving --job service.json --model chat --slots 10 \
+  --origin "$HTTPS_ORIGIN" --cert public-chain.pem --key private.pem \
+  --token-file caller.key --startup-timeout 1200
+```
+
+Use a JSON job with an `engine` sidecar. Set the alias to match `--model`
+and `--slots` to the engine's tested parallel capacity at your target context.
+For example, replace the project, snapshot, platforms and memory numbers
+below with the ones you measured.
+
+```json
+{
+  "project": "PROJECT", "name": "chat",
+  "needs": {"platform": ["cuda", "xpu"], "memory_gb": 16, "host_memory_gb": 4},
+  "environment": {"lock_file": "requirements.txt", "python": "3.12"},
+  "model_snapshots": {"llm": {"repo": "OWNER/NAME", "revision": "FULL_COMMIT"}},
+  "inputs": {"engine.py": "engine.py"},
+  "run": {
+    "sidecars": [{
+      "name": "engine", "port": 0, "command": ["python", "engine.py"],
+      "readiness": {"path": "/health", "timeout": "15m"}
+    }]
+  }
+}
+```
+
+Supply your own engine launcher. Bind only to loopback on
+`MYCE_SIDECAR_PORT`, load `MYCE_MODEL_LLM` and serve
+`POST /v1/chat/completions` with continuous batching. Use `relay.key` for
+engine bearer authentication and disable prompt logging. Keep the health
+check accessible to the worker. Include `aiohttp>=3.11,<4` in the worker's
+frozen Python environment alongside the inference dependencies. Input paths
+and the lock are relative to the JSON file. The gateway appends its relay
+script and origin to `run.command` (default `["python3"]`). It supplies
+`relay.py`, the public certificate chain and a separate random relay key as
+job inputs. Each ready attempt opens an outbound TLS connection to the
+gateway. It trusts the first certificate in the chain, verifies its hostname
+and dates, and reconnects on the same attempt after a lost connection.
+Supply the leaf first, followed by any intermediates. The caller token, TLS
+private key and queue credential stay on the gateway.
+
+Keep the gateway's recovery file private. It contains the relay key and
+submission records. By default it lives under `~/.local/state/mycelium/serving`
+and is keyed by the absolute job file path. Use `--state-file PATH` for a
+stable location across releases. Run one gateway per file on Linux or macOS.
+After a crash, restart with the same file. The gateway retries interrupted
+cancellations before serving and adopts ready sets with matching configuration.
+Changing the job, certificate, origin, model or slot count releases old sets
+on restart. A clean shutdown requests release.
+
+Use the origin plus `/v1` as the OpenAI base URL and the caller token as
+the API key. `GET /v1/models` lists the alias. The first chat request starts
+one copy. To size the pool in advance, send an authenticated
+`PUT /v1/replicas` to the same origin:
+
+- `{"model":"chat","agents":40}` asks for four copies at ten slots each.
+- `{"model":"chat","replicas":4}` requests four copies directly. A repeat
+  reuses them. Growth returns success after all new engines are ready.
+  HTTP 409 reports total `error.available` and the reason in `error.message`.
+  A startup timeout cancels the new set and returns HTTP 503.
+- `{"model":"chat","replicas":0}` releases all sets. To shrink, release
+  and request the smaller count.
+
+Chats go to the ready engine with the fewest outstanding requests. When
+production takes a device, its relay drains and the replacement attempt
+rejoins after readiness. The gateway can retry buffered JSON and streams
+before the first byte on another engine. A visible stream has the worker's
+remaining stop grace to finish. If interrupted, its connection closes so
+the client can retry the complete turn.
+
 ## Native job sidecars
 
 A job can start helper processes that live and die with its attempt:

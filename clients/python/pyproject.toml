@@ -12,6 +12,7 @@ dependencies = []
 
 [project.optional-dependencies]
 yaml = ["PyYAML>=6"]
+serving = ["aiohttp>=3.11,<4"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

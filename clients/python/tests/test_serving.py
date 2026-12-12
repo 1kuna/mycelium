@@ -1,0 +1,334 @@
+"""Exercise HTTPS, real attempts and preemption with a disposable two-worker queue."""
+import asyncio
+import base64
+from collections import Counter
+import importlib.util
+import ipaddress
+import json
+import os
+from pathlib import Path
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock
+from urllib.parse import urlsplit
+
+
+def certificates(directory):
+    """Serve a leaf plus intermediate, with a separately trusted root."""
+    def openssl(*args):
+        subprocess.run(["openssl", *args], cwd=directory, check=True, capture_output=True)
+
+    for serial, (name, issuer) in enumerate([("root", None), ("intermediate", "root"),
+                                            ("localhost", "intermediate")], start=1):
+        openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN={name}",
+                "-keyout", name + ".key", "-out", "request.csr")
+        extensions = "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign"
+        if name == "localhost":
+            extensions = "basicConstraints=CA:FALSE\nsubjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth"
+        (directory / "extensions").write_text(extensions + "\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n")
+        signer = ["-CA", issuer + ".pem", "-CAkey", issuer + ".key"] if issuer else ["-signkey", "root.key"]
+        openssl("x509", "-req", "-in", "request.csr", "-days", "1", "-set_serial", str(serial),
+                "-extfile", "extensions", "-out", name + ".pem", *signer)
+    chain = directory / "chain.pem"
+    chain.write_bytes((directory / "localhost.pem").read_bytes() + (directory / "intermediate.pem").read_bytes())
+    return chain
+
+
+def engine(origin):
+    """The fake worker stages this file as its loopback engine."""
+    from aiohttp import ClientSession, web
+
+    async def health(request):
+        return web.Response(text="ready")
+
+    async def chat(request):
+        data = await request.json()
+        job = os.environ["MYCE_JOB_ID"]
+        text = data["messages"][0]["content"]
+        if text == "crash engine":
+            os._exit(1)
+        if text == "interrupt":
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            await response.write(f"data: {job}\n\n".encode())
+            await asyncio.Future()
+        if text == job:
+            # Start an answer that can't finish before reclaim. The client
+            # should only see the other worker's complete JSON response.
+            response = web.StreamResponse(headers={"Content-Type": "application/json"})
+            await response.prepare(request)
+            await response.write(b'{"incomplete":')
+            async with ClientSession() as client:
+                async with client.post(origin + "/started", ssl=ssl.create_default_context(cafile="root.pem")) as ack:
+                    ack.raise_for_status()
+            await asyncio.Future()
+        if data.get("stream"):
+            return web.Response(body=b'data: {"choices":[]}\n\ndata: [DONE]\n\n', content_type="text/event-stream")
+        return web.json_response({"id": job, "choices": [{"message": {"role": "assistant", "content": text}}]})
+
+    app = web.Application()
+    app.router.add_get("/health", health)
+    app.router.add_post("/v1/chat/completions", chat)
+    web.run_app(app, host=socket.gethostbyname("localhost"), port=int(os.environ["MYCE_SIDECAR_PORT"]),
+                access_log=None, shutdown_timeout=0.1)
+
+
+@unittest.skipUnless(importlib.util.find_spec("aiohttp"), "install the serving extra")
+class StartupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resize_replaces_only_terminal_children(self):
+        from mycelium.serving import Gateway, PoolState
+
+        client = Mock(url="test")
+        client.get.side_effect = lambda job: {"id": job, "state": "failed" if job == "gone" else "queued"}
+        with tempfile.TemporaryDirectory() as tmp:
+            state = PoolState(Path(tmp, "pool.json"), client, "fixture")
+            state.keys = {"old": ["gone", "reloading"]}
+            gateway = Gateway(client, {"project": "fixture"}, "demo", "caller", state, 1)
+            self.assertEqual((await gateway.grow(2)).status, 409)
+            client.submit.assert_not_called()
+            self.assertEqual(PoolState(state.path, client, "fixture").keys, {"old": ["reloading"]})
+            gateway.connected["reloading"] = Mock(available=True)
+
+            def submit(spec, *, replicas):
+                self.assertEqual(replicas, 1)
+                return {"fan_out": {"children": ["new"]}}
+
+            client.submit.side_effect = submit
+            async def ready():
+                gateway.connected["new"] = Mock(available=True)
+
+            gateway.ready = ready
+            self.assertIsNone(await gateway.grow(2))
+            self.assertEqual(gateway.published, {"reloading", "new"})
+            self.assertEqual(gateway.requested, 2)
+
+    async def test_unready_set_is_released_even_if_the_queue_restarts(self):
+        from aiohttp import web
+        from mycelium.serving import Gateway, PoolState
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name, "pool.json")
+        client = Mock(url="test")
+        client.submit.return_value = {"fan_out": {"children": ["one", "two"]}}
+        client.cancel_submission.side_effect = [TimeoutError(), TimeoutError(), {}]
+        state = PoolState(path, client, "fixture")
+        gateway = Gateway(client, {"project": "fixture"}, "demo", "caller", state, 1, startup=0)
+        with self.assertRaises(web.HTTPServiceUnavailable):
+            await gateway.grow(2)
+        self.assertFalse(gateway.published)
+        self.assertEqual((await gateway.grow(2)).status, 503)
+        client.submit.assert_called_once()
+        restarted = PoolState(path, client, "fixture")
+        with self.assertRaises(TimeoutError):
+            restarted.recover(client, "same")
+        restarted = PoolState(path, client, "fixture")
+        restarted.recover(client, "same")
+        self.assertFalse(PoolState(path, client, "fixture").keys)
+        key = client.submit.call_args.args[0]["submission_key"]
+        self.assertEqual([call.args for call in client.cancel_submission.call_args_list],
+                         [("fixture", key)] * 3)
+
+    async def test_restart_fences_submit_with_no_reply(self):
+        from mycelium.serving import Gateway, PoolState
+
+        client = Mock(url="test")
+        client.submit.side_effect = SystemExit("lost process")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "pool.json")
+            state = PoolState(path, client, "fixture")
+            gateway = Gateway(client, {"project": "fixture"}, "demo", "caller", state, 1)
+            with self.assertRaises(SystemExit):
+                await gateway.grow(1)
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
+            key = client.submit.call_args.args[0]["submission_key"]
+            PoolState(path, client, "fixture").recover(client, "same")
+            client.cancel_submission.assert_called_once_with("fixture", key)
+
+    def test_stage_lock_and_public_certificate_only(self):
+        from mycelium.serving import prepare
+
+        client = Mock()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "job.json")
+            path.write_text(json.dumps({
+                "project": "fixture", "environment": {"lock_file": "requirements.txt", "python": "3.12"},
+                "run": {"sidecars": [{"name": "engine", "readiness": {"path": "/health"}}]},
+            }))
+            lock = Path(tmp, "requirements.txt")
+            lock.write_text("aiohttp==3.14.5")
+            fixtures = Path(__file__).parent / "fixtures"
+            with self.assertRaises(ValueError):
+                prepare(client, path, "https://localhost", fixtures / "transfer-key.pem", "worker")
+            client.upload_file.assert_not_called()
+            job = prepare(client, path, "https://localhost", fixtures / "transfer-cert.pem", "worker")
+            self.assertEqual(base64.b64decode(job["environment"]["files"][lock.name]), lock.read_bytes())
+            self.assertEqual(set(job["files"]), {"relay.py", "relay.crt", "relay.key"})
+
+
+@unittest.skipUnless(os.environ.get("MYCE_TEST_SERVING") == "1", "requires myce dev --workers 2")
+class ServingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reclaim(self):
+        from aiohttp import ClientPayloadError, ClientSession, web
+        from mycelium.serving import Client, restore
+
+        client = Client(timeout=15)
+        address = urlsplit(client.url)
+        self.assertIn("MYCE_QUEUE", os.environ)
+        self.assertEqual(address.scheme, "http")
+        self.assertTrue(ipaddress.ip_address(address.hostname).is_loopback)
+        sock = socket.socket()
+        self.addCleanup(sock.close)
+        sock.bind(("localhost", 0))
+        origin = f"https://localhost:{sock.getsockname()[1]}"
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        directory = Path(tmp.name)
+        cert = await asyncio.to_thread(certificates, directory)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, directory / "localhost.key")
+        trust = ssl.create_default_context(cafile=directory / "root.pem")
+        needs = {"platform": ["fake"], "memory_gb": 6, "host_memory_gb": 1}
+        spec = {
+            "project": "fixture", "name": "batched", "needs": needs,
+            "inputs": {"engine.py": str(Path(__file__).resolve()), "root.pem": "root.pem"},
+            "run": {"command": [sys.executable], "sidecars": [{
+                "name": "engine", "port": 0, "command": [sys.executable, "engine.py", origin],
+                "readiness": {"path": "/health", "timeout": "30s"},
+            }]},
+        }
+        args = SimpleNamespace(job=directory / "job.json", state_file=directory / "pool.json",
+                               model="demo", slots=20, startup_timeout=30, origin=origin, cert=cert)
+        args.job.write_text(json.dumps(spec))
+        started = asyncio.Event()
+
+        async def mark_started(request):
+            started.set()
+            return web.Response()
+
+        async def launch(crash=False):
+            gateway = await restore(client, args, "caller")
+            app = gateway.app()
+            if crash:
+                app.on_shutdown.remove(gateway.shutdown)
+            app.router.add_post("/started", mark_started)
+            runner = web.AppRunner(app, handler_cancellation=True)
+            await runner.setup()
+            self.addAsyncCleanup(runner.cleanup)
+            await web.SockSite(runner, sock.dup(), ssl_context=tls).start()
+            return gateway, runner
+
+        gateway, runner = await launch(crash=True)
+        session = ClientSession()
+        self.addAsyncCleanup(session.close)
+
+        async def send(method, path, data=None, token="caller"):
+            async with session.request(method, origin + path, json=data, ssl=trust,
+                                       headers={"Authorization": "Bearer " + token}) as reply:
+                if reply.content_type == "application/json":
+                    return reply.status, await reply.json()
+                return reply.status, await reply.text()
+
+        def scale(**count):
+            return send("PUT", "/v1/replicas", {"model": "demo", **count})
+
+        def chat(text, stream=False):
+            return send("POST", "/v1/chat/completions", {
+                "model": "demo", "stream": stream, "messages": [{"role": "user", "content": text}],
+            })
+
+        self.assertEqual((await send("GET", "/v1/models", token=gateway.state.relay_key))[0], 401)
+        self.assertEqual((await send("GET", "/replica/test/1"))[0], 401)
+        self.assertEqual((await send("GET", "/v1/models"))[1]["data"][0]["id"], "demo")
+        self.assertEqual((await scale(replicas=True))[0], 400)
+        status, refused = await scale(replicas=3)
+        self.assertEqual(status, 409)
+        self.assertEqual(refused["error"]["available"], 2)
+        self.assertEqual(gateway.requested, 0)
+        self.assertEqual((await chat("cold start"))[0], 200)
+        self.assertEqual(gateway.requested, 1)
+
+        # The sole engine failed before the gateway restarted. The next
+        # chat must cold-start a replacement without an intervening resize.
+        failed = next(iter(gateway.live()))
+        self.assertEqual((await chat("crash engine"))[0], 503)
+        result = await asyncio.to_thread(client.wait, failed, timeout=30)
+        self.assertEqual(result["state"], "failed")
+        await runner.cleanup()
+        gateway, runner = await launch(crash=True)
+        status, reply = await chat("after failure")
+        self.assertEqual(status, 200)
+        self.assertNotEqual(reply["id"], failed)
+        self.assertEqual(reply["choices"][0]["message"]["content"], "after failure")
+        self.assertEqual(gateway.requested, 1)
+
+        self.assertEqual(await scale(agents=40), (200, {"model": "demo", "replicas": 2, "slots": 40}))
+        self.assertEqual((await scale(replicas=2))[0], 200)
+        self.assertEqual((await scale(replicas=3))[1]["error"]["available"], 2)
+        replies = await asyncio.gather(*(chat(str(i)) for i in range(40)))
+        for i, (status, reply) in enumerate(replies):
+            self.assertEqual(status, 200)
+            self.assertEqual(reply["choices"][0]["message"]["content"], str(i))
+        counts = Counter(reply["id"] for _, reply in replies)
+        self.assertEqual(set(counts), set(gateway.live()))
+        self.assertEqual(len(counts), 2)
+        self.assertTrue((await chat("stream", stream=True))[1].endswith("data: [DONE]\n\n"))
+
+        # Cut a visible stream. The client sees truncation, never another
+        # engine's continuation. The same attempt should reconnect.
+        async with session.post(origin + "/v1/chat/completions", ssl=trust,
+                                headers={"Authorization": "Bearer caller"},
+                                json={"model": "demo", "stream": True,
+                                      "messages": [{"role": "user", "content": "interrupt"}]}) as response:
+            job = (await response.content.readline()).decode().strip().removeprefix("data: ")
+            lost = gateway.live()[job]
+            await lost.ws.close()
+            self.assertFalse(lost.available)
+            with self.assertRaises(ClientPayloadError):
+                await asyncio.wait_for(response.read(), timeout=5)
+        await asyncio.wait_for(gateway.ready(), timeout=10)
+        self.assertIsNot(gateway.live()[job], lost)
+        self.assertEqual(gateway.live()[job].attempt, 1)
+
+        # Lose the gateway without its release hook and reopen the same pool.
+        original = set(gateway.live())
+        for replica in gateway.live().values():
+            await replica.ws.close()
+        await runner.cleanup()
+        gateway, runner = await launch()
+        await asyncio.wait_for(gateway.ready(), timeout=15)
+        self.assertEqual(set(gateway.live()), original)
+        self.assertEqual([r.attempt for r in gateway.live().values()], [1, 1])
+        self.assertEqual((await scale(replicas=2))[0], 200)
+        self.assertEqual((await chat("restored"))[0], 200)
+
+        selected = next(iter(gateway.live()))
+        machine = (await asyncio.to_thread(client.get, selected))["machine"]
+        pending = asyncio.create_task(chat(selected))
+        self.addCleanup(pending.cancel)
+        await asyncio.wait_for(started.wait(), timeout=10)
+        production = await asyncio.to_thread(client.submit, {
+            "project": "fixture", "name": "reclaim", "class": "production", "needs": needs,
+            "advanced": {"pin": {"host": machine, "reason": "architecture: exercise one fake accelerator"}},
+            "run": {"command": ["true"]},
+        })
+        status, retried = await asyncio.wait_for(pending, timeout=30)
+        self.assertEqual(status, 200)
+        self.assertNotEqual(retried["id"], selected)
+        self.assertEqual(retried["choices"][0]["message"]["content"], selected)
+        done = await asyncio.to_thread(client.wait, production["id"], timeout=40)
+        self.assertEqual(done["state"], "succeeded")
+        await asyncio.wait_for(gateway.ready(), timeout=30)
+        self.assertEqual(gateway.live()[selected].attempt, 2)
+        self.assertEqual(sorted(r.attempt for r in gateway.live().values()), [1, 2])
+        self.assertEqual((await scale(replicas=0))[0], 200)
+        self.assertEqual(gateway.live(), {})
+
+
+if __name__ == "__main__":
+    engine(sys.argv[1])
