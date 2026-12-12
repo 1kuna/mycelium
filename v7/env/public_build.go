@@ -464,8 +464,7 @@ func (c *Cache) wheelCommand(ctx context.Context, req contract.EnvRequest, stage
 			defer req.BuildRunning(false)
 		}
 		var output installerOutput
-		reading, err := c.exec(ctx, argv, stage, env, nil, nil, network, req.OOMScoreAdj,
-			req.BackgroundRAM, &output, filepath.Join(stage, stepFile), nil, "", contract.OverlayMain)
+		reading, err := c.exec(ctx, argv, stage, env, nil, nil, network, req, req.BackgroundRAM, &output, filepath.Join(stage, stepFile), nil, "", contract.OverlayMain)
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
 		if ctx.Err() != nil && !IsInstallerExit(err) && !buildResourceRefusal(err) {

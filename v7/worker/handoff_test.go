@@ -6,12 +6,14 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 )
 
 // Existing standalone recovery fixtures create records without a running worker.
@@ -282,6 +284,10 @@ func testRetryBeforeCommit(t *testing.T, outage time.Duration) {
 	}
 }
 
+func (p *fakeProber) LaunchRAM(ctx context.Context, attempts []contract.Process) (contract.Sample, error) {
+	return p.Memory(ctx, attempts)
+}
+
 type samplingStager struct {
 	fakeStager
 	sample func()
@@ -294,16 +300,15 @@ func (s samplingStager) Stage(ctx context.Context, l contract.Launch, dir string
 
 func TestReplicatedStartRAM(t *testing.T) {
 	for _, tc := range []struct {
-		name                             string
-		free                             uint64
-		duringSetup, stale, check, allow bool
+		name                      string
+		free                      uint64
+		duringSetup, stale, allow bool
 	}{
 		{name: "at reserve", free: 1 << 30},
 		{name: "short by one byte", free: 2<<30 - 1},
 		{name: "exact fit", free: 2 << 30, allow: true},
 		{name: "lost during setup", free: 2<<30 - 1, duringSetup: true},
-		{name: "lost before qualification", free: 2<<30 - 1, duringSetup: true, check: true},
-		{name: "aged during setup", free: 6 << 30, duringSetup: true, stale: true},
+		{name: "aged during setup", free: 6 << 30, duringSetup: true, stale: true, allow: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -315,20 +320,14 @@ func TestReplicatedStartRAM(t *testing.T) {
 						h.clock.Advance(time.Minute)
 					}
 				}
-				staged := false
-				h.w.cfg.Stager = samplingStager{sample: func() {
-					staged = true
-					if tc.duringSetup {
-						sample()
-					}
-				}}
+				if tc.duringSetup {
+					h.w.cfg.Stager = samplingStager{sample: sample}
+				}
 				api.edit = func(r *contract.CheckinReply) {
 					if !tc.duringSetup {
 						sample()
 					}
-					r.Directives = []contract.Directive{start(ref1, func(l *contract.Launch) {
-						l.Check, l.CheckOnly = tc.check, tc.check
-					})}
+					r.Directives = []contract.Directive{start(ref1)}
 				}
 				h.cycle()
 				api.edit = nil
@@ -348,14 +347,109 @@ func TestReplicatedStartRAM(t *testing.T) {
 					r.Cause.Code != contract.CauseMemoryHeadroom || r.Cause.Operation != "launch" || h.runner.count() != 0 {
 					t.Fatalf("missing RAM refusal before start: %+v", r)
 				}
-				if staged != tc.duringSetup {
-					t.Fatal("staged despite superseded RAM")
-				}
-				h.w.mu.Lock()
-				opened := h.w.attempts[ref1].rec.Custody != nil
-				h.w.mu.Unlock()
-				if opened {
-					t.Fatal("opened supervisor despite superseded RAM")
+			})
+		})
+	}
+}
+
+func TestReplicatedIdleStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, api := replicatedWorker(t)
+		api.push(contract.CheckinReply{Period: 5 * time.Second})
+		h.cycle()
+		h.clock.Advance(2 * time.Second)
+		api.push(contract.CheckinReply{Period: time.Second, Directives: []contract.Directive{start(ref1)}})
+		// The heartbeat runs independently of the sampler.
+		h.w.cycle(h.ctx)
+		synctest.Wait()
+		if api.sent.Sample.MemoryStale || h.clock.Now().Sub(api.sent.Sample.At) != 2*time.Second || h.w.currentPeriod() != time.Second {
+			t.Fatal("expected a valid idle sample followed by a busy period")
+		}
+		if h.runner.count() != 1 || h.prober.memoryReads != 1 {
+			t.Fatalf("idle offer needs one fresh launch reading: starts=%d readings=%d", h.runner.count(), h.prober.memoryReads)
+		}
+	})
+}
+
+func TestReplicatedStopDuringRAMProbe(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, api := replicatedWorker(t)
+		gate := make(chan struct{})
+		resume := sync.OnceFunc(func() { close(gate) })
+		defer resume()
+		api.edit = func(r *contract.CheckinReply) {
+			h.prober.gate = gate
+			r.Directives = []contract.Directive{start(ref1)}
+		}
+		h.cycle()
+		api.edit = nil
+		synctest.Wait()
+		if !h.w.mu.TryLock() {
+			t.Fatal("RAM probe held the heartbeat lock")
+		}
+		h.w.mu.Unlock()
+		api.push(contract.CheckinReply{Stale: []contract.AttemptRef{ref1}})
+		h.w.cycle(h.ctx)
+		resume()
+		synctest.Wait()
+		if h.prober.memoryReads != 1 || h.runner.count() != 0 {
+			t.Fatal("released a superseded attempt after its RAM probe")
+		}
+	})
+}
+
+// Exercise the cache's own setup and qualification runners. The supervisor
+// is ready but the caller still has to record custody before releasing it.
+type admissionRunner struct {
+	contract.Runner
+	h                  *harness
+	dropAt             string
+	prepared, released []string
+}
+
+func (r *admissionRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.Process, error) {
+	cmd := s.Command[0]
+	r.prepared = append(r.prepared, cmd)
+	if r.dropAt == cmd {
+		// The periodic sampler has not observed the change.
+		r.h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 2<<30 - 1 })
+	}
+	p := newProc(s.Ref, s.Dirs, r.h.ev)
+	if s.Record != nil {
+		if err := s.Record(p.Custody()); err != nil {
+			return nil, err
+		}
+	}
+	r.released = append(r.released, cmd)
+	p.exit(contract.Exit{})
+	return p, nil
+}
+
+func TestReplicatedQualificationRAM(t *testing.T) {
+	for _, step := range []string{"setup", "check"} {
+		t.Run(step, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h, api := replicatedWorker(t)
+				runner := &admissionRunner{h: h, dropAt: step}
+				h.w.cfg.Envs = env.New(t.TempDir(), nil, runner)
+				api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+					l.Check, l.CheckOnly = true, true
+					l.Variant.Environment = &contract.EnvironmentRecipe{Binary: "check", Files: map[string][]byte{"extension/check": []byte("fixture")}}
+					l.Extension = &contract.Extension{Name: "fixture", Digest: strings.Repeat("a", 64), Variants: []contract.ExtensionVariant{{
+						Target: l.Variant.Target, Setup: []string{"setup"}, Check: []string{"check"},
+						Execution: contract.ExecutionSpec{Main: contract.ExecutionMember{Command: []string{"run"}}},
+						Baselines: map[string]contract.ExtensionBaseline{"extension:fixture": {Input: "in", Output: "out", Measure: "exact"}},
+					}}}
+				})}})
+				h.cycle()
+				synctest.Wait()
+				h.cycle()
+				r, ok := h.report(ref1)
+				_, verdict := h.api.result()
+				if len(runner.prepared) == 0 || runner.prepared[len(runner.prepared)-1] != step ||
+					len(runner.released) != len(runner.prepared)-1 || h.prober.memoryReads != len(runner.prepared) ||
+					!ok || r.Started || r.Phase != contract.PhaseRefused || r.Cause == nil || r.Cause.Code != contract.CauseMemoryHeadroom || verdict {
+					t.Fatalf("missed RAM refusal at %s release: prepared=%v released=%v report=%+v verdict=%t", step, runner.prepared, runner.released, r, verdict)
 				}
 			})
 		})
@@ -371,7 +465,6 @@ func TestReplicatedRAMDuringCustodySync(t *testing.T) {
 				writes++
 				if writes == 2 { // suspended supervisor, after the initial grant
 					h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = true })
-					h.w.observe(h.ctx, false)
 				}
 			}
 			return f.Sync()

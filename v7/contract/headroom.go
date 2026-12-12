@@ -5,9 +5,19 @@ import (
 	"syscall"
 )
 
+// ErrLaunchRAM is an allocation refused by local admission before a
+// process runs. Installers must preserve it just like a kernel refusal.
+var ErrLaunchRAM = &CauseError{Cause: Cause{
+	Operation: "launch", Class: "host", Code: CauseMemoryHeadroom,
+	Reason: "current RAM readings do not confirm room for the reservation",
+}}
+
 // HeadroomCode classifies an allocation refusal without inspecting private
 // error text. The same error can cross the runner, file and installer ports.
 func HeadroomCode(err error) string {
+	if errors.Is(err, ErrLaunchRAM) {
+		return CauseMemoryHeadroom
+	}
 	for _, target := range diskExhausted {
 		if errors.Is(err, target) {
 			return CauseDiskHeadroom

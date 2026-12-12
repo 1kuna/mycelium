@@ -599,7 +599,7 @@ func (c *Cache) runIsolatedBuildStep(ctx context.Context, stage, work, uv string
 		Ref:     contract.AttemptRef{Job: "env-" + rand.Text()},
 		Dirs:    contract.AttemptDirs{Root: stage, Work: work, Tmp: tmp, Scratch: tmp},
 		Workdir: work, Command: argv, Env: environ, ReadRoots: []string{uv},
-		IsolatedBuild: true, Network: true, OOMScoreAdj: req.OOMScoreAdj,
+		IsolatedBuild: true, Network: true, OOMScoreAdj: req.OOMScoreAdj, Record: req.AdmitStep,
 		Background: req.BackgroundRAM > 0, MemoryLimit: req.BackgroundRAM, Logs: &output,
 	}
 	reading, err := c.runStep(ctx, spec, filepath.Join(stage, stepFile))
