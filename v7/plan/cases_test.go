@@ -506,6 +506,52 @@ func TestScarceHostYield(t *testing.T) {
 	}
 }
 
+func TestScarceHostYieldLeavesSpareCardUsable(t *testing.T) {
+	a := node("scarce", 16, 64, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24})
+	peer := node("peer", 16, 64, card{"cuda:0", "cuda", 24})
+	older := cardJob("older", "cuda", 1, 2, 4, 8)
+	older.Queued, older.Resumable = t0.Add(-3*time.Hour), true
+	other := cardJob("other", "cuda", 1, 2, 4, 8)
+	other.Queued, other.Resumable = t0.Add(-2*time.Hour), true
+	waiter := cardJob("waiter", "cuda", 1, 2, 4, 20)
+	waiter.PinDevice, waiter.Allowed = "cuda:0", []string{a.ID}
+	busy := cardJob("busy", "cuda", 1, 2, 4, 24)
+	known(&older, a.ID, 0, contract.Unknown, contract.Unknown, 1)
+
+	run(&a, &older, t0.Add(-time.Hour), "cuda:0")
+	run(&a, &other, t0.Add(-time.Hour), "cuda:0")
+	for i := range a.Running {
+		a.Running[i].LastSave = t0.Add(-time.Minute)
+	}
+	run(&peer, &busy, t0.Add(-time.Hour), "cuda:0")
+	p := planChecked(t, snapshot([]contract.MachineView{a, peer}, older, other, busy, waiter))
+	if len(p.Stops) != 2 {
+		t.Fatalf("expected a yield for each holder of the pinned card: %+v", p)
+	}
+	for _, stop := range p.Stops {
+		if stop.Cause != contract.StopYield || stop.For != waiter.ID {
+			t.Fatalf("want scarce yield for %s, got %+v", waiter.ID, stop)
+		}
+	}
+
+	a = node(a.ID, 16, 64, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24})
+	older.State, older.Running = contract.StateQueued, nil
+	older.PlannedStops, older.LastPlannedStop, older.YieldTo = 1, t0, waiter.ID
+	run(&a, &other, t0.Add(-time.Hour), "cuda:0")
+	other.State, other.Running.Stopping, other.Running.ReleaseBy = contract.StateStopping, true, t0.Add(time.Minute)
+	a.Running[0] = *other.Running
+	p = planChecked(t, snapshot([]contract.MachineView{a, peer}, older, other, busy, waiter))
+	start := startOf(p, older.ID)
+	if start == nil || start.Machine != a.ID || len(start.Devices) != 1 || start.Devices[0] != "cuda:1" {
+		t.Fatalf("idle sibling card should run the yielded job during the other stop: starts %+v, reasons %+v", p.Starts, p.Reasons)
+	}
+	if !slices.ContainsFunc(p.Fences, func(f contract.Fence) bool {
+		return f.Head == waiter.ID && f.Pool == waiter.PinDevice
+	}) {
+		t.Fatalf("waiter lost its pinned card: %+v", p.Fences)
+	}
+}
+
 // Production room-making (memory v2 R2): release lower tiers on one host
 // only when releasing them makes production fit; otherwise wait for
 // production and stop nothing.
