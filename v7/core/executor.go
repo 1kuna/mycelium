@@ -23,7 +23,7 @@ type executor struct {
 }
 
 type program struct {
-	decode func(command.Input, []byte) (*adminCommand, error)
+	decode func(context.Context, command.Input, []byte, io.Reader) (*adminCommand, error)
 	apply  func(*adminCommand, *paged.View, *store.PagedTx, *paged.Cursor, command.Facts) (bool, error)
 }
 
@@ -82,6 +82,18 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 		return nil, nil, command.ErrFormat
 	}
 	data := &adminInput{in: in}
+	var body io.Reader
+	if isSubmission(in.Op) {
+		spool, ok := src.(io.ReaderAt)
+		if !ok {
+			return nil, nil, command.ErrFormat
+		}
+		var err error
+		body, err = in.Field(spool, command.Body)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	if err := in.Encode(io.Discard, io.TeeReader(src, data), f); err != nil {
 		return nil, nil, err
 	}
@@ -123,10 +135,21 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	if decode == nil {
 		return nil, nil, command.ErrFormat
 	}
-	a, err := decode(in, data.raw)
+	var a *adminCommand
+	err := e.data.Ingress(func() error {
+		var err error
+		a, err = decode(ctx, in, data.raw, body)
+		return err
+	})
 	if err != nil {
 		return nil, nil, err
 	}
+	keep := false
+	defer func() {
+		if !keep {
+			a.close()
+		}
+	}()
 	if prior.Sequence != 0 {
 		if prior.Semantic != a.semantic {
 			return nil, nil, command.ErrConflict
@@ -148,6 +171,7 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	next := paged.Position{Index: f.Index, Term: f.Term, Sequence: base.Sequence + 1}
 	binding := paged.Binding{Base: base, Next: next, Command: [32]byte(h.Sum(nil))}
 	receipt := decisionReceipt{Receipt: command.Receipt{Canonicalizer: version, Semantic: a.semantic, Sequence: next.Sequence}, ID: id}
+	keep = true
 	return &execution{owner: e, input: in, binding: binding, facts: f, request: a, receipt: receipt, key: key, replaying: replay}, nil, nil
 }
 
@@ -190,6 +214,9 @@ func (x *execution) step(ctx context.Context) (command.Facts, bool, error) {
 		return command.Facts{}, false, command.ErrFormat
 	}
 	s, done, err := x.owner.data.Step(ctx, x.binding, x.facts.Steps, x.run)
+	if done || err != nil && !errors.Is(err, paged.ErrBusy) {
+		x.request.close()
+	}
 	if err != nil || !done {
 		return command.Facts{}, false, err
 	}

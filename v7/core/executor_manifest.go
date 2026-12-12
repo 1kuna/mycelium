@@ -1,0 +1,511 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"maps"
+	"slices"
+	"strings"
+
+	"mycelium/v7/author"
+	"mycelium/v7/contract"
+	"mycelium/v7/internal/command"
+	"mycelium/v7/internal/paged"
+	"mycelium/v7/store"
+)
+
+// The original spool is immutable and verified by begin. Sort only its
+// file dictionary on disk, retaining the small typed part of the spec.
+// SQLite's empty filename creates a private file removed on close.
+type submissionInput struct {
+	*admission
+	files  *sql.DB
+	count  uint64
+	legacy string
+}
+
+func (s *submissionInput) close() {
+	if s.files != nil {
+		s.files.Close()
+		s.files = nil
+	}
+}
+
+func (s *submissionInput) readFiles(ctx context.Context, d *json.Decoder, source *io.LimitedReader) error {
+	tok, err := d.Token()
+	if err != nil {
+		return err
+	}
+	if tok == nil {
+		s.close()
+		return nil
+	}
+	if tok != json.Delim('{') {
+		return command.ErrFormat
+	}
+	if s.files == nil {
+		s.files, err = sql.Open("sqlite", "")
+		if err != nil {
+			return err
+		}
+		s.files.SetMaxOpenConns(1)
+		if _, err := s.files.ExecContext(ctx, "PRAGMA cache_size=-2048; PRAGMA max_page_count=65536; CREATE TABLE files(name BLOB PRIMARY KEY, ref BLOB NOT NULL) WITHOUT ROWID"); err != nil {
+			return err
+		}
+	}
+	tx, err := s.files.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	insert, err := tx.PrepareContext(ctx, "INSERT OR REPLACE INTO files VALUES(?,?)")
+	if err != nil {
+		return err
+	}
+	defer insert.Close()
+	for d.More() {
+		source.N = 2 * paged.PageSize
+		name, err := d.Token()
+		if err != nil {
+			return err
+		}
+		var ref contract.FileRef
+		if err := d.Decode(&ref); err != nil {
+			return err
+		}
+		raw, err := json.Marshal(ref)
+		if err != nil {
+			return err
+		}
+		if len(name.(string))+len(raw) > paged.PageSize {
+			return paged.ErrBusy
+		}
+		if _, err := insert.ExecContext(ctx, []byte(name.(string)), raw); err != nil {
+			return err
+		}
+	}
+	if _, err := d.Token(); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Insert the ordered dictionary at the exact encoding/json field position.
+// Both identities include all files, even those overridden by a piece.
+func splitManifest(value any) ([]byte, []byte, error) {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return nil, nil, err
+	}
+	marker, _ := json.Marshal(manifestMarker())
+	start := bytes.Index(data, marker)
+	if start < 0 {
+		return nil, nil, command.ErrFormat
+	}
+	return data[:start+1], data[start+len(marker)-1:], nil
+}
+
+func manifestMarker() contract.FileManifest {
+	return contract.FileManifest{"\x00": {SHA256: "manifest"}}
+}
+
+func (s *submissionInput) identities(ctx context.Context, r contract.SubmitRequest) ([32]byte, error) {
+	if s.files != nil {
+		if err := s.files.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM files)").Scan(&s.count); err != nil {
+			return [32]byte{}, err
+		}
+	}
+	s.admission = foldSubmission(r)
+	if s.count == 0 {
+		if r.Spec.SubmissionKey != "" {
+			s.legacy = author.LegacyFingerprint(s.submitted)
+		}
+		s.close()
+		raw, err := json.Marshal(r)
+		return sha256.Sum256(append([]byte("submit/"), raw...)), err
+	}
+	r.Spec.Files = manifestMarker()
+	left, right, err := splitManifest(r)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	folded := s.submitted
+	folded.SubmissionKey, folded.AuthoringOrigin, folded.Files = "", "", manifestMarker()
+	start, end, err := splitManifest(folded)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	semantic, fp := sha256.New(), sha256.New()
+	io.WriteString(semantic, "submit/")
+	semantic.Write(left)
+	fp.Write(start)
+	writers := []io.Writer{semantic, fp}
+	legacy := sha256.New()
+	var suffix []byte
+	if r.Spec.SubmissionKey != "" {
+		spec := s.submitted
+		spec.Files = manifestMarker()
+		raw, err := author.LegacySubmissionJSON(spec)
+		if err != nil {
+			return [32]byte{}, err
+		}
+		prefix, tail, err := splitManifest(json.RawMessage(raw))
+		if err != nil {
+			return [32]byte{}, err
+		}
+		legacy.Write(prefix)
+		suffix = tail
+		writers = append(writers, legacy)
+	}
+	both := io.MultiWriter(writers...)
+	rows, err := s.files.QueryContext(ctx, "SELECT name,ref FROM files ORDER BY name")
+	if err != nil {
+		return [32]byte{}, err
+	}
+	defer rows.Close()
+	s.count = 0
+	for rows.Next() {
+		var name string
+		var raw []byte
+		if err := rows.Scan(&name, &raw); err != nil {
+			return [32]byte{}, err
+		}
+		if s.count > 0 {
+			io.WriteString(both, ",")
+		}
+		key, _ := json.Marshal(name)
+		both.Write(key)
+		io.WriteString(both, ":")
+		both.Write(raw)
+		s.count++
+		if s.submitted.After != nil {
+			if _, overlap := s.submitted.After.Outputs[name]; overlap {
+				s.preflight = fieldErr(contract.CodeRequestInvalid, "after", "after input "+name+" overlaps a job file")
+			}
+		}
+		if rest, ok := strings.CutPrefix(name, piecePrefix); ok && folded.FanOut != nil {
+			key, dest, _ := strings.Cut(rest, "/")
+			if r.QueueReplicas || dest == "" || pieceNumber(folded.FanOut, key) == 0 {
+				s.preflight = fieldErr(contract.CodeRequestInvalid, "files", "invalid stored piece file "+name)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return [32]byte{}, err
+	}
+	semantic.Write(right)
+	fp.Write(end)
+	if suffix != nil {
+		legacy.Write(suffix)
+		s.legacy = hex.EncodeToString(legacy.Sum(nil))
+	}
+	s.fp = hex.EncodeToString(fp.Sum(nil))
+	if r.QueueReplicas {
+		s.fp = replicaPrefix + "queue:" + s.fp
+	}
+	return [32]byte(semantic.Sum(nil)), nil
+}
+
+func pieceNumber(f *contract.FanOut, key string) uint64 {
+	for i, p := range f.Pieces {
+		if p.Key == key {
+			return uint64(i + 1)
+		}
+	}
+	return 0
+}
+
+func decodeSubmission(ctx context.Context, in command.Input, fields []byte, body io.Reader) (*adminCommand, error) {
+	// Check the exact bytes decoded, including padding, even if the
+	// underlying ReaderAt changes after the transport pass.
+	h := sha256.New()
+	h.Write(fields)
+	source := &io.LimitedReader{R: io.TeeReader(body, h), N: 32 * paged.PageSize}
+	d := json.NewDecoder(source)
+	d.DisallowUnknownFields()
+	tok, err := d.Token()
+	if err != nil || tok != json.Delim('{') {
+		return nil, command.ErrFormat
+	}
+	s := new(submissionInput)
+	keep := false
+	defer func() {
+		if !keep {
+			s.close()
+		}
+	}()
+	var compact bytes.Buffer
+	compact.WriteByte('{')
+	for d.More() {
+		source.N = 32 * paged.PageSize
+		token, err := d.Token()
+		if err != nil {
+			return nil, err
+		}
+		key := token.(string)
+		if strings.EqualFold(key, "files") {
+			if err := s.readFiles(ctx, d, source); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		var raw json.RawMessage
+		if err := d.Decode(&raw); err != nil {
+			return nil, err
+		}
+		if compact.Len()+len(raw)+len(key) > 32*paged.PageSize {
+			return nil, paged.ErrBusy
+		}
+		if compact.Len() > 1 {
+			compact.WriteByte(',')
+		}
+		name, _ := json.Marshal(key)
+		compact.Write(name)
+		compact.WriteByte(':')
+		compact.Write(raw)
+	}
+	if _, err := d.Token(); err != nil {
+		return nil, command.ErrFormat
+	}
+	// Do not let the JSON decoder grow a buffer for arbitrary trailing
+	// whitespace or a second value.
+	padding := io.MultiReader(d.Buffered(), source.R)
+	buf := make([]byte, paged.PageSize)
+	for {
+		n, err := padding.Read(buf)
+		if len(bytes.Trim(buf[:n], " \r\n\t")) != 0 {
+			return nil, command.ErrFormat
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	if [32]byte(h.Sum(nil)) != in.Digest {
+		return nil, command.ErrIntegrity
+	}
+	compact.WriteByte('}')
+	var req contract.SubmitRequest
+	spec := json.NewDecoder(&compact)
+	spec.DisallowUnknownFields()
+	if err := spec.Decode(&req.Spec); err != nil {
+		return nil, err
+	}
+	req.NotifyTarget = string(fields[:in.Lengths[0]])
+	req.QueueReplicas = in.Op == command.QueueReplicas
+	if in.Op == command.SubmitNotify && req.NotifyTarget == "" {
+		return nil, command.ErrFormat
+	}
+	digest, err := s.identities(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	keep = true
+	return &adminCommand{op: in.Op, semantic: digest, value: s}, nil
+}
+
+// Scan a single ordered entry. A step can always resume by the last
+// complete name without walking the prefix or retaining a SQL cursor.
+func (s *submissionInput) nextFile(after string, first bool) (string, contract.FileRef, error) {
+	var raw []byte
+	var name string
+	var ref contract.FileRef
+	query := "SELECT name,ref FROM files WHERE name>? ORDER BY name LIMIT 1"
+	if first {
+		query = "SELECT name,ref FROM files WHERE name>=? ORDER BY name LIMIT 1"
+	}
+	err := s.files.QueryRow(query, []byte(after)).Scan(&name, &raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ref, io.EOF
+	}
+	if err != nil {
+		return "", ref, err
+	}
+	return name, ref, json.Unmarshal(raw, &ref)
+}
+
+// A job and all its historical versions name one immutable spec. A piece
+// adds only its declared ordinal. Its command is derived on projection.
+type pagedJob struct {
+	store.Job
+	SpecRef     uint64 `json:"spec_ref,omitempty"`
+	PieceNumber uint64 `json:"piece_number,omitempty"`
+}
+
+func (j *pagedJob) expand(v *paged.View) error {
+	if j.SpecRef == 0 {
+		return nil
+	}
+	var spec contract.Spec
+	if err := readJSON(v, paged.Key{Space: paged.JobSpec, Owner: j.SpecRef}, &spec); err != nil {
+		return err
+	}
+	if j.PieceNumber != 0 {
+		if spec.FanOut == nil || j.PieceNumber > uint64(len(spec.FanOut.Pieces)) {
+			return paged.ErrCorrupt
+		}
+		p := spec.FanOut.Pieces[j.PieceNumber-1]
+		if p.Key != j.Piece {
+			return paged.ErrCorrupt
+		}
+		spec = pieceSpec(spec, p)
+	}
+	j.Spec = spec
+	return nil
+}
+
+func loadJob(v *paged.View, id string) (*pagedJob, error) {
+	var j pagedJob
+	k, err := store.PagedData(v, store.Jobs, id)
+	if err != nil {
+		return nil, err
+	}
+	record, err := v.Seek(k)
+	if err != nil || record.Key != k {
+		return nil, errors.Join(err, paged.ErrCorrupt)
+	}
+	if record.Size > paged.PageSize {
+		index := paged.Key{Space: paged.JobSpec, Owner: k.Seq, Seq: 1}
+		projection, err := v.Seek(index)
+		if err != nil && err != io.EOF {
+			return nil, err
+		}
+		if projection.Key == index {
+			j.SpecRef = k.Seq
+			k = index
+		}
+	}
+	if err := readJSON(v, k, &j); err != nil {
+		return nil, err
+	}
+	if j.ID != id {
+		return nil, paged.ErrCorrupt
+	}
+	return &j, j.expand(v)
+}
+
+type fileCursor struct {
+	key   paged.Key
+	file  store.ManifestFile
+	valid bool
+}
+
+func (it *fileCursor) advance(v *paged.View) error {
+	r, err := v.Next(it.key)
+	it.valid = false
+	if err == io.EOF || err == nil && (r.Space != paged.Manifest || r.Owner != it.key.Owner || r.Seq != it.key.Seq) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	it.key = r.Key
+	it.valid = true
+	return readJSON(v, it.key, &it.file)
+}
+
+// streamFiles merges two already ordered ranges. The parent sees all
+// names, including the original qualified names of the piece files.
+func (j *pagedJob) streamFiles(v *paged.View, visit func(string, contract.FileRef) error) error {
+	if j.SpecRef == 0 {
+		for _, name := range slices.Sorted(maps.Keys(j.Spec.Files)) {
+			if err := visit(name, j.Spec.Files[name]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	shared := fileCursor{key: paged.Key{Space: paged.Manifest, Owner: j.SpecRef}}
+	if err := shared.advance(v); err != nil {
+		return err
+	}
+	if j.PieceNumber == 0 {
+		for shared.valid {
+			if err := visit(shared.file.Name, shared.file.Ref); err != nil {
+				return err
+			}
+			if err := shared.advance(v); err != nil {
+				return err
+			}
+		}
+		if j.Spec.FanOut != nil && j.SpecRef < 1<<63 {
+			for i, p := range j.Spec.FanOut.Pieces {
+				it := fileCursor{key: paged.Key{Space: paged.Manifest, Owner: j.SpecRef, Seq: uint64(i + 1)}}
+				for {
+					if err := it.advance(v); err != nil {
+						return err
+					}
+					if !it.valid {
+						break
+					}
+					if err := visit(piecePrefix+p.Key+"/"+it.file.Name, it.file.Ref); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	}
+	overlay := fileCursor{key: paged.Key{Space: paged.Manifest, Owner: j.SpecRef, Seq: j.PieceNumber}}
+	if err := overlay.advance(v); err != nil {
+		return err
+	}
+	for shared.valid || overlay.valid {
+		it := &shared
+		if overlay.valid && (!shared.valid || overlay.file.Name <= shared.file.Name) {
+			it = &overlay
+			if shared.valid && overlay.file.Name == shared.file.Name {
+				if err := shared.advance(v); err != nil {
+					return err
+				}
+			}
+		}
+		if err := visit(it.file.Name, it.file.Ref); err != nil {
+			return err
+		}
+		if err := it.advance(v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// A producer may have a much larger accepted output set than its
+// consumer requests. Fetch only the named sources and verify key bytes.
+func (j *pagedJob) selectOutputs(v *paged.View, dep *contract.PieceDependency) error {
+	if j.SpecRef < 1<<63 {
+		return nil
+	}
+	j.Outputs = contract.FileManifest{}
+	for _, dest := range slices.Sorted(maps.Keys(dep.Outputs)) {
+		name := dep.Outputs[dest]
+		k := store.OutputKey(j.SpecRef, name)
+		for {
+			r, err := v.Next(k)
+			if err == io.EOF || err == nil && (r.Space != k.Space || r.Owner != k.Owner || r.Seq != k.Seq) {
+				break
+			}
+			if err != nil {
+				return err
+			}
+			var file store.ManifestFile
+			if err := readJSON(v, r.Key, &file); err != nil {
+				return err
+			}
+			if file.Name == name {
+				j.Outputs[name] = file.Ref
+				break
+			}
+			k = r.Key
+		}
+	}
+	return nil
+}

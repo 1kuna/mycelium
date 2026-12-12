@@ -573,7 +573,8 @@ func (q *Queue) resolve(w *txn, id string) {
 		return
 	}
 	files := contract.FileManifest{}
-	for local, source := range a.Outputs {
+	for _, local := range slices.Sorted(maps.Keys(a.Outputs)) {
+		source := a.Outputs[local]
 		ref, ok := u.outputs[source]
 		if !ok {
 			q.finish(w, w.job(id), contract.StateFailed, "upstream_failed", "producer has no accepted output "+source)

@@ -91,7 +91,13 @@ func (seed *DB) ConvertSeed(ctx context.Context, dst *paged.Store) error {
 		next := paged.Position{Index: base.Index + 1, Term: 1, Sequence: seq}
 		return dst.Replace(ctx, base, next, func(b *paged.Batch) error {
 			got, err := scanSource(ctx, t.tx, func(table string, row int64, col int, class string, bits uint64, size int64, data io.Reader) error {
-				return putColumn(b, table, row, col, class, bits, size, data)
+				if err := putColumn(b, table, row, col, class, bits, size, data); err != nil {
+					return err
+				}
+				if (table == Jobs || table == Attempts) && col == 2 && size > paged.PageSize {
+					return indexControl(b, columnKey(table, row, col), table)
+				}
+				return nil
 			})
 			if err != nil {
 				return err

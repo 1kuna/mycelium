@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"mycelium/v7/api"
+	"mycelium/v7/author"
 	"mycelium/v7/contract"
 	environment "mycelium/v7/env"
 	"mycelium/v7/internal/command"
@@ -324,7 +326,7 @@ func testExecutor(t *testing.T, dir string, upgrade bool) *executor {
 	v1 := program{decode: decodeAdminV1, apply: (*adminCommand).apply}
 	e := &executor{data: s, versions: map[uint16]program{1: v1}}
 	if upgrade {
-		e.versions[2] = program{decode: func(command.Input, []byte) (*adminCommand, error) {
+		e.versions[2] = program{decode: func(context.Context, command.Input, []byte, io.Reader) (*adminCommand, error) {
 			t.Fatal("used new defaults on an old command")
 			return nil, command.ErrFormat
 		}, apply: func(*adminCommand, *paged.View, *store.PagedTx, *paged.Cursor, command.Facts) (bool, error) {
@@ -762,4 +764,836 @@ func TestCommandStandaloneHistory(t *testing.T) {
 	_, err = source.q.AddExtension(ctx, ext)
 	apply(command.Request{Op: command.AddExtension}, ext, err)
 	apply(setting, nil, source.q.SetSetting(ctx, setting.First, nil))
+}
+
+func TestCommandMigratedMetadata(t *testing.T) {
+	ctx := t.Context()
+	source := newEnv(t)
+	old := store.PolicyDoc{Revision: 42, YAML: "#" + strings.Repeat("x", 5<<20)}
+	r := contract.Receiver{URL: "https://example.invalid/" + strings.Repeat("雪<&>", 1<<19), Registration: "original"}
+	if err := source.q.write(func(tx *store.Tx) error {
+		if err := tx.Put(store.Policies, "policy", old); err != nil {
+			return err
+		}
+		if err := tx.Put(store.Receivers, "sample/hook", r); err != nil {
+			return err
+		}
+		return tx.Put(store.CompletionDeliveries, "job", contract.WebhookOutcome{}, "sample/hook", "1970-01-01T00:00:01")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e, _, _ := migrateCommands(t, source)
+	apply := func(in command.Input, wire []byte) {
+		t.Helper()
+		x, _, err := e.begin(ctx, in, bytes.NewReader(wire), testChoices(e), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := finishCommand(t, x)
+		checkDecision(t, in, wire, f)
+		if err := x.publish(ctx, in, f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply(captureAdmin(t, command.Request{Op: command.SetPolicy}, contract.PolicyUpdate{YAML: DefaultPolicy, ExpectedRevision: &old.Revision}))
+	ev := command.Event{Op: command.RecordCompletionDelivery, Ordinal: 1, Attempt: 1, Success: 1, Digest: deliveryBinding("job", "{}", "sample/hook", "1970-01-01T00:00:01", r.Digest())}
+	in, err := ev.Input()
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply(in, nil)
+	if err := e.data.Read(ctx, func(v *paged.View) error {
+		var policy store.PolicyDoc
+		if ok, err := pagedRow(v, store.Policies, "policy", &policy); !ok || err != nil || policy.Revision != 43 {
+			t.Fatalf("replace: %d %v", policy.Revision, err)
+		}
+		var delivery contract.WebhookOutcome
+		if ok, err := pagedRow(v, store.CompletionDeliveries, "job", &delivery); !ok || err != nil || !delivery.Delivered {
+			t.Fatalf("delivery: %+v %v", delivery, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type decisionBytes uint64
+
+func (n *decisionBytes) Write(p []byte) (int, error) { *n += decisionBytes(len(p)); return len(p), nil }
+
+func checkDecision(t *testing.T, in command.Input, wire []byte, f command.Facts) {
+	t.Helper()
+	var n decisionBytes
+	if err := in.Encode(&n, bytes.NewReader(wire), f); err != nil {
+		t.Fatal(err)
+	}
+	r := uint64(len(wire))
+	const chunk = 4 * command.Fragment
+	d := uint64(n) + 128
+	if d > r+1024+128*((r+chunk-1)/chunk) || d > command.MaxRecord {
+		t.Fatalf("D=%d R=%d", d, r)
+	}
+	t.Logf("op=%d R=%d D=%d steps=%d", in.Op, r, d, f.Steps)
+}
+
+func jobCommand(t *testing.T, e *executor, req command.Request, body any) (decisionReceipt, command.Facts) {
+	t.Helper()
+	in, raw := captureAdmin(t, req, body)
+	x, prior, err := e.begin(t.Context(), in, bytes.NewReader(raw), testChoices(e), false)
+	if err != nil || prior != nil {
+		t.Fatalf("begin: %v, prior=%v", err, prior)
+	}
+	f := finishCommand(t, x)
+	checkDecision(t, in, raw, f)
+	if err := x.publish(t.Context(), in, f); err != nil {
+		t.Fatal(err)
+	}
+	return x.receipt, f
+}
+
+func checkPools(t *testing.T, e *executor) {
+	t.Helper()
+	stats := e.data.Stats()
+	t.Logf("pool peak %v, pinned %d", stats.Peak, stats.PeakPinnedBytes)
+	for i, peak := range stats.Peak {
+		if peak > 32<<20 || stats.Current[i] != 0 || stats.Readers != 0 || stats.PinnedBytes != 0 {
+			t.Fatalf("pool leak or overrun %+v", stats)
+		}
+	}
+}
+
+func TestCommandJobFanout(t *testing.T) {
+	for _, large := range []bool{false, true} {
+		t.Run(fmt.Sprintf("large=%t", large), func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			e := testExecutor(t, dir, false)
+			commandBase(t, e)
+			s := spec("split")
+			s.SubmissionKey = "batch"
+			s.FanOut = &contract.FanOut{}
+			s.Files = contract.FileManifest{}
+			padding := ""
+			if large {
+				padding = strings.Repeat("segment/", 1024)
+			}
+			for i := range 4096 {
+				name := fmt.Sprintf("file/%04d", i)
+				if i > 0 {
+					name += padding
+				}
+				s.Files[name] = contract.FileRef{SHA256: fmt.Sprintf("%064x", i+1), SizeBytes: int64(i)}
+			}
+			for i := range 256 {
+				key := fmt.Sprintf("part-%03d", i)
+				s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: key, Args: []string{key}})
+				if large {
+					s.Files[piecePrefix+key+"/file/0000"] = contract.FileRef{SHA256: fmt.Sprintf("%064x", 8192+i), SizeBytes: 123}
+				}
+			}
+			req := command.Request{Op: command.Submit, Epoch: 1, RetryID: "create"}
+			in, raw := captureAdmin(t, req, s)
+			if large && len(raw) < 32<<20 {
+				t.Fatal("short shared manifest")
+			}
+			f := testChoices(e)
+			x, _, err := e.begin(ctx, in, bytes.NewReader(raw), f, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			decision := finishCommand(t, x)
+			checkDecision(t, in, raw, decision)
+			if err := x.publish(ctx, in, decision); err != nil {
+				t.Fatal(err)
+			}
+			checkPools(t, e)
+			root := e.data.Current()
+			peer := testExecutor(t, t.TempDir(), false)
+			commandBase(t, peer)
+			replay, _, err := peer.begin(ctx, in, bytes.NewReader(raw), decision, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := replay.publish(ctx, in, finishCommand(t, replay)); err != nil {
+				t.Fatal(err)
+			}
+			if peer.data.Current() != root || peer.data.Stats().Peak[2] == 0 || !reflect.DeepEqual(replay.receipt, x.receipt) {
+				t.Fatal("independent apply differs from preparation")
+			}
+			checkPools(t, peer)
+			if err := peer.data.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if root.Bytes > int64(len(raw))+16<<20 {
+				t.Fatalf("expanded manifest: %d", root.Bytes)
+			}
+			if err := e.data.Close(); err != nil {
+				t.Fatal(err)
+			}
+			e = testExecutor(t, dir, false)
+			if e.data.Current() != root {
+				t.Fatal("reload changed published root")
+			}
+			id := derivedID(f.Seed, "job", 0)
+			normalized, err := prepare(s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fingerprint := store.Fingerprint(s)
+			bare := normalized
+			bare.Files = nil
+			// Standalone expansion with the large dictionary factored out.
+			// Compare each ordinary row, then the shared bytes and every
+			// declared overlay separately, without 256 copies in the oracle.
+			standalone := prepareJobs(bare, fingerprint, "")
+			now := time.Unix(0, f.Clock).UTC()
+			for i, j := range standalone {
+				j.ID = derivedID(f.Seed, "job", uint64(i))
+				if i != 0 {
+					j.Parent = id
+					standalone[0].Children[i-1] = j.ID
+				}
+			}
+			q := &Queue{clock: contract.NewFakeClock(now)}
+			w, err := q.stage(func(w *txn) error { q.createJobs(w, standalone); return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ledger int64
+			var after paged.Key
+			after.Space = paged.Event
+			compare := func(e *executor) {
+				t.Helper()
+				if err := e.data.Read(ctx, func(v *paged.View) error {
+					for i, id := range w.order {
+						j, err := loadJob(v, id)
+						if err != nil {
+							return err
+						}
+						want := w.jobs[id]
+						want.Revision++
+						want.Spec.Files = nil
+						gotRaw, _ := json.Marshal(j.Job)
+						wantRaw, _ := json.Marshal(want)
+						if !bytes.Equal(gotRaw, wantRaw) || j.PieceNumber != uint64(i) || j.SpecRef != root.Sequence {
+							t.Fatalf("job %d: %s want %s", i, gotRaw, wantRaw)
+						}
+						ledger++
+						var data bytes.Buffer
+						if err := store.CopyColumn(v, store.Ledger, ledger, "data", &data); err != nil {
+							return err
+						}
+						var entry contract.LedgerEntry
+						if err := json.Unmarshal(data.Bytes(), &entry); err != nil || !entry.At.Equal(w.now) || entry.Kind != "state" || entry.State != string(want.State) || entry.Reason != w.notes[id] {
+							t.Fatalf("ledger %d: %s want %s %s", ledger, data.Bytes(), want.State, w.notes[id])
+						}
+						if j.Revision == 1 && (i == 0 || i == 1 || i == 256) {
+							files := s.Files
+							if i != 0 {
+								files = pieceFiles(s.Files, j.Piece)
+							}
+							count := 0
+							if err := j.streamFiles(v, func(name string, ref contract.FileRef) error {
+								if files[name] != ref {
+									t.Fatalf("job %d file %.32s: %+v", i, name, ref)
+								}
+								count++
+								return nil
+							}); err != nil {
+								return err
+							}
+							if count != len(files) {
+								t.Fatalf("job %d files %d want %d", i, count, len(files))
+							}
+						}
+						if large && i > 0 && j.Revision == 1 {
+							it := fileCursor{key: paged.Key{Space: paged.Manifest, Owner: j.SpecRef, Seq: uint64(i)}}
+							if err := it.advance(v); err != nil || !it.valid || it.file.Name != "file/0000" || it.file.Ref != s.Files[piecePrefix+j.Piece+"/file/0000"] {
+								t.Fatalf("piece %d overlay %v", i, err)
+							}
+						}
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				i := 0
+				after, err = e.data.Subscribe(ctx, after, func(_ context.Context, v *paged.View, row paged.Record) (bool, error) {
+					var event contract.Event
+					if err := readJSON(v, row.Key, &event); err != nil {
+						return false, err
+					}
+					want := w.jobs[w.order[i]]
+					if event.Index != i || event.Job != want.ID || event.Revision != want.Revision || event.State != want.State || event.Seq != v.Root().Sequence {
+						t.Fatalf("event %d: %+v", i, event)
+					}
+					i++
+					return i < len(w.order), nil
+				})
+				if err != nil || i != 257 {
+					t.Fatalf("events %d: %v", i, err)
+				}
+				if err := e.data.Read(ctx, func(v *paged.View) error {
+					var binding store.Submission
+					if found, err := pagedRow(v, store.Submissions, store.SubmissionID(s.Project, s.SubmissionKey), &binding); err != nil || !found || binding.Job != id || binding.Fingerprint != fingerprint {
+						t.Fatalf("key binding %+v %v", binding, err)
+					}
+					seen := now
+					if w.jobs[id].State.Terminal() {
+						seen = w.now
+					}
+					for _, ref := range s.Files {
+						var file store.File
+						if found, err := pagedRow(v, store.Files, ref.SHA256, &file); err != nil || !found || file.FileRef != ref || !file.Seen.Equal(seen) {
+							t.Fatalf("file index %+v want %+v seen %v: %v", file, ref, seen, err)
+						}
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				checkPools(t, e)
+			}
+			compare(e)
+			q.jobs = w.jobs
+			for _, op := range []command.Op{command.Pause, command.Resume, command.Cancel} {
+				req := command.Request{Op: op, First: id[:7]}
+				var body any
+				switch op {
+				case command.Pause:
+					body = contract.PauseJobRequest{Reason: "hold"}
+				case command.Resume:
+					body = contract.ResumeJobRequest{IfRevision: 1}
+				}
+				q.clock = contract.NewFakeClock(time.Unix(0, testChoices(e).Clock).UTC())
+				w, err = q.stage(func(tx *txn) error {
+					j := tx.job(id)
+					switch op {
+					case command.Pause:
+						q.pause(tx, j, contract.JobPause{Reason: "hold"})
+					case command.Resume:
+						q.resume(tx, j)
+					case command.Cancel:
+						q.cancel(tx, j, "cancel requested")
+					}
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				jobCommand(t, e, req, body)
+				compare(e)
+				q.jobs = w.jobs
+			}
+		})
+	}
+}
+
+// Reopen after every durable checkpoint, including the last one before
+// publication. A lost local acknowledgement may repeat the call, never
+// a range of completed work or a visible queue mutation.
+func TestCommandCascadeRecovery(t *testing.T) {
+	ctx := t.Context()
+	source := newEnv(t)
+	var ids []string
+	for i := range 25 {
+		job := spec("stage", fmt.Sprint(i))
+		job.Outputs = map[string]string{"out": "result"}
+		if i != 0 {
+			job.After = &contract.PieceDependency{Job: ids[i-1], Outputs: map[string]string{"in": "out"}}
+		}
+		ids = append(ids, source.submit(job).ID)
+	}
+	e, _, _ := migrateCommands(t, source)
+	base := e.data.Current()
+	next := base.Position
+	next.Index++
+	if err := e.data.Update(ctx, base, next, func(b *paged.Batch) error {
+		return putJSON(b, paged.Key{Space: paged.Fence, Owner: 1}, command.Epoch{Number: 1, RetryThrough: 1 << 62})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	base = e.data.Current()
+	dir := t.TempDir()
+	limits := paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 256 << 20, Lifetime: time.Minute}
+	if err := store.CopyPagedSeed(ctx, e.data, dir, limits, base); err != nil {
+		t.Fatal(err)
+	}
+	in, raw := captureAdmin(t, command.Request{Op: command.Cancel, First: ids[0][:8], Epoch: 1, RetryID: "cancel"}, nil)
+	f := testChoices(e)
+	f.Clock = source.clock.Now().UnixNano()
+	original, _, err := e.begin(ctx, in, bytes.NewReader(raw), f, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := finishCommand(t, original)
+	checkDecision(t, in, raw, want)
+	if err := original.publish(ctx, in, want); err != nil {
+		t.Fatal(err)
+	}
+	cancel, err := source.q.Cancel(ctx, ids[0][:8])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ack contract.Cancellation
+	if err := json.Unmarshal(original.receipt.Result, &ack); err != nil || !reflect.DeepEqual(ack, cancel) {
+		t.Fatalf("ack %+v want %+v: %v", ack, cancel, err)
+	}
+	const stall = time.Second
+	clock := contract.NewFakeClock(t0)
+	var applyPeak int64
+	var repeated int
+	var longest time.Duration
+	interrupted := errors.New("interrupt before checkpoint")
+	for step := uint64(1); step <= want.Steps+1; step++ {
+		restart := testExecutor(t, dir, true)
+		x, _, err := restart.begin(ctx, in, bytes.NewReader(raw), want, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Inject storage latency shorter than one local deadline, but
+		// cumulatively much longer than any single deadline.
+		clock.Advance(stall / 4)
+		deadline, cancelStep := context.WithTimeout(ctx, stall)
+		start := time.Now()
+		var before paged.Cursor
+		// Roll back each executor edit once, including any partial output.
+		// Copy and measurement steps use no callback and commit directly.
+		seal, done, err := restart.data.Step(deadline, x.binding, want.Steps, func(b *paged.Batch, c *paged.Cursor) (bool, error) {
+			before = *c
+			if _, err := x.run(b, c); err != nil {
+				return false, err
+			}
+			return false, interrupted
+		})
+		if errors.Is(err, interrupted) {
+			repeated++
+			seal, done, err = restart.data.Step(deadline, x.binding, want.Steps, func(b *paged.Batch, c *paged.Cursor) (bool, error) {
+				if *c != before {
+					t.Fatalf("partial edit at %d", step)
+				}
+				return x.run(b, c)
+			})
+		}
+		longest = max(longest, time.Since(start))
+		cancelStep()
+		if seal.Steps != min(step, want.Steps) {
+			t.Fatalf("repeated work: step %d resumed at %d", step, seal.Steps)
+		}
+		if err != nil || done != (step >= want.Steps) || done && seal != original.seal {
+			t.Fatalf("checkpoint %d/%d: done=%v err=%v", step, want.Steps, done, err)
+		}
+		if restart.data.Current() != base {
+			t.Fatalf("premature switch at %d", step)
+		}
+		if err := restart.data.Read(ctx, func(v *paged.View) error {
+			if err := v.Copy(x.key, io.Discard); !errors.Is(err, paged.ErrMissing) {
+				t.Fatalf("premature receipt %d: %v", step, err)
+			}
+			for _, id := range []string{ids[0], ids[len(ids)-1]} {
+				j, err := loadJob(v, id)
+				if err != nil || j.State != contract.StateQueued {
+					t.Fatalf("partial cascade %d %s %v", step, id, err)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		applyPeak = max(applyPeak, restart.data.Stats().Peak[2])
+		if step > want.Steps {
+			if got, done, err := x.step(ctx); err != nil || !done || got != want {
+				t.Fatalf("sealed replay: %v", err)
+			}
+			if err := x.publish(ctx, in, want); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := restart.data.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if repeated < len(ids) || longest >= stall || clock.Now().Sub(t0) < 20*stall || applyPeak == 0 || applyPeak > 32<<20 {
+		t.Fatalf("duration %s apply peak %d", clock.Now().Sub(t0), applyPeak)
+	}
+	t.Logf("restart boundaries=%d rollbacks=%d simulated elapsed=%s stall=%s longest step including retry=%s apply peak=%d", want.Steps, repeated, clock.Now().Sub(t0), stall, longest, applyPeak)
+	final := testExecutor(t, dir, true)
+	if final.data.Current() != e.data.Current() {
+		t.Fatal("different root on resumed replay")
+	}
+	if _, r, err := final.begin(ctx, in, bytes.NewReader(raw), testChoices(final), false); err != nil || r == nil || !reflect.DeepEqual(*r, original.receipt) {
+		t.Fatalf("receipt retry: %+v %v", r, err)
+	}
+	if err := final.data.Read(ctx, func(v *paged.View) error {
+		var receipts int
+		key := paged.Key{Space: paged.Receipt}
+		for {
+			r, err := v.Next(key)
+			if err == io.EOF || err == nil && r.Space != paged.Receipt {
+				break
+			}
+			if err != nil {
+				return err
+			}
+			receipts++
+			key = r.Key
+		}
+		if receipts != 1 {
+			t.Fatalf("receipts %d", receipts)
+		}
+		for _, id := range ids {
+			j, err := loadJob(v, id)
+			if err != nil {
+				return err
+			}
+			want := source.q.storedJob(id)
+			if !reflect.DeepEqual(&j.Job, want) {
+				t.Fatalf("cascade differs for %s: %+v want %+v", id, j.Job, want)
+			}
+		}
+		return v.Verify()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checkPools(t, final)
+}
+
+func TestCommandJobHistory(t *testing.T) {
+	for _, n := range []int{1, 32} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			ctx := t.Context()
+			source := newEnv(t)
+			for i := range n {
+				if err := source.q.SetReceiver(ctx, "p", fmt.Sprintf("hook%02d", n-i), contract.Receiver{Event: contract.EventSubmitted, URL: "https://example.invalid/submit"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := source.q.SetReceiver(ctx, "p", "done", contract.Receiver{URL: "https://example.invalid/done"}); err != nil {
+				t.Fatal(err)
+			}
+			replica, journal, seed := migrateCommands(t, source)
+			ref := testExecutor(t, t.TempDir(), false)
+			digest := func(e *executor) [32]byte {
+				var sum [32]byte
+				if err := e.data.Read(ctx, func(v *paged.View) error {
+					var err error
+					sum, err = store.PagedDigest(v)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return sum
+			}
+			apply := func(req command.Request, body any, standaloneErr error) decisionReceipt {
+				t.Helper()
+				if standaloneErr != nil {
+					t.Fatal(standaloneErr)
+				}
+				in, raw := captureAdmin(t, req, body)
+				f := testChoices(replica)
+				f.Clock = source.clock.Now().UnixNano()
+				x, _, err := replica.begin(ctx, in, bytes.NewReader(raw), f, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := finishCommand(t, x)
+				checkDecision(t, in, raw, got)
+				if err := x.publish(ctx, in, got); err != nil {
+					t.Fatal(err)
+				}
+				if err := journal.CatchUp(ctx, seed, ref.data); err != nil {
+					t.Fatal(err)
+				}
+				if digest(replica) != digest(ref) {
+					t.Fatalf("different standalone cells including ledger, changes, file index, receiver obligations and counters at %v", req.Op)
+				}
+				source.clock.Advance(time.Second)
+				return x.receipt
+			}
+			submit := func(s contract.Spec) string {
+				t.Helper()
+				r := contract.SubmitRequest{Spec: s, NotifyTarget: "done"}
+				a := foldSubmission(r)
+				if err := source.q.prepareSubmission(ctx, a); err != nil {
+					t.Fatal(err)
+				}
+				a.jobs[0].ID = derivedID(testChoices(replica).Seed, "job", 0)
+				rows, err := source.q.local().producerRows(s.After)
+				if err != nil {
+					t.Fatal(err)
+				}
+				source.q.mu.Lock()
+				j, err := source.q.local().admit(a, rows)
+				source.q.mu.Unlock()
+				result := apply(command.Request{Op: command.SubmitNotify, First: "done"}, s, err)
+				if string(result.Result) != fmt.Sprintf("%q", j.ID) {
+					t.Fatalf("submission receipt %s", result.Result)
+				}
+				return j.ID
+			}
+			s := spec("produce")
+			s.SubmissionKey = "root"
+			s.Outputs = map[string]string{"out": "result"}
+			id := submit(s)
+			parent := id
+			for i := range 1 + n/8 {
+				consumer := spec("consume", fmt.Sprint(i))
+				consumer.Outputs = s.Outputs
+				consumer.After = &contract.PieceDependency{Job: parent, Outputs: map[string]string{"in": "out"}}
+				parent = submit(consumer)
+			}
+			short := id[:8]
+			pause := contract.PauseJobRequest{Reason: "maintenance"}
+			_, err := source.q.Pause(ctx, short, pause)
+			apply(command.Request{Op: command.Pause, First: short}, pause, err)
+			resume := contract.ResumeJobRequest{IfRevision: 1}
+			_, err = source.q.Resume(ctx, short, resume)
+			apply(command.Request{Op: command.Resume, First: short}, resume, err)
+			_, err = source.q.Cancel(ctx, short)
+			apply(command.Request{Op: command.Cancel, First: short}, nil, err)
+			_, err = source.q.CancelKey(ctx, "p", "never")
+			apply(command.Request{Op: command.CancelKey}, map[string]string{"project": "p", "submission_key": "never"}, err)
+			late := spec("ignored")
+			late.SubmissionKey = "never"
+			receipt, _ := jobCommand(t, replica, command.Request{Op: command.Submit}, late)
+			var lateID string
+			if err := json.Unmarshal(receipt.Result, &lateID); err != nil {
+				t.Fatal(err)
+			}
+			if err := replica.data.Read(ctx, func(v *paged.View) error {
+				j, err := loadJob(v, lateID)
+				if err != nil || j.State != contract.StateCancelled || j.Reason != "cancelled before submission" {
+					t.Fatalf("reservation: %+v %v", j, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			checkPools(t, replica)
+		})
+	}
+}
+
+func TestCommandJobResolution(t *testing.T) {
+	ctx := t.Context()
+	for _, state := range []contract.JobState{contract.StateSucceeded, contract.StateFailed, contract.StateCancelled} {
+		t.Run(string(state), func(t *testing.T) {
+			e := newEnv(t)
+			producer := spec("producer")
+			producer.Outputs = map[string]string{"result": "result"}
+			root := e.submit(producer)
+			child := spec("child")
+			child.Class = "production"
+			child.After = &contract.PieceDependency{Job: root.ID, Outputs: map[string]string{"input": "result"}}
+			id := e.submit(child).ID
+			j := e.stored(root.ID)
+			j.State = state
+			j.FinishedAt = tptr(e.clock.Now())
+			if state == contract.StateSucceeded {
+				j.Outputs = contract.FileManifest{"result": ref(1)}
+			}
+			if err := e.q.write(func(tx *store.Tx) error { return tx.PutJob(&j) }); err != nil {
+				t.Fatal(err)
+			}
+			replica, journal, _ := migrateCommands(t, e)
+			if err := journal.Close(); err != nil {
+				t.Fatal(err)
+			}
+			e.reopen()
+			f := testChoices(replica)
+			f.Clock = e.clock.Now().UnixNano()
+			in, err := (command.Event{Op: command.ResolveOpened}).Input()
+			if err != nil {
+				t.Fatal(err)
+			}
+			x, _, err := replica.begin(ctx, in, bytes.NewReader(nil), f, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := finishCommand(t, x)
+			checkDecision(t, in, nil, result)
+			if err := x.publish(ctx, in, result); err != nil {
+				t.Fatal(err)
+			}
+			if err := replica.data.Read(ctx, func(v *paged.View) error {
+				got, err := loadJob(v, id)
+				if err != nil {
+					return err
+				}
+				// Opening can immediately schedule a separate planning pass.
+				// Compare the resolution commit before that pass moves StartWait.
+				commits, err := e.q.db.Changes(f.Sequence, 1)
+				if err != nil || len(commits) != 1 {
+					t.Fatalf("resolve commit: %v", err)
+				}
+				for _, ch := range commits[0].Changes {
+					if ch.Table != store.Jobs || ch.ID != id {
+						continue
+					}
+					raw, _ := json.Marshal(got.Job)
+					if !bytes.Equal(raw, ch.Data) {
+						t.Fatalf("resolve: %s want %s", raw, ch.Data)
+					}
+					return nil
+				}
+				t.Fatal("missing resolved child")
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestCommandMigratedJobs(t *testing.T) {
+	ctx := t.Context()
+	source := newEnv(t)
+	s := spec("large")
+	s.SubmissionKey = "imported"
+	s.Files = contract.FileManifest{}
+	for i := range 600 {
+		s.Files[fmt.Sprintf("%04d/%s", i, strings.Repeat("x", 8192))] = ref(1)
+	}
+	source.blobs.add(ref(1))
+	id := source.submit(s).ID
+	if err := source.q.write(func(tx *store.Tx) error {
+		return tx.PutSubmission(&store.Submission{Project: s.Project, Key: s.SubmissionKey, Legacy: author.LegacyFingerprint(s), Job: id})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e, _, _ := migrateCommands(t, source)
+	receipt, decision := jobCommand(t, e, command.Request{Op: command.Submit}, s)
+	op, _, err := ownRequest(ctx, "submit", contract.SubmitRequest{Spec: s})
+	if err != nil || op.Digest != decision.Semantic || string(receipt.Result) != fmt.Sprintf("%q", id) {
+		t.Fatalf("imported repeat: %s %v", receipt.Result, err)
+	}
+	jobCommand(t, e, command.Request{Op: command.Pause, First: id[:8]}, contract.PauseJobRequest{Reason: "hold"})
+	jobCommand(t, e, command.Request{Op: command.CancelKey}, map[string]string{"project": s.Project, "submission_key": s.SubmissionKey})
+	if err := e.data.Read(ctx, func(v *paged.View) error {
+		j, err := loadJob(v, id)
+		if err != nil || j.State != contract.StateCancelled {
+			t.Fatalf("migrated job: %v", err)
+		}
+		count := 0
+		if err := j.streamFiles(v, func(name string, f contract.FileRef) error {
+			if s.Files[name] != f {
+				t.Fatal("manifest changed")
+			}
+			count++
+			return nil
+		}); err != nil {
+			return err
+		}
+		if count != len(s.Files) {
+			t.Fatalf("%d migrated files", count)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCommandJobCustody(t *testing.T) {
+	for _, op := range []command.Op{command.Pause, command.Cancel} {
+		t.Run(fmt.Sprint(op), func(t *testing.T) {
+			e := newEnv(t)
+			id := e.submit(spec("busy")).ID
+			attempt := e.start("worker", "session")
+			if op == command.Cancel {
+				e.q.mu.Lock()
+				a := *e.q.attempts[store.AttemptID(attempt)]
+				e.q.mu.Unlock()
+				a.Kept = contract.FileManifest{}
+				for i := range 600 {
+					a.Kept[fmt.Sprintf("%04d/%s", i, strings.Repeat("x", 8192))] = ref(1)
+				}
+				if err := e.q.write(func(tx *store.Tx) error { return tx.PutAttempt(&a) }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			engine, _, _ := migrateCommands(t, e)
+			req := command.Request{Op: op, First: id[:8]}
+			var body any
+			switch op {
+			case command.Pause:
+				body = contract.PauseJobRequest{Reason: "hold", Yield: true, ConfirmRestart: true, Project: "p", IfAttempt: &attempt.Attempt}
+			}
+			reply, _ := jobCommand(t, engine, req, body)
+			if op == command.Cancel {
+				var ack contract.Cancellation
+				if err := json.Unmarshal(reply.Result, &ack); err != nil || ack.Release == nil || *ack.Release != "pending" {
+					t.Fatalf("cancel ack: %s", reply.Result)
+				}
+			}
+			if err := engine.data.Read(t.Context(), func(v *paged.View) error {
+				j, err := loadJob(v, id)
+				if err != nil || j.State != contract.StateStopping {
+					t.Fatalf("job: %+v %v", j, err)
+				}
+				var a store.PagedAttempt
+				ok, err := pagedRow(v, store.Attempts, store.AttemptID(attempt), &a)
+				if err != nil || !ok || !a.Live() || a.Stop == nil || (op == command.Cancel) != (a.Stop.Cause == contract.StopCancel) {
+					t.Fatalf("attempt: %+v %v", a, err)
+				}
+				if op == command.Cancel {
+					var last store.ManifestFile
+					if err := readJSON(v, paged.Key{Space: paged.Attempt, Owner: a.KeptRef, Ordinal: 600}, &last); err != nil || last.Ref != ref(1) {
+						t.Fatalf("lost retained files: %v", err)
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestCommandPieceCancellation(t *testing.T) {
+	ctx := t.Context()
+	source := newEnv(t)
+	split := spec("split")
+	split.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
+	split.Outputs = map[string]string{"out": "out"}
+	parent := source.submit(split)
+	consumer := spec("use")
+	consumer.After = &contract.PieceDependency{Job: parent.ID, Piece: "a", Outputs: map[string]string{"in": "out"}}
+	pieceConsumer := source.submit(consumer)
+	consumer.After = &contract.PieceDependency{Job: parent.ID, Outputs: map[string]string{"in": "a/out"}}
+	wholeConsumer := source.submit(consumer)
+	e, _, _ := migrateCommands(t, source)
+	for _, piece := range parent.FanOut.Children {
+		f := testChoices(e)
+		f.Clock = source.clock.Now().UnixNano()
+		in, raw := captureAdmin(t, command.Request{Op: command.Cancel, First: piece[:8]}, nil)
+		x, _, err := e.begin(ctx, in, bytes.NewReader(raw), f, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := finishCommand(t, x)
+		checkDecision(t, in, raw, got)
+		if err := x.publish(ctx, in, got); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := source.q.Cancel(ctx, piece); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.data.Read(ctx, func(v *paged.View) error {
+			for _, id := range []string{parent.ID, piece, pieceConsumer.ID, wholeConsumer.ID} {
+				j, err := loadJob(v, id)
+				if err != nil {
+					return err
+				}
+				actual, _ := json.Marshal(j.Job)
+				want, _ := json.Marshal(source.q.storedJob(id))
+				if !bytes.Equal(actual, want) {
+					t.Fatalf("piece cancellation: %s want %s", actual, want)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 }

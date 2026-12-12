@@ -58,8 +58,13 @@ const (
 	Log
 	Counter
 	Piece
-	Column // typed SQLite cells in logical source order
-	Lookup // secondary index entries referencing the indexed cells
+	Column   // typed SQLite cells in logical source order
+	Lookup   // secondary index entries referencing the indexed cells
+	JobSpec  // shared immutable job specifications by creation sequence
+	Manifest // ordered shared files and piece overlays
+	Output   // migrated job outputs indexed by name
+	Attempt  // migrated attempts and their retained file dictionaries
+	Work     // private traversal indexes removed before sealing
 )
 
 type Key struct {
@@ -536,7 +541,7 @@ func (b *Batch) same(id, candidate, size int64) (bool, error) {
 }
 
 func valid(k Key, attr int64) bool {
-	if k.Space < Configuration || k.Space > Lookup {
+	if k.Space < Configuration || k.Space > Work {
 		return false
 	}
 	if k.Space == Log {
@@ -581,4 +586,13 @@ func (b *Batch) Delete(k Key) error {
 	}
 	_, err := b.sql().ExecContext(b.ctx, "DELETE FROM facts WHERE gen=? AND k=?", b.id, k.bytes())
 	return b.fail(err)
+}
+
+// Ingress admits one decoder, including its staging and sort buffers.
+func (s *Store) Ingress(decode func() error) error {
+	if !s.reserve(ingress, poolSize, false) {
+		return ErrBusy
+	}
+	defer s.release(ingress, poolSize)
+	return decode()
 }

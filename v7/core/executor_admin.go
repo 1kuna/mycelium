@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -31,6 +32,11 @@ type adminInput struct {
 }
 
 func (a *adminInput) Write(p []byte) (int, error) {
+	if isSubmission(a.in.Op) {
+		fields := a.in.Lengths[0] + a.in.Lengths[command.RetryID]
+		a.raw = append(a.raw, p[:min(uint64(len(p)), fields-uint64(len(a.raw)))]...)
+		return len(p), nil
+	}
 	const budget = 32 * paged.PageSize
 	n := min(len(p), budget-len(a.raw))
 	if n < len(p) && (a.in.Op == command.SetSetting || len(bytes.Trim(p[n:], " \t\r\n")) != 0) {
@@ -55,7 +61,20 @@ type adminCommand struct {
 	event    command.Event
 }
 
-func decodeAdminV1(in command.Input, raw []byte) (*adminCommand, error) {
+func isSubmission(op command.Op) bool {
+	return op == command.Submit || op == command.SubmitNotify || op == command.QueueReplicas
+}
+
+func (a *adminCommand) close() {
+	if s, ok := a.value.(*submissionInput); ok {
+		s.close()
+	}
+}
+
+func decodeAdminV1(ctx context.Context, in command.Input, raw []byte, spool io.Reader) (*adminCommand, error) {
+	if isSubmission(in.Op) {
+		return decodeSubmission(ctx, in, raw, spool)
+	}
 	first := string(raw[:in.Lengths[0]])
 	second := string(raw[in.Lengths[0] : in.Lengths[0]+in.Lengths[1]])
 	body := raw[in.Lengths[0]+in.Lengths[1]+in.Lengths[2]+in.Lengths[3]:]
@@ -74,6 +93,44 @@ func decodeAdminV1(in command.Input, raw []byte) (*adminCommand, error) {
 	var method string
 	var canonical any
 	switch in.Op {
+	case command.Cancel:
+		a.key = first
+		method, canonical = "cancel", first
+	case command.CancelKey:
+		var key struct {
+			Project string `json:"project"`
+			Key     string `json:"submission_key"`
+		}
+		if err := decode(&key); err != nil {
+			return nil, err
+		}
+		if key.Project == "" || !keyPattern.MatchString(key.Key) {
+			return nil, command.ErrFormat
+		}
+		a.value = store.Submission{Project: key.Project, Key: key.Key}
+		method, canonical = "cancel-key", [2]string{key.Project, key.Key}
+	case command.Pause:
+		var r contract.PauseJobRequest
+		if err := decode(&r); err != nil {
+			return nil, err
+		}
+		a.key, a.value = first, r
+		method, canonical = "pause", struct {
+			ID      string
+			Request contract.PauseJobRequest
+		}{first, r}
+	case command.Resume:
+		var r contract.ResumeJobRequest
+		if err := decode(&r); err != nil {
+			return nil, err
+		}
+		a.key, a.value = first, r
+		method, canonical = "resume", struct {
+			ID      string
+			Request contract.ResumeJobRequest
+		}{first, r}
+	case command.ResolveOpened:
+		method, canonical = "resolve", in.Event
 	case command.SetSetting:
 		if _, err := settingChange(first, body); err != nil {
 			return nil, err
@@ -218,13 +275,20 @@ func writeRow(t *store.PagedTx, table, id string, value any, cols ...any) error 
 
 func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f command.Facts) (bool, error) {
 	switch a.op {
+	case command.Submit, command.SubmitNotify, command.QueueReplicas, command.Pause, command.Resume, command.Cancel, command.CancelKey, command.ResolveOpened:
+		return a.jobs(v, t, c, f)
 	case command.SetSetting:
 		return true, writeRow(t, store.Settings, a.key, a.value)
 	case command.SetParity, command.RemoveParity:
 		return true, writeRow(t, store.Parity, a.key, a.value)
 	case command.SetPolicy:
 		var old store.PolicyDoc
-		if _, err := pagedRow(v, store.Policies, a.key, &old); err != nil {
+		key, err := store.PagedData(v, store.Policies, a.key)
+		if err == nil {
+			if _, done, err := v.ReadMetadata(key, &c.Scan, "yaml", &old); err != nil || !done {
+				return false, err
+			}
+		} else if !errors.Is(err, paged.ErrMissing) {
 			return false, err
 		}
 		if old.Revision != a.value.(store.PolicyDoc).Revision-1 {
@@ -248,7 +312,8 @@ func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 	case command.AddExtension:
 		return a.register(v, t, c, f)
 	case command.RecordCompletionDelivery, command.RecordSubmissionDelivery:
-		return true, a.delivery(v, t, time.Unix(0, f.Clock).UTC())
+		err := a.delivery(v, t, c, time.Unix(0, f.Clock).UTC())
+		return c.Scan.Offset == 0, err
 	}
 	return false, command.ErrFormat
 }
@@ -307,7 +372,7 @@ func (a *adminCommand) register(v *paged.View, t *store.PagedTx, c *paged.Cursor
 // The event identifies the exact obligation and registration observed
 // before the POST. A replacement, retry or reused rowid makes it stale.
 // Phase 0 is success, 1..3 are local failures and 100..999 HTTP statuses.
-func (a *adminCommand) delivery(v *paged.View, t *store.PagedTx, now time.Time) error {
+func (a *adminCommand) delivery(v *paged.View, t *store.PagedTx, c *paged.Cursor, now time.Time) error {
 	event := a.event
 	submission := a.op == command.RecordSubmissionDelivery
 	table := store.CompletionDeliveries
@@ -350,14 +415,13 @@ func (a *adminCommand) delivery(v *paged.View, t *store.PagedTx, now time.Time) 
 			return err
 		}
 	}
-	var receiver contract.Receiver
-	if _, err := pagedRow(v, store.Receivers, target, &receiver); err != nil {
+	receiver, digest, done, err := scanReceiver(v, c, target)
+	if err != nil || !done {
 		return err
 	}
 	if !submission && receiver.Event == contract.EventSubmitted {
-		receiver = contract.Receiver{}
+		digest = ""
 	}
-	digest := receiver.Digest()
 	if event.Digest != deliveryBinding(id, data, target, finished, digest) || event.Attempt != uint64(d.Outcome.Failures)+1 {
 		return nil
 	}
@@ -409,4 +473,21 @@ func deliveryFailure(phase uint64) (string, error) {
 		return fmt.Sprintf("receiver_http_%d", phase), nil
 	}
 	return "", command.ErrFormat
+}
+
+func scanReceiver(v *paged.View, c *paged.Cursor, target string) (contract.Receiver, string, bool, error) {
+	var r contract.Receiver
+	key, err := store.PagedData(v, store.Receivers, target)
+	if errors.Is(err, paged.ErrMissing) {
+		return r, "", true, nil
+	}
+	if err != nil {
+		return r, "", false, err
+	}
+	h, done, err := v.ReadMetadata(key, &c.Scan, "url", &r)
+	if err != nil || !done {
+		return r, "", false, err
+	}
+	io.WriteString(h, "\x00"+r.Registration)
+	return r, hex.EncodeToString(h.Sum(nil)[:8]), true, nil
 }

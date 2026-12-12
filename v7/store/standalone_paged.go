@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
@@ -190,29 +191,26 @@ func PagedGet(v *paged.View, table, id string, dst io.Writer) (bool, error) {
 	return true, CopyColumn(v, table, row, "data", dst)
 }
 
+// PagedData locates a value without reading its payload.
+func PagedData(v *paged.View, table, id string) (paged.Key, error) {
+	row, err := findRow(v, table, "id", id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return paged.Key{}, paged.ErrMissing
+	}
+	return columnKey(table, row, 2), err
+}
+
 // MatchNext scans one registration in source rowid order. Leave After on
 // the prior row until the entire value has passed its digest check.
 func MatchNext(v *paged.View, table string, c *paged.Cursor, fields ...[2]string) (matches uint8, more bool, err error) {
-	first := columnKey(table, math.MinInt64, 0)
-	key := c.After
-	if key == (paged.Key{}) {
-		key = first
+	row, more, err := NextRow(v, table, c.After)
+	if err != nil || !more {
+		return 0, more, err
 	}
-	r, err := v.Seek(key)
-	if err == io.EOF || err == nil && (r.Space != first.Space || r.Owner != first.Owner) {
-		return 0, false, nil
-	}
-	if err != nil {
-		return 0, false, err
-	}
-	if r.Ordinal != 0 {
-		return 0, false, paged.ErrCorrupt
-	}
-	data := columnKey(table, int64(r.Seq^signBit), slices.Index(sourceColumns(table), "data"))
+	data := columnKey(table, row, slices.Index(sourceColumns(table), "data"))
 	matches, done, err := v.MatchStrings(data, &c.Scan, fields...)
 	if done {
-		c.After = r.Key
-		c.After.Ordinal = math.MaxUint64
+		c.After = AfterRow(table, row)
 	}
 	return matches, true, err
 }
@@ -430,4 +428,234 @@ func CopyPiece(v *paged.View, parent string, ordinal uint64, dst io.Writer) erro
 		return err
 	}
 	return v.Copy(paged.Key{Space: paged.Piece, Owner: uint64(row) ^ signBit, Seq: ordinal + 1}, dst)
+}
+
+// NextRow returns only an ordinal. Callers advance after consuming the
+// selected columns, including any partial value left by a prior step.
+func NextRow(v *paged.View, table string, after paged.Key) (int64, bool, error) {
+	first := columnKey(table, math.MinInt64, 0)
+	if after == (paged.Key{}) {
+		after = first
+	}
+	r, err := v.Seek(after)
+	if err == io.EOF || err == nil && (r.Space != first.Space || r.Owner != first.Owner) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	if r.Ordinal != 0 {
+		return 0, false, paged.ErrCorrupt
+	}
+	return int64(r.Seq ^ signBit), true, nil
+}
+
+func AfterRow(table string, row int64) paged.Key {
+	k := columnKey(table, row, 0)
+	k.Ordinal = math.MaxUint64
+	return k
+}
+
+func (t *PagedTx) Batch() *paged.Batch { return t.b }
+
+func (t *PagedTx) Ledger(job string, e contract.LedgerEntry) error {
+	raw, err := json.Marshal(ledgerRow{At: e.At, Attempt: e.Attempt, Machine: e.Machine, Session: e.Session, Kind: e.Kind, Reason: e.Reason, State: e.State})
+	if err != nil {
+		return err
+	}
+	_, err = t.Append(Ledger, int64(len(raw)), bytes.NewReader(raw), job)
+	return err
+}
+
+func (t *PagedTx) PutJob(j *Job, value any) error {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	return t.Put(Jobs, j.ID, int64(len(raw)), bytes.NewReader(raw), j.Spec.Project, int64(live(!j.State.Terminal())), nanos(j.FinishedAt))
+}
+
+func (t *PagedTx) PutCompletion(j *Job, out contract.WebhookOutcome) error {
+	var finished any
+	if j.State.Terminal() && j.FinishedAt != nil {
+		finished = webhookTimeKey(*j.FinishedAt)
+	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return err
+	}
+	return t.Put(CompletionDeliveries, j.ID, int64(len(raw)), bytes.NewReader(raw), j.Spec.Project+"/"+j.Notify, finished)
+}
+
+func RowNumber(after paged.Key) int64 { return int64(after.Seq ^ signBit) }
+func (t *PagedTx) Ordinal() uint64    { return uint64(t.ordinal) }
+
+// Keep the exact source cell for seal verification and old history. Build
+// a separate control projection while streaming the seed, so even the first
+// short cancellation never has to decode a legacy manifest in one step.
+// Positive source rowids occupy the upper half of the reference space.
+// New specs use the lower half (their signed queue sequence).
+type ManifestFile struct {
+	Name string
+	Ref  contract.FileRef
+}
+
+func indexControl(b *paged.Batch, key paged.Key, table string) error {
+	if key.Seq < signBit {
+		return paged.ErrBase
+	}
+	d := json.NewDecoder(b.View().Reader(key))
+	var compact bytes.Buffer
+	write := func(k paged.Key, value any) error {
+		data, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		return b.Put(k, 0, int64(len(data)), bytes.NewReader(data))
+	}
+	var object func(string) error
+	object = func(section string) error {
+		if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
+			return paged.ErrCorrupt
+		}
+		compact.WriteByte('{')
+		for first := true; d.More(); first = false {
+			tok, err := d.Token()
+			if err != nil {
+				return err
+			}
+			field := tok.(string)
+			if !first {
+				compact.WriteByte(',')
+			}
+			name, _ := json.Marshal(field)
+			compact.Write(name)
+			compact.WriteByte(':')
+			switch {
+			case section == Jobs && (field == "spec" || field == "checkpoint" || field == "dependency"):
+				if err := object(field); err != nil {
+					return err
+				}
+			case section == Attempts && field == "kept", section == Jobs && field == "outputs", section != Jobs && section != Attempts && field == "files":
+				tok, err := d.Token()
+				if err == nil && tok == nil {
+					compact.WriteString("null")
+					continue
+				}
+				if err != nil || tok != json.Delim('{') {
+					return paged.ErrCorrupt
+				}
+				for ordinal := uint64(1); d.More(); ordinal++ {
+					name, err := d.Token()
+					if err != nil {
+						return err
+					}
+					file := ManifestFile{Name: name.(string)}
+					if err := d.Decode(&file.Ref); err != nil {
+						return err
+					}
+					k := paged.Key{Space: paged.Manifest, Owner: key.Seq, Ordinal: ordinal}
+					switch section {
+					case Attempts:
+						k.Space = paged.Attempt
+					case "checkpoint":
+						k.Seq = 1
+					case "dependency":
+						k.Seq = 2
+					case Jobs:
+						k = OutputKey(key.Seq, file.Name)
+						k.Ordinal = ordinal
+					}
+					if err := write(k, file); err != nil {
+						return err
+					}
+				}
+				if _, err := d.Token(); err != nil {
+					return err
+				}
+				compact.WriteString("null")
+			default:
+				var raw json.RawMessage
+				if err := d.Decode(&raw); err != nil {
+					return err
+				}
+				compact.Write(raw)
+			}
+		}
+		compact.WriteByte('}')
+		_, err := d.Token()
+		return err
+	}
+	if err := object(table); err != nil {
+		return err
+	}
+	if d.Decode(new(any)) != io.EOF {
+		return paged.ErrCorrupt
+	}
+	if table == Attempts {
+		var a PagedAttempt
+		if err := json.Unmarshal(compact.Bytes(), &a); err != nil {
+			return err
+		}
+		a.KeptRef = key.Seq
+		return write(paged.Key{Space: paged.Attempt, Owner: key.Seq}, a)
+	}
+	var j Job
+	if err := json.Unmarshal(compact.Bytes(), &j); err != nil {
+		return err
+	}
+	k := paged.Key{Space: paged.JobSpec, Owner: key.Seq}
+	if err := write(k, j.Spec); err != nil {
+		return err
+	}
+	j.Spec = contract.Spec{}
+	k.Seq = 1
+	return write(k, j)
+}
+
+func OutputKey(owner uint64, name string) paged.Key {
+	sum := sha256.Sum256([]byte(name))
+	return paged.Key{Space: paged.Output, Owner: owner, Seq: binary.BigEndian.Uint64(sum[:8])}
+}
+
+// PagedAttempt keeps the retained dictionary immutable across stop orders.
+type PagedAttempt struct {
+	Attempt
+	KeptRef uint64 `json:"kept_ref,omitempty"`
+}
+
+// NextLiveAttempt walks the indexed live bit. History for released grants
+// can grow independently of the live set and consumes no command steps.
+func NextLiveAttempt(v *paged.View, after paged.Key) (paged.Key, paged.Key, error) {
+	one := binary.LittleEndian.AppendUint64(nil, 1)
+	first := lookupKey(columnKey(Attempts, math.MinInt64, 4), sha256.Sum256(one))
+	var r paged.Record
+	var err error
+	if after == (paged.Key{}) {
+		r, err = v.Seek(first)
+	} else {
+		r, err = v.Next(after)
+	}
+	if err != nil {
+		return paged.Key{}, paged.Key{}, err
+	}
+	if r.Space != first.Space || r.Owner != first.Owner || r.Seq != first.Seq {
+		return paged.Key{}, paged.Key{}, io.EOF
+	}
+	match := matchBytes{want: one}
+	if err := v.Copy(r.Key, &match); err != nil {
+		return paged.Key{}, paged.Key{}, err
+	}
+	if match.mismatch || len(match.want) != 0 || r.Attribute != int64(slices.Index(storageClasses, "integer")) {
+		return r.Key, paged.Key{}, nil
+	}
+	key := columnKey(Attempts, int64(r.Ordinal^signBit), 2)
+	data, err := v.Seek(key)
+	if err != nil || data.Key != key {
+		return paged.Key{}, paged.Key{}, errors.Join(err, paged.ErrCorrupt)
+	}
+	if data.Size > paged.PageSize {
+		key = paged.Key{Space: paged.Attempt, Owner: r.Ordinal}
+	}
+	return r.Key, key, nil
 }

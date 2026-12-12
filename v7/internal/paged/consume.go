@@ -87,6 +87,22 @@ func fragment(r *bufio.Reader) (string, bool, error) {
 	if len(p) == 0 {
 		return "", false, io.ErrUnexpectedEOF
 	}
+	end, last := stringPrefix(p)
+	if !last && (end == 0 || err != nil) {
+		return "", false, io.ErrUnexpectedEOF
+	}
+	quoted := make([]byte, end+2)
+	quoted[0], quoted[end+1] = '"', '"'
+	copy(quoted[1:], p[:end])
+	var text string
+	if err := json.Unmarshal(quoted, &text); err != nil {
+		return "", false, err
+	}
+	r.Discard(end)
+	return text, last, nil
+}
+
+func stringPrefix(p []byte) (int, bool) {
 	end := 0
 	last := false
 	for end < len(p) {
@@ -106,22 +122,24 @@ func fragment(r *bufio.Reader) (string, bool, error) {
 		width := 2
 		if p[end+1] == 'u' {
 			width = 6
+			if end+width <= len(p) && (p[end+2] == 'd' || p[end+2] == 'D') && bytes.IndexByte([]byte("89abAB"), p[end+3]) >= 0 {
+				if end+width >= len(p) {
+					break
+				}
+				if p[end+width] == '\\' {
+					if end+width+1 == len(p) {
+						break
+					}
+					if p[end+width+1] == 'u' {
+						width += 6
+					}
+				}
+			}
 		}
 		if end+width > len(p) {
 			break
 		}
 		end += width
 	}
-	if !last && (end == 0 || err != nil) {
-		return "", false, io.ErrUnexpectedEOF
-	}
-	quoted := make([]byte, end+2)
-	quoted[0], quoted[end+1] = '"', '"'
-	copy(quoted[1:], p[:end])
-	var text string
-	if err := json.Unmarshal(quoted, &text); err != nil {
-		return "", false, err
-	}
-	r.Discard(end)
-	return text, last, nil
+	return end, last
 }
