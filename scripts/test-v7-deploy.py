@@ -170,7 +170,7 @@ class MacJobPoolInstallTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             script, release, support, env = self.install_fixture(root)
-            support.mkdir()
+            support.mkdir(mode=0o755)
             roster = support / "job-pool"
             roster.write_text("1108937890\n1108937891\n")
             ledger = support / "job-retirements"
@@ -222,6 +222,7 @@ class MacJobPoolInstallTests(unittest.TestCase):
 import json
 import os
 import shutil
+import stat
 import sys
 from pathlib import Path
 
@@ -269,18 +270,21 @@ elif name == "find" and args[0] != "-x":
 elif name == "plutil":
     pending = json.loads(Path(args[-1]).read_text())["Pending"]
     print(("(any)" if pending is None else "dictionary") if args[0] == "-type" else pending["Replacement"])
+elif name == "stat":
+    if len(args) != 3 or args[:2] != ["-f", "%Lp"]:
+        sys.exit(2)
+    print(format(stat.S_IMODE(Path(args[2]).stat().st_mode), "o"))
 ''')
         tool.chmod(0o700)
         script = source.read_text()
-        for path in ("/usr/bin/codesign", "/usr/bin/id", "/usr/bin/dscl", "/usr/bin/dsimport",
-                     "/usr/bin/find", "/usr/bin/install", "/usr/sbin/chown", "/usr/sbin/dseditgroup"):
+        shims = ["/usr/bin/codesign", "/usr/bin/id", "/usr/bin/dscl", "/usr/bin/dsimport",
+                 "/usr/bin/find", "/usr/bin/install", "/usr/sbin/chown", "/usr/sbin/dseditgroup"]
+        if sys.platform != "darwin":
+            shims.extend(["/usr/bin/plutil", "/usr/bin/stat"])
+        for path in shims:
             shim = tools / Path(path).name
             shim.symlink_to(tool)
             script = script.replace(path, shlex.quote(str(shim)))
-        if not Path("/usr/bin/plutil").exists():
-            shim = tools / "plutil"
-            shim.symlink_to(tool)
-            script = script.replace("/usr/bin/plutil", shlex.quote(str(shim)))
         (tools / "uname").symlink_to(tool)
         script = (script.replace('"$EUID"', '"0"')
                   .replace("'/Library/Application Support/Mycelium'", shlex.quote(str(support)))
