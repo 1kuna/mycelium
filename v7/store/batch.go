@@ -16,6 +16,10 @@ import (
 type Operation struct {
 	ID     string
 	Digest [sha256.Size]byte
+	// A sequenced stream keeps only its latest receipt. The decision
+	// validates session succession before it can replace that receipt.
+	Session string `json:",omitempty"`
+	Round   uint64 `json:",omitempty"`
 }
 
 type Receipt struct {
@@ -110,10 +114,12 @@ func (d *DB) Prepare(op Operation, fn func(*Tx) ([]byte, error)) ([]byte, *Recei
 		return nil, nil, err
 	}
 	if found {
-		if existing.Operation != op {
+		if existing.Operation == op {
+			return nil, &existing, nil
+		}
+		if op.Round == 0 || existing.Round == 0 || op.Session == existing.Session && op.Round <= existing.Round {
 			return nil, nil, ErrOperationConflict
 		}
-		return nil, &existing, nil
 	}
 	b := writeBatch{Format: batchFormat, Schema: batchSchema, Base: d.seq}
 	t.batch = &b
@@ -289,7 +295,11 @@ func (r Receipt) save(tx *sql.Tx) error {
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec("INSERT INTO receipts(id,data) VALUES(?,?)", r.ID, raw)
+	stmt := "INSERT INTO receipts(id,data) VALUES(?,?)"
+	if r.Round != 0 {
+		stmt += " ON CONFLICT(id) DO UPDATE SET data=excluded.data"
+	}
+	_, err = tx.Exec(stmt, r.ID, raw)
 	return err
 }
 

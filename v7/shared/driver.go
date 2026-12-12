@@ -106,6 +106,9 @@ func (d *Driver) Close() error {
 	return d.closeErr
 }
 
+// Cluster identifies the replica group bound to both local databases.
+func (d *Driver) Cluster() string { return d.node.cfg.Cluster }
+
 // LeaderTerm is an admission hint. The owner rechecks it before each
 // barrier and proposal, including after a wait behind another decision.
 func (d *Driver) LeaderTerm() uint64 {

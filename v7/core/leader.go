@@ -63,7 +63,10 @@ func loadLeader(ctx context.Context, cfg Config, d *shared.Driver, term uint64) 
 			return err
 		}
 		l.applied = seq
-		return q.load(tx)
+		if err := q.load(tx); err != nil {
+			return err
+		}
+		return q.loadCheckins(tx)
 	}); err != nil {
 		return nil, err
 	}
@@ -134,6 +137,12 @@ func (l *Leader) read(ctx context.Context, fn func(*store.Tx) ([]byte, error)) (
 }
 
 func (l *Leader) write(ctx context.Context, priority shared.Priority, op store.Operation, decide func(decision) ([]byte, error)) (shared.Reply, error) {
+	return l.commit(ctx, priority, op, decide, nil)
+}
+
+// commit publishes volatile inputs alongside the installed rows, even
+// when the caller cancelled after proposal or only a receipt changed.
+func (l *Leader) commit(ctx context.Context, priority shared.Priority, op store.Operation, decide func(decision) ([]byte, error), publish func()) (shared.Reply, error) {
 	var pending *txn
 	return l.driver.Write(ctx, l.term, priority, op, func(tx *store.Tx) ([]byte, error) {
 		l.q.mu.Lock()
@@ -141,23 +150,26 @@ func (l *Leader) write(ctx context.Context, priority shared.Priority, op store.O
 		if err := l.checkImage(tx); err != nil {
 			return nil, err
 		}
-		var outcome []byte
-		staged, err := l.q.stage(func(w *txn) error {
-			d := decision{boundView(l.q, tx), func(change func(*txn) error) error { return change(w) }}
-			var err error
-			outcome, err = decide(d)
-			return err
-		})
-		if err != nil || staged == nil {
-			return outcome, err
+		change := func(fn func(*txn) error) error {
+			staged, err := l.q.stage(func(w *txn) error {
+				w.preparing = tx
+				return fn(w)
+			})
+			if err != nil || staged == nil {
+				return err
+			}
+			pending = staged
+			return staged.persist(tx)
 		}
-		pending = staged
-		return outcome, staged.persist(tx)
+		return decide(decision{boundView(l.q, tx), change})
 	}, func(seq uint64) {
 		l.q.mu.Lock()
 		defer l.q.mu.Unlock()
 		if pending != nil {
 			pending.install()
+		}
+		if publish != nil {
+			publish()
 		}
 		l.applied = seq
 	})
