@@ -1,0 +1,224 @@
+package store
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"time"
+	"unicode/utf8"
+)
+
+// Operation binds a retry identity to the bytes of a single request.
+type Operation struct {
+	ID     string
+	Digest [sha256.Size]byte
+}
+
+type Receipt struct {
+	Operation
+	Seq     uint64
+	Outcome []byte
+}
+
+var ErrOperationConflict = errors.New("store: operation ID reused for a different request")
+
+// Bump the schema version for changes to the table or column layout in
+// columns. A member must understand both versions before applying any row.
+const (
+	batchFormat = 1
+	batchSchema = 1
+)
+
+type writeBatch struct {
+	Format, Schema int
+	Base           uint64
+	At             int64 // Unix nanoseconds, assigned once by the writer
+	Receipt        Receipt
+	Effects        []effect
+	Counters       map[string]int64
+}
+
+// Compare with the durable base inside the transaction too. A second handle
+// can have a stale in-memory sequence after a different writer commits.
+func (d *DB) checkBase(tx *sql.Tx) error {
+	var seq uint64
+	if err := tx.QueryRow("SELECT coalesce((SELECT value FROM meta WHERE key='seq'),0)").Scan(&seq); err != nil {
+		return err
+	}
+	if seq != d.seq {
+		return fmt.Errorf("store: expected queue sequence %d, found %d", d.seq, seq)
+	}
+	return nil
+}
+
+// Explicit append IDs advance sqlite_sequence, even if every append is
+// deleted in this same batch. Check all high-water marks before publishing.
+func counters(tx *sql.Tx) (map[string]int64, error) {
+	rows, err := tx.Query("SELECT name, seq FROM sqlite_sequence")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]int64)
+	for rows.Next() {
+		var table string
+		var n int64
+		if err := rows.Scan(&table, &n); err != nil {
+			return nil, err
+		}
+		out[table] = n
+	}
+	return out, rows.Err()
+}
+
+// Prepare executes a decision with ordinary read-your-writes semantics and
+// rolls it back before returning the proposal. A retry returns its durable
+// receipt instead, without invoking fn or taking another sequence.
+func (d *DB) Prepare(op Operation, fn func(*Tx) ([]byte, error)) ([]byte, *Receipt, error) {
+	if op.ID == "" || !utf8.ValidString(op.ID) {
+		return nil, nil, errors.New("store: invalid operation ID")
+	}
+	d.wmu.Lock()
+	defer d.wmu.Unlock()
+	tx, err := d.w.Begin()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback()
+	if err := d.checkBase(tx); err != nil {
+		return nil, nil, err
+	}
+	var existing Receipt
+	t := &Tx{tx: tx, write: true}
+	found, err := t.Get("receipts", op.ID, &existing)
+	if err != nil {
+		return nil, nil, err
+	}
+	if found {
+		if existing.Operation != op {
+			return nil, nil, ErrOperationConflict
+		}
+		return nil, &existing, nil
+	}
+	b := writeBatch{Format: batchFormat, Schema: batchSchema, Base: d.seq}
+	t.batch = &b
+	outcome, err := fn(t)
+	if err != nil {
+		return nil, nil, err
+	}
+	b.Receipt = Receipt{Operation: op, Seq: d.seq + 1, Outcome: outcome}
+	at := d.clock.Now().UTC()
+	b.At = at.UnixNano()
+	if err := t.record(Commit{Seq: b.Receipt.Seq, At: at, Changes: t.changes}); err != nil {
+		return nil, nil, err
+	}
+	b.Counters, err = counters(tx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Rollback(); err != nil {
+		return nil, nil, err
+	}
+	data, err := b.encode()
+	return data, nil, err
+}
+
+func (b *writeBatch) encode() ([]byte, error) {
+	payload, err := json.Marshal(b)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(payload)
+	return append(sum[:], payload...), nil
+}
+
+func (b *writeBatch) decode(data []byte) error {
+	if len(data) <= sha256.Size {
+		return errors.New("store: short batch")
+	}
+	payload := data[sha256.Size:]
+	sum := sha256.Sum256(payload)
+	if !bytes.Equal(sum[:], data[:sha256.Size]) {
+		return errors.New("store: batch checksum mismatch")
+	}
+	if err := json.Unmarshal(payload, b); err != nil {
+		return err
+	}
+	if b.Format != batchFormat || b.Schema != batchSchema || b.Receipt.ID == "" || b.Receipt.Seq != b.Base+1 {
+		return errors.New("store: invalid batch header")
+	}
+	return nil
+}
+
+// ApplyBatch installs an ordered decision, including the receipt and event
+// rows. The caller must establish commit before calling this on a member.
+func (d *DB) ApplyBatch(data []byte) (Receipt, error) {
+	var b writeBatch
+	if err := b.decode(data); err != nil {
+		return Receipt{}, err
+	}
+	d.wmu.Lock()
+	defer d.wmu.Unlock()
+	if b.Base != d.seq {
+		return Receipt{}, fmt.Errorf("store: batch base %d, have %d", b.Base, d.seq)
+	}
+	tx, err := d.w.Begin()
+	if err != nil {
+		return Receipt{}, err
+	}
+	defer tx.Rollback()
+	if err := d.checkBase(tx); err != nil {
+		return Receipt{}, err
+	}
+	for _, e := range b.Effects {
+		if err := e.apply(tx); err != nil {
+			return Receipt{}, err
+		}
+	}
+	if err := b.verify(tx); err != nil {
+		return Receipt{}, err
+	}
+	raw, err := json.Marshal(b.Receipt)
+	if err != nil {
+		return Receipt{}, err
+	}
+	if _, err := tx.Exec("INSERT INTO receipts(id,data) VALUES(?,?)", b.Receipt.ID, raw); err != nil {
+		return Receipt{}, err
+	}
+	c := Commit{Seq: b.Receipt.Seq, At: time.Unix(0, b.At).UTC()}
+	rows, err := tx.Query("SELECT seq, at, tbl, id, op, data FROM changes WHERE seq=? ORDER BY n", c.Seq)
+	if err != nil {
+		return Receipt{}, err
+	}
+	events, err := readChanges(rows, 1)
+	if err != nil {
+		return Receipt{}, err
+	}
+	if len(events) != 0 {
+		c.Changes = events[0].Changes
+	}
+	if err := tx.Commit(); err != nil {
+		return Receipt{}, err
+	}
+	d.publish(c)
+	return b.Receipt, nil
+}
+
+func (b *writeBatch) verify(tx *sql.Tx) error {
+	var seq uint64
+	if err := tx.QueryRow("SELECT value FROM meta WHERE key='seq'").Scan(&seq); err != nil {
+		return err
+	}
+	actual, err := counters(tx)
+	if err != nil {
+		return err
+	}
+	if seq != b.Receipt.Seq || !maps.Equal(actual, b.Counters) {
+		return errors.New("store: replayed sequence or append counters diverged")
+	}
+	return nil
+}
