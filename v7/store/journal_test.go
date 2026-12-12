@@ -28,6 +28,16 @@ func startJournal(t *testing.T, d *DB) *Journal {
 	return j
 }
 
+func pinTestSeed(t *testing.T, d *DB, id, path string) error {
+	t.Helper()
+	dir, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	return d.pinSeed(id, path, dir)
+}
+
 func TestJournalSeed(t *testing.T) {
 	now := time.Unix(1000, 0).UTC()
 	root := t.TempDir()
@@ -36,7 +46,7 @@ func TestJournalSeed(t *testing.T) {
 	if _, err := (&Journal{db: d}).BackupSeed(t.Context(), copyPath); !errors.Is(err, errJournalOwner) {
 		t.Fatal("published an unjournaled seed")
 	}
-	if err := d.pinSeed("unowned", copyPath); err == nil {
+	if err := pinTestSeed(t, d, "unowned", copyPath); err == nil {
 		t.Fatal("pinned without a journal")
 	}
 	if _, err := d.Write(func(tx *Tx) error {
@@ -182,7 +192,7 @@ func checkJournalCrash(t *testing.T, mode string, now time.Time, crash int) {
 	path := filepath.Join(t.TempDir(), "queue.db")
 	d := batchDB(t, path, now)
 	startJournal(t, d)
-	if err := d.pinSeed("crash", path+".seed"); err != nil {
+	if err := pinTestSeed(t, d, "crash", path+".seed"); err != nil {
 		t.Fatal(err)
 	}
 	for want, point := range []string{"before", "after"} {
@@ -222,7 +232,7 @@ func TestJournalBackupWhileWriting(t *testing.T) {
 	}
 	startJournal(t, d)
 	path := filepath.Join(root, "seed.db")
-	if err := d.pinSeed("copy", path); err != nil {
+	if err := pinTestSeed(t, d, "copy", path); err != nil {
 		t.Fatal(err)
 	}
 	steps := 0
@@ -356,10 +366,17 @@ func TestIncompleteSeedInventory(t *testing.T) {
 	j := startJournal(t, d)
 	// Two pre-link crashes. The first pin sorts before the unavailable
 	// directory so an eager release would lose history on partial failure.
-	if err := d.pinSeed("first", filepath.Join(root, "seed.db")); err != nil {
+	if err := pinTestSeed(t, d, "first", filepath.Join(root, "seed.db")); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.pinSeed("second", filepath.Join(root, "offline", "seed.db")); err != nil {
+	offline := filepath.Join(root, "offline")
+	if err := os.Mkdir(offline, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := pinTestSeed(t, d, "second", filepath.Join(offline, "seed.db")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(offline); err != nil {
 		t.Fatal(err)
 	}
 	if err := j.Close(); err != nil {
@@ -457,6 +474,18 @@ func TestSeedParentSync(t *testing.T) {
 	if err := j.Close(); err != nil {
 		t.Fatal(err)
 	}
+	// Replacing the parent with an ordinary empty directory keeps the
+	// canonical path identical, even though the linked seed survived.
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.StartJournal(); err == nil {
+		t.Fatal("retired a surviving link through a replacement directory")
+	}
+	check(false)
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Rename(dir+".offline", dir); err != nil {
 		t.Fatal(err)
 	}
@@ -528,6 +557,46 @@ func TestExpiredLinkReplacement(t *testing.T) {
 	}
 	if data, err := os.ReadFile(path); err != nil || string(data) != "replacement" {
 		t.Fatalf("expiry removed a replacement: %v", err)
+	}
+}
+
+func TestExpiredLinkUsesRegisteredDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows may deny renaming an open directory")
+	}
+	dir := filepath.Join(t.TempDir(), "parent")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := root.WriteFile("staged", []byte("expired"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Link("staged", "seed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dir, dir+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "seed")
+	if err := os.WriteFile(path, []byte("live"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := discardExpiredLink(root, "staged", "seed"); err != nil {
+		t.Fatalf("cleanup lost the registered directory: %v", err)
+	}
+	if _, err := root.Stat("seed"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("original expired link survived: %v", err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "live" {
+		t.Fatalf("cleanup disturbed the new parent: %v", err)
 	}
 }
 

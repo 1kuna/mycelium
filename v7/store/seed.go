@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"mycelium/v7/localfs"
 
@@ -36,7 +37,15 @@ func seedPath(path string) (string, error) {
 // OpenSeed opens an existing marked copy without running schema changes
 // or independent migrations. Its sequence is the starting cursor for replay.
 func OpenSeed(path string) (*DB, error) {
-	return open(path, nil, migrationSeed)
+	d, err := open(path, nil, migrationSeed)
+	if err != nil {
+		return nil, err
+	}
+	if _, _, err := inspectSeed(context.Background(), d.r); err != nil {
+		d.Close()
+		return nil, err
+	}
+	return d, nil
 }
 
 // BackupSeed takes an online backup on the reader pool without holding the
@@ -65,13 +74,22 @@ func (j *Journal) backupSeed(ctx context.Context, path string, link func(string,
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
-	dir, err := os.MkdirTemp(filepath.Dir(path), ".queue-seed-")
+	root, err := os.OpenRoot(filepath.Dir(path))
 	if err != nil {
 		return "", err
 	}
-	defer os.RemoveAll(dir)
+	defer root.Close()
 	id := rand.Text()
-	if err := d.pinSeed(id, path); err != nil {
+	dir := ".queue-seed-" + id
+	if err := root.Mkdir(dir, 0700); err != nil {
+		return "", err
+	}
+	// A failed restore may leave somebody else's file in the private
+	// directory. Only remove the file we created and the empty directory.
+	defer root.Remove(dir)
+	staged := filepath.Join(dir, "seed.db")
+	defer root.Remove(staged)
+	if err := d.pinSeed(id, path, root); err != nil {
 		return "", err
 	}
 	published := false
@@ -80,42 +98,59 @@ func (j *Journal) backupSeed(ctx context.Context, path string, link func(string,
 			err = errors.Join(err, d.movePin(id, nil))
 		}
 	}()
-	staged := filepath.Join(dir, "seed.db")
-	if err := d.copySeed(ctx, id, staged, nil); err != nil {
+	stagePath := filepath.Join(filepath.Dir(path), staged)
+	if err := d.copySeed(ctx, id, stagePath, nil); err != nil {
 		return "", err
 	}
-	if err := os.Chmod(staged, 0600); err != nil {
+	if err := root.Chmod(staged, 0600); err != nil {
 		return "", err
 	}
-	if err := link(staged, path); err != nil {
+	if err := link(stagePath, path); err != nil {
 		return "", err
 	}
 	published = true
 	err = d.confirmSeed(id, path)
 	if errors.Is(err, errPublicationExpired) {
-		err = errors.Join(err, discardExpiredLink(staged, path))
+		err = errors.Join(err, discardExpiredLink(root, staged, filepath.Base(path)))
 	}
 	return id, err
 }
 
 // Only undo our own failed publication. A sync error leaves the link and
 // live pin for recovery, and a completed seed is never replaced on retry.
-func discardExpiredLink(staged, path string) error {
-	original, err := os.Lstat(staged)
+func discardExpiredLink(root *os.Root, staged, name string) error {
+	original, err := root.Lstat(staged)
 	if err != nil {
 		return err
 	}
-	current, err := os.Lstat(path)
+	// A root pins the parent but a leaf can still be exchanged between
+	// stat and remove. Capture it in our private directory before checking.
+	captured := staged + ".expired"
+	if err := root.Rename(name, captured); err != nil {
+		return err
+	}
+	current, err := root.Lstat(captured)
 	if err != nil {
 		return err
 	}
 	if !os.SameFile(original, current) {
-		return errors.New("store: expired seed destination changed")
+		// Never overwrite a concurrent replacement. On conflict the captured
+		// file stays in staging for recovery.
+		if err := root.Link(captured, name); err != nil {
+			return fmt.Errorf("store: restore changed seed destination: %w", err)
+		}
 	}
-	if err := os.Remove(path); err != nil {
+	if err := root.Remove(captured); err != nil {
 		return err
 	}
-	return localfs.SyncParent(path)
+	if runtime.GOOS == "windows" {
+		return nil // Windows has no directory fsync (see localfs.SyncParent).
+	}
+	parent, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	return errors.Join(parent.Sync(), parent.Close())
 }
 
 // A link may survive a crash even if the owner never returned its pin.
@@ -148,23 +183,21 @@ func (d *DB) recoverSeeds() error {
 	}
 	var orphans []string
 	for _, id := range pins {
-		var path string
+		var path, directory string
 		var published bool
-		if err := d.r.QueryRow("SELECT path,published FROM migration_seeds WHERE id=?", id).Scan(&path, &published); err != nil {
+		if err := d.r.QueryRow("SELECT path,directory,published FROM migration_seeds WHERE id=?", id).Scan(&path, &directory, &published); err != nil {
 			return fmt.Errorf("store: missing seed inventory: %w", err)
-		}
-		resolved, err := seedPath(path)
-		if err != nil {
-			return err
-		}
-		if resolved != path {
-			return errors.New("store: seed directory redirected")
 		}
 		// Resolve just this registered name in its open directory. A lost
 		// parent is an inventory failure, never evidence of a missing link.
 		dir, err := os.OpenRoot(filepath.Dir(path))
 		if err != nil {
 			return err
+		}
+		actualDir, err := seedDirectoryID(dir)
+		if err != nil || actualDir != directory {
+			dir.Close()
+			return errors.Join(errors.New("store: seed directory redirected"), err)
 		}
 		info, err := dir.Lstat(filepath.Base(path))
 		if closeErr := dir.Close(); closeErr != nil {
@@ -240,6 +273,10 @@ func (d *DB) copySeed(ctx context.Context, id, path string, afterStep func() err
 	if err != nil {
 		return err
 	}
+	source, err := queueDigest(ctx, tx)
+	if err != nil {
+		return err
+	}
 	if err := tx.Rollback(); err != nil {
 		return err
 	}
@@ -270,14 +307,23 @@ func (d *DB) copySeed(ctx context.Context, id, path string, afterStep func() err
 	}
 	// This table belongs only to the staged copy. Commit it in the main
 	// file before the link makes the seed visible to the next coordinator.
-	if _, err := copy.ExecContext(ctx, "CREATE TABLE seed_pin(singleton INTEGER PRIMARY KEY CHECK(singleton=1), pin TEXT NOT NULL CHECK(pin<>''))"); err != nil {
+	if _, err := copy.ExecContext(ctx, `CREATE TABLE seed_pin(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+		pin TEXT NOT NULL CHECK(pin<>''), checksum BLOB NOT NULL)`); err != nil {
 		return err
 	}
-	if _, err := copy.ExecContext(ctx, "INSERT INTO seed_pin VALUES(1,?)", id); err != nil {
+	sum := source.rolling.withPin(id)
+	if _, err := copy.ExecContext(ctx, "INSERT INTO seed_pin VALUES(1,?,?)", id, sum[:]); err != nil {
 		return err
 	}
 	if _, err := copy.ExecContext(ctx, fmt.Sprintf("PRAGMA application_id=%d", seedAppID)); err != nil {
 		return err
+	}
+	pin, staged, err := inspectSeed(ctx, copy)
+	if err != nil {
+		return err
+	}
+	if pin != id || staged.ordered != source.ordered {
+		return errors.New("store: backup differs from source snapshot")
 	}
 	if err := copy.Close(); err != nil {
 		return err
@@ -296,8 +342,15 @@ func SeedPin(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	var pin string
-	err = seed.QueryRow(`SELECT pin FROM seed_pin WHERE singleton=1
-		AND (SELECT application_id FROM pragma_application_id)=?`, seedAppID).Scan(&pin)
+	pin, _, err := inspectSeed(context.Background(), seed)
 	return pin, errors.Join(err, seed.Close())
+}
+
+func inspectSeed(ctx context.Context, db *sql.DB) (string, seedDigest, error) {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return "", seedDigest{}, err
+	}
+	defer tx.Rollback()
+	return verifySeed(ctx, tx)
 }
