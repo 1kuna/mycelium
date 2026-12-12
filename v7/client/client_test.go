@@ -33,6 +33,24 @@ func testClient(t *testing.T, h http.Handler) *Client {
 	return c
 }
 
+func TestReplicatedRoundRateLimit(t *testing.T) {
+	var calls atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc(contract.RouteCheckin, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			fmt.Fprint(w, `{"error":"busy","code":"too_busy"}`)
+			return
+		}
+		fmt.Fprint(w, `{}`)
+	})
+	_, err := testClient(t, mux).Checkin(t.Context(), contract.Checkin{Round: 1})
+	var api *contract.APIError
+	if !errors.As(err, &api) || api.Status != http.StatusTooManyRequests || calls.Load() != 1 {
+		t.Fatalf("client retried capacity without the worker: %v, calls %d", err, calls.Load())
+	}
+}
+
 func TestWorkerCheckinReplyWithAdditiveFields(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc(contract.RouteCheckin, func(w http.ResponseWriter, r *http.Request) {

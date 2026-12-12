@@ -112,11 +112,18 @@ func (l *Leader) Checkin(ctx context.Context, request contract.Checkin) (contrac
 	if err := ctx.Err(); err != nil {
 		return contract.CheckinReply{}, err
 	}
+	// The retry flag describes this delivery. Hash the original inventory
+	// so a lost reply still matches its receipt, even across an election.
+	retry := request.Retry
+	request.Retry = false
 	op, c, err := ownRequest(ctx, "checkin", request)
 	if err != nil {
 		return contract.CheckinReply{}, err
 	}
 	op.ID, op.Session, op.Round = checkinPrefix+c.Machine, c.Session, c.Round
+	if retry {
+		c.Sample.MemoryStale = true
+	}
 	q := l.q
 	arrived := q.noteRound(c)
 	var reply contract.CheckinReply

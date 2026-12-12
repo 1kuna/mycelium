@@ -109,7 +109,9 @@ func (c *Client) worker(ctx context.Context, path string, in, out any) error {
 	if err != nil {
 		return err
 	}
-	return c.do(ctx, request{method: http.MethodPost, path: path, body: body}, out)
+	// Only the worker can mark a retried inventory stale, including after a 429.
+	checkin, _ := in.(contract.Checkin)
+	return c.do(ctx, request{method: http.MethodPost, path: path, body: body, singleAttempt: checkin.Round != 0}, out)
 }
 
 func (c *Client) Checkin(ctx context.Context, in contract.Checkin) (contract.CheckinReply, error) {

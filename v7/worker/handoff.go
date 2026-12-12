@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
@@ -16,10 +17,11 @@ import (
 // crosses a restart. Once its session is confirmed a successor can name
 // that session directly, regardless of later replies lost in transit.
 type workerRounds struct {
-	number    uint64
-	highest   uint64
-	confirmed uint64
-	pending   *contract.Checkin
+	number     uint64
+	highest    uint64
+	confirmed  uint64
+	pending    *contract.Checkin
+	freshUntil time.Time
 }
 
 type handoff struct {
@@ -66,7 +68,7 @@ func (w *worker) saveHandoff(session string, pending *contract.Checkin) error {
 	if err != nil {
 		return err
 	}
-	return replaceFile(w.handoffPath(), data, true)
+	return replaceFile(w.handoffPath(), data, w.syncFile)
 }
 
 func (w *worker) initLedger(dir string) (string, error) {
@@ -86,7 +88,7 @@ func (w *worker) initLedger(dir string) (string, error) {
 		w.ledger = w.session
 	}
 	// Also persist a ledger inherited from a standalone installation.
-	return predecessor, replaceFile(filepath.Join(dir, ledgerName), []byte(w.ledger), w.cfg.Cluster != "")
+	return predecessor, replaceFile(filepath.Join(dir, ledgerName), []byte(w.ledger), w.syncFile)
 }
 
 func (w *worker) nextCheckin(ctx context.Context) (contract.Checkin, error) {
@@ -102,7 +104,9 @@ func (w *worker) nextCheckin(ctx context.Context) (contract.Checkin, error) {
 		}
 	}
 	if w.rounds.pending != nil {
-		return *w.rounds.pending, nil
+		retry := *w.rounds.pending
+		retry.Retry = true
+		return retry, nil
 	}
 	if c.LedgerComplete && len(w.legacyReleases) > 0 {
 		probe, cancel := context.WithTimeout(ctx, w.currentPeriod())
@@ -130,6 +134,10 @@ func (w *worker) nextCheckin(ctx context.Context) (contract.Checkin, error) {
 	}
 	w.rounds.pending = &frozen
 	w.rounds.number = c.Round
+	if !c.Sample.MemoryStale && w.clock.Now().After(w.rounds.freshUntil) {
+		// The first intent write itself can outlast the capacity sample.
+		frozen.Retry = true
+	}
 	return frozen, nil
 }
 

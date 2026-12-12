@@ -202,7 +202,7 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 			if present {
 				q.tryRecover(w, a, r)
 			} else if c.Ledger == "" || c.LedgerComplete || a.Unsent {
-				if d := q.unreported(w, a, &envMachine); d != nil {
+				if d := q.unreported(w, a, &envMachine); d != nil && !(d.Action == contract.ActStart && c.Round != 0 && c.Sample.MemoryStale) {
 					reply.Directives = append(reply.Directives, *d)
 				}
 			}

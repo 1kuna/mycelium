@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -136,7 +137,9 @@ func TestReplicatedHandoff(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			original := packet(t, api.sent)
+			wantRetry := api.sent
+			wantRetry.Retry = true
+			original := packet(t, wantRetry)
 			h.crash()
 			h.bootReplicated(api)
 			third := h.w.session
@@ -194,7 +197,9 @@ func TestReplicatedRoundRetry(t *testing.T) {
 	h, api := replicatedWorker(t)
 	api.drop = 1
 	h.w.cycle(h.ctx)
-	want := packet(t, api.last())
+	wantRetry := api.last()
+	wantRetry.Retry = true
+	want := packet(t, wantRetry)
 	h.clock.Advance(time.Minute)
 	api.edit = func(r *contract.CheckinReply) {
 		r.Binding.Replayed = true
@@ -223,6 +228,45 @@ func TestReplicatedRoundRetry(t *testing.T) {
 	api.term++
 	h.cycle()
 	h.expectBound(true)
+}
+
+func TestReplicatedRetryBeforeCommit(t *testing.T) {
+	h, api := replicatedWorker(t)
+	h.prober.set(func(s *contract.Sample) {
+		s.Pools = []contract.Pool{{Name: "ram", FreeBytes: 8 << 30}}
+	})
+	api.offline = true
+	h.cycle()
+	if api.sent.Sample.MemoryStale || api.sent.Retry {
+		t.Fatal("first request did not carry fresh capacity")
+	}
+	h.clock.Advance(time.Minute)
+	h.prober.set(func(s *contract.Sample) {
+		s.Pools = []contract.Pool{{Name: "ram", FreeBytes: 0}}
+	})
+	api.offline = false
+	// The first delivery never reached the queue. Even a non-replayed
+	// response carrying a start must not release it against that sample.
+	api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	if c := api.last(); !c.Retry || c.Round != 1 {
+		t.Fatal("uncommitted retry did not mark old capacity stale")
+	}
+	if !h.gone(ref1)() {
+		t.Fatal("started from a non-replayed retry after losing capacity")
+	}
+	h.cycle()
+	if c := api.last(); c.Retry || c.Round != 2 || c.Sample.Pools[0].FreeBytes != 0 {
+		t.Fatal("next inventory did not report the memory loss")
+	}
+	api.edit = func(r *contract.CheckinReply) {
+		h.clock.Advance(time.Minute)
+		r.Directives = []contract.Directive{start(ref1)}
+	}
+	h.cycle()
+	if !h.gone(ref1)() {
+		t.Fatal("started after the outstanding sample expired")
+	}
 }
 
 func TestReplicatedHandoffIdentity(t *testing.T) {
@@ -384,4 +428,72 @@ func TestReplicatedResultAndRelease(t *testing.T) {
 			t.Fatal("missed the replayed release acknowledgement")
 		}
 	})
+}
+
+func TestReplicatedHeartbeatDuringSync(t *testing.T) {
+	for _, stage := range []string{"result", "rebind"} {
+		t.Run(stage, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h, api := replicatedWorker(t)
+				api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+				h.cycle()
+				synctest.Wait()
+				proc := h.runner.proc(0)
+				if stage == "rebind" {
+					h.runner.adopt[ref1] = proc
+					h.crash()
+					h.bootReplicated(api)
+				}
+
+				entered, resume := make(chan struct{}), make(chan struct{})
+				release := sync.OnceFunc(func() { close(resume) })
+				defer release()
+				path := recordPath(h.root, ref1) + ".tmp"
+				block := sync.OnceFunc(func() {
+					close(entered)
+					<-resume
+				})
+				h.w.syncFile = func(f *os.File) error {
+					if f.Name() == path {
+						block()
+					}
+					return f.Sync()
+				}
+
+				if stage == "result" {
+					proc.exit(contract.Exit{})
+				} else {
+					go h.cycle()
+				}
+				<-entered
+				if !h.w.mu.TryLock() {
+					t.Fatal("journal sync held the worker lock")
+				}
+				h.w.mu.Unlock()
+				if stage == "rebind" {
+					// The exit races the outstanding session write. Neither
+					// record may overwrite the other with its old snapshot.
+					proc.exit(contract.Exit{})
+					h.clock.Advance(firstPeriod)
+				}
+				synctest.Wait()
+				before := len(api.checkins)
+				h.cycle()
+				if len(api.checkins) != before+1 || len(api.last().Attempts) != 1 {
+					t.Fatal("stalled journal prevented a custody heartbeat")
+				}
+				if _, ok := api.result(); ok {
+					t.Fatal("published the exit during a stalled journal write")
+				}
+				release()
+				synctest.Wait()
+				h.cycle()
+				synctest.Wait()
+				recs, err := readRecords(h.root)
+				if err != nil || len(recs) != 1 || recs[0].Session != h.w.session || recs[0].Result == nil {
+					t.Fatalf("journal lost the session or result after sync: %v", err)
+				}
+			})
+		})
+	}
 }

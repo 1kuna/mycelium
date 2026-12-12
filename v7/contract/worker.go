@@ -25,6 +25,7 @@ const (
 // Checkin is POST /api/workers/checkin, sent every Period and on any change.
 type Checkin struct {
 	Round           uint64          `json:"round,omitempty"`            // replicated queue, increasing within this session
+	Retry           bool            `json:"retry,omitempty"`            // retransmission of the same round, capacity is stale
 	Machine         string          `json:"machine"`                    // stable host ID
 	Session         string          `json:"session"`                    // new on every worker process start
 	PreviousSession string          `json:"previous_session,omitempty"` // set after a restart that adopted attempts
