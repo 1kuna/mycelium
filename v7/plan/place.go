@@ -325,7 +325,7 @@ func (p *pass) replicaOpening(r *route) bool {
 	}
 	ended := endedBy(r.start)
 	_, fits := r.m.fit(r, func(h *holder) bool {
-		return h.a != nil && !h.a.StartedAt.IsZero() && ended(h)
+		return h.a != nil && !h.a.Launching && !h.a.StartedAt.IsZero() && ended(h)
 	})
 	return fits
 }

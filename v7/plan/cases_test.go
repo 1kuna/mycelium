@@ -137,6 +137,15 @@ func TestReplicaWaitBoundsRestartOnlyBackfill(t *testing.T) {
 			t.Fatalf("holder has %v left: %+v", remaining, p)
 		}
 	}
+	// The grant is ten minutes old, but the wall timer starts after launch.
+	holder.WallTime = 15 * time.Minute
+	holder.Running.StartedAt = t0.Add(-10 * time.Minute)
+	holder.Running.Launching = true
+	m.Running[0] = *holder.Running
+	p := planChecked(t, snapshot([]contract.MachineView{m}, holder, batch, replica))
+	if len(p.Stops) != 0 || len(p.Fences) != 0 || startOf(p, batch.ID) == nil {
+		t.Fatalf("launching holder blocked backfill: %+v", p)
+	}
 }
 
 func TestSharedPreparationDoesNotSpendRetryOnFailedHost(t *testing.T) {
