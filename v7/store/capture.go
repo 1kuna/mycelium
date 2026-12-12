@@ -182,8 +182,10 @@ func (c *journalCapture) finish(t *Tx, commit Commit) error {
 		}
 	}
 	if c.left < 0 {
+		// The coordinator reclaims parts through the retirement floor in
+		// bounded steps. Charge the partial payload until then.
 		if c.written > 0 {
-			if _, err := c.tx.Exec("DELETE FROM migration_parts WHERE seq=?", c.seq); err != nil {
+			if _, err := c.tx.Exec("UPDATE migration_budget SET retained=retained+?", c.written); err != nil {
 				return err
 			}
 		}

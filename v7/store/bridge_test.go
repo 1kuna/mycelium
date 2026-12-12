@@ -162,8 +162,9 @@ func TestBridgeMixedJournal(t *testing.T) {
 }
 
 func TestBridgeExpiry(t *testing.T) {
+	const limit = 6 * journalPartBytes
 	d := batchDB(t, filepath.Join(t.TempDir(), "db"), time.Unix(100, 0))
-	j, err := d.StartJournalWithLimit(2 * journalPartBytes)
+	j, err := d.StartJournalWithLimit(limit)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +174,7 @@ func TestBridgeExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer seed.Close()
-	write := func(tx *Tx) error { return tx.Put(Settings, "large", strings.Repeat("x", journalPartBytes*2)) }
+	write := func(tx *Tx) error { return tx.Put(Settings, "large", strings.Repeat("x", limit)) }
 	if _, err := d.w.Exec("CREATE TEMP TRIGGER stop BEFORE DELETE ON migration_pins BEGIN SELECT RAISE(ABORT,'interrupted expiry'); END"); err != nil {
 		t.Fatal(err)
 	}
@@ -186,11 +187,26 @@ func TestBridgeExpiry(t *testing.T) {
 	if _, err := d.w.Exec("DROP TRIGGER stop"); err != nil {
 		t.Fatal(err)
 	}
+	checkJournalBytes(t, d, 0)
+	if _, err := d.w.Exec(`CREATE TEMP TRIGGER no_reclaim BEFORE DELETE ON migration_parts
+		BEGIN SELECT RAISE(ABORT,'queue writer reclaimed journal parts'); END`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := d.Write(write); err != nil {
 		t.Fatal(err)
 	}
 	if err := j.ReplayNext(context.Background(), seed); !errors.Is(err, errPublicationExpired) || seed.Seq() != 0 {
 		t.Fatalf("expired seed advanced: %v", err)
+	}
+	if got := checkJournalBytes(t, d, limit); got <= 4*journalPartBytes {
+		t.Fatalf("expected more than one reclaim step, retained %d bytes", got)
+	}
+	if _, err := d.w.Exec("DROP TRIGGER no_reclaim"); err != nil {
+		t.Fatal(err)
+	}
+	// Reclaim the partial sequence at the floor without another write.
+	if err := d.reclaimJournal(); err != nil {
+		t.Fatal(err)
 	}
 	checkJournalBytes(t, d, 0)
 }
