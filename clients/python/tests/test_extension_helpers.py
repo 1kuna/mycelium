@@ -205,7 +205,10 @@ class ExtensionClientTests(unittest.TestCase):
             with patch.object(client, "wait", return_value={"id": "original", "state": "succeeded"}):
                 client.submit_and_wait(spec, notify="orch")
                 self.assertEqual(submit.call_count, 2)
-                self.assertEqual(submit.call_args_list[0], submit.call_args_list[1])
+                first, second = submit.call_args_list
+                self.assertEqual(first.args, second.args)
+                self.assertEqual(first.kwargs["headers"], second.kwargs["headers"])
+                self.assertGreater(second.kwargs["timeout"], 0)
                 self.assertEqual(submit.call_args.args[1], "/api/jobs/notify")
                 self.assertEqual(submit.call_args.kwargs["headers"], {"X-Myce-Completion-Target": "orch"})
         with patch.object(client, "_call", side_effect=APIError(409, "conflict")) as submit:

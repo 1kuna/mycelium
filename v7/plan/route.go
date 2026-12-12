@@ -125,20 +125,32 @@ func expectedRun(j *contract.JobView, e contract.Estimate) time.Duration {
 	return e.Duration
 }
 
-// routes evaluates every variant of a job on every machine.
 func (p *pass) routes(j *job) []*route {
+	routes := p.placementRoutes(j)
+	if j.v.YieldTo != "" {
+		p.honorYield(routes, p.jobs[j.v.YieldTo])
+	}
+	return routes
+}
+
+// Only real placement needs a forecast. Openings and advice ask whether
+// a route can start now, including all higher-ranked fences.
+func (p *pass) placementRoutes(j *job) []*route {
 	out := make([]*route, 0, len(p.machines)*len(j.v.Variants))
 	for _, m := range p.machines {
 		for vi := range j.v.Variants {
-			out = append(out, p.evaluate(j, vi, m))
+			r := p.routeNow(j, vi, m)
+			if r.open() && !r.fits {
+				p.forecast(r)
+			}
+			out = append(out, r)
 		}
 	}
 	return out
 }
 
-func (p *pass) evaluate(j *job, vi int, m *machine) *route {
-	v := &j.v.Variants[vi]
-	return p.evaluateVariant(j, vi, m, v, p.estimate(j, vi, m))
+func (p *pass) routeNow(j *job, vi int, m *machine) *route {
+	return p.variantNow(j, vi, m, &j.v.Variants[vi], p.estimate(j, vi, m))
 }
 
 func (r *route) sizeHost() {
@@ -154,9 +166,23 @@ func (r *route) sizeHost() {
 	r.guestRAM = lane.RAMPool
 }
 
-func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate) *route {
-	selected := v.ForInventory(m.v.Inventory)
-	v = &selected
+func (p *pass) variantNow(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate) *route {
+	r := p.eligibleRoute(j, vi, m, v, e)
+	if !r.open() {
+		return r
+	}
+	if cards, ok := m.fit(r, nil); ok {
+		r.fits, r.devices, r.start, r.known = true, cards, p.now, true
+		r.fence, r.backfill = p.fenceOf(r, nil)
+	}
+	return r
+}
+
+func (p *pass) eligibleRoute(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate) *route {
+	if v.Environment != nil || len(v.SidecarEnvironments) != 0 {
+		selected := v.ForInventory(m.v.Inventory)
+		v = &selected
+	}
 	r := &route{j: j, m: m, vi: vi, v: v, est: e, jobSlot: m.usesDarwinJobSlot(j, v)}
 	if r.ruled = ruleOut(j.v, v, m); r.ruled != "" {
 		return r
@@ -171,7 +197,7 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 		}
 	case r.guestRAM != "" && m.pools[r.guestRAM] != nil && r.host > m.pools[r.guestRAM].ceil:
 		r.ruled = "too little guest memory for its expected peak"
-	case r.cores > float64(m.v.Inventory.LogicalCPUs):
+	case r.cores > cpuCapacity(m.v):
 		r.ruled = "too few cores"
 	case r.scratch > m.diskCeil:
 		r.ruled = "too little disk above the floor"
@@ -179,9 +205,16 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 	if r.ruled != "" {
 		return r
 	}
+	// A temporary block must not hide a permanent device mismatch.
+	if v.Cards > 0 {
+		if r.ruled = r.sizeDevices(); r.ruled != "" {
+			return r
+		}
+	}
 	if until := j.v.EnvironmentHeadroomUntil[m.v.ID]; p.now.Before(until) {
-		reason := p.reason(contract.ReasonPreparing, m.v.ID, &until, "waiting for headroom to prepare the environment")
-		reason.Clears, reason.Next = "the environment retry delay elapses", "Mycelium can retry preparation"
+		reason := p.reason(contract.ReasonRetrying, m.v.ID, &until, "the worker could not prepare or launch the job")
+		reason.Clears = "the worker's retry delay expires"
+		reason.Next = "Mycelium retries automatically on an eligible worker"
 		r.block = &reason
 		return r
 	}
@@ -193,9 +226,6 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 	}
 	r.missing = v.MissingBeforeGrant(j.v.Ephemeral, m.v, m.v.Ready)
 	if v.Cards > 0 {
-		if r.ruled = r.sizeDevices(); r.ruled != "" {
-			return r
-		}
 		var off string
 		live := 0
 		for _, d := range r.cands {
@@ -240,15 +270,23 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 		return r
 	}
 	r.prepare = !contract.Prepared(*v, m.v.Ready)
-	var g gone // what has released by the route's start
-	if cards, ok := m.fit(r, nil); ok {
-		r.fits, r.devices, r.start, r.known = true, cards, p.now, true
-	} else if r.start, r.devices, g, r.known = p.earliest(r); !r.known {
-		nonInteractive := func(h *holder) bool { return !h.unconfirmedCustody() && !p.immovableInteractive(r, h) }
+	return r
+}
+
+func (p *pass) releasable(r *route) gone {
+	return func(h *holder) bool { return !h.unconfirmedCustody() && !p.immovableInteractive(r, h) }
+}
+
+// forecast finds the first opening for a route that lacks room now.
+func (p *pass) forecast(r *route) {
+	m := r.m
+	var g gone
+	if r.start, r.devices, g, r.known = p.earliest(r); !r.known {
+		nonInteractive := p.releasable(r)
 		cards, reach := m.fit(r, nonInteractive)
 		if !reach {
 			if r.block = p.custodyBlock(r, nonInteractive); r.block != nil {
-				return r
+				return
 			}
 			by := p.soon(m)
 			detail := short(r)
@@ -266,12 +304,11 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 			b := p.reason(contract.ReasonWaitingForRoom, m.v.ID, &by, detail)
 			b.Clears, b.Next = "a fresh reading shows enough room", "wait for a capacity change"
 			r.block = &b
-			return r
+			return
 		}
 		r.devices, g = cards, nonInteractive
 	}
 	r.fence, r.backfill = p.fenceOf(r, g)
-	return r
 }
 
 // custodyBlock names the reservations a route needs released by their
@@ -500,10 +537,6 @@ func StaticFit(j *contract.JobView, v *contract.Variant, mv *contract.MachineVie
 			ram = min(ram, pool.CapacityBytes-min(pool.CapacityBytes, pool.ReserveBytes))
 		}
 	}
-	cores := float64(mv.Inventory.LogicalCPUs)
-	if mv.Role == "interactive" && mv.Inventory.SliceCores > 0 {
-		cores = min(cores, mv.Inventory.SliceCores)
-	}
 	var findings []string
 	if host > ram {
 		scope := "RAM"
@@ -513,7 +546,7 @@ func StaticFit(j *contract.JobView, v *contract.Variant, mv *contract.MachineVie
 		findings = append(findings, fmt.Sprintf("needs %s %s, exceeds %s after reserve; lower the declared memory or add a larger target",
 			gib(clampBytes(host)), scope, gib(clampBytes(ram))))
 	}
-	if float64(max(v.MinCPUCores, v.CPUCores)) > cores {
+	if float64(max(v.MinCPUCores, v.CPUCores)) > cpuCapacity(mv) {
 		findings = append(findings, "too few cores")
 	}
 	if slices.ContainsFunc(mv.Sample.Disk, func(vol contract.DiskVolume) bool {

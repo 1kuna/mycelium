@@ -22,10 +22,10 @@ run the client suite.
 Full runs the Go suite under the race detector, the Python client suite and
 the reusable CI listener tests. Run it once per release batch.
 
-On Mycelium workers, gates and the Go test profile use the supplied `GOCACHE`
-directly. The worker's disk sweep reclaims idle build objects when it needs
-space. Local gates and the Go test profile share Go's configured build cache
-and take turns under a filesystem lock. They trim allocated cache objects to
+On Mycelium workers, gates and the Go test profile put the Go build cache and
+compiler scratch in `MYCE_SCRATCH_DIR`. The worker owns that directory for the
+life of the attempt. Local gates and the Go test profile share Go's configured
+build cache under a filesystem lock. They trim allocated cache objects to
 15 GiB before each run and again on normal exit. The next startup trim covers
 objects left by an interrupted run.
 
@@ -89,9 +89,19 @@ worker journeys, including the pinned job reply schemas.
 
 ### Fleet gates
 
-Commit first. `scripts/gate-fleet-quick.sh [BASE]` runs quick on Linux and
-Darwin workers. Run full on a worker with
-`myce run --entry mycelium-gate-full-OS-ARCH --out DIR`. On failure,
+Commit first. On a development machine that sends gates to the fleet, set
+`git config --local mycelium.gate linux` once for the checkout and its
+worktrees. Both `scripts/gate.sh quick [BASE]` and `scripts/gate.sh full`
+then run on a Linux worker of either architecture. Quick computes its package
+selection locally. Commit adapter changes before running either gate.
+The command streams the run and requires the verified `gate-result.txt`
+for the requested mode. Expired or missing results fail the gate.
+Use `MYCE_GATE=native` for a single native run, or set the Git option to
+`native` to restore local checks. Worker jobs always run their gates in place.
+
+`scripts/gate-fleet-quick.sh [BASE]` runs quick on Linux and Darwin workers.
+Run full explicitly with `myce run --entry mycelium-gate-full-linux --out DIR`
+or `myce run --entry mycelium-gate-full-darwin-arm64 --out DIR`. On failure,
 `myce result JOB --attempt N --out DIR` returns `kept/gate-failures.txt`.
 For ad-hoc tests, use
 `myce run --entry mycelium-go-test -- -race ./v7/scenario -run '^TestRestart$'`.
@@ -105,8 +115,9 @@ full gate before a release batch. For deployment, use the
 
 ### Local merge proof
 
-Under [MY-41](DECISIONS.md#my-41), merge when quick plus the change's targeted
-tests pass; no review or per-PR full gate. Fix breakage forward. Just before
+Under the [merge rules](DECISIONS.md#my-41), merge when quick, the change's
+targeted tests and required checks pass. Safety-critical changes also need
+an independent review of the final head (MY-77). Just before
 merging, `scripts/gate-merge-check.sh` checks that the branch doesn't revert
 newer main changes (`--allow-reverts` for an intended revert) and that the
 would-be merge builds and vets.
