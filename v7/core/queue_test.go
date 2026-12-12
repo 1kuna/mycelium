@@ -217,6 +217,49 @@ func TestCancelResolvesOnlyAnExactOrUniqueJob(t *testing.T) {
 	}
 }
 
+func TestPreparedCancelPublishesOnlyAfterApply(t *testing.T) {
+	e := newEnv(t)
+	job := e.submit(spec("run"))
+	ref := e.start("m1", "s1")
+	id := store.AttemptID(ref)
+	q := e.q
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	base, revision := q.db.Seq(), q.jobs[job.ID].Revision
+	w, err := q.stage(func(w *txn) error {
+		q.cancel(w, w.job(job.ID), "cancel requested")
+		return nil
+	})
+	if err != nil || w == nil {
+		t.Fatalf("stage cancellation: %v", err)
+	}
+	op := store.Operation{ID: "cancel"}
+	batch, existing, err := q.db.Prepare(op, func(tx *store.Tx) ([]byte, error) {
+		return []byte("pending"), w.persist(tx)
+	})
+	if err != nil || existing != nil {
+		t.Fatalf("prepare cancellation: %v, existing %v", err, existing)
+	}
+	if q.db.Seq() != base || q.storedJob(job.ID).CancelledAt != nil ||
+		q.jobs[job.ID].CancelledAt != nil || q.jobs[job.ID].Revision != revision || q.attempts[id].Stop != nil {
+		t.Fatal("prepared cancellation escaped rollback")
+	}
+	receipt, err := q.db.ApplyBatch(batch)
+	if err != nil || receipt.Operation != op || receipt.Seq != base+1 || string(receipt.Outcome) != "pending" {
+		t.Fatalf("apply cancellation: %+v %v", receipt, err)
+	}
+	if q.jobs[job.ID].CancelledAt != nil || q.attempts[id].Stop != nil {
+		t.Fatal("store replay modified live queue memory")
+	}
+	w.install()
+	stored, live := q.storedJob(job.ID), q.jobs[job.ID]
+	if stored.CancelledAt == nil || live.CancelledAt == nil || !stored.CancelledAt.Equal(*live.CancelledAt) ||
+		stored.Revision != revision+1 || live.Revision != stored.Revision || q.attempts[id].Stop == nil ||
+		q.attempts[id].Stop.Cause != contract.StopCancel {
+		t.Fatal("installed cancellation differs from the committed decision")
+	}
+}
+
 func TestCancelRunningStaysPendingUntilExactRelease(t *testing.T) {
 	e := newEnv(t)
 	s := spec("sleep", "100")
