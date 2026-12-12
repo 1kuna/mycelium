@@ -28,6 +28,16 @@ func (v *View) Seek(key Key) (Record, error) {
 	return r, err
 }
 
+// Last finds the greatest rowid in a table without walking earlier rows.
+func (v *View) Last(space Space, owner uint64) (Record, error) {
+	first := Key{Space: space, Owner: owner}
+	last := Key{Space: space, Owner: owner, Seq: ^uint64(0), Ordinal: ^uint64(0)}
+	row := v.store.db.QueryRowContext(v.ctx, `SELECT k,attr,object,size,digest FROM facts LEFT JOIN objects ON object=id
+		WHERE gen=? AND k BETWEEN ? AND ? ORDER BY k DESC LIMIT 1`, v.gen.id, first.bytes(), last.bytes())
+	r, _, err := scan(row)
+	return r, err
+}
+
 // Freeze excludes publication through the seal transaction. Recheck the
 // actual projection file and directory again at the pin retirement point.
 func (s *Store) Freeze(ctx context.Context, fn func(*View, func() error) error) error {
