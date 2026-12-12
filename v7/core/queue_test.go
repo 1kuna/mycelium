@@ -921,11 +921,39 @@ func TestDarwinJobAccountReleasedBeforeResultUploadCompletes(t *testing.T) {
 	}
 	exit := contract.AttemptReport{Ref: start.Ref, Phase: contract.PhaseExited, Started: true, StartedAt: &t0}
 	quarantine := []contract.AttemptRef{start.Ref}
+	inv.DarwinJobRetirement.Fault = contract.DarwinDeletionFault
 	checkin(quarantine, exit)
 	e.tick()
 	if got := find(checkin(quarantine, exit), contract.ActStart); got != nil {
 		t.Fatalf("second job was offered a quarantined account: %+v", got)
 	}
+	hold := e.job(second.ID).Hold
+	if hold == nil || hold.Owner != contract.OwnerOperator || hold.By != nil || !strings.Contains(hold.Next, "privacy") {
+		t.Errorf("expected an operator hold without an estimated recovery: %+v", hold)
+	}
+	wait, err := e.q.Wait(e.ctx, contract.WaitRequest{IDs: []string{second.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(wait.Jobs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var row contract.Job
+	if err := json.Unmarshal(raw, &row); err != nil || row.Hold == nil || row.Hold.Owner != contract.OwnerOperator ||
+		row.Hold.By != nil || row.Hold.Scope != "mac" || !strings.Contains(row.Hold.Detail, "deletion") ||
+		!strings.Contains(row.Hold.Next, "privacy") || row.Reason != row.Hold.Kind {
+		t.Errorf("batch wait lost the repair hold: %s (%v)", raw, err)
+	}
+	view, err := e.q.View(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if headline := api.Status(view, nil).Detail; !strings.HasPrefix(headline, "attention:") ||
+		!strings.Contains(headline, "deletion") || !strings.Contains(headline, "privacy") {
+		t.Errorf("fleet status missed operator action: %s", headline)
+	}
+	inv.DarwinJobRetirement.Fault = ""
 	checkin(nil, exit)
 	e.tick()
 	got := find(checkin(nil, exit), contract.ActStart)

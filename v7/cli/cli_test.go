@@ -196,6 +196,34 @@ func runCLI(t *testing.T, url, stdin string, args ...string) (string, string, in
 	return out.String(), errOut.String(), code
 }
 
+func TestWaitAndAttachedRunShowAccountRepair(t *testing.T) {
+	for _, args := range [][]string{{"wait", jobID}, {"run", "--wait", "--", "true"}} {
+		t.Run(args[0], func(t *testing.T) {
+			f, _ := newFake(t)
+			f.add(contract.Job{ID: jobID, State: contract.StateQueued})
+			var calls atomic.Int64
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/wait" {
+					f.ServeHTTP(w, r)
+					return
+				}
+				row := contract.Job{ID: jobID, State: contract.StateSucceeded, Revision: 2}
+				if calls.Add(1) == 1 {
+					row.State, row.Revision, row.Reason = contract.StateQueued, 1, "darwin_job_cleanup"
+					row.Hold = &contract.Hold{Kind: row.Reason, Owner: contract.OwnerOperator, Scope: "mac",
+						Reason: "account deletion failed", Next: "check the worker log"}
+				}
+				send(w, map[string]any{"jobs": []contract.Job{row}})
+			}))
+			defer srv.Close()
+			_, diagnostic, code := runCLI(t, srv.URL, "", args...)
+			if code != 0 || !strings.Contains(diagnostic, "account deletion failed") || !strings.Contains(diagnostic, "check the worker log") {
+				t.Fatalf("exit %d: %s", code, diagnostic)
+			}
+		})
+	}
+}
+
 func TestWaitStallIsNotAJobFailure(t *testing.T) {
 	var calls atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

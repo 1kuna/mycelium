@@ -341,6 +341,15 @@ class ExtensionClientTests(unittest.TestCase):
                 cancel.assert_not_called()
                 self.assertEqual(job["state"], "queued")
 
+    def test_wait_timeout_shows_operator_hold(self):
+        client = Client(token="fixture")
+        client._clock = Clock()
+        job = {"id": "12345678abcdef", "state": "queued", "reason": "darwin_job_cleanup",
+               "hold": {"reason": "account deletion failed", "next": "check the worker log"}}
+        with patch.object(client, "_wait_batch", side_effect=pending_long_poll(client._clock, job)):
+            with self.assertRaisesRegex(TimeoutError, "account deletion failed.*check the worker log"):
+                client.wait(job["id"], timeout=.05)
+
     def test_wait_timeout_for_running_job_does_not_claim_waiting_for_hypha(self):
         client = Client(token="fixture")
         job = {"id": "12345678abcdef", "state": "running"}

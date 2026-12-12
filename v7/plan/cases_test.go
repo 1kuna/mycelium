@@ -1344,7 +1344,8 @@ func TestDarwinJobSlotsAreSharedByPlainAttemptsOnly(t *testing.T) {
 	if startOf(p, a.ID) == nil || startOf(p, b.ID) != nil || startOf(p, sandboxed.ID) == nil {
 		t.Fatalf("the fixed account pool should admit one plain job and the sandboxed job: %+v", p.Starts)
 	}
-	if reason := p.Reasons[b.ID]; !strings.Contains(reason.Detail, "job accounts are in use") {
+	if reason := p.Reasons[b.ID]; !strings.Contains(reason.Detail, "job accounts are in use") ||
+		reason.Owner != contract.OwnerMycelium || reason.By == nil {
 		t.Fatalf("waiting job has wrong reason: %+v", reason)
 	}
 	if len(p.Capacity) != 0 {
@@ -1376,7 +1377,8 @@ func TestDarwinJobSlotsAreSharedByPlainAttemptsOnly(t *testing.T) {
 	if startOf(p, b.ID) != nil || startOf(p, sandboxed.ID) == nil {
 		t.Fatalf("a quarantined account should hold only the plain job: %+v", p.Starts)
 	}
-	if reason := p.Reasons[b.ID]; !strings.Contains(reason.Detail, "1 of 1") || !strings.Contains(reason.Next, "worker log") {
+	if reason := p.Reasons[b.ID]; !strings.Contains(reason.Detail, "1 of 1") || !strings.Contains(reason.Next, "worker log") ||
+		reason.Owner != contract.OwnerOperator || reason.By != nil {
 		t.Fatalf("missing cleanup diagnosis for a worker without a retirement fault: %+v", reason)
 	}
 	if len(p.Capacity) != 1 || p.Capacity[0].Job != b.ID || p.Capacity[0].Cause != "darwin_job_cleanup" {
