@@ -2,7 +2,6 @@ package core
 
 import (
 	"cmp"
-	"errors"
 	"fmt"
 	"strings"
 
@@ -11,10 +10,6 @@ import (
 )
 
 func validateReplicas(s contract.Spec, preflight error) error {
-	var refusal *contract.APIError
-	if errors.As(preflight, &refusal) && refusal.Code == contract.CodeNoQualifiedTarget {
-		return noRoom(0, refusal.Message)
-	}
 	if preflight != nil {
 		return preflight
 	}

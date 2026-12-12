@@ -81,6 +81,59 @@ func TestReplicaAdmission(t *testing.T) {
 	}
 }
 
+func TestReplicaAdmissionUsesLearnedPeak(t *testing.T) {
+	f := newFleet(t, xpuHost)
+	m := f.machine("xpu-a")
+	seed := replicaSpec("seed")
+	seed.FanOut = nil
+	first := f.submit(seed)
+	f.until("first run starts", m.runsAny(first.ID))
+	a := m.attempt(first.ID)
+	if err := f.c.Complete(f.ctx, contract.AttemptResult{
+		Ref: a.ref, Machine: m.id, Session: m.session, StartedAt: a.began,
+		Released: true, Success: true, Outcome: contract.OutcomeAccepted, Outputs: contract.FileManifest{},
+		Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 4 * gib, Clean: true}, "card": {Bytes: 8 * gib, Clean: true}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.phase = contract.PhaseExited
+	s := replicaSpec("pool")
+	s.Needs.MemoryGB = 32 // Larger than either card, but superseded by the measurement.
+	status, body := f.call("POST", "/api/jobs/replicas", s)
+	var parent contract.Job
+	if status != 200 || json.Unmarshal(body, &parent) != nil || parent.FanOut == nil || len(parent.FanOut.Children) != 2 {
+		t.Fatalf("submit %d %s", status, body)
+	}
+	for _, id := range parent.FanOut.Children {
+		f.until("measured replica starts", m.runsAny(id))
+		l := m.attempt(id).launch
+		if len(l.Devices) != 1 || l.Expected[l.Devices[0]] != 8*gib {
+			t.Fatalf("replica devices %v, charges %v", l.Devices, l.Expected)
+		}
+	}
+}
+
+func TestReplicaRefusalDiscardsStop(t *testing.T) {
+	f := newFleet(t, xpuHost)
+	m := f.machine("xpu-a")
+	holder := f.submit(xpuJob("holder", "experiment", ""))
+	f.until("experiment holds one card", m.runsAny(holder.ID))
+	f.step()
+	s := replicaSpec("pool")
+	status, body := f.call("POST", "/api/jobs/replicas", s)
+	var refusal contract.APIError
+	if status != 409 || json.Unmarshal(body, &refusal) != nil || refusal.Available == nil || *refusal.Available != 1 {
+		t.Fatalf("capacity response %d %s", status, body)
+	}
+	f.step()
+	if m.stopped(holder.ID) != nil || f.state(holder.ID) != contract.StateRunning {
+		t.Fatal("refused replicas displaced the experiment")
+	}
+	// The same fan-out with normal queued admission needs to stop the holder.
+	f.submit(s)
+	f.until("normal placement preempts the experiment", func() bool { return m.stopped(holder.ID) != nil })
+}
+
 func TestReplicaAdmissionConcurrent(t *testing.T) {
 	f := newFleet(t, xpuHost)
 	outcomes := make(chan error, 2)

@@ -68,7 +68,9 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 		variants, variantsErr = q.cfg.Variants(spec, ext)
 	}
 	var feasibleErr error
-	if foldErr == nil && specErr == nil && extErr == nil && variantsErr == nil && len(variants) > 0 {
+	// Replica admission checks placement under the commit lock with learned
+	// peaks. A static check here would reject jobs on first-run hints alone.
+	if !r.Replicas && foldErr == nil && specErr == nil && extErr == nil && variantsErr == nil && len(variants) > 0 {
 		q.mu.Lock()
 		feasibleErr = q.checkFeasible(spec, variants)
 		q.mu.Unlock()
