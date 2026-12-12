@@ -33,6 +33,10 @@ func validateConfig(id store.ReplicaID, conf pb.ConfState) error {
 	if err := id.Validate(); err != nil {
 		return err
 	}
+	return validateMembership(id.Member, conf)
+}
+
+func validateMembership(member uint64, conf pb.ConfState) error {
 	if len(conf.Voters) != 3 || len(conf.Learners) > maxMembers-3 ||
 		len(conf.VotersOutgoing)+len(conf.LearnersNext) != 0 || conf.AutoLeave {
 		return errors.New("shared: invalid initial configuration")
@@ -46,7 +50,7 @@ func validateConfig(id store.ReplicaID, conf pb.ConfState) error {
 			seen[peer] = true
 		}
 	}
-	if !seen[id.Member] {
+	if member != 0 && !seen[member] {
 		return errors.New("shared: local member absent")
 	}
 	return nil

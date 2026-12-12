@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -269,17 +268,17 @@ func startTrial(t *testing.T) *trialCluster {
 		defer sockets[id].Close()
 	}
 	cluster := c.id
+	if err := shared.Seal(journal, cluster, conf, strings.NewReader(cluster)); err != nil {
+		t.Fatal(err)
+	}
 	for _, member := range conf.Voters {
 		dir := t.TempDir()
 		paths := memberfs.Paths{Log: filepath.Join(dir, "log.db"), Queue: filepath.Join(dir, "queue.db")}
 		if _, err := journal.BackupSeed(t.Context(), paths); err != nil {
 			t.Fatal(err)
 		}
-		id := store.ReplicaID{Cluster: cluster, Member: member, Generation: rand.Text(), Manifest: sha256.Sum256([]byte(cluster)), SealedSeq: source.Seq()}
-		if err := journal.BindReplica(paths, id); err != nil {
-			t.Fatal(err)
-		}
-		if err := shared.Bootstrap(paths, id, conf); err != nil {
+		id, err := shared.Provision(journal, paths, cluster, member, conf, strings.NewReader(cluster))
+		if err != nil {
 			t.Fatal(err)
 		}
 		config, err := json.Marshal(voterBoot{Root: root, Dir: dir, ID: id, Peers: c.peers})

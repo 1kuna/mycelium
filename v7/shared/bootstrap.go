@@ -17,9 +17,9 @@ import (
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
-// Bootstrap creates one new member's log. All members must be provisioned
+// bootstrapLog creates one new member's log. All members must be provisioned
 // from the same manifest. A partial creation cannot be mistaken for a join.
-func Bootstrap(paths memberfs.Paths, id store.ReplicaID, conf pb.ConfState) error {
+func bootstrapLog(paths memberfs.Paths, id store.ReplicaID, conf pb.ConfState) error {
 	return bootstrap(paths, id, conf, (*os.File).Sync)
 }
 

@@ -1,10 +1,8 @@
 package core
 
 import (
-	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,8 +11,10 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/memberfs"
+	"mycelium/v7/shared"
 	"mycelium/v7/store"
 
+	pb "go.etcd.io/raft/v3/raftpb"
 	"modernc.org/sqlite"
 )
 
@@ -160,6 +160,10 @@ func TestRehearsalCopy(t *testing.T) {
 	}
 	duration := time.Since(begin)
 	seal := db.Seq()
+	conf := pb.ConfState{Voters: []uint64{1, 2, 3}}
+	if err := shared.Seal(journal, "copy", conf, strings.NewReader("copy")); err != nil {
+		t.Fatal(err)
+	}
 	var totalBytes, retained int64
 	for i, copy := range copies {
 		info, err := os.Stat(copy.paths.Queue)
@@ -190,10 +194,7 @@ func TestRehearsalCopy(t *testing.T) {
 		if err := seed.Close(); err != nil {
 			t.Fatal(err)
 		}
-		id := store.ReplicaID{Cluster: "copy", Member: uint64(i + 1), Generation: fmt.Sprint(i + 1),
-			Manifest: sha256.Sum256([]byte("copy")), SealedSeq: seal}
-		// Bind compares the complete caught-up image with the sealed source.
-		if err := journal.BindReplica(copy.paths, id); err != nil {
+		if _, err := shared.Provision(journal, copy.paths, "copy", uint64(i+1), conf, strings.NewReader("copy")); err != nil {
 			t.Fatal(err)
 		}
 		t.Logf("copy=%d bytes=%d seconds=%.3f MiB/s=%.2f replayed=%d", i+1, info.Size(), copy.duration.Seconds(), float64(info.Size())/(1<<20)/copy.duration.Seconds(), seal-base)

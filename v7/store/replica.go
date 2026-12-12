@@ -48,7 +48,7 @@ type Position struct {
 
 // Keep the seed application ID so standalone startup stays fenced. Check
 // the binding inside every unindexed replay too: an already-open seed
-// handle must lose write access as soon as BindReplica commits.
+// handle must lose write access as soon as provisioning commits.
 func checkSeed(q interface{ QueryRow(string, ...any) *sql.Row }) error {
 	var bound bool
 	if err := q.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='raft_applied')").Scan(&bound); err != nil {
@@ -60,13 +60,8 @@ func checkSeed(q interface{ QueryRow(string, ...any) *sql.Row }) error {
 	return nil
 }
 
-// BindReplica converts a confirmed seed to one member at index 1, term 1.
-// The coordinator must already have sealed the source and verified the manifest.
-func (j *Journal) BindReplica(paths memberfs.Paths, id ReplicaID) error {
-	return j.bindReplica(paths, id, openSeedAt, (*sql.Tx).Commit)
-}
-
-func (j *Journal) bindReplica(paths memberfs.Paths, id ReplicaID, openSeed func(*os.Root, string) (*DB, error), commit func(*sql.Tx) error) error {
+func (j *Journal) bindReplica(paths memberfs.Paths, id ReplicaID, digest func([32]byte) [32]byte,
+	openSeed func(*os.Root, string) (*DB, error), commit func(*sql.Tx) error) error {
 	j.db.migration.Lock()
 	defer j.db.migration.Unlock()
 	if j.db.owner != j {
@@ -99,7 +94,7 @@ func (j *Journal) bindReplica(paths memberfs.Paths, id ReplicaID, openSeed func(
 	}
 	defer d.Close()
 	if d.seq != id.SealedSeq {
-		return errors.New("store: seed is at the wrong sequence")
+		return provisionHold(fmt.Errorf("%w: seed is at the wrong sequence", ErrManifest))
 	}
 	tx, err := d.w.Begin()
 	if err != nil {
@@ -114,13 +109,16 @@ func (j *Journal) bindReplica(paths memberfs.Paths, id ReplicaID, openSeed func(
 	if err != nil {
 		return err
 	}
+	if digest(seed.ordered) != id.Manifest {
+		return provisionHold(ErrManifest)
+	}
 	if err := j.db.Read(func(t *Tx) error {
 		source, err := queueDigest(ctx, t.tx)
 		if err != nil {
 			return err
 		}
 		if source.ordered != seed.ordered {
-			return errors.New("store: seed differs from sealed source")
+			return provisionHold(fmt.Errorf("%w: seed differs from sealed source", ErrManifest))
 		}
 		return nil
 	}); err != nil {
@@ -144,7 +142,7 @@ func (j *Journal) bindReplica(paths memberfs.Paths, id ReplicaID, openSeed func(
 	// between commits leaves an unbound, retired copy requiring a new seed.
 	if err := j.db.updateJournal(func(source *sql.Tx) error {
 		if j.db.seq != id.SealedSeq {
-			return errors.New("store: source moved past the seed seal")
+			return provisionHold(fmt.Errorf("%w: source moved past the seed seal", ErrManifest))
 		}
 		// Recovery can still unlink a pending publication after its pin
 		// disappears. Never let it mistake a bound replica for an expired seed.
@@ -183,6 +181,18 @@ func (j *Journal) bindReplica(paths memberfs.Paths, id ReplicaID, openSeed func(
 		}
 		if n != 1 {
 			return errors.New("store: binding requires a live confirmed seed at its registered path")
+		}
+		// Spend the member and generation with the pin, before the seed
+		// commit. Even a crash between databases cannot recycle a vote.
+		claim, err := source.Exec(`INSERT INTO migration_members(cluster,member,generation)
+			VALUES(?,?,?) ON CONFLICT DO NOTHING`, id.Cluster, strconv.FormatUint(id.Member, 10), id.Generation)
+		if err != nil {
+			return err
+		}
+		if n, err := claim.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return provisionHold(ErrMemberSpent)
 		}
 		return j.db.trimJournal(source)
 	}); err != nil {

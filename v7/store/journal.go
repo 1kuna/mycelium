@@ -148,6 +148,10 @@ func (d *DB) startJournal(requested int64) (*Journal, error) {
 		// release retire the destination in the same transaction as its pin.
 		_, err := tx.Exec(`CREATE TABLE IF NOT EXISTS migration_seeds(
 			id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, directory TEXT NOT NULL, published INTEGER NOT NULL);
+			CREATE TABLE IF NOT EXISTS migration_seals(
+				cluster TEXT PRIMARY KEY, sealed_seq INTEGER NOT NULL, manifest BLOB NOT NULL);
+			CREATE TABLE IF NOT EXISTS migration_members(
+				cluster TEXT NOT NULL, member TEXT NOT NULL, generation TEXT NOT NULL UNIQUE, PRIMARY KEY(cluster,member));
 			CREATE TRIGGER IF NOT EXISTS forget_seed AFTER DELETE ON migration_pins BEGIN
 				DELETE FROM migration_seeds WHERE id=old.id;
 			END;

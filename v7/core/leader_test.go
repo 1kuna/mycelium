@@ -2,10 +2,10 @@ package core
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -46,17 +46,17 @@ func newVoters(t *testing.T, e *env) *voters {
 		t.Fatal(err)
 	}
 	conf := pb.ConfState{Voters: []uint64{1, 2, 3}}
+	if err := shared.Seal(journal, "test", conf, strings.NewReader("manifest")); err != nil {
+		t.Fatal(err)
+	}
 	for _, member := range conf.Voters {
 		dir := t.TempDir()
 		paths := memberfs.Paths{Log: filepath.Join(dir, "log.db"), Queue: filepath.Join(dir, "queue.db")}
-		id := store.ReplicaID{Cluster: "test", Member: member, Generation: "first", Manifest: sha256.Sum256([]byte("manifest")), SealedSeq: source.Seq()}
 		if _, err := journal.BackupSeed(t.Context(), paths); err != nil {
 			t.Fatal(err)
 		}
-		if err := journal.BindReplica(paths, id); err != nil {
-			t.Fatal(err)
-		}
-		if err := shared.Bootstrap(paths, id, conf); err != nil {
+		id, err := shared.Provision(journal, paths, "test", member, conf, strings.NewReader("manifest"))
+		if err != nil {
 			t.Fatal(err)
 		}
 		d, err := shared.OpenDriver(paths.Log, paths.Queue, shared.Config{

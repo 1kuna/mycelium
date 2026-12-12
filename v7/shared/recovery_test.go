@@ -230,7 +230,7 @@ func TestInterruptedReseed(t *testing.T) {
 			os.Exit(crash)
 			return nil
 		})
-		t.Fatalf("missed exclusive creation: %v", Bootstrap(logPaths(path), id, conf))
+		t.Fatalf("missed exclusive creation: %v", bootstrapLog(logPaths(path), id, conf))
 	}
 	root := t.TempDir()
 	dir := filepath.Join(root, "2")
@@ -264,7 +264,7 @@ func TestInterruptedReseed(t *testing.T) {
 		t.Fatalf("retry reused interrupted log: %v", err)
 	}
 	m.stop(2)
-	cfg := Config{ReplicaID: id, Clock: m.clock, Transport: &link{2, m, make(chan struct{})},
+	cfg := Config{ReplicaID: peer.id, Clock: m.clock, Transport: &link{2, m, make(chan struct{})},
 		LocalTimeout: time.Second, CommitTimeout: time.Second}
 	if n, err := OpenQueue(torn, peer.queuePath, cfg); !errors.Is(err, ErrInvalidBootstrap) {
 		if n != nil {
@@ -272,7 +272,7 @@ func TestInterruptedReseed(t *testing.T) {
 		}
 		t.Fatalf("torn log did not fail bootstrap validation: %v", err)
 	}
-	if err := Bootstrap(logPaths(path), id, conf); !errors.Is(err, os.ErrExist) {
+	if err := bootstrapLog(logPaths(path), id, conf); !errors.Is(err, os.ErrExist) {
 		t.Fatalf("replaced a published generation: %v", err)
 	}
 	leader := m.campaign()
@@ -353,7 +353,7 @@ func TestBootstrapSyncCrash(t *testing.T) {
 				t.Fatalf("lost attempt proof before second unlink: %v", err)
 			}
 		}
-		err = Bootstrap(logPaths(path), id, conf)
+		err = bootstrapLog(logPaths(path), id, conf)
 		if (step == 1 && err != nil) || (step > 1 && !errors.Is(err, os.ErrExist)) {
 			t.Fatalf("retry at sync %d: %v", step, err)
 		}
@@ -420,7 +420,7 @@ func TestBootstrapParentSwap(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := Bootstrap(logPaths(path), id, conf); !errors.Is(err, ErrInvalidBootstrap) {
+	if err := bootstrapLog(logPaths(path), id, conf); !errors.Is(err, ErrInvalidBootstrap) {
 		t.Fatalf("reclaimed unrelated files: %v", err)
 	}
 	for _, suffix := range []string{".pending-foreign", ".witness"} {
@@ -439,10 +439,8 @@ func TestQueueRejectsForeignBootstrap(t *testing.T) {
 	original.stop(2)
 	for _, field := range []string{"generation", "manifest"} {
 		t.Run(field, func(t *testing.T) {
-			id := local.id
-			if field == "generation" {
-				id.Generation = "second"
-			} else {
+			id := testReplicaID(1)
+			if field == "manifest" {
 				id.Manifest[0] ^= 1
 			}
 			other := seedCluster(t, t.TempDir(), id)
@@ -451,17 +449,41 @@ func TestQueueRejectsForeignBootstrap(t *testing.T) {
 			if foreign.node.applied != position || foreign.node.appliedTerm != term || position <= Genesis {
 				t.Fatal("bootstrap swap requires matching applied positions after election")
 			}
+			if foreign.id.Generation == local.id.Generation || (foreign.id.Manifest == local.id.Manifest) != (field == "generation") {
+				t.Fatalf("did not independently provision a foreign %s", field)
+			}
 			boot := foreign.node.boot
 			other.stop(2)
 			// Match the configured identity to each file in turn. Both
 			// persistent bindings must independently reject the swap.
-			for _, expected := range []store.ReplicaID{local.id, foreign.id} {
+			// Forge only the generation in the disposable log for the
+			// manifest case. That leaves exactly one mismatched field.
+			setGeneration := func(generation string) {
+				t.Helper()
+				db, err := openDB(foreign.path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = db.Exec("UPDATE member SET generation=?", generation)
+				if err := errors.Join(err, db.Close()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			logID := foreign.id
+			if field == "manifest" {
+				logID.Generation = local.id.Generation
+				setGeneration(logID.Generation)
+			}
+			for _, expected := range []store.ReplicaID{local.id, logID} {
 				cfg := Config{ReplicaID: expected, Clock: other.clock, Transport: &link{2, other, make(chan struct{})},
 					LocalTimeout: time.Second, CommitTimeout: time.Second}
 				if n, err := OpenQueue(foreign.path, local.queuePath, cfg); err == nil {
 					n.Close()
 					t.Fatalf("accepted foreign %s", field)
 				}
+			}
+			if field == "manifest" {
+				setGeneration(foreign.id.Generation)
 			}
 			other.start(2)
 			if foreign.node.boot != boot+1 || foreign.node.applied != position {
@@ -485,7 +507,7 @@ func TestQueueRejectsMismatchedLog(t *testing.T) {
 		// Pair the queue with a different log at the same identity.
 		// One is too short, the other has a different committed term.
 		path := filepath.Join(t.TempDir(), "other.db")
-		if err := Bootstrap(memberfs.Paths{Log: path, Queue: r.queuePath}, r.id, n.log.conf); err != nil {
+		if err := bootstrapLog(memberfs.Paths{Log: path, Queue: r.queuePath}, r.id, n.log.conf); err != nil {
 			t.Fatal(err)
 		}
 		if id == 3 {
@@ -517,10 +539,10 @@ func TestPersistReplacesSuffixAtomically(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "raft.db")
 	id := testReplicaID(1)
 	conf := pb.ConfState{Voters: []uint64{1, 2, 3}}
-	if err := Bootstrap(logPaths(path), id, conf); err != nil {
+	if err := bootstrapLog(logPaths(path), id, conf); err != nil {
 		t.Fatal(err)
 	}
-	if Bootstrap(logPaths(path), id, conf) == nil {
+	if bootstrapLog(logPaths(path), id, conf) == nil {
 		t.Fatal("bootstrapped over existing state")
 	}
 	if _, err := openLog(path, testReplicaID(2)); err == nil {
@@ -645,7 +667,7 @@ func TestBootstrapAttemptOwnership(t *testing.T) {
 				t.Fatal(err)
 			}
 			for range 2 {
-				err := Bootstrap(logPaths(path), id, conf)
+				err := bootstrapLog(logPaths(path), id, conf)
 				var hold *memberfs.BootstrapHold
 				if !errors.Is(err, ErrInvalidBootstrap) || !errors.As(err, &hold) {
 					t.Fatalf("accepted %s: %v", kind, err)
@@ -691,7 +713,7 @@ func TestBootstrapBounds(t *testing.T) {
 			group.Learners = append(group.Learners, maxMembers+1)
 		}
 		dir := t.TempDir()
-		if err := Bootstrap(logPaths(filepath.Join(dir, "raft.db")), bad, group); !errors.Is(err, ErrInvalidBootstrap) {
+		if err := bootstrapLog(logPaths(filepath.Join(dir, "raft.db")), bad, group); !errors.Is(err, ErrInvalidBootstrap) {
 			t.Fatalf("unbounded %s: %v", field, err)
 		}
 		if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
@@ -700,7 +722,7 @@ func TestBootstrapBounds(t *testing.T) {
 	}
 	for _, field := range []string{"config", "hard"} {
 		path := filepath.Join(t.TempDir(), "raft.db")
-		if err := Bootstrap(logPaths(path), id, conf); err != nil {
+		if err := bootstrapLog(logPaths(path), id, conf); err != nil {
 			t.Fatal(err)
 		}
 		log, err := openLog(path, id)
@@ -753,7 +775,7 @@ func TestBootstrapBeforeAttribute(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Bootstrap(logPaths(path), id, conf); err != nil {
+	if err := bootstrapLog(logPaths(path), id, conf); err != nil {
 		t.Fatalf("stranded pre-attribute creation: %v", err)
 	}
 	preserved, err := filepath.Glob(filepath.Join(dir, ".bootstrap-quarantine-*", filepath.Base(staged[0])))
@@ -773,7 +795,7 @@ func TestBootstrapRequiresQueueRoot(t *testing.T) {
 	dir := t.TempDir()
 	queue := filepath.Join(t.TempDir(), "unavailable")
 	paths := memberfs.Paths{Log: filepath.Join(dir, "raft.db"), Queue: filepath.Join(queue, "queue.db")}
-	err := Bootstrap(paths, testReplicaID(1), pb.ConfState{Voters: []uint64{1, 2, 3}})
+	err := bootstrapLog(paths, testReplicaID(1), pb.ConfState{Voters: []uint64{1, 2, 3}})
 	var hold *memberfs.BootstrapHold
 	if !errors.As(err, &hold) || !errors.Is(err, os.ErrNotExist) || !strings.Contains(hold.Hold.Detail, fmt.Sprintf("%q", queue)) {
 		t.Fatalf("ignored unavailable queue root: %v", err)
@@ -801,7 +823,7 @@ func TestBootstrapForeignCreation(t *testing.T) {
 	if err != nil || len(staged) != 1 {
 		t.Fatalf("missing temporary file: %v %v", staged, err)
 	}
-	if err := Bootstrap(paths, id, conf); !errors.Is(err, memberfs.ErrAttempt) {
+	if err := bootstrapLog(paths, id, conf); !errors.Is(err, memberfs.ErrAttempt) {
 		t.Fatalf("ignored foreign temporary attribute: %v", err)
 	}
 	if _, err := os.Stat(staged[0]); err != nil {
