@@ -70,10 +70,11 @@ or namespace policy change.
 - **macOS plain jobs:** on a [configured worker](operations.md#enable-plain-macos-jobs),
   a plain attempt leases one locked standard UID from a host pool. Its
   descendants keep that real UID across process group and session changes.
-  The worker uses it to monitor and clean up the whole tree. The UID can be
-  leased again after the old tree is gone, access to its attempt directory
-  has been revoked, and the managed home, temp and Darwin per-user directories
-  have been cleared. Files a job writes to other shared locations can persist.
+  The worker uses it to monitor and clean up the whole tree. After the
+  processes exit, the worker revokes access to the attempt directory and
+  retires the UID. The next attempt uses a fresh UID after the helper verifies
+  that old per-user data is private. Files a job writes to other shared
+  locations can persist.
   Commands such as `sandbox-exec`, `ps`, and `top` work in this mode. The
   owner's mode bits control the job's access to files it creates. The worker
   inherits read access to collect results and delete-child access on

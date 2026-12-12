@@ -81,6 +81,10 @@ type DarwinJobRetirement struct {
 
 // DarwinUnmeasuredResidue counts unreadable files or subtrees by cache class.
 type DarwinUnmeasuredResidue struct {
+	UserDir int `json:"user_dir,omitempty"`
+	Temp    int `json:"temp,omitempty"`
+	Cache   int `json:"cache,omitempty"`
+	// Legacy classes are retained for readers of older worker reports.
 	LaunchServices int `json:"launch_services,omitempty"`
 	MetalTemp      int `json:"metal_temp,omitempty"`
 	MetalCache     int `json:"metal_cache,omitempty"`

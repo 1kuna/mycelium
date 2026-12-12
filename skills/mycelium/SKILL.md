@@ -36,6 +36,8 @@ For a shared chat model, run a [project HTTPS gateway](https://github.com/1kuna/
 
 Give each gateway a private, stable `--state-file`. Reuse it after a crash to reconnect ready replicas and finish interrupted releases. Serve the TLS leaf first in the certificate chain.
 
+On workers with a macOS plain-job account pool, each attempt gets a fresh UID. Use declared outputs or checkpoints to pass files between attempts.
+
 Keep the job ID and submission key. After an unconfirmed submission, repeat the same command with the same key. Fix all submission findings together.
 
 ## 3. Widen coverage
