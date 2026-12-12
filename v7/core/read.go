@@ -434,12 +434,7 @@ func (q *Queue) reason(j *store.Job) *contract.Reason {
 	if r := coreReason(j); r != nil {
 		return r
 	}
-	// The last plan may still echo a pause that just ended. Only the
-	// current job above can say that a pause is in effect.
-	if r, ok := q.plan.Reasons[j.ID]; ok && r.Code != contract.ReasonPaused && r.Code != contract.ReasonNeedsYou {
-		return &r
-	}
-	return nil
+	return q.plan.PlacementReason(j.ID)
 }
 
 // tier names the policy tier a spec falls in.

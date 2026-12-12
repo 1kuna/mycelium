@@ -11,7 +11,8 @@ From the project root, `myce run --entry NAME --notify TARGET` submits an existi
 
 - Include every backend that gives acceptable results, even if slower. One command can use `needs: {platform: [cuda, xpu, metal, cpu]}` and read `MYCE_DEVICE` (`cuda:0`, `xpu:0`, `mps`, `cpu`). Use `variants` when commands, environments or checks differ.
 - Lock dependencies for Linux x86_64 and aarch64 and macOS arm64. Windows PCs take a `target: {os: windows, arch: amd64, platform: cpu}` variant and, through WSL2, Linux amd64 CPU or CUDA work.
-- Run each variant on real hardware at least once. Narrow a test with `myce run --entry NAME --platform metal`. Record the reason for each excluded target. For production, list explicit targets only for machine kinds whose output parity you've accepted. Compare output on a new kind, then `myce parity add`.
+- Run each variant on real hardware at least once. Narrow a test with `myce run --entry NAME --platform metal`. Record the reason for each excluded target.
+- For production, list explicit targets only for machine kinds whose output parity you've accepted. Compare output on a new kind, then run `myce parity add --project PROJECT --work extension:NAME --kind OS/ARCH/PLATFORM --evidence JOB_ID`.
 - Remove unnecessary machine lists and target restrictions. Use `advanced.pin` only for architecture or data residency, with the reason. [Locks, variants, pins and smoke tests](references/portability.md)
 
 Check coverage before submitting:
@@ -45,7 +46,7 @@ For new inference work, start from your project's nearest measured **inference**
 
 ## 5. Save progress
 
-A move or interruption restarts work from the last accepted save, or from scratch. Use `myce init --resumable`, restore before working, and check `checkpoint.due()` and `StopSignal` between bounded units. Save and exit on a stop.
+A move or interruption restarts work from the last accepted save, or from scratch. Use `myce init --resumable --entry train -- python train.py`, restore before working, and check `checkpoint.due()` and `StopSignal` between bounded units. Save and exit on a stop.
 
 Test a restore before declaring `resumable`. A resume stays on the target that wrote the save unless you declare tested `resume_compatibility`, so test restores across targets to keep every machine open. The Python helper's single-file PyTorch save can resume on any eligible target. A realistic `advanced.wall_time` lets the job backfill room held for higher-ranked work. [Checkpoint recipes](references/execution.md#checkpoints)
 
@@ -59,7 +60,7 @@ With `--notify TARGET`, hand back the IDs and let completion wake the project on
 
 - **Paused** work stays paused until `myce resume JOB_ID` or the pause expires. For `needs_you`, fix what `hold.detail` names and read `myce logs JOB_ID` before resuming.
 - **Queued** work is alive: keep its ID and key, resubmit nothing, and act only when `hold.owner` is you.
-- **Failed** work: do the `next:` line `myce status JOB_ID` prints. A launch refused for a cause in your job (save, input, lock, working folder) fails it, and the log ends `mycelium: launch refused (CODE): ERROR`.
+- **Failed** work: do the `next:` line `myce status JOB_ID` prints. A launch refused for a cause in your job (save, input, lock, working folder) fails it. With logging enabled, the log ends `mycelium: launch refused (CODE): ERROR`.
 
 [Holds and failures](references/waiting.md)
 
