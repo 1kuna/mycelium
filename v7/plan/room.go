@@ -164,11 +164,7 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 		pl.slack = min(pl.slack, pl.ceil-commits[name])
 		pl.reach = max(0, pl.slack+commits[name])
 	}
-	cores := float64(mv.Inventory.LogicalCPUs)
-	if mv.Role == "interactive" && mv.Inventory.SliceCores > 0 {
-		cores = min(cores, mv.Inventory.SliceCores) // a shared host lends only its slice
-	}
-	m.cpu = min(cores-charged, mv.Sample.FreeCPUs-unlisted)
+	m.cpu = min(cpuCapacity(mv)-charged, mv.Sample.FreeCPUs-unlisted)
 	m.sortHolders()
 	m.block = p.blockOf(m)
 	return m
@@ -351,6 +347,15 @@ func (m *machine) slack(name string, g gone) int64 {
 		}
 	}
 	return s
+}
+
+// A shared host can lend at most its slice even after every job releases.
+func cpuCapacity(m *contract.MachineView) float64 {
+	cores := float64(m.Inventory.LogicalCPUs)
+	if m.Role == "interactive" && m.Inventory.SliceCores > 0 {
+		return min(cores, m.Inventory.SliceCores)
+	}
+	return cores
 }
 
 func (m *machine) cores(g gone) float64 {
@@ -824,7 +829,7 @@ func (p *pass) movableBackfill(r *route, f *fence, start time.Time) bool {
 	}
 	if f.known {
 		if jv.Resumable {
-			if !f.until.After(start.Add(p.routeMoveCost(r))) {
+			if !f.until.After(start.Add(p.moveCost(jv, r.m.v.ID))) {
 				return false
 			}
 		} else {

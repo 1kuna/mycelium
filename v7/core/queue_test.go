@@ -196,6 +196,36 @@ func TestPlannedStopsChargeNothing(t *testing.T) {
 	}
 }
 
+func TestScarceYieldSurvivesRestart(t *testing.T) {
+	e := newEnv(t)
+	e.submit(spec("portable"))
+	ref := e.start("m1", "s1")
+	e.planner.stop(contract.Stop{Ref: ref, Cause: contract.StopYield, For: "waiter", Grace: time.Minute})
+	e.tick()
+	if d := find(e.checkin("m1", "s1", running(ref)), contract.ActStop); d == nil || d.Cause != contract.StopYield {
+		t.Fatalf("missing yield directive: %+v", d)
+	}
+	// Hold new grants until we have inspected both snapshots.
+	if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true}); err != nil {
+		t.Fatal(err)
+	}
+	e.checkin("m1", "s1", contract.AttemptReport{Ref: ref, Phase: contract.PhaseReleased, Started: true, StartedAt: &t0})
+	check := func(want string) {
+		t.Helper()
+		e.q.mu.Lock()
+		s := e.q.snapshot()
+		e.q.mu.Unlock()
+		if got := s.Jobs[0].YieldTo; got != want {
+			t.Fatalf("yielded to %q, want %q", got, want)
+		}
+	}
+	check("waiter")
+	e.reopen()
+	check("waiter")
+	e.start("m2", "s2")
+	check("")
+}
+
 func TestGiveUpAtAndStartByFailVisibly(t *testing.T) {
 	e := newEnv(t)
 	s := spec("x")
