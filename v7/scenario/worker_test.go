@@ -24,6 +24,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
 	"mycelium/v7/dev"
+	"mycelium/v7/env"
 	"mycelium/v7/files"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
@@ -40,10 +41,12 @@ func TestMain(m *testing.M) {
 // with fake inventory whose owner and sleep signals the test drives. The
 // job is the Python checkpoint helper's own save loop.
 
-// helperJob counts to total, one step every 0.2 s, saving a generation
-// after each step through the real helper; on SIGTERM it saves and exits.
+// Hold the first attempt after three saves so a slow check-in cannot race
+// job completion. A move must restore that progress. A worker restart lets
+// the original process finish once the new session has bound.
 const helperJob = `
 import importlib.util, json, os, signal, sys, time
+from pathlib import Path
 spec = importlib.util.spec_from_file_location("checkpoint", sys.argv[1])
 cp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cp)
@@ -52,10 +55,21 @@ signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
 c = cp.Checkpoint()
 folder = c.load_files()
 step = json.loads((folder / "state.json").read_text())["step"] if folder else 0
-open(os.environ["PIDFILE"], "w").write(str(os.getpid()))
+pid = Path(os.environ["PIDFILE"])
+first = os.environ["MYCE_ATTEMPT"] == "1"
+if not first and step < 3:
+    sys.exit("moved without restoring the accepted checkpoint")
 total = int(sys.argv[2])
 while step < total:
-    time.sleep(0.2)
+    if first and step == 3:
+        ready = pid.with_suffix(".tmp")
+        ready.write_text(str(os.getpid()))
+        ready.replace(pid)
+        deadline = time.monotonic() + 60
+        while not stop and not Path(str(pid) + ".finish").exists():
+            if time.monotonic() > deadline:
+                sys.exit("fixture never received a stop or finish request")
+            time.sleep(0.02)
     step += 1
     with c.save_files(expected_bytes=64) as f:
         (f / "state.json").write_text(json.dumps({"step": step}))
@@ -80,7 +94,14 @@ type liveWorker struct {
 	prober *probe.FakeProber
 	stop   context.CancelFunc
 	done   chan error
+	bound  chan struct{}
 }
+
+// These machines run native commands with a read-only public cache. They
+// have no isolated builder, so their startup never mounts a build volume.
+type commandRunner struct{ *runtime.Runner }
+
+func (commandRunner) IsolatesBuilds() bool { return false }
 
 func newLive(t *testing.T, middleware ...func(http.Handler) http.Handler) *live {
 	t.Helper()
@@ -111,9 +132,13 @@ func newLive(t *testing.T, middleware ...func(http.Handler) http.Handler) *live 
 			l.stopWorker(name)
 		}
 		stop()
-		<-ran
+		if err := <-ran; err != nil {
+			t.Errorf("queue: %v", err)
+		}
 		l.srv.Close()
-		n.Close()
+		if err := n.Close(); err != nil {
+			t.Errorf("close queue: %v", err)
+		}
 		// No process of any attempt outlives its fleet.
 		if out, _ := exec.Command("pgrep", "-f", l.marker).Output(); len(strings.TrimSpace(string(out))) > 0 {
 			t.Errorf("attempt processes left behind: %s", out)
@@ -121,6 +146,10 @@ func newLive(t *testing.T, middleware ...func(http.Handler) http.Handler) *live 
 	})
 	l.startWorker("fake-1")
 	l.startWorker("fake-2")
+	// A pinned submission is refused if only the other machine has joined.
+	for name := range l.workers {
+		l.awaitBound(name)
+	}
 	return l
 }
 
@@ -135,18 +164,37 @@ func (l *live) startWorker(name string) {
 		l.workers[name] = w
 	}
 	ctx, stop := context.WithCancel(context.Background())
-	w.stop, w.done = stop, make(chan error, 1)
+	w.stop, w.done, w.bound = stop, make(chan error, 1), make(chan struct{})
+	cache := filepath.Join(w.node.CacheRoot, "environments")
+	run := runtime.New(runtime.Config{StateRoot: w.node.StateRoot, PublicImages: env.PublicImageRoot(cache)})
 	go func() {
 		w.done <- dev.RunWorker(ctx, dev.WorkerConfig{Node: w.node, API: l.c, Transfer: files.NewTransfer(l.srv.URL, "live-token", nil),
+			Runner: commandRunner{run.(*runtime.Runner)}, Bound: func() { close(w.bound) },
 			Prober: w.prober, Clock: contract.SystemClock{}, Version: "v7-scenario"})
 	}()
+}
+
+func (l *live) awaitBound(name string) {
+	l.t.Helper()
+	w := l.workers[name]
+	select {
+	case <-w.bound:
+	case err := <-w.done:
+		w.stop()
+		w.stop = nil
+		l.t.Fatalf("worker %s exited before binding: %v", name, err)
+	case <-time.After(20 * time.Second):
+		l.t.Fatalf("worker %s never bound to the queue", name)
+	}
 }
 
 // stopWorker ends the worker process; its attempts keep running (MY-55).
 func (l *live) stopWorker(name string) {
 	if w := l.workers[name]; w != nil && w.stop != nil {
 		w.stop()
-		<-w.done
+		if err := <-w.done; err != nil {
+			l.t.Errorf("worker %s: %v", name, err)
+		}
 		w.stop = nil
 	}
 }
@@ -221,6 +269,7 @@ func processState(pid string) string {
 // launch and restart journeys on real processes.
 func TestScenarioWorker(t *testing.T) {
 	t.Run("a planned stop moves a saving job, which resumes from its last save", func(t *testing.T) {
+		t.Parallel()
 		l := newLive(t)
 		s, _ := l.counter("moved", 30)
 		j := l.submit(s)
@@ -242,7 +291,10 @@ func TestScenarioWorker(t *testing.T) {
 		s, pidfile := l.counter("frozen", 200)
 		j := l.submit(s)
 		l.eventually("it runs", 20*time.Second, func() bool { _, err := os.Stat(pidfile); return err == nil })
-		pid, _ := os.ReadFile(pidfile)
+		pid, err := os.ReadFile(pidfile)
+		if err != nil {
+			t.Fatal(err)
+		}
 		w := l.workers[l.job(j.ID).Machine]
 		here := contract.OwnerPresence{Personal: true, OwnerHere: true}
 		w.prober.Emit(contract.SignalOwnerReturned, here)
@@ -253,10 +305,13 @@ func TestScenarioWorker(t *testing.T) {
 		}
 		w.prober.Emit(contract.SignalOwnerAway, contract.OwnerPresence{Personal: true})
 		l.eventually("thawed", 5*time.Second, func() bool { st := processState(string(pid)); return st != "" && !strings.HasPrefix(st, "T") })
-		l.c.Cancel(l.ctx, j.ID)
-		l.eventually("released", 20*time.Second, func() bool { c, _ := l.c.Cancel(l.ctx, j.ID); return c.Release != nil && *c.Release == "confirmed" })
+		if _, err := l.c.Cancel(l.ctx, j.ID); err != nil {
+			t.Fatal(err)
+		}
+		l.eventually("released", 20*time.Second, func() bool { return l.job(j.ID).ReleaseConfirmed })
 	})
 	t.Run("a sleep notice resumes the job on the other machine from its last save", func(t *testing.T) {
+		t.Parallel()
 		l := newLive(t)
 		s, _ := l.counter("sleepy", 30)
 		j := l.submit(s)
@@ -281,13 +336,18 @@ func TestScenarioWorker(t *testing.T) {
 		})
 	})
 	t.Run("a restarted worker keeps custody of its running job", func(t *testing.T) {
+		t.Parallel()
 		l := newLive(t)
-		s, _ := l.counter("kept", 25)
+		s, pidfile := l.counter("kept", 25)
 		j := l.submit(s)
-		l.eventually("a save is accepted", 20*time.Second, l.saved(j.ID, 2))
+		l.eventually("a save is accepted", 20*time.Second, l.saved(j.ID, 3))
 		on := l.job(j.ID).Machine
 		l.stopWorker(on)
 		l.startWorker(on)
+		l.awaitBound(on)
+		if err := os.WriteFile(pidfile+".finish", nil, 0600); err != nil {
+			t.Fatal(err)
+		}
 		l.eventually("it finishes", 40*time.Second, func() bool { return l.job(j.ID).State.Terminal() })
 		if done := l.job(j.ID); done.State != contract.StateSucceeded || done.Attempt != 1 || done.Machine != on || l.result(done) != "25" {
 			t.Fatalf("after the restart: %s attempt %d on %s", done.State, done.Attempt, done.Machine)
