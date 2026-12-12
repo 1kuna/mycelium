@@ -260,10 +260,10 @@ func (p *pass) start(j *job, r *route, why string) {
 	if placement := r.placement(nil); placement != "" {
 		why = placement + "; " + why
 	}
-	p.take(j, r, cards)
+	h := p.take(r, cards)
 	expected := map[string]uint64{}
 	sources := map[string]contract.MemorySource{}
-	for name, n := range r.need(cards) {
+	for name, n := range h.commit {
 		expected[name] = uint64(n)
 		source := r.est.CardSource
 		switch {
@@ -493,8 +493,7 @@ func overdueRoute(r *route) bool {
 		if live < r.width {
 			return false
 		}
-		_, ok := m.fitAfterHostRAM(r, g)
-		return ok
+		return m.fitsAfterHostRAM(r, g) && m.hasCards(r, g)
 	}
 	_, ok := m.fit(r, g)
 	return ok
@@ -533,10 +532,10 @@ func onlyCapableMachine(routes []*route) *machine {
 
 // Only the displaced job owes room to the waiter. Keep their ordinary
 // rank everywhere else and let them share the machine if both fit.
-func (p *pass) honorYield(routes []*route, waiter *job) {
+func (p *pass) yieldFence(waiter *job) *fence {
 	if waiter == nil || waiter.v.State != contract.StateQueued || waiter.v.Running != nil || waiter.started != nil ||
 		!waiter.v.Ready || waiter.v.Reason != nil || p.limit(waiter) != "" {
-		return
+		return nil
 	}
 	options := p.placementRoutes(waiter)
 	only := onlyCapableMachine(options)
@@ -545,19 +544,12 @@ func (p *pass) honorYield(routes []*route, waiter *job) {
 			continue
 		}
 		// Other holders from the same move can still be releasing.
-		if _, ok := only.fit(next, (*holder).releasing); !ok {
+		if !only.fitsHost(next, (*holder).releasing) || !only.hasCards(next, (*holder).releasing) {
 			continue
 		}
-		f := only.fenceFor(next, p.now, false, (*holder).releasing)
-		for _, r := range routes {
-			if r.m == only && r.open() && r.fence == nil {
-				if ok, _ := f.admits(p, r, p.now); !ok {
-					r.fence = f
-				}
-			}
-		}
-		return
+		return only.fenceFor(next, p.now, false, (*holder).releasing)
 	}
+	return nil
 }
 
 // preemptsLower reports classes whose tier immediately makes room over lower

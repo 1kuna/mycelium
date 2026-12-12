@@ -126,11 +126,11 @@ func expectedRun(j *contract.JobView, e contract.Estimate) time.Duration {
 }
 
 func (p *pass) routes(j *job) []*route {
-	routes := p.placementRoutes(j)
 	if j.v.YieldTo != "" {
-		p.honorYield(routes, p.jobs[j.v.YieldTo])
+		j.yield = p.yieldFence(p.jobs[j.v.YieldTo])
+		defer func() { j.yield = nil }()
 	}
-	return routes
+	return p.placementRoutes(j)
 }
 
 // Only real placement needs a forecast. Openings and advice ask whether
@@ -387,33 +387,31 @@ func (r *route) sizeDevices() string {
 	return ""
 }
 
-// fenceOf is the first higher-ranked head's fence that refuses r, plus
-// whether admission relied on movable backfill. Before accepting movable
-// backfill or refusing r, card jobs try every other fitting card set and
-// prefer one admitted cleanly without backfill (MY-70).
+// Try another fitting card set only if the cards caused the refusal or
+// made movable backfill necessary. Prefer a clean start (MY-70).
 func (p *pass) fenceOf(r *route, g gone) (*fence, bool) {
 	m := r.m
 	start := r.startOr(p.soon(m))
-	first, bf := p.refusingFence(r, start)
-	if first == nil && !bf || r.width == 0 {
-		return first, bf
+	first := p.checkFences(r, start)
+	if !first.tryCards || r.width == 0 {
+		return first.refused, first.backfill
 	}
 	tried := r.devices
 	var bfSet []string
-	if first == nil && bf {
-		bfSet = slices.Clone(tried)
+	if first.backfill {
+		bfSet = tried
 	}
 	for set := range cardSets(m.freeCards(r, g), r.width) {
 		r.devices = cardIDs(set)
 		if slices.Equal(r.devices, tried) {
 			continue
 		}
-		f, needBF := p.refusingFence(r, start)
-		if f == nil && !needBF {
-			return nil, false
+		next := p.checkFences(r, start)
+		if !next.tryCards {
+			return next.refused, next.backfill
 		}
-		if f == nil && needBF && bfSet == nil {
-			bfSet = slices.Clone(r.devices)
+		if next.backfill && bfSet == nil {
+			bfSet = r.devices
 		}
 	}
 	if bfSet != nil {
@@ -421,21 +419,63 @@ func (p *pass) fenceOf(r *route, g gone) (*fence, bool) {
 		return nil, true
 	}
 	r.devices = tried
-	return first, false
+	return first.refused, false
 }
 
-func (p *pass) refusingFence(r *route, start time.Time) (*fence, bool) {
-	usedBF := false
-	for _, f := range r.m.fences {
-		if f.head.rank.compare(r.j.rank) < 0 {
-			ok, bf := f.admits(p, r, start)
-			if !ok {
-				return f, false
+type fenceCheck struct {
+	refused  *fence
+	backfill bool
+	tryCards bool
+}
+
+// Charge the proposed start once for all heads. A yield also protects
+// the waiter's concurrency slot, even if the returning job runs elsewhere.
+func (p *pass) checkFences(r *route, start time.Time) fenceCheck {
+	m, yield := r.m, r.j.yield
+	if len(m.fences) == 0 && yield == nil {
+		return fenceCheck{}
+	}
+	p.hold(r, r.devices, &m.borrower)
+	defer p.unhold(r, &m.borrower)
+	if yield != nil && p.limit(yield.head) != "" {
+		return fenceCheck{refused: yield}
+	}
+	sameHost := yield != nil && yield.r.m == m
+	if sameHost && (m.disk < yield.r.scratch || !m.fitsHost(yield.r, yield.released)) {
+		return fenceCheck{refused: yield}
+	}
+
+	// A card conflict can hide a later fence on shared host resources.
+	// Check those before considering other card sets.
+	var cardConflict *fence
+	var hostBackfill, cardBackfill bool
+	for _, f := range m.fences {
+		if f.head.rank.compare(r.j.rank) >= 0 || f.known && r.endsBy(start, f.until) {
+			continue
+		}
+		if !m.fitsHost(f.r, f.released) {
+			if !p.movableBackfill(r, f, start) {
+				return fenceCheck{refused: f}
 			}
-			usedBF = usedBF || bf
+			hostBackfill = true
+			continue
+		}
+		if cardConflict != nil || m.hasCards(f.r, f.released) {
+			continue
+		}
+		if p.movableBackfill(r, f, start) {
+			cardBackfill = true
+		} else {
+			cardConflict = f
 		}
 	}
-	return nil, usedBF
+	if cardConflict == nil && sameHost && !m.hasCards(yield.r, yield.released) {
+		cardConflict = yield
+	}
+	if cardConflict != nil {
+		return fenceCheck{refused: cardConflict, tryCards: true}
+	}
+	return fenceCheck{backfill: hostBackfill || cardBackfill, tryCards: cardBackfill && !hostBackfill}
 }
 
 // uncontestedFirst orders cards so the ones fewer higher-ranked heads here
