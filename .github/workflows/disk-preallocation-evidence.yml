@@ -1,43 +1,37 @@
-name: Disk preallocation evidence
+name: Archive disk admission regression
 on:
   push:
     branches: ["verification/disk-preallocation-*"]
 permissions:
   contents: read
 jobs:
-  physical-allocation:
+  archive:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15]
+        os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 0f1fed01d1fba8efb1f1ab56a26d38d252e938d3
+          fetch-depth: 2
+          ref: 4fe41c3f4c7508e85dc01e5e146b0d59f1b2268f
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
         with:
           go-version-file: go.mod
           cache: false
-      - name: Prove physical allocation on APFS or ext4
+      - name: Reproduce on the unchanged implementation
         shell: bash
         run: |
-          set -euo pipefail
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            truncate -s 256M "$RUNNER_TEMP/ext4.img"
-            mkfs.ext4 -q -F "$RUNNER_TEMP/ext4.img"
-            mkdir "$RUNNER_TEMP/ext4-test"
-            sudo mount -o loop "$RUNNER_TEMP/ext4.img" "$RUNNER_TEMP/ext4-test"
-            trap 'sudo umount "$RUNNER_TEMP/ext4-test"' EXIT
-            sudo chown "$(id -u):$(id -g)" "$RUNNER_TEMP/ext4-test"
-            export TMPDIR="$RUNNER_TEMP/ext4-test"
-            test "$(findmnt -n -o FSTYPE --target "$TMPDIR")" = ext4
-          else
-            export TMPDIR="$RUNNER_TEMP"
-            diskutil info "$(df "$TMPDIR" | awk 'NR == 2 {print $1}')" | grep -E 'Type \(Bundle\): +apfs'
+          git worktree add --detach "$RUNNER_TEMP/regression" HEAD^
+          cd "$RUNNER_TEMP/regression"
+          if output=$(go test -race -count=1 ./v7/files -run '^TestStageArchiveCountsDownloadedBytesOnce$' 2>&1); then
+            printf '%s\n' "$output"
+            exit 1
           fi
-          MYCELIUM_TEST_REQUIRE_PREALLOCATION=1 go test -v -race -count=1 ./v7/localfs
-      - name: Verify reservation and admission regressions
-        run: go test -race -count=1 ./v7/files ./v7/localfs ./v7/env ./v7/core ./v7/worker
+          printf '%s\n' "$output"
+          grep -F 'storage_full' <<< "$output"
+      - name: Verify the archive fix
+        run: go test -v -race -count=1 ./v7/files -run '^Test(StageArchive|.*Reservation|ConcurrentBuildLeavesTooLittle)'
