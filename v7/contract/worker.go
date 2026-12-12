@@ -39,7 +39,9 @@ type Checkin struct {
 	Cached          []string        `json:"cached,omitempty"`    // input cache keys
 	Attempts        []AttemptReport `json:"attempts"`            // every attempt this worker holds, including released ones not yet acknowledged
 
-	Prewarm            bool                              `json:"prewarm,omitempty"`             // understands GPU environment preparation
+	Prewarm            bool                              `json:"prewarm,omitempty"` // understands GPU environment preparation
+	BudgetedPrewarm    bool                              `json:"budgeted_prewarm,omitempty"`
+	BuildRAM           uint64                            `json:"build_ram,omitempty"`           // active shared builder's reservation
 	PrewarmReceipts    bool                              `json:"prewarm_receipts,omitempty"`    // reports the build request and typed failure
 	PublicEnvironments bool                              `json:"public_environments,omitempty"` // can retain read-only public environments for ephemeral jobs
 	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`        // active and failed builds by recipe key
@@ -150,6 +152,15 @@ type CheckinBinding struct {
 	Replayed bool   `json:"replayed,omitempty"`
 }
 
+// PreparationLimits bounds one background builder on a shared host.
+// GrantBytes is its share after the queue charges all live grants.
+type PreparationLimits struct {
+	Cores        float64 `json:"cores"`
+	BudgetBytes  uint64  `json:"budget_bytes"`
+	ReserveBytes uint64  `json:"reserve_bytes"`
+	GrantBytes   uint64  `json:"grant_bytes"`
+}
+
 // CheckinReply carries directives. Directives are idempotent by Ref.
 type CheckinReply struct {
 	Binding       *CheckinBinding   `json:"binding,omitempty"`
@@ -166,10 +177,11 @@ type CheckinReply struct {
 	DiskNeed      map[string]uint64 `json:"disk_need,omitempty"` // volume ID -> bytes wanted above the floor
 	Tools         []string          `json:"tools,omitempty"`     // every needs.tools name of live jobs; the worker reports checked and found names in inventory
 
-	PrepareKey  string             `json:"prepare_key,omitempty"`  // this worker's next ranked environment build
-	PrepareID   string             `json:"prepare_id,omitempty"`   // durable request which the worker echoes
-	PrepareLogs bool               `json:"prepare_logs,omitempty"` // a job on this receipt accepts logs
-	Recipe      *EnvironmentRecipe `json:"recipe,omitempty"`       // omitted when the worker already holds PrepareKey
+	PrepareLimits *PreparationLimits `json:"prepare_limits,omitempty"`
+	PrepareKey    string             `json:"prepare_key,omitempty"`  // this worker's next ranked environment build
+	PrepareID     string             `json:"prepare_id,omitempty"`   // durable request which the worker echoes
+	PrepareLogs   bool               `json:"prepare_logs,omitempty"` // a job on this receipt accepts logs
+	Recipe        *EnvironmentRecipe `json:"recipe,omitempty"`       // omitted when the worker already holds PrepareKey
 }
 
 // PreparationLog travels separately because EnvironmentPreparation also

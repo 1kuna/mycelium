@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -177,7 +178,12 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 		reply.PrepareKey = r.Key
 		return
 	}
-	if c.Sample.AtDiskFloor() || !q.preparationRAM(w, m, c.Sample) {
+	inv := admissionInventory(m)
+	if c.Sample.AtDiskFloor() || inv.Role == "interactive" && !c.BudgetedPrewarm {
+		return
+	}
+	cores, ram := q.preparationRoom(w, m, inv, c.Sample)
+	if ram == 0 {
 		return
 	}
 	mv := contract.MachineView{Inventory: m.Inventory, PublicEnvironments: c.PublicEnvironments}
@@ -210,8 +216,18 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 		}
 		return
 	}
-	if c.Sample.FreeCPUs < 1 {
+	if cores < 1 {
 		return
+	}
+	if inv.Role == "interactive" {
+		for _, pool := range c.Sample.Pools {
+			if pool.Name == "ram" {
+				reply.PrepareLimits = &contract.PreparationLimits{
+					Cores: inv.SliceCores, BudgetBytes: pool.BudgetBytes,
+					ReserveBytes: pool.AdmissionReserve(), GrantBytes: ram,
+				}
+			}
+		}
 	}
 	// Queue-first upgrades still offer unchanged recipes to older workers.
 	// Their failure reports do not identify a request or distinguish resource
@@ -240,22 +256,20 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 	})
 }
 
-// A builder needs positive uncommitted RAM. Recheck the sample that would
-// deliver the preparation order, including grants made since the plan.
-func (q *Queue) preparationRAM(w *txn, m *store.Machine, s contract.Sample) bool {
+// Include every live grant, even starts not yet delivered to the worker.
+func (q *Queue) preparationRoom(w *txn, m *store.Machine, inv contract.Inventory, s contract.Sample) (float64, uint64) {
 	if rec := w.machines[m.ID]; rec != nil {
 		m = rec
 	}
-	if !m.MemoryStopAt.IsZero() && !s.At.After(m.MemoryStopAt) {
-		return false
+	if awaitingRAM(m, s) {
+		return 0, 0
 	}
-	var builder contract.AttemptRef
-	expected := map[contract.AttemptRef]map[string]uint64{builder: {"ram": 1}}
+	mv := contract.MachineView{Inventory: inv, Role: inv.Role, Sample: s}
 	for id := range q.attempts {
 		a := w.attemptOr(id)
 		if a.Machine == m.ID && a.Live() {
-			expected[a.Ref] = a.Expected
+			mv.Running = append(mv.Running, contract.RunningAttempt{Ref: a.Ref, Cores: a.Cores, Expected: a.Expected})
 		}
 	}
-	return s.PoolsRoom(builder, expected, nil)
+	return plan.PreparationRoom(&mv)
 }

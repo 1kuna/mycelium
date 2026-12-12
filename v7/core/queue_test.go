@@ -2233,6 +2233,117 @@ func TestHostBudgetMaintenance(t *testing.T) {
 	}
 }
 
+func TestHostBudgetInstalledSlice(t *testing.T) {
+	e := newEnv(t)
+	inv := inventory
+	inv.Role, inv.SliceGB, inv.SliceCores = "interactive", 4, 2
+	req := contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv,
+		Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{
+			{Name: "ram", CapacityBytes: 4 << 30, FreeBytes: 24 << 30, ReserveBytes: 4 << 30},
+		}}}
+	check := func() {
+		t.Helper()
+		if _, err := e.q.Checkin(e.ctx, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check()
+	if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true}); err != nil {
+		t.Fatal(err)
+	}
+	set := contract.HostOff{Machine: "m1", Action: "budget", HostBudget: contract.HostBudget{CPUCores: 3, MemoryGB: 6, ReserveGB: 12}}
+	if _, err := e.q.SetHostOff(e.ctx, set); err != nil {
+		t.Fatal(err)
+	}
+	// A previous worker reports a sliced pool. Its successor reports physical RAM.
+	for _, legacy := range []bool{true, false} {
+		if !legacy {
+			req.Sample.Pools[0].CapacityBytes = inv.RAMBytes
+			req.Sample.Pools[0].BudgetBytes = 4 << 30
+			check()
+		}
+		mv := e.q.machineView(e.q.machines["m1"], e.clock.Now(), nil)
+		ram := mv.Sample.Pools[0]
+		if mv.Inventory.SliceCores != 2 || ram.CapacityBytes != inv.RAMBytes || ram.AdmissionReserve() != 12<<30 || ram.Ceiling() != 4<<30 {
+			t.Fatalf("legacy=%v: got %+v, cores %v", legacy, ram, mv.Inventory.SliceCores)
+		}
+	}
+	req.Sample.Pools[0].OwnersPeakBytes = 20 << 30
+	check()
+	if _, err := e.q.SetHostOff(e.ctx, set); code(err) != "host_control_invalid" {
+		t.Fatalf("accepted zero effective capacity: %v", err)
+	}
+}
+
+func TestHostBudgetPreparation(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+		return []contract.Variant{{
+			Target: contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}, CPUCores: 1,
+			Environment: &contract.EnvironmentRecipe{Key: "ordinary", ImageKey: "isolated"},
+		}}, nil
+	}
+	e.reopen()
+	inv := inventory
+	inv.Kind.OS, inv.Kind.Arch = "darwin", "arm64"
+	inv.WheelImages, inv.IsolatedEnvironmentBuilds = true, "ready"
+	req := contract.Checkin{Machine: "mac", Session: "s", Inventory: &inv, Prewarm: true, PrewarmReceipts: true,
+		Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{
+			{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30},
+		}}}
+	check := func() contract.CheckinReply {
+		t.Helper()
+		r, err := e.q.Checkin(e.ctx, req)
+		if err != nil || find(r, contract.ActStart) != nil {
+			t.Fatalf("check-in: %+v %v", r, err)
+		}
+		return r
+	}
+	check()
+	off := contract.HostOff{Machine: "mac", Off: true}
+	set := contract.HostOff{Machine: "mac", Action: "budget", HostBudget: contract.HostBudget{CPUCores: 2, MemoryGB: 4, ReserveGB: 12}}
+	for _, r := range []contract.HostOff{off, set, {Machine: "mac"}} {
+		if _, err := e.q.SetHostOff(e.ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := spec("x")
+	s.WorkerData = contract.WorkerDataEphemeral
+	e.submit(s)
+	e.tick()
+	if r := check(); r.Recipe != nil {
+		t.Fatal("sent an unbounded build to a previous worker")
+	}
+	req.BudgetedPrewarm = true
+	check()
+	e.tick()
+	req.Sample.Pools[0].FreeBytes = 12 << 30
+	if r := check(); r.Recipe != nil {
+		t.Fatal("ignored owner burst after planning")
+	}
+	req.Sample.Pools[0].FreeBytes = 15 << 30
+	r := check()
+	want := contract.PreparationLimits{Cores: 2, BudgetBytes: 4 << 30, ReserveBytes: 12 << 30, GrantBytes: 3 << 30}
+	if r.Recipe == nil || r.PrepareLimits == nil || *r.PrepareLimits != want {
+		t.Fatalf("build offer %+v, limits %+v", r, r.PrepareLimits)
+	}
+	if st, err := e.q.SetHostOff(e.ctx, off); err != nil || st.Quiescent {
+		t.Fatalf("outstanding offer counted as drained: %+v %v", st, err)
+	}
+	req.Environments = map[string]contract.EnvironmentPreparation{"isolated": {State: contract.EnvironmentBuilding, PrepareID: r.PrepareID}}
+	req.BuildRAM = want.GrantBytes
+	check()
+	if _, err := e.q.SetHostOff(e.ctx, set); code(err) != "host_not_drained" {
+		t.Fatalf("edited profile during builder cleanup: %v", err)
+	}
+	req.Environments, req.BuildRAM = nil, 0
+	check()
+	if _, err := e.q.SetHostOff(e.ctx, set); err != nil {
+		t.Fatalf("drain after builder cleanup: %v", err)
+	}
+}
+
 func TestHostBudgetAdmission(t *testing.T) {
 	for _, b := range []contract.HostBudget{
 		{CPUCores: 1, MemoryGB: 8, ReserveGB: 8},

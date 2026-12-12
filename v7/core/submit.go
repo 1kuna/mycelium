@@ -763,7 +763,7 @@ func (q *Queue) staticJob(s contract.Spec) contract.JobView {
 
 func staticMachine(m *machine) contract.MachineView {
 	inv := admissionInventory(&m.rec)
-	return contract.MachineView{ID: m.rec.ID, Inventory: inv, Sample: admissionSample(m.rec.Budget, m.sample), Role: inv.Role}
+	return contract.MachineView{ID: m.rec.ID, Inventory: inv, Sample: admissionSample(&m.rec, m.sample), Role: inv.Role}
 }
 
 func (q *Queue) checkFeasible(s contract.Spec, variants []contract.Variant) error {

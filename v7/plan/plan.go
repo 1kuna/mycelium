@@ -32,6 +32,7 @@ func (planner) Plan(s contract.Snapshot) contract.Plan {
 	for _, j := range p.order {
 		p.place(j)
 	}
+	p.trimPreparations()
 	p.settle()
 	p.out.Idle = p.idle(p.advise())
 	p.replicaDevices()

@@ -97,14 +97,42 @@ func (p *pass) canPrepare(r *route) bool {
 	if state.State == contract.EnvironmentBuilding {
 		return true
 	}
-	if m.slack("ram", nil) <= 0 {
-		return false
-	}
 	if active := contract.OtherPreparation(m.v.Environments, r.missing.Key); active != "" {
-		// Yield can free the CPU needed to admit the replacement.
-		return r.j.v.Class == "production" && p.s.Needed[active] != "production"
+		// Yield can free the CPU and RAM needed by the replacement.
+		return (m.v.BuildRAM > 0 || m.slack("ram", nil) > 0) && r.j.v.Class == "production" && p.s.Needed[active] != "production"
 	}
-	return m.v.Sample.FreeCPUs >= 1
+	return m.slack("ram", nil) > 0 && m.preparationCores() >= 1
+}
+
+// On a shared host a builder spends one core of the same allowance as jobs.
+func (m *machine) preparationCores() float64 {
+	if m.v.Role == "interactive" {
+		return m.cpu
+	}
+	return m.v.Sample.FreeCPUs
+}
+
+// PreparationRoom rechecks a proposed builder after all pending grants,
+// using the same high-water marks and pending growth as placement.
+func PreparationRoom(mv *contract.MachineView) (float64, uint64) {
+	m := accountMemory(mv)
+	if mv.Sample.MemoryStale || m.startHeld || m.released {
+		return 0, 0
+	}
+	return m.preparationCores(), uint64(max(0, m.slack("ram", nil)))
+}
+
+// A lower-ranked ready job can have taken the last room after the cold
+// route was selected. Existing builds and yield requests keep their slot.
+func (p *pass) trimPreparations() {
+	for id := range p.out.Prewarm {
+		m := p.byID[id]
+		if m.v.Role == "interactive" && contract.OtherPreparation(m.v.Environments, "") == "" &&
+			(m.cpu < 1 || m.slack("ram", nil) <= 0) {
+			delete(p.out.Prewarm, id)
+			delete(p.out.PrewarmJobs, id)
+		}
+	}
 }
 
 func (r *route) preparationDiskBlocked() bool {

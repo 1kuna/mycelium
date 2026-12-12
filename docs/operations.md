@@ -1106,8 +1106,10 @@ Measure a representative burst of owner activity. Compare idle and busy
 budget that fit alongside the owner. Reserve enough available RAM for the
 next burst. Memory values are positive whole GiB.
 
-Use a CLI and queue that support `host profile`. Drain the host and apply
-the three settings together. Check `budget` in the reply before resuming.
+Upgrade the CLI, queue and worker before enabling shared builds. Drain the
+host and apply the three settings together. The drain waits for attempts,
+cleanup and any background build to clear. Check `budget` in the reply
+before resuming.
 
 ```sh
 myce host off HOST --wait
@@ -1122,15 +1124,24 @@ require a fresh, quiescent host in maintenance. The profile survives queue
 restarts and worker inventory updates. To restore the installed settings,
 drain again and use `myce host profile HOST --shared=false` (`action: clear_budget`).
 
-The queue prefers ordinary hosts. It limits admitted CPU charges and RAM
-commitments, checks live CPU availability and leaves the larger of the
-installed and interactive RAM reserves free at admission. The interactive
-reserve only gates starts. The worker's existing memory-stop rule still
-uses its installed reserve. Workers supporting the profile also launch
-jobs at background priority. Older workers receive queue admission limits
-immediately and gain background priority on their next upgrade. CPU charges
-use learned demand or the declaration on a first run. Scheduling latency
-and foreground app activity do not trigger migration.
+The queue prefers ordinary hosts. On a shared host the smaller of the
+installed slice and queue budget caps each resource. RAM starts with
+physical capacity less the owner peak and the larger of the installed
+and interactive reserves. The slice and budget cap the result. A 4 GiB
+slice on a 64 GiB machine can still lend 4 GiB with a 12 GiB reserve
+when owner use leaves room. The queue rejects profiles with no capacity
+above the reserve and owner peak. Live free RAM must also cover the
+reserve and pending growth.
+
+A background environment build reserves one core and up to the remaining
+RAM after job commitments. The worker rechecks local room, gives the
+builder that RAM limit and reports the reservation through cleanup.
+During upgrades the queue withholds shared builds from older workers.
+Builds can yield under pressure. The installed reserve governs memory
+stops for jobs. CPU charges use learned demand or the declaration on a
+first run. These are admission limits. Background priority and CPU
+accounting cannot guarantee foreground latency or cap instantaneous CPU
+use. Foreground activity does not trigger migration.
 
 ### Network and discovery
 

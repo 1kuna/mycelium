@@ -895,7 +895,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		w.checkRecoveredExits()
 	}
 	w.mu.Lock()
-	idle, generation := len(w.attempts) == 0, w.owners.generation
+	idle, generation := len(w.attempts) == 0 && w.preparation == nil, w.owners.generation
 	probeGeneration, paired := w.probeGeneration, w.unpaired == 0
 	var procs []contract.Process
 	var steps map[contract.AttemptRef]contract.AttemptRef
@@ -1182,6 +1182,7 @@ func (w *worker) checkin() contract.Checkin {
 		Ready:              ready,
 		Prewarm:            true,
 		PrewarmReceipts:    true,
+		BudgetedPrewarm:    true,
 		PublicEnvironments: true,
 		BuildStaging:       buildStaging,
 		Cached:             cached,
@@ -1190,6 +1191,9 @@ func (w *worker) checkin() contract.Checkin {
 	c.Environments = maps.Clone(w.prepFailures)
 	c.PreparationLog = w.prepLog
 	if prep := w.preparation; prep != nil {
+		if prep.limits != nil {
+			c.BuildRAM = prep.ram
+		}
 		if c.Environments == nil {
 			c.Environments = map[string]contract.EnvironmentPreparation{}
 		}

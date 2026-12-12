@@ -140,6 +140,12 @@ func accountMemory(mv *contract.MachineView) *machine {
 		}
 		m.holders = append(m.holders, h)
 	}
+	// The builder has no attempt reading to credit against its reservation.
+	if mv.BuildRAM > 0 && m.pools["ram"] != nil {
+		charged++
+		commits["ram"] += clampBytes(mv.BuildRAM)
+		m.pools["ram"].slack -= clampBytes(mv.BuildRAM)
+	}
 	m.released = len(readings) > 0
 	for name, pl := range m.pools {
 		pl.slack = min(pl.slack, pl.ceil-commits[name])

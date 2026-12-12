@@ -208,16 +208,32 @@ func admissionInventory(rec *store.Machine) contract.Inventory {
 
 // Keep worker observations intact so clearing the budget immediately
 // restores the installed profile, including any stricter local limits.
-func admissionSample(b contract.HostBudget, s contract.Sample) contract.Sample {
-	if b.MemoryGB == 0 {
+func admissionSample(rec *store.Machine, s contract.Sample) contract.Sample {
+	b, inv := rec.Budget, rec.Inventory
+	if b.MemoryGB == 0 && (inv.Role != "interactive" || inv.SliceGB == 0) {
 		return s
 	}
 	s.Pools = slices.Clone(s.Pools)
 	for i := range s.Pools {
-		if s.Pools[i].Name == "ram" {
-			s.Pools[i].BudgetBytes = b.MemoryGB << 30
-			s.Pools[i].InteractiveReserveBytes = b.ReserveGB << 30
+		p := &s.Pools[i]
+		if p.Name != "ram" {
+			continue
 		}
+		// Older workers reported the installed slice as physical RAM.
+		// Recover the physical base before subtracting the reserve once.
+		if inv.Role == "interactive" && inv.SliceGB > 0 {
+			slice := uint64(inv.SliceGB * (1 << 30))
+			if p.BudgetBytes == 0 && p.CapacityBytes == slice && inv.RAMBytes > slice {
+				p.CapacityBytes = inv.RAMBytes
+			}
+			if p.BudgetBytes == 0 || slice < p.BudgetBytes {
+				p.BudgetBytes = slice
+			}
+		}
+		if limit := b.MemoryGB << 30; limit > 0 && (p.BudgetBytes == 0 || limit < p.BudgetBytes) {
+			p.BudgetBytes = limit
+		}
+		p.InteractiveReserveBytes = max(p.InteractiveReserveBytes, b.ReserveGB<<30)
 	}
 	return s
 }
@@ -231,11 +247,12 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 	silent := m.lost || elapsed > silentAfter
 	inv := admissionInventory(&m.rec)
 	v := contract.MachineView{
-		ID: m.rec.ID, Version: m.rec.Version, Inventory: inv, Sample: admissionSample(m.rec.Budget, m.sample), Role: inv.Role,
+		ID: m.rec.ID, Version: m.rec.Version, Inventory: inv, Sample: admissionSample(&m.rec, m.sample), Role: inv.Role,
 		Fresh: !silent && !m.lastSeen.IsZero(), Silent: silent, Allowance: allowance,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: awaitingRAM(&m.rec, m.sample),
 		CustodyIncomplete: m.custodyIncomplete,
-		Prewarm:           m.prewarm, PublicEnvironments: m.publicEnvironments, Environments: m.environments, BuildStaging: m.buildStaging,
+		Prewarm:           m.prewarm && (inv.Role != "interactive" || m.budgetedPrewarm),
+		BuildRAM:          m.buildRAM, PublicEnvironments: m.publicEnvironments, Environments: m.environments, BuildStaging: m.buildStaging,
 	}
 	if v.Off == "" && m.rec.Leaving {
 		v.Off = "leaving"

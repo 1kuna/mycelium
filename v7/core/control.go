@@ -420,6 +420,17 @@ func (q *Queue) setHostBudget(r contract.HostOff) (contract.HostState, error) {
 	if st.Off == "" || !st.Quiescent {
 		return contract.HostState{}, apiErr(409, "host_not_drained", "take the host off and wait for it to become quiescent")
 	}
+	if r.Action == "budget" {
+		m := q.machines[r.Machine]
+		proposed := m.rec
+		proposed.Budget = r.HostBudget
+		s := admissionSample(&proposed, m.sample)
+		if s.MemoryStale || !slices.ContainsFunc(s.Pools, func(p contract.Pool) bool {
+			return p.Name == "ram" && p.Ceiling() > 0
+		}) {
+			return contract.HostState{}, apiErr(400, "host_control_invalid", "need a current RAM reading with capacity above the owner peak and reserves")
+		}
+	}
 	if err := q.tx(func(w *txn) error {
 		w.machine(r.Machine).Budget = r.HostBudget
 		w.kick = true
@@ -455,6 +466,6 @@ func (q *Queue) hostState(id string) contract.HostState {
 		}
 	}
 	fresh := !m.lastSeen.IsZero() && now.Sub(m.lastSeen) <= m.allowance()
-	s.Quiescent = fresh && len(s.Running) == 0 && m.reported == 0
+	s.Quiescent = fresh && len(s.Running) == 0 && m.reported == 0 && !m.preparing
 	return s
 }

@@ -767,6 +767,41 @@ func TestCheckCatchesBrokenPlans(t *testing.T) {
 	}
 }
 
+func TestInteractivePreparationSharesJobBudget(t *testing.T) {
+	m := node("shared", 16, 64, card{"cuda:0", "cuda", 24})
+	m.Role, m.Prewarm, m.Inventory.SliceCores = "interactive", true, 2
+	m.Sample.Pools[0].BudgetBytes = 4 * gb
+	m.Sample.Pools[0].InteractiveReserveBytes = 12 * gb
+	resident := cpuJob("resident", 1, 2)
+	run(&m, &resident, t0.Add(-time.Minute))
+	cold := cardJob("cold", "cuda", 1, 1, 1, 4)
+	cold.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env"}
+	check := func(want bool) {
+		t.Helper()
+		p := planChecked(t, snapshot([]contract.MachineView{m}, resident, cold))
+		if (p.Prewarm[m.ID] != nil) != want {
+			t.Fatalf("prewarm=%v, want %v: %+v", p.Prewarm, want, p.Reasons)
+		}
+	}
+	check(true)
+	if cores, ram := PreparationRoom(&m); cores != 1 || ram != 2*gb {
+		t.Fatalf("remaining %v cores and %d bytes", cores, ram)
+	}
+	m.Inventory.SliceCores = 1
+	check(false)
+	m.Inventory.SliceCores = 2
+	m.Sample.Attempts[0].HighWater = map[string]uint64{"ram": 4 * gb}
+	check(false)
+	m.Sample.Attempts[0].HighWater = nil
+	m.BuildRAM = 2 * gb
+	for _, cores := range []float64{2, 3} {
+		m.Inventory.SliceCores = cores
+		if p := planChecked(t, snapshot([]contract.MachineView{m}, resident, cpuJob("next", 1, 1))); len(p.Starts) != 0 {
+			t.Fatalf("reused builder reservation: %+v", p.Starts)
+		}
+	}
+}
+
 func TestInteractiveRAMBudget(t *testing.T) {
 	m := node("shared", 16, 64)
 	m.Role, m.Inventory.Role, m.Inventory.SliceCores = "interactive", "interactive", 3

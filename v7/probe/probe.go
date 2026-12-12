@@ -160,11 +160,11 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 	}
 	s := contract.Sample{Attempts: runtime.Readings(ctx, attempts)}
 	if total, avail, err := hostMemory(); err == nil {
-		capacity := total
+		var budget uint64
 		if p.cfg.Role == "interactive" && p.cfg.SliceGB > 0 {
-			capacity = uint64(p.cfg.SliceGB * (1 << 30))
+			budget = uint64(p.cfg.SliceGB * (1 << 30))
 		}
-		s.Pools = append(s.Pools, contract.Pool{Name: "ram", CapacityBytes: capacity, FreeBytes: avail,
+		s.Pools = append(s.Pools, contract.Pool{Name: "ram", CapacityBytes: total, BudgetBytes: budget, FreeBytes: avail,
 			ReserveBytes: uint64(p.cfg.ReserveGB * (1 << 30)), Pressure: p.pressure.read()})
 	}
 	s.At = time.Now()

@@ -13,6 +13,8 @@ import (
 var errPreparationPressure = errors.New("CPU, RAM or disk headroom needed by running work")
 
 type preparation struct {
+	limits  *contract.PreparationLimits
+	ram     uint64
 	key     string
 	id      string
 	logs    bool
@@ -47,13 +49,14 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	if failed := w.prepFailures[r.Key]; failed.RetryAt != nil && w.clock.Now().Before(*failed.RetryAt) {
 		return
 	}
-	ram := w.preparationRAM(w.sample)
-	if ram == 0 || w.clock.Now().Sub(w.memoryAt) > w.period || w.sample.FreeCPUs < 1 || w.sample.AtDiskFloor() {
+	cores, ram := w.preparationRoom(w.sample, reply.PrepareLimits)
+	if ram == 0 || w.clock.Now().Sub(w.memoryAt) > w.period || cores < 1 || w.sample.AtDiskFloor() {
 		return
 	}
 	ctx, cancel := context.WithCancelCause(w.ctx)
-	p := &preparation{key: r.Key, id: reply.PrepareID, logs: reply.PrepareLogs, started: w.clock.Now(), ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	p := &preparation{limits: reply.PrepareLimits, ram: ram, key: r.Key, id: reply.PrepareID, logs: reply.PrepareLogs, started: w.clock.Now(), ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	delete(w.prepFailures, p.key)
+	w.owners.generation++
 	w.preparation = p
 	deadline := w.clock.After(contract.EnvironmentBuildLimit)
 	go func() {
@@ -70,7 +73,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	defer close(p.done)
 	defer p.cancel(context.Canceled)
 	isolated := recipe.IsolatedImage()
-	act, err := w.cfg.Envs.Prepare(ctx, contract.EnvRequest{Recipe: recipe, BackgroundRAM: ram, OOMScoreAdj: 1000,
+	req := contract.EnvRequest{Recipe: recipe, BackgroundRAM: ram, OOMScoreAdj: 1000,
 		BuildBudget: contract.EnvironmentBuildLimit,
 		BuildRunning: func(running bool) {
 			w.mu.Lock()
@@ -79,7 +82,14 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 			if running {
 				w.poke()
 			}
-		}})
+		}}
+	if p.limits != nil {
+		req.PrepareStep = func(spec *contract.ProcessSpec) func() {
+			spec.Cores = 1
+			return func() {}
+		}
+	}
+	act, err := w.cfg.Envs.Prepare(ctx, req)
 	if err == nil {
 		w.cfg.Envs.Release(act.Key)
 	}
@@ -142,19 +152,31 @@ func (w *worker) stopPreparation() {
 	}
 }
 
-// preparationRAM is the uncommitted physical RAM. Every live attempt keeps
-// its expected growth allowance. The builder's tree is limited to this room.
+// Recheck the offer against local grants and any newer host reading.
+// The queue's grant is an upper bound even if more room has since opened.
 // The caller holds w.mu.
-func (w *worker) preparationRAM(s contract.Sample) uint64 {
+func (w *worker) preparationRoom(s contract.Sample, limits *contract.PreparationLimits) (float64, uint64) {
+	cores := s.FreeCPUs
 	for _, pool := range s.Pools {
-		if pool.Name != "ram" || pool.BlocksStart() {
+		if pool.Name != "ram" {
 			continue
 		}
-		free, ceiling := pool.FreeBytes-min(pool.FreeBytes, pool.ReserveBytes), pool.Ceiling()
+		var charged float64
+		if limits != nil {
+			pool.InteractiveReserveBytes = max(pool.InteractiveReserveBytes, limits.ReserveBytes)
+			if limits.BudgetBytes > 0 && (pool.BudgetBytes == 0 || limits.BudgetBytes < pool.BudgetBytes) {
+				pool.BudgetBytes = limits.BudgetBytes
+			}
+		}
+		if pool.BlocksStart() {
+			return 0, 0
+		}
+		free, ceiling := pool.FreeBytes-min(pool.FreeBytes, pool.AdmissionReserve()), pool.Ceiling()
 		for ref, a := range w.attempts {
-			if a.phase == contract.PhaseReleased || a.phase == contract.PhaseExited || a.phase == contract.PhaseRefused {
+			if !a.holdsResources() {
 				continue
 			}
+			charged += a.launch.Cores
 			var reading contract.AttemptReading
 			for _, r := range s.Attempts {
 				if r.Ref == ref {
@@ -166,15 +188,24 @@ func (w *worker) preparationRAM(s contract.Sample) uint64 {
 			free -= min(free, pending)
 			ceiling -= min(ceiling, commit)
 		}
-		return min(free, ceiling)
+		if limits != nil {
+			if limits.Cores > 0 {
+				cores = min(cores, limits.Cores-charged)
+			}
+			ceiling = min(ceiling, limits.GrantBytes)
+		}
+		return cores, min(free, ceiling)
 	}
-	return 0
+	return 0, 0
 }
 
 // checkPreparation yields only the builder when resources get tight.
 // The caller holds w.mu.
 func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
-	if p := w.preparation; p != nil && (hasRAM && w.preparationRAM(s) == 0 || s.AtDiskFloor()) {
-		p.cancel(errPreparationPressure)
+	if p := w.preparation; p != nil {
+		_, ram := w.preparationRoom(s, p.limits)
+		if hasRAM && ram == 0 || s.AtDiskFloor() {
+			p.cancel(errPreparationPressure)
+		}
 	}
 }
