@@ -74,6 +74,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe contract.EnvironmentRecipe, ram uint64) {
 	defer close(p.done)
 	defer p.cancel(context.Canceled)
+	isolated := recipe.IsolatedImage()
 	act, err := w.cfg.Envs.Prepare(ctx, contract.EnvRequest{Recipe: recipe, BackgroundRAM: ram, OOMScoreAdj: 1000,
 		BuildRunning: func(running bool) {
 			w.mu.Lock()
@@ -93,8 +94,9 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		failure := causeOf(err, contract.CauseEnvironmentBuildFailed)
 		// Keep a completed failure when cancellation or cleanup races with it.
 		buildFailed := failure.Code == contract.CauseEnvironmentBuildFailed && failure.DetailCode != "" || env.IsInstallerExit(err)
+		// Isolated build helpers can report a signal without wrapping cancellation.
 		pressureStoppedBuild := errors.Is(cancellation, errPreparationPressure) &&
-			(errors.Is(err, context.Canceled) || errors.Is(err, errPreparationPressure))
+			(isolated || errors.Is(err, context.Canceled) || errors.Is(err, errPreparationPressure))
 		retry := w.clock.Now().Add(preparationRetry)
 		report := contract.EnvironmentPreparation{State: contract.EnvironmentFailed, RetryAt: &retry, PrepareID: p.id}
 		switch {
@@ -107,13 +109,13 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 			report.Detail = "waiting for host or disk headroom to retry the build"
 		case failure.Code == contract.CauseEnvironmentNotReady:
 			report.Detail = "waiting for the environment cache to become available"
-		case recipe.IsolatedImage() && failure.Code == contract.CauseIsolatedBuildUnavailable:
+		case isolated && cancellation == nil && failure.Code == contract.CauseIsolatedBuildUnavailable:
 			report.Detail = failure.Reason
 			detailCode = failure.DetailCode
 			w.isolatesBuilds = false
 			w.inventory.IsolatedEnvironmentBuilds, w.sentInv = report.Detail, false
 		default:
-			if recipe.IsolatedImage() {
+			if isolated {
 				failure.DetailCode = cmp.Or(failure.DetailCode, contract.BuildDiagnosticUnknown)
 				failure.Reason = contract.BuildDiagnosticReason(failure.DetailCode)
 			}
@@ -131,7 +133,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		}
 	}
 	w.mu.Unlock()
-	if recipe.IsolatedImage() && detail != "" {
+	if isolated && detail != "" {
 		if detailCode != "" {
 			detail = detailCode + ": " + detail
 		}

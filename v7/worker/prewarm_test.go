@@ -67,11 +67,15 @@ func TestIsolatedBuildProbeDoesNotBlockWorkerStartup(t *testing.T) {
 
 type failedPreparation struct {
 	fakeEnvs
-	cause contract.Cause
-	err   error
+	cause  contract.Cause
+	err    error
+	cancel func()
 }
 
 func (e failedPreparation) Prepare(context.Context, contract.EnvRequest) (contract.Activation, error) {
+	if e.cancel != nil {
+		e.cancel()
+	}
 	if e.cause.Code == "" {
 		return contract.Activation{}, e.err
 	}
@@ -80,13 +84,14 @@ func (e failedPreparation) Prepare(context.Context, contract.EnvRequest) (contra
 
 func TestIsolatedPreparationFailureCheckin(t *testing.T) {
 	for _, tc := range []struct {
-		code, detail, reason string
-		disable              bool
+		name, code, detail, reason string
+		disable, pressure          bool
 	}{
-		{contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticBackend, contract.BuildDiagnosticReason(contract.BuildDiagnosticBackend), false},
-		{contract.CauseIsolatedBuildUnavailable, contract.BuildDiagnosticStaging, "bounded staging requires fuse2fs on PATH", true},
+		{name: "installer failure", code: contract.CauseEnvironmentBuildFailed, detail: contract.BuildDiagnosticBackend, reason: contract.BuildDiagnosticReason(contract.BuildDiagnosticBackend)},
+		{name: "missing staging tool", code: contract.CauseIsolatedBuildUnavailable, detail: contract.BuildDiagnosticStaging, reason: "bounded staging requires fuse2fs on PATH", disable: true},
+		{name: "pressure during detach", code: contract.CauseIsolatedBuildUnavailable, detail: contract.BuildDiagnosticStaging, reason: contract.BuildDiagnosticReason(contract.BuildDiagnosticStaging), pressure: true},
 	} {
-		t.Run(tc.code, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			var logged bytes.Buffer
 			previous := log.Writer()
 			log.SetOutput(&logged)
@@ -96,16 +101,30 @@ func TestIsolatedPreparationFailureCheckin(t *testing.T) {
 			w.inventory.IsolatedEnvironmentBuilds = "ready"
 			w.isolatesBuilds, w.wheelViewsProven, w.sentInv = true, true, true
 			reason := tc.reason
-			if !tc.disable {
+			subprocessErr := errors.New("private installer output")
+			if tc.pressure {
+				subprocessErr = errors.New("signal: killed")
+			} else if !tc.disable {
 				reason = "private installer output"
 			}
-			w.cfg.Envs = failedPreparation{err: errors.New("private installer output"), cause: contract.Cause{Operation: "environment", Class: "host", Code: tc.code,
+			fixture := failedPreparation{err: subprocessErr, cause: contract.Cause{Operation: "environment", Class: "host", Code: tc.code,
 				DetailCode: tc.detail, Reason: reason}}
 			ctx, cancel := context.WithCancelCause(t.Context())
+			if tc.pressure {
+				fixture.cancel = func() { cancel(errPreparationPressure) }
+			}
+			w.cfg.Envs = fixture
 			p := &preparation{key: "image", id: "request", ctx: ctx, cancel: cancel, done: make(chan struct{})}
 			w.buildEnvironment(ctx, p, contract.EnvironmentRecipe{Key: p.key, ImageKey: p.key}, 1)
 			c := w.checkin()
 			report := c.Environments[p.key]
+			if tc.pressure {
+				if report.Detail != "waiting for host or disk headroom to retry the build" || report.Cause != nil ||
+					report.RetryAt == nil || report.PrepareID != p.id || !w.isolatesBuilds || w.inventory.IsolatedEnvironmentBuilds != "ready" {
+					t.Fatalf("canceled detach should wait without withdrawing isolation: report %+v, inventory %+v", report, c.Inventory)
+				}
+				return
+			}
 			if report.Detail != tc.reason || report.PrepareID != p.id {
 				t.Fatalf("expected the failure detail on the matching receipt: %+v", report)
 			}
@@ -133,7 +152,7 @@ func TestPreparationHeadroomRequiresResourceRefusal(t *testing.T) {
 		{name: "hash failure with concurrent deadline", diagnostic: contract.BuildDiagnosticHashMismatch, cancel: context.DeadlineExceeded},
 		{name: "hash failure joined with cleanup ENOSPC", diagnostic: contract.BuildDiagnosticHashMismatch, err: syscall.ENOSPC},
 		{name: "disk error reported by installer", diagnostic: contract.BuildDiagnosticDiskLimit},
-		{name: "unclassified error with concurrent pressure", diagnostic: contract.BuildDiagnosticUnknown, cancel: errPreparationPressure, err: errors.New("installer failed")},
+		{name: "unclassified subprocess error with concurrent pressure", cancel: errPreparationPressure, err: errors.New("installer failed")},
 		{name: "worker canceled for measured pressure", cancel: errPreparationPressure, err: context.Canceled},
 		{name: "preparation returned the pressure cause", cancel: errPreparationPressure, err: errPreparationPressure},
 		{name: "filesystem refused allocation", err: syscall.ENOSPC},
@@ -141,7 +160,7 @@ func TestPreparationHeadroomRequiresResourceRefusal(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newHarness(t).w
 			fixture := failedPreparation{err: tc.err}
-			if tc.diagnostic != "" && tc.diagnostic != contract.BuildDiagnosticUnknown {
+			if tc.diagnostic != "" {
 				fixture.cause = contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed, DetailCode: tc.diagnostic}
 			}
 			w.cfg.Envs = fixture

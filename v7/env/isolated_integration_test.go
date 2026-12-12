@@ -263,6 +263,73 @@ func TestIsolatedBuildPreservesVerificationCancellation(t *testing.T) {
 	}
 }
 
+type canceledCopyAdmission struct {
+	contract.Sweeper
+	cancel context.CancelFunc
+}
+
+func (s canceledCopyAdmission) Need(context.Context, string, uint64) error {
+	s.cancel()
+	return nil
+}
+
+func TestIsolatedBuildPreservesPublicationCancellation(t *testing.T) {
+	if reason := buildVolumeDependencyProblem(); reason != "" {
+		t.Skip(reason)
+	}
+	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+	for _, tc := range []struct {
+		name            string
+		detach, publish bool
+	}{
+		{name: "detach canceled", detach: true},
+		{name: "publisher killed"},
+		{name: "rename committed", publish: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &stepRunner{install: func(spec contract.ProcessSpec) error {
+				venv := spec.Env["UV_PROJECT_ENVIRONMENT"]
+				if err := os.Rename(filepath.Join(spec.Workdir, "venv"), venv); err != nil {
+					return err
+				}
+				return os.WriteFile(filepath.Join(venv, "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
+			}}
+			c := newCacheAt(t.TempDir(), nil, runner, nil)
+			c.stagingBytes = 96 << 20
+			r := sourceLockFixture(t, "registry")
+			r.Key = isolatedImageKey(r, "fixture")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.detach {
+				c.sweep = canceledCopyAdmission{cancel: cancel}
+			} else {
+				c.publish = func(_ context.Context, _ string, rename func() error) error {
+					cancel()
+					if tc.publish {
+						return rename()
+					}
+					return errors.New("signal: killed")
+				}
+			}
+			_, err := c.buildIsolated(ctx, contract.EnvRequest{Recipe: r}, io.Discard)
+			if ctx.Err() == nil || err != context.Canceled {
+				t.Errorf("publication did not return cancellation: %v (context: %v)", err, ctx.Err())
+			}
+			if _, err := os.Stat(filepath.Join(c.root, publicBuilds, r.Key)); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("publication left its staging directory: %v", err)
+			}
+			m, err := readMarker(c.envDir(r.Key))
+			if tc.publish {
+				if err != nil || m.Key != r.Key || !m.IsolatedBuild {
+					t.Fatalf("cancellation lost the published image: %+v (%v)", m, err)
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("failed publication left a ready image: %v", err)
+			}
+		})
+	}
+}
+
 func fixturePinnedUV(t *testing.T, script string) {
 	t.Helper()
 	var archive bytes.Buffer
