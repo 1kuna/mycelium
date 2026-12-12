@@ -17,7 +17,7 @@ func (f *seedFile) location(name string) (string, string, error) {
 	if err := registerSeedVFS(); err != nil {
 		return "", "", err
 	}
-	return fmt.Sprintf("/proc/self/fd/%d/%s", f.dir.Fd(), name), "vfs=" + seedVFSName + "&", nil
+	return fmt.Sprintf("/proc/self/fd/%d/%s", f.dir.Fd(), name), "vfs=" + seedVFSName + "&_pragma=temp_store(MEMORY)&", nil
 }
 
 const seedVFSName = "unix-mycelium-seed"

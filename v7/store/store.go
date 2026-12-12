@@ -135,7 +135,11 @@ type DB struct {
 
 // Open opens or creates the database at path.
 func Open(path string, clock contract.Clock) (*DB, error) {
-	return open(path, clock, standalone)
+	path, err := sqlitePath(path)
+	if err != nil {
+		return nil, err
+	}
+	return openDatabase(path, nil, clock, standalone)
 }
 
 type databaseRole int
@@ -165,20 +169,12 @@ func sqliteDSN(path, query string) string {
 	return u.String()
 }
 
-func open(path string, clock contract.Clock, role databaseRole) (*DB, error) {
-	path, err := sqlitePath(path)
-	if err != nil {
-		return nil, err
-	}
-	return openDatabase(path, "", clock, role)
-}
-
-func openDatabase(path, options string, clock contract.Clock, role databaseRole) (*DB, error) {
+func openDatabase(path string, file *seedFile, clock contract.Clock, role databaseRole) (*DB, error) {
 	mode := "rwc"
 	if role != standalone {
 		mode = "rw"
 	}
-	w, err := sql.Open("sqlite", sqliteDSN(path, options+"mode="+mode+"&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"))
+	w, err := file.pool(path, "mode="+mode+"&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)")
 	if err != nil {
 		return nil, err
 	}
@@ -200,7 +196,7 @@ func openDatabase(path, options string, clock contract.Clock, role databaseRole)
 			}
 		}
 	}
-	r, err := sql.Open("sqlite", sqliteDSN(path, options+"mode=ro&_pragma=query_only(1)"))
+	r, err := file.pool(path, "mode=ro&_pragma=query_only(1)")
 	if err != nil {
 		w.Close()
 		return nil, err

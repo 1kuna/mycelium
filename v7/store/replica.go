@@ -177,7 +177,12 @@ func OpenReplica(path string, id ReplicaID, clock contract.Clock) (*DB, Position
 	if !id.Valid() || clock == nil {
 		return nil, Position{}, errors.New("store: replica requires a valid identity and clock")
 	}
-	d, err := open(path, clock, replica)
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return nil, Position{}, err
+	}
+	defer root.Close()
+	d, err := openMemberAt(root, filepath.Base(path), clock, replica)
 	if err != nil {
 		return nil, Position{}, err
 	}
