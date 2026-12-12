@@ -31,12 +31,13 @@ type Server struct {
 }
 
 type decision struct {
-	once   sync.Once
-	commit chan Confirm
-	done   chan struct{}
-	proc   contract.Process
-	err    error
-	failed *contract.Exit // committed, but the guest could not release the supervisor
+	once    sync.Once
+	commit  chan Confirm
+	done    chan struct{}
+	proc    contract.Process
+	err     error
+	custody contract.Custody
+	failed  *contract.Exit // committed, but the guest could not release the supervisor
 }
 
 const socket = "/run/mycelium/bridge.sock"
@@ -128,6 +129,9 @@ func (b *Server) Begin(req Begin, reply *Prepared) error {
 	ready := make(chan contract.Custody, 1)
 	committed := false
 	s.Record = func(c contract.Custody) error {
+		b.mu.Lock()
+		d.custody = c
+		b.mu.Unlock()
 		ready <- c
 		timer := time.NewTimer(45 * time.Second) // an orphaned pipe must never authorize a start
 		defer timer.Stop()
@@ -225,6 +229,30 @@ func (b *Server) Adopt(req Resume, _ *bool) error {
 	if !childOfMount(req.Custody.Dirs.Root) {
 		return errors.New("the saved attempt is outside the Mycelium mount")
 	}
+	// A restarted worker chooses a new RPC identity. Its durable custody
+	// still names the exact supervisor, even if release failed and there
+	// is no process left for the runtime to adopt.
+	b.mu.Lock()
+	for id, d := range b.decisions {
+		if d.custody != req.Custody {
+			continue
+		}
+		b.mu.Unlock()
+		<-d.done // a restart can race the original Confirm
+		b.mu.Lock()
+		if d.failed != nil {
+			if b.decisions[id] != d || b.processes[req.ID] != nil || req.ID != id && b.decisions[req.ID] != nil {
+				b.mu.Unlock()
+				return errors.New("WSL launch identity changed during adoption")
+			}
+			delete(b.decisions, id)
+			b.decisions[req.ID] = d
+			b.mu.Unlock()
+			return nil
+		}
+		break
+	}
+	b.mu.Unlock()
 	p, err := b.runner.Adopt(context.Background(), req.Custody, nil, 0)
 	if err != nil {
 		return err
