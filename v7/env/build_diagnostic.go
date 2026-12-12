@@ -1,9 +1,12 @@
 package env
 
 import (
+	"context"
 	"errors"
 	"log"
+	"os/exec"
 	"strings"
+	"syscall"
 
 	"mycelium/v7/contract"
 )
@@ -27,7 +30,7 @@ func (o *installerOutput) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-func isolatedBuildFailure(code, detail string, err error) *contract.CauseError {
+func buildFailure(code, detail string, err error) *contract.CauseError {
 	return &contract.CauseError{
 		Cause: contract.Cause{Operation: "environment", Class: "host", Code: code,
 			DetailCode: detail, Reason: contract.BuildDiagnosticReason(detail)},
@@ -40,23 +43,56 @@ func isolationSetupFailure(detail string, err error) *contract.CauseError {
 	if err != nil && !errors.As(err, &exit) {
 		log.Printf("worker: isolated build setup %s: %.1024q", detail, err.Error())
 	}
-	return isolatedBuildFailure(contract.CauseIsolatedBuildUnavailable, detail, err)
+	return buildFailure(contract.CauseIsolatedBuildUnavailable, detail, err)
 }
 
-func isolatedInstallerFailure(err error, output installerOutput) error {
+func isolatedInstallerFailure(key string, err error, output installerOutput, lock installerLock) error {
 	var exit *buildStepExit
-	if !errors.As(err, &exit) || exit.exit.Cause != nil && !exit.exit.OOM {
+	if !buildResourceRefusal(err) && (!errors.As(err, &exit) || exit.exit.Cause != nil) {
+		if len(output.tail) > 0 {
+			logInstallerFailure(key, err, output)
+		}
 		return isolationSetupFailure(contract.BuildDiagnosticSandbox, err)
 	}
-	return isolatedBuildFailure(contract.CauseEnvironmentBuildFailed, installerDiagnostic(output.tail), err)
+	return installerFailure(key, err, output, lock, func() string { return pinnedUVVersion })
+}
+
+func logInstallerFailure(key string, err error, output installerOutput) {
+	log.Printf("worker: environment %q: installer failed: %.1024q; output tail: %q", short(key), err.Error(), output.tail)
+}
+
+func buildResourceRefusal(err error) bool {
+	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.ENOMEM)
+}
+
+func installerFailure(key string, err error, output installerOutput, lock installerLock, version func() string) error {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	logInstallerFailure(key, err, output)
+	if buildResourceRefusal(err) {
+		// A typed host allocation failure asks the worker to wait for headroom.
+		return err
+	}
+	detail := installerDiagnostic(output.tail, lock, version)
+	if detail == contract.BuildDiagnosticLockVersion {
+		return lock.failure(version(), err)
+	}
+	if errors.Is(err, exec.ErrNotFound) {
+		detail = contract.BuildDiagnosticMissingTool
+	}
+	return buildFailure(contract.CauseEnvironmentBuildFailed, detail, err)
 }
 
 // Output can select a fixed finding. Only a typed runtime fault can change
 // the worker's capability or the job's retry policy.
-func installerDiagnostic(output []byte) string {
+func installerDiagnostic(output []byte, lock installerLock, version func() string) string {
 	text := strings.ToLower(string(output))
 	switch {
-	case strings.Contains(text, "hash mismatch"), strings.Contains(text, "hashes do not match"):
+	case lock.rejectedBy(text, version):
+		return contract.BuildDiagnosticLockVersion
+	case strings.Contains(text, "hash mismatch"), strings.Contains(text, "hashes do not match"),
+		strings.Contains(text, "integrity checksum failed"), strings.Contains(text, "code eintegrity"):
 		return contract.BuildDiagnosticHashMismatch
 	case strings.Contains(text, "no space left on device"), strings.Contains(text, "disk quota exceeded"):
 		return contract.BuildDiagnosticDiskLimit

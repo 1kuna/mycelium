@@ -50,6 +50,7 @@ type exitRecord struct {
 	Pending  bool       `json:"pending,omitempty"`
 	Code     int        `json:"code"`
 	Signaled bool       `json:"signaled,omitempty"`
+	DiskFull bool       `json:"disk_full,omitempty"`
 	Cause    string     `json:"cause,omitempty"`
 	Fault    string     `json:"fault,omitempty"`
 	Started  *time.Time `json:"started,omitempty"` // when main began, if it did
@@ -402,7 +403,7 @@ func (p *process) recordedExit() contract.Exit {
 			}
 			p.mu.Unlock()
 		}
-		return contract.Exit{Code: rec.Code, Signaled: rec.Signaled, Cause: rec.cause(), At: rec.At}
+		return contract.Exit{Code: rec.Code, Signaled: rec.Signaled, DiskFull: rec.DiskFull, Cause: rec.cause(), At: rec.At}
 	}
 	return contract.Exit{Code: -1, Signaled: true, Cause: &contract.Cause{Operation: "run", Class: "host", Code: contract.CauseExitUnknown}}
 }

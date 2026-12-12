@@ -177,6 +177,9 @@ func OtherPreparation(reports map[string]EnvironmentPreparation, key string) str
 // EnvironmentBuildLimit bounds a background preparation, including downloads.
 const EnvironmentBuildLimit = 2 * time.Hour
 
+// EnvironmentRetryDelay gives a worker time to recover headroom before trying again.
+const EnvironmentRetryDelay = time.Minute
+
 // EnvironmentBuildStagingBytes caps the preallocated isolated build volume
 // and the verified copy published from it.
 const EnvironmentBuildStagingBytes = 16 << 30
@@ -217,6 +220,11 @@ const (
 
 const CauseEnvironmentNotReady = "environment_not_ready"
 
+const (
+	CauseDiskHeadroom   = "disk_headroom"
+	CauseMemoryHeadroom = "memory_headroom"
+)
+
 // CauseEnvironmentBuildFailed is a setup failure without recipe-wide
 // evidence. The queue tries another route within its infrastructure budget.
 const CauseEnvironmentBuildFailed = "environment_failed"
@@ -240,9 +248,11 @@ const (
 	BuildDiagnosticStaging      = "build_staging_unavailable"
 	BuildDiagnosticIntegrity    = "build_image_verification_failed"
 	BuildDiagnosticUnknown      = "build_failure_unknown"
+	BuildDiagnosticLockVersion  = "lock_newer_than_worker_tool"
+	BuildDiagnosticTimeout      = "build_timed_out"
 )
 
-// BuildDiagnosticReason is the public description of an isolated build finding.
+// BuildDiagnosticReason is the public description of an environment build finding.
 func BuildDiagnosticReason(code string) string {
 	switch code {
 	case BuildDiagnosticHashMismatch:
@@ -250,11 +260,11 @@ func BuildDiagnosticReason(code string) string {
 	case BuildDiagnosticNetwork:
 		return "the installer could not reach a package registry or download server"
 	case BuildDiagnosticBackend:
-		return "the Python build backend failed while preparing a dependency"
+		return "the package build backend failed while preparing a dependency"
 	case BuildDiagnosticMissingTool:
 		return "a required build tool is unavailable"
 	case BuildDiagnosticDiskLimit:
-		return "the isolated build exceeded its staging disk limit"
+		return "the environment build ran out of disk space"
 	case BuildDiagnosticGit:
 		return "the installer could not fetch a locked Git dependency"
 	case BuildDiagnosticSandbox:
@@ -263,8 +273,12 @@ func BuildDiagnosticReason(code string) string {
 		return "the worker could not prepare bounded staging for isolated builds"
 	case BuildDiagnosticIntegrity:
 		return "the built Python image failed verification"
+	case BuildDiagnosticLockVersion:
+		return "the lock requires a newer package manager than this worker provides"
+	case BuildDiagnosticTimeout:
+		return "the environment build exceeded its two-hour limit"
 	default:
-		return "the isolated environment build failed for an unknown reason"
+		return "the environment build failed for an unknown reason"
 	}
 }
 

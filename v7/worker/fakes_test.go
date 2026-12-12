@@ -55,6 +55,7 @@ type fakeAPI struct {
 	// its previous session. Reports under any other session are stale.
 	session           string
 	logGate           chan struct{} // when set, AppendLogs waits on it: a slow link
+	logsOffline       bool          // only log uploads fail; check-ins keep working
 	busy              int           // the next n results are refused: retention is removing a named file
 	pendingCheckpoint bool          // the exact attempt's expired custody is awaiting proof
 	saves             []contract.CheckpointPublication
@@ -144,7 +145,7 @@ func (f *fakeAPI) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.offline {
+	if f.offline || f.logsOffline {
 		return errOffline
 	}
 	for _, c := range b.Chunks {
@@ -398,15 +399,11 @@ func (p *fakeProber) set(f func(*contract.Sample)) {
 	p.mu.Unlock()
 }
 
-type fakeEnvs struct{ fail error } // fail: the build prints a line and fails with it
+type fakeEnvs struct{}
 
-func (e fakeEnvs) Prepare(_ context.Context, req contract.EnvRequest) (contract.Activation, error) {
+func (fakeEnvs) Prepare(_ context.Context, req contract.EnvRequest) (contract.Activation, error) {
 	if req.ViewRoot != "" {
 		return contract.Activation{}, contract.ErrPublicViewUnavailable
-	}
-	if e.fail != nil {
-		io.WriteString(req.Logs, "error: build output\n")
-		return contract.Activation{}, e.fail
 	}
 	if req.Logs != nil {
 		io.WriteString(req.Logs, "environment ready\n")

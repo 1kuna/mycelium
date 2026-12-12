@@ -1,21 +1,14 @@
 package worker
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"log"
-	"syscall"
 	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
-	"mycelium/v7/files"
 )
-
-// A failed package manager or a resource refusal must not loop at the
-// worker check-in rate. Later ranked keys can build during this cooldown.
-const preparationRetry = time.Minute
 
 var errPreparationPressure = errors.New("CPU, RAM or disk headroom needed by running work")
 
@@ -88,57 +81,48 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	if err == nil {
 		w.cfg.Envs.Release(act.Key)
 	}
-	var detail, detailCode string
+	var reported *contract.Cause
 	w.mu.Lock()
 	w.preparation = nil
 	if cancellation := context.Cause(ctx); err != nil && !errors.Is(cancellation, context.Canceled) {
 		failure := causeOf(err, contract.CauseEnvironmentBuildFailed)
 		// Keep a completed failure when cancellation or cleanup races with it.
 		buildFailed := failure.Code == contract.CauseEnvironmentBuildFailed && failure.DetailCode != "" || env.IsInstallerExit(err)
+		headroom := environmentHeadroom(failure, err)
 		// Isolated build helpers can report a signal without wrapping cancellation.
 		pressureStoppedBuild := errors.Is(cancellation, errPreparationPressure) &&
 			(isolated || errors.Is(err, context.Canceled) || errors.Is(err, errPreparationPressure))
-		retry := w.clock.Now().Add(preparationRetry)
+		retry := w.clock.Now().Add(contract.EnvironmentRetryDelay)
 		report := contract.EnvironmentPreparation{State: contract.EnvironmentFailed, RetryAt: &retry, PrepareID: p.id}
 		switch {
-		case !buildFailed && errors.Is(cancellation, context.DeadlineExceeded):
-			report.Detail = "environment build exceeded its two-hour limit"
-			report.Cause = &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed, Reason: report.Detail}
+		case !buildFailed && headroom == nil && errors.Is(cancellation, context.DeadlineExceeded):
+			report.Cause = &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed,
+				DetailCode: contract.BuildDiagnosticTimeout, Reason: contract.BuildDiagnosticReason(contract.BuildDiagnosticTimeout)}
 		case failure.LaunchFaultCode() != "":
 			report.Cause, report.Detail = failure, failure.Reason
-		case !buildFailed && (pressureStoppedBuild || errors.Is(err, syscall.ENOSPC) || errors.Is(err, files.ErrNoRoom) || failure.Class == "storage_full"):
+		case !buildFailed && (pressureStoppedBuild || headroom != nil):
 			report.Detail = "waiting for host or disk headroom to retry the build"
 		case failure.Code == contract.CauseEnvironmentNotReady:
 			report.Detail = "waiting for the environment cache to become available"
 		case isolated && cancellation == nil && failure.Code == contract.CauseIsolatedBuildUnavailable:
-			report.Detail = failure.Reason
-			detailCode = failure.DetailCode
-			w.isolatesBuilds = false
-			w.inventory.IsolatedEnvironmentBuilds, w.sentInv = report.Detail, false
-		default:
-			if isolated {
-				failure.DetailCode = cmp.Or(failure.DetailCode, contract.BuildDiagnosticUnknown)
-				failure.Reason = contract.BuildDiagnosticReason(failure.DetailCode)
-			}
-			report.Detail = cmp.Or(failure.Reason, "environment build failed; check the lock and worker's package tools")
-			failure.Operation, failure.Code, failure.Reason = "environment", contract.CauseEnvironmentBuildFailed, report.Detail
 			report.Cause = failure
+			w.isolatesBuilds = false
+			w.inventory.IsolatedEnvironmentBuilds, w.sentInv = failure.Reason, false
+		default:
+			report.Cause = environmentFailure(failure, err)
+		}
+		if report.Cause != nil {
+			report.Detail = report.Cause.Reason
 		}
 		if w.prepFailures == nil {
 			w.prepFailures = map[string]contract.EnvironmentPreparation{}
 		}
 		w.prepFailures[p.key] = report
-		detail = report.Detail
-		if report.Cause != nil {
-			detailCode = report.Cause.DetailCode
-		}
+		reported = report.Cause
 	}
 	w.mu.Unlock()
-	if isolated && detail != "" {
-		if detailCode != "" {
-			detail = detailCode + ": " + detail
-		}
-		log.Printf("worker: isolated environment %s: %s", p.key, detail)
+	if reported != nil {
+		log.Printf("worker: environment %.12q: %s: %s; error: %.1024q", p.key, reported.DetailCode, reported.Reason, environmentErrorText(err))
 	}
 	w.poke()
 }

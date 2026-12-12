@@ -12,6 +12,7 @@ import (
 	stdhash "hash"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -37,10 +38,11 @@ func (c *Cache) checkCachedWheels(ctx context.Context, key string, logs io.Write
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		log.Printf("worker: environment %q: cached wheel verification: %.1024q", short(key), err.Error())
 		if removeErr := c.removeEnvironment(key); removeErr != nil {
 			return fmt.Errorf("environment %s has invalid wheel records: %w", short(key), errors.Join(err, removeErr))
 		}
-		fmt.Fprintf(logs, "environment %s: evicted incomplete wheel install: %v\n", short(key), err)
+		fmt.Fprintf(logs, "environment %s: evicted incomplete wheel install\n", short(key))
 		return nil
 	}
 	m.WheelRecordsChecked = true

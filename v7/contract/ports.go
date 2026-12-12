@@ -328,6 +328,7 @@ type ProcessSpec struct {
 	OverlayRoot     string   // extra trusted upper-directory root for extension preparation
 	ReadOnly        []string // forbid writing these paths even without a full sandbox
 	Background      bool     // shared host: background priority (MY-62)
+	StreamLogsOnly  bool     // private installer output goes to Logs without a recovery spool
 	Logs            io.Writer
 
 	PlainPayload bool     // native payload, eligible for a dedicated job user on macOS
@@ -403,6 +404,7 @@ type Exit struct {
 	Code     int
 	Signaled bool
 	OOM      bool   // kernel memory kill
+	DiskFull bool   // supervisor setup could not allocate disk space
 	RAMPeak  uint64 // the kernel's high-water of the tree's RAM charge at exit, page cache included (cgroup memory.peak), or the reading that crossed a cap Mycelium enforces; 0 where neither exists
 	Cause    *Cause // set when Mycelium, not the command, ended the tree (launcher or sidecar failure), or lost its exit
 	At       time.Time

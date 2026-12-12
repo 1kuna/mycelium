@@ -169,10 +169,13 @@ retired `--environment-cache-bytes` is accepted and ignored for one release. Pla
 model) is already ready, and estimates build time from measured builds. Idle
 workers build environments for waiting jobs ahead of time.
 
-A build failure that isn't transient excludes only that worker, target and
-recipe; the job stays queued and runs elsewhere. Status names the failed build
-and its log. Changing the recipe clears the exclusion. Each worker's disk
-sweep frees environments in the same order when its disk is tight.
+A worker-side build failure can retry on another eligible worker. Status and
+history report the build finding, including failures before the first attempt.
+`myce status JOB --json` puts the finding in `execution_cause.detail_code`.
+For `lock_newer_than_worker_tool`, update the worker's package manager or
+regenerate the lock in a format the worker can read. The worker logs a bounded
+tail of failed installer output locally. Each worker's disk sweep frees
+environments in the same order when its disk is tight.
 
 ## Command environment and native library precedence
 

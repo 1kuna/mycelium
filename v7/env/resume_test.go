@@ -1,6 +1,7 @@
 package env
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -190,6 +191,29 @@ func TestInterruptedUVInstallRebuildsFromCleanDirectory(t *testing.T) {
 	}
 	if entries := c.Entries(); len(entries) != 1 || entries[0].Key != act.Key {
 		t.Fatalf("entries %+v", entries)
+	}
+}
+
+func TestCachedWheelEvictionKeepsPathsOutOfJobLogs(t *testing.T) {
+	c, _, _ := newCache(t)
+	const key = "fixture"
+	dir := c.envDir(key)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(marker{Key: key, Activation: map[string]string{"VIRTUAL_ENV": "private-wheel-path"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFile(filepath.Join(dir, markerFile), data); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	if err := c.checkCachedWheels(t.Context(), key, &logs); err != nil {
+		t.Fatal(err)
+	}
+	if got := logs.String(); got != "environment fixture: evicted incomplete wheel install\n" {
+		t.Fatalf("job log contains private wheel diagnostics: %q", got)
 	}
 }
 

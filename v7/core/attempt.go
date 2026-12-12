@@ -66,8 +66,10 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if cause != nil {
 		var blocker, refusal string
 		switch cause.Code {
-		case "disk_headroom":
-			blocker, refusal = contract.CapacityDisk, "staging"
+		case contract.CauseDiskHeadroom:
+			blocker, refusal = contract.CapacityDisk, cmp.Or(cause.Operation, "staging")
+		case contract.CauseMemoryHeadroom:
+			blocker, refusal = contract.CapacityMemory, cause.Operation
 		case string(contract.StopOwner):
 			blocker = contract.CapacityOwner
 		case contract.CauseMemoryOverExpected:
@@ -163,6 +165,17 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		q.finish(w, j, contract.StateFailed, "command_failed", "the command failed")
 	case outcome == contract.OutcomeHostFault && buildRefusal:
 		q.retryEnvironmentBuild(w, j, a.Machine, cause)
+	case outcome == contract.OutcomePlanned && a.Phase == contract.PhaseRefused && cause.IsEnvironmentHeadroom():
+		j.Cause = cause
+		wait := make(map[string]time.Time, len(j.EnvironmentHeadroomUntil)+1)
+		for machine, until := range j.EnvironmentHeadroomUntil {
+			if until.After(w.now) {
+				wait[machine] = until
+			}
+		}
+		wait[a.Machine] = w.now.Add(contract.EnvironmentRetryDelay)
+		j.EnvironmentHeadroomUntil = wait
+		q.requeue(w, j, cmp.Or(cause.Reason, causeText(cause)))
 	case outcome == contract.OutcomeHostFault && a.StartedAt != nil:
 		j.Cause = cause
 		if recordLoss(j) {
@@ -189,11 +202,15 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, cause *contract.Cause) {
 	j.Cause = cause
 	recordRefusal(j, machine)
+	finding := cmp.Or(cause.Reason, causeText(cause))
+	if cause.DetailCode != "" {
+		finding = cause.DetailCode + ": " + finding
+	}
 	if recordLoss(j) {
-		q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "environment build retries exhausted. "+cmp.Or(cause.Reason, causeText(cause)))
+		q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "environment build retries exhausted. "+finding)
 		return
 	}
-	q.requeue(w, j, "environment build failed on "+machine+": "+causeText(cause))
+	q.requeue(w, j, "environment build failed on "+machine+": "+finding)
 }
 
 func recordRefusal(j *store.Job, machine string) {
