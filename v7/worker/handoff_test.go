@@ -342,7 +342,15 @@ func TestReplicatedStartRAM(t *testing.T) {
 					}
 					return
 				}
-				h.cycle()
+				select {
+				case <-h.w.wake:
+				default:
+				}
+				h.w.observe(h.ctx, true)
+				if len(h.w.wake) == 0 && h.phase(ref1, contract.PhaseRefused)() {
+					t.Fatal("post-refusal sample did not wake the heartbeat")
+				}
+				h.w.cycle(h.ctx)
 				r, ok := h.report(ref1)
 				if !ok || r.Phase != contract.PhaseRefused || r.Started || r.Cause == nil ||
 					r.Cause.Code != contract.CauseMemoryHeadroom || r.Cause.Operation != "launch" || h.runner.count() != 0 {
@@ -619,6 +627,33 @@ func TestReplicatedExitDuringSample(t *testing.T) {
 	})
 }
 
+func TestReplicatedUnpairedSample(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, _ := replicatedWorker(t)
+		h.cycle()
+		seq := h.w.sample.Sequence
+		gate := make(chan struct{})
+		h.prober.gate = gate
+		go h.w.observe(h.ctx, false)
+		synctest.Wait()
+		a := h.w.newAttempt(*start(ref1).Launch, record{})
+		h.w.attempts[ref1] = a
+		var spec contract.ProcessSpec
+		defer h.w.trackSupervisor(a, &spec)()
+		close(gate)
+		synctest.Wait()
+		h.w.observe(h.ctx, false)
+		if h.w.sample.Sequence != seq {
+			t.Fatal("published a probe without the new supervisor's footprint")
+		}
+		spec.Observe(newProc(ref1, a.dirs, h.ev))
+		h.w.observe(h.ctx, false)
+		if h.w.sample.Sequence != seq+1 {
+			t.Fatal("sampler did not resume after pairing")
+		}
+	})
+}
+
 func TestReplicatedSampleOrder(t *testing.T) {
 	h, _ := replicatedWorker(t)
 	h.cycle()
@@ -649,6 +684,8 @@ func TestReplicatedSampleOrder(t *testing.T) {
 func TestReplicatedRefusalRefresh(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, api := replicatedWorker(t)
+		flush := make(chan struct{})
+		h.api.logGate = flush
 		api.edit = func(r *contract.CheckinReply) {
 			h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = true })
 			h.w.observe(h.ctx, false)
@@ -657,16 +694,31 @@ func TestReplicatedRefusalRefresh(t *testing.T) {
 		h.cycle()
 		api.edit = nil
 		synctest.Wait()
+		// Hold the refusal log flush while a sample begins. Neither the
+		// supervisor wake nor this old probe can satisfy the fresh request.
+		select {
+		case <-h.w.sampleWake:
+		default:
+		}
+		gate := make(chan struct{})
+		h.prober.gate = gate
+		go h.w.observe(h.ctx, false)
+		synctest.Wait()
+		close(flush)
+		synctest.Wait()
 		if len(h.w.sampleWake) == 0 || !h.phase(ref1, contract.PhaseRefused)() {
 			t.Fatal("RAM refusal did not request a sample")
 		}
+		close(gate)
+		synctest.Wait()
 		h.w.cycle(h.ctx)
 		if !api.sent.Sample.MemoryStale {
 			t.Fatal("heartbeat advertised pre-refusal capacity")
 		}
 		before := api.sent.Sample.Sequence
-		for len(h.w.wake) > 0 {
-			<-h.w.wake
+		select {
+		case <-h.w.wake:
+		default:
 		}
 		h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = false })
 		h.w.observe(h.ctx, true)

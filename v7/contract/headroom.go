@@ -9,7 +9,8 @@ import (
 // process runs. Installers must preserve it just like a kernel refusal.
 var ErrLaunchRAM = &CauseError{Cause: Cause{
 	Operation: "launch", Class: "host", Code: CauseMemoryHeadroom,
-	DetailCode: "reservation_superseded", Reason: "current RAM readings do not confirm room for the reservation",
+	DetailCode: "reservation_superseded",
+	Reason:     "current RAM readings do not confirm room for the reservation",
 }}
 
 // ReservationSuperseded distinguishes a changed sample from an allocation

@@ -981,6 +981,10 @@ func (w *worker) observe(ctx context.Context, full bool) {
 // applyLocked takes the sample's attempt readings and applies the owner
 // rule (on a full sample) and the memory rule.
 func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
+	paired := w.cfg.Cluster == "" || !s.MemoryStale
+	if paired {
+		w.memoryAt = w.clock.Now()
+	}
 	s.Pools, s.Attempts = slices.Clone(s.Pools), slices.Clone(s.Attempts)
 	hasRAM := false
 	for i := range s.Pools {
@@ -1021,8 +1025,7 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 			s.Attempts[i] = r
 		}
 	}
-	if !s.MemoryStale || w.cfg.Cluster == "" {
-		w.memoryAt = w.clock.Now()
+	if paired {
 		if w.cfg.Cluster != "" {
 			s.Sequence = w.sample.Sequence + 1
 		}
@@ -1032,16 +1035,12 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 			w.sample.Sequence = s.Sequence
 			w.sample.At, w.sample.Pools, w.sample.Attempts = s.At, s.Pools, s.Attempts
 		}
-		if w.refreshRAM {
-			w.refreshRAM = false
+		if w.refreshRAM || w.reportFreshMemory {
+			// A heartbeat can miss each fresh sample when the two loops run
+			// at the same cadence. Report recovery immediately.
+			w.refreshRAM, w.reportFreshMemory = false, false
 			w.poke()
 		}
-	}
-	if w.reportFreshMemory && !w.refreshRAM {
-		// A heartbeat can miss each fresh sample when the two loops run at
-		// the same cadence. Report recovery now so the queue can offer work.
-		w.reportFreshMemory = false
-		w.poke()
 	}
 	before := w.phasesLocked()
 	if full {
