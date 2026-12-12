@@ -167,6 +167,7 @@ func TestPrivatePublicEnvironmentWithUV(t *testing.T) {
 	runner := &execRunner{}
 	clock := contract.NewFakeClock(time.Unix(1_000_000, 0))
 	cache := newCacheWithClock(filepath.Join(home, "cache-root"), nil, runner, clock)
+	cache.public.cloneTree = testCopyView(t)
 	req.Recipe.Key = publicRecipeKey(req.Recipe)
 
 	shared := cache.public.envDir(req.Recipe.Key)
@@ -175,9 +176,6 @@ func TestPrivatePublicEnvironmentWithUV(t *testing.T) {
 	for _, name := range []string{"first", "repeat"} {
 		req.ViewRoot = filepath.Join(home, name, "environment")
 		view, err := cache.Prepare(t.Context(), req)
-		if errors.Is(err, contract.ErrPublicViewUnavailable) {
-			t.Skip("test volume cannot clone or reflink files")
-		}
 		if err != nil {
 			t.Fatalf("prepare %s: %v\n%s", name, err, req.Logs)
 		}
@@ -187,7 +185,7 @@ func TestPrivatePublicEnvironmentWithUV(t *testing.T) {
 			req.CacheOnly = true
 		}
 		prefix := filepath.Join(req.ViewRoot, "venv")
-		if view.View == nil || view.Env["VIRTUAL_ENV"] != prefix || view.Dir != req.ViewRoot {
+		if view.View == nil || view.View.Method != "test-copy" || view.Env["VIRTUAL_ENV"] != prefix || view.Dir != req.ViewRoot {
 			t.Fatalf("private view = %+v", view)
 		}
 		if view.View.Duration != 0 {
@@ -253,6 +251,33 @@ func TestPrivatePublicEnvironmentWithUV(t *testing.T) {
 	}
 	if err := checkWheelRecords(t.Context(), shared, m); err == nil || !strings.Contains(err.Error(), "digest mismatch") {
 		t.Fatalf("altered wheel passed RECORD verification: %v", err)
+	}
+}
+
+func TestNativePublicClone(t *testing.T) {
+	source := t.TempDir()
+	dest := filepath.Join(t.TempDir(), "view")
+	mustWrite(t, filepath.Join(source, "payload"), []byte("shared"), 0600)
+	if clonePublicTree(t.Context(), source, dest) == "" {
+		t.Skip("test volume cannot clone or reflink files")
+	}
+	if got, err := os.ReadFile(filepath.Join(dest, "payload")); err != nil || string(got) != "shared" {
+		t.Fatalf("native clone payload = %q, %v", got, err)
+	}
+	mustWrite(t, filepath.Join(dest, "payload"), []byte("private"), 0600)
+	if got, err := os.ReadFile(filepath.Join(source, "payload")); err != nil || string(got) != "shared" {
+		t.Fatalf("source after private write = %q, %v", got, err)
+	}
+}
+
+// Exercise the normal view relocation and isolation checks even on test
+// volumes that cannot clone files. Fail the test if copying fails.
+func testCopyView(t *testing.T) func(context.Context, string, string) string {
+	return func(_ context.Context, source, dest string) string {
+		if err := os.CopyFS(dest, os.DirFS(source)); err != nil {
+			t.Fatal(err)
+		}
+		return "test-copy"
 	}
 }
 
@@ -563,6 +588,25 @@ func TestCacheOnlyPublicViewDoesNotWaitOnBuild(t *testing.T) {
 			t.Fatal("cache-only view waited for the build lock")
 		}
 	})
+}
+
+func TestColdViewFailureExplainsOrdinaryInstall(t *testing.T) {
+	req := uvRecipe(t)
+	req.ViewRoot = filepath.Join(t.TempDir(), "view")
+	runner := &stepRunner{}
+	c := newCacheWithClock(t.TempDir(), nil, runner, contract.SystemClock{})
+	c.public.cloneTree = func(context.Context, string, string) string { return "" }
+	act, err := c.Prepare(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Release(act.Key)
+	if act.View != nil || act.Dir != c.envDir(RecipeKey(req.Recipe)) || len(runner.record()) == 0 {
+		t.Fatalf("expected an ordinary install, got %+v", act)
+	}
+	if want := WheelImageReason(contract.ErrPublicViewUnavailable); want == "" || act.ViewReason != want {
+		t.Fatalf("missing view failure reason: got %q, want %q", act.ViewReason, want)
+	}
 }
 
 func TestColdPublicViewUsesOrdinaryDiskAdmission(t *testing.T) {
