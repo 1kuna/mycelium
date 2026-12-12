@@ -183,14 +183,14 @@ myce notify set TARGET --project PROJECT < receiver-url-file
 ```
 
 The URL is read from stdin and is a secret: the queue stores it in queue
-state, accepts it only after a canary POST (`"status": "canary"`) gets a 2xx
-answer, and never returns, logs or renders it. Running the command again
+state after validating its format and never returns, logs or renders it.
+Registration makes no outbound request. Running the command again
 with the same name updates the URL and clears the current retry delay for
 outstanding notifications, which keep their original `delivery_id`. A project credential with
 `control` can register only its own project's receivers.
 
-Receivers must be HTTPS at a public address. The queue checks every canary
-and delivery when it connects, against the address DNS returned, and refuses
+Receivers must be HTTPS at a public address. The queue checks every delivery
+when it connects, against the address DNS returned, and refuses
 loopback, link-local (including cloud metadata), private, carrier-grade NAT
 and other special-use ranges; it uses no proxy and follows no redirects. A
 refused delivery fails with `receiver_destination_denied`. `myce dev` allows
@@ -199,7 +199,7 @@ starts the queue with `--notify-allow` (or `MYCE_NOTIFY_ALLOW`), a
 comma-separated list of host names, addresses and CIDR ranges, for example
 `--notify-allow 192.168.1.0/24,receiver.internal`. Plain HTTP carries the URL
 and payload in cleartext, so it goes only to an allowed address that isn't
-public; the check repeats on every canary and delivery against the address
+public; the check repeats on every delivery against the address
 actually dialed, so an allowed name that later resolves to a public address
 gets nothing. T3 scheduled-task webhooks use a public HTTPS relay and need no
 allowance.

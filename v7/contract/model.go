@@ -581,8 +581,8 @@ type MachineView struct {
 	Inventory   Inventory
 	Sample      Sample
 	Role        string            // node | services | interactive (MY-45, MY-62)
-	Fresh       bool              // a report arrived within its measured check-in allowance
-	Silent      bool              // past the allowance, not yet declared lost
+	Fresh       bool              // an accepted report from this queue session is still on time
+	Silent      bool              // past the check-in deadline or declared lost
 	Allowance   time.Duration     // measured check-in allowance: bounds waits on this machine's next report
 	Off         string            // non-empty: operator maintenance reason (whole host)
 	DevicesOff  map[string]string // device ID -> reason

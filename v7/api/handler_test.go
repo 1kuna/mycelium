@@ -477,12 +477,11 @@ func TestAdviceAndReceiverRegistration(t *testing.T) {
 	if w.Code != 200 || strings.Contains(w.Body.String(), receiver.url) || f.receivers["example/agent"].URL != receiver.url {
 		t.Fatalf("register: %d %s", w.Code, w.Body)
 	}
-	if got := receiver.events(); len(got) != 1 || got[0].State != "canary" {
-		t.Errorf("canary = %+v", got)
+	if w := serve(h, call{method: "PUT", path: "/api/notify/receivers/example/agent", body: `{"url":"` + receiver.url + `"}`}); w.Code != 200 {
+		t.Fatalf("re-register: %d %s", w.Code, w.Body)
 	}
-	receiver.status = 500
-	if w := serve(h, call{method: "PUT", path: "/api/notify/receivers/example/agent", body: `{"url":"` + receiver.url + `"}`}); w.Code != 422 || decodeBody(t, w)["code"] != "notify_canary_failed" {
-		t.Errorf("failed canary: %d %s", w.Code, w.Body)
+	if got := receiver.events(); len(got) != 0 {
+		t.Fatalf("registration sent non-job webhooks: %+v", got)
 	}
 }
 

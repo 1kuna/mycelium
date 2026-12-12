@@ -52,7 +52,11 @@ func darwinProcessPath(pid int) string {
 	return C.GoString(&name[0])
 }
 
-func mountEnvironment([]string) error {
+func mountEnvironment([]string, bool) error {
+	return fmt.Errorf("runtime: environment overlays require Linux")
+}
+
+func openEnvironmentOverlay([]string) error {
 	return fmt.Errorf("runtime: environment overlays require Linux")
 }
 

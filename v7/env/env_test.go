@@ -600,6 +600,32 @@ func TestFailedCheckDoesNotQualify(t *testing.T) {
 	}
 }
 
+type unavailableCheckView struct{ contract.Runner }
+
+func (r unavailableCheckView) Start(ctx context.Context, spec contract.ProcessSpec) (contract.Process, error) {
+	if spec.Env[contract.EnvCheckOutput] != "" {
+		return nil, contract.ErrPublicViewUnavailable
+	}
+	return r.Runner.Start(ctx, spec)
+}
+
+func TestQualificationCanRetryAfterViewAttachmentFailure(t *testing.T) {
+	x := fixtureExtension(t, `cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
+	v := x.Variants[0]
+	c, runner, _ := newCache(t)
+	req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: x, Check: true, JobEnv: attemptEnv(t, x)}
+	c.run = unavailableCheckView{runner}
+	if _, err := c.Prepare(t.Context(), req); !errors.Is(err, contract.ErrPublicViewUnavailable) {
+		t.Fatalf("lost typed view failure: %v", err)
+	}
+	c.run = runner
+	act, err := c.Prepare(t.Context(), req)
+	if err != nil {
+		t.Fatalf("host view failure prevented the next check: %v", err)
+	}
+	c.Release(append(act.SidecarKeys, act.Key)...)
+}
+
 // r6.77 extension digests are the SHA-256 of the files' JSON: an extension
 // registered before the cutover keeps its digest.
 func TestRegisterKeepsR677Digest(t *testing.T) {

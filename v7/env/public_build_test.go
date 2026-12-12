@@ -645,14 +645,15 @@ func TestPublicImageSizeCountsForRebuildAdmission(t *testing.T) {
 
 type overlayViewRunner struct {
 	contract.Runner
-	probe func(contract.EnvironmentOverlay, string) bool
+	probe func(contract.EnvironmentOverlay, string) error
 }
 
-func (r overlayViewRunner) PrepareOverlay(_ context.Context, view contract.EnvironmentOverlay, isolation string) bool {
-	return r.probe(view, isolation)
+func (r overlayViewRunner) PrepareOverlay(_ context.Context, view *contract.EnvironmentOverlay, _, isolation string) error {
+	return r.probe(*view, isolation)
 }
 
 func TestWarmPublicViewSelection(t *testing.T) {
+	mountErr := errors.New("mount environment overlay: invalid argument")
 	for _, tt := range []struct {
 		name, clone, want string
 		overlay           bool
@@ -668,13 +669,16 @@ func TestWarmPublicViewSelection(t *testing.T) {
 			req.ViewRoot = filepath.Join(t.TempDir(), "view")
 			key := publicRecipeKey(req.Recipe)
 			var calls []string
-			runner := overlayViewRunner{probe: func(view contract.EnvironmentOverlay, isolation string) bool {
+			runner := overlayViewRunner{probe: func(view contract.EnvironmentOverlay, isolation string) error {
 				calls = append(calls, "overlay")
 				if exists(view.Root) || view.Root != req.ViewRoot || isolation != req.Isolation {
 					t.Fatalf("overlay did not receive a fresh attempt-owned root: %+v", view)
 				}
 				mustWrite(t, filepath.Join(view.Root, "upper", "sample"), nil, 0600)
-				return tt.overlay
+				if !tt.overlay {
+					return mountErr
+				}
+				return nil
 			}}
 			cache := newCacheWithClock(t.TempDir(), nil, runner, contract.SystemClock{})
 			image := cache.public.envDir(key)
@@ -702,7 +706,7 @@ func TestWarmPublicViewSelection(t *testing.T) {
 				t.Fatalf("view selection calls: %v", calls)
 			}
 			if tt.want == "" {
-				if !errors.Is(err, contract.ErrPublicViewUnavailable) || exists(req.ViewRoot) {
+				if !errors.Is(err, contract.ErrPublicViewUnavailable) || !errors.Is(err, mountErr) || exists(req.ViewRoot) {
 					t.Fatalf("no view = %+v, %v", act, err)
 				}
 				return

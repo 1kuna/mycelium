@@ -256,16 +256,27 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 		if pol.PrivateWheelCache != "" {
 			a = append(a, "--tmpfs", pol.PrivateWheelCache)
 		}
-		overlay := []string{p.Exe, childArg, "overlay-set"}
+		entry := "overlay-set"
+		if p.PreparedOverlays {
+			entry = "overlay-attach"
+		}
+		overlay := []string{p.Exe, childArg, entry}
 		for _, view := range p.overlays() {
 			a = append(a, "--ro-bind", view.Image, view.Image)
-			overlay = append(overlay, view.Image, view.Root)
+			overlay = append(overlay, view.Image)
+			if !p.PreparedOverlays {
+				overlay = append(overlay, view.Root)
+			}
 		}
-		a = append(a, "--cap-add", "CAP_SYS_ADMIN", "--cap-add", "CAP_DAC_OVERRIDE",
-			"--cap-add", "CAP_FOWNER", "--cap-add", "CAP_SETPCAP")
+		a = appendOverlayCaps(a)
 		launcher = append(append(overlay, "--"), launcher...)
 	}
 	return append(append(a, "--"), launcher...), nil
+}
+
+func appendOverlayCaps(argv []string) []string {
+	return append(argv, "--cap-add", "CAP_SYS_ADMIN", "--cap-add", "CAP_DAC_OVERRIDE",
+		"--cap-add", "CAP_FOWNER", "--cap-add", "CAP_SETPCAP")
 }
 
 // rootLinks recreates root's top-level symlinks inside the sandbox when

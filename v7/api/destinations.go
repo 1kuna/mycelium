@@ -3,8 +3,6 @@ package api
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net"
@@ -14,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"mycelium/v7/contract"
 )
 
 // Completion receivers are HTTPS at a public address. The operator's
@@ -122,25 +122,31 @@ const webhookTimeout = 10 * time.Second
 
 // webhookEvent is the completion payload.
 type webhookEvent struct {
-	ID              string     `json:"delivery_id"`
-	Event           string     `json:"event"`
-	JobID           string     `json:"job_id"`
-	State           string     `json:"status"`
-	FinishedAt      *time.Time `json:"finished_at,omitempty"`
-	ResultReference any        `json:"result_reference"`
-	DiagnosticCode  string     `json:"diagnostic_code,omitempty"`
-	Reason          string     `json:"reason,omitempty"`
-	Next            string     `json:"next,omitempty"`
+	ID              string                `json:"delivery_id"`
+	Event           string                `json:"event"`
+	JobID           string                `json:"job_id"`
+	State           string                `json:"status"`
+	FinishedAt      *time.Time            `json:"finished_at,omitempty"`
+	ResultReference contract.FileManifest `json:"result_reference"`
+	DiagnosticCode  string                `json:"diagnostic_code,omitempty"`
+	Reason          string                `json:"reason,omitempty"`
+	Next            string                `json:"next,omitempty"`
 }
 
 // post delivers one event and returns "" or a public failure code. The
 // receiver URL never appears in what it returns.
-func (d destinations) post(ctx context.Context, receiver string, e any) string {
+func (d destinations) post(ctx context.Context, receiver string, payload any) string {
 	if d.check(receiver) != nil {
 		return errDenied.Error()
 	}
+	if !validWebhook(payload) {
+		return "webhook_payload_invalid"
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return "webhook_payload_invalid"
+	}
 	u, _ := url.Parse(receiver)
-	body, _ := json.Marshal(e)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, receiver, bytes.NewReader(body))
 	if err != nil {
 		return "receiver_unreachable"
@@ -161,8 +167,13 @@ func (d destinations) post(ctx context.Context, receiver string, e any) string {
 	return ""
 }
 
-func randomID() string {
-	b := make([]byte, 16)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
+func validWebhook(payload any) bool {
+	switch e := payload.(type) {
+	case webhookEvent:
+		return e.ID != "" && e.JobID != "" && e.Event == contract.EventCompleted && contract.JobState(e.State).Terminal()
+	case contract.SubmissionWebhook:
+		return e.ID != "" && e.JobID != "" && e.Event == contract.EventSubmitted
+	default:
+		return false
+	}
 }
