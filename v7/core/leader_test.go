@@ -295,9 +295,20 @@ func TestLeaderStatusSnapshot(t *testing.T) {
 		if states[live.ID] != contract.StateQueued || states[kept.ID] != contract.StateCancelled {
 			t.Fatalf("wrong status snapshot: %v", states)
 		}
-		history, err := drive(v, func() ([]contract.CapacityMiss, error) {
-			return l.CapacityHistory(t0, t0)
-		})
+		var history []contract.CapacityMiss
+		done := make(chan struct{})
+		go func() {
+			history, err = l.CapacityHistory(t0, t0)
+			close(done)
+		}()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("capacity history bypassed quorum")
+		default:
+		}
+		v.drain()
+		<-done
 		if err != nil || len(history) != 1 || history[0].Bytes != 123 {
 			t.Fatalf("missing capacity history: %+v %v", history, err)
 		}
