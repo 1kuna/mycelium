@@ -116,6 +116,8 @@ or isolated image, the attempt uses a writable copy inside the masked
 wheel cache. The worker withdraws view support and reports the failure in
 inventory and `myce status`. A worker restart can restore support after a
 fresh view probe succeeds.
+If the copy cannot be attached, the job waits on that worker with
+`environment_not_ready` and keeps its retry budget and qualification record.
 
 ## Discover CPU targets from locks
 

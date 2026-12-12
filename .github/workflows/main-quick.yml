@@ -66,6 +66,32 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y fuse2fs fuse3 e2fsprogs
           go test -v -race -count=1 ./v7/env -run '^Test(BuildVolumeAllowsGitPackCreation|IsolatedStagingCannotExceedDiskBudget|IsolatedBuildStatusRejectsSandboxLaunchFailure|IsolatedBuildPreserves(Verification|Publication)Cancellation)$'
+      - name: Exercise protected environment copy attachment failures
+        env:
+          MYCE_TEST_REQUIRE_BWRAP: "1"
+        run: |
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          go test -v -race -count=1 ./v7/worker -run '^TestProtectedImageCopyMountFailure$'
+      - name: Confirm the previous PR head fails the mount regression
+        env:
+          MYCE_TEST_REQUIRE_BWRAP: "1"
+        run: |
+          git fetch --depth=1 origin d201237869853b4c9417bdbf06c792b290aa8738
+          baseline=$(mktemp -d)
+          git archive FETCH_HEAD | tar -x -C "$baseline"
+          cp v7/worker/image_copy_linux_test.go "$baseline/v7/worker/"
+          cd "$baseline"
+          if go test -v -race -count=1 ./v7/worker -run '^TestProtectedImageCopyMountFailure$' > baseline.log 2>&1; then
+            cat baseline.log
+            exit 1
+          fi
+          cat baseline.log
+          for stage in main setup qualification; do
+            grep -F -- "--- FAIL: TestProtectedImageCopyMountFailure/$stage " baseline.log
+          done
+          grep -F -- '--- PASS: TestProtectedImageCopyMountFailure/genuine_check_failure ' baseline.log
+          grep -F -- 'copy mount failure:' baseline.log
 
   windows:
     name: windows-${{ matrix.check }}

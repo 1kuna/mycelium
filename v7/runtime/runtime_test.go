@@ -552,7 +552,7 @@ func TestOverlayStartupPreservesSupervisorDiskFull(t *testing.T) {
 			if err := json.NewEncoder(supervisor).Encode(rec); err != nil {
 				t.Fatal(err)
 			}
-			_, err = waitForOverlayAttachment(t.Context(), exits)
+			_, err = waitForEnvironmentAttachment(t.Context(), exits)
 			if err == nil || errors.Is(err, syscall.ENOSPC) != diskFull || errors.Is(err, contract.ErrPublicViewUnavailable) {
 				t.Fatalf("overlay setup error %v, want typed ENOSPC %t", err, diskFull)
 			}

@@ -331,7 +331,7 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		if err = c.command(ctx, r, &act, logs); err == nil {
 			err = c.setup(ctx, r, act, logs)
 			if err == nil && r.Check {
-				if err = c.qualify(ctx, r, act, logs); err != nil && !errors.Is(err, contract.ErrImageCopyUnavailable) {
+				if err = c.qualify(ctx, r, act, logs); err != nil && !errors.Is(err, contract.ErrImageCopyUnavailable) && contract.HeadroomCode(err) == "" {
 					err = fmt.Errorf("%w: %w", ErrQualification, err)
 				}
 			}
@@ -1126,7 +1126,8 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 		return fmt.Errorf("qualification check failed on this machine: %s", cmp.Or(ch.Failed, "see the earlier check's log"))
 	}
 	fail := func(err error) error {
-		if ctx.Err() == nil && !errors.Is(err, contract.ErrPublicViewUnavailable) && !errors.Is(err, contract.ErrImageCopyUnavailable) {
+		if ctx.Err() == nil && !errors.Is(err, contract.ErrPublicViewUnavailable) &&
+			!errors.Is(err, contract.ErrImageCopyUnavailable) && contract.HeadroomCode(err) == "" {
 			rec, _ := json.Marshal(check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint, At: time.Now().UTC(), Failed: err.Error()})
 			if os.MkdirAll(filepath.Dir(failed), 0700) == nil {
 				_ = writeFile(failed, rec)

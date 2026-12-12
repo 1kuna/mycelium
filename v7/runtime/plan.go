@@ -44,6 +44,8 @@ type plan struct {
 
 func (p *plan) spoolsLogs() bool { return !p.StreamLogsOnly && !p.Policy.IsolatedBuild }
 
+func (p *plan) needsAttachment() bool { return p.PreparedOverlays || len(p.Policy.ImageCopies) > 0 }
+
 func (p *plan) overlays() []contract.EnvironmentOverlay {
 	if p.Overlay == nil {
 		return p.SidecarOverlays

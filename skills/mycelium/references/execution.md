@@ -43,6 +43,8 @@ recipe or isolated image, the attempt uses a writable copy protected from
 other attempts if the worker can reserve enough disk above its floor. Plain
 `myce status` shows the failed worker and reason. The worker stops advertising
 views until a fresh probe succeeds after restart.
+If the protected copy cannot be attached, `environment_not_ready` leaves the
+job waiting on that worker without spending a retry or recording a failed check.
 
 Confirm deletion in `worker_data_deletions["ATTEMPT"]` of
 `myce status JOB_ID --json`. Check `verified: true` and the `removed` scopes.

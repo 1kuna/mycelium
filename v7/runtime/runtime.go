@@ -210,7 +210,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		return nil, err
 	}
 	// The supervisor waits for durable custody before allowing any payload
-	// to run. An overlay may attach first so a failed view can be retried.
+	// to run. Attach environment mounts first so setup can refuse safely.
 	hold, err := cmd.StdinPipe()
 	if err != nil {
 		g.close()
@@ -247,11 +247,11 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		<-relayed
 		cmd.Wait()
 		exitR.Close()
-		if p.PreparedOverlays {
+		if p.needsAttachment() {
 			if cleanupErr := g.kill(); cleanupErr != nil {
 				// Keep the failure out of the fallback if attachments may
 				// still be in use.
-				err = fmt.Errorf("settle failed overlay startup (%v): %w", err, cleanupErr)
+				err = fmt.Errorf("settle failed environment attachment (%v): %w", err, cleanupErr)
 			}
 		} else if p.Policy.JobUser != "" {
 			err = errors.Join(err, g.kill())
@@ -264,11 +264,11 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		return abort(fmt.Errorf("runtime: supervisor identity: %w", err))
 	}
 	var exits io.ReadCloser = exitR
-	if p.PreparedOverlays {
+	if p.needsAttachment() {
 		if _, err := io.WriteString(hold, attachAhead); err != nil {
-			return abort(fmt.Errorf("runtime: begin overlay attachment: %w", err))
+			return abort(fmt.Errorf("runtime: begin environment attachment: %w", err))
 		}
-		stream, err := waitForOverlayAttachment(ctx, exitR)
+		stream, err := waitForEnvironmentAttachment(ctx, exitR)
 		if err != nil {
 			return abort(err)
 		}
@@ -292,9 +292,9 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	return proc, nil
 }
 
-// The first line for a prepared overlay is a readiness marker or the
+// The first line for a launch with environment mounts is a readiness marker or the
 // supervisor's exit record. Keep the buffered reader for the final exit.
-func waitForOverlayAttachment(ctx context.Context, pipe *os.File) (io.ReadCloser, error) {
+func waitForEnvironmentAttachment(ctx context.Context, pipe *os.File) (io.ReadCloser, error) {
 	if err := pipe.SetReadDeadline(time.Now().Add(overlaySetupTimeout)); err != nil {
 		return nil, err
 	}
@@ -306,20 +306,23 @@ func waitForOverlayAttachment(ctx context.Context, pipe *os.File) (io.ReadCloser
 		return nil, err
 	}
 	if err != nil {
-		return nil, fmt.Errorf("runtime: wait for overlay attachment: %w", err)
+		return nil, fmt.Errorf("runtime: wait for environment attachment: %w", err)
 	}
 	if string(line) != attachmentReady {
 		var rec exitRecord
 		if err := json.Unmarshal(line, &rec); err != nil {
-			return nil, fmt.Errorf("runtime: read overlay attachment status: %w", err)
+			return nil, fmt.Errorf("runtime: read environment attachment status: %w", err)
 		}
 		if cause := rec.headroom(); cause != nil {
 			return nil, &contract.CauseError{Cause: *cause, Err: contract.Exit{Cause: cause}.ResourceError()}
 		}
-		if rec.Fault == faultOverlay {
+		switch rec.Fault {
+		case faultOverlay:
 			return nil, fmt.Errorf("%w: %s", contract.ErrPublicViewUnavailable, rec.Cause)
+		case faultCopy:
+			return nil, fmt.Errorf("%w: %s", contract.ErrImageCopyUnavailable, rec.Cause)
 		}
-		return nil, fmt.Errorf("runtime: overlay launch setup: %s", rec.Cause)
+		return nil, fmt.Errorf("runtime: environment launch setup: %s", rec.Cause)
 	}
 	if err := pipe.SetReadDeadline(time.Time{}); err != nil {
 		return nil, err

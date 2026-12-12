@@ -1,0 +1,225 @@
+package worker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/core"
+	"mycelium/v7/env"
+	"mycelium/v7/plan"
+	run "mycelium/v7/runtime"
+)
+
+func TestMain(m *testing.M) {
+	run.RunChild()
+	os.Exit(m.Run())
+}
+
+func TestProtectedImageCopyMountFailure(t *testing.T) {
+	bwrap, err := exec.LookPath("bwrap")
+	if err == nil {
+		probe := exec.CommandContext(t.Context(), bwrap, "--unshare-user", "--unshare-pid", "--unshare-net",
+			"--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true")
+		if out, probeErr := probe.CombinedOutput(); probeErr != nil {
+			err = fmt.Errorf("%w: %s", probeErr, out)
+		}
+	}
+	if err != nil {
+		if os.Getenv("MYCE_TEST_REQUIRE_BWRAP") == "1" {
+			t.Fatal(err)
+		}
+		t.Skipf("real bubblewrap namespaces unavailable: %v", err)
+	}
+
+	dir := t.TempDir()
+	failBind := filepath.Join(dir, "fail-bind")
+	mountError := filepath.Join(dir, "mount-error")
+	writeCopyTestFile(t, filepath.Join(dir, "bwrap"), fmt.Sprintf(`#!/bin/sh
+if [ -f %[1]q ]; then
+    move_copy() {
+        while [ "$#" -ge 3 ]; do
+            case "$1:$2" in
+                --bind:*/%[3]s/*/main)
+                    /bin/mv "$2" "$2.moved" && return 0
+                    exit 99 ;;
+            esac
+            shift
+        done
+        return 1
+    }
+    if move_copy "$@"; then
+        exec %[4]q "$@" 2>%[2]q
+    fi
+fi
+exec %[4]q "$@"
+`, failBind, mountError, contract.ImageCopiesDir, bwrap), 0700)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	for _, tc := range []struct {
+		name, setup, check string
+		failBind           bool
+	}{
+		{name: "main", failBind: true},
+		{name: "setup", setup: "exit 99", failBind: true},
+		{name: "qualification", check: "exit 99", failBind: true},
+		{name: "genuine check failure", check: "exit 17"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.failBind {
+				writeCopyTestFile(t, failBind, "", 0600)
+				t.Cleanup(func() {
+					_ = os.Remove(failBind)
+					_ = os.Remove(mountError)
+				})
+			}
+			h := newHarness(t)
+			h.prober.set(func(s *contract.Sample) {
+				s.FreeCPUs = 8
+				s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 8 << 30, FreeBytes: 8 << 30}}
+			})
+			q, err := core.Open(core.Config{
+				DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(),
+				Variants: env.Variants, Register: env.Register,
+				LegacyFingerprint: func(contract.Spec) string { return "" },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				h.stop()
+				h.w.wg.Wait()
+				_ = q.Close()
+			})
+
+			root := filepath.Join(t.TempDir(), "environments")
+			cache := env.ProjectWheelCache(root)
+			if err := os.MkdirAll(cache, 0700); err != nil {
+				t.Fatal(err)
+			}
+			runner := run.New(run.Config{PrivateWheelCache: cache, PublicImages: env.PublicImageRoot(root)})
+			w := h.w
+			w.cfg.API, w.cfg.Runner, w.cfg.Node.CacheRoot = q, runner, filepath.Dir(root)
+			w.cfg.Envs = forcedImageCopyEnvs{env.NewWithProjectWheels(root, nil, runner,
+				func(context.Context, string, contract.FileRef, string) error {
+					return errors.New("the reused fixture should not download wheels")
+				})}
+			w.setWheelViewsProven(true)
+
+			spec := contract.Spec{Name: "copy-mount", Project: "fixture", Extension: "copy-mount@1"}
+			if tc.check != "" {
+				spec.ExtensionCheck = []byte(`{"work":"extension:copy-mount"}`)
+				spec.WallTime = "30s"
+			}
+			lock := `lock-version = '1.0'
+created-by = 'uv'
+[[packages]]
+name = 'fixture'
+version = '1'
+archive = {url = 'https://files.pythonhosted.org/fixture-1-py3-none-any.whl', hashes = {sha256 = '` + strings.Repeat("a", 64) + `'}}
+`
+			definition := `name: copy-mount
+version: "1"
+purpose: test
+variants:
+  - target: {os: linux, arch: amd64, platform: cpu}
+    environments: {tools: {lock_file: pylock.toml, python: "3.12"}}
+    execution: {main: {command: [/bin/sh, -c, 'exit 99'], environment: tools}}
+`
+			if tc.setup != "" {
+				definition += fmt.Sprintf("    setup: [/bin/sh, -c, %q]\n", tc.setup)
+			}
+			if tc.check != "" {
+				definition += fmt.Sprintf(`    check: [/bin/sh, -c, %q]
+    baselines: {'extension:copy-mount': {input: fixture.txt, output: fixture.txt, measure: exact, native: n, variation: v}}
+`, tc.check)
+			}
+			input := contract.Extension{Files: map[string][]byte{
+				"extension.yaml": []byte(definition), "pylock.toml": []byte(lock), "fixture.txt": []byte("same\n"),
+			}}
+			if _, err := q.AddExtension(h.ctx, input); err != nil {
+				t.Fatal(err)
+			}
+			x, err := q.Extension(h.ctx, spec.Extension)
+			if err != nil {
+				t.Fatal(err)
+			}
+			variants, err := env.Variants(spec, &x)
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := variants[0].Environment.Key
+			image := filepath.Join(env.PublicImageRoot(root), key)
+			writeCopyTestFile(t, filepath.Join(image, ".myce-env.json"), fmt.Sprintf(`{"key":%q,"public":true,"wheel_records_checked":true}`, key), 0600)
+			writeCopyTestFile(t, filepath.Join(image, "venv", "pyvenv.cfg"), "home = /usr/bin\n", 0600)
+			writeCopyTestFile(t, filepath.Join(image, "venv", "bin", "python"), "", 0700)
+
+			h.cycle()
+			job, err := q.Submit(h.ctx, contract.SubmitRequest{Spec: spec})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := q.Tick(h.ctx); err != nil {
+				t.Fatal(err)
+			}
+			id := job.ID
+			h.until(func() bool {
+				job, err = q.Job(h.ctx, id)
+				return err != nil || job.ExecutionCause != nil || job.State.Terminal()
+			}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ready := w.cfg.Envs.Ready(contract.Inventory{})
+			failedCheck := slices.ContainsFunc(ready, func(key string) bool { return strings.HasPrefix(key, "check_failed:") })
+			if !tc.failBind {
+				if job.State != contract.StateFailed || job.DiagnosticCode != "qualification_failed" || !failedCheck {
+					t.Fatalf("real check failure lost its verdict: state=%s diagnostic=%s ready=%v", job.State, job.DiagnosticCode, ready)
+				}
+				return
+			}
+			out, err := os.ReadFile(mountError)
+			if err != nil || !strings.Contains(string(out), "bwrap:") || !strings.Contains(string(out), "/main: No such file or directory") {
+				t.Fatalf("expected bubblewrap to fail on the copy bind: %s, %v", out, err)
+			}
+			if job.State != contract.StateQueued || job.ExecutionCause == nil ||
+				job.ExecutionCause.Code != contract.CauseEnvironmentNotReady || job.Starts != 0 ||
+				job.Losses != 0 || job.InfrastructureRetries != 0 || failedCheck {
+				t.Fatalf("copy mount failure: state=%s cause=%+v starts=%d losses=%d retries=%d ready=%v",
+					job.State, job.ExecutionCause, job.Starts, job.Losses, job.InfrastructureRetries, ready)
+			}
+
+			// Even if the worker recovers view capability immediately, the
+			// refused job keeps its retry delay on this machine.
+			w.mu.Lock()
+			w.inventory.WheelImageViewFailure, w.sentInv = "", false
+			w.mu.Unlock()
+			h.cycle()
+			if err := q.Tick(h.ctx); err != nil {
+				t.Fatal(err)
+			}
+			job, err = q.Job(h.ctx, id)
+			if err != nil || job.Hold == nil || job.Hold.Kind != contract.ReasonRetrying ||
+				job.ExecutionCause == nil || job.Hold.Detail != job.ExecutionCause.Reason || job.Hold.Scope != w.cfg.Node.Host {
+				t.Fatalf("mount refusal did not hold this route: %+v, %v", job.Hold, err)
+			}
+		})
+	}
+}
+
+func writeCopyTestFile(t *testing.T, path, data string, mode os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(data), mode); err != nil {
+		t.Fatal(err)
+	}
+}
