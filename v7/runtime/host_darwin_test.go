@@ -16,7 +16,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
 	"mycelium/v7/env"
-	"mycelium/v7/plan"
+	scheduler "mycelium/v7/plan"
 )
 
 func TestLegacyQualificationSupervisorDirectory(t *testing.T) {
@@ -772,7 +772,7 @@ func TestDarwinJobGrantsRejectProtectedPaths(t *testing.T) {
 		ctx := t.Context()
 		target := contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}
 		queue, err := core.Open(core.Config{
-			DB: filepath.Join(t.TempDir(), "queue.db"), Clock: clock, Planner: plan.New(),
+			DB: filepath.Join(t.TempDir(), "queue.db"), Clock: clock, Planner: scheduler.New(),
 			Variants: func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
 				return []contract.Variant{{Target: target, CPUCores: 1}}, nil
 			},
