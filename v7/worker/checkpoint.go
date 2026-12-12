@@ -11,6 +11,7 @@ import (
 
 	"mycelium/v7/confine"
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 	"mycelium/v7/procenv"
 )
 
@@ -41,7 +42,11 @@ func (w *worker) restore(a *attempt) (uint64, error) {
 	for _, ref := range cp.Files {
 		total += uint64(max(ref.SizeBytes, 0))
 	}
-	hold, err := w.cfg.Sweeper.Need(a.launchCtx, a.dirs.Checkpoint, total)
+	budget, err := files.RestoreDiskBytes(a.dirs.Checkpoint, a.launch)
+	if err != nil {
+		return 0, err
+	}
+	hold, err := w.cfg.Sweeper.Need(a.launchCtx, a.dirs.Checkpoint, budget)
 	if err != nil {
 		return 0, err
 	}

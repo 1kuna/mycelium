@@ -16,6 +16,7 @@ import (
 
 	"mycelium/v7/confine"
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 // Stager copies an attempt's inputs to this machine's disk first (MY-36),
@@ -156,7 +157,11 @@ func (s *Stager) stageSource(ctx context.Context, ref contract.FileRef, dir stri
 	if err != nil {
 		return n, err
 	}
-	release, err := s.reserve(ctx, dir, uint64(ref.SizeBytes))
+	bytes, err := archiveDiskBytes(ctx, path, dir, false, ref.SizeBytes)
+	if err != nil {
+		return n, fail("input_staging", "invalid", "", err)
+	}
+	release, err := s.reserve(ctx, dir, bytes)
 	if err != nil {
 		return n, err
 	}
@@ -179,7 +184,7 @@ func (s *Stager) stageFile(ctx context.Context, ref contract.FileRef, dir, dest 
 	if err != nil {
 		return n, err
 	}
-	release, err := s.reserve(ctx, dir, uint64(ref.SizeBytes))
+	release, err := s.reserveFile(ctx, dir, dest, uint64(ref.SizeBytes))
 	if err != nil {
 		return n, err
 	}
@@ -232,17 +237,25 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 		return "", 0, fail("input_staging", "storage_unavailable", "", errors.New("this machine has no NAS root"))
 	}
 	key := contract.SharedInputKey(in)
-	var build func(string) (uint64, error)
+	var build func(string, func(uint64) error) (uint64, error)
 	var bytes uint64
+	var err error
 	switch {
 	case len(in.Manifest) > 0:
-		bytes = manifestBytes(in.Manifest)
-		build = func(tmp string) (uint64, error) { return s.copyTree(in.NAS, in.Manifest, tmp) }
+		bytes, err = manifestDiskBytes(s.root, in.Manifest)
+		build = func(tmp string, _ func(uint64) error) (uint64, error) { return s.copyTree(in.NAS, in.Manifest, tmp) }
 	case in.ManifestFile != "":
-		bytes = uint64(max(in.UnpackedBytes, ref.SizeBytes, 0))
-		build = func(tmp string) (uint64, error) {
+		bytes, err = fileDiskBytes(s.root, "tmp/manifest", uint64(max(ref.SizeBytes, 0)))
+		build = func(tmp string, reserve func(uint64) error) (uint64, error) {
 			m, err := s.readManifest(in.ManifestFile, ref, in.UnpackedBytes)
 			if err != nil {
+				return 0, err
+			}
+			bytes, err := manifestDiskBytes(tmp, m)
+			if err != nil {
+				return 0, err
+			}
+			if err := reserve(bytes); err != nil {
 				return 0, err
 			}
 			n, err := s.copyTree(in.NAS, m, tmp)
@@ -252,14 +265,22 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 		if in.Archive != "tar" && in.Archive != "tar.gz" || in.UnpackedBytes <= 0 {
 			return "", 0, fail("input_staging", "invalid", "", errors.New("a shared archive is tar or tar.gz with unpacked_bytes"))
 		}
-		bytes = uint64(in.UnpackedBytes) + uint64(max(in.SizeBytes, 0))
-		build = func(tmp string) (uint64, error) {
+		bytes, err = fileDiskBytes(s.root, "tmp/tree/archive", uint64(max(in.SizeBytes, 0)))
+		build = func(tmp string, reserve func(uint64) error) (uint64, error) {
 			archive := tmp + ".archive"
 			defer os.Remove(archive)
 			if err := s.fetchInput(ctx, in.NAS, ref)(archive); err != nil {
 				return 0, err
 			}
-			if err := untarFile(archive, tmp, in.Archive == "tar.gz", in.UnpackedBytes); err != nil {
+			gz := in.Archive == "tar.gz"
+			bytes, err := archiveDiskBytes(ctx, archive, tmp, gz, in.UnpackedBytes)
+			if err != nil {
+				return 0, fail("input_staging", "invalid", "", err)
+			}
+			if err := reserve(bytes); err != nil {
+				return 0, err
+			}
+			if err := untarFile(archive, tmp, gz, in.UnpackedBytes); err != nil {
 				return 0, fail("input_staging", "invalid", "", err)
 			}
 			return uint64(ref.SizeBytes), nil
@@ -270,7 +291,10 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 		}
 		return s.file(ctx, ref, dir, s.fetchInput(ctx, in.NAS, ref))
 	}
-	return s.tree(ctx, key, dir, bytes, func(tmp string, _ func(uint64) error) (uint64, error) { return build(tmp) })
+	if err != nil {
+		return "", 0, err
+	}
+	return s.tree(ctx, key, dir, bytes, build)
 }
 
 // fetchInput writes one verified file from the NAS, or from the queue
@@ -338,6 +362,9 @@ func (s *Stager) fromQueue(ctx context.Context, ref contract.FileRef) func(strin
 func (s *Stager) readManifest(rel string, ref contract.FileRef, unpacked int64) (contract.FileManifest, error) {
 	tmp := filepath.Join(s.root, "tmp", randomName())
 	defer os.Remove(tmp)
+	if !validRef(ref) {
+		return nil, fail("input_staging", "invalid", "", ErrIntegrity)
+	}
 	if err := s.fromNAS(rel, ref, tmp); err != nil {
 		return nil, err
 	}
@@ -393,6 +420,36 @@ func (s *Stager) keyLock(key string) *sync.Mutex {
 	return l
 }
 
+func fileDiskBytes(volume, name string, size uint64) (uint64, error) {
+	budget, err := localfs.NewWriteBudget(volume)
+	if err != nil {
+		return 0, err
+	}
+	err = budget.Add(name, size)
+	return budget.Bytes, err
+}
+
+func manifestDiskBytes(volume string, manifest contract.FileManifest) (uint64, error) {
+	budget, err := localfs.NewWriteBudget(volume)
+	if err != nil {
+		return 0, err
+	}
+	for name, ref := range manifest {
+		if err := budget.Add(name, uint64(max(ref.SizeBytes, 0))); err != nil {
+			return 0, err
+		}
+	}
+	return budget.Bytes, nil
+}
+
+func (s *Stager) reserveFile(ctx context.Context, volume, name string, size uint64) (func(), error) {
+	bytes, err := fileDiskBytes(volume, name, size)
+	if err != nil {
+		return nil, err
+	}
+	return s.reserve(ctx, volume, bytes)
+}
+
 // reserve holds room on path's volume until the writer and cleanup finish.
 func (s *Stager) reserve(ctx context.Context, path string, bytes uint64) (func(), error) {
 	if s.sweep == nil {
@@ -419,7 +476,7 @@ func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fet
 		touch(path)
 		return path, 0, nil
 	}
-	release, err := s.reserve(ctx, s.root, uint64(ref.SizeBytes))
+	release, err := s.reserveFile(ctx, s.root, "tmp/file/data", uint64(ref.SizeBytes))
 	if err != nil {
 		return "", 0, err
 	}
@@ -470,6 +527,14 @@ func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build 
 		}
 		return err
 	}
+	overhead, err := fileDiskBytes(s.root, "tmp/tree/data", 0)
+	if err != nil {
+		return "", 0, err
+	}
+	if bytes > ^uint64(0)-overhead {
+		return "", 0, errors.New("input tree budget exceeds the accounting limit")
+	}
+	bytes += overhead
 	if err := reserve(bytes); err != nil {
 		return "", 0, err
 	}

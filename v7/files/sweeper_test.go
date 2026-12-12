@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 func TestCopyAdmissionsReserveSharedVolumeHeadroom(t *testing.T) {
@@ -158,6 +159,81 @@ func TestInputDownloadHoldsBytesThroughFailure(t *testing.T) {
 	if err := CheckHeadroom(t.Context(), s, volume, 12*mib); err != nil {
 		t.Fatalf("cleanup leaked a download hold: %v", err)
 	}
+}
+
+func TestConcurrentBuildLeavesTooLittleForTinyInputAndRestore(t *testing.T) {
+	volume := t.TempDir()
+	block, err := localfs.AllocationBlockSize(volume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const buildBytes = 8 * mib
+	s := NewSweeper().(*sweeper)
+	s.disk = func(string) (uint64, uint64, error) {
+		return 40*gib + buildBytes + block, 1000 * gib, nil
+	}
+	build, err := s.Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(volume, "build"), Bytes: buildBytes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer build.Release()
+	stager := NewStager(volume, "", nil, s)
+	ref := contract.FileRef{SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SizeBytes: 1}
+	dir := t.TempDir()
+	_, _, err = stager.file(t.Context(), ref, dir, func(string) error {
+		t.Fatal("admitted an input whose block and metadata do not fit")
+		return nil
+	})
+	if !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("tiny input error = %v", err)
+	}
+	l := contract.Launch{Resumable: true, Resume: &contract.FileCheckpoint{
+		Generation: 1, Files: contract.FileManifest{"generation-1/state": ref},
+	}}
+	budget, err := RestoreDiskBytes(volume, l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if budget < 7*block {
+		t.Fatalf("restore budget %d omitted file blocks, directory or markers", budget)
+	}
+	if err := CheckHeadroom(t.Context(), s, volume, budget); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("tiny restore error = %v", err)
+	}
+	build.Release()
+	if err := CheckHeadroom(t.Context(), s, volume, budget); err != nil {
+		t.Fatalf("restore after build released its hold: %v", err)
+	}
+}
+
+func TestStartupReservationNeverEvictsOrSpendsAnotherHold(t *testing.T) {
+	volume := t.TempDir()
+	s := NewSweeper().(*sweeper)
+	var freed uint64
+	cache := &shelf{freed: &freed, entries: []contract.CacheEntry{{Key: "idle", Volume: volume, Bytes: 8 * mib}}}
+	s.Register(cache)
+	s.disk = func(string) (uint64, uint64, error) { return 40*gib + 12*mib + freed, 1000 * gib, nil }
+	build, err := s.Need(t.Context(), volume, 8*mib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer build.Release()
+	write := contract.DiskWrite{Path: filepath.Join(volume, "probe"), Bytes: 8 * mib, NoEvict: true}
+	if probe, err := s.Reserve(t.Context(), write); !errors.Is(err, ErrNoRoom) {
+		if probe != nil {
+			probe.Release()
+		}
+		t.Fatalf("startup probe should be refused: %v", err)
+	}
+	if len(cache.removed) != 0 {
+		t.Fatalf("startup probe evicted cache: %v", cache.removed)
+	}
+	build.Release()
+	probe, err := s.Reserve(t.Context(), write)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe.Release()
 }
 
 func TestReservationRejectsOverlappingTargets(t *testing.T) {

@@ -314,7 +314,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		// already occupies disk and the installer cannot write outside it.
 		defer hold.Release()
 	}
-	installer, err := c.isolatedUV(ctx)
+	installer, err := c.isolatedUV(ctx, false)
 	if err != nil {
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticMissingTool, err)
 	}
@@ -547,7 +547,7 @@ func (c *Cache) recordDiskOverage(key string, staging, need uint64, err error) e
 
 type isolatedUVSource struct{ path, digest string }
 
-func (c *Cache) isolatedUV(ctx context.Context) (isolatedUVSource, error) {
+func (c *Cache) isolatedUV(ctx context.Context, noEvict bool) (isolatedUVSource, error) {
 	release, ok := pinnedTool("uv", runtime.GOOS, runtime.GOARCH)
 	digest := isolatedUVChecksums[runtime.GOOS+"/"+runtime.GOARCH]
 	if !ok || digest == "" {
@@ -557,7 +557,7 @@ func (c *Cache) isolatedUV(ctx context.Context) (isolatedUVSource, error) {
 	if cache == nil {
 		cache = c
 	}
-	path, err := cache.cachedTool(ctx, release, digest)
+	path, err := cache.cachedTool(ctx, release, digest, noEvict)
 	return isolatedUVSource{path, digest}, err
 }
 

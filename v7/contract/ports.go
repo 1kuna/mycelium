@@ -278,8 +278,9 @@ type DiskReservation interface {
 // DiskWrite reserves space for a new private file or directory tree.
 // Targets in one reservation share a volume.
 type DiskWrite struct {
-	Path  string
-	Bytes uint64
+	Path    string
+	Bytes   uint64
+	NoEvict bool // startup admission may only use currently free space
 }
 
 type Evictable interface {

@@ -169,6 +169,9 @@ func (s *sweeper) sweep(ctx context.Context, volume string, enough func(free, to
 	if ok, err := fits(); err != nil || ok {
 		return dev, err
 	}
+	if reserve != nil && reserve.noEvict {
+		return dev, fail("disk", "storage_full", "", ErrNoRoom)
+	}
 	s.pass.Lock()
 	defer s.pass.Unlock()
 	s.mu.RLock()

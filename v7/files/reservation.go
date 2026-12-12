@@ -16,8 +16,9 @@ var errReservationOverlap = errors.New("disk reservations overlap")
 var errReservationTargetExists = errors.New("disk reservation target must be new")
 
 type diskReservation struct {
-	writes []reservationWrite
-	total  uint64
+	writes  []reservationWrite
+	total   uint64
+	noEvict bool
 }
 
 type reservationWrite struct {
@@ -70,6 +71,7 @@ func newDiskReservation(writes []contract.DiskWrite) (*diskReservation, string, 
 		}
 		r.writes = append(r.writes, reservationWrite{DiskWrite: write, key: key})
 		r.total += write.Bytes
+		r.noEvict = r.noEvict || write.NoEvict
 	}
 	return r, volume, nil
 }

@@ -519,7 +519,7 @@ func TestStageIsolatedUVRejectsForgedCacheReceipt(t *testing.T) {
 	fixturePinnedUV(t, script)
 	c := newCacheAt(t.TempDir(), nil, nil, nil)
 	release, _ := pinnedTool("uv", goruntime.GOOS, goruntime.GOARCH)
-	path, err := c.cachedTool(t.Context(), release, "")
+	path, err := c.cachedTool(t.Context(), release, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -530,7 +530,7 @@ func TestStageIsolatedUVRejectsForgedCacheReceipt(t *testing.T) {
 	if err := os.WriteFile(path+".sha256", []byte(fmt.Sprintf("%x", sha256.Sum256(bad))), 0600); err != nil {
 		t.Fatal(err)
 	}
-	installer, err := c.isolatedUV(t.Context())
+	installer, err := c.isolatedUV(t.Context(), false)
 	if err != nil {
 		t.Fatal(err)
 	}
