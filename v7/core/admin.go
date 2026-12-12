@@ -124,20 +124,24 @@ func (q *Queue) SetPolicy(ctx context.Context, doc []byte, ifRevision uint64) (c
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	return q.local().setPolicy(p, doc, ifRevision)
+}
+
+func (q decision) setPolicy(p contract.Policy, doc []byte, ifRevision uint64) (contract.Policy, error) {
 	if ifRevision != q.policyDoc.Revision {
 		return contract.Policy{}, apiErr(409, contract.CodePolicyRevision, fmt.Sprintf("policy revision changed; current revision %d", q.policyDoc.Revision))
 	}
 	next := store.PolicyDoc{Revision: q.policyDoc.Revision + 1, YAML: string(doc)}
-	err = q.tx(func(w *txn) error {
+	p.Revision = next.Revision
+	err := q.change(func(w *txn) error {
 		w.kick = true
 		w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Put(store.Policies, "policy", next) })
+		w.afterInstall = func() { q.policy, q.policyDoc = p, next }
 		return nil
 	})
 	if err != nil {
 		return contract.Policy{}, err
 	}
-	p.Revision = next.Revision
-	q.policy, q.policyDoc = p, next
 	return p, nil
 }
 
@@ -161,23 +165,35 @@ func (q queueView) parity() ([]contract.ParityApproval, error) {
 
 // SetParity adds or removes one approval. Approvals name a machine kind.
 func (q *Queue) SetParity(ctx context.Context, p contract.ParityApproval, remove bool) error {
+	change, err := parityChange(p, remove)
+	if err != nil {
+		return err
+	}
+	return q.write(change)
+}
+
+func parityChange(p contract.ParityApproval, remove bool) (func(*store.Tx) error, error) {
 	if p.Project == "" || p.Work == "" || p.Kind == "" || !remove && strings.TrimSpace(p.Evidence) == "" {
-		return fieldErr(contract.CodeRequestInvalid, "parity", "parity names project, work, kind and evidence")
+		return nil, fieldErr(contract.CodeRequestInvalid, "parity", "parity names project, work, kind and evidence")
 	}
 	id := p.Project + "\x00" + p.Work + "\x00" + p.Kind
-	return q.write(func(tx *store.Tx) error {
+	return func(tx *store.Tx) error {
 		if remove {
 			return tx.Delete(store.Parity, id)
 		}
 		return tx.Put(store.Parity, id, p)
-	})
+	}, nil
 }
 
 // write commits a change that touches no job, attempt or machine.
 func (q *Queue) write(fn func(*store.Tx) error) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.tx(func(w *txn) error { w.extra = append(w.extra, fn); return nil })
+	return q.local().writeRow(fn)
+}
+
+func (q decision) writeRow(fn func(*store.Tx) error) error {
+	return q.change(func(w *txn) error { w.extra = append(w.extra, fn); return nil })
 }
 
 // Setting returns an opaque setting, or nil when unset.
@@ -235,14 +251,22 @@ func settingChange(key string, value []byte) (func(*txn) error, error) {
 // SetReceiver registers a project's webhook receiver. The write publishes
 // a receiver event so the new registration can bypass the old backoff.
 func (q *Queue) SetReceiver(ctx context.Context, project, name string, r contract.Receiver) error {
+	change, err := receiverChange(project, name, r)
+	if err != nil {
+		return err
+	}
+	return q.write(change)
+}
+
+func receiverChange(project, name string, r contract.Receiver) (func(*store.Tx) error, error) {
 	if project == "" || name == "" || strings.Contains(project, "/") || strings.Contains(name, "/") || r.URL == "" {
-		return fieldErr(contract.CodeRequestInvalid, "receiver", "a receiver has a project, a name and a URL")
+		return nil, fieldErr(contract.CodeRequestInvalid, "receiver", "a receiver has a project, a name and a URL")
 	}
 	if !r.ValidSubscription() {
-		return fieldErr(contract.CodeRequestInvalid, "receiver", "a receiver has a supported event and class filter")
+		return nil, fieldErr(contract.CodeRequestInvalid, "receiver", "a receiver has a supported event and class filter")
 	}
 	r.Registration = newID()
-	return q.write(func(tx *store.Tx) error { return tx.Put(store.Receivers, project+"/"+name, r) })
+	return func(tx *store.Tx) error { return tx.Put(store.Receivers, project+"/"+name, r) }, nil
 }
 
 // Receiver returns a project's registered webhook receiver.
@@ -272,6 +296,10 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	return q.local().addExtension(e, q.db.Seq)
+}
+
+func (q decision) addExtension(e contract.Extension, sequence func() uint64) (contract.ExtensionRegistration, error) {
 	for _, old := range q.exts {
 		if old.Name == e.Name && old.Version == e.Version && old.Digest != e.Digest {
 			return contract.ExtensionRegistration{}, apiErr(409, "extension_version_conflict",
@@ -281,17 +309,19 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 	if _, ok := q.exts[e.Digest]; ok {
 		return contract.ExtensionRegistration{OK: true}, nil
 	}
-	row := store.RegisteredExtension{Extension: e, RegistrationOrder: q.db.Seq() + 1}
-	err = q.tx(func(w *txn) error {
+	row := store.RegisteredExtension{Extension: e, RegistrationOrder: sequence() + 1}
+	err := q.change(func(w *txn) error {
 		w.see = append(w.see, extensionFiles(e)...)
 		w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Put(store.Extensions, e.Digest, row) })
+		w.afterInstall = func() {
+			q.exts[e.Digest] = e
+			q.latestExt[e.Name] = e.Digest
+		}
 		return nil
 	})
 	if err != nil {
 		return contract.ExtensionRegistration{}, err
 	}
-	q.exts[e.Digest] = e
-	q.latestExt[e.Name] = e.Digest
 	return contract.ExtensionRegistration{OK: true}, nil
 }
 
@@ -376,17 +406,21 @@ func (q *Queue) OldestFiles() ([]contract.FileRef, error) {
 
 func (q queueView) oldestFiles() ([]contract.FileRef, error) {
 	var refs []contract.FileRef
-	err := q.read(func(tx *store.Tx) error {
+	err := q.scanOldestFiles(func(ref contract.FileRef) { refs = append(refs, ref) })
+	return refs, err
+}
+
+func (q queueView) scanOldestFiles(visit func(contract.FileRef)) error {
+	return q.read(func(tx *store.Tx) error {
 		return tx.Scan(store.Files, "1 ORDER BY seen, id", nil, func(_ string, data []byte) error {
 			var row store.File
 			if err := json.Unmarshal(data, &row); err != nil {
 				return err
 			}
-			refs = append(refs, row.FileRef)
+			visit(row.FileRef)
 			return nil
 		})
 	})
-	return refs, err
 }
 
 // CondemnFiles fences old files held by no live job, checkpoint, or

@@ -269,28 +269,36 @@ func (q *Queue) grace(j *store.Job, machine string) time.Duration {
 func (q *Queue) Leave(ctx context.Context, machine string, now bool) (bool, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	return q.local().leave(machine, now)
+}
+
+func (q decision) leave(machine string, now bool) (bool, error) {
 	if q.machines[machine] == nil {
 		return false, apiErr(404, contract.CodeMachineUnknown, "machine is unknown")
 	}
 	if q.departed(machine) {
 		// Forget the inventory only. Any surviving reservation still
 		// belongs to this ID and needs exact release if it ever returns.
-		err := q.tx(func(w *txn) error {
+		err := q.change(func(w *txn) error {
 			q.endBuildWaits(w, &q.machines[machine].rec)
 			w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Delete(store.Machines, machine) })
+			w.afterInstall = func() {
+				delete(q.machines, machine)
+				// A replica retains the session fence from the check-in
+				// receipt even when this inventory is forgotten.
+				if q.db != nil {
+					q.contactMu.Lock()
+					delete(q.contacts, machine)
+					q.contactMu.Unlock()
+				}
+			}
 			w.kick = true
 			return nil
 		})
-		if err == nil {
-			delete(q.machines, machine)
-			q.contactMu.Lock()
-			delete(q.contacts, machine)
-			q.contactMu.Unlock()
-		}
 		return false, err
 	}
 	var waiting bool
-	err := q.tx(func(w *txn) error {
+	err := q.change(func(w *txn) error {
 		w.machine(machine).Leaving = true
 		waiting = q.stopMachine(w, machine, "", contract.StopLeave, now)
 		return nil
@@ -355,14 +363,21 @@ func (q *Queue) stop(w *txn, a *store.Attempt, cause contract.StopCause) {
 func (q *Queue) SetHostOff(ctx context.Context, r contract.HostOff) (contract.HostState, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if err := q.local().setHostOff(r); err != nil {
+		return contract.HostState{}, err
+	}
+	return q.hostState(r.Machine), nil
+}
+
+func (q decision) setHostOff(r contract.HostOff) error {
 	if q.machines[r.Machine] == nil {
-		return contract.HostState{}, apiErr(404, "machine_unknown", "machine is unknown")
+		return apiErr(404, "machine_unknown", "machine is unknown")
 	}
 	reason := r.Reason
 	if r.Off && reason == "" {
 		reason = "maintenance"
 	}
-	err := q.tx(func(w *txn) error {
+	return q.change(func(w *txn) error {
 		m := w.machine(r.Machine)
 		if r.Device == "" {
 			m.Off, m.ExpectedReturn = "", nil
@@ -386,10 +401,6 @@ func (q *Queue) SetHostOff(ctx context.Context, r contract.HostOff) (contract.Ho
 		}
 		return nil
 	})
-	if err != nil {
-		return contract.HostState{}, err
-	}
-	return q.hostState(r.Machine), nil
 }
 
 // HostState reports maintenance and whether a fresh report shows the

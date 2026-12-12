@@ -444,6 +444,7 @@ type txn struct {
 	replanRAM       string    // machine that retired a superseded grant in this transaction
 	kick            bool
 	fleet           *contract.FleetRelease
+	afterInstall    func() // publish administrative state with its durable rows
 }
 
 // queueView binds lookups to the same snapshot as a decision or reply.
@@ -687,6 +688,9 @@ func (w *txn) install() {
 	q.obs = append(q.obs, w.obs...)
 	if w.kick || len(w.jobs)+len(w.attempts) > 0 {
 		q.kickLocked()
+	}
+	if w.afterInstall != nil {
+		w.afterInstall()
 	}
 }
 
