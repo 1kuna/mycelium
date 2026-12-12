@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"os"
 	"syscall"
 
@@ -48,14 +47,6 @@ func CheckAttempt(f *os.File, token string) error {
 		return ErrAttempt
 	}
 	return nil
-}
-
-func LockIdentity(f *os.File) (string, error) {
-	var info windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &info); err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("%x-%x-%x", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow), nil
 }
 
 func unsupported(err error) bool {

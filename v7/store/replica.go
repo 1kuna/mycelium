@@ -136,17 +136,21 @@ func (j *Journal) bindReplica(paths memberfs.Paths, id ReplicaID, digest func([3
 	}); err != nil {
 		return err
 	}
+	custody, err := memberfs.Custody(parent, "queue", filepath.Base(path), filepath.Base(path), info)
+	if err != nil {
+		return err
+	}
 	if _, err := tx.Exec("DROP TABLE seed_pin"); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`CREATE TABLE raft_applied(
 		id INTEGER PRIMARY KEY CHECK(id=1), cluster TEXT NOT NULL, member TEXT NOT NULL,
 		generation TEXT NOT NULL, manifest BLOB NOT NULL, sealed_seq INTEGER NOT NULL,
-		idx INTEGER NOT NULL, term INTEGER NOT NULL, seq INTEGER NOT NULL)`); err != nil {
+		idx INTEGER NOT NULL, term INTEGER NOT NULL, seq INTEGER NOT NULL, custody TEXT NOT NULL)`); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("INSERT INTO raft_applied VALUES(1,?,?,?,?,?,1,1,?)",
-		id.Cluster, strconv.FormatUint(id.Member, 10), id.Generation, id.Manifest[:], id.SealedSeq, d.seq); err != nil {
+	if _, err := tx.Exec("INSERT INTO raft_applied VALUES(1,?,?,?,?,?,1,1,?,?)",
+		id.Cluster, strconv.FormatUint(id.Member, 10), id.Generation, id.Manifest[:], id.SealedSeq, d.seq, custody); err != nil {
 		return err
 	}
 	// Stage the whole binding before release. Commit the source first so
@@ -239,25 +243,38 @@ func (j *Journal) bindReplica(paths memberfs.Paths, id ReplicaID, digest func([3
 
 // OpenReplica resumes a bound copy without running any local migrations.
 func OpenReplica(path string, id ReplicaID, clock contract.Clock) (*DB, Position, error) {
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return nil, Position{}, err
+	}
+	defer root.Close()
+	return OpenReplicaAt(root, filepath.Base(path), id, clock)
+}
+
+// OpenReplicaAt resumes the queue through the root probed by the coordinator.
+func OpenReplicaAt(root *os.Root, name string, id ReplicaID, clock contract.Clock) (*DB, Position, error) {
 	if err := id.Validate(); err != nil {
 		return nil, Position{}, err
 	}
 	if clock == nil {
 		return nil, Position{}, errors.New("store: replica requires a valid identity and clock")
 	}
-	root, err := os.OpenRoot(filepath.Dir(path))
+	d, err := openMemberAt(root, name, clock, replica)
 	if err != nil {
 		return nil, Position{}, err
 	}
-	defer root.Close()
-	d, err := openMemberAt(root, filepath.Base(path), clock, replica)
+	custody, err := memberfs.Custody(root, "queue", name, name, d.seed.identity)
 	if err != nil {
-		return nil, Position{}, err
+		return nil, Position{}, errors.Join(err, d.Close())
 	}
 	var p Position
-	err = d.w.QueryRow(`SELECT idx,term FROM raft_applied WHERE id=1 AND idx>0 AND term>0
+	var original bool
+	err = d.w.QueryRow(`SELECT idx,term,custody=? FROM raft_applied WHERE id=1 AND idx>0 AND term>0
 		AND cluster=? AND member=? AND generation=? AND manifest=? AND sealed_seq=? AND seq=?`,
-		id.Cluster, strconv.FormatUint(id.Member, 10), id.Generation, id.Manifest[:], id.SealedSeq, d.seq).Scan(&p.Index, &p.Term)
+		custody, id.Cluster, strconv.FormatUint(id.Member, 10), id.Generation, id.Manifest[:], id.SealedSeq, d.seq).Scan(&p.Index, &p.Term, &original)
+	if err == nil && !original {
+		err = memberfs.CopyHold("queue")
+	}
 	if err != nil {
 		d.Close()
 		return nil, Position{}, err

@@ -650,12 +650,31 @@ activation unverified. See [queue runtime status](status.md#queue-runtime).
 ### Recover interrupted replicated bootstrap
 
 Seed publication, replica binding, log bootstrap and replicated startup
-each probe both member directories for hard links and user extended
-attributes. A `storage_unavailable` hold names the failing directory
+each probe both member directories for hard links, user extended
+attributes, persistent volume IDs and stable creation times. The probe
+rechecks the directory and the same file through a second link. Qualify
+both volumes across a remount and a reboot before using them for voters.
+Linux needs a filesystem UUID readable through the directory descriptor
+and statx birth times. Darwin needs a volume UUID and birth times.
+A `storage_unavailable` hold names the failing directory
 and reports the operating system error. Restore free space, quota or
 permissions as indicated and retry. For an unsupported operation, check
 the filesystem and mount options. Keep a published seed and its source
 pin together while repairing storage.
+
+For a `custody_unconfirmed` hold naming a queue or log database, stop
+that member. Quarantine the suspect copy with its SQLite sidecars and
+bootstrap evidence. Verify the original queue, log, directories, member
+ID and generation against the provisioning record before restarting.
+Never rewrite the recorded identities to accept a replacement. If the
+original storage is lost, keep activation closed and follow fenced
+disaster recovery.
+
+Keep block-level clones offline. They can duplicate the volume UUID and
+file identities. Restoring an older queue and log in place can also
+preserve these identities while rolling back a vote and boot counter.
+Never start a voter from either kind of restore. Independent rollback
+detection is a pre-activation requirement tracked in #1176.
 
 Bootstrap normally recovers its own interrupted attempt. An empty file
 left before attribute installation goes into a private
@@ -663,7 +682,7 @@ left before attribute installation goes into a private
 Keep that directory for inspection. A conflicting attempt attribute
 leaves the file in place and raises a custody hold.
 
-For a `custody_unconfirmed` bootstrap hold, read the filenames and reason
+For a `custody_unconfirmed` staging hold, read the filenames and reason
 in the hold detail. Stop bootstrap and startup attempts for that member.
 Create a new private quarantine directory on the same filesystem. Move
 the unverified staging files for the named log into it together, preserving

@@ -1046,6 +1046,20 @@ from verified storage. If it is lost, keep activation closed and plan a
 new cluster with a new seal. The source keeps this ledger across
 journal shutdown. Never issue identities from a restored or copied source.
 
+Each database records its own persistent volume ID, file number and
+creation time and those of its parent directory. Seed inventory,
+cleanup and pending bootstrap claims use the same identity across a
+remount. Device numbers serve only to check the live mount. Each
+database also records the basename that selects
+its SQLite sidecars. Provisioning measures the staged log before linking
+it to that basename. Restart checks both records through the opened roots
+before Raft can vote or replay. A directory rename preserves the binding.
+A copy, replacement file or hard link with a different sidecar location
+fails closed even with the original configuration. Quarantine the copy
+and recover the original storage. Candidate disks must provide stable
+identities and creation times across restart. These checks assume trusted
+local filesystems and exclude block-level volume clones.
+
 Bind F to a digest of the complete private manifest. Enumerate durable
 namespaces independently of the file index. Include unreferenced retained
 uploads and filesystem-only acknowledgements. Refuse an unclassified root.

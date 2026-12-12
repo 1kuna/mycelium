@@ -4,9 +4,7 @@ package memberfs
 
 import (
 	"errors"
-	"fmt"
 	"os"
-	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -30,15 +28,6 @@ func CheckAttempt(f *os.File, token string) error {
 		return ErrAttempt
 	}
 	return nil
-}
-
-func LockIdentity(f *os.File) (string, error) {
-	info, err := f.Stat()
-	if err != nil {
-		return "", err
-	}
-	st := info.Sys().(*syscall.Stat_t)
-	return fmt.Sprintf("%x-%x", st.Dev, st.Ino), nil
 }
 
 func unsupported(err error) bool { return errors.Is(err, unix.ENOTSUP) }

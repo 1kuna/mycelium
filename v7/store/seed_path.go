@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/memberfs"
 )
 
 var errSeedDirectory = errors.New("store: seed directory identity unavailable")
@@ -102,6 +103,10 @@ type seedConnector struct {
 
 func (c seedConnector) Driver() driver.Driver { return c.driver }
 
+// database/sql closes the connector with the pool. Checked-out
+// connections retain their own references until their physical close.
+func (c seedConnector) Close() error { return c.file.Close() }
+
 func (c seedConnector) Connect(context.Context) (driver.Conn, error) {
 	seedFiles.Lock()
 	if c.file.refs == 0 {
@@ -148,7 +153,33 @@ func (f *seedFile) pool(path, query string) (*sql.DB, error) {
 		return nil, err
 	}
 	defer db.Close()
+	seedFiles.Lock()
+	f.refs++
+	seedFiles.Unlock()
 	return sql.OpenDB(seedConnector{db.Driver(), f, dsn}), nil
+}
+
+// OpenRaftLog keeps SQLite and its WAL on the probed root using the same
+// descriptor lifetime and alias checks as the member queue.
+func OpenRaftLog(root *os.Root, name string) (*sql.DB, string, error) {
+	file, err := seedFileAt(root, name)
+	if err != nil {
+		return nil, "", err
+	}
+	defer file.Close()
+	db, err := file.pool(file.path, "mode=rw&_pragma=locking_mode(EXCLUSIVE)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)")
+	if err != nil {
+		return nil, "", err
+	}
+	db.SetMaxOpenConns(1)
+	if err := db.Ping(); err != nil {
+		return nil, "", errors.Join(err, db.Close())
+	}
+	custody, err := memberfs.Custody(root, "log", name, name, file.identity)
+	if err != nil {
+		return nil, "", errors.Join(err, db.Close())
+	}
+	return db, custody, nil
 }
 
 func openSeedAt(root *os.Root, name string) (*DB, error) {

@@ -12,9 +12,10 @@ import (
 )
 
 var (
-	ErrFilesystem = errors.New("member storage check failed")
-	ErrAttempt    = errors.New("bootstrap attempt does not match")
-	ErrUnmarked   = errors.New("missing bootstrap attempt attribute")
+	ErrFilesystem       = errors.New("member storage check failed")
+	ErrAttempt          = errors.New("bootstrap attempt does not match")
+	ErrUnmarked         = errors.New("missing bootstrap attempt attribute")
+	ErrUnstableIdentity = errors.New("member storage identity changed during the probe")
 )
 
 // BootstrapHold is available even before the member can serve status.
@@ -33,6 +34,12 @@ func StorageHold(role, dir string, err error) error {
 		next = "Restore free space or quota on this volume and retry. Preserve all queue files."
 	case errors.Is(err, os.ErrPermission):
 		next = "Restore the queue account's directory and file permissions and retry."
+	case errors.Is(err, ErrVolumeID):
+		next = "Use local storage that exposes a persistent volume ID. Keep the original member storage intact."
+	case errors.Is(err, ErrBirthTime):
+		next = "Use local storage that reports stable file and directory creation times. Keep the original member storage intact."
+	case errors.Is(err, ErrUnstableIdentity):
+		next = "Keep the member offline and verify stable volume, directory and file identities before retrying."
 	case unsupported(err):
 		next = "Use a local filesystem supporting hard links and user extended attributes, then retry."
 	}
@@ -58,23 +65,25 @@ func (r *Roots) Close() error { return errors.Join(r.Queue.Close(), r.Log.Close(
 
 // Open probes through the handles the caller will use for publication.
 func (p Paths) Open() (*Roots, error) {
-	return p.open(MarkAttempt)
+	return p.open(MarkAttempt, incarnation)
 }
 
 // OpenLog checks a log for a caller that supplies its own state machine.
 func OpenLog(path string) (*os.Root, error) {
-	return openRoot("log", filepath.Dir(path), MarkAttempt)
+	return openRoot("log", filepath.Dir(path), MarkAttempt, incarnation)
 }
 
-func (p Paths) open(mark func(*os.File, string) error) (*Roots, error) {
+type identifyObject func(*os.Root, string, os.FileInfo) (string, error)
+
+func (p Paths) open(mark func(*os.File, string) error, identify identifyObject) (*Roots, error) {
 	if p.Queue == "" || p.Log == "" {
 		return nil, errors.New("member requires both queue and log paths")
 	}
-	queue, err := openRoot("queue", filepath.Dir(p.Queue), mark)
+	queue, err := openRoot("queue", filepath.Dir(p.Queue), mark, identify)
 	if err != nil {
 		return nil, err
 	}
-	log, err := openRoot("log", filepath.Dir(p.Log), mark)
+	log, err := openRoot("log", filepath.Dir(p.Log), mark, identify)
 	if err != nil {
 		queue.Close()
 		return nil, err
@@ -82,19 +91,27 @@ func (p Paths) open(mark func(*os.File, string) error) (*Roots, error) {
 	return &Roots{Queue: queue, Log: log}, nil
 }
 
-func openRoot(role, dir string, mark func(*os.File, string) error) (*os.Root, error) {
+func openRoot(role, dir string, mark func(*os.File, string) error, identify identifyObject) (*os.Root, error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, StorageHold(role, dir, err)
 	}
-	if err := probe(root, mark); err != nil {
+	if err := probe(root, mark, identify); err != nil {
 		root.Close()
 		return nil, StorageHold(role, dir, err)
 	}
 	return root, nil
 }
 
-func probe(root *os.Root, mark func(*os.File, string) error) (err error) {
+func probe(root *os.Root, mark func(*os.File, string) error, identify identifyObject) (err error) {
+	parent, err := root.Stat(".")
+	if err != nil {
+		return err
+	}
+	directoryID, err := identify(root, ".", parent)
+	if err != nil {
+		return err
+	}
 	name := ".queue-probe-" + rand.Text()
 	file, err := root.OpenFile(name, os.O_EXCL|os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
@@ -122,6 +139,10 @@ func probe(root *os.Root, mark func(*os.File, string) error) (err error) {
 	if err != nil {
 		return errors.Join(err, file.Close())
 	}
+	fileID, err := identify(root, name, info)
+	if err != nil {
+		return errors.Join(err, file.Close())
+	}
 	if err := errors.Join(mark(file, name), file.Close()); err != nil {
 		return err
 	}
@@ -134,5 +155,30 @@ func probe(root *os.Root, mark func(*os.File, string) error) (err error) {
 	if err != nil {
 		return err
 	}
-	return errors.Join(CheckAttempt(alias, name), alias.Close())
+	defer func() { err = errors.Join(err, alias.Close()) }()
+	if err := CheckAttempt(alias, name); err != nil {
+		return err
+	}
+	// Reopen through the other link after changing the file's metadata.
+	// Timestamps such as ctime cannot prove identity across this step.
+	aliasInfo, err := alias.Stat()
+	if err != nil {
+		return err
+	}
+	aliasID, err := identify(root, link, aliasInfo)
+	if err != nil {
+		return err
+	}
+	parent, err = root.Stat(".")
+	if err != nil {
+		return err
+	}
+	currentID, err := identify(root, ".", parent)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(info, aliasInfo) || fileID != aliasID || directoryID != currentID {
+		return ErrUnstableIdentity
+	}
+	return nil
 }

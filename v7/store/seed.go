@@ -39,6 +39,14 @@ func openSeedRoots(paths memberfs.Paths) (string, *memberfs.Roots, error) {
 	return paths.Queue, roots, err
 }
 
+func seedDirectoryID(dir *os.Root) (string, error) {
+	id, err := memberfs.DirectoryID(dir)
+	if err != nil {
+		return "", memberfs.StorageHold("queue", dir.Name(), err)
+	}
+	return id, nil
+}
+
 // OpenSeed opens an existing marked copy without running schema changes
 // or independent migrations. Its sequence is the starting cursor for replay.
 func OpenSeed(path string) (*DB, error) {
