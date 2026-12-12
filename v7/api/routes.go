@@ -346,8 +346,8 @@ func (s *server) extensions(w http.ResponseWriter, r *http.Request) {
 	reply(w, list)
 }
 
-// receiver registers a project's webhook receiver after a canary POST
-// gets a 2xx answer. The URL is a secret: never returned or logged.
+// receiver registers a project's webhook receiver. Only job events contact
+// the receiver. Its URL is a secret: never returned or logged.
 func (s *server) receiver(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	var body contract.Receiver
@@ -359,16 +359,11 @@ func (s *server) receiver(w http.ResponseWriter, r *http.Request) {
 		fail(w, refusal(http.StatusBadRequest, "notify_receiver_invalid"))
 		return
 	}
-	canary := webhookEvent{ID: "receiver-canary/" + randomID(), State: "canary"}
-	if failure := s.dest.post(r.Context(), body.URL, canary); failure != "" {
-		fail(w, &contract.APIError{Status: http.StatusUnprocessableEntity, Code: "notify_canary_failed", Message: "canary delivery failed: " + failure + "; the receiver was not registered"})
-		return
-	}
 	if err := s.q.SetReceiver(r.Context(), project, name, body); err != nil {
 		fail(w, err)
 		return
 	}
-	reply(w, map[string]string{"project": project, "name": name, "canary": "delivered"})
+	reply(w, map[string]string{"project": project, "name": name})
 }
 
 // ---- workers ------------------------------------------------------------

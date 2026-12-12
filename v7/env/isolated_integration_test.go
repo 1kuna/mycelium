@@ -172,14 +172,19 @@ esac
 			}
 		}
 		attempt := t.TempDir()
+		view := filepath.Join(attempt, "view")
 		var retained string
 		act, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: *selected, CacheOnly: true,
-			ViewRoot: filepath.Join(attempt, "view"), PrivateRoot: attempt,
+			ViewRoot: view, PrivateRoot: attempt,
 			RecordPublicEnvironment: func(key string) error { retained = key; return nil }})
 		if err != nil {
 			t.Fatal(err)
 		}
+		act.CloseViews()
 		c.Release(act.Key)
+		if err := removePartialView(view); err != nil {
+			t.Fatal(err)
+		}
 		if act.Key != shared || retained != shared || act.View == nil {
 			t.Fatalf("%s did not activate the same retained image: %+v, receipt %q", project, act, retained)
 		}
@@ -394,13 +399,17 @@ func TestBuildProbeFetchesInstallerBeforeMounting(t *testing.T) {
 	stage := filepath.Join(c.project.root, publicBuilds, buildVolumeProbeKey)
 	fetching := make(chan error, 1)
 	fetchTool = func(ctx context.Context, _ string) (io.ReadCloser, error) {
-		_, err := os.Stat(stage)
-		fetching <- err
-		<-ctx.Done()
-		return nil, ctx.Err()
+		body, response := io.Pipe()
+		go func() {
+			_, err := os.Stat(stage)
+			fetching <- err
+			<-ctx.Done()
+			response.CloseWithError(ctx.Err())
+		}()
+		return body, nil
 	}
-	result := make(chan string, 1)
-	go func() { result <- c.IsolatedBuildStatus(ctx) }()
+	result := make(chan error, 1)
+	go func() { result <- c.probeBuildVolume(ctx) }()
 	select {
 	case err := <-fetching:
 		if !errors.Is(err, os.ErrNotExist) {
@@ -412,5 +421,7 @@ func TestBuildProbeFetchesInstallerBeforeMounting(t *testing.T) {
 		t.Error("probe did not fetch the installer")
 	}
 	cancel()
-	<-result
+	if err := <-result; err != context.Canceled {
+		t.Fatalf("probe cancellation was reported as a setup failure: %v", err)
+	}
 }

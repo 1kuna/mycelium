@@ -151,6 +151,8 @@ func (c *Cache) isolatedBuildPrerequisite(checkStaging bool) *contract.CauseErro
 	return nil
 }
 
+const buildProbeDeadlineReason = "isolated build probe did not finish before its deadline"
+
 // IsolatedBuildStatus is empty when the runtime and staging storage passed.
 func (c *Cache) IsolatedBuildStatus(ctx context.Context) string {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -169,7 +171,7 @@ func (c *Cache) IsolatedBuildStatus(ctx context.Context) string {
 		case <-done:
 		case <-cleanup.C:
 		}
-		return "isolated build probe did not finish before its deadline"
+		return buildProbeDeadlineReason
 	}
 }
 
@@ -178,6 +180,9 @@ func (c *Cache) isolatedBuildStatus(ctx context.Context) string {
 		return failure.Cause.Reason
 	}
 	if err := c.probeBuildVolume(ctx); err != nil {
+		if err == ctx.Err() {
+			return buildProbeDeadlineReason
+		}
 		var failure *contract.CauseError
 		if errors.As(err, &failure) && failure.Cause.Code == contract.CauseIsolatedBuildUnavailable {
 			return failure.Cause.Reason
@@ -331,6 +336,7 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 			}
 		}
 		if err != nil {
+			act.CloseViews()
 			c.Release(append(act.SidecarKeys, act.Key)...)
 			return contract.Activation{}, err
 		}
@@ -424,9 +430,13 @@ func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contrac
 		}
 		act.SidecarKeys = append(act.SidecarKeys, sa.Key)
 		act.SidecarRoots = append(act.SidecarRoots, sa.Dir)
-		if sa.Overlay != nil && (act.Overlay == nil || sa.Overlay.Image != act.Overlay.Image) &&
-			!slices.ContainsFunc(act.SidecarOverlays, func(o contract.EnvironmentOverlay) bool { return o.Image == sa.Overlay.Image }) {
-			act.SidecarOverlays = append(act.SidecarOverlays, *sa.Overlay)
+		if sa.Overlay != nil {
+			if act.Overlay != nil && sa.Overlay.Image == act.Overlay.Image ||
+				slices.ContainsFunc(act.SidecarOverlays, func(o contract.EnvironmentOverlay) bool { return o.Image == sa.Overlay.Image }) {
+				sa.Overlay.Close()
+			} else {
+				act.SidecarOverlays = append(act.SidecarOverlays, *sa.Overlay)
+			}
 		}
 		envs[sc.Environment] = sa
 	}
@@ -529,7 +539,7 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 		custody = filepath.Join(filepath.Dir(r.ViewRoot), stepFile)
 	}
 	var output installerOutput
-	if _, err := c.exec(ctx, argv, cache, env, nil, nil, true, r.OOMScoreAdj, 0, &output, custody, &act, r.ViewRoot); err != nil {
+	if _, err := c.exec(ctx, argv, cache, env, nil, nil, true, r.OOMScoreAdj, 0, &output, custody, &act, r.ViewRoot, contract.OverlaySetup); err != nil {
 		return installerFailure(act.Key, err, output, installerLock{}, nil)
 	}
 	rec, _ := json.Marshal(map[string]any{"argv": argv, "at": time.Now().UTC()})
@@ -783,7 +793,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		if req.BuildRunning != nil {
 			req.BuildRunning(true)
 		}
-		reading, err := c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req.OOMScoreAdj, req.BackgroundRAM, &output, filepath.Join(dir, stepFile), nil, "")
+		reading, err := c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req.OOMScoreAdj, req.BackgroundRAM, &output, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain)
 		if req.BuildRunning != nil {
 			req.BuildRunning(false)
 		}
@@ -894,7 +904,7 @@ func treeBytes(dir string) uint64 {
 // set, the step's custody is on disk there before the command runs (the
 // runtime holds it until then) and while it runs, for settle: a worker that
 // dies at any point leaves either a step settle finds or no step at all.
-func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[string]string, devices []contract.Device, sidecars []contract.Sidecar, network bool, oomScore int, backgroundRAM uint64, logs io.Writer, custody string, act *contract.Activation, viewRoot string) (contract.AttemptReading, error) {
+func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[string]string, devices []contract.Device, sidecars []contract.Sidecar, network bool, oomScore int, backgroundRAM uint64, logs io.Writer, custody string, act *contract.Activation, viewRoot string, stage contract.OverlayStage) (contract.AttemptReading, error) {
 	tmp := filepath.Join(dir, ".tmp")
 	if err := os.MkdirAll(tmp, 0700); err != nil {
 		return contract.AttemptReading{}, err
@@ -916,6 +926,7 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 	if act != nil && viewRoot != "" {
 		spec.EnvOverlay, spec.SidecarOverlays = act.Overlay, act.SidecarOverlays
 		spec.OverlayRoot = filepath.Dir(viewRoot)
+		spec.OverlayStage = stage
 		spec.ReadRoots = append([]string{act.Dir}, act.SidecarRoots...)
 	}
 	return c.runStep(ctx, spec, custody)
@@ -1066,7 +1077,7 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 		return fmt.Errorf("qualification check failed on this machine: %s", cmp.Or(ch.Failed, "see the earlier check's log"))
 	}
 	fail := func(err error) error {
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && !errors.Is(err, contract.ErrPublicViewUnavailable) {
 			rec, _ := json.Marshal(check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint, At: time.Now().UTC(), Failed: err.Error()})
 			if os.MkdirAll(filepath.Dir(failed), 0700) == nil {
 				_ = writeFile(failed, rec)
@@ -1120,7 +1131,7 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 		ctx, cancel = context.WithTimeout(ctx, r.CheckTimeout)
 		defer cancel()
 	}
-	if _, err = c.exec(ctx, argv, work, env, r.Devices, act.Sidecars, false, r.OOMScoreAdj, 0, logs, custody, &act, r.ViewRoot); err != nil {
+	if _, err = c.exec(ctx, argv, work, env, r.Devices, act.Sidecars, false, r.OOMScoreAdj, 0, logs, custody, &act, r.ViewRoot, contract.OverlayQualification); err != nil {
 		return fail(fmt.Errorf("qualification check failed: %w", err))
 	}
 	actual, err := os.ReadFile(env[contract.EnvCheckOutput])

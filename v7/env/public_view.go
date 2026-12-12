@@ -138,9 +138,12 @@ func (c *Cache) probeView(ctx context.Context, req contract.EnvRequest) (err err
 	}
 	defer func() { err = errors.Join(err, os.Remove(probe)) }()
 	req.ViewRoot = filepath.Join(probe, "view")
-	_, _, err = c.makeView(ctx, source, req)
+	_, overlay, err := c.makeView(ctx, source, req)
+	if overlay != nil {
+		overlay.Close()
+	}
 	if cleanupErr := removePartialView(req.ViewRoot); cleanupErr != nil {
-		return fmt.Errorf("remove environment probe: %w", cleanupErr)
+		return errors.Join(err, fmt.Errorf("remove environment probe: %w", cleanupErr))
 	}
 	return err
 }
@@ -160,16 +163,18 @@ func (c *Cache) makeView(ctx context.Context, source string, req contract.EnvReq
 		return "", nil, err
 	}
 	if runner, ok := c.run.(interface {
-		PrepareOverlay(context.Context, contract.EnvironmentOverlay, string) bool
+		PrepareOverlay(context.Context, *contract.EnvironmentOverlay, string, string) error
 	}); ok {
 		view := contract.EnvironmentOverlay{Image: source, Root: dest}
-		prepared := runner.PrepareOverlay(ctx, view, req.Isolation)
+		err := runner.PrepareOverlay(ctx, &view, req.ViewLeaseRoot, req.Isolation)
 		if err := ctx.Err(); err != nil {
+			view.Close()
 			return "", nil, err
 		}
-		if prepared {
-			return "overlayfs", &view, nil
+		if err != nil {
+			return "", nil, errors.Join(contract.ErrPublicViewUnavailable, err)
 		}
+		return "overlayfs", &view, nil
 	}
 	return "", nil, contract.ErrPublicViewUnavailable
 }
@@ -183,10 +188,14 @@ func (c *Cache) privateView(ctx context.Context, source string, req contract.Env
 	if _, err := os.Lstat(dest); !errors.Is(err, fs.ErrNotExist) {
 		return contract.Activation{}, fmt.Errorf("attempt environment path already exists or is inaccessible")
 	}
+	var overlay *contract.EnvironmentOverlay
 	defer func() {
 		if err != nil {
+			if overlay != nil {
+				overlay.Close()
+			}
 			if cleanupErr := removePartialView(dest); cleanupErr != nil {
-				err = fmt.Errorf("remove incomplete environment view: %w", cleanupErr)
+				err = errors.Join(err, fmt.Errorf("remove incomplete environment view: %w", cleanupErr))
 			}
 		}
 	}()
@@ -209,9 +218,17 @@ func (c *Cache) privateView(ctx context.Context, source string, req contract.Env
 	return act, nil
 }
 
-// The kernel's internal overlay work directory can be mode 000 after unmount.
+// The kernel's work directory and volatile marker can be mode 000.
 func removePartialView(dest string) error {
-	if err := os.Chmod(filepath.Join(dest, "work", "work"), 0700); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := filepath.WalkDir(filepath.Join(dest, "work"), func(path string, entry fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err == nil && entry.IsDir() {
+			return os.Chmod(path, 0700)
+		}
+		return err
+	}); err != nil {
 		return err
 	}
 	return os.RemoveAll(dest)

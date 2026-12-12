@@ -7,7 +7,6 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -77,91 +76,75 @@ func TestSubmitNotifyRequiresCompletionReceiver(t *testing.T) {
 
 // Both types of webhook survive a receiver outage without re-registration.
 func TestWebhooksRecoverAfterFiveFailures(t *testing.T) {
-	ctx, stop := context.WithCancel(context.Background())
-	defer stop()
+	ctx := t.Context()
 	clock := contract.NewFakeClock(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
-	allow := []string{"127.0.0.0/8", "::1"}
-	n, err := NewQueue(QueueConfig{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: clock, NotifyAllow: allow})
+	n, err := NewQueue(QueueConfig{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: clock})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer n.Close()
-	var mu sync.Mutex
-	up, got := true, map[string]int{}
-	rcv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var e struct {
-			ID string `json:"delivery_id"`
+	var up atomic.Bool
+	got := make(chan receivedWebhook, 4)
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var e receivedWebhook
+		if err := json.NewDecoder(r.Body).Decode(&e); err != nil {
+			t.Errorf("decode webhook: %v", err)
 		}
-		_ = json.NewDecoder(r.Body).Decode(&e)
-		mu.Lock()
-		defer mu.Unlock()
-		got[e.ID]++
-		if !up {
+		if !up.Load() {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
+		got <- e
 	}))
-	defer rcv.Close()
-	count := func(prefix string) (n int) {
-		mu.Lock()
-		defer mu.Unlock()
-		for id, c := range got {
-			if strings.HasPrefix(id, prefix) {
-				n += c
-			}
-		}
-		return n
-	}
-	srv := httptest.NewServer(n.HandlerWith(api.Options{Token: "t"}))
-	defer srv.Close()
-	register := func(name, event string) {
-		t.Helper()
-		req, _ := http.NewRequest(http.MethodPut, srv.URL+"/api/notify/receivers/p/"+name, strings.NewReader(`{"url":"`+rcv.URL+`/hook","event":"`+event+`"}`))
-		req.Header.Set("Authorization", "Bearer t")
-		res, err := srv.Client().Do(req)
-		if err != nil {
+	defer hook.Close()
+
+	for name, event := range map[string]string{"agent": contract.EventCompleted, "watch": contract.EventSubmitted} {
+		if err := n.Queue.SetReceiver(ctx, "p", name, contract.Receiver{URL: hook.URL, Event: event}); err != nil {
 			t.Fatal(err)
 		}
-		res.Body.Close()
-		if res.StatusCode != http.StatusOK {
-			t.Fatalf("register: %d", res.StatusCode)
+	}
+	job := newWebhookJob(t, n.Queue, "agent")
+	if _, err := n.Queue.Cancel(ctx, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := range 6 {
+		stop := runWebhooks(t, n.Queue, clock, hook)
+		defer stop()
+		want := map[string]string{
+			contract.EventCompleted: "job-completion/" + job.ID,
+			contract.EventSubmitted: "job-submission/" + job.ID + "/watch",
 		}
-	}
-	register("agent", "completed")
-	register("watch", "submitted")
-	done := make(chan error, 1)
-	go func() { done <- api.Deliver(ctx, n.Queue, "", allow, clock) }()
-	defer func() { stop(); <-done }()
-
-	mu.Lock()
-	up = false
-	mu.Unlock()
-	j, err := n.Queue.Submit(ctx, contract.SubmitRequest{Spec: contract.Spec{Name: "t", Project: "p",
-		Run: contract.RunSpec{Command: []string{"true"}}}, NotifyTarget: "agent"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := n.Queue.Cancel(ctx, j.ID); err != nil {
-		t.Fatal(err)
-	}
-	completion := "job-completion/" + j.ID
-	submission := "job-submission/" + j.ID + "/watch"
-	wait := func(what string, cond func() bool) {
-		t.Helper()
-		deadline := time.Now().Add(10 * time.Second)
-		for !cond() {
-			if time.Now().After(deadline) {
-				t.Fatalf("never: %s", what)
+		for range len(want) {
+			e := requireWebhook(t, got, "the next attempt for both webhook events")
+			if e.JobID != job.ID || e.ID != want[e.Event] {
+				t.Fatalf("attempt %d sent %+v, expected an event in %v for job %s", attempt+1, e, want, job.ID)
 			}
-			clock.Advance(time.Hour) // past any retry backoff
-			time.Sleep(5 * time.Millisecond)
+			delete(want, e.Event)
+		}
+		stop() // flush both HTTP results before advancing the fake clock
+		completions, completionRetry, err := n.Queue.CompletionHeads(ctx, clock.Now())
+		if err != nil || len(completions) != 0 {
+			t.Fatalf("attempt %d: completions due=%d, err=%v", attempt+1, len(completions), err)
+		}
+		submissions, oldest, submissionRetry, err := n.Queue.SubmissionHeads(ctx, clock.Now())
+		if err != nil || len(submissions) != 0 {
+			t.Fatalf("attempt %d: submissions due=%d, err=%v", attempt+1, len(submissions), err)
+		}
+		if attempt == 5 {
+			if oldest != nil || !completionRetry.IsZero() || !submissionRetry.IsZero() {
+				t.Fatalf("acknowledged webhooks still pending")
+			}
+			break
+		}
+		backoff := 5 * time.Second << attempt
+		retryAt := clock.Now().Add(backoff)
+		if !completionRetry.Equal(retryAt) || !submissionRetry.Equal(retryAt) {
+			t.Fatalf("attempt %d: retry at %v / %v, want %v", attempt+1, completionRetry, submissionRetry, retryAt)
+		}
+		clock.Advance(backoff)
+		if attempt == 4 {
+			up.Store(true)
 		}
 	}
-	wait("five failed attempts for both events", func() bool { return count(completion) >= 5 && count(submission) >= 5 })
-	completed, submitted := count(completion), count(submission)
-	mu.Lock()
-	up = true
-	mu.Unlock()
-	wait("delivery after recovery", func() bool { return count(completion) > completed && count(submission) > submitted })
 }
 
 func TestRegisteringSameURLBypassesWebhookBackoff(t *testing.T) {
@@ -179,9 +162,6 @@ func TestRegisteringSameURLBypassesWebhookBackoff(t *testing.T) {
 	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var e receivedWebhook
 		_ = json.NewDecoder(r.Body).Decode(&e)
-		if strings.HasPrefix(e.ID, "receiver-canary/") {
-			return
-		}
 		if !up.Load() {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}

@@ -44,7 +44,11 @@ import (
 
 const sandboxExec = "/usr/bin/sandbox-exec"
 
-func mountEnvironment([]string) error {
+func mountEnvironment([]string, bool) error {
+	return fmt.Errorf("runtime: environment overlays require Linux")
+}
+
+func openEnvironmentOverlay([]string) error {
 	return fmt.Errorf("runtime: environment overlays require Linux")
 }
 

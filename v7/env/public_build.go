@@ -225,6 +225,7 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 		}
 		if ready && req.RecordPublicEnvironment != nil {
 			if err := req.RecordPublicEnvironment(key); err != nil {
+				act.CloseViews()
 				c.Release(key)
 				return contract.Activation{}, errors.Join(err, removePartialView(req.ViewRoot))
 			}
@@ -289,7 +290,7 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 		}
 		var output installerOutput
 		reading, err := c.exec(ctx, argv, stage, env, nil, nil, network, req.OOMScoreAdj,
-			req.BackgroundRAM, &output, filepath.Join(stage, stepFile), nil, "")
+			req.BackgroundRAM, &output, filepath.Join(stage, stepFile), nil, "", contract.OverlayMain)
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
 		if ctx.Err() != nil && !IsInstallerExit(err) && !buildResourceRefusal(err) {

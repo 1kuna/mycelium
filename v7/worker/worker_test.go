@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -2433,6 +2434,32 @@ func TestDeletionReceiptIncludesAttemptView(t *testing.T) {
 	}
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("shared image was removed: %v", err)
+	}
+}
+
+func TestRemoveReleasedAttemptWithVolatileWorkdir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires Unix directory permissions")
+	}
+	root := filepath.Join(t.TempDir(), "attempt")
+	work := filepath.Join(root, "scratch", "environment-views", "main", "work", "work")
+	marker := filepath.Join(work, "incompat", "volatile")
+	if err := os.MkdirAll(marker, 0700); err != nil {
+		t.Fatal(err)
+	}
+	dirs := []string{marker, filepath.Dir(marker), work}
+	t.Cleanup(func() {
+		for i := len(dirs) - 1; i >= 0; i-- {
+			_ = os.Chmod(dirs[i], 0700)
+		}
+	})
+	for _, dir := range dirs {
+		if err := os.Chmod(dir, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := (&worker{}).removeReleasedTree(root); err != nil {
+		t.Fatal(err)
 	}
 }
 

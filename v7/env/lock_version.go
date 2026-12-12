@@ -126,7 +126,7 @@ func (c *Cache) installerVersion(ctx context.Context, argv0, dir string, environ
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	_, err := c.exec(ctx, []string{argv0, "--version"}, dir, environ, nil, nil, false, req.OOMScoreAdj,
-		req.BackgroundRAM, &output, filepath.Join(dir, stepFile), nil, "")
+		req.BackgroundRAM, &output, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain)
 	if err != nil {
 		return "", false
 	}

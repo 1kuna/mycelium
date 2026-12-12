@@ -306,7 +306,7 @@ func (p *process) openLog() (*os.File, error) {
 // It reads to the end whatever logs does with it: a log writer that fails
 // (a full disk under the spool) must not stall the supervisor's stream, and
 // with it the job's own output, until the job is killed for it.
-func (p *process) relay(out io.Reader, logs io.Writer) {
+func relay(out io.Reader, logs io.Writer) {
 	buf := make([]byte, 32<<10)
 	for {
 		n, err := out.Read(buf)
