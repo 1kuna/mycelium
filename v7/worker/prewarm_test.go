@@ -199,25 +199,49 @@ func TestPreparationHeadroomRequiresResourceRefusal(t *testing.T) {
 }
 
 func TestPreparationInstallerEvidence(t *testing.T) {
-	for _, tc := range []struct{ output, code, want string }{
-		{"× Failed to download and build `fixture-client @\n│ git+https://user:private@example.invalid/repo\n╰─▶ Timeout (300s) when waiting for lock on\n   `downloads/uv/git-v0/locks/fixture`", "build_lock_timeout", "Timeout (300s) when waiting for lock"},
-		{"error: unsupported wheel ABI\nprivate output\n", "installer_exit", "unsupported wheel ABI"},
-		{"fatal: cannot open '/private/path with spaces'\nAuthorization: Bearer private\n", "installer_exit", "cannot open"},
-		{"", "installer_exit", "exit 1"},
+	const lock = "× Failed to download and build fixture-client\n╰─▶ Timeout (300s) when waiting for lock on a private repository"
+	for _, tc := range []struct {
+		output, code string
+		logs         bool
+	}{
+		{lock, contract.BuildDiagnosticLockTimeout, true},
+		{"Hash mismatch: private installer output", contract.BuildDiagnosticHashMismatch, true},
+		{"error: unsupported wheel ABI", contract.BuildDiagnosticInstaller, true},
+		{"", contract.BuildDiagnosticInstaller, true},
+		{lock, contract.BuildDiagnosticLockTimeout, false},
 	} {
-		t.Run(tc.want, func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s/logs=%t", tc.code, tc.logs), func(t *testing.T) {
 			h := newHarness(t)
 			proc := newProc(ref1, contract.AttemptDirs{}, h.ev)
 			proc.exit(contract.Exit{Code: 1})
-			h.w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{proc: proc, output: tc.output})
+			var timeout string
+			h.w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{proc: proc, output: tc.output, lockTimeout: &timeout})
 			ctx, cancel := context.WithCancelCause(t.Context())
-			p := &preparation{key: "fixture", id: "request", cancel: cancel, done: make(chan struct{})}
+			p := &preparation{key: "fixture", id: "request", logs: tc.logs, cancel: cancel, done: make(chan struct{})}
 			h.w.buildEnvironment(ctx, p, contract.EnvironmentRecipe{Key: p.key, Build: []string{"/fixture-installer"}}, 1)
-			report := h.w.checkin().Environments[p.key]
-			c := report.Cause
-			if c == nil || c.DetailCode != tc.code || !strings.Contains(c.Reason, tc.want) ||
-				strings.Contains(c.Reason, "private") || report.Detail != c.Reason {
-				t.Fatalf("preparation lost installer evidence or exposed private output: %+v", c)
+			if timeout != fmt.Sprint(int(contract.EnvironmentBuildLimit/time.Second)) {
+				t.Fatalf("prewarm lock timeout = %q", timeout)
+			}
+			checkin := h.w.checkin()
+			report := checkin.Environments[p.key]
+			want := contract.BuildDiagnosticReason(tc.code) + " (exit 1)"
+			if report.Cause == nil || report.Cause.DetailCode != tc.code || report.Cause.Reason != want || report.Detail != want {
+				t.Fatalf("expected only the fixed finding and numeric exit: %+v", report.Cause)
+			}
+			if !tc.logs || tc.output == "" {
+				if checkin.PreparationLog != nil {
+					t.Fatal("sent installer output with disabled logs or empty tail")
+				}
+				return
+			}
+			h.api.drop = 1
+			h.cycle()
+			h.cycle()
+			if got := h.api.last().PreparationLog; got == nil || got.PrepareID != p.id || got.Tail != tc.output {
+				t.Fatalf("lost installer log after retry: %+v", got)
+			}
+			if h.w.checkin().PreparationLog != nil {
+				t.Fatal("worker kept sending installer output after acknowledgement")
 			}
 		})
 	}
@@ -226,9 +250,8 @@ func TestPreparationInstallerEvidence(t *testing.T) {
 func TestBuildSetupErrorOmitsWorkerPath(t *testing.T) {
 	err := &os.PathError{Op: "mkdir", Path: "private", Err: syscall.EACCES}
 	cause := environmentFailure(causeOf(err, contract.CauseEnvironmentBuildFailed), err)
-	if cause.DetailCode != contract.BuildDiagnosticSetup || !strings.Contains(cause.Reason, syscall.EACCES.Error()) ||
-		strings.Contains(cause.Reason, err.Path) {
-		t.Fatalf("setup failure lost the system error or exposed its path: %+v", cause)
+	if cause.DetailCode != contract.BuildDiagnosticSetup || cause.Reason != contract.BuildDiagnosticReason(contract.BuildDiagnosticSetup) {
+		t.Fatalf("expected a fixed setup diagnostic: %+v", cause)
 	}
 }
 

@@ -3,17 +3,14 @@ package env
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log"
 	"os/exec"
-	"regexp"
 	"strings"
-	"unicode"
 
 	"mycelium/v7/contract"
 )
 
-// Keep the raw tail local. Only selected error lines can reach job status.
+// Keep only a bounded tail for the worker and job logs.
 const installerOutputLimit = 4096
 
 type installerOutput struct{ tail []byte }
@@ -31,39 +28,14 @@ func (o *installerOutput) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-var (
-	installerErrorLine = regexp.MustCompile(`(?i)^(?:× |[╰├]─(?:▶|>) |(?:[\w.]*error|fatal|caused by): |npm (?:err!|error) |timeout \()|\b(?:failed|cannot|could not|not found|no such file|permission denied|no space left|hash mismatch)\b`)
-	installerSecret    = regexp.MustCompile(`(?i)authorization|bearer|password|passwd|credential|secret|token|api[-_ ]?key|private key|cookie|[a-z0-9_-]{32,}`)
-	installerLocation  = regexp.MustCompile(`\S*[/\\@=?].*`)
-)
-
-// publicTail keeps the last error frames, excluding progress, arbitrary
-// command output and credential lines. Stop at a location or assignment:
-// even a quoted path or URL can contain whitespace.
-func (o *installerOutput) publicTail() string {
-	var frames []string
-	for line := range strings.SplitSeq(string(o.tail), "\n") {
-		line = strings.TrimSpace(line)
-		if !installerErrorLine.MatchString(line) || installerSecret.MatchString(line) ||
-			strings.IndexFunc(line, func(r rune) bool { return !unicode.IsPrint(r) }) >= 0 {
-			continue
-		}
-		line = installerLocation.ReplaceAllString(line, "[redacted]")
-		frames = append(frames, fmt.Sprintf("%.240s", line))
-	}
-	return strings.Join(frames[max(0, len(frames)-3):], " | ")
-}
-
-// InstallerEvidence reports a recorded exit even if the command was silent.
-func InstallerEvidence(err error) string {
+// InstallerEvidence separates the fixed exit description used in status
+// from the installer output, which belongs only in worker and job logs.
+func InstallerEvidence(err error) (exit, tail string) {
 	var step *buildStepExit
-	if !errors.As(err, &step) {
-		return ""
+	if !errors.As(err, &step) || !completedInstallerFailure(step.exit) {
+		return "", ""
 	}
-	if step.tail == "" {
-		return step.Error()
-	}
-	return step.Error() + ": " + step.tail
+	return step.Error(), step.tail
 }
 
 func buildFailure(code, detail string, err error) *contract.CauseError {

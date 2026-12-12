@@ -488,6 +488,7 @@ type EnvRequest struct {
 	RecordReusedImageView   func(key string) error // journal a view of an existing image during preparation
 	CacheOnly               bool                   // refuse a missing recipe rather than building it
 	BuildRunning            func(bool)             // marks actual installer execution for background start-window accounting
+	BuildBudget             time.Duration          // outer deadline enforced by the prewarm worker, zero for foreground setup
 	BackgroundRAM           uint64                 // run a recipe only, in background priority, with this RAM limit
 	PrivateRoot             string                 // attempt-owned environments, downloads, extension setup and checks
 	Recipe                  EnvironmentRecipe

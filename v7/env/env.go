@@ -549,7 +549,7 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 	if err := os.MkdirAll(cache, 0700); err != nil {
 		return err
 	}
-	env := buildEnv(c.root, cache)
+	env := buildEnv(c.root, cache, 0)
 	maps.Copy(env, act.Env)
 	env[contract.EnvExtensionDir], env[contract.EnvExtensionCache] = extDir, cache
 	env[contract.EnvExtensionName], env[contract.EnvExtensionVersion] = x.Name, x.Version
@@ -822,7 +822,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	}
 	start := time.Now()
 	m := marker{Key: r.Key, Backend: r.Backend, Activation: map[string]string{}}
-	env := buildEnv(c.root, dir)
+	env := buildEnv(c.root, dir, req.BuildBudget)
 	if r.Binary != "" || custom && r.LockFile == "" {
 		activate(m.Activation, map[string]string{"PATH": "bin"})
 	}
@@ -1041,7 +1041,7 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 	if exit.Code != 0 || exit.Signaled || exit.DiskFull || exit.OOM {
 		failure := &buildStepExit{exit: exit}
 		if output, ok := spec.Logs.(*installerOutput); ok {
-			failure.tail = output.publicTail()
+			failure.tail = string(output.tail)
 		}
 		return reading, failure
 	}

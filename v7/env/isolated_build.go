@@ -345,7 +345,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 		}
 	}
-	environ := buildEnv(work, work)
+	environ := buildEnv(work, work, req.BuildBudget)
 	environ["HOME"] = work
 	environ["UV_PYTHON_INSTALL_DIR"] = filepath.Join(image, "python")
 	environ["UV_PROJECT_ENVIRONMENT"] = filepath.Join(image, "venv")

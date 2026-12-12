@@ -74,7 +74,7 @@ With `--notify TARGET`, hand back the IDs and let completion wake the project on
 
 - **Paused** work stays paused until `myce resume JOB_ID` or the pause expires. For `needs_you`, fix what `hold.detail` names and read `myce logs JOB_ID` before resuming.
 - **Queued** work is alive: keep its ID and key, resubmit nothing, and act only when `hold.owner` is you.
-- **Environment build failed** before the first attempt? Read the installer exit and filtered error lines in `myce status JOB_ID`. Earlier failures appear in `--history`.
+- **Environment build failed** before the first attempt? Read the finding and installer exit in `myce status JOB_ID`, then the installer output in `myce logs JOB_ID` if logging is enabled.
 - **Failed** work: do the `next:` line `myce status JOB_ID` prints. A launch refused for a cause in your job (save, input, lock, working folder) fails it. With logging enabled, the log ends `mycelium: launch refused (CODE): ERROR`.
 
 [Holds and failures](references/waiting.md)

@@ -148,6 +148,7 @@ type worker struct {
 	blockedSaid bool // the macOS Local Network hint was logged for this outage
 
 	preparation  *preparation
+	prepLog      *contract.PreparationLog // serial builder's last failure until a successful check-in
 	prepFailures map[string]contract.EnvironmentPreparation
 	needed       map[string]string // immutable keys from the latest check-in reply
 }
@@ -594,6 +595,9 @@ func (w *worker) cycle(ctx context.Context) {
 	})
 	w.mu.Lock()
 	w.custodyProofs = reply.CustodyProofs
+	if w.prepLog == c.PreparationLog {
+		w.prepLog = nil
+	}
 	// A build can withdraw its capability while the old inventory is in flight.
 	if c.Inventory != nil && c.Inventory.IsolatedEnvironmentBuilds == w.inventory.IsolatedEnvironmentBuilds &&
 		c.Inventory.WheelImages == w.inventory.WheelImages && c.Inventory.WheelImageViewFailure == w.inventory.WheelImageViewFailure {
@@ -1001,6 +1005,7 @@ func (w *worker) checkin() contract.Checkin {
 		Attempts:           []contract.AttemptReport{},
 	}
 	c.Environments = maps.Clone(w.prepFailures)
+	c.PreparationLog = w.prepLog
 	if prep := w.preparation; prep != nil {
 		if c.Environments == nil {
 			c.Environments = map[string]contract.EnvironmentPreparation{}

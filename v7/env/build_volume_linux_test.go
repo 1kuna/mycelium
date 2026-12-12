@@ -71,7 +71,7 @@ func TestIsolatedBuildGitLockExcludesSecondOpen(t *testing.T) {
 	work := filepath.Join(volume, "build")
 	c := &Cache{run: run}
 	_, err = c.runIsolatedBuildStep(t.Context(), stage, work, "/bin/sh", []string{"/bin/sh", "-c", script},
-		buildEnv(work, work), contract.EnvRequest{}, installerLock{})
+		buildEnv(work, work, 0), contract.EnvRequest{}, installerLock{})
 	if err != nil {
 		t.Fatalf("Git cache lock did not exclude a second open: %v", err)
 	}

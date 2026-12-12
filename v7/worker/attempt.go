@@ -15,7 +15,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"mycelium/v7/confine"
@@ -655,8 +654,11 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 			log.Printf("worker: %v: %s: %v", a.ref, cause.Code, err)
 		}
 	}
-	if a.spool != nil {
+	if a.spool != nil && a.launch.Logs != "none" {
 		if err != nil {
+			if _, tail := env.InstallerEvidence(err); tail != "" {
+				fmt.Fprintln(a.spool, tail)
+			}
 			var typed *contract.CauseError
 			if cause.Operation == "environment" || pressure != nil || errors.As(err, &typed) {
 				fmt.Fprintf(a.spool, "mycelium: launch refused (%s): %s\n", cmp.Or(cause.DetailCode, cause.Code), cmp.Or(cause.Reason, cause.Operation))
@@ -1327,13 +1329,8 @@ func environmentFailure(cause *contract.Cause, err error) *contract.Cause {
 	if cause.DetailCode != contract.BuildDiagnosticLockVersion || cause.Reason == "" {
 		cause.Reason = contract.BuildDiagnosticReason(cause.DetailCode)
 	}
-	// A joined cleanup error can be unrelated to a completed installation.
-	// Only use a system error as evidence for an unclassified setup failure.
-	var errno syscall.Errno
-	if evidence := env.InstallerEvidence(err); evidence != "" {
-		cause.Reason += " (" + evidence + ")"
-	} else if cause.DetailCode == contract.BuildDiagnosticSetup && errors.As(err, &errno) {
-		cause.Reason += " (" + errno.Error() + ")"
+	if exit, _ := env.InstallerEvidence(err); exit != "" {
+		cause.Reason += " (" + exit + ")"
 	}
 	return cause
 }

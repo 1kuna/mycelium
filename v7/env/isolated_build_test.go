@@ -141,7 +141,7 @@ func TestUVGitLockWaitUsesBuildBudget(t *testing.T) {
 	// Packages from a single repository contend for the same lock while
 	// the first checkout fetches its submodules, even in a private cache.
 	work := t.TempDir()
-	seconds, err := strconv.Atoi(buildEnv(work, work)["UV_LOCK_TIMEOUT"])
+	seconds, err := strconv.Atoi(buildEnv(work, work, contract.EnvironmentBuildLimit)["UV_LOCK_TIMEOUT"])
 	if err != nil || time.Duration(seconds)*time.Second != contract.EnvironmentBuildLimit {
 		t.Fatalf("uv lock wait %ds, want the build budget %s: %v", seconds, contract.EnvironmentBuildLimit, err)
 	}
@@ -154,9 +154,6 @@ func TestIsolatedInstallerDiagnostic(t *testing.T) {
 	output.Write([]byte("open '/private/worker/customer project/report.fixture': permission denied\nopaque-customer-token-fixture"))
 	if n := len(output.tail); n != installerOutputLimit {
 		t.Fatalf("installer output tail has %d bytes", n)
-	}
-	if got := output.publicTail(); got != "open [redacted]" {
-		t.Fatalf("private installer output reached status: %q", got)
 	}
 	err := isolatedInstallerFailure("fixture", &buildStepExit{exit: contract.Exit{Code: 1}}, output, installerLock{})
 	var cause *contract.CauseError
@@ -172,15 +169,6 @@ func TestIsolatedInstallerDiagnostic(t *testing.T) {
 		cause.Cause.DetailCode != contract.BuildDiagnosticSandbox ||
 		cause.Cause.Reason != contract.BuildDiagnosticReason(contract.BuildDiagnosticSandbox) {
 		t.Errorf("expected an isolated capability failure: %v (%+v)", err, cause)
-	}
-}
-
-func TestInstallerTailRetainsLastErrors(t *testing.T) {
-	var output installerOutput
-	output.Write([]byte("error: earlier\nerror: invalid source\nfatal: fetch https://user:pass@example.invalid/path\n"))
-	output.Write([]byte("error: access token is hidden\nerror: \x1b[31mhidden\nerror: missing wheel\n"))
-	if got := output.publicTail(); got != "error: invalid source | fatal: fetch [redacted] | error: missing wheel" {
-		t.Fatalf("unexpected public tail: %q", got)
 	}
 }
 
