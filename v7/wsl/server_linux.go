@@ -32,13 +32,11 @@ type Server struct {
 
 type decision struct {
 	once   sync.Once
-	commit chan bool
+	commit chan Confirm
 	done   chan struct{}
-	result startResult
-}
-type startResult struct {
-	proc contract.Process
-	err  error
+	proc   contract.Process
+	err    error
+	failed *contract.Exit // committed, but the guest could not release the supervisor
 }
 
 const socket = "/run/mycelium/bridge.sock"
@@ -104,7 +102,7 @@ func childOfMount(root string) bool {
 	return filepath.IsAbs(root) && strings.HasPrefix(filepath.Clean(root), Mount+"/")
 }
 
-func (b *Server) Begin(req Begin, custody *contract.Custody) error {
+func (b *Server) Begin(req Begin, reply *Prepared) error {
 	s := req.Spec
 	for _, dir := range []string{s.Dirs.Root, s.Dirs.Work, s.Dirs.Tmp, s.Dirs.Checkpoint, s.Dirs.Scratch} {
 		if dir != "" && !childOfMount(dir) {
@@ -119,7 +117,7 @@ func (b *Server) Begin(req Begin, custody *contract.Custody) error {
 	}
 	// The bridge does not inherit Windows PATH or job credentials.
 	s.Env = linuxEnv(s)
-	d := &decision{commit: make(chan bool, 1), done: make(chan struct{})}
+	d := &decision{commit: make(chan Confirm, 1), done: make(chan struct{})}
 	b.mu.Lock()
 	if _, exists := b.decisions[req.ID]; exists || b.processes[req.ID] != nil {
 		b.mu.Unlock()
@@ -128,13 +126,18 @@ func (b *Server) Begin(req Begin, custody *contract.Custody) error {
 	b.decisions[req.ID] = d
 	b.mu.Unlock()
 	ready := make(chan contract.Custody, 1)
+	committed := false
 	s.Record = func(c contract.Custody) error {
 		ready <- c
 		timer := time.NewTimer(45 * time.Second) // an orphaned pipe must never authorize a start
 		defer timer.Stop()
 		select {
-		case ok := <-d.commit:
-			if ok {
+		case answer := <-d.commit:
+			if answer.Refused != nil {
+				return &contract.CauseError{Cause: *answer.Refused}
+			}
+			if answer.Commit {
+				committed = true
 				return nil
 			}
 		case <-timer.C:
@@ -143,21 +146,40 @@ func (b *Server) Begin(req Begin, custody *contract.Custody) error {
 	}
 	go func() {
 		p, err := b.runner.Start(context.Background(), s)
+		// Preserve the public finding for a new peer and keep any private
+		// wrapper text out of the RPC error sent to an older one.
+		cause := launchCause(err)
+		if cause != nil {
+			err = &contract.CauseError{Cause: *cause}
+		}
 		b.mu.Lock()
 		if p != nil {
 			b.processes[req.ID] = p
 		}
-		d.result = startResult{p, err}
-		delete(b.decisions, req.ID)
+		d.proc, d.err = p, err
+		if committed && p == nil && err != nil {
+			// Windows has a durable record and will call Wait even if
+			// Confirm's reply was lost. Retain this exact failure until Forget.
+			if cause == nil {
+				cause = &contract.Cause{Operation: "launch", Class: "host", Code: "launch_failed"}
+			}
+			d.failed = &contract.Exit{Code: 125, Cause: cause, At: time.Now()}
+		} else {
+			delete(b.decisions, req.ID)
+		}
 		b.mu.Unlock()
 		close(d.done)
 	}()
 	select {
 	case c := <-ready:
-		*custody = c
+		reply.Custody = c
 		return nil
 	case <-d.done:
-		return d.result.err
+		if refusal, ok := d.err.(*contract.CauseError); ok && req.ReportCause {
+			reply.Refused = &refusal.Cause
+			return nil
+		}
+		return d.err
 	}
 }
 
@@ -193,10 +215,10 @@ func (b *Server) Confirm(req Confirm, done *bool) error {
 		}
 		return errors.New("Windows custody decision expired")
 	}
-	d.once.Do(func() { d.commit <- req.Commit })
+	d.once.Do(func() { d.commit <- req })
 	<-d.done
-	*done = d.result.proc != nil
-	return d.result.err
+	*done = d.proc != nil
+	return d.err
 }
 
 func (b *Server) Adopt(req Resume, _ *bool) error {
@@ -237,6 +259,10 @@ func (b *Server) Wait(id string, exit *contract.Exit) error {
 	b.mu.Unlock()
 	if d != nil {
 		<-d.done
+		if d.failed != nil {
+			*exit = *d.failed
+			return nil
+		}
 	}
 	p, err := b.process(id)
 	if err != nil {
@@ -249,6 +275,9 @@ func (b *Server) Wait(id string, exit *contract.Exit) error {
 func (b *Server) Forget(id string, _ *bool) error {
 	b.mu.Lock()
 	delete(b.processes, id)
+	if d := b.decisions[id]; d != nil && d.failed != nil {
+		delete(b.decisions, id)
+	}
 	b.mu.Unlock()
 	return nil
 }

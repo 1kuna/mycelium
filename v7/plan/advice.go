@@ -48,11 +48,19 @@ func (p *pass) advise() map[*machine]map[string]contract.IdleSlot {
 		}
 		var fits []adviceFit
 		diagnose := j.started == nil && j.v.Reason == nil && j.v.Ready
+		allowed, restricted := p.s.Policy.Allow[j.v.Project]
+		unpinned := *j.v
+		unpinned.PinHost, unpinned.PinDevice, unpinned.Allowed, unpinned.Excluded = "", "", nil, nil
+		candidate := *j
+		candidate.v = &unpinned
 		for _, m := range p.machines {
+			if restricted && !slices.Contains(allowed, m.v.ID) {
+				continue
+			}
 			if diagnose {
 				p.capacityRoutes(j, m)
 			}
-			for _, a := range p.opportunities(j, m) {
+			for _, a := range p.opportunities(j, &candidate, m) {
 				key := adviceKey{a.action, a.platform, a.diskWait}
 				i := slices.IndexFunc(fits, func(f adviceFit) bool { return f.adviceKey == key })
 				if i < 0 {
@@ -146,21 +154,13 @@ func (p *pass) adviseEarlierGPU(chosen *route, routes []*route) {
 	p.out.Reasons[id] = reason
 }
 
-func (p *pass) opportunities(j *job, m *machine) []opportunity {
+func (p *pass) opportunities(j, candidate *job, m *machine) []opportunity {
 	if m.block != nil || m.cpu <= 0 || m.slack("ram", nil) <= 0 {
 		return nil
 	}
 	kind := m.v.Inventory.Kind
-	policyAllow, limited := p.s.Policy.Allow[j.v.Project]
-	if limited && !slices.Contains(policyAllow, m.v.ID) {
-		return nil
-	}
-	jobView := *j.v
-	candidate := *j
-	candidate.v = &jobView
-	hostPin := (jobView.PinHost != "" && jobView.PinHost != m.v.ID) ||
-		(jobView.Allowed != nil && !slices.Contains(jobView.Allowed, m.v.ID)) || slices.Contains(jobView.Excluded, m.v.ID)
-	jobView.PinHost, jobView.PinDevice, jobView.Allowed, jobView.Excluded = "", "", nil, nil
+	hostPin := (j.v.PinHost != "" && j.v.PinHost != m.v.ID) ||
+		(j.v.Allowed != nil && !slices.Contains(j.v.Allowed, m.v.ID)) || slices.Contains(j.v.Excluded, m.v.ID)
 	matching := map[string]bool{}
 	var out []opportunity
 	for vi, v := range j.v.Variants {
@@ -170,25 +170,25 @@ func (p *pass) opportunities(j *job, m *machine) []opportunity {
 		platform := v.Target.Platform
 		matching[platform] = true
 		e := p.estimate(j, vi, m)
-		r := p.evaluateVariant(&candidate, vi, m, &v, e)
 		if hostPin || j.v.PinDevice != "" {
-			if r.startable() && !p.evaluate(j, vi, m).startable() {
+			r := p.variantNow(candidate, vi, m, &v, e)
+			if r.startable() && !p.routeNow(j, vi, m).startable() {
 				out = p.addOpportunities(out, r, restrictivePin, "Relax the job's host or device pin if the "+platform+" route is portable", false)
-				continue
 			}
+			continue
 		}
 		// Recheck the declared host bound with only that bound relaxed.
 		// A learned estimate that differs from the declaration stays intact.
 		free := uint64(m.slack("ram", nil))
 		declaredTooLarge := e.DeclaredHost && e.PeakHost > free
-		if hostPin || j.v.PinDevice != "" || v.MinHostBytes <= m.v.Inventory.RAMBytes && !declaredTooLarge {
+		if v.MinHostBytes <= m.v.Inventory.RAMBytes && !declaredTooLarge {
 			continue
 		}
 		v.MinHostBytes = 0
 		if declaredTooLarge {
 			e.PeakHost = free
 		}
-		if r := p.evaluateVariant(j, vi, m, &v, e); r.startable() {
+		if r := p.variantNow(j, vi, m, &v, e); r.startable() {
 			out = p.addOpportunities(out, r, declaredMemory, fmt.Sprintf("Measure the %s workload and lower its declaration only if it fits in %s of allocatable RAM", platform, gib(int64(free))), false)
 		}
 	}
@@ -232,7 +232,7 @@ func (p *pass) opportunities(j *job, m *machine) []opportunity {
 				withDisk.disk = withDisk.diskCeil
 				on = &withDisk
 			}
-			r := p.evaluateVariant(&candidate, vi, on, &v, e)
+			r := p.variantNow(candidate, vi, on, &v, e)
 			if !r.startable() {
 				continue
 			}
@@ -254,30 +254,44 @@ func (p *pass) addOpportunities(out []opportunity, r *route, code, action string
 	if len(r.devices) == 0 {
 		return append(out, opportunity{code: code, action: action, slot: "cpu"})
 	}
+	for _, d := range p.opportunityCards(r) {
+		id := d.d.ID
+		a := opportunity{code: code, action: action, slot: id, diskWait: diskWait}
+		if code == missingVariant {
+			a.platform = r.v.Target.Platform
+			a.idle = !slices.ContainsFunc(r.m.holders, func(h *holder) bool { return slices.Contains(h.devices, id) })
+			a.slack = r.m.slack("ram", nil) - r.host
+			if d.pool != nil {
+				a.slack = min(a.slack, r.m.slack(id, nil)-r.cardPeak(d.pool))
+			}
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+// The route already fits. Every free candidate can join a fitting set
+// unless a higher-ranked head distinguishes between the cards.
+func (p *pass) opportunityCards(r *route) []*device {
+	cards := r.m.freeCards(r, nil)
+	if !slices.ContainsFunc(r.m.fences, func(f *fence) bool { return f.head.rank.compare(r.j.rank) < 0 }) {
+		return cards
+	}
 	alternative := *r
-	seen := map[string]bool{}
-	for set := range cardSets(r.m.freeCards(r, nil), r.width) {
+	var available []*device
+	for set := range cardSets(cards, r.width) {
 		alternative.devices = cardIDs(set)
 		if f, _ := p.refusingFence(&alternative, p.now); f != nil {
 			continue
 		}
 		for _, d := range set {
-			id := d.d.ID
-			if seen[id] {
-				continue
+			if !slices.Contains(available, d) {
+				available = append(available, d)
 			}
-			seen[id] = true
-			a := opportunity{code: code, action: action, slot: id, diskWait: diskWait}
-			if code == missingVariant {
-				a.platform = r.v.Target.Platform
-				a.idle = !slices.ContainsFunc(r.m.holders, func(h *holder) bool { return slices.Contains(h.devices, id) })
-				a.slack = r.m.slack("ram", nil) - r.host
-				if d.pool != nil {
-					a.slack = min(a.slack, r.m.slack(id, nil)-r.cardPeak(d.pool))
-				}
-			}
-			out = append(out, a)
+		}
+		if len(available) == len(cards) {
+			break
 		}
 	}
-	return out
+	return available
 }
