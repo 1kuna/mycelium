@@ -46,6 +46,12 @@ func TestRehearsalCopy(t *testing.T) {
 		copies = append(copies, copyResult{path: filepath.Join(t.TempDir(), "queue.db")})
 	}
 	stop, done := make(chan struct{}), make(chan error, 1)
+	walPath := e.cfg.DB + "-wal"
+	wal, err := os.Stat(walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peakWAL := wal.Size()
 	go func() {
 		ticker := time.NewTicker(20 * time.Millisecond)
 		defer ticker.Stop()
@@ -59,6 +65,12 @@ func TestRehearsalCopy(t *testing.T) {
 					done <- err
 					return
 				}
+				current, err := os.Stat(walPath)
+				if err != nil {
+					done <- err
+					return
+				}
+				peakWAL = max(peakWAL, current.Size())
 			}
 		}
 	}()
@@ -122,4 +134,5 @@ func TestRehearsalCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("copy bytes=%d seconds=%.3f MiB/s=%.2f retained journal bytes=%d KiB/s=%.2f", totalBytes, duration.Seconds(), float64(totalBytes)/(1<<20)/duration.Seconds(), retained, float64(retained)/1024/duration.Seconds())
+	t.Logf("source WAL bytes before=%d peak=%d", wal.Size(), peakWAL)
 }

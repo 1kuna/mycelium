@@ -19,7 +19,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -233,7 +232,6 @@ func TestVoterProcess(t *testing.T) {
 
 type trialCluster struct {
 	id        string
-	dead      atomic.Int32
 	peers     [4]string
 	processes [4]*exec.Cmd
 	client    *http.Client
@@ -317,16 +315,16 @@ func (c *trialCluster) call(ctx context.Context, method string, in, out any) (in
 	defer retry.Stop()
 	for {
 		for member, peer := range c.peers[1:] {
-			if int(c.dead.Load()) == member+1 {
-				continue
-			}
 			req, err := http.NewRequestWithContext(ctx, "POST", peer+"/"+method, bytes.NewReader(data))
 			if err != nil {
 				return 0, err
 			}
 			res, err := c.client.Do(req)
 			if err != nil {
-				if method == "checkin" {
+				// A refused connection delivered nothing. If a check-in
+				// could have arrived, let the worker retry its frozen round.
+				var op *net.OpError
+				if method == "checkin" && !(errors.As(err, &op) && op.Op == "dial") {
 					return 0, err
 				}
 				continue
@@ -353,11 +351,16 @@ func (c *trialCluster) call(ctx context.Context, method string, in, out any) (in
 	}
 }
 
+type runningCommand struct {
+	member int
+	job    string
+}
+
 type trialWorker struct {
 	contract.WorkerAPI
 	cluster   *trialCluster
 	lost      *contract.Checkin
-	running   chan int
+	running   chan runningCommand
 	completed chan contract.AttemptResult
 }
 
@@ -370,7 +373,7 @@ func (a *trialWorker) Checkin(ctx context.Context, c contract.Checkin) (contract
 	for _, r := range c.Attempts {
 		if r.Phase == contract.PhaseRunning && r.Started {
 			select {
-			case a.running <- member:
+			case a.running <- runningCommand{member, r.Ref.Job}:
 			default:
 			}
 		}
@@ -394,7 +397,7 @@ func (a *trialWorker) Complete(ctx context.Context, r contract.AttemptResult) er
 
 func startTrialWorker(t *testing.T, c *trialCluster) *trialWorker {
 	t.Helper()
-	a := &trialWorker{cluster: c, running: make(chan int, 1), completed: make(chan contract.AttemptResult, 16)}
+	a := &trialWorker{cluster: c, running: make(chan runningCommand, 1), completed: make(chan contract.AttemptResult, 16)}
 	root, cache := t.TempDir(), t.TempDir()
 	sweep := files.NewSweeper()
 	runner := runtime.New(runtime.Config{StateRoot: root})
@@ -451,14 +454,37 @@ if [ "$3" = held ]; then read -r proceed < "$2"; fi`, "trial", ledger, gate, key
 				serving = member
 				return j
 			}
-			held := submit("held")
+			before := submit("before")
 			a := startTrialWorker(t, c)
 			t.Cleanup(func() { fmt.Fprintln(release, "release") })
+			awaitResult := func() contract.AttemptResult {
+				t.Helper()
+				select {
+				case r := <-a.completed:
+					if !r.Success {
+						t.Fatalf("command failed: %+v", r)
+					}
+					return r
+				case <-ctx.Done():
+					t.Fatal("workload did not finish")
+					return contract.AttemptResult{}
+				}
+			}
+			first := awaitResult()
+			if first.Ref.Job != before.ID {
+				t.Fatal("missing first completion")
+			}
+			held := submit("held")
 			var leader int
-			select {
-			case leader = <-a.running:
-			case <-ctx.Done():
-				t.Fatal("worker did not start the held command")
+			for leader == 0 {
+				select {
+				case live := <-a.running:
+					if live.job == held.ID {
+						leader = live.member
+					}
+				case <-ctx.Done():
+					t.Fatal("worker did not start the held command")
+				}
 			}
 			queued := submit("queued")
 			if serving != leader {
@@ -473,7 +499,6 @@ if [ "$3" = held ]; then read -r proceed < "$2"; fi`, "trial", ledger, gate, key
 			if err := cmd.Process.Kill(); err != nil {
 				t.Fatal(err)
 			}
-			c.dead.Store(int32(victim))
 			if err := cmd.Wait(); err == nil || cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
 				t.Fatalf("voter did not die by SIGKILL: %v", err)
 			}
@@ -481,21 +506,27 @@ if [ "$3" = held ]; then read -r proceed < "$2"; fi`, "trial", ledger, gate, key
 			// still owns its first command. Never restart the victim.
 			after := submit("after")
 			recovery := time.Since(started)
-			if retry := submit("queued"); retry.ID != queued.ID {
-				t.Fatal("lost acknowledged submission across voter death")
-			}
 			var jobs []contract.Job
 			survivor, err := c.call(ctx, "view", nil, &jobs)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if survivor == victim || len(jobs) != 3 {
+			if survivor == victim || len(jobs) != 4 {
 				t.Fatalf("pair lost committed work: voter %d, jobs %+v", survivor, jobs)
 			}
+			states := make(map[string]contract.JobState)
 			for _, j := range jobs {
-				if j.ID == held.ID && (j.Starts != 1 || j.Attempt != 1 || j.State != contract.StateRunning) {
-					t.Fatalf("lost running custody: %+v", j)
-				}
+				states[j.ID] = j.State
+			}
+			if states[before.ID] != contract.StateSucceeded || states[held.ID] != contract.StateRunning ||
+				states[queued.ID] != contract.StateQueued || states[after.ID] != contract.StateQueued {
+				t.Fatalf("lost acknowledged state before replay: %v", states)
+			}
+			if retry := submit("queued"); retry.ID != queued.ID {
+				t.Fatal("lost acknowledged submission across voter death")
+			}
+			if _, err := c.call(ctx, "complete", first, new(any)); err != nil {
+				t.Fatalf("lost completion receipt across voter death: %v", err)
 			}
 			// The original round is now stale. It must never mint a new start.
 			var stale contract.CheckinReply
@@ -505,19 +536,9 @@ if [ "$3" = held ]; then read -r proceed < "$2"; fi`, "trial", ledger, gate, key
 			if _, err := fmt.Fprintln(release, "release"); err != nil {
 				t.Fatal(err)
 			}
-			want := []string{held.ID + "/1", queued.ID + "/1", after.ID + "/1"}
-			for range want {
-				select {
-				case r := <-a.completed:
-					if !r.Success {
-						t.Fatalf("command failed: %+v", r)
-					}
-					if _, err := c.call(ctx, "complete", r, new(any)); err != nil {
-						t.Fatal(err)
-					}
-				case <-ctx.Done():
-					t.Fatal("surviving pair did not finish the workload")
-				}
+			want := []string{before.ID + "/1", held.ID + "/1", queued.ID + "/1", after.ID + "/1"}
+			for range len(want) - 1 {
+				awaitResult()
 			}
 			if _, err = c.call(ctx, "view", nil, &jobs); err != nil {
 				t.Fatal(err)
