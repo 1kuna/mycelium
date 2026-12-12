@@ -134,21 +134,19 @@ func (w *worker) startLocked(l contract.Launch) {
 	w.owners.generation++
 	w.owners.paired = false
 	w.attempts[l.Ref] = a
-	if !ok {
-		a.phase, a.cause = contract.PhaseRefused, &contract.Cause{Operation: "start", Class: "host", Code: "attempt_identity_invalid"}
-		w.wg.Add(1)
-		go w.awaitAndEnd(a)
-		return
-	}
-	if err := writeRecord(w.cfg.Node.StateRoot, rec); err != nil {
-		log.Printf("worker: %s: custody record: %v", name, err)
-		a.phase, a.cause = contract.PhaseRefused, &contract.Cause{Operation: "start", Class: "host", Code: "custody_unwritable"}
-		w.wg.Add(1)
-		go w.awaitAndEnd(a)
-		return
-	}
 	w.wg.Add(1)
-	go w.life(a)
+	if !ok {
+		a.cause = &contract.Cause{Operation: "start", Class: "host", Code: "attempt_identity_invalid"}
+	} else if err := writeRecord(w.cfg.Node.StateRoot, rec); err != nil {
+		log.Printf("worker: %s: custody record: %v", name, err)
+		cause := &contract.Cause{Operation: "start", Class: "host", Code: "custody_unwritable"}
+		a.cause = cmp.Or(cause.Headroom(err), cause)
+	} else {
+		go w.life(a)
+		return
+	}
+	a.phase = contract.PhaseRefused
+	go w.awaitAndEnd(a)
 }
 
 // life is the attempt's whole path: launch, run, settle, deliver, release,
@@ -697,12 +695,8 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		if stop.cause == contract.StopMemory {
 			res.MemoryStopAt = w.clock.Now()
 		}
-	case exit.DiskFull || exit.OOM && res.StartedAt == nil:
-		// The supervisor ran out of space, or the launcher ran out of
-		// memory before the command began. A running job's cap is its own.
-		launch := contract.Cause{Operation: "launch", Class: "host"}
-		res.Outcome, res.Cause = contract.OutcomeHostFault, launch.Headroom(exit.ResourceError())
-	case exit.OOM:
+	case exit.MemoryLimitHit:
+		// The cap applies to the whole tree, including sidecar readiness.
 		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "memory_killed"}
 		peak := res.Peaks["ram"]
 		// A kill between two samples leaves the sampled peak short of what
@@ -711,6 +705,9 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		peak.Bytes, peak.Killed = max(peak.Bytes, exit.RAMPeak), true
 		peak.OverE = peak.Bytes > peak.Expected
 		res.Peaks["ram"] = peak
+	case exit.DiskFull || exit.OOM:
+		launch := contract.Cause{Operation: "launch", Class: "host"}
+		res.Outcome, res.Cause = contract.OutcomeHostFault, launch.Headroom(exit.ResourceError())
 	case exit.Cause != nil:
 		res.Outcome, res.Cause = contract.OutcomeJobFault, exit.Cause
 		if exit.Cause.Class == "host" {

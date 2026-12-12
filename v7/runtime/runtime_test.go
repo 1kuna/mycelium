@@ -685,7 +685,7 @@ func TestMemoryCapKillsAsOOM(t *testing.T) {
 	s := spec(t, `perl -e '$x = "a" x (64*1024*1024); sleep 30'`)
 	s.MemoryLimit = 16 << 20
 	e := waitExitOf(t, start(t, New(Config{}), s), 20*time.Second)
-	if !e.OOM || e.RAMPeak <= s.MemoryLimit {
+	if !e.OOM || !e.MemoryLimitHit || e.RAMPeak <= s.MemoryLimit {
 		t.Fatalf("exit %+v", e)
 	}
 }

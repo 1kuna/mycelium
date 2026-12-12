@@ -44,9 +44,9 @@ func (g *darwinUIDGroup) started(leader int) {
 	g.birth, _ = birthOf(leader)
 }
 
-func (*darwinUIDGroup) contained() bool { return false }
-func (*darwinUIDGroup) oomKilled() bool { return false }
-func (*darwinUIDGroup) peak() uint64    { return 0 }
+func (*darwinUIDGroup) contained() bool         { return false }
+func (*darwinUIDGroup) oomKilled() (bool, bool) { return false, false }
+func (*darwinUIDGroup) peak() uint64            { return 0 }
 
 // Real UIDs remain with children even if they call setsid or exec a setuid
 // executable. Do not count an empty scan while a new fork is still becoming

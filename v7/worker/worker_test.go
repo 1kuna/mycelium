@@ -285,20 +285,22 @@ func TestRefusedBuildWaitsForHostHeadroom(t *testing.T) {
 
 func TestLaunchHeadroomBeforeAndAfterCustody(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		err  error
-		exit contract.Exit
-		want string
+		name    string
+		err     error
+		exit    contract.Exit
+		started bool
+		want    string
 	}{
 		{name: "overlay space", err: syscall.ENOSPC, want: contract.CauseDiskHeadroom},
 		{name: "quota", err: syscall.EDQUOT, want: contract.CauseDiskHeadroom},
 		{name: "allocation", err: syscall.ENOMEM, want: contract.CauseMemoryHeadroom},
 		{name: "supervisor space", exit: contract.Exit{Code: 125, DiskFull: true}, want: contract.CauseDiskHeadroom},
 		{name: "startup oom", exit: contract.Exit{Code: 137, OOM: true}, want: contract.CauseMemoryHeadroom},
+		{name: "host oom after main started", exit: contract.Exit{Code: 137, OOM: true}, started: true, want: contract.CauseMemoryHeadroom},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
-			h.runner.waiting = true
+			h.runner.waiting = !tc.started
 			if tc.err != nil {
 				h.w.cfg.Runner = failedInstaller{err: fmt.Errorf("private setup: %w", tc.err)}
 			}
@@ -316,8 +318,8 @@ func TestLaunchHeadroomBeforeAndAfterCustody(t *testing.T) {
 				h.runner.proc(0).exit(tc.exit)
 				h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 				result, _ := h.api.result()
-				if result.Outcome != contract.OutcomeHostFault || result.StartedAt != nil {
-					t.Fatalf("setup failure charged to the command: %+v", result)
+				if result.Outcome != contract.OutcomeHostFault || (result.StartedAt != nil) != tc.started {
+					t.Fatalf("host pressure charged to the command or wrong start time: %+v", result)
 				}
 				cause = result.Cause
 			}
@@ -2074,10 +2076,10 @@ func TestShardPeaks(t *testing.T) {
 // on the shadow canary).
 func TestMemoryKillRecordsTheKernelPeak(t *testing.T) {
 	h := newHarness(t)
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(*contract.Launch) {})}})
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.MemoryLimit = 64 << 20 })}})
 	h.cycle()
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
-	h.runner.proc(0).exit(contract.Exit{Code: 137, Signaled: true, OOM: true, RAMPeak: 64 << 20})
+	h.runner.proc(0).exit(contract.Exit{Code: 137, Signaled: true, OOM: true, MemoryLimitHit: true, RAMPeak: 64 << 20})
 	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 	res, _ := h.api.result()
 	if peak := res.Peaks["ram"]; res.Cause == nil || res.Cause.Code != "memory_killed" || !peak.Killed || peak.Bytes != 64<<20 {
