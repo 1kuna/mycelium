@@ -1,0 +1,281 @@
+package shared
+
+import (
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+
+	"go.etcd.io/raft/v3"
+	pb "go.etcd.io/raft/v3/raftpb"
+)
+
+// The network owns serialized messages and can delay or reorder them,
+// including across a crash and restart with a different transport.
+type packet struct {
+	link *link
+	to   uint64
+	kind pb.MessageType
+	data []byte
+}
+
+type link struct {
+	from   uint64
+	net    *network
+	closed chan struct{}
+}
+
+func (l *link) Send(to uint64, data []byte) {
+	var msg pb.Message
+	if err := msg.Unmarshal(data); err != nil {
+		panic(err)
+	}
+	l.net.queue = append(l.net.queue, packet{l, to, msg.Type, data})
+}
+
+func (l *link) Disconnect() { close(l.closed) }
+
+type replica struct {
+	id      Identity
+	path    string
+	node    *Node
+	applied uint64
+	values  []string
+}
+
+func (r *replica) apply(e pb.Entry) error {
+	if e.Index != r.applied+1 {
+		return fmt.Errorf("applied %d after %d", e.Index, r.applied)
+	}
+	r.applied = e.Index
+	if len(e.Data) != 0 {
+		r.values = append(r.values, string(e.Data))
+	}
+	return nil
+}
+
+type network struct {
+	t     *testing.T
+	clock *contract.FakeClock
+	peers [6]*replica // IDs 1..3 vote, 4..5 learn
+	queue []packet
+	drop  func(from, to uint64, kind pb.MessageType) bool
+}
+
+func cluster(t *testing.T) *network {
+	m := &network{t: t, clock: contract.NewFakeClock(time.Unix(1000, 0))}
+	conf := pb.ConfState{Voters: []uint64{1, 2, 3}, Learners: []uint64{4, 5}}
+	for id := uint64(1); id <= 5; id++ {
+		r := &replica{id: Identity{"test", id}, path: filepath.Join(t.TempDir(), "raft.db"), applied: Genesis}
+		m.peers[id] = r
+		if err := Bootstrap(r.path, r.id, conf); err != nil {
+			t.Fatal(err)
+		}
+		m.start(id)
+		t.Cleanup(func() { m.stop(id) })
+	}
+	return m
+}
+
+func (m *network) start(id uint64) {
+	r := m.peers[id]
+	n, err := Open(r.path, Config{
+		Identity: r.id, Clock: m.clock, Transport: &link{id, m, make(chan struct{})},
+		Applied: r.applied, Apply: r.apply, LocalTimeout: 2 * time.Second, CommitTimeout: 4 * time.Second,
+	})
+	if err != nil {
+		m.t.Fatal(err)
+	}
+	r.node = n
+}
+
+func (m *network) stop(id uint64) {
+	r := m.peers[id]
+	if r.node != nil {
+		if err := r.node.Close(); err != nil {
+			m.t.Fatal(err)
+		}
+		r.node = nil
+	}
+}
+
+func (m *network) deliver(p packet) error {
+	select {
+	case <-p.link.closed:
+		return nil
+	default:
+	}
+	n := m.peers[p.to].node
+	if n == nil || n.progress.stopped() || m.drop != nil && m.drop(p.link.from, p.to, p.kind) {
+		return nil
+	}
+	return n.Step(p.link.from, p.data)
+}
+
+func (m *network) drain() {
+	for count := 0; len(m.queue) > 0; count++ {
+		if count > 1000 {
+			m.t.Fatal("message storm")
+		}
+		p := m.queue[0]
+		m.queue = m.queue[1:]
+		if err := m.deliver(p); err != nil {
+			m.t.Fatal(err)
+		}
+	}
+}
+
+func (m *network) advance(ticks int) {
+	for range ticks {
+		m.clock.Advance(100 * time.Millisecond)
+		for _, r := range m.peers[1:] {
+			if r.node != nil && !r.node.progress.stopped() {
+				if err := r.node.Tick(); err != nil {
+					m.t.Fatal(err)
+				}
+			}
+		}
+		m.drain()
+	}
+}
+
+func (m *network) campaign() *Node {
+	first := m.peers[1].node
+	if err := first.Campaign(); err != nil {
+		m.t.Fatal(err)
+	}
+	m.drain()
+	return first
+}
+
+func (m *network) successor() *Node {
+	for range 70 {
+		m.advance(1)
+		for _, r := range m.peers[2:4] {
+			if r.node.LeaderTerm() != 0 {
+				return r.node
+			}
+		}
+	}
+	m.t.Fatal("healthy pair failed to elect and apply its barrier")
+	return nil
+}
+
+func (m *network) propose(n *Node, value string) {
+	if err := n.Propose(n.LeaderTerm(), []byte(value)); err != nil {
+		m.t.Fatal(err)
+	}
+}
+
+func (m *network) check(first int, want ...string) {
+	m.t.Helper()
+	for _, r := range m.peers[first:] {
+		if !slices.Equal(r.values, want) {
+			m.t.Fatalf("member %d applied %v, want %v", r.id.Member, r.values, want)
+		}
+	}
+}
+
+func TestLeaderLostBeforeAppendReply(t *testing.T) {
+	m := cluster(t)
+	leader := m.campaign()
+	m.propose(leader, "pending")
+	// One other voter persists it. Lose the response before the old leader
+	// knows the outcome. Voter 3 and both learners still have shorter logs.
+	for _, p := range m.queue {
+		if p.to == 2 && p.kind == pb.MsgApp {
+			if err := m.deliver(p); err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+	}
+	m.queue = nil
+	if m.peers[2].node.log.last != leader.log.last || leader.log.hard.Commit == leader.log.last {
+		t.Fatal("missed mid-commit boundary")
+	}
+	m.check(1)
+	m.stop(1)
+	next := m.successor()
+	if next.cfg.Member != 2 {
+		t.Fatal("shorter log won the election")
+	}
+	m.propose(next, "next")
+	m.drain()
+	m.check(2, "pending", "next")
+	m.start(1)
+	m.advance(3)
+	m.check(1, "pending", "next")
+}
+
+func TestMinorityAndLearnersCannotCommit(t *testing.T) {
+	m := cluster(t)
+	old := m.campaign()
+	m.propose(old, "committed")
+	m.drain()
+	term := old.LeaderTerm()
+	m.drop = func(from, to uint64, _ pb.MessageType) bool {
+		return (from == 2 || from == 3) != (to == 2 || to == 3)
+	}
+	m.propose(old, "abandoned")
+	m.drain()
+	m.check(1, "committed")
+	next := m.successor()
+	m.propose(next, "replacement")
+	m.drain()
+	if err := old.Propose(term, []byte("stale")); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("stale term accepted: %v", err)
+	}
+	m.drop = nil
+	m.advance(5)
+	m.check(1, "committed", "replacement")
+	for id := uint64(1); id <= 5; id++ {
+		m.stop(id)
+		m.start(id)
+	}
+	m.advance(40)
+	m.check(1, "committed", "replacement")
+}
+
+func TestDroppedAppendsWithLiveHeartbeats(t *testing.T) {
+	for _, barrier := range []bool{false, true} {
+		t.Run(fmt.Sprintf("barrier=%t", barrier), func(t *testing.T) {
+			m := cluster(t)
+			beats := 0
+			drop := func(from, to uint64, kind pb.MessageType) bool {
+				if to == 1 && kind == pb.MsgHeartbeatResp {
+					beats++
+				}
+				return from == 1 && kind == pb.MsgApp
+			}
+			if barrier {
+				m.drop = drop
+			}
+			old := m.campaign()
+			if barrier {
+				if old.LeaderTerm() != 0 {
+					t.Fatal("served before term barrier")
+				}
+			} else {
+				m.drop = drop
+				m.propose(old, "lost")
+			}
+			m.advance(32)
+			if beats == 0 || old.raw.BasicStatus().RaftState != raft.StateLeader || old.progress.stopped() {
+				t.Fatal("did not hold quorum by heartbeat")
+			}
+			m.check(1)
+			next := m.successor()
+			if !old.progress.stopped() {
+				t.Fatal("old leader still connected")
+			}
+			m.propose(next, "healthy")
+			m.drain()
+			m.check(2, "healthy")
+		})
+	}
+}
