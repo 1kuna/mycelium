@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/memberfs"
 	"mycelium/v7/shared"
 	"mycelium/v7/store"
 
@@ -47,18 +48,18 @@ func newVoters(t *testing.T, e *env) *voters {
 	conf := pb.ConfState{Voters: []uint64{1, 2, 3}}
 	for _, member := range conf.Voters {
 		dir := t.TempDir()
-		logPath, queuePath := filepath.Join(dir, "log.db"), filepath.Join(dir, "queue.db")
+		paths := memberfs.Paths{Log: filepath.Join(dir, "log.db"), Queue: filepath.Join(dir, "queue.db")}
 		id := store.ReplicaID{Cluster: "test", Member: member, Generation: "first", Manifest: sha256.Sum256([]byte("manifest")), SealedSeq: source.Seq()}
-		if _, err := journal.BackupSeed(t.Context(), queuePath); err != nil {
+		if _, err := journal.BackupSeed(t.Context(), paths); err != nil {
 			t.Fatal(err)
 		}
-		if err := journal.BindReplica(queuePath, id); err != nil {
+		if err := journal.BindReplica(paths, id); err != nil {
 			t.Fatal(err)
 		}
-		if err := shared.Bootstrap(logPath, id, conf); err != nil {
+		if err := shared.Bootstrap(paths, id, conf); err != nil {
 			t.Fatal(err)
 		}
-		d, err := shared.OpenDriver(logPath, queuePath, shared.Config{
+		d, err := shared.OpenDriver(paths.Log, paths.Queue, shared.Config{
 			ReplicaID: id, Clock: e.clock, Transport: peerLink{member, v.wire},
 			LocalTimeout: 2 * time.Second, CommitTimeout: 4 * time.Second,
 		})

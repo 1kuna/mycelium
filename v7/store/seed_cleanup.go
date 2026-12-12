@@ -36,16 +36,25 @@ func (s seedStage) identities() (string, string, error) {
 	return parent, stage, err
 }
 
-func (s seedStage) remove() {
-	s.private.Remove("seed.db")
+func (s seedStage) remove() error {
+	if err := s.private.Remove("seed.db"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errors.Join(errSeedCleanup, err)
+	}
 	// Only the empty directory may be removed by its parent. All file
 	// operations use the opened directory even if its old name moves.
 	dir := ".queue-seed-" + s.id
 	original, err := s.private.Stat(".")
 	current, statErr := s.parent.Lstat(dir)
-	if err == nil && statErr == nil && os.SameFile(original, current) {
-		s.parent.Remove(dir)
+	if err != nil || statErr != nil || !os.SameFile(original, current) {
+		return fmt.Errorf("store: staging directory %q moved: %w", dir, errors.Join(errSeedCleanup, err, statErr))
 	}
+	if err := s.parent.Remove(dir); err != nil {
+		return errors.Join(errSeedCleanup, err)
+	}
+	if err := syncSeedDir(s.parent); err != nil {
+		return errors.Join(errSeedCleanup, err)
+	}
+	return nil
 }
 
 func (d *DB) beginCleanup(s seedStage) error {
@@ -112,8 +121,7 @@ func (d *DB) resumeCleanup(id, path, parent, stage string, live bool) error {
 	if err := d.forgetCleanup(id); err != nil {
 		return err
 	}
-	s.remove()
-	return nil
+	return s.remove()
 }
 
 func (d *DB) forgetCleanup(id string) error {

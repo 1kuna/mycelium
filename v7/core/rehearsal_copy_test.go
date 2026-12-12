@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/memberfs"
 	"mycelium/v7/store"
 )
 
@@ -38,12 +39,14 @@ func TestRehearsalCopy(t *testing.T) {
 	// Keep the oldest pin until all three copies have been published.
 	// Record the actual retained encoded bytes, including batch overhead.
 	type copyResult struct {
-		path, pin string
-		duration  time.Duration
+		paths    memberfs.Paths
+		pin      string
+		duration time.Duration
 	}
 	var copies []copyResult
 	for range 3 {
-		copies = append(copies, copyResult{path: filepath.Join(t.TempDir(), "queue.db")})
+		dir := t.TempDir()
+		copies = append(copies, copyResult{paths: memberfs.Paths{Queue: filepath.Join(dir, "queue.db"), Log: filepath.Join(dir, "log.db")}})
 	}
 	stop, done := make(chan struct{}), make(chan error, 1)
 	walPath := e.cfg.DB + "-wal"
@@ -77,7 +80,7 @@ func TestRehearsalCopy(t *testing.T) {
 	begin := time.Now()
 	for i := range copies {
 		at := time.Now()
-		copies[i].pin, err = journal.BackupSeed(t.Context(), copies[i].path)
+		copies[i].pin, err = journal.BackupSeed(t.Context(), copies[i].paths)
 		copies[i].duration = time.Since(at)
 		if err != nil {
 			break
@@ -94,12 +97,12 @@ func TestRehearsalCopy(t *testing.T) {
 	seal := db.Seq()
 	var totalBytes, retained int64
 	for i, copy := range copies {
-		info, err := os.Stat(copy.path)
+		info, err := os.Stat(copy.paths.Queue)
 		if err != nil {
 			t.Fatal(err)
 		}
 		totalBytes += info.Size()
-		seed, err := store.OpenSeed(copy.path)
+		seed, err := store.OpenSeed(copy.paths.Queue)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -125,7 +128,7 @@ func TestRehearsalCopy(t *testing.T) {
 		id := store.ReplicaID{Cluster: "copy", Member: uint64(i + 1), Generation: fmt.Sprint(i + 1),
 			Manifest: sha256.Sum256([]byte("copy")), SealedSeq: seal}
 		// Bind compares the complete caught-up image with the sealed source.
-		if err := journal.BindReplica(copy.path, id); err != nil {
+		if err := journal.BindReplica(copy.paths, id); err != nil {
 			t.Fatal(err)
 		}
 		t.Logf("copy=%d bytes=%d seconds=%.3f MiB/s=%.2f replayed=%d", i+1, info.Size(), copy.duration.Seconds(), float64(info.Size())/(1<<20)/copy.duration.Seconds(), seal-base)

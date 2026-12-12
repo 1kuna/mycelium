@@ -99,15 +99,16 @@ func newNetwork(t *testing.T, root string, source *store.DB, bootstrap store.Rep
 		}
 		r := &replica{id: bootstrap, path: filepath.Join(dir, "raft.db"), applied: Genesis}
 		m.peers[id] = r
-		if err := Bootstrap(r.path, r.id, conf); err != nil {
+		paths := logPaths(r.path)
+		if err := Bootstrap(paths, r.id, conf); err != nil {
 			t.Fatal(err)
 		}
 		if source != nil {
-			r.queuePath = filepath.Join(filepath.Dir(r.path), "queue.db")
-			if _, err := journal.BackupSeed(t.Context(), r.queuePath); err != nil {
+			r.queuePath = paths.Queue
+			if _, err := journal.BackupSeed(t.Context(), paths); err != nil {
 				t.Fatal(err)
 			}
-			if err := journal.BindReplica(r.queuePath, r.id); err != nil {
+			if err := journal.BindReplica(paths, r.id); err != nil {
 				t.Fatal(err)
 			}
 		}

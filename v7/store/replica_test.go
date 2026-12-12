@@ -5,16 +5,23 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/memberfs"
 
 	"modernc.org/sqlite"
 )
+
+func seedPaths(path string) memberfs.Paths {
+	return memberfs.Paths{Queue: path, Log: filepath.Join(filepath.Dir(path), "raft.db")}
+}
 
 func replicaID() ReplicaID {
 	return ReplicaID{Cluster: "group", Member: 1, Generation: "first", Manifest: sha256.Sum256([]byte("manifest"))}
@@ -26,7 +33,7 @@ func replicaSeed(t *testing.T) (*Journal, string) {
 	source := batchDB(t, filepath.Join(root, "source.db"), time.Unix(1000, 0))
 	j := startJournal(t, source)
 	path := filepath.Join(root, "copy.db")
-	if _, err := j.BackupSeed(t.Context(), path); err != nil {
+	if _, err := j.BackupSeed(t.Context(), seedPaths(path)); err != nil {
 		t.Fatal(err)
 	}
 	return j, path
@@ -42,20 +49,20 @@ func TestReplicaFenceAndOrdering(t *testing.T) {
 	defer stale.Close()
 	wrong := replicaID()
 	wrong.Generation = ""
-	if journal.BindReplica(path, wrong) == nil {
+	if journal.BindReplica(seedPaths(path), wrong) == nil {
 		t.Fatal("bound seed without a generation")
 	}
 	wrong = replicaID()
 	wrong.Manifest = [sha256.Size]byte{}
-	if journal.BindReplica(path, wrong) == nil {
+	if journal.BindReplica(seedPaths(path), wrong) == nil {
 		t.Fatal("bound seed without a manifest")
 	}
 	wrong = replicaID()
 	wrong.SealedSeq++
-	if journal.BindReplica(path, wrong) == nil {
+	if journal.BindReplica(seedPaths(path), wrong) == nil {
 		t.Fatal("accepted wrong seed sequence")
 	}
-	if err := journal.BindReplica(path, replicaID()); err != nil {
+	if err := journal.BindReplica(seedPaths(path), replicaID()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := OpenSeed(path); err == nil {
@@ -145,7 +152,7 @@ func TestReplicaProcessCrash(t *testing.T) {
 		t.Fatalf("missed crash boundary: %v", err)
 	}
 	journal, path := replicaSeed(t)
-	if err := journal.BindReplica(path, replicaID()); err != nil {
+	if err := journal.BindReplica(seedPaths(path), replicaID()); err != nil {
 		t.Fatal(err)
 	}
 	for want, point := range []string{"before", "after"} {
@@ -176,17 +183,17 @@ func TestInterruptedReplicaBinding(t *testing.T) {
 		source := batchDB(t, filepath.Join(root, "source.db"), now)
 		j := startJournal(t, source)
 		path := filepath.Join(root, "copy.db")
-		if _, err := j.BackupSeed(t.Context(), path); err != nil {
+		if _, err := j.BackupSeed(t.Context(), seedPaths(path)); err != nil {
 			t.Fatal(err)
 		}
 		if os.Getenv("MYCE_TEST_BIND_POINT") == "released" {
-			err := j.bindReplica(path, replicaID(), openSeedAt, func(*sql.Tx) error {
+			err := j.bindReplica(seedPaths(path), replicaID(), openSeedAt, func(*sql.Tx) error {
 				os.Exit(crash)
 				return nil
 			})
 			t.Fatalf("missed crash after release: %v", err)
 		}
-		if err := j.BindReplica(path, replicaID()); err != nil {
+		if err := j.BindReplica(seedPaths(path), replicaID()); err != nil {
 			t.Fatal(err)
 		}
 		os.Exit(crash)
@@ -204,11 +211,11 @@ func TestInterruptedReplicaBinding(t *testing.T) {
 			if _, err := SeedPin(path); err != nil {
 				t.Fatalf("binding committed ahead of source release: %v", err)
 			}
-			if j.BindReplica(path, replicaID()) == nil {
+			if j.BindReplica(seedPaths(path), replicaID()) == nil {
 				t.Fatal("bound a retired seed on retry")
 			}
 			_, path = backupSeed(t, j)
-			if err := j.BindReplica(path, replicaID()); err != nil {
+			if err := j.BindReplica(seedPaths(path), replicaID()); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -232,7 +239,7 @@ func TestReplicaBindingRequiresPublication(t *testing.T) {
 	if err := j.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := j.BindReplica(path, replicaID()); !errors.Is(err, errJournalOwner) {
+	if err := j.BindReplica(seedPaths(path), replicaID()); !errors.Is(err, errJournalOwner) {
 		t.Fatalf("retired owner attempted binding: %v", err)
 	}
 	j = startJournal(t, j.db)
@@ -240,7 +247,7 @@ func TestReplicaBindingRequiresPublication(t *testing.T) {
 	if err := os.Link(path, alias); err != nil {
 		t.Fatal(err)
 	}
-	if j.BindReplica(alias, replicaID()) == nil {
+	if j.BindReplica(seedPaths(alias), replicaID()) == nil {
 		t.Fatal("bound through an unregistered name")
 	}
 	if runtime.GOOS != "windows" {
@@ -250,7 +257,7 @@ func TestReplicaBindingRequiresPublication(t *testing.T) {
 		if err := os.Symlink(alias, path); err != nil {
 			t.Fatal(err)
 		}
-		if j.BindReplica(path, replicaID()) == nil {
+		if j.BindReplica(seedPaths(path), replicaID()) == nil {
 			t.Fatal("followed a substituted seed symlink")
 		}
 		if err := os.Remove(path); err != nil {
@@ -266,7 +273,7 @@ func TestReplicaBindingRequiresPublication(t *testing.T) {
 	if _, err := j.db.w.Exec("UPDATE migration_seeds SET published=0 WHERE id=?", pin); err != nil {
 		t.Fatal(err)
 	}
-	if j.BindReplica(path, replicaID()) == nil {
+	if j.BindReplica(seedPaths(path), replicaID()) == nil {
 		t.Fatal("bound an unconfirmed publication")
 	}
 	if err := j.Close(); err != nil {
@@ -276,7 +283,7 @@ func TestReplicaBindingRequiresPublication(t *testing.T) {
 	if _, err := j.db.Write(func(tx *Tx) error { return tx.Put(Settings, "later", true) }); err != nil {
 		t.Fatal(err)
 	}
-	if j.BindReplica(path, replicaID()) == nil {
+	if j.BindReplica(seedPaths(path), replicaID()) == nil {
 		t.Fatal("bound behind the source sequence")
 	}
 	if _, err := j.db.JournalBatch(pin, 1); err != nil {
@@ -295,7 +302,7 @@ func TestBindingWaitsForCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "seed.db")
-	pin, err := j.BackupSeed(t.Context(), path)
+	pin, err := j.BackupSeed(t.Context(), seedPaths(path))
 	if !errors.Is(err, errSeedCleanup) || pin == "" {
 		t.Fatalf("missed interrupted cleanup: %q %v", pin, err)
 	}
@@ -303,7 +310,7 @@ func TestBindingWaitsForCleanup(t *testing.T) {
 	if err := d.r.QueryRow("SELECT published FROM migration_seeds WHERE id=?", pin).Scan(&published); err != nil || !published {
 		t.Fatalf("cleanup did not fail after confirmation: %v", err)
 	}
-	if err := j.BindReplica(path, replicaID()); !errors.Is(err, errSeedCleanup) {
+	if err := j.BindReplica(seedPaths(path), replicaID()); !errors.Is(err, errSeedCleanup) {
 		t.Fatalf("bound while cleanup could still unlink the replica: %v", err)
 	}
 	if err := j.AdvanceSeed(pin, 0); err != nil {
@@ -314,7 +321,7 @@ func TestBindingWaitsForCleanup(t *testing.T) {
 	}
 	d = batchDB(t, dbPath, now)
 	j = startJournal(t, d)
-	if err := j.BindReplica(path, replicaID()); err != nil {
+	if err := j.BindReplica(seedPaths(path), replicaID()); err != nil {
 		t.Fatalf("cleanup did not unblock binding: %v", err)
 	}
 	if err := j.Close(); err != nil {
@@ -360,7 +367,7 @@ func TestBindingDirectorySwapAtOpen(t *testing.T) {
 		assertSQLiteFile(t, d, filepath.Join(dir+".original", name))
 		return d, nil
 	}
-	if err := j.bindReplica(path, replicaID(), openAfterSwap, (*sql.Tx).Commit); !errors.Is(err, errSeedDirectory) {
+	if err := j.bindReplica(seedPaths(path), replicaID(), openAfterSwap, (*sql.Tx).Commit); !errors.Is(err, errSeedDirectory) {
 		t.Fatalf("accepted a swapped publication directory: %v", err)
 	}
 	if err := j.AdvanceSeed(pin, 0); err != nil {
@@ -372,7 +379,7 @@ func TestBindingDirectorySwapAtOpen(t *testing.T) {
 	if err := os.Rename(dir+".original", dir); err != nil {
 		t.Fatal(err)
 	}
-	if err := j.BindReplica(path, replicaID()); err != nil {
+	if err := j.BindReplica(seedPaths(path), replicaID()); err != nil {
 		t.Fatalf("cannot bind restored seed: %v", err)
 	}
 }
@@ -433,5 +440,59 @@ func TestSeedSQLiteKeepsDirectory(t *testing.T) {
 	}
 	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
 		t.Fatalf("SQLite created sidecars in the replacement: %v %v", files, err)
+	}
+}
+
+func TestReplicaIdentityLimit(t *testing.T) {
+	j, path := replicaSeed(t)
+	id := replicaID()
+	id.Generation = strings.Repeat("g", MaxIdentityBytes+1)
+	if err := j.BindReplica(seedPaths(path), id); !errors.Is(err, ErrIdentityLimit) {
+		t.Fatalf("lost bind limit cause: %v", err)
+	}
+	if _, _, err := OpenReplica(path, id, contract.NewFakeClock(time.Unix(1000, 0))); !errors.Is(err, ErrIdentityLimit) {
+		t.Fatalf("lost open limit cause: %v", err)
+	}
+}
+
+func TestSeedRequiresBothRoots(t *testing.T) {
+	source := batchDB(t, filepath.Join(t.TempDir(), "source.db"), time.Unix(1000, 0))
+	journal := startJournal(t, source)
+	queue, log := t.TempDir(), filepath.Join(t.TempDir(), "log")
+	paths := memberfs.Paths{Queue: filepath.Join(queue, "queue.db"), Log: filepath.Join(log, "raft.db")}
+	requireHold := func(err error, step string) {
+		t.Helper()
+		var hold *memberfs.BootstrapHold
+		if !errors.As(err, &hold) || !errors.Is(err, os.ErrNotExist) || !strings.Contains(hold.Hold.Detail, fmt.Sprintf("%q", log)) {
+			t.Fatalf("%s ignored unavailable log root: %v", step, err)
+		}
+	}
+	_, err := journal.BackupSeed(t.Context(), paths)
+	requireHold(err, "publication")
+	if entries, err := os.ReadDir(queue); err != nil || len(entries) != 0 {
+		t.Fatalf("staged before log probe: %v %v", entries, err)
+	}
+	if err := os.Mkdir(log, 0700); err != nil {
+		t.Fatal(err)
+	}
+	pin, err := journal.BackupSeed(t.Context(), paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(log, log+".offline"); err != nil {
+		t.Fatal(err)
+	}
+	requireHold(journal.BindReplica(paths, replicaID()), "binding")
+	if pins, err := source.SeedPins(); err != nil || len(pins) != 1 || pins[0] != pin {
+		t.Fatalf("failed preflight retired pin: %v %v", pins, err)
+	}
+	if got, err := SeedPin(paths.Queue); err != nil || got != pin {
+		t.Fatalf("failed preflight consumed seed: %q %v", got, err)
+	}
+	if err := os.Rename(log+".offline", log); err != nil {
+		t.Fatal(err)
+	}
+	if err := journal.BindReplica(paths, replicaID()); err != nil {
+		t.Fatal(err)
 	}
 }

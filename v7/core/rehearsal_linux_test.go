@@ -28,6 +28,7 @@ import (
 	environment "mycelium/v7/env"
 	"mycelium/v7/files"
 	"mycelium/v7/install"
+	"mycelium/v7/internal/memberfs"
 	"mycelium/v7/plan"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
@@ -270,15 +271,15 @@ func startTrial(t *testing.T) *trialCluster {
 	cluster := c.id
 	for _, member := range conf.Voters {
 		dir := t.TempDir()
-		path := filepath.Join(dir, "queue.db")
-		if _, err := journal.BackupSeed(t.Context(), path); err != nil {
+		paths := memberfs.Paths{Log: filepath.Join(dir, "log.db"), Queue: filepath.Join(dir, "queue.db")}
+		if _, err := journal.BackupSeed(t.Context(), paths); err != nil {
 			t.Fatal(err)
 		}
 		id := store.ReplicaID{Cluster: cluster, Member: member, Generation: rand.Text(), Manifest: sha256.Sum256([]byte(cluster)), SealedSeq: source.Seq()}
-		if err := journal.BindReplica(path, id); err != nil {
+		if err := journal.BindReplica(paths, id); err != nil {
 			t.Fatal(err)
 		}
-		if err := shared.Bootstrap(filepath.Join(dir, "log.db"), id, conf); err != nil {
+		if err := shared.Bootstrap(paths, id, conf); err != nil {
 			t.Fatal(err)
 		}
 		config, err := json.Marshal(voterBoot{Root: root, Dir: dir, ID: id, Peers: c.peers})

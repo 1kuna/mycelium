@@ -5,11 +5,13 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/memberfs"
 )
 
 // ReplicaID binds one member to the verified bootstrap manifest. SealedSeq
@@ -22,9 +24,21 @@ type ReplicaID struct {
 	SealedSeq  uint64
 }
 
-func (id ReplicaID) Valid() bool {
-	return id.Cluster != "" && id.Member != 0 && id.Generation != "" && id.Manifest != [sha256.Size]byte{}
+const MaxIdentityBytes = 256
+
+var ErrIdentityLimit = errors.New("store: replica identity exceeds byte limit")
+
+func (id ReplicaID) Validate() error {
+	if len(id.Cluster) > MaxIdentityBytes || len(id.Generation) > MaxIdentityBytes {
+		return fmt.Errorf("%w: cluster and generation each allow %d bytes", ErrIdentityLimit, MaxIdentityBytes)
+	}
+	if id.Cluster == "" || id.Generation == "" || id.Member == 0 || id.Manifest == [sha256.Size]byte{} {
+		return errors.New("store: missing replica identity")
+	}
+	return nil
 }
+
+func (id ReplicaID) Valid() bool { return id.Validate() == nil }
 
 // Position is local to a queue copy. Barriers advance it without consuming
 // a queue sequence. The sequence beside it binds both cursors on recovery.
@@ -48,28 +62,25 @@ func checkSeed(q interface{ QueryRow(string, ...any) *sql.Row }) error {
 
 // BindReplica converts a confirmed seed to one member at index 1, term 1.
 // The coordinator must already have sealed the source and verified the manifest.
-func (j *Journal) BindReplica(path string, id ReplicaID) error {
-	return j.bindReplica(path, id, openSeedAt, (*sql.Tx).Commit)
+func (j *Journal) BindReplica(paths memberfs.Paths, id ReplicaID) error {
+	return j.bindReplica(paths, id, openSeedAt, (*sql.Tx).Commit)
 }
 
-func (j *Journal) bindReplica(path string, id ReplicaID, openSeed func(*os.Root, string) (*DB, error), commit func(*sql.Tx) error) error {
+func (j *Journal) bindReplica(paths memberfs.Paths, id ReplicaID, openSeed func(*os.Root, string) (*DB, error), commit func(*sql.Tx) error) error {
 	j.db.migration.Lock()
 	defer j.db.migration.Unlock()
 	if j.db.owner != j {
 		return errJournalOwner
 	}
-	if !id.Valid() {
-		return errors.New("store: missing replica identity")
+	if err := id.Validate(); err != nil {
+		return err
 	}
-	path, err := seedPath(path)
+	path, roots, err := openSeedRoots(paths)
 	if err != nil {
 		return err
 	}
-	parent, err := os.OpenRoot(filepath.Dir(path))
-	if err != nil {
-		return err
-	}
-	defer parent.Close()
+	defer roots.Close()
+	parent := roots.Queue
 	directory, err := seedDirectoryID(parent)
 	if err != nil {
 		return err
@@ -174,7 +185,10 @@ func (j *Journal) bindReplica(path string, id ReplicaID, openSeed func(*os.Root,
 
 // OpenReplica resumes a bound copy without running any local migrations.
 func OpenReplica(path string, id ReplicaID, clock contract.Clock) (*DB, Position, error) {
-	if !id.Valid() || clock == nil {
+	if err := id.Validate(); err != nil {
+		return nil, Position{}, err
+	}
+	if clock == nil {
 		return nil, Position{}, errors.New("store: replica requires a valid identity and clock")
 	}
 	root, err := os.OpenRoot(filepath.Dir(path))

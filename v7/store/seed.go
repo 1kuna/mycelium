@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 
+	"mycelium/v7/internal/memberfs"
+
 	"modernc.org/sqlite"
 )
 
@@ -19,16 +21,21 @@ var errPublicationExpired = errors.New("store: seed expired during publication")
 
 // Register the resolved parent, even when the caller uses a movable alias.
 // The final name belongs to the seed and must never be followed as a link.
-func seedPath(path string) (string, error) {
-	abs, err := filepath.Abs(path)
+func openSeedRoots(paths memberfs.Paths) (string, *memberfs.Roots, error) {
+	if paths.Queue == "" {
+		return "", nil, errors.New("store: missing queue path")
+	}
+	abs, err := filepath.Abs(paths.Queue)
 	if err != nil {
-		return "", err
+		return "", nil, memberfs.StorageHold("queue", filepath.Dir(paths.Queue), err)
 	}
 	parent, err := filepath.EvalSymlinks(filepath.Dir(abs))
 	if err != nil {
-		return "", err
+		return "", nil, memberfs.StorageHold("queue", filepath.Dir(abs), err)
 	}
-	return filepath.Join(parent, filepath.Base(abs)), nil
+	paths.Queue = filepath.Join(parent, filepath.Base(abs))
+	roots, err := paths.Open()
+	return paths.Queue, roots, err
 }
 
 // OpenSeed opens an existing marked copy without running schema changes
@@ -54,11 +61,11 @@ func OpenSeed(path string) (*DB, error) {
 // writer. Publish only a marked, self-contained file, never over an old root.
 // The published file contains its own fresh pin, so recovery never depends
 // on the caller recording the return value after ownership has passed.
-func (j *Journal) BackupSeed(ctx context.Context, path string) (string, error) {
-	return j.publishSeed(ctx, path, linkSeed, captureSeed)
+func (j *Journal) BackupSeed(ctx context.Context, paths memberfs.Paths) (string, error) {
+	return j.publishSeed(ctx, paths, linkSeed, captureSeed)
 }
 
-func (j *Journal) publishSeed(ctx context.Context, path string, link func(seedStage, string) error,
+func (j *Journal) publishSeed(ctx context.Context, paths memberfs.Paths, link func(seedStage, string) error,
 	capture func(seedStage) error) (pin string, err error) {
 	d := j.db
 	d.migration.RLock()
@@ -66,22 +73,19 @@ func (j *Journal) publishSeed(ctx context.Context, path string, link func(seedSt
 	if d.owner != j {
 		return "", errJournalOwner
 	}
-	path, err = seedPath(path)
+	path, roots, err := openSeedRoots(paths)
 	if err != nil {
 		return "", err
 	}
+	defer roots.Close()
+	root := roots.Queue
 	// A crash before link must not associate an existing file with this
 	// new pin. Link itself still enforces no replacement at publication.
-	if _, err := os.Lstat(path); err == nil {
+	if _, err := root.Lstat(filepath.Base(path)); err == nil {
 		return "", os.ErrExist
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
-	root, err := os.OpenRoot(filepath.Dir(path))
-	if err != nil {
-		return "", err
-	}
-	defer root.Close()
 	id := rand.Text()
 	dir := ".queue-seed-" + id
 	if err := root.Mkdir(dir, 0700); err != nil {
@@ -96,7 +100,9 @@ func (j *Journal) publishSeed(ctx context.Context, path string, link func(seedSt
 	pending := false
 	defer func() {
 		if !pending {
-			stage.remove()
+			if cleanupErr := stage.remove(); cleanupErr != nil {
+				err = errors.Join(err, cleanupErr)
+			}
 		}
 	}()
 	if err := d.pinSeed(id, path, root); err != nil {
