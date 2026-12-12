@@ -1154,6 +1154,32 @@ fixtures. Never mix row batches and commands in one Raft history.
     Rehearse migration and a current sealed return after new writes.
     Record evidence and obtain the separate operational go before cutover.
 
+## Required before activation
+
+- **Leader withdrawal (slice 10).** Persistent local staging or apply
+  errors must trigger withdrawal on a fixed deadline from first failure,
+  even with healthy Raft traffic. Suppress campaigns until a durable
+  probe succeeds on the failed path. Inject persistent `SQLITE_FULL` and
+  I/O errors separately. Require the healthy pair to commit within 75 s
+  while the fault persists.
+- **Check-in service (slice 10).** Reserve writer time for reconciliation.
+  Stage bulk input outside the writer and bound any remaining delay
+  through peer validation, commit and apply. Under sustained maximum-size
+  submissions, every busy worker round must succeed within one second,
+  regardless of queue depth.
+- **Standalone handoff (slice 6, rehearsed in slice 12).** Once the cluster
+  is fenced, workers must verify its authenticated terminal seal naming
+  the standalone generation. Reject a term below the worker's highest.
+  Persist the switch and accept only replies bound to the new generation.
+  Reconcile an outstanding round against exported receipts and fences.
+  Rehearse with a running attempt and delayed cluster replies. Require
+  uninterrupted custody and no duplicate launch.
+- **Opaque receipts (slice 1, enforced in slice 8).** Before freezing the
+  input format, scope opaque IDs to queue-issued epochs with published
+  retry deadlines. Retain receipts through expiry, then commit a retirement
+  watermark before pruning. Reject retired epochs after restart and
+  snapshot restore. Test retries on both sides of retirement.
+
 ## Proof required before deployment
 
 Extend the [scenario harness](../v7/scenario/harness_test.go) with three
