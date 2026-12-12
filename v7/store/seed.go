@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -25,12 +26,15 @@ func OpenSeed(path string) (*DB, error) {
 
 // BackupSeed takes an online backup on the reader pool without holding the
 // writer. Publish only a marked, self-contained file, never over an old root.
-func (d *DB) BackupSeed(ctx context.Context, id, path string) (err error) {
+// Persist the returned pin with this copy. Each backup gets a fresh ID so
+// a delayed acknowledgement or cleanup can never move a replacement pin.
+func (d *DB) BackupSeed(ctx context.Context, path string) (pin string, err error) {
 	if d.role != standalone {
-		return errSeed
+		return "", errSeed
 	}
+	id := rand.Text()
 	if err := d.pinSeed(id); err != nil {
-		return err
+		return "", err
 	}
 	published := false
 	defer func() {
@@ -40,21 +44,21 @@ func (d *DB) BackupSeed(ctx context.Context, id, path string) (err error) {
 	}()
 	dir, err := os.MkdirTemp(filepath.Dir(path), ".queue-seed-")
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer os.RemoveAll(dir)
 	staged := filepath.Join(dir, "seed.db")
 	if err := d.copySeed(ctx, id, staged, nil); err != nil {
-		return err
+		return "", err
 	}
 	if err := os.Chmod(staged, 0600); err != nil {
-		return err
+		return "", err
 	}
 	if err := os.Link(staged, path); err != nil {
-		return err
+		return "", err
 	}
 	published = true
-	return localfs.SyncParent(path)
+	return id, localfs.SyncParent(path)
 }
 
 func (d *DB) copySeed(ctx context.Context, id, path string, afterStep func() error) error {

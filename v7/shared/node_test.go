@@ -85,7 +85,7 @@ func newNetwork(t *testing.T, source *store.DB) *network {
 		}
 		if source != nil {
 			r.queuePath = filepath.Join(filepath.Dir(r.path), "queue.db")
-			if err := source.BackupSeed(t.Context(), fmt.Sprint(id), r.queuePath); err != nil {
+			if _, err := source.BackupSeed(t.Context(), r.queuePath); err != nil {
 				t.Fatal(err)
 			}
 			if err := store.BindReplica(r.queuePath, r.id.Cluster, id, source.Seq()); err != nil {

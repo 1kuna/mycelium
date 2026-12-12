@@ -21,7 +21,7 @@ func TestJournalSeed(t *testing.T) {
 	root := t.TempDir()
 	path, copyPath := filepath.Join(root, "source.db"), filepath.Join(root, "seed.db")
 	d := batchDB(t, path, now)
-	if err := d.BackupSeed(t.Context(), "one", copyPath); err == nil {
+	if _, err := d.BackupSeed(t.Context(), copyPath); err == nil {
 		t.Fatal("published an unjournaled seed")
 	}
 	if _, err := d.Write(func(tx *Tx) error {
@@ -40,10 +40,11 @@ func TestJournalSeed(t *testing.T) {
 	if err := d.StartJournal(); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.BackupSeed(t.Context(), "one", copyPath); err != nil {
+	pin, err := d.BackupSeed(t.Context(), copyPath)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := d.BackupSeed(t.Context(), "duplicate", copyPath); !errors.Is(err, os.ErrExist) {
+	if _, err := d.BackupSeed(t.Context(), copyPath); !errors.Is(err, os.ErrExist) {
 		t.Fatalf("seed overwrite: %v", err)
 	}
 	if wrong, err := Open(copyPath, contract.NewFakeClock(now)); err == nil {
@@ -91,7 +92,7 @@ func TestJournalSeed(t *testing.T) {
 		t.Fatal(err)
 	}
 	for seq := seed.Seq() + 1; seq <= d.Seq(); seq++ {
-		data, err := d.JournalBatch(seq)
+		data, err := d.JournalBatch(pin, seq)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -110,7 +111,7 @@ func TestJournalSeed(t *testing.T) {
 	if _, err := d.w.Exec("DELETE FROM migration_journal WHERE seq=?", d.Seq()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.JournalBatch(d.Seq()); err == nil {
+	if _, err := d.JournalBatch(pin, d.Seq()); err == nil {
 		t.Fatal("accepted a gap")
 	}
 	if _, err := d.Write(func(tx *Tx) error { return tx.Put(Settings, "lost", true) }); err == nil {
@@ -169,6 +170,9 @@ func checkJournalCrash(t *testing.T, mode string, now time.Time, crash int) {
 	if err := d.StartJournal(); err != nil {
 		t.Fatal(err)
 	}
+	if err := d.pinSeed("crash"); err != nil {
+		t.Fatal(err)
+	}
 	for want, point := range []string{"before", "after"} {
 		if err := d.Close(); err != nil {
 			t.Fatal(err)
@@ -187,7 +191,7 @@ func checkJournalCrash(t *testing.T, mode string, now time.Time, crash int) {
 			t.Fatal("client receipt detached from commit")
 		}
 	}
-	data, err := d.JournalBatch(1)
+	data, err := d.JournalBatch("crash", 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +236,7 @@ func TestJournalBackupWhileWriting(t *testing.T) {
 		t.Fatal("backup moved to a later snapshot")
 	}
 	for seq := uint64(1); seq <= uint64(steps); seq++ {
-		data, err := d.JournalBatch(seq)
+		data, err := d.JournalBatch("copy", seq)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -245,6 +249,76 @@ func TestJournalBackupWhileWriting(t *testing.T) {
 	}
 }
 
+func backupSeed(t *testing.T, d *DB) string {
+	t.Helper()
+	pin, err := d.BackupSeed(t.Context(), filepath.Join(t.TempDir(), "seed.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pin
+}
+
+func TestJournalExpiresAbandonedSeed(t *testing.T) {
+	now := time.Unix(1000, 0).UTC()
+	path := filepath.Join(t.TempDir(), "queue.db")
+	d := batchDB(t, path, now)
+	if err := d.StartJournal(); err != nil {
+		t.Fatal(err)
+	}
+	abandoned, healthy := backupSeed(t, d), backupSeed(t, d)
+	for i := range maxSeedLag {
+		if _, err := d.Write(func(tx *Tx) error { return tx.Put(Settings, "step", i) }); err != nil {
+			t.Fatal(err)
+		}
+		if (i+1)%128 == 0 {
+			if err := d.AdvanceSeed(healthy, d.Seq()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := d.JournalBatch(abandoned, 1); err != nil {
+		t.Fatalf("expired at the inclusive lag limit: %v", err)
+	}
+	if err := d.AdvanceSeed(abandoned, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ApplyBatch(prepare(t, d, "client", func(*Tx) error { return nil })); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	d = batchDB(t, path, now)
+	if d.AdvanceSeed(abandoned, d.Seq()) == nil || d.ReleaseSeed(abandoned) == nil {
+		t.Fatal("expired pin still owns the journal after restart")
+	}
+	if _, err := d.JournalBatch(healthy, 1); err == nil {
+		t.Fatal("abandoned history survived the expiry transaction")
+	}
+	if _, err := d.JournalBatch(healthy, d.Seq()); err != nil {
+		t.Fatalf("healthy seed lost its next batch: %v", err)
+	}
+	if _, err := d.JournalBatch(abandoned, d.Seq()); err == nil {
+		t.Fatal("expired pin read a batch retained for another copy")
+	}
+	if err := d.AdvanceSeed(healthy, d.Seq()); err != nil {
+		t.Fatal(err)
+	}
+	if len(tableRows(t, d, "migration_journal")) != 0 {
+		t.Fatal("healthy seed could not retire acknowledged history")
+	}
+	fresh := backupSeed(t, d)
+	if fresh == abandoned || d.AdvanceSeed(abandoned, d.Seq()) == nil {
+		t.Fatal("reseed revived the old pin")
+	}
+	if _, err := d.Write(func(tx *Tx) error { return tx.Put(Settings, "new", true) }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.JournalBatch(fresh, d.Seq()); err != nil {
+		t.Fatalf("fresh backup could not resume: %v", err)
+	}
+}
+
 func TestJournalRetiresOnlyAcknowledgedHistory(t *testing.T) {
 	now := time.Unix(1000, 0).UTC()
 	path := filepath.Join(t.TempDir(), "queue.db")
@@ -252,11 +326,7 @@ func TestJournalRetiresOnlyAcknowledgedHistory(t *testing.T) {
 	if err := d.StartJournal(); err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []string{"fast", "slow"} {
-		if err := d.BackupSeed(t.Context(), id, filepath.Join(t.TempDir(), "seed.db")); err != nil {
-			t.Fatal(err)
-		}
-	}
+	fast, slow := backupSeed(t, d), backupSeed(t, d)
 	for i := range 3 {
 		if _, err := d.Write(func(tx *Tx) error { return tx.Put(Settings, fmt.Sprint(i), true) }); err != nil {
 			t.Fatal(err)
@@ -265,31 +335,31 @@ func TestJournalRetiresOnlyAcknowledgedHistory(t *testing.T) {
 	if _, err := d.ApplyBatch(prepare(t, d, "client", func(*Tx) error { return nil })); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.AdvanceSeed("fast", 4); err != nil {
+	if err := d.AdvanceSeed(fast, 4); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}
 	d = batchDB(t, path, now)
-	if err := d.AdvanceSeed("slow", 2); err != nil {
+	if err := d.AdvanceSeed(slow, 2); err != nil {
 		t.Fatal(err)
 	}
-	if d.StopJournal() == nil || d.AdvanceSeed("slow", 1) == nil || d.AdvanceSeed("slow", 5) == nil {
+	if d.StopJournal() == nil || d.AdvanceSeed(slow, 1) == nil || d.AdvanceSeed(slow, 5) == nil {
 		t.Fatal("accepted early stop, stale or future acknowledgement")
 	}
 	for seq := uint64(1); seq <= 4; seq++ {
-		if _, err := d.JournalBatch(seq); (err == nil) != (seq > 2) {
+		if _, err := d.JournalBatch(slow, seq); (err == nil) != (seq > 2) {
 			t.Fatalf("wrong history retained at %d: %v", seq, err)
 		}
 	}
-	if err := d.ReleaseSeed("slow"); err != nil {
+	if err := d.ReleaseSeed(slow); err != nil {
 		t.Fatal(err)
 	}
 	if len(tableRows(t, d, "migration_journal")) != 0 || len(tableRows(t, d, "receipts")) != 1 {
 		t.Fatal("expected only the client receipt after retirement")
 	}
-	if err := d.ReleaseSeed("fast"); err != nil {
+	if err := d.ReleaseSeed(fast); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.StopJournal(); err != nil {

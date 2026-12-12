@@ -8,6 +8,10 @@ import (
 	"fmt"
 )
 
+// A seed may trail by this many committed source transactions. Bound the
+// journal even across source restarts, clock changes and idle seed clients.
+const maxSeedLag = 4096
+
 // Journal bookkeeping is local to the migration source. The empty ID is
 // the retained lower boundary. Named rows protect independent seed cursors.
 func (d *DB) updateJournal(fn func(*sql.Tx) error) error {
@@ -43,7 +47,7 @@ func (d *DB) StartJournal() error {
 }
 
 // StopJournal ends an abandoned or sealed migration after its last seed
-// has been explicitly released.
+// has been released or expired.
 func (d *DB) StopJournal() error {
 	return d.updateJournal(func(tx *sql.Tx) error {
 		var active int
@@ -76,7 +80,7 @@ func (d *DB) pinSeed(id string) error {
 }
 
 // AdvanceSeed records a verified durable apply point. Each independently
-// replaying copy needs its own unique pin. A copy may be offline indefinitely.
+// replaying copy needs its own backup pin. An expired copy must reseed.
 func (d *DB) AdvanceSeed(id string, applied uint64) error {
 	return d.movePin(id, &applied)
 }
@@ -161,15 +165,32 @@ func (t *Tx) journalWrite(c Commit) error {
 }
 
 func appendJournal(tx *sql.Tx, seq uint64, data []byte) error {
-	_, err := tx.Exec("INSERT INTO migration_journal(seq,batch) VALUES(?,?)", seq, data)
+	if _, err := tx.Exec("INSERT INTO migration_journal(seq,batch) VALUES(?,?)", seq, data); err != nil {
+		return err
+	}
+	if seq <= maxSeedLag {
+		return nil
+	}
+	// Both internal and client writes fence lagging copies in the same
+	// transaction as the append. Slide the floor one batch per commit,
+	// leaving bulk retirement to the next acknowledgement or release.
+	floor := seq - maxSeedLag
+	if _, err := tx.Exec("DELETE FROM migration_pins WHERE id<>'' AND applied<?", floor); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("UPDATE migration_pins SET applied=? WHERE id='' AND applied<?", floor, floor); err != nil {
+		return err
+	}
+	_, err := tx.Exec("DELETE FROM migration_journal WHERE seq<=?", floor)
 	return err
 }
 
 // JournalBatch reads one exact sequence after the seed. A missing or
 // corrupt record is a failed migration, never permission to skip ahead.
-func (d *DB) JournalBatch(seq uint64) ([]byte, error) {
+func (d *DB) JournalBatch(id string, seq uint64) ([]byte, error) {
 	var data []byte
-	if err := d.r.QueryRow("SELECT batch FROM migration_journal WHERE seq=?", seq).Scan(&data); err != nil {
+	if err := d.r.QueryRow(`SELECT batch FROM migration_journal WHERE seq=?
+		AND EXISTS(SELECT 1 FROM migration_pins WHERE id=? AND id<>'')`, seq, id).Scan(&data); err != nil {
 		return nil, fmt.Errorf("store: journal sequence %d: %w", seq, err)
 	}
 	var b writeBatch
