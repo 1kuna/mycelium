@@ -35,7 +35,7 @@ type group interface {
 	members() ([]int, error)
 	freeze() error
 	thaw(background bool) error
-	kill() error                      // exact: returns once no member remains
+	kill() error                      // success proves no member remains
 	memory() (uint64, float64, error) // RAM footprint by the counting rule, CPU seconds
 	peak() uint64                     // the kernel's high-water of the tree's RAM charge; 0 where it keeps none
 	contained() bool                  // the kernel enforces the attempt's memory cap
@@ -343,14 +343,12 @@ func (p *process) watch(wait func() error) {
 		waitForDeviceExit(p.g)
 	} else {
 		err := p.g.kill()
-		if err != nil && p.plan.Policy.JobUser != "" {
-			// Keep custody until the identity is empty. An unavailable
-			// controller must not let a new worker reuse this attempt.
-			fmt.Fprintln(os.Stderr, "mycelium runtime: cleanup plain macOS job:", err)
-			for err != nil {
-				time.Sleep(capPeriod)
-				err = p.g.kill()
-			}
+		// A caller can time out waiting for Kill. The watcher must still
+		// keep custody until the session or leased job identity is empty.
+		for err != nil && (p.plan.Policy.JobUser != "" || errors.Is(err, context.DeadlineExceeded)) {
+			fmt.Fprintln(os.Stderr, "mycelium runtime: cleanup:", err)
+			time.Sleep(capPeriod)
+			err = p.g.kill()
 		}
 	}
 	killed, atLimit := p.g.oomKilled()

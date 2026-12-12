@@ -3,6 +3,8 @@
 package runtime
 
 import (
+	"context"
+	"fmt"
 	"runtime"
 	"strconv"
 	"sync"
@@ -167,37 +169,52 @@ func (g *sessionGroup) thaw(background bool) error {
 	return first
 }
 
+// A new generation can race every scan. Keep the stopped subreaper and
+// the known membership on timeout so a retry can still drain the tree.
+const sessionKillTimeout = 2 * time.Second
+
 // kill stops and kills every member until none remains. A process too new
 // to read, or one whose mark became unreadable as it exited, may be a member
 // or a member's child: the tree is empty only once a scan finds no member
 // and places every process.
 func (g *sessionGroup) kill() error {
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	deadline := time.Now().Add(sessionKillTimeout)
 	pause := time.Millisecond
 	var previous reaperState
-	for {
-		pids, err := g.scan()
-		if err != nil {
-			return err
-		}
-		if len(pids) == 0 && g.unsure == 0 {
-			if alive, _ := sameProcess(g.sid, ""); !alive {
-				g.done = true
-			}
-			return nil
-		}
-		g.signal(syscall.SIGSTOP, pids)
-		alone := g.leaderAlone(pids, previous)
-		previous = g.reaper
-		for _, pid := range pids {
-			if pid != g.sid || alone {
-				syscall.Kill(pid, syscall.SIGKILL)
+	for time.Now().Before(deadline) {
+		if g.mu.TryLock() {
+			empty, err := g.killPass(previous)
+			previous = g.reaper
+			g.mu.Unlock()
+			if empty || err != nil {
+				return err
 			}
 		}
-		time.Sleep(pause) // the kernel reaps and readies asynchronously; wait for the table to show it
+		time.Sleep(min(pause, time.Until(deadline)))
 		pause = min(2*pause, 50*time.Millisecond)
 	}
+	return fmt.Errorf("runtime: could not confirm session teardown within %s: %w", sessionKillTimeout, context.DeadlineExceeded)
+}
+
+func (g *sessionGroup) killPass(previous reaperState) (bool, error) {
+	pids, err := g.scan()
+	if err != nil {
+		return false, err
+	}
+	if len(pids) == 0 && g.unsure == 0 {
+		if alive, _ := sameProcess(g.sid, ""); !alive {
+			g.done = true
+		}
+		return true, nil
+	}
+	g.signal(syscall.SIGSTOP, pids)
+	alone := g.leaderAlone(pids, previous)
+	for _, pid := range pids {
+		if pid != g.sid || alone {
+			syscall.Kill(pid, syscall.SIGKILL)
+		}
+	}
+	return false, nil
 }
 
 // A stopped Linux subreaper cannot collect its dead children. Each live

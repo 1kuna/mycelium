@@ -307,6 +307,7 @@ func TestKillBoundsPerpetualForks(t *testing.T) {
 	// the table is read and before any member is signalled.
 	g := p.g.(*sessionGroup)
 	stop := make(chan struct{})
+	generations := 0
 	g.mu.Lock()
 	g.marked = func(pid int) (bool, bool) {
 		if pid != os.Getpid() {
@@ -323,6 +324,7 @@ func TestKillBoundsPerpetualForks(t *testing.T) {
 		}
 		for {
 			if _, err := os.Stat(ready); err == nil {
+				generations++
 				return false, true
 			}
 			select {
@@ -342,6 +344,14 @@ func TestKillBoundsPerpetualForks(t *testing.T) {
 	case err := <-result:
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("Kill while successors are still being born returned %v", err)
+		}
+		if generations < 2 {
+			t.Errorf("only %d generations forked", generations)
+		}
+		select {
+		case <-p.Done():
+			t.Error("reported a completed attempt with a live successor")
+		default:
 		}
 	case <-timer.C:
 		t.Error("Kill did not return within the teardown bound")
