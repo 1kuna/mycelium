@@ -43,14 +43,18 @@ func publicPythonRecipe(r contract.EnvironmentRecipe) bool {
 	return publicUVLock(r.Files["uv.lock"], r.Files["pyproject.toml"])
 }
 
+// uv accepts LF, CRLF and bare CR as line endings, including in comments.
+var requirementNewlines = strings.NewReplacer("\r\n", "\n", "\r", "\n")
+
 // Match a comment through its last character so a backslash in a comment
 // cannot hide the next requirement. A URL fragment belongs to its URL.
-var requirementLayout = regexp.MustCompile(`(?m)(?:^|[ \t]+)#.*$|\\\r?\n`)
+var requirementLayout = regexp.MustCompile(`(?m)(?:^|[ \t]+)#.*$|\\\n`)
 
 // Submission and every reuse decision see the same logical requirements.
 func requirementLines(raw string) iter.Seq[string] {
 	return func(yield func(string) bool) {
-		lines := requirementLayout.ReplaceAllString(strings.TrimPrefix(raw, "\uFEFF"), " ")
+		lines := requirementNewlines.Replace(strings.TrimPrefix(raw, "\uFEFF"))
+		lines = requirementLayout.ReplaceAllString(lines, " ")
 		for line := range strings.SplitSeq(lines, "\n") {
 			line = strings.TrimSpace(line)
 			if line != "" && !yield(line) {

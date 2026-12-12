@@ -192,12 +192,16 @@ func TestPipCompileRequirements(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, lock := range []string{string(data), "\uFEFF" + strings.ReplaceAll(string(data), "\n", "\r\n")} {
+	for _, ending := range []string{"\n", "\r\n", "\r"} {
+		lock := strings.ReplaceAll(string(data), "\n", ending)
+		if ending == "\r\n" {
+			lock = "\uFEFF" + lock
+		}
 		r := pythonRequirements(lock)
 		variants, err := Variants(contract.Spec{WorkerData: contract.WorkerDataEphemeral,
 			Environment: contract.Environment{LockFile: r.LockFile, Python: r.Python, Files: r.Files}}, nil)
 		if err != nil {
-			t.Fatalf("submit preflight rejected pip-compile output: %v", err)
+			t.Fatalf("submit preflight rejected pip-compile output with %q endings: %v", ending, err)
 		}
 		r = *variants[0].Environment
 		if reason := publicWheelFinding(r); reason != "" {
@@ -205,6 +209,12 @@ func TestPipCompileRequirements(t *testing.T) {
 		}
 		if !r.PublicPackages || r.ImageKey == "" {
 			t.Fatal("pip-compile pins must qualify for public reuse")
+		}
+		// uv treats bare CR as a line ending, including after a comment.
+		withInclude := pythonRequirements(lock + "# generated" + ending + "-r other.txt" + ending)
+		if len(LockFindings(withInclude)) == 0 || publicWheelFinding(withInclude) == "" ||
+			publicPythonRecipe(withInclude) || isolatedImageKey(withInclude, "fixture") != "" {
+			t.Errorf("an include after a comment escaped validation with %q endings", ending)
 		}
 	}
 }
