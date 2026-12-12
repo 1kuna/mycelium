@@ -437,7 +437,9 @@ type txn struct {
 	pieces          map[string]accepted   // parent -> its succeeded pieces after this write
 	notes           map[string]string     // job -> ledger reason for this write
 	rows            map[string]*store.Job // finished rows read for this write before q.mu (read-only)
-	checkinSampleAt time.Time             // incoming sample, still unpublished during reconciliation
+	preparing       *store.Tx             // leader's rollback-only transaction
+	lookupErr       error
+	checkinSampleAt time.Time // incoming sample, still unpublished during reconciliation
 	kick            bool
 	fleet           *contract.FleetRelease
 }
@@ -480,7 +482,18 @@ func (w *txn) job(id string) *store.Job {
 	if j, ok := w.jobs[id]; ok {
 		return j
 	}
-	j := w.q.lookup(id)
+	// A failed job can still own a stopping attempt. Its final release
+	// settles usage against the retained row in this decision's snapshot.
+	var j *store.Job
+	if w.preparing == nil {
+		j = w.q.lookup(id)
+	} else if j = w.q.jobs[id]; j == nil {
+		var err error
+		j, err = w.preparing.Job(id)
+		if err != nil {
+			w.lookupErr = err
+		}
+	}
 	if j == nil {
 		return nil
 	}
@@ -548,6 +561,9 @@ func (q *Queue) stage(fn func(*txn) error) (*txn, error) {
 		attempts: map[string]*store.Attempt{}, machines: map[string]*store.Machine{}, notes: map[string]string{}, pieces: map[string]accepted{}, usage: map[string]store.Use{}}
 	if err := fn(w); err != nil {
 		return nil, err
+	}
+	if w.lookupErr != nil {
+		return nil, w.lookupErr
 	}
 	if len(w.jobs)+len(w.attempts)+len(w.machines)+len(w.extra)+len(w.obs)+len(w.see)+len(w.usage) == 0 {
 		return nil, nil
@@ -655,7 +671,10 @@ func (w *txn) install() {
 		} else {
 			q.machines[id] = &machine{rec: *m}
 		}
-		q.bindContact(m)
+		// A leader binds the session and its round together on publication.
+		if q.db != nil {
+			q.bindContact(m)
+		}
 	}
 	for project, usage := range w.usage {
 		q.usage[project] = usage

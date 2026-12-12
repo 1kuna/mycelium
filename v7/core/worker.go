@@ -35,6 +35,9 @@ type machineContact struct {
 	previous []string
 	ledger   string
 	arrived  time.Time
+	round    uint64
+	retired  []string
+	seen     map[string]roundArrival
 }
 
 func (q *Queue) bindContact(m *store.Machine) {
@@ -82,14 +85,30 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		return contract.CheckinReply{}, err
 	}
 	now := q.clock.Now()
+	var reply contract.CheckinReply
+	changed, err := q.local().reconcileCheckin(c, now, &reply)
+	if err != nil {
+		return contract.CheckinReply{}, err
+	}
+	if q.machines[c.Machine] == nil {
+		return contract.CheckinReply{}, errorf("machine %s vanished", c.Machine)
+	}
+	q.publishCheckin(c, now, changed, &reply)
+	return reply, nil
+}
+
+// Reconciliation builds directives in private. Deletion acknowledgements
+// are filled in by the transaction when it checks the retained attempt.
+func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *contract.CheckinReply) (bool, error) {
+	q := d.Queue
 	m := q.machines[c.Machine]
 	if m == nil && c.Inventory == nil {
 		// A machine the queue doesn't know (new, or forgotten after it left
 		// while gone): its worker sends its inventory again.
-		return contract.CheckinReply{}, apiErr(404, contract.CodeMachineUnknown, "machine is unknown; check in with its inventory")
+		return false, apiErr(404, contract.CodeMachineUnknown, "machine is unknown; check in with its inventory")
 	}
 	if m != nil && m.rec.Ledger != "" && m.rec.Ledger != c.Ledger {
-		return contract.CheckinReply{}, apiErr(409, contract.CodeMachineCustodyMissing, "the worker's custody ledger changed; reinstall as a new machine")
+		return false, apiErr(409, contract.CodeMachineCustodyMissing, "the worker's custody ledger changed; reinstall as a new machine")
 	}
 	related := m == nil || m.rec.Session == "" || c.Session == m.rec.Session ||
 		!slices.Contains(m.rec.Previous, c.Session) && m.succeeds(c.PreviousSession)
@@ -105,22 +124,21 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	if m == nil {
 		for _, a := range q.attempts {
 			if a.Machine == c.Machine && a.Ledger != "" && a.Ledger != c.Ledger {
-				return contract.CheckinReply{}, apiErr(409, contract.CodeMachineCustodyMissing, "the worker's custody ledger changed; reinstall as a new machine")
+				return false, apiErr(409, contract.CodeMachineCustodyMissing, "the worker's custody ledger changed; reinstall as a new machine")
 			}
 		}
 	}
 	if (m == nil || !related) && c.PreviousSession == "" && q.missingLedger(c, reported, m != nil) {
-		return contract.CheckinReply{}, apiErr(409, contract.CodeMachineCustodyMissing, "the worker has no prior custody ledger; reinstall as a new machine")
+		return false, apiErr(409, contract.CodeMachineCustodyMissing, "the worker has no prior custody ledger; reinstall as a new machine")
 	}
 	if !related && !m.lost {
 		if wait := q.lossDeadlines(now)[c.Machine].deadline.Sub(now); wait > 0 {
-			return contract.CheckinReply{}, &contract.APIError{Status: 409, Code: contract.CodeMachineSessionConflict,
+			return false, &contract.APIError{Status: 409, Code: contract.CodeMachineSessionConflict,
 				Message: "the previous worker session still holds this machine", RetryAfter: wait}
 		}
 	}
-	var reply contract.CheckinReply
 	changed := false
-	err := q.tx(func(w *txn) error {
+	err := d.change(func(w *txn) error {
 		w.checkinSampleAt = c.Sample.At
 		rec := q.checkinMachine(w, m, c)
 		envMachine := contract.MachineView{Inventory: rec.Inventory, PublicEnvironments: c.PublicEnvironments}
@@ -193,7 +211,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			a := w.attemptOr(id)
 			if r.PrivateData && (r.Phase == contract.PhaseReleased && r.Deletion != nil || r.Phase == contract.PhaseExited && a == nil) {
 				w.extra = append(w.extra, func(tx *store.Tx) error {
-					return reconcileDeletion(tx, c, r, &reply)
+					return reconcileDeletion(tx, c, r, reply)
 				})
 				continue
 			}
@@ -225,20 +243,21 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		}
 		if m != nil {
 			q.recordBuildProgress(w, rec, c, m.period)
-			q.admitStarts(w, m, rec.Inventory, c, &reply)
+			q.admitStarts(w, m, rec.Inventory, c, reply)
 		}
 		if !q.settlePreparation(w, rec, c) {
-			q.offerPreparation(w, rec, c, custodyIncomplete, &reply)
+			q.offerPreparation(w, rec, c, custodyIncomplete, reply)
 		}
 		changed = len(w.jobs)+len(w.attempts)+len(w.machines) > 0
 		return nil
 	})
-	if err != nil {
-		return contract.CheckinReply{}, err
-	}
-	if m = q.machines[c.Machine]; m == nil {
-		return contract.CheckinReply{}, errorf("machine %s vanished", c.Machine)
-	}
+	return changed, err
+}
+
+// publishCheckin installs volatile placement inputs after the custody write.
+func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, reply *contract.CheckinReply) {
+	m := q.machines[c.Machine]
+	custodyIncomplete := c.Ledger != "" && !c.LedgerComplete
 
 	if changed || roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || m.awaitingRAM(m.sample) != m.awaitingRAM(c.Sample) ||
 		!slices.Equal(m.ready, c.Ready) ||
@@ -291,7 +310,6 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	if t, ok := q.fleet.Targets[m.rec.Inventory.Kind.OS+"/"+m.rec.Inventory.Kind.Arch]; ok {
 		reply.Release = &t
 	}
-	return reply, nil
 }
 
 // A session can prove it already owns custody by naming one of its

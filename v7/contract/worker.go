@@ -24,6 +24,7 @@ const (
 
 // Checkin is POST /api/workers/checkin, sent every Period and on any change.
 type Checkin struct {
+	Round           uint64          `json:"round,omitempty"`            // replicated queue, increasing within this session
 	Machine         string          `json:"machine"`                    // stable host ID
 	Session         string          `json:"session"`                    // new on every worker process start
 	PreviousSession string          `json:"previous_session,omitempty"` // set after a restart that adopted attempts
@@ -135,8 +136,21 @@ type DeletionReceipt struct {
 	Verified             bool             `json:"verified"`
 }
 
+// CheckinBinding identifies the outstanding inventory a replicated reply
+// belongs to. A replay acknowledges reconciliation without issuing actions.
+type CheckinBinding struct {
+	Cluster  string `json:"cluster"`
+	Term     uint64 `json:"term"`
+	Machine  string `json:"machine"`
+	Ledger   string `json:"ledger"`
+	Session  string `json:"session"`
+	Round    uint64 `json:"round"`
+	Replayed bool   `json:"replayed,omitempty"`
+}
+
 // CheckinReply carries directives. Directives are idempotent by Ref.
 type CheckinReply struct {
+	Binding       *CheckinBinding   `json:"binding,omitempty"`
 	ReleaseAcks   []AttemptRef      `json:"release_acks,omitempty"`   // exact releases committed by the queue
 	CustodyProofs bool              `json:"custody_proofs,omitempty"` // supports LiveTree and release receipts
 	DeletionAcks  []AttemptRef      `json:"deletion_acks,omitempty"`

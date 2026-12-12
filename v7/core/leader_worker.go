@@ -1,0 +1,168 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/shared"
+	"mycelium/v7/store"
+)
+
+// One receipt per machine survives inventory removal. Only evidence of
+// reconciliation can be replayed. Actions belong to the original call.
+type checkinReceipt struct {
+	Ledger                    string
+	Retired                   []string
+	ReleaseAcks, DeletionAcks []contract.AttemptRef
+}
+
+const checkinPrefix = "checkin/"
+
+func (q *Queue) loadCheckins(tx *store.Tx) error {
+	return tx.Scan("receipts", "id GLOB ?", []any{checkinPrefix + "*"}, func(id string, data []byte) error {
+		var r store.Receipt
+		if err := json.Unmarshal(data, &r); err != nil {
+			return err
+		}
+		if r.Round == 0 {
+			return nil
+		}
+		var saved checkinReceipt
+		if err := json.Unmarshal(r.Outcome, &saved); err != nil {
+			return err
+		}
+		machine := strings.TrimPrefix(id, checkinPrefix)
+		b := q.contacts[machine]
+		if r.ID != id || r.Session == "" || saved.Ledger == "" ||
+			b.session != "" && (b.session != r.Session || b.ledger != saved.Ledger) {
+			return errors.New("core: inconsistent check-in binding")
+		}
+		b.session, b.ledger, b.round, b.retired = r.Session, saved.Ledger, r.Round, saved.Retired
+		q.contacts[machine] = b
+		return nil
+	})
+}
+
+func (b machineContact) admits(c contract.Checkin) bool {
+	if b.ledger != "" && b.ledger != c.Ledger {
+		return false
+	}
+	if b.session == c.Session {
+		return c.Round > b.round
+	}
+	return (b.session == "" || c.PreviousSession == b.session) &&
+		!slices.Contains(b.retired, c.Session) && !slices.Contains(b.previous, c.Session)
+}
+
+type roundArrival struct {
+	round uint64
+	at    time.Time
+}
+
+// The writer can be stalled on another proposal. A prospective round
+// protects custody from its first arrival only, including on timeout.
+func (q *Queue) noteRound(c contract.Checkin) time.Time {
+	q.contactMu.Lock()
+	defer q.contactMu.Unlock()
+	now := q.clock.Now()
+	b, ok := q.contacts[c.Machine]
+	if !ok || !b.admits(c) {
+		return now
+	}
+	if seen := b.seen[c.Session]; c.Round <= seen.round {
+		return seen.at
+	}
+	if b.seen == nil {
+		b.seen = make(map[string]roundArrival)
+	}
+	b.seen[c.Session] = roundArrival{c.Round, now}
+	b.arrived = now
+	q.contacts[c.Machine] = b
+	return now
+}
+
+// Recheck on the owner. A competing round or successor may have committed
+// since arrival. Keep retired sessions after the worker clears Previous.
+func (q *Queue) advanceRound(c contract.Checkin) (checkinReceipt, error) {
+	q.contactMu.Lock()
+	b := q.contacts[c.Machine]
+	q.contactMu.Unlock()
+	if !b.admits(c) {
+		return checkinReceipt{}, apiErr(409, contract.CodeMachineSessionConflict, "stale worker session or check-in round")
+	}
+	retired := b.retired
+	if b.round == 0 {
+		retired = slices.Clone(b.previous)
+	}
+	if b.session != "" && b.session != c.Session {
+		retired = append(slices.Clone(retired), b.session)
+	}
+	return checkinReceipt{Ledger: c.Ledger, Retired: retired}, nil
+}
+
+func (l *Leader) Checkin(ctx context.Context, request contract.Checkin) (contract.CheckinReply, error) {
+	if request.Machine == "" || request.Session == "" || request.Ledger == "" || request.Round == 0 {
+		return contract.CheckinReply{}, fieldErr(contract.CodeRequestInvalid, "checkin", "replicated check-in requires machine, session, ledger and round")
+	}
+	if err := ctx.Err(); err != nil {
+		return contract.CheckinReply{}, err
+	}
+	op, c, err := ownRequest(ctx, "checkin", request)
+	if err != nil {
+		return contract.CheckinReply{}, err
+	}
+	op.ID, op.Session, op.Round = checkinPrefix+c.Machine, c.Session, c.Round
+	q := l.q
+	arrived := q.noteRound(c)
+	var reply contract.CheckinReply
+	var saved checkinReceipt
+	var changed bool
+	result, err := l.commit(ctx, shared.Control, op, func(d decision) ([]byte, error) {
+		var err error
+		saved, err = q.advanceRound(c)
+		if err != nil {
+			return nil, err
+		}
+		changed, err = d.reconcileCheckin(c, q.clock.Now(), &reply)
+		if err != nil {
+			return nil, err
+		}
+		saved.ReleaseAcks, saved.DeletionAcks = reply.ReleaseAcks, reply.DeletionAcks
+		return json.Marshal(saved)
+	}, func() {
+		q.contactMu.Lock()
+		b := q.contacts[c.Machine]
+		if b.session != c.Session {
+			b.arrived = time.Time{}
+			b.seen = nil
+		}
+		b.session, b.ledger, b.previous = c.Session, c.Ledger, q.machines[c.Machine].rec.Previous
+		b.round, b.retired = c.Round, saved.Retired
+		q.contacts[c.Machine] = b
+		q.contactMu.Unlock()
+		q.publishCheckin(c, arrived, changed, &reply)
+	})
+	if errors.Is(err, store.ErrOperationConflict) {
+		return contract.CheckinReply{}, apiErr(409, contract.CodeMachineSessionConflict, "stale or conflicting worker round")
+	}
+	if err != nil {
+		return contract.CheckinReply{}, err
+	}
+	if result.Replayed {
+		if err := json.Unmarshal(result.Value, &saved); err != nil {
+			return contract.CheckinReply{}, err
+		}
+		reply.ReleaseAcks, reply.DeletionAcks = saved.ReleaseAcks, saved.DeletionAcks
+		reply.Period, reply.CustodyProofs = busyPeriod, true
+	}
+	reply.Binding = &contract.CheckinBinding{
+		Cluster: l.driver.Cluster(), Term: l.term, Machine: c.Machine, Ledger: c.Ledger,
+		Session: c.Session, Round: c.Round, Replayed: result.Replayed,
+	}
+	return reply, nil
+}
