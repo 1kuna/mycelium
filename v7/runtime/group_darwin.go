@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -335,7 +336,9 @@ func darwinJobProcesses(action, rawUID string) error {
 		if os.Geteuid() != 0 {
 			return syscall.EPERM
 		}
-		return resetDarwinUserDirs(uid)
+		return runDarwinRotationAction(45*time.Second, func(ctx context.Context) error {
+			return resetDarwinUserDirs(ctx, uid)
+		})
 	}
 	if action == "bootout" {
 		if os.Geteuid() != 0 {
@@ -347,7 +350,7 @@ func darwinJobProcesses(action, rawUID string) error {
 		if os.Geteuid() != 0 {
 			return syscall.EPERM
 		}
-		return maintainDarwinRotations()
+		return runDarwinRotationAction(45*time.Second, maintainDarwinRotations)
 	}
 	if action == "read" {
 		if os.Geteuid() != 0 {

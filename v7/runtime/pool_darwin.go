@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -444,6 +445,10 @@ func resetDarwinAccount(uid uint32) error {
 func darwinJobHelperAction(action string, uid uint32) error {
 	out, err := darwinSudo("", darwinJobHelper, childArg, "darwin-job-processes", action, strconv.FormatUint(uint64(uid), 10)).CombinedOutput()
 	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 124 {
+			return fmt.Errorf("%s plain macOS account: job helper exceeded its action deadline", action)
+		}
 		return fmt.Errorf("%s plain macOS account: %w: %s", action, err, strings.TrimSpace(string(out)))
 	}
 	return nil

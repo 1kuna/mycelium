@@ -340,12 +340,17 @@ and publishes the account roster. Keep one-use accounts from earlier workers
 outside the roster because retained workspaces may still grant them access.
 Use the same verified release for worker and helper.
 
-On an already provisioned worker, refresh the root helper from the verified
-release without draining the worker or changing the pool:
+On an already provisioned worker, drain offers, then refresh the root helper
+from an administrator session with access to the macOS scheduler policy files:
 
 ```sh
 sudo -n deploy/macos-job-pool.sh --refresh-helper RELEASE_BINARY
 ```
+
+The installer denies scheduling for two alternating account names per slot
+and any replacement already staged by an older helper. It leaves the roster
+and leases in place. The LaunchAgent's helper uses that installed policy
+without opening the scheduler files during rotation.
 
 A worker can check in while it retries removal of a released attempt tree.
 If the worker account lacks permission to remove slot-owned descendants, the
