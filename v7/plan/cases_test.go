@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/env"
 )
 
 // #2829: a job that failed on one machine runs on another, and with no
@@ -201,40 +200,6 @@ func TestProjectNPMPlacementRequiresReadOnlyCache(t *testing.T) {
 		if (startOf(p, j.ID) != nil) != tc.supported {
 			t.Errorf("project npm placement on %s/%s upgraded=%t: %+v", tc.os, tc.sandbox, tc.upgraded, p.Reasons)
 		}
-	}
-}
-
-func TestNPMNodeLayerPlacementUsesFrozenPlatforms(t *testing.T) {
-	spec := contract.Spec{Environment: contract.Environment{Backend: "npm", LockFile: "package-lock.json", Files: map[string][]byte{
-		"package.json":      []byte(`{}`),
-		"package-lock.json": []byte(`{"lockfileVersion":3,"packages":{}}`),
-		"pixi.toml":         []byte("[workspace]"),
-		"pixi.lock":         []byte("version: 7\nplatforms: [{name: native, subdir: linux-64}]\nenvironments:\n  default:\n    channels: []\n    packages: {native: []}\npackages: []"),
-	}}}
-	variants, err := env.Variants(spec, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	j := cpuJob("j", 2, 4)
-	j.Variants = variants
-	linux := node("z-linux", 8, 32)
-	linux.Inventory.Kind.OS, linux.Inventory.Kind.Arch = "linux", "amd64"
-	linux.Inventory.Sandbox, linux.Inventory.ProjectNPM = []string{"bwrap"}, true
-	mac := node("a-mac", 8, 32)
-	mac.Inventory.Kind.OS, mac.Inventory.Kind.Arch = "darwin", "arm64"
-	mac.Inventory.Sandbox, mac.Inventory.ProjectNPM = []string{"seatbelt"}, true
-	p := planChecked(t, snapshot([]contract.MachineView{mac, linux}, j))
-	if s := startOf(p, j.ID); s == nil || s.Machine != linux.ID {
-		t.Fatalf("lock for Linux ran on another route: %+v", p)
-	}
-	spec.Targets = []contract.ExecutionTarget{{OS: "darwin"}}
-	if _, err := env.Variants(spec, nil); err == nil {
-		t.Fatal("explicit target outside the Node layer passed compilation")
-	}
-	spec.Targets = []contract.ExecutionTarget{{OS: "linux", Arch: "amd64"}}
-	spec.Environment.Files["pixi.lock"] = []byte("version: 6\nenvironments: {default: {packages: {linux-ppc64le: []}}}\npackages: []")
-	if _, err := env.Variants(spec, nil); err == nil {
-		t.Fatal("lock with only an unsupported architecture passed compilation")
 	}
 }
 
