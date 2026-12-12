@@ -227,7 +227,7 @@ func checkJournalCrash(t *testing.T, mode string, now time.Time, crash int) {
 func TestJournalBackupWhileWriting(t *testing.T) {
 	now := time.Unix(1000, 0).UTC()
 	root := t.TempDir()
-	d := batchDB(t, filepath.Join(root, "source.db"), now)
+	d := batchDB(t, filepath.Join(t.TempDir(), "source.db"), now)
 	if _, err := d.w.Exec("INSERT INTO files(id,data) VALUES('large',zeroblob(4194304))"); err != nil {
 		t.Fatal(err)
 	}
@@ -237,8 +237,21 @@ func TestJournalBackupWhileWriting(t *testing.T) {
 		t.Fatal(err)
 	}
 	steps := 0
-	err := d.copySeed(t.Context(), "copy", path, func() error {
+	dir, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	err = d.copySeed(t.Context(), "copy", dir, func() error {
 		steps++
+		if steps == 1 && runtime.GOOS != "windows" {
+			if err := os.Rename(root, root+".moved"); err != nil {
+				return err
+			}
+			if err := os.Mkdir(root, 0700); err != nil {
+				return err
+			}
+		}
 		if steps > 8 {
 			return errors.New("backup restarted under continuous writes")
 		}
@@ -247,6 +260,14 @@ func TestJournalBackupWhileWriting(t *testing.T) {
 	})
 	if err != nil || steps < 2 {
 		t.Fatalf("copy interleaved with %d commits: %v", steps, err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Remove(root); err != nil {
+			t.Fatalf("backup wrote through exchanged parent: %v", err)
+		}
+		if err := os.Rename(root+".moved", root); err != nil {
+			t.Fatal(err)
+		}
 	}
 	seed, err := OpenSeed(path)
 	if err != nil {
