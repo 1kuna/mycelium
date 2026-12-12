@@ -473,8 +473,9 @@ func (r *launchMember) signal(sig syscall.Signal) error {
 	if r.cmd.ProcessState != nil {
 		return custodyError(errors.New("member group leader was already reaped"))
 	}
-	err := syscall.Kill(-r.cmd.Process.Pid, sig)
-	if err == syscall.ESRCH {
+	pgid := r.cmd.Process.Pid
+	err := syscall.Kill(-pgid, sig)
+	if err != nil && launchGroupGone(pgid, err) {
 		return nil
 	}
 	return err
