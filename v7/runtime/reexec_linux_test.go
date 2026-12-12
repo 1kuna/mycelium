@@ -22,6 +22,47 @@ type reexecFixture struct {
 	Zombie  int
 }
 
+// Main cannot finish saving until its detached child also gets TERM.
+// Neither process can time out and make a missed signal look successful.
+func TestXPUExplicitStopReachesDetachedChild(t *testing.T) {
+	s := spec(t, `
+exec perl -e 'use POSIX;
+	my $child;
+	$SIG{TERM}=sub {
+		waitpid($child, 0);
+		exit(-e "saved" ? 7 : 1)
+	};
+	$child=fork();
+	if ($child==0) {
+		POSIX::setsid() >= 0 or die "setsid: $!";
+		$SIG{TERM}=sub { open F, ">saved"; close F; exit };
+		open F, ">ready"; print F "$$"; close F;
+	}
+	sleep while 1;'`)
+	s.Devices = []contract.Device{{Platform: "xpu", Selector: "0"}}
+	p := start(t, New(Config{}), s)
+	var child []int
+	waitFor(t, "detached child ready", func() bool {
+		child = readPids(t, filepath.Join(s.Dirs.Work, "ready"))
+		return len(child) == 1
+	})
+	fd, err := unix.PidfdOpen(child[0], 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		// Unblock the fixture on a failed assertion, even if main already exited.
+		unix.PidfdSendSignal(fd, unix.SIGTERM, nil, 0)
+		unix.Close(fd)
+	})
+	if err := p.Terminate(); err != nil {
+		t.Fatal(err)
+	}
+	if exit := waitExitOf(t, p, 5*time.Second); exit.Code != 7 {
+		t.Fatalf("main did not observe the child saving: %+v", exit)
+	}
+}
+
 // The detached parent saves only after its child has also received TERM.
 // Waiting for just the first generation before signalling the next deadlocks.
 func TestDetachedXPUChildGetsTimeToExit(t *testing.T) {
