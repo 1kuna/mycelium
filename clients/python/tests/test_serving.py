@@ -50,6 +50,8 @@ def engine(origin):
         data = await request.json()
         job = os.environ["MYCE_JOB_ID"]
         text = data["messages"][0]["content"]
+        if text == "crash engine":
+            os._exit(1)
         if text == "interrupt":
             response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
             await response.prepare(request)
@@ -250,6 +252,21 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gateway.requested, 0)
         self.assertEqual((await chat("cold start"))[0], 200)
         self.assertEqual(gateway.requested, 1)
+
+        # The sole engine failed before the gateway restarted. The next
+        # chat must cold-start a replacement without an intervening resize.
+        failed = next(iter(gateway.live()))
+        self.assertEqual((await chat("crash engine"))[0], 503)
+        result = await asyncio.to_thread(client.wait, failed, timeout=30)
+        self.assertEqual(result["state"], "failed")
+        await runner.cleanup()
+        gateway, runner = await launch(crash=True)
+        status, reply = await chat("after failure")
+        self.assertEqual(status, 200)
+        self.assertNotEqual(reply["id"], failed)
+        self.assertEqual(reply["choices"][0]["message"]["content"], "after failure")
+        self.assertEqual(gateway.requested, 1)
+
         self.assertEqual(await scale(agents=40), (200, {"model": "demo", "replicas": 2, "slots": 40}))
         self.assertEqual((await scale(replicas=2))[0], 200)
         self.assertEqual((await scale(replicas=3))[1]["error"]["available"], 2)

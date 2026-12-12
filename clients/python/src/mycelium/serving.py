@@ -442,7 +442,9 @@ async def restore(client, args, token):
             job = await asyncio.to_thread(prepare, client, args.job, args.origin, args.cert, state.relay_key)
             recipe = hashlib.sha256(json.dumps([job, args.model, args.slots], sort_keys=True).encode()).hexdigest()
             await asyncio.to_thread(state.recover, client, recipe)
-            return Gateway(client, job, args.model, token, state, args.slots, args.startup_timeout)
+            gateway = Gateway(client, job, args.model, token, state, args.slots, args.startup_timeout)
+            await gateway.remove_finished()
+            return gateway
         except REQUEST_ERRORS as exc:
             if not Client._retryable(exc, "keyed"):
                 raise
