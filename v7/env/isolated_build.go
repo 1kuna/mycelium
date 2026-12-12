@@ -353,6 +353,11 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	environ["UV_NO_CONFIG"] = "true"
 	environ["GIT_CONFIG_NOSYSTEM"] = "1"
 	environ["GIT_TERMINAL_PROMPT"] = "0"
+	if runtime.GOOS == "linux" {
+		// Both trees live on the same private staging volume. Copying
+		// unpacked wheels again can exhaust it during installation.
+		environ["UV_LINK_MODE"] = "hardlink"
+	}
 	if runtime.GOOS == "darwin" {
 		if out, err := exec.CommandContext(ctx, "/usr/bin/xcode-select", "-p").Output(); err == nil {
 			dir := strings.TrimSpace(string(out))
@@ -401,6 +406,18 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			}
 		}
 		return marker{}, err
+	}
+	free, _, err := localfs.Usage(volume)
+	if err != nil {
+		return marker{}, err
+	}
+	used := staging - min(staging, free)
+	if runtime.GOOS == "linux" {
+		// Drop the cache's names after measuring staging. Verification
+		// must still reject every remaining hard link in the image.
+		if err := os.RemoveAll(filepath.Join(work, "downloads")); err != nil {
+			return marker{}, err
+		}
 	}
 	// Check names and file types before any privileged read of a build result.
 	if err = validateIsolatedTree(ctx, image); err == nil {
@@ -469,11 +486,6 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		}
 		return marker{}, c.recordDiskOverage(r.Key, staging, next, errIsolatedImageBudget)
 	}
-	free, _, err := localfs.Usage(volume)
-	if err != nil {
-		return marker{}, err
-	}
-	used := staging - min(staging, free)
 	if c.sweep != nil {
 		// Recheck physical room in case something outside the sweeper wrote
 		// to the volume. The verified copy is already covered by our hold.
