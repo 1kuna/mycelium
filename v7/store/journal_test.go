@@ -271,7 +271,9 @@ func TestJournalBackupWhileWriting(t *testing.T) {
 }
 
 func (j *Journal) backupSeed(ctx context.Context, path string, link func(string, string) error) (string, error) {
-	return j.publishSeed(ctx, path, link, (*os.Root).Rename)
+	return j.publishSeed(ctx, path, func(s seedStage, file string) error {
+		return link(filepath.Join(s.private.Name(), file), path)
+	}, captureSeed)
 }
 
 func backupSeed(t *testing.T, j *Journal) (string, string) {
@@ -571,16 +573,13 @@ func TestInterruptedExpiryCleanup(t *testing.T) {
 	if dir := os.Getenv("MYCE_TEST_EXPIRY_DIR"); dir != "" {
 		d := batchDB(t, filepath.Join(filepath.Dir(dir), "source.db"), now)
 		j := startJournal(t, d)
-		_, err := j.publishSeed(t.Context(), filepath.Join(dir, "seed.db"), func(from, to string) error {
-			if err := os.Link(from, to); err != nil {
+		_, err := j.publishSeed(t.Context(), filepath.Join(dir, "seed.db"), func(s seedStage, file string) error {
+			if err := linkSeed(s, file); err != nil {
 				return err
 			}
-			id, err := SeedPin(to)
-			if err != nil {
-				return err
-			}
-			return d.movePin(id, nil)
-		}, func(root *os.Root, name, captured string) error {
+			return d.movePin(s.id, nil)
+		}, func(s seedStage) error {
+			root, name := s.parent, filepath.Base(s.path)
 			// Exchange the leaf after the last check, then crash after capture.
 			if err := root.Remove(name); err != nil {
 				return err
@@ -588,11 +587,11 @@ func TestInterruptedExpiryCleanup(t *testing.T) {
 			if err := root.Link("live.db", name); err != nil {
 				return err
 			}
-			if err := root.Rename(name, captured); err != nil {
+			if err := captureSeed(s); err != nil {
 				return err
 			}
 			if os.Getenv("MYCE_TEST_RELINK") != "" {
-				if err := root.Link(captured, name); err != nil {
+				if err := linkSeed(s, "seed.db.expired"); err != nil {
 					return err
 				}
 			}
@@ -691,10 +690,10 @@ func TestExpiredLinkUsesRegisteredDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	if err := root.WriteFile("staged", []byte("expired"), 0600); err != nil {
+	if err := root.WriteFile("seed.db", []byte("expired"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := root.Link("staged", "seed"); err != nil {
+	if err := root.Link("seed.db", "seed"); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Rename(dir, dir+".moved"); err != nil {
@@ -707,7 +706,8 @@ func TestExpiredLinkUsesRegisteredDirectory(t *testing.T) {
 	if err := os.WriteFile(path, []byte("live"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := discardExpiredLink(root, "staged", "seed", (*os.Root).Rename); err != nil {
+	stage := seedStage{parent: root, private: root, path: path}
+	if err := stage.discardExpiredLink(captureSeed); err != nil {
 		t.Fatalf("cleanup lost the registered directory: %v", err)
 	}
 	if _, err := root.Stat("seed"); !errors.Is(err, os.ErrNotExist) {
@@ -1014,5 +1014,81 @@ func TestJournalRetiresOnlyAcknowledgedHistory(t *testing.T) {
 	}
 	if _, err := d.Write(func(tx *Tx) error { return tx.Put(Settings, "after", true) }); err != nil || len(tableRows(t, d, "migration_journal")) != 0 {
 		t.Fatalf("journal kept growing after stop: %v", err)
+	}
+}
+
+func TestPublicationRequiresCleanupRegistration(t *testing.T) {
+	root := t.TempDir()
+	d := batchDB(t, filepath.Join(root, "source.db"), time.Unix(1000, 0))
+	j := startJournal(t, d)
+	path := filepath.Join(root, "copy.db")
+	if _, err := d.w.Exec(`CREATE TEMP TRIGGER fail_cleanup BEFORE INSERT ON migration_cleanup
+		BEGIN SELECT RAISE(ABORT, 'registration failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := j.BackupSeed(t.Context(), path); !errors.Is(err, errSeedCleanup) {
+		t.Fatalf("published without recovery inventory: %v", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed registration left public file: %v", err)
+	}
+	if files, err := filepath.Glob(filepath.Join(root, ".queue-seed-*")); err != nil || len(files) != 0 {
+		t.Fatalf("failed registration stranded staging: %v %v", files, err)
+	}
+	if _, err := d.w.Exec("DROP TRIGGER fail_cleanup"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := j.BackupSeed(t.Context(), path); err != nil {
+		t.Fatalf("registration failure blocked retry: %v", err)
+	}
+}
+
+func TestExpiryPinsPrivateDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows denies directory movement during publication")
+	}
+	dir := t.TempDir()
+	d := batchDB(t, filepath.Join(dir, "source.db"), time.Unix(1000, 0))
+	j := startJournal(t, d)
+	path := filepath.Join(dir, "copy.db")
+	var moved, substitute string
+	_, err := j.publishSeed(t.Context(), path, func(s seedStage, file string) error {
+		moved, substitute = s.private.Name()+".original", s.private.Name()
+		if err := os.Rename(substitute, moved); err != nil {
+			return err
+		}
+		if err := os.Mkdir(substitute, 0700); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(substitute, file), []byte("foreign"), 0600); err != nil {
+			return err
+		}
+		if err := linkSeed(s, file); err != nil {
+			return err
+		}
+		if pin, err := SeedPin(path); err != nil || pin != s.id {
+			t.Fatalf("published substitute: %q %v", pin, err)
+		}
+		return d.movePin(s.id, nil)
+	}, func(s seedStage) error {
+		if err := s.parent.Remove("copy.db"); err != nil {
+			return err
+		}
+		if err := s.parent.WriteFile("copy.db", []byte("replacement"), 0600); err != nil {
+			return err
+		}
+		return captureSeed(s)
+	})
+	if !errors.Is(err, errPublicationExpired) || errors.Is(err, errSeedCleanup) {
+		t.Fatalf("failed cleanup through pinned roots: %v", err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "replacement" {
+		t.Fatalf("lost replacement after staging moved: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(substitute, "seed.db")); err != nil || string(data) != "foreign" {
+		t.Fatalf("disturbed substitute: %v", err)
+	}
+	if files, err := os.ReadDir(moved); err != nil || len(files) != 0 {
+		t.Fatalf("left private files in moved staging: %v %v", files, err)
 	}
 }

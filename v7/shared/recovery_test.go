@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -241,11 +242,11 @@ func TestInterruptedReseed(t *testing.T) {
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("torn log became visible: %v", err)
 	}
-	files, err := filepath.Glob(filepath.Join(dir, ".raft-*", "raft.db"))
-	if err != nil || len(files) != 1 {
-		t.Fatalf("missing interrupted log: %v %v", files, err)
+	// Hold the torn inode independently while retry reclaims both private names.
+	torn := filepath.Join(dir, "torn.db")
+	if err := os.Link(path+".witness", torn); err != nil {
+		t.Fatal(err)
 	}
-	torn := files[0]
 	original, err := os.Stat(torn)
 	if err != nil {
 		t.Fatal(err)
@@ -284,6 +285,126 @@ func TestInterruptedReseed(t *testing.T) {
 		t.Fatalf("complete generation failed rejoin: boot %d, probing %v", peer.node.boot, peer.node.rejoining)
 	}
 	checkQueueCopy(t, peer.node, op)
+}
+
+func TestBootstrapSyncCrash(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory fsync is Unix-specific")
+	}
+	const crash = 42
+	id := testReplicaID(1)
+	conf := pb.ConfState{Voters: []uint64{1, 2, 3}}
+	if path := os.Getenv("MYCE_TEST_LOG_SYNC"); path != "" {
+		step := 0
+		err := bootstrap(path, id, conf, func(f *os.File) error {
+			step++
+			info, err := f.Stat()
+			if err != nil || info.IsDir() != (step > 1) {
+				t.Fatalf("unexpected sync %d: %v", step, err)
+			}
+			if err := f.Sync(); err != nil {
+				return err
+			}
+			if fmt.Sprint(step) == os.Getenv("MYCE_TEST_LOG_STEP") {
+				os.Exit(crash)
+			}
+			return nil
+		})
+		t.Fatalf("missed sync boundary: %v", err)
+	}
+	for step := 1; step <= 3; step++ {
+		path := filepath.Join(t.TempDir(), "raft.db")
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestBootstrapSyncCrash$")
+		cmd.Env = append(os.Environ(), "MYCE_TEST_LOG_SYNC="+path, fmt.Sprintf("MYCE_TEST_LOG_STEP=%d", step))
+		out, err := cmd.CombinedOutput()
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != crash {
+			t.Fatalf("missed sync %d: %v %s", step, err, out)
+		}
+		pending, err := filepath.Glob(path + ".pending-*")
+		if err != nil || (len(pending) == 1) != (step < 3) {
+			t.Fatalf("wrong staging at sync %d: %v %v", step, pending, err)
+		}
+		for suffix, present := range map[string]bool{"": step > 1, ".witness": step < 3} {
+			if _, err := os.Stat(path + suffix); (present && err != nil) || (!present && !errors.Is(err, os.ErrNotExist)) {
+				t.Fatalf("wrong publication at sync %d for %q: %v", step, suffix, err)
+			}
+		}
+		err = Bootstrap(path, id, conf)
+		if (step == 1 && err != nil) || (step > 1 && !errors.Is(err, os.ErrExist)) {
+			t.Fatalf("retry at sync %d: %v", step, err)
+		}
+		for _, file := range append(pending, path+".witness") {
+			if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("staging survived retry: %v", err)
+			}
+		}
+		log, err := openLog(path, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := log.db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestBootstrapParentSwap(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows may deny directory movement")
+	}
+	dir := filepath.Join(t.TempDir(), "voter")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "raft.db")
+	id := testReplicaID(1)
+	conf := pb.ConfState{Voters: []uint64{1, 2, 3}}
+	err = bootstrap(path, id, conf, func(f *os.File) error {
+		info, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			if !os.SameFile(info, original) {
+				t.Fatal("synced replacement directory")
+			}
+			return f.Sync()
+		}
+		if err := os.Rename(dir, dir+".moved"); err != nil {
+			return err
+		}
+		if err := os.Mkdir(dir, 0700); err != nil {
+			return err
+		}
+		return f.Sync()
+	})
+	if err != nil {
+		t.Fatalf("lost pinned directory: %v", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("published into replacement directory: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir+".moved", "raft.db")); err != nil {
+		t.Fatalf("lost original publication: %v", err)
+	}
+	for _, suffix := range []string{".pending-foreign", ".witness"} {
+		if err := os.WriteFile(path+suffix, []byte("foreign"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Bootstrap(path, id, conf); !errors.Is(err, ErrInvalidBootstrap) {
+		t.Fatalf("reclaimed unrelated files: %v", err)
+	}
+	for _, suffix := range []string{".pending-foreign", ".witness"} {
+		if data, err := os.ReadFile(path + suffix); err != nil || string(data) != "foreign" {
+			t.Fatalf("lost foreign file: %v", err)
+		}
+	}
 }
 
 func TestQueueRejectsForeignBootstrap(t *testing.T) {
