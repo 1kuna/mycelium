@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -50,15 +49,12 @@ func darwinPool() (*darwinJobPool, error) {
 	if !darwinPlainJobs() {
 		return nil, nil
 	}
-	roster, err := os.Lstat(darwinRoster)
+	uids, err := readDarwinRoster(darwinRoster)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
-	}
-	if !roster.Mode().IsRegular() || roster.Mode().Perm()&022 != 0 || roster.Sys().(*syscall.Stat_t).Uid != 0 {
-		return nil, errors.New("plain macOS job pool roster must be owned by root")
 	}
 	dir, err := os.Lstat(darwinLeases)
 	if err != nil {
@@ -67,11 +63,22 @@ func darwinPool() (*darwinJobPool, error) {
 	if !dir.IsDir() || dir.Mode().Perm() != 0700 || dir.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
 		return nil, errors.New("plain macOS job lease directory must be private to the worker")
 	}
-	raw, err := os.ReadFile(darwinRoster)
+	return &darwinJobPool{dir: darwinLeases, uids: uids}, nil
+}
+
+func readDarwinRoster(path string) ([]uint32, error) {
+	roster, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
 	}
-	pool := &darwinJobPool{dir: darwinLeases}
+	if !roster.Mode().IsRegular() || roster.Mode().Perm()&022 != 0 || roster.Sys().(*syscall.Stat_t).Uid != 0 {
+		return nil, errors.New("plain macOS job pool roster must be owned by root")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var uids []uint32
 	seen := map[uint32]bool{}
 	for _, line := range strings.Fields(string(raw)) {
 		uid, err := parseDarwinJobUID(line)
@@ -79,12 +86,12 @@ func darwinPool() (*darwinJobPool, error) {
 			return nil, errors.New("invalid or duplicate UID in the plain macOS job pool")
 		}
 		seen[uid] = true
-		pool.uids = append(pool.uids, uid)
+		uids = append(uids, uid)
 	}
-	if len(pool.uids) == 0 {
+	if len(uids) == 0 {
 		return nil, errors.New("plain macOS job pool roster is empty")
 	}
-	return pool, nil
+	return uids, nil
 }
 
 func (r *Runner) DarwinJobSlots() (int, []contract.AttemptRef) {
@@ -122,6 +129,9 @@ func (r *Runner) RepairDarwinJobSlots() error {
 		return err
 	}
 	var failures error
+	if _, err := os.Stat(darwinRotationLedgerPath); !errors.Is(err, os.ErrNotExist) {
+		failures = darwinJobHelperAction("maintain", pool.uids[0])
+	}
 	for _, uid := range pool.uids {
 		err := pool.tryLease(uid, func(path string, previous darwinJobLease) error {
 			if previous.Key != "" {
@@ -134,8 +144,7 @@ func (r *Runner) RepairDarwinJobSlots() error {
 			if !darwinJobUnavailable(path) {
 				return nil
 			}
-			_, err := readyDarwinJob(path, uid)
-			return err
+			return setDarwinJobAvailability(path, resetDarwinAccount(uid))
 		})
 		if errors.Is(err, unix.EWOULDBLOCK) {
 			continue
@@ -401,7 +410,9 @@ func darwinFenceAttempt(root string) error {
 // its workspace intact but prevent the next user of this UID traversing it.
 func resetDarwinJob(uid uint32, lease darwinJobLease) error {
 	if err := darwinJobIdle(uid); err != nil {
-		return err
+		if stopErr := darwinJobHelperAction("bootout", uid); stopErr != nil {
+			return errors.Join(err, stopErr)
+		}
 	}
 	if err := darwinFenceAttempt(lease.Root); err != nil {
 		return err
@@ -415,64 +426,20 @@ func resetDarwinJob(uid uint32, lease darwinJobLease) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	out, err := darwinSudo("", darwinJobHelper, childArg, "darwin-job-processes", "reset", strconv.FormatUint(uint64(uid), 10)).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("reset plain macOS account directories: %w: %s", err, strings.TrimSpace(string(out)))
+	return resetDarwinAccount(uid)
+}
+
+func resetDarwinAccount(uid uint32) error {
+	if err := darwinJobHelperAction("reset", uid); err != nil {
+		return err
 	}
 	return darwinJobIdle(uid)
 }
 
-// Programs using confstr instead of TMPDIR can leave UID-specific files in
-// Darwin's per-user temp and cache directories. Preserve the directories
-// themselves so the OS keeps their mode and other metadata.
-func resetDarwinUserDirs(uid uint32) error {
-	u, err := darwinJobAccount(uid)
+func darwinJobHelperAction(action string, uid uint32) error {
+	out, err := darwinSudo("", darwinJobHelper, childArg, "darwin-job-processes", action, strconv.FormatUint(uint64(uid), 10)).CombinedOutput()
 	if err != nil {
-		return err
-	}
-	if err := darwinJobIdle(uid); err != nil {
-		return err
-	}
-	bootout := exec.Command("/bin/launchctl", "bootout", "user/"+u.Uid)
-	bootout.Env = []string{}
-	if err := bootout.Run(); err != nil {
-		return fmt.Errorf("reset plain macOS account bootstrap domain: %w", err)
-	}
-	for _, name := range []string{"DARWIN_USER_DIR", "DARWIN_USER_TEMP_DIR", "DARWIN_USER_CACHE_DIR"} {
-		raw, err := darwinSudo("#"+u.Uid, "/usr/bin/getconf", name).Output()
-		if err != nil {
-			return err
-		}
-		dir := canonical(strings.TrimSpace(string(raw)))
-		relative, err := filepath.Rel("/private/var/folders", dir)
-		if err != nil || !within("/private/var/folders", dir) || len(strings.Split(relative, "/")) != 3 {
-			return errors.New("unexpected Darwin per-user directory")
-		}
-		info, err := os.Lstat(dir)
-		if err != nil {
-			return err
-		}
-		if !info.IsDir() || info.Sys().(*syscall.Stat_t).Uid != uid {
-			return errors.New("unexpected ownership of Darwin per-user directory")
-		}
-		if err := darwinJobIdle(uid); err != nil {
-			return err
-		}
-		root, err := os.OpenRoot(dir)
-		if err != nil {
-			return err
-		}
-		entries, err := os.ReadDir(dir)
-		for _, entry := range entries {
-			if err != nil {
-				break
-			}
-			err = root.RemoveAll(entry.Name())
-		}
-		root.Close()
-		if err != nil {
-			return err
-		}
+		return fmt.Errorf("%s plain macOS account: %w: %s", action, err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }

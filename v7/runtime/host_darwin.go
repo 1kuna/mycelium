@@ -94,6 +94,14 @@ func darwinACLCannotGrant(path string, info os.FileInfo) bool {
 	return C.myce_acl_cannot_grant(name, C.dev_t(st.Dev), C.ino_t(st.Ino), C.mode_t(st.Mode), C.uid_t(st.Uid)) != 0
 }
 
+func darwinProcessPath(pid int) string {
+	var name [C.PROC_PIDPATHINFO_MAXSIZE]C.char
+	if C.proc_pidpath(C.int(pid), unsafe.Pointer(&name[0]), C.uint(len(name))) <= 0 {
+		return ""
+	}
+	return C.GoString(&name[0])
+}
+
 func mountEnvironment([]string) error {
 	return fmt.Errorf("runtime: environment overlays require Linux")
 }

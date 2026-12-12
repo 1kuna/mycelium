@@ -363,13 +363,26 @@ and restores plain-job offers when it passes. A job-specific refusal only
 withholds that job's route until the same check passes. Confirm a fresh
 inventory without the fault before qualifying plain jobs again.
 
-The worker proves the UID has no processes, revokes its grant to the attempt
-directory, and wipes its managed home, temp and Darwin per-user cache before
-returning the account to the pool. The worker may still collect files in the
-retired attempt's working directory. A cleanup failure keeps the account
-leased, withholds it from placement, and names the error in the worker log.
-Maintenance tries to return uncleared accounts once their tree is gone.
-Drain the worker before changing the roster.
+The worker proves the attempt's processes have exited, revokes its grant to
+the attempt directory, and wipes its home, temp and Darwin per-user caches.
+The helper tears down the UID's launchd domain and allows up to ten seconds
+for known system helpers to exit. Unrecognized processes keep the slot
+quarantined. The worker can still collect the attempt's retained outputs.
+
+When macOS prevents removing protected LaunchServices or Metal cache state,
+the helper fences the directory and replaces the slot with a fresh locked
+UID. Keep the root-owned `job-retirements` ledger with the roster across
+upgrades and restore them together. Retired UIDs stay reserved. Machine
+inventory reports their count, measured bytes and the number of directories
+whose size macOS withheld. Retained data already counts against filesystem
+free space. Rotation stops at 1,000 retired UIDs, when another rotation would
+exceed 1 GiB of measurable residue, or at the 40 GiB free-space floor. The
+worker retries protected cleanup during maintenance after a reboot.
+
+Refresh the verified root helper before upgrading the worker. Its `reset`,
+`bootout`, and `maintain` operations use the existing root helper rule in
+sudoers. The worker runs the ordinary lease repair at startup and in disk
+maintenance. Drain before manually changing the roster.
 
 The worker's credential stays in its private installation. Job accounts can
 traverse the paths they need and use their attempt files and prepared

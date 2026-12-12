@@ -339,7 +339,7 @@ func short(r *route) string {
 	case m.cpu+1e-9 < r.cores:
 		return fmt.Sprintf("cores: needs %.1f, %.1f free", r.cores, max(0, m.cpu))
 	case r.jobSlot && m.jobSlots < 1:
-		return "plain macOS job accounts are in use or awaiting cleanup"
+		return cmp.Or(m.v.Inventory.DarwinJobRetirement.Fault, "plain macOS job accounts are in use or awaiting cleanup")
 	case slices.ContainsFunc(m.holders, func(h *holder) bool { return h.wholeHost || r.wholeHost }):
 		return "exclusive use of the host"
 	case r.width > 0:

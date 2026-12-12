@@ -579,7 +579,8 @@ func (w *worker) cycle(ctx context.Context) {
 	// A launch or build can withdraw its capability while an older snapshot is in flight.
 	if c.Inventory != nil && c.Inventory.IsolatedEnvironmentBuilds == w.inventory.IsolatedEnvironmentBuilds &&
 		c.Inventory.DarwinPlainJobFault == w.inventory.DarwinPlainJobFault &&
-		maps.Equal(c.Inventory.DarwinPreflightPassed, w.inventory.DarwinPreflightPassed) {
+		maps.Equal(c.Inventory.DarwinPreflightPassed, w.inventory.DarwinPreflightPassed) &&
+		c.Inventory.DarwinJobRetirement == w.inventory.DarwinJobRetirement {
 		w.sentInv = true
 	}
 	// The queue holds the adopted attempts under this session now. Stop
@@ -922,6 +923,11 @@ func (w *worker) checkin() contract.Checkin {
 	}); ok {
 		plainRefusal, inv.DarwinPreflightPassed = runner.DarwinPlainJobPreflight()
 	}
+	if runner, ok := w.cfg.Runner.(interface {
+		DarwinJobRetirement() contract.DarwinJobRetirement
+	}); ok {
+		inv.DarwinJobRetirement = runner.DarwinJobRetirement()
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if !maps.Equal(w.inventory.DarwinPreflightPassed, inv.DarwinPreflightPassed) {
@@ -932,6 +938,9 @@ func (w *worker) checkin() contract.Checkin {
 	}
 	if w.inventory.DarwinJobSlots != inv.DarwinJobSlots {
 		w.inventory.DarwinJobSlots, w.sentInv = inv.DarwinJobSlots, false
+	}
+	if w.inventory.DarwinJobRetirement != inv.DarwinJobRetirement {
+		w.inventory.DarwinJobRetirement, w.sentInv = inv.DarwinJobRetirement, false
 	}
 	if ready := w.wheelImagesReadyLocked(); w.inventory.WheelImages != ready {
 		w.inventory.WheelImages, w.sentInv = ready, false
@@ -1168,6 +1177,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
 	inv.DarwinPlainJobFault = w.inventory.DarwinPlainJobFault
 	inv.DarwinPreflightPassed = w.inventory.DarwinPreflightPassed
+	inv.DarwinJobRetirement = w.inventory.DarwinJobRetirement
 	inv.WheelImages = w.inventory.WheelImages
 	inv.IsolatedEnvironmentBuilds = w.inventory.IsolatedEnvironmentBuilds
 	inv.ProjectNPM = true

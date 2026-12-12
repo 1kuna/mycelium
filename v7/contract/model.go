@@ -64,9 +64,19 @@ type Inventory struct {
 	IsolatedEnvironmentBuilds string `json:"isolated_environment_builds,omitempty"` // ready, or the reason this worker cannot retain isolated builds
 	ProjectNPM                bool   `json:"project_npm,omitempty"`                 // worker supports the current locked npm cache and project links
 
-	DarwinJobSlots        int               `json:"darwin_job_slots,omitempty"`       // provisioned plain-job accounts
-	DarwinPlainJobFault   string            `json:"darwin_plain_job_fault,omitempty"` // an unsafe host-wide traversal grant
-	DarwinPreflightPassed map[string]uint64 `json:"darwin_preflight_passed,omitempty"`
+	DarwinJobSlots        int                 `json:"darwin_job_slots,omitempty"`       // provisioned plain-job accounts
+	DarwinPlainJobFault   string              `json:"darwin_plain_job_fault,omitempty"` // an unsafe host-wide traversal grant
+	DarwinPreflightPassed map[string]uint64   `json:"darwin_preflight_passed,omitempty"`
+	DarwinJobRetirement   DarwinJobRetirement `json:"darwin_job_retirement,omitzero"`
+}
+
+// DarwinJobRetirement describes permanently retired slot UIDs and what
+// remains in their protected storage. Free disk already includes its use.
+type DarwinJobRetirement struct {
+	Retired    int    `json:"retired"`
+	KnownBytes uint64 `json:"known_bytes"`
+	Unmeasured int    `json:"unmeasured"`
+	Fault      string `json:"fault,omitempty"`
 }
 
 // PreflightPassed reports a fresh pass of the same check that refused a launch.
