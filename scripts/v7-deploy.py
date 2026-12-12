@@ -118,8 +118,8 @@ def check_windows(commit, packages, out):
                           '--commit', commit, '--limit', '1', '--json', 'databaseId'))
     if not runs:
         raise ValueError(f'no main-quick run for {commit}')
-    evidence = json.loads(run(*gh, 'view', str(runs[0]['databaseId']), '--json', 'headSha,jobs'))
-    if evidence['headSha'] != commit or not any(
+    evidence = json.loads(run(*gh, 'view', str(runs[0]['databaseId']), '--json', 'headSha,conclusion,jobs'))
+    if evidence['headSha'] != commit or evidence.get('conclusion') != 'success' or not any(
             job['name'] == 'windows-commands' and job['conclusion'] == 'success' for job in evidence['jobs']):
         raise ValueError(f'no passing windows-commands check for {commit}')
     print(f'windows: ./v7/cmd passed in main-quick run {runs[0]["databaseId"]}', file=out)
@@ -141,11 +141,12 @@ def check_release(previous: str, commit: str, log: Path) -> list[str]:
         gate('darwin', 'release', *packages['darwin'])
         if packages['linux']:
             selection = Path(tmp) / 'release.tsv'
-            selection.write_text(''.join(f'@release-linux\t{package}\n' for package in packages['linux']))
+            selection.write_text(''.join(f'@release-linux\t{package}\t{",".join(files)}\n'
+                                         for package, files in packages['linux'].items()))
             gate('linux', 'quick', '--selection', str(selection))
         if packages['windows']:
             check_windows(commit, packages['windows'], out)
-    return sorted(set(packages['darwin'] + packages['linux'] + packages['windows']))
+    return sorted(set(packages['darwin'] + packages['windows']).union(packages['linux']))
 
 
 def fresh_workers(snapshot):

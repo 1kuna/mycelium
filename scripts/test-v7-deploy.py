@@ -49,7 +49,7 @@ esac
                                       status=Mock(return_value={"queue_release": "old"}), run=DEFAULT)
                 with fake as calls, patch.dict(os.environ, env), contextlib.redirect_stderr(io.StringIO()):
                     calls["run"].return_value = json.dumps(
-                        {"darwin": ["./v7/plan"], "linux": [], "windows": [], "no_tests": []})
+                        {"darwin": ["./v7/plan"], "linux": {}, "windows": [], "no_tests": []})
                     with self.assertRaisesRegex(ValueError, "release checks failed"):
                         deploy.deploy({"ledger": tmp, "publisher_url": "https://example.test"}, 1)
                     calls["publish"].assert_not_called()
@@ -73,14 +73,28 @@ esac
                                    text=True, capture_output=True)
             self.assertEqual(proof.returncode, expected, proof.stderr)
 
+    def test_common_pass_cannot_substitute_for_linux_test(self):
+        parser = Path(__file__).with_name("gate-test-output.py")
+        package = {"Action": "pass", "Package": "mycelium/v7/probe"}
+        for linux, common, expected in (("skip", "pass", 1), ("pass", "pass", 0), ("pass", "fail", 1)):
+            events = [dict(package, Test="TestFloor", Action=common),
+                      dict(package, Test="TestLinuxPressureNotification", Action=linux), package]
+            proof = subprocess.run([sys.executable, parser, "./v7/probe", "--linux-files", "host_linux_test.go"],
+                                   input="".join(json.dumps(e) + "\n" for e in events),
+                                   text=True, capture_output=True)
+            self.assertEqual(proof.returncode, expected, proof.stderr)
+            if linux == "skip":
+                self.assertIn("Linux-only files host_linux_test.go", proof.stderr)
+
     def test_linux_packages_require_a_successful_linux_gate(self):
-        selection = {"darwin": [], "linux": ["./v7/wsl"], "windows": [], "no_tests": ["./v7/localfs"]}
+        selection = {"darwin": [], "linux": {"./v7/wsl": ["server_linux_test.go"]},
+                     "windows": [], "no_tests": ["./v7/localfs"]}
         calls = []
 
         def gate(argv, **kwargs):
             calls.append((argv[2], kwargs["env"]["MYCE_GATE"]))
             if argv[2] == "quick":
-                self.assertEqual(Path(argv[-1]).read_text(), "@release-linux\t./v7/wsl\n")
+                self.assertEqual(Path(argv[-1]).read_text(), "@release-linux\t./v7/wsl\tserver_linux_test.go\n")
                 return Mock(returncode=125)
             return Mock(returncode=0)
 
@@ -92,11 +106,13 @@ esac
             self.assertIn("./v7/localfs: no test files", log.read_text())
             self.assertEqual(calls, [("release", "native"), ("quick", "linux")])
 
-    def test_windows_evidence_must_match_commit_and_successful_job(self):
-        for head, result in (("other", "success"), ("commit", "skipped"), ("commit", "success")):
-            evidence = {"headSha": head, "jobs": [{"name": "windows-commands", "conclusion": result}]}
+    def test_windows_evidence_requires_matching_commit_successful_workflow_and_job(self):
+        for head, workflow, result in (("other", "success", "success"), ("commit", "cancelled", "success"),
+                                      ("commit", "success", "skipped"), ("commit", "success", "success")):
+            evidence = {"headSha": head, "conclusion": workflow,
+                        "jobs": [{"name": "windows-commands", "conclusion": result}]}
             with patch.object(deploy, "run", side_effect=['[{"databaseId": 7}]', json.dumps(evidence)]):
-                if head == "commit" and result == "success":
+                if head == "commit" and workflow == result == "success":
                     deploy.check_windows("commit", ["./v7/cmd"], io.StringIO())
                 else:
                     with self.assertRaisesRegex(ValueError, "no passing"):

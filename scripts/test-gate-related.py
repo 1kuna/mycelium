@@ -48,7 +48,7 @@ class SelectorTests(unittest.TestCase):
             git.return_value.returncode = 0
             selected = selector.release_packages("v7.0.1-g123456789")
             self.assertEqual(selected["darwin"], ["./skills", "./v7/api", "./v7/cli"])
-            self.assertEqual(selected["linux"], [])
+            self.assertEqual(selected["linux"], {})
 
     def test_release_routes_linux_tests_and_lists_truly_testless_packages(self):
         common = ["mycelium/v7/localfs", "mycelium/v7/winaccount", "mycelium/v7/contract/pinned", "mycelium/v7/cmd"]
@@ -64,7 +64,8 @@ class SelectorTests(unittest.TestCase):
                 selected = selector.release_packages(version)
                 self.assertEqual([c.kwargs["env"]["GOOS"] for c in calls.call_args_list[:2]], ["darwin", "linux"])
                 self.assertEqual(selected["darwin"], ["./v7/runtime"])
-                self.assertEqual(selected["linux"], ["./v7/runtime", "./v7/wsl"])
+                self.assertEqual(selected["linux"], {"./v7/runtime": ["env_linux_test.go"],
+                                                     "./v7/wsl": ["server_linux_test.go"]})
                 self.assertEqual(selected["windows"], ["./v7/cmd"])
                 self.assertEqual(selected["no_tests"], ["./v7/contract/pinned", "./v7/localfs", "./v7/winaccount"])
 

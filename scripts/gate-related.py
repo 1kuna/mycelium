@@ -51,13 +51,13 @@ def release_packages(version: str):
             ["git", "cat-file", "-e", commit + "^{commit}"], capture_output=True).returncode == 0:
         paths = output("git", "diff", "--name-only", "--no-renames", commit, "HEAD")
         changed = affected_packages(set(paths), changed)
-    selected = {"darwin": [], "linux": [], "windows": [], "no_tests": []}
+    selected = {"darwin": [], "linux": {}, "windows": [], "no_tests": []}
     for name in sorted(changed):
         local, remote = darwin.get(name, set()), linux.get(name, set())
         if local:
             selected["darwin"].append("./" + name)
         if remote - local:
-            selected["linux"].append("./" + name)
+            selected["linux"]["./" + name] = sorted(remote - local)
         if not local and not remote:
             if not any(pathlib.Path(name).glob("*_test.go")):
                 selected["no_tests"].append("./" + name)
