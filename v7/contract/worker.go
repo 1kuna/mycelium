@@ -249,7 +249,9 @@ const (
 	BuildDiagnosticSandbox      = "build_sandbox_unavailable"
 	BuildDiagnosticStaging      = "build_staging_unavailable"
 	BuildDiagnosticIntegrity    = "build_image_verification_failed"
-	BuildDiagnosticUnknown      = "build_failure_unknown"
+	BuildDiagnosticLockTimeout  = "build_lock_timeout"
+	BuildDiagnosticInstaller    = "installer_exit"
+	BuildDiagnosticSetup        = "build_setup_failed"
 	BuildDiagnosticLockVersion  = "lock_newer_than_worker_tool"
 	BuildDiagnosticTimeout      = "build_timed_out"
 )
@@ -269,6 +271,10 @@ func BuildDiagnosticReason(code string) string {
 		return "the environment build ran out of disk space"
 	case BuildDiagnosticGit:
 		return "the installer could not fetch a locked Git dependency"
+	case BuildDiagnosticLockTimeout:
+		return "the installer timed out waiting for a cache lock"
+	case BuildDiagnosticInstaller:
+		return "the environment installer exited unsuccessfully"
 	case BuildDiagnosticSandbox:
 		return "the worker could not start the isolated build sandbox"
 	case BuildDiagnosticStaging:
@@ -280,7 +286,7 @@ func BuildDiagnosticReason(code string) string {
 	case BuildDiagnosticTimeout:
 		return "the environment build exceeded its two-hour limit"
 	default:
-		return "the environment build failed for an unknown reason"
+		return "the worker could not complete environment setup"
 	}
 }
 

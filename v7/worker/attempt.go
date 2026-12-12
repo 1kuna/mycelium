@@ -1321,10 +1321,13 @@ func environmentFailure(cause *contract.Cause, err error) *contract.Cause {
 	}
 	cause.Operation, cause.Code = "environment", contract.CauseEnvironmentBuildFailed
 	if cause.DetailCode == "" {
-		cause.DetailCode = contract.BuildDiagnosticUnknown
+		cause.DetailCode = contract.BuildDiagnosticSetup
 	}
 	if cause.DetailCode != contract.BuildDiagnosticLockVersion || cause.Reason == "" {
 		cause.Reason = contract.BuildDiagnosticReason(cause.DetailCode)
+	}
+	if evidence := env.InstallerEvidence(err); evidence != "" {
+		cause.Reason += " (" + evidence + ")"
 	}
 	return cause
 }

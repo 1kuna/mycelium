@@ -1039,7 +1039,11 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 	}
 	reading, _ := p.Reading()
 	if exit.Code != 0 || exit.Signaled || exit.DiskFull || exit.OOM {
-		return reading, &buildStepExit{exit}
+		failure := &buildStepExit{exit: exit}
+		if output, ok := spec.Logs.(*installerOutput); ok {
+			failure.tail = output.publicTail()
+		}
+		return reading, failure
 	}
 	return reading, nil
 }
@@ -1063,7 +1067,10 @@ func stopBuildStep(ctx context.Context, p contract.Process, done <-chan contract
 	}
 }
 
-type buildStepExit struct{ exit contract.Exit }
+type buildStepExit struct {
+	exit contract.Exit
+	tail string
+}
 
 func (e *buildStepExit) Error() string { return fmt.Sprintf("exit %d", e.exit.Code) }
 

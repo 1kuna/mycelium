@@ -116,10 +116,10 @@ an eligible isolated route for the same variant. If the isolated staging or
 sandbox fails, the worker reports the reason, withdraws isolated build
 support until restart, and the queue can use ordinary preparation without
 charging the job a retry. An installer failure follows the normal build
-retry policy. Status and the worker log report a fixed diagnostic with a
-stable code, such as `hash_mismatch` or `git_fetch_failed`. The local worker
-log also records bounded sandbox setup errors. The worker discards raw
-installer output after classification.
+retry policy. Status and the worker log report a stable code, such as
+`hash_mismatch` or `git_fetch_failed`. When multiple packages share a Git
+repository, uv can wait for its checkout lock up to the environment build
+limit. A lock timeout reports `build_lock_timeout`.
 
 If a Linux worker cannot create a launch view for an authored wheel lock
 or isolated image, the attempt uses a writable copy inside the masked
@@ -190,9 +190,11 @@ workers build environments for waiting jobs ahead of time.
 A worker-side build failure can retry on another eligible worker. Status and
 history report the build finding, including failures before the first attempt.
 `myce status JOB --json` puts the finding in `execution_cause.detail_code`.
+The reason includes the installer exit code and up to three filtered
+error lines from the last 4 KiB of output. If the worker recognizes only
+the exit, it reports `installer_exit`. The worker keeps the raw tail locally.
 For `lock_newer_than_worker_tool`, update the worker's package manager or
-regenerate the lock in a format the worker can read. The worker logs a bounded
-tail of failed installer output locally. Each worker's disk sweep frees
+regenerate the lock in a format the worker can read. Each worker's disk sweep frees
 environments in the same order when its disk is tight.
 
 ## Command environment and native library precedence

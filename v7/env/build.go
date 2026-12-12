@@ -12,7 +12,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/procenv"
@@ -235,7 +237,10 @@ func buildEnv(root, dir string) map[string]string {
 		"HOME": dir, "TMPDIR": filepath.Join(dir, ".tmp"), "LANG": "C.UTF-8",
 		"UV_CACHE_DIR": filepath.Join(downloads, "uv"), "UV_PYTHON_INSTALL_DIR": filepath.Join(root, "python"),
 		"UV_PROJECT_ENVIRONMENT": filepath.Join(dir, "venv"), "UV_LINK_MODE": "copy",
-		"PIXI_CACHE_DIR": filepath.Join(downloads, "pixi"), "PIXI_NO_PROGRESS": "true", "npm_config_update_notifier": "false",
+		// uv locks a repository while fetching its submodules. A second
+		// package in that repository can wait for the whole build budget.
+		"UV_LOCK_TIMEOUT": strconv.Itoa(int(contract.EnvironmentBuildLimit / time.Second)),
+		"PIXI_CACHE_DIR":  filepath.Join(downloads, "pixi"), "PIXI_NO_PROGRESS": "true", "npm_config_update_notifier": "false",
 	})
 }
 

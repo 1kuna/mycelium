@@ -143,7 +143,8 @@ infrastructure loss.
   can receive a grant. If a worker loses build isolation, the job can use
   ordinary preparation without spending a retry. If the installer fails,
   `execution_cause.detail_code` and `execution_cause.reason` give the
-  classified failure and its fixed explanation.
+  classified failure, installer exit code and available filtered error lines.
+  `build_lock_timeout` means the installer timed out waiting for a cache lock.
 - `memory_attempts[]`, one per attempt in order:
   - `memory_peak`: `host_gb`, `device_gb`, `pools_gb` per pool, and
     `combined_host_gb` on unified memory. Declare from these.

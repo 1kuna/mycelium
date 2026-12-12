@@ -769,7 +769,7 @@ func TestNPM6LockRejectionDiagnostic(t *testing.T) {
 		if got := installerDiagnostic([]byte(output), lock, func() string { return "6.14.18" }); got != contract.BuildDiagnosticLockVersion {
 			t.Errorf("npm 6 output %q classified as %s", output, got)
 		}
-		if got := installerDiagnostic([]byte(output), lock, func() string { return "7.0.0" }); got != contract.BuildDiagnosticUnknown {
+		if got := installerDiagnostic([]byte(output), lock, func() string { return "7.0.0" }); got != contract.BuildDiagnosticInstaller {
 			t.Errorf("npm 7 output %q classified as %s", output, got)
 		}
 	}

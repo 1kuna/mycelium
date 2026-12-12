@@ -3,15 +3,18 @@ package env
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"os/exec"
+	"regexp"
 	"strings"
+	"syscall"
+	"unicode"
 
 	"mycelium/v7/contract"
 )
 
-// The installer may print arbitrary data. Keep a bounded tail in memory for
-// classification and discard it once the failure is classified.
+// Keep the raw tail local. Only selected error lines can reach job status.
 const installerOutputLimit = 4096
 
 type installerOutput struct{ tail []byte }
@@ -27,6 +30,46 @@ func (o *installerOutput) Write(p []byte) (int, error) {
 	}
 	o.tail = append(o.tail, p...)
 	return n, nil
+}
+
+var (
+	installerErrorLine = regexp.MustCompile(`(?i)^(?:× |[╰├]─(?:▶|>) |(?:[\w.]*error|fatal|caused by): |npm (?:err!|error) |timeout \()|\b(?:failed|cannot|could not|not found|no such file|permission denied|no space left|hash mismatch)\b`)
+	installerSecret    = regexp.MustCompile(`(?i)authorization|bearer|password|passwd|credential|secret|token|api[-_ ]?key|private key|cookie|[a-z0-9_-]{32,}`)
+	installerLocation  = regexp.MustCompile(`\S*[/\\@=?].*`)
+)
+
+// publicTail keeps the last error frames, excluding progress, arbitrary
+// command output and credential lines. Stop at a location or assignment:
+// even a quoted path or URL can contain whitespace.
+func (o *installerOutput) publicTail() string {
+	var frames []string
+	for line := range strings.SplitSeq(string(o.tail), "\n") {
+		line = strings.TrimSpace(line)
+		if !installerErrorLine.MatchString(line) || installerSecret.MatchString(line) ||
+			strings.IndexFunc(line, func(r rune) bool { return !unicode.IsPrint(r) }) >= 0 {
+			continue
+		}
+		line = installerLocation.ReplaceAllString(line, "[redacted]")
+		frames = append(frames, fmt.Sprintf("%.240s", line))
+	}
+	return strings.Join(frames[max(0, len(frames)-3):], " | ")
+}
+
+// InstallerEvidence reports a recorded exit even if the command was silent.
+// For setup errors, the system error alone omits any private paths.
+func InstallerEvidence(err error) string {
+	var step *buildStepExit
+	if !errors.As(err, &step) {
+		var errno syscall.Errno
+		if errors.As(err, &errno) {
+			return errno.Error()
+		}
+		return ""
+	}
+	if step.tail == "" {
+		return step.Error()
+	}
+	return step.Error() + ": " + step.tail
 }
 
 func buildFailure(code, detail string, err error) *contract.CauseError {
@@ -79,6 +122,8 @@ func installerFailure(key string, err error, output installerOutput, lock instal
 	}
 	if errors.Is(err, exec.ErrNotFound) {
 		detail = contract.BuildDiagnosticMissingTool
+	} else if detail == contract.BuildDiagnosticInstaller && !IsInstallerExit(err) {
+		detail = contract.BuildDiagnosticSetup
 	}
 	return buildFailure(contract.CauseEnvironmentBuildFailed, detail, err)
 }
@@ -90,6 +135,8 @@ func installerDiagnostic(output []byte, lock installerLock, version func() strin
 	switch {
 	case lock.rejectedBy(text, version):
 		return contract.BuildDiagnosticLockVersion
+	case strings.Contains(text, "when waiting for lock on") && strings.Contains(text, "timeout ("):
+		return contract.BuildDiagnosticLockTimeout
 	case strings.Contains(text, "hash mismatch"), strings.Contains(text, "hashes do not match"),
 		strings.Contains(text, "integrity checksum failed"), strings.Contains(text, "code eintegrity"):
 		return contract.BuildDiagnosticHashMismatch
@@ -109,6 +156,6 @@ func installerDiagnostic(output []byte, lock installerLock, version func() strin
 	case strings.Contains(text, "build backend"), strings.Contains(text, "failed to build"):
 		return contract.BuildDiagnosticBackend
 	default:
-		return contract.BuildDiagnosticUnknown
+		return contract.BuildDiagnosticInstaller
 	}
 }
