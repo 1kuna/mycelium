@@ -200,3 +200,58 @@ func TestCommandReceiptCollision(t *testing.T) {
 		t.Fatalf("digest hit used different ID: %v", err)
 	}
 }
+
+// Model a later reader with two retained decoders. The wire field gained
+// meaning in v2. The same retry must still match an earlier v1 acceptance.
+func TestCommandCanonicalizerUpgrade(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "upgrade.db")
+	db := receiptDB(t, path)
+	if _, err := db.Exec(ReceiptSchema); err != nil {
+		t.Fatal(err)
+	}
+	tx := begin(t, db)
+	if _, err := Issue(tx, 1, 10); err != nil {
+		t.Fatal(err)
+	}
+	old, current := stagedID(t, 1, "old"), stagedID(t, 1, "current")
+	v1 := sha256.Sum256([]byte("pause/{}"))
+	v2 := sha256.Sum256([]byte(`pause/{"priority":3}`))
+	if err := old.Remember(tx, 2, Receipt{1, v1, 10}); err != nil {
+		t.Fatal(err)
+	}
+	if err := current.Remember(tx, 3, Receipt{1, v1, 11}); err != nil {
+		t.Fatal(err)
+	}
+	// Seed the later release's row without enabling a v2 writer.
+	if _, err := tx.Exec("UPDATE opaque_receipt SET version=2,semantic=? WHERE sequence=11", v2[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	tx = begin(t, receiptDB(t, path))
+	defer tx.Rollback()
+	for _, tc := range []struct {
+		key  Identity
+		want Receipt
+	}{
+		{old, Receipt{1, v1, 10}}, {current, Receipt{2, v2, 11}},
+	} {
+		got, err := tc.key.Lookup(tx, 4, func(saved uint16) ([32]byte, error) {
+			switch saved {
+			case 1:
+				return v1, nil
+			case 2:
+				return v2, nil
+			default:
+				return [32]byte{}, ErrFormat
+			}
+		})
+		if err != nil || got == nil || *got != tc.want {
+			t.Fatalf("stored canonicalizer %d: %+v %v", tc.want.Canonicalizer, got, err)
+		}
+	}
+}

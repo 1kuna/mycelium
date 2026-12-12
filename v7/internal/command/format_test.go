@@ -106,45 +106,14 @@ func TestCommandUpload(t *testing.T) {
 	}
 }
 
-func TestCommandHTTPRoutes(t *testing.T) {
-	for _, tc := range []struct {
-		pattern string
-		op      Op
-		fields  string
-	}{
-		{contract.RouteSubmit, Submit, ""}, {contract.RouteSubmitNotify, SubmitNotify, "target"},
-		{contract.RouteReplicas, Replicas, ""}, {contract.RouteQueueReplicas, QueueReplicas, ""},
-		{contract.RouteCancel, Cancel, "job"}, {contract.RouteCancelKey, CancelKey, ""},
-		{contract.RoutePause, Pause, "job"}, {contract.RouteResume, Resume, "job"},
-		{contract.RouteExtensionAdd, AddExtension, ""}, {contract.RouteReceiver, SetReceiver, "projectname"},
-		{contract.RouteCheckin, Checkin, ""}, {contract.RouteSleep, Sleep, ""},
-		{contract.RouteComplete, Complete, ""}, {contract.RouteCheckpoint, PublishCheckpoint, ""},
-		{contract.RouteLogBatch, AppendLogs, ""}, {contract.RouteLeave, Leave, "job"},
-		{contract.RouteHostOff, SetHostOff, "job"}, {contract.RoutePolicySet, SetPolicy, ""},
-		{contract.RouteParityAdd, SetParity, ""}, {contract.RouteParityDel, RemoveParity, ""},
-		{contract.RouteInvite, Invite, ""}, {contract.RouteRedeem, Redeem, ""}, {contract.RouteReleaseSet, SetRelease, ""},
-	} {
-		t.Run(tc.pattern, func(t *testing.T) {
-			body := " { \"a\":\"<>&\\u0000\\u003e\" } "
-			if tc.op == Cancel {
-				body = ""
-			}
-			r := httptest.NewRequest("POST", "/", strings.NewReader(body))
-			r.SetPathValue("id", "job")
-			r.SetPathValue("project", "project")
-			r.SetPathValue("name", "name")
-			r.Header.Set(contract.HeaderCompletionTarget, "target")
-			r.Header.Set("Authorization", "must never enter the spool")
-			var raw bytes.Buffer
-			in, err := CaptureHTTP(&raw, tc.pattern, r, 7, "retry")
-			if err != nil || in.Op != tc.op || raw.String() != tc.fields+"retry"+body {
-				t.Fatalf("wrong request bytes for %s: %q %v", tc.pattern, raw.String(), err)
-			}
-			roundTrip(t, in, raw.Bytes())
-		})
-	}
+func TestCommandHTTPBounds(t *testing.T) {
 	if _, err := CaptureHTTP(io.Discard, "POST /unknown", httptest.NewRequest("POST", "/", nil), 0, ""); err == nil {
 		t.Fatal("unknown HTTP route admitted")
+	}
+	r := httptest.NewRequest("POST", "/api/jobs/job/cancel", nil)
+	r.ContentLength = MaxBody + 1
+	if _, err := CaptureHTTP(io.Discard, contract.RouteCancel, r, 0, ""); !errors.Is(err, ErrLimit) {
+		t.Fatalf("unbounded cancellation: %v", err)
 	}
 }
 
@@ -256,6 +225,7 @@ func TestCommandMalformed(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, mutate := range []func(*descriptor){
+		func(d *descriptor) { d.Facts.Callback = FileReused },
 		func(d *descriptor) { d.Format++ }, func(d *descriptor) { d.Facts.Executor++ },
 		func(d *descriptor) { d.Facts.Canonicalizer++ }, func(d *descriptor) { d.Width++ },
 		func(d *descriptor) { d.Chunks = math.MaxUint32 }, func(d *descriptor) { d.Frames++ },

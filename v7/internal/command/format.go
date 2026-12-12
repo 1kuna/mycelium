@@ -43,6 +43,7 @@ type Input struct {
 // bound canonical digest (excluding check-in Retry), never the wire hash.
 // Canonicalizer belongs to the receipt and can differ from Executor.
 type Facts struct {
+	Callback                                       Op
 	Executor, Canonicalizer                        uint16
 	BaseIndex, BaseTerm, Sequence, Index, Term     uint64
 	OpenedAt, Clock, Arrival                       int64
@@ -209,7 +210,7 @@ func describe(in Input, facts Facts) (descriptor, error) {
 	if err != nil {
 		return descriptor{}, err
 	}
-	if facts.Executor != version || facts.Canonicalizer != version || facts.Verdict > 1 {
+	if facts.Executor != version || facts.Canonicalizer != version || facts.Verdict > 1 || !in.Op.allowsCallback(facts.Callback) {
 		return descriptor{}, ErrFormat
 	}
 	count := (n + chunkSize - 1) / chunkSize

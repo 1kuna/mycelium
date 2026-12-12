@@ -46,6 +46,10 @@ const (
 	UploadMetadata     Op = 28
 	WorkerInventory    Op = 29
 	AppendUpload       Op = 30
+	RenewBlob          Op = 31
+	RenewResume        Op = 32
+	Preflight          Op = 33
+	ProjectWheel       Op = 34
 
 	// Fixed-size observations. A delivery or sweep result identifies one
 	// committed obligation. The selected rows and retry state live at base.
@@ -119,17 +123,17 @@ func (op Op) shape() shape {
 	switch op {
 	case Submit, Replicas, QueueReplicas, CancelKey, AddExtension, SetPolicy,
 		SetParity, RemoveParity, Checkin, Complete, PublishCheckpoint, AppendLogs,
-		Sleep, FileStored, FileReused, Invite, Redeem, SetRelease, WorkerInventory:
+		Sleep, FileStored, FileReused, Invite, Redeem, SetRelease, WorkerInventory, Preflight:
 		return body
-	case Cancel:
+	case RenewBlob, RenewResume:
 		return first
-	case SubmitNotify, Pause, Resume, Leave, SetHostOff, SetSetting:
+	case SubmitNotify, Cancel, Pause, Resume, Leave, SetHostOff, SetSetting:
 		return first | body
 	case SetReceiver:
 		return first | second | body
 	case UploadMetadata, AppendUpload:
 		return first | second
-	case RecordStoreRefusal:
+	case RecordStoreRefusal, ProjectWheel:
 		return first | second | third
 	case Tick, Plan, LoseMachine, Prune, CondemnFiles, FinishFileSweep,
 		RecordCompletionDelivery, RecordSubmissionDelivery, HealthPass, HealthResult,
@@ -140,6 +144,25 @@ func (op Op) shape() shape {
 	}
 	return 0
 }
+
+// A file callback adds a fixed verdict to the initiating input. In
+// particular, a preflight refusal never serializes the manifest again.
+func (op Op) allowsCallback(callback Op) bool {
+	switch callback {
+	case 0:
+		return true
+	case FileReused:
+		return op == RenewBlob || op == RenewResume
+	case RecordStoreRefusal:
+		return op == Preflight || op == ProjectWheel || op == UploadMetadata
+	case FileStored:
+		return op == UploadMetadata || op == AppendUpload
+	default:
+		return false
+	}
+}
+
+const wheelRoute = "PUT /api/files/project-wheels/{scope}/{hash}"
 
 // CaptureHTTP receives the already matched route and authenticated retry
 // identity. Call before JSON decoding, defaulting or queue lookups.
@@ -192,6 +215,21 @@ func CaptureHTTP(dst io.Writer, pattern string, r *http.Request, epoch uint64, i
 		req.Op = Redeem
 	case contract.RouteReleaseSet:
 		req.Op = SetRelease
+	case contract.RouteBlob, contract.RouteResumeFile:
+		// ServeMux matches HEAD against the GET pattern.
+		if r.Method != http.MethodHead {
+			return Input{}, ErrFormat
+		}
+		req.Op, req.First = RenewBlob, r.PathValue("hash")
+		if pattern == contract.RouteResumeFile {
+			req.Op = RenewResume
+		}
+	case contract.RoutePreflight:
+		req.Op = Preflight
+	case wheelRoute:
+		req.Body, req.Length = nil, 0
+		req.Op, req.First, req.Second = ProjectWheel, r.PathValue("scope"), r.PathValue("hash")
+		req.Third = r.Header.Get("Content-Length")
 	case contract.RouteUploads:
 		// The storage writer owns the PATCH stream. Keep its metadata
 		// separate from the verified byte count and generation in Facts.
