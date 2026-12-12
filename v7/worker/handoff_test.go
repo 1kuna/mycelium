@@ -231,6 +231,14 @@ func TestReplicatedRoundRetry(t *testing.T) {
 }
 
 func TestReplicatedRetryBeforeCommit(t *testing.T) {
+	for _, outage := range []time.Duration{firstPeriod / 2, time.Minute} {
+		t.Run(outage.String(), func(t *testing.T) {
+			testRetryBeforeCommit(t, outage)
+		})
+	}
+}
+
+func testRetryBeforeCommit(t *testing.T, outage time.Duration) {
 	h, api := replicatedWorker(t)
 	h.prober.set(func(s *contract.Sample) {
 		s.Pools = []contract.Pool{{Name: "ram", FreeBytes: 8 << 30}}
@@ -240,7 +248,8 @@ func TestReplicatedRetryBeforeCommit(t *testing.T) {
 	if api.sent.Sample.MemoryStale || api.sent.Retry {
 		t.Fatal("first request did not carry fresh capacity")
 	}
-	h.clock.Advance(time.Minute)
+	// Capacity can disappear even before the sample's age limit expires.
+	h.clock.Advance(outage)
 	h.prober.set(func(s *contract.Sample) {
 		s.Pools = []contract.Pool{{Name: "ram", FreeBytes: 0}}
 	})
@@ -266,6 +275,23 @@ func TestReplicatedRetryBeforeCommit(t *testing.T) {
 	h.cycle()
 	if !h.gone(ref1)() {
 		t.Fatal("started after the outstanding sample expired")
+	}
+}
+
+func TestReplicatedIntentOutlastsSample(t *testing.T) {
+	h, api := replicatedWorker(t)
+	stall := sync.OnceFunc(func() { h.clock.Advance(time.Minute) })
+	h.w.syncFile = func(f *os.File) error {
+		stall()
+		return f.Sync()
+	}
+	h.cycle()
+	if !api.last().Retry {
+		t.Fatal("sent fresh capacity after a stalled handoff sync")
+	}
+	h.cycle()
+	if api.last().Retry {
+		t.Fatal("stalled handoff poisoned the next sample")
 	}
 }
 
