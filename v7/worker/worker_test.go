@@ -284,6 +284,7 @@ func TestRefusedBuildWaitsForHostHeadroom(t *testing.T) {
 }
 
 func TestLaunchHeadroomBeforeAndAfterCustody(t *testing.T) {
+	disk := &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseDiskHeadroom, Reason: "the worker ran out of disk space during launch"}
 	for _, tc := range []struct {
 		name    string
 		err     error
@@ -295,6 +296,7 @@ func TestLaunchHeadroomBeforeAndAfterCustody(t *testing.T) {
 		{name: "quota", err: syscall.EDQUOT, want: contract.CauseDiskHeadroom},
 		{name: "allocation", err: syscall.ENOMEM, want: contract.CauseMemoryHeadroom},
 		{name: "supervisor space", exit: contract.Exit{Code: 125, DiskFull: true}, want: contract.CauseDiskHeadroom},
+		{name: "typed supervisor space", exit: contract.Exit{Code: 125, DiskFull: true, Cause: disk}, want: contract.CauseDiskHeadroom},
 		{name: "startup oom", exit: contract.Exit{Code: 137, OOM: true}, want: contract.CauseMemoryHeadroom},
 		{name: "host oom after main started", exit: contract.Exit{Code: 137, OOM: true, RAMPeak: 2 << 30}, started: true, want: contract.CauseMemoryHeadroom},
 	} {
@@ -312,9 +314,22 @@ func TestLaunchHeadroomBeforeAndAfterCustody(t *testing.T) {
 				h.cycle()
 				report, _ := h.report(ref1)
 				cause = report.Cause
+				h.api.mu.Lock()
+				logs := strings.Join(h.api.logs, "")
+				h.api.mu.Unlock()
+				if strings.Contains(logs, "private setup") || !strings.Contains(logs, tc.want) {
+					t.Fatalf("headroom refusal log %q", logs)
+				}
 			} else {
 				h.until(h.phase(ref1, contract.PhaseRunning), false)
-				tc.exit.Cause = &contract.Cause{Operation: "launch", Class: "host", Code: "supervisor_failed"}
+				select {
+				case <-h.w.sampleWake: // consume the ordinary request at process start
+				default:
+					t.Fatal("process start did not request a sample")
+				}
+				if tc.exit.Cause == nil {
+					tc.exit.Cause = &contract.Cause{Operation: "launch", Class: "host", Code: "supervisor_failed"}
+				}
 				h.runner.proc(0).exit(tc.exit)
 				h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 				result, _ := h.api.result()
@@ -332,6 +347,14 @@ func TestLaunchHeadroomBeforeAndAfterCustody(t *testing.T) {
 			if cause == nil || cause.Operation != "launch" || cause.Class != "host" || cause.Code != tc.want ||
 				cause.Reason == "" || strings.Contains(cause.Reason, "private") {
 				t.Fatalf("launch finding: %+v", cause)
+			}
+			if original := tc.exit.Cause; original != nil && original.Code == tc.want && *cause != *original {
+				t.Fatalf("legacy flag replaced the typed supervisor cause: %+v", cause)
+			}
+			select {
+			case <-h.w.sampleWake:
+			default:
+				t.Fatal("launch pressure did not request a fresh sample")
 			}
 		})
 	}
