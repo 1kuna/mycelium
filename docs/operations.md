@@ -393,7 +393,8 @@ when a job can traverse their parent directories. Set the existing worker's
 ### Share a queue host's disk with a worker
 
 On Linux with the unified cgroup hierarchy, put a measured I/O budget on
-the whole `myce-worker.service`. The worker process, attempt cgroups, and
+the whole worker service. The installed unit is `myce-worker.service`.
+The worker process, attempt cgroups, and
 foreground and prewarm environment builders all share it. Keep the queue
 service in its own cgroup. The queue's background NAS copies use the
 [file-store copy budget](#configure-a-v7-queue-cold-tier).
@@ -407,23 +408,51 @@ isolated host. Reserve room for SQLite syncs and accepted queue traffic
 before allocating bandwidth to the worker and the NAS copy loop. The
 usable budget depends on the device, filesystem writeback and I/O mix.
 
-After approval for a trial, use the installed services' user manager.
-With `device` set to the measured block device path, `devno` to its
-major:minor, and `read_bps` and `write_bps` to positive byte rates:
+Before the queue-host trial, rehearse on another Linux host with both
+streams active and the scratch API unavailable. Put a stop marker on
+host-local tmpfs. Make the scratch writer check it between bounded
+writes and link the scratch queue's `file-store.pause` to the same marker.
+Initially leave the marker absent. From a host-local watchdog create it
+at the first SQLite sync over 100 ms or first missed fleet check-in.
+Require both streams to stop issuing bulk I/O within one second of the
+marker in the rehearsal. Record the time to each stream's final I/O or
+pass return. An already-submitted syscall can finish after the bound
+or remain blocked. Treat a missed abort bound as a failed trial and keep
+grants held.
+
+For an approved trial, keep production grants held and wait for existing
+attempts, environment builds, and their staged writes on the queue host
+to finish naturally. Keep the existing host I/O settings. With the
+scratch writer and the trial demotion idle, record a passive baseline of
+at least ten minutes and 300 production SQLite syncs under ordinary
+fleet check-ins. Every production SQLite sync must be at or below 100 ms
+and every expected fleet worker must check in on time before adding any
+trial I/O.
+
+Use a private scratch queue with one worker and only the approved
+attempt submitted. Verify that admission fence before arming its
+one-shot writer. Put the scratch worker in a dedicated user unit and the
+scratch queue and demoter outside that unit. Both must use the shared
+device being tested. Set `worker_unit` to the unit that actually runs the
+scratch worker, `writer_pid` to its parked writer's PID, `device` to the
+measured block device path, `devno` to its major:minor, and `read_bps`
+and `write_bps` to positive byte rates:
 
 ```sh
-systemctl --user set-property --runtime myce-worker.service \
+systemctl --user set-property --runtime "$worker_unit" \
   "IOReadBandwidthMax=$device $read_bps" \
   "IOWriteBandwidthMax=$device $write_bps"
-bash deploy/check-queue-host-io.sh "$devno" "$read_bps" "$write_bps"
+bash deploy/check-queue-host-io.sh "$worker_unit" "$writer_pid" "$devno" "$read_bps" "$write_bps"
 ```
 
-The readback requires cgroup v2 with the I/O controller available to
-the user manager. Keep grants held if kernel readback fails or worker
-and build I/O fails to show up on the capped device. A systemd property
-alone doesn't verify enforcement. Co-located workers without this Linux
-controller need independently protected storage before serving work on
-a shared queue disk.
+Readback checks the actual writer PID's cgroup v2 membership and the
+limits and counters of its capped parent. With the scratch worker
+otherwise idle, save the counters, let the parked writer perform one
+small synced write to its trial workspace and park again, then repeat
+readback. Require `wbytes` to rise on `devno` before arming sustained
+writes. Check build I/O on that device if the recipe builds an
+environment. Co-located workers need the controller or independently
+protected storage before serving work on a shared queue disk.
 
 Record the prior bandwidth settings before a trial. Restore them through
 the same user manager if the trial fails. If neither limit was previously
@@ -432,21 +461,11 @@ trial rates. Recheck `io.max`. Persist a validated configuration with
 `set-property` without `--runtime`. Leave the worker's existing attempt
 cgroups and running processes in place throughout.
 
-Before adding trial traffic, obtain a clean passive baseline with SQLite
-syncs at or below 100 ms and zero missed fleet check-ins. Keep production
-grants held. Use a private scratch queue with one worker and only the
-approved attempt submitted, and verify that fence before enabling the
-writer. Verify at least ten minutes of overlap between the attempt and
-cold-tier copying, with at least 300 SQLite sync samples, zero missed
-fleet check-ins, and measured progress from the attempt and copy loop.
-
-Before starting, exercise a host-local abort with the queue API
-unavailable. Use a local stop marker that the bounded scratch writer
-checks between writes, and the scratch queue's `file-store.pause` marker
-to interrupt demotion. Trigger both at the first sync over 100 ms or
-the first missed check-in. A bandwidth limit only regulates attributed
-block I/O. Buffered writeback, device flushes and other queue loads
-still need to fit the observed latency budget.
+Require at least ten minutes of concurrent attempt writes and cold-tier
+copying in the trial, with at least 300 production SQLite sync samples,
+a maximum sync of 100 ms, zero missed fleet check-ins, and measured
+progress from both streams. Apply and check the approved budget on the
+installed worker unit before reopening production grants.
 
 ### Configure a v7 queue cold tier
 
