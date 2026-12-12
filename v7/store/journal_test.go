@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -256,6 +257,58 @@ func backupSeed(t *testing.T, d *DB) string {
 		t.Fatal(err)
 	}
 	return pin
+}
+
+func TestRecoverSeedPinsAfterCrash(t *testing.T) {
+	const crash = 42
+	now := time.Unix(1000, 0).UTC()
+	if path := os.Getenv("MYCE_TEST_PIN_SOURCE"); path != "" {
+		source := batchDB(t, path, now)
+		if _, err := source.BackupSeed(t.Context(), filepath.Join(filepath.Dir(path), "orphan.db")); err != nil {
+			t.Fatal(err)
+		}
+		// The source committed the pin. The coordinator lost the return
+		// value before it durably recorded the new copy.
+		os.Exit(crash)
+	}
+
+	path := filepath.Join(t.TempDir(), "queue.db")
+	d := batchDB(t, path, now)
+	if err := d.StartJournal(); err != nil {
+		t.Fatal(err)
+	}
+	saved := backupSeed(t, d)
+	if _, err := d.Write(func(tx *Tx) error { return tx.Put(Settings, "retained", true) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runCrashChild(t, t.Name(), crash, "MYCE_TEST_PIN_SOURCE="+path)
+	d = batchDB(t, path, now)
+	pins, err := d.SeedPins()
+	if err != nil || len(pins) != 2 || !slices.Contains(pins, saved) || slices.Contains(pins, "") {
+		t.Fatalf("could not recover the saved and orphan pins: %q %v", pins, err)
+	}
+	for _, pin := range pins {
+		if pin != saved {
+			if err := d.ReleaseSeed(pin); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if d.StopJournal() == nil {
+		t.Fatal("recovery dropped the saved copy")
+	}
+	if _, err := d.JournalBatch(saved, 1); err != nil {
+		t.Fatalf("lost history for the saved copy: %v", err)
+	}
+	if err := d.ReleaseSeed(saved); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.StopJournal(); err != nil || d.Seq() != 1 {
+		t.Fatalf("could not stop the idle journal after recovery: %v", err)
+	}
 }
 
 func TestJournalExpiresAbandonedSeed(t *testing.T) {

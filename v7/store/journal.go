@@ -79,6 +79,30 @@ func (d *DB) pinSeed(id string) error {
 	})
 }
 
+// SeedPins recovers the source's durable list after a coordinator crash.
+// Before starting new backups, reconcile it with the saved copies and
+// release any pin whose backup never reached the coordinator's journal.
+// A late release can only affect the exact backup in this snapshot.
+func (d *DB) SeedPins() ([]string, error) {
+	if d.role != standalone {
+		return nil, errSeed
+	}
+	rows, err := d.r.Query("SELECT id FROM migration_pins WHERE id<>'' ORDER BY id")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var pins []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		pins = append(pins, id)
+	}
+	return pins, rows.Err()
+}
+
 // AdvanceSeed records a verified durable apply point. Each independently
 // replaying copy needs its own backup pin. An expired copy must reseed.
 func (d *DB) AdvanceSeed(id string, applied uint64) error {
