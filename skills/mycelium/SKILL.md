@@ -34,9 +34,9 @@ Submit independent `pieces` together and chain dependent stages with `after`. Re
 
 For a shared chat model, run a [project HTTPS gateway](https://github.com/1kuna/mycelium/blob/main/docs/services.md#chat-gateway) with `python -m mycelium.serving`. Select its model in an OpenAI client. To prewarm capacity, send `PUT /v1/replicas` with the model and either `agents` or `replicas`. On HTTP 409 read `error.available` and `error.message` before requesting less.
 
-Replica capacity includes room lower-tier resumable work can yield. Allow startup time for saving and releasing the device. A refusal leaves running work in place.
+For persistent capacity, send `{"model":"chat","replicas":2,"queue":true}` to `PUT /v1/replicas`. HTTP 202 reports ready and requested copies. Production comes first. Replicas can move resumable work and wait for non-saving work to finish. Repeat the request to check readiness.
 
-Give each gateway a private, stable `--state-file`. Reuse it after a crash to reconnect ready replicas and finish interrupted releases. Serve the TLS leaf first in the certificate chain.
+Give each gateway a private, stable `--state-file`. To shrink, send a smaller positive count with `queue: true`. To change engine size, set the desired count with `queue: true`, then restart with the same file and the new job and slots. Allow room for both sets. Old engines serve until every replacement is ready and keep serving on startup failure. A queued pool survives clean shutdown. Set `replicas` to zero to release it. Serve the TLS leaf first in the certificate chain.
 
 On a gateway with [model deployment](https://github.com/1kuna/mycelium/blob/main/docs/services.md#deploy-from-a-hugging-face-link) enabled, send an authenticated `PUT /v1/deployments` with `model` (alias), `repo` (official Hugging Face GGUF URL), full commit `revision`, per-agent `context`, optional `quantization`, and either `replicas` or `slots`. Use the returned alias for chat. Check `GET /v1/deployments` for ready slots. Resize with `PUT /v1/replicas`. Zero releases the pool and removes an on-demand alias. On refusal read `error.code`, `error.available` and `error.message`.
 

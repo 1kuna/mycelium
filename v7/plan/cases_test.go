@@ -85,6 +85,69 @@ func TestGPUBuildBesideSiblingWork(t *testing.T) {
 	}
 }
 
+func TestReplicaKeepsOpeningDuringPreparation(t *testing.T) {
+	m := node("a", 16, 128, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24})
+	m.Prewarm = true
+	replica := cardJob("replica", "cuda", 1, 4, 16, 20)
+	replica.Class, replica.Replica, replica.Group = "interactive", true, "pool"
+	replica.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "new-engine"}
+	second := replica
+	second.ID = "second"
+	batch := cardJob("batch", "cuda", 1, 4, 16, 20)
+	batch.Variants[0].Exclusive = true
+	p := planChecked(t, snapshot([]contract.MachineView{m}, batch, replica, second, cpuJob("other", 2, 2)))
+	if p.Prewarm[m.ID] == nil || startOf(p, batch.ID) != nil || startOf(p, "other") == nil {
+		t.Fatalf("lost the device or blocked disjoint work: %+v", p)
+	}
+	a := node("a", 16, 128, card{"cuda:0", "cuda", 24})
+	b := node("b", 16, 128, card{"cuda:0", "cuda", 24})
+	a.Prewarm, b.Prewarm = true, true
+	batch.Queued = t0.Add(-2 * time.Hour)
+	p = planChecked(t, snapshot([]contract.MachineView{a, b}, batch, replica, second))
+	if len(p.PrewarmJobs[a.ID]) != 1 || len(p.PrewarmJobs[b.ID]) != 1 || startOf(p, batch.ID) != nil {
+		t.Fatalf("replicas shared a full worker's build: %+v, starts %+v", p.PrewarmJobs, p.Starts)
+	}
+	a.Ready = []string{"new-engine"}
+	p = planChecked(t, snapshot([]contract.MachineView{a, b}, batch, replica, second))
+	if len(p.PrewarmJobs[b.ID]) != 1 || len(p.Starts) != 1 || startOf(p, batch.ID) != nil {
+		t.Fatalf("a warm but occupied worker stranded a cold copy: %+v", p)
+	}
+}
+
+func TestReplicaWaitBoundsRestartOnlyBackfill(t *testing.T) {
+	m := node("a", 10, 64)
+	holder := cpuJob("holder", 6, 4)
+	run(&m, &holder, t0.Add(-time.Minute))
+	replica := cpuJob("replica", 10, 4)
+	replica.Class, replica.Replica, replica.Group = "interactive", true, "pool"
+	batch := cpuJob("batch", 4, 4)
+	batch.Preemptible = true
+	for _, age := range []time.Duration{time.Hour, 30 * 24 * time.Hour} {
+		replica.Queued, batch.Queued = t0.Add(-age), t0.Add(-age)
+		p := planChecked(t, snapshot([]contract.MachineView{m}, holder, batch, replica))
+		if len(p.Stops) != 0 || len(p.Fences) != 0 || startOf(p, batch.ID) == nil {
+			t.Fatalf("open-ended holder blocked useful work after %v: %+v", age, p)
+		}
+	}
+	for _, remaining := range []time.Duration{15*time.Minute + time.Second, 15 * time.Minute, -time.Second} {
+		holder.WallTime = time.Minute + remaining
+		p := planChecked(t, snapshot([]contract.MachineView{m}, holder, batch, replica))
+		fenced := remaining == 15*time.Minute
+		if len(p.Stops) != 0 || (startOf(p, batch.ID) == nil) != fenced {
+			t.Fatalf("holder has %v left: %+v", remaining, p)
+		}
+	}
+	// The grant is ten minutes old, but the wall timer starts after launch.
+	holder.WallTime = 15 * time.Minute
+	holder.Running.StartedAt = t0.Add(-10 * time.Minute)
+	holder.Running.Launching = true
+	m.Running[0] = *holder.Running
+	p := planChecked(t, snapshot([]contract.MachineView{m}, holder, batch, replica))
+	if len(p.Stops) != 0 || len(p.Fences) != 0 || startOf(p, batch.ID) == nil {
+		t.Fatalf("launching holder blocked backfill: %+v", p)
+	}
+}
+
 func TestSharedPreparationDoesNotSpendRetryOnFailedHost(t *testing.T) {
 	a := node("a", 16, 128, card{"cuda:0", "cuda", 24})
 	b := node("b", 16, 128, card{"cuda:0", "cuda", 24})

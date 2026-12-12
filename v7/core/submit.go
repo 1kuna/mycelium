@@ -47,6 +47,8 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 	fp := store.Fingerprint(submitted)
 	if r.Replicas {
 		fp = replicaPrefix + fp
+	} else if r.QueueReplicas {
+		fp = replicaPrefix + "queue:" + fp
 	}
 	q.mu.Lock()
 	if keyErr == nil && foldErr == nil {
@@ -68,7 +70,7 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 		variants, variantsErr = q.cfg.Variants(spec, ext)
 	}
 	var feasibleErr error
-	// Replica admission checks placement under the commit lock with learned
+	// Immediate admission checks placement under the commit lock with learned
 	// peaks. A static check here would reject jobs on first-run hints alone.
 	if !r.Replicas && foldErr == nil && specErr == nil && extErr == nil && variantsErr == nil && len(variants) > 0 {
 		q.mu.Lock()
@@ -85,15 +87,17 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 		inputErrs = q.cfg.CheckInputs(ctx, spec)
 	}
 	preflight := contract.ValidationErrors(append([]error{foldErr, keyErr, specErr, extErr, variantsErr, feasibleErr, filesErr}, inputErrs...)...)
-	if r.Replicas {
+	if r.Replicas || r.QueueReplicas {
 		if err := validateReplicas(spec, preflight); err != nil {
 			return contract.Job{}, err
 		}
+	} else if spec.After == nil && r.NotifyTarget == "" && preflight != nil {
+		return contract.Job{}, preflight
+	}
+	if r.Replicas {
 		q.planMu.Lock()
 		defer q.planMu.Unlock()
 		q.refreshEstimator()
-	} else if spec.After == nil && r.NotifyTarget == "" && preflight != nil {
-		return contract.Job{}, preflight
 	}
 	var jobs []*store.Job
 	if preflight == nil {

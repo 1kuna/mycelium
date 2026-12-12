@@ -55,7 +55,9 @@ client.download_results(job["id"], "accepted")  # verified {name: path}
   save and release its device. Check both servers for readiness after
   admission. Catch `mycelium.ReplicaCapacityError` to read `error.available` and
   `error.reason`. A submission key conflict raises `APIError` with code
-  `submission_key_conflict`.
+  `submission_key_conflict`. Use `client.submit(job, replicas=2, queue_replicas=True)`
+  to keep both copies queued at interactive priority until each fits.
+  Cancel the returned parent to withdraw the set.
 - `client.status()` returns the compact view; `sections=`, `jobs="all"`,
   `project=` and `before=` page and filter it. `client.get(id)`,
   `client.list(project=...)` and `client.ledger(id)` read jobs.

@@ -19,6 +19,9 @@ through [immediate replica admission](https://github.com/1kuna/mycelium/blob/mai
 In Python use `client.submit(job, replicas=N)` with a keyed preemptible
 interactive job. Catch `mycelium.ReplicaCapacityError` and report
 `error.available` and `error.reason` before choosing a smaller count.
+To wait for capacity, use `client.submit(job, replicas=N, queue_replicas=True)`.
+Each copy starts as room opens, ahead of lower-tier requests. Cancel the
+parent to withdraw all copies.
 Check each sidecar's readiness before sending requests. `myce status` shows
 replica process counts per device and why a device holds none.
 

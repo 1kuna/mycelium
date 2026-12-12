@@ -16,6 +16,96 @@ func replicaSpec(key string) contract.Spec {
 	return s
 }
 
+func queueReplica(t *testing.T, f *fleet, s contract.Spec) contract.Job {
+	t.Helper()
+	status, body := f.call("POST", "/api/jobs/replicas/queue", s)
+	var parent contract.Job
+	if status != 200 || json.Unmarshal(body, &parent) != nil || parent.FanOut == nil ||
+		!parent.FanOut.Replicas || len(parent.FanOut.Children) != len(s.FanOut.Pieces) {
+		t.Fatalf("queue replicas: %d %s", status, body)
+	}
+	return parent
+}
+
+func TestReplicaQueuedBeforeExclusiveExperiment(t *testing.T) {
+	f := newFleet(t, xpuHost)
+	m := f.machine("xpu-a")
+	exclusive := xpuJob("exclusive", "experiment", "")
+	exclusive.Advanced = &contract.Advanced{Exclusive: "device"}
+	holder := f.submit(exclusive)
+	f.until("non-saving experiment running", m.runsAny(holder.ID))
+	saving := f.submit(resumable(xpuJob("saving", "experiment", "")))
+	f.until("other card occupied", m.runsAny(saving.ID))
+	f.step()
+	batch := f.submit(exclusive)
+	s := replicaSpec("desired")
+	parent := queueReplica(t, f, s)
+	f.until("replica requests a checkpoint", func() bool { return m.stopped(saving.ID) != nil })
+	if !m.stopped(saving.ID).Save || m.stopped(holder.ID) != nil {
+		t.Fatal("replicas may only displace resumable work")
+	}
+	if ack, err := m.save(saving.ID, 1, "state"); err != nil || !ack.Accepted {
+		t.Fatalf("save %+v: %v", ack, err)
+	}
+	if err := m.exit(saving.ID, 143, nil); err != nil {
+		t.Fatal(err)
+	}
+	a, b := parent.FanOut.Children[0], parent.FanOut.Children[1]
+	f.until("one replica starts", func() bool { return m.runs(a) || m.runs(b) })
+	f.step()
+	f.restart()
+	m.checkin()
+	f.step()
+	if queueReplica(t, f, s).ID != parent.ID || m.stopped(holder.ID) != nil || m.runs(batch.ID) {
+		t.Fatal("lost queued replica or displaced non-saving work on restart")
+	}
+	for _, path := range []string{"/api/jobs", "/api/jobs/replicas"} {
+		if status, _ := f.call("POST", path, s); status != 409 {
+			t.Fatalf("%s adopted a queued replica key", path)
+		}
+	}
+	if err := m.exit(holder.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.until("second replica takes the opening", func() bool { return m.runs(a) && m.runs(b) })
+	if f.state(batch.ID) != contract.StateQueued || f.job(batch.ID).Attempt != 0 {
+		t.Fatal("exclusive experiment took the opening")
+	}
+}
+
+func TestReplicaResizeBeforeRelease(t *testing.T) {
+	single := xpuHost
+	single.devices = single.devices[:1]
+	f := newFleet(t, single)
+	m := f.machine("xpu-a")
+	s := replicaSpec("small")
+	s.FanOut.Pieces = s.FanOut.Pieces[:1]
+	old := queueReplica(t, f, s)
+	child := old.FanOut.Children[0]
+	f.until("old engine running", m.runsAny(child))
+	f.step()
+	exclusive := xpuJob("exclusive", "experiment", "")
+	exclusive.Advanced = &contract.Advanced{Exclusive: "device"}
+	batch := f.submit(exclusive)
+	s.SubmissionKey, s.Needs.MemoryGB = "large", 20
+	next := queueReplica(t, f, s).FanOut.Children[0]
+	f.step()
+	if m.stopped(child) != nil || f.state(next) != contract.StateQueued {
+		t.Fatal("replacement must wait for explicit release")
+	}
+	if _, err := f.c.Cancel(f.ctx, old.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.until("old engine draining", func() bool { return m.stopped(child) != nil })
+	if err := m.exit(child, 143, nil); err != nil && code(err) != contract.CodeRequestStale {
+		t.Fatal(err)
+	}
+	f.until("new engine running", m.runsAny(next))
+	if f.job(batch.ID).Attempt != 0 {
+		t.Fatal("batch took the resize gap")
+	}
+}
+
 func TestReplicaAdmission(t *testing.T) {
 	f := newFleet(t, xpuHost)
 	m := f.machine("xpu-a")

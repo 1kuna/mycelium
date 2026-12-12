@@ -654,7 +654,7 @@ type JobView struct {
 	Inputs          []string // input cache keys (InputKeys): the warm-cache tie
 	Group           string   // fan-out parent: its pieces share GroupLimit
 	GroupLimit      int      // the parent's max_concurrency, 0 = none
-	Replica         bool     // member of an immediate replica set
+	Replica         bool     // replica placement may displace only resumable work
 	Allowed         []string // project and job allow-lists, intersected; nil = any
 	Excluded        []string
 	PinHost         string

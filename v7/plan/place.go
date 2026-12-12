@@ -103,8 +103,19 @@ func (p *pass) place(j *job) {
 	if p.makeRoom(j, routes, wait, only) {
 		return
 	}
+	if j.v.Replica && preparing != nil && preparing.fits && preparing.fence == nil && p.canChoosePreparation(preparing) {
+		p.waitForEnvironment(j, preparing)
+		return
+	}
 	if len(wait) > 0 {
 		b, _ := p.best(wait)
+		if j.v.Replica && !p.replicaOpening(b) {
+			by := p.soon(b.m)
+			reason := p.reason(contract.ReasonWaitingForRoom, b.m.v.ID, &by, short(b))
+			reason.Next = "Mycelium rechecks capacity while other work can use the remaining room"
+			p.out.Reasons[id] = reason
+			return
+		}
 		until, g := b.start, p.releasedBy(b, b.start)
 		if !b.known {
 			until, g = p.soon(b.m), p.awaited(b)
@@ -294,9 +305,7 @@ func (p *pass) start(j *job, r *route, why string) {
 // earliest start, and its reason is bounded by that start.
 func (p *pass) head(j *job, r *route, code string, until time.Time, known bool, g gone, detail string) {
 	p.readyEnvironment(j, r)
-	f := r.m.fenceFor(r, until, known, g)
-	r.m.fences = append(r.m.fences, f)
-	p.out.Fences = append(p.out.Fences, outFences(r.m, f)...)
+	p.fenceRoom(r, until, known, g)
 	if placement := r.placement(g); placement != "" {
 		if detail != "" {
 			detail = placement + "; " + detail
@@ -305,6 +314,37 @@ func (p *pass) head(j *job, r *route, code string, until time.Time, known bool, 
 		}
 	}
 	p.out.Reasons[j.v.ID] = p.reason(code, r.m.v.ID, &until, detail)
+}
+
+// Wait at most one first-save window for a natural opening. A forecast
+// based on a launch that hasn't started would slide forward on every pass.
+// Ordered stops have their own fixed release deadline in makeRoom.
+func (p *pass) replicaOpening(r *route) bool {
+	if !r.known || r.start.After(p.now.Add(firstSave)) {
+		return false
+	}
+	ended := endedBy(r.start)
+	_, fits := r.m.fit(r, func(h *holder) bool {
+		return h.a != nil && !h.a.Launching && !h.a.StartedAt.IsZero() && ended(h)
+	})
+	return fits
+}
+
+func (p *pass) fenceRoom(r *route, until time.Time, known bool, g gone) {
+	f := r.m.fenceFor(r, until, known, g)
+	p.installFence(f)
+	p.out.Fences = append(p.out.Fences, outFences(r.m, f)...)
+}
+
+func (p *pass) installFence(f *fence) {
+	r := f.r
+	if r.j.v.Replica && r.missing != nil {
+		// Each preparing copy needs its own opening now. Forecast fences
+		// alone can promise the same card to several successive waiters.
+		p.hold(r, r.devices, &holder{})
+		return
+	}
+	r.m.fences = append(r.m.fences, f)
 }
 
 func outFences(m *machine, f *fence) []contract.Fence {
