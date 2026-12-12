@@ -77,6 +77,16 @@ type Reason struct {
 	VariantAdvice []string   `json:"variant_advice,omitempty"`
 }
 
+// PlacementReason returns the plan's reason for waiting. Pauses come
+// from the live job because a resume can precede the next plan.
+func (p *Plan) PlacementReason(id string) *Reason {
+	r, ok := p.Reasons[id]
+	if !ok || r.Code == ReasonPaused || r.Code == ReasonNeedsYou {
+		return nil
+	}
+	return &r
+}
+
 // Validate is the never-stuck invariant for one reason.
 func (r Reason) Validate() error {
 	owner, ok := reasonOwners[r.Code]
