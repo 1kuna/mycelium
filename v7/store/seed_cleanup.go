@@ -11,44 +11,58 @@ import (
 
 var errSeedCleanup = errors.New("store: incomplete seed expiry cleanup")
 
-func syncSeedDir(root *os.Root, name string) error {
+func syncSeedDir(root *os.Root) error {
 	if runtime.GOOS == "windows" {
 		return nil // Windows has no directory fsync (see localfs.SyncParent).
 	}
-	dir, err := root.Open(name)
+	dir, err := root.Open(".")
 	if err != nil {
 		return err
 	}
 	return errors.Join(dir.Sync(), dir.Close())
 }
 
-func cleanupDirectories(root *os.Root, id string) (string, string, error) {
-	parent, err := seedDirectoryID(root)
-	if err != nil {
-		return "", "", err
-	}
-	stage, err := root.OpenRoot(".queue-seed-" + id)
-	if err != nil {
-		return "", "", err
-	}
-	identity, err := seedDirectoryID(stage)
-	return parent, identity, errors.Join(err, stage.Close())
+type seedStage struct {
+	parent, private *os.Root
+	id, path        string
 }
 
-func (d *DB) beginCleanup(root *os.Root, id, path string) error {
-	parent, stage, err := cleanupDirectories(root, id)
+func (s seedStage) identities() (string, string, error) {
+	parent, err := seedDirectoryID(s.parent)
+	if err != nil {
+		return "", "", err
+	}
+	stage, err := seedDirectoryID(s.private)
+	return parent, stage, err
+}
+
+func (s seedStage) remove() {
+	s.private.Remove("seed.db")
+	// Only the empty directory may be removed by its parent. All file
+	// operations use the opened directory even if its old name moves.
+	dir := ".queue-seed-" + s.id
+	original, err := s.private.Stat(".")
+	current, statErr := s.parent.Lstat(dir)
+	if err == nil && statErr == nil && os.SameFile(original, current) {
+		s.parent.Remove(dir)
+	}
+}
+
+func (d *DB) beginCleanup(s seedStage) error {
+	parent, stage, err := s.identities()
 	if err != nil {
 		return err
 	}
-	// Make the private witness and its directory durable before capture.
-	if err := syncSeedDir(root, ".queue-seed-"+id); err != nil {
+	// Register before link. Even a failure to sync or record the intent
+	// therefore leaves the destination available for retry.
+	if err := syncSeedDir(s.private); err != nil {
 		return err
 	}
-	if err := syncSeedDir(root, "."); err != nil {
+	if err := syncSeedDir(s.parent); err != nil {
 		return err
 	}
 	return d.updateJournal(func(tx *sql.Tx) error {
-		_, err := tx.Exec("INSERT INTO migration_cleanup VALUES(?,?,?,?)", id, path, parent, stage)
+		_, err := tx.Exec("INSERT INTO migration_cleanup VALUES(?,?,?,?)", s.id, s.path, parent, stage)
 		return err
 	})
 }
@@ -56,38 +70,53 @@ func (d *DB) beginCleanup(root *os.Root, id, path string) error {
 func (d *DB) recoverCleanup() error {
 	for {
 		var id, path, parent, stage string
-		err := d.r.QueryRow("SELECT id,path,directory,stage FROM migration_cleanup LIMIT 1").Scan(&id, &path, &parent, &stage)
+		var live bool
+		err := d.r.QueryRow(`SELECT id,path,directory,stage,
+			EXISTS(SELECT 1 FROM migration_pins p WHERE p.id=c.id)
+			FROM migration_cleanup c LIMIT 1`).Scan(&id, &path, &parent, &stage, &live)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		root, err := os.OpenRoot(filepath.Dir(path))
-		if err != nil {
-			return errors.Join(errSeedCleanup, err)
-		}
-		actual, private, err := cleanupDirectories(root, id)
-		if err != nil || actual != parent || private != stage {
-			return errors.Join(errSeedCleanup, err, root.Close())
-		}
-		err = d.finishCleanup(root, id, path, (*os.Root).Rename)
-		if err == nil {
-			dir := ".queue-seed-" + id
-			root.Remove(filepath.Join(dir, "seed.db"))
-			root.Remove(dir)
-		}
-		if err := errors.Join(err, root.Close()); err != nil {
+		if err := d.resumeCleanup(id, path, parent, stage, live); err != nil {
 			return errors.Join(errSeedCleanup, err)
 		}
 	}
 }
 
-func (d *DB) finishCleanup(root *os.Root, id, path string, capture func(*os.Root, string, string) error) error {
-	staged := filepath.Join(".queue-seed-"+id, "seed.db")
-	if err := discardExpiredLink(root, staged, filepath.Base(path), capture); err != nil {
+func (d *DB) resumeCleanup(id, path, parent, stage string, live bool) error {
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
 		return err
 	}
+	defer root.Close()
+	private, err := root.OpenRoot(".queue-seed-" + id)
+	if err != nil {
+		return err
+	}
+	defer private.Close()
+	s := seedStage{root, private, id, path}
+	actual, identity, err := s.identities()
+	if err != nil || actual != parent || identity != stage {
+		return errors.Join(errSeedCleanup, err)
+	}
+	// Recovery has already checked every live pin and confirmed surviving
+	// publications. Only an expired or unpublished copy needs rollback.
+	if !live {
+		if err := s.discardExpiredLink(captureSeed); err != nil {
+			return err
+		}
+	}
+	if err := d.forgetCleanup(id); err != nil {
+		return err
+	}
+	s.remove()
+	return nil
+}
+
+func (d *DB) forgetCleanup(id string) error {
 	return d.updateJournal(func(tx *sql.Tx) error {
 		_, err := tx.Exec("DELETE FROM migration_cleanup WHERE id=?", id)
 		return err
@@ -96,26 +125,26 @@ func (d *DB) finishCleanup(root *os.Root, id, path string, capture func(*os.Root
 
 // A restart can find the original name, a captured link, or both names
 // after a successful restore. Only discard a file we can still account for.
-func discardExpiredLink(root *os.Root, staged, name string, capture func(*os.Root, string, string) error) error {
-	original, err := root.Lstat(staged)
+func (s seedStage) discardExpiredLink(capture func(seedStage) error) error {
+	original, err := s.private.Lstat("seed.db")
 	if err != nil {
 		return err
 	}
-	captured := staged + ".expired"
-	current, err := root.Lstat(captured)
+	name := filepath.Base(s.path)
+	const captured = "seed.db.expired"
+	current, err := s.private.Lstat(captured)
 	if errors.Is(err, os.ErrNotExist) {
-		dest, err := root.Lstat(name)
+		dest, err := s.parent.Lstat(name)
 		if errors.Is(err, os.ErrNotExist) || (err == nil && !os.SameFile(original, dest)) {
-			// A previous run may have finished the unlink before crashing.
-			return errors.Join(syncSeedDir(root, "."), syncSeedDir(root, filepath.Dir(staged)))
+			return errors.Join(syncSeedDir(s.parent), syncSeedDir(s.private))
 		}
 		if err != nil {
 			return err
 		}
-		if err := capture(root, name, captured); err != nil {
+		if err := capture(s); err != nil {
 			return err
 		}
-		current, err = root.Lstat(captured)
+		current, err = s.private.Lstat(captured)
 		if err != nil {
 			return err
 		}
@@ -123,20 +152,18 @@ func discardExpiredLink(root *os.Root, staged, name string, capture func(*os.Roo
 		return err
 	}
 	if !os.SameFile(original, current) {
-		if err := root.Link(captured, name); err != nil {
-			dest, statErr := root.Lstat(name)
+		if err := linkSeed(s, captured); err != nil {
+			dest, statErr := s.parent.Lstat(name)
 			if !errors.Is(err, os.ErrExist) || statErr != nil || !os.SameFile(current, dest) {
 				return fmt.Errorf("store: restore changed seed destination: %w", errors.Join(err, statErr))
 			}
 		}
 	}
-	// Persist the public name (or its removal) before releasing the
-	// private link. Forget the intent only once both directories agree.
-	if err := syncSeedDir(root, "."); err != nil {
+	if err := syncSeedDir(s.parent); err != nil {
 		return err
 	}
-	if err := root.Remove(captured); err != nil {
+	if err := s.private.Remove(captured); err != nil {
 		return err
 	}
-	return syncSeedDir(root, filepath.Dir(staged))
+	return syncSeedDir(s.private)
 }
