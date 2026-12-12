@@ -25,7 +25,7 @@ const wheelPlanFile = "pylock.toml"
 type wheelPlan struct {
 	document map[string]any
 	packages []map[string]any
-	digests  []string
+	owners   map[string]string // candidate digest to distribution and version
 }
 
 func parseWheelPlan(data []byte, authored bool) (wheelPlan, error) {
@@ -41,9 +41,11 @@ func parseWheelPlan(data []byte, authored bool) (wheelPlan, error) {
 	if err := toml.Unmarshal(data, &raw); err != nil || raw.Version != "1.0" || raw.Creator != "uv" {
 		return wheelPlan{}, badPlan
 	}
-	var digests []string
+	owners := make(map[string]string)
 	for _, pkg := range raw.Packages {
-		if pkg["name"] == nil || pkg["version"] == nil {
+		name, _ := pkg["name"].(string)
+		version, _ := pkg["version"].(string)
+		if name == "" || version == "" {
 			return wheelPlan{}, badPlan
 		}
 		if pkg["directory"] != nil || pkg["vcs"] != nil || authored && pkg["sdist"] != nil {
@@ -66,6 +68,7 @@ func parseWheelPlan(data []byte, authored bool) (wheelPlan, error) {
 		// An export is portable and can include a source alternative for a
 		// wheel package. Give uv only wheels when it selects for this host.
 		delete(pkg, "sdist")
+		id := normalizedPackage(name) + "==" + version
 		for _, candidate := range wheelCandidates(pkg) {
 			wheel, err := reportedWheel(candidate)
 			if err != nil {
@@ -74,7 +77,7 @@ func parseWheelPlan(data []byte, authored bool) (wheelPlan, error) {
 			if wheel.size > 0 && !authored {
 				return wheelPlan{}, noWheel
 			}
-			digests = append(digests, wheel.digest)
+			owners[wheel.digest] = id
 		}
 	}
 	doc := map[string]any{"lock-version": raw.Version, "created-by": raw.Creator, "packages": raw.Packages}
@@ -84,8 +87,28 @@ func parseWheelPlan(data []byte, authored bool) (wheelPlan, error) {
 	if len(raw.Envs) != 0 {
 		doc["environments"] = raw.Envs
 	}
-	slices.Sort(digests)
-	return wheelPlan{document: doc, packages: raw.Packages, digests: slices.Compact(digests)}, nil
+	return wheelPlan{document: doc, packages: raw.Packages, owners: owners}, nil
+}
+
+// uv can report several compatible wheels for a native package. Only
+// the archive it installed identifies the image. Bind each digest to its
+// distribution so swapping two packages' candidates changes the key.
+func (p wheelPlan) imageKey(recipe string, installed []string) string {
+	if len(installed) != len(p.packages) {
+		return ""
+	}
+	selected := make(map[string]string, len(installed))
+	for _, digest := range installed {
+		id := p.owners[digest]
+		if id == "" || selected[id] != "" {
+			return ""
+		}
+		selected[id] = digest
+	}
+	return hash(struct {
+		Recipe string
+		Wheels map[string]string
+	}{recipe, selected})
 }
 
 func wheelCandidates(pkg map[string]any) []any {
@@ -131,108 +154,12 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 	if logs == nil {
 		logs = io.Discard
 	}
-	// An exact version alone does not identify immutable bytes. Resolve
-	// before lookup and keep the prior image available to existing views.
-	var resolved wheelPlan
-	if raw := req.Recipe.Files["requirements.txt"]; req.PrivateRoot != "" && !isImageRecipe(req.Recipe) &&
-		len(raw) != 0 && !publicRequirements(string(raw)) {
-		if req.CacheOnly {
-			return contract.Activation{}, viewUnavailable("cache-only shared requirements builds need SHA-256 pins")
-		}
-		resolved, err = c.resolveRegistry(ctx, req, logs)
-		if err != nil {
-			return contract.Activation{}, publicStep("could not resolve current registry wheels", err, ctx)
-		}
-		req.Recipe.Key = hash(struct {
-			Recipe string
-			Wheels []string
-		}{req.Recipe.Key, resolved.digests})
-	}
-	key := req.Recipe.Key
-	var unlock func()
-	if req.CacheOnly {
-		var ok bool
-		unlock, ok = c.tryLockKey(key)
-		if !ok {
-			return contract.Activation{}, unavailableImage(req, "environment image cache key is busy")
-		}
-	} else {
-		unlock, err = c.lockKeyContext(ctx, key)
-		if err != nil {
-			return contract.Activation{}, err
-		}
-	}
-	defer func() {
-		if unlock != nil {
-			unlock()
-		}
-	}()
-	if err := ctx.Err(); err != nil {
+	m, ready, err := c.acquirePublic(ctx, req, logs)
+	if err != nil {
 		return contract.Activation{}, err
 	}
+	key := m.Key
 	dir := c.envDir(key)
-	m, readErr := readMarker(dir)
-	ready := readErr == nil && m.Key == key && m.WheelRecordsChecked &&
-		(m.Public && !req.Recipe.IsolatedImage() || m.IsolatedBuild && req.Recipe.IsolatedImage())
-	if ready && resolved.document != nil && !slices.Equal(m.WheelDigests, resolved.digests) {
-		return contract.Activation{}, viewUnavailable("the image's wheel digests do not match the registry")
-	}
-	if !ready {
-		if req.CacheOnly {
-			if req.PrivateRoot != "" && !isImageRecipe(req.Recipe) && !publicPythonRecipe(req.Recipe) {
-				return contract.Activation{}, viewUnavailable("no verified image is ready. Shared uv.lock builds need verified public registry wheels for every dependency")
-			}
-			return contract.Activation{}, unavailableImage(req, "environment image is no longer ready")
-		}
-		if req.ViewRoot != "" && !req.ForceImageCopy && (!isImageRecipe(req.Recipe) || req.ImageCopyRoot == "") {
-			if err := c.probeView(ctx, req); err != nil {
-				return contract.Activation{}, err
-			}
-		}
-		// Attempt-local installs and explicit wheel images have no ordinary
-		// shared disk admission. Reserve before journaling and downloading.
-		if c.sweep != nil && !req.Recipe.IsolatedImage() && (req.Recipe.LockedWheels() || req.PrivateRoot != "") {
-			hold, err := c.sweep.Need(ctx, c.root, c.measuredBytes(key))
-			if err != nil {
-				return contract.Activation{}, err
-			}
-			defer hold.Release()
-		}
-		if req.RecordPublicEnvironment != nil {
-			if err := req.RecordPublicEnvironment(key); err != nil {
-				return contract.Activation{}, err
-			}
-		}
-		if _, statErr := os.Lstat(dir); statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
-			return contract.Activation{}, statErr
-		} else if statErr == nil {
-			if err := c.removeEnvironment(key); err != nil {
-				return contract.Activation{}, err
-			}
-		}
-		if err := ctx.Err(); err != nil {
-			return contract.Activation{}, err
-		}
-		if req.Recipe.IsolatedImage() {
-			m, err = c.buildIsolated(ctx, req, logs)
-			if err != nil {
-				return contract.Activation{}, err
-			}
-		} else {
-			m, err = c.buildPublic(ctx, req, logs, resolved)
-		}
-		if err != nil {
-			return contract.Activation{}, publicStep("could not build a verified wheel image", err, ctx)
-		}
-	}
-
-	now := c.clock.Now()
-	_ = os.Chtimes(filepath.Join(dir, markerFile), now, now)
-	c.mu.Lock()
-	c.inUse[key]++
-	c.mu.Unlock()
-	unlock()
-	unlock = nil
 
 	// A published image does not expose the shared activation path.
 	act := contract.Activation{Key: key, Build: m.Build}
@@ -274,6 +201,238 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 		}
 	}
 	return act, nil
+}
+
+// The recipe lock serializes refresh and installation. For an unhashed
+// recipe the selected image has its own key, also locked against eviction
+// until the attempt has acquired its hold.
+func (c *Cache) acquirePublic(ctx context.Context, req contract.EnvRequest, logs io.Writer) (marker, bool, error) {
+	recipe := req.Recipe.Key
+	var unlock func()
+	var err error
+	if req.CacheOnly {
+		var ok bool
+		unlock, ok = c.tryLockKey(recipe)
+		if !ok {
+			return marker{}, false, unavailableImage(req, "environment image cache key is busy")
+		}
+	} else {
+		unlock, err = c.lockKeyContext(ctx, recipe)
+		if err != nil {
+			return marker{}, false, err
+		}
+	}
+	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return marker{}, false, err
+	}
+
+	var resolved wheelPlan
+	if raw := req.Recipe.Files["requirements.txt"]; req.PrivateRoot != "" && !isImageRecipe(req.Recipe) &&
+		len(raw) != 0 && !publicRequirements(string(raw)) {
+		if req.CacheOnly {
+			return marker{}, false, viewUnavailable("cache-only shared requirements builds need SHA-256 pins")
+		}
+		resolved, err = c.resolveRegistry(ctx, req, logs)
+		if err != nil {
+			return marker{}, false, publicStep("could not resolve current registry wheels", err, ctx)
+		}
+	}
+	if m, ok, err := c.readyPublic(ctx, req.Recipe, resolved); ok || err != nil {
+		return m, ok, err
+	}
+	if req.CacheOnly {
+		if req.PrivateRoot != "" && !isImageRecipe(req.Recipe) && !publicPythonRecipe(req.Recipe) {
+			return marker{}, false, viewUnavailable("no verified image is ready. Shared uv.lock builds need verified public registry wheels for every dependency")
+		}
+		return marker{}, false, unavailableImage(req, "environment image is no longer ready")
+	}
+	if req.ViewRoot != "" && !req.ForceImageCopy && (!isImageRecipe(req.Recipe) || req.ImageCopyRoot == "") {
+		if err := c.probeView(ctx, req); err != nil {
+			return marker{}, false, err
+		}
+	}
+	// Attempt-local installs and explicit wheel images have no ordinary
+	// shared disk admission. Reserve before journaling and downloading.
+	if c.sweep != nil && !req.Recipe.IsolatedImage() && (req.Recipe.LockedWheels() || req.PrivateRoot != "") {
+		hold, err := c.sweep.Need(ctx, c.root, c.measuredBytes(recipe))
+		if err != nil {
+			return marker{}, false, err
+		}
+		defer hold.Release()
+	}
+	if resolved.document == nil {
+		if err := c.startPublicImage(ctx, req, recipe); err != nil {
+			return marker{}, false, err
+		}
+	}
+	if req.Recipe.IsolatedImage() {
+		m, err := c.buildIsolated(ctx, req, logs)
+		if err != nil {
+			return marker{}, false, err
+		}
+		c.holdPublic(m.Key)
+		return m, false, nil
+	}
+	m, reused, err := c.buildPublic(ctx, req, logs, resolved)
+	if err == nil && resolved.document != nil {
+		if err := c.saveSelection(recipe, m.WheelDigests); err != nil {
+			c.Release(m.Key)
+			return marker{}, false, publicStep("could not record selected wheels", err, ctx)
+		}
+	}
+	return m, reused, err
+}
+
+func (c *Cache) selectionFile(recipe string) string {
+	return filepath.Join(c.root, "wheel-selections", recipe)
+}
+
+func (c *Cache) readyPublic(ctx context.Context, r contract.EnvironmentRecipe, resolved wheelPlan) (marker, bool, error) {
+	key := r.Key
+	var installed []string
+	if resolved.document != nil {
+		// The last selection is only a lookup hint. Recompute its identity
+		// from today's candidates and check the published marker as well.
+		b, err := os.ReadFile(c.selectionFile(r.Key))
+		if err != nil || json.Unmarshal(b, &installed) != nil {
+			return marker{}, false, nil
+		}
+		key = resolved.imageKey(r.Key, installed)
+		if key == "" {
+			return marker{}, false, nil
+		}
+		unlock, err := c.lockKeyContext(ctx, key)
+		if err != nil {
+			return marker{}, false, err
+		}
+		defer unlock()
+	}
+	return c.holdReadyImage(r, key, installed)
+}
+
+// The caller holds the image key against eviction.
+func (c *Cache) holdReadyImage(r contract.EnvironmentRecipe, key string, installed []string) (marker, bool, error) {
+	m, err := readMarker(c.envDir(key))
+	ready := err == nil && m.Key == key && m.WheelRecordsChecked &&
+		(m.Public && !r.IsolatedImage() || m.IsolatedBuild && r.IsolatedImage())
+	if !ready {
+		return marker{}, false, nil
+	}
+	if key != r.Key && !slices.Equal(m.WheelDigests, installed) {
+		return marker{}, false, viewUnavailable("the image's wheel digests do not match the registry")
+	}
+	c.holdPublic(key)
+	return m, true, nil
+}
+
+func (c *Cache) holdPublic(key string) {
+	now := c.clock.Now()
+	_ = os.Chtimes(filepath.Join(c.envDir(key), markerFile), now, now)
+	c.mu.Lock()
+	c.inUse[key]++
+	c.mu.Unlock()
+}
+
+func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs io.Writer, resolved wheelPlan) (m marker, reused bool, err error) {
+	recipe := req.Recipe.Key
+	start := time.Now()
+	stage := filepath.Join(c.root, publicBuilds, recipe)
+	if err := c.cleanPublicBuild(ctx, stage); err != nil {
+		return marker{}, false, err
+	}
+	defer func() {
+		if cleanup := os.RemoveAll(stage); cleanup != nil {
+			if err == nil {
+				c.Release(m.Key)
+			}
+			err = errors.Join(err, cleanup)
+		}
+	}()
+	m, err = c.installPublic(ctx, req, logs, resolved, stage)
+	if err != nil {
+		return marker{}, false, publicStep("could not build a verified wheel image", err, ctx)
+	}
+	if resolved.document != nil {
+		m.Key = resolved.imageKey(recipe, m.WheelDigests)
+		if m.Key == "" {
+			return marker{}, false, fmt.Errorf("%w: installed wheels differ from the registry plan", contract.ErrPublicEnvironment)
+		}
+		unlock, err := c.lockKeyContext(ctx, m.Key)
+		if err != nil {
+			return marker{}, false, err
+		}
+		defer unlock()
+		// A registry can restore a previously withdrawn wheel while the
+		// corresponding image is still in use by an earlier attempt.
+		if prior, ready, err := c.holdReadyImage(req.Recipe, m.Key, m.WheelDigests); ready || err != nil {
+			return prior, ready, err
+		}
+		if err := c.startPublicImage(ctx, req, m.Key); err != nil {
+			return marker{}, false, err
+		}
+		if err := c.retainSelection(ctx, stage, m); err != nil {
+			return marker{}, false, publicStep("could not retain selected wheels", err, ctx)
+		}
+	}
+	m, err = c.publishPublic(ctx, stage, m, start)
+	if err != nil {
+		return marker{}, false, publicStep("could not publish a verified wheel image", err, ctx)
+	}
+	c.recordBytes(recipe, m.Bytes)
+	c.holdPublic(m.Key)
+	return m, false, nil
+}
+
+func (c *Cache) startPublicImage(ctx context.Context, req contract.EnvRequest, key string) error {
+	if req.RecordPublicEnvironment != nil {
+		if err := req.RecordPublicEnvironment(key); err != nil {
+			return err
+		}
+	}
+	if _, err := os.Lstat(c.envDir(key)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	} else if err == nil {
+		if err := c.removeEnvironment(key); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func (c *Cache) retainSelection(ctx context.Context, stage string, m marker) error {
+	if err := os.MkdirAll(filepath.Join(c.root, publicWheelDir), 0700); err != nil {
+		return err
+	}
+	for _, digest := range m.WheelDigests {
+		if err := c.recordWheelUse(m.Key, digest); err != nil {
+			return err
+		}
+		key := publicWheelDir + "/" + digest
+		unlock, err := c.lockKeyContext(ctx, key)
+		if err != nil {
+			return err
+		}
+		// Only cache misses produced a staged file.
+		err = os.Rename(filepath.Join(stage, key), filepath.Join(c.root, key))
+		unlock()
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Cache) saveSelection(recipe string, digests []string) error {
+	selection := c.selectionFile(recipe)
+	if err := os.MkdirAll(filepath.Dir(selection), 0700); err != nil {
+		return err
+	}
+	b, err := json.Marshal(digests)
+	if err != nil {
+		return err
+	}
+	return writeFile(selection, b)
 }
 
 func unavailableImage(req contract.EnvRequest, reason string) error {
@@ -324,15 +483,8 @@ func readWheelPlan(stage string, authored bool) (wheelPlan, error) {
 	return parseWheelPlan(data, authored)
 }
 
-// A resolution owns only its temporary build directory. The immutable
-// image gets its own lock once the registry has identified the wheels.
 func (c *Cache) resolveRegistry(ctx context.Context, req contract.EnvRequest, logs io.Writer) (_ wheelPlan, err error) {
 	r := req.Recipe
-	unlock, err := c.lockKeyContext(ctx, r.Key)
-	if err != nil {
-		return wheelPlan{}, err
-	}
-	defer unlock()
 	stage := filepath.Join(c.root, publicBuilds, r.Key)
 	if err := c.cleanPublicBuild(ctx, stage); err != nil {
 		return wheelPlan{}, err
@@ -356,14 +508,8 @@ func (c *Cache) resolveRegistry(ctx context.Context, req contract.EnvRequest, lo
 	return readWheelPlan(stage, false)
 }
 
-func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs io.Writer, resolved wheelPlan) (_ marker, err error) {
+func (c *Cache) installPublic(ctx context.Context, req contract.EnvRequest, logs io.Writer, resolved wheelPlan, stage string) (marker, error) {
 	r := req.Recipe
-	start := time.Now()
-	stage := filepath.Join(c.root, publicBuilds, r.Key)
-	if err := c.cleanPublicBuild(ctx, stage); err != nil {
-		return marker{}, err
-	}
-	defer func() { err = errors.Join(err, os.RemoveAll(stage)) }()
 	if err := os.MkdirAll(stage, 0700); err != nil {
 		return marker{}, err
 	}
@@ -422,7 +568,10 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 			return marker{}, err
 		}
 	}
-	wheelLock, server, err := c.serveWheels(ctx, stage, r.Key, r.WheelProject, plan)
+	if resolved.document != nil {
+		m.Key = "" // uv has not selected the image's wheels yet
+	}
+	wheelLock, server, err := c.serveWheels(ctx, stage, m.Key, r.WheelProject, plan)
 	if err != nil {
 		return marker{}, err
 	}
@@ -475,13 +624,15 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 	}
 	slices.Sort(m.WheelDigests)
 	m.WheelDigests = slices.Compact(m.WheelDigests)
-	if resolved.document != nil && !slices.Equal(m.WheelDigests, resolved.digests) {
-		return marker{}, fmt.Errorf("%w: installed wheels differ from the registry plan", contract.ErrPublicEnvironment)
-	}
+	return m, nil
+}
+
+func (c *Cache) publishPublic(ctx context.Context, stage string, m marker, start time.Time) (marker, error) {
+	image := filepath.Join(stage, "image")
 	if err := normalizeImageLinks(ctx, image); err != nil {
 		return marker{}, err
 	}
-	if err := relocatePython(ctx, image, image, c.envDir(r.Key), overwrite); err != nil {
+	if err := relocatePython(ctx, image, image, c.envDir(m.Key), overwrite); err != nil {
 		return marker{}, err
 	}
 	if err := context.Cause(ctx); err != nil {
@@ -500,11 +651,10 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 		return marker{}, err
 	}
 	if err := c.publishEnvironment(ctx, image, func() error {
-		return os.Rename(image, c.envDir(r.Key))
+		return os.Rename(image, c.envDir(m.Key))
 	}); err != nil {
 		return marker{}, err
 	}
-	c.recordBytes(r.Key, m.Bytes)
 	return m, nil
 }
 

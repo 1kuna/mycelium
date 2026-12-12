@@ -116,14 +116,16 @@ func (w *wheelServer) fetch(ctx context.Context, key, scratch string, entry *ser
 		return
 	}
 	c := w.wheelCache()
-	if entry.err = c.recordWheelUse(key, entry.wheel.digest); entry.err != nil {
-		return
+	if key != "" {
+		if entry.err = c.recordWheelUse(key, entry.wheel.digest); entry.err != nil {
+			return
+		}
 	}
 	c.mu.Lock()
 	c.inUse[publicWheelDir+"/"+entry.wheel.digest]++
 	c.mu.Unlock()
 	entry.held = true
-	entry.file, entry.err = c.openDirectWheel(ctx, entry.wheel, scratch)
+	entry.file, entry.err = c.openDirectWheel(ctx, entry.wheel, scratch, key != "")
 }
 
 func (w *wheelServer) close() error {
@@ -197,12 +199,17 @@ func (w *wheelServer) openProjectWheel(ctx context.Context, scratch string, whee
 	return verifyCachedWheel(ctx, dest, wheel)
 }
 
-func (c *Cache) openDirectWheel(ctx context.Context, wheel directWheel, scratch string) (*os.File, error) {
+func (c *Cache) openDirectWheel(ctx context.Context, wheel directWheel, scratch string, retain bool) (*os.File, error) {
 	key := publicWheelDir + "/" + wheel.digest
 	cached := filepath.Join(c.root, key)
 	f, err := c.cachedWheel(ctx, key, cached, scratch, wheel)
 	if f != nil || err != nil {
 		return f, err
+	}
+	// Unhashed requirements get their immutable key only after uv selects
+	// the wheels. Never leave a shared download before journaling that key.
+	if !retain {
+		cached = filepath.Join(scratch, key)
 	}
 	if err := os.MkdirAll(filepath.Dir(cached), 0700); err != nil {
 		return nil, err

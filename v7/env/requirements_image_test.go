@@ -17,18 +17,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pelletier/go-toml/v2"
 	"mycelium/v7/contract"
 )
+
+type protectedRunner struct{ execRunner }
+
+func (*protectedRunner) ProtectsPublicImages() bool { return true }
 
 // Stand in for the registry resolution only. Real uv installs the broker's
 // wheel plan and checks the submitted pins against the selected artifacts.
 type registryRunner struct {
-	execRunner
+	protectedRunner
 	plan        []byte
 	resolutions int
 }
-
-func (*registryRunner) ProtectsPublicImages() bool { return true }
 
 func (r *registryRunner) Start(ctx context.Context, spec contract.ProcessSpec) (contract.Process, error) {
 	if !slices.Contains(spec.Command, "compile") {
@@ -54,6 +57,8 @@ func TestEphemeralRegistryPinsReuseVerifiedWheels(t *testing.T) {
 	payload := fixtureWheel(t, "fixture_pkg")
 	digest := fmt.Sprintf("%x", sha256.Sum256(payload))
 	const source = "https://files.pythonhosted.org/packages/fixture_pkg-1.0-py3-none-any.whl"
+	const alternate = "https://files.pythonhosted.org/packages/fixture_pkg-1.0-cp39-cp39-win32.whl"
+	other := strings.Repeat("a", 64)
 	previous := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = previous })
 	http.DefaultTransport = wheelTransport(func(r *http.Request) (*http.Response, error) {
@@ -65,9 +70,13 @@ func TestEphemeralRegistryPinsReuseVerifiedWheels(t *testing.T) {
 	runner := &registryRunner{}
 	sweep := &sweeper{}
 	var firstKey string
+	var firstPlan []byte
 	var starts int
 	want := "1.0"
-	for i, project := range []string{"first", "repeat", "repacked"} {
+	for i, project := range []string{"first", "repeat", "unused-changed", "repacked"} {
+		if project == "unused-changed" {
+			other = strings.Repeat("b", 64)
+		}
 		if project == "repacked" {
 			// The project, file URL and package version do not identify the
 			// wheel bytes. The registry replaced the archive in place.
@@ -80,8 +89,11 @@ created-by = "uv"
 [[packages]]
 name = "fixture-pkg"
 version = "1.0"
-wheels = [{url = %q, hashes = {sha256 = %q}}]
-`, source, digest)
+wheels = [
+  {url = %q, hashes = {sha256 = %q}},
+  {url = %q, hashes = {sha256 = %q}},
+]
+`, alternate, other, source, digest)
 		spec := contract.Spec{Project: project, WorkerData: contract.WorkerDataEphemeral,
 			Environment: contract.Environment{LockFile: "requirements.txt", Python: python,
 				Files: map[string][]byte{"requirements.txt": []byte("Fixture.Pkg==1.0  # exact pin\n")}}}
@@ -99,6 +111,24 @@ wheels = [{url = %q, hashes = {sha256 = %q}}]
 		var retained string
 		req := contract.EnvRequest{Recipe: recipe, PrivateRoot: filepath.Join(attempt, "private"), ViewRoot: filepath.Join(attempt, "view"),
 			RecordPublicEnvironment: func(key string) error { retained = key; return nil }}
+		if project == "first" {
+			t.Run("journal failure", func(t *testing.T) {
+				unrecorded := New(t.TempDir(), &sweeper{}, &registryRunner{plan: runner.plan}).(*Cache)
+				unrecorded.public.cloneTree = testCopyView(t)
+				refused := errors.New("journal refused")
+				failed := req
+				failed.RecordPublicEnvironment = func(key string) error {
+					if exists(unrecorded.public.envDir(key)) || len(unrecorded.public.publicWheelEntries()) != 0 {
+						t.Fatal("image or download retained before the journal write")
+					}
+					return refused
+				}
+				_, err := unrecorded.Prepare(t.Context(), failed)
+				if !errors.Is(err, refused) || len(unrecorded.public.Entries()) != 0 || exists(failed.ViewRoot) {
+					t.Fatalf("failed journal left a retained artifact or view: %v", err)
+				}
+			})
+		}
 		req.CacheOnly = true
 		if _, err := cache.Prepare(t.Context(), req); !errors.Is(err, contract.ErrPublicViewUnavailable) ||
 			retained != "" || len(runner.started()) != starts || runner.resolutions != i {
@@ -131,8 +161,9 @@ wheels = [{url = %q, hashes = {sha256 = %q}}]
 		}
 		switch project {
 		case "first":
+			firstPlan = runner.plan
 			firstKey, starts = act.Key, len(runner.started())
-		case "repeat":
+		case "repeat", "unused-changed":
 			if act.Key != firstKey || len(runner.started()) != starts || len(sweep.needs) != 1 {
 				t.Fatalf("reopened cache started another build: %q, %d steps, admissions %v", act.Key, len(runner.started())-starts, sweep.needs)
 			}
@@ -157,6 +188,17 @@ wheels = [{url = %q, hashes = {sha256 = %q}}]
 			if _, err := cache.Prepare(t.Context(), req); !errors.Is(err, contract.ErrPublicEnvironmentBuild) || retained != "" || exists(req.ViewRoot) {
 				t.Fatalf("failed refresh must not activate an existing image: %v, %q", err, retained)
 			}
+			// A restored selection must not replace an image still serving
+			// another attempt. Its original verified wheel is cached too.
+			runner.plan = firstPlan
+			cache.public.holdPublic(firstKey)
+			restored, err := cache.Prepare(t.Context(), req)
+			cache.public.Release(firstKey)
+			if err != nil || restored.Key != firstKey || retained != firstKey {
+				t.Fatalf("restored selection lost the original image: %v, %q", err, restored.Key)
+			}
+			restored.CloseViews()
+			cache.Release(restored.Key)
 			runner.plan = plan
 		}
 	}
@@ -168,5 +210,93 @@ wheels = [{url = %q, hashes = {sha256 = %q}}]
 	_, err := cache.public.preparePublic(t.Context(), contract.EnvRequest{Recipe: bad})
 	if err == nil || !strings.Contains(err.Error(), "uv rejected the submitted requirement pins") || exists(cache.public.envDir(bad.Key)) {
 		t.Fatalf("published despite a mismatched authored pin: %v", err)
+	}
+}
+
+func TestRegistrySelectionBindsEachWheelToItsPackage(t *testing.T) {
+	plan := wheelPlan{
+		packages: make([]map[string]any, 2),
+		owners:   map[string]string{"a": "first==1", "b": "first==1", "c": "second==2"},
+	}
+	installed := []string{"b", "c"}
+	key := plan.imageKey("recipe", installed)
+	if key == "" || plan.imageKey("recipe", []string{"a", "b"}) != "" || plan.imageKey("recipe", []string{"b"}) != "" {
+		t.Fatal("expected exactly one selected wheel per package")
+	}
+	plan.owners["b"], plan.owners["c"] = plan.owners["c"], plan.owners["b"]
+	if plan.imageKey("recipe", installed) == key {
+		t.Fatal("reassigned wheel digests matched the old image")
+	}
+}
+
+func TestNativeRegistryWheelSelection(t *testing.T) {
+	if os.Getenv("MYCE_TEST_REAL_UV") != "1" {
+		t.Skip("requires uv and public package downloads")
+	}
+	root := t.TempDir()
+	recipe := pythonRequirements("cryptography==45.0.7\n")
+	recipe.Python = run(t, root, "python3", "-c", "import platform; print(platform.python_version())")
+	recipe.Key = publicRecipeKey(recipe)
+	sweep := &sweeper{}
+	prepare := func(runner contract.Runner) marker {
+		t.Helper()
+		cache := New(root, sweep, runner).(*Cache)
+		cache.public.cloneTree = testCopyView(t)
+		attempt := t.TempDir()
+		var recorded string
+		before := time.Now()
+		act, err := cache.Prepare(t.Context(), contract.EnvRequest{
+			Recipe: recipe, PrivateRoot: filepath.Join(attempt, "private"), ViewRoot: filepath.Join(attempt, "view"),
+			RecordPublicEnvironment: func(key string) error { recorded = key; return nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cache.Release(act.Key)
+		defer act.CloseViews()
+		m, err := readMarker(cache.public.envDir(act.Key))
+		if err != nil || act.View == nil || recorded != act.Key || m.Key != act.Key || len(m.WheelDigests) != 1 {
+			t.Fatalf("expected a published image with one selected wheel: %+v, %v", m, err)
+		}
+		t.Logf("image %s, selected %s, prepared in %s", short(m.Key), short(m.WheelDigests[0]), time.Since(before))
+		if version := run(t, attempt, filepath.Join(act.Dir, "venv", "bin", "python"), "-c", "import cryptography; print(cryptography.__version__)"); version != "45.0.7" {
+			t.Fatalf("installed cryptography version %q", version)
+		}
+		return m
+	}
+	first := prepare(&protectedRunner{})
+	repeat := &protectedRunner{}
+	if m := prepare(repeat); m.Key != first.Key || len(sweep.needs) != 1 {
+		t.Fatalf("unchanged repeat rebuilt image %s", first.Key)
+	}
+	if steps := repeat.started(); len(steps) != 1 || !slices.Contains(steps[0].Command, "compile") {
+		t.Fatalf("repeat should only refresh the registry, got %d steps", len(steps))
+	}
+
+	// Replay a fresh plan after withdrawing only the selected wheel.
+	cache := New(root, sweep, &protectedRunner{}).(*Cache)
+	plan, err := cache.public.resolveRegistry(t.Context(), contract.EnvRequest{Recipe: recipe}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.packages) != 1 || len(plan.owners) < 2 {
+		t.Fatalf("expected multiple candidates, got %d", len(plan.owners))
+	}
+	t.Logf("withdrawing the selected wheel from %d candidates", len(plan.owners))
+	pkg := plan.packages[0]
+	pkg["wheels"] = slices.DeleteFunc(wheelCandidates(pkg), func(candidate any) bool {
+		wheel, err := reportedWheel(candidate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return wheel.digest == first.WheelDigests[0]
+	})
+	changed, err := toml.Marshal(plan.document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := prepare(&registryRunner{plan: changed})
+	if last.Key == first.Key || slices.Equal(last.WheelDigests, first.WheelDigests) || len(sweep.needs) != 2 {
+		t.Fatal("withdrawing the selected wheel did not produce a distinct image")
 	}
 }

@@ -57,9 +57,10 @@ Public-only wheel plans use shared image keys.
 For ephemeral jobs with only exact default-registry pins in
 `requirements.txt` (for example, `packaging==25.0`), a worker with protected
 views can build an image after grant. When a pin lacks a hash, each attempt
-refreshes the selected wheel digests from the registry before looking up
-the image. Matching digests allow a fresh view without reinstalling. A
-changed digest selects a separate image. The worker checks each downloaded
+refreshes the registry's list of candidate wheels. The worker reuses the
+image if every installed wheel's digest still appears under its package
+and version. Changes to unused candidates leave the image usable. A new
+selection gets a separate image. The worker checks each downloaded
 wheel and any hashes you supplied. If resolution fails, source builds are
 needed or the worker cannot provide a view, the job uses ordinary preparation.
 
