@@ -54,13 +54,16 @@ func (p *progress) disconnect() {
 func (p *progress) stopped() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.check(p.cfg.Clock.Now())
+}
+
+func (p *progress) check(now time.Time) bool {
 	select {
 	case <-p.done:
 		return true
 	default:
 	}
-	now := p.cfg.Clock.Now()
-	if !p.local.IsZero() && !now.Before(p.local) || p.pending != 0 && !now.Before(p.commit) {
+	if !p.local.IsZero() && now.Sub(p.local) >= p.cfg.LocalTimeout || p.pending != 0 && !now.Before(p.commit) {
 		p.disconnect()
 		return true
 	}
@@ -68,12 +71,13 @@ func (p *progress) stopped() bool {
 }
 
 func (p *progress) begin() error {
-	if p.stopped() {
-		return ErrWithdrawn
-	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.local = p.cfg.Clock.Now().Add(p.cfg.LocalTimeout)
+	now := p.cfg.Clock.Now()
+	if p.check(now) {
+		return ErrWithdrawn
+	}
+	p.local = now
 	return nil
 }
 
@@ -89,7 +93,7 @@ func (p *progress) proposed(index uint64) {
 	if p.pending == 0 {
 		p.pending = index
 		// Count the whole turn including proposal admission or election.
-		p.commit = p.local.Add(p.cfg.CommitTimeout - p.cfg.LocalTimeout)
+		p.commit = p.local.Add(p.cfg.CommitTimeout)
 	}
 }
 

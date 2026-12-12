@@ -146,6 +146,9 @@ func (n *Node) run(step func() error) error {
 		}
 		n.raw.Advance(rd)
 	}
+	if n.progress.stopped() {
+		return ErrWithdrawn
+	}
 	return nil
 }
 
