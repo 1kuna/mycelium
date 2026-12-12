@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"errors"
+	"os"
 	"strconv"
 
 	"mycelium/v7/contract"
@@ -43,12 +44,31 @@ func checkSeed(q interface{ QueryRow(string, ...any) *sql.Row }) error {
 	return nil
 }
 
-// BindReplica binds a marked seed at the expected final sequence to one
-// member at the initial log position (index 1, term 1). Only the migration
-// coordinator can establish that the supplied seed and manifest match.
-func BindReplica(path string, id ReplicaID) error {
+// BindReplica converts a confirmed seed to one member at index 1, term 1.
+// The coordinator must already have sealed the source and verified the manifest.
+func (j *Journal) BindReplica(path string, id ReplicaID) error {
+	return j.bindReplica(path, id, (*sql.Tx).Commit)
+}
+
+func (j *Journal) bindReplica(path string, id ReplicaID, commit func(*sql.Tx) error) error {
+	j.db.migration.Lock()
+	defer j.db.migration.Unlock()
+	if j.db.owner != j {
+		return errJournalOwner
+	}
 	if !id.Valid() {
 		return errors.New("store: missing replica identity")
+	}
+	path, err := seedPath(path)
+	if err != nil {
+		return err
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("store: expected a regular seed file")
 	}
 	d, err := OpenSeed(path)
 	if err != nil {
@@ -66,7 +86,11 @@ func BindReplica(path string, id ReplicaID) error {
 	if err := d.checkBase(tx); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("DROP TABLE IF EXISTS seed_pin"); err != nil {
+	var pin string
+	if err := tx.QueryRow("SELECT pin FROM seed_pin WHERE singleton=1").Scan(&pin); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DROP TABLE seed_pin"); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`CREATE TABLE raft_applied(
@@ -79,7 +103,30 @@ func BindReplica(path string, id ReplicaID) error {
 		id.Cluster, strconv.FormatUint(id.Member, 10), id.Generation, id.Manifest[:], id.SealedSeq, d.seq); err != nil {
 		return err
 	}
-	return tx.Commit()
+	// Stage the whole binding before release. Commit the source first so
+	// recovery never needs a marker that has already disappeared. A crash
+	// between commits leaves an unbound, retired copy requiring a new seed.
+	if err := j.db.updateJournal(func(source *sql.Tx) error {
+		if j.db.seq != id.SealedSeq {
+			return errors.New("store: source moved past the seed seal")
+		}
+		result, err := source.Exec(`DELETE FROM migration_pins WHERE id=? AND id<>''
+			AND id IN (SELECT id FROM migration_seeds WHERE path=? AND published=1)`, pin, path)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return errors.New("store: binding requires a live confirmed seed at its registered path")
+		}
+		return j.db.trimJournal(source)
+	}); err != nil {
+		return err
+	}
+	return commit(tx)
 }
 
 // OpenReplica resumes a bound copy without running any local migrations.

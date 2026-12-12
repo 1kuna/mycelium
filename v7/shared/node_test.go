@@ -102,7 +102,7 @@ func newNetwork(t *testing.T, source *store.DB, bootstrap store.ReplicaID) *netw
 			if _, err := journal.BackupSeed(t.Context(), r.queuePath); err != nil {
 				t.Fatal(err)
 			}
-			if err := store.BindReplica(r.queuePath, r.id); err != nil {
+			if err := journal.BindReplica(r.queuePath, r.id); err != nil {
 				t.Fatal(err)
 			}
 		}
