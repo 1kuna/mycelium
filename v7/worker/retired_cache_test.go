@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+
+	"mycelium/v7/contract"
 )
 
 type onePassSweeper struct {
@@ -18,9 +20,9 @@ type onePassSweeper struct {
 	done context.CancelFunc
 }
 
-func (s onePassSweeper) Need(context.Context, string, uint64) error {
+func (s onePassSweeper) Need(context.Context, string, uint64) (contract.DiskReservation, error) {
 	s.done()
-	return nil
+	return fakeDiskReservation{}, nil
 }
 
 func TestMaintenanceRetiresOnlyR677WorkerCaches(t *testing.T) {

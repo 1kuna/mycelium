@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	planner "mycelium/v7/plan"
 )
 
 func fleet() contract.View {
@@ -45,6 +46,38 @@ func TestResolveNamesWhyEachMachineCan(t *testing.T) {
 			t.Errorf("resolve reply lacks %s", field)
 		}
 	}
+}
+
+func TestResolveRequiresRequestedVariantCores(t *testing.T) {
+	v := fleet()
+	v.Machines = v.Machines[:1]
+	m := &v.Machines[0]
+	m.Inventory.Sandbox = []string{"bwrap"}
+	x := contract.Extension{Name: "demo", Version: "1", Variants: []contract.ExtensionVariant{{
+		Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"},
+		Needs:  contract.ResourceNeeds{CPUCores: 8},
+	}}}
+	body, err := json.Marshal(resolveRequest{Spec: contract.Spec{Project: "p", Extension: "demo@1"}, Recipe: &x})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(cores int, eligible bool, reason string) {
+		t.Helper()
+		m.Inventory.LogicalCPUs = cores
+		out, err := Resolve(t.Context(), body, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := out.(ResolveReport)
+		if len(r.Targets) != 1 || r.Targets[0].Eligible != eligible || (r.Hold == nil) != eligible ||
+			(len(r.Resolved) == 1) != eligible || !strings.Contains(r.Targets[0].Reason, reason) {
+			t.Fatalf("resolve on %d cores: %+v", cores, r)
+		}
+	}
+	check(4, false, "too few cores")
+	check(8, true, "eligible")
+	v.Policy.Allow = map[string][]string{"p": {"elsewhere"}}
+	check(8, false, "allow-list")
 }
 
 func TestResolveDistinguishesUncheckedToolsFromMissingTools(t *testing.T) {
@@ -125,5 +158,48 @@ func TestResolveRespectsNPMNodeLayerPlatforms(t *testing.T) {
 	if len(r.Resolved) != 1 || !strings.HasPrefix(r.Resolved[0], v.Machines[0].ID+" ") ||
 		len(r.Targets) != 2 || r.Targets[1].Eligible || !strings.Contains(r.Targets[1].Reason, "locked Pixi Node layer") {
 		t.Fatalf("resolve disagreed with the lock platform: %+v", r)
+	}
+}
+
+func TestNPMNodeLayerPlacementUsesFrozenPlatforms(t *testing.T) {
+	spec := contract.Spec{Environment: contract.Environment{Backend: "npm", LockFile: "package-lock.json", Files: map[string][]byte{
+		"package.json":      []byte(`{}`),
+		"package-lock.json": []byte(`{"lockfileVersion":3,"packages":{}}`),
+		"pixi.toml":         []byte("[workspace]"),
+		"pixi.lock":         []byte("version: 7\nplatforms: [{name: native, subdir: linux-64}]\nenvironments:\n  default:\n    channels: []\n    packages: {native: []}\npackages: []"),
+	}}}
+	variants, err := Variants(spec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view := fleet()
+	linux, mac := view.Machines[0], view.Machines[1]
+	linux.ID, linux.Inventory.Sandbox = "z-linux", []string{"bwrap"}
+	mac.ID, mac.Inventory.Sandbox = "a-mac", []string{"seatbelt"}
+	j := contract.JobView{ID: "j", Project: "p", Class: "experiment", State: contract.StateQueued,
+		Ready: true, Queued: view.At.Add(-time.Hour), Work: "w-j", Variants: variants}
+	s := contract.Snapshot{Now: view.At, Machines: []contract.MachineView{mac, linux}, Jobs: []contract.JobView{j}}
+	for i := range s.Machines {
+		m := &s.Machines[i]
+		m.Inventory.ProjectNPM, m.Lending, m.Role = true, true, "node"
+		m.Sample = contract.Sample{At: view.At, FreeCPUs: float64(m.Inventory.LogicalCPUs),
+			Pools: []contract.Pool{{Name: "ram", FreeBytes: m.Inventory.RAMBytes, CapacityBytes: m.Inventory.RAMBytes}},
+			Disk:  []contract.DiskVolume{{ID: "root", TotalBytes: 1000 << 30, FreeBytes: 500 << 30, FloorBytes: 40 << 30}}}
+	}
+	p := planner.New().Plan(s)
+	for _, err := range planner.Check(s, p) {
+		t.Error(err)
+	}
+	if len(p.Starts) != 1 || p.Starts[0].Job != j.ID || p.Starts[0].Machine != linux.ID {
+		t.Fatalf("lock for Linux ran on another route: %+v", p)
+	}
+	spec.Targets = []contract.ExecutionTarget{{OS: "darwin"}}
+	if _, err := Variants(spec, nil); err == nil {
+		t.Fatal("explicit target outside the Node layer passed compilation")
+	}
+	spec.Targets = []contract.ExecutionTarget{{OS: "linux", Arch: "amd64"}}
+	spec.Environment.Files["pixi.lock"] = []byte("version: 6\nenvironments: {default: {packages: {linux-ppc64le: []}}}\npackages: []")
+	if _, err := Variants(spec, nil); err == nil {
+		t.Fatal("lock with only an unsupported architecture passed compilation")
 	}
 }

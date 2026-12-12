@@ -189,10 +189,6 @@ func buildSystemRoots() []string {
 		"/etc/hosts", "/etc/nsswitch.conf", "/etc/resolv.conf", "/etc/protocols", "/etc/services"}
 }
 
-// track makes the supervisor the subreaper of its tree, so an orphan stays
-// its descendant whatever session it moves to.
-func track(*plan) { unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) }
-
 func confineArgv(p *plan, launcher []string) ([]string, error) {
 	pol := p.Policy
 	switch pol.Enforcer {

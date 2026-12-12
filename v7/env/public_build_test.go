@@ -611,7 +611,7 @@ func TestColdPublicViewUsesOrdinaryDiskAdmission(t *testing.T) {
 			}
 			var want []uint64
 			if scope == "shared-cold" {
-				want = []uint64{123}
+				want = []uint64{123, 123}
 			}
 			if !slices.Equal(need.needs, want) {
 				t.Fatalf("disk admission = %v, want %v", need.needs, want)
@@ -641,8 +641,8 @@ func TestPublicImageSizeCountsForRebuildAdmission(t *testing.T) {
 	if _, err := cache.Prepare(t.Context(), req); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(need.needs, []uint64{32298}) {
-		t.Fatalf("rebuild admission = %v, want [32298]", need.needs)
+	if !slices.Equal(need.needs, []uint64{32298, 32298}) {
+		t.Fatalf("rebuild admission = %v, want [32298 32298]", need.needs)
 	}
 }
 
@@ -952,7 +952,7 @@ type failedLaunchCopyReservation struct {
 	err error
 }
 
-func (s failedLaunchCopyReservation) Reserve(context.Context, string, uint64) (func(), error) {
+func (s failedLaunchCopyReservation) Reserve(context.Context, ...contract.DiskWrite) (contract.DiskReservation, error) {
 	return nil, s.err
 }
 

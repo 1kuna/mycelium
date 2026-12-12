@@ -41,7 +41,6 @@ type Queue interface {
 	Extensions(ctx context.Context) ([]Extension, error)
 	SetReceiver(ctx context.Context, project, name string, r Receiver) error
 	Receiver(ctx context.Context, project, name string) (Receiver, error)
-	WebhookSequence() uint64
 	CompletionHeads(ctx context.Context, now time.Time) (heads []CompletionDelivery, nextRetry time.Time, err error)
 	FailedCompletions(ctx context.Context, now time.Time) (int, error)
 	RecordCompletionDelivery(ctx context.Context, id string, result WebhookOutcome) error
@@ -82,6 +81,7 @@ type Queue interface {
 	// gaps, from After: a reader that falls behind continues from the change
 	// log. The channel closes only when ctx ends or the queue closes. Wait
 	// long-polls, webhooks and health alerts read it.
+	EventSequence() uint64
 	Events(ctx context.Context, after uint64) (<-chan Event, error)
 
 	// Tick runs the clocked decisions (loss, give_up_at, start windows,
@@ -260,10 +260,27 @@ type Staged struct {
 // above the disk floor (MY-58).
 type Sweeper interface {
 	Register(e Evictable)
-	Need(ctx context.Context, path string, bytes uint64) error                          // path: any path on the volume
-	Reserve(ctx context.Context, path string, bytes uint64) (release func(), err error) // hold headroom for an in-flight write
-	Trim(ctx context.Context, path string, all bool) error                              // restore cache headroom, or reclaim all idle entries
-	SetNeeded(needed map[string]string)                                                 // CheckinReply.Needed: protected cache keys
+	Need(ctx context.Context, path string, bytes uint64) (DiskReservation, error) // volume-wide hold
+	Reserve(ctx context.Context, writes ...DiskWrite) (DiskReservation, error)
+	Trim(ctx context.Context, path string, all bool) error // restore cache headroom, or reclaim all idle entries
+	SetNeeded(needed map[string]string)                    // CheckinReply.Needed: protected cache keys
+}
+
+// DiskReservation holds the pending writes against the floor until release.
+type DiskReservation interface {
+	// Allocate converts part of a private target's hold into physical space.
+	// The callback runs with admissions paused and returns true only if
+	// those bytes are physically allocated. Keep any remainder until cleanup.
+	Allocate(path string, bytes uint64, allocate func() (bool, error)) (bool, error)
+	Release()
+}
+
+// DiskWrite reserves space for a new private file or directory tree.
+// Targets in one reservation share a volume.
+type DiskWrite struct {
+	Path    string
+	Bytes   uint64
+	NoEvict bool // startup admission may only use currently free space
 }
 
 type Evictable interface {
@@ -396,13 +413,14 @@ type Custody struct {
 }
 
 type Exit struct {
-	Code     int
-	Signaled bool
-	OOM      bool   // kernel memory kill
-	DiskFull bool   // supervisor setup could not allocate disk space
-	RAMPeak  uint64 // the kernel's high-water of the tree's RAM charge at exit, page cache included (cgroup memory.peak), or the reading that crossed a cap Mycelium enforces; 0 where neither exists
-	Cause    *Cause // set when Mycelium, not the command, ended the tree (launcher or sidecar failure), or lost its exit
-	At       time.Time
+	Code           int
+	Signaled       bool
+	OOM            bool   // killed by the kernel or sampled memory enforcement
+	MemoryLimitHit bool   // the attempt's own cap caused the kill
+	DiskFull       bool   // supervisor setup could not allocate disk space
+	RAMPeak        uint64 // the kernel's high-water of the tree's RAM charge at exit, page cache included (cgroup memory.peak), or the reading that crossed a cap Mycelium enforces; 0 where neither exists
+	Cause          *Cause // set when Mycelium, not the command, ended the tree (launcher or sidecar failure), or lost its exit
+	At             time.Time
 }
 
 // CauseExitUnknown is the host-class cause of an exit no record holds: the

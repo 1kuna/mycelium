@@ -12,6 +12,9 @@ type Owner string
 // CauseDarwinJobAccountUnavailable reports a changed host capacity reading.
 const CauseDarwinJobAccountUnavailable = "darwin_job_account_unavailable"
 
+// CauseDarwinPlainJobIsolation reports an unsafe grant from the worker's layout.
+const CauseDarwinPlainJobIsolation = "darwin_plain_job_isolation"
+
 const (
 	OwnerYou          Owner = "you"           // the submitter
 	OwnerMachineOwner Owner = "machine_owner" // a personal or shared host's owner
@@ -75,6 +78,16 @@ type Reason struct {
 	Next          string     `json:"next"`              // the owner's next action
 	Detail        string     `json:"detail,omitempty"`
 	VariantAdvice []string   `json:"variant_advice,omitempty"`
+}
+
+// PlacementReason returns the plan's reason for waiting. Pauses come
+// from the live job because a resume can precede the next plan.
+func (p *Plan) PlacementReason(id string) *Reason {
+	r, ok := p.Reasons[id]
+	if !ok || r.Code == ReasonPaused || r.Code == ReasonNeedsYou {
+		return nil
+	}
+	return &r
 }
 
 // Validate is the never-stuck invariant for one reason.

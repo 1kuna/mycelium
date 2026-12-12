@@ -255,6 +255,10 @@ func (c *Cache) copyLaunchImage(ctx context.Context, source string, req contract
 			return contract.Activation{}, fmt.Errorf("clear previous environment copies: %w", err)
 		}
 	}
+	if err := ensureCopyDirectory(req.ImageCopyRoot); err != nil {
+		return contract.Activation{}, err
+	}
+	dest := filepath.Join(req.ImageCopyRoot, filepath.Base(req.ViewRoot))
 	if c.sweep != nil {
 		block, err := localfs.AllocationBlockSize(parent)
 		if err != nil {
@@ -264,16 +268,12 @@ func (c *Cache) copyLaunchImage(ctx context.Context, source string, req contract
 		if err != nil {
 			return contract.Activation{}, err
 		}
-		release, err := c.sweep.Reserve(ctx, parent, bytes)
+		hold, err := c.sweep.Reserve(ctx, contract.DiskWrite{Path: dest, Bytes: bytes})
 		if err != nil {
 			return contract.Activation{}, err
 		}
-		defer release()
+		defer hold.Release()
 	}
-	if err := ensureCopyDirectory(req.ImageCopyRoot); err != nil {
-		return contract.Activation{}, err
-	}
-	dest := filepath.Join(req.ImageCopyRoot, filepath.Base(req.ViewRoot))
 	if err := os.Mkdir(dest, 0700); err != nil {
 		return contract.Activation{}, err
 	}

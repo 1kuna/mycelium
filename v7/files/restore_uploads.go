@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"mycelium/v7/localfs"
 )
@@ -25,6 +26,24 @@ func (c *ColdTier) RestoreUploads() error {
 	restored, err := exists(filepath.Join(c.hot.root, uploadsRestored))
 	c.restoring.Store(!restored)
 	return err
+}
+
+// Keep recovery independent of a long or stalled demotion. Retry when an
+// individual demotion frees space, or on the usual maintenance cadence.
+func (c *ColdTier) runUploadRestoration(ctx context.Context) {
+	for ctx.Err() == nil {
+		err := c.restoreUploads(ctx)
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		log.Printf("queue: upload restoration deferred: %v", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.reclaimed:
+		case <-c.clock.After(time.Minute):
+		}
+	}
 }
 
 func (c *ColdTier) restoreUploads(ctx context.Context) error {
@@ -195,7 +214,7 @@ func (c *ColdTier) restoreUpload(ctx context.Context, root *os.Root, sha string)
 		if hasLocal {
 			prefix = local
 		}
-		err = matchUploadPrefix(ctx, io.TeeReader(src, tmp), prefix, st)
+		err = matchUploadPrefix(io.TeeReader(c.budget.reader(ctx, src), tmp), prefix, st)
 		if err == nil {
 			err = tmp.Sync()
 		}
@@ -242,13 +261,13 @@ func (c *ColdTier) keepLocalPrefix(ctx context.Context, nas, local uploadState) 
 			return err
 		}
 		defer blob.Close()
-		return matchUploadPrefix(ctx, blob, nas, local)
+		return matchUploadPrefix(c.budget.reader(ctx, blob), nas, local)
 	}
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	if err := matchUploadPrefix(ctx, f, nas, local); err != nil {
+	if err := matchUploadPrefix(c.budget.reader(ctx, f), nas, local); err != nil {
 		return err
 	}
 	info, err := f.Stat()
@@ -261,9 +280,8 @@ func (c *ColdTier) keepLocalPrefix(ctx context.Context, nas, local uploadState) 
 	return f.Sync()
 }
 
-func matchUploadPrefix(ctx context.Context, src io.Reader, short, long uploadState) error {
+func matchUploadPrefix(src io.Reader, short, long uploadState) error {
 	h := sha256.New()
-	src = contextReader{ctx, src}
 	var offset int64
 	for _, st := range []uploadState{short, long} {
 		_, err := io.CopyN(h, src, st.Offset-offset)

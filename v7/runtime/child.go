@@ -17,6 +17,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"mycelium/v7/contract"
 )
 
 // childArg marks a re-execution of this binary as an attempt's supervisor,
@@ -116,6 +118,7 @@ type launchStatus struct {
 	Signaled bool       `json:"signaled,omitempty"`
 	Cause    string     `json:"cause,omitempty"` // private text; the log has it too
 	Fault    string     `json:"fault,omitempty"` // public code when Mycelium, not the command, ended the attempt
+	Resource string     `json:"resource,omitempty"`
 }
 
 // Public faults (contract.Exit.Cause).
@@ -154,7 +157,8 @@ func supervise(path string) int {
 	fault := func(err error) int {
 		fmt.Fprintln(os.Stdout, "mycelium runtime:", err) // the attempt's log stream
 		fmt.Fprintf(os.Stderr, "mycelium runtime: supervisor setup: %.1024q\n", err.Error())
-		return finish(exitRecord{Code: 125, Cause: err.Error(), Fault: faultSuper, DiskFull: errors.Is(err, syscall.ENOSPC)})
+		resource := contract.HeadroomCode(err)
+		return finish(exitRecord{Code: 125, Cause: err.Error(), Fault: faultSuper, Resource: resource, DiskFull: resource == contract.CauseDiskHeadroom})
 	}
 	// Nothing of the job runs before the worker has recorded this tree's
 	// custody: without it a restarted worker could not adopt or end it.
@@ -263,7 +267,13 @@ func supervise(path string) int {
 			return fault(err)
 		}
 	}
-	track(p)
+	// A cgroup survives the supervisor. Leave its teardown to the worker,
+	// which can reach even members hidden from a process table scan.
+	if !p.KernelGroup {
+		if err := track(); err != nil {
+			return fault(err)
+		}
+	}
 	if err := cmd.Start(); err != nil {
 		return fault(err)
 	}
@@ -337,9 +347,13 @@ func supervise(path string) int {
 		}
 	}
 	waitErr := cmd.Wait()
+	if !p.KernelGroup {
+		reapOrphans(p.hasDevice("xpu"))
+	}
 	rec := exitRecord{Started: started}
 	if ended {
 		rec.Code, rec.Signaled, rec.Cause, rec.Fault = st.Code, st.Signaled, st.Cause, st.Fault
+		rec.Resource, rec.DiskFull = st.Resource, st.Resource == contract.CauseDiskHeadroom
 	} else {
 		rec.Code, rec.Cause, rec.Fault = exitCode(waitErr), "the confined launcher ended without a status", faultLauncher
 		if rec.Code == 0 {

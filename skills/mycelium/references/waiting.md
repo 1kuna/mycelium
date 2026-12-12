@@ -8,13 +8,17 @@ A field your queue doesn't return is unknown, not false.
 The [bound orchestrator thread](../t3-binding.md) gets one completion wake
 per submitted job; a job with pieces wakes it once, after its pieces settle.
 For interactive use, `myce wait JOB_A JOB_B` follows up to 256 jobs, and
-Python uses `client.wait(id)` or `client.wait_many([...])`. `--timeout` and
-interrupts stop watching only; the job keeps running. During a queue restart,
-the CLI and Python client print a retry notice and back off for up to two
-minutes. They retry reads, waits, keyed submissions and idempotent cancellation
-requests. Results resume from the received offset and verify size and SHA-256
-before publishing each file. If the queue reports a stall, read status before
-repeating the call. Reuse the same submission key after an unconfirmed submit.
+Python uses `client.wait(id)` or `client.wait_many([...])`. Waits back off
+through queue stalls, transport timeouts and restarts until a reply or the
+wait deadline. Keep the job running through a retry notice. `myce wait` exits
+0 on success, 1 on failure or cancellation, 2 on a usage or API error, 3 on
+`--timeout` and 4 on interruption. After a timeout or interruption, wait again
+with the same IDs.
+
+Other reads, keyed submissions and idempotent cancellations retry a queue
+restart for up to two minutes. Results resume from the received offset and
+verify size and SHA-256 before publication. Reuse the same submission key
+after an unconfirmed submit.
 
 ## Holds
 
@@ -73,7 +77,7 @@ what happened in words.
   When no machine can hold that, it waits as `cant_run_anywhere`; shrink the
   working set. Card memory never triggers a stop; an allocation past a card
   fails inside your program.
-- **Refused launch:** `myce logs JOB_ID` shows the build output, then
+- **Refused launch:** With logging enabled, `myce logs JOB_ID` shows the build output, then
   `mycelium: launch refused (CODE): ERROR`. A device, tool, storage or
   generic build failure is the machine's: the job runs again elsewhere with no
   waiting period. A missing or invalid save (`checkpoint_floor_missing`),
@@ -117,6 +121,9 @@ background build pauses it while the worker is running its installer and
 reporting progress, up to two hours from the queue's preparation offer.
 Waiting for a build slot, disk headroom or a retry
 consumes the window. `start_by` and `give_up_at` never pause.
+For a cold isolated Python build, `myce status` shows the bytes needed
+and the bytes available above the disk floor. A `build_disk_limit` failure
+can retry with a larger reservation learned by the worker.
 Infrastructure interruptions requeue it at most
 twice; its own failures don't retry. Other classes fail at the third
 infrastructure loss.

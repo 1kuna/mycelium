@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"mycelium/v7/contract"
@@ -106,6 +107,7 @@ func TestCLIGolden(t *testing.T) {
 		{name: "status usage", args: []string{"status", "a", "b"}, stderr: "usage: myce status", code: 1},
 		{name: "wait succeeded", args: []string{"wait", "job4"}, stdout: "job4cccc succeeded\n"},
 		{name: "wait failed", args: []string{"wait", "job4", "job5"}, stdout: "job4cccc succeeded\njob5dddd failed\n", stderr: "one or more jobs failed", code: 1},
+		{name: "wait unknown", args: []string{"wait", "missing", "--timeout", "2s"}, stderr: contract.CodeJobUnknown, code: 2},
 		{name: "wait usage", args: []string{"wait"}, stderr: "wait takes 1 to 256 job IDs", code: 2},
 		{name: "result", args: []string{"result", "job4", "--out", filepath.Join(dir, "res")}, setup: func(f *fakeAPI) {
 			f.jobs["job4cccc"].OutputRefs = contract.FileManifest{"sub/a.txt": f.put("A")}
@@ -180,6 +182,26 @@ func runCLI(t *testing.T, url, stdin string, args ...string) (string, string, in
 	var out, errOut bytes.Buffer
 	code := Main(args, strings.NewReader(stdin), &out, &errOut)
 	return out.String(), errOut.String(), code
+}
+
+func TestWaitStallIsNotAJobFailure(t *testing.T) {
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 2 {
+			send(w, contract.WaitReply{Jobs: []contract.WaitState{{ID: "demo", Revision: 1, State: contract.StateSucceeded}}})
+			return
+		}
+		refuse(w, http.StatusInternalServerError, contract.CodeQueueStalled)
+	}))
+	defer srv.Close()
+	out, diagnostic, code := runCLI(t, srv.URL, "", "wait", "demo", "--timeout", "5s")
+	if code != 0 || out != "demo succeeded\n" || !strings.Contains(diagnostic, "still waiting") {
+		t.Fatalf("recovered wait exit %d: %q %q", code, out, diagnostic)
+	}
+	out, diagnostic, code = runCLI(t, srv.URL, "", "wait", "demo", "--timeout", "100ms")
+	if code != 3 || out != "" || !strings.Contains(diagnostic, "wait timed out") || strings.Contains(diagnostic, "jobs failed") {
+		t.Fatalf("timed out wait exit %d: %q %q", code, out, diagnostic)
+	}
 }
 
 func TestHealthPrintsRetryingWebhooks(t *testing.T) {

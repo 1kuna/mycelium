@@ -16,8 +16,7 @@ func Usage(path string) (free, total uint64, err error) {
 	return free, total, err
 }
 
-// Windows does not launch protected image copies. Use the usual NTFS
-// maximum cluster size for portable copy estimates.
+// Use a conservative cluster size for portable write estimates.
 func AllocationBlockSize(string) (uint64, error) { return 64 << 10, nil }
 
 func volumeRoot(path string) (string, error) {

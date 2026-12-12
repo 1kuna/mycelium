@@ -59,6 +59,11 @@ func status(ctx context.Context, s stdio, args []string) error {
 		if _, err := fmt.Fprintln(s.out, j.ID, statusLine(j)); err != nil {
 			return err
 		}
+		if guidance := jobGuidance(j, time.Now()); guidance != "" {
+			if _, err := fmt.Fprintln(s.err, guidance); err != nil {
+				return err
+			}
+		}
 		return printPortability(s.out, j.Portability)
 	}
 	q := url.Values{}
@@ -173,6 +178,9 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		out := s.err
 		if w.State.Terminal() {
 			out = s.out
+		}
+		if w.State == contract.StateFailed {
+			fmt.Fprintln(s.err, "check myce status", w.ID, "for the failure and next action")
 		}
 		_, err := fmt.Fprintln(out, waitLine(w))
 		return err

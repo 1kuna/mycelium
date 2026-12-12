@@ -18,12 +18,12 @@ import (
 // The installer may write only on the bounded volume. Account for the
 // backing file before mounting it so installer writes cannot consume new
 // space on the worker volume between disk samples.
-func mountBuildVolume(ctx context.Context, stage string, bytes uint64) (string, error) {
+func mountBuildVolume(ctx context.Context, stage string, bytes uint64, hold contract.DiskReservation) (string, error) {
 	work := filepath.Join(stage, "work")
 	if err := os.MkdirAll(work, 0700); err != nil {
 		return "", err
 	}
-	if err := createBuildVolume(ctx, stage, work, bytes); err != nil {
+	if err := createBuildVolume(ctx, stage, work, bytes, hold); err != nil {
 		return "", err
 	}
 	mounted, err := mountedBuildVolume(stage, work)
@@ -41,6 +41,23 @@ func mountBuildVolume(ctx context.Context, stage string, bytes uint64) (string, 
 		return "", errors.New("isolated environment build volume exceeds its disk budget")
 	}
 	return work, nil
+}
+
+func allocateBuildBacking(hold contract.DiskReservation, path string, bytes uint64, allocate func() (bool, error)) error {
+	var allocated bool
+	var err error
+	if hold != nil {
+		allocated, err = hold.Allocate(path, bytes, allocate)
+	} else {
+		allocated, err = allocate()
+	}
+	if err == nil && !allocated {
+		err = syscall.ENOTSUP
+	}
+	if err != nil {
+		return buildVolumeError("reserve backing file", err)
+	}
+	return nil
 }
 
 func mountedBuildVolume(stage, work string) (bool, error) {
@@ -88,9 +105,6 @@ func (c *Cache) probeBuildVolume(ctx context.Context) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(c.project.root, 0700); err != nil {
-		return err
-	}
 	stage := filepath.Join(c.project.root, publicBuilds, buildVolumeProbeKey)
 	if err := c.project.cleanPublicBuild(ctx, stage); err != nil {
 		return err
@@ -98,16 +112,33 @@ func (c *Cache) probeBuildVolume(ctx context.Context) (err error) {
 	const probeBytes = 96 << 20
 	// Inventory is proved before the queue sends its protected keys. A
 	// startup probe has no authority to reclaim space from the cache.
-	free, total, err := localfs.Usage(c.project.root)
+	budget, err := localfs.NewWriteBudget(c.project.root)
 	if err != nil {
 		return err
 	}
-	if free < files.Floor(total)+probeBytes {
-		return buildVolumeError("probe disk headroom", syscall.ENOSPC)
+	if err := budget.Add("cache/builds/probe/"+buildVolumeBacking, probeBytes); err != nil {
+		return err
 	}
+	if err := budget.Add("cache/builds/probe/"+stepFile, 4096); err != nil {
+		return err
+	}
+	sweep := c.sweep
+	if sweep == nil {
+		sweep = files.NewSweeper()
+	}
+	hold, err := sweep.Reserve(ctx, contract.DiskWrite{
+		Path: filepath.Join(stage, buildVolumeBacking), Bytes: budget.Bytes, NoEvict: true,
+	})
+	if err != nil {
+		if errors.Is(err, files.ErrNoRoom) {
+			err = syscall.ENOSPC
+		}
+		return buildVolumeError("probe disk headroom", err)
+	}
+	defer hold.Release()
 	// Resolve and verify the download before opening a mount. A network
 	// wait or cancellation then holds no mounted probe volume.
-	installer, err := c.project.isolatedUV(ctx)
+	installer, err := c.project.isolatedUV(ctx, true)
 	if err != nil {
 		if canceled := ctx.Err(); canceled != nil && errors.Is(err, canceled) {
 			return canceled
@@ -127,7 +158,7 @@ func (c *Cache) probeBuildVolume(ctx context.Context) (err error) {
 	// Once mounting starts, let the bounded mount operation finish before
 	// cleanup inspects it. Killing an attaching helper can race the mount.
 	mountCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
-	volume, err := mountBuildVolume(mountCtx, stage, probeBytes)
+	volume, err := mountBuildVolume(mountCtx, stage, probeBytes, hold)
 	cancel()
 	if err != nil {
 		return err
