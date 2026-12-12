@@ -34,6 +34,8 @@ Submit independent `pieces` together and chain dependent stages with `after`. Re
 
 For a shared chat model, run a [project HTTPS gateway](https://github.com/1kuna/mycelium/blob/main/docs/services.md#chat-gateway) with `python -m mycelium.serving`. Select its model in an OpenAI client. To prewarm capacity, send `PUT /v1/replicas` with the model and either `agents` or `replicas`. On HTTP 409 read `error.available` and `error.message` before requesting less.
 
+Give each gateway a private, stable `--state-file`. Reuse it after a crash to reconnect ready replicas and finish interrupted releases. Serve the TLS leaf first in the certificate chain.
+
 Keep the job ID and submission key. After an unconfirmed submission, repeat the same command with the same key. Fix all submission findings together.
 
 ## 3. Widen coverage

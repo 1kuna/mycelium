@@ -69,7 +69,19 @@ and the lock are relative to the JSON file. The gateway appends its relay
 script and origin to `run.command` (default `["python3"]`). It supplies
 `relay.py`, the public certificate chain and a separate random relay key as
 job inputs. Each ready attempt opens an outbound TLS connection to the
-gateway. The caller token, TLS private key and queue credential stay there.
+gateway. It trusts the first certificate in the chain, verifies its hostname
+and dates, and reconnects on the same attempt after a lost connection.
+Supply the leaf first, followed by any intermediates. The caller token, TLS
+private key and queue credential stay on the gateway.
+
+Keep the gateway's recovery file private. It contains the relay key and
+submission records. By default it lives under `~/.local/state/mycelium/serving`
+and is keyed by the absolute job file path. Use `--state-file PATH` for a
+stable location across releases. Run one gateway per file on Linux or macOS.
+After a crash, restart with the same file. The gateway retries interrupted
+cancellations before serving and adopts ready sets with matching configuration.
+Changing the job, certificate, origin, model or slot count releases old sets
+on restart. A clean shutdown requests release.
 
 Use the origin plus `/v1` as the OpenAI base URL and the caller token as
 the API key. `GET /v1/models` lists the alias. The first chat request starts
@@ -82,7 +94,7 @@ one copy. To size the pool in advance, send an authenticated
   HTTP 409 reports total `error.available` and the reason in `error.message`.
   A startup timeout cancels the new set and returns HTTP 503.
 - `{"model":"chat","replicas":0}` releases all sets. To shrink, release
-  and request the smaller count. Shutdown also requests cancellation.
+  and request the smaller count.
 
 Chats go to the ready engine with the fewest outstanding requests. When
 production takes a device, its relay drains and the replacement attempt

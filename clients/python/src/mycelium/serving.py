@@ -3,6 +3,7 @@ import argparse
 import asyncio
 import base64
 import contextlib
+import hashlib
 import hmac
 import itertools
 import json
@@ -15,7 +16,8 @@ from urllib.parse import urlsplit
 
 from aiohttp import web, WSMsgType
 
-from .client import APIError, Client, ReplicaCapacityError
+from .checkpoint import _atomic_local
+from .client import APIError, Client, ReplicaCapacityError, REQUEST_ERRORS, TERMINAL
 
 
 def authorize(request, token):
@@ -26,6 +28,44 @@ def authorize(request, token):
 
 def error(status, message, **details):
     return web.json_response({"error": {"message": message, **details}}, status=status)
+
+
+class PoolState:
+    """A key is durable before submit. Only fully ready sets survive a crash."""
+
+    def __init__(self, path, client, project):
+        self.path = path
+        self.owner = [client.url, project]
+        if path.exists():
+            saved = json.loads(path.read_bytes())
+            if saved["owner"] != self.owner:
+                raise ValueError("gateway state belongs to another queue or project")
+            self.keys = saved["keys"]
+            self.recipe = saved["recipe"]
+            self.relay_key = saved["relay_key"]
+        else:
+            self.keys = {}
+            self.recipe = None
+            self.relay_key = secrets.token_hex(32)
+
+    def save(self):
+        _atomic_local(self.path, json.dumps({
+            "owner": self.owner, "recipe": self.recipe, "keys": self.keys, "relay_key": self.relay_key,
+        }).encode())
+
+    def forget(self, key):
+        del self.keys[key]
+        self.save()
+
+    def recover(self, client, recipe):
+        # None means the submit may have committed, or a release was in
+        # progress. Cancellation by key also fences a late submit.
+        for key, children in list(self.keys.items()):
+            if children and self.recipe == recipe:
+                continue
+            client.cancel_submission(self.owner[1], key)
+            self.forget(key)
+        self.recipe = recipe
 
 
 class Replica:
@@ -126,20 +166,20 @@ class Replica:
 
 
 class Gateway:
-    def __init__(self, client, job, model, token, relay_key, slots, startup=600):
+    def __init__(self, client, job, model, token, state, slots, startup=600):
         self.client = client
         self.job = job
         self.model = model
         self.token = token
-        self.relay_key = relay_key
+        self.state = state
         self.slots = slots
         self.startup = startup
         self.admission = asyncio.Lock()
         self.submitted = asyncio.Event()
         self.submitted.set()
-        self.sets = {}
+        self.sets = dict(state.keys)
         self.releasing = set()
-        self.published = set()
+        self.published = {job for children in self.sets.values() for job in children}
         self.connected = {}
         self.changed = asyncio.Event()
 
@@ -168,7 +208,7 @@ class Gateway:
         return body
 
     async def connect(self, request):
-        authorize(request, self.relay_key)
+        authorize(request, self.state.relay_key)
         job = request.match_info["job"]
         attempt = int(request.match_info["attempt"])
         # The worker can be ready before a lost submit reply is replayed.
@@ -185,7 +225,7 @@ class Gateway:
             await ws.close()
             return ws
         previous = self.connected.get(job)
-        if previous and previous.attempt >= attempt:
+        if previous and previous.attempt > attempt:
             await ws.close()
             return ws
         replica = self.connected[job] = Replica(ws, attempt)
@@ -218,6 +258,7 @@ class Gateway:
         self.published.difference_update(children)
         try:
             await asyncio.to_thread(self.client.cancel_submission, self.job["project"], key)
+            self.state.forget(key)
             self.releasing.remove(key)
         except (OSError, RuntimeError):
             raise web.HTTPServiceUnavailable(text="release unconfirmed, retry replicas=0") from None
@@ -229,8 +270,13 @@ class Gateway:
             self.changed.set()
 
     async def release(self):
-        results = await asyncio.gather(*(self.stop(key) for key in self.sets.keys() | self.releasing),
-                                       return_exceptions=True)
+        # Record the whole release before issuing its first queue operation.
+        keys = self.sets.keys() | self.releasing
+        if not keys:
+            return
+        self.state.keys = dict.fromkeys(keys)
+        self.state.save()
+        results = await asyncio.gather(*(self.stop(key) for key in keys), return_exceptions=True)
         for result in results:
             if isinstance(result, BaseException):
                 raise result
@@ -258,10 +304,34 @@ class Gateway:
                     return failure
             return web.json_response({"model": self.model, "replicas": count, "slots": count * self.slots})
 
+    async def remove_finished(self):
+        # A disconnected running attempt can reconnect and a preempted piece
+        # can restart. Replace only pieces the queue confirms have finished.
+        missing = self.published - self.live().keys()
+        if not missing:
+            return
+        jobs = await asyncio.gather(*(asyncio.to_thread(self.client.get, job) for job in missing))
+        finished = {job["id"] for job in jobs if job["state"] in TERMINAL} - self.live().keys()
+        if not finished:
+            return
+        self.published.difference_update(finished)
+        for key, children in list(self.sets.items()):
+            kept = [child for child in children if child not in finished]
+            if kept:
+                self.sets[key] = self.state.keys[key] = kept
+            else:
+                del self.sets[key]
+                del self.state.keys[key]
+        self.state.save()
+
     async def grow(self, count):
-        have = len(self.live())
         if self.releasing:
-            return error(503, "release unconfirmed, retry replicas=0", available=have)
+            return error(503, "release unconfirmed, retry replicas=0", available=len(self.live()))
+        try:
+            await self.remove_finished()
+        except REQUEST_ERRORS:
+            return error(503, "queue unavailable while checking replicas", available=len(self.live()))
+        have = len(self.live())
         if have != self.requested:
             return error(409, "a replica is draining or reloading", available=have)
         if count == have:
@@ -269,12 +339,15 @@ class Gateway:
         if count < have:
             return error(409, "release the current set with replicas=0 before shrinking", available=have)
         key = "serve-" + secrets.token_hex(16)
+        self.state.keys[key] = None
+        self.state.save()
         self.submitted.clear()
         try:
             parent = await asyncio.to_thread(self.client.submit, dict(self.job, submission_key=key),
                                              replicas=count - have)
             self.sets[key] = parent["fan_out"]["children"]
         except ReplicaCapacityError as exc:
+            self.state.forget(key)
             message = f"{have} already serving. {exc.reason}" if have else exc.reason
             return error(409, message, code=exc.code, available=have + exc.available)
         except asyncio.CancelledError:
@@ -284,6 +357,8 @@ class Gateway:
         except APIError as exc:
             if exc.status >= 500:
                 await self.stop(key)
+            else:
+                self.state.forget(key)
             return error(exc.status, "queue rejected the replica request", code=exc.code)
         except (OSError, RuntimeError):
             await self.stop(key)
@@ -298,6 +373,8 @@ class Gateway:
         except asyncio.TimeoutError:
             await self.stop(key)
             return error(503, "replica startup timed out", available=len(self.live()))
+        self.state.keys[key] = self.sets[key]
+        self.state.save()
         self.published.update(self.sets[key])
         return None
 
@@ -354,7 +431,28 @@ def prepare(client, path, origin, cert, relay_key):
     return job
 
 
+async def restore(client, args, token):
+    project = json.loads(args.job.read_bytes())["project"]
+    state = PoolState(args.state_file, client, project)
+    delay = 1
+    while True:
+        try:
+            # Finish interrupted releases even if a changed input can't be staged.
+            await asyncio.to_thread(state.recover, client, state.recipe)
+            job = await asyncio.to_thread(prepare, client, args.job, args.origin, args.cert, state.relay_key)
+            recipe = hashlib.sha256(json.dumps([job, args.model, args.slots], sort_keys=True).encode()).hexdigest()
+            await asyncio.to_thread(state.recover, client, recipe)
+            return Gateway(client, job, args.model, token, state, args.slots, args.startup_timeout)
+        except REQUEST_ERRORS as exc:
+            if not Client._retryable(exc, "keyed"):
+                raise
+            await asyncio.sleep(delay)
+            delay = min(10, delay * 2)
+
+
 def main():
+    import fcntl
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--job", type=Path, required=True)
     parser.add_argument("--model", required=True)
@@ -364,6 +462,7 @@ def main():
     parser.add_argument("--cert", type=Path, required=True)
     parser.add_argument("--key", type=Path, required=True)
     parser.add_argument("--token-file", type=Path, required=True)
+    parser.add_argument("--state-file", type=Path, help="private local replica recovery file")
     args = parser.parse_args()
     url = urlsplit(args.origin)
     if (url.scheme != "https" or not url.hostname or url.path or url.query or url.fragment
@@ -375,11 +474,18 @@ def main():
     if not token:
         parser.error("empty access token")
     client = Client(timeout=60) if os.environ.get("MYCE_QUEUE") else Client.from_installed(timeout=60)
-    relay_key = secrets.token_hex(32)
-    job = prepare(client, args.job, args.origin, args.cert, relay_key)
-    gateway = Gateway(client, job, args.model, token, relay_key, args.slots, args.startup_timeout)
-    web.run_app(gateway.app(), host=url.hostname, port=url.port or 443, ssl_context=tls,
-                access_log=None, handler_cancellation=True)
+    if args.state_file is None:
+        name = hashlib.sha256(os.fsencode(args.job.resolve())).hexdigest()
+        args.state_file = Path.home() / ".local/state/mycelium/serving" / (name + ".json")
+    args.state_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with args.state_file.with_name(args.state_file.name + ".lock").open("a+b") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            parser.error("another gateway owns this state file")
+        gateway = asyncio.run(restore(client, args, token))
+        web.run_app(gateway.app(), host=url.hostname, port=url.port or 443, ssl_context=tls,
+                    access_log=None, handler_cancellation=True)
 
 
 if __name__ == "__main__":

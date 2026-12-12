@@ -6,7 +6,17 @@ import signal
 import ssl
 import sys
 
-from aiohttp import ClientError, ClientSession, ClientTimeout
+from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType
+
+
+def gateway_tls(chain):
+    # The operator supplies the exact leaf in the server's chain. Trust only
+    # that certificate and still check the hostname and validity period.
+    leaf, end, _ = chain.partition("-----END CERTIFICATE-----")
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    tls.load_verify_locations(cadata=leaf + end + "\n")
+    tls.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+    return tls
 
 
 async def complete(session, ws, engine, headers, request):
@@ -28,11 +38,8 @@ async def complete(session, ws, engine, headers, request):
             await ws.send_json({"id": request_id, "error": True})
 
 
-async def relay(session, ws, engine, headers):
+async def relay(session, ws, engine, headers, stopping):
     active = {}
-    stopping = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    signal.signal(signal.SIGTERM, lambda *_: loop.call_soon_threadsafe(stopping.set))
 
     async def drain():
         await stopping.wait()
@@ -44,6 +51,8 @@ async def relay(session, ws, engine, headers):
     shutdown = asyncio.create_task(drain())
     try:
         async for message in ws:
+            if message.type != WSMsgType.TEXT:
+                break
             request = message.json()
             request_id = request["id"]
             if request.get("cancel"):
@@ -61,22 +70,48 @@ async def relay(session, ws, engine, headers):
         for task in remaining:
             task.cancel()
         await asyncio.gather(*remaining, return_exceptions=True)
-    if not stopping.is_set():
-        raise SystemExit(1)
 
 
 async def main(origin):
-    tls = ssl.create_default_context(cafile="relay.crt")
+    tls = gateway_tls(Path("relay.crt").read_text())
     headers = {"Authorization": "Bearer " + Path("relay.key").read_text().strip()}
     engine = os.environ["MYCE_SIDECAR_ENGINE_URL"]
     job, attempt = os.environ["MYCE_JOB_ID"], os.environ["MYCE_ATTEMPT"]
     url = f"{origin}/replica/{job}/{attempt}"
+    stopping = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    main_task = asyncio.current_task()
+    connecting = False
+
+    def stop():
+        stopping.set()
+        if connecting:
+            main_task.cancel()
+
+    signal.signal(signal.SIGTERM, lambda *_: loop.call_soon_threadsafe(stop))
+    delay = 0.25
     async with ClientSession(timeout=ClientTimeout(total=600), trust_env=False) as session:
-        # The worker owns startup and shutdown of the engine. A lost gateway
-        # closes this attempt so an orphan cannot occupy a device indefinitely.
-        async with session.ws_connect(url, ssl=tls, headers=headers, heartbeat=15,
-                                      max_msg_size=16 << 20) as ws:
-            await relay(session, ws, engine, headers)
+        # A socket loss is not a command failure. Keep the same engine and
+        # attempt until the worker requests a stop, even across gateway restarts.
+        while not stopping.is_set():
+            try:
+                connecting = True
+                async with session.ws_connect(url, ssl=tls, headers=headers, heartbeat=15,
+                                              max_msg_size=16 << 20) as ws:
+                    connecting = False
+                    delay = 0.25
+                    await relay(session, ws, engine, headers, stopping)
+            except (ClientError, OSError, asyncio.TimeoutError):
+                pass
+            except asyncio.CancelledError:
+                if not stopping.is_set():
+                    raise
+            finally:
+                connecting = False
+            try:
+                await asyncio.wait_for(stopping.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                delay = min(10, delay * 2)
 
 
 if __name__ == "__main__":
