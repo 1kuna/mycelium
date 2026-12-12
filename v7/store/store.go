@@ -283,22 +283,35 @@ func (d *DB) Write(fn func(*Tx) error) (uint64, error) {
 		return 0, err
 	}
 	if journal {
-		t.batch = &writeBatch{Format: batchFormat, Schema: batchSchema, Base: d.seq}
+		t.stream, err = beginCapture(tx, d.seq+1)
+		if err != nil {
+			return 0, err
+		}
 	}
 	if err := fn(t); err != nil {
 		return 0, err
 	}
-	if len(t.changes) == 0 && (!journal || len(t.batch.Effects) == 0) {
+	if len(t.changes) == 0 && (!journal || !t.stream.changed) {
 		return d.seq, tx.Commit()
 	}
 	c := Commit{Seq: d.seq + 1, At: d.clock.Now().UTC(), Changes: t.changes}
-	if err := t.record(c); err != nil {
-		return 0, err
-	}
 	if journal {
-		if err := t.journalWrite(c); err != nil {
+		if err := t.stream.finish(t, c); err != nil {
 			return 0, err
 		}
+		// Legacy subscribers own a whole Commit. Only materialize it for
+		// those callers, after capture has drained all staged changes.
+		if len(d.subs) != 0 {
+			commits, err := t.Changes(d.seq, 1)
+			if err != nil {
+				return 0, err
+			}
+			if len(commits) == 1 {
+				c.Changes = commits[0].Changes
+			}
+		}
+	} else if err := t.record(c); err != nil {
+		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
@@ -372,7 +385,7 @@ func readChanges(rows *sql.Rows, limit int) ([]Commit, error) {
 func (d *DB) Prune(before time.Time, limit int) (int64, error) {
 	var n int64
 	_, err := d.Write(func(t *Tx) (err error) {
-		if t.batch != nil {
+		if t.stream != nil {
 			n, err = t.Prune(before, limit)
 		} else {
 			n, err = t.remove("changes", "rowid IN (SELECT rowid FROM changes WHERE at < ? LIMIT ?)", before.UnixNano(), limit)
@@ -397,6 +410,7 @@ type Tx struct {
 	write   bool
 	changes []Change
 	batch   *writeBatch
+	stream  *journalCapture
 }
 
 var errReadOnly = errors.New("store: write in a read transaction")
@@ -424,8 +438,7 @@ func (t *Tx) Put(table, id string, v any, cols ...any) error {
 	if _, err := t.insert(table, q, append([]any{id, data}, cols...)...); err != nil {
 		return err
 	}
-	t.changes = append(t.changes, Change{Table: table, ID: id, Op: "put", Data: data})
-	return nil
+	return t.change(Change{Table: table, ID: id, Op: "put", Data: data})
 }
 
 // Delete removes the row id of table, recorded as an explicit delete.
@@ -441,7 +454,7 @@ func (t *Tx) Delete(table, id string) error {
 		return err
 	}
 	if n > 0 {
-		t.changes = append(t.changes, Change{Table: table, ID: id, Op: "delete"})
+		return t.change(Change{Table: table, ID: id, Op: "delete"})
 	}
 	return nil
 }
@@ -464,8 +477,7 @@ func (t *Tx) Append(table string, v any, cols ...any) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	t.changes = append(t.changes, Change{Table: table, ID: fmt.Sprint(n), Op: "append", Data: data})
-	return n, nil
+	return n, t.change(Change{Table: table, ID: fmt.Sprint(n), Op: "append", Data: data})
 }
 
 // Exec runs a bulk statement on an append-only table (retention pruning).
@@ -483,7 +495,7 @@ func (t *Tx) Exec(table, where string, args ...any) (int64, error) {
 	}
 	if n > 0 {
 		data, _ := json.Marshal(map[string]any{"where": where, "args": args})
-		t.changes = append(t.changes, Change{Table: table, ID: "*", Op: "delete", Data: data})
+		return n, t.change(Change{Table: table, ID: "*", Op: "delete", Data: data})
 	}
 	return n, nil
 }

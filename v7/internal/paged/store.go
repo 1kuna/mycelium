@@ -58,6 +58,8 @@ const (
 	Log
 	Counter
 	Piece
+	Column // typed SQLite cells in logical source order
+	Lookup // secondary index entries referencing the indexed cells
 )
 
 type Key struct {
@@ -102,22 +104,26 @@ type Limits struct {
 }
 
 type Store struct {
-	db       *sql.DB
-	lock     *os.File
-	limits   Limits
-	writer   sync.Mutex
-	snapshot sync.Mutex
-	mu       sync.Mutex
-	head     generation
-	changed  chan struct{}
-	pins     map[int64]int
-	stats    Stats
-	closed   bool
+	db        *sql.DB
+	lock      *os.File
+	dir, file os.FileInfo
+	limits    Limits
+	writer    sync.Mutex
+	snapshot  sync.Mutex
+	mu        sync.Mutex
+	head      generation
+	changed   chan struct{}
+	pins      map[int64]int
+	stats     Stats
+	closed    bool
 	// Only used to select intern candidates. Equality always checks bytes.
 	bucket func([32]byte) [32]byte
 }
 
+// The seed application ID fences the legacy standalone opener before
+// it can initialize its schema in a paged database.
 const schema = `
+PRAGMA application_id=0x4d594353;
 CREATE TABLE generations(id INTEGER PRIMARY KEY);
 CREATE TABLE active(singleton INTEGER PRIMARY KEY CHECK(singleton=1), gen INTEGER NOT NULL, root BLOB NOT NULL);
 CREATE TABLE objects(id INTEGER PRIMARY KEY, size INTEGER NOT NULL, digest BLOB, bucket BLOB);
@@ -173,6 +179,14 @@ func Open(dir string, cluster [16]byte, limits Limits) (*Store, error) {
 	if err := s.load(cluster, pages); err != nil {
 		s.Close()
 		return nil, err
+	}
+	s.dir, err = os.Stat(abs)
+	if err == nil {
+		s.file, err = os.Lstat(filepath.Join(abs, "projection.db"))
+	}
+	if err != nil || !s.file.Mode().IsRegular() {
+		s.Close()
+		return nil, errors.Join(ErrBase, err)
 	}
 	return s, nil
 }
@@ -275,10 +289,10 @@ func (b *Batch) fail(err error) error {
 // Update clones only the ordered reference index. Shared content and
 // retained older versions are never expanded into the new generation.
 func (s *Store) Update(ctx context.Context, base Root, next Position, fn func(*Batch) error) error {
-	return s.stage(ctx, base, next, nil, fn)
+	return s.stage(ctx, base, next, nil, true, fn)
 }
 
-func (s *Store) stage(ctx context.Context, base Root, next Position, snapshot *Root, fn func(*Batch) error) error {
+func (s *Store) stage(ctx context.Context, base Root, next Position, snapshot *Root, clone bool, fn func(*Batch) error) error {
 	if !s.writer.TryLock() {
 		return ErrBusy
 	}
@@ -302,7 +316,7 @@ func (s *Store) stage(ctx context.Context, base Root, next Position, snapshot *R
 	if err := s.db.QueryRowContext(ctx, "INSERT INTO generations DEFAULT VALUES RETURNING id").Scan(&b.id); err != nil {
 		return err
 	}
-	if snapshot == nil {
+	if clone {
 		if err := b.clone(old.id); err != nil {
 			return err
 		}
@@ -496,7 +510,7 @@ func (b *Batch) same(id, candidate, size int64) (bool, error) {
 }
 
 func valid(k Key, attr int64) bool {
-	if k.Space < Configuration || k.Space > Piece {
+	if k.Space < Configuration || k.Space > Lookup {
 		return false
 	}
 	if k.Space == Log {

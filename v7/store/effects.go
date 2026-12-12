@@ -83,7 +83,7 @@ func columns(table string, deleting bool) []string {
 }
 
 func (t *Tx) insert(table, stmt string, args ...any) (int64, error) {
-	if t.batch == nil {
+	if t.batch == nil && t.stream == nil {
 		res, err := t.tx.Exec(stmt, args...)
 		if err != nil {
 			return 0, err
@@ -96,7 +96,7 @@ func (t *Tx) insert(table, stmt string, args ...any) (int64, error) {
 
 func (t *Tx) remove(table, where string, args ...any) (int64, error) {
 	stmt := "DELETE FROM " + table + " WHERE " + where
-	if t.batch == nil {
+	if t.batch == nil && t.stream == nil {
 		res, err := t.tx.Exec(stmt, args...)
 		if err != nil {
 			return 0, err
@@ -128,7 +128,13 @@ func (t *Tx) capture(table string, deleting bool, stmt string, args ...any) (cou
 		if err := rows.Scan(dest...); err != nil {
 			return 0, 0, err
 		}
-		t.batch.Effects = append(t.batch.Effects, e)
+		if t.stream != nil {
+			if err := t.stream.add(e); err != nil {
+				return 0, 0, err
+			}
+		} else {
+			t.batch.Effects = append(t.batch.Effects, e)
+		}
 		last = e.RowID
 		count++
 	}

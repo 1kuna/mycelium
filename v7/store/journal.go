@@ -1,11 +1,12 @@
 package store
 
 import (
-	"crypto/sha256"
+	"bytes"
+	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 
 	"mycelium/v7/localfs"
@@ -360,69 +361,17 @@ func (d *DB) journaling(tx *sql.Tx) (bool, error) {
 	return true, nil
 }
 
-func (t *Tx) journalWrite(c Commit) error {
-	b := t.batch
-	// Standalone Write accepts an internal transaction, with no external
-	// retry identity. Bind its sequence to the ordered effects it requested.
-	effects, err := json.Marshal(b.Effects)
-	if err != nil {
-		return err
-	}
-	op := Operation{ID: fmt.Sprintf("standalone/%d", c.Seq), Digest: sha256.Sum256(effects)}
-	b.Receipt = Receipt{Operation: op, Seq: c.Seq}
-	// The batch owns this receipt. Only externally retryable operations
-	// need a separate row that can outlive migration history.
-	b.JournalOnly = true
-	b.At = c.At.UnixNano()
-	b.Counters, err = counters(t.tx)
-	if err != nil {
-		return err
-	}
-	data, err := b.encode()
-	if err != nil {
-		return err
-	}
-	return appendJournal(t.tx, c.Seq, data)
-}
-
 // JournalBatch reads one exact sequence after the seed. A missing or
 // corrupt record is a failed migration, never permission to skip ahead.
 func (d *DB) JournalBatch(id string, seq uint64) ([]byte, error) {
-	var data []byte
-	// Read the pin, floor and any pieces in one snapshot. Retired rows can
-	// still exist (even partially) until the coordinator reclaims them.
-	if err := d.Read(func(t *Tx) error {
-		// Distinguish an expired pin from a missing sequence on a live pin.
-		var found bool
-		err := t.tx.QueryRow(`SELECT seq IS NOT NULL,batch FROM migration_pins
-			LEFT JOIN migration_journal ON seq=?
-			AND seq>(SELECT applied FROM migration_pins WHERE id='')
-			WHERE id=? AND id<>''`, seq, id).Scan(&found, &data)
-		if errors.Is(err, sql.ErrNoRows) {
-			return publicationExpired()
-		}
-		if err == nil && !found {
-			return sql.ErrNoRows
-		}
-		if err != nil || len(data) != 0 {
-			return err
-		}
-		rows, err := t.tx.Query("SELECT batch FROM migration_parts WHERE seq=? ORDER BY part", seq)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var part []byte
-			if err := rows.Scan(&part); err != nil {
-				return err
-			}
-			data = append(data, part...)
-		}
-		return rows.Err()
+	var buf bytes.Buffer
+	if err := d.readJournal(context.Background(), id, seq, func(r io.Reader) error {
+		_, err := buf.ReadFrom(r)
+		return err
 	}); err != nil {
-		return nil, fmt.Errorf("store: journal sequence %d: %w", seq, err)
+		return nil, err
 	}
+	data := buf.Bytes()
 	var b writeBatch
 	if err := b.decode(data); err != nil {
 		return nil, err

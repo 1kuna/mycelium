@@ -199,7 +199,7 @@ func (s *Store) Install(ctx context.Context, src io.Reader) error {
 	if root.Count < 0 || root.Bytes < 0 {
 		return ErrCorrupt
 	}
-	return s.stage(ctx, base, root.Position, &root, func(b *Batch) error {
+	return s.stage(ctx, base, root.Position, &root, false, func(b *Batch) error {
 		var previous Key
 		left := root.Bytes
 		logical := sha256.New()
