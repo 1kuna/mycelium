@@ -7,13 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
 
 var cluster = [16]byte{1, 2, 3}
-var limits = Limits{DiskBytes: 512 << 20, PinnedBytes: 4 << 30, Lifetime: 8 * time.Minute}
+var limits = Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 4 << 30, Lifetime: 8 * time.Minute}
 
 func open(t *testing.T, dir string) *Store {
 	t.Helper()
@@ -109,6 +110,25 @@ func TestPagedCollision(t *testing.T) {
 
 type pattern byte
 
+type measuredWriter struct {
+	io.Writer
+	pages int
+	peak  uint64
+}
+
+func (w *measuredWriter) Write(p []byte) (int, error) {
+	if len(p) > PageSize {
+		return 0, ErrCorrupt
+	}
+	if w.pages%32 == 0 {
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		w.peak = max(w.peak, m.HeapAlloc)
+	}
+	w.pages++
+	return w.Writer.Write(p)
+}
+
 func (p pattern) Read(data []byte) (int, error) {
 	if len(data) > PageSize {
 		return 0, ErrCorrupt
@@ -124,6 +144,7 @@ func TestPagedConcurrentPins(t *testing.T) {
 	defer cancel()
 	s := open(t, t.TempDir())
 	const length = poolSize + PageSize + 7
+	s.limits.PinnedBytes = 151 * length
 	key := Key{Space: Fact, Owner: 42}
 	update(t, s, func(b *Batch) error {
 		if err := b.Put(key, 0, length, pattern('x')); err != nil {
@@ -140,41 +161,45 @@ func TestPagedConcurrentPins(t *testing.T) {
 	if n := scalar(t, s, "SELECT max(length(data)) FROM pages"); n != PageSize {
 		t.Fatalf("page width: %d", n)
 	}
-	s.limits.PinnedBytes = s.Current().Bytes
 	h := sha256.New()
 	if _, err := io.CopyN(h, pattern('x'), length); err != nil {
 		t.Fatal(err)
 	}
 	expected := [32]byte(h.Sum(nil))
+	runtime.GC()
+	var baseline runtime.MemStats
+	runtime.ReadMemStats(&baseline)
+	peaks := make(chan uint64, 4)
 	ready := make(chan struct{}, 4)
 	release := make(chan struct{})
 	done := make(chan error, 4)
 	for range 4 {
 		go func() {
-			done <- s.Read(ctx, func(v *View) error {
-				first, err := v.Next(Key{Space: Event})
-				if err != nil || first.Key != (Key{Space: Event, Seq: 1}) {
-					return ErrCorrupt
-				}
-				ready <- struct{}{}
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-release:
-				}
-				next, err := v.Next(first.Key)
-				if err != nil || next.Ordinal != 1 || next.Seq != 1 {
-					return ErrCorrupt
+			cursor, err := s.Subscribe(ctx, Key{Space: Event}, func(ctx context.Context, v *View, row Record) (bool, error) {
+				if row.Key == (Key{Space: Event, Seq: 1}) {
+					ready <- struct{}{}
+					select {
+					case <-ctx.Done():
+						return false, ctx.Err()
+					case <-release:
+						return true, nil
+					}
 				}
 				h := sha256.New()
-				if err := v.Copy(next.Key, h); err != nil {
-					return err
+				measured := &measuredWriter{Writer: h}
+				if err := v.Copy(row.Key, measured); err != nil {
+					return false, err
 				}
+				peaks <- measured.peak
 				if [32]byte(h.Sum(nil)) != expected {
-					return ErrCorrupt
+					return false, ErrCorrupt
 				}
-				return nil
+				return false, nil
 			})
+			if err == nil && cursor != (Key{Space: Event, Seq: 1, Ordinal: 1}) {
+				err = ErrCorrupt
+			}
+			done <- err
 		}()
 	}
 	for range 4 {
@@ -207,10 +232,16 @@ func TestPagedConcurrentPins(t *testing.T) {
 		t.Fatalf("reader pins WAL: %d %d %v", busy, frames, err)
 	}
 	close(release)
+	var peak uint64
 	for range 4 {
 		if err := <-done; err != nil {
 			t.Fatalf("pinned subscriber: %v", err)
 		}
+		peak = max(peak, <-peaks)
+	}
+	t.Logf("four concurrent subscribers: sampled heap peak=%d baseline=%d", peak, baseline.HeapAlloc)
+	if peak > baseline.HeapAlloc+poolSize {
+		t.Fatal("subscriber working set exceeds response pool")
 	}
 	if err := s.Collect(ctx); err != nil {
 		t.Fatal(err)
@@ -222,6 +253,32 @@ func TestPagedConcurrentPins(t *testing.T) {
 	stats := s.Stats()
 	if stats.PeakReaders != 4 || stats.PeakPinnedBytes != old.Bytes {
 		t.Fatalf("pin accounting: %+v", stats)
+	}
+	checkReleased(t, s)
+}
+
+func TestPagedSubscription(t *testing.T) {
+	s := open(t, t.TempDir())
+	first := Key{Space: Event, Seq: 1}
+	second := Key{Space: Event, Seq: 2}
+	update(t, s, func(b *Batch) error { return put(b, first, "old") })
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	// Publish while the old view is still delivering its final record.
+	cursor, err := s.Subscribe(ctx, Key{Space: Event}, func(_ context.Context, v *View, row Record) (bool, error) {
+		if row.Key == first {
+			update(t, s, func(b *Batch) error { return put(b, second, "new") })
+			return true, nil
+		}
+		return false, io.ErrShortWrite
+	})
+	if !errors.Is(err, io.ErrShortWrite) || cursor != first {
+		t.Fatalf("partial cursor: %+v %v", cursor, err)
+	}
+	var data bytes.Buffer
+	cursor, err = s.Subscribe(ctx, cursor, func(_ context.Context, v *View, row Record) (bool, error) { return false, v.Copy(row.Key, &data) })
+	if err != nil || cursor != second || data.String() != "new" {
+		t.Fatalf("resumed event: %+v %v", cursor, err)
 	}
 	checkReleased(t, s)
 }
@@ -264,6 +321,21 @@ func TestPagedAdmission(t *testing.T) {
 	})
 	if !errors.Is(err, io.ErrUnexpectedEOF) || s.Current() != base {
 		t.Fatalf("short staging published: %v", err)
+	}
+	for _, budget := range []*int64{&s.limits.PinnedBytes, &s.limits.SnapshotBytes} {
+		saved := *budget
+		*budget = PageSize
+		err = s.Update(ctx, base, Position{1, 1, 1}, func(b *Batch) error { return b.Put(Key{Space: Fact}, 0, PageSize+1, pattern('z')) })
+		*budget = saved
+		if !errors.Is(err, ErrBusy) || s.Current() != base {
+			t.Fatalf("unreadable root admitted: %v", err)
+		}
+		if err := s.Collect(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.db.Exec("VACUUM"); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := s.db.Exec("PRAGMA max_page_count=64"); err != nil {
 		t.Fatal(err)

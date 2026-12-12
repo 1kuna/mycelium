@@ -95,21 +95,24 @@ type generation struct {
 }
 
 type Limits struct {
-	// DiskBytes is the reserved SQLite footprint, including WAL headroom.
-	DiskBytes, PinnedBytes int64
-	Lifetime               time.Duration
+	// DiskBytes covers the local database, WAL headroom and both the
+	// durable and in-progress snapshot (SnapshotBytes each).
+	DiskBytes, SnapshotBytes, PinnedBytes int64
+	Lifetime                              time.Duration
 }
 
 type Store struct {
-	db     *sql.DB
-	lock   *os.File
-	limits Limits
-	writer sync.Mutex
-	mu     sync.Mutex
-	head   generation
-	pins   map[int64]int
-	stats  Stats
-	closed bool
+	db       *sql.DB
+	lock     *os.File
+	limits   Limits
+	writer   sync.Mutex
+	snapshot sync.Mutex
+	mu       sync.Mutex
+	head     generation
+	changed  chan struct{}
+	pins     map[int64]int
+	stats    Stats
+	closed   bool
 	// Only used to select intern candidates. Equality always checks bytes.
 	bucket func([32]byte) [32]byte
 }
@@ -130,7 +133,8 @@ INSERT INTO generations VALUES(1);`
 // in-memory reader pins authoritative until the last handle closes.
 func Open(dir string, cluster [16]byte, limits Limits) (*Store, error) {
 	const walReserve = 16 << 20
-	if cluster == [16]byte{} || limits.DiskBytes <= walReserve || limits.PinnedBytes <= 0 || limits.Lifetime <= 0 {
+	if cluster == [16]byte{} || limits.DiskBytes <= walReserve || limits.SnapshotBytes <= 0 ||
+		limits.SnapshotBytes >= (limits.DiskBytes-walReserve)/2 || limits.PinnedBytes <= 0 || limits.Lifetime <= 0 {
 		return nil, ErrBase
 	}
 	abs, err := filepath.Abs(dir)
@@ -151,22 +155,36 @@ func Open(dir string, cluster [16]byte, limits Limits) (*Store, error) {
 	}
 	// All reads and writes are short statements on one private connection.
 	// Long scans resume by index, so checkpoints can recycle the WAL.
-	dsn := url.URL{Scheme: "file", Path: path, RawQuery: fmt.Sprintf("mode=rwc&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=cache_size(-8192)&_pragma=mmap_size(0)&_pragma=wal_autocheckpoint(256)&_pragma=journal_size_limit(4194304)&_pragma=max_page_count(%d)", (limits.DiskBytes-walReserve)/4096)}
+	pages := (limits.DiskBytes - walReserve - 2*limits.SnapshotBytes) / 4096
+	dsn := url.URL{Scheme: "file", Path: path, RawQuery: fmt.Sprintf("mode=rwc&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"+
+		"&_pragma=cache_size(-8192)&_pragma=mmap_size(0)&_pragma=wal_autocheckpoint(256)"+
+		"&_pragma=journal_size_limit(4194304)&_pragma=max_page_count(%d)", pages)}
 	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		lock.Close()
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db, lock: lock, limits: limits, pins: make(map[int64]int), bucket: func(d [32]byte) [32]byte { return d }}
-	if err := s.load(cluster); err != nil {
+	s := &Store{
+		db: db, lock: lock, limits: limits, pins: make(map[int64]int),
+		changed: make(chan struct{}),
+		bucket:  func(d [32]byte) [32]byte { return d },
+	}
+	if err := s.load(cluster, pages); err != nil {
 		s.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
-func (s *Store) load(cluster [16]byte) error {
+func (s *Store) load(cluster [16]byte, pages int64) error {
+	var actual int64
+	if err := s.db.QueryRow("PRAGMA max_page_count").Scan(&actual); err != nil {
+		return err
+	}
+	if actual > pages {
+		return ErrBusy
+	}
 	var tables, pageSize int
 	if err := s.db.QueryRow("PRAGMA page_size").Scan(&pageSize); err != nil {
 		return err
@@ -207,6 +225,9 @@ func (s *Store) load(cluster [16]byte) error {
 	if s.head.Cluster != cluster || s.head.Version != Format {
 		return ErrBase
 	}
+	if s.head.Bytes > s.limits.PinnedBytes {
+		return ErrBusy
+	}
 	return nil
 }
 
@@ -216,7 +237,7 @@ func (s *Store) Close() error {
 	}
 	defer s.writer.Unlock()
 	s.mu.Lock()
-	if len(s.pins) != 0 {
+	if s.stats.Current != [pools]int64{} {
 		s.mu.Unlock()
 		return ErrBusy
 	}
@@ -299,6 +320,10 @@ func (s *Store) stage(ctx context.Context, base Root, next Position, snapshot *R
 	if snapshot != nil && *snapshot != g.Root {
 		return ErrCorrupt
 	}
+	// A root must fit a single pin even after all old readers drain.
+	if g.Bytes > s.limits.PinnedBytes {
+		return ErrBusy
+	}
 	raw, _ := binary.Append(nil, binary.BigEndian, g.Root)
 	// A single autocommit statement moves the complete root including
 	// position, receipt and event indexes. No disk I/O under the pin lock.
@@ -318,6 +343,8 @@ func (s *Store) stage(ctx context.Context, base Root, next Position, snapshot *R
 	}
 	s.mu.Lock()
 	s.head = g
+	close(s.changed)
+	s.changed = make(chan struct{})
 	s.mu.Unlock()
 	return nil
 }
@@ -342,9 +369,14 @@ func (b *Batch) clone(from int64) error {
 
 func (s *Store) measure(ctx context.Context, g *generation) error {
 	h := sha256.New()
+	left := s.limits.SnapshotBytes - int64(len(magic)+binary.Size(g.Root)+sha256.Size)
+	if left < 0 {
+		return ErrBusy
+	}
+	recordSize := int64(binary.Size(snapshotRecord{}))
 	var key Key
 	for {
-		row, _, err := s.next(ctx, g.id, key)
+		row, object, err := s.next(ctx, g.id, key)
 		if errors.Is(err, io.EOF) {
 			break
 		}
@@ -353,6 +385,22 @@ func (s *Store) measure(ctx context.Context, g *generation) error {
 		}
 		if row.Size > math.MaxInt64-g.Bytes {
 			return ErrCorrupt
+		}
+		// Count every reference, but only the first occurrence carries
+		// inline bytes. A published root must always fit a snapshot.
+		source, err := s.first(ctx, g.id, object)
+		if err != nil {
+			return err
+		}
+		if left < recordSize {
+			return ErrBusy
+		}
+		left -= recordSize
+		if source == row.Key {
+			if row.Size > left {
+				return ErrBusy
+			}
+			left -= row.Size
 		}
 		g.Bytes += row.Size
 		g.Count++

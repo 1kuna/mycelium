@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync"
 )
 
 type pool uint8
@@ -57,9 +58,10 @@ func (s *Store) release(p pool, n int64) {
 // View is valid only inside its Read callback, on one goroutine. A slow
 // reader holds one pin and no open SQLite cursor between page fetches.
 type View struct {
-	store *Store
-	ctx   context.Context
-	gen   generation
+	store   *Store
+	ctx     context.Context
+	gen     generation
+	changed <-chan struct{}
 }
 
 func (v *View) Root() Root { return v.gen.Root }
@@ -81,6 +83,7 @@ func (s *Store) read(ctx context.Context, bulk bool, fn func(*View) error) error
 func (s *Store) pinned(ctx context.Context, fn func(*View) error) error {
 	s.mu.Lock()
 	g := s.head
+	changed := s.changed
 	if s.pins[g.id] == 0 {
 		if g.Bytes > s.limits.PinnedBytes-s.stats.PinnedBytes {
 			s.mu.Unlock()
@@ -93,7 +96,12 @@ func (s *Store) pinned(ctx context.Context, fn func(*View) error) error {
 	s.stats.Readers++
 	s.stats.PeakReaders = max(s.stats.Readers, s.stats.PeakReaders)
 	s.mu.Unlock()
-	defer func() {
+	// Expiry drops the root even if a downstream consumer is still
+	// blocked. Every page fetch uses the cancelled context. Its buffer
+	// reservation remains charged until the consumer actually returns.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	unpin := sync.OnceFunc(func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.stats.Readers--
@@ -102,14 +110,63 @@ func (s *Store) pinned(ctx context.Context, fn func(*View) error) error {
 			delete(s.pins, g.id)
 			s.stats.PinnedBytes -= g.Bytes
 		}
-	}()
+	})
+	stop := context.AfterFunc(ctx, unpin)
+	defer stop()
+	defer unpin()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := fn(&View{store: s, ctx: ctx, gen: g}); err != nil {
+	if err := fn(&View{store: s, ctx: ctx, gen: g, changed: changed}); err != nil {
 		return err
 	}
 	return ctx.Err()
+}
+
+// Subscribe streams a local event index, advancing only after a complete
+// delivery. Return false from deliver to stop at that cursor. A subscriber
+// waiting for publication keeps its admission slot but releases its pin.
+func (s *Store) Subscribe(ctx context.Context, after Key, deliver func(context.Context, *View, Record) (bool, error)) (Key, error) {
+	if after.Space != Event {
+		return after, ErrBase
+	}
+	if !s.reserve(response, streamBytes, true) {
+		return after, ErrBusy
+	}
+	defer s.release(response, streamBytes)
+	ctx, cancel := context.WithTimeout(ctx, s.limits.Lifetime)
+	defer cancel()
+	for {
+		var changed <-chan struct{}
+		err := s.pinned(ctx, func(v *View) error {
+			for {
+				row, err := v.Next(after)
+				if err == io.EOF || err == nil && (row.Space != Event || row.Owner != after.Owner) {
+					changed = v.changed
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				more, err := deliver(ctx, v, row)
+				if err != nil {
+					return err
+				}
+				after = row.Key
+				if !more {
+					return nil
+				}
+			}
+		})
+		if err != nil || changed == nil {
+			return after, err
+		}
+		select {
+		case <-ctx.Done():
+			return after, ctx.Err()
+		case <-changed:
+		}
+	}
 }
 
 func (s *Store) next(ctx context.Context, gen int64, after Key) (Record, int64, error) {

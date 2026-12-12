@@ -22,18 +22,41 @@ type snapshotRecord struct {
 	Source Key // earlier key holding identical bytes, or zero for inline
 }
 
-// Save writes one local checkpoint from a pinned generation. Only rename
-// the synced file after reading its checksum back from disk.
+type snapshotFile struct {
+	*os.File
+	left int64
+}
+
+func (f *snapshotFile) Write(p []byte) (int, error) {
+	if int64(len(p)) > f.left {
+		return 0, ErrBusy
+	}
+	n, err := f.File.Write(p)
+	f.left -= int64(n)
+	return n, err
+}
+
+// Save owns snapshot.pending and snapshot.bin in the member's checkpoint
+// directory. A retry replaces only abandoned staging. Only rename the
+// synced file after reading its checksum back from disk.
 func (s *Store) Save(ctx context.Context, dir string) (Root, error) {
+	if !s.snapshot.TryLock() {
+		return Root{}, ErrBusy
+	}
+	defer s.snapshot.Unlock()
 	var result Root
 	err := s.Read(ctx, func(v *View) error {
-		f, err := os.CreateTemp(dir, ".snapshot-*")
+		pending := filepath.Join(dir, "snapshot.pending")
+		if err := os.Remove(pending); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		f, err := os.OpenFile(pending, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 		if err != nil {
 			return err
 		}
 		defer os.Remove(f.Name())
 		defer f.Close()
-		if err := v.snapshot(f); err != nil {
+		if err := v.snapshot(&snapshotFile{File: f, left: s.limits.SnapshotBytes}); err != nil {
 			return err
 		}
 		if err := f.Sync(); err != nil {
@@ -97,14 +120,11 @@ func (v *View) snapshot(dst io.Writer) error {
 		if err != nil {
 			return err
 		}
-		var first []byte
-		if err := v.store.db.QueryRowContext(v.ctx, "SELECT k FROM facts WHERE object=? AND gen=? ORDER BY k LIMIT 1", obj, v.gen.id).Scan(&first); err != nil {
+		source, err := v.store.first(v.ctx, v.gen.id, obj)
+		if err != nil {
 			return err
 		}
-		row := snapshotRecord{Record: r}
-		if _, err := binary.Decode(first, binary.BigEndian, &row.Source); err != nil {
-			return err
-		}
+		row := snapshotRecord{Record: r, Source: source}
 		if row.Source == r.Key {
 			row.Source = Key{}
 		}
@@ -128,6 +148,16 @@ func (v *View) snapshot(dst io.Writer) error {
 		return ErrCorrupt
 	}
 	return write(dst, h.Sum(nil))
+}
+
+func (s *Store) first(ctx context.Context, gen, obj int64) (Key, error) {
+	var raw []byte
+	if err := s.db.QueryRowContext(ctx, "SELECT k FROM facts WHERE object=? AND gen=? ORDER BY k LIMIT 1", obj, gen).Scan(&raw); err != nil {
+		return Key{}, err
+	}
+	var key Key
+	_, err := binary.Decode(raw, binary.BigEndian, &key)
+	return key, err
 }
 
 func trailer(r io.Reader, sum [32]byte) error {

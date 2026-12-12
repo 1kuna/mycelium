@@ -200,6 +200,15 @@ func TestPagedCrash(t *testing.T) {
 					t.Fatal(err)
 				}
 				checkValue(t, target, key, strings.Repeat("o", 18*PageSize))
+				if err := saved.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if savedRoot, err := s.Save(t.Context(), dir); err != nil || savedRoot != base {
+					t.Fatalf("snapshot retry: %+v %v", savedRoot, err)
+				}
+				if _, err := os.Stat(filepath.Join(dir, "snapshot.pending")); !os.IsNotExist(err) {
+					t.Fatalf("stale snapshot staging: %v", err)
+				}
 			}
 			if point == "reclaim" {
 				// Retry before the old object's remaining pages are swept.
