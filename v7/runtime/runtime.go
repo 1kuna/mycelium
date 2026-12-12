@@ -21,6 +21,7 @@
 package runtime
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -31,9 +32,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"mycelium/v7/contract"
 )
+
+const overlaySetupTimeout = 10 * time.Second
 
 // Config is the runner's installed configuration.
 type Config struct {
@@ -147,6 +151,16 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if err := r.host.admit(p); err != nil {
 		return nil, err
 	}
+	views := (&plan{Overlay: s.EnvOverlay, SidecarOverlays: s.SidecarOverlays}).overlays()
+	var mounts, leases []*os.File
+	for _, view := range views {
+		if s.OverlayStage >= contract.OverlayStageCount || view.Mounts[s.OverlayStage] == nil || view.Lease == nil {
+			return nil, fmt.Errorf("%w: prepared overlay attachment missing", contract.ErrPublicViewUnavailable)
+		}
+		mounts = append(mounts, view.Mounts[s.OverlayStage])
+		leases = append(leases, view.Lease)
+	}
+	p.PreparedOverlays = len(mounts) > 0
 	g, attr, err := r.host.newGroup(p)
 	if err != nil {
 		return nil, err
@@ -192,9 +206,8 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		g.close()
 		return nil, err
 	}
-	// The supervisor runs nothing of the job until it reads the go-ahead,
-	// sent once the caller has made the tree's custody durable. A caller that
-	// dies first closes this pipe, and the supervisor exits without running.
+	// The supervisor waits for durable custody before allowing any payload
+	// to run. An overlay may attach first so a failed view can be retried.
 	hold, err := cmd.StdinPipe()
 	if err != nil {
 		g.close()
@@ -207,7 +220,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		g.close()
 		return nil, err
 	}
-	cmd.ExtraFiles = []*os.File{exitW}
+	cmd.ExtraFiles = append(append([]*os.File{exitW}, mounts...), leases...)
 	err = cmd.Start()
 	exitW.Close()
 	if err != nil {
@@ -215,13 +228,29 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		g.close()
 		return nil, fmt.Errorf("runtime: start supervisor: %w", err)
 	}
+	for _, mount := range mounts {
+		_ = mount.Close()
+	}
 	g.started(cmd.Process.Pid)
+	relayed := make(chan struct{})
+	go func() {
+		defer close(relayed)
+		relay(out, s.Logs)
+	}()
 	abort := func(err error) (contract.Process, error) {
 		hold.Close()
 		cmd.Process.Kill()
+		out.Close()
+		<-relayed
 		cmd.Wait()
 		exitR.Close()
-		if p.Policy.JobUser != "" {
+		if p.PreparedOverlays {
+			if cleanupErr := g.kill(); cleanupErr != nil {
+				// Keep the failure out of the fallback if attachments may
+				// still be in use.
+				err = fmt.Errorf("settle failed overlay startup (%v): %w", err, cleanupErr)
+			}
+		} else if p.Policy.JobUser != "" {
 			err = errors.Join(err, g.kill())
 		}
 		g.close()
@@ -231,8 +260,19 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if err != nil {
 		return abort(fmt.Errorf("runtime: supervisor identity: %w", err))
 	}
+	var exits io.ReadCloser = exitR
+	if p.PreparedOverlays {
+		if _, err := io.WriteString(hold, attachAhead); err != nil {
+			return abort(fmt.Errorf("runtime: begin overlay attachment: %w", err))
+		}
+		stream, err := waitForOverlayAttachment(ctx, exitR)
+		if err != nil {
+			return abort(err)
+		}
+		exits = stream
+	}
 	proc := newProcess(r.host, p, g, cmd.Process.Pid, birth)
-	proc.exits = exitR
+	proc.exits = exits
 	if s.Record != nil {
 		if err := s.Record(proc.Custody()); err != nil {
 			return abort(fmt.Errorf("runtime: record custody: %w", err))
@@ -242,16 +282,46 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		return abort(fmt.Errorf("runtime: release supervisor: %w", err))
 	}
 	hold.Close()
-	relayed := make(chan struct{})
-	go func() {
-		proc.relay(out, s.Logs)
-		close(relayed)
-	}()
 	go proc.watch(func() error {
 		<-relayed // Wait closes the pipe: read it to the end first
 		return cmd.Wait()
 	})
 	return proc, nil
+}
+
+// The first line for a prepared overlay is a readiness marker or the
+// supervisor's exit record. Keep the buffered reader for the final exit.
+func waitForOverlayAttachment(ctx context.Context, pipe *os.File) (io.ReadCloser, error) {
+	if err := pipe.SetReadDeadline(time.Now().Add(overlaySetupTimeout)); err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = pipe.SetReadDeadline(time.Now()) })
+	reader := bufio.NewReader(pipe)
+	line, err := reader.ReadSlice('\n')
+	stop()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err != nil {
+		return nil, fmt.Errorf("runtime: wait for overlay attachment: %w", err)
+	}
+	if string(line) != attachmentReady {
+		var rec exitRecord
+		if err := json.Unmarshal(line, &rec); err != nil {
+			return nil, fmt.Errorf("runtime: read overlay attachment status: %w", err)
+		}
+		if rec.Fault == faultOverlay {
+			return nil, fmt.Errorf("%w: %s", contract.ErrPublicViewUnavailable, rec.Cause)
+		}
+		return nil, fmt.Errorf("runtime: overlay launch setup: %s", rec.Cause)
+	}
+	if err := pipe.SetReadDeadline(time.Time{}); err != nil {
+		return nil, err
+	}
+	return struct {
+		io.Reader
+		io.Closer
+	}{reader, pipe}, nil
 }
 
 // Adopt reattaches to a tree a previous worker process started; from counts

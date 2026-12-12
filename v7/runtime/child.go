@@ -26,6 +26,13 @@ const childArg = "__myce_runtime"
 // goAhead is what Start writes to the supervisor once custody is recorded.
 const goAhead = "go\n"
 
+// Overlay launches attach in confinement before the worker records custody.
+// The launcher still waits for goAhead before starting any payload.
+const (
+	attachAhead     = "attach\n"
+	attachmentReady = "attached\n"
+)
+
 // RunChild runs this process as an attempt child when it was started as
 // one, and never returns in that case. Every binary that uses the runner
 // (myce, and test binaries through TestMain) calls it first in main.
@@ -67,10 +74,12 @@ func RunChild() {
 			err = errors.New("an overlay image, an attempt directory and a command are required")
 		} else {
 			args := append([]string{os.Args[3], os.Args[4], "--"}, os.Args[5:]...)
-			err = mountEnvironment(args)
+			err = mountEnvironment(args, false)
 		}
-	case "overlay-set":
-		err = mountEnvironment(os.Args[3:])
+	case "overlay-open":
+		err = openEnvironmentOverlay(os.Args[3:])
+	case "overlay-set", "overlay-attach":
+		err = mountEnvironment(os.Args[3:], os.Args[2] == "overlay-attach")
 	default:
 		err = fmt.Errorf("unknown runtime child %q", os.Args[2])
 	}
@@ -111,10 +120,11 @@ type launchStatus struct {
 
 // Public faults (contract.Exit.Cause).
 const (
-	faultSidecar  = "sidecar_failed"      // a sidecar didn't start, wasn't ready, or exited first: the job's
-	faultCommand  = "command_not_started" // the main command couldn't be executed: the job's
-	faultLauncher = "launcher_failed"     // the confined launcher ended without a status: the host's
-	faultSuper    = "supervisor_failed"   // the supervisor could not set the attempt up: the host's
+	faultSidecar  = "sidecar_failed"        // a sidecar didn't start, wasn't ready, or exited first: the job's
+	faultCommand  = "command_not_started"   // the main command couldn't be executed: the job's
+	faultLauncher = "launcher_failed"       // the confined launcher ended without a status: the host's
+	faultSuper    = "supervisor_failed"     // the supervisor could not set the attempt up: the host's
+	faultOverlay  = "overlay_attach_failed" // private startup status before custody
 )
 
 // supervise runs outside the confinement as the session leader. It keeps the
@@ -148,13 +158,17 @@ func supervise(path string) int {
 	}
 	// Nothing of the job runs before the worker has recorded this tree's
 	// custody: without it a restarted worker could not adopt or end it.
-	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-	if line != goAhead {
+	worker := bufio.NewReader(os.Stdin)
+	line, _ := worker.ReadString('\n')
+	if line != goAhead && line != attachAhead {
 		return fault(errors.New("the worker ended before it recorded the attempt"))
 	}
 	p, err := readPlan(path)
 	if err != nil {
 		return fault(err)
+	}
+	if p.PreparedOverlays != (line == attachAhead) {
+		return fault(errors.New("the worker and supervisor disagree on overlay preparation"))
 	}
 	if p.Policy.JobLease != "" {
 		if err := armDarwinJobLease(p); err != nil {
@@ -196,6 +210,29 @@ func supervise(path string) int {
 	if err != nil {
 		return fault(err)
 	}
+	var mounts, leases []*os.File
+	if p.PreparedOverlays {
+		n := len(p.overlays())
+		for i := range n {
+			fd := 4 + i
+			syscall.CloseOnExec(fd)
+			file := os.NewFile(uintptr(fd), "environment mount")
+			mounts = append(mounts, file)
+		}
+		for i := range n {
+			fd := 4 + n + i
+			syscall.CloseOnExec(fd)
+			leases = append(leases, os.NewFile(uintptr(fd), "environment view lease"))
+		}
+		defer func() {
+			for _, mount := range mounts {
+				_ = mount.Close()
+			}
+			for _, lease := range leases {
+				_ = lease.Close()
+			}
+		}()
+	}
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = []string{} // members get theirs from the plan, inside the confinement
 	cmd.Dir = p.main().Dir
@@ -206,7 +243,7 @@ func supervise(path string) int {
 		// launcher. The payload receives its usual combined output stream.
 		cmd.Stderr = statusW
 	} else {
-		cmd.ExtraFiles = []*os.File{statusW}
+		cmd.ExtraFiles = append([]*os.File{statusW}, mounts...)
 		if p.Policy.IsolatedBuild {
 			cmd.Stderr = &setupStderr
 			cmd.WaitDelay = time.Second
@@ -229,6 +266,9 @@ func supervise(path string) int {
 	track(p)
 	if err := cmd.Start(); err != nil {
 		return fault(err)
+	}
+	for _, mount := range mounts {
+		_ = mount.Close()
 	}
 	if p.Policy.JobUser != "" {
 		if err := recordJobMonitor(p.Dirs.Root, cmd.Process.Pid); err != nil {
@@ -264,7 +304,7 @@ func supervise(path string) int {
 	var st launchStatus
 	var started *time.Time
 	ended := false
-	ready := p.Policy.JobUser == "" && !p.Policy.IsolatedBuild
+	ready := p.Policy.JobUser == "" && !p.Policy.IsolatedBuild && !p.PreparedOverlays
 	lines := bufio.NewScanner(statusR)
 	for lines.Scan() {
 		var line launchStatus
@@ -272,6 +312,16 @@ func supervise(path string) int {
 		case json.Unmarshal(lines.Bytes(), &line) != nil:
 		case line.Ready && !ready:
 			ready = true
+			if p.PreparedOverlays {
+				if _, err := io.WriteString(exits, attachmentReady); err != nil {
+					ctl.Close()
+					continue
+				}
+				if line, _ := worker.ReadString('\n'); line != goAhead {
+					ctl.Close()
+					continue
+				}
+			}
 			// For a job account, its launcher now has the real UID. For an
 			// isolated build, no installer has run before this message.
 			io.WriteString(ctl, goAhead)
@@ -399,7 +449,7 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 		syscall.CloseOnExec(3) // members must not hold the status pipe open
 		status = os.NewFile(3, "status")
 	}
-	if handshake {
+	if handshake || p.PreparedOverlays {
 		if err := json.NewEncoder(status).Encode(launchStatus{Ready: true}); err != nil {
 			return 125, err
 		}

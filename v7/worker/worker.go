@@ -130,6 +130,7 @@ type worker struct {
 	diskNeed          map[string]uint64 // accepted check-in: volume -> bytes needed above the floor
 	retiredCaches     []contract.RetiredCache
 	memoryAt          time.Time // when the last memory reading finished on this clock
+	reportFreshMemory bool      // the last check-in carried an old memory reading
 	owners            ownersPeak
 	period            time.Duration
 	custodyProofs     bool   // learned from a successful queue check-in
@@ -834,6 +835,12 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 	} else {
 		w.sample.At, w.sample.Pools, w.sample.Attempts = s.At, s.Pools, s.Attempts
 	}
+	if w.reportFreshMemory {
+		// A heartbeat can miss each fresh sample when the two loops run at
+		// the same cadence. Report recovery now so the queue can offer work.
+		w.reportFreshMemory = false
+		w.poke()
+	}
 	before := w.phasesLocked()
 	if full {
 		w.ownerRule(s)
@@ -921,10 +928,18 @@ func (w *worker) checkin() contract.Checkin {
 	}); ok {
 		inv.DarwinJobSlots, unavailable = runner.DarwinJobSlots()
 	}
+	if runner, ok := w.cfg.Runner.(interface {
+		DarwinJobRetirement() contract.DarwinJobRetirement
+	}); ok {
+		inv.DarwinJobRetirement = runner.DarwinJobRetirement()
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.inventory.DarwinJobSlots != inv.DarwinJobSlots {
 		w.inventory.DarwinJobSlots, w.sentInv = inv.DarwinJobSlots, false
+	}
+	if w.inventory.DarwinJobRetirement != inv.DarwinJobRetirement {
+		w.inventory.DarwinJobRetirement, w.sentInv = inv.DarwinJobRetirement, false
 	}
 	if ready := w.wheelImagesReadyLocked(); w.inventory.WheelImages != ready {
 		w.inventory.WheelImages, w.sentInv = ready, false
@@ -967,6 +982,7 @@ func (w *worker) checkin() contract.Checkin {
 	c.Sample.DarwinJobsUnavailable = unavailable
 	c.Sample.RetiredCaches = slices.Clone(w.retiredCaches)
 	c.Sample.MemoryStale = w.clock.Now().Sub(w.memoryAt) > w.period
+	w.reportFreshMemory = c.Sample.MemoryStale
 	if !w.sentInv {
 		inv := w.inventory
 		c.Inventory = &inv
@@ -1160,6 +1176,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	// This is a probe refresh; discovered tool names remain valid.
 	inv.Tools, inv.ToolsAsked = w.inventory.Tools, w.inventory.ToolsAsked
 	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
+	inv.DarwinJobRetirement = w.inventory.DarwinJobRetirement
 	inv.WheelImages = w.inventory.WheelImages
 	inv.IsolatedEnvironmentBuilds = w.inventory.IsolatedEnvironmentBuilds
 	inv.ProjectNPM = true

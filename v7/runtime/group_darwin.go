@@ -198,6 +198,7 @@ func (g *darwinUIDGroup) killOwned() error {
 		return err
 	}
 	pause := time.Millisecond
+	deadline := time.Now().Add(2 * time.Second)
 	for {
 		pids, pending, err := darwinJobMembers(g.uid)
 		if err != nil {
@@ -208,19 +209,52 @@ func (g *darwinUIDGroup) killOwned() error {
 			return nil
 		}
 		if len(pids) != 0 {
-			if err := g.changeMembers("kill"); err != nil {
+			err := g.changeMembers("kill")
+			if err != nil && g.lease == "" {
 				return err
 			}
+			if err != nil {
+				return g.stopServicesAfterExit()
+			}
+		}
+		if g.lease != "" && time.Now().After(deadline) {
+			return g.stopServicesAfterExit()
 		}
 		time.Sleep(pause)
 		pause = min(2*pause, 50*time.Millisecond)
 	}
 }
 
+// launchd can replace a killed helper. Tear down the domain once the old
+// supervisor and monitor cannot start more processes. Reset and rotation
+// run separately when releasing the lease, after the exit has been recorded.
+func (g *darwinUIDGroup) stopServicesAfterExit() error {
+	if live, err := sameProcess(g.leader, g.birth); err != nil || live {
+		return errors.Join(errors.New("plain macOS job supervisor has not exited"), err)
+	}
+	raw, err := os.ReadFile(jobMonitorPath(g.root))
+	if err == nil {
+		var monitor jobMonitor
+		if err := json.Unmarshal(raw, &monitor); err != nil {
+			return err
+		}
+		if live, err := sameProcess(monitor.PID, monitor.Birth); err != nil || live {
+			return errors.Join(errors.New("plain macOS job monitor has not exited"), err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := darwinJobHelperAction("bootout", g.uid); err != nil {
+		return err
+	}
+	g.empty = true
+	return nil
+}
+
 func (g *darwinUIDGroup) close() {
 	g.mu.Lock()
 	// An old release can leave a one-use account for the administrator.
-	// Worker upgrades never mutate Open Directory.
+	// Legacy identities are never admitted to the reusable pool.
 	if g.lease == "" || (g.leader != 0 && !g.empty) {
 		g.mu.Unlock()
 		return
@@ -233,7 +267,7 @@ func (g *darwinUIDGroup) close() {
 		if g.lease != lease.Key {
 			return nil
 		}
-		return retireDarwinJobLease(path, g.uid, lease)
+		return retireDarwinJobLease(path, g.uid, lease, resetDarwinAccount)
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "mycelium runtime: return plain job account to pool:", err)
@@ -302,6 +336,18 @@ func darwinJobProcesses(action, rawUID string) error {
 			return syscall.EPERM
 		}
 		return resetDarwinUserDirs(uid)
+	}
+	if action == "bootout" {
+		if os.Geteuid() != 0 {
+			return syscall.EPERM
+		}
+		return stopDarwinJobServices(uid)
+	}
+	if action == "maintain" {
+		if os.Geteuid() != 0 {
+			return syscall.EPERM
+		}
+		return maintainDarwinRotations()
 	}
 	if action == "read" {
 		if os.Geteuid() != 0 {

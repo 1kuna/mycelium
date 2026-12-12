@@ -43,7 +43,21 @@ func TestMain(m *testing.M) {
 	case "worker":
 		var s contract.ProcessSpec
 		json.Unmarshal([]byte(os.Getenv("RUNTIME_TEST_SPEC")), &s)
-		proc, err := New(Config{Slice: testSlice(), Installed: s.PlainPayload}).Start(context.Background(), s)
+		r := New(Config{Slice: testSlice(), Installed: s.PlainPayload})
+		if s.EnvOverlay != nil {
+			p, ok := r.(interface {
+				PrepareOverlay(context.Context, *contract.EnvironmentOverlay, string, string) error
+			})
+			if !ok {
+				fmt.Fprintln(os.Stderr, "test runner does not support overlay preparation")
+				os.Exit(1)
+			}
+			if err := p.PrepareOverlay(context.Background(), s.EnvOverlay, s.Dirs.Root, s.Isolation); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+		}
+		proc, err := r.Start(context.Background(), s)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)

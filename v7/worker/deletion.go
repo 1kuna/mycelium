@@ -126,6 +126,9 @@ func (w *worker) retryDeletion(a *attempt, op func() error) bool {
 // Only after exit and result settlement may a worker ask the platform to
 // remove directories that the payload's account left inaccessible.
 func (w *worker) removeReleasedTree(root string) error {
+	if err := environmentViewsIdle(w.cfg.Runner, root); err != nil {
+		return err
+	}
 	err := removeAttemptTree(root)
 	if !errors.Is(err, fs.ErrPermission) {
 		return err

@@ -315,6 +315,7 @@ type ProcessSpec struct {
 	ExecRoots       []string
 	EnvOverlay      *EnvironmentOverlay
 	SidecarOverlays []EnvironmentOverlay
+	OverlayStage    OverlayStage
 	OverlayRoot     string   // extra trusted upper-directory root for extension preparation
 	ReadOnly        []string // forbid writing these paths even without a full sandbox
 	Background      bool     // shared host: background priority (MY-62)
@@ -328,11 +329,37 @@ type ProcessSpec struct {
 	Record func(Custody) error `json:"-"`
 }
 
+// OverlayStage selects a one-use attachment of the attempt's environment view.
+type OverlayStage uint8
+
+const (
+	OverlayMain OverlayStage = iota
+	OverlaySetup
+	OverlayQualification
+	OverlayStageCount
+)
+
 // EnvironmentOverlay mounts a verified image at its published path inside
-// the attempt namespace. Root owns the writable upper and work directories.
+// the attempt namespace. Root owns the disposable upper and work directories.
+// The Linux runtime keeps one mount alive through detached attachments and
+// leases the attempt directory until preparation hands off custody. Outputs,
+// checkpoints and kept files have separate attempt paths.
 type EnvironmentOverlay struct {
-	Image string
-	Root  string
+	Image  string
+	Root   string
+	Mounts [OverlayStageCount]*os.File `json:"-"`
+	Lease  *os.File                    `json:"-"`
+}
+
+func (v EnvironmentOverlay) Close() {
+	for _, mount := range v.Mounts {
+		if mount != nil {
+			_ = mount.Close()
+		}
+	}
+	if v.Lease != nil {
+		_ = v.Lease.Close()
+	}
 }
 
 type AttemptDirs struct {
@@ -428,6 +455,7 @@ type EnvRequest struct {
 	SidecarRecipes          []EnvironmentRecipe    // keys selected by placement for the named sidecar environments
 	Isolation               string                 // confinement used for the optional environment view
 	ViewRoot                string                 // try a copy-on-write activation here for an ephemeral attempt
+	ViewLeaseRoot           string                 // attempt directory held against crash cleanup while a view is open
 	RecordPublicEnvironment func(key string) error // journal retention before writing shared artifacts
 	CacheOnly               bool                   // refuse a missing recipe rather than building it
 	BuildRunning            func(bool)             // marks actual installer execution for background start-window accounting
@@ -467,6 +495,16 @@ type Activation struct {
 	Command     []string
 	Sidecars    []Sidecar
 	SidecarKeys []string // cache holds acquired for this Prepare
+}
+
+// CloseViews releases unused attachments once launch has taken its own.
+func (a Activation) CloseViews() {
+	if a.Overlay != nil {
+		a.Overlay.Close()
+	}
+	for _, view := range a.SidecarOverlays {
+		view.Close()
+	}
 }
 
 // AdviceFunc answers POST /api/resolve and POST /api/portability from the

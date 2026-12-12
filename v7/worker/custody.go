@@ -150,7 +150,8 @@ func AttemptTreesExited(stateRoot string, runner interface{ Exited(contract.Cust
 	for _, rec := range records {
 		if rec.Custody != nil && !runner.Exited(*rec.Custody) ||
 			!env.PreparationExited(qualificationRoot(rec.Dirs), runner) ||
-			!env.PreparationExited(environmentViewsRoot(rec.Dirs), runner) {
+			!env.PreparationExited(environmentViewsRoot(rec.Dirs), runner) ||
+			environmentViewsIdle(runner, rec.Dirs.Root) != nil {
 			return false, nil
 		}
 	}
@@ -257,7 +258,10 @@ func (w *worker) prepareReplay(a *attempt) bool {
 		reset = a.dirs.Work
 	}
 	return w.retryDeletion(a, func() error {
-		if err := os.RemoveAll(reset); err != nil {
+		if err := environmentViewsIdle(w.cfg.Runner, a.dirs.Root); err != nil {
+			return err
+		}
+		if err := removeAttemptTree(reset); err != nil {
 			return err
 		}
 		if a.rec.PrivateData {
@@ -275,6 +279,13 @@ func (w *worker) prepareReplay(a *attempt) bool {
 		a.rec.JournalsQualification = true
 		return nil
 	})
+}
+
+func environmentViewsIdle(runner any, root string) error {
+	if inspector, ok := runner.(interface{ OverlayViewsIdle(string) error }); ok {
+		return inspector.OverlayViewsIdle(root)
+	}
+	return nil
 }
 
 // Older workers put checks in unjournaled temporary cache directories. A

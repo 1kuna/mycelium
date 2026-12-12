@@ -44,7 +44,19 @@ import (
 
 const sandboxExec = "/usr/bin/sandbox-exec"
 
-func mountEnvironment([]string) error {
+func darwinProcessPath(pid int) string {
+	var name [C.PROC_PIDPATHINFO_MAXSIZE]C.char
+	if C.proc_pidpath(C.int(pid), unsafe.Pointer(&name[0]), C.uint(len(name))) <= 0 {
+		return ""
+	}
+	return C.GoString(&name[0])
+}
+
+func mountEnvironment([]string, bool) error {
+	return fmt.Errorf("runtime: environment overlays require Linux")
+}
+
+func openEnvironmentOverlay([]string) error {
 	return fmt.Errorf("runtime: environment overlays require Linux")
 }
 
