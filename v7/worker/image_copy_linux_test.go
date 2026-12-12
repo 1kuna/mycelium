@@ -111,7 +111,7 @@ exec %[4]q "$@"
 			w.inventory.Sandbox = []string{"bwrap"}
 			w.inventory.RAMBytes = 8 << 30
 			w.mu.Unlock()
-			w.cfg.Envs = forcedImageCopyEnvs{env.NewWithProjectWheels(root, nil, runner,
+			w.cfg.Envs = forcedImageCopyEnvs{env.NewWithProjectWheels(root, w.cfg.Sweeper, runner,
 				func(context.Context, string, contract.FileRef, string) error {
 					return errors.New("the reused fixture should not download wheels")
 				})}
