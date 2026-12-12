@@ -16,6 +16,32 @@ import (
 	"mycelium/v7/internal/paged"
 )
 
+// A full 4 MiB JSON manifest with 4,096 different relative paths.
+// Change the prefix of every entry for each child, including the last page.
+func outputManifest(piece int) []byte {
+	const size = 4 << 20
+	var data bytes.Buffer
+	data.Grow(size)
+	data.WriteByte('{')
+	part := strings.Repeat("a", 180) + "/"
+	for i := range 4096 {
+		if i > 0 {
+			data.WriteByte(',')
+		}
+		prefix := fmt.Sprintf("\"%03d/%04d/%s", piece, i, strings.Repeat(part, 5))
+		suffix := fmt.Sprintf("\":{\"sha256\":\"%064x\",\"size_bytes\":1}", piece*4096+i)
+		length := 1023
+		if i == 0 {
+			length--
+		}
+		data.WriteString(prefix)
+		data.WriteString(strings.Repeat("b", length-len(prefix)-len(suffix)))
+		data.WriteString(suffix)
+	}
+	data.WriteByte('}')
+	return data.Bytes()
+}
+
 func TestBridgeFanout(t *testing.T) {
 	ctx := t.Context()
 	d := batchDB(t, filepath.Join(t.TempDir(), "source.db"), time.Unix(1000, 0))
@@ -58,10 +84,12 @@ func TestBridgeFanout(t *testing.T) {
 		tx := &PagedTx{b: b, seq: 2, at: 2}
 		for i, id := range parent.Children {
 			child := Job{ID: id, Parent: parent.ID, Piece: id, State: contract.StateSucceeded}
-			out := fmt.Sprintf("{\"result\":{\"sha256\":\"%064x\",\"size_bytes\":%d}}", i, i)
-			data := out + strings.Repeat(" ", size-len(out))
-			expected[i] = sha256.Sum256([]byte(data))
-			if err := tx.CompletePiece(child, uint64(i), size, strings.NewReader(data), "project", 2); err != nil {
+			data := outputManifest(i)
+			if len(data) != size || i == 0 && !json.Valid(data) {
+				t.Fatal("invalid output manifest")
+			}
+			expected[i] = sha256.Sum256(data)
+			if err := tx.CompletePiece(child, uint64(i), size, bytes.NewReader(data), "project", 2); err != nil {
 				return err
 			}
 			if i%16 == 0 {
