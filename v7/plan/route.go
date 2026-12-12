@@ -180,8 +180,9 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 		return r
 	}
 	if until := j.v.EnvironmentHeadroomUntil[m.v.ID]; p.now.Before(until) {
-		reason := p.reason(contract.ReasonPreparing, m.v.ID, &until, "waiting for headroom to prepare the environment")
-		reason.Clears, reason.Next = "the environment retry delay elapses", "Mycelium can retry preparation"
+		reason := p.reason(contract.ReasonRetrying, m.v.ID, &until, "the worker could not prepare or launch the job")
+		reason.Clears = "the worker's retry delay expires"
+		reason.Next = "Mycelium retries automatically on an eligible worker"
 		r.block = &reason
 		return r
 	}
