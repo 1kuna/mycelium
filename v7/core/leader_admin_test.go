@@ -137,14 +137,20 @@ func (c viewClock) Now() time.Time {
 
 func TestStandaloneViewRetentionDuringWrite(t *testing.T) {
 	e := newEnv(t)
+	sampled := make(chan struct{}, 1)
+	e.q.clock = viewClock{e.clock, sampled}
 	job := e.submit(spec("task"))
 	if _, err := e.q.Cancel(t.Context(), job.ID); err != nil {
 		t.Fatal(err)
 	}
+	// Drain setup samples after the planner exits so only View can signal.
+	e.q.wg.Wait()
+	select {
+	case <-sampled:
+	default:
+	}
 	e.clock.Advance(e.q.resultRetention())
 	cutoff := e.clock.Now()
-	sampled := make(chan struct{}, 1)
-	e.q.clock = viewClock{e.clock, sampled}
 	var view contract.View
 	var viewErr error
 	done := make(chan struct{})
