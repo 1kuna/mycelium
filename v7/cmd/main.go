@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -48,11 +49,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		switch {
 		case args[0] == "queue":
-			err := queueRole(args[1:])
-			if errors.Is(err, errUpgraded) {
-				err = reexec()
-			}
-			return roleExit(stderr, err)
+			return roleExit(stderr, queueRole(args[1:]))
 		case args[0] == "join" && !install.Handles(args):
 			return roleExit(stderr, workerRole(args[1:]))
 		case args[0] == "dev":
@@ -95,10 +92,6 @@ func node(args []string, name string, extra func(*flag.FlagSet)) (contract.NodeC
 	return n, token, pin, nil
 }
 
-// errUpgraded: the queue's binary was replaced by the approved release;
-// re-execute it once everything is closed.
-var errUpgraded = errors.New("queue upgraded")
-
 func executable() (string, error) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -110,8 +103,8 @@ func executable() (string, error) {
 // queueRole serves the queue: plain HTTP on Listen for this machine, and
 // the pinned TLS endpoint on JoiningListen that other machines join and
 // work through, announced over mDNS (discovery grants no trust). It runs
-// the approved release first: it returns errUpgraded, before serving or
-// after an approval, once that release's binary is in place.
+// the approved release first. During re-exec the kernel holds new connections
+// on the same two listening sockets until the new queue can serve them.
 func queueRole(args []string) error {
 	var hook string
 	var allow []string
@@ -129,21 +122,38 @@ func queueRole(args []string) error {
 	if len(allow) == 0 {
 		allow = n.NotifyAllow
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	root := filepath.Dir(n.DB)
+	listeners, err := listenQueue(n.Listen, n.JoiningListen)
+	if err != nil {
+		return err
+	}
+	defer listeners.close()
 	fileStore, err := dev.ReadFileStoreConfig(n.DB)
 	if err != nil {
 		return err
 	}
 	cfg := dev.QueueConfig{DB: n.DB, FileStore: fileStore, Clock: contract.SystemClock{}, Retention: n.FileRetention, NASRoot: n.NASRoot, Hook: hook, NotifyAllow: allow,
 		API: api.Options{Token: token, Release: version, Local: &contract.CompactLocal{Queue: n.Queue, Host: n.Host}}}
+	if err := serveQueue(cfg, listeners); err != nil {
+		return err
+	}
+	if len(listeners.saved) > 0 {
+		return reexecWithListeners(listeners.saved)
+	}
+	return nil
+}
+
+// serveQueue closes the servers and database before queueRole execs the
+// replacement. Only the listening sockets survive an upgrade.
+func serveQueue(cfg dev.QueueConfig, listeners *queueListeners) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	q, err := dev.NewQueue(cfg)
 	if err != nil {
+		stop()
 		return err
 	}
 	defer q.Close()
-	cert, pin, err := install.LoadIdentity(install.IdentityPath(root))
+	defer stop()
+	cert, pin, err := install.LoadIdentity(install.IdentityPath(filepath.Dir(cfg.DB)))
 	if err != nil {
 		return err
 	}
@@ -151,37 +161,27 @@ func queueRole(args []string) error {
 	if err != nil {
 		return err
 	}
-	upgraded := false
-	self := &install.Self{Running: version, Exe: exe, Restart: func() { upgraded = true; stop() }}
+	upgrade := make(chan struct{})
+	self := &install.Self{Running: version, Exe: exe, Restart: sync.OnceFunc(func() { close(upgrade) })}
 	if restart, err := self.Converge(ctx, q.Queue); restart && err == nil {
-		return errUpgraded
+		return listeners.save()
 	} else if err != nil {
 		fmt.Fprintln(os.Stderr, "myce queue: approved release not installed:", err)
 	}
-	join, fleet := install.Handlers(q.Queue, pin, token, self) // they need the open queue
+	join, fleet := install.Handlers(q.Queue, pin, cfg.API.Token, self) // they need the open queue
 	o := cfg.API
 	o.Fingerprint, o.Join, o.Fleet = pin, join, fleet
-	handler := q.HandlerWith(o)
-
+	srv := &http.Server{Handler: q.HandlerWith(o), ReadHeaderTimeout: 5 * time.Second}
+	defer srv.Close()
 	errs := make(chan error, 3)
 	serve := func(l net.Listener) {
-		srv := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
-		go func() { <-ctx.Done(); srv.Close() }()
 		if err := srv.Serve(l); !errors.Is(err, http.ErrServerClosed) {
 			errs <- err
 		}
 	}
-	plain, err := net.Listen("tcp", n.Listen)
-	if err != nil {
-		return err
-	}
 	q.Queue.StartServing()
-	go serve(plain)
-	if n.JoiningListen != "" {
-		l, err := net.Listen("tcp", n.JoiningListen)
-		if err != nil {
-			return err
-		}
+	go serve(listeners.plain)
+	if l := listeners.joining; l != nil {
 		go serve(tls.NewListener(l, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}))
 		if unadvertise, err := install.Advertise(l.Addr().(*net.TCPAddr).Port, pin); err == nil {
 			defer unadvertise()
@@ -191,10 +191,9 @@ func queueRole(args []string) error {
 	}
 	go func() { errs <- q.Run(ctx) }()
 	select {
+	case <-upgrade:
+		return listeners.save()
 	case <-ctx.Done():
-		if upgraded {
-			return errUpgraded
-		}
 		return nil
 	case err := <-errs:
 		return err
