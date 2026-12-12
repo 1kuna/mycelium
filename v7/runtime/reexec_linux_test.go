@@ -22,44 +22,57 @@ type reexecFixture struct {
 	Zombie  int
 }
 
-// Main cannot finish saving until its detached child also gets TERM.
-// Neither process can time out and make a missed signal look successful.
+// Both main and a sidecar wait for their detached children to save.
+// No process can time out and make a missed signal look successful.
 func TestXPUExplicitStopReachesDetachedChild(t *testing.T) {
 	s := spec(t, `
 exec perl -e 'use POSIX;
+	my $name = $ENV{ROLE};
 	my $child;
 	$SIG{TERM}=sub {
 		waitpid($child, 0);
-		exit(-e "saved" ? 7 : 1)
+		exit 1 unless -e "$name-saved";
+		open F, ">$name-finished"; close F;
+		exit 7
 	};
 	$child=fork();
 	if ($child==0) {
 		POSIX::setsid() >= 0 or die "setsid: $!";
-		$SIG{TERM}=sub { open F, ">saved"; close F; exit };
-		open F, ">ready"; print F "$$"; close F;
+		$SIG{TERM}=sub { open F, ">$name-saved"; close F; exit };
+		open F, ">$name-ready"; print F "$$"; close F;
 	}
 	sleep while 1;'`)
+	s.Env["ROLE"] = "main"
+	s.Sidecars = []contract.Sidecar{{Name: "helper", Command: s.Command, Env: map[string]string{"ROLE": "helper"}}}
 	s.Devices = []contract.Device{{Platform: "xpu", Selector: "0"}}
 	p := start(t, New(Config{}), s)
-	var child []int
-	waitFor(t, "detached child ready", func() bool {
-		child = readPids(t, filepath.Join(s.Dirs.Work, "ready"))
-		return len(child) == 1
-	})
-	fd, err := unix.PidfdOpen(child[0], 0)
-	if err != nil {
-		t.Fatal(err)
+	names := []string{"main", "helper"}
+	for _, name := range names {
+		var child []int
+		waitFor(t, name+" detached child ready", func() bool {
+			child = readPids(t, filepath.Join(s.Dirs.Work, name+"-ready"))
+			return len(child) == 1
+		})
+		fd, err := unix.PidfdOpen(child[0], 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			// Unblock only this child on a failed assertion.
+			unix.PidfdSendSignal(fd, unix.SIGTERM, nil, 0)
+			unix.Close(fd)
+		})
 	}
-	t.Cleanup(func() {
-		// Unblock the fixture on a failed assertion, even if main already exited.
-		unix.PidfdSendSignal(fd, unix.SIGTERM, nil, 0)
-		unix.Close(fd)
-	})
 	if err := p.Terminate(); err != nil {
 		t.Fatal(err)
 	}
-	if exit := waitExitOf(t, p, 5*time.Second); exit.Code != 7 {
-		t.Fatalf("main did not observe the child saving: %+v", exit)
+	if exit := waitExitOf(t, p, 5*time.Second); exit.Code != 7 || exit.Cause != nil {
+		t.Fatalf("cooperative stop: %+v", exit)
+	}
+	for _, name := range names {
+		if _, err := os.Stat(filepath.Join(s.Dirs.Work, name+"-finished")); err != nil {
+			t.Errorf("%s did not observe its child saving: %v", name, err)
+		}
 	}
 }
 

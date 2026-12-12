@@ -124,8 +124,8 @@ func (p *process) Done() <-chan contract.Exit {
 	return ch
 }
 
-// Terminate asks the attempt to save and exit: the supervisor relays it to
-// the main command, and the sidecars stop after main exits.
+// Terminate asks the attempt to save and exit. XPU members stop together.
+// Other attempts stop their sidecars after main exits.
 func (p *process) Terminate() error {
 	select {
 	case <-p.finished:

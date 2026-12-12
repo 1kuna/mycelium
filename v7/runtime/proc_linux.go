@@ -135,6 +135,37 @@ func track() error {
 	return unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
 }
 
+// The launcher's group signals miss children that called setsid or setpgid.
+// Include only descendants of this launcher and pin each process while
+// checking that it still has the identity observed in the scan.
+func terminateDetached(groups map[int]bool) {
+	table, err := procTable()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "mycelium runtime: list XPU descendants:", err)
+		return
+	}
+	self := os.Getpid()
+	in := map[int]bool{self: true}
+	includeDescendants(table, in)
+	for _, p := range table {
+		if p.pid == self || !in[p.pid] {
+			continue
+		}
+		pgid, err := unix.Getpgid(p.pid)
+		if err != nil || groups[pgid] {
+			continue
+		}
+		fd, err := unix.PidfdOpen(p.pid, 0)
+		if err != nil {
+			continue
+		}
+		if live, _ := sameProcess(p.pid, p.birth); live {
+			unix.PidfdSendSignal(fd, unix.SIGTERM, nil, 0)
+		}
+		unix.Close(fd)
+	}
+}
+
 // Only the supervisor calls this, after waiting for its launcher. Its
 // remaining children belong to this attempt. They cannot be reparented to
 // the worker after supervisor exit, so collect them here. Wait4 gives an
