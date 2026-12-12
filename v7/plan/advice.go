@@ -281,7 +281,7 @@ func (p *pass) opportunityCards(r *route) []*device {
 	var available []*device
 	for set := range cardSets(cards, r.width) {
 		alternative.devices = cardIDs(set)
-		if f, _ := p.refusingFence(&alternative, p.now); f != nil {
+		if p.checkFences(&alternative, p.now).refused != nil {
 			continue
 		}
 		for _, d := range set {
