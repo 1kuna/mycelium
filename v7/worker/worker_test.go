@@ -217,11 +217,12 @@ type failedInstaller struct {
 	contract.Runner
 	output string
 	err    error
+	proc   contract.Process
 }
 
 func (f failedInstaller) Start(_ context.Context, spec contract.ProcessSpec) (contract.Process, error) {
 	_, _ = io.WriteString(spec.Logs, f.output)
-	return nil, f.err
+	return f.proc, f.err
 }
 
 func TestRefusedBuildSendsOnlyPublicFindingFirst(t *testing.T) {
@@ -1035,6 +1036,7 @@ func TestRestartResumesAdoptedLog(t *testing.T) {
 
 func testRestartResumesAdoptedLog(t *testing.T, legacy bool) {
 	h := newHarness(t)
+	h.api.logsOffline = legacy
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
 		l.Variant.Environment = &contract.EnvironmentRecipe{}
 	})}})
@@ -1059,6 +1061,9 @@ func testRestartResumesAdoptedLog(t *testing.T, legacy bool) {
 		want = "one\ntwo\n"
 	}
 	h.restart()
+	h.api.mu.Lock()
+	h.api.logsOffline = false
+	h.api.mu.Unlock()
 	h.runner.mu.Lock()
 	from, logs := h.runner.adoptFrom, h.runner.adoptLogs
 	h.runner.mu.Unlock()

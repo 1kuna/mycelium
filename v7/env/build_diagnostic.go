@@ -48,7 +48,7 @@ func isolationSetupFailure(detail string, err error) *contract.CauseError {
 
 func isolatedInstallerFailure(key string, err error, output installerOutput, lock installerLock) error {
 	var exit *buildStepExit
-	if !errors.As(err, &exit) || exit.exit.Cause != nil && !exit.exit.OOM {
+	if !errors.Is(err, syscall.ENOSPC) && (!errors.As(err, &exit) || exit.exit.Cause != nil && !exit.exit.OOM) {
 		if len(output.tail) > 0 {
 			logInstallerFailure(key, err, output)
 		}

@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -196,15 +199,68 @@ func TestPreparationHeadroomRequiresResourceRefusal(t *testing.T) {
 }
 
 func TestPreparationInstallerStartupENOSPCWaitsForHeadroom(t *testing.T) {
-	w := newHarness(t).w
-	w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{err: fmt.Errorf("reserve supervisor record: %w", syscall.ENOSPC)})
+	for _, startup := range []string{"runner", "supervisor"} {
+		t.Run(startup, func(t *testing.T) {
+			h := newHarness(t)
+			runner := failedInstaller{err: fmt.Errorf("reserve supervisor record: %w", syscall.ENOSPC)}
+			if startup == "supervisor" {
+				p := newProc(ref1, contract.AttemptDirs{}, h.ev)
+				p.exit(contract.Exit{Code: 125, DiskFull: true, Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "supervisor_failed"}})
+				runner = failedInstaller{proc: p, output: "mycelium runtime: reserve the exit record: no space left on device\n"}
+			}
+			h.w.cfg.Envs = env.New(t.TempDir(), nil, runner)
+			ctx, cancel := context.WithCancelCause(t.Context())
+			checkPreparationWaitsForDisk(t, h.w, ctx, cancel, contract.EnvironmentRecipe{Key: "ordinary", Build: []string{"/fixture-installer"}})
+		})
+	}
+}
+
+type installerWithReadingHook struct {
+	contract.Process
+	afterExit func()
+}
+
+func (p installerWithReadingHook) Reading() (contract.AttemptReading, error) {
+	p.afterExit()
+	return p.Process.Reading()
+}
+
+func TestPreparationWheelVerificationCanceledForPressureWaitsForHeadroom(t *testing.T) {
+	h := newHarness(t)
+	bin := t.TempDir()
+	uv, python, site := "uv", "venv/bin/python", "venv/lib/python3.12/site-packages"
+	if runtime.GOOS == "windows" {
+		uv, python, site = "uv.exe", "venv/Scripts/python.exe", "venv/Lib/site-packages"
+	}
+	if err := os.WriteFile(filepath.Join(bin, uv), nil, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	ctx, cancel := context.WithCancelCause(t.Context())
-	p := &preparation{key: "ordinary", id: "request", cancel: cancel, done: make(chan struct{})}
-	w.buildEnvironment(ctx, p, contract.EnvironmentRecipe{Key: p.key, Build: []string{"/fixture-installer"}}, 1)
+	p := newProc(ref1, contract.AttemptDirs{}, h.ev)
+	p.exit(contract.Exit{Code: 0})
+	h.w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{proc: installerWithReadingHook{
+		Process: p, afterExit: func() { cancel(errPreparationPressure) },
+	}})
+	checkPreparationWaitsForDisk(t, h.w, ctx, cancel, contract.EnvironmentRecipe{
+		Key: "ordinary", Backend: "uv", LockFile: "uv.lock", Python: "3.12",
+		Files: map[string][]byte{
+			"uv.lock":                          []byte("version = 1\n"),
+			"pyproject.toml":                   []byte("[project]\nname = 'fixture'\nversion = '0.0.0'\n"),
+			python:                             nil,
+			site + "/fixture.dist-info/RECORD": []byte("fixture.dist-info/RECORD,,\n"),
+		},
+	})
+}
+
+func checkPreparationWaitsForDisk(t *testing.T, w *worker, ctx context.Context, cancel context.CancelCauseFunc, recipe contract.EnvironmentRecipe) {
+	t.Helper()
+	p := &preparation{key: recipe.Key, id: "request", cancel: cancel, done: make(chan struct{})}
+	w.buildEnvironment(ctx, p, recipe, 1)
 	report := w.checkin().Environments[p.key]
 	if report.PrepareID != p.id || report.State != contract.EnvironmentFailed ||
 		report.Cause != nil || report.Detail != "waiting for host or disk headroom to retry the build" {
-		t.Fatalf("startup ENOSPC spent a build retry: %+v", report)
+		t.Fatalf("local headroom wait spent a build retry: %+v", report)
 	}
 }
 

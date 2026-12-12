@@ -144,7 +144,7 @@ func supervise(path string) int {
 	fault := func(err error) int {
 		fmt.Fprintln(os.Stdout, "mycelium runtime:", err) // the attempt's log stream
 		fmt.Fprintf(os.Stderr, "mycelium runtime: supervisor setup: %.1024q\n", err.Error())
-		return finish(exitRecord{Code: 125, Cause: err.Error(), Fault: faultSuper})
+		return finish(exitRecord{Code: 125, Cause: err.Error(), Fault: faultSuper, DiskFull: errors.Is(err, syscall.ENOSPC)})
 	}
 	// Nothing of the job runs before the worker has recorded this tree's
 	// custody: without it a restarted worker could not adopt or end it.

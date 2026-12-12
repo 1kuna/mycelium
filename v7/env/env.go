@@ -30,6 +30,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"mycelium/v7/contract"
@@ -807,6 +808,9 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	if uv {
 		if err := checkWheelRecords(ctx, dir, m); err != nil {
 			_ = os.RemoveAll(dir)
+			if errors.Is(err, ctx.Err()) {
+				return marker{}, err
+			}
 			return marker{}, buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, err)
 		}
 		m.WheelRecordsChecked = true
@@ -989,6 +993,13 @@ func stopBuildStep(ctx context.Context, p contract.Process, done <-chan contract
 type buildStepExit struct{ exit contract.Exit }
 
 func (e *buildStepExit) Error() string { return fmt.Sprintf("exit %d", e.exit.Code) }
+
+func (e *buildStepExit) Unwrap() error {
+	if e.exit.DiskFull {
+		return syscall.ENOSPC
+	}
+	return nil
+}
 
 func completedInstallerFailure(exit contract.Exit) bool {
 	return exit.Code != 0 && !exit.Signaled && !exit.OOM && exit.Cause == nil
