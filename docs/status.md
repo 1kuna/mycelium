@@ -81,6 +81,13 @@ the [activation check](operations.md#check-queue-activation).
 
 ## Queue restart grace
 
+A `queue_stalled` error describes a single client call that went a full
+progress window without a queue response or progress. A new status read
+reports the fleet as it is now. A worker is silent after one and a half
+check-in periods have passed, and its next accepted check-in clears that
+warning and marks it fresh. After a queue restart, known workers get the
+restart grace to send their first report before they show as silent.
+
 A silent worker gets new assignments when it reports again. Its running
 and pre-start attempts keep their numbers through ordinary deploy gaps. After
 75 seconds without contact, or 150 seconds during widespread silence, a peer

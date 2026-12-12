@@ -383,3 +383,22 @@ func TestDestinations(t *testing.T) {
 		t.Errorf("loopback over https without an allowance: %q", failure)
 	}
 }
+
+func TestWebhookSenderRejectsIncompleteEvents(t *testing.T) {
+	rcv := newReceiver(t)
+	d := parseAllow([]string{"127.0.0.0/8", "::1"})
+	unencodable := time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, payload := range []any{
+		webhookEvent{ID: "job-completion/a", Event: contract.EventCompleted, State: "succeeded"},
+		webhookEvent{ID: "job-completion/a", Event: contract.EventCompleted, JobID: "a", State: "running"},
+		webhookEvent{ID: "job-completion/a", Event: contract.EventCompleted, JobID: "a", State: "succeeded", FinishedAt: &unencodable},
+		contract.SubmissionWebhook{Event: contract.EventSubmitted, JobID: "a"},
+	} {
+		if failure := d.post(t.Context(), rcv.url, payload); failure != "webhook_payload_invalid" {
+			t.Errorf("invalid %T returned %q", payload, failure)
+		}
+	}
+	if got := rcv.events(); len(got) != 0 {
+		t.Fatalf("sent incomplete or unencodable events: %+v", got)
+	}
+}
