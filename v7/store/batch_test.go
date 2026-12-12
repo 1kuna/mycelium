@@ -114,8 +114,9 @@ func TestBatchReplay(t *testing.T) {
 		if err := tx.Put(Receivers, "p/watch", contract.Receiver{Event: contract.EventSubmitted}); err != nil {
 			return err
 		}
-		for _, id := range []string{"z", "a"} {
-			if err := tx.Put(Extensions, id, contract.Extension{Name: id}); err != nil {
+		for i, id := range []string{"z", "a"} {
+			// Earlier registrations can have holes in their implicit rowids.
+			if _, err := tx.insert(Extensions, `INSERT INTO extensions(rowid,id,data) VALUES(?,?,json_object('name',?))`, 3+i*5, id, id); err != nil {
 				return err
 			}
 			delivery := contract.SubmissionDelivery{ReceiverName: "watch", Payload: contract.SubmissionWebhook{ID: id, Project: "p", SubmittedAt: now}}
@@ -158,12 +159,15 @@ func TestBatchReplay(t *testing.T) {
 		return err
 	})
 	run("empty", func(tx *Tx) error {
+		if _, err := tx.Append(Logs, "last", "job", now.UnixNano()); err != nil {
+			return err
+		}
 		_, err := tx.Exec(Logs, "1")
 		return err
 	})
 	run("next", func(tx *Tx) error {
 		n, err := tx.Append(Logs, "next", "job", now.UnixNano())
-		if n != 4 {
+		if n != 5 {
 			t.Fatalf("next append after prune: %d, %v", n, err)
 		}
 		return err
@@ -207,13 +211,52 @@ func TestBatchReceiptAndAtomicApply(t *testing.T) {
 		t.Fatal(err)
 	}
 	d = batchDB(t, path, now.Add(time.Hour))
-	unexpected := func(*Tx) ([]byte, error) { t.Fatal("duplicate executed"); return nil, nil }
+	unexpected := func(*Tx) ([]byte, error) {
+		t.Fatal("duplicate executed")
+		return nil, nil
+	}
 	if data, old, err := d.Prepare(op, unexpected); err != nil || data != nil || !reflect.DeepEqual(old, &r) || d.Seq() != 1 {
 		t.Fatalf("lost reply: %v %v", old, err)
 	}
 	op.Digest[0] ^= 1
 	if _, _, err := d.Prepare(op, unexpected); !errors.Is(err, ErrOperationConflict) {
 		t.Fatalf("conflict: %v", err)
+	}
+}
+
+func TestBatchRejectsDivergence(t *testing.T) {
+	now := time.Unix(1000, 0).UTC()
+	path := filepath.Join(t.TempDir(), "leader.db")
+	d := batchDB(t, path, now)
+	stale := batchDB(t, path, now)
+	other := batchDB(t, filepath.Join(t.TempDir(), "other.db"), now)
+	empty := prepare(t, stale, "round", func(*Tx) error { return nil })
+	for db, id := range map[*DB]string{d: "right", other: "wrong"} {
+		if _, err := db.Write(func(tx *Tx) error { return tx.Put(Settings, id, 1) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := stale.ApplyBatch(empty); err == nil {
+		t.Fatal("accepted a stale sequence from memory")
+	}
+	data := prepare(t, d, "remove", func(tx *Tx) error { return tx.Delete(Settings, "right") })
+	if _, err := other.ApplyBatch(data); err == nil || len(tableRows(t, other, Settings)) != 1 {
+		t.Fatal("deleted a different key at the same rowid")
+	}
+	var batch writeBatch
+	if err := batch.decode(data); err != nil {
+		t.Fatal(err)
+	}
+	batch.Schema++
+	newer, err := batch.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ApplyBatch(newer); err == nil || d.Seq() != 1 {
+		t.Fatal("applied an unknown schema")
+	}
+	if _, err := d.ApplyBatch(data); err != nil {
+		t.Fatal(err)
 	}
 }
 

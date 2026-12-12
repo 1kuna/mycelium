@@ -42,6 +42,19 @@ type writeBatch struct {
 	Counters       map[string]int64
 }
 
+// Compare with the durable base inside the transaction too. A second handle
+// can have a stale in-memory sequence after a different writer commits.
+func (d *DB) checkBase(tx *sql.Tx) error {
+	var seq uint64
+	if err := tx.QueryRow("SELECT coalesce((SELECT value FROM meta WHERE key='seq'),0)").Scan(&seq); err != nil {
+		return err
+	}
+	if seq != d.seq {
+		return fmt.Errorf("store: expected queue sequence %d, found %d", d.seq, seq)
+	}
+	return nil
+}
+
 // Explicit append IDs advance sqlite_sequence, even if every append is
 // deleted in this same batch. Check all high-water marks before publishing.
 func counters(tx *sql.Tx) (map[string]int64, error) {
@@ -76,6 +89,9 @@ func (d *DB) Prepare(op Operation, fn func(*Tx) ([]byte, error)) ([]byte, *Recei
 		return nil, nil, err
 	}
 	defer tx.Rollback()
+	if err := d.checkBase(tx); err != nil {
+		return nil, nil, err
+	}
 	var existing Receipt
 	t := &Tx{tx: tx, write: true}
 	found, err := t.Get("receipts", op.ID, &existing)
@@ -104,34 +120,46 @@ func (d *DB) Prepare(op Operation, fn func(*Tx) ([]byte, error)) ([]byte, *Recei
 	if err != nil {
 		return nil, nil, err
 	}
-	payload, err := json.Marshal(b)
-	if err != nil {
-		return nil, nil, err
-	}
 	if err := tx.Rollback(); err != nil {
 		return nil, nil, err
 	}
+	data, err := b.encode()
+	return data, nil, err
+}
+
+func (b *writeBatch) encode() ([]byte, error) {
+	payload, err := json.Marshal(b)
+	if err != nil {
+		return nil, err
+	}
 	sum := sha256.Sum256(payload)
-	return append(sum[:], payload...), nil, nil
+	return append(sum[:], payload...), nil
+}
+
+func (b *writeBatch) decode(data []byte) error {
+	if len(data) <= sha256.Size {
+		return errors.New("store: short batch")
+	}
+	payload := data[sha256.Size:]
+	sum := sha256.Sum256(payload)
+	if !bytes.Equal(sum[:], data[:sha256.Size]) {
+		return errors.New("store: batch checksum mismatch")
+	}
+	if err := json.Unmarshal(payload, b); err != nil {
+		return err
+	}
+	if b.Format != batchFormat || b.Schema != batchSchema || b.Receipt.ID == "" || b.Receipt.Seq != b.Base+1 {
+		return errors.New("store: invalid batch header")
+	}
+	return nil
 }
 
 // ApplyBatch installs an ordered decision, including the receipt and event
 // rows. The caller must establish commit before calling this on a member.
 func (d *DB) ApplyBatch(data []byte) (Receipt, error) {
 	var b writeBatch
-	if len(data) <= sha256.Size {
-		return Receipt{}, errors.New("store: short batch")
-	}
-	payload := data[sha256.Size:]
-	sum := sha256.Sum256(payload)
-	if !bytes.Equal(sum[:], data[:sha256.Size]) {
-		return Receipt{}, errors.New("store: batch checksum mismatch")
-	}
-	if err := json.Unmarshal(payload, &b); err != nil {
+	if err := b.decode(data); err != nil {
 		return Receipt{}, err
-	}
-	if b.Format != batchFormat || b.Schema != batchSchema || b.Receipt.ID == "" || b.Receipt.Seq != b.Base+1 {
-		return Receipt{}, errors.New("store: invalid batch header")
 	}
 	d.wmu.Lock()
 	defer d.wmu.Unlock()
@@ -143,6 +171,9 @@ func (d *DB) ApplyBatch(data []byte) (Receipt, error) {
 		return Receipt{}, err
 	}
 	defer tx.Rollback()
+	if err := d.checkBase(tx); err != nil {
+		return Receipt{}, err
+	}
 	for _, e := range b.Effects {
 		if err := e.apply(tx); err != nil {
 			return Receipt{}, err

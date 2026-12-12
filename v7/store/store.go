@@ -279,17 +279,19 @@ func readChanges(rows *sql.Rows, limit int) ([]Commit, error) {
 	return out, rows.Err()
 }
 
-// Prune removes expired events in short transactions. Finish the last
-// sequence even when that takes the deleted row count past limit.
+// Prune drops up to limit expired change-log entries per standalone write.
 func (d *DB) Prune(before time.Time, limit int) (int64, error) {
-	var n int64
-	_, err := d.Write(func(t *Tx) (err error) {
-		n, err = t.Prune(before, limit)
-		return err
-	})
-	return n, err
+	d.wmu.Lock()
+	defer d.wmu.Unlock()
+	res, err := d.w.Exec(`DELETE FROM changes WHERE rowid IN (SELECT rowid FROM changes WHERE at < ? LIMIT ?)`, before.UnixNano(), limit)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
+// Prune records exact event keys for replication. Finish the last sequence
+// even when that takes the deleted row count past limit.
 func (t *Tx) Prune(before time.Time, limit int) (int64, error) {
 	if !t.write {
 		return 0, errReadOnly

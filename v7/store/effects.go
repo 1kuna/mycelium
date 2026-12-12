@@ -63,25 +63,25 @@ type effect struct {
 	Values []cell `json:",omitempty"`
 }
 
-// This schema is the only source of SQL identifiers during replay.
-func columns(table string) []string {
+// This schema is the only source of SQL identifiers during replay. Deletes
+// carry the logical primary key as well as the source rowid.
+func columns(table string, deleting bool) []string {
+	var key, rest []string
 	if names, ok := keyed[table]; ok {
-		return append([]string{"id", "data"}, names...)
+		key, rest = []string{"id"}, append([]string{"data"}, names...)
+	} else if names, ok := appended[table]; ok {
+		key, rest = []string{}, append([]string{"data"}, names...) // n aliases rowid
+	} else if table == "meta" {
+		key, rest = []string{"key"}, []string{"value"}
+	} else if table == "changes" {
+		key, rest = []string{"seq", "n"}, []string{"at", "tbl", "id", "op", "data"}
 	}
-	if names, ok := appended[table]; ok {
-		return append([]string{"data"}, names...)
+	if deleting {
+		return key
 	}
-	switch table {
-	case "meta":
-		return []string{"key", "value"}
-	case "changes":
-		return []string{"seq", "n", "at", "tbl", "id", "op", "data"}
-	}
-	return nil
+	return append(key, rest...)
 }
 
-// RETURNING observes the values SQLite stored, after binding and affinity,
-// without a second lookup or another execution of a selection predicate.
 func (t *Tx) insert(table, stmt string, args ...any) (int64, error) {
 	if t.batch == nil {
 		res, err := t.tx.Exec(stmt, args...)
@@ -90,26 +90,8 @@ func (t *Tx) insert(table, stmt string, args ...any) (int64, error) {
 		}
 		return res.LastInsertId()
 	}
-	names := columns(table)
-	rows, err := t.tx.Query(stmt+" RETURNING rowid"+prefixed(names), args...)
-	if err != nil {
-		return 0, err
-	}
-	defer rows.Close()
-	var last int64
-	for rows.Next() {
-		e := effect{Table: table, Values: make([]cell, len(names))}
-		dest := []any{&e.RowID}
-		for i := range e.Values {
-			dest = append(dest, &e.Values[i])
-		}
-		if err := rows.Scan(dest...); err != nil {
-			return 0, err
-		}
-		t.batch.Effects = append(t.batch.Effects, e)
-		last = e.RowID
-	}
-	return last, rows.Err()
+	_, last, err := t.capture(table, false, stmt, args...)
+	return last, err
 }
 
 func (t *Tx) remove(table, where string, args ...any) (int64, error) {
@@ -121,46 +103,66 @@ func (t *Tx) remove(table, where string, args ...any) (int64, error) {
 		}
 		return res.RowsAffected()
 	}
-	rows, err := t.tx.Query(stmt+" RETURNING rowid", args...)
+	count, _, err := t.capture(table, true, stmt, args...)
+	return count, err
+}
+
+// RETURNING observes the values SQLite stored, after binding and affinity,
+// without a second lookup or another execution of a selection predicate.
+func (t *Tx) capture(table string, deleting bool, stmt string, args ...any) (count, last int64, err error) {
+	names := columns(table, deleting)
+	if names == nil {
+		return 0, 0, fmt.Errorf("store: no replay schema for %s", table)
+	}
+	rows, err := t.tx.Query(stmt+" RETURNING rowid"+prefixed(names), args...)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	defer rows.Close()
-	var n int64
 	for rows.Next() {
-		e := effect{Table: table, Delete: true}
-		if err := rows.Scan(&e.RowID); err != nil {
-			return 0, err
+		e := effect{Table: table, Delete: deleting, Values: make([]cell, len(names))}
+		dest := []any{&e.RowID}
+		for i := range e.Values {
+			dest = append(dest, &e.Values[i])
+		}
+		if err := rows.Scan(dest...); err != nil {
+			return 0, 0, err
 		}
 		t.batch.Effects = append(t.batch.Effects, e)
-		n++
+		last = e.RowID
+		count++
 	}
-	return n, rows.Err()
+	return count, last, rows.Err()
 }
 
 func (e effect) apply(tx *sql.Tx) error {
-	names := columns(e.Table)
-	if names == nil || e.Delete && len(e.Values) != 0 || !e.Delete && len(e.Values) != len(names) {
+	names := columns(e.Table, e.Delete)
+	if names == nil || len(e.Values) != len(names) {
 		return errors.New("store: unknown table or wrong row width")
 	}
-	stmt := "DELETE FROM " + e.Table + " WHERE rowid=?"
 	args := []any{e.RowID}
-	if !e.Delete {
-		marks := "?"
-		for _, c := range e.Values {
-			if c.Class == "blob" && len(c.Bytes) == 0 {
-				// Binding a nil byte slice would store NULL.
-				marks += ",zeroblob(0)"
-				continue
-			}
-			v, err := c.value()
-			if err != nil {
-				return err
-			}
-			marks += ",?"
-			args = append(args, v)
+	marks := make([]string, len(names))
+	for i, c := range e.Values {
+		if c.Class == "blob" && len(c.Bytes) == 0 {
+			// Binding a nil byte slice would store NULL.
+			marks[i] = "zeroblob(0)"
+			continue
 		}
-		stmt = "INSERT INTO " + e.Table + "(rowid" + prefixed(names) + ") VALUES(" + marks + ")"
+		v, err := c.value()
+		if err != nil {
+			return err
+		}
+		marks[i] = "?"
+		args = append(args, v)
+	}
+	var stmt string
+	if e.Delete {
+		stmt = "DELETE FROM " + e.Table + " WHERE rowid=?"
+		for i, name := range names {
+			stmt += " AND " + name + " IS " + marks[i]
+		}
+	} else {
+		stmt = "INSERT INTO " + e.Table + "(rowid" + prefixed(names) + ") VALUES(?" + prefixed(marks) + ")"
 		if _, ok := keyed[e.Table]; ok || e.Table == "meta" {
 			// A colliding rowid with a different key is a divergent base.
 			set := make([]string, 0, len(names)-1)
