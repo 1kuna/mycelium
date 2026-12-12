@@ -32,8 +32,9 @@ type Config struct {
 }
 
 var (
-	ErrUnavailable = errors.New("shared: no ready leader for that term")
-	ErrWithdrawn   = errors.New("shared: member withdrawn")
+	ErrUnavailable   = errors.New("shared: no ready leader for that term")
+	ErrWithdrawn     = errors.New("shared: member withdrawn")
+	ErrFrameTooLarge = errors.New("shared: oversized peer frame")
 )
 
 // Node has one owner for all Raft calls. The progress watchdog runs
@@ -42,7 +43,7 @@ type Node struct {
 	cfg         Config
 	raw         *raft.RawNode
 	log         *logStore
-	queue       *store.DB
+	queue       *queueState
 	applied     uint64
 	appliedTerm uint64
 	progress    progress
@@ -68,17 +69,14 @@ func OpenQueue(path, queuePath string, cfg Config) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg.Applied = pos.Index
-	cfg.Apply = func(e pb.Entry) error {
-		_, err := db.ApplyEntry(store.Position{Index: e.Index, Term: e.Term}, e.Data)
-		return err
-	}
+	q := &queueState{DB: db}
+	cfg.Applied, cfg.Apply = pos.Index, q.apply
 	n, err := openNode(path, cfg, pos.Term)
 	if err != nil {
 		db.Close()
 		return nil, err
 	}
-	n.queue = db
+	n.queue = q
 	return n, nil
 }
 
@@ -131,7 +129,11 @@ func (n *Node) Close() error {
 
 func (n *Node) Tick() error {
 	return n.run(func() error {
-		n.expirePartial(n.cfg.Clock.Now())
+		now := n.cfg.Clock.Now()
+		n.expirePartial(now)
+		if n.queue != nil {
+			n.queue.expire(now)
+		}
 		if n.rejoining {
 			// Age the follower's leader lease so it can vote for a
 			// successor, without triggering a local election.
@@ -153,6 +155,9 @@ func (n *Node) Campaign() error {
 // Step receives a message from an authenticated peer of this cluster.
 // Proposals enter only through the local writer.
 func (n *Node) Step(from uint64, data []byte) error {
+	if len(data) > maxAppendFrame {
+		return ErrFrameTooLarge
+	}
 	var m pb.Message
 	if err := m.Unmarshal(data); err != nil {
 		return err
@@ -161,9 +166,6 @@ func (n *Node) Step(from uint64, data []byte) error {
 	if m.To != n.cfg.Member || m.From != from || from == m.To ||
 		!slices.Contains(conf.Voters, from) && !slices.Contains(conf.Learners, from) {
 		return errors.New("shared: invalid peer address")
-	}
-	if m.Type == pb.MsgApp && len(data) > maxAppendFrame {
-		return errors.New("shared: oversized append frame")
 	}
 	if m.Term == 0 {
 		if m.Type == pb.MsgApp && m.Commit > 0 {
@@ -189,15 +191,23 @@ func (n *Node) LeaderTerm() uint64 {
 	return 0
 }
 
-// Propose reports admission only. The outcome is known on committed apply.
+// Propose reports admission only on a custom state machine. Queue nodes
+// accept writes only through Write, which binds a request and receipt.
 func (n *Node) Propose(term uint64, data []byte) error {
+	if n.queue != nil {
+		return ErrUnavailable
+	}
+	return n.run(func() error { return n.order(term, data) })
+}
+
+func (n *Node) order(term uint64, data []byte) error {
 	if term == 0 || term != n.LeaderTerm() || len(data) == 0 || n.log.last != n.log.hard.Commit {
 		return ErrUnavailable
 	}
 	if len(data) > maxDecisionBytes-appendHeaderBytes {
 		return ErrDecisionTooLarge
 	}
-	return n.run(func() error { return n.raw.Propose(bytes.Clone(data)) })
+	return n.raw.Propose(bytes.Clone(data))
 }
 
 func (n *Node) run(step func() error) error {
@@ -215,6 +225,9 @@ func (n *Node) run(step func() error) error {
 			return err
 		}
 		n.raw.Advance(rd)
+		if n.queue != nil {
+			n.advanceRequest(rd.ReadStates)
+		}
 	}
 	if n.progress.stopped() {
 		return ErrWithdrawn
@@ -225,6 +238,9 @@ func (n *Node) run(step func() error) error {
 func (n *Node) handle(rd raft.Ready) error {
 	if n.raw.BasicStatus().RaftState != raft.StateLeader {
 		n.progress.stepDown()
+		if n.queue != nil {
+			n.queue.stepDown()
+		}
 	} else if len(rd.Entries) > 0 {
 		n.progress.proposed(rd.Entries[0].Index)
 	}
@@ -265,7 +281,7 @@ func (n *Node) send(msg pb.Message) error {
 	}
 	if msg.Type == pb.MsgApp && len(data) > maxAppendFrame {
 		if msg.Term == 0 {
-			return errors.New("shared: oversized append frame")
+			return ErrFrameTooLarge
 		}
 		return n.sendParts(msg.To, data)
 	}
