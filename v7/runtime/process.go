@@ -31,7 +31,7 @@ type host interface {
 // descendant seen in it.
 type group interface {
 	id() string
-	started(leader int)
+	started(leader int, birth string)
 	members() ([]int, error)
 	freeze() error
 	thaw(background bool) error
@@ -138,14 +138,7 @@ func (p *process) Terminate() error {
 		return nil
 	default:
 	}
-	alive, err := sameProcess(p.leader, p.birth)
-	if err != nil || !alive {
-		return err
-	}
-	if err := syscall.Kill(p.leader, syscall.SIGTERM); err != nil && err != syscall.ESRCH {
-		return err
-	}
-	return nil
+	return signalProcess(p.leader, p.birth, syscall.SIGTERM)
 }
 
 // Started is when the main command began, as the supervisor recorded it
@@ -379,9 +372,16 @@ func waitForDeviceExit(g group) {
 				continue // the Linux subreaper is in the session it is draining
 			}
 			empty = false
-			birth, err := birthOf(pid)
-			if err == nil && sent[pid] != birth {
-				if err := syscall.Kill(pid, syscall.SIGTERM); err == nil {
+			var birth string
+			if session, ok := g.(*sessionGroup); ok {
+				session.mu.Lock()
+				birth = session.known[pid]
+				session.mu.Unlock()
+			} else {
+				birth, _ = birthOf(pid)
+			}
+			if birth != "" && sent[pid] != birth {
+				if err := signalProcess(pid, birth, syscall.SIGTERM); err == nil {
 					sent[pid] = birth
 				}
 			}

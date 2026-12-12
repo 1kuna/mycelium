@@ -242,7 +242,9 @@ func (darwinHost) openGroup(c contract.Custody, p *plan) (group, error) {
 	if !ok || err != nil || n != c.Leader {
 		return nil, fmt.Errorf("runtime: custody group %q is not this attempt's session", c.Group)
 	}
-	return newSessionGroup(n, markedBy(p.Policy.Mark)), nil
+	g := newSessionGroup(n, markedBy(p.Policy.Mark))
+	g.birth = c.Birth
+	return g, g.checkLeader()
 }
 
 // The supervisor writes its final exit only after the launcher can no

@@ -158,7 +158,9 @@ func (h linuxHost) openGroup(c contract.Custody, p *plan) (group, error) {
 	if !ok || err != nil || n != c.Leader {
 		return nil, fmt.Errorf("runtime: custody group %q is not this attempt's session", c.Group)
 	}
-	return newSessionGroup(n, nil), nil
+	g := newSessionGroup(n, nil)
+	g.birth = c.Birth
+	return g, g.checkLeader()
 }
 
 func (linuxHost) devices(p *plan, pids []int, cuda computeMemory) (map[string]uint64, error) {

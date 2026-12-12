@@ -31,6 +31,8 @@ type procInfo struct {
 type sessionGroup struct {
 	mu      sync.Mutex
 	sid     int
+	birth   string
+	reused  bool                              // the session number now belongs to a different leader
 	marked  func(pid int) (member, sure bool) // the kernel's per-attempt mark; nil where the platform has none
 	known   map[int]string                    // pid -> birth of members seen
 	cpu     map[int]float64
@@ -49,9 +51,9 @@ func newSessionGroup(sid int, marked func(pid int) (member, sure bool)) *session
 
 func (g *sessionGroup) id() string { return "session:" + strconv.Itoa(g.sid) }
 
-func (g *sessionGroup) started(leader int) {
+func (g *sessionGroup) started(leader int, birth string) {
 	g.mu.Lock()
-	g.sid = leader
+	g.sid, g.birth = leader, birth
 	g.mu.Unlock()
 }
 
@@ -75,17 +77,45 @@ func (g *sessionGroup) scan() ([]int, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := g.checkLeader(); err != nil {
+		return nil, err
+	}
 	return g.liveMembers(table), nil
+}
+
+// Check at adoption and after listing processes. A session can outlive its
+// leader, but once the PID is reused only known or marked members are ours.
+func (g *sessionGroup) checkLeader() error {
+	if g.reused || g.birth == "" {
+		return nil
+	}
+	birth, err := birthOf(g.sid)
+	if err == syscall.ESRCH {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	g.reused = birth != g.birth
+	return nil
 }
 
 func (g *sessionGroup) liveMembers(table []procInfo) []int {
 	in := map[int]bool{}
 	g.unsure = 0
 	g.reaper = reaperState{}
+	// The replacement could already have exited by checkLeader. Reject
+	// its whole session, including rows listed before the leader.
 	for _, p := range table {
-		if p.pid == g.sid {
+		if p.pid == g.sid && !p.unready {
+			if g.birth != "" && g.birth != p.birth {
+				g.reused = true
+			}
 			g.reaper.stopped = p.stopped
+			break
 		}
+	}
+	for _, p := range table {
 		switch {
 		case p.unready:
 			g.unsure++
@@ -93,7 +123,7 @@ func (g *sessionGroup) liveMembers(table []procInfo) []int {
 			if p.ppid == g.sid {
 				g.reaper.zombies++
 			}
-		case p.sid == g.sid || g.known[p.pid] == p.birth:
+		case (!g.reused && p.sid == g.sid) || g.known[p.pid] == p.birth:
 			in[p.pid] = true
 		case g.marked != nil:
 			member, sure := g.marked(p.pid)
@@ -127,7 +157,7 @@ func (g *sessionGroup) liveMembers(table []procInfo) []int {
 
 func (g *sessionGroup) signal(sig syscall.Signal, pids []int) {
 	for _, pid := range pids {
-		syscall.Kill(pid, sig)
+		signalProcess(pid, g.known[pid], sig)
 	}
 }
 
@@ -136,7 +166,7 @@ func (g *sessionGroup) signal(sig syscall.Signal, pids []int) {
 func (g *sessionGroup) freeze() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	stopped := map[int]bool{}
+	stopped := map[int]string{}
 	for {
 		pids, err := g.scan()
 		if err != nil {
@@ -144,9 +174,11 @@ func (g *sessionGroup) freeze() error {
 		}
 		fresh := false
 		for _, pid := range pids {
-			if !stopped[pid] {
-				syscall.Kill(pid, syscall.SIGSTOP)
-				stopped[pid], fresh = true, true
+			if birth := g.known[pid]; stopped[pid] != birth {
+				if err := signalProcess(pid, birth, syscall.SIGSTOP); err != nil {
+					return err
+				}
+				stopped[pid], fresh = birth, true
 			}
 		}
 		if !fresh {
@@ -229,7 +261,7 @@ func (g *sessionGroup) killPass(previous reaperState) (bool, error) {
 		return false, err
 	}
 	if len(pids) == 0 && g.unsure == 0 {
-		if alive, _ := sameProcess(g.sid, ""); !alive {
+		if alive, _ := sameProcess(g.sid, g.birth); !alive {
 			g.done = true
 		}
 		return true, nil
@@ -238,7 +270,7 @@ func (g *sessionGroup) killPass(previous reaperState) (bool, error) {
 	alone := g.leaderAlone(pids, previous)
 	for _, pid := range pids {
 		if pid != g.sid || alone {
-			syscall.Kill(pid, syscall.SIGKILL)
+			signalProcess(pid, g.known[pid], syscall.SIGKILL)
 		}
 	}
 	return false, nil

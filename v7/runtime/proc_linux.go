@@ -84,6 +84,30 @@ func sameProcess(pid int, birth string) (bool, error) {
 	return birth == "" || f[19] == birth, nil
 }
 
+// Open before verifying the scan's birth so that exit and reuse during
+// verification can only leave us with a dead handle.
+func signalProcess(pid int, birth string, sig syscall.Signal) error {
+	if pid <= 0 || birth == "" {
+		return nil
+	}
+	fd, err := unix.PidfdOpen(pid, 0)
+	if err == unix.ESRCH {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	current, err := birthOf(pid)
+	if err == nil && current == birth {
+		err = unix.PidfdSendSignal(fd, sig, nil, 0)
+	}
+	if err == unix.ESRCH {
+		return nil
+	}
+	return err
+}
+
 type inheritedChild struct {
 	birth  string
 	reaped chan struct{}

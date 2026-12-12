@@ -238,7 +238,6 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	for _, mount := range mounts {
 		_ = mount.Close()
 	}
-	g.started(cmd.Process.Pid)
 	relayed := make(chan struct{})
 	go func() {
 		defer close(relayed)
@@ -270,6 +269,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		return nil, err
 	}
 	birth, err := birthOf(cmd.Process.Pid)
+	g.started(cmd.Process.Pid, birth)
 	if err != nil {
 		return abort(fmt.Errorf("runtime: supervisor identity: %w", err))
 	}
@@ -370,7 +370,8 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 	if err != nil {
 		return nil, err
 	}
-	if _, err := sameProcess(c.Leader, c.Birth); err != nil {
+	alive, err := sameProcess(c.Leader, c.Birth)
+	if err != nil {
 		return nil, err
 	}
 	proc := newProcess(r.host, &p, g, c.Leader, c.Birth)
@@ -384,6 +385,9 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 		}()
 	}
 	go proc.watch(func() error {
+		if !alive {
+			return nil
+		}
 		return waitExit(c.Leader, c.Birth)
 	})
 	return proc, nil

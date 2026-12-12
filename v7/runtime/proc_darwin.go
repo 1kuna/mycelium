@@ -30,11 +30,13 @@ func procTable() ([]procInfo, error) {
 			}
 			continue // a zombie or exiting: never a member
 		}
-		sid, err := unix.Getsid(pid)
+		// Capture identity before membership. A PID reused after this
+		// lookup will fail the birth check at signal time.
+		u, err := uniqueIDs(pid)
 		if err != nil {
 			continue
 		}
-		u, err := uniqueIDs(pid)
+		sid, err := unix.Getsid(pid)
 		if err != nil {
 			continue
 		}
