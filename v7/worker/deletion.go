@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"mycelium/v7/contract"
@@ -47,11 +49,13 @@ func (w *worker) finishDeletion(a *attempt) {
 	w.mu.Unlock()
 	if rec.Deletion == nil {
 		receipt := &contract.DeletionReceipt{EnvironmentView: rec.EnvironmentView}
-		if rec.Launch.RetainEnvironment && (rec.EnvironmentView == nil || rec.EnvironmentView.Method == "") {
+		if rec.Launch.RetainEnvironment && !rec.Launch.Variant.UsesWheelImages() && !rec.Launch.Variant.UsesIsolatedImages() &&
+			(rec.EnvironmentView == nil || rec.EnvironmentView.Method == "") {
 			receipt.Retained = []string{contract.RetainedPublicEnvironment, contract.RetainedPublicDownloads}
 		}
 		rec = record{Ref: a.ref, Session: w.session, Dirs: a.dirs, PrivateData: true,
-			PublicEnvironment: rec.PublicEnvironment, RetainedImages: rec.RetainedImages, Deletion: receipt}
+			PublicEnvironment: rec.PublicEnvironment, RetainedImages: appendUnique(slices.Clone(rec.RetainedImages), rec.ImageViews),
+			Deletion: receipt}
 		if !w.retryDeletion(a, func() error { return writeRecord(w.cfg.Node.StateRoot, rec) }) {
 			return
 		}
@@ -129,6 +133,9 @@ func (w *worker) removeReleasedTree(root string) error {
 	if err := environmentViewsIdle(w.cfg.Runner, root); err != nil {
 		return err
 	}
+	if err := w.releaseImageCopy(root); err != nil {
+		return err
+	}
 	err := removeAttemptTree(root)
 	if !errors.Is(err, fs.ErrPermission) {
 		return err
@@ -146,6 +153,82 @@ func (w *worker) removeReleasedTree(root string) error {
 		return fmt.Errorf("attempt tree still present or unreadable after helper removal: %v", err)
 	}
 	return nil
+}
+
+func (w *worker) imageCopyRoot(attemptRoot string) string {
+	cache := env.ProjectWheelCache(filepath.Join(w.cfg.Node.CacheRoot, "environments"))
+	return filepath.Join(cache, contract.ImageCopiesDir, filepath.Base(attemptRoot))
+}
+
+const releasedCopyKey = "released-launch-copy:"
+
+type releasedImageCopies struct{ root string }
+
+func (w *worker) releasedImageCopies() releasedImageCopies {
+	cache := env.ProjectWheelCache(filepath.Join(w.cfg.Node.CacheRoot, "environments"))
+	return releasedImageCopies{filepath.Join(cache, "released-launch-copies")}
+}
+
+// Only exact release paths can move copies into this worker-owned directory.
+// The rename leaves evidence for the sweep if the worker restarts
+// before removing the copy, even if the queue has acknowledged the release.
+func (w *worker) releaseImageCopy(attemptRoot string) error {
+	if attemptRoot == "" || w.cfg.Node.CacheRoot == "" {
+		return nil
+	}
+	name := filepath.Base(attemptRoot)
+	if !launchCopyAttemptName(name) {
+		return fmt.Errorf("invalid attempt name for launch copy cleanup")
+	}
+	copies := w.releasedImageCopies()
+	source := w.imageCopyRoot(attemptRoot)
+	if _, err := os.Lstat(source); err == nil {
+		if err := os.MkdirAll(copies.root, 0700); err != nil {
+			return err
+		}
+		if err := os.Rename(source, filepath.Join(copies.root, name)); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return copies.Remove(w.ctx, releasedCopyKey+name)
+}
+
+func launchCopyAttemptName(name string) bool {
+	i := strings.LastIndexByte(name, '-')
+	if i < 1 {
+		return false
+	}
+	n, err := strconv.Atoi(name[i+1:])
+	canonical, ok := attemptName(contract.AttemptRef{Job: name[:i], Attempt: n})
+	return err == nil && ok && canonical == name
+}
+
+func (c releasedImageCopies) Entries() []contract.CacheEntry {
+	dirs, _ := os.ReadDir(c.root)
+	var entries []contract.CacheEntry
+	for _, d := range dirs {
+		if d.IsDir() && launchCopyAttemptName(d.Name()) {
+			entries = append(entries, contract.CacheEntry{Key: releasedCopyKey + d.Name(), Volume: c.root})
+		}
+	}
+	return entries
+}
+
+func (c releasedImageCopies) Remove(ctx context.Context, key string) error {
+	name, ok := strings.CutPrefix(key, releasedCopyKey)
+	if !ok || !launchCopyAttemptName(name) {
+		return fmt.Errorf("invalid released launch copy key")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := removeAttemptTree(filepath.Join(c.root, name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil // a concurrent release or sweep already removed it
+	}
+	return err
 }
 
 // Try deleting with the installed permissions first. Darwin workers can

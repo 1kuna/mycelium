@@ -22,9 +22,9 @@ func HeadroomCode(err error) string {
 }
 
 // Headroom returns the public worker condition behind a failure, or nil.
-// A completed installer or job finding takes priority over cleanup errors.
+// A classified environment wait or job finding takes priority over its underlying error.
 func (c Cause) Headroom(err error) *Cause {
-	if c.LaunchFaultCode() != "" || c.Code == CauseEnvironmentBuildFailed && c.DetailCode != "" {
+	if c.LaunchFaultCode() != "" || c.Code == CauseEnvironmentNotReady || c.Code == CauseEnvironmentBuildFailed && c.DetailCode != "" {
 		return nil
 	}
 	if c.Code == CauseDiskHeadroom || c.Code == CauseMemoryHeadroom {

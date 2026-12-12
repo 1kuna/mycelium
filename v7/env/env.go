@@ -268,11 +268,12 @@ func readMarker(dir string) (marker, error) {
 
 // Prepare makes the recipe's environment present (building it from the
 // exact lock when missing) and, when asked, qualifies the extension variant
-// for req.Target on req.Devices. The environment is held until Release.
+// for req.Target on req.Devices. The environment is held until Release,
+// including on a view attachment error so the caller can retry from that image.
 func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
 	image := r.Recipe.LockedWheels() || r.Recipe.IsolatedImage()
 	imageSidecar := slices.ContainsFunc(r.SidecarRecipes, isImageRecipe)
-	if r.ViewRoot != "" && !image && r.Extension == nil {
+	if r.ViewRoot != "" && !r.ForceImageCopy && !image && r.Extension == nil {
 		if c.public == nil {
 			return contract.Activation{}, contract.ErrPublicViewUnavailable
 		}
@@ -326,19 +327,29 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		if r.ViewRoot != "" && (image || imageSidecar) {
 			r.ExtensionCache = r.ViewRoot + "-extension-cache"
 		}
-		err = c.command(ctx, r, &act, logs)
-		if err == nil {
+		var viewStartFailed bool
+		if err = c.command(ctx, r, &act, logs); err == nil {
 			err = c.setup(ctx, r, act, logs)
-		}
-		if err == nil && r.Check {
-			if err = c.qualify(ctx, r, act, logs); err != nil {
-				err = fmt.Errorf("%w: %w", ErrQualification, err)
+			if err == nil && r.Check {
+				if err = c.qualify(ctx, r, act, logs); err != nil && !errors.Is(err, contract.ErrImageCopyUnavailable) && contract.HeadroomCode(err) == "" {
+					err = fmt.Errorf("%w: %w", ErrQualification, err)
+				}
 			}
+			viewStartFailed = (act.Overlay != nil || len(act.SidecarOverlays) > 0) &&
+				errors.Is(err, contract.ErrPublicViewUnavailable)
 		}
 		if err != nil {
+			if errors.Is(err, contract.ErrImageCopyUnavailable) && ctx.Err() == nil {
+				act.ViewReason = cmp.Or(act.ViewReason, ImageCopyUnavailableReason)
+				err = LaunchFallbackFailure(err, ImageCopyUnavailableReason, r.ViewFailed)
+			}
 			act.CloseViews()
+			if viewStartFailed {
+				return contract.Activation{View: act.View, ViewReason: act.ViewReason,
+					ViewStartFailed: true, Key: act.Key, SidecarKeys: act.SidecarKeys}, err
+			}
 			c.Release(append(act.SidecarKeys, act.Key)...)
-			return contract.Activation{}, err
+			return contract.Activation{View: act.View, ViewReason: act.ViewReason}, err
 		}
 	}
 	return act, nil
@@ -360,6 +371,9 @@ func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRe
 		}
 		return cache.preparePublic(ctx, r)
 	default:
+		if r.ForceImageCopy {
+			r.ViewRoot = "" // ordinary recipes retry through their regular installer
+		}
 		if r.PrivateRoot != "" {
 			private := newCacheAt(r.PrivateRoot, nil, c.run, c.clock)
 			r.CacheOnly = false
@@ -425,11 +439,15 @@ func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contrac
 			req.ViewRoot = r.ViewRoot + "-sidecar-" + fmt.Sprint(len(act.SidecarKeys))
 		}
 		sa, err := c.prepareRecipe(ctx, recipe, req, logs)
+		if isImageRecipe(recipe) {
+			act.ViewReason = cmp.Or(sa.ViewReason, act.ViewReason)
+		}
 		if err != nil {
 			return err
 		}
 		act.SidecarKeys = append(act.SidecarKeys, sa.Key)
 		act.SidecarRoots = append(act.SidecarRoots, sa.Dir)
+		act.ImageCopies = append(act.ImageCopies, sa.ImageCopies...)
 		if sa.Overlay != nil {
 			if act.Overlay != nil && sa.Overlay.Image == act.Overlay.Image ||
 				slices.ContainsFunc(act.SidecarOverlays, func(o contract.EnvironmentOverlay) bool { return o.Image == sa.Overlay.Image }) {
@@ -540,6 +558,9 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 	}
 	var output installerOutput
 	if _, err := c.exec(ctx, argv, cache, env, nil, nil, true, r.OOMScoreAdj, 0, &output, custody, &act, r.ViewRoot, contract.OverlaySetup); err != nil {
+		if errors.Is(err, contract.ErrImageCopyUnavailable) {
+			return err
+		}
 		return installerFailure(act.Key, err, output, installerLock{}, nil)
 	}
 	rec, _ := json.Marshal(map[string]any{"argv": argv, "at": time.Now().UTC()})
@@ -960,6 +981,7 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 	}
 	if act != nil && viewRoot != "" {
 		spec.EnvOverlay, spec.SidecarOverlays = act.Overlay, act.SidecarOverlays
+		spec.ImageCopies = act.ImageCopies
 		spec.OverlayRoot = filepath.Dir(viewRoot)
 		spec.OverlayStage = stage
 		spec.ReadRoots = append([]string{act.Dir}, act.SidecarRoots...)
@@ -1104,7 +1126,8 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 		return fmt.Errorf("qualification check failed on this machine: %s", cmp.Or(ch.Failed, "see the earlier check's log"))
 	}
 	fail := func(err error) error {
-		if ctx.Err() == nil && !errors.Is(err, contract.ErrPublicViewUnavailable) {
+		if ctx.Err() == nil && !errors.Is(err, contract.ErrPublicViewUnavailable) &&
+			!errors.Is(err, contract.ErrImageCopyUnavailable) && contract.HeadroomCode(err) == "" {
 			rec, _ := json.Marshal(check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint, At: time.Now().UTC(), Failed: err.Error()})
 			if os.MkdirAll(filepath.Dir(failed), 0700) == nil {
 				_ = writeFile(failed, rec)
