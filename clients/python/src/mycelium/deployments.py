@@ -90,7 +90,7 @@ class Deployment:
         if current["replicas"] != current["requested_replicas"]:
             raise Refusal(409, "replica_reloading", "a replica is draining or reloading", available=available)
         if unit == "replicas" and count < available:
-            raise Refusal(409, "release_required", "release with replicas=0 before shrinking", available=available)
+            raise Refusal(409, "release_required", "use queue=true on /v1/replicas to shrink", available=available)
         if available >= count:
             return
         if deadline is None:

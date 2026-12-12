@@ -188,7 +188,7 @@ func (p *pass) refence(j *job, open []*route, rsn contract.Reason, want []contra
 		}
 		f := m.fenceFor(r, until, known, g)
 		if slices.Equal(outFences(m, f), want) {
-			m.fences = append(m.fences, f)
+			p.installFence(f)
 			return
 		}
 	}

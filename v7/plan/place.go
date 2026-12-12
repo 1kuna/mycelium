@@ -307,8 +307,19 @@ func (p *pass) head(j *job, r *route, code string, until time.Time, known bool, 
 
 func (p *pass) fenceRoom(r *route, until time.Time, known bool, g gone) {
 	f := r.m.fenceFor(r, until, known, g)
-	r.m.fences = append(r.m.fences, f)
+	p.installFence(f)
 	p.out.Fences = append(p.out.Fences, outFences(r.m, f)...)
+}
+
+func (p *pass) installFence(f *fence) {
+	r := f.r
+	if r.j.v.Replica && r.missing != nil {
+		// Each preparing copy needs its own opening now. Forecast fences
+		// alone can promise the same card to several successive waiters.
+		p.hold(r, r.devices, &holder{})
+		return
+	}
+	r.m.fences = append(r.m.fences, f)
 }
 
 func outFences(m *machine, f *fence) []contract.Fence {

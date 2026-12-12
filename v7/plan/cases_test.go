@@ -86,14 +86,16 @@ func TestGPUBuildBesideSiblingWork(t *testing.T) {
 }
 
 func TestReplicaKeepsOpeningDuringPreparation(t *testing.T) {
-	m := node("a", 16, 128, card{"cuda:0", "cuda", 24})
+	m := node("a", 16, 128, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24})
 	m.Prewarm = true
 	replica := cardJob("replica", "cuda", 1, 4, 16, 20)
 	replica.Class, replica.Replica, replica.Group = "interactive", true, "pool"
 	replica.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "new-engine"}
+	second := replica
+	second.ID = "second"
 	batch := cardJob("batch", "cuda", 1, 4, 16, 20)
 	batch.Variants[0].Exclusive = true
-	p := planChecked(t, snapshot([]contract.MachineView{m}, batch, replica, cpuJob("other", 2, 2)))
+	p := planChecked(t, snapshot([]contract.MachineView{m}, batch, replica, second, cpuJob("other", 2, 2)))
 	if p.Prewarm[m.ID] == nil || startOf(p, batch.ID) != nil || startOf(p, "other") == nil {
 		t.Fatalf("lost the device or blocked disjoint work: %+v", p)
 	}

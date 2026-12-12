@@ -447,8 +447,8 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(os.environ.get("MYCE_TEST_SERVING") == "1", "requires myce dev --workers 2")
 class ServingTests(unittest.IsolatedAsyncioTestCase):
-    async def test_reclaim(self):
-        from aiohttp import ClientPayloadError, ClientSession, web
+    async def asyncSetUp(self):
+        from aiohttp import ClientSession, web
         from mycelium.serving import Client, restore
 
         client = Client(timeout=15)
@@ -497,7 +497,6 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
             await web.SockSite(runner, sock.dup(), ssl_context=tls).start()
             return gateway, runner
 
-        gateway, runner = await launch(crash=True)
         session = ClientSession()
         self.addAsyncCleanup(session.close)
 
@@ -516,6 +515,17 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
                 "model": "demo", "stream": stream, "messages": [{"role": "user", "content": text}],
             })
 
+        self.client, self.args, self.spec = client, args, spec
+        self.launch, self.send, self.scale, self.chat = launch, send, scale, chat
+        self.session, self.trust, self.started = session, trust, started
+
+    async def test_reclaim(self):
+        from aiohttp import ClientPayloadError
+
+        client, needs, origin = self.client, self.spec["needs"], self.args.origin
+        launch, send, scale, chat = self.launch, self.send, self.scale, self.chat
+        session, trust, started = self.session, self.trust, self.started
+        gateway, runner = await launch(crash=True)
         self.assertEqual((await send("GET", "/v1/models", token=gateway.state.relay_key))[0], 401)
         self.assertEqual((await send("GET", "/replica/test/1"))[0], 401)
         self.assertEqual((await send("GET", "/v1/models"))[1]["data"][0]["id"], "demo")
@@ -600,29 +610,36 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(gateway.ready(), timeout=30)
         self.assertEqual(gateway.live()[selected].attempt, 2)
         self.assertEqual(sorted(r.attempt for r in gateway.live().values()), [1, 2])
+        self.assertEqual((await scale(replicas=0))[0], 200)
+        self.assertEqual(gateway.live(), {})
 
+    async def test_resize(self):
         # Keep both engines across a clean gateway restart. An older queued
         # exclusive job must never be granted either opening during resize.
-        self.assertEqual((await scale(replicas=2, queue=True))[0], 200)
-        batch = await asyncio.to_thread(client.submit, {
-            "project": "fixture", "name": "batch", "class": "experiment", "needs": needs,
+        gateway, runner = await self.launch()
+        self.assertEqual((await self.scale(replicas=2, queue=True))[0], 202)
+        await asyncio.wait_for(gateway.ready(), timeout=30)
+        original = set(gateway.live())
+        self.assertEqual((await self.scale(replicas=2, queue=True))[0], 200)
+        batch = await asyncio.to_thread(self.client.submit, {
+            "project": "fixture", "name": "batch", "class": "experiment", "needs": self.spec["needs"],
             "advanced": {"exclusive": "device"}, "run": {"command": ["true"]},
         })
         await runner.cleanup()
-        spec["needs"]["memory_gb"] = 5
-        args.slots = 16
-        args.job.write_text(json.dumps(spec))
-        gateway, runner = await launch()
+        self.spec["needs"]["memory_gb"] = 5
+        self.args.slots = 16
+        self.args.job.write_text(json.dumps(self.spec))
+        gateway, runner = await self.launch()
         await asyncio.wait_for(gateway.ready(), timeout=45)
         self.assertEqual(len(gateway.live()), 2)
         self.assertTrue(original.isdisjoint(gateway.live()))
-        self.assertEqual((await chat("resized"))[0], 200)
-        waiting = await asyncio.to_thread(client.get, batch["id"])
+        self.assertEqual((await self.chat("resized"))[0], 200)
+        waiting = await asyncio.to_thread(self.client.get, batch["id"])
         self.assertEqual(waiting["state"], "queued")
         self.assertFalse(waiting.get("attempt"))
-        self.assertEqual((await scale(replicas=0))[0], 200)
+        self.assertEqual((await self.scale(replicas=0))[0], 200)
         self.assertEqual(gateway.live(), {})
-        self.assertEqual((await asyncio.to_thread(client.wait, batch["id"], timeout=30))["state"], "succeeded")
+        self.assertEqual((await asyncio.to_thread(self.client.wait, batch["id"], timeout=30))["state"], "succeeded")
 
 
 if __name__ == "__main__":

@@ -374,7 +374,7 @@ class Gateway:
         if not queue and have != self.requested:
             return error(409, "a replica is draining or reloading", available=have)
         if count < have and not queue:
-            return error(409, "release the current set with replicas=0 before shrinking", available=have)
+            return error(409, "use queue=true to shrink the current set", available=have)
         try:
             if queue:
                 await self.reserve(count, job or self.job)
