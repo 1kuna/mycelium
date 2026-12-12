@@ -23,6 +23,10 @@ func Bootstrap(path string, id store.ReplicaID, conf pb.ConfState) error {
 }
 
 func bootstrap(path string, id store.ReplicaID, conf pb.ConfState, sync func(*os.File) error) error {
+	return bootstrapWith(path, id, conf, sync, markAttempt)
+}
+
+func bootstrapWith(path string, id store.ReplicaID, conf pb.ConfState, sync func(*os.File) error, mark func(*os.File, string) error) error {
 	if err := validateConfig(id, conf); err != nil {
 		return errors.Join(ErrInvalidBootstrap, err)
 	}
@@ -31,7 +35,15 @@ func bootstrap(path string, id store.ReplicaID, conf pb.ConfState, sync func(*os
 		return err
 	}
 	defer root.Close()
-	name := filepath.Base(path)
+	if err := probeBootstrap(root, mark); err != nil {
+		return err
+	}
+	return withBootstrapLock(root, filepath.Base(path), sync, func(stage logStage) error {
+		return stage.publish(id, conf, sync, mark)
+	})
+}
+
+func withBootstrapLock(root *os.Root, name string, sync func(*os.File) error, publish func(logStage) error) error {
 	lockName := name + ".bootstrap.lock"
 	lock, err := root.OpenFile(lockName, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
@@ -45,10 +57,25 @@ func bootstrap(path string, id store.ReplicaID, conf pb.ConfState, sync func(*os
 	if err != nil {
 		return err
 	}
-	stage := logStage{root: root, name: name, witness: name + ".witness", lock: lockInfo}
-	if err := stage.recover(sync); err != nil {
-		return errors.Join(ErrInvalidBootstrap, err)
+	identity, err := lockIdentity(lock)
+	if err != nil {
+		return err
 	}
+	stage := logStage{root: root, name: name, witness: name + ".witness", lock: lockInfo, identity: identity}
+	if err := stage.matches(lockName, lockInfo); err != nil {
+		return stagingHold(fmt.Sprintf("Bootstrap lock %q changed identity", lockName), err)
+	}
+	if err := stage.recover(sync); err != nil {
+		return err
+	}
+	if publish == nil {
+		return nil
+	}
+	return publish(stage)
+}
+
+func (stage logStage) publish(id store.ReplicaID, conf pb.ConfState, sync func(*os.File) error, mark func(*os.File, string) error) error {
+	root, name := stage.root, stage.name
 	if _, err := root.Lstat(name); err == nil {
 		return os.ErrExist
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -57,32 +84,47 @@ func bootstrap(path string, id store.ReplicaID, conf pb.ConfState, sync func(*os
 	// The pending name is a second link to the held lock. Its random
 	// suffix must also be present on the exclusively created log, even
 	// if the process exits before SQLite can populate a single page.
-	stage.pending = name + ".pending-" + rand.Text()
-	if err := root.Link(lockName, stage.pending); err != nil {
+	stage.pending = stage.prefix() + rand.Text()
+	if err := root.Link(name+".bootstrap.lock", stage.pending); err != nil {
 		return err
 	}
-	if err := stage.matches(stage.pending, lockInfo); err != nil {
+	if err := stage.matches(stage.pending, stage.lock); err != nil {
 		return err
 	}
-	f, err := root.OpenFile(stage.witness, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	// Persist the independent claim before creating the random file. The
+	// fixed witness name is only linked after its attribute is installed.
+	if err := stage.syncParent((*os.File).Sync); err != nil {
+		return err
+	}
+	creating := stage.pending + ".new"
+	f, err := root.OpenFile(creating, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	if err != nil {
 		return err
 	}
-	// Keep the inode alive across all identity checks. Windows requires a
-	// closed handle for removal and denies replacement while it is open.
-	if runtime.GOOS != "windows" {
-		defer f.Close()
+	defer f.Close()
+	if err := mark(f, stage.pending); err != nil {
+		return stagingHold(fmt.Sprintf("Cannot mark %q for %q", creating, stage.pending), err)
 	}
-	if err := markAttempt(f, stage.pending); err != nil {
-		info, statErr := f.Stat()
-		var closeErr error
-		if runtime.GOOS == "windows" {
-			closeErr = f.Close()
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if err := stage.matches(creating, info); err != nil {
+		return err
+	}
+	if err := root.Link(creating, stage.witness); err != nil {
+		return err
+	}
+	if err := stage.syncParent((*os.File).Sync); err != nil {
+		return err
+	}
+	if runtime.GOOS != "windows" {
+		if err := stage.dropCreating(info); err != nil {
+			return err
 		}
-		if statErr == nil {
-			statErr = stage.reclaim(info, sync)
-		}
-		return errors.Join(ErrInvalidBootstrap, err, statErr, closeErr)
 	}
 	data, err := initializeLog(id, conf)
 	if err == nil {
@@ -91,11 +133,10 @@ func bootstrap(path string, id store.ReplicaID, conf pb.ConfState, sync func(*os
 	if err == nil {
 		err = sync(f)
 	}
-	info, statErr := f.Stat()
 	if runtime.GOOS == "windows" {
-		statErr = errors.Join(statErr, f.Close())
+		err = errors.Join(err, f.Close(), stage.dropCreating(info))
 	}
-	if err := errors.Join(err, statErr); err != nil {
+	if err != nil {
 		return err
 	}
 	if err := stage.matches(stage.witness, info); err != nil {
@@ -114,9 +155,9 @@ func bootstrap(path string, id store.ReplicaID, conf pb.ConfState, sync func(*os
 }
 
 type logStage struct {
-	root                   *os.Root
-	lock                   os.FileInfo
-	name, pending, witness string
+	root                             *os.Root
+	lock                             os.FileInfo
+	name, pending, witness, identity string
 }
 
 func (s logStage) syncParent(sync func(*os.File) error) error {
@@ -141,52 +182,87 @@ func (s logStage) matches(name string, info os.FileInfo) error {
 	return nil
 }
 
-// Report every unaccounted attempt before creating another. Read a bounded
-// batch at a time, retaining only the one name allowed under the lock.
-func (s logStage) recover(sync func(*os.File) error) error {
+func (s logStage) prefix() string {
+	return s.name + ".pending-" + s.identity + "-"
+}
+
+// Scan before acting, so duplicate claims fail in either enumeration order.
+func (s *logStage) inventory() (string, error) {
 	dir, err := s.root.Open(".")
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer dir.Close()
+	var creating string
 	for {
 		names, err := dir.Readdirnames(64)
 		for _, name := range names {
 			if !strings.HasPrefix(name, s.name+".pending-") {
 				continue
 			}
-			if s.pending != "" {
-				return fmt.Errorf("shared: multiple pending logs %q and %q", s.pending, name)
+			target := &s.pending
+			if strings.HasSuffix(name, ".new") {
+				target = &creating
 			}
-			if err := s.matches(name, s.lock); err != nil {
-				return fmt.Errorf("shared: unowned pending log %q: %w", name, err)
+			if *target != "" {
+				return "", stagingHold(fmt.Sprintf("Multiple pending files %q and %q for %q", *target, name, s.witness), nil)
 			}
-			s.pending = name
+			*target = name
 		}
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return err
+			return "", err
 		}
+	}
+	if creating != "" && (s.pending == "" || creating != s.pending+".new") {
+		return "", stagingHold(fmt.Sprintf("Unmatched temporary file %q for %q", creating, s.witness), nil)
+	}
+	if s.pending != "" {
+		if err := s.matches(s.pending, s.lock); err != nil || !strings.HasPrefix(s.pending, s.prefix()) {
+			return "", stagingHold(fmt.Sprintf("Pending file %q for %q does not match the opened lock", s.pending, s.witness), err)
+		}
+	}
+	return creating, nil
+}
+
+func (s logStage) dropCreating(info os.FileInfo) error {
+	name := s.pending + ".new"
+	if err := s.matches(name, info); err != nil {
+		return stagingHold(fmt.Sprintf("Temporary file %q differs from %q", name, s.witness), err)
+	}
+	return s.root.Remove(name)
+}
+
+func (s logStage) recover(sync func(*os.File) error) error {
+	creating, err := s.inventory()
+	if err != nil {
+		return err
 	}
 	info, err := s.root.Lstat(s.witness)
 	if errors.Is(err, os.ErrNotExist) {
 		if s.pending == "" {
 			return nil
 		}
-		// Exit before exclusive creation or between the two removals.
+		if creating != "" {
+			// An interrupt before mark leaves just the random temporary name
+			// and its lock link. Preserve the unmarked file, even when empty.
+			if err := s.quarantineEmpty(creating); err != nil {
+				return err
+			}
+		}
 		return s.release(sync)
 	}
 	if err != nil {
 		return err
 	}
 	if s.pending == "" || !info.Mode().IsRegular() {
-		return ErrInvalidBootstrap
+		return stagingHold(fmt.Sprintf("Witness %q lacks a matching regular file and pending claim", s.witness), nil)
 	}
 	f, err := s.root.Open(s.witness)
 	if err != nil {
-		return err
+		return stagingHold(fmt.Sprintf("Cannot open %q to verify %q", s.witness, s.pending), err)
 	}
 	actual, err := f.Stat()
 	if err == nil && !os.SameFile(info, actual) {
@@ -199,9 +275,34 @@ func (s logStage) recover(sync func(*os.File) error) error {
 		defer f.Close()
 	}
 	if err != nil {
-		return err
+		return stagingHold(fmt.Sprintf("Witness %q has a missing or mismatched attempt attribute for %q", s.witness, s.pending), err)
+	}
+	if creating != "" {
+		if err := s.dropCreating(info); err != nil {
+			return err
+		}
 	}
 	return s.reclaim(info, sync)
+}
+
+func (s logStage) quarantineEmpty(name string) error {
+	info, err := s.root.Lstat(name)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != 0 {
+		return stagingHold(fmt.Sprintf("Unverified partial log %q for %q", name, s.pending), err)
+	}
+	dir := ".bootstrap-quarantine-" + rand.Text()
+	if err := s.root.Mkdir(dir, 0700); err != nil {
+		return err
+	}
+	if err := s.root.Rename(name, filepath.Join(dir, name)); err != nil {
+		return err
+	}
+	q, err := s.root.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer q.Close()
+	return errors.Join((logStage{root: q}).syncParent((*os.File).Sync), s.syncParent((*os.File).Sync))
 }
 
 func (s logStage) reclaim(info os.FileInfo, sync func(*os.File) error) error {

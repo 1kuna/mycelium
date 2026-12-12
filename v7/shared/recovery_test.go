@@ -565,13 +565,19 @@ func TestPersistReplacesSuffixAtomically(t *testing.T) {
 func TestBootstrapAttemptOwnership(t *testing.T) {
 	id := testReplicaID(1)
 	conf := pb.ConfState{Voters: []uint64{1, 2, 3}}
-	for _, kind := range []string{"foreign pair", "lone pending", "different attempt", "extra pending"} {
+	for _, kind := range []string{"foreign pair", "lone pending", "lone witness", "different attempt", "extra pending", "copied directory"} {
 		t.Run(kind, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "raft.db")
 			witness := path + ".witness"
 			pending := path + ".pending-foreign"
+			reason := "does not match the opened lock"
 			switch kind {
+			case "lone witness":
+				reason = "lacks a matching"
+				if err := os.WriteFile(witness, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
 			case "foreign pair", "lone pending":
 				if err := os.WriteFile(pending, []byte("foreign"), 0600); err != nil {
 					t.Fatal(err)
@@ -590,12 +596,43 @@ func TestBootstrapAttemptOwnership(t *testing.T) {
 				if err != nil || len(original) != 1 {
 					t.Fatalf("expected one pending attempt: %v %v", original, err)
 				}
-				if kind == "different attempt" {
+				pending = original[0] + "-other"
+				switch kind {
+				case "different attempt":
+					reason = "mismatched attempt attribute"
 					if err := os.Rename(original[0], pending); err != nil {
 						t.Fatal(err)
 					}
-				} else if err := os.Link(original[0], pending); err != nil {
-					t.Fatal(err)
+				case "extra pending":
+					reason = "Multiple pending files"
+					if err := os.Link(original[0], pending); err != nil {
+						t.Fatal(err)
+					}
+				case "copied directory":
+					// Preserve the exact metadata and hard-link topology,
+					// but give the copy a new lock inode.
+					data, err := os.ReadFile(witness)
+					if err != nil {
+						t.Fatal(err)
+					}
+					dir = t.TempDir()
+					path = filepath.Join(dir, "raft.db")
+					pending = filepath.Join(dir, filepath.Base(original[0]))
+					witness = path + ".witness"
+					if err := os.WriteFile(path+".bootstrap.lock", nil, 0600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Link(path+".bootstrap.lock", pending); err != nil {
+						t.Fatal(err)
+					}
+					file, err := os.OpenFile(witness, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, err = file.Write(data)
+					if err := errors.Join(err, markAttempt(file, filepath.Base(pending)), file.Close()); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			files, err := os.ReadDir(dir)
@@ -603,8 +640,19 @@ func TestBootstrapAttemptOwnership(t *testing.T) {
 				t.Fatal(err)
 			}
 			for range 2 {
-				if err := Bootstrap(path, id, conf); !errors.Is(err, ErrInvalidBootstrap) {
+				err := Bootstrap(path, id, conf)
+				var hold *BootstrapHold
+				if !errors.Is(err, ErrInvalidBootstrap) || !errors.As(err, &hold) {
 					t.Fatalf("accepted %s: %v", kind, err)
+				}
+				if !strings.Contains(hold.Hold.Detail, reason) || !strings.Contains(err.Error(), filepath.Base(witness)) ||
+					(kind != "lone witness" && !strings.Contains(err.Error(), filepath.Base(pending))) ||
+					!strings.Contains(hold.Hold.Next, "quarantine directory, then retry") || !strings.Contains(hold.Hold.Next, "Never delete") {
+					t.Fatalf("unactionable %s: %v", kind, err)
+				}
+				_, err = OpenDriver(path, filepath.Join(dir, "queue.db"), Config{})
+				if !errors.As(err, &hold) || hold.Hold.Owner != contract.OwnerOperator || hold.Hold.Code != contract.ReasonCustodyUnconfirmed {
+					t.Fatalf("startup lost %s hold: %v", kind, err)
 				}
 			}
 			for _, file := range files {
@@ -667,5 +715,66 @@ func TestBootstrapBounds(t *testing.T) {
 			}
 			t.Fatalf("read oversized %s: %v", field, err)
 		}
+	}
+}
+
+func TestBootstrapBeforeAttribute(t *testing.T) {
+	id := testReplicaID(1)
+	conf := pb.ConfState{Voters: []uint64{1, 2, 3}}
+	const crash = 42
+	if path := os.Getenv("MYCE_BEFORE_ATTRIBUTE"); path != "" {
+		err := bootstrapWith(path, id, conf, (*os.File).Sync, func(file *os.File, token string) error {
+			if strings.HasSuffix(file.Name(), ".new") {
+				os.Exit(crash)
+			}
+			return markAttempt(file, token)
+		})
+		t.Fatalf("missed attribute boundary: %v", err)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "raft.db")
+	child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestBootstrapBeforeAttribute$")
+	child.Env = append(os.Environ(), "MYCE_BEFORE_ATTRIBUTE="+path)
+	output, err := child.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != crash {
+		t.Fatalf("missed creation before attribute: %v %s", err, output)
+	}
+	staged, err := filepath.Glob(path + ".pending-*.new")
+	if err != nil || len(staged) != 1 {
+		t.Fatalf("expected exclusive creation: %v %v", staged, err)
+	}
+	original, err := os.Stat(staged[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Bootstrap(path, id, conf); err != nil {
+		t.Fatalf("stranded pre-attribute creation: %v", err)
+	}
+	preserved, err := filepath.Glob(filepath.Join(dir, ".bootstrap-quarantine-*", filepath.Base(staged[0])))
+	if err != nil || len(preserved) != 1 {
+		t.Fatalf("missing quarantined creation: %v %v", preserved, err)
+	}
+	info, err := os.Stat(preserved[0])
+	if err != nil || !os.SameFile(info, original) {
+		t.Fatalf("lost interrupted creation: %v", err)
+	}
+	if entries, err := filepath.Glob(path + ".pending-*"); err != nil || len(entries) != 0 {
+		t.Fatalf("left a pending claim: %v %v", entries, err)
+	}
+}
+
+func TestBootstrapFilesystemProbe(t *testing.T) {
+	dir := t.TempDir()
+	unsupported := errors.New("attributes unavailable")
+	err := bootstrapWith(filepath.Join(dir, "raft.db"), testReplicaID(1), pb.ConfState{Voters: []uint64{1, 2, 3}},
+		(*os.File).Sync, func(*os.File, string) error { return unsupported })
+	var hold *BootstrapHold
+	if !errors.Is(err, ErrBootstrapFilesystem) || !errors.Is(err, unsupported) || !errors.As(err, &hold) ||
+		hold.Hold.Code != contract.ReasonStorageDown || !strings.Contains(hold.Hold.Next, "hard links and user extended attributes") {
+		t.Fatalf("missing filesystem refusal: %v", err)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Fatalf("staging started before capability check: %v %v", files, err)
 	}
 }

@@ -30,7 +30,10 @@ const (
 )
 
 func validateConfig(id store.ReplicaID, conf pb.ConfState) error {
-	if !id.Valid() || len(conf.Voters) != 3 || len(conf.Learners) > maxMembers-3 ||
+	if err := id.Validate(); err != nil {
+		return err
+	}
+	if len(conf.Voters) != 3 || len(conf.Learners) > maxMembers-3 ||
 		len(conf.VotersOutgoing)+len(conf.LearnersNext) != 0 || conf.AutoLeave {
 		return errors.New("shared: invalid initial configuration")
 	}
@@ -130,8 +133,8 @@ type logStore struct {
 }
 
 func openLog(path string, id store.ReplicaID) (*logStore, error) {
-	if !id.Valid() {
-		return nil, ErrInvalidBootstrap
+	if err := id.Validate(); err != nil {
+		return nil, errors.Join(ErrInvalidBootstrap, err)
 	}
 	db, err := openDB(path)
 	if err != nil {

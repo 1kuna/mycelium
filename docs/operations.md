@@ -647,6 +647,32 @@ for a proof whose `observed_at` follows activation. This read works outside
 fleet upgrades. A pending, late, failed, unmanaged or missing row leaves
 activation unverified. See [queue runtime status](status.md#queue-runtime).
 
+### Recover interrupted replicated bootstrap
+
+Replicated startup probes the log and queue data directories for hard
+links and user extended attributes. Local ext4 and APFS support both.
+For NTFS and WSL, support depends on the backing filesystem and mount
+options. A `storage_unavailable` hold requires a directory that passes
+both checks before staging can start.
+
+Bootstrap normally recovers its own interrupted attempt. An empty file
+left before attribute installation goes into a private
+`.bootstrap-quarantine-*` directory and retry starts with a fresh file.
+Keep that directory for inspection.
+
+For a `custody_unconfirmed` bootstrap hold, read the filenames and reason
+in the hold detail. Stop bootstrap and startup attempts for that member.
+Create a new private quarantine directory on the same filesystem. Move
+the unverified staging files for the named log into it together, preserving
+hard links and attributes. These are the `.witness`, `.pending-*` and
+matching `.new` names. Check for additional pending names if the hold
+reports duplicates. Never delete the files. Keep the published log,
+queue database, SQLite sidecars and `.bootstrap.lock` in place.
+
+Retry the same operation with the verified member configuration. A
+missing or invalid published database requires the normal fenced recovery
+procedure. Keep quarantined files out of service.
+
 ## Rolling fleet upgrades
 
 [The deploy command](#deploy-a-v7-hotfix) approves the release.

@@ -3,6 +3,7 @@ package shared
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"os"
 
 	"golang.org/x/sys/windows"
@@ -42,4 +43,12 @@ func checkAttempt(f *os.File, token string) error {
 		return ErrInvalidBootstrap
 	}
 	return nil
+}
+
+func lockIdentity(f *os.File) (string, error) {
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &info); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x-%x-%x", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow), nil
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -24,11 +25,19 @@ type ReplicaID struct {
 
 const MaxIdentityBytes = 256
 
-func (id ReplicaID) Valid() bool {
-	return id.Cluster != "" && len(id.Cluster) <= MaxIdentityBytes &&
-		id.Generation != "" && len(id.Generation) <= MaxIdentityBytes &&
-		id.Member != 0 && id.Manifest != [sha256.Size]byte{}
+var ErrIdentityLimit = errors.New("store: replica identity exceeds byte limit")
+
+func (id ReplicaID) Validate() error {
+	if len(id.Cluster) > MaxIdentityBytes || len(id.Generation) > MaxIdentityBytes {
+		return fmt.Errorf("%w: cluster and generation each allow %d bytes", ErrIdentityLimit, MaxIdentityBytes)
+	}
+	if id.Cluster == "" || id.Generation == "" || id.Member == 0 || id.Manifest == [sha256.Size]byte{} {
+		return errors.New("store: missing replica identity")
+	}
+	return nil
 }
+
+func (id ReplicaID) Valid() bool { return id.Validate() == nil }
 
 // Position is local to a queue copy. Barriers advance it without consuming
 // a queue sequence. The sequence beside it binds both cursors on recovery.
@@ -62,8 +71,8 @@ func (j *Journal) bindReplica(path string, id ReplicaID, openSeed func(*os.Root,
 	if j.db.owner != j {
 		return errJournalOwner
 	}
-	if !id.Valid() {
-		return errors.New("store: missing replica identity")
+	if err := id.Validate(); err != nil {
+		return err
 	}
 	path, err := seedPath(path)
 	if err != nil {
@@ -178,7 +187,10 @@ func (j *Journal) bindReplica(path string, id ReplicaID, openSeed func(*os.Root,
 
 // OpenReplica resumes a bound copy without running any local migrations.
 func OpenReplica(path string, id ReplicaID, clock contract.Clock) (*DB, Position, error) {
-	if !id.Valid() || clock == nil {
+	if err := id.Validate(); err != nil {
+		return nil, Position{}, err
+	}
+	if clock == nil {
 		return nil, Position{}, errors.New("store: replica requires a valid identity and clock")
 	}
 	root, err := os.OpenRoot(filepath.Dir(path))

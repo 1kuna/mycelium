@@ -3,7 +3,9 @@
 package shared
 
 import (
+	"fmt"
 	"os"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -24,4 +26,13 @@ func checkAttempt(f *os.File, token string) error {
 		return ErrInvalidBootstrap
 	}
 	return nil
+}
+
+func lockIdentity(f *os.File) (string, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	return fmt.Sprintf("%x-%x", st.Dev, st.Ino), nil
 }

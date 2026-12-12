@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -433,5 +434,17 @@ func TestSeedSQLiteKeepsDirectory(t *testing.T) {
 	}
 	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
 		t.Fatalf("SQLite created sidecars in the replacement: %v %v", files, err)
+	}
+}
+
+func TestReplicaIdentityLimit(t *testing.T) {
+	j, path := replicaSeed(t)
+	id := replicaID()
+	id.Generation = strings.Repeat("g", MaxIdentityBytes+1)
+	if err := j.BindReplica(path, id); !errors.Is(err, ErrIdentityLimit) {
+		t.Fatalf("lost bind limit cause: %v", err)
+	}
+	if _, _, err := OpenReplica(path, id, contract.NewFakeClock(time.Unix(1000, 0))); !errors.Is(err, ErrIdentityLimit) {
+		t.Fatalf("lost open limit cause: %v", err)
 	}
 }
