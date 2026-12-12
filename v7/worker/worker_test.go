@@ -2329,8 +2329,27 @@ func (r *accountRepairRunner) DarwinJobSlots() (int, []contract.AttemptRef) {
 	return 1, nil
 }
 
-func (*accountRepairRunner) DarwinJobRetirement() contract.DarwinJobRetirement {
-	return contract.DarwinJobRetirement{}
+func TestDarwinRepairRestartRequiresFreshEvidence(t *testing.T) {
+	h := newHarness(t)
+	runner := &accountRepairRunner{h.runner, errors.New("retire macOS job account: private helper output")}
+	h.w.cfg.Runner = runner
+	h.w.repairDarwinAccounts()
+	h.restart()
+	h.w.cfg.Runner = runner
+	if got := h.w.checkin().Sample.DarwinRepair; got.Repeated {
+		t.Fatal("reported stale evidence before startup repair")
+	}
+	h.w.repairDarwinAccounts()
+	if got := h.w.checkin().Sample.DarwinRepair; !got.Repeated || got.Operation != "delete" {
+		t.Fatalf("lost repeated deletion evidence: %+v", got)
+	}
+	runner.err = nil
+	h.w.repairDarwinAccounts()
+	runner.err = errors.New("retire macOS job account: private helper output")
+	h.w.repairDarwinAccounts()
+	if got := h.w.checkin().Sample.DarwinRepair; got.Repeated {
+		t.Fatal("a failure after recovery reused old evidence")
+	}
 }
 
 func TestDarwinAccountRepairReportsSafeFaultUntilRecovery(t *testing.T) {

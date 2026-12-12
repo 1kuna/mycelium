@@ -10,6 +10,7 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -253,11 +254,28 @@ func (w *worker) repairDarwinAccounts() {
 		}
 	}
 	_, withheld := accounts.DarwinJobSlots()
+	// The startup pass must confirm the fault again. Keep just the operation
+	// and affected attempt references locally across a worker upgrade.
+	path := filepath.Join(w.cfg.Node.StateRoot, "darwin-repair.json")
+	var repeated bool
+	if operation != "" && len(withheld) > 0 {
+		evidence, err := json.Marshal(struct {
+			Operation string
+			Accounts  []contract.AttemptRef
+		}{operation, withheld})
+		previous, readErr := os.ReadFile(path)
+		repeated = err == nil && readErr == nil && bytes.Equal(previous, evidence)
+		if err == nil && !repeated {
+			err = writeAtomic(path, evidence)
+		}
+		if err != nil {
+			log.Printf("worker: record account repair failure: %v", err)
+		}
+	} else if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("worker: clear account repair failure: %v", err)
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	// A new set of accounts gets its own first automatic repair attempt.
-	repeated := operation != "" && operation == w.darwinRepair.Operation &&
-		len(withheld) > 0 && slices.Equal(withheld, w.repairAccounts)
 	w.darwinRepair = contract.DarwinRepair{Operation: operation, Repeated: repeated}
 	w.repairAccounts = slices.Clone(withheld)
 }

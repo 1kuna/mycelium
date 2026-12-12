@@ -565,12 +565,12 @@ type jobsPage struct {
 }
 
 type planDetail struct {
-	At      time.Time                  `json:"at"`
-	Ranked  []string                   `json:"ranked"`
-	Reasons map[string]contract.Reason `json:"reasons"`
-	Starts  []contract.Start           `json:"starts"`
-	Stops   []contract.Stop            `json:"stops"`
-	Fences  []contract.Fence           `json:"fences"`
+	At      time.Time                 `json:"at"`
+	Ranked  []string                  `json:"ranked"`
+	Reasons map[string]*contract.Hold `json:"reasons"`
+	Starts  []contract.Start          `json:"starts"`
+	Stops   []contract.Stop           `json:"stops"`
+	Fences  []contract.Fence          `json:"fences"`
 }
 
 func (s *server) document(v contract.View, o statusQuery) statusDoc {
@@ -601,7 +601,12 @@ func (s *server) document(v contract.View, o statusQuery) statusDoc {
 		doc.Idle = idleOf(v)
 	}
 	if o.full {
-		doc.Plan = &planDetail{At: v.Plan.At, Ranked: v.Plan.Ranked, Reasons: v.Plan.Reasons, Starts: v.Plan.Starts, Stops: v.Plan.Stops, Fences: v.Plan.Fences}
+		doc.Plan = &planDetail{At: v.Plan.At, Ranked: v.Plan.Ranked, Reasons: map[string]*contract.Hold{}, Starts: v.Plan.Starts, Stops: v.Plan.Stops, Fences: v.Plan.Fences}
+		for _, j := range v.Jobs {
+			if j.Hold != nil && !j.State.Terminal() {
+				doc.Plan.Reasons[j.ID] = j.Hold
+			}
+		}
 	}
 	if o.full || slices.Contains(o.sections, "machines") {
 		doc.Rows = machineRows(v)

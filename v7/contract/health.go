@@ -17,7 +17,7 @@ const (
 )
 
 // Keep helper output, paths and account names out of all shared views.
-func (m MachineView) DarwinCleanupDetail() string {
+func (m *MachineView) DarwinCleanupDetail() string {
 	n := len(m.Sample.DarwinJobsUnavailable)
 	if n == 0 {
 		return ""
@@ -32,7 +32,7 @@ func (m MachineView) DarwinCleanupDetail() string {
 	return detail
 }
 
-func (m MachineView) DarwinCleanupNext() string {
+func (m *MachineView) DarwinCleanupNext() string {
 	if !m.Sample.DarwinRepair.Repeated {
 		return ""
 	}

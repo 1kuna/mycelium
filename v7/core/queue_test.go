@@ -2665,6 +2665,10 @@ func TestFanOutStatusExplainsIndividuallyHeldPieces(t *testing.T) {
 	if _, err := e.q.Cancel(e.ctx, pieces[1]); err != nil {
 		t.Fatal(err)
 	}
+	want := []contract.PieceHold{{Count: 1, Hold: *e.job(pieces[0]).Hold}}
+	if got := e.job(parent.ID).PieceHolds; !reflect.DeepEqual(got, want) {
+		t.Fatalf("parent holds = %+v, want %+v", got, want)
+	}
 	if got := e.job(parent.ID).Reason; got != "0/2 pieces accepted, 1 paused, 1 cancelled" {
 		t.Fatalf("parent reason = %q", got)
 	}

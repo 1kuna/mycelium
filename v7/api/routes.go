@@ -148,13 +148,17 @@ func (s *server) job(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Query().Get("view") == "wait" && !j.State.Terminal() {
+		reason := j.Reason
+		if j.Hold != nil {
+			reason = j.Hold.Summary() + "; next: " + j.Hold.Next
+		}
 		reply(w, struct {
 			ID         string               `json:"id"`
 			State      contract.JobState    `json:"state"`
 			Reason     string               `json:"reason,omitempty"`
 			Hold       *contract.Hold       `json:"hold,omitempty"`
 			PieceHolds []contract.PieceHold `json:"piece_holds,omitempty"`
-		}{j.ID, j.State, j.Reason, j.Hold, j.PieceHolds})
+		}{j.ID, j.State, reason, j.Hold, j.PieceHolds})
 		return
 	}
 	reply(w, publicJob(j))

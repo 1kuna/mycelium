@@ -220,9 +220,7 @@ class EntryFailedError(RuntimeError):
     """A run_entry job ended failed or cancelled; outcome keeps job and exit_code."""
 
     def __init__(self, outcome: EntryOutcome):
-        job, short = outcome.job, outcome.job["id"][:8]
-        super().__init__(f"job {short} {job['state']}: {job.get('reason', '')}; "
-                         f"run myce logs {short} for the traceback")
+        super().__init__(_failure_message(outcome.job))
         self.outcome, self.exit_code = outcome, outcome.exit_code
 
 
@@ -290,8 +288,15 @@ def _wait_notice(job: Mapping[str, Any]) -> str:
     if (hold := job.get("hold")) and hold.get("code"):
         parts.append(describe(hold))
     for group in job.get("piece_holds", []):
-        parts.append(f"{group['count']} piece(s): {describe(group['hold'])}")
+        noun = "piece" if group["count"] == 1 else "pieces"
+        parts.append(f"{group['count']} {noun}: {describe(group['hold'])}")
     return ". ".join(parts)
+
+
+def _failure_message(job):
+    short = job["id"][:8]
+    advice = _wait_notice(job) or f"run myce logs {short} for the traceback"
+    return f"job {short} {job['state']}: {job.get('reason', '')}; {advice}"
 
 
 def _report_wait(job, previous):
@@ -826,9 +831,8 @@ class Client:
         if job.get("files_expired"):
             raise APIError(410, json.dumps({"code": "result_expired", "error": "stored job files expired after the retention window"}))
         if job["state"] != "succeeded":
-            short = job["id"][:8]
             raise APIError(409, json.dumps({"code": "job_" + job["state"], "job_id": job["id"],
-                "error": f"job {short} {job['state']}: {job.get('reason', '')}; run myce logs {short} for the traceback"}))
+                "error": _failure_message(job)}))
         self.download_results(job, outputs)
         return job
 

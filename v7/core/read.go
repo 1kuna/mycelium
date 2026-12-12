@@ -470,16 +470,11 @@ func (q *Queue) reason(j *store.Job) *contract.Reason {
 	if r := coreReason(j); r != nil {
 		return r
 	}
-	if r := q.plan.PlacementReason(j.ID); r != nil {
-		if (j.State == contract.StateStopping) != (r.Code == contract.ReasonReleasing) {
-			return nil
-		}
-		if detail := j.RetryReasons[r.Machine]; detail != "" && r.By != nil && r.By.Equal(j.EnvironmentHeadroomUntil[r.Machine]) {
-			r.Detail = detail
-		}
-		return r
+	r := q.plan.PlacementReason(j.ID)
+	if j.State == contract.StateStopping && r != nil && r.Code != contract.ReasonReleasing {
+		return nil
 	}
-	return nil
+	return r
 }
 
 // tier names the policy tier a spec falls in.

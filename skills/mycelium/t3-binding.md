@@ -40,8 +40,9 @@ settle. The JSON POST carries `event: "completed"`, `job_id`,
 `result_reference`. A failed job can also carry `diagnostic_code`, `reason`
 and `next`. Correlate by `job_id`.
 On success, fetch verified output with `myce result JOB_ID --out DIR`.
-On failure, fix everything `reason` lists and resubmit with a new key and
-`--supersedes JOB_ID`. Replay with the same target and key.
+On failure, follow `next`. A `give_up_at` completion includes the last `hold`,
+or `piece_holds` for a parent. Wait for automatic repair or ask the operator
+as directed. Once the cause clears, retry with a new key and `--supersedes JOB_ID`. Replay with the same target and key.
 
 ## When delivery fails
 

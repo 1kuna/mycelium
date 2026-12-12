@@ -290,12 +290,13 @@ func TestStatusPageIsSelfContained(t *testing.T) {
 	}
 	f := newFake()
 	f.view = statusFixture()
+	f.view.Jobs[0].PieceHolds = []contract.PieceHold{{Count: 2, Hold: *f.view.Jobs[2].Hold}}
 	f.view.Machines = append(f.view.Machines, contract.MachineView{
 		ID: "pending-only", Fresh: true,
 		Running: []contract.RunningAttempt{{Inactive: true, UnconfirmedCustody: true}},
 	})
 	page := serve(Handler(f, fakeBlobs{}, Options{Token: token}), call{method: "GET", path: "/"}).Body.String()
-	for _, want := range []string{"m2 missed its check-ins", "waiting_for_room on m1", "disk swap", "paused: later", "3.00"} {
+	for _, want := range []string{"m2 missed its check-ins", "waiting_for_room (owner mycelium) on m1", "2 × storage_unavailable (owner operator)", "disk swap", "paused: later", "3.00"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("page lacks %q", want)
 		}

@@ -687,6 +687,7 @@ type JobView struct {
 
 	ReplacementUntil time.Time `json:"-"` // a replacement awaiting release or fresh capacity defers further stops for this job
 
+	RetryReasons             map[string]string    `json:"-"` // public diagnosis for each worker retry delay
 	EnvironmentHeadroomUntil map[string]time.Time `json:"-"` // waits after preparation refused for headroom, by machine
 }
 

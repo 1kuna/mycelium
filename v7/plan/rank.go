@@ -106,8 +106,7 @@ func (p *pass) reason(code, machine string, by *time.Time, detail string) contra
 // there: Mycelium's own waits by their bound, then the machine owner's, then
 // the operator's.
 func nearness(r contract.Reason) (int, time.Time) {
-	switch r.Owner {
-	case contract.OwnerMycelium:
+	if r.Owner == contract.OwnerMycelium {
 		return 0, *r.By
 	}
 	if r.Code == contract.ReasonOwnerBusy {

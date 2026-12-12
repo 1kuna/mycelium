@@ -6,7 +6,10 @@ func (j Job) FailureAction() string {
 	if j.Hold != nil {
 		return j.Hold.Next
 	}
-	if len(j.PieceHolds) > 0 {
+	if len(j.PieceHolds) == 1 {
+		return j.PieceHolds[0].Hold.Next
+	}
+	if len(j.PieceHolds) > 1 {
 		return "resolve the reported piece holds before retrying"
 	}
 	switch j.DiagnosticCode {

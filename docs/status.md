@@ -45,11 +45,17 @@ for connected request capacity.
 - Active startup windows show the time left to start alongside the placement
   reason. Compact JSON carries `start_by`, `start_window`,
   `start_capacity_budget` and, when paused for capacity, `start_capacity_waiting`.
-- `myce status JOB_ID --json`: the job's `hold` (`kind`, `owner`, `reason`,
-  `clears`, `next`, `detail`, `by`), its resource charges and their basis
+- `myce status JOB_ID --json`: the job's `hold` (`code`, `owner`, `detail`,
+  `next`, `deadline`), grouped `piece_holds` for fan-outs, its resource charges and their basis
   (`resources`, `memory_envelope`, `cpu_cores` with declared, learned and
   charged cores), `runtime`, `application_progress`, findings and attempt
   history. A field the queue doesn't return is unknown, not false.
+
+The same hold appears on batch and single-job waits, in health’s `waiting`
+rows and on `give_up_at` completions. A parent’s `piece_holds` pairs each
+distinct hold with its `count`. The job’s own time limit is independent of
+the hold’s automatic action deadline. The existing `kind` and `by` fields
+mirror `code` and `deadline`.
 
 On a Mac worker, `myce status` also reports a local route failure (for
 example a blocked Local Network permission) even when the queue is down.

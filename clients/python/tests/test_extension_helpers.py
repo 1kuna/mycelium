@@ -364,7 +364,7 @@ class ExtensionClientTests(unittest.TestCase):
             with patch.object(client, "_read_job", side_effect=[job, job, parent, dict(id="example", state="succeeded")]), \
                  patch.object(client, "_call", return_value=[]), patch("sys.stderr", new_callable=io.StringIO) as err:
                 self.assertEqual(list(client.logs(job["id"], follow=True)), [])
-                self.assertEqual(err.getvalue(), f"example queued. {want}\nexample queued. 2 piece(s): {want}\n")
+                self.assertEqual(err.getvalue(), f"example queued. {want}\nexample queued. 2 pieces: {want}\n")
 
     def test_wait_timeout_for_running_job_does_not_claim_waiting_for_hypha(self):
         client = Client(token="fixture")

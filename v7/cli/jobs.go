@@ -194,7 +194,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		if w.State.Terminal() {
 			out = s.out
 		}
-		if w.State == contract.StateFailed {
+		if w.State == contract.StateFailed && w.Hold == nil && len(w.PieceHolds) == 0 {
 			fmt.Fprintln(s.err, "check myce status", w.ID, "for the failure and next action")
 		}
 		_, err := fmt.Fprintln(out, waitLine(w))
