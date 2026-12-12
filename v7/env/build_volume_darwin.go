@@ -10,11 +10,12 @@ import (
 )
 
 const hdiutil = "/usr/bin/hdiutil"
+const buildVolumeBacking = "staging.dmg"
 
 func buildVolumeDependencyProblem() string { return "" }
 
 func createBuildVolume(ctx context.Context, stage, work string, bytes uint64) error {
-	image := filepath.Join(stage, "staging.dmg")
+	image := filepath.Join(stage, buildVolumeBacking)
 	args := []string{"create", "-quiet", "-sectors", strconv.FormatUint(bytes/512, 10), "-type", "UDIF",
 		"-nospotlight", "-fs", "Case-sensitive APFS", "-volname", "Mycelium environment build", image}
 	if err := exec.CommandContext(ctx, hdiutil, args...).Run(); err != nil {

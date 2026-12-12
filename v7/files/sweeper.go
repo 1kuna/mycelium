@@ -3,6 +3,7 @@ package files
 import (
 	"context"
 	"errors"
+	"maps"
 	"sort"
 	"sync"
 
@@ -18,14 +19,14 @@ type sweeper struct {
 	owners   []contract.Evictable
 	needed   map[string]string // current keys protected by the queue
 	spaceMu  sync.Mutex        // serialize the free-space sample and reservation
-	reserved map[uint64]uint64 // device -> outstanding write budget
+	reserved map[uint64]map[*diskReservation]struct{}
 	disk     func(string) (free, total uint64, err error)
 }
 
 // NewSweeper returns the machine's sweep. It decides by need and recency,
 // never by elapsed time, so it reads no clock.
 func NewSweeper() contract.Sweeper {
-	return &sweeper{disk: usage, reserved: make(map[uint64]uint64)}
+	return &sweeper{disk: usage, reserved: make(map[uint64]map[*diskReservation]struct{})}
 }
 
 // SetNeeded publishes the latest cache keys protected by the queue.
@@ -49,45 +50,27 @@ var ErrNoRoom = errors.New("not enough disk above the floor")
 // Running, queued and registered extension references are protected.
 // Bytes 0 restores the floor.
 func (s *sweeper) Need(ctx context.Context, volume string, bytes uint64) error {
-	_, err := s.sweep(ctx, volume, fitsAboveFloor(bytes), true, 0)
+	_, err := s.sweep(ctx, volume, fitsAboveFloor(bytes), true, nil)
 	return err
 }
 
-func (s *sweeper) Reserve(ctx context.Context, volume string, bytes uint64) (contract.DiskReservation, error) {
-	dev, err := s.sweep(ctx, volume, fitsAboveFloor(bytes), true, bytes)
+func (s *sweeper) Reserve(ctx context.Context, writes ...contract.DiskWrite) (func(), error) {
+	reservation, volume, err := newDiskReservation(writes)
 	if err != nil {
 		return nil, err
 	}
-	return &diskReservation{sweep: s, device: dev, total: bytes, remaining: bytes}, nil
-}
-
-type diskReservation struct {
-	sweep     *sweeper
-	device    uint64
-	total     uint64
-	remaining uint64 // guarded by sweep.spaceMu
-}
-
-func (r *diskReservation) AccountAllocated(bytes uint64) {
-	r.reduce(r.total - min(r.total, bytes))
-}
-
-func (r *diskReservation) Release() {
-	r.reduce(0)
-}
-
-func (r *diskReservation) reduce(remaining uint64) {
-	s := r.sweep
-	s.spaceMu.Lock()
-	defer s.spaceMu.Unlock()
-	if remaining >= r.remaining {
-		return
+	dev, err := s.sweep(ctx, volume, fitsAboveFloor(reservation.total), true, reservation)
+	if err != nil {
+		return nil, err
 	}
-	s.reserved[r.device] -= r.remaining - remaining
-	r.remaining = remaining
-	if s.reserved[r.device] == 0 {
-		delete(s.reserved, r.device)
-	}
+	return sync.OnceFunc(func() {
+		s.spaceMu.Lock()
+		defer s.spaceMu.Unlock()
+		delete(s.reserved[dev], reservation)
+		if len(s.reserved[dev]) == 0 {
+			delete(s.reserved, dev)
+		}
+	}), nil
 }
 
 func fitsAboveFloor(bytes uint64) func(free, total uint64) bool {
@@ -101,28 +84,58 @@ func fitsAboveFloor(bytes uint64) func(free, total uint64) bool {
 func (s *sweeper) Trim(ctx context.Context, volume string, all bool) error {
 	_, err := s.sweep(ctx, volume, func(free, total uint64) bool {
 		return !all && free >= max(Floor(total), min(total/5, 150*gib))
-	}, false, 0)
+	}, false, nil)
 	return err
 }
 
-func (s *sweeper) sweep(ctx context.Context, volume string, enough func(free, total uint64) bool, required bool, reserve uint64) (uint64, error) {
+func (s *sweeper) sweep(ctx context.Context, volume string, enough func(free, total uint64) bool, required bool, reserve *diskReservation) (uint64, error) {
 	path := existing(volume)
 	dev, err := device(path)
 	if err != nil {
 		return 0, err
 	}
 	fits := func() (bool, error) {
+		// Scan only the owned write paths, outside the admission lock. A hold
+		// added during the scan is charged in full until the next sample.
+		s.spaceMu.Lock()
+		holds := maps.Clone(s.reserved[dev])
+		s.spaceMu.Unlock()
+		pending := make(map[*diskReservation]uint64, len(holds))
+		for hold := range holds {
+			pending[hold] = hold.unallocated(ctx, dev)
+		}
 		s.spaceMu.Lock()
 		defer s.spaceMu.Unlock()
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
+		// Sample free space after scanning allocations so subsequent writes
+		// can only make this calculation conservative.
 		free, total, err := s.disk(path)
-		if err != nil || !enough(free-min(free, s.reserved[dev]), total) {
+		if err != nil {
 			return false, err
 		}
-		if reserve != 0 {
-			s.reserved[dev] += reserve
+		for hold := range s.reserved[dev] {
+			if reserve != nil && hold.overlaps(reserve) {
+				return false, errReservationOverlap
+			}
+			bytes, sampled := pending[hold]
+			if !sampled {
+				bytes = hold.total
+			}
+			free -= min(free, bytes)
+		}
+		if !enough(free, total) {
+			return false, nil
+		}
+		if reserve != nil {
+			if err := reserve.checkNewTargets(); err != nil {
+				return false, err
+			}
+			if s.reserved[dev] == nil {
+				s.reserved[dev] = make(map[*diskReservation]struct{})
+			}
+			s.reserved[dev][reserve] = struct{}{}
 		}
 		return true, nil
 	}

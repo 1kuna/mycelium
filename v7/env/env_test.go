@@ -94,14 +94,13 @@ func (s *sweeper) Need(_ context.Context, _ string, b uint64) error {
 	s.needs = append(s.needs, b)
 	return nil
 }
-func (s *sweeper) Reserve(ctx context.Context, path string, b uint64) (contract.DiskReservation, error) {
-	return fakeDiskReservation{}, s.Need(ctx, path, b)
+func (s *sweeper) Reserve(ctx context.Context, writes ...contract.DiskWrite) (func(), error) {
+	var bytes uint64
+	for _, write := range writes {
+		bytes += write.Bytes
+	}
+	return func() {}, s.Need(ctx, writes[0].Path, bytes)
 }
-
-type fakeDiskReservation struct{}
-
-func (fakeDiskReservation) AccountAllocated(uint64) {}
-func (fakeDiskReservation) Release()                {}
 
 func newCache(t *testing.T) (*Cache, *execRunner, *sweeper) {
 	r, sw := &execRunner{}, &sweeper{}

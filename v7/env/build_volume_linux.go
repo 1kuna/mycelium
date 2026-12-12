@@ -11,6 +11,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const buildVolumeBacking = "staging.ext4"
+
 func buildVolumeDependencyProblem() string {
 	for _, name := range []string{"fuse2fs", "fusermount3", "mke2fs"} {
 		if _, err := exec.LookPath(name); err != nil {
@@ -28,7 +30,7 @@ func buildVolumeDependencyProblem() string {
 }
 
 func createBuildVolume(ctx context.Context, stage, work string, bytes uint64) error {
-	image := filepath.Join(stage, "staging.ext4")
+	image := filepath.Join(stage, buildVolumeBacking)
 	file, err := os.OpenFile(image, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	if err != nil {
 		return buildVolumeError("create backing file", err)

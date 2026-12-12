@@ -300,15 +300,17 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	}
 	measured := c.measuredBytes(r.Key)
 	staging := min(c.stagingBytes, r.IsolatedStagingBytes(measured))
-	var reservation contract.DiskReservation
+	publish := filepath.Join(stage, "publish")
 	if c.sweep != nil {
-		reservation, err = c.sweep.Reserve(ctx, c.root, 2*staging)
+		release, err := c.sweep.Reserve(ctx,
+			contract.DiskWrite{Path: filepath.Join(stage, buildVolumeBacking), Bytes: staging},
+			contract.DiskWrite{Path: publish, Bytes: staging})
 		if err != nil {
 			return marker{}, err
 		}
 		// Release after staging cleanup. Any backing file left for recovery
 		// already occupies disk and the installer cannot write outside it.
-		defer reservation.Release()
+		defer release()
 	}
 	installer, err := c.isolatedUV(ctx)
 	if err != nil {
@@ -334,11 +336,6 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			return marker{}, err
 		}
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
-	}
-	if reservation != nil {
-		// The backing file is fully allocated and now reflected in free
-		// space. Keep the publication budget reserved through cleanup.
-		reservation.AccountAllocated(staging)
 	}
 	// Grant only a child of the mounted filesystem. Its writable path
 	// ceases to exist if the mount goes away.
@@ -449,8 +446,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			return marker{}, syscall.ENOSPC
 		}
 	}
-	publish := filepath.Join(stage, "publish")
-	if err := os.CopyFS(publish, os.DirFS(image)); err != nil {
+	if err := localfs.CopyDiskTree(publish, os.DirFS(image)); err != nil {
 		return marker{}, err
 	}
 	if err := detachBuildVolume(ctx, stage); err != nil {
@@ -459,7 +455,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		}
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 	}
-	if err := relocatePython(ctx, publish, image, dst, overwrite); err != nil {
+	if err := relocatePython(ctx, publish, image, dst, localfs.OverwriteInPlace); err != nil {
 		return marker{}, err
 	}
 	if err := ctx.Err(); err != nil {
