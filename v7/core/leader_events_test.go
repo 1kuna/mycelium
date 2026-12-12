@@ -10,6 +10,8 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/shared"
+
+	pb "go.etcd.io/raft/v3/raftpb"
 )
 
 // Each call must generate its own ReadIndex before it can answer.
@@ -144,28 +146,14 @@ func TestLeaderEvents(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		next := func() contract.Event {
-			t.Helper()
-			v.drain()
-			select {
-			case event, ok := <-stream:
-				if !ok {
-					t.Fatal("stream closed during catch-up")
-				}
-				return event
-			default:
-				t.Fatal("missing committed event")
-				return contract.Event{}
-			}
-		}
 		for _, c := range commits {
 			for _, want := range events(c) {
-				if got := next(); got != want {
+				if got := v.nextEvent(stream); got != want {
 					t.Fatalf("event differs from standalone: %+v, want %+v", got, want)
 				}
 			}
 		}
-		if got := next(); got.Seq != base+1 || got.Job != job.ID || got.State != contract.StateCancelled {
+		if got := v.nextEvent(stream); got.Seq != base+1 || got.Job != job.ID || got.State != contract.StateCancelled {
 			t.Fatalf("missed concurrent commit: %+v", got)
 		}
 		if _, err := drive(v, cancelJob); err != nil {
@@ -179,10 +167,17 @@ func TestLeaderEvents(t *testing.T) {
 		}
 		// Prune all history. The open stream and a new subscriber must
 		// still see the next publication exactly once.
+		v.drain()
+		wake := l.changed
 		if n, err := drive(v, func() (int64, error) {
 			return (leaderPruner{l, ctx}).Prune(t0.Add(time.Hour), 1000)
 		}); err != nil || n == 0 {
 			t.Fatalf("prune: %d %v", n, err)
+		}
+		select {
+		case <-wake:
+		default:
+			t.Fatal("pruning failed to wake a caught-up reader")
 		}
 		fresh, err := drive(v, func() (<-chan contract.Event, error) { return l.Events(ctx, 0) })
 		if err != nil {
@@ -194,7 +189,7 @@ func TestLeaderEvents(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got := next()
+		got := v.nextEvent(stream)
 		if got.Job != j.ID || got.Seq != l.applied {
 			t.Fatalf("wrong live event: %+v", got)
 		}
@@ -221,6 +216,10 @@ func TestLeaderSubscriptionEnds(t *testing.T) {
 				e := newEnv(t)
 				job := e.submit(spec("live"))
 				e.q.wg.Wait()
+				// Inclusive resume at this last, eventless commit must idle.
+				if err := e.q.SetSetting(t.Context(), "cursor", []byte("1")); err != nil {
+					t.Fatal(err)
+				}
 				v := newVoters(t, e)
 				l := v.open(e.cfg)
 				wait := make(chan error, 1)
@@ -248,6 +247,9 @@ func TestLeaderSubscriptionEnds(t *testing.T) {
 					}
 				}
 				synctest.Wait()
+				if err := l.EventStreamError(); !errors.Is(err, want) {
+					t.Fatalf("lost subscription cause: %v, want %v", err, want)
+				}
 				for _, stream := range streams {
 					select {
 					case _, ok := <-stream:
@@ -269,4 +271,130 @@ func TestLeaderSubscriptionEnds(t *testing.T) {
 			})
 		})
 	}
+}
+
+func (v *voters) nextEvent(stream <-chan contract.Event) contract.Event {
+	v.t.Helper()
+	v.drain()
+	select {
+	case event, ok := <-stream:
+		if !ok {
+			v.t.Fatal("stream closed during catch-up")
+		}
+		return event
+	default:
+		v.t.Fatal("missing committed event")
+		return contract.Event{}
+	}
+}
+
+func TestLeaderEventsRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		job := e.submit(spec("before"))
+		e.q.wg.Wait()
+		v := newVoters(t, e)
+		l := v.open(e.cfg)
+		stream, err := drive(v, func() (<-chan contract.Event, error) { return l.Events(ctx, 0) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Block delivery of the first page while the second commits.
+		if _, err := drive(v, func() (contract.Cancellation, error) {
+			return l.Cancel(WithOperationID(ctx, "cancel"), job.ID)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if first := v.nextEvent(stream); first.Job != job.ID || first.State != contract.StateQueued {
+			t.Fatalf("first event: %+v", first)
+		}
+
+		// Let followers receive the next ReadIndex but hold their replies
+		// until its deadline. The term itself remains healthy.
+		synctest.Wait()
+		var acks []peerFrame
+		for len(v.wire) != 0 {
+			frame := <-v.wire
+			var msg pb.Message
+			if err := msg.Unmarshal(frame.data); err != nil {
+				t.Fatal(err)
+			}
+			if msg.Type == pb.MsgHeartbeatResp && len(msg.Context) != 0 {
+				acks = append(acks, frame)
+			} else {
+				v.deliver(frame)
+			}
+		}
+		if len(acks) == 0 {
+			t.Fatal("no page read acknowledgement to withhold")
+		}
+		e.clock.Advance(4 * time.Second)
+		if err := l.driver.Tick(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		for _, frame := range acks {
+			v.deliver(frame)
+		}
+		v.drain()
+		select {
+		case event, open := <-stream:
+			t.Fatalf("expired page ended or advanced subscription: %+v open=%t", event, open)
+		default:
+		}
+		e.clock.Advance(eventRetry)
+		synctest.Wait()
+		if len(v.wire) == 0 || l.driver.LeaderTerm() != l.term {
+			t.Fatal("missing fresh page read in the same term")
+		}
+		if got := v.nextEvent(stream); got.Job != job.ID || got.State != contract.StateCancelled || got.Seq != l.applied {
+			t.Fatalf("retry lost the completed cursor: %+v", got)
+		}
+	})
+}
+
+func TestLeaderEventsResumeSiblings(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		if err := e.q.SetReceiver(ctx, "p", "created", contract.Receiver{Event: contract.EventSubmitted, URL: "https://example.invalid"}); err != nil {
+			t.Fatal(err)
+		}
+		v := newVoters(t, e)
+		l := v.open(e.cfg)
+		job, err := drive(v, func() (contract.Job, error) {
+			return l.Submit(WithOperationID(ctx, "create"), contract.SubmitRequest{Spec: spec("siblings")})
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream, err := drive(v, func() (<-chan contract.Event, error) { return l.Events(ctx, 0) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if setup := v.nextEvent(stream); setup.Kind != "receiver" {
+			t.Fatalf("missing receiver: %+v", setup)
+		}
+		first := v.nextEvent(stream)
+		if first.Kind != "job" || first.Job != job.ID || first.Index != 0 || first.Seq != l.applied {
+			t.Fatalf("first sibling: %+v", first)
+		}
+		next := v.failover(e.cfg)
+		if _, open := <-stream; open {
+			t.Fatal("old stream delivered a sibling after election")
+		}
+		resumed, err := drive(v, func() (<-chan contract.Event, error) { return next.Events(ctx, first.Seq) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if replay := v.nextEvent(resumed); replay != first {
+			t.Fatalf("unstable replay key: %+v, want %+v", replay, first)
+		}
+		if sibling := v.nextEvent(resumed); sibling.Kind != "submission" || sibling.Seq != first.Seq || sibling.Index != 1 {
+			t.Fatalf("lost sibling or duplicate key: %+v", sibling)
+		}
+	})
 }

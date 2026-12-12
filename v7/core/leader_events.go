@@ -104,7 +104,11 @@ func (l *Leader) eventPage(ctx context.Context, after uint64) (eventPage, error)
 				return err
 			}
 			for _, c := range commits {
-				page.events = append(page.events, events(c)...)
+				batch := events(c)
+				for i := range batch {
+					batch[i].Index = i
+				}
+				page.events = append(page.events, batch...)
 			}
 			if len(commits) == limit && commits[limit-1].Seq < through {
 				page.after = commits[limit-1].Seq
@@ -116,10 +120,30 @@ func (l *Leader) eventPage(ctx context.Context, after uint64) (eventPage, error)
 	})
 }
 
+// EventStreamError distinguishes a lost serving term from a caller
+// cancelling its subscription. It never needs a new read on the old leader.
+func (l *Leader) EventStreamError() error {
+	select {
+	case <-l.lost:
+		return shared.ErrUnavailable
+	case <-l.stopped:
+		return shared.ErrWithdrawn
+	default:
+		return nil
+	}
+}
+
+const eventRetry = 250 * time.Millisecond
+
 // Events releases the SQLite snapshot before sending to the reader.
-// A slow reader retains only projected events and resumes by sequence.
-func (l *Leader) Events(ctx context.Context, after uint64) (<-chan contract.Event, error) {
-	page, err := l.eventPage(ctx, after)
+// A reconnect can follow delivery of only part of the cursor commit.
+// Replay that whole commit with stable indexes. Within a subscription
+// every completed page resumes strictly after its last whole commit.
+func (l *Leader) Events(ctx context.Context, cursor uint64) (<-chan contract.Event, error) {
+	if cursor > 0 {
+		cursor--
+	}
+	page, err := l.eventPage(ctx, cursor)
 	if err != nil {
 		return nil, err
 	}
@@ -149,9 +173,24 @@ func (l *Leader) Events(ctx context.Context, after uint64) (<-chan contract.Even
 					return
 				}
 			}
-			page, err = l.eventPage(ctx, page.after)
-			if err != nil {
-				return
+			// An expired ReadIndex or a snapshot racing publication can
+			// fail without ending this term. Keep the completed cursor
+			// until a fresh barrier and matching snapshot both succeed.
+			for {
+				next, err := l.eventPage(ctx, page.after)
+				if err == nil {
+					page = next
+					break
+				}
+				select {
+				case <-l.q.clock.After(eventRetry):
+				case <-ctx.Done():
+					return
+				case <-l.lost:
+					return
+				case <-l.stopped:
+					return
+				}
 			}
 		}
 	}()
