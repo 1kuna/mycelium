@@ -1,6 +1,7 @@
 name: main-quick
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
   pull_request:
@@ -162,11 +163,11 @@ jobs:
           $version = "windows-personal-$(git rev-parse --short=9 HEAD)"
           ./scripts/build-personal-windows.ps1 -Version $version -InstallerVersion 0.1.0 -Output $msi
           ./scripts/test-personal-windows.ps1 -Msi $msi -PreviousMsi $previous -Version $version
-      - name: Retain the tested installer
-        if: matrix.check == 'msi'
+      - name: Retain the tested installer for a Windows release
+        if: matrix.check == 'msi' && github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: Mycelium-Windows-amd64
           path: ${{ runner.temp }}/Mycelium-Windows-amd64.msi
-          retention-days: 3
+          retention-days: 1
           if-no-files-found: error
