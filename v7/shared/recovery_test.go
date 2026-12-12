@@ -6,6 +6,8 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"sync/atomic"
@@ -93,10 +95,10 @@ func TestBlockedVoter(t *testing.T) {
 
 func queueCluster(t *testing.T) *network {
 	t.Helper()
-	return seedCluster(t, testReplicaID(1))
+	return seedCluster(t, t.TempDir(), testReplicaID(1))
 }
 
-func seedCluster(t *testing.T, bootstrap store.ReplicaID) *network {
+func seedCluster(t *testing.T, root string, bootstrap store.ReplicaID) *network {
 	t.Helper()
 	source, err := store.Open(filepath.Join(t.TempDir(), "source.db"), contract.NewFakeClock(time.Unix(900, 0)))
 	if err != nil {
@@ -106,7 +108,14 @@ func seedCluster(t *testing.T, bootstrap store.ReplicaID) *network {
 	if _, err := source.Write(func(tx *store.Tx) error { return tx.Put(store.Settings, "first", true) }); err != nil {
 		t.Fatal(err)
 	}
-	return newNetwork(t, source, bootstrap)
+	return newNetwork(t, root, source, bootstrap)
+}
+
+func queueJob(tx *store.Tx) ([]byte, error) {
+	if err := tx.PutJob(&store.Job{ID: "job", State: contract.StateQueued}); err != nil {
+		return nil, err
+	}
+	return []byte("job"), tx.Ledger("job", contract.LedgerEntry{Kind: "state"})
 }
 
 func TestRestartReplaysOnlyCommittedSuffix(t *testing.T) {
@@ -115,12 +124,7 @@ func TestRestartReplaysOnlyCommittedSuffix(t *testing.T) {
 			m := queueCluster(t)
 			leader := m.campaign()
 			op := store.Operation{ID: "second", Digest: sha256.Sum256([]byte("submit"))}
-			req, err := leader.admit(t.Context(), leader.LeaderTerm(), &op, func(tx *store.Tx) ([]byte, error) {
-				if err := tx.PutJob(&store.Job{ID: "job", State: contract.StateQueued}); err != nil {
-					return nil, err
-				}
-				return []byte("job"), tx.Ledger("job", contract.LedgerEntry{Kind: "state"})
-			}, func(seq uint64) {
+			req, err := leader.admit(t.Context(), leader.LeaderTerm(), &op, queueJob, func(seq uint64) {
 				t.Errorf("published sequence %d across interrupted apply", seq)
 			})
 			if err != nil {
@@ -207,6 +211,81 @@ func checkQueueCopy(t *testing.T, n *Node, op store.Operation) {
 	}
 }
 
+func TestInterruptedReseed(t *testing.T) {
+	const crash = 42
+	id := testReplicaID(2)
+	id.SealedSeq = 1
+	conf := pb.ConfState{Voters: []uint64{1, 2, 3}, Learners: []uint64{4, 5}}
+	if path := os.Getenv("MYCE_TEST_RESEED"); path != "" {
+		// SQLite has opened the exclusively created file, before the
+		// transaction that installs the membership and hard state.
+		sqlite.RegisterConnectionHook(func(sqlite.ExecQuerierContext, string) error {
+			os.Exit(crash)
+			return nil
+		})
+		t.Fatalf("missed exclusive creation: %v", Bootstrap(path, id, conf))
+	}
+	root := t.TempDir()
+	dir := filepath.Join(root, "2")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "raft.db")
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestInterruptedReseed$")
+	cmd.Env = append(os.Environ(), "MYCE_TEST_RESEED="+path)
+	output, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != crash {
+		t.Fatalf("bootstrap child: %v %s", err, output)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("torn log became visible: %v", err)
+	}
+	files, err := filepath.Glob(filepath.Join(dir, ".raft-*", "raft.db"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("missing interrupted log: %v %v", files, err)
+	}
+	torn := files[0]
+	original, err := os.Stat(torn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := seedCluster(t, root, id)
+	peer := m.peers[2]
+	fresh, err := os.Stat(peer.path)
+	if err != nil || os.SameFile(original, fresh) {
+		t.Fatalf("retry reused interrupted log: %v", err)
+	}
+	m.stop(2)
+	cfg := Config{ReplicaID: id, Clock: m.clock, Transport: &link{2, m, make(chan struct{})},
+		LocalTimeout: time.Second, CommitTimeout: time.Second}
+	if n, err := OpenQueue(torn, peer.queuePath, cfg); !errors.Is(err, ErrInvalidBootstrap) {
+		if n != nil {
+			n.Close()
+		}
+		t.Fatalf("torn log did not fail bootstrap validation: %v", err)
+	}
+	if err := Bootstrap(path, id, conf); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("replaced a published generation: %v", err)
+	}
+	leader := m.campaign()
+	op := store.Operation{ID: "second", Digest: sha256.Sum256([]byte("submit"))}
+	req, err := leader.Write(t.Context(), leader.LeaderTerm(), op, queueJob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.drain()
+	if _, err := req.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	m.start(2)
+	m.advance(4)
+	if peer.node.rejoining || peer.node.boot != 2 {
+		t.Fatalf("complete generation failed rejoin: boot %d, probing %v", peer.node.boot, peer.node.rejoining)
+	}
+	checkQueueCopy(t, peer.node, op)
+}
+
 func TestQueueRejectsForeignBootstrap(t *testing.T) {
 	original := queueCluster(t)
 	original.campaign()
@@ -222,7 +301,7 @@ func TestQueueRejectsForeignBootstrap(t *testing.T) {
 			} else {
 				id.Manifest[0] ^= 1
 			}
-			other := seedCluster(t, id)
+			other := seedCluster(t, t.TempDir(), id)
 			other.campaign()
 			foreign := other.peers[2]
 			if foreign.node.applied != position || foreign.node.appliedTerm != term || position <= Genesis {
