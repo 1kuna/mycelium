@@ -80,9 +80,48 @@ func TestCancelKeyBeforeSubmitReservesIt(t *testing.T) {
 	}
 }
 
+func TestInvalidSubmissionNeverRebindsOrCancels(t *testing.T) {
+	e := newEnv(t)
+	s := spec("echo")
+	s.SubmissionKey = "key"
+	original := e.submit(s)
+	other := e.submit(spec("sleep", "100"))
+	binding := store.Submission{Project: s.Project, Key: s.SubmissionKey, Fingerprint: store.Fingerprint(s)}
+	missing, wrong := binding, binding
+	missing.Job = original.ID[:6] // a prefix is never a binding
+	wrong.Job = other.ID
+	for name, row := range map[string]any{
+		"undecodable": "invalid",
+		"no cancellation time": binding,
+		"missing job": missing,
+		"another job": wrong,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := e.q.write(func(tx *store.Tx) error {
+				return tx.Put(store.Submissions, store.SubmissionID(s.Project, s.SubmissionKey), row)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			e.reopen()
+			seq := e.q.db.Seq()
+			if j, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s}); err == nil {
+				t.Fatalf("replayed invalid binding as %s (%s)", j.ID, j.State)
+			}
+			if c, err := e.q.CancelKey(e.ctx, s.Project, s.SubmissionKey); err == nil {
+				t.Fatalf("cancelled invalid binding: %+v", c)
+			}
+			if e.q.db.Seq() != seq || e.job(original.ID).State != contract.StateQueued || e.job(other.ID).State != contract.StateQueued {
+				t.Fatal("invalid binding changed durable queue state")
+			}
+		})
+	}
+}
+
 func TestCancelRunningStaysPendingUntilExactRelease(t *testing.T) {
 	e := newEnv(t)
-	j := e.submit(spec("sleep", "100"))
+	s := spec("sleep", "100")
+	s.SubmissionKey = "cancel"
+	j := e.submit(s)
 	r := e.start("m1", "s1")
 	c, err := e.q.Cancel(e.ctx, j.ID[:6])
 	if err != nil || !c.WillNotRun || *c.Release != "pending" || c.State != string(contract.StateStopping) {
@@ -90,6 +129,12 @@ func TestCancelRunningStaysPendingUntilExactRelease(t *testing.T) {
 	}
 	if d := find(e.checkin("m1", "s1", running(r)), contract.ActStop); d == nil || d.Cause != contract.StopCancel {
 		t.Fatalf("no cancel stop directive")
+	}
+	e.reopen()
+	before := e.job(j.ID)
+	again, err := e.q.CancelKey(e.ctx, s.Project, s.SubmissionKey)
+	if err != nil || *again.JobID != j.ID || *again.Release != "pending" || !again.AcknowledgedAt.Equal(*c.AcknowledgedAt) || e.job(j.ID).Revision != before.Revision {
+		t.Fatalf("repeat by key changed the cancellation: %+v %v", again, err)
 	}
 	e.clock.Advance(time.Hour) // elapsed time never confirms release
 	e.checkin("m1", "s1", running(r))
