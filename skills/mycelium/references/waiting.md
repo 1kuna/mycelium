@@ -23,7 +23,10 @@ after an unconfirmed submit.
 ## Holds
 
 A waiting job has exactly one reason from the queue's current plan, shown as
-`hold` in `myce status JOB_ID --json`. `hold.owner` says who clears it and
+`hold` in `myce status JOB_ID --json` and each pending `/api/wait` row.
+`myce wait` and attached runs print the reason and next action. Python waits
+and `myce logs --follow` report operator holds on standard error.
+`hold.owner` says who clears it and
 `hold.next` is their next action. When Mycelium owns the wait, `hold.by` is
 when it expects to clear it, and a wait past `by` is Mycelium's defect.
 `hold.detail` can name the measured requirement or the job it waits behind.
@@ -53,6 +56,7 @@ observed by the planner.
 | `needs_you` | you | Fix the spec, inputs, lock or recipe that `hold.detail` names. |
 | `cant_run_anywhere` | you | Every machine rules it out. Run `myce spec check --resolve`, then add a variant or drop a requirement. |
 | `machine_off` | operator | Host or device maintenance. Wait, or ask the operator. |
+| `darwin_job_cleanup` | operator | All plain macOS job accounts on this machine are withheld. Send the operator the machine, `hold.detail` and `hold.next`. |
 | `owner_busy` | machine owner | The owner's machine is switched Off, or the owner's use leaves no room. |
 | `project_limit` | policy owner | The project's limit or the fan-out's `max_concurrency` is reached. |
 | `storage_unavailable` | operator | A declared NAS root is unreachable. Tell the operator. |

@@ -40,8 +40,7 @@ func (p *pass) place(j *job) {
 	open := gateShared(routes)
 	var cold []*route
 	for _, r := range routes {
-		if r.missing != nil && r.ruled == "" &&
-			r.m.block == nil && (r.open() || r.block.Code == contract.ReasonWaitingForRoom) {
+		if r.missing != nil && r.allowsPreparation() {
 			cold = append(cold, r)
 		}
 	}

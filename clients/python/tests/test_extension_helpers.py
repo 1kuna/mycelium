@@ -1,5 +1,6 @@
 import hashlib
 import io
+from contextlib import redirect_stderr
 from pathlib import Path
 import tempfile
 import unittest
@@ -345,10 +346,12 @@ class ExtensionClientTests(unittest.TestCase):
         client = Client(token="fixture")
         client._clock = Clock()
         job = {"id": "12345678abcdef", "state": "queued", "reason": "darwin_job_cleanup",
-               "hold": {"reason": "account deletion failed", "next": "check the worker log"}}
-        with patch.object(client, "_wait_batch", side_effect=pending_long_poll(client._clock, job)):
+               "hold": {"owner": "operator", "reason": "account deletion failed", "next": "check the worker log"}}
+        with redirect_stderr(io.StringIO()) as notice, \
+             patch.object(client, "_wait_batch", side_effect=pending_long_poll(client._clock, job)):
             with self.assertRaisesRegex(TimeoutError, "account deletion failed.*check the worker log"):
                 client.wait(job["id"], timeout=.05)
+        self.assertIn("account deletion failed; next: check the worker log", notice.getvalue())
 
     def test_wait_timeout_for_running_job_does_not_claim_waiting_for_hypha(self):
         client = Client(token="fixture")

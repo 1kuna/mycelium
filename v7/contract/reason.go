@@ -46,6 +46,7 @@ const (
 	ReasonCantRunAnywhere    = "cant_run_anywhere"   // you: every machine rules it out; add a variant or relax a requirement
 	ReasonMachineOff         = "machine_off"         // operator: host or device maintenance / off-limits
 	ReasonCustodyUnconfirmed = "custody_unconfirmed" // operator: a past reservation lacks exact release evidence
+	ReasonDarwinJobCleanup   = "darwin_job_cleanup"  // operator: no account can be recovered by running jobs finishing
 	ReasonOwnerBusy          = "owner_busy"          // machine_owner: lending off or owner pressure
 	ReasonProjectLimit       = "project_limit"       // policy_owner: project limit or fan-out concurrency
 	ReasonStorageDown        = "storage_unavailable" // operator: a declared NAS root is unreachable
@@ -57,7 +58,8 @@ var reasonOwners = map[string]Owner{
 	ReasonMachineSilent: OwnerMycelium, ReasonMemoryReading: OwnerMycelium, ReasonRetrying: OwnerMycelium, ReasonUpstream: OwnerMycelium,
 	ReasonPaused: OwnerYou, ReasonNeedsYou: OwnerYou, ReasonCantRunAnywhere: OwnerYou,
 	ReasonMachineOff: OwnerOperator, ReasonCustodyUnconfirmed: OwnerOperator, ReasonOwnerBusy: OwnerMachineOwner,
-	ReasonProjectLimit: OwnerPolicy, ReasonStorageDown: OwnerOperator,
+	ReasonDarwinJobCleanup: OwnerOperator,
+	ReasonProjectLimit:     OwnerPolicy, ReasonStorageDown: OwnerOperator,
 }
 
 // ReasonOwner returns the fixed owner of a code, and false for an unknown code.

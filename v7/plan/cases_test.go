@@ -1396,6 +1396,13 @@ func TestDarwinJobSlotsAreSharedByPlainAttemptsOnly(t *testing.T) {
 		len(p.Capacity) != 1 || !strings.Contains(p.Capacity[0].Action, "account deletion failed") {
 		t.Fatalf("lost the retirement failure: %+v, %+v", p.Reasons[b.ID], p.Capacity)
 	}
+	m.Inventory.IsolatedEnvironmentBuilds, m.Prewarm = "ready", true
+	b.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "ordinary", ImageKey: "isolated"}
+	p = planChecked(t, snapshot([]contract.MachineView{m}, b))
+	if p.Prewarm[m.ID] == nil || p.Reasons[b.ID].Code != contract.ReasonDarwinJobCleanup {
+		t.Fatalf("repair must allow preparation and keep the operator hold: %+v", p.Reasons[b.ID])
+	}
+	m.Ready = []string{"isolated"}
 	m.Inventory.DarwinJobRetirement.Fault = ""
 	m.Sample.DarwinJobsUnavailable = nil
 	p = planChecked(t, snapshot([]contract.MachineView{m}, b, sandboxed))

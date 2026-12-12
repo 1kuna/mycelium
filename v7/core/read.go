@@ -240,11 +240,8 @@ func (q *Queue) project(j *store.Job) contract.Job {
 	switch r := q.reason(j); {
 	case j.State.Terminal():
 	case r != nil:
-		text := strings.ReplaceAll(r.Code, "_", " ")
-		if r.Detail != "" {
-			text += ": " + r.Detail
-		}
-		out.Reason, out.Hold = text, r.Hold(text)
+		out.Hold = jobHold(r)
+		out.Reason = out.Hold.Reason
 		out.VariantAdvice = r.VariantAdvice
 	case len(j.Children) > 0:
 		out.Reason, out.VariantAdvice = q.pieceStatus(j)
@@ -587,6 +584,14 @@ func (q *Queue) Wait(ctx context.Context, r contract.WaitRequest) (contract.Wait
 	return reply, err
 }
 
+func jobHold(r *contract.Reason) *contract.Hold {
+	text := strings.ReplaceAll(r.Code, "_", " ")
+	if r.Detail != "" {
+		text += ": " + r.Detail
+	}
+	return r.Hold(text)
+}
+
 func (q *Queue) waitStates(ids []string, after map[string]uint64) (contract.WaitReply, bool, error) {
 	reply := contract.WaitReply{Jobs: []contract.WaitState{}}
 	moved := false
@@ -599,6 +604,7 @@ func (q *Queue) waitStates(ids []string, after map[string]uint64) (contract.Wait
 			Spec: &contract.WaitSpec{Deadline: j.Spec.Deadline, StartBy: q.startBy(j, q.clock.Now()), ExpectedMinutes: j.Spec.ExpectedMinutes}}
 		if r := q.reason(j); r != nil && !j.State.Terminal() {
 			s.Reason = r.Code
+			s.Hold = jobHold(r)
 			s.VariantAdvice = r.VariantAdvice
 		} else if len(j.Children) > 0 && !j.State.Terminal() {
 			s.Reason, s.VariantAdvice = q.pieceStatus(j)

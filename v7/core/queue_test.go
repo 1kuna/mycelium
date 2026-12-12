@@ -931,19 +931,19 @@ func TestDarwinJobAccountReleasedBeforeResultUploadCompletes(t *testing.T) {
 	if hold == nil || hold.Owner != contract.OwnerOperator || hold.By != nil || !strings.Contains(hold.Next, "privacy") {
 		t.Errorf("expected an operator hold without an estimated recovery: %+v", hold)
 	}
-	wait, err := e.q.Wait(e.ctx, contract.WaitRequest{IDs: []string{second.ID}})
+	srv := httptest.NewServer(api.Handler(e.q, e.blobs, api.Options{Token: "fixture"}))
+	defer srv.Close()
+	c, err := client.New(client.Config{Queue: srv.URL, Token: "fixture"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := json.Marshal(wait.Jobs[0])
+	wait, err := c.Wait(e.ctx, contract.WaitRequest{IDs: []string{second.ID}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	var row contract.Job
-	if err := json.Unmarshal(raw, &row); err != nil || row.Hold == nil || row.Hold.Owner != contract.OwnerOperator ||
-		row.Hold.By != nil || row.Hold.Scope != "mac" || !strings.Contains(row.Hold.Detail, "deletion") ||
-		!strings.Contains(row.Hold.Next, "privacy") || row.Reason != row.Hold.Kind {
-		t.Errorf("batch wait lost the repair hold: %s (%v)", raw, err)
+	if row := wait.Jobs[0]; row.Hold == nil || row.Hold.Scope != "mac" || row.Reason != contract.ReasonDarwinJobCleanup ||
+		!strings.Contains(row.Hold.Detail, "deletion") || hold == nil || *row.Hold != *hold {
+		t.Errorf("batch wait lost the repair hold: %+v", row.Hold)
 	}
 	view, err := e.q.View(e.ctx)
 	if err != nil {

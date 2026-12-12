@@ -65,7 +65,10 @@ func statusLine(j contract.Job) string {
 }
 
 func waitLine(s contract.WaitState) string {
-	line := s.ID + " " + statusLine(contract.Job{ID: s.ID, State: s.State, Reason: s.Reason, VariantAdvice: s.VariantAdvice})
+	line := s.ID + " " + statusLine(contract.Job{ID: s.ID, State: s.State, Reason: s.Reason, Hold: s.Hold, VariantAdvice: s.VariantAdvice})
+	if s.Hold != nil && s.Hold.Next != "" {
+		return line
+	}
 	owner, _ := contract.ReasonOwner(s.Reason)
 	if s.State == contract.StatePaused || s.State == contract.StateQueued && owner != "" && owner != contract.OwnerMycelium {
 		line += ". Check myce status " + s.ID + " for the hold and next action"

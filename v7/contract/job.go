@@ -392,6 +392,7 @@ type WaitState struct {
 	ID            string     `json:"id"`
 	State         JobState   `json:"state"`
 	Reason        string     `json:"reason,omitempty"`
+	Hold          *Hold      `json:"hold,omitempty"`
 	VariantAdvice []string   `json:"variant_advice,omitempty"`
 	Revision      uint64     `json:"revision"`
 	Spec          *WaitSpec  `json:"spec,omitempty"`

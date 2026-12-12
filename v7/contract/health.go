@@ -13,7 +13,7 @@ const (
 	CapacityOwner         = "owner_busy"
 	CapacityVariant       = "missing_variant"
 	CapacityPin           = "restrictive_pin"
-	CapacityDarwinCleanup = "darwin_job_cleanup"
+	CapacityDarwinCleanup = ReasonDarwinJobCleanup
 )
 
 const DarwinDeletionFault = "macOS job account deletion failed during rotation"

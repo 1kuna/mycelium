@@ -140,7 +140,14 @@ func (p *pass) placementRoutes(j *job) []*route {
 	for _, m := range p.machines {
 		for vi := range j.v.Variants {
 			r := p.routeNow(j, vi, m)
-			if r.open() && !r.fits {
+			// A running lease can return capacity. When every account is
+			// withheld, even the last running job exiting cannot clear it.
+			if r.jobSlot && r.ruled == "" && len(m.v.Sample.DarwinJobsUnavailable) >= m.v.Inventory.DarwinJobSlots &&
+				(r.block == nil || r.block.Code == contract.ReasonWaitingForRoom) {
+				b := p.reason(contract.ReasonDarwinJobCleanup, m.v.ID, nil, m.v.DarwinCleanupDetail())
+				b.Next = m.v.DarwinCleanupNext()
+				r.block = &b
+			} else if r.open() && !r.fits {
 				p.forecast(r)
 			}
 			out = append(out, r)
@@ -303,9 +310,6 @@ func (p *pass) forecast(r *route) {
 			}
 			b := p.reason(contract.ReasonWaitingForRoom, m.v.ID, &by, detail)
 			b.Clears, b.Next = "a fresh reading shows enough room", "wait for a capacity change"
-			if r.jobSlot && m.jobSlots < 1 && len(m.v.Sample.DarwinJobsUnavailable) > 0 {
-				b.Clears, b.Next = "the worker reports a usable plain macOS job account and enough room", m.v.DarwinCleanupNext()
-			}
 			r.block = &b
 			return
 		}

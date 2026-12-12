@@ -1351,14 +1351,20 @@ class Client:
         end = owner_end
         recovery = _QueueRecovery(self._clock, self._jitter)
 
+        def wait_reason(job: dict[str, Any]) -> str:
+            fallback = "waiting for a hypha to take this job" if job["state"] == "queued" else "still in progress"
+            hold = job.get("hold") or {}
+            reason = hold.get("reason") or job.get("reason") or fallback
+            if hold.get("next"):
+                reason += f"; next: {hold['next']}"
+            return reason
+
         def timed_out():
             job_id = next(iter(pending))
             job = jobs.get(job_id)
             if job is None:
                 return TimeoutError(f"timed out waiting for job {job_id}; status unavailable; job was not cancelled")
-            fallback = "waiting for a hypha to take this job" if job["state"] == "queued" else "still in progress"
-            reason = job.get("reason") or fallback
-            return TimeoutError(f"timed out waiting for job {job['id']}; job is still {job['state']}: {reason}")
+            return TimeoutError(f"timed out waiting for job {job['id']}; job is still {job['state']}: {wait_reason(job)}")
 
         def refresh_deadline():
             nonlocal end
@@ -1389,6 +1395,9 @@ class Client:
                 transport_timeout = max(self.timeout or 0, seconds + RECOVERY_PERIOD)
                 observations = self._wait_batch(batch, after, seconds, transport_timeout, deadline=end)
                 for original, row in zip(batch, observations):
+                    hold = row.get("hold")
+                    if hold and hold.get("owner") == "operator" and hold != jobs.get(original, {}).get("hold"):
+                        print(f"myce: job {row['id']} {row['state']}: {wait_reason(row)}", file=sys.stderr)
                     if "spec" not in row and "spec" in jobs.get(original, {}):
                         row["spec"] = jobs[original]["spec"]
                     jobs[original] = row

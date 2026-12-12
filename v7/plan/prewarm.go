@@ -7,13 +7,18 @@ import (
 	"mycelium/v7/contract"
 )
 
+// Environment builds can run while the payload waits for a job account.
+func (r *route) allowsPreparation() bool {
+	return r.ruled == "" && r.m.block == nil &&
+		(r.block == nil || r.block.Code == contract.ReasonWaitingForRoom || r.block.Code == contract.ReasonDarwinJobCleanup)
+}
+
 // The ordinary recipe remains eligible when the job has no isolated route
 // for that variant. A cold isolated route can prepare before a grant.
 func preferIsolatedRoutes(routes []*route) []*route {
 	isolated := map[int]bool{}
 	for _, r := range routes {
-		if r.v.UsesIsolatedImages() && r.ruled == "" && r.m.block == nil &&
-			(r.open() || r.block.Code == contract.ReasonWaitingForRoom) {
+		if r.v.UsesIsolatedImages() && r.allowsPreparation() {
 			isolated[r.vi] = true
 		}
 	}

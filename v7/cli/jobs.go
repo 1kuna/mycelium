@@ -396,7 +396,10 @@ func logs(ctx context.Context, s stdio, args []string) error {
 	}
 	err = drainLogs(ctx, c, j.ID, &cursor, print)
 	if err == nil && *followFlag {
-		_, err = waitJobs(ctx, c, []string{j.ID}, func(contract.WaitState, bool) error {
+		_, err = waitJobs(ctx, c, []string{j.ID}, func(w contract.WaitState, changed bool) error {
+			if changed && w.Hold != nil && w.Hold.Owner == contract.OwnerOperator {
+				fmt.Fprintln(s.err, waitLine(w))
+			}
 			return drainLogs(ctx, c, j.ID, &cursor, print)
 		})
 	}
