@@ -7,12 +7,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"strings"
 	"testing"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
+	"mycelium/v7/internal/smoketest"
 )
 
 // myce init writes byte-for-byte the adapter r6.77 wrote.
@@ -260,16 +260,10 @@ func TestReceipts(t *testing.T) {
 }
 
 func TestSmokeRunsTheFrozenEntryOffline(t *testing.T) {
-	tool := map[string]string{"darwin": "sandbox-exec", "linux": "unshare"}[runtime.GOOS]
-	if _, err := exec.LookPath(tool); tool == "" || err != nil {
-		t.Skip("no kernel network denial on this machine (" + runtime.GOOS + ")")
-	}
+	smoketest.Require(t)
 	t.Chdir(project(t, "quickstart", false))
 	t.Setenv("MYCE_TOKEN", "secret-token")
 	if err := Smoke(t.Context(), "examples/quickstart.yaml", "", "", nil); err != nil {
-		if runtime.GOOS == "linux" && strings.Contains(err.Error(), "exit status") {
-			t.Skip("unprivileged network namespaces are refused here")
-		}
 		t.Fatal(err)
 	}
 	err := Smoke(t.Context(), "examples/quickstart.yaml", "", "", []string{"python3", "-c", "import socket; socket.create_connection(('1.1.1.1', 53), timeout=3)"})

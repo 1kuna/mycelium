@@ -24,6 +24,8 @@ myce spec check --resolve --entry NAME   # eligible targets and tools still to v
 myce spec check --smoke --entry NAME .mycelium/adapter.yaml -- python -c 'import app'
 ```
 
+Smoke runs a plain entry offline with its frozen lock. For cached dependencies, add `--package-cache DIR` before the adapter path. [Prepare the cache](references/portability.md#smoke-test-the-frozen-source)
+
 ## 2. Submit
 
 In a fresh project, create the adapter with `myce init --entry report --output report.json -- python scripts/report.py`. By default it runs committed `HEAD`. Commit the source and lock, ignore `.mycelium/receipts/` and the results directory, and write declared outputs inside the job folder. Test locally with `myce dev -- sh`.

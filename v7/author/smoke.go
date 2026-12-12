@@ -85,7 +85,7 @@ func Smoke(ctx context.Context, adapterPath, entry, packageCache string, cmd []s
 			}
 		}
 	}
-	if e := p.Environment; e.LockFile != "" {
+	if e := f.spec.Environment; e.LockFile != "" {
 		activation, err := buildOffline(ctx, filepath.Join(scratch, "env"), packageCache, e, env)
 		if err != nil {
 			return fmt.Errorf("prepare local locked environment: %w", err)
@@ -157,7 +157,8 @@ func buildOffline(ctx context.Context, dir, cache string, e environment, base ma
 	}
 	env := maps.Clone(base)
 	maps.Copy(env, map[string]string{"UV_OFFLINE": "1", "UV_PYTHON_DOWNLOADS": "never", "UV_CACHE_DIR": filepath.Join(cache, "uv"),
-		"UV_PROJECT_ENVIRONMENT": filepath.Join(dir, "venv"), "PIXI_CACHE_DIR": filepath.Join(cache, "pixi"), "npm_config_update_notifier": "false"})
+		"UV_PYTHON_INSTALL_DIR": filepath.Join(cache, "python"), "UV_PROJECT_ENVIRONMENT": filepath.Join(dir, "venv"),
+		"PIXI_CACHE_DIR": filepath.Join(cache, "pixi"), "npm_config_update_notifier": "false"})
 	bin, steps := filepath.Join(dir, "venv", "bin"), [][]string{}
 	switch {
 	case e.Backend == "pixi":
