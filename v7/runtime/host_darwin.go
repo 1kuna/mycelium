@@ -365,7 +365,8 @@ func seatbeltProfile(pol policy) string {
 
 // The Seatbelt mark or leased UID keeps the tree after the supervisor exits.
 func track() error                    { return nil }
-func reapOrphans(deviceSignals)       {}
+func reapOrphans(bool)                {}
+func waitForOrphans()                 {}
 func childTable() ([]procInfo, error) { return procTable() }
 
 func signalDeviceProcess(pid int, birth string) error {

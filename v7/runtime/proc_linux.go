@@ -160,10 +160,27 @@ func signalDeviceProcess(pid int, birth string) error {
 	return unix.PidfdSendSignal(fd, unix.SIGTERM, nil, 0)
 }
 
-// Called by a subreaper only after all its Cmd.Wait calls have returned.
-// Wait4 gives an exact end condition even when a fork races the scan.
-// XPU drains keep the same signal history as the original stop.
-func reapOrphans(sent deviceSignals) {
+// After the launcher has collected its direct commands, wait for any
+// remaining children without sending further signals. This includes
+// checkpoint writers orphaned while their parent was shutting down.
+func waitForOrphans() {
+	for {
+		_, err := unix.Wait4(-1, nil, 0, nil)
+		if err == unix.ECHILD {
+			return
+		}
+		if err != nil && err != unix.EINTR {
+			fmt.Fprintln(os.Stderr, "mycelium runtime: wait for descendants:", err)
+			time.Sleep(capPeriod)
+		}
+	}
+}
+
+// Only the supervisor calls this, after waiting for its launcher. Its
+// remaining children belong to this attempt. They cannot be reparented to
+// the worker after supervisor exit, so collect them here. Wait4 gives an
+// exact end condition even when a fork races the process table scan.
+func reapOrphans(cooperative bool) {
 	for {
 		pid, err := unix.Wait4(-1, nil, unix.WNOHANG, nil)
 		switch {
@@ -176,9 +193,8 @@ func reapOrphans(sent deviceSignals) {
 			time.Sleep(capPeriod)
 			continue
 		}
-		if sent != nil {
-			sent.terminateChildren()
-			time.Sleep(capPeriod)
+		if cooperative {
+			waitForDeviceExit(newSessionGroup(os.Getpid(), nil))
 			continue // collect the exited children
 		}
 		// Wait4 found live children. Signal this generation together,
