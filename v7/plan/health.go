@@ -2,7 +2,6 @@ package plan
 
 import (
 	"maps"
-	"slices"
 
 	"mycelium/v7/contract"
 )
@@ -28,8 +27,40 @@ func (p *pass) capacity(j *job, m *machine, cause, action string, bytes uint64) 
 // Test one change at a time against the same room, fences, and eligibility
 // used for placement. The copies cannot change the plan's placements.
 func (p *pass) capacityRoutes(j *job, m *machine) {
-	allow, restricted := p.s.Policy.Allow[j.v.Project]
-	if restricted && !slices.Contains(allow, m.v.ID) {
+	for vi := range j.v.Variants {
+		if ruleOut(j.v, &j.v.Variants[vi], m) != "" {
+			continue
+		}
+		scratch := clampBytes(j.v.Variants[vi].MinScratch)
+		switch {
+		case m.block != nil && m.block.Code == contract.ReasonOwnerBusy && !m.startHeld:
+			on := *m
+			on.block = nil
+			if p.routeNow(j, vi, &on).startable() {
+				p.capacity(j, m, contract.CapacityOwner, "Switch lending on when the owner is ready", 0)
+			}
+		case m.block == nil && m.disk < scratch:
+			on := *m
+			on.disk = scratch
+			if p.routeNow(j, vi, &on).startable() {
+				p.capacity(j, m, contract.CapacityDisk, "", uint64(scratch-m.disk))
+			}
+		case m.block == nil || m.startHeld && m.block.Code == contract.ReasonWaitingForRoom &&
+			!m.v.AwaitingRAM && !m.released:
+			p.capacityRAM(j, vi, m)
+		}
+	}
+}
+
+func (p *pass) capacityRAM(j *job, vi int, m *machine) {
+	pl := m.pools["ram"]
+	v := &j.v.Variants[vi]
+	if pl == nil || m.disk < clampBytes(v.MinScratch) {
+		return
+	}
+	e := p.estimate(j, vi, m)
+	need := clampBytes(e.PeakHost)
+	if need <= pl.slack && !m.startHeld {
 		return
 	}
 	var ram contract.Pool
@@ -39,42 +70,8 @@ func (p *pass) capacityRoutes(j *job, m *machine) {
 			break
 		}
 	}
-	for vi := range j.v.Variants {
-		on := *m
-		e := p.estimate(j, vi, m)
-		v := &j.v.Variants[vi]
-		if ruleOut(j.v, v, m) != "" {
-			continue
-		}
-		switch {
-		case m.block != nil && m.block.Code == contract.ReasonOwnerBusy:
-			if m.startHeld {
-				continue
-			}
-			on.block = nil
-			if p.evaluateVariant(j, vi, &on, v, e).startable() {
-				p.capacity(j, m, contract.CapacityOwner, "Switch lending on when the owner is ready", 0)
-			}
-		case m.block == nil && m.disk < clampBytes(v.MinScratch):
-			on.disk = clampBytes(v.MinScratch)
-			if on.disk <= on.diskCeil && p.evaluateVariant(j, vi, &on, v, e).startable() {
-				p.capacity(j, m, contract.CapacityDisk, "", uint64(on.disk-m.disk))
-			}
-		case m.block == nil || m.startHeld && m.block.Code == contract.ReasonWaitingForRoom &&
-			!m.v.AwaitingRAM && !m.released:
-			p.capacityRAM(j, vi, m, &on, v, e, ram)
-		}
-	}
-}
-
-func (p *pass) capacityRAM(j *job, vi int, m, on *machine, v *contract.Variant, e contract.Estimate, ram contract.Pool) {
-	pl := m.pools["ram"]
-	if pl == nil || m.disk < clampBytes(v.MinScratch) {
-		return
-	}
 	// Recover the two independent limits before the minimum: sampled free
 	// minus reserve/holds, and the owner-adjusted ceiling minus commitments.
-	need := clampBytes(e.PeakHost)
 	raw := clampBytes(ram.FreeBytes) - clampBytes(ram.ReserveBytes)
 	var committed, held int64
 	for _, h := range m.holders {
@@ -92,10 +89,11 @@ func (p *pass) capacityRAM(j *job, vi int, m, on *machine, v *contract.Variant, 
 	}
 	ceil := clampBytes(ram.CapacityBytes - min(ram.CapacityBytes, ram.ReserveBytes))
 	after := min(ceil, pl.ceil+delta)
+	on := *m
 	on.block = nil
 	on.pools = maps.Clone(m.pools)
 	on.pools["ram"] = &pool{ceil: after, slack: min(raw+delta, after-committed)}
-	if p.evaluateVariant(j, vi, on, v, e).startable() {
+	if p.variantNow(j, vi, &on, v, e).startable() {
 		action := ""
 		if ram.Pressure {
 			action = "clear OS memory pressure"
