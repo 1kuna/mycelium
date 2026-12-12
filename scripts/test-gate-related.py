@@ -2,7 +2,9 @@
 """The quick gate keeps its v7 smoke tests and picks up changed consumers."""
 
 import importlib.util
+import os
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -40,6 +42,20 @@ class SelectorTests(unittest.TestCase):
         selected = self.selection(["go.mod"])
         self.assertEqual(len(selected), 7)
         self.assertTrue(all(pattern == "." for pattern in selected.values()))
+
+
+class ReleaseSelectorTests(unittest.TestCase):
+    def setUp(self):
+        # The release selector also checks disk for tests excluded by go list.
+        tree = tempfile.TemporaryDirectory()
+        self.addCleanup(tree.cleanup)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(tree.name)
+        for package in ("v7/contract/pinned", "v7/localfs", "v7/winaccount"):
+            Path(package).mkdir(parents=True)
+        for path in (Path("v7/cmd/platform_windows_test.go"), Path("v7/wsl/server_linux_test.go")):
+            path.parent.mkdir(parents=True)
+            path.touch()
 
     def test_release_includes_embedded_inputs_and_drops_removed_packages(self):
         paths = ["skills/mycelium/SKILL.md", "v7/removed/old.go", "v7/api/routes.go"]
