@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 	"mycelium/v7/shared"
 	"mycelium/v7/store"
 
@@ -45,6 +46,7 @@ func newVoters(t *testing.T, e *env) *voters {
 		t.Fatal(err)
 	}
 	conf := pb.ConfState{Voters: []uint64{1, 2, 3}}
+	root := t.TempDir()
 	for _, member := range conf.Voters {
 		dir := t.TempDir()
 		logPath, queuePath := filepath.Join(dir, "log.db"), filepath.Join(dir, "queue.db")
@@ -58,7 +60,12 @@ func newVoters(t *testing.T, e *env) *voters {
 		if err := shared.Bootstrap(logPath, id, conf); err != nil {
 			t.Fatal(err)
 		}
+		decisions, err := files.OpenDecisions(root, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
 		d, err := shared.OpenDriver(logPath, queuePath, shared.Config{
+			Decisions: decisions,
 			ReplicaID: id, Clock: e.clock, Transport: peerLink{member, v.wire},
 			LocalTimeout: 2 * time.Second, CommitTimeout: 4 * time.Second,
 		})

@@ -51,7 +51,7 @@ func (s *Store) serveProjectWheel(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusLengthRequired, contract.CodeRequestInvalid, "wheel upload requires a positive Content-Length")
 			return
 		}
-		if err := s.putProjectWheel(r.Context(), r.Body, path, contract.FileRef{SHA256: digest, SizeBytes: r.ContentLength}); err != nil {
+		if err := s.putScoped(r.Context(), r.Body, path, contract.FileRef{SHA256: digest, SizeBytes: r.ContentLength}); err != nil {
 			writeFailure(w, err)
 			return
 		}
@@ -73,7 +73,9 @@ func (s *Store) serveProjectWheel(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, "", time.Time{}, f)
 }
 
-func (s *Store) putProjectWheel(ctx context.Context, src io.Reader, path string, ref contract.FileRef) error {
+// putScoped publishes verified immutable bytes two directories beneath the
+// store root, outside the public upload and file-index callbacks.
+func (s *Store) putScoped(ctx context.Context, src io.Reader, path string, ref contract.FileRef) error {
 	info, err := os.Lstat(path)
 	switch {
 	case err == nil && info.Mode().IsRegular():

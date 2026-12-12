@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 	"mycelium/v7/store"
 
 	"go.etcd.io/raft/v3"
@@ -64,11 +65,12 @@ func (r *replica) apply(e pb.Entry) error {
 }
 
 type network struct {
-	t     *testing.T
-	clock *contract.FakeClock
-	peers [6]*replica // IDs 1..3 vote, 4..5 learn
-	queue []packet
-	drop  func(packet) bool
+	t         *testing.T
+	decisions *files.DecisionStore
+	clock     *contract.FakeClock
+	peers     [6]*replica // IDs 1..3 vote, 4..5 learn
+	queue     []packet
+	drop      func(packet) bool
 }
 
 func cluster(t *testing.T) *network {
@@ -85,6 +87,10 @@ func newNetwork(t *testing.T, root string, source *store.DB, bootstrap store.Rep
 	var journal *store.Journal
 	if source != nil {
 		var err error
+		m.decisions, err = files.OpenDecisions(root, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
 		journal, err = source.StartJournal()
 		if err != nil {
 			t.Fatal(err)
@@ -126,6 +132,7 @@ func (m *network) start(id uint64) {
 	}
 	var err error
 	if r.queuePath != "" {
+		cfg.Decisions = m.decisions
 		r.node, err = OpenQueue(r.path, r.queuePath, cfg)
 	} else {
 		cfg.Applied, cfg.Apply = r.applied, r.apply

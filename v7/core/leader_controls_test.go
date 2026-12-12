@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	buildenv "mycelium/v7/env"
 	"mycelium/v7/store"
 )
 
@@ -133,6 +135,71 @@ func TestLeaderPolicyAndParity(t *testing.T) {
 		}
 		if list, err := drive(v, read); err != nil || len(list) != 0 {
 			t.Fatalf("approval replay undid removal: %v %v", list, err)
+		}
+	})
+}
+
+func TestLeaderExtensionMissingAsset(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t)
+		v := newVoters(t, e)
+		l := v.open(e.cfg)
+		before := l.applied
+		add := func(ctx context.Context) error {
+			_, err := l.AddExtension(ctx, contract.Extension{Name: "task", Version: "1", Assets: contract.FileManifest{"input": ref(1)}})
+			return err
+		}
+		if err := v.mutate("fresh", add); code(err) != contract.CodeArtifactUnknown ||
+			l.applied != before || len(l.q.exts) != 0 {
+			t.Fatalf("missing asset did not stop fresh registration: %v", err)
+		}
+		e.blobs.add(ref(1))
+		if err := v.mutate("fresh", add); err != nil || len(l.q.exts) != 1 {
+			t.Fatalf("registration after upload: %v", err)
+		}
+	})
+}
+
+func TestLeaderExtensionMaxLockfile(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t)
+		e.cfg.Register = buildenv.Register
+		v := newVoters(t, e)
+		l := v.open(e.cfg)
+		// The author accepts a 1 MiB lock. Registration also embeds it in
+		// the environment recipe, before the journal captures the row.
+		lock := bytes.Repeat([]byte(" "), 1<<20)
+		copy(lock, "version = 1\n")
+		ext := contract.Extension{Files: map[string][]byte{
+			"uv.lock":        lock,
+			"pyproject.toml": []byte("[project]\nname = 'demo'\n"),
+			"extension.yaml": []byte(`name: demo
+version: "1"
+purpose: Exercise a bundled lock
+variants:
+  - target: {os: linux, arch: amd64, platform: cpu}
+    environments:
+      run: {lock_file: uv.lock, python: "3.12"}
+    execution:
+      main: {command: [python], environment: run}
+`),
+		}}
+		add := func(ctx context.Context) error {
+			_, err := l.AddExtension(ctx, ext)
+			return err
+		}
+		if err := v.mutate("large", add); err != nil {
+			t.Fatalf("maximum lock registration: %v", err)
+		}
+		before := l.applied
+		l = v.failover(e.cfg)
+		if err := v.mutate("large", add); err != nil || l.applied != before {
+			t.Fatalf("lost registration receipt: %v", err)
+		}
+		got, err := drive(v, func() (contract.Extension, error) { return l.Extension(t.Context(), "demo@1") })
+		if err != nil || len(got.Variants) != 1 || !bytes.Equal(got.Files["uv.lock"], lock) ||
+			!bytes.Equal(got.Variants[0].Environments["run"].Files["uv.lock"], lock) {
+			t.Fatalf("lost lock bytes after election: %v", err)
 		}
 	})
 }

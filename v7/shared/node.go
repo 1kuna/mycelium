@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 	"mycelium/v7/store"
 
 	"go.etcd.io/raft/v3"
@@ -25,6 +26,8 @@ type Config struct {
 	Clock contract.Clock
 	Transport
 	LocalTimeout, CommitTimeout time.Duration
+	// OpenQueue requires the same durable decision namespace on all members.
+	Decisions *files.DecisionStore
 	// Applied is recovered from the state machine. Apply must persist the
 	// supplied index with its effects, including empty term barriers.
 	Applied uint64
@@ -65,11 +68,14 @@ func OpenQueue(path, queuePath string, cfg Config) (*Node, error) {
 	if cfg.Applied != 0 || cfg.Apply != nil {
 		return nil, errors.New("shared: queue supplies its own state machine")
 	}
+	if cfg.Decisions == nil {
+		return nil, errors.New("shared: queue needs a private decision store")
+	}
 	db, pos, err := store.OpenReplica(queuePath, cfg.ReplicaID, cfg.Clock)
 	if err != nil {
 		return nil, err
 	}
-	q := &queueState{DB: db}
+	q := &queueState{DB: db, decisions: cfg.Decisions}
 	cfg.Applied, cfg.Apply = pos.Index, q.apply
 	n, err := openNode(path, cfg, pos.Term)
 	if err != nil {
