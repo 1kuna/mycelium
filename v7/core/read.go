@@ -432,6 +432,9 @@ func (q *Queue) reason(j *store.Job) *contract.Reason {
 		return r
 	}
 	if r, ok := q.plan.Reasons[j.ID]; ok {
+		if detail := j.RetryReasons[r.Machine]; detail != "" && r.By != nil && r.By.Equal(j.EnvironmentHeadroomUntil[r.Machine]) {
+			r.Detail = detail
+		}
 		return &r
 	}
 	return nil

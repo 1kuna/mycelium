@@ -819,6 +819,12 @@ carries directives. There is no launch-authorization round trip:
    a typed cause. A job fault ends the job and sends one completion. An
    environment build failure without evidence of a job fault counts against
    the infrastructure retry budget and prefers another eligible machine.
+   A busy or unavailable launcher, launcher failure or supervisor failure
+   uses that same budget, even before the command starts. The affected
+   worker waits one minute before retrying that job. Disk and memory
+   headroom refusals during environment preparation or launch use the same
+   wait without spending a retry. Other eligible workers can take the job
+   immediately. A launch fault reported on exit follows the same rules.
    Other host refusals before launch inform the success estimate without
    spending that budget. For background builds, a preparation receipt binds
    the failure to the waiting jobs and lets the queue count it once across
