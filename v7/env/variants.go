@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"mycelium/v7/contract"
 )
@@ -284,9 +285,10 @@ func extensionRecipe(r contract.EnvironmentRecipe, x *contract.Extension, platfo
 	r = withExtensionFiles(r, x)
 	r.Platform = platform
 	r.NodeLayerTargets = npmNodeLayerTargets(r)
-	// Older registrations retain their stored keys. New launches must
-	// derive the current key for locked npm recipes.
-	if r.Key == "" || r.LockedNPM() {
+	// Registration hashes the entire build bundle. A read-only advice
+	// request carries that key and only the locks. Rehash legacy npm keys
+	// for the current cache format, as preparation does.
+	if r.Key == "" || r.LockedNPM() && !strings.HasPrefix(r.Key, npmCachePrefix) {
 		r.Key = RecipeKey(r)
 	}
 	if r.LockedWheels() {

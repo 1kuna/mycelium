@@ -23,9 +23,9 @@ Split independent items into `pieces:`, chain stages with `after:`, and submit a
 Check coverage before submitting:
 
 ```sh
-myce health                                                       # idle slot-hours per machine, and the changes that would admit waiting jobs
-myce portability --adapter .mycelium/adapter.yaml --entry NAME    # machine kinds this entry covers
-myce spec check --resolve --entry NAME .mycelium/adapter.yaml     # eligible targets; tools workers verify after submission
+myce health                              # idle capacity and how to use it
+myce portability --entry NAME            # coverage, including new local variants
+myce spec check --resolve --entry NAME   # eligible targets and tools still to verify
 myce spec check --smoke --entry NAME .mycelium/adapter.yaml -- python -c 'import app'
 ```
 
