@@ -1,0 +1,188 @@
+package shared
+
+import (
+	"bytes"
+	"errors"
+	"slices"
+	"time"
+
+	"mycelium/v7/contract"
+
+	"go.etcd.io/raft/v3"
+	pb "go.etcd.io/raft/v3/raftpb"
+)
+
+// Transport owns a single incarnation. Send enqueues without waiting for a
+// peer. Disconnect must concurrently suppress queued and future sends.
+type Transport interface {
+	Send(to uint64, data []byte)
+	Disconnect()
+}
+
+type Config struct {
+	Identity
+	Clock contract.Clock
+	Transport
+	LocalTimeout, CommitTimeout time.Duration
+	// Applied is recovered from the state machine. Apply must persist the
+	// supplied index with its effects, including empty term barriers.
+	Applied uint64
+	Apply   func(pb.Entry) error
+}
+
+var (
+	ErrUnavailable = errors.New("shared: no ready leader for that term")
+	ErrWithdrawn   = errors.New("shared: member withdrawn")
+)
+
+// Node has one owner for all Raft calls. The progress watchdog runs
+// independently and can disconnect even a blocked owner.
+type Node struct {
+	cfg         Config
+	raw         *raft.RawNode
+	log         *logStore
+	applied     uint64
+	appliedTerm uint64
+	progress    progress
+}
+
+func Open(path string, cfg Config) (*Node, error) {
+	if cfg.Apply == nil || cfg.Clock == nil || cfg.Transport == nil || cfg.LocalTimeout <= 0 || cfg.CommitTimeout <= 0 {
+		return nil, errors.New("shared: incomplete member configuration")
+	}
+	log, err := openLog(path, cfg.Identity)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Applied < Genesis || cfg.Applied > log.hard.Commit {
+		log.db.Close()
+		return nil, errors.New("shared: invalid applied index")
+	}
+	raw, err := raft.NewRawNode(&raft.Config{
+		ID: cfg.Member, Storage: log, Applied: cfg.Applied,
+		HeartbeatTick: 1, ElectionTick: 10, PreVote: true, CheckQuorum: true,
+		StepDownOnRemoval: true, DisableProposalForwarding: true, ReadOnlyOption: raft.ReadOnlySafe,
+		MaxSizePerMsg: 1 << 20, MaxInflightBytes: 4 << 20, MaxInflightMsgs: 16,
+		MaxCommittedSizePerReady: 4 << 20, MaxUncommittedEntriesSize: 4 << 20,
+	})
+	if err != nil {
+		log.db.Close()
+		return nil, err
+	}
+	n := &Node{cfg: cfg, raw: raw, log: log, applied: cfg.Applied}
+	n.progress.start(cfg)
+	if err := n.run(func() error { return nil }); err != nil {
+		n.Close()
+		return nil, err
+	}
+	return n, nil
+}
+
+func (n *Node) Close() error {
+	n.progress.withdraw()
+	return n.log.db.Close()
+}
+
+func (n *Node) Tick() error {
+	return n.run(func() error {
+		n.raw.Tick()
+		return nil
+	})
+}
+
+func (n *Node) Campaign() error { return n.run(n.raw.Campaign) }
+
+// Step receives a message from an authenticated peer of this cluster.
+// Proposals enter only through the local writer.
+func (n *Node) Step(from uint64, data []byte) error {
+	var m pb.Message
+	if err := m.Unmarshal(data); err != nil {
+		return err
+	}
+	conf := n.log.conf
+	if m.To != n.cfg.Member || m.From != from || from == m.To ||
+		!slices.Contains(conf.Voters, from) && !slices.Contains(conf.Learners, from) {
+		return errors.New("shared: invalid peer address")
+	}
+	switch m.Type {
+	case pb.MsgApp, pb.MsgAppResp, pb.MsgVote, pb.MsgVoteResp, pb.MsgPreVote, pb.MsgPreVoteResp, pb.MsgHeartbeat, pb.MsgHeartbeatResp:
+	default:
+		return errors.New("shared: unsupported peer message")
+	}
+	return n.run(func() error { return n.raw.Step(m) })
+}
+
+// LeaderTerm gates proposal admission on local apply of the new-term
+// barrier. It does not authorize reads or acknowledge outstanding proposals.
+func (n *Node) LeaderTerm() uint64 {
+	status := n.raw.BasicStatus()
+	if status.RaftState == raft.StateLeader && n.appliedTerm == status.Term && !n.progress.stopped() {
+		return status.Term
+	}
+	return 0
+}
+
+// Propose reports admission only. The outcome is known on committed apply.
+func (n *Node) Propose(term uint64, data []byte) error {
+	if term == 0 || term != n.LeaderTerm() || len(data) == 0 || n.log.last != n.log.hard.Commit {
+		return ErrUnavailable
+	}
+	return n.run(func() error { return n.raw.Propose(bytes.Clone(data)) })
+}
+
+func (n *Node) run(step func() error) error {
+	if err := n.progress.begin(); err != nil {
+		return err
+	}
+	defer n.progress.end()
+	if err := step(); err != nil {
+		return err
+	}
+	for n.raw.HasReady() {
+		rd := n.raw.Ready()
+		if err := n.handle(rd); err != nil {
+			n.progress.withdraw()
+			return err
+		}
+		n.raw.Advance(rd)
+	}
+	if n.progress.stopped() {
+		return ErrWithdrawn
+	}
+	return nil
+}
+
+func (n *Node) handle(rd raft.Ready) error {
+	if n.raw.BasicStatus().RaftState != raft.StateLeader {
+		n.progress.stepDown()
+	} else if len(rd.Entries) > 0 {
+		n.progress.proposed(rd.Entries[0].Index)
+	}
+	if err := n.log.persist(rd); err != nil {
+		return err
+	}
+	if n.progress.stopped() {
+		return ErrWithdrawn
+	}
+	n.progress.committed(n.log.hard.Commit)
+	for _, msg := range rd.Messages {
+		data, err := msg.Marshal()
+		if err != nil {
+			return err
+		}
+		n.cfg.Send(msg.To, data)
+	}
+	for _, entry := range rd.CommittedEntries {
+		if entry.Index != n.applied+1 || entry.Index > n.log.hard.Commit || entry.Type != pb.EntryNormal {
+			return errors.New("shared: invalid committed sequence")
+		}
+		if err := n.cfg.Apply(entry); err != nil {
+			return err
+		}
+		if n.progress.stopped() {
+			return ErrWithdrawn
+		}
+		n.applied, n.appliedTerm = entry.Index, entry.Term
+	}
+	return nil
+}
