@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """Select changed Go packages, plus canaries for the quick gate."""
 
+import json
+import os
 import pathlib
 import re
 import subprocess
 import sys
 
 
-def output(*args):
-    return subprocess.check_output(args, text=True).splitlines()
+def output(*args, env=None):
+    return subprocess.check_output(args, text=True, env=env).splitlines()
 
 
-def affected_packages(paths: set[str]) -> set[str]:
-    packages = set(output("go", "list", "-f", "{{.ImportPath}}", "./..."))
-    packages = {name.removeprefix("mycelium/") for name in packages}
+def affected_packages(paths: set[str], packages: set[str]) -> set[str]:
     changed = set()
     for path in paths:
         for directory in pathlib.PurePosixPath(path).parents:
@@ -29,14 +29,39 @@ def affected_packages(paths: set[str]) -> set[str]:
     return changed & packages
 
 
-def release_packages(version: str) -> list[str]:
-    """Compare the two actual trees, including both sides of a move."""
+def test_files(target):
+    env = dict(os.environ, GOOS=target, GOARCH="arm64", CGO_ENABLED="1" if target == "darwin" else "0")
+    template = '{{.ImportPath}} {{join .TestGoFiles " "}} {{join .XTestGoFiles " "}}'
+    packages = {}
+    for line in output("go", "list", "-f", template, "./...", env=env):
+        name, *files = line.split()
+        packages[name.removeprefix("mycelium/")] = set(files)
+    if not packages:
+        raise ValueError(f"go list reported no packages for {target}")
+    return packages
+
+
+def release_packages(version: str):
+    """Run common tests on the signer and Linux-specific tests on Linux."""
+    darwin, linux = test_files("darwin"), test_files("linux")
+    changed = set(darwin) | set(linux)
     commit = version.rpartition("-g")[2]
-    if not re.fullmatch("[0-9a-f]{7,40}", commit) or subprocess.run(
-            ["git", "cat-file", "-e", commit + "^{commit}"], capture_output=True).returncode:
-        return ["./..."]
-    paths = output("git", "diff", "--name-only", "--no-renames", commit, "HEAD")
-    return sorted("./" + package for package in affected_packages(set(paths)))
+    if re.fullmatch("[0-9a-f]{7,40}", commit) and subprocess.run(
+            ["git", "cat-file", "-e", commit + "^{commit}"], capture_output=True).returncode == 0:
+        paths = output("git", "diff", "--name-only", "--no-renames", commit, "HEAD")
+        changed = affected_packages(set(paths), changed)
+    selected = {"darwin": [], "linux": [], "no_tests": []}
+    for name in sorted(changed):
+        local, remote = darwin.get(name, set()), linux.get(name, set())
+        if local:
+            selected["darwin"].append("./" + name)
+        if remote - local:
+            selected["linux"].append("./" + name)
+        if not local and not remote:
+            if any(pathlib.Path(name).glob("*_test.go")):
+                raise ValueError(f"{name} has tests but none build on a release platform")
+            selected["no_tests"].append("./" + name)
+    return selected
 
 
 def select(base):
@@ -49,7 +74,8 @@ def select(base):
         "v7/plan": ".",
         "v7/scenario": "^(TestPlacement|TestRestart|TestScenarioWorker|TestWait|TestJobRepliesSatisfyPinnedSchemas)$",
     }
-    for package in affected_packages(paths):
+    packages = output("go", "list", "-f", "{{.ImportPath}}", "./...")
+    for package in affected_packages(paths, {name.removeprefix("mycelium/") for name in packages}):
         selection[package] = "."
     if any(path.startswith(("clients/python/", "skills/")) for path in paths):
         selection["@python-client"] = "."
@@ -58,8 +84,7 @@ def select(base):
 
 if __name__ == "__main__":
     if sys.argv[1] == "--release":
-        for package in release_packages(sys.argv[2]):
-            print(package)
+        print(json.dumps(release_packages(sys.argv[2])))
     else:
         for package, pattern in select(sys.argv[1]):
             print(f"{package}\t{pattern}")

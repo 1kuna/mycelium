@@ -47,11 +47,16 @@ export UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never UV_CACHE_DIR="$scratch/uv" PIXI_HO
 export GORACE=atexit_sleep_ms=0
 export PYTHONDONTWRITEBYTECODE=1
 
+# Require actual passing tests for each selected package, even when Go
+# exits successfully after skipping every test or finding no test files.
+release_tests() {
+  go test -json -count=1 -p=1 -vet=off "$@" | python3 scripts/gate-test-output.py "$@"
+}
 if [[ $mode == release ]]; then
   go vet ./...
   # Keep the non-race latency checks free of competing package suites.
   if (( $# )); then
-    go test -p=1 -vet=off "$@"
+    release_tests "$@"
   fi
   exit 0
 fi
@@ -112,6 +117,9 @@ else
     [[ -n $package ]] || continue
     if [[ $package == @python-client ]]; then
       step python-client python_tests
+    elif [[ $package == @release-linux ]]; then
+      [[ $(uname -s) == Linux && $pattern == ./* ]] || usage
+      step "release $pattern" release_tests "$pattern"
     else
       step "quick $package $pattern" go_tests -vet=off -run "$pattern" "./$package"
     fi

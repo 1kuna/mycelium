@@ -104,19 +104,36 @@ def status(cli, auth):
 
 
 def clean_commit() -> str:
-    if run('git', 'status', '--porcelain', '--', 'v7', 'skills', 'scripts', 'go.mod', 'go.sum').strip():
+    if run('git', 'status', '--porcelain').strip():
         raise ValueError('uncommitted release inputs; deploy a clean commit')
     return run('git', 'rev-parse', 'HEAD').strip()
 
 
 def check_release(previous: str, log: Path) -> list[str]:
-    packages = run(sys.executable, 'scripts/gate-related.py', '--release', previous).splitlines()
+    packages = json.loads(run(sys.executable, 'scripts/gate-related.py', '--release', previous))
     print(f'checking release (log: {log})', file=sys.stderr, flush=True)
-    with log.open('w') as out:
-        result = subprocess.run(['bash', 'scripts/gate.sh', 'release', *packages], stdout=out, stderr=subprocess.STDOUT)
-    if result.returncode:
-        raise ValueError(f'release checks failed (exit {result.returncode}), see {log}')
-    return packages
+    with log.open('w') as out, tempfile.TemporaryDirectory() as tmp:
+        def gate(target, *args):
+            print(f'{target}: {" ".join(packages[target])}', file=out, flush=True)
+            result = subprocess.run(['bash', 'scripts/gate.sh', *args], stdout=out, stderr=subprocess.STDOUT,
+                                    env=dict(os.environ, MYCE_GATE='native' if target == 'darwin' else 'linux'))
+            if result.returncode:
+                raise ValueError(f'release checks failed (exit {result.returncode}), see {log}')
+
+        for package in packages['no_tests']:
+            print(f'{package}: no test files on any platform', file=out, flush=True)
+        gate('darwin', 'release', *packages['darwin'])
+        if packages['linux']:
+            selection = Path(tmp) / 'release.tsv'
+            selection.write_text(''.join(f'@release-linux\t{package}\n' for package in packages['linux']))
+            gate('linux', 'quick', '--selection', str(selection))
+    return sorted(set(packages['darwin'] + packages['linux']))
+
+
+def fresh_workers(snapshot):
+    # An off worker can still check in. The compact state alone cannot
+    # distinguish that worker from one that has stopped reporting.
+    return {m['id'] for m in snapshot.get('machines') or [] if m.get('fresh') and not m.get('silent')}
 
 
 def convergence(cli, auth, version, expected, start, deadline):
@@ -131,7 +148,9 @@ def convergence(cli, auth, version, expected, start, deadline):
             now = round(time.monotonic() - start, 1)
             if queue_time is None:
                 queue_time = now
-            current = {m['id'] for m in final.get('hyphas') or [] if m.get('version') == version}
+            fresh = fresh_workers(final)
+            current = {m['id'] for m in final.get('hyphas') or []
+                       if m['id'] in fresh and m.get('version') == version and m.get('state') not in WAITING}
             for machine in current:
                 seen.setdefault(machine, now)
             if expected <= current:
@@ -139,6 +158,7 @@ def convergence(cli, auth, version, expected, start, deadline):
                 break
         time.sleep(POLL)
 
+    fresh = fresh_workers(final)
     machines = {m['id']: m for m in final.get('hyphas') or []}
     for name in sorted(expected - machines.keys()):
         machines[name] = {'state': 'missing'}
@@ -146,7 +166,7 @@ def convergence(cli, auth, version, expected, start, deadline):
         'all_converged': complete,
         'queue': {'version': final.get('queue_release'), 'converged_s': queue_time},
         'machines': [{'machine': name, 'version': m.get('version', ''), 'state': m.get('state', ''),
-                      'converged_s': seen.get(name)} for name, m in machines.items()],
+                      'fresh': name in fresh, 'converged_s': seen.get(name)} for name, m in machines.items()],
     }
 
 
@@ -191,7 +211,9 @@ def deploy(cfg, timeout):
         before = status(cli, auth)
         if before is None or before.get('queue_release') != previous:
             raise ValueError('queue release changed or unreadable before approval')
-        expected = {m['id'] for m in before.get('hyphas') or [] if m.get('state') not in WAITING}
+        if before.get('hyphas') and not before.get('machines'):
+            raise ValueError('queue omitted machine freshness before approval')
+        expected = fresh_workers(before)
         approve = [cli, 'release', 'approve', '--release-manifest', str(out / 'release.json'),
                    '--release-key', str(out / 'public.pem'), '--release-url',
                    cfg['publisher_url'].rstrip('/') + '/' + version, *auth]
@@ -206,7 +228,7 @@ def deploy(cfg, timeout):
                        log=str(log), total_s=round(time.monotonic() - start, 1))
         print(f"queue {receipt['queue']['version']} at {receipt['queue']['converged_s']} s", file=sys.stderr)
         for m in receipt['machines']:
-            when = f"at {m['converged_s']} s" if m['version'] == version and m['converged_s'] is not None else f"not converged ({m['state']})"
+            when = f"at {m['converged_s']} s" if m['fresh'] and m['version'] == version and m['converged_s'] is not None else f"not converged ({m['state']})"
             print(f"{m['machine']} {m['version']} {when}", file=sys.stderr)
         print(f"deployed {version} to {'every machine' if receipt['all_converged'] else 'part of the fleet'} "
               f"in {receipt['total_s']} s", file=sys.stderr, flush=True)

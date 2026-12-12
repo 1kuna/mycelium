@@ -43,16 +43,31 @@ class SelectorTests(unittest.TestCase):
 
     def test_release_includes_embedded_inputs_and_drops_removed_packages(self):
         paths = ["skills/mycelium/SKILL.md", "v7/removed/old.go", "v7/api/routes.go"]
-        packages = ["mycelium/skills", "mycelium/v7/cli", "mycelium/v7/api", "mycelium/v7/plan"]
-        with patch.object(selector.subprocess, "run") as git, patch.object(selector, "output", side_effect=[paths, packages]):
+        packages = ["mycelium/" + name + " fixture_test.go" for name in ("skills", "v7/cli", "v7/api", "v7/plan")]
+        with patch.object(selector.subprocess, "run") as git, patch.object(selector, "output", side_effect=[packages, packages, paths]):
             git.return_value.returncode = 0
-            self.assertEqual(selector.release_packages("v7.0.1-g123456789"), ["./skills", "./v7/api", "./v7/cli"])
+            selected = selector.release_packages("v7.0.1-g123456789")
+            self.assertEqual(selected["darwin"], ["./skills", "./v7/api", "./v7/cli"])
+            self.assertEqual(selected["linux"], [])
 
-    def test_missing_release_commit_requires_all_packages(self):
-        self.assertEqual(selector.release_packages("unknown"), ["./..."])
-        with patch.object(selector.subprocess, "run") as git:
-            git.return_value.returncode = 1
-            self.assertEqual(selector.release_packages("v7.0.1-g123456789"), ["./..."])
+    def test_release_routes_linux_tests_and_lists_truly_testless_packages(self):
+        common = ["mycelium/v7/localfs", "mycelium/v7/winaccount", "mycelium/v7/contract/pinned"]
+        darwin = common + ["mycelium/v7/wsl", "mycelium/v7/runtime runtime_test.go"]
+        linux = common + ["mycelium/v7/wsl server_linux_test.go", "mycelium/v7/runtime runtime_test.go env_linux_test.go"]
+        for version in ("unknown", "v7.0.1-g123456789"):
+            with patch.object(selector.subprocess, "run") as git, patch.object(
+                    selector, "output", side_effect=[darwin, linux, ["go.mod"]]) as calls:
+                git.return_value.returncode = 0
+                selected = selector.release_packages(version)
+                self.assertEqual([c.kwargs["env"]["GOOS"] for c in calls.call_args_list[:2]], ["darwin", "linux"])
+                self.assertEqual(selected["darwin"], ["./v7/runtime"])
+                self.assertEqual(selected["linux"], ["./v7/runtime", "./v7/wsl"])
+                self.assertEqual(selected["no_tests"], ["./v7/contract/pinned", "./v7/localfs", "./v7/winaccount"])
+
+    def test_release_refuses_unrunnable_test_files(self):
+        with patch.object(selector, "test_files", return_value={"v7/wsl": set()}):
+            with self.assertRaisesRegex(ValueError, "v7/wsl has tests"):
+                selector.release_packages("unknown")
 
 
 if __name__ == "__main__":

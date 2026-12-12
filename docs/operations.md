@@ -267,10 +267,13 @@ Running attempts keep running. The command performs these steps in order.
    `io.github.1kuna.mycelium`. It uses `MYCE_DEVELOPER_ID`, or else this Mac's
    Developer ID Application identity in the keychain, and never prints either.
 3. Runs `go vet ./...` and tests the Go packages affected since the running
-   queue release. This includes embedded skills and schemas. A module change
-   or unknown base runs all Go packages. The command stops before publication
-   on failure, prints the test log path and exits 1. It also stops if the
-   checkout or running release changes during the checks.
+   queue release, including embedded skills and schemas. A module change or
+   unknown base selects every package. The signing Mac runs native tests.
+   Packages with Linux-specific tests also run through the Linux fleet gate.
+   The test log lists packages with no test files. Each selected package
+   with tests must pass with at least one passing test on each selected
+   platform. Missing results, an all-skipped package, a failed check or a
+   change of checkout or running release stops publication.
 4. Publishes over one SSH round trip. The artifacts go into a private folder on
    the publisher, the publisher signs the manifest with its own key (the key
    never leaves it), and the folder moves into place under the version.
@@ -281,7 +284,8 @@ Running attempts keep running. The command performs these steps in order.
    name it in check-in replies. Each worker then upgrades at its next check-in,
    1 to 5 s later, and re-executes in place, adopting its running attempts.
 6. Reads `myce status` every 0.5 s until one snapshot shows the queue and every
-   machine that was checking in at approval running the release. The receipt
+   machine that was checking in at approval running the release with a fresh
+   check-in. The receipt
    lists each machine's final version and the time in seconds from the start
    to its first observation on the new version. The receipt is
    kept with the test log in `~/.local/state/mycelium/deploys/VERSION/`.
