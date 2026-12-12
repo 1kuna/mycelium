@@ -187,6 +187,28 @@ func TestPublicFrozenRequirementsShareAnImage(t *testing.T) {
 	}
 }
 
+func TestPipCompileRequirements(t *testing.T) {
+	data, err := os.ReadFile("testdata/pip-compile/requirements.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, lock := range []string{string(data), "\uFEFF" + strings.ReplaceAll(string(data), "\n", "\r\n")} {
+		r := pythonRequirements(lock)
+		variants, err := Variants(contract.Spec{WorkerData: contract.WorkerDataEphemeral,
+			Environment: contract.Environment{LockFile: r.LockFile, Python: r.Python, Files: r.Files}}, nil)
+		if err != nil {
+			t.Fatalf("submit preflight rejected pip-compile output: %v", err)
+		}
+		r = *variants[0].Environment
+		if reason := publicWheelFinding(r); reason != "" {
+			t.Fatalf("wheel resolution rejected pip-compile output: %s", reason)
+		}
+		if !r.PublicPackages || r.ImageKey == "" {
+			t.Fatal("pip-compile pins must qualify for public reuse")
+		}
+	}
+}
+
 func TestUnfrozenRequirementsCannotSelectRetainedImage(t *testing.T) {
 	for _, line := range []string{"example>=1", "example==1", "example @ https://example.invalid/example-1.tar.gz", "example @ git+https://example.invalid/example@main"} {
 		if key := isolatedImageKey(pythonRequirements(line+"\n"), "project-a"); key != "" {
@@ -238,6 +260,11 @@ func TestPythonLocksRefuseJobPaths(t *testing.T) {
 		name, contents string
 	}{
 		{"requirements.txt", "fixture @ file:///job/source\n"},
+		{"requirements.txt", "# comment \\\n-r job/requirements.txt\n"},
+		{"requirements.txt", "fixture @ \\\n    file:///job/source\n"},
+		{"requirements.txt", "fixture @ \\\r\n    ../job/archive.tar.gz\n"},
+		{"requirements.txt", "fixture @ \\\n    job/archive.tar.gz\n"},
+		{"requirements.txt", "--requirement \\\n    job/requirements.txt\n"},
 		{"requirements.txt", "-r../job/requirements.txt\n"},
 		{"requirements.txt", "../job/archive.tar.gz\n"},
 		{"requirements.txt", "fixture @ git+file:///job/repo@main\n"},

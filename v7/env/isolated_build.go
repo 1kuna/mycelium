@@ -46,17 +46,16 @@ var localRequirement = regexp.MustCompile(`(?i)(?:(?:^|[\s=@])(?:[.]{0,2}[/\\]|~
 var requirementDirective = regexp.MustCompile(`^(?:-[rcef]|--(?:requirement|constraint|editable|find-links)(?:\s|=|$))`)
 var sourceArchiveHash = regexp.MustCompile(`(?i)^sha256:[a-f0-9]{64}$`)
 var requirementsDirect = regexp.MustCompile(`^(?:[a-zA-Z0-9][a-zA-Z0-9._-]*(?:\[[a-zA-Z0-9,._-]+\])?\s*@\s*)?(\S+?)(?:\s*;[^@/\\]*?)?((?:\s+--hash=sha256:[a-fA-F0-9]{64})*)$`)
-var requirementComment = regexp.MustCompile(`(^|\s+)#.*$`)
 var pythonPackageSeparators = regexp.MustCompile(`[-_.]+`)
 
 func localLockSource(r contract.EnvironmentRecipe) bool {
-	for _, line := range strings.Split(string(r.Files["requirements.txt"]), "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "#") {
-			continue
-		}
+	for line := range requirementLines(string(r.Files["requirements.txt"])) {
 		if localRequirement.MatchString(line) || requirementDirective.MatchString(line) {
 			return true
+		}
+		// A relative source may follow "name @" on the next physical line.
+		if name, source, ok := strings.Cut(line, "@"); ok && !strings.Contains(name, "://") {
+			line = source
 		}
 		if fields := strings.Fields(line); len(fields) > 0 && !strings.HasPrefix(fields[0], "-") &&
 			strings.ContainsAny(fields[0], "/\\") && !strings.Contains(fields[0], "://") {
@@ -110,12 +109,7 @@ func imageRecipeScope(r contract.EnvironmentRecipe) (public bool, err error) {
 }
 
 func frozenRequirements(requirements string) bool {
-	lines := strings.NewReplacer("\\\r\n", " ", "\\\n", " ").Replace(strings.TrimPrefix(requirements, "\uFEFF"))
-	for line := range strings.SplitSeq(lines, "\n") {
-		line = strings.TrimSpace(requirementComment.ReplaceAllString(line, ""))
-		if line == "" {
-			continue
-		}
+	for line := range requirementLines(requirements) {
 		if line[0] == '-' {
 			at := strings.IndexAny(line, " =\t")
 			if at < 0 {
