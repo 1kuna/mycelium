@@ -633,11 +633,28 @@ func TestCheckCatchesBrokenPlans(t *testing.T) {
 func TestInteractiveHostLendsOnlyItsSlice(t *testing.T) {
 	m := node("shared", 16, 64)
 	m.Role, m.Inventory.Role, m.Inventory.SliceCores = "interactive", "interactive", 3
-	if s := startOf(planChecked(t, snapshot([]contract.MachineView{m}, cpuJob("big", 4, 2))), "big"); s != nil {
-		t.Fatalf("start %+v beyond the 3-core slice", s)
+	big := cpuJob("big", 4, 2)
+	p := planChecked(t, snapshot([]contract.MachineView{m}, big))
+	if r := p.Reasons[big.ID]; len(p.Starts) != 0 || r.Code != contract.ReasonCantRunAnywhere || !strings.Contains(r.Detail, "cores") {
+		t.Fatalf("a 4-core job cannot fit a 3-core slice: %+v", p)
 	}
 	if s := startOf(planChecked(t, snapshot([]contract.MachineView{m}, cpuJob("small", 2, 2))), "small"); s == nil {
 		t.Fatal("a job within the slice did not start")
+	}
+	busy := cpuJob("busy", 1, 2)
+	run(&m, &busy, t0.Add(-time.Minute))
+	within := cpuJob("within", 3, 2)
+	p = planChecked(t, snapshot([]contract.MachineView{m}, busy, within))
+	if r := p.Reasons[within.ID]; len(p.Starts) != 0 || r.Code != contract.ReasonWaitingForRoom {
+		t.Fatalf("a job that fits the full slice should wait for release: %+v", p)
+	}
+	// An admitted job can outgrow the slice as its actual use is learned.
+	within.Estimates = map[contract.RouteKey]contract.Estimate{
+		{Machine: m.ID}: {Cores: 3.5, PeakHost: 2 * gb},
+	}
+	p = planChecked(t, snapshot([]contract.MachineView{m}, busy, within))
+	if r := p.Reasons[within.ID]; r.Code != contract.ReasonCantRunAnywhere {
+		t.Fatalf("releasing the busy core cannot supply 3.5 cores: %+v", r)
 	}
 }
 

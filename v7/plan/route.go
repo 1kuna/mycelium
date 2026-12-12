@@ -177,7 +177,7 @@ func (p *pass) variantNow(j *job, vi int, m *machine, v *contract.Variant, e con
 		}
 	case r.guestRAM != "" && m.pools[r.guestRAM] != nil && r.host > m.pools[r.guestRAM].ceil:
 		r.ruled = "too little guest memory for its expected peak"
-	case r.cores > float64(m.v.Inventory.LogicalCPUs):
+	case r.cores > cpuCapacity(m.v):
 		r.ruled = "too few cores"
 	case r.scratch > m.diskCeil:
 		r.ruled = "too little disk above the floor"
@@ -514,10 +514,6 @@ func StaticFit(j *contract.JobView, v *contract.Variant, mv *contract.MachineVie
 			ram = min(ram, pool.CapacityBytes-min(pool.CapacityBytes, pool.ReserveBytes))
 		}
 	}
-	cores := float64(mv.Inventory.LogicalCPUs)
-	if mv.Role == "interactive" && mv.Inventory.SliceCores > 0 {
-		cores = min(cores, mv.Inventory.SliceCores)
-	}
 	var findings []string
 	if host > ram {
 		scope := "RAM"
@@ -527,7 +523,7 @@ func StaticFit(j *contract.JobView, v *contract.Variant, mv *contract.MachineVie
 		findings = append(findings, fmt.Sprintf("needs %s %s, exceeds %s after reserve; lower the declared memory or add a larger target",
 			gib(clampBytes(host)), scope, gib(clampBytes(ram))))
 	}
-	if float64(max(v.MinCPUCores, v.CPUCores)) > cores {
+	if float64(max(v.MinCPUCores, v.CPUCores)) > cpuCapacity(mv) {
 		findings = append(findings, "too few cores")
 	}
 	if slices.ContainsFunc(mv.Sample.Disk, func(vol contract.DiskVolume) bool {
