@@ -26,8 +26,8 @@ func OpenSeed(path string) (*DB, error) {
 
 // BackupSeed takes an online backup on the reader pool without holding the
 // writer. Publish only a marked, self-contained file, never over an old root.
-// Persist the returned pin with this copy. Each backup gets a fresh ID so
-// a delayed acknowledgement or cleanup can never move a replacement pin.
+// The published file contains its own fresh pin, so recovery never depends
+// on the caller recording the return value after ownership has passed.
 func (j *Journal) BackupSeed(ctx context.Context, path string) (string, error) {
 	return j.backupSeed(ctx, path, os.Link)
 }
@@ -134,6 +134,14 @@ func (d *DB) copySeed(ctx context.Context, id, path string, afterStep func() err
 	if _, err := copy.ExecContext(ctx, "DELETE FROM migration_journal; DELETE FROM migration_pins"); err != nil {
 		return err
 	}
+	// This table belongs only to the staged copy. Commit it in the main
+	// file before the link makes the seed visible to the next coordinator.
+	if _, err := copy.ExecContext(ctx, "CREATE TABLE seed_pin(singleton INTEGER PRIMARY KEY CHECK(singleton=1), pin TEXT NOT NULL CHECK(pin<>''))"); err != nil {
+		return err
+	}
+	if _, err := copy.ExecContext(ctx, "INSERT INTO seed_pin VALUES(1,?)", id); err != nil {
+		return err
+	}
 	if _, err := copy.ExecContext(ctx, fmt.Sprintf("PRAGMA application_id=%d", seedAppID)); err != nil {
 		return err
 	}
@@ -141,4 +149,21 @@ func (d *DB) copySeed(ctx context.Context, id, path string, afterStep func() err
 		return err
 	}
 	return d.movePin(id, &base)
+}
+
+// SeedPin recovers a published seed's replay identity after a lost reply.
+// Its source may since have expired the pin, in which case replay must fail.
+func SeedPin(path string) (string, error) {
+	path, err := sqlitePath(path)
+	if err != nil {
+		return "", err
+	}
+	seed, err := sql.Open("sqlite", sqliteDSN(path, "mode=ro&_pragma=query_only(1)"))
+	if err != nil {
+		return "", err
+	}
+	var pin string
+	err = seed.QueryRow(`SELECT pin FROM seed_pin WHERE singleton=1
+		AND (SELECT application_id FROM pragma_application_id)=?`, seedAppID).Scan(&pin)
+	return pin, errors.Join(err, seed.Close())
 }

@@ -66,6 +66,9 @@ func BindReplica(path string, id ReplicaID) error {
 	if err := d.checkBase(tx); err != nil {
 		return err
 	}
+	if _, err := tx.Exec("DROP TABLE IF EXISTS seed_pin"); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`CREATE TABLE raft_applied(
 		id INTEGER PRIMARY KEY CHECK(id=1), cluster TEXT NOT NULL, member TEXT NOT NULL,
 		generation TEXT NOT NULL, manifest BLOB NOT NULL, sealed_seq INTEGER NOT NULL,

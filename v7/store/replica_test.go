@@ -80,6 +80,10 @@ func TestReplicaFenceAndOrdering(t *testing.T) {
 		t.Fatalf("opened at %+v: %v", pos, err)
 	}
 	defer d.Close()
+	var pinTable bool
+	if err := d.r.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='seed_pin')").Scan(&pinTable); err != nil || pinTable {
+		t.Fatalf("bound replica retained seed metadata: %v", err)
+	}
 	write := prepare(t, d, "op", func(tx *Tx) error { return tx.Put(Settings, "fact", true) })
 	for _, handle := range []*DB{stale, d} {
 		if _, err := handle.ApplyBatch(write); err == nil {

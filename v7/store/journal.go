@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
 
 	"mycelium/v7/localfs"
 )
@@ -50,11 +49,11 @@ type Journal struct {
 
 var errJournalOwner = errors.New("store: migration journal ownership conflict")
 
-// StartJournal loads the coordinator's durable inventory under exclusive
-// ownership, after the previous owner's copies have drained. A nil loader is
-// valid only with no pins to reconcile. Missing or expired copies must reseed.
-// The loader must not call back into migration operations.
-func (d *DB) StartJournal(load func() ([]string, error)) (*Journal, error) {
+// StartJournal calls listSeeds under exclusive ownership after the previous
+// owner's copies have drained. It must list all published, unbound seed paths
+// and exclude staging directories. A nil list function is valid only with no
+// pins to reconcile. It must not call back into migration operations.
+func (d *DB) StartJournal(listSeeds func() ([]string, error)) (*Journal, error) {
 	if d.role != standalone {
 		return nil, errSeed
 	}
@@ -92,15 +91,24 @@ func (d *DB) StartJournal(load func() ([]string, error)) (*Journal, error) {
 		return nil, err
 	}
 	if len(pins) > 0 {
-		if load == nil {
+		if listSeeds == nil {
 			return nil, errors.New("store: existing seeds require reconciliation")
 		}
-		saved, err := load()
+		paths, err := listSeeds()
 		if err != nil {
 			return nil, err
 		}
+		// Verify the entire inventory before releasing even one orphan.
+		saved := make(map[string]bool, len(paths))
+		for _, path := range paths {
+			id, err := SeedPin(path)
+			if err != nil {
+				return nil, fmt.Errorf("store: read published seed pin: %w", err)
+			}
+			saved[id] = true
+		}
 		for _, id := range pins {
-			if !slices.Contains(saved, id) {
+			if !saved[id] {
 				if err := d.movePin(id, nil); err != nil && !errors.Is(err, sql.ErrNoRows) {
 					return nil, err
 				}
