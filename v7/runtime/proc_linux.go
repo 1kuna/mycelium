@@ -55,7 +55,8 @@ func procTable() ([]procInfo, error) {
 		}
 		ppid, _ := strconv.Atoi(f[1])
 		sid, _ := strconv.Atoi(f[3])
-		out = append(out, procInfo{pid: pid, ppid: ppid, sid: sid, birth: f[19], zombie: f[0] == "Z" || f[0] == "X"})
+		out = append(out, procInfo{pid: pid, ppid: ppid, sid: sid, birth: f[19],
+			zombie: f[0] == "Z" || f[0] == "X", stopped: f[0] == "T"})
 	}
 	return out, nil
 }

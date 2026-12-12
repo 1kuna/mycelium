@@ -225,3 +225,30 @@ func TestWorkerSliceKeepsResolvedPaths(t *testing.T) {
 		}
 	}
 }
+
+// /proc lists PIDs before reading their state. A child can fork after the
+// listing and already be a zombie when read. Its child can repeat that race.
+func TestStoppedSubreaperWaitsForInFlightForks(t *testing.T) {
+	g := newSessionGroup(1, nil)
+	table := []procInfo{{pid: 1, sid: 1, birth: "a"}}
+	check := func(want bool) {
+		t.Helper()
+		previous := g.reaper
+		pids := g.liveMembers(table)
+		if got := g.leaderAlone(pids, previous); got != want {
+			t.Fatalf("release supervisor = %v, want %v for %+v", got, want, table)
+		}
+	}
+	check(false)
+	table[0].stopped = true
+	check(false)
+	table = append(table, procInfo{pid: 2, ppid: 1, sid: 2, birth: "b", zombie: true})
+	check(false)
+	table = append(table, procInfo{pid: 3, ppid: 1, sid: 3, birth: "c", zombie: true})
+	check(false)
+	table = append(table, procInfo{pid: 4, ppid: 1, sid: 4, birth: "d"})
+	check(false)
+	table[3].zombie = true
+	check(false)
+	check(true)
+}
