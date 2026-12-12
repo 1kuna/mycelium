@@ -250,6 +250,7 @@ type DependencyState struct {
 // by piece name, naming the child job and attempt whose result the parent
 // took. Consumers gather each piece's outputs through it.
 type FanOutState struct {
+	Replicas bool                   `json:"replicas,omitempty"`
 	Next     int                    `json:"next"`
 	Children []string               `json:"children"`
 	Results  map[string]PieceResult `json:"results,omitempty"`

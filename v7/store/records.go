@@ -22,8 +22,7 @@ type Job struct {
 	WaitingSince time.Time         `json:"waiting_since"`
 	Front        int               `json:"front,omitempty"`
 	Fingerprint  string            `json:"fingerprint,omitempty"`
-	Notify       string            `json:"notify,omitempty"`   // completion target (--notify)
-	Replicas     bool              `json:"replicas,omitempty"` // immediate interactive fan-out parent
+	Notify       string            `json:"notify,omitempty"` // completion target (--notify)
 
 	Attempt         int       `json:"attempt"`                // current attempt
 	LastGranted     int       `json:"last_granted,omitempty"` // previous high-water if custody returned to an earlier attempt

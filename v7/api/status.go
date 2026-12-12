@@ -22,8 +22,10 @@ import (
 // one sentence with its next action in Detail ("SENTENCE; next: ACTION").
 func Status(v contract.View, local *contract.CompactLocal) contract.CompactStatus {
 	out := contract.CompactStatus{Now: v.At, Counts: map[string]int{}, Numbers: numbers(v), Alerts: Alerts(v), Local: local}
-	out.Replicas = v.Plan.Replicas
 	for _, j := range v.Jobs {
+		if j.FanOut != nil && j.FanOut.Replicas {
+			out.Replicas = append(out.Replicas, replicaStatus(v, j)...)
+		}
 		switch {
 		case j.State == contract.StatePaused:
 			out.Paused = append(out.Paused, compactJob(v, j))
@@ -54,7 +56,51 @@ func Status(v contract.View, local *contract.CompactLocal) contract.CompactStatu
 	}
 	sortJobs(out.Jobs)
 	sortJobs(out.Paused)
+	slices.SortFunc(out.Replicas, func(a, b contract.ReplicaDevice) int {
+		return cmp.Or(cmp.Compare(a.Parent, b.Parent), cmp.Compare(a.Machine, b.Machine), cmp.Compare(a.Device, b.Device))
+	})
 	out.Detail = headline(v, out)
+	return out
+}
+
+// A grant or release can commit between planning and this read. Count only
+// the reservations in this view, including attempts awaiting exact release.
+func replicaStatus(v contract.View, parent contract.Job) []contract.ReplicaDevice {
+	rows := map[contract.ReplicaLocation]contract.ReplicaDevice{}
+	for _, m := range v.Machines {
+		key := contract.ReplicaLocation{Parent: parent.ID, Machine: m.ID}
+		if !parent.State.Terminal() {
+			for _, d := range m.Inventory.Devices {
+				key.Device = d.ID
+				rows[key] = contract.ReplicaDevice{Reason: cmp.Or(v.Plan.ReplicaReasons[key], "awaiting placement update")}
+			}
+		}
+		for _, a := range m.Running {
+			if !slices.Contains(parent.FanOut.Children, a.Ref.Job) {
+				continue
+			}
+			for _, device := range a.Devices {
+				key.Device = device
+				row := rows[key]
+				row.Reason = ""
+				switch {
+				case a.Stopping || a.Exited:
+					row.Draining++
+				case a.Launching:
+					row.Starting++
+				default:
+					row.Running++
+				}
+				rows[key] = row
+			}
+		}
+	}
+	out := make([]contract.ReplicaDevice, 0, len(rows))
+	for key, row := range rows {
+		row.Parent, row.Name = parent.ID, cmp.Or(parent.Spec.Name, parent.ID)
+		row.Machine, row.Device = key.Machine, key.Device
+		out = append(out, row)
+	}
 	return out
 }
 

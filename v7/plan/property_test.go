@@ -243,6 +243,23 @@ func TestYieldFencePassCost(t *testing.T) {
 func TestPassSpeed(t *testing.T) {
 	r := rand.New(rand.NewPCG(1, 1))
 	s := randomSnapshot(r, 12, 640)
+	t.Run("ordinary", func(t *testing.T) { checkPassSpeed(t, s) })
+	t.Run("replica sets", func(t *testing.T) {
+		for i := range 20 {
+			j := cardJob(fmt.Sprintf("replica%d", i), cardPlatforms[i/2%2], 1, 1, 4, 16)
+			j.Class, j.Group, j.Replica = "interactive", fmt.Sprintf("set%d", i/2), true
+			j.Variants[0].Shardable = true
+			s.Jobs = append(s.Jobs, j)
+		}
+		if len(New().Plan(s).ReplicaReasons) == 0 {
+			t.Fatal("no replica devices measured")
+		}
+		checkPassSpeed(t, s)
+	})
+}
+
+func checkPassSpeed(t *testing.T, s contract.Snapshot) {
+	t.Helper()
 	queued := 0
 	for _, j := range s.Jobs {
 		if j.State == contract.StateQueued {

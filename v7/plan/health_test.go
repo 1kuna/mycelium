@@ -72,6 +72,23 @@ func TestCapacityAdviceRequiresRoomNow(t *testing.T) {
 	}
 }
 
+func TestReplicaRoomUsesWholeShardSet(t *testing.T) {
+	m := node("gpu", 8, 64, card{"xpu:0", "xpu", 24}, card{"xpu:1", "xpu", 24})
+	j := cardJob("replica", "xpu", 1, 1, 4, 40)
+	j.Class, j.Group, j.Replica = "interactive", "set", true
+	j.Variants[0].Shardable = true
+	// The copy is on another machine. Both empty cards here can host it together.
+	other := node("other", 8, 64, card{"xpu:0", "xpu", 48})
+	run(&other, &j, t0.Add(-time.Minute), "xpu:0")
+	p := planChecked(t, snapshot([]contract.MachineView{other, m}, j))
+	for _, d := range m.Inventory.Devices {
+		key := contract.ReplicaLocation{Parent: j.Group, Machine: m.ID, Device: d.ID}
+		if got := p.ReplicaReasons[key]; got != "available after placement" {
+			t.Errorf("shard on %s: %q", d.ID, got)
+		}
+	}
+}
+
 func TestShardedOpportunitiesRespectFences(t *testing.T) {
 	m := node("gpu", 8, 64, card{"xpu:0", "xpu", 16}, card{"xpu:1", "xpu", 16}, card{"xpu:2", "xpu", 16})
 	j := cardJob("port", "cuda", 1, 1, 4, 24)

@@ -11,8 +11,10 @@ During an [interactive replica set](services.md#immediate-replica-admission),
 `myce status` shows the service name, parent ID and process counts on each
 device. `starting` includes sidecar loading. `running` counts started main
 commands. `draining` keeps a stopping grant visible through release. Empty
-devices show their placement constraint or spare capacity. The last plan's
-rows are in `myce status --json` under `replicas`. Check the service itself
+devices show their placement constraint or spare capacity. Counts reflect
+current grants. After a placement change, empty devices show `awaiting
+placement update` until the next plan commits. Read the same rows in
+`myce status --json` under `replicas`. Check the service itself
 for connected request capacity.
 
 - The first two lines summarize the fleet. The first is the state (`ok` or `attention`),

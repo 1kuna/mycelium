@@ -645,7 +645,7 @@ type JobView struct {
 	Inputs          []string // input cache keys (InputKeys): the warm-cache tie
 	Group           string   // fan-out parent: its pieces share GroupLimit
 	GroupLimit      int      // the parent's max_concurrency, 0 = none
-	ReplicaName     string   // service name for members of a replica set
+	Replica         bool     // member of an immediate replica set
 	Allowed         []string // project and job allow-lists, intersected; nil = any
 	Excluded        []string
 	PinHost         string
@@ -726,9 +726,15 @@ func (p Policy) tierIndex(project, class string) int {
 // SharesDevice applies the same exclusivity rule at grant and launch.
 func SharesDevice(heldWhole, wantedWhole bool) bool { return !heldWhole && !wantedWhole }
 
+// ReplicaLocation identifies one device in one replica set's placement.
+type ReplicaLocation struct {
+	Parent, Machine, Device string
+}
+
 // Plan is the planner's whole answer for one snapshot.
 type Plan struct {
-	Replicas []ReplicaDevice
+	ReplicaReasons map[ReplicaLocation]string `json:"-"`
+
 	At       time.Time
 	Starts   []Start
 	Stops    []Stop

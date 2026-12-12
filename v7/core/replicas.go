@@ -9,6 +9,13 @@ import (
 	"mycelium/v7/store"
 )
 
+// The replay fingerprint records which endpoint created the parent.
+const replicaPrefix = "replicas:"
+
+func replicaSet(j *store.Job) bool {
+	return strings.HasPrefix(j.Fingerprint, replicaPrefix)
+}
+
 func validateReplicas(s contract.Spec, preflight error) error {
 	if preflight != nil {
 		return preflight
@@ -41,7 +48,6 @@ func noRoom(available int, why string) error {
 func (q *Queue) grantReplicas(w *txn, jobs []*store.Job, variants []contract.Variant) error {
 	s := q.snapshot()
 	parent := jobs[0]
-	parent.Replicas = true
 	for _, child := range jobs[1:] {
 		v := q.jobView(child, nil)
 		v.Variants = variants
