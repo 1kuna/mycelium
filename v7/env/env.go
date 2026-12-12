@@ -670,28 +670,52 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 	return act, nil
 }
 
-// measuredBytes is the size this key last built to, kept after eviction so
-// the sweep frees enough before a rebuild.
 func (c *Cache) measuredBytes(key string) uint64 {
+	return c.measuredSizes()[key]
+}
+
+// IsolatedStaging reports measurements for needed image keys, even after eviction.
+func (c *Cache) IsolatedStaging(needed map[string]string) map[string]uint64 {
+	out := map[string]uint64{}
+	if len(needed) == 0 {
+		return out
+	}
+	for _, cache := range []*Cache{c.public, c.project} {
+		if cache == nil {
+			continue
+		}
+		for key, bytes := range cache.measuredSizes() {
+			if _, ok := needed[key]; ok {
+				out[key] = bytes
+			}
+		}
+	}
+	return out
+}
+
+// Sizes survive eviction. Ordinary builds record installed bytes and
+// isolated builds record the per-copy budget observed during preparation.
+func (c *Cache) measuredSizes() map[string]uint64 {
 	var sizes map[string]uint64
 	if b, err := os.ReadFile(filepath.Join(c.root, "sizes.json")); err == nil {
 		_ = json.Unmarshal(b, &sizes)
 	}
-	return sizes[key]
+	return sizes
 }
 
-func (c *Cache) recordBytes(key string, n uint64) {
+func (c *Cache) recordBytes(key string, n uint64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	sizes := map[string]uint64{}
-	p := filepath.Join(c.root, "sizes.json")
-	if b, err := os.ReadFile(p); err == nil {
-		_ = json.Unmarshal(b, &sizes)
+	sizes := c.measuredSizes()
+	if sizes == nil {
+		sizes = map[string]uint64{}
 	}
 	sizes[key] = n
-	if b, err := json.Marshal(sizes); err == nil {
-		_ = writeFile(p, b)
+	b, err := json.Marshal(sizes)
+	if err != nil {
+		return err
 	}
+	return writeFile(filepath.Join(c.root, "sizes.json"), b)
 }
 
 func writeFile(p string, b []byte) error {

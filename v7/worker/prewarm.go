@@ -10,6 +10,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
+	"mycelium/v7/files"
 )
 
 // A failed package manager or a resource refusal must not loop at the
@@ -105,7 +106,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 			report.Cause = &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed, Reason: report.Detail}
 		case failure.LaunchFaultCode() != "":
 			report.Cause, report.Detail = failure, failure.Reason
-		case !buildFailed && (pressureStoppedBuild || errors.Is(err, syscall.ENOSPC) || failure.Class == "storage_full"):
+		case !buildFailed && (pressureStoppedBuild || errors.Is(err, syscall.ENOSPC) || errors.Is(err, files.ErrNoRoom) || failure.Class == "storage_full"):
 			report.Detail = "waiting for host or disk headroom to retry the build"
 		case failure.Code == contract.CauseEnvironmentNotReady:
 			report.Detail = "waiting for the environment cache to become available"

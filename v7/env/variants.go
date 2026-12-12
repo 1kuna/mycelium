@@ -61,7 +61,7 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 		r.PublicPackages = s.WorkerData == contract.WorkerDataEphemeral && publicPythonRecipe(r)
 		r.NodeLayerTargets = npmNodeLayerTargets(r)
 		r.Key = RecipeKey(r)
-		r.ImageKey = isolatedImageKey(r, s.Project)
+		selectIsolatedRecipe(&r, s.Project)
 		if r.LockedWheels() {
 			refs, err := ProjectWheelFiles(r.LockFile, r.Files)
 			findings = append(findings, err, wheelRecipeFindings(r))
@@ -256,14 +256,14 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 		v.Shardable = v.Cards > 0 && n.GPU != nil && n.GPU.Shardable
 		if r, ok := ev.Environments[ev.Execution.Main.Environment]; ok {
 			r = extensionRecipe(r, e, t.Platform)
-			r.ImageKey = isolatedImageKey(r, s.Project)
+			selectIsolatedRecipe(&r, s.Project)
 			v.Environment = &r
 		}
 		seen := map[string]bool{ev.Execution.Main.Environment: true, "": true}
 		for _, sc := range ev.Execution.Sidecars {
 			if r, ok := ev.Environments[sc.Environment]; ok && !seen[sc.Environment] {
 				r = extensionRecipe(r, e, t.Platform)
-				r.ImageKey = isolatedImageKey(r, s.Project)
+				selectIsolatedRecipe(&r, s.Project)
 				v.SidecarEnvironments = append(v.SidecarEnvironments, r)
 				seen[sc.Environment] = true
 			}

@@ -201,13 +201,16 @@ func pythonRequirements(lock string) contract.EnvironmentRecipe {
 
 type buildAdmission struct {
 	contract.Sweeper
-	want uint64
-	err  error
+	first, want uint64
+	err         error
 }
 
 func (*buildAdmission) Register(contract.Evictable) {}
 
 func (s *buildAdmission) Need(_ context.Context, _ string, want uint64) error {
+	if s.first == 0 {
+		s.first = want
+	}
 	s.want = want
 	return s.err
 }
@@ -215,11 +218,26 @@ func (s *buildAdmission) Need(_ context.Context, _ string, want uint64) error {
 func TestColdIsolatedImageReservesStagingRoom(t *testing.T) {
 	sweep := &buildAdmission{err: errors.New("fixture has no room")}
 	c := newCacheAt(t.TempDir(), sweep, nil, nil)
-	recipe := contract.EnvironmentRecipe{Key: "isolated", ImageKey: "isolated"}
-	_, err := c.preparePublic(t.Context(), contract.EnvRequest{Recipe: recipe})
-	if !errors.Is(err, sweep.err) || sweep.want == 0 {
-		t.Fatalf("cold source build requested %d staging bytes, error %v", sweep.want, err)
+	recipe := sourceLockFixture(t, "registry")
+	wheel := `wheels = [{ url = "https://example.org/docopt.whl", hash = "sha256:49b3a825280bd66b3aa83585ef59c4a8c82f2c8a522dbe754a8bc8d08c85c491", size = 1048576 }]`
+	recipe.Files["uv.lock"] = []byte(strings.Replace(string(recipe.Files["uv.lock"]), "\n\n[[package]]\nname = \"environment-fixture\"", "\n"+wheel+"\n\n[[package]]\nname = \"environment-fixture\"", 1))
+	selectIsolatedRecipe(&recipe, "fixture")
+	recipe = recipe.SelectImage()
+	if want := uint64(512<<20 + 3*(25901+1048576)); !recipe.IsolatedImage() || recipe.StagingEstimate != want {
+		t.Fatalf("lock estimate = %d, want %d", recipe.StagingEstimate, want)
 	}
+	check := func(want uint64) {
+		t.Helper()
+		_, err := c.preparePublic(t.Context(), contract.EnvRequest{Recipe: recipe})
+		if !errors.Is(err, sweep.err) || sweep.want != want {
+			t.Fatalf("cold source build requested %d bytes, want %d, error %v", sweep.want, want, err)
+		}
+	}
+	check(2 * (516 << 20))
+	if err := c.recordBytes(recipe.Key, 3<<30); err != nil {
+		t.Fatal(err)
+	}
+	check(6 << 30)
 }
 
 func TestEvictedIsolatedImageRequiresPrewarm(t *testing.T) {

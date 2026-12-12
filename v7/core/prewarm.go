@@ -130,7 +130,8 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, c contract.Checkin) 
 			j = w.job(id)
 			j.Cause = failure
 			q.finish(w, j, contract.StateFailed, fault, cmp.Or(failure.Reason, causeText(failure))+". Fix and resubmit.")
-		case failure.Code == contract.CauseEnvironmentBuildFailed:
+		case failure.Code == contract.CauseEnvironmentBuildFailed &&
+			(failure.DetailCode != contract.BuildDiagnosticDiskLimit || failure.Class != contract.BuildReservationGrew):
 			q.retryEnvironmentBuild(w, w.job(id), m.ID, failure)
 		}
 	}
@@ -170,7 +171,7 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 			missing := v.MissingBeforeGrant(j.Spec.WorkerData == contract.WorkerDataEphemeral, &mv, c.Ready)
 			return missing != nil && missing.Key == r.Key && allowsEnvironment(&m.Inventory, v) &&
 				!slices.ContainsFunc(c.Sample.Disk, func(vol contract.DiskVolume) bool {
-					return vol.FreeBytes-vol.FloorBytes < missing.PreparationDisk(v.MinScratch)
+					return vol.FreeBytes-vol.FloorBytes < missing.PreparationDisk(v.MinScratch, c.BuildStaging)
 				})
 		}) {
 			jobs = append(jobs, id)

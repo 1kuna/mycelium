@@ -19,10 +19,12 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/pelletier/go-toml/v2"
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 func isolatedImageKey(r contract.EnvironmentRecipe, project string) string {
@@ -39,6 +41,40 @@ func isolatedImageKey(r contract.EnvironmentRecipe, project string) string {
 	}
 	r.PublicPackages = false
 	return hash(struct{ Project, Recipe string }{project, "isolated-python-image-v2:" + RecipeKey(r)})
+}
+
+func selectIsolatedRecipe(r *contract.EnvironmentRecipe, project string) {
+	r.ImageKey = isolatedImageKey(*r, project)
+	if r.ImageKey == "" {
+		return
+	}
+	var lock uvImageLock
+	if toml.Unmarshal(r.Files["uv.lock"], &lock) != nil {
+		return
+	}
+	// Charge all recorded artifacts, including alternative platform wheels.
+	// Three times the archive bytes allows for download, unpack and build
+	// files. The base covers managed Python, uv and filesystem overhead.
+	const base = 512 << 20
+	const expansion = 3
+	const maxArchives = contract.EnvironmentBuildStagingBytes / expansion
+	var archives uint64
+	add := func(a uvImageArtifact) {
+		if a.Size > 0 {
+			archives = min(maxArchives, archives+min(maxArchives, uint64(a.Size)))
+		}
+	}
+	for _, p := range lock.Package {
+		if p.SDist != nil {
+			add(*p.SDist)
+		}
+		for _, wheel := range p.Wheels {
+			add(wheel)
+		}
+	}
+	if archives > 0 {
+		r.StagingEstimate = min(contract.EnvironmentBuildStagingBytes, base+expansion*archives)
+	}
 }
 
 var fullCommit = regexp.MustCompile(`(?i)^[a-f0-9]{40}$`)
@@ -167,17 +203,23 @@ func networkArtifact(raw string) *url.URL {
 	return u
 }
 
-func frozenUVLock(r contract.EnvironmentRecipe) (bool, error) {
-	type artifact struct{ Hash, URL string }
-	var lock struct {
-		Version int
-		Package []struct {
-			Name, Version string
-			Source        map[string]string
-			SDist         *artifact
-			Wheels        []artifact
-		}
+type uvImageArtifact struct {
+	Hash, URL string
+	Size      int64
+}
+
+type uvImageLock struct {
+	Version int
+	Package []struct {
+		Name, Version string
+		Source        map[string]string
+		SDist         *uvImageArtifact
+		Wheels        []uvImageArtifact
 	}
+}
+
+func frozenUVLock(r contract.EnvironmentRecipe) (bool, error) {
+	var lock uvImageLock
 	var manifest struct {
 		Project struct{ Name string }
 	}
@@ -188,7 +230,9 @@ func frozenUVLock(r contract.EnvironmentRecipe) (bool, error) {
 	}
 	name := strings.ToLower(pythonPackageSeparators.ReplaceAllString(manifest.Project.Name, "-"))
 	public := publicPythonRecipe(r)
-	valid := func(a artifact) bool { return networkArtifact(a.URL) != nil && sourceArchiveHash.MatchString(a.Hash) }
+	valid := func(a uvImageArtifact) bool {
+		return networkArtifact(a.URL) != nil && sourceArchiveHash.MatchString(a.Hash)
+	}
 	for _, p := range lock.Package {
 		if len(p.Source) != 1 || p.Name == "" || p.Version == "" || !pinnedRequirement.MatchString("package=="+p.Version) {
 			return false, bad
@@ -249,6 +293,13 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err := c.cleanPublicBuild(ctx, stage); err != nil {
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 	}
+	measured := c.measuredBytes(r.Key)
+	staging := min(c.stagingBytes, r.IsolatedStagingBytes(measured))
+	if c.sweep != nil {
+		if err := c.sweep.Need(ctx, c.root, 2*staging); err != nil {
+			return marker{}, err
+		}
+	}
 	installer, err := c.isolatedUV(ctx)
 	if err != nil {
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticMissingTool, err)
@@ -267,8 +318,11 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			}
 		}
 	}()
-	volume, err := mountBuildVolume(ctx, stage, c.stagingBytes)
+	volume, err := mountBuildVolume(ctx, stage, staging)
 	if err != nil {
+		if errors.Is(err, syscall.ENOSPC) {
+			return marker{}, err
+		}
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 	}
 	// Grant only a child of the mounted filesystem. Its writable path
@@ -330,6 +384,14 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		}
 	}
 	if err != nil {
+		var failure *contract.CauseError
+		if errors.As(err, &failure) && failure.Cause.DetailCode == contract.BuildDiagnosticDiskLimit {
+			if free, _, statErr := localfs.Usage(volume); statErr == nil && free < staging/8 {
+				// An interrupted install only gives a lower bound. Grow
+				// from the observed usage with room for the write that failed.
+				return marker{}, c.recordDiskOverage(r.Key, staging, 2*(staging-free), err)
+			}
+		}
 		return marker{}, err
 	}
 	// Check names and file types before any privileged read of a build result.
@@ -347,6 +409,14 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		}
 		return marker{}, err
 	}
+	if copyBytes > staging {
+		return marker{}, c.recordDiskOverage(r.Key, staging, copyBytes, errIsolatedImageBudget)
+	}
+	free, _, err := localfs.Usage(volume)
+	if err != nil {
+		return marker{}, err
+	}
+	used := staging - min(staging, free)
 	if c.sweep != nil {
 		if err := c.sweep.Need(ctx, c.root, copyBytes); err != nil {
 			return marker{}, err
@@ -382,8 +452,19 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err := c.publishEnvironment(ctx, publish, func() error { return os.Rename(publish, dst) }); err != nil {
 		return marker{}, err
 	}
-	c.recordBytes(r.Key, m.Bytes)
+	// Keep learned headroom for transient installer files on future rebuilds.
+	c.recordBytes(r.Key, max(measured, copyBytes, used+used/8))
 	return m, nil
+}
+
+func (c *Cache) recordDiskOverage(key string, staging, need uint64, err error) error {
+	failure := isolatedBuildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticDiskLimit, err)
+	if need = min(need, c.stagingBytes); need > staging {
+		if c.recordBytes(key, need) == nil {
+			failure.Cause.Class = contract.BuildReservationGrew
+		}
+	}
+	return failure
 }
 
 type isolatedUVSource struct{ path, digest string }

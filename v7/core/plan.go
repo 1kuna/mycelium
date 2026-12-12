@@ -186,7 +186,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		Fresh: !silent && !m.lastSeen.IsZero(), Silent: silent, Allowance: allowance,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: m.awaitingRAM(m.sample),
 		CustodyIncomplete: m.custodyIncomplete,
-		Prewarm:           m.prewarm, PublicEnvironments: m.publicEnvironments, Environments: m.environments,
+		Prewarm:           m.prewarm, PublicEnvironments: m.publicEnvironments, Environments: m.environments, BuildStaging: m.buildStaging,
 	}
 	if v.Off == "" && m.rec.Leaving {
 		v.Off = "leaving"

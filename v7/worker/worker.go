@@ -147,6 +147,7 @@ type worker struct {
 
 	preparation  *preparation
 	prepFailures map[string]contract.EnvironmentPreparation
+	needed       map[string]string // immutable keys from the latest check-in reply
 }
 
 func newWorker(cfg Config) (*worker, error) {
@@ -618,6 +619,7 @@ func (w *worker) cycle(ctx context.Context) {
 		}
 		delete(w.attempts, r.Ref)
 	}
+	w.needed = reply.Needed
 	w.mu.Unlock()
 	w.cfg.Sweeper.SetNeeded(reply.Needed)
 	w.requestDisk(c.Sample.Disk, reply.DiskNeed)
@@ -904,9 +906,15 @@ func (w *worker) wheelImagesReadyLocked() bool {
 
 func (w *worker) checkin() contract.Checkin {
 	w.mu.Lock()
-	inv := w.inventory
+	inv, needed := w.inventory, w.needed
 	w.mu.Unlock()
 	ready, cached := w.cfg.Envs.Ready(inv), w.cfg.Stager.Cached()
+	var buildStaging map[string]uint64
+	if cache, ok := w.cfg.Envs.(interface {
+		IsolatedStaging(map[string]string) map[string]uint64
+	}); ok {
+		buildStaging = cache.IsolatedStaging(needed)
+	}
 	var unavailable []contract.AttemptRef
 	if runner, ok := w.cfg.Runner.(interface {
 		DarwinJobSlots() (int, []contract.AttemptRef)
@@ -941,6 +949,7 @@ func (w *worker) checkin() contract.Checkin {
 		Prewarm:            true,
 		PrewarmReceipts:    true,
 		PublicEnvironments: true,
+		BuildStaging:       buildStaging,
 		Cached:             cached,
 		Attempts:           []contract.AttemptReport{},
 	}

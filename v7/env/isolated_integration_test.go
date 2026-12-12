@@ -266,10 +266,14 @@ func TestIsolatedBuildPreservesVerificationCancellation(t *testing.T) {
 type canceledCopyAdmission struct {
 	contract.Sweeper
 	cancel context.CancelFunc
+	calls  int
 }
 
-func (s canceledCopyAdmission) Need(context.Context, string, uint64) error {
-	s.cancel()
+func (s *canceledCopyAdmission) Need(context.Context, string, uint64) error {
+	s.calls++
+	if s.calls == 2 {
+		s.cancel()
+	}
 	return nil
 }
 
@@ -301,7 +305,7 @@ func TestIsolatedBuildPreservesPublicationCancellation(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			if tc.detach {
-				c.sweep = canceledCopyAdmission{cancel: cancel}
+				c.sweep = &canceledCopyAdmission{cancel: cancel}
 			} else {
 				c.publish = func(_ context.Context, _ string, rename func() error) error {
 					cancel()
@@ -327,6 +331,66 @@ func TestIsolatedBuildPreservesPublicationCancellation(t *testing.T) {
 				t.Fatalf("failed publication left a ready image: %v", err)
 			}
 		})
+	}
+}
+
+func TestIsolatedBuildRetriesWithMeasuredDisk(t *testing.T) {
+	if reason := buildVolumeDependencyProblem(); reason != "" {
+		t.Skip(reason)
+	}
+	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+	// The package's sparse file fits on the staging volume. The verified
+	// copy requires room for its full logical size on the worker volume.
+	const payloadBytes = 520 << 20
+	runner := &stepRunner{install: func(spec contract.ProcessSpec) error {
+		venv := spec.Env["UV_PROJECT_ENVIRONMENT"]
+		if err := os.Rename(filepath.Join(spec.Workdir, "venv"), venv); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(venv, "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600); err != nil {
+			return err
+		}
+		payload := filepath.Join(venv, "payload")
+		if err := os.WriteFile(payload, nil, 0600); err != nil {
+			return err
+		}
+		return os.Truncate(payload, payloadBytes)
+	}}
+	root := t.TempDir()
+	c := newCacheAt(root, nil, runner, contract.SystemClock{})
+	r := sourceLockFixture(t, "registry")
+	selectIsolatedRecipe(&r, "fixture")
+	r = r.SelectImage()
+	req := contract.EnvRequest{Recipe: r}
+	_, err := c.preparePublic(t.Context(), req)
+	var failure *contract.CauseError
+	if !errors.As(err, &failure) || failure.Cause.Code != contract.CauseEnvironmentBuildFailed ||
+		failure.Cause.DetailCode != contract.BuildDiagnosticDiskLimit || failure.Cause.Class != contract.BuildReservationGrew {
+		t.Fatalf("underestimate did not produce a retryable disk limit: %v", err)
+	}
+	for _, dir := range []string{c.envDir(r.Key), filepath.Join(root, publicBuilds, r.Key)} {
+		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("failed build left a directory behind: %v", err)
+		}
+	}
+	// A fresh cache instance must use the persisted measurement for admission.
+	sweep := &buildAdmission{}
+	c = newCacheAt(root, sweep, runner, contract.SystemClock{})
+	measured := c.measuredBytes(r.Key)
+	if measured <= payloadBytes || measured >= payloadBytes+(1<<20) {
+		t.Fatalf("expected measured publication bytes near %d, got %d", payloadBytes, measured)
+	}
+	act, err := c.preparePublic(t.Context(), req)
+	if err != nil || act.Key != r.Key {
+		t.Fatalf("measured retry failed: %+v, %v", act, err)
+	}
+	c.Release(act.Key)
+	if sweep.first != 2*r.IsolatedStagingBytes(measured) {
+		t.Fatalf("retry reserved %d bytes using measurement %d", sweep.first, measured)
+	}
+	p, err := os.Stat(filepath.Join(c.envDir(r.Key), "venv", "payload"))
+	if err != nil || p.Size() != payloadBytes {
+		t.Fatalf("retry did not publish full payload: %v, %v", p, err)
 	}
 }
 

@@ -75,9 +75,19 @@ versions referenced by queued or running work, and versions that ran in a
 production attempt within the last seven days.
 
 The build can use system tools, read-only build tools, the network and a
-private writable volume. The worker reserves up to 16 GiB for the cold
-build volume above the disk floor, then checks headroom again before
-copying out the verified image. Linux uses bubblewrap and an ext4 backing
+private writable volume. The worker sizes it from the same recipe's last
+measurement when available. Otherwise it uses 512 MiB for Python, tools
+and filesystem overhead plus three times the wheel and source archive
+sizes recorded in `uv.lock`, including wheels for other platforms.
+The factor covers downloading, unpacking and building. Locks without sizes
+start with 1 GiB. Admission reserves room above the disk floor for the build
+volume and a verified copy of the same size. Each has a 16 GiB ceiling.
+Status gives the required and available bytes when the build is waiting for
+disk. When a build outgrows its reservation, it reports `build_disk_limit`
+and retries with the measured size when the worker can increase the reservation.
+An installer that fills the volume before finishing only provides a lower
+bound, so the worker grows the next reservation from the observed usage.
+Linux uses bubblewrap and an ext4 backing
 file mounted with `fuse2fs`. The worker needs `mke2fs`, `fusermount3` and
 access to `/dev/fuse`. A missing tool such as `fuse2fs` appears by name in
 worker inventory and `myce status`. Install it on the worker's `PATH` and

@@ -116,6 +116,7 @@ type machine struct {
 	prewarm            bool
 	publicEnvironments bool
 	environments       map[string]contract.EnvironmentPreparation
+	buildStaging       map[string]uint64
 }
 
 // Open opens the queue database, creating it in an empty state root.
