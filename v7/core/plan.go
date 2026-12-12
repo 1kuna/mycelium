@@ -315,6 +315,25 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	w.note(wj.ID, "granted: "+st.Why)
 }
 
+func (q *Queue) applyStop(w *txn, sp contract.Stop) {
+	j := q.jobs[sp.Ref.Job]
+	wa := w.attempt(store.AttemptID(sp.Ref))
+	w.orderStop(wa, store.StopOrder{Cause: sp.Cause, Save: sp.Save && j.Spec.Resumable, Grace: sp.Grace,
+		For: sp.For, RAMAtReserve: sp.Cause == contract.StopMemory})
+	if wa.Unsent {
+		q.releaseAttempt(w, wa, nil)
+	} else {
+		if sp.Replacement {
+			// Give a cooperative drain one more check-in after its
+			// release forecast before stopping more work for this job.
+			wa.Replacement = &store.ReplacementStop{For: sp.For, Until: w.now.Add(sp.Grace + 2*q.window(wa.Machine))}
+		}
+		wa.MemoryAtStop = q.machines[wa.Machine].sample.MemoryAtStop(wa.Ref)
+		w.job(j.ID).State = contract.StateStopping
+		w.note(j.ID, "stop: "+string(sp.Cause))
+	}
+}
+
 // apply commits a plan computed in the same hold of q.mu, and pauses or
 // resumes each production start window by what the job now waits on. The
 // caller holds q.mu.
@@ -327,22 +346,7 @@ func (q *Queue) apply(p contract.Plan) error {
 			w.grant(st, order, w.job(st.Job), q.variants[st.Job][st.Variant])
 		}
 		for _, sp := range p.Stops {
-			j := q.jobs[sp.Ref.Job]
-			wa := w.attempt(store.AttemptID(sp.Ref))
-			w.orderStop(wa, store.StopOrder{Cause: sp.Cause, Save: sp.Save && j.Spec.Resumable, Grace: sp.Grace,
-				For: sp.For, RAMAtReserve: sp.Cause == contract.StopMemory})
-			if wa.Unsent {
-				q.releaseAttempt(w, wa, nil)
-			} else {
-				if sp.Replacement {
-					// Give a cooperative drain one more check-in after its
-					// release forecast before stopping more work for this job.
-					wa.Replacement = &store.ReplacementStop{For: sp.For, Until: w.now.Add(sp.Grace + 2*q.window(wa.Machine))}
-				}
-				wa.MemoryAtStop = q.machines[wa.Machine].sample.MemoryAtStop(wa.Ref)
-				w.job(j.ID).State = contract.StateStopping
-				w.note(j.ID, "stop: "+string(sp.Cause))
-			}
+			q.applyStop(w, sp)
 		}
 		for id, j := range q.jobs {
 			if r := j.ReplacementRelease; r != nil && !q.awaitingReplacementSample(r, w.now) {

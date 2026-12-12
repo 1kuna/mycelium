@@ -572,6 +572,10 @@ type Estimator interface {
 // Snapshot is everything the planner reads. Core builds it under the lock
 // from memory only (no I/O), then plans outside the lock.
 type Snapshot struct {
+	// During all-or-nothing admission, charge each proposed copy against
+	// the space its set can reclaim before considering the next copy.
+	AdmitReplicas string `json:",omitempty"` // proposed fan-out parent
+
 	Now      time.Time
 	Machines []MachineView
 	Jobs     []JobView // queued, running, stopping and paused jobs
