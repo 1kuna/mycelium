@@ -263,7 +263,9 @@ func supervise(path string) int {
 			return fault(err)
 		}
 	}
-	track(p)
+	if err := track(); err != nil {
+		return fault(err)
+	}
 	if err := cmd.Start(); err != nil {
 		return fault(err)
 	}
@@ -337,6 +339,7 @@ func supervise(path string) int {
 		}
 	}
 	waitErr := cmd.Wait()
+	reapOrphans(p.hasDevice("xpu"))
 	rec := exitRecord{Started: started}
 	if ended {
 		rec.Code, rec.Signaled, rec.Cause, rec.Fault = st.Code, st.Signaled, st.Cause, st.Fault

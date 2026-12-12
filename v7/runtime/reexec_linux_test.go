@@ -19,6 +19,28 @@ type reexecFixture struct {
 	Zombie  int
 }
 
+// Exercise the cooperative path with a generated process and no device use.
+func TestDetachedXPUChildGetsTimeToExit(t *testing.T) {
+	s := spec(t, `
+perl -e 'use POSIX;
+	if (fork()==0) {
+		POSIX::setsid();
+		$SIG{TERM}=sub { open F, ">saved"; print F "saved"; close F; exit };
+		open F, ">ready"; close F;
+		sleep 12;
+	}'
+while [ ! -f ready ]; do sleep 0.01; done
+exit 7`)
+	s.Devices = []contract.Device{{Platform: "xpu", Selector: "0"}}
+	p := start(t, New(Config{}), s)
+	if exit := waitExitOf(t, p, 10*time.Second); exit.Code != 7 {
+		t.Fatalf("exit %+v", exit)
+	}
+	if data, err := os.ReadFile(filepath.Join(s.Dirs.Work, "saved")); err != nil || string(data) != "saved" {
+		t.Fatalf("cooperative exit incomplete: %q, %v", data, err)
+	}
+}
+
 func TestReapSupervisorAfterWorkerReexec(t *testing.T) {
 	if os.Getenv("MYCE_TEST_REEXEC") == "" {
 		dir := t.TempDir()
