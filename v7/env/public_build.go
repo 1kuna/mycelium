@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -121,7 +122,6 @@ func (p wheelPlan) rewrite(add func(directWheel) string) ([]byte, error) {
 	return toml.Marshal(p.document)
 }
 
-// A caller that permits a cold build has already admitted the ordinary shared install.
 func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ contract.Activation, err error) {
 	key := req.Recipe.Key
 	logs := req.Logs
@@ -168,8 +168,13 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 				return contract.Activation{}, err
 			}
 		}
-	}
-	if !ready {
+		// An attempt-local install has no ordinary shared disk admission.
+		// Admit its optional image under the key lock, before journaling.
+		if req.PrivateRoot != "" && !isImageRecipe(req.Recipe) && c.sweep != nil {
+			if err := c.sweep.Need(ctx, c.root, c.measuredBytes(key)); err != nil {
+				return contract.Activation{}, err
+			}
+		}
 		if req.RecordPublicEnvironment != nil {
 			if err := req.RecordPublicEnvironment(key); err != nil {
 				return contract.Activation{}, err
@@ -381,6 +386,13 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 	if err := checkArchiveRecords(ctx, prefix, server.wheels); err != nil {
 		return marker{}, publicStep("installed RECORD differs from verified wheels", err, ctx)
 	}
+	for _, entry := range server.wheels {
+		if entry.file != nil {
+			m.WheelDigests = append(m.WheelDigests, entry.wheel.digest)
+		}
+	}
+	slices.Sort(m.WheelDigests)
+	m.WheelDigests = slices.Compact(m.WheelDigests)
 	if err := normalizeImageLinks(ctx, image); err != nil {
 		return marker{}, err
 	}
@@ -455,6 +467,7 @@ func (w *wheelServer) requirementWheelhouse(wheelhouse, pins string) (string, []
 		return len(completed[paths[i]].wheel.source) > len(completed[paths[j]].wheel.source)
 	})
 	var links []string
+	resolved := make(map[string]string)
 	for _, path := range paths {
 		entry := completed[path]
 		dir := filepath.Join(wheelhouse, entry.wheel.digest)
@@ -467,8 +480,37 @@ func (w *wheelServer) requirementWheelhouse(wheelhouse, pins string) (string, []
 		}
 		pins = strings.ReplaceAll(pins, entry.wheel.source, w.origin()+path)
 		links = append(links, dir)
+		distribution, _, _ := strings.Cut(entry.wheel.filename, "-")
+		resolved[normalizedPackage(distribution)] = entry.wheel.digest
 	}
-	return pins, links, nil
+	return completeRegistryPins(pins, resolved), links, nil
+}
+
+func completeRegistryPins(pins string, resolved map[string]string) string {
+	// uv merges hashes from duplicate requirements. A synthesized hash must
+	// never become an alternative to one the author supplied for that name.
+	lines := slices.Collect(requirementLines(pins))
+	names := make([]string, len(lines))
+	for i, line := range lines {
+		match := pinnedRequirement.FindStringSubmatch(line)
+		if match == nil {
+			continue
+		}
+		names[i] = normalizedPackage(match[1])
+		if strings.Contains(line, "--hash=") {
+			delete(resolved, names[i])
+		}
+	}
+	for i, name := range names {
+		if digest := resolved[name]; digest != "" {
+			lines[i] += " --hash=sha256:" + digest
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func normalizedPackage(name string) string {
+	return strings.ToLower(pythonPackageSeparators.ReplaceAllString(name, "-"))
 }
 
 func (c *Cache) cleanPublicBuild(ctx context.Context, dir string) error {

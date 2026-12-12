@@ -54,6 +54,14 @@ worker publishes the completed image and uses copy-on-write views for
 attempts. The queue keys images with uploaded wheels by project and recipe.
 Public-only wheel plans use shared image keys.
 
+For ephemeral jobs with only exact default-registry pins in
+`requirements.txt` (for example, `packaging==25.0`), a worker with protected
+views can build an image after the first grant. It resolves missing hashes
+from the registry, checks each downloaded wheel and any hashes you supplied,
+then records the installed wheel digests in the image. Later attempts on
+that worker can use a fresh view. If the plan needs source builds or the
+worker cannot provide a view, the job uses ordinary preparation.
+
 Project wheel uploads are durable queue package assets and use the queue
 volume's disk floor. Worker images follow the regular cache eviction policy.
 Project scope is based on the submitting project name and the existing

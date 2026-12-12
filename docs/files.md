@@ -123,8 +123,9 @@ verified public wheel images. The worker tries APFS clonefile on macOS or
 reflinks on Linux. Linux workers can also mount an OverlayFS view with an
 attempt-owned writable layer when reflinks are unavailable. When the worker
 cannot create a view, ordinary environment preparation applies, including
-read-only reuse on workers that support it. Attempt-local installs and
-cache-only grants use a view only when a verified image is already available.
+read-only reuse on workers that support it. A worker can also prepare a
+verified image for [exact registry pins](environments.md#reuse-prebuilt-python-wheels)
+on the first attempt. Cache-only grants require an existing image to use a view.
 Shared caches follow the worker's normal disk retention.
 
 In `myce status JOB_ID --json`, check `worker_data_deletions[ATTEMPT]` for

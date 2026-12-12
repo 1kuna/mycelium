@@ -3,6 +3,7 @@ package env
 import (
 	"crypto/sha256"
 	"fmt"
+	"iter"
 	"net/url"
 	"path"
 	"regexp"
@@ -14,7 +15,7 @@ import (
 
 var (
 	publicPython       = regexp.MustCompile(`^[0-9]+\.[0-9]+(\.[0-9]+)?$`)
-	pinnedRequirement  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*(\[[a-zA-Z0-9,._-]+\])?\s*==\s*[a-zA-Z0-9][a-zA-Z0-9.!+_-]*(\s*;[^@/\\-]*[a-zA-Z0-9'"_ )])?(\s+--hash=sha256:[a-fA-F0-9]{64})*$`)
+	pinnedRequirement  = regexp.MustCompile(`^([a-zA-Z0-9][a-zA-Z0-9._-]*)(\[[a-zA-Z0-9,._-]+\])?\s*==\s*[a-zA-Z0-9][a-zA-Z0-9.!+_-]*(\s*;[^@/\\-]*[a-zA-Z0-9'"_ )])?(\s+--hash=sha256:[a-fA-F0-9]{64})*$`)
 	wheelFilename      = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9._+!-]*\.whl$`)
 	githubReleaseWheel = regexp.MustCompile(`^/[^/]+/[^/]+/releases/download/[^/]+/[^/]+\.whl$`)
 	wheelDigest        = regexp.MustCompile(`^[a-fA-F0-9]{64}$`)
@@ -40,6 +41,20 @@ func publicPythonRecipe(r contract.EnvironmentRecipe) bool {
 		return false
 	}
 	return publicUVLock(r.Files["uv.lock"], r.Files["pyproject.toml"])
+}
+
+// Parse continuations before checking pins so hashes on subsequent lines
+// belong to the same requirement. Keep URL fragments intact.
+func requirementLines(raw string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		lines := strings.NewReplacer("\\\r\n", " ", "\\\n", " ").Replace(strings.TrimPrefix(raw, "\uFEFF"))
+		for line := range strings.SplitSeq(lines, "\n") {
+			line = strings.TrimSpace(requirementComment.ReplaceAllString(line, ""))
+			if line != "" && !yield(line) {
+				return
+			}
+		}
+	}
 }
 
 func publicRequirements(requirements string) bool {
@@ -130,10 +145,8 @@ func publicWheelFinding(r contract.EnvironmentRecipe) string {
 		if len(r.Files) != 1 || len(raw) == 0 {
 			return "verified requirements images need a standalone requirements.txt"
 		}
-		lines := strings.NewReplacer("\\\r\n", " ", "\\\n", " ").Replace(strings.TrimPrefix(string(raw), "\uFEFF"))
-		for line := range strings.SplitSeq(lines, "\n") {
-			line = strings.TrimSpace(strings.SplitN(line, "#", 2)[0])
-			if line != "" && !pinnedRequirement.MatchString(line) {
+		for line := range requirementLines(string(raw)) {
+			if !pinnedRequirement.MatchString(line) {
 				return "verified requirements images need exact registry pins without index, include or source directives"
 			}
 		}

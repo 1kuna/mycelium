@@ -90,6 +90,7 @@ type marker struct {
 	PeakBytes           uint64            `json:"peak_bytes"`
 	CPUSeconds          float64           `json:"cpu_seconds"`
 	Public              bool              `json:"public,omitempty"`
+	WheelDigests        []string          `json:"wheel_digests,omitempty"` // verified archives installed in this image
 	WheelRecordsChecked bool              `json:"wheel_records_checked,omitempty"`
 	IsolatedBuild       bool              `json:"isolated_build,omitempty"`
 	RecipeKey           string            `json:"recipe_key,omitempty"` // unscoped recipe for registered image protection
@@ -279,18 +280,22 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		if reason := publicWheelFinding(r.Recipe); reason != "" {
 			return contract.Activation{}, viewUnavailable(reason)
 		}
-		if runner, ok := c.run.(interface{ ProtectsPublicImages() bool }); ok && !runner.ProtectsPublicImages() {
+		runner, protects := c.run.(interface{ ProtectsPublicImages() bool })
+		if protects && !runner.ProtectsPublicImages() {
 			return contract.Activation{}, viewUnavailable("the worker cannot protect the shared wheel image cache")
 		}
 		view := r
 		view.Recipe.Key = publicRecipeKey(r.Recipe)
-		view.CacheOnly = true
+		// Exact registry pins can acquire their hashes from the wheel broker.
+		// The ordinary installer still owns only attempt-private storage.
+		canResolve := r.PrivateRoot != "" && protects && c.sweep != nil &&
+			r.RecordPublicEnvironment != nil && len(r.Recipe.Files["requirements.txt"]) != 0
+		view.CacheOnly = r.CacheOnly || !canResolve
 		act, err := c.public.preparePublic(ctx, view)
 		if !errors.Is(err, contract.ErrPublicViewUnavailable) || r.CacheOnly || r.PrivateRoot != "" {
 			return act, err
 		}
-		// A cold image can replace a cold shared install after its usual
-		// admission. An attempt-local install has no shared cache admission.
+		// A cold image can replace a cold shared install after its usual admission.
 	}
 	if r.PrivateRoot != "" && !image && !imageSidecar {
 		private := newCacheAt(r.PrivateRoot, nil, c.run, c.clock)
