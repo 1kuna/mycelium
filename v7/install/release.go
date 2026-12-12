@@ -546,10 +546,9 @@ func Sign(m Manifest, keyFile string) ([]byte, error) {
 // Upgrade replaces the binary at exe with the approved release for this
 // machine when it differs from running. It reads the signed release from
 // the queue, verifies it with the publisher key, fetches the artifact
-// through the queue, verifies size and SHA-256, and renames it over exe
-// (same path). The worker then exits; its service manager restarts it and
-// the new worker adopts the running attempts (MY-55).
-func Upgrade(ctx context.Context, c *client.Client, running, exe string) (version string, err error) {
+// through the queue, verifies size and SHA-256, then lets the worker
+// serialize the final rename with launch handoffs (MY-55).
+func Upgrade(ctx context.Context, c *client.Client, running, exe string, replace func(next, exe string) error) (version string, err error) {
 	var r Release
 	if err := c.Call(ctx, http.MethodGet, "/api/fleet/release", nil, &r); err != nil {
 		return "", err
@@ -576,7 +575,7 @@ func Upgrade(ctx context.Context, c *client.Client, running, exe string) (versio
 	if err := keepSigningIdentifier(exe, next); err != nil {
 		return "", err
 	}
-	return m.Version, os.Rename(next, exe)
+	return m.Version, replace(next, exe)
 }
 
 func parseMixed(f *flag.FlagSet, args []string) error {

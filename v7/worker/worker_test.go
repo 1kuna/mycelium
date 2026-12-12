@@ -735,6 +735,24 @@ type registeredCaches struct {
 
 func (s *registeredCaches) Register(c contract.Evictable) { s.owners = append(s.owners, c) }
 
+func stagedUpgrade(t *testing.T, staged chan struct{}) (string, Upgrade) {
+	t.Helper()
+	exe := filepath.Join(t.TempDir(), "myce")
+	if err := os.WriteFile(exe, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return exe, func(_ context.Context, replace func(next, exe string) error) error {
+		next := exe + ".next"
+		if err := os.WriteFile(next, []byte("new"), 0o755); err != nil {
+			return err
+		}
+		if staged != nil {
+			close(staged)
+		}
+		return replace(next, exe)
+	}
+}
+
 // A worker restart (an upgrade's re-exec) in any phase of a launch keeps
 // the attempt (#2932: two attempts preparing their environment ended with
 // "worker restart" when the worker upgraded). Granted, staging or preparing,
@@ -774,20 +792,36 @@ func TestRestartKeepsALaunchInEveryPhase(t *testing.T) {
 			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 			h.cycle()
 			<-h.runner.recorded
-			h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
+			staged := make(chan struct{})
+			exe, stage := stagedUpgrade(h.t, staged)
+			h.w.cfg.Upgrade = stage
 			upgraded := make(chan struct{})
 			go func() {
 				h.w.upgrade(h.ctx, &contract.ReleaseTarget{Version: "v7-next"})
 				close(upgraded)
 			}()
 			select {
+			case <-staged:
+			case <-time.After(3 * time.Second):
+				close(h.runner.proceed)
+				<-upgraded
+				h.t.Fatal("the pending start blocked staging the upgrade")
+			}
+			select {
 			case <-upgraded:
 				close(h.runner.proceed)
 				h.t.Fatal("the re-exec went ahead while a start was between its custody record and the go-ahead")
 			case <-time.After(50 * time.Millisecond):
 			}
+			before, err := os.ReadFile(exe)
 			close(h.runner.proceed)
 			<-upgraded
+			if err != nil || string(before) != "old" {
+				h.t.Fatalf("binary changed before the go-ahead: %q, %v", before, err)
+			}
+			if after, err := os.ReadFile(exe); err != nil || string(after) != "new" || !h.w.reexec {
+				h.t.Fatalf("binary after the go-ahead: %q, %v, reexec %t", after, err, h.w.reexec)
+			}
 			h.runner.recorded = nil
 			h.runner.adopt[ref1] = h.runner.proc(0)
 		}},
@@ -855,7 +889,7 @@ func TestUpgradeDuringQualificationRetainsCustody(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("qualification did not start")
 			}
-			h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
+			_, h.w.cfg.Upgrade = stagedUpgrade(t, nil)
 			h.w.upgrade(h.ctx, &contract.ReleaseTarget{Version: "v7-next"})
 			var exited atomic.Bool
 			probed := make(chan contract.Custody, 1)
@@ -935,12 +969,35 @@ func TestStoppedWorkerChecksExtensionSetupCustody(t *testing.T) {
 	}
 }
 
+func TestIndependentStartsOverlap(t *testing.T) {
+	h := newHarness(t)
+	h.runner.recorded, h.runner.proceed = make(chan struct{}, 2), make(chan struct{})
+	defer close(h.runner.proceed)
+	ref2 := contract.AttemptRef{Job: "job-2", Attempt: 1}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1), start(ref2)}})
+	h.cycle()
+	// Both supervisors must reach durable custody before either gets its go-ahead.
+	for range 2 {
+		select {
+		case <-h.runner.recorded:
+		case <-time.After(3 * time.Second):
+			t.Fatal("one pending start blocked the other grant")
+		}
+	}
+	h.runner.proceed <- struct{}{}
+	h.until(func() bool { return h.phase(ref1, contract.PhaseRunning)() || h.phase(ref2, contract.PhaseRunning)() }, false)
+	h.cycle()
+	if attempts := h.api.last().Attempts; len(attempts) != 2 || attempts[0].Started == attempts[1].Started {
+		t.Fatalf("expected one running and one pending grant: %+v", attempts)
+	}
+}
+
 func TestUpgradeKeepsCustodyLockUntilReexec(t *testing.T) {
 	h := newHarness(t)
 	h.stop()
 	h.w.wg.Wait()
 	cfg := h.config()
-	cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
+	_, cfg.Upgrade = stagedUpgrade(t, nil)
 	restart := errors.New("restart reached")
 	cfg.Restart = func() error {
 		if lock, err := lockCustody(cfg.Node.StateRoot); err == nil {
@@ -959,6 +1016,20 @@ func TestUpgradeKeepsCustodyLockUntilReexec(t *testing.T) {
 	if err := w.run(ctx); !errors.Is(err, restart) {
 		t.Fatalf("worker returned before restart: %v", err)
 	}
+}
+
+func TestFailedReplacementStillAllowsStarts(t *testing.T) {
+	h := newHarness(t)
+	exe, _ := stagedUpgrade(t, nil)
+	if err := h.w.replaceBinary(exe+".missing", exe); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rename: %v", err)
+	}
+	if got, err := os.ReadFile(exe); err != nil || string(got) != "old" || h.w.reexec {
+		t.Fatalf("failed replacement left binary %q, %v, reexec %t", got, err, h.w.reexec)
+	}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
 }
 
 func TestRecoveredLaunchWaitsForCompleteLedger(t *testing.T) {
@@ -1842,16 +1913,17 @@ func TestUpgradeRetriesOnlyTransientFailures(t *testing.T) {
 		{errors.New("artifact digest differs"), 1},
 	} {
 		calls := 0
-		w := &worker{cfg: Config{Version: "v1", Upgrade: func(context.Context, contract.ReleaseTarget) error {
+		_, stage := stagedUpgrade(t, nil)
+		w := &worker{cfg: Config{Version: "v1", Upgrade: func(ctx context.Context, replace func(next, exe string) error) error {
 			if calls++; calls == 1 {
 				return c.first
 			}
-			return nil
+			return stage(ctx, replace)
 		}}}
 		w.upgrade(context.Background(), target)
 		w.upgrade(context.Background(), target)
-		if calls != c.wantCalls || w.upgraded != (c.wantCalls == 2) {
-			t.Errorf("after %v: %d calls, upgraded %v", c.first, calls, w.upgraded)
+		if calls != c.wantCalls || w.reexec != (c.wantCalls == 2) {
+			t.Errorf("after %v: %d calls, upgraded %v", c.first, calls, w.reexec)
 		}
 	}
 }

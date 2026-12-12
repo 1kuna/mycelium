@@ -301,7 +301,7 @@ type WorkerConfig struct {
 	Installed bool
 	Bound     func()
 	DiskTrim  <-chan os.Signal
-	Upgrade   func(ctx context.Context, t contract.ReleaseTarget) error
+	Upgrade   worker.Upgrade
 	Restart   func() error
 }
 

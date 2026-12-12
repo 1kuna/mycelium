@@ -236,8 +236,8 @@ func workerRole(args []string) error {
 	if err != nil {
 		return err
 	}
-	upgrade := func(ctx context.Context, t contract.ReleaseTarget) error {
-		got, err := install.Upgrade(ctx, c, version, exe)
+	upgrade := func(ctx context.Context, replace func(next, exe string) error) error {
+		got, err := install.Upgrade(ctx, c, version, exe, replace)
 		if err == nil && got == version {
 			return errors.New("the approved release is the one running")
 		}
