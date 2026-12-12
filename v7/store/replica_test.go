@@ -31,8 +31,10 @@ func replicaID() ReplicaID {
 // processes. Coordinator tests exercise the real seal and issuance path.
 func fixtureDigest([32]byte) [32]byte { return replicaID().Manifest }
 
+func bindOnly(_ *os.Root, _ ReplicaID, bind func() error) error { return bind() }
+
 func (j *Journal) bindFixture(paths memberfs.Paths, id ReplicaID) error {
-	return j.bindReplica(paths, id, fixtureDigest, openSeedAt, (*sql.Tx).Commit)
+	return j.bindReplica(paths, id, fixtureDigest, openSeedAt, bindOnly, (*sql.Tx).Commit)
 }
 
 func replicaSeed(t *testing.T) (*Journal, string) {
@@ -195,7 +197,7 @@ func TestInterruptedReplicaBinding(t *testing.T) {
 			t.Fatal(err)
 		}
 		if os.Getenv("MYCE_TEST_BIND_POINT") == "released" {
-			err := j.bindReplica(seedPaths(path), replicaID(), fixtureDigest, openSeedAt, func(*sql.Tx) error {
+			err := j.bindReplica(seedPaths(path), replicaID(), fixtureDigest, openSeedAt, bindOnly, func(*sql.Tx) error {
 				os.Exit(crash)
 				return nil
 			})
@@ -384,7 +386,7 @@ func TestBindingDirectorySwapAtOpen(t *testing.T) {
 		assertSQLiteFile(t, d, filepath.Join(dir+".original", name))
 		return d, nil
 	}
-	if err := j.bindReplica(seedPaths(path), replicaID(), fixtureDigest, openAfterSwap, (*sql.Tx).Commit); !errors.Is(err, errSeedDirectory) {
+	if err := j.bindReplica(seedPaths(path), replicaID(), fixtureDigest, openAfterSwap, bindOnly, (*sql.Tx).Commit); !errors.Is(err, errSeedDirectory) {
 		t.Fatalf("accepted a swapped publication directory: %v", err)
 	}
 	if err := j.AdvanceSeed(pin, 0); err != nil {
@@ -582,7 +584,7 @@ func TestBindingRechecksBothRoots(t *testing.T) {
 				}
 				return openSeedAt(root, name)
 			}
-			err = j.bindReplica(paths, replicaID(), fixtureDigest, swap, (*sql.Tx).Commit)
+			err = j.bindReplica(paths, replicaID(), fixtureDigest, swap, bindOnly, (*sql.Tx).Commit)
 			var hold *memberfs.BootstrapHold
 			if !errors.Is(err, errSeedDirectory) || !errors.As(err, &hold) || !strings.Contains(hold.Hold.Detail, role+" directory") {
 				t.Fatalf("missed replaced %s root before retirement: %v", role, err)

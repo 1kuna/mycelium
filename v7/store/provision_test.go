@@ -3,11 +3,34 @@ package store
 import (
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"mycelium/v7/internal/memberfs"
 )
+
+func TestProvisionFailedPublication(t *testing.T) {
+	j, path := replicaSeed(t)
+	manifest := Manifest{Cluster: "group", Membership: []byte("membership"), Inventory: strings.NewReader("inventory")}
+	if err := j.Seal(manifest); err != nil {
+		t.Fatal(err)
+	}
+	manifest.Inventory = strings.NewReader("inventory")
+	_, err := j.ProvisionReplica(seedPaths(path), 1, manifest, func(_ *os.Root, _ ReplicaID, bind func() error) error {
+		if err := bind(); err != nil {
+			return err
+		}
+		return os.ErrExist
+	})
+	var hold *memberfs.BootstrapHold
+	if !errors.Is(err, ErrMemberSpent) || !errors.Is(err, os.ErrExist) || !errors.As(err, &hold) ||
+		!strings.Contains(hold.Hold.Next, "Recover the original member") {
+		t.Fatalf("missing post-commit recovery hold: %v", err)
+	}
+}
 
 func TestSealConcurrentWrite(t *testing.T) {
 	d := batchDB(t, filepath.Join(t.TempDir(), "source.db"), time.Unix(1000, 0))
@@ -54,7 +77,7 @@ func TestProvisionQueueSeal(t *testing.T) {
 		t.Fatal(err)
 	}
 	pin, path := backupSeed(t, j)
-	if _, err := j.ProvisionReplica(seedPaths(path), 1, manifest()); !errors.Is(err, ErrManifest) {
+	if _, err := j.ProvisionReplica(seedPaths(path), 1, manifest(), bindOnly); !errors.Is(err, ErrManifest) {
 		t.Fatalf("provisioned a different queue at the sealed sequence: %v", err)
 	}
 	if err := j.AdvanceSeed(pin, d.Seq()); err != nil {

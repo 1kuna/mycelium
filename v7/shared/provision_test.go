@@ -46,8 +46,12 @@ func TestProvisionSealedMembers(t *testing.T) {
 	reject := func(why string, cause, err error) {
 		t.Helper()
 		var hold *memberfs.BootstrapHold
+		action := "Verify the source seal"
+		if cause == store.ErrMemberSpent {
+			action = "Recover the original member"
+		}
 		if !errors.Is(err, cause) || !errors.As(err, &hold) || hold.Hold.Code != contract.ReasonCustodyUnconfirmed ||
-			!strings.Contains(hold.Hold.Next, "fresh member ID") {
+			!strings.Contains(hold.Hold.Next, action) {
 			t.Fatalf("%s: missing provisioning hold: %v", why, err)
 		}
 		if _, err := os.Lstat(candidate.Log); !errors.Is(err, os.ErrNotExist) {
@@ -102,5 +106,105 @@ func TestProvisionSealedMembers(t *testing.T) {
 	rejectSeal := Seal(j, "group", conf, strings.NewReader(inventory))
 	if !errors.Is(rejectSeal, store.ErrManifest) {
 		t.Fatalf("resealed a changed source: %v", rejectSeal)
+	}
+}
+
+func TestProvisionDestination(t *testing.T) {
+	d, err := store.Open(filepath.Join(t.TempDir(), "source.db"), contract.NewFakeClock(time.Unix(1000, 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	j, err := d.StartJournal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := pb.ConfState{Voters: []uint64{1, 2, 3}}
+	const inventory = "private inventory"
+	if err := Seal(j, "group", conf, strings.NewReader(inventory)); err != nil {
+		t.Fatal(err)
+	}
+	paths := logPaths(filepath.Join(t.TempDir(), "raft.db"))
+	pin, err := j.BackupSeed(t.Context(), paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provision := func(member uint64) (store.ReplicaID, error) {
+		return Provision(j, paths, "group", member, conf, strings.NewReader(inventory))
+	}
+	reject := func(err, cause error, action string) {
+		t.Helper()
+		var hold *memberfs.BootstrapHold
+		if (cause != nil && !errors.Is(err, cause)) || !errors.As(err, &hold) ||
+			hold.Hold.Code != contract.ReasonCustodyUnconfirmed || !strings.Contains(hold.Hold.Next, action) {
+			t.Fatalf("missing %q hold: %v", action, err)
+		}
+		if got, err := store.SeedPin(paths.Queue); err != nil || got != pin {
+			t.Fatalf("refusal changed seed pin: %q %v", got, err)
+		}
+		if err := j.AdvanceSeed(pin, d.Seq()); err != nil {
+			t.Fatalf("refusal spent source pin: %v", err)
+		}
+	}
+	for _, member := range []uint64{0, 4} {
+		_, err := provision(member)
+		reject(err, ErrInvalidBootstrap, "sealed membership")
+	}
+	if err := os.WriteFile(paths.Log, []byte("prior log"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = provision(1)
+	reject(err, os.ErrExist, "same member ID")
+	if data, err := os.ReadFile(paths.Log); err != nil || string(data) != "prior log" {
+		t.Fatalf("occupied log changed: %q %v", data, err)
+	}
+	if _, err := os.Lstat(paths.Log + ".witness"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staged before checking occupied destination: %v", err)
+	}
+	if err := os.Rename(paths.Log, paths.Log+".quarantine"); err != nil {
+		t.Fatal(err)
+	}
+	// A second owner may be staging this exact destination even while
+	// the final name is absent.
+	root, err := os.OpenRoot(filepath.Dir(paths.Log))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := withBootstrapLock(root, filepath.Base(paths.Log), (*os.File).Sync, func(logStage) error {
+		_, err := provision(1)
+		reject(err, nil, "active bootstrap")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	id, err := provision(1)
+	if err != nil || id.Member != 1 {
+		t.Fatalf("refusal spent sealed voter ID: %v", err)
+	}
+}
+
+func TestProvisionRechecksAfterStaging(t *testing.T) {
+	paths := logPaths(filepath.Join(t.TempDir(), "raft.db"))
+	roots, err := paths.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer roots.Close()
+	conf := pb.ConfState{Voters: []uint64{1, 2, 3}}
+	bound := false
+	err = withBootstrapLock(roots.Log, filepath.Base(paths.Log), (*os.File).Sync, func(stage logStage) error {
+		return stage.publish(testReplicaID(1), conf, func(f *os.File) error {
+			if err := f.Sync(); err != nil {
+				return err
+			}
+			return roots.Log.WriteFile(stage.name, []byte("late log"), 0600)
+		}, memberfs.MarkAttempt, func() error {
+			bound = true
+			return nil
+		})
+	})
+	if !errors.Is(err, os.ErrExist) || bound {
+		t.Fatalf("spent identity before final destination check: bound=%v err=%v", bound, err)
 	}
 }

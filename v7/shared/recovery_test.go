@@ -218,6 +218,30 @@ func logPaths(path string) memberfs.Paths {
 	return memberfs.Paths{Log: path, Queue: filepath.Join(filepath.Dir(path), "queue.db")}
 }
 
+// Log-only tests supply their own state machine and inject crash points
+// without binding a queue.
+func bootstrapLog(paths memberfs.Paths, id store.ReplicaID, conf pb.ConfState) error {
+	return bootstrap(paths, id, conf, (*os.File).Sync)
+}
+
+func bootstrap(paths memberfs.Paths, id store.ReplicaID, conf pb.ConfState, sync func(*os.File) error) error {
+	return bootstrapWith(paths, id, conf, sync, memberfs.MarkAttempt)
+}
+
+func bootstrapWith(paths memberfs.Paths, id store.ReplicaID, conf pb.ConfState, sync func(*os.File) error, mark func(*os.File, string) error) error {
+	if err := validateConfig(id, conf); err != nil {
+		return errors.Join(ErrInvalidBootstrap, err)
+	}
+	roots, err := paths.Open()
+	if err != nil {
+		return err
+	}
+	defer roots.Close()
+	return withBootstrapLock(roots.Log, filepath.Base(paths.Log), sync, func(stage logStage) error {
+		return stage.publish(id, conf, sync, mark, func() error { return nil })
+	})
+}
+
 func TestInterruptedReseed(t *testing.T) {
 	const crash = 42
 	id := testReplicaID(2)

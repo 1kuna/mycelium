@@ -464,11 +464,17 @@ membership and verified seed against the recorded commitment and compares
 the seed with the current source before spending the pin. A retry can
 confirm the same seal for that cluster.
 
+The coordinator checks the log destination under its bootstrap lock,
+stages and syncs the log, then rechecks the destination before binding.
+An occupied name leaves the pin and member ID available. Preserve the
+existing log and retry at an unused destination with the assigned ID.
+
 The source issues a fresh random generation for each member. It permanently
 records the cluster and member ID and the unique generation in the same
 transaction that retires the pin. A crash after that transaction spends
-the identity even if the log never appears. Preserve the failed copy in
-quarantine and use a fresh identity. The source keeps this ledger across
+the identity even if the log never appears. Recover the original member
+from verified storage. If it is lost, keep activation closed and plan a
+new cluster with a new seal. The source keeps this ledger across
 journal shutdown. Never issue identities from a restored or copied source.
 
 Bind F to a digest of the complete private manifest. Enumerate durable

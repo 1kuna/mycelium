@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/memberfs"
@@ -57,8 +58,12 @@ func provisionHold(err error) error {
 	reason := contract.Reason{
 		Code: contract.ReasonCustodyUnconfirmed, Owner: contract.OwnerOperator,
 		Detail: fmt.Sprintf("Member provisioning stopped: %v", err),
-		Clears: "An unused member ID and an independently verified inventory match the source seal.",
-		Next:   "Preserve the existing member. Verify the sealed source and inventory, then provision a fresh member ID.",
+		Clears: "The source, membership and candidate match the recorded seal.",
+		Next:   "Verify the source seal, membership and private inventory. Retry only with an exact match.",
+	}
+	if errors.Is(err, ErrMemberSpent) {
+		reason.Clears = "The original member is recovered or a new cluster is sealed."
+		reason.Next = "Recover the original member from its verified storage. If lost, keep activation closed and plan a new cluster with a new seal."
 	}
 	return &memberfs.BootstrapHold{Hold: reason.Hold(), Cause: err}
 }
@@ -113,10 +118,17 @@ func (j *Journal) Seal(m Manifest) error {
 	})
 }
 
+// PublishLog holds the bootstrap lock through staging and publication.
+// Call bind once after preflight and staging, before linking the log.
+type PublishLog func(root *os.Root, id ReplicaID, bind func() error) error
+
 // ProvisionReplica issues a generation only for a confirmed seed matching
 // the independently persisted source seal. The caller supplies no identity
 // bytes from either of the member databases.
-func (j *Journal) ProvisionReplica(paths memberfs.Paths, member uint64, m Manifest) (ReplicaID, error) {
+func (j *Journal) ProvisionReplica(paths memberfs.Paths, member uint64, m Manifest, publish PublishLog) (ReplicaID, error) {
+	if publish == nil {
+		return ReplicaID{}, errors.New("store: missing log publisher")
+	}
 	fingerprint, err := m.fingerprint()
 	if err != nil {
 		return ReplicaID{}, provisionHold(err)
@@ -135,7 +147,7 @@ func (j *Journal) ProvisionReplica(paths memberfs.Paths, member uint64, m Manife
 	digest := func(queue [32]byte) [32]byte {
 		return manifestDigest(fingerprint, id.SealedSeq, queue)
 	}
-	if err := j.bindReplica(paths, id, digest, openSeedAt, (*sql.Tx).Commit); err != nil {
+	if err := j.bindReplica(paths, id, digest, openSeedAt, publish, (*sql.Tx).Commit); err != nil {
 		return ReplicaID{}, err
 	}
 	return id, nil

@@ -61,7 +61,7 @@ func checkSeed(q interface{ QueryRow(string, ...any) *sql.Row }) error {
 }
 
 func (j *Journal) bindReplica(paths memberfs.Paths, id ReplicaID, digest func([32]byte) [32]byte,
-	openSeed func(*os.Root, string) (*DB, error), commit func(*sql.Tx) error) error {
+	openSeed func(*os.Root, string) (*DB, error), publish PublishLog, commit func(*sql.Tx) error) error {
 	j.db.migration.Lock()
 	defer j.db.migration.Unlock()
 	if j.db.owner != j {
@@ -140,7 +140,7 @@ func (j *Journal) bindReplica(paths memberfs.Paths, id ReplicaID, digest func([3
 	// Stage the whole binding before release. Commit the source first so
 	// recovery never needs a marker that has already disappeared. A crash
 	// between commits leaves an unbound, retired copy requiring a new seed.
-	if err := j.db.updateJournal(func(source *sql.Tx) error {
+	retire := func(source *sql.Tx) error {
 		if j.db.seq != id.SealedSeq {
 			return provisionHold(fmt.Errorf("%w: source moved past the seed seal", ErrManifest))
 		}
@@ -195,10 +195,22 @@ func (j *Journal) bindReplica(paths memberfs.Paths, id ReplicaID, digest func([3
 			return provisionHold(ErrMemberSpent)
 		}
 		return j.db.trimJournal(source)
-	}); err != nil {
-		return err
 	}
-	return commit(tx)
+	spent := false
+	err = publish(roots.Log, id, func() error {
+		if err := j.db.updateJournal(retire); err != nil {
+			return err
+		}
+		spent = true
+		return commit(tx)
+	})
+	if spent && err != nil {
+		return provisionHold(errors.Join(ErrMemberSpent, err))
+	}
+	if !spent && err == nil {
+		return errors.New("store: log publisher skipped seed binding")
+	}
+	return err
 }
 
 // OpenReplica resumes a bound copy without running any local migrations.

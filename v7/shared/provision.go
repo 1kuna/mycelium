@@ -3,6 +3,8 @@ package shared
 import (
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 
 	"mycelium/v7/internal/memberfs"
 	"mycelium/v7/store"
@@ -14,7 +16,7 @@ import (
 // before any candidate can consume a member ID.
 func Seal(j *store.Journal, cluster string, conf pb.ConfState, inventory io.Reader) error {
 	if err := validateMembership(0, conf); err != nil {
-		return errors.Join(ErrInvalidBootstrap, err)
+		return membershipHold(err)
 	}
 	group, err := conf.Marshal()
 	if err != nil {
@@ -24,20 +26,17 @@ func Seal(j *store.Journal, cluster string, conf pb.ConfState, inventory io.Read
 }
 
 // Provision verifies the candidate's inventory against the source seal,
-// binds the caught-up queue and only then publishes the matching log.
+// stages the log under its bootstrap lock, then binds the caught-up queue
+// and publishes the matching log under that same lock.
 // A failure after binding consumes the ID even if the log never appears.
 func Provision(j *store.Journal, paths memberfs.Paths, cluster string, member uint64, conf pb.ConfState, inventory io.Reader) (store.ReplicaID, error) {
 	if member == 0 {
-		return store.ReplicaID{}, ErrInvalidBootstrap
+		return store.ReplicaID{}, membershipHold(errors.New("missing local member ID"))
 	}
 	if err := validateMembership(member, conf); err != nil {
-		return store.ReplicaID{}, errors.Join(ErrInvalidBootstrap, err)
+		return store.ReplicaID{}, membershipHold(err)
 	}
 	group, err := conf.Marshal()
-	if err != nil {
-		return store.ReplicaID{}, err
-	}
-	id, err := j.ProvisionReplica(paths, member, store.Manifest{Cluster: cluster, Membership: group, Inventory: inventory})
 	if err != nil {
 		return store.ReplicaID{}, err
 	}
@@ -47,8 +46,10 @@ func Provision(j *store.Journal, paths memberfs.Paths, cluster string, member ui
 	if err := sealed.Unmarshal(group); err != nil {
 		return store.ReplicaID{}, err
 	}
-	if err := bootstrapLog(paths, id, sealed); err != nil {
-		return store.ReplicaID{}, err
+	publish := func(root *os.Root, id store.ReplicaID, bind func() error) error {
+		return withBootstrapLock(root, filepath.Base(paths.Log), (*os.File).Sync, func(stage logStage) error {
+			return stage.publish(id, sealed, (*os.File).Sync, memberfs.MarkAttempt, bind)
+		})
 	}
-	return id, nil
+	return j.ProvisionReplica(paths, member, store.Manifest{Cluster: cluster, Membership: group, Inventory: inventory}, publish)
 }
