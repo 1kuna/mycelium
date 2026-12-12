@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -281,4 +282,73 @@ func TestStoppedSubreaperWaitsForInFlightForks(t *testing.T) {
 	table[3].zombie = true
 	check(false)
 	check(true)
+}
+
+// Force exactly one successor between each /proc listing and SIGSTOP. At
+// most one process can fork, and it only does so at the test's request.
+func TestKillBoundsPerpetualForks(t *testing.T) {
+	s := spec(t, `exec perl -e '
+		while (1) {
+			open F, ">ready" or die $!; close F;
+			select(undef, undef, undef, 0.001) while -e "ready";
+			my $child = fork();
+			die $! unless defined $child;
+			exit if $child;
+		}'`)
+	s.Isolation = "unsandboxed"
+	p := start(t, New(Config{}), s).(*process)
+	ready := filepath.Join(s.Dirs.Work, "ready")
+	waitFor(t, "first generation", func() bool {
+		_, err := os.Stat(ready)
+		return err == nil
+	})
+
+	// The membership callback sees our own PID once per snapshot, after
+	// the table is read and before any member is signalled.
+	g := p.g.(*sessionGroup)
+	stop := make(chan struct{})
+	g.mu.Lock()
+	g.marked = func(pid int) (bool, bool) {
+		if pid != os.Getpid() {
+			return false, true
+		}
+		select {
+		case <-stop:
+			return false, true
+		default:
+		}
+		if err := os.Remove(ready); err != nil {
+			t.Error(err)
+			return false, true
+		}
+		for {
+			if _, err := os.Stat(ready); err == nil {
+				return false, true
+			}
+			select {
+			case <-stop:
+				return false, true
+			case <-time.After(time.Millisecond):
+			}
+		}
+	}
+	g.mu.Unlock()
+
+	result := make(chan error, 1)
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	go func() { result <- p.Kill() }()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Kill while successors are still being born returned %v", err)
+		}
+	case <-timer.C:
+		t.Error("Kill did not return within the teardown bound")
+	}
+	close(stop)
+	if err := p.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	waitExitOf(t, p, 10*time.Second)
 }
