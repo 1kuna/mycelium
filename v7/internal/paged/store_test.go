@@ -1,0 +1,348 @@
+package paged
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+var cluster = [16]byte{1, 2, 3}
+var limits = Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 4 << 30, Lifetime: 8 * time.Minute}
+
+func open(t *testing.T, dir string) *Store {
+	t.Helper()
+	s, err := Open(dir, cluster, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return s
+}
+
+func update(t *testing.T, s *Store, fn func(*Batch) error) {
+	t.Helper()
+	base := s.Current()
+	if err := s.Update(t.Context(), base, Position{base.Index + 1, 1, base.Sequence + 1}, fn); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func put(b *Batch, k Key, text string) error {
+	return b.Put(k, 0, int64(len(text)), strings.NewReader(text))
+}
+
+func scalar(t *testing.T, s *Store, query string) int64 {
+	t.Helper()
+	var n int64
+	if err := s.db.QueryRow(query).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func checkValue(t *testing.T, s *Store, k Key, want string) {
+	t.Helper()
+	var out bytes.Buffer
+	if err := s.Read(t.Context(), func(v *View) error { return v.Copy(k, &out) }); err != nil || out.String() != want {
+		t.Fatalf("wrong value for %+v: length %d, want %d, error %v", k, out.Len(), len(want), err)
+	}
+}
+
+func TestPagedCollision(t *testing.T) {
+	s := open(t, t.TempDir())
+	s.bucket = func([32]byte) [32]byte { return [32]byte{} }
+	first := Key{Space: Fact, Owner: 1}
+	second := Key{Space: Fact, Owner: 2}
+	old := Key{Space: History, Seq: 1}
+	receipt := Key{Space: Receipt, Seq: 1}
+	prefix := strings.Repeat("a", PageSize)
+	update(t, s, func(b *Batch) error {
+		if err := put(b, first, prefix+"a"); err != nil {
+			return err
+		}
+		if err := put(b, second, prefix+"b"); err != nil {
+			return err
+		}
+		if err := put(b, receipt, prefix+"b"); err != nil {
+			return err
+		}
+		return b.Link(old, 0, first)
+	})
+	if err := s.Collect(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if n := scalar(t, s, "SELECT count(*) FROM objects"); n != 2 {
+		t.Fatalf("distinct objects: %d", n)
+	}
+	checkValue(t, s, second, prefix+"b")
+	checkValue(t, s, receipt, prefix+"b")
+	update(t, s, func(b *Batch) error {
+		if err := b.Delete(second); err != nil {
+			return err
+		}
+		return put(b, first, "")
+	})
+	if err := s.Collect(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	checkValue(t, s, old, prefix+"a")
+	checkValue(t, s, receipt, prefix+"b")
+	checkValue(t, s, first, "")
+	update(t, s, func(b *Batch) error { return errors.Join(b.Delete(old), b.Delete(receipt)) })
+	if err := s.Collect(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if n := scalar(t, s, "SELECT count(*) FROM pages"); n != 0 {
+		t.Fatalf("stale pages: %d", n)
+	}
+}
+
+type pattern byte
+
+type measuredWriter struct {
+	io.Writer
+	pages int
+	peak  uint64
+}
+
+func (w *measuredWriter) Write(p []byte) (int, error) {
+	if len(p) > PageSize {
+		return 0, ErrCorrupt
+	}
+	if w.pages%32 == 0 {
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		w.peak = max(w.peak, m.HeapAlloc)
+	}
+	w.pages++
+	return w.Writer.Write(p)
+}
+
+func (p pattern) Read(data []byte) (int, error) {
+	if len(data) > PageSize {
+		return 0, ErrCorrupt
+	}
+	for i := range data {
+		data[i] = byte(p)
+	}
+	return len(data), nil
+}
+
+func TestPagedConcurrentPins(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s := open(t, t.TempDir())
+	const length = poolSize + PageSize + 7
+	s.limits.PinnedBytes = 151 * length
+	key := Key{Space: Fact, Owner: 42}
+	update(t, s, func(b *Batch) error {
+		if err := b.Put(key, 0, length, pattern('x')); err != nil {
+			return err
+		}
+		for i := range 150 {
+			if err := b.Link(Key{Space: Event, Seq: 1, Ordinal: uint64(i)}, 0, key); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	// One large value with many logical references still fits the disk.
+	if n := scalar(t, s, "SELECT max(length(data)) FROM pages"); n != PageSize {
+		t.Fatalf("page width: %d", n)
+	}
+	h := sha256.New()
+	if _, err := io.CopyN(h, pattern('x'), length); err != nil {
+		t.Fatal(err)
+	}
+	expected := [32]byte(h.Sum(nil))
+	runtime.GC()
+	var baseline runtime.MemStats
+	runtime.ReadMemStats(&baseline)
+	peaks := make(chan uint64, 4)
+	ready := make(chan struct{}, 4)
+	release := make(chan struct{})
+	done := make(chan error, 4)
+	for range 4 {
+		go func() {
+			cursor, err := s.Subscribe(ctx, Key{Space: Event}, func(ctx context.Context, v *View, row Record) (bool, error) {
+				if row.Key == (Key{Space: Event, Seq: 1}) {
+					ready <- struct{}{}
+					select {
+					case <-ctx.Done():
+						return false, ctx.Err()
+					case <-release:
+						return true, nil
+					}
+				}
+				h := sha256.New()
+				measured := &measuredWriter{Writer: h}
+				if err := v.Copy(row.Key, measured); err != nil {
+					return false, err
+				}
+				peaks <- measured.peak
+				if [32]byte(h.Sum(nil)) != expected {
+					return false, ErrCorrupt
+				}
+				return false, nil
+			})
+			if err == nil && cursor != (Key{Space: Event, Seq: 1, Ordinal: 1}) {
+				err = ErrCorrupt
+			}
+			done <- err
+		}()
+	}
+	for range 4 {
+		select {
+		case <-ready:
+		case err := <-done:
+			t.Fatalf("early subscriber exit: %v", err)
+		}
+	}
+	old := s.Current()
+	update(t, s, func(b *Batch) error {
+		for i := range 150 {
+			if err := b.Delete(Key{Space: Event, Seq: 1, Ordinal: uint64(i)}); err != nil {
+				return err
+			}
+		}
+		return put(b, key, "new")
+	})
+	if err := s.Read(ctx, func(*View) error { return nil }); !errors.Is(err, ErrBusy) {
+		t.Fatalf("pin budget: %v", err)
+	}
+	if err := s.Update(ctx, old, Position{3, 1, 3}, func(*Batch) error { return nil }); !errors.Is(err, ErrBase) {
+		t.Fatalf("stale writer: %v", err)
+	}
+	if err := s.Collect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var busy, frames, checkpointed int
+	if err := s.db.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &frames, &checkpointed); err != nil || busy != 0 || frames != 0 {
+		t.Fatalf("reader pins WAL: %d %d %v", busy, frames, err)
+	}
+	close(release)
+	var peak uint64
+	for range 4 {
+		if err := <-done; err != nil {
+			t.Fatalf("pinned subscriber: %v", err)
+		}
+		peak = max(peak, <-peaks)
+	}
+	t.Logf("four concurrent subscribers: sampled heap peak=%d baseline=%d", peak, baseline.HeapAlloc)
+	if peak > baseline.HeapAlloc+poolSize {
+		t.Fatal("subscriber working set exceeds response pool")
+	}
+	if err := s.Collect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := scalar(t, s, "SELECT count(*) FROM pages"); n != 1 {
+		t.Fatalf("pages after release: %d", n)
+	}
+	checkValue(t, s, key, "new")
+	stats := s.Stats()
+	if stats.PeakReaders != 4 || stats.PeakPinnedBytes != old.Bytes {
+		t.Fatalf("pin accounting: %+v", stats)
+	}
+	checkReleased(t, s)
+}
+
+func TestPagedSubscription(t *testing.T) {
+	s := open(t, t.TempDir())
+	first := Key{Space: Event, Seq: 1}
+	second := Key{Space: Event, Seq: 2}
+	update(t, s, func(b *Batch) error { return put(b, first, "old") })
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	// Publish while the old view is still delivering its final record.
+	cursor, err := s.Subscribe(ctx, Key{Space: Event}, func(_ context.Context, v *View, row Record) (bool, error) {
+		if row.Key == first {
+			update(t, s, func(b *Batch) error { return put(b, second, "new") })
+			return true, nil
+		}
+		return false, io.ErrShortWrite
+	})
+	if !errors.Is(err, io.ErrShortWrite) || cursor != first {
+		t.Fatalf("partial cursor: %+v %v", cursor, err)
+	}
+	var data bytes.Buffer
+	cursor, err = s.Subscribe(ctx, cursor, func(_ context.Context, v *View, row Record) (bool, error) { return false, v.Copy(row.Key, &data) })
+	if err != nil || cursor != second || data.String() != "new" {
+		t.Fatalf("resumed event: %+v %v", cursor, err)
+	}
+	checkReleased(t, s)
+}
+
+func checkReleased(t *testing.T, s *Store) {
+	t.Helper()
+	stats := s.Stats()
+	t.Logf("working set %+v", stats)
+	if stats.Current != [pools]int64{} || stats.PinnedBytes != 0 || stats.Readers != 0 {
+		t.Fatalf("leaked stream or pin: %+v", stats)
+	}
+	for _, peak := range stats.Peak {
+		if peak > poolSize {
+			t.Fatalf("pool overflow: %d", peak)
+		}
+	}
+}
+
+func TestPagedAdmission(t *testing.T) {
+	s := open(t, t.TempDir())
+	ctx := t.Context()
+	var read func(int) error
+	read = func(n int) error {
+		if n > 0 {
+			return s.Read(ctx, func(*View) error { return read(n - 1) })
+		}
+		if err := s.Read(ctx, func(*View) error { return nil }); !errors.Is(err, ErrBusy) {
+			return fmt.Errorf("bulk quota: %v", err)
+		}
+		return s.read(ctx, false, func(*View) error { return nil })
+	}
+	if err := read((poolSize - controlReserve) / streamBytes); err != nil {
+		t.Fatal(err)
+	}
+	checkReleased(t, s)
+	base := s.Current()
+	err := s.Update(ctx, base, Position{1, 1, 1}, func(b *Batch) error {
+		_ = b.Put(Key{Space: Fact}, 0, 5, strings.NewReader("123"))
+		return nil
+	})
+	if !errors.Is(err, io.ErrUnexpectedEOF) || s.Current() != base {
+		t.Fatalf("short staging published: %v", err)
+	}
+	for _, budget := range []*int64{&s.limits.PinnedBytes, &s.limits.SnapshotBytes} {
+		saved := *budget
+		*budget = PageSize
+		err = s.Update(ctx, base, Position{1, 1, 1}, func(b *Batch) error { return b.Put(Key{Space: Fact}, 0, PageSize+1, pattern('z')) })
+		*budget = saved
+		if !errors.Is(err, ErrBusy) || s.Current() != base {
+			t.Fatalf("unreadable root admitted: %v", err)
+		}
+		if err := s.Collect(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.db.Exec("VACUUM"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec("PRAGMA max_page_count=64"); err != nil {
+		t.Fatal(err)
+	}
+	err = s.Update(ctx, base, Position{1, 1, 1}, func(b *Batch) error { return b.Put(Key{Space: Fact}, 0, 1<<20, pattern('y')) })
+	if err == nil || s.Current() != base {
+		t.Fatalf("capacity failure published: %v", err)
+	}
+	checkReleased(t, s)
+}

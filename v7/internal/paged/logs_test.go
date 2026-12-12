@@ -1,0 +1,106 @@
+package paged
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+type boundedSink struct{ bytes.Buffer }
+
+func (w *boundedSink) Write(p []byte) (int, error) {
+	if len(p) > PageSize {
+		return 0, ErrCorrupt
+	}
+	return w.Buffer.Write(p)
+}
+
+func TestPagedLogWire(t *testing.T) {
+	s := open(t, t.TempDir())
+	texts := []string{
+		"", strings.Repeat("<", PageSize), strings.Repeat("x", PageSize-1) + "🍄\n\\\"<>&\x00",
+		strings.Repeat("界", PageSize) + "\u2028\u2029", "\xff\xe2\x82",
+	}
+	var logs []contract.Log
+	update(t, s, func(b *Batch) error {
+		for i, text := range texts {
+			key := Key{Space: Log, Owner: 7, Seq: uint64(i + 1)}
+			logs = append(logs, contract.Log{Seq: int64(key.Seq), Attempt: 3, Text: text})
+			if err := b.Put(key, 3, int64(len(text)), strings.NewReader(text)); err != nil {
+				return err
+			}
+		}
+		return put(b, Key{Space: Log, Owner: 8, Seq: 1}, "another job")
+	})
+	for _, after := range []int{0, 1, len(logs)} {
+		var expected bytes.Buffer
+		if err := json.NewEncoder(&expected).Encode(logs[after:]); err != nil {
+			t.Fatal(err)
+		}
+		var wire boundedSink
+		if err := s.Read(t.Context(), func(v *View) error { return v.logs(&wire, 7, uint64(after)) }); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(wire.Bytes(), expected.Bytes()) {
+			t.Fatalf("changed log wire after %d: %d vs %d", after, wire.Len(), expected.Len())
+		}
+		var row strings.Builder
+		cursor, err := ConsumeLogs(&wire, int64(after), func(seq, attempt int64, text string, last bool) error {
+			row.WriteString(text)
+			if last {
+				encoded, _ := json.Marshal(texts[seq-1])
+				var want string
+				if err := json.Unmarshal(encoded, &want); err != nil || row.String() != want || attempt != 3 {
+					return ErrCorrupt
+				}
+				row.Reset()
+			}
+			return nil
+		})
+		if err != nil || cursor != int64(len(logs)) {
+			t.Fatalf("incomplete wire: %d %v", cursor, err)
+		}
+	}
+	checkReleased(t, s)
+}
+
+func TestPagedReadDeadline(t *testing.T) {
+	s := open(t, t.TempDir())
+	s.limits.Lifetime = time.Millisecond
+	err := s.Read(t.Context(), func(v *View) error {
+		<-v.ctx.Done()
+		_, err := v.Next(Key{})
+		return err
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expired reader: %v", err)
+	}
+	checkReleased(t, s)
+}
+
+func TestPagedReadBarrier(t *testing.T) {
+	s := open(t, t.TempDir())
+	handler := s.Logs(func(context.Context, string) (uint64, uint64, error) { return 1, 1, nil })
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	for after, status := range map[string]int{"-1": 400, "0": 503} {
+		resp, err := srv.Client().Get(srv.URL + "/api/jobs/job/logs?after=" + after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != status {
+			t.Fatalf("cursor %s: %d", after, resp.StatusCode)
+		}
+	}
+	checkReleased(t, s)
+}
