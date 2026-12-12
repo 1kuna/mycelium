@@ -17,30 +17,6 @@ import (
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
-// Bootstrap creates one new member's log. All members must be provisioned
-// from the same manifest. A partial creation cannot be mistaken for a join.
-func Bootstrap(paths memberfs.Paths, id store.ReplicaID, conf pb.ConfState) error {
-	return bootstrap(paths, id, conf, (*os.File).Sync)
-}
-
-func bootstrap(paths memberfs.Paths, id store.ReplicaID, conf pb.ConfState, sync func(*os.File) error) error {
-	return bootstrapWith(paths, id, conf, sync, memberfs.MarkAttempt)
-}
-
-func bootstrapWith(paths memberfs.Paths, id store.ReplicaID, conf pb.ConfState, sync func(*os.File) error, mark func(*os.File, string) error) error {
-	if err := validateConfig(id, conf); err != nil {
-		return errors.Join(ErrInvalidBootstrap, err)
-	}
-	roots, err := paths.Open()
-	if err != nil {
-		return err
-	}
-	defer roots.Close()
-	return withBootstrapLock(roots.Log, filepath.Base(paths.Log), sync, func(stage logStage) error {
-		return stage.publish(id, conf, sync, mark)
-	})
-}
-
 func withBootstrapLock(root *os.Root, name string, sync func(*os.File) error, publish func(logStage) error) error {
 	lockName := name + ".bootstrap.lock"
 	lock, err := root.OpenFile(lockName, os.O_CREATE|os.O_RDWR, 0600)
@@ -49,6 +25,9 @@ func withBootstrapLock(root *os.Root, name string, sync func(*os.File) error, pu
 	}
 	defer lock.Close()
 	if err := localfs.TryLock(lock); err != nil {
+		if localfs.LockBusy(err) {
+			return bootstrapBusyHold(err)
+		}
 		return err
 	}
 	lockInfo, err := lock.Stat()
@@ -72,11 +51,21 @@ func withBootstrapLock(root *os.Root, name string, sync func(*os.File) error, pu
 	return publish(stage)
 }
 
-func (stage logStage) publish(id store.ReplicaID, conf pb.ConfState, sync func(*os.File) error, mark func(*os.File, string) error) error {
-	root, name := stage.root, stage.name
-	if _, err := root.Lstat(name); err == nil {
-		return os.ErrExist
+func (s logStage) preflight() error {
+	if err := s.matches(s.name+".bootstrap.lock", s.lock); err != nil {
+		return stagingHold("The log bootstrap lock changed identity", err)
+	}
+	if _, err := s.root.Lstat(s.name); err == nil {
+		return occupiedLogHold(s.name)
 	} else if !errors.Is(err, os.ErrNotExist) {
+		return memberfs.StorageHold("log", s.root.Name(), err)
+	}
+	return nil
+}
+
+func (stage logStage) publish(id store.ReplicaID, conf pb.ConfState, sync func(*os.File) error, mark func(*os.File, string) error, bind func() error) error {
+	root, name := stage.root, stage.name
+	if err := stage.preflight(); err != nil {
 		return err
 	}
 	// The pending name is a second link to the held lock. Its random
@@ -137,6 +126,22 @@ func (stage logStage) publish(id store.ReplicaID, conf pb.ConfState, sync func(*
 	if err != nil {
 		return err
 	}
+	if err := stage.matches(stage.witness, info); err != nil {
+		return err
+	}
+	// All reversible work, including initialization and fsync, precedes
+	// the source transaction. Keep this lock until publication is durable.
+	if err := stage.matches(stage.pending, stage.lock); err != nil {
+		return stagingHold("The pending log claim changed before binding", err)
+	}
+	if err := stage.preflight(); err != nil {
+		return err
+	}
+	if err := bind(); err != nil {
+		return err
+	}
+	// Binding can wait on the source writer. Verify the exact staged
+	// inode again immediately before creating its public link.
 	if err := stage.matches(stage.witness, info); err != nil {
 		return err
 	}

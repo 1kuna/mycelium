@@ -1,6 +1,7 @@
 package shared
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -89,7 +90,9 @@ func newNetwork(t *testing.T, root string, source *store.DB, bootstrap store.Rep
 		if err != nil {
 			t.Fatal(err)
 		}
-		bootstrap.SealedSeq = source.Seq()
+		if err := Seal(journal, bootstrap.Cluster, conf, bytes.NewReader(bootstrap.Manifest[:])); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for id := uint64(1); id <= 5; id++ {
 		bootstrap.Member = id
@@ -100,17 +103,18 @@ func newNetwork(t *testing.T, root string, source *store.DB, bootstrap store.Rep
 		r := &replica{id: bootstrap, path: filepath.Join(dir, "raft.db"), applied: Genesis}
 		m.peers[id] = r
 		paths := logPaths(r.path)
-		if err := Bootstrap(paths, r.id, conf); err != nil {
-			t.Fatal(err)
-		}
 		if source != nil {
 			r.queuePath = paths.Queue
 			if _, err := journal.BackupSeed(t.Context(), paths); err != nil {
 				t.Fatal(err)
 			}
-			if err := journal.BindReplica(paths, r.id); err != nil {
+			var err error
+			r.id, err = Provision(journal, paths, bootstrap.Cluster, id, conf, bytes.NewReader(bootstrap.Manifest[:]))
+			if err != nil {
 				t.Fatal(err)
 			}
+		} else if err := bootstrapLog(paths, r.id, conf); err != nil {
+			t.Fatal(err)
 		}
 		m.start(id)
 		t.Cleanup(func() { m.stop(id) })

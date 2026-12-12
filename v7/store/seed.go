@@ -207,7 +207,7 @@ func (d *DB) confirmSeed(root *os.Root, id, path string) error {
 func publicationExpired() error {
 	reason := contract.Reason{
 		Code: contract.ReasonCustodyUnconfirmed, Owner: contract.OwnerOperator,
-		Detail: "The source journal no longer holds the seed pin",
+		Detail: "The source journal has no confirmed live pin for this seed",
 		Clears: "A new seed covers the retained journal.",
 		Next:   "Finish recovery of pending staging, then take a fresh backup.",
 	}
@@ -355,7 +355,7 @@ func (d *DB) copySeed(ctx context.Context, id string, dir *os.Root, created os.F
 	}
 	// The source holds the pinned suffix. A seed needs only its own facts
 	// and client receipts, never a second copy of the source journal.
-	if _, err := copy.ExecContext(ctx, clearJournal); err != nil {
+	if _, err := copy.ExecContext(ctx, clearJournal+"; DROP TABLE migration_members; DROP TABLE migration_seals"); err != nil {
 		return err
 	}
 	// This table belongs only to the staged copy. Commit it in the main
