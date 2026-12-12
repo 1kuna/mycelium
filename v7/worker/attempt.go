@@ -723,8 +723,16 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		// The cap applies to the whole tree, including sidecar readiness.
 		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "memory_killed"}
 	case exit.DiskFull || exit.OOM:
-		launch := contract.Cause{Operation: "launch", Class: "host"}
-		res.Outcome, res.Cause = contract.OutcomeHostFault, launch.Headroom(exit.ResourceError())
+		// New supervisors also set the legacy DiskFull flag. Keep their
+		// precise launch reason when normalizing a resource exit.
+		res.Outcome = contract.OutcomeHostFault
+		if c := exit.Cause; c != nil && c.Operation == "launch" && c.Class == "host" {
+			res.Cause = c.Headroom(nil)
+		}
+		if res.Cause == nil {
+			launch := contract.Cause{Operation: "launch", Class: "host"}
+			res.Cause = launch.Headroom(exit.ResourceError())
+		}
 		w.refreshAfterLaunchFault(res.Cause)
 	case exit.Cause != nil:
 		w.refreshAfterLaunchFault(exit.Cause)
