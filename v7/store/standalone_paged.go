@@ -65,7 +65,20 @@ func ExportStandalone(ctx context.Context, source *paged.Store, dir string, limi
 		return paged.ErrBase
 	}
 	if err := CopyPagedSeed(ctx, source, dir, limits, expected); err != nil {
-		return err
+		// A crash may have committed the writer marker before the caller
+		// learned the result. Only that exact, still unused export can retry.
+		if !errors.Is(err, paged.ErrBase) || source.Current() != expected {
+			return err
+		}
+		prior, openErr := paged.OpenWriter(dir, limits, expected)
+		if openErr != nil {
+			return errors.Join(err, openErr)
+		}
+		defer prior.Close()
+		if prior.Current() != expected {
+			return paged.ErrBase
+		}
+		return prior.Read(ctx, func(v *paged.View) error { return v.Verify() })
 	}
 	dst, err := paged.Open(dir, expected.Cluster, limits)
 	if err != nil {
@@ -89,15 +102,12 @@ func OpenPagedStandalone(ctx context.Context, dir string, limits paged.Limits, s
 	if writer != paged.Format || seal.Version != writer {
 		return nil, paged.ErrBase
 	}
-	if _, err := os.Lstat(filepath.Join(dir, "projection.db")); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	s, err := paged.Open(dir, seal.Cluster, limits)
+	s, err := paged.OpenWriter(dir, limits, seal)
 	if err != nil {
 		return nil, err
-	}
-	if err := s.CheckWriter(ctx, seal); err != nil {
-		return nil, errors.Join(err, s.Close())
 	}
 	return &PagedStandalone{data: s}, nil
 }
@@ -244,6 +254,14 @@ func (t *PagedTx) Append(table string, size int64, data io.Reader, cols ...any) 
 		return 0, t.fail(err)
 	}
 	var raw bytes.Buffer
+	key := columnKey("sqlite_sequence", counter, 2)
+	record, err := t.b.View().Seek(key)
+	if err != nil && err != io.EOF {
+		return 0, t.fail(err)
+	}
+	if record.Key == key && (record.Size != 8 || record.Attribute != int64(slices.Index(storageClasses, "integer"))) {
+		return 0, t.fail(paged.ErrCorrupt)
+	}
 	err = CopyColumn(t.b.View(), "sqlite_sequence", counter, "seq", &raw)
 	var n int64
 	if err == nil {

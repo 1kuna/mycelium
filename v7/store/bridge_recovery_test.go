@@ -58,7 +58,7 @@ func TestBridgeCrash(t *testing.T) {
 				stmt = "AFTER UPDATE ON active"
 			}
 			sqlite.RegisterConnectionHook(func(conn sqlite.ExecQuerierContext, dsn string) error {
-				if !strings.Contains(dsn, "projection.db") {
+				if !strings.Contains(dsn, "projection.db") || strings.Contains(dsn, "mode=ro") {
 					return nil
 				}
 				_, err := conn.ExecContext(ctx, "CREATE TEMP TRIGGER stop "+stmt+" BEGIN SELECT bridge_exit(); END", nil)
@@ -199,6 +199,9 @@ func TestBridgeStandaloneDiff(t *testing.T) {
 	if err := ExportStandalone(ctx, p, dir, bridgeLimits, root, paged.Format); err != nil {
 		t.Fatal(err)
 	}
+	if err := ExportStandalone(ctx, p, dir, bridgeLimits, root, paged.Format); err != nil {
+		t.Fatalf("retry sealed export: %v", err)
+	}
 	w, err := OpenPagedStandalone(ctx, dir, bridgeLimits, root, paged.Format)
 	if err != nil {
 		t.Fatal(err)
@@ -229,6 +232,27 @@ func TestBridgeStandaloneDiff(t *testing.T) {
 			t.Fatal(err)
 		}
 		checkProjection(t, w.data, d)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if other, err := paged.Open(dir, bridgeCluster, bridgeLimits); err == nil {
+		other.Close()
+		t.Fatal("ordinary seed opened writer")
+	}
+	forged := root
+	forged.Digest[0] ^= 1
+	if other, err := OpenPagedStandalone(ctx, dir, bridgeLimits, forged, paged.Format); err == nil {
+		other.Close()
+		t.Fatal("writer accepted different seal")
+	}
+	alias := t.TempDir()
+	if err := os.Link(filepath.Join(dir, "projection.db"), filepath.Join(alias, "projection.db")); err != nil {
+		t.Fatal(err)
+	}
+	if other, err := OpenPagedStandalone(ctx, alias, bridgeLimits, root, paged.Format); err == nil {
+		other.Close()
+		t.Fatal("writer accepted alias")
 	}
 }
 

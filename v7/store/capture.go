@@ -191,3 +191,41 @@ func (c *journalCapture) finish(t *Tx, commit Commit) error {
 	_, err := c.tx.Exec("UPDATE migration_budget SET retained=retained+?", c.written+sha256.Size)
 	return err
 }
+
+// SQLite buffers an entire RETURNING result before yielding its first row.
+// Materialize just the selected keys on disk for retention deletes. Evaluate
+// the predicate once, including any LIMIT, and replay exactly that set.
+func (c *journalCapture) remove(table, where string, args ...any) (int64, error) {
+	names := columns(table, true)
+	if _, err := c.tx.Exec("CREATE TEMP TABLE pending_delete AS SELECT rowid AS rid"+prefixed(names)+" FROM "+table+" WHERE "+where, args...); err != nil {
+		return 0, err
+	}
+	result, err := c.tx.Exec("DELETE FROM " + table + " WHERE rowid IN (SELECT rid FROM pending_delete)")
+	if err != nil {
+		return 0, err
+	}
+	rows, err := c.tx.Query("SELECT * FROM pending_delete ORDER BY rowid")
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var n int64
+	for rows.Next() {
+		e, err := scanEffect(rows, table, true, len(names))
+		if err != nil {
+			return 0, err
+		}
+		if err := c.add(e); err != nil {
+			return 0, err
+		}
+		n++
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if count, err := result.RowsAffected(); err != nil || count != n {
+		return 0, errJournalRecord
+	}
+	_, err = c.tx.Exec("DROP TABLE pending_delete")
+	return n, err
+}

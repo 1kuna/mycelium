@@ -138,6 +138,10 @@ INSERT INTO generations VALUES(1);`
 // Open owns a dedicated projection directory. The process lock makes
 // in-memory reader pins authoritative until the last handle closes.
 func Open(dir string, cluster [16]byte, limits Limits) (*Store, error) {
+	return openStore(dir, cluster, limits, nil)
+}
+
+func openStore(dir string, cluster [16]byte, limits Limits, seal *Root) (*Store, error) {
 	const walReserve = 16 << 20
 	if cluster == [16]byte{} || limits.DiskBytes <= walReserve || limits.SnapshotBytes <= 0 ||
 		limits.SnapshotBytes >= (limits.DiskBytes-walReserve)/2 || limits.PinnedBytes <= 0 || limits.Lifetime <= 0 {
@@ -165,6 +169,14 @@ func Open(dir string, cluster [16]byte, limits Limits) (*Store, error) {
 	dsn := url.URL{Scheme: "file", Path: path, RawQuery: fmt.Sprintf("mode=rwc&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"+
 		"&_pragma=cache_size(-8192)&_pragma=mmap_size(0)&_pragma=wal_autocheckpoint(256)"+
 		"&_pragma=journal_size_limit(4194304)&_pragma=max_page_count(%d)", pages)}
+	before, err := os.Lstat(filepath.Join(abs, "projection.db"))
+	if err == nil {
+		if err := checkRole(abs, dsn, before, seal); err != nil {
+			return nil, errors.Join(err, lock.Close())
+		}
+	} else if !os.IsNotExist(err) || seal != nil {
+		return nil, errors.Join(err, lock.Close())
+	}
 	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		lock.Close()
@@ -184,7 +196,7 @@ func Open(dir string, cluster [16]byte, limits Limits) (*Store, error) {
 	if err == nil {
 		s.file, err = os.Lstat(filepath.Join(abs, "projection.db"))
 	}
-	if err != nil || !s.file.Mode().IsRegular() {
+	if err != nil || !s.file.Mode().IsRegular() || before != nil && !os.SameFile(before, s.file) {
 		s.Close()
 		return nil, errors.Join(ErrBase, err)
 	}

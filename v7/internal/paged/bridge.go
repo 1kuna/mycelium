@@ -2,11 +2,15 @@ package paged
 
 import (
 	"context"
+	"database/sql"
 	"encoding/binary"
 	"errors"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
+
+	"mycelium/v7/internal/memberfs"
 )
 
 // Replace builds a fresh index from a verified seed. Reuse the object
@@ -113,30 +117,84 @@ func (s *Store) BindWriter(ctx context.Context, expected Root) error {
 		if err := check(); err != nil {
 			return err
 		}
+		custody, err := writerCustody(filepath.Dir(s.lock.Name()), s.file)
+		if err != nil {
+			return err
+		}
 		raw, _ := binary.Append(nil, binary.BigEndian, expected)
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
 		defer tx.Rollback()
-		if _, err := tx.Exec("CREATE TABLE writer(id INTEGER PRIMARY KEY CHECK(id=1), root BLOB NOT NULL)"); err != nil {
+		if _, err := tx.Exec("CREATE TABLE writer(id INTEGER PRIMARY KEY CHECK(id=1), root BLOB NOT NULL, custody TEXT NOT NULL)"); err != nil {
 			return err
 		}
-		if _, err := tx.Exec("INSERT INTO writer VALUES(1,?)", raw); err != nil {
+		if _, err := tx.Exec("INSERT INTO writer VALUES(1,?,?)", raw, custody); err != nil {
 			return err
 		}
 		return tx.Commit()
 	})
 }
 
-func (s *Store) CheckWriter(ctx context.Context, expected Root) error {
-	raw, _ := binary.Append(nil, binary.BigEndian, expected)
-	var ok bool
-	if err := s.db.QueryRowContext(ctx, "SELECT root=? FROM writer WHERE id=1", raw).Scan(&ok); err != nil {
+func writerCustody(dir string, info os.FileInfo) (string, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	return memberfs.Custody(root, "projection", "projection.db", info)
+}
+
+// Check the stored seal and physical custody read-only before a writable
+// SQLite connection can checkpoint an alias's WAL into the original.
+func checkRole(dir string, dsn url.URL, info os.FileInfo, seal *Root) error {
+	if !info.Mode().IsRegular() {
+		return ErrBase
+	}
+	dsn.RawQuery = "mode=ro&_pragma=query_only(1)"
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
 		return err
 	}
-	if !ok || expected.Index == 0 || expected.Version != Format || expected.Cluster != s.Current().Cluster {
+	defer db.Close()
+	var writer bool
+	if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='writer')").Scan(&writer); err != nil {
+		return err
+	}
+	if writer != (seal != nil) {
+		return ErrBase
+	}
+	if !writer {
+		return nil
+	}
+	custody, err := writerCustody(dir, info)
+	if err != nil {
+		return err
+	}
+	raw, _ := binary.Append(nil, binary.BigEndian, *seal)
+	var ok bool
+	if err := db.QueryRow("SELECT root=? AND custody=? FROM writer WHERE id=1", raw, custody).Scan(&ok); err != nil {
+		return err
+	}
+	if !ok {
 		return ErrBase
 	}
 	return nil
+}
+
+func OpenWriter(dir string, limits Limits, seal Root) (*Store, error) {
+	if seal.Index == 0 || seal.Version != Format {
+		return nil, ErrBase
+	}
+	s, err := openStore(dir, seal.Cluster, limits, &seal)
+	if err != nil {
+		return nil, err
+	}
+	current := s.Current()
+	if current.Index < seal.Index || current.Term != seal.Term || current.Sequence < seal.Sequence ||
+		current.Index-seal.Index != current.Sequence-seal.Sequence || current.Index == seal.Index && current != seal {
+		return nil, errors.Join(ErrBase, s.Close())
+	}
+	return s, nil
 }

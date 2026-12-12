@@ -194,3 +194,49 @@ func TestBridgeExpiry(t *testing.T) {
 	}
 	checkJournalBytes(t, d, 0)
 }
+
+func TestBridgeJournalDamage(t *testing.T) {
+	ctx := t.Context()
+	d := batchDB(t, filepath.Join(t.TempDir(), "db"), time.Unix(100, 0))
+	j := startJournal(t, d)
+	_, path := backupSeed(t, j)
+	seed, err := OpenSeed(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seed.Close()
+	base := sourceDigest(t, seed)
+	if _, err := d.Write(func(tx *Tx) error {
+		for i := 0; i < 12; i++ {
+			if _, err := tx.Append(Logs, strings.Repeat("x", 32768), "job", int64(i)); err != nil {
+				return err
+			}
+		}
+		_, err := tx.Exec(Logs, "n<=?", 11)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var checksum []byte
+	if err := d.r.QueryRow("SELECT batch FROM migration_parts WHERE seq=1 AND part=-1").Scan(&checksum); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.w.Exec("UPDATE migration_parts SET batch=zeroblob(32) WHERE seq=1 AND part=-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.ReplayNext(ctx, seed); !errors.Is(err, errJournalRecord) || seed.Seq() != 0 || sourceDigest(t, seed) != base {
+		t.Fatalf("corrupt batch escaped rollback: %v", err)
+	}
+	if _, err := d.w.Exec("UPDATE migration_parts SET batch=? WHERE seq=1 AND part=-1", checksum); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.ReplayNext(ctx, seed); err != nil {
+		t.Fatal(err)
+	}
+	if sourceDigest(t, seed) != sourceDigest(t, d) {
+		t.Fatal("legacy replay lost rows")
+	}
+	if _, _, err := inspectSeed(ctx, seed.r); err != nil {
+		t.Fatal(err)
+	}
+}
