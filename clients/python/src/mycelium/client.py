@@ -13,6 +13,7 @@ import datetime as dt
 import json
 import math
 import os
+import random
 import ssl
 import shutil
 import signal
@@ -42,6 +43,48 @@ TERMINAL = {"succeeded", "failed", "cancelled"}
 # Labels the client's own readers send; any other mapping is labelled python.
 _READER_ORIGINS = {"job_spec", "extension"}
 _NOTIFY_SUBMIT_PATH = "/api/jobs/notify"
+QUEUE_RETRY_WINDOW = 120.0
+
+
+class _QueueRecovery:
+    """Bound consecutive failures while leaving healthy requests untimed."""
+
+    def __init__(self, clock, jitter):
+        self.clock = clock
+        self.jitter = jitter or random.random
+        self.deadline = None
+        self.delay = RECOVERY_PERIOD
+        self.last_error = None
+        self.pressure = Pace(jitter=jitter)
+
+    def expired(self, owner_end):
+        return (self.deadline is not None
+                and (owner_end is None or self.deadline < owner_end)
+                and self.clock.monotonic() >= self.deadline)
+
+    def error(self):
+        return TimeoutError(f"queue still unavailable after {QUEUE_RETRY_WINDOW:g}s of retries")
+
+    def end(self, owner_end):
+        if self.deadline is None:
+            return owner_end
+        return self.deadline if owner_end is None else min(self.deadline, owner_end)
+
+    def pause(self, error, owner_end, started):
+        now = self.clock.monotonic()
+        if isinstance(error, APIError) and error.status == 429:
+            self.pressure.observe(now - started)
+            delay = self.pressure.next(now, error=error)
+        else:
+            if self.deadline is None:
+                self.deadline = now + QUEUE_RETRY_WINDOW
+                print("myce: queue appears to be restarting; retrying", file=sys.stderr)
+            self.last_error = error
+            factor = 1 + self.jitter()
+            delay = max(min(10.0, self.delay * factor), getattr(error, "retry_after", 0) * factor)
+            self.delay = min(10.0, 2 * self.delay)
+        end = self.end(owner_end)
+        self.clock.sleep(delay if end is None else min(delay, max(0, end - now)))
 
 
 class UnsupportedTLSRuntimeError(RuntimeError):
@@ -384,8 +427,15 @@ class Client:
 
     @staticmethod
     def _retryable(error: Exception, policy: str) -> bool:
-        if isinstance(error, QueueStalledError):
+        if isinstance(error, TransferStalledError) and policy != "upload":
             return False
+        if isinstance(error, QueueStalledError):
+            cause = error.cause
+            # A progress probe reaching an unavailable listener is different
+            # from a queue reporting that its lock has stopped advancing.
+            if isinstance(cause, URLError) and not isinstance(cause.reason, OSError):
+                return False
+            return cause is not None and Client._retryable(cause, policy)
         cause = error.reason if isinstance(error, URLError) else error
         if isinstance(cause, ssl.SSLError):
             # Only known broken-record/connection failures are recoverable.
@@ -403,7 +453,8 @@ class Client:
                     "observation_shed_control_pressure"}
             if policy == "wait":
                 return error.code != "job_reply_invalid" and (error.status in {408, 429} or error.status >= 500)
-            return error.status in {429, 503} and error.code != "file_blob_unavailable"
+            return error.status in {429, 502, 503, 504} and error.code not in {
+                "job_reply_invalid", "file_blob_unavailable", "custody_pending", "file_store_busy"}
         return policy in {"read", "keyed", "upload", "wait"}
 
     def _pause(self, pace: Pace, *, end: float | None = None,
@@ -426,24 +477,28 @@ class Client:
         progress, when given, returns the monotonic time the operation last
         made progress, so a failure costs only the work since then.
         """
-        pace = Pace(jitter=self._jitter)
+        recovery = _QueueRecovery(self._clock, self._jitter) if policy in {"read", "keyed"} else None
         backoff = Backoff(jitter=self._jitter)
         while True:
             started = self._clock.monotonic()
-            remaining = None if end is None else end - started
+            if recovery is not None and recovery.expired(end):
+                raise recovery.error() from recovery.last_error
+            attempt_end = recovery.end(end) if recovery is not None else end
+            remaining = None if attempt_end is None else attempt_end - started
             if remaining is not None and remaining <= 0:
                 raise expired()
             try:
                 return operation(remaining)
             except REQUEST_ERRORS as error:
+                if recovery is not None and recovery.expired(end):
+                    raise recovery.error() from error
                 if not self._retryable(error, policy):
                     raise
-                if progress is None:
-                    pace.observe(self._clock.monotonic() - started)
-                    self._pause(pace, end=end, error=error)
+                if recovery is not None:
+                    recovery.pause(error, end, started)
                     continue
                 since = started
-                last = progress()
+                last = progress() if progress is not None else None
                 if last is not None and last > since:
                     since = last
                     backoff.progress()
@@ -516,22 +571,28 @@ class Client:
 
     def _call(self, method: str, path: str, body: Any = None,
               *, timeout: float | None = None, raw: bool = False, retry: bool = True,
-              headers: Mapping[str, str] | None = None, deadline: float | None = None) -> Any:
+              headers: Mapping[str, str] | None = None, deadline: float | None = None,
+              replay_safe: bool = False) -> Any:
         data = None if body is None else json.dumps(body, default=_json_default, allow_nan=False).encode()
         request = Request(self.url + path, data=data, method=method, headers={
             "Authorization": "Bearer " + self.token, "Content-Type": "application/json",
             "User-Agent": USER_AGENT, **(headers or {})})
         budget = self.timeout if timeout is None else timeout
         end = None if budget is None else self._clock.monotonic() + budget
-        replay_safe = method == "POST" and (path in {"/api/wait", "/api/resolve", "/api/files/preflight", "/api/extensions"}
-                                            or path in {"/api/jobs", _NOTIFY_SUBMIT_PATH} and bool(body and body.get("submission_key")))
+        retry_read = retry and (replay_safe or method in {"GET", "HEAD"})
+        replay_safe = replay_safe or method == "POST" and (
+            path in {"/api/wait", "/api/resolve", "/api/files/preflight", "/api/extensions"}
+            or path in {"/api/jobs", _NOTIFY_SUBMIT_PATH} and bool(body and body.get("submission_key")))
         def attempt(remaining: float | None) -> Any:
             def run() -> Any:
                 with self._open_request(request, timeout=remaining, replay_safe=replay_safe) as response:
                     reply = _read_reply(response)
                     return reply if raw else json.loads(reply)
-            return self._watched(method, path, run, deadline=deadline)
-        return self._request(attempt, policy="read" if retry and method in {"GET", "HEAD"} else "none", end=end)
+            attempt_end = None if remaining is None else self._clock.monotonic() + remaining
+            if deadline is not None:
+                attempt_end = deadline if attempt_end is None else min(attempt_end, deadline)
+            return self._watched(method, path, run, deadline=attempt_end)
+        return self._request(attempt, policy="read" if retry_read else "none", end=end)
 
     def _watched(self, method: str, path: str, run: Callable[[], Any],
                  *, deadline: float | None = None) -> Any:
@@ -632,10 +693,10 @@ class Client:
         end = None if budget is None else self._clock.monotonic() + budget
         def attempt(remaining):
             if notify is not None:
-                return self._call("POST", _NOTIFY_SUBMIT_PATH, spec, timeout=remaining,
+                return self._call("POST", _NOTIFY_SUBMIT_PATH, spec, timeout=remaining, retry=False,
                                   headers={"X-Myce-Completion-Target": notify})
             try:
-                return self._call("POST", "/api/jobs", spec, timeout=remaining)
+                return self._call("POST", "/api/jobs", spec, timeout=remaining, retry=False)
             except APIError as error:
                 # The previous queue may reject the label before creating work.
                 if (spec.get("authoring_origin") != "python" or error.code != "job_execution_invalid"
@@ -643,7 +704,7 @@ class Client:
                     raise
                 del spec["authoring_origin"]
                 remaining = None if end is None else max(0, end - self._clock.monotonic())
-                return self._call("POST", "/api/jobs", spec, timeout=remaining)
+                return self._call("POST", "/api/jobs", spec, timeout=remaining, retry=False)
         return self._request(attempt, policy="keyed" if spec.get("submission_key") else "none", end=end,
                              expired=lambda: TimeoutError("timed out submitting keyed job; retry the same key"))
 
@@ -782,12 +843,16 @@ class Client:
                 print(str(detached), file=sys.stderr)
                 raise detached from None
 
-    def _file_request(self, method, path, data=None, headers=None, size=0, *, timing=None, deadline=None, retry=True):
+    def _file_request(self, method, path, data=None, headers=None, size=0, *,
+                      timing=None, deadline=None, retry=True, headers_timeout=None):
         end = deadline if deadline is not None else (None if self.transfer_timeout is None else self._clock.monotonic() + self.transfer_timeout)
         def attempt(remaining: float | None) -> Any:
             started = self._clock.monotonic()
             try:
                 if timing is None:
+                    if headers_timeout is not None:
+                        return self._file_request_once(method, path, data, headers, size, remaining,
+                                                       headers_timeout=headers_timeout)
                     return self._file_request_once(method, path, data, headers, size, remaining)
                 response = self._file_request_once(method, path, data, headers, size, remaining, timing)
             except TransferStalledError:
@@ -807,7 +872,8 @@ class Client:
                              end=end, expired=lambda: TransferStalledError("file transfer owner timeout"))
 
     def _file_request_once(self, method: str, path: str, data: bytes | _UploadBody | None = None,
-                      headers: Mapping[str, str] | None = None, size: int = 0, owner_timeout=None, timing=None):
+                           headers: Mapping[str, str] | None = None, size: int = 0,
+                           owner_timeout=None, timing=None, *, headers_timeout=None):
         """size is the blob the queue may verify before replying; 0 when none."""
         budget = self._transfer_idle
         headers = dict(headers or {})
@@ -826,6 +892,9 @@ class Client:
         if owner_timeout is not None:
             request._mycelium_transfer_deadline = time.monotonic() + owner_timeout
             budget = owner_timeout if budget is None else min(budget, owner_timeout)
+        if headers_timeout is not None:
+            request._mycelium_header_deadline = time.monotonic() + headers_timeout
+            budget = headers_timeout if budget is None else min(budget, headers_timeout)
         opener = self._urlopen
         if opener is urlopen:
             from .transfer import file_opener
@@ -1014,19 +1083,43 @@ class Client:
             with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as stream:
                 temporary = Path(stream.name)
                 digest, received = hashlib.sha256(), 0
+                end = None if self.transfer_timeout is None else self._clock.monotonic() + self.transfer_timeout
+
+                def attempt(remaining):
+                    nonlocal received
+                    path = "/api/files/blobs/" + sha
+                    headers = {"Range": f"bytes={received}-"} if received else None
+                    try:
+                        response = self._file_request("GET", path, headers=headers, size=size,
+                                                      deadline=end, retry=False, headers_timeout=remaining)
+                    except TransferStalledError as error:
+                        raise TimeoutError(str(error)) from error
+                    with response:
+                        if received and (response.status != 206 or
+                                         response.headers.get("Content-Range") != f"bytes {received}-{size - 1}/{size}"):
+                            raise ValueError("queue returned an invalid download resume range")
+                        expected_length = str(size - received)
+                        try:
+                            for chunk in iter(lambda: response.read1(1024 * 1024), b""):
+                                received += len(chunk)
+                                if received > size:
+                                    raise ValueError("artifact exceeds declared size")
+                                stream.write(chunk)
+                                digest.update(chunk)
+                        except http.client.IncompleteRead:
+                            raise IncompleteReplyError("download ended early") from None
+                        except TimeoutError:
+                            raise TransferStalledError("file transfer stalled during download") from None
+                        if received < size:
+                            if getattr(response, "headers", {}).get("Content-Length") == expected_length:
+                                raise IncompleteReplyError("download ended early")
+                            raise ValueError("artifact identity mismatch")
+
                 try:
-                    with self._file_request("GET", "/api/files/blobs/" + sha, size=size) as response:
-                        for chunk in iter(lambda: response.read(1024 * 1024), b""):
-                            received += len(chunk)
-                            if received > size:
-                                raise ValueError("artifact exceeds declared size")
-                            digest.update(chunk)
-                            stream.write(chunk)
-                except TransferStalledError as error:
+                    self._request(attempt, policy="read", end=end,
+                                  expired=lambda: TransferStalledError("file transfer owner timeout"))
+                except TimeoutError as error:
                     raise TransferStalledError(str(error), "result_download_failed") from None
-                except (TimeoutError, socket.timeout):
-                    raise TransferStalledError(
-                        "file transfer stalled during download", "result_download_failed") from None
                 if received != size or digest.hexdigest() != sha:
                     raise ValueError("artifact identity mismatch")
                 stream.flush()
@@ -1158,14 +1251,14 @@ class Client:
         })
 
     def cancel(self, job_id: str) -> dict[str, Any]:
-        """Acknowledge no future execution; release may still be pending."""
-        return self._call("POST", f"/api/jobs/{quote(job_id, safe='')}/cancel", {})
+        """Acknowledge no future execution with an idempotent cancellation."""
+        return self._call("POST", f"/api/jobs/{quote(job_id, safe='')}/cancel", {}, replay_safe=True)
 
     def cancel_submission(self, project: str, submission_key: str) -> dict[str, Any]:
         """Cancel a project/key, reserving an unseen key against future execution."""
         return self._call("POST", "/api/jobs/cancel", {
             "project": project, "submission_key": submission_key,
-        })
+        }, replay_safe=True)
 
     def _wait_batch(self, job_ids, after, seconds, timeout, *, deadline=None):
         try:
@@ -1213,7 +1306,7 @@ class Client:
         jobs, results = {}, {}
         owner_end = None if timeout is None or timeout == math.inf else self._clock.monotonic() + timeout
         end = owner_end
-        retry_pace = Pace(jitter=self._jitter)
+        recovery = _QueueRecovery(self._clock, self._jitter)
 
         def timed_out():
             job_id = next(iter(pending))
@@ -1236,13 +1329,17 @@ class Client:
                     end = job_end if end is None else min(end, job_end)
 
         def remaining_budget():
-            remaining = math.inf if end is None else end - self._clock.monotonic()
+            if recovery.expired(end):
+                raise recovery.error() from recovery.last_error
+            attempt_end = recovery.end(end)
+            remaining = math.inf if attempt_end is None else attempt_end - self._clock.monotonic()
             if remaining <= 0:
                 raise timed_out()
             return remaining
 
         while pending:
-            seconds = math.ceil(min(20, remaining_budget()))
+            remaining = remaining_budget()
+            seconds = math.ceil(min(20, remaining))
             started = self._clock.monotonic()
             failure = None
             try:
@@ -1250,7 +1347,7 @@ class Client:
                 after = {key: jobs[key]["revision"] for key in batch if key in jobs}
                 # Allow a transport recovery period for transit beyond the hold.
                 transport_timeout = max(self.timeout or 0, seconds + RECOVERY_PERIOD)
-                observations = self._wait_batch(batch, after, seconds, transport_timeout, deadline=end)
+                observations = self._wait_batch(batch, after, seconds, transport_timeout, deadline=recovery.end(end))
                 for original, row in zip(batch, observations):
                     if "spec" not in row and "spec" in jobs.get(original, {}):
                         row["spec"] = jobs[original]["spec"]
@@ -1262,7 +1359,7 @@ class Client:
                         try:
                             budget = min(self.timeout or math.inf, remaining_budget())
                             observed = self._read_job(row["id"], timeout=budget if math.isfinite(budget) else None,
-                                                      wait=True, deadline=end)
+                                                      wait=True, deadline=recovery.end(end))
                         except REQUEST_ERRORS as error:
                             if not self._retryable(error, "wait"):
                                 raise
@@ -1287,8 +1384,9 @@ class Client:
                 failure = error
             if failure is not None:
                 remaining_budget()
-                retry_pace.observe(self._clock.monotonic() - started)
-                self._pause(retry_pace, end=end, error=failure)
+                recovery.pause(failure, end, started)
+            elif recovery.deadline is not None:
+                recovery = _QueueRecovery(self._clock, self._jitter)
 
         return [results[job_id] for job_id in ids]
 

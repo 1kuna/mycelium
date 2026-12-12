@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -102,17 +103,98 @@ func TestQueueStalledOnlyWhenProgressStops(t *testing.T) {
 	}
 }
 
-// An unreachable queue is a stall too: no answer is no progress.
-func TestUnansweredQueueStalls(t *testing.T) {
+func TestUnreachableQueueHonorsRetryWindow(t *testing.T) {
 	srv := httptest.NewServer(http.NotFoundHandler())
 	url := srv.URL
 	srv.Close()
 	c, _ := New(Config{Queue: url})
 	c.period = 10 * time.Millisecond
-	_, err := c.Job(context.Background(), "x", "")
-	var api *contract.APIError
-	if !errors.As(err, &api) || api.Code != contract.CodeQueueStalled {
-		t.Fatalf("got %v, want queue_stalled", err)
+	c.retryWindow = 80 * time.Millisecond
+	started := time.Now()
+	_, err := c.Job(t.Context(), "x", "")
+	if err == nil || !strings.Contains(err.Error(), "queue still unavailable after 80ms of retries") {
+		t.Fatalf("got %v", err)
+	}
+	if elapsed := time.Since(started); elapsed < c.retryWindow || elapsed > time.Second {
+		t.Fatalf("retry took %s", elapsed)
+	}
+}
+
+func TestInterruptedDownloadHonorsRetryWindow(t *testing.T) {
+	for _, status := range []int{502, 503, 504} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			var calls atomic.Int64
+			c := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/ping" {
+					fmt.Fprint(w, "{}")
+					return
+				}
+				if calls.Add(1) != 1 {
+					http.Error(w, "queue restarting", status)
+					return
+				}
+				w.Header().Set("Content-Length", "6")
+				w.Write([]byte("abc"))
+			}))
+			var notice bytes.Buffer
+			c.retryOutput, c.retryWindow = &notice, 100*time.Millisecond
+			dir := t.TempDir()
+			dest := filepath.Join(dir, "result")
+			if err := os.WriteFile(dest, []byte("previous"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			started := time.Now()
+			ref := contract.FileRef{SizeBytes: 6, SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("abcdef")))}
+			err := c.Get(t.Context(), ref, dest)
+			if err == nil || !strings.Contains(err.Error(), "queue still unavailable after 100ms of retries") || calls.Load() < 2 {
+				t.Fatalf("download error = %v after %d calls", err, calls.Load())
+			}
+			if elapsed := time.Since(started); elapsed < c.retryWindow || elapsed > time.Second {
+				t.Fatalf("retry took %s", elapsed)
+			}
+			got, err := os.ReadFile(dest)
+			entries, dirErr := os.ReadDir(dir)
+			if err != nil || string(got) != "previous" || dirErr != nil || len(entries) != 1 {
+				t.Fatalf("destination = %q, %v; directory = %v, %v", got, err, entries, dirErr)
+			}
+			if got := notice.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "restarting; retrying") {
+				t.Fatalf("notice = %q", got)
+			}
+		})
+	}
+}
+
+func TestRecoveredDownloadCanFinishAfterRetryWindow(t *testing.T) {
+	var calls atomic.Int64
+	body := []byte("abcdef")
+	c := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/ping" {
+			fmt.Fprint(w, "{}")
+			return
+		}
+		if calls.Add(1) == 1 {
+			w.Header().Set("Content-Length", "6")
+			w.Write(body[:3])
+			return
+		}
+		w.Header().Set("Content-Length", "3")
+		w.Header().Set("Content-Range", "bytes 3-5/6")
+		w.WriteHeader(http.StatusPartialContent)
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(150 * time.Millisecond):
+			w.Write(body[3:])
+		}
+	}))
+	c.retryWindow = 100 * time.Millisecond
+	dest := filepath.Join(t.TempDir(), "result")
+	ref := contract.FileRef{SizeBytes: int64(len(body)), SHA256: fmt.Sprintf("%x", sha256.Sum256(body))}
+	if err := c.Get(t.Context(), ref, dest); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(dest); err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("download = %q, %v", got, err)
 	}
 }
 
@@ -187,6 +269,7 @@ func fakeStore(t *testing.T, breakAt int) (*Client, map[string][]byte) {
 		if rg := r.Header.Get("Range"); rg != "" {
 			fmt.Sscanf(rg, "bytes=%d-", &from)
 			w.Header().Set("Content-Length", strconv.Itoa(len(b)-from))
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", from, len(b)-1, len(b)))
 			w.WriteHeader(http.StatusPartialContent)
 		} else {
 			w.Header().Set("Content-Length", strconv.Itoa(len(b)))
