@@ -23,6 +23,48 @@ type checkinReceipt struct {
 
 const checkinPrefix = "checkin/"
 
+const completePrefix = "complete/"
+
+// Complete has a natural retry identity: one immutable result per attempt.
+// A conflicting result cannot replace that receipt, even after a rebind.
+func (l *Leader) Complete(ctx context.Context, request contract.AttemptResult) error {
+	op, r, err := ownRequest(ctx, "complete", request)
+	if err != nil {
+		return err
+	}
+	op.ID, op.Session, op.Round = completePrefix+store.AttemptID(r.Ref), "result", 1
+	var epoch uint64
+	var files contract.FileManifest
+	var statErr error
+	for {
+		reply, err := l.write(ctx, shared.Control, op, func(d decision) ([]byte, error) {
+			settled, err := d.publicationFence(r.Ref, r.Machine, r.Session)
+			if err != nil {
+				return nil, err
+			}
+			if settled {
+				return []byte("stale"), nil
+			}
+			if files == nil {
+				epoch = d.epoch
+				return nil, errNeedsPreparation
+			}
+			return nil, d.complete(r, epoch, files, statErr)
+		})
+		if err == errNeedsPreparation {
+			// A receipt hit skips even the file checks. Re-enter the owner
+			// after verification to check custody and retention again.
+			files = resultFiles(r)
+			statErr = l.q.statAll(ctx, "outputs", true, files)
+			continue
+		}
+		if errors.Is(err, store.ErrOperationConflict) || err == nil && string(reply.Value) == "stale" {
+			return contract.ErrStale
+		}
+		return err
+	}
+}
+
 func (q *Queue) loadCheckins(tx *store.Tx) error {
 	return tx.Scan("receipts", "id GLOB ?", []any{checkinPrefix + "*"}, func(id string, data []byte) error {
 		var r store.Receipt

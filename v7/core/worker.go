@@ -740,23 +740,30 @@ func (q *Queue) current(ref contract.AttemptRef, machine, session string) *store
 }
 
 // publicationFence distinguishes a suspended original from a settled one.
-func (q *Queue) publicationFence(ref contract.AttemptRef, machine, session string) error {
+// An overdue settlement must commit before returning stale to the worker.
+func (q decision) publicationFence(ref contract.AttemptRef, machine, session string) (settled bool, err error) {
 	if q.current(ref, machine, session) != nil {
-		return nil
+		return false, nil
 	}
 	a := q.attempts[store.AttemptID(ref)]
 	if a != nil && a.Machine == machine && a.Session == session && a.ExpiredAt != nil && a.EndedAt == nil {
 		if !expiryOverdue(a, q.clock.Now()) {
-			return apiErr(503, contract.CodeCustodyPending, "check in to reconcile attempt custody")
+			return false, apiErr(503, contract.CodeCustodyPending, "check in to reconcile attempt custody")
 		}
-		if err := q.tx(func(w *txn) error {
+		return true, q.change(func(w *txn) error {
 			q.settleOverdueExpiry(w, a)
 			return nil
-		}); err != nil {
-			return err
-		}
+		})
 	}
-	return contract.ErrStale
+	return false, contract.ErrStale
+}
+
+func (q *Queue) publicationFence(ref contract.AttemptRef, machine, session string) error {
+	settled, err := q.local().publicationFence(ref, machine, session)
+	if settled && err == nil {
+		return contract.ErrStale
+	}
+	return err
 }
 
 // Complete accepts an attempt's result. Outputs are verified in the store
@@ -768,6 +775,17 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 	if err != nil {
 		return err
 	}
+	files := resultFiles(r)
+	statErr := q.statAll(ctx, "outputs", true, files)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if err := q.publicationFence(r.Ref, r.Machine, r.Session); err != nil {
+		return err
+	}
+	return q.local().complete(r, epoch, files, statErr)
+}
+
+func resultFiles(r contract.AttemptResult) contract.FileManifest {
 	files := contract.FileManifest{}
 	if r.Success {
 		maps.Copy(files, r.Outputs)
@@ -775,19 +793,17 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 	for name, ref := range r.Kept {
 		files["kept/"+name] = ref
 	}
-	statErr := q.statAll(ctx, "outputs", true, files)
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if err := q.publicationFence(r.Ref, r.Machine, r.Session); err != nil {
-		return err
-	}
+	return files
+}
+
+func (q decision) complete(r contract.AttemptResult, epoch uint64, files contract.FileManifest, statErr error) error {
 	if err := q.fenced("outputs", epoch, files); err != nil {
 		return err
 	}
 	if statErr != nil {
 		return statErr
 	}
-	return q.tx(func(w *txn) error {
+	return q.change(func(w *txn) error {
 		a := w.attempt(store.AttemptID(r.Ref))
 		a.Kept, a.Phase = r.Kept, contract.PhaseExited
 		if r.EnvironmentView != nil {

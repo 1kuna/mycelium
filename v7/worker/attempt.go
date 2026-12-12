@@ -225,6 +225,9 @@ func (w *worker) awaitRelease(a *attempt) {
 // prepareEnvironment tries an attempt-owned view before ordinary preparation.
 // The same launch request governs the fallback, including cache-only grants.
 func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contract.Activation, error) {
+	if w.cfg.Cluster != "" {
+		req.AdmitStep = func(contract.Custody) error { return w.admitStart(a) }
+	}
 	req.ViewFailed = func(reason string) { w.withdrawWheelViews(a.launchCtx, reason) }
 	req.RecordReusedImageView = func(key string) error {
 		w.lockRecord(a)
@@ -525,11 +528,15 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	spec.Record = func(c contract.Custody) error {
 		now := w.clock.Now()
 		w.lockRecord(a)
-		defer w.mu.Unlock()
 		a.rec.Custody, a.rec.StartedAt, a.rec.Setup, a.rec.Staging, a.rec.Staged = &c, now, now.Sub(a.rec.Granted), staging, staged
 		a.rec.ShieldsWheelCache = w.shieldsWheelCache
 		a.rec.LogBase = a.spool.length() // the tree's output follows; nothing of it runs yet
-		return w.writeRecordLocked(a, a.rec)
+		err := w.writeRecordLocked(a, a.rec)
+		w.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		return w.admitStart(a)
 	}
 	if res, stopped := w.interrupted(a); stopped {
 		return res, nil
@@ -694,6 +701,61 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	return nil
 }
 
+// A tree let go holds resources until it exits (an XPU tree drains cooperatively).
+func (a *attempt) holdsResources() bool {
+	return a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased && a.phase != contract.PhaseRefused && (!a.letGo || a.proc != nil)
+}
+
+// The supervisor is suspended and custody is on disk. Read RAM here:
+// preparation can outlast the check-in sample and the reply can shorten
+// the period. A probe must leave the heartbeat free to report custody.
+func (w *worker) admitStart(a *attempt) error {
+	if w.cfg.Cluster == "" {
+		return nil
+	}
+	w.mu.Lock()
+	var procs []contract.Process
+	for _, other := range w.attempts {
+		if other.live() {
+			procs = append(procs, other.proc)
+		}
+	}
+	w.mu.Unlock()
+	s, err := w.cfg.Prober.LaunchRAM(a.launchCtx, procs)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.attempts[a.ref] != a || a.launchCtx.Err() != nil {
+		return context.Canceled
+	}
+	expected := map[contract.AttemptRef]map[string]uint64{a.ref: {"ram": a.launch.Expected["ram"]}}
+	for ref, other := range w.attempts {
+		if other != a && other.holdsResources() {
+			expected[ref] = other.launch.Expected
+		}
+	}
+	// Use the same owner ceiling and incomplete-reading rule as the sampler.
+	s.Pools = slices.Clone(s.Pools)
+	for i := range s.Pools {
+		if s.Pools[i].Name == "ram" {
+			s.Pools[i].OwnersPeakBytes = slices.Max(w.owners.hours[:])
+		}
+	}
+	s.Attempts = slices.Clone(s.Attempts)
+	for i, r := range s.Attempts {
+		if r.Incomplete {
+			r.Footprint = nil
+			if other := w.attempts[r.Ref]; other != nil {
+				r.HighWater = other.reading.HighWater
+			}
+			s.Attempts[i] = r
+		}
+	}
+	if err == nil && s.PoolsRoom(a.ref, expected, nil) {
+		return nil
+	}
+	return contract.ErrLaunchRAM
+}
+
 // devicesFor resolves the launch's devices against this machine's inventory
 // and refuses a device that is gone, faulted, or held by another live
 // attempt it can't share by the planner's own rule (contract.SharesDevice).
@@ -702,9 +764,7 @@ func (w *worker) devicesFor(a *attempt) ([]contract.Device, *contract.Cause) {
 	defer w.mu.Unlock()
 	held := map[string]bool{}
 	for _, other := range w.attempts {
-		// A tree let go holds its cards until it exits (an XPU tree drains cooperatively).
-		holds := other.phase != contract.PhaseExited && other.phase != contract.PhaseReleased && other.phase != contract.PhaseRefused && (!other.letGo || other.proc != nil)
-		if other != a && holds &&
+		if other != a && other.holdsResources() &&
 			!contract.SharesDevice(other.launch.WholeDevices, a.launch.WholeDevices) {
 			for _, id := range other.launch.Devices {
 				held[id] = true

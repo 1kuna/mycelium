@@ -576,7 +576,7 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 		custody = filepath.Join(filepath.Dir(r.ViewRoot), stepFile)
 	}
 	var output installerOutput
-	if _, err := c.exec(ctx, argv, cache, env, nil, nil, true, r.OOMScoreAdj, 0, &output, custody, &act, r.ViewRoot, contract.OverlaySetup); err != nil {
+	if _, err := c.exec(ctx, argv, cache, env, nil, nil, true, r, 0, &output, custody, &act, r.ViewRoot, contract.OverlaySetup); err != nil {
 		if errors.Is(err, contract.ErrImageCopyUnavailable) {
 			return err
 		}
@@ -865,7 +865,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		if req.BuildRunning != nil {
 			req.BuildRunning(true)
 		}
-		reading, err := c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req.OOMScoreAdj, req.BackgroundRAM, &output, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain)
+		reading, err := c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req, req.BackgroundRAM, &output, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain)
 		if req.BuildRunning != nil {
 			req.BuildRunning(false)
 		}
@@ -979,7 +979,7 @@ func treeBytes(dir string) uint64 {
 // set, the step's custody is on disk there before the command runs (the
 // runtime holds it until then) and while it runs, for settle: a worker that
 // dies at any point leaves either a step settle finds or no step at all.
-func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[string]string, devices []contract.Device, sidecars []contract.Sidecar, network bool, oomScore int, backgroundRAM uint64, logs io.Writer, custody string, act *contract.Activation, viewRoot string, stage contract.OverlayStage) (contract.AttemptReading, error) {
+func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[string]string, devices []contract.Device, sidecars []contract.Sidecar, network bool, req contract.EnvRequest, backgroundRAM uint64, logs io.Writer, custody string, act *contract.Activation, viewRoot string, stage contract.OverlayStage) (contract.AttemptReading, error) {
 	tmp := filepath.Join(dir, ".tmp")
 	if err := os.MkdirAll(tmp, 0700); err != nil {
 		return contract.AttemptReading{}, err
@@ -992,7 +992,7 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 	_, installer := logs.(*installerOutput)
 	spec := contract.ProcessSpec{Ref: contract.AttemptRef{Job: "env-" + rand.Text()[:12]},
 		Dirs: contract.AttemptDirs{Root: root, Work: dir, Tmp: tmp, Scratch: tmp}, Command: argv, Workdir: dir,
-		Env: env, Devices: devices, Sidecars: sidecars, Network: network, OOMScoreAdj: oomScore, Logs: logs,
+		Env: env, Devices: devices, Sidecars: sidecars, Network: network, OOMScoreAdj: req.OOMScoreAdj, Logs: logs, Record: req.AdmitStep,
 		Background: backgroundRAM > 0, MemoryLimit: backgroundRAM, StreamLogsOnly: installer}
 	if spec.Background {
 		spec.Env["ONEAPI_DEVICE_SELECTOR"] = "*:cpu"
@@ -1010,10 +1010,14 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 
 func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody string) (contract.AttemptReading, error) {
 	if custody != "" {
+		admit := spec.Record
 		spec.Record = func(c contract.Custody) error {
 			b, err := json.Marshal(c)
 			if err == nil {
 				err = writeFile(custody, b)
+			}
+			if err == nil && admit != nil {
+				err = admit(c)
 			}
 			return err
 		}
@@ -1211,7 +1215,7 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 		ctx, cancel = context.WithTimeout(ctx, r.CheckTimeout)
 		defer cancel()
 	}
-	if _, err = c.exec(ctx, argv, work, env, r.Devices, act.Sidecars, false, r.OOMScoreAdj, 0, logs, custody, &act, r.ViewRoot, contract.OverlayQualification); err != nil {
+	if _, err = c.exec(ctx, argv, work, env, r.Devices, act.Sidecars, false, r, 0, logs, custody, &act, r.ViewRoot, contract.OverlayQualification); err != nil {
 		return fail(fmt.Errorf("qualification check failed: %w", err))
 	}
 	actual, err := os.ReadFile(env[contract.EnvCheckOutput])

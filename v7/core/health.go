@@ -122,11 +122,11 @@ func (q queueView) capacityHistory(from, through time.Time) ([]contract.Capacity
 	return out, err
 }
 
-func (q *Queue) pruneCapacity() error {
+func (q *Queue) pruneCapacity(db pruningStore) error {
 	cutoff := q.clock.Now().Add(-contract.CapacityWindow)
 	for {
 		var n int64
-		_, err := q.db.Write(func(tx *store.Tx) (err error) {
+		_, err := db.Write(func(tx *store.Tx) (err error) {
 			n, err = tx.Exec(store.CapacityMisses, "n IN (SELECT n FROM capacity_misses WHERE at < ? LIMIT ?)", cutoff.UnixNano(), pruneBatch)
 			return err
 		})

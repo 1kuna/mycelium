@@ -30,6 +30,12 @@ type Receipt struct {
 
 var ErrOperationConflict = errors.New("store: operation ID reused for a different request")
 
+// HasEffects lets internal maintenance skip a proposal when its prepared
+// statements affected no rows. Client calls still require a receipt.
+func (t *Tx) HasEffects() bool {
+	return t.batch != nil && len(t.batch.Effects) != 0
+}
+
 // Bump the schema version for changes to the table or column layout in
 // columns. A member must understand both versions before applying any row.
 const (

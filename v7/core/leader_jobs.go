@@ -58,7 +58,7 @@ func (l *Leader) changeJob(ctx context.Context, op store.Operation, fn func(deci
 	return l.Job(ctx, string(reply.Value))
 }
 
-var errNeedsPreparation = errors.New("submission needs preparation")
+var errNeedsPreparation = errors.New("request needs preparation")
 
 func (l *Leader) Submit(ctx context.Context, request contract.SubmitRequest) (contract.Job, error) {
 	op, r, err := ownRequest(ctx, "submit", request)
