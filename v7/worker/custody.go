@@ -276,15 +276,10 @@ func (w *worker) recoverStep(a *attempt, step contract.Custody) error {
 		}
 	} else {
 		owner.Observe(p, true)
-		if err := p.Kill(); err != nil {
-			log.Printf("worker: %v: stop recovered preparation: %v", a.ref, err)
+		if err := env.StopRecoveredStep(w.ctx, p); err != nil {
+			return err
 		}
-		select {
-		case <-w.ctx.Done():
-			return w.ctx.Err()
-		case <-p.Done():
-			owner.Observe(nil, false)
-		}
+		owner.Observe(nil, false)
 	}
 	return owner.Record(nil)
 }

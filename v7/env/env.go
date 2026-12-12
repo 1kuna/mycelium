@@ -944,7 +944,7 @@ func (c *Cache) settle(ctx context.Context, dir string, kill bool, logs io.Write
 	if p, err := c.run.Adopt(ctx, cust, nil, 0); err == nil && p != nil {
 		fmt.Fprintf(logs, "environment %s: waiting for the build step a previous worker started\n", short(filepath.Base(dir)))
 		if kill {
-			if _, err := stopBuildStep(ctx, p, p.Done()); err != nil {
+			if err := StopRecoveredStep(ctx, p); err != nil {
 				return err
 			}
 		} else {
@@ -1102,6 +1102,13 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 }
 
 var errBuildStepStillRunning = errors.New("preparation step did not stop before the cleanup deadline")
+
+// StopRecoveredStep waits for both the stop request and the tree to finish.
+// A shutdown can interrupt either wait. The caller must then keep the journal.
+func StopRecoveredStep(ctx context.Context, p contract.Process) error {
+	_, err := stopBuildStep(ctx, p, p.Done())
+	return err
+}
 
 func stopBuildStep(ctx context.Context, p contract.Process, done <-chan contract.Exit) (contract.Exit, error) {
 	killReturned := make(chan error, 1)
