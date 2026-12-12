@@ -44,6 +44,13 @@ func priorityStop(c contract.StopCause) bool {
 	return c == contract.StopPreempt || c == contract.StopRank || c == contract.StopYield
 }
 
+func yieldedTo(a *store.Attempt) string {
+	if a.Outcome == contract.OutcomePlanned && a.Stop != nil && a.Stop.Cause == contract.StopYield {
+		return a.Stop.For
+	}
+	return ""
+}
+
 // endAttempt records how an attempt ended and settles its job. res carries
 // the worker's measurements when it reported a result.
 func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, cause *contract.Cause, res *contract.AttemptResult) {
@@ -194,6 +201,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			if a.Stop.Cause == contract.StopPreempt {
 				j.Preemptions++
 			}
+			j.YieldTo = yieldedTo(a)
 		}
 		q.requeue(w, j, string(outcome)+": "+causeText(cause))
 	}

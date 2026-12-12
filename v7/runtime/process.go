@@ -330,7 +330,7 @@ func (p *process) watch(wait func() error) {
 	wait()
 	exit := p.recordedExit()
 	if p.plan.hasDevice("xpu") {
-		p.waitForDeviceExit()
+		waitForDeviceExit(p.g)
 	} else {
 		err := p.g.kill()
 		if err != nil && p.plan.Policy.JobUser != "" {
@@ -361,16 +361,18 @@ func (p *process) watch(wait func() error) {
 	close(p.finished)
 }
 
-// A supervisor exit can leave descendants behind. Give XPU descendants
-// SIGTERM and retain custody until the group is empty.
-func (p *process) waitForDeviceExit() {
-	var sent = map[int]string{}
+// Give every XPU descendant SIGTERM before waiting. A parent may need
+// its children to finish before it can save and exit.
+func waitForDeviceExit(g group) {
+	sent := map[int]string{}
 	for {
-		pids, err := p.g.members()
-		if err == nil && len(pids) == 0 {
-			return
-		}
+		pids, err := g.members()
+		empty := err == nil
 		for _, pid := range pids {
+			if pid == os.Getpid() {
+				continue // the Linux subreaper is in the session it is draining
+			}
+			empty = false
 			birth, err := birthOf(pid)
 			if err == nil && sent[pid] != birth {
 				if err := syscall.Kill(pid, syscall.SIGTERM); err == nil {
@@ -378,7 +380,10 @@ func (p *process) waitForDeviceExit() {
 				}
 			}
 		}
-		<-time.After(capPeriod)
+		if empty {
+			return
+		}
+		time.Sleep(capPeriod)
 	}
 }
 

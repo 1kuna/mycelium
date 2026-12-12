@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"path"
@@ -21,30 +23,40 @@ func (q *Queue) find(id string) (*store.Job, error) {
 	if id == "" {
 		return nil, apiErr(404, contract.CodeJobUnknown, "job is unknown")
 	}
-	if j := q.lookup(id); j != nil {
+	if j := q.jobs[id]; j != nil {
 		return j, nil
 	}
-	found := map[string]bool{}
-	for jid := range q.jobs {
-		if strings.HasPrefix(jid, id) {
-			found[jid] = true
-		}
-	}
-	q.db.Read(func(tx *store.Tx) error {
-		return tx.Scan(store.Jobs, "id >= ? AND id < ? ORDER BY id LIMIT 2", []any{id, id + "\xff"}, func(jid string, _ []byte) error {
-			found[jid] = true
+	// Every committed job has a row. An exact match sorts first and
+	// wins even if the same prefix also names a longer ID.
+	var j *store.Job
+	err := q.db.Read(func(tx *store.Tx) error {
+		return tx.Scan(store.Jobs, "id >= ? AND id < ? ORDER BY id LIMIT 2", []any{id, id + "\xff"}, func(jid string, data []byte) error {
+			if j != nil {
+				if j.ID == id {
+					return nil
+				}
+				return apiErr(409, contract.CodeJobAmbiguous, "job ID prefix is ambiguous; use a longer ID")
+			}
+			j = q.jobs[jid]
+			if j == nil {
+				j = new(store.Job)
+				if err := json.Unmarshal(data, j); err != nil {
+					return err
+				}
+			}
+			if j.ID != jid {
+				return errors.New("stored job ID does not match its row")
+			}
 			return nil
 		})
 	})
-	switch len(found) {
-	case 0:
-		return nil, apiErr(404, contract.CodeJobUnknown, "job is unknown")
-	case 1:
-		for jid := range found {
-			return q.lookup(jid), nil
-		}
+	if err != nil {
+		return nil, err
 	}
-	return nil, apiErr(409, contract.CodeJobAmbiguous, "job ID prefix is ambiguous; use a longer ID")
+	if j == nil {
+		return nil, apiErr(404, contract.CodeJobUnknown, "job is unknown")
+	}
+	return j, nil
 }
 
 // lookup returns a job from memory or the database; nil when unknown.
@@ -58,29 +70,16 @@ func (q *Queue) lookup(id string) *store.Job {
 // Job answers GET /api/jobs/{id}.
 func (q *Queue) Job(ctx context.Context, id string) (contract.Job, error) {
 	q.mu.Lock()
-	j, err := q.find(id)
-	if err != nil {
-		q.mu.Unlock()
-		return contract.Job{}, err
-	}
-	return q.readJob(j), nil
-}
-
-// reply is the detailed reply for a job a write just committed. The caller
-// doesn't hold q.mu.
-func (q *Queue) reply(id string) contract.Job {
-	q.mu.Lock()
-	j := q.lookup(id)
-	if j == nil {
-		q.mu.Unlock()
-		return contract.Job{ID: id}
-	}
-	return q.readJob(j)
+	return q.readJob(q.find(id))
 }
 
 // readJob snapshots the detailed reply and releases q.mu before doing
 // eligibility checks or reading retained attempts and pieces.
-func (q *Queue) readJob(j *store.Job) contract.Job {
+func (q *Queue) readJob(j *store.Job, err error) (contract.Job, error) {
+	if err != nil {
+		q.mu.Unlock()
+		return contract.Job{}, err
+	}
 	out := q.project(j)
 	fam := q.livePieces(j)
 	lastGranted := max(j.Attempt, j.LastGranted)
@@ -98,7 +97,7 @@ func (q *Queue) readJob(j *store.Job) contract.Job {
 	if q.cfg.Portability != nil {
 		out.Portability = q.cfg.Portability(out, variants, ext, view)
 	}
-	return q.results(q.history(out, lastGranted), fam)
+	return q.results(q.history(out, lastGranted), fam), nil
 }
 
 // pieceFact is what a fan-out parent's reply reads from one piece or one
