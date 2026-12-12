@@ -1119,8 +1119,9 @@ in the same sequence. The installed role and slice still apply.
 
 The queue prefers ordinary hosts that can start the work. On shared hosts
 macOS runs the supervisor and its descendants at background priority, including
-installers, extension setup and checks, sidecars and the main command. Linux
-and WSL use minimum cgroup CPU weight or nice 19. CPU lending follows the
+installers, extension setup and checks, sidecars and the main command. Build
+volume helpers also run in the background. Linux and WSL use minimum cgroup
+CPU weight or nice 19. CPU lending follows the
 OS scheduler and any installed slice.
 
 Admission keeps the larger of the installed and interactive reserves free.
@@ -1130,6 +1131,11 @@ job commitments, and caps lending at any installed slice. For example, a
 permits. A profile that leaves zero capacity above the recorded owner peak
 is refused. An owner burst can delay a start or yield a background build.
 The installed reserve continues to govern memory stops for running attempts.
+
+An isolated installer that takes over two seconds to stop leaves a cleanup
+hold. On shared hosts the worker reports `build_cleanup_pending` and keeps
+the builder's RAM reserved until both the stop call and the tree have
+finished. Wait for quiescence before changing the profile.
 
 ### Network and discovery
 

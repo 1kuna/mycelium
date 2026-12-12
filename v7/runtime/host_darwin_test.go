@@ -1219,19 +1219,46 @@ func FixtureRunner(t *testing.T) contract.Runner {
 }
 
 func TestSharedHostThaw(t *testing.T) {
-	s := spec(t, `echo $$ > pid; exec /bin/sleep 60`)
+	// Darwin's get_background_proc reads the calling task's policy.
+	// Only the member itself can report its internal background flag.
+	if os.Getenv("MYCE_TEST_THAW") == "1" {
+		for _, phase := range []string{"before", "after"} {
+			if phase == "after" {
+				waitFor(t, "resume", func() bool { _, err := os.Stat("resume"); return err == nil })
+			}
+			if bg, err := unix.Getpriority(prioDarwinProcess, 0); err != nil || bg != 1 {
+				t.Fatalf("%s thaw: priority %d: %v", phase, bg, err)
+			}
+			if err := os.WriteFile(phase, []byte("background"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := spec(t, "")
+	s.Command = []string{self, "-test.run=^TestSharedHostThaw$"}
 	s.Background = true
+	s.Env["MYCE_TEST_THAW"] = "1"
+	var logs logBuf
+	s.Logs = &logs
 	proc := start(t, FixtureRunner(t), s)
-	path := filepath.Join(s.Dirs.Work, "pid")
-	waitFor(t, "background member", func() bool { return len(readPids(t, path)) == 1 })
-	pid := readPids(t, path)[0]
+	file := func(name string) string { return filepath.Join(s.Dirs.Work, name) }
+	waitFor(t, "background member", func() bool { _, err := os.Stat(file("before")); return err == nil })
 	if err := proc.Freeze(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file("resume"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := proc.Thaw(false); err != nil {
 		t.Fatal(err)
 	}
-	if bg, err := unix.Getpriority(prioDarwinProcess, pid); err != nil || bg != 1 {
-		t.Fatalf("thawed priority %d: %v", bg, err)
+	exit := waitExitOf(t, proc, 15*time.Second)
+	if _, err := os.Stat(file("after")); err != nil || exit.Code != 0 {
+		t.Fatalf("thaw: %+v, %v, %s", exit, err, logs.String())
 	}
 }

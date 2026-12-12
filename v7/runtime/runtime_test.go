@@ -365,6 +365,27 @@ exit 4`)
 	}
 }
 
+type thawProbe struct {
+	group
+	background bool
+}
+
+func (p *thawProbe) thaw(background bool) error {
+	p.background = background
+	return nil
+}
+
+// Adopted processes also use the launch plan saved by the first worker.
+func TestSharedHostThawPolicy(t *testing.T) {
+	for _, initial := range []bool{true, false} {
+		g := &thawProbe{background: !initial}
+		p := &process{g: g, plan: &plan{Background: initial}}
+		if err := p.Thaw(false); err != nil || g.background != initial {
+			t.Fatalf("initial background=%v, thaw=%v: %v", initial, g.background, err)
+		}
+	}
+}
+
 func TestFreezeAndThaw(t *testing.T) {
 	s := spec(t, `i=0; while true; do i=$((i+1)); echo $i > count; sleep 0.02; done`)
 	proc := start(t, New(Config{}), s)
