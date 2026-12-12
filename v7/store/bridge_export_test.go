@@ -79,9 +79,7 @@ func TestBridgeFanout(t *testing.T) {
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
 	before, peak := m.HeapAlloc, m.HeapAlloc
-	base := src.Current()
-	if err := src.Update(ctx, base, paged.Position{Index: base.Index + 1, Term: 1, Sequence: 2}, func(b *paged.Batch) error {
-		tx := &PagedTx{b: b, seq: 2, at: 2}
+	if err := updatePaged(ctx, src, 2, func(tx *PagedTx) error {
 		for i, id := range parent.Children {
 			child := Job{ID: id, Parent: parent.ID, Piece: id, State: contract.StateSucceeded}
 			data := outputManifest(i)
@@ -97,11 +95,7 @@ func TestBridgeFanout(t *testing.T) {
 				peak = max(peak, m.HeapAlloc)
 			}
 		}
-		row, err := tx.upsert("meta", "key", "seq")
-		if err != nil {
-			return err
-		}
-		return tx.scalar("meta", row, 2, tx.seq)
+		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}

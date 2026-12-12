@@ -108,7 +108,7 @@ func (sum *rowChecksum) scan(ctx context.Context, tx *sql.Tx, ordered hash.Hash,
 	h := sha256.New()
 	var ordinal int64
 	var buf [16]byte
-	scratch := make([]byte, paged.PageSize)
+	var scratch []byte
 	for rows.Next() {
 		if err := rows.Scan(dest...); err != nil {
 			return err
@@ -133,6 +133,9 @@ func (sum *rowChecksum) scan(ctx context.Context, tx *sql.Tx, ordered hash.Hash,
 			binary.LittleEndian.PutUint64(buf[8:], uint64(size))
 			h.Write(buf[:])
 			if visit == nil {
+				if sizes[i] > 0 && scratch == nil {
+					scratch = make([]byte, paged.PageSize)
+				}
 				if n, err := io.CopyBuffer(h, data, scratch); err != nil || n != size {
 					return errors.Join(err, io.ErrUnexpectedEOF)
 				}

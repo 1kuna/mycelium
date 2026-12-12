@@ -69,6 +69,9 @@ func (seed *DB) ConvertSeed(ctx context.Context, dst *paged.Store) error {
 	if seed.role != migrationSeed {
 		return errSeed
 	}
+	if err := dst.Collect(ctx); err != nil {
+		return err
+	}
 	return seed.Read(func(t *Tx) error {
 		if err := checkSeed(t.tx); err != nil {
 			return err
@@ -164,6 +167,17 @@ func PagedDigest(v *paged.View) ([32]byte, error) {
 			return [32]byte{}, paged.ErrCorrupt
 		}
 		class := storageClasses[r.Attribute]
+		// The source hash includes rowid as a cell. Check that the index
+		// also addresses that row, even when the sort order is unchanged.
+		if columns[count] == "rowid" || columns[count] == "n" && table != "changes" {
+			want := sha256.Sum256(binary.LittleEndian.AppendUint64(nil, r.Seq^signBit))
+			if class != "integer" || r.Digest != want {
+				return [32]byte{}, paged.ErrCorrupt
+			}
+		}
+		if class == "null" && r.Size != 0 {
+			return [32]byte{}, paged.ErrCorrupt
+		}
 		row.Write([]byte(class))
 		var header [16]byte
 		if class == "integer" || class == "real" {

@@ -116,14 +116,18 @@ type PagedTx struct {
 // Mutations, high-water marks and ordered changes switch together. The
 // same writer operates on a private replica batch during rehearsal.
 func (s *PagedStandalone) Write(ctx context.Context, at int64, fn func(*PagedTx) error) error {
-	base := s.data.Current()
+	return updatePaged(ctx, s.data, at, fn)
+}
+
+func updatePaged(ctx context.Context, s *paged.Store, at int64, fn func(*PagedTx) error) error {
+	base := s.Current()
 	if base.Sequence >= math.MaxInt64 {
 		return paged.ErrBase
 	}
 	next := base.Position
 	next.Index++
 	next.Sequence++
-	return s.data.Update(ctx, base, next, func(b *paged.Batch) error {
+	return s.Update(ctx, base, next, func(b *paged.Batch) error {
 		t := &PagedTx{b: b, seq: int64(next.Sequence), at: at}
 		if err := fn(t); err != nil {
 			return err
