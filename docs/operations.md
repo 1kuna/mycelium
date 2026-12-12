@@ -433,6 +433,29 @@ the tierer. Keep it present until the release and mount have been verified.
 After removing it, confirm the queue logs a verified demotion when local
 space needs headroom, and fetch an affected blob by SHA-256.
 
+#### Isolate the queue database from bulk I/O
+
+On a queue host that also runs jobs, put the database on a dedicated local
+device. Check the underlying disks with `lsblk`. Partitions of the same disk
+still share the device's I/O queue. Keep worker data and bulk file transfers
+on the existing disk.
+
+For a mounted cold tier, set `"hot_root": "/absolute/existing/local-store"`
+in `file-store.json` beside the database. Set it to the existing local store
+directory containing `blobs/`, `uploads/` and `tmp/`, so the DB move keeps
+existing blobs and upload sessions. Without a cold tier, set `root` to that
+directory. An omitted `hot_root` keeps the local store beside the database.
+
+Schedule a queue maintenance window for an existing database. Stop the queue,
+then preserve and verify the database and any SQLite sidecars as a set. Keep
+the joining identity and the file-store settings with the database. Use
+`myce install queue --db /absolute/queue-state/queue.db` once the new device
+is mounted and the verified database is in place. Configure the queue's
+service to require the database mount before startup. Leave the original
+state in place until the new queue has accepted worker check-ins and served
+an existing blob and an upload. Measure SQLite sync and control API latency
+under sustained job writes before resuming grants on the shared host.
+
 #### Switch from the earlier mounted store
 
 Keep the existing `root`, `mount` and share floor in `file-store.json`.
@@ -821,10 +844,8 @@ No manual spool or database edits are needed.
   `myce status JOB_ID --history` shows retained detail.
 - **Fleet service behind its target:** inspect the worker's service log and
   check convergence in the [deploy receipt](#deploy-a-v7-hotfix).
-- **Queue check-ins slow under disk load:** keep the queue database on its own
-  local disk. To cap detached job writes, set
-  `IOWriteBandwidthMax` on the worker's jobs slice with
-  `systemctl --user set-property --runtime`.
+- **Queue check-ins slow under disk load:** measure sync latency and
+  [isolate the queue database from bulk I/O](#isolate-the-queue-database-from-bulk-io).
 - **Shared host under owner pressure:** expected; see
   [shared interactive hosts](#shared-interactive-hosts).
 - **File store full:** a worker on its volume frees the room; see [disk](#disk).

@@ -11,11 +11,12 @@ import (
 )
 
 // FileStoreConfig is stored beside the queue database in file-store.json.
-// With a mount, Root is the cold volume and the database directory is hot.
+// With a mount, Root is the cold store and HotRoot defaults to the database directory.
 // Migrate imports sessions left by the former NAS-primary release once.
 type FileStoreConfig struct {
 	Root         string `json:"root"`
 	Mount        string `json:"mount,omitempty"`
+	HotRoot      string `json:"hot_root,omitempty"`
 	MinFreeBytes uint64 `json:"min_free_bytes,omitempty"`
 	Migrate      bool   `json:"migrate,omitempty"`
 }
@@ -36,6 +37,15 @@ func ReadFileStoreConfig(db string) (FileStoreConfig, error) {
 }
 
 func (c FileStoreConfig) validate(local string) error {
+	if c.HotRoot != "" {
+		if c.Mount == "" || !filepath.IsAbs(c.HotRoot) {
+			return errors.New("file-store.json hot_root must be absolute and requires a mounted cold tier")
+		}
+		rel, err := filepath.Rel(c.Mount, c.HotRoot)
+		if err == nil && filepath.IsLocal(rel) {
+			return errors.New("file-store.json hot_root must be outside the cold mount")
+		}
+	}
 	if c.Root == "" {
 		if c.Mount != "" || c.Migrate {
 			return errors.New("file-store.json needs a root for a mounted store or upload restoration")
