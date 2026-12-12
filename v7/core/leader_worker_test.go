@@ -41,6 +41,10 @@ func (v *voters) rejectCheckin(l *Leader, c contract.Checkin) {
 	want := contract.CodeMachineSessionConflict
 	if c.Round == 0 {
 		want = contract.CodeRequestInvalid
+		var invalid *contract.APIError
+		if !errors.As(err, &invalid) || invalid.Field != "checkin" {
+			v.t.Fatalf("zero round bypassed check-in validation: %v", err)
+		}
 	}
 	if code(err) != want || got.Binding != nil || len(got.Directives) != 0 || before != l.applied {
 		v.t.Fatalf("accepted stale or conflicting inventory from %s round %d: %+v, %v", c.Session, c.Round, got, err)
