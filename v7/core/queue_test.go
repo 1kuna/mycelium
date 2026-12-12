@@ -2208,6 +2208,7 @@ func TestHostBudgetMaintenance(t *testing.T) {
 		func(r *contract.HostOff) { r.Device = "card" },
 		func(r *contract.HostOff) { r.Stop = true },
 		func(r *contract.HostOff) { r.CPUCores = 9 },
+		func(r *contract.HostOff) { r.CPUCores = 0.5 },
 		func(r *contract.HostOff) { r.MemoryGB = 0 },
 		func(r *contract.HostOff) { r.ReserveGB = 29 },
 	} {
@@ -2243,7 +2244,9 @@ func TestHostBudgetInstalledSlice(t *testing.T) {
 		}}}
 	check := func() {
 		t.Helper()
-		if _, err := e.q.Checkin(e.ctx, req); err != nil {
+		c := req
+		c.Sample.Pools = slices.Clone(req.Sample.Pools)
+		if _, err := e.q.Checkin(e.ctx, c); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -2262,7 +2265,9 @@ func TestHostBudgetInstalledSlice(t *testing.T) {
 			req.Sample.Pools[0].BudgetBytes = 4 << 30
 			check()
 		}
+		e.q.mu.Lock()
 		mv := e.q.machineView(e.q.machines["m1"], e.clock.Now(), nil)
+		e.q.mu.Unlock()
 		ram := mv.Sample.Pools[0]
 		if mv.Inventory.SliceCores != 2 || ram.CapacityBytes != inv.RAMBytes || ram.AdmissionReserve() != 12<<30 || ram.Ceiling() != 4<<30 {
 			t.Fatalf("legacy=%v: got %+v, cores %v", legacy, ram, mv.Inventory.SliceCores)
@@ -2294,7 +2299,9 @@ func TestHostBudgetPreparation(t *testing.T) {
 		}}}
 	check := func() contract.CheckinReply {
 		t.Helper()
-		r, err := e.q.Checkin(e.ctx, req)
+		c := req
+		c.Sample.Pools = slices.Clone(req.Sample.Pools)
+		r, err := e.q.Checkin(e.ctx, c)
 		if err != nil || find(r, contract.ActStart) != nil {
 			t.Fatalf("check-in: %+v %v", r, err)
 		}
@@ -2322,7 +2329,10 @@ func TestHostBudgetPreparation(t *testing.T) {
 	if r := check(); r.Recipe != nil {
 		t.Fatal("ignored owner burst after planning")
 	}
+	e.tick()
 	req.Sample.Pools[0].FreeBytes = 15 << 30
+	check()
+	e.tick()
 	r := check()
 	want := contract.PreparationLimits{Cores: 2, BudgetBytes: 4 << 30, ReserveBytes: 12 << 30, GrantBytes: 3 << 30}
 	if r.Recipe == nil || r.PrepareLimits == nil || *r.PrepareLimits != want {

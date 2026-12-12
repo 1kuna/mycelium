@@ -1104,7 +1104,7 @@ Measure a representative burst of owner activity. Compare idle and busy
 `myce status --sections machines` readings of `sample.free_cpus`, RAM
 `free_bytes` and attempt footprints. Choose a small CPU allowance and RAM
 budget that fit alongside the owner. Reserve enough available RAM for the
-next burst. Memory values are positive whole GiB.
+next burst. Allow at least one CPU core. Memory values are positive whole GiB.
 
 Upgrade the CLI, queue and worker before enabling shared builds. Drain the
 host and apply the three settings together. The drain waits for attempts,

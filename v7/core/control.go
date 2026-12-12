@@ -405,9 +405,9 @@ func (q *Queue) setHostBudget(r contract.HostOff) (contract.HostState, error) {
 	totalGB := inv.RAMBytes >> 30
 	switch r.Action {
 	case "budget":
-		if !(r.CPUCores > 0 && r.CPUCores <= float64(inv.LogicalCPUs)) ||
+		if !(r.CPUCores >= 1 && r.CPUCores <= float64(inv.LogicalCPUs)) || inv.SliceCores > 0 && inv.SliceCores < 1 ||
 			r.MemoryGB == 0 || r.ReserveGB == 0 || r.MemoryGB > totalGB || r.ReserveGB > totalGB-r.MemoryGB {
-			return contract.HostState{}, apiErr(400, "host_control_invalid", "set positive CPU, memory and reserve within the host's capacity")
+			return contract.HostState{}, apiErr(400, "host_control_invalid", "allow at least one core and positive RAM and reserve within the host's capacity")
 		}
 	case "clear_budget":
 		if r.HostBudget != (contract.HostBudget{}) {

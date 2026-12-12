@@ -794,8 +794,12 @@ func TestInteractivePreparationSharesJobBudget(t *testing.T) {
 	check(false)
 	m.Sample.Attempts[0].HighWater = nil
 	m.BuildRAM = 2 * gb
-	for _, cores := range []float64{2, 3} {
-		m.Inventory.SliceCores = cores
+	for _, budget := range []struct {
+		cores float64
+		ram   uint64
+	}{{2, 8 * gb}, {3, 4 * gb}} {
+		m.Inventory.SliceCores = budget.cores
+		m.Sample.Pools[0].BudgetBytes = budget.ram
 		if p := planChecked(t, snapshot([]contract.MachineView{m}, resident, cpuJob("next", 1, 1))); len(p.Starts) != 0 {
 			t.Fatalf("reused builder reservation: %+v", p.Starts)
 		}

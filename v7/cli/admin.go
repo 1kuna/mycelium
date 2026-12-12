@@ -44,7 +44,7 @@ func host(ctx context.Context, s stdio, args []string) error {
 	var shared bool
 	if action == "profile" {
 		f.BoolVar(&shared, "shared", false, "enable or remove the queue's interactive host budget")
-		f.Float64Var(&r.CPUCores, "cpu-budget-cores", 0, "maximum cores for admission")
+		f.Float64Var(&r.CPUCores, "cpu-budget-cores", 0, "maximum cores for admission (at least one)")
 		f.Uint64Var(&r.MemoryGB, "memory-budget-gb", 0, "maximum RAM commitments in GiB")
 		f.Uint64Var(&r.ReserveGB, "interactive-reserve-gb", 0, "minimum available GiB to leave for the owner")
 	} else if action == "status" {

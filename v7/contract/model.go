@@ -201,6 +201,15 @@ func (p Pool) AtReserve() bool {
 	return !p.legacy && p.Name == "ram" && p.FreeBytes <= p.ReserveBytes
 }
 
+// LimitAdmission combines a lending cap and a physical RAM reserve with
+// stricter local settings. A zero cap leaves the existing limit in place.
+func (p *Pool) LimitAdmission(budget, reserve uint64) {
+	if budget > 0 && (p.BudgetBytes == 0 || budget < p.BudgetBytes) {
+		p.BudgetBytes = budget
+	}
+	p.InteractiveReserveBytes = max(p.InteractiveReserveBytes, reserve)
+}
+
 // AdmissionReserve protects a burst of interactive use without moving the
 // worker's memory-stop threshold.
 func (p Pool) AdmissionReserve() uint64 {

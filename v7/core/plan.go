@@ -226,14 +226,9 @@ func admissionSample(rec *store.Machine, s contract.Sample) contract.Sample {
 			if p.BudgetBytes == 0 && p.CapacityBytes == slice && inv.RAMBytes > slice {
 				p.CapacityBytes = inv.RAMBytes
 			}
-			if p.BudgetBytes == 0 || slice < p.BudgetBytes {
-				p.BudgetBytes = slice
-			}
+			p.LimitAdmission(slice, 0)
 		}
-		if limit := b.MemoryGB << 30; limit > 0 && (p.BudgetBytes == 0 || limit < p.BudgetBytes) {
-			p.BudgetBytes = limit
-		}
-		p.InteractiveReserveBytes = max(p.InteractiveReserveBytes, b.ReserveGB<<30)
+		p.LimitAdmission(b.MemoryGB<<30, b.ReserveGB<<30)
 	}
 	return s
 }

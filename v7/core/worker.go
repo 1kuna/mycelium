@@ -260,7 +260,7 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 	m := q.machines[c.Machine]
 	custodyIncomplete := c.Ledger != "" && !c.LedgerComplete
 
-	preparing := reply.Recipe != nil || contract.OtherPreparation(c.Environments, "") != ""
+	preparing := reply.Recipe != nil || c.BuildRAM > 0 || contract.OtherPreparation(c.Environments, "") != ""
 	buildRAM := c.BuildRAM
 	if reply.PrepareLimits != nil {
 		buildRAM = reply.PrepareLimits.GrantBytes

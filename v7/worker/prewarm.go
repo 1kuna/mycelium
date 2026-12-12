@@ -163,10 +163,7 @@ func (w *worker) preparationRoom(s contract.Sample, limits *contract.Preparation
 		}
 		var charged float64
 		if limits != nil {
-			pool.InteractiveReserveBytes = max(pool.InteractiveReserveBytes, limits.ReserveBytes)
-			if limits.BudgetBytes > 0 && (pool.BudgetBytes == 0 || limits.BudgetBytes < pool.BudgetBytes) {
-				pool.BudgetBytes = limits.BudgetBytes
-			}
+			pool.LimitAdmission(limits.BudgetBytes, limits.ReserveBytes)
 		}
 		if pool.BlocksStart() {
 			return 0, 0
