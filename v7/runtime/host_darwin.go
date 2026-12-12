@@ -2,6 +2,11 @@ package runtime
 
 /*
 #include <libproc.h>
+#include <sys/acl.h>
+#include <sys/stat.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 int sandbox_check(pid_t pid, const char *operation, int type, ...);
@@ -20,6 +25,43 @@ static int myce_cwd(pid_t pid, char *path, size_t len) {
 	}
 	strlcpy(path, info.pvi_cdir.vip_path, len);
 	return 1;
+}
+// Only deny ACEs can coexist with an owner-only POSIX privacy barrier.
+// Treat unknown ACL metadata as an unproven barrier.
+static int myce_same_acl_file(struct stat *st, dev_t dev, ino_t ino, mode_t mode, uid_t uid) {
+	return st->st_dev == dev && st->st_ino == ino && st->st_mode == mode && st->st_uid == uid;
+}
+
+static int myce_acl_cannot_grant(const char *path, dev_t dev, ino_t ino, mode_t mode, uid_t uid) {
+	int fd = open(path, O_EVTONLY | O_CLOEXEC);
+	if (fd < 0) return 0;
+	struct stat st;
+	if (fstat(fd, &st) != 0 || !myce_same_acl_file(&st, dev, ino, mode, uid)) {
+		close(fd);
+		return 0;
+	}
+	acl_t acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
+	int safe = 0;
+	if (acl == NULL) {
+		// macOS can return ENOENT for an existing file with no ACL.
+		safe = errno == ENOATTR || errno == ENOENT;
+	} else {
+		acl_entry_t entry;
+		int id = ACL_FIRST_ENTRY;
+		for (;;) {
+			if (acl_get_entry(acl, id, &entry) != 0) {
+				safe = errno == EINVAL; // end of the ACL returned by the kernel
+				break;
+			}
+			acl_tag_t tag;
+			if (acl_get_tag_type(entry, &tag) != 0 || tag != ACL_EXTENDED_DENY) break;
+			id = ACL_NEXT_ENTRY;
+		}
+		acl_free(acl);
+	}
+	safe = safe && stat(path, &st) == 0 && myce_same_acl_file(&st, dev, ino, mode, uid);
+	close(fd);
+	return safe;
 }
 */
 import "C"
@@ -50,6 +92,13 @@ func darwinProcessPath(pid int) string {
 		return ""
 	}
 	return C.GoString(&name[0])
+}
+
+func darwinACLCannotGrant(path string, info os.FileInfo) bool {
+	name := C.CString(path)
+	defer C.free(unsafe.Pointer(name))
+	st := info.Sys().(*syscall.Stat_t)
+	return C.myce_acl_cannot_grant(name, C.dev_t(st.Dev), C.ino_t(st.Ino), C.mode_t(st.Mode), C.uid_t(st.Uid)) != 0
 }
 
 func mountEnvironment([]string, bool) error {

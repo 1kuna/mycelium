@@ -847,6 +847,7 @@ func TestDarwinJobGrantsRejectProtectedPaths(t *testing.T) {
 }
 
 func TestDarwinPlainLaunchWithPublishedPixiEnvironment(t *testing.T) {
+	requireDisposableDarwinPool(t)
 	state := darwinTestRoot(t)
 	cache := filepath.Join(state, "environments")
 	entry := filepath.Join(env.EnvironmentEntryParents(cache)[0], "pixi-fixture")
@@ -858,31 +859,71 @@ func TestDarwinPlainLaunchWithPublishedPixiEnvironment(t *testing.T) {
 		}
 	}
 	tool := filepath.Join(bin, "fixture")
-	if err := os.WriteFile(tool, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\ntest \"$(/usr/bin/id -u)\" -ge 1073741824 && test ! -r \"$PRIVATE_WHEEL\"\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	cfg := Config{StateRoot: state, EnvironmentCache: cache, PublicImages: env.PublicImageRoot(cache),
+	wheel := filepath.Join(private, "fixture.whl")
+	if err := os.WriteFile(wheel, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Installed: true, StateRoot: state, EnvironmentCache: cache, PublicImages: env.PublicImageRoot(cache),
 		EnvironmentEntryParents: env.EnvironmentEntryParents(cache), PrivateWheelCache: private}
 	r := New(cfg).(*Runner)
-	if err := r.init(); err != nil {
+	if err := r.MigrateEnvironmentCache(t.Context(), func() ([]string, error) { return []string{entry}, nil }); err != nil {
 		t.Fatal(err)
 	}
 	s := darwinTestSpec(t, "")
 	s.PlainPayload, s.Command = true, []string{tool}
 	s.ReadRoots, s.ExecRoots = []string{entry}, []string{entry}
-	if err := os.Mkdir(s.Dirs.Work, 0700); err != nil {
+	s.Env["PRIVATE_WHEEL"] = wheel
+	var logs logBuf
+	s.Logs = &logs
+	if exit := waitExitOf(t, start(t, r, s), 10*time.Second); exit.Code != 0 {
+		t.Fatalf("migrated Pixi environment did not launch under the job UID: %+v\n%s", exit, logs.String())
+	}
+}
+
+func TestDarwinSearchGrantsWithPrivateACL(t *testing.T) {
+	cache := darwinTestRoot(t)
+	private := filepath.Join(cache, "project-wheels")
+	if err := os.Mkdir(private, 0700); err != nil {
 		t.Fatal(err)
 	}
-	p, err := buildPlan(s, cfg, r.exe, r.host.renumbers)
+	grants, err := darwinSearchGrants([]string{filepath.Join(cache, "pixi-fixture")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Exercise the real job-UID launch guard without changing a shared pool.
-	if _, _, err := darwinJobDirectoryGrants(p); err != nil {
-		t.Fatalf("ordinary Pixi activation refused: %v", err)
+	for _, acl := range []string{"", "group:everyone deny write,file_inherit,directory_inherit", "group:everyone allow search"} {
+		if acl != "" {
+			if err := darwinACL(private, acl, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		err := darwinCheckSearchGrants(grants, []string{private})
+		wantRefused := acl == "group:everyone allow search"
+		if (err != nil) != wantRefused {
+			t.Fatalf("private directory with ACL entry %q: %v", acl, err)
+		}
 	}
-	if exit := waitExitOf(t, start(t, r, s), 5*time.Second); exit.Code != 0 {
-		t.Fatalf("ordinary Pixi activation did not launch: %+v", exit)
+}
+
+func TestDarwinACLRejectsReplacementInode(t *testing.T) {
+	path := filepath.Join(darwinTestRoot(t), "private")
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if darwinACLCannotGrant(path, info) {
+		t.Fatal("the replacement's ACL cannot prove the original inode is private")
 	}
 }
 

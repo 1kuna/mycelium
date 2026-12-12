@@ -149,8 +149,7 @@ func darwinSearchGrants(paths []string) ([]darwinSearchGrant, error) {
 
 // Search permission can expose a sibling whose own mode allows access.
 // Before changing any ACL, require a private node below the nearest parent
-// we would open. A mode alone doesn't tell us whether an existing ACL grants
-// access. ls -e lists ACL metadata without opening the file's data.
+// we would open. The node's mode and ACL must both prevent access.
 func darwinCheckSearchGrants(grants []darwinSearchGrant, hidden []string) error {
 	for _, protected := range hidden {
 		if !slices.ContainsFunc(grants, func(g darwinSearchGrant) bool { return darwinContains(g.path, protected) }) {
@@ -167,16 +166,8 @@ func darwinCheckSearchGrants(grants []darwinSearchGrant, hidden []string) error 
 			if slices.ContainsFunc(grants, func(g darwinSearchGrant) bool { return os.SameFile(g.info, info) }) {
 				return darwinJobLayoutRefusal("plain macOS job search grant could expose protected worker storage")
 			}
-			if info.Mode().Perm()&0077 == 0 && info.Sys().(*syscall.Stat_t).Uid < 1<<30 {
-				cmd := exec.Command("/bin/ls", "-dblne", path)
-				cmd.Env = []string{}
-				out, err := cmd.Output()
-				if err != nil {
-					return fmt.Errorf("check macOS credential ACL metadata: %w", err)
-				}
-				if strings.Count(string(out), "\n") == 1 {
-					break // ls prints each ACL entry on its own line
-				}
+			if info.Mode().Perm()&0077 == 0 && info.Sys().(*syscall.Stat_t).Uid < 1<<30 && darwinACLCannotGrant(path, info) {
+				break
 			}
 		}
 	}
@@ -205,7 +196,7 @@ func darwinJobLayoutRefusal(reason string) error {
 	}, Err: errors.New(reason)}
 }
 
-func darwinJobDirectoryGrants(p *plan) ([]string, []darwinSearchGrant, error) {
+func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 	paths := append(slices.Clone(p.Policy.InputPaths), canonical(p.Exe))
 	for _, path := range p.Policy.Read {
 		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
@@ -215,21 +206,13 @@ func darwinJobDirectoryGrants(p *plan) ([]string, []darwinSearchGrant, error) {
 	}
 	readPaths := compact(paths)
 	if err := darwinCheckJobGrants(p, readPaths); err != nil {
-		return nil, nil, err
+		return err
 	}
 	search, err := darwinSearchGrants(append(slices.Clone(readPaths), canonical(planPath(p.Dirs.Root))))
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
 	if err := darwinCheckSearchGrants(search, p.Policy.Hide); err != nil {
-		return nil, nil, err
-	}
-	return readPaths, search, nil
-}
-
-func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
-	readPaths, search, err := darwinJobDirectoryGrants(p)
-	if err != nil {
 		return err
 	}
 	if err := pool.acquire(p); err != nil {
