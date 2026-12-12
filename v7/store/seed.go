@@ -9,8 +9,6 @@ import (
 	"os"
 	"path/filepath"
 
-	"mycelium/v7/localfs"
-
 	"modernc.org/sqlite"
 )
 
@@ -52,11 +50,11 @@ func OpenSeed(path string) (*DB, error) {
 // The published file contains its own fresh pin, so recovery never depends
 // on the caller recording the return value after ownership has passed.
 func (j *Journal) BackupSeed(ctx context.Context, path string) (string, error) {
-	return j.publishSeed(ctx, path, os.Link, (*os.Root).Rename)
+	return j.publishSeed(ctx, path, linkSeed, captureSeed)
 }
 
-func (j *Journal) publishSeed(ctx context.Context, path string, link func(string, string) error,
-	capture func(*os.Root, string, string) error) (pin string, err error) {
+func (j *Journal) publishSeed(ctx context.Context, path string, link func(seedStage, string) error,
+	capture func(seedStage) error) (pin string, err error) {
 	d := j.db
 	d.migration.RLock()
 	defer d.migration.RUnlock()
@@ -84,12 +82,16 @@ func (j *Journal) publishSeed(ctx context.Context, path string, link func(string
 	if err := root.Mkdir(dir, 0700); err != nil {
 		return "", err
 	}
-	staged := filepath.Join(dir, "seed.db")
+	private, err := root.OpenRoot(dir)
+	if err != nil {
+		return "", err
+	}
+	defer private.Close()
+	stage := seedStage{root, private, id, path}
 	pending := false
 	defer func() {
 		if !pending {
-			root.Remove(staged)
-			root.Remove(dir)
+			stage.remove()
 		}
 	}()
 	if err := d.pinSeed(id, path, root); err != nil {
@@ -101,38 +103,55 @@ func (j *Journal) publishSeed(ctx context.Context, path string, link func(string
 			err = errors.Join(err, d.movePin(id, nil))
 		}
 	}()
-	stagePath := filepath.Join(filepath.Dir(path), staged)
+	stagePath := filepath.Join(private.Name(), "seed.db")
 	if err := d.copySeed(ctx, id, stagePath, nil); err != nil {
 		return "", err
 	}
-	if err := root.Chmod(staged, 0600); err != nil {
+	if err := private.Chmod("seed.db", 0600); err != nil {
 		return "", err
 	}
-	if err := link(stagePath, path); err != nil {
-		return "", err
+	if err := d.beginCleanup(stage); err != nil {
+		return "", errors.Join(errSeedCleanup, err)
+	}
+	pending = true
+	if err := link(stage, "seed.db"); err != nil {
+		cleanupErr := d.forgetCleanup(id)
+		pending = cleanupErr != nil
+		return "", errors.Join(err, cleanupErr)
 	}
 	published = true
-	err = d.confirmSeed(id, path)
+	err = d.confirmSeed(root, id, path)
 	if errors.Is(err, errPublicationExpired) {
-		// Keep the original hard link as an identity witness across a crash.
-		pending = true
-		if cleanupErr := d.beginCleanup(root, id, path); cleanupErr != nil {
+		if cleanupErr := stage.discardExpiredLink(capture); cleanupErr != nil {
 			return id, errors.Join(err, errSeedCleanup, cleanupErr)
 		}
-		if cleanupErr := d.finishCleanup(root, id, path, capture); cleanupErr != nil {
-			return id, errors.Join(err, errSeedCleanup, cleanupErr)
-		}
-		pending = false
+	} else if err != nil {
+		return id, err
 	}
+	if cleanupErr := d.forgetCleanup(id); cleanupErr != nil {
+		return id, errors.Join(err, errSeedCleanup, cleanupErr)
+	}
+	pending = false
 	return id, err
 }
 
 // A link may survive a crash even if the owner never returned its pin.
 // Acknowledge it only after the directory entry is durable and the source
 // still holds the pin. Source writes may have expired it during publication.
-func (d *DB) confirmSeed(id, path string) error {
-	if err := localfs.SyncParent(path); err != nil {
+func (d *DB) confirmSeed(root *os.Root, id, path string) error {
+	if err := syncSeedDir(root); err != nil {
 		return err
+	}
+	original, err := root.Stat(".")
+	if err != nil {
+		return err
+	}
+	current, err := os.Stat(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(original, current) {
+		return errSeedCleanup
 	}
 	return d.updateJournal(func(tx *sql.Tx) error {
 		result, err := tx.Exec("UPDATE migration_seeds SET published=1 WHERE id=? AND path=?", id, path)
@@ -168,36 +187,12 @@ func (d *DB) recoverSeeds() error {
 		if err != nil {
 			return err
 		}
-		actualDir, err := seedDirectoryID(dir)
-		if err != nil || actualDir != directory {
-			dir.Close()
-			return errors.Join(errors.New("store: seed directory redirected"), err)
-		}
-		info, err := dir.Lstat(filepath.Base(path))
-		if closeErr := dir.Close(); closeErr != nil {
-			return closeErr
-		}
-		if !published && errors.Is(err, os.ErrNotExist) {
-			orphans = append(orphans, id)
-			continue
-		}
-		if err != nil {
+		orphan, err := d.checkPublication(dir, id, path, directory, published)
+		if err := errors.Join(err, dir.Close()); err != nil {
 			return err
 		}
-		if !info.Mode().IsRegular() {
-			return errors.New("store: expected a regular seed file")
-		}
-		actual, err := SeedPin(path)
-		if err != nil {
-			return fmt.Errorf("store: read published seed pin: %w", err)
-		}
-		if actual != id {
-			return errors.New("store: published seed pin differs from source inventory")
-		}
-		if !published {
-			if err := d.confirmSeed(id, path); err != nil {
-				return err
-			}
+		if orphan {
+			orphans = append(orphans, id)
 		}
 	}
 	// A partial inventory must never authorize pruning any replay history.
@@ -207,6 +202,34 @@ func (d *DB) recoverSeeds() error {
 		}
 	}
 	return nil
+}
+
+func (d *DB) checkPublication(dir *os.Root, id, path, directory string, published bool) (bool, error) {
+	actualDir, err := seedDirectoryID(dir)
+	if err != nil || actualDir != directory {
+		return false, errors.Join(errors.New("store: seed directory redirected"), err)
+	}
+	info, err := dir.Lstat(filepath.Base(path))
+	if !published && errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, errors.New("store: expected a regular seed file")
+	}
+	actual, err := SeedPin(path)
+	if err != nil {
+		return false, fmt.Errorf("store: read published seed pin: %w", err)
+	}
+	if actual != id {
+		return false, errors.New("store: published seed pin differs from source inventory")
+	}
+	if !published {
+		return false, d.confirmSeed(dir, id, path)
+	}
+	return false, nil
 }
 
 func (d *DB) copySeed(ctx context.Context, id, path string, afterStep func() error) error {

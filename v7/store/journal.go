@@ -93,10 +93,10 @@ func (d *DB) StartJournal() (*Journal, error) {
 	}); err != nil {
 		return nil, err
 	}
-	if err := d.recoverCleanup(); err != nil {
+	if err := d.recoverSeeds(); err != nil {
 		return nil, err
 	}
-	if err := d.recoverSeeds(); err != nil {
+	if err := d.recoverCleanup(); err != nil {
 		return nil, err
 	}
 	if err := d.updateJournal(func(tx *sql.Tx) error {

@@ -2,15 +2,14 @@
 package shared
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strconv"
 
-	"mycelium/v7/localfs"
 	"mycelium/v7/store"
 
 	"go.etcd.io/raft/v3"
@@ -41,7 +40,7 @@ func validateConfig(id store.ReplicaID, conf pb.ConfState) error {
 	return nil
 }
 
-func openDB(path, journal string) (*sql.DB, error) {
+func openDB(path string) (*sql.DB, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
@@ -50,7 +49,7 @@ func openDB(path, journal string) (*sql.DB, error) {
 	if name[0] != '/' {
 		name = "/" + name
 	}
-	u := url.URL{Scheme: "file", Path: name, RawQuery: "mode=rw&_pragma=locking_mode(EXCLUSIVE)&_pragma=journal_mode(" + journal + ")&_pragma=synchronous(FULL)"}
+	u := url.URL{Scheme: "file", Path: name, RawQuery: "mode=rw&_pragma=locking_mode(EXCLUSIVE)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"}
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		return nil, err
@@ -61,68 +60,55 @@ func openDB(path, journal string) (*sql.DB, error) {
 
 var ErrInvalidBootstrap = errors.New("shared: invalid durable bootstrap")
 
-// Bootstrap creates one new member's log. All members must be provisioned
-// from the same manifest. A partial creation cannot be mistaken for a join.
-func Bootstrap(path string, id store.ReplicaID, conf pb.ConfState) error {
-	if err := validateConfig(id, conf); err != nil {
-		return err
-	}
-	// A previous process may have left an uncommitted log and sidecars.
-	// Never reopen them or replace an existing member's term and vote.
-	dir, err := os.MkdirTemp(filepath.Dir(path), ".raft-")
+// The bootstrap contains only two tables and a single member row. Build
+// it in memory so SQLite never has to reopen a staged pathname or sidecar.
+func initializeLog(id store.ReplicaID, conf pb.ConfState) ([]byte, error) {
+	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer os.Remove(dir)
-	staged := filepath.Join(dir, "raft.db")
-	f, err := os.OpenFile(staged, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	defer db.Close()
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer os.Remove(staged)
-	err = initializeLog(staged, id, conf)
-	if err == nil {
-		err = f.Sync()
-	}
-	if err := errors.Join(err, f.Close()); err != nil {
-		return err
-	}
-	if err := os.Link(staged, path); err != nil {
-		return err
-	}
-	return localfs.SyncParent(path)
-}
-
-func initializeLog(path string, id store.ReplicaID, conf pb.ConfState) (err error) {
-	// Publish a self-contained database. Only the active member uses WAL.
-	db, err := openDB(path, "DELETE")
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, db.Close()) }()
-	tx, err := db.Begin()
-	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
 	if _, err := tx.Exec(`CREATE TABLE member(cluster TEXT NOT NULL, id TEXT NOT NULL,
 		generation TEXT NOT NULL, manifest BLOB NOT NULL, sealed_seq INTEGER NOT NULL, config BLOB, hard BLOB);
 		CREATE TABLE entries(idx INTEGER PRIMARY KEY CHECK(idx>1), term INTEGER NOT NULL CHECK(term>0), data BLOB)`); err != nil {
-		return err
+		return nil, err
 	}
 	config, err := conf.Marshal()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	hard, err := (&pb.HardState{Term: 1, Commit: Genesis}).Marshal()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := tx.Exec("INSERT INTO member VALUES(?,?,?,?,?,?,?)", id.Cluster,
 		strconv.FormatUint(id.Member, 10), id.Generation, id.Manifest[:], id.SealedSeq, config, hard); err != nil {
-		return err
+		return nil, err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	var data []byte
+	err = conn.Raw(func(raw any) error {
+		var err error
+		data, err = raw.(interface{ Serialize() ([]byte, error) }).Serialize()
+		return err
+	})
+	if err == nil && len(data) == 0 {
+		return nil, ErrInvalidBootstrap
+	}
+	return data, err
 }
 
 // logStore serves raft.Storage directly from SQLite, keeping only the tip
@@ -135,7 +121,7 @@ type logStore struct {
 }
 
 func openLog(path string, id store.ReplicaID) (*logStore, error) {
-	db, err := openDB(path, "WAL")
+	db, err := openDB(path)
 	if err != nil {
 		return nil, err
 	}
