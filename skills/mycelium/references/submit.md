@@ -106,8 +106,9 @@ Source builds and private packages reuse images within the project. Public
 wheel recipes use shared images.
 
 For ephemeral jobs, exact default-registry pins like `packaging==25.0` in
-`requirements.txt` can also reuse a verified wheel image. The first attempt
-resolves missing hashes after grant. Supply SHA-256 pins for pre-grant
+`requirements.txt` can also reuse a verified wheel image. Each attempt
+refreshes missing hashes after grant and reuses the image when the selected
+wheel digests match. Supply SHA-256 pins for pre-grant
 preparation on workers with isolated build support.
 
 Upload each private wheel once using the same project name as the job.

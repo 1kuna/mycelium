@@ -125,7 +125,8 @@ attempt-owned writable layer when reflinks are unavailable. When the worker
 cannot create a view, ordinary environment preparation applies, including
 read-only reuse on workers that support it. A worker can also prepare a
 verified image for [exact registry pins](environments.md#reuse-prebuilt-python-wheels)
-on the first attempt. Cache-only grants require an existing image to use a view.
+on the first attempt. Pins without hashes require a fresh registry check
+on each attempt and cannot use a cache-only grant to activate an image.
 Shared caches follow the worker's normal disk retention.
 
 In `myce status JOB_ID --json`, check `worker_data_deletions[ATTEMPT]` for
