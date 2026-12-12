@@ -47,9 +47,8 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 	fp := store.Fingerprint(submitted)
 	q.mu.Lock()
 	if keyErr == nil && foldErr == nil {
-		if id, done, err := q.replay(submitted, fp); done || err != nil {
-			q.mu.Unlock()
-			return q.replied(id, err)
+		if j, err := q.replay(submitted, fp); j != nil || err != nil {
+			return q.readJob(j, err)
 		}
 	}
 	q.mu.Unlock()
@@ -96,16 +95,15 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 		}
 		q.mu.Lock()
 		if keyErr == nil && foldErr == nil {
-			if id, done, err := q.replay(submitted, fp); done || err != nil {
-				q.mu.Unlock()
-				return q.replied(id, err)
+			if j, err := q.replay(submitted, fp); j != nil || err != nil {
+				return q.readJob(j, err)
 			}
 		}
 		if !q.rowsCurrent(rows) {
 			q.mu.Unlock()
 			continue // the producer finished since its rows were read
 		}
-		var id string
+		var j *store.Job
 		err = q.tx(func(w *txn) error {
 			w.rows = rows
 			// Check the current registration under the same lock as the job
@@ -121,20 +119,18 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 			if err := q.fenced("files", epoch, files); err != nil {
 				return err
 			}
-			j := q.createJobs(w, jobs)
-			id = j.ID
+			j = q.createJobs(w, jobs)
 			w.extra = append(w.extra, func(tx *store.Tx) error {
 				return enqueueSubmissionDeliveries(tx, j)
 			})
 			if spec.SubmissionKey != "" {
 				w.extra = append(w.extra, func(tx *store.Tx) error {
-					return tx.PutSubmission(&store.Submission{Project: spec.Project, Key: spec.SubmissionKey, Fingerprint: fp, Job: id})
+					return tx.PutSubmission(&store.Submission{Project: spec.Project, Key: spec.SubmissionKey, Fingerprint: fp, Job: j.ID})
 				})
 			}
 			return nil
 		})
-		q.mu.Unlock()
-		return q.replied(id, err)
+		return q.readJob(j, err)
 	}
 }
 
@@ -203,59 +199,65 @@ func (q *Queue) rowsCurrent(rows map[string]*store.Job) bool {
 	return true
 }
 
-// replied is the detailed reply for the job a call bound, read after the
-// caller released q.mu.
-func (q *Queue) replied(id string, err error) (contract.Job, error) {
-	if err != nil {
-		return contract.Job{}, err
-	}
-	return q.reply(id), nil
-}
-
 // replay finds the job a keyed submit whose key is already bound or
 // reserved answers with. spec is the folded spec as submitted. A binding
 // imported from r6.77 is matched by r6.77's own as-submitted fingerprint.
-func (q *Queue) replay(spec contract.Spec, fp string) (string, bool, error) {
+func (q *Queue) replay(spec contract.Spec, fp string) (*store.Job, error) {
 	if spec.SubmissionKey == "" {
-		return "", false, nil
+		return nil, nil
 	}
-	sub := q.submission(spec.Project, spec.SubmissionKey)
+	sub, j, err := q.submission(spec.Project, spec.SubmissionKey)
 	switch {
-	case sub == nil:
-		return "", false, nil
-	case sub.Job == "":
+	case err != nil || sub == nil:
+		return nil, err
+	case j == nil:
 		// Cancelled before submission: the key binds to a cancelled job.
-		var id string
-		err := q.tx(func(w *txn) error {
+		err = q.tx(func(w *txn) error {
 			now := w.now
-			j := &store.Job{ID: newID(), Spec: contract.Spec{Project: sub.Project, SubmissionKey: sub.Key}, State: contract.StateCancelled,
+			j = &store.Job{ID: newID(), Spec: contract.Spec{Project: sub.Project, SubmissionKey: sub.Key}, State: contract.StateCancelled,
 				Queued: now, CancelledAt: sub.CancelledAt, FinishedAt: tptr(now), Reason: "cancelled before submission"}
 			w.create(j)
-			id = j.ID
-			bound := *sub
-			bound.Job, bound.Fingerprint = id, fp
-			w.extra = append(w.extra, func(tx *store.Tx) error { return tx.PutSubmission(&bound) })
+			sub.Job, sub.Fingerprint = j.ID, fp
+			w.extra = append(w.extra, func(tx *store.Tx) error { return tx.PutSubmission(sub) })
 			return nil
 		})
-		if err != nil {
-			return "", true, err
-		}
-		return id, true, nil
 	case sub.CancelledAt == nil && sub.Legacy != "" && q.cfg.LegacyFingerprint(spec) != sub.Legacy,
 		sub.CancelledAt == nil && sub.Legacy == "" && sub.Fingerprint != fp:
-		return "", true, apiErr(409, contract.CodeSubmissionConflict, "submission key is already bound to a different job spec")
+		return nil, apiErr(409, contract.CodeSubmissionConflict, "submission key is already bound to a different job spec")
 	}
-	return sub.Job, true, nil
+	return j, err
 }
 
-func (q *Queue) submission(project, key string) *store.Submission {
+// submission resolves a key and its exact job in one snapshot. Only an
+// absent row permits a new binding. A reservation has no job yet.
+func (q *Queue) submission(project, key string) (*store.Submission, *store.Job, error) {
 	var s *store.Submission
-	q.db.Read(func(tx *store.Tx) error {
+	var j *store.Job
+	err := q.db.Read(func(tx *store.Tx) error {
 		var err error
 		s, err = tx.Submission(project, key)
-		return err
+		if err != nil || s == nil {
+			return err
+		}
+		if s.Project != project || s.Key != key || s.Job == "" && s.CancelledAt == nil {
+			return errors.New("invalid submission binding")
+		}
+		if s.Job == "" {
+			return nil
+		}
+		j = q.jobs[s.Job]
+		if j == nil {
+			j, err = tx.Job(s.Job)
+			if err != nil {
+				return err
+			}
+		}
+		if j == nil || j.ID != s.Job || j.Spec.Project != project || j.Spec.SubmissionKey != key {
+			return errors.New("submission binding does not match its job")
+		}
+		return nil
 	})
-	return s
+	return s, j, err
 }
 
 // resolveExtension binds `extension: name@version` to its registered digest.

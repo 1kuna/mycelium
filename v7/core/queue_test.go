@@ -91,10 +91,10 @@ func TestInvalidSubmissionNeverRebindsOrCancels(t *testing.T) {
 	missing.Job = original.ID[:6] // a prefix is never a binding
 	wrong.Job = other.ID
 	for name, row := range map[string]any{
-		"undecodable": "invalid",
+		"undecodable":          "invalid",
 		"no cancellation time": binding,
-		"missing job": missing,
-		"another job": wrong,
+		"missing job":          missing,
+		"another job":          wrong,
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := e.q.write(func(tx *store.Tx) error {
@@ -117,6 +117,32 @@ func TestInvalidSubmissionNeverRebindsOrCancels(t *testing.T) {
 	}
 }
 
+func TestCancelResolvesOnlyAnExactOrUniqueJob(t *testing.T) {
+	e := newEnv(t)
+	other := e.submit(spec("continue"))
+	if err := e.q.write(func(tx *store.Tx) error {
+		for _, id := range []string{"job", "job-long"} {
+			if err := tx.PutJob(&store.Job{ID: id, Spec: spec("done"), State: contract.StateSucceeded, FinishedAt: &t0}); err != nil {
+				return err
+			}
+		}
+		return tx.Put(store.Jobs, "bad", store.Job{ID: other.ID}, "p", 0, 0)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.q.Cancel(e.ctx, "jo"); code(err) != contract.CodeJobAmbiguous {
+		t.Fatalf("ambiguous prefix: %v", err)
+	}
+	for input, want := range map[string]string{"job": "job", "job-l": "job-long"} {
+		if c, err := e.q.Cancel(e.ctx, input); err != nil || c.JobID == nil || *c.JobID != want {
+			t.Fatalf("cancel %q: %+v %v", input, c, err)
+		}
+	}
+	if _, err := e.q.Cancel(e.ctx, "bad"); err == nil || e.job(other.ID).State != contract.StateQueued {
+		t.Fatal("a mismatched job row redirected cancellation")
+	}
+}
+
 func TestCancelRunningStaysPendingUntilExactRelease(t *testing.T) {
 	e := newEnv(t)
 	s := spec("sleep", "100")
@@ -133,7 +159,8 @@ func TestCancelRunningStaysPendingUntilExactRelease(t *testing.T) {
 	e.reopen()
 	before := e.job(j.ID)
 	again, err := e.q.CancelKey(e.ctx, s.Project, s.SubmissionKey)
-	if err != nil || *again.JobID != j.ID || *again.Release != "pending" || !again.AcknowledgedAt.Equal(*c.AcknowledgedAt) || e.job(j.ID).Revision != before.Revision {
+	if err != nil || again.JobID == nil || *again.JobID != j.ID || *again.Release != "pending" ||
+		!again.AcknowledgedAt.Equal(*c.AcknowledgedAt) || e.job(j.ID).Revision != before.Revision {
 		t.Fatalf("repeat by key changed the cancellation: %+v %v", again, err)
 	}
 	e.clock.Advance(time.Hour) // elapsed time never confirms release
