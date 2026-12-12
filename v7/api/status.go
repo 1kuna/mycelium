@@ -28,9 +28,9 @@ func Status(v contract.View, local *contract.CompactLocal) contract.CompactStatu
 		}
 		switch {
 		case j.State == contract.StatePaused:
-			out.Paused = append(out.Paused, compactJob(v, j))
+			out.Paused = append(out.Paused, compactJob(j))
 		case !j.State.Terminal():
-			out.Jobs = append(out.Jobs, compactJob(v, j))
+			out.Jobs = append(out.Jobs, compactJob(j))
 		}
 		if !j.State.Terminal() {
 			out.Counts[countKey(j.State)]++
@@ -127,46 +127,16 @@ func rankState(s contract.JobState) int {
 	return slices.Index([]contract.JobState{contract.StateRunning, contract.StateStopping, contract.StateQueued, contract.StatePaused}, s)
 }
 
-// reasonOf is the job's one reason: the plan's for waiting jobs, the job's
-// own hold for paused and needs_you (set by core).
-func reasonOf(v contract.View, j contract.Job) (text, next string, owner contract.Owner) {
-	if h := j.Hold; h != nil {
-		text = cmp.Or(h.Reason, h.Kind)
-		if h.Scope != "" {
-			text += " on " + h.Scope
-		}
-		return text, h.Next, h.Owner
-	}
-	if r := v.Plan.PlacementReason(j.ID); r != nil {
-		return reasonText(*r), r.Next, r.Owner
-	}
-	return j.Reason, "", ""
-}
-
-func reasonText(r contract.Reason) string {
-	text := r.Code
-	if r.Machine != "" {
-		text += " on " + r.Machine
-	}
-	if r.Detail != "" {
-		text += " (" + r.Detail + ")"
-	}
-	text += ": " + r.Clears
-	if r.By != nil {
-		text += " by " + r.By.UTC().Format(time.RFC3339)
-	}
-	return text
-}
-
-func compactJob(v contract.View, j contract.Job) contract.CompactJob {
+func compactJob(j contract.Job) contract.CompactJob {
 	c := contract.CompactJob{
 		ID: j.ID, Name: j.Spec.Name, Project: j.Spec.Project, SubmissionKey: j.Spec.SubmissionKey,
 		Class: class(j.Spec), State: j.State, Attempt: j.Attempt, Machine: j.Machine,
-		VariantAdvice: j.VariantAdvice,
+		VariantAdvice: j.VariantAdvice, Hold: j.Hold, PieceHolds: j.PieceHolds,
 	}
 	switch {
 	case j.State.Terminal():
-		c.Since = j.FinishedAt
+		c.Since, c.Reason, c.Next = j.FinishedAt, j.Reason, j.Next
+		return c
 	case j.StartedAt != nil:
 		c.Since = j.StartedAt
 	case j.AssignedAt != nil:
@@ -176,8 +146,10 @@ func compactJob(v contract.View, j contract.Job) contract.CompactJob {
 	default:
 		c.Since = &j.Queued
 	}
-	if j.State != contract.StateRunning && !j.State.Terminal() {
-		c.Reason, c.Next, _ = reasonOf(v, j)
+	if j.Hold != nil {
+		c.Reason, c.Next = j.Hold.Summary(), j.Hold.Next
+	} else if j.State != contract.StateRunning {
+		c.Reason = j.Reason
 	}
 	return c
 }
@@ -229,6 +201,9 @@ func compactMachine(v contract.View, m contract.MachineView) contract.CompactMac
 	if reason := m.Inventory.IsolatedEnvironmentBuilds; reason != "" && reason != "ready" && reason != viewFailure {
 		detail = append(detail, "isolated builds: "+reason)
 	}
+	if cleanup := m.DarwinCleanupDetail(); cleanup != "" {
+		detail = append(detail, cleanup)
+	}
 	if reason := m.Inventory.DarwinJobRetirement.Fault; reason != "" {
 		detail = append(detail, reason)
 	}
@@ -262,8 +237,8 @@ func headline(v contract.View, s contract.CompactStatus) string {
 			if len(j.VariantAdvice) > 0 {
 				return "attention: unused capacity for job " + j.ID + "; next: " + j.VariantAdvice[0]
 			}
-			if text, next, owner := reasonOf(v, j); owner != "" && owner != contract.OwnerMycelium {
-				return "attention: job " + j.ID + " " + text + "; next: " + next
+			if h := j.Hold; h != nil && h.Owner != contract.OwnerMycelium {
+				return "attention: job " + j.ID + " " + h.Summary() + "; next: " + h.Next
 			}
 		}
 	}
@@ -591,12 +566,12 @@ type jobsPage struct {
 }
 
 type planDetail struct {
-	At      time.Time                  `json:"at"`
-	Ranked  []string                   `json:"ranked"`
-	Reasons map[string]contract.Reason `json:"reasons"`
-	Starts  []contract.Start           `json:"starts"`
-	Stops   []contract.Stop            `json:"stops"`
-	Fences  []contract.Fence           `json:"fences"`
+	At      time.Time                 `json:"at"`
+	Ranked  []string                  `json:"ranked"`
+	Reasons map[string]*contract.Hold `json:"reasons"`
+	Starts  []contract.Start          `json:"starts"`
+	Stops   []contract.Stop           `json:"stops"`
+	Fences  []contract.Fence          `json:"fences"`
 }
 
 func (s *server) document(v contract.View, o statusQuery) statusDoc {
@@ -627,7 +602,12 @@ func (s *server) document(v contract.View, o statusQuery) statusDoc {
 		doc.Idle = idleOf(v)
 	}
 	if o.full {
-		doc.Plan = &planDetail{At: v.Plan.At, Ranked: v.Plan.Ranked, Reasons: v.Plan.Reasons, Starts: v.Plan.Starts, Stops: v.Plan.Stops, Fences: v.Plan.Fences}
+		doc.Plan = &planDetail{At: v.Plan.At, Ranked: v.Plan.Ranked, Reasons: map[string]*contract.Hold{}, Starts: v.Plan.Starts, Stops: v.Plan.Stops, Fences: v.Plan.Fences}
+		for _, j := range v.Jobs {
+			if j.Hold != nil && !j.State.Terminal() {
+				doc.Plan.Reasons[j.ID] = j.Hold
+			}
+		}
 	}
 	if o.full || slices.Contains(o.sections, "machines") {
 		doc.Rows = machineRows(v)
@@ -673,9 +653,9 @@ func selectJobs(v contract.View, o statusQuery) (jobs, paused []contract.Compact
 	}
 	for _, j := range picked {
 		if j.State == contract.StatePaused {
-			paused = append(paused, compactJob(v, j))
+			paused = append(paused, compactJob(j))
 		} else {
-			jobs = append(jobs, compactJob(v, j))
+			jobs = append(jobs, compactJob(j))
 		}
 	}
 	return jobs, paused, page

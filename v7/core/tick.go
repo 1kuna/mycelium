@@ -134,7 +134,9 @@ func (q *Queue) tickJobs(w *txn) {
 			refusal := q.specRefusals[id]
 			q.finish(w, w.job(id), contract.StateFailed, refusal.Code, refusal.Message+"; fix and resubmit")
 		case j.State == contract.StateQueued && j.Spec.GiveUpAt != nil && !w.now.Before(*j.Spec.GiveUpAt):
-			q.finish(w, w.job(id), contract.StateFailed, "give_up_at_reached", "give-up time reached while still queued")
+			expired := w.job(id)
+			expired.LastHold = q.waitState(j).Hold
+			q.finish(w, expired, contract.StateFailed, "give_up_at_reached", "give-up time reached while still queued")
 		case q.startMissed(w, j):
 			q.finish(w, w.job(id), contract.StateFailed, "start_deadline_exceeded", "production start deadline exceeded")
 		}

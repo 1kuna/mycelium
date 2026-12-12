@@ -77,6 +77,8 @@ var reasonText = map[string][2]string{
 	contract.ReasonCantRunAnywhere:    {"a machine that meets every requirement joins, or the job's needs change", "add a variant or relax a requirement"},
 	contract.ReasonMachineOff:         {"the operator turns the machine or device back on", "myce host on"},
 	contract.ReasonCustodyUnconfirmed: {"the previous reservations are verified released", "operator verifies exact release with the worker that held custody"},
+	contract.ReasonDarwinRepair:       {"the worker reports a usable plain macOS job account", "wait for automatic account repair"},
+	contract.ReasonDarwinJobCleanup:   {"the worker reports a usable plain macOS job account", "check the worker log for account repair errors"},
 	contract.ReasonOwnerBusy:          {"the owner lends the machine or the owner's use falls", "switch lending on, or wait for the owner"},
 	contract.ReasonProjectLimit:       {"a running job of the project finishes", "raise the project's limit in the policy, or wait"},
 }
@@ -104,10 +106,10 @@ func (p *pass) reason(code, machine string, by *time.Time, detail string) contra
 // there: Mycelium's own waits by their bound, then the machine owner's, then
 // the operator's.
 func nearness(r contract.Reason) (int, time.Time) {
-	switch r.Owner {
-	case contract.OwnerMycelium:
+	if r.Owner == contract.OwnerMycelium {
 		return 0, *r.By
-	case contract.OwnerMachineOwner:
+	}
+	if r.Code == contract.ReasonOwnerBusy {
 		return 1, time.Time{}
 	}
 	return 2, time.Time{}

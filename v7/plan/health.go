@@ -33,6 +33,13 @@ func (p *pass) capacityRoutes(j *job, m *machine) {
 		}
 		scratch := clampBytes(j.v.Variants[vi].MinScratch)
 		switch {
+		case m.block == nil && m.jobSlots < 1 && len(m.v.Sample.DarwinJobsUnavailable) > 0 && m.v.DarwinCleanupNext() != "" &&
+			m.usesDarwinJobSlot(j, &j.v.Variants[vi]):
+			on := *m
+			on.jobSlots++
+			if p.routeNow(j, vi, &on).startable() {
+				p.capacity(j, m, contract.CapacityDarwinCleanup, m.v.DarwinCleanupNext(), 0)
+			}
 		case m.block != nil && m.block.Code == contract.ReasonOwnerBusy && !m.startHeld:
 			on := *m
 			on.block = nil

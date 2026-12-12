@@ -10,10 +10,12 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -627,6 +629,11 @@ func TestUpstreamFailureAndCancellationReachConsumers(t *testing.T) {
 	if got := e.job(cj2.ID); got.State != contract.StateCancelled {
 		t.Fatalf("consumer of cancelled producer: %s", got.State)
 	}
+	for _, id := range []string{cj.ID, cj2.ID} {
+		if got := e.job(id); got.Attempt != 0 || !strings.Contains(got.Next, "accepted outputs") {
+			t.Errorf("%s before launch: attempt %d, next %q", got.DiagnosticCode, got.Attempt, got.Next)
+		}
+	}
 
 	// A production stage submitted after its producer failed or was
 	// cancelled settles in the same write, as r6.77's did, and stays settled
@@ -884,7 +891,289 @@ func TestDarwinJobAccountRefusalDoesNotChargeTheJob(t *testing.T) {
 	}
 }
 
-func TestDarwinJobAccountReleasedBeforeResultUploadCompletes(t *testing.T) {
+type waitCompletion struct {
+	ID         string `json:"job_id"`
+	Hold       *contract.Hold
+	PieceHolds []contract.PieceHold `json:"piece_holds"`
+	Next       string
+}
+
+// Capture real completion posts, including after the queue is reopened.
+func waitReceiver(t *testing.T, e *env) func() map[string]waitCompletion {
+	t.Helper()
+	events := make(chan waitCompletion, 2)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var event waitCompletion
+		if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
+			t.Error(err)
+		}
+		events <- event
+	}))
+	t.Cleanup(receiver.Close)
+	if err := e.q.SetReceiver(e.ctx, "p", "fixture", contract.Receiver{URL: receiver.URL}); err != nil {
+		t.Fatal(err)
+	}
+	return func() map[string]waitCompletion {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(e.ctx, 5*time.Second)
+		done := make(chan error, 1)
+		allow := []string{receiver.Listener.Addr().(*net.TCPAddr).IP.String()}
+		go func() { done <- api.Deliver(ctx, e.q, "", allow, e.clock) }()
+		defer func() {
+			cancel()
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		}()
+		seen := map[string]waitCompletion{}
+		for range 2 {
+			select {
+			case event := <-events:
+				if !strings.Contains(event.Next, "after all reported blockers clear, resubmit") ||
+					!strings.Contains(event.Next, "--supersedes "+event.ID) || strings.Contains(event.Next, "it starts") {
+					t.Errorf("completion action for %s: %s", event.ID, event.Next)
+				}
+				seen[event.ID] = event
+			case <-ctx.Done():
+				t.Fatal("missing completion", seen)
+			}
+		}
+		return seen
+	}
+}
+
+func submitExpiring(t *testing.T, e *env, s contract.Spec, at time.Time) contract.Job {
+	t.Helper()
+	s.Advanced = &contract.Advanced{GiveUpAt: &at}
+	j, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s, NotifyTarget: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return j
+}
+
+func TestWaitRecordAcrossSurfaces(t *testing.T) {
+	for _, tc := range []struct {
+		code  string
+		owner contract.Owner
+	}{
+		{contract.ReasonDarwinRepair, contract.OwnerMycelium},
+		{contract.ReasonDarwinJobCleanup, contract.OwnerOperator},
+		{contract.ReasonCantRunAnywhere, contract.OwnerYou},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			e := darwinEnv(t)
+			deliver := waitReceiver(t, e)
+			deadline := t0.Add(time.Minute)
+			single := submitExpiring(t, e, spec("single"), deadline)
+			parent := submitExpiring(t, e, fanOutSpec(), deadline)
+			inv := inventory
+			sample := contract.Sample{At: t0, FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}}
+			if tc.owner != contract.OwnerYou {
+				inv.Kind.OS, inv.Kind.Arch, inv.DarwinJobSlots = "darwin", "arm64", 1
+				sample.DarwinJobsUnavailable = []contract.AttemptRef{{}}
+				sample.DarwinRepair = contract.DarwinRepair{Operation: "delete", Repeated: tc.owner == contract.OwnerOperator, RetryAt: t0.Add(time.Hour)}
+			}
+			if _, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "fixture", Session: "s1", Inventory: &inv, Sample: sample}); err != nil {
+				t.Fatal(err)
+			}
+			e.tick()
+			want := e.job(single.ID).Hold
+			if want == nil || want.Code != tc.code || want.Owner != tc.owner || want.Detail == "" || want.Next == "" ||
+				(want.Deadline != nil) != (tc.owner == contract.OwnerMycelium) {
+				t.Fatalf("invalid diagnosis: %+v", want)
+			}
+			pieces := []contract.PieceHold{{Count: 2, Hold: *want}}
+			check := func(surface, id string, h *contract.Hold, groups []contract.PieceHold) {
+				t.Helper()
+				if id == parent.ID {
+					if !reflect.DeepEqual(groups, pieces) {
+						t.Errorf("%s parent: %+v, want %+v", surface, groups, pieces)
+					}
+				} else if !reflect.DeepEqual(h, want) {
+					t.Errorf("%s %s: %+v, want %+v", surface, id, h, want)
+				}
+			}
+			srv := httptest.NewServer(api.Handler(e.q, e.blobs, api.Options{Token: "fixture"}))
+			defer srv.Close()
+			c, err := client.New(client.Config{Queue: srv.URL, Token: "fixture"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids := append([]string{single.ID, parent.ID}, parent.FanOut.Children...)
+			for _, id := range ids {
+				for _, view := range []string{"status", "wait"} {
+					j, err := c.Job(e.ctx, id, view)
+					if err != nil {
+						t.Fatal(err)
+					}
+					check(view, id, j.Hold, j.PieceHolds)
+				}
+			}
+			batch, err := c.Wait(e.ctx, contract.WaitRequest{IDs: ids})
+			if err != nil || len(batch.Jobs) != len(ids) {
+				t.Fatalf("batch: %+v %v", batch, err)
+			}
+			for _, row := range batch.Jobs {
+				check("batch", row.ID, row.Hold, row.PieceHolds)
+			}
+			var fleet contract.CompactStatus
+			if err := c.Call(e.ctx, "GET", "/api/status", nil, &fleet); err != nil {
+				t.Fatal(err)
+			}
+			if len(fleet.Jobs) != len(ids) || tc.owner == contract.OwnerOperator && !strings.HasPrefix(fleet.Detail, "attention:") {
+				t.Fatalf("fleet: %+v", fleet)
+			}
+			for _, row := range fleet.Jobs {
+				check("fleet", row.ID, row.Hold, row.PieceHolds)
+			}
+			if tc.owner != contract.OwnerYou && !strings.Contains(fleet.Machines[0].Detail, want.Detail) {
+				t.Errorf("fleet machine lost the cleanup diagnosis: %+v", fleet.Machines)
+			}
+			var health contract.HealthReport
+			if err := c.Call(e.ctx, "GET", "/api/health", nil, &health); err != nil {
+				t.Fatal(err)
+			}
+			if len(health.Waiting) != len(ids) {
+				t.Fatalf("health: %+v", health)
+			}
+			for _, row := range health.Waiting {
+				check("health", row.ID, row.Hold, row.PieceHolds)
+			}
+			e.clock.Advance(time.Minute)
+			e.tick()
+			e.reopen()
+			events := deliver()
+			for _, id := range []string{single.ID, parent.ID} {
+				event := events[id]
+				check("completion", id, event.Hold, event.PieceHolds)
+				if event.ID != id || event.Next == want.Next {
+					t.Errorf("completion for %s: %+v", id, event)
+				}
+			}
+		})
+	}
+}
+
+func TestGiveUpUpstreamAndMixedPieceHolds(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	deliver := waitReceiver(t, e)
+	producer := spec("produce")
+	producer.Outputs = map[string]string{"out": "out"}
+	source := e.submit(producer)
+	run := e.start("m1", "s1")
+	dependency := &contract.PieceDependency{Job: source.ID, Outputs: map[string]string{"in": "out"}}
+	one, split := spec("consume"), fanOutSpec()
+	one.After, split.After = dependency, dependency
+	split.Needs.Tools = []string{"missing-tool"}
+	deadline := t0.Add(time.Second)
+	single := submitExpiring(t, e, one, deadline)
+	parent := submitExpiring(t, e, split, deadline)
+	first, second := parent.FanOut.Children[0], parent.FanOut.Children[1]
+	// The first piece expires waiting for the producer. The other resumes
+	// after acceptance and expires waiting for a compatible machine.
+	if _, err := e.q.Pause(e.ctx, second, contract.PauseJobRequest{Reason: "hold", Until: tptr(deadline.Add(time.Second))}); err != nil {
+		t.Fatal(err)
+	}
+	e.tick()
+	e.clock.Advance(time.Second)
+	e.tick()
+	upstream := e.job(single.ID).Hold
+	if upstream == nil || upstream.Code != contract.ReasonUpstream || !strings.Contains(upstream.Next, "it starts") {
+		t.Fatalf("upstream hold: %+v", upstream)
+	}
+	e.blobs.add(ref(7))
+	if err := e.complete("m1", "s1", run, true, "", contract.FileManifest{"out": ref(7)}); err != nil {
+		t.Fatal(err)
+	}
+	e.clock.Advance(time.Second)
+	e.tick()
+	blocked := e.job(second).Hold
+	if blocked == nil || blocked.Code != contract.ReasonCantRunAnywhere {
+		t.Fatalf("second wait: %+v", blocked)
+	}
+	e.tick()
+	e.reopen()
+	events := deliver()
+	if !reflect.DeepEqual(events[single.ID].Hold, upstream) || !reflect.DeepEqual(e.job(first).Hold, upstream) {
+		t.Fatalf("lost upstream wait: %+v", events)
+	}
+	want := []contract.PieceHold{{Count: 1, Hold: *upstream}, {Count: 1, Hold: *blocked}}
+	if got := events[parent.ID].PieceHolds; !reflect.DeepEqual(got, want) {
+		t.Fatalf("expired parent: %+v, want %+v", got, want)
+	}
+	batch, err := e.q.Wait(e.ctx, contract.WaitRequest{IDs: []string{single.ID, parent.ID}})
+	if err != nil || len(batch.Jobs) != 2 {
+		t.Fatalf("terminal wait: %+v %v", batch, err)
+	}
+	for _, row := range batch.Jobs {
+		if row.Next != events[row.ID].Next || e.job(row.ID).Next != row.Next {
+			t.Errorf("recovery differs across wait, completion and status: %+v", row)
+		}
+	}
+	srv := httptest.NewServer(api.Handler(e.q, e.blobs, api.Options{Token: "fixture"}))
+	defer srv.Close()
+	c, err := client.New(client.Config{Queue: srv.URL, Token: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{"detail=full", "jobs=all"} {
+		var history contract.CompactStatus
+		if err := c.Call(e.ctx, "GET", "/api/status?"+query, nil, &history); err != nil {
+			t.Fatal(err)
+		}
+		for _, job := range batch.Jobs {
+			i := slices.IndexFunc(history.Jobs, func(row contract.CompactJob) bool { return row.ID == job.ID })
+			if i < 0 {
+				t.Fatalf("%s missing %s", query, job.ID)
+			}
+			row := history.Jobs[i]
+			if row.Reason != job.Reason || row.Next != job.Next || !reflect.DeepEqual(row.Hold, job.Hold) || !reflect.DeepEqual(row.PieceHolds, job.PieceHolds) {
+				t.Errorf("%s history: %+v, want terminal wait %+v", query, row, job)
+			}
+		}
+	}
+}
+
+func TestFanOutHealthMatchesStatusAndWaitWhileOnePieceRuns(t *testing.T) {
+	e := newEnv(t)
+	parent := e.submit(fanOutSpec())
+	e.start("m1", "s1")
+	e.tick()
+	srv := httptest.NewServer(api.Handler(e.q, e.blobs, api.Options{Token: "fixture"}))
+	defer srv.Close()
+	c, err := client.New(client.Config{Queue: srv.URL, Token: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := c.Job(e.ctx, parent.ID, "status")
+	if err != nil || status.Reason != "0/2 pieces accepted, 1 running, 1 queued" || len(status.PieceHolds) != 1 {
+		t.Fatalf("mixed parent: %q %+v %v", status.Reason, status.PieceHolds, err)
+	}
+	batch, err := c.Wait(e.ctx, contract.WaitRequest{IDs: []string{parent.ID}})
+	if err != nil || len(batch.Jobs) != 1 {
+		t.Fatalf("batch: %+v %v", batch, err)
+	}
+	for _, path := range []string{"/api/health", "/api/health?project=p"} {
+		var health contract.HealthReport
+		if err := c.Call(e.ctx, "GET", path, nil, &health); err != nil {
+			t.Fatal(err)
+		}
+		i := slices.IndexFunc(health.Waiting, func(row contract.WaitState) bool { return row.ID == parent.ID })
+		if i < 0 {
+			t.Fatalf("%s missing parent: %+v", path, health.Waiting)
+		}
+		for _, row := range []contract.WaitState{health.Waiting[i], batch.Jobs[0]} {
+			if row.Reason != status.Reason || !reflect.DeepEqual(row.PieceHolds, status.PieceHolds) {
+				t.Errorf("%s disagrees with status: %+v", path, row)
+			}
+		}
+	}
+}
+
+func darwinEnv(t *testing.T) *env {
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
@@ -893,6 +1182,11 @@ func TestDarwinJobAccountReleasedBeforeResultUploadCompletes(t *testing.T) {
 		return variants, err
 	}
 	e.reopen()
+	return e
+}
+
+func TestDarwinJobAccountReleasedBeforeResultUploadCompletes(t *testing.T) {
+	e := darwinEnv(t)
 	inv := inventory
 	inv.Kind.OS, inv.Kind.Arch = "darwin", "arm64"
 	inv.DarwinJobSlots = 1
@@ -2513,6 +2807,10 @@ func TestFanOutStatusExplainsIndividuallyHeldPieces(t *testing.T) {
 	}
 	if _, err := e.q.Cancel(e.ctx, pieces[1]); err != nil {
 		t.Fatal(err)
+	}
+	want := []contract.PieceHold{{Count: 1, Hold: *e.job(pieces[0]).Hold}}
+	if got := e.job(parent.ID).PieceHolds; !reflect.DeepEqual(got, want) {
+		t.Fatalf("parent holds = %+v, want %+v", got, want)
 	}
 	if got := e.job(parent.ID).Reason; got != "0/2 pieces accepted, 1 paused, 1 cancelled" {
 		t.Fatalf("parent reason = %q", got)

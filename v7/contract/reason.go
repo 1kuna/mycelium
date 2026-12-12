@@ -3,6 +3,7 @@ package contract
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -16,11 +17,9 @@ const CauseDarwinJobAccountUnavailable = "darwin_job_account_unavailable"
 const CauseDarwinPlainJobIsolation = "darwin_plain_job_isolation"
 
 const (
-	OwnerYou          Owner = "you"           // the submitter
-	OwnerMachineOwner Owner = "machine_owner" // a personal or shared host's owner
-	OwnerOperator     Owner = "operator"      // host maintenance, off-limits switches
-	OwnerPolicy       Owner = "policy_owner"  // project limits, allow-lists, tiers
-	OwnerMycelium     Owner = "mycelium"      // must clear itself by By
+	OwnerYou      Owner = "consumer" // the submitter
+	OwnerOperator Owner = "operator" // host maintenance, off-limits switches
+	OwnerMycelium Owner = "mycelium" // must clear itself by By
 )
 
 // Reason codes. Each has one fixed owner (ReasonOwner). This is the whole
@@ -38,9 +37,11 @@ const (
 	ReasonRetrying        = "retrying"            // requeued after an attempt ended; next pass places it. By: next pass.
 	ReasonUpstream        = "waiting_on_upstream" // `after:` producer not accepted yet. By: producer's expected end.
 
+	ReasonDarwinRepair  = "darwin_job_repair"
 	ReasonMemoryReading = "waiting_for_memory_reading" // a fitting route needs a current memory sample. By: control window.
 
 	// Owned by someone else: Next names their action.
+	ReasonDarwinJobCleanup   = "darwin_job_cleanup"
 	ReasonPaused             = "paused"              // you: myce resume
 	ReasonNeedsYou           = "needs_you"           // you: fix spec, inputs, lock or recipe (Detail says which)
 	ReasonCantRunAnywhere    = "cant_run_anywhere"   // you: every machine rules it out; add a variant or relax a requirement
@@ -52,12 +53,13 @@ const (
 )
 
 var reasonOwners = map[string]Owner{
+	ReasonDarwinRepair: OwnerMycelium, ReasonDarwinJobCleanup: OwnerOperator,
 	ReasonStarting: OwnerMycelium, ReasonWaitingForRoom: OwnerMycelium, ReasonBehindHigher: OwnerMycelium,
 	ReasonFasterElsewhere: OwnerMycelium, ReasonPreparing: OwnerMycelium, ReasonReleasing: OwnerMycelium,
 	ReasonMachineSilent: OwnerMycelium, ReasonMemoryReading: OwnerMycelium, ReasonRetrying: OwnerMycelium, ReasonUpstream: OwnerMycelium,
 	ReasonPaused: OwnerYou, ReasonNeedsYou: OwnerYou, ReasonCantRunAnywhere: OwnerYou,
-	ReasonMachineOff: OwnerOperator, ReasonCustodyUnconfirmed: OwnerOperator, ReasonOwnerBusy: OwnerMachineOwner,
-	ReasonProjectLimit: OwnerPolicy, ReasonStorageDown: OwnerOperator,
+	ReasonMachineOff: OwnerOperator, ReasonCustodyUnconfirmed: OwnerOperator, ReasonOwnerBusy: OwnerOperator,
+	ReasonProjectLimit: OwnerOperator, ReasonStorageDown: OwnerOperator,
 }
 
 // ReasonOwner returns the fixed owner of a code, and false for an unknown code.
@@ -111,8 +113,32 @@ func (r Reason) Validate() error {
 }
 
 // Hold renders a Reason for the job reply.
-func (r Reason) Hold(text string) *Hold {
-	return &Hold{Kind: r.Code, Owner: r.Owner, Reason: text, Clears: r.Clears, By: r.By, Next: r.Next, Detail: r.Detail, Scope: r.Machine}
+func (r Reason) Hold() *Hold {
+	detail := r.Detail
+	if detail == "" {
+		detail = r.Clears
+	}
+	text := strings.ReplaceAll(r.Code, "_", " ")
+	if detail != "" {
+		text += ": " + detail
+	}
+	return &Hold{Code: r.Code, Deadline: r.By, Kind: r.Code, Owner: r.Owner, Reason: text, Clears: r.Clears, By: r.By, Next: r.Next, Detail: detail, Scope: r.Machine}
+}
+
+// Summary includes the diagnosis and its owner. Next is rendered separately.
+func (h Hold) Summary() string {
+	if h.Code == "" {
+		return h.Reason
+	}
+	text := h.Code + " (owner " + string(h.Owner) + ")"
+	if h.Scope != "" {
+		text += " on " + h.Scope
+	}
+	text += ": " + h.Detail
+	if h.Deadline != nil {
+		text += " by " + h.Deadline.Format(time.RFC3339Nano)
+	}
+	return text
 }
 
 // Holder names what withholds a resource from waiting work: a live attempt,

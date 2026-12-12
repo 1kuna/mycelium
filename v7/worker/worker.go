@@ -10,6 +10,7 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -134,6 +135,8 @@ type worker struct {
 	sample            contract.Sample
 	diskNeed          map[string]uint64 // accepted check-in: volume -> bytes needed above the floor
 	retiredCaches     []contract.RetiredCache
+	darwinRepair      contract.DarwinRepair
+	repairAccounts    []contract.AttemptRef
 	memoryAt          time.Time // when the last memory reading finished on this clock
 	reportFreshMemory bool      // the last check-in carried an old memory reading
 	owners            ownersPeak
@@ -242,6 +245,49 @@ func (w *worker) run(ctx context.Context) error {
 	}
 }
 
+func (w *worker) repairDarwinAccounts() {
+	accounts, ok := w.cfg.Runner.(interface {
+		RepairDarwinJobSlots() error
+		DarwinJobSlots() (int, []contract.AttemptRef)
+	})
+	if !ok {
+		return
+	}
+	var operation string
+	if err := accounts.RepairDarwinJobSlots(); err != nil {
+		log.Printf("worker: repair plain macOS job accounts: %v", err)
+		operation = "repair"
+		if strings.Contains(err.Error(), "retire macOS job account:") {
+			operation = "delete"
+		}
+	}
+	_, withheld := accounts.DarwinJobSlots()
+	// The startup pass must confirm the fault again. Keep just the operation
+	// and affected attempt references locally across a worker upgrade.
+	path := filepath.Join(w.cfg.Node.StateRoot, "darwin-repair.json")
+	var repeated bool
+	if operation != "" && len(withheld) > 0 {
+		evidence, err := json.Marshal(struct {
+			Operation string
+			Accounts  []contract.AttemptRef
+		}{operation, withheld})
+		previous, readErr := os.ReadFile(path)
+		repeated = err == nil && readErr == nil && bytes.Equal(previous, evidence)
+		if err == nil && !repeated {
+			err = writeAtomic(path, evidence)
+		}
+		if err != nil {
+			log.Printf("worker: record account repair failure: %v", err)
+		}
+	} else if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("worker: clear account repair failure: %v", err)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.darwinRepair = contract.DarwinRepair{Operation: operation, Repeated: repeated}
+	w.repairAccounts = slices.Clone(withheld)
+}
+
 // Floor crossings and new demand wake the same sweep used by staging.
 // The startup and hourly passes prune abandoned data and restore cache
 // headroom. A local operator can request an immediate trim of all idle cache.
@@ -256,11 +302,7 @@ func (w *worker) maintainDisk(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-next:
-			if accounts, ok := w.cfg.Runner.(interface{ RepairDarwinJobSlots() error }); ok {
-				if err := accounts.RepairDarwinJobSlots(); err != nil {
-					log.Printf("worker: repair plain macOS job accounts: %v", err)
-				}
-			}
+			w.repairDarwinAccounts()
 			if err := w.pruneR677Caches(ctx); err != nil && ctx.Err() == nil {
 				log.Printf("worker: retired r6.77 caches: %v", err)
 			}
@@ -278,7 +320,10 @@ func (w *worker) maintainDisk(ctx context.Context) {
 					}
 				}
 			}
-			next = w.clock.After(time.Hour)
+			next = w.clock.After(contract.DarwinRepairInterval)
+			w.mu.Lock()
+			w.darwinRepair.RetryAt = w.clock.Now().Add(contract.DarwinRepairInterval)
+			w.mu.Unlock()
 			trim = true
 		case <-w.cfg.DiskTrim:
 			trim, all = true, true
@@ -1116,6 +1161,12 @@ func (w *worker) checkin() contract.Checkin {
 		c.Environments[prep.key] = report
 	}
 	c.Sample.DarwinJobsUnavailable = unavailable
+	if len(unavailable) > 0 {
+		c.Sample.DarwinRepair.RetryAt = w.darwinRepair.RetryAt
+		if slices.Equal(unavailable, w.repairAccounts) {
+			c.Sample.DarwinRepair = w.darwinRepair
+		}
+	}
 	c.Sample.RetiredCaches = slices.Clone(w.retiredCaches)
 	c.Sample.MemoryStale = w.clock.Now().Sub(w.memoryAt) > w.period
 	if w.cfg.Cluster != "" {

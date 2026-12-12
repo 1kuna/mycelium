@@ -237,17 +237,13 @@ func (q *Queue) project(j *store.Job) contract.Job {
 	if state, ok := q.plan.Environments[j.ID]; ok && j.State == contract.StateQueued {
 		out.EnvironmentPreparation = &state
 	}
-	switch r := q.reason(j); {
-	case j.State.Terminal():
-	case r != nil:
-		text := strings.ReplaceAll(r.Code, "_", " ")
-		if r.Detail != "" {
-			text += ": " + r.Detail
+	if !j.State.Terminal() {
+		wait := q.waitState(j)
+		out.Hold, out.PieceHolds, out.VariantAdvice = wait.Hold, wait.PieceHolds, wait.VariantAdvice
+		out.Reason = wait.Reason
+		if out.Hold != nil {
+			out.Reason = out.Hold.Reason
 		}
-		out.Reason, out.Hold = text, r.Hold(text)
-		out.VariantAdvice = r.VariantAdvice
-	case len(j.Children) > 0:
-		out.Reason, out.VariantAdvice = q.pieceStatus(j)
 	}
 	if j.CancelledAt != nil || j.State == contract.StateCancelled {
 		c := q.cancellation(j)
@@ -280,9 +276,49 @@ func (q *Queue) project(j *store.Job) contract.Job {
 	return out
 }
 
+// waitState is the single projection for batch waits, detailed jobs and
+// fleet views. The scalar batch reason remains the code for older clients.
+func (q *Queue) waitState(j *store.Job) contract.WaitState {
+	s := contract.WaitState{ID: j.ID, State: j.State, Revision: j.Revision, Reason: j.Reason}
+	if j.State.Terminal() {
+		ended := q.record(j)
+		s.Hold, s.PieceHolds, s.Next = ended.Hold, ended.PieceHolds, ended.Next
+		return s
+	}
+	if len(j.Children) > 0 {
+		s.Reason, s.VariantAdvice, s.PieceHolds = q.pieceStatus(j)
+	}
+	if r := q.reason(j); r != nil {
+		s.Hold, s.Reason, s.VariantAdvice = r.Hold(), r.Code, r.VariantAdvice
+	}
+	return s
+}
+
+// Equal instants can have different pointers, including across a restart.
+type holdKey struct {
+	hold     contract.Hold
+	deadline time.Time
+}
+
+func groupHold(groups []contract.PieceHold, index map[holdKey]int, h contract.Hold) []contract.PieceHold {
+	key := holdKey{hold: h}
+	if h.Deadline != nil {
+		key.deadline = h.Deadline.UTC()
+		key.hold.Deadline, key.hold.By = nil, nil
+	}
+	if i, ok := index[key]; ok {
+		groups[i].Count++
+		return groups
+	}
+	index[key] = len(groups)
+	return append(groups, contract.PieceHold{Count: 1, Hold: h})
+}
+
 // pieceStatus explains the remaining pieces using the live children and
 // the completion tally. Finished children need no database reads.
-func (q *Queue) pieceStatus(j *store.Job) (string, []string) {
+func (q *Queue) pieceStatus(j *store.Job) (string, []string, []contract.PieceHold) {
+	var groups []contract.PieceHold
+	index := map[holdKey]int{}
 	tally := q.pieces[j.ID]
 	counts := map[contract.JobState]int{}
 	environments := map[string]int{}
@@ -297,6 +333,7 @@ func (q *Queue) pieceStatus(j *store.Job) (string, []string) {
 				environments[state.State]++
 			}
 			if r := q.reason(c); r != nil {
+				groups = groupHold(groups, index, *r.Hold())
 				for _, a := range r.VariantAdvice {
 					if !slices.Contains(advice, a) {
 						advice = append(advice, a)
@@ -316,7 +353,7 @@ func (q *Queue) pieceStatus(j *store.Job) (string, []string) {
 			text += fmt.Sprintf(", %d environment %s", n, state)
 		}
 	}
-	return text, advice
+	return text, advice, groups
 }
 
 // applicationProgress is r6.77's application_progress for the current
@@ -428,19 +465,17 @@ func (q *Queue) gpuPlacement(a *store.Attempt) string {
 
 // reason is a non-terminal job's one reason: core's own, else the plan's.
 func (q *Queue) reason(j *store.Job) *contract.Reason {
-	if j.State == contract.StateRunning || j.State == contract.StateStopping {
+	if j.State == contract.StateRunning {
 		return nil
 	}
 	if r := coreReason(j); r != nil {
 		return r
 	}
-	if r := q.plan.PlacementReason(j.ID); r != nil {
-		if detail := j.RetryReasons[r.Machine]; detail != "" && r.By != nil && r.By.Equal(j.EnvironmentHeadroomUntil[r.Machine]) {
-			r.Detail = detail
-		}
-		return r
+	r := q.plan.PlacementReason(j.ID)
+	if j.State == contract.StateStopping && r != nil && r.Code != contract.ReasonReleasing {
+		return nil
 	}
-	return nil
+	return r
 }
 
 // tier names the policy tier a spec falls in.
@@ -513,7 +548,7 @@ func (q *Queue) record(j *store.Job) contract.Job {
 		Attempt: j.Attempt, Starts: j.Starts, Losses: j.Losses, InfrastructureRetries: j.InfraRetries, PreemptionCount: j.Preemptions,
 		FinishedAt: j.FinishedAt, CancelledAt: j.CancelledAt, ExitCode: j.ExitCode, ExecutionCause: j.Cause, OutputRefs: j.Outputs,
 		Pause: j.Pause, PauseRevision: j.PauseRevision, Reason: j.Reason,
-		CompletionTarget: j.Notify,
+		CompletionTarget: j.Notify, Hold: j.LastHold, PieceHolds: j.PieceHolds,
 	}
 	if j.State.Terminal() {
 		out.FilesExpired = q.expired(j)
@@ -534,6 +569,10 @@ func (q *Queue) record(j *store.Job) contract.Job {
 	}
 	if j.Parent != "" {
 		out.Batch = &contract.BatchState{Parent: j.Parent, Pieces: []contract.FanOutPiece{{Key: j.Piece}}, Concurrency: 1}
+	}
+	if j.Diagnostic == "give_up_at_reached" || len(j.PieceHolds) > 0 ||
+		j.Diagnostic == "upstream_failed" || j.Diagnostic == "upstream_cancelled" || j.Diagnostic == contract.CodeResultExpired {
+		out.Next = out.FailureAction()
 	}
 	return out
 }
@@ -595,16 +634,8 @@ func (q *Queue) waitStates(ids []string, after map[string]uint64) (contract.Wait
 		if err != nil {
 			return contract.WaitReply{}, false, err
 		}
-		s := contract.WaitState{ID: j.ID, State: j.State, Revision: j.Revision,
-			Spec: &contract.WaitSpec{Deadline: j.Spec.Deadline, StartBy: q.startBy(j, q.clock.Now()), ExpectedMinutes: j.Spec.ExpectedMinutes}}
-		if r := q.reason(j); r != nil && !j.State.Terminal() {
-			s.Reason = r.Code
-			s.VariantAdvice = r.VariantAdvice
-		} else if len(j.Children) > 0 && !j.State.Terminal() {
-			s.Reason, s.VariantAdvice = q.pieceStatus(j)
-		} else {
-			s.Reason = j.Reason
-		}
+		s := q.waitState(j)
+		s.Spec = &contract.WaitSpec{Deadline: j.Spec.Deadline, StartBy: q.startBy(j, q.clock.Now()), ExpectedMinutes: j.Spec.ExpectedMinutes}
 		if a := q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]; a != nil {
 			s.StartedAt = a.StartedAt
 		}

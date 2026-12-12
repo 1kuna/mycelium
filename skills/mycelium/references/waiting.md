@@ -24,8 +24,8 @@ after an unconfirmed submit.
 
 A waiting job has exactly one reason from the queue's current plan, shown as
 `hold` in `myce status JOB_ID --json`. `hold.owner` says who clears it and
-`hold.next` is their next action. When Mycelium owns the wait, `hold.by` is
-when it expects to clear it, and a wait past `by` is Mycelium's defect.
+`hold.next` is their next action. When Mycelium owns the wait, `hold.deadline` is
+when it expects to clear it, and a wait past `deadline` is Mycelium's defect.
 `hold.detail` can name the measured requirement or the job it waits behind.
 `variant_advice` sits beside the hold whenever an authoring change would let
 idle machines take the job.
@@ -37,7 +37,7 @@ project's placement policy. Each `blocked` entry names a `machine`, `cause`
 when the selector has no reason. `idle: true` indicates a current opportunity
 observed by the planner.
 
-| Kind | Owner | Meaning and next step |
+| Code | Owner | Meaning and next step |
 | --- | --- | --- |
 | `starting` | mycelium | Placed; the launch is in flight. Wait. |
 | `preparing` | mycelium | Staging inputs, building the environment or running its check. Wait. |
@@ -49,12 +49,14 @@ observed by the planner.
 | `waiting_for_memory_reading` | mycelium | A fitting worker is checking in. Placement waits for a current host or card memory reading. |
 | `retrying` | mycelium | Requeued after an attempt ended, or a worker asked for a retry delay (launch or environment-preparation headroom). Mycelium places it again automatically once an eligible worker's delay has passed; other eligible workers can take it sooner. |
 | `waiting_on_upstream` | mycelium | Its `after:` producer isn't accepted yet. Check the producer. |
-| `paused` | you | Resume it when ready, or wait for the pause to expire. |
-| `needs_you` | you | Fix the spec, inputs, lock or recipe that `hold.detail` names. |
-| `cant_run_anywhere` | you | Every machine rules it out. Run `myce spec check --resolve`, then add a variant or drop a requirement. |
+| `paused` | consumer | Resume it when ready, or wait for the pause to expire. |
+| `needs_you` | consumer | Fix the spec, inputs, lock or recipe that `hold.detail` names. |
+| `cant_run_anywhere` | consumer | Every machine rules it out. Run `myce spec check --resolve`, then add a variant or drop a requirement. |
+| `darwin_job_repair` | mycelium | Plain macOS accounts are withheld. Wait for the worker’s next automatic repair. |
+| `darwin_job_cleanup` | operator | The same repair step failed again. Give the operator the job ID and hold. |
 | `machine_off` | operator | Host or device maintenance. Wait, or ask the operator. |
-| `owner_busy` | machine owner | The owner's machine is switched Off, or the owner's use leaves no room. |
-| `project_limit` | policy owner | The project's limit or the fan-out's `max_concurrency` is reached. |
+| `owner_busy` | operator | The owner's machine is switched Off, or the owner's use leaves no room. |
+| `project_limit` | operator | The project's limit or the fan-out's `max_concurrency` is reached. |
 | `storage_unavailable` | operator | A declared NAS root is unreachable. Tell the operator. |
 
 Holds clear themselves or by their owner's action, and send no completion.

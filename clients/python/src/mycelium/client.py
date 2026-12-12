@@ -220,9 +220,7 @@ class EntryFailedError(RuntimeError):
     """A run_entry job ended failed or cancelled; outcome keeps job and exit_code."""
 
     def __init__(self, outcome: EntryOutcome):
-        job, short = outcome.job, outcome.job["id"][:8]
-        super().__init__(f"job {short} {job['state']}: {job.get('reason', '')}; "
-                         f"run myce logs {short} for the traceback")
+        super().__init__(_failure_message(outcome.job))
         self.outcome, self.exit_code = outcome, outcome.exit_code
 
 
@@ -274,6 +272,46 @@ def _json_default(value: Any) -> str:
             raise ValueError("job timestamps must include a timezone")
         return value.isoformat()
     raise TypeError(f"cannot encode {type(value).__name__} as JSON")
+
+
+def _wait_notice(job: Mapping[str, Any]) -> str:
+    terminal = job["state"] in TERMINAL
+
+    def describe(hold):
+        text = f"{hold['code']} (owner {hold['owner']})"
+        if hold.get("scope"):
+            text += f" on {hold['scope']}"
+        text += f": {hold['detail']}"
+        if hold.get("deadline"):
+            text += f" by {hold['deadline']}"
+        return text if terminal else f"{text}; next: {hold['next']}"
+
+    parts = []
+    if (hold := job.get("hold")) and hold.get("code"):
+        parts.append(describe(hold))
+    for group in job.get("piece_holds", []):
+        noun = "piece" if group["count"] == 1 else "pieces"
+        parts.append(f"{group['count']} {noun}: {describe(group['hold'])}")
+    notice = ". ".join(parts)
+    if notice and terminal:
+        recovery = job.get("next") or f"check myce status {job['id']} for recovery"
+        return f"Last wait: {notice}; next: {recovery}"
+    return notice
+
+
+def _failure_message(job):
+    short = job["id"][:8]
+    advice = _wait_notice(job) or job.get("next")
+    if not advice:
+        advice = f"run myce logs {short} for the traceback" if job.get("attempt") else f"check myce status {short} for recovery"
+    return f"job {short} {job['state']}: {job.get('reason', '')}; {advice}"
+
+
+def _report_wait(job, previous):
+    notice = _wait_notice(job)
+    if notice and notice != previous:
+        print(f"{job['id']} {job['state']}. {notice}", file=sys.stderr)
+    return notice
 
 
 def _job_reply(reply: Any) -> dict[str, Any]:
@@ -787,7 +825,7 @@ class Client:
         """Upload, submit/wait by key, and download the extension's declared outputs.
 
         Retry identical inputs/extension/project/class/key after a lost response.
-        Returns the accepted job; failures include a short-ID log command.
+        Returns the accepted job; failures include recovery guidance.
         """
         if not extension or not key or not project or not str(outputs):
             raise ValueError("run requires extension, outputs directory, key and project")
@@ -801,9 +839,8 @@ class Client:
         if job.get("files_expired"):
             raise APIError(410, json.dumps({"code": "result_expired", "error": "stored job files expired after the retention window"}))
         if job["state"] != "succeeded":
-            short = job["id"][:8]
             raise APIError(409, json.dumps({"code": "job_" + job["state"], "job_id": job["id"],
-                "error": f"job {short} {job['state']}: {job.get('reason', '')}; run myce logs {short} for the traceback"}))
+                "error": _failure_message(job)}))
         self.download_results(job, outputs)
         return job
 
@@ -1346,7 +1383,7 @@ class Client:
         pending = dict.fromkeys(ids)
         if len(pending) > 256:
             raise ValueError("wait accepts at most 256 distinct job IDs")
-        jobs, results = {}, {}
+        jobs, results, notices = {}, {}, {}
         owner_end = None if timeout is None or timeout == math.inf else self._clock.monotonic() + timeout
         end = owner_end
         recovery = _QueueRecovery(self._clock, self._jitter)
@@ -1357,7 +1394,7 @@ class Client:
             if job is None:
                 return TimeoutError(f"timed out waiting for job {job_id}; status unavailable; job was not cancelled")
             fallback = "waiting for a hypha to take this job" if job["state"] == "queued" else "still in progress"
-            reason = job.get("reason") or fallback
+            reason = _wait_notice(job) or job.get("reason") or fallback
             return TimeoutError(f"timed out waiting for job {job['id']}; job is still {job['state']}: {reason}")
 
         def refresh_deadline():
@@ -1392,6 +1429,7 @@ class Client:
                     if "spec" not in row and "spec" in jobs.get(original, {}):
                         row["spec"] = jobs[original]["spec"]
                     jobs[original] = row
+                    notices[row["id"]] = _report_wait(row, notices.get(row["id"]))
                 refresh_deadline()
                 for original, row in zip(batch, observations):
                     observed = row
@@ -1440,6 +1478,7 @@ class Client:
         if after < 0:
             raise ValueError("after must be nonnegative")
         path = f"/api/jobs/{quote(job_id, safe='')}/logs"
+        notice = None
         pace = Pace(self.poll_interval or 0, self._jitter)
         while True:
             started = self._clock.monotonic()
@@ -1451,7 +1490,9 @@ class Client:
                 continue
             if not follow:
                 return
-            if self._read_job(job_id, wait=True)["state"] in TERMINAL:
+            job = self._read_job(job_id, wait=True)
+            notice = _report_wait(job, notice)
+            if job["state"] in TERMINAL:
                 follow = False
                 continue
             pace.observe(self._clock.monotonic() - started, bool(chunks))

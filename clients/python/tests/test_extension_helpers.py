@@ -293,7 +293,7 @@ class ExtensionClientTests(unittest.TestCase):
 
     def test_run_failed_job_points_to_logs_and_never_downloads(self):
         client = Client(token="fixture")
-        with patch.object(client, "submit_and_wait", return_value={"id": "12345678abcdef", "state": "failed", "reason": "execution failed"}), \
+        with patch.object(client, "submit_and_wait", return_value={"id": "12345678abcdef", "state": "failed", "attempt": 1, "reason": "execution failed"}), \
              patch.object(client, "_download_ref") as download:
             with self.assertRaises(APIError) as caught:
                 client.run("example@1", inputs={}, outputs="results", project="demo", key="stable")
@@ -302,6 +302,15 @@ class ExtensionClientTests(unittest.TestCase):
             self.assertNotIn("HTTP", str(caught.exception))
             self.assertIn("myce logs 12345678", str(caught.exception))
             download.assert_not_called()
+
+    def test_run_before_launch_uses_terminal_action_without_traceback(self):
+        client = Client(token="fixture")
+        for state, action in (("failed", "use accepted upstream outputs"), ("cancelled", "check the producer"), ("failed", "")):
+            job = dict(id="consumer", state=state, attempt=0, reason=f"upstream {state}", next=action)
+            with patch.object(client, "submit_and_wait", return_value=job), self.assertRaises(APIError) as caught:
+                client.run("example@1", inputs={}, outputs="results", project="demo", key="stable")
+            self.assertIn(action or "myce status consumer", str(caught.exception))
+            self.assertNotIn("myce logs", str(caught.exception))
 
     def test_run_rejects_unsafe_paths(self):
         client = Client(token="fixture")
@@ -340,6 +349,44 @@ class ExtensionClientTests(unittest.TestCase):
                     self.assertIn(expected, str(caught.exception))
                 cancel.assert_not_called()
                 self.assertEqual(job["state"], "queued")
+
+    def test_wait_and_log_follow_render_identical_holds(self):
+        for code, owner in (("darwin_job_repair", "mycelium"), ("darwin_job_cleanup", "operator"),
+                            ("cant_run_anywhere", "consumer")):
+            client = Client(token="fixture")
+            client._clock = Clock()
+            deadline = "2026-01-02T03:04:05Z" if owner == "mycelium" else None
+            hold = dict(code=code, owner=owner, detail="fixture detail", next="fixture action",
+                        deadline=deadline, scope="fixture scope")
+            job = dict(id="example", state="queued", hold=hold)
+            want = f"{code} (owner {owner}) on fixture scope: fixture detail"
+            if deadline:
+                want += f" by {deadline}"
+            want += "; next: fixture action"
+            with patch.object(client, "_wait_batch", side_effect=pending_long_poll(client._clock, job)), \
+                 patch("sys.stderr", new_callable=io.StringIO) as err:
+                with self.assertRaises(TimeoutError) as caught:
+                    client.wait(job["id"], timeout=1)
+                self.assertIn(want, str(caught.exception))
+                self.assertEqual(err.getvalue(), f"example queued. {want}\n")
+            parent = dict(id="example", state="queued", piece_holds=[dict(count=2, hold=hold)])
+            with patch.object(client, "_read_job", side_effect=[job, job, parent, dict(id="example", state="succeeded")]), \
+                 patch.object(client, "_call", return_value=[]), patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(list(client.logs(job["id"], follow=True)), [])
+                self.assertEqual(err.getvalue(), f"example queued. {want}\nexample queued. 2 pieces: {want}\n")
+
+    def test_expired_wait_uses_recovery_instead_of_live_action(self):
+        client = Client(token="fixture")
+        hold = dict(code="waiting_on_upstream", owner="mycelium", detail="producer",
+                    next="nothing: it starts when the producer is accepted")
+        for fields in (dict(hold=hold), dict(piece_holds=[dict(count=1, hold=hold)])):
+            job = dict(id="example", state="failed", next="after recovery, resubmit with --supersedes example", **fields)
+            with patch.object(client, "_wait_batch", return_value=[job]), patch.object(client, "_read_job", return_value=job), \
+                 patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(client.wait(job["id"]), job)
+                self.assertIn(hold["code"], err.getvalue())
+                self.assertIn(job["next"], err.getvalue())
+                self.assertNotIn(hold["next"], err.getvalue())
 
     def test_wait_timeout_for_running_job_does_not_claim_waiting_for_hypha(self):
         client = Client(token="fixture")

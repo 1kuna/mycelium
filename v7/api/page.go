@@ -103,12 +103,14 @@ code{font:12px ui-monospace,SFMono-Regular,Menlo,monospace}
 {{if .Machines}}<div class="scroll"><table><tr><th>Machine</th><th>Kind</th><th>State</th><th>Running</th><th>Detail</th></tr>
 {{range .Machines}}<tr><td>{{.ID}}</td><td><code>{{.Kind}}</code></td><td>{{.State}}</td><td>{{.Running}}</td><td>{{.Detail}}</td></tr>{{end}}</table></div>
 {{else}}<p class="muted">No machines have joined.</p>{{end}}
+{{define "wait"}}{{.Reason}}{{with .Next}}<br><span class="muted">next: {{.}}</span>{{end}}
+{{range .PieceHolds}}<br>{{.Count}} × {{.Hold.Summary}}<br><span class="muted">next: {{.Hold.Next}}</span>{{end}}{{end}}
 <h2>Jobs</h2>
 {{if .Jobs}}<div class="scroll"><table><tr><th>Job</th><th>Project</th><th>State</th><th>Machine</th><th>Since</th><th>Reason</th></tr>
-{{range .Jobs}}<tr><td>{{.Name}}<br><code class="muted">{{.ID}}</code></td><td>{{.Project}}</td><td>{{.State}}</td><td>{{.Machine}}</td><td>{{when .Since}}</td><td>{{.Reason}}{{with .Next}}<br><span class="muted">next: {{.}}</span>{{end}}</td></tr>{{end}}</table></div>
+{{range .Jobs}}<tr><td>{{.Name}}<br><code class="muted">{{.ID}}</code></td><td>{{.Project}}</td><td>{{.State}}</td><td>{{.Machine}}</td><td>{{when .Since}}</td><td>{{template "wait" .}}</td></tr>{{end}}</table></div>
 {{else}}<p class="muted">No current jobs.</p>{{end}}
 {{if .Paused}}<h2>Paused</h2><div class="scroll"><table><tr><th>Job</th><th>Project</th><th>Reason</th></tr>
-{{range .Paused}}<tr><td>{{.Name}}<br><code class="muted">{{.ID}}</code></td><td>{{.Project}}</td><td>{{.Reason}}{{with .Next}}<br><span class="muted">next: {{.}}</span>{{end}}</td></tr>{{end}}</table></div>{{end}}
+{{range .Paused}}<tr><td>{{.Name}}<br><code class="muted">{{.ID}}</code></td><td>{{.Project}}</td><td>{{template "wait" .}}</td></tr>{{end}}</table></div>{{end}}
 <p class="muted">As of {{when (ptr .Now)}}.</p>
 </main>
 </body>

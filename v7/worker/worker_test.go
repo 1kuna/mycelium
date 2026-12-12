@@ -2315,6 +2315,73 @@ func (s recordingDiskSweep) Need(_ context.Context, _ string, want uint64) (cont
 	return fakeDiskReservation{}, nil
 }
 
+type accountRepairRunner struct {
+	*fakeRunner
+	err error
+}
+
+func (r *accountRepairRunner) RepairDarwinJobSlots() error { return r.err }
+
+func (r *accountRepairRunner) DarwinJobSlots() (int, []contract.AttemptRef) {
+	if r.err != nil {
+		return 1, []contract.AttemptRef{ref1}
+	}
+	return 1, nil
+}
+
+func TestDarwinRepairRestartRequiresFreshEvidence(t *testing.T) {
+	h := newHarness(t)
+	runner := &accountRepairRunner{h.runner, errors.New("retire macOS job account: private helper output")}
+	h.w.cfg.Runner = runner
+	h.w.repairDarwinAccounts()
+	h.restart()
+	h.w.cfg.Runner = runner
+	if got := h.w.checkin().Sample.DarwinRepair; got.Repeated {
+		t.Fatal("reported stale evidence before startup repair")
+	}
+	h.w.repairDarwinAccounts()
+	if got := h.w.checkin().Sample.DarwinRepair; !got.Repeated || got.Operation != "delete" {
+		t.Fatalf("lost repeated deletion evidence: %+v", got)
+	}
+	runner.err = nil
+	h.w.repairDarwinAccounts()
+	runner.err = errors.New("retire macOS job account: private helper output")
+	h.w.repairDarwinAccounts()
+	if got := h.w.checkin().Sample.DarwinRepair; got.Repeated {
+		t.Fatal("a failure after recovery reused old evidence")
+	}
+}
+
+func TestDarwinAccountRepairReportsSafeFaultUntilRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		runner := &accountRepairRunner{h.runner, errors.New("retire macOS job account: signal: killed\nprivate directory")}
+		h.w.cfg.Runner = runner
+		h.cycle()
+		go h.w.maintainDisk(h.ctx)
+		defer h.stop()
+		synctest.Wait()
+		h.cycle()
+		first := h.api.last().Sample.DarwinRepair
+		if first.Operation != "delete" || first.Repeated || !first.RetryAt.Equal(h.clock.Now().Add(time.Hour)) {
+			t.Fatalf("first deletion failure: %+v", first)
+		}
+		h.clock.Advance(time.Hour)
+		synctest.Wait()
+		h.cycle()
+		if got := h.api.last().Sample.DarwinRepair; got.Operation != "delete" || !got.Repeated {
+			t.Fatalf("missing evidence of recurrence: %+v", got)
+		}
+		runner.err = nil
+		h.clock.Advance(time.Hour)
+		synctest.Wait()
+		h.cycle()
+		if inv := h.api.last().Sample.DarwinRepair; inv != (contract.DarwinRepair{}) {
+			t.Fatalf("repaired account still reported a fault: %+v", inv)
+		}
+	})
+}
+
 func TestDiskPressureWakesMaintenanceBetweenHourlyPasses(t *testing.T) {
 	h := newHarness(t)
 	sweep := recordingDiskSweep{needed: make(chan uint64, 8)}

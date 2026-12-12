@@ -56,7 +56,7 @@ func statusFixture() contract.View {
 	by := t0.Add(10 * time.Minute)
 	cuda := contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "cuda"}}
 	hostFault := &contract.Cause{Operation: "launch", Class: string(contract.OutcomeHostFault)}
-	return contract.View{
+	v := contract.View{
 		At: t0,
 		Machines: []contract.MachineView{
 			{ID: "m1", Fresh: true, Version: "v7.0.1", Inventory: contract.Inventory{Kind: cuda, Devices: []contract.Device{{ID: "cuda:0"}, {ID: "cuda:1"}}},
@@ -94,6 +94,12 @@ func statusFixture() contract.View {
 			},
 		},
 	}
+	for i, j := range v.Jobs {
+		if r, ok := v.Plan.Reasons[j.ID]; ok {
+			v.Jobs[i].Hold = r.Hold()
+		}
+	}
+	return v
 }
 
 func TestStatusDocument(t *testing.T) {
@@ -145,7 +151,7 @@ func TestStatusDocument(t *testing.T) {
 			room = j
 		}
 	}
-	if !strings.HasPrefix(room.Reason, "waiting_for_room on m1: room frees by ") || room.Since == nil || !room.Since.Equal(t0.Add(-3*time.Hour)) {
+	if !strings.HasPrefix(room.Reason, "waiting_for_room (owner mycelium) on m1: room frees by ") || room.Since == nil || !room.Since.Equal(t0.Add(-3*time.Hour)) {
 		t.Errorf("waiting job = %+v", room)
 	}
 	if s.Detail != "attention: m2 ended 2 retained jobs with host faults; next: inspect m2 with myce host status m2 --history" {
@@ -284,12 +290,13 @@ func TestStatusPageIsSelfContained(t *testing.T) {
 	}
 	f := newFake()
 	f.view = statusFixture()
+	f.view.Jobs[0].PieceHolds = []contract.PieceHold{{Count: 2, Hold: *f.view.Jobs[2].Hold}}
 	f.view.Machines = append(f.view.Machines, contract.MachineView{
 		ID: "pending-only", Fresh: true,
 		Running: []contract.RunningAttempt{{Inactive: true, UnconfirmedCustody: true}},
 	})
 	page := serve(Handler(f, fakeBlobs{}, Options{Token: token}), call{method: "GET", path: "/"}).Body.String()
-	for _, want := range []string{"m2 missed its check-ins", "waiting_for_room on m1", "disk swap", "paused: later", "3.00"} {
+	for _, want := range []string{"m2 missed its check-ins", "waiting_for_room (owner mycelium) on m1", "2 × storage_unavailable (owner operator)", "disk swap", "paused: later", "3.00"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("page lacks %q", want)
 		}

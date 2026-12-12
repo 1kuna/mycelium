@@ -69,6 +69,16 @@ type Inventory struct {
 	DarwinJobRetirement DarwinJobRetirement `json:"darwin_job_retirement,omitzero"`
 }
 
+const DarwinRepairInterval = time.Hour
+
+// DarwinRepair is the result of scheduled maintenance for the currently
+// withheld accounts. Only operation codes leave the worker.
+type DarwinRepair struct {
+	Operation string    `json:"operation,omitempty"`
+	Repeated  bool      `json:"repeated,omitempty"`
+	RetryAt   time.Time `json:"retry_at,omitzero"`
+}
+
 // DarwinJobRetirement describes permanently retired slot UIDs and what
 // remains in their protected storage. Free disk already includes its use.
 type DarwinJobRetirement struct {
@@ -268,6 +278,7 @@ type Sample struct {
 
 	// One entry per macOS job account withheld for cleanup or repair. A
 	// zero ref is a withheld account with no known attempt.
+	DarwinRepair          DarwinRepair `json:"darwin_repair,omitzero"`
 	DarwinJobsUnavailable []AttemptRef `json:"darwin_jobs_unavailable,omitempty"`
 
 	Disk          []DiskVolume     `json:"disk"`
@@ -676,6 +687,7 @@ type JobView struct {
 
 	ReplacementUntil time.Time `json:"-"` // a replacement awaiting release or fresh capacity defers further stops for this job
 
+	RetryReasons             map[string]string    `json:"-"` // public diagnosis for each worker retry delay
 	EnvironmentHeadroomUntil map[string]time.Time `json:"-"` // waits after preparation refused for headroom, by machine
 }
 

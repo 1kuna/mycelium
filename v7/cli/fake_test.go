@@ -106,7 +106,7 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				f.finish(j)
 				j.Revision++
 			}
-			reply.Jobs = append(reply.Jobs, contract.WaitState{ID: j.ID, State: j.State, Reason: j.Reason, Revision: j.Revision})
+			reply.Jobs = append(reply.Jobs, contract.WaitState{ID: j.ID, State: j.State, Reason: j.Reason, Next: j.Next, Hold: j.Hold, PieceHolds: j.PieceHolds, Revision: j.Revision})
 		}
 		send(w, reply)
 	case route == "POST /api/jobs/cancel" || len(parts) == 4 && parts[3] == "cancel":
@@ -173,8 +173,12 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		send(w, map[string]any{"ok": true, "route": route})
 	case route == "GET /api/policy":
 		send(w, map[string]any{"revision": 3, "yaml": "tiers: [[production], ['*']]\n"})
+	case route == "GET /api/extensions/fixture@1":
+		send(w, contract.Extension{Name: "fixture", Version: "1", Digest: strings.Repeat("a", 64)})
 	case route == "POST /api/resolve":
-		send(w, map[string]any{"targets": []map[string]any{{"machine": "m1", "eligible": f.resolveEligible}}})
+		send(w, map[string]any{"targets": []map[string]any{{
+			"machine": "m1", "eligible": f.resolveEligible, "target": contract.ExecutionTarget{Platform: "cpu"},
+		}}})
 	default: // host maintenance, parity, policy set, receivers, portability: echo
 		send(w, map[string]any{"route": route, "body": json.RawMessage(body)})
 	}

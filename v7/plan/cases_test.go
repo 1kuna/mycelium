@@ -657,7 +657,7 @@ func TestRankOrderAndIdleLedger(t *testing.T) {
 	s := snapshot([]contract.MachineView{node("a", 4, 32)}, limited)
 	s.Policy.Limits = map[string]int{"q": 0}
 	p = planChecked(t, s)
-	if r := p.Reasons["limited"]; r.Code != contract.ReasonProjectLimit || r.Owner != contract.OwnerPolicy {
+	if r := p.Reasons["limited"]; r.Code != contract.ReasonProjectLimit || r.Owner != contract.OwnerOperator {
 		t.Fatalf("reason %+v", r)
 	}
 	if len(p.Idle) != 1 || p.Idle[0].Code != contract.ReasonProjectLimit || !p.Idle[0].Legitimate {
@@ -676,7 +676,7 @@ func TestTieOrderAndLending(t *testing.T) {
 	laptop := node("a", 8, 32)
 	laptop.Inventory.Chassis, laptop.Lending = "laptop", false
 	p = planChecked(t, snapshot([]contract.MachineView{laptop}, j))
-	if r := p.Reasons["j"]; r.Code != contract.ReasonOwnerBusy || r.Owner != contract.OwnerMachineOwner {
+	if r := p.Reasons["j"]; r.Code != contract.ReasonOwnerBusy || r.Owner != contract.OwnerOperator {
 		t.Fatalf("reason %+v", r)
 	}
 }
@@ -1344,8 +1344,12 @@ func TestDarwinJobSlotsAreSharedByPlainAttemptsOnly(t *testing.T) {
 	if startOf(p, a.ID) == nil || startOf(p, b.ID) != nil || startOf(p, sandboxed.ID) == nil {
 		t.Fatalf("the fixed account pool should admit one plain job and the sandboxed job: %+v", p.Starts)
 	}
-	if reason := p.Reasons[b.ID]; !strings.Contains(reason.Detail, "job accounts are in use") {
+	if reason := p.Reasons[b.ID]; !strings.Contains(reason.Detail, "job accounts are in use") ||
+		reason.Owner != contract.OwnerMycelium || reason.By == nil {
 		t.Fatalf("waiting job has wrong reason: %+v", reason)
+	}
+	if len(p.Capacity) != 0 {
+		t.Fatalf("an occupied account needs no repair: %+v", p.Capacity)
 	}
 
 	run(&m, &a, t0.Add(-time.Minute))
@@ -1373,6 +1377,35 @@ func TestDarwinJobSlotsAreSharedByPlainAttemptsOnly(t *testing.T) {
 	if startOf(p, b.ID) != nil || startOf(p, sandboxed.ID) == nil {
 		t.Fatalf("a quarantined account should hold only the plain job: %+v", p.Starts)
 	}
+	if reason := p.Reasons[b.ID]; reason.Owner != contract.OwnerMycelium || !reason.By.Equal(t0.Add(time.Hour)) || len(p.Capacity) != 0 {
+		t.Fatalf("withheld without evidence: %+v, %+v", reason, p.Capacity)
+	}
+	retry := t0.Add(37 * time.Minute)
+	m.Sample.DarwinRepair = contract.DarwinRepair{Operation: "delete", RetryAt: retry}
+	p = planChecked(t, snapshot([]contract.MachineView{m}, b))
+	if r := p.Reasons[b.ID]; r.Owner != contract.OwnerMycelium || !r.By.Equal(retry) || len(p.Capacity) != 0 {
+		t.Fatalf("first failed repair: %+v, %+v", r, p.Capacity)
+	}
+	m.Sample.DarwinRepair.Repeated = true
+	m.Sample.FreeCPUs = 0
+	p = planChecked(t, snapshot([]contract.MachineView{m}, b))
+	if len(p.Capacity) != 0 {
+		t.Fatalf("repair alone cannot free CPU: %+v", p.Capacity)
+	}
+	m.Sample.FreeCPUs = 8
+	p = planChecked(t, snapshot([]contract.MachineView{m}, b))
+	if !strings.Contains(p.Reasons[b.ID].Detail, "account deletion failed") || !strings.Contains(p.Reasons[b.ID].Next, "privacy") ||
+		p.Reasons[b.ID].Owner != contract.OwnerOperator || p.Reasons[b.ID].By != nil || len(p.Capacity) != 1 || p.Capacity[0].Action != p.Reasons[b.ID].Next {
+		t.Fatalf("lost the retirement failure: %+v, %+v", p.Reasons[b.ID], p.Capacity)
+	}
+	m.Inventory.IsolatedEnvironmentBuilds, m.Prewarm = "ready", true
+	b.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "ordinary", ImageKey: "isolated"}
+	p = planChecked(t, snapshot([]contract.MachineView{m}, b))
+	if p.Prewarm[m.ID] == nil || p.Reasons[b.ID].Code != contract.ReasonDarwinJobCleanup {
+		t.Fatalf("repair must allow preparation and keep the operator hold: %+v", p.Reasons[b.ID])
+	}
+	m.Ready = []string{"isolated"}
+	m.Sample.DarwinRepair = contract.DarwinRepair{}
 	m.Sample.DarwinJobsUnavailable = nil
 	p = planChecked(t, snapshot([]contract.MachineView{m}, b, sandboxed))
 	if startOf(p, b.ID) == nil {

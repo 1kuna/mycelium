@@ -403,6 +403,12 @@ Refresh the verified root helper before upgrading the worker. Its `reset`,
 sudoers. The worker runs the ordinary lease repair at startup and in disk
 maintenance. Drain before manually changing the roster.
 
+`darwin_job_repair` gives the next hourly repair time. If the same repair
+step fails again for the same withheld accounts, `darwin_job_cleanup`
+asks the operator to inspect the local worker log. For deletion failures,
+review macOS privacy permissions with the device owner. Shared status
+reports the failed operation and account counts. Helper output stays local.
+
 The worker's credential stays in its private installation. Job accounts can
 traverse the paths they need and use their attempt files and prepared
 environment. Keep credential files owner-only and free of ACLs that expose them
