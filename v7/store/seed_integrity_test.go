@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"database/sql"
 	"os"
 	"path/filepath"
@@ -139,6 +140,47 @@ func TestSeedIntegrityAcrossReplay(t *testing.T) {
 	id.SealedSeq = source.Seq()
 	if err := j.BindReplica(path, id); err != nil {
 		t.Fatalf("verified replay failed to bind: %v", err)
+	}
+}
+
+func TestSeedIndexDamage(t *testing.T) {
+	const value = "indexed-value"
+	d := batchDB(t, filepath.Join(t.TempDir(), "source.db"), time.Unix(1000, 0))
+	if _, err := d.Write(func(tx *Tx) error { return tx.Put(Files, "blob", true, value) }); err != nil {
+		t.Fatal(err)
+	}
+	j := startJournal(t, d)
+	_, path := backupSeed(t, j)
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Damage just the duplicate key on the index page. All table rows,
+	// the schema, and the stored checksum remain byte-for-byte correct.
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var page, size int
+	err = db.QueryRow(`SELECT rootpage,page_size FROM sqlite_schema,pragma_page_size
+		WHERE name='files_seen'`).Scan(&page, &size)
+	if closeErr := db.Close(); err != nil || closeErr != nil {
+		t.Fatalf("locate index page: %v %v", err, closeErr)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := data[(page-1)*size : page*size]
+	offset := bytes.Index(index, []byte(value))
+	if offset < 0 {
+		t.Fatal("index key missing from fixture")
+	}
+	index[offset] ^= 1
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.StartJournal(); err == nil || !strings.Contains(err.Error(), "seed integrity check") {
+		t.Fatalf("missed damaged index during recovery: %v", err)
 	}
 }
 

@@ -132,11 +132,16 @@ func (sum *rowChecksum) foldBatch(tx *sql.Tx, b *writeBatch) error {
 func verifySeed(ctx context.Context, tx *sql.Tx) (string, seedDigest, error) {
 	var pin, result string
 	var expected []byte
-	if err := tx.QueryRowContext(ctx, `SELECT pin,checksum FROM seed_pin WHERE singleton=1
+	var markers int
+	if err := tx.QueryRowContext(ctx, `SELECT pin,checksum,(SELECT count(*) FROM seed_pin) FROM seed_pin WHERE singleton=1
 		AND (SELECT application_id FROM pragma_application_id)=?
 		AND NOT EXISTS(SELECT 1 FROM migration_pins)
-		AND NOT EXISTS(SELECT 1 FROM migration_journal)`, seedAppID).Scan(&pin, &expected); err != nil {
+		AND NOT EXISTS(SELECT 1 FROM migration_journal)`, seedAppID).Scan(&pin, &expected, &markers); err != nil {
 		return "", seedDigest{}, err
+	}
+	// SQLite's integrity_check can miss a CHECK on an INTEGER PRIMARY KEY.
+	if markers != 1 {
+		return "", seedDigest{}, errors.New("store: seed integrity check: multiple pin markers")
 	}
 	if err := tx.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&result); err != nil {
 		return "", seedDigest{}, err
