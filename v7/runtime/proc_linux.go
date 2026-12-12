@@ -3,6 +3,7 @@ package runtime
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -34,6 +35,12 @@ func statFields(pid int) ([]string, error) {
 	return f, nil
 }
 
+// A leader can exit via pthread_exit while its siblings still fork.
+// Field 20 counts the whole thread group, including the zombie leader.
+func deadThreadGroup(f []string) bool {
+	return (f[0] == "Z" || f[0] == "X") && f[17] == "1"
+}
+
 func procTable() ([]procInfo, error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
@@ -56,7 +63,7 @@ func procTable() ([]procInfo, error) {
 		ppid, _ := strconv.Atoi(f[1])
 		sid, _ := strconv.Atoi(f[3])
 		out = append(out, procInfo{pid: pid, ppid: ppid, sid: sid, birth: f[19],
-			zombie: f[0] == "Z" || f[0] == "X", stopped: f[0] == "T"})
+			zombie: deadThreadGroup(f), stopped: f[0] == "T"})
 	}
 	return out, nil
 }
@@ -78,7 +85,7 @@ func sameProcess(pid int, birth string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if f[0] == "Z" || f[0] == "X" {
+	if deadThreadGroup(f) {
 		return false, nil
 	}
 	return birth == "" || f[19] == birth, nil
@@ -222,29 +229,11 @@ func setBackground(pid int, background bool) error {
 // procUsage is one process's anonymous and shared memory (the counting
 // rule's anon+shmem; per-process kernel memory has no counter) and CPU.
 func procUsage(pid int) (uint64, float64, error) {
-	file, err := os.Open(fmt.Sprintf("/proc/%d/status", pid))
+	f, err := statFields(pid)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return 0, 0, syscall.ESRCH
-		}
 		return 0, 0, err
 	}
-	defer file.Close()
-	var bytes uint64
-	seen := 0
-	sc := bufio.NewScanner(file)
-	for sc.Scan() {
-		k, v, ok := strings.Cut(sc.Text(), ":")
-		if ok && (k == "RssAnon" || k == "RssShmem") {
-			kb, _ := strconv.ParseUint(strings.TrimSuffix(strings.TrimSpace(v), " kB"), 10, 64)
-			bytes += kb << 10
-			seen++
-		}
-	}
-	if seen != 2 {
-		return 0, 0, fmt.Errorf("/proc/%d/status lacks RssAnon or RssShmem", pid)
-	}
-	f, err := statFields(pid)
+	bytes, err := groupRSS(pid)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -254,6 +243,73 @@ func procUsage(pid int) (uint64, float64, error) {
 		ticks += n
 	}
 	return bytes, ticks / clockTicks, nil
+}
+
+// All live threads share one address space. After pthread_exit the leader
+// still supplies group CPU ticks, but only a live sibling exposes the RSS.
+func groupRSS(pid int) (uint64, error) {
+	root := fmt.Sprintf("/proc/%d", pid)
+	rss, err := taskRSS(root + "/status")
+	if !errors.Is(err, syscall.ESRCH) {
+		return rss, err
+	}
+	tasks, err := os.ReadDir(root + "/task")
+	if os.IsNotExist(err) {
+		return 0, syscall.ESRCH
+	}
+	if err != nil {
+		return 0, err
+	}
+	leader := strconv.Itoa(pid)
+	var failed error
+	for _, task := range tasks {
+		if task.Name() == leader {
+			continue
+		}
+		rss, err := taskRSS(root + "/task/" + task.Name() + "/status")
+		if err == nil {
+			return rss, nil
+		}
+		if !errors.Is(err, syscall.ESRCH) {
+			failed = err
+		}
+	}
+	return 0, failed
+}
+
+func taskRSS(path string) (uint64, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, syscall.ESRCH
+		}
+		return 0, err
+	}
+	defer file.Close()
+	var bytes uint64
+	seen := 0
+	sc := bufio.NewScanner(file)
+	for sc.Scan() {
+		k, v, ok := strings.Cut(sc.Text(), ":")
+		if ok && k == "State" {
+			state := strings.TrimSpace(v)
+			if strings.HasPrefix(state, "Z") || strings.HasPrefix(state, "X") {
+				return 0, syscall.ESRCH
+			}
+		}
+		if ok && (k == "RssAnon" || k == "RssShmem") {
+			kb, _ := strconv.ParseUint(strings.TrimSuffix(strings.TrimSpace(v), " kB"), 10, 64)
+			bytes += kb << 10
+			seen++
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return 0, err
+	}
+	if seen != 2 {
+		return 0, fmt.Errorf("%s lacks RssAnon or RssShmem", path)
+	}
+	return bytes, nil
 }
 
 // clockTicks is USER_HZ, fixed at 100 by the kernel ABI on every

@@ -93,23 +93,47 @@ func newCgroup(slice string, p *plan) (*cgroupGroup, error) {
 	if p.Background {
 		weight = 1
 	}
-	settings := [][2]string{{"cpu.weight", strconv.Itoa(weight)}, {"memory.oom.group", "1"}}
-	if p.MemoryLimit > 0 {
-		settings = append(settings, [2]string{"memory.max", strconv.FormatUint(p.MemoryLimit, 10)}, [2]string{"memory.swap.max", "0"})
-	}
-	for _, s := range settings {
-		if err := g.write(s[0], s[1]); err != nil {
-			os.Remove(g.path)
-			return nil, err
-		}
+	if err := g.configure(weight, p.MemoryLimit); err != nil {
+		g.close()
+		return nil, err
 	}
 	fd, err := os.Open(g.path)
 	if err != nil {
-		os.Remove(g.path)
+		g.close()
 		return nil, err
 	}
 	g.fd = fd
 	return g, nil
+}
+
+// Linux selects the highest memory.oom.group between the victim and
+// the OOM domain. Give each capped job two boundaries. An ancestor or
+// global OOM selects the outer group (or higher). Only the job's own
+// memory.max can select the inner group. Both contain just this attempt.
+const limitLeaf = "limit"
+
+func (g *cgroupGroup) configure(weight int, limit uint64) error {
+	if err := g.write("cpu.weight", strconv.Itoa(weight)); err != nil {
+		return err
+	}
+	if err := g.write("memory.oom.group", "1"); err != nil || limit == 0 {
+		return err
+	}
+	if err := g.write("cgroup.subtree_control", "+memory"); err != nil {
+		return err
+	}
+	leaf := filepath.Join(g.path, limitLeaf)
+	if err := os.Mkdir(leaf, 0o755); err != nil {
+		return fmt.Errorf("runtime: attempt memory cgroup: %w", err)
+	}
+	g.path = leaf
+	if err := g.write("memory.oom.group", "1"); err != nil {
+		return err
+	}
+	if err := g.write("memory.max", strconv.FormatUint(limit, 10)); err != nil {
+		return err
+	}
+	return g.write("memory.swap.max", "0")
 }
 
 func attemptCgroup(ref contract.AttemptRef) string {
@@ -304,7 +328,7 @@ func (g *cgroupGroup) thaw(background bool) error {
 	if background {
 		weight = 1
 	}
-	if err := g.write("cpu.weight", strconv.Itoa(weight)); err != nil {
+	if err := os.WriteFile(filepath.Join(g.attemptPath(), "cpu.weight"), []byte(strconv.Itoa(weight)), 0); err != nil {
 		return err
 	}
 	return g.write("cgroup.freeze", "0")
@@ -350,14 +374,34 @@ func (g *cgroupGroup) peak() uint64 {
 }
 
 func (g *cgroupGroup) oomKilled() (killed, atLimit bool) {
-	// oom_kill also counts a victim chosen by the host or an ancestor.
-	// Only an OOM in this attempt's own cgroup increments oom here.
 	ev, err := g.keyed("memory.events")
-	killed = err == nil && (ev["oom_kill"] > 0 || ev["oom_group_kill"] > 0)
-	return killed, killed && ev["oom"] > 0
+	if err != nil {
+		return false, false
+	}
+	groups, counted := ev["oom_group_kill"]
+	victim := ev["oom_kill"] > 0
+	// A nested limit with a group counter distinguishes a host victim
+	// even after a failed local allocation. Older kernels and single-level
+	// custody record only local OOMs and victims as evidence of a cap hit.
+	local := ev["oom"] > 0
+	if counted && g.attemptPath() != g.path {
+		local = groups > 0
+	}
+	return victim || groups > 0, victim && local
+}
+
+// Custody records the leaf. Uncapped and pre-upgrade attempts have one level.
+func (g *cgroupGroup) attemptPath() string {
+	if filepath.Base(g.path) == limitLeaf {
+		return filepath.Dir(g.path)
+	}
+	return g.path
 }
 
 func (g *cgroupGroup) close() {
 	g.started(0)
 	os.Remove(g.path)
+	if outer := g.attemptPath(); outer != g.path {
+		os.Remove(outer)
+	}
 }
