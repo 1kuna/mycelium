@@ -19,8 +19,11 @@
   refresh misses the read deadline, the reason is `refresh in progress` and
   `freshness.plan_refreshing` is true. Host fences appear in the machine's
   availability and in `myce host status HOST`.
-- `myce status JOB_ID` prints a single line with the state, reason and next
-  action when available.
+- `myce status JOB_ID` prints the current state, reason and any hold action.
+  For queued or paused jobs, stderr adds the observation time, actual starts
+  and hold owner. An attempt can be refused before the command starts. On a
+  launch-refusal pause, read the hold and `myce logs JOB_ID` before resuming.
+  For failures, stderr gives the same next step as the completion webhook.
 - Every view is a rendering of one projection: the committed state and the
   plan solved for it, read once per request. `--history` streams that
   projection's rows one at a time.
@@ -33,7 +36,7 @@
   reason. Compact JSON carries `start_by`, `start_window`,
   `start_capacity_budget` and, when paused for capacity, `start_capacity_waiting`.
 - `myce status JOB_ID --json`: the job's `hold` (`kind`, `owner`, `reason`,
-  `clears`, `next`, `detail`, `expires`), its resource charges and their basis
+  `clears`, `next`, `detail`, `by`), its resource charges and their basis
   (`resources`, `memory_envelope`, `cpu_cores` with declared, learned and
   charged cores), `runtime`, `application_progress`, findings and attempt
   history. A field the queue doesn't return is unknown, not false.
