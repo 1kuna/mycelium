@@ -91,7 +91,7 @@ func (d *DB) StartJournal() (*Journal, error) {
 		// Only migration sources have this inventory. Expiry and explicit
 		// release retire the destination in the same transaction as its pin.
 		_, err := tx.Exec(`CREATE TABLE IF NOT EXISTS migration_seeds(
-			id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, published INTEGER NOT NULL);
+			id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, directory TEXT NOT NULL, published INTEGER NOT NULL);
 			CREATE TRIGGER IF NOT EXISTS forget_seed AFTER DELETE ON migration_pins BEGIN
 				DELETE FROM migration_seeds WHERE id=old.id;
 			END;
@@ -147,9 +147,13 @@ func (j *Journal) StopJournal() error {
 const clearJournal = `DELETE FROM migration_journal; DELETE FROM migration_pins;
 	DROP TRIGGER forget_seed; DROP TABLE migration_seeds`
 
-func (d *DB) pinSeed(id, path string) error {
+func (d *DB) pinSeed(id, path string, dir *os.Root) error {
 	if id == "" {
 		return errors.New("store: missing seed identity")
+	}
+	directory, err := seedDirectoryID(dir)
+	if err != nil {
+		return err
 	}
 	return d.updateJournal(func(tx *sql.Tx) error {
 		active, err := d.journaling(tx)
@@ -159,7 +163,7 @@ func (d *DB) pinSeed(id, path string) error {
 		if !active {
 			return errors.New("store: seed requires a journal")
 		}
-		result, err := tx.Exec("INSERT INTO migration_seeds VALUES(?,?,0) ON CONFLICT(path) DO NOTHING", id, path)
+		result, err := tx.Exec("INSERT INTO migration_seeds VALUES(?,?,?,0) ON CONFLICT(path) DO NOTHING", id, path, directory)
 		if err != nil {
 			return err
 		}

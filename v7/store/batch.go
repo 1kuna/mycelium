@@ -229,6 +229,20 @@ func (d *DB) install(tx *sql.Tx, b *writeBatch, data []byte) (Commit, error) {
 	if err != nil {
 		return Commit{}, err
 	}
+	var sum rowChecksum
+	if d.role == migrationSeed {
+		var saved []byte
+		if err := tx.QueryRow("SELECT checksum FROM seed_pin WHERE singleton=1").Scan(&saved); err != nil {
+			return Commit{}, err
+		}
+		if len(saved) != len(sum) {
+			return Commit{}, errors.New("store: invalid seed checksum")
+		}
+		copy(sum[:], saved)
+		if err := sum.foldBatch(tx, b); err != nil {
+			return Commit{}, err
+		}
+	}
 	for _, e := range b.Effects {
 		if err := e.apply(tx); err != nil {
 			return Commit{}, err
@@ -239,6 +253,14 @@ func (d *DB) install(tx *sql.Tx, b *writeBatch, data []byte) (Commit, error) {
 	}
 	if !b.JournalOnly {
 		if err := b.Receipt.save(tx); err != nil {
+			return Commit{}, err
+		}
+	}
+	if d.role == migrationSeed {
+		if err := sum.foldBatch(tx, b); err != nil {
+			return Commit{}, err
+		}
+		if _, err := tx.Exec("UPDATE seed_pin SET checksum=? WHERE singleton=1", sum[:]); err != nil {
 			return Commit{}, err
 		}
 	}

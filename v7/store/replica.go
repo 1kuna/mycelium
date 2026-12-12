@@ -1,10 +1,12 @@
 package store
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"os"
+	"path/filepath"
 	"strconv"
 
 	"mycelium/v7/contract"
@@ -63,14 +65,24 @@ func (j *Journal) bindReplica(path string, id ReplicaID, commit func(*sql.Tx) er
 	if err != nil {
 		return err
 	}
-	info, err := os.Lstat(path)
+	parent, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	directory, err := seedDirectoryID(parent)
+	if err != nil {
+		return err
+	}
+	info, err := parent.Lstat(filepath.Base(path))
 	if err != nil {
 		return err
 	}
 	if !info.Mode().IsRegular() {
 		return errors.New("store: expected a regular seed file")
 	}
-	d, err := OpenSeed(path)
+	// Verify in the transaction that consumes the seed below.
+	d, err := open(path, nil, migrationSeed)
 	if err != nil {
 		return err
 	}
@@ -86,8 +98,21 @@ func (j *Journal) bindReplica(path string, id ReplicaID, commit func(*sql.Tx) er
 	if err := d.checkBase(tx); err != nil {
 		return err
 	}
-	var pin string
-	if err := tx.QueryRow("SELECT pin FROM seed_pin WHERE singleton=1").Scan(&pin); err != nil {
+	ctx := context.Background()
+	pin, seed, err := verifySeed(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if err := j.db.Read(func(t *Tx) error {
+		source, err := queueDigest(ctx, t.tx)
+		if err != nil {
+			return err
+		}
+		if source.ordered != seed.ordered {
+			return errors.New("store: seed differs from sealed source")
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
 	if _, err := tx.Exec("DROP TABLE seed_pin"); err != nil {
@@ -111,7 +136,7 @@ func (j *Journal) bindReplica(path string, id ReplicaID, commit func(*sql.Tx) er
 			return errors.New("store: source moved past the seed seal")
 		}
 		result, err := source.Exec(`DELETE FROM migration_pins WHERE id=? AND id<>''
-			AND id IN (SELECT id FROM migration_seeds WHERE path=? AND published=1)`, pin, path)
+			AND id IN (SELECT id FROM migration_seeds WHERE path=? AND directory=? AND published=1)`, pin, path, directory)
 		if err != nil {
 			return err
 		}
