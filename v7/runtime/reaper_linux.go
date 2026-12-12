@@ -87,7 +87,10 @@ func openReaper(c contract.Custody, p *plan) (*reaperGroup, error) {
 	if c.Group == "session:"+strconv.Itoa(c.Leader) && g.key == "" {
 		// Pre-upgrade sessions have no safe signal target. Only a completed
 		// supervisor record can establish that it collected the orphans.
-		return g, g.receipt()
+		if err := g.receipt(); err != nil {
+			return nil, errLegacyOwnership
+		}
+		return g, nil
 	}
 	boot, token, ok := strings.Cut(g.key, ".")
 	if !ok || len(boot) != 36 || token == "" || !filepath.IsLocal(g.key) || filepath.Base(g.key) != g.key || c.Group != g.id() {

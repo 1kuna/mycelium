@@ -322,6 +322,9 @@ func custodyAlert(a *store.Attempt) contract.Alert {
 	reason := "the worker cannot confirm process cleanup"
 	next := "Check the worker log and restore process control. Cleanup retries automatically"
 	switch a.CustodyIssue {
+	case contract.CustodyLegacyUnverified:
+		reason = "the old launch record lacks a kernel identity for process control"
+		next = "Let the original attempt finish. If exit cannot be verified, drain other work and arrange an approved host reboot"
 	case contract.CustodySupervisorLost:
 		reason = "the supervisor exited without proof that all children exited"
 		next = "Preserve the attempt files. Drain other work and arrange an approved host reboot to prove exit"

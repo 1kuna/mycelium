@@ -227,6 +227,9 @@ func (h linuxHost) openCgroup(c contract.Custody, p *plan) (*cgroupGroup, error)
 		if !os.IsNotExist(err) {
 			return nil, err
 		}
+		if !versioned {
+			return nil, errLegacyOwnership
+		}
 		return nil, errMissingLeaf
 	}
 	if !versioned {
@@ -236,7 +239,7 @@ func (h linuxHost) openCgroup(c contract.Custody, p *plan) (*cgroupGroup, error)
 		g.releaseHandle()
 		g.identity = ""
 		if err != nil || !empty {
-			return nil, errors.Join(errMissingLeaf, err)
+			return nil, errors.Join(errLegacyOwnership, err)
 		}
 		g.absent = true
 		return g, nil
@@ -499,6 +502,11 @@ func (g *cgroupGroup) kill() error {
 		return nil
 	}
 	if err := g.write("cgroup.kill", "1"); err != nil {
+		// The request may have reached the kernel or the last process
+		// may have exited independently while controls were unavailable.
+		if empty, _ := g.empty(); empty {
+			return nil
+		}
 		return err
 	}
 	return g.waitEvent("populated", 0)

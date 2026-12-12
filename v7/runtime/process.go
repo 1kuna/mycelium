@@ -429,7 +429,9 @@ func custodyError(err error) error {
 		return err
 	}
 	cause := contract.Cause{Operation: "cleanup", Class: "host", Code: contract.CauseCustodyUnresolved}
-	if errors.Is(err, errMissingDrain) {
+	if errors.Is(err, errLegacyOwnership) {
+		cause.DetailCode = contract.CustodyLegacyUnverified
+	} else if errors.Is(err, errMissingDrain) {
 		cause.DetailCode = contract.CustodySupervisorLost
 	} else if errors.Is(err, errMissingLeaf) {
 		cause.DetailCode = contract.CustodyContainmentLost
@@ -440,6 +442,7 @@ func custodyError(err error) error {
 	}
 }
 
+var errLegacyOwnership = errors.New("legacy custody lacks a launch identity")
 var errMissingLeaf = errors.New("recorded cgroup missing or replaced without proof of exit")
 var errMissingDrain = errors.New("supervisor lost before recording child drain")
 

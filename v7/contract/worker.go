@@ -70,13 +70,14 @@ const (
 )
 
 const (
-	CustodyProofFailed     = "ownership_check_failed"
-	CauseCustodyUnresolved = "custody_unresolved"
-	CustodyContainmentLost = "containment_lost"
-	CustodySupervisorLost  = "supervisor_lost"
-	CustodyControlFailed   = "process_control_failed"
-	CustodyCleanupFailed   = "cleanup_failed"
-	CustodyAdoptionFailed  = "adoption_failed"
+	CustodyLegacyUnverified = "legacy_ownership_unverified"
+	CustodyProofFailed      = "ownership_check_failed"
+	CauseCustodyUnresolved  = "custody_unresolved"
+	CustodyContainmentLost  = "containment_lost"
+	CustodySupervisorLost   = "supervisor_lost"
+	CustodyControlFailed    = "process_control_failed"
+	CustodyCleanupFailed    = "cleanup_failed"
+	CustodyAdoptionFailed   = "adoption_failed"
 )
 
 type AttemptReport struct {
