@@ -1,0 +1,133 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"mycelium/v7/localfs"
+
+	"modernc.org/sqlite"
+)
+
+const seedAppID = 0x4d594353 // MYCS in the SQLite file header
+
+var errSeed = errors.New("store: a migration seed accepts replay only")
+
+// OpenSeed opens an existing marked copy without running schema changes
+// or independent migrations. Its sequence is the starting cursor for replay.
+func OpenSeed(path string) (*DB, error) {
+	return open(path, nil, true)
+}
+
+// BackupSeed takes an online backup on the reader pool without holding the
+// writer. Publish only a marked, self-contained file, never over an old root.
+func (d *DB) BackupSeed(ctx context.Context, id, path string) (err error) {
+	if d.seed {
+		return errSeed
+	}
+	if err := d.pinSeed(id); err != nil {
+		return err
+	}
+	published := false
+	defer func() {
+		if !published {
+			err = errors.Join(err, d.ReleaseSeed(id))
+		}
+	}()
+	dir, err := os.MkdirTemp(filepath.Dir(path), ".queue-seed-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	staged := filepath.Join(dir, "seed.db")
+	if err := d.copySeed(ctx, id, staged, nil); err != nil {
+		return err
+	}
+	if err := os.Chmod(staged, 0600); err != nil {
+		return err
+	}
+	if err := os.Link(staged, path); err != nil {
+		return err
+	}
+	published = true
+	return localfs.SyncParent(path)
+}
+
+func (d *DB) copySeed(ctx context.Context, id, path string, afterStep func() error) error {
+	conn, err := d.r.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	// BEGIN is deferred. Read a page on this exact connection to pin the
+	// WAL snapshot across Step calls while the standalone writer continues.
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var base uint64
+	if err := tx.QueryRowContext(ctx, "SELECT coalesce((SELECT value FROM meta WHERE key='seq'),0)").Scan(&base); err != nil {
+		return err
+	}
+	err = conn.Raw(func(raw any) error {
+		src := raw.(interface {
+			NewBackup(string) (*sqlite.Backup, error)
+		})
+		backup, err := src.NewBackup(path)
+		if err != nil {
+			return err
+		}
+		for more := true; more && err == nil; {
+			if err = ctx.Err(); err == nil {
+				more, err = backup.Step(256)
+			}
+			if more && err == nil && afterStep != nil {
+				err = afterStep()
+			}
+		}
+		return errors.Join(err, backup.Finish())
+	})
+	if err != nil {
+		return err
+	}
+	if err := tx.Rollback(); err != nil {
+		return err
+	}
+	copy, err := sql.Open("sqlite", path)
+	if err != nil {
+		return err
+	}
+	defer copy.Close()
+	var copied uint64
+	if err := copy.QueryRowContext(ctx, "SELECT coalesce((SELECT value FROM meta WHERE key='seq'),0)").Scan(&copied); err != nil {
+		return err
+	}
+	if copied != base {
+		return fmt.Errorf("store: seed moved from %d to %d during copy", base, copied)
+	}
+	// Keep the role marker in the file we publish, outside the WAL.
+	var mode string
+	if err := copy.QueryRowContext(ctx, "PRAGMA journal_mode=DELETE").Scan(&mode); err != nil {
+		return err
+	}
+	if mode != "delete" {
+		return fmt.Errorf("store: seed still in %s journal mode", mode)
+	}
+	// The source holds the pinned suffix. A seed needs only its own facts
+	// and client receipts, never a second copy of the source journal.
+	if _, err := copy.ExecContext(ctx, "DELETE FROM migration_journal; DELETE FROM migration_pins"); err != nil {
+		return err
+	}
+	if _, err := copy.ExecContext(ctx, fmt.Sprintf("PRAGMA application_id=%d", seedAppID)); err != nil {
+		return err
+	}
+	if err := copy.Close(); err != nil {
+		return err
+	}
+	return d.AdvanceSeed(id, base)
+}

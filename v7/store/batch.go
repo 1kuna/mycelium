@@ -38,6 +38,7 @@ type writeBatch struct {
 	Base           uint64
 	At             int64 // Unix nanoseconds, assigned once by the writer
 	Receipt        Receipt
+	JournalOnly    bool `json:",omitzero"` // internal source identity, no client retry
 	Effects        []effect
 	Counters       map[string]int64
 }
@@ -79,6 +80,9 @@ func counters(tx *sql.Tx) (map[string]int64, error) {
 // rolls it back before returning the proposal. A retry returns its durable
 // receipt instead, without invoking fn or taking another sequence.
 func (d *DB) Prepare(op Operation, fn func(*Tx) ([]byte, error)) ([]byte, *Receipt, error) {
+	if d.seed {
+		return nil, nil, errSeed
+	}
 	if op.ID == "" || !utf8.ValidString(op.ID) {
 		return nil, nil, errors.New("store: invalid operation ID")
 	}
@@ -174,6 +178,10 @@ func (d *DB) ApplyBatch(data []byte) (Receipt, error) {
 	if err := d.checkBase(tx); err != nil {
 		return Receipt{}, err
 	}
+	journal, err := d.journaling(tx)
+	if err != nil {
+		return Receipt{}, err
+	}
 	for _, e := range b.Effects {
 		if err := e.apply(tx); err != nil {
 			return Receipt{}, err
@@ -182,12 +190,15 @@ func (d *DB) ApplyBatch(data []byte) (Receipt, error) {
 	if err := b.verify(tx); err != nil {
 		return Receipt{}, err
 	}
-	raw, err := json.Marshal(b.Receipt)
-	if err != nil {
-		return Receipt{}, err
+	if !b.JournalOnly {
+		if err := b.Receipt.save(tx); err != nil {
+			return Receipt{}, err
+		}
 	}
-	if _, err := tx.Exec("INSERT INTO receipts(id,data) VALUES(?,?)", b.Receipt.ID, raw); err != nil {
-		return Receipt{}, err
+	if journal {
+		if err := appendJournal(tx, b.Receipt.Seq, data); err != nil {
+			return Receipt{}, err
+		}
 	}
 	c := Commit{Seq: b.Receipt.Seq, At: time.Unix(0, b.At).UTC()}
 	rows, err := tx.Query("SELECT seq, at, tbl, id, op, data FROM changes WHERE seq=? ORDER BY n", c.Seq)
@@ -206,6 +217,15 @@ func (d *DB) ApplyBatch(data []byte) (Receipt, error) {
 	}
 	d.publish(c)
 	return b.Receipt, nil
+}
+
+func (r Receipt) save(tx *sql.Tx) error {
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec("INSERT INTO receipts(id,data) VALUES(?,?)", r.ID, raw)
+	return err
 }
 
 func (b *writeBatch) verify(tx *sql.Tx) error {

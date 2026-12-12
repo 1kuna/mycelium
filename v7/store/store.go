@@ -75,6 +75,8 @@ func schema() []string {
 	out := []string{
 		`CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY, data BLOB NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS migration_journal(seq INTEGER PRIMARY KEY, batch BLOB NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS migration_pins(id TEXT PRIMARY KEY, applied INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS changes(seq INTEGER NOT NULL, n INTEGER NOT NULL, at INTEGER NOT NULL, tbl TEXT NOT NULL, id TEXT NOT NULL, op TEXT NOT NULL, data BLOB, PRIMARY KEY(seq, n))`,
 		`CREATE INDEX IF NOT EXISTS changes_at ON changes(at)`,
 	}
@@ -120,6 +122,7 @@ type Commit struct {
 type DB struct {
 	w, r  *sql.DB
 	clock contract.Clock
+	seed  bool
 
 	wmu  sync.Mutex // serializes writes and publication
 	seq  uint64
@@ -128,6 +131,10 @@ type DB struct {
 
 // Open opens or creates the database at path.
 func Open(path string, clock contract.Clock) (*DB, error) {
+	return open(path, clock, false)
+}
+
+func open(path string, clock contract.Clock, seed bool) (*DB, error) {
 	if filepath.VolumeName(path) != "" {
 		abs, err := filepath.Abs(path)
 		if err != nil {
@@ -142,15 +149,30 @@ func Open(path string, clock contract.Clock) (*DB, error) {
 		u := url.URL{Scheme: "file", Path: path, RawQuery: query + "&_pragma=busy_timeout(10000)"}
 		return u.String()
 	}
-	w, err := sql.Open("sqlite", dsn("mode=rwc&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"))
+	mode := "rwc"
+	if seed {
+		mode = "rw"
+	}
+	w, err := sql.Open("sqlite", dsn("mode="+mode+"&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"))
 	if err != nil {
 		return nil, err
 	}
 	w.SetMaxOpenConns(1)
-	for _, stmt := range schema() {
-		if _, err := w.Exec(stmt); err != nil {
-			w.Close()
-			return nil, fmt.Errorf("store schema: %w", err)
+	var appID int
+	if err := w.QueryRow("PRAGMA application_id").Scan(&appID); err != nil {
+		w.Close()
+		return nil, err
+	}
+	if (appID == seedAppID) != seed {
+		w.Close()
+		return nil, errors.New("store: database role does not match seed marker")
+	}
+	if !seed {
+		for _, stmt := range schema() {
+			if _, err := w.Exec(stmt); err != nil {
+				w.Close()
+				return nil, fmt.Errorf("store schema: %w", err)
+			}
 		}
 	}
 	r, err := sql.Open("sqlite", dsn("mode=ro&_pragma=query_only(1)"))
@@ -158,13 +180,16 @@ func Open(path string, clock contract.Clock) (*DB, error) {
 		w.Close()
 		return nil, err
 	}
-	d := &DB{w: w, r: r, clock: clock}
+	d := &DB{w: w, r: r, clock: clock, seed: seed}
 	var seq sql.NullInt64
 	if err := w.QueryRow(`SELECT value FROM meta WHERE key='seq'`).Scan(&seq); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		d.Close()
 		return nil, err
 	}
 	d.seq = uint64(seq.Int64)
+	if seed {
+		return d, nil
+	}
 	if _, err := d.Write(func(t *Tx) error { return t.migrateCompletions(clock.Now()) }); err != nil {
 		d.Close()
 		return nil, fmt.Errorf("store completion migration: %w", err)
@@ -205,6 +230,9 @@ func (d *DB) Read(fn func(*Tx) error) error {
 // next sequence number; a write with no changes commits nothing new and
 // returns the current sequence.
 func (d *DB) Write(fn func(*Tx) error) (uint64, error) {
+	if d.seed {
+		return 0, errSeed
+	}
 	d.wmu.Lock()
 	defer d.wmu.Unlock()
 	tx, err := d.w.Begin()
@@ -213,15 +241,27 @@ func (d *DB) Write(fn func(*Tx) error) (uint64, error) {
 	}
 	defer tx.Rollback()
 	t := &Tx{tx: tx, write: true}
+	journal, err := d.journaling(tx)
+	if err != nil {
+		return 0, err
+	}
+	if journal {
+		t.batch = &writeBatch{Format: batchFormat, Schema: batchSchema, Base: d.seq}
+	}
 	if err := fn(t); err != nil {
 		return 0, err
 	}
-	if len(t.changes) == 0 {
+	if len(t.changes) == 0 && (!journal || len(t.batch.Effects) == 0) {
 		return d.seq, tx.Commit()
 	}
 	c := Commit{Seq: d.seq + 1, At: d.clock.Now().UTC(), Changes: t.changes}
 	if err := t.record(c); err != nil {
 		return 0, err
+	}
+	if journal {
+		if err := t.journalWrite(c); err != nil {
+			return 0, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
@@ -279,15 +319,19 @@ func readChanges(rows *sql.Rows, limit int) ([]Commit, error) {
 	return out, rows.Err()
 }
 
-// Prune drops up to limit expired change-log entries per standalone write.
+// Prune keeps the standalone row limit until journaling starts. Once
+// seeding, record the removal of complete sequences like every other write.
 func (d *DB) Prune(before time.Time, limit int) (int64, error) {
-	d.wmu.Lock()
-	defer d.wmu.Unlock()
-	res, err := d.w.Exec(`DELETE FROM changes WHERE rowid IN (SELECT rowid FROM changes WHERE at < ? LIMIT ?)`, before.UnixNano(), limit)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
+	var n int64
+	_, err := d.Write(func(t *Tx) (err error) {
+		if t.batch != nil {
+			n, err = t.Prune(before, limit)
+		} else {
+			n, err = t.remove("changes", "rowid IN (SELECT rowid FROM changes WHERE at < ? LIMIT ?)", before.UnixNano(), limit)
+		}
+		return err
+	})
+	return n, err
 }
 
 // Prune records exact event keys for replication. Finish the last sequence
