@@ -31,10 +31,11 @@ const (
 )
 
 type transfer struct {
-	base     string
-	token    string
-	hc       *http.Client
-	syncPart func(*os.File) error
+	base      string
+	token     string
+	hc        *http.Client
+	writePart func(*os.File, []byte) (int, error)
+	syncPart  func(*os.File) error
 }
 
 // NewTransfer returns the client- and worker-side transfer over a queue's
@@ -43,7 +44,10 @@ func NewTransfer(base, token string, hc *http.Client) contract.Transfer {
 	if hc == nil {
 		hc = http.DefaultClient
 	}
-	return &transfer{base: strings.TrimRight(base, "/"), token: token, hc: hc, syncPart: (*os.File).Sync}
+	return &transfer{
+		base: strings.TrimRight(base, "/"), token: token, hc: hc,
+		writePart: (*os.File).Write, syncPart: (*os.File).Sync,
+	}
 }
 
 // pace is one Put or Get's evidence: answered service time, abandonments,
@@ -335,25 +339,47 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 	}
 	part := dest + ".myce-part"
 	p := &pace{}
-	fresh := false
+	restarted := false
 	for {
-		got, err := t.fetch(ctx, p, endpoint, ref, part)
+		f, err := os.OpenFile(part, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			return fail("input_staging", "io_error", "", err)
+		}
+		got, err := t.fetch(ctx, p, endpoint, ref, f)
+		_, local := CauseOf(err)
+		// Sync even a prefix we intend to resume after a transport error.
+		// Reopening the file can lose evidence of a writeback failure.
+		var syncErr error
+		if !local && (err == nil || got) {
+			syncErr = t.syncPart(f)
+		}
+		if fileErr := errors.Join(syncErr, f.Close()); fileErr != nil && !local {
+			err = fail("input_staging", "io_error", "", fileErr)
+			local = true
+		}
 		if err == nil {
 			err = verifyPart(part, ref)
 			if err == nil {
 				return os.Rename(part, dest)
 			}
-			os.Remove(part)
-			if fresh {
+			local = true
+		}
+		if local {
+			// A later Sync can succeed on the failed inode while a digest
+			// still reads the expected bytes from the page cache.
+			if removeErr := os.Remove(part); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				return fail("input_staging", "io_error", "", errors.Join(err, removeErr))
+			}
+			if restarted || ctx.Err() != nil {
 				return err
 			}
-			fresh = true // a resumed prefix may be the bad part: once more from zero
+			restarted = true
 			continue
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if _, local := CauseOf(err); local || !retryable(err) {
+		if !retryable(err) {
 			return err
 		}
 		if got {
@@ -366,25 +392,19 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 	}
 }
 
-// fetch appends the rest of the blob to part and reports whether any byte
-// arrived.
-func (t *transfer) fetch(ctx context.Context, p *pace, endpoint string, ref contract.FileRef, part string) (bool, error) {
-	f, err := os.OpenFile(part, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return false, err
-	}
-	defer f.Close()
+// fetch appends the rest of the blob to f and reports whether any byte
+// arrived. File failures carry a cause so get can discard the partial.
+func (t *transfer) fetch(ctx context.Context, p *pace, endpoint string, ref contract.FileRef, f *os.File) (bool, error) {
 	info, err := f.Stat()
 	if err != nil {
-		return false, err
+		return false, fail("input_staging", "io_error", "", err)
 	}
 	offset := info.Size()
 	if offset > ref.SizeBytes {
 		offset = 0
 	}
 	if offset == ref.SizeBytes {
-		// A previous write can reach full length before Sync fails.
-		return false, t.syncDownload(f)
+		return false, nil
 	}
 	headers := map[string]string{}
 	if offset > 0 {
@@ -406,28 +426,28 @@ func (t *transfer) fetch(ctx context.Context, p *pace, endpoint string, ref cont
 		return false, ErrIntegrity
 	}
 	if err := f.Truncate(offset); err != nil {
-		return false, err
+		return false, fail("input_staging", "io_error", "", err)
 	}
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
-		return false, err
+		return false, fail("input_staging", "io_error", "", err)
 	}
-	n, err := io.Copy(f, io.LimitReader(res.Body, ref.SizeBytes-offset))
-	if err == nil {
-		err = t.syncDownload(f)
-	}
+	n, err := io.Copy(downloadWriter{t, f}, io.LimitReader(res.Body, ref.SizeBytes-offset))
 	return n > 0, err
 }
 
-// Retry writeback once on the same descriptor. Persistent disk failures
-// must reach staging so it can release the cache lock and disk reservation.
-func (t *transfer) syncDownload(f *os.File) error {
-	if err := t.syncPart(f); err == nil {
-		return nil
+// Mark destination failures at the write boundary. io.Copy also returns
+// response read errors, for which the written prefix is still usable.
+type downloadWriter struct {
+	t *transfer
+	f *os.File
+}
+
+func (w downloadWriter) Write(b []byte) (int, error) {
+	n, err := w.t.writePart(w.f, b)
+	if err != nil {
+		return n, fail("input_staging", "io_error", "", err)
 	}
-	if err := t.syncPart(f); err != nil {
-		return fail("input_staging", "io_error", "", err)
-	}
-	return nil
+	return n, nil
 }
 
 func verifyPart(path string, ref contract.FileRef) error {
