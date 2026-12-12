@@ -1,6 +1,6 @@
 # Results
 
-Detail for "Results" in [the guide](../SKILL.md#7-results).
+Detail for "Results" in [the guide](../SKILL.md#8-results).
 
 `myce result JOB_ID --out DIR` downloads accepted outputs and verifies each
 file's size and SHA-256; then apply your project's own check. Failed jobs have
