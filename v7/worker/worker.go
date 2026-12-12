@@ -39,6 +39,10 @@ type Publisher interface {
 	Final(ctx context.Context) error // after exit: publish the newest generation
 }
 
+// Upgrade verifies and stages the approved release, then calls replace
+// synchronously for the final rename between supervisor starts.
+type Upgrade func(ctx context.Context, replace func(next, exe string) error) error
+
 type Config struct {
 	Node     contract.NodeConfig
 	API      contract.WorkerAPI
@@ -55,11 +59,8 @@ type Config struct {
 	Publish func(ref contract.AttemptRef, dir, session string) Publisher
 	Clock   contract.Clock
 	Version string
-	Bound   func() // optional notification after the queue accepts the session
-	// Upgrade replaces this binary with the release a check-in names. When it
-	// returns nil, Run calls Restart, or returns ErrUpgraded if Restart is nil.
-	// nil: no upgrades.
-	Upgrade func(ctx context.Context, t contract.ReleaseTarget) error
+	Bound   func()  // optional notification after the queue accepts the session
+	Upgrade Upgrade // optional, for installed workers
 	// Restart replaces this process while it still owns the custody lock.
 	Restart func() error
 }
@@ -137,9 +138,8 @@ type worker struct {
 	prevSession       string // the session the queue last bound; reported until a check-in carrying it succeeds
 	saved             bool   // this session is on disk for the next worker process
 	tried             string // release version last tried, so a failing upgrade isn't retried every check-in
-	upgraded          bool
-	// Independent starts share the lock. Re-exec takes it exclusively to
-	// finish every custody handoff and prevent new ones.
+	// Starts share the lock. Replacement waits for every handoff, then
+	// sets reexec under the same lock to prevent further starts.
 	startMu     sync.RWMutex
 	reexec      bool
 	left        bool // the queue says this machine is leaving, and it holds no attempt
@@ -206,7 +206,7 @@ func (w *worker) run(ctx context.Context) error {
 	signals := w.cfg.Prober.Signals()
 	for {
 		w.cycle(ctx)
-		if w.upgraded {
+		if w.reexec {
 			if w.cfg.Restart != nil {
 				w.stopPreparation()
 				return w.cfg.Restart()
@@ -698,7 +698,7 @@ func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget) {
 		return
 	}
 	w.tried = t.Version
-	if err := w.cfg.Upgrade(ctx, *t); err != nil {
+	if err := w.cfg.Upgrade(ctx, w.replaceBinary); err != nil {
 		log.Printf("worker: upgrade to %s: %v", t.Version, err)
 		// A stalled queue or a dropped connection is retried at the next
 		// check-in that names the release; a refused artifact is not.
@@ -707,12 +707,17 @@ func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget) {
 		if errors.As(err, &api) && api.Code == contract.CodeQueueStalled || errors.As(err, &nerr) {
 			w.tried = ""
 		}
-		return
 	}
+}
+
+func (w *worker) replaceBinary(next, exe string) error {
 	w.startMu.Lock()
+	defer w.startMu.Unlock()
+	if err := os.Rename(next, exe); err != nil {
+		return err
+	}
 	w.reexec = true
-	w.startMu.Unlock()
-	w.upgraded = true
+	return nil
 }
 
 // observe takes one sample, or with full false only the memory reading, and

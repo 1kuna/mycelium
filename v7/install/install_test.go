@@ -262,18 +262,26 @@ func TestUpgradeReplacesVerifiedBinary(t *testing.T) {
 	os.WriteFile(exe, []byte("old"), 0o755)
 
 	serve = []byte("#!/bin/sh\necho bad\n")
-	if _, err := Upgrade(context.Background(), c, "v7.0.0", exe); err == nil {
+	replacements := 0
+	replace := func(next, dest string) error {
+		replacements++
+		if b, err := os.ReadFile(next); err != nil || !bytes.Equal(b, binary) || dest != exe {
+			t.Fatalf("replacement must receive the verified artifact and installed path: %v", err)
+		}
+		return os.Rename(next, dest)
+	}
+	if _, err := Upgrade(context.Background(), c, "v7.0.0", exe, replace); err == nil {
 		t.Fatal("an unverified artifact was installed")
 	}
 	if b, _ := os.ReadFile(exe); string(b) != "old" {
 		t.Fatal("a failed upgrade touched the binary")
 	}
 	serve = binary
-	if v, err := Upgrade(context.Background(), c, "v7.0.0", exe); err != nil || v != "v7.1.0" {
+	if v, err := Upgrade(context.Background(), c, "v7.0.0", exe, replace); err != nil || v != "v7.1.0" {
 		t.Fatalf("%s %v", v, err)
 	}
-	if b, _ := os.ReadFile(exe); !bytes.Equal(b, binary) {
-		t.Fatalf("binary %q", b)
+	if b, _ := os.ReadFile(exe); replacements != 1 || !bytes.Equal(b, binary) {
+		t.Fatalf("%d replacements, binary %q", replacements, b)
 	}
 }
 
