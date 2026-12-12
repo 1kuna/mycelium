@@ -231,7 +231,7 @@ func (d *DB) apply(data []byte, p *Position) (Receipt, error) {
 		return Receipt{}, err
 	}
 	if !barrier {
-		d.publish(c)
+		d.publish(c, false)
 	}
 	return b.Receipt, nil
 }

@@ -137,3 +137,32 @@ func TestPagedUnknownLogs(t *testing.T) {
 		}
 	}
 }
+
+func TestPagedLogErrorCodes(t *testing.T) {
+	s := open(t, t.TempDir())
+	leader := httptest.NewServer(s.Logs(func(context.Context, string) (uint64, uint64, error) {
+		return 0, 0, ErrBusy
+	}))
+	defer leader.Close()
+	peer := httptest.NewServer(s.ForwardLogs(leader.URL, leader.Client()))
+	defer peer.Close()
+	check := func(server *httptest.Server, after string, status int, code string) {
+		t.Helper()
+		resp, err := server.Client().Get(server.URL + "/api/jobs/example/logs?after=" + after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var body struct{ Code string }
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || body.Code != code ||
+			resp.StatusCode != status || resp.Header.Get("X-Myce-Error-Code") != code {
+			t.Fatalf("log error %s: %d %v %s %v", code, resp.StatusCode, resp.Header, body.Code, err)
+		}
+	}
+	for _, server := range []*httptest.Server{leader, peer} {
+		check(server, "-1", 400, "job_logs_invalid_cursor")
+		check(server, "0", 503, "status_unavailable")
+	}
+	leader.Close()
+	check(peer, "0", 503, "status_unavailable")
+}

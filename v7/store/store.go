@@ -125,9 +125,10 @@ type DB struct {
 	role  databaseRole
 	seed  *seedFile
 
-	wmu  sync.Mutex // serializes writes and publication
-	seq  uint64
-	subs []func(Commit)
+	wmu     sync.Mutex // serializes writes and publication
+	seq     uint64
+	subs    []func(Commit)
+	streams []func(Commit)
 
 	migration sync.RWMutex // drains seed copies before ownership changes
 	owner     *Journal
@@ -253,6 +254,15 @@ func (d *DB) Subscribe(fn func(Commit)) {
 	d.subs = append(d.subs, fn)
 }
 
+// SubscribeStream delivers ordinary commits inline. For journaled writes
+// it sends only the durable cursor (nil Changes), so even a queue with no
+// event readers never reconstructs a fan-out on the writer.
+func (d *DB) SubscribeStream(fn func(Commit)) {
+	d.wmu.Lock()
+	defer d.wmu.Unlock()
+	d.streams = append(d.streams, fn)
+}
+
 // Read runs fn in a read transaction: a consistent snapshot of the database.
 func (d *DB) Read(fn func(*Tx) error) error {
 	tx, err := d.r.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
@@ -296,19 +306,11 @@ func (d *DB) Write(fn func(*Tx) error) (uint64, error) {
 	}
 	c := Commit{Seq: d.seq + 1, At: d.clock.Now().UTC(), Changes: t.changes}
 	if journal {
+		if len(d.subs) != 0 {
+			t.stream.notify = &c.Changes
+		}
 		if err := t.stream.finish(t, c); err != nil {
 			return 0, err
-		}
-		// Legacy subscribers own a whole Commit. Only materialize it for
-		// those callers, after capture has drained all staged changes.
-		if len(d.subs) != 0 {
-			commits, err := t.Changes(d.seq, 1)
-			if err != nil {
-				return 0, err
-			}
-			if len(commits) == 1 {
-				c.Changes = commits[0].Changes
-			}
 		}
 	} else if err := t.record(c); err != nil {
 		return 0, err
@@ -316,7 +318,7 @@ func (d *DB) Write(fn func(*Tx) error) (uint64, error) {
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
-	d.publish(c)
+	d.publish(c, journal)
 	return c.Seq, nil
 }
 
@@ -330,14 +332,46 @@ func (t *Tx) record(c Commit) error {
 	return err
 }
 
-func (d *DB) publish(c Commit) {
+func (d *DB) publish(c Commit, streamed bool) {
 	d.seq = c.Seq
+	stream := c
+	if streamed {
+		stream.Changes = nil
+	}
+	for _, fn := range d.streams {
+		fn(stream)
+	}
 	for _, fn := range d.subs {
 		fn(c)
 	}
 }
 
 const changesAfter = `SELECT seq, at, tbl, id, op, data FROM changes WHERE seq > ? ORDER BY seq, n`
+
+// VisitChanges walks a fixed committed range one row at a time. Release
+// the SQLite snapshot before yielding to a potentially blocked reader.
+// The ordinal distinguishes siblings that share a commit sequence.
+func (d *DB) VisitChanges(ctx context.Context, after, through uint64, visit func(Commit) bool) error {
+	seq, ordinal := after+1, int64(-1)
+	for {
+		var at int64
+		var ch Change
+		var data []byte
+		err := d.r.QueryRowContext(ctx, `SELECT seq,n,at,tbl,id,op,data FROM changes
+			WHERE (seq,n)>(?,?) AND seq<=? ORDER BY seq,n LIMIT 1`, seq, ordinal, through).
+			Scan(&seq, &ordinal, &at, &ch.Table, &ch.ID, &ch.Op, &data)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		ch.Data = data
+		if !visit(Commit{Seq: seq, At: time.Unix(0, at).UTC(), Changes: []Change{ch}}) {
+			return context.Canceled
+		}
+	}
+}
 
 // Changes returns the commits after seq, oldest first, at most limit.
 func (d *DB) Changes(after uint64, limit int) ([]Commit, error) {

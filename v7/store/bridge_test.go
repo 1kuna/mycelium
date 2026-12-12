@@ -240,3 +240,143 @@ func TestBridgeJournalDamage(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestBridgeReplayCounters(t *testing.T) {
+	d := batchDB(t, filepath.Join(t.TempDir(), "db"), time.Unix(100, 0))
+	j := startJournal(t, d)
+	_, path := backupSeed(t, j)
+	seed, err := OpenSeed(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seed.Close()
+	base := sourceDigest(t, seed)
+	raw := prepare(t, d, "append", func(tx *Tx) error {
+		_, err := tx.Append(Logs, "entry", "child", 1)
+		return err
+	})
+	if _, err := d.ApplyBatch(raw); err != nil {
+		t.Fatal(err)
+	}
+	var b writeBatch
+	if err := b.decode(raw); err != nil {
+		t.Fatal(err)
+	}
+	b.Counters[Logs]++
+	wrong, err := b.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	replace := func(batch []byte) {
+		t.Helper()
+		if _, err := d.w.Exec("UPDATE migration_journal SET batch=? WHERE seq=1", batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replace(wrong)
+	err = j.ReplayNext(t.Context(), seed)
+	if err == nil || !strings.Contains(err.Error(), "replayed sequence or append counters diverged") ||
+		seed.Seq() != 0 || sourceDigest(t, seed) != base {
+		t.Fatalf("checksummed counter mismatch escaped rollback: %v", err)
+	}
+	if _, _, err := inspectSeed(t.Context(), seed.r); err != nil {
+		t.Fatal(err)
+	}
+	replace(raw)
+	if err := j.ReplayNext(t.Context(), seed); err != nil || sourceDigest(t, seed) != sourceDigest(t, d) {
+		t.Fatalf("retry after counter mismatch: %v", err)
+	}
+}
+
+func TestBridgeStandaloneCollection(t *testing.T) {
+	ctx := t.Context()
+	d := batchDB(t, filepath.Join(t.TempDir(), "db"), time.Unix(100, 0))
+	_, path := backupSeed(t, startJournal(t, d))
+	seed, err := OpenSeed(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seed.Close()
+	// Leave 4 MiB of database pages for the live root, a reader and
+	// staging. Rewriting a single receipt should reuse retired pages.
+	limits := bridgeLimits
+	limits.DiskBytes, limits.SnapshotBytes = 24<<20, 2<<20
+	src := projection(t, t.TempDir(), limits)
+	if err := seed.ConvertSeed(ctx, src); err != nil {
+		t.Fatal(err)
+	}
+	dir, seal := t.TempDir(), src.Current()
+	if err := ExportStandalone(ctx, src, dir, limits, seal, paged.Format); err != nil {
+		t.Fatal(err)
+	}
+	open := func() *PagedStandalone {
+		t.Helper()
+		w, err := OpenPagedStandalone(ctx, dir, limits, seal, paged.Format)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { w.Close() })
+		return w
+	}
+	w := open()
+	value := func(n byte) []byte { return bytes.Repeat([]byte{n}, 256<<10) }
+	put := func(n byte) {
+		t.Helper()
+		raw := value(n)
+		err := w.Write(ctx, int64(n), func(tx *PagedTx) error {
+			return tx.Put("receipts", "same", int64(len(raw)), bytes.NewReader(raw))
+		})
+		if err != nil {
+			t.Fatalf("sustained write %d: %v", n, err)
+		}
+	}
+	check := func(v *paged.View, n byte) error {
+		row, err := findRow(v, "receipts", "id", "same")
+		if err != nil {
+			return err
+		}
+		var got bytes.Buffer
+		if err := CopyColumn(v, "receipts", row, "data", &got); err != nil {
+			return err
+		}
+		if !bytes.Equal(got.Bytes(), value(n)) || v.Root().Sequence != uint64(n) {
+			t.Fatalf("lost receipt at sequence %d", n)
+		}
+		return v.Verify()
+	}
+	put(1)
+	if err := w.Read(ctx, func(v *paged.View) error {
+		for n := byte(2); n <= 24; n++ {
+			put(n)
+		}
+		return check(v, 1)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	w = open()
+	if err := w.Read(ctx, func(v *paged.View) error { return check(v, 24) }); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", sqliteDSN(filepath.Join(dir, "projection.db"), "mode=ro"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var roots, garbage int
+	if err := db.QueryRow(`SELECT (SELECT count(*) FROM generations),
+		(SELECT count(*) FROM objects WHERE NOT EXISTS (SELECT 1 FROM facts WHERE object=objects.id))`).Scan(&roots, &garbage); err != nil {
+		t.Fatal(err)
+	}
+	if roots != 1 || garbage != 0 {
+		t.Fatalf("retired roots or objects after restart: %d %d", roots, garbage)
+	}
+	for n := byte(25); n <= 48; n++ {
+		put(n)
+	}
+	if err := w.Read(ctx, func(v *paged.View) error { return check(v, 48) }); err != nil {
+		t.Fatal(err)
+	}
+}

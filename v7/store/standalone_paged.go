@@ -109,6 +109,9 @@ func OpenPagedStandalone(ctx context.Context, dir string, limits paged.Limits, s
 	if err != nil {
 		return nil, err
 	}
+	if err := s.Collect(ctx); err != nil {
+		return nil, errors.Join(err, s.Close())
+	}
 	return &PagedStandalone{data: s}, nil
 }
 
@@ -126,6 +129,11 @@ type PagedTx struct {
 // Mutations, high-water marks and ordered changes switch together. The
 // same writer operates on a private replica batch during rehearsal.
 func (s *PagedStandalone) Write(ctx context.Context, at int64, fn func(*PagedTx) error) error {
+	// Reclaim before cloning, including abandoned staging from a failed
+	// write. A cleanup error can never obscure a successful commit.
+	if err := s.data.Collect(ctx); err != nil {
+		return err
+	}
 	return updatePaged(ctx, s.data, at, fn)
 }
 

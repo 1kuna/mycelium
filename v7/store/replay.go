@@ -13,38 +13,25 @@ import (
 // Read a pre-budget inline BLOB or the ordered parts through one pinned
 // SQLite snapshot. A retired row can still exist while being reclaimed.
 type journalReader struct {
-	ctx    context.Context
-	tx     *sql.Tx
-	seq    uint64
-	inline int64
-	part   int64
-	buf    []byte
+	ctx  context.Context
+	tx   *sql.Tx
+	seq  uint64
+	part int64
+	buf  []byte
 }
 
 func (r *journalReader) Read(p []byte) (int, error) {
 	if len(r.buf) == 0 {
-		if r.inline > 0 {
-			if r.part >= r.inline {
-				return 0, io.EOF
-			}
-			if err := r.tx.QueryRowContext(r.ctx, "SELECT substr(batch,?,65536) FROM migration_journal WHERE seq=?", r.part+1, r.seq).Scan(&r.buf); err != nil {
-				return 0, err
-			}
-			r.part += int64(len(r.buf))
-		} else {
-			var size int64
-			err := r.tx.QueryRowContext(r.ctx, "SELECT part,length(batch),substr(batch,1,?) FROM migration_parts WHERE seq=? AND part>? ORDER BY part LIMIT 1", journalPartBytes, r.seq, r.part).Scan(&r.part, &size, &r.buf)
-			if errors.Is(err, sql.ErrNoRows) {
-				return 0, io.EOF
-			}
-			if err != nil {
-				return 0, err
-			}
-			if size != int64(len(r.buf)) {
-				return 0, errJournalRecord
-			}
+		var size int64
+		err := r.tx.QueryRowContext(r.ctx, `SELECT part,length(batch),CASE WHEN length(batch)<=? THEN batch END
+			FROM migration_parts WHERE seq=? AND part>? ORDER BY part LIMIT 1`, journalPartBytes, r.seq, r.part).Scan(&r.part, &size, &r.buf)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, io.EOF
 		}
-		if len(r.buf) == 0 {
+		if err != nil {
+			return 0, err
+		}
+		if size != int64(len(r.buf)) || size == 0 {
 			return 0, errJournalRecord
 		}
 	}
@@ -57,7 +44,6 @@ var errJournalRecord = errors.New("store: invalid migration journal record")
 
 func (d *DB) readJournal(ctx context.Context, id string, seq uint64, fn func(io.Reader) error) error {
 	err := d.Read(func(t *Tx) error {
-		r := journalReader{ctx: ctx, tx: t.tx, seq: seq}
 		var size sql.NullInt64
 		err := t.tx.QueryRowContext(ctx, `SELECT length(batch) FROM migration_pins
 			LEFT JOIN migration_journal ON seq=? AND seq>(SELECT applied FROM migration_pins WHERE id='')
@@ -71,11 +57,10 @@ func (d *DB) readJournal(ctx context.Context, id string, seq uint64, fn func(io.
 		if !size.Valid {
 			return sql.ErrNoRows
 		}
-		r.inline = size.Int64
-		if r.inline == 0 {
-			r.part = -2
+		if size.Int64 > 0 {
+			return readBlob(ctx, t.tx, "migration_journal", "batch", int64(seq), size.Int64, fn)
 		}
-		return fn(&r)
+		return fn(&journalReader{ctx: ctx, tx: t.tx, seq: seq, part: -2})
 	})
 	if err != nil {
 		return fmt.Errorf("store: journal sequence %d: %w", seq, err)

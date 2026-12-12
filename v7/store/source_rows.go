@@ -50,32 +50,6 @@ func sourceColumns(table string) []string {
 
 type visitColumn func(table string, row int64, col int, class string, bits uint64, size int64, data io.Reader) error
 
-// Read byte ranges, never character offsets. TEXT may include embedded
-// zeroes and sequences that would not survive a JSON round trip.
-type cellReader struct {
-	ctx                    context.Context
-	tx                     *sql.Tx
-	query                  string
-	row, offset, remaining int64
-}
-
-func (r *cellReader) Read(p []byte) (int, error) {
-	if r.remaining == 0 {
-		return 0, io.EOF
-	}
-	n := min(int64(len(p)), r.remaining, paged.PageSize)
-	var part []byte
-	if err := r.tx.QueryRowContext(r.ctx, r.query, r.offset+1, n, r.row).Scan(&part); err != nil {
-		return 0, err
-	}
-	if int64(len(part)) != n {
-		return 0, io.ErrUnexpectedEOF
-	}
-	r.offset += n
-	r.remaining -= n
-	return copy(p, part), nil
-}
-
 func (sum *rowChecksum) scan(ctx context.Context, tx *sql.Tx, ordered hash.Hash, visit visitColumn, table, query string, args ...any) error {
 	names := sourceColumns(table)
 	if names == nil {
@@ -122,24 +96,31 @@ func (sum *rowChecksum) scan(ctx context.Context, tx *sql.Tx, ordered hash.Hash,
 		h.Write([]byte(table + "\x00"))
 		for i, c := range values {
 			size := int64(len(c.Bytes))
-			var data io.Reader = bytes.NewReader(c.Bytes)
 			if sizes[i] > 0 {
 				c.Class = classes[i]
 				size = sizes[i]
-				data = &cellReader{ctx: ctx, tx: tx, row: row, remaining: size, query: "SELECT substr(CAST(" + names[i] + " AS BLOB),?,?) FROM " + table + " WHERE rowid=?"}
 			}
 			h.Write([]byte(c.Class))
 			binary.LittleEndian.PutUint64(buf[:8], c.Bits)
 			binary.LittleEndian.PutUint64(buf[8:], uint64(size))
 			h.Write(buf[:])
-			if visit == nil {
+			consume := func(data io.Reader) error {
+				if visit != nil {
+					return visit(table, row, i, c.Class, c.Bits, size, io.TeeReader(data, h))
+				}
 				if sizes[i] > 0 && scratch == nil {
 					scratch = make([]byte, paged.PageSize)
 				}
 				if n, err := io.CopyBuffer(h, data, scratch); err != nil || n != size {
 					return errors.Join(err, io.ErrUnexpectedEOF)
 				}
-			} else if err := visit(table, row, i, c.Class, c.Bits, size, io.TeeReader(data, h)); err != nil {
+				return nil
+			}
+			if sizes[i] > 0 {
+				if err := readBlob(ctx, tx, table, names[i], row, size, consume); err != nil {
+					return err
+				}
+			} else if err := consume(bytes.NewReader(c.Bytes)); err != nil {
 				return err
 			}
 		}

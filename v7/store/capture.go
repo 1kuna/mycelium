@@ -19,6 +19,7 @@ type journalCapture struct {
 	seq              uint64
 	changed          bool
 	changes          int64
+	notify           *[]Change // only explicit whole-commit subscribers
 	left, written    int64
 	payload, effects hash.Hash
 	out              *bufio.Writer
@@ -75,6 +76,12 @@ func (c *journalCapture) Write(p []byte) (int, error) {
 }
 
 func (c *journalCapture) add(e effect) error {
+	// The INSERT already returned this exact row. Reuse its owned bytes
+	// for legacy subscribers without a second pass over the change log.
+	if c.notify != nil && e.Table == "changes" && !e.Delete {
+		v := e.Values
+		*c.notify = append(*c.notify, Change{Table: string(v[3].Bytes), ID: string(v[4].Bytes), Op: string(v[5].Bytes), Data: v[6].Bytes})
+	}
 	first := !c.changed
 	c.changed = true
 	if c.left < 0 {

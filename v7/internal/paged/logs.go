@@ -25,6 +25,7 @@ func (s *Store) Logs(barrier Barrier) http.Handler {
 		after, err := cursor(r)
 		if err != nil {
 			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Myce-Error-Code", "job_logs_invalid_cursor")
 			w.WriteHeader(http.StatusBadRequest)
 			io.WriteString(w, `{"code":"job_logs_invalid_cursor","error":"log cursor must be a nonnegative integer"}`+"\n")
 			return
@@ -92,6 +93,7 @@ func cursor(r *http.Request) (uint64, error) {
 
 func unavailable(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Myce-Error-Code", "status_unavailable")
 	w.WriteHeader(http.StatusServiceUnavailable)
 	io.WriteString(w, `{"code":"status_unavailable","error":"queue status could not be read"}`+"\n")
 }
