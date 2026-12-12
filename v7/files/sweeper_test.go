@@ -16,12 +16,12 @@ func TestCopyAdmissionsReserveSharedVolumeHeadroom(t *testing.T) {
 	s := NewSweeper()
 	s.(*sweeper).disk = func(string) (uint64, uint64, error) { return 46 * gib, 1000 * gib, nil }
 	var wg sync.WaitGroup
-	admitted := make(chan func(), 2)
+	admitted := make(chan contract.DiskReservation, 2)
 	for range 2 {
 		wg.Go(func() {
-			unreserve, err := s.Reserve(t.Context(), volume, 4*gib)
+			reservation, err := s.Reserve(t.Context(), volume, 4*gib)
 			if err == nil {
-				admitted <- unreserve
+				admitted <- reservation
 			} else if !errors.Is(err, ErrNoRoom) {
 				t.Errorf("unexpected admission error: %v", err)
 			}
@@ -34,12 +34,47 @@ func TestCopyAdmissionsReserveSharedVolumeHeadroom(t *testing.T) {
 	if err := s.Need(t.Context(), volume, 3*gib); !errors.Is(err, ErrNoRoom) {
 		t.Fatalf("non-copy demand ignored the reservation: %v", err)
 	}
-	(<-admitted)()
-	unreserve, err := s.Reserve(t.Context(), volume, 4*gib)
+	(<-admitted).Release()
+	reservation, err := s.Reserve(t.Context(), volume, 4*gib)
 	if err != nil {
 		t.Fatal(err)
 	}
-	unreserve()
+	reservation.Release()
+}
+
+func TestReservationCreditsPreallocatedBytes(t *testing.T) {
+	volume := t.TempDir()
+	s := NewSweeper().(*sweeper)
+	free := uint64(48 * gib)
+	s.disk = func(string) (uint64, uint64, error) { return free, 1000 * gib, nil }
+	build, err := s.Reserve(t.Context(), volume, 4*gib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer build.Release()
+
+	free -= 2 * gib
+	build.AccountAllocated(2 * gib)
+	build.AccountAllocated(2 * gib) // reports are cumulative
+	copy, err := s.Reserve(t.Context(), volume, 2*gib)
+	if err != nil {
+		t.Fatalf("preallocated staging was double counted: %v", err)
+	}
+	defer copy.Release()
+	if err := s.Need(t.Context(), volume, 3*gib); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("pending writes should still hold 4 GiB: %v", err)
+	}
+
+	build.Release()
+	build.AccountAllocated(0)
+	build.Release()
+	if err := s.Need(t.Context(), volume, 5*gib); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("releasing the build should leave the copy's hold: %v", err)
+	}
+	copy.Release()
+	if err := s.Need(t.Context(), volume, 6*gib); err != nil {
+		t.Fatalf("releasing both holds should leave all 6 GiB of free headroom: %v", err)
+	}
 }
 
 // shelf is an Evictable whose removals free bytes on a fake disk.

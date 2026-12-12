@@ -53,19 +53,41 @@ func (s *sweeper) Need(ctx context.Context, volume string, bytes uint64) error {
 	return err
 }
 
-func (s *sweeper) Reserve(ctx context.Context, volume string, bytes uint64) (func(), error) {
+func (s *sweeper) Reserve(ctx context.Context, volume string, bytes uint64) (contract.DiskReservation, error) {
 	dev, err := s.sweep(ctx, volume, fitsAboveFloor(bytes), true, bytes)
 	if err != nil {
 		return nil, err
 	}
-	return sync.OnceFunc(func() {
-		s.spaceMu.Lock()
-		defer s.spaceMu.Unlock()
-		s.reserved[dev] -= bytes
-		if s.reserved[dev] == 0 {
-			delete(s.reserved, dev)
-		}
-	}), nil
+	return &diskReservation{sweep: s, device: dev, total: bytes, remaining: bytes}, nil
+}
+
+type diskReservation struct {
+	sweep     *sweeper
+	device    uint64
+	total     uint64
+	remaining uint64 // guarded by sweep.spaceMu
+}
+
+func (r *diskReservation) AccountAllocated(bytes uint64) {
+	r.reduce(r.total - min(r.total, bytes))
+}
+
+func (r *diskReservation) Release() {
+	r.reduce(0)
+}
+
+func (r *diskReservation) reduce(remaining uint64) {
+	s := r.sweep
+	s.spaceMu.Lock()
+	defer s.spaceMu.Unlock()
+	if remaining >= r.remaining {
+		return
+	}
+	s.reserved[r.device] -= r.remaining - remaining
+	r.remaining = remaining
+	if s.reserved[r.device] == 0 {
+		delete(s.reserved, r.device)
+	}
 }
 
 func fitsAboveFloor(bytes uint64) func(free, total uint64) bool {

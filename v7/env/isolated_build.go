@@ -296,14 +296,15 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	}
 	measured := c.measuredBytes(r.Key)
 	staging := min(c.stagingBytes, r.IsolatedStagingBytes(measured))
+	var reservation contract.DiskReservation
 	if c.sweep != nil {
-		release, err := c.sweep.Reserve(ctx, c.root, 2*staging)
+		reservation, err = c.sweep.Reserve(ctx, c.root, 2*staging)
 		if err != nil {
 			return marker{}, err
 		}
 		// Release after staging cleanup. Any backing file left for recovery
 		// already occupies disk and the installer cannot write outside it.
-		defer release()
+		defer reservation.Release()
 	}
 	installer, err := c.isolatedUV(ctx)
 	if err != nil {
@@ -329,6 +330,11 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			return marker{}, err
 		}
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
+	}
+	if reservation != nil {
+		// The backing file is fully allocated and now reflected in free
+		// space. Keep the publication budget reserved through cleanup.
+		reservation.AccountAllocated(staging)
 	}
 	// Grant only a child of the mounted filesystem. Its writable path
 	// ceases to exist if the mount goes away.

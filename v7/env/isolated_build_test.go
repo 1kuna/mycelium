@@ -207,12 +207,12 @@ type buildAdmission struct {
 
 func (*buildAdmission) Register(contract.Evictable) {}
 
-func (s *buildAdmission) Reserve(_ context.Context, _ string, want uint64) (func(), error) {
+func (s *buildAdmission) Reserve(_ context.Context, _ string, want uint64) (contract.DiskReservation, error) {
 	if s.first == 0 {
 		s.first = want
 	}
 	s.want = want
-	return func() {}, s.err
+	return fakeDiskReservation{}, s.err
 }
 
 func TestColdIsolatedImageReservesStagingRoom(t *testing.T) {

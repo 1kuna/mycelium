@@ -452,7 +452,7 @@ func TestIsolatedBuildHoldsDiskHeadroomDuringInstaller(t *testing.T) {
 	r = r.SelectImage()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	var probeErr error
+	var probeErr, fitsErr error
 	var competing uint64
 	_, err := c.buildIsolated(ctx, contract.EnvRequest{Recipe: r, BuildRunning: func(running bool) {
 		if !running {
@@ -464,12 +464,16 @@ func TestIsolatedBuildHoldsDiskHeadroomDuringInstaller(t *testing.T) {
 			probeErr = err
 			return
 		}
-		const spare = 256 << 20
-		if free <= files.Floor(total)+spare {
+		staging := r.IsolatedStagingBytes(0)
+		if free <= files.Floor(total)+3*staging/2 {
 			probeErr = fmt.Errorf("fixture lacks headroom after mount: %d bytes free", free)
 			return
 		}
-		competing = free - files.Floor(total) - spare
+		aboveFloor := free - files.Floor(total)
+		// The backing file has already been charged to free space. Leave
+		// enough for the pending copy and confirm another write fits.
+		fitsErr = sweep.Need(t.Context(), root, aboveFloor-3*staging/2)
+		competing = aboveFloor - staging/2
 		probeErr = sweep.Need(t.Context(), root, competing)
 	}}, io.Discard)
 	if !errors.Is(err, context.Canceled) {
@@ -477,6 +481,9 @@ func TestIsolatedBuildHoldsDiskHeadroomDuringInstaller(t *testing.T) {
 	}
 	if !errors.Is(probeErr, files.ErrNoRoom) {
 		t.Fatalf("competing %d-byte admission should have been refused during staging: %v", competing, probeErr)
+	}
+	if fitsErr != nil {
+		t.Fatalf("competing admission with room for the pending copy was refused: %v", fitsErr)
 	}
 	if err := sweep.Need(t.Context(), root, competing); err != nil {
 		t.Fatalf("canceled build did not release the headroom: %v", err)

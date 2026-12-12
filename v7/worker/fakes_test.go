@@ -424,11 +424,15 @@ func (fakeSweeper) Register(contract.Evictable)                {}
 func (fakeSweeper) Need(context.Context, string, uint64) error { return nil }
 func (fakeSweeper) SetNeeded(map[string]string)                {}
 func (fakeSweeper) Trim(context.Context, string, bool) error   { return nil }
-func (fakeSweeper) Reserve(context.Context, string, uint64) (func(), error) {
-	return func() {}, nil
+func (fakeSweeper) Reserve(context.Context, string, uint64) (contract.DiskReservation, error) {
+	return fakeDiskReservation{}, nil
 }
 
 type fakeSweeper struct{}
+type fakeDiskReservation struct{}
+
+func (fakeDiskReservation) AccountAllocated(uint64) {}
+func (fakeDiskReservation) Release()                {}
 
 // stalledEnvs and stalledStager hold the launch in their phase until the
 // worker process ends, signalling entered first.
