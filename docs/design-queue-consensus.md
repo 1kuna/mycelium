@@ -174,15 +174,25 @@ expand escaping, defaults and derived recipes. Direct callers supply a
 length-delimited input under the same limits before any expansion.
 Streamed uploads contribute only their metadata request.
 
-For internal events count only new input, such as a delivery outcome
-or a confirmed unlink of a specific generation. A sweep computes its
-candidates locally from a cutoff and committed holds. A plan, timer or
-prune can use zero body bytes. Selected state, generated rows, outcomes
-and planner output never count toward R. A new route must fit this
-grammar. Splitting an operation into proposals to evade the bound would
-break atomicity. Empty term barriers have no body. Apply the same rule
-to activation, version and membership records. Count only the requested
-change and derive the resulting configuration from the base.
+Measure internal events **at their origin**, before any helper reads the
+queue or builds an argument. Give each producer a typed command. R counts
+only new external bytes. Use fixed slots for a cutoff, an existing row's
+ordinal and generation, or a success bit. Plans, sweeps and prunes derive
+their targets from the base. Empty term barriers have no body. Activation,
+version and membership commands carry only the requested change. Never
+charge selected state, generated rows, receipts or planner output to R,
+or split an atomic operation across proposals.
+
+For example, [health delivery](../v7/api/deliver.go) currently passes the
+entire health map through `SetSetting`. Instead a timer reconciles alerts
+from the committed view and records pending deliveries with stable IDs.
+Only the leader runs the hook. One `HealthResult` carries the delivery
+ordinal, revision, phase, attempt and success bit in the descriptor
+(R = 0). Apply once against that obligation, deriving removal, retry count
+and next due time locally. Ignore stale results, including a close that
+crossed a reopen. Import existing pending records and preserve delivery
+IDs. Reserve generic setting writes for values supplied by the original
+caller. Check this rule at producers as well as at the authority methods.
 
 | Encoded component | Maximum |
 | --- | --- |
@@ -214,13 +224,15 @@ retry flag. Equal digests alone never authorize substituting stored bytes.
 
 Run one versioned function of the committed base, input and leader choices.
 The leader runs it privately before proposing. Put a digest of the
-ordered typed effects in the descriptor. Hash each new immutable value
-once and each reference in order, including deletes, counters, receipts,
-replay inputs, events and outbox writes. Every member, including
-the leader, verifies that digest during apply before committing. A mismatch
-rolls back and withdraws the member. Recovery requires verified state and
-a compatible executor. A digest detects a bad implementation after ordering,
-so prove agreement before allowing a version to propose.
+ordered typed effects and the resulting logical root in the descriptor.
+Compute the root incrementally over canonical pages. Hash each new
+immutable value once and each reference in order, including deletes,
+counters, receipts, replay inputs, events and outbox writes.
+Require a voting majority to
+independently compute and durably stage matching results **before
+proposal**. Every member verifies its result before publication. This
+costs a preparation round and local disk space. It leaves a verified
+result on a survivor even if the proposer dies before publishing.
 
 - **External facts.** The leader chooses the UTC instants, one random seed,
   the accepted generation and verification verdict. Derive IDs by purpose
@@ -240,6 +252,16 @@ so prove agreement before allowing a version to propose.
   numbers explicitly. Pin decoders, defaults, variant compiler, policy and
   numeric rules to the command version. Use ordered reductions, binary64
   rounding at each operation, portable math functions and checked conversions.
+- **Term readiness.** After the empty term barrier applies, restore the
+  fences, confirm leadership and make reconciliation available. Sample
+  `openedAt` once at that instant. Put it and the originating term in
+  every command descriptor for that term. The first such command installs
+  the pair atomically with its effects. Later commands in the term must
+  agree. Snapshot it. A term with only a barrier needs no timestamp.
+  Use that pair and the command clock for [silence](../v7/core/plan.go),
+  [leave](../v7/core/control.go), loss and rebind. Never substitute
+  follower startup, election or replay time. Replaying an earlier term
+  finishes before the successor takes its own readiness sample.
 - **Planning.** The leader alone decides when to run a pass. Commit each
   check-in's relevant sample, first arrival, retry status, readiness and
   inventory with its round. Keep term-scoped replay state for measured
@@ -266,11 +288,25 @@ so prove agreement before allowing a version to propose.
   newly retired binding and derive acknowledgements from the round.
   Duplicate receipts replay reconciliation alone.
 
-The version includes all state that can affect a later decision. Pin
-configuration at the seal or change it through ordered commands. Negotiate
-support before changing versions and retain every decoder needed by
-retained logs and snapshots. A member missing required support stays out
-of service. Keep the authority completeness gate through the transition.
+Pin configuration at the seal or change it through ordered commands.
+Negotiate support before changing versions. Ship the exact historical
+executors, including planners, numeric rules and decoders, until no log,
+prepared generation, snapshot or supported recovery path needs them.
+Refuse an incompatible upgrade or enrollment. Keep the authority
+completeness gate through the transition.
+
+Version retry identity separately. Save the canonicalizer version with
+each receipt and round fence, including snapshots and sealed exports.
+Look up the stable operation or machine, session and round under the
+writer **before** choosing a schema. On a hit, decode the original wire
+bytes with the saved version's field set, defaults and encoding rules.
+For check-ins retain [additive decoding](../v7/api/handler.go) and
+[exclude the retry flag](../v7/core/leader_worker.go). A field ignored
+by the accepting release stays ignored on that retry. A changed known
+field still conflicts. Stamp existing unversioned receipts with the
+source version. Keep the canonicalizer until retirement even across log
+compaction. Persist the frozen wire inventory through worker handoff
+and forwarding. A new round uses the negotiated current version.
 
 #### Bound capture and apply on each member
 
@@ -315,12 +351,10 @@ the load and recovery gates.
   stream launch data and receipt projections.
 - Write immutable pages under a private generation in bounded SQLite
   transactions. Read through a versioned root so readers can pin values
-  without pinning the WAL for a long scan. One final transaction publishes
-  every changed row by switching the root together with the receipt, event
-  cursor, queue sequence and applied position. A crash exposes either
-  complete root. Discard unreachable pages after recovery. Dry runs can
-  use the same private workspace and discard it before proposal.
-- Spill before exhausting a pool. During the dry run compute a conservative
+  without pinning the WAL for a long scan. Charge private pages, indexes,
+  continuations and retained input to the same disk reservation through
+  publication or safe reclamation.
+- Spill before exhausting a pool. During preparation compute a conservative
   bound on scratch and changed pages using the version's page sizes and
   write counts. Assume no local deduplication. Include the bound as a
   fixed-width field. Each member reserves space for its layout before
@@ -331,6 +365,35 @@ the load and recovery gates.
   and resumes from its last atomic position.
   Demonstrate maximum valid inputs under the configured budgets before
   activation. A late size check or a Go heap target alone cannot do this.
+
+#### Resume a private transaction
+
+Use the same interruptible executor for preparation and committed replay.
+Identify its workspace by cluster, base index, term and logical root,
+next index, entry term, executor version and exact command identity.
+Pin the immutable base and input. Traverse a cancellation with a paged
+frontier and visited index. Each step consumes a bounded range of edges,
+even for one parent with millions of dependents.
+
+Give each step a fixed budget of versioned executor operations and at
+most 64 logical page touches of 64 KiB each. Count the same work on a
+cache or deduplication hit. Charge comparisons, parsing, hashing,
+allocation, index walks, sorting and planner loops. Break work into
+resumable primitives. Forbid unbounded SQL scans, recursive calls or
+whole-value operations. Qualify the step including sync below the local stall
+deadline. In one durable transaction store its private pages, next input
+and index cursors, frontier, intermediate planner state, output root,
+rolling digest state and monotonically increasing work count. Large
+continuations are themselves paged. Count only completed work.
+
+On restart verify the binding and checkpoint, then resume at the next
+step. An interrupted step repeats at most one budget. A role change
+cannot discard committed progress. At completion seal the private root
+with the ordered-effects digest and total work. A matching seal reduces
+committed apply to a bounded root check and one transaction switching
+the root, receipt, event cursor, queue sequence and applied position.
+Only then publish in memory, wake subscribers and allow external effects.
+Readers see one complete root even across power loss.
 
 ### Commit path
 
@@ -343,9 +406,9 @@ the load and recovery gates.
    and writer, then enter the writer and recheck revisions, custody,
    file generation and plan inputs. Discard stale work. Run the private
    transaction with read-your-writes semantics off the Raft owner and
-   outside `q.mu`. Close it and recheck the term, base and volatile fences
-   before proposing. Only the input and fixed descriptor survive preparation.
-2. **Order.** Submit one command for the prepared term and base sequence.
+   outside `q.mu`. Seal its result and [validate it on peers](#verify-before-ordering).
+2. **Order.** Recheck the term, base, exact next index and volatile fences
+   after preparation. Submit one command for that term and base sequence.
    Reject a term change at proposal. Keep one decision in flight until its
    fate is known or leadership ends. Release `q.mu` before persistence,
    network or quorum waits. The Raft loop and apply path must never need
@@ -367,11 +430,12 @@ the load and recovery gates.
    index. On restart load the applied configuration and index from the
    same generation, including both voter sets during a swap. Replay only
    the committed suffix. A gap, wrong base or invalid format stops service
-   on that member. Publish the
-   matching memory state under `q.mu`, then wake readers and report apply.
+   on that member. Publish the matching memory state under `q.mu`, then
+   wake readers and report apply.
    Readers must see matching SQLite and memory versions or retry.
 5. **Reply.** Match the applied operation and digest to the caller. On
-   leadership loss, drop unproposed work and suppress pending directives.
+   leadership loss, cancel admission, retain confirmed roots and suppress
+   pending directives.
    A timeout can mean the proposal committed. Check the receipt inside
    the writer before retrying and reject a different digest for the same
    ID. Preserve submission keys, cancellation tombstones and conflict
@@ -380,6 +444,36 @@ the load and recovery gates.
    ambiguous outcomes to callers that supplied no replay identity.
    Dispatch webhooks from committed obligations with stable delivery IDs
    and the existing at-least-once semantics.
+
+### Verify before ordering
+
+Reserve the next log position after the applied tip. Serialize membership
+changes with this reservation. Stage the descriptor and chunks over the
+Raft bulk lane. Each validator checks the same applied base and executes
+privately. Its authenticated confirmation binds the exact reservation,
+input, leader choices, result digest, logical root and step count to a
+synced private generation. Use descriptor slots for both root digests
+and the count. Keep confirmations local to the leader. Require the
+leader and enough matching voters for a majority of each active
+configuration before `Propose`. A dissenting executor cannot
+confirm. Without agreement the command never enters the log.
+
+This confirmation grants no vote, Raft match, commit or authority to act.
+Use the already staged transfer for the actual append, by its unique
+immutable handle on the same connection. Revalidate its binding and
+resend missing bytes on reconnect. Only Raft orders the descriptor and
+only durable append responses count for commitment. A lagging member can
+store a complete log entry and verify its effects later.
+
+Keep each confirmed root even if the validator missed the append, lost
+its connection or changed terms. Resolve it against the **committed**
+position. Publish on an exact match, release on a committed conflict
+or after installing a verified snapshot covering that position. Never
+expire it by age. If preparation fails or a final fence changes, resolve
+the position with an empty entry before retrying or step down. The
+next leader's barrier resolves an abandoned reservation. A member may
+confirm only one candidate per position and term. Charge unresolved
+pins before admission. No new preparation precedes the term barrier.
 
 ### One complete entry per decision
 
@@ -406,8 +500,8 @@ whose body is incomplete. No independent file service participates.
    disks, including both majorities during a swap.
 3. On restart verify the prefix from the last installed snapshot through
    the log tip before voting or serving. A missing or corrupt referenced
-   segment fences the member for repair. Reclaim unreferenced staging
-   after crash recovery. Pin segments through pending appends, apply and
+   segment fences the member for repair. Recover preparation pins before
+   reclaiming staging. Pin segments through pending appends, apply and
    active sends. Retire a conflicting tail after durable replacement, and
    compact a committed prefix only after verified local snapshot coverage.
    Time out slow readers and resume them from a snapshot.
@@ -427,9 +521,10 @@ with independent, mutually authenticated connections per peer and lane.
   redundant context-free heartbeats of the same term. Preserve distinct
   read barriers. Cap control frames at 4 KiB and validate message type,
   sender and length before admitting them to the reserved queue.
-- **Bulk** carries ordered appends with their bodies, full-size recovery
-  probes and snapshot blocks. Give appends precedence over snapshot
-  catch-up. Keep one active transfer per peer and direction. Queue a
+- **Bulk** carries preparation and its confirmations, ordered appends
+  with their bodies, full-size recovery probes and snapshot blocks.
+  Give appends precedence over new preparation and snapshot catch-up.
+  Keep one active transfer per peer and direction. Queue a
   pinned cursor and stream on receiver credits. Keep same-term append
   probes behind their pending body. A higher term cancels stale traffic
   immediately. Recheck control between fragments. Throttle bulk below
@@ -441,7 +536,7 @@ with independent, mutually authenticated connections per peer and lane.
   middle frame. Bound dial, progress, whole transfer and reconnect times.
   Disconnect both lanes and invalidate queued work on withdrawal.
   Isolate per-peer disk work too. Timing out a learner's transfer releases
-  its pins without withdrawing a healthy leader.
+  its send pins without withdrawing a healthy leader.
 
 Move preparation, bulk I/O and apply off the [driver](../v7/shared/driver.go)
 owner. Use the [3.6 asynchronous storage protocol](https://github.com/etcd-io/raft/blob/v3.6.0/raft.go#L147-L188)
@@ -485,6 +580,27 @@ taking a fresh snapshot if history was pruned. Followers and learners
 serve only explicitly stale local diagnostics with their applied position.
 They forward current requests or return retryable unavailability.
 
+### Stream through the API boundary
+
+Use a cursor and a bounded byte sink all the way from the pinned root
+through the authority, forwarder and HTTP encoder. Charge their buffers
+and concurrent streams to the response pool. Reserve check-in space
+before admitting bulk readers. Keep the existing wire format, including
+the empty array. For example, [logs](../v7/core/read.go) can return 1,000
+rows of 1 MiB each. Replace the slice on this path with an ordered scan
+after the requested sequence. Escape and flush JSON in fragments of at
+most 64 KiB, even within one string. A whole-row decoder or a buffered
+[HTTP reply](../v7/api/routes.go) would defeat the bound.
+
+Apply the same rule to jobs, history, status, events, receipts, delivery
+bodies and client forwarding, including error paths. Provide streaming
+consumers for the CLI, SDK and internal callers. Keep collecting helpers
+out of the voter. Cap stream lifetime and pinned bytes, propagate
+cancellation and release the root on disconnect. On a partial write
+abort the stream. Resume after the last complete record with a fresh
+barrier, respecting event sequence and ordinal. A partial record or a
+partial reconciliation receipt grants no authority.
+
 ### Completing a read after step-down
 
 The quorum confirms leadership after the read begins. The returned index
@@ -508,6 +624,57 @@ Keep [v7 custody](v7/custody-model.md) and the two existing decisions.
    A resend carries the same `AttemptRef` to the same custodian or its
    reconciled successor on that machine. A peer needs a new attempt.
 
+### Pre-stage launch data before the authorizing round
+
+The [worker](../v7/worker/worker.go) allows one period for a check-in.
+A 32 MiB manifest needs at least 2.68 s at 100 Mbit/s. Give shared-mode
+workers a negotiated 64 KiB serialized control limit **each way**,
+including framing, and reserve bandwidth for the one-second busy period.
+Keep the existing sample freshness and start deadlines.
+
+1. While the grant is unsent, advertise a versioned immutable launch
+   description by fixed-size handle, length and digest. Derive it from
+   the committed grant, variant, dependencies, checkpoint and input
+   generations. Stream large fields, including recipes and manifests,
+   in the background on a separately throttled connection. Verify pages
+   into a pinned local file, resume interrupted downloads and keep
+   checking in. Page through it during launch and recovery. Downloading
+   metadata confers no custody, permission to execute or right to report
+   an attempt. A withdrawn grant can discard its cache.
+2. In a later **fresh** round report the exact staged version. Recheck
+   the grant, cancellation, stop, deadline, variant, input generations,
+   checkpoint, room, sample, session and ledger in normal admission.
+   Leave missing material unsent, refresh changed versions and withdraw
+   invalid grants. Recompute volatile scalars such as the start cutoff
+   at admission. Commit the exact authorized set and offer fences before
+   replying. Use fixed-width ordinals into the verified staged set for
+   multiple grants. Budget the largest possible simultaneous grants and
+   urgent stops at machine admission. Never truncate a set to fit.
+3. The bounded reply binds each start to the staged version, attempt and
+   current round. Check the local pin and freshness before journaling.
+   No fetch or authorization round trip remains between receipt and the
+   launch journal. Missing, stale or mismatched material cannot launch.
+   After a lost reply, revalidate and resend the same offer only on a
+   fresh round. Preserve custody until exact reconciliation.
+
+Apply the control limit to the **whole** exchange. Give bulky worker
+reports such as inventory updates, cache lists and checkpoint details
+their own immutable versions. Commit a version through Raft in advance,
+charging all its original bytes to that upload's R. It grants no contact,
+release or placement authority. Keep using check-ins during transfer,
+flag incomplete evidence and withhold starts until ready. A fresh round
+names committed versions and supplies the current sample and complete
+attempt inventory by reference plus bounded changes. Only this transaction
+can reconcile them. An incomplete inventory cannot prove omission.
+Fetch bulky cache policy, tool lists, recipes and receipt details by
+version outside the heartbeat.
+Retain holds and release records until complete matching evidence arrives.
+Use bounded handles for long identities and reserve space for the full
+fresh sample, custody changes and control actions. Qualify each supported
+inventory and maximum active set against both byte and time limits,
+including preparation, commit, publication and local journal access.
+Require these capabilities before granting work.
+
 ### Fence every check-in round
 
 Each session sends one inventory at a time with an increasing round.
@@ -525,7 +692,7 @@ interpreting an omission, updating contact or releasing anything.
 | Incoming round | Decision |
 | --- | --- |
 | Older | Reject as stale. |
-| Equal | Reject a different digest. For identical bytes return the stored reconciliation receipt only. Never reconcile twice or replay action directives. The worker takes a fresh inventory for its next round. |
+| Equal | Compare under the receipt's original canonicalizer. Reject a changed digest. On a match return the stored reconciliation receipt only. Never reconcile twice or replay action directives. The worker takes a fresh inventory for its next round. |
 | Newer | Reconcile once. Commit the round, digest, receipt and all resulting custody changes together before replying. **Every start-bearing reply, including a resend of an unchanged offer, requires this commit and local apply.** |
 
 Track first arrival for a prospective new round independently of the
@@ -624,19 +791,40 @@ an acknowledged shared upload.
 
 ### Bound the time a stalled leader can hold the queue
 
-An independent watchdog uses monotonic time. Time local preparation,
-persistence, apply and publication while work is outstanding. Include
-queueing and storage worker stalls. Separately, arm a
-**commit deadline** from proposal admission until the commit index reaches
-that proposal, including the new-term barrier and membership changes.
+An independent watchdog uses monotonic time. Time each private step
+including queueing and sync. Only a durable advance of its continuation
+can renew that step timer. A loop rewriting the same cursor cannot.
+Budget the entire preparation, including peer confirmation, from one
+fixed start. Abandon an over-budget candidate before proposal. Time
+persistence and root publication separately, including worker stalls.
+Arm a **commit deadline** from proposal admission until the commit index
+reaches that proposal, including the new-term barrier and membership changes.
 Include peer waits. [Heartbeats can satisfy quorum checks](https://github.com/etcd-io/raft/blob/v3.6.0/raft.go#L1571-L1599)
 even when appends fail. Heartbeats, reads, retries, new requests and
 client timeouts never reset the oldest outstanding deadline. Idle time
 and out-of-band file transfers cannot trip it.
 
 Set finite budgets from the worst healthy loaded pair before activation.
-Require detection plus election, replay and client reconnection to fit
-inside 75 seconds in rehearsal. On either breach, stop serving and close
+For each healthy pair require `F + (N₁ + N₂) × T < 75 s` before proposal.
+F covers detection, election, outstanding bytes to transfer and verify,
+barrier, root switches, reconciliation readiness, reconnect and the first
+new write. T is the qualified upper bound per step including sync.
+N counts all remaining steps on that member through the candidate.
+Budget the full descriptor count until durable progress proves less.
+Round an interrupted step up. A confirmed root leaves only publication.
+Refuse to execute past the agreed count. Require a matching final digest.
+
+Throttle before exceeding the bound. At seed and state growth admission
+reserve capacity for custody and cancellation, including the largest
+reachable cascade in the resulting graph. Include preparation time in
+that check. An oversized seed blocks activation. A slow or missing voter
+puts the group in degraded service. The healthy pair keeps serving.
+Catch up and requalify the returning member before counting it as ready.
+Exercise actual failover at the limit. The 75 s budget governs admission
+and qualification. A healthy replay advances by durable steps even after
+a role change.
+
+On a stall or missed deadline, stop serving and close
 peer traffic, including heartbeats and buffered sends, independently of
 `q.mu`, the Raft loop and disk. Leave the worker running. Discard the
 old leader loop before rejoining from durable state as a follower.
@@ -644,6 +832,40 @@ Suppress campaigns until local storage and replication recover. Only a
 new election can restore leadership. If the remaining pair cannot commit,
 wait for quorum. Expose role, term, outstanding commit age, apply lag,
 local sync latency and handover cause.
+
+### Recover a verified result without the proposer
+
+Suppose A and B sealed an operation, A and C stored its Raft entry and
+A died before announcing commit. B keeps the sealed result even without
+the entry. C can lead Raft, replicate the missing prefix to B and commit
+the term barrier. B publishes only after learning the commit. In a
+separate crash before proposal, the barrier can occupy the reserved
+position instead. B then discards its preparation.
+
+On an effects mismatch, fence service and discard the failed computation.
+Preserve the verified log, any confirmed root and the last good base.
+Retry with the exact historical executor. A member with intact log and
+hard state can still vote, append and relay commit while application is
+fenced. Transfer leadership to the up-to-date verified survivor as soon
+as it has the prefix. Hold membership changes during repair.
+
+Repair from that survivor's checksummed **committed** snapshot. For a
+position already committed locally, stop the recipient's owner and
+replace only its application generation offline. Check cluster, index,
+term, configuration, logical root and digest against the local committed
+prefix. Preserve the log, hard state, identity and preparation pins.
+[Raft ignores snapshots at or below commit](https://github.com/etcd-io/raft/blob/v3.6.0/raft.go#L1857-L1860).
+Restart at the verified applied position and check suffix replay and
+executor agreement before serving or confirming preparations again.
+Keep each verified result or its verified successor through compaction
+and require the same coverage on replacement voters before a swap.
+
+Two survivors rejecting a fresh execution still have at least one
+independently verified durable result, or a covering snapshot, by quorum
+intersection. If neither can verify even that state, preserve the evidence
+and stop for fenced repair. Losing the validating majority's durable
+state exceeds the single-loss model. Never skip an entry, rewrite its
+digest or substitute a newly computed majority result.
 
 ### Rejoin
 
@@ -671,11 +893,11 @@ and feed the journal one effect at a time, before the current `Effects`
 and `changes` slices would grow. Support existing format-1 journal
 records through pin retirement. Use incremental SQLite reads for large
 legacy cells and page the touched-key index during verification.
-Bound retained bytes alongside the 4,096-commit limit. If a transaction
-would exhaust retention, expire affected pins and advance the floor
-atomically with the source write. A seed
-that missed even one sequence must start again. Budget WAL, temporary
-pages and all staged generations separately.
+Retain the journal limits and atomic pin expiry from
+[#3212](https://github.com/1kuna/mycelium/pull/3212). Stream the existing
+multipart format without reassembling the whole batch. A seed that
+missed even one sequence must start again.
+Budget temporary pages and all staged generations alongside the WAL.
 
 Build the paged representation in private staging alongside each seed.
 Track the same base and tail. At the seal verify the original seed against
@@ -685,8 +907,18 @@ Preserve legacy encodings verbatim where reconstruction changes bytes.
 Bind both the source digest and projection version and digest into the
 manifest. Recheck both opened roots before retiring a pin. Publish only
 a complete bound generation. An interrupted conversion can discard its
-own staging and retry from a verified seed. On sealed return, materialize
-and check a current standalone generation by the same inverse projection.
+own staging and retry from a verified seed.
+
+**Return to a paged standalone writer.** A [parent's outputs](../v7/core/attempt.go)
+can include 256 distinct 4 MiB manifests. That exceeds SQLite's default
+1,000,000,000-byte row limit before [JSON encoding](../v7/store/store.go).
+Give the current standalone release a versioned paged generation using
+the same roots, indexes, reader, writer and journal as the replica
+projection. Store parent outputs as indexed piece references. Keep keys,
+history, receipts and subsequent writes paged too. Compare logical values
+as streams. Never require a single SQL cell, row, parameter or Go value
+to hold the aggregate. Keep the legacy opener for existing standalone
+roots and fence older writers from the new format.
 
 1. **Prepare under the single writer.** Ship replayable commands, endpoint
    support, durable launch records and round fencing first. Check
@@ -738,10 +970,14 @@ and check a current standalone generation by the same inverse projection.
    positively fencing all seeds and proving they never served. Treat an
    uncertain activation as live. After activation, repair from the quorum.
    A lossless return to one writer requires a surviving quorum. Quiesce
-   again, commit a terminal seal, fence every shared writer and export the
-   latest applied state and matching files into the current release. Verify
-   that generation before serving. Permanent majority loss can make this
-   impossible. An older backup can lose acknowledged decisions.
+   again. Before the terminal seal, stage the paged standalone generation
+   and files at the final applied root. Open it in isolation with the
+   target release and verify all logical facts and writer capabilities.
+   On failure discard staging and resume the quorum. Bind the terminal
+   seal to that exact verified generation, fence every shared writer,
+   then verify the seal and installed root before serving. An uncertain
+   seal keeps admission closed until resolved. Permanent majority loss
+   can make this impossible. An older backup can lose acknowledged decisions.
 
 ### What the seal covers
 
@@ -772,6 +1008,10 @@ Keep replication disabled through these slices. Extend the existing
 [activation checklist](https://github.com/1kuna/mycelium/issues/1176#issuecomment-7657137504)
 with results for the replacement paths. Earlier tests remain regression
 fixtures. The bounds above are design requirements awaiting measurement.
+Build the new path behind a test constructor. Until the single switch in
+slice 10, run the merged shared path and its regressions on every slice.
+Exercise new commands in isolation and compare their results on the same
+fixtures. Never mix row batches and commands in one Raft history.
 
 1. **Input format and limits.** Cover every mutation in `queueAuthority`,
    startup, maintenance, membership and the file callbacks with a typed
@@ -779,33 +1019,50 @@ fixtures. The bounds above are design requirements awaiting measurement.
    route. Check exact and one-over lengths, integer overflow, forged
    counts, zero bodies, escaped JSON, 1 MiB locks reused across four
    targets and a valid registration padded to 64 MiB through the HTTP
-   handler. Exercise the full 66 MiB envelope with route fields.
-2. **Paged facts and history.** Prove the working limits with concurrent
+   handler. Exercise the full 66 MiB envelope with route fields. Trace R
+   from the initiating event through every helper.
+2. **Paged facts, streams and snapshots.** Implement the local snapshot
+   writer and loader here. Prove the working limits with concurrent
    readers, slow subscribers and values larger than a pool. Force a digest
-   collision with unequal content. Interrupt staging, root switch and
-   reclamation. Verify old snapshots and atomic recovery.
+   collision with unequal content. Interrupt staging, switching roots,
+   snapshot creation and reclamation. Stream 1,000 one-MiB logs through
+   a forwarding member to a slow client. Break mid-string and resume.
+   Check complete bytes, peak memory and release of pins.
 3. **Migration bridge.** Round-trip legacy and new seeds, mixed journal
    encodings, embedded zeroes, row-order ties, empty append tables,
    receipts and history. Exceed byte retention in one transaction.
    Interrupt capture, pin expiry, conversion, binding and export. Require
    equal logical digests, indexed queries and next IDs after restart.
-4. **Deterministic executor.** Inject the executor from core into shared
-   so the store owns the transaction and applied cursor. Replace shared
-   `DB.Prepare` batch capture and `ApplyEntry` batch decode. Start with
-   settings, registration, policy and delivery. Vary clocks, random sources,
+   Export 256 successful pieces with distinct 4 MiB outputs each. Open
+   the paged standalone generation, read and mutate the parent, append
+   history, restart and reseed. Refuse an incompatible writer before sealing.
+4. **Deterministic executor.** Stage the executor and resumable transaction
+   API separately from the shared driver. Start with settings,
+   registration, policy and delivery. Vary clocks, random sources,
    map order, SQL query plans, OS and CPU. Compare ordered effects and
    receipts across processes and versions. Corrupt a verdict or effect,
-   withhold a decoder and assert rollback or refusal before publication.
+   withhold a historical executor and require refusal before publication.
 5. **Jobs and cascades.** Convert submission, pause, resume, cancellation
    and dependent resolution. Submit 256 pieces with 4,096 shared files,
    then repeat with a 32 MiB shared manifest and unique overlays. Pause
    and cancel by short ID, grow the dependency graph and receiver set,
    and compare the complete result with standalone semantics. Assert D
    for each operation and peak pool use through apply, reload and events.
+   Make one short cancellation span many stall intervals. Interrupt
+   every checkpoint boundary, resume and verify bounded repeated work,
+   one receipt and atomic visibility.
 6. **Worker custody.** Port #3187 and completion from #3195. Retain #3192
    and #3196 handoff and admission tests. Race first contact against loss,
    retry after many session rotations and verify charges, releases,
    log offsets and checkpoint fences across restart.
+   Lose a committed reply, upgrade and elect a leader that recognizes
+   a previously ignored nested field. Replay the frozen inventory after
+   compaction and worker restart. Expect only its receipt. Change a known
+   field and expect conflict. Check the next round uses the new version.
+   At 100 Mbit/s deliver a 32 MiB manifest across one-second rounds,
+   interrupt the fetch and lose the first authorization. Require fresh
+   check-ins, bounded memory and one launch. Race cancel, rebind, stale
+   sample, changed checkpoint and lost cache against authorization.
 7. **Planning.** Replay #3195 plans across snapshots and term changes.
    Vary active jobs, devices, capacity spells and observations for the
    same empty trigger. Require identical grants, stops, waits and sample
@@ -813,29 +1070,44 @@ fixtures. The bounds above are design requirements awaiting measurement.
 8. **Remaining writers.** Convert machine controls, outbox results, sweeps,
    file generations, prune, retirement and startup. Hold input size fixed
    while increasing prior state. Check the formula on every route and
-   reject a missing one. Retain #3174 and #3200 read barriers.
-9. **Durable chunks.** Extend #3155–#3159. Crash before and after segment sync,
-   append response, quorum, apply and publication. Lose each voter in
-   turn, remove shared storage, replace an uncommitted suffix, inject
-   stale chunks and restart through compaction. Implement snapshot
-   creation and install here. Interrupt each during a membership swap.
-   Require recovery from local logs and snapshots, one receipt and zero
-   partial visibility.
-10. **Asynchronous driver.** Repeat #3162–#3168 ordering and publication
-    tests with delayed disk completions, cancelled callers and step-down.
-    Block prepare, sync and apply separately. Demand progress on the
-    other pair and zero premature replies or acknowledgements.
+   reject a missing one. Grow the health map around one failed hook.
+   Require constant decision bytes and exactly one retry update.
+   Restart a follower much later and replay leave either side of the
+   no-sample silence cutoff. Verify identical inventory and effects.
+   Retain #3174, #3200 and #3210 read barriers and #3213 file fences.
+9. **Verified preparation and durable chunks.** Extend #3155–#3159 in
+   the new harness. Implement Raft snapshot transfer and installation
+   using slice 2. Interrupt membership changes, segment sync, reservation
+   resolution, suffix replacement, append responses and compaction.
+   Inject stale chunks. Deny preparation agreement and require zero
+   command proposals. Separate the preparing and logging majorities, kill the
+   proposer after quorum storage and force fresh executions on both
+   survivors to disagree. Recover the retained result and repair the
+   other member from a verified snapshot with shared storage offline.
+   Require one receipt, zero partial visibility and a new committed write.
+10. **Asynchronous driver and switch.** Inject the complete executor into
+    shared. Repeat #3162–#3168 ordering and publication tests with delayed
+    disk completions, cancelled callers and step-down. Block preparation,
+    sync and one private step separately. Require withdrawal on a stalled
+    step, progress on the other pair and zero premature replies or
+    acknowledgements. Once all callers and regressions pass together,
+    switch the shared constructor once. Then
+    delete obsolete shared `DB.Prepare` capture, `ApplyEntry` batch replay
+    and publication callbacks. Keep source journal and seed decoding.
 11. **Production peer lanes.** Saturate a TLS bulk link between separate
     machines with maximum commands and snapshot recovery. Block a reader
-    and exhaust credits.
-    Deliver votes and ReadIndex traffic during the stall. Measure control
-    delay and assert stable terms on healthy links, bounded queues,
-    reconnect and full delivery. Drop appends while heartbeats pass and
-    require withdrawal on the original deadline.
+    and exhaust credits. Deliver votes and ReadIndex traffic during the
+    stall. Measure control delay and assert stable terms on healthy links,
+    bounded queues, reconnect and full delivery. Drop appends while
+    heartbeats pass and require withdrawal on the original deadline.
 12. **Qualification.** Repeat #3198 with the production transport and the
     crash matrix below. Compare canonical histories after every failure.
     Lose each payload location independently and fetch all acknowledged
     bytes. Measure peak memory, spill, disk and latency on all pairs.
+    Fail over at maximum replay debt during a cascade. Include loss
+    after commit before root publication, cold restart and term change.
+    Require readiness and a new decision within 75 s, monotonic replay
+    progress and rejection of excess debt before proposal.
     Rehearse migration and a current sealed return after new writes.
     Record evidence and obtain the separate operational go before cutover.
 
