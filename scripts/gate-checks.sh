@@ -23,9 +23,7 @@ esac
 repo=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo"
 
-scratch=$(mktemp -d "${TMPDIR:-/tmp}/myce-gate.XXXXXXXX")
-trap 'rm -rf -- "$scratch"' EXIT
-shared_modules=$(go env GOMODCACHE)
+source "$repo/scripts/gate-test-home.sh"
 python_client=python3.11
 if ! command -v "$python_client" >/dev/null; then
   python_client=$(uv python find --offline --no-python-downloads 3.11 2>/dev/null) || python_client=python3.11
@@ -39,10 +37,7 @@ fi
 for setting in ${!MYCE_@}; do
   unset "$setting"
 done
-mkdir -p "$scratch"/{home,tmp,gopath}
-export HOME="$scratch/home" USERPROFILE="$scratch/home" TMPDIR="$scratch/tmp"
-export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" XDG_DATA_HOME="$HOME/.local/share"
-export GOMODCACHE="$shared_modules" GOPATH="$scratch/gopath"
+isolate_test_home
 export UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never UV_CACHE_DIR="$scratch/uv" PIXI_HOME="$scratch/pixi"
 export GORACE=atexit_sleep_ms=0
 export PYTHONDONTWRITEBYTECODE=1
