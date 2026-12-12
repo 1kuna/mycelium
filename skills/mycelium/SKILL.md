@@ -10,16 +10,16 @@ description: "Use for fleet compute. Make jobs portable, submit work, size GPU a
 From the project root, `myce run --entry NAME --notify TARGET` submits an existing entry to any machine it fits. Use the project's [registered receiver](t3-binding.md). For a new project, [set up the CLI or Python client](setup-project.md) and [create an entry](#2-submit).
 
 - Include every backend that gives acceptable results, even if slower. One command can use `needs: {platform: [cuda, xpu, metal, cpu]}` and read `MYCE_DEVICE` (`cuda:0`, `xpu:0`, `mps`, `cpu`). Use `variants` when commands, environments or checks differ.
-- Lock dependencies for Linux x86_64 and aarch64 and macOS arm64. Windows PCs take native Windows CPU variants and Linux amd64 CPU or CUDA work through WSL2.
-- Run each variant on real hardware at least once. Narrow a test with `myce run --entry NAME --platform metal`. Record the reason for each excluded target. Keep explicit production targets and validate output parity.
+- Lock dependencies for Linux x86_64 and aarch64 and macOS arm64. Windows PCs take a `target: {os: windows, arch: amd64, platform: cpu}` variant and, through WSL2, Linux amd64 CPU or CUDA work.
+- Run each variant on real hardware at least once. Narrow a test with `myce run --entry NAME --platform metal`. Record the reason for each excluded target. For production, list explicit targets only for machine kinds whose output parity you've accepted. Compare output on a new kind, then `myce parity add`.
 - Remove unnecessary machine lists and target restrictions. Use `advanced.pin` only for architecture or data residency, with the reason. [Locks, variants, pins and smoke tests](references/portability.md)
 
 Check coverage before submitting:
 
 ```sh
-myce health                                                       # idle slot-hours per machine, and the changes that would admit waiting jobs
-myce portability --adapter .mycelium/adapter.yaml --entry NAME    # machine kinds this entry covers
-myce spec check --resolve --entry NAME .mycelium/adapter.yaml     # eligible targets; tools workers verify after submission
+myce health                              # idle capacity and how to use it
+myce portability --entry NAME            # coverage, including new local variants
+myce spec check --resolve --entry NAME   # eligible targets and tools still to verify
 myce spec check --smoke --entry NAME .mycelium/adapter.yaml -- python -c 'import app'
 ```
 
@@ -37,14 +37,17 @@ Read the submit reply, `variant_advice` in status and wait, and `myce health --p
 
 ## 4. Declare GPU and memory needs
 
-For new inference work, start from the nearest measured **inference** attempt with comparable model, precision, context and batch size. Read `memory_attempts[].memory_peak` in `myce status JOB_ID --json` (`pools_gb` per pool, `combined_host_gb` on unified memory). Use the real peak without padding. If unknown, let Mycelium measure it. Later runs of the same frozen recipe use measurements.
+For new inference work, start from your project's nearest measured **inference** job with comparable model, precision, context and batch size. Read `memory_attempts[].memory_peak` in `myce status OLD_JOB_ID --json` (`pools_gb` per pool, `combined_host_gb` on unified memory). Use the real peak without padding.
 
+- **Discrete GPUs.** With no comparable measurement, leave `memory_gb` out: the first run takes one card's reachable capacity and its measured peak sizes later runs.
 - `needs.memory_gb` is total device memory, or RAM for CPU work. `needs.host_memory_gb` adds host RAM beside a GPU. Both share one pool on unified memory. Set hard minimums only when required.
 - Batch requests through one loaded model on one shareable card. Shard only when no single card fits. Set `needs.gpu.shardable: true`, declare the whole footprint, and split across `MYCE_GPU_COUNT`. [GPU recipes](references/gpu.md)
 
 ## 5. Save progress
 
-A move or interruption restarts work from the last accepted save, or from scratch. Use `myce init --resumable`, restore before working, and check `checkpoint.due()` and `StopSignal` between bounded units. Save and exit on a stop. Test restores before declaring resumability or cross-target compatibility. A realistic `advanced.wall_time` also opens short gaps. [Checkpoint recipes](references/execution.md#checkpoints)
+A move or interruption restarts work from the last accepted save, or from scratch. Use `myce init --resumable`, restore before working, and check `checkpoint.due()` and `StopSignal` between bounded units. Save and exit on a stop.
+
+Test a restore before declaring `resumable`. A resume stays on the target that wrote the save unless you declare tested `resume_compatibility`, so test restores across targets to keep every machine open. The Python helper's single-file PyTorch save can resume on any eligible target. A realistic `advanced.wall_time` lets the job backfill room held for higher-ranked work. [Checkpoint recipes](references/execution.md#checkpoints)
 
 ## 6. Wait
 
@@ -52,11 +55,13 @@ With `--notify TARGET`, hand back the IDs and let completion wake the project on
 
 ## 7. Read why a job waits or stopped
 
-**Before relaying a delay, run `myce status JOB_ID` again.** Quote the ID, observation time, state, start count and current reason. A granted attempt can fail to start. Read `--json` for `hold`, `execution_cause` and `portability`, or `--history` for past attempts.
+**Before relaying a delay, run `myce status JOB_ID` again.** Quote the ID, client time, state, start count and current reason. A granted attempt can fail to start. Read `--json` for `hold`, `execution_cause` and `portability`, or `--history` for past attempts.
 
-- **Paused** work needs its pause cleared. For a launch refusal, read `hold.detail` and `myce logs JOB_ID` before giving an estimate. Follow `hold.next`.
-- **Queued** work keeps its ID. Check `hold.owner` and `hold.next`. Mycelium retries a memory stop with a larger reservation. For `cant_run_anywhere`, check coverage and remove unnecessary requirements.
-- **Failed** work has a diagnostic and next action. For `lock_newer_than_worker_tool`, regenerate the lock with the reported compatible version or ask the operator to upgrade. To replace failed work, fix every cause and use a new `--key` with `--supersedes FAILED_JOB_ID`. [Holds and failures](references/waiting.md)
+- **Paused** work stays paused until `myce resume JOB_ID` or the pause expires. For `needs_you`, fix what `hold.detail` names and read `myce logs JOB_ID` before resuming.
+- **Queued** work is alive: keep its ID and key, resubmit nothing, and act only when `hold.owner` is you.
+- **Failed** work: do the `next:` line `myce status JOB_ID` prints. A launch refused for a cause in your job (save, input, lock, working folder) fails it, and the log ends `mycelium: launch refused (CODE): ERROR`.
+
+[Holds and failures](references/waiting.md)
 
 ## 8. Results
 

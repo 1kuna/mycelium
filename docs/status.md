@@ -20,9 +20,9 @@
   `freshness.plan_refreshing` is true. Host fences appear in the machine's
   availability and in `myce host status HOST`.
 - `myce status JOB_ID` prints the current state, reason and any hold action.
-  For queued or paused jobs, stderr adds the observation time, actual starts
-  and hold owner. An attempt can be refused before the command starts. On a
-  launch-refusal pause, read the hold and `myce logs JOB_ID` before resuming.
+  For queued or paused jobs, stderr adds the client time, actual starts
+  and hold owner. An attempt can be refused before the command starts.
+  For a `needs_you` pause, fix what the hold names and read `myce logs JOB_ID` before resuming.
   For failures, stderr gives the same next step as the completion webhook.
 - Every view is a rendering of one projection: the committed state and the
   plan solved for it, read once per request. `--history` streams that

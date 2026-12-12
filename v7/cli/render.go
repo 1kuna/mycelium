@@ -80,14 +80,9 @@ func jobGuidance(j contract.Job, observed time.Time) string {
 	case contract.StateFailed:
 		return "next: " + j.FailureAction()
 	case contract.StatePaused, contract.StateQueued:
-		line := fmt.Sprintf("observed %s · starts %d", observed.Format(time.RFC3339), j.Starts)
-		if h := j.Hold; h != nil {
-			if h.Owner != "" {
-				line += " · owner " + string(h.Owner)
-			}
-			if j.State == contract.StatePaused && h.Kind == contract.ReasonNeedsYou && j.Attempt > 0 && j.Spec.Logs != "none" {
-				line += " · inspect myce logs " + j.ID + " before resuming"
-			}
+		line := fmt.Sprintf("client time %s · starts %d", observed.Format(time.RFC3339), j.Starts)
+		if h := j.Hold; h != nil && h.Owner != "" {
+			line += " · owner " + string(h.Owner)
 		}
 		return line
 	}

@@ -233,7 +233,8 @@ func (q *Queue) resume(w *txn, j *store.Job) {
 	if j.PausedAt != nil && j.StartBy != nil && j.Spec.StartBy == nil {
 		j.StartBy = tptr(j.StartBy.Add(w.now.Sub(*j.PausedAt))) // paused time never counts
 	}
-	j.State, j.Pause, j.PausedAt, j.NeedsYou, j.WaitingSince = contract.StateQueued, nil, nil, "", w.now
+	j.State, j.WaitingSince = contract.StateQueued, w.now
+	j.Pause, j.PausedAt, j.NeedsYou, j.Reason = nil, nil, "", ""
 	j.PauseRevision++
 	w.note(j.ID, "resumed")
 	for _, id := range w.liveChildren(j) {
