@@ -246,6 +246,8 @@ func (q *Queue) submission(project, key string) (*store.Submission, *store.Job, 
 		return err
 	})
 	switch {
+	case errors.Is(err, store.ErrDecode):
+		return nil, nil, err
 	case err != nil:
 		return nil, nil, apiErr(503, "submission_unavailable", "the queue could not read the submission; retry with the same key")
 	case s == nil:

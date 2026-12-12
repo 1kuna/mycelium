@@ -1,8 +1,10 @@
 package core
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"go/ast"
 	"go/parser"
@@ -135,24 +137,24 @@ func TestKeyedReplayRetriesUnavailableBinding(t *testing.T) {
 }
 
 func TestInvalidSubmissionNeverRebinds(t *testing.T) {
-	checkInvalidSubmission(t, func(e *env, s contract.Spec) error {
-		_, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s})
-		return err
-	})
+	checkInvalidSubmission(t, "/api/jobs", func(s contract.Spec) any { return s })
 }
 
 func TestCancelKeyNeverReservesAnUnreadableBinding(t *testing.T) {
-	checkInvalidSubmission(t, func(e *env, s contract.Spec) error {
-		_, err := e.q.CancelKey(e.ctx, s.Project, s.SubmissionKey)
-		return err
+	checkInvalidSubmission(t, "/api/jobs/cancel", func(s contract.Spec) any {
+		return map[string]string{"project": s.Project, "submission_key": s.SubmissionKey}
 	})
 }
 
-func checkInvalidSubmission(t *testing.T, request func(*env, contract.Spec) error) {
+func checkInvalidSubmission(t *testing.T, path string, body func(contract.Spec) any) {
 	t.Helper()
 	e := newEnv(t)
 	s := spec("echo")
 	s.SubmissionKey = "key"
+	payload, err := json.Marshal(body(s))
+	if err != nil {
+		t.Fatal(err)
+	}
 	original := e.submit(s)
 	other := e.submit(spec("sleep", "100"))
 	binding := store.Submission{Project: s.Project, Key: s.SubmissionKey, Fingerprint: store.Fingerprint(s)}
@@ -173,8 +175,12 @@ func checkInvalidSubmission(t *testing.T, request func(*env, contract.Spec) erro
 			}
 			e.reopen()
 			seq := e.q.db.Seq()
-			if err := request(e, s); err == nil {
-				t.Error("accepted an invalid binding")
+			req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(payload))
+			req.Header.Set("Authorization", "Bearer fixture")
+			reply := httptest.NewRecorder()
+			api.Handler(e.q, e.blobs, api.Options{Token: "fixture"}).ServeHTTP(reply, req)
+			if reply.Code != http.StatusInternalServerError || reply.Header().Get("X-Myce-Error-Code") != "request_failed" {
+				t.Errorf("invalid binding should fail without a retry, got %d %s", reply.Code, reply.Body)
 			}
 			e.reopen()
 			if e.q.db.Seq() != seq || e.job(original.ID).State != contract.StateQueued || e.job(other.ID).State != contract.StateQueued {
