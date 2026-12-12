@@ -14,6 +14,7 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+	"mycelium/v7/contract"
 )
 
 const (
@@ -148,8 +149,7 @@ func darwinSearchGrants(paths []string) ([]darwinSearchGrant, error) {
 
 // Search permission can expose a sibling whose own mode allows access.
 // Before changing any ACL, require a private node below the nearest parent
-// we would open. A mode alone doesn't tell us whether an existing ACL grants
-// access. ls -e lists ACL metadata without opening the file's data.
+// we would open. The node's mode and ACL must both prevent access.
 func darwinCheckSearchGrants(grants []darwinSearchGrant, hidden []string) error {
 	for _, protected := range hidden {
 		if !slices.ContainsFunc(grants, func(g darwinSearchGrant) bool { return darwinContains(g.path, protected) }) {
@@ -164,18 +164,10 @@ func darwinCheckSearchGrants(grants []darwinSearchGrant, hidden []string) error 
 				return err
 			}
 			if slices.ContainsFunc(grants, func(g darwinSearchGrant) bool { return os.SameFile(g.info, info) }) {
-				return errors.New("plain macOS job search grant could expose protected worker storage")
+				return darwinJobLayoutRefusal("plain macOS job search grant could expose protected worker storage")
 			}
-			if info.Mode().Perm()&0077 == 0 && info.Sys().(*syscall.Stat_t).Uid < 1<<30 {
-				cmd := exec.Command("/bin/ls", "-dblne", path)
-				cmd.Env = []string{}
-				out, err := cmd.Output()
-				if err != nil {
-					return fmt.Errorf("check macOS credential ACL metadata: %w", err)
-				}
-				if strings.Count(string(out), "\n") == 1 {
-					break // ls prints each ACL entry on its own line
-				}
+			if info.Mode().Perm()&0077 == 0 && info.Sys().(*syscall.Stat_t).Uid < 1<<30 && darwinACLCannotGrant(path, info) {
+				break
 			}
 		}
 	}
@@ -186,7 +178,7 @@ func darwinCheckJobGrants(p *plan, read []string) error {
 	for _, path := range append(slices.Concat(p.Policy.Write, read, p.Policy.ReadOnly), canonical(planPath(p.Dirs.Root))) {
 		for _, hidden := range p.Policy.Hide {
 			if darwinContains(path, hidden) || darwinContains(hidden, path) {
-				return errors.New("plain macOS job grant overlaps protected worker storage")
+				return darwinJobLayoutRefusal("plain macOS job grant overlaps protected worker storage")
 			}
 		}
 	}
@@ -198,9 +190,13 @@ func darwinCheckJobGrants(p *plan, read []string) error {
 	return nil
 }
 
+func darwinJobLayoutRefusal(reason string) error {
+	return &contract.CauseError{Cause: contract.Cause{
+		Operation: "launch", Class: "host", Code: contract.CauseDarwinPlainJobIsolation, Reason: reason,
+	}, Err: errors.New(reason)}
+}
+
 func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
-	shared := "group:" + darwinJobGroup
-	read := " allow read,execute,readattr,readextattr,readsecurity"
 	paths := append(slices.Clone(p.Policy.InputPaths), canonical(p.Exe))
 	for _, path := range p.Policy.Read {
 		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
@@ -228,6 +224,8 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 		return err
 	}
 
+	shared := "group:" + darwinJobGroup
+	read := " allow read,execute,readattr,readextattr,readsecurity"
 	job := "user:" + p.Policy.JobUser
 	edit := "read,write,append,execute,readattr,writeattr,readextattr,writeextattr,readsecurity"
 	write := edit + ",delete,delete_child"
