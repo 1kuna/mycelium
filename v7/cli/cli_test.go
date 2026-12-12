@@ -252,6 +252,12 @@ func project(t *testing.T) string {
 	os.WriteFile(filepath.Join(dir, ".mycelium", "adapter.yaml"), []byte("project: example\ndefault: report\nentries:\n  report:\n    run: {command: [sh, -c, echo report]}\n  e:\n    run: {command: [\"true\"]}\n"), 0o644)
 	os.WriteFile(filepath.Join(dir, "job.yaml"), []byte("name: batch\nproject: example\nrun: {command: [\"true\"]}\n"), 0o644)
 	os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(".mycelium/receipts/\n"), 0o644)
+	commitProject(t, dir)
+	return dir
+}
+
+func commitProject(t *testing.T, dir string) {
+	t.Helper()
 	for _, args := range [][]string{{"init", "-q"}, {"add", "-A"}, {"-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "fixture"}} {
 		cmd := exec.Command("git", args...)
 		cmd.Dir = dir
@@ -259,7 +265,6 @@ func project(t *testing.T) string {
 			t.Fatalf("git %v: %v %s", args, err, out)
 		}
 	}
-	return dir
 }
 
 // init writes the smallest adapter into an empty checkout.
@@ -270,6 +275,74 @@ func TestInit(t *testing.T) {
 	want := "Created .mycelium/adapter.yaml: entry hello runs sh x.\nIt runs on any machine type the lock and platform fit; production needs explicit targets.\nAdd .mycelium/receipts/ and accepted/ to .gitignore, then commit the source (git init first in a new project).\nRun: myce run --entry hello --out accepted\n"
 	if code != 0 || stdout != want {
 		t.Fatalf("exit %d stdout %q stderr %q", code, stdout, stderr)
+	}
+}
+
+func TestLockedEntrySmokeMatchesSubmission(t *testing.T) {
+	f, url := newFake(t)
+	f.resolveEligible = true
+	dir := t.TempDir()
+	t.Chdir(dir)
+	files := map[string]string{
+		"uv.lock": `version = 1
+revision = 3
+requires-python = ">=3.12"
+
+[[package]]
+name = "report"
+version = "0.1.0"
+source = { virtual = "." }
+`,
+		"pyproject.toml": "[project]\nname = \"report\"\nversion = \"0.1.0\"\nrequires-python = \">=3.12\"\n",
+	}
+	for name, data := range files {
+		if err := os.WriteFile(name, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Capture the files given to uv without needing a particular Python installed.
+	bin, cache := t.TempDir(), t.TempDir()
+	const uv = `#!/bin/sh
+set -eu
+test "$1" = sync
+test "$UV_PYTHON_INSTALL_DIR" = "${UV_CACHE_DIR%/uv}/python"
+mkdir -p "$UV_CACHE_DIR"
+cp uv.lock pyproject.toml "$UV_CACHE_DIR"
+`
+	if err := os.WriteFile(filepath.Join(bin, "uv"), []byte(uv), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	run := func(args ...string) {
+		t.Helper()
+		if _, stderr, code := runCLI(t, url, "", args...); code != 0 {
+			t.Fatalf("myce %v exited %d: %s", args, code, stderr)
+		}
+	}
+	run("init", "--entry", "report", "--", "python", "-c", "print(42)")
+	commitProject(t, dir)
+	run("spec", "check", "--resolve", "--entry", "report")
+	run("spec", "check", "--smoke", "--entry", "report", "--package-cache", cache, ".mycelium/adapter.yaml", "--", "true")
+	run("run", "--entry", "report")
+
+	f.mu.Lock()
+	request, submitted := f.bodies["POST /api/resolve"], f.jobs[jobID]
+	f.mu.Unlock()
+	var resolved adviceRequest
+	if err := json.Unmarshal([]byte(request), &resolved); err != nil || resolved.Spec == nil {
+		t.Fatalf("resolve request missing spec: %v", err)
+	}
+	if submitted == nil {
+		t.Fatal("run did not submit the entry")
+	}
+	for name, want := range files {
+		got, err := os.ReadFile(filepath.Join(cache, "uv", name))
+		if err != nil || string(got) != want {
+			t.Fatalf("smoke staged %s = %q, want %q: %v", name, got, want, err)
+		}
+		if !bytes.Equal(resolved.Spec.Environment.Files[name], got) || !bytes.Equal(submitted.Spec.Environment.Files[name], got) {
+			t.Errorf("resolve or submission differs from smoke for %s", name)
+		}
 	}
 }
 
