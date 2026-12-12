@@ -65,7 +65,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y fuse2fs fuse3 e2fsprogs
-          go test -v -race -count=1 ./v7/env -run '^Test(BuildVolumeAllowsGitPackCreation|IsolatedStagingCannotExceedDiskBudget|IsolatedBuildStatusRejectsSandboxLaunchFailure|IsolatedBuildPreserves(Verification|Publication)Cancellation)$'
+          go test -v -race -count=1 ./v7/env -run '^Test(BuildVolumeAllowsGitPackCreation|IsolatedStagingCannotExceedDiskBudget|IsolatedBuild.*)$'
 
   windows:
     name: windows-${{ matrix.check }}
