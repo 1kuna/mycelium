@@ -353,3 +353,56 @@ func TestMismatchedAppliedReceiptWithdraws(t *testing.T) {
 		t.Fatalf("mismatched result escaped: %+v %v", reply, err)
 	}
 }
+
+func TestHigherVotePreservesPublication(t *testing.T) {
+	m := queueCluster(t)
+	n := m.campaign()
+	term := n.LeaderTerm()
+	op := store.Operation{ID: "pending"}
+	var published uint64
+	r, err := n.admit(t.Context(), term, &op, func(tx *store.Tx) ([]byte, error) {
+		return []byte("saved"), tx.Put(store.Settings, "value", true)
+	}, func(seq uint64) { published = seq })
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.untilProposed(r)
+	for _, kind := range []pb.MessageType{pb.MsgPreVote, pb.MsgPreVoteResp, pb.MsgVote} {
+		msg := pb.Message{Type: kind, From: 2, To: 1, Term: term + 1}
+		data, err := msg.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.Step(2, data); err != nil {
+			t.Fatal(err)
+		}
+		if n.LeaderTerm() != term || n.queue.pending != r {
+			t.Fatalf("ignored %s discarded a pending proposal", kind)
+		}
+		select {
+		case <-r.lost:
+			if kind != pb.MsgVote {
+				t.Fatalf("prospective %s revoked replies", kind)
+			}
+		default:
+			if kind == pb.MsgVote {
+				t.Fatal("possible higher term left old replies live")
+			}
+		}
+	}
+	m.drain()
+	if published != 2 || n.queue.pending != nil {
+		t.Fatalf("ignored vote lost publication at %d", published)
+	}
+	if _, err := r.Wait(); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("old reply escaped vote fence: %v", err)
+	}
+	retry, err := n.Write(t.Context(), term, op, neverExecute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.drain()
+	if got, err := retry.Wait(); err != nil || !got.Replayed || string(got.Value) != "saved" {
+		t.Fatalf("lost committed receipt after ignored vote: %+v %v", got, err)
+	}
+}

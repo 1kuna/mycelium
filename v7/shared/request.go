@@ -91,11 +91,18 @@ func (q *queueState) publish(e pb.Entry) error {
 	return nil
 }
 
-func (q *queueState) stepDown() {
+// An in-lease leader may ignore a higher-term vote. Callers can retry,
+// but only a confirmed step-down can discard pending publication.
+func (q *queueState) fenceReplies() {
 	if q.lost != nil {
 		close(q.lost)
-		q.lost, q.pending, q.unconfirmed = nil, nil, 0
+		q.lost = nil
 	}
+}
+
+func (q *queueState) stepDown() {
+	q.fenceReplies()
+	q.pending, q.unconfirmed = nil, 0
 }
 
 func (q *queueState) finish(reply Reply, err error) {

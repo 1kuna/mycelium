@@ -143,9 +143,9 @@ func (d *Driver) Read(ctx context.Context, term uint64, fn func(*store.Tx) ([]by
 }
 
 // CurrentSnapshot runs a potentially long read off the owner after a fresh
-// quorum barrier. The owner closes the barrier's term signal on step-down
-// before persisting the new term, while LeaderTerm can still report the old
-// one. Discard everything produced by fn if the final check fails.
+// quorum barrier. The owner revokes the barrier before stepping a possible
+// higher term, while LeaderTerm can still report the old one. Discard
+// everything produced by fn if the final check fails.
 func (d *Driver) CurrentSnapshot(ctx context.Context, term uint64, fn func(*store.Tx) error) error {
 	var lost <-chan struct{}
 	_, err := d.Read(ctx, term, func(*store.Tx) ([]byte, error) {

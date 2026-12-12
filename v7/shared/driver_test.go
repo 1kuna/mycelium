@@ -367,65 +367,97 @@ func TestDriverFencesQueuedCalls(t *testing.T) {
 }
 
 func TestDriverSnapshotDuringStepDown(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		m := queueCluster(t)
-		n := m.campaign()
-		d := startDriver(n)
-		m.peers[1].node = nil
-		defer d.Close()
-		term := d.LeaderTerm()
-		release := make(chan struct{})
-		result := make(chan error, 1)
-		go func() {
-			result <- d.CurrentSnapshot(t.Context(), term, func(tx *store.Tx) error {
-				_, err := tx.Sequence()
-				<-release
-				return err
-			})
-		}()
-		drive(t, m, d)
-		lost := n.queue.lost
+	for _, kind := range []string{"heartbeat", "append", "fragmented"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { blockedStepDown(t, kind) })
+		})
+	}
+}
 
-		// Hold the log's only connection. Step must revoke the old term
-		// before it can durably record the successor and refresh the cache.
-		conn, err := n.log.db.Conn(t.Context())
-		if err != nil {
+func blockedStepDown(t *testing.T, kind string) {
+	m := queueCluster(t)
+	n := m.campaign()
+	d := startDriver(n)
+	m.peers[1].node = nil
+	defer d.Close()
+	term := d.LeaderTerm()
+	release := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		result <- d.CurrentSnapshot(t.Context(), term, func(tx *store.Tx) error {
+			_, err := tx.Sequence()
+			<-release
+			return err
+		})
+	}()
+	drive(t, m, d)
+	lost := n.queue.lost
+
+	msg := pb.Message{Type: pb.MsgHeartbeat, From: 2, To: 1, Term: term + 1, Commit: n.applied}
+	if kind != "heartbeat" {
+		msg.Type, msg.Index, msg.LogTerm = pb.MsgApp, n.applied, term
+	}
+	if kind == "fragmented" {
+		msg.Context = make([]byte, maxAppendFrame)
+	}
+	data, err := msg.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kind == "fragmented" {
+		if err := m.peers[2].node.sendParts(1, data); err != nil {
 			t.Fatal(err)
 		}
-		defer conn.Close()
-		msg := pb.Message{Type: pb.MsgHeartbeat, From: 2, To: 1, Term: term + 1, Commit: n.applied}
-		data, err := msg.Marshal()
-		if err != nil {
-			t.Fatal(err)
+		if len(m.queue) < 2 {
+			t.Fatal("expected multiple append frames")
 		}
-		stepped := make(chan error, 1)
-		go func() { stepped <- d.Step(2, data) }()
-		synctest.Wait()
-		close(release)
-		synctest.Wait()
+		for _, part := range m.queue[:len(m.queue)-1] {
+			if err := d.Step(2, part.data); err != nil {
+				t.Fatal(err)
+			}
+		}
+		data = m.queue[len(m.queue)-1].data
 		select {
 		case <-lost:
+			t.Fatal("incomplete append revoked replies")
 		default:
-			t.Fatal("term still live while persisting step-down")
 		}
-		if d.LeaderTerm() != term || len(stepped) != 0 || n.log.db.Stats().WaitCount == 0 {
-			t.Fatal("missed the stale cache window")
+	}
+
+	// An append blocks on the previous entry's term inside RawNode.Step.
+	// A heartbeat gets as far as persisting the higher term in Ready.
+	conn, err := n.log.db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	stepped := make(chan error, 1)
+	go func() { stepped <- d.Step(2, data) }()
+	synctest.Wait()
+	close(release)
+	synctest.Wait()
+	if d.LeaderTerm() != term || len(stepped) != 0 || n.log.db.Stats().WaitCount == 0 {
+		t.Fatal("missed the stale cache window")
+	}
+	select {
+	case err := <-result:
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("snapshot escaped during blocked step-down: %v", err)
 		}
-		select {
-		case err := <-result:
-			if !errors.Is(err, ErrUnavailable) {
-				t.Fatalf("snapshot escaped during blocked step-down: %v", err)
-			}
-		default:
-			t.Fatal("late projection waited on the blocked owner")
-		}
-		if err := conn.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if err := <-stepped; err != nil {
-			t.Fatal(err)
-		}
-	})
+	default:
+		t.Fatal("late projection waited on the blocked owner")
+	}
+	select {
+	case <-lost:
+	default:
+		t.Fatal("term still live during blocked step-down")
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-stepped; err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestDriverSnapshotWithdrawal(t *testing.T) {
