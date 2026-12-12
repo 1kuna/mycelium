@@ -159,7 +159,7 @@ func (c *Cache) IsolatedBuildStatus(ctx context.Context) string {
 	case <-ctx.Done():
 		// Let the background work finish detaching its mount on shutdown.
 		// Leave a stage that cannot be cleaned in time for the next probe.
-		cleanup := time.NewTimer(15 * time.Second)
+		cleanup := time.NewTimer(40 * time.Second) // allow settling a mount and its bounded detach
 		defer cleanup.Stop()
 		select {
 		case <-done:

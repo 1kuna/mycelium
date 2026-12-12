@@ -241,6 +241,10 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err := c.cleanPublicBuild(ctx, stage); err != nil {
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 	}
+	installer, err := c.isolatedUV(ctx)
+	if err != nil {
+		return marker{}, isolationSetupFailure(contract.BuildDiagnosticMissingTool, err)
+	}
 	defer func() {
 		if !errors.Is(err, errBuildStepStillRunning) {
 			err = errors.Join(err, removeBuildStage(stage))
@@ -277,7 +281,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			environ["PATH"] = joinPath(filepath.Join(dir, "usr", "bin"), environ["PATH"])
 		}
 	}
-	uv, err := c.stageIsolatedUV(ctx, volume)
+	uv, err := installer.stage(ctx, volume)
 	if err != nil {
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticMissingTool, err)
 	}
@@ -362,21 +366,24 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	return m, nil
 }
 
-func (c *Cache) stageIsolatedUV(ctx context.Context, volume string) (string, error) {
+type isolatedUVSource struct{ path, digest string }
+
+func (c *Cache) isolatedUV(ctx context.Context) (isolatedUVSource, error) {
 	release, ok := pinnedTool("uv", runtime.GOOS, runtime.GOARCH)
 	digest := isolatedUVChecksums[runtime.GOOS+"/"+runtime.GOARCH]
 	if !ok || digest == "" {
-		return "", errors.New("isolated builds require a pinned uv release for this platform")
+		return isolatedUVSource{}, errors.New("isolated builds require a pinned uv release for this platform")
 	}
 	cache := c.buildTools
 	if cache == nil {
 		cache = c
 	}
 	path, err := cache.cachedTool(ctx, release, digest)
-	if err != nil {
-		return "", err
-	}
-	src, err := os.Open(path)
+	return isolatedUVSource{path, digest}, err
+}
+
+func (source isolatedUVSource) stage(ctx context.Context, volume string) (string, error) {
+	src, err := os.Open(source.path)
 	if err != nil {
 		return "", err
 	}
@@ -392,7 +399,7 @@ func (c *Cache) stageIsolatedUV(ctx context.Context, volume string) (string, err
 	if err := errors.Join(err, f.Close()); err != nil {
 		return "", err
 	}
-	if hex.EncodeToString(h.Sum(nil)) != digest {
+	if hex.EncodeToString(h.Sum(nil)) != source.digest {
 		return "", errors.New("staged uv executable checksum differs")
 	}
 	return uv, nil

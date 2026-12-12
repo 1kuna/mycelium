@@ -58,11 +58,7 @@ func mountedBuildVolume(stage, work string) (bool, error) {
 // The supervisor must have released the installer before cleanup. Leave
 // the stage in place if the mount could not be detached.
 func removeBuildStage(stage string) error {
-	return removeBuildStageContext(context.Background(), stage)
-}
-
-func removeBuildStageContext(ctx context.Context, stage string) error {
-	if err := detachBuildVolume(ctx, stage); err != nil {
+	if err := detachBuildVolume(context.Background(), stage); err != nil {
 		return err
 	}
 	return os.RemoveAll(stage)
@@ -109,11 +105,15 @@ func (c *Cache) probeBuildVolume(ctx context.Context) (err error) {
 	if free < files.Floor(total)+probeBytes {
 		return buildVolumeError("probe disk headroom", syscall.ENOSPC)
 	}
+	// Resolve and verify the download before opening a mount. A network
+	// wait or cancellation then holds no mounted probe volume.
+	installer, err := c.project.isolatedUV(ctx)
+	if err != nil {
+		return isolationSetupFailure(contract.BuildDiagnosticMissingTool, err)
+	}
 	defer func() {
 		if !errors.Is(err, errBuildStepStillRunning) {
-			cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if cleanup := removeBuildStageContext(cleanupCtx, stage); cleanup != nil {
+			if cleanup := removeBuildStage(stage); cleanup != nil {
 				err = errors.Join(err, isolationSetupFailure(contract.BuildDiagnosticStaging, cleanup))
 			}
 		}
@@ -132,7 +132,7 @@ func (c *Cache) probeBuildVolume(ctx context.Context) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	uv, err := c.project.stageIsolatedUV(ctx, volume)
+	uv, err := installer.stage(ctx, volume)
 	if err != nil {
 		return isolationSetupFailure(contract.BuildDiagnosticMissingTool, err)
 	}

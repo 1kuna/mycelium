@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
@@ -275,11 +276,47 @@ func TestStageIsolatedUVRejectsForgedCacheReceipt(t *testing.T) {
 	if err := os.WriteFile(path+".sha256", []byte(fmt.Sprintf("%x", sha256.Sum256(bad))), 0600); err != nil {
 		t.Fatal(err)
 	}
-	uv, err := c.stageIsolatedUV(t.Context(), t.TempDir())
+	installer, err := c.isolatedUV(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	uv, err := installer.stage(t.Context(), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if data, err := os.ReadFile(uv); err != nil || string(data) != script {
 		t.Fatalf("wanted the pinned executable after cache tampering, read %q (%v)", data, err)
 	}
+}
+
+func TestBuildProbeFetchesInstallerBeforeMounting(t *testing.T) {
+	if reason := buildVolumeDependencyProblem(); reason != "" {
+		t.Skip(reason)
+	}
+	fixturePinnedUV(t, "#!/bin/sh\necho uv\n")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c := NewWithProjectWheels(t.TempDir(), nil, refusedBuildProbe{t: t}, nil).(*Cache)
+	stage := filepath.Join(c.project.root, publicBuilds, buildVolumeProbeKey)
+	fetching := make(chan error, 1)
+	fetchTool = func(ctx context.Context, _ string) (io.ReadCloser, error) {
+		_, err := os.Stat(stage)
+		fetching <- err
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	result := make(chan string, 1)
+	go func() { result <- c.IsolatedBuildStatus(ctx) }()
+	select {
+	case err := <-fetching:
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("installer download held a staging directory: %v", err)
+		}
+	case reason := <-result:
+		t.Fatalf("probe exited before fetching the installer: %s", reason)
+	case <-time.After(10 * time.Second):
+		t.Error("probe did not fetch the installer")
+	}
+	cancel()
+	<-result
 }
