@@ -43,6 +43,20 @@ func (q *Queue) kickLocked() {
 func (q *Queue) planPass() error {
 	q.planMu.Lock()
 	defer q.planMu.Unlock()
+	q.refreshEstimator()
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	snap := q.snapshot()
+	if q.estimator != nil {
+		fillEstimates(&snap, q.estimator)
+	}
+	p := q.cfg.Planner.Plan(snap)
+
+	return q.apply(p)
+}
+
+// refreshEstimator learns without holding q.mu. The caller holds planMu.
+func (q *Queue) refreshEstimator() {
 	q.mu.Lock()
 	est, n, now := q.estimator, len(q.obs), q.clock.Now()
 	obs := q.obs[:n:n]
@@ -50,19 +64,10 @@ func (q *Queue) planPass() error {
 	q.mu.Unlock()
 	if learned && q.cfg.Learn != nil {
 		est = q.cfg.Learn(obs, now)
-	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if learned && q.cfg.Learn != nil {
+		q.mu.Lock()
 		q.estimator, q.estAt = est, n
+		q.mu.Unlock()
 	}
-	snap := q.snapshot()
-	if est != nil {
-		fillEstimates(&snap, est)
-	}
-	p := q.cfg.Planner.Plan(snap)
-
-	return q.apply(p)
 }
 
 // snapshot builds the planner's input from memory. The caller holds q.mu.
@@ -290,6 +295,22 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 	}
 }
 
+func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Variant) {
+	m := w.q.machines[st.Machine]
+	wj.ReplacementRelease = nil
+	wj.YieldTo = ""
+	wj.Attempt = max(wj.Attempt, wj.LastGranted) + 1
+	kind := m.rec.Inventory.KindFor(v.Target)
+	a := &store.Attempt{
+		Ref: contract.AttemptRef{Job: wj.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
+		Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, kind), Target: v.Target.On(kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
+		Expected: st.Expected, MemorySources: st.MemorySources, GrantOrder: order, Unsent: true, Backfill: st.Backfill, UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, GrantedAt: w.now,
+	}
+	w.attempts[store.AttemptID(a.Ref)] = a
+	wj.State = contract.StateRunning
+	w.note(wj.ID, "granted: "+st.Why)
+}
+
 // apply commits a plan computed in the same hold of q.mu, and pauses or
 // resumes each production start window by what the job now waits on. The
 // caller holds q.mu.
@@ -299,21 +320,7 @@ func (q *Queue) apply(p contract.Plan) error {
 		recordCapacityChanges(w, q.plan, p)
 		recordClosedCapacitySpells(w, q.plan.At, q.capacitySpells, spells)
 		for order, st := range p.Starts {
-			j, m := q.jobs[st.Job], q.machines[st.Machine]
-			wj := w.job(j.ID)
-			wj.ReplacementRelease = nil
-			wj.YieldTo = ""
-			wj.Attempt = max(wj.Attempt, wj.LastGranted) + 1
-			v := q.variants[st.Job][st.Variant]
-			kind := m.rec.Inventory.KindFor(v.Target)
-			a := &store.Attempt{
-				Ref: contract.AttemptRef{Job: j.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
-				Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, kind), Target: v.Target.On(kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
-				Expected: st.Expected, MemorySources: st.MemorySources, GrantOrder: order, Unsent: true, Backfill: st.Backfill, UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: j.Spec.Class, Resumable: j.Spec.Resumable, GrantedAt: w.now,
-			}
-			w.attempts[store.AttemptID(a.Ref)] = a
-			wj.State = contract.StateRunning
-			w.note(j.ID, "granted: "+st.Why)
+			w.grant(st, order, w.job(st.Job), q.variants[st.Job][st.Variant])
 		}
 		for _, sp := range p.Stops {
 			j := q.jobs[sp.Ref.Job]

@@ -14,6 +14,10 @@ Mycelium sets `MYCE_DEVICE`, `MYCE_DEVICES`, `MYCE_GPU_COUNT`, `CUDA_VISIBLE_DEV
 
 ## One card: batch through a resident model
 
+A service controller can request an exact number of interactive copies
+through [immediate replica admission](https://github.com/1kuna/mycelium/blob/main/docs/services.md#immediate-replica-admission).
+Check each sidecar's readiness before sending requests.
+
 A llama.cpp server as a sidecar of a job that fits one XPU card:
 
 ```yaml
