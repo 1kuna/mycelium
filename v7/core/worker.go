@@ -141,7 +141,8 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 	err := d.change(func(w *txn) error {
 		w.checkinSampleAt = c.Sample.At
 		rec := q.checkinMachine(w, m, c)
-		envMachine := contract.MachineView{Inventory: rec.Inventory, PublicEnvironments: c.PublicEnvironments}
+		c.Sample = admissionSample(rec.Budget, c.Sample)
+		envMachine := contract.MachineView{Inventory: admissionInventory(rec), PublicEnvironments: c.PublicEnvironments}
 		for _, proof := range c.LegacyReleases {
 			if q.attempts[store.AttemptID(proof.Ref)] == nil {
 				reply.ReleaseAcks = append(reply.ReleaseAcks, proof.Ref) // a previous acknowledgement may have been lost
@@ -1019,8 +1020,9 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	v = v.ForInventory(mv.Inventory)
 	s := j.Spec
 	l := contract.Launch{
-		PlannedOn: a.PlannedOn,
-		Ref:       a.Ref, Project: s.Project, Class: s.Class, Command: s.Run.Command, Workdir: s.Run.Workdir, Env: s.Run.Env,
+		Background: mv.Inventory.Role == "interactive",
+		PlannedOn:  a.PlannedOn,
+		Ref:        a.Ref, Project: s.Project, Class: s.Class, Command: s.Run.Command, Workdir: s.Run.Workdir, Env: s.Run.Env,
 		Sidecars: s.Run.Sidecars, Devices: a.Devices, WholeDevices: a.Whole, Cores: a.Cores, Expected: a.Expected,
 		SharedInputs: s.SharedInputs, Models: s.ModelSnapshots, Outputs: s.Outputs, KeepOnFailure: s.KeepOnFailure,
 		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData,

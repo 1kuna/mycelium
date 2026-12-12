@@ -24,11 +24,10 @@ private. Use installed authority for operator commands.
 ### Shared orchestration hosts
 
 A machine running agents or interactive tools can also be a worker. Measure its
-external-memory history and owner bursts, then use the [shared-host profile](#shared-interactive-hosts)
+available memory and owner bursts, then use the [shared-host profile](#shared-interactive-hosts)
 with positive CPU/RAM allowances. Keep ordinary fitting machines first; permit
 light native CPU work inside the shared host's limits. Do not clear an existing
-drain to make a setup appear ready. Hard CPU shares and pressure yielding require
-the separate qualification described there.
+drain to make a setup appear ready.
 
 ### 1. Check prerequisites on every machine
 
@@ -1008,17 +1007,16 @@ myce host status HOST [--wait] [--history]
 myce host off HOST [--wait] [--timeout 30s]       # finish running work, take no more
 myce host off HOST --stop [--wait]                # take no more; requeue running work
 myce host on HOST                                 # undo off
-myce host placement HOST --last-resort=true|false # use only when nothing else fits
-myce host role HOST --role node|services|interactive
+myce host profile HOST --shared=true --cpu-budget-cores CORES --memory-budget-gb GIB --interactive-reserve-gb BURST_GIB
+myce host profile HOST --shared=false
 myce host off HOST DEVICE --reason TEXT
 myce host on HOST DEVICE
 ```
 
 Production waits when its eligible hosts are disabled. Explicit start and
-give-up deadlines still apply. Resume only maintenance you created. Host status shows current health, release,
-room, attempts and holds. Use `--history` to diagnose a fault with retained
-device evidence or worker telemetry. The previous queue returns its full
-report until upgraded. With `--wait`, host maintenance reports
+give-up deadlines still apply. Resume only maintenance you created.
+[Host status](status.md#host-status) shows the installed role, queue budget,
+attempts and holds. With `--wait`, host maintenance reports
 whether the queue has confirmed that the host is quiescent. A timeout leaves
 custody as recorded by the queue.
 
@@ -1102,23 +1100,37 @@ a timer.
 
 ### Shared interactive hosts
 
-A machine people also use can lend spare capacity. Read its external-memory
-history in [status](status.md) and measure the extra RAM a representative owner
-burst needs. Take the host off with `myce host off HOST --wait`. Set the CPU and
-memory allowances through the owner API at `POST /api/hosts/HOST/maintenance`
-with `action: budget`, `cpu_budget_cores`, and `memory_budget_gb`. Then apply
-the measured reserve and resume the host:
+Measure a representative burst of owner activity. Compare idle and busy
+`myce status --sections machines` readings of `sample.free_cpus`, RAM
+`free_bytes` and attempt footprints. Choose a small CPU allowance and RAM
+budget that fit alongside the owner. Reserve enough available RAM for the
+next burst. Memory values are positive whole GiB.
+
+Use a CLI and queue that support `host profile`. Drain the host and apply
+the three settings together. Check `budget` in the reply before resuming.
 
 ```sh
-myce host profile HOST --shared=true --interactive-reserve-gb BURST_GIB
+myce host off HOST --wait
+myce host profile HOST --shared=true --cpu-budget-cores CORES --memory-budget-gb GIB --interactive-reserve-gb BURST_GIB
+myce host status HOST
 myce host on HOST
 ```
 
-The profile makes the host last-resort. When the owner's memory or CPU
-pressure rises, the queue stops new work there and moves running jobs, which
-resume elsewhere and return after a quiet period. Missing pressure samples
-withhold new work; status `shared_host_reason` says why. `--shared=false`
-removes the profile.
+The owner API accepts `POST /api/hosts/HOST/maintenance` with `action: budget`,
+`cpu_budget_cores`, `memory_budget_gb` and `interactive_reserve_gb`. Edits
+require a fresh, quiescent host in maintenance. The profile survives queue
+restarts and worker inventory updates. To restore the installed settings,
+drain again and use `myce host profile HOST --shared=false` (`action: clear_budget`).
+
+The queue prefers ordinary hosts. It limits admitted CPU charges and RAM
+commitments, checks live CPU availability and leaves the larger of the
+installed and interactive RAM reserves free at admission. The interactive
+reserve only gates starts. The worker's existing memory-stop rule still
+uses its installed reserve. Workers supporting the profile also launch
+jobs at background priority. Older workers receive queue admission limits
+immediately and gain background priority on their next upgrade. CPU charges
+use learned demand or the declaration on a first run. Scheduling latency
+and foreground app activity do not trigger migration.
 
 ### Network and discovery
 

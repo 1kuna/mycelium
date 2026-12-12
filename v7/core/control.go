@@ -358,6 +358,9 @@ func (q *Queue) SetHostOff(ctx context.Context, r contract.HostOff) (contract.Ho
 	if q.machines[r.Machine] == nil {
 		return contract.HostState{}, apiErr(404, "machine_unknown", "machine is unknown")
 	}
+	if r.Action != "" || r.HostBudget != (contract.HostBudget{}) {
+		return q.setHostBudget(r)
+	}
 	reason := r.Reason
 	if r.Off && reason == "" {
 		reason = "maintenance"
@@ -392,6 +395,41 @@ func (q *Queue) SetHostOff(ctx context.Context, r contract.HostOff) (contract.Ho
 	return q.hostState(r.Machine), nil
 }
 
+// The owner changes all three allowances together while the host is
+// drained. No grant planned under the previous profile can cross the edit.
+func (q *Queue) setHostBudget(r contract.HostOff) (contract.HostState, error) {
+	if r.Device != "" || r.Off || r.Stop || r.ExpectedReturn != nil || r.Reason != "" {
+		return contract.HostState{}, apiErr(400, "host_control_invalid", "a host budget cannot change maintenance")
+	}
+	inv := q.machines[r.Machine].rec.Inventory
+	totalGB := inv.RAMBytes >> 30
+	switch r.Action {
+	case "budget":
+		if !(r.CPUCores > 0 && r.CPUCores <= float64(inv.LogicalCPUs)) ||
+			r.MemoryGB == 0 || r.ReserveGB == 0 || r.MemoryGB > totalGB || r.ReserveGB > totalGB-r.MemoryGB {
+			return contract.HostState{}, apiErr(400, "host_control_invalid", "set positive CPU, memory and reserve within the host's capacity")
+		}
+	case "clear_budget":
+		if r.HostBudget != (contract.HostBudget{}) {
+			return contract.HostState{}, apiErr(400, "host_control_invalid", "omit the allowances when removing a host budget")
+		}
+	default:
+		return contract.HostState{}, apiErr(400, "host_control_invalid", "expected budget or clear_budget")
+	}
+	st := q.hostState(r.Machine)
+	if st.Off == "" || !st.Quiescent {
+		return contract.HostState{}, apiErr(409, "host_not_drained", "take the host off and wait for it to become quiescent")
+	}
+	if err := q.tx(func(w *txn) error {
+		w.machine(r.Machine).Budget = r.HostBudget
+		w.kick = true
+		return nil
+	}); err != nil {
+		return contract.HostState{}, err
+	}
+	return q.hostState(r.Machine), nil
+}
+
 // HostState reports maintenance and whether a fresh report shows the
 // machine holds no known work or cleanup.
 func (q *Queue) HostState(ctx context.Context, machine string) (contract.HostState, error) {
@@ -409,7 +447,7 @@ func (q *Queue) readHostState(machine string) (contract.HostState, error) {
 
 func (q *Queue) hostState(id string) contract.HostState {
 	m := q.machines[id]
-	s := contract.HostState{Machine: id, Role: m.rec.Inventory.Role, SliceGB: m.rec.Inventory.SliceGB, SliceCores: m.rec.Inventory.SliceCores, Off: m.rec.Off, DevicesOff: m.rec.DevicesOff}
+	s := contract.HostState{Machine: id, Budget: m.rec.Budget, Role: m.rec.Inventory.Role, SliceGB: m.rec.Inventory.SliceGB, SliceCores: m.rec.Inventory.SliceCores, Off: m.rec.Off, DevicesOff: m.rec.DevicesOff}
 	now := q.clock.Now()
 	for _, a := range q.attempts {
 		if a.Machine == id {

@@ -192,6 +192,36 @@ func compare(a, b string) int {
 	return 0
 }
 
+func admissionInventory(rec *store.Machine) contract.Inventory {
+	inv := rec.Inventory
+	if b := rec.Budget; b.CPUCores > 0 {
+		inv.Role = "interactive"
+		if inv.SliceCores == 0 || b.CPUCores < inv.SliceCores {
+			inv.SliceCores = b.CPUCores
+		}
+		if inv.SliceGB == 0 || float64(b.MemoryGB) < inv.SliceGB {
+			inv.SliceGB = float64(b.MemoryGB)
+		}
+	}
+	return inv
+}
+
+// Keep worker observations intact so clearing the budget immediately
+// restores the installed profile, including any stricter local limits.
+func admissionSample(b contract.HostBudget, s contract.Sample) contract.Sample {
+	if b.MemoryGB == 0 {
+		return s
+	}
+	s.Pools = slices.Clone(s.Pools)
+	for i := range s.Pools {
+		if s.Pools[i].Name == "ram" {
+			s.Pools[i].BudgetBytes = b.MemoryGB << 30
+			s.Pools[i].InteractiveReserveBytes = b.ReserveGB << 30
+		}
+	}
+	return s
+}
+
 func (q *Queue) machineView(m *machine, now time.Time, running []contract.RunningAttempt) contract.MachineView {
 	allowance := m.allowance()
 	elapsed, silentAfter := now.Sub(m.lastSeen), m.period+m.period/2
@@ -199,8 +229,9 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		elapsed, silentAfter = now.Sub(q.openedAt), machineLossGrace
 	}
 	silent := m.lost || elapsed > silentAfter
+	inv := admissionInventory(&m.rec)
 	v := contract.MachineView{
-		ID: m.rec.ID, Version: m.rec.Version, Inventory: m.rec.Inventory, Sample: m.sample, Role: m.rec.Inventory.Role,
+		ID: m.rec.ID, Version: m.rec.Version, Inventory: inv, Sample: admissionSample(m.rec.Budget, m.sample), Role: inv.Role,
 		Fresh: !silent && !m.lastSeen.IsZero(), Silent: silent, Allowance: allowance,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: awaitingRAM(&m.rec, m.sample),
 		CustodyIncomplete: m.custodyIncomplete,

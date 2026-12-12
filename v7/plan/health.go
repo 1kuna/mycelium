@@ -79,7 +79,7 @@ func (p *pass) capacityRAM(j *job, vi int, m *machine) {
 	}
 	// Recover the two independent limits before the minimum: sampled free
 	// minus reserve/holds, and the owner-adjusted ceiling minus commitments.
-	raw := clampBytes(ram.FreeBytes) - clampBytes(ram.ReserveBytes)
+	raw := clampBytes(ram.FreeBytes) - clampBytes(ram.AdmissionReserve())
 	var committed, held int64
 	for _, h := range m.holders {
 		committed += h.commit["ram"]
@@ -88,13 +88,13 @@ func (p *pass) capacityRAM(j *job, vi int, m *machine) {
 	raw -= held
 	peakDrop := max(0, need-(pl.ceil-committed))
 	delta := max(0, need-raw, peakDrop)
-	if ram.AtReserve() {
-		delta = max(delta, clampBytes(ram.ReserveBytes)-clampBytes(ram.FreeBytes)+1)
+	if ram.FreeBytes <= ram.AdmissionReserve() {
+		delta = max(delta, clampBytes(ram.AdmissionReserve())-clampBytes(ram.FreeBytes)+1)
 	}
 	if delta == 0 && !ram.Pressure || uint64(delta) > ram.CapacityBytes-min(ram.CapacityBytes, ram.FreeBytes) {
 		return
 	}
-	ceil := clampBytes(ram.CapacityBytes - min(ram.CapacityBytes, ram.ReserveBytes))
+	ceil := clampBytes(ram.AdmissionCapacity())
 	after := min(ceil, pl.ceil+delta)
 	on := *m
 	on.block = nil

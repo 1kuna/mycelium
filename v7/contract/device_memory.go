@@ -51,5 +51,5 @@ func (p Pool) Reach(readings []AttemptReading) uint64 {
 	for _, a := range readings {
 		free += min(a.Footprint[p.Name], ^uint64(0)-free)
 	}
-	return min(free-min(free, p.ReserveBytes), p.Ceiling())
+	return min(free-min(free, p.AdmissionReserve()), p.Ceiling())
 }

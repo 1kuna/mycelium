@@ -76,22 +76,12 @@ keeps running.
 
 ## Host status
 
-`myce host status HOST [--wait] [--history]` prints JSON for one host. The
-default shows worker and device health, running releases, CPU and memory room,
-active attempts, pending cleanup, and maintenance holds. It reads room and
-custody from the last committed queue state. Add `--history` for the full
-maintenance report, including external memory history, device assignments,
-fault evidence, and worker telemetry. During a rolling upgrade, the previous
-queue still returns its full report by default. Without `--wait`, the command exits 0
-when healthy, 3 when degraded (fresh, consistent workers with explained faulty
-components), and 1 when worker evidence is missing, stale or inconsistent.
-Host problems open `health_alerts`, which a queue `--health-notify` hook
-receives ([adapter](adapter.md#queue-health-notification)).
-
-The `findings` array includes a warning when an installed Linux worker's process
-lacks `kvm`, `render` or `video` membership that its account already has. When
-the host is idle, restart the user service manager itself or reboot the host.
-The next check-in with current groups clears the finding.
+`myce host status HOST` reports the installed role and slice, the
+queue's [shared-host budget](operations.md#shared-interactive-hosts) when
+configured, maintenance holds, known attempts and quiescence. Add `--wait`
+to wait for fresh evidence that all attempts and cleanup have finished.
+Use `myce status --sections machines` for the effective role, inventory,
+current pool readings and release.
 
 ## Queue runtime
 

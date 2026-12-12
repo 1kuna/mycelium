@@ -506,7 +506,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		EnvOverlay:      act.Overlay,
 		SidecarOverlays: act.SidecarOverlays,
 		ImageCopies:     act.ImageCopies,
-		Background:      w.cfg.Node.Role == "interactive",
+		Background:      l.Background || w.cfg.Node.Role == "interactive",
 		Logs:            a.spool,
 
 		PlainPayload: l.Extension == nil,

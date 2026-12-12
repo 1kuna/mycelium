@@ -589,7 +589,7 @@ func StaticFit(j *contract.JobView, v *contract.Variant, mv *contract.MachineVie
 	ram := mv.Inventory.RAMBytes
 	for _, pool := range mv.Sample.Pools {
 		if pool.CapacityBytes != 0 && (pool.Name == "ram" || pool.Name == lane.RAMPool) {
-			ram = min(ram, pool.CapacityBytes-min(pool.CapacityBytes, pool.ReserveBytes))
+			ram = min(ram, pool.AdmissionCapacity())
 		}
 	}
 	var findings []string

@@ -194,7 +194,16 @@ type WebhookOutcome struct {
 	RetryAt   *time.Time `json:"retry_at,omitempty"`
 }
 
+// HostBudget is the owner's queue-side interactive profile. RAM units are GiB.
+type HostBudget struct {
+	CPUCores  float64 `json:"cpu_budget_cores,omitempty"`
+	MemoryGB  uint64  `json:"memory_budget_gb,omitempty"`
+	ReserveGB uint64  `json:"interactive_reserve_gb,omitempty"`
+}
+
 type HostOff struct {
+	Action string `json:"action,omitempty"` // budget or clear_budget, empty for off/on
+	HostBudget
 	Machine        string     `json:"machine"`
 	Device         string     `json:"device,omitempty"` // one device; "" = whole host
 	Off            bool       `json:"off"`
@@ -204,6 +213,7 @@ type HostOff struct {
 }
 
 type HostState struct {
+	Budget     HostBudget        `json:"budget,omitzero"` // separate from the installed role carried across upgrades
 	Machine    string            `json:"machine"`
 	Role       string            `json:"role,omitempty"`        // node | services | interactive, as last reported (or imported from r6.77)
 	SliceGB    float64           `json:"slice_gb,omitempty"`    // interactive: the RAM it lends at most, likewise

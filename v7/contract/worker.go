@@ -344,6 +344,7 @@ type PlanSample struct {
 
 // Launch is everything a worker needs to run one exact attempt.
 type Launch struct {
+	Background       bool                     `json:"background,omitempty"` // queue-side interactive profile
 	PlannedOn        PlanSample               `json:"planned_on,omitzero"`
 	Ref              AttemptRef               `json:"ref"`
 	Project          string                   `json:"project"`

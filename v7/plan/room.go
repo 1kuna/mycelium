@@ -96,7 +96,7 @@ func ReservationFits(sample contract.Sample, running []contract.RunningAttempt, 
 func accountMemory(mv *contract.MachineView) *machine {
 	m := &machine{v: mv, pools: map[string]*pool{}}
 	for _, pl := range mv.Sample.Pools {
-		m.pools[pl.Name] = &pool{ceil: clampBytes(pl.Ceiling()), slack: clampBytes(pl.FreeBytes) - clampBytes(pl.ReserveBytes)}
+		m.pools[pl.Name] = &pool{ceil: clampBytes(pl.Ceiling()), slack: clampBytes(pl.FreeBytes) - clampBytes(pl.AdmissionReserve())}
 		m.startHeld = m.startHeld || pl.BlocksStart()
 		m.atReserve = m.atReserve || pl.AtReserve()
 	}
@@ -354,7 +354,7 @@ func every(*holder) bool { return true }
 func (m *machine) ramCapacity() int64 {
 	for _, p := range m.v.Sample.Pools {
 		if p.Name == "ram" {
-			return clampBytes(p.CapacityBytes - min(p.CapacityBytes, p.ReserveBytes))
+			return clampBytes(p.AdmissionCapacity())
 		}
 	}
 	return clampBytes(m.v.Inventory.RAMBytes)

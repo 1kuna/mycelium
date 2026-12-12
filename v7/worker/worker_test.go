@@ -146,7 +146,10 @@ func TestLostReplyRedeliversStartAndRunsOnce(t *testing.T) {
 	shared := filepath.Join(t.TempDir(), "input")
 	model := filepath.Join(t.TempDir(), "model")
 	h.w.cfg.Stager = fakeStager{env: map[string]string{"MYCE_INPUT_FIXTURE": shared, "MYCE_MODEL_FIXTURE": model}}
-	d := start(ref1, func(l *contract.Launch) { l.Outputs = map[string]string{"r.txt": "r.txt"} })
+	d := start(ref1, func(l *contract.Launch) {
+		l.Outputs = map[string]string{"r.txt": "r.txt"}
+		l.Background = true
+	})
 	h.api.drop = 1
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{d}}) // lost on the way back
 	h.cycle()
@@ -164,6 +167,9 @@ func TestLostReplyRedeliversStartAndRunsOnce(t *testing.T) {
 		t.Fatalf("running attempt not reported: %+v", r)
 	}
 	spec := h.runner.spec(0)
+	if !spec.Background {
+		t.Fatal("lost the queue's interactive host priority")
+	}
 	want := []string{shared, model}
 	slices.Sort(want)
 	if !slices.Equal(spec.InputPaths, want) {

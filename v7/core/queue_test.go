@@ -2192,6 +2192,92 @@ func TestPolicyRevisionAndLedger(t *testing.T) {
 	}
 }
 
+func TestHostBudgetMaintenance(t *testing.T) {
+	e := newEnv(t)
+	e.checkin("m1", "s1")
+	set := contract.HostOff{Machine: "m1", Action: "budget", HostBudget: contract.HostBudget{CPUCores: 2, MemoryGB: 4, ReserveGB: 8}}
+	if _, err := e.q.SetHostOff(e.ctx, set); code(err) != "host_not_drained" {
+		t.Fatalf("changed a live host: %v", err)
+	}
+	if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range []func(*contract.HostOff){
+		func(r *contract.HostOff) { r.Action = "" },
+		func(r *contract.HostOff) { r.Action = "clear_budget" },
+		func(r *contract.HostOff) { r.Device = "card" },
+		func(r *contract.HostOff) { r.Stop = true },
+		func(r *contract.HostOff) { r.CPUCores = 9 },
+		func(r *contract.HostOff) { r.MemoryGB = 0 },
+		func(r *contract.HostOff) { r.ReserveGB = 29 },
+	} {
+		bad := set
+		change(&bad)
+		if _, err := e.q.SetHostOff(e.ctx, bad); code(err) != "host_control_invalid" {
+			t.Fatalf("accepted %+v: %v", bad, err)
+		}
+	}
+	st, err := e.q.SetHostOff(e.ctx, set)
+	if err != nil || st.Off == "" || st.Budget != set.HostBudget {
+		t.Fatalf("profile %+v: %v", st, err)
+	}
+	e.reopen()
+	e.checkin("m1", "s1")
+	st, err = e.q.HostState(e.ctx, "m1")
+	if err != nil || st.Off == "" || st.Budget != set.HostBudget {
+		t.Fatalf("lost profile after restart: %+v %v", st, err)
+	}
+	st, err = e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Action: "clear_budget"})
+	if err != nil || st.Off == "" || st.Budget != (contract.HostBudget{}) {
+		t.Fatalf("clear profile %+v: %v", st, err)
+	}
+}
+
+func TestHostBudgetAdmission(t *testing.T) {
+	for _, b := range []contract.HostBudget{
+		{CPUCores: 1, MemoryGB: 8, ReserveGB: 8},
+		{CPUCores: 4, MemoryGB: 2, ReserveGB: 8},
+	} {
+		e := newEnv(t)
+		e.cfg.Planner = plan.New()
+		e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
+			v, err := cpuVariants(s, ext)
+			v[0].FirstRunHost = 2 << 30
+			return v, err
+		}
+		e.reopen()
+		e.checkin("m1", "s1")
+		for _, request := range []contract.HostOff{
+			{Machine: "m1", Off: true},
+			{Machine: "m1", Action: "budget", HostBudget: b},
+			{Machine: "m1"},
+		} {
+			if _, err := e.q.SetHostOff(e.ctx, request); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e.submit(spec("one"))
+		e.submit(spec("two"))
+		e.tick()
+		// An owner burst between planning and the first offer must withhold it.
+		sample := contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 << 30, FreeBytes: 9 << 30}}}
+		reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Sample: sample})
+		if err != nil || find(reply, contract.ActStart) != nil || sample.Pools[0].BudgetBytes != 0 {
+			t.Fatalf("burst or changed raw sample: %+v %v", reply, err)
+		}
+		reply = e.checkin("m1", "s1")
+		d := find(reply, contract.ActStart)
+		if d == nil || !d.Launch.Background || len(reply.Directives) != 1 {
+			t.Fatalf("budget %+v: want one background start, got %+v", b, reply)
+		}
+		e.checkin("m1", "s1", running(d.Ref))
+		e.tick()
+		if find(e.checkin("m1", "s1", running(d.Ref)), contract.ActStart) != nil {
+			t.Fatalf("second job exceeded %+v", b)
+		}
+	}
+}
+
 func TestHostMaintenanceStopsAndReportsQuiescence(t *testing.T) {
 	e := newEnv(t)
 	j := e.submit(spec("x"))
@@ -2199,6 +2285,9 @@ func TestHostMaintenanceStopsAndReportsQuiescence(t *testing.T) {
 	hs, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true, Stop: true, Reason: "v7 cutover"})
 	if err != nil || hs.Off != "v7 cutover" || hs.Quiescent {
 		t.Fatalf("%+v %v", hs, err)
+	}
+	if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Action: "clear_budget"}); code(err) != "host_not_drained" {
+		t.Fatalf("changed a budget during drain: %v", err)
 	}
 	if find(e.checkin("m1", "s1", running(r)), contract.ActStop) == nil {
 		t.Fatal("no maintenance stop")

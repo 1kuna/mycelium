@@ -767,8 +767,25 @@ func TestCheckCatchesBrokenPlans(t *testing.T) {
 	}
 }
 
-// A shared interactive host lends at most its CPU slice, however many cores
-// it has idle (r6.77's measured allowance, carried at cutover).
+func TestInteractiveRAMBudget(t *testing.T) {
+	m := node("shared", 16, 64)
+	m.Role, m.Inventory.Role, m.Inventory.SliceCores = "interactive", "interactive", 3
+	ram := &m.Sample.Pools[0]
+	ram.ReserveBytes, ram.InteractiveReserveBytes, ram.BudgetBytes = gb, 8*gb, 4*gb
+	large := cpuJob("large", 1, 5)
+	if p := planChecked(t, snapshot([]contract.MachineView{m}, large)); len(p.Starts) != 0 || p.Reasons[large.ID].Code != contract.ReasonCantRunAnywhere {
+		t.Fatalf("oversized job on a shared host: %+v", p)
+	}
+	resident := cpuJob("resident", 1, 2)
+	run(&m, &resident, t0.Add(-time.Minute))
+	ram.FreeBytes = 7 * gb
+	m.Sample.Attempts[0].HighWater = map[string]uint64{"ram": 3 * gb}
+	if p := planChecked(t, snapshot([]contract.MachineView{m}, resident, cpuJob("waiting", 1, 1))); len(p.Starts)+len(p.Stops) != 0 {
+		t.Fatalf("owner burst should only block admission: %+v", p)
+	}
+}
+
+// CPU capacity also applies after every holder releases.
 func TestInteractiveHostLendsOnlyItsSlice(t *testing.T) {
 	m := node("shared", 16, 64)
 	m.Role, m.Inventory.Role, m.Inventory.SliceCores = "interactive", "interactive", 3
