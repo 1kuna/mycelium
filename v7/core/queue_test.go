@@ -876,9 +876,14 @@ func TestEnvironmentBuildHostFailureRoutesElsewhere(t *testing.T) {
 	}
 }
 
-func TestEnvironmentHeadroomRefusalKeepsRetryBudget(t *testing.T) {
-	for _, code := range []string{contract.CauseDiskHeadroom, contract.CauseMemoryHeadroom} {
-		t.Run(code, func(t *testing.T) {
+func TestHeadroomRefusalKeepsRetryBudget(t *testing.T) {
+	for _, cause := range []*contract.Cause{
+		{Operation: "environment", Class: "host", Code: contract.CauseDiskHeadroom, Reason: "waiting for host headroom"},
+		{Operation: "environment", Class: "host", Code: contract.CauseMemoryHeadroom, Reason: "waiting for host headroom"},
+		// The worker's scratch-space check runs before it has an attempt spool.
+		{Operation: "staging", Class: "storage_full", Code: contract.CauseDiskHeadroom},
+	} {
+		t.Run(cause.Operation+"/"+cause.Code, func(t *testing.T) {
 			e := newEnv(t)
 			e.cfg.Planner = plan.New()
 			e.reopen()
@@ -891,7 +896,6 @@ func TestEnvironmentHeadroomRefusalKeepsRetryBudget(t *testing.T) {
 			if st == nil {
 				t.Fatal("machine was not offered the job")
 			}
-			cause := &contract.Cause{Operation: "environment", Class: "host", Code: code, Reason: "waiting for host headroom"}
 			reply := e.checkin("m1", "s1", contract.AttemptReport{Ref: st.Ref, Phase: contract.PhaseRefused, Cause: cause})
 			if retry := find(reply, contract.ActStart); retry != nil {
 				t.Fatalf("immediately retried on the machine waiting for headroom: %+v", retry)
@@ -902,7 +906,7 @@ func TestEnvironmentHeadroomRefusalKeepsRetryBudget(t *testing.T) {
 				t.Fatalf("headroom refusal state %s, retries %d, losses %d, starts %d, cause %+v",
 					got.State, got.InfrastructureRetries, got.Losses, got.Starts, got.ExecutionCause)
 			}
-			if code == contract.CauseMemoryHeadroom {
+			if cause.Code == contract.CauseMemoryHeadroom {
 				e.checkin("m2", "s2")
 				e.tick()
 				if retry := find(e.checkin("m2", "s2"), contract.ActStart); retry == nil || retry.Ref.Job != j.ID {
@@ -911,8 +915,15 @@ func TestEnvironmentHeadroomRefusalKeepsRetryBudget(t *testing.T) {
 				return
 			}
 			e.reopen()
+			e.checkin("m1", "s1")
+			e.tick()
 			if retry := find(e.checkin("m1", "s1"), contract.ActStart); retry != nil {
 				t.Fatal("the headroom wait did not survive a queue restart")
+			}
+			got = e.job(j.ID)
+			if got.ExecutionCause == nil || *got.ExecutionCause != *cause || got.Hold == nil || got.Hold.Scope != "m1" ||
+				!strings.Contains(got.Hold.Detail, cmp.Or(cause.Reason, cause.Code)) || e.lastObs().Outcome != contract.OutcomePlanned {
+				t.Fatalf("after restart: cause %+v, hold %+v, observation %s", got.ExecutionCause, got.Hold, e.lastObs().Outcome)
 			}
 			e.clock.Advance(contract.EnvironmentRetryDelay)
 			e.checkin("m1", "s1")

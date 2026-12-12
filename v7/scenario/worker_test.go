@@ -362,6 +362,86 @@ func TestScenarioWorker(t *testing.T) {
 	})
 }
 
+func TestLaunchFullCustodyDisk(t *testing.T) {
+	if _, err := os.Stat("/dev/full"); os.IsNotExist(err) {
+		t.Skip("requires /dev/full to fail the first custody write with ENOSPC")
+	}
+	l := newLive(t)
+	l.eventually("workers registered", 10*time.Second, func() bool {
+		view, err := l.node.Queue.View(l.ctx)
+		return err == nil && len(view.Machines) == 2
+	})
+	for range 3 {
+		checkFullCustodyDisk(t, l)
+	}
+}
+
+func checkFullCustodyDisk(t *testing.T, l *live) {
+	t.Helper()
+	const machine = "fake-1"
+	// Hold the only route until its first journal write will hit a full disk.
+	if _, err := l.node.Queue.SetHostOff(l.ctx, contract.HostOff{Machine: machine, Off: true, Reason: "setup"}); err != nil {
+		t.Fatal(err)
+	}
+	j := l.submit(contract.Spec{
+		Name: "custody", Project: "proj", AllowedMachines: []string{machine},
+		Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cpu"}}},
+		Run:   contract.RunSpec{Command: []string{"true"}},
+	})
+	tmp := filepath.Join(l.workers[machine].node.StateRoot, "custody", j.ID+"-1.json.tmp")
+	if err := os.Symlink("/dev/full", tmp); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.node.Queue.SetHostOff(l.ctx, contract.HostOff{Machine: machine}); err != nil {
+		t.Fatal(err)
+	}
+	l.eventually("first custody write settles", 20*time.Second, func() bool {
+		j = l.job(j.ID)
+		return j.State.Terminal() || j.Attempt > 1 || j.Hold != nil && j.Hold.Kind == contract.ReasonRetrying && j.Hold.Scope == machine && j.ExecutionCause != nil
+	})
+	if j.State != contract.StateQueued || j.Attempt != 1 || j.Starts != 0 || j.Losses != 0 || j.InfrastructureRetries != 0 ||
+		j.ExecutionCause == nil || j.ExecutionCause.Operation != "start" || j.ExecutionCause.Code != contract.CauseDiskHeadroom ||
+		j.Hold == nil || j.Hold.Kind != contract.ReasonRetrying || j.Hold.By == nil || j.Hold.Detail != j.ExecutionCause.Reason {
+		t.Fatalf("first write: %s, attempts %d, starts %d, losses %d, cause %+v, hold %+v", j.State, j.Attempt, j.Starts, j.Losses, j.ExecutionCause, j.Hold)
+	}
+	if _, err := os.Lstat(tmp); !os.IsNotExist(err) {
+		t.Fatalf("failed custody write left %s: %v", tmp, err)
+	}
+}
+
+func TestLaunchSidecarExhaustsAttemptCap(t *testing.T) {
+	l := newLive(t)
+	limit := 0.125
+	port := 0
+	j := l.submit(contract.Spec{
+		Name: "sidecar-cap", Project: "proj", MemoryLimitGB: &limit,
+		Needs:         contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cpu"}}, HostMemoryGB: 1},
+		KeepOnFailure: []contract.KeepFile{{Path: "sidecar-started"}},
+		Run: contract.RunSpec{Command: []string{"true"}, Sidecars: []contract.Sidecar{{
+			Name: "server", Port: &port, Readiness: &contract.Readiness{Path: "/", Timeout: "10s"},
+			Command: []string{"python3", "-I", "-c", `import sys, time
+with open("sidecar-started", "w") as f:
+    f.write(sys.argv[1])
+data = bytearray(160 << 20)
+time.sleep(20)`, l.marker},
+		}}},
+	})
+	l.eventually("sidecar exit settles", 25*time.Second, func() bool {
+		j = l.job(j.ID)
+		return j.State.Terminal() || j.ExecutionCause != nil
+	})
+	if j.State != contract.StateFailed || j.DiagnosticCode != "memory_killed" || j.Attempt != 1 || j.Starts != 0 || j.StartedAt != nil ||
+		j.ExecutionCause == nil || j.ExecutionCause.Class != "job" || j.ExecutionCause.Code != "memory_killed" {
+		t.Fatalf("sidecar cap: %s (%s), attempts %d, starts %d, cause %+v", j.State, j.DiagnosticCode, j.Attempt, j.Starts, j.ExecutionCause)
+	}
+	if j.KeptFiles[1]["sidecar-started"].SizeBytes != int64(len(l.marker)) {
+		t.Fatalf("missing evidence the sidecar started before the kill: %+v", j.KeptFiles)
+	}
+	if len(j.MemoryAttempts) != 1 || j.MemoryAttempts[0].MemoryPeak == nil || j.MemoryAttempts[0].MemoryPeak.HostGB < limit {
+		t.Fatalf("lost the charge that crossed the limit: %+v", j.MemoryAttempts)
+	}
+}
+
 // An ephemeral job's transferred result survives the deletion of its worker data.
 func TestScenarioEphemeralWorkerData(t *testing.T) {
 	transfer, accept := make(chan struct{}), make(chan struct{})

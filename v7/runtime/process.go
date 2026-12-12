@@ -39,7 +39,7 @@ type group interface {
 	memory() (uint64, float64, error) // RAM footprint by the counting rule, CPU seconds
 	peak() uint64                     // the kernel's high-water of the tree's RAM charge; 0 where it keeps none
 	contained() bool                  // the kernel enforces the attempt's memory cap
-	oomKilled() bool
+	oomKilled() (killed, atLimit bool)
 	close()
 }
 
@@ -51,10 +51,18 @@ type exitRecord struct {
 	Code     int        `json:"code"`
 	Signaled bool       `json:"signaled,omitempty"`
 	DiskFull bool       `json:"disk_full,omitempty"`
+	Resource string     `json:"resource,omitempty"`
 	Cause    string     `json:"cause,omitempty"`
 	Fault    string     `json:"fault,omitempty"`
 	Started  *time.Time `json:"started,omitempty"` // when main began, if it did
 	At       time.Time  `json:"at"`
+}
+
+func (r exitRecord) headroom() *contract.Cause {
+	if r.DiskFull {
+		r.Resource = contract.CauseDiskHeadroom
+	}
+	return contract.Cause{Operation: "launch", Class: "host", Code: r.Resource}.Headroom(nil)
 }
 
 // cause is the public cause of a fault the supervisor recorded.
@@ -65,6 +73,9 @@ func (r exitRecord) cause() *contract.Cause {
 	case faultCommand:
 		return &contract.Cause{Operation: "launch", Class: "job", Code: r.Fault}
 	case faultLauncher, faultSuper:
+		if pressure := r.headroom(); pressure != nil {
+			return pressure
+		}
 		return &contract.Cause{Operation: "launch", Class: "host", Code: r.Fault}
 	}
 	return nil
@@ -83,12 +94,11 @@ type process struct {
 	drained  chan struct{} // an adopted tree's log tail has written all of it; nil without one
 	exit     contract.Exit
 
-	mu        sync.Mutex
-	high      map[string]uint64
-	clean     bool
-	capKilled bool
-	capRAM    uint64 // the reading that crossed the cap
-	started   time.Time
+	mu      sync.Mutex
+	high    map[string]uint64
+	clean   bool
+	capRAM  uint64 // the reading that crossed the cap
+	started time.Time
 }
 
 func newProcess(h host, p *plan, g group, leader int, birth string) *process {
@@ -343,8 +353,10 @@ func (p *process) watch(wait func() error) {
 			}
 		}
 	}
+	killed, atLimit := p.g.oomKilled()
 	p.mu.Lock()
-	exit.OOM = p.capKilled || p.g.oomKilled()
+	exit.OOM = p.capRAM > 0 || killed
+	exit.MemoryLimitHit = p.capRAM > 0 || atLimit && p.plan.MemoryLimit > 0
 	// Read before the group goes: an allocation and a kernel kill between
 	// two samples leave no reading of the peak but this one.
 	exit.RAMPeak = max(p.capRAM, p.g.peak())
@@ -434,7 +446,7 @@ func (p *process) enforceCap() {
 		ram, _, err := p.g.memory()
 		if err == nil && ram > p.plan.MemoryLimit {
 			p.mu.Lock()
-			p.capKilled, p.capRAM = true, ram
+			p.capRAM = ram
 			p.mu.Unlock()
 			p.Kill()
 			return
