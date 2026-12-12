@@ -379,7 +379,8 @@ func TestDestinations(t *testing.T) {
 	}
 	// A public HTTPS URL that resolves to a private address is refused when
 	// it connects, not only when it is written.
-	if failure := parseAllow(nil).post(context.Background(), "https://127.0.0.1:1/x", webhookEvent{}); failure != "receiver_destination_denied" {
+	event := webhookEvent{ID: "job-completion/a", Event: contract.EventCompleted, JobID: "a", State: "succeeded"}
+	if failure := parseAllow(nil).post(t.Context(), "https://127.0.0.1:1/x", event); failure != "receiver_destination_denied" {
 		t.Errorf("loopback over https without an allowance: %q", failure)
 	}
 }
