@@ -93,6 +93,12 @@ func TestCLIGolden(t *testing.T) {
 		{name: "status fleet", args: []string{"status"}, setup: func(f *fakeAPI) {
 			f.status = contract.CompactStatus{Counts: map[string]int{"running": 1, "waiting": 2, "available": 1}, Machines: []contract.CompactMachine{{ID: "m1", State: "idle"}}}
 		}, stdout: "ok: 1 running, 2 waiting, 0 paused; 1 of 1 hyphae available.\nnext: none\n"},
+		{name: "status replicas", args: []string{"status"}, setup: func(f *fakeAPI) {
+			f.status.Replicas = []contract.ReplicaDevice{
+				{Parent: "j", Name: "chat", Machine: "m", Device: "cuda:0", Running: 2, Draining: 1},
+				{Parent: "j", Name: "chat", Machine: "m", Device: "cuda:1", Reason: "production holds device"},
+			}
+		}, stdout: "~replicas chat (j) m/cuda:0: 2 running, 0 starting, 1 draining\nreplicas chat (j) m/cuda:1: production holds device"},
 		{name: "status attention", args: []string{"status"}, setup: func(f *fakeAPI) {
 			f.status = contract.CompactStatus{Jobs: []contract.CompactJob{{ID: "j1", State: contract.StateQueued, Reason: "needs a lock", Next: "fix uv.lock"}}}
 		}, stdout: "attention: 0 running, 0 waiting, 0 paused; 0 of 0 hyphae available; job j1 queued: needs a lock.\nnext: fix uv.lock\n"},

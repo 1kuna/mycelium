@@ -7,7 +7,15 @@
 
 ## Reading `myce status`
 
-- Default text: two lines. The first is the state (`ok` or `attention`),
+During an [interactive replica set](services.md#immediate-replica-admission),
+`myce status` shows the service name, parent ID and process counts on each
+device. `starting` includes sidecar loading. `running` counts started main
+commands. `draining` keeps a stopping grant visible through release. Empty
+devices show their placement constraint or spare capacity. The last plan's
+rows are in `myce status --json` under `replicas`. Check the service itself
+for connected request capacity.
+
+- The first two lines summarize the fleet. The first is the state (`ok` or `attention`),
   the counts of running, waiting and paused jobs and available hyphae, and
   the first thing that needs someone; the second is `next:` and its action.
   The queue's web page at `/` shows each machine and job from the same

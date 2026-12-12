@@ -645,6 +645,7 @@ type JobView struct {
 	Inputs          []string // input cache keys (InputKeys): the warm-cache tie
 	Group           string   // fan-out parent: its pieces share GroupLimit
 	GroupLimit      int      // the parent's max_concurrency, 0 = none
+	ReplicaName     string   // service name for members of a replica set
 	Allowed         []string // project and job allow-lists, intersected; nil = any
 	Excluded        []string
 	PinHost         string
@@ -727,6 +728,7 @@ func SharesDevice(heldWhole, wantedWhole bool) bool { return !heldWhole && !want
 
 // Plan is the planner's whole answer for one snapshot.
 type Plan struct {
+	Replicas []ReplicaDevice
 	At       time.Time
 	Starts   []Start
 	Stops    []Stop

@@ -41,6 +41,7 @@ func noRoom(available int, why string) error {
 func (q *Queue) grantReplicas(w *txn, jobs []*store.Job, variants []contract.Variant) error {
 	s := q.snapshot()
 	parent := jobs[0]
+	parent.Replicas = true
 	for _, child := range jobs[1:] {
 		v := q.jobView(child, nil)
 		v.Variants = variants

@@ -72,6 +72,25 @@ func TestReplicaAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.until("production starts", m.runsAny(incoming.ID))
+	f.step()
+	f.tick()
+	status, body = f.call("GET", "/api/status", nil)
+	var fleetStatus contract.CompactStatus
+	if status != 200 || json.Unmarshal(body, &fleetStatus) != nil || len(fleetStatus.Replicas) != 2 {
+		t.Fatalf("missing device status after restart: %d %+v", status, fleetStatus.Replicas)
+	}
+	for _, row := range fleetStatus.Replicas {
+		if row.Parent != parent.ID || row.Machine != m.id {
+			t.Fatalf("wrong replica identity: %+v", row)
+		}
+		if row.Device == m.attempt(incoming.ID).launch.Devices[0] {
+			if row.Running != 0 || !strings.Contains(row.Reason, "production") {
+				t.Fatalf("empty card: %+v", row)
+			}
+		} else if row.Running != 1 || row.Reason != "" {
+			t.Fatalf("remaining replica: %+v", row)
+		}
+	}
 	if err := m.exit(incoming.ID, 0, nil); err != nil {
 		t.Fatal(err)
 	}

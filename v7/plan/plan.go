@@ -34,6 +34,7 @@ func (planner) Plan(s contract.Snapshot) contract.Plan {
 	}
 	p.settle()
 	p.out.Idle = p.idle(p.advise())
+	p.replicaDevices()
 	return p.out
 }
 

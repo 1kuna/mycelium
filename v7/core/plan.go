@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"maps"
 	"slices"
 	"time"
@@ -224,6 +225,9 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	}
 	if p := q.jobs[j.Parent]; p != nil && p.Spec.FanOut != nil {
 		v.Group, v.GroupLimit = p.ID, p.Spec.FanOut.MaxConcurrency
+		if p.Replicas {
+			v.ReplicaName = cmp.Or(p.Spec.Name, p.ID)
+		}
 	}
 	v.Allowed = q.allowedMachines(s)
 	v.PinHost, v.PinDevice = pinsOf(s)

@@ -22,6 +22,7 @@ import (
 // one sentence with its next action in Detail ("SENTENCE; next: ACTION").
 func Status(v contract.View, local *contract.CompactLocal) contract.CompactStatus {
 	out := contract.CompactStatus{Now: v.At, Counts: map[string]int{}, Numbers: numbers(v), Alerts: Alerts(v), Local: local}
+	out.Replicas = v.Plan.Replicas
 	for _, j := range v.Jobs {
 		switch {
 		case j.State == contract.StatePaused:
@@ -561,6 +562,9 @@ func (s *server) document(v contract.View, o statusQuery) statusDoc {
 	doc.JobsPage = page
 	if !o.wants("machines", "storage") {
 		doc.Machines, doc.Hosts = nil, nil
+	}
+	if !o.wants("machines") {
+		doc.Replicas = nil
 	}
 	if !o.wants("health", "alerts", "diagnostics") {
 		doc.Alerts = nil
