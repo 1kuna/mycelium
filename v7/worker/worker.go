@@ -130,6 +130,7 @@ type worker struct {
 	diskNeed          map[string]uint64 // accepted check-in: volume -> bytes needed above the floor
 	retiredCaches     []contract.RetiredCache
 	memoryAt          time.Time // when the last memory reading finished on this clock
+	reportFreshMemory bool      // the last check-in carried an old memory reading
 	owners            ownersPeak
 	period            time.Duration
 	custodyProofs     bool   // learned from a successful queue check-in
@@ -832,6 +833,12 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 	} else {
 		w.sample.At, w.sample.Pools, w.sample.Attempts = s.At, s.Pools, s.Attempts
 	}
+	if w.reportFreshMemory {
+		// A heartbeat can miss each fresh sample when the two loops run at
+		// the same cadence. Report recovery now so the queue can offer work.
+		w.reportFreshMemory = false
+		w.poke()
+	}
 	before := w.phasesLocked()
 	if full {
 		w.ownerRule(s)
@@ -958,6 +965,7 @@ func (w *worker) checkin() contract.Checkin {
 	c.Sample.DarwinJobsUnavailable = unavailable
 	c.Sample.RetiredCaches = slices.Clone(w.retiredCaches)
 	c.Sample.MemoryStale = w.clock.Now().Sub(w.memoryAt) > w.period
+	w.reportFreshMemory = c.Sample.MemoryStale
 	if !w.sentInv {
 		inv := w.inventory
 		c.Inventory = &inv

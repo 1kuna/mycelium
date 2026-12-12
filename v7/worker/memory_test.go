@@ -89,8 +89,17 @@ func TestUnifiedLoadPreservesReserveAndSlack(t *testing.T) {
 	if s := h.api.last().Sample; !s.MemoryStale {
 		t.Fatal("blocked read advertised cached RAM for new starts")
 	}
+	select {
+	case <-h.w.wake:
+	default:
+	}
 	close(gate)
 	<-finished
+	select {
+	case <-h.w.wake:
+	default:
+		t.Fatal("fresh RAM did not wake check-in after a stale report")
+	}
 	h.w.cycle(h.ctx)
 	check(h.api.last().Sample, slack)
 	if r := h.api.last().Sample.Attempts[0]; r.Clean || r.HighWater["ram"] != expected {
