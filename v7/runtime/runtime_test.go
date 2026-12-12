@@ -439,8 +439,16 @@ func TestJobWaitsForRecordedCustody(t *testing.T) {
 	}
 
 	s = spec(t, `touch ran`)
+	s.MemoryLimit = 1 // even the supervisor alone exceeds this cap
 	var leader int
-	s.Record = func(c contract.Custody) error { leader = c.Leader; return errors.New("disk full") }
+	s.Record = func(c contract.Custody) error {
+		leader = c.Leader
+		time.Sleep(2 * contract.MemoryPeriod)
+		if !alive(leader) {
+			t.Error("supervisor lost while recording custody, before the attempt began")
+		}
+		return errors.New("disk full")
+	}
 	if _, err := New(Config{}).Start(context.Background(), s); err == nil {
 		t.Fatal("Start succeeded without a recorded custody")
 	}

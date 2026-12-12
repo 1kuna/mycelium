@@ -162,17 +162,24 @@ esac
                 self.assertGreater(before, CACHE_CAP)
                 self.assertLessEqual(after, CACHE_CAP)
 
-    def test_worker_uses_supplied_cache(self):
+    def test_worker_uses_attempt_scratch(self):
         runner = Path(__file__).resolve().with_name('gate-go-cache.py')
         with tempfile.TemporaryDirectory() as folder:
-            cache = fake_cache(Path(folder))
+            scratch = Path(folder)
+            cache = fake_cache(scratch)
             entry = old_cache_entry(cache, OBJECT)
-            env = dict(os.environ, GOCACHE=str(cache), MYCE_JOB_ID='fixture-job', **CACHE_ENV)
-            run = subprocess.run([sys.executable, runner, 'sh', '-c', 'printf "%s" "$GOCACHE"'],
+            env = dict(os.environ, MYCE_JOB_ID='fixture-job', MYCE_SCRATCH_DIR=folder, **CACHE_ENV)
+            env.pop('GOCACHE', None)
+            run = subprocess.run([sys.executable, runner, 'sh', '-c', 'echo "$GOCACHE"; echo "$GOTMPDIR"'],
                                  env=env, capture_output=True, text=True, check=True)
-            self.assertEqual(run.stdout, str(cache))
+            self.assertEqual(run.stdout.splitlines(), [str(cache), folder])
             self.assertEqual(entry.stat().st_size, 2 * CACHE_CAP)
             self.assertEqual(list(cache.parent.iterdir()), [cache])
+        for invalid in ('', '.', folder):
+            env['MYCE_SCRATCH_DIR'] = invalid
+            run = subprocess.run([sys.executable, runner, 'true'], env=env, capture_output=True, text=True)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("absolute scratch directory", run.stderr)
 
     def test_next_gate_trims_after_sigterm(self):
         runner = Path(__file__).resolve().with_name('gate-go-cache.py')

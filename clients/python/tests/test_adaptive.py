@@ -1,12 +1,16 @@
 import io
+import hashlib
 import json
+from contextlib import redirect_stderr
+from pathlib import Path
 import socket
+import tempfile
 import threading
 import time
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
-from mycelium import Client
+from mycelium import Client, TransferStalledError
 from mycelium.transfer import _ProgressSocket
 
 
@@ -33,6 +37,48 @@ class Reply(io.BytesIO):
 
 
 class AdaptiveTests(unittest.TestCase):
+    def test_interrupted_download_resumes_or_exhausts_one_window(self):
+        body = b"accepted artifact"
+        ref = {"sha256": hashlib.sha256(body).hexdigest(), "size_bytes": len(body)}
+        for returns in (True, False):
+            with self.subTest(returns=returns), tempfile.TemporaryDirectory() as folder:
+                client = Client(token="fixture")
+                clock = client._clock = Clock()
+                client._jitter = lambda: 0
+                requests = []
+
+                def respond(request, **_):
+                    requests.append(request)
+                    reply = io.BytesIO(body[:4] if len(requests) == 1 else body[4:])
+                    if len(requests) == 1:
+                        reply.status, reply.headers = 200, {"Content-Length": str(len(body))}
+                    elif len(requests) == 2:
+                        raise ConnectionRefusedError("listener down")
+                    elif len(requests) == 3 or not returns:
+                        raise HTTPError(request.full_url, 502, "queue restarting", {}, io.BytesIO())
+                    else:
+                        reply.status = 206
+                        reply.headers = {"Content-Range": f"bytes 4-{len(body) - 1}/{len(body)}"}
+                    return reply
+
+                client._urlopen = respond
+                dest = Path(folder) / "artifact"
+                dest.write_bytes(b"previous output")
+                notice = io.StringIO()
+                with redirect_stderr(notice):
+                    if returns:
+                        client._download_ref(ref, dest)
+                        self.assertEqual(dest.read_bytes(), body)
+                        self.assertEqual(clock.sleeps, [1, 2, 4])
+                    else:
+                        with self.assertRaisesRegex(TransferStalledError, "queue still unavailable after 120s"):
+                            client._download_ref(ref, dest)
+                        self.assertEqual(dest.read_bytes(), b"previous output")
+                        self.assertEqual(clock.now, 120)
+                self.assertTrue(all(request.get_header("Range") == "bytes=4-" for request in requests[1:]))
+                self.assertEqual(list(Path(folder).iterdir()), [dest])
+                self.assertEqual(notice.getvalue(), "myce: queue appears to be restarting; retrying\n")
+
     def test_unchanged_waits_at_different_installation_latencies(self):
         for latency in (.002, 2):
             with self.subTest(latency=latency):

@@ -21,12 +21,20 @@ func TestPlanInvariantsOverGeneratedSnapshots(t *testing.T) {
 	causes, codes := map[contract.StopCause]int{}, map[string]int{}
 	for i := range 2000 {
 		s := randomSnapshot(r, 1+r.IntN(6), r.IntN(40))
+		for k := range s.Machines {
+			s.Machines[k].Allowance = 5 * time.Second
+		}
 		p := New().Plan(s)
 		for _, err := range Check(s, p) {
 			t.Errorf("snapshot %d: %v", i, err)
 		}
 		if again := New().Plan(s); fmt.Sprint(again) != fmt.Sprint(p) {
 			t.Fatalf("snapshot %d: plan is not deterministic", i)
+		}
+		for _, slot := range p.Idle {
+			if !slot.Legitimate && !slot.Opportunity {
+				t.Errorf("snapshot %d: idle slot %+v with expired wait %+v", i, slot, p.Reasons[slot.Job])
+			}
 		}
 		starts, waits = starts+len(p.Starts), waits+len(p.Reasons)-len(p.Starts)
 		for _, st := range p.Stops {

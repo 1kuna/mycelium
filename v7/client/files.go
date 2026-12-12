@@ -153,26 +153,23 @@ func (c *Client) GetPath(ctx context.Context, path string, ref contract.FileRef,
 	defer tmp.Close()
 	h := sha256.New()
 	var have int64
-	for have < ref.SizeBytes || have == 0 {
-		r := request{method: http.MethodGet, path: path, replay: true, header: http.Header{}}
+	r := request{method: http.MethodGet, path: path, replay: true, stream: true, header: http.Header{}}
+	err = c.exchange(ctx, r, func(resp *http.Response) error {
 		if have > 0 {
+			want := fmt.Sprintf("bytes %d-%d/%d", have, ref.SizeBytes-1, ref.SizeBytes)
+			if resp.StatusCode != http.StatusPartialContent || resp.Header.Get("Content-Range") != want {
+				return errors.New("queue returned an invalid download resume range")
+			}
+		}
+		n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, ref.SizeBytes-have+1))
+		have += n
+		if have > 0 && have < ref.SizeBytes {
 			r.header.Set("Range", fmt.Sprintf("bytes=%d-", have))
 		}
-		err := c.exchange(ctx, r, func(resp *http.Response) error {
-			if have > 0 && resp.StatusCode != http.StatusPartialContent {
-				return errors.New("queue ignored the resume range")
-			}
-			n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, ref.SizeBytes-have+1))
-			have += n
-			return err
-		})
-		var api *contract.APIError
-		if err != nil && (errors.As(err, &api) || ctx.Err() != nil) {
-			return err
-		}
-		if err == nil {
-			break
-		}
+		return err
+	})
+	if err != nil {
+		return err
 	}
 	if err := verify(h, have, ref); err != nil {
 		return err

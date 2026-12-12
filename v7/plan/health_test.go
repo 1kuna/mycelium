@@ -3,6 +3,7 @@ package plan
 import (
 	"slices"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 )
@@ -47,5 +48,52 @@ func TestCapacityActionsUseOtherwiseRunnableRoutes(t *testing.T) {
 	}
 	if slices.ContainsFunc(p.Capacity, func(a contract.CapacityAction) bool { return a.Job == blocked.ID }) {
 		t.Errorf("an action that leaves a CPU blocker was counted: %+v", p.Capacity)
+	}
+}
+
+// Reclaiming disk cannot open the route while another attempt still
+// holds the cores, even when that attempt has a known finish time.
+func TestCapacityAdviceRequiresRoomNow(t *testing.T) {
+	m := node("a", 4, 32)
+	m.Sample.Disk[0].FreeBytes = m.Sample.Disk[0].FloorBytes
+	busy := cpuJob("busy", 3, 4)
+	known(&busy, m.ID, 0, time.Hour, time.Minute, 1)
+	run(&m, &busy, t0.Add(-time.Minute))
+	j := cpuJob("waiting", 2, 4)
+	j.Variants[0].MinScratch = gb
+	p := planChecked(t, snapshot([]contract.MachineView{m}, busy, j))
+	if len(p.Capacity) != 0 {
+		t.Fatalf("a disk sweep would still leave the job waiting: %+v", p.Capacity)
+	}
+	j.Variants[0].CPUCores = 1
+	p = planChecked(t, snapshot([]contract.MachineView{m}, busy, j))
+	if len(p.Capacity) != 1 || p.Capacity[0].Cause != contract.CapacityDisk || p.Capacity[0].Bytes != gb {
+		t.Fatalf("expected a disk sweep to allow an immediate start: %+v", p.Capacity)
+	}
+}
+
+func TestShardedOpportunitiesRespectFences(t *testing.T) {
+	m := node("gpu", 8, 64, card{"xpu:0", "xpu", 16}, card{"xpu:1", "xpu", 16}, card{"xpu:2", "xpu", 16})
+	j := cardJob("port", "cuda", 1, 1, 4, 24)
+	j.Variants[0].Shardable = true
+	slots := func(jobs ...contract.JobView) []string {
+		p := planChecked(t, snapshot([]contract.MachineView{m}, jobs...))
+		var ids []string
+		for _, slot := range p.Idle {
+			if slot.Job == j.ID && slot.Opportunity && slot.Slot != "cpu" {
+				ids = append(ids, slot.Slot)
+			}
+		}
+		return ids
+	}
+	if got := slots(j); !slices.Equal(got, []string{"xpu:0", "xpu:1", "xpu:2"}) {
+		t.Fatalf("any two cards can share the load, got %v", got)
+	}
+	busy := cpuJob("busy", 4, 4)
+	run(&m, &busy, t0.Add(-time.Minute))
+	head := cardJob("head", "xpu", 1, 6, 4, 16)
+	head.PinDevice = "xpu:0"
+	if got := slots(busy, head, j); !slices.Equal(got, []string{"xpu:1", "xpu:2"}) {
+		t.Fatalf("the head needs its pinned card after CPU release, got %v", got)
 	}
 }

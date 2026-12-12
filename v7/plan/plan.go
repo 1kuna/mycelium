@@ -112,7 +112,7 @@ func (p *pass) countOpenings() {
 				continue
 			}
 			for vi := range j.v.Variants {
-				if r := p.evaluate(j, vi, m); r.startable() {
+				if p.routeNow(j, vi, m).startable() {
 					only = m
 					n++
 					break

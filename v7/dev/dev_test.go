@@ -5,8 +5,11 @@ package dev
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -15,10 +18,126 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/v7/api"
 	"mycelium/v7/cli"
 	"mycelium/v7/contract"
 	"mycelium/v7/runtime"
 )
+
+func TestResultTransferResumesAfterQueueRestart(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	cfg := QueueConfig{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: contract.NewFakeClock(time.Now()),
+		API: api.Options{Token: "fixture"}}
+	openQueue := func() *QueueNode {
+		t.Helper()
+		n, err := NewQueue(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	n := openQueue()
+	body := []byte("verified bytes across a restart")
+	ref := contract.FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256(body)), SizeBytes: int64(len(body))}
+	if err := n.Blobs.Put(ctx, bytes.NewReader(body), ref); err != nil {
+		n.Close()
+		t.Fatal(err)
+	}
+	listen := func(addr string) net.Listener {
+		t.Helper()
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { l.Close() })
+		return l
+	}
+	listener := listen("127.0.0.1:0")
+	addr := listener.Addr().String()
+	const prefix = 8
+	path := "/api/files/blobs/" + ref.SHA256
+	stream := make(chan net.Conn, 1)
+	first := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/jobs/fixture" {
+			json.NewEncoder(w).Encode(contract.Job{ID: "fixture", State: contract.StateSucceeded,
+				OutputRefs: contract.FileManifest{"result": ref}})
+			return
+		}
+		if r.URL.Path != path {
+			n.Handler.ServeHTTP(w, r)
+			return
+		}
+		// Send only the prefix before the test closes the listener and stream.
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		fmt.Fprintf(rw, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(body), body[:prefix])
+		if err := rw.Flush(); err != nil {
+			t.Error(err)
+		}
+		stream <- conn
+	})}
+	go first.Serve(listener)
+	t.Cleanup(func() { first.Close() })
+	queueClosed := false
+	t.Cleanup(func() {
+		if !queueClosed {
+			n.Close()
+		}
+	})
+	var notice bytes.Buffer
+	out := t.TempDir()
+	done := make(chan int, 1)
+	go func() {
+		done <- cli.Main([]string{"result", "fixture", "--out", out, "--queue", "http://" + addr,
+			"--token", cfg.API.Token, "--joining-file", ""}, strings.NewReader(""), io.Discard, &notice)
+	}()
+	select {
+	case conn := <-stream:
+		first.Close()
+		conn.Close()
+	case <-ctx.Done():
+		t.Fatal("download never started")
+	}
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	queueClosed = true
+	// Leave the listener down longer than the four-second stall window.
+	select {
+	case code := <-done:
+		t.Fatalf("download exited %d while the queue was down: %s", code, &notice)
+	case <-time.After(5 * time.Second):
+	}
+	reopened := openQueue()
+	t.Cleanup(func() { reopened.Close() })
+	restarted := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == path && r.Header.Get("Range") != "bytes=8-" {
+			t.Errorf("download did not resume: Range = %q", r.Header.Get("Range"))
+		}
+		reopened.Handler.ServeHTTP(w, r)
+	})}
+	go restarted.Serve(listen(addr))
+	t.Cleanup(func() { restarted.Close() })
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("download exited %d: %s", code, &notice)
+		}
+	case <-ctx.Done():
+		t.Fatal("download did not finish")
+	}
+	got, err := os.ReadFile(filepath.Join(out, "result"))
+	if err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("download = %q, error %v", got, err)
+	}
+	if got := notice.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "restarting; retrying") {
+		t.Fatalf("notice = %q", got)
+	}
+}
 
 // The test binary doubles as `myce` inside the dev session, and as the
 // runtime's attempt supervisor for the real workers.

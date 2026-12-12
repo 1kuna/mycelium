@@ -3,11 +3,8 @@ package wsl
 import (
 	"context"
 	"crypto/rand"
-	"errors"
-	"fmt"
 	"io"
 	"maps"
-	"net/rpc"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,28 +36,10 @@ func (r *Runner) Start(ctx context.Context, local contract.ProcessSpec) (contrac
 		s.Command[i] = r.Guest.translate(arg)
 	}
 	id := rand.Text()
-	var g contract.Custody
-	if err := r.Guest.Call(ctx, "Begin", Begin{id, s}, &g); err != nil {
-		return nil, fmt.Errorf("prepare WSL attempt: %w", err)
-	}
-	c := g
-	c.Dirs, c.Group = local.Dirs, groupPrefix+g.Group
-	var err error
-	if local.Record != nil {
-		err = local.Record(c)
-	}
-	decision := Confirm{id, err == nil}
-	confirmErr := r.Guest.Call(ctx, "Confirm", decision, new(bool))
+	c, err := startGuest(ctx, r.Guest.Call, Begin{ID: id, Spec: s}, local)
 	if err != nil {
 		return nil, err
 	}
-	if confirmErr != nil && transportError(confirmErr) {
-		// Replay the same decision after a broken pipe. The bridge keeps
-		// the resulting process under the original ID until it is collected.
-		_ = r.Guest.Call(ctx, "Confirm", decision, new(bool))
-	}
-	// Custody is already durable. Keep a handle even if the confirmation
-	// reply was lost, since a failed start could discard a running command.
 	return r.process(c, id, local.Logs, 0), nil
 }
 
@@ -144,11 +123,6 @@ func (p *process) watch(logs io.Writer, from int64) {
 	ctx, cancel := context.WithTimeout(p.conn.lifetime, time.Second)
 	defer cancel()
 	_ = p.conn.Call(ctx, "Forget", p.id, new(bool))
-}
-
-func transportError(err error) bool {
-	var serverErr rpc.ServerError
-	return !errors.As(err, &serverErr)
 }
 
 func tailLogs(path string, logs io.Writer, from int64, drain <-chan struct{}) {
