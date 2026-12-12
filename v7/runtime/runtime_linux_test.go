@@ -399,28 +399,33 @@ func TestStoppedSubreaperWaitsForInFlightForks(t *testing.T) {
 }
 
 func TestSessionKillsForkingThreadsAfterLeaderExit(t *testing.T) {
-	// Keep one child at a time. Bound the fixture even on a broken drain.
+	// Fork after the leader exits, then allocate only in the surviving
+	// thread so the child cannot put the attempt over its cap.
 	s := spec(t, `exec python3 -c '
 import ctypes, os, threading, time
 def worker():
     with open("pids", "w", buffering=1) as out:
         print(os.getpid(), file=out)
-        for _ in range(100):
-            child = os.fork()
-            if not child:
-                time.sleep(.05)
-                os._exit(0)
-            print(child, file=out)
-            os.waitpid(child, 0)
+        while not os.path.exists("go"):
+            time.sleep(.01)
+        child = os.fork()
+        if not child:
+            time.sleep(5)
+            os._exit(0)
+        print(child, file=out)
+        memory = b"x" * (128 * 1024 * 1024)
+        os.waitpid(child, 0)
+        os._exit(0)
 threading.Thread(target=worker).start()
 ctypes.CDLL(None).pthread_exit(None)
 '`)
 	s.Isolation = "unsandboxed"
+	s.MemoryLimit = 64 << 20
 	p := start(t, New(Config{}), s)
 	path := filepath.Join(s.Dirs.Work, "pids")
 	waitFor(t, "zombie leader with a forking sibling", func() bool {
 		pids := readPids(t, path)
-		if len(pids) < 3 {
+		if len(pids) == 0 {
 			return false
 		}
 		f, err := statFields(pids[0])
@@ -430,17 +435,15 @@ ctypes.CDLL(None).pthread_exit(None)
 	if live, err := sameProcess(leader, ""); err != nil || !live {
 		t.Errorf("thread group considered dead: %v", err)
 	}
-	if rss, _, err := procUsage(leader); err != nil || rss != 0 {
-		t.Errorf("exited leader RSS = %d, err = %v", rss, err)
-	}
-	if rss, _, err := p.(*process).g.memory(); err != nil || rss == 0 {
-		t.Errorf("session cap sample lost live members: RSS = %d, err = %v", rss, err)
-	}
-	if err := p.Kill(); err != nil {
+	if err := os.WriteFile(filepath.Join(s.Dirs.Work, "go"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	waitExitOf(t, p, 5*time.Second)
-	for _, pid := range readPids(t, path) {
+	exit := waitExitOf(t, p, 10*time.Second)
+	pids := readPids(t, path)
+	if len(pids) != 2 || !exit.MemoryLimitHit || !exit.OOM || exit.RAMPeak <= s.MemoryLimit {
+		t.Fatalf("surviving thread exceeded the memory cap: pids %v, exit %+v", pids, exit)
+	}
+	for _, pid := range pids {
 		f, err := statFields(pid)
 		if err == syscall.ESRCH || err == nil && f[0] == "Z" && f[17] == "1" {
 			continue

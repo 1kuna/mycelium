@@ -159,7 +159,9 @@ advanced:
     min_host_memory_gb: "The in-memory index needs 80 GiB before serving its first request."
 ```
 
-`advanced.memory_limit_gb` is a hard cap. A job that runs out of disk is
+`advanced.memory_limit_gb` is a hard cap. On older Linux kernels or for
+cgroups adopted from an older worker, a host kill after an earlier allocation
+failure can be reported as `memory_killed`. A job that runs out of disk is
 stopped at the host's free-space floor and retried where there is room.
 
 ## Isolation
