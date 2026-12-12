@@ -44,5 +44,5 @@ func Volume(root string) (contract.DiskVolume, error) {
 // Floor is the free space every volume keeps (MY-58): about 40 GiB, and on
 // small volumes max(min(40 GiB, total/4), total/100, 256 MiB).
 func Floor(total uint64) uint64 {
-	return max(min(40<<30, total/4), total/100, 256<<20)
+	return localfs.DiskFloor(total)
 }

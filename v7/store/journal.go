@@ -45,6 +45,7 @@ func (d *DB) updateJournal(fn func(*sql.Tx) error) error {
 type Journal struct {
 	db   *DB
 	lock *os.File
+	disk journalDisk
 }
 
 var errJournalOwner = errors.New("store: migration journal ownership conflict")
@@ -52,6 +53,20 @@ var errJournalOwner = errors.New("store: migration journal ownership conflict")
 // StartJournal drains the previous owner, then reconciles every destination
 // recorded by the source before admitting another backup.
 func (d *DB) StartJournal() (*Journal, error) {
+	return d.startJournal(0)
+}
+
+// StartJournalWithLimit selects the encoded byte limit for a new journal.
+// A running migration keeps its original limit across restarts and handoffs.
+func (d *DB) StartJournalWithLimit(bytes int64) (*Journal, error) {
+	// Each of the 4,096 SQLite blobs is strictly smaller than 2 GiB.
+	if bytes <= 0 || bytes > maxSeedLag*(2<<30) {
+		return nil, ErrJournalBudget
+	}
+	return d.startJournal(bytes)
+}
+
+func (d *DB) startJournal(requested int64) (*Journal, error) {
 	if d.role != standalone {
 		return nil, errSeed
 	}
@@ -84,12 +99,41 @@ func (d *DB) StartJournal() (*Journal, error) {
 		}
 		return nil, err
 	}
+	j := &Journal{db: d, lock: lock, disk: journalDisk{
+		staged: make(map[string]uint64), usage: localfs.VolumeUsage,
+	}}
+	var installed, active bool
+	if err := d.r.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='migration_budget'),
+		EXISTS(SELECT 1 FROM migration_pins WHERE id='')`).Scan(&installed, &active); err != nil {
+		return nil, err
+	}
+	limit := requested
+	if installed {
+		if err := d.r.QueryRow("SELECT max_bytes FROM migration_budget WHERE id=1").Scan(&limit); err != nil {
+			return nil, err
+		}
+		if requested != 0 && requested != limit {
+			return nil, fmt.Errorf("%w: active limit is %d bytes", ErrJournalBudget, limit)
+		}
+	} else if limit == 0 {
+		limit = DefaultJournalBytes
+	}
+	j.disk.limit = uint64(limit)
+	// A low disk must still allow takeover to recover or stop a migration.
+	if !active {
+		if err := j.checkSourceSpace(); err != nil {
+			return nil, err
+		}
+	}
 	// An expired pin no longer owns a destination. Cleanup has its own
 	// durable inventory until any captured replacement is back in place.
 	if err := d.updateJournal(func(tx *sql.Tx) error {
 		_, err := tx.Exec(`CREATE TABLE IF NOT EXISTS migration_cleanup(
 			id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, directory TEXT NOT NULL, stage TEXT NOT NULL)`)
-		return err
+		if err != nil || !active {
+			return err
+		}
+		return installBudget(tx, d.seq, limit)
 	}); err != nil {
 		return nil, err
 	}
@@ -108,11 +152,14 @@ func (d *DB) StartJournal() (*Journal, error) {
 				DELETE FROM migration_seeds WHERE id=old.id;
 			END;
 			INSERT INTO migration_pins VALUES('',?) ON CONFLICT DO NOTHING`, d.seq)
-		return err
+		if err != nil || active {
+			return err
+		}
+		return installBudget(tx, d.seq, limit)
 	}); err != nil {
 		return nil, err
 	}
-	d.owner = &Journal{db: d, lock: lock}
+	d.owner = j
 	return d.owner, nil
 }
 
@@ -157,7 +204,8 @@ func (j *Journal) StopJournal() error {
 	return j.unlock()
 }
 
-const clearJournal = `DELETE FROM migration_journal; DELETE FROM migration_pins;
+const clearJournal = `DROP TABLE migration_budget;
+	DELETE FROM migration_journal; DELETE FROM migration_pins;
 	DROP TRIGGER forget_seed; DROP TABLE migration_seeds; DROP TABLE migration_cleanup`
 
 func (d *DB) pinSeed(id, path string, dir *os.Root) error {
@@ -263,17 +311,18 @@ func (d *DB) trimJournal(tx *sql.Tx) error {
 		(SELECT min(applied) FROM migration_pins WHERE id<>''),?) WHERE id=''`, d.seq); err != nil {
 		return err
 	}
-	_, err := tx.Exec("DELETE FROM migration_journal WHERE seq <= (SELECT applied FROM migration_pins WHERE id='')")
-	return err
+	return deleteRetiredBatches(tx)
 }
 
 // Read the marker inside each writer's transaction. Even a handle opened
 // before StartJournal must either capture its changes or fail the write.
 func (d *DB) journaling(tx *sql.Tx) (bool, error) {
 	var tail, current uint64
+	var budgeted bool
 	err := tx.QueryRow(`SELECT coalesce((SELECT max(seq) FROM migration_journal), applied),
-		coalesce((SELECT value FROM meta WHERE key='seq'),0)
-		FROM migration_pins WHERE id=''`).Scan(&tail, &current)
+		coalesce((SELECT value FROM meta WHERE key='seq'),0),
+		EXISTS(SELECT 1 FROM sqlite_schema WHERE name='migration_budget')
+		FROM migration_pins WHERE id=''`).Scan(&tail, &current, &budgeted)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -282,6 +331,10 @@ func (d *DB) journaling(tx *sql.Tx) (bool, error) {
 	}
 	if tail != current || current != d.seq {
 		return false, fmt.Errorf("store: journal ends at %d, queue at %d, expected %d", tail, current, d.seq)
+	}
+	if !budgeted {
+		// An active journal may be reopened before the next coordinator.
+		return true, installBudget(tx, current, 0)
 	}
 	return true, nil
 }
@@ -309,27 +362,6 @@ func (t *Tx) journalWrite(c Commit) error {
 		return err
 	}
 	return appendJournal(t.tx, c.Seq, data)
-}
-
-func appendJournal(tx *sql.Tx, seq uint64, data []byte) error {
-	if _, err := tx.Exec("INSERT INTO migration_journal(seq,batch) VALUES(?,?)", seq, data); err != nil {
-		return err
-	}
-	if seq <= maxSeedLag {
-		return nil
-	}
-	// Both internal and client writes fence lagging copies in the same
-	// transaction as the append. Slide the floor one batch per commit,
-	// leaving bulk retirement to the next acknowledgement or release.
-	floor := seq - maxSeedLag
-	if _, err := tx.Exec("DELETE FROM migration_pins WHERE id<>'' AND applied<?", floor); err != nil {
-		return err
-	}
-	if _, err := tx.Exec("UPDATE migration_pins SET applied=? WHERE id='' AND applied<?", floor, floor); err != nil {
-		return err
-	}
-	_, err := tx.Exec("DELETE FROM migration_journal WHERE seq<=?", floor)
-	return err
 }
 
 // JournalBatch reads one exact sequence after the seed. A missing or

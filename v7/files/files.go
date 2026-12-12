@@ -96,7 +96,7 @@ const (
 // volumes the checkpoint helper's max(min(40 GiB, total/4), total/100, 256 MiB),
 // so a worker and the job's own helper agree on the same number.
 func Floor(total uint64) uint64 {
-	return max(min(40*gib, total/4), total/100, 256*mib)
+	return localfs.DiskFloor(total)
 }
 
 // usage reads a volume's free and total bytes (what an unprivileged writer

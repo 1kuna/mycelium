@@ -56,3 +56,13 @@ func hasAllocatedBlocks(file *os.File, size int64) (bool, error) {
 	}
 	return info.Sys().(*syscall.Stat_t).Blocks*512 >= size, nil
 }
+
+// VolumeUsage measures the filesystem through the held file or directory.
+func VolumeUsage(file *os.File) (id string, free, total uint64, err error) {
+	var st unix.Statfs_t
+	if err := unix.Fstatfs(int(file.Fd()), &st); err != nil {
+		return "", 0, 0, err
+	}
+	id = fmt.Sprintf("%x:%x", st.Fsid.Val[0], st.Fsid.Val[1])
+	return id, uint64(st.Bavail) * uint64(st.Bsize), uint64(st.Blocks) * uint64(st.Bsize), nil
+}

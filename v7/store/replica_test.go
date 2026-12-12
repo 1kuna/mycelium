@@ -496,3 +496,92 @@ func TestSeedRequiresBothRoots(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSeedOpenRequiresExistingFile(t *testing.T) {
+	parent := t.TempDir()
+	dir, err := os.OpenRoot(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	if _, err := seedFileAt(dir, "seed.db"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing file bypassed SQLite registration: %v", err)
+	}
+	path := filepath.Join(parent, "seed.db")
+	if _, err := OpenSeed(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("opened missing public seed: %v", err)
+	}
+	source := batchDB(t, filepath.Join(t.TempDir(), "source.db"), time.Unix(1000, 0))
+	j := startJournal(t, source)
+	if _, err := j.BackupSeed(t.Context(), seedPaths(path)); err != nil {
+		t.Fatal(err)
+	}
+	first, err := OpenSeed(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	second, err := OpenSeed(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if first.seed != second.seed {
+		t.Fatal("published seed opened outside the directory registry")
+	}
+}
+
+func TestBindingRechecksBothRoots(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows denies rename of locked SQLite ancestors")
+	}
+	for _, role := range []string{"log", "queue"} {
+		t.Run(role, func(t *testing.T) {
+			source := batchDB(t, filepath.Join(t.TempDir(), "source.db"), time.Unix(1000, 0))
+			j := startJournal(t, source)
+			queue, log := t.TempDir(), t.TempDir()
+			paths := memberfs.Paths{Queue: filepath.Join(queue, "seed.db"), Log: filepath.Join(log, "raft.db")}
+			pin, err := j.BackupSeed(t.Context(), paths)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := log
+			if role == "queue" {
+				dir = queue
+			}
+			swap := func(root *os.Root, name string) (*DB, error) {
+				if err := os.Rename(dir, dir+".original"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				// A file identity check alone would accept the same inode
+				// reached through the replacement directory.
+				if role == "queue" {
+					if err := os.Link(filepath.Join(dir+".original", name), paths.Queue); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return openSeedAt(root, name)
+			}
+			err = j.bindReplica(paths, replicaID(), swap, (*sql.Tx).Commit)
+			var hold *memberfs.BootstrapHold
+			if !errors.Is(err, errSeedDirectory) || !errors.As(err, &hold) || !strings.Contains(hold.Hold.Detail, role+" directory") {
+				t.Fatalf("missed replaced %s root before retirement: %v", role, err)
+			}
+			if err := j.AdvanceSeed(pin, 0); err != nil {
+				t.Fatalf("retired pin after %s exchange: %v", role, err)
+			}
+			if err := os.Rename(dir, dir+".replacement"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(dir+".original", dir); err != nil {
+				t.Fatal(err)
+			}
+			if err := j.BindReplica(paths, replicaID()); err != nil {
+				t.Fatalf("failed to bind after restoring %s: %v", role, err)
+			}
+		})
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"mycelium/v7/contract"
 	"mycelium/v7/internal/memberfs"
 
 	"modernc.org/sqlite"
@@ -86,6 +87,11 @@ func (j *Journal) publishSeed(ctx context.Context, paths memberfs.Paths, link fu
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
+	release, err := j.reserveCopy(root)
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	id := rand.Text()
 	dir := ".queue-seed-" + id
 	if err := root.Mkdir(dir, 0700); err != nil {
@@ -97,9 +103,31 @@ func (j *Journal) publishSeed(ctx context.Context, paths memberfs.Paths, link fu
 	}
 	defer private.Close()
 	stage := seedStage{root, private, id, path}
+	// Only private staging creates a database. A failed exclusive create
+	// owns no file, so register cleanup only after verifying creation.
+	empty, err := private.OpenFile("seed.db", os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		return "", memberfs.StorageHold("queue", private.Name(), err)
+	}
+	created, err := empty.Stat()
+	if err != nil {
+		return "", errors.Join(err, empty.Close())
+	}
+	checkStaged := func() error {
+		current, err := private.Lstat("seed.db")
+		if err != nil || !os.SameFile(created, current) {
+			return errors.Join(errSeedCleanup, err)
+		}
+		return nil
+	}
 	pending := false
 	defer func() {
+		empty.Close()
 		if !pending {
+			if ownershipErr := checkStaged(); ownershipErr != nil {
+				err = errors.Join(err, ownershipErr)
+				return
+			}
 			if cleanupErr := stage.remove(); cleanupErr != nil {
 				err = errors.Join(err, cleanupErr)
 			}
@@ -114,10 +142,15 @@ func (j *Journal) publishSeed(ctx context.Context, paths memberfs.Paths, link fu
 			err = errors.Join(err, d.movePin(id, nil))
 		}
 	}()
-	if err := d.copySeed(ctx, id, private, nil); err != nil {
+	if err := d.copySeed(ctx, id, private, created, nil); err != nil {
 		return "", err
 	}
-	if err := private.Chmod("seed.db", 0600); err != nil {
+	if err := checkStaged(); err != nil {
+		return "", err
+	}
+	// Close our raw descriptor before any public SQLite opener can acquire
+	// process-scoped locks on this inode.
+	if err := empty.Close(); err != nil {
 		return "", err
 	}
 	if err := d.beginCleanup(stage); err != nil {
@@ -162,7 +195,13 @@ func (d *DB) confirmSeed(root *os.Root, id, path string) error {
 		}
 		n, err := result.RowsAffected()
 		if err == nil && n != 1 {
-			return errPublicationExpired
+			reason := contract.Reason{
+				Code: contract.ReasonCustodyUnconfirmed, Owner: contract.OwnerOperator,
+				Detail: "The source journal expired the seed pin during publication",
+				Clears: "A new seed covers the retained journal.",
+				Next:   "Finish recovery of pending staging, then take a fresh backup.",
+			}
+			return &memberfs.BootstrapHold{Hold: reason.Hold(), Cause: errPublicationExpired}
 		}
 		return err
 	})
@@ -234,12 +273,15 @@ func (d *DB) checkPublication(dir *os.Root, id, path, directory string, publishe
 	return false, nil
 }
 
-func (d *DB) copySeed(ctx context.Context, id string, dir *os.Root, afterStep func() error) error {
+func (d *DB) copySeed(ctx context.Context, id string, dir *os.Root, created os.FileInfo, afterStep func() error) error {
 	file, err := seedFileAt(dir, "seed.db")
 	if err != nil {
 		return err
 	}
 	defer file.Close()
+	if !os.SameFile(created, file.identity) {
+		return errSeedDirectory
+	}
 	conn, err := d.r.Conn(ctx)
 	if err != nil {
 		return err
@@ -260,7 +302,7 @@ func (d *DB) copySeed(ctx context.Context, id string, dir *os.Root, afterStep fu
 		src := raw.(interface {
 			NewBackup(string) (*sqlite.Backup, error)
 		})
-		backup, err := src.NewBackup(sqliteDSN(file.path, file.options+"mode=rwc"))
+		backup, err := src.NewBackup(sqliteDSN(file.path, file.options+"mode=rw"))
 		if err != nil {
 			return err
 		}
