@@ -113,6 +113,28 @@ func (v *voters) complete(l *Leader, r contract.AttemptResult) error {
 	return err
 }
 
+func TestLeaderPlannedStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, v, l, r := runningResult(t)
+		e.planner.stop(contract.Stop{Ref: r.Ref, Cause: contract.StopRank, Grace: time.Minute})
+		v.tickQueue(l)
+		l = v.failover(e.cfg)
+		c := workerRound(3)
+		c.Attempts = []contract.AttemptReport{{Ref: r.Ref, Phase: contract.PhaseRunning, StartedAt: r.StartedAt, LiveTree: true}}
+		reply := v.checkin(l, c, false)
+		if len(reply.Directives) != 1 || reply.Directives[0].Action != contract.ActStop || reply.Directives[0].Cause != contract.StopRank {
+			t.Fatalf("planned stop lost on election: %+v", reply.Directives)
+		}
+		r.Success, r.Outputs = false, nil
+		if err := v.complete(l, r); err != nil {
+			t.Fatal(err)
+		}
+		if j := l.q.jobs[r.Ref.Job]; j == nil || j.State != contract.StateQueued || j.PlannedStops != 1 || j.Losses != 0 {
+			t.Fatalf("planned stop settled incorrectly: %+v", j)
+		}
+	})
+}
+
 func TestLeaderComplete(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e, v, l, r := runningResult(t)

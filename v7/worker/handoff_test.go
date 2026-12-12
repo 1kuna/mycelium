@@ -294,14 +294,15 @@ func (s samplingStager) Stage(ctx context.Context, l contract.Launch, dir string
 
 func TestReplicatedStartRAM(t *testing.T) {
 	for _, tc := range []struct {
-		name                      string
-		free                      uint64
-		duringSetup, stale, allow bool
+		name                             string
+		free                             uint64
+		duringSetup, stale, check, allow bool
 	}{
 		{name: "at reserve", free: 1 << 30},
 		{name: "short by one byte", free: 2<<30 - 1},
 		{name: "exact fit", free: 2 << 30, allow: true},
 		{name: "lost during setup", free: 2<<30 - 1, duringSetup: true},
+		{name: "lost before qualification", free: 2<<30 - 1, duringSetup: true, check: true},
 		{name: "aged during setup", free: 6 << 30, duringSetup: true, stale: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -325,7 +326,9 @@ func TestReplicatedStartRAM(t *testing.T) {
 					if !tc.duringSetup {
 						sample()
 					}
-					r.Directives = []contract.Directive{start(ref1)}
+					r.Directives = []contract.Directive{start(ref1, func(l *contract.Launch) {
+						l.Check, l.CheckOnly = tc.check, tc.check
+					})}
 				}
 				h.cycle()
 				api.edit = nil
@@ -348,9 +351,65 @@ func TestReplicatedStartRAM(t *testing.T) {
 				if staged != tc.duringSetup {
 					t.Fatal("staged despite superseded RAM")
 				}
+				h.w.mu.Lock()
+				opened := h.w.attempts[ref1].rec.Custody != nil
+				h.w.mu.Unlock()
+				if opened {
+					t.Fatal("opened supervisor despite superseded RAM")
+				}
 			})
 		})
 	}
+}
+
+func TestReplicatedRAMDuringCustodySync(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, api := replicatedWorker(t)
+		writes := 0
+		h.w.syncFile = func(f *os.File) error {
+			if f.Name() == recordPath(h.root, ref1)+".tmp" {
+				writes++
+				if writes == 2 { // suspended supervisor, after the initial grant
+					h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = true })
+					h.w.observe(h.ctx, false)
+				}
+			}
+			return f.Sync()
+		}
+		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+		h.cycle()
+		synctest.Wait()
+		h.cycle()
+		r, ok := h.report(ref1)
+		if writes < 2 || !ok || r.Started || r.Phase != contract.PhaseRefused || r.Cause == nil ||
+			r.Cause.Code != contract.CauseMemoryHeadroom || h.runner.count() != 0 {
+			t.Fatalf("released the supervisor under RAM pressure: %+v", r)
+		}
+	})
+}
+
+func TestReplicatedConcurrentReservations(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, api := replicatedWorker(t)
+		// The first tree holds a GiB even without a measured footprint.
+		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+		h.cycle()
+		synctest.Wait()
+		second := contract.AttemptRef{Job: "other", Attempt: 1}
+		api.edit = func(r *contract.CheckinReply) {
+			h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 3<<30 - 1 })
+			h.w.observe(h.ctx, false)
+			r.Directives = []contract.Directive{start(second)}
+		}
+		h.cycle()
+		api.edit = nil
+		synctest.Wait()
+		h.cycle()
+		r, ok := h.report(second)
+		if !ok || r.Cause == nil || r.Cause.Code != contract.CauseMemoryHeadroom || h.runner.count() != 1 {
+			t.Fatalf("ignored the other reservation: %+v", r)
+		}
+	})
 }
 
 func TestReplicatedIntentOutlastsSample(t *testing.T) {
