@@ -114,7 +114,7 @@ func currentView[T any](ctx context.Context, l *Leader, project func(queueView) 
 
 func (l *Leader) View(ctx context.Context) (contract.View, error) {
 	return currentView(ctx, l, func(q queueView) (contract.View, error) {
-		return q.view(l.applied)
+		return q.view(q.clock.Now(), l.applied)
 	})
 }
 

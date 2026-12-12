@@ -105,11 +105,15 @@ func parsePolicy(doc []byte) (contract.Policy, error) {
 func (q *Queue) Policy(ctx context.Context) (contract.Policy, []byte, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	return q.policy, q.policyYAML(), nil
+}
+
+func (q *Queue) policyYAML() []byte {
 	doc := q.policyDoc.YAML
 	if doc == "" {
 		doc = DefaultPolicy
 	}
-	return q.policy, []byte(doc), nil
+	return []byte(doc)
 }
 
 // SetPolicy replaces the policy when ifRevision is the current revision.
@@ -139,8 +143,12 @@ func (q *Queue) SetPolicy(ctx context.Context, doc []byte, ifRevision uint64) (c
 
 // Parity lists production parity approvals (MY-19, MY-51).
 func (q *Queue) Parity(ctx context.Context) ([]contract.ParityApproval, error) {
+	return q.local().parity()
+}
+
+func (q queueView) parity() ([]contract.ParityApproval, error) {
 	out := []contract.ParityApproval{}
-	err := q.db.Read(func(tx *store.Tx) error {
+	err := q.read(func(tx *store.Tx) error {
 		return tx.Scan(store.Parity, "", nil, func(_ string, data []byte) error {
 			var p contract.ParityApproval
 			err := json.Unmarshal(data, &p)
@@ -307,6 +315,10 @@ func extensionFiles(e contract.Extension) []contract.FileRef {
 func (q *Queue) Extension(ctx context.Context, digest string) (contract.Extension, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	return q.extension(digest)
+}
+
+func (q *Queue) extension(digest string) (contract.Extension, error) {
 	if e, ok := q.exts[digest]; ok {
 		return e, nil
 	}
@@ -323,6 +335,11 @@ func (q *Queue) Extension(ctx context.Context, digest string) (contract.Extensio
 // its files.
 func (q *Queue) Extensions(ctx context.Context) ([]contract.Extension, error) {
 	q.mu.Lock()
+	return q.extensions()
+}
+
+// extensions releases q.mu before sorting.
+func (q *Queue) extensions() ([]contract.Extension, error) {
 	out := make([]contract.Extension, 0, len(q.exts))
 	for _, e := range q.exts {
 		e.Files = nil
@@ -337,9 +354,13 @@ func (q *Queue) Extensions(ctx context.Context) ([]contract.Extension, error) {
 
 // IndexedFile identifies a blob from the same durable index retention uses.
 func (q *Queue) IndexedFile(sha string) (contract.FileRef, bool, error) {
+	return q.local().indexedFile(sha)
+}
+
+func (q queueView) indexedFile(sha string) (contract.FileRef, bool, error) {
 	var row store.File
 	var found bool
-	err := q.db.Read(func(tx *store.Tx) error {
+	err := q.read(func(tx *store.Tx) error {
 		var err error
 		found, err = tx.Get(store.Files, sha, &row)
 		return err
@@ -350,8 +371,12 @@ func (q *Queue) IndexedFile(sha string) (contract.FileRef, bool, error) {
 // OldestFiles snapshots age order without q.mu or any filesystem I/O in
 // the database transaction. The caller decides which copies reside locally.
 func (q *Queue) OldestFiles() ([]contract.FileRef, error) {
+	return q.local().oldestFiles()
+}
+
+func (q queueView) oldestFiles() ([]contract.FileRef, error) {
 	var refs []contract.FileRef
-	err := q.db.Read(func(tx *store.Tx) error {
+	err := q.read(func(tx *store.Tx) error {
 		return tx.Scan(store.Files, "1 ORDER BY seen, id", nil, func(_ string, data []byte) error {
 			var row store.File
 			if err := json.Unmarshal(data, &row); err != nil {

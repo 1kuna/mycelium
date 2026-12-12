@@ -498,11 +498,12 @@ func (q *Queue) tier(s contract.Spec) *contract.PriorityPolicyRef {
 // jobs that finished within retention.
 func (q *Queue) View(ctx context.Context) (contract.View, error) {
 	q.mu.Lock()
-	return q.local().view(q.db.Seq())
+	// Keep the retention cutoff at view entry even if Seq waits on a writer.
+	now := q.clock.Now()
+	return q.local().view(now, q.db.Seq())
 }
 
-func (q queueView) view(seq uint64) (contract.View, error) {
-	now := q.clock.Now()
+func (q queueView) view(now time.Time, seq uint64) (contract.View, error) {
 	v := contract.View{At: now, Plan: q.plan, Policy: q.policy}
 	for slot, since := range q.capacitySpells {
 		v.CapacitySpells = append(v.CapacitySpells, slot.spell(since, q.plan.At))
