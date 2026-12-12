@@ -14,9 +14,13 @@ import (
 	"mycelium/v7/contract"
 )
 
-func (c *Cache) publishedEnvironments() ([]string, error) {
+// PublishedEnvironments returns the shared roots available to activate.
+func (c *Cache) PublishedEnvironments() ([]string, error) {
 	var published []string
 	for _, cache := range []*Cache{c, c.public} {
+		if cache == nil {
+			continue
+		}
 		entries, err := os.ReadDir(filepath.Join(cache.root, envsDir))
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
@@ -81,7 +85,7 @@ func (c *Cache) PruneRetired(ctx context.Context) error {
 		// Maintenance starts after custody is rebound. An old installer
 		// can still change the cache, so retry a failed pass here while
 		// the worker continues checking in and uses Seatbelt for new jobs.
-		checked = errors.Join(checked, protection.MigrateEnvironmentCache(ctx, c.publishedEnvironments))
+		checked = errors.Join(checked, protection.MigrateEnvironmentCache(ctx, c.PublishedEnvironments))
 	}
 	c.mu.Lock()
 	held := c.recovered > 0

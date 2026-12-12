@@ -778,9 +778,10 @@ func TestDarwinDirectGrantOverlap(t *testing.T) {
 	}
 	cfg := Config{Installed: true, StateRoot: state, Credentials: []string{secret}}
 	r := New(cfg).(*Runner)
+	dirs := darwinProbeDirs(state)
 	const overlap = "plain macOS job grant overlaps protected worker storage"
 	t.Run("configured root", func(t *testing.T) {
-		if got := r.DarwinPlainJobFault([]string{readRoot}); got != overlap {
+		if got := r.DarwinPlainJobFault(dirs, []string{readRoot}, nil, nil); got != overlap {
 			t.Errorf("self-check missed the host overlap: %q", got)
 		}
 		s := spec(t, "")
@@ -794,7 +795,7 @@ func TestDarwinDirectGrantOverlap(t *testing.T) {
 		if !errors.As(err, &fault) || fault.Cause.Class != "host" || fault.Cause.Code != contract.CauseDarwinPlainJobIsolation || fault.Cause.Reason != overlap {
 			t.Errorf("want typed host overlap, got %v", err)
 		}
-		if got := r.DarwinPlainJobFault([]string{readRoot}); got != overlap {
+		if got := r.DarwinPlainJobFault(dirs, []string{readRoot}, nil, nil); got != overlap {
 			t.Errorf("self-check missed the remaining overlap: %q", got)
 		}
 	})
@@ -818,8 +819,58 @@ func TestDarwinDirectGrantOverlap(t *testing.T) {
 	if err := os.Rename(replacement, readRoot); err != nil {
 		t.Fatal(err)
 	}
-	if got := r.DarwinPlainJobFault([]string{readRoot}); got != "" {
+	if got := r.DarwinPlainJobFault(dirs, []string{readRoot}, nil, nil); got != "" {
 		t.Fatalf("repointed read root still withheld: %q", got)
+	}
+}
+
+func darwinProbeDirs(state string) contract.AttemptDirs {
+	root := filepath.Join(state, "attempts", ".myce-layout-probe")
+	return contract.AttemptDirs{Root: root, Work: filepath.Join(root, "work"), Tmp: filepath.Join(root, "tmp"),
+		Checkpoint: filepath.Join(root, "checkpoint"), Scratch: filepath.Join(root, "scratch")}
+}
+
+func TestDarwinProbeMatchesEnvironmentLaunchGrants(t *testing.T) {
+	for _, retain := range []bool{false, true} {
+		t.Run(fmt.Sprintf("retained=%t", retain), func(t *testing.T) {
+			state, cache := darwinTestRoot(t), darwinTestRoot(t)
+			dir := filepath.Join(cache, "envs-v2", "example")
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			cfg := Config{Installed: true, StateRoot: state, EnvironmentCache: cache}
+			if retain {
+				cfg.PrivateWheelCache = filepath.Join(cache, "project-wheels")
+				if err := os.Mkdir(cfg.PrivateWheelCache, 0700); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				credential := filepath.Join(dir, "credential")
+				if err := os.WriteFile(credential, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+				cfg.Credentials = []string{credential}
+			}
+			r := New(cfg).(*Runner)
+			if err := r.init(); err != nil {
+				t.Fatal(err)
+			}
+			s := spec(t, "")
+			s.SetLaunchRoots(nil, nil, cache, contract.Activation{Dir: dir}, retain, false)
+			p, err := buildPlan(s, cfg, r.exe, r.host.renumbers)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const overlap = "plain macOS job grant overlaps protected worker storage"
+			var fault *contract.CauseError
+			if _, _, err := r.host.(darwinHost).plainJobGrants(p); !errors.As(err, &fault) || fault.Cause.Code != contract.CauseDarwinPlainJobIsolation || fault.Cause.Reason != overlap {
+				t.Fatalf("launch should refuse the host's overlapping grant: %v", err)
+			}
+			published := func() ([]string, error) { return []string{dir}, nil }
+			if got := r.DarwinPlainJobFault(darwinProbeDirs(state), nil, nil, published); got != overlap {
+				t.Fatalf("probe missed the launch overlap: %q", got)
+			}
+		})
 	}
 }
 
@@ -932,7 +983,14 @@ func TestDarwinPlainJobLayoutSelfCheck(t *testing.T) {
 		t.Run(fmt.Sprintf("common input cache=%t", sharedCache), func(t *testing.T) {
 			state := darwinTestRoot(t)
 			storage := darwinTestRoot(t)
-			protected, data := filepath.Join(storage, "credential"), filepath.Join(storage, "data")
+			parent := storage
+			if sharedCache {
+				parent = filepath.Join(storage, "files")
+				if err := os.Mkdir(parent, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			protected, data := filepath.Join(parent, "credential"), filepath.Join(parent, "data")
 			if err := os.WriteFile(protected, nil, 0644); err != nil {
 				t.Fatal(err)
 			}
@@ -948,7 +1006,8 @@ func TestDarwinPlainJobLayoutSelfCheck(t *testing.T) {
 				t.Fatal(err)
 			}
 			const faultReason = "plain macOS job search grant could expose protected worker storage"
-			if before := r.DarwinPlainJobFault(nil); sharedCache && before != faultReason {
+			dirs := darwinProbeDirs(state)
+			if before := r.DarwinPlainJobFault(dirs, nil, nil, nil); sharedCache && before != faultReason {
 				t.Fatalf("fresh worker advertised a known unsafe cache: %q", before)
 			} else if !sharedCache && before != "" {
 				t.Fatalf("healthy baseline refused: %q", before)
@@ -970,13 +1029,13 @@ func TestDarwinPlainJobLayoutSelfCheck(t *testing.T) {
 				fault.Cause.Class != "host" || fault.Cause.Reason != faultReason {
 				t.Fatalf("expected typed host refusal, got %#v (%v)", fault, err)
 			}
-			if got := r.DarwinPlainJobFault(s.ReadRoots); got != faultReason {
+			if got := r.DarwinPlainJobFault(dirs, s.ReadRoots, nil, nil); got != faultReason {
 				t.Fatalf("worker advertised the still-unsafe layout: %q", got)
 			}
 			if err := os.Chmod(protected, 0600); err != nil {
 				t.Fatal(err)
 			}
-			if got := r.DarwinPlainJobFault(s.ReadRoots); got != "" {
+			if got := r.DarwinPlainJobFault(dirs, s.ReadRoots, nil, nil); got != "" {
 				t.Fatalf("corrected layout did not pass: %q", got)
 			}
 		})

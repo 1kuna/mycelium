@@ -27,6 +27,7 @@ func (s *cacheInventory) invalidate() {
 // cacheInventoryLocked starts at most one filesystem scan per cache. A scan
 // stuck on a mount cannot delay check-ins or keep old keys advertised forever.
 func (w *worker) cacheInventoryLocked(s *cacheInventory, read func() []string) []string {
+	started := w.clock.Now()
 	if !s.scanning {
 		s.scanning = true
 		go func() {
@@ -39,12 +40,15 @@ func (w *worker) cacheInventoryLocked(s *cacheInventory, read func() []string) [
 				return
 			}
 			now := w.clock.Now()
+			if now.Sub(started) >= 2*w.period {
+				return
+			}
 			changed := !slices.Equal(s.freshKeys(now, w.period), keys)
-			s.keys, s.readAt = keys, now
+			s.keys, s.readAt = keys, started
 			if changed {
 				w.poke()
 			}
 		}()
 	}
-	return s.freshKeys(w.clock.Now(), w.period)
+	return s.freshKeys(started, w.period)
 }

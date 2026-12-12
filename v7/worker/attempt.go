@@ -415,8 +415,6 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		MemoryLimit:     l.MemoryLimit,
 		Isolation:       l.Variant.Isolation,
 		Network:         l.Variant.Network,
-		ReadRoots:       append(withRoot(w.cfg.Node.ReadRoots, act.Dir), act.SidecarRoots...),
-		ExecRoots:       append(withRoot(w.cfg.Node.ExecRoots, act.Dir), act.SidecarRoots...),
 		EnvOverlay:      act.Overlay,
 		SidecarOverlays: act.SidecarOverlays,
 		Background:      w.cfg.Node.Role == "interactive",
@@ -425,23 +423,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		PlainPayload: l.Extension == nil,
 		InputPaths:   slices.Sorted(maps.Values(st.Env)),
 	}
-	if act.Overlay != nil || len(act.SidecarOverlays) > 0 {
-		// The overlay's one writable view is mounted over its lower path.
-		spec.ReadOnly = []string{filepath.Join(w.cfg.Node.CacheRoot, "environments")}
-	}
-	if l.RetainEnvironment && act.View == nil {
-		cache := filepath.Join(w.cfg.Node.CacheRoot, "environments")
-		python := filepath.Join(cache, "python")
-		spec.ReadRoots = withRoot(spec.ReadRoots, python)
-		spec.ExecRoots = withRoot(spec.ExecRoots, python)
-		spec.ReadOnly = []string{cache, act.Dir}
-	}
-	if act.ExtensionRoot != "" {
-		spec.ReadRoots = withRoot(spec.ReadRoots, act.ExtensionRoot)
-	}
-	if npm != nil {
-		spec.ReadOnly = append(spec.ReadOnly, act.Dir)
-	}
+	spec.SetLaunchRoots(w.cfg.Node.ReadRoots, w.cfg.Node.ExecRoots, filepath.Join(w.cfg.Node.CacheRoot, "environments"), act, l.RetainEnvironment, npm != nil)
 	// The job runs only once its custody is on disk, so a restart at any
 	// point either finds the tree to adopt or knows no job process ran.
 	spec.Record = func(c contract.Custody) error {
@@ -1277,13 +1259,6 @@ func workdir(work, rel string) (string, bool) {
 		return rel, true
 	}
 	return within(work, rel)
-}
-
-func withRoot(roots []string, dir string) []string {
-	if dir == "" {
-		return roots
-	}
-	return append(append([]string(nil), roots...), dir)
 }
 
 // within joins a clean relative path under root, refusing escapes.

@@ -125,7 +125,7 @@ func newHost(cfg Config) (host, error) {
 		return nil, fmt.Errorf("runtime: Seatbelt unavailable: %w", err)
 	}
 	h := darwinHost{installed: cfg.Installed, cacheRoot: canonical(cfg.EnvironmentCache),
-		entryParents: canonicalAll(cfg.EnvironmentEntryParents), inputCache: canonical(cfg.InputCache)}
+		entryParents: canonicalAll(cfg.EnvironmentEntryParents), inputCache: cfg.InputCache}
 	return h, nil
 }
 

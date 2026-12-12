@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"errors"
-	"os"
 	"path/filepath"
 	"slices"
 
@@ -34,7 +33,7 @@ func classifyDarwinPlainJobGrant(err error, sharedDirect, sharedSearch []string)
 
 // DarwinPlainJobFault verifies the layout without changing ACLs or leasing
 // a slot. The worker only calls it for an installed plain-job pool.
-func (r *Runner) DarwinPlainJobFault(readRoots []string) string {
+func (r *Runner) DarwinPlainJobFault(dirs contract.AttemptDirs, readRoots, execRoots []string, published func() ([]string, error)) string {
 	const unproven = "could not verify the macOS plain-job layout"
 	if !r.cfg.Installed || r.cfg.StateRoot == "" {
 		return ""
@@ -42,42 +41,57 @@ func (r *Runner) DarwinPlainJobFault(readRoots []string) string {
 	if err := r.init(); err != nil {
 		return unproven
 	}
-	cfg := r.cfg
-	dirs := []string{cfg.StateRoot, filepath.Join(cfg.StateRoot, "attempts"), cfg.InputCache}
-	if cfg.EnvironmentCache != "" {
-		dirs = append(dirs, cfg.EnvironmentCache, filepath.Join(cfg.EnvironmentCache, "python"))
-		dirs = append(dirs, cfg.EnvironmentEntryParents...)
-	}
-
-	direct := compact([]string{r.exe, canonical(cfg.PublicImages)})
-	paths := []string{r.exe}
-	for _, path := range canonicalAll(dirs) {
-		switch info, err := os.Stat(path); {
-		case errors.Is(err, os.ErrNotExist):
-			continue
-		case err != nil || !info.IsDir():
+	h := r.host.(darwinHost)
+	check := func(act contract.Activation, retain bool, inputs []string) string {
+		spec := contract.ProcessSpec{Command: []string{r.exe}, Dirs: dirs, PlainPayload: true, InputPaths: inputs}
+		spec.SetLaunchRoots(readRoots, execRoots, r.cfg.EnvironmentCache, act, retain, false)
+		p, err := buildPlan(spec, r.cfg, r.exe, h.renumbers)
+		if err != nil {
 			return unproven
 		}
-		// A job file under this directory needs search on the directory itself.
-		paths = append(paths, filepath.Join(path, ".myce-probe"))
-	}
-	for _, path := range canonicalAll(readRoots) {
-		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-			direct = append(direct, path)
-			paths = append(paths, path)
+		if _, _, err = h.plainJobGrants(p); err == nil {
+			return ""
 		}
-	}
-	hidden := hideTargets(canonicalAll(cfg.Hide), canonicalAll([]string{cfg.StateRoot, r.exe}))
-	hidden = compact(append(hidden, canonicalAll(cfg.Credentials)...))
-	if cfg.PrivateWheelCache != "" {
-		hidden = append(hidden, canonical(cfg.PrivateWheelCache))
-	}
-	if _, err := darwinCheckPlainJobGrants(hidden, direct, paths); err != nil {
 		var unsafe *darwinUnsafeJobGrant
 		if errors.As(err, &unsafe) {
 			return unsafe.Error()
 		}
 		return unproven
 	}
-	return ""
+	if fault := check(contract.Activation{}, false, nil); fault != "" {
+		return fault
+	}
+
+	// Ordinary activations and sidecars may use any currently published
+	// directory. One shape can check their union since each grant is checked
+	// independently. Attempt-local views add no host roots.
+	var act contract.Activation
+	if published != nil {
+		roots, err := published()
+		if err != nil {
+			return unproven
+		}
+		if len(roots) > 0 {
+			act.Dir, act.SidecarRoots = roots[0], roots[1:]
+			if fault := check(act, false, nil); fault != "" {
+				return fault
+			}
+		}
+	}
+	if r.cfg.EnvironmentCache != "" {
+		if fault := check(act, true, nil); fault != "" {
+			return fault
+		}
+	}
+	inputs := append(darwinInputGrantPaths(r.cfg.InputCache), darwinInputGrantPaths(filepath.Join(dirs.Scratch, "inputs"))...)
+	return check(contract.Activation{}, false, inputs)
+}
+
+// The stager grants an individual file or tree, so only their common cache
+// directories are part of the host layout. The actual input is job-specific.
+func darwinInputGrantPaths(root string) []string {
+	if root == "" {
+		return nil
+	}
+	return []string{filepath.Join(root, "files", ".myce-layout-probe"), filepath.Join(root, "trees", ".myce-layout-probe")}
 }

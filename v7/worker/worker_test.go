@@ -464,6 +464,33 @@ func TestStalledCacheInventoryKeepsCheckinsReportingCustody(t *testing.T) {
 	}
 }
 
+func TestCacheInventoryDiscardsResultAlreadyStaleOnReturn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := contract.NewFakeClock(time.Now())
+		w := &worker{clock: clock, period: time.Second, wake: make(chan struct{}, 1)}
+		collected, release := make(chan struct{}), make(chan struct{})
+		w.mu.Lock()
+		w.cacheInventoryLocked(&w.cachedInputs, func() []string {
+			keys := []string{"deleted-during-scan"}
+			close(collected)
+			<-release
+			return keys
+		})
+		w.mu.Unlock()
+		<-collected
+		clock.Advance(2 * w.period)
+		close(release)
+		synctest.Wait()
+
+		w.mu.Lock()
+		keys := w.cacheInventoryLocked(&w.cachedInputs, func() []string { return nil })
+		w.mu.Unlock()
+		if len(keys) != 0 {
+			t.Fatalf("late cache scan published stale keys: %v", keys)
+		}
+	})
+}
+
 type cacheInventoryTestEnvs struct {
 	fakeEnvs
 	ready func() []string
@@ -491,7 +518,7 @@ func (r *plainLayoutTestRunner) DarwinJobSlots() (int, []contract.AttemptRef) {
 	return 1, nil
 }
 
-func (r *plainLayoutTestRunner) DarwinPlainJobFault([]string) string {
+func (r *plainLayoutTestRunner) DarwinPlainJobFault(contract.AttemptDirs, []string, []string, func() ([]string, error)) string {
 	return r.probe()
 }
 

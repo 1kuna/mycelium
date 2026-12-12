@@ -1,8 +1,9 @@
 package worker
 
 import (
-	"slices"
 	"time"
+
+	"mycelium/v7/contract"
 )
 
 const plainJobLayoutTimeout = 2 * time.Second
@@ -12,7 +13,9 @@ const plainJobLayoutTimedOut = "macOS plain-job layout probe timed out"
 // heartbeat. Keep one probe in flight even after its deadline: a kernel
 // filesystem call on a stalled mount may never return.
 func (w *worker) probeDarwinPlainLayoutLocked(slots int) {
-	runner, ok := w.cfg.Runner.(interface{ DarwinPlainJobFault([]string) string })
+	runner, ok := w.cfg.Runner.(interface {
+		DarwinPlainJobFault(contract.AttemptDirs, []string, []string, func() ([]string, error)) string
+	})
 	if !ok || w.darwinPlainProbing || (slots == 0 && w.inventory.DarwinPlainJobFault == "") {
 		return
 	}
@@ -21,10 +24,15 @@ func (w *worker) probeDarwinPlainLayoutLocked(slots int) {
 	}
 	w.darwinPlainProbing = true
 	before := w.darwinPlainRefusal
-	roots := slices.Concat(w.cfg.Node.ReadRoots, w.cfg.Node.ExecRoots)
+	node := w.cfg.Node
+	dirs := attemptDirs(node.StateRoot, ".myce-layout-probe")
+	var published func() ([]string, error)
+	if cache, ok := w.cfg.Envs.(interface{ PublishedEnvironments() ([]string, error) }); ok {
+		published = cache.PublishedEnvironments
+	}
 	timeout := w.clock.After(plainJobLayoutTimeout)
 	result := make(chan string, 1)
-	go func() { result <- runner.DarwinPlainJobFault(roots) }()
+	go func() { result <- runner.DarwinPlainJobFault(dirs, node.ReadRoots, node.ExecRoots, published) }()
 	go func() {
 		var fault string
 		select {

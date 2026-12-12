@@ -150,6 +150,9 @@ func darwinSearchGrants(paths []string) ([]darwinSearchGrant, error) {
 		for parent := filepath.Dir(path); parent != "/" && !seen[parent]; parent = filepath.Dir(parent) {
 			seen[parent] = true
 			info, err := os.Stat(parent)
+			if errors.Is(err, os.ErrNotExist) {
+				continue // a prospective attempt has no directory to grant yet
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -206,9 +209,9 @@ func darwinCheckPlainJobGrants(hidden, direct, searchPaths []string) ([]darwinSe
 	return search, nil
 }
 
-func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
-	shared := "group:" + darwinJobGroup
-	read := " allow read,execute,readattr,readextattr,readsecurity"
+// plainJobGrants calculates and validates the read and search grants before
+// either the self-check or a launch can declare the layout safe.
+func (h darwinHost) plainJobGrants(p *plan) ([]string, []darwinSearchGrant, error) {
 	attemptRoot, exe := canonical(p.Dirs.Root), canonical(p.Exe)
 	planFile := canonical(planPath(attemptRoot))
 	paths := append(slices.Clone(p.Policy.InputPaths), exe)
@@ -230,22 +233,28 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 	}
 	// The common cache ancestry belongs to the host. A deeper search
 	// grant used solely by this input remains job-specific.
-	if h.inputCache != "" && slices.ContainsFunc(p.Policy.InputPaths, func(path string) bool {
-		return darwinContains(h.inputCache, filepath.Dir(path))
-	}) {
-		sharedPaths = append(sharedPaths, filepath.Join(h.inputCache, ".myce-probe"))
-	}
+	sharedPaths = append(sharedPaths, canonicalAll(darwinInputGrantPaths(h.inputCache))...)
 	readPaths := compact(paths)
 	direct := append(slices.Concat(sharedDirect, p.Policy.Write, readPaths, p.Policy.ReadOnly), planFile)
 	search, err := darwinCheckPlainJobGrants(p.Policy.Hide, direct, append(slices.Clone(readPaths), planFile))
 	if err != nil {
-		return classifyDarwinPlainJobGrant(err, sharedDirect, sharedPaths)
+		return nil, nil, classifyDarwinPlainJobGrant(err, sharedDirect, sharedPaths)
 	}
 	for _, path := range p.Policy.Write {
 		if darwinContains(path, attemptRoot) {
-			return errors.New("plain macOS job write grant overlaps the attempt's control files")
+			return nil, nil, errors.New("plain macOS job write grant overlaps the attempt's control files")
 		}
 	}
+	return readPaths, search, nil
+}
+
+func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
+	readPaths, search, err := h.plainJobGrants(p)
+	if err != nil {
+		return err
+	}
+	shared := "group:" + darwinJobGroup
+	read := " allow read,execute,readattr,readextattr,readsecurity"
 	if err := pool.acquire(p); err != nil {
 		return err
 	}
