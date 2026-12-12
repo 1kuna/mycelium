@@ -532,6 +532,37 @@ func (s *syncBuffer) Write(p []byte) (int, error) {
 }
 func (s *syncBuffer) String() string { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
 
+// A different job now owns this PID and the entire session named by it.
+// It must be able to exit normally after the stale tree has been drained.
+func unrelatedSession(t *testing.T) int {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	t.Cleanup(cancel)
+	cmd := exec.CommandContext(ctx, "cat")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		input.Close()
+		if err := cmd.Wait(); err != nil {
+			t.Errorf("unrelated session interrupted: %v", err)
+		}
+	})
+	return cmd.Process.Pid
+}
+
+func TestSessionSignalRechecksScannedBirth(t *testing.T) {
+	pid := unrelatedSession(t)
+	g := newSessionGroup(pid, nil)
+	g.known[pid] = "previous"
+	g.signal(syscall.SIGKILL, []int{pid})
+}
+
 func TestAdoptRefusesReusedPID(t *testing.T) {
 	s := spec(t, "true")
 	os.MkdirAll(s.Dirs.Root, 0o700)
@@ -541,10 +572,13 @@ func TestAdoptRefusesReusedPID(t *testing.T) {
 	}
 	data, _ := json.Marshal(p)
 	os.WriteFile(planPath(s.Dirs.Root), data, 0o600)
-	// A live PID (this test) whose birth does not match the custody record:
-	// the attempt's supervisor is gone, and its exit with it.
-	c := contract.Custody{Ref: s.Ref, Leader: os.Getpid(), Birth: "1.000000", Group: "session:" + strconv.Itoa(os.Getpid()), Dirs: s.Dirs}
-	proc, err := New(Config{}).Adopt(context.Background(), c, nil, 0)
+	pid := unrelatedSession(t)
+	c := contract.Custody{Ref: s.Ref, Leader: pid, Birth: "previous", Group: "session:" + strconv.Itoa(pid), Dirs: s.Dirs}
+	r := New(Config{}).(*Runner)
+	if !r.Exited(c) {
+		t.Error("reused session counted as the old attempt")
+	}
+	proc, err := r.Adopt(t.Context(), c, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
