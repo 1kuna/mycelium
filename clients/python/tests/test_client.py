@@ -16,7 +16,7 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from mycelium import APIError, Checkpoint, Client, EntryFailedError, EntryInterrupted, EntryPreparationError, StopSignal
+from mycelium import APIError, Checkpoint, Client, EntryFailedError, EntryInterrupted, EntryPreparationError, ReplicaCapacityError, StopSignal
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -1099,13 +1099,20 @@ class ClientIdentityTests(unittest.TestCase):
 
         client._urlopen = respond
         job = {"submission_key": "pool", "class": "interactive", "preemptible": True}
-        with self.assertRaises(APIError) as refused:
+        with self.assertRaises(ReplicaCapacityError) as refused:
             client.submit(job, replicas=2)
-        self.assertEqual(json.loads(refused.exception.body)["available"], 1)
+        self.assertEqual(refused.exception.available, 1)
+        self.assertEqual(refused.exception.reason, "production holds the device")
         self.assertEqual([r.full_url for r in requests], [url + "/api/jobs/replicas" for url in (first, second)])
         self.assertEqual(requests[0].data, requests[1].data)
         self.assertEqual(json.loads(requests[0].data)["fan_out"]["pieces"], [{"key": "0"}, {"key": "1"}])
         self.assertNotIn("fan_out", job)
+        conflict = APIError(409, '{"code":"submission_key_conflict","error":"key already bound"}')
+        with patch.object(client, "_call", side_effect=conflict) as call:
+            with self.assertRaises(APIError) as raised:
+                client.submit(job, replicas=1)
+            self.assertIs(raised.exception, conflict)
+            call.assert_called_once()
         for n in [0, True, 257]:
             with self.assertRaises(ValueError):
                 client.submit(job, replicas=n)

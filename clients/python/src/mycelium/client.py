@@ -175,6 +175,15 @@ class APIError(RuntimeError):
         super().__init__(message)
 
 
+class ReplicaCapacityError(APIError):
+    """Immediate replica admission refused the whole set."""
+
+    def __init__(self, error: APIError, available: int, reason: str):
+        super().__init__(error.status, error.body, error.retry_after)
+        self.available = available
+        self.reason = reason
+
+
 @dataclass
 class EntryOutcome:
     """The finished trip of Client.run_entry.
@@ -706,7 +715,15 @@ class Client:
         end = None if budget is None else self._clock.monotonic() + budget
         def attempt(remaining):
             if replicas is not None:
-                return self._call("POST", _REPLICA_SUBMIT_PATH, spec, timeout=remaining, retry=False)
+                try:
+                    return self._call("POST", _REPLICA_SUBMIT_PATH, spec, timeout=remaining, retry=False)
+                except APIError as error:
+                    if error.status == 409 and error.code == "replica_capacity":
+                        body = json.loads(error.body)
+                        available, reason = body.get("available"), body.get("error")
+                        if type(available) is int and available >= 0 and isinstance(reason, str):
+                            raise ReplicaCapacityError(error, available, reason) from error
+                    raise
             if notify is not None:
                 return self._call("POST", _NOTIFY_SUBMIT_PATH, spec, timeout=remaining, retry=False,
                                   headers={"X-Myce-Completion-Target": notify})
