@@ -21,7 +21,7 @@ func replicaSeed(t *testing.T) string {
 		t.Fatal(err)
 	}
 	path := filepath.Join(root, "copy.db")
-	if err := source.BackupSeed(t.Context(), "copy", path); err != nil {
+	if _, err := source.BackupSeed(t.Context(), path); err != nil {
 		t.Fatal(err)
 	}
 	return path
