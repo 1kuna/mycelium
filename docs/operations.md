@@ -372,16 +372,21 @@ for known system helpers to exit. Unrecognized processes keep the slot
 quarantined. The worker can still collect the attempt's retained outputs.
 
 When macOS prevents removing protected LaunchServices or Metal cache state,
-the helper fences the directory and replaces the slot with a fresh locked
-UID. Keep the root-owned `job-retirements` ledger with the roster across
-upgrades and restore them together. Retired UIDs stay reserved. Machine
+the helper contains the residue and replaces the slot with a fresh locked
+UID. The helper leaves the system-protected LaunchServices vault and its
+parent under macOS control when the vault is the sole survivor, the parent
+has the system no-unlink flag and macOS denies even root access to the vault's
+metadata. The helper sets other parents with residue to mode `0700` and
+removes their ACLs. Keep the root-owned `job-retirements` ledger with the
+roster across upgrades and restore them together. Retired UIDs stay reserved. Machine
 inventory reports their count, measured bytes and counts of unreadable files
 or subtrees by cache class. Retained data already counts against filesystem
 free space. Rotation stops at 1,000 retired UIDs, when another rotation would
 exceed 1 GiB of measurable residue or 1,000 unmeasurable entries, or at the
 40 GiB free-space floor. Maintenance after a reboot only attempts cleanup of
 recorded, still-fenced directories of retired UIDs that have no account,
-processes, or entry in the pool roster or pending rotation.
+processes, or entry in the pool roster or pending rotation. It records when
+macOS has removed a retired vault.
 
 Replacement accounts start locked and outside the job group. The helper
 checks login, group and secure-token state before publishing the roster.
