@@ -97,6 +97,18 @@ func counters(tx *sql.Tx) (map[string]int64, error) {
 // rolls it back before returning the proposal. A retry returns its durable
 // receipt instead, without invoking fn or taking another sequence.
 func (d *DB) Prepare(op Operation, fn func(*Tx) ([]byte, error)) ([]byte, *Receipt, error) {
+	return d.prepare(op, fn, 0)
+}
+
+// PrepareDecision uses the binary Raft encoding only for replicated writes.
+func (d *DB) PrepareDecision(op Operation, fn func(*Tx) ([]byte, error), limit int) ([]byte, *Receipt, error) {
+	if d.role != replica || limit <= 0 {
+		return nil, nil, errors.New("store: invalid replicated decision")
+	}
+	return d.prepare(op, fn, limit)
+}
+
+func (d *DB) prepare(op Operation, fn func(*Tx) ([]byte, error), limit int) ([]byte, *Receipt, error) {
 	if d.role == migrationSeed {
 		return nil, nil, errSeed
 	}
@@ -146,6 +158,10 @@ func (d *DB) Prepare(op Operation, fn func(*Tx) ([]byte, error)) ([]byte, *Recei
 	if err := tx.Rollback(); err != nil {
 		return nil, nil, err
 	}
+	if limit > 0 {
+		data, err := b.encodeDecision(limit)
+		return data, nil, err
+	}
 	data, err := b.encode()
 	return data, nil, err
 }
@@ -171,6 +187,10 @@ func (b *writeBatch) decode(data []byte) error {
 	if err := json.Unmarshal(payload, b); err != nil {
 		return err
 	}
+	return b.validateHeader()
+}
+
+func (b *writeBatch) validateHeader() error {
 	if b.Format != batchFormat || b.Schema != batchSchema || b.Receipt.ID == "" || b.Receipt.Seq != b.Base+1 {
 		return errors.New("store: invalid batch header")
 	}
@@ -190,7 +210,11 @@ func (d *DB) apply(data []byte, p *Position) (Receipt, error) {
 	barrier := p != nil && len(data) == 0
 	var b writeBatch
 	if !barrier {
-		if err := b.decode(data); err != nil {
+		if p != nil && len(data) > sha256.Size && data[sha256.Size] == decisionVersion {
+			if err := b.decodeDecision(data); err != nil {
+				return Receipt{}, err
+			}
+		} else if err := b.decode(data); err != nil {
 			return Receipt{}, err
 		}
 		if p != nil && b.JournalOnly {

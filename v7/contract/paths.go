@@ -2,6 +2,9 @@ package contract
 
 import "strconv"
 
+// MaxRequestBody bounds a non-streaming queue request.
+const MaxRequestBody = 64 << 20
+
 // HTTP routes. "Consumer" routes are the compatibility surface: same paths,
 // methods, bodies and error codes as r6.77, because the Python client and
 // consumer projects call them. Operator and worker routes are v7's own.

@@ -217,7 +217,7 @@ func (n *Node) advanceRequest(states []raft.ReadState) {
 		}
 		return
 	}
-	batch, existing, err := q.Prepare(*p.op, p.fn)
+	batch, existing, err := q.PrepareDecision(*p.op, p.fn, maxDecisionBytes-appendHeaderBytes)
 	q.expire(n.cfg.Clock.Now())
 	if q.pending == nil || n.progress.stopped() {
 		return

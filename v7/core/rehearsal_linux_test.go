@@ -179,7 +179,7 @@ func TestVoterProcess(t *testing.T) {
 	id := boot.ID.Member
 	for member, url := range boot.Peers {
 		if member != 0 && uint64(member) != id {
-			link.out[member] = make(chan []byte, 32)
+			link.out[member] = make(chan []byte, shared.MaxDecisionFrames)
 			go link.sendLoop(ctx, c, uint64(member), fmt.Sprintf("%s/step/%d", url, id))
 		}
 	}
