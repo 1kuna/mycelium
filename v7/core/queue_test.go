@@ -882,6 +882,12 @@ func TestBackgroundBuildFailureBudgetSurvivesQueueRestart(t *testing.T) {
 		got.ExecutionCause.DetailCode != detail || got.ExecutionCause.Reason != reason || !strings.Contains(got.Reason, reason) {
 		t.Fatalf("cold build did not exhaust the budget without a grant: %+v", got)
 	}
+	history, err := e.q.Ledger(e.ctx, j.ID, 0, -1, 100)
+	if err != nil || !slices.ContainsFunc(history.Entries, func(entry contract.LedgerEntry) bool {
+		return entry.Attempt == 0 && entry.State == "queued" && strings.Contains(entry.Reason, detail+": "+reason)
+	}) {
+		t.Fatalf("missing prewarm finding in attempt-0 history: %+v, %v", history, err)
+	}
 	for _, host := range hosts {
 		if r := check(host); r.PrepareID != "" {
 			t.Fatalf("requested a fourth build on %s: %+v", host, r)

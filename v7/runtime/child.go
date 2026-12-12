@@ -169,10 +169,10 @@ func supervise(path string) int {
 	if record, err = reserveRecord(exitPath(p.Dirs.Root)); err != nil {
 		return fault(fmt.Errorf("reserve the exit record: %w", err))
 	}
-	// Isolated builders stream bounded diagnostics to the worker. A raw
-	// spool beside the plan would let them write beyond the staging budget.
+	// Installer output belongs in the worker's bounded diagnostics, outside
+	// the published environment and its staging budget.
 	var log io.Writer = io.Discard
-	if !p.Policy.IsolatedBuild {
+	if p.spoolsLogs() {
 		f, err := os.OpenFile(logPath(p.Dirs.Root), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
 			return fault(err)

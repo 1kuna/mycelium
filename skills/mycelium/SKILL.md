@@ -90,6 +90,7 @@ A waiting job is alive and needs no resubmit; anything you must fix ends the job
 - **Owner `you`:** do `hold.next`. `cant_run_anywhere` means every machine rules the job out: add a variant or drop a requirement.
 - **A memory stop** (`execution_cause.code: memory_over_expected`) is a move, not a failure. The job keeps its ID, spends no retry and requeues with a larger reservation, which Mycelium raises itself. `execution_cause.reason` names the pool and the bytes.
 - **A refused launch** ends its log with `mycelium: launch refused (CODE): ERROR` (`myce logs JOB_ID`). A machine-side cause retries elsewhere; a cause in your job (a missing save, input, lock or working folder) fails the job.
+- **An environment build failure** shows a finding in `myce status JOB_ID` and in `execution_cause.detail_code` in JSON, including failures before the first attempt. With `lock_newer_than_worker_tool`, use the reported compatible package-manager version to regenerate the lock or ask the worker operator to upgrade. Raw installer output stays in the worker's local log.
 
 [Holds, classes and job reply fields](references/waiting.md).
 

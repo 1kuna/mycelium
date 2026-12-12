@@ -24,18 +24,23 @@ import (
 
 type toolRelease struct{ name, version, url, sha256 string }
 
-// toolChecksums are the archive digests of uv 0.8.22 and pixi 0.81.0.
+const (
+	pinnedUVVersion   = "0.9.27"
+	pinnedPixiVersion = "0.81.0"
+)
+
+// toolChecksums are the archive digests of the pinned uv and Pixi releases.
 var toolChecksums = map[string][2]string{
-	"darwin/arm64": {"3f61099e261e449527141dbf125629fab33ad696468c8c90cebbac40185a306c", "f4e32ea91970d4e11739488817979a5f2c6ebbb9cedb0d6dea74b2b790b272dc"},
-	"linux/arm64":  {"726b72a137fda33565143325f7d31c42cd30ff9ccdf067e00d124d37b4081cb2", "9f8d2113fe9dc01788a65f5c2acec34fa56b1193461a5c3e9a775d6d2d621bcb"},
-	"linux/amd64":  {"741ff1f5742c5a4a25d2f829e8395355e43f7a5ae2ebc6368e9ae2df0efb69cf", "7aa3ec39aecceff9062fa2ed4d42cbaa0bdc25ddea727d048e061cf188d434f6"},
+	"darwin/arm64": {"1359538ed8664d172692cf4719ee0933a4a3bfb22fc91b0be1e19e7bdd8f5ef3", "f4e32ea91970d4e11739488817979a5f2c6ebbb9cedb0d6dea74b2b790b272dc"},
+	"linux/arm64":  {"a58b3b77a25620ae15ff3587049b755c7cbf3eaa7df187620b3e6c3dbf71daa0", "9f8d2113fe9dc01788a65f5c2acec34fa56b1193461a5c3e9a775d6d2d621bcb"},
+	"linux/amd64":  {"8636e693ea0e05f5f4294b161f816c4d8df065267fdb0405cfb84c8e326991fa", "7aa3ec39aecceff9062fa2ed4d42cbaa0bdc25ddea727d048e061cf188d434f6"},
 }
 
 // Digests of the uv executables extracted from the verified vendor archives.
 var isolatedUVChecksums = map[string]string{
-	"darwin/arm64": "718d37a860e11a2e41cb16fbbcddf8188a60f769c80bb9be8d9e2ae9d41c9c08",
-	"linux/arm64":  "774e2e7e95389267bb58383c9d2af3aa4a422c8d37cd684712772bbba5530c9a",
-	"linux/amd64":  "a261804d9493a96e7eebf13bcffc1b7ecc87dbd7da9a2800af94c20182d1a70d",
+	"darwin/arm64": "3147f4612d9eb6958c1b26990622899c58169c9f7bd56b2bd75e91dad8459d22",
+	"linux/arm64":  "878eb4d6f290161c5639afe0a7b515bc70a240ebe156355111c1db55f294d0f0",
+	"linux/amd64":  "13b335cfb84d5ec0a649ce071d6eb7c1e81496412caf9646f75434049da9d85c",
 }
 
 func pinnedTool(name, goos, arch string) (toolRelease, bool) {
@@ -49,9 +54,9 @@ func pinnedTool(name, goos, arch string) (toolRelease, bool) {
 	case !ok:
 		return toolRelease{}, false
 	case name == "uv":
-		return toolRelease{"uv", "0.8.22", "https://github.com/astral-sh/uv/releases/download/0.8.22/uv-" + uv + ".tar.gz", sums[0]}, true
+		return toolRelease{"uv", pinnedUVVersion, "https://github.com/astral-sh/uv/releases/download/" + pinnedUVVersion + "/uv-" + uv + ".tar.gz", sums[0]}, true
 	case name == "pixi":
-		return toolRelease{"pixi", "0.81.0", "https://github.com/prefix-dev/pixi/releases/download/v0.81.0/pixi-" + pixi + ".tar.gz", sums[1]}, true
+		return toolRelease{"pixi", pinnedPixiVersion, "https://github.com/prefix-dev/pixi/releases/download/v" + pinnedPixiVersion + "/pixi-" + pixi + ".tar.gz", sums[1]}, true
 	}
 	return toolRelease{}, false
 }
@@ -91,7 +96,7 @@ func (c *Cache) tool(ctx context.Context, name, searchPath string) (string, erro
 	}
 	r, ok := pinnedTool(name, runtime.GOOS, runtime.GOARCH)
 	if !ok {
-		return "", fmt.Errorf("%s is not on the environment build PATH", name)
+		return "", fmt.Errorf("%s is not on the environment build PATH: %w", name, exec.ErrNotFound)
 	}
 	return c.cachedTool(ctx, r, "")
 }

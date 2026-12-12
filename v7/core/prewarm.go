@@ -132,6 +132,9 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, c contract.Checkin) 
 			q.finish(w, j, contract.StateFailed, fault, cmp.Or(failure.Reason, causeText(failure))+". Fix and resubmit.")
 		case failure.Code == contract.CauseEnvironmentBuildFailed:
 			q.retryEnvironmentBuild(w, w.job(id), m.ID, failure)
+		case failure.Code == contract.CauseIsolatedBuildUnavailable:
+			w.job(id).Cause = failure
+			w.note(id, failure.DetailCode+": "+failure.Reason)
 		}
 	}
 	return true

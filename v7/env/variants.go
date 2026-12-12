@@ -132,9 +132,7 @@ func LockFindings(r contract.EnvironmentRecipe) []error {
 		findings = append(findings, invalid("job_environment_invalid", "environment locks cannot refer to job or local filesystem paths"))
 	}
 	if r.Backend == "npm" {
-		for _, finding := range npmLockFindings(r) {
-			findings = append(findings, invalid("job_environment_invalid", finding))
-		}
+		findings = append(findings, npmLockFindings(r)...)
 	}
 	return findings
 }
@@ -148,9 +146,11 @@ func invalidRecipe(err error) error {
 	if code == "job_spec_invalid" {
 		code = "job_environment_invalid"
 	}
-	return &contract.CauseError{Cause: contract.Cause{
-		Operation: "environment", Class: "job", Code: code, Reason: api.Message,
-	}, Err: err}
+	cause := contract.Cause{Operation: "environment", Class: "job", Code: code, Reason: api.Message}
+	if code == contract.BuildDiagnosticLockVersion {
+		cause.DetailCode = code
+	}
+	return &contract.CauseError{Cause: cause, Err: err}
 }
 
 func validateGPU(gpu *contract.GPUSelection) error {

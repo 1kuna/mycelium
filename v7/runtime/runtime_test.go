@@ -169,6 +169,21 @@ func TestExitCodeAndLogs(t *testing.T) {
 	}
 }
 
+func TestInstallerLogsAreStreamedWithoutSpool(t *testing.T) {
+	var logs logBuf
+	s := spec(t, "echo private-installer-output >&2; exit 3")
+	s.Logs, s.StreamLogsOnly = &logs, true
+	if exit := waitExitOf(t, start(t, New(Config{}), s), 10*time.Second); exit.Code != 3 {
+		t.Fatalf("exit %+v", exit)
+	}
+	if !strings.Contains(logs.String(), "private-installer-output") {
+		t.Fatalf("installer output did not reach the worker: %q", logs.String())
+	}
+	if _, err := os.Stat(logPath(s.Dirs.Root)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no installer output spool, got %v", err)
+	}
+}
+
 // A tree with grandchildren, daemons among them that leave the session
 // (once and by double fork), is killed whole and nothing survives.
 func TestKillWholeTree(t *testing.T) {

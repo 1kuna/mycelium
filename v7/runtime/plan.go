@@ -33,11 +33,14 @@ type plan struct {
 	// earlier trees started in the same root (an environment build's steps)
 	// appended to first.
 	LogStart        int64                         `json:"log_start,omitempty"`
+	StreamLogsOnly  bool                          `json:"stream_logs_only,omitempty"`
 	Policy          policy                        `json:"policy"`
 	Overlay         *contract.EnvironmentOverlay  `json:"environment_overlay,omitempty"`
 	SidecarOverlays []contract.EnvironmentOverlay `json:"sidecar_overlays,omitempty"`
 	Exe             string                        `json:"exe"`
 }
+
+func (p *plan) spoolsLogs() bool { return !p.StreamLogsOnly && !p.Policy.IsolatedBuild }
 
 func (p *plan) overlays() []contract.EnvironmentOverlay {
 	if p.Overlay == nil {
@@ -189,7 +192,8 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 		return out
 	}
 
-	p := &plan{Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit, Cores: s.Cores, Background: s.Background, Exe: exe}
+	p := &plan{Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit,
+		Cores: s.Cores, Background: s.Background, StreamLogsOnly: s.StreamLogsOnly, Exe: exe}
 	for _, view := range (&plan{Overlay: s.EnvOverlay, SidecarOverlays: s.SidecarOverlays}).overlays() {
 		if !filepath.IsAbs(view.Image) || !filepath.IsAbs(view.Root) {
 			return nil, fmt.Errorf("runtime: invalid environment overlay paths")

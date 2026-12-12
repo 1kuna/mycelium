@@ -317,6 +317,7 @@ type ProcessSpec struct {
 	OverlayRoot     string   // extra trusted upper-directory root for extension preparation
 	ReadOnly        []string // forbid writing these paths even without a full sandbox
 	Background      bool     // shared host: background priority (MY-62)
+	StreamLogsOnly  bool     // private installer output goes to Logs without a recovery spool
 	Logs            io.Writer
 
 	PlainPayload bool     // native payload, eligible for a dedicated job user on macOS

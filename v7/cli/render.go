@@ -56,6 +56,10 @@ func statusLine(j contract.Job) string {
 			environment += " (" + p.Detail + ")"
 		}
 	}
+	if c := j.ExecutionCause; (j.State == contract.StateQueued || j.State == contract.StateFailed) &&
+		c != nil && c.Operation == "environment" && c.DetailCode != "" && !strings.Contains(reason, c.DetailCode) {
+		environment = clauses(". ", environment, fmt.Sprintf("Environment failure (%s): %s", c.DetailCode, oneLine(c.Reason)))
+	}
 	return clauses(". ", head, clauses("; next: ", oneLine(reason), oneLine(next)), environment, strings.Join(j.VariantAdvice, " "))
 }
 

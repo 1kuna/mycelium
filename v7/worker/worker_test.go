@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -212,22 +213,33 @@ func TestForgottenMachineSendsInventoryAgain(t *testing.T) {
 	}
 }
 
-// A failed environment build's output and error reach the queue before the
-// refusal does: the queue ends the attempt on the refusal and takes no logs
-// after it, and the owner reads why in the job's logs.
-func TestRefusedBuildSendsItsLogsFirst(t *testing.T) {
+type failedInstaller struct{ contract.Runner }
+
+func (failedInstaller) Start(_ context.Context, spec contract.ProcessSpec) (contract.Process, error) {
+	_, _ = io.WriteString(spec.Logs, "Hash mismatch: private installer output\n")
+	return nil, errors.New("private installer error")
+}
+
+func TestRefusedBuildSendsOnlyPublicFindingFirst(t *testing.T) {
 	h := newHarness(t)
-	h.w.cfg.Envs = fakeEnvs{fail: errors.New("environment build uv sync: exit 1")}
+	h.w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{})
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
-		l.Variant.Environment = &contract.EnvironmentRecipe{}
+		l.Variant.Environment = &contract.EnvironmentRecipe{Build: []string{"/fixture-installer"}}
 	})}})
 	h.cycle()
 	h.until(h.phase(ref1, contract.PhaseRefused), false)
 	h.api.mu.Lock()
 	logs := strings.Join(h.api.logs, "")
 	h.api.mu.Unlock()
-	if !strings.Contains(logs, "error: build output\nmycelium: launch refused (environment_failed): environment build uv sync: exit 1\n") {
+	if !strings.Contains(logs, "mycelium: launch refused (hash_mismatch): a dependency hash did not match the lock\n") ||
+		strings.Contains(logs, "private installer") {
 		t.Fatalf("logs at the refusal: %q", logs)
+	}
+	h.cycle()
+	report, _ := h.report(ref1)
+	if report.Cause == nil || report.Cause.Code != contract.CauseEnvironmentBuildFailed ||
+		report.Cause.DetailCode != contract.BuildDiagnosticHashMismatch {
+		t.Fatalf("refusal did not carry the finding: %+v", report)
 	}
 }
 

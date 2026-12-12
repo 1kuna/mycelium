@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"mycelium/v7/confine"
@@ -365,21 +366,11 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		a.rec.EnvironmentView = view
 		w.mu.Unlock()
 		if err != nil {
-			if l.CheckOnly && a.launchCtx.Err() == nil {
+			cause := causeOf(err, contract.CauseEnvironmentBuildFailed)
+			if l.CheckOnly && errors.Is(err, env.ErrQualification) && a.launchCtx.Err() == nil {
 				return w.checked(a, began, err)
 			}
-			cause := causeOf(err, contract.CauseEnvironmentBuildFailed)
-			if cause.Reason == "" {
-				cause.Reason = env.WheelImageReason(err)
-			}
-			if cause.Reason == "" {
-				if l.Extension != nil {
-					cause.Reason = fmt.Sprintf("environment or check for extension %s@%s", l.Extension.Name, l.Extension.Version)
-				} else {
-					cause.Reason = fmt.Sprintf("environment for lock %q", req.Recipe.LockFile)
-				}
-			}
-			return w.refuse(a, cause, err)
+			return w.refuse(a, environmentFailure(cause, err), err)
 		}
 		if req.PrivateRoot == "" || act.View != nil || l.Variant.UsesIsolatedImages() || l.Variant.UsesWheelImages() {
 			a.envKeys = append(act.SidecarKeys, act.Key)
@@ -390,7 +381,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	}
 	if npm != nil {
 		if err := linkNPMModules(a.dirs.Work, l.Workdir, npm.LockFile, act.Dir); err != nil {
-			return w.refuse(a, causeOf(err, contract.CauseEnvironmentBuildFailed), err)
+			return w.refuse(a, environmentFailure(causeOf(err, contract.CauseEnvironmentBuildFailed), err), err)
 		}
 	}
 	command, sidecars := l.Command, l.Sidecars
@@ -537,19 +528,26 @@ func (w *worker) interrupted(a *attempt) (*contract.AttemptResult, bool) {
 // the reported cause. A stop or let-go
 // that cancelled the launch is reported as what it is instead.
 //
-// The queue takes no logs for an attempt it has ended, so the refusal's
-// error and every line before it (a failed build's own output) are sent
-// first: the owner reads why in the job's logs.
+// The queue stops accepting logs when the attempt ends. Flush the public
+// refusal before the report.
 func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.AttemptResult {
 	if res, stopped := w.interrupted(a); stopped {
 		return res
 	}
 	if err != nil {
-		log.Printf("worker: %v: %s: %v", a.ref, cause.Code, err)
+		if cause.Operation == "environment" {
+			log.Printf("worker: %v: %s: %s; error: %.1024q", a.ref, cause.Code, cause.DetailCode, environmentErrorText(err))
+		} else {
+			log.Printf("worker: %v: %s: %v", a.ref, cause.Code, err)
+		}
 	}
 	if a.spool != nil {
 		if err != nil {
-			fmt.Fprintf(a.spool, "mycelium: launch refused (%s): %v\n", cause.Code, err)
+			if cause.Operation == "environment" {
+				fmt.Fprintf(a.spool, "mycelium: launch refused (%s): %s\n", cmp.Or(cause.DetailCode, cause.Code), cause.Reason)
+			} else {
+				fmt.Fprintf(a.spool, "mycelium: launch refused (%s): %v\n", cause.Code, err)
+			}
 		}
 		if w.awaitBound(a.ctx) {
 			if err := w.retry(a, func() error { return w.flushAttempt(a.ctx, a, true) }); err != nil && a.ctx.Err() == nil {
@@ -1170,6 +1168,35 @@ func causeOf(err error, code string) *contract.Cause {
 		first.Reason = strings.Join(details, "\n")
 	}
 	return first
+}
+
+func environmentFailure(cause *contract.Cause, err error) *contract.Cause {
+	if cause.LaunchFaultCode() != "" || cause.Code == contract.CauseIsolatedBuildUnavailable {
+		return cause
+	}
+	if cause.Code == contract.CauseEnvironmentNotReady {
+		cause.Reason = "the environment cache is no longer ready"
+		return cause
+	}
+	cause.Operation, cause.Code = "environment", contract.CauseEnvironmentBuildFailed
+	if cause.DetailCode == "" {
+		cause.DetailCode = contract.BuildDiagnosticUnknown
+		if errors.Is(err, syscall.ENOSPC) || cause.Class == "storage_full" {
+			cause.DetailCode = contract.BuildDiagnosticDiskLimit
+		}
+	}
+	if cause.DetailCode != contract.BuildDiagnosticLockVersion || cause.Reason == "" {
+		cause.Reason = contract.BuildDiagnosticReason(cause.DetailCode)
+	}
+	return cause
+}
+
+func environmentErrorText(err error) string {
+	var failure *contract.CauseError
+	if errors.As(err, &failure) && failure.Err != nil {
+		return failure.Err.Error()
+	}
+	return err.Error()
 }
 
 func badWorkdir(path string) error {

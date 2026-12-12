@@ -1,0 +1,13 @@
+version = 1
+revision = 3
+requires-python = ">=3.12"
+
+[options]
+
+[options.exclude-newer-package]
+example-package = { timestamp = "2026-12-05T00:57:14.695615Z", span = "P7D" }
+
+[[package]]
+name = "lock-repro"
+version = "0.1.0"
+source = { virtual = "." }

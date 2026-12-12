@@ -189,11 +189,15 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, cause *contract.Cause) {
 	j.Cause = cause
 	recordRefusal(j, machine)
+	finding := cmp.Or(cause.Reason, causeText(cause))
+	if cause.DetailCode != "" {
+		finding = cause.DetailCode + ": " + finding
+	}
 	if recordLoss(j) {
-		q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "environment build retries exhausted. "+cmp.Or(cause.Reason, causeText(cause)))
+		q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "environment build retries exhausted. "+finding)
 		return
 	}
-	q.requeue(w, j, "environment build failed on "+machine+": "+causeText(cause))
+	q.requeue(w, j, "environment build failed on "+machine+": "+finding)
 }
 
 func recordRefusal(j *store.Job, machine string) {

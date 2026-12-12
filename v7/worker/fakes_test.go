@@ -398,15 +398,11 @@ func (p *fakeProber) set(f func(*contract.Sample)) {
 	p.mu.Unlock()
 }
 
-type fakeEnvs struct{ fail error } // fail: the build prints a line and fails with it
+type fakeEnvs struct{}
 
-func (e fakeEnvs) Prepare(_ context.Context, req contract.EnvRequest) (contract.Activation, error) {
+func (fakeEnvs) Prepare(_ context.Context, req contract.EnvRequest) (contract.Activation, error) {
 	if req.ViewRoot != "" {
 		return contract.Activation{}, contract.ErrPublicViewUnavailable
-	}
-	if e.fail != nil {
-		io.WriteString(req.Logs, "error: build output\n")
-		return contract.Activation{}, e.fail
 	}
 	if req.Logs != nil {
 		io.WriteString(req.Logs, "environment ready\n")
