@@ -19,33 +19,60 @@ import (
 	"mycelium/v7/contract"
 )
 
+func (f *fleet) completionReceiver() <-chan map[string]any {
+	f.t.Helper()
+	deliveries := make(chan map[string]any, 1)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var event map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
+			f.t.Error(err)
+		}
+		select {
+		case deliveries <- event:
+		default:
+			f.t.Errorf("unexpected extra completion: %v", event)
+		}
+	}))
+	f.t.Cleanup(receiver.Close)
+	if err := f.node.Queue.SetReceiver(f.ctx, "proj", "agent", contract.Receiver{URL: receiver.URL}); err != nil {
+		f.t.Fatal(err)
+	}
+	return deliveries
+}
+
+func (f *fleet) startDelivery() func() {
+	ctx, cancel := context.WithCancel(f.ctx)
+	done := make(chan error, 1)
+	go func() { done <- api.Deliver(ctx, f.node.Queue, "", []string{"127.0.0.0/8"}, f.clock) }()
+	stop := sync.OnceFunc(func() {
+		cancel()
+		if err := <-done; err != nil {
+			f.t.Error(err)
+		}
+	})
+	f.t.Cleanup(stop)
+	return stop
+}
+
+func nextCompletion(t *testing.T, deliveries <-chan map[string]any) map[string]any {
+	t.Helper()
+	select {
+	case event := <-deliveries:
+		return event
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for a completion webhook")
+		return nil
+	}
+}
+
 func TestLaunchRefusalCompletesAndNotifies(t *testing.T) {
 	f := newFleet(t, cpuBox)
 	m := f.machine("cpu-a")
 	m.mu.Lock()
 	m.refuse = &contract.Cause{Operation: "input_staging", Class: "not_found", Reason: `shared input "sample" (NAS path "missing.bin")`}
 	m.mu.Unlock()
-	deliveries := make(chan map[string]any, 2)
-	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var event map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
-			t.Error(err)
-		}
-		deliveries <- event
-	}))
-	defer receiver.Close()
-	if err := f.node.Queue.SetReceiver(f.ctx, "proj", "agent", contract.Receiver{URL: receiver.URL}); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(f.ctx)
-	done := make(chan error, 1)
-	go func() { done <- api.Deliver(ctx, f.node.Queue, "", []string{"127.0.0.0/8"}, f.clock) }()
-	defer func() {
-		cancel()
-		if err := <-done; err != nil {
-			t.Error(err)
-		}
-	}()
+	deliveries := f.completionReceiver()
+	stop := f.startDelivery()
 	s := keyed(command("not-started"), "missing-input")
 	s.Project = "proj"
 	j, err := f.c.Submit(f.ctx, s, "agent")
@@ -67,8 +94,11 @@ func TestLaunchRefusalCompletesAndNotifies(t *testing.T) {
 	if code := <-waited; code != 1 {
 		t.Errorf("myce wait exited %d, want 1", code)
 	}
-	waitFor(t, "a completion webhook", func() bool { return len(deliveries) > 0 })
-	event := <-deliveries
+	event := nextCompletion(t, deliveries)
+	stop()
+	if len(deliveries) != 0 {
+		t.Error("refusal sent a second completion")
+	}
 	if event["delivery_id"] != "job-completion/"+j.ID || event["status"] != "failed" ||
 		event["diagnostic_code"] != "input_not_found" || event["reason"] != got.Reason ||
 		!strings.Contains(got.Reason, "missing.bin") || !strings.Contains(got.Reason, "resubmit") || event["next"] == "" {
@@ -413,62 +443,45 @@ func TestCancel(t *testing.T) {
 func TestCompletionWebhook(t *testing.T) {
 	f := newFleet(t, cpuBox)
 	m := f.machine("cpu-a")
-	var mu sync.Mutex
-	var got []map[string]any
-	rcv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var e map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&e)
-		mu.Lock()
-		got = append(got, e)
-		mu.Unlock()
-	}))
-	defer rcv.Close()
-	deliveries := func() []map[string]any {
-		mu.Lock()
-		defer mu.Unlock()
-		return append([]map[string]any(nil), got...)
-	}
-	deliver := func() (stop func()) {
-		ctx, cancel := context.WithCancel(f.ctx)
-		done := make(chan error, 1)
-		go func() { done <- api.Deliver(ctx, f.node.Queue, "", []string{"127.0.0.0/8"}, f.clock) }()
-		return func() {
-			cancel()
-			if err := <-done; err != nil {
-				t.Errorf("deliver: %v", err)
-			}
+	deliveries := f.completionReceiver()
+	finish := func(key string) string {
+		t.Helper()
+		s := keyed(command("notified"), key)
+		s.Project = "proj"
+		j, err := f.c.Submit(f.ctx, s, "agent")
+		if err != nil {
+			t.Fatal(err)
 		}
+		f.until("it runs", m.runsAny(j.ID))
+		if err := m.exit(j.ID, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+		return j.ID
 	}
-	if err := f.node.Queue.SetReceiver(f.ctx, "proj", "agent", contract.Receiver{URL: rcv.URL + "/hook"}); err != nil {
-		t.Fatal(err)
-	}
-	stop := deliver()
-	s := keyed(command("notified"), "hook-1")
-	s.Project = "proj"
-	j, err := f.c.Submit(f.ctx, s, "agent")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.until("it runs", m.runsAny(j.ID))
-	if err := m.exit(j.ID, 0, nil); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, "the webhook", func() bool { return len(deliveries()) == 1 })
-	stop()
 
-	f.restart()
-	stop = deliver()
-	f.wait(5 * time.Second)
-	time.Sleep(50 * time.Millisecond) // a redelivery would be one event away
-	stop()
-	d := deliveries()
-	if len(d) != 1 || d[0]["delivery_id"] != "job-completion/"+j.ID || d[0]["status"] != "succeeded" || d[0]["job_id"] != j.ID {
-		t.Fatalf("deliveries %v", d)
+	stop := f.startDelivery()
+	id := finish("hook-1")
+	event := nextCompletion(t, deliveries)
+	stop() // flush the acknowledgement to disk before reopening the queue
+	if event["delivery_id"] != "job-completion/"+id || event["status"] != "succeeded" || event["job_id"] != id {
+		t.Fatalf("delivery %v", event)
 	}
 	for _, field := range []string{"key", "submission_key"} {
-		if _, exists := d[0][field]; exists {
+		if _, exists := event[field]; exists {
 			t.Fatalf("completion payload exposed %s", field)
 		}
+	}
+
+	f.restart()
+	f.wait(5 * time.Second)
+	// The same receiver sees its oldest pending completion first. A second
+	// job proves that the restarted sender actually ran a delivery pass.
+	next := finish("hook-2")
+	stop = f.startDelivery()
+	event = nextCompletion(t, deliveries)
+	stop()
+	if event["delivery_id"] != "job-completion/"+next || len(deliveries) != 0 {
+		t.Fatalf("expected only the new completion after restart, got %v and %d more", event, len(deliveries))
 	}
 }
 

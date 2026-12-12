@@ -204,7 +204,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 		StartBy: q.startBy(j, q.clock.Now()), GiveUpAt: s.GiveUpAt, Front: j.Front, Work: q.work(j), MemoryWork: memoryWork(j), Variants: q.variants[j.ID],
 		Inputs: q.inputKeys(j), Excluded: s.ExcludedMachines, Resumable: s.Resumable, Preemptible: s.Preemptible, Refused: j.Refused,
 		EnvironmentHeadroomUntil: j.EnvironmentHeadroomUntil,
-		PlannedStops:             j.PlannedStops, LastPlannedStop: j.LastPlannedStop, Running: running,
+		PlannedStops:             j.PlannedStops, LastPlannedStop: j.LastPlannedStop, YieldTo: j.YieldTo, Running: running,
 		Ready:     s.After == nil || j.Dependency != nil && j.Dependency.State == "ready",
 		Extension: s.Extension, Recheck: len(s.ExtensionCheck) > 0,
 		Ephemeral: s.WorkerData == contract.WorkerDataEphemeral,
@@ -302,6 +302,7 @@ func (q *Queue) apply(p contract.Plan) error {
 			j, m := q.jobs[st.Job], q.machines[st.Machine]
 			wj := w.job(j.ID)
 			wj.ReplacementRelease = nil
+			wj.YieldTo = ""
 			wj.Attempt = max(wj.Attempt, wj.LastGranted) + 1
 			v := q.variants[st.Job][st.Variant]
 			kind := m.rec.Inventory.KindFor(v.Target)

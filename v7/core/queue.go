@@ -240,6 +240,16 @@ func (q *Queue) load() error {
 		}
 		parents := map[string]*store.Job{}
 		for _, j := range q.jobs {
+			// Released attempts leave the live ledger. Restore a pending
+			// handoff once, while loading the queue, from the last grant.
+			if j.PlannedStops > 0 && (j.State == contract.StateQueued || j.State == contract.StatePaused) {
+				var a store.Attempt
+				id := store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})
+				if _, err := tx.Get(store.Attempts, id, &a); err != nil {
+					return err
+				}
+				j.YieldTo = yieldedTo(&a)
+			}
 			var parent *store.Job
 			if j.Parent != "" {
 				parent = q.jobs[j.Parent]

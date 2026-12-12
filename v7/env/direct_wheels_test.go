@@ -203,6 +203,20 @@ archive = {url = %q, hashes = {sha256 = %q}}
 	}
 }
 
+type stalledWheelBody struct {
+	ctx                context.Context
+	started, cancelled chan struct{}
+}
+
+func (b stalledWheelBody) Read([]byte) (int, error) {
+	// The broker can cancel between receiving headers and reading the body.
+	// Signal from the read itself so this test always exercises a stalled read.
+	close(b.started)
+	<-b.ctx.Done()
+	close(b.cancelled)
+	return 0, b.ctx.Err()
+}
+
 // Closing the broker on installer exit must unblock an upstream body read.
 func TestPublicWheelBrokerCancelsStalledRead(t *testing.T) {
 	const source = "https://files.pythonhosted.org/fixture-1.0-py3-none-any.whl"
@@ -219,15 +233,10 @@ archive = {url = %q, hashes = {sha256 = %q}}
 	}
 	original := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = original })
-	started := make(chan context.Context, 1)
+	started, cancelled := make(chan struct{}), make(chan struct{})
 	http.DefaultTransport = wheelTransport(func(req *http.Request) (*http.Response, error) {
-		body, writer := io.Pipe()
-		started <- req.Context()
-		go func() {
-			<-req.Context().Done()
-			_ = writer.CloseWithError(req.Context().Err())
-		}()
-		return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+		body := stalledWheelBody{req.Context(), started, cancelled}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(body)}, nil
 	})
 	cache := newCacheWithClock(t.TempDir(), nil, nil, contract.SystemClock{})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -252,9 +261,8 @@ archive = {url = %q, hashes = {sha256 = %q}}
 			done <- err
 		}()
 	}
-	var upstream context.Context
 	select {
-	case upstream = <-started:
+	case <-started:
 	case err := <-done:
 		t.Fatalf("broker did not start the download: %v", err)
 	case <-ctx.Done():
@@ -263,8 +271,10 @@ archive = {url = %q, hashes = {sha256 = %q}}
 	if err := broker.close(); err != nil {
 		t.Fatal(err)
 	}
-	if !errors.Is(upstream.Err(), context.Canceled) {
-		t.Fatalf("broker closed without cancelling the upstream request: %v", upstream.Err())
+	select {
+	case <-cancelled:
+	default:
+		t.Fatal("broker closed without cancelling the upstream body")
 	}
 	<-done
 	if ctx.Err() != nil {

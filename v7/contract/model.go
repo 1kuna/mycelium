@@ -655,6 +655,7 @@ type JobView struct {
 	ResumeTargets   []ExecutionTarget // where its newest save may resume (resume_compatibility); nil: anywhere
 	PlannedStops    int
 	LastPlannedStop time.Time
+	YieldTo         string `json:"-"` // job this attempt yielded to, until the next grant
 	Running         *RunningAttempt
 	Estimates       map[RouteKey]Estimate // filled by core from the Estimator
 	Reason          *Reason               // set by core for paused / needs_you; planner keeps it
