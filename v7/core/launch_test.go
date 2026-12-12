@@ -83,7 +83,7 @@ func TestLaunchFailureBackoff(t *testing.T) {
 					t.Fatalf("immediate reoffer after restart: %+v", retry.Ref)
 				}
 				losses, outcome := 1, contract.OutcomeHostFault
-				if code == contract.CauseDiskHeadroom || code == contract.CauseMemoryHeadroom {
+				if code == contract.CauseDiskHeadroom || code == contract.CauseMemoryHeadroom || code == contract.CauseLaunchBusy {
 					losses, outcome = 0, contract.OutcomePlanned
 				}
 				got := e.job(j.ID)

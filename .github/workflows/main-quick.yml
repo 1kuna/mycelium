@@ -65,7 +65,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y fuse2fs fuse3 e2fsprogs
-          go test -v -race -count=1 ./v7/env -run '^Test(BuildVolumeAllowsGitPackCreation|IsolatedStagingCannotExceedDiskBudget|IsolatedBuildStatusRejectsSandboxLaunchFailure|IsolatedBuildPreserves(Verification|Publication)Cancellation)$'
+          go test -v -race -count=1 ./v7/env -run '^Test(BuildVolumeAllowsGitPackCreation|IsolatedStagingCannotExceedDiskBudget|IsolatedBuild.*)$'
       - name: Exercise protected environment copy attachment failures
         env:
           MYCE_TEST_REQUIRE_BWRAP: "1"
@@ -73,6 +73,7 @@ jobs:
           sudo apt-get install -y bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           go test -v -race -count=1 ./v7/worker -run '^TestProtectedImageCopyMountFailure$'
+          go test -v -race -count=1 ./v7/runtime ./v7/env ./v7/files ./v7/worker ./v7/core -run 'Test.*(Attachment|StartupPreservesSupervisor|LaunchCopy|LaunchRetriesLateView|LateViewFailure|FailedCheckDoesNotQualify|CopyAdmissions|Headroom)'
       - name: Confirm the previous PR head fails the mount regression
         env:
           MYCE_TEST_REQUIRE_BWRAP: "1"

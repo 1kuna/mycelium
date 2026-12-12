@@ -32,6 +32,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"mycelium/v7/contract"
@@ -123,11 +124,14 @@ func (r *Runner) IsolatesBuilds() bool {
 // Sandboxes names the confiners this host's runner uses, for the inventory.
 func Sandboxes() []string { return detectSandboxes() }
 
-// Start launches one attempt's tree. The returned process is running; its
-// Done reports the main command's exit after the whole tree is gone.
-func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
+func busyResource(err error) bool {
+	return errors.Is(err, syscall.EBUSY) || errors.Is(err, syscall.ETXTBSY) ||
+		errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE)
+}
+
+func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	if err := r.init(); err != nil {
-		return nil, err
+		return nil, launchError(err, launchUnavailable)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -149,7 +153,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		return nil, err
 	}
 	if err := r.host.admit(p); err != nil {
-		return nil, err
+		return nil, launchError(err, launchUnavailable)
 	}
 	views := (&plan{Overlay: s.EnvOverlay, SidecarOverlays: s.SidecarOverlays}).overlays()
 	var mounts, leases []*os.File
@@ -229,7 +233,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if err != nil {
 		exitR.Close()
 		g.close()
-		return nil, fmt.Errorf("runtime: start supervisor: %w", err)
+		return nil, launchError(fmt.Errorf("runtime: start supervisor: %w", err), launchUnavailable)
 	}
 	for _, mount := range mounts {
 		_ = mount.Close()
@@ -313,16 +317,20 @@ func waitForEnvironmentAttachment(ctx context.Context, pipe *os.File) (io.ReadCl
 		if err := json.Unmarshal(line, &rec); err != nil {
 			return nil, fmt.Errorf("runtime: read environment attachment status: %w", err)
 		}
-		if cause := rec.headroom(); cause != nil {
-			return nil, &contract.CauseError{Cause: *cause, Err: contract.Exit{Cause: cause}.ResourceError()}
+		// Before readiness the worker logs a refusal instead of settling a
+		// process exit. Keep the same public cause and private diagnostic.
+		cause := rec.cause()
+		if cause == nil {
+			switch rec.Fault {
+			case faultOverlay:
+				return nil, fmt.Errorf("%w: %s", contract.ErrPublicViewUnavailable, rec.Cause)
+			case faultCopy:
+				return nil, fmt.Errorf("%w: %s", contract.ErrImageCopyUnavailable, rec.Cause)
+			}
+			cause = &contract.Cause{Operation: "launch", Class: "host", Code: faultSuper}
 		}
-		switch rec.Fault {
-		case faultOverlay:
-			return nil, fmt.Errorf("%w: %s", contract.ErrPublicViewUnavailable, rec.Cause)
-		case faultCopy:
-			return nil, fmt.Errorf("%w: %s", contract.ErrImageCopyUnavailable, rec.Cause)
-		}
-		return nil, fmt.Errorf("runtime: environment launch setup: %s", rec.Cause)
+		detail := fmt.Errorf("runtime: environment launch setup: %s", rec.Cause)
+		return nil, &contract.CauseError{Cause: *cause, Err: errors.Join(detail, contract.Exit{Cause: cause}.ResourceError())}
 	}
 	if err := pipe.SetReadDeadline(time.Time{}); err != nil {
 		return nil, err

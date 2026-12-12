@@ -180,8 +180,13 @@ variants:
 			ready := w.cfg.Envs.Ready(contract.Inventory{})
 			failedCheck := slices.ContainsFunc(ready, func(key string) bool { return strings.HasPrefix(key, "check_failed:") })
 			if !tc.failBind {
-				if job.State != contract.StateFailed || job.DiagnosticCode != "qualification_failed" || !failedCheck {
-					t.Fatalf("real check failure lost its verdict: state=%s diagnostic=%s ready=%v", job.State, job.DiagnosticCode, ready)
+				logs, err := q.Logs(h.ctx, id, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				exited := slices.ContainsFunc(logs, func(log contract.Log) bool { return strings.Contains(log.Text, "exit 17") })
+				if job.State != contract.StateFailed || job.DiagnosticCode != "qualification_failed" || !failedCheck || !exited {
+					t.Fatalf("real check failure lost its verdict: state=%s diagnostic=%s ready=%v logs=%v", job.State, job.DiagnosticCode, ready, logs)
 				}
 				return
 			}

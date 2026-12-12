@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,78 @@ import (
 
 	"mycelium/v7/contract"
 )
+
+func TestLaunchRequiresKernelIsolation(t *testing.T) {
+	r := &Runner{}
+	r.once.Do(func() { r.host = linuxHost{} })
+	for _, isolation := range []string{"", "unsandboxed", "sandboxed", "ci"} {
+		s := spec(t, "touch ran")
+		s.Isolation = isolation
+		s.Record = func(contract.Custody) error {
+			t.Fatal("took custody without a kernel boundary")
+			return nil
+		}
+		_, err := r.Start(t.Context(), s)
+		var failure *contract.CauseError
+		if !errors.As(err, &failure) || failure.Cause.Class != "host" || failure.Cause.Code != "launch_unavailable" {
+			t.Fatalf("isolation %q: %v", isolation, err)
+		}
+	}
+}
+
+// Linux refuses exec while a writer holds the executable open (ETXTBSY).
+func TestBusyExecutableIsAHostFailure(t *testing.T) {
+	for _, role := range []string{"command", "sidecar"} {
+		t.Run(role, func(t *testing.T) {
+			s := spec(t, "touch ran")
+			if err := os.Mkdir(s.Dirs.Work, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(s.Dirs.Work, "tool")
+			if err := os.WriteFile(path, []byte("#!/bin/sh\ntouch ran\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			writer, err := os.OpenFile(path, os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer writer.Close()
+			if role == "command" {
+				s.Command = []string{path}
+			} else {
+				s.Sidecars = []contract.Sidecar{{Name: "helper", Command: []string{path}}}
+			}
+			r := New(Config{})
+			var logs, replay logBuf
+			s.Logs = &logs
+			p := start(t, r, s)
+			check := func(p contract.Process, output *logBuf) {
+				t.Helper()
+				exit := waitExitOf(t, p, 10*time.Second)
+				c := exit.Cause
+				if c == nil || c.Class != "host" || c.Code != "launch_busy" || c.Reason == "" || strings.Contains(c.Reason, path) {
+					t.Fatalf("busy %s: %+v", role, c)
+				}
+				if got := output.String(); got != "mycelium: "+c.Code+": "+c.Reason+"\n" {
+					t.Fatalf("busy %s log %q", role, got)
+				}
+			}
+			check(p, &logs)
+			adopted, err := r.Adopt(t.Context(), p.Custody(), &replay, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(adopted, &replay)
+			record, err := os.ReadFile(exitPath(s.Dirs.Root))
+			if err != nil || !bytes.Contains(record, []byte(path)) {
+				t.Fatalf("private exit record lost the executable diagnostic: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(s.Dirs.Work, "ran")); !os.IsNotExist(err) {
+				t.Fatalf("command ran despite a busy %s: %v", role, err)
+			}
+		})
+	}
+}
 
 func TestIsolatedBuildSetupDiagnosticsStayLocal(t *testing.T) {
 	for _, setupFails := range []bool{true, false} {
@@ -253,5 +326,110 @@ func TestWorkerSliceKeepsResolvedPaths(t *testing.T) {
 		if got := WorkerSlice(in); got != want {
 			t.Errorf("WorkerSlice(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// /proc lists PIDs before reading their state. A child can fork after the
+// listing and already be a zombie when read. Its child can repeat that race.
+func TestStoppedSubreaperWaitsForInFlightForks(t *testing.T) {
+	g := newSessionGroup(1, nil)
+	table := []procInfo{{pid: 1, sid: 1, birth: "a"}}
+	check := func(want bool) {
+		t.Helper()
+		previous := g.reaper
+		pids := g.liveMembers(table)
+		if got := g.leaderAlone(pids, previous); got != want {
+			t.Fatalf("release supervisor = %v, want %v for %+v", got, want, table)
+		}
+	}
+	check(false)
+	table[0].stopped = true
+	check(false)
+	table = append(table, procInfo{pid: 2, ppid: 1, sid: 2, birth: "b", zombie: true})
+	check(false)
+	table = append(table, procInfo{pid: 3, ppid: 1, sid: 3, birth: "c", zombie: true})
+	check(false)
+	table = append(table, procInfo{pid: 4, ppid: 1, sid: 4, birth: "d"})
+	check(false)
+	table[3].zombie = true
+	check(false)
+	check(true)
+}
+
+// Force exactly one successor between each /proc listing and SIGSTOP. At
+// most one process can fork, and it only does so at the test's request.
+func TestKillBoundsPerpetualForks(t *testing.T) {
+	s := spec(t, `exec perl -e '
+		while (1) {
+			open F, ">ready" or die $!; close F;
+			select(undef, undef, undef, 0.001) while -e "ready";
+			my $child = fork();
+			die $! unless defined $child;
+			# Leave the parent to Kill. A normal exit of main would let
+			# the launcher tear down the group before the next scan.
+			if ($child) { sleep 20; exit }
+		}'`)
+	s.Isolation = "unsandboxed"
+	p := start(t, New(Config{}), s).(*process)
+	ready := filepath.Join(s.Dirs.Work, "ready")
+	waitFor(t, "first generation", func() bool {
+		_, err := os.Stat(ready)
+		return err == nil
+	})
+
+	// The membership callback sees our own PID once per snapshot, after
+	// the table is read and before any member is signalled.
+	g := p.g.(*sessionGroup)
+	stop := make(chan struct{})
+	generations := 0
+	g.mu.Lock()
+	g.marked = func(pid int) (bool, bool) {
+		if pid != os.Getpid() {
+			return false, true
+		}
+		select {
+		case <-stop:
+			return false, true
+		default:
+		}
+		if err := os.Remove(ready); err != nil {
+			t.Error(err)
+			return false, true
+		}
+		for {
+			if _, err := os.Stat(ready); err == nil {
+				generations++
+				return false, true
+			}
+			select {
+			case <-stop:
+				return false, true
+			case <-time.After(time.Millisecond):
+			}
+		}
+	}
+	g.mu.Unlock()
+
+	result := make(chan error, 1)
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	go func() { result <- p.Kill() }()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Kill while successors are still being born returned %v", err)
+		}
+		select {
+		case <-p.finished:
+			t.Error("reported a completed attempt with a live successor")
+		default:
+		}
+	case <-timer.C:
+		t.Error("Kill did not return within the teardown bound")
+	}
+	close(stop)
+	waitExitOf(t, p, 10*time.Second)
+	if generations < 2 {
+		t.Errorf("only %d generations forked", generations)
 	}
 }

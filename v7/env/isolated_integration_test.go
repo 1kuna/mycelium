@@ -412,9 +412,7 @@ func TestIsolatedBuildPreservesPublicationCancellation(t *testing.T) {
 }
 
 func TestIsolatedBuildRetriesWithMeasuredDisk(t *testing.T) {
-	if reason := buildVolumeDependencyProblem(); reason != "" {
-		t.Skip(reason)
-	}
+	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
 	// The package's sparse file fits on the staging volume. The verified
 	// copy requires room for its full logical size on the worker volume.
@@ -472,9 +470,7 @@ func TestIsolatedBuildRetriesWithMeasuredDisk(t *testing.T) {
 }
 
 func TestIsolatedBuildGrowsAfterStagingFills(t *testing.T) {
-	if reason := buildVolumeDependencyProblem(); reason != "" {
-		t.Skip(reason)
-	}
+	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
 	runner := &stepRunner{}
 	runner.install = func(spec contract.ProcessSpec) error {
@@ -529,9 +525,7 @@ func (zeroes) Read(b []byte) (int, error) {
 }
 
 func TestIsolatedBuildHoldsDiskHeadroomDuringInstaller(t *testing.T) {
-	if reason := buildVolumeDependencyProblem(); reason != "" {
-		t.Skip(reason)
-	}
+	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
 	root := t.TempDir()
 	sweep := files.NewSweeper()

@@ -224,6 +224,7 @@ const CauseEnvironmentNotReady = "environment_not_ready"
 const (
 	CauseDiskHeadroom   = "disk_headroom"
 	CauseMemoryHeadroom = "memory_headroom"
+	CauseLaunchBusy     = "launch_busy"
 )
 
 // CauseEnvironmentBuildFailed is a setup failure without recipe-wide

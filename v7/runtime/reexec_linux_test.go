@@ -56,6 +56,52 @@ exit 7`)
 	}
 }
 
+// The launcher forwards TERM to its detached rank. A second TERM after
+// the rank restores its default handler would interrupt the save.
+func TestXPUStopLetsLauncherForwardTERM(t *testing.T) {
+	s := spec(t, `
+exec perl -e 'use POSIX;
+    alarm 8;
+    my $stopping = 0;
+    $SIG{TERM} = sub { $stopping = 1 };
+    my $child = fork();
+    die "fork: $!" unless defined $child;
+    if ($child == 0) {
+        POSIX::setsid() >= 0 or die "setsid: $!";
+        open F, ">rank-ready"; close F;
+        select(undef, undef, undef, 0.01) until $stopping;
+        $SIG{TERM} = "DEFAULT";
+        select(undef, undef, undef, 1.5);
+        open F, ">rank-saved"; close F;
+        exit 0;
+    }
+    select(undef, undef, undef, 0.01) until $stopping;
+    # Tear down coordination before signalling the rank.
+    select(undef, undef, undef, 0.25);
+    kill "TERM", -$child;
+    waitpid($child, 0);
+    exit(128 + ($? & 127)) if $? & 127;
+    exit 7;'
+`)
+	s.Devices = []contract.Device{{Platform: "xpu", Selector: "0"}}
+	p := start(t, New(Config{}), s)
+	waitFor(t, "detached rank ready", func() bool {
+		_, err := os.Stat(filepath.Join(s.Dirs.Work, "rank-ready"))
+		return err == nil
+	})
+	if err := p.Terminate(); err != nil {
+		t.Fatal(err)
+	}
+	exit := waitExitOf(t, p, 10*time.Second)
+	_, err := os.Stat(filepath.Join(s.Dirs.Work, "rank-saved"))
+	if exit.Code == 143 && os.IsNotExist(err) {
+		t.Fatal("worker checkpoint interrupted by a second TERM")
+	}
+	if exit.Code != 7 || err != nil {
+		t.Fatalf("cooperative stop exit=%+v, saved=%v", exit, err)
+	}
+}
+
 // Use the real cgroup controller with a file fixture so this runs without
 // systemd delegation. The detached process observes the worker's kill write.
 type fixtureCgroupHost struct{ host }

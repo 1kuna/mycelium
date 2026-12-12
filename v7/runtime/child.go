@@ -44,14 +44,12 @@ func RunChild() {
 	}
 	var err error
 	code := 0
-	errOut := os.Stdout
 	switch os.Args[2] {
 	case "supervise":
 		code = supervise(os.Args[3])
 	case "launch":
 		code, err = launch(os.Args[3], false, false)
 	case "launch-isolated-build":
-		errOut = os.Stderr
 		code, err = launch(os.Args[3], false, true)
 	case "launch-under-job-uid":
 		code, err = launch(os.Args[3], true, true)
@@ -86,7 +84,7 @@ func RunChild() {
 		err = fmt.Errorf("unknown runtime child %q", os.Args[2])
 	}
 	if err != nil {
-		fmt.Fprintln(errOut, "mycelium runtime:", err)
+		fmt.Fprintln(os.Stderr, "mycelium runtime:", err)
 		if code == 0 {
 			code = 125
 		}
@@ -116,7 +114,7 @@ type launchStatus struct {
 	Started  *time.Time `json:"started,omitempty"`
 	Code     int        `json:"code"`
 	Signaled bool       `json:"signaled,omitempty"`
-	Cause    string     `json:"cause,omitempty"` // private text; the log has it too
+	Cause    string     `json:"cause,omitempty"` // private diagnostic for the supervisor
 	Fault    string     `json:"fault,omitempty"` // public code when Mycelium, not the command, ended the attempt
 	Resource string     `json:"resource,omitempty"`
 }
@@ -142,23 +140,34 @@ func supervise(path string) int {
 	syscall.CloseOnExec(3)
 	exits := os.NewFile(3, "exit")
 	var record *os.File
+	var p *plan
+	var log io.Writer = io.Discard
 	finish := func(rec exitRecord) int {
+		// Publish only the typed cause, to both the live stream and the
+		// spool an adopting worker reads. Installer output is private.
+		if c := rec.cause(); c != nil && (p == nil || !p.Policy.IsolatedBuild) {
+			line := "mycelium: " + c.Code
+			if c.Reason != "" {
+				line += ": " + c.Reason
+			}
+			fmt.Fprintln(log, line)
+			fmt.Fprintln(os.Stdout, line)
+		}
 		rec.At = time.Now()
 		data, _ := json.Marshal(rec)
 		exits.Write(append(data, '\n'))
 		exits.Close()
 		if record != nil {
 			if err := writeReserved(record, data); err != nil {
-				fmt.Fprintln(os.Stdout, "mycelium runtime: record the exit:", err)
+				fmt.Fprintln(os.Stderr, "mycelium runtime: record the exit:", err)
 			}
 			record.Close()
 		}
 		return rec.Code
 	}
 	fault := func(err error) int {
-		fmt.Fprintln(os.Stdout, "mycelium runtime:", err) // the attempt's log stream
 		fmt.Fprintf(os.Stderr, "mycelium runtime: supervisor setup: %.1024q\n", err.Error())
-		resource := contract.HeadroomCode(err)
+		resource := launchResource(err)
 		return finish(exitRecord{Code: 125, Cause: err.Error(), Fault: faultSuper, Resource: resource, DiskFull: resource == contract.CauseDiskHeadroom})
 	}
 	// Nothing of the job runs before the worker has recorded this tree's
@@ -190,7 +199,6 @@ func supervise(path string) int {
 	}
 	// Installer output belongs in the worker's bounded diagnostics, outside
 	// the published environment and its staging budget.
-	var log io.Writer = io.Discard
 	if p.spoolsLogs() {
 		f, err := os.OpenFile(logPath(p.Dirs.Root), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
@@ -241,7 +249,9 @@ func supervise(path string) int {
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = []string{} // members get theirs from the plan, inside the confinement
 	cmd.Dir = p.main().Dir
-	cmd.Stdout, cmd.Stderr = outW, outW
+	// The launcher sends both payload streams to stdout. Its own stderr
+	// and the confiner's setup diagnostics belong to the worker.
+	cmd.Stdout = outW
 	var setupStderr sandboxSetupOutput
 	if p.Policy.JobUser != "" {
 		// sudo closes extra file descriptors. Its stderr belongs to the
@@ -249,10 +259,8 @@ func supervise(path string) int {
 		cmd.Stderr = statusW
 	} else {
 		cmd.ExtraFiles = append([]*os.File{statusW}, mounts...)
-		if p.Policy.IsolatedBuild {
-			cmd.Stderr = &setupStderr
-			cmd.WaitDelay = time.Second
-		}
+		cmd.Stderr = &setupStderr
+		cmd.WaitDelay = time.Second
 	}
 	ctl, err := cmd.StdinPipe()
 	if err != nil {
@@ -340,7 +348,7 @@ func supervise(path string) int {
 			// record carries it too, for a worker that couldn't read this file.
 			started = line.Started
 			if err := writeFileAtomic(startedPath(p.Dirs.Root), []byte(line.Started.Format(time.RFC3339Nano))); err != nil {
-				fmt.Fprintln(os.Stdout, "mycelium runtime: record the command's start:", err)
+				fmt.Fprintln(os.Stderr, "mycelium runtime: record the command's start:", err)
 			}
 		default:
 			st, ended = line, true
@@ -360,6 +368,9 @@ func supervise(path string) int {
 			// Bubblewrap exits before invoking the launcher when it cannot
 			// install the private cache mask or a copy's bind mount.
 			rec.Cause, rec.Fault = "the confiner could not start with the protected environment copy", faultCopy
+		}
+		if len(setupStderr) > 0 {
+			rec.Cause = string(setupStderr)
 		}
 		if rec.Code == 0 {
 			rec.Code = 125
@@ -536,26 +547,31 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 		}
 		close(eof)
 	}()
-	fail := func(fault, cause string) (int, error) {
-		fmt.Fprintln(os.Stdout, "mycelium:", cause)
+	fail := func(fault string, err error) (int, error) {
 		endAll()
-		return report(launchStatus{Code: 125, Cause: cause, Fault: fault})
+		resource := launchResource(err)
+		if resource != "" {
+			// A previous supervisor still recognizes the host fault when
+			// it reads a new launcher's status and ignores Resource.
+			fault = faultLauncher
+		}
+		return report(launchStatus{Code: 125, Cause: err.Error(), Fault: fault, Resource: resource})
 	}
 
 	for _, m := range p.Members[:len(p.Members)-1] {
 		r, err := start(m)
 		if err != nil {
-			return fail(faultSidecar, fmt.Sprintf("sidecar %s did not start: %v", m.Name, err))
+			return fail(faultSidecar, fmt.Errorf("sidecar %s did not start: %w", m.Name, err))
 		}
 		if m.Ready != "" {
 			if cause := awaitReady(m, r.done, eof, terms); cause != "" {
-				return fail(faultSidecar, cause)
+				return fail(faultSidecar, errors.New(cause))
 			}
 		}
 	}
 	main, err := start(p.main())
 	if err != nil {
-		return fail(faultCommand, fmt.Sprintf("command did not start: %v", err))
+		return fail(faultCommand, fmt.Errorf("command did not start: %w", err))
 	}
 	now := time.Now()
 	if data, err := json.Marshal(launchStatus{Started: &now}); err == nil {
@@ -587,7 +603,6 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 			}
 		case c := <-sidecarExit:
 			cause = c
-			fmt.Fprintln(os.Stdout, "mycelium:", c)
 			syscall.Kill(-main.cmd.Process.Pid, syscall.SIGTERM)
 		case <-eof:
 			endAll()
@@ -660,15 +675,21 @@ func lookPath(name string, env []string) (string, error) {
 	if strings.Contains(name, "/") {
 		return name, nil
 	}
+	var busy error
 	for _, kv := range env {
 		if dirs, ok := strings.CutPrefix(kv, "PATH="); ok {
 			for _, dir := range filepath.SplitList(dirs) {
 				path := filepath.Join(dir, name)
 				if info, err := os.Stat(path); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
 					return path, nil
+				} else if launchResource(err) != "" {
+					busy = err
 				}
 			}
 		}
+	}
+	if busy != nil {
+		return "", busy
 	}
 	return "", fmt.Errorf("%s: not found on the job's PATH", name)
 }

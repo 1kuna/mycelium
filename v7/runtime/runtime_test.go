@@ -466,6 +466,59 @@ func TestJobWaitsForRecordedCustody(t *testing.T) {
 	}
 }
 
+func TestHostPressureWhileRecordingCustody(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		code string
+	}{
+		{syscall.ENOSPC, contract.CauseDiskHeadroom},
+		{syscall.ENOMEM, contract.CauseMemoryHeadroom},
+		{syscall.EMFILE, "launch_busy"},
+		{syscall.EAGAIN, "launch_busy"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			s := spec(t, "touch ran")
+			s.Record = func(c contract.Custody) error {
+				return &os.PathError{Op: "write", Path: "private-record", Err: tc.err}
+			}
+			_, err := New(Config{}).Start(t.Context(), s)
+			var failure *contract.CauseError
+			if !errors.Is(err, tc.err) || !errors.As(err, &failure) {
+				t.Fatalf("lost host cause or OS error: %v", err)
+			}
+			c := failure.Cause
+			if c.Operation != "launch" || c.Class != "host" || c.Code != tc.code || c.Reason == "" ||
+				strings.Contains(c.Reason, "private-record") || c.LaunchFaultCode() != "" {
+				t.Fatalf("public cause %+v", c)
+			}
+			if _, err := os.Stat(filepath.Join(s.Dirs.Work, "ran")); !os.IsNotExist(err) {
+				t.Fatalf("payload ran after a failed custody write: %v", err)
+			}
+		})
+	}
+}
+
+func TestLaunchCauseFromPreviousSupervisor(t *testing.T) {
+	for _, tc := range []struct {
+		record string
+		class  string
+		code   string
+	}{
+		{`{"fault":"supervisor_failed","disk_full":true}`, "host", contract.CauseDiskHeadroom},
+		{`{"fault":"launcher_failed","cause":"no space left on device"}`, "host", faultLauncher},
+		{`{"fault":"command_not_started","cause":"text file busy"}`, "job", faultCommand},
+		{`{"fault":"sidecar_failed","cause":"cannot allocate memory"}`, "job", faultSidecar},
+	} {
+		var record exitRecord
+		if err := json.Unmarshal([]byte(tc.record), &record); err != nil {
+			t.Fatal(err)
+		}
+		if c := record.cause(); c == nil || c.Class != tc.class || c.Code != tc.code {
+			t.Errorf("record %s gave %+v", tc.record, c)
+		}
+	}
+}
+
 // syncBuffer is a log writer the test reads while the runtime writes it.
 type syncBuffer struct {
 	mu sync.Mutex
@@ -527,12 +580,17 @@ func TestExitSurvivesAnUnwritableRecord(t *testing.T) {
 // and reports the host's fault.
 func TestUnreservableRecordIsTheHostsFault(t *testing.T) {
 	s := spec(t, `touch ran`)
+	var logs logBuf
+	s.Logs = &logs
 	if err := os.MkdirAll(filepath.Join(exitPath(s.Dirs.Root), "x"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	e := waitExitOf(t, start(t, New(Config{}), s), 10*time.Second)
 	if e.Cause == nil || e.Cause.Class != "host" || e.Cause.Code != faultSuper {
 		t.Fatalf("exit %+v cause %+v", e, e.Cause)
+	}
+	if got := logs.String(); got != "mycelium: "+e.Cause.Code+"\n" {
+		t.Fatalf("supervisor setup log %q", got)
 	}
 	if _, err := os.Stat(filepath.Join(s.Dirs.Work, "ran")); err == nil {
 		t.Fatal("the job ran without a reserved exit record")
@@ -562,6 +620,41 @@ func TestOverlayStartupPreservesSupervisorDiskFull(t *testing.T) {
 			}
 			if got := rec.cause(); diskFull != (got.Code == contract.CauseDiskHeadroom) {
 				t.Fatalf("adopted supervisor exit: %+v", got)
+			}
+		})
+	}
+}
+
+// A host resource refusal must survive the attachment handshake. Treating it
+// as an unavailable view would send the worker into another preparation.
+func TestOverlayResourcePrecedesViewFailure(t *testing.T) {
+	for _, tc := range []struct {
+		code string
+		err  error
+	}{
+		{contract.CauseDiskHeadroom, syscall.ENOSPC},
+		{contract.CauseMemoryHeadroom, syscall.ENOMEM},
+		{contract.CauseLaunchBusy, nil},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			exits, supervisor, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer exits.Close()
+			defer supervisor.Close()
+			rec := exitRecord{Fault: faultOverlay, Resource: tc.code, Cause: "private diagnostic"}
+			if err := json.NewEncoder(supervisor).Encode(rec); err != nil {
+				t.Fatal(err)
+			}
+			_, err = waitForEnvironmentAttachment(t.Context(), exits)
+			var failure *contract.CauseError
+			if !errors.As(err, &failure) || failure.Cause.Code != tc.code || failure.Cause.Class != "host" ||
+				strings.Contains(failure.Cause.Reason, rec.Cause) || errors.Is(err, contract.ErrPublicViewUnavailable) {
+				t.Fatalf("lost attachment resource: %v", err)
+			}
+			if tc.err != nil && !errors.Is(err, tc.err) {
+				t.Fatalf("lost %v: %v", tc.err, err)
 			}
 		})
 	}

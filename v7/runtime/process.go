@@ -35,7 +35,7 @@ type group interface {
 	members() ([]int, error)
 	freeze() error
 	thaw(background bool) error
-	kill() error                      // exact: returns once no member remains
+	kill() error                      // success proves no member remains
 	memory() (uint64, float64, error) // RAM footprint by the counting rule, CPU seconds
 	peak() uint64                     // the kernel's high-water of the tree's RAM charge; 0 where it keeps none
 	contained() bool                  // the kernel enforces the attempt's memory cap
@@ -58,24 +58,20 @@ type exitRecord struct {
 	At       time.Time  `json:"at"`
 }
 
-func (r exitRecord) headroom() *contract.Cause {
+// cause is the public cause of a fault the supervisor recorded.
+func (r exitRecord) cause() *contract.Cause {
 	if r.DiskFull {
 		r.Resource = contract.CauseDiskHeadroom
 	}
-	return contract.Cause{Operation: "launch", Class: "host", Code: r.Resource}.Headroom(nil)
-}
-
-// cause is the public cause of a fault the supervisor recorded.
-func (r exitRecord) cause() *contract.Cause {
+	if cause := launchCause(r.Resource); cause != nil {
+		return cause
+	}
 	switch r.Fault {
 	case faultSidecar:
 		return &contract.Cause{Operation: "sidecar", Class: "job", Code: r.Fault}
 	case faultCommand:
 		return &contract.Cause{Operation: "launch", Class: "job", Code: r.Fault}
 	case faultLauncher, faultSuper:
-		if pressure := r.headroom(); pressure != nil {
-			return pressure
-		}
 		return &contract.Cause{Operation: "launch", Class: "host", Code: r.Fault}
 	}
 	return nil
@@ -343,14 +339,12 @@ func (p *process) watch(wait func() error) {
 		waitForDeviceExit(p.g)
 	} else {
 		err := p.g.kill()
-		if err != nil && p.plan.Policy.JobUser != "" {
-			// Keep custody until the identity is empty. An unavailable
-			// controller must not let a new worker reuse this attempt.
-			fmt.Fprintln(os.Stderr, "mycelium runtime: cleanup plain macOS job:", err)
-			for err != nil {
-				time.Sleep(capPeriod)
-				err = p.g.kill()
-			}
+		// A caller can time out waiting for Kill. The watcher must still
+		// keep custody until the session or leased job identity is empty.
+		for err != nil && (p.plan.Policy.JobUser != "" || errors.Is(err, context.DeadlineExceeded)) {
+			fmt.Fprintln(os.Stderr, "mycelium runtime: cleanup:", err)
+			time.Sleep(capPeriod)
+			err = p.g.kill()
 		}
 	}
 	killed, atLimit := p.g.oomKilled()
@@ -417,6 +411,11 @@ func (p *process) recordedExit() contract.Exit {
 		var rec exitRecord
 		if json.Unmarshal(data, &rec) != nil || rec.Pending {
 			continue
+		}
+		// Keep the diagnostic on the worker. Passing the worker's stderr
+		// to a long-lived supervisor could hold its pipe across a restart.
+		if !p.plan.Policy.IsolatedBuild && rec.Fault != "" && rec.Cause != "" {
+			fmt.Fprintf(os.Stderr, "mycelium runtime: %.64q: %.1024q\n", rec.Fault, rec.Cause)
 		}
 		if rec.Started != nil {
 			p.mu.Lock()
