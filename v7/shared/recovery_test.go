@@ -115,11 +115,13 @@ func TestRestartReplaysOnlyCommittedSuffix(t *testing.T) {
 			m := queueCluster(t)
 			leader := m.campaign()
 			op := store.Operation{ID: "second", Digest: sha256.Sum256([]byte("submit"))}
-			req, err := leader.Write(t.Context(), leader.LeaderTerm(), op, func(tx *store.Tx) ([]byte, error) {
+			req, err := leader.admit(t.Context(), leader.LeaderTerm(), &op, func(tx *store.Tx) ([]byte, error) {
 				if err := tx.PutJob(&store.Job{ID: "job", State: contract.StateQueued}); err != nil {
 					return nil, err
 				}
 				return []byte("job"), tx.Ledger("job", contract.LedgerEntry{Kind: "state"})
+			}, func(seq uint64) {
+				t.Errorf("published sequence %d across interrupted apply", seq)
 			})
 			if err != nil {
 				t.Fatal(err)

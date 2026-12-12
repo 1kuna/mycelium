@@ -268,6 +268,51 @@ func TestDriverPublishesCancelledCommitOnce(t *testing.T) {
 	})
 }
 
+func TestDriverStepDownAtCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := queueCluster(t)
+		n := m.campaign()
+		d := startDriver(n)
+		m.peers[1].node = nil
+		defer d.Close()
+		term := d.LeaderTerm()
+		done := make(chan error, 1)
+		go func() {
+			_, err := d.Write(t.Context(), term, Control, store.Operation{ID: "admitted"}, func(tx *store.Tx) ([]byte, error) {
+				return nil, tx.Put(store.Settings, "value", true)
+			}, func(seq uint64) {
+				t.Errorf("former leader published sequence %d", seq)
+			})
+			done <- err
+		}()
+		synctest.Wait()
+		ack := m.holdReadAck()
+		if err := d.Step(ack.link.from, ack.data); err != nil {
+			t.Fatal(err)
+		}
+		p := n.queue.pending
+		if p == nil || p.proposal == 0 || p.proposal != n.log.last || n.log.hard.Commit >= p.proposal {
+			t.Fatal("expected a durable, uncommitted proposal")
+		}
+		// The successor retained the decision. Its heartbeat ends our term
+		// and commits our entry in the very same Ready.
+		msg := pb.Message{Type: pb.MsgHeartbeat, From: 2, To: 1, Term: term + 1, Commit: p.proposal}
+		data, err := msg.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Step(2, data); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("admitted writer escaped step-down: %v", err)
+		}
+		if d.LeaderTerm() != 0 || n.applied != p.proposal || n.queue.Seq() != 2 {
+			t.Fatal("former leader did not apply the committed proposal as a follower")
+		}
+	})
+}
+
 func TestDriverFencesQueuedCalls(t *testing.T) {
 	for _, stop := range []string{"step down", "withdraw"} {
 		t.Run(stop, func(t *testing.T) {
