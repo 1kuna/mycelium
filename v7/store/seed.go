@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 
 	"mycelium/v7/localfs"
 
@@ -53,10 +52,11 @@ func OpenSeed(path string) (*DB, error) {
 // The published file contains its own fresh pin, so recovery never depends
 // on the caller recording the return value after ownership has passed.
 func (j *Journal) BackupSeed(ctx context.Context, path string) (string, error) {
-	return j.backupSeed(ctx, path, os.Link)
+	return j.publishSeed(ctx, path, os.Link, (*os.Root).Rename)
 }
 
-func (j *Journal) backupSeed(ctx context.Context, path string, link func(string, string) error) (pin string, err error) {
+func (j *Journal) publishSeed(ctx context.Context, path string, link func(string, string) error,
+	capture func(*os.Root, string, string) error) (pin string, err error) {
 	d := j.db
 	d.migration.RLock()
 	defer d.migration.RUnlock()
@@ -84,11 +84,14 @@ func (j *Journal) backupSeed(ctx context.Context, path string, link func(string,
 	if err := root.Mkdir(dir, 0700); err != nil {
 		return "", err
 	}
-	// A failed restore may leave somebody else's file in the private
-	// directory. Only remove the file we created and the empty directory.
-	defer root.Remove(dir)
 	staged := filepath.Join(dir, "seed.db")
-	defer root.Remove(staged)
+	pending := false
+	defer func() {
+		if !pending {
+			root.Remove(staged)
+			root.Remove(dir)
+		}
+	}()
 	if err := d.pinSeed(id, path, root); err != nil {
 		return "", err
 	}
@@ -111,46 +114,17 @@ func (j *Journal) backupSeed(ctx context.Context, path string, link func(string,
 	published = true
 	err = d.confirmSeed(id, path)
 	if errors.Is(err, errPublicationExpired) {
-		err = errors.Join(err, discardExpiredLink(root, staged, filepath.Base(path)))
+		// Keep the original hard link as an identity witness across a crash.
+		pending = true
+		if cleanupErr := d.beginCleanup(root, id, path); cleanupErr != nil {
+			return id, errors.Join(err, errSeedCleanup, cleanupErr)
+		}
+		if cleanupErr := d.finishCleanup(root, id, path, capture); cleanupErr != nil {
+			return id, errors.Join(err, errSeedCleanup, cleanupErr)
+		}
+		pending = false
 	}
 	return id, err
-}
-
-// Only undo our own failed publication. A sync error leaves the link and
-// live pin for recovery, and a completed seed is never replaced on retry.
-func discardExpiredLink(root *os.Root, staged, name string) error {
-	original, err := root.Lstat(staged)
-	if err != nil {
-		return err
-	}
-	// A root pins the parent but a leaf can still be exchanged between
-	// stat and remove. Capture it in our private directory before checking.
-	captured := staged + ".expired"
-	if err := root.Rename(name, captured); err != nil {
-		return err
-	}
-	current, err := root.Lstat(captured)
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(original, current) {
-		// Never overwrite a concurrent replacement. On conflict the captured
-		// file stays in staging for recovery.
-		if err := root.Link(captured, name); err != nil {
-			return fmt.Errorf("store: restore changed seed destination: %w", err)
-		}
-	}
-	if err := root.Remove(captured); err != nil {
-		return err
-	}
-	if runtime.GOOS == "windows" {
-		return nil // Windows has no directory fsync (see localfs.SyncParent).
-	}
-	parent, err := root.Open(".")
-	if err != nil {
-		return err
-	}
-	return errors.Join(parent.Sync(), parent.Close())
 }
 
 // A link may survive a crash even if the owner never returned its pin.

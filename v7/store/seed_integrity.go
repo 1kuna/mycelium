@@ -34,7 +34,7 @@ func queueDigest(ctx context.Context, tx *sql.Tx) (seedDigest, error) {
 	h := sha256.New()
 	// Ignore physical b-tree placement and the two roles' private bookkeeping.
 	const schema = `SELECT type,name,tbl_name,sql FROM sqlite_schema
-		WHERE tbl_name NOT IN ('migration_seeds','seed_pin') AND name<>'forget_seed'
+		WHERE tbl_name NOT IN ('migration_seeds','migration_cleanup','seed_pin') AND name<>'forget_seed'
 		ORDER BY type,name`
 	if err := digest.rolling.fold(ctx, tx, h, "sqlite_schema", schema); err != nil {
 		return seedDigest{}, err

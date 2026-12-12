@@ -84,6 +84,18 @@ func (d *DB) StartJournal() (*Journal, error) {
 		}
 		return nil, err
 	}
+	// An expired pin no longer owns a destination. Cleanup has its own
+	// durable inventory until any captured replacement is back in place.
+	if err := d.updateJournal(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`CREATE TABLE IF NOT EXISTS migration_cleanup(
+			id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, directory TEXT NOT NULL, stage TEXT NOT NULL)`)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	if err := d.recoverCleanup(); err != nil {
+		return nil, err
+	}
 	if err := d.recoverSeeds(); err != nil {
 		return nil, err
 	}
@@ -130,11 +142,12 @@ func (j *Journal) StopJournal() error {
 	}
 	if err := d.updateJournal(func(tx *sql.Tx) error {
 		var active int
-		if err := tx.QueryRow("SELECT count(*) FROM migration_pins WHERE id<>''").Scan(&active); err != nil {
+		if err := tx.QueryRow(`SELECT (SELECT count(*) FROM migration_pins WHERE id<>'')
+			+ (SELECT count(*) FROM migration_cleanup)`).Scan(&active); err != nil {
 			return err
 		}
 		if active != 0 {
-			return errors.New("store: migration still has active seeds")
+			return errors.New("store: migration still has active seeds or pending cleanup")
 		}
 		_, err := tx.Exec(clearJournal)
 		return err
@@ -145,7 +158,7 @@ func (j *Journal) StopJournal() error {
 }
 
 const clearJournal = `DELETE FROM migration_journal; DELETE FROM migration_pins;
-	DROP TRIGGER forget_seed; DROP TABLE migration_seeds`
+	DROP TRIGGER forget_seed; DROP TABLE migration_seeds; DROP TABLE migration_cleanup`
 
 func (d *DB) pinSeed(id, path string, dir *os.Root) error {
 	if id == "" {
@@ -163,7 +176,8 @@ func (d *DB) pinSeed(id, path string, dir *os.Root) error {
 		if !active {
 			return errors.New("store: seed requires a journal")
 		}
-		result, err := tx.Exec("INSERT INTO migration_seeds VALUES(?,?,?,0) ON CONFLICT(path) DO NOTHING", id, path, directory)
+		result, err := tx.Exec(`INSERT INTO migration_seeds SELECT ?,?,?,0
+			WHERE NOT EXISTS(SELECT 1 FROM migration_cleanup WHERE path=?) ON CONFLICT(path) DO NOTHING`, id, path, directory, path)
 		if err != nil {
 			return err
 		}
