@@ -22,6 +22,59 @@ type reexecFixture struct {
 	Zombie  int
 }
 
+// Main exits as soon as its detached child begins saving. The child
+// restores the default handler so a duplicate TERM interrupts the save.
+func TestXPUStopDoesNotInterruptSave(t *testing.T) {
+	s := spec(t, `
+exec perl -e 'use POSIX;
+	$SIG{TERM}=sub {
+		select(undef, undef, undef, 0.01) until -e "saving";
+		exit 7
+	};
+	if (fork()==0) {
+		POSIX::setsid() >= 0 or die "setsid: $!";
+		$SIG{TERM}=sub {
+			$SIG{TERM}="DEFAULT";
+			open F, ">saving"; close F;
+			sleep 2;
+			open F, ">saved"; close F;
+			exit
+		};
+		open F, ">child-ready"; print F "$$"; close F;
+	}
+	sleep while 1;'`)
+	s.Devices = []contract.Device{{Platform: "xpu", Selector: "0"}}
+	p := start(t, New(Config{}), s)
+	waitDetached(t, s.Dirs.Work, "child")
+	if err := p.Terminate(); err != nil {
+		t.Fatal(err)
+	}
+	if exit := waitExitOf(t, p, 10*time.Second); exit.Code != 7 || exit.Cause != nil {
+		t.Fatalf("cooperative stop: %+v", exit)
+	}
+	if _, err := os.Stat(filepath.Join(s.Dirs.Work, "saved")); err != nil {
+		t.Fatalf("detached child's save was interrupted: %v", err)
+	}
+}
+
+func waitDetached(t *testing.T, dir, name string) {
+	t.Helper()
+	var child []int
+	waitFor(t, name+" detached child ready", func() bool {
+		child = readPids(t, filepath.Join(dir, name+"-ready"))
+		return len(child) == 1
+	})
+	fd, err := unix.PidfdOpen(child[0], 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		// Unblock only this child on a failed assertion.
+		unix.PidfdSendSignal(fd, unix.SIGTERM, nil, 0)
+		unix.Close(fd)
+	})
+}
+
 // Both main and a sidecar wait for their detached children to save.
 // No process can time out and make a missed signal look successful.
 func TestXPUExplicitStopReachesDetachedChild(t *testing.T) {
@@ -48,20 +101,7 @@ exec perl -e 'use POSIX;
 	p := start(t, New(Config{}), s)
 	names := []string{"main", "helper"}
 	for _, name := range names {
-		var child []int
-		waitFor(t, name+" detached child ready", func() bool {
-			child = readPids(t, filepath.Join(s.Dirs.Work, name+"-ready"))
-			return len(child) == 1
-		})
-		fd, err := unix.PidfdOpen(child[0], 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			// Unblock only this child on a failed assertion.
-			unix.PidfdSendSignal(fd, unix.SIGTERM, nil, 0)
-			unix.Close(fd)
-		})
+		waitDetached(t, s.Dirs.Work, name)
 	}
 	if err := p.Terminate(); err != nil {
 		t.Fatal(err)
