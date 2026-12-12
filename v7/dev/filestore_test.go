@@ -22,7 +22,8 @@ func TestQueueFileStoreConfigurationSurvivesRestart(t *testing.T) {
 	ctx := context.Background()
 	local := t.TempDir()
 	db := filepath.Join(local, "queue.db")
-	shared := t.TempDir()
+	coldMount := t.TempDir()
+	shared := filepath.Join(coldMount, "store")
 	if err := os.WriteFile(filepath.Join(local, "file-store.json"), []byte(fmt.Sprintf(`{"root": %q}`, shared)), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -56,8 +57,15 @@ func TestQueueFileStoreConfigurationSurvivesRestart(t *testing.T) {
 	}
 	// A bare mountpoint must not prevent the database/control loop from
 	// starting or turn a file-backed submission into an unknown digest.
-	cfg.FileStore.Mount = filepath.Dir(shared)
-	cfg.FileStore.Migrate = true
+	hot := t.TempDir()
+	config := filepath.Join(local, contract.FileStoreConfigName)
+	if err := os.WriteFile(config, []byte(fmt.Sprintf(`{"root": %q, "mount": %q, "hot_root": %q, "migrate": true}`, shared, coldMount, hot)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.FileStore, err = ReadFileStoreConfig(db)
+	if err != nil {
+		t.Fatal(err)
+	}
 	q, err = NewQueue(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -112,9 +120,39 @@ func TestQueueFileStoreConfigurationSurvivesRestart(t *testing.T) {
 			if got, err := files.NewTransfer(server.URL, credential, server.Client()).Put(uploadCtx, f); err != nil || got != ref {
 				t.Fatalf("upload during outage: %v, %v", got, err)
 			}
-			hot := filepath.Join(local, "blobs", ref.SHA256[:2], ref.SHA256)
-			if got, err := os.ReadFile(hot); err != nil || string(got) != tc.data {
+			path := filepath.Join(hot, "blobs", ref.SHA256[:2], ref.SHA256)
+			if got, err := os.ReadFile(path); err != nil || string(got) != tc.data {
 				t.Fatalf("new hot upload has %q, %v", got, err)
+			}
+		})
+	}
+	if _, err := os.Stat(filepath.Join(local, "blobs")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cold tier wrote a hot blob beside the database: %v", err)
+	}
+}
+
+func TestQueueRejectsUnavailableHotStore(t *testing.T) {
+	local, mount := t.TempDir(), t.TempDir()
+	db := filepath.Join(local, "queue.db")
+	for _, tc := range []struct {
+		name, hotRoot string
+	}{
+		{"relative", "hot"},
+		{"on cold mount", mount},
+		{"under cold mount", filepath.Join(mount, "hot")},
+		{"missing", filepath.Join(local, "missing")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, err := NewQueue(QueueConfig{
+				DB: db, Clock: contract.NewFakeClock(time.Now()),
+				FileStore: FileStoreConfig{Mount: mount, Root: filepath.Join(mount, "cold"), HotRoot: tc.hotRoot},
+			})
+			if err == nil {
+				q.Close()
+				t.Fatal("queue opened with an invalid hot store")
+			}
+			if _, err := os.Stat(db); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("queue opened the database before validating the hot store: %v", err)
 			}
 		})
 	}

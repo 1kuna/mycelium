@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -90,6 +91,13 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 		if cfg.FileStore.Root != "" {
 			root = cfg.FileStore.Root
 		}
+	} else if hot := cfg.FileStore.HotRoot; hot != "" {
+		if stat, err := os.Stat(hot); err != nil {
+			return nil, fmt.Errorf("open configured hot store: %w", err)
+		} else if !stat.IsDir() {
+			return nil, errors.New("the configured hot store must be a directory")
+		}
+		root = hot
 	}
 	n := &QueueNode{cfg: cfg}
 	host := "queue"
