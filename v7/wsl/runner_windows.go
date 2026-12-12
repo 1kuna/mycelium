@@ -3,6 +3,7 @@ package wsl
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"io"
 	"maps"
 	"os"
@@ -75,6 +76,9 @@ type process struct {
 	mu      sync.Mutex
 	started time.Time
 	last    contract.AttemptReading
+	kill    killRequest
+	issue   string
+	lost    bool
 	liveAt  time.Time // freshness of the bridge's exact process proof
 }
 
@@ -109,7 +113,10 @@ func (p *process) watch(logs io.Writer, from int64) {
 			break
 		}
 		if !transportError(err) {
-			// A missing bridge record proves nothing about Linux custody.
+			// Re-adoption after a worker restart can recover the bridge.
+			p.mu.Lock()
+			p.lost = true
+			p.mu.Unlock()
 			return
 		}
 		select {
@@ -164,12 +171,23 @@ func (p *process) Started() (time.Time, bool) {
 func (p *process) LiveTree() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return !p.liveAt.IsZero() && p.clock.Now().Sub(p.liveAt) <= time.Second
+	return !p.lost && p.kill.issue(p.issue) == "" && !p.liveAt.IsZero() && p.clock.Now().Sub(p.liveAt) <= time.Second
+}
+
+func (p *process) CustodyIssue() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.lost {
+		return contract.CustodyAdoptionFailed
+	}
+	return p.kill.issue(p.issue)
 }
 
 func (p *process) Reading() (contract.AttemptReading, error) {
 	select {
 	case <-p.finished:
+		p.mu.Lock()
+		defer p.mu.Unlock()
 		return p.last, nil
 	default:
 	}
@@ -178,6 +196,9 @@ func (p *process) Reading() (contract.AttemptReading, error) {
 	var reading Reading
 	at := p.clock.Now()
 	if err := p.conn.Call(ctx, "Reading", p.id, &reading); err != nil {
+		p.mu.Lock()
+		p.issue, p.liveAt = contract.CustodyProofFailed, time.Time{}
+		p.mu.Unlock()
 		return contract.AttemptReading{Ref: p.Ref()}, err
 	}
 	for _, sample := range []map[string]uint64{reading.Attempt.Footprint, reading.Attempt.HighWater} {
@@ -186,13 +207,16 @@ func (p *process) Reading() (contract.AttemptReading, error) {
 		}
 	}
 	p.mu.Lock()
-	p.started, p.last = reading.Started, reading.Attempt
+	p.started, p.last, p.issue = reading.Started, reading.Attempt, reading.CustodyIssue
 	if reading.LiveTree {
 		p.liveAt = at
 	} else {
 		p.liveAt = time.Time{}
 	}
 	p.mu.Unlock()
+	if reading.CustodyIssue != "" {
+		return reading.Attempt, errors.New("guest process custody unresolved")
+	}
 	return reading.Attempt, nil
 }
 
@@ -216,7 +240,9 @@ func (p *process) control(action string, background bool) error {
 	return p.conn.Call(ctx, "Control", Control{p.id, action, background}, new(bool))
 }
 
-func (p *process) Terminate() error           { return p.control("terminate", false) }
-func (p *process) Kill() error                { return p.control("kill", false) }
+func (p *process) Terminate() error { return p.control("terminate", false) }
+func (p *process) Kill() error {
+	return p.kill.send(p.conn.lifetime, p.finished, func() error { return p.control("kill", false) })
+}
 func (p *process) Freeze() error              { return p.control("freeze", false) }
 func (p *process) Thaw(background bool) error { return p.control("thaw", background) }

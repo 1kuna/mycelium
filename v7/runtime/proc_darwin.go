@@ -41,7 +41,7 @@ func procTable() ([]procInfo, error) {
 		if err != nil {
 			continue
 		}
-		out = append(out, procInfo{pid: pid, ppid: int(b.PPID), sid: sid, birth: u.birth(), zombie: b.Status == 5})
+		out = append(out, procInfo{pid: pid, sid: sid, birth: u.birth(), zombie: b.Status == 5})
 	}
 	return out, nil
 }

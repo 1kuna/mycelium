@@ -342,6 +342,9 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 		return marker{}, false, err
 	}
 	defer func() {
+		if !c.buildInactive(stage) {
+			return
+		}
 		if cleanup := os.RemoveAll(stage); cleanup != nil {
 			if err == nil {
 				c.Release(m.Key)
@@ -489,7 +492,11 @@ func (c *Cache) resolveRegistry(ctx context.Context, req contract.EnvRequest, lo
 	if err := c.cleanPublicBuild(ctx, stage); err != nil {
 		return wheelPlan{}, err
 	}
-	defer func() { err = errors.Join(err, os.RemoveAll(stage)) }()
+	defer func() {
+		if c.buildInactive(stage) {
+			err = errors.Join(err, os.RemoveAll(stage))
+		}
+	}()
 	if err := os.MkdirAll(stage, 0700); err != nil {
 		return wheelPlan{}, err
 	}
@@ -787,7 +794,12 @@ func (c *Cache) recoverWheelBuilds(ctx context.Context) error {
 		}
 		path := filepath.Join(root, entry.Name())
 		if entry.IsDir() && wheelDigest.MatchString(entry.Name()) {
+			unlock, ok := c.tryLockKey(entry.Name())
+			if !ok {
+				continue // the owning attempt will settle its journaled step
+			}
 			err = errors.Join(err, c.cleanPublicBuild(ctx, path))
+			unlock()
 		} else if entry.IsDir() && strings.HasPrefix(entry.Name(), ".view-probe-") {
 			err = errors.Join(err, os.RemoveAll(path))
 		}

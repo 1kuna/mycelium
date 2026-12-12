@@ -82,6 +82,12 @@ Wait, attached runs, log followers, Python waits, extension checks and health sh
 
 [Holds and failures](references/waiting.md)
 
+If a worker cannot prove process ownership or exit, `myce status JOB_ID`
+and `myce health` show an operator hold. Its `code` identifies the cause,
+`scope` names the machine and `next` gives the recovery action. An older
+copy can still hold resources after a replacement completes. Check its
+`copies[].hold` and preserve the attempt files while the operator restores custody.
+
 ## 8. Results
 
 Fetch within 72 hours with `myce result JOB_ID --out DIR`. Mycelium verifies size and SHA-256. Check the content for your task. [Results](references/results.md)

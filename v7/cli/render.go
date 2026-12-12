@@ -66,6 +66,11 @@ func statusLine(j contract.Job) string {
 		environment = clauses(". ", environment, fmt.Sprintf("Environment failure (%s): %s", c.DetailCode, oneLine(c.Reason)))
 	}
 	parts := []string{head, clauses("; next: ", oneLine(reason), oneLine(next))}
+	for _, copy := range j.Copies {
+		if copy.Hold != nil && (copy.Attempt != j.Attempt || j.State.Terminal()) {
+			parts = append(parts, clauses("; next: ", oneLine(copy.Hold.Summary()), oneLine(copy.Hold.Next)))
+		}
+	}
 	for _, group := range j.PieceHolds {
 		detail := oneLine(group.Hold.Summary())
 		if j.State.Terminal() {

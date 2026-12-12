@@ -314,6 +314,33 @@ func groupHold(groups []contract.PieceHold, index map[holdKey]int, h contract.Ho
 	return append(groups, contract.PieceHold{Count: 1, Hold: h})
 }
 
+func custodyReason(a *store.Attempt) *contract.Reason {
+	reason := "the worker cannot confirm process cleanup"
+	next := "Check the worker log and restore process control. Cleanup retries automatically"
+	switch a.CustodyIssue {
+	case contract.CustodyLegacyUnverified:
+		reason = "the old launch record lacks a kernel identity for process control"
+		next = "Let the original attempt finish. If exit cannot be verified, drain other work and arrange an approved host reboot"
+	case contract.CustodySupervisorLost:
+		reason = "the supervisor exited without proof that all children exited"
+		next = "Preserve the attempt files. Drain other work and arrange an approved host reboot to prove exit"
+	case contract.CustodyContainmentLost:
+		reason = "the recorded cgroup disappeared or changed before cleanup was confirmed"
+		next = "Restore the original cgroup mount and restart the worker. If it is lost, drain other work and arrange an approved host reboot"
+	case contract.CustodyProofFailed:
+		reason = "the worker could not verify process membership"
+		next = "Check the worker log and restore access to the host process controls. The worker retries verification"
+	case contract.CustodyControlFailed:
+		reason = "the worker could not deliver a process control request"
+	case contract.CustodyAdoptionFailed:
+		reason = "the worker could not verify the recorded process tree"
+		next = "Restore access to the custody records and process controls, then restart the worker to retry adoption"
+	}
+	return &contract.Reason{Code: a.CustodyIssue, Owner: contract.OwnerOperator, Machine: a.Machine,
+		Clears: "The worker verifies process ownership or confirms that the attempt has exited", Next: next,
+		Detail: fmt.Sprintf("Job %s attempt %d retains custody because %s", a.Ref.Job, a.Ref.Attempt, reason)}
+}
+
 // pieceStatus explains the remaining pieces using the live children and
 // the completion tally. Finished children need no database reads.
 func (q *Queue) pieceStatus(j *store.Job) (string, []string, []contract.PieceHold) {
@@ -371,6 +398,9 @@ func applicationProgress(a *store.Attempt, now time.Time) *contract.ApplicationP
 // accepted checkpoint ck.
 func attemptCopy(ck *store.Checkpoint, a *store.Attempt) contract.AttemptCopy {
 	c := contract.AttemptCopy{Attempt: a.Ref.Attempt, Machine: a.Machine, Session: a.Session}
+	if a.CustodyIssue != "" {
+		c.Hold = custodyReason(a).Hold()
+	}
 	if ck != nil && ck.Attempt == a.Ref.Attempt {
 		c.Progress = ck.Generation
 	}
@@ -465,6 +495,10 @@ func (q *Queue) gpuPlacement(a *store.Attempt) string {
 
 // reason is a non-terminal job's one reason: core's own, else the plan's.
 func (q *Queue) reason(j *store.Job) *contract.Reason {
+	ref := contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}
+	if a := q.attempts[store.AttemptID(ref)]; a != nil && a.CustodyIssue != "" {
+		return custodyReason(a)
+	}
 	if j.State == contract.StateRunning {
 		return nil
 	}
@@ -516,6 +550,14 @@ func (q queueView) view(seq uint64) (contract.View, error) {
 	running := map[string][]contract.RunningAttempt{}
 	for _, a := range q.attempts {
 		running[a.Machine] = append(running[a.Machine], q.attemptView(a))
+		// The current attempt uses the job's normal wait projection. An
+		// older copy can still hold resources after a replacement succeeds.
+		j := q.jobs[a.Ref.Job]
+		if a.CustodyIssue != "" && (j == nil || j.State.Terminal() || j.Attempt != a.Ref.Attempt) {
+			ref, hold := a.Ref, custodyReason(a).Hold()
+			v.Alerts = append(v.Alerts, contract.Alert{Code: contract.CauseCustodyUnresolved, Owner: hold.Owner,
+				Ref: &ref, Hold: hold, Machine: a.Machine, Since: a.CustodySince, Text: hold.Summary()})
+		}
 	}
 	for _, m := range q.machines {
 		v.Machines = append(v.Machines, q.machineView(m, now, running[m.rec.ID]))

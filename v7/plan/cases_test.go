@@ -9,6 +9,19 @@ import (
 	"mycelium/v7/contract"
 )
 
+func TestMissingChildEnumerationBlocksOnlyIncapableWorkers(t *testing.T) {
+	j := cpuJob("job", 1, 1)
+	m := node("worker", 4, 8)
+	m.Inventory.MissingChildEnumeration = true
+	if _, why := StaticFit(&j, &j.Variants[0], &m); !strings.Contains(why, "delegate a cgroup") {
+		t.Fatalf("missing child enumeration: %q", why)
+	}
+	m.Inventory.MissingChildEnumeration = false
+	if _, why := StaticFit(&j, &j.Variants[0], &m); why != "" {
+		t.Fatalf("capable worker refused: %q", why)
+	}
+}
+
 // #2829: a job that failed on one machine runs on another, and with no
 // timer reruns on the same machine when it is the only one.
 func TestFailedRouteRunsElsewhereThenReturns(t *testing.T) {

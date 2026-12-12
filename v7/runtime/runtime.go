@@ -36,6 +36,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 const overlaySetupTimeout = 10 * time.Second
@@ -366,25 +367,34 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 		return nil, fmt.Errorf("runtime: adopt %s/%d: plan: %w", c.Ref.Job, c.Ref.Attempt, err)
 	}
 	var p plan
-	if err := json.Unmarshal(data, &p); err != nil || p.Ref != c.Ref {
+	if err := json.Unmarshal(data, &p); err != nil || p.Ref != c.Ref || p.Dirs.Root != c.Dirs.Root {
 		return nil, fmt.Errorf("runtime: adopt %s/%d: plan does not match custody", c.Ref.Job, c.Ref.Attempt)
 	}
-	g, err := r.host.openGroup(c, &p)
+	g, err := r.host.openGroup(c, &p, true)
 	if err != nil {
 		return nil, err
 	}
-	alive, err := sameProcess(c.Leader, c.Birth)
-	if err != nil {
-		return nil, err
+	alive, err := leaderAlive(g, c.Leader, c.Birth)
+	// A legacy launch can be observed without granting signal authority.
+	// Keep the normal watcher, spool and result path across a fresh restart.
+	unverified := errors.Is(err, errLegacyOwnership)
+	if unverified {
+		alive, err = sameProcess(c.Leader, c.Birth)
 	}
-	if !alive {
-		if session, ok := g.(*sessionGroup); ok {
-			if _, err := session.members(); err != nil {
-				return nil, custodyError(err)
-			}
+	if err == nil && !alive {
+		err = checkSession(g)
+		if unverified && err != nil {
+			err = errLegacyOwnership
 		}
 	}
+	if err != nil {
+		releaseHandle(g)
+		return nil, custodyError(err)
+	}
 	proc := newProcess(r.host, &p, g, c.Leader, c.Birth)
+	if unverified {
+		proc.proofErr = errLegacyOwnership
+	}
 	if logs != nil && p.spoolsLogs() {
 		// Done waits for the tail: whoever reads the exit next flushes and
 		// closes logs, so every byte the tree printed must be in it by then.
@@ -406,6 +416,16 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 // Exited is a read-only custody check for cache retention. Unlike Adopt
 // it never starts a watcher or signals a process group.
 func (r *Runner) Exited(c contract.Custody) bool {
+	return r.exited(c, false)
+}
+
+// RecoveredPreparationExited also establishes the boot fence for legacy
+// steps. Only active replay may write it, never a retention probe.
+func (r *Runner) RecoveredPreparationExited(c contract.Custody) bool {
+	return r.exited(c, true)
+}
+
+func (r *Runner) exited(c contract.Custody, recovering bool) bool {
 	if c.Leader <= 0 || c.Birth == "" || r.init() != nil {
 		return false
 	}
@@ -414,18 +434,18 @@ func (r *Runner) Exited(c contract.Custody) bool {
 	if err != nil || json.Unmarshal(data, &p) != nil || p.Ref != c.Ref || p.Dirs.Root != c.Dirs.Root {
 		return false
 	}
-	alive, err := sameProcess(c.Leader, c.Birth)
-	if err != nil || alive {
-		return false
-	}
-	g, err := r.host.openGroup(c, &p)
+	g, err := r.host.openGroup(c, &p, recovering)
 	if err != nil {
 		return false
 	}
-	pids, err := g.members()
-	if s, ok := g.(*sessionGroup); ok && s.unsure != 0 {
+	defer releaseHandle(g)
+	if alive, err := leaderAlive(g, c.Leader, c.Birth); err != nil || alive {
 		return false
 	}
+	if err := checkSession(g); err != nil {
+		return false
+	}
+	pids, err := g.members()
 	return err == nil && len(pids) == 0
 }
 
@@ -452,9 +472,21 @@ func legacyQualificationPlan(root string) (contract.AttemptRef, string, error) {
 }
 
 func writeFileAtomic(path string, data []byte) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), ".myce-record-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	_, err = f.Write(data)
+	return publishRecord(f, path, err)
+}
+
+func publishRecord(f *os.File, path string, err error) error {
+	defer os.Remove(f.Name())
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return localfs.RenameDurable(f.Name(), path)
 }

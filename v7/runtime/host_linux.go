@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -19,7 +20,7 @@ import (
 )
 
 // linuxHost groups attempts in cgroups under the worker slice (or by
-// session where the host has none) and confines them with bubblewrap, or
+// subreaper where the host has none) and confines them with bubblewrap, or
 // with Landlock and seccomp where namespaces are refused.
 type linuxHost struct {
 	probePidfd func() error
@@ -118,7 +119,20 @@ func (h linuxHost) checkControl() error {
 	return probe()
 }
 
+// MissingChildEnumeration prevents subreaper launches only. Delegated
+// workers control their leaves directly through cgroup v2.
+func MissingChildEnumeration(slice string) bool {
+	if slice != "" {
+		return false
+	}
+	_, err := children(os.Getpid())
+	return err != nil
+}
+
 func (h linuxHost) admit(p *plan) error {
+	if MissingChildEnumeration(h.slice) {
+		return errors.New("runtime: enable kernel child enumeration or delegate a cgroup v2 slice")
+	}
 	if err := h.checkControl(); err != nil {
 		return fmt.Errorf("runtime: pidfd process control: %w", err)
 	}
@@ -149,7 +163,8 @@ func (h linuxHost) protectsPublicImages() bool { return h.enforcer == "bwrap" }
 
 func (h linuxHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
 	if h.slice == "" {
-		return newSessionGroup(0, nil), &syscall.SysProcAttr{Setsid: true}, nil
+		g, err := newReaper(p)
+		return g, &syscall.SysProcAttr{Setsid: true}, err
 	}
 	g, err := newCgroup(h.slice, p)
 	if err != nil {
@@ -158,24 +173,32 @@ func (h linuxHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
 	return g, &syscall.SysProcAttr{Setsid: true, UseCgroupFD: true, CgroupFD: int(g.fd.Fd())}, nil
 }
 
-func (h linuxHost) openGroup(c contract.Custody, p *plan) (group, error) {
+func (h linuxHost) openGroup(c contract.Custody, p *plan, adopting bool) (group, error) {
 	if err := h.checkControl(); err != nil {
 		return nil, custodyError(err)
 	}
-	if path, ok := strings.CutPrefix(c.Group, "cgroup:"); ok {
-		if h.slice == "" || !within(h.slice, path) || path == h.slice {
-			return nil, fmt.Errorf("runtime: custody cgroup %q is outside the worker slice", path)
+	delegated := strings.HasPrefix(c.Group, "cgroup:")
+	if delegated != p.KernelGroup || delegated && p.Reaper != "" {
+		return nil, custodyError(errors.New("recorded containment differs from the launch plan"))
+	}
+	if p.Cgroup == "" && p.Reaper == "" {
+		rebooted, err := legacyReboot(c, adopting)
+		if err != nil {
+			return nil, custodyError(err)
 		}
-		return &cgroupGroup{path: path, weight: cpuWeight(p.Cores)}, nil
+		if rebooted {
+			if delegated {
+				return &cgroupGroup{path: strings.TrimPrefix(c.Group, "cgroup:"), absent: true}, nil
+			}
+			return &reaperGroup{root: c.Dirs.Root, leader: c.Leader, birth: c.Birth, rebooted: true}, nil
+		}
 	}
-	sid, ok := strings.CutPrefix(c.Group, "session:")
-	n, err := strconv.Atoi(sid)
-	if !ok || err != nil || n != c.Leader {
-		return nil, fmt.Errorf("runtime: custody group %q is not this attempt's session", c.Group)
+	if delegated {
+		g, err := h.openCgroup(c, p)
+		return g, custodyError(err)
 	}
-	g := newSessionGroup(n, nil)
-	g.birth = c.Birth
-	return g, nil
+	g, err := openReaper(c, p)
+	return g, custodyError(err)
 }
 
 func (linuxHost) devices(p *plan, pids []int, cuda computeMemory) (map[string]uint64, error) {

@@ -1187,3 +1187,10 @@ while [ ! -f finished ]; do /bin/sleep 0.02; done
 		t.Fatalf("the active lease did not survive old custody cleanup: %+v", e)
 	}
 }
+
+func TestSessionSignalRechecksScannedBirth(t *testing.T) {
+	pid := unrelatedSession(t)
+	g := newSessionGroup(pid, nil)
+	g.known[pid] = "previous"
+	g.signal(syscall.SIGKILL, []int{pid})
+}

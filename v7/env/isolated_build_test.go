@@ -21,6 +21,42 @@ type stalledBuildStep struct {
 func (p stalledBuildStep) Done() <-chan contract.Exit { return p.done }
 func (p stalledBuildStep) Kill() error                { return nil }
 
+type blockedStepStop struct {
+	stalledBuildStep
+	requested chan struct{}
+	resume    chan struct{}
+}
+
+func (p blockedStepStop) Kill() error {
+	close(p.requested)
+	<-p.resume
+	return nil
+}
+
+func TestRecoveredStepShutdownInterruptsBlockedStop(t *testing.T) {
+	step := blockedStepStop{
+		stalledBuildStep: stalledBuildStep{done: make(chan contract.Exit, 1)},
+		requested:        make(chan struct{}),
+		resume:           make(chan struct{}),
+	}
+	defer close(step.resume)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ended := make(chan error, 1)
+	go func() { ended <- StopRecoveredStep(ctx, step) }()
+	<-step.requested
+	step.done <- contract.Exit{}
+	cancel()
+	select {
+	case err := <-ended:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("released custody with a stop in flight: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("recovery held shutdown waiting for a stop")
+	}
+}
+
 type stalledBuildRunner struct{ contract.Runner }
 
 func (stalledBuildRunner) Start(_ context.Context, spec contract.ProcessSpec) (contract.Process, error) {

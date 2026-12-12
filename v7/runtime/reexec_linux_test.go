@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -107,7 +108,11 @@ exec perl -e 'use POSIX;
 type fixtureCgroupHost struct{ host }
 
 func (fixtureCgroupHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
-	return &cgroupGroup{path: p.Dirs.Work}, &syscall.SysProcAttr{Setsid: true}, nil
+	g := &cgroupGroup{path: p.Dirs.Work}
+	if err := os.WriteFile(filepath.Join(g.path, "cgroup.events"), []byte("populated 0\n"), 0600); err != nil {
+		return nil, nil, err
+	}
+	return g, &syscall.SysProcAttr{Setsid: true}, g.pin()
 }
 
 func TestCgroupCleanupReachesNonDumpableChild(t *testing.T) {
@@ -261,6 +266,16 @@ func TestSessionMissingLeaderRetainsCustody(t *testing.T) {
 	if r.Exited(c) {
 		t.Fatal("released an ambiguous session")
 	}
+	stamp := filepath.Join(s.Dirs.Root, ".myce-legacy-boot")
+	if _, err := os.Stat(stamp); !os.IsNotExist(err) {
+		t.Fatalf("read-only maintenance wrote the boot fence: %v", err)
+	}
+	if r.RecoveredPreparationExited(c) {
+		t.Fatal("replay released an ambiguous preparation")
+	}
+	if _, err := os.Stat(stamp); err != nil {
+		t.Fatalf("preparation replay did not record its boot: %v", err)
+	}
 	proc, err := r.Adopt(t.Context(), c, nil, 0)
 	var failure *contract.CauseError
 	if proc != nil || !errors.As(err, &failure) || failure.Cause.Code != "custody_unresolved" {
@@ -268,6 +283,18 @@ func TestSessionMissingLeaderRetainsCustody(t *testing.T) {
 	}
 	if !alive(child) {
 		t.Fatal("signalled another session's child")
+	}
+	data, err = os.ReadFile(stamp)
+	if err != nil || r.Exited(c) {
+		t.Fatalf("legacy adoption lost its boot fence: %v", err)
+	}
+	boot, err := bootID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior := strings.Replace(string(data), boot, "00000000-0000-0000-0000-000000000000", 1)
+	if err := os.WriteFile(stamp, []byte(prior), 0600); err != nil || !r.Exited(c) {
+		t.Fatalf("previous boot retained a legacy session: %v", err)
 	}
 }
 
@@ -312,7 +339,9 @@ func (g *changedMembership) members() ([]int, error) {
 
 func TestXPUCleanupRechecksCgroupAfterPin(t *testing.T) {
 	g := &changedMembership{pid: unrelatedSession(t)}
-	if err := waitForDeviceExit(g); err != nil {
+	sent := deviceStops{}
+	defer sent.close()
+	if err := waitForDeviceExit(g, sent); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -331,35 +360,326 @@ func TestUnavailablePidfdRefusesLaunchAndAdoption(t *testing.T) {
 	if !errors.Is(err, syscall.ENOSYS) || !errors.As(err, &failure) || failure.Cause.Code != launchUnavailable {
 		t.Fatalf("launch refusal: %v", err)
 	}
-	_, err = h.openGroup(contract.Custody{}, &plan{})
+	_, err = h.openGroup(contract.Custody{}, &plan{}, false)
 	if !errors.Is(err, syscall.ENOSYS) || !errors.As(err, &failure) || failure.Cause.Code != "custody_unresolved" {
 		t.Fatalf("adoption refusal: %v", err)
 	}
 }
 
+type failedControls struct{ group }
+
+func (failedControls) freeze() error   { return syscall.EPERM }
+func (failedControls) thaw(bool) error { return syscall.EPERM }
+func (failedControls) kill() error     { return syscall.EPERM }
+
 func TestSessionControlFailureRetainsCustody(t *testing.T) {
-	sid := unrelatedSession(t)
-	g := newSessionGroup(sid, nil)
-	var err error
-	g.birth, err = birthOf(sid)
-	if err != nil {
-		t.Fatal(err)
-	}
-	g.deliver = func(int, string, syscall.Signal) error { return syscall.EPERM }
-	p := newProcess(linuxHost{}, &plan{Dirs: contract.AttemptDirs{Root: t.TempDir()}}, g, sid, g.birth)
+	g := failedControls{&reaperGroup{rebooted: true}}
+	p := newProcess(linuxHost{}, &plan{Dirs: spec(t, "true").Dirs}, g, 1, "birth")
+	defer close(p.gone)
 	for _, err := range []error{p.Freeze(), p.Thaw(false), p.Kill()} {
 		var failure *contract.CauseError
-		if !errors.Is(err, syscall.EPERM) || !errors.As(err, &failure) || failure.Cause.Code != "custody_unresolved" {
+		if !errors.Is(err, syscall.EPERM) || !errors.As(err, &failure) || failure.Cause.Code != "custody_unresolved" || p.CustodyIssue() != contract.CustodyControlFailed {
 			t.Fatalf("process control failure lost: %v", err)
 		}
 	}
-	p.watch(func() error { return nil })
 	if _, err := p.Reading(); !errors.Is(err, syscall.EPERM) {
-		t.Fatalf("lost cleanup failure: %v", err)
+		t.Fatalf("lost control failure: %v", err)
 	}
 	select {
 	case <-p.finished:
-		t.Fatal("released custody on cleanup failure")
+		t.Fatal("released custody on control failure")
 	default:
+	}
+}
+
+// A stale listing claims that another session's process is a child of
+// this parent. Only an edge verified after pinning can authorize delivery.
+func TestParentReuseCannotAuthorizeChild(t *testing.T) {
+	parent, foreign := unrelatedSession(t), unrelatedSession(t)
+	fd, err := unix.PidfdOpen(parent, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	err = visitChildren(parent, fd, map[int]bool{foreign: true}, func(pid, fd int) error {
+		t.Fatal("stale parent number authorized an unrelated child")
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+type transientCleanup struct {
+	cgroupGroup
+	failed chan struct{}
+	retry  chan struct{}
+}
+
+func (g *transientCleanup) kill() error {
+	select {
+	case <-g.failed:
+		<-g.retry
+		return nil
+	default:
+		close(g.failed)
+		return syscall.EAGAIN
+	}
+}
+
+func TestWatcherResumesAfterTransientCleanup(t *testing.T) {
+	g := &transientCleanup{cgroupGroup: cgroupGroup{path: t.TempDir()}, failed: make(chan struct{}), retry: make(chan struct{})}
+	p := newProcess(linuxHost{}, &plan{Dirs: spec(t, "true").Dirs}, g, 1, "birth")
+	if err := g.pin(); err != nil {
+		t.Fatal(err)
+	}
+	go p.watch(func() error { return nil })
+	<-g.failed
+	waitFor(t, "cleanup failure retained", func() bool {
+		_, err := p.Reading()
+		return errors.Is(err, syscall.EAGAIN)
+	})
+	select {
+	case <-p.finished:
+		t.Fatal("released before proving exit")
+	default:
+	}
+	if p.CustodyIssue() != contract.CustodyCleanupFailed {
+		t.Error("missing typed cleanup failure")
+	}
+	close(g.retry)
+	waitExitOf(t, p, 3*time.Second)
+}
+
+func TestAdoptCannotForgetDetachedOrphan(t *testing.T) {
+	s := spec(t, `perl -e 'use POSIX; if (fork()==0) {
+		POSIX::setsid() >= 0 or die $!;
+		close STDOUT; close STDERR;
+		open F, ">orphan"; print F "$$\n"; close F;
+		for (1..1500) { exit if -f "release"; select(undef, undef, undef, .01) }
+	}'
+	exec sleep 15`)
+	s.Isolation = "unsandboxed"
+	r := New(Config{}).(*Runner)
+	proc := start(t, r, s)
+	c := proc.Custody()
+	path := filepath.Join(s.Dirs.Work, "orphan")
+	waitFor(t, "detached child", func() bool { return len(readPids(t, path)) == 1 })
+	child := readPids(t, path)[0]
+	defer func() {
+		if err := os.WriteFile(filepath.Join(s.Dirs.Work, "release"), nil, 0600); err != nil {
+			t.Error(err)
+			return
+		}
+		waitFor(t, "fixture child exits", func() bool { return !alive(child) })
+	}()
+	if err := syscall.Kill(c.Leader, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "launcher exited after supervisor", func() bool {
+		return syscall.Kill(-c.Leader, 0) == syscall.ESRCH
+	})
+	if !alive(child) {
+		t.Fatal("fixture lost its detached child")
+	}
+	if r.Exited(c) {
+		t.Error("empty session released a live detached child")
+	}
+	adopted, err := r.Adopt(t.Context(), c, nil, 0)
+	var failure *contract.CauseError
+	if adopted != nil || !errors.As(err, &failure) || failure.Cause.Code != "custody_unresolved" {
+		t.Fatalf("fresh adoption forgot its detached child: %v", err)
+	}
+}
+
+func TestCgroupControlStaysOnPinnedLeaf(t *testing.T) {
+	slice := t.TempDir()
+	p := &plan{Ref: contract.AttemptRef{Job: "job", Attempt: 1}, KernelGroup: true, Dirs: spec(t, "true").Dirs}
+	g, err := newCgroup(slice, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.close()
+	c := contract.Custody{Ref: p.Ref, Group: g.id(), Dirs: p.Dirs}
+	first := g.path + "-retired"
+	if err := os.WriteFile(filepath.Join(g.path, "cgroup.events"), []byte("populated 0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(g.path, first); err != nil {
+		t.Fatal(err)
+	}
+	h := linuxHost{slice: slice}
+	if _, err := h.openGroup(c, p, false); !errors.Is(err, errMissingLeaf) {
+		t.Fatalf("missing path released without drain: %v", err)
+	}
+	if err := os.Mkdir(g.path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(g.path, "cgroup.events"), []byte("populated 1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.kill(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(first, "cgroup.kill")); err != nil {
+		t.Fatal("original leaf did not receive the stop")
+	}
+	if _, err := h.openGroup(c, p, false); !errors.Is(err, errMissingLeaf) {
+		t.Fatal("adopted the replacement leaf")
+	}
+	p.Cgroup = ""
+	c.Group = "cgroup:" + g.path
+	legacy, err := h.openGroup(c, p, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.close()
+	for _, err := range []error{legacy.freeze(), legacy.thaw(false), legacy.kill()} {
+		if !errors.Is(err, errLegacyOwnership) {
+			t.Fatalf("legacy control of a populated replacement: %v", err)
+		}
+	}
+	if pids, err := legacy.members(); len(pids) != 0 || !errors.Is(err, errLegacyOwnership) {
+		t.Fatalf("unverified leaf supplied signal targets: %v, %v", pids, err)
+	}
+	if _, err := os.Stat(filepath.Join(g.path, "cgroup.kill")); !os.IsNotExist(err) {
+		t.Fatal("replacement received a stop")
+	}
+}
+
+func TestReaperRetriesUnverifiedStop(t *testing.T) {
+	s := spec(t, "trap 'exit 7' TERM; touch ready; while true; do sleep .05; done")
+	p := start(t, New(Config{}), s).(*process)
+	waitFor(t, "trap installed", func() bool { _, err := os.Stat(filepath.Join(s.Dirs.Work, "ready")); return err == nil })
+	lock := reaperLock(s.Dirs.Root, p.plan.Reaper)
+	if err := os.Rename(lock, lock+".held"); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Terminate(); err == nil || p.LiveTree() || p.CustodyIssue() != contract.CustodyControlFailed {
+		t.Fatalf("unverified stop: %v, %s", err, p.CustodyIssue())
+	}
+	if err := os.Rename(lock+".held", lock); err != nil {
+		t.Fatal(err)
+	}
+	if exit := waitExitOf(t, p, 5*time.Second); exit.Code != 7 || p.CustodyIssue() != "" {
+		t.Fatalf("recovered stop exit=%+v issue=%s", exit, p.CustodyIssue())
+	}
+}
+
+func TestReaperNeedsMatchingDrainOrNewBoot(t *testing.T) {
+	s := spec(t, "true")
+	p := &plan{Dirs: s.Dirs}
+	g, err := newReaper(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(exitRecord{Drained: "an earlier step", At: time.Now()})
+	if err := os.WriteFile(exitPath(g.root), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(g.receipt(), errMissingDrain) {
+		t.Fatal("accepted a stale receipt")
+	}
+	p.Reaper = "00000000-0000-0000-0000-000000000000.previous"
+	adopted, err := openReaper(contract.Custody{Dirs: s.Dirs, Group: "reaper:" + p.Reaper}, p)
+	if err != nil || adopted.receipt() != nil {
+		t.Fatalf("previous boot retained: %v", err)
+	}
+}
+
+func TestCgroupReceiptSurvivesRemoval(t *testing.T) {
+	s := spec(t, "true")
+	p := &plan{Ref: s.Ref, Dirs: s.Dirs, KernelGroup: true}
+	h := linuxHost{slice: t.TempDir()}
+	g, err := newCgroup(h.slice, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := contract.Custody{Ref: s.Ref, Group: g.id(), Dirs: s.Dirs}
+	if err := os.WriteFile(filepath.Join(g.path, "cgroup.events"), []byte("populated 0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	g.close()
+	// The file fixture has ordinary files in place of kernel attributes.
+	if err := os.Rename(g.path, g.path+".gone"); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := h.openGroup(c, p, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.close()
+	if members, err := opened.members(); err != nil || len(members) != 0 {
+		t.Fatalf("lost exact empty receipt: %v, %v", members, err)
+	}
+	p.Reaper = "different containment"
+	if _, err := h.openGroup(c, p, false); err == nil {
+		t.Fatal("mixed containment records allowed adoption")
+	}
+}
+
+func TestLegacyObservationCannotSignalAnotherChild(t *testing.T) {
+	s := spec(t, "true")
+	p, err := buildPlan(s, Config{}, "/bin/true", func(bool) bool { return false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(p)
+	if err := os.WriteFile(planPath(s.Dirs.Root), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("sh", "-c", "read line")
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	birth, err := birthOf(cmd.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := contract.Custody{Ref: s.Ref, Leader: cmd.Process.Pid, Birth: birth, Group: fmt.Sprintf("session:%d", cmd.Process.Pid), Dirs: s.Dirs}
+	proc, err := New(Config{}).Adopt(t.Context(), c, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proc.Terminate(); !errors.Is(err, errLegacyOwnership) || proc.(*process).CustodyIssue() != contract.CustodyLegacyUnverified {
+		t.Errorf("unverified legacy control: %v", err)
+	}
+	data, _ = json.Marshal(exitRecord{Code: 7, At: time.Now()})
+	if err := writeFileAtomic(exitPath(s.Dirs.Root), data); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fmt.Fprintln(input, "finished"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("unrelated child was signalled: %v", err)
+	}
+	if exit := waitExitOf(t, proc, 3*time.Second); exit.Code != 7 || exit.Cause != nil {
+		t.Fatalf("lost the recorded legacy result: %+v", exit)
+	}
+}
+
+func TestDrainReceiptReplacesPendingInode(t *testing.T) {
+	path := exitPath(t.TempDir())
+	f, err := reserveRecord(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(exitRecord{At: time.Now(), Drained: "generation"})
+	if err := publishRecord(f, path, writeReserved(f, data)); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(path)
+	if err != nil || os.SameFile(before, after) {
+		t.Fatalf("overwrote pending record: %v", err)
 	}
 }

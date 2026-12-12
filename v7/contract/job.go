@@ -235,6 +235,7 @@ type JobPause struct {
 // none; Recoverable is always false, since v7 never takes a superseded
 // attempt back as the job's current one.
 type AttemptCopy struct {
+	Hold             *Hold  `json:"hold,omitempty"`
 	Attempt          int    `json:"attempt"`
 	Machine          string `json:"machine"`
 	Session          string `json:"session"`
@@ -550,11 +551,13 @@ type CompactLocal struct {
 }
 
 type Alert struct {
-	Code    string    `json:"code"`
-	Owner   Owner     `json:"owner"`
-	Machine string    `json:"machine,omitempty"`
-	Since   time.Time `json:"since"`
-	Text    string    `json:"text"`
+	Ref     *AttemptRef `json:"ref,omitempty"`
+	Hold    *Hold       `json:"hold,omitempty"`
+	Code    string      `json:"code"`
+	Owner   Owner       `json:"owner"`
+	Machine string      `json:"machine,omitempty"`
+	Since   time.Time   `json:"since"`
+	Text    string      `json:"text"`
 }
 
 // APIError is every error body: {"error": text, "code": code, "field"?}.

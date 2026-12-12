@@ -91,6 +91,13 @@ func status(ctx context.Context, s stdio, args []string) error {
 	if _, err := fmt.Fprintf(s.out, "%s: %s.\n", state, sentence); err != nil {
 		return err
 	}
+	for _, a := range view.Alerts {
+		if a.Hold != nil {
+			if _, err := fmt.Fprintln(s.out, a.Hold.Summary(), "Next:", a.Hold.Next); err != nil {
+				return err
+			}
+		}
+	}
 	for _, m := range view.Machines {
 		if reason := oneLine(m.WheelImageViewFailure); reason != "" {
 			if _, err := fmt.Fprintf(s.out, "%s wheel images unavailable: %s\n", m.ID, reason); err != nil {

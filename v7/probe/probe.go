@@ -61,14 +61,15 @@ func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
 		return contract.Inventory{}, err
 	}
 	inv := contract.Inventory{
-		LogicalCPUs: goruntime.NumCPU(),
-		RAMBytes:    ram,
-		Devices:     devices,
-		Chassis:     chassis(),
-		Personal:    p.cfg.Personal,
-		Sandbox:     runtime.Sandboxes(),
-		Containment: containment(p.cfg.Slice),
-		Role:        p.cfg.Role,
+		LogicalCPUs:             goruntime.NumCPU(),
+		RAMBytes:                ram,
+		Devices:                 devices,
+		Chassis:                 chassis(),
+		Personal:                p.cfg.Personal,
+		Sandbox:                 runtime.Sandboxes(),
+		Containment:             containment(p.cfg.Slice),
+		MissingChildEnumeration: runtime.MissingChildEnumeration(p.cfg.Slice),
+		Role:                    p.cfg.Role,
 	}
 	if p.cfg.Role == "interactive" {
 		inv.SliceGB, inv.SliceCores = p.cfg.SliceGB, p.cfg.SliceCores

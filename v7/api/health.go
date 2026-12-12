@@ -93,6 +93,11 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 			machine(id).row.Idle.Opportunity = hours
 		}
 	}
+	for _, a := range v.Alerts {
+		if a.Hold != nil && a.Ref != nil && (project == "" || projects[a.Ref.Job] == project) {
+			out.Waiting = append(out.Waiting, contract.WaitState{ID: a.Ref.Job, State: contract.StateStopping, Hold: a.Hold, Reason: a.Hold.Code})
+		}
+	}
 	inScope := func(job, observedProject, cause string) bool {
 		return project == "" || cmp.Or(observedProject, projects[job]) == project &&
 			(cause == contract.CapacityVariant || cause == contract.CapacityPin)

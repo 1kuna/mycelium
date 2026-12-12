@@ -5,6 +5,7 @@ package runtime
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -153,16 +154,20 @@ func supervise(path string) int {
 			fmt.Fprintln(log, line)
 			fmt.Fprintln(os.Stdout, line)
 		}
+		if p != nil {
+			rec.Drained = p.Reaper
+		}
 		rec.At = time.Now()
 		data, _ := json.Marshal(rec)
-		exits.Write(append(data, '\n'))
-		exits.Close()
 		if record != nil {
-			if err := writeReserved(record, data); err != nil {
+			if err := publishRecord(record, exitPath(p.Dirs.Root), writeReserved(record, data)); err != nil {
 				fmt.Fprintln(os.Stderr, "mycelium runtime: record the exit:", err)
 			}
-			record.Close()
 		}
+		// A setup refusal lets the worker tear down the supervisor
+		// immediately. Publish the drain before handing it that decision.
+		exits.Write(append(data, '\n'))
+		exits.Close()
 		return rec.Code
 	}
 	fault := func(err error) int {
@@ -192,8 +197,7 @@ func supervise(path string) int {
 	if err := setOOMScore(p.OOMScoreAdj); err != nil {
 		return fault(fmt.Errorf("set oom_score_adj: %w", err))
 	}
-	// The record's room is taken before the job runs, so a job that fills
-	// the disk can't take it: the exit is later written over it in place.
+	// Reserve room before the job can fill the disk.
 	if record, err = reserveRecord(exitPath(p.Dirs.Root)); err != nil {
 		return fault(fmt.Errorf("reserve the exit record: %w", err))
 	}
@@ -278,9 +282,14 @@ func supervise(path string) int {
 	}
 	// A cgroup survives the supervisor. Leave its teardown to the worker,
 	// which can reach even members hidden from a process table scan.
+	var lock *os.File
 	if !p.KernelGroup {
-		if err := track(); err != nil {
+		lock, err = track(p)
+		if err != nil {
 			return fault(err)
+		}
+		if lock != nil {
+			defer lock.Close()
 		}
 	}
 	if err := cmd.Start(); err != nil {
@@ -356,9 +365,7 @@ func supervise(path string) int {
 	}
 	waitErr := cmd.Wait()
 	if !p.KernelGroup {
-		if err := reapOrphans(p.hasDevice("xpu")); err != nil {
-			return fault(err)
-		}
+		reapOrphans(lock, p.hasDevice("xpu"))
 	}
 	rec := exitRecord{Started: started}
 	if ended {
@@ -366,6 +373,11 @@ func supervise(path string) int {
 		rec.Resource, rec.DiskFull = st.Resource, st.Resource == contract.CauseDiskHeadroom
 	} else {
 		rec.Code, rec.Cause, rec.Fault = exitCode(waitErr), "the confined launcher ended without a status", faultLauncher
+		if state := cmd.ProcessState; state != nil {
+			if ws, ok := state.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+				rec.Code, rec.Signaled = 128+int(ws.Signal()), true
+			}
+		}
 		if !ready && len(p.Policy.ImageCopies) > 0 {
 			// Bubblewrap exits before invoking the launcher when it cannot
 			// install the private cache mask or a copy's bind mount.
@@ -422,20 +434,23 @@ func jobMonitorPath(root string) string { return filepath.Join(root, ".myce-job-
 // record takes.
 const recordRoom = 4096
 
-// reserveRecord creates the exit record file holding a pending record
-// padded to recordRoom, and keeps it open for writeReserved.
+// Publish a pending marker while the final receipt has its own reserved
+// blocks in the same directory. A crash can never expose a torn drain.
 func reserveRecord(path string) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0o600)
+	data, _ := json.Marshal(exitRecord{Pending: true})
+	if err := writeFileAtomic(path, data); err != nil {
+		return nil, err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".myce-exit-*")
 	if err != nil {
 		return nil, err
 	}
-	data, _ := json.Marshal(exitRecord{Pending: true})
-	if err := writeReserved(f, data); err != nil {
-		f.Close()
-		return nil, err
+	if err = writeReserved(f, data); err == nil {
+		err = f.Sync()
 	}
-	if err := f.Sync(); err != nil {
+	if err != nil {
 		f.Close()
+		os.Remove(f.Name())
 		return nil, err
 	}
 	return f, nil
@@ -479,6 +494,41 @@ func (r *launchMember) signal(sig syscall.Signal) error {
 		return nil
 	}
 	return err
+}
+
+// RunProcessGroup runs a dev command in a fresh group. Observe the exit
+// without reaping the child until after the last group signal, just as the
+// launcher does for a job's commands.
+func RunProcessGroup(ctx context.Context, cmd *exec.Cmd) error {
+	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.Setpgid || cmd.SysProcAttr.Pgid != 0 {
+		return errors.New("dev command needs its own process group")
+	}
+	member := launchMember{cmd: cmd}
+	if err := member.start(); err != nil {
+		if cmd.Process != nil {
+			_ = member.signal(syscall.SIGKILL)
+			_ = cmd.Wait()
+		}
+		return err
+	}
+	observed := make(chan error, 1)
+	go func() {
+		err := member.observe()
+		member.release()
+		observed <- err
+	}()
+	var err error
+	select {
+	case err = <-observed:
+		err = errors.Join(err, member.signal(syscall.SIGKILL))
+	case <-ctx.Done():
+		err = errors.Join(ctx.Err(), member.signal(syscall.SIGKILL), <-observed)
+	}
+	waitErr := cmd.Wait()
+	if err != nil {
+		return err
+	}
+	return waitErr
 }
 
 // launch runs inside the confinement. Sidecars start in order and must be

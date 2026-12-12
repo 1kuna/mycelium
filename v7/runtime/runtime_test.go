@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -556,13 +557,6 @@ func unrelatedSession(t *testing.T) int {
 	return cmd.Process.Pid
 }
 
-func TestSessionSignalRechecksScannedBirth(t *testing.T) {
-	pid := unrelatedSession(t)
-	g := newSessionGroup(pid, nil)
-	g.known[pid] = "previous"
-	g.signal(syscall.SIGKILL, []int{pid})
-}
-
 func TestAdoptRefusesReusedPID(t *testing.T) {
 	s := spec(t, "true")
 	os.MkdirAll(s.Dirs.Root, 0o700)
@@ -575,10 +569,17 @@ func TestAdoptRefusesReusedPID(t *testing.T) {
 	pid := unrelatedSession(t)
 	c := contract.Custody{Ref: s.Ref, Leader: pid, Birth: "previous", Group: "session:" + strconv.Itoa(pid), Dirs: s.Dirs}
 	r := New(Config{}).(*Runner)
+	proc, err := r.Adopt(t.Context(), c, nil, 0)
+	if runtime.GOOS == "linux" {
+		var cause *contract.CauseError
+		if r.Exited(c) || proc != nil || !errors.As(err, &cause) || cause.Cause.Code != contract.CauseCustodyUnresolved {
+			t.Fatalf("missing subreaper receipt allowed stale adoption: %v", err)
+		}
+		return
+	}
 	if !r.Exited(c) {
 		t.Error("reused session counted as the old attempt")
 	}
-	proc, err := r.Adopt(t.Context(), c, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -702,6 +703,17 @@ func TestKilledSupervisorLeavesTheExitUnknown(t *testing.T) {
 	proc := start(t, New(Config{}), s)
 	waitFor(t, "attempt running", func() bool { _, err := os.Stat(filepath.Join(s.Dirs.Work, "ready")); return err == nil })
 	syscall.Kill(proc.Custody().Leader, syscall.SIGKILL)
+	if runtime.GOOS == "linux" {
+		p := proc.(*process)
+		waitFor(t, "missing child drain", func() bool { return p.CustodyIssue() == contract.CustodySupervisorLost })
+		if p.LiveTree() {
+			t.Fatal("dead supervisor provided live proof")
+		}
+		if adopted, err := New(Config{}).Adopt(t.Context(), proc.Custody(), nil, 0); adopted != nil || !errors.Is(err, errMissingDrain) {
+			t.Fatalf("dead subreaper custody lost: %v", err)
+		}
+		return
+	}
 	if e := waitExitOf(t, proc, 10*time.Second); !lostExit(e) {
 		t.Fatalf("exit %+v", e)
 	}

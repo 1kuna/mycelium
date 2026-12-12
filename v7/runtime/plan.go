@@ -20,6 +20,7 @@ import (
 // plan is everything the supervisor and launcher need, written to the
 // attempt root before the supervisor starts. Adopt reads it back.
 type plan struct {
+	Reaper      string               `json:"reaper,omitempty"` // Linux boot and launch identity without a cgroup
 	Ref         contract.AttemptRef  `json:"ref"`
 	Dirs        contract.AttemptDirs `json:"dirs"`
 	Members     []member             `json:"members"` // sidecars in start order, then main (last)
@@ -29,6 +30,7 @@ type plan struct {
 	Cores       float64              `json:"cores"`
 	Background  bool                 `json:"background,omitempty"`
 	Nice        bool                 `json:"nice,omitempty"`         // the supervisor lowers its own priority before launching
+	Cgroup      string               `json:"cgroup,omitempty"`       // delegated leaf identity, also recorded in custody
 	KernelGroup bool                 `json:"kernel_group,omitempty"` // the worker owns a cgroup across supervisor exit
 	// LogStart is where this tree's output begins in the root's log, which
 	// earlier trees started in the same root (an environment build's steps)

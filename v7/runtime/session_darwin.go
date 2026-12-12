@@ -1,12 +1,9 @@
-//go:build darwin || linux
-
 package runtime
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"runtime"
 	"strconv"
 	"sync"
 	"syscall"
@@ -15,20 +12,15 @@ import (
 
 // procInfo is one row of the process table.
 type procInfo struct {
-	pid, ppid, sid int
-	birth          string // start identity; guards PID reuse
-	zombie         bool
-	stopped        bool // Linux group stop observed in /proc
-	unready        bool // listed but not yet readable: just forked (macOS); anyone's, perhaps the attempt's
+	pid, sid int
+	birth    string // start identity; guards PID reuse
+	zombie   bool
+	unready  bool // listed but not yet readable: just forked (macOS); anyone's, perhaps the attempt's
 }
 
-// sessionGroup is an attempt tree without a cgroup: the supervisor's
-// session, every descendant of a member, every member seen before, and,
-// where the platform marks the tree, every process carrying the mark. A
-// process that calls setsid and is orphaned stays in the tree while it lives:
-// on Linux it is reparented to the supervisor (a subreaper) and then seen
-// before; on macOS it keeps the attempt's Seatbelt mark however briefly its
-// parents lived.
+// On Darwin the verified supervisor's session covers unmarked setup
+// processes. Descendants that leave it carry the inherited Seatbelt mark.
+// A PPID in a process table snapshot never establishes ownership.
 type sessionGroup struct {
 	mu      sync.Mutex
 	sid     int
@@ -37,10 +29,9 @@ type sessionGroup struct {
 	marked  func(pid int) (member, sure bool) // the kernel's per-attempt mark; nil where the platform has none
 	known   map[int]string                    // pid -> birth of members seen
 	cpu     map[int]float64
-	cpuGone float64     // CPU seconds of members that exited
-	unsure  int         // processes the last scan couldn't place: unready, or their mark unreadable
-	reaper  reaperState // Linux supervisor and its direct zombies in the last scan
-	done    bool        // observed empty after the leader exited: never scan again
+	cpuGone float64 // CPU seconds of members that exited
+	unsure  int     // processes the last scan couldn't place: unready, or their mark unreadable
+	done    bool    // observed empty after the leader exited: never scan again
 
 	deliver func(int, string, syscall.Signal) error
 
@@ -104,7 +95,6 @@ var errUnprovenSession = errors.New("session has live members without a verified
 func (g *sessionGroup) liveMembers(table []procInfo) ([]int, error) {
 	in := map[int]bool{}
 	g.unsure = 0
-	g.reaper = reaperState{}
 	verified := false
 	for _, p := range table {
 		if p.pid == g.sid && !p.unready {
@@ -112,7 +102,6 @@ func (g *sessionGroup) liveMembers(table []procInfo) ([]int, error) {
 				g.reused = true
 			}
 			verified = !p.zombie && g.birth != "" && !g.reused
-			g.reaper.stopped = p.stopped
 			break
 		}
 	}
@@ -121,9 +110,6 @@ func (g *sessionGroup) liveMembers(table []procInfo) ([]int, error) {
 		case p.unready:
 			g.unsure++
 		case p.zombie:
-			if p.ppid == g.sid {
-				g.reaper.zombies++
-			}
 		case verified && (p.sid == g.sid || g.known[p.pid] == p.birth):
 			in[p.pid] = true
 		case g.marked != nil:
@@ -143,14 +129,6 @@ func (g *sessionGroup) liveMembers(table []procInfo) ([]int, error) {
 			}
 			if (!g.reused && p.sid == g.sid) || g.known[p.pid] == p.birth {
 				return nil, custodyError(errUnprovenSession)
-			}
-		}
-	}
-	for grew := true; grew; {
-		grew = false
-		for _, p := range table {
-			if !p.zombie && !in[p.pid] && in[p.ppid] {
-				in[p.pid], grew = true, true
 			}
 		}
 	}
@@ -253,11 +231,9 @@ func (g *sessionGroup) kill() error {
 
 func (g *sessionGroup) killMembers() error {
 	pause := time.Millisecond
-	var previous reaperState
 	for {
 		g.mu.Lock()
-		empty, err := g.killPass(previous)
-		previous = g.reaper
+		empty, err := g.killPass()
 		g.mu.Unlock()
 		if empty || err != nil {
 			return err
@@ -269,7 +245,7 @@ func (g *sessionGroup) killMembers() error {
 
 // An unreadable process may be a member or a member's child. Only report
 // an empty tree once a scan finds no member and places every process.
-func (g *sessionGroup) killPass(previous reaperState) (bool, error) {
+func (g *sessionGroup) killPass() (bool, error) {
 	pids, err := g.scan()
 	if err != nil {
 		return false, err
@@ -288,7 +264,7 @@ func (g *sessionGroup) killPass(previous reaperState) (bool, error) {
 	if err := g.signal(syscall.SIGSTOP, pids); err != nil {
 		return false, err
 	}
-	alone := g.leaderAlone(pids, previous)
+	alone := len(pids) == 1
 	for _, pid := range pids {
 		if pid != g.sid || alone {
 			if err := g.deliver(pid, g.known[pid], syscall.SIGKILL); err != nil {
@@ -299,20 +275,6 @@ func (g *sessionGroup) killPass(previous reaperState) (bool, error) {
 	return false, nil
 }
 
-// A stopped Linux subreaper cannot collect its dead children. Each live
-// child present at the start of a scan must therefore appear as either a
-// live member or a new zombie, even if it forked after /proc was listed.
-// Only a second scan with the same zombies proves no such fork was missed.
-type reaperState struct {
-	stopped bool
-	zombies int
-}
-
-func (g *sessionGroup) leaderAlone(pids []int, previous reaperState) bool {
-	return len(pids) == 1 && pids[0] == g.sid &&
-		(runtime.GOOS != "linux" || g.reaper.stopped && g.reaper == previous)
-}
-
 func (g *sessionGroup) memory() (uint64, float64, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -320,29 +282,23 @@ func (g *sessionGroup) memory() (uint64, float64, error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	var total uint64
-	var failed error
-	seen := map[int]bool{}
-	for _, pid := range pids {
-		bytes, cpu, err := procUsage(pid)
-		if err != nil {
-			if err != syscall.ESRCH && failed == nil {
-				failed = err
-			}
-			continue
-		}
-		total += bytes
-		g.cpu[pid] = max(g.cpu[pid], cpu)
-		seen[pid] = true
-	}
-	var cpu float64
-	for pid, c := range g.cpu {
-		if seen[pid] {
-			cpu += c
-		} else {
-			g.cpuGone += c
-			delete(g.cpu, pid)
+	return processUsage(pids, g.cpu, &g.cpuGone)
+}
+
+func checkSession(g group) error {
+	if s, ok := g.(*sessionGroup); ok {
+		_, err := s.members()
+		if err != nil || s.unsure != 0 {
+			return custodyError(errors.Join(errUnprovenSession, err))
 		}
 	}
-	return total, cpu + g.cpuGone, failed
+	return nil
+}
+
+func signalLeader(p *process) error {
+	return signalProcess(p.leader, p.birth, syscall.SIGTERM)
+}
+
+func leaderAlive(_ group, leader int, birth string) (bool, error) {
+	return sameProcess(leader, birth)
 }

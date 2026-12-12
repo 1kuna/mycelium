@@ -586,3 +586,26 @@ func onlyReceipt(t *testing.T) string {
 	}
 	return receipts[0]
 }
+
+func TestCustodyIssueOnCommandLine(t *testing.T) {
+	hold := contract.Reason{Code: contract.CustodySupervisorLost, Owner: contract.OwnerOperator, Machine: "worker", Detail: "Job held attempt 1 lost its supervisor", Clears: "exit verified", Next: "verify host restart"}.Hold()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/status":
+			json.NewEncoder(w).Encode(contract.CompactStatus{Jobs: []contract.CompactJob{{ID: "held", State: contract.StateRunning, Hold: hold}}})
+		case "/api/health":
+			json.NewEncoder(w).Encode(contract.HealthReport{Waiting: []contract.WaitState{{ID: "held", State: contract.StateRunning, Hold: hold}}})
+		case "/api/jobs/held":
+			json.NewEncoder(w).Encode(contract.Job{ID: "held", State: contract.StateRunning, Hold: hold})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	for _, args := range [][]string{{"status"}, {"status", "held"}, {"health"}} {
+		out, diag, code := runCLI(t, srv.URL, "", args...)
+		if code != 0 || !strings.Contains(out, hold.Code) || !strings.Contains(out, hold.Detail) || !strings.Contains(out, hold.Next) {
+			t.Fatalf("%v exit %d, output %q, %q", args, code, out, diag)
+		}
+	}
+}

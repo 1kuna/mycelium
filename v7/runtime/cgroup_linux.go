@@ -10,8 +10,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -24,9 +27,16 @@ const cgroupRoot = "/sys/fs/cgroup"
 // cgroupGroup is one attempt's cgroup under the worker slice: memory cap,
 // CPU weight, freeze and exact kill by the kernel.
 type cgroupGroup struct {
-	path   string
-	fd     *os.File // held until the supervisor is placed (CLONE_INTO_CGROUP)
-	weight int
+	parent   *os.Root // outer attempt, owns cpu.weight
+	path     string
+	fd       *os.File // held until the supervisor is placed (CLONE_INTO_CGROUP)
+	weight   int
+	root     *os.Root // pinned across every control operation, including concurrent close
+	identity string
+	legacy   *contract.Custody
+	verified atomic.Bool // verified the legacy supervisor in this pinned leaf
+	absent   bool
+	receipt  string // written before removing the empty leaf
 }
 
 // setupSlice prepares the delegated slice: the worker moves itself into a
@@ -97,12 +107,18 @@ func newCgroup(slice string, p *plan) (*cgroupGroup, error) {
 		g.close()
 		return nil, err
 	}
-	fd, err := os.Open(g.path)
+	if err := g.pin(); err != nil {
+		g.close()
+		return nil, err
+	}
+	fd, err := g.root.Open(".")
 	if err != nil {
 		g.close()
 		return nil, err
 	}
 	g.fd = fd
+	p.Cgroup = g.id()
+	g.receipt = cgroupReceipt(p.Dirs.Root)
 	return g, nil
 }
 
@@ -113,13 +129,18 @@ func newCgroup(slice string, p *plan) (*cgroupGroup, error) {
 const limitLeaf = "limit"
 
 func (g *cgroupGroup) configure(weight int, limit uint64) error {
-	if err := g.write("cpu.weight", strconv.Itoa(weight)); err != nil {
+	// Setup runs before CLONE_INTO_CGROUP. Runtime controls always
+	// require the pinned root.
+	write := func(file, value string) error {
+		return os.WriteFile(filepath.Join(g.path, file), []byte(value), 0)
+	}
+	if err := write("cpu.weight", strconv.Itoa(weight)); err != nil {
 		return err
 	}
-	if err := g.write("memory.oom.group", "1"); err != nil || limit == 0 {
+	if err := write("memory.oom.group", "1"); err != nil || limit == 0 {
 		return err
 	}
-	if err := g.write("cgroup.subtree_control", "+memory"); err != nil {
+	if err := write("cgroup.subtree_control", "+memory"); err != nil {
 		return err
 	}
 	leaf := filepath.Join(g.path, limitLeaf)
@@ -127,13 +148,116 @@ func (g *cgroupGroup) configure(weight int, limit uint64) error {
 		return fmt.Errorf("runtime: attempt memory cgroup: %w", err)
 	}
 	g.path = leaf
-	if err := g.write("memory.oom.group", "1"); err != nil {
+	if err := write("memory.oom.group", "1"); err != nil {
 		return err
 	}
-	if err := g.write("memory.max", strconv.FormatUint(limit, 10)); err != nil {
+	if err := write("memory.max", strconv.FormatUint(limit, 10)); err != nil {
 		return err
 	}
-	return g.write("memory.swap.max", "0")
+	return write("memory.swap.max", "0")
+}
+
+// Pin the leaf before inspecting its identity. Keep all subsequent
+// membership reads and signal writes relative to this directory.
+func (g *cgroupGroup) pin() error {
+	boot, err := bootID()
+	if err != nil {
+		return err
+	}
+	parent, err := os.OpenRoot(g.attemptPath())
+	if err != nil {
+		return err
+	}
+	root := parent
+	if g.attemptPath() != g.path {
+		root, err = parent.OpenRoot(limitLeaf)
+		if err != nil {
+			parent.Close()
+			return err
+		}
+	}
+	info, err := root.Stat(".")
+	if err != nil {
+		root.Close()
+		if root != parent {
+			parent.Close()
+		}
+		return err
+	}
+	g.root, g.parent = root, parent
+	g.identity = boot + "." + strconv.FormatUint(info.Sys().(*syscall.Stat_t).Ino, 10)
+	return nil
+}
+
+func cgroupReceipt(root string) string {
+	if root == "" {
+		return ""
+	}
+	return filepath.Join(root, ".myce-empty-cgroup")
+}
+
+func (h linuxHost) openCgroup(c contract.Custody, p *plan) (*cgroupGroup, error) {
+	id, path, versioned := strings.Cut(strings.TrimPrefix(c.Group, "cgroup:"), ":")
+	if !versioned {
+		path, id = id, ""
+		if p.Cgroup != "" {
+			return nil, errors.New("missing recorded cgroup identity")
+		}
+	}
+	g := &cgroupGroup{path: path, weight: cpuWeight(p.Cores), identity: id}
+	if h.slice == "" || g.attemptPath() != filepath.Join(h.slice, attemptCgroup(c.Ref)) || filepath.Clean(path) != path {
+		return nil, errors.New("cgroup does not belong to this attempt")
+	}
+	g.receipt = cgroupReceipt(c.Dirs.Root)
+	if versioned {
+		if c.Group != p.Cgroup {
+			return nil, errors.New("cgroup identity differs from the launch plan")
+		}
+		boot, err := bootID()
+		if err != nil {
+			return nil, err
+		}
+		recorded, _, ok := strings.Cut(id, ".")
+		if !ok || len(recorded) != len(boot) {
+			return nil, errors.New("invalid cgroup boot identity")
+		}
+		if recorded != boot {
+			g.absent = true
+			return g, nil
+		}
+	}
+	if receipt, _ := os.ReadFile(g.receipt); string(receipt) == c.Group {
+		g.absent = true
+		return g, nil
+	}
+	if err := g.pin(); err != nil {
+		if !os.IsNotExist(err) {
+			return nil, err
+		}
+		if !versioned {
+			return nil, errLegacyOwnership
+		}
+		return nil, errMissingLeaf
+	}
+	if !versioned {
+		g.legacy = &c
+		g.identity = ""
+		return g, nil
+	}
+	if g.identity != id {
+		g.releaseHandle()
+		return nil, errMissingLeaf
+	}
+	return g, nil
+}
+
+func (g *cgroupGroup) releaseHandle() {
+	if g.parent != nil && g.parent != g.root {
+		g.parent.Close()
+	}
+	if g.root != nil {
+		g.root.Close()
+	}
 }
 
 func attemptCgroup(ref contract.AttemptRef) string {
@@ -246,14 +370,23 @@ func cpuWeight(cores float64) int {
 }
 
 func (g *cgroupGroup) write(file, value string) error {
-	if err := os.WriteFile(filepath.Join(g.path, file), []byte(value), 0); err != nil {
-		return fmt.Errorf("runtime: %s: %w", file, err)
+	if g.absent {
+		return nil
 	}
-	return nil
+	if !g.authorized() {
+		return errLegacyOwnership
+	}
+	if g.root == nil {
+		return errors.New("missing pinned cgroup")
+	}
+	return g.root.WriteFile(file, []byte(value), 0)
 }
 
 func (g *cgroupGroup) keyed(file string) (map[string]uint64, error) {
-	f, err := os.Open(filepath.Join(g.path, file))
+	if g.absent || g.root == nil {
+		return nil, os.ErrNotExist
+	}
+	f, err := g.root.Open(file)
 	if err != nil {
 		return nil, err
 	}
@@ -262,13 +395,22 @@ func (g *cgroupGroup) keyed(file string) (map[string]uint64, error) {
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		if k, v, ok := strings.Cut(sc.Text(), " "); ok {
-			out[k], _ = strconv.ParseUint(v, 10, 64)
+			n, err := strconv.ParseUint(v, 10, 64)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = n
 		}
 	}
 	return out, sc.Err()
 }
 
-func (g *cgroupGroup) id() string { return "cgroup:" + g.path }
+func (g *cgroupGroup) id() string {
+	if g.identity == "" {
+		return "cgroup:" + g.path
+	}
+	return "cgroup:" + g.identity + ":" + g.path
+}
 
 func (g *cgroupGroup) started(int, string) {
 	if g.fd != nil {
@@ -280,36 +422,92 @@ func (g *cgroupGroup) started(int, string) {
 func (g *cgroupGroup) contained() bool { return true }
 
 func (g *cgroupGroup) members() ([]int, error) {
-	data, err := os.ReadFile(filepath.Join(g.path, "cgroup.procs"))
-	if os.IsNotExist(err) {
+	if g.absent {
 		return nil, nil
 	}
+	if !g.authorized() {
+		if empty, err := g.empty(); err != nil || !empty {
+			return nil, errors.Join(errLegacyOwnership, err)
+		}
+		return nil, nil
+	}
+	return g.readMembers()
+}
+
+// The previous worker can exec before its supervisor reserves the exit
+// file. Retry the proof on demand. Once verified, the open directory
+// remains authoritative even if the supervisor subsequently exits.
+func (g *cgroupGroup) authorized() bool {
+	c := g.legacy
+	if c == nil || g.verified.Load() {
+		return true
+	}
+	fd, err := pinLegacySupervisor(c.Dirs.Root, c.Leader, c.Birth)
+	if err != nil {
+		return false
+	}
+	defer unix.Close(fd)
+	members, err := g.readMembers()
+	if err != nil || !slices.Contains(members, c.Leader) {
+		return false
+	}
+	live, err := running(fd)
+	if err != nil || !live {
+		return false
+	}
+	g.verified.Store(true)
+	return true
+}
+
+func (g *cgroupGroup) readMembers() ([]int, error) {
+	data, err := g.root.ReadFile("cgroup.procs")
 	if err != nil {
 		return nil, err
 	}
 	var out []int
 	for _, f := range strings.Fields(string(data)) {
-		if pid, err := strconv.Atoi(f); err == nil {
-			out = append(out, pid)
+		pid, err := strconv.Atoi(f)
+		if err != nil || pid <= 0 {
+			return nil, errors.New("invalid cgroup member")
+		}
+		out = append(out, pid)
+	}
+	if len(out) == 0 {
+		empty, err := g.empty()
+		if err != nil {
+			return nil, err
+		}
+		if !empty {
+			return nil, errors.New("populated cgroup with no visible members")
 		}
 	}
 	return out, nil
+}
+
+func (g *cgroupGroup) empty() (bool, error) {
+	ev, err := g.keyed("cgroup.events")
+	if err != nil {
+		return false, err
+	}
+	populated, ok := ev["populated"]
+	return ok && populated == 0, nil
 }
 
 // waitEvent waits until cgroup.events shows key at want. The kernel updates
 // it asynchronously after freeze and kill requests.
 func (g *cgroupGroup) waitEvent(key string, want uint64) error {
 	pause := time.Millisecond
+	deadline := time.Now().Add(2 * time.Second)
 	for {
 		ev, err := g.keyed("cgroup.events")
-		if os.IsNotExist(err) {
-			return nil
-		}
 		if err != nil {
 			return err
 		}
-		if ev[key] == want {
+		if value, ok := ev[key]; ok && value == want {
 			return nil
+		}
+		if time.Now().After(deadline) {
+			return context.DeadlineExceeded
 		}
 		time.Sleep(pause)
 		pause = min(2*pause, 50*time.Millisecond)
@@ -324,21 +522,32 @@ func (g *cgroupGroup) freeze() error {
 }
 
 func (g *cgroupGroup) thaw(background bool) error {
+	if g.absent {
+		return nil
+	}
+	if !g.authorized() {
+		return errLegacyOwnership
+	}
 	weight := g.weight
 	if background {
 		weight = 1
 	}
-	if err := os.WriteFile(filepath.Join(g.attemptPath(), "cpu.weight"), []byte(strconv.Itoa(weight)), 0); err != nil {
+	if err := g.parent.WriteFile("cpu.weight", []byte(strconv.Itoa(weight)), 0); err != nil {
 		return err
 	}
 	return g.write("cgroup.freeze", "0")
 }
 
 func (g *cgroupGroup) kill() error {
-	if _, err := os.Stat(g.path); os.IsNotExist(err) {
+	if g.absent {
 		return nil
 	}
 	if err := g.write("cgroup.kill", "1"); err != nil {
+		// The request may have reached the kernel or the last process
+		// may have exited independently while controls were unavailable.
+		if empty, _ := g.empty(); empty {
+			return nil
+		}
 		return err
 	}
 	return g.waitEvent("populated", 0)
@@ -365,7 +574,10 @@ func (g *cgroupGroup) memory() (uint64, float64, error) {
 // peak is memory.peak: every byte charged to the cgroup, page cache too, so
 // at most the counting rule's own peak plus cache (Linux 5.19 and later).
 func (g *cgroupGroup) peak() uint64 {
-	data, err := os.ReadFile(filepath.Join(g.path, "memory.peak"))
+	if g.root == nil {
+		return 0
+	}
+	data, err := g.root.ReadFile("memory.peak")
 	if err != nil {
 		return 0
 	}
@@ -400,6 +612,28 @@ func (g *cgroupGroup) attemptPath() string {
 
 func (g *cgroupGroup) close() {
 	g.started(0, "")
+	if g.absent {
+		return
+	}
+	if g.root != nil {
+		defer g.releaseHandle()
+		if !g.authorized() {
+			return
+		}
+		pinned, err := g.root.Stat(".")
+		current, statErr := os.Stat(g.path)
+		if err != nil || statErr != nil || !os.SameFile(pinned, current) {
+			return
+		}
+		// A restart can race removal and journaling the result. Leave the
+		// empty leaf available as evidence if the receipt cannot be saved.
+		if g.receipt != "" {
+			empty, err := g.empty()
+			if err != nil || !empty || writeFileAtomic(g.receipt, []byte(g.id())) != nil {
+				return
+			}
+		}
+	}
 	os.Remove(g.path)
 	if outer := g.attemptPath(); outer != g.path {
 		os.Remove(outer)

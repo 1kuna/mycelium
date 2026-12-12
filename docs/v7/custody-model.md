@@ -5,8 +5,69 @@ process. A successor names the session whose durable custody it read. An
 **attempt** is a job and an increasing grant number. A **grant** commits
 resources on one machine. The queue commits a start offer before replying.
 A re-executed worker waits for its first reconciliation before relaunching a
-pre-start record. A **tree** is the process group identified by the runtime's
-durable custody.
+pre-start record. A **tree** is the set of processes the runtime can prove belong to one
+launch of the attempt.
+
+## Process ownership
+
+On Linux a delegated worker starts the supervisor directly in a fresh
+cgroup v2 leaf. The leaf owns the attempt, including detached processes.
+Keep its directory open, match its identity on adoption and write
+`cgroup.kill` through that handle for forced stops. For cooperative delivery
+pin a pidfd first and verify membership again through the leaf. Never
+escalate XPU beyond TERM. The plan and custody record agree on the
+attempt path, Linux boot ID and cgroup inode. Record the empty leaf
+before removing it. A missing or replaced leaf without that receipt
+holds custody until identity can be restored or the boot changes.
+
+Linux workers without delegation can run all job kinds when the kernel
+supports pidfds, child enumeration and subreaping. The supervisor outside
+confinement is the per-launch subreaper. It keeps the launcher and any
+orphans beneath one root even across setsid, double fork and worker exec.
+The launcher holds each direct child waitable through its last group
+signal. Only members of this private session can join those groups.
+
+The worker pins the supervisor and verifies that it holds the launch's
+exclusive record lock. For each edge, pin candidate children, read the
+kernel's child list again, then verify the parent handle is still live.
+Signal through the pinned handles only. A listing can miss a fork, so
+emptiness is never a release proof. After the launcher exits the supervisor
+collects generations through wait until the kernel reports ECHILD. Only
+then can its generation-specific receipt prove drain. A setup failure before
+any child starts can issue the same receipt.
+
+A restarted worker checks the same launch identity and receipt. Losing the
+subreaper without a receipt leaves no way to disprove a detached survivor.
+Keep the reservation and files. Retry transient failures and withhold live
+proof. Project the typed custody cause as the shared operator hold in
+`myce status` and `myce health`. Include the exact attempt, machine and
+next action. Keep an older copy's hold visible after another copy finishes. Restore process
+control and restart the worker to retry adoption. If the receipt is lost,
+drain other work and arrange an operator-approved host reboot. A changed
+Linux boot ID proves every process from that launch has exited.
+For a legacy launch with no boot ID the first adoption records the
+observed boot against the exact custody record. An in-place upgrade
+pins the old supervisor, checks that it is a waitable direct child with
+the supervisor invocation and open reserved exit inode, then checks
+liveness. For a legacy cgroup verify that supervisor in the pinned leaf.
+Without this proof, retain the normal exit watcher, log tail and result
+delivery. Withhold signals until proof is available. A completed legacy
+subreaper receipt or an observed empty leaf settles natural completion.
+
+The supervisor reserves a temporary receipt beside the pending record.
+Sync the final receipt, rename it and sync the directory before publishing
+the exit to the worker. Journal each attempt's active environment process
+before launch, including steps in private caches. Cancellation retains
+custody until exit. Worker shutdown can leave the journal for replay.
+A failed WSL kill stays pending across readings until the guest confirms it.
+A kernel without child enumeration can still run delegated jobs. The
+worker advertises the missing capability when it has no delegation.
+Without a delegated CPU controller the tree inherits its launch priority.
+Resuming it uses pidfds and preserves that priority.
+
+On macOS the kernel mark or leased job UID identifies escaped children.
+The unique-ID check immediately before signalling leaves a small recheck
+window. Windows uses Job Objects.
 
 ## Scope and threat model
 

@@ -801,7 +801,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	}
 	if req.BackgroundRAM > 0 {
 		defer func() {
-			if err != nil {
+			if err != nil && c.buildInactive(dir) {
 				// A queued job protects its key from retention. Remove an
 				// incomplete build so a stopped builder returns its disk room.
 				_ = os.RemoveAll(dir)
@@ -871,7 +871,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		}
 		if err != nil {
 			err = installerFailure(r.Key, err, output, lock, version)
-			if req.BackgroundRAM == 0 && ctx.Err() == nil { // a failed foreground build starts clean
+			if req.BackgroundRAM == 0 && ctx.Err() == nil && c.buildInactive(dir) { // a failed foreground build starts clean
 				os.RemoveAll(dir)
 			}
 			return marker{}, err
@@ -944,7 +944,7 @@ func (c *Cache) settle(ctx context.Context, dir string, kill bool, logs io.Write
 	if p, err := c.run.Adopt(ctx, cust, nil, 0); err == nil && p != nil {
 		fmt.Fprintf(logs, "environment %s: waiting for the build step a previous worker started\n", short(filepath.Base(dir)))
 		if kill {
-			if _, err := stopBuildStep(ctx, p, p.Done()); err != nil {
+			if err := StopRecoveredStep(ctx, p); err != nil {
 				return err
 			}
 		} else {
@@ -984,11 +984,15 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 	if err := os.MkdirAll(tmp, 0700); err != nil {
 		return contract.AttemptReading{}, err
 	}
-	defer os.RemoveAll(tmp)
 	root := dir
 	if custody != "" {
 		root = filepath.Dir(custody)
 	}
+	defer func() {
+		if c.buildInactive(root) {
+			_ = os.RemoveAll(tmp)
+		}
+	}()
 	_, installer := logs.(*installerOutput)
 	spec := contract.ProcessSpec{Ref: contract.AttemptRef{Job: "env-" + rand.Text()[:12]},
 		Dirs: contract.AttemptDirs{Root: root, Work: dir, Tmp: tmp, Scratch: tmp}, Command: argv, Workdir: dir,
@@ -1008,12 +1012,34 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 	return c.runStep(ctx, spec, custody)
 }
 
+// StepCustody connects environment subprocesses, including steps in a
+// private cache, to the attempt that owns the preparation. The worker
+// lifetime outlasts a cancelled request but ends on worker shutdown.
+type StepCustody struct {
+	Lifetime context.Context
+	Record   func(*contract.Custody) error
+	Observe  func(contract.Process, bool)
+}
+
+type stepCustodyKey struct{}
+
+func WithStepCustody(ctx context.Context, observer StepCustody) context.Context {
+	return context.WithValue(ctx, stepCustodyKey{}, observer)
+}
+
 func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody string) (contract.AttemptReading, error) {
+	owner, _ := ctx.Value(stepCustodyKey{}).(StepCustody)
+	if custody == "" && owner.Record != nil {
+		custody = filepath.Join(spec.Dirs.Root, stepFile)
+	}
 	if custody != "" {
-		spec.Record = func(c contract.Custody) error {
-			b, err := json.Marshal(c)
+		spec.Record = func(step contract.Custody) error {
+			b, err := json.Marshal(step)
 			if err == nil {
 				err = writeFile(custody, b)
+			}
+			if err == nil && owner.Record != nil {
+				err = owner.Record(&step)
 			}
 			return err
 		}
@@ -1022,6 +1048,9 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 	if err != nil {
 		return contract.AttemptReading{}, err
 	}
+	if owner.Observe != nil {
+		owner.Observe(p, false)
+	}
 	var exit contract.Exit
 	var canceled error
 	done := p.Done()
@@ -1029,16 +1058,26 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 	case exit = <-done:
 	case <-ctx.Done():
 		canceled = ctx.Err()
-		if spec.IsolatedBuild {
-			stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if owner.Observe != nil {
+			owner.Observe(p, true)
+		}
+		stopCtx := owner.Lifetime
+		if stopCtx == nil {
+			var cancel context.CancelFunc
+			stopCtx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			exit, err = stopBuildStep(stopCtx, p, done)
-			if err != nil {
-				return contract.AttemptReading{}, errors.Join(ctx.Err(), errBuildStepStillRunning)
-			}
-		} else {
-			_ = p.Kill()
-			<-done
+		}
+		exit, err = stopBuildStep(stopCtx, p, done)
+		if err != nil {
+			return contract.AttemptReading{}, errors.Join(ctx.Err(), errBuildStepStillRunning, err)
+		}
+	}
+	if owner.Observe != nil {
+		owner.Observe(nil, false)
+	}
+	if owner.Record != nil {
+		if err := owner.Record(nil); err != nil {
+			return contract.AttemptReading{}, err
 		}
 	}
 	if custody != "" {
@@ -1047,8 +1086,9 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 	if spec.IsolatedBuild {
 		canceled = ctx.Err()
 	}
-	// A recorded installer failure can arrive as the builder is yielding.
-	if canceled != nil && !completedInstallerFailure(exit) {
+	// An isolated installer can record its own failure as it yields. For
+	// ordinary steps the stop result belongs to the cancellation request.
+	if canceled != nil && (!spec.IsolatedBuild || !completedInstallerFailure(exit)) {
 		return contract.AttemptReading{}, canceled
 	}
 	reading, _ := p.Reading()
@@ -1062,14 +1102,22 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 	return reading, nil
 }
 
-var errBuildStepStillRunning = errors.New("isolated build did not stop before the cleanup deadline")
+var errBuildStepStillRunning = errors.New("preparation step did not stop before the cleanup deadline")
+
+// StopRecoveredStep waits for both the stop request and the tree to finish.
+// A shutdown can interrupt either wait. The caller must then keep the journal.
+func StopRecoveredStep(ctx context.Context, p contract.Process) error {
+	_, err := stopBuildStep(ctx, p, p.Done())
+	return err
+}
 
 func stopBuildStep(ctx context.Context, p contract.Process, done <-chan contract.Exit) (contract.Exit, error) {
-	killReturned := make(chan struct{})
-	go func() { _ = p.Kill(); close(killReturned) }()
+	killReturned := make(chan error, 1)
+	go func() { killReturned <- p.Kill() }()
+	var killErr error
 	// Do not release custody if the kill itself could still be in flight.
 	select {
-	case <-killReturned:
+	case killErr = <-killReturned:
 	case <-ctx.Done():
 		return contract.Exit{}, ctx.Err()
 	}
@@ -1077,7 +1125,7 @@ func stopBuildStep(ctx context.Context, p contract.Process, done <-chan contract
 	case exit := <-done:
 		return exit, nil
 	case <-ctx.Done():
-		return contract.Exit{}, ctx.Err()
+		return contract.Exit{}, errors.Join(ctx.Err(), killErr)
 	}
 }
 
@@ -1193,7 +1241,11 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(work)
+	defer func() {
+		if c.buildInactive(work) {
+			_ = os.RemoveAll(work)
+		}
+	}()
 	if r.JobEnv == nil {
 		return errors.New("extension check needs the launching attempt's job environment")
 	}

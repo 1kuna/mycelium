@@ -417,14 +417,14 @@ func (fakeEnvs) Prepare(_ context.Context, req contract.EnvRequest) (contract.Ac
 	}
 	return contract.Activation{Key: "env", Env: map[string]string{"VIRTUAL_ENV": "/env"}}, nil
 }
-func (fakeEnvs) Ready(contract.Inventory) []string    { return []string{"env"} }
-func (fakeEnvs) Release(...string)                    {}
-func (fakeEnvs) RecoverBuilds(context.Context) error  { return nil }
-func (fakeEnvs) HoldRecovered(...string) func()       { return func() {} }
-func (fakeEnvs) PruneRetired(context.Context) error   { return nil }
-func (fakeEnvs) Entries() []contract.CacheEntry       { return nil }
-func (fakeEnvs) Remove(context.Context, string) error { return nil }
-func (fakeSweeper) Register(contract.Evictable)       {}
+func (fakeEnvs) Ready(contract.Inventory) []string                 { return []string{"env"} }
+func (fakeEnvs) Release(...string)                                 {}
+func (fakeEnvs) RecoverBuilds(context.Context) error               { return nil }
+func (fakeEnvs) HoldRecovered(*contract.Custody, ...string) func() { return func() {} }
+func (fakeEnvs) PruneRetired(context.Context) error                { return nil }
+func (fakeEnvs) Entries() []contract.CacheEntry                    { return nil }
+func (fakeEnvs) Remove(context.Context, string) error              { return nil }
+func (fakeSweeper) Register(contract.Evictable)                    {}
 func (fakeSweeper) Need(context.Context, string, uint64) (contract.DiskReservation, error) {
 	return fakeDiskReservation{}, nil
 }

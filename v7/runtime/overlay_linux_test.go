@@ -341,7 +341,7 @@ while true; do sleep 0.05; done
 			s.Env["IMAGE"] = image
 			view := &contract.EnvironmentOverlay{Image: image, Root: filepath.Join(s.Dirs.Scratch, "environment-view")}
 			s.EnvOverlay = view
-			r := New(Config{}).(*Runner)
+			r := New(Config{Slice: testSlice()}).(*Runner)
 			probe := contract.EnvironmentOverlay{Image: image, Root: t.TempDir()}
 			requireOverlay(t, r, &probe, "", s.Isolation)
 			probe.Close()
@@ -390,12 +390,25 @@ while true; do sleep 0.05; done
 				if err := syscall.Kill(custody.Leader, syscall.SIGKILL); err != nil {
 					t.Fatal(err)
 				}
-				if e := waitExitOf(t, proc, 10*time.Second); !lostExit(e) {
+				if testSlice() == "" {
+					waitFor(t, "missing supervisor drain", func() bool {
+						return proc.(*process).CustodyIssue() == contract.CustodySupervisorLost
+					})
+					select {
+					case <-proc.Done():
+						t.Fatal("released a lost supervisor without a drain receipt")
+					default:
+					}
+				} else if e := waitExitOf(t, proc, 10*time.Second); !lostExit(e) {
 					t.Fatalf("crashed supervisor exit: %+v", e)
 				}
 			}
-			if !r.Exited(custody) || r.OverlayViewsIdle(s.Dirs.Root) != nil {
-				t.Fatal("the stopped attempt retained runtime custody or its overlay lease")
+			// Closing the mount lease proves the view is idle. It cannot
+			// account for a detached process outside the view.
+			waitFor(t, "overlay lease released", func() bool { return r.OverlayViewsIdle(s.Dirs.Root) == nil })
+			wantExit := stop == "cancel" || testSlice() != ""
+			if r.Exited(custody) != wantExit {
+				t.Fatalf("process custody after %s: want exit proof %t", stop, wantExit)
 			}
 			h := r.host.(linuxHost)
 			args := appendOverlayCaps([]string{"--die-with-parent", "--unshare-user", "--dev-bind", "/", "/", "--ro-bind", image, image})

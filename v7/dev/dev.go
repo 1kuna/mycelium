@@ -37,6 +37,7 @@ import (
 	"mycelium/v7/files"
 	"mycelium/v7/install"
 	"mycelium/v7/probe"
+	"mycelium/v7/runtime"
 )
 
 // Options is one dev session's queue and workers.
@@ -241,18 +242,11 @@ func runChild(ctx context.Context, args []string, queue, token, joining string, 
 		}
 	}
 	cmd.WaitDelay = time.Second // bound inherited pipes after a killed helper
-	if err := cmd.Start(); err != nil {
+	err := runtime.RunProcessGroup(ctx, cmd)
+	if cmd.Process == nil {
 		return 127, err
 	}
-	defer syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // descendants die with the session
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	var err error
-	select {
-	case err = <-done:
-	case <-ctx.Done():
-		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		<-done
+	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 		return 130, nil
 	}
 	var exited *exec.ExitError
