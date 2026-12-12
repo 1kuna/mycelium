@@ -279,7 +279,7 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 	var last contract.WaitState
 	_, err := waitJobs(ctx, c, []string{id}, func(w contract.WaitState, changed bool) error {
 		last = w
-		if changed {
+		if changed && w.State != contract.StateFailed {
 			fmt.Fprintln(s.err, waitLine(w))
 		}
 		return drainLogs(ctx, c, w.ID, &cursor, func(l contract.Log) error {
@@ -291,6 +291,9 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 		return detached(id, project, key)
 	}
 	if err != nil {
+		if last.State == contract.StateFailed {
+			return fail(exitInfra, "%s\n%s", waitLine(last), err)
+		}
 		if strict || last.ID != "" {
 			return fail(exitInfra, "%s", err)
 		}
@@ -299,9 +302,9 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 	if last.State != contract.StateSucceeded {
 		j, err := c.Job(ctx, last.ID, "")
 		if err != nil {
-			return fail(exitInfra, "%s", err)
+			return fail(exitInfra, "%s\n%s", waitLine(last), err)
 		}
-		return fail(commandExit(j), "%s %s", j.ID, statusLine(j))
+		return fail(commandExit(j), "%s %s", j.ID, clauses(". ", statusLine(j), jobGuidance(j, time.Now())))
 	}
 	if out == "" {
 		return nil

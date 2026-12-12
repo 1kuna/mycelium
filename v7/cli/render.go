@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"mycelium/v7/contract"
 )
@@ -64,7 +65,33 @@ func statusLine(j contract.Job) string {
 }
 
 func waitLine(s contract.WaitState) string {
-	return s.ID + " " + statusLine(contract.Job{ID: s.ID, State: s.State, Reason: s.Reason, VariantAdvice: s.VariantAdvice})
+	line := s.ID + " " + statusLine(contract.Job{ID: s.ID, State: s.State, Reason: s.Reason, VariantAdvice: s.VariantAdvice})
+	owner, _ := contract.ReasonOwner(s.Reason)
+	if s.State == contract.StatePaused || s.State == contract.StateQueued && owner != "" && owner != contract.OwnerMycelium {
+		line += ". Check myce status " + s.ID + " for the hold and next action"
+	}
+	return line
+}
+
+// Delay reports need the time of this read and the number of actual starts.
+// An attempt can be granted and refused before the command starts.
+func jobGuidance(j contract.Job, observed time.Time) string {
+	switch j.State {
+	case contract.StateFailed:
+		return "next: " + j.FailureAction()
+	case contract.StatePaused, contract.StateQueued:
+		line := fmt.Sprintf("observed %s · starts %d", observed.Format(time.RFC3339), j.Starts)
+		if h := j.Hold; h != nil {
+			if h.Owner != "" {
+				line += " · owner " + string(h.Owner)
+			}
+			if j.State == contract.StatePaused && h.Kind == contract.ReasonNeedsYou && j.Attempt > 0 && j.Spec.Logs != "none" {
+				line += " · inspect myce logs " + j.ID + " before resuming"
+			}
+		}
+		return line
+	}
+	return ""
 }
 
 func printPortability(out io.Writer, p *contract.JobPortability) error {
