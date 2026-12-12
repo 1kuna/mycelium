@@ -147,6 +147,9 @@ func (l *Leader) Checkin(ctx context.Context, request contract.Checkin) (contrac
 		q.contactMu.Unlock()
 		q.publishCheckin(c, arrived, changed, &reply)
 	})
+	if errors.Is(err, store.ErrOperationConflict) {
+		return contract.CheckinReply{}, apiErr(409, contract.CodeMachineSessionConflict, "stale or conflicting worker round")
+	}
 	if err != nil {
 		return contract.CheckinReply{}, err
 	}

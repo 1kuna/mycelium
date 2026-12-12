@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"mycelium/v7/contract"
@@ -143,6 +144,11 @@ func (l *Leader) write(ctx context.Context, priority shared.Priority, op store.O
 // commit publishes volatile inputs alongside the installed rows, even
 // when the caller cancelled after proposal or only a receipt changed.
 func (l *Leader) commit(ctx context.Context, priority shared.Priority, op store.Operation, decide func(decision) ([]byte, error), publish func()) (shared.Reply, error) {
+	// An ordinary operation must never occupy a worker's receipt slot,
+	// including before the machine first joins.
+	if op.Round == 0 && strings.HasPrefix(op.ID, checkinPrefix) {
+		return shared.Reply{}, fieldErr(contract.CodeRequestInvalid, "operation_id", "checkin/ is reserved for worker rounds")
+	}
 	var pending *txn
 	return l.driver.Write(ctx, l.term, priority, op, func(tx *store.Tx) ([]byte, error) {
 		l.q.mu.Lock()
@@ -158,6 +164,7 @@ func (l *Leader) commit(ctx context.Context, priority shared.Priority, op store.
 			if err != nil || staged == nil {
 				return err
 			}
+			staged.preparing = nil
 			pending = staged
 			return staged.persist(tx)
 		}

@@ -482,18 +482,16 @@ func (w *txn) job(id string) *store.Job {
 	if j, ok := w.jobs[id]; ok {
 		return j
 	}
-	j := w.q.jobs[id]
-	if j == nil {
-		// A failed job can still own a stopping attempt. Its final
-		// release settles usage against the retained row.
-		if w.preparing != nil {
-			var err error
-			j, err = w.preparing.Job(id)
-			if err != nil {
-				w.lookupErr = err
-			}
-		} else {
-			j = w.q.storedJob(id)
+	// A failed job can still own a stopping attempt. Its final release
+	// settles usage against the retained row in this decision's snapshot.
+	var j *store.Job
+	if w.preparing == nil {
+		j = w.q.lookup(id)
+	} else if j = w.q.jobs[id]; j == nil {
+		var err error
+		j, err = w.preparing.Job(id)
+		if err != nil {
+			w.lookupErr = err
 		}
 	}
 	if j == nil {

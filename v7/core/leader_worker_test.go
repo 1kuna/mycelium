@@ -38,7 +38,11 @@ func (v *voters) rejectCheckin(l *Leader, c contract.Checkin) {
 	v.t.Helper()
 	before := l.applied
 	got, err := drive(v, func() (contract.CheckinReply, error) { return l.Checkin(v.t.Context(), c) })
-	if err == nil || got.Binding != nil || len(got.Directives) != 0 || before != l.applied {
+	want := contract.CodeMachineSessionConflict
+	if c.Round == 0 {
+		want = contract.CodeRequestInvalid
+	}
+	if code(err) != want || got.Binding != nil || len(got.Directives) != 0 || before != l.applied {
 		v.t.Fatalf("accepted stale or conflicting inventory from %s round %d: %+v, %v", c.Session, c.Round, got, err)
 	}
 }
@@ -156,7 +160,16 @@ func TestLeaderCheckinSuccession(t *testing.T) {
 		l := v.open(e.cfg)
 		v.rejectCheckin(l, workerRound(0))
 		first := workerRound(8)
+		collide := func() {
+			ctx := WithOperationID(t.Context(), checkinPrefix+first.Machine)
+			_, err := drive(v, func() (bool, error) { return false, l.SetSetting(ctx, "key", []byte("true")) })
+			if code(err) != contract.CodeRequestInvalid {
+				t.Fatalf("ordinary write claimed worker receipt ID: %v", err)
+			}
+		}
+		collide()
 		v.checkin(l, first, false)
+		collide()
 		next := workerRound(1)
 		next.PreviousSession, next.Session = first.Session, "second"
 		v.checkin(l, next, false)
@@ -248,6 +261,36 @@ func TestLeaderCheckinRetainedRelease(t *testing.T) {
 		if err != nil || got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" ||
 			l.q.attempts[store.AttemptID(start.Ref)] != nil || len(l.q.obs) != 1 {
 			t.Fatalf("release lost terminal job or observation: %+v %v", got, err)
+		}
+	})
+}
+
+func TestLeaderCheckinDeletionReceipt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t)
+		c := workerRound(1)
+		s := spec("private")
+		s.WorkerData = contract.WorkerDataEphemeral
+		e.submit(s)
+		ref := e.start(c.Machine, c.Session)
+		if err := e.complete(c.Machine, c.Session, ref, true, contract.OutcomeAccepted, nil); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		v := newVoters(t, e)
+		l := v.open(e.cfg)
+		c.Attempts = []contract.AttemptReport{{
+			Ref: ref, Phase: contract.PhaseReleased, PrivateData: true,
+			Deletion: &contract.DeletionReceipt{Machine: c.Machine, Verified: true, At: t0,
+				Removed: []string{"attempt_tree", "custody_payload"}},
+		}}
+		got := v.checkin(l, c, false)
+		if !slices.Equal(got.DeletionAcks, []contract.AttemptRef{ref}) {
+			t.Fatalf("missing deletion acknowledgement: %+v", got)
+		}
+		l = v.failover(e.cfg)
+		if replay := v.checkin(l, c, true); !slices.Equal(replay.DeletionAcks, got.DeletionAcks) {
+			t.Fatalf("lost committed deletion acknowledgement: %+v", replay)
 		}
 	})
 }
