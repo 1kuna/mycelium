@@ -432,12 +432,21 @@ trial rates. Recheck `io.max`. Persist a validated configuration with
 `set-property` without `--runtime`. Leave the worker's existing attempt
 cgroups and running processes in place throughout.
 
-Verify with one controlled attempt and concurrent cold-tier copying.
-Require SQLite syncs at or below about 100 ms, zero check-in deadlines
-missed across the fleet, and measured progress from the attempt and
-copy loop. A bandwidth limit only regulates attributed block I/O.
-Buffered writeback, device flushes and other queue loads still need to
-fit the observed latency budget.
+Before adding trial traffic, obtain a clean passive baseline with SQLite
+syncs at or below 100 ms and zero missed fleet check-ins. Keep production
+grants held. Use a private scratch queue with one worker and only the
+approved attempt submitted, and verify that fence before enabling the
+writer. Verify at least ten minutes of overlap between the attempt and
+cold-tier copying, with at least 300 SQLite sync samples, zero missed
+fleet check-ins, and measured progress from the attempt and copy loop.
+
+Before starting, exercise a host-local abort with the queue API
+unavailable. Use a local stop marker that the bounded scratch writer
+checks between writes, and the scratch queue's `file-store.pause` marker
+to interrupt demotion. Trigger both at the first sync over 100 ms or
+the first missed check-in. A bandwidth limit only regulates attributed
+block I/O. Buffered writeback, device flushes and other queue loads
+still need to fit the observed latency budget.
 
 ### Configure a v7 queue cold tier
 
@@ -463,7 +472,20 @@ Set `nas_copy_bytes_per_second` in the same file to pace background NAS
 copies. One budget covers cold-tier preparation, checkpoint mirroring and
 legacy upload recovery together. The queue reads it at startup. An omitted
 or zero value leaves copying unpaced. The limit is on application bytes
-issued in small chunks. Use the device measurements below to choose it.
+issued in small chunks. Use the
+[shared disk measurements](#share-a-queue-hosts-disk-with-a-worker)
+to choose it.
+
+Stage a candidate separately and validate it with the release binary
+before installing it and before any queue restart or release approval:
+
+```sh
+RELEASE_MYCE queue check-file-store --db "$queue_db" --candidate "$candidate"
+```
+
+Use the same candidate bytes for the installation. The preflight uses
+startup validation and needs neither the database nor access to the
+share. Mount and storage verification still follow below.
 
 For SMB, the queue host's CIFS client must send SMB FLUSH and the storage
 server must honor it. The supported setup uses Samba `strict sync = yes`,

@@ -8,8 +8,11 @@ if [[ $# != 3 || ! $1 =~ ^[0-9]+:[0-9]+$ || ! $2 =~ ^[1-9][0-9]*$ || ! $3 =~ ^[1
 fi
 
 control_group() {
-  systemctl --user is-active --quiet "$1" &&
-    systemctl --user show --property=ControlGroup --value "$1"
+  if ! systemctl --user is-active --quiet "$1"; then
+    echo "required user unit is inactive or unavailable: $1" >&2
+    return 1
+  fi
+  systemctl --user show --property=ControlGroup --value "$1"
 }
 
 worker=$(control_group myce-worker.service)

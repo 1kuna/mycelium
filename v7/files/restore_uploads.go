@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"mycelium/v7/localfs"
 )
@@ -25,6 +26,24 @@ func (c *ColdTier) RestoreUploads() error {
 	restored, err := exists(filepath.Join(c.hot.root, uploadsRestored))
 	c.restoring.Store(!restored)
 	return err
+}
+
+// Keep recovery independent of a long or stalled demotion. Retry when an
+// individual demotion frees space, or on the usual maintenance cadence.
+func (c *ColdTier) runUploadRestoration(ctx context.Context) {
+	for ctx.Err() == nil {
+		err := c.restoreUploads(ctx)
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		log.Printf("queue: upload restoration deferred: %v", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.reclaimed:
+		case <-c.clock.After(time.Minute):
+		}
+	}
 }
 
 func (c *ColdTier) restoreUploads(ctx context.Context) error {

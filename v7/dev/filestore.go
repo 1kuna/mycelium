@@ -22,11 +22,18 @@ type FileStoreConfig struct {
 }
 
 func ReadFileStoreConfig(db string) (FileStoreConfig, error) {
-	var cfg FileStoreConfig
-	data, err := os.ReadFile(filepath.Join(filepath.Dir(db), contract.FileStoreConfigName))
+	cfg, err := ReadFileStoreCandidate(db, filepath.Join(filepath.Dir(db), contract.FileStoreConfigName))
 	if errors.Is(err, os.ErrNotExist) {
-		return cfg, nil
+		err = nil
 	}
+	return cfg, err
+}
+
+// ReadFileStoreCandidate validates a staged configuration against the
+// destination database path without opening the database or the share.
+func ReadFileStoreCandidate(db, candidate string) (FileStoreConfig, error) {
+	var cfg FileStoreConfig
+	data, err := os.ReadFile(candidate)
 	if err != nil {
 		return cfg, err
 	}
