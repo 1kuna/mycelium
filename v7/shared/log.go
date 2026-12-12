@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strconv"
 
+	"mycelium/v7/store"
+
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
 	_ "modernc.org/sqlite"
@@ -19,13 +21,8 @@ import (
 // must find the original identity and hard state, never bootstrap new votes.
 const Genesis = 1
 
-type Identity struct {
-	Cluster string
-	Member  uint64
-}
-
-func (id Identity) validate(conf pb.ConfState) error {
-	if id.Cluster == "" || len(conf.Voters) != 3 || len(conf.VotersOutgoing)+len(conf.LearnersNext) != 0 || conf.AutoLeave {
+func validateConfig(id store.ReplicaID, conf pb.ConfState) error {
+	if !id.Valid() || len(conf.Voters) != 3 || len(conf.VotersOutgoing)+len(conf.LearnersNext) != 0 || conf.AutoLeave {
 		return errors.New("shared: invalid initial configuration")
 	}
 	seen := make(map[uint64]bool)
@@ -63,8 +60,8 @@ func openDB(path string) (*sql.DB, error) {
 
 // Bootstrap creates one new member's log. All members must be provisioned
 // from the same manifest. A partial creation cannot be mistaken for a join.
-func Bootstrap(path string, id Identity, conf pb.ConfState) error {
-	if err := id.validate(conf); err != nil {
+func Bootstrap(path string, id store.ReplicaID, conf pb.ConfState) error {
+	if err := validateConfig(id, conf); err != nil {
 		return err
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
@@ -84,7 +81,8 @@ func Bootstrap(path string, id Identity, conf pb.ConfState) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`CREATE TABLE member(cluster TEXT, id TEXT, config BLOB, hard BLOB);
+	if _, err := tx.Exec(`CREATE TABLE member(cluster TEXT NOT NULL, id TEXT NOT NULL,
+		generation TEXT NOT NULL, manifest BLOB NOT NULL, sealed_seq INTEGER NOT NULL, config BLOB, hard BLOB);
 		CREATE TABLE entries(idx INTEGER PRIMARY KEY CHECK(idx>1), term INTEGER NOT NULL CHECK(term>0), data BLOB)`); err != nil {
 		return err
 	}
@@ -96,7 +94,8 @@ func Bootstrap(path string, id Identity, conf pb.ConfState) error {
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec("INSERT INTO member VALUES(?,?,?,?)", id.Cluster, strconv.FormatUint(id.Member, 10), config, hard); err != nil {
+	if _, err := tx.Exec("INSERT INTO member VALUES(?,?,?,?,?,?,?)", id.Cluster,
+		strconv.FormatUint(id.Member, 10), id.Generation, id.Manifest[:], id.SealedSeq, config, hard); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -111,7 +110,7 @@ type logStore struct {
 	last uint64
 }
 
-func openLog(path string, id Identity) (*logStore, error) {
+func openLog(path string, id store.ReplicaID) (*logStore, error) {
 	db, err := openDB(path)
 	if err != nil {
 		return nil, err
@@ -124,19 +123,17 @@ func openLog(path string, id Identity) (*logStore, error) {
 	return s, nil
 }
 
-func (s *logStore) load(id Identity) error {
-	var stored Identity
+func (s *logStore) load(id store.ReplicaID) error {
 	var config, hard []byte
-	if err := s.db.QueryRow("SELECT cluster,id,config,hard FROM member").Scan(&stored.Cluster, &stored.Member, &config, &hard); err != nil {
-		return err
-	}
-	if stored != id {
-		return errors.New("shared: mismatched cluster or member identity")
+	if err := s.db.QueryRow(`SELECT config,hard FROM member
+		WHERE cluster=? AND id=? AND generation=? AND manifest=? AND sealed_seq=?`,
+		id.Cluster, strconv.FormatUint(id.Member, 10), id.Generation, id.Manifest[:], id.SealedSeq).Scan(&config, &hard); err != nil {
+		return fmt.Errorf("shared: cannot recover matching bootstrap identity: %w", err)
 	}
 	if err := s.conf.Unmarshal(config); err != nil {
 		return err
 	}
-	if err := id.validate(s.conf); err != nil {
+	if err := validateConfig(id, s.conf); err != nil {
 		return err
 	}
 	if err := s.hard.Unmarshal(hard); err != nil {

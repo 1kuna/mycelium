@@ -21,7 +21,7 @@ type Transport interface {
 }
 
 type Config struct {
-	Identity
+	store.ReplicaID
 	Clock contract.Clock
 	Transport
 	LocalTimeout, CommitTimeout time.Duration
@@ -65,7 +65,7 @@ func OpenQueue(path, queuePath string, cfg Config) (*Node, error) {
 	if cfg.Applied != 0 || cfg.Apply != nil {
 		return nil, errors.New("shared: queue supplies its own state machine")
 	}
-	db, pos, err := store.OpenReplica(queuePath, cfg.Cluster, cfg.Member, cfg.Clock)
+	db, pos, err := store.OpenReplica(queuePath, cfg.ReplicaID, cfg.Clock)
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +84,7 @@ func openNode(path string, cfg Config, appliedTerm uint64) (*Node, error) {
 	if cfg.Apply == nil || cfg.Clock == nil || cfg.Transport == nil || cfg.LocalTimeout <= 0 || cfg.CommitTimeout <= 0 {
 		return nil, errors.New("shared: incomplete member configuration")
 	}
-	log, err := openLog(path, cfg.Identity)
+	log, err := openLog(path, cfg.ReplicaID)
 	if err != nil {
 		return nil, err
 	}

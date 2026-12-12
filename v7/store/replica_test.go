@@ -1,6 +1,7 @@
 package store
 
 import (
+	"crypto/sha256"
 	"database/sql/driver"
 	"errors"
 	"os"
@@ -12,6 +13,10 @@ import (
 
 	"modernc.org/sqlite"
 )
+
+func replicaID() ReplicaID {
+	return ReplicaID{Cluster: "group", Member: 1, Generation: "first", Manifest: sha256.Sum256([]byte("manifest"))}
+}
 
 func replicaSeed(t *testing.T) string {
 	t.Helper()
@@ -35,10 +40,22 @@ func TestReplicaFenceAndOrdering(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stale.Close()
-	if BindReplica(path, "group", 1, 1) == nil {
+	wrong := replicaID()
+	wrong.Generation = ""
+	if BindReplica(path, wrong) == nil {
+		t.Fatal("bound seed without a generation")
+	}
+	wrong = replicaID()
+	wrong.Manifest = [sha256.Size]byte{}
+	if BindReplica(path, wrong) == nil {
+		t.Fatal("bound seed without a manifest")
+	}
+	wrong = replicaID()
+	wrong.SealedSeq++
+	if BindReplica(path, wrong) == nil {
 		t.Fatal("accepted wrong seed sequence")
 	}
-	if err := BindReplica(path, "group", 1, 0); err != nil {
+	if err := BindReplica(path, replicaID()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := OpenSeed(path); err == nil {
@@ -47,13 +64,20 @@ func TestReplicaFenceAndOrdering(t *testing.T) {
 	if _, err := Open(path, clock); err == nil {
 		t.Fatal("opened a standalone writer")
 	}
-	if _, _, err := OpenReplica(path, "other", 1, clock); err == nil {
+	if _, _, err := OpenReplica(path, wrong, clock); err == nil {
+		t.Fatal("reopened with another sealed sequence")
+	}
+	wrong = replicaID()
+	wrong.Cluster = "other"
+	if _, _, err := OpenReplica(path, wrong, clock); err == nil {
 		t.Fatal("reused member across clusters")
 	}
-	if _, _, err := OpenReplica(path, "group", 2, clock); err == nil {
+	wrong = replicaID()
+	wrong.Member++
+	if _, _, err := OpenReplica(path, wrong, clock); err == nil {
 		t.Fatal("reused another member's copy")
 	}
-	d, pos, err := OpenReplica(path, "group", 1, clock)
+	d, pos, err := OpenReplica(path, replicaID(), clock)
 	if err != nil || pos != (Position{1, 1}) {
 		t.Fatalf("opened at %+v: %v", pos, err)
 	}
@@ -100,7 +124,7 @@ func TestReplicaProcessCrash(t *testing.T) {
 			os.Exit(crash)
 			return nil, nil
 		})
-		d, _, err := OpenReplica(os.Getenv("MYCE_TEST_APPLY_DB"), "group", 1, clock)
+		d, _, err := OpenReplica(os.Getenv("MYCE_TEST_APPLY_DB"), replicaID(), clock)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -116,12 +140,12 @@ func TestReplicaProcessCrash(t *testing.T) {
 		t.Fatalf("missed crash boundary: %v", err)
 	}
 	path := replicaSeed(t)
-	if err := BindReplica(path, "group", 1, 0); err != nil {
+	if err := BindReplica(path, replicaID()); err != nil {
 		t.Fatal(err)
 	}
 	for want, point := range []string{"before", "after"} {
 		runCrashChild(t, t.Name(), crash, "MYCE_TEST_APPLY_CRASH="+point, "MYCE_TEST_APPLY_DB="+path)
-		d, pos, err := OpenReplica(path, "group", 1, clock)
+		d, pos, err := OpenReplica(path, replicaID(), clock)
 		if err != nil {
 			t.Fatal(err)
 		}

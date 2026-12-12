@@ -93,6 +93,11 @@ func TestBlockedVoter(t *testing.T) {
 
 func queueCluster(t *testing.T) *network {
 	t.Helper()
+	return seedCluster(t, testReplicaID(1))
+}
+
+func seedCluster(t *testing.T, bootstrap store.ReplicaID) *network {
+	t.Helper()
 	source, err := store.Open(filepath.Join(t.TempDir(), "source.db"), contract.NewFakeClock(time.Unix(900, 0)))
 	if err != nil {
 		t.Fatal(err)
@@ -104,7 +109,7 @@ func queueCluster(t *testing.T) *network {
 	if err := source.StartJournal(); err != nil {
 		t.Fatal(err)
 	}
-	return newNetwork(t, source)
+	return newNetwork(t, source, bootstrap)
 }
 
 func TestRestartReplaysOnlyCommittedSuffix(t *testing.T) {
@@ -203,6 +208,51 @@ func checkQueueCopy(t *testing.T, n *Node, op store.Operation) {
 	}
 }
 
+func TestQueueRejectsForeignBootstrap(t *testing.T) {
+	original := queueCluster(t)
+	original.campaign()
+	local := original.peers[2]
+	position := local.node.applied
+	term := local.node.appliedTerm
+	original.stop(2)
+	for _, field := range []string{"generation", "manifest"} {
+		t.Run(field, func(t *testing.T) {
+			id := local.id
+			if field == "generation" {
+				id.Generation = "second"
+			} else {
+				id.Manifest[0] ^= 1
+			}
+			other := seedCluster(t, id)
+			other.campaign()
+			foreign := other.peers[2]
+			if foreign.node.applied != position || foreign.node.appliedTerm != term || position <= Genesis {
+				t.Fatal("bootstrap swap requires matching applied positions after election")
+			}
+			boot := foreign.node.boot
+			other.stop(2)
+			// Match the configured identity to each file in turn. Both
+			// persistent bindings must independently reject the swap.
+			for _, expected := range []store.ReplicaID{local.id, foreign.id} {
+				cfg := Config{ReplicaID: expected, Clock: other.clock, Transport: &link{2, other, make(chan struct{})},
+					LocalTimeout: time.Second, CommitTimeout: time.Second}
+				if n, err := OpenQueue(foreign.path, local.queuePath, cfg); err == nil {
+					n.Close()
+					t.Fatalf("accepted foreign %s", field)
+				}
+			}
+			other.start(2)
+			if foreign.node.boot != boot+1 || foreign.node.applied != position {
+				t.Fatal("rejected swap started a boot or prevented a matching reseed")
+			}
+		})
+	}
+	original.start(2)
+	if local.node.applied != position || local.node.appliedTerm != term {
+		t.Fatal("original member failed to restart at its committed position")
+	}
+}
+
 func TestQueueRejectsMismatchedLog(t *testing.T) {
 	m := queueCluster(t)
 	m.campaign()
@@ -231,7 +281,7 @@ func TestQueueRejectsMismatchedLog(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		cfg := Config{Identity: r.id, Clock: m.clock, Transport: &link{id, m, make(chan struct{})},
+		cfg := Config{ReplicaID: r.id, Clock: m.clock, Transport: &link{id, m, make(chan struct{})},
 			LocalTimeout: time.Second, CommitTimeout: time.Second}
 		if other, err := OpenQueue(path, r.queuePath, cfg); err == nil {
 			other.Close()
@@ -243,7 +293,7 @@ func TestQueueRejectsMismatchedLog(t *testing.T) {
 
 func TestPersistReplacesSuffixAtomically(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "raft.db")
-	id := Identity{"test", 1}
+	id := testReplicaID(1)
 	conf := pb.ConfState{Voters: []uint64{1, 2, 3}}
 	if err := Bootstrap(path, id, conf); err != nil {
 		t.Fatal(err)
@@ -251,7 +301,7 @@ func TestPersistReplacesSuffixAtomically(t *testing.T) {
 	if Bootstrap(path, id, conf) == nil {
 		t.Fatal("bootstrapped over existing state")
 	}
-	if _, err := openLog(path, Identity{"test", 2}); err == nil {
+	if _, err := openLog(path, testReplicaID(2)); err == nil {
 		t.Fatal("reused another member's vote")
 	}
 	log, err := openLog(path, id)
