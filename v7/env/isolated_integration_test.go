@@ -327,6 +327,39 @@ func (p refusedBuildProbe) Start(_ context.Context, spec contract.ProcessSpec) (
 	return nil, errors.New("fixture sandbox launch denied")
 }
 
+type probeAdmission struct {
+	sweeper
+	writes []contract.DiskWrite
+}
+
+func (s *probeAdmission) Reserve(ctx context.Context, writes ...contract.DiskWrite) (contract.DiskReservation, error) {
+	s.writes = append(s.writes, writes...)
+	if len(s.writes) == 2 {
+		return nil, &contract.CauseError{
+			Cause: contract.Cause{Operation: "disk", Class: "storage_full", Code: contract.CauseDiskHeadroom},
+			Err:   files.ErrNoRoom,
+		}
+	}
+	return s.sweeper.Reserve(ctx, writes...)
+}
+
+func TestIsolatedBuildProbePreservesInstallerReservationRefusal(t *testing.T) {
+	fixturePinnedUV(t, "#!/bin/sh\necho uv\n")
+	sweep := &probeAdmission{}
+	c := NewWithProjectWheels(t.TempDir(), sweep, refusedBuildProbe{t: t}, nil).(*Cache)
+	err := c.probeBuildVolume(t.Context())
+	if len(sweep.writes) != 2 || !sweep.writes[0].NoEvict || !sweep.writes[1].NoEvict ||
+		!strings.Contains(sweep.writes[1].Path, "/tools/uv-") {
+		t.Fatalf("expected probe and installer reservations, got %+v, err %v", sweep.writes, err)
+	}
+	if cause := preparationHeadroom(err); !errors.Is(err, files.ErrNoRoom) || cause == nil || cause.Code != contract.CauseDiskHeadroom {
+		t.Fatalf("installer reservation classified as %+v, err %v", cause, err)
+	}
+	if _, err := c.project.isolatedUV(t.Context(), true); err != nil {
+		t.Fatalf("installer after pressure cleared: %v", err)
+	}
+}
+
 func TestIsolatedBuildStatusRejectsSandboxLaunchFailure(t *testing.T) {
 	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\necho 'uv fixture'\n")

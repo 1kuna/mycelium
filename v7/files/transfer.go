@@ -353,7 +353,7 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if !retryable(err) {
+		if _, local := CauseOf(err); local || !retryable(err) {
 			return err
 		}
 		if got {
@@ -384,7 +384,7 @@ func (t *transfer) fetch(ctx context.Context, p *pace, endpoint string, ref cont
 	}
 	if offset == ref.SizeBytes {
 		// A previous write can reach full length before Sync fails.
-		return false, t.syncPart(f)
+		return false, t.syncDownload(f)
 	}
 	headers := map[string]string{}
 	if offset > 0 {
@@ -413,9 +413,21 @@ func (t *transfer) fetch(ctx context.Context, p *pace, endpoint string, ref cont
 	}
 	n, err := io.Copy(f, io.LimitReader(res.Body, ref.SizeBytes-offset))
 	if err == nil {
-		err = t.syncPart(f)
+		err = t.syncDownload(f)
 	}
 	return n > 0, err
+}
+
+// Retry writeback once on the same descriptor. Persistent disk failures
+// must reach staging so it can release the cache lock and disk reservation.
+func (t *transfer) syncDownload(f *os.File) error {
+	if err := t.syncPart(f); err == nil {
+		return nil
+	}
+	if err := t.syncPart(f); err != nil {
+		return fail("input_staging", "io_error", "", err)
+	}
+	return nil
 }
 
 func verifyPart(path string, ref contract.FileRef) error {

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"mycelium/v7/contract"
@@ -243,24 +244,85 @@ func TestFullDownloadRetriesFailedSyncBeforePublishing(t *testing.T) {
 	if err := q.store.Put(t.Context(), bytes.NewReader(data), ref); err != nil {
 		t.Fatal(err)
 	}
-	dest := filepath.Join(t.TempDir(), "blob")
-	tr := NewTransfer(q.srv.URL, "secret-token", q.srv.Client()).(*transfer)
-	syncs := 0
-	tr.syncPart = func(f *os.File) error {
-		if _, err := os.Stat(dest); !errors.Is(err, os.ErrNotExist) {
-			t.Fatal("published before sync")
-		}
-		syncs++
-		if syncs == 1 {
-			return errors.New("writeback failed")
-		}
-		return f.Sync()
+	for _, name := range []string{"fresh", "full partial"} {
+		t.Run(name, func(t *testing.T) {
+			dest := filepath.Join(t.TempDir(), "blob")
+			if name == "full partial" {
+				if err := os.WriteFile(dest+".myce-part", data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tr := q.t.(*transfer)
+			syncs := 0
+			tr.syncPart = func(f *os.File) error {
+				if _, err := os.Stat(dest); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("published before sync")
+				}
+				syncs++
+				if syncs == 1 {
+					return errors.New("writeback failed")
+				}
+				return f.Sync()
+			}
+			if err := tr.Get(t.Context(), ref, dest); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(dest); err != nil || !bytes.Equal(got, data) || syncs != 2 {
+				t.Fatalf("published %d bytes after %d sync attempts: %v", len(got), syncs, err)
+			}
+		})
 	}
-	if err := tr.Get(t.Context(), ref, dest); err != nil {
+}
+
+func TestInputDownloadReleasesStagingAfterPersistentSyncFailure(t *testing.T) {
+	q := newQueueSide(t)
+	data := pattern(4096)
+	ref := refOf(data)
+	if err := q.store.Put(t.Context(), bytes.NewReader(data), ref); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := os.ReadFile(dest); err != nil || !bytes.Equal(got, data) || syncs != 2 {
-		t.Fatalf("published %d bytes after %d sync attempts: %v", len(got), syncs, err)
+	for _, tc := range []struct {
+		err         error
+		class, code string
+	}{
+		{syscall.EIO, "io_error", ""},
+		{syscall.ENOSPC, "host", contract.CauseDiskHeadroom},
+	} {
+		t.Run(tc.class, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			syncs := 0
+			q.t.(*transfer).syncPart = func(*os.File) error {
+				syncs++
+				if syncs > 2 {
+					cancel() // bound a regression in the transport retry loop
+				}
+				return tc.err
+			}
+			sweep := NewSweeper().(*sweeper)
+			sweep.disk = func(string) (uint64, uint64, error) { return 40*gib + 12*mib, 1000 * gib, nil }
+			s := NewStager(t.TempDir(), "", q.t, sweep)
+			work := t.TempDir()
+			_, err := s.Stage(ctx, contract.Launch{Inputs: contract.FileManifest{"input": ref}}, work)
+			cause, ok := CauseOf(err)
+			if syncs != 2 || !errors.Is(err, tc.err) || !ok || cause.Class != tc.class || cause.Code != tc.code {
+				t.Fatalf("after %d syncs: cause %+v, err %v", syncs, cause, err)
+			}
+			key := contract.FileKey(ref)
+			for _, path := range []string{filepath.Join(s.root, key), filepath.Join(work, "input")} {
+				if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("published unsynced input %s: %v", path, err)
+				}
+			}
+			lock := s.keyLock(key)
+			if !lock.TryLock() {
+				t.Fatal("download retained the cache lock")
+			}
+			lock.Unlock()
+			if err := CheckHeadroom(t.Context(), sweep, s.root, 12*mib); err != nil {
+				t.Fatalf("download retained its reservation: %v", err)
+			}
+		})
 	}
 }
 

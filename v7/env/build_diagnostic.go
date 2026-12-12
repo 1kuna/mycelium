@@ -38,6 +38,9 @@ func buildFailure(code, detail string, err error) *contract.CauseError {
 }
 
 func isolationSetupFailure(detail string, err error) *contract.CauseError {
+	if pressure := preparationHeadroom(err); pressure != nil {
+		return &contract.CauseError{Cause: *pressure, Err: err}
+	}
 	var exit *buildStepExit
 	if err != nil && !errors.As(err, &exit) {
 		log.Printf("worker: isolated build setup %s: %.1024q", detail, err.Error())
