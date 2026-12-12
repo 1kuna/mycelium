@@ -679,6 +679,28 @@ func TestCustodyLeaveForgetsStoppedMachineAfterReplacement(t *testing.T) {
 	if got := e.job(j.ID); got.State != contract.StateSucceeded || got.Losses != 0 || !custodyHeld(e, original) {
 		t.Fatalf("leave changed the result or dropped the reservation: state %s, losses %d, held %t", got.State, got.Losses, custodyHeld(e, original))
 	}
+
+	// The old machine returns, but crashes after the queue commits the
+	// rebind and before the worker saves s2. Its next process still names s1.
+	recovering := contract.AttemptReport{Ref: original, Phase: contract.PhaseRecovering}
+	custodyCheckin(e, "m1", "s2", "s1", recovering)
+	e.reopen()
+	reply := custodyCheckin(e, "m1", "s3", "s1", recovering)
+	if len(reply.Stale) != 0 || !custodyHeld(e, original) {
+		t.Fatalf("interrupted rebind lost custody: %+v", reply)
+	}
+	if err := e.complete("m1", "s3", original, true, "", nil); !errors.Is(err, contract.ErrStale) {
+		t.Fatalf("cleanup reactivated the original offer: %v", err)
+	}
+	release := contract.AttemptReport{Ref: original, Phase: contract.PhaseReleased}
+	reply = custodyCheckin(e, "m1", "s3", "", release)
+	if !slices.Equal(reply.ReleaseAcks, []contract.AttemptRef{original}) {
+		t.Fatalf("missing cleanup acknowledgement: %+v", reply)
+	}
+	e.reopen()
+	if got := e.job(j.ID); got.Attempt != next.Ref.Attempt || got.State != contract.StateSucceeded || custodyHeld(e, original) {
+		t.Fatalf("cleanup changed the result or stranded the reservation: attempt %d, state %s, held %t", got.Attempt, got.State, custodyHeld(e, original))
+	}
 }
 
 func TestSettledReleaseByLedger(t *testing.T) {
