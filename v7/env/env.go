@@ -840,7 +840,7 @@ func (c *Cache) settle(ctx context.Context, dir string, kill bool, logs io.Write
 	if p, err := c.run.Adopt(ctx, cust, logs, 0); err == nil && p != nil {
 		fmt.Fprintf(logs, "environment %s: waiting for the build step a previous worker started\n", short(filepath.Base(dir)))
 		if kill {
-			if err := stopBuildStep(ctx, p); err != nil {
+			if _, err := stopBuildStep(ctx, p, p.Done()); err != nil {
 				return err
 			}
 		} else {
@@ -917,25 +917,31 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 	}
 	var exit contract.Exit
 	var canceled error
+	done := p.Done()
 	select {
-	case exit = <-p.Done():
+	case exit = <-done:
 	case <-ctx.Done():
 		canceled = ctx.Err()
 		if spec.IsolatedBuild {
 			stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			if err := stopBuildStep(stopCtx, p); err != nil {
+			exit, err = stopBuildStep(stopCtx, p, done)
+			if err != nil {
 				return contract.AttemptReading{}, errors.Join(ctx.Err(), errBuildStepStillRunning)
 			}
 		} else {
 			_ = p.Kill()
-			<-p.Done()
+			<-done
 		}
 	}
 	if custody != "" {
 		_ = os.Remove(custody)
 	}
-	if canceled != nil {
+	if spec.IsolatedBuild {
+		canceled = ctx.Err()
+	}
+	// A recorded installer failure can arrive as the builder is yielding.
+	if canceled != nil && !completedInstallerFailure(exit) {
 		return contract.AttemptReading{}, canceled
 	}
 	reading, _ := p.Reading()
@@ -947,26 +953,36 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 
 var errBuildStepStillRunning = errors.New("isolated build did not stop before the cleanup deadline")
 
-func stopBuildStep(ctx context.Context, p contract.Process) error {
+func stopBuildStep(ctx context.Context, p contract.Process, done <-chan contract.Exit) (contract.Exit, error) {
 	killReturned := make(chan struct{})
 	go func() { _ = p.Kill(); close(killReturned) }()
 	// Do not release custody if the kill itself could still be in flight.
 	select {
 	case <-killReturned:
 	case <-ctx.Done():
-		return ctx.Err()
+		return contract.Exit{}, ctx.Err()
 	}
 	select {
-	case <-p.Done():
-		return nil
+	case exit := <-done:
+		return exit, nil
 	case <-ctx.Done():
-		return ctx.Err()
+		return contract.Exit{}, ctx.Err()
 	}
 }
 
 type buildStepExit struct{ exit contract.Exit }
 
 func (e *buildStepExit) Error() string { return fmt.Sprintf("exit %d", e.exit.Code) }
+
+func completedInstallerFailure(exit contract.Exit) bool {
+	return exit.Code != 0 && !exit.Signaled && !exit.OOM && exit.Cause == nil
+}
+
+// IsInstallerExit reports a failure recorded from the installer itself.
+func IsInstallerExit(err error) bool {
+	var exit *buildStepExit
+	return errors.As(err, &exit) && completedInstallerFailure(exit.exit)
+}
 
 // qualify runs the variant's check against its bundled baseline on exactly
 // req.Devices, unless a passed check already matches their fingerprints.

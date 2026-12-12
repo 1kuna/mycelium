@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 )
 
 // A failed package manager or a resource refusal must not loop at the
@@ -90,15 +91,19 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	w.preparation = nil
 	if cancellation := context.Cause(ctx); err != nil && !errors.Is(cancellation, context.Canceled) {
 		failure := causeOf(err, contract.CauseEnvironmentBuildFailed)
+		// Keep a completed failure when cancellation or cleanup races with it.
+		buildFailed := failure.Code == contract.CauseEnvironmentBuildFailed && failure.DetailCode != "" || env.IsInstallerExit(err)
+		pressureStoppedBuild := errors.Is(cancellation, errPreparationPressure) &&
+			(errors.Is(err, context.Canceled) || errors.Is(err, errPreparationPressure))
 		retry := w.clock.Now().Add(preparationRetry)
 		report := contract.EnvironmentPreparation{State: contract.EnvironmentFailed, RetryAt: &retry, PrepareID: p.id}
 		switch {
-		case errors.Is(cancellation, context.DeadlineExceeded):
+		case !buildFailed && errors.Is(cancellation, context.DeadlineExceeded):
 			report.Detail = "environment build exceeded its two-hour limit"
 			report.Cause = &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed, Reason: report.Detail}
 		case failure.LaunchFaultCode() != "":
 			report.Cause, report.Detail = failure, failure.Reason
-		case errors.Is(cancellation, errPreparationPressure) || errors.Is(err, syscall.ENOSPC) || failure.Class == "storage_full":
+		case !buildFailed && (pressureStoppedBuild || errors.Is(err, syscall.ENOSPC) || failure.Class == "storage_full"):
 			report.Detail = "waiting for host or disk headroom to retry the build"
 		case failure.Code == contract.CauseEnvironmentNotReady:
 			report.Detail = "waiting for the environment cache to become available"
@@ -176,8 +181,8 @@ func (w *worker) preparationRAM(s contract.Sample) uint64 {
 
 // checkPreparation yields only the builder when resources get tight.
 // The caller holds w.mu.
-func (w *worker) checkPreparation(s contract.Sample) {
-	if p := w.preparation; p != nil && (w.preparationRAM(s) == 0 || s.AtDiskFloor()) {
+func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
+	if p := w.preparation; p != nil && (hasRAM && w.preparationRAM(s) == 0 || s.AtDiskFloor()) {
 		p.cancel(errPreparationPressure)
 	}
 }

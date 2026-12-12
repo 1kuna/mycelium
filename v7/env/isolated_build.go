@@ -418,7 +418,7 @@ func (c *Cache) runIsolatedBuildStep(ctx context.Context, stage, work, uv string
 		Background: req.BackgroundRAM > 0, MemoryLimit: req.BackgroundRAM, Logs: &output,
 	}
 	reading, err := c.runStep(ctx, spec, filepath.Join(stage, stepFile))
-	if err == nil || ctx.Err() != nil {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return reading, err
 	}
 	return reading, isolatedInstallerFailure(err, output)
