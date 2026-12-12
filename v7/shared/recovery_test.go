@@ -106,9 +106,6 @@ func seedCluster(t *testing.T, bootstrap store.ReplicaID) *network {
 	if _, err := source.Write(func(tx *store.Tx) error { return tx.Put(store.Settings, "first", true) }); err != nil {
 		t.Fatal(err)
 	}
-	if err := source.StartJournal(); err != nil {
-		t.Fatal(err)
-	}
 	return newNetwork(t, source, bootstrap)
 }
 

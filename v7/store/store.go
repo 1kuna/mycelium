@@ -127,6 +127,9 @@ type DB struct {
 	wmu  sync.Mutex // serializes writes and publication
 	seq  uint64
 	subs []func(Commit)
+
+	migration sync.RWMutex // drains seed copies before ownership changes
+	owner     *Journal
 }
 
 // Open opens or creates the database at path.
@@ -212,7 +215,13 @@ func open(path string, clock contract.Clock, role databaseRole) (*DB, error) {
 }
 
 func (d *DB) Close() error {
-	return errors.Join(d.r.Close(), d.w.Close())
+	d.migration.Lock()
+	defer d.migration.Unlock()
+	err := errors.Join(d.r.Close(), d.w.Close())
+	if d.owner != nil {
+		err = errors.Join(err, d.owner.unlock())
+	}
+	return err
 }
 
 // Seq is the sequence number of the last commit.

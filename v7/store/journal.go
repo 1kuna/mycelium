@@ -6,6 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"slices"
+
+	"mycelium/v7/localfs"
 )
 
 // A seed may trail by this many committed source transactions. Bound the
@@ -37,19 +41,107 @@ func (d *DB) updateJournal(fn func(*sql.Tx) error) error {
 	return tx.Commit()
 }
 
-// StartJournal pins subsequent writes before the first online backup.
-// Repeating the call preserves the original boundary and all seed pins.
-func (d *DB) StartJournal() error {
-	return d.updateJournal(func(tx *sql.Tx) error {
+// Journal is the exclusive coordinator for one migration source. Only this
+// handle may start backups or move pins. Queue writes never take migration.
+type Journal struct {
+	db   *DB
+	lock *os.File
+}
+
+var errJournalOwner = errors.New("store: migration journal ownership conflict")
+
+// StartJournal loads the coordinator's durable inventory under exclusive
+// ownership, after the previous owner's copies have drained. A nil loader is
+// valid only with no pins to reconcile. Missing or expired copies must reseed.
+// The loader must not call back into migration operations.
+func (d *DB) StartJournal(load func() ([]string, error)) (*Journal, error) {
+	if d.role != standalone {
+		return nil, errSeed
+	}
+	if !d.migration.TryLock() {
+		return nil, errJournalOwner
+	}
+	defer d.migration.Unlock()
+	if d.owner != nil {
+		return nil, errJournalOwner
+	}
+	var path string
+	if err := d.w.QueryRow("SELECT file FROM pragma_database_list WHERE name='main'").Scan(&path); err != nil {
+		return nil, err
+	}
+	if path == "" {
+		return nil, errors.New("store: migration needs a file-backed source")
+	}
+	lock, err := os.OpenFile(path+".migration.lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if d.owner == nil {
+			lock.Close()
+		}
+	}()
+	if err := localfs.TryLock(lock); err != nil {
+		if localfs.LockBusy(err) {
+			return nil, errJournalOwner
+		}
+		return nil, err
+	}
+	pins, err := d.SeedPins()
+	if err != nil {
+		return nil, err
+	}
+	if len(pins) > 0 {
+		if load == nil {
+			return nil, errors.New("store: existing seeds require reconciliation")
+		}
+		saved, err := load()
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range pins {
+			if !slices.Contains(saved, id) {
+				if err := d.movePin(id, nil); err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return nil, err
+				}
+			}
+		}
+	}
+	if err := d.updateJournal(func(tx *sql.Tx) error {
 		_, err := tx.Exec("INSERT INTO migration_pins VALUES('',?) ON CONFLICT DO NOTHING", d.seq)
 		return err
-	})
+	}); err != nil {
+		return nil, err
+	}
+	d.owner = &Journal{db: d, lock: lock}
+	return d.owner, nil
+}
+
+// Close drains backups and hands off the source with its journal intact.
+func (j *Journal) Close() error {
+	j.db.migration.Lock()
+	defer j.db.migration.Unlock()
+	if j.db.owner != j {
+		return errJournalOwner
+	}
+	return j.unlock()
+}
+
+func (j *Journal) unlock() error {
+	j.db.owner = nil
+	return j.lock.Close()
 }
 
 // StopJournal ends an abandoned or sealed migration after its last seed
 // has been released or expired.
-func (d *DB) StopJournal() error {
-	return d.updateJournal(func(tx *sql.Tx) error {
+func (j *Journal) StopJournal() error {
+	d := j.db
+	d.migration.Lock()
+	defer d.migration.Unlock()
+	if d.owner != j {
+		return errJournalOwner
+	}
+	if err := d.updateJournal(func(tx *sql.Tx) error {
 		var active int
 		if err := tx.QueryRow("SELECT count(*) FROM migration_pins WHERE id<>''").Scan(&active); err != nil {
 			return err
@@ -59,7 +151,10 @@ func (d *DB) StopJournal() error {
 		}
 		_, err := tx.Exec("DELETE FROM migration_journal; DELETE FROM migration_pins")
 		return err
-	})
+	}); err != nil {
+		return err
+	}
+	return j.unlock()
 }
 
 func (d *DB) pinSeed(id string) error {
@@ -79,10 +174,7 @@ func (d *DB) pinSeed(id string) error {
 	})
 }
 
-// SeedPins recovers the source's durable list after a coordinator crash.
-// Before starting new backups, reconcile it with the saved copies and
-// release any pin whose backup never reached the coordinator's journal.
-// A late release can only affect the exact backup in this snapshot.
+// SeedPins lists durable source pins, including any backups still in flight.
 func (d *DB) SeedPins() ([]string, error) {
 	if d.role != standalone {
 		return nil, errSeed
@@ -105,13 +197,23 @@ func (d *DB) SeedPins() ([]string, error) {
 
 // AdvanceSeed records a verified durable apply point. Each independently
 // replaying copy needs its own backup pin. An expired copy must reseed.
-func (d *DB) AdvanceSeed(id string, applied uint64) error {
-	return d.movePin(id, &applied)
+func (j *Journal) AdvanceSeed(id string, applied uint64) error {
+	j.db.migration.RLock()
+	defer j.db.migration.RUnlock()
+	if j.db.owner != j {
+		return errJournalOwner
+	}
+	return j.db.movePin(id, &applied)
 }
 
 // ReleaseSeed retires a seed that will never again need this journal.
-func (d *DB) ReleaseSeed(id string) error {
-	return d.movePin(id, nil)
+func (j *Journal) ReleaseSeed(id string) error {
+	j.db.migration.Lock()
+	defer j.db.migration.Unlock()
+	if j.db.owner != j {
+		return errJournalOwner
+	}
+	return j.db.movePin(id, nil)
 }
 
 func (d *DB) movePin(id string, applied *uint64) error {
