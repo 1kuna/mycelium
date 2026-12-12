@@ -32,14 +32,14 @@ func resetDarwinUserDirs(uid uint32) error {
 	if err := checkDarwinJobServices(uid); err != nil {
 		return err
 	}
-	dirs, err := darwinAccountDirs(ctx, uid)
+	dir, err := darwinAccountDirectory(ctx, uid)
 	if err != nil {
 		return err
 	}
 	if err := bootoutDarwinJob(ctx, uid); err != nil {
 		return err
 	}
-	return rotateDarwinJob(uid, dirs)
+	return rotateDarwinJob(uid, dir)
 }
 
 func stopDarwinJobServices(uid uint32) error {
@@ -96,33 +96,34 @@ func bootoutDarwinJob(ctx context.Context, uid uint32) error {
 	}
 }
 
-func darwinAccountDirs(ctx context.Context, uid uint32) ([]string, error) {
+func darwinAccountDirectory(ctx context.Context, uid uint32) (string, error) {
 	u, err := darwinJobAccount(uid)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	locations := []struct{ setting, leaf string }{{"DARWIN_USER_DIR", "0"}, {"DARWIN_USER_TEMP_DIR", "T"}, {"DARWIN_USER_CACHE_DIR", "C"}}
-	var dirs []string
+	var parent string
 	for _, loc := range locations {
 		raw, err := darwinSudoContext(ctx, "#"+u.Uid, "/usr/bin/getconf", loc.setting).Output()
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 		dir := canonical(strings.TrimSpace(string(raw)))
-		if filepath.Base(dir) != loc.leaf {
-			return nil, errors.New("unexpected Darwin per-user directory")
+		if filepath.Base(dir) != loc.leaf || (parent != "" && filepath.Dir(dir) != parent) {
+			return "", errors.New("Darwin per-user directories do not share the expected parent")
 		}
 		if err := checkDarwinAccountDir(dir, uid); err != nil {
-			return nil, err
+			return "", err
 		}
-		dirs = append(dirs, dir)
+		parent = filepath.Dir(dir)
 	}
-	return dirs, nil
+	return parent, nil
 }
 
 func checkDarwinAccountDir(dir string, uid uint32) error {
 	rel, err := filepath.Rel(darwinUserFolders, dir)
-	if err != nil || !filepath.IsLocal(rel) || strings.Count(rel, "/") != 2 || canonical(dir) != dir {
+	depth := strings.Count(rel, "/")
+	if err != nil || !filepath.IsLocal(rel) || (depth != 1 && depth != 2) || canonical(dir) != dir {
 		return errors.New("unexpected Darwin per-user directory")
 	}
 	info, err := os.Lstat(dir)
@@ -136,84 +137,101 @@ func checkDarwinAccountDir(dir string, uid uint32) error {
 	return nil
 }
 
-func auditDarwinJobDirectories(uid, peer uint32, dirs []string) ([]darwinResidue, error) {
+// The UID owns the whole container, including siblings of 0, T, and C.
+// Anchor the audit and accounting at that container.
+func auditDarwinAccountContainer(dir string, uid uint32, probe func(darwinResidueProbe) error) ([]darwinResidue, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	info, err := root.Lstat(".")
+	if err != nil {
+		return nil, err
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	if !info.IsDir() || st.Uid != uid || info.Mode().Perm()&0022 != 0 || !darwinACLCannotGrant(dir, info) {
+		return nil, errors.New("cannot establish custody of the retired macOS per-user container")
+	}
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return nil, err
+	}
+	if err := auditDarwinPublicResidue(root, uid, dir, st, entries, true, probe); err != nil {
+		return nil, err
+	}
 	var residue []darwinResidue
-	for _, dir := range dirs {
-		if err := checkDarwinAccountDir(dir, uid); err != nil {
-			return nil, err
-		}
-		left, err := auditDarwinAccountDir(dir, uid, func(probe darwinResidueProbe) error {
-			return probeDarwinResidue(peer, probe)
-		})
-		if err != nil {
-			return nil, err
-		}
+	for _, entry := range entries {
+		left := darwinResidue{Parent: dir, Name: entry.Name(), Device: st.Dev, Inode: st.Ino}
+		left.Bytes, left.Unmeasured = darwinResidueBytes(root.FS(), left.Name)
 		residue = append(residue, left)
 	}
 	return residue, nil
 }
 
-// Use the directory handle for both the custody check and the audit. T and C
-// must themselves bar access by other accounts. The public 0 directory can
-// hold both ordinary files and objects protected by macOS data-vault policy.
-func auditDarwinAccountDir(dir string, uid uint32, probe func(darwinResidueProbe) error) (darwinResidue, error) {
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return darwinResidue{}, err
-	}
-	defer root.Close()
-	info, err := root.Lstat(".")
-	if err != nil {
-		return darwinResidue{}, err
-	}
-	st := info.Sys().(*syscall.Stat_t)
-	if !info.IsDir() || st.Uid != uid || info.Mode().Perm()&0022 != 0 || !darwinACLCannotGrant(dir, info) {
-		return darwinResidue{}, errors.New("cannot establish custody of the retired macOS per-user directory")
-	}
-	if info.Mode().Perm()&0077 != 0 {
-		if filepath.Base(dir) != "0" {
-			return darwinResidue{}, errors.New("retired macOS temp or cache directory is accessible to another UID")
-		}
-		if err := auditDarwinPublicResidue(root, uid, dir, st, probe); err != nil {
-			return darwinResidue{}, err
-		}
-	}
-	left := darwinResidue{Parent: dir, Name: ".", Device: st.Dev, Inode: st.Ino}
-	left.Bytes, left.Unmeasured = darwinResidueBytes(root.FS(), left.Name)
-	return left, nil
-}
-
 type darwinResidueTree interface {
 	FS() fs.FS
 	Lstat(string) (os.FileInfo, error)
+	OpenRoot(string) (*os.Root, error)
 }
 
-func auditDarwinPublicResidue(root darwinResidueTree, uid uint32, dir string, st *syscall.Stat_t, probe func(darwinResidueProbe) error) error {
-	entries, err := fs.ReadDir(root.FS(), ".")
-	if err != nil {
-		return err
-	}
+func auditDarwinPublicResidue(root darwinResidueTree, uid uint32, dir string, st *syscall.Stat_t, entries []fs.DirEntry, container bool, probe func(darwinResidueProbe) error) error {
 	request := darwinResidueProbe{Parent: dir, Device: st.Dev, Inode: st.Ino}
 	for _, entry := range entries {
 		name := entry.Name()
 		info, err := root.Lstat(name)
-		if errors.Is(err, syscall.EPERM) {
+		privateCache := container && (name == "T" || name == "C")
+		if !privateCache && errors.Is(err, syscall.EPERM) {
 			request.Names = append(request.Names, name)
 			continue
 		}
 		if err != nil {
 			return err
 		}
+		path := filepath.Join(dir, name)
 		owner := info.Sys().(*syscall.Stat_t).Uid
+		mode := info.Mode().Perm()
+		if privateCache && (!info.IsDir() || owner != uid || mode&0077 != 0) {
+			return errors.New("retired macOS temp or cache directory is accessible to another UID")
+		}
 		if (owner != uid && owner != 0) || (!info.IsDir() && !info.Mode().IsRegular()) ||
-			info.Mode().Perm()&0077 != 0 || !darwinACLCannotGrant(filepath.Join(dir, name), info) {
+			mode&0022 != 0 || !darwinACLCannotGrant(path, info) {
 			return errors.New("retired macOS per-user data may be accessible to another UID")
+		}
+		if mode&0077 == 0 {
+			continue
+		}
+		if !info.IsDir() {
+			return errors.New("retired macOS per-user data may be accessible to another UID")
+		}
+		if err := auditDarwinSearchableChild(root, name, path, uid, info, probe); err != nil {
+			return err
 		}
 	}
 	if len(request.Names) != 0 {
 		return probe(request)
 	}
 	return nil
+}
+
+func auditDarwinSearchableChild(parent darwinResidueTree, name, path string, uid uint32, expected os.FileInfo, probe func(darwinResidueProbe) error) error {
+	root, err := parent.OpenRoot(name)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	info, err := root.Lstat(".")
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(info, expected) || info.Mode() != expected.Mode() || !darwinACLCannotGrant(path, info) {
+		return errors.New("retired macOS per-user subtree changed during audit")
+	}
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return err
+	}
+	return auditDarwinPublicResidue(root, uid, path, info.Sys().(*syscall.Stat_t), entries, false, probe)
 }
 
 type darwinResidueProbe struct {

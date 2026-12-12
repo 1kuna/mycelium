@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -137,6 +138,109 @@ esac
         self.assertEqual(status.call_count, len(reads))
         self.assertTrue(receipt["all_converged"])
         self.assertEqual([m["version"] for m in receipt["machines"]], ["new", "new"])
+
+
+class MacJobPoolInstallTests(unittest.TestCase):
+    def test_first_install_publishes_never_leased_accounts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script, release, support, env = self.install_fixture(Path(tmp))
+            command = ["bash", script, release, "worker", "1"]
+            first = subprocess.run(command, env=env, text=True, capture_output=True)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            uid = (Path(tmp) / "uid").read_text()
+            self.assertEqual((support / "job-pool").read_text(), uid + "\n")
+            self.assertEqual((support / "job-helper").read_bytes(), release.read_bytes())
+            self.assertTrue((support / "job-leases").is_dir())
+            repeat = subprocess.run(command, env=env, text=True, capture_output=True)
+            self.assertEqual(repeat.returncode, 0, repeat.stderr)
+            self.assertEqual((support / "job-pool").read_text(), uid + "\n")
+
+    def test_install_refuses_to_recreate_a_missing_roster_with_lease_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script, release, support, env = self.install_fixture(Path(tmp))
+            (support / "job-leases").mkdir(parents=True)
+            (support / "job-leases" / "1073741824.lock").touch()
+            installed = subprocess.run(["bash", script, release, "worker", "1"], env=env, text=True, capture_output=True)
+            self.assertNotEqual(installed.returncode, 0)
+            self.assertIn("restore the roster", installed.stderr)
+            self.assertFalse((Path(tmp) / "uid").exists())
+            self.assertFalse((support / "job-pool").exists())
+
+    def install_fixture(self, root):
+        source = Path(__file__).resolve().parent.parent / "deploy/macos-job-pool.sh"
+        support = root / "support"
+        tools = root / "tools"
+        tools.mkdir()
+        (root / "at").mkdir()
+        (root / "at" / "jobs").mkdir()
+        tool = tools / "tool"
+        tool.write_text(f"#!{sys.executable}\n" + '''
+import os
+import shutil
+import sys
+from pathlib import Path
+
+name = Path(sys.argv[0]).name
+args = sys.argv[1:]
+uid = Path(os.environ["MYCE_INSTALL_FIXTURE"]) / "uid"
+if name == "uname":
+    print("Darwin")
+elif name == "dscl":
+    key = args[-1]
+    if key == "PrimaryGroupID":
+        print("PrimaryGroupID: 250")
+    elif key == "UniqueID":
+        if not uid.exists():
+            sys.exit(1)
+        print("UniqueID:", uid.read_text())
+    elif key == "NFSHomeDirectory":
+        print("NFSHomeDirectory: /var/empty")
+    elif key == "UserShell":
+        print("UserShell: /usr/bin/false")
+    elif key == "AuthenticationAuthority":
+        print("No such key: AuthenticationAuthority")
+    else:
+        sys.exit(2)
+elif name == "dsimport":
+    uid.write_text(Path(args[0]).read_text().splitlines()[1].split(":")[2])
+elif name == "id":
+    if args[-1] == "worker":
+        print("501")
+    elif args[0] == "-u":
+        print(uid.read_text())
+    else:
+        print({"-un": "_myce_job_slot_1", "-g": "250", "-Gn": "_mycelium_jobs"}[args[0]])
+elif name == "install":
+    dst = Path(args[-1])
+    if "-d" in args:
+        dst.mkdir(parents=True, exist_ok=True)
+    else:
+        shutil.copyfile(args[-2], dst)
+    dst.chmod(int(args[args.index("-m")+1], 8))
+elif name == "find" and args[0] != "-x":
+    for entry in Path(args[0]).iterdir():
+        print(entry)
+        break
+''')
+        tool.chmod(0o700)
+        script = source.read_text()
+        for path in ("/usr/bin/codesign", "/usr/bin/id", "/usr/bin/dscl", "/usr/bin/dsimport",
+                     "/usr/bin/find", "/usr/bin/install", "/usr/sbin/chown", "/usr/sbin/dseditgroup"):
+            shim = tools / Path(path).name
+            shim.symlink_to(tool)
+            script = script.replace(path, shlex.quote(str(shim)))
+        (tools / "uname").symlink_to(tool)
+        script = (script.replace('"$EUID"', '"0"')
+                  .replace("'/Library/Application Support/Mycelium'", shlex.quote(str(support)))
+                  .replace("/private/var/tmp/myce-job-import.", str(root / "import."))
+                  .replace("/var/at/", str(root / "at") + "/"))
+        fixture = root / "install.sh"
+        fixture.write_text(script)
+        release = root / "myce"
+        release.write_text('#!/bin/sh\necho "first roster must not run retirement" >&2\nexit 77\n')
+        release.chmod(0o700)
+        env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"], MYCE_INSTALL_FIXTURE=str(root))
+        return fixture, release, support, env
 
 
 if __name__ == "__main__":

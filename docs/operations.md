@@ -373,10 +373,11 @@ quarantined. The worker can still collect the attempt's retained outputs.
 
 The helper gives each released slot a fresh locked UID. Its read-only audit
 requires the old temp and cache directories to restrict traversal to their
-owner. In the searchable per-user directory, every surviving entry must be
-owner-only or pass a kernel access check under the replacement UID and job
-group. The slot stays quarantined when the helper cannot establish isolation.
-macOS owns per-user directory reclamation.
+owner. The audit follows searchable directories throughout the per-user
+container and checks surviving files, including siblings of the standard
+temp and cache roots. Each file must be private or pass a kernel access
+check under the replacement UID and job group. The slot stays quarantined
+when the helper cannot establish isolation. macOS owns reclamation.
 
 Keep the root-owned `job-retirements` ledger with the roster across upgrades
 and restore them together. Retired UIDs stay reserved. Machine inventory

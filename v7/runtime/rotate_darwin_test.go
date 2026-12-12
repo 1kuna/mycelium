@@ -3,6 +3,7 @@ package runtime
 import (
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -217,8 +218,12 @@ func TestDarwinRetirementAuditsPublicPerUserData(t *testing.T) {
 				t.Fatal(err)
 			}
 			st := info.Sys().(*syscall.Stat_t)
+			entries, err := fs.ReadDir(root.FS(), ".")
+			if err != nil {
+				t.Fatal(err)
+			}
 			probes := 0
-			err = auditDarwinPublicResidue(darwinOpaqueTree{root, tc.file, tc.rootOpaque}, st.Uid, parent, st, func(request darwinResidueProbe) error {
+			err = auditDarwinPublicResidue(darwinOpaqueTree{root, tc.file, tc.rootOpaque}, st.Uid, parent, st, entries, false, func(request darwinResidueProbe) error {
 				probes++
 				if request.Parent != parent || request.Inode != st.Ino || request.Device != st.Dev || !slices.Equal(request.Names, []string{tc.file}) {
 					t.Fatalf("peer audit lost the pinned directory or audited the wrong entry: %+v", request)
@@ -236,7 +241,8 @@ func TestDarwinRetirementAuditsPublicPerUserData(t *testing.T) {
 }
 
 func TestDarwinRetirementAuditsPrivateCacheWithoutClearingIt(t *testing.T) {
-	cache := filepath.Join(darwinTestRoot(t), "T")
+	parent := darwinTestRoot(t)
+	cache := filepath.Join(parent, "T")
 	if err := os.Mkdir(cache, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -248,8 +254,8 @@ func TestDarwinRetirementAuditsPrivateCacheWithoutClearingIt(t *testing.T) {
 		t.Fatal("the peer audit was invoked beneath an owner-only cache")
 		return nil
 	}
-	left, err := auditDarwinAccountDir(cache, uint32(os.Getuid()), probe)
-	if err != nil || left.Bytes == 0 || left.Name != "." {
+	left, err := auditDarwinAccountContainer(parent, uint32(os.Getuid()), probe)
+	if err != nil || len(left) != 1 || left[0].Bytes == 0 || left[0].Name != "T" {
 		t.Fatalf("private cache was not accounted for: %+v %v", left, err)
 	}
 	if got, err := os.ReadFile(fixture); err != nil || string(got) != "old data" {
@@ -258,7 +264,7 @@ func TestDarwinRetirementAuditsPrivateCacheWithoutClearingIt(t *testing.T) {
 	if err := darwinChmodACL(cache, false, "+a", "everyone allow search"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := auditDarwinAccountDir(cache, uint32(os.Getuid()), probe); err == nil {
+	if _, err := auditDarwinAccountContainer(parent, uint32(os.Getuid()), probe); err == nil {
 		t.Fatal("accepted an owner-only temp directory whose ACL grants search")
 	}
 	if err := darwinChmodACL(cache, false, "-N"); err != nil {
@@ -267,8 +273,54 @@ func TestDarwinRetirementAuditsPrivateCacheWithoutClearingIt(t *testing.T) {
 	if err := os.Chmod(cache, 0755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := auditDarwinAccountDir(cache, uint32(os.Getuid()), probe); err == nil {
+	if _, err := auditDarwinAccountContainer(parent, uint32(os.Getuid()), probe); err == nil {
 		t.Fatal("accepted a peer-searchable temp directory")
+	}
+}
+
+func TestDarwinRetirementAuditsAndAccountsForContainerSiblings(t *testing.T) {
+	parent := darwinTestRoot(t)
+	if err := os.Chmod(parent, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"0", "T", "C", "X"} {
+		mode := os.FileMode(0755)
+		if name == "T" || name == "C" {
+			mode = 0700
+		}
+		if err := os.Mkdir(filepath.Join(parent, name), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	probe := func(darwinResidueProbe) error {
+		t.Fatal("ordinary filesystem data called for an opaque-entry probe")
+		return nil
+	}
+	private := filepath.Join(parent, "X", "private.txt")
+	if err := os.WriteFile(private, []byte("kept"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	left, err := auditDarwinAccountContainer(parent, uint32(os.Getuid()), probe)
+	if err != nil || !slices.ContainsFunc(left, func(dir darwinResidue) bool { return dir.Name == "X" && dir.Bytes > 0 }) {
+		t.Fatalf("verified sibling data was omitted from accounting: %+v %v", left, err)
+	}
+	for _, dir := range []string{parent, filepath.Join(parent, "X")} {
+		path := filepath.Join(dir, "visible.txt")
+		if err := os.WriteFile(path, []byte("prior job data"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := auditDarwinAccountContainer(parent, uint32(os.Getuid()), probe); err == nil {
+			t.Fatal("accepted peer-readable residue in the per-user container")
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != "prior job data" {
+			t.Fatalf("failed audit changed old data: %q %v", data, err)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

@@ -69,13 +69,17 @@ func (ledger *darwinRotationLedger) status() contract.DarwinJobRetirement {
 		for _, residue := range account.Residue {
 			status.KnownBytes += residue.Bytes
 			status.Unmeasured += residue.Unmeasured
-			switch filepath.Base(residue.Parent) {
-			case "0":
-				status.UnmeasuredByClass.UserDir += residue.Unmeasured
+			class := filepath.Base(residue.Parent)
+			if relative, err := filepath.Rel(darwinUserFolders, residue.Parent); err == nil && strings.Count(relative, "/") == 1 {
+				class = residue.Name
+			}
+			switch class {
 			case "T":
 				status.UnmeasuredByClass.Temp += residue.Unmeasured
 			case "C":
 				status.UnmeasuredByClass.Cache += residue.Unmeasured
+			default:
+				status.UnmeasuredByClass.UserDir += residue.Unmeasured
 			}
 		}
 	}
@@ -172,7 +176,7 @@ func (ledger *darwinRotationLedger) finishPublishedReplacement() error {
 	return ledger.recordPublishedReplacement()
 }
 
-func rotateDarwinJob(uid uint32, dirs []string) error {
+func rotateDarwinJob(uid uint32, dir string) error {
 	return withDarwinRotation(func(ledger *darwinRotationLedger) error {
 		roster, err := readDarwinRoster(darwinRoster)
 		if err != nil || !slices.Contains(roster, uid) {
@@ -204,7 +208,12 @@ func rotateDarwinJob(uid uint32, dirs []string) error {
 		if err != nil {
 			return err
 		}
-		residue, err := auditDarwinJobDirectories(uid, next, dirs)
+		if err := checkDarwinAccountDir(dir, uid); err != nil {
+			return err
+		}
+		residue, err := auditDarwinAccountContainer(dir, uid, func(probe darwinResidueProbe) error {
+			return probeDarwinResidue(next, probe)
+		})
 		if err != nil {
 			return err
 		}
