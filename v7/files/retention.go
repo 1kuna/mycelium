@@ -69,11 +69,12 @@ func Sweep(ctx context.Context, q contract.Queue, b contract.Blobs, retention ti
 // holds no lock any other work takes while it waits on the NAS, and says
 // in status when it stops making progress or keeps failing.
 type Mirror struct {
-	b     contract.Blobs
-	root  string
-	clock contract.Clock
-	pass  sync.Mutex       // one pass at a time; held across NAS I/O
-	done  map[string]int64 // job -> generation known mirrored; under pass
+	b      contract.Blobs
+	root   string
+	clock  contract.Clock
+	budget *NASCopyBudget
+	pass   sync.Mutex       // one pass at a time; held across NAS I/O
+	done   map[string]int64 // job -> generation known mirrored; under pass
 
 	mu       sync.Mutex // the health below; never held across NAS I/O
 	running  bool       // a pass is under way
@@ -92,8 +93,8 @@ const mirrorStuckAfter = time.Minute
 const mirrorRetry = time.Minute
 
 // NewMirror mirrors into nasRoot.
-func NewMirror(b contract.Blobs, nasRoot string, clock contract.Clock) *Mirror {
-	return &Mirror{b: b, root: nasRoot, clock: clock, done: map[string]int64{}}
+func NewMirror(b contract.Blobs, nasRoot string, clock contract.Clock, budget *NASCopyBudget) *Mirror {
+	return &Mirror{b: b, root: nasRoot, clock: clock, budget: budget, done: map[string]int64{}}
 }
 
 // Run mirrors at start, after each committed job change, and mirrorRetry
@@ -244,7 +245,7 @@ func (m *Mirror) mirror(ctx context.Context, dir, job string, cp contract.FileCh
 		if err != nil {
 			return err
 		}
-		err = copyVerified(progressReader{r, m.moved}, dest, ref)
+		err = copyVerified(progressReader{m.budget.reader(ctx, r), m.moved}, dest, ref)
 		r.Close()
 		if err != nil {
 			return err

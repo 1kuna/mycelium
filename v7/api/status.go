@@ -83,15 +83,15 @@ func rankState(s contract.JobState) int {
 // reasonOf is the job's one reason: the plan's for waiting jobs, the job's
 // own hold for paused and needs_you (set by core).
 func reasonOf(v contract.View, j contract.Job) (text, next string, owner contract.Owner) {
-	if r, ok := v.Plan.Reasons[j.ID]; ok && j.Hold == nil {
-		return reasonText(r), r.Next, r.Owner
-	}
 	if h := j.Hold; h != nil {
 		text = cmp.Or(h.Reason, h.Kind)
 		if h.Scope != "" {
 			text += " on " + h.Scope
 		}
 		return text, h.Next, h.Owner
+	}
+	if r := v.Plan.PlacementReason(j.ID); r != nil {
+		return reasonText(*r), r.Next, r.Owner
 	}
 	return j.Reason, "", ""
 }

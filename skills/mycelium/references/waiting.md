@@ -77,7 +77,7 @@ what happened in words.
   When no machine can hold that, it waits as `cant_run_anywhere`; shrink the
   working set. Card memory never triggers a stop; an allocation past a card
   fails inside your program.
-- **Refused launch:** `myce logs JOB_ID` shows the build output, then
+- **Refused launch:** With logging enabled, `myce logs JOB_ID` shows the build output, then
   `mycelium: launch refused (CODE): ERROR`. A device, tool, storage or
   generic build failure is the machine's: the job runs again elsewhere with no
   waiting period. A missing or invalid save (`checkpoint_floor_missing`),

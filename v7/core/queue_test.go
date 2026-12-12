@@ -273,6 +273,8 @@ func TestPauseResumeRevision(t *testing.T) {
 
 func TestYieldPausesAfterExactRelease(t *testing.T) {
 	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
 	s := spec("train")
 	s.Resumable, s.CheckpointPolicy = true, "local_files"
 	j := e.submit(s)
@@ -288,8 +290,19 @@ func TestYieldPausesAfterExactRelease(t *testing.T) {
 	if err := e.complete("m1", "s1", r, false, contract.OutcomePlanned, nil); err != nil {
 		t.Fatal(err)
 	}
-	if got := e.job(j.ID); got.State != contract.StatePaused || got.Losses != 0 {
-		t.Fatalf("%s losses=%d", got.State, got.Losses)
+	e.tick() // publish a plan that includes the pause
+	paused := e.job(j.ID)
+	if paused.State != contract.StatePaused || paused.Losses != 0 || paused.Hold == nil || paused.Hold.Detail != "owner" {
+		t.Fatalf("after yield: %+v", paused)
+	}
+	resumed, err := e.q.Resume(e.ctx, j.ID, contract.ResumeJobRequest{IfRevision: paused.PauseRevision})
+	if err != nil || resumed.State != contract.StateQueued || resumed.Hold != nil || resumed.Reason != "" {
+		t.Fatalf("before the next plan: %+v %v", resumed, err)
+	}
+	next := e.start("m1", "s1")
+	got := e.job(j.ID)
+	if got.State != contract.StateRunning || next.Attempt != r.Attempt+1 || got.Hold != nil || got.Pause != nil || got.Reason != "" {
+		t.Fatalf("after the next grant: %+v", got)
 	}
 }
 
