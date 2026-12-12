@@ -7,13 +7,18 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"mycelium/v7/api"
+	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	buildenv "mycelium/v7/env"
 	"mycelium/v7/plan"
@@ -80,7 +85,71 @@ func TestCancelKeyBeforeSubmitReservesIt(t *testing.T) {
 	}
 }
 
-func TestInvalidSubmissionNeverRebindsOrCancels(t *testing.T) {
+func TestKeyedReplayRetriesUnavailableBinding(t *testing.T) {
+	e := newEnv(t)
+	s := spec("echo")
+	s.SubmissionKey = "lost-reply"
+	first := e.submit(s) // committed, but the submitter lost this reply
+	opts := api.Options{Token: "fixture"}
+	old := api.Handler(e.q, e.blobs, opts)
+	e.reopen()
+	current := api.Handler(e.q, e.blobs, opts)
+	// The first replay hits the old queue after its read pool closed.
+	// The client must recover against the new queue with the original key.
+	var posts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && posts.Add(1) == 1 {
+			reply := httptest.NewRecorder()
+			old.ServeHTTP(reply, r)
+			if reply.Code != http.StatusServiceUnavailable || reply.Header().Get("X-Myce-Error-Code") != "submission_unavailable" {
+				t.Errorf("unavailable binding returned %d %s", reply.Code, reply.Body)
+			}
+			w.WriteHeader(reply.Code)
+			_, _ = reply.Body.WriteTo(w)
+			return
+		}
+		current.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	c, err := client.New(client.Config{Queue: srv.URL, Token: opts.Token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayed, err := c.Submit(t.Context(), s, "")
+	if err != nil || replayed.ID != first.ID || posts.Load() != 2 {
+		t.Fatalf("replayed %q, want %q after two posts, got %d: %v", replayed.ID, first.ID, posts.Load(), err)
+	}
+	e.reopen()
+	if err := e.q.db.Read(func(tx *store.Tx) error {
+		n, err := tx.Count(store.Jobs, "")
+		if err == nil && n != 1 {
+			t.Errorf("replay left %d durable jobs", n)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if again := e.submit(s); again.ID != first.ID {
+		t.Fatalf("reopen rebound the key to %s", again.ID)
+	}
+}
+
+func TestInvalidSubmissionNeverRebinds(t *testing.T) {
+	checkInvalidSubmission(t, func(e *env, s contract.Spec) error {
+		_, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s})
+		return err
+	})
+}
+
+func TestCancelKeyNeverReservesAnUnreadableBinding(t *testing.T) {
+	checkInvalidSubmission(t, func(e *env, s contract.Spec) error {
+		_, err := e.q.CancelKey(e.ctx, s.Project, s.SubmissionKey)
+		return err
+	})
+}
+
+func checkInvalidSubmission(t *testing.T, request func(*env, contract.Spec) error) {
+	t.Helper()
 	e := newEnv(t)
 	s := spec("echo")
 	s.SubmissionKey = "key"
@@ -104,12 +173,10 @@ func TestInvalidSubmissionNeverRebindsOrCancels(t *testing.T) {
 			}
 			e.reopen()
 			seq := e.q.db.Seq()
-			if j, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s}); err == nil {
-				t.Fatalf("replayed invalid binding as %s (%s)", j.ID, j.State)
+			if err := request(e, s); err == nil {
+				t.Error("accepted an invalid binding")
 			}
-			if c, err := e.q.CancelKey(e.ctx, s.Project, s.SubmissionKey); err == nil {
-				t.Fatalf("cancelled invalid binding: %+v", c)
-			}
+			e.reopen()
 			if e.q.db.Seq() != seq || e.job(original.ID).State != contract.StateQueued || e.job(other.ID).State != contract.StateQueued {
 				t.Fatal("invalid binding changed durable queue state")
 			}

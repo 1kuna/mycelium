@@ -236,28 +236,26 @@ func (q *Queue) submission(project, key string) (*store.Submission, *store.Job, 
 	err := q.db.Read(func(tx *store.Tx) error {
 		var err error
 		s, err = tx.Submission(project, key)
-		if err != nil || s == nil {
+		if err != nil || s == nil || s.Job == "" {
 			return err
-		}
-		if s.Project != project || s.Key != key || s.Job == "" && s.CancelledAt == nil {
-			return errors.New("invalid submission binding")
-		}
-		if s.Job == "" {
-			return nil
 		}
 		j = q.jobs[s.Job]
 		if j == nil {
 			j, err = tx.Job(s.Job)
-			if err != nil {
-				return err
-			}
 		}
-		if j == nil || j.ID != s.Job || j.Spec.Project != project || j.Spec.SubmissionKey != key {
-			return errors.New("submission binding does not match its job")
-		}
-		return nil
+		return err
 	})
-	return s, j, err
+	switch {
+	case err != nil:
+		return nil, nil, apiErr(503, "submission_unavailable", "the queue could not read the submission; retry with the same key")
+	case s == nil:
+		return nil, nil, nil
+	case s.Project != project || s.Key != key || s.Job == "" && s.CancelledAt == nil:
+		return nil, nil, errors.New("invalid submission binding")
+	case s.Job != "" && (j == nil || j.ID != s.Job || j.Spec.Project != project || j.Spec.SubmissionKey != key):
+		return nil, nil, errors.New("submission binding does not match its job")
+	}
+	return s, j, nil
 }
 
 // resolveExtension binds `extension: name@version` to its registered digest.
