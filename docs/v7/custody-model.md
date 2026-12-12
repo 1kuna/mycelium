@@ -57,9 +57,10 @@ the save first. Both endpoints check the exact job, attempt, machine and
 session before and after verifying files.
 
 A stop withdraws an unsent grant. No start was offered, so an original
-that proves custody can still return. A maintenance stop recorded on an
-expired offer survives recovery and takes the normal move path with a full
-save grace on return. Once a replacement has been offered, the old grant
+that proves custody can still return. Before an expired offer settles,
+maintenance and leave can still order a planned stop. It spends no retry
+and gets the normal save grace on return. Leave waits for non-saving work
+unless requested with `--now`. Once a replacement has been offered, the old grant
 remains fenced and any surviving tree goes through cleanup, with
 cooperative SIGTERM for XPU.
 

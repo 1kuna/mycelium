@@ -277,7 +277,8 @@ func (q *Queue) Leave(ctx context.Context, machine string, now bool) (bool, erro
 	}
 	var waiting bool
 	err := q.tx(func(w *txn) error {
-		waiting = q.leave(w, machine, now)
+		w.machine(machine).Leaving = true
+		waiting = q.stopMachine(w, machine, "", contract.StopLeave, now)
 		return nil
 	})
 	return waiting, err
@@ -297,22 +298,26 @@ func (q *Queue) departed(machine string) bool {
 	return true
 }
 
-func (q *Queue) leave(w *txn, machine string, now bool) bool {
-	w.machine(machine).Leaving = true
+// Leave and maintenance both cover expired offers until settlement. A
+// returning worker must see the stop, and a move spends no loss or retry.
+func (q *Queue) stopMachine(w *txn, machine, device string, cause contract.StopCause, now bool) bool {
 	waiting := false
 	for id, a := range q.attempts {
-		if a.Machine != machine || !a.Executable() || a.Stop != nil {
+		if a.Machine != machine || a.EndedAt != nil || a.Stop != nil {
 			continue
 		}
-		j := q.jobs[a.Ref.Job]
+		if device != "" && !slices.Contains(a.Devices, device) {
+			continue
+		}
+		j := w.jobOr(a.Ref.Job)
 		if j == nil {
 			continue
 		}
-		if !j.Spec.Resumable && !now {
+		if !now && !j.Spec.Resumable {
 			waiting = true
 			continue
 		}
-		q.stop(w, w.attempt(id), contract.StopLeave)
+		q.stop(w, w.attempt(id), cause)
 	}
 	return waiting
 }
@@ -362,13 +367,8 @@ func (q *Queue) SetHostOff(ctx context.Context, r contract.HostOff) (contract.Ho
 			m.DevicesOff = off
 		}
 		w.kick = true
-		if !r.Off || !r.Stop {
-			return nil
-		}
-		for id, a := range q.attempts {
-			if a.Machine == r.Machine && a.EndedAt == nil && a.Stop == nil && (r.Device == "" || containsString(a.Devices, r.Device)) {
-				q.stop(w, w.attempt(id), contract.StopOff)
-			}
+		if r.Off && r.Stop {
+			q.stopMachine(w, r.Machine, r.Device, contract.StopOff, true)
 		}
 		return nil
 	})
@@ -401,13 +401,4 @@ func (q *Queue) hostState(id string) contract.HostState {
 	fresh := !m.lastSeen.IsZero() && now.Sub(m.lastSeen) <= m.allowance()
 	s.Quiescent = fresh && len(s.Running) == 0 && m.reported == 0
 	return s
-}
-
-func containsString(list []string, s string) bool {
-	for _, x := range list {
-		if x == s {
-			return true
-		}
-	}
-	return false
 }
