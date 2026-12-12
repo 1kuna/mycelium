@@ -109,8 +109,11 @@ For ad-hoc tests, use
 ## Main CI and release gates
 
 [`main-quick`](../.github/workflows/main-quick.yml) builds each push to
-`main`, runs vet and race-enabled v7 scenarios, and checks links. Run the
-full gate before a release batch. For deployment, use the
+`main`, runs vet and race-enabled v7 scenarios, and checks links. Its
+`build-volume` job runs the FUSE tests on a native Linux runner with
+`MYCE_TEST_REQUIRE_FUSE=1` so missing mount prerequisites fail CI. Inside
+Linux jobs with `NoNewPrivs`, the tests report why they cannot mount a
+volume. Run the full gate before a release batch. For deployment, use the
 [v7 deploy command](operations.md#deploy-a-v7-hotfix).
 
 ### Local merge proof

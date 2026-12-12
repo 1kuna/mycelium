@@ -100,6 +100,7 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 }
 
 func TestCapableWorkerSharesPublicImageAcrossProjects(t *testing.T) {
+	requireBuildVolume(t)
 	const digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	state := t.TempDir()
 	root := filepath.Join(state, "cache", "environments")
@@ -231,9 +232,7 @@ func (p refusedBuildProbe) Start(_ context.Context, spec contract.ProcessSpec) (
 }
 
 func TestIsolatedBuildStatusRejectsSandboxLaunchFailure(t *testing.T) {
-	if reason := buildVolumeDependencyProblem(); reason != "" {
-		t.Skip(reason)
-	}
+	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\necho 'uv fixture'\n")
 	c := NewWithProjectWheels(t.TempDir(), nil, refusedBuildProbe{t: t}, nil).(*Cache)
 	if reason := c.IsolatedBuildStatus(t.Context()); reason != contract.BuildDiagnosticReason(contract.BuildDiagnosticSandbox) {
@@ -242,9 +241,7 @@ func TestIsolatedBuildStatusRejectsSandboxLaunchFailure(t *testing.T) {
 }
 
 func TestIsolatedBuildPreservesVerificationCancellation(t *testing.T) {
-	if reason := buildVolumeDependencyProblem(); reason != "" {
-		t.Skip(reason)
-	}
+	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
 	c := newCacheAt(t.TempDir(), nil, &stepRunner{}, nil)
 	c.stagingBytes = 96 << 20
@@ -279,9 +276,7 @@ func (s canceledCopyAdmission) Need(context.Context, string, uint64) error {
 }
 
 func TestIsolatedBuildPreservesPublicationCancellation(t *testing.T) {
-	if reason := buildVolumeDependencyProblem(); reason != "" {
-		t.Skip(reason)
-	}
+	requireBuildVolume(t)
 	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
 	for _, tc := range []struct {
 		name            string
