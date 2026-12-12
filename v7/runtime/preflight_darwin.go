@@ -78,7 +78,8 @@ func (r *Runner) DarwinPlainJobFault(dirs contract.AttemptDirs, readRoots, execR
 			}
 		}
 	}
-	if r.cfg.EnvironmentCache != "" {
+	// A retained activation can grant the cache only once an environment is available.
+	if act.Dir != "" && r.cfg.EnvironmentCache != "" {
 		if fault := check(act, true, nil); fault != "" {
 			return fault
 		}

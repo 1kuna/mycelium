@@ -835,25 +835,28 @@ func TestDarwinProbeMatchesEnvironmentLaunchGrants(t *testing.T) {
 		t.Run(fmt.Sprintf("retained=%t", retain), func(t *testing.T) {
 			state, cache := darwinTestRoot(t), darwinTestRoot(t)
 			dir := filepath.Join(cache, "envs-v2", "example")
-			if err := os.MkdirAll(dir, 0700); err != nil {
-				t.Fatal(err)
-			}
-			cfg := Config{Installed: true, StateRoot: state, EnvironmentCache: cache}
+			cfg := Config{Installed: true, StateRoot: state, EnvironmentCache: cache,
+				PublicImages: env.PublicImageRoot(cache), EnvironmentEntryParents: env.EnvironmentEntryParents(cache)}
 			if retain {
-				cfg.PrivateWheelCache = filepath.Join(cache, "project-wheels")
+				cfg.PrivateWheelCache = env.ProjectWheelCache(cache)
 				if err := os.Mkdir(cfg.PrivateWheelCache, 0700); err != nil {
 					t.Fatal(err)
 				}
 			} else {
-				credential := filepath.Join(dir, "credential")
-				if err := os.WriteFile(credential, nil, 0600); err != nil {
-					t.Fatal(err)
-				}
-				cfg.Credentials = []string{credential}
+				cfg.Credentials = []string{filepath.Join(dir, "credential")}
 			}
 			r := New(cfg).(*Runner)
-			if err := r.init(); err != nil {
+			dirs := darwinProbeDirs(state)
+			if got := r.DarwinPlainJobFault(dirs, nil, nil, func() ([]string, error) { return nil, nil }); got != "" {
+				t.Fatalf("empty environment cache withdrew plain-job capacity: %q", got)
+			}
+			if err := os.MkdirAll(dir, 0700); err != nil {
 				t.Fatal(err)
+			}
+			if !retain {
+				if err := os.WriteFile(cfg.Credentials[0], nil, 0600); err != nil {
+					t.Fatal(err)
+				}
 			}
 			s := spec(t, "")
 			s.SetLaunchRoots(nil, nil, cache, contract.Activation{Dir: dir}, retain, false)
@@ -867,7 +870,7 @@ func TestDarwinProbeMatchesEnvironmentLaunchGrants(t *testing.T) {
 				t.Fatalf("launch should refuse the host's overlapping grant: %v", err)
 			}
 			published := func() ([]string, error) { return []string{dir}, nil }
-			if got := r.DarwinPlainJobFault(darwinProbeDirs(state), nil, nil, published); got != overlap {
+			if got := r.DarwinPlainJobFault(dirs, nil, nil, published); got != overlap {
 				t.Fatalf("probe missed the launch overlap: %q", got)
 			}
 		})
