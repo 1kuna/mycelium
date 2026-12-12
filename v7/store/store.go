@@ -382,6 +382,10 @@ func (t *Tx) Exec(table, where string, args ...any) (int64, error) {
 	return n, nil
 }
 
+// ErrDecode means Get read the row, but its contents cannot be decoded.
+// Retrying the read will return the same invalid data.
+var ErrDecode = errors.New("store: cannot decode row")
+
 // Get loads row id of table into v and reports whether it exists.
 func (t *Tx) Get(table, id string, v any) (bool, error) {
 	var data []byte
@@ -392,7 +396,10 @@ func (t *Tx) Get(table, id string, v any) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return true, json.Unmarshal(data, v)
+	if err := json.Unmarshal(data, v); err != nil {
+		return true, fmt.Errorf("%w in %s: %w", ErrDecode, table, err)
+	}
+	return true, nil
 }
 
 // Scan calls fn with the id and data of every row of table matching where

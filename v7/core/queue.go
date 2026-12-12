@@ -450,16 +450,18 @@ func (w *txn) job(id string) *store.Job {
 	if j, ok := w.jobs[id]; ok {
 		return j
 	}
-	j := w.q.jobs[id]
+	j := w.q.lookup(id)
 	if j == nil {
-		j = w.q.storedJob(id)
-		if j == nil {
-			return nil
-		}
+		return nil
 	}
+	return w.edit(j)
+}
+
+// edit takes the first writable copy of an already resolved job.
+func (w *txn) edit(j *store.Job) *store.Job {
 	c := *j
-	w.jobs[id], w.before[id] = &c, j.State
-	w.order = append(w.order, id)
+	w.jobs[j.ID], w.before[j.ID] = &c, j.State
+	w.order = append(w.order, j.ID)
 	return &c
 }
 
