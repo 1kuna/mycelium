@@ -268,7 +268,7 @@ func (d *deliverer) pass(ctx context.Context) (time.Time, error) {
 		event := webhookEvent{ID: "job-completion/" + job.ID, Event: contract.EventCompleted, JobID: job.ID,
 			State: string(job.State), FinishedAt: job.FinishedAt, ResultReference: job.OutputRefs}
 		if job.State == contract.StateFailed {
-			event.DiagnosticCode, event.Reason, event.Next = job.DiagnosticCode, job.Reason, failureAction(job)
+			event.DiagnosticCode, event.Reason, event.Next = job.DiagnosticCode, job.Reason, job.FailureAction()
 		}
 		hooks[key] = webhook{receiverKey: key, id: job.ID, payload: event, expires: completion.Expires, outcome: completion.Outcome}
 	}
@@ -397,22 +397,6 @@ func (d *healthDelivery) run(ctx context.Context, changed <-chan struct{}) {
 		case <-wake:
 		case <-ctx.Done():
 		}
-	}
-}
-
-func failureAction(j contract.Job) string {
-	switch j.DiagnosticCode {
-	case "infrastructure_retries_exhausted":
-		if j.ResumeFiles != nil {
-			return "check fleet health and resume from the retained checkpoint once the infrastructure is repaired"
-		}
-		return "check fleet health, then resubmit once the infrastructure is repaired"
-	case "upstream_failed", contract.CodeResultExpired:
-		return "repair or rerun the upstream job and resubmit using its accepted outputs"
-	case "start_deadline_exceeded", "give_up_at_reached":
-		return "review the time limit and resubmit with a new window"
-	default:
-		return "fix the reported cause and resubmit; see the job logs for more detail"
 	}
 }
 

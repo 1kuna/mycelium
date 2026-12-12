@@ -59,20 +59,19 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	// Refusals and exits describe the same worker conditions. Staging,
 	// preparation and launch all use the same headroom codes.
-	var workerWait, launchRetry bool
+	var headroom, launchWait, launchRetry bool
 	if outcome == contract.OutcomeHostFault && cause != nil {
 		if pressure := cause.Headroom(nil); pressure != nil {
-			workerWait, cause = true, pressure
+			headroom, cause, outcome = true, pressure, contract.OutcomePlanned
 		} else if cause.Operation == "launch" && cause.Class == "host" {
 			switch cause.Code {
 			case contract.CauseLaunchBusy:
-				workerWait = true
+				launchWait, outcome = true, contract.OutcomePlanned
+			case contract.CauseDarwinPlainJobIsolation:
+				launchWait = a.Phase == contract.PhaseRefused && a.StartedAt == nil
 			case "launch_unavailable", "launcher_failed", "supervisor_failed":
 				launchRetry = true
 			}
-		}
-		if workerWait {
-			outcome = contract.OutcomePlanned
 		}
 	}
 	ended := w.now
@@ -129,7 +128,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if len(o.Peaks) > 0 {
 		o.MemoryWork = memoryWork(j)
 	}
-	if workerWait && cause.Code == contract.CauseMemoryHeadroom && o.Peaks["ram"].Killed {
+	if headroom && cause.Code == contract.CauseMemoryHeadroom && o.Peaks["ram"].Killed {
 		// The wait costs no retry, but a kernel kill is evidence for R5.
 		// A refused allocation alone says nothing about this job's peak.
 		o.Outcome = contract.OutcomeHostFault
@@ -195,7 +194,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		q.finish(w, j, contract.StateFailed, "command_failed", "the command failed")
 	case outcome == contract.OutcomeHostFault && buildRefusal:
 		q.retryEnvironmentBuild(w, j, a.Machine, cause)
-	case workerWait:
+	case headroom || launchWait:
 		j.Cause = cause
 		deferWorker(j, a.Machine, cause, w.now)
 		q.requeue(w, j, cmp.Or(cause.Reason, causeText(cause)))

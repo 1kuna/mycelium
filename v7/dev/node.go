@@ -156,8 +156,9 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 		return nil, err
 	}
 	n.Queue, n.Blobs = q, blobs
+	budget := files.NewNASCopyBudget(cfg.FileStore.NASCopyBytesPerSecond, cfg.Clock)
 	if cfg.FileStore.Mount != "" {
-		n.cold = blobs.WithColdTier(cfg.FileStore.Root, cfg.FileStore.Mount, cfg.FileStore.MinFreeBytes, q, cfg.Clock)
+		n.cold = blobs.WithColdTier(cfg.FileStore.Root, cfg.FileStore.Mount, cfg.FileStore.MinFreeBytes, q, cfg.Clock, budget)
 		if cfg.FileStore.Migrate {
 			if err := n.cold.RestoreUploads(); err != nil {
 				q.Close()
@@ -166,7 +167,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 		}
 	}
 	if cfg.NASRoot != "" {
-		n.mirror = files.NewMirror(blobs, cfg.NASRoot, cfg.Clock)
+		n.mirror = files.NewMirror(blobs, cfg.NASRoot, cfg.Clock, budget)
 	}
 	n.Handler = n.HandlerWith(cfg.API)
 	return n, nil

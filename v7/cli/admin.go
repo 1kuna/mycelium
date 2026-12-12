@@ -170,7 +170,7 @@ func policy(ctx context.Context, s stdio, args []string) error {
 	return err
 }
 
-const parityUsage = "usage: myce parity list --project P | add --project P --work WORK [--kind KIND] --evidence JOB | remove --project P --work WORK --kind KIND\nKIND names a kind of machine, never a host: an OS (linux, mac), an architecture (x86, arm) and/or a platform (cuda, xpu, metal, cpu), for example cuda, mac or linux/amd64/cuda"
+const parityUsage = "usage: myce parity list --project P | add --project P --work WORK --kind KIND --evidence JOB | remove --project P --work WORK --kind KIND\nKIND names a kind of machine, never a host: an OS (linux, mac), an architecture (x86, arm) and/or a platform (cuda, xpu, metal, cpu), for example cuda, mac or linux/amd64/cuda"
 
 // parity edits a project's production approvals, which name kinds of
 // machine (MY-51).
