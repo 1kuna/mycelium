@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"mycelium/v7/confine"
@@ -1326,8 +1327,13 @@ func environmentFailure(cause *contract.Cause, err error) *contract.Cause {
 	if cause.DetailCode != contract.BuildDiagnosticLockVersion || cause.Reason == "" {
 		cause.Reason = contract.BuildDiagnosticReason(cause.DetailCode)
 	}
+	// A joined cleanup error can be unrelated to a completed installation.
+	// Only use a system error as evidence for an unclassified setup failure.
+	var errno syscall.Errno
 	if evidence := env.InstallerEvidence(err); evidence != "" {
 		cause.Reason += " (" + evidence + ")"
+	} else if cause.DetailCode == contract.BuildDiagnosticSetup && errors.As(err, &errno) {
+		cause.Reason += " (" + errno.Error() + ")"
 	}
 	return cause
 }

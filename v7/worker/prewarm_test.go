@@ -223,6 +223,15 @@ func TestPreparationInstallerEvidence(t *testing.T) {
 	}
 }
 
+func TestBuildSetupErrorOmitsWorkerPath(t *testing.T) {
+	err := &os.PathError{Op: "mkdir", Path: "private", Err: syscall.EACCES}
+	cause := environmentFailure(causeOf(err, contract.CauseEnvironmentBuildFailed), err)
+	if cause.DetailCode != contract.BuildDiagnosticSetup || !strings.Contains(cause.Reason, syscall.EACCES.Error()) ||
+		strings.Contains(cause.Reason, err.Path) {
+		t.Fatalf("setup failure lost the system error or exposed its path: %+v", cause)
+	}
+}
+
 func TestPreparationInstallerStartupENOSPCWaitsForHeadroom(t *testing.T) {
 	for _, startup := range []string{"runner", "supervisor"} {
 		t.Run(startup, func(t *testing.T) {

@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
-	"syscall"
 	"unicode"
 
 	"mycelium/v7/contract"
@@ -56,14 +55,9 @@ func (o *installerOutput) publicTail() string {
 }
 
 // InstallerEvidence reports a recorded exit even if the command was silent.
-// For setup errors, the system error alone omits any private paths.
 func InstallerEvidence(err error) string {
 	var step *buildStepExit
 	if !errors.As(err, &step) {
-		var errno syscall.Errno
-		if errors.As(err, &errno) {
-			return errno.Error()
-		}
 		return ""
 	}
 	if step.tail == "" {
