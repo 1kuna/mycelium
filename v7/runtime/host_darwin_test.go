@@ -863,7 +863,11 @@ func TestDarwinPlainLaunchWithPublishedPixiEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	wheel := filepath.Join(private, "fixture.whl")
-	if err := os.WriteFile(wheel, nil, 0600); err != nil {
+	if err := os.WriteFile(wheel, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	// The directory must be the barrier even with a restrictive test umask.
+	if err := os.Chmod(wheel, 0644); err != nil {
 		t.Fatal(err)
 	}
 	cfg := Config{Installed: true, StateRoot: state, EnvironmentCache: cache, PublicImages: env.PublicImageRoot(cache),
