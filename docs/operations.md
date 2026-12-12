@@ -253,39 +253,48 @@ contents. Mention anything you skipped or had to change. Point them to
 
 ## Deploy a v7 hotfix
 
-On the signing Mac, check out the v7 commit to deploy and run:
+On the signing Mac, use a clean checkout of the v7 commit to deploy and run:
 
 ```sh
 python3 scripts/v7-deploy.py DEPLOY_CONFIG
 ```
 
-It takes the commit to every machine, and running attempts keep running
-(6.4 s end to end on a one-worker shadow fleet). Nothing is tested before the
-deploy. The command:
+Running attempts keep running. The command performs these steps in order.
 
 1. Builds Linux amd64, Linux arm64 and macOS arm64 in parallel, stamped
    `v7.0.YYYYMMDDHHMMSS-gCOMMIT`.
 2. Signs the Mac binary with the Developer ID identity and the identifier
    `io.github.1kuna.mycelium`. It uses `MYCE_DEVELOPER_ID`, or else this Mac's
    Developer ID Application identity in the keychain, and never prints either.
-3. Publishes over one SSH round trip. The artifacts go into a private folder on
+3. Runs `go vet ./...` and tests the Go packages affected since the running
+   queue release, including embedded skills and schemas. A module change or
+   unknown base selects every package. The signing Mac runs native tests.
+   Packages with Linux-specific tests also run through the Linux fleet gate.
+   The Linux run must pass at least one test from the Linux-specific files
+   of each routed package. For the Windows-only command tests, the signing
+   Mac uses `gh` to verify that both the `main-quick` workflow and its
+   `windows-commands` job passed on the main push of this exact commit.
+   The test log lists packages with no test files. Each selected package
+   with tests must pass with at least one passing test on each selected
+   platform. Missing results, an all-skipped package, a failed check or a
+   change of checkout or running release stops publication.
+4. Publishes over one SSH round trip. The artifacts go into a private folder on
    the publisher, the publisher signs the manifest with its own key (the key
    never leaves it), and the folder moves into place under the version.
-4. Approves the release. The queue fetches its own artifact from the publisher,
+5. Approves the release. The queue fetches its own artifact from the publisher,
    checks it against the signed manifest, replaces its binary and re-executes in
    place. If it can't fetch the artifact, or the bytes don't match, the approval
    is refused and nothing changes. Only once the queue runs the release does it
    name it in check-in replies. Each worker then upgrades at its next check-in,
    1 to 5 s later, and re-executes in place, adopting its running attempts.
-5. Reads `myce status` every 0.5 s until the queue and every machine that was
-   checking in run the release. It then prints a receipt: each machine's
-   version and how many seconds after the start it converged. The receipt is
+6. Reads `myce status` every 0.5 s until one snapshot shows the queue and every
+   machine that was checking in at approval running the release with a fresh
+   check-in. The receipt
+   lists each machine's final version and the time in seconds from the start
+   to its first observation on the new version. The receipt is
    kept with the test log in `~/.local/state/mycelium/deploys/VERSION/`.
    It exits 1 when part of the fleet hasn't converged after `--timeout`
    seconds (default 300). The receipt names those machines and their state.
-6. Then runs `go vet ./v7/...` and the tests of the v7 packages changed since
-   the running release's commit. The tests only report; they never hold or
-   undo the rollout. `--skip-tests` leaves them out.
 
 `DEPLOY_CONFIG` is a private JSON file. Never commit it:
 

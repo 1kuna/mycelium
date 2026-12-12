@@ -41,6 +41,7 @@ type Checkin struct {
 	PrewarmReceipts    bool                              `json:"prewarm_receipts,omitempty"`    // reports the build request and typed failure
 	PublicEnvironments bool                              `json:"public_environments,omitempty"` // can retain read-only public environments for ephemeral jobs
 	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`        // active and failed builds by recipe key
+	BuildStaging       map[string]uint64                 `json:"build_staging"`                 // isolated build sizes by needed key; absent on older workers
 }
 
 // LegacyRelease identifies an exact historical grant and its original
@@ -179,12 +180,33 @@ const EnvironmentBuildLimit = 2 * time.Hour
 // EnvironmentRetryDelay gives a worker time to recover headroom before trying again.
 const EnvironmentRetryDelay = time.Minute
 
-// EnvironmentBuildStagingBytes is the reserved size of a cold isolated build volume.
+// EnvironmentBuildStagingBytes caps the preallocated isolated build volume
+// and the verified copy published from it.
 const EnvironmentBuildStagingBytes = 16 << 30
 
-func (r *EnvironmentRecipe) PreparationDisk(scratch uint64) uint64 {
+// IsolatedStagingBytes sizes the bounded build volume. Leave at least
+// 512 MiB for Python, uv and filesystem overhead, and align the backing file
+// for both APFS and ext4. A measured build takes precedence over a lock estimate.
+func (r *EnvironmentRecipe) IsolatedStagingBytes(measured uint64) uint64 {
+	bytes := measured
+	if bytes == 0 {
+		bytes = r.StagingEstimate
+	}
+	if bytes == 0 {
+		bytes = 1 << 30
+	}
+	const mib = 1 << 20
+	bytes = min(max(bytes, 512*mib), EnvironmentBuildStagingBytes)
+	return (bytes + mib - 1) / mib * mib
+}
+
+func (r *EnvironmentRecipe) PreparationDisk(scratch uint64, staging map[string]uint64) uint64 {
 	if r.IsolatedImage() {
-		return max(scratch, EnvironmentBuildStagingBytes)
+		if staging == nil {
+			return max(scratch, EnvironmentBuildStagingBytes) // older worker
+		}
+		// The verified copy and the preallocated volume coexist at publication.
+		return max(scratch, 2*r.IsolatedStagingBytes(staging[r.Key]))
 	}
 	return scratch
 }
@@ -210,6 +232,10 @@ const CauseEnvironmentBuildFailed = "environment_failed"
 // CauseIsolatedBuildUnavailable is a worker-local loss of build isolation.
 // The worker withdraws the capability and settles the receipt without a job failure.
 const CauseIsolatedBuildUnavailable = "isolated_build_unavailable"
+
+// BuildReservationGrew identifies a disk limit failure for which the worker
+// recorded a larger reservation. A corrected reservation gets another try.
+const BuildReservationGrew = "build_reservation_grew"
 
 const (
 	BuildDiagnosticHashMismatch = "hash_mismatch"

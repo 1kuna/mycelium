@@ -3,22 +3,46 @@
 package env
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"testing"
 
 	"mycelium/v7/contract"
 )
 
-func TestIsolatedStagingCannotExceedDiskBudget(t *testing.T) {
-	if reason := buildVolumeDependencyProblem(); reason != "" {
-		t.Skip(reason)
+// A Linux job can see /dev/fuse and the tools, but NoNewPrivs prevents
+// fusermount from acquiring the privileges it needs. Native CI requires
+// real mounts and treats any missing prerequisite as a failure.
+func requireBuildVolume(t *testing.T) {
+	t.Helper()
+	reason := buildVolumeDependencyProblem()
+	if runtime.GOOS == "linux" {
+		status, err := os.ReadFile("/proc/self/status")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(status, []byte("NoNewPrivs:\t1\n")) {
+			reason = "NoNewPrivs prevents setuid fusermount from mounting the build volume"
+		}
 	}
+	if reason == "" {
+		return
+	}
+	if os.Getenv("MYCE_TEST_REQUIRE_FUSE") == "1" {
+		t.Fatal(reason)
+	}
+	t.Skip(reason)
+}
+
+func TestIsolatedStagingCannotExceedDiskBudget(t *testing.T) {
+	requireBuildVolume(t)
 	stage := t.TempDir()
-	work, err := mountBuildVolume(t.Context(), stage, 96<<20)
+	work, err := mountBuildVolume(t.Context(), stage, 96<<20, nil)
 	t.Cleanup(func() {
 		if err := removeBuildStage(stage); err != nil {
 			t.Error(err)
@@ -56,7 +80,7 @@ func TestIsolatedPublishRejectsOversizedSparseFile(t *testing.T) {
 	if err := os.Truncate(name, contract.EnvironmentBuildStagingBytes+1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := isolatedPublishBytes(t.Context(), image, contract.EnvironmentBuildStagingBytes); err == nil {
+	if _, err := isolatedPublishBytes(t.Context(), image, contract.EnvironmentBuildStagingBytes, nil); err == nil {
 		t.Fatal("copy admitted a file larger than the staging budget")
 	}
 }

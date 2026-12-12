@@ -32,7 +32,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"mycelium/v7/contract"
@@ -168,7 +167,8 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	}
 	// Without a cgroup's CPU weight, background work runs at the platform's
 	// background priority from its first instruction, inherited by the tree.
-	p.Nice = s.Background && !g.contained()
+	p.KernelGroup = g.contained()
+	p.Nice = s.Background && !p.KernelGroup
 	if p.spoolsLogs() {
 		if info, err := os.Stat(logPath(s.Dirs.Root)); err == nil {
 			p.LogStart = info.Size() // nothing appends to it until this supervisor runs
@@ -313,11 +313,11 @@ func waitForOverlayAttachment(ctx context.Context, pipe *os.File) (io.ReadCloser
 		if err := json.Unmarshal(line, &rec); err != nil {
 			return nil, fmt.Errorf("runtime: read overlay attachment status: %w", err)
 		}
+		if cause := rec.headroom(); cause != nil {
+			return nil, &contract.CauseError{Cause: *cause, Err: contract.Exit{Cause: cause}.ResourceError()}
+		}
 		if rec.Fault == faultOverlay {
 			return nil, fmt.Errorf("%w: %s", contract.ErrPublicViewUnavailable, rec.Cause)
-		}
-		if rec.DiskFull {
-			return nil, fmt.Errorf("runtime: overlay launch setup: %w", syscall.ENOSPC)
 		}
 		return nil, fmt.Errorf("runtime: overlay launch setup: %s", rec.Cause)
 	}

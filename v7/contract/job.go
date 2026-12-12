@@ -190,10 +190,6 @@ type Cause struct {
 	RAMAtReserve bool   `json:"ram_at_reserve,omitempty"` // a worker memory stop used a measured RAM shortage
 }
 
-func (c *Cause) IsEnvironmentHeadroom() bool {
-	return c != nil && c.Operation == "environment" && (c.Code == CauseDiskHeadroom || c.Code == CauseMemoryHeadroom)
-}
-
 // LaunchFaultCode identifies a refusal that another route cannot repair.
 // Worker-local inventory, storage availability and generic build errors
 // may succeed on a different route.

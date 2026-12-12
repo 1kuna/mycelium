@@ -113,7 +113,7 @@ func (h *hub) join() (leave func()) {
 	}
 }
 
-// next subscribes when no subscription runs, from the view's sequence, so
+// next subscribes when no subscription runs, from the last commit, so
 // any change committed after a later read still wakes the waiter.
 func (h *hub) next() (<-chan struct{}, error) {
 	h.mu.Lock()
@@ -123,12 +123,7 @@ func (h *hub) next() (<-chan struct{}, error) {
 			h.stop()
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		v, err := h.q.View(ctx)
-		if err != nil {
-			cancel()
-			return nil, err
-		}
-		events, err := h.q.Events(ctx, v.Seq)
+		events, err := h.q.Events(ctx, h.q.EventSequence())
 		if err != nil {
 			cancel()
 			return nil, err

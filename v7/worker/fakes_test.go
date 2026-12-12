@@ -417,17 +417,22 @@ func (fakeEnvs) Prepare(_ context.Context, req contract.EnvRequest) (contract.Ac
 	}
 	return contract.Activation{Key: "env", Env: map[string]string{"VIRTUAL_ENV": "/env"}}, nil
 }
-func (fakeEnvs) Ready(contract.Inventory) []string             { return []string{"env"} }
-func (fakeEnvs) Release(...string)                             {}
-func (fakeEnvs) RecoverBuilds(context.Context) error           { return nil }
-func (fakeEnvs) HoldRecovered(...string) func()                { return func() {} }
-func (fakeEnvs) PruneRetired(context.Context) error            { return nil }
-func (fakeEnvs) Entries() []contract.CacheEntry                { return nil }
-func (fakeEnvs) Remove(context.Context, string) error          { return nil }
-func (fakeSweeper) Register(contract.Evictable)                {}
-func (fakeSweeper) Need(context.Context, string, uint64) error { return nil }
-func (fakeSweeper) SetNeeded(map[string]string)                {}
-func (fakeSweeper) Trim(context.Context, string, bool) error   { return nil }
+func (fakeEnvs) Ready(contract.Inventory) []string    { return []string{"env"} }
+func (fakeEnvs) Release(...string)                    {}
+func (fakeEnvs) RecoverBuilds(context.Context) error  { return nil }
+func (fakeEnvs) HoldRecovered(...string) func()       { return func() {} }
+func (fakeEnvs) PruneRetired(context.Context) error   { return nil }
+func (fakeEnvs) Entries() []contract.CacheEntry       { return nil }
+func (fakeEnvs) Remove(context.Context, string) error { return nil }
+func (fakeSweeper) Register(contract.Evictable)       {}
+func (fakeSweeper) Need(context.Context, string, uint64) (contract.DiskReservation, error) {
+	return fakeDiskReservation{}, nil
+}
+func (fakeSweeper) SetNeeded(map[string]string)              {}
+func (fakeSweeper) Trim(context.Context, string, bool) error { return nil }
+func (fakeSweeper) Reserve(context.Context, ...contract.DiskWrite) (contract.DiskReservation, error) {
+	return fakeDiskReservation{}, nil
+}
 
 type fakeSweeper struct{}
 
@@ -707,3 +712,10 @@ func start(ref contract.AttemptRef, mod ...func(*contract.Launch)) contract.Dire
 func resumable(l *contract.Launch) { l.Resumable = true }
 
 var _ io.Writer = (*spool)(nil)
+
+type fakeDiskReservation struct{}
+
+func (fakeDiskReservation) Allocate(_ string, _ uint64, allocate func() (bool, error)) (bool, error) {
+	return allocate()
+}
+func (fakeDiskReservation) Release() {}

@@ -283,6 +283,76 @@ func TestRefusedBuildWaitsForHostHeadroom(t *testing.T) {
 	}
 }
 
+func TestLaunchHeadroomBeforeAndAfterCustody(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		err     error
+		exit    contract.Exit
+		started bool
+		want    string
+	}{
+		{name: "overlay space", err: syscall.ENOSPC, want: contract.CauseDiskHeadroom},
+		{name: "quota", err: syscall.EDQUOT, want: contract.CauseDiskHeadroom},
+		{name: "allocation", err: syscall.ENOMEM, want: contract.CauseMemoryHeadroom},
+		{name: "supervisor space", exit: contract.Exit{Code: 125, DiskFull: true}, want: contract.CauseDiskHeadroom},
+		{name: "startup oom", exit: contract.Exit{Code: 137, OOM: true}, want: contract.CauseMemoryHeadroom},
+		{name: "host oom after main started", exit: contract.Exit{Code: 137, OOM: true, RAMPeak: 2 << 30}, started: true, want: contract.CauseMemoryHeadroom},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.runner.waiting = !tc.started
+			if tc.err != nil {
+				h.w.cfg.Runner = failedInstaller{err: fmt.Errorf("private setup: %w", tc.err)}
+			}
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+			h.cycle()
+			var cause *contract.Cause
+			if tc.err != nil {
+				h.until(h.phase(ref1, contract.PhaseRefused), false)
+				h.cycle()
+				report, _ := h.report(ref1)
+				cause = report.Cause
+				h.api.mu.Lock()
+				logs := strings.Join(h.api.logs, "")
+				h.api.mu.Unlock()
+				if strings.Contains(logs, "private setup") || !strings.Contains(logs, tc.want) {
+					t.Fatalf("headroom refusal log %q", logs)
+				}
+			} else {
+				h.until(h.phase(ref1, contract.PhaseRunning), false)
+				select {
+				case <-h.w.sampleWake: // consume the ordinary request at process start
+				default:
+					t.Fatal("process start did not request a sample")
+				}
+				tc.exit.Cause = &contract.Cause{Operation: "launch", Class: "host", Code: "supervisor_failed"}
+				h.runner.proc(0).exit(tc.exit)
+				h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+				result, _ := h.api.result()
+				if result.Outcome != contract.OutcomeHostFault || (result.StartedAt != nil) != tc.started {
+					t.Fatalf("host pressure charged to the command or wrong start time: %+v", result)
+				}
+				if tc.exit.OOM {
+					peak := result.Peaks["ram"]
+					if !peak.Killed || peak.Bytes != tc.exit.RAMPeak || peak.Expected != 1<<30 || peak.OverE != (peak.Bytes > peak.Expected) {
+						t.Fatalf("host OOM lost kernel evidence: %+v", peak)
+					}
+				}
+				cause = result.Cause
+			}
+			if cause == nil || cause.Operation != "launch" || cause.Class != "host" || cause.Code != tc.want ||
+				cause.Reason == "" || strings.Contains(cause.Reason, "private") {
+				t.Fatalf("launch finding: %+v", cause)
+			}
+			select {
+			case <-h.w.sampleWake:
+			default:
+				t.Fatal("launch pressure did not request a fresh sample")
+			}
+		})
+	}
+}
+
 // A launch the worker can't make is reported refused with a cause and
 // cleaned after the queue releases it.
 func TestRefusedLaunchReportsCause(t *testing.T) {
@@ -2028,10 +2098,10 @@ func TestShardPeaks(t *testing.T) {
 // on the shadow canary).
 func TestMemoryKillRecordsTheKernelPeak(t *testing.T) {
 	h := newHarness(t)
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(*contract.Launch) {})}})
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.MemoryLimit = 64 << 20 })}})
 	h.cycle()
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
-	h.runner.proc(0).exit(contract.Exit{Code: 137, Signaled: true, OOM: true, RAMPeak: 64 << 20})
+	h.runner.proc(0).exit(contract.Exit{Code: 137, Signaled: true, OOM: true, MemoryLimitHit: true, RAMPeak: 64 << 20})
 	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 	res, _ := h.api.result()
 	if peak := res.Peaks["ram"]; res.Cause == nil || res.Cause.Code != "memory_killed" || !peak.Killed || peak.Bytes != 64<<20 {
@@ -2174,9 +2244,9 @@ type recordingDiskSweep struct {
 	needed chan uint64
 }
 
-func (s recordingDiskSweep) Need(_ context.Context, _ string, want uint64) error {
+func (s recordingDiskSweep) Need(_ context.Context, _ string, want uint64) (contract.DiskReservation, error) {
 	s.needed <- want
-	return nil
+	return fakeDiskReservation{}, nil
 }
 
 func TestDiskPressureWakesMaintenanceBetweenHourlyPasses(t *testing.T) {

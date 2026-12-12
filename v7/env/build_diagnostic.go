@@ -6,7 +6,6 @@ import (
 	"log"
 	"os/exec"
 	"strings"
-	"syscall"
 
 	"mycelium/v7/contract"
 )
@@ -62,7 +61,7 @@ func logInstallerFailure(key string, err error, output installerOutput) {
 }
 
 func buildResourceRefusal(err error) bool {
-	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.ENOMEM)
+	return contract.HeadroomCode(err) != ""
 }
 
 func installerFailure(key string, err error, output installerOutput, lock installerLock, version func() string) error {

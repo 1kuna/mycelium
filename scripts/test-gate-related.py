@@ -41,6 +41,39 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(len(selected), 7)
         self.assertTrue(all(pattern == "." for pattern in selected.values()))
 
+    def test_release_includes_embedded_inputs_and_drops_removed_packages(self):
+        paths = ["skills/mycelium/SKILL.md", "v7/removed/old.go", "v7/api/routes.go"]
+        packages = ["mycelium/" + name + " fixture_test.go" for name in ("skills", "v7/cli", "v7/api", "v7/plan")]
+        with patch.object(selector.subprocess, "run") as git, patch.object(selector, "output", side_effect=[packages, packages, paths]):
+            git.return_value.returncode = 0
+            selected = selector.release_packages("v7.0.1-g123456789")
+            self.assertEqual(selected["darwin"], ["./skills", "./v7/api", "./v7/cli"])
+            self.assertEqual(selected["linux"], {})
+
+    def test_release_routes_linux_tests_and_lists_truly_testless_packages(self):
+        common = ["mycelium/v7/localfs", "mycelium/v7/winaccount", "mycelium/v7/contract/pinned", "mycelium/v7/cmd"]
+        darwin = common + ["mycelium/v7/wsl", "mycelium/v7/runtime runtime_test.go"]
+        linux = common + ["mycelium/v7/wsl server_linux_test.go", "mycelium/v7/runtime runtime_test.go env_linux_test.go"]
+        for version in ("unknown", "v7.0.1-g123456789"):
+            outputs = [darwin, linux]
+            if version != "unknown":
+                outputs.append(["go.mod"])
+            outputs.append(["mycelium/v7/cmd platform_windows_test.go"])
+            with patch.object(selector.subprocess, "run") as git, patch.object(selector, "output", side_effect=outputs) as calls:
+                git.return_value.returncode = 0
+                selected = selector.release_packages(version)
+                self.assertEqual([c.kwargs["env"]["GOOS"] for c in calls.call_args_list[:2]], ["darwin", "linux"])
+                self.assertEqual(selected["darwin"], ["./v7/runtime"])
+                self.assertEqual(selected["linux"], {"./v7/runtime": ["env_linux_test.go"],
+                                                     "./v7/wsl": ["server_linux_test.go"]})
+                self.assertEqual(selected["windows"], ["./v7/cmd"])
+                self.assertEqual(selected["no_tests"], ["./v7/contract/pinned", "./v7/localfs", "./v7/winaccount"])
+
+    def test_release_refuses_unrunnable_test_files(self):
+        with patch.object(selector, "test_files", return_value={"v7/wsl": set()}):
+            with self.assertRaisesRegex(ValueError, "v7/wsl has tests"):
+                selector.release_packages("unknown")
+
 
 if __name__ == "__main__":
     unittest.main()

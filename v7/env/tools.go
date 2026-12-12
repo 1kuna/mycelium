@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -15,6 +16,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 // A worker started by launchd or systemd has the service manager's PATH,
@@ -98,10 +102,10 @@ func (c *Cache) tool(ctx context.Context, name, searchPath string) (string, erro
 	if !ok {
 		return "", fmt.Errorf("%s is not on the environment build PATH: %w", name, exec.ErrNotFound)
 	}
-	return c.cachedTool(ctx, r, "")
+	return c.cachedTool(ctx, r, "", false)
 }
 
-func (c *Cache) cachedTool(ctx context.Context, r toolRelease, digest string) (string, error) {
+func (c *Cache) cachedTool(ctx context.Context, r toolRelease, digest string, noEvict bool) (string, error) {
 	unlock, err := c.lockKeyContext(ctx, "tools/"+r.name)
 	if err != nil {
 		return "", err
@@ -140,10 +144,28 @@ func (c *Cache) cachedTool(ctx context.Context, r toolRelease, digest string) (s
 	if digest != "" && hex.EncodeToString(sum[:]) != digest {
 		return "", fmt.Errorf("pinned %s executable checksum differs", r.name)
 	}
+	tmp := exe + ".tmp-" + rand.Text()
+	if c.sweep != nil {
+		budget, err := localfs.NewWriteBudget(c.root)
+		if err != nil {
+			return "", err
+		}
+		if err := budget.Add("tools/version/tool", uint64(len(bin))); err != nil {
+			return "", err
+		}
+		if err := budget.Add("checksum", sha256.Size*2); err != nil {
+			return "", err
+		}
+		hold, err := c.sweep.Reserve(ctx, contract.DiskWrite{Path: tmp, Bytes: budget.Bytes, NoEvict: noEvict})
+		if err != nil {
+			return "", err
+		}
+		defer hold.Release()
+	}
+	defer os.Remove(tmp)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	tmp := exe + ".tmp"
 	if err := os.WriteFile(tmp, bin, 0o700); err != nil {
 		return "", err
 	}

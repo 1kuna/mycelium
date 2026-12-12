@@ -320,6 +320,7 @@ func TestHealthHook(t *testing.T) {
 
 func TestWaitLongPoll(t *testing.T) {
 	f := fixtureQueue()
+	f.errs["View"] = errors.New("subscribing must not load the entire queue")
 	h := Handler(f, fakeBlobs{}, Options{Token: token})
 	post := func(body string) map[string]any {
 		return decodeBody(t, serve(h, call{method: "POST", path: "/api/wait", body: body}))

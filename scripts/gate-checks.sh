@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Native quick/full checks. Fleet quick supplies an already computed selection.
+# Native checks. Fleet quick and the release script supply their selections.
 set -euo pipefail
 usage() {
-  echo 'usage: scripts/gate.sh [quick [BASE|--selection FILE]|full]' >&2
+  echo 'usage: scripts/gate.sh [quick [BASE|--selection FILE]|full|release [PACKAGE...]]' >&2
   exit 2
 }
 mode=${1:-quick}
@@ -17,6 +17,7 @@ case "$mode" in
     fi
     ;;
   full) [[ $# == 1 ]] || usage ;;
+  release) shift ;;
   *) usage ;;
 esac
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -45,6 +46,23 @@ export GOMODCACHE="$shared_modules" GOPATH="$scratch/gopath"
 export UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never UV_CACHE_DIR="$scratch/uv" PIXI_HOME="$scratch/pixi"
 export GORACE=atexit_sleep_ms=0
 export PYTHONDONTWRITEBYTECODE=1
+
+# Require actual passing tests for each selected package, even when Go
+# exits successfully after skipping every test or finding no test files.
+release_tests() {
+  go test -json -count=1 -p=1 -vet=off "$@"
+}
+release_linux_tests() {
+  release_tests "$1" | python3 scripts/gate-test-output.py "$1" --linux-files "$2"
+}
+if [[ $mode == release ]]; then
+  go vet ./...
+  # Keep the non-race latency checks free of competing package suites.
+  if (( $# )); then
+    release_tests "$@" | python3 scripts/gate-test-output.py "$@"
+  fi
+  exit 0
+fi
 
 status=0
 step() {
@@ -85,6 +103,7 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
 step docs-links python3 scripts/check-doc-links.py
 step docs-links-regressions python3 scripts/test-check-doc-links.py
 step selector-regressions python3 scripts/test-gate-related.py
+step deploy-regressions python3 scripts/test-v7-deploy.py
 step profile-regressions python3 scripts/test-go-test-profile.py
 step build go build -o "$scratch/myce" ./v7/cmd
 if [[ -x $scratch/myce ]]; then
@@ -97,10 +116,13 @@ if [[ $mode == full ]]; then
   step python-client python_tests
   step ci-listener-regressions ci_listener_tests
 else
-  while IFS=$'\t' read -r package pattern || [[ -n $package ]]; do
+  while IFS=$'\t' read -r package pattern linux_files || [[ -n $package ]]; do
     [[ -n $package ]] || continue
     if [[ $package == @python-client ]]; then
       step python-client python_tests
+    elif [[ $package == @release-linux ]]; then
+      [[ $(uname -s) == Linux && $pattern == ./* && -n $linux_files ]] || usage
+      step "release $pattern" release_linux_tests "$pattern" "$linux_files"
     else
       step "quick $package $pattern" go_tests -vet=off -run "$pattern" "./$package"
     fi

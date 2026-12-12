@@ -54,6 +54,7 @@ type job struct {
 	v       *contract.JobView
 	rank    rankKey
 	only    *machine // the one machine it could start on now, if exactly one
+	yield   *fence   // room owed to the named waiter while choosing this job's route
 	started *route
 	here    map[string]contract.Reason // what blocks it on each machine
 }
@@ -74,10 +75,7 @@ func newPass(s *contract.Snapshot) *pass {
 		switch {
 		case jv.State.Terminal():
 		case jv.Running != nil:
-			p.running[jv.Project]++
-			if jv.Group != "" {
-				p.group[jv.Group]++
-			}
+			p.countRunning(jv, 1)
 		case jv.State == contract.StateQueued:
 			p.order = append(p.order, j)
 		}
@@ -95,6 +93,13 @@ func newPass(s *contract.Snapshot) *pass {
 	}
 	p.scarcities()
 	return p
+}
+
+func (p *pass) countRunning(j *contract.JobView, delta int) {
+	p.running[j.Project] += delta
+	if j.Group != "" {
+		p.group[j.Group] += delta
+	}
 }
 
 // countOpenings finds, for each ready job, the machines it could start on
