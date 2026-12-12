@@ -177,6 +177,9 @@ func compactMachine(v contract.View, m contract.MachineView) contract.CompactMac
 	if reason := m.Inventory.IsolatedEnvironmentBuilds; reason != "" && reason != "ready" {
 		detail = append(detail, "isolated builds: "+reason)
 	}
+	if reason := m.Inventory.DarwinJobRetirement.Fault; reason != "" {
+		detail = append(detail, reason)
+	}
 	for _, d := range m.Inventory.Devices {
 		if d.Fault != "" {
 			detail = append(detail, d.ID+" fault: "+d.Fault)

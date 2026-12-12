@@ -47,11 +47,14 @@ import=$(/usr/bin/mktemp /private/var/tmp/myce-job-import.XXXXXX)
 helper=$(/usr/bin/mktemp "$support/.job-helper.XXXXXX")
 trap '/bin/rm -f -- "$staged" "$import" "$helper"' EXIT
 /usr/bin/install -o root -g wheel -m 0755 "$release" "$helper"
+existing_roster=false
 if [[ -e "$roster" ]]; then
+    existing_roster=true
     [[ "$(/usr/bin/wc -l < "$roster")" -eq "$slots" ]] ||
         fail "drain the worker before changing the roster size"
     /bin/cat "$roster" > "$staged"
 else
+    [[ ! -e "$support/job-retirements" ]] || fail "restore the roster that belongs to the retirement ledger"
     for ((i=1; i<=slots; i++)); do
         name="_myce_job_slot_$i"
         if ! /usr/bin/dscl . -read "/Users/$name" UniqueID >/dev/null 2>&1; then
@@ -115,5 +118,9 @@ done < "$staged"
 /usr/sbin/chown root:wheel "$staged"
 /bin/chmod 0644 "$staged"
 /bin/mv -f "$helper" "$support/job-helper"
-/bin/mv -f "$staged" "$roster"
+# An installed helper can rotate a slot while a repeat install is running.
+# Never replace that roster with the older snapshot used above for validation.
+if ! $existing_roster; then
+    /bin/mv -f "$staged" "$roster"
+fi
 echo "Provisioned $slots locked plain-job accounts."
