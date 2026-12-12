@@ -199,6 +199,46 @@ func runnable(m *contract.MachineView, j *contract.JobView, exclusive map[string
 	return picked, len(picked) == v.Cards
 }
 
+// A different card set cannot cure a shortage shared by every card.
+// Compare one possible set (14 of 14) with 3,432 sets (7 of 14) on the
+// same host. Counting allocations keeps the check independent of CPU load.
+func TestYieldFencePassCost(t *testing.T) {
+	var cards []card
+	for i := range 14 {
+		cards = append(cards, card{fmt.Sprintf("cuda:%d", i), "cuda", 8})
+	}
+	for _, tc := range []struct {
+		name string
+		cpus int
+		ram  uint64
+		disk uint64
+	}{
+		{"cores", 12, 64, 0},
+		{"RAM", 16, 48, 0},
+		{"scratch", 16, 64, 250 * gb},
+	} {
+		m := node("gpu", tc.cpus, tc.ram, cards...)
+		waiter := cardJob("waiter", "cuda", 1, 8, 32, 8)
+		waiter.PinDevice = "cuda:0"
+		waiter.Variants[0].MinScratch = tc.disk
+		allocs := func(width uint64) float64 {
+			older := cardJob("older", "cuda", 1, 8, 32, width*8)
+			older.Queued, older.YieldTo = t0.Add(-2*time.Hour), waiter.ID
+			older.Variants[0].Shardable, older.Variants[0].MinScratch = true, tc.disk
+			s := snapshot([]contract.MachineView{m}, older, waiter)
+			if p := planChecked(t, s); startOf(p, waiter.ID) == nil || startOf(p, older.ID) != nil {
+				t.Fatalf("%s: waiter lost room to returning job: %+v", tc.name, p.Starts)
+			}
+			return testing.AllocsPerRun(3, func() { New().Plan(s) })
+		}
+		one, many := allocs(14), allocs(7)
+		t.Logf("%s: %.0f allocations with one card set, %.0f with 3432", tc.name, one, many)
+		if many > 2*one {
+			t.Errorf("%s shortage triggered a card search", tc.name)
+		}
+	}
+}
+
 // One pass over 500 queued jobs and 12 machines takes under 20 ms.
 func TestPassSpeed(t *testing.T) {
 	r := rand.New(rand.NewPCG(1, 1))
@@ -224,6 +264,7 @@ func TestPassSpeed(t *testing.T) {
 	if per := time.Duration(res.NsPerOp()); per > limit {
 		t.Fatalf("%d queued jobs on 12 machines: %v per pass, want under %v", queued, per, limit)
 	} else {
-		t.Logf("%d queued jobs on 12 machines: %v per pass", queued, per)
+		t.Logf("%d queued jobs on 12 machines: %v, %d allocations, %d bytes per pass",
+			queued, per, res.AllocsPerOp(), res.AllocedBytesPerOp())
 	}
 }

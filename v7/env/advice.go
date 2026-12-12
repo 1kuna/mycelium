@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	planner "mycelium/v7/plan"
 )
 
 // The read-only advice behind `myce spec check --resolve` and
@@ -88,7 +89,7 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 			if !offers(m, vt.Target) {
 				continue
 			}
-			ok, why := fits(m, vt, s)
+			ok, why := admission(m, vt, s, v.Policy)
 			t := concrete(vt.Target, m)
 			report.Targets = append(report.Targets, ResolveTarget{Machine: m.ID, Target: t, Freshness: freshness(m), Eligible: ok, Reason: why})
 			listed = true
@@ -122,6 +123,9 @@ func finding(err error) ResolveFinding {
 // name@version.
 func extensionFor(s contract.Spec, recipe *contract.Extension, v contract.View) *contract.Extension {
 	if recipe != nil {
+		if len(recipe.Files) == 0 {
+			return recipe // already frozen locally, with only the lock inputs
+		}
 		if x, err := Register(*recipe); err == nil {
 			return &x
 		}
@@ -160,57 +164,40 @@ func concrete(t contract.ExecutionTarget, m contract.MachineView) contract.Execu
 	return t.On(m.Inventory.KindFor(t))
 }
 
-// fits applies the hard facts a machine can veto statically.
+// admission explains policy exclusions in the live reports. JobPortability
+// measures coverage only within the project's permitted fleet.
+func admission(m contract.MachineView, v contract.Variant, s contract.Spec, p contract.Policy) (bool, string) {
+	if allow, restricted := p.Allow[s.Project]; restricted && !slices.Contains(allow, m.ID) {
+		return false, "outside the project's machine allow-list"
+	}
+	return fits(m, v, s)
+}
+
+// fits uses submission's hardware rules, then checks live availability
+// and the tools already verified by this worker.
 func fits(m contract.MachineView, v contract.Variant, s contract.Spec) (bool, string) {
-	lane, offers := m.Inventory.Lane(v.Target)
-	k := lane.Kind
-	var capacities []uint64
-	pin := "" // a pinned device, as the planner reads it (core: Variant.PinDevice)
+	j := contract.JobView{Allowed: s.AllowedMachines, Excluded: s.ExcludedMachines}
 	if s.RequirementReasons["device"] != "" && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
-		pin = s.Needs.GPU.Devices[0]
+		j.PinDevice = s.Needs.GPU.Devices[0]
 	}
-	for _, d := range m.Inventory.Devices {
-		if lane.DeviceFor(v, d, pin) && d.Fault == "" && m.DevicesOff[d.ID] == "" {
-			capacities = append(capacities, d.MemoryBytes)
-		}
+	// Only usable cards count toward a live route. The view shares the
+	// queue's inventory, so never filter its backing slice in place.
+	unavailable := func(d contract.Device) bool { return d.Fault != "" || m.DevicesOff[d.ID] != "" }
+	if v.Cards > 0 && slices.ContainsFunc(m.Inventory.Devices, unavailable) {
+		m.Inventory.Devices = slices.DeleteFunc(slices.Clone(m.Inventory.Devices), unavailable)
 	}
-	unified := k.MemoryLayout == "unified"
-	hostNeed, deviceNeed := v.DeclaredMemory(k.MemoryLayout)
-	width, _ := contract.DeviceWidth(capacities, deviceNeed, v.Shardable && !unified)
+	if _, why := planner.StaticFit(&j, &v, &m); why != "" {
+		return false, why
+	}
 	switch {
-	case pin != "" && v.Target.Platform != "cpu" && len(capacities) == 0:
-		return false, "no usable device " + pin
-	case !offers:
-		k = m.Inventory.Kind
-		return false, "variant targets " + v.Target.OS + "/" + v.Target.Arch + "; machine is " + k.OS + "/" + k.Arch
-	case !v.AllowsNodeTarget(v.Target.On(k)):
-		return false, "the locked Pixi Node layer does not cover this OS and architecture"
-	case v.Target.Platform != "cpu" && len(capacities) == 0:
-		return false, "no " + v.Target.Platform + " device"
-	case v.ProjectNPM() && !lane.SupportsReadOnlyCache():
-		return false, "the execution target cannot protect a read-only npm cache"
 	case v.UsesLockedNPM() && !m.Inventory.ProjectNPM:
 		return false, "waiting for a worker that supports the locked npm cache"
-	case !lane.Allows(v):
-		return false, "execution target supports plain confined commands only"
 	case m.Off != "":
 		return false, "machine is off: " + m.Off
 	case m.Silent:
 		return false, "machine missed its check-ins"
-	case outsideAllowList(s, m.ID) || slices.Contains(s.ExcludedMachines, m.ID):
-		return false, "excluded by the job's machine list"
-	case v.MinHostBytes > m.Inventory.RAMBytes:
-		return false, fmt.Sprintf("needs %.1f GB RAM; machine has %.1f", gbOf(v.MinHostBytes), gbOf(m.Inventory.RAMBytes))
-	case unified && hostNeed > m.Inventory.RAMBytes:
-		return false, fmt.Sprintf("needs %.1f GiB unified RAM; machine has %.1f GiB", gbOf(hostNeed), gbOf(m.Inventory.RAMBytes))
-	case v.Cards > 0 && width == 0:
-		return false, fmt.Sprintf("no usable card set fits %.1f GiB of device memory", gbOf(deviceNeed))
-	case v.MinCPUCores > m.Inventory.LogicalCPUs:
-		return false, fmt.Sprintf("needs %d cores; machine has %d", v.MinCPUCores, m.Inventory.LogicalCPUs)
 	}
-	if v.Isolation == "sandboxed" && len(lane.Sandbox) == 0 {
-		return false, "no sandbox on this machine"
-	}
+	lane, _ := m.Inventory.Lane(v.Target)
 	var unchecked []string
 	for _, tool := range v.Tools {
 		if slices.Contains(lane.Tools, tool) {
@@ -457,7 +444,7 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 	if req.Spec != nil {
 		s = *req.Spec
 	} else {
-		s.Extension = req.Extension
+		s.Extension, s.Project = req.Extension, req.Project
 	}
 	if err := s.FoldAdvanced(req.RequirementReasons); err != nil {
 		return nil, &contract.APIError{Status: 400, Code: "job_placement_invalid", Message: err.Error()}
@@ -493,7 +480,7 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 			if !offers(m, vt.Target) {
 				continue
 			}
-			ok, why := fits(m, vt, s)
+			ok, why := admission(m, vt, s, v.Policy)
 			pt.Observed = true
 			h := PortabilityHost{Host: fmt.Sprintf("host-%d", i+1), LastSeen: m.Sample.At, Freshness: freshness(m), LogicalCPUs: m.Inventory.LogicalCPUs,
 				FreeCPUCores: int(m.Sample.FreeCPUs), Builds: map[string]string{}, Prepared: "nothing to prepare", Qualification: "not needed", Admission: why}

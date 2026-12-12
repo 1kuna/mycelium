@@ -27,7 +27,11 @@ import (
 )
 
 func fail(operation, class, code string, err error) error {
-	return &contract.CauseError{Cause: contract.Cause{Operation: operation, Class: class, Code: code}, Err: err}
+	cause := contract.Cause{Operation: operation, Class: class, Code: code}
+	if pressure := cause.Headroom(err); pressure != nil {
+		cause = *pressure
+	}
+	return &contract.CauseError{Cause: cause, Err: err}
 }
 
 // CauseOf returns the typed cause of err, if it has one.
@@ -207,9 +211,17 @@ func copyVerifiedFile(src io.Reader, dest string, ref contract.FileRef) error {
 	}
 	defer os.Remove(tmp.Name())
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(src, ref.SizeBytes+1))
-	if err == nil {
-		err = tmp.Sync()
+	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(src, ref.SizeBytes))
+	if err == nil && n == ref.SizeBytes {
+		var extra [1]byte
+		switch _, readErr := io.ReadFull(src, extra[:]); readErr {
+		case nil:
+			err = ErrIntegrity
+		case io.EOF:
+			err = tmp.Sync()
+		default:
+			err = readErr
+		}
 	}
 	if cerr := tmp.Close(); err == nil {
 		err = cerr

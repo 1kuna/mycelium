@@ -116,6 +116,7 @@ type machine struct {
 	prewarm            bool
 	publicEnvironments bool
 	environments       map[string]contract.EnvironmentPreparation
+	buildStaging       map[string]uint64
 }
 
 // Open opens the queue database, creating it in an empty state root.
@@ -239,6 +240,16 @@ func (q *Queue) load() error {
 		}
 		parents := map[string]*store.Job{}
 		for _, j := range q.jobs {
+			// Released attempts leave the live ledger. Restore a pending
+			// handoff once, while loading the queue, from the last grant.
+			if j.PlannedStops > 0 && (j.State == contract.StateQueued || j.State == contract.StatePaused) {
+				var a store.Attempt
+				id := store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})
+				if _, err := tx.Get(store.Attempts, id, &a); err != nil {
+					return err
+				}
+				j.YieldTo = yieldedTo(&a)
+			}
 			var parent *store.Job
 			if j.Parent != "" {
 				parent = q.jobs[j.Parent]
@@ -440,16 +451,18 @@ func (w *txn) job(id string) *store.Job {
 	if j, ok := w.jobs[id]; ok {
 		return j
 	}
-	j := w.q.jobs[id]
+	j := w.q.lookup(id)
 	if j == nil {
-		j = w.q.storedJob(id)
-		if j == nil {
-			return nil
-		}
+		return nil
 	}
+	return w.edit(j)
+}
+
+// edit takes the first writable copy of an already resolved job.
+func (w *txn) edit(j *store.Job) *store.Job {
 	c := *j
-	w.jobs[id], w.before[id] = &c, j.State
-	w.order = append(w.order, id)
+	w.jobs[j.ID], w.before[j.ID] = &c, j.State
+	w.order = append(w.order, j.ID)
 	return &c
 }
 
@@ -651,6 +664,9 @@ func (q *Queue) publish(c store.Commit) {
 	}
 }
 
+// EventSequence captures the current stream position without loading a view.
+func (q *Queue) EventSequence() uint64 { return q.db.Seq() }
+
 // Events delivers committed changes after seq, in order and without gaps.
 // A reader that falls behind continues from the change log, so a slow
 // reader never loses its stream. The channel closes when ctx ends or the
@@ -660,7 +676,7 @@ func (q *Queue) Events(ctx context.Context, after uint64) (<-chan contract.Event
 	q.evmu.Lock()
 	if q.subs == nil {
 		q.evmu.Unlock()
-		return nil, errorf("queue closed")
+		return nil, apiErr(503, "status_unavailable", "the queue is stopping, retry the subscription")
 	}
 	upTo := q.lastSeq
 	q.subs[s] = true

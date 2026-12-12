@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -54,7 +55,8 @@ func procTable() ([]procInfo, error) {
 		}
 		ppid, _ := strconv.Atoi(f[1])
 		sid, _ := strconv.Atoi(f[3])
-		out = append(out, procInfo{pid: pid, ppid: ppid, sid: sid, birth: f[19], zombie: f[0] == "Z" || f[0] == "X"})
+		out = append(out, procInfo{pid: pid, ppid: ppid, sid: sid, birth: f[19],
+			zombie: f[0] == "Z" || f[0] == "X", stopped: f[0] == "T"})
 	}
 	return out, nil
 }
@@ -125,6 +127,56 @@ func reapChild(pid int) {
 		_, err := unix.Wait4(pid, &status, 0, nil)
 		if err != unix.EINTR && (err != nil || status.Exited() || status.Signaled()) {
 			return
+		}
+	}
+}
+
+// Keep orphans under the supervisor even after setsid and a double fork.
+func track() error {
+	return unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
+}
+
+// Only the supervisor calls this, after waiting for its launcher. Its
+// remaining children belong to this attempt. They cannot be reparented to
+// the worker after supervisor exit, so collect them here. Wait4 gives an
+// exact end condition even when a fork races the process table scan.
+func reapOrphans(cooperative bool) {
+	for {
+		pid, err := unix.Wait4(-1, nil, unix.WNOHANG, nil)
+		switch {
+		case err == unix.EINTR || pid > 0:
+			continue
+		case err == unix.ECHILD:
+			return
+		case err != nil:
+			fmt.Fprintln(os.Stderr, "mycelium runtime: reap descendants:", err)
+			time.Sleep(capPeriod)
+			continue
+		}
+		if cooperative {
+			waitForDeviceExit(newSessionGroup(os.Getpid(), nil))
+			continue // collect the exited children
+		}
+		// Wait4 found live children. Signal this generation together,
+		// then collect it before checking for newly inherited children.
+		// Only this loop reaps them, so the PIDs stay reserved.
+		table, err := procTable()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "mycelium runtime: list descendants:", err)
+			time.Sleep(capPeriod)
+			continue
+		}
+		var children []int
+		for _, child := range table {
+			if child.ppid == os.Getpid() && !child.zombie && unix.Kill(child.pid, unix.SIGKILL) == nil {
+				children = append(children, child.pid)
+			}
+		}
+		if len(children) == 0 {
+			time.Sleep(capPeriod) // incomplete census or a child exiting during it
+		}
+		for _, pid := range children {
+			reapChild(pid)
 		}
 	}
 }

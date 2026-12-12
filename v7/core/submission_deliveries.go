@@ -70,9 +70,6 @@ func (q *Queue) RecordSubmissionDelivery(ctx context.Context, id string, result 
 	})
 }
 
-// WebhookSequence captures the event stream position before the first pass.
-func (q *Queue) WebhookSequence() uint64 { return q.db.Seq() }
-
 func (q *Queue) resultRetention() time.Duration {
 	if q.cfg.FileRetention == 0 {
 		return DefaultFileRetention

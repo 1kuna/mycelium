@@ -349,9 +349,12 @@ func (g *cgroupGroup) peak() uint64 {
 	return n
 }
 
-func (g *cgroupGroup) oomKilled() bool {
+func (g *cgroupGroup) oomKilled() (killed, atLimit bool) {
+	// oom_kill also counts a victim chosen by the host or an ancestor.
+	// Only an OOM in this attempt's own cgroup increments oom here.
 	ev, err := g.keyed("memory.events")
-	return err == nil && (ev["oom_kill"] > 0 || ev["oom_group_kill"] > 0)
+	killed = err == nil && (ev["oom_kill"] > 0 || ev["oom_group_kill"] > 0)
+	return killed, killed && ev["oom"] > 0
 }
 
 func (g *cgroupGroup) close() {

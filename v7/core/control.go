@@ -21,10 +21,7 @@ func (q *Queue) Cancel(ctx context.Context, id string) (contract.Cancellation, e
 	if err != nil {
 		return contract.Cancellation{}, err
 	}
-	if err := q.tx(func(w *txn) error { q.cancel(w, w.job(j.ID), "cancel requested"); return nil }); err != nil {
-		return contract.Cancellation{}, err
-	}
-	return q.cancellation(q.lookup(j.ID)), nil
+	return q.cancelJob(j)
 }
 
 // CancelKey cancels the job bound to (project, key), or reserves an unseen
@@ -38,15 +35,15 @@ func (q *Queue) CancelKey(ctx context.Context, project, key string) (contract.Ca
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	sub := q.submission(project, key)
-	if sub != nil && sub.Job != "" {
-		if err := q.tx(func(w *txn) error { q.cancel(w, w.job(sub.Job), "cancel requested"); return nil }); err != nil {
-			return contract.Cancellation{}, err
-		}
-		return q.cancellation(q.lookup(sub.Job)), nil
+	sub, j, err := q.submission(project, key)
+	if err != nil {
+		return contract.Cancellation{}, err
 	}
-	at := q.clock.Now().UTC()
+	if j != nil {
+		return q.cancelJob(j)
+	}
 	if sub == nil {
+		at := q.clock.Now().UTC()
 		sub = &store.Submission{Project: project, Key: key, CancelledAt: &at}
 		err := q.tx(func(w *txn) error {
 			w.extra = append(w.extra, func(tx *store.Tx) error { return tx.PutSubmission(sub) })
@@ -59,6 +56,22 @@ func (q *Queue) CancelKey(ctx context.Context, project, key string) (contract.Ca
 	na := "not_applicable"
 	acked := sub.CancelledAt.UTC()
 	return contract.Cancellation{Project: project, SubmissionKey: &key, State: "absent", WillNotRun: true, Release: &na, AcknowledgedAt: &acked}, nil
+}
+
+// cancelJob records only the first request. A repeat still reports current
+// release evidence, even if a worker returned since the last acknowledgement.
+func (q *Queue) cancelJob(j *store.Job) (contract.Cancellation, error) {
+	if j.CancelledAt == nil && (!j.State.Terminal() || j.CancelAcked == nil) {
+		err := q.tx(func(w *txn) error {
+			j = w.edit(j)
+			q.cancel(w, j, "cancel requested")
+			return nil
+		})
+		if err != nil {
+			return contract.Cancellation{}, err
+		}
+	}
+	return q.cancellation(j), nil
 }
 
 // cancellation is the cancel-ack for a job.
@@ -118,45 +131,44 @@ func (q *Queue) ran(j *store.Job) bool {
 // Pause pauses a queued job, or with Yield stops a running one through the
 // save path and pauses it once its attempt ends.
 func (q *Queue) Pause(ctx context.Context, id string, r contract.PauseJobRequest) (contract.Job, error) {
-	return q.replied(q.pauseJob(id, r))
+	q.mu.Lock()
+	return q.readJob(q.pauseJob(id, r))
 }
 
-func (q *Queue) pauseJob(id string, r contract.PauseJobRequest) (string, error) {
+func (q *Queue) pauseJob(id string, r contract.PauseJobRequest) (*store.Job, error) {
 	if strings.TrimSpace(r.Reason) == "" {
-		return "", fieldErr("job_pause_invalid", "reason", "pause requires a reason")
+		return nil, fieldErr("job_pause_invalid", "reason", "pause requires a reason")
 	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
 	j, err := q.find(id)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	now := q.clock.Now()
 	switch {
 	case j.State.Terminal() || j.CancelledAt != nil:
-		return "", apiErr(409, "job_pause_conflict", "only queued jobs can pause")
+		return nil, apiErr(409, "job_pause_conflict", "only queued jobs can pause")
 	case r.Project != "" && r.Project != j.Spec.Project:
-		return "", apiErr(403, "job_project_mismatch", "job belongs to another project")
+		return nil, apiErr(403, "job_project_mismatch", "job belongs to another project")
 	case r.Yield && (r.Project == "" || r.IfAttempt == nil):
-		return "", fieldErr("job_pause_invalid", "yield", "yield requires project and if_attempt")
+		return nil, fieldErr("job_pause_invalid", "yield", "yield requires project and if_attempt")
 	case r.IfAttempt != nil && *r.IfAttempt != j.Attempt:
-		return "", contract.ErrStale
+		return nil, contract.ErrStale
 	case r.Until != nil && !r.Until.After(now):
-		return "", fieldErr("job_pause_invalid", "until", "until must be a future absolute time")
+		return nil, fieldErr("job_pause_invalid", "until", "until must be a future absolute time")
 	case j.State != contract.StateQueued && !(r.Yield && (j.State == contract.StateRunning || j.State == contract.StateStopping)):
-		return "", apiErr(409, "job_pause_conflict", "only queued jobs can pause; use --yield to stop a running job")
+		return nil, apiErr(409, "job_pause_conflict", "only queued jobs can pause; use --yield to stop a running job")
 	case j.State != contract.StateQueued && !j.Spec.Resumable && !r.ConfirmRestart:
-		return "", apiErr(409, "job_yield_confirmation_required", "non-resumable work loses progress; confirm_restart is required")
+		return nil, apiErr(409, "job_yield_confirmation_required", "non-resumable work loses progress; confirm_restart is required")
 	}
 	pause := contract.JobPause{Reason: r.Reason, Until: r.Until}
 	err = q.tx(func(w *txn) error {
-		wj := w.job(j.ID)
-		if wj.State == contract.StateQueued {
-			q.pause(w, wj, pause)
+		j = w.edit(j)
+		if j.State == contract.StateQueued {
+			q.pause(w, j, pause)
 			return nil
 		}
-		wj.Pause = &pause
-		wj.PauseRevision++
+		j.Pause = &pause
+		j.PauseRevision++
 		a := w.attempt(store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}))
 		if a != nil && a.Executable() {
 			q.stop(w, a, contract.StopPause)
@@ -164,10 +176,7 @@ func (q *Queue) pauseJob(id string, r contract.PauseJobRequest) (string, error) 
 		w.note(j.ID, "yield requested")
 		return nil
 	})
-	if err != nil {
-		return "", err
-	}
-	return j.ID, nil
+	return j, err
 }
 
 // pause pauses a queued job. A fan-out's pause holds all of its pieces: the
@@ -188,47 +197,44 @@ func (q *Queue) pause(w *txn, j *store.Job, p contract.JobPause) {
 // Resume resumes a directly paused job at its current pause revision, or
 // reopens a job that failed on infrastructure with a retained checkpoint.
 func (q *Queue) Resume(ctx context.Context, id string, r contract.ResumeJobRequest) (contract.Job, error) {
-	return q.replied(q.resumeJob(id, r))
+	q.mu.Lock()
+	return q.readJob(q.resumeJob(id, r))
 }
 
-func (q *Queue) resumeJob(id string, r contract.ResumeJobRequest) (string, error) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
+func (q *Queue) resumeJob(id string, r contract.ResumeJobRequest) (*store.Job, error) {
 	j, err := q.find(id)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	reopen := j.State == contract.StateFailed && j.Diagnostic == "infrastructure_retries_exhausted" && j.Checkpoint != nil && j.CancelledAt == nil
 	switch {
 	case j.PauseRevision != r.IfRevision:
-		return "", apiErr(409, "job_pause_revision_conflict", "resume requires the current revision")
+		return nil, apiErr(409, "job_pause_revision_conflict", "resume requires the current revision")
 	case reopen && q.release(j) == "pending":
-		return "", apiErr(409, "job_pause_conflict", "resume requires the failed attempt to release first")
+		return nil, apiErr(409, "job_pause_conflict", "resume requires the failed attempt to release first")
 	case !reopen && (j.State != contract.StatePaused || j.Pause == nil || j.Pause.Parent != ""):
-		return "", apiErr(409, "job_pause_revision_conflict", "resume requires a direct pause or a recoverable failed checkpoint; pieces resume with their parent")
+		return nil, apiErr(409, "job_pause_revision_conflict", "resume requires a direct pause or a recoverable failed checkpoint; pieces resume with their parent")
 	}
 	err = q.tx(func(w *txn) error {
-		wj := w.job(j.ID)
+		j = w.edit(j)
 		if reopen {
-			wj.FinishedAt, wj.Diagnostic, wj.Reason, wj.Losses, wj.InfraRetries = nil, "", "", 0, 0
-			wj.PauseRevision++
-			q.requeue(w, wj, "reopened")
+			j.FinishedAt, j.Diagnostic, j.Reason, j.Losses, j.InfraRetries = nil, "", "", 0, 0
+			j.PauseRevision++
+			q.requeue(w, j, "reopened")
 			return nil
 		}
-		q.resume(w, wj)
+		q.resume(w, j)
 		return nil
 	})
-	if err != nil {
-		return "", err
-	}
-	return j.ID, nil
+	return j, err
 }
 
 func (q *Queue) resume(w *txn, j *store.Job) {
 	if j.PausedAt != nil && j.StartBy != nil && j.Spec.StartBy == nil {
 		j.StartBy = tptr(j.StartBy.Add(w.now.Sub(*j.PausedAt))) // paused time never counts
 	}
-	j.State, j.Pause, j.PausedAt, j.NeedsYou, j.WaitingSince = contract.StateQueued, nil, nil, "", w.now
+	j.State, j.WaitingSince = contract.StateQueued, w.now
+	j.Pause, j.PausedAt, j.NeedsYou, j.Reason = nil, nil, "", ""
 	j.PauseRevision++
 	w.note(j.ID, "resumed")
 	for _, id := range w.liveChildren(j) {

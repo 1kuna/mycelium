@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"path"
@@ -21,30 +23,44 @@ func (q *Queue) find(id string) (*store.Job, error) {
 	if id == "" {
 		return nil, apiErr(404, contract.CodeJobUnknown, "job is unknown")
 	}
-	if j := q.lookup(id); j != nil {
+	if j := q.jobs[id]; j != nil {
 		return j, nil
 	}
-	found := map[string]bool{}
-	for jid := range q.jobs {
-		if strings.HasPrefix(jid, id) {
-			found[jid] = true
-		}
-	}
-	q.db.Read(func(tx *store.Tx) error {
-		return tx.Scan(store.Jobs, "id >= ? AND id < ? ORDER BY id LIMIT 2", []any{id, id + "\xff"}, func(jid string, _ []byte) error {
-			found[jid] = true
+	// Every committed job has a row. An exact match sorts first and
+	// wins even if the same prefix also names a longer ID.
+	var matched string
+	var row []byte
+	var ambiguous bool
+	err := q.db.Read(func(tx *store.Tx) error {
+		return tx.Scan(store.Jobs, "id >= ? AND id < ? ORDER BY id LIMIT 2", []any{id, id + "\xff"}, func(jid string, data []byte) error {
+			if matched == "" {
+				matched, row = jid, data
+			} else {
+				ambiguous = matched != id
+			}
 			return nil
 		})
 	})
-	switch len(found) {
-	case 0:
+	if err != nil {
+		return nil, apiErr(503, "status_unavailable", "the queue could not read the job, retry with the same ID")
+	}
+	if matched == "" {
 		return nil, apiErr(404, contract.CodeJobUnknown, "job is unknown")
-	case 1:
-		for jid := range found {
-			return q.lookup(jid), nil
+	}
+	if ambiguous {
+		return nil, apiErr(409, contract.CodeJobAmbiguous, "job ID prefix is ambiguous; use a longer ID")
+	}
+	j := q.jobs[matched]
+	if j == nil {
+		j = new(store.Job)
+		if err := json.Unmarshal(row, j); err != nil {
+			return nil, err
 		}
 	}
-	return nil, apiErr(409, contract.CodeJobAmbiguous, "job ID prefix is ambiguous; use a longer ID")
+	if j.ID != matched {
+		return nil, errors.New("stored job ID does not match its row")
+	}
+	return j, nil
 }
 
 // lookup returns a job from memory or the database; nil when unknown.
@@ -58,29 +74,16 @@ func (q *Queue) lookup(id string) *store.Job {
 // Job answers GET /api/jobs/{id}.
 func (q *Queue) Job(ctx context.Context, id string) (contract.Job, error) {
 	q.mu.Lock()
-	j, err := q.find(id)
-	if err != nil {
-		q.mu.Unlock()
-		return contract.Job{}, err
-	}
-	return q.readJob(j), nil
-}
-
-// reply is the detailed reply for a job a write just committed. The caller
-// doesn't hold q.mu.
-func (q *Queue) reply(id string) contract.Job {
-	q.mu.Lock()
-	j := q.lookup(id)
-	if j == nil {
-		q.mu.Unlock()
-		return contract.Job{ID: id}
-	}
-	return q.readJob(j)
+	return q.readJob(q.find(id))
 }
 
 // readJob snapshots the detailed reply and releases q.mu before doing
 // eligibility checks or reading retained attempts and pieces.
-func (q *Queue) readJob(j *store.Job) contract.Job {
+func (q *Queue) readJob(j *store.Job, err error) (contract.Job, error) {
+	if err != nil {
+		q.mu.Unlock()
+		return contract.Job{}, err
+	}
 	out := q.project(j)
 	fam := q.livePieces(j)
 	lastGranted := max(j.Attempt, j.LastGranted)
@@ -98,7 +101,7 @@ func (q *Queue) readJob(j *store.Job) contract.Job {
 	if q.cfg.Portability != nil {
 		out.Portability = q.cfg.Portability(out, variants, ext, view)
 	}
-	return q.results(q.history(out, lastGranted), fam)
+	return q.results(q.history(out, lastGranted), fam), nil
 }
 
 // pieceFact is what a fan-out parent's reply reads from one piece or one
@@ -431,8 +434,11 @@ func (q *Queue) reason(j *store.Job) *contract.Reason {
 	if r := coreReason(j); r != nil {
 		return r
 	}
-	if r, ok := q.plan.Reasons[j.ID]; ok {
-		return &r
+	if r := q.plan.PlacementReason(j.ID); r != nil {
+		if detail := j.RetryReasons[r.Machine]; detail != "" && r.By != nil && r.By.Equal(j.EnvironmentHeadroomUntil[r.Machine]) {
+			r.Detail = detail
+		}
+		return r
 	}
 	return nil
 }
@@ -535,26 +541,20 @@ func (q *Queue) Wait(ctx context.Context, r contract.WaitRequest) (contract.Wait
 		return contract.WaitReply{}, fieldErr(contract.CodeRequestInvalid, "ids", "wait takes 1 to 256 job IDs")
 	}
 	q.mu.Lock()
-	ids := make([]string, 0, len(r.IDs))
-	for _, id := range r.IDs {
-		j, err := q.find(id)
-		if err != nil {
-			q.mu.Unlock()
-			return contract.WaitReply{}, err
-		}
-		ids = append(ids, j.ID)
+	reply, moved, err := q.waitStates(r.IDs, r.After)
+	if err != nil || moved || r.Seconds <= 0 {
+		q.mu.Unlock()
+		return reply, err
 	}
-	reply, moved := q.waitStates(ids, r.After)
 	q.evmu.Lock()
 	seq := q.lastSeq
 	q.evmu.Unlock()
 	q.mu.Unlock()
-	if moved || r.Seconds <= 0 {
-		return reply, nil
-	}
+	ids := make([]string, len(reply.Jobs))
 	want := map[string]bool{}
-	for _, id := range ids {
-		want[id] = true
+	for i, job := range reply.Jobs {
+		ids[i] = job.ID
+		want[job.ID] = true
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -579,17 +579,17 @@ func (q *Queue) Wait(ctx context.Context, r contract.WaitRequest) (contract.Wait
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	reply, _ = q.waitStates(ids, r.After)
-	return reply, nil
+	reply, _, err = q.waitStates(ids, r.After)
+	return reply, err
 }
 
-func (q *Queue) waitStates(ids []string, after map[string]uint64) (contract.WaitReply, bool) {
+func (q *Queue) waitStates(ids []string, after map[string]uint64) (contract.WaitReply, bool, error) {
 	reply := contract.WaitReply{Jobs: []contract.WaitState{}}
 	moved := false
 	for _, id := range ids {
-		j := q.lookup(id)
-		if j == nil {
-			continue
+		j, err := q.find(id)
+		if err != nil {
+			return contract.WaitReply{}, false, err
 		}
 		s := contract.WaitState{ID: j.ID, State: j.State, Revision: j.Revision,
 			Spec: &contract.WaitSpec{Deadline: j.Spec.Deadline, StartBy: q.startBy(j, q.clock.Now()), ExpectedMinutes: j.Spec.ExpectedMinutes}}
@@ -609,7 +609,7 @@ func (q *Queue) waitStates(ids []string, after map[string]uint64) (contract.Wait
 		}
 		reply.Jobs = append(reply.Jobs, s)
 	}
-	return reply, moved
+	return reply, moved, nil
 }
 
 // Logs returns a job's log chunks after seq.

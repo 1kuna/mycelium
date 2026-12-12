@@ -170,7 +170,7 @@ func policy(ctx context.Context, s stdio, args []string) error {
 	return err
 }
 
-const parityUsage = "usage: myce parity list --project P | add --project P --work WORK [--kind KIND] --evidence JOB | remove --project P --work WORK --kind KIND\nKIND names a kind of machine, never a host: an OS (linux, mac), an architecture (x86, arm) and/or a platform (cuda, xpu, metal, cpu), for example cuda, mac or linux/amd64/cuda"
+const parityUsage = "usage: myce parity list --project P | add --project P --work WORK --kind KIND --evidence JOB | remove --project P --work WORK --kind KIND\nKIND names a kind of machine, never a host: an OS (linux, mac), an architecture (x86, arm) and/or a platform (cuda, xpu, metal, cpu), for example cuda, mac or linux/amd64/cuda"
 
 // parity edits a project's production approvals, which name kinds of
 // machine (MY-51).
@@ -219,6 +219,7 @@ func parity(ctx context.Context, s stdio, args []string) error {
 }
 
 const specUsage = `usage: myce spec check [--resolve [--files-from DIR] [--inspect-nas] [--entry NAME] [--platform P] [--json]] FILE|ADAPTER
+       myce spec check --resolve --entry NAME [--platform P] [--json]
        myce spec check --smoke [--entry NAME] [--package-cache DIR] ADAPTER -- COMMAND [ARG ...]`
 
 func spec(ctx context.Context, s stdio, args []string) error {
@@ -261,25 +262,29 @@ func spec(ctx context.Context, s stdio, args []string) error {
 		}
 		return nil
 	}
-	if f.NArg() != 1 || isSet(f, "package-cache") || !*resolve && (*entry != "" || isSet(f, "platform") || *asJSON || *filesFrom != "" || *inspectNAS) {
+	if f.NArg() > 1 || f.NArg() == 0 && *entry == "" || isSet(f, "package-cache") {
 		return fail(2, specUsage)
 	}
-	path := f.Arg(0)
-	if err := author.Check(path, *entry); err != nil {
-		return fmt.Errorf("%s: %w", path, err)
+	if !*resolve && (*entry != "" || isSet(f, "platform") || *asJSON || *filesFrom != "" || *inspectNAS) {
+		return fail(2, specUsage)
 	}
+	path := cmpOr(f.Arg(0), ".mycelium/adapter.yaml")
 	if !*resolve {
+		if err := author.Check(path, *entry); err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
 		_, err := fmt.Fprintf(s.out, "%s: valid (static checks only)\n", path)
 		return err
 	}
-	wire, err := lower(ctx, path, *entry, explicit(f, "platform", platform))
+	sub, err := author.Advice(ctx, path, *entry, explicit(f, "platform", platform))
 	if err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
 	var report struct {
 		Targets []target `json:"targets"`
 	}
-	if err := advise(ctx, s, a, "/api/resolve", map[string]any{"spec": wire, "inspect_nas": *inspectNAS}, &report); err != nil {
+	body := adviceRequest{Spec: &sub.Spec, Recipe: sub.Extension, InspectNAS: *inspectNAS}
+	if err := advise(ctx, s, a, "/api/resolve", body, &report); err != nil {
 		return err
 	}
 	if !slices.ContainsFunc(report.Targets, func(t target) bool { return t.Eligible }) {
@@ -292,17 +297,16 @@ type target struct {
 	Eligible bool `json:"eligible"`
 }
 
-// lower reads an adapter entry, or a batch file when path isn't an adapter.
-func lower(ctx context.Context, path, entry string, platform *string) (contract.Spec, error) {
-	if strings.HasSuffix(path, "adapter.yaml") || entry != "" {
-		return author.EntrySpec(ctx, path, entry, contract.Overrides{Platform: platform})
-	}
-	sub, err := author.Batch(path)
-	return sub.Spec, err
+type adviceRequest struct {
+	Spec       *contract.Spec      `json:"spec,omitempty"`
+	Recipe     *contract.Extension `json:"recipe,omitempty"`
+	InspectNAS bool                `json:"inspect_nas,omitempty"`
+	Extension  string              `json:"extension,omitempty"`
+	Project    string              `json:"project,omitempty"`
 }
 
 // advise posts a read-only advice request and prints its report indented.
-func advise(ctx context.Context, s stdio, a *authority, path string, body, report any) error {
+func advise(ctx context.Context, s stdio, a *authority, path string, body adviceRequest, report any) error {
 	c, err := a.client()
 	if err != nil {
 		return err
@@ -323,7 +327,7 @@ func advise(ctx context.Context, s stdio, a *authority, path string, body, repor
 
 func portability(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "portability")
-	adapter := f.String("adapter", "", "project adapter YAML (omitted: inventory only)")
+	adapter := f.String("adapter", "", "project adapter YAML (with --entry, defaults to .mycelium/adapter.yaml)")
 	entry := f.String("entry", "", "entry name (default: adapter default)")
 	extension := f.String("extension", "", "registered extension name@version")
 	project := f.String("project", "", "project policy for registered extension admission")
@@ -331,16 +335,20 @@ func portability(ctx context.Context, s stdio, args []string) error {
 	if err := f.Parse(args); err != nil {
 		return err
 	}
-	if f.NArg() != 0 || *entry != "" && *adapter == "" || *extension != "" && *adapter != "" {
-		return errors.New("usage: myce portability [--adapter FILE [--entry NAME] | --extension NAME@VERSION] [--json]")
+	checkEntry := *adapter != "" || *entry != ""
+	if f.NArg() != 0 || *extension != "" && checkEntry {
+		return errors.New("usage: myce portability [[--adapter FILE] [--entry NAME] | --extension NAME@VERSION] [--json]")
 	}
-	body := map[string]any{"extension": *extension, "project": *project}
-	if *adapter != "" {
-		wire, err := author.EntrySpec(ctx, *adapter, *entry, contract.Overrides{})
+	body := adviceRequest{Extension: *extension, Project: *project}
+	if checkEntry {
+		sub, err := author.Advice(ctx, cmpOr(*adapter, ".mycelium/adapter.yaml"), *entry, nil)
 		if err != nil {
 			return err
 		}
-		body["spec"] = wire
+		if sub.Spec.AuthoringOrigin != "adapter" {
+			return errors.New("--adapter requires an adapter file")
+		}
+		body.Spec, body.Recipe = &sub.Spec, sub.Extension
 	}
 	return advise(ctx, s, a, "/api/portability", body, nil)
 }

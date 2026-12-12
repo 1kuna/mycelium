@@ -3,12 +3,12 @@
 Detail for "Run every job on every machine it can" in [the guide](../SKILL.md#1-run-every-job-on-every-machine-it-can).
 
 ```sh
-myce portability                                                # what the fleet has
-myce portability --adapter .mycelium/adapter.yaml --entry NAME  # which machine kinds this entry covers
-myce spec check --resolve --entry NAME .mycelium/adapter.yaml   # eligible targets and tools still to verify
+myce portability                          # what the fleet has
+myce portability --entry NAME             # which machine kinds this entry covers
+myce spec check --resolve --entry NAME    # eligible targets and tools still to verify
 ```
 
-All three are read-only. Fix every uncovered target the report names that your code could run on.
+All three are read-only. The entry checks use `.mycelium/adapter.yaml`, including local variants before their first submission. For another adapter, pass `--adapter FILE` to portability or append `FILE` to the resolve command. Fix every uncovered target your code could run on.
 
 ## CPU work
 

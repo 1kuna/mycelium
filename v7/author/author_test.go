@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 )
 
 // myce init writes byte-for-byte the adapter r6.77 wrote.
@@ -98,6 +99,101 @@ func TestCheck(t *testing.T) {
 	}
 	if err := Check("testdata/golden/projects/quickstart/examples/quickstart.yaml", "missing"); err == nil {
 		t.Fatal("missing entry passed")
+	}
+}
+
+func TestAdviceKeepsLockAndIdentityWithoutBuildSources(t *testing.T) {
+	t.Chdir(project(t, "http-stage", false))
+	const path = "examples/adapters/http-stage.yaml"
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A build command bundles the full source a second time in recipe.Files.
+	adapter := strings.Replace(string(data), "backend: uv", "build: [sh, build.sh]", 1)
+	if err := os.WriteFile(path, []byte(adapter), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sub, err := Advice(t.Context(), path, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := sub.Extension
+	if x == nil || x.Digest == "" || x.Digest != sub.Spec.ExtensionDigest || len(x.Files) != 0 {
+		t.Fatal("advice must retain the exact extension identity and omit its source")
+	}
+	r := x.Variants[0].Environments["app"]
+	if _, ok := r.Files["requirements.txt"]; !ok || len(r.Files) != 1 || r.Key == "" || len(r.Build) == 0 {
+		t.Fatal("advice must carry only the environment key and lock")
+	}
+}
+
+func TestAdviceRecognizesPreparedNPMBuild(t *testing.T) {
+	t.Chdir(t.TempDir())
+	const adapter = `project: p
+entries:
+  demo:
+    source: {directory: src}
+    variants:
+      - target: {os: linux, arch: amd64, platform: cpu}
+        environments: {app: {backend: npm, lock_file: package-lock.json, build: [sh, build.sh]}}
+        execution: {main: {command: [node, app.js], environment: app}}
+        checks: {qualification: [sh, check.sh]}
+        baselines: {'extension:demo': {input: in.txt, output: out.txt, measure: exact, native: n, variation: v}}
+`
+	if err := os.Mkdir("src", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"adapter.yaml": adapter, "src/package.json": "{}", "src/package-lock.json": `{"lockfileVersion":3,"packages":{}}`,
+		"src/build.sh": "echo build", "src/app.js": "console.log(1)", "src/check.sh": "true",
+		"src/in.txt": "1", "src/out.txt": "1",
+	} {
+		if err := os.WriteFile(name, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sub, err := Entry(t.Context(), "adapter.yaml", "demo", contract.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	x, err := env.Register(*sub.Extension)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := env.RecipeKey(x.Variants[0].Environments["app"])
+	advice, err := Advice(t.Context(), "adapter.yaml", "demo", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(map[string]any{"spec": advice.Spec, "recipe": advice.Extension})
+	if err != nil {
+		t.Fatal(err)
+	}
+	view := contract.View{Machines: []contract.MachineView{{Ready: []string{key}, Fresh: true,
+		Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}},
+			LogicalCPUs: 4, ProjectNPM: true, Sandbox: []string{"bwrap"}}}}}
+	out, err := env.Portability(t.Context(), body, view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets := out.(env.PortabilityReport).Targets
+	if len(targets) != 1 || len(targets[0].Hosts) != 1 || targets[0].Hosts[0].Prepared != "ready" ||
+		targets[0].Hosts[0].Builds[key] != "ready" {
+		t.Fatalf("prepared npm key %q not recognized: %+v", key, targets)
+	}
+}
+
+func TestNarrowEntryToDeclaredCPU(t *testing.T) {
+	for _, platforms := range []string{"[cuda, cpu]", "{preferred: [metal, cpu]}"} {
+		a, err := decodeAdapter([]byte("project: p\nentries:\n  demo:\n    run: {command: [demo]}\n    needs: {platform: " + platforms + "}\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := a.selectEntry("demo", "cpu")
+		if err != nil || !reflect.DeepEqual(p.Needs.Platform, platform{Required: []string{"cpu"}}) {
+			t.Fatalf("narrow %s to CPU: %+v, %v", platforms, p.Needs.Platform, err)
+		}
 	}
 }
 

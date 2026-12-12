@@ -134,7 +134,7 @@ func TestMirrorCopiesAcceptedCheckpointsToTheNAS(t *testing.T) {
 		}
 		return ref
 	}
-	m := NewMirror(side.store, nas, contract.SystemClock{})
+	m := NewMirror(side.store, nas, contract.SystemClock{}, nil)
 	job := contract.Job{ID: "job-1", State: contract.StateRunning,
 		ResumeFiles: &contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/state.bin": put("one")}}}
 	if err := m.Pass(ctx, contract.View{Jobs: []contract.Job{job}}); err != nil {
@@ -190,7 +190,7 @@ func TestMirrorFailureIsShownAndRetriedWithoutAJobChange(t *testing.T) {
 	nas := filepath.Join(t.TempDir(), "nas")
 	writeFile(t, nas, nil) // a file where the mount should be: every write fails
 	clock := contract.NewFakeClock(time.Now())
-	m := NewMirror(side.store, nas, clock)
+	m := NewMirror(side.store, nas, clock, nil)
 	job := contract.Job{ID: "job-1", State: contract.StateRunning,
 		ResumeFiles: &contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/state.bin": ref}}}
 	ran := make(chan error, 1)

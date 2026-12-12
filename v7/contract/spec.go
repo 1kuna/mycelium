@@ -390,9 +390,10 @@ type ExtensionVariant struct {
 // equal keys build equal environments on equal targets.
 type EnvironmentRecipe struct {
 	Key              string            `json:"key" yaml:"-"`
-	ImageKey         string            `json:"image_key,omitempty" yaml:"-"`       // identity of the isolated image
-	WheelProject     string            `json:"wheel_project,omitempty" yaml:"-"`   // scope of uploaded wheel artifacts
-	PublicPackages   bool              `json:"public_packages,omitempty" yaml:"-"` // verified public lock, isolated from ordinary package caches
+	ImageKey         string            `json:"image_key,omitempty" yaml:"-"`        // identity of the isolated image
+	StagingEstimate  uint64            `json:"staging_estimate,omitempty" yaml:"-"` // estimated isolated build volume bytes from the lock
+	WheelProject     string            `json:"wheel_project,omitempty" yaml:"-"`    // scope of uploaded wheel artifacts
+	PublicPackages   bool              `json:"public_packages,omitempty" yaml:"-"`  // verified public lock, isolated from ordinary package caches
 	Platform         string            `json:"platform" yaml:"-"`
 	Backend          string            `json:"backend,omitempty" yaml:"backend,omitempty"`
 	Environment      string            `json:"environment,omitempty" yaml:"environment,omitempty"`

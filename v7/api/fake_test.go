@@ -324,7 +324,7 @@ func (f *fakeQueue) Receiver(ctx context.Context, project, name string) (contrac
 
 func (f *fakeQueue) FileStored(ctx context.Context, ref contract.FileRef) error { return nil }
 
-func (f *fakeQueue) WebhookSequence() uint64 {
+func (f *fakeQueue) EventSequence() uint64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.seq
