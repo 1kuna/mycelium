@@ -16,6 +16,7 @@ func (s *server) routes() {
 	m := s.mux
 	m.HandleFunc(contract.RoutePing, s.ping)
 	m.HandleFunc(contract.RouteSubmit, s.submit)
+	m.HandleFunc(contract.RouteReplicas, s.submit)
 	m.HandleFunc(contract.RouteSubmitNotify, s.submit)
 	m.HandleFunc(contract.RouteJob, s.job)
 	m.HandleFunc(contract.RouteJobLedger, s.ledger)
@@ -105,6 +106,7 @@ func (s *server) submit(w http.ResponseWriter, r *http.Request) {
 	}
 	req := contract.SubmitRequest{Spec: body.Spec}
 	req.Spec.SubmissionKey = key
+	req.Replicas = r.URL.Path == contract.RouteReplicas[len("POST "):]
 	if r.URL.Path == contract.RouteSubmitNotify[len("POST "):] {
 		req.NotifyTarget = r.Header.Get(contract.HeaderCompletionTarget)
 		if !targetPattern.MatchString(req.NotifyTarget) {

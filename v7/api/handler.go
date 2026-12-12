@@ -309,6 +309,9 @@ func failWith(w http.ResponseWriter, err error, extra map[string]any) {
 	if e.Message == "" {
 		body["error"] = cmp.Or(messages[e.Code], strings.ReplaceAll(e.Code, "_", " "))
 	}
+	if e.Available != nil {
+		body["available"] = *e.Available
+	}
 	if e.Field != "" {
 		body["field"] = e.Field
 	}

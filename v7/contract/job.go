@@ -371,6 +371,7 @@ type ResumeJobRequest struct {
 type SubmitRequest struct {
 	Spec         Spec
 	NotifyTarget string
+	Replicas     bool // require all initial grants in the submission transaction
 }
 
 // WaitRequest is POST /api/wait: up to 256 IDs, long-polled up to Seconds.
@@ -528,6 +529,7 @@ type Alert struct {
 // Codes are lowercase snake_case, at most 64 characters. Text is public;
 // private causes never reach it.
 type APIError struct {
+	Available  *int          `json:"available,omitempty"` // immediate replica capacity on refusal
 	Status     int           `json:"-"`
 	Code       string        `json:"code"`
 	Message    string        `json:"error"`

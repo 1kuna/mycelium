@@ -45,6 +45,9 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 		keyErr = &contract.APIError{Status: 400, Code: contract.CodeSubmissionInvalid, Message: "submission key must be 1-128 characters from A-Z, a-z, 0-9, dot, underscore, colon or hyphen"}
 	}
 	fp := store.Fingerprint(submitted)
+	if r.Replicas {
+		fp = "replicas:" + fp
+	}
 	q.mu.Lock()
 	if keyErr == nil && foldErr == nil {
 		if j, err := q.replay(submitted, fp); j != nil || err != nil {
@@ -80,7 +83,14 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 		inputErrs = q.cfg.CheckInputs(ctx, spec)
 	}
 	preflight := contract.ValidationErrors(append([]error{foldErr, keyErr, specErr, extErr, variantsErr, feasibleErr, filesErr}, inputErrs...)...)
-	if spec.After == nil && r.NotifyTarget == "" && preflight != nil {
+	if r.Replicas {
+		if err := validateReplicas(spec, preflight); err != nil {
+			return contract.Job{}, err
+		}
+		q.planMu.Lock()
+		defer q.planMu.Unlock()
+		q.refreshEstimator()
+	} else if spec.After == nil && r.NotifyTarget == "" && preflight != nil {
 		return contract.Job{}, preflight
 	}
 	var jobs []*store.Job
@@ -120,6 +130,11 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 				return err
 			}
 			j = q.createJobs(w, jobs)
+			if r.Replicas {
+				if err := q.grantReplicas(w, jobs, variants); err != nil {
+					return err
+				}
+			}
 			w.extra = append(w.extra, func(tx *store.Tx) error {
 				return enqueueSubmissionDeliveries(tx, j)
 			})
