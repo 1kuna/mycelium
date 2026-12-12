@@ -472,10 +472,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	a.proc, a.phase = proc, contract.PhaseRunning
 	// Read it now: its growth from the start is measured, and memory
 	// readings run every detection period from here on.
-	select {
-	case w.sampleWake <- struct{}{}:
-	default:
-	}
+	w.requestSample()
 	if l.WallTime > 0 {
 		a.wall = w.clock.After(l.WallTime)
 	}
@@ -531,6 +528,20 @@ func (w *worker) interrupted(a *attempt) (*contract.AttemptResult, bool) {
 	return &res, true
 }
 
+// A launch can disprove the last resource sample either before custody or
+// in the supervisor. A missing runtime facility also warrants a new inventory.
+func (w *worker) refreshAfterLaunchFault(cause *contract.Cause) {
+	if cause.Operation != "launch" || cause.Class != "host" {
+		return
+	}
+	if cause.Code == "launch_unavailable" {
+		w.mu.Lock()
+		w.readInv = true
+		w.mu.Unlock()
+	}
+	w.requestSample()
+}
+
 // refuse ends a launch the worker can't make. The queue settles it using
 // the reported cause. A stop or let-go
 // that cancelled the launch is reported as what it is instead.
@@ -541,6 +552,7 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	if res, stopped := w.interrupted(a); stopped {
 		return res
 	}
+	w.refreshAfterLaunchFault(cause)
 	if err != nil {
 		if cause.Operation == "environment" {
 			log.Printf("worker: %v: %s: %s; error: %.1024q", a.ref, cause.Code, cause.DetailCode, environmentErrorText(err))
@@ -550,8 +562,9 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	}
 	if a.spool != nil {
 		if err != nil {
-			if cause.Operation == "environment" {
-				fmt.Fprintf(a.spool, "mycelium: launch refused (%s): %s\n", cmp.Or(cause.DetailCode, cause.Code), cause.Reason)
+			var typed *contract.CauseError
+			if cause.Operation == "environment" || errors.As(err, &typed) {
+				fmt.Fprintf(a.spool, "mycelium: launch refused (%s): %s\n", cmp.Or(cause.DetailCode, cause.Code), cmp.Or(cause.Reason, cause.Operation))
 			} else {
 				fmt.Fprintf(a.spool, "mycelium: launch refused (%s): %v\n", cause.Code, err)
 			}
@@ -700,6 +713,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		peak.OverE = peak.Bytes > peak.Expected
 		res.Peaks["ram"] = peak
 	case exit.Cause != nil:
+		w.refreshAfterLaunchFault(exit.Cause)
 		res.Outcome, res.Cause = contract.OutcomeJobFault, exit.Cause
 		if exit.Cause.Class == "host" {
 			res.Outcome = contract.OutcomeHostFault

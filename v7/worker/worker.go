@@ -226,10 +226,7 @@ func (w *worker) run(ctx context.Context) error {
 		case <-w.clock.After(w.currentPeriod()):
 		case s := <-signals:
 			w.signal(ctx, s)
-			select {
-			case w.sampleWake <- struct{}{}:
-			default:
-			}
+			w.requestSample()
 		}
 	}
 }
@@ -300,10 +297,14 @@ func (w *worker) maintainDisk(ctx context.Context) {
 				}
 			}
 		}
-		select {
-		case w.sampleWake <- struct{}{}:
-		default:
-		}
+		w.requestSample()
+	}
+}
+
+func (w *worker) requestSample() {
+	select {
+	case w.sampleWake <- struct{}{}:
+	default:
 	}
 }
 
