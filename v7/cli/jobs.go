@@ -99,6 +99,16 @@ func status(ctx context.Context, s stdio, args []string) error {
 		}
 	}
 	_, err = fmt.Fprintf(s.out, "next: %s\n", next)
+	for _, row := range view.Replicas {
+		if err != nil {
+			return err
+		}
+		detail := row.Reason
+		if detail == "" {
+			detail = fmt.Sprintf("%d running, %d starting, %d draining", row.Running, row.Starting, row.Draining)
+		}
+		_, err = fmt.Fprintf(s.out, "replicas %s (%s) %s/%s: %s\n", row.Name, row.Parent, row.Machine, row.Device, detail)
+	}
 	return err
 }
 

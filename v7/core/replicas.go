@@ -9,6 +9,13 @@ import (
 	"mycelium/v7/store"
 )
 
+// The replay fingerprint records which endpoint created the parent.
+const replicaPrefix = "replicas:"
+
+func replicaSet(j *store.Job) bool {
+	return strings.HasPrefix(j.Fingerprint, replicaPrefix)
+}
+
 func validateReplicas(s contract.Spec, preflight error) error {
 	if preflight != nil {
 		return preflight

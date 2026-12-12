@@ -16,7 +16,8 @@ Mycelium sets `MYCE_DEVICE`, `MYCE_DEVICES`, `MYCE_GPU_COUNT`, `CUDA_VISIBLE_DEV
 
 A service controller can request an exact number of interactive copies
 through [immediate replica admission](https://github.com/1kuna/mycelium/blob/main/docs/services.md#immediate-replica-admission).
-Check each sidecar's readiness before sending requests.
+Check each sidecar's readiness before sending requests. `myce status` shows
+replica process counts per device and why a device holds none.
 
 A llama.cpp server as a sidecar of a job that fits one XPU card:
 

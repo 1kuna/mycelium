@@ -250,6 +250,7 @@ type DependencyState struct {
 // by piece name, naming the child job and attempt whose result the parent
 // took. Consumers gather each piece's outputs through it.
 type FanOutState struct {
+	Replicas bool                   `json:"replicas,omitempty"`
 	Next     int                    `json:"next"`
 	Children []string               `json:"children"`
 	Results  map[string]PieceResult `json:"results,omitempty"`
@@ -464,6 +465,7 @@ type LedgerEntry struct {
 // The menu-bar app reads jobs[].{id,name,project,state,machine,since} and
 // local.{queue,host}; keep those names.
 type CompactStatus struct {
+	Replicas []ReplicaDevice   `json:"replicas,omitempty"`
 	Now      time.Time         `json:"now"`
 	Release  string            `json:"queue_release"`
 	Counts   map[string]int    `json:"counts"`
@@ -475,6 +477,18 @@ type CompactStatus struct {
 	Detail   string            `json:"detail"`
 	Local    *CompactLocal     `json:"local,omitempty"`
 	Hosts    map[string]string `json:"host_states,omitempty"`
+}
+
+// ReplicaDevice counts process grants. The service checks connection readiness.
+type ReplicaDevice struct {
+	Parent   string `json:"parent"`
+	Name     string `json:"name"`
+	Machine  string `json:"machine"`
+	Device   string `json:"device"`
+	Starting int    `json:"starting"`
+	Running  int    `json:"running"`
+	Draining int    `json:"draining"`
+	Reason   string `json:"reason,omitempty"`
 }
 
 // FleetNumbers are MY-52's three numbers, live.

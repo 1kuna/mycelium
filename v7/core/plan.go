@@ -12,6 +12,9 @@ import (
 // kickLocked asks for a plan pass. Passes are coalesced: at most one runs
 // and one is pending. The caller holds q.mu.
 func (q *Queue) kickLocked() {
+	// A changed placement input invalidates empty-device advice until the
+	// next plan commits. Counts come directly from the read's custody.
+	q.plan.ReplicaReasons = nil
 	q.dirty = true
 	if q.planning || q.closed {
 		return
@@ -224,6 +227,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	}
 	if p := q.jobs[j.Parent]; p != nil && p.Spec.FanOut != nil {
 		v.Group, v.GroupLimit = p.ID, p.Spec.FanOut.MaxConcurrency
+		v.Replica = replicaSet(p)
 	}
 	v.Allowed = q.allowedMachines(s)
 	v.PinHost, v.PinDevice = pinsOf(s)
