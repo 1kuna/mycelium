@@ -395,6 +395,7 @@ func TestPublicRequirementPinsUseUV(t *testing.T) {
 		{"unresolved registry pin", "missing==1.0", false},
 		{"wrong authored registry hash", "fixture==1.0 \\\n --hash=sha256:" + strings.Repeat("0", 64), false},
 		{"mixed duplicate with wrong hash", "fixture==1.0 --hash=sha256:" + strings.Repeat("0", 64) + "\nfixture==1.0", false},
+		{"comment cannot hide a hash", "# comment \\\nfixture==1.0 --hash=sha256:" + strings.Repeat("0", 64) + "\nfixture==1.0", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			stage := t.TempDir()

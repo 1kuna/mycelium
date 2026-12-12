@@ -43,13 +43,16 @@ func publicPythonRecipe(r contract.EnvironmentRecipe) bool {
 	return publicUVLock(r.Files["uv.lock"], r.Files["pyproject.toml"])
 }
 
-// Parse continuations before checking pins so hashes on subsequent lines
-// belong to the same requirement. Keep URL fragments intact.
+// Match a comment through its last character so a backslash in a comment
+// cannot hide the next requirement. A URL fragment belongs to its URL.
+var requirementLayout = regexp.MustCompile(`(?m)(?:^|[ \t]+)#.*$|\\\r?\n`)
+
+// Submission and every reuse decision see the same logical requirements.
 func requirementLines(raw string) iter.Seq[string] {
 	return func(yield func(string) bool) {
-		lines := strings.NewReplacer("\\\r\n", " ", "\\\n", " ").Replace(strings.TrimPrefix(raw, "\uFEFF"))
+		lines := requirementLayout.ReplaceAllString(strings.TrimPrefix(raw, "\uFEFF"), " ")
 		for line := range strings.SplitSeq(lines, "\n") {
-			line = strings.TrimSpace(requirementComment.ReplaceAllString(line, ""))
+			line = strings.TrimSpace(line)
 			if line != "" && !yield(line) {
 				return
 			}
@@ -58,12 +61,7 @@ func requirementLines(raw string) iter.Seq[string] {
 }
 
 func publicRequirements(requirements string) bool {
-	requirements = strings.NewReplacer("\\\r\n", " ", "\\\n", " ").Replace(requirements)
-	for _, line := range strings.Split(requirements, "\n") {
-		line = strings.TrimSpace(strings.SplitN(line, "#", 2)[0])
-		if line == "" {
-			continue
-		}
+	for line := range requirementLines(requirements) {
 		flag, value, found := strings.Cut(line, "=")
 		if i := strings.IndexAny(line, " \t"); i >= 0 && (!found || i < len(flag)) {
 			flag, value = line[:i], strings.TrimSpace(line[i:])
