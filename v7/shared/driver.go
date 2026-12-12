@@ -142,16 +142,11 @@ func (d *Driver) Read(ctx context.Context, term uint64, fn func(*store.Tx) ([]by
 	return d.submit(ctx, term, Control, nil, fn, nil)
 }
 
-// CurrentSnapshot runs a potentially long read off the owner after a fresh
-// quorum barrier. The owner revokes the barrier before stepping a possible
-// higher term, while LeaderTerm can still report the old one. Discard
-// everything produced by fn if the final check fails.
+// CurrentSnapshot runs a potentially long read off the owner after ReadIndex
+// and local apply. A later step-down cannot undo those commits. Callers
+// combining the snapshot with memory must match their queue sequences.
 func (d *Driver) CurrentSnapshot(ctx context.Context, term uint64, fn func(*store.Tx) error) error {
-	var lost <-chan struct{}
-	_, err := d.Read(ctx, term, func(*store.Tx) ([]byte, error) {
-		lost = d.node.queue.lost
-		return nil, nil
-	})
+	_, err := d.Read(ctx, term, func(*store.Tx) ([]byte, error) { return nil, nil })
 	if err != nil {
 		return err
 	}
@@ -159,14 +154,10 @@ func (d *Driver) CurrentSnapshot(ctx context.Context, term uint64, fn func(*stor
 	if d.node.progress.stopped() {
 		return ErrWithdrawn
 	}
-	select {
-	case <-ctx.Done():
+	if ctx.Err() != nil {
 		return ctx.Err()
-	case <-lost:
-		return ErrUnavailable
-	default:
-		return err
 	}
+	return err
 }
 
 // LocalSnapshot lets a new leader rebuild private state outside the Raft

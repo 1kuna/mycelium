@@ -178,18 +178,7 @@ func (n *Node) Step(from uint64, data []byte) error {
 	default:
 		return errors.New("shared: unsupported peer message")
 	}
-	return n.run(func() error { return n.stepPeer(m) })
-}
-
-// RawNode can become a follower and then block in Storage.Term inside
-// Step. Fence replies before handing Raft a possible higher term. A
-// pre-vote request or grant only advertises a prospective term.
-func (n *Node) stepPeer(m pb.Message) error {
-	prospective := m.Type == pb.MsgPreVote || m.Type == pb.MsgPreVoteResp && !m.Reject
-	if n.queue != nil && !prospective && m.Term > n.raw.BasicStatus().Term {
-		n.queue.fenceReplies()
-	}
-	return n.raw.Step(m)
+	return n.run(func() error { return n.raw.Step(m) })
 }
 
 // LeaderTerm gates proposal admission on local apply of the new-term

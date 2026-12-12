@@ -112,5 +112,5 @@ func (n *Node) receivePart(m pb.Message) error {
 	if msg.From != p.from || msg.To != n.cfg.Member || msg.Type != pb.MsgApp || msg.Term == 0 {
 		return errors.New("shared: invalid reassembled append")
 	}
-	return n.stepPeer(msg)
+	return n.raw.Step(msg)
 }

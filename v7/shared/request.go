@@ -26,6 +26,7 @@ type Request struct {
 	stopped <-chan struct{}
 	lost    <-chan struct{}
 	ready   chan struct{}
+	op      *store.Operation
 	reply   Reply
 	err     error
 
@@ -33,7 +34,6 @@ type Request struct {
 	term, readIndex, proposal uint64
 	token                     []byte
 	deadline                  time.Time
-	op                        *store.Operation
 	fn                        func(*store.Tx) ([]byte, error)
 	receipt                   store.Receipt
 	publish                   func(uint64)
@@ -46,16 +46,26 @@ func (r *Request) Wait() (Reply, error) {
 	case <-r.lost:
 	case <-r.ready:
 	}
-	// Fence even a result already buffered when leadership ended.
+	// A buffered read has already passed ReadIndex and local apply.
+	// Write replies, including replayed receipts, still require the term.
+	lost := r.lost
+	if r.op == nil {
+		lost = nil
+	}
 	select {
 	case <-r.ctx.Done():
 		return Reply{}, r.ctx.Err()
 	case <-r.stopped:
 		return Reply{}, ErrWithdrawn
-	case <-r.lost:
+	case <-lost:
 		return Reply{}, ErrUnavailable
 	default:
+	}
+	select {
+	case <-r.ready:
 		return r.reply, r.err
+	default:
+		return Reply{}, ErrUnavailable
 	}
 }
 
@@ -91,18 +101,11 @@ func (q *queueState) publish(e pb.Entry) error {
 	return nil
 }
 
-// An in-lease leader may ignore a higher-term vote. Callers can retry,
-// but only a confirmed step-down can discard pending publication.
-func (q *queueState) fenceReplies() {
+func (q *queueState) stepDown() {
 	if q.lost != nil {
 		close(q.lost)
-		q.lost = nil
+		q.lost, q.pending, q.unconfirmed = nil, nil, 0
 	}
-}
-
-func (q *queueState) stepDown() {
-	q.fenceReplies()
-	q.pending, q.unconfirmed = nil, 0
 }
 
 func (q *queueState) finish(reply Reply, err error) {

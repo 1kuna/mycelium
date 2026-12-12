@@ -87,7 +87,6 @@ func (l *Leader) checkImage(tx *store.Tx) error {
 
 // currentView matches published memory with a quorum-backed snapshot.
 // project takes ownership of q.mu and releases it before any bulk work.
-// Never expose a partial result if the term ends during projection.
 func currentView[T any](ctx context.Context, l *Leader, project func(queueView) (T, error)) (T, error) {
 	var out T
 	err := l.driver.CurrentSnapshot(ctx, l.term, func(tx *store.Tx) error {
