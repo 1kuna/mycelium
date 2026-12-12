@@ -94,6 +94,9 @@ func (s *sweeper) Need(_ context.Context, _ string, b uint64) error {
 	s.needs = append(s.needs, b)
 	return nil
 }
+func (s *sweeper) Reserve(ctx context.Context, path string, b uint64) (func(), error) {
+	return func() {}, s.Need(ctx, path, b)
+}
 
 func newCache(t *testing.T) (*Cache, *execRunner, *sweeper) {
 	r, sw := &execRunner{}, &sweeper{}

@@ -445,7 +445,8 @@ func (w *worker) recover(ctx context.Context) error {
 			a.phase = contract.PhaseExited
 			a.cleaning, a.settled = true, true
 			w.attempts[rec.Ref] = a
-			if rec.Preserved || !rec.DeleteTree {
+			preserve := rec.Preserved || !rec.DeleteTree
+			if preserve {
 				// Legacy exact exit journals do not say whether private
 				// data was accepted. Keep any bytes still present.
 				if _, err := os.Lstat(rec.Dirs.Root); rec.Preserved || !errors.Is(err, fs.ErrNotExist) {
@@ -453,15 +454,26 @@ func (w *worker) recover(ctx context.Context) error {
 						log.Printf("worker: preserved %s; receipt: %v", rec.Dirs.Root, err)
 					}
 				}
-				a.phase = contract.PhaseReleased
-				continue
+				if w.cfg.Node.CacheRoot == "" {
+					a.phase = contract.PhaseReleased
+					continue
+				}
+				if _, err := os.Lstat(w.imageCopyRoot(rec.Dirs.Root)); errors.Is(err, fs.ErrNotExist) {
+					a.phase = contract.PhaseReleased
+					continue
+				}
 			}
 			// Keep exact release in the ledger until the tree is gone, but
 			// let the worker check in and adopt other attempts in the meantime.
 			w.wg.Add(1)
 			go func() {
 				defer w.wg.Done()
-				if w.retryDeletion(a, func() error { return w.removeReleasedTree(a.dirs.Root) }) {
+				if w.retryDeletion(a, func() error {
+					if preserve {
+						return w.releaseImageCopy(a.dirs.Root)
+					}
+					return w.removeReleasedTree(a.dirs.Root)
+				}) {
 					w.setPhase(a, contract.PhaseReleased)
 				}
 			}()
@@ -513,6 +525,7 @@ func (w *worker) recover(ctx context.Context) error {
 			a := w.newAttempt(rec.Launch, rec)
 			a.phase, a.recoveredHold = contract.PhaseRecovering, holds[rec.Ref]
 			w.attempts[rec.Ref] = a
+			w.wg.Go(func() { w.releaseRecoveredAttempt(a) })
 			continue
 		}
 		w.prevSession = rec.Session
@@ -569,7 +582,7 @@ func (w *worker) checkRecoveredExits() {
 	w.mu.Lock()
 	pending := map[*attempt]contract.Custody{}
 	for _, a := range w.attempts {
-		if a.phase == contract.PhaseRecovering {
+		if a.phase == contract.PhaseRecovering && !a.cleaning {
 			pending[a] = *a.rec.Custody
 		}
 	}
@@ -579,14 +592,31 @@ func (w *worker) checkRecoveredExits() {
 			continue
 		}
 		w.mu.Lock()
-		w.rememberRelease(a, true)
-		a.phase = contract.PhaseReleased
-		hold := a.recoveredHold
-		a.recoveredHold = nil
+		if !a.cleaning {
+			a.cleaning = true
+			close(a.exited)
+		}
 		w.mu.Unlock()
-		hold()
-		w.poke()
 	}
+}
+
+func (w *worker) releaseRecoveredAttempt(a *attempt) {
+	select {
+	case <-w.ctx.Done():
+		return
+	case <-a.exited:
+	}
+	if !w.retryDeletion(a, func() error { return w.releaseImageCopy(a.dirs.Root) }) {
+		return
+	}
+	w.mu.Lock()
+	w.rememberRelease(a, true)
+	a.phase = contract.PhaseReleased
+	hold := a.recoveredHold
+	a.recoveredHold = nil
+	w.mu.Unlock()
+	hold()
+	w.poke()
 }
 
 // rememberRelease replaces the launch payload with an exact exit receipt.

@@ -338,7 +338,7 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		if err != nil {
 			act.CloseViews()
 			c.Release(append(act.SidecarKeys, act.Key)...)
-			return contract.Activation{}, err
+			return contract.Activation{View: act.View, ViewReason: act.ViewReason}, err
 		}
 	}
 	return act, nil
@@ -425,6 +425,9 @@ func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contrac
 			req.ViewRoot = r.ViewRoot + "-sidecar-" + fmt.Sprint(len(act.SidecarKeys))
 		}
 		sa, err := c.prepareRecipe(ctx, recipe, req, logs)
+		if isImageRecipe(recipe) {
+			act.ViewReason = cmp.Or(sa.ViewReason, act.ViewReason)
+		}
 		if err != nil {
 			return err
 		}

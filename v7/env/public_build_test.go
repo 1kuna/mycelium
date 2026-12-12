@@ -833,6 +833,66 @@ func TestColdWheelImageJournalsOnlyTheBuildBeforeLaunchFallback(t *testing.T) {
 	}
 }
 
+type wheelSupportRunner struct{ stepRunner }
+
+func (*wheelSupportRunner) ProtectsWheelImages() bool { return true }
+
+func TestLaunchCopyBudgetIncludesAllocation(t *testing.T) {
+	const block = 4096
+	source := t.TempDir()
+	for i := range 32 {
+		mustWrite(t, filepath.Join(source, fmt.Sprint(i)), []byte("x"), 0600)
+	}
+	sparse := filepath.Join(source, "sparse")
+	mustWrite(t, sparse, nil, 0600)
+	if err := os.Truncate(sparse, 3*block+1); err != nil {
+		t.Fatal(err)
+	}
+	got, err := launchCopyBytes(t.Context(), source, block)
+	if minimum := uint64((32*2 + 4 + 1 + 2) * block); err != nil || got < minimum {
+		t.Fatalf("launch copy estimate %d, want at least %d: %v", got, minimum, err)
+	}
+}
+
+func TestSidecarFallbackCarriesViewReason(t *testing.T) {
+	cacheRoot := t.TempDir()
+	c := NewWithProjectWheels(cacheRoot, nil, &wheelSupportRunner{},
+		func(context.Context, string, contract.FileRef, string) error {
+			return errors.New("unexpected download")
+		}).(*Cache)
+	c.public.cloneTree = func(context.Context, string, string) string { return "" }
+	sidecar := contract.EnvironmentRecipe{LockFile: wheelPlanFile, Python: "3.12",
+		Files: map[string][]byte{wheelPlanFile: []byte("lock-version = '1.0'\ncreated-by = 'uv'\npackages = []\n")}}
+	sidecar.Key = publicRecipeKey(sidecar)
+	image := c.public.envDir(sidecar.Key)
+	mustWrite(t, filepath.Join(image, markerFile), []byte(`{"key":"`+sidecar.Key+`","public":true,"wheel_records_checked":true}`), 0600)
+	mustWrite(t, filepath.Join(image, "venv", "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
+	mustWrite(t, filepath.Join(image, "venv", "bin", "python"), nil, 0700)
+	target := contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}
+	extension := &contract.Extension{Digest: "fixture", Variants: []contract.ExtensionVariant{{
+		Target: target, Environments: map[string]contract.EnvironmentRecipe{"helper": sidecar},
+		Execution: contract.ExecutionSpec{
+			Main:     contract.ExecutionMember{Command: []string{"true"}},
+			Sidecars: []contract.Sidecar{{Name: "helper", Environment: "helper", Command: []string{"true"}}},
+		},
+	}}}
+	main := contract.EnvironmentRecipe{Build: []string{"/bin/true"}}
+	main.Key = RecipeKey(main)
+	mustWrite(t, filepath.Join(c.envDir(main.Key), markerFile), fmt.Appendf(nil, `{"key":%q}`, main.Key), 0600)
+	var reported string
+	act, err := c.Prepare(t.Context(), contract.EnvRequest{
+		Recipe:    main,
+		Extension: extension, Target: target, SidecarRecipes: []contract.EnvironmentRecipe{sidecar},
+		ViewRoot:      filepath.Join(t.TempDir(), "view"),
+		ImageCopyRoot: filepath.Join(ProjectWheelCache(cacheRoot), contract.ImageCopiesDir, "attempt"),
+		ViewFailed:    func(reason string) { reported = reason },
+	})
+	if err != nil || len(act.ImageCopies) != 1 || reported == "" || act.ViewReason != reported {
+		t.Fatalf("sidecar launch = %+v, withdrawal %q, error %v", act, reported, err)
+	}
+	c.Release(append(act.SidecarKeys, act.Key)...)
+}
+
 func TestOrdinaryPythonLockExplainsMissingImage(t *testing.T) {
 	for _, tc := range []struct {
 		lock, reason string

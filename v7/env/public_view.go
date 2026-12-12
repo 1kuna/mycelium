@@ -229,9 +229,22 @@ func (c *Cache) copyLaunchImage(ctx context.Context, source string, req contract
 		return contract.Activation{}, viewUnavailable("the worker has no protected location for an environment copy")
 	}
 	if c.sweep != nil {
-		if err := c.sweep.Need(ctx, parent, m.Bytes); err != nil {
+		if err := os.MkdirAll(parent, 0700); err != nil {
 			return contract.Activation{}, err
 		}
+		block, err := localfs.AllocationBlockSize(parent)
+		if err != nil {
+			return contract.Activation{}, err
+		}
+		bytes, err := launchCopyBytes(ctx, source, block)
+		if err != nil {
+			return contract.Activation{}, err
+		}
+		release, err := c.sweep.Reserve(ctx, parent, bytes)
+		if err != nil {
+			return contract.Activation{}, err
+		}
+		defer release()
 	}
 	if err := os.MkdirAll(req.ImageCopyRoot, 0700); err != nil {
 		return contract.Activation{}, err
@@ -254,6 +267,39 @@ func (c *Cache) copyLaunchImage(ctx context.Context, source string, req contract
 	act := activation(dest, m)
 	act.ImageCopies = []string{dest}
 	return act, ctx.Err()
+}
+
+func launchCopyBytes(ctx context.Context, source string, block uint64) (uint64, error) {
+	// Round each entry to the destination's block size because CopyFS
+	// writes logical bytes, including any sparse or compressed data.
+	// Budget a further block per entry for metadata, plus the attempt directory.
+	if block == 0 {
+		return 0, errors.New("could not determine allocation block size for the launch copy")
+	}
+	total := block
+	err := filepath.WalkDir(source, func(_ string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		size := uint64(info.Size())
+		blocks := 1 + size/block
+		if size%block != 0 {
+			blocks++
+		}
+		if blocks > (^uint64(0)-total)/block {
+			return errors.New("launch copy size exceeds the disk accounting limit")
+		}
+		total += blocks * block
+		return nil
+	})
+	return total, err
 }
 
 // The kernel's work directory and volatile marker can be mode 000.

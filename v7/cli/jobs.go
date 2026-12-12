@@ -83,7 +83,17 @@ func status(ctx context.Context, s stdio, args []string) error {
 		return err
 	}
 	state, sentence, next := fleetSummary(view)
-	_, err = fmt.Fprintf(s.out, "%s: %s.\nnext: %s\n", state, sentence, next)
+	if _, err := fmt.Fprintf(s.out, "%s: %s.\n", state, sentence); err != nil {
+		return err
+	}
+	for _, m := range view.Machines {
+		if reason := oneLine(m.WheelImageViewFailure); reason != "" {
+			if _, err := fmt.Fprintf(s.out, "%s wheel images unavailable: %s\n", m.ID, reason); err != nil {
+				return err
+			}
+		}
+	}
+	_, err = fmt.Fprintf(s.out, "next: %s\n", next)
 	return err
 }
 

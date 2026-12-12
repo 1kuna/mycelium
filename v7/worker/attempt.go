@@ -375,7 +375,12 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		defer act.CloseViews()
 		view := act.View
 		if reason := cmp.Or(act.ViewReason, env.WheelImageReason(err)); reason != "" {
-			view = &contract.EnvironmentView{Reason: reason}
+			var reported contract.EnvironmentView
+			if act.View != nil {
+				reported = *act.View
+			}
+			reported.Reason = reason
+			view = &reported
 		}
 		w.mu.Lock()
 		a.rec.EnvironmentView = view
@@ -1091,6 +1096,9 @@ func (w *worker) end(a *attempt) {
 	case a.dirs.Root == "":
 	case keep:
 		if !w.retryDeletion(a, func() error {
+			if err := w.releaseImageCopy(a.dirs.Root); err != nil {
+				return err
+			}
 			return w.preserveAttempt(a.dirs.Root, "exit or result custody unconfirmed")
 		}) {
 			return

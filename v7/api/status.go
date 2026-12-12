@@ -175,6 +175,7 @@ func compactMachine(v contract.View, m contract.MachineView) contract.CompactMac
 		detail = append(detail, fmt.Sprintf("pending release (%d)", c.ReleasePending))
 	}
 	viewFailure := m.Inventory.WheelImageViewFailure
+	c.WheelImageViewFailure = viewFailure
 	if viewFailure != "" {
 		detail = append(detail, "wheel images: "+viewFailure)
 	}

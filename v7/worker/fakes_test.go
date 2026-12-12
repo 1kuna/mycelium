@@ -419,8 +419,11 @@ func (fakeEnvs) Entries() []contract.CacheEntry                { return nil }
 func (fakeEnvs) Remove(context.Context, string) error          { return nil }
 func (fakeSweeper) Register(contract.Evictable)                {}
 func (fakeSweeper) Need(context.Context, string, uint64) error { return nil }
-func (fakeSweeper) SetNeeded(map[string]string)                {}
-func (fakeSweeper) Trim(context.Context, string, bool) error   { return nil }
+func (fakeSweeper) Reserve(context.Context, string, uint64) (func(), error) {
+	return func() {}, nil
+}
+func (fakeSweeper) SetNeeded(map[string]string)              {}
+func (fakeSweeper) Trim(context.Context, string, bool) error { return nil }
 
 type fakeSweeper struct{}
 

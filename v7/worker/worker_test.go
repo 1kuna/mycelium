@@ -2294,6 +2294,111 @@ func TestRestartPreservesReleasedTreeWithoutDeletionAuthorization(t *testing.T) 
 	}
 }
 
+func TestPreservedReleaseRemovesLaunchCopy(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
+			h := newHarness(t)
+			h.api.custodyProofs = true
+			h.w.custodyProofs = true
+			h.w.cfg.Node.CacheRoot = t.TempDir()
+			dirs := attemptDirs(h.root, "job-1-1")
+			if err := makeDirs(dirs); err != nil {
+				t.Fatal(err)
+			}
+			output := filepath.Join(dirs.Work, "result")
+			if err := os.WriteFile(output, []byte("local result"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			copy := h.w.imageCopyRoot(dirs.Root)
+			if err := os.MkdirAll(filepath.Join(copy, "main"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			rec := record{Ref: ref1, Session: h.w.session, Dirs: dirs, PrivateData: true}
+			if !restart {
+				a := h.w.newAttempt(contract.Launch{Ref: ref1}, rec)
+				h.w.end(a)
+			} else {
+				rec.Released, rec.Preserved = true, true
+				if err := writeRecord(h.root, rec); err != nil {
+					t.Fatal(err)
+				}
+				cfg := h.w.cfg
+				h.stop()
+				h.w.wg.Wait()
+				w, err := newWorker(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, stop := context.WithCancel(t.Context())
+				defer func() { stop(); w.wg.Wait() }()
+				if err := w.start(ctx); err != nil {
+					t.Fatal(err)
+				}
+				h.w, h.ctx = w, ctx
+				h.until(h.gone(ref1), false)
+				if _, err := os.Stat(recordPath(h.root, ref1)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("release journal survived acknowledgement: %v", err)
+				}
+			}
+			if _, err := os.Stat(copy); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("released attempt retained its launch copy: %v", err)
+			}
+			if b, err := os.ReadFile(output); err != nil || string(b) != "local result" {
+				t.Fatalf("preserved result = %q, %v", b, err)
+			}
+		})
+	}
+}
+
+func TestSweepRemovesOnlyReleasedLaunchCopies(t *testing.T) {
+	h := newHarness(t)
+	h.stop()
+	h.w.wg.Wait()
+	cfg := h.config()
+	cfg.Node.CacheRoot = t.TempDir()
+	cfg.Sweeper = files.NewSweeper()
+	w, err := newWorker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveRef := contract.AttemptRef{Job: "job-1", Attempt: 2}
+	live := w.imageCopyRoot(attemptDirs(h.root, "job-1-2").Root)
+	released := w.imageCopyRoot(attemptDirs(h.root, "job-1-1").Root)
+	// Simulate a restart after the exact-release rename but before unlinking.
+	orphan := filepath.Join(filepath.Dir(filepath.Dir(released)), "released-launch-copies", "job-1-1")
+	unverified := w.imageCopyRoot(attemptDirs(h.root, "job-1-3").Root)
+	for _, copy := range []string{orphan, live, unverified} {
+		path := filepath.Join(copy, "main", "package")
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	liveDirs := attemptDirs(h.root, "job-1-2")
+	if err := writeRecord(h.root, record{Ref: liveRef, Session: h.w.session, Dirs: liveDirs,
+		Launch: contract.Launch{Ref: liveRef}}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	defer func() { stop(); w.wg.Wait() }()
+	if err := w.start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Sweeper.Trim(ctx, cfg.Node.CacheRoot, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(orphan); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("released launch copy survived sweep: %v", err)
+	}
+	for _, copy := range []string{live, unverified} {
+		if data, err := os.ReadFile(filepath.Join(copy, "main", "package")); err != nil || string(data) != "fixture" {
+			t.Fatalf("sweep touched a copy without release proof: %q, %v", data, err)
+		}
+	}
+}
+
 func TestStaleEphemeralAttemptPreservesUnacceptedOutput(t *testing.T) {
 	h := newHarness(t)
 	h.api.custodyProofs = true
@@ -2498,6 +2603,35 @@ func TestRemoveReleasedAttemptWithVolatileWorkdir(t *testing.T) {
 	}
 	if err := (&worker{}).removeReleasedTree(root); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type viewAndSidecarFallbackEnvs struct{ fakeEnvs }
+
+func (viewAndSidecarFallbackEnvs) Prepare(context.Context, contract.EnvRequest) (contract.Activation, error) {
+	return contract.Activation{
+		View:       &contract.EnvironmentView{Method: "overlayfs", Duration: time.Second},
+		ViewReason: "the worker could not create a copy-on-write environment view",
+	}, nil
+}
+
+func TestDeletionReceiptIncludesViewAndSidecarFallback(t *testing.T) {
+	h := newHarness(t)
+	h.w.cfg.Envs = viewAndSidecarFallbackEnvs{}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.WorkerData = contract.WorkerDataEphemeral
+		l.Extension = &contract.Extension{}
+	})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	h.runner.proc(0).exit(contract.Exit{Code: 0})
+	h.until(h.phase(ref1, contract.PhaseReleased), false)
+	h.cycle()
+	r, ok := h.report(ref1)
+	want := contract.EnvironmentView{Method: "overlayfs", Duration: time.Second,
+		Reason: "the worker could not create a copy-on-write environment view"}
+	if !ok || r.Deletion == nil || !r.Deletion.Verified || r.Deletion.EnvironmentView == nil || *r.Deletion.EnvironmentView != want {
+		t.Fatalf("deletion report lost the main view or sidecar fallback: %+v", r.Deletion)
 	}
 }
 

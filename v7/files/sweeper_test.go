@@ -4,11 +4,43 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
 )
+
+func TestCopyAdmissionsReserveSharedVolumeHeadroom(t *testing.T) {
+	volume := t.TempDir()
+	s := NewSweeper()
+	s.(*sweeper).disk = func(string) (uint64, uint64, error) { return 46 * gib, 1000 * gib, nil }
+	var wg sync.WaitGroup
+	admitted := make(chan func(), 2)
+	for range 2 {
+		wg.Go(func() {
+			unreserve, err := s.Reserve(t.Context(), volume, 4*gib)
+			if err == nil {
+				admitted <- unreserve
+			} else if !errors.Is(err, ErrNoRoom) {
+				t.Errorf("unexpected admission error: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	if n := len(admitted); n != 1 {
+		t.Fatalf("%d concurrent copies admitted against 6 GiB of headroom", n)
+	}
+	if err := s.Need(t.Context(), volume, 3*gib); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("non-copy demand ignored the reservation: %v", err)
+	}
+	(<-admitted)()
+	unreserve, err := s.Reserve(t.Context(), volume, 4*gib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unreserve()
+}
 
 // shelf is an Evictable whose removals free bytes on a fake disk.
 type shelf struct {

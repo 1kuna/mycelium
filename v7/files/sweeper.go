@@ -13,17 +13,19 @@ import (
 // fixed disk number: every cache and store shares the room above it, none
 // has a size of its own, and any of them that needs room asks here.
 type sweeper struct {
-	pass   sync.Mutex // one pass at a time
-	mu     sync.RWMutex
-	owners []contract.Evictable
-	needed map[string]string // current keys protected by the queue
-	disk   func(string) (free, total uint64, err error)
+	pass     sync.Mutex // one pass at a time
+	mu       sync.RWMutex
+	owners   []contract.Evictable
+	needed   map[string]string // current keys protected by the queue
+	spaceMu  sync.Mutex        // serialize the free-space sample and reservation
+	reserved map[uint64]uint64 // device -> outstanding write budget
+	disk     func(string) (free, total uint64, err error)
 }
 
 // NewSweeper returns the machine's sweep. It decides by need and recency,
 // never by elapsed time, so it reads no clock.
 func NewSweeper() contract.Sweeper {
-	return &sweeper{disk: usage}
+	return &sweeper{disk: usage, reserved: make(map[uint64]uint64)}
 }
 
 // SetNeeded publishes the latest cache keys protected by the queue.
@@ -47,28 +49,64 @@ var ErrNoRoom = errors.New("not enough disk above the floor")
 // Running, queued and registered extension references are protected.
 // Bytes 0 restores the floor.
 func (s *sweeper) Need(ctx context.Context, volume string, bytes uint64) error {
-	return s.sweep(ctx, volume, func(free, total uint64) bool {
+	_, err := s.sweep(ctx, volume, fitsAboveFloor(bytes), true, 0)
+	return err
+}
+
+func (s *sweeper) Reserve(ctx context.Context, volume string, bytes uint64) (func(), error) {
+	dev, err := s.sweep(ctx, volume, fitsAboveFloor(bytes), true, bytes)
+	if err != nil {
+		return nil, err
+	}
+	return sync.OnceFunc(func() {
+		s.spaceMu.Lock()
+		defer s.spaceMu.Unlock()
+		s.reserved[dev] -= bytes
+		if s.reserved[dev] == 0 {
+			delete(s.reserved, dev)
+		}
+	}), nil
+}
+
+func fitsAboveFloor(bytes uint64) func(free, total uint64) bool {
+	return func(free, total uint64) bool {
 		floor := Floor(total)
 		return free >= floor && free-floor >= bytes
-	}, true)
+	}
 }
 
 // Trim is best effort. Only foreground writes are refused for lack of room.
 func (s *sweeper) Trim(ctx context.Context, volume string, all bool) error {
-	return s.sweep(ctx, volume, func(free, total uint64) bool {
+	_, err := s.sweep(ctx, volume, func(free, total uint64) bool {
 		return !all && free >= max(Floor(total), min(total/5, 150*gib))
-	}, false)
+	}, false, 0)
+	return err
 }
 
-func (s *sweeper) sweep(ctx context.Context, volume string, enough func(free, total uint64) bool, required bool) error {
+func (s *sweeper) sweep(ctx context.Context, volume string, enough func(free, total uint64) bool, required bool, reserve uint64) (uint64, error) {
 	path := existing(volume)
+	dev, err := device(path)
+	if err != nil {
+		return 0, err
+	}
 	fits := func() (bool, error) {
+		s.spaceMu.Lock()
+		defer s.spaceMu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		free, total, err := s.disk(path)
-		return enough(free, total), err
+		if err != nil || !enough(free-min(free, s.reserved[dev]), total) {
+			return false, err
+		}
+		if reserve != 0 {
+			s.reserved[dev] += reserve
+		}
+		return true, nil
 	}
 	// A foreground stage that already fits needn't wait for background unlinks.
 	if ok, err := fits(); err != nil || ok {
-		return err
+		return dev, err
 	}
 	s.pass.Lock()
 	defer s.pass.Unlock()
@@ -76,11 +114,7 @@ func (s *sweeper) sweep(ctx context.Context, volume string, enough func(free, to
 	owners, needed := s.owners, s.needed
 	s.mu.RUnlock()
 	if ok, err := fits(); err != nil || ok {
-		return err
-	}
-	dev, err := device(path)
-	if err != nil {
-		return err
+		return dev, err
 	}
 	type candidate struct {
 		owner contract.Evictable
@@ -123,7 +157,7 @@ func (s *sweeper) sweep(ctx context.Context, volume string, enough func(free, to
 	var failed []error
 	for _, c := range all {
 		if err := ctx.Err(); err != nil {
-			return err
+			return dev, err
 		}
 		s.mu.RLock()
 		held := protectedEntry(s.needed, c.entry)
@@ -136,13 +170,13 @@ func (s *sweeper) sweep(ctx context.Context, volume string, enough func(free, to
 			continue
 		}
 		if ok, err := fits(); err != nil || ok {
-			return err
+			return dev, err
 		}
 	}
 	if required {
-		return fail("disk", "storage_full", "", errors.Join(append(failed, ErrNoRoom)...))
+		return dev, fail("disk", "storage_full", "", errors.Join(append(failed, ErrNoRoom)...))
 	}
-	return errors.Join(failed...)
+	return dev, errors.Join(failed...)
 }
 
 func protectedEntry(needed map[string]string, e contract.CacheEntry) bool {

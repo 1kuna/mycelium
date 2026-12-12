@@ -40,8 +40,9 @@ Linux OverlayFS. Package installs into that view are private to the attempt.
 A [`pylock.toml` wheel recipe](submit.md#prebuilt-python-wheels) requires a
 verified image. If a Linux worker cannot create a launch view for a wheel
 recipe or isolated image, the attempt uses a writable copy protected from
-other attempts. The worker reports the failure in `myce status` and stops
-advertising views until a fresh probe succeeds after restart.
+other attempts if the worker can reserve enough disk above its floor. Plain
+`myce status` shows the failed worker and reason. The worker stops advertising
+views until a fresh probe succeeds after restart.
 
 Confirm deletion in `worker_data_deletions["ATTEMPT"]` of
 `myce status JOB_ID --json`. Check `verified: true` and the `removed` scopes.

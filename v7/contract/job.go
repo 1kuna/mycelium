@@ -505,14 +505,15 @@ type CompactJob struct {
 }
 
 type CompactMachine struct {
-	ID             string `json:"id"`
-	Personal       bool   `json:"personal,omitempty"`
-	Kind           string `json:"kind"`
-	State          string `json:"state"`
-	Version        string `json:"version,omitempty"`
-	Running        int    `json:"running"`
-	ReleasePending int    `json:"release_pending,omitempty"`
-	Detail         string `json:"detail,omitempty"`
+	ID                    string `json:"id"`
+	Personal              bool   `json:"personal,omitempty"`
+	Kind                  string `json:"kind"`
+	State                 string `json:"state"`
+	Version               string `json:"version,omitempty"`
+	Running               int    `json:"running"`
+	ReleasePending        int    `json:"release_pending,omitempty"`
+	Detail                string `json:"detail,omitempty"`
+	WheelImageViewFailure string `json:"wheel_image_view_failure,omitempty"`
 }
 
 type CompactLocal struct {

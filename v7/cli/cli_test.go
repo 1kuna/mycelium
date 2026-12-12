@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -205,6 +207,18 @@ func TestEntryRunIncludesPortabilityInReceiptOutput(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &r); code != 0 || err != nil || r.Portability == nil ||
 		r.Portability.EligibleMachines != 1 || !strings.Contains(stderr, "darwin/arm64/metal") {
 		t.Fatalf("exit %d stdout %q stderr %q decode %v", code, stdout, stderr, err)
+	}
+}
+
+func TestStatusPrintsWheelImageWithdrawal(t *testing.T) {
+	const reason = "the worker could not create a copy-on-write environment view"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"hyphas":[{"id":"worker-a","detail":%q,"wheel_image_view_failure":%q}]}`, "wheel images: "+reason, reason)
+	}))
+	defer srv.Close()
+	out, stderr, code := runCLI(t, srv.URL, "", "status")
+	if code != 0 || !strings.Contains(out, "worker-a") || !strings.Contains(out, reason) {
+		t.Fatalf("plain status exit %d: stdout %q, stderr %q", code, out, stderr)
 	}
 }
 

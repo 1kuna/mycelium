@@ -262,6 +262,14 @@ func (w *worker) maintainDisk(ctx context.Context) {
 			if err := w.cfg.Envs.PruneRetired(ctx); err != nil && ctx.Err() == nil {
 				log.Printf("worker: retired environments: %v", err)
 			}
+			if w.cfg.Node.CacheRoot != "" {
+				copies := w.releasedImageCopies()
+				for _, e := range copies.Entries() {
+					if err := copies.Remove(ctx, e.Key); err != nil && ctx.Err() == nil {
+						log.Printf("worker: released environment copy: %v", err)
+					}
+				}
+			}
 			next = w.clock.After(time.Hour)
 			trim = true
 		case <-w.cfg.DiskTrim:
@@ -373,6 +381,9 @@ func (w *worker) watchingMemory() bool {
 // left in custody. It runs before the first check-in.
 func (w *worker) start(ctx context.Context) error {
 	w.ctx = ctx
+	if w.cfg.Node.CacheRoot != "" {
+		w.cfg.Sweeper.Register(w.releasedImageCopies())
+	}
 	dir := custodyDir(w.cfg.Node.StateRoot)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
