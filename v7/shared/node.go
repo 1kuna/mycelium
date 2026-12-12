@@ -105,8 +105,8 @@ func openNode(path string, cfg Config, appliedTerm uint64) (*Node, error) {
 		ID: cfg.Member, Storage: log, Applied: cfg.Applied,
 		HeartbeatTick: 1, ElectionTick: 10, PreVote: true, CheckQuorum: true,
 		StepDownOnRemoval: true, DisableProposalForwarding: true, ReadOnlyOption: raft.ReadOnlySafe,
-		MaxSizePerMsg: maxAppendFrame, MaxInflightBytes: 4 << 20, MaxInflightMsgs: 16,
-		MaxCommittedSizePerReady: 4 << 20, MaxUncommittedEntriesSize: 4 << 20,
+		MaxSizePerMsg: maxAppendFrame, MaxInflightBytes: maxDecisionBytes, MaxInflightMsgs: 16,
+		MaxCommittedSizePerReady: maxDecisionBytes, MaxUncommittedEntriesSize: maxDecisionBytes,
 	})
 	if err != nil {
 		log.db.Close()
@@ -131,9 +131,7 @@ func (n *Node) Close() error {
 
 func (n *Node) Tick() error {
 	return n.run(func() error {
-		if n.partial != nil && !n.cfg.Clock.Now().Before(n.partial.until) {
-			n.partial = nil
-		}
+		n.expirePartial(n.cfg.Clock.Now())
 		if n.rejoining {
 			// Age the follower's leader lease so it can vote for a
 			// successor, without triggering a local election.
@@ -196,6 +194,9 @@ func (n *Node) Propose(term uint64, data []byte) error {
 	if term == 0 || term != n.LeaderTerm() || len(data) == 0 || n.log.last != n.log.hard.Commit {
 		return ErrUnavailable
 	}
+	if len(data) > maxDecisionBytes-appendHeaderBytes {
+		return ErrDecisionTooLarge
+	}
 	return n.run(func() error { return n.raw.Propose(bytes.Clone(data)) })
 }
 
@@ -255,6 +256,9 @@ func (n *Node) handle(rd raft.Ready) error {
 }
 
 func (n *Node) send(msg pb.Message) error {
+	if msg.Type == pb.MsgApp && msg.Size() > maxDecisionBytes {
+		return ErrDecisionTooLarge
+	}
 	data, err := msg.Marshal()
 	if err != nil {
 		return err

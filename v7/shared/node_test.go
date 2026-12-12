@@ -1,6 +1,7 @@
 package shared
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -414,10 +415,46 @@ func TestLargeAppendFrames(t *testing.T) {
 	follower := m.peers[2].node
 	last := follower.log.last
 	pending := len(m.queue)
-	for _, i := range []int{0, 2, 0, 1} {
+	// Keep the leader's proposal live across two shorter receiver
+	// deadlines, first with no Tick and then with an idle Tick.
+	follower.cfg.CommitTimeout = time.Second
+	deliver := func(i int) {
+		t.Helper()
 		if err := m.deliver(parts[i]); err != nil {
 			t.Fatal(err)
 		}
+	}
+	deliver(0)
+	deliver(1)
+	m.clock.Advance(time.Second / 2)
+	deliver(0)
+	deliver(1)
+	m.clock.Advance(time.Second / 2)
+	deliver(2)
+	if follower.partial != nil || follower.log.last != last || len(m.queue) != pending {
+		t.Fatal("expired tail reached Raft or a duplicate extended the deadline")
+	}
+	deliver(0)
+	m.clock.Advance(time.Second)
+	if err := follower.Tick(); err != nil || follower.partial != nil {
+		t.Fatalf("idle receiver retained an expired transfer: %v", err)
+	}
+	deliver(0)
+	var mixed pb.Message
+	if err := mixed.Unmarshal(parts[1].data); err != nil {
+		t.Fatal(err)
+	}
+	mixed.Context[0] ^= 1
+	foreign, err := mixed.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := len(follower.partial.data)
+	if err := follower.Step(1, foreign); err != nil || len(follower.partial.data) != first {
+		t.Fatalf("mixed transfers at the same offset: %v", err)
+	}
+	for _, i := range []int{0, 2, 0, 1} {
+		deliver(i)
 	}
 	if follower.log.last != last || len(m.queue) != pending {
 		t.Fatal("partial append reached Raft")
@@ -438,6 +475,53 @@ func TestLargeAppendFrames(t *testing.T) {
 	for _, r := range m.peers[1:] {
 		if !slices.Equal(r.values, []string{value}) {
 			t.Fatalf("member %d failed to apply exactly one complete large entry", r.id.Member)
+		}
+	}
+}
+
+func TestDecisionSizeLimit(t *testing.T) {
+	m := cluster(t)
+	leader := m.campaign()
+	last := leader.log.last
+	data := make([]byte, maxDecisionBytes+1)
+	if err := leader.Propose(leader.LeaderTerm(), data); !errors.Is(err, ErrDecisionTooLarge) ||
+		leader.log.last != last || len(m.queue) != 0 {
+		t.Fatalf("oversized proposal entered Raft: %v", err)
+	}
+	// A maximum admitted payload must fit even the widest envelope.
+	const wide = ^uint64(0)
+	msg := pb.Message{Type: pb.MsgApp, From: wide, To: wide, Term: wide, LogTerm: wide, Index: wide, Commit: wide,
+		Entries: []pb.Entry{{Index: wide, Term: wide, Data: data[:maxDecisionBytes-appendHeaderBytes]}}}
+	if msg.Size() > maxDecisionBytes {
+		t.Fatalf("insufficient append header reserve: %d", msg.Size())
+	}
+
+	follower := m.peers[2].node
+	sum := sha256.Sum256(data)
+	step := func(part pb.Message) error {
+		t.Helper()
+		frame, err := part.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return follower.Step(1, frame)
+	}
+	head := leader.appendFrame(2, sum[:], 0, len(data), data)
+	if err := step(head); !errors.Is(err, ErrDecisionTooLarge) || follower.partial != nil {
+		t.Fatalf("accepted excessive declared length: %v", err)
+	}
+	// Lie about the total by one byte. Every individual frame fits, and
+	// the digest matches the oversized stream. Reject before growing it.
+	for offset := 0; offset < len(data); {
+		part := leader.appendFrame(2, sum[:], offset, maxDecisionBytes, data[offset:])
+		offset += len(part.Entries[0].Data)
+		err := step(part)
+		if offset == len(data) {
+			if !errors.Is(err, ErrDecisionTooLarge) || follower.partial != nil || follower.log.last != last {
+				t.Fatalf("accepted accumulated overflow: %v", err)
+			}
+		} else if err != nil || cap(follower.partial.data) > maxDecisionBytes {
+			t.Fatalf("unexpected reassembly before reaching limit: %v", err)
 		}
 	}
 }

@@ -12,7 +12,16 @@ import (
 // Raft's MaxSizePerMsg limits the sum of entry sizes, excludes headers
 // and always permits the first entry. Bound the actual serialized frames
 // so a recovery probe can exercise the largest send, even for a large job.
-const maxAppendFrame = 1 << 20
+const (
+	maxAppendFrame = 1 << 20
+	// The existing 4 MiB in-flight budget is also a hard ceiling on
+	// one encoded append. Reserve space for the Raft message and entry
+	// headers at their widest IDs, terms and indexes before proposing.
+	maxDecisionBytes  = 4 << 20
+	appendHeaderBytes = 128
+)
+
+var ErrDecisionTooLarge = errors.New("shared: decision exceeds the encoded append limit")
 
 // Term zero never enters Raft. For a fragmented append, Index is the byte
 // offset, Commit the total length and Context the complete message digest.
@@ -53,27 +62,47 @@ type partialAppend struct {
 	until       time.Time
 }
 
+func (n *Node) expirePartial(now time.Time) {
+	if n.partial != nil && !now.Before(n.partial.until) {
+		n.partial = nil
+	}
+}
+
 func (n *Node) receivePart(m pb.Message) error {
+	if m.Commit > maxDecisionBytes {
+		return ErrDecisionTooLarge
+	}
 	if m.Commit <= maxAppendFrame || len(m.Context) != sha256.Size || len(m.Entries) != 1 ||
 		len(m.Entries[0].Data) == 0 || m.Size() > maxAppendFrame {
 		return errors.New("shared: invalid append frame")
 	}
 	now := n.cfg.Clock.Now()
-	if m.Index == 0 {
-		n.partial = &partialAppend{from: m.From, total: m.Commit, sum: m.Context, until: now.Add(n.cfg.CommitTimeout)}
-	}
+	n.expirePartial(now)
 	p := n.partial
-	if p == nil || p.from != m.From || p.total != m.Commit || !bytes.Equal(p.sum, m.Context) ||
-		uint64(len(p.data)) != m.Index || !now.Before(p.until) {
+	if p == nil || p.from != m.From || p.total != m.Commit || !bytes.Equal(p.sum, m.Context) {
+		if m.Index != 0 {
+			return nil
+		}
+		p = &partialAppend{from: m.From, total: m.Commit, sum: m.Context,
+			data: make([]byte, 0, m.Commit), until: now.Add(n.cfg.CommitTimeout)}
+		n.partial = p
+	}
+	if uint64(len(p.data)) != m.Index {
+		// A duplicate first frame cannot renew the original deadline.
 		return nil
 	}
-	p.data = append(p.data, m.Entries[0].Data...)
+	part := m.Entries[0].Data
+	if len(part) > cap(p.data)-len(p.data) {
+		n.partial = nil
+		return ErrDecisionTooLarge
+	}
+	p.data = append(p.data, part...)
 	if uint64(len(p.data)) < p.total {
 		return nil
 	}
 	n.partial = nil
 	sum := sha256.Sum256(p.data)
-	if uint64(len(p.data)) != p.total || !bytes.Equal(sum[:], p.sum) {
+	if !bytes.Equal(sum[:], p.sum) {
 		return errors.New("shared: corrupt append")
 	}
 	var msg pb.Message
