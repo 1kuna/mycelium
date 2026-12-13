@@ -42,6 +42,7 @@ func main() {
 		os.Exit(roleExit(os.Stderr, err))
 	}
 	runtime.RunChild() // an attempt's supervisor or launcher never returns from here
+	dev.RunProbeChild()
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 

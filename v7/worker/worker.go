@@ -66,6 +66,8 @@ type Config struct {
 	Upgrade func(ctx context.Context, t contract.ReleaseTarget) error
 	// Restart replaces this process while it still owns the custody lock.
 	Restart func() error
+	// Disposable workers have no successor to adopt their attempts.
+	Disposable bool
 }
 
 // ErrUpgraded: the binary was replaced; restart into it.
@@ -82,7 +84,7 @@ const localNetworkHint = "worker: macOS is blocking this worker's local network 
 // protocol's "about 1 s while anything changes".
 const firstPeriod = time.Second
 
-// Run is the worker role. It returns when ctx ends, leaving running
+// Run is the worker role. It returns when ctx ends, normally leaving running
 // attempts alive for the next worker process to adopt (MY-55), and with nil
 // once the machine has left the fleet (myce leave) and holds nothing: the
 // service stays down until it is started again, which rejoins.

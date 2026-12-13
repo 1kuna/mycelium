@@ -135,6 +135,12 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 		return
 	}
 	due := w.clock.After(grace) // registered now, so a clock advance can't miss it
+	cancelled := a.ctx.Done()
+	if w.cfg.Disposable {
+		// Session cancellation starts teardown. Only the actual exit
+		// retires its grace timer, even when the command ignores TERM.
+		cancelled = nil
+	}
 	go func() {
 		select {
 		case <-due:
@@ -144,7 +150,7 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 			}
 			w.mu.Unlock()
 		case <-a.exited:
-		case <-a.ctx.Done(): // let go: abandonLocked ended the tree
+		case <-cancelled: // let go: abandonLocked ended the tree
 		}
 	}()
 }

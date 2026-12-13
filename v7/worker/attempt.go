@@ -159,7 +159,7 @@ func (w *worker) startLocked(l contract.Launch) {
 }
 
 // life is the attempt's whole path: launch, run, settle, deliver, release,
-// clean. At shutdown it returns wherever it is and leaves the tree running.
+// clean. At shutdown supervise handles any tree still running.
 func (w *worker) life(a *attempt) {
 	defer w.wg.Done()
 	res := a.rec.Result
@@ -849,7 +849,7 @@ func slicesIndex(devices []contract.Device, id string) int {
 
 // supervise waits for the tree to exit while the checkpoint publisher runs
 // beside it, and applies the job's own wall time. It returns false at
-// worker shutdown.
+// worker shutdown when the next worker will adopt the tree.
 func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 	if a.launch.Resumable {
 		if a.pub == nil { // adopted after a restart: publish beside the running tree again
@@ -879,6 +879,16 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 			w.haltLocked(a, stopReq{wall: true, save: a.launch.Resumable})
 			w.mu.Unlock()
 		case <-w.ctx.Done():
+			if w.cfg.Disposable {
+				// The dev session removes the custody directory as soon as
+				// workers return. Even a start racing shutdown reaches here.
+				w.mu.Lock()
+				if a.live() {
+					w.stopTreeLocked(a, stopReq{grace: 10 * time.Second})
+				}
+				w.mu.Unlock()
+				return <-done, true
+			}
 			if a.pubStop != nil {
 				a.pubStop()
 			}

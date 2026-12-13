@@ -61,8 +61,10 @@ func RunChild() {
 	var err error
 	code := 0
 	switch os.Args[2] {
-	case "supervise":
-		code = supervise(os.Args[3])
+	case "supervise", "supervise-dev":
+		code = supervise(os.Args[3], os.Args[2] == "supervise-dev")
+	case "dev-command":
+		code, err = runDevCommand(os.Args[3:])
 	case "launch":
 		code, err = launch(os.Args[3], false, false)
 	case "launch-isolated-build":
@@ -179,7 +181,7 @@ func closeInheritedFiles(first int) error {
 // log file, relays the save request, and records the exit for the worker,
 // which may have restarted meanwhile. Every way it ends records an exit:
 // the launcher's report of the command, or the host's fault.
-func supervise(path string) int {
+func supervise(path string, disposable bool) int {
 	// fd 3 carries the exit to the worker that started this tree, so a full
 	// or unwritable disk never hides it from that worker. After a worker
 	// restart nobody reads it, and the record file is what the next one reads.
@@ -381,6 +383,19 @@ func supervise(path string) int {
 	var st launchStatus
 	var started *time.Time
 	ended := false
+	// After the final go-ahead the dev harness keeps this pipe open for
+	// its lifetime. Relay EOF to the launcher's owned-group teardown.
+	watchHarness := func() {
+		if disposable {
+			go func() {
+				_, _ = worker.ReadByte()
+				ctl.Close()
+			}()
+		}
+	}
+	if !p.needsAttachment() {
+		watchHarness()
+	}
 	ready := p.Policy.JobUser == "" && !p.Policy.IsolatedBuild && !p.needsAttachment()
 	lines := bufio.NewScanner(statusR)
 	for lines.Scan() {
@@ -398,6 +413,7 @@ func supervise(path string) int {
 					ctl.Close()
 					continue
 				}
+				watchHarness()
 			}
 			// The launcher has finished confinement. No payload has run.
 			io.WriteString(ctl, goAhead)
@@ -534,6 +550,14 @@ type launchMember struct {
 	pidfd      int
 }
 
+func (r *launchMember) observeAsync() {
+	r.done = make(chan struct{})
+	go func() {
+		r.observeErr = r.observe()
+		close(r.done)
+	}()
+}
+
 func (r *launchMember) signal(sig syscall.Signal) error {
 	if r.cmd.ProcessState != nil {
 		return custodyError(errors.New("member group leader was already reaped"))
@@ -606,14 +630,11 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 			return nil, err
 		}
 		cmd := &exec.Cmd{Path: bin, Args: m.Argv, Env: m.Env, Dir: m.Dir, Stdout: os.Stdout, Stderr: os.Stdout, SysProcAttr: &syscall.SysProcAttr{Setpgid: true}}
-		r := &launchMember{name: m.Name, cmd: cmd, done: make(chan struct{})}
+		r := &launchMember{name: m.Name, cmd: cmd}
 		if err := r.start(); err != nil {
 			return nil, err
 		}
-		go func() {
-			r.observeErr = r.observe()
-			close(r.done)
-		}()
+		r.observeAsync()
 		started = append(started, r)
 		return r, nil
 	}

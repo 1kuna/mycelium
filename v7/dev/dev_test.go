@@ -3,6 +3,7 @@
 package dev
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -15,13 +16,17 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"mycelium/v7/api"
 	"mycelium/v7/cli"
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
+	"mycelium/v7/localfs"
 	"mycelium/v7/runtime"
+	"mycelium/v7/worker"
 )
 
 func TestResultTransferResumesAfterQueueRestart(t *testing.T) {
@@ -143,6 +148,16 @@ func TestResultTransferResumesAfterQueueRestart(t *testing.T) {
 // runtime's attempt supervisor for the real workers.
 func TestMain(m *testing.M) {
 	runtime.RunChild()
+	RunProbeChild()
+	if len(os.Args) == 3 && os.Args[1] == "crash-harness" {
+		go func() {
+			var trigger [1]byte
+			if n, _ := os.Stdin.Read(trigger[:]); n == 1 {
+				panic("fixture harness crash")
+			}
+		}()
+		os.Exit(Session(context.Background(), []string{"--workers", "1", "--", "sh", "-ec", os.Args[2]}, nil, os.Stdout, os.Stderr))
+	}
 	if os.Getenv("V7DEV_AS_MYCE") == "1" {
 		os.Exit(cli.Main(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 	}
@@ -169,6 +184,165 @@ func TestDevRunsCommandAndFetchesVerifiedOutput(t *testing.T) {
 	if strings.Contains(out.String()+errOut.String(), "MYCE_TOKEN=") {
 		t.Fatal("the dev token was printed")
 	}
+}
+
+// The command returns while both members are still holding a shared lock.
+// A disposable queue has no successor to adopt them after Session returns.
+func TestDevShutdownReapsMainAndSidecar(t *testing.T) {
+	for _, cause := range []string{"return", "kill", "panic"} {
+		t.Run(cause, func(t *testing.T) { testDevShutdown(t, cause) })
+	}
+}
+
+func testDevShutdown(t *testing.T, cause string) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
+	if err := os.Symlink(exe, "myce"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("V7DEV_AS_MYCE", "1")
+	script := `mkfifo main helper
+cat > member.py <<'PY'
+import fcntl, sys, time
+lock = open(__file__)
+fcntl.flock(lock, fcntl.LOCK_SH)
+with open(sys.argv[1], "w") as ready:
+    print("ready", file=ready)
+time.sleep(45)
+PY
+cat > job.yaml <<YAML
+name: service
+project: fixture
+run:
+  command: [python3, "$PWD/member.py", "$PWD/main"]
+  sidecars:
+    - name: helper
+      command: [python3, "$PWD/member.py", "$PWD/helper"]
+YAML
+./myce submit job.yaml >/dev/null
+read -r main < main
+read -r helper < helper
+`
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	if cause == "return" {
+		var out, errOut bytes.Buffer
+		if code := Session(ctx, []string{"--workers", "1", "--", "sh", "-ec", script}, nil, &out, &errOut); code != 0 {
+			t.Fatalf("exit %d\nstdout %s\nstderr %s", code, &out, &errOut)
+		}
+	} else {
+		crashDevHarness(t, ctx, exe, script, cause)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("dev shutdown waited for the fixtures to time out")
+	}
+	lock, err := os.Open("member.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("dev session returned with a live job member: %v", err)
+	}
+}
+
+func crashDevHarness(t *testing.T, ctx context.Context, exe, script, cause string) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	cmd := exec.CommandContext(ctx, exe, "crash-harness", script+"echo started\nexec sleep 45")
+	trigger, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	defer writer.Close()
+	var stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr, cmd.WaitDelay = writer, &stderr, 5*time.Second
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	writer.Close()
+	defer func() {
+		if cmd.ProcessState == nil {
+			cmd.Process.Kill()
+			cmd.Wait()
+		}
+	}()
+	if err := out.SetReadDeadline(time.Now().Add(25 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	lines := bufio.NewScanner(out)
+	if !lines.Scan() || !strings.HasPrefix(lines.Text(), "Mycelium dev:") || !lines.Scan() || lines.Text() != "started" {
+		t.Fatalf("harness never reached both members: %v", lines.Err())
+	}
+	states := mustGlob(t, filepath.Join(tmp, "myce-dev-*", "workers", "fake-1", "state"))
+	if len(states) != 1 {
+		t.Fatalf("worker state: %v", states)
+	}
+	runner := runtime.New(runtime.Config{StateRoot: states[0]}).(*runtime.Runner)
+	if gone, err := worker.AttemptTreesExited(states[0], runner); err != nil || gone {
+		t.Fatalf("expected live custody before crash: gone=%v err=%v", gone, err)
+	}
+	// A cold worker can still have its inventory probe mounted while
+	// the command runs. Check the actual mount path before and after.
+	cache := filepath.Join(filepath.Dir(states[0]), "cache", "environments")
+	probeDirs := filepath.Join(env.ProjectWheelCache(cache), "builds", "*", "work")
+	for _, path := range mustGlob(t, probeDirs) {
+		volume, volumeErr := localfs.Device(path)
+		parent, parentErr := localfs.Device(filepath.Dir(path))
+		if volumeErr == nil && parentErr == nil && parent != volume {
+			t.Log("storage probe mounted at harness crash")
+		}
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	if cause == "kill" {
+		err = cmd.Process.Kill()
+	} else {
+		_, err = trigger.Write([]byte{1})
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err == nil {
+		t.Fatal("expected abrupt harness exit")
+	}
+	if cause == "kill" && cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL ||
+		cause == "panic" && !strings.Contains(stderr.String(), "panic: fixture harness crash") {
+		t.Fatalf("unexpected harness exit: %v", cmd.ProcessState)
+	}
+	// Both the command and its supervisor inherit stdout. Require EOF
+	// and independently verify the attempt supervisor's entire tree.
+	if err := out.SetReadDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	if lines.Scan() || lines.Err() != nil {
+		t.Fatalf("dev command still holds stdout: %v", lines.Err())
+	}
+	for time.Now().Before(deadline) {
+		if gone, err := worker.AttemptTreesExited(states[0], runner); err != nil {
+			t.Fatal(err)
+		} else if gone && len(mustGlob(t, probeDirs)) == 0 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("attempt tree or storage probe outlived the shutdown bound")
+}
+
+func mustGlob(t *testing.T, pattern string) []string {
+	t.Helper()
+	matches, err := filepath.Glob(pattern)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return matches
 }
 
 func TestDevResolvesAndPlacesJobThatNeedsTar(t *testing.T) {

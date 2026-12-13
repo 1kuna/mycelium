@@ -28,8 +28,6 @@ import (
 	"syscall"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"mycelium/v7/api"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
@@ -37,6 +35,7 @@ import (
 	"mycelium/v7/files"
 	"mycelium/v7/install"
 	"mycelium/v7/probe"
+	"mycelium/v7/runtime"
 )
 
 // Options is one dev session's queue and workers.
@@ -90,7 +89,8 @@ func start(o Options) (Running, error) {
 			devices := []probe.FakeDevice{{Platform: "fake", MemoryGB: o.MemoryGB, Unified: o.Unified && i == 0}}
 			prober := probe.Fake(goruntime.NumCPU(), o.MemoryGB, devices)
 			go func() {
-				errs <- RunWorker(ctx, WorkerConfig{Node: node, API: c, Transfer: transfer, Prober: prober, Clock: o.Clock, Version: Version})
+				errs <- RunWorker(ctx, WorkerConfig{Node: node, API: c, Transfer: transfer, Prober: prober,
+					Clock: o.Clock, Version: Version, disposable: true})
 			}()
 		}
 		var all []error
@@ -217,7 +217,10 @@ func ready(ctx context.Context, queue, token string, workers int, done <-chan er
 // foreground when it has one, with no ambient MYCE_* variables except the
 // dev queue's address and token.
 func runChild(ctx context.Context, args []string, queue, token, joining string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
-	cmd := exec.Command(args[0], args[1:]...)
+	cmd, err := runtime.DevCommand(args)
+	if err != nil {
+		return 127, err
+	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
 	for _, kv := range os.Environ() {
 		if !strings.HasPrefix(kv, "MYCE_") {
@@ -228,31 +231,20 @@ func runChild(ctx context.Context, args []string, queue, token, joining string, 
 	if joining != "" {
 		cmd.Env = append(cmd.Env, "MYCE_DEV_JOINING="+joining)
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if tty, ok := stdin.(*os.File); ok {
-		fd := int(tty.Fd())
-		if group, err := unix.IoctlGetInt(fd, unix.TIOCGPGRP); err == nil && group == syscall.Getpgrp() {
-			cmd.SysProcAttr.Foreground, cmd.SysProcAttr.Ctty = true, fd
-			defer func() { // take the terminal back
-				signal.Ignore(syscall.SIGTTOU)
-				unix.IoctlSetPointerInt(fd, unix.TIOCSPGRP, group)
-				signal.Reset(syscall.SIGTTOU)
-			}()
-		}
+	// The command supervisor owns the group. Cancellation and harness
+	// death both close its control pipe, independent of command stdin.
+	control, lifetime, err := os.Pipe()
+	if err != nil {
+		return 1, err
 	}
+	defer control.Close()
+	defer lifetime.Close()
+	cmd.ExtraFiles = []*os.File{control}
 	cmd.WaitDelay = time.Second // bound inherited pipes after a killed helper
-	if err := cmd.Start(); err != nil {
-		return 127, err
-	}
-	defer syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // descendants die with the session
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	var err error
-	select {
-	case err = <-done:
-	case <-ctx.Done():
-		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		<-done
+	stop := context.AfterFunc(ctx, func() { lifetime.Close() })
+	defer stop()
+	err = cmd.Run()
+	if ctx.Err() != nil {
 		return 130, nil
 	}
 	var exited *exec.ExitError

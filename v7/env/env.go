@@ -45,6 +45,10 @@ import (
 //	ext/DIGEST/                 an extension's files, for checks and builds
 //	downloads/                  the package managers' download caches
 type Cache struct {
+	// DevVolumeProbe runs the mounted part of a disposable inventory
+	// probe in a process that owns the volume through detach.
+	DevVolumeProbe func(context.Context, string) error
+
 	root            string
 	run             contract.Runner
 	sweep           contract.Sweeper
@@ -191,7 +195,11 @@ func (c *Cache) isolatedBuildStatus(ctx context.Context) *contract.Cause {
 	if failure := c.isolatedBuildPrerequisite(true); failure != nil {
 		return &failure.Cause
 	}
-	if err := c.probeBuildVolume(ctx); err != nil {
+	return probeFailure(ctx, c.probeBuildVolume(ctx))
+}
+
+func probeFailure(ctx context.Context, err error) *contract.Cause {
+	if err != nil {
 		if err == ctx.Err() {
 			return &contract.Cause{Code: contract.CauseIsolatedBuildUnavailable, Reason: buildProbeDeadlineReason}
 		}

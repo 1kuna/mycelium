@@ -35,6 +35,7 @@ type Config struct {
 	Hide                    []string
 	Credentials             []string
 	Installed               bool
+	Disposable              bool
 }
 
 func (r *Runner) ProtectsPublicImages() bool { return false }

@@ -45,6 +45,8 @@ const overlaySetupTimeout = 10 * time.Second
 type Config struct {
 	StateRoot string // the worker's state root (custody records are the worker's own)
 	Installed bool   // allow administrator-provisioned host facilities
+	// Disposable supervisors must end their attempts if the dev harness dies.
+	Disposable bool
 	// Slice is the Linux worker's delegated cgroup: a cgroup v2 path, or a
 	// systemd user unit (name.service) whose cgroup it is. "" on macOS.
 	Slice string
@@ -192,7 +194,11 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if p.Policy.JobUser != "" {
 		os.Remove(jobMonitorPath(s.Dirs.Root))
 	}
-	cmd := exec.Command(r.exe, childArg, "supervise", planPath(s.Dirs.Root))
+	role := "supervise"
+	if r.cfg.Disposable {
+		role = "supervise-dev"
+	}
+	cmd := exec.Command(r.exe, childArg, role, planPath(s.Dirs.Root))
 	if p.Background && !p.KernelGroup {
 		procenv.Background(cmd)
 	}
@@ -298,7 +304,11 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if _, err := io.WriteString(hold, goAhead); err != nil {
 		return abort(fmt.Errorf("runtime: release supervisor: %w", err))
 	}
-	hold.Close()
+	// For a disposable attempt Cmd.Wait owns the write end until exit.
+	// A crash closes it in the kernel, even if no cleanup code runs.
+	if !r.cfg.Disposable {
+		hold.Close()
+	}
 	go proc.watch(func() error {
 		<-relayed // Wait closes the pipe: read it to the end first
 		return cmd.Wait()
