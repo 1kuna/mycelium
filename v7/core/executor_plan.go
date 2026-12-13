@@ -103,6 +103,7 @@ func (e *executor) preparePlan(ctx context.Context, base paged.Root, a *adminCom
 			return paged.ErrBase
 		}
 		q := queueImage(Config{Clock: contract.NewFakeClock(time.Unix(0, f.Clock).UTC()), Variants: environment.Variants, Planner: plan.New(), Learn: learn.Build, FileRetention: DefaultFileRetention})
+		q.cfg.protectOpenings = f.Executor >= command.OpeningExecutor
 		q.openedAt = time.Unix(0, f.OpenedAt).UTC()
 		p := &planExecution{rows: map[string]*pagedJob{}, grants: map[string]store.PagedAttempt{}}
 		a.planning = p
@@ -541,6 +542,11 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 	if n < len(p.workers) {
 		id := p.workers[n]
 		plan := contract.Plan{Prewarm: map[string]*contract.EnvironmentRecipe{id: p.plan.Prewarm[id]}, PrewarmJobs: map[string][]string{id: p.plan.PrewarmJobs[id]}}
+		for _, head := range p.plan.Ranked {
+			if o := p.plan.Openings[head]; o != nil && o.Machine == id {
+				plan.Ranked = append(plan.Ranked, head)
+			}
+		}
 		if need, ok := p.plan.DiskNeed[id]; ok {
 			plan.DiskNeed = map[string]uint64{id: need}
 		}

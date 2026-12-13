@@ -112,6 +112,16 @@ func (p *pass) canPrepare(r *route) bool {
 	if m.v.BuildRAM == 0 && !m.builderRoom() {
 		return false
 	}
+	if len(p.claims) > 0 && m.preparationKey == "" {
+		// A new builder must leave every preceding prepared head enough
+		// RAM after its own recorded releases. Probe without taking a permit.
+		m.preparationKey = r.missing.Key
+		conflict := p.withOpenings(nil)
+		m.preparationKey = ""
+		if conflict != nil {
+			return false
+		}
+	}
 	if active := contract.OtherPreparation(m.v.Environments, r.missing.Key); active != "" {
 		// Yield can free the CPU needed to admit the replacement.
 		return r.j.v.Class == "production" && p.s.Needed[active] != "production"

@@ -1764,11 +1764,12 @@ func (b *custodyBase) bindPreparation(ctx context.Context, data *paged.Store, ro
 			return err
 		}
 		b.plan = h.Plan
+		b.prepareJobs = slices.Clone(b.plan.Ranked)
 		r := b.plan.Prewarm[b.machine]
 		if r == nil {
 			return nil
 		}
-		b.prepareJobs = slices.Clone(b.plan.PrewarmJobs[b.machine])
+		b.prepareJobs = append(b.prepareJobs, b.plan.PrewarmJobs[b.machine]...)
 		active := contract.OtherPreparation(b.report.Environments, r.Key)
 		if active == "" {
 			return nil

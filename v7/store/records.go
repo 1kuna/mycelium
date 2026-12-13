@@ -132,6 +132,7 @@ type Attempt struct {
 	Devices       []string                         `json:"devices,omitempty"`
 	Whole         bool                             `json:"whole_devices,omitempty"` // holds its devices whole (contract.SharesDevice)
 	Unsent        bool                             `json:"unsent,omitempty"`        // first start directive has never been sent
+	AfterOpenings []string                         `json:"after_openings,omitempty"`
 	AfterPrewarm  string                           `json:"after_prewarm,omitempty"`
 	GrantOrder    int                              `json:"grant_order,omitempty"` // rank order among grants from one plan
 	Backfill      bool                             `json:"backfill,omitempty"`    // admitted as movable backfill behind a fence

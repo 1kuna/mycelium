@@ -333,9 +333,10 @@ func executorWithLimits(t *testing.T, dir string, upgrade bool, limits paged.Lim
 	})
 	v1 := program{decode: decodeAdminV1, apply: (*adminCommand).apply}
 	e := &executor{data: s, scratch: dir, versions: map[uint16]program{
-		1:                      v1,
-		command.WorkerExecutor: {apply: (*adminCommand).apply},
-		command.PlanExecutor:   {apply: (*adminCommand).apply},
+		1:                       v1,
+		command.WorkerExecutor:  {apply: (*adminCommand).apply},
+		command.PlanExecutor:    {apply: (*adminCommand).apply},
+		command.OpeningExecutor: {apply: (*adminCommand).apply},
 	}}
 	if upgrade {
 		e.versions[command.PlanExecutor+1] = program{decode: func(context.Context, command.Input, []byte, *io.SectionReader) (*adminCommand, error) {

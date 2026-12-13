@@ -30,17 +30,16 @@ import (
 // Config wires the queue. Blobs, Planner, Learn and Variants are other
 // pieces' code, injected by package cmd.
 type Config struct {
-	protectOpenings bool // candidate for recorded replay before MY-71 rollout
-	Trace           *plantrace.Recorder
-	DB              string // SQLite path
-	Clock           contract.Clock
-	Blobs           contract.Blobs                               // Stat outside the lock only
-	CheckInputs     func(context.Context, contract.Spec) []error // outside the lock only
-	Planner         contract.Planner
-	Learn           func(obs []contract.Observation, now time.Time) contract.Estimator
-	Variants        contract.VariantCompiler
-	Portability     contract.JobPortabilityFunc
-	Register        func(contract.Extension) (contract.Extension, error) // validates an extension and computes its digest
+	Trace       *plantrace.Recorder
+	DB          string // SQLite path
+	Clock       contract.Clock
+	Blobs       contract.Blobs                               // Stat outside the lock only
+	CheckInputs func(context.Context, contract.Spec) []error // outside the lock only
+	Planner     contract.Planner
+	Learn       func(obs []contract.Observation, now time.Time) contract.Estimator
+	Variants    contract.VariantCompiler
+	Portability contract.JobPortabilityFunc
+	Register    func(contract.Extension) (contract.Extension, error) // validates an extension and computes its digest
 	// LegacyFingerprint is r6.77's fingerprint of a folded spec as
 	// submitted; keyed bindings imported from r6.77 are matched by it.
 	LegacyFingerprint func(contract.Spec) string
@@ -48,6 +47,8 @@ type Config struct {
 	StoreHost         string        // worker colocated with the queue file store
 	StoreVolume       func() string // cached filesystem identity; no I/O under q.mu
 	StoreDemand       func() uint64 // atomic read of upload admission demand
+
+	protectOpenings bool // candidate for recorded replay before MY-71 rollout
 }
 
 // DefaultFileRetention is MY-47's 72 hours.

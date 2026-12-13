@@ -583,6 +583,8 @@ type Estimator interface {
 // Opening records a prepared placement and the finite set of attempts
 // whose settlement it may rely on. A new grant never joins that set.
 type Opening struct {
+	PeakCard   uint64
+	CardSource MemorySource
 	Since      time.Time
 	Generation uint64
 	Machine    string
@@ -841,7 +843,8 @@ const (
 )
 
 type Start struct {
-	AfterPrewarm  string `json:",omitempty"` // recipe selected before this start on the same machine
+	AfterOpenings []string `json:",omitempty"` // preceding protected heads on this machine
+	AfterPrewarm  string   `json:",omitempty"` // recipe selected before this start on the same machine
 	Job           string
 	Machine       string
 	Variant       int

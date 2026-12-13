@@ -112,6 +112,7 @@ func (p *pass) chooseOpening(j *job, routes []*route) (*route, *contract.Opening
 			continue
 		}
 		if old != nil && old.Machine == r.m.v.ID && old.Variant == r.vi && old.Cores == r.cores &&
+			old.PeakCard == r.est.PeakCard && old.CardSource == r.est.CardSource &&
 			old.Whole == r.wholeDev && len(old.Devices) == r.width && old.Scratch == uint64(r.scratch) &&
 			maps.Equal(old.Expected, openingDemand(r, old.Devices)) {
 			fixed := pinnedRoute(r, old.Devices)
@@ -124,7 +125,7 @@ func (p *pass) chooseOpening(j *job, routes []*route) (*route, *contract.Opening
 		if !ok || len(refs) == 0 {
 			continue
 		}
-		o := &contract.Opening{Since: p.now, Generation: 1, Machine: r.m.v.ID, Variant: r.vi, Devices: cards, Whole: r.wholeDev,
+		o := &contract.Opening{PeakCard: r.est.PeakCard, CardSource: r.est.CardSource, Since: p.now, Generation: 1, Machine: r.m.v.ID, Variant: r.vi, Devices: cards, Whole: r.wholeDev,
 			Cores: r.cores, Expected: openingDemand(r, cards), Scratch: uint64(r.scratch), Releases: refs}
 		if old != nil {
 			o.Generation, o.Since = old.Generation+1, old.Since
@@ -146,6 +147,16 @@ func openingDemand(r *route, cards []string) map[string]uint64 {
 		demand[pool] = uint64(n)
 	}
 	return demand
+}
+
+func (p *pass) precedingOpenings(m *machine) []string {
+	var prior []string
+	for _, f := range p.claims {
+		if f.r.m == m {
+			prior = append(prior, f.head.v.ID)
+		}
+	}
+	return prior
 }
 
 func (p *pass) saveOpening(j *job, routes []*route) bool {

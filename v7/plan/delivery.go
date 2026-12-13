@@ -2,6 +2,7 @@ package plan
 
 import (
 	"cmp"
+	"maps"
 	"slices"
 	"time"
 
@@ -46,6 +47,7 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 	}
 	r := &route{m: m, j: j, v: &v, width: len(st.Devices), wholeDev: st.Whole,
 		jobSlot: m.usesDarwinJobSlot(j, &v), grant: &st}
+	r.devices = st.Devices
 	r.sizeHost()
 	r.host, r.cores = clampBytes(st.Expected["ram"]), st.Cores
 	if m.block == nil && m.disk < r.scratch {
@@ -79,6 +81,13 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 			deficit = short(r)
 		}
 	}
+	if deficit == "" && len(st.AfterOpenings) > 0 {
+		d.restoreOpenings(st.AfterOpenings)
+		if f := d.p.checkFences(r, d.p.now).refused; f != nil {
+			deficit = "behind " + f.head.v.ID
+		}
+		d.p.claims = nil
+	}
 	if deficit == "" {
 		m.setupFree--
 		d.p.hold(r, st.Devices, &holder{})
@@ -103,3 +112,30 @@ func (d *Delivery) ResendFits(expected map[string]uint64, whole bool, devices []
 }
 
 const diskDeficit = "disk above the floor: the sweep frees rebuildable entries"
+
+// restoreOpenings rechecks the selected route, using the stored demand
+// rather than learning a different peak between grant and first offer.
+func (d *Delivery) restoreOpenings(ids []string) {
+	for _, id := range ids {
+		j := d.p.jobs[id]
+		if j == nil || j.v.State != contract.StateQueued {
+			continue
+		}
+		o := j.v.Opening
+		if o == nil || o.Machine != d.m.v.ID || o.Variant < 0 || o.Variant >= len(j.v.Variants) {
+			continue
+		}
+		estimate := contract.Estimate{PeakHost: o.Expected["ram"], Cores: o.Cores, PeakCard: o.PeakCard, CardSource: o.CardSource}
+		r := d.p.eligibleRoute(j, o.Variant, d.m, &j.v.Variants[o.Variant], estimate)
+		if !r.open() || r.prepare || r.missing != nil || r.width != len(o.Devices) || r.wholeDev != o.Whole ||
+			r.cores != o.Cores || uint64(r.scratch) != o.Scratch || !maps.Equal(o.Expected, openingDemand(r, o.Devices)) {
+			continue
+		}
+		fixed := pinnedRoute(r, o.Devices)
+		d.p.withOpenings(func() {
+			if _, ok := d.p.fitsOpening(fixed, o.Releases); ok {
+				d.p.claims = append(d.p.claims, &fence{head: j, r: fixed, opening: o})
+			}
+		})
+	}
+}

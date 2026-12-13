@@ -791,6 +791,30 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 			jobs = append(jobs, j)
 		}
 	}
+	// Only read queued heads named by the competing grants. Committed
+	// job state retires holds on cancellation, pause and confirmation.
+	for _, d := range starts {
+		a := w.attemptOr(store.AttemptID(d.Ref))
+		if !a.Unsent {
+			continue
+		}
+		for _, id := range a.AfterOpenings {
+			if _, ok := index[id]; ok {
+				continue
+			}
+			j := w.jobOr(id)
+			if j == nil || j.State != contract.StateQueued || j.Opening == nil || j.CancelledAt != nil {
+				continue
+			}
+			v := q.capacityJob(j, w.jobOr(j.Parent))
+			v.Opening = j.Opening
+			v.PrivateDisk = attemptDisk(j)
+			v.EnvironmentHeadroomUntil = j.EnvironmentHeadroomUntil
+			v.Ephemeral = j.Spec.WorkerData == contract.WorkerDataEphemeral
+			index[id] = len(jobs)
+			jobs = append(jobs, v)
+		}
+	}
 	delivery := plan.NewDelivery(w.now, q.policy, *mv, jobs)
 	slices.SortFunc(starts, func(x, y contract.Directive) int {
 		a, b := w.attemptOr(store.AttemptID(x.Ref)), w.attemptOr(store.AttemptID(y.Ref))
@@ -831,7 +855,7 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 				delivery.ReservePreparation(recipe)
 				recipe = ""
 			}
-			deficit, diskShort := delivery.Check(contract.Start{Job: a.Ref.Job, Variant: a.Variant, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected, WholePeaks: a.WholePeaks})
+			deficit, diskShort := delivery.Check(contract.Start{AfterOpenings: a.AfterOpenings, Job: a.Ref.Job, Variant: a.Variant, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected, WholePeaks: a.WholePeaks})
 			if deficit != "" {
 				var cause *contract.Cause
 				if diskShort {

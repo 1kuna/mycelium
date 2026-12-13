@@ -148,3 +148,65 @@ func TestPreparedOpeningDiskAndPeer(t *testing.T) {
 		t.Fatalf("missed fitting peer: %+v", p.Starts)
 	}
 }
+
+func TestPreparedOpeningDelivery(t *testing.T) {
+	m := node("m", 4, 64)
+	a, b := cpuJob("a", 1, 1), cpuJob("b", 1, 1)
+	run(&m, &a, t0)
+	run(&m, &b, t0)
+	head := cpuJob("head", 3, 8)
+	head.Queued = t0.Add(-time.Hour * 2)
+	head.Variants[0].MinScratch = 4 * gb
+	small := cpuJob("small", 1, 1)
+	s := snapshot([]contract.MachineView{m}, a, b, head, small)
+	s.ProtectOpenings = true
+	p := planChecked(t, s)
+	st := startOf(p, small.ID)
+	if st == nil || len(st.AfterOpenings) != 1 || st.AfterOpenings[0] != head.ID {
+		t.Fatalf("missing disjoint grant: %+v", p)
+	}
+	s.Jobs[2].Opening = p.Openings[head.ID]
+	check := func(want bool) {
+		t.Helper()
+		d := NewDelivery(t0, s.Policy, m, s.Jobs)
+		if why, _ := d.Check(*st); (why == "") != want {
+			t.Fatalf("want offer %t, deficit %q", want, why)
+		}
+	}
+	check(true)
+	m.Sample.FreeCPUs = 1
+	check(false)
+	m.Sample.Disk[0].FreeBytes = m.Sample.Disk[0].FloorBytes + 4*gb - 1
+	check(true)
+	m.Sample.Disk[0].FreeBytes++
+	check(false)
+	s.Jobs[2].State = contract.StatePaused
+	check(true)
+}
+
+func TestPreparedOpeningsShareOneResidualAllocation(t *testing.T) {
+	m := node("m", 5, 16, card{"cuda:0", "cuda", 8}, card{"cuda:1", "cuda", 8})
+	m.Prewarm = true
+	active := cpuJob("active", 4, 4)
+	run(&m, &active, t0)
+	first := cardJob("a", "cuda", 1, 2, 8, 8)
+	second := cardJob("b", "cuda", 1, 2, 8, 8)
+	small := cpuJob("c", 1, 1)
+	cold := cardJob("d", "cuda", 1, 1, 1, 1)
+	cold.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "build"}
+	s := snapshot([]contract.MachineView{m}, active, first, second, small, cold)
+	s.ProtectOpenings = true
+	p := planChecked(t, s)
+	a, b := p.Openings[first.ID], p.Openings[second.ID]
+	if a == nil || b == nil || len(a.Devices) != 1 || len(b.Devices) != 1 || a.Devices[0] == b.Devices[0] ||
+		len(p.Starts) != 0 || len(p.Prewarm) != 0 {
+		t.Fatalf("double promised the device or RAM: %+v", p)
+	}
+	s.Jobs[1].Opening = a
+	s.Jobs[2].Opening = b
+	s.Jobs[3].Class = "production"
+	p = planChecked(t, s)
+	if startOf(p, small.ID) == nil || p.Openings[first.ID] == nil || p.Openings[second.ID] != nil {
+		t.Fatalf("rank reversal should supersede only the conflicting claim: %+v", p)
+	}
+}

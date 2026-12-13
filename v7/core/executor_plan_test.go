@@ -34,10 +34,16 @@ func planCopy(t *testing.T, r *executor) *executor {
 
 func replayPlan(t *testing.T, r *executor, term uint64) contract.Plan {
 	t.Helper()
+	return replayPlanVersion(t, r, term, command.PlanExecutor)
+}
+
+func replayPlanVersion(t *testing.T, r *executor, term uint64, version uint16) contract.Plan {
+	t.Helper()
 	other := planCopy(t, r)
 	in, err := (command.Event{Op: command.Plan}).Input()
 	must(t, err)
 	f := workerChoices(r, term, 1)
+	f.Executor = version
 	x, _, err := r.begin(t.Context(), in, bytes.NewReader(nil), f, false)
 	must(t, err)
 	committed := finishCommand(t, x)
@@ -295,7 +301,7 @@ func TestCommandPreparationDemand(t *testing.T) {
 }
 
 func TestCommandPlanActiveHistory(t *testing.T) {
-	for _, history := range []int{0, 2} {
+	for _, history := range []int{0, 1, 2} {
 		t.Run(fmt.Sprint(history), func(t *testing.T) {
 			e := demandOracle(t)
 			e.q.cfg.Planner = plan.New()
@@ -336,6 +342,13 @@ func TestCommandPlanActiveHistory(t *testing.T) {
 			s := spec("head")
 			s.Class = "production"
 			s.Needs.CPUCores = 8
+			version := uint16(command.PlanExecutor)
+			if history == 1 {
+				// The same-tier holder cannot be stopped for age alone.
+				s.Class = "experiment"
+				version = command.OpeningExecutor
+				e.q.cfg.protectOpenings = true
+			}
 			head := e.submit(s)
 			r, j, _ := migrateCommands(t, e)
 			must(t, j.Close())
@@ -351,8 +364,22 @@ func TestCommandPlanActiveHistory(t *testing.T) {
 			checkinCommand(t, r, c, 2, 1)
 			e.clock.Advance(time.Unix(0, workerChoices(r, 2, 1).Clock).Sub(e.clock.Now()))
 			must(t, e.q.planPass())
-			got := replayPlan(t, r, 2)
+			got := replayPlanVersion(t, r, 2, version)
 			comparePlans(t, got, e.q.plan)
+			if version == command.OpeningExecutor {
+				o := got.Openings[head.ID]
+				if len(got.Stops) != 0 || o == nil || !slices.Equal(o.Releases, []contract.AttemptRef{ref}) {
+					t.Fatalf("missing opening after replay: %+v", got)
+				}
+				must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+					row, err := loadControl(v, head.ID)
+					if err == nil && (row.Opening == nil || !slices.Equal(row.Opening.Releases, o.Releases)) {
+						t.Fatal("missing durable release set")
+					}
+					return err
+				}))
+				return
+			}
 			if len(got.Stops) != 1 || got.Stops[0].Ref != ref || got.Stops[0].For != head.ID {
 				t.Fatalf("expected preemption: %+v", got)
 			}

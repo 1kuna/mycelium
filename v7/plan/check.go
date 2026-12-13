@@ -144,6 +144,9 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 				fail("job %s has no history but starts on %s/%d, not the tie order's %s/%d", id, r.m.v.ID, r.vi, first.m.v.ID, first.vi)
 			}
 		}
+		if !slices.Equal(st.AfterOpenings, p.precedingOpenings(r.m)) {
+			fail("start of %s lost its protected heads", id)
+		}
 		if st.AfterPrewarm != r.m.preparationKey {
 			fail("start of %s lost its preparation order", id)
 		}
@@ -180,7 +183,8 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 		}
 	}
 	if o := pl.Openings[id]; o != nil {
-		if !p.s.ProtectOpenings || !p.saveOpening(j, open) || !reflect.DeepEqual(o, p.out.Openings[id]) {
+		if !p.s.ProtectOpenings || !p.saveOpening(j, open) || !reflect.DeepEqual(o, p.out.Openings[id]) ||
+			!slices.Equal(fences, outFences(p.byID[o.Machine], p.claims[len(p.claims)-1])) {
 			fail("invalid protected opening for %s", id)
 		}
 		return
