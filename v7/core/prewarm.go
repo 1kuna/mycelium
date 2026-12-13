@@ -242,9 +242,6 @@ func (q *Queue) selectedPreparation(w *txn, m *store.Machine, c contract.Checkin
 // offerPreparation binds a receipt to the plan's selected jobs before the
 // worker sees the recipe. A lost reply is sent again with the same ID.
 func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, jobs []string, reply *contract.CheckinReply) {
-	if len(jobs) == 0 || !q.preparationRoom(w, m, c) {
-		return
-	}
 	r := q.plan.Prewarm[m.ID]
 	if contract.OtherPreparation(c.Environments, r.Key) != "" {
 		// Yield only. Keep the previous receipt until its builder exits.
@@ -287,7 +284,7 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, j
 
 // A builder needs positive uncommitted RAM. Recheck the sample that would
 // deliver the preparation order, including grants made since the plan.
-func (q *Queue) preparationRoom(w *txn, m *store.Machine, c contract.Checkin) bool {
+func (q *Queue) legacyPreparationRoom(w *txn, m *store.Machine, c contract.Checkin) bool {
 	s := c.Sample
 	free := contract.SetupLimit(c.SetupPermits)
 	if rec := w.machines[m.ID]; rec != nil {
@@ -308,4 +305,39 @@ func (q *Queue) preparationRoom(w *txn, m *store.Machine, c contract.Checkin) bo
 		}
 	}
 	return free > 0 && plan.PreparationFits(s, running)
+}
+
+// Only openings ahead of this recipe constrain its admission. Recompute
+// staging on the current worker evidence, including isolated copies.
+func (q *Queue) builderOpeningInputs(w *txn, m *store.Machine, c contract.Checkin) ([]string, uint64) {
+	recipe := q.plan.Prewarm[m.ID]
+	if recipe == nil {
+		return nil, 0
+	}
+	var heads []string
+	builds := q.plan.PrewarmJobs[m.ID]
+	for _, id := range q.plan.Ranked {
+		if slices.Contains(builds, id) {
+			break
+		}
+		if j := w.jobOr(id); j != nil && j.Opening != nil && j.State == contract.StateQueued {
+			heads = append(heads, id)
+		}
+	}
+	disk := recipe.PreparationDisk(0, c.BuildStaging)
+	mv := contract.MachineView{Inventory: m.Inventory, PublicEnvironments: c.PublicEnvironments}
+	for _, id := range builds {
+		j := w.jobOr(id)
+		if j == nil || j.State != contract.StateQueued {
+			continue
+		}
+		for _, v := range q.variants[id] {
+			v = v.ForInventory(m.Inventory)
+			missing := v.MissingBeforeGrant(j.Spec.WorkerData == contract.WorkerDataEphemeral, &mv, c.Ready)
+			if missing != nil && missing.Key == recipe.Key {
+				disk = max(disk, recipe.PreparationDisk(v.MinScratch, c.BuildStaging))
+			}
+		}
+	}
+	return heads, disk
 }

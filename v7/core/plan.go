@@ -102,7 +102,7 @@ func (q *Queue) refreshEstimator() {
 // snapshot builds the planner's input from memory. The caller holds q.mu.
 func (q *Queue) snapshot() contract.Snapshot {
 	now := q.clock.Now()
-	s := contract.Snapshot{Now: now, Policy: q.policy, Usage: map[string]float64{}, Needed: q.neededKeys(false)}
+	s := contract.Snapshot{ProtectOpenings: q.cfg.protectOpenings, Now: now, Policy: q.policy, Usage: map[string]float64{}, Needed: q.neededKeys(false)}
 	for p, u := range q.usage {
 		s.Usage[p] = decay(u, now).Seconds
 	}
@@ -282,6 +282,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	s := j.Spec
 	v := q.capacityJob(j, q.jobs[j.Parent])
 	v.PrivateDisk = attemptDisk(j)
+	v.Opening = j.Opening
 	v.Queued = j.Queued
 	v.Deadline = s.Deadline
 	v.StartBy = q.startBy(j, q.clock.Now())
@@ -410,7 +411,9 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	a := &store.Attempt{
 		Ref: contract.AttemptRef{Job: wj.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
 		Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, kind), Target: v.Target.On(kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
-		Expected: st.Expected, WholePeaks: st.WholePeaks, MemorySources: st.MemorySources, GrantOrder: order, AfterPrewarm: st.AfterPrewarm, Unsent: true, Backfill: st.Backfill, UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, GrantedAt: w.now,
+		Expected: st.Expected, WholePeaks: st.WholePeaks, MemorySources: st.MemorySources, GrantOrder: order,
+		AfterOpenings: st.AfterOpenings, AfterPrewarm: st.AfterPrewarm, Unsent: true, Backfill: st.Backfill,
+		UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, GrantedAt: w.now,
 	}
 	if w.replicated() {
 		a.PlannedOn = contract.PlanSample{Session: m.rec.Session, Sequence: m.sample.Sequence}
@@ -454,6 +457,11 @@ func (q decision) apply(p contract.Plan) (func(), error) {
 			q.applyStop(w, sp)
 		}
 		for id, j := range q.jobs {
+			// Keep the original turn through an unconfirmed launch. Only
+			// a confirmed start or loss of eligibility ends it.
+			if current := w.jobOr(id); current != nil && current.State == contract.StateQueued && j.Opening != p.Openings[id] {
+				w.job(id).Opening = p.Openings[id]
+			}
 			if r := j.ReplacementRelease; r != nil && !q.awaitingReplacementSample(r, w.now) {
 				w.job(id).ReplacementRelease = nil
 			}

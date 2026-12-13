@@ -47,6 +47,8 @@ type Config struct {
 	StoreHost         string        // worker colocated with the queue file store
 	StoreVolume       func() string // cached filesystem identity; no I/O under q.mu
 	StoreDemand       func() uint64 // atomic read of upload admission demand
+
+	protectOpenings bool // candidate for recorded replay before MY-71 rollout
 }
 
 // DefaultFileRetention is MY-47's 72 hours.

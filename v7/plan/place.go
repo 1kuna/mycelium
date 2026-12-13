@@ -71,6 +71,9 @@ func (p *pass) place(j *job) {
 		preparing = p.prewarm(j, cold)
 	}
 	if limit := p.limit(j); limit != "" {
+		if p.s.ProtectOpenings {
+			p.saveOpening(j, open)
+		}
 		p.out.Reasons[id] = p.reason(contract.ReasonProjectLimit, "", nil, limit)
 		return
 	}
@@ -89,7 +92,7 @@ func (p *pass) place(j *job) {
 		b, why := p.best(append(now, wait...))
 		if !b.startable() {
 			f, fwhy := p.best(now)
-			if p.worthWaiting(j, b, f) {
+			if j.v.Opening == nil && p.worthWaiting(j, b, f) {
 				p.head(j, b, contract.ReasonFasterElsewhere, b.start, true, p.releasedBy(b, b.start), "waiting is expected to finish sooner")
 				p.adviseEarlierGPU(b, open)
 				return
@@ -107,8 +110,11 @@ func (p *pass) place(j *job) {
 		return
 	}
 	if len(wait) > 0 {
+		if p.s.ProtectOpenings && p.saveOpening(j, wait) {
+			return
+		}
 		b, _ := p.best(wait)
-		if j.v.Replica && !p.replicaOpening(b) {
+		if p.s.ProtectOpenings || j.v.Replica && !p.replicaOpening(b) {
 			by := p.soon(b.m)
 			reason := p.reason(contract.ReasonWaitingForRoom, b.m.v.ID, &by, short(b))
 			reason.Next = "Mycelium rechecks capacity while other work can use the remaining room"
@@ -265,7 +271,6 @@ func (p *pass) backlog(j *job) int {
 }
 
 func (p *pass) start(j *job, r *route, why string) {
-	r.m.setupFree--
 	delete(p.out.Environments, j.v.ID)
 	cards := r.devices
 	if placement := r.placement(nil); placement != "" {
@@ -294,7 +299,7 @@ func (p *pass) start(j *job, r *route, why string) {
 			sources[name] = source
 		}
 	}
-	p.out.Starts = append(p.out.Starts, contract.Start{Job: j.v.ID, Machine: r.m.v.ID, Variant: r.vi, Devices: cards, Whole: r.wholeDev,
+	p.out.Starts = append(p.out.Starts, contract.Start{AfterOpenings: p.precedingOpenings(), Job: j.v.ID, Machine: r.m.v.ID, Variant: r.vi, Devices: cards, Whole: r.wholeDev,
 		AfterPrewarm: r.m.preparationKey, Backfill: r.backfill, Cores: r.cores, Expected: expected, MemorySources: sources, WholePeaks: peaks, Prepare: r.prepare, Why: why})
 	code, by := contract.ReasonStarting, p.soon(r.m)
 	if r.prepare {
@@ -521,7 +526,9 @@ func (p *pass) makeRoom(j *job, routes, wait []*route, only *machine) bool {
 		// A forecast fence can be shared by successive waiters. Here every
 		// copy must fit concurrently. Charge its cards, RAM, cores and limits
 		// in this preview only. Actual starts still require measured release.
-		p.take(r, cards)
+		h := &holder{}
+		p.hold(r, cards, h)
+		p.trackStart(r, h)
 		p.out.Reasons[j.v.ID] = p.reason(contract.ReasonReleasing, r.m.v.ID, &by, "")
 	} else {
 		p.head(j, r, contract.ReasonReleasing, by, false, pending, "")

@@ -192,14 +192,15 @@ type leaveRequest struct {
 // Neither belongs in a continuation, and retries stop at the receipt
 // before selecting or touching either payload.
 type custodyBase struct {
-	limits      map[string]int
-	plan        contract.Plan
-	live        map[string]string
-	prepareJobs []string
-	machine     string
-	previous    *store.Machine
-	report      contract.Checkin
-	stagingRoot *contract.WorkerVersion
+	openingMachines map[string]*machine
+	limits          map[string]int
+	plan            contract.Plan
+	live            map[string]string
+	prepareJobs     []string
+	machine         string
+	previous        *store.Machine
+	report          contract.Checkin
+	stagingRoot     *contract.WorkerVersion
 }
 
 func (a *adminCommand) bindCustody(ctx context.Context, data *paged.Store, root paged.Root, f command.Facts) error {
@@ -298,6 +299,11 @@ type custodyProgress struct {
 // peerSlot carries only the fields needed to order project slots. An
 // unrelated worker's attempt must never enter the local custody write set.
 type peerSlot struct {
+	Attempt      int       `json:",omitempty"`
+	Class        string    `json:",omitempty"`
+	Group        string    `json:",omitempty"`
+	Stopping     bool      `json:",omitempty"`
+	ReleaseBy    time.Time `json:",omitzero"`
 	Job, Project string
 	GrantedAt    time.Time
 	Order        int
@@ -305,7 +311,8 @@ type peerSlot struct {
 }
 
 type custodyStep struct {
-	slots []peerSlot
+	peerAttempts map[string]*store.Attempt
+	slots        []peerSlot
 	*custodyProgress
 	*jobStep
 	machine        string
@@ -317,6 +324,7 @@ type custodyStep struct {
 }
 
 type custodyInputRow struct {
+	ReadOnlyPeer    bool                       `json:",omitempty"`
 	Measurement     *stagingMeasurement        `json:",omitempty"`
 	Slot            *peerSlot                  `json:",omitempty"`
 	Extension       *store.RegisteredExtension `json:",omitempty"`
@@ -332,13 +340,14 @@ type custodyInputRow struct {
 }
 
 type custodyEffects struct {
-	forget    string
-	slots     []peerSlot
-	authorize func(*contract.Directive, *contract.CheckinReply) (bool, error)
-	seed      [32]byte
-	Deletions []contract.AttemptReport
-	Misses    []contract.CapacityMiss
-	Logs      []store.LogRow
+	peerAttempts map[string]*store.Attempt
+	forget       string
+	slots        []peerSlot
+	authorize    func(*contract.Directive, *contract.CheckinReply) (bool, error)
+	seed         [32]byte
+	Deletions    []contract.AttemptReport
+	Misses       []contract.CapacityMiss
+	Logs         []store.LogRow
 }
 
 type custodyEdit struct {
@@ -501,7 +510,7 @@ func (s *custodyStep) scan() error {
 	if err == io.EOF {
 		s.custodyProgress.After = paged.Key{}
 		s.c.Phase++
-		if s.Inputs == 0 || s.ref.Job != "" {
+		if s.Inputs == 0 && s.req.custodyBase.openingMachines == nil || s.ref.Job != "" {
 			s.c.Phase = custodyFleet
 		}
 		return nil
@@ -551,10 +560,11 @@ func (s *custodyStep) scan() error {
 		var selected string
 		err := readWorkerJSON(s.v, custodyPage(custodySelected, jobOrdinal(a.Ref.Job)), &selected)
 		if errors.Is(err, paged.ErrMissing) {
-			if !s.LimitedOffer {
+			if !s.LimitedOffer && s.req.custodyBase.openingMachines == nil {
 				return nil
 			}
-			slotOnly = true
+			row.ReadOnlyPeer = s.req.custodyBase.openingMachines != nil
+			slotOnly = !row.ReadOnlyPeer
 		} else if err != nil || selected != a.Ref.Job {
 			return errors.Join(err, paged.ErrCorrupt)
 		}
@@ -569,10 +579,16 @@ func (s *custodyStep) scan() error {
 		return err
 	}
 	if slotOnly {
-		if !a.Executable() || job.State.Terminal() || job.Attempt != a.Ref.Attempt || s.req.custodyBase.limits[job.Spec.Project] == 0 {
+		grouped := s.f.Executor == command.OpeningExecutor && job.Parent != ""
+		if !a.Executable() || job.State.Terminal() || job.Attempt != a.Ref.Attempt || !grouped && s.req.custodyBase.limits[job.Spec.Project] == 0 {
 			return nil
 		}
-		return s.addInput(custodyInputRow{Slot: &peerSlot{Job: job.ID, Project: job.Spec.Project, GrantedAt: a.GrantedAt, Order: a.GrantOrder, Unsent: a.Unsent}})
+		slot := &peerSlot{Job: job.ID, Project: job.Spec.Project, GrantedAt: a.GrantedAt, Order: a.GrantOrder, Unsent: a.Unsent}
+		if s.f.Executor == command.OpeningExecutor {
+			slot.Attempt, slot.Class, slot.Group = a.Ref.Attempt, job.Spec.Class, job.Parent
+			slot.Stopping, slot.ReleaseBy = a.Stop != nil || !a.WorkerStopAt.IsZero(), a.ReleaseBy
+		}
+		return s.addInput(custodyInputRow{Slot: slot})
 	}
 	if err := s.selectExtension(job); err != nil {
 		return err
@@ -585,7 +601,7 @@ func (s *custodyStep) scan() error {
 		}
 		row.FileBytes, row.CheckpointBytes = size, basis.CheckpointBytes
 		if local && a.Executable() && !a.Reported && a.Stop == nil {
-			if a.Unsent && s.req.custodyBase.limits[job.Spec.Project] > 0 {
+			if a.Unsent && (s.req.custodyBase.limits[job.Spec.Project] > 0 || s.f.Executor == command.OpeningExecutor && job.Parent != "") {
 				s.LimitedOffer = true
 			}
 			key := workerKey(workerLaunch, store.AttemptID(a.Ref))
@@ -838,7 +854,14 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 		if row.Basis != nil {
 			s.advertisements[row.Grant.Ref] = row.Basis
 		}
-		grants[id], q.attempts[id] = row.Grant, &row.Grant.Attempt
+		if row.ReadOnlyPeer {
+			if s.peerAttempts == nil {
+				s.peerAttempts = map[string]*store.Attempt{}
+			}
+			s.peerAttempts[id] = &row.Grant.Attempt
+		} else {
+			grants[id], q.attempts[id] = row.Grant, &row.Grant.Attempt
+		}
 		j := &row.Job.Job
 		j.PagedFileBytes, j.PagedCheckpointBytes = row.FileBytes, row.CheckpointBytes
 		jobs[j.ID] = row.Job
@@ -868,7 +891,13 @@ func (s *custodyStep) decide() error {
 	if err := s.image(q, jobs, grants); err != nil {
 		return err
 	}
-	effects := custodyEffects{seed: s.f.Seed, slots: s.slots}
+	q.cfg.protectOpenings = s.f.Executor == command.OpeningExecutor
+	for id, m := range s.req.custodyBase.openingMachines {
+		if id != s.machine {
+			q.machines[id] = m
+		}
+	}
+	effects := custodyEffects{seed: s.f.Seed, slots: s.slots, peerAttempts: s.peerAttempts}
 	var write *txn
 	d := decision{queueView: queueView{Queue: q}, change: func(fn func(*txn) error) error {
 		var err error
@@ -1855,11 +1884,21 @@ func (b *custodyBase) bindPreparation(ctx context.Context, data *paged.Store, ro
 			return err
 		}
 		b.plan = h.Plan
+		b.prepareJobs = slices.Clone(b.plan.Ranked)
+		// A protected prefix can cross machines indirectly. Use planning's
+		// pinned readiness evidence, without giving the local transaction
+		// write authority over unrelated attempts.
+		if len(b.plan.Ranked) > 0 {
+			b.openingMachines = map[string]*machine{}
+			if err := readPlanMachines(v, b.openingMachines, term); err != nil {
+				return err
+			}
+		}
 		r := b.plan.Prewarm[b.machine]
 		if r == nil {
 			return nil
 		}
-		b.prepareJobs = slices.Clone(b.plan.PrewarmJobs[b.machine])
+		b.prepareJobs = append(b.prepareJobs, b.plan.PrewarmJobs[b.machine]...)
 		active := contract.OtherPreparation(b.report.Environments, r.Key)
 		if active == "" {
 			return nil

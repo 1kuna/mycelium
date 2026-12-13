@@ -32,10 +32,11 @@ type orderedInstaller func(command.Op, []byte, command.Facts, func(string, any) 
 
 func newCommandExecutor(data *paged.Store, scratch string, alerts func(contract.View) []contract.Alert, install orderedInstaller) *executor {
 	return &executor{data: data, scratch: scratch, alerts: alerts, install: install, versions: map[uint16]program{
-		1:                      {decode: decodeAdminV1, apply: (*adminCommand).apply},
-		command.WorkerExecutor: {apply: (*adminCommand).apply},
-		command.PlanExecutor:   {apply: (*adminCommand).apply},
-		command.WriterExecutor: {apply: (*adminCommand).apply},
+		1:                       {decode: decodeAdminV1, apply: (*adminCommand).apply},
+		command.WorkerExecutor:  {apply: (*adminCommand).apply},
+		command.PlanExecutor:    {apply: (*adminCommand).apply},
+		command.WriterExecutor:  {apply: (*adminCommand).apply},
+		command.OpeningExecutor: {apply: (*adminCommand).apply},
 	}}
 }
 

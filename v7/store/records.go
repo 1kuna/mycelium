@@ -11,8 +11,9 @@ import (
 
 // Job stores facts, including the final wait diagnosis of an expired job.
 type Job struct {
-	PagedCheckpointBytes uint64 `json:"-"` // one installed resume copy
-	PagedFileBytes       uint64 `json:"-"` // effective uploaded and dependency sizes when their dictionaries are external
+	Opening              *contract.Opening `json:"opening,omitempty"`
+	PagedCheckpointBytes uint64            `json:"-"` // one installed resume copy
+	PagedFileBytes       uint64            `json:"-"` // effective uploaded and dependency sizes when their dictionaries are external
 
 	ID           string            `json:"id"`
 	Spec         contract.Spec     `json:"spec"` // folded and validated; no Advanced
@@ -131,6 +132,7 @@ type Attempt struct {
 	Devices       []string                         `json:"devices,omitempty"`
 	Whole         bool                             `json:"whole_devices,omitempty"` // holds its devices whole (contract.SharesDevice)
 	Unsent        bool                             `json:"unsent,omitempty"`        // first start directive has never been sent
+	AfterOpenings []string                         `json:"after_openings,omitempty"`
 	AfterPrewarm  string                           `json:"after_prewarm,omitempty"`
 	GrantOrder    int                              `json:"grant_order,omitempty"` // rank order among grants from one plan
 	Backfill      bool                             `json:"backfill,omitempty"`    // admitted as movable backfill behind a fence

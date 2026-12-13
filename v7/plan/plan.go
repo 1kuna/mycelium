@@ -39,6 +39,7 @@ func (planner) Plan(s contract.Snapshot) contract.Plan {
 }
 
 type pass struct {
+	claims        []*fence
 	s             *contract.Snapshot
 	now, next     time.Time // next: the soonest fresh check-in re-decides a wait no estimate bounds
 	machines      []*machine

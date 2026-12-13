@@ -580,9 +580,28 @@ type Estimator interface {
 
 // ---- Planner input and output -------------------------------------------
 
-// Snapshot is everything the planner reads. Core builds it under the lock
-// from memory only (no I/O), then plans outside the lock.
+// Opening records a prepared placement and the finite set of attempts
+// whose settlement it may rely on. A new grant never joins that set.
+type Opening struct {
+	GroupLimit int `json:",omitempty"` // immutable fan-out limit on the selected piece
+	PeakCard   uint64
+	CardSource MemorySource
+	Since      time.Time
+	Generation uint64
+	Machine    string
+	Variant    int
+	Devices    []string
+	Whole      bool
+	Cores      float64
+	Expected   map[string]uint64
+	Scratch    uint64
+	Releases   []AttemptRef
+}
+
+// Snapshot contains the in-memory placement inputs for one queue decision.
 type Snapshot struct {
+	ProtectOpenings bool `json:",omitempty"`
+
 	// During all-or-nothing admission, charge each proposed copy against
 	// the space its set can reclaim before considering the next copy.
 	AdmitReplicas string `json:",omitempty"` // proposed fan-out parent
@@ -650,6 +669,7 @@ type RunningAttempt struct {
 
 // JobView is one schedulable job as the planner sees it.
 type JobView struct {
+	Opening         *Opening       `json:",omitempty"`
 	Refused         map[string]int // recent launch refusals by machine for this job
 	ID              string
 	Project         string
@@ -791,6 +811,7 @@ type ReplicaLocation struct {
 
 // Plan is the planner's whole answer for one snapshot.
 type Plan struct {
+	Openings       map[string]*Opening        `json:",omitempty"`
 	ReplicaReasons map[ReplicaLocation]string `json:"-"`
 
 	At       time.Time
@@ -823,7 +844,8 @@ const (
 )
 
 type Start struct {
-	AfterPrewarm  string `json:",omitempty"` // recipe selected before this start on the same machine
+	AfterOpenings []string `json:",omitempty"` // preceding protected heads on this machine
+	AfterPrewarm  string   `json:",omitempty"` // recipe selected before this start on the same machine
 	Job           string
 	Machine       string
 	Variant       int

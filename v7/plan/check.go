@@ -3,6 +3,7 @@ package plan
 import (
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 
 	"mycelium/v7/contract"
@@ -143,10 +144,12 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 				fail("job %s has no history but starts on %s/%d, not the tie order's %s/%d", id, r.m.v.ID, r.vi, first.m.v.ID, first.vi)
 			}
 		}
+		if !slices.Equal(st.AfterOpenings, p.precedingOpenings()) {
+			fail("start of %s lost its protected heads", id)
+		}
 		if st.AfterPrewarm != r.m.preparationKey {
 			fail("start of %s lost its preparation order", id)
 		}
-		r.m.setupFree--
 		p.take(r, st.Devices)
 		return
 	}
@@ -155,7 +158,14 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 			fail("prewarm on %s overcommits setup permits", m.v.ID)
 		}
 		if recipe := pl.Prewarm[m.v.ID]; recipe != nil {
-			m.reservePreparation(recipe.Key)
+			for _, r := range routes {
+				if r.m == m && r.missing != nil && r.missing.Key == recipe.Key {
+					if result := p.admit(builder(m, recipe.Key, r.preparationDisk()), true); result.deficit != "" {
+						fail("prewarm on %s failed admission: %s", m.v.ID, result.deficit)
+					}
+					break
+				}
+			}
 		} else {
 			fail("prewarm on %s has no recipe", m.v.ID)
 		}
@@ -177,6 +187,13 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 				break
 			}
 		}
+	}
+	if o := pl.Openings[id]; o != nil {
+		if !p.s.ProtectOpenings || !p.saveOpening(j, open) || !reflect.DeepEqual(o, p.out.Openings[id]) ||
+			!slices.Equal(fences, outFences(p.byID[o.Machine], p.claims[len(p.claims)-1])) {
+			fail("invalid protected opening for %s", id)
+		}
+		return
 	}
 	if len(fences) > 0 {
 		p.refence(j, open, rsn, fences, fail)

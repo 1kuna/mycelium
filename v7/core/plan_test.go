@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -289,5 +290,152 @@ func TestRecordedPlannerDecision(t *testing.T) {
 	replay := plan.New().Plan(p.Input)
 	if !reflect.DeepEqual(replay.Ranked, p.Ranked) || !reflect.DeepEqual(replay.Starts, p.Starts) || len(plan.Check(p.Input, replay)) != 0 {
 		t.Fatal("replay diverged from committed placement")
+	}
+}
+
+func TestPreparedOpeningRestart(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.protectOpenings = true
+	e.cfg.Planner = plan.New()
+	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
+		vs, err := cpuVariants(s, ext)
+		vs[0].CPUCores = 4
+		vs[0].FirstRunHost = 1 << 30
+		if s.Name == "head" {
+			vs[0].CPUCores = 8
+		}
+		return vs, err
+	}
+	reopen := func() {
+		e.reopen()
+		e.q.mu.Lock()
+		e.q.planning = true
+		e.q.mu.Unlock()
+	}
+	reopen()
+	e.submit(spec("a"))
+	e.submit(spec("b"))
+	e.checkin("m", "s")
+	must(t, e.q.planPass())
+	offered := e.checkin("m", "s")
+	var refs []contract.AttemptRef
+	for _, d := range offered.Directives {
+		if d.Action == contract.ActStart {
+			refs = append(refs, d.Ref)
+		}
+	}
+	if len(refs) != 2 {
+		t.Fatalf("initial grants: %v", refs)
+	}
+	e.checkin("m", "s", running(refs[0]), running(refs[1]))
+	head := spec("head")
+	head.Name = "head"
+	id := e.submit(head).ID
+	e.clock.Advance(time.Second)
+	e.submit(spec("refill"))
+	must(t, e.q.planPass())
+	original := e.q.jobs[id].Opening
+	if original == nil || len(original.Releases) != 2 {
+		t.Fatalf("missing opening: %+v", original)
+	}
+	must(t, e.complete("m", "s", refs[0], true, "", nil))
+	reopen()
+	e.checkin("m", "s", running(refs[1]))
+	must(t, e.q.planPass())
+	if !reflect.DeepEqual(e.q.jobs[id].Opening, original) || len(e.q.plan.Starts) != 0 {
+		t.Fatalf("refilled after restart: %+v, opening %+v", e.q.plan.Starts, e.q.jobs[id].Opening)
+	}
+	must(t, e.complete("m", "s", refs[1], true, "", nil))
+	e.checkin("m", "s")
+	must(t, e.q.planPass())
+	d := find(e.checkin("m", "s"), contract.ActStart)
+	if d == nil || d.Ref.Job != id || e.q.jobs[id].Opening == nil {
+		t.Fatal("lost opening before confirmation")
+	}
+	e.checkin("m", "s", running(d.Ref))
+	if e.q.jobs[id].Opening != nil {
+		t.Fatal("opening survived confirmed start")
+	}
+}
+
+func TestOpeningBuilderDelivery(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.protectOpenings = true
+	e.cfg.Planner = plan.New()
+	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
+		vs, err := cpuVariants(s, ext)
+		v := &vs[0]
+		v.FirstRunHost = 1 << 30
+		switch s.Name {
+		case "holder":
+			v.CPUCores = 4
+		case "head":
+			v.CPUCores = 6
+			v.FirstRunHost = 8 << 30
+		case "builder":
+			v.Target.Platform = "cuda"
+			v.Cards = 1
+			v.MinDeviceBytes = 1 << 30
+			v.Environment = &contract.EnvironmentRecipe{Key: "image"}
+		}
+		return vs, err
+	}
+	e.reopen()
+	e.q.mu.Lock()
+	e.q.planning = true
+	e.q.mu.Unlock()
+	c := workerRound(1)
+	c.Inventory.Kind.Platforms = []string{"cpu", "cuda"}
+	c.Inventory.Kind.MemoryLayout = "discrete"
+	c.Inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}}
+	c.Sample.Pools = append(c.Sample.Pools, contract.Pool{Name: "cuda:0", CapacityBytes: 8 << 30, FreeBytes: 8 << 30})
+	c.Prewarm, c.PrewarmReceipts = true, true
+	check := func() contract.CheckinReply {
+		t.Helper()
+		c.Sample.At = e.clock.Now()
+		c.Round++
+		reply, err := e.q.Checkin(e.ctx, c)
+		must(t, err)
+		return reply
+	}
+	submit := func(name string) string {
+		s := spec(name)
+		s.Name = name
+		e.clock.Advance(time.Second)
+		return e.submit(s).ID
+	}
+	submit("holder")
+	check()
+	must(t, e.q.planPass())
+	d := find(check(), contract.ActStart)
+	if d == nil {
+		t.Fatal("missing holder")
+	}
+	c.Attempts = []contract.AttemptReport{running(d.Ref)}
+	c.Sample.Pools = slices.Clone(c.Sample.Pools)
+	c.Sample.Pools[0].FreeBytes = 9 << 30
+	check()
+	head := submit("head")
+	submit("builder")
+	check()
+	must(t, e.q.planPass())
+	if e.q.jobs[head].Opening == nil || e.q.plan.Prewarm[c.Machine] == nil {
+		t.Fatalf("expected build beside head: %+v", e.q.plan)
+	}
+	c.Sample.Pools = slices.Clone(c.Sample.Pools)
+	c.Sample.Pools[0].FreeBytes = 8 << 30
+	if reply := check(); reply.Recipe != nil || reply.PrepareID != "" {
+		t.Fatal("delivered builder into protected RAM")
+	}
+	must(t, e.q.planPass())
+	if e.q.plan.Prewarm[c.Machine] != nil {
+		t.Fatal("fresh planner disagrees with delivery")
+	}
+	c.Sample.Pools = slices.Clone(c.Sample.Pools)
+	c.Sample.Pools[0].FreeBytes = 9 << 30
+	check()
+	must(t, e.q.planPass())
+	if reply := check(); reply.Recipe == nil {
+		t.Fatal("surplus did not reopen builder admission")
 	}
 }

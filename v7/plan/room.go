@@ -16,6 +16,7 @@ import (
 // above the floor (MY-58), its cards, the attempts holding it, and the
 // fences heads keep on it.
 type machine struct {
+	live      map[contract.AttemptRef]*holder
 	v         *contract.MachineView
 	pools     map[string]*pool
 	cpu       float64
@@ -39,6 +40,7 @@ type machine struct {
 	setupFree       int
 	preparationHeld bool
 	preparationKey  string
+	preparationDisk int64
 	overdueStops    bool
 }
 
@@ -633,11 +635,24 @@ func (p *pass) earliest(r *route) (time.Time, []string, gone, bool) {
 	return time.Time{}, nil, nil, false
 }
 
-// take commits a start. Only committed starts enter the forecast.
-func (p *pass) take(r *route, cards []string) *holder {
-	m := r.m
+// Starts, virtual openings and first offers spend the same resources.
+func (p *pass) chargeStart(r *route, cards []string) *holder {
+	r.m.setupFree--
 	h := &holder{}
 	p.hold(r, cards, h)
+	return h
+}
+
+func (p *pass) take(r *route, cards []string) *holder {
+	h := p.chargeStart(r, cards)
+	p.trackStart(r, h)
+	return h
+}
+
+// A replica preview shares the placement forecast with a grant, but
+// cannot begin setup until the displaced attempt has actually released.
+func (p *pass) trackStart(r *route, h *holder) {
+	m := r.m
 	m.started++
 	h.backfill = r.backfill
 	h.bound, h.bounded = r.upper(p.now)
@@ -645,9 +660,8 @@ func (p *pass) take(r *route, cards []string) *holder {
 		h.forecastEnd(p.now.Add(r.est.Setup), r.est, p.now)
 	}
 	m.sortHolders()
-	r.devices = cards
+	r.devices = h.devices
 	r.j.started = r
-	return h
 }
 
 // Starts and fence probes charge the same machine and concurrency slots.
@@ -822,6 +836,7 @@ func (p *pass) awaited(r *route) gone {
 // on the devices it can use and the host room it needs, or be movable
 // backfill reclaimed as soon as real blockers finish.
 type fence struct {
+	opening     *contract.Opening
 	head        *job
 	r           *route
 	until       time.Time

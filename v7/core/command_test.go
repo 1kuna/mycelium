@@ -334,7 +334,7 @@ func executorWithLimits(t *testing.T, dir string, upgrade bool, limits paged.Lim
 	})
 	e := newCommandExecutor(s, dir, api.Alerts, install.OrderedSetting)
 	if upgrade {
-		e.versions[command.WriterExecutor+1] = program{decode: func(context.Context, command.Input, []byte, *io.SectionReader) (*adminCommand, error) {
+		e.versions[command.OpeningExecutor+1] = program{decode: func(context.Context, command.Input, []byte, *io.SectionReader) (*adminCommand, error) {
 			t.Fatal("used new defaults on an old command")
 			return nil, command.ErrFormat
 		}, apply: func(*adminCommand, *paged.View, *store.PagedTx, *paged.Cursor, command.Facts) (bool, error) {

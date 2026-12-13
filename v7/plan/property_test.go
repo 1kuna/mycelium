@@ -26,6 +26,9 @@ func TestPlanInvariantsOverGeneratedSnapshots(t *testing.T) {
 		for k := range s.Machines {
 			s.Machines[k].Allowance = 5 * time.Second
 		}
+		candidate := s
+		candidate.ProtectOpenings = true
+		planChecked(t, candidate)
 		p := New().Plan(s)
 		for _, err := range Check(s, p) {
 			t.Errorf("snapshot %d: %v", i, err)
