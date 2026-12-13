@@ -49,7 +49,8 @@ type Config struct {
 	Disposable bool
 	// Slice is the Linux worker's delegated cgroup: a cgroup v2 path, or a
 	// systemd user unit (name.service) whose cgroup it is. "" on macOS.
-	Slice string
+	Slice        string
+	SetupPermits int // simultaneous foreground and background preparations
 	// Hide is what attempts never read: credentials and the roots that hold
 	// them. A hidden root keeps open what attempts use inside it: the state
 	// root, their own folders and grants, and this executable.

@@ -23,6 +23,7 @@ import (
 // with Landlock and seccomp where namespaces are refused.
 type linuxHost struct {
 	probePidfd func() error
+	setupIO    []string
 	slice      string // "" = no containment
 	enforcer   string // bwrap | landlock | ""
 	tool       string
@@ -56,6 +57,10 @@ func newHost(cfg Config) (host, error) {
 			return nil, err
 		}
 		h.slice = slice
+		h.setupIO, err = setupBandwidth(slice, cfg.SetupPermits)
+		if err != nil {
+			return nil, fmt.Errorf("runtime: setup bandwidth: %w", err)
+		}
 	}
 	return h, nil
 }
@@ -165,7 +170,7 @@ func (h linuxHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
 	if h.slice == "" {
 		return newSessionGroup(0, nil), &syscall.SysProcAttr{Setsid: true}, nil
 	}
-	g, err := newCgroup(h.slice, p)
+	g, err := h.newCgroup(p)
 	if err != nil {
 		return nil, nil, err
 	}

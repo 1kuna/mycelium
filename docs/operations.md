@@ -461,6 +461,15 @@ foreground and prewarm environment builders all share it. Keep the queue
 service in its own cgroup. The queue's background NAS copies use the
 [file-store copy budget](#configure-a-v7-queue-cold-tier).
 
+At worker startup, each finite read or write bandwidth limit in the
+service's `io.max` is divided by the setup permit count plus one.
+The worker leaf (including input staging) and each environment builder
+get that ceiling. Running commands can use the entire service budget
+when setup is idle. Check `worker/io.max` and `attempt-env-*/io.max`
+under the service cgroup. Changes to the parent take effect immediately,
+but the worker reads the shares at startup. Recheck them after the next
+drained restart. Uncapped services need no I/O controller.
+
 With new grants held, identify the block device that services SQLite and
 any competing hot store, attempt workspace or cache. Confirm the kernel
 accounts for the traffic at that device's major and minor numbers in

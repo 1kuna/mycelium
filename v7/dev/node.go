@@ -343,7 +343,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	if runner == nil {
 		hidden, credentials := hiddenPaths(home, n)
 		native = runtime.Config{StateRoot: n.StateRoot, Installed: cfg.Installed && !n.Personal, Disposable: cfg.disposable,
-			Slice: n.Slice, Hide: hidden, Credentials: credentials,
+			Slice: n.Slice, SetupPermits: n.SetupPermits, Hide: hidden, Credentials: credentials,
 			PublicImages: env.PublicImageRoot(environments), PrivateWheelCache: projectWheels, EnvironmentCache: environments, BuildDataRoot: n.CacheRoot,
 			EnvironmentEntryParents: env.EnvironmentEntryParents(environments)}
 		runner = runtime.New(native)

@@ -83,11 +83,83 @@ func ownCgroup() (string, error) {
 
 var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]`)
 
-func newCgroup(slice string, p *plan) (*cgroupGroup, error) {
+// On a bandwidth-limited worker, reserve one share for running jobs.
+// Installers occupy setup permits. The worker stages inputs for the other
+// permits in a single leaf. Leave uncapped devices and IOPS policies alone.
+func setupBandwidth(slice string, permits int) ([]string, error) {
+	data, err := os.ReadFile(filepath.Join(slice, "io.max"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if permits < 0 {
+		return nil, fmt.Errorf("invalid setup permits %d", permits)
+	}
+	shares := uint64(contract.SetupLimit(permits)) + 1
+	var limits []string
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		limit := fields[:1]
+		for _, field := range fields[1:] {
+			key, value, _ := strings.Cut(field, "=")
+			if (key != "rbps" && key != "wbps") || value == "max" {
+				continue
+			}
+			rate, err := strconv.ParseUint(value, 10, 64)
+			if err != nil {
+				return nil, err
+			}
+			limit = append(limit, key+"="+strconv.FormatUint(max(1, rate/shares), 10))
+		}
+		if len(limit) > 1 {
+			limits = append(limits, strings.Join(limit, " "))
+		}
+	}
+	if len(limits) == 0 {
+		return nil, nil
+	}
+	if err := os.WriteFile(filepath.Join(slice, "cgroup.subtree_control"), []byte("+io"), 0); err != nil {
+		return nil, err
+	}
+	self, err := ownCgroup()
+	if err != nil {
+		return nil, err
+	}
+	if self == filepath.Join(slice, "worker") {
+		worker := cgroupGroup{path: self}
+		if err := worker.limitBandwidth(limits); err != nil {
+			return nil, err
+		}
+	}
+	return limits, nil
+}
+
+func (g *cgroupGroup) limitBandwidth(limits []string) error {
+	for _, limit := range limits {
+		if err := g.write("io.max", limit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
 	name := attemptCgroup(p.Ref)
-	g := &cgroupGroup{path: filepath.Join(slice, name), weight: cpuWeight(p.Cores)}
+	g := &cgroupGroup{path: filepath.Join(h.slice, name), weight: cpuWeight(p.Cores)}
 	if err := os.Mkdir(g.path, 0o755); err != nil {
 		return nil, fmt.Errorf("runtime: attempt cgroup: %w", err)
+	}
+	// Limit the outer group before configure descends into the memory leaf.
+	if strings.HasPrefix(name, "attempt-env-") {
+		if err := g.limitBandwidth(h.setupIO); err != nil {
+			g.close()
+			return nil, err
+		}
 	}
 	weight := g.weight
 	if p.Background {
