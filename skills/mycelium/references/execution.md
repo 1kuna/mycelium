@@ -1,6 +1,20 @@
 # Execution features
 
-Opt-in features named in [the guide](../SKILL.md).
+Where a job runs, and opt-in features named in [the guide](../SKILL.md).
+
+## Attempt folder
+
+Each attempt gets four sibling folders on its worker:
+
+- `work/`: the working directory, holding the source, staged inputs and
+  `.myce-inputs.json`. Outputs and `keep_on_failure` files are read here.
+- `tmp/`: `TMPDIR`, `TMP` and `TEMP`.
+- `checkpoint/`: `MYCE_CHECKPOINT_DIR`.
+- `scratch/`: `MYCE_SCRATCH_DIR`, for caches and intermediates nobody collects.
+
+Read these paths from the environment. r6.77 kept scratch at `.scratch` inside
+the work folder under `job-files/JOB/ATTEMPT`; a path built from the working
+directory, such as `./.scratch`, now writes into `work/` instead.
 
 ## Checkpoints
 

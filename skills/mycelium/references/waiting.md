@@ -138,7 +138,9 @@ infrastructure loss.
 - `device_exclusive`: `true` when it holds those devices alone, `false` when
   it can share them; absent before a grant.
 - `release_confirmed: true`: the attempt provably released its machine.
-  Absent is not proof.
+  Absent is not proof. It replaces r6.77's `execution_release`; the cancel
+  reply's `release` (`pending`, `confirmed`, `not_applicable`) covers every
+  attempt of a cancelled job.
 - `extension` (`name`, `version`, `digest`): the registered extension it runs.
 - `environment_preparation`: the worker preparing the next missing recipe
   and its state. A route needs its main and sidecar images ready before it
@@ -156,6 +158,9 @@ infrastructure loss.
     `pools` (`gib` and `source` per pool).
   - `stop`: `kind` (such as `memory`, `preempt`, `owner`), `outcome`,
     `cause`, and `readings` (the pool sample behind the stop).
+
+r6.77's `storage_attempts` has no successor. Mycelium learns each job's disk
+use; give hints or a hard `min_scratch_bytes` in `advanced.disk`.
 
 ## Failed jobs
 
