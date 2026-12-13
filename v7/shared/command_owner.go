@@ -30,14 +30,22 @@ func newCommandOwner(ctx context.Context, id uint64, log *logStore, m *preparedM
 	if err := log.recoverApplied(ctx, m.data); err != nil {
 		return nil, err
 	}
-	node, err := raft.NewRawNode(&raft.Config{
-		ID: id, Storage: log, Applied: m.data.Current().Index,
+	return makeCommandOwner(id, log, m, log, false)
+}
+
+func makeCommandOwner(id uint64, log *logStore, m *preparedMember, storage raft.Storage, async bool) (*commandOwner, error) {
+	config := &raft.Config{
+		ID: id, Storage: storage, AsyncStorageWrites: async, Applied: m.data.Current().Index,
 		HeartbeatTick: 1, ElectionTick: 10, PreVote: true, CheckQuorum: true, StepDownOnRemoval: true,
 		DisableProposalForwarding: true, ReadOnlyOption: raft.ReadOnlySafe,
 		// Raft always permits the first entry, including the largest descriptor.
 		MaxSizePerMsg: 1, MaxInflightBytes: maxDecisionBytes, MaxInflightMsgs: 1,
 		MaxCommittedSizePerReady: maxDecisionBytes, MaxUncommittedEntriesSize: maxDecisionBytes,
-	})
+	}
+	if async {
+		config.MaxCommittedSizePerReady = 1
+	}
+	node, err := raft.NewRawNode(config)
 	if err != nil {
 		return nil, err
 	}
@@ -72,6 +80,15 @@ func (o *commandOwner) order(fence func() error) error {
 		return err
 	}
 	defer pin.Close()
+	return o.orderPinned(pin, fence)
+}
+
+func (o *commandOwner) orderPinned(pin *segmentPin, fence func() error) error {
+	r := o.pending
+	status := o.raw.BasicStatus()
+	if r == nil || status.RaftState != raft.StateLeader || status.Commit != o.log.last || pin == nil || pin.owner != o.member.files || pin.name != segmentName(r.descriptor) {
+		return ErrUnavailable
+	}
 	return r.propose(status.Term, o.log.last, fence, o.raw.Propose)
 }
 

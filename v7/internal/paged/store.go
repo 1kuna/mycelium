@@ -653,3 +653,22 @@ func (s *Store) Ingress(decode func() error) error {
 	defer s.release(ingress, poolSize)
 	return decode()
 }
+
+// Probe forces a real FULL-sync commit outside the published inventory.
+// A failed application volume may still allow ordinary read transactions.
+func (s *Store) Probe(ctx context.Context) error {
+	if !s.writer.TryLock() {
+		return ErrBusy
+	}
+	defer s.writer.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS write_probe(singleton INTEGER PRIMARY KEY, body BLOB);
+ INSERT OR REPLACE INTO write_probe VALUES(1,randomblob(4096))`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}

@@ -245,26 +245,36 @@ func (s *logStore) installCheckpoint(ctx context.Context, data *paged.Store, rd 
 // Save verifies and syncs the file before returning. Pin that exact
 // generation by name before the prefix can disappear from the log.
 func (s *logStore) compact(ctx context.Context, data *paged.Store) error {
-	dir := s.segments.root
-	root, err := data.SaveAt(ctx, dir)
+	snap, err := s.saveCheckpoint(ctx, data)
 	if err != nil {
-		return err
-	}
-	if err := s.matchCommitted(root); err != nil {
-		return err
-	}
-	raw, err := binary.Append(nil, binary.BigEndian, root)
-	if err != nil {
-		return err
-	}
-	snap := pb.Snapshot{Data: raw, Metadata: pb.SnapshotMetadata{Index: root.Index, Term: root.Term, ConfState: s.conf}}
-	if err := dir.Rename("snapshot.bin", checkpointName(snap)); err != nil {
-		return err
-	}
-	if err := (logStage{root: dir}).syncParent((*os.File).Sync); err != nil {
 		return err
 	}
 	return s.recordCheckpoint(snap, s.hard, false)
+}
+
+func (s *logStore) saveCheckpoint(ctx context.Context, data *paged.Store) (pb.Snapshot, error) {
+	dir := s.segments.root
+	var conf pb.ConfState
+	root, err := data.SaveBound(ctx, dir, func(v *paged.View) error {
+		var err error
+		conf, err = s.membershipAt(v)
+		return err
+	})
+	if err != nil {
+		return pb.Snapshot{}, err
+	}
+	raw, err := binary.Append(nil, binary.BigEndian, root)
+	if err != nil {
+		return pb.Snapshot{}, err
+	}
+	snap := pb.Snapshot{Data: raw, Metadata: pb.SnapshotMetadata{Index: root.Index, Term: root.Term, ConfState: conf}}
+	if err := dir.Rename("snapshot.bin", checkpointName(snap)); err != nil {
+		return pb.Snapshot{}, err
+	}
+	if err := (logStage{root: dir}).syncParent((*os.File).Sync); err != nil {
+		return pb.Snapshot{}, err
+	}
+	return snap, nil
 }
 
 // repairCommitted runs only with the owner stopped. Raft ignores a

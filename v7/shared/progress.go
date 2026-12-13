@@ -8,12 +8,15 @@ import (
 // The independent timer can fence a blocked Ready loop. Only the owner
 // arms deadlines. Neither peer traffic nor a client's timeout renews one.
 type progress struct {
-	mu      sync.Mutex
-	cfg     Config
-	done    chan struct{}
-	local   time.Time
-	commit  time.Time
-	pending uint64
+	mu        sync.Mutex
+	cfg       Config
+	done      chan struct{}
+	local     time.Time
+	private   time.Time
+	applying  time.Time
+	agreement time.Time
+	commit    time.Time
+	pending   uint64
 }
 
 func (p *progress) start(cfg Config) {
@@ -63,7 +66,13 @@ func (p *progress) check(now time.Time) bool {
 		return true
 	default:
 	}
-	if !p.local.IsZero() && now.Sub(p.local) >= p.cfg.LocalTimeout || p.pending != 0 && !now.Before(p.commit) {
+	for _, start := range [...]time.Time{p.local, p.private, p.applying} {
+		if !start.IsZero() && now.Sub(start) >= p.cfg.LocalTimeout {
+			p.disconnect()
+			return true
+		}
+	}
+	if !p.agreement.IsZero() && !now.Before(p.agreement) || p.pending != 0 && !now.Before(p.commit) {
 		p.disconnect()
 		return true
 	}
@@ -109,4 +118,13 @@ func (p *progress) stepDown() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.pending = 0
+}
+
+func (p *progress) advance(start *time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.cfg.Clock.Now()
+	if !p.check(now) && !start.IsZero() {
+		*start = now
+	}
 }

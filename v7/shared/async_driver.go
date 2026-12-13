@@ -1,0 +1,382 @@
+package shared
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"slices"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"go.etcd.io/raft/v3"
+	pb "go.etcd.io/raft/v3/raftpb"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
+
+	"mycelium/v7/internal/paged"
+)
+
+// Only this loop steps the RawNode. Each event is one bounded unit of
+// work. Workers hand back completed transfers rather than open-ended
+// callbacks which could issue a blocking read on the owner.
+type peerEvent struct {
+	from             uint64
+	connected        bool
+	message          pb.Message
+	boot, connection [16]byte
+	pin              *segmentPin
+	snapshot         io.ReadCloser
+	prepare          bool
+	ack              *confirmation
+}
+
+type validationResult struct {
+	id    transferID
+	entry pb.Entry
+	ack   confirmation
+	err   error
+}
+
+type asyncDriver struct {
+	*asyncRound
+	bootState            *Node
+	term                 atomic.Uint64
+	control, bulk        chan peerEvent
+	ticks                chan struct{}
+	commands, background chan *decisionCall
+	validation           chan validationResult
+	validationStop       context.CancelFunc
+	replyPeer            func(transferID, confirmation) error
+	done                 chan struct{}
+}
+
+func newAsyncDriver(ctx context.Context, cfg Config, disk *logStore, program CommandProgram, debt replayWindow, send func(pb.Message) error, prepare func(uint64, pb.Entry) error, reply func(transferID, confirmation) error) (*asyncDriver, error) {
+	if len(debt.limits) == 0 || cfg.Clock == nil || disk == nil || disk.segments == nil || program.Data == nil || program.Prepare == nil || program.Replay == nil || prepare == nil || reply == nil {
+		return nil, ErrInvalidBootstrap
+	}
+	m := &preparedMember{data: program.Data, files: disk.segments, replay: program.Replay}
+	// Probe each independent write path before allowing even a new process
+	// to campaign. A read-only reopen cannot establish recovered storage.
+	start := cfg.Clock.Now()
+	if err := program.Data.Probe(ctx); err != nil {
+		return nil, err
+	}
+	if err := disk.segments.probe(); err != nil {
+		return nil, err
+	}
+	boot := &Node{cfg: cfg, log: disk}
+	if err := boot.beginBoot(); err != nil {
+		return nil, err
+	}
+	if cfg.Clock.Now().Sub(start) >= cfg.LocalTimeout {
+		return nil, ErrWithdrawn
+	}
+	storage, err := openAsync(ctx, cfg, disk, m, send)
+	if err != nil {
+		return nil, err
+	}
+	boot.log = storage.owner.log
+	round := &asyncRound{asyncStorage: storage, program: program, debt: debt, preparePeer: prepare}
+	binary.BigEndian.PutUint64(round.boot[:8], cfg.Member)
+	binary.BigEndian.PutUint64(round.boot[8:], boot.boot)
+	d := &asyncDriver{asyncRound: round, bootState: boot, control: make(chan peerEvent, 64), bulk: make(chan peerEvent, 8), ticks: make(chan struct{}, 1), commands: make(chan *decisionCall, 16), background: make(chan *decisionCall, 8), replyPeer: reply, done: make(chan struct{})}
+	return d, nil
+}
+
+func (d *asyncDriver) validate(ctx context.Context, id transferID, e pb.Entry) error {
+	if d.privateBusy || len(d.applyLane.pending) != 0 || len(d.waiting) != 0 || d.owner.canValidate(id, e) != nil {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	d.validationStop = cancel
+	out := make(chan validationResult, 1)
+	d.validation = out
+	d.privateBusy = true
+	p := d.progress
+	p.mu.Lock()
+	p.private = p.cfg.Clock.Now()
+	p.mu.Unlock()
+	ctx = context.WithValue(ctx, stepObserver{}, func() { p.advance(&p.private) })
+	d.workers.Go(func() {
+		ack, err := d.owner.member.validate(ctx, e)
+		out <- validationResult{id, e, ack, err}
+	})
+	return nil
+}
+
+func (d *asyncDriver) validated(v validationResult) error {
+	d.validationStop()
+	d.validationStop = nil
+	d.validation = nil
+	d.privateBusy = false
+	p := d.progress
+	p.mu.Lock()
+	stopped := p.check(p.cfg.Clock.Now())
+	p.private = time.Time{}
+	p.mu.Unlock()
+	if stopped {
+		return ErrWithdrawn
+	}
+	if err := d.submitDurable(); err != nil {
+		return err
+	}
+	d.arm()
+	if storageFault(v.err) {
+		return errors.Join(ErrWithdrawn, v.err)
+	}
+	if v.err != nil || d.owner.canValidate(v.id, v.entry) != nil {
+		return nil
+	}
+	if err := d.replyPeer(v.id, v.ack); err != nil {
+		d.owner.raw.ReportUnreachable(v.id.From)
+	}
+	return nil
+}
+
+func (d *asyncDriver) receive(ctx context.Context, event peerEvent) error {
+	m := event.message
+	o := d.owner
+	conf := o.log.conf
+	peer := event.from
+	if peer == 0 || peer == d.progress.cfg.Member || (!slices.Contains(conf.Voters, peer) && !slices.Contains(conf.VotersOutgoing, peer) && !slices.Contains(conf.Learners, peer) && !slices.Contains(conf.LearnersNext, peer)) {
+		if event.snapshot != nil {
+			event.snapshot.Close()
+		}
+		if event.pin != nil {
+			event.pin.Close()
+		}
+		return nil
+	}
+	if event.snapshot != nil {
+		if m.Type != pb.MsgSnap || m.From != peer || m.To != d.progress.cfg.Member || m.Term == 0 {
+			event.snapshot.Close()
+			return nil
+		}
+		return d.install(m, event.snapshot)
+	}
+	if event.ack != nil {
+		return d.confirm(peer, *event.ack)
+	}
+	if event.connected && event.boot != [16]byte{} && event.connection != [16]byte{} && event.pin == nil {
+		o.connect(peer, event.boot, event.connection)
+		return nil
+	}
+	if m.From != peer || m.To != d.progress.cfg.Member || raft.IsLocalMsg(m.Type) {
+		if event.pin != nil {
+			event.pin.Close()
+		}
+		return nil
+	}
+	if event.pin != nil {
+		id := event.pin.transfer
+		if len(m.Entries) != 1 || m.Type != pb.MsgApp || peer != id.From || !id.matches(m.Entries[0]) {
+			event.pin.Close()
+			return nil
+		}
+		if err := o.staged(id, event.pin); err != nil {
+			return nil
+		}
+	}
+	if m.Term == 0 {
+		return d.bootState.handleProbe(m)
+	}
+	switch m.Type {
+	case pb.MsgApp:
+		if len(m.Entries) > 1 {
+			return nil
+		}
+		if len(m.Entries) == 1 {
+			e := m.Entries[0]
+			switch e.Type {
+			case pb.EntryNormal:
+				if len(e.Data) > 0 {
+					l := o.lanes[peer]
+					if l == nil || l.pin == nil || !l.id.matches(e) {
+						return nil
+					}
+					if event.prepare {
+						return d.validate(ctx, l.id, e)
+					}
+					if err := o.append(m, l.id, l.pin); err != nil && !errors.Is(err, raft.ErrStepPeerNotFound) {
+						return err
+					}
+					return nil
+				}
+			case pb.EntryConfChangeV2:
+				if len(e.Data) > maxConfigBytes {
+					return nil
+				}
+			default:
+				return nil
+			}
+		}
+	case pb.MsgAppResp, pb.MsgVote, pb.MsgVoteResp, pb.MsgPreVote, pb.MsgPreVoteResp, pb.MsgHeartbeat, pb.MsgHeartbeatResp, pb.MsgTimeoutNow:
+		if m.Type == pb.MsgTimeoutNow && d.bootState.rejoining {
+			return nil
+		}
+		if len(m.Entries) > 0 || m.Snapshot != nil || m.Size() > 4096 {
+			return nil
+		}
+	default:
+		return nil
+	}
+	if event.prepare {
+		return nil
+	}
+	err := o.raw.Step(m)
+	if errors.Is(err, raft.ErrStepPeerNotFound) {
+		return nil
+	}
+	return err
+}
+
+func (d *asyncDriver) tick() error {
+	if d.bootState.rejoining {
+		d.owner.raw.TickQuiesced()
+		if d.applied.Index < d.durable {
+			return nil
+		}
+		return d.bootState.probeVoters()
+	}
+	d.owner.raw.Tick()
+	return nil
+}
+
+func (d *asyncDriver) run(ctx context.Context) error {
+	defer close(d.done)
+	defer d.shutdown()
+	controls := 0
+	for {
+		if d.progress.stopped() {
+			return ErrWithdrawn
+		}
+		if err := d.ready(d.read, nil); err != nil {
+			return err
+		}
+		if err := d.advance(); err != nil {
+			return err
+		}
+		if d.owner.raw.HasReady() {
+			continue
+		}
+		d.maybeCompact(ctx)
+		status := d.owner.raw.BasicStatus()
+		var foreground, background chan *decisionCall
+		if !d.bootState.rejoining && d.leader(status.Term) {
+			d.term.Store(status.Term)
+			if d.call == nil && !d.privateBusy && d.owner.pending == nil {
+				foreground, background = d.commands, d.background
+			}
+		} else {
+			d.term.Store(0)
+		}
+		if d.validationStop != nil && status.RaftState != raft.StateFollower {
+			d.validationStop()
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-d.ticks:
+			if err := d.tick(); err != nil {
+				return err
+			}
+			continue
+		default:
+		}
+		select {
+		case event := <-d.control:
+			if err := d.receive(ctx, event); err != nil {
+				return err
+			}
+			continue
+		default:
+		}
+		if len(foreground) > 0 && (controls < controlBurst || len(background) == 0) {
+			background = nil
+		}
+		if len(background) > 0 && controls >= controlBurst {
+			foreground = nil
+		}
+		var err error
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-d.progress.done:
+			return ErrWithdrawn
+		case <-d.ticks:
+			err = d.tick()
+		case event := <-d.control:
+			err = d.receive(ctx, event)
+		case event := <-d.bulk:
+			err = d.receive(ctx, event)
+		case snapshot := <-d.building:
+			err = d.saved(snapshot)
+		case result := <-d.appendLane.done:
+			err = d.complete(result)
+		case result := <-d.applyLane.done:
+			err = d.complete(result)
+		case result := <-d.work:
+			err = d.prepared(result)
+		case result := <-d.validation:
+			err = d.validated(result)
+		case c := <-foreground:
+			controls = min(controlBurst, controls+1)
+			if e := d.admit(c); e != nil {
+				c.done <- decisionReply{err: e}
+			}
+		case c := <-background:
+			controls = 0
+			if e := d.admit(c); e != nil {
+				c.done <- decisionReply{err: e}
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func (d *asyncDriver) shutdown() {
+	d.term.Store(0)
+	d.progress.withdraw()
+	if d.stop != nil {
+		d.stop()
+	}
+	if d.validationStop != nil {
+		d.validationStop()
+	}
+	d.close()
+	if d.work != nil {
+		result := <-d.work
+		d.result = &result
+	}
+	if d.call != nil {
+		d.finish(ErrWithdrawn)
+	}
+	d.workers.Wait()
+	for len(d.bulk) > 0 {
+		event := <-d.bulk
+		if event.snapshot != nil {
+			event.snapshot.Close()
+		}
+		if pin := event.pin; pin != nil {
+			pin.Close()
+		}
+	}
+}
+
+// A permanent failure while staging must withdraw the member even when
+// every client immediately retries and peer heartbeats continue.
+func storageFault(err error) bool {
+	var db *sqlite.Error
+	if errors.As(err, &db) {
+		// SQLite extended result codes keep the primary code in the low byte.
+		switch db.Code() & 0xff {
+		case sqlite3.SQLITE_READONLY, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_FULL, sqlite3.SQLITE_CANTOPEN:
+			return true
+		}
+	}
+	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EIO) || errors.Is(err, syscall.EROFS) || errors.Is(err, paged.ErrCorrupt)
+}
