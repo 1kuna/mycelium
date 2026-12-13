@@ -119,8 +119,7 @@ func (e *executor) preparePlan(ctx context.Context, base paged.Root, a *adminCom
 			return err
 		}
 		if a.op == command.Tick {
-			a.value = q
-			return nil
+			return a.prepareTick(q, f)
 		}
 		if a.op == command.HealthPass {
 			return a.prepareHealth(v, q, e.alerts, f)

@@ -302,13 +302,10 @@ func remainingWriter(op command.Op) bool {
 
 // Loss timers have already passed contact admission. Other clocked
 // transitions share the standalone pass and the custody cascade writer.
-func (a *adminCommand) tick(t *store.PagedTx, c *paged.Cursor, f command.Facts) (bool, error) {
-	if c.Phase != 1 {
-		return a.custody(t.Batch().View(), t, c, f)
-	}
-	q := a.value.(*Queue)
+func (a *adminCommand) prepareTick(q *Queue, f command.Facts) error {
+	a.value = []byte(nil)
 	var state custodyProgress
-	s := custodyStep{custodyProgress: &state, jobStep: &jobStep{jobProgress: &state.Graph, req: a, v: t.Batch().View(), tx: t, c: c, f: f, now: q.clock.Now()}}
+	s := custodyStep{custodyProgress: &state, jobStep: &jobStep{jobProgress: &state.Graph, req: a, f: f, now: q.clock.Now()}}
 	w, err := s.stage(q, func(w *txn) error {
 		w.custody = &custodyEffects{seed: f.Seed}
 		for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
@@ -318,28 +315,45 @@ func (a *adminCommand) tick(t *store.PagedTx, c *paged.Cursor, f command.Facts) 
 		q.tickJobs(w)
 		return nil
 	})
-	if err != nil {
-		return false, err
-	}
-	if w == nil {
-		return true, nil
+	if err != nil || w == nil {
+		return err
 	}
 	jobs := map[string]pagedJob{}
 	for id, row := range a.planning.rows {
 		jobs[id] = *row
 	}
 	if err := s.changes(w, jobs, a.planning.grants); err != nil {
+		return err
+	}
+	a.value = s.output.Bytes()
+	a.planning = nil
+	return nil
+}
+
+// The input can be empty even when thousands of timers fire together.
+// Rebuild the ordered edit stream from the same base after a restart,
+// then resume at the durable page cursor.
+func (a *adminCommand) tick(t *store.PagedTx, c *paged.Cursor, f command.Facts) (bool, error) {
+	if c.Phase != 1 {
+		return a.custody(t.Batch().View(), t, c, f)
+	}
+	raw := a.value.([]byte)
+	if len(raw) == 0 {
+		return true, nil
+	}
+	offset := int(c.Ordinal) * paged.PageSize
+	if offset < len(raw) {
+		c.Ordinal++
+		part := raw[offset:min(offset+paged.PageSize, len(raw))]
+		return false, t.Batch().Put(custodyPage(custodyOutput, c.Ordinal), 0, int64(len(part)), bytes.NewReader(part))
+	}
+	if err := putJSON(t.Batch(), progressKey, nil); err != nil {
 		return false, err
 	}
-	if err := s.reply(nil); err != nil {
-		return false, err
-	}
-	if err := writeCustodyPages(t.Batch(), custodyOutput, &s.Outputs, s.output.Bytes()); err != nil {
-		return false, err
-	}
-	s.Page = 1
+	state := custodyProgress{Outputs: c.Ordinal, Page: 1}
+	c.Ordinal = 0
 	c.Phase = custodyIndex
-	s.Phase = jobIndex
+	state.Graph.Phase = jobIndex
 	return false, c.SaveProgram(state)
 }
 
