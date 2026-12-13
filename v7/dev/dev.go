@@ -90,7 +90,8 @@ func start(o Options) (Running, error) {
 			devices := []probe.FakeDevice{{Platform: "fake", MemoryGB: o.MemoryGB, Unified: o.Unified && i == 0}}
 			prober := probe.Fake(goruntime.NumCPU(), o.MemoryGB, devices)
 			go func() {
-				errs <- RunWorker(ctx, WorkerConfig{Node: node, API: c, Transfer: transfer, Prober: prober, Clock: o.Clock, Version: Version})
+				errs <- RunWorker(ctx, WorkerConfig{Node: node, API: c, Transfer: transfer, Prober: prober,
+					Clock: o.Clock, Version: Version, disposable: true})
 			}()
 		}
 		var all []error

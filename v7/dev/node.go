@@ -27,7 +27,7 @@ import (
 
 // The queue and worker assemblies. `myce queue`, `myce join` and `myce dev`
 // all build from these, so a dev session runs exactly the pieces the fleet
-// runs; only the clock, the inventory and the listener differ.
+// runs, with its own clock, inventory, listener and shutdown policy.
 
 // QueueConfig is one queue node.
 type QueueConfig struct {
@@ -304,6 +304,8 @@ type WorkerConfig struct {
 	DiskTrim  <-chan os.Signal
 	Upgrade   func(ctx context.Context, t contract.ReleaseTarget) error
 	Restart   func() error
+
+	disposable bool // only the temporary workers created by myce dev
 }
 
 // RunWorker builds the runner, environments, file cache and sweep for one
@@ -338,7 +340,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	stager := files.NewStager(filepath.Join(n.CacheRoot, "inputs"), n.NASRoot, cfg.Transfer, sweeper,
 		files.WithHub("", filepath.Join(home, ".config", "myce", "secrets", "hf_token"), nil)) // r6.77's worker-local secret
 	return worker.Run(ctx, worker.Config{
-		Node: n, API: cfg.API, Runner: runner, Prober: cfg.Prober,
+		Node: n, API: cfg.API, Runner: runner, Prober: cfg.Prober, Disposable: cfg.disposable,
 		Envs:     env.NewWithProjectWheels(environments, sweeper, runner, getProjectWheel),
 		Stager:   stager,
 		Transfer: cfg.Transfer, Sweeper: sweeper, Collect: files.Collect,

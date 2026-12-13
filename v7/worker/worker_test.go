@@ -600,6 +600,33 @@ func TestKillAfterGrace(t *testing.T) {
 	}
 }
 
+func TestDisposableShutdownDuringStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.w.cfg.Disposable = true
+		h.runner.recorded, h.runner.proceed = make(chan struct{}), make(chan struct{})
+		h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+		h.cycle()
+		<-h.runner.recorded
+		h.stop()
+		close(h.runner.proceed)
+		synctest.Wait()
+
+		p := h.runner.proc(0)
+		defer p.exit(contract.Exit{})
+		if term, kill, _, _ := p.state(); term != 1 || kill != 0 {
+			t.Fatalf("start raced shutdown: terminate=%d kill=%d", term, kill)
+		}
+		// The fake ignores TERM. Worker cancellation must leave the grace timer armed.
+		h.clock.Advance(10 * time.Second)
+		synctest.Wait()
+		if _, kill, _, _ := p.state(); kill != 1 {
+			t.Fatalf("after grace: kill=%d", kill)
+		}
+		h.w.wg.Wait()
+	})
+}
+
 func TestNonSavingPreemptionHonorsGrace(t *testing.T) {
 	h := newHarness(t)
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {

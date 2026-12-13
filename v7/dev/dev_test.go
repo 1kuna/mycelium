@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -168,6 +169,59 @@ func TestDevRunsCommandAndFetchesVerifiedOutput(t *testing.T) {
 	}
 	if strings.Contains(out.String()+errOut.String(), "MYCE_TOKEN=") {
 		t.Fatal("the dev token was printed")
+	}
+}
+
+// The command returns while both members are still holding a shared lock.
+// A disposable queue has no successor to adopt them after Session returns.
+func TestDevShutdownReapsMainAndSidecar(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
+	if err := os.Symlink(exe, "myce"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("V7DEV_AS_MYCE", "1")
+	script := `mkfifo main helper
+cat > member.py <<'PY'
+import fcntl, sys, time
+lock = open(__file__)
+fcntl.flock(lock, fcntl.LOCK_SH)
+with open(sys.argv[1], "w") as ready:
+    print("ready", file=ready)
+time.sleep(45)
+PY
+cat > job.yaml <<YAML
+name: service
+project: fixture
+run:
+  command: [python3, "$PWD/member.py", "$PWD/main"]
+  sidecars:
+    - name: helper
+      command: [python3, "$PWD/member.py", "$PWD/helper"]
+YAML
+./myce submit job.yaml
+read -r main < main
+read -r helper < helper
+`
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	var out, errOut bytes.Buffer
+	if code := Session(ctx, []string{"--workers", "1", "--", "sh", "-ec", script}, nil, &out, &errOut); code != 0 {
+		t.Fatalf("exit %d\nstdout %s\nstderr %s", code, &out, &errOut)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("dev shutdown waited for the fixtures to time out")
+	}
+	lock, err := os.Open("member.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("dev session returned with a live job member: %v", err)
 	}
 }
 
