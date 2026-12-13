@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
@@ -23,9 +24,20 @@ const defaultHub = "https://huggingface.co"
 
 // hub is the model hub this worker fetches snapshots from.
 type hub struct {
+	idle      time.Duration
 	endpoint  string
 	tokenFile string
 	hc        *http.Client
+}
+
+type hubBody struct {
+	tickReadCloser
+	done func()
+}
+
+func (b *hubBody) Close() error {
+	defer b.done()
+	return b.ReadCloser.Close()
 }
 
 // model stages one exact model snapshot revision as a cached tree. The tree
@@ -214,13 +226,18 @@ func (h hub) get(ctx context.Context, raw string) (*http.Response, error) {
 			req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
 		}
 	}
-	res, err := h.hc.Do(req)
+	ctx, tick, done := watchProgress(ctx, h.idle)
+	res, err := h.hc.Do(req.WithContext(ctx))
 	if err != nil {
+		done()
 		return nil, fail("input_staging", "connection_refused", "", err)
 	}
 	if res.StatusCode == http.StatusOK {
+		tick()
+		res.Body = &hubBody{tickReadCloser{ReadCloser: res.Body, tick: tick}, done}
 		return res, nil
 	}
+	done()
 	res.Body.Close()
 	file := strings.Contains(raw, "/resolve/")
 	switch {
