@@ -70,6 +70,8 @@ Keep the job ID and submission key. After an unconfirmed submission, repeat the 
 
 A machine that cannot take your job points to a gap in the job. After submitting, read `portability.blocked[]` in `myce status JOB_ID --json`: each entry names a machine that turned the job away, its cause (`missing_variant` or `restrictive_pin`) and its execution `targets`. The submit receipt’s `portability.comparisons`, `variant_advice` in status and wait, and `myce health --project PROJECT` show what adding each missing kind could change. Read the before and after start counts for the same queue snapshot and the jobs added or displaced by tier. Each change is priced separately. Never add the estimates together. Check the lock, smoke test and outputs, plus production parity and checkpoint restore where listed. Host and accelerator peaks are reported separately when measured. Add and test missing variants, relax unnecessary pins or correct the peak. Recheck with `--resolve` before submitting updated work. Lending, memory and disk actions in that output belong to the machine's operator.
 
+For a long wait, `myce health --project PROJECT` shows the oldest ready job and each protected opening. Check how many holders still count against it. A command can finish while cleanup still holds resources. A new check-in deadline alone shows no progress.
+
 ## 4. Declare GPU and memory needs
 
 Declare what the job truly needs; Mycelium matches it to machines. When only one machine fits, add variants or a shardable split if the job can use them, or shrink it only when the smaller job gives acceptable results.
