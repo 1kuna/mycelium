@@ -27,6 +27,26 @@ else:
 
 MODEL = "qwen4-35b-a3b"
 CONTEXT = 262144
+EFFORTS = {
+    "none": "none",
+    "minimal": "low",
+    "low": "low",
+    "medium": "high",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "xhigh",
+    "ultra": "xhigh",
+}
+
+
+def effort_override(value):
+    key, _, effort = value.partition("=")
+    effort = effort.strip()
+    if len(effort) >= 2 and effort[0] in ("'", '"') and effort[-1] == effort[0]:
+        effort = effort[1:-1]
+    if key.strip() != "model_reasoning_effort" or effort not in EFFORTS:
+        raise argparse.ArgumentTypeError("Expected model_reasoning_effort=" + "|".join(EFFORTS))
+    return f'model_reasoning_effort="{effort}"'
 
 
 def function_name(item):
@@ -66,8 +86,8 @@ def chat_tools(body):
 
 
 def chat_request(body):
-    if body["model"] != MODEL or body.get("reasoning", {}).get("effort") != "high":
-        raise ValueError("This session requires the shared model at high effort.")
+    if body["model"] != MODEL:
+        raise ValueError("This session requires the shared model.")
     tools, names = chat_tools(body)
     messages = []
     if body.get("instructions"):
@@ -100,7 +120,14 @@ def chat_request(body):
             messages.append(dict(role="tool", tool_call_id=item["call_id"], content=output))
         else:
             raise ValueError("Unsupported input: " + kind)
-    payload = dict(model=MODEL, reasoning_effort="high", messages=messages, tools=tools)
+    payload = dict(model=MODEL, messages=messages, tools=tools)
+    effort = (body.get("reasoning") or {}).get("effort")
+    if effort is not None:
+        if not isinstance(effort, str) or effort not in EFFORTS:
+            raise ValueError("Unsupported reasoning effort. Choose " + ", ".join(EFFORTS) + ".")
+        payload["reasoning_effort"] = EFFORTS[effort]
+        if effort != EFFORTS[effort]:
+            print(f"Mycelium: mapping Codex effort {effort} to {EFFORTS[effort]}.", file=sys.stderr)
     if body.get("max_output_tokens") is not None:
         payload["max_tokens"] = body["max_output_tokens"]
     if body.get("stream"):
@@ -346,8 +373,9 @@ def configure(home, source, servers, address, auth_fd):
 
     catalog = home / "models.json"
     model = dict(slug=MODEL, display_name=MODEL, context_window=CONTEXT, input_modalities=["text"],
-                 default_reasoning_level="high", supported_reasoning_levels=[
-                     dict(effort="high", description="High")],
+                 supported_reasoning_levels=[
+                     dict(effort=level, description=level.title() if level == target else f"Uses {target}")
+                     for level, target in EFFORTS.items()],
                  shell_type="unified_exec", visibility="list", supported_in_api=True, priority=0,
                  support_verbosity=False, truncation_policy=dict(mode="tokens", limit=10000),
                  experimental_supported_tools=[], supports_search_tool=True,
@@ -369,7 +397,6 @@ def configure(home, source, servers, address, auth_fd):
     return [
         "-c", f'model_provider="{provider_id}"', "-m", MODEL,
         "-c", f"model_catalog_json={json.dumps(str(catalog))}",
-        "-c", 'model_reasoning_effort="high"',
         "-c", 'web_search="disabled"', "-c", "agents.enabled=false",
         "-c", "features.view_image=false", "-c", "features.image_generation=false",
     ]
@@ -406,6 +433,8 @@ async def launch(args, home):
                     pipe.write(token.encode())
                 flags = configure(home, source, args.mcp, address, reader)
                 cmd = ["codex", "--no-daemon", *flags]
+                if args.config:
+                    cmd.extend(["-c", args.config])
                 if args.batch:
                     cmd.extend(["exec", "--ephemeral", "--json"])
                 if args.prompt:
@@ -421,6 +450,7 @@ def main():
     parser.add_argument("--origin", required=True)
     parser.add_argument("--cert", required=True, type=Path)
     parser.add_argument("--key", required=True, type=Path)
+    parser.add_argument("-c", "--config", type=effort_override, metavar="model_reasoning_effort=LEVEL")
     parser.add_argument("--mcp", action="append", default=[], help="Enabled Codex MCP server name")
     parser.add_argument("--batch", action="store_true", help="Use Codex exec with JSON events")
     parser.add_argument("prompt", nargs="?")

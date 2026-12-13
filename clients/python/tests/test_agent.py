@@ -1,6 +1,8 @@
 """Exercise the local Codex provider against a disposable gateway."""
 import asyncio
+from contextlib import redirect_stderr
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -88,6 +90,34 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["reasoning_effort"], "high")
         self.assertEqual(payload["tools"][0]["function"]["description"].strip(), "Find by ID")
         self.assertEqual(payload["messages"][-1]["tool_call_id"], call["call_id"])
+
+    async def test_each_turn_selects_its_own_effort(self):
+        for effort, expected in (("none", "none"), ("minimal", "low"), ("low", "low"),
+                                 ("medium", "high"), ("high", "high"), ("xhigh", "xhigh"),
+                                 ("max", "xhigh"), ("ultra", "xhigh")):
+            with self.subTest(effort=effort):
+                self.body["reasoning"]["effort"] = effort
+                with redirect_stderr(io.StringIO()) as notices:
+                    self.assertEqual((await self.send()).status, 200)
+                self.assertEqual(self.calls[-1][1]["reasoning_effort"], expected)
+                if effort != expected:
+                    self.assertIn(f"{effort} to {expected}", notices.getvalue())
+        del self.body["reasoning"]
+        self.assertEqual((await self.send()).status, 200)
+        self.assertNotIn("reasoning_effort", self.calls[-1][1])
+        self.body["reasoning"] = dict(effort="unknown")
+        self.calls.clear()
+        self.assertEqual((await self.send()).status, 400)
+        self.assertFalse(self.calls)
+
+    def test_override_accepts_only_effort(self):
+        from argparse import ArgumentTypeError
+        from mycelium import agent
+
+        for value in ('sandbox_mode="workspace-write"', 'model_reasoning_effort=unknown',
+                      'model_reasoning_effort="high"\napproval_policy="never"'):
+            with self.assertRaises(ArgumentTypeError):
+                agent.effort_override(value)
 
     async def test_output_limits_follow_each_allocation_and_codex(self):
         for advertised, requested, expected in (
@@ -280,6 +310,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                         '[mcp_servers.other]\ncommand="other"\n')
             original.write_text(settings)
             agent.configure(home, source, ["catalog"], "http://localhost", 7)
+            model, = json.loads((home / "models.json").read_text())["models"]
+            self.assertNotIn("default_reasoning_level", model)
+            self.assertEqual([level["effort"] for level in model["supported_reasoning_levels"]], list(agent.EFFORTS))
             config = agent.tomllib.loads((home / "config.toml").read_text())
             provider, = config["model_providers"].values()
             self.assertEqual(provider["auth"]["args"], ["/dev/fd/7"])
@@ -317,9 +350,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         strict = 'sandbox_mode="read-only"\napproval_policy="never"\n'
         cases = [
             ("unset", None, "", ""),
-            ("trusted", "trusted", "", 'model="other"\nmodel_provider="other"\n'),
-            ("untrusted", "untrusted", "", ""),
-            ("strict", "trusted", strict, ""),
+            ("trusted", "trusted", 'model_reasoning_effort="high"\n', 'model="other"\nmodel_provider="other"\n'),
+            ("untrusted", "untrusted", 'model_reasoning_effort="none"\n', ""),
+            ("strict", "trusted", strict + 'model_reasoning_effort="medium"\n', ""),
             ("trusted override", "trusted", strict, 'sandbox_mode="workspace-write"\napproval_policy="on-request"\n'),
             ("untrusted override", "untrusted", "", strict),
         ]
@@ -357,7 +390,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     stream(dict(tool_calls=[dict(index=0, id="probe", function=function)]), "tool_calls")
                 stream(dict(content="ok"), "stop")
                 self.calls.clear()
-                events = await run(launch)
+                flags = ["-c", "model_reasoning_effort=xhigh"] if case == "trusted" else []
+                events = await run(launch + flags)
                 self.assertIn("turn.completed", events)
                 if case == "trusted":
                     commands = [event["item"] for event in map(json.loads, events.splitlines())
@@ -366,6 +400,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(self.calls), 2 if case == "trusted" else 1)
                 self.assertFalse(key.read_text() in json.dumps(self.calls))
                 _, payload = self.calls[0]
+                expected = {"trusted": "xhigh", "untrusted": "none", "strict": "high"}
+                self.assertEqual(payload.get("reasoning_effort"), expected.get(case))
                 actual = permissions("\n".join(m["content"] for m in payload["messages"] if m["role"] == "system"))
                 self.assertEqual(actual, native)
                 self.assertEqual((source / "config.toml").read_text(), caller)
