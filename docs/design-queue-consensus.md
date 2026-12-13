@@ -301,7 +301,7 @@ Look up the stable operation or machine, session and round under the
 writer **before** choosing a schema. On a hit, decode the original wire
 bytes with the saved version's field set, defaults and encoding rules.
 For check-ins retain [additive decoding](../v7/api/handler.go) and
-[exclude the retry flag](../v7/core/leader_worker.go). A field ignored
+[exclude the retry flag](../v7/core/executor_admin.go). A field ignored
 by the accepting release stays ignored on that retry. A changed known
 field still conflicts. Stamp existing unversioned receipts with the
 source version. Keep the canonicalizer until retirement even across log
@@ -343,7 +343,7 @@ the load and recovery gates.
   nesting work during parsing, including YAML aliases and escaped strings.
   Page large values, indexes, sort runs, graph worklists, planner candidates
   and observations to disk. Iterate over shared values. Replace eager
-  [request copies](../v7/core/leader.go), per-child maps, recursive cascades,
+  request copies, per-child maps, recursive cascades,
   accumulated `txn` edits, multi-row `RETURNING` and whole `changes` reads
   on this path. Split values into pages of at most 64 KiB. Even a single
   string or SQL parameter must fit via paged access. Slow subscribers
@@ -370,7 +370,7 @@ the load and recovery gates.
 
 Use the same interruptible executor for preparation and committed replay.
 Identify its workspace by cluster, base index, term and logical root,
-next index, entry term, executor version and exact command identity.
+next index, entry term, wire format and exact command identity.
 Pin the immutable base and input. Traverse a cancellation with a paged
 frontier and visited index. Each step consumes a bounded range of edges,
 even for one parent with millions of dependents.
@@ -538,7 +538,7 @@ with independent, mutually authenticated connections per peer and lane.
   Isolate per-peer disk work too. Timing out a learner's transfer releases
   its send pins without withdrawing a healthy leader.
 
-Move preparation, bulk I/O and apply off the [driver](../v7/shared/driver.go)
+Move preparation, bulk I/O and apply off the [driver](../v7/shared/async_driver.go)
 owner. Use the [3.6 asynchronous storage protocol](https://github.com/etcd-io/raft/blob/v3.6.0/raft.go#L147-L188)
 in place of synchronous `Ready/Advance`. Deliver `MsgStorageAppend` and
 `MsgStorageApply` reliably in order to their respective local workers.
@@ -562,7 +562,7 @@ On a healthy pair require the heartbeat interval plus worst scheduling
 delay and control round trip to stay below half the minimum election
 timeout during a maximum append and snapshot. Measure the longest gap
 at the receiving owner too. A stalled bulk path can still force withdrawal
-on commit timeout. The [driver's eight-to-one preference](../v7/shared/driver.go)
+on commit timeout. The [driver's eight-to-one preference](../v7/shared/async_driver.go)
 governs waiting client classes only. An admitted write still serializes
 later writes. Measure that delay separately from heartbeat latency.
 
