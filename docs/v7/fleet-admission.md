@@ -121,24 +121,24 @@ and all affected domains together. A byte allowance alone misses file
 creation bursts. Even a single installer can flood a journal before
 the watchdog reacts.
 
-**Qualify unfamiliar work away from critical services.** Before sharing
-any control or critical-service I/O domain, require both
-[loaded layout qualification](../design-fleet-storage.md#isolate-the-journal-and-share-the-disk)
-and a passing workload trial on an isolated replica of that storage
-stack. The replica shares no backing device, journal or writeback path
-with live services. Reproduce the service workload and queue traffic
-there. Exercise the complete process tree including installer descendants,
-cold and warm caches, maximum file fan-out, simultaneous starts and
-cleanup under the proposed concurrent fleet mix.
+**Bound pressure at runtime.** Use the controls proven in the host's
+[loaded layout trial](../design-fleet-storage.md#isolate-the-journal-and-share-the-disk).
+Admit unfamiliar workloads under the same limits without a replica or
+a per-recipe trial. Before the first write, confine every job, installer,
+helper and descendant to the worker's aggregate I/O budget. Cover all
+writable paths including temporary files, caches, logs and cleanup.
+Keep bulk metadata off critical journals through filesystem isolation
+on the same device or enforce a hard limit on metadata issuance before
+operations reach a shared journal. A byte cap or I/O weight alone
+cannot bound file creation.
 
-Bind the result to storage topology and configuration, service load
-budget, recipe and tool digests, input manifest bounds, phase mix,
-parallelism and concurrency. At grant and again locally before launch,
-require the proposed aggregate load including outstanding offers to
-fall within a tested envelope. A changed lock, unbounded writer,
-unknown overlap, missing evidence or larger mix closes that shared
-route. Try a disjoint worker or report the missing qualification to
-the operator. Never probe with a first live install. Reduce admission
+Use the measured build and install concurrency, dirty writeback limits
+and device scheduling settings across the whole worker. Count foreground
+and background phases together, including outstanding offers. Check
+available permits at grant and verify enforcement locally before launch.
+Bind the trial result to the storage layout and controls. Requalify on
+changes to either. If enforcement lapses, suspend new bulk admissions
+until restored. Reduce admission
 on contention and apply the storage watchdog's suspension and recovery
 rules within the qualified limits. Preserve production preparation
 priority, repair share and the existing start-window rules.
@@ -254,12 +254,13 @@ for one alternative, a cold recipe, a stale delivery and an idle drain
 racing a request. Lose the leader between grant and receipt and require
 one launch. Stress many small files alongside a large copy and a save.
 Require the [control gates](../operations.md#share-a-queue-hosts-disk-with-a-worker)
-on the actual storage stack before enabling shared load. During isolated
-qualification and the subsequent loaded trial with qualified work,
-probe every critical service throughout concurrent fleet load, including
-the initial installer burst. Every editor health request must succeed
-in under one second. Require each other service's latency budget and
-complete probe coverage. A timeout, missed probe or budget breach fails
-the trial and closes shared admission. Track oldest
+on the actual storage stack. Qualify each host layout and its runtime
+limits once under concurrent fleet load. Run jobs, parallel installs,
+builds and tests alongside a 31 GiB write. Probe through the first
+burst, sustained writeback and cleanup. Every editor health check must
+succeed in under one second and every queue control call in under
+three seconds. Require low I/O wait and each other service's latency
+budget. A missed probe, timeout or budget breach fails the trial and
+closes shared admission. Track oldest
 continuous ready wait and last real progress across rechecks, even
 when every individual reason has a future deadline.
