@@ -234,6 +234,18 @@ func NeedsInputs(state contract.JobState) bool {
 	return state == contract.StateQueued || state == contract.StateRunning || state == contract.StateStopping
 }
 
+func LatestRegistration(v *paged.View, name string) (string, error) {
+	var data bytes.Buffer
+	if err := v.Copy(demandKey(DemandLatest, name), &data); err != nil {
+		return "", err
+	}
+	var src DemandSource
+	if err := json.Unmarshal(data.Bytes(), &src); err != nil || src.ID != name || src.Digest == "" {
+		return "", paged.ErrCorrupt
+	}
+	return src.Digest, nil
+}
+
 func IndexRegistration(b *paged.Batch, name, digest string, order uint64) error {
 	return updateDemand(b, DemandLatest, DemandSource{ID: name, Digest: digest, Order: order}, false)
 }

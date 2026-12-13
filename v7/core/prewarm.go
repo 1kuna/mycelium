@@ -169,6 +169,20 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, c contract.Checkin) 
 	return true
 }
 
+// Report the exact receipts whose last live claimant has gone away.
+// A registration can protect cached files without reserving a builder.
+func releasePreparations(c contract.Checkin, reply *contract.CheckinReply, live map[string]string) {
+	for key, report := range c.Environments {
+		if _, needed := live[key]; needed {
+			continue
+		}
+		if reply.ReleasePreparations == nil {
+			reply.ReleasePreparations = make(map[string]string)
+		}
+		reply.ReleasePreparations[key] = report.PrepareID
+	}
+}
+
 // offerPreparation binds a receipt to the plan's selected jobs before the
 // worker sees the recipe. A lost reply is sent again with the same ID.
 func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, custodyIncomplete bool, reply *contract.CheckinReply) {

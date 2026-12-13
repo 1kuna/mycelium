@@ -267,7 +267,7 @@ func (s *submissionInput) validateFile(name string) {
 	}
 	if rest, ok := strings.CutPrefix(name, piecePrefix); ok && s.submitted.FanOut != nil {
 		key, dest, _ := strings.Cut(rest, "/")
-		if s.request.QueueReplicas || dest == "" || pieceNumber(s.submitted.FanOut, key) == 0 {
+		if s.request.Replicas || s.request.QueueReplicas || dest == "" || pieceNumber(s.submitted.FanOut, key) == 0 {
 			s.preflight = fieldErr(contract.CodeRequestInvalid, "files", "invalid stored piece file "+name)
 		}
 	}
@@ -405,7 +405,9 @@ func (s *submissionInput) identities(ctx context.Context, r contract.SubmitReque
 		return [32]byte{}, err
 	}
 	s.fp = hex.EncodeToString(fp[:])
-	if r.QueueReplicas {
+	if r.Replicas {
+		s.fp = replicaPrefix + s.fp
+	} else if r.QueueReplicas {
 		s.fp = replicaPrefix + "queue:" + s.fp
 	}
 	raw, err = json.Marshal(r)
@@ -508,6 +510,7 @@ func decodeSubmission(ctx context.Context, in command.Input, fields []byte, body
 		return nil, err
 	}
 	req.NotifyTarget = string(fields[:in.Lengths[0]])
+	req.Replicas = in.Op == command.Replicas
 	req.QueueReplicas = in.Op == command.QueueReplicas
 	if in.Op == command.SubmitNotify && req.NotifyTarget == "" {
 		return nil, command.ErrFormat
@@ -1200,7 +1203,7 @@ func loadObservation(v *paged.View, data []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if row.MemoryWork != "" {
+	if row.MemoryWork != "" || len(row.Peaks) > 0 {
 		j.Spec.Files = contract.FileManifest{}
 		if err := j.streamFiles(v, func(name string, ref contract.FileRef) error {
 			j.Spec.Files[name] = ref

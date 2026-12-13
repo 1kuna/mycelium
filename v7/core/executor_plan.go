@@ -1,0 +1,616 @@
+package core
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"path/filepath"
+	"slices"
+	"time"
+
+	"mycelium/v7/contract"
+	environment "mycelium/v7/env"
+	"mycelium/v7/internal/command"
+	"mycelium/v7/internal/paged"
+	"mycelium/v7/learn"
+	"mycelium/v7/plan"
+	"mycelium/v7/store"
+)
+
+var planKey = paged.Key{Space: paged.Configuration, Owner: 3}
+
+type planHistory struct {
+	Term         uint64
+	LearnedAt    int64
+	Observations int
+	Plan         contract.Plan
+	Spells       []contract.CapacityMiss
+	// These planner-only fields are omitted from the public Plan JSON.
+	ReplicaReasons []replicaReason
+	Replacements   []int
+}
+
+type replicaReason struct {
+	Location contract.ReplicaLocation
+	Reason   string
+}
+
+func (h *planHistory) remember(plan contract.Plan) {
+	h.Plan = plan
+	h.ReplicaReasons = nil
+	h.Replacements = nil
+	for loc, reason := range plan.ReplicaReasons {
+		h.ReplicaReasons = append(h.ReplicaReasons, replicaReason{loc, reason})
+	}
+	slices.SortFunc(h.ReplicaReasons, func(a, b replicaReason) int {
+		x, y := a.Location, b.Location
+		return cmp.Or(cmp.Compare(x.Parent, y.Parent), cmp.Compare(x.Machine, y.Machine), cmp.Compare(x.Device, y.Device))
+	})
+	for i, stop := range plan.Stops {
+		if stop.Replacement {
+			h.Replacements = append(h.Replacements, i)
+		}
+	}
+}
+
+// The empty trigger and an immediate submission use the same immutable
+// input. Only the former replaces the last published scheduling pass.
+type planExecution struct {
+	write                              *txn
+	jobs, attempts, machines, projects []string
+	rows                               map[string]*pagedJob
+	grants                             map[string]store.PagedAttempt
+	history                            string
+	workers                            []string
+	plan                               contract.Plan
+	refusal                            error
+}
+
+func readPlan(v *paged.View, term uint64) (planHistory, error) {
+	var h planHistory
+	err := readJSON(v, planKey, &h)
+	if errors.Is(err, paged.ErrMissing) || err == nil && h.Term != term {
+		return planHistory{Term: term}, nil
+	}
+	if err != nil {
+		return h, err
+	}
+	if len(h.ReplicaReasons) > 0 {
+		h.Plan.ReplicaReasons = make(map[contract.ReplicaLocation]string)
+		for _, r := range h.ReplicaReasons {
+			h.Plan.ReplicaReasons[r.Location] = r.Reason
+		}
+	}
+	for _, i := range h.Replacements {
+		if i < 0 || i >= len(h.Plan.Stops) {
+			return h, paged.ErrCorrupt
+		}
+		h.Plan.Stops[i].Replacement = true
+	}
+	return h, nil
+}
+
+// Every logical read revisits the same pinned generation. Idle worker
+// downloads cannot consume the control reservation or change this view.
+func (e *executor) preparePlan(ctx context.Context, base paged.Root, a *adminCommand, f command.Facts) error {
+	return e.data.ReadControl(ctx, func(v *paged.View) error {
+		if v.Root() != base {
+			return paged.ErrBase
+		}
+		q := queueImage(Config{Clock: contract.NewFakeClock(time.Unix(0, f.Clock).UTC()), Variants: environment.Variants, Planner: plan.New(), Learn: learn.Build, FileRetention: DefaultFileRetention})
+		q.openedAt = time.Unix(0, f.OpenedAt).UTC()
+		p := &planExecution{rows: map[string]*pagedJob{}, grants: map[string]store.PagedAttempt{}}
+		a.planning = p
+		h, err := readPlan(v, f.Term)
+		if err != nil {
+			return err
+		}
+		q.plan = h.Plan
+		q.capacitySpells = map[projectSlot]time.Time{}
+		for _, spell := range h.Spells {
+			q.capacitySpells[projectSlot{capacitySlot{spell.Machine, spell.Slot}, spell.Project}] = spell.Since
+		}
+		if err := p.image(v, q, f); err != nil {
+			return err
+		}
+		if h.LearnedAt == 0 || h.Observations != len(q.obs) {
+			h.LearnedAt = f.Clock
+			h.Observations = len(q.obs)
+		}
+		q.estimator = learn.Build(q.obs, time.Unix(0, h.LearnedAt).UTC())
+		q.liveDemand, err = e.planDemand(v, f.Clock)
+		if err != nil {
+			return err
+		}
+		if a.op == command.Replicas {
+			if err := p.admit(v, q, a.value.(*submissionInput), f); err != nil {
+				return err
+			}
+		} else {
+			d := decision{queueView: queueView{Queue: q}, change: func(fn func(*txn) error) error {
+				p.write, err = q.stage(func(w *txn) error { w.custody = &custodyEffects{seed: f.Seed}; return fn(w) })
+				return err
+			}}
+			publish, err := d.stagePlan()
+			if err != nil {
+				return err
+			}
+			publish()
+			h.remember(q.plan)
+			h.Spells = nil
+			p.workers = slices.Sorted(maps.Keys(q.machines))
+			p.plan = q.plan
+			for _, slot := range orderedSlots(q.capacitySpells) {
+				h.Spells = append(h.Spells, slot.spell(q.capacitySpells[slot], q.plan.At))
+			}
+		}
+		data, err := json.Marshal(h)
+		if err != nil {
+			return err
+		}
+		p.history = string(data)
+		if w := p.write; w != nil {
+			for _, id := range slices.Sorted(maps.Keys(w.jobs)) {
+				if p.rows[id] != nil {
+					p.jobs = append(p.jobs, id)
+				}
+			}
+			p.attempts = slices.Sorted(maps.Keys(w.attempts))
+			p.machines = slices.Sorted(maps.Keys(w.machines))
+			p.projects = slices.Sorted(maps.Keys(w.usage))
+		}
+		return nil
+	})
+}
+
+func planVersion(v *paged.View, clock int64) (contract.DemandVersion, error) {
+	version, err := demandVersion(v, v.Root().Cluster, clock)
+	if err != nil {
+		return version, err
+	}
+	// The worker version coalesces equivalent expiry windows. The private
+	// planner cursor belongs to exactly one generation and decision time.
+	version.Root = contract.VersionOf([]byte(fmt.Sprintf("%x/%d/%s", v.Root().Digest, clock, version.Root))).Digest
+	return version, nil
+}
+
+// Keep the reducer's checkpoint across an interrupted preparation. Its
+// identity also distinguishes clocks inside the same expiry interval.
+func (e *executor) planDemand(v *paged.View, clock int64) (map[string]string, error) {
+	if !e.planning.TryLock() {
+		return nil, paged.ErrBusy
+	}
+	defer e.planning.Unlock()
+	version, err := planVersion(v, clock)
+	if err != nil {
+		return nil, err
+	}
+	path := filepath.Join(e.scratch, "plan-demand.db")
+	db, err := openDemand(path)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	b := demandBuild{db: db, view: v, clock: clock, liveOnly: true}
+	_, err = b.run(version)
+	if errors.Is(err, contract.ErrStale) {
+		// Reclaim the previous incomplete run before starting a new base.
+		if _, err = db.ExecContext(v.Context(), "BEGIN; DELETE FROM progress; DELETE FROM claims; DELETE FROM ranges; DELETE FROM pieces; DELETE FROM shadows; DELETE FROM recipes; COMMIT"); err != nil {
+			return nil, err
+		}
+		_, err = b.run(version)
+	}
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(v.Context(), "SELECT key,live FROM claims WHERE live IS NOT NULL ORDER BY key")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var key string
+		var rank int
+		if err := rows.Scan(&key, &rank); err != nil {
+			return nil, err
+		}
+		if rank < 0 || rank >= len(demandClasses) {
+			return nil, paged.ErrCorrupt
+		}
+		out[key] = demandClasses[rank]
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Keep the sealed checkpoint for retries of this exact command.
+	return out, nil
+}
+
+func planRows(v *paged.View, table string, fn func(*paged.View, int64) error) error {
+	var after paged.Key
+	for {
+		var row int64
+		var more bool
+		err := v.ReadStep(func(step *paged.View) error {
+			var err error
+			row, more, err = store.NextRow(step, table, after)
+			return err
+		})
+		if err != nil || !more {
+			return err
+		}
+		// Release the single database connection before following any
+		// references. The surrounding generation pin spans all those reads.
+		after = store.AfterRow(table, row)
+		if err := fn(v, row); err != nil {
+			return err
+		}
+	}
+}
+
+func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
+	if err := readPolicy(v, q); err != nil {
+		return err
+	}
+	if err := planRows(v, store.Machines, func(pin *paged.View, n int64) error {
+		m := new(machine)
+		err := pin.ReadStep(func(step *paged.View) error {
+			return readWorkerJSON(step, store.Column(store.Machines, n, "data"), &m.rec)
+		})
+		if err != nil {
+			return err
+		}
+		if err := m.restoreSample(pin, f.Term, true); err != nil {
+			return err
+		}
+		q.machines[m.rec.ID] = m
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := planRows(v, store.Observations, func(pin *paged.View, n int64) error {
+		var raw bytes.Buffer
+		if err := pin.ReadStep(func(step *paged.View) error { return step.Copy(store.Column(store.Observations, n, "data"), &raw) }); err != nil {
+			return err
+		}
+		var o pagedObservation
+		if err := json.Unmarshal(raw.Bytes(), &o); err != nil {
+			return err
+		}
+		// Custody intentionally omitted immutable file dictionaries. Recover
+		// their recipe identities here, including jobs completed since the seed.
+		if o.GrantRef != 0 || o.Job != "" && (!isWorkRecipe(o.Work) || o.MemoryWork == "" && len(o.Peaks) > 0) {
+			data, err := loadObservation(v, raw.Bytes())
+			if err != nil && !errors.Is(err, paged.ErrMissing) {
+				return err
+			}
+			if err == nil {
+				if err := json.Unmarshal(data, &o.Observation); err != nil {
+					return err
+				}
+			}
+		}
+		q.obs = append(q.obs, o.Observation)
+		return nil
+	}); err != nil {
+		return err
+	}
+	var after paged.Key
+	for {
+		next, data, err := store.NextLiveAttempt(v, after)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		after = next
+		if data == (paged.Key{}) {
+			continue
+		}
+		var a store.PagedAttempt
+		if err := readWorkerJSON(v, data, &a); err != nil {
+			return err
+		}
+		if a.KeptRef != 0 {
+			if err := restoreAttempt(v, &a, 3); err != nil {
+				return err
+			}
+		}
+		id := store.AttemptID(a.Ref)
+		p.grants[id] = a
+		q.attempts[id] = &a.Attempt
+	}
+	after = paged.Key{}
+	manifests := planManifests{}
+	for {
+		next, data, err := store.NextLiveJob(v, after)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		after = next
+		if data == (paged.Key{}) {
+			continue
+		}
+		var row pagedJob
+		if err := readJSON(v, data, &row); err != nil {
+			return err
+		}
+		j, err := expandJob(v, &row, true)
+		if err != nil {
+			return err
+		}
+		if j.SpecRef != 0 {
+			files, err := manifests.files(v, j)
+			if err != nil {
+				return err
+			}
+			j.Spec.Files = files
+		}
+		if j.PlannedStops > 0 && j.Attempt > 0 {
+			a, ok, err := readCustodyAttempt(v, contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})
+			if err != nil {
+				return err
+			}
+			if ok {
+				j.YieldTo = yieldedTo(&a.Attempt)
+			}
+		}
+		if digest := j.Spec.ExtensionDigest; digest != "" && q.exts[digest].Digest == "" {
+			ext, err := demandExtension(v, digest)
+			if err != nil {
+				return err
+			}
+			q.exts[digest] = *ext
+		}
+		if _, ok := q.usage[j.Spec.Project]; !ok {
+			var use store.Use
+			if _, err := readWorkerRow(v, store.Usage, j.Spec.Project, &use); err != nil {
+				return err
+			}
+			q.usage[j.Spec.Project] = use
+		}
+		p.rows[j.ID] = j
+		q.jobs[j.ID] = &j.Job
+		q.compile(j.ID, j.Spec)
+	}
+	return nil
+}
+
+// Read the common manifest once per family. Most pieces share it
+// unchanged. Only allocate an overlay for pieces with overrides.
+type planManifests map[uint64]contract.FileManifest
+
+func (cache planManifests) files(v *paged.View, j *pagedJob) (contract.FileManifest, error) {
+	owner := j.ManifestOwner()
+	files, ok := cache[owner]
+	if !ok {
+		files = contract.FileManifest{}
+		if err := planFiles(v, owner, 0, func(f store.ManifestFile) { files[f.Name] = f.Ref }); err != nil {
+			return nil, err
+		}
+		cache[owner] = files
+	}
+	copied := false
+	overlay := func(piece uint64, prefix string) error {
+		return planFiles(v, owner, piece, func(f store.ManifestFile) {
+			if !copied {
+				files = maps.Clone(files)
+				copied = true
+			}
+			files[prefix+f.Name] = f.Ref
+		})
+	}
+	if j.PieceNumber != 0 {
+		if err := overlay(j.PieceNumber, ""); err != nil {
+			return nil, err
+		}
+	} else if j.Spec.FanOut != nil {
+		for i, piece := range j.Spec.FanOut.Pieces {
+			if err := overlay(uint64(i+1), piecePrefix+piece.Key+"/"); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return files, nil
+}
+
+func planFiles(v *paged.View, owner, piece uint64, visit func(store.ManifestFile)) error {
+	it := fileCursor{key: paged.Key{Space: paged.Manifest, Owner: owner, Seq: piece}}
+	for {
+		if err := v.ReadStep(it.advance); err != nil {
+			return err
+		}
+		if !it.valid {
+			return nil
+		}
+		visit(it.file)
+	}
+}
+
+func (p *planExecution) admit(v *paged.View, q *Queue, input *submissionInput, f command.Facts) error {
+	spec := input.spec
+	if err := validateReplicas(spec, input.preflight); err != nil {
+		p.refusal = err
+		return nil
+	}
+	var ext *contract.Extension
+	if spec.Extension != "" || spec.ExtensionDigest != "" {
+		// Reuse the submission selector. Read only the selected extension's
+		// execution projection, even when an unrelated bundle is large.
+		step := jobStep{f: f, jobProgress: &jobProgress{Phase: jobExtension}, c: &paged.Cursor{}, req: &adminCommand{op: command.Replicas, value: input}}
+		for step.Phase == jobExtension {
+			err := v.ReadStep(func(view *paged.View) error { step.v = view; return step.extension() })
+			if err != nil {
+				var api *contract.APIError
+				if errors.As(err, &api) {
+					p.refusal = err
+					return nil
+				}
+				return err
+			}
+		}
+		step.v = v
+		if err := step.restore(); err != nil {
+			return err
+		}
+		spec.ExtensionDigest = step.Extension
+		resolved, err := demandExtension(v, step.Extension)
+		if err != nil {
+			return err
+		}
+		ext = resolved
+	}
+	if input.count != 0 {
+		spec.Files = contract.FileManifest{}
+		for i := uint64(1); i <= input.count; i++ {
+			err := v.ReadStep(func(step *paged.View) error {
+				name, ref, err := input.file(step, i)
+				if err == nil {
+					spec.Files[name] = ref
+				}
+				return err
+			})
+			if err != nil {
+				return err
+			}
+		}
+	}
+	spec.SharedInputs = maps.Clone(spec.SharedInputs)
+	for name, shared := range spec.SharedInputs {
+		if len(shared.Manifest) == 0 {
+			continue
+		}
+		var group uint64
+		for marker := range shared.Manifest {
+			if _, err := fmt.Sscanf(marker, "\x00%d", &group); err != nil {
+				return paged.ErrCorrupt
+			}
+		}
+		var raw bytes.Buffer
+		if err := input.writeDictionary(v.Context(), &raw, group); err != nil {
+			return err
+		}
+		shared.Manifest = nil
+		if err := json.Unmarshal(raw.Bytes(), &shared.Manifest); err != nil {
+			return err
+		}
+		spec.SharedInputs[name] = shared
+	}
+	variants, err := environment.Variants(spec, ext)
+	if err != nil {
+		p.refusal = err
+		return nil
+	}
+	id := func(n int) string { return derivedID(f.Seed, "job", uint64(n)) }
+	jobs := prepareJobsWithIDs(spec, input.fp, "", id)
+	p.write, p.refusal = q.stage(func(w *txn) error {
+		w.custody = &custodyEffects{seed: f.Seed}
+		q.createJobs(w, jobs)
+		return q.grantReplicas(w, jobs, variants)
+	})
+	return nil
+}
+
+// Resume one typed edit at a time. New replica children are inserted by
+// the submission executor so each has exactly one revision and ledger row.
+func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts) (bool, error) {
+	if p.refusal != nil {
+		return false, p.refusal
+	}
+	n := int(c.After.Ordinal)
+	w := p.write
+	if n == 0 {
+		done, err := t.Batch().Compose(c, planKey, paged.Part{Text: p.history})
+		if done {
+			c.After.Ordinal++
+		}
+		return false, err
+	}
+	n--
+	c.After.Ordinal++
+	if n < len(p.workers) {
+		id := p.workers[n]
+		plan := contract.Plan{Prewarm: map[string]*contract.EnvironmentRecipe{id: p.plan.Prewarm[id]}, PrewarmJobs: map[string][]string{id: p.plan.PrewarmJobs[id]}}
+		if need, ok := p.plan.DiskNeed[id]; ok {
+			plan.DiskNeed = map[string]uint64{id: need}
+		}
+		return false, putJSON(t.Batch(), workerKey(workerPlan, id), planHistory{Term: f.Term, Plan: plan})
+	}
+	n -= len(p.workers)
+	if w == nil {
+		c.After = paged.Key{}
+		return true, nil
+	}
+	if n < len(p.jobs) {
+		id := p.jobs[n]
+		row := *p.rows[id]
+		row.Job = *w.jobs[id]
+		row.WorkerUpdated = true
+		if row.SpecRef != 0 {
+			row.Spec = store.ControlSpec(row.Spec)
+		}
+		if row.ProjectRef != 0 {
+			row.Spec.Project = ""
+		}
+		if row.TargetRef != 0 {
+			row.Notify = ""
+		}
+		if row.DependencyRef != 0 && row.Dependency != nil {
+			d := *row.Dependency
+			d.Files = nil
+			row.Dependency = &d
+		}
+		if row.CheckpointRef != 0 && row.Checkpoint != nil {
+			cp := *row.Checkpoint
+			cp.Files = nil
+			row.Checkpoint = &cp
+		}
+		a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: id, Attempt: row.Attempt}))
+		if row.SpecRef >= 1<<63 {
+			if _, err := t.StageJob((*store.PagedJob)(&row)); err != nil {
+				return false, err
+			}
+		}
+		step := jobStep{jobProgress: &jobProgress{Events: uint64(n)}, tx: t, v: t.Batch().View(), now: w.now, f: f, c: c}
+		return false, step.persist(row, w.before[id], w.notes[id], a, 0)
+	}
+	n -= len(p.jobs)
+	if n < len(p.attempts) {
+		id := p.attempts[n]
+		a := p.grants[id]
+		a.Attempt = *w.attempts[id]
+		return false, putRestoredAttempt(t, &a)
+	}
+	n -= len(p.attempts)
+	if n < len(p.machines) {
+		id := p.machines[n]
+		return false, writeRow(t, store.Machines, id, w.machines[id])
+	}
+	n -= len(p.machines)
+	if n < len(p.projects) {
+		id := p.projects[n]
+		return false, writeRow(t, store.Usage, id, w.usage[id])
+	}
+	n -= len(p.projects)
+	if n < len(w.obs) {
+		o := w.obs[n]
+		return false, appendPaged(t, store.Observations, o, o.At.UnixNano())
+	}
+	n -= len(w.obs)
+	if n < len(w.custody.Misses) {
+		m := w.custody.Misses[n]
+		return false, appendPaged(t, store.CapacityMisses, m, m.At.UnixNano())
+	}
+	c.After = paged.Key{}
+	return true, nil
+}

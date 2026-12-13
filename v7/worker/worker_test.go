@@ -3617,3 +3617,99 @@ func TestStagingInventoryBeforeDemand(t *testing.T) {
 		}
 	}
 }
+
+func TestRegisteredBuilderYieldsWithoutLiveDemand(t *testing.T) {
+	for _, state := range []string{"superseded", "registered", "pending"} {
+		t.Run(state, func(t *testing.T) {
+			h := newHarness(t)
+			w := h.w
+			q, err := core.Open(core.Config{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(), Variants: env.Variants, Register: env.Register, LegacyFingerprint: func(contract.Spec) string { return "" }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer q.Close()
+			register := func(version int) string {
+				doc := fmt.Sprintf(`name: shared
+version: '%d'
+purpose: test
+variants:
+  - target: {os: linux, arch: amd64, platform: cuda}
+    environments:
+      one: {lock_file: requirements.txt, python: '3.12'}
+    execution: {main: {command: [run], environment: one}}
+`, version)
+				bundle := contract.Extension{Files: map[string][]byte{"extension.yaml": []byte(doc), "requirements.txt": []byte(fmt.Sprintf("# revision %d\n", version))}}
+				ext, err := env.Register(bundle)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = q.AddExtension(h.ctx, bundle); err != nil {
+					t.Fatal(err)
+				}
+				return ext.Variants[0].Environments["one"].Key
+			}
+			key := register(1)
+			if state == "superseded" {
+				register(2)
+			}
+			entered := make(chan struct{}, 1)
+			w.cfg.Envs = stalledEnvs{entered: entered}
+			w.sample.FreeCPUs = 2
+			w.sample.Pools = []contract.Pool{{Name: "ram", FreeBytes: 4 << 30, CapacityBytes: 4 << 30}}
+			w.memoryAt = h.clock.Now()
+			w.applyPreparation(contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: key}, PrepareKey: key, PrepareID: "request", Needed: map[string]string{key: "experiment"}})
+			select {
+			case <-entered:
+			case <-time.After(time.Second):
+				t.Fatal("builder did not start")
+			}
+			w.mu.Lock()
+			prep := w.preparation
+			w.mu.Unlock()
+			defer w.stopPreparation()
+			c := w.checkin()
+			c.LedgerComplete = w.ledgerComplete()
+			reply, err := q.Checkin(h.ctx, c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state == "pending" {
+				w.cfg.Cluster = "test"
+				reply.Demand = &contract.DemandVersion{Root: "v1"}
+				reply.Needed = nil
+			}
+			w.mu.Lock()
+			w.prepFailures = map[string]contract.EnvironmentPreparation{"retry": {PrepareID: "failure"}}
+			w.mu.Unlock()
+			w.applyPreparation(contract.CheckinReply{Demand: reply.Demand, ReleasePreparations: map[string]string{key: "older", "retry": "older"}})
+			if prep.ctx.Err() != nil || len(w.prepFailures) != 1 {
+				t.Fatal("stale release or pending download stopped a live preparation")
+			}
+			if reply.ReleasePreparations[key] != "request" {
+				t.Fatal("missing release")
+			}
+			reply.ReleasePreparations["retry"] = "failure"
+			w.applyPreparation(reply)
+			if prep.ctx.Err() == nil {
+				t.Fatal("builder still occupied")
+			}
+			<-prep.done
+			if len(w.prepFailures) != 0 {
+				t.Fatal("retained released retry")
+			}
+			const gb = 1 << 30
+			now := w.clock.Now()
+			m := contract.MachineView{ID: "a", Role: "node", Fresh: true, Lending: true, Prewarm: true,
+				Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "cuda"}, MemoryLayout: "discrete"}, LogicalCPUs: 8, RAMBytes: 32 * gb, Chassis: "server", Fingerprint: "fp", Devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 24 * gb}}},
+				Sample:    contract.Sample{At: now, FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 * gb, FreeBytes: 32 * gb}, {Name: "cuda:0", CapacityBytes: 24 * gb, FreeBytes: 24 * gb}}, Disk: []contract.DiskVolume{{ID: "root", TotalBytes: 100 * gb, FreeBytes: 90 * gb, FloorBytes: 40 * gb}}}}
+			j := contract.JobView{ID: "job", Project: "p", Class: "experiment", State: contract.StateQueued, Ready: true, Queued: now.Add(-time.Hour), Work: "work",
+				Variants: []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}, Cards: 1, FirstRunDevice: gb, CPUCores: 1, FirstRunHost: gb, Environment: &contract.EnvironmentRecipe{Key: "new-build"}}}}
+
+			m.Environments = w.checkin().Environments
+			p := plan.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{j}, Needed: map[string]string{"new-build": "experiment"}})
+			if prep.ctx.Err() == nil || len(p.PrewarmJobs[m.ID]) != 1 {
+				t.Fatalf("unexpected outcome %+v", p)
+			}
+		})
+	}
+}

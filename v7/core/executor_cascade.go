@@ -544,6 +544,11 @@ func (s *jobStep) flushUsage() error {
 
 func (s *jobStep) controlReply() error {
 	s.Phase = jobFinish
+	if s.f.Executor >= command.PlanExecutor && s.req.op == command.Checkin && len(s.req.custodyBase.report.Environments) != 0 {
+		s.c.Phase = custodyRelease
+		s.c.After = paged.Key{Space: paged.Demand}
+		return nil
+	}
 	if s.req.workerCommand() || s.req.op == command.ResolveOpened {
 		return nil
 	}

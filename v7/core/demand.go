@@ -73,10 +73,11 @@ type demandCursor struct {
 }
 
 type demandBuild struct {
-	db     *sql.DB
-	view   *paged.View
-	clock  int64
-	filter map[string]bool
+	db       *sql.DB
+	view     *paged.View
+	clock    int64
+	filter   map[string]bool
+	liveOnly bool
 }
 
 func openDemand(path string) (*sql.DB, error) {
@@ -175,7 +176,7 @@ func (b *demandBuild) step(c *demandCursor) error {
 }
 
 func (b *demandBuild) claim(tx *sql.Tx, key, class string, live bool) error {
-	if key == "" || b.filter != nil && !b.filter[key] {
+	if b.liveOnly && !live || key == "" || b.filter != nil && !b.filter[key] {
 		return nil
 	}
 	rank := demandRank(class)
@@ -190,7 +191,7 @@ func (b *demandBuild) claim(tx *sql.Tx, key, class string, live bool) error {
 
 func (b *demandBuild) source(tx *sql.Tx, c *demandCursor) error {
 	r, err := b.view.Next(c.After)
-	if err == io.EOF || err == nil && r.Space != paged.Demand {
+	if err == io.EOF || err == nil && (r.Space != paged.Demand || b.liveOnly && r.Owner != store.DemandJobs) {
 		c.Phase++
 		return nil
 	}
@@ -206,6 +207,7 @@ func (b *demandBuild) source(tx *sql.Tx, c *demandCursor) error {
 		return nil
 	}
 	live := r.Owner == store.DemandJobs
+
 	if live && (src.Manifest != 0 || src.Dependency != 0) {
 		var family int64
 		err = tx.QueryRow(`INSERT INTO ranges(owner,dependency,class,contributors,parent) VALUES(?,?,?,?,?)
@@ -239,16 +241,9 @@ func (b *demandBuild) source(tx *sql.Tx, c *demandCursor) error {
 	}
 	var ext *contract.Extension
 	if src.Digest != "" {
-		key, err := store.WorkerExtension(b.view, src.Digest)
+		ext, err = demandExtension(b.view, src.Digest)
 		if err != nil {
 			return err
-		}
-		ext = new(contract.Extension)
-		if err := readWorkerJSON(b.view, key, ext); err != nil {
-			return err
-		}
-		if ext.Digest != src.Digest {
-			return paged.ErrCorrupt
 		}
 		var writeErr error
 		registrationDemand(*ext, func(key, class string) {
@@ -272,15 +267,18 @@ func (b *demandBuild) source(tx *sql.Tx, c *demandCursor) error {
 			return err
 		}
 	}
-	variants, compileErr := environment.Variants(j.Spec, ext)
-	if compileErr == nil {
-		variantDemand(variants, src.Class, func(key, class string) {
-			if err == nil {
-				err = b.claim(tx, key, class, true)
-			}
-		})
-	}
+	liveRecipes(j, ext, src.Class, func(key, class string) {
+		if err == nil {
+			err = b.claim(tx, key, class, true)
+		}
+	})
 	return err
+}
+
+func liveRecipes(j *pagedJob, ext *contract.Extension, class string, claim func(string, string)) {
+	if variants, err := environment.Variants(j.Spec, ext); err == nil {
+		variantDemand(variants, class, claim)
+	}
 }
 
 // Dependency names supersede both manifest layers. A live parent
@@ -294,7 +292,7 @@ func (b *demandBuild) files(tx *sql.Tx, c *demandCursor) error {
 	err := tx.QueryRow("SELECT id,owner,dependency,class,contributors,parent FROM ranges WHERE id>=? ORDER BY id LIMIT 1", c.Family).Scan(&c.Family, &owner, &dep, &class, &count, &parent)
 	if errors.Is(err, sql.ErrNoRows) {
 		c.Phase++
-		c.Sealed = b.filter != nil
+		c.Sealed = b.filter != nil || b.liveOnly
 		return nil
 	}
 	if err != nil {
@@ -617,4 +615,19 @@ func (d *demandReader) confirm(ctx context.Context, req contract.DemandRequest) 
 		return nil
 	})
 	return answer, err
+}
+
+func demandExtension(v *paged.View, digest string) (*contract.Extension, error) {
+	key, err := store.WorkerExtension(v, digest)
+	if err != nil {
+		return nil, err
+	}
+	ext := new(contract.Extension)
+	if err := readWorkerJSON(v, key, ext); err != nil {
+		return nil, err
+	}
+	if ext.Digest != digest {
+		return nil, paged.ErrCorrupt
+	}
+	return ext, nil
 }

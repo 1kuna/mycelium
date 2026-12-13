@@ -309,6 +309,7 @@ func (w *worker) resolveDetails(reply *contract.CheckinReply) bool {
 		if d.Machine != w.cfg.Node.Host || d.Session != w.session || d.Ledger != w.ledger {
 			return false
 		}
+		reply.ReleasePreparations = d.ReleasePreparations
 		reply.DiskNeed, reply.Tools, reply.Recipe = d.DiskNeed, d.Tools, d.Recipe
 		return true
 	}
