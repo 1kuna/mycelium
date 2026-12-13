@@ -559,28 +559,46 @@ func loadJob(v *paged.View, id string) (*pagedJob, error) {
 	if err != nil {
 		return nil, err
 	}
-	return expandJob(v, j)
+	return expandJob(v, j, true)
 }
 
-func expandJob(v *paged.View, j *pagedJob) (*pagedJob, error) {
+func loadWorkerJob(v *paged.View, id string) (*pagedJob, error) {
+	j, err := loadControl(v, id)
+	if err != nil {
+		return nil, err
+	}
+	return expandJob(v, j, false)
+}
+
+func expandJob(v *paged.View, j *pagedJob, includeFiles bool) (*pagedJob, error) {
 	if j.ProjectRef != 0 && j.SpecRef == 0 {
 		if err := readJSON(v, store.ProjectKey(j.ProjectRef, true), &j.Spec.Project); err != nil {
 			return nil, err
 		}
 	}
 	if j.SpecRef != 0 {
+		read := readJSON
+		if !includeFiles {
+			read = readWorkerJSON
+		}
 		key := paged.Key{Space: paged.JobSpec, Owner: j.SpecRef}
 		var spec contract.Spec
 		if j.SpecRef >= 1<<63 {
 			var source store.Job
-			if err := readJSON(v, key, &source); err != nil {
+			if !includeFiles {
+				key.Seq = 2
+			}
+			if err := read(v, key, &source); err != nil {
 				return nil, err
 			}
 			spec = source.Spec
 			spec.Files = nil
 			(*store.PagedJob)(j).Restore(source)
+			if !includeFiles && j.PauseRef != 0 && j.Pause != nil {
+				j.Pause.Reason = ""
+			}
 		} else {
-			if err := readJSON(v, key, &spec); err != nil {
+			if err := read(v, key, &spec); err != nil {
 				return nil, err
 			}
 			for name, shared := range spec.SharedInputs {
@@ -627,14 +645,14 @@ func expandJob(v *paged.View, j *pagedJob) (*pagedJob, error) {
 		}
 		j.Spec = spec
 	}
-	if j.TargetRef != 0 && j.SpecRef < 1<<63 {
+	if includeFiles && j.TargetRef != 0 && j.SpecRef < 1<<63 {
 		var target bytes.Buffer
 		if err := v.Copy(paged.Key{Space: paged.Target, Owner: j.TargetRef}, &target); err != nil {
 			return nil, err
 		}
 		j.Notify = strings.TrimPrefix(target.String(), j.Spec.Project+"/")
 	}
-	if j.PauseRef != 0 && j.Pause != nil {
+	if includeFiles && j.PauseRef != 0 && j.Pause != nil {
 		if err := readJSON(v, paged.Key{Space: paged.Pause, Owner: j.PauseRef}, &j.Pause.Reason); err != nil {
 			return nil, err
 		}
@@ -642,30 +660,37 @@ func expandJob(v *paged.View, j *pagedJob) (*pagedJob, error) {
 	if j.Yielded && j.Pause != nil {
 		j.Reason = j.Pause.Reason
 	}
-	if j.DependencyRef != 0 {
+	if j.CheckpointRef != 0 && j.Checkpoint != nil {
+		key := paged.Key{Space: paged.Worker, Owner: workerCheckpoint, Seq: j.CheckpointRef}
+		if err := readWorkerJSON(v, key, &j.Checkpoint); err != nil {
+			return nil, err
+		}
+	}
+	if includeFiles && j.OutputRef != 0 {
+		files, err := readFileRange(v, paged.Key{Space: paged.Output, Owner: j.OutputRef})
+		if err != nil {
+			return nil, err
+		}
+		j.Outputs = files
+	}
+	if includeFiles && j.DependencyRef != 0 {
 		if j.Dependency == nil {
 			return nil, paged.ErrCorrupt
 		}
-		j.Dependency.Files = contract.FileManifest{}
-		cursor := fileCursor{key: paged.Key{Space: paged.Dependency, Owner: j.DependencyRef}}
-		for {
-			if err := cursor.advance(v); err != nil {
-				return nil, err
-			}
-			if !cursor.valid {
-				break
-			}
-			j.Dependency.Files[cursor.file.Name] = cursor.file.Ref
+		files, err := readFileRange(v, paged.Key{Space: paged.Dependency, Owner: j.DependencyRef})
+		if err != nil {
+			return nil, err
 		}
+		j.Dependency.Files = files
 	}
-	if j.Missing != nil {
+	if includeFiles && j.Missing != nil {
 		reason, err := missingReason(v, *j.Missing)
 		if err != nil {
 			return nil, err
 		}
 		j.Reason = reason
 	}
-	if j.FamilyRef != 0 {
+	if includeFiles && j.FamilyRef != 0 {
 		reason, holds, err := familyReport(v, j.FamilyRef, len(j.Children))
 		if err != nil {
 			return nil, err
@@ -690,7 +715,7 @@ func familyReport(v *paged.View, ref uint64, total int) (string, []contract.Piec
 		if err := readJSON(v, r.Key, &piece); err != nil {
 			return "", nil, err
 		}
-		if _, err := expandJob(v, &piece); err != nil {
+		if _, err := expandJob(v, &piece, true); err != nil {
 			return "", nil, err
 		}
 		tally.count(&piece.Job)
@@ -732,10 +757,24 @@ type fileCursor struct {
 	valid bool
 }
 
+func readFileRange(v *paged.View, key paged.Key) (contract.FileManifest, error) {
+	files := contract.FileManifest{}
+	it := fileCursor{key: key}
+	for {
+		if err := it.advance(v); err != nil {
+			return nil, err
+		}
+		if !it.valid {
+			return files, nil
+		}
+		files[it.file.Name] = it.file.Ref
+	}
+}
+
 func (it *fileCursor) advance(v *paged.View) error {
 	r, err := v.Next(it.key)
 	it.valid = false
-	if err == io.EOF || err == nil && (r.Space != it.key.Space || r.Owner != it.key.Owner || r.Seq != it.key.Seq) {
+	if err == io.EOF || err == nil && (r.Space != it.key.Space || r.Owner != it.key.Owner || it.key.Space != paged.Output && r.Seq != it.key.Seq) {
 		return nil
 	}
 	if err != nil {
@@ -946,6 +985,13 @@ func (s *jobStep) probe(key paged.Key, m inputMapping) (contract.FileRef, bool, 
 	return file.Ref, true, true, nil
 }
 
+func (j *pagedJob) outputOwner() uint64 {
+	if j.OutputRef == 0 && j.SpecRef >= 1<<63 && !j.WorkerUpdated {
+		return j.SpecRef
+	}
+	return j.OutputRef
+}
+
 func (s *jobStep) selectNext(j, producer, source *pagedJob, validate bool) (bool, error) {
 	c := &s.Selection
 	m, more, err := s.mapping(j, c.Ordinal, validate)
@@ -977,8 +1023,8 @@ func (s *jobStep) selectNext(j, producer, source *pagedJob, validate bool) (bool
 	}
 	if source != nil && source.State == contract.StateSucceeded && c.Missing == 0 {
 		ref, ok := source.Outputs[m.source]
-		if source.SpecRef >= 1<<63 {
-			key := store.OutputKey(source.SpecRef, m.source)
+		if owner := source.outputOwner(); owner != 0 {
+			key := store.OutputKey(owner, m.source)
 			if m.stored.Key != (paged.Key{}) {
 				key.Seq = binary.BigEndian.Uint64(m.stored.Digest[:])
 			}
@@ -1034,7 +1080,11 @@ func (s *jobStep) attach() error {
 		return err
 	}
 	s.After = r.Key
-	return s.tx.Batch().Link(paged.Key{Space: paged.Dependency, Owner: r.Seq, Ordinal: r.Ordinal}, 0, r.Key)
+	key := paged.Key{Space: paged.Dependency, Owner: r.Seq, Ordinal: r.Ordinal}
+	if err := store.ExtendLaunchRange(s.tx.Batch(), key, file); err != nil {
+		return err
+	}
+	return s.tx.Batch().Link(key, 0, r.Key)
 }
 
 func loadLedger(v *paged.View, data []byte) ([]byte, error) {
@@ -1082,12 +1132,24 @@ func loadAttempt(v *paged.View, data []byte) ([]byte, error) {
 	if err := json.Unmarshal(data, &row); err != nil {
 		return nil, err
 	}
-	if row.KeptRef == 0 {
-		return json.Marshal(row.Attempt)
+	if row.KeptRef != 0 {
+		if err := restoreAttempt(v, &row, 1); err != nil {
+			return nil, err
+		}
+	} else if row.KeptFiles != 0 {
+		files, err := readFileRange(v, paged.Key{Space: paged.Attempt, Owner: row.KeptFiles})
+		if err != nil {
+			return nil, err
+		}
+		row.Kept = files
 	}
+	return json.Marshal(row.Attempt)
+}
+
+func restoreAttempt(v *paged.View, row *store.PagedAttempt, slot uint64) error {
 	var source store.Attempt
-	if err := readJSON(v, paged.Key{Space: paged.Attempt, Owner: row.KeptRef, Seq: 1}, &source); err != nil {
-		return nil, err
+	if err := readWorkerJSON(v, paged.Key{Space: paged.Attempt, Owner: row.KeptRef, Seq: slot}, &source); err != nil {
+		return err
 	}
 	if row.Stop != nil && (source.Stop == nil || source.Stop.At != row.Stop.At || source.Stop.Cause != row.Stop.Cause) {
 		source.Stop = row.Stop
@@ -1096,7 +1158,8 @@ func loadAttempt(v *paged.View, data []byte) ([]byte, error) {
 		source.EndedAt, source.Cause, source.Outcome = row.EndedAt, row.Cause, row.Outcome
 	}
 	source.Released, source.ReleaseBy = row.Released, row.ReleaseBy
-	return json.Marshal(source)
+	row.Attempt = source
+	return nil
 }
 
 type pagedObservation struct {
@@ -1112,21 +1175,33 @@ func loadObservation(v *paged.View, data []byte) ([]byte, error) {
 	if err := json.Unmarshal(data, &row); err != nil {
 		return nil, err
 	}
-	var a store.Attempt
-	if err := readJSON(v, paged.Key{Space: paged.Attempt, Owner: row.GrantRef, Seq: 1}, &a); err != nil {
-		return nil, err
-	}
-	row.Machine, row.Variant = a.Machine, a.VariantKey
-	if row.Inventory {
-		var m store.Machine
-		if err := readJSON(v, paged.Key{Space: paged.Attempt, Owner: row.GrantRef, Seq: 2}, &m); err != nil {
+	if row.GrantRef != 0 {
+		var a store.Attempt
+		if err := readJSON(v, paged.Key{Space: paged.Attempt, Owner: row.GrantRef, Seq: 1}, &a); err != nil {
 			return nil, err
 		}
-		row.Platform, row.Fingerprint = m.Inventory.KindFor(a.Target), m.Inventory.Fingerprint
+		row.Machine, row.Variant = a.Machine, a.VariantKey
+		if row.Inventory {
+			var m store.Machine
+			if err := readJSON(v, paged.Key{Space: paged.Attempt, Owner: row.GrantRef, Seq: 2}, &m); err != nil {
+				return nil, err
+			}
+			row.Platform, row.Fingerprint = m.Inventory.KindFor(a.Target), m.Inventory.Fingerprint
+		}
 	}
 	j, err := loadJob(v, row.Job)
 	if err != nil {
 		return nil, err
+	}
+	if row.MemoryWork != "" {
+		j.Spec.Files = contract.FileManifest{}
+		if err := j.streamFiles(v, func(name string, ref contract.FileRef) error {
+			j.Spec.Files[name] = ref
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		row.MemoryWork = memoryWork(&j.Job)
 	}
 	if j.Parent != "" {
 		j, err = loadJob(v, j.Parent)

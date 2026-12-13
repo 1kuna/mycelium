@@ -1,0 +1,1294 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"mycelium/v7/contract"
+	environment "mycelium/v7/env"
+	"mycelium/v7/internal/command"
+	"mycelium/v7/internal/launch"
+	"mycelium/v7/internal/paged"
+	"mycelium/v7/store"
+)
+
+const (
+	workerReceipt = iota + 1
+	workerSample
+	workerReply
+	workerLog
+	workerLaunch
+	workerEvidence
+	workerDetails
+	workerCheckpoint
+)
+
+func workerKey(index uint64, id string) paged.Key {
+	digest := sha256.Sum256([]byte(id))
+	return paged.Key{Space: paged.Worker, Owner: index, Seq: binary.BigEndian.Uint64(digest[:8]), Ordinal: binary.BigEndian.Uint64(digest[8:16])}
+}
+
+// Only this envelope is stable across upgrades. Inspect it before selecting
+// the decoder for the nested inventory, attempts and capacity readings.
+type roundFence struct {
+	Machine         string `json:"machine"`
+	Session         string `json:"session"`
+	PreviousSession string `json:"previous_session,omitempty"`
+	Ledger          string `json:"ledger"`
+	Round           uint64 `json:"round"`
+}
+
+func workerSelector(op command.Op, body []byte) ([]byte, *roundFence, error) {
+	if op == command.Complete {
+		var result struct {
+			Ref contract.AttemptRef `json:"ref"`
+		}
+		if err := json.Unmarshal(body, &result); err != nil || result.Ref.Job == "" || result.Ref.Attempt <= 0 {
+			return nil, nil, command.ErrFormat
+		}
+		return []byte(completePrefix + store.AttemptID(result.Ref)), nil, nil
+	}
+	var r roundFence
+	if err := json.Unmarshal(body, &r); err != nil || r.Machine == "" || r.Session == "" || r.Ledger == "" || r.Round == 0 {
+		return nil, nil, command.ErrFormat
+	}
+	return []byte(checkinPrefix + r.Machine), &r, nil
+}
+
+func workerPrior(v *paged.View, key paged.Key, id []byte, next *roundFence) (decisionReceipt, error) {
+	var receipt decisionReceipt
+	err := readJSON(v, key, &receipt)
+	if errors.Is(err, paged.ErrMissing) {
+		// Imported receipts predate independent canonicalizer versions.
+		var legacy store.Receipt
+		found, err := pagedRow(v, "receipts", string(id), &legacy)
+		if err != nil || !found {
+			return decisionReceipt{}, err
+		}
+		receipt = decisionReceipt{ID: []byte(legacy.ID), Receipt: command.Receipt{Sequence: legacy.Seq, Canonicalizer: 1, Semantic: legacy.Digest}}
+		if next != nil {
+			var saved checkinReceipt
+			if err := json.Unmarshal(legacy.Outcome, &saved); err != nil {
+				return decisionReceipt{}, err
+			}
+			receipt.Round = &roundFence{Machine: next.Machine, Session: legacy.Session, Ledger: saved.Ledger, Round: legacy.Round}
+			saved.Retired = nil
+			receipt.Result, _ = json.Marshal(saved)
+		} else if len(legacy.Outcome) == 0 {
+			receipt.Result = json.RawMessage("null")
+		} else {
+			receipt.Result, _ = json.Marshal(string(legacy.Outcome))
+		}
+	} else if err != nil {
+		return decisionReceipt{}, err
+	}
+	if !bytes.Equal(receipt.ID, id) || receipt.Sequence == 0 || (next == nil) != (receipt.Round == nil) {
+		return decisionReceipt{}, paged.ErrCorrupt
+	}
+	if next == nil {
+		return receipt, nil
+	}
+	old := receipt.Round
+	if old.Machine != next.Machine {
+		return decisionReceipt{}, paged.ErrCorrupt
+	}
+	if old.Session == next.Session && old.Round == next.Round {
+		return receipt, nil
+	}
+	contact := machineContact{session: old.Session, ledger: old.Ledger, round: old.Round}
+	if !contact.admits(contract.Checkin{Session: next.Session, PreviousSession: next.PreviousSession, Ledger: next.Ledger, Round: next.Round}) {
+		return decisionReceipt{}, command.ErrConflict
+	}
+	if next.Session != old.Session {
+		var retired [2]string
+		err := readJSON(v, store.RetiredSessionKey(next.Machine, next.Session), &retired)
+		if err == nil {
+			if retired != [2]string{next.Machine, next.Session} {
+				return decisionReceipt{}, paged.ErrCorrupt
+			}
+			return decisionReceipt{}, command.ErrConflict
+		}
+		if !errors.Is(err, paged.ErrMissing) {
+			return decisionReceipt{}, err
+		}
+	}
+	return decisionReceipt{}, nil
+}
+
+// Samples become usable only in the term in which the round was accepted.
+// A term change forgets placement inputs while keeping the durable grants.
+type placementSample struct {
+	Lost      bool
+	Term      uint64
+	Report    contract.Checkin
+	Gaps      []time.Duration
+	LastSeen  time.Time
+	Period    time.Duration
+	Preparing bool
+	BuildRAM  uint64
+	ReplanRAM bool
+}
+
+func (m *machine) restoreSample(v *paged.View, term uint64) error {
+	var row placementSample
+	err := readJSON(v, workerKey(workerSample, m.rec.ID), &row)
+	if errors.Is(err, paged.ErrMissing) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	c := row.Report
+	if c.Machine != m.rec.ID || c.Session != m.rec.Session || c.Ledger != m.rec.Ledger {
+		return paged.ErrCorrupt
+	}
+	if row.Term != term {
+		return nil
+	}
+	if err := attachEvidence(v, &c); err != nil {
+		return err
+	}
+	m.lost = row.Lost
+	m.sample, m.ready, m.cached, m.reported = c.Sample, c.Ready, c.Cached, len(c.Attempts)
+	m.period, m.lastSeen, m.gaps = row.Period, row.LastSeen, row.Gaps
+	m.custodyIncomplete = !c.LedgerComplete
+	m.preparing, m.buildRAM, m.replanRAM = row.Preparing, row.BuildRAM, row.ReplanRAM
+	m.prewarm, m.environments, m.buildStaging = c.Prewarm, c.Environments, c.BuildStaging
+	m.supportsSharedHost, m.publicEnvironments = c.SupportsSharedHost, c.PublicEnvironments
+	return nil
+}
+
+// Control records for the engaged jobs share a packed, bounded working
+// set. Both scans can cross any number of unrelated live attempts. The
+// second includes displaced grants whose settlement belongs to this offer.
+const (
+	custodyLocal = iota + 1
+	custodyPeers
+	custodyDecide
+	custodyIndex
+	custodyWrite
+	custodyFinish
+)
+
+const (
+	custodyInput = 100 + iota
+	custodyOutput
+	custodySelected
+)
+
+type custodyProgress struct {
+	After                 paged.Key
+	Inputs, Outputs, Page uint64
+	Output, Kept          uint64
+	Offset                uint32
+	Graph                 jobProgress
+}
+
+type custodyStep struct {
+	*custodyProgress
+	*jobStep
+	machine        string
+	ref            contract.AttemptRef
+	output         bytes.Buffer
+	advertisements map[contract.AttemptRef]*launchBasis
+}
+
+type custodyInputRow struct {
+	Grant store.PagedAttempt
+	Job   pagedJob
+	Usage store.Use
+	Basis *launchBasis `json:",omitempty"`
+}
+
+type custodyEffects struct {
+	authorize func(*contract.Directive, *contract.CheckinReply) (bool, error)
+	seed      [32]byte
+	Deletions []contract.AttemptReport
+	Misses    []contract.CapacityMiss
+	Logs      []store.LogRow
+}
+
+type custodyEdit struct {
+	Advertisement *launchRecord          `json:",omitempty"`
+	Job           *pagedJob              `json:",omitempty"`
+	Before        jobVersion             `json:",omitempty"`
+	Note          string                 `json:",omitempty"`
+	Visit         *jobTask               `json:",omitempty"`
+	Grant         *store.PagedAttempt    `json:",omitempty"`
+	Machine       *store.Machine         `json:",omitempty"`
+	Project       string                 `json:",omitempty"`
+	Usage         *store.Use             `json:",omitempty"`
+	Observation   *contract.Observation  `json:",omitempty"`
+	Miss          *contract.CapacityMiss `json:",omitempty"`
+	File          *contract.FileRef      `json:",omitempty"`
+	Log           *store.LogRow          `json:",omitempty"`
+}
+
+func (a *adminCommand) custody(v *paged.View, t *store.PagedTx, c *paged.Cursor, f command.Facts) (bool, error) {
+	if c.Phase == custodyFinish {
+		return a.jobs(v, t, c, f)
+	}
+	var state custodyProgress
+	if err := c.LoadProgram(&state); err != nil {
+		return false, err
+	}
+	s := custodyStep{custodyProgress: &state, jobStep: &jobStep{jobProgress: &state.Graph, req: a, v: v, tx: t, c: c, f: f, now: time.Unix(0, f.Clock).UTC()}}
+	switch report := a.value.(type) {
+	case command.Event:
+		var id bytes.Buffer
+		row := store.RowNumber(paged.Key{Seq: report.Ordinal})
+		if err := store.CopyColumn(v, store.Machines, row, "id", &id); err != nil {
+			return false, err
+		}
+		s.machine = id.String()
+	case contract.Checkin:
+		s.machine = report.Machine
+	case contract.AttemptResult:
+		s.machine, s.ref = report.Machine, report.Ref
+	case contract.CheckpointPublication:
+		s.machine, s.ref = report.Machine, report.Ref
+	}
+	var err error
+	switch c.Phase {
+	case custodyLocal, custodyPeers:
+		err = s.scan()
+	case custodyDecide:
+		err = s.decide()
+		if err == nil && s.output.Len() != 0 {
+			err = writeCustodyPages(t.Batch(), custodyOutput, &s.Outputs, s.output.Bytes())
+		}
+	case custodyIndex:
+		err = s.jobStep.advance()
+		if s.Phase == jobDequeue {
+			c.Phase = custodyWrite
+		}
+	case custodyWrite:
+		err = s.persistEdit()
+	default:
+		return false, paged.ErrCorrupt
+	}
+	if err != nil || c.Phase == custodyFinish {
+		return false, err
+	}
+	return false, c.SaveProgram(state)
+}
+
+func custodyPage(owner, number uint64) paged.Key {
+	return paged.Key{Space: paged.Work, Owner: owner, Seq: number}
+}
+
+// Working records can span pages. The fixed cursor holds only page and
+// byte offsets. A whole decision shares the normal step meter.
+func writeCustodyPages(b *paged.Batch, index uint64, count *uint64, data []byte) error {
+	for len(data) > 0 {
+		n := min(len(data), paged.PageSize)
+		*count++
+		if err := b.Put(custodyPage(index, *count), 0, int64(n), bytes.NewReader(data[:n])); err != nil {
+			return err
+		}
+		data = data[n:]
+	}
+	return nil
+}
+
+func (s *custodyStep) addInput(row custodyInputRow) error {
+	var data bytes.Buffer
+	if s.Inputs != 0 {
+		if err := s.v.Copy(custodyPage(custodyInput, s.Inputs), &data); err != nil {
+			return err
+		}
+		s.Inputs--
+	}
+	if err := json.NewEncoder(&data).Encode(row); err != nil {
+		return err
+	}
+	return writeCustodyPages(s.tx.Batch(), custodyInput, &s.Inputs, data.Bytes())
+}
+
+func readWorkerJSON(v *paged.View, key paged.Key, dst any) error {
+	var data bytes.Buffer
+	var scan paged.ValueScan
+	for {
+		done, err := v.Reduce(key, &data, &scan)
+		if err != nil {
+			return err
+		}
+		if done {
+			return json.Unmarshal(data.Bytes(), dst)
+		}
+	}
+}
+
+func attachEvidence(v *paged.View, c *contract.Checkin) error {
+	if c.Evidence == nil {
+		return nil
+	}
+	version := *c.Evidence
+	key := workerKey(workerEvidence, version.Digest)
+	row, err := v.Seek(key)
+	if err != nil || row.Key != key || row.Size != version.Bytes || hex.EncodeToString(row.Digest[:]) != version.Digest {
+		return command.ErrConflict
+	}
+	var bulk contract.WorkerEvidence
+	if err := readWorkerJSON(v, key, &bulk); err != nil {
+		return err
+	}
+	return c.AttachEvidence(bulk)
+}
+
+func (s *custodyStep) scan() error {
+	after, data, err := store.NextLiveAttempt(s.v, s.custodyProgress.After)
+	if err == io.EOF {
+		s.custodyProgress.After = paged.Key{}
+		s.c.Phase++
+		if s.Inputs == 0 || s.ref.Job != "" {
+			s.c.Phase = custodyDecide
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	last := s.custodyProgress.After
+	s.custodyProgress.After = after
+	if data == (paged.Key{}) {
+		return nil
+	}
+	var row custodyInputRow
+	a := &row.Grant
+	if err := readJSON(s.v, data, a); err != nil {
+		return err
+	}
+	if !a.Live() {
+		return paged.ErrCorrupt
+	}
+	local := a.Machine == s.machine
+	if s.ref.Job == "" && a.KeptRef != 0 {
+		key := paged.Key{Space: paged.Attempt, Owner: a.KeptRef, Seq: 1}
+		match, done, err := s.v.MatchStrings(key, &s.c.Scan, [2]string{"machine", s.machine})
+		if err != nil || !done {
+			s.custodyProgress.After = last
+			return err
+		}
+		local = match == 1
+	}
+	if s.ref.Job != "" {
+		if a.Ref.Job != s.ref.Job {
+			return nil
+		}
+	} else if s.c.Phase == custodyLocal {
+		if !local {
+			return nil
+		}
+		if err := putJSON(s.tx.Batch(), custodyPage(custodySelected, jobOrdinal(a.Ref.Job)), a.Ref.Job); err != nil {
+			return err
+		}
+	} else {
+		if local {
+			return nil
+		}
+		var selected string
+		err := readJSON(s.v, custodyPage(custodySelected, jobOrdinal(a.Ref.Job)), &selected)
+		if errors.Is(err, paged.ErrMissing) {
+			return nil
+		}
+		if err != nil || selected != a.Ref.Job {
+			return errors.Join(err, paged.ErrCorrupt)
+		}
+	}
+	if a.KeptRef != 0 {
+		if err := restoreAttempt(s.v, a, 3); err != nil {
+			return err
+		}
+	}
+	job, err := loadWorkerJob(s.v, a.Ref.Job)
+	if err != nil {
+		return err
+	}
+	row.Job = *job
+	if local && s.req.op == command.Checkin && a.Executable() && !a.Reported && a.Stop == nil {
+		row.Basis, err = s.launchBasis(*job, a.Ref)
+		if err != nil {
+			return err
+		}
+	}
+	if _, err := pagedRow(s.v, store.Usage, job.Spec.Project, &row.Usage); err != nil {
+		return err
+	}
+	return s.addInput(row)
+}
+
+func jobOrdinal(id string) uint64 {
+	digest := sha256.Sum256([]byte(id))
+	return binary.BigEndian.Uint64(digest[:8])
+}
+
+func (s *custodyStep) machineState(q *Queue, id string) error {
+	if q.machines[id] != nil {
+		return nil
+	}
+	m := new(machine)
+	key, err := store.PagedData(s.v, store.Machines, id)
+	if errors.Is(err, paged.ErrMissing) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := readWorkerJSON(s.v, key, &m.rec); err != nil {
+		return err
+	}
+	if err := m.restoreSample(s.v, s.f.Term); err != nil {
+		return err
+	}
+	q.machines[id] = m
+	return nil
+}
+
+func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[string]store.PagedAttempt) error {
+	if err := s.machineState(q, s.machine); err != nil {
+		return err
+	}
+	var data bytes.Buffer
+	for n := uint64(1); n <= s.Inputs; n++ {
+		if err := s.v.Copy(custodyPage(custodyInput, n), &data); err != nil {
+			return err
+		}
+	}
+	s.advertisements = make(map[contract.AttemptRef]*launchBasis)
+	decoder := json.NewDecoder(&data)
+	for decoder.More() {
+		var row custodyInputRow
+		if err := decoder.Decode(&row); err != nil {
+			return err
+		}
+		id := store.AttemptID(row.Grant.Ref)
+		if row.Basis != nil {
+			s.advertisements[row.Grant.Ref] = row.Basis
+		}
+		grants[id], q.attempts[id] = row.Grant, &row.Grant.Attempt
+		if err := s.machineState(q, row.Grant.Machine); err != nil {
+			return err
+		}
+		j := &row.Job.Job
+		jobs[j.ID] = row.Job
+		q.usage[j.Spec.Project] = row.Usage
+	}
+	if m := q.machines[s.machine]; m != nil && m.rec.Preparation != nil {
+		for _, id := range m.rec.Preparation.Jobs {
+			if _, ok := jobs[id]; ok {
+				continue
+			}
+			j, err := loadWorkerJob(s.v, id)
+			if err != nil {
+				return err
+			}
+			jobs[id] = *j
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(jobs)) {
+		j := jobs[id]
+		if j.State.Terminal() {
+			continue
+		}
+		q.jobs[id] = &j.Job
+		if digest := j.Spec.ExtensionDigest; digest != "" {
+			var ext store.RegisteredExtension
+			ok, err := pagedRow(s.v, store.Extensions, digest, &ext)
+			if err != nil || !ok {
+				return errors.Join(err, paged.ErrCorrupt)
+			}
+			q.exts[digest] = ext.Extension
+		}
+		q.compile(id, j.Spec)
+	}
+	return nil
+}
+
+func (s *custodyStep) decide() error {
+	q := queueImage(Config{Clock: contract.NewFakeClock(s.now), Variants: environment.Variants, FileRetention: DefaultFileRetention})
+	q.openedAt = time.Unix(0, s.f.OpenedAt).UTC()
+	jobs := map[string]pagedJob{}
+	grants := map[string]store.PagedAttempt{}
+	if err := s.image(q, jobs, grants); err != nil {
+		return err
+	}
+	effects := custodyEffects{seed: s.f.Seed}
+	var write *txn
+	d := decision{queueView: queueView{Queue: q}, change: func(fn func(*txn) error) error {
+		var err error
+		write, err = s.stage(q, func(w *txn) error {
+			w.custody = &effects
+			w.rows = map[string]*store.Job{}
+			for id, row := range jobs {
+				w.rows[id] = &row.Job
+			}
+			return fn(w)
+		})
+		return err
+	}}
+	var result any
+	switch report := s.req.value.(type) {
+	case command.Event:
+		if err := s.loseMachine(d, report); err != nil {
+			return err
+		}
+	case contract.Checkin:
+		m := q.machines[report.Machine]
+		var previous string
+		if m != nil {
+			previous = m.rec.Session
+			bound := machineContact{session: previous, ledger: m.rec.Ledger, previous: m.rec.Previous}
+			if !bound.admits(report) {
+				return command.ErrConflict
+			}
+		}
+		if report.Retry || s.f.Clock-s.f.Arrival > int64(busyPeriod) {
+			report.Sample.MemoryStale = true
+		}
+		small := report
+		if err := attachEvidence(s.v, &report); err != nil {
+			return err
+		}
+		if report.Incomplete && m == nil {
+			report.Inventory = &contract.Inventory{}
+		}
+		effects.authorize = func(d *contract.Directive, reply *contract.CheckinReply) (bool, error) {
+			return s.authorize(report, d, reply)
+		}
+		var reply contract.CheckinReply
+		changed, err := d.reconcileCheckin(report, s.now, &reply)
+		if err != nil {
+			return err
+		}
+		for _, r := range effects.Deletions {
+			var row store.PagedAttempt
+			found, err := pagedRow(s.v, store.Attempts, store.AttemptID(r.Ref), &row)
+			if err != nil {
+				return err
+			}
+			if err := acknowledgeDeletion(&row.Attempt, found, s.machine, r, &reply, func(*store.Attempt) error {
+				return s.enqueueEdit(custodyEdit{Grant: &row})
+			}); err != nil {
+				return err
+			}
+		}
+		if write != nil {
+			write.install()
+		}
+		if previous != "" && previous != report.Session {
+			if err := putJSON(s.tx.Batch(), store.RetiredSessionKey(s.machine, previous), [2]string{s.machine, previous}); err != nil {
+				return err
+			}
+		}
+		if s.f.Arrival > s.f.Clock {
+			return command.ErrFormat
+		}
+		arrived := time.Unix(0, s.f.Arrival).UTC()
+		q.publishCheckin(report, arrived, changed, &reply)
+		m = q.machines[s.machine]
+		sample := placementSample{Term: s.f.Term, Report: small, LastSeen: arrived, Gaps: m.gaps, Period: m.period, Preparing: m.preparing, BuildRAM: m.buildRAM, ReplanRAM: m.replanRAM}
+		if err := putJSON(s.tx.Batch(), workerKey(workerSample, s.machine), sample); err != nil {
+			return err
+		}
+		// Only the authorizing call reads the applied action set. Duplicate
+		// lookups receive the acknowledgement vector in the round receipt.
+		if err := budgetReply(s.tx.Batch(), report, &reply); err != nil {
+			return err
+		}
+		if err := putJSON(s.tx.Batch(), workerKey(workerReply, s.machine), reply); err != nil {
+			return err
+		}
+		result = checkinReceipt{Ledger: report.Ledger, ReleaseAcks: reply.ReleaseAcks, DeletionAcks: reply.DeletionAcks}
+	case contract.AttemptResult:
+		settled, err := d.publicationFence(report.Ref, report.Machine, report.Session)
+		if err != nil {
+			return err
+		}
+		if settled {
+			result = "stale"
+		} else if err := d.complete(report, s.f.Generation, resultFiles(report), nil); err != nil {
+			return err
+		}
+	case contract.CheckpointPublication:
+		settled, err := d.publicationFence(report.Ref, report.Machine, report.Session)
+		if err != nil {
+			return err
+		}
+		if settled {
+			result = "stale"
+		} else if ack, newer := q.checkpointGeneration(report); !newer {
+			result = ack
+		} else {
+			files := checkpointFiles(report)
+			if err := q.fenced("checkpoint", s.f.Generation, files); err != nil {
+				return err
+			}
+			result, err = d.acceptCheckpoint(report, files)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if err := s.reply(result); err != nil {
+		return err
+	}
+	s.c.Phase = custodyWrite
+	s.Page = 1
+	if write == nil {
+		return nil
+	}
+	if len(write.jobs) > 0 {
+		s.c.Phase = custodyIndex
+		s.Phase = jobIndex
+	}
+	return s.changes(write, jobs, grants)
+}
+
+func (s *custodyStep) enqueueEdit(edit custodyEdit) error {
+	return json.NewEncoder(&s.output).Encode(edit)
+}
+
+func (s *custodyStep) changes(w *txn, jobs map[string]pagedJob, grants map[string]store.PagedAttempt) error {
+	if len(w.extra) != 0 {
+		return command.ErrFormat
+	}
+	for _, id := range w.order {
+		row := jobs[id]
+		row.Job = *w.jobs[id]
+		row.WorkerUpdated = true
+		if s.req.op == command.Complete && id == s.ref.Job && len(row.Outputs) > 0 {
+			row.OutputRef, s.Output = s.f.Sequence+1, 1
+			row.Outputs = nil
+		}
+		if row.Checkpoint != nil && s.req.op == command.PublishCheckpoint && id == s.ref.Job {
+			row.CheckpointRef = s.f.Sequence + 1
+			key := paged.Key{Space: paged.Worker, Owner: workerCheckpoint, Seq: row.CheckpointRef}
+			if err := putJSON(s.tx.Batch(), key, row.Checkpoint); err != nil {
+				return err
+			}
+		}
+		if row.CheckpointRef != 0 && row.Checkpoint != nil {
+			checkpoint := *row.Checkpoint
+			checkpoint.Files = nil
+			row.Checkpoint = &checkpoint
+		}
+		if row.SpecRef != 0 {
+			row.Spec = store.ControlSpec(row.Spec)
+		}
+		if row.ProjectRef != 0 {
+			row.Spec.Project = ""
+		}
+		if row.TargetRef != 0 {
+			row.Notify = ""
+		}
+		edit := custodyEdit{Job: &row, Before: w.before[id], Note: w.notes[id]}
+		if err := s.enqueueEdit(edit); err != nil {
+			return err
+		}
+	}
+	for _, next := range s.pending {
+		if err := s.enqueueEdit(custodyEdit{Visit: &next}); err != nil {
+			return err
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(w.attempts)) {
+		grant := grants[id]
+		grant.Attempt = *w.attempts[id]
+		if s.req.op == command.Complete && grant.Ref == s.ref && len(grant.Kept) > 0 {
+			grant.KeptFiles, s.Kept = s.f.Sequence+1, 1
+			grant.Kept = nil
+		}
+		if err := s.enqueueEdit(custodyEdit{Grant: &grant}); err != nil {
+			return err
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(w.machines)) {
+		if err := s.enqueueEdit(custodyEdit{Machine: w.machines[id]}); err != nil {
+			return err
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(w.usage)) {
+		use := w.usage[id]
+		if err := s.enqueueEdit(custodyEdit{Project: id, Usage: &use}); err != nil {
+			return err
+		}
+	}
+	for _, o := range w.obs {
+		if err := s.enqueueEdit(custodyEdit{Observation: &o}); err != nil {
+			return err
+		}
+	}
+	for _, ref := range w.see {
+		if err := s.enqueueEdit(custodyEdit{File: &ref}); err != nil {
+			return err
+		}
+	}
+	for _, miss := range w.custody.Misses {
+		if err := s.enqueueEdit(custodyEdit{Miss: &miss}); err != nil {
+			return err
+		}
+	}
+	for _, log := range w.custody.Logs {
+		if err := s.enqueueEdit(custodyEdit{Log: &log}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *custodyStep) persistEdit() error {
+	// Build the same output index as seed conversion before any consumer
+	// visits. Only the ordinals survive a restart.
+	if s.Output > 0 && s.Output <= uint64(len(s.req.outputs)) {
+		name := s.req.outputs[s.Output-1]
+		ref := s.req.value.(contract.AttemptResult).Outputs[name]
+		s.Output++
+		return store.PutOutput(s.tx.Batch(), s.f.Sequence+1, s.Output-1, name, ref)
+	}
+	if s.Kept > 0 && s.Kept <= uint64(len(s.req.kept)) {
+		name := s.req.kept[s.Kept-1]
+		ref := s.req.value.(contract.AttemptResult).Kept[name]
+		key := paged.Key{Space: paged.Attempt, Owner: s.f.Sequence + 1, Ordinal: s.Kept}
+		s.Kept++
+		return putJSON(s.tx.Batch(), key, store.ManifestFile{Name: name, Ref: ref})
+	}
+	if s.Page > s.Outputs {
+		s.c.Phase = custodyFinish
+		s.Phase = jobDequeue
+		return s.c.SaveProgram(*s.jobProgress)
+	}
+	var data bytes.Buffer
+	for {
+		var page bytes.Buffer
+		if err := s.v.Copy(custodyPage(custodyOutput, s.Page), &page); err != nil {
+			return err
+		}
+		if int(s.Offset) >= page.Len() {
+			return paged.ErrCorrupt
+		}
+		page.Next(int(s.Offset))
+		part, err := page.ReadBytes('\n')
+		data.Write(part)
+		if page.Len() == 0 {
+			s.Page++
+			s.Offset = 0
+		} else {
+			s.Offset += uint32(len(part))
+		}
+		if err == nil {
+			break
+		}
+		if err != io.EOF || s.Page > s.Outputs {
+			return paged.ErrCorrupt
+		}
+	}
+	var edit custodyEdit
+	if err := json.Unmarshal(data.Bytes(), &edit); err != nil {
+		return err
+	}
+	switch {
+	case edit.Advertisement != nil:
+		key := workerKey(workerLaunch, store.AttemptID(edit.Advertisement.Header.Launch.Ref))
+		return putJSON(s.tx.Batch(), key, edit.Advertisement)
+	case edit.Job != nil:
+		return s.save(*edit.Job, edit.Before, edit.Note)
+	case edit.Visit != nil:
+		return s.push(*edit.Visit)
+	case edit.Machine != nil:
+		return writeRow(s.tx, store.Machines, edit.Machine.ID, edit.Machine)
+	case edit.Grant != nil:
+		a := edit.Grant
+		if a.KeptRef != 0 {
+			k := paged.Key{Space: paged.Attempt, Owner: a.KeptRef}
+			old, err := s.v.Seek(k)
+			if err != nil && err != io.EOF {
+				return err
+			}
+			if old.Key == k {
+				if err := s.tx.Batch().Delete(k); err != nil {
+					return err
+				}
+			}
+			a.KeptRef = 0
+		}
+		if err := s.tx.PutAttempt(a); err != nil {
+			return err
+		}
+		key, err := s.jobKey(activeAttempt, a.Ref.Job)
+		if err != nil {
+			return err
+		}
+		key.Ordinal = grantOrder(a.Ref.Attempt)
+		data, err := store.PagedData(s.v, store.Attempts, store.AttemptID(a.Ref))
+		if err != nil {
+			return err
+		}
+		return s.tx.Batch().Link(key, 0, data)
+	case edit.Usage != nil:
+		row, err := s.tx.StageUsage(0, paged.Key{}, edit.Project, *edit.Usage)
+		if err != nil {
+			return err
+		}
+		return putJSON(s.tx.Batch(), paged.Key{Space: paged.Work, Owner: dirtyUsage, Seq: uint64(row)}, true)
+	case edit.File != nil:
+		return s.see(*edit.File)
+	case edit.Observation != nil:
+		return appendPaged(s.tx, store.Observations, edit.Observation, edit.Observation.At.UnixNano())
+	case edit.Miss != nil:
+		return appendPaged(s.tx, store.CapacityMisses, edit.Miss, edit.Miss.At.UnixNano())
+	case edit.Log != nil:
+		return appendPaged(s.tx, store.Logs, edit.Log, edit.Log.Job, edit.Log.At.UnixNano())
+	}
+	return paged.ErrCorrupt
+}
+
+func appendPaged(t *store.PagedTx, table string, value any, cols ...any) error {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	_, err = t.Append(table, int64(len(raw)), bytes.NewReader(raw), cols...)
+	return err
+}
+
+// Only an exact, freshly applied root may supply actions. A read of an
+// older receipt, including from a sealed standalone export, supplies the
+// release vectors under the serving authority's current binding.
+func (r decisionReceipt) checkinReply(v *paged.View, binding contract.CheckinBinding, committed *paged.Root) (contract.CheckinReply, error) {
+	var reply contract.CheckinReply
+	if r.Round == nil || binding.Term < v.Root().Term || binding.Cluster == "" {
+		return reply, paged.ErrBase
+	}
+	fence := r.Round
+	binding.Machine, binding.Session, binding.Ledger, binding.Round = fence.Machine, fence.Session, fence.Ledger, fence.Round
+	binding.Replayed = committed == nil
+	if binding.Replayed {
+		var saved checkinReceipt
+		if err := json.Unmarshal(r.Result, &saved); err != nil {
+			return reply, err
+		}
+		reply.ReleaseAcks, reply.DeletionAcks = saved.ReleaseAcks, saved.DeletionAcks
+		reply.Period, reply.CustodyProofs = busyPeriod, true
+	} else {
+		if *committed != v.Root() || committed.Sequence != r.Sequence || committed.Term != binding.Term {
+			return reply, paged.ErrBase
+		}
+		if err := readJSON(v, workerKey(workerReply, fence.Machine), &reply); err != nil {
+			return contract.CheckinReply{}, err
+		}
+	}
+	reply.Binding = &binding
+	if !reply.FitsControl() {
+		return contract.CheckinReply{}, command.ErrLimit
+	}
+	return reply, nil
+}
+
+// Include the binding and reserve maximum term and cluster widths before
+// accepting an action set. Overflow aborts the private result as a whole.
+func budgetReply(b *paged.Batch, c contract.Checkin, r *contract.CheckinReply) error {
+	bound := *r
+	bound.Binding = &contract.CheckinBinding{Cluster: strings.Repeat("f", 64), Term: ^uint64(0), Machine: c.Machine, Ledger: c.Ledger, Session: c.Session, Round: c.Round, Replayed: true}
+	if bound.FitsControl() {
+		return nil
+	}
+	details := contract.WorkerDetails{Machine: c.Machine, Session: c.Session, Ledger: c.Ledger, Needed: r.Needed, DiskNeed: r.DiskNeed, Tools: r.Tools, Recipe: r.Recipe}
+	data, err := json.Marshal(details)
+	if err != nil {
+		return err
+	}
+	if len(data) > contract.WorkerEvidenceLimit {
+		return command.ErrLimit
+	}
+	version := contract.VersionOf(data)
+	bound.Needed, bound.DiskNeed, bound.Tools, bound.Recipe = nil, nil, nil, nil
+	bound.Details = &version
+	if !bound.FitsControl() {
+		return command.ErrLimit
+	}
+	key := workerKey(workerDetails, version.Digest)
+	if err := b.Put(key, 0, int64(len(data)), bytes.NewReader(data)); err != nil {
+		return err
+	}
+	bound.Binding = nil
+	*r = bound
+	return nil
+}
+
+func (e *executor) streamDetails(ctx context.Context, version contract.WorkerVersion, w io.Writer) error {
+	if version.Bytes <= 0 || version.Bytes > contract.WorkerEvidenceLimit {
+		return command.ErrLimit
+	}
+	// Release the generation pin before an arbitrary transport write.
+	var data bytes.Buffer
+	err := e.data.Read(ctx, func(v *paged.View) error {
+		key := workerKey(workerDetails, version.Digest)
+		rec, err := v.Seek(key)
+		if err != nil || rec.Key != key || rec.Size != version.Bytes || hex.EncodeToString(rec.Digest[:]) != version.Digest {
+			return contract.ErrStale
+		}
+		return v.Copy(key, &data)
+	})
+	if err != nil {
+		return err
+	}
+	_, err = data.WriteTo(w)
+	return err
+}
+
+type logPosition struct {
+	Ref    contract.AttemptRef
+	Stream string
+	Offset int64
+}
+
+// Validate the complete batch in the private generation. A conflict, even
+// on the last entry, discards all earlier appends along with their cursors.
+func (a *adminCommand) appendLogs(v *paged.View, t *store.PagedTx, c *paged.Cursor, f command.Facts) (bool, error) {
+	batch := a.value.(contract.LogBatch)
+	if c.Ordinal >= uint64(len(batch.Chunks)) {
+		return true, nil
+	}
+	entry := batch.Chunks[c.Ordinal]
+	span := entry.Span
+	id := store.AttemptID(entry.Ref)
+	var grant store.PagedAttempt
+	found, err := pagedRow(v, store.Attempts, id, &grant)
+	if err != nil {
+		return false, err
+	}
+	if !found || grant.Ref != entry.Ref || grant.Unsent || !grant.Live() {
+		return false, contract.ErrStale
+	}
+	if grant.KeptRef != 0 {
+		key := paged.Key{Space: paged.Attempt, Owner: grant.KeptRef, Seq: 1}
+		match, done, err := v.MatchStrings(key, &c.Scan, [2]string{"machine", batch.Machine}, [2]string{"session", batch.Session})
+		if err != nil || !done {
+			return false, err
+		}
+		if match != 3 {
+			return false, contract.ErrStale
+		}
+	} else if grant.Machine != batch.Machine || grant.Session != batch.Session {
+		return false, contract.ErrStale
+	}
+
+	key := workerKey(workerLog, id+"/"+span.Stream)
+	cursor := logPosition{Ref: entry.Ref, Stream: span.Stream}
+	if err := readJSON(v, key, &cursor); err != nil && !errors.Is(err, paged.ErrMissing) {
+		return false, err
+	}
+	if cursor.Ref != entry.Ref || cursor.Stream != span.Stream {
+		return false, paged.ErrCorrupt
+	}
+	if cursor.Offset != span.Offset {
+		return false, &contract.APIError{Status: 409, Code: contract.LogCursorConflict, Message: "log offset differs from committed cursor", LogOffset: &cursor.Offset}
+	}
+	at := time.Unix(0, f.Clock).UTC()
+	log := store.LogRow{Job: entry.Ref.Job, Attempt: entry.Ref.Attempt, At: at, Text: string(span.Data)}
+	if !utf8.Valid(span.Data) {
+		log.Text, log.Raw = "", span.Data
+	}
+	if err := appendPaged(t, store.Logs, log, log.Job, f.Clock); err != nil {
+		return false, err
+	}
+	cursor.Offset += span.Count
+	c.Ordinal++
+	return false, putJSON(t.Batch(), key, cursor)
+}
+
+// A round can name only an advertisement already present at its base.
+// Session and ledger are part of the immutable digest. Scalars which are
+// recomputed on every admission travel in the bound permit instead.
+type launchRecord struct {
+	Header launch.Header
+	Keys   [launch.RangeCount]paged.Key
+}
+
+// Read the ranges and prior commitment during the per-grant scan. A
+// machine with many starts needs no per-start reads in its admission step.
+type launchBasis struct {
+	Files [launch.RangeCount]launch.Range
+	Keys  [launch.RangeCount]paged.Key
+	Prior [32]byte
+}
+
+func (s *custodyStep) launchBasis(j pagedJob, ref contract.AttemptRef) (*launchBasis, error) {
+	basis := new(launchBasis)
+	if j.SpecRef != 0 {
+		basis.Keys[launch.Shared] = paged.Key{Space: paged.Manifest, Owner: j.SpecRef}
+		if j.PieceNumber != 0 {
+			basis.Keys[launch.Overlay] = paged.Key{Space: paged.Manifest, Owner: j.SpecRef, Seq: j.PieceNumber}
+		}
+	}
+	if j.DependencyRef != 0 {
+		basis.Keys[launch.Dependency] = paged.Key{Space: paged.Dependency, Owner: j.DependencyRef}
+	} else if j.Dependency != nil && j.SpecRef >= 1<<63 {
+		basis.Keys[launch.Dependency] = paged.Key{Space: paged.Manifest, Owner: j.SpecRef, Seq: 2}
+	}
+	for i, key := range basis.Keys {
+		if key.Space == 0 {
+			continue
+		}
+		err := readJSON(s.v, store.LaunchRangeKey(key), &basis.Files[i])
+		if err != nil && !errors.Is(err, paged.ErrMissing) {
+			return nil, err
+		}
+	}
+	key := workerKey(workerLaunch, store.AttemptID(ref))
+	rec, err := s.v.Seek(key)
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+	if rec.Key == key {
+		basis.Prior = rec.Digest
+	}
+	return basis, nil
+}
+
+func (s *custodyStep) authorize(c contract.Checkin, d *contract.Directive, reply *contract.CheckinReply) (bool, error) {
+	if c.ControlBytes != contract.ControlBytes {
+		return false, nil
+	}
+	l := *d.Launch
+	permit := contract.LaunchPermit{PlannedOn: l.PlannedOn, StartBy: l.StartBy, Interruption: l.Interruption}
+	l.PlannedOn, l.StartBy, l.Interruption = contract.PlanSample{}, nil, 0
+	basis := s.advertisements[d.Ref]
+	if len(l.Inputs) != 0 || basis == nil {
+		return false, paged.ErrCorrupt
+	}
+	desc := launchRecord{Keys: basis.Keys, Header: launch.Header{Files: basis.Files, Machine: c.Machine, Session: c.Session, Ledger: c.Ledger, Generation: s.f.Generation, Launch: l}}
+	version, _, err := desc.Header.Encode()
+	if err != nil {
+		return false, err
+	}
+	data, err := json.Marshal(desc)
+	if err != nil {
+		return false, err
+	}
+	same := sha256.Sum256(data) == basis.Prior
+	if !same {
+		if err := s.enqueueEdit(custodyEdit{Advertisement: &desc}); err != nil {
+			return false, err
+		}
+	}
+	ordinal := slices.Index(c.Staged, version)
+	if !same || ordinal < 0 {
+		reply.Offers = append(reply.Offers, version)
+		return false, nil
+	}
+	permit.Digest, permit.Ordinal = version.Digest, uint32(ordinal)
+	d.Launch, d.Permit = nil, &permit
+	return true, nil
+}
+
+// Pin only while assembling each chunk. A blocked network writer must
+// leave room for readers of a newly applied generation. Immutable range
+// keys are stable across generations. Refuse a changed description rather
+// than splice two versions after a grant or checkpoint changes.
+func (e *executor) streamLaunch(ctx context.Context, machine, session, ledger string, version contract.LaunchVersion, offset int64, dst io.Writer) error {
+	if offset < 0 || offset > version.Bytes {
+		return launch.ErrInvalid
+	}
+	var desc launchRecord
+	var header []byte
+	key := workerKey(workerLaunch, store.AttemptID(version.Ref))
+	var saved, grant paged.Record
+	err := e.data.Read(ctx, func(v *paged.View) error {
+		data, err := store.PagedData(v, store.Attempts, store.AttemptID(version.Ref))
+		if err != nil {
+			return err
+		}
+		var a store.PagedAttempt
+		if err := readJSON(v, data, &a); err != nil {
+			return err
+		}
+		if a.KeptRef != 0 {
+			if err := restoreAttempt(v, &a, 3); err != nil {
+				return err
+			}
+		}
+		if a.Ref != version.Ref || !a.Live() || !a.Executable() || a.Stop != nil || a.Reported ||
+			a.Machine != machine || a.Session != session || !a.Unsent && a.Ledger != ledger {
+			return contract.ErrStale
+		}
+		grant, err = v.Seek(data)
+		if err != nil {
+			return err
+		}
+		if err := readJSON(v, key, &desc); err != nil {
+			return err
+		}
+		h := &desc.Header
+		want, wire, err := h.Encode()
+		if err != nil || want != version || h.Machine != machine || h.Session != session || h.Ledger != ledger {
+			return contract.ErrStale
+		}
+		header = wire
+		saved, err = v.Seek(key)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	out := launchWriter{dst: dst, skip: offset}
+	if _, err := out.Write(header); err != nil {
+		return err
+	}
+	var buf bytes.Buffer
+	for i, first := range desc.Keys {
+		size := desc.Header.Files[i].Bytes
+		if out.skip >= size {
+			out.skip -= size
+			out.bytes += size
+			continue
+		}
+		start := out.bytes
+		it := fileCursor{key: first}
+		for out.bytes-start < size {
+			buf.Reset()
+			err := e.data.Read(ctx, func(v *paged.View) error {
+				record, err := v.Seek(key)
+				if err != nil || record != saved {
+					return errors.Join(err, contract.ErrStale)
+				}
+				current, err := v.Seek(grant.Key)
+				if err != nil || current != grant {
+					return errors.Join(err, contract.ErrStale)
+				}
+				for buf.Len() < paged.PageSize {
+					if err := it.advance(v); err != nil {
+						return err
+					}
+					if !it.valid {
+						break
+					}
+					if err := launch.WriteFile(&buf, it.file.Name, it.file.Ref); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+			if buf.Len() == 0 || out.bytes-start+int64(buf.Len()) > size {
+				return paged.ErrCorrupt
+			}
+			if _, err := out.Write(buf.Bytes()); err != nil {
+				return err
+			}
+		}
+	}
+	if out.bytes != version.Bytes {
+		return paged.ErrCorrupt
+	}
+	return nil
+}
+
+type launchWriter struct {
+	dst         io.Writer
+	skip, bytes int64
+}
+
+func (w *launchWriter) Write(p []byte) (int, error) {
+	n := min(w.skip, int64(len(p)))
+	w.skip -= n
+	w.bytes += n
+	if int(n) == len(p) {
+		return len(p), nil
+	}
+	written, err := w.dst.Write(p[n:])
+	w.bytes += int64(written)
+	if written != len(p)-int(n) && err == nil {
+		err = io.ErrShortWrite
+	}
+	return int(n) + written, err
+}
+
+func lossBinding(rec *store.Machine) [32]byte {
+	raw, _ := json.Marshal([3]string{rec.ID, rec.Session, rec.Ledger})
+	return sha256.Sum256(raw)
+}
+
+// Check the transport snapshot at selection and once more when enqueueing
+// the verified proposal. enqueue may only hand off to the local owner. No
+// log write, quorum wait or step runs under the contact lock.
+func (q *Queue) admitLoss(id string, row uint64, enqueue func(command.Event) error) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.contactMu.Lock()
+	defer q.contactMu.Unlock()
+	m := q.machines[id]
+	now := q.clock.Now()
+	deadline := q.lossDeadlinesLocked(now)[id].deadline
+	if m == nil || now.Before(deadline) {
+		return command.ErrConflict
+	}
+	b := q.contacts[id]
+	if b.session != m.rec.Session || b.ledger != m.rec.Ledger {
+		return command.ErrConflict
+	}
+	return enqueue(command.Event{Op: command.LoseMachine, Ordinal: row, Revision: b.round, Cutoff: deadline.UnixNano(), Digest: lossBinding(&m.rec)})
+}
+
+func (s *custodyStep) loseMachine(d decision, event command.Event) error {
+	q := d.Queue
+	m := q.machines[s.machine]
+	if m == nil || event.Digest != lossBinding(&m.rec) || event.Cutoff > s.f.Clock {
+		return command.ErrConflict
+	}
+	var receipt decisionReceipt
+	err := readJSON(s.v, workerKey(workerReceipt, checkinPrefix+s.machine), &receipt)
+	if errors.Is(err, paged.ErrMissing) {
+		var legacy store.Receipt
+		if _, err := pagedRow(s.v, "receipts", checkinPrefix+s.machine, &legacy); err != nil {
+			return err
+		}
+		if event.Revision != legacy.Round {
+			return command.ErrConflict
+		}
+	} else if err != nil {
+		return err
+	} else if receipt.Round == nil || receipt.Round.Machine != s.machine || receipt.Round.Round != event.Revision {
+		return command.ErrConflict
+	}
+	earliest := maxTime(q.openedAt, m.lastSeen, time.Time{}).Add(machineLossGrace)
+	if event.Cutoff < earliest.UnixNano() {
+		return command.ErrConflict
+	}
+	sampleKey := workerKey(workerSample, s.machine)
+	var sample placementSample
+	if err := readJSON(s.v, sampleKey, &sample); err != nil && !errors.Is(err, paged.ErrMissing) {
+		return err
+	}
+	if sample.Term != s.f.Term {
+		sample = placementSample{Term: s.f.Term, Report: contract.Checkin{Machine: s.machine, Session: m.rec.Session, Ledger: m.rec.Ledger}}
+	}
+	sample.Lost = true
+	sample.Report.Sample.MemoryStale = true
+	if err := putJSON(s.tx.Batch(), sampleKey, sample); err != nil {
+		return err
+	}
+	return d.change(func(w *txn) error {
+		for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
+			a := q.attempts[id]
+			if a.Machine == s.machine {
+				q.tickGrant(w, a, !m.lost)
+			}
+		}
+		return nil
+	})
+}

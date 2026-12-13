@@ -59,26 +59,29 @@ const (
 	Log
 	Counter
 	Piece
-	Column      // typed SQLite cells in logical source order
-	Lookup      // secondary index entries referencing the indexed cells
-	JobSpec     // shared immutable job specifications by creation sequence
-	Manifest    // ordered shared files and piece overlays
-	Output      // migrated job outputs indexed by name
-	Attempt     // migrated attempts and their retained file dictionaries
-	Declaration // producer output declarations by immutable spec and name
-	Mapping     // ordered consumer source and destination names
-	Dependency  // resolved input references shared by a fan-out
-	Pause       // one immutable reason shared by a pause and its children
-	SharedInput // contents of nested archive listings
-	Shadow      // piece overrides by shared file ordinal
-	Family      // terminal piece versions used to render a parent failure
-	Name        // variable-size dictionary keys
-	Source      // immutable mapping sources
-	Delivery    // projected delivery metadata
-	Receiver    // raw and JSON-escaped name by receiver row
-	Fragment    // immutable segments for derived columns
-	Target      // immutable completion target
-	Work        // private traversal indexes removed before sealing
+	Column         // typed SQLite cells in logical source order
+	Lookup         // secondary index entries referencing the indexed cells
+	JobSpec        // shared immutable job specifications by creation sequence
+	Manifest       // ordered shared files and piece overlays
+	Output         // migrated job outputs indexed by name
+	Attempt        // migrated attempts and their retained file dictionaries
+	Declaration    // producer output declarations by immutable spec and name
+	Mapping        // ordered consumer source and destination names
+	Dependency     // resolved input references shared by a fan-out
+	Pause          // one immutable reason shared by a pause and its children
+	SharedInput    // contents of nested archive listings
+	Shadow         // piece overrides by shared file ordinal
+	Family         // terminal piece versions used to render a parent failure
+	Name           // variable-size dictionary keys
+	Source         // immutable mapping sources
+	Delivery       // projected delivery metadata
+	Receiver       // raw and JSON-escaped name by receiver row
+	Fragment       // immutable segments for derived columns
+	Target         // immutable completion target
+	Work           // private traversal indexes removed before sealing
+	Worker         // worker round, retirement, sample and stream indexes
+	LaunchFiles    // length and digest of each immutable launch file range
+	RetiredSession // indexed worker session ancestry
 )
 
 type Key struct {
@@ -563,7 +566,7 @@ func (b *Batch) same(id, candidate, size int64) (bool, error) {
 }
 
 func valid(k Key, attr int64) bool {
-	if k.Space < Configuration || k.Space > Work {
+	if k.Space < Configuration || k.Space > RetiredSession {
 		return false
 	}
 	if k.Space == Log {

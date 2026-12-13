@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"testing"
 
 	"mycelium/v7/contract"
+	manifest "mycelium/v7/internal/launch"
 )
 
 func tarGz(t *testing.T, files map[string]string) []byte {
@@ -203,6 +205,55 @@ func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 		t.Fatalf("collected %v %v", out, err)
 	}
 
+	t.Run("pinned overrides and dependencies", func(t *testing.T) {
+		desc := manifest.Header{Launch: contract.Launch{Ref: contract.AttemptRef{Job: "job", Attempt: 1}}}
+		var records bytes.Buffer
+		add := func(group int, name string, ref contract.FileRef) {
+			if err := desc.Files[group].Add(int64(len(name)), sha256.Sum256([]byte(name)), ref); err != nil {
+				t.Fatal(err)
+			}
+			if err := manifest.WriteFile(&records, name, ref); err != nil {
+				t.Fatal(err)
+			}
+		}
+		add(manifest.Shared, contract.SourceBundle, *launch.Source)
+		add(manifest.Shared, "cfg.json", launch.Inputs["cfg.json"])
+		add(manifest.Shared, "data/in.csv", launch.Inputs["data/in.csv"])
+		add(manifest.Overlay, "cfg.json", put([]byte("piece")))
+		add(manifest.Overlay, "data/in.csv", put([]byte("shadow")))
+		add(manifest.Dependency, "data/in.csv", put([]byte("dependency")))
+		version, header, err := desc.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(t.TempDir(), "pin")
+		data := append(header, records.Bytes()...)
+		writeFile(t, file, data)
+		l := desc.Launch
+		l.Pin, l.InputFile = &version, file
+		dir := t.TempDir()
+		if _, err := s.Stage(ctx, l, dir); err != nil {
+			t.Fatal(err)
+		}
+		for name, want := range map[string]string{"cfg.json": "piece", "train.py": "print", "data/in.csv": "dependency"} {
+			if raw, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(raw) != want {
+				t.Fatalf("stage %s: %q %v", name, raw, err)
+			}
+		}
+		writeFile(t, filepath.Join(dir, "data/out.csv"), []byte("result"))
+		if got, err := Collect(dir, map[string]string{"data/": ""}); err != nil || len(got) != 1 || got[0] != "data/out.csv" {
+			t.Fatalf("inputs escaped into outputs: %v %v", got, err)
+		}
+		data[len(data)-2] ^= 1
+		writeFile(t, file, data)
+		dir = t.TempDir()
+		if _, err := s.Stage(ctx, l, dir); err == nil {
+			t.Fatal("accepted corrupted launch pin")
+		}
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+			t.Fatal("wrote work files before verification")
+		}
+	})
 	expired := contract.Launch{Inputs: contract.FileManifest{"x": refOf([]byte("never stored"))}}
 	if cause := causeCode(t, func() error { _, err := s.Stage(ctx, expired, t.TempDir()); return err }()); cause.Class != "not_found" {
 		t.Fatalf("missing upload: %+v", cause)

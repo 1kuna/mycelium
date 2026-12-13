@@ -43,6 +43,7 @@ type decisionReceipt struct {
 	command.Receipt
 	ID     []byte
 	Result json.RawMessage
+	Round  *roundFence `json:",omitempty"`
 }
 
 const (
@@ -106,7 +107,29 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	id := data.retryID()
 	key := receiptKey(in, id, base.Sequence+1)
 	var prior decisionReceipt
-	if in.Epoch != 0 {
+	var round *roundFence
+	if in.Op == command.Checkin || in.Op == command.Complete {
+		if in.Epoch != 0 {
+			return nil, nil, command.ErrFormat
+		}
+		var err error
+		id, round, err = workerSelector(in.Op, data.raw)
+		if err != nil {
+			return nil, nil, err
+		}
+		key = workerKey(workerReceipt, string(id))
+		err = e.data.Read(ctx, func(v *paged.View) error {
+			if v.Root() != base {
+				return paged.ErrBase
+			}
+			var err error
+			prior, err = workerPrior(v, key, id, round)
+			return err
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+	} else if in.Epoch != 0 {
 		err := e.data.Read(ctx, func(v *paged.View) error {
 			if v.Root() != base {
 				return paged.ErrBase
@@ -176,7 +199,7 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	binary.Write(h, binary.BigEndian, choices)
 	next := paged.Position{Index: f.Index, Term: f.Term, Sequence: base.Sequence + 1}
 	binding := paged.Binding{Base: base, Next: next, Command: [32]byte(h.Sum(nil))}
-	receipt := decisionReceipt{Receipt: command.Receipt{Canonicalizer: version, Semantic: a.semantic, Sequence: next.Sequence}, ID: id}
+	receipt := decisionReceipt{Receipt: command.Receipt{Canonicalizer: version, Semantic: a.semantic, Sequence: next.Sequence}, ID: id, Round: round}
 	keep = true
 	return &execution{owner: e, input: in, binding: binding, facts: f, request: a, receipt: receipt, key: key, replaying: replay}, nil, nil
 }

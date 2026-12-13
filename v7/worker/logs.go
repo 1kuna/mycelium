@@ -31,6 +31,7 @@ type spool struct {
 
 	send sync.Mutex // one sender at a time, so chunks arrive in order
 	sent int64      // guarded by send
+	base int64      // bytes of private output excluded from the stream
 }
 
 func openSpool(root string) (*spool, error) {
@@ -68,7 +69,8 @@ func openAttemptSpool(rec record) (*spool, error) {
 	if rec.Custody == nil {
 		preparationEnd = s.size
 	}
-	s.sent = max(s.sent, min(preparationEnd, s.size))
+	s.base = min(preparationEnd, s.size)
+	s.sent = max(s.sent, s.base)
 	return s, nil
 }
 
@@ -125,13 +127,11 @@ func (s *spool) next() ([]byte, error) {
 	return buf, nil
 }
 
-// advance records n more bytes as delivered. The queue has them, so the
-// offset moves whatever happens on disk. The file beside the spool only
-// lets a restarted worker carry on from there; a failed write (scratch
-// full) is retried by the next advance, which writes the whole offset, and
-// at worst a restart sends some lines twice. Caller holds s.send.
-func (s *spool) advance(n int) {
-	s.sent += int64(n)
+// The durable server cursor corrects a local offset after a lost reply or
+// an interrupted local write. A retry always rereads the spool at that byte.
+// Caller holds s.send.
+func (s *spool) recordCursor(offset int64) {
+	s.sent = offset
 	if err := writeAtomic(s.sentPath, []byte(strconv.FormatInt(s.sent, 10))); err != nil {
 		log.Printf("worker: log spool: sent offset: %v", err)
 	}
@@ -148,12 +148,27 @@ func (w *worker) flushAttempt(ctx context.Context, a *attempt, all bool) error {
 		if err != nil || len(chunk) == 0 {
 			return err
 		}
-		batch := contract.LogBatch{Machine: w.cfg.Node.Host, Session: w.session,
-			Chunks: []contract.LogChunk{{Ref: a.ref, Text: string(chunk)}}}
-		if err := w.cfg.API.AppendLogs(ctx, batch); err != nil {
-			return err
+		entry := contract.LogChunk{Ref: a.ref}
+		if w.cfg.Cluster != "" {
+			chunk = chunk[:min(len(chunk), contract.LogSpanLimit)]
+			entry.Span = &contract.LogSpan{Stream: "combined", Offset: s.sent - s.base, Count: int64(len(chunk)), Data: chunk}
+		} else {
+			entry.Text = string(chunk)
 		}
-		s.advance(len(chunk))
+		batch := contract.LogBatch{Machine: w.cfg.Node.Host, Session: w.session, Chunks: []contract.LogChunk{entry}}
+		next := s.sent + int64(len(chunk))
+		if err := w.cfg.API.AppendLogs(ctx, batch); err != nil {
+			var refusal *contract.APIError
+			if entry.Span == nil || !errors.As(err, &refusal) || refusal.Code != contract.LogCursorConflict || refusal.LogOffset == nil {
+				return err
+			}
+			cursor := *refusal.LogOffset
+			if cursor < 0 || cursor > s.length()-s.base || cursor == entry.Span.Offset {
+				return errors.New("log spool: invalid server offset")
+			}
+			next = s.base + cursor
+		}
+		s.recordCursor(next)
 		if !all {
 			return nil
 		}

@@ -674,7 +674,7 @@ func (q queueView) logs(id string, after int64) ([]contract.Log, error) {
 			if err := unmarshal(data, &row); err != nil {
 				return err
 			}
-			out = append(out, contract.Log{Seq: atoi64(n), Attempt: row.Attempt, Text: row.Text})
+			out = append(out, contract.Log{Seq: atoi64(n), Attempt: row.Attempt, Text: row.Contents()})
 			return nil
 		})
 	})

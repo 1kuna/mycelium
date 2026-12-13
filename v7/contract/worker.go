@@ -2,6 +2,10 @@ package contract
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"time"
 )
@@ -20,10 +24,23 @@ const (
 const (
 	WorkerProtocolHeader = "X-Myce-Worker-Protocol"
 	WorkerProtocol       = "v7"
+	ControlBytes         = 64 << 10
+	// Reserve space in both directions for the transport and binding.
+	ControlFraming = 4 << 10
+	// Auxiliary structured reports have their own decoder budget. Launch
+	// files use the streaming manifest format and do not count toward it.
+	WorkerEvidenceLimit = 2 << 20
 )
 
 // Checkin is POST /api/workers/checkin, sent every Period and on any change.
 type Checkin struct {
+	Evidence     *WorkerVersion  `json:"evidence,omitempty"`
+	Incomplete   bool            `json:"incomplete,omitempty"`
+	ControlBytes int             `json:"control_bytes,omitempty"`
+	Staged       []LaunchVersion `json:"staged,omitempty"`
+	// Frozen holds the original round across a worker upgrade. Transport adds
+	// the retry flag without interpreting any of the inventory fields again.
+	Frozen          json.RawMessage `json:"-"`
 	Round           uint64          `json:"round,omitempty"`            // replicated queue, increasing within this session
 	Retry           bool            `json:"retry,omitempty"`            // retransmission of the same round, capacity is stale
 	Machine         string          `json:"machine"`                    // stable host ID
@@ -48,6 +65,71 @@ type Checkin struct {
 	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`        // active and failed builds by recipe key
 	PreparationLog     *PreparationLog                   `json:"preparation_log,omitempty"`     // private to the receipt's job logs, never a planner input
 	BuildStaging       map[string]uint64                 `json:"build_staging"`                 // isolated build sizes by needed key; absent on older workers
+}
+
+// CheckinWire preserves the frozen JSON object, including fields which
+// changed between the worker that sent it and the one resolving its receipt.
+func (c Checkin) CheckinWire() ([]byte, error) {
+	if len(c.Frozen) == 0 {
+		return json.Marshal(c)
+	}
+	body := c.Frozen
+	if !c.Retry {
+		return body, nil
+	}
+	if len(body) < 3 || body[0] != '{' || body[len(body)-1] != '}' {
+		return nil, errors.New("worker: malformed frozen inventory")
+	}
+	result := make([]byte, 0, len(body)+len(`,"retry":true`))
+	result = append(result, body[:len(body)-1]...)
+	return append(result, `,"retry":true}`...), nil
+}
+
+// WorkerVersion binds a separately transferred object by content.
+type WorkerVersion struct {
+	Digest string `json:"digest"`
+	Bytes  int64  `json:"bytes"`
+}
+
+func VersionOf(data []byte) WorkerVersion {
+	digest := sha256.Sum256(data)
+	return WorkerVersion{Digest: hex.EncodeToString(digest[:]), Bytes: int64(len(data))}
+}
+
+// WorkerEvidence deliberately has neither a round nor a sample. The queue
+// can use it only through a check-in from the same machine and ledger.
+type WorkerEvidence struct {
+	Machine        string                            `json:"machine"`
+	Session        string                            `json:"session"`
+	Ledger         string                            `json:"ledger"`
+	Inventory      *Inventory                        `json:"inventory,omitempty"`
+	Ready          []string                          `json:"ready,omitempty"`
+	Cached         []string                          `json:"cached,omitempty"`
+	Attempts       []AttemptReport                   `json:"attempts"`
+	LegacyReleases []LegacyRelease                   `json:"legacy_releases,omitempty"`
+	Environments   map[string]EnvironmentPreparation `json:"environments,omitempty"`
+	PreparationLog *PreparationLog                   `json:"preparation_log,omitempty"`
+	BuildStaging   map[string]uint64                 `json:"build_staging"`
+}
+
+// DetachEvidence leaves all current resource readings on the heartbeat.
+func (c *Checkin) DetachEvidence() WorkerEvidence {
+	bulk := WorkerEvidence{Machine: c.Machine, Session: c.Session, Ledger: c.Ledger,
+		Inventory: c.Inventory, Ready: c.Ready, Cached: c.Cached, Attempts: c.Attempts,
+		LegacyReleases: c.LegacyReleases, Environments: c.Environments, PreparationLog: c.PreparationLog, BuildStaging: c.BuildStaging}
+	c.Inventory, c.Ready, c.Cached, c.Attempts, c.LegacyReleases = nil, nil, nil, nil, nil
+	c.Environments, c.PreparationLog, c.BuildStaging = nil, nil, nil
+	return bulk
+}
+
+func (c *Checkin) AttachEvidence(b WorkerEvidence) error {
+	if c.Machine != b.Machine || c.Session != b.Session || c.Ledger != b.Ledger || c.Inventory != nil || c.Ready != nil ||
+		c.Cached != nil || c.Attempts != nil || c.LegacyReleases != nil || c.Environments != nil || c.PreparationLog != nil || c.BuildStaging != nil {
+		return errors.New("worker: conflicting evidence")
+	}
+	c.Inventory, c.Ready, c.Cached, c.Attempts, c.LegacyReleases = b.Inventory, b.Ready, b.Cached, b.Attempts, b.LegacyReleases
+	c.Environments, c.PreparationLog, c.BuildStaging = b.Environments, b.PreparationLog, b.BuildStaging
+	return nil
 }
 
 // LegacyRelease identifies an exact historical grant and its original
@@ -141,16 +223,44 @@ type DeletionReceipt struct {
 	Verified             bool             `json:"verified"`
 }
 
+// TerminalGeneration binds a fenced cluster to the verified standalone
+// export. A sealed generation retains the final term and round fences.
+type TerminalGeneration struct {
+	Cluster    string   `json:"cluster"`
+	Term       uint64   `json:"term"`
+	Index      uint64   `json:"index"`
+	Sequence   uint64   `json:"sequence"`
+	Root       [32]byte `json:"root"`
+	Generation string   `json:"generation"`
+}
+
+type TerminalSeal struct {
+	TerminalGeneration
+	Signature []byte `json:"signature"`
+}
+
+func (g TerminalGeneration) SigningBytes() []byte {
+	data, _ := json.Marshal(g)
+	return append([]byte("mycelium/terminal-generation/v1\x00"), data...)
+}
+
+func (s TerminalSeal) Valid(key ed25519.PublicKey, cluster string, highest uint64) bool {
+	return len(key) == ed25519.PublicKeySize && s.Cluster == cluster && s.Cluster != "" &&
+		s.Index != 0 && s.Term != 0 && s.Term >= highest && s.Generation != "" && s.Root != [32]byte{} &&
+		ed25519.Verify(key, s.SigningBytes(), s.Signature)
+}
+
 // CheckinBinding identifies the outstanding inventory a replicated reply
 // belongs to. A replay acknowledges reconciliation without issuing actions.
 type CheckinBinding struct {
-	Cluster  string `json:"cluster"`
-	Term     uint64 `json:"term"`
-	Machine  string `json:"machine"`
-	Ledger   string `json:"ledger"`
-	Session  string `json:"session"`
-	Round    uint64 `json:"round"`
-	Replayed bool   `json:"replayed,omitempty"`
+	Generation string `json:"generation,omitempty"`
+	Cluster    string `json:"cluster"`
+	Term       uint64 `json:"term"`
+	Machine    string `json:"machine"`
+	Ledger     string `json:"ledger"`
+	Session    string `json:"session"`
+	Round      uint64 `json:"round"`
+	Replayed   bool   `json:"replayed,omitempty"`
 }
 
 // PreparationLimits bounds one background builder on a shared host.
@@ -162,6 +272,9 @@ type PreparationLimits struct {
 
 // CheckinReply carries directives. Directives are idempotent by Ref.
 type CheckinReply struct {
+	Details       *WorkerVersion    `json:"details,omitempty"`
+	Offers        []LaunchVersion   `json:"offers,omitempty"`
+	Seal          *TerminalSeal     `json:"seal,omitempty"`
 	Binding       *CheckinBinding   `json:"binding,omitempty"`
 	ReleaseAcks   []AttemptRef      `json:"release_acks,omitempty"`   // exact releases committed by the queue
 	CustodyProofs bool              `json:"custody_proofs,omitempty"` // supports LiveTree and release receipts
@@ -181,6 +294,23 @@ type CheckinReply struct {
 	PrepareID     string             `json:"prepare_id,omitempty"`   // durable request which the worker echoes
 	PrepareLogs   bool               `json:"prepare_logs,omitempty"` // a job on this receipt accepts logs
 	Recipe        *EnvironmentRecipe `json:"recipe,omitempty"`       // omitted when the worker already holds PrepareKey
+}
+
+// WorkerDetails can be fetched ahead of the next check-in. A start,
+// stop, release or preparation order always comes from a bound reply.
+type WorkerDetails struct {
+	Machine  string             `json:"machine"`
+	Session  string             `json:"session"`
+	Ledger   string             `json:"ledger"`
+	Needed   map[string]string  `json:"needed,omitempty"`
+	DiskNeed map[string]uint64  `json:"disk_need,omitempty"`
+	Tools    []string           `json:"tools,omitempty"`
+	Recipe   *EnvironmentRecipe `json:"recipe,omitempty"`
+}
+
+func (r CheckinReply) FitsControl() bool {
+	raw, err := json.Marshal(r)
+	return err == nil && len(raw)+ControlFraming <= ControlBytes
 }
 
 // PreparationLog travels separately because EnvironmentPreparation also
@@ -339,6 +469,7 @@ const (
 )
 
 type Directive struct {
+	Permit         *LaunchPermit   `json:"permit,omitempty"`
 	Ref            AttemptRef      `json:"ref"`
 	Action         DirectiveAction `json:"action"`
 	FallbackAction DirectiveAction `json:"fallback_action,omitempty"` // stop when Action is unsupported
@@ -356,9 +487,30 @@ type PlanSample struct {
 	Sequence uint64 `json:"sequence"`
 }
 
+// LaunchVersion identifies verified launch metadata. The digest commits
+// to its header and the ordered file ranges named in that header.
+type LaunchVersion struct {
+	Ref    AttemptRef `json:"ref"`
+	Digest string     `json:"digest"`
+	Bytes  int64      `json:"bytes"`
+}
+
+// LaunchPermit is meaningful only inside the bound, fresh round. Its
+// ordinal selects a version in that round's frozen staged inventory.
+type LaunchPermit struct {
+	Ordinal      uint32        `json:"ordinal"`
+	Digest       string        `json:"digest"`
+	PlannedOn    PlanSample    `json:"planned_on"`
+	StartBy      *time.Time    `json:"start_by,omitempty"`
+	Interruption time.Duration `json:"interruption"`
+}
+
 // Launch is everything a worker needs to run one exact attempt.
 type Launch struct {
-	InteractiveReserveGB uint64 `json:"interactive_reserve_gb,omitempty"` // positive on queue-profiled hosts
+	// Local to the worker. Only a verified pin can supply file paths.
+	InputFile            string         `json:"-"`
+	Pin                  *LaunchVersion `json:"-"`
+	InteractiveReserveGB uint64         `json:"interactive_reserve_gb,omitempty"` // positive on queue-profiled hosts
 
 	PlannedOn        PlanSample               `json:"planned_on,omitzero"`
 	Ref              AttemptRef               `json:"ref"`
@@ -460,8 +612,23 @@ type LogBatch struct {
 
 type LogChunk struct {
 	Ref  AttemptRef `json:"ref"`
-	Text string     `json:"text"`
+	Text string     `json:"text,omitempty"`
+	Span *LogSpan   `json:"span,omitempty"`
 }
+
+// LogSpan addresses original worker bytes before conversion to display text.
+// The combined stream starts after any private preparation output.
+type LogSpan struct {
+	Stream string `json:"stream"`
+	Offset int64  `json:"offset"`
+	Count  int64  `json:"count"`
+	Data   []byte `json:"data"`
+}
+
+const LogCursorConflict = "log_cursor_conflict"
+
+// Allow for worst-case JSON escaping in the retained log row.
+const LogSpanLimit = 256 << 10
 
 // SleepNotice is POST /api/workers/sleep: macOS announced sleep. The queue
 // treats the machine's attempts as lost now and resumes them elsewhere from

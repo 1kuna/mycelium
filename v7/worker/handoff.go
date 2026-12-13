@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,21 +14,27 @@ import (
 	"mycelium/v7/localfs"
 )
 
-// The check-in loop owns one outstanding round. Only the first round
-// crosses a restart. Once its session is confirmed a successor can name
-// that session directly, regardless of later replies lost in transit.
+// Resolve an interrupted round under the original session before a
+// successor can supersede its inventory or claim its running attempts.
 type workerRounds struct {
 	number     uint64
 	highest    uint64
-	confirmed  uint64
+	seal       *contract.TerminalSeal
+	switching  bool
 	pending    *contract.Checkin
 	freshUntil time.Time
+	publishing chan contract.WorkerVersion
+	published  contract.WorkerVersion
+	evidence   contract.WorkerEvidence
+	details    workerDetails
+	fetching   chan workerDetails
 }
 
 type handoff struct {
 	Cluster, Machine, Ledger, Session string
 	Term                              uint64
-	Pending                           *contract.Checkin `json:",omitempty"`
+	Pending                           json.RawMessage        `json:",omitempty"`
+	Seal                              *contract.TerminalSeal `json:",omitempty"`
 }
 
 func (w *worker) handoffPath() string {
@@ -49,26 +56,63 @@ func (w *worker) loadHandoff() (string, error) {
 	if h.Cluster != w.cfg.Cluster || h.Machine != w.cfg.Node.Host || h.Ledger == "" || h.Ledger != w.ledger || h.Session == "" {
 		return "", errors.New("worker: handoff does not match cluster, machine or custody ledger")
 	}
-	if c := h.Pending; c != nil {
-		if c.Machine != h.Machine || c.Ledger != h.Ledger || c.Session != h.Session || c.Round != 1 || c.Inventory == nil || !c.LedgerComplete {
+	if h.Seal != nil && (h.Seal.Term != h.Term || !h.Seal.Valid(w.cfg.SealKey, h.Cluster, h.Term)) {
+		return "", errors.New("worker: invalid persisted terminal seal")
+	}
+	var pending *contract.Checkin
+	if len(h.Pending) != 0 {
+		c := new(contract.Checkin)
+		if err := json.Unmarshal(h.Pending, c); err != nil {
+			return "", err
+		}
+		c.Frozen = h.Pending
+		pending = c
+		if c.Machine != h.Machine || c.Ledger != h.Ledger || c.Session != h.Session || c.Round == 0 || c.Retry ||
+			c.Round == 1 && c.Inventory == nil && c.Evidence == nil && !c.Incomplete || c.Round > 1 && h.Term == 0 || !c.LedgerComplete && !c.Incomplete {
 			return "", errors.New("worker: invalid pending handoff")
 		}
 	} else if h.Term == 0 {
 		return "", errors.New("worker: unconfirmed handoff")
 	}
-	w.rounds = workerRounds{highest: h.Term, confirmed: h.Term, pending: h.Pending}
+	w.rounds = workerRounds{highest: h.Term, seal: h.Seal, pending: pending}
 	return h.Session, nil
 }
 
 func (w *worker) saveHandoff(session string, pending *contract.Checkin) error {
+	var inventory json.RawMessage
+	if pending != nil {
+		inventory = pending.Frozen
+		if len(inventory) == 0 {
+			return errors.New("worker: missing frozen inventory")
+		}
+	}
 	data, err := json.Marshal(handoff{
 		Cluster: w.cfg.Cluster, Machine: w.cfg.Node.Host, Ledger: w.ledger,
-		Session: session, Term: w.rounds.highest, Pending: pending,
+		Session: session, Term: w.rounds.highest, Pending: inventory, Seal: w.rounds.seal,
 	})
 	if err != nil {
 		return err
 	}
 	return replaceFile(w.handoffPath(), data, w.syncFile)
+}
+
+// The switch and the exact inventory still owed a receipt must survive as
+// one record. A sync error also fences cluster replies in this process.
+func (w *worker) acceptSeal(seal contract.TerminalSeal) error {
+	if w.rounds.seal != nil || w.rounds.pending == nil || !seal.Valid(w.cfg.SealKey, w.cfg.Cluster, w.rounds.highest) {
+		return errors.New("worker: invalid terminal seal")
+	}
+	w.rounds.highest, w.rounds.seal, w.rounds.switching = seal.Term, &seal, true
+	return w.persistSwitch()
+}
+
+func (w *worker) persistSwitch() error {
+	pending := w.rounds.pending
+	if err := w.saveHandoff(pending.Session, pending); err != nil {
+		return err
+	}
+	w.rounds.switching = false
+	return nil
 }
 
 func (w *worker) initLedger(dir string) (string, error) {
@@ -103,6 +147,11 @@ func (w *worker) nextCheckin(ctx context.Context) (contract.Checkin, error) {
 			return contract.Checkin{}, errors.New("worker: custody ledger unavailable")
 		}
 	}
+	if w.rounds.switching {
+		if err := w.persistSwitch(); err != nil {
+			return contract.Checkin{}, err
+		}
+	}
 	if w.rounds.pending != nil {
 		retry := *w.rounds.pending
 		retry.Retry = true
@@ -116,9 +165,13 @@ func (w *worker) nextCheckin(ctx context.Context) (contract.Checkin, error) {
 	if w.cfg.Cluster == "" {
 		return c, nil
 	}
+	if w.cfg.FetchLaunch != nil {
+		c.ControlBytes = contract.ControlBytes
+		c.Staged = w.stagedVersions()
+	}
 	c.Round = w.rounds.number + 1
 	// Freeze nested sample and attempt data for a byte-identical retry.
-	data, err := json.Marshal(c)
+	data, err := w.freezeInventory(&c)
 	if err != nil {
 		return contract.Checkin{}, err
 	}
@@ -127,26 +180,89 @@ func (w *worker) nextCheckin(ctx context.Context) (contract.Checkin, error) {
 		return contract.Checkin{}, err
 	}
 	frozen.PreparationLog = c.PreparationLog // immutable, acknowledged by pointer
-	if !w.saved {
-		if err := w.saveHandoff(c.Session, &frozen); err != nil {
-			return contract.Checkin{}, err
-		}
+	frozen.Frozen = data
+	if err := w.saveHandoff(c.Session, &frozen); err != nil {
+		return contract.Checkin{}, err
 	}
 	w.rounds.pending = &frozen
 	w.rounds.number = c.Round
 	if !c.Sample.MemoryStale && w.clock.Now().After(w.rounds.freshUntil) {
 		// The first intent write itself can outlast the capacity sample.
-		frozen.Retry = true
+		c = frozen
+		c.Retry = true
+		return c, nil
 	}
 	return frozen, nil
 }
 
+// Publish the bulky evidence independently. A change during transfer
+// invalidates the old version, even if it was committed successfully.
+// Every round still takes a new resource sample.
+func (w *worker) freezeInventory(c *contract.Checkin) ([]byte, error) {
+	const budget = contract.ControlBytes - contract.ControlFraming - len(`,"retry":true`)
+	raw, err := json.Marshal(c)
+	if err != nil || len(raw) <= budget {
+		return raw, err
+	}
+	if w.cfg.PublishEvidence == nil {
+		return nil, errors.New("worker: queue lacks inventory transfer")
+	}
+	bulk := c.DetachEvidence()
+	body, err := json.Marshal(bulk)
+	if err != nil {
+		return nil, err
+	}
+	version := contract.VersionOf(body)
+	rounds := &w.rounds
+	select {
+	case rounds.published = <-rounds.publishing:
+		rounds.publishing = nil
+	default:
+	}
+	if rounds.published == version {
+		c.Evidence = &version
+		rounds.evidence = bulk
+	} else {
+		c.Incomplete, c.LedgerComplete, c.Sample.MemoryStale = true, false, true
+		c.Staged = nil
+		if rounds.publishing == nil {
+			done := make(chan contract.WorkerVersion, 1)
+			rounds.publishing = done
+			w.wg.Go(func() {
+				saved, err := w.cfg.PublishEvidence(w.ctx, body)
+				if err != nil || saved != version {
+					saved = contract.WorkerVersion{}
+				}
+				done <- saved
+				w.poke()
+			})
+		}
+	}
+	raw, err = json.Marshal(c)
+	if len(raw) > budget {
+		return nil, errors.New("worker: control sample exceeds negotiated size")
+	}
+	return raw, err
+}
+
 // Confirm the successor before exposing any directives. If a previous
-// process died mid-handoff, resolve its exact first round (committed or
+// process died mid-handoff, resolve its exact last round (committed or
 // not) and take a fresh inventory under this process's own session.
 func (w *worker) confirmRound(c contract.Checkin, reply contract.CheckinReply) error {
+	pending := w.rounds.pending
+	if pending == nil || pending.Round != c.Round || pending.Machine != c.Machine ||
+		pending.Session != c.Session || pending.Ledger != c.Ledger || !bytes.Equal(pending.Frozen, c.Frozen) {
+		return errors.New("worker: reply for a superseded check-in")
+	}
 	b := reply.Binding
-	if b == nil || b.Cluster != w.cfg.Cluster || b.Machine != c.Machine || b.Ledger != c.Ledger ||
+	var generation string
+	if seal := w.rounds.seal; seal != nil {
+		generation = seal.Generation
+		if b == nil || b.Term != seal.Term {
+			return errors.New("worker: wrong sealed term")
+		}
+	}
+	if b == nil || b.Generation != generation || b.Cluster != w.cfg.Cluster || b.Machine != c.Machine || b.Ledger != c.Ledger ||
 		b.Session != c.Session || b.Round != c.Round || b.Term == 0 || b.Term < w.rounds.highest || !reply.CustodyProofs {
 		return errors.New("worker: invalid replicated check-in reply")
 	}
@@ -155,13 +271,55 @@ func (w *worker) confirmRound(c contract.Checkin, reply contract.CheckinReply) e
 		w.setLaunchReady(false)
 		return errors.New("worker: custody ledger changed during check-in")
 	}
-	if !w.saved || b.Term != w.rounds.confirmed {
-		if err := w.saveHandoff(c.Session, nil); err != nil {
-			return err
-		}
-		w.rounds.confirmed = b.Term
+	if err := w.saveHandoff(c.Session, nil); err != nil {
+		return err
 	}
 	w.rounds.pending = nil
 	w.saved = c.Session == w.session
 	return nil
+}
+
+type workerDetails struct {
+	version contract.WorkerVersion
+	data    contract.WorkerDetails
+}
+
+func (w *worker) resolveDetails(reply *contract.CheckinReply) bool {
+	if reply.Details == nil {
+		return true
+	}
+	version := *reply.Details
+	if w.cfg.FetchDetails == nil || version.Bytes <= 0 || version.Bytes > contract.WorkerEvidenceLimit {
+		return false
+	}
+	r := &w.rounds
+	select {
+	case r.details = <-r.fetching:
+		r.fetching = nil
+	default:
+	}
+	if r.details.version == version {
+		d := r.details.data
+		if d.Machine != w.cfg.Node.Host || d.Session != w.session || d.Ledger != w.ledger {
+			return false
+		}
+		reply.Needed, reply.DiskNeed, reply.Tools, reply.Recipe = d.Needed, d.DiskNeed, d.Tools, d.Recipe
+		return true
+	}
+	if r.fetching == nil {
+		done := make(chan workerDetails, 1)
+		r.fetching = done
+		w.wg.Go(func() {
+			var data bytes.Buffer
+			var d workerDetails
+			dst := limitedWriter{dst: &data, left: version.Bytes}
+			if err := w.cfg.FetchDetails(w.ctx, version, &dst); err == nil && contract.VersionOf(data.Bytes()) == version &&
+				json.Unmarshal(data.Bytes(), &d.data) == nil {
+				d.version = version
+			}
+			done <- d
+			w.poke()
+		})
+	}
+	return false
 }

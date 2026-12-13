@@ -3,6 +3,8 @@ package core
 import (
 	"context"
 	"log"
+	"maps"
+	"slices"
 	"time"
 
 	"mycelium/v7/contract"
@@ -59,9 +61,14 @@ type machineLoss struct {
 // lossDeadlines takes one transport snapshot. A majority outage gets one
 // extra recovery window, for both expiry and an unrelated session's bind.
 func (q *Queue) lossDeadlines(now time.Time) map[string]machineLoss {
+	q.contactMu.Lock()
+	defer q.contactMu.Unlock()
+	return q.lossDeadlinesLocked(now)
+}
+
+func (q *Queue) lossDeadlinesLocked(now time.Time) map[string]machineLoss {
 	deadlines := make(map[string]machineLoss, len(q.machines))
 	past := 0
-	q.contactMu.Lock()
 	for id, m := range q.machines {
 		arrived := q.contacts[id].arrived
 		deadline := maxTime(q.openedAt, m.lastSeen, arrived).Add(machineLossGrace)
@@ -70,7 +77,6 @@ func (q *Queue) lossDeadlines(now time.Time) map[string]machineLoss {
 			past++
 		}
 	}
-	q.contactMu.Unlock()
 	if len(deadlines) >= 2 && 2*past > len(deadlines) {
 		for id, l := range deadlines {
 			if !now.Before(l.deadline) {
@@ -94,14 +100,20 @@ func (q *Queue) tickMachines(w *txn) []machineLoss {
 			delete(deadlines, id)
 		}
 	}
-	for id, a := range q.attempts {
-		if _, silent := deadlines[a.Machine]; silent && a.Executable() {
-			q.expireGrant(w, w.attempt(id))
-		} else {
-			q.settleOverdueExpiry(w, a)
-		}
+	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
+		a := q.attempts[id]
+		_, silent := deadlines[a.Machine]
+		q.tickGrant(w, a, silent)
 	}
 	return lost
+}
+
+func (q *Queue) tickGrant(w *txn, a *store.Attempt, silent bool) {
+	if silent && a.Executable() {
+		q.expireGrant(w, w.attempt(store.AttemptID(a.Ref)))
+		return
+	}
+	q.settleOverdueExpiry(w, a)
 }
 
 func maxTime(a, b, c time.Time) time.Time {

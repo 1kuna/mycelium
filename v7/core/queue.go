@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -130,6 +131,10 @@ func newQueue(cfg Config) (*Queue, error) {
 	if cfg.FileRetention < 0 {
 		cfg.FileRetention = DefaultFileRetention
 	}
+	return queueImage(cfg), nil
+}
+
+func queueImage(cfg Config) *Queue {
 	return &Queue{
 		cfg: cfg, clock: cfg.Clock,
 		jobs: map[string]*store.Job{}, variants: map[string][]contract.Variant{}, pieces: map[string]accepted{}, specRefusals: map[string]*contract.APIError{},
@@ -137,7 +142,7 @@ func newQueue(cfg Config) (*Queue, error) {
 		exts: map[string]contract.Extension{}, latestExt: map[string]string{}, extensionUse: map[string]time.Time{}, usage: map[string]store.Use{},
 		condemned: map[string]bool{}, fence: map[string]uint64{},
 		subs: map[*subscriber]bool{}, contacts: map[string]machineContact{},
-	}, nil
+	}
 }
 
 // Open opens the queue database, creating it in an empty state root.
@@ -443,6 +448,7 @@ type txn struct {
 	pieces          map[string]accepted   // parent -> its succeeded pieces after this write
 	notes           map[string]string     // job -> ledger reason for this write
 	rows            map[string]*store.Job // finished rows read for this write before q.mu (read-only)
+	custody         *custodyEffects       // detached, paged transaction
 	preparing       *store.Tx             // leader's rollback-only transaction
 	lookupErr       error
 	checkinSampleAt time.Time // incoming sample, still unpublished during reconciliation
@@ -483,6 +489,10 @@ func (q *Queue) tx(fn func(w *txn) error) error {
 	return nil
 }
 
+func (w *txn) replicated() bool {
+	return w.preparing != nil || w.custody != nil
+}
+
 // job returns the writable copy of a job, loading a terminal one from the
 // database; nil when unknown.
 func (w *txn) job(id string) *store.Job {
@@ -492,7 +502,9 @@ func (w *txn) job(id string) *store.Job {
 	// A failed job can still own a stopping attempt. Its final release
 	// settles usage against the retained row in this decision's snapshot.
 	var j *store.Job
-	if w.preparing == nil {
+	if w.custody != nil {
+		j = w.view(id)
+	} else if w.preparing == nil {
 		j = w.q.lookup(id)
 	} else if j = w.q.jobs[id]; j == nil {
 		var err error
@@ -575,7 +587,8 @@ func (q *Queue) stage(fn func(*txn) error) (*txn, error) {
 	if len(w.jobs)+len(w.attempts)+len(w.machines)+len(w.extra)+len(w.obs)+len(w.see)+len(w.usage) == 0 {
 		return nil, nil
 	}
-	for _, a := range w.attempts {
+	for _, id := range slices.Sorted(maps.Keys(w.attempts)) {
+		a := w.attempts[id]
 		if a.Released && a.Replacement != nil && w.now.Before(a.Replacement.Until) {
 			w.holdReplacementRelease(a)
 		}

@@ -49,6 +49,8 @@ type fakeAPI struct {
 	checkins      []contract.Checkin
 	results       []contract.AttemptResult
 	logs          []string
+	logBytes      map[contract.AttemptRef]int64
+	loseLogReply  bool
 	stale         map[contract.AttemptRef]bool // Complete and logs refused as stale
 	// session is the one the queue holds this machine's attempts under, as
 	// core does: a new session takes over only when it names this one as
@@ -151,6 +153,25 @@ func (f *fakeAPI) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 	for _, c := range b.Chunks {
 		if f.stale[c.Ref] || b.Session != f.session {
 			return contract.ErrStale
+		}
+		if span := c.Span; span != nil {
+			if f.logBytes == nil {
+				f.logBytes = map[contract.AttemptRef]int64{}
+			}
+			next := f.logBytes[c.Ref]
+			if span.Offset != next {
+				return &contract.APIError{Code: contract.LogCursorConflict, Status: 409, LogOffset: &next}
+			}
+			if c.Text != "" || span.Count != int64(len(span.Data)) || span.Stream != "combined" {
+				return errors.New("invalid combined log span")
+			}
+			f.logs = append(f.logs, string(span.Data))
+			f.logBytes[c.Ref] += span.Count
+			if f.loseLogReply {
+				f.loseLogReply = false
+				return errOffline
+			}
+			continue
 		}
 		f.logs = append(f.logs, c.Text)
 	}

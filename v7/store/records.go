@@ -347,6 +347,14 @@ type LogRow struct {
 	Attempt int       `json:"attempt"`
 	At      time.Time `json:"at"`
 	Text    string    `json:"text"`
+	Raw     []byte    `json:"raw,omitempty"` // preserve non-UTF-8 and split code points
+}
+
+func (r LogRow) Contents() string {
+	if r.Raw != nil {
+		return string(r.Raw)
+	}
+	return r.Text
 }
 
 // ---- typed access ------------------------------------------------------

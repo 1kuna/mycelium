@@ -580,8 +580,8 @@ func stored(s contract.Spec) contract.FileManifest {
 
 func refs(m contract.FileManifest) []contract.FileRef {
 	out := make([]contract.FileRef, 0, len(m))
-	for _, r := range m {
-		out = append(out, r)
+	for _, name := range slices.Sorted(maps.Keys(m)) {
+		out = append(out, m[name])
 	}
 	return out
 }

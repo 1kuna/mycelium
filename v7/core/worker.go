@@ -141,6 +141,12 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 	err := d.change(func(w *txn) error {
 		w.checkinSampleAt = c.Sample.At
 		rec := q.checkinMachine(w, m, c)
+		if w.custody != nil && c.Incomplete {
+			// In-flight evidence is contact only. Neither an omission nor
+			// an apparent release can change any grant until it is bound.
+			changed = len(w.machines) != 0
+			return nil
+		}
 		c.Sample = c.Sample.WithInteractiveReserve(rec.InteractiveReserveGB)
 		envMachine := contract.MachineView{Inventory: admissionInventory(rec), PublicEnvironments: c.PublicEnvironments}
 		for _, proof := range c.LegacyReleases {
@@ -148,7 +154,8 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 				reply.ReleaseAcks = append(reply.ReleaseAcks, proof.Ref) // a previous acknowledgement may have been lost
 			}
 		}
-		for id, old := range q.attempts {
+		for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
+			old := q.attempts[id]
 			if old.Machine != c.Machine {
 				continue
 			}
@@ -208,12 +215,17 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 				}
 			}
 		}
-		for id, r := range reported {
+		for _, id := range slices.Sorted(maps.Keys(reported)) {
+			r := reported[id]
 			a := w.attemptOr(id)
 			if r.PrivateData && (r.Phase == contract.PhaseReleased && r.Deletion != nil || r.Phase == contract.PhaseExited && a == nil) {
-				w.extra = append(w.extra, func(tx *store.Tx) error {
-					return reconcileDeletion(tx, c, r, reply)
-				})
+				if w.custody != nil {
+					w.custody.Deletions = append(w.custody.Deletions, r)
+				} else {
+					w.extra = append(w.extra, func(tx *store.Tx) error {
+						return reconcileDeletion(tx, c, r, reply)
+					})
+				}
 				continue
 			}
 			if r.Phase == contract.PhaseReleased && (a == nil || a.Machine == c.Machine && a.Session == c.Session && !a.Unsent) {
@@ -244,7 +256,9 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 		}
 		if m != nil {
 			q.recordBuildProgress(w, rec, c, m.period)
-			q.admitStarts(w, m, rec.Inventory, c, reply)
+			if err := q.admitStarts(w, m, rec.Inventory, c, reply); err != nil {
+				return err
+			}
 		}
 		if !q.settlePreparation(w, rec, c) {
 			q.offerPreparation(w, rec, c, custodyIncomplete, reply)
@@ -291,7 +305,7 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 		}
 	}
 	reply.Period = idlePeriod
-	if changed || len(reply.Directives) > 0 || len(reply.Stale) > 0 {
+	if changed || c.Incomplete || len(reply.Directives) > 0 || len(reply.Offers) > 0 || len(reply.Stale) > 0 {
 		reply.Period = busyPeriod
 	}
 	reply.CustodyProofs = true
@@ -502,7 +516,7 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 				outcome = contract.OutcomePlanned
 			}
 		}
-		if w.preparing != nil && outcome == contract.OutcomeHostFault && r.Cause.ReservationSuperseded() {
+		if w.replicated() && outcome == contract.OutcomeHostFault && r.Cause.ReservationSuperseded() {
 			m := w.machine(wa.Machine)
 			m.RAMFloor = max(m.RAMFloor, r.RefusedSequence)
 			if wa.PlannedOn.Session == wa.Session {
@@ -633,7 +647,7 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 
 // admitStarts checks grants in plan order against the check-in that would
 // deliver them. Reconciliation and first offer share one custody write.
-func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contract.Checkin, reply *contract.CheckinReply) {
+func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contract.Checkin, reply *contract.CheckinReply) error {
 	pending := map[contract.AttemptRef]bool{}
 	mv := &contract.MachineView{Inventory: inv, PublicEnvironments: c.PublicEnvironments}
 	var starts []contract.Directive
@@ -649,11 +663,11 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 	// Reconciliation can advance the refusal floor or bind a successor
 	// in the transaction that also decides this offer.
 	rec := &m.rec
-	if staged := w.machines[c.Machine]; w.preparing != nil && staged != nil {
+	if staged := w.machines[c.Machine]; w.replicated() && staged != nil {
 		rec = staged
 	}
 	if len(starts) == 0 || rec.InteractiveReserveGB > 0 && !c.SupportsSharedHost || c.Ledger != "" && !c.LedgerComplete || awaitingRAM(rec, sample) || sample.MemoryStale {
-		return
+		return nil
 	}
 	expected := map[contract.AttemptRef]map[string]uint64{}
 	exclusive := map[contract.AttemptRef][]string{}
@@ -667,7 +681,7 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 			exclusive[a.Ref] = a.Devices
 		}
 	}
-	for id := range q.attempts {
+	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
 		a := w.attemptOr(id)
 		if a.ExpiredAt != nil && a.Live() && !a.PeerOffered {
 			expired[a.Ref.Job] = append(expired[a.Ref.Job], a)
@@ -686,6 +700,16 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 		if !a.Executable() || !a.Live() {
 			continue
 		}
+		if w.custody != nil {
+			if a.Session != c.Session || a.Stop != nil || rec.Off != "" || rec.Leaving || d.Launch.StartBy != nil && w.now.After(*d.Launch.StartBy) {
+				if a.Unsent {
+					wa := w.attempt(id)
+					wa.Released = true
+					q.endAttempt(w, wa, contract.OutcomePlanned, nil, nil)
+				}
+				continue
+			}
+		}
 		if !allowsEnvironment(&inv, d.Launch.Variant) {
 			if a.Unsent {
 				wa := w.attempt(id)
@@ -694,8 +718,11 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 			}
 			continue
 		}
-		if a.Unsent && d.Launch.CacheOnly &&
+		if (a.Unsent || w.custody != nil) && d.Launch.CacheOnly &&
 			d.Launch.Variant.MissingBeforeGrant(d.Launch.WorkerData == contract.WorkerDataEphemeral, mv, c.Ready) != nil {
+			if !a.Unsent {
+				continue
+			}
 			wa := w.attempt(id)
 			wa.Released = true
 			q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "environment", Code: contract.CauseEnvironmentNotReady}, nil)
@@ -703,6 +730,15 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 		}
 		hold(a)
 		if sample.PoolsRoom(a.Ref, expected, exclusive) {
+			if w.custody != nil {
+				ready, err := w.custody.authorize(&d, reply)
+				if err != nil {
+					return err
+				}
+				if !ready {
+					continue
+				}
+			}
 			if a.Unsent {
 				for _, old := range expired[a.Ref.Job] {
 					if old.EndedAt == nil || old.Machine != a.Machine {
@@ -728,6 +764,7 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 			q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "grant", Code: "memory_reading_changed"}, nil)
 		}
 	}
+	return nil
 }
 
 // A grant never sent to a worker can be replaced when fresh readings
@@ -871,7 +908,11 @@ func reconcileDeletion(tx *store.Tx, c contract.Checkin, r contract.AttemptRepor
 	if err != nil {
 		return err
 	}
-	if !ok || a.Machine != c.Machine || !a.ResultTransferred || a.Live() {
+	return acknowledgeDeletion(&a, ok, c.Machine, r, reply, tx.PutAttempt)
+}
+
+func acknowledgeDeletion(a *store.Attempt, ok bool, machine string, r contract.AttemptReport, reply *contract.CheckinReply, save func(*store.Attempt) error) error {
+	if !ok || a.Machine != machine || !a.ResultTransferred || a.Live() {
 		reply.Stale = append(reply.Stale, r.Ref)
 		return nil
 	}
@@ -880,12 +921,12 @@ func reconcileDeletion(tx *store.Tx, c contract.Checkin, r contract.AttemptRepor
 		return nil
 	}
 	d := r.Deletion
-	if !d.Verified || d.Machine != c.Machine || d.At.IsZero() || !slices.Equal(d.Removed, []string{"attempt_tree", "custody_payload"}) {
+	if !d.Verified || d.Machine != machine || d.At.IsZero() || !slices.Equal(d.Removed, []string{"attempt_tree", "custody_payload"}) {
 		return nil
 	}
 	if a.Deletion == nil {
 		a.Deletion = d
-		if err := tx.PutAttempt(&a); err != nil {
+		if err := save(a); err != nil {
 			return err
 		}
 	}
@@ -901,14 +942,8 @@ func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPubl
 		if err := q.publicationFence(p.Ref, p.Machine, p.Session); err != nil {
 			return contract.CheckpointAck{}, false, err
 		}
-		var accepted int64
-		if c := q.jobs[p.Ref.Job].Checkpoint; c != nil {
-			accepted = c.Generation
-		}
-		if p.Checkpoint.Generation <= accepted {
-			return contract.CheckpointAck{Generation: accepted}, false, nil
-		}
-		return contract.CheckpointAck{}, true, nil
+		ack, ok := q.checkpointGeneration(p)
+		return ack, ok, nil
 	}
 	q.mu.Lock()
 	ack, ok, err := check()
@@ -917,10 +952,7 @@ func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPubl
 	if !ok {
 		return ack, err
 	}
-	files := contract.FileManifest{contract.CheckpointMarker: p.Marker}
-	for name, ref := range p.Checkpoint.Files {
-		files[name] = ref
-	}
+	files := checkpointFiles(p)
 	statErr := q.statAll(ctx, "checkpoint", true, files)
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -933,7 +965,28 @@ func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPubl
 	if statErr != nil {
 		return contract.CheckpointAck{}, statErr
 	}
-	err = q.tx(func(w *txn) error {
+	return q.local().acceptCheckpoint(p, files)
+}
+
+func checkpointFiles(p contract.CheckpointPublication) contract.FileManifest {
+	files := contract.FileManifest{contract.CheckpointMarker: p.Marker}
+	maps.Copy(files, p.Checkpoint.Files)
+	return files
+}
+
+func (q *Queue) checkpointGeneration(p contract.CheckpointPublication) (contract.CheckpointAck, bool) {
+	var accepted int64
+	if c := q.jobs[p.Ref.Job].Checkpoint; c != nil {
+		accepted = c.Generation
+	}
+	if p.Checkpoint.Generation <= accepted {
+		return contract.CheckpointAck{Generation: accepted}, false
+	}
+	return contract.CheckpointAck{}, true
+}
+
+func (q decision) acceptCheckpoint(p contract.CheckpointPublication, files contract.FileManifest) (contract.CheckpointAck, error) {
+	err := q.change(func(w *txn) error {
 		a := w.attempt(store.AttemptID(p.Ref))
 		a.LastSave = w.now
 		j := w.job(p.Ref.Job)

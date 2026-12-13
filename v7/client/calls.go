@@ -109,14 +109,17 @@ func (c *Client) worker(ctx context.Context, path string, in, out any) error {
 	if err != nil {
 		return err
 	}
-	// Only the worker can mark a retried inventory stale, including after a 429.
-	checkin, _ := in.(contract.Checkin)
-	return c.do(ctx, request{method: http.MethodPost, path: path, body: body, singleAttempt: checkin.Round != 0}, out)
+	return c.do(ctx, request{method: http.MethodPost, path: path, body: body}, out)
 }
 
 func (c *Client) Checkin(ctx context.Context, in contract.Checkin) (contract.CheckinReply, error) {
 	var reply contract.CheckinReply
-	return reply, c.worker(ctx, "/api/workers/checkin", in, &reply)
+	body, err := in.CheckinWire()
+	if err != nil {
+		return reply, err
+	}
+	// Only the worker can mark a retried inventory stale, including after a 429.
+	return reply, c.do(ctx, request{method: http.MethodPost, path: "/api/workers/checkin", body: body, singleAttempt: in.Round != 0}, &reply)
 }
 
 func (c *Client) Complete(ctx context.Context, r contract.AttemptResult) error {

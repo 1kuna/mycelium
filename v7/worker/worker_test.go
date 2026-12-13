@@ -1664,6 +1664,42 @@ func TestStartWindowAtLaunch(t *testing.T) {
 // queue accepted count as sent, and the result with its uploaded outputs
 // is delivered, logs first.
 func TestLogCursorFailureKeepsTheResult(t *testing.T) {
+	t.Run("replicated lost append across restart", func(t *testing.T) {
+		root := t.TempDir()
+		prefix := "private installer output\n"
+		first := "command output\xff\n"
+		if err := os.WriteFile(filepath.Join(root, "log"), []byte(prefix+first), 0600); err != nil {
+			t.Fatal(err)
+		}
+		rec := record{Dirs: contract.AttemptDirs{Root: root}, LogBase: int64(len(prefix)), Custody: &contract.Custody{}}
+		api := &fakeAPI{session: "first", loseLogReply: true}
+		open := func() (*worker, *attempt) {
+			spool, err := openAttemptSpool(rec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(spool.close)
+			w := &worker{cfg: Config{Cluster: "cluster", API: api}, session: api.session}
+			return w, &attempt{ref: ref1, spool: spool}
+		}
+		w, a := open()
+		if err := w.flushAttempt(t.Context(), a, false); !errors.Is(err, errOffline) {
+			t.Fatalf("expected lost reply, got %v", err)
+		}
+		a.spool.close()
+		api.session = "next"
+		w, a = open()
+		more := strings.Repeat("x", contract.LogSpanLimit+1)
+		if _, err := a.spool.Write([]byte(more)); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.flushAttempt(t.Context(), a, true); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(api.logs, "") != first+more || a.spool.sent != a.spool.length() {
+			t.Fatal("private prefix, missing bytes or duplicate log after rebind")
+		}
+	})
 	h := newHarness(t)
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.Outputs = map[string]string{"r.txt": "r.txt"} })}})
 	h.cycle()

@@ -53,7 +53,7 @@ func (w *worker) finishDeletion(a *attempt) {
 			(rec.EnvironmentView == nil || rec.EnvironmentView.Method == "") {
 			receipt.Retained = []string{contract.RetainedPublicEnvironment, contract.RetainedPublicDownloads}
 		}
-		rec = record{Ref: a.ref, Session: w.session, Dirs: a.dirs, PrivateData: true,
+		rec = record{Ref: a.ref, Session: w.session, Dirs: a.dirs, PrivateData: true, Pin: rec.Pin,
 			PublicEnvironment: rec.PublicEnvironment, RetainedImages: appendUnique(slices.Clone(rec.RetainedImages), rec.ImageViews),
 			Deletion: receipt}
 		if !w.retryCustody(a, func() error { return w.writeRecord(rec) }) {
@@ -89,6 +89,7 @@ func (w *worker) finishDeletion(a *attempt) {
 		receipt.RetainedArtifacts = appendUnique(slices.Clone(receipt.RetainedArtifacts), artifacts)
 		receipt.IsolatedEnvironments = isolated
 		rec.Deletion = &receipt
+		rec.Pin = nil
 		rec.PublicEnvironment = ""
 		rec.RetainedImages = nil
 		if !w.retryCustody(a, func() error { return w.writeRecord(rec) }) {

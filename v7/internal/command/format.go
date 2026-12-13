@@ -212,7 +212,10 @@ func describe(in Input, facts Facts) (descriptor, error) {
 	if err != nil {
 		return descriptor{}, err
 	}
-	if facts.Executor != version || facts.Canonicalizer != version || facts.Verdict > 1 || !in.Op.allowsCallback(facts) {
+	// Worker rounds negotiate retry identity independently of the log
+	// format. The executor must still provide the exact selected decoder.
+	known := facts.Canonicalizer == version || in.Op == Checkin && facts.Canonicalizer == 2
+	if facts.Executor != version || !known || facts.Verdict > 1 || !in.Op.allowsCallback(facts) {
 		return descriptor{}, ErrFormat
 	}
 	count := (n + chunkSize - 1) / chunkSize

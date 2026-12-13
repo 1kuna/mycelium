@@ -132,7 +132,7 @@ func (a *attempt) live() bool {
 // startLocked takes a start directive. The custody record is written before
 // anything else so a crash at any later point leaves something to clean.
 func (w *worker) startLocked(l contract.Launch) {
-	rec := record{Ref: l.Ref, Session: w.session, Launch: l, Granted: w.clock.Now(),
+	rec := record{Ref: l.Ref, Session: w.session, Launch: l, Pin: l.Pin, Granted: w.clock.Now(),
 		PrivateData: l.WorkerData == contract.WorkerDataEphemeral, JournalsQualification: true,
 		PrivateInstallerLogs: true, ShieldsWheelCache: w.shieldsWheelCache}
 	name, ok := attemptName(l.Ref)

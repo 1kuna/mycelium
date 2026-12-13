@@ -561,6 +561,7 @@ type Alert struct {
 // Codes are lowercase snake_case, at most 64 characters. Text is public;
 // private causes never reach it.
 type APIError struct {
+	LogOffset  *int64        `json:"log_offset,omitempty"`
 	Available  *int          `json:"available,omitempty"` // immediate replica capacity on refusal
 	Status     int           `json:"-"`
 	Code       string        `json:"code"`
