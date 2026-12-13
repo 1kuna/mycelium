@@ -89,6 +89,34 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["tools"][0]["function"]["description"].strip(), "Find by ID")
         self.assertEqual(payload["messages"][-1]["tool_call_id"], call["call_id"])
 
+    async def test_output_limits_follow_each_allocation_and_codex(self):
+        for advertised, requested, expected in (
+            (None, None, None),
+            (None, 32000, 32000),
+            (None, 500000, self.row["context"]),
+            (64000, None, 64000),
+            (32000, 64000, 32000),
+            (64000, 16000, 16000),
+        ):
+            with self.subTest(advertised=advertised, requested=requested):
+                if advertised is None:
+                    self.row.pop("max_output_tokens", None)
+                else:
+                    self.row["max_output_tokens"] = advertised
+                self.body["max_output_tokens"] = requested
+                self.assertEqual((await self.send()).status, 200)
+                payload = self.calls[-1][1]
+                if expected is None:
+                    self.assertNotIn("max_tokens", payload)
+                else:
+                    self.assertEqual(payload["max_tokens"], expected)
+
+    async def test_invalid_output_limit_never_becomes_unbounded(self):
+        for limit in (0, -1, True, "100"):
+            self.body["max_output_tokens"] = limit
+            self.assertEqual((await self.send()).status, 400)
+        self.assertFalse(self.calls)
+
     async def test_commentary_precedes_call(self):
         self.content = "Checking the catalog."
         reply = await self.send()
@@ -170,7 +198,10 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         function = dict(name=self.function["name"], arguments='{"id":')
         delta = dict(tool_calls=[dict(index=0, function=function)])
         chunk = dict(model=agent.MODEL, choices=[dict(delta=delta, finish_reason="length")])
-        usage = dict(prompt_tokens=50, completion_tokens=8192, total_tokens=8242)
+        # The engine's rendered prompt leaves just enough room to start a call.
+        self.body["input"][0]["content"][0]["text"] = " a" * (self.row["context"] - 128)
+        usage = dict(prompt_tokens=self.row["context"] - 12, completion_tokens=12,
+                     total_tokens=self.row["context"])
         for frame in (chunk, dict(choices=[], usage=usage)):
             self.frames.put_nowait(("data: " + json.dumps(frame) + "\n\n").encode())
         self.frames.put_nowait(b"data: [DONE]\n\n")
@@ -179,7 +210,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         last = json.loads(events.rstrip().splitlines()[-1].removeprefix("data: "))
         self.assertEqual(last["type"], "response.incomplete")
         self.assertEqual(last["response"]["incomplete_details"]["reason"], "max_output_tokens")
-        self.assertEqual(last["response"]["usage"]["output_tokens"], 8192)
+        self.assertNotIn("max_tokens", self.calls[0][1])
+        self.assertEqual(last["response"]["usage"]["output_tokens"], 12)
         self.assertEqual(last["response"]["output"], [])
         self.assertNotIn("response.output_item.done", events)
         self.assertNotIn("response.completed", events)

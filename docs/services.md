@@ -132,8 +132,12 @@ off before retrying.
 - To capture Codex events in a disposable checkout, append
   `--batch 'Fix the failing test and inspect the diff.'`. Codex exec
   declines requests that need a person. Keep transcripts private.
-- A chat `length` finish surfaces as `max_output_tokens`. Ask for a smaller
-  step. The 8,192-token budget per model response includes reasoning.
+- The engine counts the rendered prompt and tools against the context window.
+  Reasoning and visible output share the remaining space. The adapter sends
+  the smaller of Codex's and the deployment's `max_output_tokens` limits
+  when both are present, the sole limit when one is present, and omits
+  `max_tokens` when neither is present.
+  A chat `length` finish surfaces as `max_output_tokens`. Ask for a smaller step.
   For a timeout, lost connection or stream ending before `[DONE]`, check
   the worktree and any completed actions before continuing. In an open
   session, send one follow-up. Batch runs are ephemeral. Start one fresh
