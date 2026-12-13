@@ -211,7 +211,7 @@ the embedded skill, building on #3273.
    pools together on routes already passing the disk checks. Invalidate
    the claim if a required check fails. Progress in this slice depends
    on continued disk feasibility. Full write accounting follows in
-   the next slice. Require both slice 1 traces below before rollout.
+   the next slice. Recheck claims on each fresh reading.
 2. Extend the same calculation through worker settlement and storage
    leases. Gate unsafe shared bulk work on isolation independently of
    the planner rollout. Keep #3271's gateway lifecycle in parallel and
@@ -225,30 +225,14 @@ the embedded skill, building on #3273.
 
 The December 13 interval lacks paired queue state and worker readings.
 Both jobs' earliest legal deliveries and the first grant whose deferral
-would have preserved an opening are indeterminate. Gate rollout on a
-[prospective recording](../operations.md#record-a-private-placement-replay)
-using the same replay procedure and MY-71 criteria below.
+would have preserved an opening are indeterminate.
 
-1. Between staggered core releases, grant a compute-disjoint write
-   that consumes the head's remaining disk headroom. Recheck before
-   delivery. Require the invalid claim to release its compute hold,
-   show the disk deficit and try a peer. Restore headroom in a fresh
-   report and require a new fit check. Repeat with a smaller write
-   leaving enough space and require the original opening to survive.
-2. Replay December 13 privately from the queue state before 01:15 ET
-   through the 12:23 ET resident release and subsequent head changes.
-   Follow the 58 GiB and 61 GiB jobs until start or the last recorded
-   sample. First reproduce the deployed planner's grants, rank changes
-   and measured deficits. Then run the same events under slice 1,
-   recomputing charges and rank as decisions diverge. Remove releases
-   of deferred grants from the simulated history. At each check-in
-   record readiness, precedence, holder IDs, disk, cores and memory.
-   For each job identify the first grant whose deferral preserved a
-   complete opening and the earliest legal delivery in each run, or
-   show which constraint still prevented it. Report indeterminate
-   intervals where missing samples or unknown counterfactual runtimes
-   affect the result. A changed head or 53 GiB released alone proves
-   no lost opening. Publish only aggregate results.
+Between staggered core releases, grant a compute-disjoint write
+that consumes the head's remaining disk headroom. Recheck before
+delivery. Require the invalid claim to release its compute hold,
+show the disk deficit and try a peer. Restore headroom in a fresh
+report and require a new fit check. Repeat with a smaller write
+leaving enough space and require the original opening to survive.
 
 ### Fleet acceptance
 

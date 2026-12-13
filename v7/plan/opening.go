@@ -36,6 +36,9 @@ func (p *pass) releasesFor(r *route) []contract.AttemptRef {
 	var refs []contract.AttemptRef
 	_, limited := p.s.Policy.Limits[r.j.v.Project]
 	for _, m := range p.machines {
+		if m != r.m && !limited && r.j.v.GroupLimit == 0 {
+			continue
+		}
 		for _, h := range m.holders {
 			if !p.oneShot(h.job, h.a) || h.stopOverdue {
 				continue
@@ -139,7 +142,7 @@ func (p *pass) chooseOpening(j *job, routes []*route) (*route, *contract.Opening
 	var choices []*route
 	candidates := map[*route]*contract.Opening{}
 	for _, r := range routes {
-		if !r.open() || r.prepare || r.missing != nil || r.fence != nil || !r.diskFits() {
+		if !r.open() || r.prepare || r.missing != nil || r.fence != nil || r.m.setupFree < 1 || !r.diskFits() {
 			continue
 		}
 		if old != nil && old.Machine == r.m.v.ID && old.Variant == r.vi && old.Cores == r.cores &&
@@ -152,8 +155,11 @@ func (p *pass) chooseOpening(j *job, routes []*route) (*route, *contract.Opening
 			}
 		}
 		refs := p.releasesFor(r)
+		if len(refs) == 0 {
+			continue
+		}
 		cards, ok := p.fitsOpening(r, refs)
-		if !ok || len(refs) == 0 {
+		if !ok {
 			continue
 		}
 		o := &contract.Opening{GroupLimit: j.v.GroupLimit, PeakCard: r.est.PeakCard, CardSource: r.est.CardSource, Since: p.now, Generation: 1, Machine: r.m.v.ID, Variant: r.vi, Devices: cards, Whole: r.wholeDev,

@@ -493,11 +493,9 @@ func TestSchedulingModel(t *testing.T) {
 		}
 	})
 
-	// 2. Small jobs backfill beside a fenced big job (both provable-finish via
-	// wall_time and movable resumable/preemptible backfill), and the big job
-	// is never starved: it reclaims movable backfill immediately once the real
-	// blocker finishes, and blocks new backfill while releasing.
-	t.Run("small jobs backfill beside a fenced big job without starving it", func(t *testing.T) {
+	// A forecast and the ability to interrupt a job are both insufficient
+	// to promise its release before the protected opening.
+	t.Run("overlapping small jobs wait for a protected big job", func(t *testing.T) {
 		unified := kind{name: "unified", os: "linux", arch: "arm64", cpus: 16, ramGB: 121, unified: true,
 			devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 121 * gib, Unified: true}}}
 		f := newFleet(t, unified)
@@ -516,69 +514,39 @@ func TestSchedulingModel(t *testing.T) {
 		head := f.submit(headSpec)
 		f.until("head fences the host", func() bool { return f.reason(head.ID) == contract.ReasonWaitingForRoom })
 
-		// (a) Short non-resumable job bounded by wall_time=10m (< 2h) backfills.
 		shortWall := sized(gpu("short-wall", 10), 4)
 		shortWall.WallTime = "10m"
-		sw := f.submit(shortWall)
-
-		// (b) Resumable job with unknown duration backfills as movable backfill.
-		movRes := sized(resumable(gpu("movable-resumable", 16)), 4)
-		mr := f.submit(movRes)
-
-		// (c) Preemptible job with unknown duration backfills as movable backfill.
-		movPre := sized(gpu("movable-preemptible", 16), 4)
-		movPre.Preemptible = true
-		mp := f.submit(movPre)
-
-		// (d) Unmovable non-resumable job with unknown duration must NOT backfill.
-		unmov := sized(gpu("unmovable-unknown", 16), 4)
-		um := f.submit(unmov)
-
-		f.until("all three eligible small jobs backfill beside the fence", func() bool {
-			return m.runs(sw.ID) && m.runs(mr.ID) && m.runs(mp.ID)
-		})
-		if m.runs(um.ID) {
-			t.Fatal("unmovable unknown-duration job should not backfill behind the fence")
+		movable := sized(gpu("movable-preemptible", 16), 4)
+		movable.Preemptible = true
+		waiting := []string{
+			f.submit(shortWall).ID,
+			f.submit(sized(resumable(gpu("movable-resumable", 16)), 4)).ID,
+			f.submit(movable).ID,
+			f.submit(sized(gpu("unmovable-unknown", 16), 4)).ID,
 		}
-		if r := f.reason(um.ID); r != contract.ReasonBehindHigher {
-			t.Fatalf("unmovable job reason %q, want behind_higher", r)
-		}
-
-		// Finish short-wall naturally, then finish blocker.
-		if err := m.exit(sw.ID, 0, nil); err != nil {
-			t.Fatal(err)
+		for range 4 {
+			f.step()
+			for _, id := range waiting {
+				if m.runs(id) || f.reason(id) != contract.ReasonBehindHigher {
+					t.Fatalf("%s escaped the opening: running=%v reason=%q", id, m.runs(id), f.reason(id))
+				}
+			}
 		}
 		if err := m.exit(blocker.ID, 0, nil); err != nil {
 			t.Fatal(err)
 		}
-
-		// Zero starvation: head IMMEDIATELY stops both movable backfill jobs
-		// (without waiting for worthMoving's 15m move cost) and enters releasing.
-		f.until("head immediately reclaims movable backfill", func() bool {
-			return m.stopped(mr.ID) != nil && m.stopped(mp.ID) != nil
+		f.until("big head starts on actual release", m.runsAny(head.ID))
+		if err := m.exit(head.ID, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+		f.until("small jobs start after the head exits", func() bool {
+			for _, id := range waiting {
+				if !m.runs(id) {
+					return false
+				}
+			}
+			return true
 		})
-		if r := f.reason(head.ID); r != contract.ReasonReleasing {
-			t.Fatalf("head reason while reclaiming = %q, want releasing", r)
-		}
-
-		// While head is releasing, a newly arriving movable job must NOT sneak in.
-		lateMov := sized(resumable(gpu("late-movable", 10)), 4)
-		lm := f.submit(lateMov)
-		for range 4 {
-			f.step()
-		}
-		if m.runs(lm.ID) {
-			t.Fatal("new movable backfill snuck in while head was releasing")
-		}
-
-		// Once movable backfill releases, head starts first.
-		if err := m.exit(mr.ID, 143, nil); err != nil {
-			t.Fatal(err)
-		}
-		if err := m.exit(mp.ID, 143, nil); err != nil {
-			t.Fatal(err)
-		}
-		f.until("big head starts immediately after reclaim", m.runsAny(head.ID))
 	})
 
 	// 3. Single-card packing beats sharding whenever a model fits one card;

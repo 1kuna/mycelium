@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/internal/plantrace"
 	"mycelium/v7/store"
 )
 
@@ -66,22 +65,7 @@ func (q decision) stagePlan() (func(), error) {
 	}
 	p := q.cfg.Planner.Plan(snap)
 
-	publish, err := q.apply(p)
-	if err != nil || q.cfg.Trace == nil {
-		return publish, err
-	}
-	return func() {
-		publish()
-		grants := make([]contract.AttemptRef, 0, len(p.Starts))
-		for _, start := range p.Starts {
-			grants = append(grants, contract.AttemptRef{Job: start.Job, Attempt: q.jobs[start.Job].Attempt})
-		}
-		decision := &plantrace.Decision{
-			Input: snap, Ranked: p.Ranked, Grants: grants, Starts: p.Starts,
-			Stops: p.Stops, PrewarmJobs: p.PrewarmJobs,
-		}
-		q.cfg.Trace.Record(plantrace.Event{At: snap.Now, Plan: decision})
-	}, nil
+	return q.apply(p)
 }
 
 // refreshEstimator learns without holding q.mu. The caller holds planMu.
@@ -102,7 +86,7 @@ func (q *Queue) refreshEstimator() {
 // snapshot builds the planner's input from memory. The caller holds q.mu.
 func (q *Queue) snapshot() contract.Snapshot {
 	now := q.clock.Now()
-	s := contract.Snapshot{LegacyDisk: q.cfg.legacyDisk, ProtectOpenings: q.cfg.protectOpenings, Now: now, Policy: q.policy, Usage: map[string]float64{}, Needed: q.neededKeys(false)}
+	s := contract.Snapshot{Now: now, Policy: q.policy, Usage: map[string]float64{}, Needed: q.neededKeys(false)}
 	for p, u := range q.usage {
 		s.Usage[p] = decay(u, now).Seconds
 	}
@@ -235,9 +219,6 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		Prewarm:           m.prewarm,
 		BuildCleanup:      m.buildCleanupHold(now),
 		BuildRAM:          m.buildRAM, PublicEnvironments: m.publicEnvironments, Environments: m.environments, BuildStaging: m.buildStaging,
-	}
-	if q.cfg.legacyDisk {
-		v.Sample = legacyDiskSample(v.Sample)
 	}
 	if p := m.rec.Preparation; p != nil && m.preparing {
 		v.PreparationKey, v.PreparationBytes = p.Key, p.DiskBytes

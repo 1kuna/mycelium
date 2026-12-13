@@ -21,10 +21,6 @@ func NewDelivery(now time.Time, policy contract.Policy, mv contract.MachineView,
 	return &Delivery{p, p.machines[0]}
 }
 
-// ProtectOpenings selects the full builder charge even before the first
-// head. Replay of older executor versions retains their original accounting.
-func (d *Delivery) ProtectOpenings() { d.p.s.ProtectOpenings = true }
-
 // IncludePeer supplies the current placement evidence for a protected
 // head sharing a project or group slot with this machine.
 func (d *Delivery) IncludePeer(mv contract.MachineView) {
@@ -136,9 +132,6 @@ const diskDeficit = "disk above the floor: the sweep frees rebuildable entries"
 // restoreOpenings rechecks the selected route, using the stored demand
 // rather than learning a different peak between grant and first offer.
 func (d *Delivery) restoreOpenings(ids []string) {
-	if len(ids) > 0 {
-		d.ProtectOpenings()
-	}
 	for _, id := range ids {
 		j := d.p.jobs[id]
 		if j == nil || j.v.State != contract.StateQueued {

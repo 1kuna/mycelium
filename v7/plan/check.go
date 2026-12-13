@@ -189,7 +189,7 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 		}
 	}
 	if o := pl.Openings[id]; o != nil {
-		if !p.s.ProtectOpenings || !p.saveOpening(j, open) || !reflect.DeepEqual(o, p.out.Openings[id]) ||
+		if !p.saveOpening(j, open) || !reflect.DeepEqual(o, p.out.Openings[id]) ||
 			!slices.Equal(fences, outFences(p.byID[o.Machine], p.claims[len(p.claims)-1])) {
 			fail("invalid protected opening for %s", id)
 		}
@@ -209,13 +209,10 @@ func (p *pass) refence(j *job, open []*route, rsn contract.Reason, want []contra
 			continue
 		}
 		until, known, g := r.start, r.known, p.releasedBy(r, r.start)
-		switch {
-		case rsn.Code == contract.ReasonReleasing:
+		if rsn.Code == contract.ReasonReleasing {
 			g = (*holder).releasing
 			r.devices, _ = m.fit(r, g)
 			until, known = want[0].Until, false
-		case !r.known:
-			until, g = p.soon(m), p.awaited(r)
 		}
 		f := m.fenceFor(r, until, known, g)
 		if slices.Equal(outFences(m, f), want) {

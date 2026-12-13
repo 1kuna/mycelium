@@ -325,7 +325,6 @@ func TestCommandPlanActiveHistory(t *testing.T) {
 				// The same-tier holder cannot be stopped for age alone.
 				s.Class = "experiment"
 
-				e.q.cfg.protectOpenings = true
 			}
 			head := e.submit(s)
 			r, j, _ := migrateCommands(t, e)

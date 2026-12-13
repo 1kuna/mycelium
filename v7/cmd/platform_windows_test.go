@@ -99,9 +99,16 @@ func TestWindowsSwitchOffWithWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("submitted checkpoint fixture %s at %s", j.ID, time.Now().Format(time.RFC3339Nano))
-	// The script's readiness file proves PowerShell reached the checkpoint
-	// loop, independently of when the queue receives the start report.
-	attempt := filepath.Join(trial.root, "attempts", j.ID+"-1")
+	// A withdrawn, unsent grant consumes an attempt number without ever
+	// creating a work directory. Check the command that actually started.
+	j, err = waitWindowsJob(startup, c, j.ID, func(g contract.Job) bool {
+		return g.StartedAt != nil || g.State.Terminal()
+	})
+	if err != nil || j.Starts != 1 || j.State.Terminal() {
+		t.Fatalf("expected one active command before Off: %s, attempt %d, starts %d, error %v", j.State, j.Attempt, j.Starts, err)
+	}
+	// A start report alone cannot prove PowerShell reached its checkpoint loop.
+	attempt := filepath.Join(trial.root, "attempts", fmt.Sprintf("%s-%d", j.ID, j.Attempt))
 	ready := filepath.Join(attempt, "work", "checkpoint-ready")
 	ticks := time.NewTicker(50 * time.Millisecond)
 	defer ticks.Stop()

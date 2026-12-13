@@ -116,9 +116,9 @@ func (p *pass) preparationDiskBlocked(r *route) bool {
 		return !r.diskFits() || m.v.Sample.AtDiskFloor()
 	}
 	room, blocked := m.disk, r.diskBlocked
-	// Only the candidate ledger has already debited this recipe. Share
+	// The ledger has already debited a selected recipe. Share
 	// that staging charge once, then check this job's own scratch too.
-	if p.s.ProtectOpenings && m.preparationKey == r.missing.Key {
+	if m.preparationKey == r.missing.Key {
 		room += m.preparationDisk
 		blocked = room < r.scratch
 	}
@@ -169,12 +169,6 @@ func (p *pass) waitForEnvironment(j *job, r *route) {
 	reason := p.reason(contract.ReasonPreparing, r.m.v.ID, &by, "waiting for a cached environment before granting the attempt")
 	reason.Clears, reason.Next = "the worker publishes the completed environment", "Mycelium prepares the environment"
 	p.out.Reasons[j.v.ID] = reason
-}
-
-// PreparationFits checks a new builder against the paired reading and
-// every outstanding grant, including first offers made in this check-in.
-func PreparationFits(s contract.Sample, running []contract.RunningAttempt) bool {
-	return accountMemory(&contract.MachineView{Sample: s, Running: running}).builderRoom()
 }
 
 func (m *machine) builderRoom() bool {

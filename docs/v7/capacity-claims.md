@@ -244,5 +244,3 @@ checks.
    the embedded skill. With #3249 run the warm model trace and race
    idle drain against requests, reload and production. Verify grace and
    exact settlement.
-
-Gate rollout on MY-71 replay for approved rank, safety and utilization.

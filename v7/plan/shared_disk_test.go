@@ -10,7 +10,7 @@ import (
 )
 
 func TestSharedRecipeScratch(t *testing.T) {
-	check := func(t *testing.T, free []int, scratch int, protect bool) {
+	check := func(t *testing.T, free []int, scratch int) {
 		t.Helper()
 		var workers []contract.MachineView
 		for i, room := range free {
@@ -29,7 +29,6 @@ func TestSharedRecipeScratch(t *testing.T) {
 		second.Variants[0].Environment = first.Variants[0].Environment
 		second.Variants[0].MinScratch = uint64(scratch) * gb
 		s := snapshot(workers, first, second)
-		s.ProtectOpenings = protect
 		p := New().Plan(s)
 		if !slices.Contains(p.PrewarmJobs[first.PinHost], first.ID) {
 			t.Fatal("first job did not select the active recipe")
@@ -50,12 +49,10 @@ func TestSharedRecipeScratch(t *testing.T) {
 		t.Fatalf("room %v scratch %d: infeasible selection on %s, jobs %v", free, scratch, chosen, p.PrewarmJobs)
 	}
 	t.Run("prepare on peer", func(t *testing.T) {
-		check(t, []int{2, 20}, 8, false)
-		check(t, []int{2, 20}, 8, true)
+		check(t, []int{2, 20}, 8)
 	})
 	t.Run("ask for reclamation", func(t *testing.T) {
-		check(t, []int{2}, 8, false)
-		check(t, []int{2}, 8, true)
+		check(t, []int{2}, 8)
 	})
 	t.Run("generated", func(t *testing.T) {
 		rng := rand.New(rand.NewPCG(3295, 3240))
@@ -64,7 +61,7 @@ func TestSharedRecipeScratch(t *testing.T) {
 			for i := range free {
 				free[i] = 1 + rng.IntN(24)
 			}
-			check(t, free, 1+rng.IntN(28), false)
+			check(t, free, 1+rng.IntN(28))
 		}
 	})
 }
@@ -195,7 +192,6 @@ func TestVolumeAdmissionTransitions(t *testing.T) {
 			m.Sample.Disk[0].CacheRoot = true
 		}
 		s := snapshot([]contract.MachineView{m}, j)
-		s.ProtectOpenings = i&8 != 0
 		first := planChecked(t, s)
 		if builder && first.Prewarm[m.ID] == nil || !builder && len(first.Starts) != 1 {
 			t.Fatalf("%d: missing initial selection", i)
