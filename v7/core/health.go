@@ -95,7 +95,7 @@ func (w *txn) recordCapacity(miss contract.CapacityMiss) {
 
 // RecordStoreRefusal records a request rejected before it had a job ID.
 func (q *Queue) RecordStoreRefusal(machine, stage, remedy string, bytes uint64) error {
-	_, err := q.db.Write(func(tx *store.Tx) error {
+	_, err := q.maintenance().Write(func(tx *store.Tx) error {
 		return appendCapacity(tx, contract.CapacityMiss{
 			At: q.clock.Now(), Machine: machine, Cause: contract.CapacityDisk, Refusal: stage, Remedy: remedy, Bytes: bytes,
 		})

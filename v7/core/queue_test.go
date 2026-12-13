@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/api"
@@ -304,6 +305,89 @@ func TestLateStandaloneWriteFailureDoesNotPublish(t *testing.T) {
 	}
 	if q.db.Seq() != base || q.storedJob(job.ID).CancelledAt != nil || notifications.Load() != 0 {
 		t.Fatal("failed standalone write committed or notified subscribers")
+	}
+}
+
+func TestCheckinDuringStandaloneCommit(t *testing.T) {
+	for _, rollback := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rollback=%t", rollback), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { checkinDuringCommit(t, rollback) })
+		})
+	}
+}
+
+func checkinDuringCommit(t *testing.T, rollback bool) {
+	e := newEnv(t)
+	j := e.submit(spec("run"))
+	ref := e.start("m1", "s1")
+	q := e.q
+	synctest.Wait()
+	base := q.db.Seq()
+	resume := make(chan struct{})
+	fault := errors.New("roll back staged cancellation")
+	var writeErr, registerErr, sweepErr error
+	go func() {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		writeErr = q.tx(func(w *txn) error {
+			q.cancel(w, w.job(j.ID), cancelRequested)
+			w.extra = append(w.extra, func(*store.Tx) error {
+				<-resume
+				if rollback {
+					return fault
+				}
+				return nil
+			})
+			return nil
+		})
+	}()
+	synctest.Wait()
+
+	// The sweep arrived first. Registration needs the next durable turn,
+	// but neither waiter should obstruct an existing worker's report.
+	var sweepSeq uint64
+	go func() {
+		sweepSeq, sweepErr = q.maintenance().Write(func(tx *store.Tx) error {
+			return tx.Put(store.Settings, "sweep", 1)
+		})
+	}()
+	synctest.Wait()
+	var registered contract.CheckinReply
+	go func() {
+		registered, registerErr = q.Checkin(e.ctx, contract.Checkin{Machine: "m2", Session: "s2", Inventory: &inventory})
+	}()
+	synctest.Wait()
+	e.clock.Advance(time.Second)
+	r := running(ref)
+	r.ApplicationProgress = &contract.ProgressReport{Completed: 2, Total: 5, UpdatedAt: e.clock.Now()}
+	var beat contract.CheckinReply
+	var beatErr error
+	go func() {
+		beat, beatErr = q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Attempts: []contract.AttemptReport{r}})
+	}()
+	synctest.Wait()
+	if beatErr != nil || len(beat.Directives) != 0 || beat.Period != idlePeriod || registered.Period != 0 || sweepSeq != 0 {
+		t.Errorf("before commit: heartbeat %+v %v, registration %+v, sweep %d", beat, beatErr, registered, sweepSeq)
+	}
+	close(resume)
+	synctest.Wait()
+	if rollback && !errors.Is(writeErr, fault) || !rollback && writeErr != nil {
+		t.Fatalf("write: %v", writeErr)
+	}
+	want := base + 2 // registration, then sweep
+	if !rollback {
+		want++
+	}
+	if registerErr != nil || registered.Period != busyPeriod || sweepErr != nil || sweepSeq != want {
+		t.Fatalf("registration %+v %v, sweep %d want %d: %v", registered, registerErr, sweepSeq, want, sweepErr)
+	}
+	progress := q.attempts[store.AttemptID(ref)].App
+	if progress == nil || progress.Completed != 2 || !q.machines["m1"].lastSeen.Equal(e.clock.Now()) {
+		t.Fatal("writer overwrote heartbeat")
+	}
+	e.reopen()
+	if e.q.db.Seq() != want || e.q.machines["m2"] == nil || (find(e.checkin("m1", "s1", running(ref)), contract.ActStop) != nil) == rollback {
+		t.Fatal("restart disagrees with commit or published an extra change")
 	}
 }
 

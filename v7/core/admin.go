@@ -281,7 +281,7 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 	if _, ok := q.exts[e.Digest]; ok {
 		return contract.ExtensionRegistration{OK: true}, nil
 	}
-	row := store.RegisteredExtension{Extension: e, RegistrationOrder: q.db.Seq() + 1}
+	row := store.RegisteredExtension{Extension: e, RegistrationOrder: q.writerSeq() + 1}
 	err = q.tx(func(w *txn) error {
 		w.see = append(w.see, extensionFiles(e)...)
 		w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Put(store.Extensions, e.Digest, row) })
@@ -470,7 +470,7 @@ func (q *Queue) FinishFileSweep(_ context.Context, removed []contract.FileRef) e
 		q.mu.Unlock()
 	}()
 	for rows := range slices.Chunk(removed, condemnBatch) {
-		_, err := q.db.Write(func(tx *store.Tx) error {
+		_, err := q.maintenance().Write(func(tx *store.Tx) error {
 			for _, f := range rows {
 				if !fenced[f.SHA256] {
 					continue

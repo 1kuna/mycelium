@@ -2,8 +2,8 @@
 // package store: facts live in SQLite and in memory, everything else (job
 // replies, reasons, status, estimates) is computed when asked.
 //
-// Locking: q.mu guards memory and every SQLite write. Nothing under q.mu
-// does network or bulk I/O. Methods that verify bytes take a snapshot under
+// Locking: q.mu guards memory and orders standalone decisions. SQLite writes
+// release the memory lock. Methods that verify bytes take a snapshot under
 // the lock, call Blobs.Stat outside it, and recheck their fence inside it.
 package core
 
@@ -55,7 +55,8 @@ type Queue struct {
 	db    *store.DB
 	clock contract.Clock
 
-	mu           sync.Mutex
+	mu           queueLock
+	pending      *txn                  // reserved standalone write; only its machine fences are read during I/O
 	jobs         map[string]*store.Job // non-terminal jobs
 	variants     map[string][]contract.Variant
 	pieces       map[string]accepted           // live fan-out parent -> its succeeded pieces
@@ -97,6 +98,63 @@ type Queue struct {
 	evmu    sync.Mutex
 	lastSeq uint64
 	subs    map[*subscriber]bool // nil once the queue closes
+}
+
+// A standalone decision owns the writer from staging through publication.
+// During I/O, only check-ins may inspect the still-committed state. Check-ins
+// that need a write get the next turn ahead of ordinary queue operations.
+type queueLock struct {
+	state   sync.Mutex
+	ready   *sync.Cond
+	writing bool
+	waiting int
+}
+
+func (m *queueLock) Lock() {
+	m.state.Lock()
+	for m.writing || m.waiting > 0 {
+		m.ready.Wait()
+	}
+}
+
+func (m *queueLock) TryLock() bool {
+	if !m.state.TryLock() {
+		return false
+	}
+	if m.writing || m.waiting > 0 {
+		m.state.Unlock()
+		return false
+	}
+	return true
+}
+
+func (m *queueLock) Unlock() { m.state.Unlock() }
+
+func (m *queueLock) waitCheckin() {
+	m.waiting++
+	for m.writing {
+		m.ready.Wait()
+	}
+	m.waiting--
+	if m.waiting == 0 {
+		m.ready.Broadcast()
+	}
+}
+
+// Keep the decision reserved even if the store rolls back. The caller
+// regains exclusive access before handling either result.
+func (m *queueLock) outside(fn func()) {
+	if m.ready == nil {
+		m.ready = sync.NewCond(&m.state)
+	}
+	m.writing = true
+	m.state.Unlock()
+	defer func() {
+		m.state.Lock()
+		m.writing = false
+		m.ready.Broadcast()
+	}()
+	fn()
 }
 
 // machine is one machine's durable record plus its live, volatile state.
@@ -446,6 +504,7 @@ type txn struct {
 	preparing       *store.Tx             // leader's rollback-only transaction
 	lookupErr       error
 	checkinSampleAt time.Time // incoming sample, still unpublished during reconciliation
+	reportFence     string    // a check-in, sleep or removal also changes volatile state for this machine
 	replanRAM       string    // machine that retired a superseded grant in this transaction
 	kick            bool
 	fleet           *contract.FleetRelease
@@ -470,13 +529,22 @@ func (q *Queue) local() decision {
 	return decision{queueView{q, q.db.Read}, q.tx}
 }
 
+// Seq shares the SQLite writer with journal and maintenance commits.
+func (q *Queue) writerSeq() (seq uint64) {
+	q.mu.outside(func() { seq = q.db.Seq() })
+	return seq
+}
+
 // tx runs fn and commits its changes. The caller holds q.mu.
 func (q *Queue) tx(fn func(w *txn) error) error {
 	w, err := q.stage(fn)
 	if err != nil || w == nil {
 		return err
 	}
-	if _, err := q.db.Write(w.persist); err != nil {
+	q.pending = w
+	q.mu.outside(func() { _, err = q.db.Write(w.persist) })
+	q.pending = nil
+	if err != nil {
 		return err
 	}
 	w.install()
@@ -650,7 +718,7 @@ func stateEntry(now time.Time, j *store.Job, before contract.JobState, note stri
 }
 
 // persist writes the same row effects in an ordinary store write or a
-// rollback-only preparation. It reads the current attempt ledger under q.mu.
+// rollback-only preparation. The decision owns the attempt ledger until install.
 func (w *txn) persist(tx *store.Tx) error {
 	for _, id := range w.order {
 		j := w.jobs[id]
@@ -725,6 +793,10 @@ func (w *txn) install() {
 		}
 	}
 	for id, a := range w.attempts {
+		if old := q.attempts[id]; old != nil {
+			// A heartbeat may have advanced volatile progress during commit.
+			a.App = old.App
+		}
 		if a.StartedAt != nil && a.EndedAt != nil {
 			if j := w.view(a.Ref.Job); j != nil && j.Spec.Class == "production" {
 				q.recordExtensionUse(j.Spec.ExtensionDigest, *a.EndedAt)
