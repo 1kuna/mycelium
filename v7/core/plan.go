@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/plantrace"
 	"mycelium/v7/store"
 )
 
@@ -65,7 +66,22 @@ func (q decision) stagePlan() (func(), error) {
 	}
 	p := q.cfg.Planner.Plan(snap)
 
-	return q.apply(p)
+	publish, err := q.apply(p)
+	if err != nil || q.cfg.Trace == nil {
+		return publish, err
+	}
+	return func() {
+		publish()
+		grants := make([]contract.AttemptRef, 0, len(p.Starts))
+		for _, start := range p.Starts {
+			grants = append(grants, contract.AttemptRef{Job: start.Job, Attempt: q.jobs[start.Job].Attempt})
+		}
+		decision := &plantrace.Decision{
+			Input: snap, Ranked: p.Ranked, Grants: grants, Starts: p.Starts,
+			Stops: p.Stops, PrewarmJobs: p.PrewarmJobs,
+		}
+		q.cfg.Trace.Record(plantrace.Event{At: snap.Now, Plan: decision})
+	}, nil
 }
 
 // refreshEstimator learns without holding q.mu. The caller holds planMu.
@@ -394,7 +410,7 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	a := &store.Attempt{
 		Ref: contract.AttemptRef{Job: wj.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
 		Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, kind), Target: v.Target.On(kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
-		Expected: st.Expected, WholePeaks: st.WholePeaks, MemorySources: st.MemorySources, GrantOrder: order, Unsent: true, Backfill: st.Backfill, UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, GrantedAt: w.now,
+		Expected: st.Expected, WholePeaks: st.WholePeaks, MemorySources: st.MemorySources, GrantOrder: order, AfterPrewarm: st.AfterPrewarm, Unsent: true, Backfill: st.Backfill, UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, GrantedAt: w.now,
 	}
 	if w.replicated() {
 		a.PlannedOn = contract.PlanSample{Session: m.rec.Session, Sequence: m.sample.Sequence}

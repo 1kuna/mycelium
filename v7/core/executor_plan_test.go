@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -455,7 +456,12 @@ func TestCommandPrewarmPriority(t *testing.T) {
 			s.Extension = "shared@2"
 			s.Class = "production"
 			e.submit(s)
-			if class != "" {
+			if class == "" {
+				small := spec("small")
+				small.Needs.MemoryGB = 1
+				small.Needs.HostMemoryGB = 1
+				e.submit(small)
+			} else {
 				s.Extension = "shared@1"
 				s.Class = class
 				e.submit(s)
@@ -513,8 +519,20 @@ func TestCommandPrewarmPriority(t *testing.T) {
 			must(t, e.q.planPass())
 			got := replayPlan(t, r, 2)
 			comparePlans(t, got, e.q.plan)
+			if class == "" {
+				if len(got.Starts) != 1 || got.Starts[0].Expected["ram"] == 0 {
+					t.Fatalf("missing competing grant: %+v", got.Reasons)
+				}
+				// A fresh reading now leaves just enough for the smaller
+				// grant alone. Its first offer would starve the builder.
+				c.Sample.Pools = slices.Clone(c.Sample.Pools)
+				c.Sample.Pools[0].FreeBytes = got.Starts[0].Expected["ram"]
+			}
 			c.Round++
 			local, remote := check()
+			if class == "" && (find(local, contract.ActStart) != nil || find(remote, contract.ActStart) != nil) {
+				t.Fatal("lower-ranked launch consumed the builder's remaining RAM")
+			}
 			if local.PrepareKey != remote.PrepareKey || (remote.PrepareKey == target) != (class != "production") || !maps.Equal(local.ReleasePreparations, remote.ReleasePreparations) {
 				t.Fatalf("prewarm %+v local %q remote %q", got, local.PrepareKey, remote.PrepareKey)
 			}

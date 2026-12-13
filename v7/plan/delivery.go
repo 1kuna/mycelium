@@ -27,6 +27,15 @@ func (d *Delivery) ReserveSlots(id string) {
 	d.p.countRunning(d.p.jobs[id].v, 1)
 }
 
+// ReservePreparation inserts the still-eligible recipe at its original
+// position among first offers. Earlier grants and explicit holds win.
+func (d *Delivery) ReservePreparation(key string) {
+	m := d.m
+	if (m.preparationHeld || m.setupFree > 0) && (m.v.BuildRAM > 0 || m.builderRoom()) {
+		m.reservePreparation(key)
+	}
+}
+
 // Check charges only feasible first offers. The queue withdraws a refused
 // grant in the same transaction, leaving its room for the next grant.
 func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
