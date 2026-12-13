@@ -977,7 +977,7 @@ func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget) {
 // applies the worker's own rules to it: owner freeze and thaw (MY-65,
 // MY-72) on a full sample and memory v2 R4's immediate stop on both.
 func (w *worker) observe(ctx context.Context, full bool) {
-	type files struct {
+	type attemptFiles struct {
 		a          *attempt
 		progress   *contract.ProgressReport
 		checkpoint *contract.FileCheckpoint
@@ -990,11 +990,11 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	probeGeneration, paired := w.probeGeneration, w.unpaired == 0
 	var procs []contract.Process
 	var steps map[contract.AttemptRef]contract.AttemptRef
-	var read []files
+	var read []attemptFiles
 	for _, a := range w.attempts {
 		if a.live() {
 			procs = append(procs, a.proc)
-			read = append(read, files{a: a})
+			read = append(read, attemptFiles{a: a})
 		} else if a.supervisor != nil {
 			procs = append(procs, a.supervisor)
 			if steps == nil {
@@ -1048,6 +1048,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		log.Printf("worker: sample: %v", err)
 		return
 	}
+	s.Disk = files.SampleWrites(w.cfg.Sweeper, s.Disk)
 	if s.Owner.Personal {
 		path := filepath.Join(w.cfg.Node.StateRoot, contract.LocalProcessSampleFile)
 		data, err := json.Marshal(contract.LocalProcessSample{At: s.At, Processes: s.LocalProcesses})

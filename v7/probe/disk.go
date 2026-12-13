@@ -6,10 +6,10 @@ import (
 )
 
 // volumes reads each distinct volume under the worker's roots.
-func volumes(roots []string) []contract.DiskVolume {
+func volumes(state, cache string) []contract.DiskVolume {
 	var out []contract.DiskVolume
 	index := map[string]int{}
-	for _, root := range roots {
+	for _, root := range []string{state, cache} {
 		if root == "" {
 			continue
 		}
@@ -17,7 +17,9 @@ func volumes(roots []string) []contract.DiskVolume {
 		if err != nil {
 			continue
 		}
+		vol.StateRoot, vol.CacheRoot = root == state, root == cache
 		if i, ok := index[vol.ID]; ok {
+			out[i].CacheRoot = true
 			out[i].Roots = append(out[i].Roots, root)
 			continue
 		}

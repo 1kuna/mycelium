@@ -23,6 +23,7 @@ import (
 
 	"mycelium/v7/contract"
 	manifest "mycelium/v7/internal/launch"
+	"mycelium/v7/localfs"
 )
 
 func tarGz(t *testing.T, files map[string]string) []byte {
@@ -47,6 +48,19 @@ func readEnvFile(t *testing.T, env map[string]string, key, rel string) string {
 		t.Fatalf("%s/%s: %v", key, rel, err)
 	}
 	return string(data)
+}
+
+type observingSweep struct {
+	contract.Sweeper
+	afterAdmission func()
+}
+
+func (s observingSweep) Need(ctx context.Context, root string, bytes uint64) (contract.DiskReservation, error) {
+	hold, err := s.Sweeper.Need(ctx, root, bytes)
+	if err == nil {
+		s.afterAdmission()
+	}
+	return hold, err
 }
 
 func TestStageArchiveCountsDownloadedBytesOnce(t *testing.T) {
@@ -74,15 +88,40 @@ func TestStageArchiveCountsDownloadedBytesOnce(t *testing.T) {
 		}
 		return free, 1000 * gib, nil
 	}
-	stager := NewStager(cache, nas, nil, sweep)
-	staged, err := stager.Stage(t.Context(), contract.Launch{SharedInputs: map[string]contract.SharedInput{
-		"corpus": {NAS: "corpus.tar.gz", SHA256: ref.SHA256, SizeBytes: ref.SizeBytes, Archive: "tar.gz", UnpackedBytes: int64(len(payload))},
-	}}, t.TempDir())
+	id, err := localfs.Volume(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	volumes := []contract.DiskVolume{{ID: id, Roots: []string{cache}}}
+	var extracting contract.DiskVolume
+	stager := NewStager(cache, nas, nil, observingSweep{sweep, func() {
+		extracting = SampleWrites(sweep, volumes)[0]
+	}})
+	in := contract.SharedInput{NAS: "corpus.tar.gz", SHA256: ref.SHA256, SizeBytes: ref.SizeBytes, Archive: "tar.gz", UnpackedBytes: int64(len(payload))}
+	owner := contract.AttemptRef{Job: "archive", Attempt: 1}
+	staged, err := stager.Stage(WithWriteOwner(t.Context(), owner), contract.Launch{SharedInputs: map[string]contract.SharedInput{"corpus": in}}, t.TempDir())
 	if err != nil {
 		t.Fatalf("12 MiB should fit a roughly 4 MiB archive and its 7 MiB tree: %v", err)
 	}
 	if !sampledAfterDownload {
 		t.Fatal("unpack admission did not sample free space after the download")
+	}
+	var remaining uint64
+	finished := 0
+	for _, row := range extracting.Writes {
+		if row.Owner != owner || row.Content != contract.SharedInputKey(in) {
+			t.Fatalf("wrong archive ownership: %+v", row)
+		}
+		if row.Remaining == 0 && row.Peak >= uint64(len(archive)) {
+			finished++
+		}
+		remaining += row.Remaining
+	}
+	if finished != 1 || remaining < 7*mib || remaining >= 8*mib || extracting.FreeBytes != 40*gib+12*mib-uint64(len(archive)) {
+		t.Fatalf("archive and tree receipts during extraction: %+v", extracting)
+	}
+	if len(SampleWrites(sweep, volumes)[0].Writes) != 0 {
+		t.Fatal("archive reservations survived cleanup")
 	}
 	if got := readEnvFile(t, staged.Env, "MYCE_INPUT_CORPUS", "data/a.txt"); got != string(payload) {
 		t.Fatal("unpacked artifact differs from the source")

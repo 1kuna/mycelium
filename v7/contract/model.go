@@ -292,12 +292,27 @@ type RetiredCache struct {
 	At             time.Time `json:"at"`
 }
 
+// PendingWrite is one live reservation on a worker volume. IDs are
+// monotonic within a worker session. Only Content can be shared across
+// attempts. A finished writer retains its identity until cleanup.
+type PendingWrite struct {
+	ID        uint64     `json:"id"`
+	Owner     AttemptRef `json:"owner,omitzero"`
+	Content   string     `json:"content,omitempty"`
+	Peak      uint64     `json:"peak"`
+	Remaining uint64     `json:"remaining"`
+}
+
 type DiskVolume struct {
-	ID         string   `json:"id"`
-	Roots      []string `json:"roots,omitempty"`
-	TotalBytes uint64   `json:"total_bytes"`
-	FreeBytes  uint64   `json:"free_bytes"`
-	FloorBytes uint64   `json:"floor_bytes"` // about 40 GiB (MY-58), smaller on small volumes
+	StateRoot      bool           `json:"state_root,omitempty"`
+	CacheRoot      bool           `json:"cache_root,omitempty"`
+	WritesUnpaired bool           `json:"writes_unpaired,omitempty"`
+	Writes         []PendingWrite `json:"writes,omitempty"`
+	ID             string         `json:"id"`
+	Roots          []string       `json:"roots,omitempty"`
+	TotalBytes     uint64         `json:"total_bytes"`
+	FreeBytes      uint64         `json:"free_bytes"`
+	FloorBytes     uint64         `json:"floor_bytes"` // about 40 GiB (MY-58), smaller on small volumes
 }
 
 func (s Sample) AtDiskFloor() bool {

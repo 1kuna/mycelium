@@ -55,6 +55,23 @@ func TestFakeInventoryAndSample(t *testing.T) {
 	}
 }
 
+func TestVolumeRoles(t *testing.T) {
+	state, cache := t.TempDir(), t.TempDir()
+	for _, tc := range []struct {
+		state, cache         string
+		wantState, wantCache bool
+	}{
+		{state, cache, true, true},
+		{state, "", true, false},
+		{"", cache, false, true},
+	} {
+		got := volumes(tc.state, tc.cache)
+		if len(got) != 1 || got[0].StateRoot != tc.wantState || got[0].CacheRoot != tc.wantCache {
+			t.Fatalf("volume roles %+v, want state=%t cache=%t", got, tc.wantState, tc.wantCache)
+		}
+	}
+}
+
 func TestFloor(t *testing.T) {
 	for _, c := range []struct{ total, want uint64 }{
 		{1 << 40, 40 << 30},   // large volume: 40 GiB

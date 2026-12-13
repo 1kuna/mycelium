@@ -87,7 +87,7 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 		phase:    contract.PhaseStaging,
 	}
 	a.ctx, a.cancel = context.WithCancel(w.ctx)
-	a.launchCtx, a.stopLaunch = context.WithCancel(a.ctx)
+	a.launchCtx, a.stopLaunch = context.WithCancel(files.WithWriteOwner(a.ctx, a.ref))
 	return a
 }
 
