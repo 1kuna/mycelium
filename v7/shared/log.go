@@ -6,6 +6,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
+	"mycelium/v7/internal/command"
 	"os"
 	"strconv"
 
@@ -112,10 +114,11 @@ func initializeLog(id store.ReplicaID, conf pb.ConfState, custody string) ([]byt
 // logStore serves raft.Storage directly from SQLite, keeping only the tip
 // and fixed membership in memory. Only the RawNode owner accesses it.
 type logStore struct {
-	db   *sql.DB
-	hard pb.HardState
-	conf pb.ConfState
-	last uint64
+	segments *segments
+	db       *sql.DB
+	hard     pb.HardState
+	conf     pb.ConfState
+	last     uint64
 }
 
 func openLogAt(root *os.Root, name string, id store.ReplicaID) (*logStore, error) {
@@ -228,12 +231,61 @@ func (s *logStore) Entries(lo, hi, maxSize uint64) ([]pb.Entry, error) {
 	return result, nil
 }
 
+// enableSegments runs before RawNode construction. A missing or damaged
+// segment fences the member even when the affected suffix is uncommitted.
+func (s *logStore) enableSegments(root *os.Root) error {
+	files := &segments{root: root}
+	first, err := s.FirstIndex()
+	if err != nil {
+		return err
+	}
+	for index := first; index <= s.last; index++ {
+		entries, err := s.Entries(index, index+1, 0)
+		if err != nil {
+			return err
+		}
+		entry := entries[0]
+		if entry.Type != pb.EntryNormal || len(entry.Data) == 0 {
+			continue
+		}
+		pin, err := files.pin(entry.Data)
+		if err != nil {
+			return err
+		}
+		_, facts, err := pin.decode(io.Discard, entry.Data)
+		if err := errors.Join(err, pin.Close()); err != nil {
+			return err
+		}
+		if facts.Index != index || facts.Term != entry.Term || facts.Steps == 0 {
+			return command.ErrIntegrity
+		}
+	}
+	s.segments = files
+	return nil
+}
+
 func (s *logStore) persist(rd raft.Ready) error {
 	if !raft.IsEmptySnap(rd.Snapshot) {
 		return errors.New("shared: snapshot installation unavailable")
 	}
 	if len(rd.Entries) == 0 && raft.IsEmptyHardState(rd.HardState) {
 		return nil
+	}
+	if s.segments != nil {
+		for _, entry := range rd.Entries {
+			if entry.Type != pb.EntryNormal || len(entry.Data) == 0 {
+				continue
+			}
+			_, facts, err := command.Inspect(entry.Data)
+			if err != nil || facts.Index != entry.Index || facts.Term != entry.Term || facts.Steps == 0 {
+				return command.ErrIntegrity
+			}
+			pin, err := s.segments.pin(entry.Data)
+			if err != nil {
+				return err
+			}
+			defer pin.Close()
+		}
 	}
 	tx, err := s.db.Begin()
 	if err != nil {

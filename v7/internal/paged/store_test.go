@@ -653,3 +653,57 @@ func TestPagedPrivateStep(t *testing.T) {
 		t.Fatal("damaged private state became visible")
 	}
 }
+func TestConfirmedRecovery(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	s := open(t, dir)
+	key := Key{Space: Fact, Owner: 1}
+	update(t, s, func(b *Batch) error { return put(b, key, "old") })
+	base := s.Current()
+	stage := func(term uint64, value string) (Binding, Seal) {
+		t.Helper()
+		binding := Binding{Base: base, Next: Position{2, term, 2}, Command: sha256.Sum256([]byte(value))}
+		for {
+			seal, done, err := s.Step(ctx, binding, 0, func(b *Batch, c *Cursor) (bool, error) { return true, put(b, key, value) })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if done {
+				return binding, seal
+			}
+		}
+	}
+	binding, want := stage(2, "new")
+	for range 2 {
+		if err := s.Confirm(ctx, binding, want); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other, seal := stage(2, "conflict")
+	if err := s.Confirm(ctx, other, seal); !errors.Is(err, ErrBase) {
+		t.Fatal(err)
+	}
+	later, next := stage(3, "successor")
+	if err := s.Confirm(ctx, later, next); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = open(t, dir)
+	if err := s.Collect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkValue(t, s, key, "old")
+	got, err := s.RecoverConfirmed(ctx, binding)
+	if err != nil || got != want {
+		t.Fatalf("recovery: %+v %v", got, err)
+	}
+	if err := s.Publish(ctx, binding, got); err != nil {
+		t.Fatal(err)
+	}
+	checkValue(t, s, key, "new")
+	if scalar(t, s, "SELECT count(*) FROM confirmations") != 0 {
+		t.Fatal("unresolved pin after commit")
+	}
+}

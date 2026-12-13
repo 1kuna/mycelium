@@ -179,6 +179,17 @@ func trailer(r io.Reader, sum [32]byte) error {
 // Install stages a complete private index. A bad header, torn page,
 // conflicting reference or checksum failure leaves the old root active.
 func (s *Store) Install(ctx context.Context, src io.Reader) error {
+	return s.install(ctx, src, nil)
+}
+
+// InstallCommitted requires a boundary authenticated independently of
+// the stream. The snapshot checksum alone says nothing about which
+// committed prefix a valid same-cluster generation represents.
+func (s *Store) InstallCommitted(ctx context.Context, src io.Reader, boundary Root) error {
+	return s.install(ctx, src, &boundary)
+}
+
+func (s *Store) install(ctx context.Context, src io.Reader, boundary *Root) error {
 	if !s.reserve(ingress, streamBytes, false) {
 		return ErrBusy
 	}
@@ -197,7 +208,7 @@ func (s *Store) Install(ctx context.Context, src io.Reader) error {
 	if err := binary.Read(r, binary.BigEndian, &root); err != nil {
 		return err
 	}
-	if root.Version != Format || root.Cluster != base.Cluster {
+	if root.Version != Format || root.Cluster != base.Cluster || boundary != nil && *boundary != root {
 		return ErrBase
 	}
 	if root.Count < 0 || root.Bytes < 0 {

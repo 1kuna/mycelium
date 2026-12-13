@@ -1,6 +1,7 @@
 package command
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"io"
@@ -237,6 +238,15 @@ func describe(in Input, facts Facts) (descriptor, error) {
 		Chunks: uint32(count), Frames: uint32(frames), Bytes: size, Input: in, Facts: facts}, nil
 }
 
+// SegmentSize counts framed chunks following the descriptor.
+func (in Input) SegmentSize() (uint64, error) {
+	n, err := in.Size()
+	if err != nil {
+		return 0, err
+	}
+	return n + 64*((n+chunkSize-1)/chunkSize), nil
+}
+
 // Encode streams a proposal from its original private spool. Discard the
 // destination on any failure, including a spool changed since capture.
 func (in Input) Encode(dst io.Writer, src io.Reader, facts Facts) error {
@@ -257,6 +267,30 @@ func (in Input) Encode(dst io.Writer, src io.Reader, facts Facts) error {
 // Decode is the common gate for receipt and recovery. No caller may
 // publish the private destination before validating the entire record.
 func Decode(dst io.Writer, src io.Reader) (Input, Facts, error) {
+	in, facts, err := readDescriptor(src)
+	if err != nil {
+		return Input{}, Facts{}, err
+	}
+	if err := in.transfer(dst, src, true); err != nil {
+		return Input{}, Facts{}, err
+	}
+	return in, facts, nil
+}
+
+// DescriptorSize is the fixed prefix carried by Raft. The remaining
+// framed chunks live in the immutable segment named by this prefix.
+func DescriptorSize() int { return binary.Size(descriptor{}) + sha256.Size }
+
+// Inspect verifies the descriptor alone. Stepping, voting after restart
+// and execution also require Decode over the descriptor and its segment.
+func Inspect(raw []byte) (Input, Facts, error) {
+	if len(raw) != DescriptorSize() {
+		return Input{}, Facts{}, ErrFormat
+	}
+	return readDescriptor(bytes.NewReader(raw))
+}
+
+func readDescriptor(src io.Reader) (Input, Facts, error) {
 	var d descriptor
 	h := sha256.New()
 	if err := binary.Read(io.TeeReader(src, h), binary.BigEndian, &d); err != nil {
@@ -275,9 +309,6 @@ func Decode(dst io.Writer, src io.Reader) (Input, Facts, error) {
 	}
 	if sum != [32]byte(h.Sum(nil)) {
 		return Input{}, Facts{}, ErrIntegrity
-	}
-	if err := d.Input.transfer(dst, src, true); err != nil {
-		return Input{}, Facts{}, err
 	}
 	return d.Input, d.Facts, nil
 }
