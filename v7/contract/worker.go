@@ -350,21 +350,24 @@ type CheckinReply struct {
 	DiskNeed      map[string]uint64 `json:"disk_need,omitempty"` // volume ID -> bytes wanted above the floor
 	Tools         []string          `json:"tools,omitempty"`     // every needs.tools name of live jobs; the worker reports checked and found names in inventory
 
-	PrepareKey  string             `json:"prepare_key,omitempty"`  // this worker's next ranked environment build
-	PrepareID   string             `json:"prepare_id,omitempty"`   // durable request which the worker echoes
-	PrepareLogs bool               `json:"prepare_logs,omitempty"` // a job on this receipt accepts logs
-	Recipe      *EnvironmentRecipe `json:"recipe,omitempty"`       // omitted when the worker already holds PrepareKey
+	// Release the reported builder or retry only for this exact preparation.
+	ReleasePreparations map[string]string  `json:"release_preparations,omitempty"`
+	PrepareKey          string             `json:"prepare_key,omitempty"`  // this worker's next ranked environment build
+	PrepareID           string             `json:"prepare_id,omitempty"`   // durable request which the worker echoes
+	PrepareLogs         bool               `json:"prepare_logs,omitempty"` // a job on this receipt accepts logs
+	Recipe              *EnvironmentRecipe `json:"recipe,omitempty"`       // omitted when the worker already holds PrepareKey
 }
 
 // WorkerDetails can be fetched ahead of the next check-in. A start,
 // stop, release or preparation order always comes from a bound reply.
 type WorkerDetails struct {
-	Machine  string             `json:"machine"`
-	Session  string             `json:"session"`
-	Ledger   string             `json:"ledger"`
-	DiskNeed map[string]uint64  `json:"disk_need,omitempty"`
-	Tools    []string           `json:"tools,omitempty"`
-	Recipe   *EnvironmentRecipe `json:"recipe,omitempty"`
+	ReleasePreparations map[string]string  `json:"release_preparations,omitempty"`
+	Machine             string             `json:"machine"`
+	Session             string             `json:"session"`
+	Ledger              string             `json:"ledger"`
+	DiskNeed            map[string]uint64  `json:"disk_need,omitempty"`
+	Tools               []string           `json:"tools,omitempty"`
+	Recipe              *EnvironmentRecipe `json:"recipe,omitempty"`
 }
 
 func (r CheckinReply) FitsControl() bool {
@@ -394,12 +397,13 @@ type EnvironmentPreparation struct {
 // OtherPreparation returns the recipe occupying the worker's serial builder
 // if it is different from the requested key.
 func OtherPreparation(reports map[string]EnvironmentPreparation, key string) string {
+	var first string
 	for active, report := range reports {
-		if active != key && report.State == EnvironmentBuilding {
-			return active
+		if active != key && report.State == EnvironmentBuilding && (first == "" || active < first) {
+			first = active
 		}
 	}
-	return ""
+	return first
 }
 
 // EnvironmentBuildLimit bounds a background preparation, including downloads.

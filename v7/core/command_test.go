@@ -332,9 +332,13 @@ func executorWithLimits(t *testing.T, dir string, upgrade bool, limits paged.Lim
 		}
 	})
 	v1 := program{decode: decodeAdminV1, apply: (*adminCommand).apply}
-	e := &executor{data: s, versions: map[uint16]program{1: v1, command.WorkerExecutor: {apply: (*adminCommand).apply}}}
+	e := &executor{data: s, scratch: dir, versions: map[uint16]program{
+		1:                      v1,
+		command.WorkerExecutor: {apply: (*adminCommand).apply},
+		command.PlanExecutor:   {apply: (*adminCommand).apply},
+	}}
 	if upgrade {
-		e.versions[command.WorkerExecutor+1] = program{decode: func(context.Context, command.Input, []byte, *io.SectionReader) (*adminCommand, error) {
+		e.versions[command.PlanExecutor+1] = program{decode: func(context.Context, command.Input, []byte, *io.SectionReader) (*adminCommand, error) {
 			t.Fatal("used new defaults on an old command")
 			return nil, command.ErrFormat
 		}, apply: func(*adminCommand, *paged.View, *store.PagedTx, *paged.Cursor, command.Facts) (bool, error) {
@@ -367,7 +371,7 @@ func commandBase(t *testing.T, e *executor) {
 
 func testChoices(e *executor) command.Facts {
 	base := e.data.Current()
-	return command.Facts{Executor: command.WorkerExecutor, Canonicalizer: 1, BaseRoot: base.Digest, BaseIndex: base.Index, BaseTerm: base.Term, Sequence: base.Sequence, Index: base.Index + 1, Term: 2, OpenedAt: 10, Clock: 2e9 + int64(base.Sequence), Seed: sha256.Sum256([]byte(fmt.Sprint(base.Sequence))), Verdict: 1}
+	return command.Facts{Executor: command.PlanExecutor, Canonicalizer: 1, BaseRoot: base.Digest, BaseIndex: base.Index, BaseTerm: base.Term, Sequence: base.Sequence, Index: base.Index + 1, Term: 2, OpenedAt: 10, Clock: 2e9 + int64(base.Sequence), Seed: sha256.Sum256([]byte(fmt.Sprint(base.Sequence))), Verdict: 1}
 }
 
 func captureAdmin(t *testing.T, req command.Request, body any) (command.Input, []byte) {

@@ -31,6 +31,7 @@ const (
 	workerLaunch
 	workerEvidence
 	workerDetails
+	workerPlan
 )
 
 func workerKey(index uint64, id string) paged.Key {
@@ -139,9 +140,15 @@ type placementSample struct {
 	ReplanRAM bool
 }
 
-func (m *machine) restoreSample(v *paged.View, term uint64) error {
+func (m *machine) restoreSample(v *paged.View, term uint64, planning bool) error {
 	var row placementSample
-	err := readWorkerJSON(v, workerKey(workerSample, m.rec.ID), &row)
+	read := func(step *paged.View) error { return readWorkerJSON(step, workerKey(workerSample, m.rec.ID), &row) }
+	var err error
+	if planning {
+		err = v.ReadStep(read)
+	} else {
+		err = read(v)
+	}
 	if errors.Is(err, paged.ErrMissing) {
 		return nil
 	}
@@ -158,6 +165,11 @@ func (m *machine) restoreSample(v *paged.View, term uint64) error {
 	// The previous heartbeat supplies custody clocks, gaps and resource
 	// readings. Its bulk readiness and cache lists serve planning only.
 	// A new heartbeat brings its own bound inventory.
+	if planning && c.Evidence != nil {
+		if err := v.ReadStep(func(step *paged.View) error { return attachEvidence(step, &c) }); err != nil {
+			return err
+		}
+	}
 	m.lost = row.Lost
 	m.sample, m.ready, m.cached, m.reported = c.Sample, c.Ready, c.Cached, len(c.Attempts)
 	m.period, m.lastSeen, m.gaps = row.Period, row.LastSeen, row.Gaps
@@ -173,12 +185,15 @@ func (m *machine) restoreSample(v *paged.View, term uint64) error {
 // Neither belongs in a continuation, and retries stop at the receipt
 // before selecting or touching either payload.
 type custodyBase struct {
-	machine  string
-	previous *store.Machine
-	report   contract.Checkin
+	plan        contract.Plan
+	live        map[string]string
+	prepareJobs []string
+	machine     string
+	previous    *store.Machine
+	report      contract.Checkin
 }
 
-func (a *adminCommand) bindCustody(ctx context.Context, data *paged.Store, root paged.Root) error {
+func (a *adminCommand) bindCustody(ctx context.Context, data *paged.Store, root paged.Root, f command.Facts) error {
 	b := new(custodyBase)
 	a.custodyBase = b
 	switch r := a.value.(type) {
@@ -187,6 +202,11 @@ func (a *adminCommand) bindCustody(ctx context.Context, data *paged.Store, root 
 		if r.Evidence != nil {
 			err := data.InputStep(ctx, root, func(v *paged.View) error { return attachEvidence(v, &b.report) })
 			if err != nil {
+				return err
+			}
+		}
+		if f.Executor >= command.PlanExecutor {
+			if err := b.bindPreparation(ctx, data, root, f.Term); err != nil {
 				return err
 			}
 		}
@@ -216,6 +236,9 @@ func (a *adminCommand) bindCustody(ctx context.Context, data *paged.Store, root 
 			return paged.ErrCorrupt
 		}
 		b.previous = &rec
+		if rec.Preparation != nil {
+			b.prepareJobs = append(b.prepareJobs, rec.Preparation.Jobs...)
+		}
 		return nil
 	})
 }
@@ -234,6 +257,7 @@ const (
 	custodyIndex
 	custodyWrite
 	custodyFinish
+	custodyRelease
 )
 
 const (
@@ -300,6 +324,9 @@ type custodyEdit struct {
 }
 
 func (a *adminCommand) custody(v *paged.View, t *store.PagedTx, c *paged.Cursor, f command.Facts) (bool, error) {
+	if c.Phase == custodyRelease {
+		return false, a.releaseBuilders(v, t, c)
+	}
 	if c.Phase == custodyFinish {
 		return a.jobs(v, t, c, f)
 	}
@@ -565,7 +592,7 @@ func (s *custodyStep) scanFleet() error {
 	if m.rec.ID != id.String() {
 		return paged.ErrCorrupt
 	}
-	if err := m.restoreSample(s.v, s.f.Term); err != nil {
+	if err := m.restoreSample(s.v, s.f.Term, false); err != nil {
 		return err
 	}
 	inv := &m.rec.Inventory
@@ -629,13 +656,13 @@ func (s *custodyStep) scanDeletions() error {
 }
 
 func (s *custodyStep) scanPreparation() error {
-	m := s.req.custodyBase.previous
-	if m == nil || m.Preparation == nil || s.Preparation >= uint64(len(m.Preparation.Jobs)) {
+	base := s.req.custodyBase
+	if s.Preparation >= uint64(len(base.prepareJobs)) {
 		s.custodyProgress.After = custodyPage(custodyExtension, 0)
 		s.c.Phase = custodyExtensions
 		return nil
 	}
-	id := m.Preparation.Jobs[s.Preparation]
+	id := base.prepareJobs[s.Preparation]
 	s.Preparation++
 	j, err := loadWorkerJob(s.v, id)
 	if err != nil {
@@ -699,20 +726,14 @@ func (s *custodyStep) scanExtension() error {
 func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[string]store.PagedAttempt) error {
 	if rec := s.req.custodyBase.previous; rec != nil {
 		m := &machine{rec: *rec}
-		if err := m.restoreSample(s.v, s.f.Term); err != nil {
+		if err := m.restoreSample(s.v, s.f.Term, false); err != nil {
 			return err
 		}
 		q.machines[m.rec.ID] = m
 	}
-	if _, err := readWorkerRow(s.v, store.Policies, "policy", &q.policyDoc); err != nil {
+	if err := readPolicy(s.v, q); err != nil {
 		return err
 	}
-	policy, err := parsePolicy([]byte(q.policyDoc.YAML))
-	if err != nil {
-		return err
-	}
-	policy.Revision = q.policyDoc.Revision
-	q.policy = policy
 	s.retained = map[contract.AttemptRef]store.PagedAttempt{}
 	var data bytes.Buffer
 	for n := uint64(1); n <= s.Inputs; n++ {
@@ -773,6 +794,7 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 func (s *custodyStep) decide() error {
 	q := queueImage(Config{Clock: contract.NewFakeClock(s.now), Variants: environment.Variants, FileRetention: DefaultFileRetention})
 	q.openedAt = time.Unix(0, s.f.OpenedAt).UTC()
+	q.plan, q.liveDemand = s.req.custodyBase.plan, s.req.custodyBase.live
 	jobs := map[string]pagedJob{}
 	grants := map[string]store.PagedAttempt{}
 	if err := s.image(q, jobs, grants); err != nil {
@@ -853,8 +875,12 @@ func (s *custodyStep) decide() error {
 		}
 		// Only the authorizing call reads the applied action set. Duplicate
 		// lookups receive the acknowledgement vector in the round receipt.
-		if err := budgetReply(s.tx.Batch(), report, &reply); err != nil {
-			return err
+		if s.f.Executor < command.PlanExecutor || len(report.Environments) == 0 {
+			if err := budgetReply(s.tx.Batch(), report, &reply); err != nil {
+				return err
+			}
+		} else {
+			releasePreparations(report, &reply, nil)
 		}
 		if err := putJSON(s.tx.Batch(), workerKey(workerReply, s.machine), reply); err != nil {
 			return err
@@ -979,6 +1005,11 @@ func (s *custodyStep) changes(w *txn, jobs map[string]pagedJob, grants map[strin
 		}
 	}
 	for _, o := range w.obs {
+		// The custody view lacks external files. Mark the recipe for
+		// reconstruction from the immutable manifest before learning.
+		if s.f.Executor >= command.PlanExecutor && jobs[o.Job].SpecRef != 0 {
+			o.Work = ""
+		}
 		if err := s.enqueueEdit(custodyEdit{Observation: &o}); err != nil {
 			return err
 		}
@@ -1115,20 +1146,7 @@ func (s *custodyStep) persistEdit() error {
 		return writeRow(s.tx, store.Machines, edit.Machine.ID, edit.Machine)
 	case edit.Grant != nil:
 		a := edit.Grant
-		if a.KeptRef != 0 {
-			k := paged.Key{Space: paged.Attempt, Owner: a.KeptRef}
-			old, err := s.v.Seek(k)
-			if err != nil && err != io.EOF {
-				return err
-			}
-			if old.Key == k {
-				if err := s.tx.Batch().Delete(k); err != nil {
-					return err
-				}
-			}
-			a.KeptRef = 0
-		}
-		if err := s.tx.PutAttempt(a); err != nil {
+		if err := putRestoredAttempt(s.tx, a); err != nil {
 			return err
 		}
 		key, err := s.jobKey(activeAttempt, a.Ref.Job)
@@ -1157,6 +1175,25 @@ func (s *custodyStep) persistEdit() error {
 		return appendPaged(s.tx, store.Logs, edit.Log, edit.Log.Job, edit.Log.At.UnixNano())
 	}
 	return paged.ErrCorrupt
+}
+
+// Once a restored attempt changes, the new control is authoritative.
+// Reapplying the seed projection would lose a later stop or replacement.
+func putRestoredAttempt(t *store.PagedTx, a *store.PagedAttempt) error {
+	if a.KeptRef != 0 {
+		k := paged.Key{Space: paged.Attempt, Owner: a.KeptRef}
+		old, err := t.Batch().View().Seek(k)
+		if err != nil && err != io.EOF {
+			return err
+		}
+		if old.Key == k {
+			if err := t.Batch().Delete(k); err != nil {
+				return err
+			}
+		}
+		a.KeptRef = 0
+	}
+	return t.PutAttempt(a)
 }
 
 func appendPaged(t *store.PagedTx, table string, value any, cols ...any) error {
@@ -1211,7 +1248,7 @@ func budgetReply(b *paged.Batch, c contract.Checkin, r *contract.CheckinReply) e
 	if bound.FitsControl() {
 		return nil
 	}
-	details := contract.WorkerDetails{Machine: c.Machine, Session: c.Session, Ledger: c.Ledger, DiskNeed: r.DiskNeed, Tools: r.Tools, Recipe: r.Recipe}
+	details := contract.WorkerDetails{ReleasePreparations: r.ReleasePreparations, Machine: c.Machine, Session: c.Session, Ledger: c.Ledger, DiskNeed: r.DiskNeed, Tools: r.Tools, Recipe: r.Recipe}
 	data, err := json.Marshal(details)
 	if err != nil {
 		return err
@@ -1220,6 +1257,7 @@ func budgetReply(b *paged.Batch, c contract.Checkin, r *contract.CheckinReply) e
 		return command.ErrLimit
 	}
 	version := contract.VersionOf(data)
+	bound.ReleasePreparations = nil
 	bound.DiskNeed, bound.Tools, bound.Recipe = nil, nil, nil
 	bound.Details = &version
 	if !bound.FitsControl() {
@@ -1632,4 +1670,122 @@ func (s *custodyStep) loseMachine(d decision, event command.Event) error {
 		}
 		return nil
 	})
+}
+
+func readPolicy(v *paged.View, q *Queue) error {
+	if _, err := readWorkerRow(v, store.Policies, "policy", &q.policyDoc); err != nil {
+		return err
+	}
+	policy, err := parsePolicy([]byte(q.policyDoc.YAML))
+	if err != nil {
+		return err
+	}
+	policy.Revision = q.policyDoc.Revision
+	q.policy = policy
+	return nil
+}
+
+// Only recipes can occupy the serial builder. Walk the live sources of
+// the demand reducer, skipping manifests and all registration claims.
+func nextRecipeSource(v *paged.View, after paged.Key, claim func(string, string)) (paged.Key, error) {
+	r, err := v.Next(after)
+	if err != nil {
+		return after, err
+	}
+	if r.Space != paged.Demand || r.Owner != store.DemandJobs {
+		return after, io.EOF
+	}
+	var src store.DemandSource
+	if err := readJSON(v, r.Key, &src); err != nil {
+		return after, err
+	}
+	var ext *contract.Extension
+	if src.Digest != "" {
+		ext, err = demandExtension(v, src.Digest)
+		if err != nil {
+			return after, err
+		}
+	}
+	j, err := loadWorkerJob(v, src.ID)
+	if err != nil {
+		return after, err
+	}
+	liveRecipes(j, ext, src.Class, claim)
+	return r.Key, nil
+}
+
+func (b *custodyBase) bindPreparation(ctx context.Context, data *paged.Store, root paged.Root, term uint64) error {
+	return data.ReadControl(ctx, func(v *paged.View) error {
+		if v.Root() != root {
+			return paged.ErrBase
+		}
+		var h planHistory
+		err := readWorkerJSON(v, workerKey(workerPlan, b.machine), &h)
+		if errors.Is(err, paged.ErrMissing) || err == nil && h.Term != term {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		b.plan = h.Plan
+		r := b.plan.Prewarm[b.machine]
+		if r == nil {
+			return nil
+		}
+		b.prepareJobs = slices.Clone(b.plan.PrewarmJobs[b.machine])
+		active := contract.OtherPreparation(b.report.Environments, r.Key)
+		if active == "" {
+			return nil
+		}
+		b.live = map[string]string{}
+		after := paged.Key{Space: paged.Demand}
+		for b.live[active] != "production" {
+			err = v.ReadStep(func(step *paged.View) error {
+				var err error
+				after, err = nextRecipeSource(step, after, func(key, class string) {
+					if key == active && class == "production" {
+						b.live[key] = class
+					}
+				})
+				return err
+			})
+			if err == io.EOF {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// Recheck the surviving claims after reconciliation, including cascades.
+// The private reply starts with all reported receipts marked for release.
+func (a *adminCommand) releaseBuilders(v *paged.View, t *store.PagedTx, c *paged.Cursor) error {
+	report := a.custodyBase.report
+	key := workerKey(workerReply, report.Machine)
+	var reply contract.CheckinReply
+	if err := readWorkerJSON(v, key, &reply); err != nil {
+		return err
+	}
+	before := len(reply.ReleasePreparations)
+	if before != 0 {
+		next, err := nextRecipeSource(v, c.After, func(key, class string) { delete(reply.ReleasePreparations, key) })
+		if err == nil {
+			c.After = next
+			if len(reply.ReleasePreparations) == before {
+				return nil
+			}
+			return putJSON(t.Batch(), key, reply)
+		}
+		if err != io.EOF {
+			return err
+		}
+	}
+	c.Phase, c.After = custodyFinish, paged.Key{}
+	if err := budgetReply(t.Batch(), report, &reply); err != nil {
+		return err
+	}
+	return putJSON(t.Batch(), key, reply)
 }

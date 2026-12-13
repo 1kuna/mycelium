@@ -97,7 +97,22 @@ func compareDemand(t *testing.T, e *env, r *executor, round uint64) contract.Che
 	got := readWorkerDemand(t, r, reply)
 	e.q.mu.Lock()
 	want := e.q.neededKeys(true)
+	wantLive := e.q.neededKeys(false)
 	e.q.mu.Unlock()
+	must(t, r.data.ReadControl(t.Context(), func(v *paged.View) error {
+		_, clock, err := currentDemand(v)
+		if err != nil {
+			return err
+		}
+		gotLive, err := r.planDemand(v, clock)
+		if err != nil {
+			return err
+		}
+		if !maps.Equal(gotLive, wantLive) {
+			t.Fatalf("live demand differs across %d keys", len(wantLive))
+		}
+		return nil
+	}))
 	if !maps.Equal(want, got) {
 		for k, v := range want {
 			if got[k] != v {
@@ -140,20 +155,28 @@ func testDemandEnvelope(t *testing.T, sizes [][3]int) {
 				if migrated {
 					dir := t.TempDir()
 					r = executorWithLimits(t, dir, false, demandLimits)
+					var peak int64
+					var checkpoints int
+					measure := func() {
+						entries, err := os.ReadDir(dir)
+						must(t, err)
+						var size int64
+						for _, entry := range entries {
+							info, err := entry.Info()
+							must(t, err)
+							size += info.Size()
+						}
+						checkpoints++
+						peak = max(peak, size)
+					}
+					r.data.SeedCheckpoint = measure
 					_, journal, _ := migrateInto(t, e, r)
 					must(t, journal.Close())
 					root := r.data.Current()
-					entries, err := os.ReadDir(dir)
-					must(t, err)
-					var size int64
-					for _, entry := range entries {
-						info, err := entry.Info()
-						must(t, err)
-						size += info.Size()
-					}
-					t.Logf("seed root %d bytes, database and WAL %d", root.Bytes, size)
-					if size > 512<<20 {
-						t.Fatalf("seed scratch grew to %d bytes", size)
+					measure()
+					t.Logf("seed root %d bytes, peak database and WAL %d over %d checkpoints", root.Bytes, peak, checkpoints)
+					if peak > 512<<20 || checkpoints < 2 {
+						t.Fatalf("seed scratch peaked at %d bytes in %d checkpoints", peak, checkpoints)
 					}
 					must(t, r.data.Close())
 					r = executorWithLimits(t, dir, false, demandLimits)

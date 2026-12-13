@@ -31,8 +31,18 @@ func (s *Store) Replace(ctx context.Context, base Root, next Position, fn func(*
 		if b.err != nil {
 			return b.err
 		}
-		return b.seed.Commit()
+		return b.commitSeed()
 	})
+}
+
+func (b *Batch) commitSeed() error {
+	if err := b.seed.Commit(); err != nil {
+		return err
+	}
+	if observe := b.store.SeedCheckpoint; observe != nil {
+		observe()
+	}
+	return nil
 }
 
 // Seed conversion writes only an unpublished generation. Group small
@@ -40,7 +50,7 @@ func (s *Store) Replace(ctx context.Context, base Root, next Position, fn func(*
 // object, page, digest and reference individually.
 func (b *Batch) flushSeed() error {
 	if b.seed != nil {
-		if err := b.seed.Commit(); err != nil {
+		if err := b.commitSeed(); err != nil {
 			return err
 		}
 	}

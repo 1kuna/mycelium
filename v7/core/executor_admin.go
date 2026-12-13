@@ -67,6 +67,7 @@ type adminCommand struct {
 	checkpoint           []string
 	event                command.Event
 	custodyBase          *custodyBase
+	planning             *planExecution
 }
 
 func streamedBody(op command.Op) bool {
@@ -74,7 +75,7 @@ func streamedBody(op command.Op) bool {
 }
 
 func isSubmission(op command.Op) bool {
-	return op == command.Submit || op == command.SubmitNotify || op == command.QueueReplicas
+	return op == command.Submit || op == command.SubmitNotify || op == command.QueueReplicas || op == command.Replicas
 }
 
 func (a *adminCommand) close() {
@@ -105,6 +106,11 @@ func decodeAdminV1(ctx context.Context, in command.Input, raw []byte, spool *io.
 	var method string
 	var canonical any
 	switch in.Op {
+	case command.Plan:
+		if in.Event != (command.Event{Op: command.Plan}) || in.Epoch != 0 {
+			return nil, command.ErrFormat
+		}
+		method, canonical = "plan", in.Event
 	case command.LoseMachine:
 		if in.Event.Ordinal == 0 || in.Event.Cutoff == 0 || in.Event.Phase != 0 || in.Event.Attempt != 0 || in.Event.Success != 0 {
 			return nil, command.ErrFormat
@@ -514,7 +520,9 @@ func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 		return a.appendLogs(v, t, c, f)
 	case command.Checkin, command.Complete, command.PublishCheckpoint, command.LoseMachine:
 		return a.custody(v, t, c, f)
-	case command.Submit, command.SubmitNotify, command.QueueReplicas, command.Pause, command.Resume, command.Cancel, command.CancelKey, command.ResolveOpened:
+	case command.Plan:
+		return a.planning.apply(t, c, f)
+	case command.Replicas, command.Submit, command.SubmitNotify, command.QueueReplicas, command.Pause, command.Resume, command.Cancel, command.CancelKey, command.ResolveOpened:
 		return a.jobs(v, t, c, f)
 	case command.SetSetting:
 		return a.write(t, c, store.Settings, a.value)

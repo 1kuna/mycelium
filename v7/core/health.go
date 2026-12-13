@@ -1,7 +1,10 @@
 package core
 
 import (
+	"cmp"
 	"encoding/json"
+	"maps"
+	"slices"
 	"time"
 
 	"mycelium/v7/contract"
@@ -22,16 +25,24 @@ func capacityKeys(p contract.Plan) map[missKey]bool {
 // observations so a long-lived block stays counted after it clears.
 func recordCapacityChanges(w *txn, previous, current contract.Plan) {
 	old, next := capacityKeys(previous), capacityKeys(current)
-	for k := range old {
+	for _, k := range orderedMisses(old) {
 		if !next[k] {
 			w.recordCapacity(contract.CapacityMiss{At: previous.At, Machine: k.machine, Job: k.job, Cause: k.cause, Project: k.project})
 		}
 	}
-	for k := range next {
+	for _, k := range orderedMisses(next) {
 		if !old[k] {
 			w.recordCapacity(contract.CapacityMiss{At: current.At, Machine: k.machine, Job: k.job, Cause: k.cause, Project: k.project})
 		}
 	}
+}
+
+func orderedMisses(set map[missKey]bool) []missKey {
+	keys := slices.Collect(maps.Keys(set))
+	slices.SortFunc(keys, func(a, b missKey) int {
+		return cmp.Or(cmp.Compare(a.machine, b.machine), cmp.Compare(a.job, b.job), cmp.Compare(a.cause, b.cause), cmp.Compare(a.project, b.project))
+	})
+	return keys
 }
 
 type capacitySlot struct{ machine, slot string }
@@ -76,8 +87,17 @@ func projectIdleSlots(p contract.Plan, previous map[projectSlot]time.Time) map[p
 	return next
 }
 
+func orderedSlots(previous map[projectSlot]time.Time) []projectSlot {
+	keys := slices.Collect(maps.Keys(previous))
+	slices.SortFunc(keys, func(a, b projectSlot) int {
+		return cmp.Or(cmp.Compare(a.machine, b.machine), cmp.Compare(a.slot, b.slot), cmp.Compare(a.project, b.project))
+	})
+	return keys
+}
+
 func recordClosedCapacitySpells(w *txn, through time.Time, previous, next map[projectSlot]time.Time) {
-	for slot, since := range previous {
+	for _, slot := range orderedSlots(previous) {
+		since := previous[slot]
 		if _, open := next[slot]; !open && through.After(since) {
 			w.recordCapacity(slot.spell(since, through))
 		}

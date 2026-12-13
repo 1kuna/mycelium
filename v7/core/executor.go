@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"sync"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
@@ -20,6 +21,8 @@ import (
 // as long as any suffix or confirmed generation can name them.
 type executor struct {
 	data     *paged.Store
+	scratch  string
+	planning sync.Mutex
 	versions map[uint16]program
 }
 
@@ -190,8 +193,16 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 		return nil, nil, command.ErrIntegrity
 	}
 	if a.workerCommand() {
-		err := e.data.Ingress(func() error { return a.bindCustody(ctx, e.data, base) })
+		err := e.data.Ingress(func() error { return a.bindCustody(ctx, e.data, base, f) })
 		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if in.Op == command.Plan || in.Op == command.Replicas {
+		if f.Executor < command.PlanExecutor {
+			return nil, nil, command.ErrFormat
+		}
+		if err := e.preparePlan(ctx, base, a, f); err != nil {
 			return nil, nil, err
 		}
 	}

@@ -319,7 +319,7 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 // publishCheckin installs volatile placement inputs after the custody write.
 func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, reply *contract.CheckinReply) {
 	q.publishContact(c, now, changed, reply)
-	reply.Needed = q.neededKeys(true)
+	reply.Needed = q.collectDemand(true, func(live map[string]string) { releasePreparations(c, reply, live) })
 }
 
 func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, reply *contract.CheckinReply) {

@@ -103,16 +103,6 @@ func (w *worker) acceptDemand(c contract.Checkin, r contract.CheckinReply, priva
 	})
 }
 
-func (w *worker) demandNeeded(key string) bool {
-	d := &w.demand
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if !d.current || d.db == nil || !w.clock.Now().Before(d.expires) || d.target.Next != 0 && w.clock.Now().UnixNano() >= d.target.Next {
-		return false
-	}
-	return d.holds(key, "")
-}
-
 func (d *demandState) holds(key, protection string) bool {
 	var held bool
 	err := d.db.QueryRow("SELECT EXISTS(SELECT 1 FROM installed WHERE key IN (?,?))", key, protection).Scan(&held)
