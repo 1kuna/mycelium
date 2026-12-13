@@ -1085,6 +1085,55 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(PoolState(state.path, client, "fixture").keys, pool.sets)
                 client.cancel_submission.assert_not_called()
 
+    async def test_shutdown_bounds_stalled_client_write_by_generation_grace(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        from mycelium.serving import Gateway, PoolState
+
+        client = self.one_worker()
+        with tempfile.TemporaryDirectory() as tmp:
+            state = PoolState(Path(tmp, "state"), client, "fixture")
+            state.keys = {"old": ["engine"]}
+            state.persistent = True
+            pool = Gateway(client, {"project": "fixture"}, "demo", "caller", state, 1)
+            app = pool.app()
+            async with TestClient(TestServer(app)) as http:
+                relay = await http.ws_connect("/replica/engine/1",
+                                              headers={"Authorization": "Bearer " + state.relay_key})
+                turn = asyncio.create_task(http.post("/v1/chat/completions", read_bufsize=1024,
+                                                      headers={"Authorization": "Bearer caller"},
+                                                      json={"model": "demo", "stream": True}))
+                key = (await relay.receive_json())["id"]
+                await relay.send_json(dict(id=key, status=200, stream=True))
+                prefix = key.to_bytes(8, "big")
+                await relay.send_bytes(prefix + b"data: first\n\n")
+                stream = await turn
+                self.assertEqual(await stream.content.readline(), b"data: first\n")
+                # Stop reading HTTP. Fill the socket while staying below
+                # the relay's 256-frame overflow guard, then finish generation.
+                frame = prefix + bytes(65536)
+                for _ in range(160):
+                    await relay.send_bytes(frame)
+                await relay.send_json(dict(id=key, done=True))
+
+                async def receive_close():
+                    async for _ in relay:
+                        pass
+
+                reader = asyncio.create_task(receive_close())
+                replica = pool.connected["engine"]
+                grace = 0.25
+                loop = asyncio.get_running_loop()
+                started = loop.time()
+                try:
+                    with patch("mycelium.serving.REQUEST_SECONDS", grace):
+                        await asyncio.wait_for(app.shutdown(), grace + 1)
+                    self.assertGreaterEqual(loop.time() - started, grace)
+                    self.assertEqual(replica.active, 0)
+                    await asyncio.wait_for(reader, 1)
+                finally:
+                    stream.close()
+                    reader.cancel()
+
     async def test_unmeasured_growth_uses_busy_engine(self):
         from aiohttp import web
         from aiohttp.test_utils import TestClient, TestServer

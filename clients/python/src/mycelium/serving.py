@@ -167,7 +167,7 @@ class Replica:
         self.attempt = attempt
         self.incarnation = secrets.token_hex(16)
         self.ids = itertools.count()
-        self.active = 0
+        self.clients = {}
         self.streams = 0
         self.idle = asyncio.Event()
         self.idle.set()
@@ -209,7 +209,8 @@ class Replica:
 
     async def answer(self, request, body):
         self.idle.clear()
-        self.active += 1
+        task = asyncio.current_task()
+        self.clients[task] = request.transport
         is_stream = body.get("stream") is True
         self.streams += int(is_stream)
         key = next(self.ids)
@@ -264,10 +265,14 @@ class Replica:
                     with contextlib.suppress(ConnectionError):
                         await self.ws.send_json({"id": key, "cancel": True})
             finally:
-                self.active -= 1
+                del self.clients[task]
                 self.streams -= int(is_stream)
                 if not self.active:
                     self.idle.set()
+
+    @property
+    def active(self):
+        return len(self.clients)
 
     @property
     def draining(self):
@@ -460,7 +465,16 @@ class Gateway:
             replicas = list(self.connected.values())
             for replica in replicas:
                 replica.drain_started.set()
-            await wait_idle(replicas)
+            try:
+                await asyncio.wait_for(wait_idle(replicas), timeout=REQUEST_SECONDS)
+            except asyncio.TimeoutError:
+                # A blocked HTTP write can outlive generation even after the
+                # relay sent its final frame. Drop only the remaining turns.
+                for replica in replicas:
+                    for task, transport in replica.clients.items():
+                        if transport is not None:
+                            transport.abort()
+                        task.cancel()
             await self.cancel_replacement()
             if self.state.persistent or self.replacement:
                 await asyncio.gather(*(replica.ws.close() for replica in replicas))
