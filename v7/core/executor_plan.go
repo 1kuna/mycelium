@@ -103,7 +103,7 @@ func (e *executor) preparePlan(ctx context.Context, base paged.Root, a *adminCom
 			return paged.ErrBase
 		}
 		q := queueImage(Config{Clock: contract.NewFakeClock(time.Unix(0, f.Clock).UTC()), Variants: environment.Variants, Planner: plan.New(), Learn: learn.Build, FileRetention: DefaultFileRetention})
-		q.cfg.protectOpenings = f.Executor >= command.OpeningExecutor
+		q.cfg.protectOpenings = f.Executor == command.OpeningExecutor
 		q.openedAt = time.Unix(0, f.OpenedAt).UTC()
 		p := &planExecution{rows: map[string]*pagedJob{}, grants: map[string]store.PagedAttempt{}}
 		a.planning = p
@@ -255,11 +255,8 @@ func planRows(v *paged.View, table string, fn func(*paged.View, int64) error) er
 	}
 }
 
-func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
-	if err := readPolicy(v, q); err != nil {
-		return err
-	}
-	if err := planRows(v, store.Machines, func(pin *paged.View, n int64) error {
+func readPlanMachines(v *paged.View, machines map[string]*machine, term uint64) error {
+	return planRows(v, store.Machines, func(pin *paged.View, n int64) error {
 		m := new(machine)
 		err := pin.ReadStep(func(step *paged.View) error {
 			return readWorkerJSON(step, store.Column(store.Machines, n, "data"), &m.rec)
@@ -267,12 +264,19 @@ func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
 		if err != nil {
 			return err
 		}
-		if err := m.restoreSample(pin, f.Term, true); err != nil {
+		if err := m.restoreSample(pin, term, true); err != nil {
 			return err
 		}
-		q.machines[m.rec.ID] = m
+		machines[m.rec.ID] = m
 		return nil
-	}); err != nil {
+	})
+}
+
+func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
+	if err := readPolicy(v, q); err != nil {
+		return err
+	}
+	if err := readPlanMachines(v, q.machines, f.Term); err != nil {
 		return err
 	}
 	if err := planRows(v, store.Observations, func(pin *paged.View, n int64) error {

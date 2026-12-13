@@ -101,8 +101,7 @@ func (p *pass) withOpenings(visit func()) *fence {
 		if f.r.m == nil {
 			p.countRunning(f.head.v, 1)
 		} else {
-			f.r.m.setupFree--
-			p.hold(f.r, f.opening.Devices, &holder{})
+			p.chargeStart(f.r, f.opening.Devices)
 		}
 		held++
 	}
@@ -181,12 +180,12 @@ func openingDemand(r *route, cards []string) map[string]uint64 {
 	return demand
 }
 
-func (p *pass) precedingOpenings(r *route) []string {
+func (p *pass) precedingOpenings() []string {
+	// The prefix is transitive: a slot on another machine can change
+	// whether an intervening local head still has a viable opening.
 	var prior []string
 	for _, f := range p.claims {
-		if f.r.m == r.m || f.head.v.Project == r.j.v.Project || f.head.v.Group != "" && f.head.v.Group == r.j.v.Group {
-			prior = append(prior, f.head.v.ID)
-		}
+		prior = append(prior, f.head.v.ID)
 	}
 	return prior
 }

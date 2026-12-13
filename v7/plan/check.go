@@ -144,13 +144,12 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 				fail("job %s has no history but starts on %s/%d, not the tie order's %s/%d", id, r.m.v.ID, r.vi, first.m.v.ID, first.vi)
 			}
 		}
-		if !slices.Equal(st.AfterOpenings, p.precedingOpenings(r)) {
+		if !slices.Equal(st.AfterOpenings, p.precedingOpenings()) {
 			fail("start of %s lost its protected heads", id)
 		}
 		if st.AfterPrewarm != r.m.preparationKey {
 			fail("start of %s lost its preparation order", id)
 		}
-		r.m.setupFree--
 		p.take(r, st.Devices)
 		return
 	}
@@ -161,7 +160,9 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 		if recipe := pl.Prewarm[m.v.ID]; recipe != nil {
 			for _, r := range routes {
 				if r.m == m && r.missing != nil && r.missing.Key == recipe.Key {
-					p.commitPreparation(m, recipe.Key, r.preparationDisk())
+					if result := p.admit(builder(m, recipe.Key, r.preparationDisk()), true); result.deficit != "" {
+						fail("prewarm on %s failed admission: %s", m.v.ID, result.deficit)
+					}
 					break
 				}
 			}

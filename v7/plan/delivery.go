@@ -1,7 +1,6 @@
 package plan
 
 import (
-	"cmp"
 	"maps"
 	"slices"
 	"time"
@@ -22,16 +21,41 @@ func NewDelivery(now time.Time, policy contract.Policy, mv contract.MachineView,
 	return &Delivery{p, p.machines[0]}
 }
 
+// ProtectOpenings selects the full builder charge even before the first
+// head. Replay of older executor versions retains their original accounting.
+func (d *Delivery) ProtectOpenings() { d.p.s.ProtectOpenings = true }
+
 // IncludePeer supplies the current placement evidence for a protected
 // head sharing a project or group slot with this machine.
 func (d *Delivery) IncludePeer(mv contract.MachineView) {
 	d.p.byID[mv.ID] = d.p.newMachine(&mv)
 }
 
-// ReserveSlots accounts for an earlier unsent grant on another machine.
-// Only concurrency limits span machines.
+// ReserveSlots accounts for a grant when only slot evidence is available.
 func (d *Delivery) ReserveSlots(id string) {
 	d.p.countRunning(d.p.jobs[id].v, 1)
+}
+
+// ReservePeer includes the physical cost of an earlier unsent grant
+// when that worker also has a protected opening. Only its own check-in
+// can revoke the grant, so charge it even if the peer's reading changed.
+func (d *Delivery) ReservePeer(st contract.Start) {
+	m, j := d.p.byID[st.Machine], d.p.jobs[st.Job]
+	if m == nil || st.Variant < 0 || st.Variant >= len(j.v.Variants) {
+		d.ReserveSlots(st.Job)
+		return
+	}
+	r := grantRoute(m, j, &st)
+	d.p.chargeStart(r, st.Devices)
+}
+
+func grantRoute(m *machine, j *job, st *contract.Start) *route {
+	v := j.v.Variants[st.Variant].ForInventory(m.v.Inventory)
+	r := &route{m: m, j: j, v: &v, width: len(st.Devices), wholeDev: st.Whole,
+		jobSlot: m.usesDarwinJobSlot(j, &v), grant: st, devices: st.Devices}
+	r.sizeHost()
+	r.host, r.cores = clampBytes(st.Expected["ram"]), st.Cores
+	return r
 }
 
 // AdmitPreparation tests the same eligible openings on the worker report
@@ -39,30 +63,17 @@ func (d *Delivery) ReserveSlots(id string) {
 func (d *Delivery) AdmitPreparation(ids []string, key string, disk uint64) bool {
 	d.restoreOpenings(ids)
 	defer func() { d.p.claims = nil }()
-	m := d.m
-	if m.disk < clampBytes(disk) || !m.preparationHeld && m.setupFree <= 0 ||
-		m.v.BuildRAM == 0 && !m.builderRoom() || !d.p.builderPreservesOpenings(m, key, disk) {
-		return false
-	}
-	d.p.commitPreparation(m, key, disk)
-	return true
+	return d.p.admit(builder(d.m, key, disk), true).deficit == ""
 }
 
 // Check charges only feasible first offers. The queue withdraws a refused
 // grant in the same transaction, leaving its room for the next grant.
 func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 	m, j := d.m, d.p.jobs[st.Job]
-	v := j.v.Variants[st.Variant].ForInventory(m.v.Inventory)
+	r := grantRoute(m, j, &st)
+	v := *r.v
 	if why := ruleOut(j.v, &v, m); why != "" {
 		return why, false
-	}
-	r := &route{m: m, j: j, v: &v, width: len(st.Devices), wholeDev: st.Whole,
-		jobSlot: m.usesDarwinJobSlot(j, &v), grant: &st}
-	r.devices = st.Devices
-	r.sizeHost()
-	r.host, r.cores = clampBytes(st.Expected["ram"]), st.Cores
-	if m.block == nil && m.disk < r.scratch {
-		return diskDeficit, true
 	}
 	// Grants written before separate peaks were recorded still have
 	// their declared minimum, even though Expected holds the whole card.
@@ -78,32 +89,13 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 			r.cands = append(r.cands, dev)
 		}
 	}
-	switch limit := d.p.limit(j); {
-	case m.block != nil:
-		deficit = cmp.Or(m.block.Detail, m.block.Code)
-	case lane.RAMPool != "" && st.Expected[lane.RAMPool] != st.Expected["ram"], lane.ExclusiveGPU && r.width > 0 && !st.Whole:
-		deficit = "execution lane changed"
-	case m.setupFree <= 0:
-		deficit = "waiting for a setup permit"
-	case limit != "":
-		deficit = limit
-	default:
-		if _, ok := m.fit(r, nil); !ok {
-			deficit = short(r)
-		}
+	if lane.RAMPool != "" && st.Expected[lane.RAMPool] != st.Expected["ram"] || lane.ExclusiveGPU && r.width > 0 && !st.Whole {
+		return "execution lane changed", false
 	}
-	if deficit == "" && len(st.AfterOpenings) > 0 {
-		d.restoreOpenings(st.AfterOpenings)
-		if f := d.p.checkFences(r, d.p.now).refused; f != nil {
-			deficit = "behind " + f.head.v.ID
-		}
-		d.p.claims = nil
-	}
-	if deficit == "" {
-		m.setupFree--
-		d.p.hold(r, st.Devices, &holder{})
-	}
-	return deficit, false
+	d.restoreOpenings(st.AfterOpenings)
+	result := d.p.admit(admission{m: m, start: r}, true)
+	d.p.claims = nil
+	return result.deficit, result.deficit == diskDeficit
 }
 
 // Resends already own their room. Recheck their pool readings without
@@ -127,6 +119,9 @@ const diskDeficit = "disk above the floor: the sweep frees rebuildable entries"
 // restoreOpenings rechecks the selected route, using the stored demand
 // rather than learning a different peak between grant and first offer.
 func (d *Delivery) restoreOpenings(ids []string) {
+	if len(ids) > 0 {
+		d.ProtectOpenings()
+	}
 	for _, id := range ids {
 		j := d.p.jobs[id]
 		if j == nil || j.v.State != contract.StateQueued {

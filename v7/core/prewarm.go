@@ -242,9 +242,6 @@ func (q *Queue) selectedPreparation(w *txn, m *store.Machine, c contract.Checkin
 // offerPreparation binds a receipt to the plan's selected jobs before the
 // worker sees the recipe. A lost reply is sent again with the same ID.
 func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, jobs []string, reply *contract.CheckinReply) {
-	if len(jobs) == 0 || !q.preparationRoom(w, m, c) {
-		return
-	}
 	r := q.plan.Prewarm[m.ID]
 	if contract.OtherPreparation(c.Environments, r.Key) != "" {
 		// Yield only. Keep the previous receipt until its builder exits.
@@ -287,7 +284,7 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, j
 
 // A builder needs positive uncommitted RAM. Recheck the sample that would
 // deliver the preparation order, including grants made since the plan.
-func (q *Queue) preparationRoom(w *txn, m *store.Machine, c contract.Checkin) bool {
+func (q *Queue) legacyPreparationRoom(w *txn, m *store.Machine, c contract.Checkin) bool {
 	s := c.Sample
 	free := contract.SetupLimit(c.SetupPermits)
 	if rec := w.machines[m.ID]; rec != nil {
@@ -307,15 +304,7 @@ func (q *Queue) preparationRoom(w *txn, m *store.Machine, c contract.Checkin) bo
 			running = append(running, view)
 		}
 	}
-	if free <= 0 || !plan.PreparationFits(s, running) {
-		return false
-	}
-	heads, disk := q.builderOpeningInputs(w, m, c)
-	if len(heads) == 0 {
-		return true
-	}
-	room, _, _, _ := q.deliveryRoom(w, m, c, admissionInventory(m), nil, heads)
-	return room.AdmitPreparation(heads, q.plan.Prewarm[m.ID].Key, disk)
+	return free > 0 && plan.PreparationFits(s, running)
 }
 
 // Only openings ahead of this recipe constrain its admission. Recompute
@@ -331,12 +320,9 @@ func (q *Queue) builderOpeningInputs(w *txn, m *store.Machine, c contract.Checki
 		if slices.Contains(builds, id) {
 			break
 		}
-		if j := w.jobOr(id); j != nil && j.Opening != nil && j.Opening.Machine == m.ID && j.State == contract.StateQueued {
+		if j := w.jobOr(id); j != nil && j.Opening != nil && j.State == contract.StateQueued {
 			heads = append(heads, id)
 		}
-	}
-	if len(heads) == 0 {
-		return nil, 0
 	}
 	disk := recipe.PreparationDisk(0, c.BuildStaging)
 	mv := contract.MachineView{Inventory: m.Inventory, PublicEnvironments: c.PublicEnvironments}
