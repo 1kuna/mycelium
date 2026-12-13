@@ -380,7 +380,7 @@ func seatbeltProfile(pol policy) string {
 	}
 	if pol.Sandbox {
 		home := pol.Home
-		granted := append(append([]string{}, pol.Write...), pol.Read...)
+		granted := slices.Concat(pol.Write, pol.Read, pol.InputPaths)
 		protected := []string{home, "/Users", "/Volumes", "/System", "/Library", "/Applications", "/usr", "/bin", "/sbin", "/opt", "/private/etc"}
 		fmt.Fprintf(&b, "(deny file-write* (require-all %s (require-not %s)))\n", any("subpath", protected), any("subpath", pol.Write))
 		fmt.Fprintf(&b, "(deny file-read-data (require-all %s (require-not %s)))\n", any("subpath", []string{home, "/Users", "/Volumes"}), any("subpath", granted))
