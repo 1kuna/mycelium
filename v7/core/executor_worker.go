@@ -344,25 +344,25 @@ type custodyEffects struct {
 	authorize    func(*contract.Directive, *contract.CheckinReply) (bool, error)
 	seed         [32]byte
 	Deletions    []contract.AttemptReport
-	Misses       []contract.CapacityMiss
+	Misses       []capacityRow
 	Logs         []store.LogRow
 }
 
 type custodyEdit struct {
-	Forget        string                 `json:",omitempty"`
-	Advertisement *launchRecord          `json:",omitempty"`
-	Job           *pagedJob              `json:",omitempty"`
-	Before        jobVersion             `json:",omitempty"`
-	Note          string                 `json:",omitempty"`
-	Visit         *jobTask               `json:",omitempty"`
-	Grant         *store.PagedAttempt    `json:",omitempty"`
-	Machine       *store.Machine         `json:",omitempty"`
-	Project       string                 `json:",omitempty"`
-	Usage         *store.Use             `json:",omitempty"`
-	Observation   *contract.Observation  `json:",omitempty"`
-	Miss          *contract.CapacityMiss `json:",omitempty"`
-	File          *contract.FileRef      `json:",omitempty"`
-	Log           *store.LogRow          `json:",omitempty"`
+	Forget        string                `json:",omitempty"`
+	Advertisement *launchRecord         `json:",omitempty"`
+	Job           *pagedJob             `json:",omitempty"`
+	Before        jobVersion            `json:",omitempty"`
+	Note          string                `json:",omitempty"`
+	Visit         *jobTask              `json:",omitempty"`
+	Grant         *store.PagedAttempt   `json:",omitempty"`
+	Machine       *store.Machine        `json:",omitempty"`
+	Project       string                `json:",omitempty"`
+	Usage         *store.Use            `json:",omitempty"`
+	Observation   *contract.Observation `json:",omitempty"`
+	Miss          *capacityRow          `json:",omitempty"`
+	File          *contract.FileRef     `json:",omitempty"`
+	Log           *store.LogRow         `json:",omitempty"`
 }
 
 func (a *adminCommand) custody(v *paged.View, t *store.PagedTx, c *paged.Cursor, f command.Facts) (bool, error) {

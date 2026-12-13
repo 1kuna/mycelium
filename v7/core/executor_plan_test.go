@@ -676,3 +676,43 @@ func TestCommandPeerGrantLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestCommandCapacityHistory(t *testing.T) {
+	e := newEnv(t)
+	before := contract.Plan{At: t0}
+	after := contract.Plan{At: t0.Add(time.Second)}
+	for i := range 1025 {
+		action := contract.CapacityAction{Machine: "worker", Cause: contract.CapacityDisk, Project: "project", Job: fmt.Sprintf("job-%04d", i)}
+		after.Capacity = append(after.Capacity, action)
+	}
+	before.Capacity = []contract.CapacityAction{{Machine: "peer", Cause: contract.CapacityDisk, Job: "old"}}
+	w := txn{custody: &custodyEffects{}}
+	recordCapacityChanges(&w, before, after)
+	if len(w.custody.Misses) != 4 {
+		t.Fatalf("expected one old block and three new pages, got %d", len(w.custody.Misses))
+	}
+	e.q.mu.Lock()
+	err := e.q.tx(func(w *txn) error {
+		recordCapacityChanges(w, before, after)
+		return nil
+	})
+	e.q.mu.Unlock()
+	must(t, err)
+	e.reopen()
+	history, err := e.q.CapacityHistory(after.At, after.At)
+	must(t, err)
+	if len(history) != len(after.Capacity) {
+		t.Fatalf("read %d new blocks", len(history))
+	}
+	for i, m := range history {
+		a := after.Capacity[i]
+		if m.Job != a.Job || m.Project != a.Project || m.Cause != a.Cause || m.Machine != a.Machine || !m.At.Equal(after.At) {
+			t.Fatalf("history[%d] = %+v want %+v", i, m, a)
+		}
+	}
+	history, err = e.q.CapacityHistory(before.At, before.At)
+	must(t, err)
+	if len(history) != 1 || history[0].Job != "old" {
+		t.Fatalf("old block: %+v", history)
+	}
+}
