@@ -23,7 +23,7 @@ type executor struct {
 }
 
 type program struct {
-	decode func(command.Input, []byte) (*adminCommand, error)
+	decode func(context.Context, command.Input, []byte, io.Reader) (*adminCommand, error)
 	apply  func(*adminCommand, *paged.View, *store.PagedTx, *paged.Cursor, command.Facts) (bool, error)
 }
 
@@ -44,6 +44,8 @@ type decisionReceipt struct {
 	ID     []byte
 	Result json.RawMessage
 }
+
+const receiptProject = ^uint64(0)
 
 var readinessKey = paged.Key{Space: paged.Configuration, Owner: 1}
 
@@ -82,6 +84,18 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 		return nil, nil, command.ErrFormat
 	}
 	data := &adminInput{in: in}
+	var body io.Reader
+	if isSubmission(in.Op) {
+		spool, ok := src.(io.ReaderAt)
+		if !ok {
+			return nil, nil, command.ErrFormat
+		}
+		var err error
+		body, err = in.Field(spool, command.Body)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	if err := in.Encode(io.Discard, io.TeeReader(src, data), f); err != nil {
 		return nil, nil, err
 	}
@@ -123,10 +137,21 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	if decode == nil {
 		return nil, nil, command.ErrFormat
 	}
-	a, err := decode(in, data.raw)
+	var a *adminCommand
+	err := e.data.Ingress(func() error {
+		var err error
+		a, err = decode(ctx, in, data.raw, body)
+		return err
+	})
 	if err != nil {
 		return nil, nil, err
 	}
+	keep := false
+	defer func() {
+		if !keep {
+			a.close()
+		}
+	}()
 	if prior.Sequence != 0 {
 		if prior.Semantic != a.semantic {
 			return nil, nil, command.ErrConflict
@@ -148,6 +173,7 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	next := paged.Position{Index: f.Index, Term: f.Term, Sequence: base.Sequence + 1}
 	binding := paged.Binding{Base: base, Next: next, Command: [32]byte(h.Sum(nil))}
 	receipt := decisionReceipt{Receipt: command.Receipt{Canonicalizer: version, Semantic: a.semantic, Sequence: next.Sequence}, ID: id}
+	keep = true
 	return &execution{owner: e, input: in, binding: binding, facts: f, request: a, receipt: receipt, key: key, replaying: replay}, nil, nil
 }
 
@@ -173,13 +199,42 @@ func (x *execution) run(b *paged.Batch, c *paged.Cursor) (bool, error) {
 		}
 		return false, nil
 	}
+	if c.Phase == receiptProject {
+		// Cancellation echoes the original project. Splice its quoted
+		// value into the receipt without ever loading it in a step.
+		envelope := x.receipt
+		if err := readJSON(b.View(), progressKey, &envelope.Result); err != nil {
+			return false, err
+		}
+		raw, err := json.Marshal(envelope)
+		if err != nil {
+			return false, err
+		}
+		field := []byte(`"project":`)
+		pos := bytes.Index(raw, field)
+		if pos < 0 {
+			return false, paged.ErrCorrupt
+		}
+		pos += len(field)
+		done, err := b.Compose(c, x.key, paged.Part{Text: string(raw[:pos])}, paged.Part{Key: c.After}, paged.Part{Text: string(raw[pos+2:])})
+		if !done || err != nil {
+			return false, err
+		}
+		return true, b.Delete(progressKey)
+	}
 	done, err := store.EditPaged(b, x.binding.Next.Sequence, x.facts.Clock, c, func(t *store.PagedTx) (bool, error) {
 		return x.owner.versions[x.facts.Executor].apply(x.request, b.View(), t, c, x.facts)
 	})
 	if err != nil || !done {
 		return false, err
 	}
+	if c.Phase == receiptProject {
+		return false, nil
+	}
 	x.receipt.Result = x.request.result
+	if x.receipt.Result == nil {
+		x.receipt.Result = json.RawMessage("null")
+	}
 	return true, putJSON(b, x.key, x.receipt)
 }
 
@@ -190,6 +245,9 @@ func (x *execution) step(ctx context.Context) (command.Facts, bool, error) {
 		return command.Facts{}, false, command.ErrFormat
 	}
 	s, done, err := x.owner.data.Step(ctx, x.binding, x.facts.Steps, x.run)
+	if done || err != nil && !errors.Is(err, paged.ErrBusy) {
+		x.request.close()
+	}
 	if err != nil || !done {
 		return command.Facts{}, false, err
 	}
@@ -211,5 +269,11 @@ func (x *execution) publish(ctx context.Context, input command.Input, committed 
 	if input != x.input || want != committed {
 		return command.ErrIntegrity
 	}
-	return x.owner.data.Publish(ctx, x.binding, x.seal)
+	if err := x.owner.data.Publish(ctx, x.binding, x.seal); err != nil {
+		return err
+	}
+	if x.receipt.Result != nil {
+		return nil
+	}
+	return x.owner.data.Read(ctx, func(v *paged.View) error { return readJSON(v, x.key, &x.receipt) })
 }

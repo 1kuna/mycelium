@@ -399,32 +399,41 @@ func (q *Queue) settleParent(w *txn, id string) {
 	// holds them for retention as its own: it settles on refs a piece's
 	// result verified and retention never let go of.
 	w.pieces[id] = out
-	failed := slices.Clone(out.failed)
 	switch {
 	case pending:
-	case len(failed) == 0:
+	case len(out.failed) == 0:
 		p.Outputs = maps.Clone(out.files)
 		q.finish(w, p, contract.StateSucceeded, "", "")
 	case p.CancelledAt != nil:
 		q.finish(w, p, contract.StateCancelled, "", "cancel requested")
 	default:
-		slices.Sort(failed)
-		shown := failed[:min(10, len(failed))]
-		reason := fmt.Sprintf("%d/%d pieces failed: %s", len(failed), len(p.Children), strings.Join(shown, ", "))
-		if len(failed) > len(shown) {
-			reason += fmt.Sprintf(" and %d more", len(failed)-len(shown))
-		}
-		for _, finding := range slices.Sorted(maps.Keys(out.findings)) {
-			reason += "; " + finding
-		}
-		index := map[holdKey]int{}
-		for _, key := range failed {
-			if h := out.ends[key].hold; h != nil {
-				p.PieceHolds = groupHold(p.PieceHolds, index, *h)
-			}
-		}
+		reason, holds := out.failure(len(p.Children))
+		p.PieceHolds = holds
 		q.finish(w, p, contract.StateFailed, "pieces_failed", reason)
 	}
+}
+
+// Both the standalone transaction and the paged read projection render
+// immutable terminal evidence in the same order.
+func (out accepted) failure(total int) (string, []contract.PieceHold) {
+	failed := slices.Clone(out.failed)
+	var holds []contract.PieceHold
+	slices.Sort(failed)
+	shown := failed[:min(10, len(failed))]
+	reason := fmt.Sprintf("%d/%d pieces failed: %s", len(failed), total, strings.Join(shown, ", "))
+	if len(failed) > len(shown) {
+		reason += fmt.Sprintf(" and %d more", len(failed)-len(shown))
+	}
+	for _, finding := range slices.Sorted(maps.Keys(out.findings)) {
+		reason += "; " + finding
+	}
+	index := map[holdKey]int{}
+	for _, key := range failed {
+		if h := out.ends[key].hold; h != nil {
+			holds = groupHold(holds, index, *h)
+		}
+	}
+	return reason, holds
 }
 
 // liveChildren is a fan-out's pieces that haven't finished, as of this
@@ -530,6 +539,8 @@ func (w *txn) consumers(j *store.Job) []string {
 	return out
 }
 
+const missingOutput = "producer has no accepted output "
+
 // resolve settles a waiting consumer from its producer's state as this write
 // sees it (§2 Dependencies): ready with the accepted outputs mapped onto its
 // inputs, failed upstream_failed when the producer will never deliver,
@@ -573,10 +584,11 @@ func (q *Queue) resolve(w *txn, id string) {
 		return
 	}
 	files := contract.FileManifest{}
-	for local, source := range a.Outputs {
+	for _, local := range slices.Sorted(maps.Keys(a.Outputs)) {
+		source := a.Outputs[local]
 		ref, ok := u.outputs[source]
 		if !ok {
-			q.finish(w, w.job(id), contract.StateFailed, "upstream_failed", "producer has no accepted output "+source)
+			q.finish(w, w.job(id), contract.StateFailed, "upstream_failed", missingOutput+source)
 			return
 		}
 		files[local] = ref
@@ -762,10 +774,14 @@ func (q *Queue) chargeUsage(w *txn, project string, a *store.Attempt, run time.D
 	if !ok {
 		u = q.usage[project]
 	}
-	u = decay(u, w.now)
-	charge := decay(store.Use{At: *a.EndedAt, Seconds: slotSeconds(a, run)}, w.now)
+	w.usage[project] = chargeSlots(u, w.now, *a.EndedAt, slotSeconds(a, run))
+}
+
+func chargeSlots(u store.Use, now, ended time.Time, seconds float64) store.Use {
+	u = decay(u, now)
+	charge := decay(store.Use{At: ended, Seconds: seconds}, now)
 	u.Seconds += charge.Seconds
-	w.usage[project] = u
+	return u
 }
 
 func slotSeconds(a *store.Attempt, run time.Duration) float64 {
@@ -829,17 +845,7 @@ func (q *Queue) cancel(w *txn, j *store.Job, why string) {
 		if a.Ref.Job != j.ID {
 			continue
 		}
-		wa := w.attempt(store.AttemptID(a.Ref))
-		switch {
-		case wa.ExpiredAt != nil && wa.EndedAt == nil:
-			w.orderStop(wa, store.StopOrder{Cause: contract.StopCancel})
-			q.settleExpiry(w, wa)
-		case wa.Executable() && (wa.Stop == nil || wa.Stop.Cause != contract.StopCancel):
-			w.orderStop(wa, store.StopOrder{Cause: contract.StopCancel, Grace: q.window(wa.Machine)})
-			if wa.Unsent {
-				q.releaseAttempt(w, wa, nil)
-			}
-		}
+		q.cancelAttempt(w, w.attempt(store.AttemptID(a.Ref)))
 	}
 	for _, id := range w.liveChildren(j) {
 		q.cancel(w, w.job(id), "parent cancelled")
@@ -856,6 +862,20 @@ func (q *Queue) cancel(w *txn, j *store.Job, why string) {
 		return
 	}
 	q.settleCancel(w, j)
+}
+
+// cancelAttempt applies one stop order independently of family settlement.
+func (q *Queue) cancelAttempt(w *txn, wa *store.Attempt) {
+	switch {
+	case wa.ExpiredAt != nil && wa.EndedAt == nil:
+		w.orderStop(wa, store.StopOrder{Cause: contract.StopCancel})
+		q.settleExpiry(w, wa)
+	case wa.Executable() && (wa.Stop == nil || wa.Stop.Cause != contract.StopCancel):
+		w.orderStop(wa, store.StopOrder{Cause: contract.StopCancel, Grace: q.window(wa.Machine)})
+		if wa.Unsent {
+			q.releaseAttempt(w, wa, nil)
+		}
+	}
 }
 
 // orderStop commits the stop and fixes the release forecast on the first order.

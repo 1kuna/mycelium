@@ -18,7 +18,7 @@ func enqueueSubmissionDeliveries(tx *store.Tx, job *store.Job) error {
 	prefix := project + "/"
 	// "/" precedes "0" in the receiver key's binary order. This range
 	// selects only this project's registrations using the primary key.
-	return tx.Scan(store.Receivers, "id >= ? AND id < ?", []any{prefix, project + "0"}, func(id string, data []byte) error {
+	return tx.Scan(store.Receivers, "id >= ? AND id < ? ORDER BY id", []any{prefix, project + "0"}, func(id string, data []byte) error {
 		var r contract.Receiver
 		if err := json.Unmarshal(data, &r); err != nil {
 			return err
@@ -27,13 +27,19 @@ func enqueueSubmissionDeliveries(tx *store.Tx, job *store.Job) error {
 			return nil
 		}
 		name := strings.TrimPrefix(id, prefix)
-		event := contract.SubmissionWebhook{
-			ID: "job-submission/" + job.ID + "/" + name, Event: contract.EventSubmitted,
-			JobID: job.ID, Project: project, Class: job.Spec.Class,
-			SubmittedAt: job.Queued.UTC(),
-		}
-		return tx.Put(store.SubmissionDeliveries, event.ID, contract.SubmissionDelivery{Payload: event, ReceiverName: name})
+		delivery := submissionDelivery(job, name)
+		return tx.Put(store.SubmissionDeliveries, delivery.Payload.ID, delivery)
 	})
+}
+
+func submissionDelivery(job *store.Job, name string) contract.SubmissionDelivery {
+	project := job.Spec.Project
+	event := contract.SubmissionWebhook{
+		ID: "job-submission/" + job.ID + "/" + name, Event: contract.EventSubmitted,
+		JobID: job.ID, Project: project, Class: job.Spec.Class,
+		SubmittedAt: job.Queued.UTC(),
+	}
+	return contract.SubmissionDelivery{Payload: event, ReceiverName: name}
 }
 
 func (q *Queue) SubmissionHeads(_ context.Context, now time.Time) ([]contract.SubmissionDelivery, *contract.SubmissionDelivery, time.Time, error) {

@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -31,6 +32,11 @@ type adminInput struct {
 }
 
 func (a *adminInput) Write(p []byte) (int, error) {
+	if isSubmission(a.in.Op) {
+		fields := a.in.Lengths[0] + a.in.Lengths[command.RetryID]
+		a.raw = append(a.raw, p[:min(uint64(len(p)), fields-uint64(len(a.raw)))]...)
+		return len(p), nil
+	}
 	const budget = 32 * paged.PageSize
 	n := min(len(p), budget-len(a.raw))
 	if n < len(p) && (a.in.Op == command.SetSetting || len(bytes.Trim(p[n:], " \t\r\n")) != 0) {
@@ -55,7 +61,20 @@ type adminCommand struct {
 	event    command.Event
 }
 
-func decodeAdminV1(in command.Input, raw []byte) (*adminCommand, error) {
+func isSubmission(op command.Op) bool {
+	return op == command.Submit || op == command.SubmitNotify || op == command.QueueReplicas
+}
+
+func (a *adminCommand) close() {
+	if s, ok := a.value.(*submissionInput); ok {
+		s.close()
+	}
+}
+
+func decodeAdminV1(ctx context.Context, in command.Input, raw []byte, spool io.Reader) (*adminCommand, error) {
+	if isSubmission(in.Op) {
+		return decodeSubmission(ctx, in, raw, spool)
+	}
 	first := string(raw[:in.Lengths[0]])
 	second := string(raw[in.Lengths[0] : in.Lengths[0]+in.Lengths[1]])
 	body := raw[in.Lengths[0]+in.Lengths[1]+in.Lengths[2]+in.Lengths[3]:]
@@ -74,6 +93,44 @@ func decodeAdminV1(in command.Input, raw []byte) (*adminCommand, error) {
 	var method string
 	var canonical any
 	switch in.Op {
+	case command.Cancel:
+		a.key = first
+		method, canonical = "cancel", first
+	case command.CancelKey:
+		var key struct {
+			Project string `json:"project"`
+			Key     string `json:"submission_key"`
+		}
+		if err := decode(&key); err != nil {
+			return nil, err
+		}
+		if key.Project == "" || !keyPattern.MatchString(key.Key) {
+			return nil, command.ErrFormat
+		}
+		a.value = store.Submission{Project: key.Project, Key: key.Key}
+		method, canonical = "cancel-key", [2]string{key.Project, key.Key}
+	case command.Pause:
+		var r contract.PauseJobRequest
+		if err := decode(&r); err != nil {
+			return nil, err
+		}
+		a.key, a.value = first, r
+		method, canonical = "pause", struct {
+			ID      string
+			Request contract.PauseJobRequest
+		}{first, r}
+	case command.Resume:
+		var r contract.ResumeJobRequest
+		if err := decode(&r); err != nil {
+			return nil, err
+		}
+		a.key, a.value = first, r
+		method, canonical = "resume", struct {
+			ID      string
+			Request contract.ResumeJobRequest
+		}{first, r}
+	case command.ResolveOpened:
+		method, canonical = "resolve", in.Event
 	case command.SetSetting:
 		if _, err := settingChange(first, body); err != nil {
 			return nil, err
@@ -218,13 +275,20 @@ func writeRow(t *store.PagedTx, table, id string, value any, cols ...any) error 
 
 func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f command.Facts) (bool, error) {
 	switch a.op {
+	case command.Submit, command.SubmitNotify, command.QueueReplicas, command.Pause, command.Resume, command.Cancel, command.CancelKey, command.ResolveOpened:
+		return a.jobs(v, t, c, f)
 	case command.SetSetting:
 		return true, writeRow(t, store.Settings, a.key, a.value)
 	case command.SetParity, command.RemoveParity:
 		return true, writeRow(t, store.Parity, a.key, a.value)
 	case command.SetPolicy:
 		var old store.PolicyDoc
-		if _, err := pagedRow(v, store.Policies, a.key, &old); err != nil {
+		key, err := store.PagedData(v, store.Policies, a.key)
+		if err == nil {
+			if _, done, err := v.ReadMetadata(key, &c.Scan, "yaml", &old); err != nil || !done {
+				return false, err
+			}
+		} else if !errors.Is(err, paged.ErrMissing) {
 			return false, err
 		}
 		if old.Revision != a.value.(store.PolicyDoc).Revision-1 {
@@ -248,7 +312,7 @@ func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 	case command.AddExtension:
 		return a.register(v, t, c, f)
 	case command.RecordCompletionDelivery, command.RecordSubmissionDelivery:
-		return true, a.delivery(v, t, time.Unix(0, f.Clock).UTC())
+		return a.delivery(v, t, c, time.Unix(0, f.Clock).UTC())
 	}
 	return false, command.ErrFormat
 }
@@ -307,84 +371,163 @@ func (a *adminCommand) register(v *paged.View, t *store.PagedTx, c *paged.Cursor
 // The event identifies the exact obligation and registration observed
 // before the POST. A replacement, retry or reused rowid makes it stale.
 // Phase 0 is success, 1..3 are local failures and 100..999 HTTP statuses.
-func (a *adminCommand) delivery(v *paged.View, t *store.PagedTx, now time.Time) error {
+type deliveryProgress struct {
+	Phase    uint8
+	Receiver int64
+	Digest   [16]byte
+	Failures int64
+	Previous [16]byte
+}
+
+func (a *adminCommand) delivery(v *paged.View, t *store.PagedTx, c *paged.Cursor, now time.Time) (bool, error) {
 	event := a.event
+	row := int64(event.Ordinal)
 	submission := a.op == command.RecordSubmissionDelivery
 	table := store.CompletionDeliveries
 	if submission {
 		table = store.SubmissionDeliveries
 	}
-	read := func(name string) (string, error) {
-		var raw bytes.Buffer
-		err := store.CopyColumn(v, table, int64(event.Ordinal), name, &raw)
-		return raw.String(), err
-	}
-	id, err := read("id")
-	if errors.Is(err, paged.ErrMissing) {
-		return nil
+	id := store.Column(table, row, "id")
+	data := store.Column(table, row, "data")
+	first, err := v.Seek(id)
+	if err == io.EOF || err == nil && first.Key != id {
+		return true, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
-	data, err := read("data")
-	if err != nil {
-		return err
+	var progress deliveryProgress
+	if err := c.LoadProgram(&progress); err != nil {
+		return false, err
+	}
+	next := func() (bool, error) {
+		progress.Phase++
+		return false, c.SaveProgram(progress)
 	}
 	var d contract.SubmissionDelivery
-	var target, finished string
+	var meta store.DeliveryControl
+	var projected bool
+	var finished string
+	var target paged.Part
 	if submission {
-		if err := json.Unmarshal([]byte(data), &d); err != nil {
-			return err
-		}
-		target = d.Payload.Project + "/" + d.ReceiverName
-	} else {
-		if err := json.Unmarshal([]byte(data), &d.Outcome); err != nil {
-			return err
-		}
-		target, err = read("target")
+		meta, projected, err = store.ReadSubmission(v, row)
 		if err != nil {
-			return err
+			return false, err
 		}
-		finished, err = read("finished")
-		if err != nil || finished == "" || d.Outcome.Delivered {
-			return err
+		if projected {
+			target.Key = store.DeliveryTarget(row)
+			d.Payload.SubmittedAt = meta.SubmittedAt
+			d.Outcome.Receiver, d.Outcome.Failures = meta.Receiver, meta.Failures
+		} else {
+			if err := readJSON(v, data, &d); err != nil {
+				return false, err
+			}
+			target.Text = d.Payload.Project + "/" + d.ReceiverName
 		}
+	} else {
+		target.Key = store.Column(table, row, "target")
+		var buf bytes.Buffer
+		if err := store.CopyColumn(v, table, row, "finished", &buf); err != nil {
+			return false, err
+		}
+		finished = buf.String()
+		if finished == "" {
+			return true, nil
+		}
+		if progress.Phase == 0 {
+			_, done, err := v.ReadMetadata(data, &c.Scan, "error", &d.Outcome)
+			if err != nil || !done {
+				return false, err
+			}
+			if d.Outcome.Delivered {
+				return true, nil
+			}
+			progress.Failures = int64(d.Outcome.Failures)
+			copy(progress.Previous[:], d.Outcome.Receiver)
+		}
+		d.Outcome.Failures = int(progress.Failures)
+		d.Outcome.Receiver = strings.TrimRight(string(progress.Previous[:]), "\x00")
 	}
-	var receiver contract.Receiver
-	if _, err := pagedRow(v, store.Receivers, target, &receiver); err != nil {
-		return err
+	switch progress.Phase {
+	case 0:
+		return next()
+	case 1:
+		if target.Key != (paged.Key{}) {
+			row, done, err := store.FindID(v, store.Receivers, target.Key, c)
+			if err != nil || !done {
+				return false, err
+			}
+			progress.Receiver = row
+		}
+		return next()
+	case 2:
+		var r contract.Receiver
+		var digest string
+		var done bool
+		if target.Key == (paged.Key{}) {
+			r, digest, done, err = scanReceiver(v, c, target.Text)
+		} else if progress.Receiver != 0 {
+			r, digest, done, err = readReceiver(v, c, store.Column(store.Receivers, progress.Receiver, "data"))
+		} else {
+			done = true
+		}
+		if err != nil || !done {
+			return false, err
+		}
+		if submission || r.Event != contract.EventSubmitted {
+			copy(progress.Digest[:], digest)
+		}
+		return next()
 	}
-	if !submission && receiver.Event == contract.EventSubmitted {
-		receiver = contract.Receiver{}
-	}
-	digest := receiver.Digest()
-	if event.Digest != deliveryBinding(id, data, target, finished, digest) || event.Attempt != uint64(d.Outcome.Failures)+1 {
-		return nil
+	digest := strings.TrimRight(string(progress.Digest[:]), "\x00")
+	if progress.Phase == 3 {
+		sum, done, err := v.HashFields(c, paged.Part{Key: id}, paged.Part{Key: data}, target, paged.Part{Text: finished}, paged.Part{Text: digest})
+		if err != nil || !done {
+			return false, err
+		}
+		if sum != event.Digest || event.Attempt != uint64(d.Outcome.Failures)+1 {
+			return true, nil
+		}
+		return next()
 	}
 	if submission && (event.Success == 1 || !now.Before(d.Payload.SubmittedAt.Add(contract.WebhookRetention))) {
-		return t.Delete(table, id)
+		if projected {
+			return true, t.DeleteDelivery(row)
+		}
+		var buf bytes.Buffer
+		if err := v.Copy(id, &buf); err != nil {
+			return false, err
+		}
+		return true, t.Delete(table, buf.String())
 	}
 	out := contract.WebhookOutcome{Delivered: true}
 	if event.Success == 0 {
 		failure, err := deliveryFailure(event.Phase)
 		if err != nil {
-			return err
+			return false, err
 		}
 		n := 1
 		if d.Outcome.Receiver == digest {
 			if d.Outcome.Failures >= math.MaxInt32 {
-				return command.ErrLimit
+				return false, command.ErrLimit
 			}
 			n = max(0, d.Outcome.Failures) + 1
 		}
 		at := now.Add(min(5*time.Second<<min(n-1, 10), time.Hour))
 		out = contract.WebhookOutcome{Failures: n, Receiver: digest, RetryAt: &at, Error: failure}
 	}
+	if projected {
+		return t.WriteDelivery(row, c, meta, out)
+	}
+	var buf bytes.Buffer
+	if err := v.Copy(id, &buf); err != nil {
+		return false, err
+	}
 	if submission {
 		d.Outcome = out
-		return writeRow(t, table, id, d)
+		return true, writeRow(t, table, buf.String(), d)
 	}
-	return writeRow(t, table, id, out, target, finished)
+	return true, writeRow(t, table, buf.String(), out, target.Key, finished)
 }
 
 func deliveryBinding(id, data, target, finished, receiver string) [32]byte {
@@ -409,4 +552,26 @@ func deliveryFailure(phase uint64) (string, error) {
 		return fmt.Sprintf("receiver_http_%d", phase), nil
 	}
 	return "", command.ErrFormat
+}
+
+func scanReceiver(v *paged.View, c *paged.Cursor, target string) (contract.Receiver, string, bool, error) {
+	var r contract.Receiver
+	key, err := store.PagedData(v, store.Receivers, target)
+	if errors.Is(err, paged.ErrMissing) {
+		return r, "", true, nil
+	}
+	if err != nil {
+		return r, "", false, err
+	}
+	return readReceiver(v, c, key)
+}
+
+func readReceiver(v *paged.View, c *paged.Cursor, key paged.Key) (contract.Receiver, string, bool, error) {
+	var r contract.Receiver
+	h, done, err := v.ReadMetadata(key, &c.Scan, "url", &r)
+	if err != nil || !done {
+		return r, "", false, err
+	}
+	io.WriteString(h, "\x00"+r.Registration)
+	return r, hex.EncodeToString(h.Sum(nil)[:8]), true, nil
 }

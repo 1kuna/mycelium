@@ -75,6 +75,9 @@ func (s *Store) Freeze(ctx context.Context, fn func(*View, func() error) error) 
 // Verify recomputes the logical root and checks the bytes behind every
 // reference. This includes secondary indexes and retained piece outputs.
 func (v *View) Verify() error {
+	if v.step != nil {
+		return ErrBase
+	}
 	g := generation{id: v.gen.id, Root: Root{Cluster: v.gen.Cluster, Version: v.gen.Version, Position: v.gen.Position}}
 	if err := v.store.measure(v.ctx, &g); err != nil {
 		return err

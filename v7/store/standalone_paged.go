@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
@@ -13,6 +14,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/paged"
@@ -190,29 +193,26 @@ func PagedGet(v *paged.View, table, id string, dst io.Writer) (bool, error) {
 	return true, CopyColumn(v, table, row, "data", dst)
 }
 
+// PagedData locates a value without reading its payload.
+func PagedData(v *paged.View, table, id string) (paged.Key, error) {
+	row, err := findRow(v, table, "id", id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return paged.Key{}, paged.ErrMissing
+	}
+	return columnKey(table, row, 2), err
+}
+
 // MatchNext scans one registration in source rowid order. Leave After on
 // the prior row until the entire value has passed its digest check.
 func MatchNext(v *paged.View, table string, c *paged.Cursor, fields ...[2]string) (matches uint8, more bool, err error) {
-	first := columnKey(table, math.MinInt64, 0)
-	key := c.After
-	if key == (paged.Key{}) {
-		key = first
+	row, more, err := NextRow(v, table, c.After)
+	if err != nil || !more {
+		return 0, more, err
 	}
-	r, err := v.Seek(key)
-	if err == io.EOF || err == nil && (r.Space != first.Space || r.Owner != first.Owner) {
-		return 0, false, nil
-	}
-	if err != nil {
-		return 0, false, err
-	}
-	if r.Ordinal != 0 {
-		return 0, false, paged.ErrCorrupt
-	}
-	data := columnKey(table, int64(r.Seq^signBit), slices.Index(sourceColumns(table), "data"))
+	data := columnKey(table, row, slices.Index(sourceColumns(table), "data"))
 	matches, done, err := v.MatchStrings(data, &c.Scan, fields...)
 	if done {
-		c.After = r.Key
-		c.After.Ordinal = math.MaxUint64
+		c.After = AfterRow(table, row)
 	}
 	return matches, true, err
 }
@@ -228,6 +228,10 @@ func (t *PagedTx) Delete(table, id string) error {
 	if err != nil {
 		return t.fail(err)
 	}
+	return t.remove(table, row, id)
+}
+
+func (t *PagedTx) remove(table string, row int64, id any) error {
 	for col := range sourceColumns(table) {
 		key := columnKey(table, row, col)
 		if indexed(table, col) {
@@ -247,6 +251,9 @@ func (t *PagedTx) Delete(table, id string) error {
 }
 
 func (t *PagedTx) scalar(table string, row int64, col int, value any) error {
+	if key, ok := value.(paged.Key); ok {
+		return t.linkText(table, row, col, key)
+	}
 	var c cell
 	if err := c.Scan(value); err != nil {
 		return err
@@ -293,7 +300,7 @@ func (t *PagedTx) columns(table string, row int64, values []any) error {
 	return nil
 }
 
-func (t *PagedTx) change(table string, row int64, id, op string) error {
+func (t *PagedTx) change(table string, row int64, id any, op string) error {
 	n, err := t.newRow("changes")
 	if err != nil {
 		return err
@@ -337,7 +344,12 @@ func (t *PagedTx) Put(table, id string, size int64, data io.Reader, cols ...any)
 	if table == "receipts" {
 		return nil
 	}
-	return t.fail(t.change(table, row, id, "put"))
+	if table == Receivers && len(id) > ReceiverInlineLimit {
+		if err := indexReceiver(t.b, row, id); err != nil {
+			return t.fail(err)
+		}
+	}
+	return t.fail(t.change(table, row, columnKey(table, row, 1), "put"))
 }
 
 func (t *PagedTx) Append(table string, size int64, data io.Reader, cols ...any) (int64, error) {
@@ -430,4 +442,621 @@ func CopyPiece(v *paged.View, parent string, ordinal uint64, dst io.Writer) erro
 		return err
 	}
 	return v.Copy(paged.Key{Space: paged.Piece, Owner: uint64(row) ^ signBit, Seq: ordinal + 1}, dst)
+}
+
+// NextRow returns only an ordinal. Callers advance after consuming the
+// selected columns, including any partial value left by a prior step.
+func NextRow(v *paged.View, table string, after paged.Key) (int64, bool, error) {
+	first := columnKey(table, math.MinInt64, 0)
+	if after == (paged.Key{}) {
+		after = first
+	}
+	r, err := v.Seek(after)
+	if err == io.EOF || err == nil && (r.Space != first.Space || r.Owner != first.Owner) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	if r.Ordinal != 0 {
+		return 0, false, paged.ErrCorrupt
+	}
+	return int64(r.Seq ^ signBit), true, nil
+}
+
+func AfterRow(table string, row int64) paged.Key {
+	k := columnKey(table, row, 0)
+	k.Ordinal = math.MaxUint64
+	return k
+}
+
+func (t *PagedTx) Batch() *paged.Batch { return t.b }
+
+type PagedLedger struct {
+	ledgerRow
+	GrantRef  uint64     `json:"grant_ref,omitempty"`
+	PauseRef  uint64     `json:"pause_ref,omitempty"`
+	Missing   *paged.Key `json:"missing,omitempty"`
+	FamilyRef uint64     `json:"family_ref,omitempty"`
+	Pieces    int        `json:"pieces,omitempty"`
+}
+
+func (t *PagedTx) Ledger(j *PagedJob, e contract.LedgerEntry, grant uint64) error {
+	row := PagedLedger{ledgerRow: ledgerRow{At: e.At, Attempt: e.Attempt, Machine: e.Machine, Session: e.Session, Kind: e.Kind, Reason: e.Reason, State: e.State}, Missing: j.Missing, GrantRef: grant}
+	if j.FamilyRef != 0 {
+		row.FamilyRef, row.Pieces = j.FamilyRef, len(j.Children)
+	}
+	if j.PauseRef != 0 && strings.HasPrefix(e.Reason, "paused: ") {
+		row.Reason = ""
+		row.PauseRef = j.PauseRef
+	}
+	raw, err := encodeControl(row)
+	if err != nil {
+		return err
+	}
+	_, err = t.Append(Ledger, int64(len(raw)), bytes.NewReader(raw), j.ID)
+	return err
+}
+
+// The usage key can be the entire migrated project name. Lookup has
+// already compared that name in the caller's resumable cursor.
+func (t *PagedTx) PutUsage(row int64, project paged.Key, use Use) error {
+	if row == 0 {
+		var err error
+		row, err = t.newRow(Usage)
+		if err != nil {
+			return err
+		}
+		if err := t.scalar(Usage, row, 0, row); err != nil {
+			return err
+		}
+		if err := t.scalar(Usage, row, 1, project); err != nil {
+			return err
+		}
+	}
+	raw, err := encodeControl(use)
+	if err != nil {
+		return err
+	}
+	if err := t.scalar(Usage, row, 2, raw); err != nil {
+		return err
+	}
+	return t.change(Usage, row, project, "put")
+}
+
+func (t *PagedTx) PutAttempt(a *PagedAttempt) error {
+	raw, err := encodeControl(a)
+	if err != nil {
+		return err
+	}
+	if a.KeptRef != 0 {
+		k := paged.Key{Space: paged.Attempt, Owner: a.KeptRef}
+		if old, err := t.b.View().Seek(k); err != nil && err != io.EOF {
+			return err
+		} else if old.Key == k {
+			if err := t.b.Delete(k); err != nil {
+				return err
+			}
+		}
+	}
+	return t.Put(Attempts, AttemptID(a.Ref), int64(len(raw)), bytes.NewReader(raw), a.Ref.Job, int64(live(a.Live())))
+}
+
+// Job and attempt commands share this page boundary with seed conversion.
+// No ordinary blob writer can publish a multi-page control image.
+func encodeControl(value any) ([]byte, error) {
+	raw, err := json.Marshal(value)
+	if len(raw) > paged.PageSize {
+		return nil, paged.ErrCorrupt
+	}
+	return raw, err
+}
+
+const ProjectInlineLimit = 1024
+
+// The same label encoding is used at migration and on first admission.
+// One immutable project is shared across every job in a submission.
+func (j *PagedJob) projectLabels(b *paged.Batch, owner uint64) error {
+	if len(j.Notify) > ProjectInlineLimit || j.Notify != "" && len(j.Spec.Project) > ProjectInlineLimit {
+		target := j.Spec.Project + "/" + j.Notify
+		j.TargetRef = owner
+		if err := b.Put(paged.Key{Space: paged.Target, Owner: owner}, 0, int64(len(target)), strings.NewReader(target)); err != nil {
+			return err
+		}
+		j.Notify = ""
+	}
+	if len(j.Spec.Project) <= ProjectInlineLimit {
+		return nil
+	}
+	project := j.Spec.Project
+	j.ProjectRef, j.Spec.Project = owner, ""
+	k := ProjectKey(owner, false)
+	if rec, err := b.View().Seek(k); err != nil && err != io.EOF {
+		return err
+	} else if rec.Key == k {
+		return nil
+	}
+	if err := b.Put(k, 0, int64(len(project)), strings.NewReader(project)); err != nil {
+		return err
+	}
+	quoted, _ := json.Marshal(project)
+	return b.Put(ProjectKey(owner, true), 0, int64(len(quoted)), bytes.NewReader(quoted))
+}
+
+func (t *PagedTx) PutJob(j *PagedJob) error {
+	if err := j.projectLabels(t.b, uint64(t.seq)); err != nil {
+		return err
+	}
+	raw, err := encodeControl(j)
+	if err != nil {
+		return err
+	}
+	var project any = j.Spec.Project
+	if j.ProjectRef != 0 {
+		project = ProjectKey(j.ProjectRef, false)
+	}
+	return t.Put(Jobs, j.ID, int64(len(raw)), bytes.NewReader(raw), project, int64(live(!j.State.Terminal())), nanos(j.FinishedAt))
+}
+
+// Job transitions only change completion eligibility. Keep the original
+// outcome and receiver bytes by reference, even on reopen and re-finish.
+func (t *PagedTx) PutCompletion(j *PagedJob) error {
+	if j.Parent != "" || (j.Notify == "" && j.TargetRef == 0) {
+		return nil
+	}
+	var finished any
+	if j.State.Terminal() && j.FinishedAt != nil {
+		finished = webhookTimeKey(*j.FinishedAt)
+	}
+	row, err := findRow(t.b.View(), CompletionDeliveries, "id", j.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		if !j.State.Terminal() {
+			return nil
+		}
+		var target any = j.Spec.Project + "/" + j.Notify
+		if j.TargetRef != 0 {
+			target = paged.Key{Space: paged.Target, Owner: j.TargetRef}
+		}
+		return t.Put(CompletionDeliveries, j.ID, 2, strings.NewReader("{}"), target, finished)
+	}
+	if err != nil {
+		return err
+	}
+	if err := t.scalar(CompletionDeliveries, row, 4, finished); err != nil {
+		return err
+	}
+	return t.change(CompletionDeliveries, row, j.ID, "put")
+}
+
+func RowNumber(after paged.Key) int64 { return int64(after.Seq ^ signBit) }
+func (t *PagedTx) Ordinal() uint64    { return uint64(t.ordinal) }
+
+// Keep the exact source cell for seal verification and old history. Build
+// a separate control projection while streaming the seed, so even the first
+// short cancellation never has to decode a legacy manifest in one step.
+// Positive source rowids occupy the upper half of the reference space.
+// New specs use the lower half (their signed queue sequence).
+type ManifestFile struct {
+	NameRef *paged.Key `json:",omitempty"`
+	Name    string
+	Ref     contract.FileRef
+}
+
+// The seed value is immutable. It owns every execution-only collection and
+// human-readable diagnostic. A transition records when it supersedes text
+// from that version, including a deliberate clear on resume.
+type PagedJob struct {
+	Job
+	PauseRef           uint64     `json:"pause_ref,omitempty"`
+	SpecRef            uint64     `json:"spec_ref,omitempty"`
+	DependencyRef      uint64     `json:"dependency_ref,omitempty"`
+	PieceNumber        uint64     `json:"piece_number,omitempty"`
+	Missing            *paged.Key `json:"missing,omitempty"`
+	FamilyRef          uint64     `json:"family_ref,omitempty"`
+	OriginalReason     bool       `json:"original_reason,omitempty"`
+	OriginalNeeds      bool       `json:"original_needs,omitempty"`
+	OriginalDiagnostic bool       `json:"original_diagnostic,omitempty"`
+	ProjectRef         uint64     `json:"project_ref,omitempty"`
+	TargetRef          uint64     `json:"target_ref,omitempty"`
+}
+
+func ProjectKey(owner uint64, quoted bool) paged.Key {
+	k := paged.Key{Space: paged.Target, Owner: owner, Seq: 1}
+	if quoted {
+		k.Seq++
+	}
+	return k
+}
+
+func (j *PagedJob) Restore(source Job) {
+	j.Refused, j.EnvironmentHeadroomUntil, j.RetryReasons = source.Refused, source.EnvironmentHeadroomUntil, source.RetryReasons
+	j.BuildPauseDeadlines, j.ReplacementRelease = source.BuildPauseDeadlines, source.ReplacementRelease
+	j.LastHold, j.PieceHolds, j.Outputs = source.LastHold, source.PieceHolds, source.Outputs
+	j.Checkpoint, j.Cause = source.Checkpoint, source.Cause
+	j.Fingerprint, j.Notify = source.Fingerprint, source.Notify
+	if j.StartBuildWait != nil {
+		j.StartBuildWait = source.StartBuildWait
+	}
+	if j.OriginalReason {
+		j.Reason = source.Reason
+	}
+	if j.OriginalNeeds {
+		j.NeedsYou = source.NeedsYou
+	}
+	if j.OriginalDiagnostic {
+		j.Diagnostic = source.Diagnostic
+	}
+	if j.Pause != nil && source.Pause != nil && j.PauseRevision == source.PauseRevision {
+		j.Pause.Reason = source.Pause.Reason
+	}
+	if j.Dependency != nil && source.Dependency != nil && j.DependencyRef == 0 {
+		j.Dependency.Files = source.Dependency.Files
+	}
+}
+
+// ControlSpec is the complete set of immutable scalar inputs used by
+// job transitions. Bulk execution fields remain on the immutable source,
+// even when a future version adds another dictionary to the spec.
+func ControlSpec(spec contract.Spec) contract.Spec {
+	out := contract.Spec{Project: spec.Project, SubmissionKey: spec.SubmissionKey,
+		Class: spec.Class, StartBy: spec.StartBy, StartWindow: spec.StartWindow, Resumable: spec.Resumable}
+	if d, err := time.ParseDuration(spec.StartWindow); err == nil {
+		out.StartWindow = d.String()
+	}
+	if spec.After != nil {
+		out.After = &contract.PieceDependency{Job: spec.After.Job, Piece: spec.After.Piece}
+	}
+	if spec.FanOut != nil {
+		out.FanOut = &contract.FanOut{}
+		for _, piece := range spec.FanOut.Pieces {
+			out.FanOut.Pieces = append(out.FanOut.Pieces, contract.FanOutPiece{Key: piece.Key})
+		}
+	}
+	return out
+}
+
+// Mapping values never cross a checkpoint. Both names are raw immutable
+// values so an arbitrarily long source can be compared page by page and a
+// destination can be shared with a resolved dependency without copying.
+func PutMapping(b *paged.Batch, owner, n uint64, destination, source string) error {
+	key := paged.Key{Space: paged.Mapping, Owner: owner, Ordinal: n}
+	if err := b.Put(key, 0, int64(len(destination)), strings.NewReader(destination)); err != nil {
+		return err
+	}
+	key.Space = paged.Source
+	return b.Put(key, 0, int64(len(source)), strings.NewReader(source))
+}
+
+func DeclarationKey(owner uint64, name string) paged.Key {
+	k := OutputKey(owner, name)
+	k.Space = paged.Declaration
+	return k
+}
+
+// Skip a seed subtree token by token, including nested dictionaries.
+func skipJSON(d *json.Decoder) error {
+	depth := 0
+	for {
+		token, err := d.Token()
+		if err != nil {
+			return err
+		}
+		switch token {
+		case json.Delim('{'), json.Delim('['):
+			depth++
+		case json.Delim('}'), json.Delim(']'):
+			depth--
+		}
+		if depth == 0 {
+			return nil
+		}
+	}
+}
+
+// Entries are in the canonical order of the stored JSON object.
+func readEntries(d *json.Decoder, visit func(string, uint64) error) error {
+	tok, err := d.Token()
+	if err != nil || tok == nil {
+		return err
+	}
+	if tok != json.Delim('{') {
+		return paged.ErrCorrupt
+	}
+	for n := uint64(1); d.More(); n++ {
+		name, err := d.Token()
+		if err != nil {
+			return err
+		}
+		if err := visit(name.(string), n); err != nil {
+			return err
+		}
+	}
+	_, err = d.Token()
+	return err
+}
+
+// Retention needs the shared archive, never its nested file listing.
+func readArchive(d *json.Decoder) (contract.FileRef, error) {
+	var ref contract.FileRef
+	var nas string
+	err := readEntries(d, func(field string, _ uint64) error {
+		switch field {
+		case "nas":
+			return d.Decode(&nas)
+		case "sha256":
+			return d.Decode(&ref.SHA256)
+		case "size_bytes":
+			return d.Decode(&ref.SizeBytes)
+		default:
+			return skipJSON(d)
+		}
+	})
+	if nas != "" {
+		return contract.FileRef{}, err
+	}
+	return ref, err
+}
+
+// Only fields named by the transition schema enter control memory. In
+// particular a new field on Job, Attempt, Spec or a nested value cannot
+// silently become part of a command read. The source owns everything else.
+func indexControl(b *paged.Batch, key paged.Key, table string) error {
+	if key.Seq < signBit {
+		return paged.ErrBase
+	}
+	d := json.NewDecoder(b.View().Reader(key))
+	var j PagedJob
+	var a PagedAttempt
+	j.SpecRef = key.Seq
+	a.KeptRef = key.Seq
+	write := func(k paged.Key, value any) error {
+		data, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		return b.Put(k, 0, int64(len(data)), bytes.NewReader(data))
+	}
+	files := func(space paged.Space, seq uint64) error {
+		return readEntries(d, func(name string, n uint64) error {
+			k := paged.Key{Space: space, Owner: key.Seq, Seq: seq, Ordinal: n}
+			var ref contract.FileRef
+			if space == paged.Output {
+				k = OutputKey(key.Seq, name)
+				k.Ordinal = n
+			}
+			if space == paged.Manifest && seq == 3 {
+				var err error
+				ref, err = readArchive(d)
+				if err != nil || ref.SHA256 == "" {
+					return err
+				}
+			} else if err := d.Decode(&ref); err != nil {
+				return err
+			}
+			if space == paged.Output {
+				nameKey := paged.Key{Space: paged.Name, Owner: key.Seq, Ordinal: n}
+				if err := b.Put(nameKey, 0, int64(len(name)), strings.NewReader(name)); err != nil {
+					return err
+				}
+				return write(k, ManifestFile{NameRef: &nameKey, Ref: ref})
+			}
+			return write(k, ManifestFile{Name: name, Ref: ref})
+		})
+	}
+	var project func(string, any) error
+	project = func(section string, out any) error {
+		fields := map[string]json.RawMessage{}
+		err := readEntries(d, func(field string, _ uint64) error {
+			switch section + "." + field {
+			case "jobs.spec":
+				return project("spec", &j.Spec)
+			case "jobs.pause":
+				return project("pause", &j.Pause)
+			case "jobs.checkpoint":
+				return project("checkpoint", &j.Checkpoint)
+			case "jobs.dependency":
+				return project("dependency", &j.Dependency)
+			case "spec.after":
+				return project("after", &j.Spec.After)
+			case "spec.fan_out":
+				return project("fan_out", &j.Spec.FanOut)
+			case "fan_out.pieces":
+				if tok, err := d.Token(); err != nil || tok != json.Delim('[') {
+					return paged.ErrCorrupt
+				}
+				f := &contract.FanOut{}
+				for d.More() {
+					var piece contract.FanOutPiece
+					if len(f.Pieces) >= 256 {
+						return paged.ErrCorrupt
+					}
+					if err := project("piece", &piece); err != nil {
+						return err
+					}
+					f.Pieces = append(f.Pieces, piece)
+				}
+				j.Spec.FanOut = f
+				_, err := d.Token()
+				return err
+			case "spec.files":
+				return files(paged.Manifest, 0)
+			case "checkpoint.files":
+				return files(paged.Manifest, 1)
+			case "dependency.files":
+				return files(paged.Manifest, 2)
+			case "spec.shared_inputs":
+				return files(paged.Manifest, 3)
+			case "checkpoint.marker":
+				var marker contract.FileRef
+				if err := d.Decode(&marker); err != nil {
+					return err
+				}
+				if marker.SHA256 == "" {
+					return nil
+				}
+				return write(paged.Key{Space: paged.Manifest, Owner: key.Seq, Seq: 4, Ordinal: 1}, ManifestFile{Ref: marker})
+			case "jobs.outputs":
+				return files(paged.Output, 0)
+			case "attempts.kept":
+				return files(paged.Attempt, 0)
+			case "after.outputs":
+				return readEntries(d, func(name string, n uint64) error {
+					var source string
+					if err := d.Decode(&source); err != nil {
+						return err
+					}
+					return PutMapping(b, key.Seq, n, name, source)
+				})
+			case "spec.outputs":
+				return readEntries(d, func(name string, n uint64) error {
+					if err := skipJSON(d); err != nil {
+						return err
+					}
+					k := DeclarationKey(key.Seq, name)
+					k.Ordinal = n
+					return b.Put(k, 0, int64(len(name)), strings.NewReader(name))
+				})
+			case "jobs.start_build_wait":
+				j.StartBuildWait = &BuildWait{}
+				return skipJSON(d)
+			case "jobs.reason":
+				j.OriginalReason = true
+				return skipJSON(d)
+			case "jobs.needs_you":
+				j.OriginalNeeds = true
+				return skipJSON(d)
+			case "jobs.diagnostic_code":
+				var diag string
+				if err := d.Decode(&diag); err != nil {
+					return err
+				}
+				if diag == "infrastructure_retries_exhausted" {
+					j.Diagnostic = diag
+				} else {
+					j.OriginalDiagnostic = true
+				}
+				return nil
+			case "attempts.devices":
+				if tok, err := d.Token(); err != nil || tok != json.Delim('[') {
+					return paged.ErrCorrupt
+				}
+				for d.More() {
+					if err := skipJSON(d); err != nil {
+						return err
+					}
+					a.DeviceCount++
+				}
+				_, err := d.Token()
+				return err
+			case "attempts.stop":
+				return project("stop", &a.Stop)
+			case "jobs.id", "jobs.state", "jobs.revision", "jobs.queued", "jobs.waiting_since", "jobs.front", "jobs.notify",
+				"jobs.attempt", "jobs.last_granted", "jobs.starts", "jobs.losses", "jobs.infrastructure_retries", "jobs.preemption_count",
+				"jobs.planned_stops", "jobs.last_planned_stop", "jobs.pause_revision", "jobs.start_by", "jobs.paused_at", "jobs.start_wait",
+				"jobs.last_ram_retry", "jobs.finished_at", "jobs.cancelled_at", "jobs.cancel_acked_at", "jobs.exit_code",
+				"jobs.parent", "jobs.piece", "jobs.children", "jobs.pieces_ran",
+				"spec.project", "spec.submission_key", "spec.class", "spec.resumable", "spec.start_by", "spec.start_window",
+				"piece.key", "after.job", "after.piece", "pause.until", "pause.parent", "dependency.state", "dependency.job", "dependency.piece", "dependency.execution",
+				"checkpoint.attempt", "checkpoint.save_seconds",
+				"attempts.ref", "attempts.unsent",
+				"attempts.started_at", "attempts.expired_at", "attempts.ended_at", "attempts.release_by",
+				"attempts.outcome", "attempts.released", "stop.cause", "stop.at":
+				var raw json.RawMessage
+				if err := d.Decode(&raw); err != nil {
+					return err
+				}
+				fields[field] = raw
+				return nil
+			default:
+				return skipJSON(d)
+			}
+		})
+		if err != nil {
+			return err
+		}
+		raw, err := json.Marshal(fields)
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(raw, out)
+	}
+	owner := paged.Key{Space: paged.JobSpec, Owner: key.Seq}
+	var control any = &j
+	if table == Attempts {
+		control = &a
+		owner.Space = paged.Attempt
+		owner.Seq = 1
+	}
+	if err := project(table, control); err != nil {
+		return err
+	}
+	if d.Decode(new(any)) != io.EOF {
+		return paged.ErrCorrupt
+	}
+	if err := b.Link(owner, 0, key); err != nil {
+		return err
+	}
+	if table == Attempts {
+		owner.Seq = 0
+	} else {
+		owner.Seq = 1
+		j.Spec = ControlSpec(j.Spec)
+		if err := j.projectLabels(b, key.Seq); err != nil {
+			return err
+		}
+	}
+	raw, err := encodeControl(control)
+	if err != nil {
+		return err
+	}
+	return b.Put(owner, 0, int64(len(raw)), bytes.NewReader(raw))
+}
+
+func OutputKey(owner uint64, name string) paged.Key {
+	sum := sha256.Sum256([]byte(name))
+	return paged.Key{Space: paged.Output, Owner: owner, Seq: binary.BigEndian.Uint64(sum[:8])}
+}
+
+// PagedAttempt keeps the retained dictionary immutable across stop orders.
+type PagedAttempt struct {
+	Attempt
+	KeptRef     uint64 `json:"kept_ref,omitempty"`
+	DeviceCount int    `json:"device_count,omitempty"`
+}
+
+// NextLiveAttempt walks the indexed live bit. History for released grants
+// can grow independently of the live set and consumes no command steps.
+func NextLiveAttempt(v *paged.View, after paged.Key) (paged.Key, paged.Key, error) {
+	one := binary.LittleEndian.AppendUint64(nil, 1)
+	first := lookupKey(columnKey(Attempts, math.MinInt64, 4), sha256.Sum256(one))
+	var r paged.Record
+	var err error
+	if after == (paged.Key{}) {
+		r, err = v.Seek(first)
+	} else {
+		r, err = v.Next(after)
+	}
+	if err != nil {
+		return paged.Key{}, paged.Key{}, err
+	}
+	if r.Space != first.Space || r.Owner != first.Owner || r.Seq != first.Seq {
+		return paged.Key{}, paged.Key{}, io.EOF
+	}
+	equal, err := v.EqualInput(r.Key, one)
+	if err != nil {
+		return paged.Key{}, paged.Key{}, err
+	}
+	if !equal || r.Attribute != int64(slices.Index(storageClasses, "integer")) {
+		return r.Key, paged.Key{}, nil
+	}
+	key := columnKey(Attempts, int64(r.Ordinal^signBit), 2)
+	projection := paged.Key{Space: paged.Attempt, Owner: r.Ordinal}
+	index, err := v.Seek(projection)
+	if err != nil && err != io.EOF {
+		return paged.Key{}, paged.Key{}, err
+	}
+	if index.Key == projection {
+		key = projection
+	}
+	return r.Key, key, nil
 }

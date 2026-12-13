@@ -409,18 +409,7 @@ func prepareJobs(spec contract.Spec, fp, notify string) []*store.Job {
 	jobs := []*store.Job{j}
 	if spec.FanOut != nil {
 		for _, p := range spec.FanOut.Pieces {
-			c := spec
-			c.FanOut, c.SubmissionKey, c.AuthoringOrigin = nil, "", "fan_out_child"
-			switch {
-			case spec.ExtensionDigest != "":
-				c.Args = append(slices.Clone(spec.Args), p.Args...)
-			case spec.Execution != nil:
-				execution := *spec.Execution
-				execution.Main.Command = append(slices.Clone(execution.Main.Command), p.Args...)
-				c.Execution = &execution
-			default:
-				c.Run.Command = append(slices.Clone(spec.Run.Command), p.Args...)
-			}
+			c := pieceSpec(spec, p)
 			c.Files = pieceFiles(spec.Files, p.Key)
 			child := &store.Job{ID: newID(), Spec: c, WorkRecipe: sib, MemoryRecipe: memoryRecipe(c), Parent: j.ID, Piece: p.Key}
 			jobs = append(jobs, child)
@@ -521,13 +510,32 @@ func capacityWait(code string) bool {
 	return false
 }
 
+func pieceSpec(spec contract.Spec, p contract.FanOutPiece) contract.Spec {
+	c := spec
+	c.FanOut, c.SubmissionKey, c.AuthoringOrigin = nil, "", "fan_out_child"
+	switch {
+	case spec.ExtensionDigest != "":
+		c.Args = append(slices.Clone(spec.Args), p.Args...)
+	case spec.Execution != nil:
+		execution := *spec.Execution
+		execution.Main.Command = append(slices.Clone(execution.Main.Command), p.Args...)
+		c.Execution = &execution
+	default:
+		c.Run.Command = append(slices.Clone(spec.Run.Command), p.Args...)
+	}
+
+	return c
+}
+
 func pieceFiles(files contract.FileManifest, key string) contract.FileManifest {
 	out := contract.FileManifest{}
 	for name, ref := range files {
 		if rest, ok := strings.CutPrefix(name, piecePrefix+key+"/"); ok {
 			out[rest] = ref
 		} else if !strings.HasPrefix(name, piecePrefix) {
-			out[name] = ref
+			if _, overridden := out[name]; !overridden {
+				out[name] = ref
+			}
 		}
 	}
 	return out

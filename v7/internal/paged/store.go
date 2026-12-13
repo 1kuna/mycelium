@@ -58,8 +58,26 @@ const (
 	Log
 	Counter
 	Piece
-	Column // typed SQLite cells in logical source order
-	Lookup // secondary index entries referencing the indexed cells
+	Column      // typed SQLite cells in logical source order
+	Lookup      // secondary index entries referencing the indexed cells
+	JobSpec     // shared immutable job specifications by creation sequence
+	Manifest    // ordered shared files and piece overlays
+	Output      // migrated job outputs indexed by name
+	Attempt     // migrated attempts and their retained file dictionaries
+	Declaration // producer output declarations by immutable spec and name
+	Mapping     // ordered consumer source and destination names
+	Dependency  // resolved input references shared by a fan-out
+	Pause       // one immutable reason shared by a pause and its children
+	SharedInput // contents of nested archive listings
+	Shadow      // piece overrides by shared file ordinal
+	Family      // terminal piece versions used to render a parent failure
+	Name        // variable-size dictionary keys
+	Source      // immutable mapping sources
+	Delivery    // projected delivery metadata
+	Receiver    // raw and JSON-escaped name by receiver row
+	Fragment    // immutable segments for derived columns
+	Target      // immutable completion target
+	Work        // private traversal indexes removed before sealing
 )
 
 type Key struct {
@@ -448,7 +466,7 @@ func (b *Batch) Put(k Key, attr, size int64, src io.Reader) error {
 	if b.err != nil {
 		return b.err
 	}
-	if size < 0 || !valid(k, attr) {
+	if size < 0 || !valid(k, attr) || k.Space == Work && size > PageSize {
 		return b.fail(ErrCorrupt)
 	}
 	if !b.store.reserve(ingress, workBytes, false) {
@@ -536,7 +554,7 @@ func (b *Batch) same(id, candidate, size int64) (bool, error) {
 }
 
 func valid(k Key, attr int64) bool {
-	if k.Space < Configuration || k.Space > Lookup {
+	if k.Space < Configuration || k.Space > Work {
 		return false
 	}
 	if k.Space == Log {
@@ -564,8 +582,12 @@ func (b *Batch) Link(k Key, attr int64, source Key) error {
 		return b.fail(ErrCorrupt)
 	}
 	var id int64
-	if err := b.sql().QueryRowContext(b.ctx, "SELECT object FROM facts WHERE gen=? AND k=?", b.id, source.bytes()).Scan(&id); err != nil {
+	var size int64
+	if err := b.sql().QueryRowContext(b.ctx, "SELECT object,size FROM facts JOIN objects ON id=object WHERE gen=? AND k=?", b.id, source.bytes()).Scan(&id, &size); err != nil {
 		return b.fail(err)
+	}
+	if k.Space == Work && size > PageSize {
+		return b.fail(ErrCorrupt)
 	}
 	return b.bind(k, attr, id)
 }
@@ -581,4 +603,13 @@ func (b *Batch) Delete(k Key) error {
 	}
 	_, err := b.sql().ExecContext(b.ctx, "DELETE FROM facts WHERE gen=? AND k=?", b.id, k.bytes())
 	return b.fail(err)
+}
+
+// Ingress admits one decoder, including its staging and sort buffers.
+func (s *Store) Ingress(decode func() error) error {
+	if !s.reserve(ingress, poolSize, false) {
+		return ErrBusy
+	}
+	defer s.release(ingress, poolSize)
+	return decode()
 }
