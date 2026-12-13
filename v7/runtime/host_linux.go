@@ -139,6 +139,20 @@ func (h linuxHost) admit(p *plan) error {
 	p.Policy.Enforcer, p.Policy.Tool = h.enforcer, h.tool
 	if p.Policy.Sandbox {
 		p.Policy.Nodes = deviceNodes(p.Devices)
+		if !p.Policy.IsolatedBuild {
+			// Both enforcers consume Read. Private inputs already live in
+			// scratch. Shared inputs need only their individual file or tree.
+			for _, path := range p.Policy.InputPaths {
+				if !containedIn(p.Policy.Write, path) {
+					p.Policy.Read = append(p.Policy.Read, path)
+				}
+			}
+			// A mask inside a bind is applied later. Never bind a child
+			// of a hidden directory through the mask in the first place.
+			p.Policy.Read = slices.DeleteFunc(compact(p.Policy.Read), func(path string) bool {
+				return containedIn(p.Policy.Hide, path)
+			})
+		}
 	}
 	return nil
 }

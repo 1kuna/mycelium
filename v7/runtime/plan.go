@@ -4,6 +4,7 @@ package runtime
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -269,6 +270,11 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 		read = append(read, exe, planPath(s.Dirs.Root))
 	}
 	pol.Read = canonicalAll(compact(read))
+	if sandbox && !s.IsolatedBuild && cfg.EnvironmentCache != "" {
+		if err := cfg.grantSharedPython(&pol); err != nil {
+			return nil, err
+		}
+	}
 	pol.InputPaths = canonicalAll(compact(s.InputPaths))
 	// Read grants are not in own: a hidden path inside one stays hidden.
 	own := append([]string{cfg.StateRoot, exe, planPath(s.Dirs.Root)}, pol.Write...)
@@ -317,6 +323,47 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 	}
 	p.Policy = pol
 	return p, nil
+}
+
+// Main and sidecar environments are direct children of the published
+// entry roots. Never follow links from staged inputs.
+func (cfg Config) grantSharedPython(pol *policy) error {
+	cache := canonical(cfg.EnvironmentCache)
+	parents := canonicalAll(cfg.EnvironmentEntryParents)
+	for _, dir := range pol.Read {
+		if !slices.Contains(parents, filepath.Dir(dir)) {
+			continue
+		}
+		python, err := sharedPython(cache, dir)
+		if err != nil {
+			return fmt.Errorf("runtime: resolve shared interpreter: %w", err)
+		}
+		if python != "" && !slices.Contains(pol.Read, python) {
+			pol.Read = append(pol.Read, python)
+		}
+	}
+	return nil
+}
+
+// uv links a venv to a separate interpreter installation. Only that
+// installation, including its lib directory, belongs to the environment.
+func sharedPython(cacheRoot, dir string) (string, error) {
+	bin, err := filepath.EvalSymlinks(filepath.Join(dir, "venv", "bin", "python"))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	root := filepath.Join(cacheRoot, "python")
+	rel, err := filepath.Rel(root, bin)
+	if err != nil || !filepath.IsLocal(rel) || filepath.Dir(rel) == "." {
+		return "", nil // system Python or an interpreter bundled inside the environment
+	}
+	for filepath.Dir(rel) != "." {
+		rel = filepath.Dir(rel)
+	}
+	return filepath.Join(root, rel), nil
 }
 
 // deviceEnv binds the attempt's cards. CUDA ordinals and Level Zero indices
