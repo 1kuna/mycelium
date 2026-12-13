@@ -21,7 +21,7 @@ type peerIdentity struct {
 	peer          *x509.Certificate
 }
 
-func peerName(cluster [16]byte, member uint64) string {
+func PeerName(cluster [16]byte, member uint64) string {
 	return fmt.Sprintf("%d.%x.queue.invalid", member, cluster)
 }
 
@@ -38,12 +38,12 @@ func (id peerIdentity) tlsConfig(lane peerLane, server bool) (*tls.Config, error
 	if id.local == 0 || id.remote == 0 || id.local == id.remote || id.cluster == [16]byte{} || id.peer == nil || len(id.certificate.Certificate) == 0 {
 		return nil, errPeerIdentity
 	}
-	name := peerName(id.cluster, id.remote)
+	name := PeerName(id.cluster, id.remote)
 	if len(id.peer.DNSNames) != 1 || id.peer.DNSNames[0] != name {
 		return nil, errPeerIdentity
 	}
 	local, err := x509.ParseCertificate(id.certificate.Certificate[0])
-	if err != nil || len(local.DNSNames) != 1 || local.DNSNames[0] != peerName(id.cluster, id.local) {
+	if err != nil || len(local.DNSNames) != 1 || local.DNSNames[0] != PeerName(id.cluster, id.local) {
 		return nil, errPeerIdentity
 	}
 	roots := x509.NewCertPool()

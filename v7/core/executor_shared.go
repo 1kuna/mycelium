@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 
 	"mycelium/v7/internal/command"
@@ -21,7 +22,8 @@ func (e *executor) prepareCommand(ctx context.Context, in command.Input, src *io
 		return shared.Candidate{}, err
 	}
 	if prior != nil {
-		return shared.Candidate{Duplicate: true, Result: prior.Result}, nil
+		receipt, err := json.Marshal(prior)
+		return shared.Candidate{Duplicate: true, Result: receipt}, err
 	}
 	f, err := x.finishPrivate(ctx)
 	if err != nil {

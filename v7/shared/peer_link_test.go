@@ -3,13 +3,8 @@ package shared
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/binary"
 	"errors"
-	"math/big"
 	"net"
 	"slices"
 	"testing"
@@ -18,32 +13,12 @@ import (
 	pb "go.etcd.io/raft/v3/raftpb"
 
 	"mycelium/v7/internal/command"
+	"mycelium/v7/internal/membertest"
 )
-
-func laneIdentity(t *testing.T, cluster [16]byte, member uint64) tls.Certificate {
-	t.Helper()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{SerialNumber: new(big.Int).SetUint64(member), DNSNames: []string{peerName(cluster, member)},
-		NotBefore: time.Unix(0, 0), NotAfter: time.Now().Add(time.Hour),
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
-		KeyUsage:    x509.KeyUsageDigitalSignature}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	leaf, err := x509.ParseCertificate(der)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv, Leaf: leaf}
-}
 
 func peerIdentities(t *testing.T) (peerIdentity, peerIdentity) {
 	cluster := [16]byte{1}
-	a, b := laneIdentity(t, cluster, 1), laneIdentity(t, cluster, 2)
+	a, b := membertest.Identity(t, PeerName(cluster, 1), 1), membertest.Identity(t, PeerName(cluster, 2), 2)
 	return peerIdentity{cluster, 1, 2, a, b.Leaf}, peerIdentity{cluster, 2, 1, b, a.Leaf}
 }
 
@@ -101,7 +76,7 @@ func TestPeerTLSBinding(t *testing.T) {
 		t.Fatal("redial reused binding", err)
 	}
 	bad := b
-	bad.peer = laneIdentity(t, a.cluster, a.local).Leaf
+	bad.peer = membertest.Identity(t, PeerName(a.cluster, a.local), a.local).Leaf
 	if _, _, err := lanePair(t, a, bad, boot); err == nil {
 		t.Fatal("accepted another certificate with the same name")
 	}
