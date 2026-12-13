@@ -88,7 +88,7 @@ def verify(alias, context, slots, *relay):
     model = read("/v1/models")["data"][0]
     if (model["id"] != alias or model["meta"]["n_ctx"] != int(context)
             or model["meta"]["n_ctx_train"] < int(context) or read("/props")["total_slots"] != int(slots)):
-        raise ValueError("engine did not provide the requested native context and slots")
+        raise ValueError("engine did not provide the verified context and parallelism")
     if relay:
         os.execv(sys.executable, [sys.executable, *relay])
     # A calibration run exits after decode so the queue captures its full peak.

@@ -591,6 +591,8 @@ def main():
                 parser.error("conflicting execution classes")
         method = None if args.draft_method == "none" else args.draft_method
         generation, engines = store.slot_plan(args.scope, args.model, classes, args.window, method)
+        for engine in engines.values():
+            del engine["slots"]
         print(json.dumps(dict(generation=generation, engines=engines), sort_keys=True))
         return
     manifest = parse_manifest(args.manifest.read_bytes())

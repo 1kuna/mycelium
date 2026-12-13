@@ -110,9 +110,9 @@ func status(ctx context.Context, s stdio, args []string) error {
 		}
 		detail := row.Reason
 		if detail == "" {
-			detail = fmt.Sprintf("%d running, %d starting, %d draining", row.Running, row.Starting, row.Draining)
+			detail = fmt.Sprintf("%d running, %d loading, %d draining", row.Running, row.Starting, row.Draining)
 		}
-		_, err = fmt.Fprintf(s.out, "replicas %s (%s) %s/%s: %s\n", row.Name, row.Parent, row.Machine, row.Device, detail)
+		_, err = fmt.Fprintf(s.out, "service %s (%s) %s/%s: %s\n", row.Name, row.Parent, row.Machine, row.Device, detail)
 	}
 	return err
 }

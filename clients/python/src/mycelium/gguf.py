@@ -159,6 +159,10 @@ def memory(machines, targets):
         off = machine.get("devices_off") or {}
         usable = {d["id"] for d in machine["inventory"].get("devices") or []
                   if d["platform"] in platforms and not off.get(d["id"]) and not d.get("fault")}
+        if "cpu" in platforms:
+            room = pool_room(machine["sample"])
+            if "ram" in room:
+                yield room["ram"] // (1 << 20), None
         if not usable or machine["sample"].get("memory_stale"):
             continue
         pools = {name: size // (1 << 20) for name, size in pool_room(machine["sample"]).items()}
@@ -200,7 +204,7 @@ def project(batch, previous, peak):
     width, device, host = batch
     _, last_device, last_host = previous
     if width not in (previous[0], previous[0] + 1):
-        raise ValueError("measure each intermediate slot count")
+        raise ValueError("measure each intermediate batch width")
     if len(peak) == 1:
         total = math.ceil(peak["ram"] * (device + host) / (last_device + last_host))
         return width, device, max(host, peak["ram"] - device, total - device)
@@ -209,19 +213,7 @@ def project(batch, previous, peak):
             max(host, peak["ram"], math.ceil(peak["ram"] * host / last_host)))
 
 
-def plan(profile, machines, targets, slots):
-    """Pick a common batch size. Only the queue can commit actual grants."""
+def plan(profile, machines, targets):
+    """Select the widest complete engine that fits a single lender."""
     free = list(memory(machines, targets))
-    # Try the widest batch first. A narrower one can also reach smaller devices.
-    best = None
-    best_slots = 0
-    for width, device, host in reversed(profile):
-        copies = math.ceil(slots / width)
-        fits = capacity((width, device, host), free)
-        if fits >= copies:
-            return width, device, host
-        if fits * width > best_slots:
-            best_slots = fits * width
-            best = width, device, host
-    # Even if the snapshot was full, let the planner decide and report why.
-    return best or profile[0]
+    return next((row for row in reversed(profile) if capacity(row, free)), profile[0])

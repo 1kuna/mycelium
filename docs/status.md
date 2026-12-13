@@ -7,15 +7,11 @@
 
 ## Reading `myce status`
 
-During an [interactive replica set](services.md#immediate-replica-admission),
-`myce status` shows the service name, parent ID and process counts on each
-device. `starting` includes sidecar loading. `running` counts started main
-commands. `draining` keeps a stopping grant visible through release. Empty
-devices show their placement constraint or spare capacity. Counts reflect
-current grants. After a placement change, empty devices show `awaiting
-placement update` until the next plan commits. Read the same rows in
-`myce status --json` under `replicas`. Check the service itself
-for connected request capacity.
+For an [interactive service](services.md#placement), `myce status` shows the
+service name, parent ID, worker and device. The queue reports process
+startup, running and drain. A running process can still be connecting.
+Check the gateway’s `GET /v1/deployments` for model readiness and requests
+waiting or being served. Each engine ID opens with `myce status JOB_ID`.
 
 - The first two lines summarize the fleet. The first is the state (`ok` or `attention`),
   the counts of running, waiting and paused jobs and available hyphae, and
@@ -106,7 +102,7 @@ can retry from the last accepted checkpoint. The original machine keeps the
 reservation until the custodian confirms release. See the
 [custody model](v7/custody-model.md).
 
-## Idle slot-hours while compatible work waited
+## Idle device or CPU pool hours while compatible work waited
 
 `myce status --sections idle` covers the last 168 hours. `idle.slots` gives each
 accelerator and CPU pool hours `busy`, `busy_with_work_waiting`,

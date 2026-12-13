@@ -300,14 +300,14 @@ async def complete(client, payload):
         raise ValueError("Shared model context is too small.")
     if row.get("state") == "draining":
         raise web.HTTPServiceUnavailable()
-    if row.get("state") in {"released", "loading"} and not row["replicas"]:
+    if row.get("state") in {"not_loaded", "released", "loading"}:
         headers = {}
-    elif row["replicas"] and row["slots"] and row.get("resident_allocation"):
+    elif row.get("resident_allocation"):
         headers = {"X-Mycelium-Resident-Only": row["resident_allocation"]}
     else:
         raise ValueError("No ready allocation. Back off before retrying.")
     # Only the serving engine can count the rendered prompt and tools against
-    # this slot's context. Leave generation open-ended unless a limit was given.
+    # the model context. Leave generation open-ended unless a limit was given.
     limits = [value for value in (payload.get("max_tokens"), row.get("max_output_tokens"))
               if value is not None]
     if any(type(value) is not int or value <= 0 for value in limits):

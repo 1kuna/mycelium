@@ -12,15 +12,13 @@ server as a sidecar instead, as below.
 ## Plan one qualified engine per machine
 
 To share weights across simultaneous requests, [qualify](../clients/python/README.md#measure-a-serving-candidate)
-each proposed `slots` count with the same pinned target, draft and per-slot
-`window`. Set `kv-unified` and `cont-batching` to true and
-`kv-unified-per-slot` to the window in the candidate's `flags`. The runner
-sets total context to `slots × window`. Use a single-engine policy
-(`replicas: 1`, `compute: false`) on an otherwise idle worker. Each width
+each proposed batch width with the same pinned target, draft and context.
+Use continuous batching with unified KV and a fixed limit per request.
+The runner reserves the full window for every concurrent turn. Each width
 needs independent cases through full occupancy, including simultaneous
 full windows. Qualify shorter windows separately.
 
-Preview available slots from the operator's private store with a fresh
+Preview measured engine choices from the operator's private store with a fresh
 execution class for each device. Repeat `--plan` for additional classes.
 Each file needs only the qualification plan's `inventory`, `devices` and
 `hardware` fields.
@@ -34,55 +32,29 @@ The preview selects the widest approved engine that fits on each lender
 for the exact window and draft method (`none` for no draft). It compares
 whole-engine peaks across tested widths, charging shared weights once.
 An empty `engines` map means no measured width currently fits the filters.
-The result includes the store generation, recipe IDs, devices, slots and
+The result includes the store generation, recipe IDs, devices and
 measured limits. It reserves no resources and leaves the gateway running
 its configured jobs. Recheck generation, placement and queue admission
 before using a result.
 
-## Immediate replica admission
+<a id="immediate-replica-admission"></a>
+<a id="queued-replica-admission"></a>
 
-A service controller with queue access submits a regular job spec to
-`POST /api/jobs/replicas`. Use a unique submission key, `class: interactive`,
-`preemptible: true` and one `fan_out.pieces` key per identical copy. All
-copies start from the same command and inputs, without an upstream dependency.
+## Placement
 
-The queue either admits every piece together or returns HTTP 409 with
-`code: replica_capacity`, an integer `available` and the placement reason
-in `error`. A refusal creates no work, orders no stops and leaves the key
-free. Availability includes room the planner can reclaim from lower-tier
-resumable attempts. Admission orders those attempts to save. A piece using
-that room waits for release and fresh measurements before it starts.
-
-After a lost reply, repeat the identical request with its key. The controller
-must check readiness and cancel the parent if startup fails. After admission
-each piece can yield and restart independently.
-
-## Queued replica admission
-
-Use `POST /api/jobs/replicas/queue` with the same spec to keep the request
-in the queue until capacity opens. In Python use
-`client.submit(job, replicas=N, queue_replicas=True)`. The reply includes
-the parent and all N children. Copies start independently as they fit.
-Production comes first, followed by interactive requests in normal rank
-order, then lower tiers. A replica may displace resumable work and waits
-for non-saving attempts to finish. Each mode needs its own submission key.
-Cancel the parent to withdraw the whole request.
-
-When a replica needs room from work already running, the queue protects
-the remaining capacity only if a started attempt is forecast to free enough
-room within 15 minutes. A missing, more distant or expired forecast lets
-lower-ranked jobs use the spare capacity. The queue checks rank again at
-each opening. A checkpoint or stop already ordered protects the opening
-through its release deadline. While preparing a required image, each copy
-can hold a distinct opening on its selected worker.
+The gateway submits an interactive job when a model is needed. The queue
+chooses a worker, accounting for its reserves, current grants and higher
+priorities. A load can ask lower-ranked work to checkpoint. Production
+comes first. A pending load is shared across callers. The gateway reports
+readiness when the engine connects and accepts requests.
 
 ## Shared agent chat
 
 On fleets offering the shared agent gateway, the operator provides an HTTPS
 origin, its trusted certificate and a caller bearer. Set the OpenAI base URL
 to the origin plus `/v1` and the API key to the caller bearer. Every
-authorized client uses the same model name and pool; the operator handles
-deployment and sizing.
+authorized client uses the same model name and pool; Mycelium chooses
+placement and sizing.
 
 Send an authenticated `POST /v1/chat/completions` with a body like this:
 
@@ -95,7 +67,9 @@ Send an authenticated `POST /v1/chat/completions` with a body like this:
 }
 ```
 
-The interactive pool serves Qwen4-35B-A3B with DFlash 2.
+The interactive pool serves Qwen4-35B-A3B with DFlash 2. To require a
+minimum window, include `context` in tokens. A window above the verified
+limit returns HTTP 422 with `error.max_context`.
 
 - **Context:** each request has 256K usable context (262,144 tokens). Keep
   the rendered prompt, reasoning and output within 272,000 tokens total.
@@ -105,7 +79,7 @@ The interactive pool serves Qwen4-35B-A3B with DFlash 2.
 
 ### Readiness
 
-An ordinary chat for a released model requests one engine through the
+An ordinary chat for an unloaded model requests an engine through the
 interactive queue. HTTP 503 `not_ready` includes `Retry-After` in seconds.
 Retry the complete turn with the same model and conversation. The gateway
 shares an outstanding load across callers. Discovery and resident-only
@@ -113,14 +87,13 @@ requests never start an engine.
 
 Authenticate `GET /v1/deployments?resident_only=1` and select the row whose
 `model` matches the requested alias. Check `context` where advertised.
-The row’s `state` is `released`, `loading`, `resident` or `draining`.
-`replicas` and `slots` count ready capacity including busy slots.
-`loading` and `draining` count other engines. `requested_replicas` includes
-waiting copies. `replica_limit` is the ceiling. `GET /v1/models` includes
-released aliases.
+The row’s `state` is `not_loaded`, `loading`, `loaded` or `draining`.
+`requests_serving` and `requests_waiting` describe active turns and
+overflow at the engine. Clients that received a retry response still
+own their turns. `GET /v1/models` includes unloaded aliases.
 
-Every engine has the same idle window, two hours by default. A request
-on any slot resets it. An open turn keeps the whole engine resident through
+Every engine has the same idle window, two hours by default. Each turn
+resets it. An open turn keeps the whole engine resident through
 prefill and the end of streaming. Higher-ranked work can reclaim an idle
 engine sooner. The next ordinary chat can reload it.
 
@@ -130,7 +103,7 @@ Read the authenticated `GET /status` or `GET /v1/deployments`. Each model’s
 `engines` array lists its child `id`, `state`, `in_flight` request count
 and `streams` (the streaming subset). Send `POST /v1/drain` with
 `{"model":"chat","engine":"CHILD_ID"}`. Admission closes on that engine
-before the gateway waits for every slot to finish. With no other ready
+before the gateway waits for every turn to finish. With no other ready
 engine, new turns get HTTP 503 and `Retry-After`. The gateway requests
 release and returns `state: drained` with both counters zero after queue
 acknowledgement. The planner waits for physical handback before reusing
@@ -159,7 +132,7 @@ relay. A change in pool membership or relay connections invalidates the pin.
 - HTTP 409 `resident_unavailable`: the allocation changed or has no ready
   relay. Repeat the readiness check before trying again, and keep the header
   on resident-only retries.
-- HTTP 503: no ready replica could complete the turn. Back off and check
+- HTTP 503: no ready engine could complete the turn. Back off and check
   readiness again. Production can temporarily reduce ready capacity.
 
 ### Run Codex on the shared model
@@ -235,16 +208,16 @@ and workers. Install `'./clients/python[serving]'` and configure the
 [Python client's queue access](../clients/python/README.md#installed-queue-authority).
 Give the gateway a TLS certificate for its HTTPS origin, a separate private
 key and a file containing a random bearer token for callers. Anyone with
-that token can chat, allocate capacity and release it.
+that token can chat, register models where enabled and drain engines.
 
 ```sh
-python -m mycelium.serving --job service.json --model chat --slots 10 \
+python -m mycelium.serving --job service.json --model chat \
   --origin "$HTTPS_ORIGIN" --cert public-chain.pem --key private.pem \
   --token-file caller.key --startup-timeout 1200
 ```
 
-Use a JSON job with an `engine` sidecar. Set the alias to match `--model`
-and `--slots` to the engine's tested parallel capacity at your target context.
+Use a JSON job with an `engine` sidecar. Set the alias to match `--model`.
+Use the tested launch command for the requested context.
 For example, replace the project, snapshot, platforms and memory numbers
 below with the ones you measured.
 
@@ -288,32 +261,19 @@ restarting. The gateway withdraws those older jobs and keeps their count
 as a ceiling. The next request loads an engine with drain support.
 After a crash, restart with the same file. The gateway retries interrupted
 cancellations before serving and adopts matching sets, including queued
-copies. For a change of engine size, first send a queued request for the
-desired replica count. Restart with the revised job and slot count using
-the same state file. Keep the alias, weights and origin consistent.
+copies. To change a recipe, restart with the revised job and the same
+state file. Keep the alias, weights and origin consistent.
 The old engines reconnect and serve while the replacements start. Both
 sets need room at once. The gateway switches traffic only after every
 new relay connects, records the new set, then releases the old engines.
 If submission fails or the new set misses `--startup-timeout`, the old
-set keeps serving. A positive resize request then reports HTTP 409 with
-the ready count. Restart with the same state file to retry or restore
+set keeps serving. Restart with the same state file to retry or restore
 the previous configuration.
 
 Use the origin plus `/v1` as the OpenAI base URL and the caller token as
 the API key. `GET /v1/models` lists the alias. The first chat request starts
 one copy. Set `--idle-seconds` once on the gateway to change the idle window
-for every alias. Use authenticated `PUT /v1/replicas` to manage capacity.
-
-- `{"model":"chat","replicas":4,"queue":true}` sets a ceiling of four.
-  HTTP 200 reports current capacity. Requests share one pending start and
-  can grow the pool when all ready slots are busy. A smaller ceiling
-  withdraws surplus copies, starting with waiting ones.
-- Without `queue: true`, a positive count requests immediate allocation
-  once and sets the ceiling on success. `agents` specifies concurrent
-  slots rounded up to whole engines. HTTP 409 reports `error.available`
-  and `error.message`. Startup timeout cancels growth and returns HTTP 503.
-- `{"model":"chat","replicas":0}` withdraws all demand. The configured
-  alias can start one engine on its next ordinary chat.
+for every alias. Clients share the loaded engine automatically.
 
 The planner applies normal priority rules. For a ranked reclaim, the relay
 stops accepting new turns and finishes admitted requests before handing
@@ -324,12 +284,12 @@ If a connection fails after visible output, retry the whole turn.
 
 Enable `--deploy-context 272000` on the gateway to accept additional aliases
 at the same origin. Set this to the configured engine's verified native
-context per slot. Its job supplies the project, supported `targets`, Python
+context per request. Its job supplies the project, supported `targets`, Python
 3.12 environment with aiohttp, and pinned `model_snapshots.chat` selection.
-An optional `--extra-job FILE --extra-slots N` adds a second measured backend
+Repeat `--extra-job FILE` for additional qualified backends
 for the same project, alias, weights and context. Give the gateway exclusive
 use of the state file, its `.extra` journal and the adjacent `.models` directory.
-Keep the same primary job, slots, origin, certificate and state file when
+Keep the same primary job, origin, certificate and state file when
 enabling deployment on an existing service.
 
 Use the same HTTPS origin and caller bearer as chat. Send
@@ -342,28 +302,15 @@ repository and full 40-character commit.
   "repo": "https://huggingface.co/ggml-org/MODEL-GGUF",
   "revision": "FULL_COMMIT",
   "quantization": "Q4_K_M",
-  "context": 272000,
-  "slots": 10
+  "context": 272000
 }
 ```
 
-Choose `replicas` for an exact copy count or `slots` for a minimum concurrent
-capacity. A new replica-count deployment starts with one slot per copy.
-For slot requests the worker uses llama.cpp to size a first batch. It loads
-one slot, verifies a decode and records the peak. Each additional slot
-requires room for the projection from that measured peak plus the worker
-reserve. Retries reuse completed measurements. The gateway admits additional
-copies one at a time, checks live memory before each grant and publishes
-them together. A matching configured alias reuses
-its measured profiles. The response reports `model`, `revision`, `context`,
-ready `replicas`, `slots` and `requested_replicas`. Use the alias in
-`POST /v1/chat/completions`. Read `GET /v1/deployments` for live capacity,
-and `PUT /v1/replicas` with the alias and new count to grow. Zero replicas
-unloads a model and removes an on-demand alias. The configured alias
-retains its cold-start behavior. After initial measurement, use
-`queue: true` on `PUT /v1/replicas` to set a ceiling or shrink a pool.
-On a two-backend service, existing copies on both backends count toward
-the request. Queued growth uses the primary job's targets.
+Registration verifies the model with a short decode and measures memory
+use at increasing batch widths. It stops at the last verified width when
+the next projection exceeds available memory. Retries reuse completed
+measurements. Send the returned alias to `POST /v1/chat/completions` to
+load it. Check `GET /v1/deployments` for readiness.
 
 Use public GGUF repositories from Qwen, ggml-org or HuggingFaceTB. Omit
 `quantization` when the revision offers one eligible selection. The gateway

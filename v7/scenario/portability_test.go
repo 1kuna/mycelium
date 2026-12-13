@@ -99,7 +99,7 @@ func TestSubmitterPortabilityAndProjectHealth(t *testing.T) {
 	current := health()
 	check(current, true)
 	healthText, _ := call("health", "--project", "alpha")
-	if !strings.Contains(healthText, j.ID) || strings.Contains(healthText, beta) || !strings.Contains(healthText, "idle slot-hours these gaps kept you from") {
+	if !strings.Contains(healthText, j.ID) || strings.Contains(healthText, beta) || !strings.Contains(healthText, "idle device or CPU pool hours these gaps kept you from") {
 		t.Fatalf("health: %s", healthText)
 	}
 	if _, err := f.c.Cancel(f.ctx, j.ID); err != nil {
