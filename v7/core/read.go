@@ -536,6 +536,26 @@ func (q *Queue) tier(s contract.Spec) *contract.PriorityPolicyRef {
 	return &contract.PriorityPolicyRef{Revision: q.policy.Revision}
 }
 
+// IdleRelease offers a voluntary drain, never an advance on freed capacity.
+func (q *Queue) IdleRelease(engines []contract.IdleEngine) contract.IdleRelease {
+	q.mu.Lock()
+	s, est := q.snapshot(), q.estimator
+	q.evmu.Lock()
+	seq := q.lastSeq
+	q.evmu.Unlock()
+	q.mu.Unlock()
+	if est != nil {
+		fillEstimates(&s, est)
+	}
+	advice := plan.IdleRelease(s, engines)
+	q.evmu.Lock()
+	defer q.evmu.Unlock()
+	if q.lastSeq != seq {
+		return contract.IdleRelease{}
+	}
+	return advice
+}
+
 // View is a consistent read of current facts and the latest plan, plus
 // jobs that finished within retention.
 func (q *Queue) View(ctx context.Context) (contract.View, error) {

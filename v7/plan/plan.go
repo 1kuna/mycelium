@@ -27,18 +27,27 @@ func New() contract.Planner { return planner{} }
 
 func (planner) Plan(s contract.Snapshot) contract.Plan {
 	p := newPass(&s)
-	p.stopForMemory()
-	for _, j := range p.order {
-		p.place(j)
-	}
+	p.placeRanked()
 	p.settle()
 	p.out.Idle = p.idle(p.advise())
 	p.replicaDevices()
 	return p.out
 }
 
+func (p *pass) placeRanked() {
+	p.stopForMemory()
+	for _, j := range p.order {
+		p.place(j)
+		if p.drain != nil && (p.drain.probes < 0 || len(p.drain.best) > 0) {
+			p.drain.head = j.v.ID
+			return
+		}
+	}
+}
+
 type pass struct {
 	fits          fitIndex
+	drain         *drainSearch
 	claims        []*fence
 	s             *contract.Snapshot
 	now, next     time.Time // next: the soonest fresh check-in re-decides a wait no estimate bounds

@@ -33,6 +33,7 @@ type Queue interface {
 
 	// Reads for status, resolve and portability (package api projects them).
 	View(ctx context.Context) (View, error)
+	IdleRelease([]IdleEngine) IdleRelease
 	CapacityHistory(from, through time.Time) ([]CapacityMiss, error)
 
 	// Extensions and receivers.

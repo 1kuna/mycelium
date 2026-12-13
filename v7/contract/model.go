@@ -14,6 +14,17 @@ type AttemptRef struct {
 	Attempt int    `json:"attempt"`
 }
 
+// IdleEngine is one gateway connection, irrespective of its serving slots.
+type IdleEngine struct {
+	AttemptRef
+	ReloadMS int64 `json:"reload_ms"`
+}
+
+type IdleRelease struct {
+	Head    string       `json:"head,omitempty"`
+	Engines []AttemptRef `json:"engines,omitempty"`
+}
+
 // ---- Machines ----------------------------------------------------------
 
 // MachineKind is what production approval and portability name (MY-51):

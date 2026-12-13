@@ -29,6 +29,12 @@ func (s *server) routes() {
 	m.HandleFunc(contract.RouteStatus, s.status)
 	m.HandleFunc(contract.RouteHealth, s.health)
 	m.HandleFunc(contract.RouteStatusPage, s.page)
+	m.HandleFunc(contract.RouteIdleRelease, func(w http.ResponseWriter, r *http.Request) {
+		var engines []contract.IdleEngine
+		if decode(w, r, &engines) {
+			reply(w, s.q.IdleRelease(engines))
+		}
+	})
 	s.advice(contract.RouteResolve, s.o.Resolve)
 	s.advice(contract.RoutePortability, s.o.Portability)
 	m.HandleFunc(contract.RouteExtensionAdd, s.addExtension)

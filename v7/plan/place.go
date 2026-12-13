@@ -112,6 +112,9 @@ func (p *pass) place(j *job) {
 			}
 		}
 	}
+	if p.drain != nil {
+		p.withOpenings(func() { p.considerDrain(j, routes) })
+	}
 	if len(wait) > 0 {
 		if p.saveOpening(j, wait) {
 			return
