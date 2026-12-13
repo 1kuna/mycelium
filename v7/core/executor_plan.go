@@ -283,6 +283,36 @@ func readPlanMachines(v *paged.View, machines map[string]*machine, term uint64) 
 	})
 }
 
+func (p *planExecution) readGrants(v *paged.View, q *Queue) error {
+	var after paged.Key
+	for {
+		next, data, err := store.NextLiveAttempt(v, after)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		after = next
+		if data == (paged.Key{}) {
+			continue
+		}
+		var a store.PagedAttempt
+		if err := readWorkerJSON(v, data, &a); err != nil {
+			return err
+		}
+		if a.KeptRef != 0 {
+			if err := restoreAttempt(v, &a, 3); err != nil {
+				return err
+			}
+		}
+		id := store.AttemptID(a.Ref)
+		p.grants[id] = a
+		q.attempts[id] = &a.Attempt
+	}
+	return nil
+}
+
 func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
 	if err := readPolicy(v, q); err != nil {
 		return err
@@ -317,33 +347,10 @@ func (p *planExecution) image(v *paged.View, q *Queue, f command.Facts) error {
 	}); err != nil {
 		return err
 	}
-	var after paged.Key
-	for {
-		next, data, err := store.NextLiveAttempt(v, after)
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		after = next
-		if data == (paged.Key{}) {
-			continue
-		}
-		var a store.PagedAttempt
-		if err := readWorkerJSON(v, data, &a); err != nil {
-			return err
-		}
-		if a.KeptRef != 0 {
-			if err := restoreAttempt(v, &a, 3); err != nil {
-				return err
-			}
-		}
-		id := store.AttemptID(a.Ref)
-		p.grants[id] = a
-		q.attempts[id] = &a.Attempt
+	if err := p.readGrants(v, q); err != nil {
+		return err
 	}
-	after = paged.Key{}
+	var after paged.Key
 	manifests := planManifests{}
 	for {
 		next, data, err := store.NextLiveJob(v, after)

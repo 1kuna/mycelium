@@ -135,6 +135,26 @@ func TestMemberFailover(t *testing.T) {
 		if reply.Binding == nil || reply.Binding.Term != term || reply.Binding.Replayed != (round == 2) {
 			t.Fatalf("wrong binding %+v", reply.Binding)
 		}
+		host, err := leader.HostState(ctx, report.Machine)
+		must(t, err)
+		if host.Machine != report.Machine {
+			t.Fatal("lost machine registration")
+		}
+		approval := contract.ParityApproval{Project: "sample", Work: "demo", Kind: "cpu", Evidence: "fixture"}
+		if round == 1 {
+			must(t, leader.SetParity(ctx, approval, false))
+		} else {
+			approvals, err := leader.Parity(ctx)
+			must(t, err)
+			if len(approvals) != 1 || approvals[0].Evidence != approval.Evidence {
+				t.Fatalf("lost approval: %+v", approvals)
+			}
+			must(t, leader.SetParity(ctx, approval, true))
+			_, err = leader.SetHostOff(ctx, contract.HostOff{Machine: report.Machine, Off: true})
+			must(t, err)
+			_, err = leader.Leave(ctx, report.Machine, true)
+			must(t, err)
+		}
 		previous = term
 		must(t, leader.Close())
 	}

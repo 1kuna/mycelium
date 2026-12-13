@@ -208,3 +208,73 @@ func (m *Member) SetPolicy(ctx context.Context, yaml []byte, revision uint64) (c
 	policy.Revision = revision + 1
 	return policy, nil
 }
+
+func receiptValue(dst any) func(*paged.View, decisionReceipt, *paged.Root) error {
+	return func(_ *paged.View, r decisionReceipt, _ *paged.Root) error {
+		return json.Unmarshal(r.Result, dst)
+	}
+}
+
+func (m *Member) Sleep(ctx context.Context, notice contract.SleepNotice) error {
+	return m.request(ctx, command.Request{Op: command.Sleep}, notice, 0, false, nil)
+}
+
+func (m *Member) Leave(ctx context.Context, machine string, now bool) (bool, error) {
+	var waiting bool
+	err := m.request(ctx, command.Request{Op: command.Leave, First: machine}, leaveRequest{Now: now}, 0, false, receiptValue(&waiting))
+	return waiting, err
+}
+
+func (m *Member) SetHostOff(ctx context.Context, r contract.HostOff) (contract.HostState, error) {
+	var state contract.HostState
+	err := m.request(ctx, command.Request{Op: command.SetHostOff, First: r.Machine}, r, 0, false, receiptValue(&state))
+	return state, err
+}
+
+func (m *Member) HostState(ctx context.Context, id string) (contract.HostState, error) {
+	var state contract.HostState
+	err := m.read(ctx, func(v *paged.View) error {
+		q := queueImage(Config{Clock: m.clock})
+		var host machine
+		found, err := readWorkerRow(v, store.Machines, id, &host.rec)
+		if err != nil {
+			return err
+		}
+		if found {
+			if err := host.restoreSample(v, v.Root().Term, false); err != nil {
+				return err
+			}
+			q.machines[id] = &host
+			p := planExecution{grants: map[string]store.PagedAttempt{}}
+			if err := p.readGrants(v, q); err != nil {
+				return err
+			}
+		}
+		state, err = q.readHostState(id)
+		return err
+	})
+	return state, err
+}
+
+func (m *Member) SetParity(ctx context.Context, p contract.ParityApproval, remove bool) error {
+	op := command.SetParity
+	if remove {
+		op = command.RemoveParity
+	}
+	return m.request(ctx, command.Request{Op: op}, p, 0, false, nil)
+}
+
+func (m *Member) Parity(ctx context.Context) ([]contract.ParityApproval, error) {
+	out := []contract.ParityApproval{}
+	err := m.read(ctx, func(v *paged.View) error {
+		return planRows(v, store.Parity, func(pin *paged.View, row int64) error {
+			var p contract.ParityApproval
+			if err := readWorkerJSON(pin, store.Column(store.Parity, row, "data"), &p); err != nil {
+				return err
+			}
+			out = append(out, p)
+			return nil
+		})
+	})
+	return out, err
+}
