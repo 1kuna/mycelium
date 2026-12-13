@@ -185,7 +185,7 @@ type Pool struct {
 	ReserveBytes    uint64 `json:"reserve_bytes"` // ruled RAM reserve
 	OwnersPeakBytes uint64 `json:"owners_peak_bytes,omitempty"`
 	Pressure        bool   `json:"pressure,omitempty"`
-	legacy          bool   // pre-upgrade free was already discounted
+	LegacyDiscount  bool   `json:"-" yaml:"-"` // pre-upgrade free was already discounted
 }
 
 // UnmarshalJSON recognises the discounted free reading sent by workers
@@ -201,13 +201,13 @@ func (p *Pool) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*p = Pool(decoded.pool)
-	p.legacy = decoded.Discount != nil
+	p.LegacyDiscount = decoded.Discount != nil
 	return nil
 }
 
 // AtReserve reports that the measured RAM is at or below the reserve.
 func (p Pool) AtReserve() bool {
-	return !p.legacy && p.Name == "ram" && p.FreeBytes <= p.ReserveBytes
+	return !p.LegacyDiscount && p.Name == "ram" && p.FreeBytes <= p.ReserveBytes
 }
 
 // WithInteractiveReserve raises the admission floor on a private copy.
@@ -235,7 +235,7 @@ func (p Pool) BlocksStart() bool {
 	if p.InteractiveReserveBytes > 0 && p.FreeBytes <= p.InteractiveReserveBytes {
 		return true
 	}
-	return p.AtReserve() || !p.legacy && p.Name == "ram" && p.Pressure
+	return p.AtReserve() || !p.LegacyDiscount && p.Name == "ram" && p.Pressure
 }
 
 // AdmissionCapacity is the hardware and owner limit before live usage.

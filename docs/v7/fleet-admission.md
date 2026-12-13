@@ -223,6 +223,12 @@ the embedded skill, building on #3273.
 
 ### Slice 1 acceptance
 
+The December 13 interval lacks paired queue state and worker readings.
+Both jobs' earliest legal deliveries and the first grant whose deferral
+would have preserved an opening are indeterminate. Gate rollout on a
+[prospective recording](../operations.md#record-a-private-placement-replay)
+using the same replay procedure and MY-71 criteria below.
+
 1. Between staggered core releases, grant a compute-disjoint write
    that consumes the head's remaining disk headroom. Recheck before
    delivery. Require the invalid claim to release its compute hold,

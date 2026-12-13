@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/plantrace"
 	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
@@ -314,6 +315,18 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 // publishCheckin installs volatile placement inputs after the custody write.
 func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, reply *contract.CheckinReply) {
 	q.publishContact(c, now, changed, reply)
+	if trace := q.cfg.Trace; trace != nil {
+		contact := &plantrace.Contact{Machine: q.machineView(q.machines[c.Machine], now, nil), Session: c.Session, Round: c.Round, Preparation: reply.PrepareKey}
+		for _, a := range c.Attempts {
+			contact.Reports = append(contact.Reports, plantrace.Phase{Ref: a.Ref, Phase: a.Phase, Started: a.Started, StartedAt: a.StartedAt})
+		}
+		for _, d := range reply.Directives {
+			if d.Action == contract.ActStart {
+				contact.Starts = append(contact.Starts, d.Ref)
+			}
+		}
+		trace.Record(plantrace.Event{At: now, Contact: contact})
+	}
 	reply.Needed = q.collectDemand(true, func(live map[string]string) { releasePreparations(c, reply, live) })
 }
 
