@@ -249,6 +249,7 @@ func allRoutes() []string {
 		contract.RouteWait, contract.RouteStatus, contract.RouteHealth, contract.RouteIdleRelease, contract.RouteResolve, contract.RoutePortability,
 		contract.RouteExtensionAdd, contract.RouteExtensionGet, contract.RouteReceiver, contract.RouteBlob,
 		contract.RouteInputClaim, contract.RoutePreflight, contract.RouteResumeFile, contract.RouteCheckin, contract.RouteComplete,
+		contract.RouteEvidence, contract.RouteLaunch, contract.RouteDetails, contract.RouteDemand, contract.RouteConfirmDemand,
 		contract.RouteCheckpoint, contract.RouteLogBatch, contract.RouteSleep, contract.RouteLeave, contract.RouteHostOff,
 		contract.RouteHostState, contract.RoutePolicyGet, contract.RoutePolicySet, contract.RouteParityList, contract.RouteParityAdd,
 		contract.RouteParityDel, contract.RouteInvite, contract.RouteRedeem, contract.RouteRelease, contract.RouteReleaseSet, contract.RouteArtifact,

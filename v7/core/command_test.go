@@ -51,11 +51,15 @@ func TestCommandAuthority(t *testing.T) {
 		"CondemnFiles": command.CondemnFiles, "FinishFileSweep": command.FinishFileSweep,
 		"RecordCompletionDelivery": command.RecordCompletionDelivery, "RecordSubmissionDelivery": command.RecordSubmissionDelivery,
 	}
-	authority := reflect.TypeFor[queueAuthority]()
+	writes["PublishEvidence"] = command.WorkerInventory
+	authority := reflect.TypeFor[interface {
+		queueAuthority
+		contract.WorkerTransfer
+	}]()
 	for i := range authority.NumMethod() {
 		name := authority.Method(i).Name
 		switch name {
-		case "Job", "Wait", "Logs", "Ledger", "View", "CapacityHistory", "Extension", "Extensions",
+		case "FetchLaunch", "FetchDetails", "FetchDemand", "ConfirmDemand", "IdleRelease", "Job", "Wait", "Logs", "Ledger", "View", "CapacityHistory", "Extension", "Extensions",
 			"Receiver", "CompletionHeads", "FailedCompletions", "SubmissionHeads", "FailedSubmissions",
 			"HostState", "Policy", "Parity", "Setting", "EventSequence", "Events", "IndexedFile", "OldestFiles":
 			continue

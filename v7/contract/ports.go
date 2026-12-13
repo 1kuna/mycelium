@@ -628,3 +628,25 @@ type Overrides struct {
 	Args       []string
 	Inputs     map[string]string
 }
+
+// WorkerTransfer carries versioned data outside the check-in round.
+type WorkerTransfer interface {
+	PublishEvidence(context.Context, []byte) (WorkerVersion, error)
+	FetchLaunch(context.Context, LaunchRequest, io.Writer) error
+	FetchDetails(context.Context, WorkerVersion, io.Writer) error
+	FetchDemand(context.Context, DemandVersion, int64) (DemandReply, error)
+	ConfirmDemand(context.Context, DemandRequest) (DemandAnswer, error)
+}
+
+type LaunchRequest struct {
+	Machine string        `json:"machine"`
+	Session string        `json:"session"`
+	Ledger  string        `json:"ledger"`
+	Version LaunchVersion `json:"version"`
+	Offset  int64         `json:"offset"`
+}
+
+type DemandPageRequest struct {
+	Version DemandVersion `json:"version"`
+	Page    int64         `json:"page"`
+}

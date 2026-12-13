@@ -30,16 +30,17 @@ import (
 // Options configures the handler. Join, Fleet and Dev are mounted only when
 // set; Resolve and Portability likewise.
 type Options struct {
-	Token       string
-	Fingerprint string // pinned joining identity, echoed by /api/ping
-	Resolve     contract.AdviceFunc
-	Portability contract.AdviceFunc
-	Join        http.Handler // /api/invites, /api/invites/redeem (package install)
-	Fleet       http.Handler // /api/fleet/* (package install)
-	Dev         http.Handler // /api/dev/* in myce dev only
-	Local       *contract.CompactLocal
-	Release     string   // queue release, shown as queue_release in status
-	NotifyAllow []string // --notify-allow: host names, addresses and CIDRs a receiver may use besides public HTTPS
+	WorkerTransfer contract.WorkerTransfer
+	Token          string
+	Fingerprint    string // pinned joining identity, echoed by /api/ping
+	Resolve        contract.AdviceFunc
+	Portability    contract.AdviceFunc
+	Join           http.Handler // /api/invites, /api/invites/redeem (package install)
+	Fleet          http.Handler // /api/fleet/* (package install)
+	Dev            http.Handler // /api/dev/* in myce dev only
+	Local          *contract.CompactLocal
+	Release        string   // queue release, shown as queue_release in status
+	NotifyAllow    []string // --notify-allow: host names, addresses and CIDRs a receiver may use besides public HTTPS
 }
 
 // maxBody bounds one request body the handler decodes whole in memory. It
@@ -70,7 +71,7 @@ type server struct {
 // other than the queue (long-polls and byte streams). Counting them would
 // make a quiet download look like a stalled queue to the client's
 // queue_stalled rule.
-var untracked = []string{contract.RoutePing, contract.RouteWait, filesPrefix}
+var untracked = []string{contract.RoutePing, contract.RouteWait, contract.RouteLaunch, contract.RouteDetails, filesPrefix}
 
 // filesPrefix is every file route; package files serves them all.
 const filesPrefix = "/api/files/"

@@ -3,7 +3,10 @@ package core
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
+	"mycelium/v7/client"
 	"net"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -109,6 +112,7 @@ func TestMemberFailover(t *testing.T) {
 			}
 		}()
 	}
+	var evidence contract.WorkerVersion
 	var previous uint64
 	completion := contract.AttemptResult{Ref: grant, Machine: "publisher", Session: "session", Success: true, Released: true}
 	for round := uint64(1); round <= 2; round++ {
@@ -148,9 +152,23 @@ func TestMemberFailover(t *testing.T) {
 			t.Fatalf("term %d lost setting", term)
 		}
 		report := workerRound(1)
-		if round == 2 {
+		raw, err := json.Marshal(report.DetachEvidence())
+		must(t, err)
+		if round == 1 {
+			server := httptest.NewServer(api.Handler(e.q, e.blobs, api.Options{Token: "worker", WorkerTransfer: leader}))
+			defer server.Close()
+			transfer, err := client.New(client.Config{Queue: server.URL, Token: "worker"})
+			must(t, err)
+			raw = append(raw, ' ', '\n')
+			evidence, err = transfer.PublishEvidence(ctx, raw)
+			must(t, err)
+			if evidence != contract.VersionOf(raw) {
+				t.Fatalf("changed evidence: %+v", evidence)
+			}
+		} else {
 			report.Retry = true
 		}
+		report.Evidence = &evidence
 		reply, err := leader.Checkin(ctx, report)
 		must(t, err)
 		if reply.Binding == nil || reply.Binding.Term != term || reply.Binding.Replayed != (round == 2) {

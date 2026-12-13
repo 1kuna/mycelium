@@ -38,12 +38,17 @@ const (
 	RouteQueueReplicas = "POST /api/jobs/replicas/queue" // place interactive copies as room opens
 
 	// Worker (v7 protocol; WorkerProtocolHeader required).
-	RouteCheckin    = "POST /api/workers/checkin"
-	RouteComplete   = "POST /api/workers/complete"
-	RouteCheckpoint = "POST /api/workers/checkpoint"
-	RouteLogBatch   = "POST /api/workers/log-batch"
-	RouteSleep      = "POST /api/workers/sleep"
-	RouteLeave      = "POST /api/workers/{id}/leave" // {now} -> {ok, waiting_for_non_resumable}
+	RouteEvidence      = "POST /api/workers/evidence"
+	RouteLaunch        = "POST /api/workers/launch"
+	RouteDetails       = "POST /api/workers/details"
+	RouteDemand        = "POST /api/workers/demand"
+	RouteConfirmDemand = "POST /api/workers/demand/confirm"
+	RouteCheckin       = "POST /api/workers/checkin"
+	RouteComplete      = "POST /api/workers/complete"
+	RouteCheckpoint    = "POST /api/workers/checkpoint"
+	RouteLogBatch      = "POST /api/workers/log-batch"
+	RouteSleep         = "POST /api/workers/sleep"
+	RouteLeave         = "POST /api/workers/{id}/leave" // {now} -> {ok, waiting_for_non_resumable}
 
 	// Operator.
 	RouteHostOff   = "POST /api/hosts/{id}/maintenance"

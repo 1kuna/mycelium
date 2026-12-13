@@ -46,6 +46,13 @@ func (s *server) routes() {
 	// input claims and checkpoint resume reads.
 	m.Handle(filesPrefix, s.blobs)
 
+	if s.o.WorkerTransfer != nil {
+		m.HandleFunc(contract.RouteEvidence, s.evidence)
+		m.HandleFunc(contract.RouteLaunch, s.launch)
+		m.HandleFunc(contract.RouteDetails, s.details)
+		m.HandleFunc(contract.RouteDemand, s.demand)
+		m.HandleFunc(contract.RouteConfirmDemand, s.confirmDemand)
+	}
 	m.HandleFunc(contract.RouteCheckin, s.checkin)
 	m.HandleFunc(contract.RouteComplete, s.complete)
 	m.HandleFunc(contract.RouteCheckpoint, s.checkpoint)
