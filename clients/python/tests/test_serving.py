@@ -645,7 +645,7 @@ class QualificationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already bound"):
             self.record()
 
-    def grid_recipe(self, trial="grid", machine="worker"):
+    def grid_recipe(self, trial="grid", machine="worker", peak_bytes=1 << 30):
         from copy import deepcopy
         from mycelium.qualification import digest
         from mycelium.qualification_run import _schedule, qualify
@@ -666,7 +666,7 @@ class QualificationTests(unittest.TestCase):
                 launch["allocation"]["machine"] = machine
                 launch["sidecar"].update(machine=machine, exec_us=100 + i * 20, ready_us=200 + i * 20)
                 engines.append(dict(launch=launch, staging_us=50,
-                                    peak_bytes=dict(ram=1 << 30), finished_at="finished"))
+                                    peak_bytes=dict(ram=peak_bytes), finished_at="finished"))
             competitor = None
             if compute:
                 competitor = dict(allocation=dict(job=f"compete-{repeat}", machine=machine, devices=[]),
@@ -689,6 +689,63 @@ class QualificationTests(unittest.TestCase):
                 "mycelium.qualification_run._round", run):
             recipe, = qualify(self.store, self.manifest, plan)
         return recipe
+
+    def test_slot_plan_fits_one_measured_engine_per_machine(self):
+        from mycelium.qualification import sidecar_command
+
+        self.candidate["flags"].update({"cont-batching": True, "kv-unified-per-slot": 272000})
+        narrow = self.grid_recipe("one", peak_bytes=1 << 29)
+        peer = self.grid_recipe("other", machine="peer", peak_bytes=1 << 29)
+        self.job_id = "wide"
+        self.candidate["slots"] = 2
+        wide = self.grid_recipe("two")
+        argv = sidecar_command(self.manifest, self.candidate)
+        self.assertEqual(argv[argv.index("--ctx-size") + 1], "544000")
+        self.assertEqual(argv[argv.index("--parallel") + 1], "2")
+        self.assertIn("--cont-batching", argv)
+        self.assertIn("--kv-unified", argv)
+        self.assertIn("draft-dflash2", argv)
+        self.store.approve_all("team", [wide, narrow, peer], self.store.generation)
+        machines = self.client.status.return_value["machines"]
+        pool = dict(pool="ram", free_bytes=2 << 30, interactive_reserve_bytes=1 << 30)
+        machines[0].update(lending=True, sample=dict(free_cpus=1, pools=[pool]))
+        machines.append(dict(machines[0], id="peer"))
+        classes = {("host", ("card",)): self.hardware}
+
+        def plan(window=272000, method="draft-dflash2"):
+            self.client.status.reset_mock()
+            generation, engines = self.store.slot_plan("team", "Chat", classes, window, method)
+            self.client.status.assert_called_once_with(sections="machines")
+            self.assertEqual(generation, self.store.generation)
+            return {name: item["recipe"] for name, item in engines.items()}
+
+        self.assertEqual(plan(), {"worker": wide, "peer": peer})
+        from mycelium.qualification_run import main
+        probe = self.root / "probe.json"
+        probe.write_text(json.dumps(dict(inventory="host", devices=["card"], hardware=self.hardware)))
+        argv = ["qualification", "plan", "--store", str(self.root), "--scope", "team", "--plan", str(probe),
+                "--model", "Chat", "--window", "272000", "--draft-method", "draft-dflash2"]
+        with patch.object(sys, "argv", argv), patch("mycelium.qualification_run.Client", return_value=self.client), \
+                patch("builtins.print") as output:
+            main()
+        engines = json.loads(output.call_args.args[0])["engines"]
+        self.assertEqual({k: v["slots"] for k, v in engines.items()}, {"worker": 2, "peer": 1})
+        self.client.submit.assert_not_called()
+        self.assertEqual(plan(method=None), {})
+        self.assertEqual(plan(window=8192), {})
+        pool["free_bytes"] -= 1
+        self.assertEqual(plan(), {"worker": narrow, "peer": peer})
+        pool["free_bytes"] = 20 << 30
+        machines[1]["disabled"] = "off"
+        self.assertEqual(plan(), {"worker": wide})
+        machines[0]["devices_off"] = {"cuda:0": "maintenance"}
+        self.assertEqual(plan(), {})
+        del machines[0]["devices_off"]
+        pool["pressure"] = True
+        self.assertEqual(plan(), {})
+        pool["pressure"] = False
+        self.store.revoke(wide)
+        self.assertEqual(plan(), {"worker": narrow})
 
     def test_shared_curves_and_combined_budget(self):
         from mycelium.performance import measured, replay, training_samples

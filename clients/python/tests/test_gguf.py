@@ -77,6 +77,19 @@ class GGUFTests(unittest.TestCase):
         mac["devices_off"] = {"metal:0": "off"}
         self.assertEqual(plan(profile, [mac], TARGETS, 2), profile[0])
 
+    def test_pool_room_accounts_for_pending_growth_and_shared_limits(self):
+        from mycelium.gguf import pool_room
+
+        ram = dict(pool="ram", capacity_bytes=100, free_bytes=70, owners_peak_bytes=15,
+                   reserve_bytes=5, interactive_reserve_bytes=10)
+        card = dict(pool="xpu:0", capacity_bytes=60, free_bytes=35, slice_bytes=40)
+        attempt = dict(footprint={"ram": 20, "xpu:0": 10}, high_water={"ram": 28, "xpu:0": 12})
+        sample = dict(pools=[ram, card], attempts=[attempt])
+        self.assertEqual(pool_room(sample), {"ram": 47, "xpu:0": 28})
+        ram["free_bytes"] = 30
+        self.assertEqual(pool_room(sample)["ram"], 12)
+        self.assertEqual(pool_room(dict(sample, memory_stale=True)), {})
+
     def test_second_backend_must_preserve_both_margins(self):
         with (patch.dict(os.environ, MYCE_PLATFORM="metal", MYCE_MODEL_CHAT="weights", MYCE_SIDECAR_PORT="8000"),
               patch.object(llama, "install"), patch.object(llama.subprocess, "run") as project,
