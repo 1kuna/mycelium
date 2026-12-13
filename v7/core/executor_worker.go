@@ -185,6 +185,7 @@ func (m *machine) restoreSample(v *paged.View, term uint64, planning bool) error
 // Neither belongs in a continuation, and retries stop at the receipt
 // before selecting or touching either payload.
 type custodyBase struct {
+	limits      map[string]int
 	plan        contract.Plan
 	live        map[string]string
 	prepareJobs []string
@@ -274,9 +275,20 @@ type custodyProgress struct {
 	Output, Kept, Checkpoint uint64
 	Offset                   uint32
 	Graph                    jobProgress
+	LimitedOffer             bool
+}
+
+// peerSlot carries only the fields needed to order project slots. An
+// unrelated worker's attempt must never enter the local custody write set.
+type peerSlot struct {
+	Job, Project string
+	GrantedAt    time.Time
+	Order        int
+	Unsent       bool
 }
 
 type custodyStep struct {
+	slots []peerSlot
 	*custodyProgress
 	*jobStep
 	machine        string
@@ -287,6 +299,7 @@ type custodyStep struct {
 }
 
 type custodyInputRow struct {
+	Slot            *peerSlot                  `json:",omitempty"`
 	Extension       *store.RegisteredExtension `json:",omitempty"`
 	Preparation     *pagedJob                  `json:",omitempty"`
 	Peer            *custodyPeer               `json:",omitempty"`
@@ -300,6 +313,7 @@ type custodyInputRow struct {
 }
 
 type custodyEffects struct {
+	slots     []peerSlot
 	authorize func(*contract.Directive, *contract.CheckinReply) (bool, error)
 	seed      [32]byte
 	Deletions []contract.AttemptReport
@@ -490,6 +504,7 @@ func (s *custodyStep) scan() error {
 		}
 		local = match == 1
 	}
+	slotOnly := false
 	if s.ref.Job != "" {
 		if a.Ref.Job != s.ref.Job {
 			return nil
@@ -508,9 +523,11 @@ func (s *custodyStep) scan() error {
 		var selected string
 		err := readWorkerJSON(s.v, custodyPage(custodySelected, jobOrdinal(a.Ref.Job)), &selected)
 		if errors.Is(err, paged.ErrMissing) {
-			return nil
-		}
-		if err != nil || selected != a.Ref.Job {
+			if !s.LimitedOffer {
+				return nil
+			}
+			slotOnly = true
+		} else if err != nil || selected != a.Ref.Job {
 			return errors.Join(err, paged.ErrCorrupt)
 		}
 	}
@@ -523,6 +540,12 @@ func (s *custodyStep) scan() error {
 	if err != nil {
 		return err
 	}
+	if slotOnly {
+		if !a.Executable() || job.State.Terminal() || job.Attempt != a.Ref.Attempt || s.req.custodyBase.limits[job.Spec.Project] == 0 {
+			return nil
+		}
+		return s.addInput(custodyInputRow{Slot: &peerSlot{Job: job.ID, Project: job.Spec.Project, GrantedAt: a.GrantedAt, Order: a.GrantOrder, Unsent: a.Unsent}})
+	}
 	if err := s.selectExtension(job); err != nil {
 		return err
 	}
@@ -534,6 +557,9 @@ func (s *custodyStep) scan() error {
 		}
 		row.FileBytes, row.CheckpointBytes = size, basis.CheckpointBytes
 		if local && a.Executable() && !a.Reported && a.Stop == nil {
+			if a.Unsent && s.req.custodyBase.limits[job.Spec.Project] > 0 {
+				s.LimitedOffer = true
+			}
 			key := workerKey(workerLaunch, store.AttemptID(a.Ref))
 			rec, err := s.v.Seek(key)
 			if err != nil && err != io.EOF {
@@ -748,6 +774,10 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 		if err := decoder.Decode(&row); err != nil {
 			return err
 		}
+		if row.Slot != nil {
+			s.slots = append(s.slots, *row.Slot)
+			continue
+		}
 		if ext := row.Extension; ext != nil {
 			q.exts[ext.Digest] = ext.Extension
 			continue
@@ -800,7 +830,7 @@ func (s *custodyStep) decide() error {
 	if err := s.image(q, jobs, grants); err != nil {
 		return err
 	}
-	effects := custodyEffects{seed: s.f.Seed}
+	effects := custodyEffects{seed: s.f.Seed, slots: s.slots}
 	var write *txn
 	d := decision{queueView: queueView{Queue: q}, change: func(fn func(*txn) error) error {
 		var err error
@@ -1719,6 +1749,11 @@ func (b *custodyBase) bindPreparation(ctx context.Context, data *paged.Store, ro
 		if v.Root() != root {
 			return paged.ErrBase
 		}
+		var q Queue
+		if err := readPolicy(v, &q); err != nil {
+			return err
+		}
+		b.limits = q.policy.Limits
 		var h planHistory
 		err := readWorkerJSON(v, workerKey(workerPlan, b.machine), &h)
 		if errors.Is(err, paged.ErrMissing) || err == nil && h.Term != term {

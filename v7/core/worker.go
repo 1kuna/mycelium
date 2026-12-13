@@ -774,6 +774,18 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 			}
 		}
 	}
+	if w.custody != nil {
+		for _, slot := range w.custody.slots {
+			j := contract.JobView{ID: slot.Job, Project: slot.Project, State: contract.StateRunning}
+			ref := contract.AttemptRef{Job: slot.Job}
+			if slot.Unsent {
+				peers = append(peers, &store.Attempt{Ref: ref, GrantedAt: slot.GrantedAt, GrantOrder: slot.Order})
+			} else {
+				j.Running = &contract.RunningAttempt{Ref: ref}
+			}
+			jobs = append(jobs, j)
+		}
+	}
 	delivery := plan.NewDelivery(w.now, q.policy, *mv, jobs)
 	slices.SortFunc(starts, func(x, y contract.Directive) int {
 		a, b := w.attemptOr(store.AttemptID(x.Ref)), w.attemptOr(store.AttemptID(y.Ref))
