@@ -814,3 +814,25 @@ func (fakeDiskReservation) Allocate(_ string, _ uint64, allocate func() (bool, e
 	return allocate()
 }
 func (fakeDiskReservation) Release() {}
+
+type refusePrivateWrites struct {
+	sweeper
+	root  string
+	bytes uint64
+}
+
+func (s *refusePrivateWrites) Need(_ context.Context, root string, bytes uint64) (contract.DiskReservation, error) {
+	s.root, s.bytes = root, bytes
+	return nil, os.ErrPermission
+}
+
+func TestPrivateInstallerUsesWorkerSweep(t *testing.T) {
+	sw := &refusePrivateWrites{}
+	c := New(t.TempDir(), sw, &execRunner{})
+	root := t.TempDir()
+	recipe := contract.EnvironmentRecipe{Key: "private", StagingEstimate: 1 << 30}
+	_, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe, PrivateRoot: root})
+	if !errors.Is(err, os.ErrPermission) || sw.root != root || sw.bytes != recipe.StagingEstimate || len(sw.registered) != 2 {
+		t.Fatalf("private install admission err=%v root matched=%t bytes=%d registered=%d", err, sw.root == root, sw.bytes, len(sw.registered))
+	}
+}

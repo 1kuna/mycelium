@@ -3728,3 +3728,20 @@ variants:
 		})
 	}
 }
+
+func TestDiskFreshnessIndependentOfMemory(t *testing.T) {
+	h := newHarness(t)
+	h.prober.sample.Disk = []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true}}
+	h.w.observe(h.ctx, true)
+	first := h.w.checkin().Sample
+	h.clock.Advance(2 * h.w.period)
+	h.w.observe(h.ctx, false)
+	next := h.w.checkin().Sample
+	if first.DiskAt.IsZero() || first.DiskStale || next.MemoryStale || !next.DiskStale || !next.DiskAt.Equal(first.DiskAt) || !next.At.After(first.At) {
+		t.Fatalf("disk %v -> %v stale=%t, memory %v -> %v stale=%t", first.DiskAt, next.DiskAt, next.DiskStale, first.At, next.At, next.MemoryStale)
+	}
+	h.w.observe(h.ctx, true)
+	if got := h.w.checkin().Sample; got.DiskStale || !got.DiskAt.After(first.DiskAt) {
+		t.Fatal("fresh full sample did not restore disk admission")
+	}
+}

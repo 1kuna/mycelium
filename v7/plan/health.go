@@ -31,7 +31,7 @@ func (p *pass) capacityRoutes(j *job, m *machine) {
 		if ruleOut(j.v, &j.v.Variants[vi], m) != "" {
 			continue
 		}
-		scratch := clampBytes(j.v.PrivateDisk.DiskDemand(j.v.Variants[vi], m.v, true))
+		withDisk, shortage := m.withDiskRoom(j.v, j.v.Variants[vi])
 		switch {
 		case m.block == nil && m.jobSlots < 1 && len(m.v.Sample.DarwinJobsUnavailable) > 0 && m.v.DarwinCleanupNext() != "" &&
 			m.usesDarwinJobSlot(j, &j.v.Variants[vi]):
@@ -46,11 +46,9 @@ func (p *pass) capacityRoutes(j *job, m *machine) {
 			if p.routeNow(j, vi, &on).startable() {
 				p.capacity(j, m, contract.CapacityOwner, "Switch lending on when the owner is ready", 0)
 			}
-		case m.block == nil && m.disk < scratch:
-			on := *m
-			on.disk = scratch
-			if p.routeNow(j, vi, &on).startable() {
-				p.capacity(j, m, contract.CapacityDisk, "", uint64(scratch-m.disk))
+		case m.block == nil && withDisk != m:
+			if p.routeNow(j, vi, withDisk).startable() {
+				p.capacity(j, m, contract.CapacityDisk, "", shortage)
 			}
 		case m.block == nil || m.startHeld && m.block.Code == contract.ReasonWaitingForRoom &&
 			!m.v.AwaitingRAM && !m.released:
@@ -62,7 +60,7 @@ func (p *pass) capacityRoutes(j *job, m *machine) {
 func (p *pass) capacityRAM(j *job, vi int, m *machine) {
 	pl := m.pools["ram"]
 	v := &j.v.Variants[vi]
-	if pl == nil || m.disk < clampBytes(j.v.PrivateDisk.DiskDemand(*v, m.v, true)) {
+	if pl == nil || m.volumes.space == nil && m.disk < clampBytes(j.v.PrivateDisk.DiskDemand(*v, m.v, true)) {
 		return
 	}
 	e := p.estimate(j, vi, m)

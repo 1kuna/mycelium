@@ -1048,7 +1048,11 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		log.Printf("worker: sample: %v", err)
 		return
 	}
-	s.Disk = files.SampleWrites(w.cfg.Sweeper, s.Disk)
+	if s.HasVolumeLedger() {
+		s.Disk = files.SampleWrites(w.cfg.Sweeper, s.Disk)
+		s.DiskAt = w.clock.Now()
+		s.DiskStale = s.DiskStale || slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool { return v.WritesUnpaired })
+	}
 	if s.Owner.Personal {
 		path := filepath.Join(w.cfg.Node.StateRoot, contract.LocalProcessSampleFile)
 		data, err := json.Marshal(contract.LocalProcessSample{At: s.At, Processes: s.LocalProcesses})
@@ -1307,6 +1311,11 @@ func (w *worker) checkin() contract.Checkin {
 		}
 	}
 	c.Sample.RetiredCaches = slices.Clone(w.retiredCaches)
+	// A memory-only update must never renew disk observations. Allow a
+	// complete check-in period plus the same scheduling slack as contact.
+	if !c.Sample.DiskAt.IsZero() && w.clock.Now().Sub(c.Sample.DiskAt) > w.period+w.period/2 {
+		c.Sample.DiskStale = true
+	}
 	c.Sample.MemoryStale = w.refreshRAM || w.clock.Now().Sub(w.memoryAt) > w.period
 	if w.cfg.Cluster != "" {
 		w.rounds.freshUntil = w.memoryAt.Add(w.period)

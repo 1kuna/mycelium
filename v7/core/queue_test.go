@@ -3783,3 +3783,106 @@ func TestJobStatusReportsEnvironmentViewBeforeAndAfterCompletion(t *testing.T) {
 		})
 	}
 }
+
+func TestVolumeAdmissionSessionReplacement(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	inv := inventory
+	s := spec("volume")
+	s.Disk = &contract.DiskNeeds{ScratchBytes: 4 << 30}
+	j := e.submit(s)
+	check := func(session, previous string, pending uint64, stale bool) *contract.Directive {
+		t.Helper()
+		c := contract.Checkin{Machine: "m", Session: session, PreviousSession: previous, Inventory: &inv, SupportsSharedHost: true,
+			Sample: contract.Sample{At: e.clock.Now(), DiskAt: e.clock.Now(), DiskStale: stale, FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}},
+				Disk: []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true, TotalBytes: 100 << 30, FloorBytes: 40 << 30, FreeBytes: 46 << 30,
+					Writes: []contract.PendingWrite{{ID: 1, Peak: 4 << 30, Remaining: pending}}}}}}
+		reply, err := e.q.Checkin(e.ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return find(reply, contract.ActStart)
+	}
+	check("old", "", 0, false)
+	e.tick()
+	if got := e.job(j.ID); got.Attempt != 1 || got.Session != "old" {
+		t.Fatalf("missing original grant: %v", got.State)
+	}
+	e.q.planMu.Lock()
+	defer e.q.planMu.Unlock()
+	if d := check("new", "old", 4<<30, true); d != nil {
+		t.Fatal("stale disk evidence delivered a grant")
+	}
+	if got := e.job(j.ID); got.Attempt != 1 || got.State != contract.StateRunning {
+		t.Fatal("stale disk evidence withdrew a grant")
+	}
+	if d := check("new", "", 4<<30, false); d != nil {
+		t.Fatal("new session reused a prior receipt with the same local ID")
+	}
+	if got := e.job(j.ID); got.State != contract.StateQueued || got.Starts != 0 {
+		t.Fatalf("fresh refusal did not requeue: %v", got.State)
+	}
+}
+
+func TestVolumeAdmissionReclaim(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	inv := inventory
+	s := spec("volume")
+	s.Disk = &contract.DiskNeeds{ScratchBytes: 4 << 30}
+	e.submit(s)
+	check := func(id string, free uint64) contract.CheckinReply {
+		t.Helper()
+		c := contract.Checkin{Machine: id, Session: "s", Inventory: &inv, SupportsSharedHost: true,
+			Sample: contract.Sample{At: e.clock.Now(), DiskAt: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}},
+				Disk: []contract.DiskVolume{
+					{ID: "state", StateRoot: true, TotalBytes: 100 << 30, FloorBytes: 40 << 30, FreeBytes: (40 << 30) + free, Writes: []contract.PendingWrite{{ID: 1, Peak: 3 << 30, Remaining: 2 << 30}}},
+					{ID: "cache", CacheRoot: true, TotalBytes: 100 << 30, FloorBytes: 40 << 30, FreeBytes: 41 << 30},
+				}}}
+		reply, err := e.q.Checkin(e.ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+	check("a", 5<<30)
+	check("b", 5<<30)
+	e.tick()
+	for _, id := range []string{"a", "b"} {
+		reply := check(id, 5<<30)
+		if len(reply.DiskNeed) != 1 || reply.DiskNeed["state"] != 4<<30 {
+			t.Fatalf("worker %s wanted %v", id, reply.DiskNeed)
+		}
+	}
+	check("b", 6<<30)
+	e.tick()
+	if find(check("b", 6<<30), contract.ActStart) == nil {
+		t.Fatal("reclaimed peer never started")
+	}
+}
+
+func TestVolumeAdmissionRejectsOldReceipts(t *testing.T) {
+	e := newEnv(t)
+	now := e.clock.Now()
+	v := contract.DiskVolume{ID: "both", StateRoot: true, CacheRoot: true, FreeBytes: 50 << 30, FloorBytes: 40 << 30, TotalBytes: 100 << 30,
+		Writes: []contract.PendingWrite{{ID: 1, Peak: 5, Remaining: 5}}}
+	c := contract.Checkin{Machine: "m", Session: "s", Inventory: &inventory, Sample: contract.Sample{At: now, DiskAt: now, Disk: []contract.DiskVolume{v}}}
+	if _, err := e.q.Checkin(e.ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	e.q.mu.Lock()
+	defer e.q.mu.Unlock()
+	c.Sample.DiskAt = now.Add(-time.Second)
+	c.Sample.Disk = []contract.DiskVolume{{ID: "both", StateRoot: true, CacheRoot: true}}
+	if got := e.q.diskReport(c).Sample; !got.DiskStale || !got.DiskAt.Equal(now) || len(got.Disk[0].Writes) != 1 {
+		t.Fatal("old sample erased newer promises")
+	}
+	c.Sample.DiskAt = now.Add(time.Second)
+	v.Writes = append(v.Writes, v.Writes[0])
+	c.Sample.Disk = []contract.DiskVolume{v}
+	if !e.q.diskReport(c).Sample.DiskStale {
+		t.Fatal("duplicate receipt passed validation")
+	}
+}

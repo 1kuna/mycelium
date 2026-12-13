@@ -16,6 +16,7 @@ import (
 // above the floor (MY-58), its cards, the attempts holding it, and the
 // fences heads keep on it.
 type machine struct {
+	volumes   diskRoom
 	live      map[contract.AttemptRef]*holder
 	v         *contract.MachineView
 	pools     map[string]*pool
@@ -59,6 +60,7 @@ type device struct {
 // holder is an attempt that withholds room: a live attempt or one of this
 // pass's starts.
 type holder struct {
+	priorDisk diskRoom
 	job       *job // nil when the attempt's job is not in the snapshot
 	a         *contract.RunningAttempt
 	tier      int
@@ -161,6 +163,7 @@ func accountMemory(mv *contract.MachineView) *machine {
 
 func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	m := accountMemory(mv)
+	m.volumes = newDiskRoom(mv)
 	m.setupFree = contract.SetupLimit(mv.SetupPermits)
 	m.preparationHeld = mv.PreparationHeld || mv.BuildRAM > 0 || contract.OtherPreparation(mv.Environments, "") != ""
 	if m.preparationHeld {
@@ -201,7 +204,10 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 		var variant *contract.Variant
 		if h.job != nil && a.Variant >= 0 && a.Variant < len(h.job.v.Variants) {
 			variant = &h.job.v.Variants[a.Variant]
-			if (a.Launching || !mv.Inventory.RetainsData(0)) && !a.Exited && m.disk > 0 {
+			if m.volumes.space != nil && !a.Exited {
+				demand := setupDemand(h.job.v, variant.ForInventory(mv.Inventory), mv, a, m.volumes.private[a.Ref])
+				m.volumes = m.volumes.charge(demand)
+			} else if (a.Launching || !mv.Inventory.RetainsData(0)) && !a.Exited && m.disk > 0 {
 				need := h.job.v.PrivateDisk.DiskDemand(*variant, mv, a.Launching)
 				m.disk -= clampBytes(need)
 			}
@@ -315,6 +321,9 @@ func (p *pass) blockOf(m *machine) *contract.Reason {
 	case mv.CustodyIncomplete:
 		r = p.reason(contract.ReasonCustodyUnconfirmed, mv.ID, nil, "the worker cannot verify its launch ledger")
 		r.Clears, r.Next = "the worker verifies its custody ledger", "restore access to the worker's existing custody ledger"
+	case mv.Sample.DiskStale:
+		by := p.soon(m)
+		r = p.reason(contract.ReasonWaitingForRoom, mv.ID, &by, "awaiting a fresh disk reading")
 	case m.pools["ram"] == nil || mv.Sample.MemoryStale:
 		by := p.soon(m)
 		r = p.reason(contract.ReasonMemoryReading, mv.ID, &by, "no current RAM reading")
@@ -677,7 +686,12 @@ func (p *pass) hold(r *route, cards []string, h *holder) {
 	*h = holder{job: r.j, tier: r.j.rank.tier, commit: charges, ramHold: r.host, cores: r.cores, devices: cards,
 		wholeDev: r.wholeDev, wholeHost: r.wholeHost, seq: m.started + 1, jobSlot: r.jobSlot}
 	p.countRunning(r.j.v, 1)
-	m.disk -= r.scratch
+	if m.volumes.space != nil {
+		h.priorDisk = m.volumes
+		m.volumes = m.volumes.charge(r.writes)
+	} else {
+		m.disk -= r.scratch
+	}
 	for name, n := range h.commit {
 		if pl := m.pools[name]; pl != nil {
 			pl.slack -= n
@@ -693,7 +707,11 @@ func (p *pass) hold(r *route, cards []string, h *holder) {
 func (p *pass) unhold(r *route, h *holder) {
 	m := r.m
 	p.countRunning(r.j.v, -1)
-	m.disk += r.scratch
+	if m.volumes.space != nil {
+		m.volumes = h.priorDisk
+	} else {
+		m.disk += r.scratch
+	}
 	for name, n := range h.commit {
 		if pl := m.pools[name]; pl != nil {
 			pl.slack += n

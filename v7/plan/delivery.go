@@ -58,6 +58,23 @@ func grantRoute(m *machine, j *job, st *contract.Start) *route {
 	return r
 }
 
+// CanStage rechecks the selected job against current volume commitments
+// at the point its builder would be delivered.
+func (d *Delivery) CanStage(j contract.JobView, recipe string) bool {
+	m := d.m.v
+	if m.Sample.DiskStale || m.Sample.AtDiskFloor() {
+		return false
+	}
+	for _, variant := range j.Variants {
+		v := variant.ForInventory(m.Inventory)
+		if missing := v.MissingBeforeGrant(j.Ephemeral, m, m.Ready); missing != nil && missing.Key == recipe &&
+			d.m.volumes.fits(setupDemand(&j, v, m, nil, 0), false) {
+			return true
+		}
+	}
+	return false
+}
+
 // AdmitPreparation tests the same eligible openings on the worker report
 // used for the builder offer, including starts admitted in this round.
 func (d *Delivery) AdmitPreparation(ids []string, key string, disk uint64) bool {

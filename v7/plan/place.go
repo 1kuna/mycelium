@@ -109,6 +109,15 @@ func (p *pass) place(j *job) {
 		p.waitForEnvironment(j, preparing)
 		return
 	}
+	// A nearest reason describes one wait. Every otherwise viable peer
+	// may have the idle cache that can clear it.
+	if !p.s.LegacyDisk && (preparing == nil || p.preparationDiskBlocked(preparing)) {
+		for _, r := range routes {
+			if r.diskBlocked || r.missing != nil && r.m.v.Prewarm && r.allowsPreparation() && p.preparationDiskBlocked(r) {
+				p.reclaim(r)
+			}
+		}
+	}
 	if len(wait) > 0 {
 		if p.s.ProtectOpenings && p.saveOpening(j, wait) {
 			return
@@ -161,11 +170,9 @@ func (p *pass) place(j *job) {
 	for _, r := range routes {
 		if r.block == nearest {
 			p.readyEnvironment(j, r)
-			if !r.diskBlocked {
-				continue
+			if p.s.LegacyDisk && r.diskBlocked {
+				p.reclaim(r)
 			}
-			machine := r.m.v.ID
-			p.out.DiskNeed[machine] = max(p.out.DiskNeed[machine], uint64(r.scratch))
 			break
 		}
 	}
@@ -541,7 +548,7 @@ func (p *pass) makeRoom(j *job, routes, wait []*route, only *machine) bool {
 // selected route.
 func overdueRoute(r *route) bool {
 	m := r.m
-	if !m.overdueStops || r.ruled != "" || r.fence != nil || r.missing != nil || m.disk < r.scratch ||
+	if !m.overdueStops || r.ruled != "" || r.fence != nil || r.missing != nil || !r.diskFits() ||
 		r.block != nil && r.block.Code != contract.ReasonWaitingForRoom {
 		return false
 	}

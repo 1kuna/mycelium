@@ -231,6 +231,7 @@ func SubmissionID(project, key string) string { return project + "\x00" + key }
 // Preparation is the durable receipt slot for a worker's one builder.
 // Jobs records the queued owners at the moment the queue requests the build.
 type Preparation struct {
+	DiskBytes     uint64    `json:"disk_bytes,omitempty"`
 	ID            string    `json:"id"`
 	Key           string    `json:"key"`
 	Jobs          []string  `json:"jobs"`

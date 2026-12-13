@@ -18,7 +18,7 @@ func (r *route) allowsPreparation() bool {
 func preferIsolatedRoutes(routes []*route) []*route {
 	isolated := map[int]bool{}
 	for _, r := range routes {
-		if r.v.UsesIsolatedImages() && r.allowsPreparation() && (!r.diskBlocked || r.m.v.Inventory.RetainsData(0)) {
+		if r.v.UsesIsolatedImages() && r.allowsPreparation() && (!r.diskBlocked || r.m.volumes.space == nil && r.m.v.Inventory.RetainsData(0)) {
 			isolated[r.vi] = true
 		}
 	}
@@ -64,6 +64,8 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 	switch {
 	case !m.Prewarm:
 		state.Detail = "waiting for the worker to support background preparation"
+	case r.m.volumes.space != nil && p.preparationDiskBlocked(r):
+		state.Detail = "waiting for disk headroom on the state or cache volume"
 	case p.preparationDiskBlocked(r):
 		state.Detail = fmt.Sprintf("waiting for disk headroom (%d bytes needed, %d bytes available above the floor)",
 			r.preparationDisk(), max(0, r.m.disk))
@@ -110,6 +112,9 @@ func (p *pass) canPrepare(r *route) bool {
 
 func (p *pass) preparationDiskBlocked(r *route) bool {
 	m := r.m
+	if m.volumes.space != nil {
+		return !r.diskFits() || m.v.Sample.AtDiskFloor()
+	}
 	room, blocked := m.disk, r.diskBlocked
 	// Only the candidate ledger has already debited this recipe. Share
 	// that staging charge once, then check this job's own scratch too.
@@ -122,6 +127,9 @@ func (p *pass) preparationDiskBlocked(r *route) bool {
 }
 
 func (r *route) preparationDisk() uint64 {
+	if r.m.volumes.space != nil {
+		return r.missing.BuildDisk(r.m.v.BuildStaging)
+	}
 	return r.missing.PreparationDisk(r.v.MinScratch, r.m.v.BuildStaging)
 }
 
@@ -133,8 +141,7 @@ func (p *pass) readyEnvironment(j *job, r *route) {
 
 func (p *pass) waitForEnvironment(j *job, r *route) {
 	if p.preparationDiskBlocked(r) {
-		m := r.m.v.ID
-		p.out.DiskNeed[m] = max(p.out.DiskNeed[m], r.preparationDisk())
+		p.reclaim(r)
 	}
 	if r.block != nil {
 		p.out.Reasons[j.v.ID] = *r.block

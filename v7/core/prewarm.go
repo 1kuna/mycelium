@@ -201,7 +201,7 @@ func (q *Queue) selectedPreparation(w *txn, m *store.Machine, c contract.Checkin
 		reply.PrepareKey = r.Key
 		return r.Key, nil
 	}
-	if c.Sample.AtDiskFloor() {
+	if c.Sample.DiskStale || c.Sample.AtDiskFloor() {
 		return "", nil
 	}
 	mv := contract.MachineView{Inventory: m.Inventory, PublicEnvironments: c.PublicEnvironments}
@@ -215,9 +215,9 @@ func (q *Queue) selectedPreparation(w *txn, m *store.Machine, c contract.Checkin
 			v = v.ForInventory(m.Inventory)
 			missing := v.MissingBeforeGrant(j.Spec.WorkerData == contract.WorkerDataEphemeral, &mv, c.Ready)
 			return missing != nil && missing.Key == r.Key && allowsEnvironment(&m.Inventory, v) &&
-				!slices.ContainsFunc(c.Sample.Disk, func(vol contract.DiskVolume) bool {
+				(c.Sample.HasVolumeLedger() || !slices.ContainsFunc(c.Sample.Disk, func(vol contract.DiskVolume) bool {
 					return vol.FreeBytes-vol.FloorBytes < missing.PreparationDisk(v.MinScratch, c.BuildStaging)
-				})
+				}))
 		}) {
 			jobs = append(jobs, id)
 		}
@@ -267,6 +267,9 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, j
 			id = newID()
 		}
 		p = &store.Preparation{ID: id, Key: r.Key, Jobs: jobs, Deadline: w.now.Add(contract.EnvironmentBuildLimit)}
+		if c.Sample.HasVolumeLedger() {
+			p.DiskBytes = r.BuildDisk(c.BuildStaging)
+		}
 		w.machine(m.ID).Preparation = p
 	}
 	for _, id := range jobs {
@@ -314,6 +317,9 @@ func (q *Queue) builderOpeningInputs(w *txn, m *store.Machine, c contract.Checki
 	if recipe == nil {
 		return nil, 0
 	}
+	if !q.cfg.protectOpenings && c.Sample.HasVolumeLedger() {
+		return nil, recipe.BuildDisk(c.BuildStaging)
+	}
 	var heads []string
 	builds := q.plan.PrewarmJobs[m.ID]
 	for _, id := range q.plan.Ranked {
@@ -323,6 +329,9 @@ func (q *Queue) builderOpeningInputs(w *txn, m *store.Machine, c contract.Checki
 		if j := w.jobOr(id); j != nil && j.Opening != nil && j.State == contract.StateQueued {
 			heads = append(heads, id)
 		}
+	}
+	if c.Sample.HasVolumeLedger() {
+		return heads, recipe.BuildDisk(c.BuildStaging)
 	}
 	disk := recipe.PreparationDisk(0, c.BuildStaging)
 	mv := contract.MachineView{Inventory: m.Inventory, PublicEnvironments: c.PublicEnvironments}
