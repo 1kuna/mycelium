@@ -118,7 +118,7 @@ class Response:
         self.names = names
         self.id = "resp_" + uuid4().hex
         self.items = []
-        self.indexes = {}
+        self.call_indexes = {}
         self.call_ids = {}
         self.finish = None
         self.usage = None
@@ -134,19 +134,22 @@ class Response:
         self.finish = choice.get("finish_reason") or self.finish
         delta = choice.get("delta") or choice.get("message") or {}
         events = []
-        for field, kind in (("reasoning_content", "reasoning_text"), ("content", "output_text")):
+        for field, kind, item_type in (("reasoning_content", "reasoning_text", "reasoning"),
+                                       ("content", "output_text", "message")):
             text = delta.get(field)
             if not text:
                 continue
-            if field not in self.indexes:
-                self.indexes[field] = len(self.items)
-                item = dict(type="reasoning", summary=[]) if field == "reasoning_content" else dict(
-                    type="message", role="assistant")
-                item.update(id="item_" + uuid4().hex, content=[dict(type=kind, text="")])
+            # Only adjacent text deltas belong to the same output item.
+            if not self.items or self.items[-1]["type"] != item_type:
+                item = dict(type=item_type, id="item_" + uuid4().hex, content=[dict(type=kind, text="")])
+                if item_type == "reasoning":
+                    item["summary"] = []
+                else:
+                    item["role"] = "assistant"
+                events.append(event("output_item.added", output_index=len(self.items), item=item))
                 self.items.append(item)
-                events.append(event("output_item.added", output_index=self.indexes[field], item=item))
-            index = self.indexes[field]
-            item = self.items[index]
+            index = len(self.items) - 1
+            item = self.items[-1]
             item["content"][0]["text"] += text
             events.append(event(kind + ".delta", output_index=index, item_id=item["id"],
                                 content_index=0, delta=text))
@@ -154,14 +157,14 @@ class Response:
         for position, call in enumerate(delta.get("tool_calls") or []):
             key = call.get("index", position)
             fn = call["function"]
-            if key not in self.indexes:
-                self.indexes[key] = len(self.items)
+            if key not in self.call_indexes:
+                self.call_indexes[key] = len(self.items)
                 item = dict(type="function_call", id="fc_" + uuid4().hex,
                             call_id="call_" + uuid4().hex, arguments="", **self.names[fn["name"]])
                 self.items.append(item)
                 if fn["name"] != "tool_search":
-                    events.append(event("output_item.added", output_index=self.indexes[key], item=item))
-            index = self.indexes[key]
+                    events.append(event("output_item.added", output_index=self.call_indexes[key], item=item))
+            index = self.call_indexes[key]
             item = self.items[index]
             call_id = call.get("id")
             if call_id and self.call_ids.setdefault(key, call_id) != call_id:
@@ -176,10 +179,10 @@ class Response:
         return events
 
     def done(self):
-        has_call = any(item["type"] == "function_call" for item in self.items)
+        has_message = any(item["type"] == "message" for item in self.items)
         if self.finish not in ("stop", "tool_calls"):
             raise ValueError("Incomplete gateway response.")
-        if not has_call and (self.finish == "tool_calls" or "content" not in self.indexes):
+        if not self.call_indexes and (self.finish == "tool_calls" or not has_message):
             raise ValueError("Incomplete gateway response.")
         # Validate every call before committing any of them to Codex.
         for item in self.items:
@@ -261,12 +264,10 @@ async def complete(client, payload):
         yield reply
 
 
-def endpoint(client, token, credential):
+def endpoint(client, token):
     async def respond(request):
         if not secrets.compare_digest(request.headers.get("Authorization", ""), "Bearer " + token):
             raise web.HTTPUnauthorized()
-        # Codex has cached its loopback credential. Remove it before any model turn.
-        credential.unlink(missing_ok=True)
         try:
             payload, names = chat_request(await request.json())
             async with complete(client, payload) as reply:
@@ -282,7 +283,7 @@ def endpoint(client, token, credential):
     return respond
 
 
-def configure(home, source, servers, address, credential):
+def configure(home, source, servers, address, auth_fd):
     """Snapshot user settings. Codex alone loads project config and resolves trust."""
     config = source / "config.toml"
     settings = tomllib.loads(config.read_text()) if config.is_file() else {}
@@ -317,7 +318,7 @@ def configure(home, source, servers, address, credential):
                  "Use the available tools and instructions to complete tasks and verify results. "
                  "Check deferred tools before declaring a capability unavailable.")
     catalog.write_text(json.dumps(dict(models=[model])))
-    auth = dict(command="/bin/cat", args=[str(credential)], refresh_interval_ms=0)
+    auth = dict(command="/bin/cat", args=[f"/dev/fd/{auth_fd}"], refresh_interval_ms=0)
     provider = dict(name="Mycelium", base_url=address, wire_api="responses",
                     auth=auth, request_max_retries=0,
                     stream_max_retries=0, stream_idle_timeout_ms=1800000)
@@ -345,30 +346,33 @@ async def launch(args, home):
     bearer = key.read_text().strip()
     headers = {"Authorization": "Bearer " + bearer}
     token = secrets.token_urlsafe()
-    credential = home / "session"
-    credential.write_text(token)
     async with aiohttp.ClientSession(base_url=origin, headers=headers,
                                      connector=aiohttp.TCPConnector(ssl=tls),
                                      timeout=aiohttp.ClientTimeout(total=1800)) as client:
         app = web.Application(client_max_size=16 << 20)
-        app.router.add_post("/v1/responses", endpoint(client, token, credential))
+        app.router.add_post("/v1/responses", endpoint(client, token))
         runner = web.AppRunner(app, access_log=None, handler_cancellation=True)
         await runner.setup()
         try:
             await web.TCPSite(runner, "127.0.0.1", 0).start()
             address = f"http://127.0.0.1:{runner.addresses[0][1]}/v1"
             source = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).resolve()
-            flags = configure(home, source, args.mcp, address, credential)
             env = {name: value for name, value in os.environ.items()
                    if not name.startswith(("OPENAI_", "CODEX_API_KEY", "CODEX_AUTH_", "ANTHROPIC_"))
                    and value not in (str(args.key), str(key), bearer)}
             env["CODEX_HOME"] = str(home)
-            cmd = ["codex", "--no-daemon", *flags]
-            if args.batch:
-                cmd.extend(["exec", "--ephemeral", "--json"])
-            if args.prompt:
-                cmd.extend(["--", args.prompt])
-            process = await asyncio.create_subprocess_exec(*cmd, env=env)
+            # Codex caches the command's result. Only the read end crosses exec.
+            reader, writer = os.pipe()
+            with os.fdopen(reader, "rb"):
+                with os.fdopen(writer, "wb") as pipe:
+                    pipe.write(token.encode())
+                flags = configure(home, source, args.mcp, address, reader)
+                cmd = ["codex", "--no-daemon", *flags]
+                if args.batch:
+                    cmd.extend(["exec", "--ephemeral", "--json"])
+                if args.prompt:
+                    cmd.extend(["--", args.prompt])
+                process = await asyncio.create_subprocess_exec(*cmd, env=env, pass_fds=(reader,))
             return await process.wait()
         finally:
             await runner.cleanup()

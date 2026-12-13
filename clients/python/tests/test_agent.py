@@ -59,9 +59,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
-        credential = self.root / "session"
-        credential.write_text("session")
-        app.router.add_post("/v1/responses", agent.endpoint(client, "session", credential))
+        app.router.add_post("/v1/responses", agent.endpoint(client, "session"))
         self.provider = TestClient(TestServer(app))
         await self.provider.start_server()
         self.addAsyncCleanup(self.provider.close)
@@ -138,6 +136,33 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["type"] for item in response["output"]], ["reasoning", "message", "function_call"])
         self.assertEqual(response["output"][-1]["arguments"], '{"id": 3}')
 
+    async def test_stream_keeps_text_between_and_after_calls(self):
+        from mycelium import agent
+
+        self.body["stream"] = True
+        for sequence in (["A", 1, "B"], ["A", 1, "B", 2, "C"], ["A", 1, 2, "B"]):
+            with self.subTest(sequence=sequence):
+                for part in sequence:
+                    if isinstance(part, int):
+                        function = dict(name=self.function["name"], arguments=json.dumps({"id": part}))
+                        delta = dict(tool_calls=[dict(index=part - 1, function=function)])
+                    else:
+                        delta = dict(content=part)
+                    chunk = dict(model=agent.MODEL, choices=[dict(delta=delta)])
+                    self.frames.put_nowait(("data: " + json.dumps(chunk) + "\n\n").encode())
+                finish = dict(model=agent.MODEL, choices=[dict(delta={}, finish_reason="tool_calls")])
+                self.frames.put_nowait(("data: " + json.dumps(finish) + "\n\ndata: [DONE]\n\n").encode())
+                self.frames.put_nowait(None)
+                reply = await self.send()
+                events = [json.loads(line[6:]) for line in (await reply.text()).splitlines() if line.startswith("data: ")]
+                output = events[-1]["response"]["output"]
+                self.assertEqual([item["content"][0]["text"] if item["type"] == "message"
+                                  else json.loads(item["arguments"])["id"] for item in output], sequence)
+                for kind in ("response.output_item.added", "response.output_item.done"):
+                    items = [event for event in events if event["type"] == kind]
+                    self.assertEqual([event["output_index"] for event in items], list(range(len(sequence))))
+                    self.assertEqual([event["item"]["id"] for event in items], [item["id"] for item in output])
+
     async def test_partial_stream_never_dispatches_tools(self):
         from mycelium import agent
 
@@ -196,8 +221,10 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             settings = ('[mcp_servers.catalog]\ncommand="catalog"\ndefault_tools_approval_mode="prompt"\n'
                         '[mcp_servers.other]\ncommand="other"\n')
             original.write_text(settings)
-            agent.configure(home, source, ["catalog"], "http://localhost", home / "session")
+            agent.configure(home, source, ["catalog"], "http://localhost", 7)
             config = agent.tomllib.loads((home / "config.toml").read_text())
+            provider, = config["model_providers"].values()
+            self.assertEqual(provider["auth"]["args"], ["/dev/fd/7"])
             self.assertEqual(original.read_text(), settings)
             self.assertEqual(list(config["mcp_servers"]), ["catalog"])
             self.assertEqual(config["mcp_servers"]["catalog"]["default_tools_approval_mode"], "prompt")
@@ -235,6 +262,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             ("trusted", "trusted", "", 'model="other"\nmodel_provider="other"\n'),
             ("untrusted", "untrusted", "", ""),
             ("strict", "trusted", strict, ""),
+            ("trusted override", "trusted", strict, 'sandbox_mode="workspace-write"\napproval_policy="on-request"\n'),
             ("untrusted override", "untrusted", "", strict),
         ]
         for case, trust, caller, local in cases:
