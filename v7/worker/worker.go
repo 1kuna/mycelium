@@ -158,6 +158,9 @@ type worker struct {
 	asleep      bool // a sleep notice went out: no check-in until the machine wakes
 	blockedSaid bool // the macOS Local Network hint was logged for this outage
 
+	buildStaging map[string]uint64
+	scanningDisk bool
+	setupWritten map[string]uint64
 	preparation  *preparation
 	buildCleanup []*env.BuildCleanupPending
 	prepLog      *contract.PreparationLog // serial builder's last failure until a successful check-in
@@ -977,6 +980,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		}
 		f.a.checkpoint = f.checkpoint
 	}
+	w.sampleDiskLocked(ctx, &s)
 	apply(s)
 }
 
@@ -1174,6 +1178,7 @@ func (w *worker) checkin() contract.Checkin {
 			w.inventory.IsolatedEnvironmentBuilds, w.sentInv = state, false
 		}
 	}
+	w.buildStaging = buildStaging
 	c := contract.Checkin{
 		Machine:            w.cfg.Node.Host,
 		Session:            w.session,
@@ -1201,6 +1206,9 @@ func (w *worker) checkin() contract.Checkin {
 	c.PreparationLog = w.prepLog
 	if prep := w.preparation; prep != nil {
 		c.BuildRAM = w.sharedBuildRAM()
+		c.Sample.BuildKey = prep.key
+		key := contract.BuildDiskKey(prep.key)
+		c.Sample.BuildDisk = prep.disk - min(prep.disk, c.Sample.SetupWritten[key])
 		if c.Environments == nil {
 			c.Environments = map[string]contract.EnvironmentPreparation{}
 		}

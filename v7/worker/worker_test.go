@@ -342,6 +342,87 @@ func TestCheckOnlyHostRefusalWaitsForHeadroom(t *testing.T) {
 	}
 }
 
+func TestDiskGrowthSurvivesAdoptionAndRecovers(t *testing.T) {
+	h := newHarness(t)
+	h.prober.set(func(s *contract.Sample) {
+		s.Disk = []contract.DiskVolume{{ID: "state", FloorBytes: 40 << 30, FreeBytes: 45 << 30}}
+	})
+	d := start(ref1, func(l *contract.Launch) { l.Disk.Growth = 64 << 10 })
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{d}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	live := h.runner.proc(0)
+	h.runner.adopt[ref1] = live
+	if err := os.WriteFile(filepath.Join(live.dirs.Scratch, "data"), make([]byte, 256<<10), 0600); err != nil {
+		t.Fatal(err)
+	}
+	h.restart()
+	h.until(func() bool {
+		readings := h.api.last().Sample.DiskUsage
+		return len(readings) == 1 && readings[0].Ref == ref1 && readings[0].Bytes > d.Launch.Disk.Growth && readings[0].Recover != 0
+	}, false)
+	if h.api.last().Sample.DiskRoom() >= 0 {
+		t.Fatal("overrun did not suspend admission")
+	}
+	h.prober.set(func(s *contract.Sample) {
+		s.Disk = []contract.DiskVolume{{ID: "state", FloorBytes: 40 << 30, FreeBytes: 46 << 30}}
+	})
+	h.cycle()
+	if h.api.last().Sample.DiskRoom() <= 0 {
+		t.Fatal("reclaimed space did not reopen admission")
+	}
+	if term, kill, _, _ := live.state(); term != 0 || kill != 0 {
+		t.Fatal("disk pressure signaled a running job")
+	}
+}
+
+func TestSimultaneousDiskOverrunsShareRecoveryTarget(t *testing.T) {
+	w := &worker{attempts: map[contract.AttemptRef]*attempt{}, scanningDisk: true}
+	for _, job := range []string{"one", "two"} {
+		ref := contract.AttemptRef{Job: job, Attempt: 1}
+		w.attempts[ref] = &attempt{ref: ref, proc: &fakeProc{ref: ref}, rec: record{DiskBaseline: new(uint64)},
+			launch: contract.Launch{Disk: contract.DiskBudget{Growth: 10}}, diskBytes: 15}
+	}
+	sample := func(free uint64) contract.Sample {
+		s := contract.Sample{Disk: []contract.DiskVolume{{FreeBytes: free, FloorBytes: 40}}}
+		w.sampleDiskLocked(t.Context(), &s)
+		return s
+	}
+	if sample(45).DiskRecovery() != 15 || sample(50).DiskRoom() >= 0 || sample(55).DiskRoom() < 0 {
+		t.Fatal("each overrun needs its own recovered bytes")
+	}
+}
+
+func TestQualificationAllowsUnrelatedLaunchPastPrewarmWindow(t *testing.T) {
+	h := newHarness(t)
+	entered := make(chan struct{}, 1)
+	h.w.cfg.Envs = stalledEnvs{entered: entered}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.Check = true
+		l.Disk.Setup = 8 << 30
+		l.Disk.Growth = 1 << 20
+	})}})
+	h.cycle()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("qualification did not enter")
+	}
+	h.clock.Advance(6 * time.Minute)
+	other := contract.AttemptRef{Job: "other", Attempt: 1}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(other)}})
+	h.cycle()
+	h.until(h.phase(other, contract.PhaseRunning), false)
+	if !h.phase(ref1, contract.PhasePreparing)() {
+		t.Fatal("foreground qualification timed out or yielded")
+	}
+	sample := h.api.last().Sample
+	pending := sample.PendingDisk(ref1, contract.DiskBudget{Setup: 8 << 30, Growth: 1 << 20}, true)
+	if pending.Setup != 0 || pending.Growth != 1<<20 {
+		t.Fatalf("qualification must keep only unspent growth: %+v", pending)
+	}
+}
+
 func TestLaunchHeadroomBeforeAndAfterCustody(t *testing.T) {
 	disk := &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseDiskHeadroom, Reason: "the worker ran out of disk space during launch"}
 	for _, tc := range []struct {
@@ -1979,6 +2060,24 @@ func TestLeavingWorkerExitsOnceEmpty(t *testing.T) {
 	case <-exited:
 	case <-time.After(5 * time.Second):
 		t.Fatal("a leaving worker hung waiting for its log sender") // seen live
+	}
+}
+
+func TestRecoveryUpdateOfferedBelowDiskFloor(t *testing.T) {
+	h := newHarness(t)
+	h.prober.set(func(s *contract.Sample) {
+		s.Disk = []contract.DiskVolume{{ID: "state", FloorBytes: 40 << 30, FreeBytes: 39 << 30}}
+	})
+	h.w.cfg.Upgrade = func(_ context.Context, target contract.ReleaseTarget) error {
+		if target.Version != "recovery" {
+			t.Fatal("wrong recovery target")
+		}
+		return nil
+	}
+	h.api.push(contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "recovery"}})
+	h.cycle()
+	if !h.w.upgraded {
+		t.Fatal("disk pressure blocked recovery")
 	}
 }
 

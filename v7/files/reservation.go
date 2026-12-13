@@ -16,6 +16,7 @@ var errReservationOverlap = errors.New("disk reservations overlap")
 var errReservationTargetExists = errors.New("disk reservation target must be new")
 
 type diskReservation struct {
+	setup   *setupWrite
 	writes  []reservationWrite
 	total   uint64
 	noEvict bool

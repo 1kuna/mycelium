@@ -36,6 +36,7 @@ type record struct {
 	StartedAt             time.Time                 `json:"started_at,omitempty"`
 	Setup                 time.Duration             `json:"setup"`
 	Staging               time.Duration             `json:"staging"`
+	DiskBaseline          *uint64                   `json:"disk_baseline,omitempty"`
 	Staged                uint64                    `json:"staged_bytes"`
 	Released              bool                      `json:"released,omitempty"`    // exact exit proof waiting for acknowledgement
 	Preserved             bool                      `json:"preserved,omitempty"`   // keep the attempt folder during release

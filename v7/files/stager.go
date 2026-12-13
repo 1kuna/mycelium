@@ -41,6 +41,7 @@ type Stager struct {
 	sweep contract.Sweeper
 	hub   hub
 
+	private bool
 	staging sync.RWMutex
 	mu      sync.Mutex
 	locks   map[string]*sync.Mutex
@@ -68,7 +69,7 @@ func WithHub(endpoint, tokenFile string, hc *http.Client) StagerOption {
 // inputs under nasRoot ("" = no NAS). It registers its cache with the sweep.
 func NewStager(cacheRoot, nasRoot string, t contract.Transfer, s contract.Sweeper, opts ...StagerOption) *Stager {
 	st := &Stager{root: cacheRoot, nas: nasRoot, t: t, sweep: s, locks: map[string]*sync.Mutex{},
-		hub: hub{endpoint: defaultHub, hc: http.DefaultClient}}
+		hub: hub{idle: maxRetransmit, endpoint: defaultHub, hc: http.DefaultClient}}
 	for _, o := range opts {
 		o(st)
 	}
@@ -91,7 +92,7 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 	if l.WorkerData == contract.WorkerDataEphemeral {
 		// Nothing fetched for this attempt enters the shared cache. The work
 		// folder and this cache are siblings under the same custody root.
-		private := &Stager{root: filepath.Join(filepath.Dir(dir), "scratch", "inputs"),
+		private := &Stager{private: true, root: filepath.Join(filepath.Dir(dir), "scratch", "inputs"),
 			nas: s.nas, t: s.t, sweep: s.sweep, hub: s.hub, locks: map[string]*sync.Mutex{}}
 		for _, sub := range []string{"files", "trees", "uses", "tmp"} {
 			if err := os.MkdirAll(filepath.Join(private.root, sub), 0700); err != nil {
@@ -184,12 +185,17 @@ func (s *Stager) stageFile(ctx context.Context, ref contract.FileRef, dir, dest 
 	if err != nil {
 		return n, err
 	}
-	release, err := s.reserveFile(ctx, dir, dest, uint64(ref.SizeBytes))
+	bytes, err := fileDiskBytes(dir, dest, uint64(ref.SizeBytes))
+	if err != nil {
+		return n, err
+	}
+	target := filepath.Join(dir, filepath.FromSlash(dest))
+	release, err := s.reserveSetup(ctx, dir, "", target, bytes)
 	if err != nil {
 		return n, err
 	}
 	defer release()
-	return n, placeCopy(path, filepath.Join(dir, filepath.FromSlash(dest)))
+	return n, placeCopy(path, target)
 }
 
 // nameInput attaches only submitted identifiers. The underlying error can
@@ -267,7 +273,11 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 		}
 		build = func(tmp string, reserve func(uint64) error) (uint64, error) {
 			archive := tmp + ".archive"
-			release, err := s.reserveFile(ctx, tmp, "archive", uint64(max(ref.SizeBytes, 0)))
+			size, err := fileDiskBytes(tmp, "archive", uint64(max(ref.SizeBytes, 0)))
+			if err != nil {
+				return 0, err
+			}
+			release, err := s.reserveSetup(ctx, tmp, key, filepath.Dir(tmp), size)
 			if err != nil {
 				return 0, err
 			}
@@ -449,22 +459,24 @@ func manifestDiskBytes(volume string, manifest contract.FileManifest) (uint64, e
 	return budget.Bytes, nil
 }
 
-func (s *Stager) reserveFile(ctx context.Context, volume, name string, size uint64) (func(), error) {
-	bytes, err := fileDiskBytes(volume, name, size)
-	if err != nil {
-		return nil, err
-	}
-	return s.reserve(ctx, volume, bytes)
+// reserve holds a private staging directory while its contents are written.
+func (s *Stager) reserve(ctx context.Context, path string, bytes uint64) (func(), error) {
+	return s.reserveSetup(ctx, path, "", path, bytes)
 }
 
-// reserve holds room on path's volume until the writer and cleanup finish.
-func (s *Stager) reserve(ctx context.Context, path string, bytes uint64) (func(), error) {
+func (s *Stager) reserveSetup(ctx context.Context, volume, key, target string, bytes uint64) (func(), error) {
 	if s.sweep == nil {
 		return func() {}, nil
 	}
-	hold, err := s.sweep.Need(ctx, path, bytes)
+	hold, err := s.sweep.Need(ctx, volume, bytes)
 	if err != nil {
 		return nil, fail("input_staging", "storage_full", "", err)
+	}
+	if s.private {
+		key = ""
+	}
+	if target != "" {
+		TrackSetup(hold, key, target)
 	}
 	return hold.Release, nil
 }
@@ -483,13 +495,17 @@ func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fet
 		touch(path)
 		return path, 0, nil
 	}
-	release, err := s.reserveFile(ctx, s.root, "tmp/file/data", uint64(ref.SizeBytes))
+	bytes, err := fileDiskBytes(s.root, "tmp/file/data", uint64(ref.SizeBytes))
+	if err != nil {
+		return "", 0, err
+	}
+	work := filepath.Join(s.root, "tmp", "file-"+randomName())
+	release, err := s.reserveSetup(ctx, s.root, key, work, bytes)
 	if err != nil {
 		return "", 0, err
 	}
 	defer release()
-	work, err := os.MkdirTemp(filepath.Join(s.root, "tmp"), "file-")
-	if err != nil {
+	if err := os.Mkdir(work, 0700); err != nil {
 		return "", 0, err
 	}
 	defer os.RemoveAll(work) // includes the transfer's .myce-part on error
@@ -521,6 +537,8 @@ func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build 
 		touch(path)
 		return path, 0, nil
 	}
+	work := filepath.Join(s.root, "tmp", "tree-"+randomName())
+	tmp := filepath.Join(work, "data")
 	var releases []func()
 	defer func() {
 		for _, release := range releases {
@@ -528,7 +546,7 @@ func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build 
 		}
 	}()
 	reserve := func(bytes uint64) error {
-		release, err := s.reserve(ctx, s.root, bytes)
+		release, err := s.reserveSetup(ctx, s.root, key, tmp, bytes)
 		if err == nil {
 			releases = append(releases, release)
 		}
@@ -541,17 +559,22 @@ func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build 
 	if bytes > ^uint64(0)-overhead {
 		return "", 0, errors.New("input tree budget exceeds the accounting limit")
 	}
-	bytes += overhead
-	if err := reserve(bytes); err != nil {
-		return "", 0, err
+	// A model or archive reserves its data below after it learns the
+	// size. Its initial metadata hold must never credit the same tree.
+	target := tmp
+	if bytes == 0 {
+		target = ""
 	}
-	work, err := os.MkdirTemp(filepath.Join(s.root, "tmp"), "tree-")
+	release, err := s.reserveSetup(ctx, s.root, key, target, bytes+overhead)
 	if err != nil {
 		return "", 0, err
 	}
+	releases = append(releases, release)
+	if err := os.Mkdir(work, 0700); err != nil {
+		return "", 0, err
+	}
 	defer os.RemoveAll(work)
-	tmp := filepath.Join(work, "data")
-	if err := os.MkdirAll(tmp, 0o755); err != nil {
+	if err := os.Mkdir(tmp, 0o755); err != nil {
 		return "", 0, err
 	}
 	n, err := build(tmp, reserve)

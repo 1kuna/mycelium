@@ -51,6 +51,7 @@ func (w *worker) restore(a *attempt) (uint64, error) {
 		return 0, err
 	}
 	defer hold.Release()
+	files.TrackSetup(hold, "", a.dirs.Checkpoint)
 	return total, a.pub.Restore(a.launchCtx, a.launch)
 }
 

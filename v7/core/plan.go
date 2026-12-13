@@ -138,7 +138,7 @@ func (q *Queue) snapshot() contract.Snapshot {
 func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 	inactive := !a.Executable()
 	v := contract.RunningAttempt{
-		Ref: a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected,
+		Disk: a.Disk, Ref: a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected,
 		StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Exited: a.Phase == contract.PhaseExited,
 		Stopping: a.Stop != nil || inactive || !a.WorkerStopAt.IsZero(), Inactive: inactive,
 		UnconfirmedCustody: inactive && !q.machines[a.Machine].succeeds(a.Session),
@@ -231,10 +231,12 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 // jobView is one job as the planner sees it.
 func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract.JobView {
 	s := j.Spec
+	files := inputFiles(j)
 	v := contract.JobView{
-		ID: j.ID, Project: s.Project, Class: s.Class, State: j.State, Queued: j.Queued, Deadline: s.Deadline,
+		Disk: jobDisk(j, files),
+		ID:   j.ID, Project: s.Project, Class: s.Class, State: j.State, Queued: j.Queued, Deadline: s.Deadline,
 		StartBy: q.startBy(j, q.clock.Now()), GiveUpAt: s.GiveUpAt, Front: j.Front, Work: q.work(j), MemoryWork: memoryWork(j), Variants: q.variants[j.ID],
-		Inputs: q.inputKeys(j), Excluded: s.ExcludedMachines, Resumable: s.Resumable, Preemptible: s.Preemptible, Refused: j.Refused,
+		Inputs: contract.InputKeys(files, s.SharedInputs, s.ModelSnapshots), Excluded: s.ExcludedMachines, Resumable: s.Resumable, Preemptible: s.Preemptible, Refused: j.Refused,
 		EnvironmentHeadroomUntil: j.EnvironmentHeadroomUntil, RetryReasons: j.RetryReasons,
 		PlannedStops: j.PlannedStops, LastPlannedStop: j.LastPlannedStop, YieldTo: j.YieldTo, Running: running,
 		Ready:     s.After == nil || j.Dependency != nil && j.Dependency.State == "ready",
@@ -275,9 +277,20 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	return v
 }
 
-// inputKeys are the input cache keys a job's attempt stages (its uploaded
-// and dependency files, shared inputs and model snapshots).
-func (q *Queue) inputKeys(j *store.Job) []string {
+func diskView(j *store.Job) contract.JobView {
+	return contract.JobView{Disk: jobDisk(j, inputFiles(j)), Ephemeral: j.Spec.WorkerData == contract.WorkerDataEphemeral}
+}
+
+func jobDisk(j *store.Job, files contract.FileManifest) contract.JobDisk {
+	var restore contract.FileManifest
+	if j.Checkpoint != nil {
+		restore = j.Checkpoint.Files
+	}
+	return contract.EstimateDisk(j.Spec, files, restore)
+}
+
+// inputFiles combines uploads with resolved upstream outputs.
+func inputFiles(j *store.Job) contract.FileManifest {
 	files := j.Spec.Files
 	if j.Dependency != nil && len(j.Dependency.Files) > 0 {
 		files = maps.Clone(files)
@@ -286,7 +299,7 @@ func (q *Queue) inputKeys(j *store.Job) []string {
 		}
 		maps.Copy(files, j.Dependency.Files)
 	}
-	return contract.InputKeys(files, j.Spec.SharedInputs, j.Spec.ModelSnapshots)
+	return files
 }
 
 // coreReason describes an explicit pause or a pause already recorded by an
@@ -332,7 +345,7 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	a := &store.Attempt{
 		Ref: contract.AttemptRef{Job: wj.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
 		Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, kind), Target: v.Target.On(kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
-		Expected: st.Expected, MemorySources: st.MemorySources, GrantOrder: order, Unsent: true, Backfill: st.Backfill, UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, GrantedAt: w.now,
+		Disk: st.Disk, Expected: st.Expected, MemorySources: st.MemorySources, GrantOrder: order, Unsent: true, Backfill: st.Backfill, UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, GrantedAt: w.now,
 	}
 	if w.preparing != nil {
 		a.PlannedOn = contract.PlanSample{Session: m.rec.Session, Sequence: m.sample.Sequence}
@@ -480,7 +493,7 @@ func (q *Queue) neededKeys(protectRegistered bool) map[string]string {
 		if protectRegistered && j.Spec.ExtensionDigest != "" {
 			protected[j.Spec.ExtensionDigest] = true
 		}
-		for _, k := range q.inputKeys(j) {
+		for _, k := range contract.InputKeys(inputFiles(j), j.Spec.SharedInputs, j.Spec.ModelSnapshots) {
 			need(k, j.Spec.Class)
 		}
 		for _, v := range q.variants[j.ID] {

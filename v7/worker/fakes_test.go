@@ -721,4 +721,5 @@ type fakeDiskReservation struct{}
 func (fakeDiskReservation) Allocate(_ string, _ uint64, allocate func() (bool, error)) (bool, error) {
 	return allocate()
 }
-func (fakeDiskReservation) Release() {}
+func (fakeDiskReservation) SetPending(uint64) {}
+func (fakeDiskReservation) Release()          {}

@@ -1626,6 +1626,105 @@ func TestPreviousWorkerCanStillPrewarmUnchangedRecipe(t *testing.T) {
 	}
 }
 
+func TestDiskAdmissionRechecksDeliveryAndReportsOverrun(t *testing.T) {
+	const gib = 1 << 30
+	t.Run("shared download charged once at delivery", func(t *testing.T) {
+		e := newEnv(t)
+		e.cfg.Planner = plan.New()
+		e.reopen()
+		req := contract.Checkin{Machine: "node", Session: "session", Inventory: &inventory,
+			Sample: contract.Sample{FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inventory.RAMBytes, FreeBytes: 30 * gib}},
+				Disk: []contract.DiskVolume{{ID: "root", TotalBytes: 256 * gib, FloorBytes: 40 * gib, FreeBytes: 44 * gib}}}}
+		checkin := func() contract.CheckinReply {
+			e.clock.Advance(time.Second)
+			req.Sample.At = e.clock.Now()
+			reply, err := e.q.Checkin(e.ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return reply
+		}
+		checkin()
+		blob := ref(4 * gib)
+		e.blobs.add(blob)
+		for _, cmd := range []string{"first", "second"} {
+			s := spec(cmd)
+			s.SharedInputs = map[string]contract.SharedInput{"data": {SHA256: blob.SHA256, SizeBytes: blob.SizeBytes}}
+			e.submit(s)
+		}
+		e.tick()
+		reply := checkin()
+		if len(reply.Directives) != 2 {
+			t.Fatalf("expected both grants on one cache miss: %+v", reply.Directives)
+		}
+		for _, d := range reply.Directives {
+			if d.Action != contract.ActStart || d.Launch.Disk.Shared[contract.FileKey(blob)] != 4*gib {
+				t.Fatalf("lost shared identity on delivery: %+v", d)
+			}
+		}
+	})
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	inv := inventory
+	inv.Role = "interactive"
+	req := contract.Checkin{Machine: "node", Session: "session", Inventory: &inv, SupportsSharedHost: true,
+		Sample: contract.Sample{FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 * gib}},
+			Disk: []contract.DiskVolume{{ID: "root", TotalBytes: 256 * gib, FloorBytes: 40 * gib}}}}
+	check := func(free uint64) *contract.Directive {
+		t.Helper()
+		e.clock.Advance(time.Second)
+		req.Sample.At = e.clock.Now()
+		req.Sample.Disk = slices.Clone(req.Sample.Disk)
+		req.Sample.Disk[0].FreeBytes = free
+		reply, err := e.q.Checkin(e.ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return find(reply, contract.ActStart)
+	}
+	check(45 * gib)
+	s := spec("x")
+	s.Disk = &contract.DiskNeeds{InputBytes: gib, ScratchBytes: 2 * gib, OutputBytes: gib}
+	j := e.submit(s)
+	e.tick()
+	if d := check(43 * gib); d != nil || e.job(j.ID).State != contract.StateQueued {
+		t.Fatalf("delivered a stale grant or left it holding capacity: %+v", d)
+	}
+	check(44 * gib)
+	e.tick()
+	d := check(44 * gib)
+	if d == nil || d.Launch.Disk.Total() != 4*gib {
+		t.Fatalf("missing grant after recovery: %+v", e.job(j.ID))
+	}
+	req.Attempts = []contract.AttemptReport{{Ref: d.Ref, Phase: contract.PhaseRunning, Started: true}}
+	check(43 * gib)
+	e.reopen()
+	req.Sample.DiskUsage = []contract.DiskReading{{Ref: d.Ref, Bytes: 4 * gib, Recover: 6 * gib}}
+	check(45 * gib)
+	check(45 * gib)
+	history, err := e.q.Ledger(e.ctx, j.ID, 0, -1, 100)
+	var reports int
+	for _, item := range history.Entries {
+		if item.Kind == "disk" && strings.Contains(item.Reason, "exceeded declaration") {
+			reports++
+		}
+	}
+	if err != nil || reports != 1 || e.job(j.ID).State != contract.StateRunning {
+		t.Fatalf("expected one overrun and continued execution: %+v, %v", history, err)
+	}
+	second := e.submit(spec("y"))
+	e.tick()
+	if d := check(45 * gib); d != nil || e.job(second.ID).State != contract.StateQueued {
+		t.Fatal("overrun allowed a new grant")
+	}
+	check(46 * gib)
+	e.tick()
+	if d := check(46 * gib); d == nil || d.Ref.Job != second.ID {
+		t.Fatalf("lost recovery: %+v", e.job(second.ID))
+	}
+}
+
 func TestIsolatedPreparationAdmissionUsesRecipeAndMeasuredDisk(t *testing.T) {
 	const gib = 1 << 30
 	for _, tc := range []struct {

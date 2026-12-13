@@ -127,6 +127,9 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 		if !slices.Equal(r.devices, st.Devices) || st.Whole != r.wholeDev || st.Backfill != r.backfill {
 			fail("start of %s uses devices %v (whole %t, backfill %t), want %v (whole %t, backfill %t)", id, st.Devices, st.Whole, st.Backfill, r.devices, r.wholeDev, r.backfill)
 		}
+		if st.Disk.Setup != r.budget.Setup || st.Disk.Growth != r.budget.Growth || st.Disk.Build != r.budget.Build || !maps.Equal(st.Disk.Shared, r.budget.Shared) {
+			fail("start of %s charges disk %+v, want %+v", id, st.Disk, r.budget)
+		}
 		for pool, bytes := range r.need(r.devices) {
 			if st.Expected[pool] != uint64(bytes) {
 				fail("start of %s charges %d on %s, want %d", id, st.Expected[pool], pool, bytes)

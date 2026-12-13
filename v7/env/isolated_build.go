@@ -304,6 +304,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		if err != nil {
 			return marker{}, err
 		}
+		files.TrackSetup(hold, contract.BuildDiskKey(r.Key), "")
 		// Release after staging cleanup. Any backing file left for recovery
 		// already occupies disk and the installer cannot write outside it.
 		defer hold.Release()

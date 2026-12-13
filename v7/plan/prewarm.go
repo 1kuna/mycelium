@@ -18,7 +18,8 @@ func (r *route) allowsPreparation() bool {
 func preferIsolatedRoutes(routes []*route) []*route {
 	isolated := map[int]bool{}
 	for _, r := range routes {
-		if r.v.UsesIsolatedImages() && r.allowsPreparation() {
+		if r.v.UsesIsolatedImages() && r.allowsPreparation() && !r.diskBlocked &&
+			(r.missing == nil || !r.preparationDiskBlocked()) {
 			isolated[r.vi] = true
 		}
 	}
@@ -109,12 +110,15 @@ func (p *pass) canPrepare(r *route) bool {
 
 func (r *route) preparationDiskBlocked() bool {
 	m := r.m
-	return r.diskBlocked || m.v.Sample.AtDiskFloor() ||
-		m.v.Environments[r.missing.Key].State != contract.EnvironmentBuilding && m.disk < clampBytes(r.preparationDisk())
+	if m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding {
+		// The current builder already owns its space. Never charge it again.
+		return m.v.Sample.AtDiskFloor()
+	}
+	return r.diskBlocked || m.v.Sample.AtDiskFloor() || m.disk < clampBytes(r.preparationDisk())
 }
 
 func (r *route) preparationDisk() uint64 {
-	return r.missing.PreparationDisk(r.v.MinScratch, r.m.v.BuildStaging)
+	return r.missing.PreparationDisk(uint64(r.scratch), r.m.v.BuildStaging)
 }
 
 func (p *pass) readyEnvironment(j *job, r *route) {
@@ -134,6 +138,10 @@ func (p *pass) waitForEnvironment(j *job, r *route) {
 	}
 	state := p.out.Environments[j.v.ID]
 	by := p.soon(r.m)
+	if r.preparationDiskBlocked() {
+		p.out.Reasons[j.v.ID] = p.reason(contract.ReasonWaitingForRoom, r.m.v.ID, &by, state.Detail)
+		return
+	}
 	if state.RetryAt != nil {
 		by = maxTime(by, *state.RetryAt)
 	}

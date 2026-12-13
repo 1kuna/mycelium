@@ -288,7 +288,7 @@ func (p *pass) start(j *job, r *route, why string) {
 			sources[name] = source
 		}
 	}
-	p.out.Starts = append(p.out.Starts, contract.Start{Job: j.v.ID, Machine: r.m.v.ID, Variant: r.vi, Devices: cards, Whole: r.wholeDev,
+	p.out.Starts = append(p.out.Starts, contract.Start{Disk: r.budget, Job: j.v.ID, Machine: r.m.v.ID, Variant: r.vi, Devices: cards, Whole: r.wholeDev,
 		Backfill: r.backfill, Cores: r.cores, Expected: expected, MemorySources: sources, Prepare: r.prepare, Why: why})
 	code, by := contract.ReasonStarting, p.soon(r.m)
 	if r.prepare {

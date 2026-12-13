@@ -320,10 +320,14 @@ type Sample struct {
 	DarwinRepair          DarwinRepair `json:"darwin_repair,omitzero"`
 	DarwinJobsUnavailable []AttemptRef `json:"darwin_jobs_unavailable,omitempty"`
 
-	Disk          []DiskVolume     `json:"disk"`
-	RetiredCaches []RetiredCache   `json:"retired_caches,omitempty"`
-	Owner         OwnerPresence    `json:"owner"`
-	Attempts      []AttemptReading `json:"attempts,omitempty"`
+	SetupWritten  map[string]uint64 `json:"setup_written,omitempty"` // in-flight shared cache writes by identity
+	DiskUsage     []DiskReading     `json:"disk_usage,omitempty"`
+	BuildKey      string            `json:"build_key,omitempty"`
+	BuildDisk     uint64            `json:"build_disk,omitempty"`
+	Disk          []DiskVolume      `json:"disk"`
+	RetiredCaches []RetiredCache    `json:"retired_caches,omitempty"`
+	Owner         OwnerPresence     `json:"owner"`
+	Attempts      []AttemptReading  `json:"attempts,omitempty"`
 }
 
 // RetiredCache accounts for a removed worker cache tree. Shared blocks can
@@ -663,6 +667,7 @@ type MachineView struct {
 }
 
 type RunningAttempt struct {
+	Disk               DiskBudget `json:",omitzero"`
 	Ref                AttemptRef
 	Variant            int // index into the job's variants
 	Machine            string
@@ -687,6 +692,7 @@ type RunningAttempt struct {
 
 // JobView is one schedulable job as the planner sees it.
 type JobView struct {
+	Disk            JobDisk        `json:",omitzero"`
 	Refused         map[string]int // recent launch refusals by machine for this job
 	ID              string
 	Project         string
@@ -827,6 +833,7 @@ const (
 )
 
 type Start struct {
+	Disk          DiskBudget `json:",omitzero"`
 	Job           string
 	Machine       string
 	Variant       int

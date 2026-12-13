@@ -10,6 +10,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func AllocatedBytes(info os.FileInfo) uint64 {
+	return uint64(info.Sys().(*syscall.Stat_t).Blocks) * 512
+}
+
 func Usage(path string) (free, total uint64, err error) {
 	var st unix.Statfs_t
 	if err := unix.Statfs(path, &st); err != nil {

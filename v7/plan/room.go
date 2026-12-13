@@ -20,6 +20,7 @@ type machine struct {
 	pools     map[string]*pool
 	cpu       float64
 	jobSlots  int
+	claims    contract.DiskClaims
 	disk      int64 // smallest headroom above the floor over its volumes
 	diskCeil  int64 // smallest total above the floor
 	devices   []*device
@@ -168,7 +169,8 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	m := accountMemory(mv)
 	m.unified = mv.Inventory.Kind.MemoryLayout == "unified"
 	m.jobSlots = max(0, mv.Inventory.DarwinJobSlots-len(mv.Sample.DarwinJobsUnavailable))
-	m.disk, m.diskCeil = math.MaxInt64, math.MaxInt64
+	m.claims = mv.Sample.DiskClaims(mv.Cached, mv.Ready)
+	m.disk, m.diskCeil = mv.Sample.DiskRoom(), math.MaxInt64
 	for i := range mv.Inventory.Devices {
 		d := &mv.Inventory.Devices[i]
 		dev := &device{d: d, pool: m.pools[d.ID], ceil: int64(d.MemoryBytes), off: mv.DevicesOff[d.ID]}
@@ -180,12 +182,18 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	}
 	slices.SortFunc(m.devices, func(a, b *device) int { return compareStrings(a.d.ID, b.d.ID) })
 	for _, vol := range mv.Sample.Disk {
-		m.disk = min(m.disk, int64(vol.FreeBytes)-int64(vol.FloorBytes))
 		m.diskCeil = min(m.diskCeil, int64(vol.TotalBytes)-int64(vol.FloorBytes))
 	}
 	for _, h := range m.holders {
 		a := h.a
 		h.job = p.jobs[a.Ref.Job]
+		if !a.Exited {
+			budget := a.Disk
+			if budget.Total() == 0 && h.job != nil && a.Variant >= 0 && a.Variant < len(h.job.v.Variants) {
+				budget = h.job.v.DiskBudget(h.job.v.Variants[a.Variant].ForInventory(mv.Inventory), mv)
+			}
+			m.disk = contract.ChargeDisk(m.disk, m.claims.Hold(mv.Sample.PendingDisk(a.Ref, budget, a.Launching)))
+		}
 		if h.stopping && !a.ReleaseBy.IsZero() {
 			h.releaseBy = a.ReleaseBy
 			h.stopOverdue = !p.now.Before(h.releaseBy)
@@ -645,6 +653,9 @@ func (p *pass) hold(r *route, cards []string, h *holder) {
 		wholeDev: r.wholeDev, wholeHost: r.wholeHost, seq: m.started + 1, jobSlot: r.jobSlot}
 	p.countRunning(r.j.v, 1)
 	m.disk -= r.scratch
+	if h != &m.borrower {
+		m.claims.Hold(r.budget)
+	}
 	for name, n := range h.commit {
 		if pl := m.pools[name]; pl != nil {
 			pl.slack -= n

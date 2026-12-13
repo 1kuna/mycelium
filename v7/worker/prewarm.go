@@ -15,6 +15,7 @@ var errPreparationPressure = errors.New("CPU, RAM or disk headroom needed by run
 type preparation struct {
 	limits       *contract.PreparationLimits
 	cleanupSince time.Time
+	disk         uint64
 	ram          uint64
 	key          string
 	id           string
@@ -36,7 +37,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	}
 	if p := w.preparation; p != nil {
 		if _, needed := reply.Needed[p.key]; !needed || reply.Off != "" || reply.Leaving ||
-			reply.PrepareKey != "" && reply.PrepareKey != p.key {
+			reply.PrepareKey != p.key || reply.PrepareID != "" && reply.PrepareID != p.id {
 			p.cancel(context.Canceled)
 		}
 		return
@@ -54,8 +55,12 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	if ram == 0 || w.clock.Now().Sub(w.memoryAt) > w.period || w.sample.FreeCPUs < 1 || w.sample.AtDiskFloor() {
 		return
 	}
+	disk := r.PreparationDisk(0, w.buildStaging)
+	if contract.ChargeDisk(w.sample.DiskRoom(), disk) < 0 {
+		return
+	}
 	ctx, cancel := context.WithCancelCause(w.ctx)
-	p := &preparation{limits: reply.PrepareLimits, ram: ram, key: r.Key, id: reply.PrepareID, logs: reply.PrepareLogs, started: w.clock.Now(), ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	p := &preparation{disk: disk, limits: reply.PrepareLimits, ram: ram, key: r.Key, id: reply.PrepareID, logs: reply.PrepareLogs, started: w.clock.Now(), ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	delete(w.prepFailures, p.key)
 	if p.limits != nil {
 		w.owners.generation++
@@ -205,7 +210,7 @@ func (w *worker) preparationRAM(s contract.Sample, limits *contract.PreparationL
 // checkPreparation yields only the builder when resources get tight.
 // The caller holds w.mu.
 func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
-	if p := w.preparation; p != nil && (hasRAM && w.preparationRAM(s, p.limits) == 0 || s.AtDiskFloor()) {
+	if p := w.preparation; p != nil && (hasRAM && w.preparationRAM(s, p.limits) == 0 || s.AtDiskFloor() || s.DiskRoom() < 0) {
 		p.cancel(errPreparationPressure)
 	}
 }

@@ -3,6 +3,7 @@ package core
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"maps"
 	"reflect"
 	"slices"
@@ -142,7 +143,8 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 		w.checkinSampleAt = c.Sample.At
 		rec := q.checkinMachine(w, m, c)
 		c.Sample = c.Sample.WithInteractiveReserve(rec.InteractiveReserveGB)
-		envMachine := contract.MachineView{Inventory: admissionInventory(rec), PublicEnvironments: c.PublicEnvironments}
+		envMachine := contract.MachineView{Inventory: admissionInventory(rec), PublicEnvironments: c.PublicEnvironments,
+			Cached: c.Cached, Ready: c.Ready, BuildStaging: c.BuildStaging}
 		for _, proof := range c.LegacyReleases {
 			if q.attempts[store.AttemptID(proof.Ref)] == nil {
 				reply.ReleaseAcks = append(reply.ReleaseAcks, proof.Ref) // a previous acknowledgement may have been lost
@@ -242,6 +244,17 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 				w.attempt(id).PeakSamples = peaks
 			}
 		}
+		for _, usage := range c.Sample.DiskUsage {
+			id := store.AttemptID(usage.Ref)
+			a := w.attemptOr(id)
+			if a == nil || a.Machine != c.Machine || a.Session != c.Session || !a.Live() || a.DiskOverrun || a.Disk.Growth == 0 || usage.Bytes <= a.Disk.Growth {
+				continue
+			}
+			w.attempt(id).DiskOverrun = true
+			entry := contract.LedgerEntry{At: w.now, Attempt: a.Ref.Attempt, Machine: a.Machine, Session: a.Session,
+				Kind: "disk", Reason: fmt.Sprintf("disk growth exceeded declaration: %d bytes used, %d expected", usage.Bytes, a.Disk.Growth)}
+			w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Ledger(a.Ref.Job, entry) })
+		}
 		if m != nil {
 			q.recordBuildProgress(w, rec, c, m.period)
 			q.admitStarts(w, m, rec.Inventory, c, reply)
@@ -267,7 +280,7 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 	}
 	if changed || m.buildRAM != buildRAM || m.rec.InteractiveReserveGB > 0 && m.supportsSharedHost != c.SupportsSharedHost ||
 		roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || awaitingRAM(&m.rec, m.sample) != awaitingRAM(&m.rec, c.Sample) ||
-		!slices.Equal(m.ready, c.Ready) ||
+		!slices.Equal(m.ready, c.Ready) || !slices.Equal(m.cached, c.Cached) ||
 		m.prewarm != c.Prewarm || m.custodyIncomplete != custodyIncomplete || m.publicEnvironments != c.PublicEnvironments ||
 		!sameEnvironments(m.environments, c.Environments) || !maps.Equal(m.buildStaging, c.BuildStaging) ||
 		(m.buildStaging == nil) != (c.BuildStaging == nil) {
@@ -301,6 +314,22 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 		reply.Period, m.period = busyPeriod, busyPeriod
 	}
 	scratch, waiting := q.plan.DiskNeed[c.Machine]
+	var promised uint64
+	if waiting {
+		// The local sweep already sees these holds. Include them in the
+		// decision to wake it, without adding them to its request.
+		scratch = max(1, scratch)
+		claims := c.Sample.DiskClaims(c.Cached, c.Ready)
+		promised = c.Sample.BuildDisk
+		for _, a := range q.attempts {
+			if a.Machine == c.Machine && a.Live() && a.Phase != contract.PhaseExited {
+				promised = contract.AddDisk(promised, claims.Hold(c.Sample.PendingDisk(a.Ref, a.Disk, a.StartedAt == nil)))
+			}
+		}
+	}
+	if recovery := c.Sample.DiskRecovery(); recovery > 0 {
+		scratch, waiting = max(scratch, recovery), true
+	}
 	for _, vol := range c.Sample.Disk {
 		want, wanted := scratch, waiting
 		if c.Machine == q.cfg.StoreHost && q.cfg.StoreVolume != nil && vol.ID == q.cfg.StoreVolume() && q.cfg.StoreDemand != nil {
@@ -308,7 +337,7 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 				want, wanted = max(scratch, demand), true
 			}
 		}
-		if wanted && (vol.FreeBytes < vol.FloorBytes || vol.FreeBytes-vol.FloorBytes < want) {
+		if wanted && (vol.FreeBytes < vol.FloorBytes || vol.FreeBytes-vol.FloorBytes < contract.AddDisk(want, promised)) {
 			if reply.DiskNeed == nil {
 				reply.DiskNeed = map[string]uint64{}
 			}
@@ -568,6 +597,12 @@ func (q *Queue) unreported(w *txn, a *store.Attempt, mv *contract.MachineView) *
 		if j := w.jobOr(a.Ref.Job); j != nil && j.Attempt == a.Ref.Attempt {
 			if v, ok := grantedVariant(q.variants[j.ID], a); ok {
 				l := q.launch(j, a, v, mv)
+				// A cache can cool between planning and delivery. Reprice
+				// only unseen offers. A replay must keep the original terms.
+				if a.Unsent {
+					view := diskView(j)
+					l.Disk = view.DiskBudget(l.Variant, mv)
+				}
 				return &contract.Directive{Ref: a.Ref, Action: contract.ActStart, Launch: &l}
 			}
 			if a.Unsent {
@@ -615,7 +650,7 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 			return true
 		}
 	}
-	if len(a.Disk) != len(b.Disk) {
+	if len(a.Disk) != len(b.Disk) || a.BuildKey != b.BuildKey || a.BuildDisk != b.BuildDisk || !slices.Equal(a.DiskUsage, b.DiskUsage) || !maps.Equal(a.SetupWritten, b.SetupWritten) {
 		return true
 	}
 	for i, x := range a.Disk {
@@ -629,6 +664,13 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 		}
 	}
 	return false
+}
+
+func chargeAttemptDisk(room int64, claims contract.DiskClaims, sample contract.Sample, a *store.Attempt) int64 {
+	if a.Phase == contract.PhaseExited {
+		return room
+	}
+	return contract.ChargeDisk(room, claims.Hold(sample.PendingDisk(a.Ref, a.Disk, a.StartedAt == nil)))
 }
 
 // admitStarts checks grants in plan order against the check-in that would
@@ -660,6 +702,8 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 	if c.BuildRAM > 0 {
 		expected[contract.AttemptRef{}] = map[string]uint64{"ram": c.BuildRAM}
 	}
+	room := sample.DiskRoom()
+	claims := sample.DiskClaims(c.Cached, c.Ready)
 	expired := map[string][]*store.Attempt{}
 	hold := func(a *store.Attempt) {
 		expected[a.Ref] = a.Expected
@@ -674,6 +718,7 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 		}
 		if a.Machine == m.rec.ID && a.Live() && (!pending[a.Ref] || !a.Unsent) {
 			hold(a)
+			room = chargeAttemptDisk(room, claims, sample, a)
 		}
 	}
 	slices.SortFunc(starts, func(x, y contract.Directive) int {
@@ -701,6 +746,13 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 			q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "environment", Code: contract.CauseEnvironmentNotReady}, nil)
 			continue
 		}
+		if a.Unsent && (sample.AtDiskFloor() || contract.ChargeDisk(room, claims.Need(d.Launch.Disk)) < 0) {
+			// No worker has seen this grant. Return it for immediate rerouting.
+			wa := w.attempt(id)
+			wa.Released = true
+			q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "grant", Code: contract.CauseDiskHeadroom}, nil)
+			continue
+		}
 		hold(a)
 		if sample.PoolsRoom(a.Ref, expected, exclusive) {
 			if a.Unsent {
@@ -711,7 +763,9 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 						previous.PeerOffered = old.Machine != a.Machine
 					}
 				}
+				room = contract.ChargeDisk(room, claims.Hold(d.Launch.Disk))
 				offered := w.attempt(id)
+				offered.Disk = d.Launch.Disk
 				offered.Unsent, offered.Ledger = false, c.Ledger
 			}
 			reply.Directives = append(reply.Directives, d)
@@ -1030,8 +1084,8 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	v = v.ForInventory(mv.Inventory)
 	s := j.Spec
 	l := contract.Launch{
-		PlannedOn: a.PlannedOn,
-		Ref:       a.Ref, Project: s.Project, Class: s.Class, Command: s.Run.Command, Workdir: s.Run.Workdir, Env: s.Run.Env,
+		Disk: a.Disk, PlannedOn: a.PlannedOn,
+		Ref: a.Ref, Project: s.Project, Class: s.Class, Command: s.Run.Command, Workdir: s.Run.Workdir, Env: s.Run.Env,
 		Sidecars: s.Run.Sidecars, Devices: a.Devices, WholeDevices: a.Whole, Cores: a.Cores, Expected: a.Expected,
 		SharedInputs: s.SharedInputs, Models: s.ModelSnapshots, Outputs: s.Outputs, KeepOnFailure: s.KeepOnFailure,
 		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData,
