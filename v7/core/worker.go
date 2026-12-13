@@ -207,7 +207,10 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 			if old.Machine != c.Machine {
 				continue
 			}
-			if old.Unsent && custodyIncomplete {
+			// Older queues could leave a never-offered grant on a host
+			// or device already closed for maintenance.
+			if old.Unsent && (custodyIncomplete || rec.Off != "" || rec.Leaving ||
+				slices.ContainsFunc(old.Devices, func(id string) bool { return rec.DevicesOff[id] != "" })) {
 				a := w.attempt(id)
 				a.Released = true
 				q.endAttempt(w, a, contract.OutcomePlanned, nil, nil)
@@ -701,6 +704,11 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 	return false
 }
 
+// compareGrants is durable across check-in order and queue restart.
+func compareGrants(a, b *store.Attempt) int {
+	return cmp.Or(a.GrantedAt.Compare(b.GrantedAt), cmp.Compare(a.GrantOrder, b.GrantOrder), compare(a.Ref.Job, b.Ref.Job))
+}
+
 // admitStarts checks grants in plan order against the check-in that would
 // deliver them. Reconciliation and first offer share one custody write.
 func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contract.Checkin, reply *contract.CheckinReply) error {
@@ -729,6 +737,7 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 	mv.DevicesOff, mv.Off, mv.Fresh = rec.DevicesOff, rec.Off, true
 	mv.Lending = !(sample.Owner.Personal || inv.Personal) || sample.Owner.LendingOn
 	expired := map[string][]*store.Attempt{}
+	var peers []*store.Attempt
 	jobs := make([]contract.JobView, 0, len(q.attempts))
 	index := map[string]int{}
 	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
@@ -758,14 +767,19 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 			jobs[i].PrivateDisk = attemptDisk(j)
 		}
 		if held && a.Executable() && j.Attempt == a.Ref.Attempt {
-			jobs[i].Running = &ra
+			if a.Unsent && a.Machine != rec.ID {
+				peers = append(peers, a)
+			} else {
+				jobs[i].Running = &ra
+			}
 		}
 	}
 	delivery := plan.NewDelivery(w.now, q.policy, *mv, jobs)
 	slices.SortFunc(starts, func(x, y contract.Directive) int {
 		a, b := w.attemptOr(store.AttemptID(x.Ref)), w.attemptOr(store.AttemptID(y.Ref))
-		return cmp.Or(a.GrantedAt.Compare(b.GrantedAt), cmp.Compare(a.GrantOrder, b.GrantOrder), compare(x.Ref.Job, y.Ref.Job))
+		return compareGrants(a, b)
 	})
+	slices.SortFunc(peers, compareGrants)
 	for _, d := range starts {
 		id := store.AttemptID(d.Ref)
 		a := w.attemptOr(id)
@@ -802,6 +816,12 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 		}
 		var fits bool
 		if a.Unsent {
+			// Already offered work owns its slots. Merge unsent grants
+			// across hosts in the same order used within this check-in.
+			for len(peers) > 0 && compareGrants(peers[0], a) < 0 {
+				delivery.ReserveSlots(peers[0].Ref.Job)
+				peers = peers[1:]
+			}
 			deficit, diskShort := delivery.Check(contract.Start{Job: a.Ref.Job, Variant: a.Variant, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected, WholePeaks: a.WholePeaks})
 			if diskShort {
 				wa := w.attempt(id)

@@ -1,8 +1,10 @@
 package plan
 
 import (
+	"encoding/json"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"testing"
 	"time"
 
@@ -36,19 +38,28 @@ func TestPlanInvariantsOverGeneratedSnapshots(t *testing.T) {
 				t.Errorf("snapshot %d: idle slot %+v with expired wait %+v", i, slot, p.Reasons[slot.Job])
 			}
 		}
-		delivery := map[string]*Delivery{}
-		for _, st := range p.Starts {
-			if delivery[st.Machine] == nil {
-				for _, m := range s.Machines {
-					if m.ID == st.Machine {
-						delivery[m.ID] = NewDelivery(s.Now, s.Policy, m, s.Jobs)
-						break
-					}
+		checkDeliveryReplay(t, i, s, p.Starts, "")
+		if len(p.Starts) > 1 && i%5 == 0 {
+			// Recover the saved grants, close one route and tighten each
+			// project's limit to one free slot beyond its existing offers.
+			data, err := json.Marshal(p.Starts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var recovered []contract.Start
+			if err := json.Unmarshal(data, &recovered); err != nil {
+				t.Fatal(err)
+			}
+			s.Policy.Limits = map[string]int{}
+			for _, j := range s.Jobs {
+				if s.Policy.Limits[j.Project] == 0 {
+					s.Policy.Limits[j.Project] = 1
+				}
+				if j.Running != nil {
+					s.Policy.Limits[j.Project]++
 				}
 			}
-			if deficit, _ := delivery[st.Machine].Check(st); deficit != "" {
-				t.Fatalf("snapshot %d: delivery refused planned start %+v: %s", i, st, deficit)
-			}
+			checkDeliveryReplay(t, i, s, recovered, recovered[i%len(recovered)].Machine)
 		}
 		starts, waits = starts+len(p.Starts), waits+len(p.Reasons)-len(p.Starts)
 		for _, st := range p.Stops {
@@ -64,6 +75,38 @@ func TestPlanInvariantsOverGeneratedSnapshots(t *testing.T) {
 	t.Logf("%d starts, %d waits, stops %v, reasons %v", starts, waits, causes, codes)
 	if starts == 0 || waits == 0 || len(causes) < 4 || len(codes) < 10 {
 		t.Fatalf("generator too narrow: %d starts, %d waits, stops %v, reasons %v", starts, waits, causes, codes)
+	}
+}
+
+// Replay grants in plan order, accounting for earlier peer offers even
+// when the local machine checks in first. A withdrawn grant uses no slot.
+func checkDeliveryReplay(t *testing.T, index int, s contract.Snapshot, starts []contract.Start, off string) {
+	t.Helper()
+	for _, m := range s.Machines {
+		if !slices.ContainsFunc(starts, func(st contract.Start) bool { return st.Machine == m.ID }) {
+			continue
+		}
+		if m.ID == off {
+			m.Off = "maintenance"
+		}
+		d := NewDelivery(s.Now, s.Policy, m, s.Jobs)
+		seen := map[string]bool{}
+		for _, st := range starts {
+			if st.Machine == off && m.ID != off {
+				continue
+			}
+			project := d.p.jobs[st.Job].v.Project
+			want := m.ID != off && (off == "" || !seen[project])
+			seen[project] = true
+			if st.Machine != m.ID {
+				d.ReserveSlots(st.Job)
+				continue
+			}
+			deficit, _ := d.Check(st)
+			if (deficit == "") != want {
+				t.Fatalf("snapshot %d, offline %q: grant %+v, want offer %t, deficit %q", index, off, st, want, deficit)
+			}
+		}
 	}
 }
 

@@ -1152,6 +1152,77 @@ func TestRecordedDelivery(t *testing.T) {
 	}
 }
 
+// Replay the cross product of control changes and check-in orders between
+// a single plan's grants and their first offers. The winner comes from
+// the recorded plan, independently of the order workers return.
+func TestGrantTransitions(t *testing.T) {
+	for _, off := range []int{-1, 0, 1} {
+		for _, limit := range []int{1, 2} {
+			for _, first := range []int{0, 1} {
+				for _, restart := range []bool{false, true} {
+					name := fmt.Sprintf("off=%d/limit=%d/first=%d/restart=%t", off, limit, first, restart)
+					t.Run(name, func(t *testing.T) { checkGrantTransition(t, off, limit, first, restart) })
+				}
+			}
+		}
+	}
+}
+
+func checkGrantTransition(t *testing.T, off, limit, first int, restart bool) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
+		vs, err := cpuVariants(s, ext)
+		vs[0].CPUCores = inventory.LogicalCPUs
+		return vs, err
+	}
+	e.reopen()
+	e.submit(spec("first"))
+	e.submit(spec("second"))
+	var recorded contract.Snapshot
+	func() {
+		e.q.planMu.Lock()
+		defer e.q.planMu.Unlock()
+		e.checkin("a", "s")
+		e.checkin("b", "s")
+		e.q.mu.Lock()
+		recorded = e.q.snapshot()
+		e.q.mu.Unlock()
+	}()
+	grants := plan.New().Plan(recorded).Starts
+	if len(grants) != 2 || grants[0].Machine == grants[1].Machine {
+		t.Fatalf("expected two grants: %+v", grants)
+	}
+	e.tick()
+	if off >= 0 {
+		if hs, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: grants[off].Machine, Off: true}); err != nil || !hs.Quiescent {
+			t.Fatalf("maintenance must withdraw before another check-in: %+v %v", hs, err)
+		}
+	}
+	doc := fmt.Sprintf("version: 1\ntiers:\n  - name: all\n    selectors: [\"*/*\"]\nprojects:\n  p: {max_concurrent: %d}\n", limit)
+	if _, err := e.q.SetPolicy(e.ctx, []byte(doc), 0); err != nil {
+		t.Fatal(err)
+	}
+	if restart {
+		e.reopen()
+	}
+	for _, i := range []int{first, 1 - first} {
+		st := grants[i]
+		start := find(e.checkin(st.Machine, "s"), contract.ActStart)
+		want := i != off && (off == 0 || i < limit)
+		if (start != nil) != want || start != nil && start.Ref.Job != st.Job {
+			t.Errorf("grant %d: want offer %t, got %+v", i, want, start)
+		}
+		if i == off {
+			hs, err := e.q.HostState(e.ctx, st.Machine)
+			j := e.job(st.Job)
+			if err != nil || !hs.Quiescent || j.State != contract.StateQueued || j.Losses != 0 {
+				t.Fatalf("maintenance: host %+v job %s losses %d err %v", hs, j.State, j.Losses, err)
+			}
+		}
+	}
+}
+
 // The planner's whole-device decision travels with the attempt: the
 // worker's launch and the next pass's running attempt carry it, across a
 // reopen, so both apply contract.SharesDevice to the same fact. A launch the
@@ -2884,6 +2955,12 @@ func TestHostMaintenanceStopsAndReportsQuiescence(t *testing.T) {
 	e := newEnv(t)
 	j := e.submit(spec("x"))
 	r := e.start("m1", "s1")
+	if hs, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true}); err != nil || hs.Quiescent {
+		t.Fatalf("maintenance lost an existing offer: %+v %v", hs, err)
+	}
+	if stop := find(e.checkin("m1", "s1", running(r)), contract.ActStop); stop != nil {
+		t.Fatalf("maintenance without --stop interrupted the running attempt: %+v", stop)
+	}
 	hs, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true, Stop: true, Reason: "v7 cutover"})
 	if err != nil || hs.Off != "v7 cutover" || hs.Quiescent {
 		t.Fatalf("%+v %v", hs, err)

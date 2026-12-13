@@ -21,6 +21,12 @@ func NewDelivery(now time.Time, policy contract.Policy, mv contract.MachineView,
 	return &Delivery{p, p.machines[0]}
 }
 
+// ReserveSlots accounts for an earlier unsent grant on another machine.
+// Only concurrency limits span machines.
+func (d *Delivery) ReserveSlots(id string) {
+	d.p.countRunning(d.p.jobs[id].v, 1)
+}
+
 // Check charges a still-outstanding grant even if its permit has to wait.
 // A later grant cannot spend that room again. Disk refusals retire the
 // unsent grant in the caller, so they leave no charge.
