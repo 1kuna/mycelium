@@ -17,7 +17,7 @@ From the project root, `myce run --entry NAME --notify TARGET` submits an existi
 - For production, list explicit targets only for machine kinds whose output parity you've accepted. Compare output on a new kind, then run `myce parity add --project PROJECT --work extension:NAME --kind OS/ARCH/PLATFORM --evidence JOB_ID`.
 - Remove unnecessary machine lists and target restrictions. Use `advanced.pin` only for architecture or data residency, with the reason. [Locks, variants, pins and smoke tests](references/portability.md)
 
-Before submitting, find missing variants and wrong declarations:
+Declare every platform you know the job supports, then check those declarations before submitting. Platforms you missed show only after submission ([Widen coverage](#3-widen-coverage)).
 
 ```sh
 myce portability --entry NAME            # declared targets and why each matching host admits or refuses
@@ -66,7 +66,7 @@ Keep the job ID and submission key. After an unconfirmed submission, repeat the 
 
 ## 3. Widen coverage
 
-A machine that cannot take your job points to a gap in the job. Read the submit reply, `variant_advice` in status and wait, and `myce health --project PROJECT`. They name each machine that turned the job away, with the cause (`missing_variant` with the platforms to add, or a restrictive pin). Only a submitted job reports platforms it has no variant for. Add and test missing variants, relax unnecessary pins or correct the peak. Recheck with `--resolve` before submitting updated work. Lending, memory and disk actions in that output belong to the machine's operator.
+A machine that cannot take your job points to a gap in the job. After submitting, read `portability.blocked[]` in `myce status JOB_ID --json`: each entry names a machine that turned the job away, its cause (`missing_variant` or `restrictive_pin`) and the targets to add. `variant_advice` in status and wait gives counts and suggested actions, and `myce health --project PROJECT` totals blocked jobs per machine. Add and test missing variants, relax unnecessary pins or correct the peak. Recheck with `--resolve` before submitting updated work. Lending, memory and disk actions in that output belong to the machine's operator.
 
 ## 4. Declare GPU and memory needs
 
