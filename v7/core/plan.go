@@ -214,6 +214,8 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		Fresh: !silent && !m.lastSeen.IsZero(), Silent: silent, Allowance: allowance,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: awaitingRAM(&m.rec, m.sample),
 		CustodyIncomplete: m.custodyIncomplete,
+		SetupPermits:      m.setupPermits,
+		PreparationHeld:   m.preparing,
 		Prewarm:           m.prewarm,
 		BuildCleanup:      m.buildCleanupHold(now),
 		BuildRAM:          m.buildRAM, PublicEnvironments: m.publicEnvironments, Environments: m.environments, BuildStaging: m.buildStaging,

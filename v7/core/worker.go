@@ -327,7 +327,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	custodyIncomplete := c.Ledger != "" && !c.LedgerComplete
 
 	preparing := reply.Recipe != nil || c.BuildCleanup || c.BuildRAM > 0 || contract.OtherPreparation(c.Environments, "") != ""
-	if changed || m.buildRAM != c.BuildRAM || m.rec.InteractiveReserveGB > 0 && m.supportsSharedHost != c.SupportsSharedHost ||
+	if changed || m.setupPermits != c.SetupPermits || m.preparing != preparing || m.buildRAM != c.BuildRAM || m.rec.InteractiveReserveGB > 0 && m.supportsSharedHost != c.SupportsSharedHost ||
 		roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || awaitingRAM(&m.rec, m.sample) != awaitingRAM(&m.rec, c.Sample) ||
 		!slices.Equal(m.ready, c.Ready) ||
 		m.prewarm != c.Prewarm || m.custodyIncomplete != custodyIncomplete || m.publicEnvironments != c.PublicEnvironments ||
@@ -343,6 +343,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 		}
 	}
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
+	m.setupPermits = c.SetupPermits
 	m.prewarm, m.environments = c.Prewarm, c.Environments
 	m.preparing, m.buildRAM, m.supportsSharedHost = preparing, c.BuildRAM, c.SupportsSharedHost
 	m.buildStaging = c.BuildStaging
@@ -735,6 +736,10 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 			diskRoom = min(diskRoom, vol.FreeBytes-min(vol.FreeBytes, vol.FloorBytes))
 		}
 	}
+	setupFree := contract.SetupLimit(c.SetupPermits)
+	if c.BuildCleanup || c.BuildRAM > 0 || contract.OtherPreparation(c.Environments, "") != "" {
+		setupFree--
+	}
 	expired := map[string][]*store.Attempt{}
 	hold := func(a *store.Attempt) {
 		expected[a.Ref] = a.Expected
@@ -749,6 +754,9 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 		}
 		if a.Machine == m.rec.ID && a.Live() && (!pending[a.Ref] || !a.Unsent) {
 			hold(a)
+			if a.StartedAt == nil && a.Phase != contract.PhaseExited {
+				setupFree--
+			}
 			if diskRoom != ^uint64(0) && a.Phase != contract.PhaseExited {
 				j := w.jobOr(a.Ref.Job)
 				if v, ok := grantedVariant(q.variants[a.Ref.Job], a); ok && j != nil {
@@ -776,6 +784,11 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 				}
 				continue
 			}
+		}
+		// Resends already hold a permit. Charge a fresh offer even when the
+		// worker must first download the launch description.
+		if a.Unsent && setupFree <= 0 {
+			continue
 		}
 		if !allowsEnvironment(&inv, d.Launch.Variant) {
 			if a.Unsent {
@@ -809,6 +822,9 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 		}
 		hold(a)
 		if sample.PoolsRoom(a.Ref, expected, exclusive) {
+			if a.Unsent {
+				setupFree--
+			}
 			if w.custody != nil {
 				ready, err := w.custody.authorize(&d, reply)
 				if err != nil {
@@ -1253,7 +1269,7 @@ func (q *Queue) interruption(m *machine) time.Duration {
 // arrives. These refusals do not charge the job or the route for that race.
 var placementState = map[string]bool{
 	"device_busy": true, "device_unavailable": true, contract.CauseDarwinJobAccountUnavailable: true,
-	contract.CauseEnvironmentNotReady: true,
+	contract.CauseEnvironmentNotReady: true, contract.CauseSetupBusy: true,
 }
 
 // deterministic are the launch refusals a rerun on the same machine meets

@@ -709,6 +709,12 @@ func (h *harness) phase(ref contract.AttemptRef, want contract.AttemptPhase) fun
 	}
 }
 
+func (h *harness) freeSetups() int {
+	h.w.mu.Lock()
+	defer h.w.mu.Unlock()
+	return h.w.setupFreeLocked()
+}
+
 func (h *harness) gone(ref contract.AttemptRef) func() bool {
 	return func() bool {
 		h.w.mu.Lock()

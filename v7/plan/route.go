@@ -284,6 +284,12 @@ func (p *pass) eligibleRoute(j *job, vi int, m *machine, v *contract.Variant, e 
 		r.block = &b
 		return r
 	}
+	if r.missing == nil && m.setupFree <= 0 {
+		by := p.soon(m)
+		b := p.reason(contract.ReasonWaitingForRoom, m.v.ID, &by, "waiting for a setup permit")
+		r.block = &b
+		return r
+	}
 	r.prepare = !contract.Prepared(*v, m.v.Ready)
 	return r
 }

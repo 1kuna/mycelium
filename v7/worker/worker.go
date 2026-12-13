@@ -180,6 +180,10 @@ type worker struct {
 }
 
 func newWorker(cfg Config) (*worker, error) {
+	cfg.Node.SetupPermits = contract.SetupLimit(cfg.Node.SetupPermits)
+	if cfg.Node.SetupPermits < 1 {
+		return nil, errors.New("worker: setup_permits must be positive")
+	}
 	if cfg.Node.Host == "" || cfg.Node.StateRoot == "" {
 		return nil, errors.New("worker: node config needs host and state_root")
 	}
@@ -1268,6 +1272,7 @@ func (w *worker) checkin() contract.Checkin {
 		Version:            w.cfg.Version,
 		Sample:             w.sample,
 		Ready:              ready,
+		SetupPermits:       w.cfg.Node.SetupPermits,
 		Prewarm:            retain,
 		PrewarmReceipts:    true,
 		SupportsSharedHost: true,
@@ -1276,8 +1281,7 @@ func (w *worker) checkin() contract.Checkin {
 		Cached:             cached,
 		Attempts:           []contract.AttemptReport{},
 	}
-	// Ordinary builders free their slot at the stop deadline. An outstanding
-	// exit still prevents a drain.
+	// An installer still exiting holds its permit through cleanup.
 	w.buildCleanup = slices.DeleteFunc(w.buildCleanup, (*env.BuildCleanupPending).Settled)
 	c.BuildCleanup = len(w.buildCleanup) > 0
 	c.Environments = maps.Clone(w.prepFailures)

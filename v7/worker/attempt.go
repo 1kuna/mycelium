@@ -158,6 +158,8 @@ func (w *worker) startLocked(l contract.Launch) {
 	w.wg.Add(1)
 	if !ok {
 		a.cause = &contract.Cause{Operation: "start", Class: "host", Code: "attempt_identity_invalid"}
+	} else if w.setupFreeLocked() < 0 {
+		a.cause = &contract.Cause{Operation: "staging", Class: "host", Code: contract.CauseSetupBusy}
 	} else if err := w.writeRecordLocked(a, rec); err != nil {
 		log.Printf("worker: %s: custody record: %v", name, err)
 		cause := &contract.Cause{Operation: "start", Class: "host", Code: "custody_unwritable"}
@@ -379,6 +381,13 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	}
 	if res, stopped := w.interrupted(a); stopped {
 		return res
+	}
+	// A replay can encounter a tighter limit than the original grant.
+	w.mu.Lock()
+	admitted := w.attempts[a.ref] == a && a.phase == contract.PhaseStaging && w.setupFreeLocked() >= 0
+	w.mu.Unlock()
+	if !admitted {
+		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: contract.CauseSetupBusy}, nil)
 	}
 	devices, cause := w.devicesFor(a)
 	if cause != nil {

@@ -126,6 +126,46 @@ func TestGPUBuildBesideSiblingWork(t *testing.T) {
 	}
 }
 
+func TestSetupPermitsIncludeOffersAndPrewarm(t *testing.T) {
+	m := node("a", 16, 64, card{"cuda:0", "cuda", 24})
+	m.Prewarm = true
+	cold := cardJob("cold", "cuda", 1, 1, 1, 1)
+	cold.Class = "production"
+	cold.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "image"}
+	jobs := []contract.JobView{cold}
+	for _, id := range []string{"a", "b", "c", "d", "e", "f"} {
+		jobs = append(jobs, cpuJob(id, 1, 1))
+	}
+	p := planChecked(t, snapshot([]contract.MachineView{m}, jobs...))
+	if p.Prewarm[m.ID] == nil || len(p.Starts) != 1 {
+		t.Fatalf("default should allow prewarm and one start: %+v", p)
+	}
+	m.SetupPermits = 1
+	offered := cpuJob("offered", 1, 1)
+	run(&m, &offered, t0)
+	jobs = append(jobs, offered)
+	m.Running[0].Launching = true
+	p = planChecked(t, snapshot([]contract.MachineView{m}, jobs...))
+	if len(p.Starts)+len(p.Prewarm) != 0 {
+		t.Fatalf("outstanding grant lost its permit: %+v", p)
+	}
+	m.Running[0].Launching = false
+	p = planChecked(t, snapshot([]contract.MachineView{m}, jobs...))
+	if len(p.Starts) != 0 || p.Prewarm[m.ID] == nil {
+		t.Fatalf("running job held setup: %+v", p)
+	}
+	m.PreparationHeld = true
+	p = planChecked(t, snapshot([]contract.MachineView{m}, jobs[1:]...))
+	if len(p.Starts) != 0 {
+		t.Fatalf("outstanding recipe lost its permit: %+v", p.Starts)
+	}
+	m.PreparationHeld = false
+	p = planChecked(t, snapshot([]contract.MachineView{m}, jobs[1:]...))
+	if len(p.Starts) != 1 {
+		t.Fatalf("released recipe still holding permit: %+v", p.Starts)
+	}
+}
+
 func TestReplicaKeepsOpeningDuringPreparation(t *testing.T) {
 	m := node("a", 16, 128, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24})
 	m.Prewarm = true
@@ -312,6 +352,7 @@ func TestProjectNPMPlacementRequiresReadOnlyCache(t *testing.T) {
 // setting device_exclusive. Once peaks are measured, jobs pack one card.
 func TestFirstRunTakesAnIdleDiscreteCard(t *testing.T) {
 	m := node("a", 16, 64, card{"xpu:0", "xpu", 32}, card{"xpu:1", "xpu", 32})
+	m.SetupPermits = 3 // Exercise device packing with all three setups admitted.
 	for i := range m.Sample.Pools {
 		if m.Sample.Pools[i].Name != "ram" {
 			m.Sample.Pools[i].FreeBytes -= 40 << 20
@@ -818,6 +859,7 @@ func TestUnsharedParentPlacement(t *testing.T) {
 	run(&ordinary, &active, t0.Add(-time.Minute))
 	gpu := node("b", 12, 64, card{"cuda:0", "cuda", 24})
 	gpu.Prewarm = true
+	gpu.SetupPermits = 3 // Compare the original RAM decision with setup room available.
 	cold := cardJob("cold", "cuda", 1, 2, 8, 12)
 	cold.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "image"}
 	s := snapshot([]contract.MachineView{ordinary, gpu}, active, cold, cpuJob("fits", 2, 8), cpuJob("larger", 4, 12), cpuJob("waiting", 8, 48))
