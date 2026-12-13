@@ -4012,6 +4012,33 @@ func replayWorkerEvidence(t *testing.T, e *executor, c contract.Checkin, bulk co
 }
 
 func TestCommandWorkerEvidence(t *testing.T) {
+	t.Run("older disk reading in later round", func(t *testing.T) {
+		e := testExecutor(t, t.TempDir())
+		commandBase(t, e)
+		c := workerRound(1)
+		c.Sample.DiskAt = t0
+		c.Sample.Disk = []contract.DiskVolume{{
+			ID: "both", StateRoot: true, CacheRoot: true, TotalBytes: 100 << 30, FreeBytes: 50 << 30,
+			Writes: []contract.PendingWrite{{ID: 1, Peak: 5, Remaining: 5}},
+		}}
+		checkinCommand(t, e, c, 3)
+		c.Round++
+		c.Sample.DiskAt = t0.Add(-time.Second)
+		c.Sample.Disk[0].Writes = nil
+		checkinCommand(t, e, c, 3)
+		must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+			var row placementSample
+			if err := readWorkerJSON(v, workerKey(workerSample, c.Machine), &row); err != nil {
+				return err
+			}
+			s := row.Report.Sample
+			if row.Report.Round != c.Round || !s.DiskStale || !s.DiskAt.Equal(t0) || len(s.Disk) != 1 || len(s.Disk[0].Writes) != 1 {
+				t.Fatal("later round lost the newer disk receipt")
+			}
+			return nil
+		}))
+	})
+
 	for _, field := range []string{"cache", "inventory"} {
 		t.Run("maximum "+field, func(t *testing.T) {
 			e := testExecutor(t, t.TempDir())
