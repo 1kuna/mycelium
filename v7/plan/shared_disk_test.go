@@ -99,6 +99,28 @@ func TestVolumeAdmission(t *testing.T) {
 			t.Fatalf("start %v, requests %v", st, p.VolumeNeed)
 		}
 	})
+	t.Run("cold peer must have a builder core", func(t *testing.T) {
+		j := cardJob("j", "cuda", 1, 1, 1, 1)
+		j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "recipe"}
+		j.Variants[0].MinScratch = 4 * gb
+		cold := node("cold", 8, 32, card{"cuda:0", "cuda", 16})
+		cold.Prewarm = true
+		cold.Sample.Disk = volumeWorker("cold", 8*gb, 8*gb).Sample.Disk
+		warm := cold
+		warm.ID, warm.Ready = "warm", []string{"recipe"}
+		warm.Sample.Disk = volumeWorker("warm", gb, 8*gb).Sample.Disk
+		for _, busy := range []bool{true, false} {
+			if busy {
+				cold.Sample.FreeCPUs = 0
+			} else {
+				cold.Sample.FreeCPUs = 8
+			}
+			p := planChecked(t, snapshot([]contract.MachineView{cold, warm}, j))
+			if (p.Prewarm["cold"] == nil) != busy || (p.VolumeNeed["warm"]["state"] == 4*gb) != busy {
+				t.Fatalf("busy=%t preparation=%v needs=%v", busy, p.Prewarm, p.VolumeNeed)
+			}
+		}
+	})
 	t.Run("one download two private copies", func(t *testing.T) {
 		a, b := job("a"), job("b")
 		for _, state := range []uint64{4 * gb, 4*gb - 1} {

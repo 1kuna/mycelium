@@ -3745,3 +3745,28 @@ func TestDiskFreshnessIndependentOfMemory(t *testing.T) {
 		t.Fatal("fresh full sample did not restore disk admission")
 	}
 }
+
+type publishedRecipes struct {
+	fakeEnvs
+	keys []string
+}
+
+func (p publishedRecipes) Ready(contract.Inventory) []string { return p.keys }
+
+func TestDiskFreshnessCachePublication(t *testing.T) {
+	h := newHarness(t)
+	h.prober.sample.Disk = []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true, FreeBytes: 50 << 30}}
+	h.w.cfg.Envs = publishedRecipes{}
+	h.w.observe(h.ctx, true)
+	h.w.cfg.Envs = publishedRecipes{keys: []string{"build"}}
+	h.w.cfg.Stager = cachedStager{keys: []string{"files/new"}}
+	h.prober.sample.Disk = []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true, FreeBytes: 43 << 30}}
+	h.w.observe(h.ctx, false)
+	if c := h.w.checkin(); len(c.Ready)+len(c.Cached) != 0 || c.Sample.Disk[0].FreeBytes != 50<<30 {
+		t.Fatal("publication credited against free bytes from before the build")
+	}
+	h.w.observe(h.ctx, true)
+	if c := h.w.checkin(); !slices.Contains(c.Ready, "build") || !slices.Contains(c.Cached, "files/new") || c.Sample.Disk[0].FreeBytes != 43<<30 {
+		t.Fatal("published inventory missing from next full disk sample")
+	}
+}

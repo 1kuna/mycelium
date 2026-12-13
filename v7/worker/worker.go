@@ -149,6 +149,8 @@ type worker struct {
 	wheelViewsChecked bool
 	wheelViewFailed   time.Time // when the last proof failed; retried at most once per check-in period
 	sample            contract.Sample
+	diskReady         []string
+	diskCached        []string
 	diskNeed          map[string]uint64 // accepted check-in: volume -> bytes needed above the floor
 	retiredCaches     []contract.RetiredCache
 	darwinRepair      contract.DarwinRepair
@@ -987,6 +989,8 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	}
 	w.mu.Lock()
 	idle, generation := len(w.attempts) == 0, w.owners.generation
+	inv, retain := w.inventory, !w.noRetainedData
+	var ready, cached []string
 	probeGeneration, paired := w.probeGeneration, w.unpaired == 0
 	var procs []contract.Process
 	var steps map[contract.AttemptRef]contract.AttemptRef
@@ -1021,6 +1025,9 @@ func (w *worker) observe(ctx context.Context, full bool) {
 				w.requestSample()
 			}
 		}
+		if full && (w.cfg.Cluster == "" || !s.MemoryStale) {
+			w.diskReady, w.diskCached = ready, cached
+		}
 		w.applyLocked(s, full, idle && generation == w.owners.generation)
 	}
 	if !full {
@@ -1049,6 +1056,11 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		return
 	}
 	if s.HasVolumeLedger() {
+		// Only credit content published before this free-space reading.
+		// Inventory and receipts advance together on a full sample.
+		if retain {
+			ready, cached = w.cfg.Envs.Ready(inv), w.cfg.Stager.Cached()
+		}
 		s.Disk = files.SampleWrites(w.cfg.Sweeper, s.Disk)
 		s.DiskAt = w.clock.Now()
 		s.DiskStale = s.DiskStale || slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool { return v.WritesUnpaired })
@@ -1226,10 +1238,10 @@ func (w *worker) wheelImagesReadyLocked() bool {
 
 func (w *worker) checkin() contract.Checkin {
 	w.mu.Lock()
-	inv, retain := w.inventory, !w.noRetainedData
+	inv, retain, pairedDisk := w.inventory, !w.noRetainedData, w.sample.HasVolumeLedger()
 	w.mu.Unlock()
 	var ready, cached []string
-	if retain {
+	if retain && !pairedDisk {
 		ready, cached = w.cfg.Envs.Ready(inv), w.cfg.Stager.Cached()
 	}
 	var buildStaging map[string]uint64
@@ -1251,6 +1263,9 @@ func (w *worker) checkin() contract.Checkin {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if retain && w.sample.HasVolumeLedger() {
+		ready, cached = w.diskReady, w.diskCached
+	}
 	if w.inventory.DarwinJobSlots != inv.DarwinJobSlots {
 		w.inventory.DarwinJobSlots, w.sentInv = inv.DarwinJobSlots, false
 	}

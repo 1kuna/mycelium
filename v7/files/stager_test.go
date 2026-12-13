@@ -10,7 +10,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -536,8 +535,19 @@ func TestStageModelSnapshotFromTheHub(t *testing.T) {
 	}
 }
 
-// Crash in the extraction reservation with the verified archive and the
-// first extracted file both present. Process exit skips all deferred cleanup.
+// Crash at the extractor's cancellation point between real entries.
+type crashAfterFile struct {
+	context.Context
+	pattern string
+}
+
+func (c crashAfterFile) Err() error {
+	if names, _ := filepath.Glob(c.pattern); len(names) == 1 {
+		os.Exit(73)
+	}
+	return c.Context.Err()
+}
+
 func TestCrashDuringExtraction(t *testing.T) {
 	root := os.Getenv("MYCE_TEST_EXTRACT_CRASH_ROOT")
 	child := root != ""
@@ -568,19 +578,11 @@ func TestCrashDuringExtraction(t *testing.T) {
 	}
 	sw := NewSweeper().(*sweeper)
 	sw.disk = func(string) (uint64, uint64, error) { return 48 * gib, 1000 * gib, nil }
-	var sweep contract.Sweeper = sw
+	ctx := t.Context()
 	if child {
-		sweep = observingSweep{sw, func() {
-			if names := archives(); len(names) == 1 {
-				archive := names[0]
-				if err := untarFile(archive, strings.TrimSuffix(archive, ".archive"), true, 1); !errors.Is(err, errArchiveSize) {
-					t.Fatalf("partial extraction: %v", err)
-				}
-				os.Exit(73)
-			}
-		}}
+		ctx = crashAfterFile{ctx, filepath.Join(cache, "tmp", "tree-*", "data", "data", "*.txt")}
 	}
-	stage := NewStager(cache, root, nil, sweep)
+	stage := NewStager(cache, root, nil, sw)
 	if !child {
 		names := archives()
 		if len(names) != 1 {
@@ -594,7 +596,7 @@ func TestCrashDuringExtraction(t *testing.T) {
 			t.Fatalf("recovery did not settle staging: %v", err)
 		}
 	}
-	got, err := stage.Stage(t.Context(), contract.Launch{SharedInputs: map[string]contract.SharedInput{"corpus": in}}, filepath.Join(root, "work"))
+	got, err := stage.Stage(ctx, contract.Launch{SharedInputs: map[string]contract.SharedInput{"corpus": in}}, filepath.Join(root, "work"))
 	if err != nil || child {
 		t.Fatalf("stage: %v", err)
 	}
