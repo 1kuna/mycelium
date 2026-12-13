@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 
 	"mycelium/v7/contract"
@@ -167,7 +168,11 @@ func available(bases []*trialBase) []*trialBase {
 	return live
 }
 
-func (t *StorageTrial) open(key string) (*os.File, error) {
+func trialName(key string) string {
+	return strings.Replace(key, "prefix/", "upload-", 1)
+}
+
+func (t *StorageTrial) open(key string) (*trialRead, error) {
 	t.mu.Lock()
 	obj, ok := t.objects[key]
 	epoch := t.epoch
@@ -180,7 +185,7 @@ func (t *StorageTrial) open(key string) (*os.File, error) {
 		if epoch.Err() != nil {
 			return nil, unavailable()
 		}
-		f, err := b.read(obj.ref)
+		f, err := b.read(trialName(key), obj.ref)
 		if err == nil {
 			t.mu.Lock()
 			current := epoch.Err() == nil && t.objects[key].ref == obj.ref
@@ -213,14 +218,14 @@ func (t *StorageTrial) backfill() error {
 		t.mu.Lock()
 		ref := t.objects[key].ref
 		t.mu.Unlock()
-		if err := errors.Join(t.copy(key, f, ref), f.Close()); err != nil {
+		if err := errors.Join(t.copy(key, f, ref, ref.SizeBytes), f.Close()); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (t *StorageTrial) publish(key, path string, ref contract.FileRef) error {
+func (t *StorageTrial) publish(key, path string, ref contract.FileRef, offset int64) error {
 	t.writers.Lock()
 	defer t.writers.Unlock()
 	f, err := os.Open(path)
@@ -228,24 +233,42 @@ func (t *StorageTrial) publish(key, path string, ref contract.FileRef) error {
 		return err
 	}
 	defer f.Close()
-	return t.copy(key, f, ref)
+	return t.copy(key, f, ref, offset)
 }
 
 func (t *StorageTrial) forget(key string) {
 	t.writers.Lock()
 	defer t.writers.Unlock()
 	t.mu.Lock()
+	epoch, live := t.epoch, available(t.bases)
 	delete(t.objects, key)
 	t.revision++
 	t.mu.Unlock()
+	removeTrialCopies(epoch, live, key)
+}
+
+func removeTrialCopies(epoch context.Context, live []*trialBase, key string) {
+	for _, b := range live {
+		if epoch.Err() == nil && b.check(0) == nil {
+			_ = b.root.Remove(trialName(key))
+		}
+	}
 }
 
 // The caller holds writers. Snapshot routes before disk I/O and fence
 // every chunk and the final publication against Off and role changes.
-func (t *StorageTrial) copy(key string, f *os.File, ref contract.FileRef) error {
+func (t *StorageTrial) copy(key string, f io.ReaderAt, ref contract.FileRef, offset int64) error {
+	upload, partial := strings.CutPrefix(key, "prefix/")
+	if !validSHA(upload) || !partial && key != ref.SHA256 {
+		return ErrIntegrity
+	}
 	t.mu.Lock()
 	epoch, required, live := t.epoch, t.required, available(t.bases)
+	previous := t.objects["prefix/"+upload]
 	t.mu.Unlock()
+	if len(live) < required {
+		return unavailable()
+	}
 	var copies []*trialBase
 	for _, b := range live {
 		if epoch.Err() != nil {
@@ -254,9 +277,30 @@ func (t *StorageTrial) copy(key string, f *os.File, ref contract.FileRef) error 
 		if len(copies) > 0 && !b.independent(copies[0].baseRoute) {
 			continue
 		}
-		reader := io.NewSectionReader(f, 0, ref.SizeBytes)
-		if err := b.copy(epoch, reader, ref, t.budget); err != nil {
-			continue
+		hasPrefix := slices.Contains(previous.copies, b)
+		if partial {
+			var start int64
+			if hasPrefix {
+				start = min(previous.ref.SizeBytes, offset)
+			}
+			if err := b.appendPrefix(epoch, trialName(key), f, start, ref, t.budget); err != nil {
+				continue
+			}
+		} else {
+			// Promote the complete prefix without copying it. A retry may
+			// find the link already present. copy reopens and verifies it.
+			if hasPrefix && previous.ref == ref {
+				if err := b.check(0); err != nil {
+					continue
+				}
+				if err := b.root.Link(trialName("prefix/"+key), key); err != nil && !errors.Is(err, os.ErrExist) {
+					continue
+				}
+			}
+			reader := io.NewSectionReader(f, 0, ref.SizeBytes)
+			if err := b.copy(epoch, reader, ref, t.budget); err != nil {
+				continue
+			}
 		}
 		copies = append(copies, b)
 		if len(copies) == required {
@@ -264,14 +308,18 @@ func (t *StorageTrial) copy(key string, f *os.File, ref contract.FileRef) error 
 		}
 	}
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	if epoch.Err() != nil || len(copies) != required {
+		t.mu.Unlock()
 		return unavailable()
 	}
 	t.objects[key] = trialObject{ref, copies}
 	t.revision++
-	if key == ref.SHA256 {
+	if !partial {
 		delete(t.objects, "prefix/"+key)
+	}
+	t.mu.Unlock()
+	if !partial && len(previous.copies) > 0 {
+		removeTrialCopies(epoch, live, "prefix/"+key)
 	}
 	return nil
 }
@@ -297,7 +345,7 @@ func (t *StorageTrial) AdmitLearner(host string, trusted bool, reserve uint64, f
 	t.mu.Lock()
 	objects, rev := maps.Clone(t.objects), t.revision
 	t.mu.Unlock()
-	for _, obj := range objects {
+	for key, obj := range objects {
 		for _, base := range obj.copies {
 			t.mu.Lock()
 			on := base.online && epoch.Err() == nil
@@ -305,7 +353,7 @@ func (t *StorageTrial) AdmitLearner(host string, trusted bool, reserve uint64, f
 			if !on {
 				return unavailable()
 			}
-			f, err := base.read(obj.ref)
+			f, err := base.read(trialName(key), obj.ref)
 			if err != nil {
 				return err
 			}

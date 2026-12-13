@@ -94,6 +94,72 @@ func TestUploadCutAtHalfResumesFromServerOffset(t *testing.T) {
 	}
 }
 
+func TestStorageUploadPeakBytes(t *testing.T) {
+	trial, err := NewStorageTrial(t.TempDir(), "three", []string{"first", "second", "third"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer trial.Close()
+	trial.budget = nil
+	q := newQueueSide(t, WithStorageTrial(trial))
+	const chunk = 128 << 10
+	data := pattern(4 * chunk)
+	ref := refOf(data)
+	if res := create(t, q, ref); res.StatusCode != http.StatusCreated {
+		t.Fatal(res.Status)
+	}
+	baseline := make(map[*trialBase]uint64)
+	peak := make(map[*trialBase]uint64)
+	first := make(map[*trialBase]os.FileInfo)
+	for _, b := range trial.bases {
+		baseline[b] = treeBytes(b.root.Name())
+	}
+	for offset := 0; offset < len(data); offset += chunk {
+		res := rawRequest(t, q, http.MethodPatch, uploadsPath+ref.SHA256, data[offset:offset+chunk], map[string]string{
+			"Tus-Resumable": tusVersion, "Upload-Offset": strconv.Itoa(offset), "Content-Type": tusContent,
+		})
+		if res.StatusCode != http.StatusNoContent || res.Header.Get("Upload-Offset") != strconv.Itoa(offset+chunk) {
+			t.Fatalf("PATCH at %d: %s %v", offset, res.Status, res.Header)
+		}
+		for i, b := range trial.bases {
+			used := treeBytes(b.root.Name()) - baseline[b]
+			peak[b] = max(peak[b], used)
+			if i >= trial.required {
+				continue
+			}
+			if used != uint64(offset+chunk) {
+				t.Fatalf("%s kept %d bytes for %d accepted bytes", b.host, used, offset+chunk)
+			}
+			// The same file must grow through the PATCHes and become the
+			// final blob. Sampling after each reply alone misses a temporary copy.
+			name := trialName("prefix/" + ref.SHA256)
+			if offset+chunk == len(data) {
+				name = ref.SHA256
+			}
+			info, err := b.root.Stat(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if offset == 0 {
+				first[b] = info
+			} else if !os.SameFile(first[b], info) {
+				t.Fatalf("%s copied the accumulated prefix at %d", b.host, offset)
+			}
+		}
+	}
+	for i, b := range trial.bases {
+		t.Logf("%s peak %d bytes", b.host, peak[b])
+		want := uint64(0)
+		if i < trial.required {
+			want = uint64(len(data))
+		}
+		if peak[b] != want {
+			t.Errorf("%s peak %d bytes, want %d", b.host, peak[b], want)
+		}
+	}
+	readBlob(t, q.store, ref, string(data))
+}
+
 // rivalTransport lets another sender of the same bytes finish the upload
 // just before this sender's first PATCH, which then finds no session.
 type rivalTransport struct {

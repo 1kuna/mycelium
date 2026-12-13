@@ -170,11 +170,12 @@ func (s *Store) openLocal(sha string, size int64) (*os.File, os.FileInfo, bool, 
 	lock.Lock()
 	defer lock.Unlock()
 	if s.trial != nil {
-		f, err := s.trial.open(sha)
-		if err != nil || f == nil {
+		blob, err := s.trial.open(sha)
+		if err != nil || blob == nil {
 			gone, statErr := exists(s.gonePath(sha))
 			return nil, nil, gone, errors.Join(err, statErr)
 		}
+		f := blob.file
 		info, err := f.Stat()
 		if err != nil || size >= 0 && info.Size() != size {
 			f.Close()
@@ -340,7 +341,7 @@ func (s *Store) placeLocked(ref contract.FileRef, path string) error {
 	lock.Lock()
 	defer lock.Unlock()
 	if s.trial != nil {
-		if err := s.trial.publish(sha, path, ref); err != nil {
+		if err := s.trial.publish(sha, path, ref, 0); err != nil {
 			return err
 		}
 		return errors.Join(unlink(s.gonePath(sha)), unlink(path))
@@ -656,7 +657,7 @@ func (s *Store) appendUpload(st uploadState, body io.Reader) (uploadState, error
 		// A lost final PATCH reply can expose even the complete offset
 		// through HEAD before finishUpload publishes the blob.
 		if s.trial != nil && offset > st.Offset {
-			if err := s.trial.publish("prefix/"+st.SHA256, s.uploadPath(st.SHA256), prefixRef(h.Sum(nil), offset)); err != nil {
+			if err := s.trial.publish("prefix/"+st.SHA256, s.uploadPath(st.SHA256), prefixRef(h.Sum(nil), offset), st.Offset); err != nil {
 				return err
 			}
 		}

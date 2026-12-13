@@ -181,20 +181,78 @@ func (b *baseRoot) copy(ctx context.Context, src io.Reader, ref contract.FileRef
 	return errors.Join(syncDirectory(b.root, "."), b.check(0))
 }
 
-func (b *baseRoot) read(ref contract.FileRef) (*os.File, error) {
+// Progress has a private name per upload. Only the committed prefix is
+// authoritative: a failed multi-base write can leave an unacknowledged tail.
+func (b *baseRoot) appendPrefix(ctx context.Context, name string, src io.ReaderAt, offset int64, ref contract.FileRef, budget *NASCopyBudget) error {
+	if !validRef(ref) || offset < 0 || offset > ref.SizeBytes {
+		return ErrIntegrity
+	}
+	if err := b.check(uint64(ref.SizeBytes-offset) + 4096); err != nil {
+		return err
+	}
+	flags := os.O_WRONLY
+	var size int64
+	if offset == 0 {
+		// A new session can reuse a digest after expiry or failed publication.
+		if err := b.root.Remove(name); err != nil && !missing(err) {
+			return err
+		}
+		flags |= os.O_CREATE | os.O_EXCL
+	} else {
+		info, err := b.root.Lstat(name)
+		if err != nil || !info.Mode().IsRegular() || info.Size() < offset {
+			return ErrIntegrity
+		}
+		size = info.Size()
+	}
+	if size != offset || offset < ref.SizeBytes {
+		f, err := b.root.OpenFile(name, flags, 0600)
+		if err != nil {
+			return err
+		}
+		if err := f.Truncate(offset); err != nil {
+			f.Close()
+			return err
+		}
+		suffix := io.NewSectionReader(src, offset, ref.SizeBytes-offset)
+		_, err = io.Copy(io.NewOffsetWriter(f, offset), budget.reader(ctx, suffix))
+		if err := errors.Join(err, f.Sync(), f.Close()); err != nil {
+			return err
+		}
+	}
+	if err := verifyColdFile(ctx, b.root, name, ref, b.mount != ""); err != nil {
+		return err
+	}
+	return errors.Join(syncDirectory(b.root, "."), b.check(0))
+}
+
+// A reader of a committed prefix must never see a later, failed PATCH.
+type trialRead struct {
+	*io.SectionReader
+	file *os.File
+}
+
+func (r *trialRead) Close() error { return r.file.Close() }
+
+func (b *baseRoot) read(name string, ref contract.FileRef) (*trialRead, error) {
 	if err := b.check(0); err != nil {
 		return nil, err
 	}
-	f, err := b.root.Open(ref.SHA256)
+	f, err := b.root.Open(name)
 	if err != nil {
 		return nil, err
 	}
-	got, err := hashReader(f)
+	data := io.NewSectionReader(f, 0, ref.SizeBytes)
+	var verify io.ReaderAt = data
+	if name == ref.SHA256 {
+		verify = f // immutable blobs must also have the exact length
+	}
+	got, err := hashReader(verify)
 	if err != nil || got != ref {
 		f.Close()
 		return nil, ErrIntegrity
 	}
-	return f, nil
+	return &trialRead{data, f}, nil
 }
 
 func prefixRef(sum []byte, offset int64) contract.FileRef {

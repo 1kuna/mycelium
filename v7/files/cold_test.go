@@ -860,6 +860,38 @@ func TestStorageBackfill(t *testing.T) {
 		t.Fatal(err)
 	}
 	peer := trial.bases[1].root
+	// Let one append reach disk before the second base fails. A retry
+	// must replace the unacknowledged tail, even with different bytes.
+	progress := trialName("prefix/" + upload.SHA256)
+	if err := peer.Rename(progress, "disconnected"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.appendUpload(st, bytesReader(" rejected")); err == nil {
+		t.Fatal("accepted an append without the second prefix")
+	}
+	if err := peer.Rename("disconnected", progress); err != nil {
+		t.Fatal(err)
+	}
+	if head, err := store.uploadOffset(upload.SHA256); err != nil || head.Offset != 6 {
+		t.Fatalf("partial write advanced HEAD: %+v %v", head, err)
+	}
+	prefix, err = trial.open("prefix/" + upload.SHA256)
+	if err != nil || prefix == nil {
+		t.Fatalf("lost accepted prefix: %v", err)
+	}
+	got, err = io.ReadAll(prefix)
+	prefix.Close()
+	if err != nil || string(got) != "prefix" {
+		t.Fatalf("uncommitted tail visible: %q %v", got, err)
+	}
+	st, err = store.appendUpload(st, bytesReader(" and rest"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.finishUpload(st); err != nil {
+		t.Fatal(err)
+	}
+	readBlob(t, store, upload, "prefix and rest")
 	if err := peer.Rename(ref.SHA256, "detached"); err != nil {
 		t.Fatal(err)
 	}

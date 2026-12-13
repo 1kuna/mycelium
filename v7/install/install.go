@@ -156,7 +156,6 @@ type Setup struct {
 	Node       contract.NodeConfig
 	Token, Pin string
 	Identity   string // queue: the previous install's joining identity, carried over so existing pins keep matching
-	Manual     bool   // app-managed worker: load its service without starting it
 	priorSlice string // the installed worker's cgroup, even if this install changes it
 }
 
@@ -296,6 +295,7 @@ type previous struct {
 	DB          string   `json:"db"`
 	StateDir    string   `json:"state_dir"` // r6.77 only
 	Personal    bool     `json:"personal"`
+	PersonalApp bool     `json:"personal_app"`
 	Path        string   `json:"path"`         // the service PATH, r6.77's included
 	HealthHook  string   `json:"health_hook"`  // v7; r6.77's comes from its unit's drop-ins (dropInEnv)
 	NotifyAllow []string `json:"notify_allow"` // v7; r6.77's comes from its unit's drop-ins (dropInEnv)
@@ -573,12 +573,17 @@ func Plan(l Layout, n contract.NodeConfig) (Setup, error) {
 	n.StateRoot = l.State()
 	n.Host = cmpOr(prev.Host, n.Host)
 	if l.Role == "worker" && !prev.legacy {
+		// The app registers a machine while Off, before its first job.
+		// A reinstall must keep that enrollment and leave startup to the owner.
+		if prev.PersonalApp {
+			n.PersonalApp, n.Personal = true, true
+		}
 		held, err := worker.HasCustodyLedger(n.StateRoot)
 		if err != nil {
 			return Setup{}, fmt.Errorf("inspect worker custody ledger: %w", err)
 		}
 		switch {
-		case !held:
+		case !held && !prev.PersonalApp:
 			host, _ := os.Hostname()
 			n.Host = cmpOr(host, "worker") + "-" + strings.ToLower(rand.Text()[:16])
 		case n.Host == "":
@@ -778,7 +783,7 @@ func (s Setup) start(ctx context.Context) error {
 	}
 	unit := filepath.Base(s.Unit())
 	if s.OS == "linux" {
-		if s.Manual {
+		if s.Node.PersonalApp {
 			return Service(ctx, "systemctl", "--user", "daemon-reload")
 		}
 		activate := []string{"restart", "--no-block", unit}
@@ -797,7 +802,7 @@ func (s Setup) start(ctx context.Context) error {
 	if err := Service(ctx, "launchctl", "bootstrap", domain, s.Unit()); err != nil {
 		return err
 	}
-	if s.Manual {
+	if s.Node.PersonalApp {
 		return nil
 	}
 	return Service(ctx, "launchctl", "kickstart", domain+"/local.mycelium."+s.Role) // a personal agent has no RunAtLoad

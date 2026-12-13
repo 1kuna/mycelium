@@ -119,6 +119,61 @@ func TestInstallIntoRoot(t *testing.T) {
 	}
 }
 
+func TestInstallStorageRoleKeepsAppWorkerOff(t *testing.T) {
+	noService(t)
+	t.Setenv(contract.EnvToken, "")
+	t.Setenv(contract.EnvQueue, "")
+	root := t.TempDir()
+	l, err := localLayout(root, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := filepath.Join(t.TempDir(), "data")
+	if l.OS == "darwin" {
+		if err := linkPersonalData(l, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	app, err := Plan(l, contract.NodeConfig{Roles: []string{"worker"}, Role: "node", Personal: true, PersonalApp: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.Authorize("http://queue.example:7331", fleetToken, "")
+	if err := app.Apply(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFile(filepath.Join(l.base(), "personal-enrolled"), []byte("joined\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	if Main([]string{"install", "worker", "--root", root, "--storage-role", contract.NoRetainedData}, io.Discard, &stderr) != 0 {
+		t.Fatal(stderr.String())
+	}
+	cfg, err := client.ReadInstalled(l.Config())
+	if err != nil || !cfg.PersonalApp || !cfg.Personal || cfg.Host != app.Node.Host || cfg.StorageRole != contract.NoRetainedData {
+		t.Fatalf("lost app enrollment or storage role: %+v %v", cfg, err)
+	}
+	if l.OS == "darwin" {
+		if err := personalCmd(t.Context(), []string{"move", "--root", root, "--data", data}, nil, io.Discard); err != nil {
+			t.Fatalf("app can no longer manage its data: %v", err)
+		}
+	}
+	// Exercise activation without a root override against a fake launchd.
+	mac := Setup{Layout: Layout{OS: "darwin", Role: "worker", Home: t.TempDir()}, Node: cfg}
+	if unit := mac.UnitText(); strings.Contains(unit, "RunAtLoad") || strings.Contains(unit, "SuccessfulExit") {
+		t.Fatalf("Off worker would start at load: %s", unit)
+	}
+	Service = func(_ context.Context, name string, args ...string) error {
+		if name != "launchctl" || args[0] != "bootout" && args[0] != "bootstrap" {
+			t.Fatalf("unexpected service activation: %s %v", name, args)
+		}
+		return nil
+	}
+	if err := mac.start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func publisherKeys(t *testing.T) (ed25519.PublicKey, string) {
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	der, _ := x509.MarshalPKCS8PrivateKey(priv)

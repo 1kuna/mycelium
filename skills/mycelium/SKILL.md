@@ -32,7 +32,7 @@ In a fresh project, create the adapter with `myce init --entry report --output r
 
 Rehearse storage with `myce dev --workers 3 --storage three -- sh`. Use `single` with one worker or `nas` or `part-time` with five. Domains are simulated on temporary local disk. **One copy · no failover** means losing that base loses access to the files.
 
-Storage discovery excludes interactive workers and hosts with a shared profile from bases and fleet caches. Operators can select the same role on any worker with `myce install worker --storage-role no-retained-data`. This release applies the role to discovery only. Attempt cleanup and disk admission follow the existing worker policy.
+Storage discovery excludes interactive workers and hosts with a shared profile from bases and fleet caches. On Linux and macOS, operators can select the same role on a stopped worker with `myce install worker --storage-role no-retained-data`. Windows personal workers use the app's On/Off switch and have no storage role command. This release applies the role to discovery only. Attempt cleanup and disk admission follow the existing worker policy.
 
 Submit independent `pieces` together and chain dependent stages with `after`. Reserve `--class interactive` for live services. [Examples](references/quickstart.md) · [Inputs, keys, environments, isolation and pieces](references/submit.md) · [Classes](references/waiting.md#classes-and-preemption)
 
