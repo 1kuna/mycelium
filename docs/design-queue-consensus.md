@@ -693,6 +693,12 @@ counts only for pieces still using it. Custody updates handles and
 counts without walking manifests or other jobs. Heartbeats and
 unrelated writes leave the demand version stable.
 
+During seed conversion identify shared ranges before writing their
+derived pages. Accumulate a bounded page and write it once. Rewriting
+every growing prefix leaves temporary objects on disk even when the
+final bytes are interned. Preserve the original rows for seal verification
+and charge peak scratch space as well as the published index.
+
 **Semantics.** Share the [standalone rules](../v7/core/plan.go) for two
 columns per nonempty cache key, ordered by key bytes.
 
@@ -1235,7 +1241,9 @@ fixtures. Never mix row batches and commands in one Raft history.
    Mix dependencies, sidecars, pause, stop, completion, replacement
    registrations without grants and production use just before, at and
    after expiry. Size migration fixtures for expanded source rows,
-   indexes and snapshots. Require the 128- and 256-piece seeds to pass.
+   indexes and snapshots. Measure peak disk through conversion and
+   reopen 128- and 256-piece seeds with 4,096 shared files. Require one
+   derived copy plus piece references and overlays.
    Interrupt build and fetch at page boundaries, corrupt or reorder
    pages, restart, elect, compact and race a sweep with a new version.
    Prove protection until reconfirmed and eventual eviction after catch-up.
