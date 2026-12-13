@@ -212,7 +212,9 @@ func readCheckpoint(tx *sql.Tx, b Binding) (checkpoint, error) {
 // projections and snapshots need no schema upgrade.
 func (s *Store) startStep(tx *sql.Tx, b Binding) (checkpoint, error) {
 	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS private_work(
-		command BLOB PRIMARY KEY, gen INTEGER UNIQUE, base INTEGER NOT NULL, state BLOB NOT NULL, building INTEGER NOT NULL)`); err != nil {
+		command BLOB PRIMARY KEY, gen INTEGER UNIQUE, base INTEGER NOT NULL, state BLOB NOT NULL, building INTEGER NOT NULL);
+ CREATE TRIGGER IF NOT EXISTS resolve_covered AFTER UPDATE OF gen ON active
+ BEGIN DELETE FROM private_work WHERE base=old.gen; END`); err != nil {
 		return checkpoint{}, err
 	}
 	c, err := readCheckpoint(tx, b)

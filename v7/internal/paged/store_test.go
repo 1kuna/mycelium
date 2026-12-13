@@ -653,6 +653,22 @@ func TestPagedPrivateStep(t *testing.T) {
 		t.Fatal("damaged private state became visible")
 	}
 }
+func TestBarrierResolvesInterruptedPreparation(t *testing.T) {
+	ctx := t.Context()
+	s := open(t, t.TempDir())
+	update(t, s, func(*Batch) error { return nil })
+	binding := Binding{Base: s.Current(), Next: Position{2, 2, 2}, Command: sha256.Sum256([]byte("unfinished"))}
+	if _, done, err := s.Step(ctx, binding, 0, func(*Batch, *Cursor) (bool, error) { return true, nil }); err != nil || done {
+		t.Fatalf("initial step %v %v", done, err)
+	}
+	if err := s.Update(ctx, binding.Base, Position{2, 3, 1}, func(*Batch) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if scalar(t, s, "SELECT count(*) FROM private_work") != 0 {
+		t.Fatal("barrier retained interrupted preparation")
+	}
+}
+
 func TestConfirmedRecovery(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
