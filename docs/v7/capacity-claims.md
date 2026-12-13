@@ -148,11 +148,16 @@ There is no wall-clock bound from readiness with unbounded holders.
 For #3238 persist the ordered named turns and queue-clock expiry before
 lender drain. Apply the same fit and release rules. Expiry drops unused
 claims and automatically resumes the lender even if nobody started.
-Running grants retain their charges. Idle release belongs to #3249.
-Request a conditional drain when it would make a route viable. The gateway
+Running grants retain their charges.
+
+Idle release belongs to #3249. Request an early voluntary drain only
+when the ready head has no other fitting route and memory is binding on
+the chosen machine. Check the same placement twice after accounting for
+one-shot releases. It must be short of memory with the model resident
+and fit with only the model's releasable memory credited. The gateway
 must atomically check idle, gate requests and suppress reload through
-handoff or expiry. A request winning the race keeps service. Respect
-ordinary interactive preemption rules and full stop grace.
+handoff or expiry. A request winning the race keeps service. Priority
+preemption follows its own existing rules, including full stop grace.
 
 ## One ledger through delivery
 
@@ -161,6 +166,8 @@ and exclusivity, and each disk volume. Preserve measured memory floors
 and credit materialized usage once. Snapshot under the queue lock, do
 bulk and remote I/O outside it, then validate generation and custody under
 lock before publishing.
+
+### Disk enforcement and worker settlement
 
 Disk available equals physical free minus floor minus remaining writes.
 Join worker and queue charges by operation ID. Deduplicate shared content
@@ -183,9 +190,15 @@ checks.
 
 * **Permanent holder.** Two cores, one resident service, a two-core head.
   Even after all one-shot exits only one core is available. Cycle smaller
-  jobs there indefinitely with zero fenced cores. Miss an accepted drain
-  deadline and restart. Assert the same behavior until real release,
-  then protect the turn before any refill.
+  jobs there indefinitely with zero fenced cores. Restart the queue.
+  Assert the same behavior until real release, then protect the turn
+  before any refill.
+* **Warm model.** A CPU-only waiter needs another core and has ample
+  memory. Even if unloading a recently idle model would free that core,
+  assert zero voluntary drain requests. Repeat with enough cores and a
+  binding memory deficit but a fitting peer. Then remove the peer and
+  race a request against idle drain. If drain wins but misses its
+  deadline, restart and verify the model stays charged until release.
 * **Staggered exits.** Two one-core commands A and B, neither with a
   deadline. The two-core head records both. A exits. A new one-core C
   fits now but would leave only one core after B exits. Reject C unless
@@ -200,30 +213,36 @@ checks.
   that job on the free core. Lend the first released core under a bounded
   finish, reverse weights while the turn retains precedence, then finish
   the second command. Recall and start alongside both other occupants.
-  Repeat with a four-core head. Hold nothing until the service accepts
-  drain or exits, then record the current commands and accumulate.
-  Race a request and a missed drain against that transition.
+  Repeat with a four-core head. Hold nothing until the service exits
+  through its normal lifecycle, then record the current commands and
+  accumulate.
 
 ## Independent slices
 
-1. **Ledger and delivery.** Start with the shared charge calculation and
-   planner/delivery parity on recorded snapshots. Add worker settlement
-   and floor enforcement before enabling it. Replay #3240 with partial
+1. **Shared accounting and delivery parity.** Under current MY-70, use
+   one charge calculation for placement and first delivery with existing
+   reports. Replay recorded snapshots through both paths. Assert identical
+   fit decisions and deficits for identical inputs, and defer delivery
+   when a newer sample or competing grant consumes the remaining room.
+2. **Disk enforcement and worker lifecycle.** Under current MY-70, add
+   worker write tracking through settlement and enforce volume floors
+   at placement, delivery and write time. Replay #3240 with partial
    downloads, extraction, warm reuse, competing grants, restart, peer
    reclamation, manifest growth and overruns. Cover all five #3032 cases:
    unrelated launches during qualification, stalled transfer releasing a
    waiting build, foreground work surviving optional timeout, withdrawn
    build cancellation through settlement, valid and corrupt recovery
    updates below the floor.
-2. **Claims with disjoint work.** Run the permanent, staggered and mixed
+3. **Claims with disjoint work.** Run the permanent, staggered and mixed
    traces without loans. Verify retry, cancellation, scratch protection,
    exact #3239 victim IDs and counts and successive large starts. Ship
    ordinary rank independently. Gate bypass ordering on approval.
-3. **Enforceable backfill.** Run the loan traces with a fake clock,
+4. **Enforceable backfill.** Run the loan traces with a fake clock,
    guarded jobs, early openings, restart and missed cleanup deadlines.
-4. **Timed loans.** Exercise ordered starts, expiry without a start,
+5. **Timed loans.** Exercise ordered starts, expiry without a start,
    lender return and restart through the CLI. Publish the workflow in
-   the embedded skill. With #3249 race idle drain against requests,
-   reload and production. Verify grace and exact settlement.
+   the embedded skill. With #3249 run the warm model trace and race
+   idle drain against requests, reload and production. Verify grace and
+   exact settlement.
 
 Gate rollout on MY-71 replay for approved rank, safety and utilization.
