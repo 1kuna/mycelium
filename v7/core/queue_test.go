@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/api"
@@ -305,6 +306,255 @@ func TestLateStandaloneWriteFailureDoesNotPublish(t *testing.T) {
 	if q.db.Seq() != base || q.storedJob(job.ID).CancelledAt != nil || notifications.Load() != 0 {
 		t.Fatal("failed standalone write committed or notified subscribers")
 	}
+}
+
+func TestCheckinDuringStandaloneCommit(t *testing.T) {
+	for _, rollback := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rollback=%t", rollback), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { checkinDuringCommit(t, rollback) })
+		})
+	}
+}
+
+func checkinDuringCommit(t *testing.T, rollback bool) {
+	e := newEnv(t)
+	j := e.submit(spec("run"))
+	ref := e.start("m1", "s1")
+	e.submit(spec("other"))
+	other := e.start("m3", "s3")
+	q := e.q
+	synctest.Wait()
+	base := q.db.Seq()
+	resume := make(chan struct{})
+	fault := errors.New("roll back staged cancellation")
+	var writeErr, registerErr, sweepErr error
+	go func() {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		writeErr = q.tx(func(w *txn) error {
+			q.cancel(w, w.job(j.ID), cancelRequested)
+			w.extra = append(w.extra, func(*store.Tx) error {
+				<-resume
+				if rollback {
+					return fault
+				}
+				return nil
+			})
+			return nil
+		})
+	}()
+	synctest.Wait()
+
+	// The sweep arrived first. Registration needs the next durable turn,
+	// but neither waiter should obstruct an unrelated worker's report.
+	var sweepSeq uint64
+	go func() {
+		sweepSeq, sweepErr = q.maintenance().Write(func(tx *store.Tx) error {
+			return tx.Put(store.Settings, "sweep", 1)
+		})
+	}()
+	synctest.Wait()
+	var registered contract.CheckinReply
+	go func() {
+		registered, registerErr = q.Checkin(e.ctx, contract.Checkin{Machine: "m2", Session: "s2", Inventory: &inventory})
+	}()
+	synctest.Wait()
+	e.clock.Advance(time.Second)
+	r := running(other)
+	r.ApplicationProgress = &contract.ProgressReport{Completed: 2, Total: 5, UpdatedAt: e.clock.Now()}
+	var beat contract.CheckinReply
+	var beatErr error
+	go func() {
+		beat, beatErr = q.Checkin(e.ctx, contract.Checkin{Machine: "m3", Session: "s3", Attempts: []contract.AttemptReport{r}})
+	}()
+	var affected contract.CheckinReply
+	var affectedErr error
+	go func() {
+		affected, affectedErr = q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Attempts: []contract.AttemptReport{running(ref)}})
+	}()
+	synctest.Wait()
+	if affected.Period != 0 {
+		t.Error("answered before cancellation settled")
+	}
+	if beatErr != nil || len(beat.Directives) != 0 || beat.Period != idlePeriod || registered.Period != 0 || sweepSeq != 0 {
+		t.Errorf("before commit: heartbeat %+v %v, registration %+v, sweep %d", beat, beatErr, registered, sweepSeq)
+	}
+	close(resume)
+	synctest.Wait()
+	if rollback && !errors.Is(writeErr, fault) || !rollback && writeErr != nil {
+		t.Fatalf("write: %v", writeErr)
+	}
+	if affectedErr != nil || affected.Period == 0 || (find(affected, contract.ActStop) != nil) == rollback {
+		t.Fatalf("report during cancellation: %+v %v", affected, affectedErr)
+	}
+	want := base + 2 // registration, then sweep
+	if !rollback {
+		want++
+	}
+	if registerErr != nil || registered.Period != busyPeriod || sweepErr != nil || sweepSeq != want {
+		t.Fatalf("registration %+v %v, sweep %d want %d: %v", registered, registerErr, sweepSeq, want, sweepErr)
+	}
+	progress := q.attempts[store.AttemptID(other)].App
+	if progress == nil || progress.Completed != 2 || !q.machines["m3"].lastSeen.Equal(e.clock.Now()) {
+		t.Fatal("writer overwrote heartbeat")
+	}
+	e.reopen()
+	if e.q.db.Seq() != want || e.q.machines["m2"] == nil || (find(e.checkin("m1", "s1", running(ref)), contract.ActStop) != nil) == rollback {
+		t.Fatal("restart disagrees with commit or published an extra change")
+	}
+}
+
+func TestCheckinDuringExpiryCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t)
+		j := e.submit(spec("run"))
+		ref := e.start("m1", "s1")
+		e.clock.Advance(machineLossGrace - time.Second)
+		e.checkin("m2", "s2")
+		e.clock.Advance(time.Second)
+		synctest.Wait()
+
+		// Stop the expiry after SQLite commit and before memory publication.
+		resume := make(chan struct{})
+		e.q.db.Subscribe(func(store.Commit) { <-resume })
+		var tickErr error
+		go func() { tickErr = e.q.Tick(e.ctx) }()
+		synctest.Wait()
+		r := running(ref)
+		r.LiveTree = true
+		var proof contract.CheckinReply
+		var proofErr error
+		go func() {
+			proof, proofErr = e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Attempts: []contract.AttemptReport{r}})
+		}()
+		synctest.Wait()
+		if proof.Period != 0 {
+			t.Error("accepted live proof against pre-expiry state")
+		}
+		close(resume)
+		synctest.Wait()
+		if tickErr != nil || proofErr != nil || proof.Period == 0 || len(proof.Stale) != 0 {
+			t.Fatalf("expiry: %v, proof: %+v %v", tickErr, proof, proofErr)
+		}
+		e.tick()
+		offer := find(e.checkin("m2", "s2"), contract.ActStart)
+		again := e.checkin("m1", "s1", r)
+		if offer != nil || len(again.Stale) != 0 {
+			t.Fatalf("replacement offered: %v, original stale: %v", offer != nil, again.Stale)
+		}
+		e.reopen()
+		if job := e.job(j.ID); job.Attempt != ref.Attempt || job.State != contract.StateRunning || job.Losses != 0 {
+			t.Fatalf("after restart: attempt %d, state %s, losses %d", job.Attempt, job.State, job.Losses)
+		}
+	})
+}
+
+func TestCheckinAcknowledgementsDuringCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t)
+		s := spec("private")
+		s.WorkerData = contract.WorkerDataEphemeral
+		e.submit(s)
+		deleted := e.start("m1", "s1")
+		if err := e.complete("m1", "s1", deleted, true, contract.OutcomeAccepted, nil); err != nil {
+			t.Fatal(err)
+		}
+		j := e.submit(spec("cancel"))
+		released := e.start("m1", "s1")
+		if _, err := e.q.Cancel(e.ctx, j.ID); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		c := contract.Checkin{Machine: "m1", Session: "s1", Attempts: []contract.AttemptReport{
+			{Ref: released, Phase: contract.PhaseReleased, Started: true, StartedAt: &t0},
+			{Ref: deleted, Phase: contract.PhaseReleased, PrivateData: true,
+				Deletion: &contract.DeletionReceipt{Machine: "m1", Verified: true, At: t0,
+					Removed: []string{"attempt_tree", "custody_payload"}}},
+		}}
+		base := e.q.db.Seq()
+		next := make(chan struct{})
+		e.q.db.Subscribe(func(store.Commit) { <-next })
+		var writeErr, checkErr error
+		go func() { writeErr = e.q.SetSetting(e.ctx, "unrelated", []byte("1")) }()
+		synctest.Wait()
+		var reply contract.CheckinReply
+		go func() { reply, checkErr = e.q.Checkin(e.ctx, c) }()
+		synctest.Wait()
+		if reply.Period != 0 {
+			t.Error("acknowledged during unrelated write")
+		}
+		next <- struct{}{}
+		synctest.Wait()
+		if reply.Period != 0 {
+			t.Error("acknowledged before publishing custody")
+		}
+		close(next)
+		synctest.Wait()
+		if writeErr != nil || checkErr != nil || len(reply.Stale) != 0 ||
+			!slices.Equal(reply.ReleaseAcks, []contract.AttemptRef{released}) ||
+			!slices.Equal(reply.DeletionAcks, []contract.AttemptRef{deleted}) {
+			t.Fatalf("write: %v, check-in: %+v %v", writeErr, reply, checkErr)
+		}
+		// Lose the reply, restart, and present both receipts again.
+		e.reopen()
+		replay, err := e.q.Checkin(e.ctx, c)
+		if err != nil || len(replay.Stale) != 0 || !slices.Equal(replay.ReleaseAcks, reply.ReleaseAcks) ||
+			!slices.Equal(replay.DeletionAcks, reply.DeletionAcks) || e.q.db.Seq() != base+2 {
+			t.Fatalf("replay: %+v %v, writes: %d", replay, err, e.q.db.Seq()-base)
+		}
+	})
+}
+
+func TestCheckinWriterFairness(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t)
+		e.checkin("m1", "s")
+		e.checkin("m2", "s")
+		synctest.Wait()
+		// Keep both workers submitting inventory changes. Release one
+		// commit at a time so the other worker is always waiting.
+		next := make(chan struct{})
+		writes := 0
+		e.q.db.Subscribe(func(store.Commit) {
+			writes++
+			<-next
+		})
+		report := func(machine string) {
+			for i := range 32 {
+				inv := inventory
+				inv.Fingerprint = fmt.Sprint(i)
+				if _, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: machine, Session: "s", Inventory: &inv}); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}
+		go report("m1")
+		synctest.Wait()
+		go report("m2")
+		synctest.Wait()
+		var prune, sweep int
+		batch := func(at *int) {
+			_, err := e.q.maintenance().Write(func(*store.Tx) error {
+				*at = writes
+				return nil
+			})
+			if err != nil {
+				t.Error(err)
+			}
+		}
+		go batch(&prune)
+		synctest.Wait()
+		go batch(&sweep)
+		for range 64 {
+			synctest.Wait()
+			next <- struct{}{}
+		}
+		synctest.Wait()
+		if prune != 2 || sweep != 3 {
+			t.Fatalf("prune and sweep ran after %d and %d writes, want 2 and 3", prune, sweep)
+		}
+	})
 }
 
 func TestCancelRunningStaysPendingUntilExactRelease(t *testing.T) {

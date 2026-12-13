@@ -301,6 +301,7 @@ func (q *Queue) Leave(ctx context.Context, machine string, now bool) (bool, erro
 		// Forget the inventory only. Any surviving reservation still
 		// belongs to this ID and needs exact release if it ever returns.
 		err := q.tx(func(w *txn) error {
+			w.reportFence = machine
 			q.endBuildWaits(w, &q.machines[machine].rec)
 			w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Delete(store.Machines, machine) })
 			w.kick = true
