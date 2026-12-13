@@ -36,6 +36,20 @@ func TestPlanInvariantsOverGeneratedSnapshots(t *testing.T) {
 				t.Errorf("snapshot %d: idle slot %+v with expired wait %+v", i, slot, p.Reasons[slot.Job])
 			}
 		}
+		delivery := map[string]*Delivery{}
+		for _, st := range p.Starts {
+			if delivery[st.Machine] == nil {
+				for _, m := range s.Machines {
+					if m.ID == st.Machine {
+						delivery[m.ID] = NewDelivery(s.Now, s.Policy, m, s.Jobs)
+						break
+					}
+				}
+			}
+			if deficit, _ := delivery[st.Machine].Check(st); deficit != "" {
+				t.Fatalf("snapshot %d: delivery refused planned start %+v: %s", i, st, deficit)
+			}
+		}
 		starts, waits = starts+len(p.Starts), waits+len(p.Reasons)-len(p.Starts)
 		for _, st := range p.Stops {
 			causes[st.Cause]++

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -265,13 +266,12 @@ func (q *Queue) preparationRAM(w *txn, m *store.Machine, s contract.Sample) bool
 	if !m.MemoryStopAt.IsZero() && !s.At.After(m.MemoryStopAt) {
 		return false
 	}
-	var builder contract.AttemptRef
-	expected := map[contract.AttemptRef]map[string]uint64{builder: {"ram": 1}}
+	var running []contract.RunningAttempt
 	for id := range q.attempts {
 		a := w.attemptOr(id)
 		if a.Machine == m.ID && a.Live() {
-			expected[a.Ref] = a.Expected
+			running = append(running, q.attemptView(a))
 		}
 	}
-	return s.PoolsRoom(builder, expected, nil)
+	return plan.PreparationFits(s, running)
 }

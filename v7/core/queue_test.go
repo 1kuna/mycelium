@@ -1094,6 +1094,64 @@ func TestLostReplyResendsStartAndRefusedChargesNothing(t *testing.T) {
 	}
 }
 
+// Capture paired queue snapshots before the grant, then replay the same
+// reports through placement and the check-in that delivers it.
+func TestRecordedDelivery(t *testing.T) {
+	e := darwinEnv(t)
+	inv := inventory
+	inv.Kind.OS, inv.Kind.Arch = "darwin", "arm64"
+	inv.DarwinJobSlots = 2
+	e.submit(spec("first"))
+	e.submit(spec("second"))
+	var reports []contract.Checkin
+	for _, free := range []float64{0, 1, 2} {
+		reports = append(reports, contract.Checkin{Machine: "mac", Session: "s", Inventory: &inv, Sample: contract.Sample{
+			At: e.clock.Now(), FreeCPUs: free, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}},
+		}})
+	}
+	check := func(c contract.Checkin) []string {
+		t.Helper()
+		r, err := e.q.Checkin(e.ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, d := range r.Directives {
+			if d.Action == contract.ActStart {
+				ids = append(ids, d.Ref.Job)
+			}
+		}
+		return ids
+	}
+	var recorded []contract.Snapshot
+	func() {
+		// Keep the background pass from committing a grant between recordings.
+		e.q.planMu.Lock()
+		defer e.q.planMu.Unlock()
+		for _, c := range reports {
+			check(c)
+			e.q.mu.Lock()
+			recorded = append(recorded, e.q.snapshot())
+			e.q.mu.Unlock()
+		}
+	}()
+	e.tick()
+	quarantine := reports[2]
+	quarantine.Sample.DarwinJobsUnavailable = []contract.AttemptRef{{}, {}}
+	if got := check(quarantine); len(got) != 0 {
+		t.Fatalf("offered withheld account: %v", got)
+	}
+	for i, s := range recorded {
+		var want []string
+		for _, st := range plan.New().Plan(s).Starts {
+			want = append(want, st.Job)
+		}
+		if got := check(reports[i]); len(want) != i || !slices.Equal(got, want) {
+			t.Fatalf("snapshot %d: placement %v, delivery %v", i, want, got)
+		}
+	}
+}
+
 // The planner's whole-device decision travels with the attempt: the
 // worker's launch and the next pass's running attempt carry it, across a
 // reopen, so both apply contract.SharesDevice to the same fact. A launch the
@@ -1101,11 +1159,33 @@ func TestLostReplyResendsStartAndRefusedChargesNothing(t *testing.T) {
 // charged and the route's success is not lowered.
 func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 	e := newEnv(t)
-	e.planner.devices, e.planner.whole = []string{"fake:0"}, true
+	e.cfg.Planner = plan.New()
+	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+		return []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}, CPUCores: 1, Cards: 1, Exclusive: true, FirstRunDevice: 4 << 30, FirstRunHost: 1 << 30}}, nil
+	}
+	e.reopen()
+	inv := inventory
+	inv.Kind.Platforms = []string{"cpu", "cuda"}
+	inv.Kind.MemoryLayout = "discrete"
+	inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}}
+	check := func(free uint64) contract.CheckinReply {
+		t.Helper()
+		reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, Sample: contract.Sample{
+			At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}, {Name: "cuda:0", CapacityBytes: 8 << 30, FreeBytes: free}},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
 	j := e.submit(spec("x"))
-	e.checkin("m1", "s1")
+	check(7 << 30)
 	e.tick()
-	st := find(e.checkin("m1", "s1"), contract.ActStart)
+	e.reopen()
+	if got := find(check(3<<30), contract.ActStart); got != nil {
+		t.Fatalf("offered below the saved peak: %+v", got)
+	}
+	st := find(check(4<<30), contract.ActStart)
 	if st == nil || !st.Launch.WholeDevices || len(st.Launch.Devices) != 1 {
 		t.Fatalf("start %+v", st)
 	}

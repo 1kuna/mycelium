@@ -1,0 +1,83 @@
+package plan
+
+import (
+	"cmp"
+	"slices"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+// Delivery replays first offers in grant order on one fresh machine report.
+// Running includes existing offers (even lost replies), excluding only the
+// unsent grants being replayed. No placement search or displacement occurs.
+type Delivery struct {
+	p *pass
+	m *machine
+}
+
+func NewDelivery(now time.Time, policy contract.Policy, mv contract.MachineView, jobs []contract.JobView) *Delivery {
+	p := newPass(&contract.Snapshot{Now: now, Policy: policy, Machines: []contract.MachineView{mv}, Jobs: jobs})
+	return &Delivery{p, p.machines[0]}
+}
+
+// Check charges a still-outstanding grant even if its permit has to wait.
+// A later grant cannot spend that room again. Disk refusals retire the
+// unsent grant in the caller, so they leave no charge.
+func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
+	m, j := d.m, d.p.jobs[st.Job]
+	v := j.v.Variants[st.Variant].ForInventory(m.v.Inventory)
+	r := &route{m: m, j: j, v: &v, width: len(st.Devices), wholeDev: st.Whole,
+		jobSlot: m.usesDarwinJobSlot(j, &v), grant: &st}
+	r.sizeHost()
+	r.host, r.cores = clampBytes(st.Expected["ram"]), st.Cores
+	if m.block == nil && m.disk < r.scratch {
+		return diskDeficit, true
+	}
+	// Grants written before separate peaks were recorded still have
+	// their declared minimum, even though Expected holds the whole card.
+	if st.Whole && len(st.Devices) > 0 && len(st.WholePeaks) == 0 {
+		_, peak := v.DeclaredMemory(m.v.Inventory.KindFor(v.Target).MemoryLayout)
+		if need := max(peak, v.MinDeviceBytes); need > 0 {
+			r.card = clampBytes(1 + (need-1)/uint64(r.width))
+		}
+	}
+	lane, ok := m.v.Inventory.Lane(v.Target)
+	for _, dev := range m.devices {
+		if dev.off == "" && lane.DeviceFor(v, *dev.d, "") && slices.Contains(st.Devices, dev.d.ID) {
+			r.cands = append(r.cands, dev)
+		}
+	}
+	switch limit := d.p.limit(j); {
+	case m.block != nil:
+		deficit = cmp.Or(m.block.Detail, m.block.Code)
+	case !ok, lane.RAMPool != "" && st.Expected[lane.RAMPool] != st.Expected["ram"], lane.ExclusiveGPU && r.width > 0 && !st.Whole:
+		deficit = "execution lane changed"
+	case limit != "":
+		deficit = limit
+	default:
+		if _, ok := m.fit(r, nil); !ok {
+			deficit = short(r)
+		}
+	}
+	d.p.hold(r, st.Devices, &holder{})
+	return deficit, false
+}
+
+// Resends already own their room. Recheck their pool readings without
+// subtracting another copy of the grant or requiring a second free slot.
+func (d *Delivery) ResendFits(expected map[string]uint64, whole bool, devices []string) bool {
+	m := d.m
+	if m.startHeld || m.released || m.pools["ram"] == nil {
+		return false
+	}
+	for name := range expected {
+		pl := m.pools[name]
+		if pl == nil || pl.slack < 0 && !(whole && slices.Contains(devices, name)) {
+			return false
+		}
+	}
+	return true
+}
+
+const diskDeficit = "disk above the floor: the sweep frees rebuildable entries"
