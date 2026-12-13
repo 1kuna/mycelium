@@ -30,6 +30,11 @@ A sudden stop resumes from the last accepted generation.
 
 ## Ephemeral worker data
 
+Workers with `no-retained-data` apply private storage to every job, including
+resumable work. Each attempt stages its inputs and builds its environments
+locally. A worker holds the tree through exit and queue settlement, then
+removes it. The reuse rules below apply to workers that retain data.
+
 `advanced: {worker_data: ephemeral}` keeps a non-resumable job's staged
 source, inputs, models, outputs, scratch and logs in a private attempt folder
 that the worker deletes after the queue accepts the result. Workers with

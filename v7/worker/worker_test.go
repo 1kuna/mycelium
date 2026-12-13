@@ -2693,6 +2693,148 @@ func TestSweepRemovesOnlyReleasedLaunchCopies(t *testing.T) {
 	}
 }
 
+type interruptedCleanup struct {
+	*fakeRunner
+	entered chan struct{}
+}
+
+func (r interruptedCleanup) OverlayViewsIdle(string) error {
+	select {
+	case r.entered <- struct{}{}:
+	default:
+	}
+	return errors.New("cleanup interrupted")
+}
+
+func TestNoRetainedDataCrashDuringCleanup(t *testing.T) {
+	h := newHarness(t)
+	w := h.w
+	w.inventory.StorageRole = contract.NoRetainedData
+	sweep := files.NewSweeper()
+	cache := filepath.Join(h.root, "cache")
+	stager := files.NewStager(cache, "", h.xfer, sweep)
+	w.cfg.Sweeper, w.cfg.Stager = sweep, stager
+	interrupted := interruptedCleanup{h.runner, make(chan struct{}, 1)}
+	w.cfg.Runner = interrupted
+	envs := &unavailableViewEnvs{}
+	w.cfg.Envs = envs
+	ref := h.xfer.ref("input")
+	launch := start(ref1, func(l *contract.Launch) {
+		l.Inputs = contract.FileManifest{"file": ref}
+		l.Variant.Environment = &contract.EnvironmentRecipe{Key: "env", LockFile: "requirements.txt", PublicPackages: true}
+		l.RetainEnvironment, l.CacheOnly = true, true
+	})
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{launch},
+		PrepareKey: "env", Recipe: launch.Launch.Variant.Environment, Needed: map[string]string{"env": "production"}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	spec := h.runner.spec(0)
+	if c := w.checkin(); c.PublicEnvironments || c.Prewarm || len(c.Ready)+len(c.Cached) != 0 || len(envs.requests) != 1 {
+		t.Fatalf("cache or prewarm advertised: %+v, prepares: %d", c, len(envs.requests))
+	}
+	req := envs.requests[0]
+	if req.PrivateRoot != privateEnvironmentRoot(spec.Dirs) || !req.AttemptOnly || req.CacheOnly || req.ViewRoot != "" {
+		t.Fatalf("ordinary public packages escaped the attempt: %+v", req)
+	}
+	output := filepath.Join(spec.Dirs.Work, "output")
+	if err := os.WriteFile(output, []byte("pending"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check := func() {
+		t.Helper()
+		if err := sweep.Trim(h.ctx, cache, true); err != nil {
+			t.Fatal(err)
+		}
+		if len(stager.Cached()) != 0 {
+			t.Fatal("wrote a shared input")
+		}
+		for _, path := range []string{output, filepath.Join(spec.Dirs.Work, "file"), filepath.Join(spec.Dirs.Scratch, "inputs", contract.FileKey(ref))} {
+			if _, err := os.Stat(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	check()
+	h.api.setOffline(true)
+	h.runner.proc(0).exit(contract.Exit{})
+	h.until(h.phase(ref1, contract.PhaseExited), false)
+	check()
+	h.api.setOffline(false)
+	h.until(func() bool { _, ok := h.api.result(); return ok }, true)
+	select {
+	case <-interrupted.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("accepted attempt never entered cleanup")
+	}
+	h.stop()
+	w.wg.Wait()
+	recs, err := readRecords(h.root)
+	if err != nil || len(recs) != 1 || recs[0].Deletion == nil || recs[0].Deletion.Verified || recs[0].Result != nil {
+		t.Fatalf("interrupted deletion lost its journal: %+v, %v", recs, err)
+	}
+	h.boot()
+	h.until(h.phase(ref1, contract.PhaseReleased), false)
+	if _, err := os.Lstat(spec.Dirs.Root); !os.IsNotExist(err) {
+		t.Fatalf("tree after replay: %v", err)
+	}
+	if d := h.w.checkin().Attempts[0].Deletion; d == nil || !d.Verified || len(d.Retained) != 0 {
+		t.Fatalf("receipt %+v", d)
+	}
+}
+
+func TestNoRetainedDataUnadoptedExit(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{NoRetainedData: true, Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	root := h.runner.spec(0).Dirs.Root
+	h.restart()
+	h.cycle()
+	if !h.phase(ref1, contract.PhaseRecovering)() {
+		t.Fatal("missing exit proof")
+	}
+	h.api.setOffline(true)
+	h.runner.exited = func(c contract.Custody) bool { return c.Ref == ref1 }
+	h.until(h.phase(ref1, contract.PhaseExited), false)
+	if _, err := os.Stat(root); err != nil {
+		t.Fatal("exit alone released the result", err)
+	}
+	h.api.setOffline(false)
+	h.until(h.phase(ref1, contract.PhaseReleased), true)
+	if r, ok := h.api.result(); !ok || r.Cause == nil || r.Cause.Code != contract.CauseExitUnknown {
+		t.Fatalf("lost exit was not settled: %+v", r)
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatalf("settled tree remains: %v", err)
+	}
+}
+
+func TestNoRetainedDataQueueAbandonsGrant(t *testing.T) {
+	for _, refused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("refused=%t", refused), func(t *testing.T) {
+			h := newHarness(t)
+			h.api.custodyProofs = true
+			h.api.push(contract.CheckinReply{NoRetainedData: true, Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				if refused {
+					l.Workdir = "../invalid"
+				}
+			})}})
+			h.cycle()
+			phase := contract.PhaseRunning
+			if refused {
+				phase = contract.PhaseRefused
+			}
+			h.until(h.phase(ref1, phase), false)
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease, ResultAbandoned: !refused}}})
+			h.cycle()
+			h.until(h.gone(ref1), false)
+			if _, err := os.Stat(attemptDirs(h.root, "job-1-1").Root); !os.IsNotExist(err) {
+				t.Fatalf("abandoned grant: %v", err)
+			}
+		})
+	}
+}
+
 func TestStaleEphemeralAttemptPreservesUnacceptedOutput(t *testing.T) {
 	h := newHarness(t)
 	h.api.custodyProofs = true

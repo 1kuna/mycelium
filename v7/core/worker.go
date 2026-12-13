@@ -142,7 +142,7 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 		w.checkinSampleAt = c.Sample.At
 		rec := q.checkinMachine(w, m, c)
 		c.Sample = c.Sample.WithInteractiveReserve(rec.InteractiveReserveGB)
-		envMachine := contract.MachineView{Inventory: admissionInventory(rec), PublicEnvironments: c.PublicEnvironments}
+		envMachine := contract.MachineView{Inventory: admissionInventory(rec), PublicEnvironments: c.PublicEnvironments, BuildStaging: c.BuildStaging}
 		for _, proof := range c.LegacyReleases {
 			if q.attempts[store.AttemptID(proof.Ref)] == nil {
 				reply.ReleaseAcks = append(reply.ReleaseAcks, proof.Ref) // a previous acknowledgement may have been lost
@@ -210,7 +210,7 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 		}
 		for id, r := range reported {
 			a := w.attemptOr(id)
-			if r.PrivateData && (r.Phase == contract.PhaseReleased && r.Deletion != nil || r.Phase == contract.PhaseExited && a == nil) {
+			if r.PrivateData && (r.Phase == contract.PhaseReleased && r.Deletion != nil || r.Phase != contract.PhaseReleased && a == nil) {
 				w.extra = append(w.extra, func(tx *store.Tx) error {
 					return reconcileDeletion(tx, c, r, reply)
 				})
@@ -244,7 +244,7 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 		}
 		if m != nil {
 			q.recordBuildProgress(w, rec, c, m.period)
-			q.admitStarts(w, m, rec.Inventory, c, reply)
+			q.admitStarts(w, m, envMachine.Inventory, c, reply)
 		}
 		if !q.settlePreparation(w, rec, c) {
 			q.offerPreparation(w, rec, c, custodyIncomplete, reply)
@@ -261,11 +261,7 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 	custodyIncomplete := c.Ledger != "" && !c.LedgerComplete
 
 	preparing := reply.Recipe != nil || c.BuildCleanup || c.BuildRAM > 0 || contract.OtherPreparation(c.Environments, "") != ""
-	buildRAM := c.BuildRAM
-	if reply.PrepareLimits != nil {
-		buildRAM = reply.PrepareLimits.GrantBytes
-	}
-	if changed || m.buildRAM != buildRAM || m.rec.InteractiveReserveGB > 0 && m.supportsSharedHost != c.SupportsSharedHost ||
+	if changed || m.buildRAM != c.BuildRAM || m.rec.InteractiveReserveGB > 0 && m.supportsSharedHost != c.SupportsSharedHost ||
 		roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || awaitingRAM(&m.rec, m.sample) != awaitingRAM(&m.rec, c.Sample) ||
 		!slices.Equal(m.ready, c.Ready) ||
 		m.prewarm != c.Prewarm || m.custodyIncomplete != custodyIncomplete || m.publicEnvironments != c.PublicEnvironments ||
@@ -282,7 +278,7 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 	}
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
 	m.prewarm, m.environments = c.Prewarm, c.Environments
-	m.preparing, m.buildRAM, m.supportsSharedHost = preparing, buildRAM, c.SupportsSharedHost
+	m.preparing, m.buildRAM, m.supportsSharedHost = preparing, c.BuildRAM, c.SupportsSharedHost
 	m.buildStaging = c.BuildStaging
 	m.publicEnvironments = c.PublicEnvironments
 	for _, r := range c.Attempts {
@@ -296,6 +292,7 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 	}
 	reply.CustodyProofs = true
 	m.period = reply.Period
+	reply.NoRetainedData = !m.rec.Inventory.RetainsData(m.rec.InteractiveReserveGB)
 	reply.Off, reply.Leaving, reply.Needed, reply.Tools = m.rec.Off, m.rec.Leaving, q.neededKeys(true), q.tools()
 	if reply.PrepareKey != "" {
 		reply.Period, m.period = busyPeriod, busyPeriod
@@ -453,11 +450,12 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 				return nil, false
 			}
 		default:
-			if alive {
+			if alive && !r.PrivateData {
 				return nil, true
 			}
 		}
-		return &contract.Directive{Ref: a.Ref, Action: contract.ActRelease, ResultAccepted: a.ResultTransferred}, false
+		d := releaseDirective(a)
+		return &d, false
 	}
 	localStop := r.Stopping && a.Stop == nil && a.WorkerStopAt.IsZero()
 	if r.Stopping && (localStop || r.StopKind != "" && a.WorkerStop != r.StopKind || a.MemoryAtStop == nil && r.MemoryAtStop != nil) {
@@ -522,6 +520,11 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		return nil, false // the result arrives through Complete
 	}
 	return stopDirective(a), false
+}
+
+func releaseDirective(a *store.Attempt) contract.Directive {
+	return contract.Directive{Ref: a.Ref, Action: contract.ActRelease, ResultAccepted: a.ResultTransferred,
+		ResultAbandoned: !a.ResultTransferred && a.Outcome != contract.OutcomeAccepted}
 }
 
 func stopDirective(a *store.Attempt) *contract.Directive {
@@ -635,7 +638,7 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 // deliver them. Reconciliation and first offer share one custody write.
 func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contract.Checkin, reply *contract.CheckinReply) {
 	pending := map[contract.AttemptRef]bool{}
-	mv := &contract.MachineView{Inventory: inv, PublicEnvironments: c.PublicEnvironments}
+	mv := &contract.MachineView{Inventory: inv, PublicEnvironments: c.PublicEnvironments, BuildStaging: c.BuildStaging}
 	var starts []contract.Directive
 	reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
 		if d.Action != contract.ActStart {
@@ -660,6 +663,12 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 	if c.BuildRAM > 0 {
 		expected[contract.AttemptRef{}] = map[string]uint64{"ram": c.BuildRAM}
 	}
+	diskRoom := ^uint64(0)
+	if !mv.Inventory.RetainsData(0) {
+		for _, vol := range sample.Disk {
+			diskRoom = min(diskRoom, vol.FreeBytes-min(vol.FreeBytes, vol.FloorBytes))
+		}
+	}
 	expired := map[string][]*store.Attempt{}
 	hold := func(a *store.Attempt) {
 		expected[a.Ref] = a.Expected
@@ -674,6 +683,12 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 		}
 		if a.Machine == m.rec.ID && a.Live() && (!pending[a.Ref] || !a.Unsent) {
 			hold(a)
+			if diskRoom != ^uint64(0) && a.Phase != contract.PhaseExited {
+				j := w.jobOr(a.Ref.Job)
+				if v, ok := grantedVariant(q.variants[a.Ref.Job], a); ok && j != nil {
+					diskRoom -= min(diskRoom, attemptDisk(j).DiskDemand(v, mv, a.StartedAt == nil))
+				}
+			}
 		}
 	}
 	slices.SortFunc(starts, func(x, y contract.Directive) int {
@@ -694,6 +709,12 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 			}
 			continue
 		}
+		if a.Unsent && d.Launch.NoRetainedData && d.Launch.Variant.MinScratch > diskRoom {
+			wa := w.attempt(id)
+			wa.Released = true
+			q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "grant", Code: contract.CauseDiskHeadroom}, nil)
+			continue
+		}
 		if a.Unsent && d.Launch.CacheOnly &&
 			d.Launch.Variant.MissingBeforeGrant(d.Launch.WorkerData == contract.WorkerDataEphemeral, mv, c.Ready) != nil {
 			wa := w.attempt(id)
@@ -704,6 +725,9 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 		hold(a)
 		if sample.PoolsRoom(a.Ref, expected, exclusive) {
 			if a.Unsent {
+				if d.Launch.NoRetainedData {
+					diskRoom -= d.Launch.Variant.MinScratch
+				}
 				for _, old := range expired[a.Ref.Job] {
 					if old.EndedAt == nil || old.Machine != a.Machine {
 						previous := w.attempt(store.AttemptID(old.Ref))
@@ -843,7 +867,7 @@ func (q decision) complete(r contract.AttemptResult, epoch uint64, files contrac
 		}
 		w.see = append(w.see, refs(r.Kept)...)
 		j := w.job(r.Ref.Job)
-		a.ResultTransferred = j.Spec.WorkerData == contract.WorkerDataEphemeral
+		a.ResultTransferred = true
 		outcome := r.Outcome
 		switch {
 		case j.CancelledAt != nil:
@@ -871,12 +895,20 @@ func reconcileDeletion(tx *store.Tx, c contract.Checkin, r contract.AttemptRepor
 	if err != nil {
 		return err
 	}
-	if !ok || a.Machine != c.Machine || !a.ResultTransferred || a.Live() {
+	if !ok || a.Machine != c.Machine || a.Live() || a.EndedAt == nil {
 		reply.Stale = append(reply.Stale, r.Ref)
 		return nil
 	}
-	if r.Phase == contract.PhaseExited {
-		reply.Directives = append(reply.Directives, contract.Directive{Ref: r.Ref, Action: contract.ActRelease, ResultAccepted: true})
+	if r.Phase != contract.PhaseReleased {
+		// A refusal reply can be lost before the worker journals release.
+		// A restart then reports the original staging record again.
+		if r.Phase != contract.PhaseRecovering {
+			reply.Directives = append(reply.Directives, releaseDirective(&a))
+		}
+		return nil
+	}
+	if !a.ResultTransferred {
+		reply.Stale = append(reply.Stale, r.Ref)
 		return nil
 	}
 	d := r.Deletion
@@ -1047,7 +1079,12 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	if j.StartBy != nil && j.Starts == 0 {
 		l.StartBy = q.startBy(j, q.clock.Now())
 	}
-	ephemeral := s.WorkerData == contract.WorkerDataEphemeral
+	if !mv.Inventory.RetainsData(0) {
+		l.NoRetainedData = true
+		l.Variant.MinScratch = attemptDisk(j).DiskDemand(v, mv, true)
+		l.WorkerData = contract.WorkerDataEphemeral
+	}
+	ephemeral := l.WorkerData == contract.WorkerDataEphemeral
 	l.RetainEnvironment = ephemeral && v.RetainsPublicEnvironment(mv)
 	l.CacheOnly = v.PreparesBeforeGrant(ephemeral, mv)
 	l.Check = a.Prepare && v.Extension != ""

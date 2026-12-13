@@ -115,6 +115,15 @@ their full retention.
 
 ## Ephemeral worker data
 
+Interactive workers, workers with a shared profile and workers installed with
+`--storage-role no-retained-data` apply private storage to every grant.
+They stage inputs and build environments inside the attempt, including public
+packages. They skip prewarming and shared image reuse. After process exit,
+the worker keeps pending results until the queue accepts or abandons them.
+Cleanup resumes from the custody record after a restart.
+
+On workers that retain data, the job can request the following policy.
+
 `advanced: {worker_data: ephemeral}` deletes the worker's private attempt
 tree and custody payload after the queue accepts the result. This includes
 staged source, inputs, models, outputs, checkpoints, scratch, logs and

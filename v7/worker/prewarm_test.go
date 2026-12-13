@@ -392,39 +392,34 @@ func (b measuredBuilder) Prepare(ctx context.Context, req contract.EnvRequest) (
 	return contract.Activation{}, ctx.Err()
 }
 
-func TestPreparationRechecksSharedGrant(t *testing.T) {
+func TestSharedProfileRetiresOutstandingPreparation(t *testing.T) {
 	h := newHarness(t)
 	w := h.w
 	builder := measuredBuilder{request: make(chan contract.EnvRequest, 1)}
 	w.cfg.Envs = builder
 	w.memoryAt = h.clock.Now()
 	w.sample = contract.Sample{FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 << 30, FreeBytes: 30 << 30}}}
-	limits := &contract.PreparationLimits{ReserveBytes: 12 << 30, GrantBytes: 3 << 30}
-	reply := contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: "env"}, PrepareKey: "env", PrepareLimits: limits}
-	defer w.stopPreparation()
-	if ram := w.preparationRAM(w.sample, limits); ram != 3<<30 {
-		t.Fatalf("exceeded queue grant: %d bytes", ram)
-	}
-	w.sample.Pools[0].FreeBytes = 13 << 30
+	reply := contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: "env"}, PrepareKey: "env", Needed: map[string]string{"env": "production"}}
 	w.applyPreparation(reply)
+	defer w.stopPreparation()
 	select {
-	case req := <-builder.request:
-		if !req.SharedHost || req.BackgroundRAM != 1<<30 {
-			t.Fatalf("builder received %d bytes", req.BackgroundRAM)
-		}
+	case <-builder.request:
 	case <-time.After(time.Second):
 		t.Fatal("builder did not start")
 	}
-	c := w.checkin()
-	if !c.SupportsSharedHost || c.BuildRAM != 1<<30 || c.Environments["env"].State != contract.EnvironmentBuilding {
-		t.Fatalf("build reservation missing: %+v", c)
-	}
 	w.mu.Lock()
 	p := w.preparation
-	w.checkPreparation(contract.Sample{Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 << 30, FreeBytes: 12 << 30}}}, true)
 	w.mu.Unlock()
-	if context.Cause(p.ctx) != errPreparationPressure {
-		t.Fatal("builder ignored reserve pressure")
+	reply.NoRetainedData = true
+	h.api.push(reply)
+	h.cycle()
+	select {
+	case <-p.done:
+	case <-time.After(time.Second):
+		t.Fatal("shared profile kept an outstanding prewarm")
+	}
+	if c := w.checkin(); c.Prewarm || c.BuildRAM != 0 || len(c.Environments) != 0 {
+		t.Fatalf("unexpected shared builder: %+v", c)
 	}
 }
 
@@ -447,19 +442,28 @@ func TestPreparationCleanupHold(t *testing.T) {
 			w.cfg.Envs = cleanupBuilder{pending: &env.BuildCleanupPending{KillReturned: killed, Exited: exit}}
 			w.memoryAt = h.clock.Now()
 			w.sample = contract.Sample{FreeCPUs: 2, Pools: []contract.Pool{{Name: "ram", CapacityBytes: 16 << 30, FreeBytes: 12 << 30}}}
-			reply := contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: "env"}, PrepareKey: "env"}
+			recipe := &contract.EnvironmentRecipe{Key: "env"}
 			if shared {
-				reply.PrepareLimits = &contract.PreparationLimits{GrantBytes: 2 << 30, ReserveBytes: 8 << 30}
+				h.api.push(contract.CheckinReply{NoRetainedData: true, Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+					l.Variant.Environment = recipe
+					l.InteractiveReserveGB = 8
+				})}})
+				h.cycle()
+				h.until(h.phase(ref1, contract.PhasePreparing), false)
+				h.api.push(contract.CheckinReply{NoRetainedData: true, Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop}}})
+				h.cycle()
+				h.until(func() bool { return w.checkin().BuildCleanup }, false)
+			} else {
+				w.applyPreparation(contract.CheckinReply{Recipe: recipe, PrepareKey: "env"})
+				w.stopPreparation()
 			}
-			w.applyPreparation(reply)
-			w.stopPreparation()
 			h.clock.Advance(6 * time.Minute)
 			c := w.checkin()
 			report, occupied := c.Environments["env"]
-			if !c.BuildCleanup || occupied != shared || !shared && c.BuildRAM != 0 {
-				t.Fatalf("cleanup or slot: %+v, shared=%v", c, shared)
+			if !c.BuildCleanup || occupied != shared || c.BuildRAM != 0 {
+				t.Fatalf("cleanup or duplicate reservation: %+v, shared=%v", c, shared)
 			}
-			if shared && (c.BuildRAM != 2<<30 || report.CleanupElapsed != 6*time.Minute || report.Cause == nil || report.Cause.Code != contract.CauseBuildCleanup) {
+			if shared && (report.CleanupRAM != 1<<30 || report.CleanupElapsed != 6*time.Minute || report.Cause == nil || report.Cause.Code != contract.CauseBuildCleanup) {
 				t.Fatalf("missing cleanup hold: %+v", c)
 			}
 			exit <- contract.Exit{Signaled: true}
@@ -467,6 +471,9 @@ func TestPreparationCleanupHold(t *testing.T) {
 				t.Fatal("released before kill returned")
 			}
 			close(killed)
+			if shared {
+				h.until(h.phase(ref1, contract.PhaseReleased), false)
+			}
 			if c := w.checkin(); c.BuildCleanup || c.BuildRAM != 0 || len(c.Environments) != 0 {
 				t.Fatalf("stale cleanup hold: %+v", c)
 			}

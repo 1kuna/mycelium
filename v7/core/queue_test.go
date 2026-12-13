@@ -2270,6 +2270,54 @@ func TestHostProfileInstalledSlice(t *testing.T) {
 	}
 }
 
+func TestPrivateGrantLostRefusalReply(t *testing.T) {
+	e := newEnv(t)
+	e.submit(spec("refusal"))
+	e.checkin("m1", "s")
+	e.tick()
+	d := find(e.checkin("m1", "s"), contract.ActStart)
+	if d == nil {
+		t.Fatal("missing grant")
+	}
+	r := contract.AttemptReport{Ref: d.Ref, PrivateData: true, Phase: contract.PhaseRefused}
+	e.checkin("m1", "s", r) // release reply lost before the worker wrote its journal
+	for _, phase := range []contract.AttemptPhase{contract.PhaseRefused, contract.PhaseStaging, contract.PhaseExited} {
+		r.Phase = phase
+		release := find(e.checkin("m1", "s", r), contract.ActRelease)
+		if release == nil || !release.ResultAbandoned || release.ResultAccepted {
+			t.Fatalf("unresolved %s: %+v", phase, release)
+		}
+	}
+	if reply := e.checkin("other", "s", r); len(reply.Stale) != 1 || find(reply, contract.ActRelease) != nil {
+		t.Fatal("another worker was authorized to discard a result")
+	}
+}
+
+func TestAttemptDiskManifestCopies(t *testing.T) {
+	j := &store.Job{
+		Spec: contract.Spec{
+			Files: contract.FileManifest{contract.SourceBundle: {SizeBytes: 3}, "input": {SizeBytes: 5}},
+			SharedInputs: map[string]contract.SharedInput{
+				"archive": {SizeBytes: 7, UnpackedBytes: 11},
+				"tree":    {Manifest: contract.FileManifest{"entry": {SizeBytes: 13}}},
+			},
+		},
+		Dependency: &contract.DependencyState{Files: contract.FileManifest{"output": {SizeBytes: 17}}},
+		Checkpoint: &store.Checkpoint{Files: contract.FileManifest{"ckpt": {SizeBytes: 19}}},
+	}
+	if got := attemptDisk(j).InputBytes; got != 2*(3+5+17)+7+11+13+19 {
+		t.Fatalf("staged bytes = %d", got)
+	}
+	j.Spec.Disk = &contract.DiskNeeds{InputBytes: 100}
+	if got := attemptDisk(j).InputBytes; got != 119 {
+		t.Fatalf("declared input and checkpoint = %d", got)
+	}
+	j.Spec.Files["large"] = contract.FileRef{SizeBytes: 1<<63 - 1}
+	if got := attemptDisk(j).InputBytes; got != ^uint64(0) {
+		t.Fatalf("disk charge wrapped to %d", got)
+	}
+}
+
 func TestHostProfilePreparation(t *testing.T) {
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
@@ -2292,7 +2340,7 @@ func TestHostProfilePreparation(t *testing.T) {
 		c := req
 		c.Sample.Pools = slices.Clone(req.Sample.Pools)
 		r, err := e.q.Checkin(e.ctx, c)
-		if err != nil || find(r, contract.ActStart) != nil {
+		if err != nil || r.Recipe != nil || r.PrepareKey != "" {
 			t.Fatalf("check-in: %+v %v", r, err)
 		}
 		return r
@@ -2305,45 +2353,65 @@ func TestHostProfilePreparation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s := spec("x")
-	s.WorkerData = contract.WorkerDataEphemeral
-	job := e.submit(s)
+	// A shared profile replaces prewarm with an in-grant build even
+	// when this worker still advertises the previous ready image.
+	req.Ready = []string{"isolated"}
+	req.Cached = []string{"old"}
+	req.Sample.Disk = []contract.DiskVolume{{TotalBytes: 64 << 30, FreeBytes: 44 << 30, FloorBytes: 40 << 30}}
+	req.BuildStaging = map[string]uint64{"isolated": 2 << 30}
+	check()
+	job := e.submit(spec("x"))
 	e.tick()
 	req.SupportsSharedHost = false
-	if r := check(); r.Recipe != nil {
-		t.Fatal("sent an unbounded build to a previous worker")
+	if r := check(); find(r, contract.ActStart) != nil {
+		t.Fatal("sent a shared grant to an unsupported worker")
 	}
 	req.SupportsSharedHost = true
-	check()
-	e.tick()
 	req.Sample.Pools[0].FreeBytes = 12 << 30
-	if r := check(); r.Recipe != nil {
+	if r := check(); find(r, contract.ActStart) != nil {
 		t.Fatal("ignored owner burst after planning")
 	}
+	req.Sample.Pools[0].FreeBytes = 30 << 30
 	e.tick()
-	req.Sample.Pools[0].FreeBytes = 15 << 30
+	req.Sample.Disk[0].FreeBytes--
+	if r := check(); find(r, contract.ActStart) != nil {
+		t.Fatal("cold build no longer fit at delivery")
+	}
+	req.Sample.Disk[0].FreeBytes++
 	check()
 	e.tick()
 	r := check()
-	want := contract.PreparationLimits{ReserveBytes: 12 << 30, GrantBytes: 3 << 30}
-	if r.Recipe == nil || r.PrepareLimits == nil || *r.PrepareLimits != want {
-		t.Fatalf("build offer %+v, limits %+v", r, r.PrepareLimits)
+	d := find(r, contract.ActStart)
+	if !r.NoRetainedData || d == nil || !d.Launch.NoRetainedData || d.Launch.WorkerData != contract.WorkerDataEphemeral ||
+		d.Launch.CacheOnly || d.Launch.RetainEnvironment || d.Launch.Variant.MinScratch != 4<<30 || !d.Launch.Variant.UsesIsolatedImages() {
+		t.Fatalf("wanted a private, on-demand build: %+v", r)
 	}
+	if err := e.complete("mac", "s", d.Ref, true, contract.OutcomeAccepted, nil); err != nil {
+		t.Fatal(err)
+	}
+	req.Attempts = []contract.AttemptReport{{Ref: d.Ref, PrivateData: true, Phase: contract.PhaseExited}}
+	if release := find(check(), contract.ActRelease); release == nil || !release.ResultAccepted {
+		t.Fatal("lost completion reply left private custody unresolved")
+	}
+	req.Attempts = nil
+	if e.job(job.ID).State != contract.StateSucceeded {
+		t.Fatal("result not published")
+	}
+	// A builder started before an upgrade still blocks profile changes
+	// through exact cleanup, even though it cannot receive a new offer.
+	const grant = 3 << 30
+	req.Environments = map[string]contract.EnvironmentPreparation{"isolated": {State: contract.EnvironmentBuilding, PrepareID: "prior"}}
+	req.BuildRAM = grant
+	check()
 	if st, err := e.q.SetHostOff(e.ctx, off); err != nil || st.Quiescent {
 		t.Fatalf("outstanding offer counted as drained: %+v %v", st, err)
 	}
-	req.Environments = map[string]contract.EnvironmentPreparation{"isolated": {State: contract.EnvironmentBuilding, PrepareID: r.PrepareID}}
-	req.BuildRAM = want.GrantBytes
-	check()
 	if _, err := e.q.SetHostOff(e.ctx, set); code(err) != "host_not_drained" {
 		t.Fatalf("edited profile during builder cleanup: %v", err)
 	}
-	if _, err := e.q.Cancel(e.ctx, job.ID); err != nil {
-		t.Fatal(err)
-	}
 	req.BuildCleanup = true
 	req.Environments = map[string]contract.EnvironmentPreparation{"isolated": {
-		State: contract.EnvironmentBuilding, PrepareID: r.PrepareID, CleanupElapsed: 4 * time.Minute,
+		State: contract.EnvironmentBuilding, PrepareID: "prior", CleanupElapsed: 4 * time.Minute,
 		Cause: &contract.Cause{Code: contract.CauseBuildCleanup, Class: "host", Operation: "environment"},
 	}}
 	check()
@@ -2359,12 +2427,12 @@ func TestHostProfilePreparation(t *testing.T) {
 		}
 		return st.BuildCleanup
 	}
-	if h := hold(); h == nil || h.Cause.Code != contract.CauseBuildCleanup || h.ReservedBytes != want.GrantBytes ||
+	if h := hold(); h == nil || h.Cause.Code != contract.CauseBuildCleanup || h.ReservedBytes != grant ||
 		h.Owner != contract.OwnerMycelium || h.By == nil || !h.By.Equal(e.clock.Now().Add(time.Minute)) {
 		t.Fatalf("missing cleanup deadline: %+v", h)
 	}
 	e.clock.Advance(time.Minute)
-	if h := hold(); h == nil || h.Owner != contract.OwnerOperator || h.Next == "" || h.ReservedBytes != want.GrantBytes {
+	if h := hold(); h == nil || h.Owner != contract.OwnerOperator || h.Next == "" || h.ReservedBytes != grant {
 		t.Fatalf("missing cleanup escalation: %+v", h)
 	}
 	req.Environments, req.BuildRAM = nil, 0

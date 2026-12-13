@@ -583,8 +583,10 @@ func (w *worker) recover(ctx context.Context) error {
 			}
 		}
 		if rec.Result == nil && proc == nil {
-			if err := w.preserveAttempt(rec.Dirs.Root, "tree could not be adopted; custody retained"); err != nil {
-				log.Printf("worker: preserved %s; receipt: %v", rec.Dirs.Root, err)
+			if !rec.Launch.NoRetainedData {
+				if err := w.preserveAttempt(rec.Dirs.Root, "tree could not be adopted; custody retained"); err != nil {
+					log.Printf("worker: preserved %s; receipt: %v", rec.Dirs.Root, err)
+				}
 			}
 			w.prevSession = rec.Session
 			a := w.newAttempt(rec.Launch, rec)
@@ -678,6 +680,21 @@ func (w *worker) releaseRecoveredAttempt(a *attempt) {
 		return
 	case <-a.exited:
 	}
+	if a.launch.NoRetainedData {
+		// Exact exit is known, but the supervisor lost the exit status.
+		// Use the normal lost-exit result and wait for queue settlement.
+		w.mu.Lock()
+		a.phase, a.cleaning = contract.PhaseExited, false
+		res := w.baseResult(a)
+		hold := a.recoveredHold
+		a.recoveredHold = nil
+		w.mu.Unlock()
+		defer hold()
+		res.Outcome = contract.OutcomeHostFault
+		res.Cause = &contract.Cause{Operation: "run", Class: "host", Code: contract.CauseExitUnknown}
+		w.finishAttempt(a, &res)
+		return
+	}
 	if !w.retryCustody(a, func() error { return w.releaseImageCopy(a.dirs.Root) }) {
 		return
 	}
@@ -703,7 +720,7 @@ func (w *worker) releaseRecoveredAttempt(a *attempt) {
 func (w *worker) rememberReleaseLocked(a *attempt, preserve bool) error {
 	rec := record{Ref: a.ref, Dirs: a.dirs, Session: a.rec.Session, Released: true, Preserved: preserve, DeleteTree: !preserve}
 	if err := w.writeRecordLocked(a, rec); err != nil {
-		if w.cfg.Cluster != "" {
+		if w.cfg.Cluster != "" || a.launch.NoRetainedData {
 			return err
 		}
 		log.Printf("worker: %v: write release custody: %v", a.ref, err)

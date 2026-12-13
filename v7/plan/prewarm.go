@@ -18,7 +18,7 @@ func (r *route) allowsPreparation() bool {
 func preferIsolatedRoutes(routes []*route) []*route {
 	isolated := map[int]bool{}
 	for _, r := range routes {
-		if r.v.UsesIsolatedImages() && r.allowsPreparation() {
+		if r.v.UsesIsolatedImages() && !r.diskBlocked && r.allowsPreparation() {
 			isolated[r.vi] = true
 		}
 	}

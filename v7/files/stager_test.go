@@ -102,7 +102,8 @@ func TestStageArchiveAndManifestTreesFromTheNAS(t *testing.T) {
 		"listed":  {NAS: "trees/v1", ManifestFile: "trees/v1.manifest.json", SHA256: refOf(manifest).SHA256, SizeBytes: int64(len(manifest)), UnpackedBytes: 6},
 		"one_raw": {NAS: "trees/v1/two.bin", SHA256: refOf([]byte("two")).SHA256, SizeBytes: 3},
 	}}
-	s := NewStager(t.TempDir(), nas, nil, nil)
+	sweep := NewSweeper()
+	s := NewStager(t.TempDir(), nas, nil, sweep)
 	work := t.TempDir()
 	got, err := s.Stage(ctx, launch, work)
 	if err != nil {
@@ -123,7 +124,8 @@ func TestStageArchiveAndManifestTreesFromTheNAS(t *testing.T) {
 
 	// A second attempt on this machine reads the verified cache, and the
 	// cache counts as in use while either attempt folder exists.
-	again, err := s.Stage(ctx, launch, t.TempDir())
+	second := t.TempDir()
+	again, err := s.Stage(ctx, launch, second)
 	if err != nil || again.Bytes != 0 || again.Env["MYCE_INPUT_CORPUS"] != got.Env["MYCE_INPUT_CORPUS"] {
 		t.Fatalf("warm stage: %+v %v", again, err)
 	}
@@ -131,6 +133,23 @@ func TestStageArchiveAndManifestTreesFromTheNAS(t *testing.T) {
 		if !e.InUse {
 			t.Fatalf("%s not in use while attempts read it", e.Key)
 		}
+	}
+
+	// A retention change clears demand, but the native trim must still
+	// respect each existing reader until custody releases its directory.
+	for _, dir := range []string{work, second} {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := sweep.Trim(ctx, s.root, true); err != nil {
+			t.Fatal(err)
+		}
+		if dir == work && readEnvFile(t, again.Env, "MYCE_INPUT_CORPUS", "data/b.txt") != "beta" {
+			t.Fatal("trim evicted an active reader")
+		}
+	}
+	if keys := s.Cached(); len(keys) > 0 {
+		t.Fatalf("retained released inputs: %v", keys)
 	}
 
 	// The archive's identity, not its bytes on the NAS, is what is verified.

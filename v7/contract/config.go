@@ -20,7 +20,7 @@ type NodeConfig struct {
 	CacheRoot     string        `json:"cache_root"`
 	NASRoot       string        `json:"nas_root,omitempty"`     // checkpoint mirror and shared inputs
 	Role          string        `json:"role,omitempty"`         // node | services | interactive
-	StorageRole   string        `json:"storage_role,omitempty"` // discovery policy, separate from compute
+	StorageRole   string        `json:"storage_role,omitempty"` // storage eligibility and worker file lifetime
 	Personal      bool          `json:"personal,omitempty"`
 	WSLDistro     string        `json:"wsl_distro,omitempty"`
 	PersonalApp   bool          `json:"personal_app,omitempty"`

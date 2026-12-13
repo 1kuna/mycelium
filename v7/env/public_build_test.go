@@ -894,6 +894,40 @@ func TestColdWheelImageJournalsOnlyTheBuildBeforeLaunchFallback(t *testing.T) {
 	}
 }
 
+func TestAttemptOnlyWheelBuildSkipsSharedImages(t *testing.T) {
+	req := uvRecipe(t)
+	req.Recipe.LockFile = wheelPlanFile
+	req.Recipe.Files = map[string][]byte{
+		wheelPlanFile: []byte("lock-version = '1.0'\ncreated-by = 'uv'\npackages = []\n"),
+	}
+	req.Recipe.Key = publicRecipeKey(req.Recipe)
+	runner := &wheelSupportRunner{}
+	builds := 0
+	runner.install = func(s contract.ProcessSpec) error {
+		if slices.Contains(s.Command, "venv") {
+			builds++
+			prefix := s.Command[len(s.Command)-1]
+			mustWrite(t, filepath.Join(prefix, "bin", "python"), nil, 0700)
+			mustWrite(t, filepath.Join(prefix, "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0600)
+			return os.MkdirAll(filepath.Join(prefix, "lib", "python3.12", "site-packages"), 0700)
+		}
+		return nil
+	}
+	cache := NewWithProjectWheels(t.TempDir(), nil, runner, func(context.Context, string, contract.FileRef, string) error {
+		return errors.New("unexpected project wheel download")
+	}).(*Cache)
+	for i := 1; i <= 2; i++ {
+		req.AttemptOnly, req.PrivateRoot = true, t.TempDir()
+		act, err := cache.Prepare(t.Context(), req)
+		if err != nil || builds != i || act.Dir != filepath.Join(req.PrivateRoot, publicCacheDir, envsDir, req.Recipe.Key) || act.View != nil {
+			t.Fatalf("private image %d: %+v, builds %d, %v", i, act, builds, err)
+		}
+		if len(cache.Ready(contract.Inventory{})) != 0 || len(cache.public.Entries()) != 0 || len(cache.project.Entries()) != 0 {
+			t.Fatal("published an attempt image or its downloads to another job")
+		}
+	}
+}
+
 type wheelSupportRunner struct{ stepRunner }
 
 func (*wheelSupportRunner) ProtectsWheelImages() bool { return true }
