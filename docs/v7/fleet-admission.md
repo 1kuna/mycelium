@@ -118,12 +118,30 @@ Resolve overlap across volumes and guests. Workers report topology
 generation, active operations, measured create/unpack rates, dirty stalls,
 sync latency and control health. The queue charges both ends of a copy
 and all affected domains together. A byte allowance alone misses file
-creation bursts. Use measured healthy concurrent phase mixes to size
-admission. For an unknown mix on a qualified domain, trial one heavy
-phase with conservative installer parallelism. Increase concurrency only
-after healthy loaded samples. Reduce on contention and use the storage
-watchdog's suspension and recovery thresholds. Preserve production
-preparation priority, repair share and the existing start-window rules.
+creation bursts. Even a single installer can flood a journal before
+the watchdog reacts.
+
+**Qualify unfamiliar work away from critical services.** Before sharing
+any control or critical-service I/O domain, require both
+[loaded layout qualification](../design-fleet-storage.md#isolate-the-journal-and-share-the-disk)
+and a passing workload trial on an isolated replica of that storage
+stack. The replica shares no backing device, journal or writeback path
+with live services. Reproduce the service workload and queue traffic
+there. Exercise the complete process tree including installer descendants,
+cold and warm caches, maximum file fan-out, simultaneous starts and
+cleanup under the proposed concurrent fleet mix.
+
+Bind the result to storage topology and configuration, service load
+budget, recipe and tool digests, input manifest bounds, phase mix,
+parallelism and concurrency. At grant and again locally before launch,
+require the proposed aggregate load including outstanding offers to
+fall within a tested envelope. A changed lock, unbounded writer,
+unknown overlap, missing evidence or larger mix closes that shared
+route. Try a disjoint worker or report the missing qualification to
+the operator. Never probe with a first live install. Reduce admission
+on contention and apply the storage watchdog's suspension and recovery
+rules within the qualified limits. Preserve production preparation
+priority, repair share and the existing start-window rules.
 
 Apply this at prewarm, private install, extraction, verification, save,
 cleanup and repair entry points. Reserve progress for saves and cleanup
@@ -131,10 +149,6 @@ before new starts so returning a resource never depends on a queued
 build. Acquire the whole phase together or queue without partial permits.
 A local gate can refuse stale or unhealthy offers before work starts.
 Expiry prevents new work. A running helper remains counted through exit.
-Bound cooperative writers at source. An arbitrary command can still
-flood a journal. Require [loaded isolation qualification](../design-fleet-storage.md#isolate-the-journal-and-share-the-disk)
-for shared control and critical services. Unknown overlap or failed
-qualification closes that bulk route and exposes an operator action.
 
 **Residency.** Charge the full engine once across its slots. Keep
 #3271's on-demand load, roughly two-hour idle expiry, atomic drain and
@@ -195,9 +209,9 @@ the embedded skill, building on #3273.
    disable unproven overlapping loans and leave disjoint starts open.
    For this slice protect cores, group and project slots, RAM and device
    pools together on routes already passing the disk checks. Invalidate
-   the claim if a required check fails. Full write accounting follows
-   in the next slice. This can protect the next opening without waiting
-   for new variants, a fairness decision or replicated deployment.
+   the claim if a required check fails. Progress in this slice depends
+   on continued disk feasibility. Full write accounting follows in
+   the next slice. Require both slice 1 traces below before rollout.
 2. Extend the same calculation through worker settlement and storage
    leases. Gate unsafe shared bulk work on isolation independently of
    the planner rollout. Keep #3271's gateway lifecycle in parallel and
@@ -207,16 +221,45 @@ the embedded skill, building on #3273.
    borrowing only after recall tests pass. Carry all durable changes
    through command replay before activating them on replicated members.
 
-Replay the December arrival, release and rank sequence privately. Compare
-time to both large starts, conflicting admissions after each release,
-qualified peer starts, utilization, production deadlines and control
-latency against baseline. Require MY-71 rank, memory, production and
-fill gates. On a laptop reproduce staggered exits across restart, a
+### Slice 1 acceptance
+
+1. Between staggered core releases, grant a compute-disjoint write
+   that consumes the head's remaining disk headroom. Recheck before
+   delivery. Require the invalid claim to release its compute hold,
+   show the disk deficit and try a peer. Restore headroom in a fresh
+   report and require a new fit check. Repeat with a smaller write
+   leaving enough space and require the original opening to survive.
+2. Replay December 13 privately from the queue state before 01:15 ET
+   through the 12:23 ET resident release and subsequent head changes.
+   Follow the 58 GiB and 61 GiB jobs until start or the last recorded
+   sample. First reproduce the deployed planner's grants, rank changes
+   and measured deficits. Then run the same events under slice 1,
+   recomputing charges and rank as decisions diverge. Remove releases
+   of deferred grants from the simulated history. At each check-in
+   record readiness, precedence, holder IDs, disk, cores and memory.
+   For each job identify the first grant whose deferral preserved a
+   complete opening and the earliest legal delivery in each run, or
+   show which constraint still prevented it. Report indeterminate
+   intervals where missing samples or unknown counterfactual runtimes
+   affect the result. A changed head or 53 GiB released alone proves
+   no lost opening. Publish only aggregate results.
+
+### Fleet acceptance
+
+Compare qualified peer starts, utilization, production deadlines and
+control latency against baseline. Require MY-71 rank, memory, production
+and fill gates. On a laptop reproduce staggered exits across restart, a
 permanent blocker, a surplus core, a faster peer, two jobs competing
 for one alternative, a cold recipe, a stale delivery and an idle drain
 racing a request. Lose the leader between grant and receipt and require
 one launch. Stress many small files alongside a large copy and a save.
 Require the [control gates](../operations.md#share-a-queue-hosts-disk-with-a-worker)
-on the actual storage stack before enabling shared load. Track oldest
+on the actual storage stack before enabling shared load. During isolated
+qualification and the subsequent loaded trial with qualified work,
+probe every critical service throughout concurrent fleet load, including
+the initial installer burst. Every editor health request must succeed
+in under one second. Require each other service's latency budget and
+complete probe coverage. A timeout, missed probe or budget breach fails
+the trial and closes shared admission. Track oldest
 continuous ready wait and last real progress across rechecks, even
 when every individual reason has a future deadline.
