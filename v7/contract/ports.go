@@ -198,9 +198,14 @@ type WebhookOutcome struct {
 	RetryAt   *time.Time `json:"retry_at,omitempty"`
 }
 
+func (o WebhookOutcome) Settled() bool { return o.Delivered || o.Expired }
+
 // AfterPost advances the retry schedule against the registration that
 // received the POST. A replacement starts with its own failure count.
-func (o WebhookOutcome) AfterPost(now time.Time, digest, failure string) WebhookOutcome {
+func (o WebhookOutcome) AfterPost(now time.Time, digest, failure string, submissionExpiry time.Time) WebhookOutcome {
+	if !submissionExpiry.IsZero() && !now.Before(submissionExpiry) {
+		return WebhookOutcome{Expired: true}
+	}
 	if failure == "" {
 		return WebhookOutcome{Delivered: true}
 	}

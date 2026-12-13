@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -16,6 +17,7 @@ import (
 
 	"mycelium/v7/author"
 	"mycelium/v7/contract"
+	environment "mycelium/v7/env"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/store"
@@ -26,10 +28,51 @@ import (
 // SQLite's empty filename creates a private file removed on close.
 type submissionInput struct {
 	*admission
+	extension                *contract.Extension
 	files                    *sql.DB
 	count, pages, groups     uint64
 	legacy, encoded          string
 	declared, mapped, shared []string
+}
+
+// Bind once to the exact base. A replayed submission key takes precedence
+// over registration and compilation failures, just as in Queue.Submit.
+func (s *submissionInput) bindRegistration(v *paged.View) error {
+	ext, err := resolveExtension(&s.spec, func(name, version string) (string, error) {
+		if version == "" {
+			return store.LatestRegistration(v, name)
+		}
+		var c paged.Cursor
+		var digest bytes.Buffer
+		for {
+			var more bool
+			err := v.ReadStep(func(step *paged.View) error {
+				var mask uint8
+				var err error
+				mask, more, err = store.MatchNext(step, store.Extensions, &c, [2]string{"name", name}, [2]string{"version", version})
+				if err != nil || mask != 3 {
+					return err
+				}
+				return store.CopyColumn(step, store.Extensions, store.RowNumber(c.After), "id", &digest)
+			})
+			if err != nil || !more || digest.Len() != 0 {
+				return digest.String(), err
+			}
+		}
+	}, func(digest string) (*contract.Extension, error) { return demandExtension(v, digest) })
+	if errors.Is(err, paged.ErrMissing) {
+		err = unknownExtension(s.spec)
+	}
+	var api *contract.APIError
+	if err != nil && !errors.As(err, &api) {
+		return err
+	}
+	s.extension = ext
+	if err == nil && !s.request.Replicas {
+		_, err = environment.Variants(s.spec, ext)
+	}
+	s.preflight = contract.ValidationErrors(s.preflight, err)
+	return nil
 }
 
 func (s *submissionInput) close() {

@@ -78,7 +78,7 @@ func (q queueView) failedSubmissions() (n int, err error) {
 // Failure stays with the obligation so attempts also survive a restart.
 func (q *Queue) RecordSubmissionDelivery(ctx context.Context, id string, result contract.WebhookOutcome) error {
 	return q.write(func(tx *store.Tx) error {
-		if result.Delivered || result.Expired {
+		if result.Settled() {
 			return tx.Delete(store.SubmissionDeliveries, id)
 		}
 		var d contract.SubmissionDelivery

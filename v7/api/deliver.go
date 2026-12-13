@@ -335,7 +335,11 @@ func (d *deliverer) start(ctx context.Context, hook webhook, url, digest string)
 		if url != "" {
 			failure = d.dest.post(context.WithoutCancel(ctx), url, hook.payload)
 		}
-		rec := hook.outcome.AfterPost(d.clock.Now(), digest, failure)
+		var expiry time.Time
+		if hook.submission {
+			expiry = hook.expires
+		}
+		rec := hook.outcome.AfterPost(d.clock.Now(), digest, failure, expiry)
 		d.mu.Lock()
 		d.finished = append(d.finished, postedWebhook{hook: hook, outcome: rec})
 		d.mu.Unlock()

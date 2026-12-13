@@ -346,27 +346,44 @@ func (q queueView) submission(project, key string) (*store.Submission, *store.Jo
 
 // resolveExtension binds `extension: name@version` to its registered digest.
 func (q *Queue) resolveExtension(s *contract.Spec) (*contract.Extension, error) {
-	if s.Extension == "" && s.ExtensionDigest == "" {
-		return nil, nil
-	}
-	if s.ExtensionDigest == "" {
-		name, version, _ := strings.Cut(s.Extension, "@")
+	return resolveExtension(s, func(name, version string) (string, error) {
 		if version == "" {
-			s.ExtensionDigest = q.latestExt[name]
-		} else {
-			for _, e := range q.exts {
-				if e.Name == name && e.Version == version {
-					s.ExtensionDigest = e.Digest
-					break
-				}
+			return q.latestExt[name], nil
+		}
+		for _, e := range q.exts {
+			if e.Name == name && e.Version == version {
+				return e.Digest, nil
 			}
 		}
+		return "", nil
+	}, func(digest string) (*contract.Extension, error) {
+		e, ok := q.exts[digest]
+		if !ok {
+			return nil, nil
+		}
+		return &e, nil
+	})
+}
+
+func resolveExtension(s *contract.Spec, registered func(string, string) (string, error), load func(string) (*contract.Extension, error)) (*contract.Extension, error) {
+	if s.ExtensionDigest == "" {
+		if s.Extension == "" {
+			return nil, nil
+		}
+		name, version, _ := strings.Cut(s.Extension, "@")
+		digest, err := registered(name, version)
+		if err != nil {
+			return nil, err
+		}
+		s.ExtensionDigest = digest
 	}
-	e, ok := q.exts[s.ExtensionDigest]
-	if !ok {
-		return nil, unknownExtension(*s)
+	if s.ExtensionDigest != "" {
+		ext, err := load(s.ExtensionDigest)
+		if err != nil || ext != nil {
+			return ext, err
+		}
 	}
-	return &e, nil
+	return nil, unknownExtension(*s)
 }
 
 func unknownExtension(s contract.Spec) error {

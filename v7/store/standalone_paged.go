@@ -394,6 +394,11 @@ func (t *PagedTx) Put(table, id string, size int64, data io.Reader, cols ...any)
 	if table == "receipts" {
 		return nil
 	}
+	if table == SubmissionDeliveries {
+		if err := indexSubmission(t.b, row); err != nil {
+			return t.fail(err)
+		}
+	}
 	if table == Receivers && len(id) > ReceiverInlineLimit {
 		if err := indexReceiver(t.b, row, id); err != nil {
 			return t.fail(err)
