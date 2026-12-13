@@ -101,6 +101,7 @@ func (r *asyncRound) startPrivate(base paged.Root) {
 	p := r.progress
 	p.mu.Lock()
 	p.private = p.cfg.Clock.Now()
+	p.agreement = p.private.Add(p.cfg.CommitTimeout)
 	p.mu.Unlock()
 	ctx = context.WithValue(ctx, stepObserver{}, func() { p.advance(&p.private) })
 	r.workers.Go(func() {
@@ -176,9 +177,6 @@ func (r *asyncRound) prepared(result privateResult) error {
 	if err := r.call.ctx.Err(); err != nil {
 		return r.reject(err)
 	}
-	p.mu.Lock()
-	p.agreement = p.cfg.Clock.Now().Add(p.cfg.CommitTimeout)
-	p.mu.Unlock()
 	for peer := range pending.voters.IDs() {
 		if peer != pending.leader {
 			if err := r.preparePeer(peer, result.entry); err != nil {
@@ -209,8 +207,14 @@ func (r *asyncRound) confirm(peer uint64, ack confirmation) error {
 				return err
 			}
 		}
+		if r.progress.stopped() {
+			return ErrWithdrawn
+		}
 		return r.debt.reserve(pending)
 	})
+	if errors.Is(err, ErrWithdrawn) {
+		return err
+	}
 	if err != nil {
 		return r.reject(err)
 	}

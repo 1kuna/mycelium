@@ -38,6 +38,7 @@ type asyncPair struct {
 	prepare     chan pb.Entry
 	ack         chan confirmation
 	clock       *contract.FakeClock
+	holdApply   bool
 }
 
 func (g *asyncPair) check(err error) {
@@ -52,29 +53,36 @@ func newAsyncPair(t *testing.T) *asyncPair {
 	t.Cleanup(cancel)
 	g := &asyncPair{t: t, ctx: ctx, clock: contract.NewFakeClock(time.Unix(100, 0)), prepare: make(chan pb.Entry, 1), ack: make(chan confirmation, 1)}
 	g.left, g.right = newRehearsalMember(t, 1), newRehearsalMember(t, 2)
-	start := func(m *rehearsalMember) *asyncDriver {
-		cfg := Config{Clock: g.clock, Transport: &link{closed: make(chan struct{})}, ReplicaID: testReplicaID(m.member), LocalTimeout: time.Second, CommitTimeout: 2 * time.Second}
-		d, err := newAsyncDriver(ctx, cfg, m.log, m.program(), testWindow(), func(msg pb.Message) error {
-			if msg.To <= 2 {
-				g.queue = append(g.queue, msg)
-			}
-			return nil
-		}, func(peer uint64, e pb.Entry) error {
-			if peer == 2 {
-				g.prepare <- e
-			}
-			return nil
-		}, func(_ transferID, ack confirmation) error { g.ack <- ack; return nil })
-		g.check(err)
-		t.Cleanup(d.shutdown)
-		d.bootState.rejoining = false
-		return d
-	}
-	g.a, g.b = start(g.left), start(g.right)
+	g.a, g.b = g.start(g.left), g.start(g.right)
 	g.b.owner.connect(1, [16]byte{1}, [16]byte{2})
 	g.check(g.a.owner.raw.Campaign())
 	g.until(func() bool { return g.a.leader(2) && g.b.applied.Index == 2 })
 	return g
+}
+
+func (g *asyncPair) start(m *rehearsalMember) *asyncDriver {
+	cfg := Config{Clock: g.clock, Transport: &link{closed: make(chan struct{})}, ReplicaID: testReplicaID(m.member), LocalTimeout: time.Second, CommitTimeout: 2 * time.Second}
+	d, err := newAsyncDriver(g.ctx, cfg, m.log, m.program(), testWindow(), func(msg pb.Message) error {
+		if msg.To == g.left.member || msg.To == g.right.member {
+			g.queue = append(g.queue, msg)
+		}
+		return nil
+	}, func(peer uint64, e pb.Entry) error {
+		if peer == g.right.member {
+			g.prepare <- e
+		}
+		return nil
+	}, func(_ transferID, ack confirmation) error { g.ack <- ack; return nil })
+	g.check(err)
+	g.t.Cleanup(func() {
+		select {
+		case <-d.done:
+		default:
+			d.shutdown()
+		}
+	})
+	d.bootState.rejoining = false
+	return d
 }
 
 func (g *asyncPair) until(stop func() bool) {
@@ -83,7 +91,7 @@ func (g *asyncPair) until(stop func() bool) {
 	for !stop() {
 		for _, d := range []*asyncDriver{a, b} {
 			g.check(d.ready(d.read, nil))
-			g.check(d.advance())
+			g.check(d.advanceOwner(g.ctx))
 		}
 		if stop() {
 			return
@@ -92,7 +100,7 @@ func (g *asyncPair) until(stop func() bool) {
 			msg := g.queue[0]
 			g.queue = g.queue[1:]
 			to := a
-			if msg.To == 2 {
+			if msg.To == g.right.member {
 				to = b
 			}
 			g.check(to.receive(g.ctx, peerEvent{message: msg, from: msg.From}))
@@ -100,6 +108,10 @@ func (g *asyncPair) until(stop func() bool) {
 		}
 		if a.owner.raw.HasReady() || b.owner.raw.HasReady() {
 			continue
+		}
+		apply := b.applyLane.done
+		if g.holdApply {
+			apply = nil
 		}
 		select {
 		case <-g.ctx.Done():
@@ -110,23 +122,23 @@ func (g *asyncPair) until(stop func() bool) {
 			g.check(b.complete(r))
 		case r := <-a.applyLane.done:
 			g.check(a.complete(r))
-		case r := <-b.applyLane.done:
+		case r := <-apply:
 			g.check(b.complete(r))
 		case r := <-a.work:
 			g.check(a.prepared(r))
 		case v := <-b.validation:
 			g.check(b.validated(v))
 		case ack := <-g.ack:
-			g.check(a.confirm(2, ack))
+			g.check(a.confirm(g.right.member, ack))
 		case e := <-g.prepare:
 			pin, err := g.left.files.pin(e.Data)
 			g.check(err)
 			raw, err := io.ReadAll(pin.file)
 			g.check(err)
 			g.check(pin.Close())
-			remote := g.right.transfer(g.t, 1, e, raw, e.Term)
-			msg := pb.Message{Type: pb.MsgApp, Term: e.Term, Index: remote.transfer.PreviousIndex, LogTerm: remote.transfer.PreviousTerm, From: 1, To: 2, Entries: []pb.Entry{e}}
-			g.check(b.receive(g.ctx, peerEvent{from: 1, message: msg, pin: remote, prepare: true}))
+			remote := g.right.transfer(g.t, g.left.member, e, raw, e.Term)
+			msg := pb.Message{Type: pb.MsgApp, Term: e.Term, Index: remote.transfer.PreviousIndex, LogTerm: remote.transfer.PreviousTerm, From: g.left.member, To: g.right.member, Entries: []pb.Entry{e}}
+			g.check(b.receive(g.ctx, peerEvent{from: g.left.member, message: msg, pin: remote, prepare: true}))
 		}
 	}
 }
@@ -135,7 +147,7 @@ func (g *asyncPair) call(ctx context.Context) *decisionCall {
 	var data bytes.Buffer
 	in, err := command.Capture(&data, command.Request{Op: command.SetSetting, First: "key", Body: bytes.NewBufferString("true"), Length: 4})
 	g.check(err)
-	return &decisionCall{ctx: ctx, term: 2, input: in, src: io.NewSectionReader(bytes.NewReader(data.Bytes()), 0, int64(data.Len())), choices: command.Facts{Executor: command.WriterExecutor, Canonicalizer: 1}, done: make(chan decisionReply, 1)}
+	return &decisionCall{ctx: ctx, term: g.a.applied.Term, input: in, src: io.NewSectionReader(bytes.NewReader(data.Bytes()), 0, int64(data.Len())), choices: command.Facts{Executor: command.WriterExecutor, Canonicalizer: 1}, done: make(chan decisionReply, 1)}
 }
 
 func TestAsyncPublication(t *testing.T) {
@@ -230,10 +242,40 @@ func TestAsyncStagingWithdrawal(t *testing.T) {
 			c := g.call(g.ctx)
 			g.check(g.a.admit(c))
 			g.until(func() bool { return g.a.work != nil })
-			result := <-g.a.work
-			err := g.a.prepared(result)
-			if !errors.Is(err, ErrWithdrawn) || !errors.Is(err, fault) || len(c.done) != 0 {
+			// Let the owner observe the fault and disconnect itself. Keep
+			// the failure installed through the surviving pair's next write.
+			failed := g.a
+			start := g.clock.Now()
+			err := failed.run(g.ctx)
+			if !errors.Is(err, ErrWithdrawn) || !errors.Is(err, fault) {
 				t.Fatal("lost storage error", err)
+			}
+			select {
+			case <-failed.progress.cfg.Transport.(*link).closed:
+			default:
+				t.Fatal("failed leader still connected")
+			}
+			if !errors.Is((<-c.done).err, ErrWithdrawn) {
+				t.Fatal("failed leader answered success")
+			}
+			g.queue = nil
+			g.left, g.right = g.right, newRehearsalMember(t, 3)
+			g.a, g.b = g.b, g.start(g.right)
+			g.b.owner.connect(2, [16]byte{1}, [16]byte{2})
+			for range 20 {
+				g.clock.Advance(100 * time.Millisecond)
+				g.check(g.a.tick())
+				if g.a.owner.raw.BasicStatus().RaftState == raft.StatePreCandidate {
+					break
+				}
+			}
+			g.until(func() bool { return g.a.leader(3) && g.b.applied.Index == 3 })
+			next := g.call(g.ctx)
+			g.check(g.a.admit(next))
+			g.until(func() bool { return len(next.done) > 0 && g.b.applied.Index == 4 })
+			g.check((<-next.done).err)
+			if !failed.progress.stopped() || g.clock.Now().Sub(start) >= 75*time.Second || g.left.data.Current() != g.right.data.Current() || g.a.applied.Sequence != 1 {
+				t.Fatal("surviving pair missed failover target")
 			}
 		})
 	}
@@ -320,7 +362,7 @@ func TestAsyncReplayWindow(t *testing.T) {
 	}
 	g := newAsyncPair(t)
 	c := g.call(g.ctx)
-	g.a.debt.remaining[3] = 65000
+	g.a.debt.limits[voterPair{1, 2}] = pairLimit{fixed: 73 * time.Second, step: time.Second}
 	g.check(g.a.admit(c))
 	g.until(func() bool { return len(c.done) > 0 })
 	if !errors.Is((<-c.done).err, errReplayDebt) {
@@ -329,5 +371,98 @@ func TestAsyncReplayWindow(t *testing.T) {
 	g.until(func() bool { return g.a.applied.Index == 3 })
 	if g.left.data.Current().Sequence != 0 {
 		t.Fatal("rejected command published")
+	}
+}
+func TestAsyncPrepareDuringApply(t *testing.T) {
+	g := newAsyncPair(t)
+	g.holdApply = true
+	first := g.call(g.ctx)
+	g.check(g.a.admit(first))
+	g.until(func() bool { return len(first.done) > 0 && len(g.b.applyLane.pending) > 0 })
+	g.check((<-first.done).err)
+	second := g.call(g.ctx)
+	g.check(g.a.admit(second))
+	g.until(func() bool { return g.b.owner.lanes[1].id.Index == 4 })
+	if g.b.applied.Index != 2 || g.b.validation != nil {
+		t.Fatal("validation raced prior apply")
+	}
+	g.holdApply = false
+	g.until(func() bool { return len(second.done) > 0 && g.b.applied.Index == 4 })
+	g.check((<-second.done).err)
+	if g.left.data.Current() != g.right.data.Current() || g.a.applied.Sequence != 2 {
+		t.Fatal("lost second decision")
+	}
+}
+
+func TestAsyncFixedPreparationBudget(t *testing.T) {
+	for _, steps := range []int{3, 10} {
+		g := newAsyncPair(t)
+		prepare := g.a.program.Prepare
+		g.a.program.Prepare = func(ctx context.Context, in command.Input, src *io.SectionReader, f command.Facts) (Candidate, error) {
+			for range steps {
+				g.clock.Advance(500 * time.Millisecond)
+				StepCompleted(ctx)
+			}
+			return prepare(ctx, in, src, f)
+		}
+		c := g.call(g.ctx)
+		g.check(g.a.admit(c))
+		g.until(func() bool { return g.a.work != nil })
+		err := g.a.prepared(<-g.a.work)
+		if steps == 3 {
+			g.check(err)
+			g.until(func() bool { return len(g.ack) > 0 })
+			g.clock.Advance(500 * time.Millisecond)
+		} else if !errors.Is(err, ErrWithdrawn) {
+			t.Fatal("durable steps renewed preparation budget", err)
+		}
+		if !g.a.progress.stopped() || g.a.owner.log.last != 2 || len(c.done) != 0 {
+			t.Fatal("preparation exceeded fixed deadline")
+		}
+	}
+}
+func TestAsyncDegradedService(t *testing.T) {
+	g := newAsyncPair(t)
+	// The third voter can afford two publications but no replay.
+	for _, pair := range []voterPair{{1, 3}, {2, 3}} {
+		g.a.debt.limits[pair] = pairLimit{fixed: 72 * time.Second, step: time.Second}
+	}
+	write := func(index uint64) {
+		c := g.call(g.ctx)
+		g.check(g.a.admit(c))
+		g.until(func() bool { return len(c.done) > 0 && g.b.applied.Index >= index })
+		g.check((<-c.done).err)
+	}
+	write(3)
+	write(4)
+	if _, ok := g.a.debt.remaining[3]; ok {
+		t.Fatal("absent voter counted as ready")
+	}
+	g.a.maybeCompact(g.ctx)
+	if !g.a.compacting {
+		t.Fatal("no recovery snapshot requested")
+	}
+	g.check(g.a.saved(<-g.a.building))
+	g.until(func() bool { return !g.a.compacting })
+	snap, err := g.a.index.Snapshot()
+	g.check(err)
+	g.queue = nil
+	g.right = newRehearsalMember(t, 3)
+	g.b = g.start(g.right)
+	g.b.owner.connect(1, [16]byte{1}, [16]byte{2})
+	source, err := g.left.root.Open(checkpointName(snap))
+	g.check(err)
+	msg := pb.Message{Type: pb.MsgSnap, From: 1, To: 3, Term: 2, Snapshot: &snap}
+	g.check(g.b.receive(g.ctx, peerEvent{from: 1, message: msg, snapshot: source}))
+	g.until(func() bool { return g.b.applied.Index == 4 })
+	if g.right.data.Current() != g.left.data.Current() {
+		t.Fatal("snapshot mismatch")
+	}
+	if _, ok := g.a.debt.remaining[3]; ok {
+		t.Fatal("snapshot alone requalified voter")
+	}
+	write(5)
+	if g.a.debt.remaining[3] != 1 || g.right.data.Current() != g.left.data.Current() {
+		t.Fatal("missing requalification after confirmation")
 	}
 }

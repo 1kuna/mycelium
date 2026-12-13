@@ -2,6 +2,8 @@ package shared
 
 import (
 	"errors"
+	"maps"
+	"slices"
 	"time"
 
 	"go.etcd.io/raft/v3/quorum"
@@ -42,8 +44,9 @@ type voterPair struct{ a, b uint64 }
 // position and retention of this seal. Other voters owe the entire
 // command until an independently verified progress report covers it.
 type replayWindow struct {
-	limits    map[voterPair]pairLimit
-	remaining map[uint64]uint64
+	limits          map[voterPair]pairLimit
+	remaining       map[uint64]uint64
+	snapshotThrough uint64
 }
 
 func (w *replayWindow) reserve(r *reservation) error {
@@ -51,33 +54,46 @@ func (w *replayWindow) reserve(r *reservation) error {
 	if err != nil {
 		return err
 	}
-	next := make(map[uint64]uint64)
-	eligible := make(map[uint64]bool)
-	for peer := range r.voters.IDs() {
-		if r.votes[peer] {
-			next[peer] = 1 // publication
-			eligible[peer] = true
-			continue
-		}
-		previous, known := w.remaining[peer]
-		if !known {
-			continue
-		}
-		if previous == ^uint64(0) || f.Steps > ^uint64(0)-previous-1 {
-			return errReplayDebt
-		}
-		next[peer] = previous + f.Steps + 1
-		eligible[peer] = true
-	}
-	if r.voters.VoteResult(eligible) != quorum.VoteWon {
+	if !r.votes[r.leader] || r.voters.VoteResult(r.votes) != quorum.VoteWon {
 		return errReplayDebt
 	}
-	for left, a := range next {
-		for right, b := range next {
-			if left < right && !w.limits[voterPair{left, right}].allows(a, b) {
-				return errReplayDebt
+	next := make(map[uint64]uint64)
+	fits := func(peer, steps uint64) bool {
+		for other, debt := range next {
+			pair := voterPair{min(peer, other), max(peer, other)}
+			if !w.limits[pair].allows(steps, debt) {
+				return false
 			}
 		}
+		return true
+	}
+
+	// Every confirming pair must be qualified, including both sides of
+	// a joint configuration. Only a fresh seal can readmit a laggard.
+	voters := slices.Sorted(maps.Keys(r.voters.IDs()))
+	for _, peer := range voters {
+		if r.votes[peer] {
+			if !fits(peer, 1) {
+				return errReplayDebt
+			}
+			next[peer] = 1
+		}
+	}
+	for _, peer := range voters {
+		previous, known := w.remaining[peer]
+		if r.votes[peer] || !known {
+			continue
+		}
+		if previous < ^uint64(0)-f.Steps {
+			steps := previous + f.Steps + 1
+			if fits(peer, steps) {
+				next[peer] = steps
+				continue
+			}
+		}
+		// Stop charging this voter once. After publication compact through
+		// this entry so a returning peer can recover from a verified root.
+		w.snapshotThrough = f.Index
 	}
 	w.remaining = next
 	return nil

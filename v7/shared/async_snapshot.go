@@ -18,9 +18,11 @@ type snapshotResult struct {
 // Save on the snapshot worker while appends continue. Only the append
 // FIFO may publish coverage and reclaim a prefix. Apply may be ahead
 // of the owner's notification, so check the durable log at publication.
-func (s *asyncStorage) maybeCompact(ctx context.Context) {
+func (r *asyncRound) maybeCompact(ctx context.Context) {
+	s := r.asyncStorage
 	first, err := s.index.FirstIndex()
-	if err != nil || s.installing || s.compacting || s.applied.Index < first+descriptorLimit/2 {
+	degraded := first <= r.debt.snapshotThrough && r.debt.snapshotThrough <= s.applied.Index
+	if err != nil || s.installing || s.compacting || !degraded && s.applied.Index < first+descriptorLimit/2 {
 		return
 	}
 	out := make(chan snapshotResult, 1)

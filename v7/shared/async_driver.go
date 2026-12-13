@@ -32,6 +32,11 @@ type peerEvent struct {
 	ack              *confirmation
 }
 
+type validationRequest struct {
+	id    transferID
+	entry pb.Entry
+}
+
 type validationResult struct {
 	id    transferID
 	entry pb.Entry
@@ -46,6 +51,7 @@ type asyncDriver struct {
 	control, bulk        chan peerEvent
 	ticks                chan struct{}
 	commands, background chan *decisionCall
+	queued               *validationRequest
 	validation           chan validationResult
 	validationStop       context.CancelFunc
 	replyPeer            func(transferID, confirmation) error
@@ -85,8 +91,24 @@ func newAsyncDriver(ctx context.Context, cfg Config, disk *logStore, program Com
 	return d, nil
 }
 
-func (d *asyncDriver) validate(ctx context.Context, id transferID, e pb.Entry) error {
-	if d.privateBusy || len(d.applyLane.pending) != 0 || len(d.waiting) != 0 || d.owner.canValidate(id, e) != nil {
+// A preparation may overtake the preceding commit or apply completion.
+// Keep one descriptor. The lane owns its pin until replacement or append.
+func (d *asyncDriver) advanceOwner(ctx context.Context) error {
+	if err := d.advance(); err != nil || d.queued == nil {
+		return err
+	}
+	id, e := d.queued.id, d.queued.entry
+	lane := d.owner.lanes[id.From]
+	status := d.owner.raw.BasicStatus()
+	if lane == nil || lane.pin == nil || lane.id != id || status.Term != id.SendingTerm || status.Lead != id.From || d.applied.Index > id.PreviousIndex {
+		d.queued = nil
+		return nil
+	}
+	if d.privateBusy || d.installing || len(d.applyLane.pending) != 0 || len(d.waiting) != 0 || d.applied.Index < id.PreviousIndex {
+		return nil
+	}
+	d.queued = nil
+	if d.owner.canValidate(id, e) != nil {
 		return nil
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -197,7 +219,8 @@ func (d *asyncDriver) receive(ctx context.Context, event peerEvent) error {
 						return nil
 					}
 					if event.prepare {
-						return d.validate(ctx, l.id, e)
+						d.queued = &validationRequest{id: l.id, entry: e}
+						return d.advanceOwner(ctx)
 					}
 					if err := o.append(m, l.id, l.pin); err != nil && !errors.Is(err, raft.ErrStepPeerNotFound) {
 						return err
@@ -255,7 +278,7 @@ func (d *asyncDriver) run(ctx context.Context) error {
 		if err := d.ready(d.read, nil); err != nil {
 			return err
 		}
-		if err := d.advance(); err != nil {
+		if err := d.advanceOwner(ctx); err != nil {
 			return err
 		}
 		if d.owner.raw.HasReady() {
