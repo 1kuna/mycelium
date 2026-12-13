@@ -1,11 +1,15 @@
 package runtime
 
 import (
+	"crypto/sha256"
 	"errors"
+	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -16,6 +20,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
 	"mycelium/v7/env"
+	"mycelium/v7/files"
 	scheduler "mycelium/v7/plan"
 )
 
@@ -585,6 +590,57 @@ test "$(/bin/cat "$PAYLOAD")" = published
 				t.Fatalf("migration interfered with the published entry: %+v", exit)
 			}
 		})
+	}
+}
+
+func TestDarwinSeatbeltStagedInputs(t *testing.T) {
+	// Protect the fixture as the worker's home even when TMPDIR is outside /Users.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	install := filepath.Join(home, ".local", "share", "mycelium")
+	state := filepath.Join(install, "worker", "v7")
+	cache := filepath.Join(state, "cache", "inputs")
+	model := contract.ModelSnapshot{Repo: "fixture/tiny", Revision: strings.Repeat("a", 40)}
+	tree := filepath.Join(cache, contract.ModelKey(model))
+	credential := filepath.Join(tree, "protected")
+	sibling := filepath.Join(cache, "trees", "other", "model.bin")
+	foreign := filepath.Join(state, "attempts", "other", "work", "data")
+	// Seed a warm snapshot and a cold shared file without contacting a hub.
+	for _, path := range []string{filepath.Join(tree, "model.bin"), filepath.Join(home, "source"), credential, sibling, foreign} {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := spec(t, `
+set -eu
+test "$(cat "$MYCE_MODEL_TINY/model.bin")" = fixture
+test "$(cat "$MYCE_INPUT_DATA")" = fixture
+for path in "$@"; do
+    if cat "$path"; then exit 1; fi
+done
+if (echo changed > "$MYCE_MODEL_TINY/model.bin"); then exit 2; fi
+`)
+	s.Command = append(s.Command, "fixture", credential, sibling, foreign)
+	stager := files.NewStager(cache, home, nil, nil)
+	staged, err := stager.Stage(t.Context(), contract.Launch{
+		Models: map[string]contract.ModelSnapshot{"tiny": model},
+		SharedInputs: map[string]contract.SharedInput{
+			"data": {NAS: "source", SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("fixture"))), SizeBytes: 7},
+		},
+	}, s.Dirs.Work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	maps.Copy(s.Env, staged.Env)
+	s.InputPaths = slices.Sorted(maps.Values(staged.Env))
+	var logs logBuf
+	s.Isolation, s.Logs = "sandboxed", &logs
+	r := New(Config{StateRoot: state, Hide: []string{install}, Credentials: []string{credential}})
+	if exit := waitExitOf(t, start(t, r, s), 5*time.Second); exit.Code != 0 || exit.Signaled {
+		t.Fatalf("staged input access: %+v\n%s", exit, logs.String())
 	}
 }
 
