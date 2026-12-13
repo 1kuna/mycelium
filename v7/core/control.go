@@ -2,11 +2,13 @@ package core
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"strings"
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -415,7 +417,7 @@ func (q *Queue) setReservation(r contract.HostOff) (contract.HostState, error) {
 			if current.Active(w.now) {
 				return apiErr(409, "reservation_conflict", "the host already has a reservation")
 			}
-			jobs, err := w.reservationJobs(claim.Jobs)
+			jobs, err := w.reservationJobs(q.machines[r.Machine], claim.Jobs)
 			if err != nil {
 				return err
 			}
@@ -434,12 +436,19 @@ func (q *Queue) setReservation(r contract.HostOff) (contract.HostState, error) {
 	if err != nil {
 		return contract.HostState{}, err
 	}
+	// The previous plan may offer a build that would take the reserved
+	// RAM. Let the next plan choose among the currently eligible jobs.
+	if q.plan.Prewarm[r.Machine] != nil {
+		q.plan.Prewarm = maps.Clone(q.plan.Prewarm)
+		delete(q.plan.Prewarm, r.Machine)
+	}
 	return q.hostState(r.Machine), nil
 }
 
 // Resolve from the live set only. A fan-out runs through its pieces, in
 // declaration order. No retained job or attempt rows need to be loaded.
-func (w *txn) reservationJobs(ids []string) ([]string, error) {
+func (w *txn) reservationJobs(host *machine, ids []string) ([]string, error) {
+	mv := staticMachine(host)
 	taken := map[string]bool{}
 	for _, m := range w.q.machines {
 		if r := m.rec.Reservation; r.Active(w.now) {
@@ -461,6 +470,13 @@ func (w *txn) reservationJobs(ids []string) ([]string, error) {
 			}
 			if taken[piece] {
 				return nil, apiErr(409, "reservation_conflict", "a job can appear in only one reservation, once")
+			}
+			view := w.q.jobView(j, nil)
+			if !slices.ContainsFunc(view.Variants, func(v contract.Variant) bool {
+				_, why := plan.StaticFit(&view, &v, &mv)
+				return why == ""
+			}) {
+				return nil, apiErr(400, "reservation_invalid", "job "+piece+" cannot run on "+mv.ID)
 			}
 			taken[piece] = true
 			jobs = append(jobs, piece)

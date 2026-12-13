@@ -534,9 +534,6 @@ func ruleOut(jv *contract.JobView, v *contract.Variant, m *machine) string {
 	if why := hardwareRule(jv, v, m.v); why != "" {
 		return why
 	}
-	if jv.ResumeTargets != nil && !slices.ContainsFunc(jv.ResumeTargets, func(t contract.ExecutionTarget) bool { return t.On(lane.Kind) == v.Target.On(lane.Kind) }) {
-		return "its checkpoint can't resume on this target"
-	}
 	for _, t := range v.Tools {
 		if !slices.Contains(lane.Tools, t) {
 			return "missing tool " + t
@@ -555,6 +552,8 @@ func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.Machine
 	switch {
 	case !ok:
 		return "no variant for " + inv.Kind.OS + "/" + inv.Kind.Arch
+	case jv.ResumeTargets != nil && !slices.ContainsFunc(jv.ResumeTargets, func(t contract.ExecutionTarget) bool { return t.On(lane.Kind) == v.Target.On(lane.Kind) }):
+		return "its checkpoint can't resume on this target"
 	case !v.AllowsNodeTarget(v.Target.On(lane.Kind)):
 		return "the locked Pixi Node layer does not cover this OS and architecture"
 	case v.UsesWheelImages() && !inv.WheelImages:

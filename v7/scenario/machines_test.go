@@ -118,6 +118,51 @@ func TestHostReservation(t *testing.T) {
 	f.until("spare room returns to normal admission", m.runsAny(small.ID))
 }
 
+func TestReservationRequiresHostFit(t *testing.T) {
+	f := newFleet(t, cpuBox, largeGPU)
+	for _, id := range f.order {
+		f.hostOff(contract.HostOff{Machine: id, Off: true})
+	}
+	m := f.machine("cpu-a")
+	small := f.submit(sized(command("small"), 8))
+	large := f.submit(sized(command("large"), 96))
+	claim := contract.HostOff{Machine: m.id, Action: "reserve", Reservation: &contract.Reservation{
+		Jobs: []string{small.ID, large.ID}, Until: f.clock.Now().Add(time.Hour),
+	}}
+	status, body := f.call("POST", "/api/hosts/"+m.id+"/maintenance", claim)
+	if status != http.StatusBadRequest || !bytes.Contains(body, []byte(large.ID)) {
+		t.Fatalf("incompatible job: %d %s", status, body)
+	}
+	claim.Reservation.Jobs = []string{small.ID}
+	f.hostOff(claim) // the failed request left no partial reservation
+}
+
+func TestReservationLetsProducerPrepare(t *testing.T) {
+	f := newFleet(t, smallGPU)
+	m := f.machine("small-gpu-a")
+	f.hostOff(contract.HostOff{Machine: m.id, Off: true})
+	spec, key := gpuLock("producer")
+	spec.Outputs = map[string]string{"out": "out"}
+	producer := f.submit(sized(spec, 32))
+	consumer := sized(command("consumer"), 48)
+	consumer.After = &contract.PieceDependency{Job: producer.ID, Outputs: map[string]string{"in": "out"}}
+	job := f.submit(consumer)
+	f.hostOff(contract.HostOff{Machine: m.id, Action: "reserve", Reservation: &contract.Reservation{
+		Jobs: []string{job.ID}, Until: f.clock.Now().Add(time.Hour),
+	}})
+	f.hostOff(contract.HostOff{Machine: m.id})
+	f.step()
+	if m.reply.PrepareKey != key {
+		t.Fatalf("producer did not get a build: %q", m.reply.PrepareKey)
+	}
+	m.ready = []string{key}
+	f.until("producer runs", m.runsAny(producer.ID))
+	if err := m.exit(producer.ID, 0, map[string]string{"out": "data"}); err != nil {
+		t.Fatal(err)
+	}
+	f.until("consumer runs after producer", m.runsAny(job.ID))
+}
+
 func TestReservationExpiryResumesTimedLender(t *testing.T) {
 	f := newFleet(t, cpuBox)
 	m := f.machine("cpu-a")

@@ -96,7 +96,9 @@ myce pause LENDER_ID --yield --project PROJECT --reason "lending capacity" --unt
 
 For a non-resumable lender, add `--confirm-restart` only if losing progress is acceptable. A previously resumed service that is already queued can go last in the reservation. A queued fan-out expands to its live pieces in order.
 
-One reservation per host protects the pending jobs' estimated room as it frees. Running work continues. Other jobs use spare room and other hosts by normal rank. Each confirmed start, cancellation or pause removes that job's claim. `myce status` shows the reservation ID, remaining jobs and expiry. To end it early use `myce host unreserve HOST RESERVATION_ID`. To end the lender's pause early use `myce resume LENDER_ID`.
+Each job must fit the host's registered capacity. The queue skips jobs waiting for upstream results or no longer compatible with the host. They keep their place and claim room only when eligible again.
+
+One reservation per host protects the pending jobs' estimated room as it frees. The reservation waits for natural release. Normal rank and preemption apply to spare room and other hosts. Each confirmed start, cancellation or pause removes that job's claim. `myce status` shows the reservation ID, remaining jobs and expiry. To end it early use `myce host unreserve HOST RESERVATION_ID`. To end the lender's pause early use `myce resume LENDER_ID`.
 
 ## 8. Results
 

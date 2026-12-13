@@ -27,6 +27,7 @@ type machine struct {
 	borrower  holder    // scratch room charged while checking a fence
 	fences    []*fence
 	spare     *machine         // room after pending reservation claims
+	claimant  *job             // first eligible or launching job, until confirmed start
 	block     *contract.Reason // the whole machine is withheld from new work
 	scarcity  int
 	openings  int
