@@ -101,19 +101,20 @@ type Queue struct {
 }
 
 // A standalone decision owns the writer from staging through publication.
-// During I/O, only check-ins may inspect the still-committed state. Check-ins
-// that need a write get the next turn ahead of ordinary queue operations.
+// During I/O, only check-ins may inspect the still-committed state. Hand
+// off directly to the oldest waiter in each class, alternating when both
+// have work. Arrivals cannot take a turn already promised to a waiter.
 type queueLock struct {
-	state   sync.Mutex
-	ready   *sync.Cond
-	writing bool
-	waiting int
+	state              sync.Mutex
+	reserved           bool // outside the lock for I/O or handing off to the next owner
+	checkins, ordinary []chan struct{}
+	ordinaryNext       bool
 }
 
 func (m *queueLock) Lock() {
 	m.state.Lock()
-	for m.writing || m.waiting > 0 {
-		m.ready.Wait()
+	if m.reserved {
+		m.wait(&m.ordinary)
 	}
 }
 
@@ -121,39 +122,44 @@ func (m *queueLock) TryLock() bool {
 	if !m.state.TryLock() {
 		return false
 	}
-	if m.writing || m.waiting > 0 {
+	if m.reserved {
 		m.state.Unlock()
 		return false
 	}
 	return true
 }
 
-func (m *queueLock) Unlock() { m.state.Unlock() }
+func (m *queueLock) wait(line *[]chan struct{}) {
+	turn := make(chan struct{})
+	*line = append(*line, turn)
+	m.state.Unlock()
+	<-turn
+	m.state.Lock()
+}
 
-func (m *queueLock) waitCheckin() {
-	m.waiting++
-	for m.writing {
-		m.ready.Wait()
+func (m *queueLock) Unlock() {
+	switch {
+	case len(m.ordinary) > 0 && (m.ordinaryNext || len(m.checkins) == 0):
+		close(m.ordinary[0])
+		m.ordinary = m.ordinary[1:]
+		m.ordinaryNext = false
+	case len(m.checkins) > 0:
+		close(m.checkins[0])
+		m.checkins = m.checkins[1:]
+		m.ordinaryNext = true
+	default:
+		m.reserved = false
+		m.ordinaryNext = false
 	}
-	m.waiting--
-	if m.waiting == 0 {
-		m.ready.Broadcast()
-	}
+	m.state.Unlock()
 }
 
 // Keep the decision reserved even if the store rolls back. The caller
 // regains exclusive access before handling either result.
 func (m *queueLock) outside(fn func()) {
-	if m.ready == nil {
-		m.ready = sync.NewCond(&m.state)
-	}
-	m.writing = true
+	m.reserved = true
 	m.state.Unlock()
-	defer func() {
-		m.state.Lock()
-		m.writing = false
-		m.ready.Broadcast()
-	}()
+	defer m.state.Lock()
 	fn()
 }
 
@@ -793,10 +799,6 @@ func (w *txn) install() {
 		}
 	}
 	for id, a := range w.attempts {
-		if old := q.attempts[id]; old != nil {
-			// A heartbeat may have advanced volatile progress during commit.
-			a.App = old.App
-		}
 		if a.StartedAt != nil && a.EndedAt != nil {
 			if j := w.view(a.Ref.Job); j != nil && j.Spec.Class == "production" {
 				q.recordExtensionUse(j.Spec.ExtensionDigest, *a.EndedAt)

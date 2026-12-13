@@ -80,20 +80,22 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	}
 	q.noteContact(c)
 	q.mu.state.Lock()
-	defer q.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return contract.CheckinReply{}, err
-	}
-	if q.mu.writing {
+	if q.mu.reserved {
+		if err := ctx.Err(); err != nil {
+			q.mu.state.Unlock()
+			return contract.CheckinReply{}, err
+		}
 		if reply, ok := q.heartbeat(c); ok {
+			q.mu.state.Unlock()
 			return reply, nil
 		}
 		// Reconcile from scratch after the previous decision installs or
 		// rolls back. Never send a directive from the speculative pass.
-		q.mu.waitCheckin()
-		if err := ctx.Err(); err != nil {
-			return contract.CheckinReply{}, err
-		}
+		q.mu.wait(&q.mu.checkins)
+	}
+	defer q.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return contract.CheckinReply{}, err
 	}
 	now := q.clock.Now()
 	var reply contract.CheckinReply
@@ -110,11 +112,19 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 
 // Run the same reconciliation against committed memory. Only a report
 // requiring no durable work and returning no custody decisions can pass a
-// writer. A concurrent session change or inventory removal must settle first.
+// writer. An expiry can turn an apparently steady live report into a
+// recovery. Include every attempt on this machine, even omitted grants.
 func (q *Queue) heartbeat(c contract.Checkin) (contract.CheckinReply, bool) {
 	var reply contract.CheckinReply
-	if w := q.pending; w != nil && (w.reportFence == c.Machine || w.machines[c.Machine] != nil) {
-		return reply, false
+	if w := q.pending; w != nil {
+		if w.reportFence == c.Machine || w.machines[c.Machine] != nil {
+			return reply, false
+		}
+		for _, a := range w.attempts {
+			if a.Machine == c.Machine {
+				return reply, false
+			}
+		}
 	}
 	d := q.local()
 	var staged *txn
