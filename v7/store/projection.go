@@ -116,6 +116,9 @@ func (seed *DB) ConvertSeed(ctx context.Context, dst *paged.Store) error {
 				if (table == Machines || table == "receipts") && col == 2 {
 					return indexSessions(b, table, row)
 				}
+				if table == Extensions && col == 2 {
+					return indexExtension(b, columnKey(table, row, col))
+				}
 				if (table == Jobs || table == Attempts) && col == 2 {
 					return indexControl(ctx, t.tx, b, columnKey(table, row, col), table)
 				}

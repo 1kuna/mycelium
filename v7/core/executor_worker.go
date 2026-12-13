@@ -31,7 +31,6 @@ const (
 	workerLaunch
 	workerEvidence
 	workerDetails
-	workerCheckpoint
 )
 
 func workerKey(index uint64, id string) paged.Key {
@@ -229,6 +228,9 @@ const (
 	custodyPeers
 	custodyFleet
 	custodyDeletions
+	custodyInputs
+	custodyPreparation
+	custodyExtensions
 	custodyDecide
 	custodyIndex
 	custodyWrite
@@ -239,15 +241,17 @@ const (
 	custodyInput = 100 + iota
 	custodyOutput
 	custodySelected
+	custodyExtension
 )
 
 type custodyProgress struct {
-	After                 paged.Key
-	Deletion              uint64
-	Inputs, Outputs, Page uint64
-	Output, Kept          uint64
-	Offset                uint32
-	Graph                 jobProgress
+	After                    paged.Key
+	Deletion, Preparation    uint64
+	Range, InputPage         uint64
+	Inputs, Outputs, Page    uint64
+	Output, Kept, Checkpoint uint64
+	Offset                   uint32
+	Graph                    jobProgress
 }
 
 type custodyStep struct {
@@ -258,16 +262,27 @@ type custodyStep struct {
 	output         bytes.Buffer
 	advertisements map[contract.AttemptRef]*launchBasis
 	retained       map[contract.AttemptRef]store.PagedAttempt
+	inputs         []custodyInputKeys
+}
+
+type custodyInputKeys struct {
+	ID, Class string
+	State     contract.JobState
+	Keys      []string
 }
 
 type custodyInputRow struct {
-	Peer      *custodyPeer        `json:",omitempty"`
-	Retained  *store.PagedAttempt `json:",omitempty"`
-	FileBytes uint64              `json:",omitempty"`
-	Grant     store.PagedAttempt  `json:",omitzero"`
-	Job       pagedJob            `json:",omitzero"`
-	Usage     store.Use           `json:",omitzero"`
-	Basis     *launchBasis        `json:",omitempty"`
+	Extension       *store.RegisteredExtension `json:",omitempty"`
+	Preparation     *pagedJob                  `json:",omitempty"`
+	Inputs          *custodyInputKeys          `json:",omitempty"`
+	Peer            *custodyPeer               `json:",omitempty"`
+	Retained        *store.PagedAttempt        `json:",omitempty"`
+	CheckpointBytes uint64                     `json:",omitempty"`
+	FileBytes       uint64                     `json:",omitempty"`
+	Grant           store.PagedAttempt         `json:",omitzero"`
+	Job             pagedJob                   `json:",omitzero"`
+	Usage           store.Use                  `json:",omitzero"`
+	Basis           *launchBasis               `json:",omitempty"`
 }
 
 type custodyEffects struct {
@@ -318,6 +333,12 @@ func (a *adminCommand) custody(v *paged.View, t *store.PagedTx, c *paged.Cursor,
 		err = s.scanFleet()
 	case custodyDeletions:
 		err = s.scanDeletions()
+	case custodyInputs:
+		err = s.scanInputs()
+	case custodyPreparation:
+		err = s.scanPreparation()
+	case custodyExtensions:
+		err = s.scanExtension()
 	case custodyDecide:
 		err = s.decide()
 		if err == nil && s.output.Len() != 0 {
@@ -359,15 +380,26 @@ func writeCustodyPages(b *paged.Batch, index uint64, count *uint64, data []byte)
 
 func (s *custodyStep) addInput(row custodyInputRow) error {
 	var data bytes.Buffer
+	if err := json.NewEncoder(&data).Encode(row); err != nil {
+		return err
+	}
+	return s.appendInput(data.Bytes())
+}
+
+func (s *custodyStep) appendInput(part []byte) error {
+	var data bytes.Buffer
 	if s.Inputs != 0 {
 		if err := s.v.Copy(custodyPage(custodyInput, s.Inputs), &data); err != nil {
 			return err
 		}
 		s.Inputs--
 	}
-	if err := json.NewEncoder(&data).Encode(row); err != nil {
-		return err
+	// Reserve the packed decision image across all scans, including
+	// repeated reads of the same value. No individual row resets it.
+	if uint64(data.Len()+len(part))+s.Inputs*paged.PageSize > paged.StepPages*paged.PageSize {
+		return paged.ErrBusy
 	}
+	data.Write(part)
 	return writeCustodyPages(s.tx.Batch(), custodyInput, &s.Inputs, data.Bytes())
 }
 
@@ -384,16 +416,10 @@ func readWorkerRow(v *paged.View, table, id string, dst any) (bool, error) {
 
 func readWorkerJSON(v *paged.View, key paged.Key, dst any) error {
 	var data bytes.Buffer
-	var scan paged.ValueScan
-	for {
-		done, err := v.Reduce(key, &data, &scan)
-		if err != nil {
-			return err
-		}
-		if done {
-			return json.Unmarshal(data.Bytes(), dst)
-		}
+	if err := v.CopyStructured(key, &data); err != nil {
+		return err
 	}
+	return json.Unmarshal(data.Bytes(), dst)
 }
 
 func attachEvidence(v *paged.View, c *contract.Checkin) error {
@@ -482,13 +508,16 @@ func (s *custodyStep) scan() error {
 	if err != nil {
 		return err
 	}
+	if err := s.selectExtension(job); err != nil {
+		return err
+	}
 	row.Job = *job
 	if s.req.op == command.Checkin {
 		basis, size, err := launchRanges(s.v, *job)
 		if err != nil {
 			return err
 		}
-		row.FileBytes = size
+		row.FileBytes, row.CheckpointBytes = size, basis.CheckpointBytes
 		if local && a.Executable() && !a.Reported && a.Stop == nil {
 			key := workerKey(workerLaunch, store.AttemptID(a.Ref))
 			rec, err := s.v.Seek(key)
@@ -607,8 +636,147 @@ func (s *custodyStep) scanDeletions() error {
 		}
 		return s.addInput(custodyInputRow{Retained: &a})
 	}
-	s.c.Phase = custodyDecide
+	s.c.Phase = custodyPreparation
+	if s.req.op == command.Checkin {
+		s.c.Phase = custodyInputs
+	}
 	return nil
+}
+
+// Retention covers queued work and other machines' grants as well as
+// this round's attempts. Walk the same indexed ranges that authorize a
+// launch. A checkpoint and its marker are private resume data.
+func (s *custodyStep) scanInputs() error {
+	next, key, err := store.NextLiveJob(s.v, s.custodyProgress.After)
+	if err == io.EOF {
+		s.custodyProgress.After = paged.Key{}
+		s.c.Phase = custodyPreparation
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var j pagedJob
+	if key.Space != 0 {
+		if err := readJSON(s.v, key, &j); err != nil {
+			return err
+		}
+	}
+	ranges := launchKeys(j)
+	for needsInputs(j.State) && s.Range < launch.Checkpoint {
+		k := ranges[s.Range]
+		if k.Space == 0 {
+			s.Range++
+			continue
+		}
+		var r store.LaunchRange
+		if err := readJSON(s.v, store.LaunchRangeKey(k), &r); err != nil && !errors.Is(err, paged.ErrMissing) {
+			return err
+		}
+		shared := s.Range == launch.Shared && j.PieceNumber != 0
+		files := r.Inputs
+		if s.InputPage < r.InputPages {
+			s.InputPage++
+			if err := readJSON(s.v, store.InputPageKey(k, s.InputPage), &files); err != nil {
+				return err
+			}
+		} else {
+			s.Range++
+			s.InputPage = 0
+		}
+		input := custodyInputKeys{ID: j.ID, Class: j.Spec.Class, State: j.State}
+		for _, f := range files {
+			if shared {
+				shadowed, err := shadowedInput(s.v, j.SpecRef, j.PieceNumber, f.Ordinal)
+				if err != nil {
+					return err
+				}
+				if shadowed {
+					continue
+				}
+			}
+			input.Keys = append(input.Keys, f.Key)
+		}
+		if len(input.Keys) > 0 {
+			slices.Sort(input.Keys)
+			input.Keys = slices.Compact(input.Keys)
+			return s.addInput(custodyInputRow{Inputs: &input})
+		}
+		if s.InputPage != 0 {
+			return nil
+		}
+	}
+	s.Range = 0
+	s.custodyProgress.After = next
+	return nil
+}
+
+func (s *custodyStep) scanPreparation() error {
+	m := s.req.custodyBase.previous
+	if m == nil || m.Preparation == nil || s.Preparation >= uint64(len(m.Preparation.Jobs)) {
+		s.custodyProgress.After = custodyPage(custodyExtension, 0)
+		s.c.Phase = custodyExtensions
+		return nil
+	}
+	id := m.Preparation.Jobs[s.Preparation]
+	s.Preparation++
+	j, err := loadWorkerJob(s.v, id)
+	if err != nil {
+		return err
+	}
+	if err := s.selectExtension(j); err != nil {
+		return err
+	}
+	return s.addInput(custodyInputRow{Preparation: j})
+}
+
+// One immutable registration per operation, even when every piece uses
+// the same lock. The work index holds a key, never the bundle itself.
+func (s *custodyStep) selectExtension(j *pagedJob) error {
+	if j.State.Terminal() || j.Spec.ExtensionDigest == "" {
+		return nil
+	}
+	key, err := store.WorkerExtension(s.v, j.Spec.ExtensionDigest)
+	if err != nil {
+		return err
+	}
+	row := key.Seq
+	if key.Space == paged.Extension {
+		row = key.Owner
+	}
+	return putJSON(s.tx.Batch(), custodyPage(custodyExtension, row), key)
+}
+
+// Persist the verified byte position and packed prefix together. An
+// interrupted read resumes on the same object, including in a JSON string.
+func (s *custodyStep) scanExtension() error {
+	rec, err := s.v.Next(s.custodyProgress.After)
+	if err == io.EOF || err == nil && (rec.Space != paged.Work || rec.Owner != custodyExtension) {
+		s.custodyProgress.After = paged.Key{}
+		s.c.Phase = custodyDecide
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var source paged.Key
+	if err := readJSON(s.v, rec.Key, &source); err != nil {
+		return err
+	}
+	scan := &s.c.Pair[0]
+	var part bytes.Buffer
+	if scan.Offset == 0 {
+		part.WriteString(`{"Extension":`)
+	}
+	done, err := s.v.Reduce(source, &part, scan)
+	if err != nil {
+		return err
+	}
+	if done {
+		part.WriteString("}\n")
+		s.custodyProgress.After = rec.Key
+	}
+	return s.appendInput(part.Bytes())
 }
 
 func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[string]store.PagedAttempt) error {
@@ -642,6 +810,20 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 		if err := decoder.Decode(&row); err != nil {
 			return err
 		}
+		if ext := row.Extension; ext != nil {
+			q.exts[ext.Digest] = ext.Extension
+			continue
+		}
+		if j := row.Preparation; j != nil {
+			if _, active := jobs[j.ID]; !active {
+				jobs[j.ID] = *j
+			}
+			continue
+		}
+		if row.Inputs != nil {
+			s.inputs = append(s.inputs, *row.Inputs)
+			continue
+		}
 		if peer := row.Peer; peer != nil {
 			q.machines[peer.Record.ID] = &machine{rec: peer.Record, sample: peer.Sample, lastSeen: peer.LastSeen, period: peer.Period, lost: peer.Lost}
 			continue
@@ -656,21 +838,9 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 		}
 		grants[id], q.attempts[id] = row.Grant, &row.Grant.Attempt
 		j := &row.Job.Job
-		j.PagedFileBytes = row.FileBytes
+		j.PagedFileBytes, j.PagedCheckpointBytes = row.FileBytes, row.CheckpointBytes
 		jobs[j.ID] = row.Job
 		q.usage[j.Spec.Project] = row.Usage
-	}
-	if m := q.machines[s.machine]; m != nil && m.rec.Preparation != nil {
-		for _, id := range m.rec.Preparation.Jobs {
-			if _, ok := jobs[id]; ok {
-				continue
-			}
-			j, err := loadWorkerJob(s.v, id)
-			if err != nil {
-				return err
-			}
-			jobs[id] = *j
-		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(jobs)) {
 		j := jobs[id]
@@ -680,12 +850,7 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 		q.jobs[id] = &j.Job
 		digest := j.Spec.ExtensionDigest
 		if _, loaded := q.exts[digest]; digest != "" && !loaded {
-			var ext store.RegisteredExtension
-			ok, err := readWorkerRow(s.v, store.Extensions, digest, &ext)
-			if err != nil || !ok {
-				return errors.Join(err, paged.ErrCorrupt)
-			}
-			q.exts[digest] = ext.Extension
+			return paged.ErrCorrupt
 		}
 		q.compile(id, j.Spec)
 	}
@@ -767,6 +932,20 @@ func (s *custodyStep) decide() error {
 			return command.ErrFormat
 		}
 		arrived := time.Unix(0, s.f.Arrival).UTC()
+		// Join cache-only rows after reconciliation. An engaged job may
+		// have left the live set during this very round. The shared
+		// publisher owns filtering, deduplication and class priority.
+		for _, input := range s.inputs {
+			j := q.jobs[input.ID]
+			if j == nil {
+				if _, engaged := jobs[input.ID]; engaged {
+					continue
+				}
+				j = &store.Job{ID: input.ID, State: input.State, Spec: contract.Spec{Class: input.Class}}
+				q.jobs[j.ID] = j
+			}
+			j.PagedInputKeys = append(j.PagedInputKeys, input.Keys...)
+		}
 		q.publishCheckin(report, arrived, changed, &reply)
 		m = q.machines[s.machine]
 		sample := placementSample{Term: s.f.Term, Report: small, LastSeen: arrived, Gaps: m.gaps, Period: m.period, Preparing: m.preparing, BuildRAM: m.buildRAM, ReplanRAM: m.replanRAM}
@@ -844,13 +1023,12 @@ func (s *custodyStep) changes(w *txn, jobs map[string]pagedJob, grants map[strin
 			row.Outputs = nil
 		}
 		if row.Checkpoint != nil && s.req.op == command.PublishCheckpoint && id == s.ref.Job {
-			row.CheckpointRef = s.f.Sequence + 1
-			key := paged.Key{Space: paged.Worker, Owner: workerCheckpoint, Seq: row.CheckpointRef}
-			if err := putJSON(s.tx.Batch(), key, row.Checkpoint); err != nil {
+			row.CheckpointRef, s.Checkpoint = s.f.Sequence+1, 1
+			if err := store.PutCheckpointFile(s.tx.Batch(), row.CheckpointRef, 0, "", row.Checkpoint.Marker); err != nil {
 				return err
 			}
 		}
-		if row.CheckpointRef != 0 && row.Checkpoint != nil {
+		if row.CheckpointRef != 0 && row.Checkpoint != nil && len(row.Checkpoint.Files) > 0 {
 			checkpoint := *row.Checkpoint
 			checkpoint.Files = nil
 			row.Checkpoint = &checkpoint
@@ -971,6 +1149,12 @@ func (s *custodyStep) persistEdit() error {
 		key := paged.Key{Space: paged.Attempt, Owner: s.f.Sequence + 1, Ordinal: s.Kept}
 		s.Kept++
 		return putJSON(s.tx.Batch(), key, store.ManifestFile{Name: name, Ref: ref})
+	}
+	if s.Checkpoint > 0 && s.Checkpoint <= uint64(len(s.req.checkpoint)) {
+		name := s.req.checkpoint[s.Checkpoint-1]
+		ref := s.req.value.(contract.CheckpointPublication).Checkpoint.Files[name]
+		s.Checkpoint++
+		return store.PutCheckpointFile(s.tx.Batch(), s.f.Sequence+1, s.Checkpoint-1, name, ref)
 	}
 	if s.Page > s.Outputs {
 		s.c.Phase = custodyFinish
@@ -1249,24 +1433,33 @@ type launchRecord struct {
 // Read the ranges and prior commitment during the per-grant scan. A
 // machine with many starts needs no per-start reads in its admission step.
 type launchBasis struct {
-	Files [launch.RangeCount]launch.Range
-	Keys  [launch.RangeCount]paged.Key
-	Prior [32]byte
+	CheckpointBytes uint64
+	Files           [launch.RangeCount]launch.Range
+	Keys            [launch.RangeCount]paged.Key
+	Prior           [32]byte
 }
 
-func launchRanges(v *paged.View, j pagedJob) (*launchBasis, uint64, error) {
-	basis := new(launchBasis)
+func launchKeys(j pagedJob) [launch.RangeCount]paged.Key {
+	var keys [launch.RangeCount]paged.Key
 	if j.SpecRef != 0 {
-		basis.Keys[launch.Shared] = paged.Key{Space: paged.Manifest, Owner: j.SpecRef}
+		keys[launch.Shared] = paged.Key{Space: paged.Manifest, Owner: j.SpecRef}
 		if j.PieceNumber != 0 {
-			basis.Keys[launch.Overlay] = paged.Key{Space: paged.Manifest, Owner: j.SpecRef, Seq: j.PieceNumber}
+			keys[launch.Overlay] = paged.Key{Space: paged.Manifest, Owner: j.SpecRef, Seq: j.PieceNumber}
 		}
 	}
 	if j.DependencyRef != 0 {
-		basis.Keys[launch.Dependency] = paged.Key{Space: paged.Dependency, Owner: j.DependencyRef}
+		keys[launch.Dependency] = paged.Key{Space: paged.Dependency, Owner: j.DependencyRef}
 	} else if j.Dependency != nil && j.SpecRef >= 1<<63 {
-		basis.Keys[launch.Dependency] = paged.Key{Space: paged.Manifest, Owner: j.SpecRef, Seq: 2}
+		keys[launch.Dependency] = paged.Key{Space: paged.Manifest, Owner: j.SpecRef, Seq: 2}
 	}
+	if j.CheckpointRef != 0 && j.Checkpoint != nil {
+		keys[launch.Checkpoint] = paged.Key{Space: paged.Checkpoint, Owner: j.CheckpointRef}
+	}
+	return keys
+}
+
+func launchRanges(v *paged.View, j pagedJob) (*launchBasis, uint64, error) {
+	basis := &launchBasis{Keys: launchKeys(j)}
 	var size uint64
 	for i, key := range basis.Keys {
 		if key.Space == 0 {
@@ -1281,6 +1474,10 @@ func launchRanges(v *paged.View, j pagedJob) (*launchBasis, uint64, error) {
 			return nil, 0, paged.ErrCorrupt
 		}
 		basis.Files[i] = r.Range
+		if i == launch.Checkpoint {
+			basis.CheckpointBytes = r.FileBytes
+			continue
+		}
 		if size != ^uint64(0) {
 			size -= r.Shadowed
 			size += min(r.FileBytes, ^uint64(0)-size)
@@ -1294,6 +1491,19 @@ func (s *custodyStep) authorize(c contract.Checkin, d *contract.Directive, reply
 		return false, nil
 	}
 	l := *d.Launch
+	// The registered bundle is already in the launch. Its selected
+	// recipes must not expand the lock again in the immutable pin.
+	if l.Extension != nil {
+		if l.Variant.Environment != nil {
+			r := *l.Variant.Environment
+			r.Files = nil
+			l.Variant.Environment = &r
+		}
+		l.Variant.SidecarEnvironments = slices.Clone(l.Variant.SidecarEnvironments)
+		for i := range l.Variant.SidecarEnvironments {
+			l.Variant.SidecarEnvironments[i].Files = nil
+		}
+	}
 	permit := contract.LaunchPermit{PlannedOn: l.PlannedOn, StartBy: l.StartBy, Interruption: l.Interruption}
 	l.PlannedOn, l.StartBy, l.Interruption = contract.PlanSample{}, nil, 0
 	basis := s.advertisements[d.Ref]

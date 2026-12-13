@@ -311,15 +311,25 @@ func (s *jobStep) beginRenew(j *pagedJob) error {
 		}
 		s.KeptAfter = k
 	}
-	if j.SpecRef == 0 && j.DependencyRef == 0 && s.KeptAfter == (paged.Key{}) {
+	if j.SpecRef == 0 && j.DependencyRef == 0 && j.CheckpointRef == 0 && s.KeptAfter == (paged.Key{}) {
 		return nil
 	}
 	s.ResumePhase, s.Phase = s.Phase, jobRenew
 	s.DependencyRef = j.DependencyRef
 	s.RenewOutput = j.outputOwner()
+	s.RenewCheckpoint = j.CheckpointRef
 	s.PieceNumber = j.PieceNumber
 	s.After = paged.Key{Space: paged.Manifest, Owner: j.SpecRef}
 	return nil
+}
+
+func shadowedInput(v *paged.View, owner, piece, ordinal uint64) (bool, error) {
+	shadow := paged.Key{Space: paged.Shadow, Owner: owner, Seq: piece, Ordinal: ordinal}
+	found, err := v.Seek(shadow)
+	if err != nil && err != io.EOF {
+		return false, err
+	}
+	return found.Key == shadow, nil
 }
 
 func (s *jobStep) renew() error {
@@ -342,7 +352,9 @@ func (s *jobStep) renew() error {
 	}
 	r, err := s.v.Next(s.After)
 	if err == io.EOF || err == nil && (r.Space != s.After.Space || r.Owner != s.After.Owner || r.Space == paged.Attempt && r.Seq != 0) {
-		if s.After.Space == paged.Manifest && s.RenewOutput != 0 {
+		if s.After.Space == paged.Manifest && s.RenewCheckpoint != 0 {
+			s.After = paged.Key{Space: paged.Checkpoint, Owner: s.RenewCheckpoint}
+		} else if (s.After.Space == paged.Manifest || s.After.Space == paged.Checkpoint) && s.RenewOutput != 0 {
 			s.After = paged.Key{Space: paged.Output, Owner: s.RenewOutput}
 		} else if s.After.Space != paged.Dependency && s.After.Space != paged.Attempt && s.DependencyRef != 0 {
 			s.After = paged.Key{Space: paged.Dependency, Owner: s.DependencyRef}
@@ -363,12 +375,11 @@ func (s *jobStep) renew() error {
 			return nil
 		}
 		if r.Seq == 0 {
-			shadow := paged.Key{Space: paged.Shadow, Owner: r.Owner, Seq: s.PieceNumber, Ordinal: r.Ordinal}
-			found, err := s.v.Seek(shadow)
-			if err != nil && err != io.EOF {
+			shadowed, err := shadowedInput(s.v, r.Owner, s.PieceNumber, r.Ordinal)
+			if err != nil {
 				return err
 			}
-			if found.Key == shadow {
+			if shadowed {
 				s.After = r.Key
 				return nil
 			}

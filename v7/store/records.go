@@ -11,7 +11,9 @@ import (
 
 // Job stores facts, including the final wait diagnosis of an expired job.
 type Job struct {
-	PagedFileBytes uint64 `json:"-"` // effective uploaded and dependency sizes when their dictionaries are external
+	PagedInputKeys       []string `json:"-"` // resolved cache keys from immutable file ranges
+	PagedCheckpointBytes uint64   `json:"-"` // one installed resume copy
+	PagedFileBytes       uint64   `json:"-"` // effective uploaded and dependency sizes when their dictionaries are external
 
 	ID           string            `json:"id"`
 	Spec         contract.Spec     `json:"spec"` // folded and validated; no Advanced

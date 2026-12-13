@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 	"mycelium/v7/internal/launch"
 	"mycelium/v7/localfs"
 )
@@ -89,6 +90,9 @@ func (p launchPin) current() bool {
 
 func (p launchPin) materialize(l contract.Launch) contract.Launch {
 	out := p.header.Launch
+	if out.Extension != nil {
+		out.Variant = env.BindExtensionRecipes(out.Variant, out.Extension)
+	}
 	out.Pin, out.InputFile = &p.version, p.path
 	// The local role can be stricter than the frozen queue descriptor.
 	if l.NoRetainedData {

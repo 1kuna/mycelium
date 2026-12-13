@@ -945,8 +945,8 @@ func (d *skippedDictionary) Read(p []byte) (int, error) {
 	return d.value.Read(p)
 }
 
-// retainWorkerFields removes just the dictionaries already indexed as file
-// ranges. The original seed cell remains the source of the exact public row.
+// retainWorkerFields removes dictionaries owned by immutable file ranges
+// or by the registered bundle. Preserve the exact source for seal and history.
 func retainWorkerFields(b *paged.Batch, key, target paged.Key, ranges [][2]int64) error {
 	if len(ranges) == 0 {
 		return b.Link(target, 0, key)
@@ -971,6 +971,76 @@ func retainWorkerFields(b *paged.Batch, key, target paged.Key, ranges [][2]int64
 		offset = span[1]
 	}
 	return b.Put(target, 0, size, io.MultiReader(append(parts, r)...))
+}
+
+// Standalone registration expands every recipe from its bundle. The
+// replica representation, like new registrations, resolves recipe files
+// from that single bundle. Locate only the derived dictionaries, without
+// decoding the expanded extension into memory or altering the source cell.
+func indexExtension(b *paged.Batch, key paged.Key) error {
+	d := json.NewDecoder(b.View().Reader(key))
+	var derived [][2]int64
+	recipe := func(_ string, _ uint64) error {
+		return readEntries(d, func(field string, _ uint64) error {
+			start := d.InputOffset()
+			if err := skipJSON(d); err != nil {
+				return err
+			}
+			if field == "files" {
+				derived = append(derived, [2]int64{start, d.InputOffset()})
+			}
+			return nil
+		})
+	}
+	err := readEntries(d, func(field string, _ uint64) error {
+		if field != "variants" {
+			return skipJSON(d)
+		}
+		if tok, err := d.Token(); err != nil || tok != json.Delim('[') {
+			return paged.ErrCorrupt
+		}
+		for d.More() {
+			err := readEntries(d, func(field string, _ uint64) error {
+				if field == "environments" {
+					return readEntries(d, recipe)
+				}
+				return skipJSON(d)
+			})
+			if err != nil {
+				return err
+			}
+		}
+		_, err := d.Token()
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if d.Decode(new(any)) != io.EOF {
+		return paged.ErrCorrupt
+	}
+	if len(derived) == 0 {
+		return nil
+	}
+	return retainWorkerFields(b, key, paged.Key{Space: paged.Extension, Owner: key.Seq}, derived)
+}
+
+// WorkerExtension returns the compact registration. Only expanded seed
+// rows need an index. Native registrations own the compact column directly.
+func WorkerExtension(v *paged.View, digest string) (paged.Key, error) {
+	key, err := PagedData(v, Extensions, digest)
+	if err != nil {
+		return paged.Key{}, err
+	}
+	index := paged.Key{Space: paged.Extension, Owner: key.Seq}
+	record, err := v.Seek(index)
+	if err != nil && err != io.EOF {
+		return paged.Key{}, err
+	}
+	if record.Key == index {
+		return index, nil
+	}
+	return key, nil
 }
 
 func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key, table string) error {
@@ -1002,6 +1072,9 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 			} else if err := d.Decode(&ref); err != nil {
 				return err
 			}
+			if space == paged.Checkpoint {
+				return PutCheckpointFile(b, key.Seq, n, name, ref)
+			}
 			if space == paged.Output {
 				return PutOutput(b, key.Seq, n, name, ref)
 			}
@@ -1025,6 +1098,7 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 			case "jobs.pause":
 				return project("pause", &j.Pause)
 			case "jobs.checkpoint":
+				j.CheckpointRef = key.Seq
 				return project("checkpoint", &j.Checkpoint)
 			case "jobs.dependency":
 				return project("dependency", &j.Dependency)
@@ -1062,7 +1136,12 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 				fileFields = append(fileFields, [2]int64{start, d.InputOffset()})
 				return nil
 			case "checkpoint.files":
-				return files(paged.Manifest, 1)
+				start := d.InputOffset()
+				if err := files(paged.Checkpoint, 0); err != nil {
+					return err
+				}
+				fileFields = append(fileFields, [2]int64{start, d.InputOffset()})
+				return nil
 			case "spec.shared_inputs":
 				return files(paged.Manifest, 3)
 			case "checkpoint.marker":
@@ -1070,10 +1149,7 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 				if err := d.Decode(&marker); err != nil {
 					return err
 				}
-				if marker.SHA256 == "" {
-					return nil
-				}
-				return write(paged.Key{Space: paged.Manifest, Owner: key.Seq, Seq: 4, Ordinal: 1}, ManifestFile{Ref: marker})
+				return PutCheckpointFile(b, key.Seq, 0, "", marker)
 			case "jobs.outputs":
 				start := d.InputOffset()
 				if err := files(paged.Output, 0); err != nil {
@@ -1233,6 +1309,24 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 	return b.Put(owner, 0, int64(len(raw)), bytes.NewReader(raw))
 }
 
+// A checkpoint owns an ordered launch range and a separate retention
+// marker. Seed and command publications use the same immutable layout.
+// The marker is never a file in the worker's resume directory.
+func PutCheckpointFile(b *paged.Batch, owner, n uint64, name string, ref contract.FileRef) error {
+	key := paged.Key{Space: paged.Checkpoint, Owner: owner, Ordinal: n}
+	file := ManifestFile{Name: name, Ref: ref}
+	if n == 0 {
+		key.Seq = 1
+	} else if err := ExtendLaunchRange(b, key, file, 0); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(file)
+	if err != nil {
+		return err
+	}
+	return b.Put(key, 0, int64(len(raw)), bytes.NewReader(raw))
+}
+
 // PutOutput indexes both converted and newly committed results. Each
 // completion owns one immutable range, even for pieces sharing a spec.
 func PutOutput(b *paged.Batch, owner, n uint64, name string, ref contract.FileRef) error {
@@ -1263,11 +1357,19 @@ type PagedAttempt struct {
 	DeviceCount int    `json:"device_count,omitempty"`
 }
 
-// NextLiveAttempt walks the indexed live bit. History for released grants
-// can grow independently of the live set and consumes no command steps.
+// Walk only the indexed live bit. Seed controls are superseded by the
+// first write to that job or attempt, independently of retained history.
 func NextLiveAttempt(v *paged.View, after paged.Key) (paged.Key, paged.Key, error) {
+	return nextLive(v, after, Attempts, paged.Key{Space: paged.Attempt})
+}
+
+func NextLiveJob(v *paged.View, after paged.Key) (paged.Key, paged.Key, error) {
+	return nextLive(v, after, Jobs, paged.Key{Space: paged.JobSpec, Seq: 1})
+}
+
+func nextLive(v *paged.View, after paged.Key, table string, projection paged.Key) (paged.Key, paged.Key, error) {
 	one := binary.LittleEndian.AppendUint64(nil, 1)
-	first := lookupKey(columnKey(Attempts, math.MinInt64, 4), sha256.Sum256(one))
+	first := lookupKey(columnKey(table, math.MinInt64, 4), sha256.Sum256(one))
 	var r paged.Record
 	var err error
 	if after == (paged.Key{}) {
@@ -1288,8 +1390,8 @@ func NextLiveAttempt(v *paged.View, after paged.Key) (paged.Key, paged.Key, erro
 	if !equal || r.Attribute != int64(slices.Index(storageClasses, "integer")) {
 		return r.Key, paged.Key{}, nil
 	}
-	key := columnKey(Attempts, int64(r.Ordinal^signBit), 2)
-	projection := paged.Key{Space: paged.Attempt, Owner: r.Ordinal}
+	key := columnKey(table, int64(r.Ordinal^signBit), 2)
+	projection.Owner = r.Ordinal
 	index, err := v.Seek(projection)
 	if err != nil && err != io.EOF {
 		return paged.Key{}, paged.Key{}, err
@@ -1312,6 +1414,21 @@ func LaunchRangeKey(files paged.Key) paged.Key {
 type LaunchRange struct {
 	launch.Range
 	FileBytes, Shadowed uint64
+	InputPages          uint64       `json:",omitempty"`
+	Inputs              []CacheInput `json:",omitempty"`
+}
+
+// The same immutable range owns launch bytes and cache references.
+// Ordinals keep overlays exact without putting paths into a heartbeat.
+type CacheInput struct {
+	Ordinal uint64
+	Key     string
+}
+
+func InputPageKey(files paged.Key, page uint64) paged.Key {
+	k := LaunchRangeKey(files)
+	k.Ordinal |= page << 16
+	return k
 }
 
 func ExtendLaunchRange(b *paged.Batch, key paged.Key, file ManifestFile, shadowed int64) error {
@@ -1338,6 +1455,20 @@ func ExtendLaunchRange(b *paged.Batch, key paged.Key, file ManifestFile, shadowe
 	r.Shadowed += min(uint64(max(0, shadowed)), math.MaxUint64-r.Shadowed)
 	if err := r.Add(size, digest, file.Ref); err != nil {
 		return err
+	}
+	if key.Space != paged.Checkpoint {
+		r.Inputs = append(r.Inputs, CacheInput{key.Ordinal, contract.FileKey(file.Ref)})
+		if len(r.Inputs) == 128 {
+			raw, err := json.Marshal(r.Inputs)
+			if err != nil {
+				return err
+			}
+			r.InputPages++
+			if err := b.Put(InputPageKey(key, r.InputPages), 0, int64(len(raw)), bytes.NewReader(raw)); err != nil {
+				return err
+			}
+			r.Inputs = nil
+		}
 	}
 	data, err := json.Marshal(r)
 	if err != nil {

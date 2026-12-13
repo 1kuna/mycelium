@@ -50,6 +50,20 @@ func RecipeKey(r contract.EnvironmentRecipe) string {
 	return key
 }
 
+// BindExtensionRecipes restores the selected recipes from the single
+// bundle in a staged launch. Keep the pin's compact header immutable.
+func BindExtensionRecipes(v contract.Variant, x *contract.Extension) contract.Variant {
+	if v.Environment != nil {
+		r := withExtensionFiles(*v.Environment, x)
+		v.Environment = &r
+	}
+	v.SidecarEnvironments = slices.Clone(v.SidecarEnvironments)
+	for i, recipe := range v.SidecarEnvironments {
+		v.SidecarEnvironments[i] = withExtensionFiles(recipe, x)
+	}
+	return v
+}
+
 // withExtensionFiles fills an extension recipe's files from its bundle: the
 // lock and companions it names, plus the whole bundle under extension/ when
 // a build step or binary refers to it.

@@ -3197,6 +3197,187 @@ func TestCommandRoundUpgrade(t *testing.T) {
 }
 
 func TestCommandWorkerLifecycle(t *testing.T) {
+	for _, scenario := range []string{"shared lock", "checkpoint", "retained inputs"} {
+		t.Run("migration "+scenario, func(t *testing.T) {
+			e := newEnv(t)
+			e.q.cfg.Register, e.q.cfg.Variants = environment.Register, environment.Variants
+			s := spec("run")
+			switch scenario {
+			case "shared lock":
+				const doc = `name: shared
+version: '1'
+purpose: test
+variants:
+  - target: {os: linux, arch: amd64, platform: cpu}
+    environments:
+      one: &lock {lock_file: requirements.txt, python: '3.12'}
+      two: *lock
+      three: *lock
+    execution: {main: {command: [run], environment: one}}
+`
+				bundle := contract.Extension{Files: map[string][]byte{
+					"extension.yaml":   []byte(doc),
+					"requirements.txt": bytes.Repeat([]byte("# padding\n"), 85000),
+				}}
+				_, err := e.q.AddExtension(t.Context(), bundle)
+				must(t, err)
+				s = spec()
+				s.Extension = "shared"
+			case "retained inputs":
+				e.blobs.add(ref(1), ref(2))
+				s.Files = contract.FileManifest{"input": ref(1)}
+			}
+			j := e.submit(s)
+			if scenario == "shared lock" {
+				e.checkin("worker", "first")
+				e.tick()
+				offer, journal, _ := migrateCommands(t, e)
+				must(t, journal.Close())
+				c := workerRound(1)
+				c.ControlBytes = contract.ControlBytes
+				ad := checkinCommand(t, offer, c, 2, 1)
+				if len(ad.Offers) != 1 {
+					t.Fatalf("expected one offer, got %d", len(ad.Offers))
+				}
+				pin, err := os.CreateTemp(t.TempDir(), "extension")
+				must(t, err)
+				must(t, offer.streamLaunch(t.Context(), c.Machine, c.Session, c.Ledger, ad.Offers[0], 0, pin))
+				h, err := launch.Read(pin, ad.Offers[0], nil)
+				must(t, err)
+				must(t, pin.Close())
+				l := h.Launch
+				if l.Extension == nil || l.Variant.Environment == nil || l.Variant.Environment.Files != nil {
+					t.Fatal("offer did not reference the bundle")
+				}
+				selected := environment.BindExtensionRecipes(l.Variant, l.Extension)
+				if !reflect.DeepEqual(selected.Environment, e.q.variants[j.ID][0].Environment) {
+					t.Fatal("staged recipe differs from standalone")
+				}
+				checkPools(t, offer)
+			}
+			a := e.start("worker", "first")
+			if a.Job != j.ID {
+				t.Fatal("expected running job")
+			}
+			if scenario == "checkpoint" {
+				p := contract.CheckpointPublication{Ref: a, Machine: "worker", Session: "first", Marker: ref(800), SaveSeconds: 1.25,
+					Checkpoint: contract.FileCheckpoint{Generation: 7, Files: contract.FileManifest{}}}
+				for i := range 700 {
+					p.Checkpoint.Files[fmt.Sprintf("part/%04d", i)] = ref(i + 1)
+				}
+				e.blobs.add(refs(checkpointFiles(p))...)
+				ack, err := e.q.PublishCheckpoint(t.Context(), p)
+				must(t, err)
+				if !ack.Accepted {
+					t.Fatal("expected checkpoint")
+				}
+			}
+			if scenario == "retained inputs" {
+				queued := spec("waiting")
+				queued.Files = contract.FileManifest{"other": ref(2)}
+				for i := range 256 {
+					queued.Files[fmt.Sprintf("piece/%03d", i)] = ref(i + 2)
+				}
+				e.blobs.add(refs(queued.Files)...)
+				e.submit(queued)
+			}
+			e.q.mu.Lock()
+			e.q.planning = true
+			e.q.mu.Unlock()
+			digest := e.stored(a.Job).Spec.ExtensionDigest
+			r, journal, _ := migrateCommands(t, e)
+			must(t, journal.Close())
+			if digest != "" {
+				must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+					key, err := store.PagedData(v, store.Extensions, digest)
+					must(t, err)
+					record, err := v.Seek(key)
+					must(t, err)
+					if record.Size <= paged.StepPages*paged.PageSize {
+						t.Fatalf("extension too small: %d", record.Size)
+					}
+					t.Logf("registered extension %d bytes", record.Size)
+					return nil
+				}))
+			}
+			syncClock := func() {
+				f := workerChoices(r, 2, 1)
+				e.clock.Advance(time.Unix(0, f.Clock).Sub(e.clock.Now()))
+			}
+			syncClock()
+			c := workerRound(1)
+			c.Attempts = []contract.AttemptReport{running(a)}
+			want, err := e.q.Checkin(t.Context(), c)
+			must(t, err)
+			var got contract.CheckinReply
+			if digest == "" {
+				got = checkinCommand(t, r, c, 2, 1)
+			} else {
+				var run *execution
+				r, run = replayWorkerRound(t, r, c, func(cur *paged.Cursor) bool {
+					if cur.Phase != custodyExtensions || cur.Pair[0].Offset == 0 {
+						return false
+					}
+					t.Logf("reopen extension scan at byte %d of %d", cur.Pair[0].Offset, cur.Pair[0].Record.Size)
+					return true
+				})
+				must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+					var err error
+					got, err = run.receipt.checkinReply(v, contract.CheckinBinding{Cluster: "test", Term: 2}, &run.seal.Root)
+					return err
+				}))
+			}
+			if !maps.Equal(got.Needed, want.Needed) || !slices.Equal(got.ReleaseAcks, want.ReleaseAcks) {
+				t.Errorf("round needed=%v, releases=%v, want %v, %v", got.Needed, got.ReleaseAcks, want.Needed, want.ReleaseAcks)
+			}
+			syncClock()
+			result := contract.AttemptResult{Ref: a, Machine: c.Machine, Session: c.Session, Success: true, Released: true}
+			must(t, e.q.Complete(t.Context(), result))
+			expected := e.stored(j.ID)
+			receipt, _, err := workerCommand(t, r, command.Complete, result, 2, 1)
+			must(t, err)
+			retry, committed, err := workerCommand(t, r, command.Complete, result, 2, 1)
+			must(t, err)
+			if committed != nil || !reflect.DeepEqual(receipt, retry) {
+				t.Fatal("completion replay changed the receipt")
+			}
+			if scenario == "retained inputs" {
+				syncClock()
+				c.Round++
+				c.Attempts = nil
+				want, err := e.q.Checkin(t.Context(), c)
+				must(t, err)
+				got := checkinCommand(t, r, c, 2, 1)
+				if !maps.Equal(got.Needed, want.Needed) || len(got.Needed) != 256 || got.Needed[contract.FileKey(ref(1))] != "" {
+					t.Fatalf("after completion got %d protected inputs, want %d", len(got.Needed), len(want.Needed))
+				}
+			}
+			must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+				saved, err := loadJob(v, j.ID)
+				must(t, err)
+				if saved.State != expected.State || saved.Revision != expected.Revision || !reflect.DeepEqual(saved.Checkpoint, expected.Checkpoint) {
+					t.Fatalf("result=%s/%d want %s/%d, checkpoint equal=%t", saved.State, saved.Revision, expected.State, expected.Revision, reflect.DeepEqual(saved.Checkpoint, expected.Checkpoint))
+				}
+				if expected.Checkpoint != nil {
+					control, err := loadControl(v, j.ID)
+					must(t, err)
+					if saved.CheckpointRef == 0 || control.Checkpoint == nil || len(control.Checkpoint.Files) != 0 {
+						t.Fatal("checkpoint not held by reference")
+					}
+					for _, file := range []contract.FileRef{expected.Checkpoint.Marker, ref(1), ref(700)} {
+						var record store.File
+						ok, err := pagedRow(v, store.Files, file.SHA256, &record)
+						if err != nil || !ok || !record.Seen.Equal(*expected.FinishedAt) {
+							t.Fatalf("checkpoint retention %s at %v: %v", file.SHA256, record.Seen, err)
+						}
+					}
+				}
+				return v.Verify()
+			}))
+			checkPools(t, r)
+		})
+	}
+
 	for _, restricted := range []bool{false, true} {
 		t.Run(fmt.Sprintf("idle peer restricted=%t", restricted), func(t *testing.T) {
 			e := newEnv(t)
@@ -3459,6 +3640,17 @@ func TestCommandWorkerLifecycle(t *testing.T) {
 	changed := checkinCommand(t, replica, c, 3, 1)
 	if len(changed.Directives) != 0 || len(changed.Offers) != 1 || changed.Offers[0].Digest == c.Staged[0].Digest {
 		t.Fatal("new checkpoint did not invalidate the previous version")
+	}
+	pin, err := os.CreateTemp(t.TempDir(), "checkpoint")
+	must(t, err)
+	must(t, replica.streamLaunch(t.Context(), c.Machine, c.Session, c.Ledger, changed.Offers[0], 0, pin))
+	header, err := launch.Read(pin, changed.Offers[0], func(string, contract.FileRef) error {
+		return errors.New("resume file escaped into regular inputs")
+	})
+	must(t, err)
+	must(t, pin.Close())
+	if header.Launch.Resume == nil || !maps.Equal(header.Launch.Resume.Files, checkpoint.Checkpoint.Files) {
+		t.Fatal("checkpoint was not restored from the pin")
 	}
 	c.Round++
 	c.Staged = changed.Offers
@@ -3738,10 +3930,7 @@ func TestCommandStagedLaunch(t *testing.T) {
 	checkPools(t, replica)
 }
 
-// With a full previous sample and full current upload, interrupt a
-// follower after the decision but before its inventory write. Reopen from
-// the same descriptor and compare the complete seal and acknowledgement.
-func replayWorkerEvidence(t *testing.T, e *executor, c contract.Checkin, bulk contract.WorkerEvidence) {
+func replayWorkerRound(t *testing.T, e *executor, c contract.Checkin, stop func(*paged.Cursor) bool) (*executor, *execution) {
 	t.Helper()
 	ctx := t.Context()
 	dir, saved := t.TempDir(), t.TempDir()
@@ -3752,10 +3941,6 @@ func replayWorkerEvidence(t *testing.T, e *executor, c contract.Checkin, bulk co
 	r := testExecutor(t, dir, false)
 	must(t, r.data.Install(ctx, snapshot))
 	must(t, snapshot.Close())
-	c.Round++
-	c.Sample.Sequence, c.Retry, c.Version = c.Round, false, "updated"
-	elapsed := 5 * time.Second
-	c.BuildTimes = []contract.BuildTime{{Index: 0, Build: &elapsed}}
 	in, wire := captureAdmin(t, command.Request{Op: command.Checkin}, c)
 	run, _, err := e.begin(ctx, in, bytes.NewReader(wire), workerChoices(e, 2, 1), false)
 	must(t, err)
@@ -3766,7 +3951,7 @@ func replayWorkerEvidence(t *testing.T, e *executor, c contract.Checkin, bulk co
 	program := r.versions[1]
 	program.apply = func(a *adminCommand, v *paged.View, tx *store.PagedTx, cur *paged.Cursor, f command.Facts) (bool, error) {
 		done, err := a.apply(v, tx, cur, f)
-		interrupted = cur.Phase == custodyWrite
+		interrupted = stop(cur)
 		return done, err
 	}
 	r.versions[1] = program
@@ -3776,7 +3961,7 @@ func replayWorkerEvidence(t *testing.T, e *executor, c contract.Checkin, bulk co
 		_, done, err := replay.step(ctx)
 		must(t, err)
 		if done || r.data.Current() != base {
-			t.Fatal("exposed a partial inventory")
+			t.Fatal("published an interrupted round")
 		}
 	}
 	replay.request.close()
@@ -3787,8 +3972,25 @@ func replayWorkerEvidence(t *testing.T, e *executor, c contract.Checkin, bulk co
 	must(t, err)
 	must(t, replay.publish(ctx, in, finishCommand(t, replay)))
 	if replay.seal != run.seal || !reflect.DeepEqual(replay.receipt, run.receipt) {
-		t.Fatal("restarted inventory diverged")
+		t.Fatal("restarted check-in diverged")
 	}
+	checkPools(t, r)
+	return r, run
+}
+
+// With a full previous sample and full current upload, interrupt a
+// follower after the decision but before its inventory write. Reopen from
+// the same descriptor and compare the complete seal and acknowledgement.
+func replayWorkerEvidence(t *testing.T, e *executor, c contract.Checkin, bulk contract.WorkerEvidence) {
+	t.Helper()
+	ctx := t.Context()
+	c.Round++
+	c.Sample.Sequence, c.Retry, c.Version = c.Round, false, "updated"
+	elapsed := 5 * time.Second
+	c.BuildTimes = []contract.BuildTime{{Index: 0, Build: &elapsed}}
+	r, run := replayWorkerRound(t, e, c, func(cur *paged.Cursor) bool {
+		return cur.Phase == custodyWrite
+	})
 	must(t, r.data.Read(ctx, func(v *paged.View) error {
 		var m store.Machine
 		ok, err := readWorkerRow(v, store.Machines, c.Machine, &m)
@@ -3816,7 +4018,7 @@ func replayWorkerEvidence(t *testing.T, e *executor, c contract.Checkin, bulk co
 	if _, _, err := workerCommand(t, r, command.Checkin, c, 3, 2); !errors.Is(err, command.ErrConflict) || r.data.Current() != run.seal.Root {
 		t.Fatalf("changed measurement accepted after restart: %v", err)
 	}
-	t.Logf("full evidence replayed across restart at the inventory write, %d steps", facts.Steps)
+	t.Logf("full evidence replayed across restart at the inventory write, %d steps", run.seal.Steps)
 	checkPools(t, r)
 }
 

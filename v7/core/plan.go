@@ -312,6 +312,7 @@ func attemptDisk(j *store.Job) contract.DiskNeeds {
 	}
 	d.InputBytes = max(inputs, d.InputBytes)
 	if j.Checkpoint != nil {
+		d.InputBytes += min(j.PagedCheckpointBytes, ^uint64(0)-d.InputBytes)
 		for _, f := range j.Checkpoint.Files {
 			d.InputBytes += min(uint64(max(0, f.SizeBytes)), ^uint64(0)-d.InputBytes)
 		}
@@ -330,7 +331,13 @@ func (q *Queue) inputKeys(j *store.Job) []string {
 		}
 		maps.Copy(files, j.Dependency.Files)
 	}
-	return contract.InputKeys(files, j.Spec.SharedInputs, j.Spec.ModelSnapshots)
+	keys := contract.InputKeys(files, j.Spec.SharedInputs, j.Spec.ModelSnapshots)
+	if len(j.PagedInputKeys) != 0 {
+		keys = append(keys, j.PagedInputKeys...)
+		slices.Sort(keys)
+		keys = slices.Compact(keys)
+	}
+	return keys
 }
 
 // coreReason describes an explicit pause or a pause already recorded by an
@@ -484,6 +491,10 @@ func (q *Queue) recordExtensionUse(digest string, at time.Time) {
 	}
 }
 
+func needsInputs(state contract.JobState) bool {
+	return state == contract.StateQueued || state == contract.StateRunning || state == contract.StateStopping
+}
+
 // neededKeys ranks live cache demand. For trimming, protect full extension
 // registrations too, including versions a production release can still use
 // outside the queue.
@@ -518,7 +529,7 @@ func (q *Queue) neededKeys(protectRegistered bool) map[string]string {
 		}
 	}
 	for _, j := range q.jobs {
-		if j.State != contract.StateQueued && j.State != contract.StateRunning && j.State != contract.StateStopping {
+		if !needsInputs(j.State) {
 			continue
 		}
 		if protectRegistered && j.Spec.ExtensionDigest != "" {

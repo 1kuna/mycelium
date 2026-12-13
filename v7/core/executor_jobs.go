@@ -81,6 +81,7 @@ type jobProgress struct {
 	ResumePhase, Phase uint8
 	DependencyRef      uint64
 	RenewOutput        uint64
+	RenewCheckpoint    uint64
 	AggregateRow       int64
 	AggregateFiles     uint64
 	SelectedRow        int64

@@ -82,6 +82,8 @@ const (
 	Worker         // worker round, retirement, sample and stream indexes
 	LaunchFiles    // length and digest of each immutable launch file range
 	RetiredSession // indexed worker session ancestry
+	Checkpoint     // immutable checkpoint files and marker by publication
+	Extension      // recipe files resolved from a shared bundle
 )
 
 type Key struct {
@@ -566,7 +568,7 @@ func (b *Batch) same(id, candidate, size int64) (bool, error) {
 }
 
 func valid(k Key, attr int64) bool {
-	if k.Space < Configuration || k.Space > RetiredSession {
+	if k.Space < Configuration || k.Space > Extension {
 		return false
 	}
 	if k.Space == Log {

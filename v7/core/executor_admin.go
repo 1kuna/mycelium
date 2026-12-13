@@ -64,6 +64,7 @@ type adminCommand struct {
 	value                any
 	files                []contract.FileRef
 	outputs, kept        []string
+	checkpoint           []string
 	event                command.Event
 	custodyBase          *custodyBase
 }
@@ -183,6 +184,7 @@ func decodeAdminV1(ctx context.Context, in command.Input, raw []byte, spool *io.
 		if err := decode(&publication); err != nil {
 			return nil, err
 		}
+		a.checkpoint = slices.Sorted(maps.Keys(publication.Checkpoint.Files))
 		method, canonical, a.value = "checkpoint", publication, publication
 	case command.Cancel:
 		a.key = first

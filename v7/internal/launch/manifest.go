@@ -24,6 +24,7 @@ const (
 	Shared = iota
 	Overlay
 	Dependency
+	Checkpoint
 	RangeCount
 	maxRecord = 2 << 20
 )
@@ -173,9 +174,24 @@ func Read(file *os.File, version contract.LaunchVersion, visit func(string, cont
 			return h, err
 		}
 	}
+	// Resume paths belong to a different directory. Validate their range
+	// independently and reconstruct the worker's checkpoint only at the pin.
+	resume := &active[Checkpoint]
+	if resume.name != "" {
+		if h.Launch.Resume == nil || len(h.Launch.Resume.Files) != 0 {
+			return h, ErrInvalid
+		}
+		h.Launch.Resume.Files = contract.FileManifest{}
+		for resume.name != "" {
+			h.Launch.Resume.Files[resume.name] = resume.ref
+			if err := resume.next(); err != nil {
+				return h, err
+			}
+		}
+	}
 	for {
 		var selected *cursor
-		for i := range active {
+		for i := range active[:Checkpoint] {
 			c := &active[i]
 			if c.name != "" && (selected == nil || c.name <= selected.name) {
 				selected = c
@@ -190,7 +206,7 @@ func Read(file *os.File, version contract.LaunchVersion, visit func(string, cont
 				return h, err
 			}
 		}
-		for i := range active {
+		for i := range active[:Checkpoint] {
 			if active[i].name == name {
 				if err := active[i].next(); err != nil {
 					return h, err

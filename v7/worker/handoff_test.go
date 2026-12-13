@@ -1143,6 +1143,19 @@ func TestReplicatedHeartbeatDuringSync(t *testing.T) {
 }
 
 func TestReplicatedStagedStart(t *testing.T) {
+	t.Run("pin resolves one registered bundle", func(t *testing.T) {
+		lock := []byte("version = 1")
+		recipe := contract.EnvironmentRecipe{LockFile: "dir/uv.lock"}
+		pin := launchPin{header: launch.Header{Launch: contract.Launch{
+			Extension: &contract.Extension{Files: map[string][]byte{"dir/uv.lock": lock}},
+			Variant:   contract.Variant{Environment: &recipe, SidecarEnvironments: []contract.EnvironmentRecipe{recipe}},
+		}}}
+		l := pin.materialize(contract.Launch{})
+		if !bytes.Equal(l.Variant.Environment.Files["uv.lock"], lock) || !bytes.Equal(l.Variant.SidecarEnvironments[0].Files["uv.lock"], lock) ||
+			recipe.Files != nil || pin.header.Launch.Variant.SidecarEnvironments[0].Files != nil {
+			t.Fatal("missing lock or mutated pin")
+		}
+	})
 	t.Run("recover verified partial and retire payload", func(t *testing.T) {
 		h, _ := replicatedWorker(t)
 		w := h.w

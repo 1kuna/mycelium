@@ -660,10 +660,13 @@ func expandJob(v *paged.View, j *pagedJob, includeFiles bool) (*pagedJob, error)
 	if j.Yielded && j.Pause != nil {
 		j.Reason = j.Pause.Reason
 	}
-	if j.CheckpointRef != 0 && j.Checkpoint != nil {
-		key := paged.Key{Space: paged.Worker, Owner: workerCheckpoint, Seq: j.CheckpointRef}
-		if err := readWorkerJSON(v, key, &j.Checkpoint); err != nil {
+	if includeFiles && j.CheckpointRef != 0 && j.Checkpoint != nil {
+		files, err := readFileRange(v, paged.Key{Space: paged.Checkpoint, Owner: j.CheckpointRef})
+		if err != nil {
 			return nil, err
+		}
+		if len(files) != 0 {
+			j.Checkpoint.Files = files
 		}
 	}
 	if includeFiles && j.OutputRef != 0 {

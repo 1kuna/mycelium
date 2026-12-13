@@ -216,7 +216,15 @@ func (v *View) Next(after Key) (Record, error) {
 // values must use a reducer with a durable cursor. Enforce this below
 // every consumer, including the typed-column helpers.
 func (v *View) Copy(k Key, dst io.Writer) error {
-	return v.copyValue(k, dst, nil)
+	return v.copyPages(k, dst, nil, 1)
+}
+
+// CopyStructured is for bounded protocol records, including a complete
+// evidence upload and its machine envelope. Reserve the entire transfer
+// on the step's shared meter before reading the first page. Variable
+// length projections use Reduce with a persistent scan instead.
+func (v *View) CopyStructured(k Key, dst io.Writer) error {
+	return v.copyPages(k, dst, nil, StepPages)
 }
 
 // ValueScan binds every prefix to the same immutable object in the same
@@ -419,7 +427,7 @@ func (v *View) copyPages(k Key, dst io.Writer, partial *ValueScan, pages int64) 
 	if err != nil {
 		return err
 	}
-	if v.step != nil && partial == nil && r.Size > PageSize {
+	if v.step != nil && partial == nil && r.Size > pages*PageSize {
 		return ErrBase
 	}
 	var state digestState
