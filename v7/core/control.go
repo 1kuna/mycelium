@@ -363,7 +363,12 @@ func (q *Queue) stopMachine(w *txn, machine, device string, cause contract.StopC
 		if j == nil {
 			continue
 		}
-		if !now && !j.Spec.Resumable {
+		// An unsent grant has no worker custody to drain. Maintenance
+		// without --stop leaves every already offered attempt alone.
+		if !now && !a.Unsent && cause == contract.StopOff {
+			continue
+		}
+		if !now && !a.Unsent && !j.Spec.Resumable {
 			waiting = true
 			continue
 		}
@@ -424,8 +429,8 @@ func (q decision) setHostOff(r contract.HostOff) (contract.HostState, error) {
 			m.DevicesOff = off
 		}
 		w.kick = true
-		if r.Off && r.Stop {
-			q.stopMachine(w, r.Machine, r.Device, contract.StopOff, true)
+		if r.Off {
+			q.stopMachine(w, r.Machine, r.Device, contract.StopOff, r.Stop)
 		}
 		return nil
 	})

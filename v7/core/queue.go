@@ -180,6 +180,7 @@ type machine struct {
 	replanRAM         bool // a replicated reservation was refused pending a fresh reading
 	custodyIncomplete bool // the worker can report exact custody but cannot accept starts
 
+	setupPermits       int
 	prewarm            bool
 	supportsSharedHost bool
 	preparing          bool // offered or still held, including cancellation

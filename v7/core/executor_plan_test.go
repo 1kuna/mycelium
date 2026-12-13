@@ -86,6 +86,7 @@ func TestCommandPlanning(t *testing.T) {
 			must(t, j.Close())
 			c := workerRound(1)
 			c.Sample.Sequence = 17
+			c.SetupPermits = 1
 			f := workerChoices(r, 2, 1)
 			c.Sample.At = time.Unix(0, f.Arrival).UTC()
 			e.clock.Advance(c.Sample.At.Sub(e.clock.Now()))
@@ -98,8 +99,8 @@ func TestCommandPlanning(t *testing.T) {
 			got := replayPlan(t, r, 2)
 			want := e.q.plan
 			comparePlans(t, got, want)
-			if len(got.Starts) == 0 {
-				t.Fatal("missing placement")
+			if len(got.Starts) != 1 {
+				t.Fatalf("expected one setup permit, got %d starts", len(got.Starts))
 			}
 			must(t, r.data.Read(t.Context(), func(v *paged.View) error {
 				live, err := r.planDemand(v, f.Clock)
@@ -574,4 +575,46 @@ func TestCommandPlanningResume(t *testing.T) {
 	}))
 	replayPlan(t, r, 2)
 	checkPools(t, r)
+}
+
+// The paged custody image normally includes only attempts related to the
+// reporting worker. A project limit must still include competing grants.
+func TestCommandPeerGrantLimit(t *testing.T) {
+	e := demandOracle(t)
+	e.q.cfg.Planner = plan.New()
+	for _, name := range []string{"a", "b"} {
+		job := spec(name)
+		job.Needs.CPUCores = 8
+		e.submit(job)
+		c := workerRound(1)
+		c.Machine = name
+		_, err := e.q.Checkin(t.Context(), c)
+		must(t, err)
+	}
+	must(t, e.q.planPass())
+	starts := e.q.plan.Starts
+	if len(starts) != 2 || starts[0].Machine == starts[1].Machine {
+		t.Fatalf("expected two starts: %+v", starts)
+	}
+	_, err := e.q.SetPolicy(t.Context(), []byte("version: 1\ntiers:\n  - name: all\n    selectors: [\"*/*\"]\nprojects:\n  p: {max_concurrent: 1}\n"), 0)
+	must(t, err)
+	r, journal, _ := migrateCommands(t, e)
+	must(t, journal.Close())
+	for round, i := range []int{1, 0, 1} {
+		c := workerRound(uint64(2 + round))
+		c.Machine = starts[i].Machine
+		c.ControlBytes = contract.ControlBytes
+		got := checkinCommand(t, r, c, 2, 1)
+		if len(got.Offers) != 1-i {
+			t.Fatalf("grant %d: got %d offers", i, len(got.Offers))
+		}
+		if i == 0 {
+			c.Round++
+			c.Staged = got.Offers
+			start := find(checkinCommand(t, r, c, 2, 1), contract.ActStart)
+			if start == nil || start.Permit == nil || start.Ref.Job != starts[0].Job {
+				t.Fatalf("earlier grant did not receive its permit: %+v", start)
+			}
+		}
+	}
 }

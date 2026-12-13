@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -206,12 +207,6 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 			if old.Machine != c.Machine {
 				continue
 			}
-			if old.Unsent && custodyIncomplete {
-				a := w.attempt(id)
-				a.Released = true
-				q.endAttempt(w, a, contract.OutcomePlanned, nil, nil)
-				continue
-			}
 			if !related && old.Executable() {
 				q.expireGrant(w, w.attempt(id))
 				old = w.attemptOr(id)
@@ -257,7 +252,7 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 			if present {
 				q.tryRecover(w, a, r)
 			} else if c.Ledger == "" || c.LedgerComplete || a.Unsent {
-				if d := q.unreported(w, a, &envMachine); d != nil && !(d.Action == contract.ActStart && c.Round != 0 && c.Sample.MemoryStale) {
+				if d := q.unreported(w, a, &envMachine); d != nil {
 					reply.Directives = append(reply.Directives, *d)
 				}
 			}
@@ -303,7 +298,7 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 		}
 		if m != nil {
 			q.recordBuildProgress(w, rec, c, m.period)
-			if err := q.admitStarts(w, m, envMachine.Inventory, c, reply); err != nil {
+			if err := q.admitStarts(w, rec, envMachine.Inventory, c, reply); err != nil {
 				return err
 			}
 		}
@@ -327,7 +322,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	custodyIncomplete := c.Ledger != "" && !c.LedgerComplete
 
 	preparing := reply.Recipe != nil || c.BuildCleanup || c.BuildRAM > 0 || contract.OtherPreparation(c.Environments, "") != ""
-	if changed || m.buildRAM != c.BuildRAM || m.rec.InteractiveReserveGB > 0 && m.supportsSharedHost != c.SupportsSharedHost ||
+	if changed || m.setupPermits != c.SetupPermits || m.preparing != preparing || m.buildRAM != c.BuildRAM || m.rec.InteractiveReserveGB > 0 && m.supportsSharedHost != c.SupportsSharedHost ||
 		roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || awaitingRAM(&m.rec, m.sample) != awaitingRAM(&m.rec, c.Sample) ||
 		!slices.Equal(m.ready, c.Ready) ||
 		m.prewarm != c.Prewarm || m.custodyIncomplete != custodyIncomplete || m.publicEnvironments != c.PublicEnvironments ||
@@ -343,6 +338,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 		}
 	}
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
+	m.setupPermits = c.SetupPermits
 	m.prewarm, m.environments = c.Prewarm, c.Environments
 	m.preparing, m.buildRAM, m.supportsSharedHost = preparing, c.BuildRAM, c.SupportsSharedHost
 	m.buildStaging = c.BuildStaging
@@ -640,9 +636,7 @@ func (q *Queue) unreported(w *txn, a *store.Attempt, mv *contract.MachineView) *
 				return &contract.Directive{Ref: a.Ref, Action: contract.ActStart, Launch: &l}
 			}
 			if a.Unsent {
-				wa := w.attempt(store.AttemptID(a.Ref))
-				wa.Released = true
-				q.endAttempt(w, wa, contract.OutcomePlanned, nil, nil)
+				q.withdrawGrant(w, a, nil)
 			}
 			return nil
 		}
@@ -700,9 +694,14 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 	return false
 }
 
+// compareGrants is durable across check-in order and queue restart.
+func compareGrants(a, b *store.Attempt) int {
+	return cmp.Or(a.GrantedAt.Compare(b.GrantedAt), cmp.Compare(a.GrantOrder, b.GrantOrder), compare(a.Ref.Job, b.Ref.Job))
+}
+
 // admitStarts checks grants in plan order against the check-in that would
 // deliver them. Reconciliation and first offer share one custody write.
-func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contract.Checkin, reply *contract.CheckinReply) error {
+func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, c contract.Checkin, reply *contract.CheckinReply) error {
 	pending := map[contract.AttemptRef]bool{}
 	mv := &contract.MachineView{Inventory: inv, PublicEnvironments: c.PublicEnvironments, BuildStaging: c.BuildStaging}
 	var starts []contract.Directive
@@ -715,155 +714,147 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 		return true
 	})
 	sample := c.Sample
-	// Reconciliation can advance the refusal floor or bind a successor
-	// in the transaction that also decides this offer.
-	rec := &m.rec
-	if staged := w.machines[c.Machine]; w.replicated() && staged != nil {
-		rec = staged
-	}
-	if len(starts) == 0 || rec.InteractiveReserveGB > 0 && !c.SupportsSharedHost || c.Ledger != "" && !c.LedgerComplete || awaitingRAM(rec, sample) || sample.MemoryStale {
+	if len(starts) == 0 {
 		return nil
 	}
-	expected := map[contract.AttemptRef]map[string]uint64{}
-	exclusive := map[contract.AttemptRef][]string{}
-	if c.BuildRAM > 0 {
-		expected[contract.AttemptRef{}] = map[string]uint64{"ram": c.BuildRAM}
-	}
-	diskRoom := ^uint64(0)
-	if !mv.Inventory.RetainsData(0) {
-		for _, vol := range sample.Disk {
-			diskRoom = min(diskRoom, vol.FreeBytes-min(vol.FreeBytes, vol.FloorBytes))
-		}
-	}
+	mv.SetupPermits, mv.PreparationHeld, mv.Environments = c.SetupPermits, c.BuildCleanup, c.Environments
+	mv.Ready, mv.AwaitingRAM = c.Ready, awaitingRAM(rec, sample)
+	mv.CustodyIncomplete = c.Ledger != "" && !c.LedgerComplete
+	mv.ID, mv.Role, mv.Sample, mv.BuildRAM = rec.ID, inv.Role, sample, c.BuildRAM
+	mv.DevicesOff, mv.Off, mv.Fresh = rec.DevicesOff, rec.Off, true
+	mv.Lending = !(sample.Owner.Personal || inv.Personal) || sample.Owner.LendingOn
 	expired := map[string][]*store.Attempt{}
-	hold := func(a *store.Attempt) {
-		expected[a.Ref] = a.Expected
-		if a.Whole {
-			exclusive[a.Ref] = a.Devices
-		}
-	}
+	var peers []*store.Attempt
+	jobs := make([]contract.JobView, 0, len(q.attempts))
+	index := map[string]int{}
 	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
 		a := w.attemptOr(id)
-		if a.ExpiredAt != nil && a.Live() && !a.PeerOffered {
+		if !a.Live() {
+			continue
+		}
+		if a.ExpiredAt != nil && !a.PeerOffered {
 			expired[a.Ref.Job] = append(expired[a.Ref.Job], a)
 		}
-		if a.Machine == m.rec.ID && a.Live() && (!pending[a.Ref] || !a.Unsent) {
-			hold(a)
-			if diskRoom != ^uint64(0) && a.Phase != contract.PhaseExited {
-				j := w.jobOr(a.Ref.Job)
-				if v, ok := grantedVariant(q.variants[a.Ref.Job], a); ok && j != nil {
-					diskRoom -= min(diskRoom, attemptDisk(j).DiskDemand(v, mv, a.StartedAt == nil))
-				}
+		held := !pending[a.Ref] || !a.Unsent
+		ra := q.attemptView(a)
+		if a.Machine == rec.ID && held {
+			mv.Running = append(mv.Running, ra)
+		}
+		j := w.jobOr(a.Ref.Job)
+		if j == nil {
+			continue
+		}
+		i, ok := index[j.ID]
+		if !ok {
+			i = len(jobs)
+			index[j.ID] = i
+			jobs = append(jobs, q.capacityJob(j, w.jobOr(j.Parent)))
+		}
+		if a.Machine == rec.ID && !inv.RetainsData(0) {
+			jobs[i].PrivateDisk = attemptDisk(j)
+		}
+		if held && a.Executable() && j.Attempt == a.Ref.Attempt {
+			if a.Unsent && a.Machine != rec.ID {
+				peers = append(peers, a)
+			} else {
+				jobs[i].Running = &ra
 			}
 		}
 	}
+	if w.custody != nil {
+		for _, slot := range w.custody.slots {
+			j := contract.JobView{ID: slot.Job, Project: slot.Project, State: contract.StateRunning}
+			ref := contract.AttemptRef{Job: slot.Job}
+			if slot.Unsent {
+				peers = append(peers, &store.Attempt{Ref: ref, GrantedAt: slot.GrantedAt, GrantOrder: slot.Order})
+			} else {
+				j.Running = &contract.RunningAttempt{Ref: ref}
+			}
+			jobs = append(jobs, j)
+		}
+	}
+	delivery := plan.NewDelivery(w.now, q.policy, *mv, jobs)
 	slices.SortFunc(starts, func(x, y contract.Directive) int {
 		a, b := w.attemptOr(store.AttemptID(x.Ref)), w.attemptOr(store.AttemptID(y.Ref))
-		return cmp.Or(a.GrantedAt.Compare(b.GrantedAt), cmp.Compare(a.GrantOrder, b.GrantOrder), compare(x.Ref.Job, y.Ref.Job))
+		return compareGrants(a, b)
 	})
+	slices.SortFunc(peers, compareGrants)
 	for _, d := range starts {
 		id := store.AttemptID(d.Ref)
 		a := w.attemptOr(id)
 		if !a.Executable() || !a.Live() {
 			continue
 		}
-		if w.custody != nil {
-			if a.Session != c.Session || a.Stop != nil || rec.Off != "" || rec.Leaving || d.Launch.StartBy != nil && w.now.After(*d.Launch.StartBy) {
-				if a.Unsent {
-					wa := w.attempt(id)
-					wa.Released = true
-					q.endAttempt(w, wa, contract.OutcomePlanned, nil, nil)
-				}
-				continue
-			}
-		}
-		if !allowsEnvironment(&inv, d.Launch.Variant) {
-			if a.Unsent {
-				wa := w.attempt(id)
-				wa.Released = true
-				q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "environment", Code: contract.CauseEnvironmentNotReady}, nil)
-			}
+		if a.Session != c.Session || a.Stop != nil || rec.Off != "" || rec.Leaving ||
+			rec.InteractiveReserveGB > 0 && !c.SupportsSharedHost || mv.CustodyIncomplete ||
+			d.Launch.StartBy != nil && w.now.After(*d.Launch.StartBy) {
+			q.withdrawGrant(w, a, nil)
 			continue
 		}
-		// Authorization replaces the launch with a permit. Keep the exact
-		// charge for this offer until we know it can be delivered.
-		var scratch uint64
-		if a.Unsent && d.Launch.NoRetainedData {
-			scratch = d.Launch.Variant.MinScratch
-		}
-		if scratch > diskRoom {
-			wa := w.attempt(id)
-			wa.Released = true
-			q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "grant", Code: contract.CauseDiskHeadroom}, nil)
-			continue
-		}
-		if (a.Unsent || w.custody != nil) && d.Launch.CacheOnly &&
+		if !allowsEnvironment(&inv, d.Launch.Variant) || (a.Unsent || w.custody != nil) && d.Launch.CacheOnly &&
 			d.Launch.Variant.MissingBeforeGrant(d.Launch.WorkerData == contract.WorkerDataEphemeral, mv, c.Ready) != nil {
-			if !a.Unsent {
+			q.withdrawGrant(w, a, &contract.Cause{Operation: "environment", Code: contract.CauseEnvironmentNotReady})
+			continue
+		}
+		// A stale report (including a retransmission) or the initial
+		// session handshake supplies no capacity verdict. Wait for the
+		// next paired sample before deciding whether to withdraw.
+		if sample.MemoryStale || mv.AwaitingRAM || sample.At.IsZero() && len(sample.Pools) == 0 {
+			continue
+		}
+		if a.Unsent {
+			// Already offered work owns its slots. Merge unsent grants
+			// across hosts in the same order used within this check-in.
+			for len(peers) > 0 && compareGrants(peers[0], a) < 0 {
+				delivery.ReserveSlots(peers[0].Ref.Job)
+				peers = peers[1:]
+			}
+			deficit, diskShort := delivery.Check(contract.Start{Job: a.Ref.Job, Variant: a.Variant, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected, WholePeaks: a.WholePeaks})
+			if deficit != "" {
+				var cause *contract.Cause
+				if diskShort {
+					cause = &contract.Cause{Operation: "grant", Code: contract.CauseDiskHeadroom}
+				}
+				q.withdrawGrant(w, a, cause)
 				continue
 			}
-			wa := w.attempt(id)
-			wa.Released = true
-			q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "environment", Code: contract.CauseEnvironmentNotReady}, nil)
+		} else if !delivery.ResendFits(a.Expected, a.Whole, a.Devices) {
 			continue
 		}
-		hold(a)
-		if sample.PoolsRoom(a.Ref, expected, exclusive) {
-			if w.custody != nil {
-				ready, err := w.custody.authorize(&d, reply)
-				if err != nil {
-					return err
-				}
-				if !ready {
-					continue
+		if w.custody != nil {
+			ready, err := w.custody.authorize(&d, reply)
+			if err != nil {
+				return err
+			}
+			if !ready {
+				continue
+			}
+		}
+		if a.Unsent {
+			for _, old := range expired[a.Ref.Job] {
+				if old.EndedAt == nil || old.Machine != a.Machine {
+					previous := w.attempt(store.AttemptID(old.Ref))
+					q.settleExpiry(w, previous)
+					previous.PeerOffered = old.Machine != a.Machine
 				}
 			}
-			if a.Unsent {
-				diskRoom -= scratch
-				for _, old := range expired[a.Ref.Job] {
-					if old.EndedAt == nil || old.Machine != a.Machine {
-						previous := w.attempt(store.AttemptID(old.Ref))
-						q.settleExpiry(w, previous)
-						previous.PeerOffered = old.Machine != a.Machine
-					}
-				}
-				offered := w.attempt(id)
-				offered.Unsent, offered.Ledger = false, c.Ledger
-			}
-			reply.Directives = append(reply.Directives, d)
-			continue
+			offered := w.attempt(id)
+			offered.Unsent, offered.Ledger = false, c.Ledger
 		}
-		if !a.Unsent {
-			continue // an omitted resend leaves the existing offer in custody
-		}
-		delete(expected, a.Ref)
-		delete(exclusive, a.Ref)
-		if grantOutgrewPool(a, sample) {
-			wa := w.attempt(id)
-			wa.Released = true
-			q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "grant", Code: "memory_reading_changed"}, nil)
-		}
+		reply.Directives = append(reply.Directives, d)
 	}
 	return nil
 }
 
-// A grant never sent to a worker can be replaced when fresh readings
-// invalidate its size. Ordinary contention keeps the existing grant.
-func grantOutgrewPool(a *store.Attempt, sample contract.Sample) bool {
-	for _, p := range sample.Pools {
-		bytes, held := a.Expected[p.Name]
-		if !held || a.Whole && slices.Contains(a.Devices, p.Name) {
-			continue
-		}
-		if bytes > p.Ceiling() {
-			return true
-		}
-		source := a.MemorySources[p.Name]
-		if (source == contract.MemoryCapacity || source == contract.MemoryMedian) && bytes > p.Reach(sample.Attempts) {
-			return true
-		}
+// A lost reply can leave an offered attempt running. Only a never-sent
+// grant is safe to release immediately and replan without a worker receipt.
+func (q *Queue) withdrawGrant(w *txn, a *store.Attempt, cause *contract.Cause) {
+	if !a.Unsent {
+		return
 	}
-	return false
+	wa := w.attempt(store.AttemptID(a.Ref))
+	wa.Released = true
+	q.endAttempt(w, wa, contract.OutcomePlanned, cause, nil)
 }
 
 func awaitingRAM(m *store.Machine, s contract.Sample) bool {
@@ -1258,7 +1249,7 @@ func (q *Queue) interruption(m *machine) time.Duration {
 // arrives. These refusals do not charge the job or the route for that race.
 var placementState = map[string]bool{
 	"device_busy": true, "device_unavailable": true, contract.CauseDarwinJobAccountUnavailable: true,
-	contract.CauseEnvironmentNotReady: true,
+	contract.CauseEnvironmentNotReady: true, contract.CauseSetupBusy: true,
 }
 
 // deterministic are the launch refusals a rerun on the same machine meets

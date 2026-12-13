@@ -1069,6 +1069,61 @@ func TestStaleReportsAreRefused(t *testing.T) {
 	}
 }
 
+func TestSetupPermitsRecheckedAtDelivery(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	inv := inventory
+	c := contract.Checkin{Machine: "worker", Session: "session", Inventory: &inv, SetupPermits: 3,
+		Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}}}
+	check := func() []contract.AttemptRef {
+		t.Helper()
+		reply, err := e.q.Checkin(e.ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var starts []contract.AttemptRef
+		for _, d := range reply.Directives {
+			if d.Action == contract.ActStart {
+				starts = append(starts, d.Ref)
+			}
+		}
+		return starts
+	}
+	check()
+	for _, cmd := range []string{"one", "two", "three", "four"} {
+		e.submit(spec(cmd))
+	}
+	e.tick()
+	// A tighter limit and a builder appeared after placement.
+	c.SetupPermits = 2
+	c.Environments = map[string]contract.EnvironmentPreparation{"building": {State: contract.EnvironmentBuilding}}
+	first := check()
+	if len(first) != 1 {
+		t.Fatalf("grants beside prewarm: %v", first)
+	}
+	if retry := check(); !slices.Equal(first, retry) {
+		t.Fatalf("lost reply changed offers: %v", retry)
+	}
+	c.Attempts = []contract.AttemptReport{{Ref: first[0], Phase: contract.PhasePreparing}}
+	if got := check(); len(got) != 0 {
+		t.Fatalf("overcommitted during install: %v", got)
+	}
+	now := e.clock.Now()
+	c.Attempts[0] = contract.AttemptReport{Ref: first[0], Phase: contract.PhaseRunning, Started: true, StartedAt: &now}
+	check() // publish the freed permit before replanning withdrawn grants
+	e.tick()
+	if got := check(); len(got) != 1 {
+		t.Fatalf("after launch: %v", got)
+	}
+	c.Environments = nil
+	check() // publish the freed permit before replanning withdrawn grants
+	e.tick()
+	if got := check(); len(got) != 2 {
+		t.Fatalf("after prewarm: %v", got)
+	}
+}
+
 func TestLostReplyResendsStartAndRefusedChargesNothing(t *testing.T) {
 	e := newEnv(t)
 	j := e.submit(spec("x"))
@@ -1094,6 +1149,185 @@ func TestLostReplyResendsStartAndRefusedChargesNothing(t *testing.T) {
 	}
 }
 
+// Capture paired queue snapshots before the grant, then replay the same
+// reports through placement and the check-in that delivers it.
+func TestRecordedDelivery(t *testing.T) {
+	e := darwinEnv(t)
+	inv := inventory
+	inv.Kind.OS, inv.Kind.Arch = "darwin", "arm64"
+	inv.DarwinJobSlots = 2
+	e.submit(spec("first"))
+	e.submit(spec("second"))
+	var reports []contract.Checkin
+	for _, free := range []float64{0, 1, 2} {
+		reports = append(reports, contract.Checkin{Machine: "mac", Session: "s", Inventory: &inv, Sample: contract.Sample{
+			At: e.clock.Now(), FreeCPUs: free, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}},
+		}})
+	}
+	check := func(c contract.Checkin) []string {
+		t.Helper()
+		r, err := e.q.Checkin(e.ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, d := range r.Directives {
+			if d.Action == contract.ActStart {
+				ids = append(ids, d.Ref.Job)
+			}
+		}
+		return ids
+	}
+	var recorded []contract.Snapshot
+	func() {
+		// Keep the background pass from committing a grant between recordings.
+		e.q.planMu.Lock()
+		defer e.q.planMu.Unlock()
+		for _, c := range reports {
+			check(c)
+			e.q.mu.Lock()
+			recorded = append(recorded, e.q.snapshot())
+			e.q.mu.Unlock()
+		}
+	}()
+	e.tick()
+	quarantine := reports[2]
+	quarantine.Sample.DarwinJobsUnavailable = []contract.AttemptRef{{}, {}}
+	if got := check(quarantine); len(got) != 0 {
+		t.Fatalf("offered withheld account: %v", got)
+	}
+	for i, s := range recorded {
+		// Each shortage retires undelivered grants. Restore room and replan.
+		check(reports[2])
+		e.tick()
+		var want []string
+		for _, st := range plan.New().Plan(s).Starts {
+			want = append(want, st.Job)
+		}
+		if got := check(reports[i]); len(want) != i || !slices.Equal(got, want) {
+			t.Fatalf("snapshot %d: placement %v, delivery %v", i, want, got)
+		}
+	}
+}
+
+// Replay the cross product of control changes and check-in orders between
+// a single plan's grants and their first offers. The winner comes from
+// the recorded plan, independently of the order workers return.
+func TestGrantTransitions(t *testing.T) {
+	for _, change := range []string{"none", "off-first", "off-second", "cpu-first", "cpu-second", "ram-first", "ineligible-first"} {
+		for _, limit := range []int{1, 2} {
+			for _, first := range []int{0, 1} {
+				for _, restart := range []bool{false, true} {
+					name := fmt.Sprintf("%s/limit=%d/first=%d/restart=%t", change, limit, first, restart)
+					t.Run(name, func(t *testing.T) { checkGrantTransition(t, change, limit, first, restart) })
+				}
+			}
+		}
+	}
+}
+
+func checkGrantTransition(t *testing.T, change string, limit, first int, restart bool) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
+		vs, err := cpuVariants(s, ext)
+		vs[0].CPUCores = inventory.LogicalCPUs
+		return vs, err
+	}
+	e.reopen()
+	e.submit(spec("first"))
+	e.submit(spec("second"))
+	var recorded contract.Snapshot
+	func() {
+		e.q.planMu.Lock()
+		defer e.q.planMu.Unlock()
+		e.checkin("a", "s")
+		e.checkin("b", "s")
+		e.q.mu.Lock()
+		recorded = e.q.snapshot()
+		e.q.mu.Unlock()
+	}()
+	grants := plan.New().Plan(recorded).Starts
+	if len(grants) != 2 || grants[0].Machine == grants[1].Machine {
+		t.Fatalf("expected two grants: %+v", grants)
+	}
+	e.tick()
+	off := -1
+	switch change {
+	case "off-first":
+		off = 0
+	case "off-second":
+		off = 1
+	}
+	if off >= 0 {
+		if hs, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: grants[off].Machine, Off: true}); err != nil || !hs.Quiescent {
+			t.Fatalf("maintenance must withdraw before another check-in: %+v %v", hs, err)
+		}
+	}
+	doc := fmt.Sprintf("version: 1\ntiers:\n  - name: all\n    selectors: [\"*/*\"]\nprojects:\n  p: {max_concurrent: %d}\n", limit)
+	if _, err := e.q.SetPolicy(e.ctx, []byte(doc), 0); err != nil {
+		t.Fatal(err)
+	}
+	if restart {
+		e.reopen()
+	}
+	// Observe the original grants before allowing a replacement plan.
+	offers := 0
+	func() {
+		e.q.planMu.Lock()
+		defer e.q.planMu.Unlock()
+		for _, i := range []int{first, 1 - first} {
+			st := grants[i]
+			inv := inventory
+			sample := contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}}
+			short := false
+			switch {
+			case change == "cpu-first" && i == 0, change == "cpu-second" && i == 1:
+				sample.FreeCPUs, short = 7, true
+			case change == "ram-first" && i == 0:
+				sample.Pools[0].FreeBytes, short = 0, true
+			case change == "ineligible-first" && i == 0:
+				inv.Kind.Arch, short = "arm64", true
+			}
+			// A stale heartbeat can carry old zeroes. It must neither
+			// offer nor consume the grant before the paired report.
+			stale := contract.Checkin{Machine: st.Machine, Session: "s", Sample: contract.Sample{At: e.clock.Now(), MemoryStale: true}}
+			if reply, err := e.q.Checkin(e.ctx, stale); err != nil || find(reply, contract.ActStart) != nil {
+				t.Fatalf("stale delivery: %+v %v", reply, err)
+			}
+			if i != off && e.job(st.Job).State != contract.StateRunning {
+				t.Fatal("stale heartbeat withdrew a pending grant")
+			}
+			reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: st.Machine, Session: "s", Inventory: &inv, Sample: sample})
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := find(reply, contract.ActStart)
+			earlierPending := i == 1 && first == 1 && off != 0
+			want := i != off && !short && offers < limit && !(earlierPending && limit == 1)
+			if (start != nil) != want || start != nil && (start.Ref.Job != st.Job || start.Ref.Attempt != 1) {
+				t.Fatalf("grant %d: want offer %t, got %+v", i, want, start)
+			}
+			if want {
+				offers++
+				continue
+			}
+			hs, err := e.q.HostState(e.ctx, st.Machine)
+			j := e.job(st.Job)
+			if err != nil || !hs.Quiescent || j.State != contract.StateQueued || j.Losses != 0 || j.InfrastructureRetries != 0 {
+				t.Fatalf("grant %d: host %+v job %s losses %d retries %d err %v", i, hs, j.State, j.Losses, j.InfrastructureRetries, err)
+			}
+		}
+	}()
+	if offers == 0 {
+		// The peer returned first and yielded to a grant that later failed.
+		e.tick()
+		if find(e.checkin(grants[1].Machine, "s"), contract.ActStart) == nil {
+			t.Fatal("withdrawn grant kept the peer from starting after replanning")
+		}
+	}
+}
+
 // The planner's whole-device decision travels with the attempt: the
 // worker's launch and the next pass's running attempt carry it, across a
 // reopen, so both apply contract.SharesDevice to the same fact. A launch the
@@ -1101,11 +1335,38 @@ func TestLostReplyResendsStartAndRefusedChargesNothing(t *testing.T) {
 // charged and the route's success is not lowered.
 func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 	e := newEnv(t)
-	e.planner.devices, e.planner.whole = []string{"fake:0"}, true
+	e.cfg.Planner = plan.New()
+	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+		return []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}, CPUCores: 1, Cards: 1, Exclusive: true, FirstRunDevice: 4 << 30, FirstRunHost: 1 << 30}}, nil
+	}
+	e.reopen()
+	inv := inventory
+	inv.Kind.Platforms = []string{"cpu", "cuda"}
+	inv.Kind.MemoryLayout = "discrete"
+	inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}}
+	check := func(free uint64) contract.CheckinReply {
+		t.Helper()
+		reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, Sample: contract.Sample{
+			At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}, {Name: "cuda:0", CapacityBytes: 8 << 30, FreeBytes: free}},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
 	j := e.submit(spec("x"))
-	e.checkin("m1", "s1")
+	check(7 << 30)
 	e.tick()
-	st := find(e.checkin("m1", "s1"), contract.ActStart)
+	e.reopen()
+	if got := find(check(3<<30), contract.ActStart); got != nil {
+		t.Fatalf("offered below the saved peak: %+v", got)
+	}
+	if got := e.job(j.ID); got.State != contract.StateQueued || got.Losses != 0 {
+		t.Fatalf("unreleased device grant: %s losses %d", got.State, got.Losses)
+	}
+	check(4 << 30)
+	e.tick()
+	st := find(check(4<<30), contract.ActStart)
 	if st == nil || !st.Launch.WholeDevices || len(st.Launch.Devices) != 1 {
 		t.Fatalf("start %+v", st)
 	}
@@ -2739,7 +3000,7 @@ func TestHostProfileAdmission(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	e.submit(spec("one"))
+	j := e.submit(spec("one"))
 	e.tick()
 	// An owner burst between planning and the first offer must withhold it.
 	sample := contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 << 30, FreeBytes: 9 << 30}}}
@@ -2747,6 +3008,11 @@ func TestHostProfileAdmission(t *testing.T) {
 	if err != nil || find(reply, contract.ActStart) != nil || sample.Pools[0].InteractiveReserveBytes != 0 {
 		t.Fatalf("burst or changed raw sample: %+v %v", reply, err)
 	}
+	if got := e.job(j.ID); got.State != contract.StateQueued || got.Losses != 0 {
+		t.Fatalf("burst did not release grant: %s losses %d", got.State, got.Losses)
+	}
+	e.checkin("m1", "s1")
+	e.tick()
 	reply = e.checkin("m1", "s1")
 	d := find(reply, contract.ActStart)
 	if d == nil || d.Launch.InteractiveReserveGB != 8 {
@@ -2804,6 +3070,12 @@ func TestHostMaintenanceStopsAndReportsQuiescence(t *testing.T) {
 	e := newEnv(t)
 	j := e.submit(spec("x"))
 	r := e.start("m1", "s1")
+	if hs, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true}); err != nil || hs.Quiescent {
+		t.Fatalf("maintenance lost an existing offer: %+v %v", hs, err)
+	}
+	if stop := find(e.checkin("m1", "s1", running(r)), contract.ActStop); stop != nil {
+		t.Fatalf("maintenance without --stop interrupted the running attempt: %+v", stop)
+	}
 	hs, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true, Stop: true, Reason: "v7 cutover"})
 	if err != nil || hs.Off != "v7 cutover" || hs.Quiescent {
 		t.Fatalf("%+v %v", hs, err)

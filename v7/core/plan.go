@@ -214,6 +214,8 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		Fresh: !silent && !m.lastSeen.IsZero(), Silent: silent, Allowance: allowance,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: awaitingRAM(&m.rec, m.sample),
 		CustodyIncomplete: m.custodyIncomplete,
+		SetupPermits:      m.setupPermits,
+		PreparationHeld:   m.preparing,
 		Prewarm:           m.prewarm,
 		BuildCleanup:      m.buildCleanupHold(now),
 		BuildRAM:          m.buildRAM, PublicEnvironments: m.publicEnvironments, Environments: m.environments, BuildStaging: m.buildStaging,
@@ -233,40 +235,14 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 	return v
 }
 
-// jobView is one job as the planner sees it.
-func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract.JobView {
+// capacityJob projects only the fields needed to account for an attempt.
+func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
+	v := contract.JobView{ID: j.ID, Project: j.Spec.Project, Class: j.Spec.Class, State: j.State,
+		Extension: j.Spec.Extension, Variants: q.variants[j.ID]}
 	s := j.Spec
-	v := contract.JobView{
-		ID: j.ID, Project: s.Project, Class: s.Class, State: j.State, Queued: j.Queued, Deadline: s.Deadline,
-		StartBy: q.startBy(j, q.clock.Now()), GiveUpAt: s.GiveUpAt, Front: j.Front, Work: q.work(j), MemoryWork: memoryWork(j), Variants: q.variants[j.ID],
-		Inputs: q.inputKeys(j), PrivateDisk: attemptDisk(j), Excluded: s.ExcludedMachines, Resumable: s.Resumable, Preemptible: s.Preemptible, Refused: j.Refused,
-		EnvironmentHeadroomUntil: j.EnvironmentHeadroomUntil, RetryReasons: j.RetryReasons,
-		PlannedStops: j.PlannedStops, LastPlannedStop: j.LastPlannedStop, YieldTo: j.YieldTo, Running: running,
-		Ready:     s.After == nil || j.Dependency != nil && j.Dependency.State == "ready",
-		Extension: s.Extension, Recheck: len(s.ExtensionCheck) > 0,
-		Ephemeral: s.WorkerData == contract.WorkerDataEphemeral,
-	}
-	if s.WallTime != "" {
-		if d, err := time.ParseDuration(s.WallTime); err == nil && d > 0 {
-			v.WallTime = d
-		}
-	}
-	if !v.Ready {
-		v.Upstream = q.producer(j)
-	}
-	if p := q.jobs[j.Parent]; p != nil && p.Spec.FanOut != nil {
-		v.Group, v.GroupLimit = p.ID, p.Spec.FanOut.MaxConcurrency
-		v.Replica = replicaSet(p)
-		v.ReplicaDrain = time.Duration(s.ReplicaDrainSeconds) * time.Second
-	}
-	v.Allowed = q.allowedMachines(s)
+	v.Allowed, v.Excluded = q.allowedMachines(s), s.ExcludedMachines
 	v.PinHost, v.PinDevice = pinsOf(s)
-	for p := j; p.Spec.After != nil; {
-		v.Stage++
-		if p = q.jobs[p.Spec.After.Job]; p == nil {
-			break
-		}
-	}
+	v.Recheck = len(s.ExtensionCheck) > 0
 	// A save resumes on the target that wrote it and those its
 	// resume_compatibility lists; a portable helper save, anywhere.
 	if c := j.Checkpoint; c != nil && !contract.PortableCheckpoint(c.Generation, c.Files) {
@@ -275,6 +251,45 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 			for _, t := range rc.Targets {
 				v.ResumeTargets = append(v.ResumeTargets, t.Target)
 			}
+		}
+	}
+	if parent != nil && parent.Spec.FanOut != nil {
+		v.Group, v.GroupLimit = parent.ID, parent.Spec.FanOut.MaxConcurrency
+		v.Replica = replicaSet(parent)
+		v.ReplicaDrain = time.Duration(j.Spec.ReplicaDrainSeconds) * time.Second
+	}
+	return v
+}
+
+// jobView is one job as the planner sees it.
+func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract.JobView {
+	s := j.Spec
+	v := q.capacityJob(j, q.jobs[j.Parent])
+	v.PrivateDisk = attemptDisk(j)
+	v.Queued = j.Queued
+	v.Deadline = s.Deadline
+	v.StartBy = q.startBy(j, q.clock.Now())
+	v.GiveUpAt, v.Front = s.GiveUpAt, j.Front
+	v.Work, v.MemoryWork = q.work(j), memoryWork(j)
+	v.Inputs = q.inputKeys(j)
+	v.Resumable, v.Preemptible, v.Refused = s.Resumable, s.Preemptible, j.Refused
+	v.EnvironmentHeadroomUntil, v.RetryReasons = j.EnvironmentHeadroomUntil, j.RetryReasons
+	v.PlannedStops, v.LastPlannedStop, v.YieldTo = j.PlannedStops, j.LastPlannedStop, j.YieldTo
+	v.Running = running
+	v.Ready = s.After == nil || j.Dependency != nil && j.Dependency.State == "ready"
+	v.Ephemeral = s.WorkerData == contract.WorkerDataEphemeral
+	if s.WallTime != "" {
+		if d, err := time.ParseDuration(s.WallTime); err == nil && d > 0 {
+			v.WallTime = d
+		}
+	}
+	if !v.Ready {
+		v.Upstream = q.producer(j)
+	}
+	for p := j; p.Spec.After != nil; {
+		v.Stage++
+		if p = q.jobs[p.Spec.After.Job]; p == nil {
+			break
 		}
 	}
 	v.Reason = coreReason(j)
@@ -379,7 +394,7 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	a := &store.Attempt{
 		Ref: contract.AttemptRef{Job: wj.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
 		Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, kind), Target: v.Target.On(kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
-		Expected: st.Expected, MemorySources: st.MemorySources, GrantOrder: order, Unsent: true, Backfill: st.Backfill, UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, GrantedAt: w.now,
+		Expected: st.Expected, WholePeaks: st.WholePeaks, MemorySources: st.MemorySources, GrantOrder: order, Unsent: true, Backfill: st.Backfill, UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, GrantedAt: w.now,
 	}
 	if w.replicated() {
 		a.PlannedOn = contract.PlanSample{Session: m.rec.Session, Sequence: m.sample.Sequence}

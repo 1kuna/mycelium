@@ -66,13 +66,13 @@ func TestInstallIntoRoot(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv(contract.EnvToken, fleetToken)
 	var out, errOut bytes.Buffer
-	code := Main([]string{"install", "worker", "--root", root, "--queue", "http://queue.example:7331", "--personal"}, &out, &errOut)
+	code := Main([]string{"install", "worker", "--root", root, "--queue", "http://queue.example:7331", "--personal", "--setup-permits", "1"}, &out, &errOut)
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut.String())
 	}
 	l, _ := localLayout(root, "worker")
 	cfg, err := client.ReadInstalled(l.Config())
-	if err != nil || cfg.Queue != "http://queue.example:7331" || !cfg.Personal || cfg.Credentials != l.Credentials() || cfg.StateRoot != l.State() {
+	if err != nil || cfg.SetupPermits != 1 || cfg.Queue != "http://queue.example:7331" || !cfg.Personal || cfg.Credentials != l.Credentials() || cfg.StateRoot != l.State() {
 		t.Fatalf("config %+v %v", cfg, err)
 	}
 	if st, err := os.Stat(l.Credentials()); err != nil || st.Mode().Perm() != 0o600 {
@@ -107,6 +107,8 @@ func TestInstallIntoRoot(t *testing.T) {
 	}
 	if next, err := client.ReadInstalled(l.Config()); err != nil || next.Host != cfg.Host {
 		t.Fatal("a reinstall with custody changed the machine ID")
+	} else if next.SetupPermits != 1 {
+		t.Fatal("reinstall lost the measured setup limit")
 	}
 	if err := os.Remove(session); err != nil {
 		t.Fatal(err)

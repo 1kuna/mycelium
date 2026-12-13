@@ -413,6 +413,15 @@ environment. Keep credential files owner-only and free of ACLs that expose them
 when a job can traverse their parent directories. Set the existing worker's
 `service.log` to mode `0600` before enabling plain jobs.
 
+### Limit concurrent worker setup
+
+Each worker defaults to two concurrent setups. Set `--setup-permits N` on
+worker install to use a measured positive limit (`setup_permits` in the
+worker configuration). Reinstalls preserve the override. The worker reports
+its limit at check-in. Outstanding grants, staging, foreground installs
+and prewarm share the limit. Once the command starts it frees its setup
+permit. Drain before reducing the limit and restart the worker to apply it.
+
 ### Share a queue host's disk with a worker
 
 On Linux with the unified cgroup hierarchy, put a measured I/O budget on
