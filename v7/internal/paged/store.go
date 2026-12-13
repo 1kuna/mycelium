@@ -338,6 +338,10 @@ func (s *Store) Update(ctx context.Context, base Root, next Position, fn func(*B
 }
 
 func (s *Store) stage(ctx context.Context, base Root, next Position, snapshot *Root, clone bool, fn func(*Batch) error) error {
+	return s.stageBeforePublish(ctx, base, next, snapshot, clone, fn, nil)
+}
+
+func (s *Store) stageBeforePublish(ctx context.Context, base Root, next Position, snapshot *Root, clone bool, fn func(*Batch) error, beforePublish func(*View) error) error {
 	if !s.writer.TryLock() {
 		return ErrBusy
 	}
@@ -388,6 +392,11 @@ func (s *Store) stage(ctx context.Context, base Root, next Position, snapshot *R
 	// position, receipt and event indexes. No disk I/O under the pin lock.
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if beforePublish != nil {
+		if err := beforePublish(&View{ctx: ctx, store: s, gen: g}); err != nil {
+			return err
+		}
 	}
 	res, err := s.db.Exec("UPDATE active SET gen=?,root=? WHERE singleton=1 AND gen=?", b.id, raw, old.id)
 	if err != nil {
