@@ -84,7 +84,7 @@ func (p *pace) wait(ctx context.Context, err error) error {
 	}
 }
 
-// errStalled: no bytes moved for the request's window.
+// errStalled: the transfer fell short of the required progress.
 var errStalled = errors.New("file transfer made no progress")
 
 // errPending: neither the session nor the blob exists; start the upload again.
@@ -102,8 +102,8 @@ func retryable(err error) bool {
 	return !errors.Is(err, ErrIntegrity) && !errors.Is(err, os.ErrNotExist)
 }
 
-// watchProgress includes the wait for headers, then renews on each
-// successful read. A healthy transfer may outlive many idle windows.
+// watchProgress includes the wait for headers. Callers renew the window
+// when the transfer meets their progress requirement.
 func watchProgress(ctx context.Context, window time.Duration) (context.Context, func(), func()) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	timer := time.AfterFunc(window, func() { cancel(errStalled) })

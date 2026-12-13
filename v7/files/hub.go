@@ -31,8 +31,22 @@ type hub struct {
 }
 
 type hubBody struct {
-	tickReadCloser
-	done func()
+	io.ReadCloser
+	tick, done func()
+	progress   int
+}
+
+// Renew only after 60 KiB per minute (1 KiB/s). A burst buys at most
+// one more window, and even a short final block must finish within it.
+func (b *hubBody) Read(buf []byte) (int, error) {
+	n, err := b.ReadCloser.Read(buf)
+	b.progress += n
+	const quantum = 60 << 10
+	if b.progress >= quantum {
+		b.progress %= quantum
+		b.tick()
+	}
+	return n, err
 }
 
 func (b *hubBody) Close() error {
@@ -234,7 +248,7 @@ func (h hub) get(ctx context.Context, raw string) (*http.Response, error) {
 	}
 	if res.StatusCode == http.StatusOK {
 		tick()
-		res.Body = &hubBody{tickReadCloser{ReadCloser: res.Body, tick: tick}, done}
+		res.Body = &hubBody{ReadCloser: res.Body, tick: tick, done: done}
 		return res, nil
 	}
 	done()

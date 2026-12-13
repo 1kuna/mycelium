@@ -11,12 +11,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
@@ -306,6 +308,60 @@ func gitBlob(data string) string {
 	h := sha1.New()
 	fmt.Fprintf(h, "blob %d\x00%s", len(data), data)
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+type pacedHub struct {
+	interval     time.Duration
+	chunk, count int
+}
+
+func (p pacedHub) RoundTrip(req *http.Request) (*http.Response, error) {
+	reader, writer := io.Pipe()
+	go func() {
+		defer writer.Close()
+		chunk := make([]byte, p.chunk)
+		for range p.count {
+			select {
+			case <-req.Context().Done():
+				writer.CloseWithError(context.Cause(req.Context()))
+				return
+			case <-time.After(p.interval):
+				if _, err := writer.Write(chunk); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	return &http.Response{StatusCode: http.StatusOK, Body: reader}, nil
+}
+
+func TestSnapshotProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		stream    pacedHub
+		wantBytes int64
+		wantTime  time.Duration
+		wantErr   error
+	}{
+		{"trickle", pacedHub{59 * time.Second, 1, 5}, 1, time.Minute, errStalled},
+		{"slow healthy", pacedHub{5 * time.Second, 6 << 10, 40}, 240 << 10, 200 * time.Second, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := hub{endpoint: defaultHub, idle: maxRetransmit, hc: &http.Client{Transport: tc.stream}}
+				start := time.Now()
+				res, err := h.get(t.Context(), defaultHub)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer res.Body.Close()
+				n, err := io.Copy(io.Discard, res.Body)
+				if n != tc.wantBytes || time.Since(start) != tc.wantTime || err != tc.wantErr {
+					t.Fatalf("got %d bytes in %v, error %v", n, time.Since(start), err)
+				}
+			})
+		})
+	}
 }
 
 func TestStalledSnapshotReleasesDiskForBuild(t *testing.T) {
