@@ -79,7 +79,20 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		return contract.CheckinReply{}, err
 	}
 	q.noteContact(c)
-	q.mu.Lock()
+	q.mu.state.Lock()
+	if q.mu.reserved {
+		if err := ctx.Err(); err != nil {
+			q.mu.state.Unlock()
+			return contract.CheckinReply{}, err
+		}
+		if reply, ok := q.heartbeat(c); ok {
+			q.mu.state.Unlock()
+			return reply, nil
+		}
+		// Reconcile from scratch after the previous decision installs or
+		// rolls back. Never send a directive from the speculative pass.
+		q.mu.wait(&q.mu.checkins)
+	}
 	defer q.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return contract.CheckinReply{}, err
@@ -95,6 +108,39 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	}
 	q.publishCheckin(c, now, changed, &reply)
 	return reply, nil
+}
+
+// Run the same reconciliation against committed memory. Only a report
+// requiring no durable work and returning no custody decisions can pass a
+// writer. An expiry can turn an apparently steady live report into a
+// recovery. Include every attempt on this machine, even omitted grants.
+func (q *Queue) heartbeat(c contract.Checkin) (contract.CheckinReply, bool) {
+	var reply contract.CheckinReply
+	if w := q.pending; w != nil {
+		if w.reportFence == c.Machine || w.machines[c.Machine] != nil {
+			return reply, false
+		}
+		for _, a := range w.attempts {
+			if a.Machine == c.Machine {
+				return reply, false
+			}
+		}
+	}
+	d := q.local()
+	var staged *txn
+	d.change = func(fn func(*txn) error) error {
+		var err error
+		staged, err = q.stage(fn)
+		return err
+	}
+	now := q.clock.Now()
+	_, err := d.reconcileCheckin(c, now, &reply)
+	if err != nil || staged != nil || reply.PrepareKey != "" ||
+		len(reply.Directives)+len(reply.Stale)+len(reply.ReleaseAcks)+len(reply.DeletionAcks) != 0 {
+		return contract.CheckinReply{}, false
+	}
+	q.publishCheckin(c, now, false, &reply)
+	return reply, true
 }
 
 // Reconciliation builds directives in private. Deletion acknowledgements
@@ -140,6 +186,7 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 	changed := false
 	err := d.change(func(w *txn) error {
 		w.checkinSampleAt = c.Sample.At
+		w.reportFence = c.Machine
 		rec := q.checkinMachine(w, m, c)
 		if w.custody != nil && c.Incomplete {
 			// In-flight evidence is contact only. Neither an omission nor
@@ -1075,6 +1122,7 @@ func (q *Queue) Sleep(ctx context.Context, n contract.SleepNotice) error {
 		return contract.ErrStale
 	}
 	err := q.tx(func(w *txn) error {
+		w.reportFence = n.Machine
 		for id, a := range q.attempts {
 			if a.Machine == n.Machine && a.Session == n.Session && a.Executable() {
 				a = w.attempt(id)

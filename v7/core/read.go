@@ -500,7 +500,7 @@ func (q *Queue) View(ctx context.Context) (contract.View, error) {
 	q.mu.Lock()
 	// Keep the retention cutoff at view entry even if Seq waits on a writer.
 	now := q.clock.Now()
-	return q.local().view(now, q.db.Seq())
+	return q.local().view(now, q.writerSeq())
 }
 
 func (q queueView) view(now time.Time, seq uint64) (contract.View, error) {

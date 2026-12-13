@@ -5,6 +5,7 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -990,6 +991,94 @@ func TestSidecarExitingEarlyFailsAttempt(t *testing.T) {
 	s.Sidecars = []contract.Sidecar{{Name: "bad", Command: []string{"/bin/sh", "-c", "exit 1"}, Port: &zero, Readiness: &contract.Readiness{Path: "/", Timeout: "10s"}}}
 	if e := waitExitOf(t, start(t, New(Config{}), s), 20*time.Second); e.Code != 125 {
 		t.Fatalf("exit %+v", e)
+	}
+}
+
+func TestSidecarEvalReceipt(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shard := []byte("verified input")
+	for _, mode := range []string{"ready", "changed input", "main failed to start"} {
+		t.Run(mode, func(t *testing.T) {
+			s := spec(t, "exit 0")
+			s.Isolation, s.Network = "sandboxed", true
+			s.Eval = &contract.EvalInputs{Files: contract.FileManifest{
+				"part": {SHA256: fmt.Sprintf("%x", sha256.Sum256(shard)), SizeBytes: int64(len(shard))},
+			}}
+			zero := 0
+			s.Sidecars = []contract.Sidecar{{Name: "web", Command: []string{"bin/server", "--port", "{port}"},
+				Env: map[string]string{"RUNTIME_TEST_ROLE": "serve"}, Port: &zero,
+				Readiness: &contract.Readiness{Path: "/", Timeout: "10s"}}}
+			if err := os.MkdirAll(filepath.Join(s.Dirs.Work, "bin"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(s.Dirs.Work, "bin/server"), binary, 0700); err != nil {
+				t.Fatal(err)
+			}
+			input := shard
+			if mode == "changed input" {
+				input = []byte("tampered input")
+			}
+			if err := os.WriteFile(filepath.Join(s.Dirs.Work, "part"), input, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "main failed to start" {
+				s.Command = []string{"./absent"}
+			}
+			var barrier *net.TCPListener
+			if mode == "ready" {
+				barrier, err = net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer barrier.Close()
+				s.Command = append(s.Command, "--myce-eval-barrier="+strconv.Itoa(barrier.Addr().(*net.TCPAddr).Port))
+			}
+			proc := start(t, New(Config{StateRoot: s.Dirs.Root}), s)
+			var release int64
+			if barrier != nil {
+				barrier.SetDeadline(time.Now().Add(10 * time.Second))
+				conn, err := barrier.Accept()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				conn.SetDeadline(time.Now().Add(10 * time.Second))
+				var b [1]byte
+				if _, err = io.ReadFull(conn, b[:]); err != nil || b[0] != 'G' {
+					t.Fatalf("gate: %v %v", b, err)
+				}
+				release = time.Now().UnixMicro()
+				if _, err = conn.Write([]byte("1")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			exit := waitExitOf(t, proc, 20*time.Second)
+			if (exit.Code == 0) != (mode != "main failed to start") {
+				t.Fatalf("unexpected exit %+v", exit)
+			}
+			data, err := os.ReadFile(evalPath(s.Dirs.Root))
+			if mode != "ready" {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("unexpected receipt %s (%v)", data, err)
+				}
+				return
+			}
+			var got evalReceipt
+			if err != nil || json.Unmarshal(data, &got) != nil || !proc.Custody().Eval ||
+				got.ExecUS < release || got.ReadyUS <= got.ExecUS ||
+				got.Ref != s.Ref || got.Leader != proc.Custody().Leader || got.Files["part"] != s.Eval.Files["part"] ||
+				got.Binary != fmt.Sprintf("%x", sha256.Sum256(binary)) || got.Port <= 0 ||
+				!slices.Equal(got.Argv, []string{"bin/server", "--port", strconv.Itoa(got.Port)}) {
+				t.Fatalf("wrong receipt %s (%v)", data, err)
+			}
+		})
 	}
 }
 

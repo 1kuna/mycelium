@@ -2,8 +2,8 @@
 // package store: facts live in SQLite and in memory, everything else (job
 // replies, reasons, status, estimates) is computed when asked.
 //
-// Locking: q.mu guards memory and every SQLite write. Nothing under q.mu
-// does network or bulk I/O. Methods that verify bytes take a snapshot under
+// Locking: q.mu guards memory and orders standalone decisions. SQLite writes
+// release the memory lock. Methods that verify bytes take a snapshot under
 // the lock, call Blobs.Stat outside it, and recheck their fence inside it.
 package core
 
@@ -56,7 +56,8 @@ type Queue struct {
 	db    *store.DB
 	clock contract.Clock
 
-	mu           sync.Mutex
+	mu           queueLock
+	pending      *txn                  // reserved standalone write; only its machine fences are read during I/O
 	jobs         map[string]*store.Job // non-terminal jobs
 	variants     map[string][]contract.Variant
 	pieces       map[string]accepted           // live fan-out parent -> its succeeded pieces
@@ -98,6 +99,69 @@ type Queue struct {
 	evmu    sync.Mutex
 	lastSeq uint64
 	subs    map[*subscriber]bool // nil once the queue closes
+}
+
+// A standalone decision owns the writer from staging through publication.
+// During I/O, only check-ins may inspect the still-committed state. Hand
+// off directly to the oldest waiter in each class, alternating when both
+// have work. Arrivals cannot take a turn already promised to a waiter.
+type queueLock struct {
+	state              sync.Mutex
+	reserved           bool // outside the lock for I/O or handing off to the next owner
+	checkins, ordinary []chan struct{}
+	ordinaryNext       bool
+}
+
+func (m *queueLock) Lock() {
+	m.state.Lock()
+	if m.reserved {
+		m.wait(&m.ordinary)
+	}
+}
+
+func (m *queueLock) TryLock() bool {
+	if !m.state.TryLock() {
+		return false
+	}
+	if m.reserved {
+		m.state.Unlock()
+		return false
+	}
+	return true
+}
+
+func (m *queueLock) wait(line *[]chan struct{}) {
+	turn := make(chan struct{})
+	*line = append(*line, turn)
+	m.state.Unlock()
+	<-turn
+	m.state.Lock()
+}
+
+func (m *queueLock) Unlock() {
+	switch {
+	case len(m.ordinary) > 0 && (m.ordinaryNext || len(m.checkins) == 0):
+		close(m.ordinary[0])
+		m.ordinary = m.ordinary[1:]
+		m.ordinaryNext = false
+	case len(m.checkins) > 0:
+		close(m.checkins[0])
+		m.checkins = m.checkins[1:]
+		m.ordinaryNext = true
+	default:
+		m.reserved = false
+		m.ordinaryNext = false
+	}
+	m.state.Unlock()
+}
+
+// Keep the decision reserved even if the store rolls back. The caller
+// regains exclusive access before handling either result.
+func (m *queueLock) outside(fn func()) {
+	m.reserved = true
+	m.state.Unlock()
+	defer m.state.Lock()
+	fn()
 }
 
 // machine is one machine's durable record plus its live, volatile state.
@@ -452,6 +516,7 @@ type txn struct {
 	preparing       *store.Tx             // leader's rollback-only transaction
 	lookupErr       error
 	checkinSampleAt time.Time // incoming sample, still unpublished during reconciliation
+	reportFence     string    // a check-in, sleep or removal also changes volatile state for this machine
 	replanRAM       string    // machine that retired a superseded grant in this transaction
 	kick            bool
 	fleet           *contract.FleetRelease
@@ -476,13 +541,22 @@ func (q *Queue) local() decision {
 	return decision{queueView{q, q.db.Read}, q.tx}
 }
 
+// Seq shares the SQLite writer with journal and maintenance commits.
+func (q *Queue) writerSeq() (seq uint64) {
+	q.mu.outside(func() { seq = q.db.Seq() })
+	return seq
+}
+
 // tx runs fn and commits its changes. The caller holds q.mu.
 func (q *Queue) tx(fn func(w *txn) error) error {
 	w, err := q.stage(fn)
 	if err != nil || w == nil {
 		return err
 	}
-	if _, err := q.db.Write(w.persist); err != nil {
+	q.pending = w
+	q.mu.outside(func() { _, err = q.db.Write(w.persist) })
+	q.pending = nil
+	if err != nil {
 		return err
 	}
 	w.install()
@@ -663,7 +737,7 @@ func stateEntry(now time.Time, j *store.Job, before contract.JobState, note stri
 }
 
 // persist writes the same row effects in an ordinary store write or a
-// rollback-only preparation. It reads the current attempt ledger under q.mu.
+// rollback-only preparation. The decision owns the attempt ledger until install.
 func (w *txn) persist(tx *store.Tx) error {
 	for _, id := range w.order {
 		j := w.jobs[id]

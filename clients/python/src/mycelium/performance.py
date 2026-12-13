@@ -1,0 +1,193 @@
+"""Private serving measurements and offline, paired forecast replay."""
+from collections import defaultdict
+from math import ceil, inf
+from statistics import median
+
+
+def _distribution(values):
+    return dict(count=len(values), median=round(median(values)), low=min(values), high=max(values))
+
+
+def _rates(turns, elapsed):
+    prompt = sum(t["prompt_tokens"] for t in turns)
+    generated = sum(t["output_tokens"] for t in turns)
+    return dict(prompt_milli_tps=prompt * 10**9 // sum(t["prefill_us"] for t in turns),
+                decode_milli_tps=generated * 10**9 // sum(t["decode_us"] for t in turns),
+                aggregate_milli_tps=generated * 10**9 // elapsed,
+                draft_tokens=sum(t["draft_tokens"] for t in turns),
+                accepted_tokens=sum(t["accepted_tokens"] for t in turns))
+
+
+def summarize(samples):
+    """One point per measured load. Never average rates or count a burst per slot."""
+    grouped = defaultdict(list)
+    for sample in samples:
+        key = tuple(sample[k] for k in ("mode", "replicas", "competitor", "occupancy", "workload"))
+        grouped[key].append(sample)
+    points = []
+    for (mode, replicas, competitor, occupancy, workload), batches in sorted(grouped.items()):
+        turns = [turn for batch in batches for turn in batch["turns"]]
+        elapsed = sum(b["elapsed_us"] for b in batches)
+        point = dict(mode=mode, replicas=replicas, competitor=competitor, occupancy=occupancy,
+                     workload=workload, repeats=len(batches), **_rates(turns, elapsed))
+        point["engines"] = [_rates([t for t in turns if t["engine"] == i], elapsed) for i in range(replicas)]
+        point["peak_bytes"] = {k: max(b["peak_bytes"][k] for b in batches) for k in batches[0]["peak_bytes"]}
+        point["features"] = sorted({f for t in turns for f in t["features"]})
+        for key in ("prompt_tokens", "output_tokens", "first_us", "prefill_us", "decode_us", "elapsed_us"):
+            point[key] = _distribution([t[key] for t in turns])
+        for key in ("load_us", "preparation_us", "staging_us", "build_us", "total_us",
+                    "cpu_us", "disk_bytes", "scratch_bytes"):
+            point[key] = _distribution([b[key] for b in batches])
+        points.append(point)
+    return points
+
+
+def measured(points, *, mode, replicas, competitor, occupancy, workload):
+    for point in points:
+        if (point["mode"], point["replicas"], point["competitor"], point["occupancy"],
+                point["workload"]) == (mode, replicas, competitor, occupancy, workload):
+            return point
+    raise ValueError("unmeasured workload or sharing level")
+
+
+def screen(trials):
+    """Replay a depth/KV sweep followed by batch tuning, using raw successful cases."""
+    def rate(group, prefix):
+        return sum(t[prefix + "_n"] for t in group) / sum(t[prefix + "_ms"] for t in group)
+
+    scores = []
+    for trial in trials:
+        rows = trial["rows"]
+        if not rows or not all(r["correct"] and r["context_ok"] and r["answer"] == r["expected"] for r in rows):
+            continue
+        short = [r["timings"] for r in rows if r["prompt_tokens"] <= 512]
+        middle = [r["timings"] for r in rows if r["case"] == "prefill"]
+        if not short or not middle:
+            continue
+        scores.append((trial["settings"], rate(short, "predicted"), rate(middle, "prompt")))
+    if not scores:
+        raise ValueError("no passing screening trials")
+    baseline = scores[0][0][2:]
+    decoder = max((r for r in scores if r[0][2:] == baseline), key=lambda r: r[1])[0][:2]
+    return max((r for r in scores if r[0][:2] == decoder), key=lambda r: r[2])[0]
+
+
+def training_samples(recipes):
+    """Extract frozen service and length observations from approved records.
+
+    Route identity includes the exact sharing regime. The length distribution
+    pools routes only for the same target, features and prompt size class.
+    """
+    from .qualification import digest
+    for recipe, record in recipes.items():
+        report = record["report"]
+        candidate = next(c for c in record["manifest"]["candidates"] if digest(c) == report["candidate"])
+        for group in record["receipt"]["rounds"]:
+            engines = group["engines"]
+            for batch in group["batches"]:
+                if batch["mode"] != "warm":
+                    continue
+                route = (recipe, batch["occupancy"], len(engines), bool(group["competitor"]))
+                for index, turn in enumerate(batch["turns"]):
+                    prompt = turn["prompt_tokens"]
+                    if prompt <= min(512, candidate["window"] // 8):
+                        size = "short"
+                    elif prompt * 8 >= 7 * candidate["window"]:
+                        size = "long"
+                    else:
+                        size = "intermediate"
+                    bucket = (candidate["target"], tuple(turn["features"]), size)
+                    job = engines[turn["engine"]]["launch"]["allocation"]["job"]
+                    yield dict(turn, route=route, bucket=bucket,
+                               id=(job, batch["occupancy"], turn["workload"], index))
+
+
+def _errors(values):
+    ordered = sorted(values)
+    if not ordered:
+        return dict(median=inf, p90=inf)
+    return dict(median=median(ordered), p90=ordered[ceil(.9 * len(ordered)) - 1])
+
+
+def replay(training, holdout):
+    """Freeze measured rates and lengths before looking at held-out completions.
+
+    Each paired arrival supplies routes with known waits and remaining setup.
+    The independent result maps those same routes to elapsed times through
+    the final token. A missing result is a timeout. All durations are in us.
+    """
+    rates, lengths = defaultdict(list), defaultdict(list)
+    seen = set()
+    for row in training:
+        if row["id"] in seen:
+            raise ValueError("repeated training turn")
+        if any(row[k] <= 0 for k in ("prompt_tokens", "output_tokens", "prefill_us", "decode_us")):
+            raise ValueError("invalid training sample")
+        seen.add(row["id"])
+        rates[row["bucket"], row["route"]].append(row)
+        lengths[row["bucket"]].append(row["output_tokens"])
+    frozen = {key: (median(t["prefill_us"] / t["prompt_tokens"] for t in rows),
+                    median(t["decode_us"] / t["output_tokens"] for t in rows))
+              for key, rows in rates.items()}
+    predicted = {key: median(values) for key, values in lengths.items()}
+    groups = {(size, shared): [] for size in ("short", "long") for shared in (False, True)}
+    for arrival, result in holdout:
+        if arrival["budget"] <= 0 or arrival["prompt_tokens"] <= 0:
+            raise ValueError("invalid arrival")
+        if arrival["id"] in seen:
+            raise ValueError("holdout overlaps training or repeats a turn")
+        seen.add(arrival["id"])
+        bucket = arrival["bucket"]
+        estimates = {}
+        for route, setup in arrival["routes"].items():
+            if setup["wait_us"] < 0 or setup["setup_us"] < 0:
+                raise ValueError("invalid arrival costs")
+            if (bucket, route) in frozen:
+                prefill, decode = frozen[bucket, route]
+                fixed = setup["wait_us"] + setup["setup_us"] + arrival["prompt_tokens"] * prefill
+                estimates[route] = (fixed, decode)
+        def forecast(tokens):
+            return {route: fixed + tokens * decode for route, (fixed, decode) in estimates.items()}
+        output = min(predicted.get(bucket, 0), arrival["budget"])
+        before = forecast(output)
+        choice = min(before, key=before.get) if before else None
+        # Only now read outcomes. The oracle-length replay is diagnostic.
+        actual = result["elapsed_us"]
+        observed = actual.get(choice)
+        if any(v is not None and v <= 0 for v in actual.values()):
+            raise ValueError("invalid elapsed time")
+        paired = len(arrival["routes"]) >= 2 and all(actual.get(r) for r in arrival["routes"])
+        error = known = inf
+        win = oracle_win = False
+        regret = None
+        if observed and result.get("output_tokens") and before.keys() == arrival["routes"].keys():
+            after = forecast(result["output_tokens"])
+            error = abs(before[choice] - observed) / observed
+            known = abs(after[choice] - observed) / observed
+            if paired:
+                best = min(actual[r] for r in before)
+                regret = (observed - best) / best
+                win = observed == best
+                oracle_win = actual[min(after, key=after.get)] == best
+        groups[arrival["size"], arrival["shared"]].append(dict(
+            id=arrival["id"], cold=arrival["cold"], burst=arrival["burst"], choice=choice,
+            predicted_us=before.get(choice), predicted_tokens=output, actual_us=observed,
+            tokens=result.get("output_tokens"), error=error, known_length_error=known,
+            paired=paired, win=win, oracle_win=oracle_win, regret=regret))
+    report = {}
+    for (size, shared), rows in groups.items():
+        complete = [t for t in rows if t["actual_us"] and t["tokens"]]
+        pairs = [t for t in complete if t["regret"] is not None]
+        regret = _errors([t["regret"] for t in pairs])
+        errors = _errors([t["error"] for t in rows])
+        passed = (len(pairs) >= 20 and regret["median"] <= .05 and regret["p90"] <= .10
+                  and len({t["tokens"] for t in pairs}) >= 2
+                  and {t["cold"] for t in pairs} == {True, False} and any(t["burst"] for t in pairs)
+                  and errors["median"] <= .20 and errors["p90"] <= .40)
+        report[size + ("_shared" if shared else "_solo")] = dict(
+            passed=passed, completed=len(complete), errors=errors, turns=rows,
+            known_length_errors=_errors([t["known_length_error"] for t in rows]),
+            paired=len(pairs), wins=sum(t["win"] for t in pairs),
+            route_regret=regret,
+            known_length_wins=sum(t["oracle_win"] for t in pairs))
+    return dict(passed=all(g["passed"] for g in report.values()), groups=report)

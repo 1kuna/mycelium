@@ -1,0 +1,386 @@
+"""Exercise the local Codex provider against a disposable gateway."""
+import asyncio
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import ssl
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+@unittest.skipUnless(importlib.util.find_spec("tomli_w") and importlib.util.find_spec("aiohttp"),
+                     "install the agent extra")
+class AgentTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+        from mycelium import agent
+
+        self.row = dict(model=agent.MODEL, replicas=1, slots=1, context=272000, resident_allocation="first")
+        self.calls = []
+        self.status = 200
+        self.function = dict(name="mcp__catalog__find", arguments='{"id": 3}')
+        self.content = ""
+        self.frames = asyncio.Queue()
+
+        async def ready(request):
+            self.assertEqual(request.query["resident_only"], "1")
+            return web.json_response({"data": [self.row]})
+
+        async def chat(request):
+            payload = await request.json()
+            self.calls.append((request.headers.get("X-Mycelium-Resident-Only"), payload))
+            if self.status != 200:
+                return web.Response(status=self.status, headers={"Location": "/redirect"})
+            if payload.get("stream"):
+                reply = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                await reply.prepare(request)
+                while (frame := await self.frames.get()) is not None:
+                    await reply.write(frame)
+                return reply
+            choice = dict(finish_reason="tool_calls", message=dict(content=self.content,
+                                                                   tool_calls=[dict(function=self.function)]))
+            return web.json_response(dict(model=agent.MODEL, choices=[choice],
+                                          usage=dict(prompt_tokens=60, completion_tokens=7, total_tokens=67)))
+
+        gateway = web.Application()
+        gateway.router.add_get("/v1/deployments", ready)
+        gateway.router.add_post("/v1/chat/completions", chat)
+        self.gateway = gateway
+        client = TestClient(TestServer(gateway))
+        await client.start_server()
+        self.addAsyncCleanup(client.close)
+        app = web.Application()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        app.router.add_post("/v1/responses", agent.endpoint(client, "session"))
+        self.provider = TestClient(TestServer(app))
+        await self.provider.start_server()
+        self.addAsyncCleanup(self.provider.close)
+        self.headers = {"Authorization": "Bearer session"}
+        tool = dict(type="function", name="find", description="Find by ID", parameters={"type": "object"})
+        self.body = dict(model=agent.MODEL, reasoning=dict(effort="high"),
+                         tools=[dict(type="namespace", name="mcp__catalog", tools=[tool])],
+                         input=[dict(type="message", role="user", content=[dict(text="Find 3")])])
+
+    async def send(self):
+        return await self.provider.post("/v1/responses", json=self.body, headers=self.headers)
+
+    async def tool_call(self):
+        reply = await self.send()
+        self.assertEqual(reply.status, 200)
+        return json.loads((await reply.text()).splitlines()[1].removeprefix("data: "))["item"]
+
+    async def test_live_tool_schema_and_fresh_allocation(self):
+        call = await self.tool_call()
+        self.assertEqual((call["namespace"], call["name"]), ("mcp__catalog", "find"))
+        self.row["resident_allocation"] = "second"
+        self.body["input"].extend([call, dict(type="function_call_output", call_id=call["call_id"], output="found")])
+        self.assertEqual((await self.send()).status, 200)
+        self.assertEqual([pin for pin, _ in self.calls], ["first", "second"])
+        payload = self.calls[1][1]
+        self.assertEqual(payload["reasoning_effort"], "high")
+        self.assertEqual(payload["tools"][0]["function"]["description"].strip(), "Find by ID")
+        self.assertEqual(payload["messages"][-1]["tool_call_id"], call["call_id"])
+
+    async def test_output_limits_follow_each_allocation_and_codex(self):
+        for advertised, requested, expected in (
+            (None, None, None),
+            (None, 32000, 32000),
+            (None, 500000, self.row["context"]),
+            (64000, None, 64000),
+            (32000, 64000, 32000),
+            (64000, 16000, 16000),
+        ):
+            with self.subTest(advertised=advertised, requested=requested):
+                if advertised is None:
+                    self.row.pop("max_output_tokens", None)
+                else:
+                    self.row["max_output_tokens"] = advertised
+                self.body["max_output_tokens"] = requested
+                self.assertEqual((await self.send()).status, 200)
+                payload = self.calls[-1][1]
+                if expected is None:
+                    self.assertNotIn("max_tokens", payload)
+                else:
+                    self.assertEqual(payload["max_tokens"], expected)
+
+    async def test_invalid_output_limit_never_becomes_unbounded(self):
+        for limit in (0, -1, True, "100"):
+            self.body["max_output_tokens"] = limit
+            self.assertEqual((await self.send()).status, 400)
+        self.assertFalse(self.calls)
+
+    async def test_commentary_precedes_call(self):
+        self.content = "Checking the catalog."
+        reply = await self.send()
+        events = [json.loads(line[6:]) for line in (await reply.text()).splitlines() if line.startswith("data: ")]
+        message, call = events[-1]["response"]["output"]
+        self.assertEqual(message["content"][0]["text"], self.content)
+        self.assertEqual(call["type"], "function_call")
+
+    async def test_stream_delivers_each_delta_before_next_input(self):
+        from mycelium import agent
+
+        self.body["stream"] = True
+        reply = await self.send()
+        self.assertTrue(self.calls[0][1]["stream"])
+        self.assertTrue(self.calls[0][1]["stream_options"]["include_usage"])
+
+        async def receive(kind):
+            while line := await asyncio.wait_for(reply.content.readline(), 2):
+                if line.startswith(b"data: "):
+                    event = json.loads(line[6:])
+                    if event["type"] == "response." + kind:
+                        return event
+            self.fail("stream ended before " + kind)
+
+        def send(delta, finish=None):
+            chunk = dict(model=agent.MODEL, choices=[dict(delta=delta, finish_reason=finish)])
+            data = ("data: " + json.dumps(chunk, ensure_ascii=False) + "\r\n\r\n").encode()
+            self.frames.put_nowait(data[:8])
+            self.frames.put_nowait(data[8:])
+
+        send(dict(reasoning_content="first"))
+        self.assertEqual((await receive("reasoning_text.delta"))["delta"], "first")
+        send(dict(content="Checking…"))
+        self.assertEqual((await receive("output_text.delta"))["delta"], "Checking…")
+        send(dict(tool_calls=[dict(index=0, function=dict(name=self.function["name"], arguments='{"id":'))]))
+        self.assertEqual((await receive("function_call_arguments.delta"))["delta"], '{"id":')
+        send(dict(tool_calls=[dict(index=0, function=dict(arguments=" 3}"))]))
+        self.assertEqual((await receive("function_call_arguments.delta"))["delta"], " 3}")
+        send({}, "tool_calls")
+        self.frames.put_nowait(b'data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}\n\n')
+        self.frames.put_nowait(b"data: [DONE]\n\n")
+        self.frames.put_nowait(None)
+        response = (await receive("completed"))["response"]
+        self.assertEqual(response["usage"]["total_tokens"], 7)
+        self.assertEqual([item["type"] for item in response["output"]], ["reasoning", "message", "function_call"])
+        self.assertEqual(response["output"][-1]["arguments"], '{"id": 3}')
+
+    async def test_stream_keeps_text_between_and_after_calls(self):
+        from mycelium import agent
+
+        self.body["stream"] = True
+        for sequence in (["A", 1, "B"], ["A", 1, "B", 2, "C"], ["A", 1, 2, "B"]):
+            with self.subTest(sequence=sequence):
+                for part in sequence:
+                    if isinstance(part, int):
+                        function = dict(name=self.function["name"], arguments=json.dumps({"id": part}))
+                        delta = dict(tool_calls=[dict(index=part - 1, function=function)])
+                    else:
+                        delta = dict(content=part)
+                    chunk = dict(model=agent.MODEL, choices=[dict(delta=delta)])
+                    self.frames.put_nowait(("data: " + json.dumps(chunk) + "\n\n").encode())
+                finish = dict(model=agent.MODEL, choices=[dict(delta={}, finish_reason="tool_calls")])
+                self.frames.put_nowait(("data: " + json.dumps(finish) + "\n\ndata: [DONE]\n\n").encode())
+                self.frames.put_nowait(None)
+                reply = await self.send()
+                events = [json.loads(line[6:]) for line in (await reply.text()).splitlines() if line.startswith("data: ")]
+                output = events[-1]["response"]["output"]
+                self.assertEqual([item["content"][0]["text"] if item["type"] == "message"
+                                  else json.loads(item["arguments"])["id"] for item in output], sequence)
+                for kind in ("response.output_item.added", "response.output_item.done"):
+                    items = [event for event in events if event["type"] == kind]
+                    self.assertEqual([event["output_index"] for event in items], list(range(len(sequence))))
+                    self.assertEqual([event["item"]["id"] for event in items], [item["id"] for item in output])
+
+    async def test_length_limit_never_commits_a_truncated_call(self):
+        from mycelium import agent
+
+        self.body["stream"] = True
+        function = dict(name=self.function["name"], arguments='{"id":')
+        delta = dict(tool_calls=[dict(index=0, function=function)])
+        chunk = dict(model=agent.MODEL, choices=[dict(delta=delta, finish_reason="length")])
+        # The engine's rendered prompt leaves just enough room to start a call.
+        self.body["input"][0]["content"][0]["text"] = " a" * (self.row["context"] - 128)
+        usage = dict(prompt_tokens=self.row["context"] - 12, completion_tokens=12,
+                     total_tokens=self.row["context"])
+        for frame in (chunk, dict(choices=[], usage=usage)):
+            self.frames.put_nowait(("data: " + json.dumps(frame) + "\n\n").encode())
+        self.frames.put_nowait(b"data: [DONE]\n\n")
+        self.frames.put_nowait(None)
+        events = await (await self.send()).text()
+        last = json.loads(events.rstrip().splitlines()[-1].removeprefix("data: "))
+        self.assertEqual(last["type"], "response.incomplete")
+        self.assertEqual(last["response"]["incomplete_details"]["reason"], "max_output_tokens")
+        self.assertNotIn("max_tokens", self.calls[0][1])
+        self.assertEqual(last["response"]["usage"]["output_tokens"], 12)
+        self.assertEqual(last["response"]["output"], [])
+        self.assertNotIn("response.output_item.done", events)
+        self.assertNotIn("response.completed", events)
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_partial_stream_never_dispatches_tools(self):
+        from mycelium import agent
+
+        self.body["stream"] = True
+        delta = dict(tool_calls=[dict(index=0, function=self.function)])
+        chunk = dict(model=agent.MODEL, choices=[dict(delta=delta, finish_reason="tool_calls")])
+        for failure, code in ((b'data: {"error":{"message":"private detail"}}\n\n', "gateway_error"),
+                              (b"data: invalid\n\n", "invalid_response"), (b"", "incomplete_stream")):
+            self.frames.put_nowait(("data: " + json.dumps(chunk) + "\n\n").encode() + failure)
+            self.frames.put_nowait(None)
+            events = await (await self.send()).text()
+            self.assertIn("response.failed", events)
+            last = json.loads(events.rstrip().splitlines()[-1].removeprefix("data: "))
+            self.assertEqual(last["response"]["error"]["code"], code)
+            self.assertNotIn("private detail", events)
+            self.assertNotIn("response.completed", events)
+            self.assertNotIn("response.output_item.done", events)
+
+    async def test_conflicting_stream_identity_never_dispatches_tools(self):
+        from mycelium import agent
+
+        def frame(call_id, name, arguments, finish=None):
+            call = dict(index=0, id=call_id, function=dict(name=name, arguments=arguments))
+            choice = dict(delta=dict(tool_calls=[call]), finish_reason=finish)
+            return "data: " + json.dumps(dict(model=agent.MODEL, choices=[choice])) + "\n\n"
+
+        self.body["stream"] = True
+        first = frame("first", self.function["name"], '{"id":')
+        for call_id, name in (("second", self.function["name"]), ("first", "other"), ("second", "other")):
+            with self.subTest(call_id=call_id, name=name):
+                last = frame(call_id, name, "3}", "tool_calls")
+                self.frames.put_nowait((first + last + "data: [DONE]\n\n").encode())
+                self.frames.put_nowait(None)
+                events = await (await self.send()).text()
+                self.assertIn("response.failed", events)
+                self.assertNotIn("response.output_item.done", events)
+                self.assertNotIn("response.completed", events)
+
+    async def test_deferred_discovery(self):
+        deferred = self.body["tools"]
+        self.body["tools"] = [dict(type="tool_search", execution="client", parameters=dict(type="object"))]
+        self.function = dict(name="tool_search", arguments='{"query": "catalog"}')
+        search = await self.tool_call()
+        self.assertEqual(search["type"], "tool_search_call")
+        self.assertEqual(search["arguments"], dict(query="catalog"))
+        self.body["input"].extend([search, dict(type="tool_search_output", call_id=search["call_id"],
+                                                tools=deferred)])
+        self.function = dict(name="mcp__catalog__find", arguments='{"id": 3}')
+        self.assertEqual((await self.tool_call())["namespace"], "mcp__catalog")
+        self.assertEqual(self.calls[1][1]["tools"][1]["function"]["name"], "mcp__catalog__find")
+
+    def test_isolated_profile_preserves_approval_rules(self):
+        from mycelium import agent
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            home = source / "isolated"
+            home.mkdir()
+            original = source / "config.toml"
+            settings = ('[mcp_servers.catalog]\ncommand="catalog"\ndefault_tools_approval_mode="prompt"\n'
+                        '[mcp_servers.other]\ncommand="other"\n')
+            original.write_text(settings)
+            agent.configure(home, source, ["catalog"], "http://localhost", 7)
+            config = agent.tomllib.loads((home / "config.toml").read_text())
+            provider, = config["model_providers"].values()
+            self.assertEqual(provider["auth"]["args"], ["/dev/fd/7"])
+            self.assertEqual(original.read_text(), settings)
+            self.assertEqual(list(config["mcp_servers"]), ["catalog"])
+            self.assertEqual(config["mcp_servers"]["catalog"]["default_tools_approval_mode"], "prompt")
+            self.assertEqual(set(config), {"mcp_servers", "model_providers"})
+
+    @unittest.skipUnless(shutil.which("codex") and shutil.which("openssl"), "requires Codex CLI and OpenSSL")
+    async def test_batch_matches_native_permissions(self):
+        from aiohttp.test_utils import TestServer
+        from mycelium import agent
+        from test_serving import certificates
+
+        def permissions(text):
+            blocks = re.findall(r"<permissions instructions>.*?</permissions instructions>", text, re.S)
+            self.assertEqual(len(blocks), 1)
+            return blocks[0]
+
+        def stream(delta, finish):
+            chunk = dict(model=agent.MODEL, choices=[dict(delta=delta, finish_reason=finish)])
+            self.frames.put_nowait(("data: " + json.dumps(chunk) + "\n\ndata: [DONE]\n\n").encode())
+            self.frames.put_nowait(None)
+
+        root = self.root
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(await asyncio.to_thread(certificates, root), root / "localhost.key")
+        server = TestServer(self.gateway)
+        await server.start_server(ssl=tls)
+        self.addAsyncCleanup(server.close)
+        key = root / "caller.key"
+        key.write_text("fixture-caller")
+        launch = [sys.executable, "-m", "mycelium.agent", "--origin", f"https://localhost:{server.port}",
+                  "--cert", root / "root.pem", "--key", key, "--batch", "test"]
+        strict = 'sandbox_mode="read-only"\napproval_policy="never"\n'
+        cases = [
+            ("unset", None, "", ""),
+            ("trusted", "trusted", "", 'model="other"\nmodel_provider="other"\n'),
+            ("untrusted", "untrusted", "", ""),
+            ("strict", "trusted", strict, ""),
+            ("trusted override", "trusted", strict, 'sandbox_mode="workspace-write"\napproval_policy="on-request"\n'),
+            ("untrusted override", "untrusted", "", strict),
+        ]
+        for case, trust, caller, local in cases:
+            with self.subTest(case=case):
+                home = root / case
+                project = home / "repo"
+                project.mkdir(parents=True)
+                source = home / ".codex"
+                source.mkdir()
+                if trust:
+                    caller += f'[projects."{project}"]\ntrust_level="{trust}"\n'
+                (source / "config.toml").write_text(caller)
+                if local:
+                    (project / ".codex").mkdir()
+                    (project / ".codex/config.toml").write_text(local)
+                env = {k: os.environ[k] for k in ("PATH", "USER", "TMPDIR", "SHELL") if k in os.environ}
+                env.update(HOME=str(home), CODEX_HOME=str(source), CALLER_KEY_FILE=str(key),
+                           PYTHONPATH=str(Path(agent.__file__).resolve().parents[1]))
+
+                async def run(cmd):
+                    result = await asyncio.to_thread(subprocess.run, cmd, cwd=project, env=env, text=True,
+                                                     stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+                    self.assertFalse(key.read_text() in result.stdout + result.stderr)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    return result.stdout
+
+                await run(["git", "init", "-q"])
+                items = json.loads(await run(["codex", "--no-daemon", "debug", "prompt-input", "test"]))
+                native = permissions("\n".join(part["text"] for item in items if item.get("role") == "developer"
+                                               for part in item.get("content", [])))
+                if case == "trusted":
+                    probe = 'test -z "$MYCE_SESSION_KEY$CALLER_KEY_FILE" && test ! -e "$CODEX_HOME/session"'
+                    function = dict(name="exec_command", arguments=json.dumps(dict(cmd=probe)))
+                    stream(dict(tool_calls=[dict(index=0, id="probe", function=function)]), "tool_calls")
+                stream(dict(content="ok"), "stop")
+                self.calls.clear()
+                events = await run(launch)
+                self.assertIn("turn.completed", events)
+                if case == "trusted":
+                    commands = [event["item"] for event in map(json.loads, events.splitlines())
+                                if event["type"] == "item.completed" and event["item"]["type"] == "command_execution"]
+                    self.assertEqual([c["exit_code"] for c in commands], [0])
+                self.assertEqual(len(self.calls), 2 if case == "trusted" else 1)
+                self.assertFalse(key.read_text() in json.dumps(self.calls))
+                _, payload = self.calls[0]
+                actual = permissions("\n".join(m["content"] for m in payload["messages"] if m["role"] == "system"))
+                self.assertEqual(actual, native)
+                self.assertEqual((source / "config.toml").read_text(), caller)
+
+    async def test_fail_closed(self):
+        self.assertEqual((await self.provider.post("/v1/responses", json=self.body)).status, 401)
+        self.row["slots"] = 0
+        self.assertEqual((await self.send()).status, 400)
+        self.row["slots"] = 1
+        self.body["model"] = "another"
+        self.assertEqual((await self.send()).status, 400)
+        self.assertFalse(self.calls)
+
+    async def test_no_implicit_retries(self):
+        for count, status in enumerate((409, 503, 404, 302), 1):
+            self.status = status
+            self.assertEqual((await self.send()).status, 400)
+            self.assertEqual(len(self.calls), count)

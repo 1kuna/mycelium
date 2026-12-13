@@ -515,6 +515,26 @@ and [replica scenarios](../v7/scenario/replicas_test.go).
    active index and revocation. Import the first measured candidate.
    Reject a changed target under an existing ID, a swapped draft, partial
    shards and stale approval after a crash or concurrent revocation.
+
+   The [record store](../clients/python/src/mycelium/qualification.py)
+   accepts a pass only from an operator runner during a witnessed eval.
+   Launch one ready sidecar directly in the sandbox with `sidecar_command`.
+   Pin the frozen source tar containing `engine/binary` and its libraries as
+   `engine.environment`. Stage the release archive, target and draft shards
+   and private API key as inputs. The launcher hashes the executable and
+   verifies each file before the first exec. After readiness and main start,
+   the supervisor records the verified paths, hashes, expanded arguments and
+   allocation outside the work directory. The operator checks custody and
+   inventory, measures through the witnessed port and seals the trial only
+   after the queue accepts the same attempt and confirms release. Job
+   reports can supply historical measurements or failures only.
+
+   Slice 1 requires short (up to 512 tokens and one eighth of the window),
+   intermediate (1,024 through half the window) and near-full (at least
+   seven eighths) prompts crossed with short (up to 128 tokens) and
+   sustained (at least 512 tokens) outputs. Declare exact lengths and test
+   each pair three or more times at every occupancy, including a pair that
+   fills the window. Cold and warm runs and mixed bursts belong to slice 2.
 2. **Qualification runner.** Implement adapter checks, eval grid, curves
    and publication. Reproduce the tuning selection on saved measurements.
    Distinguish two sequences in one engine from two independent engines

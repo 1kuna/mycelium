@@ -42,7 +42,9 @@ func (q decision) stageTick() ([]machineLoss, error) {
 
 func (q *Queue) publishLosses(lost []machineLoss) {
 	for _, l := range lost {
-		q.machines[l.machine].lost = true
+		if m := q.machines[l.machine]; m.lastSeen.Equal(l.lastSeen) {
+			m.lost = true
+		}
 	}
 }
 
@@ -204,7 +206,33 @@ func (q *Queue) startMissed(w *txn, j *store.Job) bool {
 // transactions: after downtime the backlog is large, and every check-in's
 // commit waits for the writer.
 func (q *Queue) prune() error {
-	return q.pruneWith(q.db)
+	return q.pruneWith(q.maintenance())
+}
+
+// Reserve one writer turn per maintenance batch, just like a queue
+// decision. Otherwise batches from independent sweeps can queue on the
+// SQLite connection ahead of an already waiting custody change.
+type maintenanceStore struct {
+	*store.DB
+	mu *queueLock
+}
+
+func (q *Queue) maintenance() maintenanceStore {
+	return maintenanceStore{q.db, &q.mu}
+}
+
+func (s maintenanceStore) Write(fn func(*store.Tx) error) (seq uint64, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mu.outside(func() { seq, err = s.DB.Write(fn) })
+	return seq, err
+}
+
+func (s maintenanceStore) Prune(before time.Time, limit int) (rows int64, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mu.outside(func() { rows, err = s.DB.Prune(before, limit) })
+	return rows, err
 }
 
 type pruningStore interface {

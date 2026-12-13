@@ -191,6 +191,12 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	}
 	os.Remove(exitPath(s.Dirs.Root))
 	os.Remove(startedPath(s.Dirs.Root)) // an earlier tree in this root (an environment build step) left its own
+	if p.Eval != nil {
+		if err := os.Remove(evalPath(p.Dirs.Root)); err != nil && !os.IsNotExist(err) {
+			g.close()
+			return nil, err
+		}
+	}
 	if p.Policy.JobUser != "" {
 		os.Remove(jobMonitorPath(s.Dirs.Root))
 	}

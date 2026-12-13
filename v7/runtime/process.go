@@ -111,7 +111,8 @@ func newProcess(h host, p *plan, g group, leader int, birth string) *process {
 func (p *process) Ref() contract.AttemptRef { return p.plan.Ref }
 
 func (p *process) Custody() contract.Custody {
-	return contract.Custody{Ref: p.plan.Ref, Leader: p.leader, Birth: p.birth, Group: p.g.id(), Dirs: p.plan.Dirs}
+	return contract.Custody{Ref: p.plan.Ref, Leader: p.leader, Birth: p.birth, Group: p.g.id(),
+		Dirs: p.plan.Dirs, Eval: p.plan.Eval != nil}
 }
 
 // LiveTree verifies the supervisor identity for this exact process group.

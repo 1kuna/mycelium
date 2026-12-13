@@ -1,0 +1,749 @@
+"""Private serving records. Only the operator imports evidence and approves recipes.
+
+A manifest enumerates concrete candidates (the expanded grid). Version 1 uses
+the reference GGUF itself, plus an optional separately pinned draft. All units
+are integers. Durations use microseconds, memory and file sizes use bytes.
+
+Passing evidence comes from the operator's runner against a witnessed
+sidecar. Job outputs and first-generation single-launch observations are
+archival only. Publication requires the complete operator grid.
+"""
+from collections.abc import Callable
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+from typing import Any
+
+from .checkpoint import _atomic_local
+from .gguf import check_shards
+
+
+# Earlier grids lack synchronized, launcher-witnessed cold starts.
+GRID_SCHEMA = 3
+
+
+def _unique(pairs):
+    result = {}
+    for name, value in pairs:
+        if name in result:
+            raise ValueError(f"duplicate field: {name}")
+        result[name] = value
+    return result
+
+
+def _parse(data):
+    return json.loads(data, object_pairs_hook=_unique)
+
+
+def _canonical(value):
+    # Reject floats (including NaN), implicit key conversions and tuple/list aliases.
+    def check(item):
+        if type(item) is dict:
+            for name, child in item.items():
+                if type(name) is not str:
+                    raise ValueError("expected string key")
+                check(child)
+        elif type(item) is list:
+            for child in item:
+                check(child)
+        elif item is not None and type(item) not in (str, bool, int):
+            raise ValueError("use integer units")
+
+    check(value)
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def digest(value):
+    return hashlib.sha256(_canonical(value)).hexdigest()
+
+
+def _fields(row, names):
+    if not isinstance(row, dict) or row.keys() != set(names.split()):
+        raise ValueError(f"expected fields: {names}")
+
+
+def _strings(row, names):
+    for name in names.split():
+        if not isinstance(row[name], str) or not row[name].strip():
+            raise ValueError(f"expected nonempty {name}")
+
+
+def _positive(row, names):
+    for name in names.split():
+        if type(row.get(name)) is not int or row[name] <= 0:
+            raise ValueError(f"expected positive integer {name}")
+
+
+def _sha(value):
+    if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
+        raise ValueError("expected SHA-256")
+    return value
+
+
+def _source(source):
+    _fields(source, "repo revision quantization files")
+    _strings(source, "repo revision quantization")
+    if not re.fullmatch("[0-9a-f]{40}", source["revision"]) or not isinstance(source["files"], list):
+        raise ValueError("expected pinned source")
+    names = []
+    for file in source["files"]:
+        _fields(file, "name size_bytes sha256")
+        _strings(file, "name")
+        _positive(file, "size_bytes")
+        _sha(file["sha256"])
+        names.append(file["name"])
+    check_shards(names, source["quantization"])
+
+
+def _candidate(candidate, target, drafts):
+    _fields(candidate, "target weights provenance engine draft kv_k kv_v batch microbatch "
+                       "cores threads offload cards slots window flags")
+    if candidate["target"] != digest(target) or candidate["weights"] != digest(target["reference"]):
+        raise ValueError("candidate must use the pinned reference")
+    _strings(candidate, "provenance kv_k kv_v offload")
+    _positive(candidate, "batch microbatch cores threads cards slots window")
+    if candidate["window"] > target["native_window"] or candidate["microbatch"] > candidate["batch"]:
+        raise ValueError("candidate exceeds native window or batch size")
+    engine = candidate["engine"]
+    _fields(engine, "source revision archive binary environment adapter")
+    _strings(engine, "source revision adapter")
+    if not re.fullmatch("[0-9a-f]{40}", engine["revision"]):
+        raise ValueError("expected pinned engine revision")
+    for key in ("archive", "binary", "environment"):
+        _sha(engine[key])
+    draft = candidate["draft"]
+    if draft is not None:
+        _fields(draft, "source method verifier depth kv_k kv_v")
+        _strings(draft, "method kv_k kv_v")
+        _positive(draft, "depth")
+        if _sha(draft["source"]) not in drafts or draft["verifier"] != "target":
+            raise ValueError("unapproved draft or verifier")
+    flags = candidate["flags"]
+    if not isinstance(flags, dict) or not flags or any(
+            not key or type(value) not in (bool, str, int) for key, value in flags.items()):
+        raise ValueError("supply all effective engine flags")
+
+
+def parse_manifest(data):
+    """Read a private operator manifest. No defaults are inferred at load time."""
+    manifest = _parse(data)
+    _fields(manifest, "schema target draft_sources candidates suite policy workloads")
+    _positive(manifest, "schema")
+    if manifest["schema"] != 1:
+        raise ValueError("unknown manifest schema")
+    target = manifest["target"]
+    _fields(target, "model native_window reference tokenizer template adapters processors")
+    _strings(target, "model")
+    _positive(target, "native_window")
+    _source(target["reference"])
+    _sha(target["tokenizer"])
+    _sha(target["template"])
+    for key in ("adapters", "processors"):
+        if not isinstance(target[key], list):
+            raise ValueError(f"expected ordered {key}")
+        for item in target[key]:
+            _sha(item)
+    _sha(manifest["suite"])
+    _sha(manifest["policy"])
+    for key in ("draft_sources", "candidates"):
+        if not isinstance(manifest[key], list):
+            raise ValueError(f"expected list of {key}")
+    drafts = set()
+    for source in manifest["draft_sources"]:
+        _source(source)
+        drafts.add(digest(source))
+    workloads = manifest["workloads"]
+    if (not isinstance(workloads, (list, dict)) or not workloads
+            or any(not isinstance(w, str) or not w for w in workloads)
+            or len(set(workloads)) != len(workloads) or not manifest["candidates"]):
+        raise ValueError("expected workload grid and candidates")
+    # Named observations are sufficient for an archival import. Qualification
+    # requires predeclared token counts, checked below for every occupancy.
+    if isinstance(workloads, dict):
+        for bucket in workloads.values():
+            _fields(bucket, "prompt_tokens output_tokens")
+            _positive(bucket, "prompt_tokens output_tokens")
+    for candidate in manifest["candidates"]:
+        _candidate(candidate, target, drafts)
+    _canonical(manifest)
+    return manifest
+
+
+def _execution(hardware):
+    _fields(hardware, "os arch cpu isa backend device layout ram_bytes device_bytes topology driver runtime")
+    _strings(hardware, "os arch cpu isa backend device layout topology runtime")
+    _positive(hardware, "ram_bytes")
+    if hardware["layout"] == "discrete":
+        _positive(hardware, "device_bytes")
+    elif hardware["layout"] != "unified" or hardware["device_bytes"] is not None:
+        raise ValueError("count unified capacity only once")
+    if hardware["driver"] is not None:
+        _strings(hardware, "driver")
+
+
+def _validate_report(report, manifest, hardware):
+    _fields(report, "schema manifest candidate execution harness trial disposition cells limits failures")
+    _positive(report, "schema")
+    _strings(report, "harness trial")
+    candidates = {digest(c): c for c in manifest["candidates"]}
+    candidate = candidates.get(_sha(report["candidate"]))
+    if (report["schema"] != 1 or report["manifest"] != digest(manifest)
+            or report["execution"] != digest(hardware) or candidate is None):
+        raise ValueError("report does not cover this manifest, candidate and execution class")
+    passed = report["disposition"] == "pass"
+    if report["disposition"] not in ("pass", "fail", "measured"):
+        raise ValueError("unknown disposition")
+    failures = report["failures"]
+    if not isinstance(failures, list) or any(not isinstance(f, str) or not f for f in failures):
+        raise ValueError("expected failure codes")
+    if passed and (failures or hardware["driver"] is None):
+        raise ValueError("cannot pass with failures or incomplete inventory")
+    cells = report["cells"]
+    if not isinstance(cells, dict) or not cells.keys() <= set(manifest["workloads"]):
+        raise ValueError("unexpected measured cells")
+    if not passed and not cells and not failures:
+        raise ValueError("expected measurements or failure evidence")
+    for name, samples in cells.items():
+        if not isinstance(samples, list) or (not passed and not samples):
+            raise ValueError(f"expected samples for {name}")
+        for sample in samples:
+            _metrics(sample)
+            _positive(sample, "sequences prompt_tokens output_tokens prefill_us decode_us elapsed_us")
+            if (sample["sequences"] > candidate["slots"]
+                    or sample["prompt_tokens"] + sample["output_tokens"] > candidate["window"]):
+                raise ValueError("sample exceeds candidate capacity")
+    if passed:
+        _coverage(manifest["workloads"], report, candidate, hardware)
+    _metrics(report["limits"])
+    return candidate
+
+
+def _metrics(row):
+    if not isinstance(row, dict) or not row or any(type(v) is not int or v < 0 for v in row.values()):
+        raise ValueError("expected nonnegative integer measurements")
+
+
+def _memory_fields(hardware):
+    return ("combined_bytes",) if hardware["layout"] == "unified" else ("host_bytes", "device_bytes")
+
+
+def _design_cells(grid: dict, window: int) -> None:
+    """Require six size classes. Every declared size gets its own occupancy sweep."""
+    required = {(prompt, output) for prompt in ("short", "intermediate", "near-full")
+                for output in ("short", "sustained")}
+    full = False
+    for bucket in grid.values():
+        prompt, output = bucket["prompt_tokens"], bucket["output_tokens"]
+        full |= prompt + output == window
+        if prompt <= min(512, window // 8):
+            length = "short"
+        elif 1024 <= prompt <= window // 2:
+            length = "intermediate"
+        elif 8 * prompt >= 7 * window:
+            length = "near-full"
+        else:
+            continue
+        if output <= 128:
+            required.discard((length, "short"))
+        elif output >= 512:
+            required.discard((length, "sustained"))
+    if required:
+        missing = ", ".join(f"{p} prompt × {o} generation" for p, o in sorted(required))
+        raise ValueError(f"missing workload cells: {missing}")
+    if not full:
+        raise ValueError("missing full-window context bucket")
+
+
+def _coverage(grid, report, candidate, hardware):
+    if not isinstance(grid, dict):
+        raise ValueError("missing predeclared context buckets")
+    _design_cells(grid, candidate["window"])
+    limits = report["limits"]
+    if not isinstance(limits, dict):
+        raise ValueError("missing resource envelope")
+    memory = _memory_fields(hardware)
+    _positive(limits, "cores cards " + " ".join(memory))
+    if limits["cores"] != candidate["cores"] or limits["cards"] != candidate["cards"]:
+        raise ValueError("CPU or device envelope differs from candidate")
+    if (limits[memory[0]] > hardware["ram_bytes"]
+            or (hardware["layout"] == "discrete" and limits["device_bytes"] > hardware["device_bytes"])):
+        raise ValueError("memory envelope exceeds execution class")
+    for name, bucket in grid.items():
+        trials = {}
+        for row in report["cells"].get(name, []):
+            occupancy = row["sequences"]
+            cell = f"{name} at occupancy {occupancy}"
+            if any(row[k] != size for k, size in bucket.items()):
+                raise ValueError(f"context mismatch for {cell}")
+            for key in ("repeat", "cpu_us", *memory):
+                if not row.get(key):
+                    raise ValueError(f"missing {key} for {cell}")
+            if (any(row[key] > limits[key] for key in memory)
+                    or row["cpu_us"] > row["elapsed_us"] * limits["cores"]):
+                raise ValueError(f"resource envelope exceeded for {cell}")
+            repeats = trials.setdefault(occupancy, set())
+            if row["repeat"] in repeats:
+                raise ValueError(f"duplicate trial for {cell}")
+            repeats.add(row["repeat"])
+        for occupancy in range(1, candidate["slots"] + 1):
+            count = len(trials.get(occupancy, ()))
+            if count < 3:
+                raise ValueError(f"insufficient samples for {name} at occupancy {occupancy}: {count}/3")
+
+
+def _sources(manifest: dict, candidate: dict) -> dict:
+    target = manifest["target"]
+    sources = {"target": target["reference"]}
+    if candidate["draft"]:
+        sources["draft"] = next(source for source in manifest["draft_sources"]
+                                if digest(source) == candidate["draft"]["source"])
+    return sources
+
+
+def _arguments(manifest: dict, candidate: dict, port: str) -> dict[str, list[str]]:
+    """The direct GGUF adapter owns every option spelling and its position."""
+    target = manifest["target"]
+    if target["adapters"] or target["processors"]:
+        raise ValueError("unverified adapters or processors")
+    sources = _sources(manifest, candidate)
+    args = {
+        "engine.binary": ["engine/binary"],
+        "target.path": ["-m", "target/" + sources["target"]["files"][0]["name"]],
+        "target.model": ["--alias", target["model"]],
+        "host": ["--host", "127.0.0.1"],
+        "port": ["--port", port],
+        "api-key-file": ["--api-key-file", "relay.key"],
+        "slots": ["--parallel", str(candidate["slots"])],
+        "window": ["--ctx-size", str(candidate["window"] * candidate["slots"])],
+        "kv_k": ["-ctk", candidate["kv_k"]],
+        "kv_v": ["-ctv", candidate["kv_v"]],
+        "batch": ["--batch-size", str(candidate["batch"])],
+        "microbatch": ["--ubatch-size", str(candidate["microbatch"])],
+        "threads": ["--threads", str(candidate["threads"])],
+        "offload": ["-ngl", candidate["offload"]],
+        "context-shift": ["--no-context-shift"],
+    }
+    draft = candidate["draft"]
+    if draft:
+        args.update({
+            "draft.path": ["-md", "draft/" + sources["draft"]["files"][0]["name"]],
+            "draft.method": ["--spec-type", draft["method"]],
+            "draft.depth": ["--spec-draft-n-max", str(draft["depth"])],
+            "draft.kv_k": ["--spec-draft-type-k", draft["kv_k"]],
+            "draft.kv_v": ["--spec-draft-type-v", draft["kv_v"]],
+        })
+    # No free-form aliases that could override a typed option later in argv.
+    switches = {"kv-unified", "cont-batching", "jinja", "metrics", "webui", "slots", "mmproj"}
+    values = {"fit", "flash-attn", "load-mode", "lazy-mode", "threads-http", "threads-batch",
+              "spec-draft-threads", "spec-draft-threads-batch", "cache-ram", "ctx-checkpoints",
+              "reasoning-format", "kv-unified-per-slot"}
+    flags = candidate["flags"]
+    if flags.get("fit") != "off" or flags.get("kv-unified-per-slot", candidate["window"]) != candidate["window"]:
+        raise ValueError("expected fit off and matching kv-unified-per-slot")
+    for name, value in sorted(flags.items()):
+        if name in switches and type(value) is bool:
+            option = [("--" if value else "--no-") + name]
+        elif name in values and type(value) in (str, int) and not str(value).startswith("-"):
+            option = ["--" + name, str(value)]
+        else:
+            raise ValueError(f"unsupported or conflicting flags.{name}")
+        args["flags." + name] = option
+    return args
+
+
+def sidecar_command(manifest: dict, candidate: dict) -> list[str]:
+    """Build the frozen eval's argv. The runtime expands its own port."""
+    manifest = parse_manifest(_canonical(manifest))
+    if candidate not in manifest["candidates"]:
+        raise ValueError("unknown intended candidate")
+    return [word for words in _arguments(manifest, candidate, "{port}").values() for word in words]
+
+
+def _allocation(job):
+    _positive(job, "attempt")
+    if not job.get("machine") or not job.get("session") or not job.get("allocated_devices"):
+        raise ValueError("missing queue execution or allocated devices")
+    return dict(job=job["id"], project=job["spec"]["project"], attempt=job["attempt"], machine=job["machine"],
+                session=job["session"], devices=job["allocated_devices"])
+
+
+def _match(field: str, actual: Any, expected: Any) -> None:
+    if type(actual) is not type(expected) or actual != expected:
+        raise ValueError(f"launch mismatch: {field}")
+
+
+def _verify_launch(launch: dict, allocation: dict, hardware: dict, candidate: dict, manifest: dict) -> None:
+    if "sidecar" not in launch:
+        raise ValueError("missing independent launcher receipt")
+    for field, expected in allocation.items():
+        _match(field, launch["allocation"].get(field), expected)
+    _match("execution", launch["execution"], digest(hardware))
+    sidecar = launch["sidecar"]
+    _match("ref.id", sidecar["ref"].get("id"), allocation["job"])
+    _match("ref.attempt", sidecar["ref"].get("attempt"), allocation["attempt"])
+    for field in ("machine", "devices"):
+        _match(field, sidecar[field], allocation[field])
+    _match("session", sidecar["session_sha256"], hashlib.sha256(allocation["session"].encode()).hexdigest())
+    for field in ("inventory", "device_fingerprints"):
+        _match(field, sidecar[field], launch[field])
+    _match("cards", len(set(sidecar["devices"])), candidate["cards"])
+    _match("devices", len(sidecar["devices"]), candidate["cards"])
+    _match("cores", sidecar["cores"], candidate["cores"])
+    _match("engine.binary", sidecar.get("binary"), candidate["engine"]["binary"])
+    _match("engine.environment", sidecar["source"]["sha256"], candidate["engine"]["environment"])
+    files = sidecar["files"]
+    _match("engine.archive", files.get("engine/archive", {}).get("sha256"), candidate["engine"]["archive"])
+    if not files.get("relay.key", {}).get("size_bytes"):
+        raise ValueError("missing staged relay.key")
+    # Nothing may overlay a library from the frozen runtime bundle.
+    for name in files:
+        if (name not in ("engine/archive", "relay.key")
+                and not re.fullmatch(r"(target|draft)/[\w.-]+\.gguf", name, re.ASCII | re.I)):
+            raise ValueError(f"unexpected staged artifact: {name}")
+    for role, source in _sources(manifest, candidate).items():
+        for part in source["files"]:
+            path = role + "/" + part["name"]
+            for field in ("size_bytes", "sha256"):
+                _match(f"{path}.{field}", files.get(path, {}).get(field), part[field])
+    _positive(sidecar, "port")
+    argv = sidecar["argv"]
+    offset = 0
+    for field, words in _arguments(manifest, candidate, str(sidecar["port"])).items():
+        _match(field, argv[offset:offset + len(words)], words)
+        offset += len(words)
+    if len(argv) != offset:
+        raise ValueError("launch mismatch: extra serving flags")
+
+
+def _queue_peaks(job: dict, allocation: dict, hardware: dict, limits: dict) -> dict:
+    current = next((row for row in job.get("memory_attempts", [])
+                    if all(row.get(k) == allocation[k] for k in ("attempt", "machine", "session"))), {})
+    pools = (current.get("memory_peak") or {}).get("pools_gb") or {}
+    required = {"ram": _memory_fields(hardware)[0]}
+    if hardware["layout"] == "discrete":
+        required.update(dict.fromkeys(allocation["devices"], "device_bytes"))
+    peaks = {}
+    for pool, field in required.items():
+        peaks[pool] = math.ceil(pools.get(pool, 0) * (1 << 30))
+        if not 0 < peaks[pool] <= limits[field]:
+            raise ValueError(f"missing or uncovered queue peak for {pool}")
+    return peaks
+
+
+class QualificationStore:
+    """One local directory per queue. Scope grants are independent of model identity."""
+
+    def __init__(self, directory, client):
+        self.root = Path(directory)
+        self.client = client
+        self.index = self.root / "index.json"
+        self.root.mkdir(mode=0o700, exist_ok=True)
+        with self._writer():
+            if not self.index.exists():
+                if any(self.root.glob("*.record")):
+                    raise ValueError("missing qualification index")
+                self._save(dict(schema=1, queue=client.url, generation=0, targets={},
+                                trials={}, active={}, revoked=[]))
+
+    @contextmanager
+    def _writer(self):
+        # Lock the directory, since each commit replaces the index inode.
+        fd = os.open(self.root, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    def _load(self):
+        index = _parse(self.index.read_bytes())
+        if index["schema"] != 1 or index["queue"] != self.client.url:
+            raise ValueError("wrong qualification index or queue")
+        return index
+
+    def _save(self, index):
+        _atomic_local(self.index, _canonical(index))
+
+    @property
+    def generation(self):
+        return self._load()["generation"]
+
+    def _launch_path(self, job):
+        return self.root / (digest([self.client.url, job["id"], job["attempt"]]) + ".launch")
+
+    def _execution_class(self, allocation, classes):
+        machines = self.client.status(sections="machines")["machines"]
+        inventory = next((m["inventory"] for m in machines
+                          if m["id"] == allocation["machine"] and m["fresh"]), None)
+        if not inventory:
+            raise ValueError("missing current worker inventory")
+        devices = {d["id"]: d for d in (inventory.get("devices") or []) if not d.get("fault")}
+        assigned = [devices.get(key) for key in allocation["devices"]]
+        if not all(assigned):
+            raise ValueError("missing allocated device in inventory")
+        key = inventory["fingerprint"], tuple(d["fingerprint"] for d in assigned)
+        if not key[0] or not all(key[1]) or key not in classes:
+            raise ValueError("unverified execution class")
+        hardware = classes[key]
+        _execution(hardware)
+        kind = inventory["kind"]
+        if (kind["os"] != hardware["os"] or kind["arch"] != hardware["arch"]
+                or kind["memory_layout"] != hardware["layout"] or inventory["ram_bytes"] != hardware["ram_bytes"]
+                or any(d["platform"] != hardware["backend"]
+                       or bool(d.get("unified")) != (hardware["layout"] == "unified")
+                       or (not d.get("unified") and d["memory_bytes"] != hardware["device_bytes"])
+                       for d in assigned)):
+            raise ValueError("execution class differs from queue inventory")
+        return hardware, dict(execution=digest(hardware), inventory=key[0], device_fingerprints=list(key[1]))
+
+    def observe(self, job_id: str, custody_dir: Path, classes: dict, manifest: dict, candidate: dict,
+                measure: Callable[[int], dict]) -> None:
+        """Run the operator's measurement callback against the witnessed port.
+
+        The operator supplies the protected worker custody directory, classes
+        keyed by inventory and device fingerprints, and an independent runner.
+        Only that runner supplies the verdict, samples and limits. Its call is
+        bracketed by current custody checks. The job supplies no report.
+        """
+        with self.witness(job_id, custody_dir, classes, manifest, candidate) as (job, observation, _):
+            report = _parse(_canonical(measure(observation["sidecar"]["port"])))
+            _match("candidate", report["candidate"], digest(candidate))
+            key = observation["inventory"], tuple(observation["device_fingerprints"])
+            _validate_report(report, manifest, classes[key])
+        evidence = dict(launch=observation, report=report)
+        path = self._launch_path(job)
+        with self._writer():
+            self._load()
+            if path.exists():
+                if _parse(path.read_bytes()) != evidence:
+                    raise ValueError("conflicting launch observation")
+            else:
+                _atomic_local(path, _canonical(evidence))
+
+    @contextmanager
+    def witness(self, job_id, custody_dir, classes, manifest, candidate):
+        """Bracket a whole measurement round, including concurrent witnesses."""
+        manifest = parse_manifest(_canonical(manifest))
+        candidate = _parse(_canonical(candidate))
+        if candidate not in manifest["candidates"]:
+            raise ValueError("unknown intended candidate")
+        job = self.client.get(job_id)
+        allocation = _allocation(job)
+        if (job["id"] != job_id or not re.fullmatch("[A-Za-z0-9_-]+", job_id)
+                or job["state"] != "running" or job["spec"]["class"] != "eval"):
+            raise ValueError("expected running eval")
+        hardware, observation = self._execution_class(allocation, classes)
+        custody_path = Path(custody_dir) / f"{job_id}-{job['attempt']}.json"
+        custody = _parse(custody_path.read_bytes())
+        launch = custody["launch"]
+        ref = dict(id=job_id, attempt=job["attempt"])
+        supervisor = custody.get("custody") or {}
+        _match("custody.ref", custody["ref"], ref)
+        _match("custody.session", custody["session"], allocation["session"])
+        _match("custody.supervisor.ref", supervisor.get("ref"), ref)
+        _match("custody.launch.ref", launch["ref"], ref)
+        _match("custody.project", launch["project"], allocation["project"])
+        _match("custody.class", launch["class"], "eval")
+        _match("custody.devices", launch["devices"], allocation["devices"])
+        _match("custody.isolation", launch["variant"].get("isolation"), "sandboxed")
+        if not custody.get("started_at") or custody.get("released") or custody.get("result"):
+            raise ValueError("worker custody is no longer running")
+        if supervisor.get("eval") is not True:
+            raise ValueError("missing protected eval launcher")
+        path = Path(supervisor["dirs"]["Root"]) / ".myce-eval.json"
+        try:
+            sidecar = _parse(path.read_bytes())
+        except FileNotFoundError as exc:
+            raise ValueError("missing independent launcher receipt") from exc
+        _match("supervisor", sidecar["leader"], supervisor["leader"])
+        _match("cores", sidecar["cores"], launch["cores"])
+        _match("source", sidecar["source"], launch.get("source"))
+        _match("staged artifacts", sidecar["files"], launch.get("inputs"))
+        observation.update(allocation=allocation, sidecar=sidecar)
+        _verify_launch(observation, allocation, hardware, candidate, manifest)
+        yield job, observation, custody
+        current = self.client.get(job_id)
+        after = _parse(custody_path.read_bytes())
+        if (current["state"] != "running" or _allocation(current) != allocation
+                or after.get("custody") != supervisor or after["session"] != allocation["session"]
+                or after.get("released") or after.get("result") or _parse(path.read_bytes()) != sidecar):
+            raise ValueError("attempt changed during observation")
+        _, after_class = self._execution_class(allocation, classes)
+        if any(observation[k] != v for k, v in after_class.items()):
+            raise ValueError("execution class changed during observation")
+
+    def record(self, manifest, hardware, job_id, data=None, *, measurement=None):
+        """Seal an observed trial after release, or archive accepted job bytes."""
+        manifest = parse_manifest(_canonical(manifest))
+        hardware = _parse(_canonical(hardware))
+        _execution(hardware)
+        job = self.client.get(job_id)
+        if (job["id"] != job_id or job["state"] != "succeeded" or job["exit_code"] != 0
+                or not job.get("release_confirmed") or job["spec"]["class"] != "eval"):
+            raise ValueError("expected a released, accepted eval result")
+        receipt = dict(job=job_id, attempt=job["attempt"], project=job["spec"]["project"],
+                       finished_at=job["finished_at"])
+        if data is None:
+            if measurement is not None:
+                raise ValueError("historical evidence needs accepted result bytes")
+            try:
+                evidence = _parse(self._launch_path(job).read_bytes())
+            except FileNotFoundError as exc:
+                raise ValueError("missing independent launch observation") from exc
+            if "report" not in evidence or "launch" not in evidence:
+                raise ValueError("missing independent runner evidence")
+            report = evidence["report"]
+            data = _canonical(report)
+            receipt["launch"] = evidence["launch"]
+        else:
+            data = bytes(data)
+            ref = (job.get("output_refs") or {}).get("report.json")
+            if (not ref or ref["size_bytes"] != len(data)
+                    or ref["sha256"] != hashlib.sha256(data).hexdigest()):
+                raise ValueError("expected a released, accepted eval result")
+            report = _parse(data) if measurement is None else _parse(_canonical(measurement))
+            if measurement is not None and report["disposition"] != "measured":
+                raise ValueError("historical evidence is measurement only")
+            if report["disposition"] == "pass":
+                raise ValueError("job output cannot supply a pass, expected independent launcher and runner evidence")
+        candidate = _validate_report(report, manifest, hardware)
+        receipt.update(sha256=hashlib.sha256(data).hexdigest(), size_bytes=len(data))
+        _positive(receipt, "attempt")
+        _strings(receipt, "job project finished_at")
+        if report["disposition"] == "pass":
+            allocation = _allocation(job)
+            _verify_launch(receipt["launch"], allocation, hardware, candidate, manifest)
+            receipt["peak_bytes"] = _queue_peaks(job, allocation, hardware, report["limits"])
+        record = dict(manifest=manifest, execution=hardware, report=report, receipt=receipt)
+        return self._commit(record)
+
+    def _commit(self, record, *, coverage=None, started=None):
+        manifest, report = record["manifest"], record["report"]
+        recipe = digest(record)
+        trial = digest([report["candidate"], report["execution"], manifest["suite"], report["trial"]])
+        target = manifest["target"]
+        identity = digest(target)
+        with self._writer():
+            index = self._load()
+            if coverage and index.get("withdrawals", {}).get(coverage, 0) > started:
+                raise ValueError("qualification withdrawn during measurement")
+            if index["targets"].setdefault(target["model"], identity) != identity:
+                raise ValueError("model ID already bound to another target")
+            previous = index["trials"].get(trial)
+            if previous is not None:
+                if previous != recipe:
+                    raise ValueError("conflicting qualification trial")
+                self.read(recipe)
+                return recipe
+            path = self.root / (recipe + ".record")
+            if path.exists():
+                self.read(recipe)
+            else:
+                _atomic_local(path, _canonical(record))
+            if coverage:
+                index.setdefault("coverage", {}).setdefault(coverage, []).append(recipe)
+            index["trials"][trial] = recipe
+            index["generation"] += 1
+            self._save(index)
+        return recipe
+
+    def read(self, recipe):
+        record = _parse((self.root / (_sha(recipe) + ".record")).read_bytes())
+        if digest(record) != recipe:
+            raise ValueError("qualification record digest mismatch")
+        if record["report"]["schema"] == GRID_SCHEMA:
+            from .qualification_run import validate_grid
+            validate_grid(record)
+        elif record["report"]["schema"] == 1 and record["report"]["disposition"] == "pass":
+            launch = record["receipt"].get("launch", {})
+            if "sidecar" not in launch:
+                raise ValueError("missing independent launcher receipt")
+            hardware, manifest = record["execution"], record["manifest"]
+            candidate = _validate_report(record["report"], manifest, hardware)
+            _verify_launch(launch, launch["allocation"], hardware, candidate, manifest)
+        return record
+
+    def approve(self, scope, recipe, generation):
+        self.approve_all(scope, [recipe], generation)
+
+    def approve_all(self, scope, recipes, generation):
+        """Cut over a complete set of measured candidates in one generation."""
+        if not isinstance(scope, str) or not scope.strip():
+            raise ValueError("expected authorization scope")
+        with self._writer():
+            index = self._load()
+            if type(generation) is not int or generation != index["generation"]:
+                raise ValueError("stale qualification generation")
+            changed = False
+            for recipe in recipes:
+                if recipe in index["revoked"] or recipe not in index["trials"].values():
+                    raise ValueError("revoked or uncommitted recipe")
+                record = self.read(recipe)
+                target = record["manifest"]["target"]
+                if (record["report"]["schema"] != GRID_SCHEMA or record["report"]["disposition"] != "pass"
+                        or index["targets"][target["model"]] != digest(target)):
+                    raise ValueError("expected passing recipe for bound target")
+                active = index["active"].setdefault(scope, {}).setdefault(target["model"], [])
+                if recipe not in active:
+                    active.append(recipe)
+                    changed = True
+            if changed:
+                index["generation"] += 1
+                self._save(index)
+
+    def revoke(self, recipe):
+        """Withdrawal wins in either writer order and survives all later approvals."""
+        with self._writer():
+            index = self._load()
+            if _sha(recipe) in index["revoked"]:
+                return
+            self._withdraw(index, {recipe})
+
+    def _withdraw(self, index, recipes):
+        for models in index["active"].values():
+            for active in models.values():
+                active[:] = [r for r in active if r not in recipes]
+        index["revoked"].extend(sorted(recipes))
+        index["generation"] += 1
+        self._save(index)
+
+    def failed_recheck(self, coverage):
+        """Fence overlapping trials and retire all earlier passes, even dormant ones."""
+        with self._writer():
+            index = self._load()
+            recipes = index.get("coverage", {}).pop(coverage, [])
+            affected = set(recipes).difference(index["revoked"])
+            index.setdefault("withdrawals", {})[coverage] = index["generation"] + 1
+            self._withdraw(index, affected)
+
+    def active(self, scope, model):
+        """Read one snapshot. Recheck its generation before publishing a route."""
+        index = self._load()
+        recipes = index["active"].get(scope, {}).get(model, [])
+        return index["generation"], {recipe: record for recipe in recipes
+                                     if (record := self.read(recipe))["report"]["schema"] == GRID_SCHEMA}
+
+    def eligible(self, scope, model, classes):
+        """Intersect published receipts with freshly probed machine and device classes."""
+        generation, recipes = self.active(scope, model)
+        eligible = {}
+        for recipe, record in recipes.items():
+            launch = record["receipt"]["rounds"][0]["engines"][0]["launch"]
+            try:
+                hardware, current = self._execution_class(launch["allocation"], classes)
+            except ValueError:
+                continue
+            if (hardware == record["execution"] and current["inventory"] == launch["inventory"]
+                    and current["device_fingerprints"] == launch["device_fingerprints"]):
+                eligible[recipe] = record
+        return generation, eligible
+
+
+if __name__ == "__main__":
+    from .qualification_run import main
+    main()
