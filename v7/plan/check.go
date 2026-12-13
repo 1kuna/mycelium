@@ -79,7 +79,6 @@ func Check(s contract.Snapshot, pl contract.Plan) []error {
 	for _, f := range pl.Fences {
 		fences[f.Head] = append(fences[f.Head], f)
 	}
-	p.countOpenings()
 	for _, j := range p.order {
 		p.replay(j, pl, starts, stopsFor[j.v.ID], fences[j.v.ID], fail)
 	}
@@ -92,10 +91,6 @@ func Check(s contract.Snapshot, pl contract.Plan) []error {
 
 func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start, stops []*holder, fences []contract.Fence, fail func(string, ...any)) {
 	id := j.v.ID
-	if j.only != nil {
-		j.only.openings--
-		j.only = nil
-	}
 	for _, h := range stops {
 		h.stopping = true
 	}

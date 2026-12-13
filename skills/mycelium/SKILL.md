@@ -68,7 +68,7 @@ Keep the job ID and submission key. After an unconfirmed submission, repeat the 
 
 ## 3. Widen coverage
 
-A machine that cannot take your job points to a gap in the job. After submitting, read `portability.blocked[]` in `myce status JOB_ID --json`: each entry names a machine that turned the job away, its cause (`missing_variant` or `restrictive_pin`) and its execution `targets`. `variant_advice` in status and wait gives counts and suggested actions, and `myce health --project PROJECT` totals blocked jobs per machine. Add and test missing variants, relax unnecessary pins or correct the peak. Recheck with `--resolve` before submitting updated work. Lending, memory and disk actions in that output belong to the machine's operator.
+A machine that cannot take your job points to a gap in the job. After submitting, read `portability.blocked[]` in `myce status JOB_ID --json`: each entry names a machine that turned the job away, its cause (`missing_variant` or `restrictive_pin`) and its execution `targets`. The submit receipt’s `portability.comparisons`, `variant_advice` in status and wait, and `myce health --project PROJECT` show what adding each missing kind could change. Read the before and after start counts for the same queue snapshot and the jobs added or displaced by tier. Each change is priced separately. Never add the estimates together. Check the lock, smoke test and outputs, plus production parity and checkpoint restore where listed. Host and accelerator peaks are reported separately when measured. Add and test missing variants, relax unnecessary pins or correct the peak. Recheck with `--resolve` before submitting updated work. Lending, memory and disk actions in that output belong to the machine's operator.
 
 ## 4. Declare GPU and memory needs
 

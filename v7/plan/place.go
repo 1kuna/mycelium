@@ -15,10 +15,6 @@ import (
 // for a clearly faster one, make room, fence the room it waits for, or name
 // what withholds it.
 func (p *pass) place(j *job) {
-	if j.only != nil {
-		j.only.openings--
-		j.only = nil
-	}
 	id := j.v.ID
 	switch {
 	case j.v.Reason != nil:

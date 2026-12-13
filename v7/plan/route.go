@@ -13,6 +13,8 @@ import (
 
 // route is one way a job can run: one variant on one machine.
 type route struct {
+	lossKnown   bool
+	losses      int
 	writes      diskDemand
 	j           *job
 	m           *machine
@@ -664,7 +666,10 @@ func (p *pass) estimate(j *job, vi int, m *machine) contract.Estimate {
 	if e, ok := j.v.Estimates[contract.RouteKey{Variant: vi, Machine: m.v.ID}]; ok {
 		return e
 	}
-	v := &j.v.Variants[vi]
+	return coldEstimate(&j.v.Variants[vi], m)
+}
+
+func coldEstimate(v *contract.Variant, m *machine) contract.Estimate {
 	host, device := v.DeclaredMemory(m.v.Inventory.KindFor(v.Target).MemoryLayout)
 	e := contract.Estimate{Duration: contract.Unknown, Spread: contract.Unknown, Success: 1, Cores: float64(v.CPUCores),
 		SaveTime: contract.Unknown, PeakHost: host, PeakCard: device}
@@ -788,7 +793,7 @@ func (p *pass) tie(a, b *route) int {
 }
 
 // tieKey is today's order (spec §2.4 item 4), after starting now beats
-// waiting: avoid fenced room, fewer jobs whose only opening is there, least
+// waiting: avoid fenced room, fewer jobs losing their last fit, least
 // scarce machine (MY-18), CPU work off card machines, fewer cards (pack
 // onto one card before sharding), a warm input cache, an existing
 // environment, the smaller machine, pack occupied/tighter-fit machines
@@ -800,8 +805,10 @@ func (p *pass) tieKey(a, b *route) (int, string) {
 	if c := compareBool(a.backfill, b.backfill); c != 0 {
 		return c, "avoids fenced room"
 	}
-	if c := cmp.Compare(a.m.openings, b.m.openings); c != 0 {
-		return c, "fewer jobs whose only opening is there"
+	if a.startable() && b.startable() {
+		if c := cmp.Compare(p.losses(a), p.losses(b)); c != 0 {
+			return c, "fewer jobs lose their last fit"
+		}
 	}
 	if c := cmp.Compare(a.m.scarcity, b.m.scarcity); c != 0 {
 		return c, "least scarce machine"

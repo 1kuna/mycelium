@@ -64,6 +64,10 @@ func status(ctx context.Context, s stdio, args []string) error {
 				return err
 			}
 		}
+		// statusLine already printed comparisons in the variant advice.
+		if j.Portability != nil {
+			j.Portability.Comparisons = nil
+		}
 		return printPortability(s.out, j.Portability)
 	}
 	q := url.Values{}

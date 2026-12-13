@@ -45,6 +45,10 @@ func TestSubmitterPortabilityAndProjectHealth(t *testing.T) {
 	alpha.Project = "alpha"
 	j := f.submit(alpha)
 	validate(j.Portability)
+	const impact = "darwin/arm64/metal via needs.platform could move the fleet from 0 to 1 jobs starting together"
+	if !strings.Contains(strings.Join(j.Portability.Comparisons, " "), impact) {
+		t.Fatalf("submit missing ranked comparison: %v", j.Portability.Comparisons)
+	}
 	id, runLine := call("run", "--project", "beta", "--gpu", "cuda", "--detach", "--", "echo", "hello")
 	beta := strings.TrimSpace(id)
 	if strings.Count(runLine, "\n") != 1 || !strings.Contains(runLine, "1 of 3 fleet machines eligible") ||
@@ -66,7 +70,11 @@ func TestSubmitterPortabilityAndProjectHealth(t *testing.T) {
 		}
 	}
 	statusText, _ := call("status", j.ID)
-	if !strings.Contains(statusText, "2 idle machines") {
+	wait, err := f.c.Wait(f.ctx, contract.WaitRequest{IDs: []string{j.ID}})
+	if err != nil || len(wait.Jobs) != 1 || !slices.Equal(wait.Jobs[0].VariantAdvice, got.VariantAdvice) {
+		t.Fatalf("wait differs from status: %+v %v", wait, err)
+	}
+	if !strings.Contains(statusText, "2 idle machines") || !strings.Contains(statusText, impact) {
 		t.Fatalf("status: %s", statusText)
 	}
 	example, err := json.Marshal(got.Portability)
@@ -99,7 +107,7 @@ func TestSubmitterPortabilityAndProjectHealth(t *testing.T) {
 	current := health()
 	check(current, true)
 	healthText, _ := call("health", "--project", "alpha")
-	if !strings.Contains(healthText, j.ID) || strings.Contains(healthText, beta) || !strings.Contains(healthText, "idle device or CPU pool hours these gaps kept you from") {
+	if !strings.Contains(healthText, impact) || !strings.Contains(healthText, j.ID) || strings.Contains(healthText, beta) || !strings.Contains(healthText, "idle device or CPU pool hours these gaps kept you from") {
 		t.Fatalf("health: %s", healthText)
 	}
 	if _, err := f.c.Cancel(f.ctx, j.ID); err != nil {

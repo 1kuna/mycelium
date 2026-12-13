@@ -1685,3 +1685,69 @@ func TestDeliveryDeficits(t *testing.T) {
 		})
 	}
 }
+
+func TestTiePreservesLastFit(t *testing.T) {
+	a := node("a", 4, 32)
+	b := node("b", 4, 32, card{"cuda:0", "cuda", 16})
+	flex := cpuJob("first", 2, 1)
+	big := cpuJob("second", 4, 1)
+	big.PinHost = "a"
+	gpu := cardJob("third", "cuda", 1, 1, 1, 4)
+	// Both hosts are someone's only opening. On b the card and a
+	// core remain usable, while a would lose the four-core job.
+	s := snapshot([]contract.MachineView{a, b}, flex, big, gpu)
+	p := planChecked(t, s)
+	if st := startOf(p, flex.ID); st == nil || st.Machine != "b" || len(p.Starts) != 3 {
+		t.Fatalf("starts = %+v", p.Starts)
+	}
+	// Earlier charges can turn a previously flexible piece into a
+	// sole fit. Duplicating a variant must not multiply its weight.
+
+	big.PinHost = ""
+	big.Variants = append(big.Variants, big.Variants[0])
+	prior := cpuJob("before", 1, 1)
+	prior.PinHost = "b"
+	b.SetupPermits = 3
+	s = snapshot([]contract.MachineView{a, b}, prior, flex, big, gpu)
+	p = planChecked(t, s)
+	if st := startOf(p, flex.ID); st == nil || st.Machine != "b" || len(p.Starts) != 4 {
+		t.Fatalf("remaining routes = %+v", p.Starts)
+	}
+}
+
+func TestPortAdviceReranksSharedSlots(t *testing.T) {
+	m := node("peer", 4, 32, card{"xpu:0", "xpu", 16})
+	m.SetupPermits = 1
+	first := cardJob("piece-1", "cuda", 1, 1, 2, 8)
+	first.Group, first.Entry, first.Resumable = "batch", "train", true
+	second := first
+	second.ID = "piece-2"
+	s := snapshot([]contract.MachineView{m}, first, second)
+	base := planChecked(t, s)
+	advice := ComparePorts(s, base)
+	if advice == nil {
+		t.Fatal("missing port comparison")
+	}
+	lines := advice("batch", nil)
+	want := "linux/amd64/xpu via needs.platform could move the fleet from 0 to 1 jobs starting together"
+	if strings.Count(strings.Join(lines, " "), want) != 1 || !strings.Contains(strings.Join(lines, " "), "restore compatibility") || !slices.Equal(lines, advice(first.ID, nil)) {
+		t.Fatalf("shared port advice: %v", lines)
+	}
+	if len(s.Jobs[0].Variants) != 1 || len(planChecked(t, s).Starts) != 0 {
+		t.Fatal("port changed live eligibility")
+	}
+	// An earlier port can displace work, even when the total is unchanged.
+	first.Class = "production"
+	peer := cardJob("peer", "xpu", 1, 1, 2, 8)
+	s = snapshot([]contract.MachineView{m}, first, peer)
+	got := strings.Join(ComparePorts(s, planChecked(t, s))(first.ID, nil), " ")
+	for _, want := range []string{"1 to 1 jobs starting together", "adds 1, displaces 0", "adds 0, displaces 1", "production parity"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %s in %s", want, got)
+		}
+	}
+	s.Policy.Allow = map[string][]string{"p": {"elsewhere"}}
+	if got := strings.Join(ComparePorts(s, planChecked(t, s))(first.ID, nil), " "); got != "" {
+		t.Fatal(got)
+	}
+}

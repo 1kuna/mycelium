@@ -28,7 +28,6 @@ func New() contract.Planner { return planner{} }
 func (planner) Plan(s contract.Snapshot) contract.Plan {
 	p := newPass(&s)
 	p.stopForMemory()
-	p.countOpenings()
 	for _, j := range p.order {
 		p.place(j)
 	}
@@ -39,6 +38,7 @@ func (planner) Plan(s contract.Snapshot) contract.Plan {
 }
 
 type pass struct {
+	fits          fitIndex
 	claims        []*fence
 	s             *contract.Snapshot
 	now, next     time.Time // next: the soonest fresh check-in re-decides a wait no estimate bounds
@@ -55,8 +55,7 @@ type pass struct {
 type job struct {
 	v       *contract.JobView
 	rank    rankKey
-	only    *machine // the one machine it could start on now, if exactly one
-	yield   *fence   // room owed to the named waiter while choosing this job's route
+	yield   *fence // room owed to the named waiter while choosing this job's route
 	started *route
 	here    map[string]contract.Reason // what blocks it on each machine
 }
@@ -101,38 +100,6 @@ func (p *pass) countRunning(j *contract.JobView, delta int) {
 	p.running[j.Project] += delta
 	if j.Group != "" {
 		p.group[j.Group] += delta
-	}
-}
-
-// countOpenings finds, for each ready job, the machines it could start on
-// now. A machine that is some job's only opening is kept for it by the tie
-// order ("fewer jobs whose only opening is there").
-func (p *pass) countOpenings() {
-	for _, j := range p.order {
-		if j.v.Reason != nil || !j.v.Ready {
-			continue
-		}
-		var only *machine
-		n := 0
-		for _, m := range p.machines {
-			if m.block != nil {
-				continue
-			}
-			for vi := range j.v.Variants {
-				if p.routeNow(j, vi, m).startable() {
-					only = m
-					n++
-					break
-				}
-			}
-			if n > 1 {
-				break
-			}
-		}
-		if n == 1 {
-			j.only = only
-			only.openings++
-		}
 	}
 }
 

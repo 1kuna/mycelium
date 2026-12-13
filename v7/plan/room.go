@@ -30,7 +30,6 @@ type machine struct {
 	fences    []*fence
 	block     *contract.Reason // the whole machine is withheld from new work
 	scarcity  int
-	openings  int
 	started   int // this pass's starts here, numbering their holders
 	cards     bool
 	unified   bool

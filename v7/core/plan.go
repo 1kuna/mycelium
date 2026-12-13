@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -65,7 +66,14 @@ func (q decision) stagePlan() (func(), error) {
 	}
 	p := q.cfg.Planner.Plan(snap)
 
-	return q.apply(p)
+	publish, err := q.apply(p)
+	if err != nil {
+		return nil, err
+	}
+	return func() {
+		publish()
+		q.portAdvice = plan.ComparePorts(snap, p)
+	}, nil
 }
 
 // refreshEstimator learns without holding q.mu. The caller holds planMu.
@@ -269,6 +277,15 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	s := j.Spec
 	v := q.capacityJob(j, q.jobs[j.Parent])
 	setDisk(&v, j)
+	v.Entry, v.PortField = s.Name, "needs.platform"
+	if s.Execution != nil || s.Extension != "" || s.ExtensionDigest != "" {
+		v.PortField = "target-specific variant"
+	} else if len(s.Targets) > 0 {
+		v.PortField = "targets"
+	}
+	if parent := q.jobs[j.Parent]; parent != nil {
+		v.Entry = parent.Spec.Name
+	}
 	v.Opening = j.Opening
 	v.Queued = j.Queued
 	v.Deadline = s.Deadline

@@ -145,6 +145,15 @@ func printPortability(out io.Writer, p *contract.JobPortability) error {
 	if len(reasoned) > 0 {
 		line = append(line, fmt.Sprintf("Placement blocks %s, review if flexible", strings.Join(reasoned, ", ")))
 	}
+	for _, comparison := range p.Comparisons {
+		line = append(line, strings.TrimSuffix(comparison, "."))
+	}
+	if p.HostPeak != 0 {
+		line = append(line, fmt.Sprintf("Observed host peak %.2f GiB", float64(p.HostPeak)/(1<<30)))
+	}
+	if p.DevicePeak != 0 {
+		line = append(line, fmt.Sprintf("Observed device peak %.2f GiB", float64(p.DevicePeak)/(1<<30)))
+	}
 	_, err := fmt.Fprintln(out, strings.Join(line, ". ")+".")
 	return err
 }

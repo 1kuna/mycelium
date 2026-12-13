@@ -691,6 +691,9 @@ type RunningAttempt struct {
 
 // JobView is one schedulable job as the planner sees it.
 type JobView struct {
+	Entry     string `json:",omitempty"`
+	PortField string `json:",omitempty"`
+
 	Opening         *Opening       `json:",omitempty"`
 	Refused         map[string]int // recent launch refusals by machine for this job
 	ID              string
