@@ -1,0 +1,207 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+
+	"mycelium/v7/contract"
+	environment "mycelium/v7/env"
+	"mycelium/v7/internal/command"
+	"mycelium/v7/internal/paged"
+	"mycelium/v7/store"
+)
+
+// Project from one immutable generation, including retained jobs and
+// attempts. Only the private image is locked by the shared reply builders.
+func (m *Member) projection(v *paged.View) (queueView, error) {
+	f, err := m.choices(v.Root().Term, 0)
+	if err != nil {
+		return queueView{}, err
+	}
+	q, _, _, err := planImage(v, f)
+	if err != nil {
+		return queueView{}, err
+	}
+	q.cfg.Portability = environment.JobPortability
+	return queueView{Queue: q, pin: v}, nil
+}
+
+func resolveJob(v *paged.View, id string) (string, error) {
+	if id != "" {
+		if _, err := store.PagedData(v, store.Jobs, id); err == nil {
+			return id, nil
+		} else if !errors.Is(err, paged.ErrMissing) {
+			return "", err
+		}
+		var found string
+		err := planRows(v, store.Jobs, func(v *paged.View, row int64) error {
+			var key bytes.Buffer
+			if err := store.CopyColumn(v, store.Jobs, row, "id", &key); err != nil {
+				return err
+			}
+			if strings.HasPrefix(key.String(), id) {
+				if found != "" {
+					return apiErr(409, contract.CodeJobAmbiguous, "job ID prefix is ambiguous; use a longer ID")
+				}
+				found = key.String()
+			}
+			return nil
+		})
+		if err != nil || found != "" {
+			return found, err
+		}
+	}
+	return "", apiErr(404, contract.CodeJobUnknown, "job is unknown")
+}
+
+func (q queueView) pinnedJob(id string) (*store.Job, error) {
+	full, err := resolveJob(q.pin, id)
+	if err != nil {
+		return nil, err
+	}
+	if j := q.jobs[full]; j != nil {
+		return j, nil
+	}
+	j, err := loadJob(q.pin, full)
+	if err != nil {
+		return nil, err
+	}
+	if j.SpecRef != 0 {
+		j.Spec.Files, err = planManifests{}.files(q.pin, j)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &j.Job, nil
+}
+
+func (q queueView) pinnedRetained(cutoff int64, visit func(*store.Job) error) error {
+	return store.LookupRows(q.pin, store.Jobs, "live", int64(0), func(row int64) error {
+		var id bytes.Buffer
+		if err := store.CopyColumn(q.pin, store.Jobs, row, "id", &id); err != nil {
+			return err
+		}
+		j, err := loadControl(q.pin, id.String())
+		if err != nil || j.FinishedAt == nil || j.FinishedAt.UnixNano() < cutoff {
+			return err
+		}
+		full, err := q.pinnedJob(j.ID)
+		if err != nil {
+			return err
+		}
+		return visit(full)
+	})
+}
+
+func (q queueView) jobAttempts(id string, visit func(*store.Attempt) error) error {
+	if q.pin == nil {
+		return q.read(func(tx *store.Tx) error { return tx.Attempts("job = ?", []any{id}, visit) })
+	}
+	return store.LookupRows(q.pin, store.Attempts, "job", id, func(row int64) error {
+		var raw bytes.Buffer
+		if err := store.CopyColumn(q.pin, store.Attempts, row, "data", &raw); err != nil {
+			return err
+		}
+		data, err := loadAttempt(q.pin, raw.Bytes())
+		if err != nil {
+			return err
+		}
+		var a store.Attempt
+		if err := json.Unmarshal(data, &a); err != nil {
+			return err
+		}
+		return visit(&a)
+	})
+}
+
+func (m *Member) jobAt(v *paged.View, id string) (contract.Job, error) {
+	q, err := m.projection(v)
+	if err != nil {
+		return contract.Job{}, err
+	}
+	j, err := q.find(id)
+	if err != nil {
+		return contract.Job{}, err
+	}
+	for _, child := range j.Children {
+		if q.jobs[child] == nil {
+			c, err := q.pinnedJob(child)
+			if err != nil {
+				return contract.Job{}, err
+			}
+			q.jobs[child] = c
+		}
+	}
+	q.mu.Lock()
+	return q.readJob(j, nil)
+}
+
+func (m *Member) Job(ctx context.Context, id string) (out contract.Job, err error) {
+	err = m.bulkRead(ctx, func(v *paged.View) error {
+		var err error
+		out, err = m.jobAt(v, id)
+		return err
+	})
+	return out, err
+}
+
+func (m *Member) jobRequest(ctx context.Context, req command.Request, body any) (out contract.Job, err error) {
+	err = m.request(ctx, req, body, 0, false, func(v *paged.View, r decisionReceipt, _ *paged.Root) error {
+		var id string
+		if err := json.Unmarshal(r.Result, &id); err != nil {
+			return err
+		}
+		var err error
+		out, err = m.jobAt(v, id)
+		return err
+	})
+	return out, err
+}
+
+func (m *Member) Pause(ctx context.Context, id string, r contract.PauseJobRequest) (contract.Job, error) {
+	return m.jobRequest(ctx, command.Request{Op: command.Pause, First: id}, r)
+}
+func (m *Member) Resume(ctx context.Context, id string, r contract.ResumeJobRequest) (contract.Job, error) {
+	return m.jobRequest(ctx, command.Request{Op: command.Resume, First: id}, r)
+}
+func (m *Member) Cancel(ctx context.Context, id string) (contract.Cancellation, error) {
+	var out contract.Cancellation
+	err := m.request(ctx, command.Request{Op: command.Cancel, First: id}, nil, 0, false, receiptValue(&out))
+	return out, err
+}
+func (m *Member) CancelKey(ctx context.Context, project, key string) (contract.Cancellation, error) {
+	var out contract.Cancellation
+	err := m.request(ctx, command.Request{Op: command.CancelKey}, map[string]string{"project": project, "submission_key": key}, 0, false, receiptValue(&out))
+	return out, err
+}
+
+func (m *Member) Logs(ctx context.Context, id string, after int64) (out []contract.Log, err error) {
+	err = m.bulkRead(ctx, func(v *paged.View) error {
+		full, err := resolveJob(v, id)
+		if err != nil {
+			return err
+		}
+		out, err = queueView{pin: v}.logs(full, after)
+		return err
+	})
+	return out, err
+}
+
+func (m *Member) Ledger(ctx context.Context, id string, after, highWater, limit int) (out contract.LedgerPage, err error) {
+	err = m.bulkRead(ctx, func(v *paged.View) error {
+		full, err := resolveJob(v, id)
+		if err != nil {
+			return err
+		}
+		j, err := loadControl(v, full)
+		if err != nil {
+			return err
+		}
+		out, err = queueView{pin: v}.ledger(full, j.Queued, after, highWater, limit)
+		return err
+	})
+	return out, err
+}

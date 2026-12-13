@@ -47,12 +47,20 @@ func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store,
 }
 
 func (m *Member) read(ctx context.Context, fn func(*paged.View) error) error {
+	return m.readFrom(ctx, m.exec.data.ReadControl, fn)
+}
+
+func (m *Member) bulkRead(ctx context.Context, fn func(*paged.View) error) error {
+	return m.readFrom(ctx, m.exec.data.Read, fn)
+}
+
+func (m *Member) readFrom(ctx context.Context, read func(context.Context, func(*paged.View) error) error, fn func(*paged.View) error) error {
 	term := m.LeaderTerm()
 	root, err := m.Barrier(ctx, term)
 	if err != nil {
 		return err
 	}
-	return m.exec.data.ReadControl(ctx, func(v *paged.View) error {
+	return read(ctx, func(v *paged.View) error {
 		if v.Root().Index < root.Index || v.Root().Term != term || m.LeaderTerm() != term {
 			return shared.ErrUnavailable
 		}

@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/paged"
 	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
@@ -533,6 +534,7 @@ type txn struct {
 // Standalone callers open ordinary reads. The leader supplies the owner's
 // preparation transaction or a version-checked read snapshot.
 type queueView struct {
+	pin *paged.View
 	*Queue
 	read func(func(*store.Tx) error) error
 }
@@ -545,7 +547,7 @@ type decision struct {
 }
 
 func (q *Queue) local() decision {
-	return decision{queueView{q, q.db.Read}, q.tx}
+	return decision{queueView{Queue: q, read: q.db.Read}, q.tx}
 }
 
 // Seq shares the SQLite writer with journal and maintenance commits.

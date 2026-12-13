@@ -102,22 +102,11 @@ func (e *executor) preparePlan(ctx context.Context, base paged.Root, a *adminCom
 		if v.Root() != base {
 			return paged.ErrBase
 		}
-		q := queueImage(Config{Clock: contract.NewFakeClock(time.Unix(0, f.Clock).UTC()), Variants: environment.Variants, Planner: plan.New(), Learn: learn.Build, FileRetention: DefaultFileRetention})
-		q.openedAt = time.Unix(0, f.OpenedAt).UTC()
-		p := &planExecution{rows: map[string]*pagedJob{}, grants: map[string]store.PagedAttempt{}}
-		a.planning = p
-		h, err := readPlan(v, f.Term)
+		q, p, h, err := planImage(v, f)
 		if err != nil {
 			return err
 		}
-		q.plan = h.Plan
-		q.capacitySpells = map[projectSlot]time.Time{}
-		for _, spell := range h.Spells {
-			q.capacitySpells[projectSlot{capacitySlot{spell.Machine, spell.Slot}, spell.Project}] = spell.Since
-		}
-		if err := p.image(v, q, f); err != nil {
-			return err
-		}
+		a.planning = p
 		if a.op == command.Tick {
 			return a.prepareTick(q, f)
 		}
@@ -617,4 +606,24 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 	}
 	c.After = paged.Key{}
 	return true, nil
+}
+
+func planImage(v *paged.View, f command.Facts) (*Queue, *planExecution, planHistory, error) {
+	q := queueImage(Config{Clock: contract.NewFakeClock(time.Unix(0, f.Clock).UTC()), Variants: environment.Variants, Planner: plan.New(), Learn: learn.Build, FileRetention: DefaultFileRetention})
+	q.openedAt = time.Unix(0, f.OpenedAt).UTC()
+	p := &planExecution{rows: map[string]*pagedJob{}, grants: map[string]store.PagedAttempt{}}
+
+	h, err := readPlan(v, f.Term)
+	if err != nil {
+		return nil, nil, h, err
+	}
+	q.plan = h.Plan
+	q.capacitySpells = map[projectSlot]time.Time{}
+	for _, spell := range h.Spells {
+		q.capacitySpells[projectSlot{capacitySlot{spell.Machine, spell.Slot}, spell.Project}] = spell.Since
+	}
+	if err := p.image(v, q, f); err != nil {
+		return nil, nil, h, err
+	}
+	return q, p, h, nil
 }

@@ -50,6 +50,7 @@ func TestMemberFailover(t *testing.T) {
 	e.submit(job)
 	grant := e.start("publisher", "session")
 	e.blobs.add(ref(1), ref(2))
+	queued := e.submit(spec("controls"))
 	must(t, e.q.Close())
 	source, err := store.Open(e.cfg.DB, contract.SystemClock{})
 	must(t, err)
@@ -141,6 +142,33 @@ func TestMemberFailover(t *testing.T) {
 			}
 		}
 		must(t, leader.Complete(ctx, completion))
+		done, err := leader.Job(ctx, grant.Job[:len(grant.Job)-1])
+		must(t, err)
+		if done.ID != grant.Job || done.State != contract.StateSucceeded || done.Progress != 1 {
+			t.Fatalf("completed job %s state %s progress %d", done.ID, done.State, done.Progress)
+		}
+		page, err := leader.Ledger(ctx, grant.Job, 0, -1, 1)
+		must(t, err)
+		if !page.Complete || len(page.Entries) != 1 || !page.HasMore {
+			t.Fatalf("ledger %+v", page)
+		}
+		if round == 1 {
+			paused, err := leader.Pause(ctx, queued.ID, contract.PauseJobRequest{Reason: "defer"})
+			must(t, err)
+			if paused.Pause == nil || paused.Pause.Reason != "defer" {
+				t.Fatal("pause missing")
+			}
+			resumed, err := leader.Resume(ctx, queued.ID, contract.ResumeJobRequest{IfRevision: paused.PauseRevision})
+			must(t, err)
+			if resumed.Pause != nil {
+				t.Fatal("resume missing")
+			}
+		}
+		ack, err := leader.Cancel(ctx, queued.ID)
+		must(t, err)
+		if ack.JobID == nil || *ack.JobID != queued.ID || !ack.WillNotRun {
+			t.Fatalf("cancel %+v", ack)
+		}
 		reused, err := leader.FileReused(ctx, ref(1))
 		must(t, err)
 		if !reused {
