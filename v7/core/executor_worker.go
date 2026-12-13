@@ -192,6 +192,8 @@ type leaveRequest struct {
 // Neither belongs in a continuation, and retries stop at the receipt
 // before selecting or touching either payload.
 type custodyBase struct {
+	packed          bytes.Buffer
+	extensions      []paged.Key
 	openingMachines map[string]*machine
 	limits          map[string]int
 	plan            contract.Plan
@@ -232,7 +234,7 @@ func (a *adminCommand) bindCustody(ctx context.Context, data *paged.Store, root 
 	default:
 		return command.ErrFormat
 	}
-	return data.InputStep(ctx, root, func(v *paged.View) error {
+	err := data.InputStep(ctx, root, func(v *paged.View) error {
 		if a.op == command.LoseMachine {
 			var id bytes.Buffer
 			row := store.RowNumber(paged.Key{Seq: a.event.Ordinal})
@@ -255,18 +257,66 @@ func (a *adminCommand) bindCustody(ctx context.Context, data *paged.Store, root 
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	return data.ReadControl(ctx, func(v *paged.View) error {
+		if v.Root() != root {
+			return paged.ErrBase
+		}
+		return a.bindRows(v, f)
+	})
+}
+
+// A read-only input is reconstructed from the command's pinned base on
+// restart. Only the selected records consume space in the decision image.
+// Keep bulk extensions in the resumable phase with their byte cursors.
+func (a *adminCommand) bindRows(v *paged.View, f command.Facts) error {
+	var state custodyProgress
+	c := &paged.Cursor{Phase: custodyLocal}
+	s := custodyStep{custodyProgress: &state, jobStep: &jobStep{jobProgress: &state.Graph, req: a, c: c, f: f}, machine: a.custodyBase.machine, selected: map[string]bool{}, extensions: map[uint64]paged.Key{}}
+	switch report := a.value.(type) {
+	case contract.AttemptResult:
+		s.ref = report.Ref
+	case contract.CheckpointPublication:
+		s.ref = report.Ref
+	}
+	for c.Phase != custodyExtensions {
+		if err := v.ReadStep(func(step *paged.View) error {
+			s.v = step
+			switch c.Phase {
+			case custodyLocal, custodyPeers:
+				return s.scan()
+			case custodyFleet:
+				return s.scanFleet()
+			case custodyDeletions:
+				return s.scanDeletions()
+			case custodyPreparation:
+				return s.scanPreparation()
+			}
+			return paged.ErrCorrupt
+		}); err != nil {
+			return err
+		}
+	}
+	for _, row := range slices.Sorted(maps.Keys(s.extensions)) {
+		a.custodyBase.extensions = append(a.custodyBase.extensions, s.extensions[row])
+	}
+	return nil
 }
 
 // Control records for the engaged jobs share a packed, bounded working
 // set. Both scans can cross any number of unrelated live attempts. The
 // second includes displaced grants whose settlement belongs to this offer.
 const (
-	custodyLocal = iota + 1
+	custodyLocal = iota + 100
 	custodyPeers
 	custodyFleet
 	custodyDeletions
 	custodyPreparation
-	custodyExtensions
+)
+const (
+	custodyExtensions = iota + 1
 	custodyDecide
 	custodyIndex
 	custodyWrite
@@ -279,8 +329,6 @@ const (
 const (
 	custodyInput = 100 + iota
 	custodyOutput
-	custodySelected
-	custodyExtension
 	custodyStaging
 )
 
@@ -309,6 +357,8 @@ type peerSlot struct {
 }
 
 type custodyStep struct {
+	selected     map[string]bool
+	extensions   map[uint64]paged.Key
 	peerAttempts map[string]*store.Attempt
 	slots        []peerSlot
 	*custodyProgress
@@ -388,14 +438,6 @@ func (a *adminCommand) custody(v *paged.View, t *store.PagedTx, c *paged.Cursor,
 	}
 	var err error
 	switch c.Phase {
-	case custodyLocal, custodyPeers:
-		err = s.scan()
-	case custodyFleet:
-		err = s.scanFleet()
-	case custodyDeletions:
-		err = s.scanDeletions()
-	case custodyPreparation:
-		err = s.scanPreparation()
 	case custodyExtensions:
 		err = s.scanExtension()
 	case custodyStagingKeys, custodyStagingValues:
@@ -443,6 +485,14 @@ func (s *custodyStep) addInput(row custodyInputRow) error {
 	var data bytes.Buffer
 	if err := json.NewEncoder(&data).Encode(row); err != nil {
 		return err
+	}
+	if s.tx == nil {
+		buf := &s.req.custodyBase.packed
+		if data.Len()+buf.Len() > paged.StepPages*paged.PageSize {
+			return paged.ErrBusy
+		}
+		buf.Write(data.Bytes())
+		return nil
 	}
 	return s.appendInput(data.Bytes())
 }
@@ -508,7 +558,7 @@ func (s *custodyStep) scan() error {
 	if err == io.EOF {
 		s.custodyProgress.After = paged.Key{}
 		s.c.Phase++
-		if s.Inputs == 0 && s.req.custodyBase.openingMachines == nil || s.ref.Job != "" {
+		if len(s.selected) == 0 && s.req.custodyBase.openingMachines == nil || s.ref.Job != "" {
 			s.c.Phase = custodyFleet
 		}
 		return nil
@@ -548,23 +598,17 @@ func (s *custodyStep) scan() error {
 		if !local {
 			return nil
 		}
-		if err := putJSON(s.tx.Batch(), custodyPage(custodySelected, jobOrdinal(a.Ref.Job)), a.Ref.Job); err != nil {
-			return err
-		}
+		s.selected[a.Ref.Job] = true
 	} else {
 		if local {
 			return nil
 		}
-		var selected string
-		err := readWorkerJSON(s.v, custodyPage(custodySelected, jobOrdinal(a.Ref.Job)), &selected)
-		if errors.Is(err, paged.ErrMissing) {
+		if !s.selected[a.Ref.Job] {
 			if !s.LimitedOffer && s.req.custodyBase.openingMachines == nil {
 				return nil
 			}
 			row.ReadOnlyPeer = s.req.custodyBase.openingMachines != nil
 			slotOnly = !row.ReadOnlyPeer
-		} else if err != nil || selected != a.Ref.Job {
-			return errors.Join(err, paged.ErrCorrupt)
 		}
 	}
 	if a.KeptRef != 0 {
@@ -615,11 +659,6 @@ func (s *custodyStep) scan() error {
 		return err
 	}
 	return s.addInput(row)
-}
-
-func jobOrdinal(id string) uint64 {
-	digest := sha256.Sum256([]byte(id))
-	return binary.BigEndian.Uint64(digest[:8])
 }
 
 // Terminal memory and repeated-refusal decisions are fleet-wide. Include
@@ -724,7 +763,7 @@ func (s *custodyStep) scanDeletions() error {
 func (s *custodyStep) scanPreparation() error {
 	base := s.req.custodyBase
 	if s.Preparation >= uint64(len(base.prepareJobs)) {
-		s.custodyProgress.After = custodyPage(custodyExtension, 0)
+
 		s.c.Phase = custodyExtensions
 		return nil
 	}
@@ -754,28 +793,22 @@ func (s *custodyStep) selectExtension(j *pagedJob) error {
 	if key.Space == paged.Extension {
 		row = key.Owner
 	}
-	return putJSON(s.tx.Batch(), custodyPage(custodyExtension, row), key)
+	s.extensions[row] = key
+	return nil
 }
 
 // Persist the verified byte position and packed prefix together. An
 // interrupted read resumes on the same object, including in a JSON string.
 func (s *custodyStep) scanExtension() error {
-	rec, err := s.v.Next(s.custodyProgress.After)
-	if err == io.EOF || err == nil && (rec.Space != paged.Work || rec.Owner != custodyExtension) {
-		s.custodyProgress.After = paged.Key{}
+	keys := s.req.custodyBase.extensions
+	if s.Preparation >= uint64(len(keys)) {
 		s.c.Phase = custodyDecide
 		if s.req.custodyBase.stagingRoot != nil {
 			s.c.Phase = custodyStagingKeys
 		}
 		return nil
 	}
-	if err != nil {
-		return err
-	}
-	var source paged.Key
-	if err := readJSON(s.v, rec.Key, &source); err != nil {
-		return err
-	}
+	source := keys[s.Preparation]
 	scan := &s.c.Pair[0]
 	var part bytes.Buffer
 	if scan.Offset == 0 {
@@ -787,7 +820,7 @@ func (s *custodyStep) scanExtension() error {
 	}
 	if done {
 		part.WriteString("}\n")
-		s.custodyProgress.After = rec.Key
+		s.Preparation++
 	}
 	return s.appendInput(part.Bytes())
 }
@@ -805,6 +838,11 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 	}
 	s.retained = map[contract.AttemptRef]store.PagedAttempt{}
 	var data bytes.Buffer
+	packed := s.req.custodyBase.packed.Bytes()
+	if err := s.v.ReserveInput(int64(len(packed))); err != nil {
+		return err
+	}
+	data.Write(packed)
 	for n := uint64(1); n <= s.Inputs; n++ {
 		if err := s.v.Copy(custodyPage(custodyInput, n), &data); err != nil {
 			return err
