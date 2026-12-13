@@ -150,18 +150,15 @@ func putDeliveryControl(b *paged.Batch, row int64, meta DeliveryControl) error {
 	return b.Put(deliveryKey(row, 0), 0, int64(len(raw)), bytes.NewReader(raw))
 }
 
-func ReadSubmission(v *paged.View, row int64) (DeliveryControl, bool, error) {
+func ReadSubmission(v *paged.View, row int64) (DeliveryControl, error) {
 	var meta DeliveryControl
 	var buf bytes.Buffer
 	err := v.Copy(deliveryKey(row, 0), &buf)
-	if errors.Is(err, paged.ErrMissing) {
-		return meta, false, nil
-	}
 	if err != nil {
-		return meta, false, err
+		return meta, err
 	}
 	err = json.Unmarshal(buf.Bytes(), &meta)
-	return meta, true, err
+	return meta, err
 }
 
 // Row numbers are stable throughout a private command. Creation cannot

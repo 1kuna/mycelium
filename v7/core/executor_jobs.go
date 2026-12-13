@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	environment "mycelium/v7/env"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/store"
@@ -30,7 +29,6 @@ const (
 	jobPauseProject
 	jobProducerProject
 	jobBind
-	jobExtension
 	jobNotify
 	jobSpec
 	jobDefinitions
@@ -92,7 +90,6 @@ type jobProgress struct {
 	Child              uint64
 	After              paged.Key
 	SpecRef            uint64
-	ExtensionRow       int64
 	Receivers          [16]int64
 	ReceiverCount      uint8
 	ReceiverPos        uint8
@@ -109,17 +106,17 @@ type jobProgress struct {
 
 type jobStep struct {
 	*jobProgress
-	req                 *adminCommand
-	v                   *paged.View
-	tx                  *store.PagedTx
-	c                   *paged.Cursor
-	f                   command.Facts
-	now                 time.Time
-	grant               store.PagedAttempt
-	usageRow            int64
-	usageKey            paged.Key
-	Selected, Extension string
-	pending             []jobTask
+	req      *adminCommand
+	v        *paged.View
+	tx       *store.PagedTx
+	c        *paged.Cursor
+	f        command.Facts
+	now      time.Time
+	grant    store.PagedAttempt
+	usageRow int64
+	usageKey paged.Key
+	Selected string
+	pending  []jobTask
 }
 
 func (a *adminCommand) workerCommand() bool {
@@ -175,13 +172,6 @@ func (a *adminCommand) jobs(v *paged.View, t *store.PagedTx, c *paged.Cursor, f 
 func (s *jobStep) restore() error {
 	if isSubmission(s.req.op) {
 		s.Selected = derivedID(s.f.Seed, "job", 0)
-		if s.ExtensionRow != 0 {
-			var id bytes.Buffer
-			if err := store.CopyColumn(s.v, store.Extensions, s.ExtensionRow, "id", &id); err != nil {
-				return err
-			}
-			s.Extension = id.String()
-		}
 	} else if s.SelectedRow != 0 {
 		var id bytes.Buffer
 		if err := store.CopyColumn(s.v, store.Jobs, s.SelectedRow, "id", &id); err != nil {
@@ -214,8 +204,6 @@ func (s *jobStep) advance() error {
 		return s.project()
 	case jobBind:
 		return s.bind()
-	case jobExtension:
-		return s.extension()
 	case jobNotify:
 		return s.notify()
 	case jobSpec:
@@ -452,47 +440,6 @@ func (s *jobStep) labels() error {
 		}
 	}
 	s.Phase = jobTarget
-	if spec.Extension != "" || spec.ExtensionDigest != "" {
-		s.Phase = jobExtension
-	}
-	return nil
-}
-
-func (s *jobStep) extension() error {
-	spec := s.req.value.(*submissionInput).submitted
-	name, version, _ := strings.Cut(spec.Extension, "@")
-	if version == "" && spec.ExtensionDigest == "" {
-		digest, err := store.LatestRegistration(s.v, name)
-		if errors.Is(err, paged.ErrMissing) {
-			return unknownExtension(spec)
-		}
-		if err != nil {
-			return err
-		}
-		spec.ExtensionDigest = digest
-	}
-	fields := [][2]string{{"name", name}}
-	if version != "" {
-		fields = append(fields, [2]string{"version", version})
-	}
-	if spec.ExtensionDigest != "" {
-		fields = [][2]string{{"digest", spec.ExtensionDigest}}
-	}
-	mask, more, err := store.MatchNext(s.v, store.Extensions, s.c, fields...)
-	if err != nil {
-		return err
-	}
-	if more {
-		if mask == 1<<len(fields)-1 {
-			s.ExtensionRow = store.RowNumber(s.c.After)
-		}
-		return nil
-	}
-	if s.ExtensionRow == 0 {
-		return unknownExtension(spec)
-	}
-	s.Phase = jobTarget
-	s.c.After = paged.Key{}
 	return nil
 }
 
@@ -529,12 +476,7 @@ func (s *jobStep) target() error {
 func (s *jobStep) notify() error {
 	input := s.req.value.(*submissionInput)
 	spec := input.spec
-	spec.ExtensionDigest = s.Extension
-	if s.Extension == "" {
-		if _, err := environment.Variants(spec, nil); err != nil {
-			return err
-		}
-	}
+
 	if target := input.request.NotifyTarget; target != "" {
 		if s.TargetRow == 0 {
 			return completionTarget(spec.Project, target, contract.Receiver{}, false)
@@ -582,7 +524,7 @@ func (s *jobStep) project() error {
 func (s *jobStep) writeSpec() error {
 	input := s.req.value.(*submissionInput)
 	spec := input.spec
-	spec.ExtensionDigest = s.Extension
+
 	if input.encoded == "" {
 		raw, err := json.Marshal(spec)
 		if err != nil {
@@ -733,7 +675,7 @@ func (s *jobStep) insert(j pagedJob, note string) error {
 func (s *jobStep) create() error {
 	input := s.req.value.(*submissionInput)
 	spec := input.spec
-	spec.ExtensionDigest = s.Extension
+
 	if s.SpecRef != 0 {
 		spec = store.ControlSpec(spec)
 

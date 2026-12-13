@@ -459,33 +459,6 @@ func (p *planExecution) admit(v *paged.View, q *Queue, input *submissionInput, f
 		p.refusal = err
 		return nil
 	}
-	var ext *contract.Extension
-	if spec.Extension != "" || spec.ExtensionDigest != "" {
-		// Reuse the submission selector. Read only the selected extension's
-		// execution projection, even when an unrelated bundle is large.
-		step := jobStep{f: f, jobProgress: &jobProgress{Phase: jobExtension}, c: &paged.Cursor{}, req: &adminCommand{op: command.Replicas, value: input}}
-		for step.Phase == jobExtension {
-			err := v.ReadStep(func(view *paged.View) error { step.v = view; return step.extension() })
-			if err != nil {
-				var api *contract.APIError
-				if errors.As(err, &api) {
-					p.refusal = err
-					return nil
-				}
-				return err
-			}
-		}
-		step.v = v
-		if err := step.restore(); err != nil {
-			return err
-		}
-		spec.ExtensionDigest = step.Extension
-		resolved, err := demandExtension(v, step.Extension)
-		if err != nil {
-			return err
-		}
-		ext = resolved
-	}
 	if input.count != 0 {
 		spec.Files = contract.FileManifest{}
 		for i := uint64(1); i <= input.count; i++ {
@@ -522,7 +495,7 @@ func (p *planExecution) admit(v *paged.View, q *Queue, input *submissionInput, f
 		}
 		spec.SharedInputs[name] = shared
 	}
-	variants, err := environment.Variants(spec, ext)
+	variants, err := q.cfg.Variants(spec, input.extension)
 	if err != nil {
 		p.refusal = err
 		return nil

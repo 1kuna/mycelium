@@ -201,6 +201,16 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	if replay && f.Semantic != a.semantic {
 		return nil, nil, command.ErrIntegrity
 	}
+	if input, ok := a.value.(*submissionInput); ok {
+		if err := e.data.ReadControl(ctx, func(v *paged.View) error {
+			if v.Root() != base {
+				return paged.ErrBase
+			}
+			return input.bindRegistration(v)
+		}); err != nil {
+			return nil, nil, err
+		}
+	}
 	switch a.op {
 	case command.SetRelease, command.Invite, command.Redeem, command.ReconcileRelease:
 		if e.install == nil {

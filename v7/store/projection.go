@@ -110,7 +110,7 @@ func (seed *DB) ConvertSeed(ctx context.Context, dst *paged.Store) error {
 					}
 					return indexReceiver(b, row, id.String())
 				}
-				if table == SubmissionDeliveries && col == 2 && size > InlineLimit {
+				if table == SubmissionDeliveries && col == 2 {
 					return indexSubmission(b, row)
 				}
 				if (table == Machines || table == "receipts") && col == 2 {
