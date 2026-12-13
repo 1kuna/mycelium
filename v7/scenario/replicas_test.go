@@ -162,8 +162,12 @@ func TestReplicaDrainOnPriorityReclaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.until("production starts after handback", m.runsAny(incoming.ID))
-	if f.state(child) != contract.StateCancelled {
+	job := f.job(child)
+	if job.State != contract.StateCancelled {
 		t.Fatal("requeued a yielded engine")
+	}
+	if job.Reason != "model unloaded for higher-priority work" {
+		t.Fatalf("unexpected model release reason: %q", job.Reason)
 	}
 }
 
