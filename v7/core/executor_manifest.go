@@ -828,9 +828,30 @@ func (j *pagedJob) streamFiles(v *paged.View, visit func(string, contract.FileRe
 type selection struct {
 	Ordinal  uint64
 	Declared bool
+	Invalid  bool
 	After    paged.Key
 	Missing  uint64
 	Active   bool
+}
+
+// Keep rejected ordinals across checkpoints, not the names. The typed
+// submission is at most 32 pages and even "a":"b" takes seven bytes,
+// so one bit per mapping fits in one private page, including base64.
+var invalidMappingsKey = paged.Key{Space: paged.Work, Owner: invalidMappings}
+
+func (s *jobStep) mappingFailures() ([]byte, error) {
+	n := (len(s.req.value.(*submissionInput).mapped) + 7) / 8
+	if !s.Selection.Invalid {
+		return make([]byte, n), nil
+	}
+	var bits []byte
+	if err := readJSON(s.v, invalidMappingsKey, &bits); err != nil {
+		return nil, err
+	}
+	if len(bits) != n {
+		return nil, paged.ErrCorrupt
+	}
+	return bits, nil
 }
 
 // New requests already have a bounded typed spec in ingress. Existing
@@ -943,7 +964,14 @@ func (s *jobStep) selectNext(j, producer, source *pagedJob, validate bool) (bool
 			}
 		}
 		if !ok {
-			return false, undeclaredOutput(m.source)
+			bits, err := s.mappingFailures()
+			if err != nil {
+				return false, err
+			}
+			bits[c.Ordinal/8] |= 1 << (c.Ordinal % 8)
+			c.Invalid = true
+			c.Ordinal++
+			return false, putJSON(s.tx.Batch(), invalidMappingsKey, bits)
 		}
 		c.Declared = true
 	}

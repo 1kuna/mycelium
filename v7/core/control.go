@@ -246,6 +246,9 @@ func (q decision) resumeJob(id string, r contract.ResumeJobRequest) (*store.Job,
 	err = q.change(func(w *txn) error {
 		j = w.edit(j)
 		if reopen {
+			if out := q.pieces[j.Parent]; out.done[j.ID] {
+				w.pieces[j.Parent] = out.reopen(j)
+			}
 			j.FinishedAt, j.Diagnostic, j.Reason, j.Losses, j.InfraRetries = nil, "", "", 0, 0
 			j.PauseRevision++
 			q.requeue(w, j, "reopened")

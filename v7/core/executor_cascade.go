@@ -611,6 +611,21 @@ func (s *jobStep) resolve(j *pagedJob, validate bool) (string, error) {
 		// decide waiting, cancellation, expiry and missing-result errors.
 		edge := *a
 		edge.Outputs = nil
+		if s.Selection.Invalid {
+			// Let checkProducer combine undeclared mappings with any
+			// piece error in the same order as standalone admission.
+			bits, err := s.mappingFailures()
+			if err != nil {
+				return "", err
+			}
+			input := s.req.value.(*submissionInput)
+			edge.Outputs = make(map[string]string)
+			for i, name := range input.mapped {
+				if bits[i/8]&(1<<(i%8)) != 0 {
+					edge.Outputs[name] = input.submitted.After.Outputs[name]
+				}
+			}
+		}
 		j.Spec.After = &edge
 		defer func() { j.Spec.After = a }()
 	}

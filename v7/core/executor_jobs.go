@@ -65,6 +65,7 @@ const (
 	dirtyJobs
 	dirtyUsage
 	resolveRoots
+	invalidMappings
 )
 
 var progressKey = paged.Key{Space: paged.Work, Owner: progress}
