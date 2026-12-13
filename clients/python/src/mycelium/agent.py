@@ -98,8 +98,9 @@ def chat_request(body):
             messages.append(dict(role="tool", tool_call_id=item["call_id"], content=output))
         else:
             raise ValueError("Unsupported input: " + kind)
-    payload = dict(model=MODEL, reasoning_effort="high", messages=messages, tools=tools,
-                   max_tokens=8192)
+    payload = dict(model=MODEL, reasoning_effort="high", messages=messages, tools=tools)
+    if body.get("max_output_tokens") is not None:
+        payload["max_tokens"] = body["max_output_tokens"]
     if body.get("stream"):
         payload.update(stream=True, stream_options=dict(include_usage=True))
     return payload, names
@@ -268,6 +269,14 @@ async def complete(client, payload):
             or not row.get("resident_allocation")):
         raise ValueError("No ready allocation. Back off before retrying.")
     headers = {"X-Mycelium-Resident-Only": row["resident_allocation"]}
+    # Only the serving engine can count the rendered prompt and tools against
+    # this slot's context. Leave generation open-ended unless a limit was given.
+    limits = [value for value in (payload.get("max_tokens"), row.get("max_output_tokens"))
+              if value is not None]
+    if any(type(value) is not int or value <= 0 for value in limits):
+        raise ValueError("Expected a positive integer output token limit.")
+    if limits:
+        payload["max_tokens"] = min(row["context"], *limits)
     async with client.post("/v1/chat/completions", headers=headers, json=payload,
                            allow_redirects=False) as reply:
         if reply.status == 409:
