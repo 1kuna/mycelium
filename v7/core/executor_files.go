@@ -94,17 +94,30 @@ func currentGeneration(v *paged.View, sha string) (uint64, error) {
 	return generation, err
 }
 
+// Capture this token before checking bytes. A failed sweep changes
+// the token without changing the physical generation or its location.
+func reuseGeneration(v *paged.View, sha string) (uint64, error) {
+	var revision uint64
+	err := readJSON(v, fileKey(reuseRevision, sha), &revision)
+	if errors.Is(err, paged.ErrMissing) {
+		return currentGeneration(v, sha)
+	}
+	return revision, err
+}
+
 // The location describes exactly one incarnation. Retain a tombstone
 // after removal so a delayed stat of a seed (generation zero) cannot renew it.
 func replaceGeneration(b *paged.Batch, sha string, generation uint64) error {
-	key := fileKey(fileLocation, sha)
-	row, err := b.View().Seek(key)
-	if err != nil && err != io.EOF {
-		return err
-	}
-	if row.Key == key {
-		if err := b.Delete(key); err != nil {
+	for _, owner := range []uint64{fileLocation, reuseRevision} {
+		key := fileKey(owner, sha)
+		row, err := b.View().Seek(key)
+		if err != nil && err != io.EOF {
 			return err
+		}
+		if row.Key == key {
+			if err := b.Delete(key); err != nil {
+				return err
+			}
 		}
 	}
 	return putJSON(b, fileKey(fileVersion, sha), generation)
@@ -128,10 +141,6 @@ func (a *adminCommand) applyFile(t *store.PagedTx, f command.Facts) (bool, error
 	r := a.value.(fileInput)
 	sha := r.Ref.SHA256
 	key := fileKey(uploadSession, sha)
-	generation, err := currentGeneration(v, sha)
-	if err != nil {
-		return false, err
-	}
 	switch a.op {
 	case command.ProjectWheel:
 		if f.UploadedBytes != uint64(r.Ref.SizeBytes) {
@@ -151,6 +160,10 @@ func (a *adminCommand) applyFile(t *store.PagedTx, f command.Facts) (bool, error
 	case command.Preflight:
 		return false, command.ErrFormat // a successful check has no queue write
 	case command.MoveFile:
+		generation, err := currentGeneration(v, sha)
+		if err != nil {
+			return false, err
+		}
 		if generation != a.event.Revision || a.event.Success != 1 {
 			return false, command.ErrConflict
 		}
@@ -163,6 +176,10 @@ func (a *adminCommand) applyFile(t *store.PagedTx, f command.Facts) (bool, error
 		}
 		return true, putJSON(b, fileKey(fileLocation, sha), a.event)
 	case command.RenewBlob, command.RenewResume:
+		generation, err := reuseGeneration(v, sha)
+		if err != nil {
+			return false, err
+		}
 		if f.Callback != command.FileReused || generation != f.Generation || generation == removedGeneration || f.UploadedBytes > math.MaxInt64 {
 			return false, command.ErrConflict
 		}
