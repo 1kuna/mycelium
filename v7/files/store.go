@@ -33,6 +33,7 @@ import (
 type Store struct {
 	root       string
 	cold       *ColdTier
+	trial      *StorageTrial // disposable dev inventory only
 	placements [256]sync.Mutex
 	states     [256]sync.Mutex // state-file commits and reads, never upload bodies
 	unsynced   sync.Map        // hot names whose directory sync reported an error
@@ -52,6 +53,8 @@ type Store struct {
 
 // StoreOption configures OpenStore.
 type StoreOption func(*Store)
+
+func WithStorageTrial(t *StorageTrial) StoreOption { return func(s *Store) { s.trial = t } }
 
 // OnStored records durable bytes before the upload is acknowledged. It
 // runs outside store locks so the queue can update its file index.
@@ -166,6 +169,19 @@ func (s *Store) openLocal(sha string, size int64) (*os.File, os.FileInfo, bool, 
 	lock := s.placement(sha)
 	lock.Lock()
 	defer lock.Unlock()
+	if s.trial != nil {
+		f, err := s.trial.open(sha)
+		if err != nil || f == nil {
+			gone, statErr := exists(s.gonePath(sha))
+			return nil, nil, gone, errors.Join(err, statErr)
+		}
+		info, err := f.Stat()
+		if err != nil || size >= 0 && info.Size() != size {
+			f.Close()
+			return nil, nil, false, err
+		}
+		return f, info, false, nil
+	}
 	f, info, gone, err := openBlob(s.root, sha, size)
 	if f != nil {
 		if err := s.syncHotName(s.blobPath(sha)); err != nil {
@@ -288,6 +304,9 @@ func (s *Store) expireLocal(ref contract.FileRef) error {
 	if err := writeAtomic(s.gonePath(ref.SHA256), nil); err != nil {
 		return err
 	}
+	if s.trial != nil {
+		s.trial.forget(ref.SHA256)
+	}
 	if err := unlink(s.blobPath(ref.SHA256)); err != nil {
 		return err
 	}
@@ -320,6 +339,12 @@ func (s *Store) placeLocked(ref contract.FileRef, path string) error {
 	lock := s.placement(sha)
 	lock.Lock()
 	defer lock.Unlock()
+	if s.trial != nil {
+		if err := s.trial.publish(sha, path, ref); err != nil {
+			return err
+		}
+		return errors.Join(unlink(s.gonePath(sha)), unlink(path))
+	}
 	f, _, _, err := openBlob(s.root, sha, ref.SizeBytes)
 	if f != nil {
 		f.Close()
@@ -538,6 +563,9 @@ func (s *Store) uploads() ([]uploadState, error) {
 }
 
 func (s *Store) clearUpload(sha string) {
+	if s.trial != nil {
+		s.trial.forget("prefix/" + sha)
+	}
 	os.Remove(s.statePath(sha))
 	os.Remove(s.uploadPath(sha))
 }
@@ -625,6 +653,13 @@ func (s *Store) appendUpload(st uploadState, body io.Reader) (uploadState, error
 		sum, _ := h.(encoding.BinaryMarshaler).MarshalBinary()
 		next := st
 		next.Offset, next.Sum = offset, sum
+		// A lost final PATCH reply can expose even the complete offset
+		// through HEAD before finishUpload publishes the blob.
+		if s.trial != nil && offset > st.Offset {
+			if err := s.trial.publish("prefix/"+st.SHA256, s.uploadPath(st.SHA256), prefixRef(h.Sum(nil), offset)); err != nil {
+				return err
+			}
+		}
 		if err := s.writeUpload(next); err != nil {
 			return err
 		}
@@ -693,7 +728,9 @@ func (s *Store) expireUploads(before time.Time) {
 		}
 		path := s.statePath(st.SHA256)
 		if info, err := os.Stat(path); err == nil && info.ModTime().Before(before) {
-			_ = removeUpload(os.Remove, s.uploadPath(st.SHA256))
+			if err := removeUpload(os.Remove, s.uploadPath(st.SHA256)); err == nil && s.trial != nil {
+				s.trial.forget("prefix/" + st.SHA256)
+			}
 		}
 		release()
 	}

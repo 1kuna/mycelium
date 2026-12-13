@@ -57,6 +57,7 @@ type Inventory struct {
 	Sandbox     []string        `json:"sandbox,omitempty"`     // bwrap | landlock | seatbelt
 	Containment string          `json:"containment"`           // cgroup-v2 | none
 	Role        string          `json:"role,omitempty"`        // installed role: node | services | interactive (MY-45, MY-62)
+	StorageRole string          `json:"storage_role,omitempty"`
 	SliceGB     float64         `json:"slice_gb,omitempty"`    // interactive: the RAM it lends at most
 	SliceCores  float64         `json:"slice_cores,omitempty"` // interactive: the CPU cores it lends at most
 
@@ -67,6 +68,14 @@ type Inventory struct {
 
 	DarwinJobSlots      int                 `json:"darwin_job_slots,omitempty"` // provisioned plain-job accounts
 	DarwinJobRetirement DarwinJobRetirement `json:"darwin_job_retirement,omitzero"`
+}
+
+const NoRetainedData = "no-retained-data"
+
+// RetainsData is the storage discovery fence for both bases and fleet
+// caches. A live shared profile is independent of the installed role.
+func (inv Inventory) RetainsData(interactiveReserveGB uint64) bool {
+	return inv.StorageRole == "" && inv.Role != "interactive" && interactiveReserveGB == 0
 }
 
 const DarwinRepairInterval = time.Hour

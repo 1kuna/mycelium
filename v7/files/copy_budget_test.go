@@ -107,3 +107,45 @@ func TestColdTierPauseStopsPreparingCopy(t *testing.T) {
 	runCold(t, c, 1)
 	assertHot(t, s, ref, false)
 }
+
+func TestStorageOffCancelsPacedWrite(t *testing.T) {
+	trial, err := NewStorageTrial(t.TempDir(), "three", []string{"a", "b", "c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer trial.Close()
+	clock := copyWaitClock{contract.NewFakeClock(time.Unix(0, 0)), make(chan struct{}, 1)}
+	trial.budget = NewNASCopyBudget(1000, clock)
+	store, err := OpenStore(t.TempDir(), 0, WithStorageTrial(trial))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := strings.Repeat("payload", 10)
+	ref := refOf([]byte(body))
+	done := make(chan error, 1)
+	go func() { done <- store.Put(t.Context(), bytesReader(body), ref) }()
+	select {
+	case <-clock.waiting:
+	case <-time.After(3 * time.Second):
+		t.Fatal("writer never reached the paced second read")
+	}
+	if err := trial.SetOnline("a", false); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("accepted a fenced write")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Off did not cancel the waiting copy")
+	}
+	if ok, err := store.Stat(t.Context(), ref); ok || err != nil {
+		t.Fatalf("unpublished bytes visible: %v %v", ok, err)
+	}
+	trial.budget = NewNASCopyBudget(1000, advancingCopyClock{clock.FakeClock})
+	if err := store.Put(t.Context(), bytesReader(body), ref); err != nil {
+		t.Fatal(err)
+	}
+	readBlob(t, store, ref, body)
+}

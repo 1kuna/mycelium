@@ -185,6 +185,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	} else {
 		f.Float64Var(&n.ReserveGB, "reserve-host-memory-gb", 0, "host RAM the owner keeps for itself")
 		f.StringVar(&n.Role, "role", "node", "node, services, or interactive (a shared host that lends a slice, MY-45, MY-62)")
+		f.StringVar(&n.StorageRole, "storage-role", "", "storage discovery: no-retained-data excludes bases and fleet caches")
 		f.Float64Var(&n.SliceGB, "slice-gb", 0, "interactive host: the RAM slice it lends")
 		f.Float64Var(&n.SliceCores, "slice-cores", 0, "interactive host: the CPU cores it lends")
 		f.StringVar(&n.Slice, "cgroup-slice", "", "Linux: the worker's delegated cgroup v2 slice")
@@ -210,6 +211,9 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		}
 	}
 	prev.carry(&n, func(name string) bool { return isSet(f, name) })
+	if n.StorageRole != "" && n.StorageRole != contract.NoRetainedData {
+		return errors.New("storage-role must be no-retained-data or empty for automatic discovery")
+	}
 	token, pin := prev.authority()
 	token = cmpOr(os.Getenv(contract.EnvToken), token)
 	if token == "" {
@@ -305,6 +309,7 @@ type previous struct {
 	ReserveGB     float64  `json:"reserve_gb"`       // v7
 	ReserveHostGB float64  `json:"reserve_host_memory_gb"`
 	Role          string   `json:"role"` // v7: node|services|interactive; r6.77: the install role
+	StorageRole   string   `json:"storage_role"`
 	SliceGB       float64  `json:"slice_gb"`
 	SliceCores    float64  `json:"slice_cores"`
 	Slice         string   `json:"slice"` // v7: the delegated cgroup; r6.77: a systemd Slice=, not carried
@@ -348,6 +353,7 @@ func (p previous) carry(n *contract.NodeConfig, set func(string) bool) {
 		keepList("native-exec-root", &n.ExecRoots, append(p.ExecRoots, p.ExecuteRoots...))
 		if !p.legacy {
 			keep("role", &n.Role, p.Role)
+			keep("storage-role", &n.StorageRole, p.StorageRole)
 			keepGB("slice-gb", &n.SliceGB, p.SliceGB)
 			keepGB("slice-cores", &n.SliceCores, p.SliceCores)
 			keep("cgroup-slice", &n.Slice, p.Slice)

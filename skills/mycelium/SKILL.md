@@ -30,6 +30,10 @@ Smoke runs a plain entry offline with its frozen lock. For cached dependencies, 
 
 In a fresh project, create the adapter with `myce init --entry report --output report.json -- python scripts/report.py`. By default it runs committed `HEAD`. Commit the source and lock, ignore `.mycelium/receipts/` and the results directory, and write declared outputs inside the job folder. Test locally with `myce dev -- sh`.
 
+Rehearse storage with `myce dev --workers 3 --storage three -- sh`. Use `single` with one worker or `nas` or `part-time` with five. Domains are simulated on temporary local disk. **One copy · no failover** means losing that base loses access to the files.
+
+Storage discovery excludes interactive workers and hosts with a shared profile from bases and fleet caches. Operators can select the same role on any worker with `myce install worker --storage-role no-retained-data`. This release applies the role to discovery only. Attempt cleanup and disk admission follow the existing worker policy.
+
 Submit independent `pieces` together and chain dependent stages with `after`. Reserve `--class interactive` for live services. [Examples](references/quickstart.md) · [Inputs, keys, environments, isolation and pieces](references/submit.md) · [Classes](references/waiting.md#classes-and-preemption)
 
 For a shared chat model, run a [project HTTPS gateway](https://github.com/1kuna/mycelium/blob/main/docs/services.md#chat-gateway) with `python -m mycelium.serving`. Select its model in an OpenAI client. To prewarm capacity, send `PUT /v1/replicas` with the model and either `agents` or `replicas`. On HTTP 409 read `error.available` and `error.message` before requesting less.

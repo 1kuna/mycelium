@@ -1,12 +1,37 @@
 package localfs
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"golang.org/x/sys/windows"
 )
+
+// CheckDataDrive applies the same fixed-drive and permission requirements
+// to personal worker data and offered storage.
+func CheckDataDrive(path string) error {
+	root, err := volumeRoot(path)
+	if err != nil {
+		return err
+	}
+	name, err := windows.UTF16PtrFromString(root)
+	if err != nil {
+		return err
+	}
+	if windows.GetDriveType(name) != windows.DRIVE_FIXED {
+		return errors.New("choose a fixed local data drive")
+	}
+	var fs [64]uint16
+	if err := windows.GetVolumeInformation(name, nil, 0, nil, nil, nil, &fs[0], uint32(len(fs))); err != nil {
+		return err
+	}
+	if windows.UTF16ToString(fs[:]) != "NTFS" {
+		return errors.New("choose an NTFS volume for WSL and native job permissions")
+	}
+	return nil
+}
 
 func Usage(path string) (free, total uint64, err error) {
 	name, err := windows.UTF16PtrFromString(path)

@@ -184,6 +184,30 @@ func TestDevRunsCommandAndFetchesVerifiedOutput(t *testing.T) {
 	if strings.Contains(out.String()+errOut.String(), "MYCE_TOKEN=") {
 		t.Fatal("the dev token was printed")
 	}
+	out.Reset()
+	errOut.Reset()
+	code = Session(t.Context(), []string{"--workers", "1", "--storage", "single", "--", "sh", "-ec", `
+mkdir input
+cat > adapter.yaml <<'YAML'
+project: example
+entries:
+  storage:
+    source: {directory: input}
+    run:
+      command: [sh, -c, "echo kept > r.txt"]
+    outputs: {r.txt: results}
+YAML
+myce run --adapter adapter.yaml --entry storage > receipt.json
+job=$(sed -n 's/.*"job_id":"\([^"]*\)".*/\1/p' receipt.json)
+myce status "$job" --json >/dev/null
+myce wait "$job" --timeout 30s
+myce result "$job" --out verified
+cat verified/r.txt
+`}, nil, &out, &errOut)
+	if code != 0 || !strings.Contains(out.String(), "Simulated storage domains · single") ||
+		!strings.Contains(out.String(), "kept\n") || strings.Count(errOut.String(), "One copy · no failover") < 3 {
+		t.Fatalf("single-copy run, status and fetch: exit %d\n%s\n%s", code, &out, &errOut)
+	}
 }
 
 // The command returns while both members are still holding a shared lock.

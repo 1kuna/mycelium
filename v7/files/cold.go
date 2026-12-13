@@ -87,25 +87,29 @@ func (c *ColdTier) openVolume() (*os.Root, error) {
 }
 
 func (c *ColdTier) checkVolume(root *os.Root) error {
+	return checkVolume(root, c.path, c.mount)
+}
+
+func checkVolume(root *os.Root, path, mountPath string) error {
 	opened, err := root.Stat(".")
 	if err != nil {
 		return err
 	}
-	if c.mount != "" {
-		parent, err := localfs.Device(filepath.Dir(c.mount))
+	if mountPath != "" {
+		parent, err := localfs.Device(filepath.Dir(mountPath))
 		if err != nil {
 			return err
 		}
-		mount, err := localfs.Device(c.mount)
+		mount, err := localfs.Device(mountPath)
 		if err != nil || mount == parent {
 			return unavailable()
 		}
-		dest, err := localfs.Device(c.path)
+		dest, err := localfs.Device(path)
 		if err != nil || dest != mount {
 			return unavailable()
 		}
 	}
-	current, err := os.Stat(c.path)
+	current, err := os.Stat(path)
 	if err != nil || !os.SameFile(opened, current) {
 		return unavailable()
 	}
