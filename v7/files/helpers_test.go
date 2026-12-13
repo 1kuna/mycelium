@@ -34,7 +34,11 @@ func newQueueSide(t *testing.T, opts ...StoreOption) *queueSide {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := b
+	return serveQueueSide(t, b)
+}
+
+func serveQueueSide(t *testing.T, s *Store) *queueSide {
+	t.Helper()
 	s.disk = roomy
 	h := s.Handler()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

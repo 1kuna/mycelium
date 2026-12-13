@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"maps"
 	"os"
@@ -379,4 +380,54 @@ func (t *StorageTrial) AdmitLearner(host string, trusted bool, reserve uint64, f
 	b.learner = true
 	t.invalidate()
 	return nil
+}
+
+// OpenStore routes a dev store through the disposable catalog.
+func (t *StorageTrial) OpenStore(root string, floor uint64, opts ...StoreOption) (*Store, error) {
+	s, err := OpenStore(root, floor, opts...)
+	if err == nil {
+		s.local = trialStorage{s, t}
+	}
+	return s, err
+}
+
+type trialStorage struct {
+	*Store
+	trial *StorageTrial
+}
+
+func (s trialStorage) openStored(sha string, size int64) (*os.File, os.FileInfo, bool, error) {
+	blob, err := s.trial.open(sha)
+	if err != nil || blob == nil {
+		gone, statErr := exists(s.gonePath(sha))
+		return nil, nil, gone, errors.Join(err, statErr)
+	}
+	return checkedBlob(blob.file, size)
+}
+
+func (s trialStorage) install(ref contract.FileRef, path string) error {
+	if err := s.trial.publish(ref.SHA256, path, ref, 0); err != nil {
+		return err
+	}
+	return errors.Join(unlink(s.gonePath(ref.SHA256)), unlink(path))
+}
+
+func (s trialStorage) removeStored(sha string) error {
+	s.trial.forget(sha)
+	return s.Store.removeStored(sha)
+}
+
+func (s trialStorage) savePrefix(next uploadState, previous int64, h hash.Hash) error {
+	if next.Offset > previous {
+		if err := s.trial.publish("prefix/"+next.SHA256, s.uploadPath(next.SHA256), prefixRef(h.Sum(nil), next.Offset), previous); err != nil {
+			return err
+		}
+	}
+	return s.writeUpload(next)
+}
+
+func (s trialStorage) clearUpload(sha string) {
+	if err := removeUpload(os.Remove, s.uploadPath(sha)); err == nil {
+		s.trial.forget("prefix/" + sha)
+	}
 }

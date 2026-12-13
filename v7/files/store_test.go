@@ -101,7 +101,11 @@ func TestStorageUploadPeakBytes(t *testing.T) {
 	}
 	defer trial.Close()
 	trial.budget = nil
-	q := newQueueSide(t, WithStorageTrial(trial))
+	store, err := trial.OpenStore(t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := serveQueueSide(t, store)
 	const chunk = 128 << 10
 	data := pattern(4 * chunk)
 	ref := refOf(data)
