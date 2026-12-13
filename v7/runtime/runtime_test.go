@@ -722,9 +722,11 @@ func TestAdoptRefusesReusedPID(t *testing.T) {
 	pid := unrelatedSession(t)
 	c := contract.Custody{Ref: s.Ref, Leader: pid, Birth: "previous", Group: "session:" + strconv.Itoa(pid), Dirs: s.Dirs}
 	r := New(Config{}).(*Runner)
-	if !r.Exited(c) {
-		t.Error("reused session counted as the old attempt")
-	}
+	// An unrelated fork or exit can leave a process unreadable during a
+	// Darwin scan. Exited needs a complete scan even after spotting reuse.
+	waitFor(t, "stale custody to clear while the replacement session is live", func() bool {
+		return r.Exited(c)
+	})
 	proc, err := r.Adopt(t.Context(), c, nil, 0)
 	if err != nil {
 		t.Fatal(err)

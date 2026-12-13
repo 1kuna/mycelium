@@ -2,10 +2,13 @@ package worker
 
 import (
 	"encoding/binary"
+	"os"
 	"path/filepath"
 	"testing"
 
 	"golang.org/x/sys/unix"
+
+	"mycelium/v7/contract"
 )
 
 // Observe the real rename and subsequent parent open. The localfs test
@@ -44,4 +47,27 @@ func TestReplicatedJournalPublication(t *testing.T) {
 		events = events[unix.SizeofInotifyEvent+event.Len:]
 	}
 	t.Fatal("journal publication skipped the parent after rename")
+}
+
+func TestReplicatedJournalSync(t *testing.T) {
+	h, api := replicatedWorker(t)
+	// The temporary file accepts writes but cannot be synced.
+	block := h.w.handoffPath() + ".tmp"
+	if err := os.Symlink(os.DevNull, block); err != nil {
+		t.Fatal(err)
+	}
+	h.cycle()
+	if len(api.checkins) != 0 {
+		t.Fatal("sent handoff without syncing the intent")
+	}
+	h.cycle()
+	h.expectBound(true)
+	if err := os.Symlink(os.DevNull, recordPath(h.root, ref1)+".tmp"); err != nil {
+		t.Fatal(err)
+	}
+	api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	if !h.phase(ref1, contract.PhaseRefused)() {
+		t.Fatal("allowed staging without syncing launch custody")
+	}
 }

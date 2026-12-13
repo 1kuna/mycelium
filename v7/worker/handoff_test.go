@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -864,32 +863,6 @@ func TestReplicatedHandoffIdentity(t *testing.T) {
 	}
 	if len(api.checkins) != 1 {
 		t.Fatal("sent inventory from a mismatched ledger")
-	}
-}
-
-func TestReplicatedJournalSync(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("Linux rejects fsync on the null device")
-	}
-	h, api := replicatedWorker(t)
-	// The temporary file accepts writes but cannot be synced.
-	block := h.w.handoffPath() + ".tmp"
-	if err := os.Symlink(os.DevNull, block); err != nil {
-		t.Fatal(err)
-	}
-	h.cycle()
-	if len(api.checkins) != 0 {
-		t.Fatal("sent handoff without syncing the intent")
-	}
-	h.cycle()
-	h.expectBound(true)
-	if err := os.Symlink(os.DevNull, recordPath(h.root, ref1)+".tmp"); err != nil {
-		t.Fatal(err)
-	}
-	api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
-	h.cycle()
-	if !h.phase(ref1, contract.PhaseRefused)() {
-		t.Fatal("allowed staging without syncing launch custody")
 	}
 }
 

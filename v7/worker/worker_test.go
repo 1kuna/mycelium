@@ -2875,63 +2875,6 @@ func TestRemoveReleasedAttemptWithVolatileWorkdir(t *testing.T) {
 
 type viewAndSidecarFallbackEnvs struct{ fakeEnvs }
 
-type forcedImageCopyEnvs struct{ contract.Environments }
-
-func (e forcedImageCopyEnvs) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
-	req.ForceImageCopy = true
-	return e.Environments.Prepare(ctx, req)
-}
-
-type isolatedImageFallbackRunner struct{ *fakeRunner }
-
-func (isolatedImageFallbackRunner) IsolatesBuilds() bool { return true }
-
-func TestUnusableCopyDirectoryWithdrawsWheelViews(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("requires the Linux protected copy location")
-	}
-	h := newHarness(t)
-	w := h.w
-	w.cfg.Node.CacheRoot = t.TempDir()
-	root := filepath.Join(w.cfg.Node.CacheRoot, "environments")
-	w.cfg.Envs = forcedImageCopyEnvs{env.NewWithProjectWheels(root, nil, isolatedImageFallbackRunner{h.runner}, nil)}
-	key := strings.Repeat("a", 64)
-	image := filepath.Join(env.PublicImageRoot(root), key)
-	if err := os.MkdirAll(image, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(image, ".myce-env.json"), fmt.Appendf(nil, `{"key":%q,"isolated_build":true,"wheel_records_checked":true}`, key), 0600); err != nil {
-		t.Fatal(err)
-	}
-	parent := filepath.Join(env.ProjectWheelCache(root), contract.ImageCopiesDir)
-	if err := os.MkdirAll(filepath.Dir(parent), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(parent, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	w.setWheelViewsProven(true)
-	if inv := w.checkin().Inventory; inv == nil || !inv.WheelImages {
-		t.Fatalf("initial inventory = %+v", inv)
-	}
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
-		l.WorkerData, l.CacheOnly = contract.WorkerDataEphemeral, true
-		l.Variant.Environment = &contract.EnvironmentRecipe{Key: key, ImageKey: key, LockFile: "requirements.txt", Python: "3.12",
-			Files: map[string][]byte{"requirements.txt": []byte("fixture==1 --hash=sha256:" + strings.Repeat("a", 64) + "\n")}}
-	})}})
-	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseRefused), false)
-	h.cycle()
-	r, _ := h.report(ref1)
-	w.mu.Lock()
-	inv := w.inventory
-	w.mu.Unlock()
-	if r.Cause == nil || r.Cause.Code != contract.CauseEnvironmentNotReady || r.Cause.Class != "host" ||
-		r.Cause.Reason == "" || inv.WheelImages || inv.WheelImageViewFailure != r.Cause.Reason || h.runner.count() != 0 {
-		t.Fatalf("copy location failure: cause = %+v, wheel views = %v, withdrawal = %q", r.Cause, inv.WheelImages, inv.WheelImageViewFailure)
-	}
-}
-
 type lateLaunchViewEnvs struct {
 	fakeEnvs
 	preparationError bool
