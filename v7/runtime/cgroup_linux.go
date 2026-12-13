@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -86,18 +87,15 @@ var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]`)
 // On a bandwidth-limited worker, reserve one share for running jobs.
 // Installers occupy setup permits. The worker stages inputs for the other
 // permits in a single leaf. Leave uncapped devices and IOPS policies alone.
-func setupBandwidth(slice string, permits int) ([]string, error) {
+func bandwidth(slice string) ([]byte, error) {
 	data, err := os.ReadFile(filepath.Join(slice, "io.max"))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	if permits < 0 {
-		return nil, fmt.Errorf("invalid setup permits %d", permits)
-	}
-	shares := uint64(contract.SetupLimit(permits)) + 1
+	return data, err
+}
+
+func rates(data []byte, shares uint64) ([]string, error) {
 	var limits []string
 	for _, line := range strings.Split(string(data), "\n") {
 		fields := strings.Fields(line)
@@ -120,8 +118,17 @@ func setupBandwidth(slice string, permits int) ([]string, error) {
 			limits = append(limits, strings.Join(limit, " "))
 		}
 	}
-	if len(limits) == 0 {
-		return nil, nil
+	slices.Sort(limits)
+	return limits, nil
+}
+
+func setupBandwidth(slice string, budget []byte, permits int) ([]string, error) {
+	if permits < 0 {
+		return nil, fmt.Errorf("invalid setup permits %d", permits)
+	}
+	limits, err := rates(budget, uint64(contract.SetupLimit(permits))+1)
+	if err != nil || len(limits) == 0 {
+		return nil, err
 	}
 	if err := os.WriteFile(filepath.Join(slice, "cgroup.subtree_control"), []byte("+io"), 0); err != nil {
 		return nil, err
@@ -137,6 +144,51 @@ func setupBandwidth(slice string, permits int) ([]string, error) {
 		}
 	}
 	return limits, nil
+}
+
+// SetupBlocked verifies the installed controls before new bulk work. An
+// existing tree keeps its cgroup and can still save, exit and clean up.
+func (r *Runner) SetupBlocked() bool {
+	if r.cfg.Slice == "" {
+		return false
+	}
+	if r.init() != nil {
+		return true
+	}
+	return r.host.(linuxHost).setupBlocked()
+}
+
+func (h linuxHost) setupBlocked() bool {
+	if len(h.setupIO) == 0 {
+		return false
+	}
+	self, err := ownCgroup()
+	if err != nil || self != filepath.Join(h.slice, "worker") {
+		return true
+	}
+	return !h.setupIntact(self)
+}
+
+func (h linuxHost) setupIntact(leaf string) bool {
+	parent, err := bandwidth(h.slice)
+	if err != nil || !slices.Equal(parent, h.budget) {
+		return false
+	}
+	data, err := bandwidth(leaf)
+	if err != nil {
+		return false
+	}
+	actual, err := rates(data, 1)
+	if err != nil || !slices.Equal(actual, h.setupIO) {
+		return false
+	}
+	for path, before := range h.roots {
+		now, err := os.Stat(path)
+		if err != nil || !os.SameFile(before, now) {
+			return false
+		}
+	}
+	return true
 }
 
 func (g *cgroupGroup) limitBandwidth(limits []string) error {

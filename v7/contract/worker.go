@@ -229,6 +229,10 @@ func SetupLimit(configured int) int {
 	return configured
 }
 
+// SetupSuspended closes new admissions on a worker with lost I/O controls.
+// Zero is reserved for older workers reporting the default permit count.
+const SetupSuspended = -1
+
 const CauseSetupBusy = "setup_busy"
 
 type AttemptReport struct {

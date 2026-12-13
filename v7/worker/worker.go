@@ -1236,7 +1236,16 @@ func (w *worker) wheelImagesReadyLocked() bool {
 	return true
 }
 
+func (w *worker) setupBlocked() bool {
+	guard, ok := w.cfg.Runner.(interface{ SetupBlocked() bool })
+	return ok && guard.SetupBlocked()
+}
+
 func (w *worker) checkin() contract.Checkin {
+	permits := w.cfg.Node.SetupPermits
+	if w.setupBlocked() {
+		permits = contract.SetupSuspended
+	}
 	w.mu.Lock()
 	inv, retain, pairedDisk := w.inventory, !w.noRetainedData, w.sample.HasVolumeLedger()
 	w.mu.Unlock()
@@ -1294,7 +1303,7 @@ func (w *worker) checkin() contract.Checkin {
 		Version:            w.cfg.Version,
 		Sample:             w.sample,
 		Ready:              ready,
-		SetupPermits:       w.cfg.Node.SetupPermits,
+		SetupPermits:       permits,
 		Prewarm:            retain,
 		PrewarmReceipts:    true,
 		SupportsSharedHost: true,

@@ -467,8 +467,12 @@ The worker leaf (including input staging) and each environment builder
 get that ceiling. Running commands can use the entire service budget
 when setup is idle. Check `worker/io.max` and `attempt-env-*/io.max`
 under the service cgroup. Changes to the parent take effect immediately,
-but the worker reads the shares at startup. Recheck them after the next
-drained restart. Uncapped services need no I/O controller.
+and a change to either budget suspends new starts and builds on a
+capped worker. The worker checks its cgroup membership, service and
+staging bandwidth, and the identity of its state, cache and environment
+directories at check-in and before launch. Restore the original controls
+to resume. For a new layout or budget, repeat the loaded trial and
+restart the drained worker to pick up the qualified values. Uncapped services need no I/O controller.
 
 With new grants held, identify the block device that services SQLite and
 any competing hot store, attempt workspace or cache. Confirm the kernel

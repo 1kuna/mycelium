@@ -386,7 +386,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	w.mu.Lock()
 	admitted := w.attempts[a.ref] == a && a.phase == contract.PhaseStaging && w.setupFreeLocked() >= 0
 	w.mu.Unlock()
-	if !admitted {
+	if !admitted || w.setupBlocked() {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: contract.CauseSetupBusy}, nil)
 	}
 	devices, cause := w.devicesFor(a)
@@ -470,6 +470,9 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, staging time.Duration, wd string, devices []contract.Device, fallbackReason string) (*contract.AttemptResult, error) {
 	if res, stopped := w.interrupted(a); stopped {
 		return res, nil
+	}
+	if w.setupBlocked() {
+		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: contract.CauseSetupBusy}, nil), nil
 	}
 	l := &a.launch
 	// One environment for the attempt's command and for the check that gates
