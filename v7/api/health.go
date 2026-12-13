@@ -55,6 +55,63 @@ func (m *machineCapacity) miss(cause, job string) {
 	m.misses[cause][job] = true
 }
 
+func readyProgress(v contract.View, out *contract.HealthReport) {
+	// Only exact attempts count. A retried holder may have finished a
+	// different attempt since the opening was recorded.
+	charged := map[contract.AttemptRef]bool{}
+	finished := map[contract.AttemptRef]*time.Time{}
+	if len(v.Plan.Openings) > 0 {
+		for _, m := range v.Machines {
+			for _, a := range m.Running {
+				charged[a.Ref] = true
+			}
+		}
+		for _, j := range v.Jobs {
+			if j.FinishedAt != nil {
+				finished[contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}] = j.FinishedAt
+			}
+		}
+	}
+	for _, j := range v.Jobs {
+		if j.State != contract.StateQueued || j.FanOut != nil {
+			continue
+		}
+		if out.Project != "" && j.Spec.Project != out.Project {
+			continue
+		}
+		if j.Dependency != nil && j.Dependency.State != "ready" || j.Spec.After != nil && j.Dependency == nil {
+			continue
+		}
+		since := cmp.Or(j.WaitingSince, j.Queued)
+		o := v.Plan.Openings[j.ID]
+		if since.After(v.Plan.At) {
+			o = nil
+		}
+		if o != nil && o.Since.Before(since) {
+			since = o.Since
+		}
+		old := out.OldestReady
+		if !since.IsZero() && (old == nil || since.Before(old.Since) || since.Equal(old.Since) && j.ID < old.ID) {
+			out.OldestReady = &contract.ReadyWait{ID: j.ID, Since: since}
+		}
+		if o != nil {
+			row := contract.OpeningProgress{ID: j.ID, Since: o.Since, Generation: o.Generation, Holders: len(o.Releases)}
+			for _, ref := range o.Releases {
+				if charged[ref] {
+					row.StillCharged++
+				}
+				if at := finished[ref]; at != nil && !at.Before(o.Since) && (row.LastFinish == nil || at.After(*row.LastFinish)) {
+					row.LastFinish = at
+				}
+			}
+			out.Openings = append(out.Openings, row)
+		}
+	}
+	slices.SortFunc(out.Openings, func(a, b contract.OpeningProgress) int {
+		return cmp.Or(a.Since.Compare(b.Since), strings.Compare(a.ID, b.ID))
+	})
+}
+
 func healthOf(v contract.View, project string) contract.HealthReport {
 	out := contract.HealthReport{From: v.At.Add(-contract.CapacityWindow), Now: v.At, Project: project, Machines: []contract.MachineHealth{}}
 	machines := map[string]*machineCapacity{}
@@ -118,6 +175,7 @@ func healthOf(v contract.View, project string) contract.HealthReport {
 	}
 	waiting := map[string]bool{}
 	fresh := map[string]bool{}
+	readyProgress(v, &out)
 	for _, j := range v.Jobs {
 		waiting[j.ID] = j.State == contract.StateQueued
 		if !j.State.Terminal() && (project == "" || j.Spec.Project == project) && (j.Hold != nil || len(j.PieceHolds) > 0) {
