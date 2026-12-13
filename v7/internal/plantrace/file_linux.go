@@ -9,15 +9,16 @@ import (
 )
 
 // Open creates exactly one recording, even across a service restart.
-// Pin the parent through verification and creation. Never spill to disk
-// if a memory filesystem is missing.
+// Pin the parent through verification and creation. Require tmpfs. Its pages may be swapped by the OS.
 func Open(path string) (*os.File, error) {
-	dir, err := os.Open(filepath.Dir(path))
+	fd, err := unix.Openat2(unix.AT_FDCWD, filepath.Dir(path), &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_SYMLINKS,
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer dir.Close()
-	fd := int(dir.Fd())
+	defer unix.Close(fd)
 	var fs unix.Statfs_t
 	if err := unix.Fstatfs(fd, &fs); err != nil {
 		return nil, err

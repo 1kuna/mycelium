@@ -22,6 +22,13 @@ func TestPrivateDestination(t *testing.T) {
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(dir, alias); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(filepath.Join(alias, "capture")); err == nil {
+		t.Fatal("accepted symlinked directory")
+	}
 	f, err := Open(path)
 	if err != nil {
 		t.Fatal(err)

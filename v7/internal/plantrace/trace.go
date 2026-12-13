@@ -23,6 +23,14 @@ type Event struct {
 	At       time.Time
 	Plan     *Decision
 	Contact  *Contact
+	Complete *Completion
+}
+
+// Completion is emitted only after the writer drains a closed interval.
+// A failed or full destination cannot produce a valid final frame.
+type Completion struct {
+	Events  uint64
+	Dropped uint64
 }
 
 type Decision struct {
@@ -54,10 +62,10 @@ type Phase struct {
 // Recorder has a single producer under the queue lock. Missing sequences
 // invalidate a replay interval. A slow or failed writer cannot delay admission.
 type Recorder struct {
-	events   chan Event
-	sequence uint64
-	mu       sync.Mutex
-	closed   bool
+	events chan Event
+	totals Completion
+	mu     sync.Mutex
+	closed bool
 }
 
 func New() *Recorder { return &Recorder{events: make(chan Event, 4)} }
@@ -70,11 +78,17 @@ func (r *Recorder) Record(e Event) {
 	if r.closed {
 		return
 	}
-	r.sequence++
-	e.Sequence = r.sequence
+	r.totals.Events++
+	e.Sequence = r.totals.Events
 	select {
 	case r.events <- e:
 	default:
+		r.totals.Dropped++
+	}
+	// Finish a bounded interval without requiring a queue restart.
+	if r.totals.Events == 4096 {
+		r.closed = true
+		close(r.events)
 	}
 }
 
@@ -121,27 +135,34 @@ func (r *Recorder) Write(w io.Writer, limit int) error {
 			d.project()
 			e.Plan = &d
 		}
-		var frame bytes.Buffer
-		z, err := gzip.NewWriterLevel(&frame, gzip.BestSpeed)
-		if err != nil {
+		if err := writeFrame(w, e, &limit); err != nil {
 			return err
 		}
-		if err := gob.NewEncoder(z).Encode(e); err != nil {
-			return err
-		}
-		if err := z.Close(); err != nil {
-			return err
-		}
-		if frame.Len()+4 > limit {
-			return io.ErrShortWrite
-		}
-		limit -= frame.Len() + 4
-		if err := binary.Write(w, binary.BigEndian, uint32(frame.Len())); err != nil {
-			return err
-		}
-		if _, err := frame.WriteTo(w); err != nil {
-			return err
-		}
+	}
+	return writeFrame(w, Event{Sequence: r.totals.Events + 1, Complete: &r.totals}, &limit)
+}
+
+func writeFrame(w io.Writer, e Event, limit *int) error {
+	var frame bytes.Buffer
+	z, err := gzip.NewWriterLevel(&frame, gzip.BestSpeed)
+	if err != nil {
+		return err
+	}
+	if err := gob.NewEncoder(z).Encode(e); err != nil {
+		return err
+	}
+	if err := z.Close(); err != nil {
+		return err
+	}
+	if frame.Len()+4 > *limit {
+		return io.ErrShortWrite
+	}
+	*limit -= frame.Len() + 4
+	if err := binary.Write(w, binary.BigEndian, uint32(frame.Len())); err != nil {
+		return err
+	}
+	if _, err := frame.WriteTo(w); err != nil {
+		return err
 	}
 	return nil
 }

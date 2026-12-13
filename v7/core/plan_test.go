@@ -234,6 +234,12 @@ func TestRecordedPlannerDecision(t *testing.T) {
 	r.Close()
 	var buf bytes.Buffer
 	must(t, r.Write(&buf, plantrace.MaxBytes))
+	recording := buf.Bytes()
+	baseline, err := plantrace.Verify(bytes.NewReader(recording))
+	must(t, err)
+	if baseline.Started != 1 {
+		t.Fatal("missing confirmed start")
+	}
 	read := func(seq uint64) plantrace.Event {
 		t.Helper()
 		ev, err := plantrace.Read(&buf)
@@ -247,6 +253,40 @@ func TestRecordedPlannerDecision(t *testing.T) {
 	p := read(2).Plan
 	offered := read(3).Contact
 	report := read(4).Contact
+	if _, err := plantrace.Verify(bytes.NewReader(recording[:len(recording)-buf.Len()])); err == nil {
+		t.Fatal("accepted a complete start chain without a completion frame")
+	}
+	bad := func(name string, limit int, events ...plantrace.Event) {
+		t.Helper()
+		recorder := plantrace.New()
+		for _, ev := range events {
+			recorder.Record(ev)
+		}
+		recorder.Close()
+		var data bytes.Buffer
+		err := recorder.Write(&data, limit)
+		if limit == plantrace.MaxBytes {
+			must(t, err)
+		} else if err == nil {
+			t.Fatal("expected cap exhaustion")
+		}
+		if _, err := plantrace.Verify(&data); err == nil {
+			t.Fatalf("accepted %s", name)
+		}
+	}
+	grant := plantrace.Event{Plan: p}
+	offer := plantrace.Event{Contact: offered}
+	ack := plantrace.Event{Contact: report}
+	unrelated := *offered
+	unrelated.Starts = []contract.AttemptRef{{Job: d.Ref.Job, Attempt: d.Ref.Attempt + 1}}
+	bad("unrelated offer", plantrace.MaxBytes, grant, plantrace.Event{Contact: &unrelated}, ack)
+	wrong := *report
+	wrong.Machine.ID = "other"
+	bad("wrong worker", plantrace.MaxBytes, grant, offer, plantrace.Event{Contact: &wrong})
+	bad("report before delivery", plantrace.MaxBytes, grant, ack, offer)
+	bad("missing confirmation", plantrace.MaxBytes, grant, offer)
+	bad("trailing drop", plantrace.MaxBytes, grant, offer, ack, ack, ack)
+	bad("exhausted cap", 1, grant, offer, ack)
 	if !reflect.DeepEqual(first.Machine.Sample, p.Input.Machines[0].Sample) || len(p.Grants) != 1 || p.Grants[0] != d.Ref || !reflect.DeepEqual(offered.Starts, p.Grants) || report.Reports[0].Ref != d.Ref || !report.Reports[0].Started {
 		t.Fatal("check-in, grant, offer and start did not join")
 	}
