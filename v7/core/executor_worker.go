@@ -947,7 +947,7 @@ func (s *custodyStep) decide() error {
 		if report.Retry || s.f.Clock-s.f.Arrival > int64(busyPeriod) {
 			report.Sample.MemoryStale = true
 		}
-		small := report
+		small := q.diskReport(report)
 		report = s.req.custodyBase.report
 		if s.req.custodyBase.stagingRoot != nil {
 			report.BuildStaging = s.sizes
@@ -955,7 +955,7 @@ func (s *custodyStep) decide() error {
 				report.BuildStaging = map[string]uint64{}
 			}
 		}
-		report.Sample.MemoryStale = small.Sample.MemoryStale
+		report.Sample = small.Sample
 		if report.Incomplete && m == nil {
 			report.Inventory = &contract.Inventory{}
 		}
