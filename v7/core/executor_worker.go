@@ -1084,7 +1084,14 @@ func (s *custodyStep) decide() error {
 	}
 	if len(write.jobs) > 0 {
 		s.c.Phase = custodyIndex
-		s.Phase = jobIndex
+		// A start or running report needs the current grant for the
+		// ledger. Only cascades and settlements consult the family index.
+		s.Phase = jobAttempts
+		if len(s.pending) != 0 || slices.ContainsFunc(write.order, func(id string) bool {
+			return write.jobs[id].State.Terminal()
+		}) {
+			s.Phase = jobIndex
+		}
 	}
 	return s.changes(write, jobs, grants)
 }
