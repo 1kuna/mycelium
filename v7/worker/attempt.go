@@ -64,10 +64,12 @@ type attempt struct {
 	reading         contract.AttemptReading
 	progress        *contract.ProgressReport
 	checkpoint      *contract.FileCheckpoint
-	settled         bool // the queue has the result
-	cleaning        bool // end has begun: nothing reads the attempt's files any more
-	letGo           bool // stale, slept or released while held: clean, then forget
-	keepReport      bool // report "released" until a check-in acknowledges it
+	cleanupSince    time.Time // private installer still owns this grant after cancellation
+	settled         bool      // the queue has the result
+	discard         bool      // the queue explicitly released a refused or abandoned grant
+	cleaning        bool      // end has begun: nothing reads the attempt's files any more
+	letGo           bool      // stale, slept or released while held: clean, then forget
+	keepReport      bool      // report "released" until a check-in acknowledges it
 	releaseOnce     sync.Once
 	recoveredHold   func() // environment hold while an unadopted tree may still exist
 }
@@ -132,6 +134,11 @@ func (a *attempt) live() bool {
 // startLocked takes a start directive. The custody record is written before
 // anything else so a crash at any later point leaves something to clean.
 func (w *worker) startLocked(l contract.Launch) {
+	if l.NoRetainedData || w.noRetainedData || !w.inventory.RetainsData(l.InteractiveReserveGB) {
+		l.NoRetainedData = true
+		l.WorkerData = contract.WorkerDataEphemeral
+		l.RetainEnvironment, l.CacheOnly = false, false
+	}
 	rec := record{Ref: l.Ref, Session: w.session, Launch: l, Granted: w.clock.Now(),
 		PrivateData: l.WorkerData == contract.WorkerDataEphemeral, JournalsQualification: true,
 		PrivateInstallerLogs: true, ShieldsWheelCache: w.shieldsWheelCache}
@@ -181,6 +188,10 @@ func (w *worker) life(a *attempt) {
 		}
 		res = w.settle(a, exit)
 	}
+	w.finishAttempt(a, res)
+}
+
+func (w *worker) finishAttempt(a *attempt, res *contract.AttemptResult) {
 	if res != nil {
 		if !w.retryCustody(a, func() error {
 			w.lockRecord(a)
@@ -244,6 +255,15 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contra
 			spec.Record = func(contract.Custody) error { return w.admitStart(a) }
 			return w.trackSupervisor(a, spec)
 		}
+	}
+	if a.launch.NoRetainedData {
+		req.AttemptOnly = true
+		act, err := w.cfg.Envs.Prepare(a.launchCtx, req)
+		var pending *env.BuildCleanupPending
+		if errors.As(err, &pending) {
+			w.waitPrivateInstaller(a, pending)
+		}
+		return act, err
 	}
 	req.ViewFailed = func(reason string) { w.withdrawWheelViews(a.launchCtx, reason) }
 	req.RecordReusedImageView = func(key string) error {
@@ -317,6 +337,29 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (contra
 	act, err := w.cfg.Envs.Prepare(a.launchCtx, req)
 	act.ViewReason = "the worker data policy uses an ordinary environment"
 	return act, err
+}
+
+// Keep the attempt and its reservation through a delayed installer stop.
+// Shutdown leaves the installer journal for the successor to settle.
+func (w *worker) waitPrivateInstaller(a *attempt, pending *env.BuildCleanupPending) {
+	w.mu.Lock()
+	a.cleanupSince = w.clock.Now()
+	w.mu.Unlock()
+	w.poke()
+	select {
+	case <-w.ctx.Done():
+		return
+	case <-pending.KillReturned:
+	}
+	select {
+	case <-w.ctx.Done():
+		return
+	case <-pending.Exited:
+	}
+	w.mu.Lock()
+	a.cleanupSince = time.Time{}
+	w.mu.Unlock()
+	w.poke()
 }
 
 // launch stages, prepares and starts the command. It returns a result only
@@ -449,7 +492,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		act, err = w.prepareEnvironment(a, req)
 		defer act.CloseViews()
 		shared := req.PrivateRoot == "" || act.View != nil || l.Variant.UsesIsolatedImages() || l.Variant.UsesWheelImages()
-		if act.ViewStartFailed || err == nil && shared {
+		if !l.NoRetainedData && (act.ViewStartFailed || err == nil && shared) {
 			a.envKeys = append(a.envKeys, act.SidecarKeys...)
 			a.envKeys = append(a.envKeys, act.Key)
 		}
@@ -728,6 +771,11 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	}
 	w.mu.Lock()
 	a.phase, a.cause = contract.PhaseRefused, cause
+	// Report the lost capability with the refusal so a replan cannot
+	// send this worker the same broken isolated build.
+	if cause.Code == contract.CauseIsolatedBuildUnavailable && a.launch.Variant.UsesIsolatedImages() {
+		w.withdrawIsolatedBuildsLocked(cause.Reason)
+	}
 	if cause.ReservationSuperseded() {
 		// A heartbeat can race the refresh. Keep proving custody, but
 		// do not let an in-flight probe masquerade as post-refusal.
@@ -744,7 +792,7 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 
 // A tree let go holds resources until it exits (an XPU tree drains cooperatively).
 func (a *attempt) holdsResources() bool {
-	return a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased && a.phase != contract.PhaseRefused && (!a.letGo || a.proc != nil)
+	return a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased && a.phase != contract.PhaseRefused && (!a.letGo || a.proc != nil || !a.cleanupSince.IsZero())
 }
 
 // A step has its own runtime identity, but spends its parent grant. Between
@@ -802,7 +850,7 @@ func (w *worker) admitStart(a *attempt) error {
 	}
 	lane, _ := w.inventory.Lane(a.launch.Variant.Target)
 	sample := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB)
-	if !plan.ReservationFits(sample, running, w.sharedBuildRAM(), lane.RAMPool) {
+	if !plan.ReservationFits(sample, running, lane.RAMPool) {
 		a.refusedSequence = w.sample.Sequence
 		return contract.ErrLaunchRAM
 	}
@@ -1321,6 +1369,9 @@ func (w *worker) end(a *attempt) {
 	noProcess := a.rec.Custody == nil
 	accepted := a.settled
 	keep := !accepted && (private || a.rec.Custody != nil) || !private && keepFiles(a.rec.Result)
+	if a.launch.NoRetainedData && a.discard {
+		keep = false
+	}
 	w.mu.Unlock()
 	defer w.cfg.Envs.Release(a.envKeys...)
 	if private && noProcess && !w.settlePrivateInstall(a) {
@@ -1333,7 +1384,7 @@ func (w *worker) end(a *attempt) {
 	if !w.retryCustody(a, func() error {
 		w.lockRecord(a)
 		defer w.mu.Unlock()
-		if a.dirs.Root == "" || !w.custodyProofs && w.cfg.Cluster == "" {
+		if a.dirs.Root == "" || !a.launch.NoRetainedData && !w.custodyProofs && w.cfg.Cluster == "" {
 			return nil
 		}
 		a.keepReport = true

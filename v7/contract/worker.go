@@ -47,7 +47,7 @@ type Checkin struct {
 	PublicEnvironments bool                              `json:"public_environments,omitempty"` // can retain read-only public environments for ephemeral jobs
 	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`        // active and failed builds by recipe key
 	PreparationLog     *PreparationLog                   `json:"preparation_log,omitempty"`     // private to the receipt's job logs, never a planner input
-	BuildStaging       map[string]uint64                 `json:"build_staging"`                 // isolated build sizes by needed key; absent on older workers
+	BuildStaging       map[string]uint64                 `json:"build_staging"`                 // build sizes by needed key; absent on older workers
 }
 
 // LegacyRelease identifies an exact historical grant and its original
@@ -153,15 +153,10 @@ type CheckinBinding struct {
 	Replayed bool   `json:"replayed,omitempty"`
 }
 
-// PreparationLimits bounds one background builder on a shared host.
-// GrantBytes is its share after the queue charges all live grants.
-type PreparationLimits struct {
-	ReserveBytes uint64 `json:"reserve_bytes"`
-	GrantBytes   uint64 `json:"grant_bytes"`
-}
-
 // CheckinReply carries directives. Directives are idempotent by Ref.
 type CheckinReply struct {
+	NoRetainedData bool `json:"no_retained_data,omitempty"` // effective host policy, including a live shared profile
+
 	Binding       *CheckinBinding   `json:"binding,omitempty"`
 	ReleaseAcks   []AttemptRef      `json:"release_acks,omitempty"`   // exact releases committed by the queue
 	CustodyProofs bool              `json:"custody_proofs,omitempty"` // supports LiveTree and release receipts
@@ -176,11 +171,10 @@ type CheckinReply struct {
 	DiskNeed      map[string]uint64 `json:"disk_need,omitempty"` // volume ID -> bytes wanted above the floor
 	Tools         []string          `json:"tools,omitempty"`     // every needs.tools name of live jobs; the worker reports checked and found names in inventory
 
-	PrepareLimits *PreparationLimits `json:"prepare_limits,omitempty"`
-	PrepareKey    string             `json:"prepare_key,omitempty"`  // this worker's next ranked environment build
-	PrepareID     string             `json:"prepare_id,omitempty"`   // durable request which the worker echoes
-	PrepareLogs   bool               `json:"prepare_logs,omitempty"` // a job on this receipt accepts logs
-	Recipe        *EnvironmentRecipe `json:"recipe,omitempty"`       // omitted when the worker already holds PrepareKey
+	PrepareKey  string             `json:"prepare_key,omitempty"`  // this worker's next ranked environment build
+	PrepareID   string             `json:"prepare_id,omitempty"`   // durable request which the worker echoes
+	PrepareLogs bool               `json:"prepare_logs,omitempty"` // a job on this receipt accepts logs
+	Recipe      *EnvironmentRecipe `json:"recipe,omitempty"`       // omitted when the worker already holds PrepareKey
 }
 
 // PreparationLog travels separately because EnvironmentPreparation also
@@ -195,6 +189,7 @@ type EnvironmentPreparation struct {
 	State          string         `json:"state"`
 	Detail         string         `json:"detail,omitempty"`
 	RetryAt        *time.Time     `json:"retry_at,omitempty"`
+	CleanupRAM     uint64         `json:"cleanup_ram,omitempty"`     // already charged to the attempt grant
 	CleanupElapsed time.Duration  `json:"cleanup_elapsed,omitempty"` // time waiting for installer stop and exit on the worker
 	BuildElapsed   *time.Duration `json:"build_elapsed,omitempty"`   // live build only, measured on the worker's clock
 	PrepareID      string         `json:"prepare_id,omitempty"`      // request that produced the reported build
@@ -339,14 +334,15 @@ const (
 )
 
 type Directive struct {
-	Ref            AttemptRef      `json:"ref"`
-	Action         DirectiveAction `json:"action"`
-	FallbackAction DirectiveAction `json:"fallback_action,omitempty"` // stop when Action is unsupported
-	Launch         *Launch         `json:"launch,omitempty"`
-	ResultAccepted bool            `json:"result_accepted,omitempty"` // release confirms a committed result transfer
-	Save           bool            `json:"save,omitempty"`
-	Grace          time.Duration   `json:"grace,omitempty"`
-	Cause          StopCause       `json:"cause,omitempty"`
+	Ref             AttemptRef      `json:"ref"`
+	Action          DirectiveAction `json:"action"`
+	FallbackAction  DirectiveAction `json:"fallback_action,omitempty"` // stop when Action is unsupported
+	Launch          *Launch         `json:"launch,omitempty"`
+	ResultAbandoned bool            `json:"result_abandoned,omitempty"` // queue ended the attempt without accepting a result
+	ResultAccepted  bool            `json:"result_accepted,omitempty"`  // release confirms a committed result transfer
+	Save            bool            `json:"save,omitempty"`
+	Grace           time.Duration   `json:"grace,omitempty"`
+	Cause           StopCause       `json:"cause,omitempty"`
 }
 
 // PlanSample identifies the worker reading used to grant a reservation.
@@ -358,6 +354,7 @@ type PlanSample struct {
 
 // Launch is everything a worker needs to run one exact attempt.
 type Launch struct {
+	NoRetainedData       bool   `json:"no_retained_data,omitempty"`       // persistent through replay, including a profile change
 	InteractiveReserveGB uint64 `json:"interactive_reserve_gb,omitempty"` // positive on queue-profiled hosts
 
 	PlannedOn        PlanSample               `json:"planned_on,omitzero"`

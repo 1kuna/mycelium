@@ -463,11 +463,11 @@ func qualificationStart() contract.Directive {
 	})
 }
 
-func TestSharedLaunchChargesBuilder(t *testing.T) {
+func TestSharedLaunchChargesPendingInstaller(t *testing.T) {
 	w := &worker{attempts: make(map[contract.AttemptRef]*attempt)}
-	ctx, cancel := context.WithCancelCause(t.Context())
-	defer cancel(nil)
-	w.preparation = &preparation{limits: &contract.PreparationLimits{ReserveBytes: 12 << 30, GrantBytes: 2 << 30}, ram: 2 << 30, ctx: ctx, cancel: cancel}
+	builder := start(contract.AttemptRef{Job: "builder", Attempt: 1})
+	builder.Launch.Expected["ram"] = 2 << 30
+	w.attempts[builder.Ref] = &attempt{ref: builder.Ref, launch: *builder.Launch, phase: contract.PhasePreparing}
 	d := start(ref1)
 	d.Launch.InteractiveReserveGB = 12
 	d.Launch.Expected["ram"] = 4 << 30
@@ -481,11 +481,12 @@ func TestSharedLaunchChargesBuilder(t *testing.T) {
 	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) {
 		t.Fatalf("released job after owner burst: %v", err)
 	}
-	cancel(errPreparationPressure)
+	w.attempts[builder.Ref].cleanupSince = time.Now()
+	w.attempts[builder.Ref].letGo = true
 	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) {
 		t.Fatalf("released job during builder cleanup: %v", err)
 	}
-	w.preparation = nil
+	delete(w.attempts, builder.Ref)
 	if err := w.admitStart(a); err != nil {
 		t.Fatalf("reservation survived cleanup: %v", err)
 	}

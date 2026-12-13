@@ -411,6 +411,42 @@ func eventually(t *testing.T, what string, cond func() bool) {
 	}
 }
 
+func TestTrimIdlePackagesWaitsForAllReaders(t *testing.T) {
+	c, _, _ := newCache(t)
+	for _, root := range []string{"python", "ext", "downloads/npm", "downloads/pixi", "tools"} {
+		mustWrite(t, filepath.Join(c.root, root, "marker"), nil, 0600)
+	}
+	held := c.HoldRecovered()
+	if err := c.TrimIdlePackages(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !exists(filepath.Join(c.root, "python", "marker")) {
+		t.Fatal("removed interpreter used by adopted command")
+	}
+	held()
+	key := strings.Repeat("a", 64)
+	mustWrite(t, filepath.Join(c.envDir(key), "file"), nil, 0600)
+	if err := c.TrimIdlePackages(t.Context()); err != nil || !exists(filepath.Join(c.root, "python")) {
+		t.Fatalf("interpreter must outlive referencing environment: %v", err)
+	}
+	if err := c.Remove(t.Context(), key); err != nil {
+		t.Fatal(err)
+	}
+	partial := filepath.Join(c.root, envsDir, ".evict-interrupted")
+	mustWrite(t, filepath.Join(partial, "partial"), nil, 0600)
+	if err := c.TrimIdlePackages(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range []string{"python", "ext", "downloads/npm", "downloads/pixi"} {
+		if exists(filepath.Join(c.root, root)) {
+			t.Fatalf("retained %s", root)
+		}
+	}
+	if exists(partial) || !exists(filepath.Join(c.root, "tools", "marker")) {
+		t.Fatal("interrupted eviction or worker tools handled incorrectly")
+	}
+}
+
 func TestSweepReclaimsInactiveUVDownloads(t *testing.T) {
 	c, _, sweep := newCache(t)
 	cache := filepath.Join(c.root, "downloads", "uv")

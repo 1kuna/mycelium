@@ -13,17 +13,14 @@ import (
 var errPreparationPressure = errors.New("CPU, RAM or disk headroom needed by running work")
 
 type preparation struct {
-	limits       *contract.PreparationLimits
-	cleanupSince time.Time
-	ram          uint64
-	key          string
-	id           string
-	logs         bool
-	started      time.Time
-	running      bool // inside the installer after disk admission and key acquisition
-	ctx          context.Context
-	cancel       context.CancelCauseFunc
-	done         chan struct{}
+	key     string
+	id      string
+	logs    bool
+	started time.Time
+	running bool // inside the installer after disk admission and key acquisition
+	ctx     context.Context
+	cancel  context.CancelCauseFunc
+	done    chan struct{}
 }
 
 func (w *worker) applyPreparation(reply contract.CheckinReply) {
@@ -35,14 +32,14 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		}
 	}
 	if p := w.preparation; p != nil {
-		if _, needed := reply.Needed[p.key]; !needed || reply.Off != "" || reply.Leaving ||
+		if _, needed := reply.Needed[p.key]; w.noRetainedData || !needed || reply.Off != "" || reply.Leaving ||
 			reply.PrepareKey != "" && reply.PrepareKey != p.key {
 			p.cancel(context.Canceled)
 		}
 		return
 	}
 	r := reply.Recipe
-	if r == nil || r.Key != reply.PrepareKey || reply.Off != "" || reply.Leaving ||
+	if w.noRetainedData || r == nil || r.Key != reply.PrepareKey || reply.Off != "" || reply.Leaving ||
 		(r.LockedWheels() || r.IsolatedImage()) && !w.wheelImagesReadyLocked() ||
 		r.IsolatedImage() && !w.isolatesBuilds {
 		return
@@ -50,16 +47,13 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	if failed := w.prepFailures[r.Key]; failed.RetryAt != nil && w.clock.Now().Before(*failed.RetryAt) {
 		return
 	}
-	ram := w.preparationRAM(w.sample, reply.PrepareLimits)
+	ram := w.preparationRAM(w.sample)
 	if ram == 0 || w.clock.Now().Sub(w.memoryAt) > w.period || w.sample.FreeCPUs < 1 || w.sample.AtDiskFloor() {
 		return
 	}
 	ctx, cancel := context.WithCancelCause(w.ctx)
-	p := &preparation{limits: reply.PrepareLimits, ram: ram, key: r.Key, id: reply.PrepareID, logs: reply.PrepareLogs, started: w.clock.Now(), ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	p := &preparation{key: r.Key, id: reply.PrepareID, logs: reply.PrepareLogs, started: w.clock.Now(), ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	delete(w.prepFailures, p.key)
-	if p.limits != nil {
-		w.owners.generation++
-	}
 	w.preparation = p
 	deadline := w.clock.After(contract.EnvironmentBuildLimit)
 	go func() {
@@ -76,7 +70,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	defer close(p.done)
 	defer p.cancel(context.Canceled)
 	isolated := recipe.IsolatedImage()
-	act, err := w.cfg.Envs.Prepare(ctx, contract.EnvRequest{Recipe: recipe, SharedHost: p.limits != nil, BackgroundRAM: ram, OOMScoreAdj: 1000,
+	act, err := w.cfg.Envs.Prepare(ctx, contract.EnvRequest{Recipe: recipe, BackgroundRAM: ram, OOMScoreAdj: 1000,
 		BuildBudget: contract.EnvironmentBuildLimit,
 		BuildRunning: func(running bool) {
 			w.mu.Lock()
@@ -94,12 +88,6 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	var pending *env.BuildCleanupPending
 	if errors.As(err, &pending) {
 		w.buildCleanup = append(w.buildCleanup, pending)
-		if p.limits != nil {
-			p.cleanupSince = w.clock.Now()
-			w.mu.Unlock()
-			w.poke()
-			return
-		}
 	}
 	w.preparation = nil
 	if cancellation := context.Cause(ctx); err != nil && !errors.Is(cancellation, context.Canceled) {
@@ -124,8 +112,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 			report.Detail = "waiting for the environment cache to become available"
 		case isolated && cancellation == nil && failure.Code == contract.CauseIsolatedBuildUnavailable:
 			report.Cause = failure
-			w.isolatesBuilds = false
-			w.inventory.IsolatedEnvironmentBuilds, w.sentInv = failure.Reason, false
+			w.withdrawIsolatedBuildsLocked(failure.Reason)
 		default:
 			report.Cause = environmentFailure(failure, err)
 		}
@@ -148,6 +135,11 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	w.poke()
 }
 
+func (w *worker) withdrawIsolatedBuildsLocked(reason string) {
+	w.isolatesBuilds = false
+	w.inventory.IsolatedEnvironmentBuilds, w.sentInv = reason, false
+}
+
 func (w *worker) stopPreparation() {
 	w.mu.Lock()
 	p := w.preparation
@@ -158,23 +150,11 @@ func (w *worker) stopPreparation() {
 	}
 }
 
-// The builder has no paired footprint. Charge its full grant through
-// cancellation and cleanup, both locally and in the queue. Caller holds w.mu.
-func (w *worker) sharedBuildRAM() uint64 {
-	if p := w.preparation; p != nil && p.limits != nil {
-		return p.ram
-	}
-	return 0
-}
-
 // preparationRAM is the uncommitted physical RAM. Every live attempt keeps
 // its expected growth allowance. The builder's tree is limited to this room.
 // The caller holds w.mu.
-func (w *worker) preparationRAM(s contract.Sample, limits *contract.PreparationLimits) uint64 {
+func (w *worker) preparationRAM(s contract.Sample) uint64 {
 	for _, pool := range s.Pools {
-		if limits != nil && pool.Name == "ram" {
-			pool.InteractiveReserveBytes = limits.ReserveBytes
-		}
 		if pool.Name != "ram" || pool.BlocksStart() {
 			continue
 		}
@@ -194,9 +174,6 @@ func (w *worker) preparationRAM(s contract.Sample, limits *contract.PreparationL
 			free -= min(free, pending)
 			ceiling -= min(ceiling, commit)
 		}
-		if limits != nil {
-			ceiling = min(ceiling, limits.GrantBytes)
-		}
 		return min(free, ceiling)
 	}
 	return 0
@@ -205,7 +182,7 @@ func (w *worker) preparationRAM(s contract.Sample, limits *contract.PreparationL
 // checkPreparation yields only the builder when resources get tight.
 // The caller holds w.mu.
 func (w *worker) checkPreparation(s contract.Sample, hasRAM bool) {
-	if p := w.preparation; p != nil && (hasRAM && w.preparationRAM(s, p.limits) == 0 || s.AtDiskFloor()) {
+	if p := w.preparation; p != nil && (hasRAM && w.preparationRAM(s) == 0 || s.AtDiskFloor()) {
 		p.cancel(errPreparationPressure)
 	}
 }

@@ -61,11 +61,13 @@ type Cache struct {
 	publish         func(context.Context, string, func() error) error
 	stagingBytes    uint64 // capacity of a cold isolated build volume
 
-	mu         sync.Mutex
-	inUse      map[string]int
-	recovered  int // adopted commands can still open paths from either cache layout
-	keyLock    map[string]chan struct{}
-	buildTools *Cache // pinned tools shared by public and project image builds
+	packages     sync.RWMutex // shared prepares exclude retirement of auxiliary package trees
+	mu           sync.Mutex
+	inUse        map[string]int
+	recovered    int // adopted commands can still open paths from either cache layout
+	keyLock      map[string]chan struct{}
+	buildTools   *Cache // pinned tools shared by public and project image builds
+	measurements *Cache // attempt-only builds keep size estimates outside the attempt
 
 	viewMu      sync.Mutex // serializes capability proofs
 	viewStorage []viewStorage
@@ -289,12 +291,42 @@ func readMarker(dir string) (marker, error) {
 	return m, err
 }
 
+// An attempt owns all its package managers, image scopes, extension files
+// and checks. Use the host disk budget without registering any of these
+// directories for eviction. Only size observations and pinned worker tools
+// can outlive this cache.
+func (c *Cache) attemptCache(root string) *Cache {
+	scoped := func(path string, parent *Cache) *Cache {
+		cache := newCacheAt(path, nil, c.run, c.clock)
+		cache.sweep, cache.measurements = c.sweep, parent
+		return cache
+	}
+	private := scoped(root, c)
+	private.public = scoped(filepath.Join(root, publicCacheDir), c.public)
+	if c.project != nil {
+		private.project = scoped(ProjectWheelCache(root), c.project)
+		private.project.sharedWheels, private.project.getProjectWheel = private.public, c.project.getProjectWheel
+		private.public.buildTools, private.project.buildTools = c, c
+	}
+	return private
+}
+
 // Prepare makes the recipe's environment present (building it from the
 // exact lock when missing) and, when asked, qualifies the extension variant
 // for req.Target on req.Devices. The environment is held until Release,
 // including on a view attachment error so the caller can retry from that image.
 func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
 	ctx = procenv.WithBackground(ctx, r.SharedHost)
+	if r.AttemptOnly {
+		if r.PrivateRoot == "" {
+			return contract.Activation{}, errors.New("attempt environment needs its own root")
+		}
+		c = c.attemptCache(r.PrivateRoot)
+		r.PrivateRoot = ""
+	} else {
+		c.packages.RLock()
+		defer c.packages.RUnlock()
+	}
 	image := r.Recipe.LockedWheels() || r.Recipe.IsolatedImage()
 	imageSidecar := slices.ContainsFunc(r.SidecarRecipes, isImageRecipe)
 	if r.ViewRoot != "" && !r.ForceImageCopy && !image && r.Extension == nil {
@@ -580,7 +612,9 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 	env["PYTHONDONTWRITEBYTECODE"] = "1"
 	fmt.Fprintf(logs, "extension setup %s@%s\n", x.Name, x.Version)
 	var custody string
-	if r.ExtensionCache != "" {
+	if r.AttemptOnly {
+		custody = filepath.Join(c.root, stepFile)
+	} else if r.ExtensionCache != "" {
 		// The view directory owns both the setup workspace and its receipt.
 		custody = filepath.Join(filepath.Dir(r.ViewRoot), stepFile)
 	}
@@ -740,16 +774,19 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 }
 
 func (c *Cache) measuredBytes(key string) uint64 {
+	if c.measurements != nil {
+		return c.measurements.measuredBytes(key)
+	}
 	return c.measuredSizes()[key]
 }
 
-// IsolatedStaging reports measurements for needed image keys, even after eviction.
+// IsolatedStaging reports measurements for needed builds, even after eviction.
 func (c *Cache) IsolatedStaging(needed map[string]string) map[string]uint64 {
 	out := map[string]uint64{}
 	if len(needed) == 0 {
 		return out
 	}
-	for _, cache := range []*Cache{c.public, c.project} {
+	for _, cache := range []*Cache{c, c.public, c.project} {
 		if cache == nil {
 			continue
 		}
@@ -773,6 +810,12 @@ func (c *Cache) measuredSizes() map[string]uint64 {
 }
 
 func (c *Cache) recordBytes(key string, n uint64) error {
+	if c.measurements != nil {
+		if err := os.MkdirAll(c.measurements.root, 0700); err != nil {
+			return err
+		}
+		return c.measurements.recordBytes(key, n)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	sizes := c.measuredSizes()

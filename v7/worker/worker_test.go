@@ -286,6 +286,77 @@ func TestRefusedBuildKeepsInstallerTailInJobLogs(t *testing.T) {
 	}
 }
 
+func TestPrivateBuildWithdrawsBrokenIsolation(t *testing.T) {
+	h := newHarness(t)
+	q, err := core.Open(core.Config{
+		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(),
+		Register: env.Register, LegacyFingerprint: func(contract.Spec) string { return "" },
+		Variants: func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+			return []contract.Variant{{
+				Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}, CPUCores: 1,
+				Environment: &contract.EnvironmentRecipe{
+					Key: "ordinary", ImageKey: "isolated", Binary: "check",
+					Files: map[string][]byte{"extension/check": []byte("fixture")},
+				},
+			}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		h.stop()
+		h.w.wg.Wait()
+		q.Close()
+	})
+	w := h.w
+	w.cfg.API = q
+	w.inventory.StorageRole, w.inventory.RAMBytes = contract.NoRetainedData, 16<<30
+	w.isolatesBuilds, w.wheelViewsProven, w.shieldsWheelCache = true, true, true
+	h.prober.set(func(s *contract.Sample) {
+		s.FreeCPUs = 8
+		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 16 << 30, FreeBytes: 12 << 30}}
+	})
+	// The worker advertised isolation, but the runtime is now unavailable.
+	w.cfg.Envs = env.New(t.TempDir(), nil, h.runner)
+	h.cycle()
+	j, err := q.Submit(h.ctx, contract.SubmitRequest{Spec: contract.Spec{
+		Name: "source", Project: "fixture", Run: contract.RunSpec{Command: []string{"run"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant := func(number int) contract.Launch {
+		t.Helper()
+		ref := contract.AttemptRef{Job: j.ID, Attempt: number}
+		h.until(func() bool {
+			if err := q.Tick(h.ctx); err != nil {
+				t.Fatal(err)
+			}
+			return !h.gone(ref)()
+		}, false)
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.attempts[ref].launch
+	}
+	if first := grant(1); !first.NoRetainedData || !first.Variant.UsesIsolatedImages() {
+		t.Fatal("expected an isolated foreground build")
+	}
+	next := grant(2)
+	if next.Variant.UsesIsolatedImages() {
+		t.Fatalf("queue re-granted broken isolation: %+v", next.Variant.Environment)
+	}
+	h.until(h.phase(next.Ref, contract.PhaseRunning), false)
+	if got, err := q.Job(h.ctx, j.ID); err != nil || got.Losses != 0 || got.InfrastructureRetries != 0 {
+		t.Fatalf("lost capability charged the job: losses=%d retries=%d err=%v", got.Losses, got.InfrastructureRetries, err)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.inventory.IsolatedEnvironmentBuilds != "worker has no isolated build runtime" || !w.inventory.WheelImages {
+		t.Fatalf("expected only the failed capability to be withdrawn: %+v", w.inventory)
+	}
+}
+
 func TestRefusedBuildWaitsForHostHeadroom(t *testing.T) {
 	for _, resource := range []string{"disk", "memory"} {
 		t.Run(resource, func(t *testing.T) {
@@ -2690,6 +2761,148 @@ func TestSweepRemovesOnlyReleasedLaunchCopies(t *testing.T) {
 		if data, err := os.ReadFile(filepath.Join(copy, "main", "package")); err != nil || string(data) != "fixture" {
 			t.Fatalf("sweep touched a copy without release proof: %q, %v", data, err)
 		}
+	}
+}
+
+type interruptedCleanup struct {
+	*fakeRunner
+	entered chan struct{}
+}
+
+func (r interruptedCleanup) OverlayViewsIdle(string) error {
+	select {
+	case r.entered <- struct{}{}:
+	default:
+	}
+	return errors.New("cleanup interrupted")
+}
+
+func TestNoRetainedDataCrashDuringCleanup(t *testing.T) {
+	h := newHarness(t)
+	w := h.w
+	w.inventory.StorageRole = contract.NoRetainedData
+	sweep := files.NewSweeper()
+	cache := filepath.Join(h.root, "cache")
+	stager := files.NewStager(cache, "", h.xfer, sweep)
+	w.cfg.Sweeper, w.cfg.Stager = sweep, stager
+	interrupted := interruptedCleanup{h.runner, make(chan struct{}, 1)}
+	w.cfg.Runner = interrupted
+	envs := &unavailableViewEnvs{}
+	w.cfg.Envs = envs
+	ref := h.xfer.ref("input")
+	launch := start(ref1, func(l *contract.Launch) {
+		l.Inputs = contract.FileManifest{"file": ref}
+		l.Variant.Environment = &contract.EnvironmentRecipe{Key: "env", LockFile: "requirements.txt", PublicPackages: true}
+		l.RetainEnvironment, l.CacheOnly = true, true
+	})
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{launch},
+		PrepareKey: "env", Recipe: launch.Launch.Variant.Environment, Needed: map[string]string{"env": "production"}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	spec := h.runner.spec(0)
+	if c := w.checkin(); c.PublicEnvironments || c.Prewarm || len(c.Ready)+len(c.Cached) != 0 || len(envs.requests) != 1 {
+		t.Fatalf("cache or prewarm advertised: %+v, prepares: %d", c, len(envs.requests))
+	}
+	req := envs.requests[0]
+	if req.PrivateRoot != privateEnvironmentRoot(spec.Dirs) || !req.AttemptOnly || req.CacheOnly || req.ViewRoot != "" {
+		t.Fatalf("ordinary public packages escaped the attempt: %+v", req)
+	}
+	output := filepath.Join(spec.Dirs.Work, "output")
+	if err := os.WriteFile(output, []byte("pending"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check := func() {
+		t.Helper()
+		if err := sweep.Trim(h.ctx, cache, true); err != nil {
+			t.Fatal(err)
+		}
+		if len(stager.Cached()) != 0 {
+			t.Fatal("wrote a shared input")
+		}
+		for _, path := range []string{output, filepath.Join(spec.Dirs.Work, "file"), filepath.Join(spec.Dirs.Scratch, "inputs", contract.FileKey(ref))} {
+			if _, err := os.Stat(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	check()
+	h.api.setOffline(true)
+	h.runner.proc(0).exit(contract.Exit{})
+	h.until(h.phase(ref1, contract.PhaseExited), false)
+	check()
+	h.api.setOffline(false)
+	h.until(func() bool { _, ok := h.api.result(); return ok }, true)
+	select {
+	case <-interrupted.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("accepted attempt never entered cleanup")
+	}
+	h.stop()
+	w.wg.Wait()
+	recs, err := readRecords(h.root)
+	if err != nil || len(recs) != 1 || recs[0].Deletion == nil || recs[0].Deletion.Verified || recs[0].Result != nil {
+		t.Fatalf("interrupted deletion lost its journal: %+v, %v", recs, err)
+	}
+	h.boot()
+	h.until(h.phase(ref1, contract.PhaseReleased), false)
+	if _, err := os.Lstat(spec.Dirs.Root); !os.IsNotExist(err) {
+		t.Fatalf("tree after replay: %v", err)
+	}
+	if d := h.w.checkin().Attempts[0].Deletion; d == nil || !d.Verified || len(d.Retained) != 0 {
+		t.Fatalf("receipt %+v", d)
+	}
+}
+
+func TestNoRetainedDataUnadoptedExit(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{NoRetainedData: true, Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	root := h.runner.spec(0).Dirs.Root
+	h.restart()
+	h.cycle()
+	if !h.phase(ref1, contract.PhaseRecovering)() {
+		t.Fatal("missing exit proof")
+	}
+	h.api.setOffline(true)
+	h.runner.exited = func(c contract.Custody) bool { return c.Ref == ref1 }
+	h.until(h.phase(ref1, contract.PhaseExited), false)
+	if _, err := os.Stat(root); err != nil {
+		t.Fatal("exit alone released the result", err)
+	}
+	h.api.setOffline(false)
+	h.until(h.phase(ref1, contract.PhaseReleased), true)
+	if r, ok := h.api.result(); !ok || r.Cause == nil || r.Cause.Code != contract.CauseExitUnknown {
+		t.Fatalf("lost exit was not settled: %+v", r)
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatalf("settled tree remains: %v", err)
+	}
+}
+
+func TestNoRetainedDataQueueAbandonsGrant(t *testing.T) {
+	for _, refused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("refused=%t", refused), func(t *testing.T) {
+			h := newHarness(t)
+			h.api.custodyProofs = true
+			h.api.push(contract.CheckinReply{NoRetainedData: true, Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				if refused {
+					l.Workdir = "../invalid"
+				}
+			})}})
+			h.cycle()
+			phase := contract.PhaseRunning
+			if refused {
+				phase = contract.PhaseRefused
+			}
+			h.until(h.phase(ref1, phase), false)
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease, ResultAbandoned: !refused}}})
+			h.cycle()
+			h.until(h.gone(ref1), false)
+			if _, err := os.Stat(attemptDirs(h.root, "job-1-1").Root); !os.IsNotExist(err) {
+				t.Fatalf("abandoned grant: %v", err)
+			}
+		})
 	}
 }
 

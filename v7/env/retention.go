@@ -118,6 +118,52 @@ func (c *Cache) PruneRetired(ctx context.Context) error {
 	return failed
 }
 
+// TrimIdlePackages retires auxiliary data from before the host stopped
+// retaining environments. A managed interpreter may still be the target
+// of a venv symlink. Wait for every referencing environment and reader.
+func (c *Cache) TrimIdlePackages(ctx context.Context) error {
+	if !c.packages.TryLock() {
+		return nil
+	}
+	defer c.packages.Unlock()
+	var failed error
+	for _, cache := range []*Cache{c, c.public, c.project} {
+		if cache == nil {
+			continue
+		}
+		cache.mu.Lock()
+		held := cache.recovered > 0 || len(cache.inUse) != 0
+		cache.mu.Unlock()
+		if held {
+			return nil
+		}
+		for _, dir := range []string{envsDir, retiredEnvsDir} {
+			root := filepath.Join(cache.root, dir)
+			entries, err := os.ReadDir(root)
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+			for _, e := range entries {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if !strings.HasPrefix(e.Name(), ".evict-") {
+					return nil
+				}
+				// A previous eviction was interrupted after its rename.
+				failed = errors.Join(failed, os.RemoveAll(filepath.Join(root, e.Name())))
+			}
+		}
+	}
+	for _, name := range []string{"python", "ext", "downloads/npm", "downloads/pixi"} {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		failed = errors.Join(failed, os.RemoveAll(filepath.Join(c.root, name)))
+	}
+	return failed
+}
+
 // A retired build step can outlive its worker. Read only its custody
 // record, and keep it if the runtime cannot prove the tree empty.
 func (c *Cache) buildInactive(dir string) bool {

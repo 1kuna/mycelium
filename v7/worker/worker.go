@@ -129,6 +129,7 @@ type worker struct {
 	mu                sync.Mutex
 	attempts          map[contract.AttemptRef]*attempt
 	inventory         contract.Inventory
+	noRetainedData    bool // installed role or queue profile from the latest bound reply
 	sentInv           bool
 	readInv           bool // inventory refresh requested by the probe
 	wheelViewsProven  bool // the cache and attempt volumes support copy-on-write views
@@ -338,6 +339,10 @@ func (w *worker) maintainDisk(ctx context.Context) {
 		}
 		w.mu.Lock()
 		disk, need := w.sample.Disk, w.diskNeed
+		idlePackages := w.noRetainedData && len(w.attempts) == 0 && w.preparation == nil && len(w.buildCleanup) == 0
+		if w.noRetainedData {
+			trim, all = true, true
+		}
 		w.mu.Unlock()
 		sweep := func(path string, bytes uint64) {
 			if err := files.CheckHeadroom(ctx, w.cfg.Sweeper, path, bytes); err != nil && ctx.Err() == nil {
@@ -360,6 +365,9 @@ func (w *worker) maintainDisk(ctx context.Context) {
 		}
 		if trim {
 			err := w.cfg.Sweeper.Trim(ctx, w.cfg.Node.CacheRoot, all)
+			if cache, ok := w.cfg.Envs.(*env.Cache); ok && idlePackages && err == nil {
+				err = cache.TrimIdlePackages(ctx)
+			}
 			if ctx.Err() == nil {
 				if err != nil {
 					log.Printf("worker: cache trim: %v", err)
@@ -481,6 +489,7 @@ func (w *worker) start(ctx context.Context) error {
 		inv.IsolatedEnvironmentBuilds = "pending isolated build probe"
 	}
 	w.inventory = inv
+	w.noRetainedData = !inv.RetainsData(0)
 	if support, ok := w.cfg.Envs.(interface {
 		SupportsWheelImages() bool
 		ProbeWheelViews(context.Context, string, func()) error
@@ -738,8 +747,22 @@ func (w *worker) cycle(ctx context.Context) {
 		return
 	}
 	w.needed = reply.Needed
+	previous := w.noRetainedData
+	w.noRetainedData = reply.NoRetainedData || !w.inventory.RetainsData(0)
+	trim := w.noRetainedData && (!previous || len(reply.ReleaseAcks)+len(reply.DeletionAcks) > 0)
+	if w.noRetainedData {
+		// Keep size history for placement, but no queued or registered
+		// recipes pin old cache entries. Active readers have their own holds.
+		reply.Needed = nil
+	}
 	w.mu.Unlock()
 	w.cfg.Sweeper.SetNeeded(reply.Needed)
+	if trim {
+		select {
+		case w.diskWake <- struct{}{}:
+		default:
+		}
+	}
 	w.requestDisk(c.Sample.Disk, reply.DiskNeed)
 	w.answerTools(reply.Tools)
 	ready := c.LedgerComplete
@@ -899,7 +922,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		w.checkRecoveredExits()
 	}
 	w.mu.Lock()
-	idle, generation := len(w.attempts) == 0 && (w.preparation == nil || w.preparation.limits == nil), w.owners.generation
+	idle, generation := len(w.attempts) == 0, w.owners.generation
 	probeGeneration, paired := w.probeGeneration, w.unpaired == 0
 	var procs []contract.Process
 	var steps map[contract.AttemptRef]contract.AttemptRef
@@ -1134,9 +1157,12 @@ func (w *worker) wheelImagesReadyLocked() bool {
 
 func (w *worker) checkin() contract.Checkin {
 	w.mu.Lock()
-	inv, needed := w.inventory, w.needed
+	inv, needed, retain := w.inventory, w.needed, !w.noRetainedData
 	w.mu.Unlock()
-	ready, cached := w.cfg.Envs.Ready(inv), w.cfg.Stager.Cached()
+	var ready, cached []string
+	if retain {
+		ready, cached = w.cfg.Envs.Ready(inv), w.cfg.Stager.Cached()
+	}
 	var buildStaging map[string]uint64
 	if cache, ok := w.cfg.Envs.(interface {
 		IsolatedStaging(map[string]string) map[string]uint64
@@ -1184,34 +1210,25 @@ func (w *worker) checkin() contract.Checkin {
 		Version:            w.cfg.Version,
 		Sample:             w.sample,
 		Ready:              ready,
-		Prewarm:            true,
+		Prewarm:            retain,
 		PrewarmReceipts:    true,
 		SupportsSharedHost: true,
-		PublicEnvironments: true,
+		PublicEnvironments: retain,
 		BuildStaging:       buildStaging,
 		Cached:             cached,
 		Attempts:           []contract.AttemptReport{},
 	}
 	// Ordinary builders free their slot at the stop deadline. An outstanding
-	// exit still prevents a drain, and a shared builder keeps its RAM.
+	// exit still prevents a drain.
 	w.buildCleanup = slices.DeleteFunc(w.buildCleanup, (*env.BuildCleanupPending).Settled)
 	c.BuildCleanup = len(w.buildCleanup) > 0
-	if p := w.preparation; p != nil && !p.cleanupSince.IsZero() && !c.BuildCleanup {
-		w.preparation = nil
-	}
 	c.Environments = maps.Clone(w.prepFailures)
 	c.PreparationLog = w.prepLog
 	if prep := w.preparation; prep != nil {
-		c.BuildRAM = w.sharedBuildRAM()
 		if c.Environments == nil {
 			c.Environments = map[string]contract.EnvironmentPreparation{}
 		}
 		report := contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: prep.id}
-		if !prep.cleanupSince.IsZero() {
-			report.CleanupElapsed = w.clock.Now().Sub(prep.cleanupSince)
-			report.Cause = &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseBuildCleanup, Reason: "waiting for the isolated installer stop and exit to finish"}
-			report.Detail = report.Cause.Reason
-		}
 		if elapsed := w.clock.Now().Sub(prep.started); prep.running && prep.ctx.Err() == nil && elapsed < contract.EnvironmentBuildLimit {
 			report.BuildElapsed = &elapsed
 		}
@@ -1236,6 +1253,21 @@ func (w *worker) checkin() contract.Checkin {
 	}
 	for _, a := range w.attempts {
 		c.Attempts = append(c.Attempts, a.report())
+		if !a.cleanupSince.IsZero() {
+			c.BuildCleanup = true
+			if c.Environments == nil {
+				c.Environments = map[string]contract.EnvironmentPreparation{}
+			}
+			cause := &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseBuildCleanup, Reason: "waiting for the isolated installer stop and exit to finish"}
+			key := a.ref.Job
+			if recipe := a.launch.Variant.Environment; recipe != nil {
+				key = recipe.Key
+			}
+			c.Environments[key] = contract.EnvironmentPreparation{
+				State: contract.EnvironmentBuilding, Cause: cause, Detail: cause.Reason,
+				CleanupElapsed: w.clock.Now().Sub(a.cleanupSince), CleanupRAM: a.launch.Expected["ram"],
+			}
+		}
 	}
 	slices.SortFunc(c.Attempts, func(x, y contract.AttemptReport) int { return compareRef(x.Ref, y.Ref) })
 	return c
@@ -1371,6 +1403,7 @@ func (w *worker) apply(reply contract.CheckinReply) {
 			}
 		case contract.ActRelease:
 			if a != nil {
+				a.discard = a.phase == contract.PhaseRefused || d.ResultAbandoned
 				if d.ResultAccepted && a.rec.PrivateData && a.phase == contract.PhaseExited {
 					a.settled = true
 				}
@@ -1450,6 +1483,12 @@ func (w *worker) sleep(ctx context.Context) {
 	defer w.mu.Unlock()
 	w.asleep = true // the queue moved this machine's work; it sleeps now
 	for _, a := range w.attempts {
+		if a.launch.NoRetainedData {
+			// Sleep only ends executable grants. Reconcile any outstanding
+			// result with the queue on wake before releasing its files.
+			w.haltLocked(a, stopReq{})
+			continue
+		}
 		w.abandonLocked(a, false)
 	}
 }

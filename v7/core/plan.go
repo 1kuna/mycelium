@@ -217,6 +217,10 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		BuildCleanup:      m.buildCleanupHold(now),
 		BuildRAM:          m.buildRAM, PublicEnvironments: m.publicEnvironments, Environments: m.environments, BuildStaging: m.buildStaging,
 	}
+	if !inv.RetainsData(0) {
+		v.Prewarm, v.PublicEnvironments = false, false
+		v.Ready, v.Cached = nil, nil
+	}
 	if v.Off == "" && m.rec.InteractiveReserveGB > 0 && !m.supportsSharedHost {
 		v.Off = "worker upgrade required for shared host profile"
 	}
@@ -234,7 +238,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	v := contract.JobView{
 		ID: j.ID, Project: s.Project, Class: s.Class, State: j.State, Queued: j.Queued, Deadline: s.Deadline,
 		StartBy: q.startBy(j, q.clock.Now()), GiveUpAt: s.GiveUpAt, Front: j.Front, Work: q.work(j), MemoryWork: memoryWork(j), Variants: q.variants[j.ID],
-		Inputs: q.inputKeys(j), Excluded: s.ExcludedMachines, Resumable: s.Resumable, Preemptible: s.Preemptible, Refused: j.Refused,
+		Inputs: q.inputKeys(j), PrivateDisk: attemptDisk(j), Excluded: s.ExcludedMachines, Resumable: s.Resumable, Preemptible: s.Preemptible, Refused: j.Refused,
 		EnvironmentHeadroomUntil: j.EnvironmentHeadroomUntil, RetryReasons: j.RetryReasons,
 		PlannedStops: j.PlannedStops, LastPlannedStop: j.LastPlannedStop, YieldTo: j.YieldTo, Running: running,
 		Ready:     s.After == nil || j.Dependency != nil && j.Dependency.State == "ready",
@@ -273,6 +277,45 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	}
 	v.Reason = coreReason(j)
 	return v
+}
+
+// Count both the verified download and the writable copy (or extracted
+// source). Shared inputs stay read-only. Unknown expansions and model
+// sizes still pass through the stager's local reservations.
+func attemptDisk(j *store.Job) contract.DiskNeeds {
+	var d contract.DiskNeeds
+	if j.Spec.Disk != nil {
+		d = *j.Spec.Disk
+	}
+	var inputs uint64
+	add := func(n int64) { inputs += min(uint64(max(0, n)), ^uint64(0)-inputs) }
+	copies := func(files contract.FileManifest) {
+		for _, f := range files {
+			add(f.SizeBytes)
+			add(f.SizeBytes)
+		}
+	}
+	copies(j.Spec.Files)
+	if j.Dependency != nil {
+		copies(j.Dependency.Files)
+	}
+	for _, in := range j.Spec.SharedInputs {
+		if len(in.Manifest) > 0 {
+			for _, f := range in.Manifest {
+				add(f.SizeBytes)
+			}
+		} else {
+			add(in.SizeBytes)
+			add(in.UnpackedBytes)
+		}
+	}
+	d.InputBytes = max(inputs, d.InputBytes)
+	if j.Checkpoint != nil {
+		for _, f := range j.Checkpoint.Files {
+			d.InputBytes += min(uint64(max(0, f.SizeBytes)), ^uint64(0)-d.InputBytes)
+		}
+	}
+	return d
 }
 
 // inputKeys are the input cache keys a job's attempt stages (its uploaded

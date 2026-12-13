@@ -61,7 +61,10 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	// preparation and launch all use the same headroom codes.
 	var headroom, launchWait, launchRetry bool
 	if outcome == contract.OutcomeHostFault && cause != nil {
-		if pressure := cause.Headroom(nil); pressure != nil {
+		if a.Phase == contract.PhaseRefused && buildReservationGrew(cause) {
+			// The next pass can place the job with its corrected disk demand.
+			outcome = contract.OutcomePlanned
+		} else if pressure := cause.Headroom(nil); pressure != nil {
 			headroom, cause, outcome = true, pressure, contract.OutcomePlanned
 		} else if cause.Operation == "launch" && cause.Class == "host" {
 			switch cause.Code {
@@ -235,6 +238,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		}
 		q.requeue(w, j, string(outcome)+": "+causeText(cause))
 	}
+}
+
+func buildReservationGrew(cause *contract.Cause) bool {
+	return cause.Code == contract.CauseEnvironmentBuildFailed &&
+		cause.DetailCode == contract.BuildDiagnosticDiskLimit && cause.Class == contract.BuildReservationGrew
 }
 
 func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, cause *contract.Cause) {

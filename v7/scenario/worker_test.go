@@ -397,6 +397,24 @@ time.sleep(20)`, l.marker},
 
 // An ephemeral job's transferred result survives the deletion of its worker data.
 func TestScenarioEphemeralWorkerData(t *testing.T) {
+	t.Run("job", func(t *testing.T) { testPrivateResult(t, false) })
+	t.Run("shared host", func(t *testing.T) { testPrivateResult(t, true) })
+}
+
+func (l *live) shareWorker(name string) {
+	l.t.Helper()
+	for _, request := range []contract.HostOff{
+		{Machine: name, Off: true},
+		{Machine: name, Action: "profile", InteractiveReserveGB: 1},
+		{Machine: name},
+	} {
+		if _, err := l.node.Queue.SetHostOff(l.ctx, request); err != nil {
+			l.t.Fatal(err)
+		}
+	}
+}
+
+func testPrivateResult(t *testing.T, shared bool) {
 	transfer, accept := make(chan struct{}), make(chan struct{})
 	var firstComplete atomic.Bool
 	var acceptRelease atomic.Bool
@@ -476,8 +494,13 @@ func TestScenarioEphemeralWorkerData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	policy := contract.WorkerDataEphemeral
+	if shared {
+		l.shareWorker("fake-1")
+		policy = ""
+	}
 	j := l.submit(contract.Spec{
-		Name: "ephemeral", Project: "proj", WorkerData: "ephemeral",
+		Name: "ephemeral", Project: "proj", WorkerData: policy, AllowedMachines: []string{"fake-1"},
 		Run: contract.RunSpec{Command: []string{"sh", "-ec", `
 			test -z "${MYCE_TOKEN+x}"
 			cat input "$MYCE_INPUT_SHARED" >result.txt
@@ -642,5 +665,33 @@ fi
 	data, err := os.ReadFile(filepath.Join(m.node.CacheRoot, "environments", "downloads", "public-uv-wheels", "package"))
 	if err != nil || string(data) != "download\n" {
 		t.Fatalf("the worker should download the public package once: %q, %v", data, err)
+	}
+	// The same verified public recipe builds within each shared-host
+	// attempt. A warm reader on the other worker keeps its own cache.
+	l.shareWorker("fake-2")
+	s.AllowedMachines = []string{"fake-2"}
+	s.Run.Command = []string{"sh", "-ec", `
+		test "${MYCE_ENVIRONMENT_DIR#"$MYCE_SCRATCH_DIR"/}" != "$MYCE_ENVIRONMENT_DIR"
+		cat "$MYCE_ENVIRONMENT_DIR/installed-package" "$MYCE_SCRATCH_DIR/environment/downloads/public-uv-wheels/package" > result.txt
+	`, l.marker}
+	m = l.workers["fake-2"]
+	for _, name := range []string{"private-first", "private-repeat"} {
+		s.Name = name
+		j := l.submit(s)
+		l.eventually("private release", 20*time.Second, func() bool {
+			return l.job(j.ID).WorkerDataDeletions[1].Verified
+		})
+		j = l.job(j.ID)
+		receipt := j.WorkerDataDeletions[1]
+		if j.State != contract.StateSucceeded || l.result(j) != "locked package\ndownload\n" ||
+			len(receipt.Retained)+len(receipt.RetainedArtifacts)+len(receipt.IsolatedEnvironments) != 0 {
+			t.Fatalf("private build %s: %s %+v", name, j.State, receipt)
+		}
+		for _, path := range []string{filepath.Join(m.node.StateRoot, "attempts", j.ID+"-1"),
+			filepath.Join(m.node.CacheRoot, "environments", "downloads"), filepath.Join(m.node.CacheRoot, "environments", "envs-v2")} {
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatalf("%s remains: %v", path, err)
+			}
+		}
 	}
 }
