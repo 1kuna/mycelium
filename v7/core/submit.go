@@ -84,6 +84,11 @@ func foldSubmission(r contract.SubmitRequest) *admission {
 	// and check the key, answer a bound key, and only then validate.
 	submitted := r.Spec
 	foldErr := submitted.FoldAdvanced(nil)
+	if seconds := submitted.ReplicaDrainSeconds; seconds != 0 &&
+		(!(r.Replicas || r.QueueReplicas) || submitted.Resumable || seconds < 0 || seconds > 1800) {
+		foldErr = contract.ValidationErrors(foldErr, fieldErr("job_spec_invalid", "replica_drain_seconds",
+			"drain requires non-saving replicas and 1 to 1800 seconds"))
+	}
 	var keyErr error
 	if submitted.SubmissionKey != "" && !keyPattern.MatchString(submitted.SubmissionKey) {
 		keyErr = &contract.APIError{Status: 400, Code: contract.CodeSubmissionInvalid, Message: "submission key must be 1-128 characters from A-Z, a-z, 0-9, dot, underscore, colon or hyphen"}

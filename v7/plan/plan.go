@@ -169,6 +169,11 @@ func (p *pass) releaseBy(a *contract.RunningAttempt, jv *contract.JobView, allow
 // control window to exit. Saving adds its measured save time, or uses the
 // first-save allowance before any measurement.
 func (p *pass) grace(a *contract.RunningAttempt, jv *contract.JobView) time.Duration {
+	// A draining replica stops accepting work on SIGTERM. Allow its last
+	// bounded request to complete before the ordinary exit allowance.
+	if jv != nil && jv.ReplicaDrain > 0 {
+		return jv.ReplicaDrain + p.allowance(a.Machine)
+	}
 	if !a.Resumable {
 		return p.allowance(a.Machine)
 	}

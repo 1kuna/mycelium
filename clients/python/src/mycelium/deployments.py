@@ -11,9 +11,10 @@ import tempfile
 
 from aiohttp import web
 
-from .client import APIError, ReplicaCapacityError
+from .client import ReplicaCapacityError
 from .gguf import MAX_SLOTS, Model, Refusal, TARGETS, capacity, measured, memory, plan, project
-from .serving import Gateway, PoolState, admit, answer, authorize, environment_files, error, restore, stage
+from .serving import (DEFAULT_IDLE_SECONDS, Gateway, PoolState, admit, authorize, environment_files,
+                      drain_engines, error, handle_errors, maintain, reconcile_status, residency, restore, serve, stage, targets)
 
 
 def demand(body, *, deploy=False):
@@ -36,20 +37,13 @@ class Deployment:
         self.pools = pools
 
     def targets(self):
-        weighted = [(replica, pool.slots) for pool in self.pools for job, replica in pool.live().items()
-                    if job in pool.published]
-        # Compare the load after assigning this turn. Extra requests may queue.
-        weighted.sort(key=lambda pair: (len(pair[0].pending) + 1) / pair[1])
-        return [replica for replica, _ in weighted]
+        return [replica for _, _, replica in targets(self.pools)]
 
-    def status(self):
+    def status(self, resident_only=False):
         primary = self.pools[0]
         snapshot = primary.job["model_snapshots"]["chat"]
-        ready = [len(pool.published & pool.live().keys()) for pool in self.pools]
-        status = {"model": primary.model, "repo": snapshot["repo"], "revision": snapshot["revision"],
-                  "context": self.context, "replicas": sum(ready),
-                  "slots": sum(pool.slots * count for pool, count in zip(self.pools, ready)),
-                  "requested_replicas": sum(pool.requested for pool in self.pools)}
+        status = residency(self.pools, resident_only)
+        status.update(repo=snapshot["repo"], revision=snapshot["revision"], context=self.context)
         changes = [pool.replacement for pool in self.pools if pool.replacement]
         if changes:
             status["replacement"] = "failed" if "failed" in changes else "starting"
@@ -66,7 +60,7 @@ class Deployment:
         if any(isinstance(result, BaseException) for result in results):
             raise Refusal(503, "release_pending", "release unconfirmed, retry replicas=0")
 
-    async def reserve(self, unit, count):
+    async def reserve(self, count):
         # Existing backend-specific copies count toward the target. Queue
         # new demand on the configured primary recipe across all its targets.
         self.check_replacement()
@@ -76,16 +70,14 @@ class Deployment:
                 raise Refusal(503, "release_pending", "release unconfirmed, retry replicas=0")
         targets = [0] * len(self.pools)
         # Keep serving copies before waiting copies, across backends too.
-        if unit == "replicas":
-            for i, pool in enumerate(self.pools):
-                targets[i] = min(count, len(pool.live()))
-                count -= targets[i]
         for i, pool in enumerate(self.pools):
-            keep = min(count, pool.requested - targets[i]) if unit == "replicas" else pool.requested
+            targets[i] = min(count, len(pool.live()))
+            count -= targets[i]
+        for i, pool in enumerate(self.pools):
+            keep = min(count, pool.requested - targets[i])
             targets[i] += keep
-            count -= keep * (pool.slots if unit == "slots" else 1)
-        if count > 0:
-            targets[0] += math.ceil(count / self.pools[0].slots) if unit == "slots" else count
+            count -= keep
+        targets[0] += count
         for pool, target in zip(self.pools, targets):
             if not target and not pool.requested:
                 continue
@@ -109,6 +101,8 @@ class Deployment:
             raise Refusal(409, "release_required", "use queue=true on /v1/replicas to shrink", available=available)
         if available >= count:
             return
+        if current["reload_held"]:
+            raise Refusal(503, "not_ready", "capacity is held for another job")
         if deadline is None:
             deadline = asyncio.get_running_loop().time() + self.pools[0].startup
         previous = [set(pool.sets) for pool in self.pools]
@@ -293,21 +287,10 @@ async def engine(client, args, token, state, targets):
     spec = state.deployment
     alias, width = spec["model"], spec["batch"][0]
     job = await engine_job(client, args, state, targets, spec["batch"])
-    pool = Gateway(client, job, alias, token, state, width, args.startup_timeout)
+    pool = Gateway(client, job, alias, token, state, width, args.startup_timeout,
+                   idle=getattr(args, "idle_seconds", DEFAULT_IDLE_SECONDS))
     await pool.restore_sets()
     return Deployment(spec["context"], [pool])
-
-
-@web.middleware
-async def handle_errors(request, handler):
-    try:
-        return await handler(request)
-    except Refusal as exc:
-        return error(exc.status, str(exc), **exc.details)
-    except web.HTTPServiceUnavailable:
-        return error(503, "release unconfirmed, retry replicas=0", code="release_pending", available=0)
-    except (APIError, OSError, RuntimeError) as exc:
-        return error(503, "queue operation failed", code=getattr(exc, "code", "queue_unavailable"), available=0)
 
 
 class Deployments:
@@ -324,6 +307,9 @@ class Deployments:
     def app(self):
         app = web.Application(client_max_size=8 << 20, middlewares=[handle_errors])
         app.router.add_get("/v1/deployments", self.status)
+        app.router.add_get("/status", self.status)
+        app.router.add_post("/v1/drain", self.drain)
+        app.router.add_post("/v1/resume", self.drain)
         app.router.add_put("/v1/deployments", self.deploy)
         app.router.add_get("/v1/models", self.models)
         app.router.add_put("/v1/replicas", self.scale)
@@ -332,8 +318,23 @@ class Deployments:
         for group in self.aliases.values():
             for pool in group.pools:
                 app.on_startup.append(pool.start_replacement)
+        app.cleanup_ctx.append(self.maintenance)
         app.on_shutdown.append(self.shutdown)
         return app
+
+    async def drain(self, request):
+        body = await self.read(request)
+        if body.get("only_if_idle") and self.lock.locked():
+            return error(409, "capacity change in progress", code="capacity_changing")
+        async with self.lock:
+            return await drain_engines(self.lookup(body["model"]).pools, body, resume=request.path == "/v1/resume")
+
+    async def maintenance(self, app):
+        def pools():
+            return [pool for group in self.aliases.values() for pool in group.pools]
+
+        async with maintain(self.lock, pools):
+            yield
 
     async def shutdown(self, app):
         async with self.lock:
@@ -351,11 +352,13 @@ class Deployments:
         authorize(request, self.token)
         return web.json_response({"object": "list", "data": [
             {"id": name, "object": "model", "owned_by": "mycelium"}
-            for name, group in self.aliases.items() if name == self.args.model or group.status()["replicas"]]})
+            for name in self.aliases]})
 
     async def status(self, request):
         authorize(request, self.token)
-        return web.json_response({"data": [group.status() for group in self.aliases.values()]})
+        await reconcile_status([pool for group in self.aliases.values() for pool in group.pools], self.lock)
+        resident_only = request.query.get("resident_only") == "1"
+        return web.json_response({"data": [group.status(resident_only) for group in self.aliases.values()]})
 
     async def read(self, request):
         authorize(request, self.token)
@@ -399,14 +402,20 @@ class Deployments:
                 self.aliases[model.model] = group
             try:
                 await group.resize(unit, count, deadline)
+                primary = group.pools[0]
+                primary.state.ceiling = group.status()["requested_replicas"]
+                if primary.state.deployment:
+                    primary.state.deployment["registered"] = True
+                primary.state.save()
                 return web.json_response(group.status())
             finally:
-                if model.model != self.args.model and not group.pools[0].state.keys:
+                if (model.model != self.args.model and not group.pools[0].state.keys
+                        and not group.pools[0].state.deployment.get("registered")):
                     # A retry after a refused admission should use the measured profile.
                     self.aliases.pop(model.model)
 
     def forget_empty(self, name, group):
-        if name != self.args.model and not group.pools[0].state.keys:
+        if name != self.args.model and not group.pools[0].state.keys and not group.pools[0].reload_held():
             self.aliases.pop(name)
             group.pools[0].state.path.unlink(missing_ok=True)
 
@@ -418,22 +427,25 @@ class Deployments:
             raise Refusal(400, "invalid_count", "supply a model and count")
         async with self.lock:
             group = self.lookup(body["model"])
+            primary = group.pools[0]
             if queue and count:
-                await group.reserve(unit, count)
+                limit = count if unit == "replicas" else math.ceil(count / primary.slots)
+                if limit < sum(pool.requested for pool in group.pools):
+                    await group.reserve(limit)
             else:
                 await group.resize(unit, count)
-            self.forget_empty(body["model"], group)
+                limit = sum(pool.requested for pool in group.pools)
+            primary.state.ceiling = max(1, limit)
+            primary.state.save()
+            if not count:
+                self.forget_empty(body["model"], group)
             status = group.status()
-            return web.json_response(status, status=202 if queue and status[unit] < count else 200)
+            return web.json_response(status)
 
     async def chat(self, request):
         body = await self.read(request)
         group = self.lookup(body["model"])
-        if body["model"] == self.args.model and not any(pool.published for pool in group.pools):
-            async with self.lock:
-                if not any(pool.published for pool in group.pools):
-                    await group.resize("replicas", 1)
-        return await answer(request, body, group.targets())
+        return await serve(request, body, group.pools, self.lock, group.reserve)
 
 
 async def restore_deployments(client, args, token):
@@ -452,11 +464,12 @@ async def restore_deployments(client, args, token):
     for path in server.directory.glob("*.json"):
         state = PoolState(path, client, server.project)
         await asyncio.to_thread(state.recover, client)
-        if state.keys:
+        if state.keys or (state.deployment or {}).get("registered"):
+            state.deployment["registered"] = True
+            state.save()
             group = await engine(client, args, token, state, server.targets)
             name = state.deployment["model"]
             server.aliases[name] = group
-            server.forget_empty(name, group)
         elif not state.deployment:
             path.unlink()
     return server

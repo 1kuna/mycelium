@@ -90,7 +90,7 @@ async def main(origin):
 
     signal.signal(signal.SIGTERM, lambda *_: loop.call_soon_threadsafe(stop))
     delay = 0.25
-    async with ClientSession(timeout=ClientTimeout(total=600), trust_env=False) as session:
+    async with ClientSession(timeout=ClientTimeout(total=1800), trust_env=False) as session:
         # A socket loss is not a command failure. Keep the same engine and
         # attempt until the worker requests a stop, even across gateway restarts.
         while not stopping.is_set():

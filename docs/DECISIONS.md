@@ -90,6 +90,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - Production priority uses the priority tiers and preemption, not host-wide exclusion or special cases. (MY-30)
 - No machine is hard-reserved. Production priority on a GPU host covers only its GPU, not the whole machine. (MY-50)
 - When production needs a machine, Mycelium pauses lower-priority work there or moves it, so production doesn't wait. The consumer skill tells agents to save progress and explains the risk of not doing so. (MY-56)
+- <a id="model-idle"></a>2026-12-13, Zach on model residency. “no it shouldn’t be loaded all the time but there should be like a cooldown, like it’s loaded until we either need the space desperately and it’s not generating tokens or until a cooldown of inactivity like 2 hours or something maybe”. We interpret this as a two-hour idle default for every engine, with earlier release under ranked reclaim once active turns finish.
 - Interactive is a job class for live serving and local models for agents. (MY-76)
 - Only production or higher-ranked work can preempt interactive work. A preempted interactive job gets its full stop grace after SIGTERM to finish its current request. ([2026-12-11](#interactive-preemption-2026-12-11))
 - Within one project and tier, work whose earlier stages are done goes ahead of that project's new root work.

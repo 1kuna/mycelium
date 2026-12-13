@@ -76,9 +76,10 @@ type Spec struct {
 	Workload            *Workload            `json:"workload,omitempty" yaml:"workload,omitempty"`
 
 	// Client-set.
-	AuthoringOrigin string `json:"authoring_origin,omitempty" yaml:"-"`
-	PrepareSource   bool   `json:"prepare_source,omitempty" yaml:"-"`
-	ProfileMemory   string `json:"profile_memory,omitempty" yaml:"-"`
+	AuthoringOrigin     string `json:"authoring_origin,omitempty" yaml:"-"`
+	ReplicaDrainSeconds int    `json:"replica_drain_seconds,omitempty" yaml:"-"`
+	PrepareSource       bool   `json:"prepare_source,omitempty" yaml:"-"`
+	ProfileMemory       string `json:"profile_memory,omitempty" yaml:"-"`
 
 	// Advanced is the authoring section. FoldAdvanced moves it onto the
 	// flat fields above before validation; stored specs never carry it.
