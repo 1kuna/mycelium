@@ -10,6 +10,9 @@ import (
 
 const launchUnavailable = "launch_unavailable"
 
+// Version is the running binary's release, set by main before RunChild.
+var Version = "dev"
+
 // Start reports worker resource failures separately from a deterministic
 // launch refusal. Preserve the original error for local setup and cleanup.
 func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {

@@ -42,6 +42,8 @@ On a gateway with [model deployment](https://github.com/1kuna/mycelium/blob/main
 
 On workers with a macOS plain-job account pool, each attempt gets a fresh UID. Use declared outputs or checkpoints to pass files between attempts.
 
+For cleanup, read `.myce-job-monitor` in the attempt root as the worker account. Accept the [launch monitor inheritance guarantee](https://github.com/1kuna/mycelium/blob/main/docs/native-isolation.md#launch-monitor-guarantee) only when `PID` and `Birth` (decimal process unique ID) match the live monitor, `SupervisorVersion` and `SupervisorCodeHash` (macOS CDHash) match a trusted build, and `MonitorIsolated` is true. Refuse missing, unreadable, incomplete or mismatched receipts, including older records with only PID and birth.
+
 Keep the job ID and submission key. After an unconfirmed submission, repeat the same command with the same key. Fix all submission findings together.
 
 ## 3. Widen coverage

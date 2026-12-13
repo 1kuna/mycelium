@@ -311,7 +311,12 @@ func supervise(path string) int {
 	// and the confiner's setup diagnostics belong to the worker.
 	cmd.Stdout = outW
 	var setupStderr sandboxSetupOutput
+	var codeHash string
 	if p.Policy.JobUser != "" {
+		codeHash, err = supervisorCodeHash()
+		if err != nil {
+			return fault(fmt.Errorf("identify launching supervisor: %w", err))
+		}
 		// sudo closes extra file descriptors. Its stderr belongs to the
 		// launcher. The payload receives its usual combined output stream.
 		cmd.Stderr = statusW
@@ -343,7 +348,7 @@ func supervise(path string) int {
 		_ = mount.Close()
 	}
 	if p.Policy.JobUser != "" {
-		if err := recordJobMonitor(p.Dirs.Root, cmd.Process.Pid); err != nil {
+		if err := recordJobMonitor(p.Dirs.Root, cmd.Process.Pid, codeHash); err != nil {
 			ctl.Close()
 			cmd.Wait()
 			return fault(err)
@@ -453,16 +458,23 @@ func (b *sandboxSetupOutput) Write(p []byte) (int, error) {
 }
 
 type jobMonitor struct {
-	PID   int
-	Birth string
+	PID                int
+	Birth              string
+	SupervisorVersion  string
+	SupervisorCodeHash string
+	MonitorIsolated    bool
 }
 
-func recordJobMonitor(root string, pid int) error {
+func recordJobMonitor(root string, pid int, codeHash string) error {
 	birth, err := birthOf(pid)
 	if err != nil {
 		return err
 	}
-	data, err := json.Marshal(jobMonitor{PID: pid, Birth: birth})
+	// Only reached after the descriptor sweep and successful exec in /.
+	data, err := json.Marshal(jobMonitor{
+		PID: pid, Birth: birth, SupervisorVersion: Version,
+		SupervisorCodeHash: codeHash, MonitorIsolated: true,
+	})
 	if err != nil {
 		return err
 	}
