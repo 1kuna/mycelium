@@ -687,7 +687,16 @@ func (w *worker) cycle(ctx context.Context) {
 	reply, err := w.cfg.API.Checkin(heartbeat, c)
 	cancel()
 	if err != nil {
-		if api := (*contract.APIError)(nil); errors.As(err, &api) && api.Code == contract.CodeMachineUnknown {
+		var api *contract.APIError
+		if errors.As(err, &api) && api.Code == contract.CodeClusterRequired && w.cfg.Cluster == "" && w.cfg.Restart != nil {
+			if err := w.pinCluster(ctx); err != nil {
+				log.Printf("worker: queue discovery: %v", err)
+				return
+			}
+			w.upgraded = true
+			return
+		}
+		if errors.As(err, &api) && api.Code == contract.CodeMachineUnknown {
 			if c.Inventory == nil {
 				w.rounds.pending = nil // refused before reconciliation
 			}

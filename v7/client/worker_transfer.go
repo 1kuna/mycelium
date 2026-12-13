@@ -44,3 +44,11 @@ func (c *Client) ConfirmDemand(ctx context.Context, r contract.DemandRequest) (c
 	err := c.worker(ctx, "/api/workers/demand/confirm", r, &reply)
 	return reply, err
 }
+
+func (c *Client) QueueCluster(ctx context.Context) (contract.QueueCluster, error) {
+	var response struct {
+		Cluster contract.QueueCluster `json:"cluster"`
+	}
+	err := c.Call(ctx, "GET", "/api/ping", nil, &response)
+	return response.Cluster, err
+}

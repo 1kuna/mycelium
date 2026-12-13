@@ -315,6 +315,20 @@ type TerminalGeneration struct {
 	Generation string   `json:"generation"`
 }
 
+// QueueCluster is learned from the authenticated queue before the first
+// numbered round and pinned alongside the worker's custody ledger.
+type QueueCluster struct {
+	Cluster string            `json:"cluster"`
+	SealKey ed25519.PublicKey `json:"seal_key"`
+}
+
+func (c QueueCluster) Valid() bool {
+	id, err := hex.DecodeString(c.Cluster)
+	return err == nil && len(id) == 16 && len(c.SealKey) == ed25519.PublicKeySize
+}
+
+const CodeClusterRequired = "cluster_required"
+
 type TerminalSeal struct {
 	TerminalGeneration
 	Signature []byte `json:"signature"`

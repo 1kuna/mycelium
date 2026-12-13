@@ -271,6 +271,16 @@ func TestMemberFailover(t *testing.T) {
 			_, err = leader.Leave(ctx, report.Machine, true)
 			must(t, err)
 		}
+		must(t, leader.Tick(ctx))
+		file, found, err := leader.IndexedFile(ref(1).SHA256)
+		must(t, err)
+		if !found || file != ref(1) {
+			t.Fatal("checkpoint missing from the cold index")
+		}
+		must(t, leader.SweepFiles(ctx, time.Now().Add(-DefaultFileRetention), func(_ context.Context, f contract.FileRef) error {
+			t.Fatalf("unexpected removal %v", f)
+			return nil
+		}))
 		previous = term
 		must(t, leader.Close())
 	}

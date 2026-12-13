@@ -129,7 +129,7 @@ func (s *deliveryScan) scan(v *paged.View, table string, now time.Time, retentio
 			recv = contract.Receiver{}
 		}
 		digest := recv.Digest()
-		d.outcome.Fence = contract.DeliveryFence{Term: v.Root().Term, Row: uint64(n), Attempt: uint64(d.outcome.Failures) + 1, Receiver: digest, Digest: deliveryBinding(d.id, raw, d.target, d.finished, digest)}
+		d.outcome.Fence = contract.DeliveryFence{ID: d.id, Term: v.Root().Term, Row: uint64(n), Attempt: uint64(d.outcome.Failures) + 1, Receiver: digest, Digest: deliveryBinding(d.id, raw, d.target, d.finished, digest)}
 		if submission {
 			d.submission.Outcome = d.outcome
 			if s.oldest == nil || d.created.Before(s.oldest.Payload.SubmittedAt) {
@@ -240,8 +240,11 @@ func (m *Member) FailedSubmissions(ctx context.Context) (int, error) {
 	return m.failed(ctx, store.SubmissionDeliveries, m.clock.Now())
 }
 
-func (m *Member) recordDelivery(ctx context.Context, op command.Op, result contract.WebhookOutcome) error {
+func (m *Member) recordDelivery(ctx context.Context, op command.Op, id string, result contract.WebhookOutcome) error {
 	f := result.Fence
+	if id == "" || id != f.ID {
+		return command.ErrConflict
+	}
 	e := command.Event{Op: op, Ordinal: f.Row, Attempt: f.Attempt, Digest: f.Digest}
 	switch result.Error {
 	case "":
@@ -267,10 +270,10 @@ func (m *Member) recordDelivery(ctx context.Context, op command.Op, result contr
 	return m.orderEvent(ctx, f.Term, e, nil)
 }
 func (m *Member) RecordCompletionDelivery(ctx context.Context, id string, r contract.WebhookOutcome) error {
-	return m.recordDelivery(ctx, command.RecordCompletionDelivery, r)
+	return m.recordDelivery(ctx, command.RecordCompletionDelivery, id, r)
 }
 func (m *Member) RecordSubmissionDelivery(ctx context.Context, id string, r contract.WebhookOutcome) error {
-	return m.recordDelivery(ctx, command.RecordSubmissionDelivery, r)
+	return m.recordDelivery(ctx, command.RecordSubmissionDelivery, id, r)
 }
 
 // DeliverHealth orders the reconciliation once, then records one outcome

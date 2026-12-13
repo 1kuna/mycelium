@@ -1,0 +1,194 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"io"
+	"slices"
+	"strings"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/internal/command"
+	"mycelium/v7/internal/paged"
+	"mycelium/v7/shared"
+	"mycelium/v7/store"
+)
+
+var _ contract.Queue = (*Member)(nil)
+
+func (m *Member) IndexedFile(sha string) (contract.FileRef, bool, error) {
+	var row store.File
+	var found bool
+	err := m.read(context.Background(), func(v *paged.View) error {
+		var err error
+		found, err = pagedRow(v, store.Files, sha, &row)
+		return err
+	})
+	return row.FileRef, found, err
+}
+
+func (m *Member) OldestFiles() ([]contract.FileRef, error) {
+	var files []store.File
+	err := m.bulkRead(context.Background(), func(v *paged.View) error {
+		return planRows(v, store.Files, func(pin *paged.View, n int64) error {
+			var row store.File
+			if err := readWorkerJSON(pin, store.Column(store.Files, n, "data"), &row); err != nil {
+				return err
+			}
+			files = append(files, row)
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(files, func(a, b store.File) int {
+		if c := a.Seen.Compare(b.Seen); c != 0 {
+			return c
+		}
+		return strings.Compare(a.SHA256, b.SHA256)
+	})
+	refs := make([]contract.FileRef, len(files))
+	for i, f := range files {
+		refs[i] = f.FileRef
+	}
+	return refs, nil
+}
+
+func (m *Member) RecordStoreRefusal(machine, stage, remedy string, bytes uint64) error {
+	return m.request(context.Background(), command.Request{Op: command.RecordStoreRefusal, First: machine, Second: stage, Third: remedy, RefusedBytes: bytes}, nil, 0, true, nil)
+}
+
+// Resume the existing sweep before selecting any new names. An interrupted
+// unlink is repeated against its still-fenced name, including after election.
+func (m *Member) SweepFiles(ctx context.Context, before time.Time, remove func(context.Context, contract.FileRef) error) error {
+	m.sweep.Lock()
+	defer m.sweep.Unlock()
+	term := m.LeaderTerm()
+	var state sweepState
+	if err := m.read(ctx, func(v *paged.View) error {
+		var err error
+		state, err = readSweep(v)
+		return err
+	}); err != nil {
+		return err
+	}
+	if state.Revision == 0 {
+		if err := m.orderEvent(ctx, term, command.Event{Op: command.CondemnFiles, Cutoff: before.UnixNano()}, nil); err != nil {
+			return err
+		}
+	}
+	var first error
+	for {
+		event, err := m.exec.nextUnlink(ctx, func(ctx context.Context, ref contract.FileRef, _ uint64) error {
+			if _, err := m.Barrier(ctx, term); err != nil {
+				return err
+			}
+			return remove(ctx, ref)
+		})
+		if event.Op != command.FinishFileSweep {
+			if errors.Is(err, io.EOF) {
+				return first
+			}
+			return err
+		}
+		if first == nil {
+			first = err
+		}
+		if err := m.orderEvent(ctx, term, event, nil); err != nil {
+			return err
+		}
+	}
+}
+
+func (m *Member) Tick(ctx context.Context) error {
+	term := m.LeaderTerm()
+	facts, err := m.choices(term, 0)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	q := m.contact
+	m.mu.Unlock()
+	if q == nil || q.openedAt.UnixNano() != facts.OpenedAt {
+		return shared.ErrUnavailable
+	}
+	machines := map[string]*machine{}
+	rows := map[string]uint64{}
+	rounds := map[string]uint64{}
+	err = m.bulkRead(ctx, func(v *paged.View) error {
+		return planRows(v, store.Machines, func(pin *paged.View, n int64) error {
+			host := new(machine)
+			if err := readWorkerJSON(pin, store.Column(store.Machines, n, "data"), &host.rec); err != nil {
+				return err
+			}
+			if err := host.restoreSample(pin, term, false); err != nil {
+				return err
+			}
+			id := host.rec.ID
+			machines[id], rows[id] = host, uint64(n)
+			var receipt decisionReceipt
+			key := checkinPrefix + id
+			err := readWorkerJSON(pin, workerKey(workerReceipt, key), &receipt)
+			if errors.Is(err, paged.ErrMissing) {
+				var legacy store.Receipt
+				if _, err := readWorkerRow(pin, "receipts", key, &legacy); err != nil {
+					return err
+				}
+				rounds[id] = legacy.Round
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if receipt.Round == nil {
+				return paged.ErrCorrupt
+			}
+			rounds[id] = receipt.Round.Round
+			return nil
+		})
+	})
+	if err != nil {
+		return err
+	}
+	q.mu.Lock()
+	q.machines = machines
+	for id, host := range machines {
+		q.bindContact(&host.rec)
+		q.contactMu.Lock()
+		c := q.contacts[id]
+		c.round = rounds[id]
+		q.contacts[id] = c
+		q.contactMu.Unlock()
+	}
+	q.mu.Unlock()
+	for id, host := range machines {
+		if host.lost {
+			continue
+		}
+		var due command.Event
+		err := q.admitLoss(id, rows[id], func(event command.Event) error { due = event; return nil })
+		if errors.Is(err, command.ErrConflict) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		err = m.orderEvent(ctx, term, due, func() error {
+			return q.admitLoss(id, rows[id], func(current command.Event) error {
+				if current != due {
+					return command.ErrConflict
+				}
+				return nil
+			})
+		})
+		if err != nil && !errors.Is(err, command.ErrConflict) {
+			return err
+		}
+	}
+	if err := m.orderEvent(ctx, term, command.Event{Op: command.Tick}, nil); err != nil {
+		return err
+	}
+	return m.orderEvent(ctx, term, command.Event{Op: command.Plan}, nil)
+}

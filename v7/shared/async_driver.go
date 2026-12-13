@@ -52,6 +52,7 @@ type validationResult struct {
 type asyncDriver struct {
 	*asyncRound
 	bootState            *Node
+	lead                 atomic.Uint64
 	term                 atomic.Uint64
 	termMu               sync.Mutex
 	termContext          context.Context
@@ -307,6 +308,7 @@ func (d *asyncDriver) run(ctx context.Context) error {
 		}
 		d.maybeCompact(ctx)
 		status := d.owner.raw.BasicStatus()
+		d.lead.Store(status.Lead)
 		var foreground, background chan *decisionCall
 		if !d.bootState.rejoining && d.leader(status.Term) {
 			d.setTerm(status.Term)
