@@ -33,10 +33,14 @@
     <CustomAction Id="RemoveRunnerAccount" BinaryKey="AccountAction"
                   ExeCommand="_personal-windows runner-remove"
                   Execute="commit" Impersonate="no" Return="check" />
+    <CustomAction Id="RemoveRetiredHostBridge" BinaryKey="AccountAction"
+                  ExeCommand="_personal-windows remove-retired-host-bridge"
+                  Execute="commit" Impersonate="yes" Return="check" />
     <InstallExecuteSequence>
       <Custom Action="RollbackRunnerAccount" After="InstallFiles">NOT Installed AND NOT WIX_UPGRADE_DETECTED</Custom>
       <Custom Action="CreateRunnerAccount" After="RollbackRunnerAccount">NOT Installed AND NOT WIX_UPGRADE_DETECTED</Custom>
       <Custom Action="RemoveRunnerAccount" After="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="RemoveRetiredHostBridge" After="CreateRunnerAccount">NOT Installed</Custom>
     </InstallExecuteSequence>
     <Feature Id="App" Title="Mycelium" Level="1">
       <ComponentRef Id="Binaries" />

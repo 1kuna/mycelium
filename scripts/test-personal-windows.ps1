@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)][string] $Msi,
     [Parameter(Mandatory)][string] $PreviousMsi,
+    [Parameter(Mandatory)][string] $PreviousVersion,
     [Parameter(Mandatory)][string] $Version
 )
 $ErrorActionPreference = 'Stop'
@@ -34,7 +35,7 @@ function Assert-Install([string] $Version) {
 }
 
 Install-Msi '/i' $PreviousMsi 'install'
-Assert-Install 'windows-msi-fixture'
+Assert-Install $PreviousVersion
 $key = 'HKLM:\SOFTWARE\MyceliumWindowsRunner'
 $user = Get-ItemPropertyValue -LiteralPath $key -Name User
 $runner = Get-LocalUser -Name $user
@@ -44,9 +45,41 @@ if (Get-LocalGroupMember -Group $manager | Where-Object SID -eq $runner.SID) {
 }
 $marker = Join-Path $env:LOCALAPPDATA 'Mycelium/worker/installer-test-marker'
 Set-Content -LiteralPath $marker -Value 'retained worker data'
+
+$bridge = Join-Path $env:LOCALAPPDATA 'MyceliumHostBridge'
+$helper = Join-Path $bridge 'myce-host-bridge.exe'
+$config = Join-Path $bridge 'bridge.json'
+$keep = Join-Path $bridge 'user.txt'
+New-Item -ItemType Directory -Path $bridge | Out-Null
+Set-Content -LiteralPath $helper -Value 'retired bridge binary'
+Set-Content -LiteralPath $config -Value 'retired bridge credential'
+Set-Content -LiteralPath $keep -Value 'user file'
+$run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+if (!(Test-Path -LiteralPath $run)) { New-Item -Path $run | Out-Null }
+Set-ItemProperty -LiteralPath $run -Name 'MyceliumHostBridge' -Value ('"' + $helper + '" serve')
+Set-ItemProperty -LiteralPath $run -Name 'MyceliumHostBridgeTestUnrelated' -Value 'unrelated startup entry'
+$taskName = 'MyceliumHostBridge-Setup'
+$taskArgs = '-NoProfile -ExecutionPolicy Bypass -File "' + $env:RUNNER_TEMP +
+    '\Setup.ps1" -Action Install -Receipt "' + $env:RUNNER_TEMP + '\receipt.json" -TaskName ' + $taskName
+$taskAction = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe') -Argument $taskArgs
+Register-ScheduledTask -TaskName $taskName -Action $taskAction -User (whoami.exe) | Out-Null
+
 Install-Msi '/i' $Msi 'upgrade'
 Assert-Install $Version
 if ((Get-LocalUser -Name $user).SID -ne $runner.SID) { throw 'Upgrade replaced the native runner account' }
+foreach ($file in @($helper, $config)) {
+    if (Test-Path -LiteralPath $file) { throw 'Upgrade left a retired host bridge file' }
+}
+if (Get-ItemProperty -LiteralPath $run -Name 'MyceliumHostBridge' -ErrorAction SilentlyContinue) {
+    throw 'Upgrade left the retired host bridge startup entry'
+}
+if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
+    throw 'Upgrade left the retired host bridge setup task'
+}
+if ((Get-Content -LiteralPath $keep) -ne 'user file' -or
+    (Get-ItemPropertyValue -LiteralPath $run -Name 'MyceliumHostBridgeTestUnrelated') -ne 'unrelated startup entry') {
+    throw 'Upgrade modified an unrelated file or startup entry'
+}
 Install-Msi '/x' $Msi 'uninstall'
 if (Get-LocalUser -Name $user -ErrorAction SilentlyContinue) { throw 'Uninstall left the native runner account' }
 if (Test-Path -LiteralPath $key) { throw 'Uninstall left the native runner credentials' }

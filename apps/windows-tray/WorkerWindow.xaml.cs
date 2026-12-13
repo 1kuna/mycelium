@@ -103,9 +103,38 @@ public partial class WorkerWindow : Window
         ToggleButton.Content = worker == null ? "Turn _On" : "Turn _Off";
     }
 
-    private string? ChooseStorage()
+    private static string? LargestStorageDrive()
+    {
+        string? path = null;
+        long mostFree = 0;
+        foreach (var drive in DriveInfo.GetDrives())
+        {
+            try
+            {
+                if (drive.DriveType != DriveType.Fixed || !drive.IsReady || drive.DriveFormat != "NTFS")
+                    continue;
+                long free = drive.AvailableFreeSpace;
+                if (free > mostFree)
+                {
+                    mostFree = free;
+                    path = drive.RootDirectory.FullName;
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+        return path;
+    }
+
+    private string? ChooseStorage(bool joining = false)
     {
         var dialog = new OpenFolderDialog { Title = "Choose a folder for Mycelium storage" };
+        if (joining && LargestStorageDrive() is string drive)
+        {
+            dialog.InitialDirectory = drive == Path.GetPathRoot(Environment.SystemDirectory)
+                ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+                : drive;
+        }
         if (dialog.ShowDialog(this) != true)
             return null;
         return Path.Combine(dialog.FolderName, "Mycelium");
@@ -113,7 +142,7 @@ public partial class WorkerWindow : Window
 
     private async void Join(object sender, RoutedEventArgs e)
     {
-        string? path = ChooseStorage();
+        string? path = ChooseStorage(joining: true);
         if (path == null)
             return;
         string invite = Invite.Password;
