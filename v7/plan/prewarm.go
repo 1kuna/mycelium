@@ -64,7 +64,7 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 	switch {
 	case !m.Prewarm:
 		state.Detail = "waiting for the worker to support background preparation"
-	case r.preparationDiskBlocked():
+	case p.preparationDiskBlocked(r):
 		state.Detail = fmt.Sprintf("waiting for disk headroom (%d bytes needed, %d bytes available above the floor)",
 			r.preparationDisk(), max(0, r.m.disk))
 	}
@@ -92,7 +92,7 @@ func (p *pass) canPrepare(r *route) bool {
 	if state.RetryAt != nil && p.now.Before(*state.RetryAt) {
 		return false
 	}
-	if !m.v.Prewarm || m.block != nil || r.preparationDiskBlocked() {
+	if !m.v.Prewarm || m.block != nil || p.preparationDiskBlocked(r) {
 		return false
 	}
 	if state.State == contract.EnvironmentBuilding {
@@ -108,10 +108,17 @@ func (p *pass) canPrepare(r *route) bool {
 	return m.v.BuildRAM == 0 && m.v.Sample.FreeCPUs >= 1
 }
 
-func (r *route) preparationDiskBlocked() bool {
+func (p *pass) preparationDiskBlocked(r *route) bool {
 	m := r.m
-	return r.diskBlocked && m.preparationKey != r.missing.Key || m.v.Sample.AtDiskFloor() ||
-		m.v.Environments[r.missing.Key].State != contract.EnvironmentBuilding && m.disk+m.preparationDisk < clampBytes(r.preparationDisk())
+	room, blocked := m.disk, r.diskBlocked
+	// Only the candidate ledger has already debited this recipe. Share
+	// that staging charge once, then check this job's own scratch too.
+	if p.s.ProtectOpenings && m.preparationKey == r.missing.Key {
+		room += m.preparationDisk
+		blocked = room < r.scratch
+	}
+	return blocked || m.v.Sample.AtDiskFloor() ||
+		m.v.Environments[r.missing.Key].State != contract.EnvironmentBuilding && room < clampBytes(r.preparationDisk())
 }
 
 func (r *route) preparationDisk() uint64 {
@@ -125,7 +132,7 @@ func (p *pass) readyEnvironment(j *job, r *route) {
 }
 
 func (p *pass) waitForEnvironment(j *job, r *route) {
-	if r.preparationDiskBlocked() {
+	if p.preparationDiskBlocked(r) {
 		m := r.m.v.ID
 		p.out.DiskNeed[m] = max(p.out.DiskNeed[m], r.preparationDisk())
 	}
