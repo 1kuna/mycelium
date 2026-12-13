@@ -69,7 +69,7 @@ type Checkin struct {
 	PublicEnvironments bool                              `json:"public_environments,omitempty"` // can retain read-only public environments for ephemeral jobs
 	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`        // active and failed builds by recipe key
 	PreparationLog     *PreparationLog                   `json:"preparation_log,omitempty"`     // private to the receipt's job logs, never a planner input
-	BuildStaging       map[string]uint64                 `json:"build_staging"`                 // build sizes by needed key; absent on older workers
+	BuildStaging       map[string]uint64                 `json:"build_staging"`                 // measured build sizes by recipe key; absent on older workers
 }
 
 // CheckinWire preserves the frozen JSON object, including fields which

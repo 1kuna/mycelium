@@ -3570,3 +3570,50 @@ archive = {url = "https://files.pythonhosted.org/fixture-1.0-py3-none-any.whl", 
 		t.Fatalf("submit after storage recovery in the same session: %v", err)
 	}
 }
+
+// A new job can arrive before the first demand reply or during a download.
+func TestStagingInventoryBeforeDemand(t *testing.T) {
+	h := newHarness(t)
+	w := h.w
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "sizes.json"), []byte(`{"image":4294967296}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w.cfg.Envs = env.New(dir, files.NewSweeper(), h.runner)
+	const gb = 1 << 30
+	now := w.clock.Now()
+	m := contract.MachineView{
+		ID: "a", Role: "node", Fresh: true, Lending: true, Prewarm: true,
+		Inventory: contract.Inventory{
+			Kind:        contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}, MemoryLayout: "discrete"},
+			LogicalCPUs: 8, RAMBytes: 32 * gb, Chassis: "server", IsolatedEnvironmentBuilds: "ready",
+		},
+		Sample: contract.Sample{At: now, FreeCPUs: 8,
+			Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 * gb, FreeBytes: 32 * gb}},
+			Disk:  []contract.DiskVolume{{ID: "root", TotalBytes: 100 * gb, FreeBytes: 43 * gb, FloorBytes: 40 * gb}},
+		},
+	}
+	j := contract.JobView{
+		ID: "job", Project: "p", Class: "production", State: contract.StateQueued, Ready: true, Queued: now.Add(-time.Hour),
+		Variants: []contract.Variant{{
+			Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}, CPUCores: 1, FirstRunHost: gb,
+			Environment: &contract.EnvironmentRecipe{Key: "plain", ImageKey: "image"},
+		}},
+	}
+	for _, cluster := range []string{"", "test"} {
+		w.cfg.Cluster = cluster
+		for _, private := range []bool{false, true} {
+			w.noRetainedData = private
+			host := m
+			if private {
+				host.Inventory.StorageRole = contract.NoRetainedData
+			}
+			host.BuildStaging = w.checkin().BuildStaging
+			p := plan.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{host}, Jobs: []contract.JobView{j},
+				Needed: map[string]string{"image": "production", "plain": "production"}})
+			if len(p.Starts) != 0 || len(p.Prewarm) != 0 || p.DiskNeed[m.ID] != 8*gb {
+				t.Errorf("cluster=%q private=%t staging=%v prewarm=%v starts=%v disk=%v", cluster, private, host.BuildStaging, p.PrewarmJobs, len(p.Starts), p.DiskNeed)
+			}
+		}
+	}
+}
