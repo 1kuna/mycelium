@@ -443,6 +443,7 @@ func sealDemandPage(tx *sql.Tx, c *demandCursor) error {
 // demandReader is constructed only by the rehearsal. Its caller supplies
 // the current-read barrier, independently for each page and confirmation.
 type demandReader struct {
+	clock        contract.Clock
 	data         *paged.Store
 	dir, cluster string
 	mu           sync.Mutex
@@ -472,7 +473,7 @@ func (d *demandReader) fetch(ctx context.Context, version contract.DemandVersion
 		if err != nil {
 			return err
 		}
-		active := time.Now().Before(d.expires)
+		active := d.clock.Now().Before(d.expires)
 		if version != current && (!active || version != d.target) {
 			return contract.ErrStale
 		}
@@ -519,7 +520,7 @@ func (d *demandReader) fetch(ctx context.Context, version contract.DemandVersion
 			d.expires = time.Time{}
 			return err
 		}
-		if d.data.Current().Term != term || !time.Now().Before(d.expires) {
+		if d.data.Current().Term != term || !d.clock.Now().Before(d.expires) {
 			return contract.ErrStale
 		}
 		reply.Manifest = manifest

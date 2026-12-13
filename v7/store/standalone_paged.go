@@ -127,6 +127,7 @@ func (s *PagedStandalone) Read(ctx context.Context, fn func(*paged.View) error) 
 }
 
 type PagedTx struct {
+	replayV1         bool
 	b                *paged.Batch
 	seq, at, ordinal int64
 	err              error
@@ -589,9 +590,14 @@ func (t *PagedTx) StageJob(j *PagedJob) (int64, error) {
 	return row, t.scalar(Jobs, row, 2, raw)
 }
 
+// ReplayV1 preserves the original ordered effects before worker indexes existed.
+func (t *PagedTx) ReplayV1() { t.replayV1 = true }
+
 func (t *PagedTx) PutAttempt(a *PagedAttempt) error {
-	if err := t.productionUse(a); err != nil {
-		return err
+	if !t.replayV1 {
+		if err := t.productionUse(a); err != nil {
+			return err
+		}
 	}
 	raw, err := encodeControl(a)
 	if err != nil {
@@ -652,8 +658,10 @@ func (j *PagedJob) projectLabels(b *paged.Batch, owner uint64) error {
 }
 
 func (t *PagedTx) PutJob(j *PagedJob) error {
-	if err := indexDemandJob(t.b, j); err != nil {
-		return err
+	if !t.replayV1 {
+		if err := indexDemandJob(t.b, j); err != nil {
+			return err
+		}
 	}
 	if len(j.Notify) > ProjectInlineLimit || len(j.Spec.Project) > ProjectInlineLimit {
 		return paged.ErrBase
