@@ -5,8 +5,6 @@ import json
 import math
 import re
 
-from aiohttp import ClientError, ClientSession, ClientTimeout
-
 
 class Refusal(Exception):
     def __init__(self, status, code, message, **details):
@@ -27,6 +25,20 @@ TARGETS = [
     {"os": "linux", "arch": "arm64", "platform": "cuda"},
     {"os": "linux", "arch": "amd64", "platform": "xpu"},
 ]
+
+
+def check_shards(names, quantization):
+    """Require one complete GGUF in load order, including for pinned drafts."""
+    base = None
+    for index, name in enumerate(names, 1):
+        match = _WEIGHT.fullmatch(name)
+        if (not match or match["quant"].upper() != quantization
+                or (base is not None and match["base"] != base)
+                or int(match["count"] or 1) != len(names) or int(match["index"] or 1) != index):
+            raise ValueError("expected a complete set of GGUF shards")
+        base = match["base"]
+    if not names:
+        raise ValueError("expected a complete set of GGUF shards")
 
 
 @dataclass(frozen=True)
@@ -57,6 +69,8 @@ class Model:
         return cls(body["model"], repo[1], body["revision"], context, quant)
 
     async def resolve(self):
+        from aiohttp import ClientError, ClientSession, ClientTimeout
+
         url = f"https://huggingface.co/api/models/{self.repo}/revision/{self.revision}?blobs=true"
         try:
             async with ClientSession(timeout=ClientTimeout(total=30)) as session:
@@ -101,16 +115,17 @@ class Model:
             raise Refusal(422, "quantization_required", "select one unambiguous GGUF quantization",
                           quantizations=quants)
         parts = sorted(selected[0], key=lambda part: part[1]["rfilename"])
-        files = []
-        for index, (match, item) in enumerate(parts, 1):
-            if int(match["count"] or 1) != len(parts) or int(match["index"] or 1) != index:
-                raise Refusal(422, "incomplete_weights", "expected a complete set of GGUF shards")
+        files = [item["rfilename"] for _, item in parts]
+        try:
+            check_shards(files, parts[0][0]["quant"].upper())
+        except ValueError as exc:
+            raise Refusal(422, "incomplete_weights", str(exc)) from exc
+        for _, item in parts:
             lfs = item.get("lfs")
             if (not isinstance(lfs, dict) or type(lfs.get("size")) is not int or lfs["size"] <= 0
                     or lfs["size"] != item.get("size") or not isinstance(lfs.get("sha256"), str)
                     or not re.fullmatch("[0-9a-f]{64}", lfs["sha256"])):
                 raise Refusal(422, "unverified_weights", "every GGUF shard needs a size and SHA-256")
-            files.append(item["rfilename"])
         return {"repo": self.repo, "revision": self.revision, "files": files}
 
 

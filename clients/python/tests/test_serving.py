@@ -78,6 +78,603 @@ def engine(origin):
                 access_log=None, shutdown_timeout=0.1)
 
 
+@unittest.skipUnless(os.name == "posix", "gateway requires POSIX locks")
+class QualificationTests(unittest.TestCase):
+    def setUp(self):
+        from mycelium.qualification import digest
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.client = Mock(url="test")
+        self.store = self.reopen()
+
+        def shard(name):
+            return dict(name=name, size_bytes=100, sha256=digest(name))
+
+        weights = dict(repo="example/target", revision="a" * 40, quantization="Q4_K_M",
+                       files=[shard(f"Target-Q4_K_M-{n:05}-of-00003.gguf") for n in range(1, 4)])
+        draft = dict(repo="another/draft", revision="b" * 40, quantization="BF16",
+                     files=[shard("Draft-BF16.gguf")])
+        target = dict(model="Chat", native_window=1048576, reference=weights, adapters=[], processors=[],
+                      tokenizer=digest("tokenizer"), template=digest("template"))
+        engine = dict(source="llama.cpp", revision="c" * 40, archive=digest("archive"),
+                      binary=digest("server"), environment=digest("lock"), adapter="gguf-v1")
+        speculator = dict(source=digest(draft), method="draft-dflash2", depth=4,
+                          kv_k="f16", kv_v="f16", verifier="target")
+        self.candidate = dict(target=digest(target), weights=digest(weights), provenance="reference",
+                              engine=engine, draft=speculator, kv_k="q8_0", kv_v="q8_0",
+                              batch=512, microbatch=256, cores=1, threads=1, offload="all",
+                              cards=1, slots=1, window=272000, flags={"fit": "off", "kv-unified": True})
+        grid = {name + suffix: dict(prompt_tokens=n, output_tokens=m)
+                for suffix, m in (("", 32), ("-sustained", 1024))
+                for name, n in (("short", 64), ("middle", 8192), ("long", 272000 - m))}
+        self.manifest = dict(schema=1, target=target, draft_sources=[draft], candidates=[self.candidate],
+                             suite=digest("suite"), policy=digest("policy"), workloads=grid)
+        self.hardware = dict(os="linux", arch="arm64", cpu="example", isa="asimd", backend="cuda",
+                             device="accelerator", layout="unified", ram_bytes=64 << 30, device_bytes=None,
+                             topology="one", driver="1", runtime="2")
+        self.files = {"target/" + part["name"]: part["sha256"] for part in weights["files"]}
+        self.files["draft/Draft-BF16.gguf"] = draft["files"][0]["sha256"]
+        self.files["engine/archive"] = engine["archive"]
+        self.files["relay.key"] = digest("private")
+        self.job_id = "eval"
+        self.bind_report()
+
+    def reopen(self):
+        from mycelium.qualification import QualificationStore
+        return QualificationStore(self.root, self.client)
+
+    def bind_report(self):
+        from mycelium.qualification import digest
+        cells = {}
+        for name, bucket in self.manifest["workloads"].items():
+            cells[name] = [dict(bucket, sequences=n, repeat=i, cpu_us=1000, combined_bytes=26 << 30,
+                                prefill_us=1000, decode_us=i * 10, elapsed_us=1000 + i * 10)
+                           for n in range(1, self.candidate["slots"] + 1) for i in range(1, 4)]
+        self.report = dict(schema=1, manifest=digest(self.manifest), candidate=digest(self.candidate),
+                           execution=digest(self.hardware), harness="v1", trial="one", disposition="pass",
+                           cells=cells, limits=dict(combined_bytes=27 << 30, cores=1, cards=1), failures=[])
+
+    def observe(self, *, argv=None, overrides=None):
+        import hashlib
+        from mycelium.qualification import sidecar_command
+
+        device = dict(id="cuda:0", platform="cuda", fingerprint="card",
+                      unified=self.hardware["layout"] == "unified", memory_bytes=self.hardware["device_bytes"])
+        kind = dict(os="linux", arch="arm64", memory_layout=self.hardware["layout"])
+        inventory = dict(kind=kind, ram_bytes=64 << 30, fingerprint="host", devices=[device])
+        self.client.status.return_value = dict(machines=[dict(id="worker", fresh=True, inventory=inventory)])
+        ref = dict(id=self.job_id, attempt=1)
+        inputs = {name: dict(sha256=sha, size_bytes=100) for name, sha in self.files.items()}
+        source = dict(sha256=self.candidate["engine"]["environment"], size_bytes=100)
+        launch = dict(ref=ref, project="fixture", devices=["cuda:0"], cores=1, inputs=inputs,
+                      source=source, variant={"isolation": "sandboxed"})
+        launch["class"] = "eval"
+        attempt = self.root / self.job_id
+        attempt.mkdir(exist_ok=True)
+        custody = dict(ref=ref, session="session", started_at="2026-12-13T09:00:00Z",
+                       custody={"leader": 1, "ref": ref, "dirs": {"Root": str(attempt)}, "eval": True}, launch=launch)
+        (self.root / f"{self.job_id}-1.json").write_text(json.dumps(custody))
+        if argv is None:
+            argv = sidecar_command(self.manifest, self.candidate)
+        sidecar = dict(ref=ref, leader=1, machine="worker", inventory="host",
+                       session_sha256=hashlib.sha256(b"session").hexdigest(),
+                       devices=["cuda:0"], device_fingerprints=["card"], cores=1, files=inputs,
+                       port=8000, argv=[v.replace("{port}", "8000") for v in argv],
+                       source=source, binary=self.candidate["engine"]["binary"])
+        sidecar.update(overrides or {})
+        (attempt / ".myce-eval.json").write_text(json.dumps(sidecar))
+        self.accept()
+        self.client.get.return_value.update(state="running", release_confirmed=False)
+        self.capture()
+
+    def capture(self):
+        self.store.observe(self.job_id, self.root, {("host", ("card",)): self.hardware},
+                           self.manifest, self.candidate, lambda port: self.report)
+
+    def accept(self):
+        import hashlib
+        data = json.dumps(self.report).encode()
+        ref = dict(sha256=hashlib.sha256(data).hexdigest(), size_bytes=len(data))
+        peak = dict(attempt=1, session="session", machine="worker", memory_peak={"pools_gb": {"ram": 26}})
+        self.client.get.return_value = dict(id=self.job_id, attempt=1, state="succeeded", exit_code=0,
+                                            session="session", machine="worker", allocated_devices=["cuda:0"],
+                                            memory_attempts=[peak],
+                                            release_confirmed=True, finished_at="2026-12-13T10:00:00Z",
+                                            spec={"class": "eval", "project": "fixture"},
+                                            output_refs={"report.json": ref})
+        return data
+
+    def record(self):
+        self.observe()
+        self.accept()
+        return self.store.record(self.manifest, self.hardware, self.job_id)
+
+    def test_canonical_identity_and_complete_sources(self):
+        from mycelium.qualification import digest, parse_manifest
+        self.assertEqual(digest(self.manifest), digest(dict(reversed(list(self.manifest.items())))))
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            parse_manifest('{"schema":1,"schema":2}')
+        with self.assertRaises(ValueError):
+            digest({"seconds": 1.0})
+        for source in (self.manifest["target"]["reference"], *self.manifest["draft_sources"]):
+            files = source["files"]
+            with patch.dict(source, files=files[:-1]), self.assertRaisesRegex(ValueError, "shards"):
+                self.record()
+            with patch.dict(source, files=files + files), self.assertRaisesRegex(ValueError, "shards"):
+                self.record()
+        draft = self.manifest["draft_sources"][0]
+        draft["files"][0]["sha256"] = digest("other")
+        with self.assertRaisesRegex(ValueError, "draft"):
+            self.record()
+        self.candidate["draft"]["source"] = digest(draft)
+        with self.assertRaisesRegex(ValueError, "draft/.*sha256"):
+            self.record()
+
+    def test_verified_receipts_and_measurement_only_import(self):
+        data = self.accept()
+        with self.assertRaisesRegex(ValueError, "accepted"):
+            self.store.record(self.manifest, self.hardware, "eval", data + b" ")
+        for invalid in (dict(state="failed"), dict(release_confirmed=False), dict(id="other")):
+            with patch.dict(self.client.get.return_value, invalid), self.assertRaisesRegex(ValueError, "accepted"):
+                self.store.record(self.manifest, self.hardware, "eval", data)
+        with self.assertRaisesRegex(ValueError, "historical"):
+            self.store.record(self.manifest, self.hardware, "eval", data, measurement=self.report)
+        with self.assertRaisesRegex(ValueError, "job output"):
+            self.store.record(self.manifest, self.hardware, "eval", data)
+        self.report["cells"]["long"].pop()
+        with self.assertRaisesRegex(ValueError, "samples"):
+            self.record()
+        data = self.accept()
+        self.report["disposition"] = "measured"
+        recipe = self.store.record(self.manifest, self.hardware, "eval", data, measurement=self.report)
+        with self.assertRaisesRegex(ValueError, "passing"):
+            self.store.approve("scope", recipe, self.store.generation)
+        self.client.get.side_effect = AssertionError("result expired")
+        self.assertEqual(self.reopen().read(recipe)["report"], self.report)
+
+    def test_only_complete_passes_can_be_approved(self):
+        sample = self.report["cells"]["long"][0]
+        for invalid in (dict(sequences=2), dict(prompt_tokens=272000)):
+            with patch.dict(sample, invalid), self.assertRaisesRegex(ValueError, "capacity"):
+                self.record()
+        self.report["failures"] = ["wrong_answer"]
+        with self.assertRaisesRegex(ValueError, "failures"):
+            self.record()
+        self.report["disposition"] = "fail"
+        failed = self.record()
+        with self.assertRaisesRegex(ValueError, "passing"):
+            self.store.approve("scope", failed, self.store.generation)
+
+    def test_required_trials_per_occupancy_and_context(self):
+        self.candidate["slots"] = 2
+        self.bind_report()
+        cells = self.report["cells"]
+        with patch.dict(cells), self.assertRaisesRegex(ValueError, "occupancy 2: 0/3"):
+            for name in cells:
+                cells[name] = cells[name][:3]
+            self.record()
+        with patch.dict(cells), self.assertRaisesRegex(ValueError, "occupancy 1: 1/3"):
+            for name, samples in cells.items():
+                cells[name] = [samples[0], *samples[3:5]]
+            self.record()
+        with patch.dict(cells), self.assertRaisesRegex(ValueError, "middle at occupancy 1: 0/3"):
+            del cells["middle"]
+            self.record()
+        for count in (0, 2):
+            missing = f"middle at occupancy 2: {count}/3"
+            with patch.dict(cells, middle=cells["middle"][:3 + count]), self.assertRaisesRegex(ValueError, missing):
+                self.record()
+        with patch.dict(cells["middle"][-1], repeat=1), self.assertRaisesRegex(ValueError, "duplicate trial"):
+            self.record()
+        with patch.dict(cells["middle"][-1], prompt_tokens=64), self.assertRaisesRegex(ValueError, "context"):
+            self.record()
+        for name in ("combined_bytes", "cpu_us"):
+            with patch.dict(cells["long"][-1]), self.assertRaisesRegex(ValueError, f"{name} for long at occupancy 2"):
+                del cells["long"][-1][name]
+                self.record()
+        limits = self.report["limits"]
+        for name in ("combined_bytes", "cores", "cards"):
+            with patch.dict(limits), self.assertRaisesRegex(ValueError, name):
+                del limits[name]
+                self.record()
+        recipe = self.record()
+        self.store.approve("scope", recipe, self.store.generation)
+
+    def test_design_cells_are_lengths_not_labels_or_distinct_counts(self):
+        grid = self.manifest["workloads"]
+        with patch.dict(grid), self.assertRaisesRegex(ValueError, "short prompt × sustained"):
+            del grid["short-sustained"]
+            self.bind_report()
+            self.record()
+        for name, bucket in grid.items():
+            if name.endswith("-sustained"):
+                bucket["output_tokens"] = 64
+        self.bind_report()
+        with self.assertRaisesRegex(ValueError, "sustained generation"):
+            self.record()
+        # Fill a slot via a huge output without ever testing long prefill.
+        grid["long"] = dict(prompt_tokens=16384, output_tokens=32)
+        grid["long-sustained"] = dict(prompt_tokens=16384, output_tokens=272000 - 16384)
+        grid["short-sustained"]["output_tokens"] = 512
+        grid["middle-sustained"]["output_tokens"] = 512
+        self.bind_report()
+        with self.assertRaisesRegex(ValueError, "near-full prompt"):
+            self.record()
+        self.assertEqual(self.store.active("scope", "Chat"), (0, {}))
+
+    def test_selected_draft_and_every_launch_option_must_match(self):
+        from copy import deepcopy
+        from mycelium.qualification import digest, sidecar_command
+
+        other = deepcopy(self.manifest["draft_sources"][0])
+        other["files"] = [dict(name="Other-BF16.gguf", size_bytes=100, sha256=digest("other"))]
+        self.files["draft/Other-BF16.gguf"] = digest("other")
+        self.manifest["draft_sources"].append(other)
+        original = sidecar_command(self.manifest, self.candidate)
+        self.candidate["draft"]["source"] = digest(other)
+        self.bind_report()
+        with self.assertRaisesRegex(ValueError, "draft.path"):
+            self.observe(argv=original)
+        command = sidecar_command(self.manifest, self.candidate)
+        self.assertEqual(command[command.index("--host") + 1], "127.0.0.1")
+        wrong = command.copy()
+        wrong[wrong.index("--batch-size") + 1] = "128"
+        wrong[wrong.index("--ubatch-size") + 1] = "64"
+        with self.assertRaisesRegex(ValueError, "batch"):
+            self.observe(argv=wrong)
+        for flag, field in (("-m", "target.path"), ("-md", "draft.path"), ("--alias", "target.model"),
+                            ("--spec-type", "draft.method"), ("--spec-draft-n-max", "draft.depth"),
+                            ("--spec-draft-type-k", "draft.kv_k"), ("--spec-draft-type-v", "draft.kv_v"),
+                            ("-ctk", "kv_k"), ("-ctv", "kv_v"), ("-ngl", "offload"),
+                            ("--batch-size", "batch"), ("--ubatch-size", "microbatch"),
+                            ("--threads", "threads"), ("--parallel", "slots"), ("--ctx-size", "window"),
+                            ("--port", "port"), ("--fit", "flags.fit")):
+            wrong = command.copy()
+            wrong[wrong.index(flag) + 1] = "other"
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, field):
+                self.observe(argv=wrong)
+        with self.assertRaisesRegex(ValueError, "extra serving flags"):
+            self.observe(argv=command + ["-b", "128"])
+        for field, value in (("binary", digest("other")), ("inventory", "other"), ("device_fingerprints", ["other"]),
+                             ("session_sha256", "other"), ("machine", "other"), ("devices", ["cuda:1"]),
+                             ("cores", 2), ("ref", dict(id="other", attempt=1))):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field.removesuffix("_sha256")):
+                self.observe(overrides={field: value})
+        self.assertEqual(self.store.generation, 0)
+        # The intended draft really was launched, and both are staged.
+        self.observe()
+        forged = self.accept()
+        with self.assertRaisesRegex(ValueError, "job output"):
+            self.store.record(self.manifest, self.hardware, self.job_id, forged)
+        recipe = self.store.record(self.manifest, self.hardware, self.job_id)
+        self.store.approve("scope", recipe, self.store.generation)
+
+    def test_attempt_and_staged_artifacts_must_match(self):
+        self.observe()
+        self.accept()
+        for change in (dict(attempt=2), dict(machine="other"), dict(session="other"),
+                       dict(allocated_devices=["fake:0"]), dict(memory_attempts=[])):
+            with patch.dict(self.client.get.return_value, change), self.assertRaises(ValueError):
+                self.store.record(self.manifest, self.hardware, self.job_id)
+        self.job_id = "unstaged"
+        self.accept()
+        with self.assertRaisesRegex(ValueError, "independent launch"):
+            self.store.record(self.manifest, self.hardware, self.job_id)
+        with patch.dict(self.files, clear=True), self.assertRaisesRegex(ValueError, "engine.archive"):
+            self.observe()
+        for i, name in enumerate(self.files):
+            if name == "relay.key":
+                continue
+            self.job_id = f"swapped-{i}"
+            with patch.dict(self.files, {name: "f" * 64}), self.assertRaisesRegex(ValueError, "sha256|archive"):
+                self.observe()
+        self.assertEqual(self.store.generation, 0)
+
+    def test_staging_only_receipts_cannot_survive_upgrade_as_passes(self):
+        from mycelium.qualification import digest
+
+        recipe = self.record()
+        record = self.store.read(recipe)
+        receipt = record["receipt"]
+        launch = receipt["launch"]
+        launch["files"] = launch.pop("sidecar")["files"]
+        old = digest(record)
+        (self.root / (old + ".record")).write_text(json.dumps(record))
+        index = json.loads(self.store.index.read_bytes())
+        trial, = index["trials"]
+        index["trials"][trial] = old
+        self.store.index.write_text(json.dumps(index))
+        with self.assertRaisesRegex(ValueError, "independent launcher receipt"):
+            self.reopen().approve("scope", old, self.store.generation)
+
+    def test_discrete_peaks_cover_both_pools(self):
+        self.job_id = "discrete"
+        self.hardware.update(layout="discrete", device_bytes=32 << 30)
+        self.bind_report()
+        for row in self.report["cells"].values():
+            for sample in row:
+                del sample["combined_bytes"]
+                sample.update(host_bytes=2 << 30, device_bytes=23 << 30)
+        self.report["limits"] = dict(cores=1, cards=1, host_bytes=3 << 30, device_bytes=24 << 30)
+        self.observe()
+        self.accept()
+        peak = self.client.get.return_value["memory_attempts"][0]["memory_peak"]
+        peak["pools_gb"] = {"ram": 3}
+        for device in (0, 25):
+            peak["pools_gb"]["cuda:0"] = device
+            with self.assertRaisesRegex(ValueError, "queue peak for cuda:0"):
+                self.store.record(self.manifest, self.hardware, self.job_id)
+        peak["pools_gb"]["cuda:0"] = 24
+        recipe = self.store.record(self.manifest, self.hardware, self.job_id)
+        self.assertEqual(self.store.read(recipe)["receipt"]["peak_bytes"], {"ram": 3 << 30, "cuda:0": 24 << 30})
+
+    def test_observation_requires_matching_inventory_and_current_custody(self):
+        self.job_id = "changed"
+        with patch.dict(self.hardware, backend="fake"), self.assertRaisesRegex(ValueError, "inventory"):
+            self.observe()
+        running = self.client.get.return_value
+        with patch.dict(running, session="other"), self.assertRaisesRegex(ValueError, "custody"):
+            self.capture()
+        self.client.get.side_effect = [running, dict(running, attempt=2)]
+        with self.assertRaisesRegex(ValueError, "attempt changed"):
+            self.capture()
+        self.client.get.side_effect = None
+        (self.root / self.job_id / ".myce-eval.json").unlink()
+        with self.assertRaisesRegex(ValueError, "launcher receipt"):
+            self.capture()
+        self.accept()
+        with self.assertRaisesRegex(ValueError, "independent launch"):
+            self.store.record(self.manifest, self.hardware, self.job_id)
+
+    def test_unstaged_fake_eval_cannot_qualify_cuda(self):
+        from mycelium import Client
+
+        # The HTTPS tests need both workers immediately available. Give this
+        # eval its own queue, including the post-release memory sampling period.
+        if os.environ.get("MYCE_TEST_EVAL") != "1":
+            cli = os.environ.get("MYCE_TEST_CLI")
+            if not cli:
+                self.skipTest("set MYCE_TEST_CLI to run the disposable eval")
+            subprocess.run([cli, "dev", "--workers", "1", "--", "env", "MYCE_TEST_EVAL=1",
+                            sys.executable, "-m", "unittest", self.id()], check=True, timeout=60)
+            return
+        self.client = Client(timeout=15)
+        address = urlsplit(self.client.url)
+        self.assertEqual(address.scheme, "http")
+        self.assertTrue(ipaddress.ip_address(address.hostname).is_loopback)
+        code = "import pathlib,sys; pathlib.Path('report.json').write_text(sys.argv[1])"
+        job = self.client.submit({
+            "name": "unstaged", "project": "fixture", "class": "eval",
+            "needs": {"platform": ["fake"], "memory_gb": 1, "host_memory_gb": 1},
+            "run": {"command": [sys.executable, "-c", code, json.dumps(self.report)]},
+            "outputs": {"report.json": "results"},
+        })
+        result = self.client.wait(job["id"], timeout=30)
+        self.assertEqual(result["state"], "succeeded")
+        self.assertEqual(result["allocated_devices"], ["fake:0"])
+        data = self.client.download_result(job["id"], "report.json", self.root / "report.json")
+        self.root = self.root / "private"
+        store = self.reopen()
+        with self.assertRaisesRegex(ValueError, "independent launch"):
+            store.record(self.manifest, self.hardware, job["id"], data.read_bytes())
+        self.assertEqual(store.active("scope", "Chat"), (0, {}))
+
+    @unittest.skipUnless(os.environ.get("MYCE_TEST_SERVING") == "1", "requires the serving integration harness")
+    def test_real_launcher_receipt_and_operator_trials(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from copy import deepcopy
+        import hashlib
+        import tarfile
+        import urllib.request
+        from mycelium import Client
+        from mycelium.qualification import QualificationStore, digest, sidecar_command
+
+        if os.environ.get("MYCE_TEST_EVAL") != "1":
+            cli = os.environ["MYCE_TEST_CLI"]
+            fixture = Path(__file__).parent / "fixtures" / "eval.go"
+            subprocess.run(["go", "build", "-p=1", "-o", self.root / "binary", fixture], check=True)
+            subprocess.run([cli, "dev", "--workers", "1", "--fake-unified-memory", "--", "env",
+                            "MYCE_TEST_EVAL=1", "MYCE_TEST_SERVING=1", sys.executable,
+                            "-m", "unittest", self.id()], check=True, timeout=90,
+                           env=dict(os.environ, TMPDIR=str(self.root)))
+            return
+
+        client = Client(timeout=15)
+        self.assertTrue(ipaddress.ip_address(urlsplit(client.url).hostname).is_loopback)
+        tmp = Path(os.environ["TMPDIR"])
+        queue, = tmp.glob("myce-dev-*")
+        store = QualificationStore(self.root / "private", client)
+        inventory = client.status(sections="machines")["machines"][0]["inventory"]
+        device, = inventory["devices"]
+        self.hardware.update(os=inventory["kind"]["os"], arch=inventory["kind"]["arch"],
+                             backend=device["platform"], ram_bytes=inventory["ram_bytes"])
+        classes = {(inventory["fingerprint"], (device["fingerprint"],)): self.hardware}
+        binary = tmp / "binary"
+        bundle = self.root / "runtime.tar"
+        with tarfile.open(bundle, "w") as archive:
+            archive.add(binary, arcname="engine/binary")
+        source = client.upload_file(bundle, project="fixture", class_="eval")
+        files = {".myce-source.tar": source}
+        for name in (*self.files, "draft/Other-BF16.gguf"):
+            path = self.root / "input"
+            path.write_text(name)
+            files[name] = client.upload_file(path, project="fixture", class_="eval")
+        target = self.manifest["target"]
+        for part in target["reference"]["files"]:
+            part.update(files["target/" + part["name"]])
+        draft, = self.manifest["draft_sources"]
+        draft["files"][0].update(files["draft/Draft-BF16.gguf"])
+        other = deepcopy(draft)
+        other["files"] = [dict(name="Other-BF16.gguf", **files["draft/Other-BF16.gguf"])]
+        self.manifest["draft_sources"].append(other)
+        self.candidate.update(target=digest(target), weights=digest(target["reference"]),
+                              slots=2, batch=128, microbatch=64)
+        self.candidate["draft"]["source"] = digest(draft)
+        self.candidate["engine"].update(binary=hashlib.sha256(binary.read_bytes()).hexdigest(),
+                                        environment=source["sha256"], archive=files["engine/archive"]["sha256"])
+        self.bind_report()
+        self.report["limits"]["combined_bytes"] = 1 << 30
+
+        def measure(port):
+            def generate(row):
+                url = f"http://127.0.0.1:{port}/generate?output={row['output_tokens']}"
+                with urllib.request.urlopen(url, data=b"x" * row["prompt_tokens"], timeout=5) as response:
+                    self.assertEqual(response.read(), b"y" * row["output_tokens"])
+
+            # Fake inventory and synthetic per-sample metrics. The queue
+            # independently measures the real process tree's combined peak.
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                for samples in self.report["cells"].values():
+                    for row in samples:
+                        row["combined_bytes"] = 32 << 20
+                        list(pool.map(generate, [row] * row["sequences"]))
+            return self.report
+
+        with socket.socket() as listener:
+            listener.bind(("localhost", 0))
+            listener.settimeout(30)
+            listener.listen()
+            job = client.submit({
+                "name": "witnessed", "project": "fixture", "class": "eval", "isolation": "sandboxed",
+                "prepare_source": True, "files": files,
+                "needs": {"platform": ["fake"], "memory_gb": 1, "host_memory_gb": 1,
+                          "cpu_cores": 1, "network": True},
+                "run": {"command": ["engine/binary", "wait", f"localhost:{listener.getsockname()[1]}"],
+                        "sidecars": [{"name": "engine", "port": 0,
+                                      "command": sidecar_command(self.manifest, self.candidate),
+                                      "readiness": {"path": "/health", "timeout": "10s"}}]},
+            })
+            job_id = job["id"]
+            conn, _ = listener.accept()
+            with conn:
+                live = client.get(job_id)
+                custody = queue / "workers" / live["machine"] / "state" / "custody"
+                args = (job_id, custody, classes, self.manifest, self.candidate)
+                with patch.dict(self.candidate["draft"], source=digest(other)), self.assertRaisesRegex(ValueError, "draft.path"):
+                    store.observe(*args, measure)
+                with patch.dict(self.candidate, batch=512, microbatch=256), self.assertRaisesRegex(ValueError, "batch"):
+                    store.observe(*args, measure)
+                store.observe(*args, measure)
+                conn.sendall(b"y")
+        result = client.wait(job_id, timeout=30)
+        self.assertEqual(result["state"], "succeeded")
+        self.assertFalse(result.get("output_refs"))
+        recipe = store.record(self.manifest, self.hardware, job_id)
+        store.approve("scope", recipe, store.generation)
+        reopened = QualificationStore(store.root, client)
+        generation, recipes = reopened.active("scope", "Chat")
+        self.assertEqual((generation, list(recipes)), (2, [recipe]))
+        self.assertEqual(recipes[recipe]["report"], self.report)
+
+    def test_permanent_binding_and_trial_identity(self):
+        from mycelium.qualification import digest
+        recipe = self.record()
+        generation = self.store.generation
+        self.assertEqual(self.record(), recipe)
+        self.assertEqual(self.store.generation, generation)
+        self.report["limits"]["combined_bytes"] += 1
+        with self.assertRaisesRegex(ValueError, "conflicting"):
+            self.record()
+        self.job_id = "trial-reused"
+        with self.assertRaisesRegex(ValueError, "conflicting qualification trial"):
+            self.record()
+        self.store.revoke(recipe)
+        self.store = self.reopen()
+        self.manifest["target"]["template"] = digest("new template")
+        self.candidate["target"] = digest(self.manifest["target"])
+        self.bind_report()
+        self.job_id = "changed-model"
+        with self.assertRaisesRegex(ValueError, "already bound"):
+            self.record()
+
+    def test_scope_and_concurrent_revocation(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        original = self.record()
+        self.store.approve("one", original, self.store.generation)
+        self.hardware["driver"] = "2"
+        with self.assertRaisesRegex(ValueError, "report"):
+            self.record()
+        self.bind_report()
+        with self.assertRaisesRegex(ValueError, "conflicting launch"):
+            self.record()
+        self.job_id = "driver-update"
+        second = self.record()
+        self.store.approve("one", second, self.store.generation)
+        generation, recipes = self.store.active("one", "Chat")
+        self.assertEqual(set(recipes), {original, second})
+        self.assertEqual(self.store.active("one", "chat")[1], {})
+        self.assertEqual(self.store.active("two", "Chat")[1], {})
+        other = self.reopen()
+        race = Barrier(2)
+
+        def revoke():
+            race.wait()
+            other.revoke(original)
+
+        with ThreadPoolExecutor(1) as pool:
+            done = pool.submit(revoke)
+            race.wait()
+            try:
+                self.store.approve("two", original, generation)
+            except ValueError as exc:
+                self.assertIn("stale", str(exc))
+            done.result()
+        store = self.reopen()
+        self.assertEqual(set(store.active("one", "Chat")[1]), {second})
+        self.assertEqual(store.active("two", "Chat")[1], {})
+        with self.assertRaisesRegex(ValueError, "revoked"):
+            store.approve("two", original, store.generation)
+
+    def test_crash_before_index_replace_and_stale_approval(self):
+        from mycelium.checkpoint import _atomic_local
+
+        def interrupt(path, data):
+            if path == self.store.index:
+                raise OSError("interrupted")
+            _atomic_local(path, data)
+
+        with patch("mycelium.qualification._atomic_local", interrupt), self.assertRaises(OSError):
+            self.record()
+        store = self.reopen()
+        self.assertEqual(store.active("one", "Chat"), (0, {}))
+        orphan, = self.root.glob("*.record")
+        with self.assertRaisesRegex(ValueError, "uncommitted"):
+            store.approve("one", orphan.stem, 0)
+        recipe = self.record()
+        generation = store.generation
+        with patch("mycelium.qualification._atomic_local", interrupt), self.assertRaises(OSError):
+            store.approve("one", recipe, generation)
+        self.reopen().revoke(recipe)
+        with self.assertRaisesRegex(ValueError, "stale"):
+            store.approve("one", recipe, generation)
+        self.assertEqual(self.reopen().active("one", "Chat")[1], {})
+        orphan.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "digest"):
+            store.read(recipe)
+
+    def test_lost_revocation_reply(self):
+        from mycelium.checkpoint import _atomic_local
+
+        def lose_reply(path, data):
+            _atomic_local(path, data)
+            raise OSError("interrupted")
+
+        recipe = self.record()
+        self.store.approve("scope", recipe, self.store.generation)
+        generation = self.store.generation
+        with patch("mycelium.qualification._atomic_local", lose_reply), self.assertRaises(OSError):
+            self.store.revoke(recipe)
+        reopened = self.reopen()
+        reopened.revoke(recipe)
+        self.assertEqual(reopened.active("scope", "Chat"), (generation + 1, {}))
+        with self.assertRaisesRegex(ValueError, "stale"):
+            reopened.approve("scope", recipe, generation)
+
+
 @unittest.skipUnless(importlib.util.find_spec("aiohttp"), "install the serving extra")
 class StartupTests(unittest.IsolatedAsyncioTestCase):
     def one_worker(self):

@@ -128,6 +128,7 @@ func readPlan(path string) (*plan, error) {
 // launchStatus is what the launcher reports to the supervisor on fd 3, one
 // JSON line each: the moment main began (Started), then how it ended.
 type launchStatus struct {
+	Eval     *evalProof `json:"eval,omitempty"`
 	Ready    bool       `json:"ready,omitempty"`
 	Started  *time.Time `json:"started,omitempty"`
 	Code     int        `json:"code"`
@@ -421,6 +422,11 @@ func supervise(path string, disposable bool) int {
 			// The worker reports this moment as the command's start. The exit
 			// record carries it too, for a worker that couldn't read this file.
 			started = line.Started
+			if p.Eval != nil && line.Eval != nil {
+				if err := p.recordEval(line.Eval); err != nil {
+					fmt.Fprintln(os.Stderr, "mycelium runtime: record eval sidecar:", err)
+				}
+			}
 			if err := writeFileAtomic(startedPath(p.Dirs.Root), []byte(line.Started.Format(time.RFC3339Nano))); err != nil {
 				fmt.Fprintln(os.Stderr, "mycelium runtime: record the command's start:", err)
 			}
@@ -624,12 +630,16 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 		status.Close()
 		return st.Code, nil
 	}
+	var proof *evalProof
 	start := func(m member) (*launchMember, error) {
 		bin, err := lookPath(m.Argv[0], m.Env, m.Dir)
 		if err != nil {
 			return nil, err
 		}
 		cmd := &exec.Cmd{Path: bin, Args: m.Argv, Env: m.Env, Dir: m.Dir, Stdout: os.Stdout, Stderr: os.Stdout, SysProcAttr: &syscall.SysProcAttr{Setpgid: true}}
+		if p.Eval != nil && len(started) == 0 {
+			proof = p.verifyEval(cmd)
+		}
 		r := &launchMember{name: m.Name, cmd: cmd}
 		if err := r.start(); err != nil {
 			return nil, err
@@ -701,7 +711,7 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 		return fail(faultCommand, fmt.Errorf("command did not start: %w", err))
 	}
 	now := time.Now()
-	if data, err := json.Marshal(launchStatus{Started: &now}); err == nil {
+	if data, err := json.Marshal(launchStatus{Started: &now, Eval: proof}); err == nil {
 		status.Write(append(data, '\n'))
 	}
 	cause := ""
