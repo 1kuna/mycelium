@@ -780,25 +780,15 @@ func (c *Cache) measuredBytes(key string) uint64 {
 	return c.measuredSizes()[key]
 }
 
-// IsolatedStaging reports measurements for needed builds, even after eviction.
-func (c *Cache) IsolatedStaging(needed map[string]string) map[string]uint64 {
-	if len(needed) == 0 {
-		return map[string]uint64{}
-	}
-	return c.IsolatedStagingLookup(func(key string) bool { _, ok := needed[key]; return ok })
-}
-
-func (c *Cache) IsolatedStagingLookup(needed func(string) bool) map[string]uint64 {
+// IsolatedStaging reports measured sizes even after eviction. Only the
+// planner knows which recipes are needed when it considers a route.
+func (c *Cache) IsolatedStaging() map[string]uint64 {
 	out := map[string]uint64{}
 	for _, cache := range []*Cache{c, c.public, c.project} {
 		if cache == nil {
 			continue
 		}
-		for key, bytes := range cache.measuredSizes() {
-			if needed(key) {
-				out[key] = bytes
-			}
-		}
+		maps.Copy(out, cache.measuredSizes())
 	}
 	return out
 }

@@ -177,7 +177,6 @@ type worker struct {
 	buildCleanup []*env.BuildCleanupPending
 	prepLog      *contract.PreparationLog // serial builder's last failure until a successful check-in
 	prepFailures map[string]contract.EnvironmentPreparation
-	needed       map[string]string // immutable keys from the latest check-in reply
 }
 
 func newWorker(cfg Config) (*worker, error) {
@@ -804,11 +803,6 @@ func (w *worker) cycle(ctx context.Context) {
 		fresh = true
 	}
 	detailsReady := w.cfg.Cluster == "" || w.resolveDetails(&reply)
-	if detailsReady {
-		w.mu.Lock()
-		w.needed = reply.Needed
-		w.mu.Unlock()
-	}
 	if private {
 		// Build size history is useful even on hosts that must release
 		// all cache protection while the next detail transfer is pending.
@@ -1223,21 +1217,15 @@ func (w *worker) wheelImagesReadyLocked() bool {
 
 func (w *worker) checkin() contract.Checkin {
 	w.mu.Lock()
-	inv, needed, retain := w.inventory, w.needed, !w.noRetainedData
+	inv, retain := w.inventory, !w.noRetainedData
 	w.mu.Unlock()
 	var ready, cached []string
 	if retain {
 		ready, cached = w.cfg.Envs.Ready(inv), w.cfg.Stager.Cached()
 	}
 	var buildStaging map[string]uint64
-	if cache, ok := w.cfg.Envs.(interface {
-		IsolatedStagingLookup(func(string) bool) map[string]uint64
-	}); ok && w.cfg.Cluster != "" {
-		buildStaging = cache.IsolatedStagingLookup(w.demandNeeded)
-	} else if cache, ok := w.cfg.Envs.(interface {
-		IsolatedStaging(map[string]string) map[string]uint64
-	}); ok {
-		buildStaging = cache.IsolatedStaging(needed)
+	if cache, ok := w.cfg.Envs.(interface{ IsolatedStaging() map[string]uint64 }); ok {
+		buildStaging = cache.IsolatedStaging()
 	}
 	var unavailable []contract.AttemptRef
 	if runner, ok := w.cfg.Runner.(interface {
