@@ -461,7 +461,7 @@ func (s *jobStep) labels() error {
 func (s *jobStep) extension() error {
 	spec := s.req.value.(*submissionInput).submitted
 	name, version, _ := strings.Cut(spec.Extension, "@")
-	if s.f.Executor >= command.PlanExecutor && version == "" && spec.ExtensionDigest == "" {
+	if version == "" && spec.ExtensionDigest == "" {
 		digest, err := store.LatestRegistration(s.v, name)
 		if errors.Is(err, paged.ErrMissing) {
 			return fieldErr("extension_unknown", "extension", "extension is not registered")
@@ -736,9 +736,7 @@ func (s *jobStep) create() error {
 	spec.ExtensionDigest = s.Extension
 	if s.SpecRef != 0 {
 		spec = store.ControlSpec(spec)
-		if s.f.Executor == 1 {
-			spec.ExtensionDigest = ""
-		}
+
 	}
 	id := func(i int) string { return derivedID(s.f.Seed, "job", uint64(i)) }
 	j := pagedJob{SpecRef: s.SpecRef, PieceNumber: s.Child}
@@ -792,13 +790,11 @@ func (s *jobStep) manifest() error {
 		}
 		err := input.files.QueryRow("SELECT n FROM ordered WHERE name=?", []byte(dest)).Scan(&shared)
 		if err == nil {
-			if s.f.Executor >= command.WorkerExecutor {
-				_, original, err := input.file(s.v, shared)
-				if err != nil {
-					return err
-				}
-				shadowed = original.SizeBytes
+			_, original, err := input.file(s.v, shared)
+			if err != nil {
+				return err
 			}
+			shadowed = original.SizeBytes
 			shadow := paged.Key{Space: paged.Shadow, Owner: s.SpecRef, Seq: key.Seq, Ordinal: shared}
 			if err := putJSON(s.tx.Batch(), shadow, true); err != nil {
 				return err
@@ -812,10 +808,8 @@ func (s *jobStep) manifest() error {
 	if err := putJSON(s.tx.Batch(), key, file); err != nil {
 		return err
 	}
-	if s.f.Executor >= command.WorkerExecutor {
-		if err := store.ExtendLaunchRange(s.tx.Batch(), key, file, shadowed); err != nil {
-			return err
-		}
+	if err := store.ExtendLaunchRange(s.tx.Batch(), key, file, shadowed); err != nil {
+		return err
 	}
 	return s.see(ref)
 }
@@ -824,7 +818,7 @@ func (s *jobStep) see(ref contract.FileRef) error {
 	if ref.SHA256 == "" {
 		return nil
 	}
-	if s.req != nil && s.f.Executor >= command.WriterExecutor && s.req.op != command.FileStored && s.f.Callback != command.FileStored {
+	if s.req != nil && s.req.op != command.FileStored && s.f.Callback != command.FileStored {
 		if err := checkFileFence(s.v, ref.SHA256); err != nil {
 			return err
 		}

@@ -38,13 +38,13 @@ func testConfirmedChurn(t *testing.T) {
 	r, j, _ := migrateCommands(t, e)
 	must(t, j.Close())
 	reader := testDemandReader(t, r)
-	first := checkinCommand(t, r, workerRound(1), 2, 1)
+	first := checkinCommand(t, r, workerRound(1), 2)
 	page, err := reader.fetch(t.Context(), *first.Demand, 0)
 	must(t, err)
 	if page.Manifest.Pages < 3 {
 		t.Fatal("expected a pending download")
 	}
-	jobCommandAt(t, r, command.Request{Op: command.Cancel, First: ended.ID}, nil, workerChoices(r, 2, 1))
+	jobCommandAt(t, r, command.Request{Op: command.Cancel, First: ended.ID}, nil, workerChoices(r, 2))
 	bundle := demandBundle(1)
 	ext, err := environment.Register(bundle)
 	must(t, err)
@@ -63,7 +63,7 @@ func testConfirmedChurn(t *testing.T) {
 	accept = worker.RehearseDemand(sweep, func(ctx context.Context, req contract.DemandRequest) (contract.DemandAnswer, error) {
 		calls++
 		if calls == 1 {
-			_, _, err := workerCommand(t, r, command.AddExtension, bundle, 2, 1)
+			_, _, err := workerCommand(t, r, command.AddExtension, bundle, 2)
 			must(t, err)
 		}
 		answer, err := reader.confirm(ctx, req)
@@ -73,9 +73,9 @@ func testConfirmedChurn(t *testing.T) {
 				t.Fatalf("incorrect barrier answer for %s", pair.Key)
 			}
 		}
-		_, _, err = workerCommand(t, r, command.Submit, demandSpec(0, 1, 700+calls), 2, 1)
+		_, _, err = workerCommand(t, r, command.Submit, demandSpec(0, 1, 700+calls), 2)
 		must(t, err)
-		next := checkinCommand(t, r, workerRound(uint64(calls+1)), 2, 1)
+		next := checkinCommand(t, r, workerRound(uint64(calls+1)), 2)
 		if *next.Demand == answer.Version {
 			t.Fatal("version did not advance")
 		}

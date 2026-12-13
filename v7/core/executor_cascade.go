@@ -347,11 +347,7 @@ func (s *jobStep) renew() error {
 			return err
 		}
 		s.KeptAfter = r.Key
-		owner := a.KeptFiles
-		if s.f.Executor == 1 {
-			owner = a.KeptRef
-		}
-		s.After = paged.Key{Space: paged.Attempt, Owner: owner}
+		s.After = paged.Key{Space: paged.Attempt, Owner: a.KeptFiles}
 		return nil
 	}
 	r, err := s.v.Next(s.After)
@@ -544,7 +540,7 @@ func (s *jobStep) flushUsage() error {
 
 func (s *jobStep) controlReply() error {
 	s.Phase = jobFinish
-	if s.f.Executor >= command.PlanExecutor && s.req.op == command.Checkin && len(s.req.custodyBase.report.Environments) != 0 {
+	if s.req.op == command.Checkin && len(s.req.custodyBase.report.Environments) != 0 {
 		s.c.Phase = custodyRelease
 		s.c.After = paged.Key{Space: paged.Demand}
 		return nil

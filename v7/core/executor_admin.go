@@ -88,7 +88,7 @@ func (a *adminCommand) close() {
 	}
 }
 
-func decodeAdminV1(ctx context.Context, in command.Input, raw []byte, spool *io.SectionReader) (*adminCommand, error) {
+func decodeAdmin(ctx context.Context, in command.Input, raw []byte, spool *io.SectionReader) (*adminCommand, error) {
 	if isSubmission(in.Op) {
 		return decodeSubmission(ctx, in, raw, spool)
 	}
@@ -754,10 +754,8 @@ func (a *adminCommand) register(v *paged.View, t *store.PagedTx, c *paged.Cursor
 		if ref.SHA256 == "" {
 			return false, nil
 		}
-		if f.Executor >= command.WriterExecutor {
-			if err := checkFileFence(v, ref.SHA256); err != nil {
-				return false, err
-			}
+		if err := checkFileFence(v, ref.SHA256); err != nil {
+			return false, err
 		}
 		var file store.File
 		found, err := pagedRow(v, store.Files, ref.SHA256, &file)
@@ -768,7 +766,7 @@ func (a *adminCommand) register(v *paged.View, t *store.PagedTx, c *paged.Cursor
 		return false, writeRow(t, store.Files, ref.SHA256, store.File{FileRef: ref, Seen: at}, f.Clock)
 	}
 	done, err := a.write(t, c, store.Extensions, store.RegisteredExtension{Extension: x, RegistrationOrder: f.Sequence + 1})
-	if done && err == nil && f.Executor >= command.WorkerExecutor {
+	if done && err == nil {
 		err = store.IndexRegistration(t.Batch(), x.Name, x.Digest, f.Sequence+1)
 	}
 	return done, err

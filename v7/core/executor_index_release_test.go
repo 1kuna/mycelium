@@ -31,8 +31,7 @@ func TestIndexedCheckinLoad(t *testing.T) {
 	held := map[string][]contract.AttemptReport{}
 	for i := range 1000 {
 		choices := func() command.Facts {
-			f := workerChoices(r, 2, 1)
-			f.Executor = command.IndexedExecutor
+			f := workerChoices(r, 2)
 			f.Clock = t0.Add(time.Duration(i/10) * time.Second).UnixNano()
 			f.Arrival = f.Clock
 			return f

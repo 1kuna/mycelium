@@ -221,10 +221,8 @@ func (a *adminCommand) bindCustody(ctx context.Context, data *paged.Store, root 
 				return err
 			}
 		}
-		if f.Executor >= command.PlanExecutor {
-			if err := b.bindPreparation(ctx, data, root, f.Term); err != nil {
-				return err
-			}
+		if err := b.bindPreparation(ctx, data, root, f.Term); err != nil {
+			return err
 		}
 	case contract.AttemptResult:
 		b.machine = r.Machine
@@ -579,15 +577,13 @@ func (s *custodyStep) scan() error {
 		return err
 	}
 	if slotOnly {
-		grouped := s.f.Executor == command.OpeningExecutor && job.Parent != ""
+		grouped := job.Parent != ""
 		if !a.Executable() || job.State.Terminal() || job.Attempt != a.Ref.Attempt || !grouped && s.req.custodyBase.limits[job.Spec.Project] == 0 {
 			return nil
 		}
 		slot := &peerSlot{Job: job.ID, Project: job.Spec.Project, GrantedAt: a.GrantedAt, Order: a.GrantOrder, Unsent: a.Unsent}
-		if s.f.Executor == command.OpeningExecutor {
-			slot.Attempt, slot.Class, slot.Group = a.Ref.Attempt, job.Spec.Class, job.Parent
-			slot.Stopping, slot.ReleaseBy = a.Stop != nil || !a.WorkerStopAt.IsZero(), a.ReleaseBy
-		}
+		slot.Attempt, slot.Class, slot.Group = a.Ref.Attempt, job.Spec.Class, job.Parent
+		slot.Stopping, slot.ReleaseBy = a.Stop != nil || !a.WorkerStopAt.IsZero(), a.ReleaseBy
 		return s.addInput(custodyInputRow{Slot: slot})
 	}
 	if err := s.selectExtension(job); err != nil {
@@ -601,7 +597,7 @@ func (s *custodyStep) scan() error {
 		}
 		row.FileBytes, row.CheckpointBytes = size, basis.CheckpointBytes
 		if local && a.Executable() && !a.Reported && a.Stop == nil {
-			if a.Unsent && (s.req.custodyBase.limits[job.Spec.Project] > 0 || s.f.Executor == command.OpeningExecutor && job.Parent != "") {
+			if a.Unsent && (s.req.custodyBase.limits[job.Spec.Project] > 0 || job.Parent != "") {
 				s.LimitedOffer = true
 			}
 			key := workerKey(workerLaunch, store.AttemptID(a.Ref))
@@ -891,8 +887,7 @@ func (s *custodyStep) decide() error {
 	if err := s.image(q, jobs, grants); err != nil {
 		return err
 	}
-	q.cfg.protectOpenings = s.f.Executor == command.OpeningExecutor
-	q.cfg.legacyDisk = true
+	q.cfg.protectOpenings = true
 	for id, m := range s.req.custodyBase.openingMachines {
 		if id != s.machine {
 			q.machines[id] = m
@@ -1001,7 +996,7 @@ func (s *custodyStep) decide() error {
 		}
 		// Only the authorizing call reads the applied action set. Duplicate
 		// lookups receive the acknowledgement vector in the round receipt.
-		if s.f.Executor < command.PlanExecutor || len(report.Environments) == 0 {
+		if len(report.Environments) == 0 {
 			if err := budgetReply(s.tx.Batch(), report, &reply); err != nil {
 				return err
 			}
@@ -1138,7 +1133,7 @@ func (s *custodyStep) changes(w *txn, jobs map[string]pagedJob, grants map[strin
 	for _, o := range w.obs {
 		// The custody view lacks external files. Mark the recipe for
 		// reconstruction from the immutable manifest before learning.
-		if s.f.Executor >= command.PlanExecutor && jobs[o.Job].SpecRef != 0 {
+		if jobs[o.Job].SpecRef != 0 {
 			o.Work = ""
 		}
 		if err := s.enqueueEdit(custodyEdit{Observation: &o}); err != nil {

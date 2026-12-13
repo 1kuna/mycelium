@@ -15,7 +15,7 @@ import (
 	"mycelium/v7/contract"
 )
 
-var choices = Facts{Executor: 1, Canonicalizer: 1, Index: 8, Term: 4, Clock: 123, OpenedAt: 100}
+var choices = Facts{Canonicalizer: 1, Index: 8, Term: 4, Clock: 123, OpenedAt: 100}
 
 func roundTrip(t *testing.T, in Input, raw []byte) []byte {
 	t.Helper()
@@ -226,7 +226,7 @@ func TestCommandMalformed(t *testing.T) {
 	}
 	for _, mutate := range []func(*descriptor){
 		func(d *descriptor) { d.Facts.Callback = FileReused },
-		func(d *descriptor) { d.Format++ }, func(d *descriptor) { d.Facts.Executor = IndexedExecutor + 1 },
+		func(d *descriptor) { d.Format++ },
 		func(d *descriptor) { d.Facts.Canonicalizer++ }, func(d *descriptor) { d.Width++ },
 		func(d *descriptor) { d.Chunks = math.MaxUint32 }, func(d *descriptor) { d.Frames++ },
 		func(d *descriptor) { d.Bytes = math.MaxUint64 }, func(d *descriptor) { d.Input.Op = 999 },

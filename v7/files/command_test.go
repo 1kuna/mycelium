@@ -39,7 +39,7 @@ func TestCommandRestoreRefusal(t *testing.T) {
 		s.inflight = tc.reserved
 		var wire bytes.Buffer
 		OnCapacityRefused(func(stage, remedy string, n uint64) {
-			facts := command.Facts{Executor: 1, Canonicalizer: 1}
+			facts := command.Facts{Canonicalizer: 1}
 			if err := facts.SetRefusal(in.Op, 7, stage, remedy, n); err != nil {
 				t.Fatal(err)
 			}

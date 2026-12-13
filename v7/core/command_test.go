@@ -106,7 +106,7 @@ func TestCommandRetryDigest(t *testing.T) {
 			original, wire = op.Digest, in.Digest
 		}
 		var record bytes.Buffer
-		facts := command.Facts{Executor: 1, Canonicalizer: 1, Semantic: op.Digest}
+		facts := command.Facts{Canonicalizer: 1, Semantic: op.Digest}
 		if err := in.Encode(&record, &spool, facts); err != nil {
 			t.Fatal(err)
 		}
@@ -198,7 +198,7 @@ variants:
 		t.Fatal(err)
 	}
 	defer record.Close()
-	facts := command.Facts{Executor: 1, Canonicalizer: 1, Semantic: semantic.Digest}
+	facts := command.Facts{Canonicalizer: 1, Semantic: semantic.Digest}
 	if _, err := spool.Seek(0, io.SeekStart); err != nil {
 		t.Fatal(err)
 	}
@@ -214,8 +214,8 @@ variants:
 	if err != nil || f != facts || restored != in || [32]byte(h.Sum(nil)) != in.Digest {
 		t.Fatalf("recovery: %v", err)
 	}
-	// Drive the same captured request through the versioned executor.
-	replica := testExecutor(t, t.TempDir(), false)
+	// Drive the same captured request through the executor.
+	replica := testExecutor(t, t.TempDir())
 	commandBase(t, replica)
 	run, _, err := replica.begin(t.Context(), in, io.NewSectionReader(spool, 0, command.MaxBody), testChoices(replica), false)
 	if err != nil {
@@ -316,12 +316,12 @@ variants:
 
 // The only constructor for the command path. Upgraded members have a
 // different default program. Replaying the retained log must never use it.
-func testExecutor(t *testing.T, dir string, upgrade bool) *executor {
+func testExecutor(t *testing.T, dir string) *executor {
 	t.Helper()
 	limits := paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 256 << 20, Lifetime: time.Minute}
-	return executorWithLimits(t, dir, upgrade, limits)
+	return executorWithLimits(t, dir, limits)
 }
-func executorWithLimits(t *testing.T, dir string, upgrade bool, limits paged.Limits) *executor {
+func executorWithLimits(t *testing.T, dir string, limits paged.Limits) *executor {
 	t.Helper()
 	s, err := paged.Open(dir, [16]byte{1}, limits)
 	if err != nil {
@@ -332,17 +332,7 @@ func executorWithLimits(t *testing.T, dir string, upgrade bool, limits paged.Lim
 			t.Error(err)
 		}
 	})
-	e := newCommandExecutor(s, dir, api.Alerts, install.OrderedSetting)
-	if upgrade {
-		e.versions[command.IndexedExecutor+1] = program{decode: func(context.Context, command.Input, []byte, *io.SectionReader) (*adminCommand, error) {
-			t.Fatal("used new defaults on an old command")
-			return nil, command.ErrFormat
-		}, apply: func(*adminCommand, *paged.View, *store.PagedTx, *paged.Cursor, command.Facts) (bool, error) {
-			t.Fatal("used new executor on an old command")
-			return false, command.ErrFormat
-		}}
-	}
-	return e
+	return newCommandExecutor(s, dir, api.Alerts, install.OrderedSetting)
 }
 
 func commandBase(t *testing.T, e *executor) {
@@ -367,7 +357,7 @@ func commandBase(t *testing.T, e *executor) {
 
 func testChoices(e *executor) command.Facts {
 	base := e.data.Current()
-	return command.Facts{Executor: command.PlanExecutor, Canonicalizer: 1, BaseRoot: base.Digest, BaseIndex: base.Index, BaseTerm: base.Term, Sequence: base.Sequence, Index: base.Index + 1, Term: 2, OpenedAt: 10, Clock: 2e9 + int64(base.Sequence), Seed: sha256.Sum256([]byte(fmt.Sprint(base.Sequence))), Verdict: 1}
+	return command.Facts{Canonicalizer: 1, BaseRoot: base.Digest, BaseIndex: base.Index, BaseTerm: base.Term, Sequence: base.Sequence, Index: base.Index + 1, Term: 2, OpenedAt: 10, Clock: 2e9 + int64(base.Sequence), Seed: sha256.Sum256([]byte(fmt.Sprint(base.Sequence))), Verdict: 1}
 }
 
 func captureAdmin(t *testing.T, req command.Request, body any) (command.Input, []byte) {
@@ -405,7 +395,7 @@ func finishCommand(t *testing.T, x *execution) command.Facts {
 
 func TestCommandExecutorRefusal(t *testing.T) {
 	t.Run("modified pause spool", func(t *testing.T) {
-		e := testExecutor(t, t.TempDir(), false)
+		e := testExecutor(t, t.TempDir())
 		commandBase(t, e)
 		base := e.data.Current()
 		in, raw := captureAdmin(t, command.Request{Op: command.Pause, First: "job"},
@@ -428,7 +418,7 @@ func TestCommandExecutorRefusal(t *testing.T) {
 	})
 	ctx := t.Context()
 	dir := t.TempDir()
-	e := testExecutor(t, dir, false)
+	e := testExecutor(t, dir)
 	commandBase(t, e)
 	base := e.data.Current()
 	req := command.Request{Op: command.SetSetting, First: "option", Epoch: 1, RetryID: "test"}
@@ -446,7 +436,7 @@ func TestCommandExecutorRefusal(t *testing.T) {
 	if err := e.data.Close(); err != nil {
 		t.Fatal(err)
 	}
-	e = testExecutor(t, dir, true)
+	e = testExecutor(t, dir)
 	if err := e.data.Collect(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -458,7 +448,7 @@ func TestCommandExecutorRefusal(t *testing.T) {
 	if err := e.data.Close(); err != nil {
 		t.Fatal(err)
 	}
-	e = testExecutor(t, dir, true)
+	e = testExecutor(t, dir)
 	for _, corrupt := range []func(*command.Facts){
 		func(f *command.Facts) { f.Verdict = 0 },
 		func(f *command.Facts) { f.Effects[0] ^= 1 },
@@ -484,14 +474,6 @@ func TestCommandExecutorRefusal(t *testing.T) {
 	if got := finishCommand(t, replay); got != good {
 		t.Fatal("seal changed on reopen")
 	}
-	delete(e.versions, good.Executor)
-	if _, _, err := e.begin(ctx, in, bytes.NewReader(raw), good, true); !errors.Is(err, command.ErrFormat) {
-		t.Fatalf("missing executor %v", err)
-	}
-	if err := replay.publish(ctx, in, good); err == nil || e.data.Current() != base {
-		t.Fatal("published without historical executor")
-	}
-	e.versions[good.Executor] = program{apply: (*adminCommand).apply}
 	wrong := good
 	wrong.Effects[0] ^= 1
 	if err := replay.publish(ctx, in, wrong); err == nil || e.data.Current() != base {
@@ -535,22 +517,6 @@ func TestCommandExecutorRefusal(t *testing.T) {
 	}
 }
 
-func TestCommandV1Submission(t *testing.T) {
-	e := testExecutor(t, t.TempDir(), false)
-	commandBase(t, e)
-	s := spec("run")
-	s.Files = contract.FileManifest{"input": {SHA256: strings.Repeat("a", 64), SizeBytes: 1}}
-	f := testChoices(e)
-	f.Executor = 1
-	_, got := jobCommandAt(t, e, command.Request{Op: command.Submit, Epoch: 1, RetryID: "create"}, s, f)
-	// Recorded before launch ranges and demand membership became ordered writes.
-	if got.Steps != 18 ||
-		fmt.Sprintf("%x", got.Effects) != "678f3d059ff9b21c0f27ca723a5aa00c4d8b00cb318029c9205422053968ebcf" ||
-		fmt.Sprintf("%x", got.ResultRoot) != "0a08cc534eac7268add654a257c0ebbcd488d1e3c0fbb8b0057cc0b3e79a581f" {
-		t.Fatalf("v1 submission changed: %x %x %d", got.Effects, got.ResultRoot, got.Steps)
-	}
-}
-
 func TestCommandExecutorReplay(t *testing.T) {
 	if dir := os.Getenv("MYCE_EXECUTOR_FIXTURE"); dir != "" {
 		// This process has a synthetic wall clock and different entropy.
@@ -570,18 +536,18 @@ func TestCommandExecutorReplay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("replay %v: %s", err, out)
 	}
-	t.Logf("upgraded process: %s", out)
+	t.Logf("replay process: %s", out)
 }
 
-func runAdminHistory(t *testing.T, dir string, upgrade bool) {
+func runAdminHistory(t *testing.T, dir string, replaying bool) {
 	ctx := t.Context()
 	dataDir := t.TempDir()
-	e := testExecutor(t, dataDir, upgrade)
+	e := testExecutor(t, dataDir)
 	commandBase(t, e)
 	// Change both the query plan and object numbers independently of
 	// logical contents. SQLite can satisfy the ordered scan from this
 	// covering index without visiting the original table.
-	if upgrade {
+	if replaying {
 		if err := e.data.Close(); err != nil {
 			t.Fatal(err)
 		}
@@ -602,7 +568,7 @@ func runAdminHistory(t *testing.T, dir string, upgrade bool) {
 		if err := db.Close(); err != nil {
 			t.Fatal(err)
 		}
-		e = testExecutor(t, dataDir, true)
+		e = testExecutor(t, dataDir)
 	}
 	h := sha256.New()
 	var position int
@@ -611,8 +577,7 @@ func runAdminHistory(t *testing.T, dir string, upgrade bool) {
 		position++
 		path := filepath.Join(dir, fmt.Sprint(position))
 		f := testChoices(e)
-		f.Executor = 1 // Original committed history predates worker indexes.
-		if upgrade {
+		if replaying {
 			wire, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)
@@ -624,12 +589,12 @@ func runAdminHistory(t *testing.T, dir string, upgrade bool) {
 			}
 			f = recorded
 		}
-		x, _, err := e.begin(ctx, in, bytes.NewReader(raw), f, upgrade)
+		x, _, err := e.begin(ctx, in, bytes.NewReader(raw), f, replaying)
 		if err != nil {
 			t.Fatal(err)
 		}
 		got := finishCommand(t, x)
-		if !upgrade {
+		if !replaying {
 			var wire bytes.Buffer
 			if err := in.Encode(&wire, bytes.NewReader(raw), got); err != nil {
 				t.Fatal(err)
@@ -665,7 +630,7 @@ func runAdminHistory(t *testing.T, dir string, upgrade bool) {
 	doc := "name: demo\nversion: '1'\npurpose: test\nplatforms: [cpu]\nrun: [demo]\nassets:\n  z: {sha256: '" + strings.Repeat("a", 64) + "'}\n  a: {sha256: '" + strings.Repeat("b", 64) + "'}\n"
 	files := map[string][]byte{}
 	names := []string{"extension.yaml", "run"}
-	if upgrade {
+	if replaying {
 		names[0], names[1] = names[1], names[0]
 	}
 	for _, name := range names {
@@ -731,12 +696,12 @@ func runAdminHistory(t *testing.T, dir string, upgrade bool) {
 	t.Logf("%s %s/%s, %d ordered commands, effects, roots and receipts %s", runtime.Version(), runtime.GOOS, runtime.GOARCH, position, sum)
 	// One cross-platform vector, including exact receipt bytes after each switch.
 	if sum != "2fe2e013e25090c2a4d03d4e3f976f2fa71614d4f0112b5afe536e1cdc5703a1" {
-		t.Fatal("v1 history changed")
+		t.Fatal("command history changed")
 	}
 }
 
 func migrateCommands(t *testing.T, source *env) (*executor, *store.Journal, *store.DB) {
-	return migrateInto(t, source, testExecutor(t, t.TempDir(), false))
+	return migrateInto(t, source, testExecutor(t, t.TempDir()))
 }
 func migrateInto(t *testing.T, source *env, replica *executor) (*executor, *store.Journal, *store.DB) {
 	t.Helper()
@@ -767,7 +732,7 @@ func TestCommandStandaloneHistory(t *testing.T) {
 	source := newEnv(t)
 	source.q.cfg.Register = environment.Register
 	replica, j, seed := migrateCommands(t, source)
-	ref := testExecutor(t, t.TempDir(), false)
+	ref := testExecutor(t, t.TempDir())
 	digest := func(s *paged.Store) [32]byte {
 		var sum [32]byte
 		if err := s.Read(ctx, func(v *paged.View) error {
@@ -924,7 +889,7 @@ func TestCommandJobFanout(t *testing.T) {
 		t.Run(fmt.Sprintf("large=%t", large), func(t *testing.T) {
 			ctx := t.Context()
 			dir := t.TempDir()
-			e := testExecutor(t, dir, false)
+			e := testExecutor(t, dir)
 			commandBase(t, e)
 			s := spec("split")
 			s.SubmissionKey = "batch"
@@ -965,7 +930,7 @@ func TestCommandJobFanout(t *testing.T) {
 			}
 			checkPools(t, e)
 			root := e.data.Current()
-			peer := testExecutor(t, t.TempDir(), false)
+			peer := testExecutor(t, t.TempDir())
 			commandBase(t, peer)
 			replay, _, err := peer.begin(ctx, in, bytes.NewReader(raw), decision, true)
 			if err != nil {
@@ -987,7 +952,7 @@ func TestCommandJobFanout(t *testing.T) {
 			if err := e.data.Close(); err != nil {
 				t.Fatal(err)
 			}
-			e = testExecutor(t, dir, false)
+			e = testExecutor(t, dir)
 			if e.data.Current() != root {
 				t.Fatal("reload changed published root")
 			}
@@ -1212,7 +1177,7 @@ func TestCommandCascadeRecovery(t *testing.T) {
 	var longest time.Duration
 	interrupted := errors.New("interrupt before checkpoint")
 	for step := uint64(1); step <= want.Steps+1; step++ {
-		restart := testExecutor(t, dir, true)
+		restart := testExecutor(t, dir)
 		x, _, err := restart.begin(ctx, in, bytes.NewReader(raw), want, true)
 		if err != nil {
 			t.Fatal(err)
@@ -1225,7 +1190,7 @@ func TestCommandCascadeRecovery(t *testing.T) {
 		var before paged.Cursor
 		// Roll back each executor edit once, including any partial output.
 		// Copy and measurement steps use no callback and commit directly.
-		seal, done, err := restart.data.Step(deadline, x.binding, want.Steps, func(b *paged.Batch, c *paged.Cursor) (bool, error) {
+		seal, done, err := restart.data.StepIndexed(deadline, x.binding, want.Steps, func(b *paged.Batch, c *paged.Cursor) (bool, error) {
 			before = *c
 			if _, err := x.run(b, c); err != nil {
 				return false, err
@@ -1234,7 +1199,7 @@ func TestCommandCascadeRecovery(t *testing.T) {
 		})
 		if errors.Is(err, interrupted) {
 			repeated++
-			seal, done, err = restart.data.Step(deadline, x.binding, want.Steps, func(b *paged.Batch, c *paged.Cursor) (bool, error) {
+			seal, done, err = restart.data.StepIndexed(deadline, x.binding, want.Steps, func(b *paged.Batch, c *paged.Cursor) (bool, error) {
 				if *c != before {
 					t.Fatalf("partial edit at %d", step)
 				}
@@ -1283,7 +1248,7 @@ func TestCommandCascadeRecovery(t *testing.T) {
 		t.Fatalf("rollbacks %d longest step %s duration %s apply peak %d", repeated, longest, clock.Now().Sub(t0), applyPeak)
 	}
 	t.Logf("restart boundaries=%d rollbacks=%d simulated elapsed=%s stall=%s longest step including retry=%s apply peak=%d", want.Steps, repeated, clock.Now().Sub(t0), stall, longest, applyPeak)
-	final := testExecutor(t, dir, true)
+	final := testExecutor(t, dir)
 	if final.data.Current() != e.data.Current() {
 		t.Fatal("different root on resumed replay")
 	}
@@ -1338,7 +1303,7 @@ func TestCommandJobHistory(t *testing.T) {
 				t.Fatal(err)
 			}
 			replica, journal, seed := migrateCommands(t, source)
-			ref := testExecutor(t, t.TempDir(), false)
+			ref := testExecutor(t, t.TempDir())
 			digest := func(e *executor) [32]byte {
 				var sum [32]byte
 				if err := e.data.Read(ctx, func(v *paged.View) error {
@@ -1573,7 +1538,7 @@ func TestCommandJobResolution(t *testing.T) {
 func TestCommandMigratedJobs(t *testing.T) {
 	t.Run("archive step budget", func(t *testing.T) {
 		ctx := t.Context()
-		e := testExecutor(t, t.TempDir(), false)
+		e := testExecutor(t, t.TempDir())
 		commandBase(t, e)
 		spec := spec("archive")
 		spec.SharedInputs = map[string]contract.SharedInput{"one": {NAS: "archive", Manifest: contract.FileManifest{strings.Repeat("x", 60000): ref(1)}}}
@@ -3110,19 +3075,19 @@ func TestCommandDifferential(t *testing.T) {
 	}
 }
 
-func workerChoices(e *executor, term uint64, version uint16) command.Facts {
+func workerChoices(e *executor, term uint64) command.Facts {
 	f := testChoices(e)
-	f.Term, f.Canonicalizer = term, version
+	f.Term = term
 	f.Clock = t0.Add(time.Duration(f.Sequence) * time.Second).UnixNano()
 	f.Arrival = f.Clock - int64(5*time.Millisecond)
 	f.OpenedAt = t0.Add(time.Duration(term) * time.Millisecond).UnixNano()
 	return f
 }
 
-func workerCommand(t *testing.T, e *executor, op command.Op, body any, term uint64, version uint16) (decisionReceipt, *paged.Root, error) {
+func workerCommand(t *testing.T, e *executor, op command.Op, body any, term uint64) (decisionReceipt, *paged.Root, error) {
 	t.Helper()
 	in, raw := captureAdmin(t, command.Request{Op: op}, body)
-	f := workerChoices(e, term, version)
+	f := workerChoices(e, term)
 	x, prior, err := e.begin(t.Context(), in, bytes.NewReader(raw), f, false)
 	if err != nil {
 		return decisionReceipt{}, nil, err
@@ -3146,9 +3111,9 @@ func workerCommand(t *testing.T, e *executor, op command.Op, body any, term uint
 	}
 }
 
-func checkinCommand(t *testing.T, e *executor, body any, term uint64, version uint16) contract.CheckinReply {
+func checkinCommand(t *testing.T, e *executor, body any, term uint64) contract.CheckinReply {
 	t.Helper()
-	receipt, committed, err := workerCommand(t, e, command.Checkin, body, term, version)
+	receipt, committed, err := workerCommand(t, e, command.Checkin, body, term)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3163,8 +3128,8 @@ func checkinCommand(t *testing.T, e *executor, body any, term uint64, version ui
 	return reply
 }
 
-func TestCommandRoundUpgrade(t *testing.T) {
-	e := testExecutor(t, t.TempDir(), false)
+func TestCommandRoundSnapshot(t *testing.T) {
+	e := testExecutor(t, t.TempDir())
 	commandBase(t, e)
 	report := workerRound(1)
 	ref := contract.AttemptRef{Job: "released", Attempt: 1}
@@ -3176,7 +3141,7 @@ func TestCommandRoundUpgrade(t *testing.T) {
 		}
 		return bytes.Replace(raw, []byte(`"sample":{`), []byte(`"sample":{"next_reading":`+extra+`,`), 1)
 	}
-	first := checkinCommand(t, e, wire(report, "8"), 2, 1)
+	first := checkinCommand(t, e, wire(report, "8"), 2)
 	if first.Binding.Replayed || !reflect.DeepEqual(first.ReleaseAcks, []contract.AttemptRef{ref}) {
 		t.Fatal("first delivery did not reconcile")
 	}
@@ -3190,53 +3155,32 @@ func TestCommandRoundUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	successor := testExecutor(t, t.TempDir(), false)
+	successor := testExecutor(t, t.TempDir())
 	if err := successor.data.Install(t.Context(), file); err != nil {
 		t.Fatal(err)
 	}
-	upgrades := 0
-	successor.versions[2] = program{apply: (*adminCommand).apply, decode: func(ctx context.Context, in command.Input, raw []byte, body *io.SectionReader) (*adminCommand, error) {
-		upgrades++
-		request, err := decodeAdminV1(ctx, in, raw, body)
-		if err != nil {
-			return nil, err
-		}
-		var next struct {
-			Sample struct {
-				Reading int `json:"next_reading"`
-			} `json:"sample"`
-		}
-		if err := json.Unmarshal(raw, &next); err != nil {
-			return nil, err
-		}
-		request.semantic = sha256.Sum256(fmt.Appendf(nil, "%x/%d", request.semantic, next.Sample.Reading))
-		return request, nil
-	}}
 	report.Retry = true
-	replay := checkinCommand(t, successor, wire(report, "9"), 3, 2)
-	if !replay.Binding.Replayed || !reflect.DeepEqual(replay.ReleaseAcks, first.ReleaseAcks) || len(replay.Directives) != 0 || upgrades != 0 || successor.data.Current() != before {
+	replay := checkinCommand(t, successor, wire(report, "9"), 3)
+	if !replay.Binding.Replayed || !reflect.DeepEqual(replay.ReleaseAcks, first.ReleaseAcks) || len(replay.Directives) != 0 || successor.data.Current() != before {
 		t.Fatal("reinterpreted or replayed the original inventory")
 	}
 	different := report
 	different.Sample.FreeCPUs++
-	if _, _, err := workerCommand(t, successor, command.Checkin, wire(different, "8"), 3, 2); !errors.Is(err, command.ErrConflict) {
+	if _, _, err := workerCommand(t, successor, command.Checkin, wire(different, "8"), 3); !errors.Is(err, command.ErrConflict) {
 		t.Fatalf("changed known reading: %v", err)
 	}
 	report.Round++
 	report.Retry = false
-	if checkinCommand(t, successor, wire(report, "9"), 3, 2).Binding.Replayed || upgrades != 1 {
-		t.Fatal("fresh round bypassed the new canonicalizer")
-	}
-	if _, _, err := workerCommand(t, successor, command.Checkin, wire(report, "8"), 3, 2); !errors.Is(err, command.ErrConflict) {
-		t.Fatalf("new reading failed to conflict: %v", err)
+	if checkinCommand(t, successor, report, 3).Binding.Replayed {
+		t.Fatal("fresh round replayed")
 	}
 	oldest := report
 	for i := range 80 {
 		report.PreviousSession, report.Session, report.Round = report.Session, fmt.Sprint("successor-", i), 1
-		checkinCommand(t, successor, report, 3, 2)
+		checkinCommand(t, successor, report, 3)
 	}
 	oldest.Round, oldest.PreviousSession = 100, report.Session
-	if _, _, err := workerCommand(t, successor, command.Checkin, oldest, 3, 2); !errors.Is(err, command.ErrConflict) {
+	if _, _, err := workerCommand(t, successor, command.Checkin, oldest, 3); !errors.Is(err, command.ErrConflict) {
 		t.Fatalf("retired session returned: %v", err)
 	}
 	checkPools(t, successor)
@@ -3281,7 +3225,7 @@ variants:
 				must(t, journal.Close())
 				c := workerRound(1)
 				c.ControlBytes = contract.ControlBytes
-				ad := checkinCommand(t, offer, c, 2, 1)
+				ad := checkinCommand(t, offer, c, 2)
 				if len(ad.Offers) != 1 {
 					t.Fatalf("expected one offer, got %d", len(ad.Offers))
 				}
@@ -3347,7 +3291,7 @@ variants:
 				}))
 			}
 			syncClock := func() {
-				f := workerChoices(r, 2, 1)
+				f := workerChoices(r, 2)
 				e.clock.Advance(time.Unix(0, f.Clock).Sub(e.clock.Now()))
 			}
 			syncClock()
@@ -3357,7 +3301,7 @@ variants:
 			must(t, err)
 			var got contract.CheckinReply
 			if digest == "" {
-				got = checkinCommand(t, r, c, 2, 1)
+				got = checkinCommand(t, r, c, 2)
 			} else {
 				var run *execution
 				r, run = replayWorkerRound(t, r, c, func(cur *paged.Cursor) bool {
@@ -3381,9 +3325,9 @@ variants:
 			result := contract.AttemptResult{Ref: a, Machine: c.Machine, Session: c.Session, Success: true, Released: true}
 			must(t, e.q.Complete(t.Context(), result))
 			expected := e.stored(j.ID)
-			receipt, _, err := workerCommand(t, r, command.Complete, result, 2, 1)
+			receipt, _, err := workerCommand(t, r, command.Complete, result, 2)
 			must(t, err)
-			retry, committed, err := workerCommand(t, r, command.Complete, result, 2, 1)
+			retry, committed, err := workerCommand(t, r, command.Complete, result, 2)
 			must(t, err)
 			if committed != nil || !reflect.DeepEqual(receipt, retry) {
 				t.Fatal("completion replay changed the receipt")
@@ -3394,7 +3338,7 @@ variants:
 				c.Attempts = nil
 				want, err := e.q.Checkin(t.Context(), c)
 				must(t, err)
-				got := checkinCommand(t, r, c, 2, 1)
+				got := checkinCommand(t, r, c, 2)
 				got.Needed = readWorkerDemand(t, r, got)
 				if !maps.Equal(got.Needed, want.Needed) || len(got.Needed) != 256 || got.Needed[contract.FileKey(ref(1))] != "" {
 					t.Fatalf("after completion got %d protected inputs, want %d", len(got.Needed), len(want.Needed))
@@ -3471,7 +3415,7 @@ variants:
 			if restricted && want.Diagnostic != "memory_exceeds_fleet" || !restricted && want.State != contract.StateQueued {
 				t.Fatalf("standalone outcome: %s %s", want.State, want.Diagnostic)
 			}
-			_, _, err = workerCommand(t, replica, command.Complete, result, 2, 1)
+			_, _, err = workerCommand(t, replica, command.Complete, result, 2)
 			must(t, err)
 			must(t, replica.data.Read(t.Context(), func(v *paged.View) error {
 				j, err := loadJob(v, job.ID)
@@ -3514,13 +3458,13 @@ variants:
 		e.q.mu.Unlock()
 		must(t, err)
 		r, _, _ := migrateCommands(t, e)
-		ad := checkinCommand(t, r, c, 2, 1)
+		ad := checkinCommand(t, r, c, 2)
 		if len(ad.Offers) != 1 {
 			t.Fatalf("missing replacement: %+v", ad)
 		}
 		c.Round++
 		c.Staged = ad.Offers
-		if find(checkinCommand(t, r, c, 2, 1), contract.ActStart) == nil {
+		if find(checkinCommand(t, r, c, 2), contract.ActStart) == nil {
 			t.Fatal("missing replacement start")
 		}
 		must(t, r.data.Read(t.Context(), func(v *paged.View) error {
@@ -3552,7 +3496,7 @@ variants:
 		replica, journal, _ := migrateCommands(t, e)
 		c := workerRound(1)
 		c.Attempts = []contract.AttemptReport{running(a)}
-		checkinCommand(t, replica, c, 2, 1)
+		checkinCommand(t, replica, c, 2)
 		kept := contract.FileManifest{}
 		for i := range 700 {
 			file := ref(i + 1)
@@ -3560,7 +3504,7 @@ variants:
 			kept[fmt.Sprintf("evidence/%04d", i)] = file
 		}
 		result := contract.AttemptResult{Ref: a, Machine: c.Machine, Session: c.Session, Released: true, Outcome: contract.OutcomeJobFault, Kept: kept}
-		_, _, err = workerCommand(t, replica, command.Complete, result, 2, 1)
+		_, _, err = workerCommand(t, replica, command.Complete, result, 2)
 		must(t, err)
 		must(t, journal.Close())
 		must(t, e.q.Complete(t.Context(), result))
@@ -3570,7 +3514,7 @@ variants:
 		for _, r := range []*executor{migrated, replica} {
 			for round := uint64(2); round <= 3; round++ {
 				c.Round = round
-				ack := checkinCommand(t, r, c, 2, 1)
+				ack := checkinCommand(t, r, c, 2)
 				if !slices.Equal(ack.DeletionAcks, []contract.AttemptRef{a}) {
 					t.Fatalf("missing deletion ack: %+v", ack)
 				}
@@ -3615,7 +3559,7 @@ variants:
 		piece := e.submit(consumer)
 		r, _, _ := migrateCommands(t, e)
 		result := contract.AttemptResult{Ref: second, Machine: "worker", Session: "first", Success: true, Released: true, Outputs: contract.FileManifest{"out": ref(2)}}
-		_, _, err := workerCommand(t, r, command.Complete, result, 2, 1)
+		_, _, err := workerCommand(t, r, command.Complete, result, 2)
 		must(t, err)
 		must(t, r.data.Read(t.Context(), func(v *paged.View) error {
 			family, err := loadJob(v, parent.ID)
@@ -3649,29 +3593,29 @@ variants:
 	migrated := e.submit(child).ID
 	e.tick()
 	replica, _, _ := migrateCommands(t, e)
-	submission, _, err := workerCommand(t, replica, command.Submit, child, 2, 1)
+	submission, _, err := workerCommand(t, replica, command.Submit, child, 2)
 	must(t, err)
 	var submitted string
 	must(t, json.Unmarshal(submission.Result, &submitted))
 	grant := contract.AttemptRef{Job: job.ID, Attempt: 1}
-	advertisement := checkinCommand(t, replica, c, 2, 1)
+	advertisement := checkinCommand(t, replica, c, 2)
 	if len(advertisement.Offers) != 1 || advertisement.Offers[0].Ref != grant || len(advertisement.Directives) != 0 || advertisement.Period != busyPeriod {
 		t.Fatalf("missing advertisement: %+v", advertisement)
 	}
 	c.Round++
 	c.Staged = advertisement.Offers
-	reply := checkinCommand(t, replica, c, 2, 1)
+	reply := checkinCommand(t, replica, c, 2)
 	if start := find(reply, contract.ActStart); start == nil || start.Ref != grant || start.Launch != nil || start.Permit == nil || start.Permit.Digest != c.Staged[0].Digest {
 		t.Fatalf("missing committed offer: %+v", reply)
 	}
 	c.Retry = true
-	replay := checkinCommand(t, replica, c, 3, 1)
+	replay := checkinCommand(t, replica, c, 3)
 	if !replay.Binding.Replayed || len(replay.Directives) != 0 {
 		t.Fatal("lost reply replayed actions")
 	}
 	c.Round++
 	c.Retry = false
-	if start := find(checkinCommand(t, replica, c, 3, 1), contract.ActStart); start == nil || start.Ref != grant {
+	if start := find(checkinCommand(t, replica, c, 3), contract.ActStart); start == nil || start.Ref != grant {
 		t.Fatal("fresh offer changed attempt")
 	}
 	checkpoint := contract.CheckpointPublication{Ref: grant, Machine: c.Machine, Session: c.Session, Checkpoint: contract.FileCheckpoint{Generation: 2, Files: contract.FileManifest{"state": ref(1)}}, Marker: ref(2)}
@@ -3682,10 +3626,10 @@ variants:
 		name := fmt.Sprintf("%02d/%s", i, strings.Repeat("c", 6000))
 		checkpoint.Checkpoint.Files[name] = ref(40 + i)
 	}
-	_, _, err = workerCommand(t, replica, command.PublishCheckpoint, checkpoint, 3, 1)
+	_, _, err = workerCommand(t, replica, command.PublishCheckpoint, checkpoint, 3)
 	must(t, err)
 	c.Round++
-	changed := checkinCommand(t, replica, c, 3, 1)
+	changed := checkinCommand(t, replica, c, 3)
 	if len(changed.Directives) != 0 || len(changed.Offers) != 1 || changed.Offers[0].Digest == c.Staged[0].Digest {
 		t.Fatal("new checkpoint did not invalidate the previous version")
 	}
@@ -3702,15 +3646,15 @@ variants:
 	}
 	c.Round++
 	c.Staged = changed.Offers
-	if start := find(checkinCommand(t, replica, c, 3, 1), contract.ActStart); start == nil || start.Permit == nil || start.Permit.Digest != c.Staged[0].Digest {
+	if start := find(checkinCommand(t, replica, c, 3), contract.ActStart); start == nil || start.Permit == nil || start.Permit.Digest != c.Staged[0].Digest {
 		t.Fatal("fresh checkpoint version was not admitted")
 	}
 	c.Round++
 	c.Attempts = []contract.AttemptReport{running(grant)}
-	checkinCommand(t, replica, c, 3, 1)
+	checkinCommand(t, replica, c, 3)
 	for _, generation := range []int64{2, 1} {
 		checkpoint.Checkpoint.Generation = generation
-		got, _, err := workerCommand(t, replica, command.PublishCheckpoint, checkpoint, 3, 1)
+		got, _, err := workerCommand(t, replica, command.PublishCheckpoint, checkpoint, 3)
 		var ack contract.CheckpointAck
 		if err != nil || json.Unmarshal(got.Result, &ack) != nil || ack.Accepted != (generation == 2) || ack.Generation != 2 {
 			t.Fatalf("checkpoint %d: %+v %v", generation, ack, err)
@@ -3719,7 +3663,7 @@ variants:
 	upload := func(session string, offset int64, data []byte, count int64) error {
 		span := &contract.LogSpan{Stream: "combined", Offset: offset, Count: count, Data: data}
 		batch := contract.LogBatch{Machine: c.Machine, Session: session, Chunks: []contract.LogChunk{{Ref: grant, Span: span}}}
-		_, _, err := workerCommand(t, replica, command.AppendLogs, batch, 3, 1)
+		_, _, err := workerCommand(t, replica, command.AppendLogs, batch, 3)
 		return err
 	}
 	// Lose the append reply. A retry can have extra bytes by the time
@@ -3733,7 +3677,7 @@ variants:
 	must(t, err)
 	snapshot, err := os.Open(filepath.Join(dir, "snapshot.bin"))
 	must(t, err)
-	replica = testExecutor(t, t.TempDir(), false)
+	replica = testExecutor(t, t.TempDir())
 	must(t, replica.data.Install(t.Context(), snapshot))
 	must(t, snapshot.Close())
 	old := c.Session
@@ -3741,13 +3685,13 @@ variants:
 	pending := c
 	pending.Attempts, pending.Staged = nil, nil
 	pending.Incomplete, pending.LedgerComplete, pending.Sample.MemoryStale = true, false, true
-	checkinCommand(t, replica, pending, 3, 1)
+	checkinCommand(t, replica, pending, 3)
 	held := replica.data.Current()
 	if err := upload(old, 3, []byte("b"), 1); !errors.Is(err, contract.ErrStale) || replica.data.Current() != held {
 		t.Fatalf("retired session appended before complete rebind: %v", err)
 	}
 	c.Round++
-	checkinCommand(t, replica, c, 3, 1)
+	checkinCommand(t, replica, c, 3)
 	before := replica.data.Current()
 	if err := upload(old, 3, []byte("b"), 1); !errors.Is(err, contract.ErrStale) {
 		t.Fatalf("old session appended after rebind: %v", err)
@@ -3770,11 +3714,11 @@ variants:
 		name := fmt.Sprintf("%02d/%s", i, strings.Repeat("p", 6000))
 		result.Outputs[name], result.Kept[name] = ref(4+i), ref(20+i)
 	}
-	receipt, root, err := workerCommand(t, replica, command.Complete, result, 3, 1)
+	receipt, root, err := workerCommand(t, replica, command.Complete, result, 3)
 	if err != nil || root == nil {
 		t.Fatal(err)
 	}
-	again, root, err := workerCommand(t, replica, command.Complete, result, 4, 1)
+	again, root, err := workerCommand(t, replica, command.Complete, result, 4)
 	if err != nil || root != nil || receipt.Sequence != again.Sequence {
 		t.Fatalf("completion applied twice: %v", err)
 	}
@@ -3886,7 +3830,7 @@ func TestCommandStagedLaunch(t *testing.T) {
 		c.Round++
 		c.Sample.Sequence++
 		c.Sample.At = c.Sample.At.Add(busyPeriod)
-		r := checkinCommand(t, replica, c, 2, 1)
+		r := checkinCommand(t, replica, c, 2)
 		for _, msg := range []any{c, r} {
 			data, err := json.Marshal(msg)
 			if err != nil || len(data)+contract.ControlFraming > contract.ControlBytes {
@@ -3957,7 +3901,7 @@ func TestCommandStagedLaunch(t *testing.T) {
 	report.Sample.Sequence++
 	report.Sample.Pools = slices.Clone(c.Sample.Pools)
 	report.Sample.Pools[0].FreeBytes = 0
-	if got := checkinCommand(t, fork, report, 2, 1); len(got.Directives)+len(got.Offers) != 0 {
+	if got := checkinCommand(t, fork, report, 2); len(got.Directives)+len(got.Offers) != 0 {
 		t.Fatalf("accepted a start without room: %+v", got)
 	}
 	if err := fork.streamLaunch(t.Context(), c.Machine, c.Session, c.Ledger, version, 0, io.Discard); !errors.Is(err, contract.ErrStale) {
@@ -3995,27 +3939,24 @@ func replayWorkerRound(t *testing.T, e *executor, c contract.Checkin, stop func(
 	must(t, err)
 	snapshot, err := os.Open(filepath.Join(saved, "snapshot.bin"))
 	must(t, err)
-	r := testExecutor(t, dir, false)
+	r := testExecutor(t, dir)
 	must(t, r.data.Install(ctx, snapshot))
 	must(t, snapshot.Close())
 	in, wire := captureAdmin(t, command.Request{Op: command.Checkin}, c)
-	run, _, err := e.begin(ctx, in, bytes.NewReader(wire), workerChoices(e, 2, 1), false)
+	run, _, err := e.begin(ctx, in, bytes.NewReader(wire), workerChoices(e, 2), false)
 	must(t, err)
 	facts := finishCommand(t, run)
 	checkDecision(t, in, wire, facts)
 	must(t, run.publish(ctx, in, facts))
 	interrupted := false
-	program := r.versions[facts.Executor]
-	program.apply = func(a *adminCommand, v *paged.View, tx *store.PagedTx, cur *paged.Cursor, f command.Facts) (bool, error) {
-		done, err := a.apply(v, tx, cur, f)
-		interrupted = stop(cur)
-		return done, err
-	}
-	r.versions[facts.Executor] = program
 	replay, _, err := r.begin(ctx, in, bytes.NewReader(wire), facts, true)
 	must(t, err)
 	for !interrupted {
-		_, done, err := replay.step(ctx)
+		_, done, err := r.data.StepIndexed(ctx, replay.binding, facts.Steps, func(b *paged.Batch, c *paged.Cursor) (bool, error) {
+			done, err := replay.run(b, c)
+			interrupted = stop(c)
+			return done, err
+		})
 		must(t, err)
 		if done || r.data.Current() != base {
 			t.Fatal("published an interrupted round")
@@ -4024,7 +3965,7 @@ func replayWorkerRound(t *testing.T, e *executor, c contract.Checkin, stop func(
 	replay.request.close()
 	checkPools(t, r)
 	must(t, r.data.Close())
-	r = testExecutor(t, dir, true)
+	r = testExecutor(t, dir)
 	replay, _, err = r.begin(ctx, in, bytes.NewReader(wire), facts, true)
 	must(t, err)
 	must(t, replay.publish(ctx, in, finishCommand(t, replay)))
@@ -4068,11 +4009,11 @@ func replayWorkerEvidence(t *testing.T, e *executor, c contract.Checkin, bulk co
 		return nil
 	}))
 	c.Retry = true
-	if !checkinCommand(t, r, c, 3, 2).Binding.Replayed {
+	if !checkinCommand(t, r, c, 3).Binding.Replayed {
 		t.Fatal("lost committed receipt")
 	}
 	elapsed++
-	if _, _, err := workerCommand(t, r, command.Checkin, c, 3, 2); !errors.Is(err, command.ErrConflict) || r.data.Current() != run.seal.Root {
+	if _, _, err := workerCommand(t, r, command.Checkin, c, 3); !errors.Is(err, command.ErrConflict) || r.data.Current() != run.seal.Root {
 		t.Fatalf("changed measurement accepted after restart: %v", err)
 	}
 	t.Logf("full evidence replayed across restart at the inventory write, %d steps", run.seal.Steps)
@@ -4082,7 +4023,7 @@ func replayWorkerEvidence(t *testing.T, e *executor, c contract.Checkin, bulk co
 func TestCommandWorkerEvidence(t *testing.T) {
 	for _, field := range []string{"cache", "inventory"} {
 		t.Run("maximum "+field, func(t *testing.T) {
-			e := testExecutor(t, t.TempDir(), false)
+			e := testExecutor(t, t.TempDir())
 			commandBase(t, e)
 			c := workerRound(1)
 			c.ControlBytes = contract.ControlBytes
@@ -4108,20 +4049,20 @@ func TestCommandWorkerEvidence(t *testing.T) {
 					t.Fatal("wrong input length")
 				}
 				version := contract.VersionOf(raw)
-				_, _, err = workerCommand(t, e, command.WorkerInventory, bulk, 2, 1)
+				_, _, err = workerCommand(t, e, command.WorkerInventory, bulk, 2)
 				must(t, err)
 				c.Evidence = &version
 				for n := range 2 {
 					c.Round = uint64(1 + i*2 + n)
 					c.Sample.Sequence = c.Round
 					c.Retry = false
-					r := checkinCommand(t, e, c, 2, 1)
+					r := checkinCommand(t, e, c, 2)
 					if r.Binding.Replayed || !r.CustodyProofs {
 						t.Fatal("fresh round was not reconciled")
 					}
 					before := e.data.Current()
 					c.Retry = true
-					again := checkinCommand(t, e, c, 2, 1)
+					again := checkinCommand(t, e, c, 2)
 					if !again.Binding.Replayed || e.data.Current() != before {
 						t.Fatal("retry changed state")
 					}
@@ -4143,26 +4084,26 @@ func TestCommandWorkerEvidence(t *testing.T) {
 	j := e.submit(spec("stage"))
 	e.tick()
 	r, _, _ := migrateCommands(t, e)
-	ad := checkinCommand(t, r, c, 2, 1)
+	ad := checkinCommand(t, r, c, 2)
 	if len(ad.Offers) != 1 {
 		t.Fatal("no advertisement")
 	}
 	c.Round++
 	c.Staged = ad.Offers
-	reply := checkinCommand(t, r, c, 2, 1)
+	reply := checkinCommand(t, r, c, 2)
 	start := find(reply, contract.ActStart)
 	if start == nil || start.Ref.Job != j.ID {
 		t.Fatal("no offer")
 	}
 	c.Round++
 	c.Attempts = []contract.AttemptReport{running(start.Ref)}
-	checkinCommand(t, r, c, 2, 1)
+	checkinCommand(t, r, c, 2)
 	c.Round++
 	c.Attempts[0].Phase = contract.PhaseReleased
 	c.Inventory.ToolsAsked = []string{strings.Repeat("tool", 24000)}
 	c.Cached = []string{strings.Repeat("cache", 30000)}
 	before := r.data.Current()
-	if _, _, err := workerCommand(t, r, command.Checkin, c, 2, 1); !errors.Is(err, command.ErrLimit) || r.data.Current() != before {
+	if _, _, err := workerCommand(t, r, command.Checkin, c, 2); !errors.Is(err, command.ErrLimit) || r.data.Current() != before {
 		t.Fatalf("oversized heartbeat changed the root: %v", err)
 	}
 	bulk := c.DetachEvidence()
@@ -4170,16 +4111,16 @@ func TestCommandWorkerEvidence(t *testing.T) {
 	must(t, err)
 	version := contract.VersionOf(raw)
 	c.Evidence = &version
-	if _, _, err := workerCommand(t, r, command.Checkin, c, 2, 1); !errors.Is(err, command.ErrConflict) {
+	if _, _, err := workerCommand(t, r, command.Checkin, c, 2); !errors.Is(err, command.ErrConflict) {
 		t.Fatalf("accepted an unpublished version: %v", err)
 	}
 	c.Evidence = nil
 	c.Incomplete, c.Sample.MemoryStale, c.LedgerComplete = true, true, false
-	incomplete := checkinCommand(t, r, c, 2, 1)
+	incomplete := checkinCommand(t, r, c, 2)
 	if len(incomplete.ReleaseAcks)+len(incomplete.Directives)+len(incomplete.Offers) != 0 {
 		t.Fatal("incomplete report changed custody")
 	}
-	saved, _, err := workerCommand(t, r, command.WorkerInventory, bulk, 2, 1)
+	saved, _, err := workerCommand(t, r, command.WorkerInventory, bulk, 2)
 	must(t, err)
 	var got contract.WorkerVersion
 	must(t, json.Unmarshal(saved.Result, &got))
@@ -4204,16 +4145,16 @@ func TestCommandWorkerEvidence(t *testing.T) {
 	c.Round++
 	c.Incomplete, c.Sample.MemoryStale, c.LedgerComplete = false, false, true
 	c.Evidence = &version
-	fresh := checkinCommand(t, r, c, 2, 1)
+	fresh := checkinCommand(t, r, c, 2)
 	if !slices.Equal(fresh.ReleaseAcks, []contract.AttemptRef{start.Ref}) {
 		t.Fatal("fresh binding lost the exact release")
 	}
 	c.Round++
 	c.Evidence = nil
-	checkinCommand(t, r, c, 2, 1)
+	checkinCommand(t, r, c, 2)
 	c.Round, c.Session, c.PreviousSession = 1, "successor", c.Session
 	c.Evidence = &version
-	if _, _, err := workerCommand(t, r, command.Checkin, c, 2, 1); err == nil {
+	if _, _, err := workerCommand(t, r, command.Checkin, c, 2); err == nil {
 		t.Fatal("imported predecessor evidence")
 	}
 	checkPools(t, r)
@@ -4299,7 +4240,7 @@ func TestCommandContactDuringLoss(t *testing.T) {
 	must(t, err)
 	file, err := os.Open(filepath.Join(dir, "snapshot.bin"))
 	must(t, err)
-	r = testExecutor(t, t.TempDir(), false)
+	r = testExecutor(t, t.TempDir())
 	must(t, r.data.Install(t.Context(), file))
 	must(t, file.Close())
 	c.Attempts[0].Phase = contract.PhaseReleased
@@ -4341,13 +4282,13 @@ func TestCommandLaunchCacheLoss(t *testing.T) {
 	j := e.submit(s)
 	e.tick()
 	r, _, _ := migrateCommands(t, e)
-	ad := checkinCommand(t, r, c, 2, 1)
+	ad := checkinCommand(t, r, c, 2)
 	if len(ad.Offers) != 1 || ad.Offers[0].Bytes < contract.ControlBytes || len(ad.Directives) != 0 {
 		t.Fatalf("missing staged recipe: %+v", ad)
 	}
 	c.Round++
 	c.Staged, c.Ready = ad.Offers, nil
-	got := checkinCommand(t, r, c, 2, 1)
+	got := checkinCommand(t, r, c, 2)
 	if len(got.Directives)+len(got.Offers) != 0 {
 		t.Fatal("offered a cache-only grant after the recipe disappeared")
 	}

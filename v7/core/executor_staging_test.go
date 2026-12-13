@@ -13,7 +13,7 @@ import (
 
 func TestCommandStagingInventory(t *testing.T) {
 	dir := t.TempDir()
-	r := testExecutor(t, dir, false)
+	r := testExecutor(t, dir)
 	commandBase(t, r)
 	sizes := map[string]uint64{}
 	for i := range contract.StagingLeaf + 5 {
@@ -47,11 +47,11 @@ func TestCommandStagingInventory(t *testing.T) {
 	version, err := upload(raw)
 	must(t, err)
 	c.Evidence = &version
-	if !checkinCommand(t, r, c, 2, 1).CustodyProofs {
+	if !checkinCommand(t, r, c, 2).CustodyProofs {
 		t.Fatal("incomplete inventory")
 	}
 	must(t, r.data.Close())
-	r = testExecutor(t, dir, true)
+	r = testExecutor(t, dir)
 	must(t, r.data.ReadControl(t.Context(), func(v *paged.View) error {
 		m := &machine{rec: store.Machine{ID: c.Machine, Session: c.Session, Ledger: c.Ledger, Inventory: inventory}}
 		if err := m.restoreSample(v, 2, true); err != nil {
@@ -80,7 +80,7 @@ func TestCommandStagingInventory(t *testing.T) {
 
 func stagingUploader(t *testing.T, r *executor) func([]byte) (contract.WorkerVersion, error) {
 	return func(raw []byte) (contract.WorkerVersion, error) {
-		receipt, _, err := workerCommand(t, r, command.WorkerInventory, json.RawMessage(raw), 2, 1)
+		receipt, _, err := workerCommand(t, r, command.WorkerInventory, json.RawMessage(raw), 2)
 		if err != nil {
 			return contract.WorkerVersion{}, err
 		}

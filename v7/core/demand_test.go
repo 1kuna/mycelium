@@ -93,7 +93,7 @@ func demandOracle(t *testing.T) *env {
 
 func compareDemand(t *testing.T, e *env, r *executor, round uint64) contract.CheckinReply {
 	t.Helper()
-	reply := checkinCommand(t, r, workerRound(round), 2, 1)
+	reply := checkinCommand(t, r, workerRound(round), 2)
 	got := readWorkerDemand(t, r, reply)
 	e.q.mu.Lock()
 	want := e.q.neededKeys(true)
@@ -138,7 +138,7 @@ func testDemandEnvelope(t *testing.T, sizes [][3]int) {
 				e := demandOracle(t)
 				var r *executor
 				if !migrated {
-					r = executorWithLimits(t, t.TempDir(), false, demandLimits)
+					r = executorWithLimits(t, t.TempDir(), demandLimits)
 					commandBase(t, r)
 				}
 				for i := range submissions {
@@ -146,7 +146,7 @@ func testDemandEnvelope(t *testing.T, sizes [][3]int) {
 					e.blobs.add(refs(s.Files)...)
 					e.submit(s)
 					if !migrated {
-						_, _, err := workerCommand(t, r, command.Submit, s, 2, 1)
+						_, _, err := workerCommand(t, r, command.Submit, s, 2)
 						must(t, err)
 						compareDemand(t, e, r, uint64(i+1))
 						must(t, r.data.Collect(t.Context()))
@@ -154,7 +154,7 @@ func testDemandEnvelope(t *testing.T, sizes [][3]int) {
 				}
 				if migrated {
 					dir := t.TempDir()
-					r = executorWithLimits(t, dir, false, demandLimits)
+					r = executorWithLimits(t, dir, demandLimits)
 					var peak int64
 					var checkpoints int
 					measure := func() {
@@ -179,7 +179,7 @@ func testDemandEnvelope(t *testing.T, sizes [][3]int) {
 						t.Fatalf("seed scratch peaked at %d bytes in %d checkpoints", peak, checkpoints)
 					}
 					must(t, r.data.Close())
-					r = executorWithLimits(t, dir, false, demandLimits)
+					r = executorWithLimits(t, dir, demandLimits)
 					if r.data.Current() != root {
 						t.Fatal("reopened root differs")
 					}
@@ -244,11 +244,11 @@ func TestDemandTransitions(t *testing.T) {
 				r, journal, _ = migrateCommands(t, e)
 				must(t, journal.Close())
 			} else {
-				r = testExecutor(t, t.TempDir(), false)
+				r = testExecutor(t, t.TempDir())
 				commandBase(t, r)
-				_, f := jobCommandAt(t, r, command.Request{Op: command.Submit}, s, workerChoices(r, 2, 1))
+				_, f := jobCommandAt(t, r, command.Request{Op: command.Submit}, s, workerChoices(r, 2))
 				id = derivedID(f.Seed, "job", 0)
-				_, _, err = workerCommand(t, r, command.AddExtension, demandBundle(1), 2, 1)
+				_, _, err = workerCommand(t, r, command.AddExtension, demandBundle(1), 2)
 				must(t, err)
 			}
 			reply := compareDemand(t, e, r, 1)
@@ -267,7 +267,7 @@ func TestDemandTransitions(t *testing.T) {
 			if fmt.Sprint(answer.Held) != "[true true true true false]" {
 				t.Fatal(answer.Held)
 			}
-			_, _, err = workerCommand(t, r, command.Submit, s, 2, 1)
+			_, _, err = workerCommand(t, r, command.Submit, s, 2)
 			must(t, err)
 			if e.submit(s).ID != original.ID {
 				t.Fatal("retry changed job")
@@ -290,7 +290,7 @@ func TestDemandTransitions(t *testing.T) {
 					_, err = e.q.Cancel(t.Context(), original.ID)
 				}
 				must(t, err)
-				jobCommandAt(t, r, command.Request{Op: op, First: id}, body, workerChoices(r, 2, 1))
+				jobCommandAt(t, r, command.Request{Op: op, First: id}, body, workerChoices(r, 2))
 				compareDemand(t, e, r, uint64(i+3))
 			}
 		})
@@ -304,7 +304,7 @@ func TestDemandProductionUse(t *testing.T) {
 				e := demandOracle(t)
 				var r *executor
 				if !migrated {
-					r = testExecutor(t, t.TempDir(), false)
+					r = testExecutor(t, t.TempDir())
 					commandBase(t, r)
 				}
 				var digest string
@@ -316,7 +316,7 @@ func TestDemandProductionUse(t *testing.T) {
 						digest = e.q.latestExt["shared"]
 					}
 					if !migrated {
-						_, _, err = workerCommand(t, r, command.AddExtension, bundle, 2, 1)
+						_, _, err = workerCommand(t, r, command.AddExtension, bundle, 2)
 						must(t, err)
 					}
 				}
@@ -374,7 +374,7 @@ func TestDemandProductionUse(t *testing.T) {
 				for i, delta := range []time.Duration{-1, 0, 1} {
 					at := ended.Add(extensionProductionRetention + delta)
 					e.clock.Advance(at.Sub(e.clock.Now()))
-					facts := workerChoices(r, 2, 1)
+					facts := workerChoices(r, 2)
 					facts.Clock = at.UnixNano()
 					facts.Arrival = facts.Clock
 					receipt, _ := jobCommandAt(t, r, command.Request{Op: command.Checkin}, workerRound(uint64(i+1)), facts)
@@ -401,7 +401,7 @@ func TestDemandEqualRank(t *testing.T) {
 	}
 	r, journal, _ := migrateCommands(t, e)
 	must(t, journal.Close())
-	reply := checkinCommand(t, r, workerRound(1), 2, 1)
+	reply := checkinCommand(t, r, workerRound(1), 2)
 	reader := testDemandReader(t, r)
 	key := contract.FileKey(ref(1))
 	for range 128 {
@@ -426,7 +426,7 @@ func TestDemandResumeAndConfirm(t *testing.T) {
 	e.submit(s)
 	r, journal, _ := migrateCommands(t, e)
 	must(t, journal.Close())
-	first := checkinCommand(t, r, workerRound(1), 2, 1)
+	first := checkinCommand(t, r, workerRound(1), 2)
 	reader := testDemandReader(t, r)
 	version := *first.Demand
 	must(t, r.data.Read(t.Context(), func(v *paged.View) error {
@@ -455,7 +455,7 @@ func TestDemandResumeAndConfirm(t *testing.T) {
 		extension := demandBundle(int(i))
 		_, err = e.q.AddExtension(t.Context(), extension)
 		must(t, err)
-		_, _, err = workerCommand(t, r, command.AddExtension, extension, 2, 1)
+		_, _, err = workerCommand(t, r, command.AddExtension, extension, 2)
 		must(t, err)
 		recipe := e.q.exts[e.q.latestExt["shared"]].Variants[0].Environments["one"].Key
 		req := contract.DemandRequest{ID: fmt.Sprint(i), Binding: *first.Binding, Keys: []contract.DemandPair{
@@ -501,7 +501,7 @@ func TestDemandCompletedOverride(t *testing.T) {
 	must(t, journal.Close())
 	result := contract.AttemptResult{Ref: attempt, Machine: "worker", Session: "first", Released: true, Success: true}
 	must(t, e.q.Complete(t.Context(), result))
-	_, _, err := workerCommand(t, r, command.Complete, result, 2, 1)
+	_, _, err := workerCommand(t, r, command.Complete, result, 2)
 	must(t, err)
 	compareDemand(t, e, r, 1)
 	e.q.mu.Lock()
@@ -544,22 +544,22 @@ variants:
 				r, journal, _ = migrateCommands(t, e)
 				must(t, journal.Close())
 			} else {
-				r = testExecutor(t, t.TempDir(), false)
+				r = testExecutor(t, t.TempDir())
 				commandBase(t, r)
-				_, _, err = workerCommand(t, r, command.AddExtension, bundle, 2, 1)
+				_, _, err = workerCommand(t, r, command.AddExtension, bundle, 2)
 				must(t, err)
-				_, facts := jobCommandAt(t, r, command.Request{Op: command.Submit}, s, workerChoices(r, 2, 1))
+				_, facts := jobCommandAt(t, r, command.Request{Op: command.Submit}, s, workerChoices(r, 2))
 				id = derivedID(facts.Seed, "job", 0)
 			}
 			compareDemand(t, e, r, 1)
 			_, err = e.q.AddExtension(t.Context(), demandBundle(2))
 			must(t, err)
-			_, _, err = workerCommand(t, r, command.AddExtension, demandBundle(2), 2, 1)
+			_, _, err = workerCommand(t, r, command.AddExtension, demandBundle(2), 2)
 			must(t, err)
 			compareDemand(t, e, r, 2)
 			_, err = e.q.Cancel(t.Context(), j.ID)
 			must(t, err)
-			jobCommandAt(t, r, command.Request{Op: command.Cancel, First: id}, nil, workerChoices(r, 2, 1))
+			jobCommandAt(t, r, command.Request{Op: command.Cancel, First: id}, nil, workerChoices(r, 2))
 			compareDemand(t, e, r, 3)
 		})
 	}
@@ -571,7 +571,7 @@ func TestDemandContributors(t *testing.T) {
 			e := demandOracle(t)
 			var r *executor
 			if !migrated {
-				r = testExecutor(t, t.TempDir(), false)
+				r = testExecutor(t, t.TempDir())
 				commandBase(t, r)
 			}
 			var ids [][2]string
@@ -584,7 +584,7 @@ func TestDemandContributors(t *testing.T) {
 				id := e.submit(s).ID
 				nativeID := id
 				if !migrated {
-					_, facts := jobCommandAt(t, r, command.Request{Op: command.Submit}, s, workerChoices(r, 2, 1))
+					_, facts := jobCommandAt(t, r, command.Request{Op: command.Submit}, s, workerChoices(r, 2))
 					nativeID = derivedID(facts.Seed, "job", 0)
 					round++
 					compareDemand(t, e, r, round)
@@ -601,7 +601,7 @@ func TestDemandContributors(t *testing.T) {
 			for _, pair := range ids {
 				_, err := e.q.Cancel(t.Context(), pair[0])
 				must(t, err)
-				jobCommandAt(t, r, command.Request{Op: command.Cancel, First: pair[1]}, nil, workerChoices(r, 2, 1))
+				jobCommandAt(t, r, command.Request{Op: command.Cancel, First: pair[1]}, nil, workerChoices(r, 2))
 				round++
 				compareDemand(t, e, r, round)
 			}

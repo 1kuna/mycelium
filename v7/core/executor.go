@@ -17,13 +17,10 @@ import (
 )
 
 // An executor has no queue, Raft owner, clock, random source or I/O hooks.
-// Only the rehearsal constructs one. Releases retain earlier programs for
-// as long as any suffix or confirmed generation can name them.
 type executor struct {
 	data     *paged.Store
 	scratch  string
 	planning sync.Mutex
-	versions map[uint16]program
 	alerts   func(contract.View) []contract.Alert
 	install  orderedInstaller
 }
@@ -31,19 +28,7 @@ type executor struct {
 type orderedInstaller func(command.Op, []byte, command.Facts, func(string, any) (bool, error)) (string, any, json.RawMessage, error)
 
 func newCommandExecutor(data *paged.Store, scratch string, alerts func(contract.View) []contract.Alert, install orderedInstaller) *executor {
-	return &executor{data: data, scratch: scratch, alerts: alerts, install: install, versions: map[uint16]program{
-		1:                       {decode: decodeAdminV1, apply: (*adminCommand).apply},
-		command.WorkerExecutor:  {apply: (*adminCommand).apply},
-		command.PlanExecutor:    {apply: (*adminCommand).apply},
-		command.WriterExecutor:  {apply: (*adminCommand).apply},
-		command.OpeningExecutor: {apply: (*adminCommand).apply},
-		command.IndexedExecutor: {apply: (*adminCommand).apply},
-	}}
-}
-
-type program struct {
-	decode func(context.Context, command.Input, []byte, *io.SectionReader) (*adminCommand, error)
-	apply  func(*adminCommand, *paged.View, *store.PagedTx, *paged.Cursor, command.Facts) (bool, error)
+	return &executor{data: data, scratch: scratch, alerts: alerts, install: install}
 }
 
 type execution struct {
@@ -103,15 +88,13 @@ func putJSON(b *paged.Batch, k paged.Key, value any) error {
 // digest covers even trailing JSON padding omitted from decoder scratch.
 func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f command.Facts, replay bool) (*execution, *decisionReceipt, error) {
 	base := e.data.Current()
-	if e.versions[f.Executor].apply == nil || f.Verdict != 1 || f.Term == 0 || f.Term < base.Term ||
+	if f.Verdict != 1 || f.Term == 0 || f.Term < base.Term ||
 		f.BaseRoot != base.Digest || f.BaseIndex != base.Index || f.BaseTerm != base.Term ||
 		f.Sequence != base.Sequence || f.Index != base.Index+1 || replay && f.Steps == 0 {
 		return nil, nil, command.ErrFormat
 	}
-	if f.Executor == command.IndexedExecutor {
-		if err := e.data.PrepareIndex(ctx); err != nil {
-			return nil, nil, err
-		}
+	if err := e.data.PrepareIndex(ctx); err != nil {
+		return nil, nil, err
 	}
 	data := &adminInput{in: in}
 	var body *io.SectionReader
@@ -191,14 +174,13 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 		}
 		version = prior.Canonicalizer
 	}
-	decode := e.versions[version].decode
-	if decode == nil {
+	if version != 1 {
 		return nil, nil, command.ErrFormat
 	}
 	var a *adminCommand
 	err := e.data.Ingress(func() error {
 		var err error
-		a, err = decode(ctx, in, data.raw, body)
+		a, err = decodeAdmin(ctx, in, data.raw, body)
 		return err
 	})
 	if err != nil {
@@ -218,9 +200,6 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	}
 	if replay && f.Semantic != a.semantic {
 		return nil, nil, command.ErrIntegrity
-	}
-	if remainingWriter(a.op) && f.Executor < command.WriterExecutor {
-		return nil, nil, command.ErrFormat
 	}
 	switch a.op {
 	case command.SetRelease, command.Invite, command.Redeem, command.ReconcileRelease:
@@ -251,9 +230,6 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 		}
 	}
 	if in.Op == command.Tick || in.Op == command.Plan || in.Op == command.Replicas || in.Op == command.CondemnFiles || in.Op == command.HealthPass {
-		if f.Executor < command.PlanExecutor {
-			return nil, nil, command.ErrFormat
-		}
 		if err := e.preparePlan(ctx, base, a, f); err != nil {
 			return nil, nil, err
 		}
@@ -288,10 +264,8 @@ func (x *execution) run(b *paged.Batch, c *paged.Cursor) (bool, error) {
 			return false, paged.ErrBase
 		}
 		c.Phase = 1
-		if x.facts.Executor >= command.WorkerExecutor {
-			if err := putJSON(b, demandClock, x.facts.Clock); err != nil {
-				return false, err
-			}
+		if err := putJSON(b, demandClock, x.facts.Clock); err != nil {
+			return false, err
 		}
 		if old != want {
 			return false, putJSON(b, readinessKey, want)
@@ -351,10 +325,7 @@ func (x *execution) run(b *paged.Batch, c *paged.Cursor) (bool, error) {
 	}
 	done, err := store.EditPaged(b, x.binding.Next.Sequence, x.facts.Clock, c, func(t *store.PagedTx) (bool, error) {
 		x.request.largeID = len(x.receipt.ID) > paged.PageSize/4
-		if x.facts.Executor == 1 {
-			t.ReplayV1()
-		}
-		return x.owner.versions[x.facts.Executor].apply(x.request, b.View(), t, c, x.facts)
+		return x.request.apply(b.View(), t, c, x.facts)
 	})
 	if err != nil || !done {
 		return false, err
@@ -395,14 +366,7 @@ func (x *execution) largeReceipt() bool {
 // A returned descriptor is a candidate only. Replay requires an exact
 // result match, including the step count, even on a durable seal hit.
 func (x *execution) step(ctx context.Context) (command.Facts, bool, error) {
-	if x.owner.versions[x.facts.Executor].apply == nil {
-		return command.Facts{}, false, command.ErrFormat
-	}
-	step := x.owner.data.Step
-	if x.facts.Executor == command.IndexedExecutor {
-		step = x.owner.data.StepIndexed
-	}
-	s, done, err := step(ctx, x.binding, x.facts.Steps, x.run)
+	s, done, err := x.owner.data.StepIndexed(ctx, x.binding, x.facts.Steps, x.run)
 	if done || err != nil && !errors.Is(err, paged.ErrBusy) {
 		x.request.close()
 	}
@@ -419,7 +383,7 @@ func (x *execution) step(ctx context.Context) (command.Facts, bool, error) {
 }
 
 func (x *execution) publish(ctx context.Context, input command.Input, committed command.Facts) error {
-	if x.owner.versions[committed.Executor].apply == nil || x.seal.Steps == 0 {
+	if x.seal.Steps == 0 {
 		return command.ErrFormat
 	}
 	want := x.facts

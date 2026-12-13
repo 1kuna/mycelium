@@ -291,7 +291,6 @@ func (s *Store) Step(ctx context.Context, b Binding, expected uint64, run func(*
 }
 
 // StepIndexed uses the packed directory prepared before opening service.
-// The executor version is part of the binding and determines the work count.
 func (s *Store) StepIndexed(ctx context.Context, b Binding, expected uint64, run func(*Batch, *Cursor) (bool, error)) (Seal, bool, error) {
 	return s.step(ctx, b, expected, run, true)
 }

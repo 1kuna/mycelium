@@ -16,18 +16,7 @@ const (
 	chunkSize = 4 * Fragment
 	MaxRecord = MaxBody + MaxFields + 3200
 	version   = 1
-	// WorkerExecutor adds launch and demand indexes to the ordered effects.
-	// The wire format and existing canonicalizers stay at their own versions.
-	WorkerExecutor = 2
-	// PlanExecutor adds the planning pass and live preparation releases.
-	PlanExecutor = 3
-	// WriterExecutor adds machine controls and remaining maintenance events.
-	WriterExecutor = 4
-	// OpeningExecutor replays prepared placements with finite release sets.
-	OpeningExecutor = 5
-	// IndexedExecutor retains pre-opening decisions and uses packed index pages.
-	IndexedExecutor = 6
-	page            = 64 << 10
+	page      = 64 << 10
 )
 
 type Field uint8
@@ -53,12 +42,12 @@ type Input struct {
 
 // Facts are assigned separately from the request. Semantic is the method-
 // bound canonical digest (excluding check-in Retry), never the wire hash.
-// Canonicalizer belongs to the receipt and can differ from Executor.
+// Canonicalizer belongs to the receipt.
 type Facts struct {
 	Callback                                       Op
 	StoreMachine, RefusedBytes                     uint64
 	Remedy                                         uint8
-	Executor, Canonicalizer                        uint16
+	Canonicalizer                                  uint16
 	BaseIndex, BaseTerm, Sequence, Index, Term     uint64
 	OpenedAt, Clock, Arrival                       int64
 	Generation, UploadedBytes, Steps, ScratchBytes uint64
@@ -224,10 +213,7 @@ func describe(in Input, facts Facts) (descriptor, error) {
 	if err != nil {
 		return descriptor{}, err
 	}
-	// Worker rounds negotiate retry identity independently of the log
-	// format. The executor must still provide the exact selected decoder.
-	known := facts.Canonicalizer == version || in.Op == Checkin && facts.Canonicalizer == 2
-	if (facts.Executor < 1 || facts.Executor > IndexedExecutor) || !known || facts.Verdict > 1 || !in.Op.allowsCallback(facts) {
+	if facts.Canonicalizer != version || facts.Verdict > 1 || !in.Op.allowsCallback(facts) {
 		return descriptor{}, ErrFormat
 	}
 	count := (n + chunkSize - 1) / chunkSize
