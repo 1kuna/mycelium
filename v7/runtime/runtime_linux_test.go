@@ -238,7 +238,7 @@ func TestSetupBandwidth(t *testing.T) {
 		if err := os.WriteFile(parent, []byte(budget), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if limits, err := setupBandwidth(slice, 0); err != nil || len(limits) != 0 {
+		if limits, err := setupBandwidth(slice, []byte(budget), 0); err != nil || len(limits) != 0 {
 			t.Fatalf("unlimited worker: %v %v", limits, err)
 		}
 	}
@@ -246,11 +246,49 @@ func TestSetupBandwidth(t *testing.T) {
 	if err := os.WriteFile(parent, []byte(budget), 0600); err != nil {
 		t.Fatal(err)
 	}
-	limits, err := setupBandwidth(slice, 0)
+	limits, err := setupBandwidth(slice, []byte(budget), 0)
 	if err != nil || !slices.Equal(limits, []string{"8:0 rbps=13981013 wbps=11184810", "8:1 wbps=3000"}) {
 		t.Fatalf("limits %v %v", limits, err)
 	}
-	h := linuxHost{slice: slice, setupIO: limits[:1]}
+	leaf := t.TempDir()
+	worker := filepath.Join(leaf, "io.max")
+	write := func(file, body string) {
+		if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	share := strings.Join(limits, "\n")
+	write(worker, share)
+	baseline, err := bandwidth(slice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	info, err := os.Stat(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := linuxHost{slice: slice, budget: baseline, setupIO: limits, roots: map[string]os.FileInfo{root: info}}
+	for file, original := range map[string]string{parent: budget, worker: share} {
+		write(file, "8:0 rbps=max wbps=max")
+		if h.setupIntact(leaf) {
+			t.Fatal("removed bandwidth limit accepted")
+		}
+		write(file, original)
+		if !h.setupIntact(leaf) {
+			t.Fatal("restored budget refused")
+		}
+	}
+	if err := os.Rename(root, filepath.Join(t.TempDir(), "old")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if h.setupIntact(leaf) {
+		t.Fatal("replaced data root accepted")
+	}
+	h.setupIO = limits[:1]
 	for _, job := range []string{"env-build", "payload"} {
 		p := &plan{Ref: contract.AttemptRef{Job: job}, MemoryLimit: 64 << 20}
 		g, err := h.newCgroup(p)

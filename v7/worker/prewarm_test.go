@@ -485,6 +485,30 @@ func TestPreparationCleanupHold(t *testing.T) {
 	}
 }
 
+type suspendedRunner struct{ contract.Runner }
+
+func (suspendedRunner) SetupBlocked() bool { return true }
+
+func TestSetupSuspension(t *testing.T) {
+	h := newHarness(t)
+	w := h.w
+	h.cycle()
+	w.cfg.Runner = suspendedRunner{h.runner}
+	if c := w.checkin(); c.SetupPermits != contract.SetupSuspended {
+		t.Fatal("still offering setup")
+	}
+	r := &contract.EnvironmentRecipe{Key: "cold"}
+	w.applyPreparation(contract.CheckinReply{Recipe: r, PrepareKey: r.Key})
+	if w.preparation != nil {
+		t.Fatal("started builder")
+	}
+	w.apply(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.until(h.phase(ref1, contract.PhaseRefused), false)
+	if c := w.checkin(); len(c.Attempts) != 1 || c.Attempts[0].Cause.Code != contract.CauseSetupBusy {
+		t.Fatalf("late start: %+v", c.Attempts)
+	}
+}
+
 func TestSetupBurstSharesPrewarmPermit(t *testing.T) {
 	for _, phase := range []string{"staging", "install"} {
 		t.Run(phase, func(t *testing.T) {
