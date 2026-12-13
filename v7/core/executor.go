@@ -246,11 +246,8 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	if !replay && choices != f {
 		return nil, nil, command.ErrFormat
 	}
-	h := sha256.New()
-	binary.Write(h, binary.BigEndian, in)
-	binary.Write(h, binary.BigEndian, choices)
 	next := paged.Position{Index: f.Index, Term: f.Term, Sequence: base.Sequence + 1}
-	binding := paged.Binding{Base: base, Next: next, Command: [32]byte(h.Sum(nil))}
+	binding := paged.Binding{Base: base, Next: next, Command: in.ExecutionID(choices)}
 	receipt := decisionReceipt{Receipt: command.Receipt{Canonicalizer: version, Semantic: a.semantic, Sequence: next.Sequence}, ID: id, Round: round}
 	keep = true
 	return &execution{owner: e, input: in, binding: binding, facts: f, request: a, receipt: receipt, key: key, replaying: replay}, nil, nil

@@ -1,8 +1,10 @@
 package paged
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 )
 
@@ -33,7 +35,9 @@ func (s *Store) Confirm(ctx context.Context, b Binding, want Seal) error {
     base INTEGER NOT NULL,term INTEGER NOT NULL,command BLOB NOT NULL UNIQUE,
     bytes INTEGER NOT NULL,PRIMARY KEY(base,term));
  CREATE TRIGGER IF NOT EXISTS resolve_confirmation AFTER DELETE ON private_work
- BEGIN DELETE FROM confirmations WHERE command=old.command; END`); err != nil {
+ BEGIN DELETE FROM confirmations WHERE command=old.command; END;
+ CREATE TRIGGER IF NOT EXISTS resolve_covered AFTER UPDATE OF gen ON active
+ BEGIN DELETE FROM private_work WHERE base=old.gen; END`); err != nil {
 		return err
 	}
 	var existing []byte
@@ -64,6 +68,16 @@ func (s *Store) Confirm(ctx context.Context, b Binding, want Seal) error {
 // committed descriptor without rerunning the executor. Publication still
 // requires the caller's independently verified commit.
 func (s *Store) RecoverConfirmed(ctx context.Context, b Binding) (Seal, error) {
+	return s.confirmedSeal(ctx, b, true)
+}
+
+// ConfirmedSeal is the bounded commit path. The member verifies its
+// retained generations on restart before admitting Raft messages.
+func (s *Store) ConfirmedSeal(ctx context.Context, b Binding) (Seal, error) {
+	return s.confirmedSeal(ctx, b, false)
+}
+
+func (s *Store) confirmedSeal(ctx context.Context, b Binding, verify bool) (Seal, error) {
 	if !s.writer.TryLock() {
 		return Seal{}, ErrBusy
 	}
@@ -104,9 +118,43 @@ func (s *Store) RecoverConfirmed(ctx context.Context, b Binding) (Seal, error) {
 	if err := tx.Commit(); err != nil {
 		return Seal{}, err
 	}
+	if !verify {
+		return c.Seal, nil
+	}
 	v := View{ctx: ctx, store: s, gen: generation{id: c.Generation, Root: c.Seal.Root}}
 	if err := v.Verify(); err != nil {
 		return Seal{}, err
 	}
 	return c.Seal, nil
+}
+
+// VerifyConfirmations runs on a fenced member before voting or collecting
+// private work. Check each pin separately so the recovery scan does not
+// retain an unbounded list or hold a SQL reader across page loads.
+func (s *Store) VerifyConfirmations(ctx context.Context) error {
+	var exists bool
+	if err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='confirmations')").Scan(&exists); err != nil || !exists {
+		return err
+	}
+	var after uint64
+	for {
+		var raw, command []byte
+		var term uint64
+		err := s.db.QueryRowContext(ctx, `SELECT c.term,c.command,w.state FROM confirmations c
+       LEFT JOIN private_work w ON w.command=c.command WHERE c.term>? ORDER BY c.term LIMIT 1`, after).Scan(&term, &command, &raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var c checkpoint
+		if _, err := binary.Decode(raw, binary.BigEndian, &c); err != nil || !bytes.Equal(command, c.Binding.Command[:]) || c.Binding.Next.Term != term {
+			return ErrCorrupt
+		}
+		if _, err := s.RecoverConfirmed(ctx, c.Binding); err != nil {
+			return err
+		}
+		after = term
+	}
 }

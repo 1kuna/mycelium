@@ -21,6 +21,10 @@ type confirmation struct {
 	Term, Index uint64
 }
 
+func confirmationFor(cluster [16]byte, entry pb.Entry) confirmation {
+	return confirmation{Cluster: cluster, Descriptor: sha256.Sum256(entry.Data), Term: entry.Term, Index: entry.Index}
+}
+
 type reservation struct {
 	want       confirmation
 	leader     uint64
@@ -40,7 +44,7 @@ func reservePosition(base paged.Root, leader, term uint64, conf pb.ConfState, de
 		return nil, paged.ErrBase
 	}
 	r := &reservation{leader: leader, descriptor: bytes.Clone(descriptor), votes: make(map[uint64]bool),
-		want: confirmation{Cluster: base.Cluster, Descriptor: sha256.Sum256(descriptor), Term: term, Index: f.Index}}
+		want: confirmationFor(base.Cluster, pb.Entry{Term: term, Index: f.Index, Data: descriptor})}
 	for i, group := range [][]uint64{conf.Voters, conf.VotersOutgoing} {
 		if len(group) == 0 && i == 1 {
 			continue

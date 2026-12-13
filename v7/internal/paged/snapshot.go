@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"mycelium/v7/localfs"
 )
@@ -40,21 +41,31 @@ func (f *snapshotFile) Write(p []byte) (int, error) {
 // directory. A retry replaces only abandoned staging. Only rename the
 // synced file after reading its checksum back from disk.
 func (s *Store) Save(ctx context.Context, dir string) (Root, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return Root{}, err
+	}
+	defer root.Close()
+	return s.SaveAt(ctx, root)
+}
+
+// SaveAt keeps publication relative to the member's pinned directory.
+func (s *Store) SaveAt(ctx context.Context, dir *os.Root) (Root, error) {
 	if !s.snapshot.TryLock() {
 		return Root{}, ErrBusy
 	}
 	defer s.snapshot.Unlock()
 	var result Root
 	err := s.Read(ctx, func(v *View) error {
-		pending := filepath.Join(dir, "snapshot.pending")
-		if err := os.Remove(pending); err != nil && !os.IsNotExist(err) {
+		const pending = "snapshot.pending"
+		if err := dir.Remove(pending); err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		f, err := os.OpenFile(pending, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+		f, err := dir.OpenFile(pending, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 		if err != nil {
 			return err
 		}
-		defer os.Remove(f.Name())
+		defer dir.Remove(pending)
 		defer f.Close()
 		if err := v.snapshot(&snapshotFile{File: f, left: s.limits.SnapshotBytes}); err != nil {
 			return err
@@ -91,7 +102,21 @@ func (s *Store) Save(ctx context.Context, dir string) (Root, error) {
 		if err := v.ctx.Err(); err != nil {
 			return err
 		}
-		if err := localfs.RenameDurable(f.Name(), filepath.Join(dir, "snapshot.bin")); err != nil {
+		if runtime.GOOS == "windows" {
+			if err := localfs.RenameDurable(f.Name(), filepath.Join(dir.Name(), "snapshot.bin")); err != nil {
+				return err
+			}
+			result = v.Root()
+			return nil
+		}
+		if err := dir.Rename(pending, "snapshot.bin"); err != nil {
+			return err
+		}
+		parent, err := dir.Open(".")
+		if err != nil {
+			return err
+		}
+		if err := errors.Join(parent.Sync(), parent.Close()); err != nil {
 			return err
 		}
 		result = v.Root()
@@ -179,17 +204,26 @@ func trailer(r io.Reader, sum [32]byte) error {
 // Install stages a complete private index. A bad header, torn page,
 // conflicting reference or checksum failure leaves the old root active.
 func (s *Store) Install(ctx context.Context, src io.Reader) error {
-	return s.install(ctx, src, nil)
+	return s.install(ctx, src, nil, nil)
 }
 
 // InstallCommitted requires a boundary authenticated independently of
 // the stream. The snapshot checksum alone says nothing about which
 // committed prefix a valid same-cluster generation represents.
 func (s *Store) InstallCommitted(ctx context.Context, src io.Reader, boundary Root) error {
-	return s.install(ctx, src, &boundary)
+	return s.install(ctx, src, &boundary, nil)
 }
 
-func (s *Store) install(ctx context.Context, src io.Reader, boundary *Root) error {
+// InstallRaft verifies the private generation before the durable log
+// boundary moves. From that point recovery must finish publication.
+func (s *Store) InstallRaft(ctx context.Context, src io.Reader, boundary Root, commitLog func(*View) error) error {
+	if commitLog == nil {
+		return ErrBase
+	}
+	return s.install(ctx, src, &boundary, commitLog)
+}
+
+func (s *Store) install(ctx context.Context, src io.Reader, boundary *Root, commitLog func(*View) error) error {
 	if !s.reserve(ingress, streamBytes, false) {
 		return ErrBusy
 	}
@@ -214,7 +248,7 @@ func (s *Store) install(ctx context.Context, src io.Reader, boundary *Root) erro
 	if root.Count < 0 || root.Bytes < 0 {
 		return ErrCorrupt
 	}
-	return s.stage(ctx, base, root.Position, &root, false, func(b *Batch) error {
+	return s.stageBeforePublish(ctx, base, root.Position, &root, false, func(b *Batch) error {
 		var previous Key
 		left := root.Bytes
 		logical := sha256.New()
@@ -249,7 +283,7 @@ func (s *Store) install(ctx context.Context, src io.Reader, boundary *Root) erro
 			return ErrCorrupt
 		}
 		return trailer(src, [32]byte(h.Sum(nil)))
-	})
+	}, commitLog)
 }
 
 func (k Key) less(other Key) bool {

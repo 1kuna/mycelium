@@ -373,3 +373,14 @@ func (in Input) transfer(dst io.Writer, src io.Reader, decode bool) error {
 }
 
 const healthSetting = "api.health.deliveries"
+
+// ExecutionID names a private checkpoint before its output is known.
+// Recovery derives the same key from the committed descriptor even if
+// fresh execution now disagrees or cannot run.
+func (in Input) ExecutionID(f Facts) [32]byte {
+	f.Steps, f.ResultRoot, f.Effects = 0, [32]byte{}, [32]byte{}
+	h := sha256.New()
+	binary.Write(h, binary.BigEndian, in)
+	binary.Write(h, binary.BigEndian, f)
+	return [32]byte(h.Sum(nil))
+}

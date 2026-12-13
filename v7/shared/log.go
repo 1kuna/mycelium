@@ -7,10 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mycelium/v7/internal/command"
 	"os"
 	"strconv"
 
+	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/memberfs"
 	"mycelium/v7/store"
 
@@ -114,14 +114,23 @@ func initializeLog(id store.ReplicaID, conf pb.ConfState, custody string) ([]byt
 // logStore serves raft.Storage directly from SQLite, keeping only the tip
 // and fixed membership in memory. Only the RawNode owner accesses it.
 type logStore struct {
-	segments *segments
-	db       *sql.DB
-	hard     pb.HardState
-	conf     pb.ConfState
-	last     uint64
+	segments   *segments
+	checkpoint pb.Snapshot
+	db         *sql.DB
+	hard       pb.HardState
+	conf       pb.ConfState
+	last       uint64
 }
 
 func openLogAt(root *os.Root, name string, id store.ReplicaID) (*logStore, error) {
+	return openHistory(root, name, id, false)
+}
+
+func openCommandLog(root *os.Root, name string, id store.ReplicaID) (*logStore, error) {
+	return openHistory(root, name, id, true)
+}
+
+func openHistory(root *os.Root, name string, id store.ReplicaID, commands bool) (*logStore, error) {
 	if err := id.Validate(); err != nil {
 		return nil, errors.Join(ErrInvalidBootstrap, err)
 	}
@@ -132,6 +141,18 @@ func openLogAt(root *os.Root, name string, id store.ReplicaID) (*logStore, error
 	s := &logStore{db: db}
 	if err := s.load(id, custody); err != nil {
 		return nil, errors.Join(ErrInvalidBootstrap, err, db.Close())
+	}
+	var segmented bool
+	if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='entry_kinds')").Scan(&segmented); err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
+	if segmented && !commands || !segmented && commands && s.last != Genesis {
+		return nil, errors.Join(ErrInvalidBootstrap, db.Close())
+	}
+	if commands {
+		if err := s.enableSegments(root); err != nil {
+			return nil, errors.Join(err, db.Close())
+		}
 	}
 	return s, nil
 }
@@ -158,11 +179,15 @@ func (s *logStore) load(id store.ReplicaID, custody string) error {
 	if err := s.hard.Unmarshal(hard); err != nil {
 		return err
 	}
-	var count uint64
-	if err := s.db.QueryRow("SELECT count(*),coalesce(max(idx),1) FROM entries").Scan(&count, &s.last); err != nil {
+	if err := s.recoverCheckpoint(); err != nil {
 		return err
 	}
-	if s.hard.Term == 0 || s.hard.Commit < Genesis || s.hard.Commit > s.last || s.last != Genesis+count {
+	floor, _ := s.boundary()
+	var count uint64
+	if err := s.db.QueryRow("SELECT count(*),coalesce(max(idx),?) FROM entries WHERE idx>?", floor, floor).Scan(&count, &s.last); err != nil {
+		return err
+	}
+	if s.hard.Term == 0 || s.hard.Commit < Genesis || s.hard.Commit > s.last || s.last != floor+count {
 		return errors.New("shared: incomplete durable log")
 	}
 	return nil
@@ -172,20 +197,24 @@ func (s *logStore) InitialState() (pb.HardState, pb.ConfState, error) {
 	return s.hard, s.conf, nil
 }
 
-func (s *logStore) FirstIndex() (uint64, error) { return Genesis + 1, nil }
+func (s *logStore) FirstIndex() (uint64, error) { floor, _ := s.boundary(); return floor + 1, nil }
 func (s *logStore) LastIndex() (uint64, error)  { return s.last, nil }
 
-// No log prefix is discarded until snapshot installation is supported.
+// Snapshot returns only the durable boundary. Pages use the bulk lane.
 func (s *logStore) Snapshot() (pb.Snapshot, error) {
-	return pb.Snapshot{}, raft.ErrSnapshotTemporarilyUnavailable
+	if raft.IsEmptySnap(s.checkpoint) {
+		return pb.Snapshot{}, raft.ErrSnapshotTemporarilyUnavailable
+	}
+	return s.checkpoint, nil
 }
 
 func (s *logStore) Term(index uint64) (uint64, error) {
+	floor, boundaryTerm := s.boundary()
 	switch {
-	case index < Genesis:
+	case index < floor:
 		return 0, raft.ErrCompacted
-	case index == Genesis:
-		return 1, nil
+	case index == floor:
+		return boundaryTerm, nil
 	case index > s.last:
 		return 0, raft.ErrUnavailable
 	}
@@ -195,13 +224,18 @@ func (s *logStore) Term(index uint64) (uint64, error) {
 }
 
 func (s *logStore) Entries(lo, hi, maxSize uint64) ([]pb.Entry, error) {
-	if lo <= Genesis {
+	floor, _ := s.boundary()
+	if lo <= floor {
 		return nil, raft.ErrCompacted
 	}
 	if hi > s.last+1 || hi < lo {
 		return nil, raft.ErrUnavailable
 	}
-	rows, err := s.db.Query("SELECT idx,term,data FROM entries WHERE idx>=? AND idx<? ORDER BY idx", lo, hi)
+	query := "SELECT idx,term,data,0 FROM entries WHERE idx>=? AND idx<? ORDER BY idx"
+	if s.segments != nil {
+		query = "SELECT idx,term,data,coalesce(kind,0) FROM entries LEFT JOIN entry_kinds USING(idx) WHERE idx>=? AND idx<? ORDER BY idx"
+	}
+	rows, err := s.db.Query(query, lo, hi)
 	if err != nil {
 		return nil, err
 	}
@@ -210,7 +244,7 @@ func (s *logStore) Entries(lo, hi, maxSize uint64) ([]pb.Entry, error) {
 	var size uint64
 	for rows.Next() {
 		var e pb.Entry
-		if err := rows.Scan(&e.Index, &e.Term, &e.Data); err != nil {
+		if err := rows.Scan(&e.Index, &e.Term, &e.Data, &e.Type); err != nil {
 			return nil, err
 		}
 		if e.Index != lo+uint64(len(result)) {
@@ -234,19 +268,54 @@ func (s *logStore) Entries(lo, hi, maxSize uint64) ([]pb.Entry, error) {
 // enableSegments runs before RawNode construction. A missing or damaged
 // segment fences the member even when the affected suffix is uncommitted.
 func (s *logStore) enableSegments(root *os.Root) error {
-	files := &segments{root: root}
+	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS entry_kinds(idx INTEGER PRIMARY KEY,kind INTEGER NOT NULL CHECK(kind=2));
+    CREATE TABLE IF NOT EXISTS applied_config(idx INTEGER PRIMARY KEY,root BLOB NOT NULL);
+    CREATE TABLE IF NOT EXISTS bodies(idx INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
+    CREATE TABLE IF NOT EXISTS obsolete(name TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS staged(name TEXT PRIMARY KEY, idx INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS staged_position ON staged(idx);
+    CREATE TRIGGER IF NOT EXISTS bind_body AFTER INSERT ON bodies BEGIN
+      DELETE FROM staged WHERE name=new.name;
+      DELETE FROM obsolete WHERE name=new.name;
+    END;
+    CREATE TRIGGER IF NOT EXISTS drop_body AFTER DELETE ON entries BEGIN
+      INSERT OR IGNORE INTO obsolete SELECT name FROM bodies WHERE idx=old.idx;
+      DELETE FROM bodies WHERE idx=old.idx;
+    END;
+    CREATE TRIGGER IF NOT EXISTS drop_kind AFTER DELETE ON entries BEGIN DELETE FROM entry_kinds WHERE idx=old.idx; DELETE FROM applied_config WHERE idx=old.idx; END`); err != nil {
+		return err
+	}
+	files := &segments{root: root, track: s.trackSegment}
+	s.segments = files
 	first, err := s.FirstIndex()
 	if err != nil {
 		return err
 	}
+	_, previous := s.boundary()
 	for index := first; index <= s.last; index++ {
 		entries, err := s.Entries(index, index+1, 0)
 		if err != nil {
 			return err
 		}
 		entry := entries[0]
-		if entry.Type != pb.EntryNormal || len(entry.Data) == 0 {
+		prior := previous
+		previous = entry.Term
+		if entry.Term < prior || entry.Term > s.hard.Term {
+			return command.ErrIntegrity
+		}
+		if entry.Type == pb.EntryConfChangeV2 {
+			var change pb.ConfChangeV2
+			if len(entry.Data) > maxConfigBytes || change.Unmarshal(entry.Data) != nil {
+				return command.ErrIntegrity
+			}
 			continue
+		}
+		if len(entry.Data) == 0 {
+			continue
+		}
+		var name string
+		if err := s.db.QueryRow("SELECT name FROM bodies WHERE idx=?", index).Scan(&name); err != nil || name != segmentName(entry.Data) {
+			return errors.Join(err, command.ErrIntegrity)
 		}
 		pin, err := files.pin(entry.Data)
 		if err != nil {
@@ -256,11 +325,10 @@ func (s *logStore) enableSegments(root *os.Root) error {
 		if err := errors.Join(err, pin.Close()); err != nil {
 			return err
 		}
-		if facts.Index != index || facts.Term != entry.Term || facts.Steps == 0 {
+		if facts.Index != index || facts.Term != entry.Term || facts.Steps == 0 || facts.BaseIndex != index-1 || facts.BaseTerm != prior || facts.Verdict != 1 {
 			return command.ErrIntegrity
 		}
 	}
-	s.segments = files
 	return nil
 }
 
@@ -271,13 +339,31 @@ func (s *logStore) persist(rd raft.Ready) error {
 	if len(rd.Entries) == 0 && raft.IsEmptyHardState(rd.HardState) {
 		return nil
 	}
-	if s.segments != nil {
+	if s.segments != nil && len(rd.Entries) != 0 {
+		if rd.Entries[0].Index <= s.hard.Commit || rd.Entries[0].Index > s.last+1 {
+			return command.ErrIntegrity
+		}
+		previous, err := s.Term(rd.Entries[0].Index - 1)
+		if err != nil {
+			return err
+		}
 		for _, entry := range rd.Entries {
+			prior := previous
+			previous = entry.Term
+			if entry.Term < prior || entry.Term > max(s.hard.Term, rd.HardState.Term) {
+				return command.ErrIntegrity
+			}
+			if entry.Type == pb.EntryConfChangeV2 {
+				var change pb.ConfChangeV2
+				if len(entry.Data) > maxConfigBytes || change.Unmarshal(entry.Data) != nil {
+					return command.ErrIntegrity
+				}
+			}
 			if entry.Type != pb.EntryNormal || len(entry.Data) == 0 {
 				continue
 			}
 			_, facts, err := command.Inspect(entry.Data)
-			if err != nil || facts.Index != entry.Index || facts.Term != entry.Term || facts.Steps == 0 {
+			if err != nil || facts.Index != entry.Index || facts.Term != entry.Term || facts.Steps == 0 || facts.BaseIndex != entry.Index-1 || facts.BaseTerm != prior || facts.Verdict != 1 {
 				return command.ErrIntegrity
 			}
 			pin, err := s.segments.pin(entry.Data)
@@ -303,11 +389,22 @@ func (s *logStore) persist(rd raft.Ready) error {
 		}
 		last = first - 1
 		for _, e := range rd.Entries {
-			if e.Index != last+1 || e.Type != pb.EntryNormal || e.Term == 0 {
+			if e.Index != last+1 || e.Term == 0 || (e.Type != pb.EntryNormal && (s.segments == nil || e.Type != pb.EntryConfChangeV2)) {
 				return errors.New("shared: invalid or unsupported log entry")
 			}
 			if _, err := tx.Exec("INSERT INTO entries VALUES(?,?,?)", e.Index, e.Term, e.Data); err != nil {
 				return err
+			}
+			if s.segments != nil && e.Type == pb.EntryNormal && len(e.Data) > 0 {
+				name := segmentName(e.Data)
+				if _, err := tx.Exec("INSERT INTO bodies VALUES(?,?)", e.Index, name); err != nil {
+					return err
+				}
+			}
+			if e.Type == pb.EntryConfChangeV2 {
+				if _, err := tx.Exec("INSERT INTO entry_kinds VALUES(?,?)", e.Index, e.Type); err != nil {
+					return err
+				}
 			}
 			last = e.Index
 		}
@@ -317,6 +414,11 @@ func (s *logStore) persist(rd raft.Ready) error {
 		if hard.Commit < s.hard.Commit || hard.Commit > last || hard.Term < s.hard.Term ||
 			hard.Term == s.hard.Term && s.hard.Vote != 0 && hard.Vote != s.hard.Vote {
 			return errors.New("shared: invalid hard state")
+		}
+		if s.segments != nil && hard.Commit > s.hard.Commit {
+			if err := resolveStaging(tx, hard.Commit); err != nil {
+				return err
+			}
 		}
 		data, err := hard.Marshal()
 		if err != nil {
@@ -331,4 +433,20 @@ func (s *logStore) persist(rd raft.Ready) error {
 	}
 	s.last, s.hard = last, hard
 	return nil
+}
+
+// An empty barrier also resolves validators which missed the actual
+// append. Their private result belongs to the projection and remains
+// pinned there until publication, independent of chunk reclamation.
+func (s *logStore) trackSegment(name string, index uint64) error {
+	_, err := s.db.Exec("INSERT OR IGNORE INTO staged SELECT ?,? WHERE NOT EXISTS(SELECT 1 FROM bodies WHERE name=?)", name, index, name)
+	return err
+}
+
+func resolveStaging(tx *sql.Tx, commit uint64) error {
+	if _, err := tx.Exec("INSERT OR IGNORE INTO obsolete SELECT name FROM staged WHERE idx<=?", commit); err != nil {
+		return err
+	}
+	_, err := tx.Exec("DELETE FROM staged WHERE idx<=?", commit)
+	return err
 }

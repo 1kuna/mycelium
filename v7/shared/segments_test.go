@@ -2,17 +2,19 @@ package shared
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
-	"go.etcd.io/raft/v3"
 	"io"
-	"mycelium/v7/internal/paged"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
+
 	"mycelium/v7/internal/command"
+	"mycelium/v7/internal/paged"
 )
 
 func segmentFixture(t *testing.T) (transferID, pb.Entry, []byte) {
@@ -41,7 +43,7 @@ func TestCommandSegment(t *testing.T) {
 	id, entry, data := segmentFixture(t)
 	begin := func() *segmentTransfer {
 		t.Helper()
-		r, err := store.receive(id, entry)
+		r, err := store.receive(t.Context(), id, entry)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -58,9 +60,31 @@ func TestCommandSegment(t *testing.T) {
 			data = data[n:]
 		}
 	}
+	expired, cancel := context.WithCancel(t.Context())
+	partial, err := store.receive(expired, id, entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	send(partial, data[:100])
+	if _, err := store.receive(t.Context(), id, entry); !errors.Is(err, ErrUnavailable) {
+		t.Fatal("second partial admitted")
+	}
+	cancel()
+	partial.abort()
+	if _, err := partial.finish(); err == nil {
+		t.Fatal("expired transfer accepted")
+	}
 	r := begin()
+	send(r, data)
+	if err := r.file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.finish(); err == nil {
+		t.Fatal("sync failure acknowledged")
+	}
+	r = begin()
 	send(r, data[:100])
-	if _, err := r.finish(t.Context()); !errors.Is(err, io.ErrUnexpectedEOF) {
+	if _, err := r.finish(); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatal(err)
 	}
 	r = begin()
@@ -71,7 +95,7 @@ func TestCommandSegment(t *testing.T) {
 	bad := bytes.Clone(data)
 	bad[len(bad)-1] ^= 1
 	send(r, bad)
-	if _, err := r.finish(t.Context()); !errors.Is(err, command.ErrIntegrity) {
+	if _, err := r.finish(); !errors.Is(err, command.ErrIntegrity) {
 		t.Fatal(err)
 	}
 	if _, err := store.pin(entry.Data); !errors.Is(err, os.ErrNotExist) {
@@ -85,7 +109,7 @@ func TestCommandSegment(t *testing.T) {
 			t.Fatal(err)
 		}
 		send(r, data)
-		pin, err := r.finish(t.Context())
+		pin, err := r.finish()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -153,7 +177,7 @@ func TestSegmentRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	log, err := openLog(path, id)
+	log, err := openCommandLog(root, filepath.Base(path), id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +189,7 @@ func TestSegmentRecovery(t *testing.T) {
 	if log.persist(rd) == nil || log.last != 1 {
 		t.Fatal("durable ack without segment")
 	}
-	r, err := log.segments.receive(transfer, entry)
+	r, err := log.segments.receive(t.Context(), transfer, entry)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +200,7 @@ func TestSegmentRecovery(t *testing.T) {
 		}
 		data = data[n:]
 	}
-	pin, err := r.finish(t.Context())
+	pin, err := r.finish()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +210,7 @@ func TestSegmentRecovery(t *testing.T) {
 	if err := errors.Join(pin.Close(), log.db.Close()); err != nil {
 		t.Fatal(err)
 	}
-	log, err = openLog(path, id)
+	log, err = openCommandLog(root, filepath.Base(path), id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,5 +223,81 @@ func TestSegmentRecovery(t *testing.T) {
 	}
 	if log.enableSegments(root) == nil {
 		t.Fatal("admitted missing committed segment")
+	}
+}
+
+func TestSegmentReplacement(t *testing.T) {
+	m := newRehearsalMember(t, 1)
+	entry, body := m.prepare(t, 2, "first")
+	m.receive(t, 2, entry, body, 2)
+	if err := m.log.persist(raft.Ready{Entries: []pb.Entry{entry}, HardState: pb.HardState{Term: 2, Commit: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	// Stop after the durable append but before its response. A malformed
+	// replacement must roll back both the suffix and its reclamation.
+	m.reopen(t)
+	replacement := raft.Ready{Entries: []pb.Entry{{Index: 2, Term: 3}, {Index: 4, Term: 3}}, HardState: pb.HardState{Term: 3, Commit: 2}}
+	if m.log.persist(replacement) == nil {
+		t.Fatal("accepted log gap")
+	}
+	m.reopen(t)
+	pin, err := m.files.pin(entry.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement.Entries = replacement.Entries[:1]
+	if err := m.log.persist(replacement); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.log.reclaimSegments(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.root.Stat(pin.name); err != nil {
+		t.Fatal("reclaimed a pinned send", err)
+	}
+	if err := pin.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.log.reclaimSegments(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.root.Stat(pin.name); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("retained conflicting suffix", err)
+	}
+	m.reopen(t)
+	if term, err := m.log.Term(2); err != nil || term != 3 {
+		t.Fatalf("term %d: %v", term, err)
+	}
+}
+
+func TestStaleSegmentCompletion(t *testing.T) {
+	m := newRehearsalMember(t, 2)
+	o, err := newCommandOwner(t.Context(), 2, m.log, m.preparedMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer o.disconnect()
+	entry, data := m.prepare(t, 2, "first")
+	msg := pb.Message{Type: pb.MsgApp, From: 1, To: 2, Term: 2, Index: 1, LogTerm: 1, Entries: []pb.Entry{entry}}
+	id, err := transferFor(m.data.Current().Cluster, [16]byte{1}, [16]byte{2}, msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.connect(id.From, id.Boot, id.Connection)
+	transfer, err := m.files.receive(t.Context(), id, entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer transfer.abort()
+	if err := transfer.fragment(id, 0, data); err != nil {
+		t.Fatal(err)
+	}
+	pin, err := transfer.finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.connect(id.From, id.Boot, [16]byte{3})
+	if o.staged(id, pin) == nil || o.append(msg, id, pin) == nil || o.raw.HasReady() {
+		t.Fatal("stale completion stepped")
 	}
 }
