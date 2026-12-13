@@ -192,3 +192,14 @@ func (m *Member) submit(call *decisionCall, background bool) decisionReply {
 		return decisionReply{err: ErrWithdrawn}
 	}
 }
+
+// Leadership ends for every subscriber when this member loses its term.
+func (m *Member) Leadership(term uint64) (context.Context, error) {
+	d := m.driver
+	d.termMu.Lock()
+	defer d.termMu.Unlock()
+	if term == 0 || term != d.term.Load() {
+		return nil, ErrUnavailable
+	}
+	return d.termContext, nil
+}

@@ -328,6 +328,31 @@ func (t *PagedTx) change(table string, row int64, id any, op string) error {
 			return err
 		}
 	}
+	switch table {
+	case Machines, Policies, Receivers:
+		event := contract.Event{At: time.Unix(0, t.at).UTC(), Seq: uint64(t.seq)}
+		switch table {
+		case Machines:
+			event.Kind = "machine"
+			var machine bytes.Buffer
+			if err := CopyColumn(t.b.View(), "changes", n, "id", &machine); err != nil {
+				return err
+			}
+			event.Machine = machine.String()
+		case Policies:
+			event.Kind = "policy"
+		case Receivers:
+			event.Kind = "receiver"
+		}
+		data, err := json.Marshal(event)
+		if err != nil {
+			return err
+		}
+		key := paged.Key{Space: paged.Event, Seq: event.Seq, Ordinal: uint64(t.ordinal)}
+		if err := t.b.Put(key, 0, int64(len(data)), bytes.NewReader(data)); err != nil {
+			return err
+		}
+	}
 	t.ordinal++
 	if op == "delete" {
 		return t.scalar("changes", n, 7, nil)

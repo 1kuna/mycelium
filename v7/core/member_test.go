@@ -186,10 +186,33 @@ func TestMemberFailover(t *testing.T) {
 				t.Fatal("resume missing")
 			}
 		}
+		cursor := leader.EventSequence()
 		ack, err := leader.Cancel(ctx, queued.ID)
 		must(t, err)
 		if ack.JobID == nil || *ack.JobID != queued.ID || !ack.WillNotRun {
 			t.Fatalf("cancel %+v", ack)
+		}
+		if round == 1 {
+			stream, err := leader.Events(ctx, cursor+1)
+			must(t, err)
+			select {
+			case e, ok := <-stream:
+				if !ok || e.Job != queued.ID || e.Seq != cursor+1 || e.Kind != "job" {
+					t.Fatalf("cursor replay %+v", e)
+				}
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		}
+		status, err := leader.View(ctx)
+		must(t, err)
+		if status.Retained < 2 {
+			t.Fatalf("retained %d", status.Retained)
+		}
+		wait, err := leader.Wait(ctx, contract.WaitRequest{IDs: []string{queued.ID}})
+		must(t, err)
+		if len(wait.Jobs) != 1 || wait.Jobs[0].State != contract.StateCancelled {
+			t.Fatal("missing cancelled job")
 		}
 		reused, err := leader.FileReused(ctx, ref(1))
 		must(t, err)

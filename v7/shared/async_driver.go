@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -52,6 +53,9 @@ type asyncDriver struct {
 	*asyncRound
 	bootState            *Node
 	term                 atomic.Uint64
+	termMu               sync.Mutex
+	termContext          context.Context
+	endTerm              context.CancelFunc
 	changed              chan struct{}
 	control, bulk        chan peerEvent
 	ticks                chan struct{}
@@ -425,7 +429,15 @@ func storageFault(err error) bool {
 }
 
 func (d *asyncDriver) setTerm(term uint64) {
+	d.termMu.Lock()
+	defer d.termMu.Unlock()
 	if d.term.Swap(term) != term {
+		if d.endTerm != nil {
+			d.endTerm()
+		}
+		if term != 0 {
+			d.termContext, d.endTerm = context.WithCancel(context.Background())
+		}
 		select {
 		case d.changed <- struct{}{}:
 		default:

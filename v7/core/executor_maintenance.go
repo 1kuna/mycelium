@@ -267,6 +267,14 @@ func (a *adminCommand) prune(t *store.PagedTx, c *paged.Cursor) (bool, error) {
 			if err != nil || at == last.at && seq > last.seq {
 				return false, err
 			}
+			ordinal, err := readInt(v, p.table, n, "n")
+			if err != nil {
+				return false, err
+			}
+			key := paged.Key{Space: paged.Event, Seq: uint64(seq), Ordinal: uint64(ordinal)}
+			if err := t.Batch().Delete(key); err != nil {
+				return false, err
+			}
 			c.Ordinal++
 			return false, t.PruneRow(p.table, n)
 		}

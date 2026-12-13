@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/paged"
 	"mycelium/v7/store"
 )
 
@@ -163,17 +164,35 @@ func (q *Queue) CapacityHistory(from, through time.Time) ([]contract.CapacityMis
 
 func (q queueView) capacityHistory(from, through time.Time) ([]contract.CapacityMiss, error) {
 	var out []contract.CapacityMiss
+	add := func(miss capacityRow) {
+		out = append(out, miss.CapacityMiss)
+		for _, id := range miss.MoreJobs {
+			miss.Job = id
+			out = append(out, miss.CapacityMiss)
+		}
+	}
+	if q.pin != nil {
+		err := planRows(q.pin, store.CapacityMisses, func(v *paged.View, n int64) error {
+			at, err := readInt(v, store.CapacityMisses, n, "at")
+			if err != nil || at < from.UnixNano() || at > through.UnixNano() {
+				return err
+			}
+			var miss capacityRow
+			if err := readJSON(v, store.Column(store.CapacityMisses, n, "data"), &miss); err != nil {
+				return err
+			}
+			add(miss)
+			return nil
+		})
+		return out, err
+	}
 	err := q.read(func(tx *store.Tx) error {
 		return tx.Scan(store.CapacityMisses, "at >= ? AND at <= ?", []any{from.UnixNano(), through.UnixNano()}, func(_ string, data []byte) error {
 			var miss capacityRow
 			if err := json.Unmarshal(data, &miss); err != nil {
 				return err
 			}
-			out = append(out, miss.CapacityMiss)
-			for _, id := range miss.MoreJobs {
-				miss.Job = id
-				out = append(out, miss.CapacityMiss)
-			}
+			add(miss)
 			return nil
 		})
 	})
