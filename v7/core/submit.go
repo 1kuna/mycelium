@@ -794,7 +794,7 @@ func pinsOf(s contract.Spec) (host, device string) {
 // compatibility checks used by placement. Caller holds q.mu.
 func (q *Queue) staticJob(s contract.Spec) contract.JobView {
 	host, device := pinsOf(s)
-	return contract.JobView{Allowed: q.allowedMachines(s), Excluded: s.ExcludedMachines, PinHost: host, PinDevice: device}
+	return contract.JobView{PrivateDisk: attemptDisk(&store.Job{Spec: s}), Allowed: q.allowedMachines(s), Excluded: s.ExcludedMachines, PinHost: host, PinDevice: device}
 }
 
 func staticMachine(m *machine) contract.MachineView {

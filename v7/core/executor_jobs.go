@@ -746,6 +746,7 @@ func (s *jobStep) manifest() error {
 	}
 	s.Files++
 	key := paged.Key{Space: paged.Manifest, Owner: s.SpecRef, Ordinal: s.Files}
+	var shadowed int64
 	if rest, ok := strings.CutPrefix(name, piecePrefix); ok && input.submitted.FanOut != nil {
 		piece, dest, _ := strings.Cut(rest, "/")
 		key.Seq = pieceNumber(input.submitted.FanOut, piece)
@@ -755,6 +756,11 @@ func (s *jobStep) manifest() error {
 		}
 		err := input.files.QueryRow("SELECT n FROM ordered WHERE name=?", []byte(dest)).Scan(&shared)
 		if err == nil {
+			_, original, err := input.file(s.v, shared)
+			if err != nil {
+				return err
+			}
+			shadowed = original.SizeBytes
 			shadow := paged.Key{Space: paged.Shadow, Owner: s.SpecRef, Seq: key.Seq, Ordinal: shared}
 			if err := putJSON(s.tx.Batch(), shadow, true); err != nil {
 				return err
@@ -768,7 +774,7 @@ func (s *jobStep) manifest() error {
 	if err := putJSON(s.tx.Batch(), key, file); err != nil {
 		return err
 	}
-	if err := store.ExtendLaunchRange(s.tx.Batch(), key, file); err != nil {
+	if err := store.ExtendLaunchRange(s.tx.Batch(), key, file, shadowed); err != nil {
 		return err
 	}
 	return s.see(ref)

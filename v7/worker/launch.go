@@ -90,6 +90,10 @@ func (p launchPin) current() bool {
 func (p launchPin) materialize(l contract.Launch) contract.Launch {
 	out := p.header.Launch
 	out.Pin, out.InputFile = &p.version, p.path
+	// The local role can be stricter than the frozen queue descriptor.
+	if l.NoRetainedData {
+		privateLaunch(&out)
+	}
 	out.PlannedOn, out.StartBy, out.Interruption = l.PlannedOn, l.StartBy, l.Interruption
 	return out
 }

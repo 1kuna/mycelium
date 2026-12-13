@@ -161,6 +161,10 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 	key := m.Key
 	dir := c.envDir(key)
 
+	// A private image already lives at its final, attempt-owned path.
+	if req.AttemptOnly {
+		return activation(dir, m), nil
+	}
 	// A published image does not expose the shared activation path.
 	act := contract.Activation{Key: key, Build: m.Build}
 	if req.ViewRoot != "" {
@@ -797,6 +801,16 @@ func (c *Cache) recoverWheelBuilds(ctx context.Context) error {
 // SettlePrivateBuilds accounts for supervised installers that outlived the
 // worker, including a fallback installer whose attempt will not be replayed.
 func SettlePrivateBuilds(ctx context.Context, root string, run contract.Runner, logs io.Writer) error {
+	c := Cache{root: root, run: run}
+	if err := c.settle(ctx, root, true, logs); err != nil {
+		return err
+	}
+	for _, dir := range []string{filepath.Join(root, publicCacheDir), ProjectWheelCache(root)} {
+		cache := Cache{root: dir, run: run}
+		if err := cache.recoverWheelBuilds(ctx); err != nil {
+			return err
+		}
+	}
 	parent := filepath.Join(root, envsDir)
 	dirs, err := os.ReadDir(parent)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -805,9 +819,8 @@ func SettlePrivateBuilds(ctx context.Context, root string, run contract.Runner, 
 	if err != nil {
 		return err
 	}
-	c := Cache{run: run}
 	for _, dir := range dirs {
-		if dir.IsDir() && wheelDigest.MatchString(dir.Name()) {
+		if dir.IsDir() && wheelDigest.MatchString(strings.TrimPrefix(dir.Name(), npmCachePrefix)) {
 			if err := c.settle(ctx, filepath.Join(parent, dir.Name()), true, logs); err != nil {
 				return err
 			}

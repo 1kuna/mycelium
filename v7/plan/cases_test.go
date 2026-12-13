@@ -75,6 +75,44 @@ func TestLargeBuildIsNotRefused(t *testing.T) {
 	}
 }
 
+func TestPrivateDiskRoutesAndRunningCharges(t *testing.T) {
+	m := node("a", 8, 32)
+	m.Inventory.StorageRole = contract.NoRetainedData
+	m.Inventory.IsolatedEnvironmentBuilds = "ready"
+	m.Prewarm = true
+	m.Sample.Disk[0].FreeBytes = m.Sample.Disk[0].FloorBytes + 10*gb
+	j := cpuJob("job", 1, 1)
+	j.PrivateDisk = contract.DiskNeeds{InputBytes: 2 * gb, OutputBytes: gb, ScratchBytes: gb, CheckpointBytes: gb}
+	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "plain", ImageKey: "isolated"}
+	j.Variants[0].SidecarEnvironments = []contract.EnvironmentRecipe{{Key: "sidecar"}}
+	m.BuildStaging = map[string]uint64{"isolated": 2 * gb, "sidecar": gb}
+	p := planChecked(t, snapshot([]contract.MachineView{m}, j))
+	if len(p.Starts) != 1 || len(p.Prewarm) != 0 {
+		t.Fatalf("exact fit must start without prewarm: %+v", p)
+	}
+	m.Sample.Disk[0].FreeBytes--
+	p = planChecked(t, snapshot([]contract.MachineView{m}, j))
+	if len(p.Starts) != 0 || p.DiskNeed[m.ID] != 10*gb {
+		t.Fatalf("missing private disk charge: %+v", p)
+	}
+	p = planChecked(t, snapshot([]contract.MachineView{m, node("b", 8, 32)}, j))
+	if st := startOf(p, j.ID); st == nil || st.Machine != "b" {
+		t.Fatalf("oversized job did not move: %+v", p)
+	}
+	j.State = contract.StateRunning
+	j.Running = &contract.RunningAttempt{Machine: m.ID, Ref: contract.AttemptRef{Job: j.ID, Attempt: 1}, Expected: map[string]uint64{"ram": gb}, Cores: 1}
+	m.Running = []contract.RunningAttempt{*j.Running}
+	other := cpuJob("other", 1, 1)
+	other.PrivateDisk.InputBytes = 7 * gb
+	if p := planChecked(t, snapshot([]contract.MachineView{m}, j, other)); len(p.Starts) != 0 {
+		t.Fatalf("spent the running job's write allowance: %+v", p)
+	}
+	m.Sample.Disk[0].FreeBytes++
+	if p := planChecked(t, snapshot([]contract.MachineView{m}, j, other)); len(p.Starts) != 1 {
+		t.Fatalf("already staged inputs charged twice: %+v", p)
+	}
+}
+
 func TestGPUBuildBesideSiblingWork(t *testing.T) {
 	m := node("a", 16, 128, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24})
 	m.Prewarm = true
@@ -1509,5 +1547,11 @@ func TestSourceRecipePrefersColdIsolatedWorker(t *testing.T) {
 	}
 	if st := startOf(planChecked(t, snapshot([]contract.MachineView{legacy}, j)), j.ID); st == nil || st.Machine != legacy.ID {
 		t.Fatalf("standalone older worker should retain its ordinary route: %+v", st)
+	}
+	j.Variants[0].MinScratch = 2 * gb
+	capable.Sample.Disk[0].FreeBytes = capable.Sample.Disk[0].FloorBytes + gb
+	p = planChecked(t, snapshot([]contract.MachineView{legacy, capable}, j))
+	if st := startOf(p, j.ID); st != nil || p.DiskNeed[capable.ID] != 2*gb {
+		t.Fatalf("expected disk reclamation for the ready isolated image, start=%+v disk=%v", st, p.DiskNeed)
 	}
 }

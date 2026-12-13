@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -108,6 +107,11 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, c contract.Checkin) 
 	if p == nil {
 		return false
 	}
+	if !m.Inventory.RetainsData(m.InteractiveReserveGB) {
+		q.endBuildWaits(w, m)
+		w.machine(m.ID).Preparation = nil
+		return true
+	}
 	report := c.Environments[p.Key]
 	if report.State != contract.EnvironmentFailed || report.PrepareID != p.ID {
 		if slices.Contains(c.Ready, p.Key) || m.Leaving || m.Off != "" {
@@ -154,7 +158,7 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, c contract.Checkin) 
 					})
 				}
 			}
-			if failure.DetailCode != contract.BuildDiagnosticDiskLimit || failure.Class != contract.BuildReservationGrew {
+			if !buildReservationGrew(failure) {
 				q.retryEnvironmentBuild(w, w.job(id), m.ID, failure)
 			}
 		case failure.Code == contract.CauseIsolatedBuildUnavailable:
@@ -169,7 +173,7 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, c contract.Checkin) 
 // worker sees the recipe. A lost reply is sent again with the same ID.
 func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, custodyIncomplete bool, reply *contract.CheckinReply) {
 	r := q.plan.Prewarm[m.ID]
-	if r == nil || !c.Prewarm || custodyIncomplete || m.Leaving || m.Off != "" ||
+	if !m.Inventory.RetainsData(m.InteractiveReserveGB) || r == nil || !c.Prewarm || custodyIncomplete || m.Leaving || m.Off != "" ||
 		slices.Contains(c.Ready, r.Key) || r.PublicPackages && !c.PublicEnvironments {
 		return
 	}
@@ -183,11 +187,7 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 		reply.PrepareKey = r.Key
 		return
 	}
-	shared := m.InteractiveReserveGB > 0 || m.Inventory.Role == "interactive"
-	if c.Sample.AtDiskFloor() || shared && !c.SupportsSharedHost {
-		return
-	}
-	if !shared && !q.preparationRAM(w, m, c.Sample) {
+	if c.Sample.AtDiskFloor() || !q.preparationRAM(w, m, c.Sample) {
 		return
 	}
 	mv := contract.MachineView{Inventory: m.Inventory, PublicEnvironments: c.PublicEnvironments}
@@ -222,25 +222,6 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 	}
 	if c.Sample.FreeCPUs < 1 {
 		return
-	}
-	if shared {
-		// Pending starts already own their expected growth, including offers
-		// the worker has not yet received. Reserve only what remains.
-		var running []contract.RunningAttempt
-		for id := range q.attempts {
-			a := w.attemptOr(id)
-			if a.Machine == m.ID && a.Live() {
-				running = append(running, contract.RunningAttempt{Ref: a.Ref, Expected: a.Expected})
-			}
-		}
-		ram := plan.PreparationRAM(c.Sample, running)
-		if staged := w.machines[m.ID]; staged != nil {
-			m = staged
-		}
-		if ram == 0 || awaitingRAM(m, c.Sample) {
-			return
-		}
-		reply.PrepareLimits = &contract.PreparationLimits{ReserveBytes: m.InteractiveReserveGB << 30, GrantBytes: ram}
 	}
 	// Queue-first upgrades still offer unchanged recipes to older workers.
 	// Their failure reports do not identify a request or distinguish resource

@@ -564,11 +564,11 @@ func qualificationStart() contract.Directive {
 	})
 }
 
-func TestSharedLaunchChargesBuilder(t *testing.T) {
+func TestSharedLaunchChargesPendingInstaller(t *testing.T) {
 	w := &worker{attempts: make(map[contract.AttemptRef]*attempt)}
-	ctx, cancel := context.WithCancelCause(t.Context())
-	defer cancel(nil)
-	w.preparation = &preparation{limits: &contract.PreparationLimits{ReserveBytes: 12 << 30, GrantBytes: 2 << 30}, ram: 2 << 30, ctx: ctx, cancel: cancel}
+	builder := start(contract.AttemptRef{Job: "builder", Attempt: 1})
+	builder.Launch.Expected["ram"] = 2 << 30
+	w.attempts[builder.Ref] = &attempt{ref: builder.Ref, launch: *builder.Launch, phase: contract.PhasePreparing}
 	d := start(ref1)
 	d.Launch.InteractiveReserveGB = 12
 	d.Launch.Expected["ram"] = 4 << 30
@@ -582,11 +582,12 @@ func TestSharedLaunchChargesBuilder(t *testing.T) {
 	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) {
 		t.Fatalf("released job after owner burst: %v", err)
 	}
-	cancel(errPreparationPressure)
+	w.attempts[builder.Ref].cleanupSince = time.Now()
+	w.attempts[builder.Ref].letGo = true
 	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) {
 		t.Fatalf("released job during builder cleanup: %v", err)
 	}
-	w.preparation = nil
+	delete(w.attempts, builder.Ref)
 	if err := w.admitStart(a); err != nil {
 		t.Fatalf("reservation survived cleanup: %v", err)
 	}
@@ -1186,6 +1187,18 @@ func TestReplicatedStagedStart(t *testing.T) {
 		}
 		if err := os.Rename(pin.path+".hidden", pin.path); err != nil {
 			t.Fatal(err)
+		}
+		private := record{Ref: ref1, Session: w.session, Pin: &version, Launch: desc.Launch, PrivateData: true}
+		name, _ := attemptName(ref1)
+		private.Dirs = attemptDirs(h.root, name)
+		privateLaunch(&private.Launch)
+		if err := w.writeRecord(private); err != nil {
+			t.Fatal(err)
+		}
+		records, err := readRecords(h.root)
+		if err != nil || len(records) != 1 || !records[0].Launch.NoRetainedData ||
+			records[0].Launch.WorkerData != contract.WorkerDataEphemeral || records[0].Launch.CacheOnly || records[0].Launch.RetainEnvironment {
+			t.Fatalf("lost installed retention policy on pinned restart: %v", err)
 		}
 		if err := w.writeRecord(record{Ref: ref1, Session: w.session, Pin: &version, Released: true}); err != nil {
 			t.Fatal(err)

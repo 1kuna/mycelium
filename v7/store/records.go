@@ -11,6 +11,8 @@ import (
 
 // Job stores facts, including the final wait diagnosis of an expired job.
 type Job struct {
+	PagedFileBytes uint64 `json:"-"` // effective uploaded and dependency sizes when their dictionaries are external
+
 	ID           string            `json:"id"`
 	Spec         contract.Spec     `json:"spec"` // folded and validated; no Advanced
 	WorkRecipe   contract.WorkKey  `json:"-"`    // cached sibling execution identity (command + env)
@@ -153,7 +155,7 @@ type Attempt struct {
 	Released          bool                         `json:"released,omitempty"`
 	ReleaseSource     string                       `json:"release_source,omitempty"`
 	Kept              contract.FileManifest        `json:"kept,omitempty"`
-	ResultTransferred bool                         `json:"result_transferred,omitempty"` // the queue committed an ephemeral attempt result
+	ResultTransferred bool                         `json:"result_transferred,omitempty"` // the queue committed Complete, including its output references
 	Deletion          *contract.DeletionReceipt    `json:"deletion,omitempty"`
 	EnvironmentView   *contract.EnvironmentView    `json:"environment_view,omitempty"`
 	LastSave          time.Time                    `json:"last_save,omitzero"`

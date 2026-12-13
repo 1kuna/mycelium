@@ -370,7 +370,7 @@ func (w *worker) writeRecordLocked(a *attempt, rec record) error {
 func (w *worker) writeRecord(r record) error {
 	if r.Pin != nil {
 		l := r.Launch
-		r.Launch = contract.Launch{Ref: l.Ref, PlannedOn: l.PlannedOn, StartBy: l.StartBy, Interruption: l.Interruption}
+		r.Launch = contract.Launch{Ref: l.Ref, NoRetainedData: l.NoRetainedData, PlannedOn: l.PlannedOn, StartBy: l.StartBy, Interruption: l.Interruption}
 	}
 	data, err := json.Marshal(r)
 	if err != nil {
@@ -617,8 +617,10 @@ func (w *worker) recover(ctx context.Context) error {
 			}
 		}
 		if rec.Result == nil && proc == nil {
-			if err := w.preserveAttempt(rec.Dirs.Root, "tree could not be adopted; custody retained"); err != nil {
-				log.Printf("worker: preserved %s; receipt: %v", rec.Dirs.Root, err)
+			if !rec.Launch.NoRetainedData {
+				if err := w.preserveAttempt(rec.Dirs.Root, "tree could not be adopted; custody retained"); err != nil {
+					log.Printf("worker: preserved %s; receipt: %v", rec.Dirs.Root, err)
+				}
 			}
 			w.prevSession = rec.Session
 			a := w.newAttempt(rec.Launch, rec)
@@ -712,6 +714,21 @@ func (w *worker) releaseRecoveredAttempt(a *attempt) {
 		return
 	case <-a.exited:
 	}
+	if a.launch.NoRetainedData {
+		// Exact exit is known, but the supervisor lost the exit status.
+		// Use the normal lost-exit result and wait for queue settlement.
+		w.mu.Lock()
+		a.phase, a.cleaning = contract.PhaseExited, false
+		res := w.baseResult(a)
+		hold := a.recoveredHold
+		a.recoveredHold = nil
+		w.mu.Unlock()
+		defer hold()
+		res.Outcome = contract.OutcomeHostFault
+		res.Cause = &contract.Cause{Operation: "run", Class: "host", Code: contract.CauseExitUnknown}
+		w.finishAttempt(a, &res)
+		return
+	}
 	if !w.retryCustody(a, func() error { return w.releaseImageCopy(a.dirs.Root) }) {
 		return
 	}
@@ -737,7 +754,7 @@ func (w *worker) releaseRecoveredAttempt(a *attempt) {
 func (w *worker) rememberReleaseLocked(a *attempt, preserve bool) error {
 	rec := record{Ref: a.ref, Dirs: a.dirs, Session: a.rec.Session, Pin: a.rec.Pin, Released: true, Preserved: preserve, DeleteTree: !preserve}
 	if err := w.writeRecordLocked(a, rec); err != nil {
-		if w.cfg.Cluster != "" {
+		if w.cfg.Cluster != "" || a.launch.NoRetainedData {
 			return err
 		}
 		log.Printf("worker: %v: write release custody: %v", a.ref, err)

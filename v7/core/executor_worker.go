@@ -205,10 +205,11 @@ type custodyStep struct {
 }
 
 type custodyInputRow struct {
-	Grant store.PagedAttempt
-	Job   pagedJob
-	Usage store.Use
-	Basis *launchBasis `json:",omitempty"`
+	FileBytes uint64 `json:",omitempty"`
+	Grant     store.PagedAttempt
+	Job       pagedJob
+	Usage     store.Use
+	Basis     *launchBasis `json:",omitempty"`
 }
 
 type custodyEffects struct {
@@ -417,10 +418,22 @@ func (s *custodyStep) scan() error {
 		return err
 	}
 	row.Job = *job
-	if local && s.req.op == command.Checkin && a.Executable() && !a.Reported && a.Stop == nil {
-		row.Basis, err = s.launchBasis(*job, a.Ref)
+	if s.req.op == command.Checkin {
+		basis, size, err := launchRanges(s.v, *job)
 		if err != nil {
 			return err
+		}
+		row.FileBytes = size
+		if local && a.Executable() && !a.Reported && a.Stop == nil {
+			key := workerKey(workerLaunch, store.AttemptID(a.Ref))
+			rec, err := s.v.Seek(key)
+			if err != nil && err != io.EOF {
+				return err
+			}
+			if rec.Key == key {
+				basis.Prior = rec.Digest
+			}
+			row.Basis = basis
 		}
 	}
 	if _, err := pagedRow(s.v, store.Usage, job.Spec.Project, &row.Usage); err != nil {
@@ -482,6 +495,7 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 			return err
 		}
 		j := &row.Job.Job
+		j.PagedFileBytes = row.FileBytes
 		jobs[j.ID] = row.Job
 		q.usage[j.Spec.Project] = row.Usage
 	}
@@ -1025,7 +1039,7 @@ type launchBasis struct {
 	Prior [32]byte
 }
 
-func (s *custodyStep) launchBasis(j pagedJob, ref contract.AttemptRef) (*launchBasis, error) {
+func launchRanges(v *paged.View, j pagedJob) (*launchBasis, uint64, error) {
 	basis := new(launchBasis)
 	if j.SpecRef != 0 {
 		basis.Keys[launch.Shared] = paged.Key{Space: paged.Manifest, Owner: j.SpecRef}
@@ -1038,24 +1052,26 @@ func (s *custodyStep) launchBasis(j pagedJob, ref contract.AttemptRef) (*launchB
 	} else if j.Dependency != nil && j.SpecRef >= 1<<63 {
 		basis.Keys[launch.Dependency] = paged.Key{Space: paged.Manifest, Owner: j.SpecRef, Seq: 2}
 	}
+	var size uint64
 	for i, key := range basis.Keys {
 		if key.Space == 0 {
 			continue
 		}
-		err := readJSON(s.v, store.LaunchRangeKey(key), &basis.Files[i])
+		var r store.LaunchRange
+		err := readJSON(v, store.LaunchRangeKey(key), &r)
 		if err != nil && !errors.Is(err, paged.ErrMissing) {
-			return nil, err
+			return nil, 0, err
+		}
+		if r.Shadowed > size || i != launch.Overlay && r.Shadowed != 0 {
+			return nil, 0, paged.ErrCorrupt
+		}
+		basis.Files[i] = r.Range
+		if size != ^uint64(0) {
+			size -= r.Shadowed
+			size += min(r.FileBytes, ^uint64(0)-size)
 		}
 	}
-	key := workerKey(workerLaunch, store.AttemptID(ref))
-	rec, err := s.v.Seek(key)
-	if err != nil && err != io.EOF {
-		return nil, err
-	}
-	if rec.Key == key {
-		basis.Prior = rec.Digest
-	}
-	return basis, nil
+	return basis, size, nil
 }
 
 func (s *custodyStep) authorize(c contract.Checkin, d *contract.Directive, reply *contract.CheckinReply) (bool, error) {

@@ -101,6 +101,9 @@ declare weights as `model_snapshots`, and run a server as a native sidecar
 Use `uv.lock` with `pyproject.toml` or a frozen `requirements.txt`. Pin Git
 dependencies to full commits and use a SHA-256 pin on each archive. In
 `requirements.txt`, use an explicit archive URL for a source distribution.
+Workers with `no-retained-data` build each recipe inside the attempt.
+The reuse rules below apply to workers that retain data.
+
 Workers with isolated build support prepare frozen recipes before a grant.
 Source builds and private packages reuse images within the project. Public
 wheel recipes use shared images.

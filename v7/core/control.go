@@ -481,15 +481,12 @@ func (q *Queue) readHostState(machine string) (contract.HostState, error) {
 // The worker reports elapsed time so queue and worker clocks need not agree.
 // Escalate even between check-ins. Only a new report can release the RAM.
 func (m *machine) buildCleanupHold(now time.Time) *contract.BuildCleanupHold {
-	if m.buildRAM == 0 {
-		return nil
-	}
 	for _, report := range m.environments {
 		if report.Cause == nil || report.Cause.Code != contract.CauseBuildCleanup {
 			continue
 		}
 		by := m.lastSeen.Add(5*time.Minute - report.CleanupElapsed)
-		hold := &contract.BuildCleanupHold{Cause: *report.Cause, ReservedBytes: m.buildRAM}
+		hold := &contract.BuildCleanupHold{Cause: *report.Cause, ReservedBytes: max(m.buildRAM, report.CleanupRAM)}
 		if now.Before(by) {
 			hold.Owner, hold.By = contract.OwnerMycelium, &by
 		} else {

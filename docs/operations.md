@@ -1244,7 +1244,9 @@ The queue subtracts it once from physical RAM, accounts for owner usage and
 job commitments, and caps lending at any installed slice. For example, a
 4 GiB slice can still lend 4 GiB with a 12 GiB reserve when physical room
 permits. A profile that leaves zero capacity above the recorded owner peak
-is refused. An owner burst can delay a start or yield a background build.
+is refused. An owner burst can delay a start.
+Shared hosts build environments inside each grant and follow the
+[no-retained-data policy](files.md#ephemeral-worker-data).
 The installed reserve continues to govern memory stops for running attempts.
 
 An isolated installer that takes over two seconds to stop leaves a cleanup

@@ -916,7 +916,7 @@ func TestCommandJobFanout(t *testing.T) {
 				if i > 0 {
 					name += padding
 				}
-				s.Files[name] = contract.FileRef{SHA256: fmt.Sprintf("%064x", i+1), SizeBytes: int64(i)}
+				s.Files[name] = contract.FileRef{SHA256: fmt.Sprintf("%064x", i+1), SizeBytes: int64(i + 1)}
 			}
 			for i := range 256 {
 				key := fmt.Sprintf("part-%03d", i)
@@ -1025,6 +1025,14 @@ func TestCommandJobFanout(t *testing.T) {
 							files := s.Files
 							if i != 0 {
 								files = pieceFiles(s.Files, j.Piece)
+								_, size, err := launchRanges(v, *j)
+								if err != nil {
+									return err
+								}
+								want := attemptDisk(&store.Job{Spec: contract.Spec{Files: files}})
+								if got := attemptDisk(&store.Job{PagedFileBytes: size}); got != want {
+									t.Fatalf("piece %d staged bytes %d want %d", i, got.InputBytes, want.InputBytes)
+								}
 							}
 							count := 0
 							if err := j.streamFiles(v, func(name string, ref contract.FileRef) error {
@@ -1249,7 +1257,7 @@ func TestCommandCascadeRecovery(t *testing.T) {
 		}
 	}
 	if repeated < len(ids) || longest >= stall || clock.Now().Sub(t0) < 20*stall || applyPeak == 0 || applyPeak > 32<<20 {
-		t.Fatalf("duration %s apply peak %d", clock.Now().Sub(t0), applyPeak)
+		t.Fatalf("rollbacks %d longest step %s duration %s apply peak %d", repeated, longest, clock.Now().Sub(t0), applyPeak)
 	}
 	t.Logf("restart boundaries=%d rollbacks=%d simulated elapsed=%s stall=%s longest step including retry=%s apply peak=%d", want.Steps, repeated, clock.Now().Sub(t0), stall, longest, applyPeak)
 	final := testExecutor(t, dir, true)
@@ -3434,6 +3442,7 @@ func TestCommandStagedLaunch(t *testing.T) {
 	e.q.cfg.Variants = environment.Variants
 	c := workerRound(1)
 	c.ControlBytes = contract.ControlBytes
+	c.Inventory.StorageRole = contract.NoRetainedData
 	_, err := e.q.Checkin(t.Context(), c)
 	must(t, err)
 	spec := spec("run")
@@ -3497,6 +3506,10 @@ func TestCommandStagedLaunch(t *testing.T) {
 		return nil
 	})
 	must(t, err)
+	if !ad.NoRetainedData || !header.Launch.NoRetainedData || header.Launch.Variant.MinScratch != attemptDisk(&store.Job{Spec: spec}).DiskDemand(
+		e.q.variants[j.ID][0], &contract.MachineView{Inventory: *c.Inventory}, true) {
+		t.Fatalf("paged input disk charge on a private launch: %d", header.Launch.Variant.MinScratch)
+	}
 	if files != len(spec.Files) || header.Launch.Ref != grant || c.Round < 5 {
 		t.Fatalf("files=%d round=%d ref=%v", files, c.Round, header.Launch.Ref)
 	}

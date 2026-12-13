@@ -174,7 +174,7 @@ func (r *route) sizeHost() {
 	if r.cores <= 0 {
 		r.cores = float64(v.CPUCores)
 	}
-	r.scratch = clampBytes(v.MinScratch)
+	r.scratch = clampBytes(r.j.v.PrivateDisk.DiskDemand(*v, r.m.v, true))
 	r.wholeHost = v.Exclusive && v.Cards == 0
 	lane, _ := r.m.v.Inventory.Lane(v.Target)
 	r.guestRAM = lane.RAMPool
@@ -605,7 +605,7 @@ func StaticFit(j *contract.JobView, v *contract.Variant, mv *contract.MachineVie
 		findings = append(findings, "too few cores")
 	}
 	if slices.ContainsFunc(mv.Sample.Disk, func(vol contract.DiskVolume) bool {
-		return v.MinScratch > vol.TotalBytes-min(vol.TotalBytes, vol.FloorBytes)
+		return j.PrivateDisk.DiskDemand(*v, mv, true) > vol.TotalBytes-min(vol.TotalBytes, vol.FloorBytes)
 	}) {
 		findings = append(findings, "too little disk above the floor")
 	}

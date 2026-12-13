@@ -72,8 +72,8 @@ type Inventory struct {
 
 const NoRetainedData = "no-retained-data"
 
-// RetainsData is the storage discovery fence for both bases and fleet
-// caches. A live shared profile is independent of the installed role.
+// RetainsData governs storage offers and worker file lifetime. A live
+// shared profile is independent of the installed role.
 func (inv Inventory) RetainsData(interactiveReserveGB uint64) bool {
 	return inv.StorageRole == "" && inv.Role != "interactive" && interactiveReserveGB == 0
 }
@@ -547,7 +547,7 @@ func (v Variant) UsesIsolatedImages() bool {
 // RetainsPublicEnvironment requires a worker that can expose the public
 // recipe read-only, including when the job runs without a full sandbox.
 func (v Variant) RetainsPublicEnvironment(m *MachineView) bool {
-	if !m.PublicEnvironments || v.Extension != "" || v.Environment == nil || !v.Environment.PublicPackages {
+	if !m.Inventory.RetainsData(0) || !m.PublicEnvironments || v.Extension != "" || v.Environment == nil || !v.Environment.PublicPackages {
 		return false
 	}
 	lane, ok := m.Inventory.Lane(v.Target)
@@ -555,6 +555,9 @@ func (v Variant) RetainsPublicEnvironment(m *MachineView) bool {
 }
 
 func (v Variant) PreparesBeforeGrant(ephemeral bool, m *MachineView) bool {
+	if !m.Inventory.RetainsData(0) {
+		return false
+	}
 	return v.UsesIsolatedImages() || v.UsesWheelImages() ||
 		v.SharedGPUEnvironment() && (!ephemeral || v.RetainsPublicEnvironment(m))
 }
@@ -733,12 +736,44 @@ type JobView struct {
 	Extension       string                // the extension as submitted (name@version), named when its check fails
 	Recheck         bool                  // `myce extension check`: runs the check even where it failed
 
-	Ephemeral bool // job-owned data must stay under its attempt's private root
+	PrivateDisk DiskNeeds // input manifests and job disk declarations before selecting a host
+	Ephemeral   bool      // job-owned data must stay under its attempt's private root
 
 	ReplacementUntil time.Time `json:"-"` // a replacement awaiting release or fresh capacity defers further stops for this job
 
 	RetryReasons             map[string]string    `json:"-"` // public diagnosis for each worker retry delay
 	EnvironmentHeadroomUntil map[string]time.Time `json:"-"` // waits after preparation refused for headroom, by machine
+}
+
+// DiskDemand includes the cold build and staging peak on hosts that own
+// every byte per attempt. Once started, the free-space sample already pays
+// for the installed environment and inputs. Keep room for job writes.
+func (d DiskNeeds) DiskDemand(v Variant, m *MachineView, launching bool) uint64 {
+	if m.Inventory.RetainsData(0) {
+		return v.MinScratch
+	}
+	need := max(v.MinScratch, d.MinScratchBytes, d.ScratchBytes)
+	add := func(n uint64) { need += min(n, math.MaxUint64-need) }
+	add(d.OutputBytes)
+	add(d.CheckpointBytes)
+	if launching {
+		add(d.InputBytes)
+		build := func(recipe *EnvironmentRecipe) {
+			if recipe == nil {
+				return
+			}
+			if recipe.ImageKey != "" && m.Inventory.IsolatedEnvironmentBuilds == "ready" {
+				add(2 * recipe.IsolatedStagingBytes(m.BuildStaging[recipe.ImageKey]))
+			} else {
+				add(max(recipe.StagingEstimate, m.BuildStaging[recipe.Key]))
+			}
+		}
+		build(v.Environment)
+		for i := range v.SidecarEnvironments {
+			build(&v.SidecarEnvironments[i])
+		}
+	}
+	return need
 }
 
 type RouteKey struct {

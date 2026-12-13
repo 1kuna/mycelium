@@ -82,24 +82,14 @@ type holder struct {
 // about to launch. An exited peer has no commitment. Its bytes still count
 // against measured free until the allocator returns them. The planner's
 // extra wait for a post-release reading applies only to new placements.
-func ReservationFits(sample contract.Sample, running []contract.RunningAttempt, buildRAM uint64, guestRAM string) bool {
-	m := accountMemory(&contract.MachineView{Sample: sample, Running: running, BuildRAM: buildRAM})
+func ReservationFits(sample contract.Sample, running []contract.RunningAttempt, guestRAM string) bool {
+	m := accountMemory(&contract.MachineView{Sample: sample, Running: running})
 	ram := m.pools["ram"]
 	if ram == nil || m.startHeld || ram.slack < 0 {
 		return false
 	}
 	guest := m.pools[guestRAM]
 	return guestRAM == "" || guest != nil && guest.slack >= 0
-}
-
-// PreparationRAM is the room left after all existing grants. A builder
-// has no paired footprint and must wait for a post-release reading.
-func PreparationRAM(sample contract.Sample, running []contract.RunningAttempt) uint64 {
-	m := accountMemory(&contract.MachineView{Sample: sample, Running: running})
-	if sample.MemoryStale || m.startHeld || m.released {
-		return 0
-	}
-	return uint64(max(0, m.slack("ram", nil)))
 }
 
 // accountMemory charges a single paired reading for placement and release.
@@ -198,6 +188,10 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 		var variant *contract.Variant
 		if h.job != nil && a.Variant >= 0 && a.Variant < len(h.job.v.Variants) {
 			variant = &h.job.v.Variants[a.Variant]
+			if !mv.Inventory.RetainsData(0) && !a.Exited && m.disk > 0 {
+				need := h.job.v.PrivateDisk.DiskDemand(*variant, mv, a.Launching)
+				m.disk -= clampBytes(need)
+			}
 		}
 		// A tree that has exited can still hold result custody. Its account
 		// has been returned or is already withheld by the cleanup sample.

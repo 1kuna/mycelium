@@ -184,7 +184,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	} else {
 		f.Float64Var(&n.ReserveGB, "reserve-host-memory-gb", 0, "host RAM the owner keeps for itself")
 		f.StringVar(&n.Role, "role", "node", "node, services, or interactive (a shared host that lends a slice, MY-45, MY-62)")
-		f.StringVar(&n.StorageRole, "storage-role", "", "storage discovery: no-retained-data excludes bases and fleet caches")
+		f.StringVar(&n.StorageRole, "storage-role", "", "no-retained-data keeps job files only through attempt settlement and excludes bases and fleet caches")
 		f.Float64Var(&n.SliceGB, "slice-gb", 0, "interactive host: the RAM slice it lends")
 		f.Float64Var(&n.SliceCores, "slice-cores", 0, "interactive host: the CPU cores it lends")
 		f.StringVar(&n.Slice, "cgroup-slice", "", "Linux: the worker's delegated cgroup v2 slice")
@@ -211,7 +211,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 	prev.carry(&n, func(name string) bool { return isSet(f, name) })
 	if n.StorageRole != "" && n.StorageRole != contract.NoRetainedData {
-		return errors.New("storage-role must be no-retained-data or empty for automatic discovery")
+		return errors.New("storage-role must be no-retained-data or empty for automatic selection")
 	}
 	token, pin := prev.authority()
 	token = cmpOr(os.Getenv(contract.EnvToken), token)

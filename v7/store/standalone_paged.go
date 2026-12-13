@@ -1007,7 +1007,7 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 			}
 			file := ManifestFile{Name: name, Ref: ref}
 			if space == paged.Manifest && (seq == 0 || seq == 2) {
-				if err := ExtendLaunchRange(b, k, file); err != nil {
+				if err := ExtendLaunchRange(b, k, file, 0); err != nil {
 					return err
 				}
 			}
@@ -1306,11 +1306,19 @@ func LaunchRangeKey(files paged.Key) paged.Key {
 	return paged.Key{Space: paged.LaunchFiles, Owner: files.Owner, Seq: files.Seq, Ordinal: uint64(files.Space)}
 }
 
-func ExtendLaunchRange(b *paged.Batch, key paged.Key, file ManifestFile) error {
+// LaunchRange keeps disk admission independent of manifest size. The
+// shared range includes every shared name. Each overlay records exactly
+// which of those bytes it supersedes for the effective piece.
+type LaunchRange struct {
+	launch.Range
+	FileBytes, Shadowed uint64
+}
+
+func ExtendLaunchRange(b *paged.Batch, key paged.Key, file ManifestFile, shadowed int64) error {
 	v := b.View()
 	index := LaunchRangeKey(key)
 	var raw bytes.Buffer
-	var r launch.Range
+	var r LaunchRange
 	if err := v.Copy(index, &raw); err != nil {
 		if !errors.Is(err, paged.ErrMissing) {
 			return err
@@ -1326,6 +1334,8 @@ func ExtendLaunchRange(b *paged.Batch, key paged.Key, file ManifestFile) error {
 		}
 		size, digest = rec.Size, rec.Digest
 	}
+	r.FileBytes += min(uint64(max(0, file.Ref.SizeBytes)), math.MaxUint64-r.FileBytes)
+	r.Shadowed += min(uint64(max(0, shadowed)), math.MaxUint64-r.Shadowed)
 	if err := r.Add(size, digest, file.Ref); err != nil {
 		return err
 	}
