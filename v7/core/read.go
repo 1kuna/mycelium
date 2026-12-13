@@ -1,11 +1,13 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"path"
 	"slices"
 	"strconv"
@@ -27,6 +29,9 @@ func (q queueView) find(id string) (*store.Job, error) {
 	}
 	if j := q.jobs[id]; j != nil {
 		return j, nil
+	}
+	if q.pin != nil {
+		return q.pinnedJob(id)
 	}
 	// Every committed job has a row. An exact match sorts first and
 	// wins even if the same prefix also names a longer ID.
@@ -143,7 +148,11 @@ func (q queueView) readJob(j *store.Job, err error) (contract.Job, error) {
 			out.Portability.Comparisons = lines
 		}
 	}
-	return q.results(q.history(out, lastGranted), fam), nil
+	out, err = q.history(out, j.Checkpoint, lastGranted)
+	if err != nil {
+		return contract.Job{}, err
+	}
+	return q.results(out, fam), nil
 }
 
 // pieceFact is what a fan-out parent's reply reads from one piece or one
@@ -422,44 +431,36 @@ func attemptCopy(ck *store.Checkpoint, a *store.Attempt) contract.AttemptCopy {
 // history adds a job's stored attempts to its reply: the files failed
 // attempts kept, and the current attempt once it is no longer live. It
 // reads the job's own attempt rows through the job index, outside q.mu.
-func (q queueView) history(out contract.Job, lastGranted int) contract.Job {
+func (q queueView) history(out contract.Job, ck *store.Checkpoint, lastGranted int) (contract.Job, error) {
 	if out.Attempt == 0 {
-		return out
+		return out, nil
 	}
 	live := out.Machine != ""
-	q.read(func(tx *store.Tx) error {
-		var ck *store.Checkpoint
-		if !live {
-			if j, err := tx.Job(out.ID); err == nil && j != nil {
-				ck = j.Checkpoint
-			}
+	err := q.jobAttempts(out.ID, func(a *store.Attempt) error {
+		if !live && a.Ref.Attempt == out.Attempt {
+			current(&out, ck, a)
 		}
-		return tx.Attempts("job = ?", []any{out.ID}, func(a *store.Attempt) error {
-			if !live && a.Ref.Attempt == out.Attempt {
-				current(&out, ck, a)
+		if a.Ref.Attempt <= lastGranted && a.Machine != "" {
+			out.MemoryAttempts = append(out.MemoryAttempts, attemptMemory(a))
+		}
+		if a.Deletion != nil {
+			if out.WorkerDataDeletions == nil {
+				out.WorkerDataDeletions = map[int]contract.DeletionReceipt{}
 			}
-			if a.Ref.Attempt <= lastGranted && a.Machine != "" {
-				out.MemoryAttempts = append(out.MemoryAttempts, attemptMemory(a))
+			out.WorkerDataDeletions[a.Ref.Attempt] = *a.Deletion
+		}
+		if len(a.Kept) > 0 {
+			if out.KeptFiles == nil {
+				out.KeptFiles = map[int]contract.FileManifest{}
 			}
-			if a.Deletion != nil {
-				if out.WorkerDataDeletions == nil {
-					out.WorkerDataDeletions = map[int]contract.DeletionReceipt{}
-				}
-				out.WorkerDataDeletions[a.Ref.Attempt] = *a.Deletion
-			}
-			if len(a.Kept) > 0 {
-				if out.KeptFiles == nil {
-					out.KeptFiles = map[int]contract.FileManifest{}
-				}
-				out.KeptFiles[a.Ref.Attempt] = a.Kept
-			}
-			return nil
-		})
+			out.KeptFiles[a.Ref.Attempt] = a.Kept
+		}
+		return nil
 	})
 	slices.SortFunc(out.MemoryAttempts, func(a, b contract.AttemptMemory) int {
 		return a.Attempt - b.Attempt
 	})
-	return out
+	return out, err
 }
 
 // current fills the reply's fields from the job's current attempt; ck is
@@ -624,6 +625,9 @@ type retainedJobs struct {
 }
 
 func (q queueView) retainedJobs(cutoff int64, visit func(*store.Job) error) error {
+	if q.pin != nil {
+		return q.pinnedRetained(cutoff, visit)
+	}
 	const where = "live=0 AND finished >= ?"
 	cache := &q.retained
 	cache.mu.Lock()
@@ -827,15 +831,13 @@ func (q *Queue) Logs(ctx context.Context, id string, after int64) ([]contract.Lo
 
 func (q queueView) logs(id string, after int64) ([]contract.Log, error) {
 	out := []contract.Log{}
-	err := q.read(func(tx *store.Tx) error {
-		return tx.Scan(store.Logs, "job = ? AND n > ? ORDER BY n LIMIT 1000", []any{id, after}, func(n string, data []byte) error {
-			var row store.LogRow
-			if err := unmarshal(data, &row); err != nil {
-				return err
-			}
-			out = append(out, contract.Log{Seq: atoi64(n), Attempt: row.Attempt, Text: row.Contents()})
-			return nil
-		})
+	err := q.jobRows(store.Logs, id, after, math.MaxInt64, 1000, func(n int64, data []byte) error {
+		var row store.LogRow
+		if err := unmarshal(data, &row); err != nil {
+			return err
+		}
+		out = append(out, contract.Log{Seq: n, Attempt: row.Attempt, Text: row.Contents()})
+		return nil
 	})
 	return out, err
 }
@@ -863,49 +865,105 @@ func (q queueView) ledger(id string, queued time.Time, after, highWater, limit i
 		limit = 100
 	}
 	page := contract.LedgerPage{JobID: id, Entries: []contract.LedgerEntry{}, HighWater: max(highWater, 0), Next: after}
-	err := q.read(func(tx *store.Tx) error {
-		if highWater < 0 {
-			if err := tx.Scan(store.Ledger, "job = ? ORDER BY n DESC LIMIT 1", []any{id}, func(n string, _ []byte) error {
+	if err := q.ledgerBounds(&page, queued, highWater < 0); err != nil {
+		return page, err
+	}
+	released := map[int]bool{}
+	if err := q.jobAttempts(id, func(a *store.Attempt) error {
+		released[a.Ref.Attempt] = !a.Live()
+		return nil
+	}); err != nil {
+		return page, err
+	}
+	err := q.jobRows(store.Ledger, id, int64(after), int64(page.HighWater), limit, func(n int64, data []byte) error {
+		var e contract.LedgerEntry
+		if err := unmarshal(data, &e); err != nil {
+			return err
+		}
+		e.Sequence = int(n)
+		e.ExecutionID = id + "/" + strconv.Itoa(e.Attempt)
+		e.Release = "pending"
+		if released[e.Attempt] {
+			e.Release = "confirmed"
+		}
+		page.Entries = append(page.Entries, e)
+		page.Next = e.Sequence
+		return nil
+	})
+	// Sequences are queue-wide row numbers, so a short page reached highWater.
+	page.HasMore = len(page.Entries) == limit && page.Next < page.HighWater
+	return page, err
+}
+
+func (q queueView) ledgerBounds(page *contract.LedgerPage, queued time.Time, newest bool) error {
+	first := func(data []byte) error {
+		var e contract.LedgerEntry
+		if err := unmarshal(data, &e); err != nil {
+			return err
+		}
+		page.Complete = e.At.Equal(queued)
+		return nil
+	}
+	if q.pin != nil {
+		seen := false
+		return store.LookupRows(q.pin, store.Ledger, "job", page.JobID, func(row int64) error {
+			if newest {
+				page.HighWater = int(row)
+			}
+			if seen {
+				return nil
+			}
+			seen = true
+			var data bytes.Buffer
+			if err := store.CopyColumn(q.pin, store.Ledger, row, "data", &data); err != nil {
+				return err
+			}
+			return first(data.Bytes())
+		})
+	}
+	return q.read(func(tx *store.Tx) error {
+		if newest {
+			if err := tx.Scan(store.Ledger, "job = ? ORDER BY n DESC LIMIT 1", []any{page.JobID}, func(n string, _ []byte) error {
 				page.HighWater = int(atoi64(n))
 				return nil
 			}); err != nil {
 				return err
 			}
 		}
-		if err := tx.Scan(store.Ledger, "job = ? ORDER BY n LIMIT 1", []any{id}, func(_ string, data []byte) error {
-			var first contract.LedgerEntry
-			if err := unmarshal(data, &first); err != nil {
-				return err
-			}
-			page.Complete = first.At.Equal(queued)
-			return nil
-		}); err != nil {
-			return err
-		}
-		released := map[int]bool{}
-		if err := tx.Attempts("job = ?", []any{id}, func(a *store.Attempt) error {
-			released[a.Ref.Attempt] = !a.Live()
-			return nil
-		}); err != nil {
-			return err
-		}
-		return tx.Scan(store.Ledger, "job = ? AND n > ? AND n <= ? ORDER BY n LIMIT ?", []any{id, after, page.HighWater, limit}, func(n string, data []byte) error {
-			var e contract.LedgerEntry
-			if err := unmarshal(data, &e); err != nil {
-				return err
-			}
-			e.Sequence = int(atoi64(n))
-			e.ExecutionID = id + "/" + strconv.Itoa(e.Attempt)
-			e.Release = "pending"
-			if released[e.Attempt] {
-				e.Release = "confirmed"
-			}
-			page.Entries = append(page.Entries, e)
-			page.Next = e.Sequence
-			return nil
-		})
+		return tx.Scan(store.Ledger, "job = ? ORDER BY n LIMIT 1", []any{page.JobID}, func(_ string, data []byte) error { return first(data) })
 	})
-	// Sequences are queue-wide row numbers, so a short page reached highWater.
-	page.HasMore = len(page.Entries) == limit && page.Next < page.HighWater
-	return page, err
+}
+
+func (q queueView) jobRows(table, id string, after, through int64, limit int, visit func(int64, []byte) error) error {
+	if q.pin == nil {
+		return q.read(func(tx *store.Tx) error {
+			return tx.Scan(table, "job = ? AND n > ? AND n <= ? ORDER BY n LIMIT ?", []any{id, after, through, limit}, func(n string, data []byte) error { return visit(atoi64(n), data) })
+		})
+	}
+	stop := errors.New("page complete")
+	err := store.LookupRows(q.pin, table, "job", id, func(row int64) error {
+		if row <= after {
+			return nil
+		}
+		if row > through || limit == 0 {
+			return stop
+		}
+		limit--
+		var data bytes.Buffer
+		if err := store.CopyColumn(q.pin, table, row, "data", &data); err != nil {
+			return err
+		}
+		if table == store.Ledger {
+			raw, err := loadLedger(q.pin, data.Bytes())
+			if err != nil {
+				return err
+			}
+			return visit(row, raw)
+		}
+		return visit(row, data.Bytes())
+	})
+	if err == stop {
+		return nil
+	}
+	return err
 }

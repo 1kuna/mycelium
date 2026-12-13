@@ -305,3 +305,12 @@ func variantFor(x *contract.Extension, t contract.ExecutionTarget) (contract.Ext
 	}
 	return contract.ExtensionVariant{}, false
 }
+
+// RestoreExtensionFiles reattaches the bundle stored once per registration.
+func RestoreExtensionFiles(x *contract.Extension) {
+	for _, variant := range x.Variants {
+		for name, recipe := range variant.Environments {
+			variant.Environments[name] = withExtensionFiles(recipe, x)
+		}
+	}
+}

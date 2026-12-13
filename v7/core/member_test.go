@@ -50,6 +50,7 @@ func TestMemberFailover(t *testing.T) {
 	e.submit(job)
 	grant := e.start("publisher", "session")
 	e.blobs.add(ref(1), ref(2))
+	queued := e.submit(spec("controls"))
 	must(t, e.q.Close())
 	source, err := store.Open(e.cfg.DB, contract.SystemClock{})
 	must(t, err)
@@ -90,7 +91,7 @@ func TestMemberFailover(t *testing.T) {
 				cfg.Peers = append(cfg.Peers, shared.Peer{Member: uint64(j + 1), Certificate: other.Leaf, Listen: addresses[i][j], Address: addresses[j][i]})
 			}
 		}
-		m, err := OpenMember(ctx, cfg, data, t.TempDir(), e.blobs, api.Alerts, install.OrderedSetting)
+		m, err := OpenMember(ctx, cfg, data, t.TempDir(), Config{Blobs: e.blobs}, api.Alerts, install.OrderedSetting)
 		must(t, err)
 		t.Cleanup(func() {
 			if err := m.Close(); err != nil {
@@ -114,6 +115,11 @@ func TestMemberFailover(t *testing.T) {
 	}
 	var evidence contract.WorkerVersion
 	var previous uint64
+	var submitted string
+	request := contract.SubmitRequest{Spec: spec("admit")}
+	request.Spec.SubmissionKey = "retry"
+	request.Spec.Files = contract.FileManifest{"input": ref(3)}
+	e.blobs.add(ref(3))
 	completion := contract.AttemptResult{Ref: grant, Machine: "publisher", Session: "session", Success: true, Released: true}
 	for round := uint64(1); round <= 2; round++ {
 		var leader *Member
@@ -129,6 +135,23 @@ func TestMemberFailover(t *testing.T) {
 		}
 		term := leader.LeaderTerm()
 		if round == 1 {
+			_, err := leader.AddExtension(ctx, demandBundle(1))
+			must(t, err)
+		}
+		ext, err := leader.Extension(ctx, "shared@1")
+		must(t, err)
+		if len(ext.Files) == 0 || len(ext.Variants[0].Environments["one"].Files) == 0 {
+			t.Fatal("lost extension bundle")
+		}
+		admitted, err := leader.Submit(ctx, request)
+		must(t, err)
+		if round == 1 {
+			submitted = admitted.ID
+			e.blobs.expire(ref(3))
+		} else if admitted.ID != submitted {
+			t.Fatal("keyed retry created another job")
+		}
+		if round == 1 {
 			must(t, leader.SetSetting(ctx, "change", []byte("true")))
 			must(t, leader.FileStored(ctx, ref(1)))
 			ack, err := leader.PublishCheckpoint(ctx, contract.CheckpointPublication{
@@ -141,6 +164,33 @@ func TestMemberFailover(t *testing.T) {
 			}
 		}
 		must(t, leader.Complete(ctx, completion))
+		done, err := leader.Job(ctx, grant.Job[:len(grant.Job)-1])
+		must(t, err)
+		if done.ID != grant.Job || done.State != contract.StateSucceeded || done.Progress != 1 {
+			t.Fatalf("completed job %s state %s progress %d", done.ID, done.State, done.Progress)
+		}
+		page, err := leader.Ledger(ctx, grant.Job, 0, -1, 1)
+		must(t, err)
+		if !page.Complete || len(page.Entries) != 1 || !page.HasMore {
+			t.Fatalf("ledger %+v", page)
+		}
+		if round == 1 {
+			paused, err := leader.Pause(ctx, queued.ID, contract.PauseJobRequest{Reason: "defer"})
+			must(t, err)
+			if paused.Pause == nil || paused.Pause.Reason != "defer" {
+				t.Fatal("pause missing")
+			}
+			resumed, err := leader.Resume(ctx, queued.ID, contract.ResumeJobRequest{IfRevision: paused.PauseRevision})
+			must(t, err)
+			if resumed.Pause != nil {
+				t.Fatal("resume missing")
+			}
+		}
+		ack, err := leader.Cancel(ctx, queued.ID)
+		must(t, err)
+		if ack.JobID == nil || *ack.JobID != queued.ID || !ack.WillNotRun {
+			t.Fatalf("cancel %+v", ack)
+		}
 		reused, err := leader.FileReused(ctx, ref(1))
 		must(t, err)
 		if !reused {
