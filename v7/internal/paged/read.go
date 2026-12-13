@@ -1,11 +1,14 @@
 package paged
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"hash"
 	"io"
 	"strings"
 	"sync"
@@ -22,6 +25,7 @@ const (
 )
 
 type Stats struct {
+	StepReads, StepWrites        int64 // read/write split at maximum combined step work
 	Current, Peak                [pools]int64
 	Readers, PeakReaders         int
 	PinnedBytes, PeakPinnedBytes int64
@@ -208,21 +212,35 @@ func (v *View) Next(after Key) (Record, error) {
 
 // Copy streams the logical value. A consumer must discard partial output
 // on error, including a digest failure at the end of a record.
+// In a command only one-page control facts admit an atomic copy. Bulk
+// values must use a reducer with a durable cursor. Enforce this below
+// every consumer, including the typed-column helpers.
 func (v *View) Copy(k Key, dst io.Writer) error {
 	return v.copyValue(k, dst, nil)
 }
 
-// StringScan retains only top-level registration identifiers. Each has
-// at most 64 ASCII bytes, even when escaped as six-byte JSON sequences.
-// A bundled file can occupy arbitrarily many pages inside one string.
+// ValueScan binds every prefix to the same immutable object in the same
+// private generation. Rechecking only the final page digest would permit
+// a replacement with an identical prefix and different suffix.
+type ValueScan struct {
+	Record             Record
+	Generation, Object int64
+	Offset             int64
+	Hash               digestState
+}
+
+// StringScan retains only bounded top-level metadata. A bundled file can
+// occupy arbitrarily many pages inside one string.
 type StringScan struct {
-	Offset                int64
-	Hash                  digestState
+	ValueScan
 	Depth                 uint32
 	Quoted, Escape, Value bool
 	Length                uint16
 	Token                 [2 + 6*64]byte
 	Field, Matches        uint8
+	Meta                  [1024]byte
+	Used                  uint16
+	StringHash            digestState
 }
 
 // MatchStrings compares up to eight named string fields in a stored JSON
@@ -232,7 +250,7 @@ func (v *View) MatchStrings(k Key, scan *StringScan, fields ...[2]string) (uint8
 		return 0, false, ErrBase
 	}
 	dst := stringMatcher{scan, fields}
-	if err := v.copyValue(k, &dst, scan); err != nil {
+	if err := v.copyValue(k, &dst, &scan.ValueScan); err != nil {
 		return 0, false, err
 	}
 	if scan.Offset != 0 {
@@ -324,7 +342,74 @@ func (m *stringMatcher) compare() error {
 	return nil
 }
 
-func (v *View) copyValue(k Key, dst io.Writer, partial *StringScan) error {
+type inputMatch struct {
+	want      []byte
+	different bool
+}
+
+func (m *inputMatch) Write(p []byte) (int, error) {
+	if !bytes.HasPrefix(m.want, p) {
+		m.different = true
+	} else {
+		m.want = m.want[len(p):]
+	}
+	return len(p), nil
+}
+
+// EqualInput exposes one bit, never the value. Literal keys are limited
+// by the command's input field budget. Larger comparisons use Compare.
+func (v *View) EqualInput(key Key, input []byte) (bool, error) {
+	m := inputMatch{want: input}
+	if v.step == nil || len(input) <= PageSize {
+		err := v.Copy(key, &m)
+		return !m.different && len(m.want) == 0, err
+	}
+	if len(input) > 32*PageSize {
+		return false, ErrBase
+	}
+	var scan ValueScan
+	if err := v.copyValue(key, &m, &scan); err != nil {
+		return false, err
+	}
+	if scan.Offset != 0 {
+		return false, ErrBusy
+	}
+	return !m.different && len(m.want) == 0, nil
+}
+
+// Compare walks two immutable values in lockstep. Even a long common
+// prefix or an index collision consumes at most one pair of pages per call.
+func (v *View) Compare(left, right Key, c *Cursor) (int, bool, error) {
+	var a, b bytes.Buffer
+	if err := v.copyPages(left, &a, &c.Pair[0], 1); err != nil {
+		return 0, false, err
+	}
+	if err := v.copyPages(right, &b, &c.Pair[1], 1); err != nil {
+		return 0, false, err
+	}
+	order := bytes.Compare(a.Bytes(), b.Bytes())
+	if order == 0 && c.Pair[0].Offset != 0 && c.Pair[1].Offset != 0 {
+		return 0, false, nil
+	}
+	if order == 0 {
+		order = cmp.Compare(c.Pair[0].Offset, c.Pair[1].Offset)
+	}
+	c.Pair = [2]ValueScan{}
+	return order, true, nil
+}
+
+// Reduce delivers a verified prefix to checkpointable reducers. The
+// caller publishes its result only after consuming the last page.
+func (v *View) Reduce(k Key, dst io.Writer, scan *ValueScan) (bool, error) {
+	err := v.copyPages(k, dst, scan, 8)
+	return err == nil && scan.Offset == 0, err
+}
+
+func (v *View) copyValue(k Key, dst io.Writer, partial *ValueScan) error {
+	return v.copyPages(k, dst, partial, 32)
+}
+
+func (v *View) copyPages(k Key, dst io.Writer, partial *ValueScan, pages int64) error {
 	row := v.sql().QueryRowContext(v.ctx, `SELECT k,attr,object,size,digest FROM facts LEFT JOIN objects ON object=id
         WHERE gen=? AND k=?`, v.gen.id, k.bytes())
 	r, id, err := scan(row)
@@ -334,16 +419,27 @@ func (v *View) copyValue(k Key, dst io.Writer, partial *StringScan) error {
 	if err != nil {
 		return err
 	}
+	if v.step != nil && partial == nil && r.Size > PageSize {
+		return ErrBase
+	}
 	var state digestState
 	var offset int64
 	end := r.Size
 	if partial != nil {
 		offset, state = partial.Offset, partial.Hash
+		if offset != 0 && (partial.Record != r || partial.Generation != v.gen.id || partial.Object != id) {
+			return ErrCorrupt
+		}
 		if v.step != nil {
-			end = min(end, offset+v.step.pages*PageSize)
+			end = min(end, offset+min(v.step.pages, pages)*PageSize)
+		} else {
+			end = min(end, offset+PageSize)
 		}
 	}
-	if err := v.step.charge(end - offset); err != nil {
+	if end == offset && offset < r.Size {
+		return ErrBusy
+	}
+	if err := v.step.charge(end-offset, false); err != nil {
 		return err
 	}
 	h, err := state.resume()
@@ -367,10 +463,12 @@ func (v *View) copyValue(k Key, dst io.Writer, partial *StringScan) error {
 	}
 	if partial != nil {
 		if offset < r.Size {
+			partial.Record, partial.Generation, partial.Object = r, v.gen.id, id
 			partial.Offset = offset
 			return partial.Hash.save(h)
 		}
-		partial.Offset = 0
+		partial.Record, partial.Generation, partial.Object = Record{}, 0, 0
+		partial.Offset, partial.Hash = 0, digestState{}
 	}
 	if r.Digest != [32]byte(h.Sum(nil)) {
 		return ErrCorrupt
@@ -426,11 +524,15 @@ func (s *Store) Collect(ctx context.Context) error {
 			return err
 		}
 	}
+	liveQuery := "SELECT id,EXISTS(SELECT 1 FROM facts WHERE object=objects.id)"
+	if hasWork {
+		liveQuery += " OR EXISTS(SELECT 1 FROM private_work WHERE building=objects.id)"
+	}
+	liveQuery += " FROM objects WHERE id>? ORDER BY id LIMIT 1"
 	var id int64
 	for {
 		var live bool
-		err := s.db.QueryRowContext(ctx, `SELECT id,EXISTS(SELECT 1 FROM facts WHERE object=objects.id)
-            FROM objects WHERE id>? ORDER BY id LIMIT 1`, id).Scan(&id, &live)
+		err := s.db.QueryRowContext(ctx, liveQuery, id).Scan(&id, &live)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -467,4 +569,143 @@ func (s *Store) remove(ctx context.Context, id int64, children, parent string) e
 	}
 	_, err := s.db.ExecContext(ctx, parent, id)
 	return err
+}
+
+// ReadMetadata decodes a flat object with one potentially very large
+// string. Replace that field with "" and return its incremental hash to
+// the caller only after verifying the entire immutable value.
+func (v *View) ReadMetadata(k Key, scan *StringScan, field string, out any) (hash.Hash, bool, error) {
+	h, err := scan.StringHash.resume()
+	if err != nil {
+		return nil, false, err
+	}
+	m := metadataReader{StringScan: scan, field: field, h: h}
+	if err := v.copyValue(k, &m, &scan.ValueScan); err != nil {
+		return nil, false, err
+	}
+	if scan.Offset != 0 {
+		return nil, false, scan.StringHash.save(h)
+	}
+	if scan.Quoted || json.Unmarshal(scan.Meta[:scan.Used], out) != nil {
+		return nil, false, ErrCorrupt
+	}
+	*scan = StringScan{}
+	return h, true, nil
+}
+
+type metadataReader struct {
+	*StringScan
+	field string
+	h     hash.Hash
+}
+
+func (m *metadataReader) Write(p []byte) (int, error) {
+	for _, ch := range p {
+		if m.Quoted && m.Value && m.Field != 0 {
+			if !m.Escape && ch == '"' {
+				if err := m.flush(true); err != nil {
+					return 0, err
+				}
+				m.Field = 0
+			} else {
+				m.Token[m.Length] = ch
+				m.Length++
+				m.Escape = !m.Escape && ch == '\\'
+				if int(m.Length) == len(m.Token) {
+					if err := m.flush(false); err != nil {
+						return 0, err
+					}
+				}
+				continue
+			}
+		}
+		if int(m.Used) == len(m.Meta) {
+			return 0, ErrCorrupt
+		}
+		m.Meta[m.Used] = ch
+		m.Used++
+		if m.Quoted {
+			switch {
+			case m.Escape:
+				m.Escape = false
+			case ch == '\\':
+				m.Escape = true
+			case ch == '"':
+				m.Quoted = false
+				if !m.Value {
+					var key string
+					if err := json.Unmarshal(m.Meta[m.Length:m.Used], &key); err != nil {
+						return 0, err
+					}
+					if strings.EqualFold(key, m.field) {
+						m.Field = 1
+						m.h.Reset()
+					}
+				}
+			}
+			continue
+		}
+		switch ch {
+		case ':', ',':
+			m.Value = ch == ':'
+		case '"':
+			m.Quoted = true
+			m.Length = m.Used - 1
+			if m.Value {
+				m.Length = 0
+			}
+		}
+	}
+	return len(p), nil
+}
+
+// Split only at complete UTF-8 and JSON escape boundaries. Keep a high
+// surrogate with the following escape, even across a durable step.
+func (m *metadataReader) flush(last bool) error {
+	raw := m.Token[:m.Length]
+	if !last {
+		end, _ := stringPrefix(raw)
+		if end == 0 {
+			return ErrCorrupt
+		}
+		raw = raw[:end]
+	}
+	var token [2 + len(m.Token)]byte
+	token[0], token[len(raw)+1] = '"', '"'
+	copy(token[1:], raw)
+	var value string
+	if err := json.Unmarshal(token[:len(raw)+2], &value); err != nil {
+		return ErrCorrupt
+	}
+	io.WriteString(m.h, value)
+	m.Length = uint16(copy(m.Token[:], m.Token[len(raw):m.Length]))
+	return nil
+}
+
+// Reader adapts a verified page stream to a pull parser during seed
+// conversion. The caller must consume through EOF before accepting output.
+func (v *View) Reader(key Key) io.Reader {
+	return &valueReader{v: v, key: key}
+}
+
+type valueReader struct {
+	v    *View
+	key  Key
+	buf  bytes.Buffer
+	scan ValueScan
+	done bool
+}
+
+func (r *valueReader) Read(dst []byte) (int, error) {
+	// A pull parser cannot checkpoint its private buffer.
+	if r.v.step != nil {
+		return 0, ErrBase
+	}
+	if r.buf.Len() == 0 && !r.done {
+		if err := r.v.copyValue(r.key, &r.buf, &r.scan); err != nil {
+			return 0, err
+		}
+		r.done = r.scan.Offset == 0
+	}
+	return r.buf.Read(dst)
 }

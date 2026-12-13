@@ -581,6 +581,17 @@ func (q *Queue) stage(fn func(*txn) error) (*txn, error) {
 	return w, nil
 }
 
+func stateEntry(now time.Time, j *store.Job, before contract.JobState, note string, attempt *store.Attempt) (contract.LedgerEntry, bool) {
+	if before == j.State && note == "" {
+		return contract.LedgerEntry{}, false
+	}
+	e := contract.LedgerEntry{At: now, Attempt: j.Attempt, Kind: "state", State: string(j.State), Reason: note}
+	if attempt != nil {
+		e.Machine, e.Session = attempt.Machine, attempt.Session
+	}
+	return e, true
+}
+
 // persist writes the same row effects in an ordinary store write or a
 // rollback-only preparation. It reads the current attempt ledger under q.mu.
 func (w *txn) persist(tx *store.Tx) error {
@@ -590,11 +601,7 @@ func (w *txn) persist(tx *store.Tx) error {
 		if err := tx.PutJob(j); err != nil {
 			return err
 		}
-		if w.before[id] != j.State || w.notes[id] != "" {
-			e := contract.LedgerEntry{At: w.now, Attempt: j.Attempt, Kind: "state", State: string(j.State), Reason: w.notes[id]}
-			if a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: id, Attempt: j.Attempt})); a != nil {
-				e.Machine, e.Session = a.Machine, a.Session
-			}
+		if e, ok := stateEntry(w.now, j, w.before[id], w.notes[id], w.attemptOr(store.AttemptID(contract.AttemptRef{Job: id, Attempt: j.Attempt}))); ok {
 			if err := tx.Ledger(id, e); err != nil {
 				return err
 			}

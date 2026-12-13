@@ -124,6 +124,7 @@ type Attempt struct {
 	Variant       int                              `json:"variant"`
 	VariantKey    string                           `json:"variant_key"`
 	Target        contract.ExecutionTarget         `json:"target"`
+	DeviceCount   int                              `json:"-"` // projection when names are held by the immutable grant
 	Devices       []string                         `json:"devices,omitempty"`
 	Whole         bool                             `json:"whole_devices,omitempty"` // holds its devices whole (contract.SharesDevice)
 	Unsent        bool                             `json:"unsent,omitempty"`        // first start directive has never been sent
@@ -234,6 +235,18 @@ type Preparation struct {
 type BuildWait struct {
 	Machine string `json:"machine"`
 	Receipt string `json:"receipt"`
+}
+
+// BuildProgress is the last instant covered by this exact preparation
+// receipt. Expiry of either progress evidence or the recipe ends the wait.
+func (j *Job) BuildProgress(p *Preparation) *time.Time {
+	if p == nil || j.StartBuildWait == nil || p.ID != j.StartBuildWait.Receipt {
+		return nil
+	}
+	if until, ok := j.BuildPauseDeadlines[p.Key]; ok && until.Before(p.ProgressUntil) {
+		return &until
+	}
+	return &p.ProgressUntil
 }
 
 // RegisteredExtension persists registration order independently of the

@@ -194,6 +194,20 @@ type WebhookOutcome struct {
 	RetryAt   *time.Time `json:"retry_at,omitempty"`
 }
 
+// AfterPost advances the retry schedule against the registration that
+// received the POST. A replacement starts with its own failure count.
+func (o WebhookOutcome) AfterPost(now time.Time, digest, failure string) WebhookOutcome {
+	if failure == "" {
+		return WebhookOutcome{Delivered: true}
+	}
+	n := 1
+	if digest == o.Receiver {
+		n = max(0, o.Failures) + 1
+	}
+	at := now.Add(min(5*time.Second<<min(n-1, 10), time.Hour))
+	return WebhookOutcome{Failures: n, Error: failure, Receiver: digest, RetryAt: &at}
+}
+
 type HostOff struct {
 	Action               string `json:"action,omitempty"` // profile or clear_profile, empty for off/on
 	InteractiveReserveGB uint64 `json:"interactive_reserve_gb,omitempty"`

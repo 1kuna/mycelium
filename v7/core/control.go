@@ -61,18 +61,22 @@ func (q decision) cancelKey(project, key string) (contract.Cancellation, error) 
 			return contract.Cancellation{}, err
 		}
 	}
+	return absentCancellation(*sub), nil
+}
+
+func absentCancellation(sub store.Submission) contract.Cancellation {
 	na := "not_applicable"
 	acked := sub.CancelledAt.UTC()
-	return contract.Cancellation{Project: project, SubmissionKey: &key, State: "absent", WillNotRun: true, Release: &na, AcknowledgedAt: &acked}, nil
+	return contract.Cancellation{Project: sub.Project, SubmissionKey: &sub.Key, State: "absent", WillNotRun: true, Release: &na, AcknowledgedAt: &acked}
 }
 
 // cancelJob records only the first request. A repeat still reports current
 // release evidence, even if a worker returned since the last acknowledgement.
 func (q decision) cancelJob(j *store.Job) (contract.Cancellation, error) {
-	if j.CancelledAt == nil && (!j.State.Terminal() || j.CancelAcked == nil) {
+	if firstCancellation(j) {
 		err := q.change(func(w *txn) error {
 			j = w.edit(j)
-			q.cancel(w, j, "cancel requested")
+			q.cancel(w, j, cancelRequested)
 			return nil
 		})
 		if err != nil {
@@ -82,8 +86,16 @@ func (q decision) cancelJob(j *store.Job) (contract.Cancellation, error) {
 	return q.cancellation(j), nil
 }
 
+func firstCancellation(j *store.Job) bool {
+	return j.CancelledAt == nil && (!j.State.Terminal() || j.CancelAcked == nil)
+}
+
 // cancellation is the cancel-ack for a job.
 func (q *Queue) cancellation(j *store.Job) contract.Cancellation {
+	return cancellationAck(j, q.release(j))
+}
+
+func cancellationAck(j *store.Job, release string) contract.Cancellation {
 	id := j.ID
 	c := contract.Cancellation{JobID: &id, Project: j.Spec.Project, State: string(j.State), WillNotRun: j.CancelledAt != nil || j.State.Terminal()}
 	if j.Spec.SubmissionKey != "" {
@@ -100,8 +112,7 @@ func (q *Queue) cancellation(j *store.Job) contract.Cancellation {
 			break
 		}
 	}
-	r := q.release(j)
-	c.Release = &r
+	c.Release = &release
 	return c
 }
 
@@ -111,10 +122,17 @@ func (q *Queue) cancellation(j *store.Job) contract.Cancellation {
 func (q *Queue) release(j *store.Job) string {
 	for _, a := range q.attempts {
 		if a.Ref.Job == j.ID || slices.Contains(j.Children, a.Ref.Job) {
-			return "pending"
+			return releaseStatus(true, true)
 		}
 	}
-	if q.ran(j) {
+	return releaseStatus(false, q.ran(j))
+}
+
+func releaseStatus(held, ran bool) string {
+	if held {
+		return "pending"
+	}
+	if ran {
 		return "confirmed"
 	}
 	return "not_applicable"
@@ -196,9 +214,13 @@ func (q *Queue) pause(w *txn, j *store.Job, p contract.JobPause) {
 	j.PauseRevision++
 	w.note(j.ID, "paused: "+p.Reason)
 	for _, id := range w.liveChildren(j) {
-		if c := w.jobOr(id); c != nil && c.State == contract.StateQueued {
-			q.pause(w, w.job(id), *store.PieceHold(j))
-		}
+		q.pausePiece(w, j, id)
+	}
+}
+
+func (q *Queue) pausePiece(w *txn, j *store.Job, id string) {
+	if c := w.jobOr(id); c != nil && c.State == contract.StateQueued {
+		q.pause(w, w.job(id), *store.PieceHold(j))
 	}
 }
 
@@ -246,9 +268,13 @@ func (q *Queue) resume(w *txn, j *store.Job) {
 	j.PauseRevision++
 	w.note(j.ID, "resumed")
 	for _, id := range w.liveChildren(j) {
-		if c := w.jobOr(id); c != nil && c.State == contract.StatePaused && c.Pause != nil && c.Pause.Parent == j.ID {
-			q.resume(w, w.job(id))
-		}
+		q.resumePiece(w, j, id)
+	}
+}
+
+func (q *Queue) resumePiece(w *txn, j *store.Job, id string) {
+	if c := w.jobOr(id); c != nil && c.State == contract.StatePaused && c.Pause != nil && c.Pause.Parent == j.ID {
+		q.resume(w, w.job(id))
 	}
 }
 

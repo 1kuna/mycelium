@@ -355,7 +355,7 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 	for _, id := range w.liveChildren(j) {
 		if c := w.job(id); c != nil {
 			j.PiecesRan = j.PiecesRan || c.Attempt > 0
-			q.cancel(w, c, "parent "+string(state))
+			q.inherit(w, c, j)
 		}
 	}
 	if j.Parent != "" {
@@ -399,32 +399,47 @@ func (q *Queue) settleParent(w *txn, id string) {
 	// holds them for retention as its own: it settles on refs a piece's
 	// result verified and retention never let go of.
 	w.pieces[id] = out
-	failed := slices.Clone(out.failed)
+	q.settleFamily(w, p, pending, len(out.failed) != 0, out.files, out.failure)
+}
+
+// The paged writer retains references to the failing pieces and renders
+// their report on read. The state decision only needs the two reductions.
+func (q *Queue) settleFamily(w *txn, p *store.Job, pending, failed bool, files contract.FileManifest, report func(int) (string, []contract.PieceHold)) {
 	switch {
 	case pending:
-	case len(failed) == 0:
-		p.Outputs = maps.Clone(out.files)
+	case !failed:
+		p.Outputs = maps.Clone(files)
 		q.finish(w, p, contract.StateSucceeded, "", "")
 	case p.CancelledAt != nil:
 		q.finish(w, p, contract.StateCancelled, "", "cancel requested")
 	default:
-		slices.Sort(failed)
-		shown := failed[:min(10, len(failed))]
-		reason := fmt.Sprintf("%d/%d pieces failed: %s", len(failed), len(p.Children), strings.Join(shown, ", "))
-		if len(failed) > len(shown) {
-			reason += fmt.Sprintf(" and %d more", len(failed)-len(shown))
-		}
-		for _, finding := range slices.Sorted(maps.Keys(out.findings)) {
-			reason += "; " + finding
-		}
-		index := map[holdKey]int{}
-		for _, key := range failed {
-			if h := out.ends[key].hold; h != nil {
-				p.PieceHolds = groupHold(p.PieceHolds, index, *h)
-			}
-		}
+		reason, holds := report(len(p.Children))
+		p.PieceHolds = holds
 		q.finish(w, p, contract.StateFailed, "pieces_failed", reason)
 	}
+}
+
+// Both the standalone transaction and the paged read projection render
+// immutable terminal evidence in the same order.
+func (out accepted) failure(total int) (string, []contract.PieceHold) {
+	failed := slices.Clone(out.failed)
+	var holds []contract.PieceHold
+	slices.Sort(failed)
+	shown := failed[:min(10, len(failed))]
+	reason := fmt.Sprintf("%d/%d pieces failed: %s", len(failed), total, strings.Join(shown, ", "))
+	if len(failed) > len(shown) {
+		reason += fmt.Sprintf(" and %d more", len(failed)-len(shown))
+	}
+	for _, finding := range slices.Sorted(maps.Keys(out.findings)) {
+		reason += "; " + finding
+	}
+	index := map[holdKey]int{}
+	for _, key := range failed {
+		if h := out.ends[key].hold; h != nil {
+			holds = groupHold(holds, index, *h)
+		}
+	}
+	return reason, holds
 }
 
 // liveChildren is a fan-out's pieces that haven't finished, as of this
@@ -530,6 +545,8 @@ func (w *txn) consumers(j *store.Job) []string {
 	return out
 }
 
+const missingOutput = "producer has no accepted output "
+
 // resolve settles a waiting consumer from its producer's state as this write
 // sees it (§2 Dependencies): ready with the accepted outputs mapped onto its
 // inputs, failed upstream_failed when the producer will never deliver,
@@ -548,8 +565,8 @@ func (q *Queue) resolve(w *txn, id string) {
 		return
 	}
 	if p := q.fanOut(w, c); p != nil {
-		if p.Dependency != nil && p.Dependency.State == "ready" {
-			q.follow(w, w.job(id), p.Dependency)
+		if dependencyReady(p) {
+			q.inherit(w, w.job(id), p)
 		}
 		return
 	}
@@ -560,9 +577,7 @@ func (q *Queue) resolve(w *txn, id string) {
 		return
 	case u.state == contract.StateSucceeded:
 	case u.cancelled:
-		cj := w.job(id)
-		q.cancel(w, cj, "upstream cancelled")
-		cj.Diagnostic = "upstream_cancelled"
+		q.cancel(w, w.job(id), upstreamCancelled)
 		return
 	default:
 		q.finish(w, w.job(id), contract.StateFailed, "upstream_failed", "upstream "+a.Job+" did not succeed")
@@ -573,10 +588,11 @@ func (q *Queue) resolve(w *txn, id string) {
 		return
 	}
 	files := contract.FileManifest{}
-	for local, source := range a.Outputs {
+	for _, local := range slices.Sorted(maps.Keys(a.Outputs)) {
+		source := a.Outputs[local]
 		ref, ok := u.outputs[source]
 		if !ok {
-			q.finish(w, w.job(id), contract.StateFailed, "upstream_failed", "producer has no accepted output "+source)
+			q.finish(w, w.job(id), contract.StateFailed, "upstream_failed", missingOutput+source)
 			return
 		}
 		files[local] = ref
@@ -604,6 +620,19 @@ func (q *Queue) fanOut(w *txn, c *store.Job) *store.Job {
 		return p
 	}
 	return nil
+}
+
+func dependencyReady(j *store.Job) bool {
+	return j.Dependency != nil && j.Dependency.State == "ready"
+}
+
+// A piece never decides its own upstream edge.
+func (q *Queue) inherit(w *txn, j, parent *store.Job) {
+	if parent.State.Terminal() {
+		q.cancel(w, j, "parent "+string(parent.State))
+	} else if dependencyReady(parent) {
+		q.follow(w, j, parent.Dependency)
+	}
 }
 
 // follow makes a waiting job ready on its decided edge.
@@ -762,14 +791,18 @@ func (q *Queue) chargeUsage(w *txn, project string, a *store.Attempt, run time.D
 	if !ok {
 		u = q.usage[project]
 	}
-	u = decay(u, w.now)
-	charge := decay(store.Use{At: *a.EndedAt, Seconds: slotSeconds(a, run)}, w.now)
+	w.usage[project] = chargeSlots(u, w.now, *a.EndedAt, slotSeconds(a, run))
+}
+
+func chargeSlots(u store.Use, now, ended time.Time, seconds float64) store.Use {
+	u = decay(u, now)
+	charge := decay(store.Use{At: ended, Seconds: seconds}, now)
 	u.Seconds += charge.Seconds
-	w.usage[project] = u
+	return u
 }
 
 func slotSeconds(a *store.Attempt, run time.Duration) float64 {
-	return run.Seconds() * float64(max(1, len(a.Devices)))
+	return run.Seconds() * float64(max(1, len(a.Devices), a.DeviceCount))
 }
 
 func decay(u store.Use, now time.Time) store.Use {
@@ -814,48 +847,79 @@ func (q *Queue) holding(w *txn, job string) bool {
 	return false
 }
 
-// cancel commits a cancellation: the job will not run again, running work
-// stops through the move path, pieces and registered dependents follow.
-func (q *Queue) cancel(w *txn, j *store.Job, why string) {
-	if j.State.Terminal() && j.CancelledAt == nil && j.CancelAcked == nil {
-		j.CancelAcked = tptr(w.now)
+const (
+	cancelRequested   = "cancel requested"
+	parentCancelled   = "parent cancelled"
+	upstreamCancelled = "upstream cancelled"
+)
+
+// Cancel in the same order for both stores. The caller traverses (or has
+// staged) the grants and descendants and folds a family if necessary.
+// A terminal settlement sets its own reason, so record upstream provenance
+// last, including when a recursive visit already settled the consumer.
+func (q *Queue) cancelWith(w *txn, j *store.Job, why string, related func()) {
+	if why == upstreamCancelled {
+		defer func() { j.Diagnostic = "upstream_cancelled" }()
 	}
-	if j.State.Terminal() || j.CancelledAt != nil {
+	if !firstCancellation(j) {
+		return
+	}
+	if j.State.Terminal() {
+		j.CancelAcked = tptr(w.now)
 		return
 	}
 	j.CancelledAt = tptr(w.now)
 	w.note(j.ID, why)
-	for _, a := range q.attempts {
-		if a.Ref.Job != j.ID {
-			continue
-		}
-		wa := w.attempt(store.AttemptID(a.Ref))
-		switch {
-		case wa.ExpiredAt != nil && wa.EndedAt == nil:
-			w.orderStop(wa, store.StopOrder{Cause: contract.StopCancel})
-			q.settleExpiry(w, wa)
-		case wa.Executable() && (wa.Stop == nil || wa.Stop.Cause != contract.StopCancel):
-			w.orderStop(wa, store.StopOrder{Cause: contract.StopCancel, Grace: q.window(wa.Machine)})
-			if wa.Unsent {
-				q.releaseAttempt(w, wa, nil)
+	related()
+	if len(j.Children) == 0 {
+		q.settleCancel(w, j)
+	}
+}
+
+// cancel commits a cancellation: the job will not run again, running work
+// stops through the move path, pieces and registered dependents follow.
+func (q *Queue) cancel(w *txn, j *store.Job, why string) {
+	q.cancelWith(w, j, why, func() {
+		var attempts, consumers []string
+		for id, a := range q.attempts {
+			if a.Ref.Job == j.ID {
+				attempts = append(attempts, id)
 			}
 		}
-	}
-	for _, id := range w.liveChildren(j) {
-		q.cancel(w, w.job(id), "parent cancelled")
-	}
-	for id, c := range q.jobs {
-		if c.Spec.After != nil && c.Spec.After.Job == j.ID && q.fanOut(w, c) == nil {
-			cj := w.job(id)
-			q.cancel(w, cj, "upstream cancelled")
-			cj.Diagnostic = "upstream_cancelled"
+		slices.Sort(attempts)
+		for _, id := range attempts {
+			q.cancelAttempt(w, w.attempt(id))
+		}
+		for _, id := range w.liveChildren(j) {
+			q.cancel(w, w.job(id), parentCancelled)
+		}
+		for id, c := range q.jobs {
+			if c.Spec.After != nil && c.Spec.After.Job == j.ID && q.fanOut(w, c) == nil {
+				consumers = append(consumers, id)
+			}
+		}
+		slices.Sort(consumers)
+		for _, id := range consumers {
+			q.cancel(w, w.job(id), upstreamCancelled)
+		}
+		if len(j.Children) > 0 {
+			q.settleParent(w, j.ID)
+		}
+	})
+}
+
+// cancelAttempt applies one stop order independently of family settlement.
+func (q *Queue) cancelAttempt(w *txn, wa *store.Attempt) {
+	switch {
+	case wa.ExpiredAt != nil && wa.EndedAt == nil:
+		w.orderStop(wa, store.StopOrder{Cause: contract.StopCancel})
+		q.settleExpiry(w, wa)
+	case wa.Executable() && (wa.Stop == nil || wa.Stop.Cause != contract.StopCancel):
+		w.orderStop(wa, store.StopOrder{Cause: contract.StopCancel, Grace: q.window(wa.Machine)})
+		if wa.Unsent {
+			q.releaseAttempt(w, wa, nil)
 		}
 	}
-	if len(j.Children) > 0 {
-		q.settleParent(w, j.ID)
-		return
-	}
-	q.settleCancel(w, j)
 }
 
 // orderStop commits the stop and fixes the release forecast on the first order.

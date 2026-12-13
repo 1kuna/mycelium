@@ -18,6 +18,10 @@ import (
 // from the original schema, including the n alias on append tables.
 const signBit = uint64(1) << 63
 
+// InlineLimit reserves the rest of a control page for transition fields
+// added after conversion, such as stop orders and cancellation times.
+const InlineLimit = paged.PageSize / 2
+
 var storageClasses = []string{"null", "integer", "real", "text", "blob"}
 
 func columnKey(table string, row int64, col int) paged.Key {
@@ -91,7 +95,23 @@ func (seed *DB) ConvertSeed(ctx context.Context, dst *paged.Store) error {
 		next := paged.Position{Index: base.Index + 1, Term: 1, Sequence: seq}
 		return dst.Replace(ctx, base, next, func(b *paged.Batch) error {
 			got, err := scanSource(ctx, t.tx, func(table string, row int64, col int, class string, bits uint64, size int64, data io.Reader) error {
-				return putColumn(b, table, row, col, class, bits, size, data)
+				if err := putColumn(b, table, row, col, class, bits, size, data); err != nil {
+					return err
+				}
+				if table == Receivers && col == 1 && size > ReceiverInlineLimit {
+					var id bytes.Buffer
+					if err := b.View().Copy(columnKey(table, row, col), &id); err != nil {
+						return err
+					}
+					return indexReceiver(b, row, id.String())
+				}
+				if table == SubmissionDeliveries && col == 2 && size > InlineLimit {
+					return indexSubmission(b, row)
+				}
+				if (table == Jobs || table == Attempts) && col == 2 {
+					return indexControl(ctx, t.tx, b, columnKey(table, row, col), table)
+				}
+				return nil
 			})
 			if err != nil {
 				return err
@@ -230,20 +250,6 @@ func PagedDigest(v *paged.View) ([32]byte, error) {
 	return [32]byte(ordered.Sum(nil)), nil
 }
 
-type matchBytes struct {
-	want     []byte
-	mismatch bool
-}
-
-func (m *matchBytes) Write(p []byte) (int, error) {
-	if !bytes.HasPrefix(m.want, p) {
-		m.mismatch = true
-	} else {
-		m.want = m.want[len(p):]
-	}
-	return len(p), nil
-}
-
 // LookupRows streams equal keys in source rowid order. A hash prefix
 // narrows the scan, then the actual class and bytes decide equality.
 func LookupRows(v *paged.View, table, name string, value any, visit func(int64) error) error {
@@ -258,16 +264,17 @@ func LookupRows(v *paged.View, table, name string, value any, visit func(int64) 
 	if c.Class == "integer" || c.Class == "real" {
 		c.Bytes = binary.LittleEndian.AppendUint64(nil, c.Bits)
 	}
-	key := lookupKey(columnKey(table, math.MinInt64, col), sha256.Sum256(c.Bytes))
+	digest := sha256.Sum256(c.Bytes)
+	key := lookupKey(columnKey(table, math.MinInt64, col), digest)
 	attr := int64(slices.Index(storageClasses, c.Class))
 	r, err := v.Seek(key)
 	for err == nil && r.Space == key.Space && r.Owner == key.Owner && r.Seq == key.Seq {
-		if r.Attribute == attr && r.Size == int64(len(c.Bytes)) {
-			m := matchBytes{want: c.Bytes}
-			if err := v.Copy(r.Key, &m); err != nil {
+		if r.Digest == digest && r.Attribute == attr && r.Size == int64(len(c.Bytes)) {
+			equal, err := v.EqualInput(r.Key, c.Bytes)
+			if err != nil {
 				return err
 			}
-			if !m.mismatch && len(m.want) == 0 {
+			if equal {
 				if err := visit(int64(r.Ordinal ^ signBit)); err != nil {
 					return err
 				}

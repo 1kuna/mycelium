@@ -192,13 +192,24 @@ func baselines(in map[string]baseline) map[string]contract.ExtensionBaseline {
 // origin. r6.77 stored it for every keyed submission before resolving the
 // spec, so a consumer's resend of an imported keyed job matches it.
 func LegacyFingerprint(s contract.Spec) string {
-	data, err := json.Marshal(s)
+	data, err := LegacySubmissionJSON(s)
 	if err != nil {
 		return ""
 	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// LegacySubmissionJSON exposes the original field order for streaming
+// a keyed retry whose file dictionary is held outside the typed spec.
+func LegacySubmissionJSON(s contract.Spec) ([]byte, error) {
+	data, err := json.Marshal(s)
+	if err != nil {
+		return nil, err
+	}
 	var r spec // r6.77's layout, field for field
 	if err := json.Unmarshal(data, &r); err != nil {
-		return ""
+		return nil, err
 	}
 	if r.AuthoringOrigin == "command" && len(r.Outputs) > 0 && len(r.Files) == 0 {
 		// r6.77's `myce run --output` sent its output names as the job's one
@@ -206,11 +217,7 @@ func LegacyFingerprint(s contract.Spec) string {
 		r.Files = manifest{runOutputManifest: runOutputs(r.Outputs)}
 	}
 	r.SubmissionKey, r.AuthoringOrigin = "", ""
-	if data, err = json.Marshal(r); err != nil {
-		return ""
-	}
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
+	return json.Marshal(r)
 }
 
 // runOutputManifest is the file r6.77's `myce run --output` attached: the
