@@ -102,7 +102,7 @@ relay. A change in pool membership or relay connections invalidates the pin.
 
 ### Run Codex on the shared model
 
-Install Codex CLI (tested with 0.177.1) and the Python client with
+On macOS or Linux, install Codex CLI (tested with 0.177.1) and the Python client with
 `python -m pip install './clients/python[agent]'` from this checkout.
 From an authorized project's root, start an interactive session:
 
@@ -118,12 +118,12 @@ checks readiness and pins each request. It accepts only `qwen4-35b-a3b`
 at high effort. On 409 retry the turn for a fresh allocation. On 503 back
 off before retrying.
 
-- Codex runs in a fresh home with command networking disabled. Workspace
-  writes and on-request approval are the defaults. Stricter caller and
-  project restrictions apply. The launcher stops if it cannot combine
-  custom filesystem policies safely.
-  It reads project instructions, user instructions, local skills and
-  command rules. It discards session state when you exit.
+- Codex resolves project trust, sandboxing, networking and approvals from
+  your settings and the project, just as in a native session. Check that
+  native Codex can edit the checkout before assigning a batch edit.
+  The launcher copies your settings, instructions and command rules into
+  a temporary Codex home and links your local skills. It discards that
+  home on exit.
 - Use `--mcp NAME` for each authorized, enabled server from your Codex
   configuration. Review that server's access before attaching it.
   Codex supplies live tool descriptions, searches deferred tools and

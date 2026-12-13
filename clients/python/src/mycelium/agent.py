@@ -261,10 +261,12 @@ async def complete(client, payload):
         yield reply
 
 
-def endpoint(client, token):
+def endpoint(client, token, credential):
     async def respond(request):
         if not secrets.compare_digest(request.headers.get("Authorization", ""), "Bearer " + token):
             raise web.HTTPUnauthorized()
+        # Codex has cached its loopback credential. Remove it before any model turn.
+        credential.unlink(missing_ok=True)
         try:
             payload, names = chat_request(await request.json())
             async with complete(client, payload) as reply:
@@ -280,84 +282,18 @@ def endpoint(client, token):
     return respond
 
 
-def permission_layers(source, settings, cwd):
-    yield settings
-    if name := settings.get("profile"):
-        path = source / (name + ".config.toml")
-        if path.is_file():
-            yield tomllib.loads(path.read_text())
-        else:
-            yield settings["profiles"][name]
-    for folder in (cwd, *cwd.parents):
-        path = folder / ".codex" / "config.toml"
-        if path.is_file() and path.parent != source:
-            yield tomllib.loads(path.read_text())
-        if (folder / ".git").exists():
-            break
-
-
-def restrict(profile, layers, denied):
-    """Intersect user and project restrictions with the launcher's workspace ceiling."""
-    approval = None
-    sandbox = ":workspace"
-    untrusted = {}
-    for layer in layers:
-        for path, project in layer.get("projects", {}).items():
-            if project.get("trust_level") == "untrusted":
-                untrusted[path] = project
-        policy = layer.get("approval_policy", "on-request")
-        if policy == "never" or approval == "never":
-            approval = "never"
-        elif isinstance(policy, dict):
-            current = dict(skill_approval=False, request_permissions=False)
-            current.update(policy["granular"])
-            if isinstance(approval, dict):
-                current = {k: v and approval["granular"].get(k, False) for k, v in current.items()}
-            approval = {"granular": current}
-        elif policy != "on-request":
-            raise SystemExit("Cannot safely combine this Codex approval policy.")
-
-        base = layer.get("default_permissions", ":workspace")
-        if base not in (":read-only", ":workspace", ":danger-full-access"):
-            custom = layer.get("permissions", {}).get(base, {})
-            base = custom.get("extends")
-            if base not in (":read-only", ":workspace") or custom.get("filesystem"):
-                raise SystemExit("Cannot safely combine custom Codex filesystem permissions.")
-        if base == ":read-only" or layer.get("sandbox_mode") == "read-only":
-            sandbox = ":read-only"
-        workspace = layer.get("sandbox_workspace_write", {})
-        if workspace.get("exclude_tmpdir_env_var"):
-            denied[":tmpdir"] = "read"
-        if workspace.get("exclude_slash_tmp"):
-            denied[":slash_tmp"] = "read"
-
-    # Pin explicit restrictions above project config. Leave approval unset
-    # otherwise so Codex applies unless-trusted for untrusted projects.
-    name = "local_" + uuid4().hex
-    permissions = dict(extends=sandbox, filesystem=denied, network=dict(enabled=False))
-    profile.update(default_permissions=name, permissions={name: permissions}, projects=untrusted)
-    flags = ["-c", "default_permissions=" + name]
-    if approval is None:
-        return flags
-    profile["approval_policy"] = approval
-    if isinstance(approval, dict):
-        for key, value in approval["granular"].items():
-            flags.extend(["-c", f"approval_policy.granular.{key}={json.dumps(value)}"])
-    else:
-        flags.extend(["-c", "approval_policy=" + approval])
-    return flags
-
-
-def configure(home, source, key, servers, address, cwd=None):
-    """Reuse the caller's instructions and approved MCP definitions in a fresh Codex home."""
+def configure(home, source, servers, address, credential):
+    """Snapshot user settings. Codex alone loads project config and resolves trust."""
     config = source / "config.toml"
     settings = tomllib.loads(config.read_text()) if config.is_file() else {}
+    available = settings.pop("mcp_servers", {})
     selected = {}
     for name in servers:
-        server = settings.get("mcp_servers", {}).get(name)
+        server = available.get(name)
         if not server or not server.get("enabled", True):
             raise SystemExit(f"MCP server absent or disabled in Codex: {name}")
         selected[name] = server
+    settings["mcp_servers"] = selected
     for name in ("AGENTS.md", "AGENTS.override.md"):
         if (source / name).is_file():
             shutil.copyfile(source / name, home / name)
@@ -381,20 +317,23 @@ def configure(home, source, key, servers, address, cwd=None):
                  "Use the available tools and instructions to complete tasks and verify results. "
                  "Check deferred tools before declaring a capability unavailable.")
     catalog.write_text(json.dumps(dict(models=[model])))
+    auth = dict(command="/bin/cat", args=[str(credential)], refresh_interval_ms=0)
     provider = dict(name="Mycelium", base_url=address, wire_api="responses",
-                    env_key="MYCE_SESSION_KEY", request_max_retries=0,
+                    auth=auth, request_max_retries=0,
                     stream_max_retries=0, stream_idle_timeout_ms=1800000)
-    denied = {str(key): "deny", str(home / "config.toml"): "deny"}
-    profile = dict(model_provider="mycelium", model=MODEL, model_catalog_json=str(catalog),
-                   model_reasoning_effort="high", model_providers={"mycelium": provider},
-                   shell_environment_policy=dict(exclude=["MYCE_SESSION_KEY"]),
-                   cli_auth_credentials_store="file", analytics=dict(enabled=False),
-                   check_for_update_on_startup=False, web_search="disabled",
-                   agents=dict(enabled=False), features=dict(view_image=False, image_generation=False),
-                   skills=settings.get("skills", {}), mcp_servers=selected)
-    flags = restrict(profile, permission_layers(source, settings, cwd or Path.cwd()), denied)
-    (home / "config.toml").write_text(tomli_w.dumps(profile))
-    return flags
+    # A fresh provider ID keeps project and profile definitions from redirecting requests.
+    provider_id = "mycelium_" + uuid4().hex
+    settings["model_providers"] = {provider_id: provider}
+    for path in ("sqlite_home", "log_dir"):
+        settings.pop(path, None)
+    (home / "config.toml").write_text(tomli_w.dumps(settings))
+    return [
+        "-c", f'model_provider="{provider_id}"', "-m", MODEL,
+        "-c", f"model_catalog_json={json.dumps(str(catalog))}",
+        "-c", 'model_reasoning_effort="high"',
+        "-c", 'web_search="disabled"', "-c", "agents.enabled=false",
+        "-c", "features.view_image=false", "-c", "features.image_generation=false",
+    ]
 
 
 async def launch(args, home):
@@ -403,24 +342,28 @@ async def launch(args, home):
         raise SystemExit("Supply the gateway HTTPS origin without a path or credentials.")
     key = args.key.resolve(strict=True)
     tls = ssl.create_default_context(cafile=str(args.cert))
-    headers = {"Authorization": "Bearer " + key.read_text().strip()}
+    bearer = key.read_text().strip()
+    headers = {"Authorization": "Bearer " + bearer}
     token = secrets.token_urlsafe()
+    credential = home / "session"
+    credential.write_text(token)
     async with aiohttp.ClientSession(base_url=origin, headers=headers,
                                      connector=aiohttp.TCPConnector(ssl=tls),
                                      timeout=aiohttp.ClientTimeout(total=1800)) as client:
         app = web.Application(client_max_size=16 << 20)
-        app.router.add_post("/v1/responses", endpoint(client, token))
+        app.router.add_post("/v1/responses", endpoint(client, token, credential))
         runner = web.AppRunner(app, access_log=None, handler_cancellation=True)
         await runner.setup()
         try:
             await web.TCPSite(runner, "127.0.0.1", 0).start()
             address = f"http://127.0.0.1:{runner.addresses[0][1]}/v1"
             source = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).resolve()
-            flags = configure(home, source, key, args.mcp, address)
-            env = {key: value for key, value in os.environ.items()
-                   if not key.startswith(("OPENAI_", "CODEX_", "ANTHROPIC_"))}
-            env.update(CODEX_HOME=str(home), MYCE_SESSION_KEY=token)
-            cmd = ["codex", "--no-daemon", "-c", 'model_provider="mycelium"', *flags]
+            flags = configure(home, source, args.mcp, address, credential)
+            env = {name: value for name, value in os.environ.items()
+                   if not name.startswith(("OPENAI_", "CODEX_API_KEY", "CODEX_AUTH_", "ANTHROPIC_"))
+                   and value not in (str(args.key), str(key), bearer)}
+            env["CODEX_HOME"] = str(home)
+            cmd = ["codex", "--no-daemon", *flags]
             if args.batch:
                 cmd.extend(["exec", "--ephemeral", "--json"])
             if args.prompt:

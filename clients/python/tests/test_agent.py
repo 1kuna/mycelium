@@ -4,8 +4,11 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import ssl
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -48,11 +51,17 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         gateway = web.Application()
         gateway.router.add_get("/v1/deployments", ready)
         gateway.router.add_post("/v1/chat/completions", chat)
+        self.gateway = gateway
         client = TestClient(TestServer(gateway))
         await client.start_server()
         self.addAsyncCleanup(client.close)
         app = web.Application()
-        app.router.add_post("/v1/responses", agent.endpoint(client, "session"))
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        credential = self.root / "session"
+        credential.write_text("session")
+        app.router.add_post("/v1/responses", agent.endpoint(client, "session", credential))
         self.provider = TestClient(TestServer(app))
         await self.provider.start_server()
         self.addAsyncCleanup(self.provider.close)
@@ -187,93 +196,93 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             settings = ('[mcp_servers.catalog]\ncommand="catalog"\ndefault_tools_approval_mode="prompt"\n'
                         '[mcp_servers.other]\ncommand="other"\n')
             original.write_text(settings)
-            key = source / "caller.key"
-            agent.configure(home, source, key, ["catalog"], "http://localhost")
+            agent.configure(home, source, ["catalog"], "http://localhost", home / "session")
             config = agent.tomllib.loads((home / "config.toml").read_text())
             self.assertEqual(original.read_text(), settings)
             self.assertEqual(list(config["mcp_servers"]), ["catalog"])
             self.assertEqual(config["mcp_servers"]["catalog"]["default_tools_approval_mode"], "prompt")
-            profile = config["permissions"][config["default_permissions"]]
-            self.assertEqual(profile["filesystem"][str(key)], "deny")
+            self.assertEqual(set(config), {"mcp_servers", "model_providers"})
 
-    def test_stricter_caller_or_project_wins(self):
+    @unittest.skipUnless(shutil.which("codex") and shutil.which("openssl"), "requires Codex CLI and OpenSSL")
+    async def test_batch_matches_native_permissions(self):
+        from aiohttp.test_utils import TestServer
         from mycelium import agent
+        from test_serving import certificates
 
-        with tempfile.TemporaryDirectory() as directory:
-            source = Path(directory)
-            project = source / "repo"
-            (project / ".codex").mkdir(parents=True)
-            strict = ('sandbox_mode="read-only"\napproval_policy="never"\n'
-                      f'[projects."{project}"]\ntrust_level="untrusted"\n')
-            loose = ('sandbox_mode="danger-full-access"\napproval_policy="on-request"\n'
-                     '[sandbox_workspace_write]\nnetwork_access=true\n'
-                     f'[projects."{project}"]\ntrust_level="trusted"\n')
-            for caller, local in ((strict, loose), (loose, strict), (loose, loose), ("", "")):
-                with self.subTest(caller=caller, local=local), tempfile.TemporaryDirectory() as temp:
-                    home = Path(temp)
-                    (source / "config.toml").write_text(caller)
-                    (project / ".codex/config.toml").write_text(local)
-                    flags = agent.configure(home, source, source / "key", [], "http://localhost", project)
-                    config = agent.tomllib.loads((home / "config.toml").read_text())
-                    restricted = strict in (caller, local)
-                    profile = config["permissions"][config["default_permissions"]]
-                    self.assertEqual(profile["extends"], ":read-only" if restricted else ":workspace")
-                    self.assertFalse(profile["network"]["enabled"])
-                    self.assertIn("default_permissions=" + config["default_permissions"], flags)
-                    if restricted:
-                        self.assertEqual(config["approval_policy"], "never")
-                        self.assertIn("approval_policy=never", flags)
-                    else:
-                        self.assertNotIn("approval_policy", config)
-                        self.assertFalse(any(flag.startswith("approval_policy") for flag in flags))
-                    trust = config["projects"].get(str(project), {}).get("trust_level")
-                    self.assertEqual(trust, "untrusted" if restricted else None)
+        def permissions(text):
+            blocks = re.findall(r"<permissions instructions>.*?</permissions instructions>", text, re.S)
+            self.assertEqual(len(blocks), 1)
+            return blocks[0]
 
-    @unittest.skipUnless(shutil.which("codex"), "requires Codex CLI")
-    def test_codex_effective_approval_follows_trust(self):
-        from mycelium import agent
+        def stream(delta, finish):
+            chunk = dict(model=agent.MODEL, choices=[dict(delta=delta, finish_reason=finish)])
+            self.frames.put_nowait(("data: " + json.dumps(chunk) + "\n\ndata: [DONE]\n\n").encode())
+            self.frames.put_nowait(None)
 
-        for trust in ("untrusted", "trusted", None):
-            with self.subTest(trust=trust), tempfile.TemporaryDirectory() as temp:
-                source = Path(temp).resolve()
-                project = source / "repo"
-                (project / ".git").mkdir(parents=True)
+        root = self.root
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(await asyncio.to_thread(certificates, root), root / "localhost.key")
+        server = TestServer(self.gateway)
+        await server.start_server(ssl=tls)
+        self.addAsyncCleanup(server.close)
+        key = root / "caller.key"
+        key.write_text("fixture-caller")
+        launch = [sys.executable, "-m", "mycelium.agent", "--origin", f"https://localhost:{server.port}",
+                  "--cert", root / "root.pem", "--key", key, "--batch", "test"]
+        strict = 'sandbox_mode="read-only"\napproval_policy="never"\n'
+        cases = [
+            ("unset", None, "", ""),
+            ("trusted", "trusted", "", 'model="other"\nmodel_provider="other"\n'),
+            ("untrusted", "untrusted", "", ""),
+            ("strict", "trusted", strict, ""),
+            ("untrusted override", "untrusted", "", strict),
+        ]
+        for case, trust, caller, local in cases:
+            with self.subTest(case=case):
+                home = root / case
+                project = home / "repo"
+                project.mkdir(parents=True)
+                source = home / ".codex"
+                source.mkdir()
                 if trust:
-                    (source / "config.toml").write_text(
-                        f'[projects."{project}"]\ntrust_level="{trust}"\n')
-                home = source / "isolated"
-                home.mkdir()
-                flags = agent.configure(home, source, source / "key", [], "http://localhost", project)
+                    caller += f'[projects."{project}"]\ntrust_level="{trust}"\n'
+                (source / "config.toml").write_text(caller)
+                if local:
+                    (project / ".codex").mkdir()
+                    (project / ".codex/config.toml").write_text(local)
                 env = {k: os.environ[k] for k in ("PATH", "USER", "TMPDIR", "SHELL") if k in os.environ}
-                env.update(HOME=str(source), CODEX_HOME=str(home), MYCE_SESSION_KEY="fixture")
-                prompt = subprocess.check_output(
-                    ["codex", "--no-daemon", *flags, "debug", "prompt-input", "test"],
-                    cwd=project, env=env, text=True, timeout=15)
-                if trust == "untrusted":
-                    self.assertIn("`approval_policy` is `unless-trusted`", prompt)
-                else:
-                    self.assertIn("# Escalation Requests", prompt)
+                env.update(HOME=str(home), CODEX_HOME=str(source), CALLER_KEY_FILE=str(key),
+                           PYTHONPATH=str(Path(agent.__file__).resolve().parents[1]))
 
-    def test_independent_restrictions_and_profile(self):
-        from mycelium import agent
+                async def run(cmd):
+                    result = await asyncio.to_thread(subprocess.run, cmd, cwd=project, env=env, text=True,
+                                                     stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+                    self.assertFalse(key.read_text() in result.stdout + result.stderr)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    return result.stdout
 
-        with tempfile.TemporaryDirectory() as directory:
-            source = Path(directory)
-            project = source / "repo"
-            (project / ".codex").mkdir(parents=True)
-            (source / "config.toml").write_text(
-                'profile="review"\n[profiles.review]\nsandbox_mode="read-only"\n'
-                '[approval_policy.granular]\nrules=false\nsandbox_approval=true\nmcp_elicitations=true\n')
-            (project / ".codex/config.toml").write_text(
-                '[approval_policy.granular]\nrules=true\nsandbox_approval=false\nmcp_elicitations=true\n')
-            home = source / "isolated"
-            home.mkdir()
-            flags = agent.configure(home, source, source / "key", [], "http://localhost", project)
-            config = agent.tomllib.loads((home / "config.toml").read_text())
-            self.assertEqual(config["permissions"][config["default_permissions"]]["extends"], ":read-only")
-            self.assertIn("approval_policy.granular.rules=false", flags)
-            self.assertIn("approval_policy.granular.sandbox_approval=false", flags)
-            self.assertIn("approval_policy.granular.mcp_elicitations=true", flags)
+                await run(["git", "init", "-q"])
+                items = json.loads(await run(["codex", "--no-daemon", "debug", "prompt-input", "test"]))
+                native = permissions("\n".join(part["text"] for item in items if item.get("role") == "developer"
+                                               for part in item.get("content", [])))
+                if case == "trusted":
+                    probe = 'test -z "$MYCE_SESSION_KEY$CALLER_KEY_FILE" && test ! -e "$CODEX_HOME/session"'
+                    function = dict(name="exec_command", arguments=json.dumps(dict(cmd=probe)))
+                    stream(dict(tool_calls=[dict(index=0, id="probe", function=function)]), "tool_calls")
+                stream(dict(content="ok"), "stop")
+                self.calls.clear()
+                events = await run(launch)
+                self.assertIn("turn.completed", events)
+                if case == "trusted":
+                    commands = [event["item"] for event in map(json.loads, events.splitlines())
+                                if event["type"] == "item.completed" and event["item"]["type"] == "command_execution"]
+                    self.assertEqual([c["exit_code"] for c in commands], [0])
+                self.assertEqual(len(self.calls), 2 if case == "trusted" else 1)
+                self.assertFalse(key.read_text() in json.dumps(self.calls))
+                _, payload = self.calls[0]
+                actual = permissions("\n".join(m["content"] for m in payload["messages"] if m["role"] == "system"))
+                self.assertEqual(actual, native)
+                self.assertEqual((source / "config.toml").read_text(), caller)
 
     async def test_fail_closed(self):
         self.assertEqual((await self.provider.post("/v1/responses", json=self.body)).status, 401)
