@@ -875,7 +875,7 @@ func (p *pass) movableBackfill(r *route, f *fence, start time.Time) bool {
 		return false
 	}
 	// Match cause: only legacy sets require a checkpoint for every move.
-	if !jv.Resumable && (!jv.Preemptible || f.head.v.Replica && f.head.v.ReplicaDrain == 0) {
+	if !jv.Resumable && !permitsRestart(f.head.v, jv) {
 		return false
 	}
 	if f.known {

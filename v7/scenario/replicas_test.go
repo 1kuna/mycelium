@@ -339,7 +339,9 @@ func TestReplicaAdmissionUsesLearnedPeak(t *testing.T) {
 func TestReplicaRefusalDiscardsStop(t *testing.T) {
 	f := newFleet(t, xpuHost)
 	m := f.machine("xpu-a")
-	holder := f.submit(xpuJob("holder", "experiment", ""))
+	batch := xpuJob("holder", "experiment", "")
+	batch.Preemptible = true
+	holder := f.submit(batch)
 	f.until("experiment holds one card", m.runsAny(holder.ID))
 	f.step()
 	s := replicaSpec("pool")

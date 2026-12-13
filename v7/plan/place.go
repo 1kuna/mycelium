@@ -619,6 +619,12 @@ func preemptsLower(class string) bool {
 	return class == "production" || class == "interactive"
 }
 
+// Interactive work can restart a batch only with its permission. Legacy
+// engine sets require a checkpoint even when the batch permits a restart.
+func permitsRestart(waiter, batch *contract.JobView) bool {
+	return batch.Preemptible && (!waiter.Replica || waiter.ReplicaDrain > 0)
+}
+
 // cause says whether a running attempt may be stopped for j, and why.
 // Production yields only to production, and interactive yields only to higher
 // rank. Preemptive tiers and reclaimable backfill can make room immediately.
@@ -627,9 +633,7 @@ func (p *pass) cause(j *job, h *holder, onlyOne bool) (contract.StopCause, bool)
 	if h.stopping || h.a == nil || h.job == nil || p.now.Before(j.v.ReplacementUntil) {
 		return "", false
 	}
-	// Permanent sets require a checkpoint even on a replan. On-demand
-	// engines can also reclaim work that explicitly permits a restart.
-	if j.v.Replica && !h.a.Resumable && (j.v.ReplicaDrain == 0 || !h.job.v.Preemptible) {
+	if j.v.Class == "interactive" && !h.a.Resumable && !permitsRestart(j.v, h.job.v) {
 		return "", false
 	}
 	if h.a.Class == "production" && j.v.Class != "production" || p.guarded(h) {
