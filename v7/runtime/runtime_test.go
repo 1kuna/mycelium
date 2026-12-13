@@ -32,6 +32,7 @@ import (
 // as a sidecar HTTP server, and as a worker process that starts an attempt
 // and exits (the restart test).
 func TestMain(m *testing.M) {
+	Version = "monitor-test"
 	RunChild()
 	if len(os.Args) >= 5 && os.Args[len(os.Args)-4] == "monitor-probe" {
 		os.Exit(probeMonitor())
@@ -105,6 +106,26 @@ func probeMonitor() int {
 		fmt.Println("monitor handshake", err)
 		return 1
 	}
+	// The probe runs the same executable as the supervisor. Read the
+	// worker-owned receipt while its PID and birth can still be verified.
+	root := filepath.Dir(os.Args[len(os.Args)-1])
+	raw, err := os.ReadFile(jobMonitorPath(root))
+	if err != nil {
+		fmt.Println(err)
+		return 1
+	}
+	var receipt jobMonitor
+	if err := json.Unmarshal(raw, &receipt); err != nil {
+		fmt.Println(err)
+		return 1
+	}
+	hash, hashErr := supervisorCodeHash()
+	birth, birthErr := birthOf(os.Getpid())
+	if hashErr != nil || birthErr != nil || receipt.PID != os.Getpid() || receipt.Birth != birth ||
+		receipt.SupervisorVersion != "monitor-test" || hash == "" || receipt.SupervisorCodeHash != hash || !receipt.MonitorIsolated {
+		fmt.Println("monitor receipt", receipt, hashErr, birthErr)
+		return 1
+	}
 	fmt.Fprintln(os.Stderr, `{"code":0}`)
 	return 0
 }
@@ -121,6 +142,10 @@ func TestRelativePathUsesMemberDirectory(t *testing.T) {
 }
 
 func TestMonitorInheritance(t *testing.T) {
+	var legacy jobMonitor
+	if err := json.Unmarshal([]byte(`{"PID":123,"Birth":"456"}`), &legacy); err != nil || legacy != (jobMonitor{PID: 123, Birth: "456"}) {
+		t.Fatalf("legacy monitor must be unattested: %+v, %v", legacy, err)
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

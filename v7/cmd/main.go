@@ -37,6 +37,7 @@ var version = "dev"
 
 func main() {
 	cli.Version, dev.Version, install.Version = version, version, version
+	runtime.Version = version
 	if handled, err := platformCommand(os.Args[1:], os.Stdin, os.Stdout); handled {
 		os.Exit(roleExit(os.Stderr, err))
 	}

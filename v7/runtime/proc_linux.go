@@ -3,8 +3,10 @@ package runtime
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -13,6 +15,19 @@ import (
 
 	"golang.org/x/sys/unix"
 )
+
+func supervisorCodeHash() (string, error) {
+	exe, err := os.Open("/proc/self/exe")
+	if err != nil {
+		return "", err
+	}
+	defer exe.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, exe); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", hash.Sum(nil)), nil
+}
 
 // statFields parses /proc/PID/stat after the command name, which may hold
 // spaces and parentheses. Field 3 (state) is index 0.

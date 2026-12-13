@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"encoding/hex"
 	"os"
 	"slices"
 	"strconv"
@@ -10,6 +11,19 @@ import (
 
 	"golang.org/x/sys/unix"
 )
+
+// Ask the kernel for this process's CodeDirectory hash. An upgrade can
+// replace the executable at its installed path while we are running.
+func supervisorCodeHash() (string, error) {
+	const csOpsCDHash = 5
+	var hash [20]byte
+	_, _, errno := syscall.Syscall6(unix.SYS_CSOPS, uintptr(os.Getpid()), csOpsCDHash,
+		uintptr(unsafe.Pointer(&hash[0])), uintptr(len(hash)), 0, 0)
+	if errno != 0 {
+		return "", errno
+	}
+	return hex.EncodeToString(hash[:]), nil
+}
 
 // procTable lists the user's processes from proc_listpids, which walks the
 // kernel's process list itself. The kern.proc.uid sysctl leaves out a
