@@ -161,11 +161,7 @@ func TestPlanCommitsOnlyOnTheStateItRead(t *testing.T) {
 			e.planner.stop(contract.Stop{Ref: r, Cause: contract.StopRank, Save: true, For: ben.ID})
 		}},
 		{"device taken off", func(e *env, rp *rankPlanner, m *midPass) {
-			rp.edit = func(p *contract.Plan) {
-				for i := range p.Starts {
-					p.Starts[i].Devices = []string{"gpu0"}
-				}
-			}
+			rp.device = "gpu0"
 			e.checkin("m1", "s1")
 			m.arm(queuedIdle, startedOn(e, "m1"), func() error {
 				_, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Device: "gpu0", Off: true})

@@ -3101,11 +3101,11 @@ func TestHostMaintenanceStopsAndReportsQuiescence(t *testing.T) {
 }
 
 // rankPlanner is fakePlanner in rank order (tier, then ID), with a hook
-// that runs while a pass plans and one that edits the plan.
+// that runs while a pass plans and an optional required device.
 type rankPlanner struct {
 	inner  *fakePlanner
 	during func(contract.Snapshot)
-	edit   func(*contract.Plan)
+	device string
 	limit  bool // hold jobs whose project is at its policy limit, as the planner does
 }
 
@@ -3131,9 +3131,21 @@ func (p *rankPlanner) Plan(s contract.Snapshot) contract.Plan {
 	slices.SortStableFunc(s.Jobs, func(a, b contract.JobView) int {
 		return cmp.Compare(s.Policy.Tier(a.Project, a.Class), s.Policy.Tier(b.Project, b.Class))
 	})
+	if p.device != "" {
+		// This fixture needs one specific device. Let the first-fit
+		// planner skip machines withholding it in this snapshot.
+		s.Machines = slices.Clone(s.Machines)
+		for i, m := range s.Machines {
+			if reason := m.DevicesOff[p.device]; reason != "" {
+				s.Machines[i].Off = reason
+			}
+		}
+	}
 	out := p.inner.Plan(s)
-	if p.edit != nil {
-		p.edit(&out)
+	if p.device != "" {
+		for i := range out.Starts {
+			out.Starts[i].Devices = []string{p.device}
+		}
 	}
 	return out
 }
