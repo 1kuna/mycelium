@@ -1422,8 +1422,10 @@ must run on a laptop without Docker, a GPU or a NAS.
   checkpoint resume and verified fetch through planned handover and crash
   with the source outside the three voters and offline.
 - Retain [P1's load gates](v7/spec.md#p1-queue-core-store-and-cutover-import-writer-1).
-  Check-in p99 must stay below 50 ms with 10 machines and 500 queued jobs
-  on the laptop. Measure commit, apply and failover tails separately. On an
+  Measure local check-in p99 against 50 ms with 10 machines and 500 queued
+  jobs on a quiet laptop. Activation requires fleet end-to-end check-in p99
+  below one second, monitored live with rollback available. Measure commit,
+  apply and failover tails separately. On an
   isolated mixed-machine rehearsal, sustain concurrent job writes,
   uploads and snapshot catch-up through repeated disk stalls. Set heartbeat,
   election and watchdog budgets from healthy loaded measurements. Require

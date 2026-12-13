@@ -21,19 +21,42 @@ func capacityKeys(p contract.Plan) map[missKey]bool {
 	return keys
 }
 
+// A capacity transition often applies to a whole run of queued jobs.
+// Keep one indexed timestamp per row and preserve the original job order.
+// Older single-job records decode with an empty continuation.
+type capacityRow struct {
+	contract.CapacityMiss
+	MoreJobs []string `json:"more_jobs,omitempty"`
+}
+
 // A live block is read from the current plan. Record its first and last
 // observations so a long-lived block stays counted after it clears.
 func recordCapacityChanges(w *txn, previous, current contract.Plan) {
 	old, next := capacityKeys(previous), capacityKeys(current)
-	for _, k := range orderedMisses(old) {
-		if !next[k] {
-			w.recordCapacity(contract.CapacityMiss{At: previous.At, Machine: k.machine, Job: k.job, Cause: k.cause, Project: k.project})
+	w.recordBlocks(previous.At, old, next)
+	w.recordBlocks(current.At, next, old)
+}
+
+func (w *txn) recordBlocks(at time.Time, blocks, unchanged map[missKey]bool) {
+	var row capacityRow
+	count := 0
+	for _, k := range orderedMisses(blocks) {
+		if unchanged[k] {
+			continue
 		}
+		if count > 0 && (count == 512 || row.Machine != k.machine || row.Project != k.project || row.Cause != k.cause) {
+			w.addCapacity(row)
+			count = 0
+		}
+		if count == 0 {
+			row = capacityRow{CapacityMiss: contract.CapacityMiss{At: at, Machine: k.machine, Job: k.job, Cause: k.cause, Project: k.project}}
+		} else {
+			row.MoreJobs = append(row.MoreJobs, k.job)
+		}
+		count++
 	}
-	for _, k := range orderedMisses(next) {
-		if !old[k] {
-			w.recordCapacity(contract.CapacityMiss{At: current.At, Machine: k.machine, Job: k.job, Cause: k.cause, Project: k.project})
-		}
+	if count > 0 {
+		w.addCapacity(row)
 	}
 }
 
@@ -110,11 +133,18 @@ func appendCapacity(tx *store.Tx, miss contract.CapacityMiss) error {
 }
 
 func (w *txn) recordCapacity(miss contract.CapacityMiss) {
+	w.addCapacity(capacityRow{CapacityMiss: miss})
+}
+
+func (w *txn) addCapacity(miss capacityRow) {
 	if w.custody != nil {
 		w.custody.Misses = append(w.custody.Misses, miss)
 		return
 	}
-	w.extra = append(w.extra, func(tx *store.Tx) error { return appendCapacity(tx, miss) })
+	w.extra = append(w.extra, func(tx *store.Tx) error {
+		_, err := tx.Append(store.CapacityMisses, miss, miss.At.UnixNano())
+		return err
+	})
 }
 
 // RecordStoreRefusal records a request rejected before it had a job ID.
@@ -135,11 +165,15 @@ func (q queueView) capacityHistory(from, through time.Time) ([]contract.Capacity
 	var out []contract.CapacityMiss
 	err := q.read(func(tx *store.Tx) error {
 		return tx.Scan(store.CapacityMisses, "at >= ? AND at <= ?", []any{from.UnixNano(), through.UnixNano()}, func(_ string, data []byte) error {
-			var miss contract.CapacityMiss
+			var miss capacityRow
 			if err := json.Unmarshal(data, &miss); err != nil {
 				return err
 			}
-			out = append(out, miss)
+			out = append(out, miss.CapacityMiss)
+			for _, id := range miss.MoreJobs {
+				miss.Job = id
+				out = append(out, miss.CapacityMiss)
+			}
 			return nil
 		})
 	})
