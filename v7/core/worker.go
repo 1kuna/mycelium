@@ -1122,13 +1122,18 @@ func (q *Queue) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 func (q *Queue) Sleep(ctx context.Context, n contract.SleepNotice) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	return q.local().sleep(n)
+}
+
+func (q decision) sleep(n contract.SleepNotice) error {
 	m := q.machines[n.Machine]
 	if m == nil || m.rec.Session != n.Session {
 		return contract.ErrStale
 	}
-	err := q.tx(func(w *txn) error {
+	err := q.change(func(w *txn) error {
 		w.reportFence = n.Machine
-		for id, a := range q.attempts {
+		for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
+			a := q.attempts[id]
 			if a.Machine == n.Machine && a.Session == n.Session && a.Executable() {
 				a = w.attempt(id)
 				if a.Unsent {

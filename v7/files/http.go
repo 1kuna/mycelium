@@ -2,7 +2,6 @@ package files
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -259,22 +258,10 @@ func uploadReadFailure(w http.ResponseWriter, err error) {
 
 // declared reads Upload-Length and the sha256 entry of Upload-Metadata.
 func declared(r *http.Request) (contract.FileRef, bool) {
-	size, err := strconv.ParseInt(r.Header.Get("Upload-Length"), 10, 64)
-	if err != nil || r.Header.Get("Upload-Defer-Length") != "" || r.Header.Get("Upload-Concat") != "" {
+	if r.Header.Get("Upload-Defer-Length") != "" || r.Header.Get("Upload-Concat") != "" {
 		return contract.FileRef{}, false
 	}
-	ref := contract.FileRef{SizeBytes: size}
-	for _, pair := range strings.Split(r.Header.Get("Upload-Metadata"), ",") {
-		key, encoded, _ := strings.Cut(strings.TrimSpace(pair), " ")
-		if key == "sha256" {
-			value, err := base64.StdEncoding.DecodeString(encoded)
-			if err != nil {
-				return contract.FileRef{}, false
-			}
-			ref.SHA256 = string(value)
-		}
-	}
-	return ref, validRef(ref)
+	return contract.DeclaredUpload(r.Header.Get("Upload-Metadata"), r.Header.Get("Upload-Length"))
 }
 
 // create opens a session. Bytes already stored need no session; the client

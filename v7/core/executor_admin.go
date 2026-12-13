@@ -68,6 +68,7 @@ type adminCommand struct {
 	event                command.Event
 	custodyBase          *custodyBase
 	planning             *planExecution
+	held                 map[string]bool
 }
 
 func streamedBody(op command.Op) bool {
@@ -106,6 +107,86 @@ func decodeAdminV1(ctx context.Context, in command.Input, raw []byte, spool *io.
 	var method string
 	var canonical any
 	switch in.Op {
+	case command.SetRelease, command.Invite, command.Redeem, command.ReconcileRelease:
+		if in.Op == command.ReconcileRelease {
+			if in.Event != (command.Event{Op: in.Op}) {
+				return nil, command.ErrFormat
+			}
+		} else if len(body) > 1<<20 || !json.Valid(body) {
+			return nil, command.ErrFormat
+		}
+		a.value = json.RawMessage(body)
+		method, canonical = "install", []any{in.Op, sha256.Sum256(body)}
+	case command.UploadMetadata, command.AppendUpload, command.RenewBlob, command.RenewResume, command.ProjectWheel, command.Preflight, command.UploadProgress, command.MoveFile, command.RestoreUpload:
+		third := string(raw[in.Lengths[0]+in.Lengths[1] : in.Lengths[0]+in.Lengths[1]+in.Lengths[2]])
+		return decodeFileInput(a, first, second, third, body)
+	case command.Tick, command.MigrateCustody:
+		if in.Event != (command.Event{Op: in.Op}) {
+			return nil, command.ErrFormat
+		}
+		method, canonical = "startup-or-tick", in.Event
+	case command.HealthPass:
+		if in.Event != (command.Event{Op: in.Op}) {
+			return nil, command.ErrFormat
+		}
+		method, canonical = "health-pass", in.Event
+	case command.HealthResult:
+		r := in.Event
+		if r.Ordinal == 0 || r.Revision == 0 || r.Attempt == 0 || r.Phase > 1 || r.Cutoff != 0 || r.Digest != [32]byte{} {
+			return nil, command.ErrFormat
+		}
+		method, canonical = "health-result", r
+	case command.IssueEpoch, command.RetireEpoch, command.PruneReceipts, command.Prune:
+		want := command.Event{Op: in.Op}
+		if in.Op == command.IssueEpoch || in.Op == command.Prune {
+			want.Cutoff = in.Event.Cutoff
+		}
+		if in.Op == command.Prune {
+			want.Phase = in.Event.Phase
+		}
+		if in.Event != want || want.Phase > 3 {
+			return nil, command.ErrFormat
+		}
+		method, canonical = "maintenance", in.Event
+	case command.CondemnFiles:
+		if in.Event != (command.Event{Op: in.Op, Cutoff: in.Event.Cutoff}) || in.Event.Cutoff == 0 {
+			return nil, command.ErrFormat
+		}
+		method, canonical = "condemn", in.Event
+	case command.FinishFileSweep:
+		r := in.Event
+		if r.Revision == 0 || r.Ordinal == 0 || r.Phase > 1 || r.Attempt != 0 || r.Cutoff != 0 || r.Phase == 1 && (r.Success != 0 || r.Digest != [32]byte{}) {
+			return nil, command.ErrFormat
+		}
+		method, canonical = "unlink", r
+	case command.FileStored, command.FileReused:
+		var ref contract.FileRef
+		if err := decode(&ref); err != nil || !ref.Valid() {
+			return nil, command.ErrFormat
+		}
+		method, canonical, a.value = "file", []any{in.Op, ref}, ref
+	case command.RecordStoreRefusal:
+		miss := contract.CapacityMiss{Machine: first, Cause: contract.CapacityDisk, Refusal: second, Remedy: string(raw[in.Lengths[0]+in.Lengths[1] : in.Lengths[0]+in.Lengths[1]+in.Lengths[2]]), Bytes: in.RefusedBytes}
+		method, canonical, a.value = "store-refusal", miss, miss
+	case command.Leave:
+		r := leaveRequest{Machine: first}
+		if err := decode(&r); err != nil || first == "" {
+			return nil, command.ErrFormat
+		}
+		method, canonical, a.value = "leave", []any{first, r.Now}, r
+	case command.SetHostOff:
+		var r contract.HostOff
+		if err := decode(&r); err != nil || first == "" || r.Machine != "" && r.Machine != first {
+			return nil, command.ErrFormat
+		}
+		r.Machine = first
+		method, canonical, a.value = "host-off", r, r
+	case command.Sleep:
+		var r contract.SleepNotice
+		if err := decode(&r); err != nil || r.Machine == "" || r.Session == "" {
+			return nil, command.ErrFormat
+		}
+		method, canonical, a.value = "sleep", r, r
 	case command.Plan:
 		if in.Event != (command.Event{Op: command.Plan}) || in.Epoch != 0 {
 			return nil, command.ErrFormat
@@ -512,13 +593,55 @@ func (a *adminCommand) write(t *store.PagedTx, c *paged.Cursor, table string, va
 
 func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f command.Facts) (bool, error) {
 	switch a.op {
+	case command.SetRelease, command.Invite, command.Redeem, command.ReconcileRelease:
+		if a.value == nil {
+			return true, nil
+		}
+		return a.write(t, c, store.Settings, a.value)
+	case command.UploadMetadata, command.AppendUpload, command.RenewBlob, command.RenewResume, command.ProjectWheel, command.Preflight, command.UploadProgress, command.MoveFile, command.RestoreUpload:
+		return a.applyFile(t, f)
+	case command.Tick:
+		return a.tick(t, c, f)
+	case command.MigrateCustody:
+		return a.migrateCustody(t, c)
+	case command.HealthPass:
+		return a.healthPass(t, c)
+	case command.HealthResult:
+		return a.healthResult(t, f)
+	case command.IssueEpoch, command.RetireEpoch, command.PruneReceipts:
+		return a.epoch(t, c, f)
+	case command.Prune:
+		return a.prune(t, c)
+	case command.CondemnFiles:
+		return a.condemn(t, c, f)
+	case command.FinishFileSweep:
+		return a.finishSweep(t, c)
+	case command.RecordStoreRefusal:
+		m := a.value.(contract.CapacityMiss)
+		m.At = time.Unix(0, f.Clock).UTC()
+		return true, appendPaged(t, store.CapacityMisses, m, m.At.UnixNano())
+	case command.FileStored, command.FileReused:
+		ref := a.value.(contract.FileRef)
+		if a.op == command.FileStored {
+			if err := replaceGeneration(t.Batch(), ref.SHA256, f.Sequence+1); err != nil {
+				return false, err
+			}
+		} else {
+			generation, err := currentGeneration(v, ref.SHA256)
+			if err != nil || generation != f.Generation || generation == removedGeneration {
+				return false, errors.Join(err, command.ErrConflict)
+			}
+			a.result = json.RawMessage("true")
+		}
+		s := jobStep{req: a, v: v, tx: t, f: f, now: time.Unix(0, f.Clock).UTC()}
+		return true, s.see(ref)
 	case command.WorkerInventory:
 		version := a.value.(contract.WorkerVersion)
 		key := workerKey(workerEvidence, version.Digest)
 		return t.Batch().Import(c, key, a.upload, a.uploadDigest)
 	case command.AppendLogs:
 		return a.appendLogs(v, t, c, f)
-	case command.Checkin, command.Complete, command.PublishCheckpoint, command.LoseMachine:
+	case command.Leave, command.SetHostOff, command.Sleep, command.Checkin, command.Complete, command.PublishCheckpoint, command.LoseMachine:
 		return a.custody(v, t, c, f)
 	case command.Plan:
 		return a.planning.apply(t, c, f)
@@ -609,6 +732,11 @@ func (a *adminCommand) register(v *paged.View, t *store.PagedTx, c *paged.Cursor
 		c.Ordinal++
 		if ref.SHA256 == "" {
 			return false, nil
+		}
+		if f.Executor >= command.WriterExecutor {
+			if err := checkFileFence(v, ref.SHA256); err != nil {
+				return false, err
+			}
 		}
 		var file store.File
 		found, err := pagedRow(v, store.Files, ref.SHA256, &file)

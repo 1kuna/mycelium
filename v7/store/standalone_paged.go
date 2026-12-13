@@ -236,6 +236,21 @@ func (t *PagedTx) Delete(table, id string) error {
 }
 
 func (t *PagedTx) remove(table string, row int64, id any) error {
+	if err := t.dropRow(table, row); err != nil {
+		return err
+	}
+	return t.fail(t.change(table, row, id, "delete"))
+}
+
+// PruneRow removes history without appending a change about that history.
+func (t *PagedTx) PruneRow(table string, row int64) error {
+	if table != "changes" && table != CapacityMisses && table != Logs && table != Observations {
+		return t.fail(paged.ErrBase)
+	}
+	return t.dropRow(table, row)
+}
+
+func (t *PagedTx) dropRow(table string, row int64) error {
 	for col := range sourceColumns(table) {
 		key := columnKey(table, row, col)
 		if indexed(table, col) {
@@ -251,7 +266,7 @@ func (t *PagedTx) remove(table string, row int64, id any) error {
 			return t.fail(err)
 		}
 	}
-	return t.fail(t.change(table, row, id, "delete"))
+	return nil
 }
 
 func (t *PagedTx) scalar(table string, row int64, col int, value any) error {

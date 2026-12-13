@@ -109,13 +109,28 @@ func newIdentity(path string) ([]byte, error) {
 	return data, writeFile(path, data, 0o600)
 }
 
-// invite is the stored form of a one-use ticket: only its digest is kept.
-type invite struct {
+// InviteRecord is the stored form of a one-use ticket: only its digest is kept.
+type InviteRecord struct {
 	Expires time.Time `json:"expires"`
 	Used    bool      `json:"used"`
 }
 
-func inviteKey(ticket string) string {
+func NewInvite(seconds int, now time.Time) (InviteRecord, bool) {
+	if seconds <= 0 || seconds > 3600 {
+		return InviteRecord{}, false
+	}
+	return InviteRecord{Expires: now.Add(time.Duration(seconds) * time.Second)}, true
+}
+
+func (i *InviteRecord) Consume(now time.Time) bool {
+	if i.Used || now.After(i.Expires) {
+		return false
+	}
+	i.Used = true
+	return true
+}
+
+func InviteKey(ticket string) string {
 	sum := sha256.Sum256([]byte(ticket))
 	return "invite/" + hex.EncodeToString(sum[:])
 }
@@ -147,14 +162,14 @@ func Handlers(q contract.Queue, pin, token string, self *Self) (join, fleet http
 			apiError(w, 500, "request_failed", "the queue has no joining identity")
 			return
 		}
-		ttl := time.Duration(req.ExpiresSeconds) * time.Second
-		if ttl <= 0 || ttl > time.Hour {
+		record, valid := NewInvite(req.ExpiresSeconds, time.Now())
+		if !valid {
 			apiError(w, 400, contract.CodeRequestInvalid, "expires must be positive and at most one hour")
 			return
 		}
 		ticket := rand.Text()
-		value, _ := json.Marshal(invite{Expires: time.Now().Add(ttl)})
-		if err := q.SetSetting(r.Context(), inviteKey(ticket), value); err != nil {
+		value, _ := json.Marshal(record)
+		if err := q.SetSetting(r.Context(), InviteKey(ticket), value); err != nil {
 			apiError(w, 500, "request_failed", "invite not stored")
 			return
 		}
@@ -180,19 +195,18 @@ func Handlers(q contract.Queue, pin, token string, self *Self) (join, fleet http
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		var inv invite
-		raw, err := q.Setting(r.Context(), inviteKey(req.Ticket))
+		var inv InviteRecord
+		raw, err := q.Setting(r.Context(), InviteKey(req.Ticket))
 		if err != nil {
 			apiError(w, 500, "request_failed", "invite lookup failed")
 			return
 		}
-		if len(raw) == 0 || json.Unmarshal(raw, &inv) != nil || inv.Used || time.Now().After(inv.Expires) {
+		if len(raw) == 0 || json.Unmarshal(raw, &inv) != nil || !inv.Consume(time.Now()) {
 			apiError(w, 403, "invite_invalid", "this invite is unknown, used or expired; run myce invite for a new line")
 			return
 		}
-		inv.Used = true
 		used, _ := json.Marshal(inv)
-		if err := q.SetSetting(r.Context(), inviteKey(req.Ticket), used); err != nil {
+		if err := q.SetSetting(r.Context(), InviteKey(req.Ticket), used); err != nil {
 			apiError(w, 500, "request_failed", "invite not consumed")
 			return
 		}

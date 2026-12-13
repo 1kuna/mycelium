@@ -132,7 +132,7 @@ func maxTime(a, b, c time.Time) time.Time {
 // For priority moves the worker owns escalation, since only it knows when
 // it sent SIGTERM. XPU attempts are cooperative.
 func (q *Queue) tickStops(w *txn) {
-	for id := range q.attempts {
+	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
 		a := w.attemptOr(id)
 		s := a.Stop
 		if s == nil || s.Kill || priorityStop(s.Cause) || !a.Executable() || a.Target.Platform == "xpu" {
@@ -148,7 +148,7 @@ func (q *Queue) tickStops(w *txn) {
 }
 
 func (q *Queue) tickJobs(w *txn) {
-	for id := range q.jobs {
+	for _, id := range slices.Sorted(maps.Keys(q.jobs)) {
 		j := w.jobOr(id)
 		switch {
 		case j == nil || j.CancelledAt != nil:
@@ -307,7 +307,7 @@ func pruneLogs(db pruningStore, cutoff int64) error {
 			_, err := db.Write(func(tx *store.Tx) error {
 				emptied = 0
 				for left := int64(pruneBatch); emptied < len(next) && left > 0; {
-					n, err := tx.Exec(store.Logs, "n IN (SELECT n FROM logs WHERE job = ? LIMIT ?)", next[emptied].Job, left)
+					n, err := tx.Exec(store.Logs, "n IN (SELECT n FROM logs WHERE job = ? ORDER BY n LIMIT ?)", next[emptied].Job, left)
 					if err != nil {
 						return err
 					}
