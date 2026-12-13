@@ -136,11 +136,7 @@ func (v *trialVoter) serve(ctx context.Context, method string, body io.Reader) (
 		if err := dec.Decode(&r); err != nil {
 			return nil, err
 		}
-		reply, err := l.Checkin(ctx, r)
-		if err != nil {
-			return nil, err
-		}
-		return reply, l.Tick(ctx)
+		return l.Checkin(ctx, r)
 	case "complete":
 		var r contract.AttemptResult
 		if err := dec.Decode(&r); err != nil {
@@ -211,6 +207,26 @@ func TestVoterProcess(t *testing.T) {
 		}
 	})
 	server := &http.Server{Handler: http.StripPrefix("/"+boot.ID.Cluster, mux)}
+	// As in QueueNode.Run, schedule independently. A worker gives its
+	// heartbeat one period, not a check-in plus expiry and planning commits.
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(busyPeriod):
+			}
+			leader, err := v.current(ctx)
+			if err == nil {
+				err = leader.Tick(ctx)
+			}
+			if err != nil && !errors.Is(err, shared.ErrUnavailable) {
+				t.Errorf("scheduler: %v", err)
+				server.Close()
+				return
+			}
+		}
+	}()
 	go func() {
 		ticker := time.NewTicker(75 * time.Millisecond)
 		defer ticker.Stop()
@@ -426,9 +442,9 @@ func startTrialWorker(t *testing.T, c *trialCluster) *trialWorker {
 func TestVoterFailover(t *testing.T) {
 	for offset, role := range []string{"leader", "first-follower", "second-follower"} {
 		t.Run(role, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 70*time.Second)
-			defer cancel()
+			setup := time.Now()
 			c := startTrial(t)
+			t.Logf("provision and launch voters: %v", time.Since(setup))
 			ledger := filepath.Join(t.TempDir(), "starts")
 			gate := ledger + ".gate"
 			if err := syscall.Mkfifo(gate, 0600); err != nil {
@@ -439,6 +455,10 @@ func TestVoterFailover(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { release.Close() })
+			// Serial backups and provisioning use the package deadline.
+			// Budget the workload from its first request.
+			ctx, cancel := context.WithTimeout(t.Context(), 70*time.Second)
+			defer cancel()
 			var serving int
 			submit := func(key string) contract.Job {
 				t.Helper()
