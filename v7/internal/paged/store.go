@@ -201,10 +201,13 @@ func openStore(dir string, cluster [16]byte, limits Limits, seal *Root) (*Store,
 	}
 	// All reads and writes are short statements on one private connection.
 	// Long scans resume by index, so checkpoints can recycle the WAL.
+	// Allow a normal worker round to reuse the same WAL across its durable
+	// steps. Leave half the disk reserve for the transaction crossing the
+	// checkpoint threshold, including its frame headers.
 	pages := (limits.DiskBytes - walReserve - 2*limits.SnapshotBytes) / 4096
 	dsn := url.URL{Scheme: "file", Path: path, RawQuery: fmt.Sprintf("mode=rwc&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"+
-		"&_pragma=cache_size(-8192)&_pragma=mmap_size(0)&_pragma=wal_autocheckpoint(256)"+
-		"&_pragma=journal_size_limit(4194304)&_pragma=max_page_count(%d)", pages)}
+		"&_pragma=cache_size(-8192)&_pragma=mmap_size(0)&_pragma=wal_autocheckpoint(1024)"+
+		"&_pragma=journal_size_limit(8388608)&_pragma=max_page_count(%d)", pages)}
 	before, err := os.Lstat(filepath.Join(abs, "projection.db"))
 	if err == nil {
 		if err := checkRole(abs, dsn, before, seal); err != nil {
