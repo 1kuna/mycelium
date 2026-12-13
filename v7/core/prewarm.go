@@ -184,26 +184,25 @@ func releasePreparations(c contract.Checkin, reply *contract.CheckinReply, live 
 	}
 }
 
-// offerPreparation binds a receipt to the plan's selected jobs before the
-// worker sees the recipe. A lost reply is sent again with the same ID.
-func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, custodyIncomplete bool, reply *contract.CheckinReply) {
+// selectedPreparation checks live demand and worker eligibility before
+// replaying first offers. Resource admission follows in grant order.
+func (q *Queue) selectedPreparation(w *txn, m *store.Machine, c contract.Checkin, custodyIncomplete bool, reply *contract.CheckinReply) (string, []string) {
 	r := q.plan.Prewarm[m.ID]
 	if !m.Inventory.RetainsData(m.InteractiveReserveGB) || r == nil || !c.Prewarm || custodyIncomplete || m.Leaving || m.Off != "" ||
 		slices.Contains(c.Ready, r.Key) || r.PublicPackages && !c.PublicEnvironments {
-		return
+		return "", nil
 	}
 	state := c.Environments[r.Key]
 	if state.RetryAt != nil && w.now.Before(*state.RetryAt) {
-		return
+		return "", nil
 	}
-	p := m.Preparation
 	active := contract.OtherPreparation(c.Environments, r.Key)
 	if state.State == contract.EnvironmentBuilding {
 		reply.PrepareKey = r.Key
-		return
+		return r.Key, nil
 	}
-	if c.Sample.AtDiskFloor() || !q.preparationRoom(w, m, c) {
-		return
+	if c.Sample.AtDiskFloor() {
+		return "", nil
 	}
 	mv := contract.MachineView{Inventory: m.Inventory, PublicEnvironments: c.PublicEnvironments}
 	var jobs []string
@@ -224,20 +223,35 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 		}
 	}
 	if len(jobs) == 0 {
-		return
+		return "", nil
 	}
 	if active != "" {
 		if slices.ContainsFunc(jobs, func(id string) bool {
 			return w.jobOr(id).Spec.Class == "production"
 		}) && q.neededKeys(false)[active] != "production" {
-			// Yield only. Keep the previous receipt until its builder exits.
-			reply.PrepareKey = r.Key
+			return r.Key, jobs
 		}
-		return
+		return "", nil
 	}
 	if c.Sample.FreeCPUs < 1 || c.BuildCleanup || c.BuildRAM > 0 {
+		return "", nil
+	}
+	return r.Key, jobs
+}
+
+// offerPreparation binds a receipt to the plan's selected jobs before the
+// worker sees the recipe. A lost reply is sent again with the same ID.
+func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, jobs []string, reply *contract.CheckinReply) {
+	if len(jobs) == 0 || !q.preparationRoom(w, m, c) {
 		return
 	}
+	r := q.plan.Prewarm[m.ID]
+	if contract.OtherPreparation(c.Environments, r.Key) != "" {
+		// Yield only. Keep the previous receipt until its builder exits.
+		reply.PrepareKey = r.Key
+		return
+	}
+	p := m.Preparation
 	// Queue-first upgrades still offer unchanged recipes to older workers.
 	// Their failure reports do not identify a request or distinguish resource
 	// waits, so only receipt-capable workers can debit the retry budget.

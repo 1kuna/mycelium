@@ -823,6 +823,7 @@ const (
 )
 
 type Start struct {
+	AfterPrewarm  string `json:",omitempty"` // recipe selected before this start on the same machine
 	Job           string
 	Machine       string
 	Variant       int

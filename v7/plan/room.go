@@ -38,6 +38,7 @@ type machine struct {
 
 	setupFree       int
 	preparationHeld bool
+	preparationKey  string
 	overdueStops    bool
 }
 
@@ -391,6 +392,12 @@ func (m *machine) slack(name string, g gone) int64 {
 				s += h.commit[name]
 			}
 		}
+	}
+	// The worker sizes its builder from residual RAM. Preserve its strict
+	// positive-slack condition for later placements. Explicit BuildRAM
+	// was already charged in accountMemory.
+	if name == "ram" && m.preparationKey != "" && m.v.BuildRAM == 0 && s > 0 {
+		s--
 	}
 	return s
 }

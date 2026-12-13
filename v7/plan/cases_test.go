@@ -140,6 +140,17 @@ func TestSetupPermitsIncludeOffersAndPrewarm(t *testing.T) {
 	if p.Prewarm[m.ID] == nil || len(p.Starts) != 1 {
 		t.Fatalf("default should allow prewarm and one start: %+v", p)
 	}
+	m.Sample.Pools[0].FreeBytes = gb
+	p = planChecked(t, snapshot([]contract.MachineView{m}, jobs...))
+	if p.Prewarm[m.ID] == nil || len(p.Starts) != 0 {
+		t.Fatalf("last GiB taken from production builder: %+v", p)
+	}
+	peer := node("peer", 8, 8)
+	p = planChecked(t, snapshot([]contract.MachineView{m, peer}, jobs...))
+	if p.Prewarm[m.ID] == nil || len(p.Starts) != 2 || p.Starts[0].Machine != peer.ID || p.Starts[1].Machine != peer.ID {
+		t.Fatalf("peer capacity lost beside preparation: %+v", p)
+	}
+	m.Sample.Pools[0].FreeBytes = 64 * gb
 	m.SetupPermits = 1
 	offered := cpuJob("offered", 1, 1)
 	run(&m, &offered, t0)

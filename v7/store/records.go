@@ -131,8 +131,9 @@ type Attempt struct {
 	Devices       []string                         `json:"devices,omitempty"`
 	Whole         bool                             `json:"whole_devices,omitempty"` // holds its devices whole (contract.SharesDevice)
 	Unsent        bool                             `json:"unsent,omitempty"`        // first start directive has never been sent
-	GrantOrder    int                              `json:"grant_order,omitempty"`   // rank order among grants from one plan
-	Backfill      bool                             `json:"backfill,omitempty"`      // admitted as movable backfill behind a fence
+	AfterPrewarm  string                           `json:"after_prewarm,omitempty"`
+	GrantOrder    int                              `json:"grant_order,omitempty"` // rank order among grants from one plan
+	Backfill      bool                             `json:"backfill,omitempty"`    // admitted as movable backfill behind a fence
 	Cores         float64                          `json:"cores"`
 	Expected      map[string]uint64                `json:"expected,omitempty"`
 	MemorySources map[string]contract.MemorySource `json:"memory_sources,omitempty"`
