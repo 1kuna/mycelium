@@ -874,7 +874,16 @@ func TestUnsharedParentPlacement(t *testing.T) {
 	cold := cardJob("cold", "cuda", 1, 2, 8, 12)
 	cold.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "image"}
 	s := snapshot([]contract.MachineView{ordinary, gpu}, active, cold, cpuJob("fits", 2, 8), cpuJob("larger", 4, 12), cpuJob("waiting", 8, 48))
-	data, err := json.Marshal(planChecked(t, s))
+	p := planChecked(t, s)
+	// Check the new delivery ordering metadata separately from the
+	// historical placement bytes.
+	for i, st := range p.Starts {
+		if (st.Machine == gpu.ID) != (st.AfterPrewarm == "image") {
+			t.Fatalf("wrong recipe order for %s: %q", st.Job, st.AfterPrewarm)
+		}
+		p.Starts[i].AfterPrewarm = ""
+	}
+	data, err := json.Marshal(p)
 	if err != nil {
 		t.Fatal(err)
 	}
