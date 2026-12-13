@@ -203,6 +203,19 @@ saved identity when the custody ledger survives. For upgrades, use
 from the new machine. The app joins Off and keeps the worker Off at login.
 Use `myce status --json` to see the personal machine's state.
 
+**Personal Windows app.** Install the x64 MSI from [GitHub Releases](https://github.com/1kuna/mycelium/releases)
+on Windows 11 with WSL2 and the GPU driver already available. The installer
+upgrades earlier Windows MSI releases and removes the retired r6 Host Bridge
+for the installing user. Open Mycelium from Start, paste a fresh code from
+`myce invite --app`. The **Storage drive** list shows each fixed NTFS drive's
+capacity and available space. Mycelium suggests the drive with the most free
+space. Keep it or select another drive, then click **Join fleet**. Mycelium puts
+the worker data and its dedicated WSL2 disk on the chosen drive. It joins
+**Off** and runs qualification checks. Click
+**Turn On** to lend compute. Generate the code when the Windows user is ready
+to paste it and deliver it privately. Use `--queue HTTPS_JOINING_ORIGIN` if the
+Windows machine needs a different reachable HTTPS joining address.
+
 **Option B: without a signed release.** Copy a `myce` binary for the new
 machine and the fleet credential file (`~/.config/myce/fleet.env`, mode
 `0600`) to it by private means such as `scp`. Build the binary on that machine,

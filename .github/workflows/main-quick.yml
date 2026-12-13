@@ -163,10 +163,15 @@ jobs:
         run: |
           $msi = "$env:RUNNER_TEMP/Mycelium-Windows-amd64.msi"
           $previous = "$env:RUNNER_TEMP/qualification-previous.msi"
-          ./scripts/build-personal-windows.ps1 -Version windows-msi-fixture -InstallerVersion 0.0.1 -Output $previous
+          $previousVersion = 'windows-personal-226fad852'
+          $url = "https://github.com/1kuna/mycelium/releases/download/$previousVersion/Mycelium-Windows-amd64.msi"
+          Invoke-WebRequest -Uri $url -OutFile $previous
+          if ((Get-FileHash $previous).Hash -ne '6403fa94d29cb36a230dc8a65a953099178572acf7061554ca05c2f088f60c36') {
+            throw 'The previous released MSI checksum does not match'
+          }
           $version = "windows-personal-$(git rev-parse --short=9 HEAD)"
-          ./scripts/build-personal-windows.ps1 -Version $version -InstallerVersion 0.1.0 -Output $msi
-          ./scripts/test-personal-windows.ps1 -Msi $msi -PreviousMsi $previous -Version $version
+          ./scripts/build-personal-windows.ps1 -Version $version -InstallerVersion 0.1.1 -Output $msi
+          ./scripts/test-personal-windows.ps1 -Msi $msi -PreviousMsi $previous -PreviousVersion $previousVersion -Version $version
       - name: Retain the tested installer for a Windows release
         if: matrix.check == 'msi' && github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
