@@ -268,19 +268,34 @@ func (q decision) replay(a *admission) (*store.Job, error) {
 	case j == nil:
 		// Cancelled before submission: the key binds to a cancelled job.
 		err = q.change(func(w *txn) error {
-			now := w.now
-			j = &store.Job{ID: newID(), Spec: contract.Spec{Project: sub.Project, SubmissionKey: sub.Key}, State: contract.StateCancelled,
-				Queued: now, CancelledAt: sub.CancelledAt, FinishedAt: tptr(now), Reason: "cancelled before submission"}
+			j = bindCancelled(sub, newID(), fp, w.now)
 			w.create(j)
-			sub.Job, sub.Fingerprint = j.ID, fp
 			w.extra = append(w.extra, func(tx *store.Tx) error { return tx.PutSubmission(sub) })
 			return nil
 		})
-	case sub.CancelledAt == nil && sub.Legacy != "" && q.cfg.LegacyFingerprint(spec) != sub.Legacy,
-		sub.CancelledAt == nil && sub.Legacy == "" && sub.Fingerprint != fp:
-		return nil, apiErr(409, contract.CodeSubmissionConflict, "submission key is already bound to a different job spec")
+	default:
+		var legacy string
+		if sub.CancelledAt == nil && sub.Legacy != "" {
+			legacy = q.cfg.LegacyFingerprint(spec)
+		}
+		if err := checkRetry(sub, fp, legacy); err != nil {
+			return nil, err
+		}
 	}
 	return j, err
+}
+
+func checkRetry(sub *store.Submission, fp, legacy string) error {
+	if sub.CancelledAt == nil && (sub.Legacy != "" && sub.Legacy != legacy || sub.Legacy == "" && sub.Fingerprint != fp) {
+		return apiErr(409, contract.CodeSubmissionConflict, "submission key is already bound to a different job spec")
+	}
+	return nil
+}
+
+func bindCancelled(sub *store.Submission, id, fp string, now time.Time) *store.Job {
+	sub.Job, sub.Fingerprint = id, fp
+	return &store.Job{ID: id, Spec: contract.Spec{Project: sub.Project, SubmissionKey: sub.Key}, State: contract.StateCancelled,
+		Queued: now, CancelledAt: sub.CancelledAt, FinishedAt: tptr(now), Reason: "cancelled before submission"}
 }
 
 // submission resolves a key and its exact job in one snapshot. Only an
@@ -405,61 +420,56 @@ func reupload(field string) error {
 // prepareJobs freezes each piece's execution identity before taking q.mu.
 func prepareJobs(spec contract.Spec, fp, notify string) []*store.Job {
 	sib := siblingRecipe(spec)
-	j := &store.Job{ID: newID(), Spec: spec, WorkRecipe: sib, MemoryRecipe: memoryRecipe(spec), Fingerprint: fp, Notify: notify}
+	j := submissionJob(spec, fp, notify, func(int) string { return newID() })
+	j.WorkRecipe, j.MemoryRecipe = sib, memoryRecipe(spec)
 	jobs := []*store.Job{j}
-	if spec.FanOut != nil {
-		for _, p := range spec.FanOut.Pieces {
-			c := spec
-			c.FanOut, c.SubmissionKey, c.AuthoringOrigin = nil, "", "fan_out_child"
-			switch {
-			case spec.ExtensionDigest != "":
-				c.Args = append(slices.Clone(spec.Args), p.Args...)
-			case spec.Execution != nil:
-				execution := *spec.Execution
-				execution.Main.Command = append(slices.Clone(execution.Main.Command), p.Args...)
-				c.Execution = &execution
-			default:
-				c.Run.Command = append(slices.Clone(spec.Run.Command), p.Args...)
-			}
-			c.Files = pieceFiles(spec.Files, p.Key)
-			child := &store.Job{ID: newID(), Spec: c, WorkRecipe: sib, MemoryRecipe: memoryRecipe(c), Parent: j.ID, Piece: p.Key}
-			jobs = append(jobs, child)
-			j.Children = append(j.Children, child.ID)
-		}
+	for i := range j.Children {
+		child := submissionPiece(spec, j.ID, j.Children[i], i)
+		child.Spec.Files = pieceFiles(spec.Files, child.Piece)
+		child.WorkRecipe, child.MemoryRecipe = sib, memoryRecipe(child.Spec)
+		jobs = append(jobs, child)
 	}
 	return jobs
+}
+
+// The ID source and manifest storage differ. The job graph and execution
+// overrides are identical, including the declared order of the children.
+func submissionJob(spec contract.Spec, fp, notify string, id func(int) string) *store.Job {
+	j := &store.Job{ID: id(0), Spec: spec, Fingerprint: fp, Notify: notify}
+	if spec.FanOut != nil {
+		for i := range spec.FanOut.Pieces {
+			j.Children = append(j.Children, id(i+1))
+		}
+	}
+	return j
+}
+
+func submissionPiece(spec contract.Spec, parent, id string, i int) *store.Job {
+	p := spec.FanOut.Pieces[i]
+	return &store.Job{ID: id, Spec: pieceSpec(spec, p), Parent: parent, Piece: p.Key}
 }
 
 // createJobs records all prepared jobs together before resolving dependencies.
 func (q *Queue) createJobs(w *txn, jobs []*store.Job) *store.Job {
 	for _, j := range jobs {
-		j.State, j.Queued, j.WaitingSince = contract.StateQueued, w.now, w.now
+		q.initialize(w, j)
 		w.create(j)
 	}
 	parent := jobs[0]
 	w.see = append(w.see, refs(stored(parent.Spec))...)
-	q.ready(w, parent)
+	if parent.Spec.After != nil {
+		w.walk(jobTask{ID: parent.ID, Op: resolveDependency})
+	}
 	return parent
 }
 
-// ready resolves a new job's producer edge, or starts its start window. A
-// fan-out's pieces share its edge, which is decided once, for the whole
-// fan-out, after every piece exists.
-func (q *Queue) ready(w *txn, j *store.Job) {
-	if j.Spec.After == nil {
-		for _, id := range j.Children {
-			q.markReady(w, w.job(id))
-		}
-		if len(j.Children) == 0 {
-			q.markReady(w, j)
-		}
-		return
+func (q *Queue) initialize(w *txn, j *store.Job) {
+	j.State, j.Queued, j.WaitingSince = contract.StateQueued, w.now, w.now
+	if j.Spec.After != nil {
+		j.Dependency = &contract.DependencyState{State: "blocked"}
+	} else if len(j.Children) == 0 {
+		q.markReady(w, j)
 	}
-	j.Dependency = &contract.DependencyState{State: "blocked"}
-	for _, id := range j.Children {
-		w.job(id).Dependency = &contract.DependencyState{State: "blocked"}
-	}
-	q.resolve(w, j.ID)
 }
 
 // markReady starts a production job's start window: paused and `after:`
@@ -488,15 +498,15 @@ func (q *Queue) startBy(j *store.Job, now time.Time) *time.Time {
 	}
 	if build := j.StartBuildWait; build != nil {
 		m := q.machines[build.Machine]
-		if m == nil || m.rec.Preparation == nil || m.rec.Preparation.ID != build.Receipt {
+		if m == nil {
 			return j.StartBy
 		}
-		p := m.rec.Preparation
-		if until := p.ProgressUntil; until.Before(now) {
-			now = until
+		until := j.BuildProgress(m.rec.Preparation)
+		if until == nil {
+			return j.StartBy
 		}
-		if until, ok := j.BuildPauseDeadlines[p.Key]; ok && until.Before(now) {
-			now = until
+		if until.Before(now) {
+			now = *until
 		}
 	}
 	return tptr(j.StartBy.Add(max(0, now.Sub(*j.StartWait))))
@@ -521,13 +531,32 @@ func capacityWait(code string) bool {
 	return false
 }
 
+func pieceSpec(spec contract.Spec, p contract.FanOutPiece) contract.Spec {
+	c := spec
+	c.FanOut, c.SubmissionKey, c.AuthoringOrigin = nil, "", "fan_out_child"
+	switch {
+	case spec.ExtensionDigest != "":
+		c.Args = append(slices.Clone(spec.Args), p.Args...)
+	case spec.Execution != nil:
+		execution := *spec.Execution
+		execution.Main.Command = append(slices.Clone(execution.Main.Command), p.Args...)
+		c.Execution = &execution
+	default:
+		c.Run.Command = append(slices.Clone(spec.Run.Command), p.Args...)
+	}
+
+	return c
+}
+
 func pieceFiles(files contract.FileManifest, key string) contract.FileManifest {
 	out := contract.FileManifest{}
 	for name, ref := range files {
 		if rest, ok := strings.CutPrefix(name, piecePrefix+key+"/"); ok {
 			out[rest] = ref
 		} else if !strings.HasPrefix(name, piecePrefix) {
-			out[name] = ref
+			if _, overridden := out[name]; !overridden {
+				out[name] = ref
+			}
 		}
 	}
 	return out
@@ -570,15 +599,22 @@ func (q *Queue) checkProducer(w *txn, s contract.Spec) error {
 	}
 	for _, dest := range slices.Sorted(maps.Keys(a.Outputs)) {
 		source := a.Outputs[dest]
-		name := source
-		if p.Spec.FanOut != nil && a.Piece == "" {
-			_, name, _ = strings.Cut(source, "/")
-		}
-		if _, ok := p.Spec.Outputs[name]; !ok {
-			findings = append(findings, fieldErr(contract.CodeRequestInvalid, "after", fmt.Sprintf("after output %q is not declared by the producer", source)))
+		if _, ok := p.Spec.Outputs[declaredOutput(p, a, source)]; !ok {
+			findings = append(findings, undeclaredOutput(source))
 		}
 	}
 	return contract.ValidationErrors(findings...)
+}
+
+func declaredOutput(producer *store.Job, a *contract.PieceDependency, source string) string {
+	if producer.Spec.FanOut != nil && a.Piece == "" {
+		_, source, _ = strings.Cut(source, "/")
+	}
+	return source
+}
+
+func undeclaredOutput(source string) error {
+	return fieldErr(contract.CodeRequestInvalid, "after", fmt.Sprintf("after output %q is not declared by the producer", source))
 }
 
 // ---- validation ------------------------------------------------------------

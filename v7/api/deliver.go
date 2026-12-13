@@ -22,7 +22,6 @@ import (
 const (
 	healthSetting = "api.health.deliveries"
 	retryBase     = 5 * time.Second
-	retryMax      = time.Hour
 	hookTimeout   = 30 * time.Second
 )
 
@@ -337,15 +336,7 @@ func (d *deliverer) start(ctx context.Context, hook webhook, url, digest string)
 		if url != "" {
 			failure = d.dest.post(context.WithoutCancel(ctx), url, hook.payload)
 		}
-		rec := contract.WebhookOutcome{Delivered: true}
-		if failure != "" {
-			n := 1
-			if digest == hook.outcome.Receiver {
-				n = max(0, hook.outcome.Failures) + 1
-			}
-			at := d.clock.Now().Add(min(retryBase<<min(n-1, 10), retryMax))
-			rec = contract.WebhookOutcome{Failures: n, Error: failure, Receiver: digest, RetryAt: &at}
-		}
+		rec := hook.outcome.AfterPost(d.clock.Now(), digest, failure)
 		d.mu.Lock()
 		d.finished = append(d.finished, postedWebhook{hook: hook, outcome: rec})
 		d.mu.Unlock()

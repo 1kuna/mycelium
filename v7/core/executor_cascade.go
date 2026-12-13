@@ -1,0 +1,939 @@
+package core
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"maps"
+	"slices"
+	"strconv"
+	"strings"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/internal/command"
+	"mycelium/v7/internal/paged"
+	"mycelium/v7/store"
+)
+
+// Reference the producer's immutable row ordinal. Job IDs are
+// byte-checked by PagedData before selecting a private index.
+func (s *jobStep) jobKey(owner uint64, id string) (paged.Key, error) {
+	row, err := store.PagedData(s.v, store.Jobs, id)
+	return paged.Key{Space: paged.Work, Owner: owner, Seq: row.Seq}, err
+}
+
+func (s *jobStep) push(t jobTask) error {
+	s.Head++
+	return putJSON(s.tx.Batch(), paged.Key{Space: paged.Work, Owner: frontier, Seq: s.Head}, t)
+}
+
+func (s *jobStep) jobView(id string) (*store.Job, error) {
+	if id == "" {
+		return nil, nil
+	}
+	j, err := loadControl(s.v, id)
+	if err != nil {
+		return nil, err
+	}
+	return &j.Job, nil
+}
+
+// Job IDs are the hex encodings of eight bytes. Complementing that
+// number walks the index in reverse ID order, ready to push on the stack.
+func (s *jobStep) indexID(key paged.Key, id string) error {
+	n, err := strconv.ParseUint(id, 16, 64)
+	if err != nil || len(id) != 16 {
+		return paged.ErrCorrupt
+	}
+	key.Ordinal = ^n
+	return putJSON(s.tx.Batch(), key, id)
+}
+
+func (s *jobStep) nextCandidate(t *jobTask, j *store.Job) (*store.Job, error) {
+	producer := j.ID
+	if j.Parent != "" {
+		producer = j.Parent
+	}
+	key, err := s.jobKey(edges, producer)
+	if err != nil {
+		return nil, err
+	}
+	key.Ordinal = t.Offset
+	r, err := s.v.Seek(key)
+	if err == io.EOF || err == nil && (r.Space != key.Space || r.Owner != key.Owner || r.Seq != key.Seq) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var id string
+	if err := readJSON(s.v, r.Key, &id); err != nil {
+		return nil, err
+	}
+	t.Offset = r.Ordinal + 1
+	t.Last = t.Offset == 0
+	return s.jobView(id)
+}
+
+func (s *jobStep) dequeue() error {
+	if s.Head == 0 {
+		s.Phase = jobFlush
+		return nil
+	}
+	var t jobTask
+	key := paged.Key{Space: paged.Work, Owner: frontier, Seq: s.Head}
+	if err := readJSON(s.v, key, &t); err != nil {
+		return err
+	}
+	s.Head--
+	if err := t.advance(s); err != nil {
+		return err
+	}
+	for _, next := range s.pending {
+		if err := s.push(next); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// A family fold is updated when a live piece settles. The backing rows
+// for reports are read only once, when the final failure is known.
+type familyState struct {
+	Ran, Held    bool
+	Live, Failed uint16
+}
+
+func (s *jobStep) family(id string) (familyState, paged.Key, error) {
+	key, err := s.jobKey(familyStatus, id)
+	var f familyState
+	if err == nil {
+		err = readJSON(s.v, key, &f)
+		if errors.Is(err, paged.ErrMissing) {
+			err = nil
+		}
+	}
+	return f, key, err
+}
+
+func (s *jobStep) countPiece(j *store.Job, before jobVersion) error {
+	if j.Parent == "" || before.State != "" && before.State.Terminal() == j.State.Terminal() {
+		return nil
+	}
+	f, key, err := s.family(j.Parent)
+	if err != nil {
+		return err
+	}
+	f.Ran = f.Ran || j.Attempt != 0
+	if before.State != "" && !before.State.Terminal() {
+		f.Live--
+	}
+	if !j.State.Terminal() {
+		f.Live++
+	} else if j.State != contract.StateSucceeded {
+		f.Failed++
+	}
+	return putJSON(s.tx.Batch(), key, f)
+}
+
+func (s *jobStep) index() error {
+	row, more, err := store.NextRow(s.v, store.Jobs, s.After)
+	if err != nil {
+		return err
+	}
+	if !more {
+		s.Phase = jobRoots
+		s.After = paged.Key{}
+		if s.req.op == command.ResolveOpened {
+			return nil
+		}
+		if s.Selected == "" {
+			return apiErr(404, contract.CodeJobUnknown, "job is unknown")
+		}
+		if s.Ambiguous && s.Selected != s.req.key {
+			return apiErr(409, contract.CodeJobAmbiguous, "job ID prefix is ambiguous; use a longer ID")
+		}
+		s.Phase = jobAttempts
+		if r, ok := s.req.value.(contract.PauseJobRequest); ok && r.Project != "" {
+			s.Phase = jobPauseProject
+		}
+		return s.push(jobTask{ID: s.Selected, Op: controlRoot})
+	}
+	var id bytes.Buffer
+	if err := store.CopyColumn(s.v, store.Jobs, row, "id", &id); err != nil {
+		return err
+	}
+	s.After = store.AfterRow(store.Jobs, row)
+	if prefix := s.req.key; prefix != "" && strings.HasPrefix(id.String(), prefix) {
+		if s.Selected != "" {
+			s.Ambiguous = true
+		}
+		if s.Selected == "" || id.String() == prefix {
+			s.SelectedRow = row
+		}
+	}
+	if s.req.op == command.Pause || s.req.op == command.Resume {
+		return nil
+	}
+	j, err := loadControl(s.v, id.String())
+	if err != nil {
+		return err
+	}
+	if err := s.countPiece(&j.Job, jobVersion{}); err != nil {
+		return err
+	}
+	if j.State.Terminal() || j.Spec.After == nil {
+		return nil
+	}
+	if s.req.op == command.ResolveOpened && waitingForDependency(&j.Job) {
+		if err := s.indexID(paged.Key{Space: paged.Work, Owner: resolveRoots, Seq: 1}, j.ID); err != nil {
+			return err
+		}
+	}
+	key, err := s.jobKey(edges, j.Spec.After.Job)
+	if errors.Is(err, paged.ErrMissing) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return s.indexID(key, j.ID)
+}
+
+func (s *jobStep) roots() error {
+	if s.After == (paged.Key{}) {
+		s.After = paged.Key{Space: paged.Work, Owner: resolveRoots}
+	}
+	r, err := s.v.Next(s.After)
+	if err == io.EOF || err == nil && (r.Space != paged.Work || r.Owner != resolveRoots) {
+		s.After, s.Phase = paged.Key{}, jobAttempts
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	s.After = r.Key
+	var id string
+	if err := readJSON(s.v, r.Key, &id); err != nil {
+		return err
+	}
+	return s.push(jobTask{ID: id, Op: resolveDependency})
+}
+
+type grantCursor struct {
+	Current, Held paged.Key
+}
+
+func (s *jobStep) grants(id string) (grantCursor, paged.Key, error) {
+	key, err := s.jobKey(grantStatus, id)
+	var g grantCursor
+	if err == nil {
+		err = readJSON(s.v, key, &g)
+		if errors.Is(err, paged.ErrMissing) {
+			err = nil
+		}
+	}
+	return g, key, err
+}
+
+// Build a private index of the active grants, one compact record at a
+// time. A job that has retried for years costs only its current custody.
+func (s *jobStep) indexAttempt() error {
+	after, data, err := store.NextLiveAttempt(s.v, s.After)
+	if err == io.EOF {
+		s.After = paged.Key{}
+		s.Phase = jobDequeue
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	s.After = after
+	if data == (paged.Key{}) {
+		return nil
+	}
+	var a store.PagedAttempt
+	if err := readJSON(s.v, data, &a); err != nil {
+		return err
+	}
+	if !a.Live() {
+		return paged.ErrCorrupt
+	}
+	key, err := s.jobKey(activeAttempt, a.Ref.Job)
+	if err != nil {
+		return err
+	}
+	key.Ordinal = grantOrder(a.Ref.Attempt)
+	if err := s.tx.Batch().Link(key, 0, data); err != nil {
+		return err
+	}
+	j, err := loadControl(s.v, a.Ref.Job)
+	if err != nil {
+		return err
+	}
+	g, status, err := s.grants(j.ID)
+	if err != nil {
+		return err
+	}
+	if !a.Unsent || g.Held == (paged.Key{}) {
+		g.Held = key
+	}
+	if a.Ref.Attempt == j.Attempt {
+		g.Current = key
+	}
+	if err := putJSON(s.tx.Batch(), status, g); err != nil {
+		return err
+	}
+	if a.Unsent || j.Parent == "" {
+		return nil
+	}
+	f, key, err := s.family(j.Parent)
+	if err != nil {
+		return err
+	}
+	f.Held = true
+	return putJSON(s.tx.Batch(), key, f)
+}
+
+// Before settling a direct cancellation, renew every holder on the
+// piece. A migrated piece has an independent checkpoint and manifest.
+func (s *jobStep) beginRenew(j *pagedJob) error {
+	if j.Attempt != 0 {
+		k, err := s.jobKey(activeAttempt, j.ID)
+		if err != nil {
+			return err
+		}
+		s.KeptAfter = k
+	}
+	if j.SpecRef == 0 && j.DependencyRef == 0 && s.KeptAfter == (paged.Key{}) {
+		return nil
+	}
+	s.ResumePhase, s.Phase = s.Phase, jobRenew
+	s.DependencyRef = j.DependencyRef
+	s.PieceNumber = j.PieceNumber
+	s.After = paged.Key{Space: paged.Manifest, Owner: j.SpecRef}
+	return nil
+}
+
+func (s *jobStep) renew() error {
+	if s.After.Space == paged.Work {
+		r, err := s.v.Next(s.KeptAfter)
+		if err == io.EOF || err == nil && (r.Space != paged.Work || r.Owner != activeAttempt || r.Seq != s.KeptAfter.Seq) {
+			s.KeptAfter, s.After, s.Phase = paged.Key{}, paged.Key{}, s.ResumePhase
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var a store.PagedAttempt
+		if err := readJSON(s.v, r.Key, &a); err != nil {
+			return err
+		}
+		s.KeptAfter = r.Key
+		s.After = paged.Key{Space: paged.Attempt, Owner: a.KeptRef}
+		return nil
+	}
+	r, err := s.v.Next(s.After)
+	if err == io.EOF || err == nil && (r.Space != s.After.Space || r.Owner != s.After.Owner || r.Space == paged.Attempt && r.Seq != 0) {
+		if s.After.Space == paged.Manifest && s.After.Owner >= 1<<63 {
+			s.After = paged.Key{Space: paged.Output, Owner: s.After.Owner}
+		} else if s.After.Space != paged.Dependency && s.After.Space != paged.Attempt && s.DependencyRef != 0 {
+			s.After = paged.Key{Space: paged.Dependency, Owner: s.DependencyRef}
+		} else if s.KeptAfter != (paged.Key{}) {
+			s.After = s.KeptAfter
+		} else {
+			s.Phase = s.ResumePhase
+			s.After = paged.Key{}
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if s.After.Space == paged.Manifest && s.PieceNumber != 0 {
+		if r.Seq != 0 && r.Seq != s.PieceNumber && r.Seq != 257 {
+			s.After = r.Key
+			return nil
+		}
+		if r.Seq == 0 {
+			shadow := paged.Key{Space: paged.Shadow, Owner: r.Owner, Seq: s.PieceNumber, Ordinal: r.Ordinal}
+			found, err := s.v.Seek(shadow)
+			if err != nil && err != io.EOF {
+				return err
+			}
+			if found.Key == shadow {
+				s.After = r.Key
+				return nil
+			}
+		}
+	}
+	// Even one migrated path can exceed a page. Only its ref is
+	// needed for retention. Advance the key after verifying the value.
+	var file store.ManifestFile
+	if _, done, err := s.v.ReadMetadata(r.Key, &s.c.Scan, "Name", &file); err != nil || !done {
+		return err
+	}
+	s.After = r.Key
+	return s.see(file.Ref)
+}
+
+// The visited index owns one private copy and one place in first-touch
+// order. Revisits update that copy, including a note from a prior frame.
+type jobEdit struct {
+	ID       string
+	Before   jobVersion
+	Note     string
+	PauseRef uint64
+}
+
+func (s *jobStep) save(j pagedJob, before jobVersion, note string) error {
+	if err := s.countPiece(&j.Job, before); err != nil {
+		return err
+	}
+	row, err := s.tx.StageJob((*store.PagedJob)(&j))
+	if err != nil {
+		return err
+	}
+	key := paged.Key{Space: paged.Work, Owner: visited, Seq: uint64(row)}
+	var edit jobEdit
+	if err := readJSON(s.v, key, &edit); errors.Is(err, paged.ErrMissing) {
+		edit.ID, edit.Before = j.ID, before
+		s.Tail++
+		if err := putJSON(s.tx.Batch(), paged.Key{Space: paged.Work, Owner: dirtyJobs, Seq: s.Tail}, row); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+	if note != "" {
+		edit.Note = note
+	}
+	if j.Pause != nil && j.PauseRevision != before.PauseRevision {
+		if j.Pause.Parent != "" {
+			p, err := loadControl(s.v, j.Pause.Parent)
+			if err != nil {
+				return err
+			}
+			edit.PauseRef = p.PauseRef
+		}
+		if s.req.pause != nil {
+			edit.PauseRef = s.f.Sequence + 1
+		}
+	}
+	return putJSON(s.tx.Batch(), key, edit)
+}
+
+func (s *jobStep) flush() error {
+	if s.Flushed == s.Tail {
+		s.Phase = jobUsage
+		s.After = paged.Key{Space: paged.Work, Owner: dirtyUsage}
+		return nil
+	}
+	s.Flushed++
+	var n int64
+	if err := readJSON(s.v, paged.Key{Space: paged.Work, Owner: dirtyJobs, Seq: s.Flushed}, &n); err != nil {
+		return err
+	}
+	var edit jobEdit
+	if err := readJSON(s.v, paged.Key{Space: paged.Work, Owner: visited, Seq: uint64(n)}, &edit); err != nil {
+		return err
+	}
+	j, err := loadControl(s.v, edit.ID)
+	if err != nil {
+		return err
+	}
+	var current *store.Attempt
+	if j.Attempt != 0 {
+		g, _, err := s.grants(j.ID)
+		if err != nil {
+			return err
+		}
+		if g.Current != (paged.Key{}) {
+			if err := readJSON(s.v, g.Current, &s.grant); err != nil {
+				return err
+			}
+			current = &s.grant.Attempt
+		}
+	}
+	if err := s.persist(*j, edit.Before, edit.Note, current, edit.PauseRef); err != nil {
+		return err
+	}
+	if !j.State.Terminal() || edit.Before.State.Terminal() {
+		return nil
+	}
+	if j.FamilyRef != 0 {
+		s.Phase, s.Child = jobReport, 0
+	}
+	// New pieces share a manifest with the parent. A direct piece
+	// transition must renew just the effective overlay.
+	if !isSubmission(s.req.op) && (j.Parent == "" || j.ID == s.Selected || j.SpecRef >= 1<<63) {
+		return s.beginRenew(j)
+	}
+	return nil
+}
+
+func (s *jobStep) report() error {
+	var n int64
+	if err := readJSON(s.v, paged.Key{Space: paged.Work, Owner: dirtyJobs, Seq: s.Flushed}, &n); err != nil {
+		return err
+	}
+	var p pagedJob
+	if err := readJSON(s.v, store.Column(store.Jobs, n, "data"), &p); err != nil {
+		return err
+	}
+	if s.Child >= uint64(len(p.Children)) {
+		s.Phase, s.Child = jobFlush, 0
+		return nil
+	}
+	id := p.Children[s.Child]
+	s.Child++
+	child, err := loadControl(s.v, id)
+	if err != nil || child.State == contract.StateSucceeded {
+		return err
+	}
+	key, err := store.PagedData(s.v, store.Jobs, id)
+	if err != nil {
+		return err
+	}
+	if child.SpecRef >= 1<<63 {
+		projection := paged.Key{Space: paged.JobSpec, Owner: child.SpecRef, Seq: 1}
+		if r, err := s.v.Seek(projection); err != nil && err != io.EOF {
+			return err
+		} else if r.Key == projection {
+			key = projection
+		}
+	}
+	return s.tx.Batch().Link(paged.Key{Space: paged.Family, Owner: p.FamilyRef, Ordinal: s.Child}, 0, key)
+}
+
+func (s *jobStep) flushUsage() error {
+	r, err := s.v.Next(s.After)
+	if err == io.EOF || err == nil && (r.Space != paged.Work || r.Owner != dirtyUsage) {
+		s.After = paged.Key{}
+		s.Phase = jobReply
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	s.After = r.Key
+	return s.tx.RecordUsage(int64(r.Seq))
+}
+
+func (s *jobStep) controlReply() error {
+	s.Phase = jobFinish
+	switch s.req.op {
+	case command.ResolveOpened:
+		return nil
+	case command.Submit, command.SubmitNotify, command.QueueReplicas:
+		s.Phase = jobManifest
+		return nil
+	case command.Pause, command.Resume:
+		return s.reply(s.Selected)
+	}
+	j, err := loadControl(s.v, s.Selected)
+	if err != nil {
+		return err
+	}
+	f, _, err := s.family(j.ID)
+	if err != nil {
+		return err
+	}
+	g, _, err := s.grants(j.ID)
+	if err != nil {
+		return err
+	}
+	s.ReplyProject = j.ProjectRef
+	release := releaseStatus(f.Held || g.Held != (paged.Key{}), f.Ran || j.Attempt != 0 || j.PiecesRan)
+	return s.reply(cancellationAck(&j.Job, release))
+}
+
+// The detached transaction records its child frames for the same walk.
+// Only compact projections enter this queue.
+func (s *jobStep) local(j *store.Job) *Queue {
+	return &Queue{cfg: Config{FileRetention: DefaultFileRetention}, clock: contract.NewFakeClock(s.now), jobs: map[string]*store.Job{j.ID: j}, attempts: map[string]*store.Attempt{}, machines: map[string]*machine{}, usage: map[string]store.Use{}}
+}
+
+func (s *jobStep) stage(q *Queue, fn func(*txn) error) (*txn, error) {
+	return q.stage(func(w *txn) error {
+		w.frontier = &s.pending
+		return fn(w)
+	})
+}
+
+func (s *jobStep) resolve(j *pagedJob, validate bool) (string, error) {
+	a := j.Spec.After
+	if !waitingForDependency(&j.Job) {
+		return "", nil
+	}
+	producer, err := loadControl(s.v, a.Job)
+	if err != nil && !errors.Is(err, paged.ErrMissing) {
+		return "", err
+	}
+	rows := map[string]*store.Job{}
+	source := producer
+	if producer != nil {
+		if validate && producer.ProjectRef != 0 && s.ProjectMatched {
+			producer.Spec.Project = s.req.value.(*submissionInput).spec.Project
+		}
+		rows[a.Job] = &producer.Job
+		if a.Piece != "" && producer.Spec.FanOut != nil {
+			source = nil
+			n := pieceNumber(producer.Spec.FanOut, a.Piece)
+			if n > 0 && n <= uint64(len(producer.Children)) {
+				source, err = loadControl(s.v, producer.Children[n-1])
+				if err != nil {
+					return "", err
+				}
+				rows[source.ID] = &source.Job
+			}
+		}
+	}
+	indexed := producer != nil && (j.SpecRef != 0 || producer.SpecRef != 0 || source != nil && (source.SpecRef != 0 || source.State == contract.StateSucceeded))
+	if indexed {
+		if !s.Selection.Active {
+			s.Selection = selection{Active: true}
+			s.DependencyRef = s.f.Sequence + 1
+			if !validate {
+				k, err := store.PagedData(s.v, store.Jobs, j.ID)
+				if err != nil {
+					return "", err
+				}
+				s.DependencyRef = k.Seq
+			}
+		}
+		done, err := s.selectNext(j, producer, source, validate)
+		if err != nil || !done {
+			return "", err
+		}
+		// Values have already been selected. Let the shared transition
+		// decide waiting, cancellation, expiry and missing-result errors.
+		edge := *a
+		edge.Outputs = nil
+		j.Spec.After = &edge
+		defer func() { j.Spec.After = a }()
+	}
+	var missing *paged.Key
+	q := s.local(&j.Job)
+	w, err := s.stage(q, func(w *txn) error {
+		w.rows = rows
+		if validate {
+			spec := j.Spec
+			spec.Project = s.req.value.(*submissionInput).spec.Project
+			if err := q.checkProducer(w, spec); err != nil {
+				return err
+			}
+		}
+		if indexed && s.Selection.Missing != 0 {
+			name := ""
+			if j.SpecRef != 0 {
+				missing = &paged.Key{Space: paged.Source, Owner: j.SpecRef, Ordinal: s.Selection.Missing}
+			} else {
+				name = a.Outputs[slices.Sorted(maps.Keys(a.Outputs))[s.Selection.Missing-1]]
+			}
+			j.Spec.After.Outputs = map[string]string{"": name}
+		}
+		w.visit(jobTask{ID: j.ID, Op: resolveDependency})
+		return nil
+	})
+	s.Selection = selection{}
+	if err != nil || w == nil {
+		return "", err
+	}
+	j.Job = *w.jobs[j.ID]
+	if missing != nil && j.Reason == missingOutput {
+		j.Missing = missing
+	}
+	if indexed && dependencyReady(&j.Job) {
+		j.DependencyRef = s.DependencyRef
+	}
+	return w.notes[j.ID], nil
+}
+
+// Reopening a seed starts a new contact history. A registered machine
+// has the same initial allowance as Queue.Open. Keep the exact inventory
+// by reference for observations instead of decoding it during a stop.
+func (s *jobStep) grantContext(q *Queue, a store.PagedAttempt) {
+	if a.MachineRow != 0 && q.machines[a.Machine] == nil {
+		q.machines[a.Machine] = &machine{}
+	}
+	a.Attempt.DeviceCount = a.DeviceCount
+	q.attempts[store.AttemptID(a.Ref)] = &a.Attempt
+	s.grant = a
+}
+
+func (s *jobStep) transition(task jobTask) error {
+	row, err := loadControl(s.v, task.ID)
+	if err != nil {
+		return err
+	}
+	j := &row.Job
+	before := versionOf(j)
+	if task.Op == stopGrant {
+		return s.stopGrant(task, row)
+	}
+	q := s.local(j)
+	if row.BuildUntil != nil && j.StartBuildWait != nil {
+		q.machines[j.StartBuildWait.Machine] = &machine{rec: store.Machine{Preparation: &store.Preparation{ID: j.StartBuildWait.Receipt, ProgressUntil: *row.BuildUntil}}}
+	}
+	var parent *pagedJob
+	if j.Parent != "" {
+		parent, err = loadControl(s.v, j.Parent)
+		if err != nil {
+			return err
+		}
+		if !parent.State.Terminal() {
+			q.jobs[j.Parent] = &parent.Job
+		}
+	}
+	if task.Op == resolveDependency && (parent == nil || !sharesEdge(&parent.Job)) {
+		note, err := s.resolve(row, isSubmission(s.req.op))
+		if err != nil {
+			return err
+		}
+		if s.Selection.Active {
+			return s.push(task)
+		}
+		if note == "" {
+			return nil
+		}
+		if row.DependencyRef != 0 && dependencyReady(j) {
+			s.startAttach(row.DependencyRef)
+		}
+		return s.save(*row, before, note)
+	}
+	if task.Op == inheritPiece && parent != nil {
+		q.jobs[j.Parent] = &parent.Job
+	}
+	if j.Attempt != 0 && (task.Op == controlRoot || task.Op == settleCancellation) {
+		g, _, err := s.grants(j.ID)
+		if err != nil {
+			return err
+		}
+		key := g.Held
+		if task.Op == controlRoot && s.req.op == command.Pause {
+			key = g.Current
+		}
+		if key != (paged.Key{}) {
+			var a store.PagedAttempt
+			if err := readJSON(s.v, key, &a); err != nil {
+				return err
+			}
+			s.grantContext(q, a)
+		}
+	}
+	var w *txn
+	if task.Op == controlRoot {
+		d := decision{queueView: queueView{Queue: q}, change: func(fn func(*txn) error) error {
+			w, err = s.stage(q, fn)
+			return err
+		}}
+		switch s.req.op {
+		case command.Pause:
+			request := s.req.value.(contract.PauseJobRequest)
+			if request.Project != "" && row.ProjectRef != 0 && s.ProjectMatched {
+				j.Spec.Project = request.Project
+			}
+			_, err = d.pauseJob(j.ID, request)
+		case command.Resume:
+			_, err = d.resumeJob(j.ID, s.req.value.(contract.ResumeJobRequest))
+		case command.Cancel, command.CancelKey:
+			_, err = d.cancelJob(j)
+		default:
+			return command.ErrFormat
+		}
+	} else {
+		w, err = s.stage(q, func(w *txn) error {
+			if task.Op == settlePieces {
+				f, _, err := s.family(j.ID)
+				if err != nil {
+					return err
+				}
+				w.pieces[j.ID] = accepted{ran: f.Ran}
+				w.family = &familyFold{pending: f.Live != 0, failed: f.Failed != 0, report: func(int) (string, []contract.PieceHold) {
+					row.FamilyRef = s.f.Sequence + 1
+					return "", nil
+				}}
+			}
+			w.visit(task)
+			return nil
+		})
+	}
+	if err != nil || w == nil {
+		return err
+	}
+	if err := s.sideEffects(w); err != nil {
+		return err
+	}
+	if w.jobs[j.ID] == nil {
+		return nil
+	}
+	row.Job = *w.jobs[j.ID]
+	if row.ProjectRef != 0 {
+		row.Spec.Project = ""
+	}
+	if parent != nil && dependencyReady(j) && parent.DependencyRef != 0 {
+		row.DependencyRef = parent.DependencyRef
+	}
+	return s.save(*row, before, w.notes[j.ID])
+}
+
+// AttemptID uses decimal text. Give each possible prefix a slot before
+// its descendants so the compact index walks 1, 10, 11, ..., 2 just as
+// sorted standalone IDs do. Positive attempt numbers have at most 19 digits.
+func grantOrder(number int) uint64 {
+	var rank uint64
+	width := uint64(1_111_111_111_111_111_111)
+	for _, digit := range strconv.Itoa(number) {
+		rank += 1 + uint64(digit-'0')*width
+		width /= 10
+	}
+	return rank
+}
+
+func (s *jobStep) nextAttempt(t *jobTask) (int, error) {
+	key, err := s.jobKey(activeAttempt, t.ID)
+	if err != nil {
+		return 0, err
+	}
+	key.Ordinal = t.Offset
+	r, err := s.v.Next(key)
+	if err == io.EOF || err == nil && (r.Space != key.Space || r.Owner != key.Owner || r.Seq != key.Seq) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	var a store.PagedAttempt
+	if err := readJSON(s.v, r.Key, &a); err != nil {
+		return 0, err
+	}
+	t.Offset = r.Ordinal
+	return a.Ref.Attempt, nil
+}
+
+func (s *jobStep) stopGrant(task jobTask, row *pagedJob) error {
+	key, err := s.jobKey(activeAttempt, task.ID)
+	if err != nil {
+		return err
+	}
+	key.Ordinal = grantOrder(task.Attempt)
+	var a store.PagedAttempt
+	if err := readJSON(s.v, key, &a); err != nil {
+		return err
+	}
+	if a.Ref.Job != task.ID || a.Ref.Attempt != task.Attempt {
+		return paged.ErrCorrupt
+	}
+	j := &row.Job
+	q := s.local(j)
+	id := store.AttemptID(a.Ref)
+	s.grantContext(q, a)
+	// Releasing an unsent grant can immediately settle its job. Supply
+	// one other holder, if any, so the shared release sees the same
+	// custody as standalone before it schedules the next graph visits.
+	var g grantCursor
+	var status paged.Key
+	if a.Unsent {
+		g, status, err = s.grants(j.ID)
+		if err != nil {
+			return err
+		}
+		if g.Held != key && g.Held != (paged.Key{}) {
+			var other store.PagedAttempt
+			if err := readJSON(s.v, g.Held, &other); err != nil {
+				return err
+			}
+			q.attempts[store.AttemptID(other.Ref)] = &other.Attempt
+		}
+	}
+	var use store.Use
+	if row.ProjectRef != 0 {
+		s.usageKey = store.ProjectKey(row.ProjectRef, false)
+		n, done, err := store.FindID(s.v, store.Usage, s.usageKey, s.c)
+		if err != nil {
+			return err
+		}
+		if !done {
+			return s.push(task)
+		}
+		s.c.After = paged.Key{}
+		s.usageRow = n
+		if n != 0 {
+			if err := readJSON(s.v, store.Column(store.Usage, n, "data"), &use); err != nil {
+				return err
+			}
+		}
+	} else if _, err := pagedRow(s.v, store.Usage, j.Spec.Project, &use); err != nil {
+		return err
+	}
+	q.usage[j.Spec.Project] = use
+	w, err := s.stage(q, func(w *txn) error {
+		w.visit(task)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if err := s.sideEffects(w); err != nil {
+		return err
+	}
+	data, err := store.PagedData(s.v, store.Attempts, id)
+	if err != nil {
+		return err
+	}
+	if err := s.tx.Batch().Link(key, 0, data); err != nil {
+		return err
+	}
+	if g.Held == key && !w.attempts[id].Live() {
+		g.Held = paged.Key{}
+		if err := putJSON(s.tx.Batch(), status, g); err != nil {
+			return err
+		}
+	}
+	if edited := w.jobs[j.ID]; edited != nil {
+		before := versionOf(j)
+		row.Job = *edited
+		return s.save(*row, before, w.notes[j.ID])
+	}
+	return nil
+}
+
+func (s *jobStep) sideEffects(w *txn) error {
+	for _, id := range slices.Sorted(maps.Keys(w.attempts)) {
+		s.grant.Attempt = *w.attempts[id]
+		if err := s.tx.PutAttempt(&s.grant); err != nil {
+			return err
+		}
+	}
+	for _, project := range slices.Sorted(maps.Keys(w.usage)) {
+		row, err := s.tx.StageUsage(s.usageRow, s.usageKey, project, w.usage[project])
+		if err != nil {
+			return err
+		}
+		if err := putJSON(s.tx.Batch(), paged.Key{Space: paged.Work, Owner: dirtyUsage, Seq: uint64(row)}, true); err != nil {
+			return err
+		}
+	}
+	for _, o := range w.obs {
+		o.Work = ""
+		entry := pagedObservation{Observation: o, GrantRef: s.grant.KeptRef}
+		if s.grant.MachineRow != 0 {
+			entry.Inventory = true
+			src := store.Column(store.Machines, s.grant.MachineRow, "data")
+			key := paged.Key{Space: paged.Attempt, Owner: s.grant.KeptRef, Seq: 2}
+			if err := s.tx.Batch().Link(key, 0, src); err != nil {
+				return err
+			}
+		}
+		raw, err := json.Marshal(entry)
+		if err != nil {
+			return err
+		}
+		if _, err := s.tx.Append(store.Observations, int64(len(raw)), bytes.NewReader(raw), o.At.UnixNano()); err != nil {
+			return err
+		}
+	}
+	return nil
+}

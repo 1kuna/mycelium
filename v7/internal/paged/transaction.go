@@ -34,6 +34,27 @@ type Cursor struct {
 	Phase, Ordinal, Change uint64
 	After                  Key
 	Scan                   StringScan
+	Pair                   [2]ValueScan
+	Build                  assembly
+	Frame                  frameCursor
+	Program                [1024]byte
+}
+
+// SaveProgram accepts fixed-width state only. Slices, strings, pointers and
+// even a nested variable-width field have no binary size. Large collections
+// are addressed by keys in the private generation.
+func (c *Cursor) SaveProgram(state any) error {
+	size := binary.Size(state)
+	if size < 0 || size > len(c.Program) {
+		return ErrBase
+	}
+	_, err := binary.Encode(c.Program[:], binary.BigEndian, state)
+	return err
+}
+
+func (c *Cursor) LoadProgram(state any) error {
+	_, err := binary.Decode(c.Program[:], binary.BigEndian, state)
+	return err
 }
 
 type statements interface {
@@ -55,21 +76,38 @@ func (v *View) sql() statements {
 	return v.store.db
 }
 
+const StepPages = 64
+
 type stepTx struct {
 	*sql.Tx
-	pages, operations int64
-	effects           [32]byte
+	pages, reads, writes, operations int64
+	effects                          [32]byte
 }
 
-func (s *stepTx) charge(size int64) error {
+// Reserve the entire transfer before fetching its first byte. All views
+// and writers inside Step share this meter, including repeated accesses.
+func (s *stepTx) charge(size int64, writing bool) error {
 	if s == nil {
 		return nil
 	}
 	if size < 0 || size > s.pages*PageSize {
 		return ErrBusy
 	}
-	s.pages -= (size + PageSize - 1) / PageSize
+	pages := (size + PageSize - 1) / PageSize
+	s.pages -= pages
+	if writing {
+		s.writes += pages
+	} else {
+		s.reads += pages
+	}
 	return nil
+}
+
+// ReserveInput accounts for a transfer from the verified command's
+// private scratch store. Call before fetching the payload, on the same
+// view as the resulting writes.
+func (v *View) ReserveInput(size int64) error {
+	return v.step.charge(size, false)
 }
 
 func (s *stepTx) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
@@ -168,7 +206,7 @@ func readCheckpoint(tx *sql.Tx, b Binding) (checkpoint, error) {
 // projections and snapshots need no schema upgrade.
 func (s *Store) startStep(tx *sql.Tx, b Binding) (checkpoint, error) {
 	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS private_work(
-		command BLOB PRIMARY KEY, gen INTEGER UNIQUE, base INTEGER NOT NULL, state BLOB NOT NULL)`); err != nil {
+		command BLOB PRIMARY KEY, gen INTEGER UNIQUE, base INTEGER NOT NULL, state BLOB NOT NULL, building INTEGER NOT NULL)`); err != nil {
 		return checkpoint{}, err
 	}
 	c, err := readCheckpoint(tx, b)
@@ -224,7 +262,14 @@ func (s *Store) Step(ctx context.Context, b Binding, expected uint64, run func(*
 	if expected != 0 && c.Seal.Steps >= expected {
 		return Seal{}, false, ErrCorrupt
 	}
-	work := &stepTx{Tx: tx, pages: 64, operations: 512, effects: c.Seal.Effects}
+	work := &stepTx{Tx: tx, pages: StepPages, operations: 512, effects: c.Seal.Effects}
+	defer func() {
+		s.mu.Lock()
+		if work.reads+work.writes > s.stats.StepReads+s.stats.StepWrites {
+			s.stats.StepReads, s.stats.StepWrites = work.reads, work.writes
+		}
+		s.mu.Unlock()
+	}()
 	switch c.Phase {
 	case copyIndex:
 		err = c.clone(tx)
@@ -237,6 +282,10 @@ func (s *Store) Step(ctx context.Context, b Binding, expected uint64, run func(*
 			err = batch.err
 		}
 		if done {
+			if c.Cursor.Build.Object != 0 {
+				return Seal{}, false, ErrCorrupt
+			}
+			c.Cursor = Cursor{}
 			c.Phase = measureRoot
 		} else if err == nil && before == c.Cursor {
 			err = ErrCorrupt
@@ -258,8 +307,8 @@ func (s *Store) Step(ctx context.Context, b Binding, expected uint64, run func(*
 	if c.Seal.Root.Bytes > s.limits.PinnedBytes || c.Remaining < 0 || work.operations < 0 {
 		return Seal{}, false, ErrBusy
 	}
-	_, err = tx.Exec(`INSERT INTO private_work VALUES(?,?,?,?)
-		ON CONFLICT(command) DO UPDATE SET state=excluded.state`, b.Command[:], c.Generation, c.BaseID, c.encode())
+	_, err = tx.Exec(`INSERT INTO private_work VALUES(?,?,?,?,?)
+		ON CONFLICT(command) DO UPDATE SET state=excluded.state,building=excluded.building`, b.Command[:], c.Generation, c.BaseID, c.encode(), c.Cursor.Build.Object)
 	if err != nil {
 		return Seal{}, false, err
 	}
@@ -322,12 +371,15 @@ func (c *checkpoint) measure(ctx context.Context, work *stepTx) error {
 				return err
 			}
 			if !inherited {
-				if r.Size > work.pages*PageSize {
+				if work.pages == 0 {
 					break
 				}
 				v := View{ctx: ctx, gen: generation{id: c.Generation}, step: work}
-				if err := v.Copy(r.Key, io.Discard); err != nil {
+				if err := v.copyValue(r.Key, io.Discard, &c.Cursor.Scan.ValueScan); err != nil {
 					return err
+				}
+				if c.Cursor.Scan.Offset != 0 {
+					break
 				}
 			}
 			if r.Size > c.Remaining {
@@ -389,4 +441,203 @@ func (s *Store) Publish(ctx context.Context, b Binding, want Seal) error {
 	}
 	s.publish(generation{id: c.Generation, Root: want.Root})
 	return nil
+}
+
+// A part names a slice of the verified input or a complete immutable value.
+// The input binding and offset survive a restart, never the literal itself.
+// No SQLite object number escapes the local checkpoint. A partial object
+// has no fact, so readers cannot mistake a prefix for the finished value.
+type Part struct {
+	Key    Key
+	Text   string
+	source *io.SectionReader
+}
+
+// Import verifies the selected input again before making the completed
+// value available. Both the spool read and the page write spend budget.
+func (b *Batch) Import(c *Cursor, key Key, src *io.SectionReader, digest [32]byte) (bool, error) {
+	done, err := b.Compose(c, key, Part{source: src})
+	if err != nil || !done {
+		return false, err
+	}
+	r, err := b.View().Seek(key)
+	if err != nil {
+		return false, err
+	}
+	if r.Key != key || r.Digest != digest {
+		return false, ErrCorrupt
+	}
+	return true, nil
+}
+
+type assembly struct {
+	Key          Key
+	Object, Size int64
+	Part         uint16
+	Offset       int64
+	Input        ValueScan
+	Hash         digestState
+}
+
+// Compose builds a derived value over as many transactions as necessary.
+// A checkpoint protects the unfinished object from collection. Only the
+// final bind contributes to the logical effects digest.
+func (b *Batch) Compose(c *Cursor, key Key, parts ...Part) (bool, error) {
+	if b.step == nil || key.Space == Work || !valid(key, 0) || len(parts) > 16 {
+		return false, ErrBase
+	}
+	a := &c.Build
+	if a.Object == 0 {
+		if err := b.sql().QueryRowContext(b.ctx, "INSERT INTO objects(size) VALUES(0) RETURNING id").Scan(&a.Object); err != nil {
+			return false, err
+		}
+		a.Key = key
+	}
+	if a.Key != key || int(a.Part) >= len(parts) {
+		return false, ErrCorrupt
+	}
+	h, err := a.Hash.resume()
+	if err != nil {
+		return false, err
+	}
+	var buf bytes.Buffer
+	if a.Size%PageSize != 0 {
+		var tail []byte
+		if err := b.step.charge(PageSize, false); err != nil {
+			return false, err
+		}
+		if err := b.sql().QueryRowContext(b.ctx, "SELECT data FROM pages WHERE object=? AND n=?", a.Object, a.Size/PageSize).Scan(&tail); err != nil {
+			return false, err
+		}
+		if int64(len(tail)) != a.Size%PageSize {
+			return false, ErrCorrupt
+		}
+		buf.Write(tail)
+	}
+	start := buf.Len()
+	for int(a.Part) < len(parts) {
+		p := parts[a.Part]
+		// Reserve space for the output, including a partially filled
+		// tail. A source page may straddle two output pages.
+		used := int64((buf.Len() + PageSize - 1) / PageSize)
+		available := b.step.pages - used
+		if p.source != nil {
+			n := min(p.source.Size()-a.Offset, min(8, available/2)*PageSize)
+			if n <= 0 {
+				return false, ErrBusy
+			}
+			if err := b.View().ReserveInput(n); err != nil {
+				return false, err
+			}
+			if _, err := io.CopyN(&buf, io.NewSectionReader(p.source, a.Offset, n), n); err != nil {
+				return false, err
+			}
+			a.Offset += n
+			if a.Offset < p.source.Size() {
+				break
+			}
+			a.Offset = 0
+		} else if p.Key == (Key{}) {
+			if a.Offset < 0 || a.Offset > int64(len(p.Text)) {
+				return false, ErrCorrupt
+			}
+			n := min(int64(len(p.Text))-a.Offset, min(8, available)*PageSize)
+			if n <= 0 && a.Offset < int64(len(p.Text)) {
+				break
+			}
+			buf.WriteString(p.Text[a.Offset : a.Offset+n])
+			a.Offset += n
+			if a.Offset < int64(len(p.Text)) {
+				break
+			}
+			a.Offset = 0
+		} else {
+			if available < 2 {
+				break
+			}
+			pages := min(8, available/2)
+			if err := b.View().copyPages(p.Key, &buf, &a.Input, pages); err != nil {
+				return false, err
+			}
+			if a.Input.Offset != 0 {
+				break
+			}
+		}
+		a.Part++
+		if buf.Len() >= 8*PageSize {
+			break
+		}
+	}
+	h.Write(buf.Bytes()[start:])
+	if err := b.step.charge(int64(buf.Len()), true); err != nil {
+		return false, err
+	}
+	page := a.Size / PageSize
+	a.Size += int64(buf.Len() - start)
+	for n := page; buf.Len() != 0; n++ {
+		_, err := b.sql().ExecContext(b.ctx, "INSERT OR REPLACE INTO pages VALUES(?,?,?)", a.Object, n, buf.Next(PageSize))
+		if err != nil {
+			return false, err
+		}
+	}
+	if int(a.Part) < len(parts) {
+		return false, a.Hash.save(h)
+	}
+	if _, err := b.sql().ExecContext(b.ctx, "UPDATE objects SET size=?,digest=? WHERE id=?", a.Size, h.Sum(nil), a.Object); err != nil {
+		return false, err
+	}
+	if err := b.bind(key, 0, a.Object); err != nil {
+		return false, err
+	}
+	*a = assembly{}
+	return true, nil
+}
+
+type frameCursor struct {
+	Field uint16
+	Input ValueScan
+	Hash  digestState
+}
+
+// HashFields hashes length-prefixed fields in order, including the length
+// exactly once when a field spans steps. Only the current field is open.
+func (v *View) HashFields(c *Cursor, fields ...Part) ([32]byte, bool, error) {
+	var zero [32]byte
+	f := &c.Frame
+	if len(fields) > 16 || int(f.Field) >= len(fields) {
+		return zero, false, ErrBase
+	}
+	h, err := f.Hash.resume()
+	if err != nil {
+		return zero, false, err
+	}
+	part := fields[f.Field]
+	done := true
+	if part.Key == (Key{}) {
+		if len(part.Text) > PageSize {
+			return zero, false, ErrBase
+		}
+		binary.Write(h, binary.BigEndian, uint64(len(part.Text)))
+		io.WriteString(h, part.Text)
+	} else {
+		if f.Input.Offset == 0 {
+			record, err := v.Seek(part.Key)
+			if err != nil || record.Key != part.Key {
+				return zero, false, errors.Join(err, ErrMissing)
+			}
+			binary.Write(h, binary.BigEndian, uint64(record.Size))
+		}
+		done, err = v.Reduce(part.Key, h, &f.Input)
+		if err != nil {
+			return zero, false, err
+		}
+	}
+	if done {
+		f.Field++
+	}
+	if int(f.Field) < len(fields) {
+		return zero, false, f.Hash.save(h)
+	}
+	*f = frameCursor{}
+	return [32]byte(h.Sum(nil)), true, nil
 }

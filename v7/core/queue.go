@@ -189,7 +189,7 @@ func (q *Queue) resolveOpened() error {
 	err := q.db.Read(func(tx *store.Tx) error {
 		for id, j := range q.jobs {
 			a := j.Spec.After
-			if a == nil || j.CancelledAt != nil || j.Dependency != nil && j.Dependency.State == "ready" {
+			if !waitingForDependency(j) {
 				continue
 			}
 			waiting = append(waiting, id)
@@ -210,7 +210,7 @@ func (q *Queue) resolveOpened() error {
 	return q.tx(func(w *txn) error {
 		w.rows = rows
 		for _, id := range waiting {
-			q.resolve(w, id)
+			w.walk(jobTask{ID: id, Op: resolveDependency})
 		}
 		return nil
 	})
@@ -427,10 +427,12 @@ func tptr(t time.Time) *time.Time { return &t }
 // copy, written in one store transaction, and installed in memory only after
 // the commit, so a failed write leaves memory as it was.
 type txn struct {
+	frontier        *[]jobTask
+	family          *familyFold
 	q               *Queue
 	now             time.Time
 	jobs            map[string]*store.Job
-	before          map[string]contract.JobState
+	before          map[string]jobVersion
 	attempts        map[string]*store.Attempt
 	machines        map[string]*store.Machine
 	order           []string // job IDs in first-touch order
@@ -508,7 +510,7 @@ func (w *txn) job(id string) *store.Job {
 // edit takes the first writable copy of an already resolved job.
 func (w *txn) edit(j *store.Job) *store.Job {
 	c := *j
-	w.jobs[j.ID], w.before[j.ID] = &c, j.State
+	w.jobs[j.ID], w.before[j.ID] = &c, versionOf(j)
 	w.order = append(w.order, j.ID)
 	return &c
 }
@@ -527,7 +529,7 @@ func (w *txn) view(id string) *store.Job {
 }
 
 func (w *txn) create(j *store.Job) {
-	w.jobs[j.ID], w.before[j.ID] = j, ""
+	w.jobs[j.ID], w.before[j.ID] = j, jobVersion{}
 	w.order = append(w.order, j.ID)
 }
 
@@ -562,7 +564,7 @@ func (w *txn) note(job, reason string) { w.notes[job] = reason }
 // stage computes the private copies for one decision. The caller holds
 // q.mu and discards the whole transaction on any preparation failure.
 func (q *Queue) stage(fn func(*txn) error) (*txn, error) {
-	w := &txn{q: q, now: q.clock.Now(), jobs: map[string]*store.Job{}, before: map[string]contract.JobState{},
+	w := &txn{q: q, now: q.clock.Now(), jobs: map[string]*store.Job{}, before: map[string]jobVersion{},
 		attempts: map[string]*store.Attempt{}, machines: map[string]*store.Machine{}, notes: map[string]string{}, pieces: map[string]accepted{}, usage: map[string]store.Use{}}
 	if err := fn(w); err != nil {
 		return nil, err
@@ -581,21 +583,85 @@ func (q *Queue) stage(fn func(*txn) error) (*txn, error) {
 	return w, nil
 }
 
+// Version and stored fields belong to the logical write, independent of
+// how many times the traversal edits the same job. A reference belongs
+// to one version of its field, never to a particular API operation.
+type jobVersion struct {
+	State         contract.JobState
+	PauseRevision uint64
+}
+
+func versionOf(j *store.Job) jobVersion {
+	return jobVersion{State: j.State, PauseRevision: j.PauseRevision}
+}
+
+type jobProjection struct {
+	row     store.PagedJob
+	entry   contract.LedgerEntry
+	changed bool
+}
+
+func projectJob(now time.Time, row store.PagedJob, before jobVersion, note string, attempt *store.Attempt, pauseRef uint64) jobProjection {
+	row.Revision++
+	finished := !before.State.Terminal() && row.State.Terminal()
+	reopened := before.State.Terminal() && !row.State.Terminal()
+	resumed := before.State == contract.StatePaused && row.Pause == nil
+	if row.Reason != "" || finished || reopened || resumed {
+		row.OriginalReason, row.Yielded = false, false
+	}
+	if row.Diagnostic != "" || finished || reopened {
+		row.OriginalDiagnostic = false
+	}
+	if resumed || row.NeedsYou != "" {
+		row.OriginalNeeds = false
+	}
+	if row.StartBuildWait == nil {
+		row.BuildUntil = nil
+	}
+	if row.Pause == nil {
+		row.PauseRef, row.Yielded = 0, false
+	} else if before.PauseRevision != row.PauseRevision {
+		row.PauseRef, row.Yielded = pauseRef, false
+	}
+	if row.PauseRef != 0 && row.Pause != nil {
+		if row.State == contract.StatePaused && (before.State == contract.StateRunning || before.State == contract.StateStopping) {
+			row.Reason, row.Yielded, row.OriginalReason = "", true, false
+		}
+		p := *row.Pause
+		p.Reason = ""
+		row.Pause = &p
+	}
+	if row.SpecRef != 0 {
+		row.Spec = store.ControlSpec(row.Spec)
+	}
+	e, changed := stateEntry(now, &row.Job, before.State, note, attempt)
+	return jobProjection{row: row, entry: e, changed: changed}
+}
+
+func stateEntry(now time.Time, j *store.Job, before contract.JobState, note string, attempt *store.Attempt) (contract.LedgerEntry, bool) {
+	if before == j.State && note == "" {
+		return contract.LedgerEntry{}, false
+	}
+	e := contract.LedgerEntry{At: now, Attempt: j.Attempt, Kind: "state", State: string(j.State), Reason: note}
+	if attempt != nil {
+		e.Machine, e.Session = attempt.Machine, attempt.Session
+	}
+	return e, true
+}
+
 // persist writes the same row effects in an ordinary store write or a
 // rollback-only preparation. It reads the current attempt ledger under q.mu.
 func (w *txn) persist(tx *store.Tx) error {
 	for _, id := range w.order {
 		j := w.jobs[id]
-		j.Revision++
+		a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: id, Attempt: j.Attempt}))
+		write := projectJob(w.now, store.PagedJob{Job: *j}, w.before[id], w.notes[id], a, 0)
+		*j = write.row.Job
 		if err := tx.PutJob(j); err != nil {
 			return err
 		}
-		if w.before[id] != j.State || w.notes[id] != "" {
-			e := contract.LedgerEntry{At: w.now, Attempt: j.Attempt, Kind: "state", State: string(j.State), Reason: w.notes[id]}
-			if a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: id, Attempt: j.Attempt})); a != nil {
-				e.Machine, e.Session = a.Machine, a.Session
-			}
-			if err := tx.Ledger(id, e); err != nil {
+		if write.changed {
+			if err := tx.Ledger(id, write.entry); err != nil {
 				return err
 			}
 		}
@@ -652,7 +718,7 @@ func (w *txn) install() {
 			delete(q.pieces, id)
 			delete(q.specRefusals, id)
 		} else {
-			if _, ok := q.variants[id]; !ok || w.before[id] == "" {
+			if _, ok := q.variants[id]; !ok || w.before[id].State == "" {
 				q.compile(id, j.Spec)
 			}
 			q.jobs[id] = j
