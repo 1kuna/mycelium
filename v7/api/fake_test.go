@@ -179,6 +179,10 @@ func (f *fakeQueue) Ledger(ctx context.Context, id string, after, highWater, lim
 	return contract.LedgerPage{HighWater: highWater}, err
 }
 
+func (f *fakeQueue) IdleRelease([]contract.IdleEngine) contract.IdleRelease {
+	return contract.IdleRelease{}
+}
+
 func (f *fakeQueue) View(ctx context.Context) (contract.View, error) {
 	if err := f.enter("View"); err != nil {
 		return contract.View{}, err

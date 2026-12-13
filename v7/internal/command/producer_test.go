@@ -40,7 +40,7 @@ func TestCommandProducers(t *testing.T) {
 		// Read-only routes and submux mounts.
 		contract.RoutePing, contract.RouteJob, contract.RouteJobLedger, contract.RouteJobLogs,
 		contract.RouteWait, contract.RouteStatus, contract.RouteHealth, contract.RouteStatusPage,
-		contract.RouteResolve, contract.RoutePortability, contract.RouteExtensionGet, contract.RouteExtensions,
+		contract.RouteIdleRelease, contract.RouteResolve, contract.RoutePortability, contract.RouteExtensionGet, contract.RouteExtensions,
 		contract.RouteHostState, contract.RoutePolicyGet, contract.RouteParityList,
 		contract.RouteInputClaim, contract.RouteRelease, contract.RouteArtifact,
 		"GET /api/files/project-wheels/{scope}/{hash}",

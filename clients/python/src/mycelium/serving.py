@@ -66,6 +66,7 @@ class PoolState:
         self.deployment = None
         self.high_water = {}
         self.activity = {}
+        self.reload_ms = {}
         self.retiring = set()
         self.holds = {}
         self.persistent = False
@@ -76,6 +77,7 @@ class PoolState:
                 raise ValueError("gateway state belongs to another queue or project")
             self.keys = saved["keys"]
             self.activity = saved.get("activity", {})
+            self.reload_ms = saved.get("reload_ms", {})
             self.holds = saved.get("holds", {})
             self.retiring = set(saved.get("retiring", []))
             self.recipe = saved["recipe"]
@@ -101,7 +103,7 @@ class PoolState:
             "deployment": self.deployment,
             "high_water": self.high_water,
             "persistent": self.persistent, "on_demand": True,
-            "activity": self.activity, "retiring": sorted(self.retiring), "holds": self.holds,
+            "reload_ms": self.reload_ms, "activity": self.activity, "retiring": sorted(self.retiring), "holds": self.holds,
             "slots": self.slots,
         }).encode())
 
@@ -125,6 +127,7 @@ class PoolState:
                 if not children:
                     del self.keys[key]
         self.activity.pop(child, None)
+        self.reload_ms.pop(child, None)
         self.retiring.discard(child)
         self.save()
 
@@ -335,6 +338,7 @@ class Gateway:
             for child in children:
                 state.activity.setdefault(child, clock())
         self.admission = asyncio.Lock()
+        self.loading = {}
         self.submitted = asyncio.Event()
         self.submitted.set()
         self.sets = {key: list(children) for key, children in state.keys.items()}
@@ -419,6 +423,10 @@ class Gateway:
         if self.closing or job in self.draining_children():
             await ws.close()
             return ws
+        started = self.loading.pop(job, None)
+        if started is not None:
+            self.state.reload_ms[job] = max(1, round(1000 * (time.monotonic() - started)))
+            self.state.save()
         replica = self.connected[job] = Replica(ws, attempt, self.engine_model)
         self.changed.set()
         try:
@@ -457,6 +465,9 @@ class Gateway:
         self.published.difference_update(children)
         try:
             await asyncio.to_thread(self.client.cancel_submission, self.job["project"], key)
+            for child in children:
+                self.loading.pop(child, None)
+                self.state.reload_ms.pop(child, None)
             self.state.forget(key)
             self.sets.pop(key, None)
             self.releasing.remove(key)
@@ -532,6 +543,8 @@ class Gateway:
         self.published.difference_update(finished)
         for child in finished:
             self.state.activity.pop(child, None)
+            self.state.reload_ms.pop(child, None)
+            self.loading.pop(child, None)
         for key, children in list(self.sets.items()):
             if key in self.releasing:
                 continue
@@ -548,6 +561,7 @@ class Gateway:
         self.state.keys[key] = None
         self.state.save()
         self.submitted.clear()
+        started = time.monotonic()
         try:
             spec = dict(job, submission_key=key, replica_drain_seconds=REQUEST_SECONDS)
             if queue:
@@ -555,6 +569,7 @@ class Gateway:
             else:
                 parent = await admit(self.client, spec, count, deadline or 0)
             self.sets[key] = parent["fan_out"]["children"]
+            self.loading.update(dict.fromkeys(self.sets[key], started))
             return key
         except APIError as exc:
             if exc.status >= 500:
@@ -681,6 +696,7 @@ class Gateway:
     async def retire(self, child):
         await self.drain_children([child])
         await asyncio.to_thread(self.client.cancel, child)
+        self.loading.pop(child, None)
         self.state.drop(child)
         self.sets = {key: list(ids) for key, ids in self.state.keys.items() if ids}
         replica = self.connected.pop(child, None)
@@ -711,6 +727,43 @@ class Gateway:
             await self.release()
 
 
+async def handoff(pools):
+    # Snapshot each engine once, regardless of how many slots it serves.
+    def idle():
+        return {job: (pool, replica, pool.state.activity.get(job))
+                for pool in pools if not (pool.replacement or pool.releasing or pool.closing)
+                for job, replica in pool.live().items()
+                if job in pool.published and job in pool.state.reload_ms
+                and not (replica.active or replica.pending or replica.streams)}
+
+    offered = idle()
+    if not offered:
+        return
+    engines = [dict(id=job, attempt=r.attempt, reload_ms=p.state.reload_ms[job])
+               for job, (p, r, _) in offered.items()]
+    advice = await asyncio.to_thread(pools[0].client._call, "POST", "/api/idle-release", engines,
+                                     timeout=5, retry=False)
+    if not advice.get("engines"):
+        return
+    current = idle()
+    selected = {}
+    for ref in advice["engines"]:
+        job = ref["id"]
+        if job not in current or current[job] != offered.get(job):
+            return
+        pool, replica, _ = current[job]
+        if replica.attempt != ref["attempt"] or pool.requested > len(pool.live()):
+            return
+        selected.setdefault(pool, []).append(job)
+    # No await between the last identity/turn check and fencing the set.
+    for pool, jobs in selected.items():
+        pool.state.holds["queue-" + advice["head"]] = pool.clock() + 120
+        pool.fence(jobs)
+    for pool, jobs in selected.items():
+        for job in jobs:
+            await pool.retire(job)
+
+
 @contextlib.asynccontextmanager
 async def maintain(lock, pools):
     async def run():
@@ -723,6 +776,8 @@ async def maintain(lock, pools):
                     except (OSError, RuntimeError, web.HTTPServiceUnavailable):
                         # Retiring children stay fenced until the next pass.
                         continue
+                with contextlib.suppress(OSError, RuntimeError, web.HTTPServiceUnavailable):
+                    await handoff(pools())
 
     task = asyncio.create_task(run())
     try:

@@ -13,8 +13,10 @@ import (
 
 // route is one way a job can run: one variant on one machine.
 type route struct {
-	lossKnown   bool
-	losses      int
+	lossKnown     bool
+	losses        int
+	residentBlock bool
+
 	writes      diskDemand
 	j           *job
 	m           *machine
@@ -326,6 +328,7 @@ func (p *pass) forecast(r *route) {
 			by := p.soon(m)
 			detail := short(r)
 			if ids := p.interactiveResidents(r); len(ids) > 0 {
+				r.residentBlock = true
 				detail = fmt.Sprintf("held by interactive %s; %s", strings.Join(ids, ", "), detail)
 			} else if free := m.slack("ram", every); free < r.host {
 				detail += fmt.Sprintf("; current readings account for %s after running attempts release",

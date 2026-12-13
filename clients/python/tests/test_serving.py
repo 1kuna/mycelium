@@ -1429,6 +1429,49 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 await second.close()
                 await relay.close()
 
+    async def test_queue_handoff_rechecks_the_entire_idle_set(self):
+        from mycelium.serving import Gateway, PoolState, handoff
+
+        with tempfile.TemporaryDirectory() as tmp:
+            client = self.one_worker()
+            state = PoolState(Path(tmp, "state"), client, "fixture")
+            state.keys = {"key": ["a", "b"]}
+            state.reload_ms = {"a": 10, "b": 20}
+            pool = Gateway(client, {"project": "fixture"}, "demo", "caller", state, 8, clock=lambda: 100)
+            pool.connected = {name: self.replica() for name in ("a", "b")}
+            refs = [dict(id=name, attempt=1) for name in ("a", "b")]
+            advice = dict(head="waiting", engines=refs)
+            for change in ("busy", "pending", "reconnect", "turn"):
+                pool.connected["b"] = replica = self.replica()
+
+                async def race(*args, **kwargs):
+                    if change == "busy":
+                        replica.clients[1] = True
+                    elif change == "pending":
+                        replica.pending[1] = True
+                    elif change == "turn":
+                        state.activity["b"] += 1
+                    else:
+                        pool.connected["b"] = self.replica()
+                    return advice
+
+                with patch("asyncio.to_thread", side_effect=race):
+                    await handoff([pool])
+                self.assertFalse(state.retiring or state.holds)
+                self.assertEqual(pool.published, {"a", "b"})
+
+            client._call.return_value = advice
+            def cancel(job):
+                self.assertFalse(pool.published)
+                self.assertTrue(pool.reload_held())
+                self.assertIn(job, state.retiring)
+
+            client.cancel.side_effect = cancel
+            await handoff([pool])
+            self.assertEqual(client.cancel.call_count, 2)
+            self.assertEqual(len(client._call.call_args.args[2]), 2)
+            self.assertEqual(PoolState(state.path, client, "fixture").holds, {"queue-waiting": 220})
+
     async def test_scheduler_hold_fences_reload_across_restart_until_handoff_or_expiry(self):
         from aiohttp.test_utils import TestClient, TestServer
         from mycelium.serving import Gateway, PoolState
