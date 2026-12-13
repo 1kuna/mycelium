@@ -274,7 +274,13 @@ func (a *adminCommand) bindCustody(ctx context.Context, data *paged.Store, root 
 func (a *adminCommand) bindRows(v *paged.View, f command.Facts) error {
 	var state custodyProgress
 	c := &paged.Cursor{Phase: custodyLocal}
-	s := custodyStep{custodyProgress: &state, jobStep: &jobStep{jobProgress: &state.Graph, req: a, c: c, f: f}, machine: a.custodyBase.machine, selected: map[string]bool{}, extensions: map[uint64]paged.Key{}}
+	s := custodyStep{
+		custodyProgress: &state,
+		jobStep:         &jobStep{jobProgress: &state.Graph, req: a, c: c, f: f},
+		machine:         a.custodyBase.machine,
+		selected:        map[string]bool{},
+		extensions:      map[uint64]paged.Key{},
+	}
 	switch report := a.value.(type) {
 	case contract.AttemptResult:
 		s.ref = report.Ref
@@ -309,13 +315,6 @@ func (a *adminCommand) bindRows(v *paged.View, f command.Facts) error {
 // set. Both scans can cross any number of unrelated live attempts. The
 // second includes displaced grants whose settlement belongs to this offer.
 const (
-	custodyLocal = iota + 100
-	custodyPeers
-	custodyFleet
-	custodyDeletions
-	custodyPreparation
-)
-const (
 	custodyExtensions = iota + 1
 	custodyDecide
 	custodyIndex
@@ -324,6 +323,12 @@ const (
 	custodyRelease
 	custodyStagingKeys
 	custodyStagingValues
+
+	custodyLocal
+	custodyPeers
+	custodyFleet
+	custodyDeletions
+	custodyPreparation
 )
 
 const (
@@ -763,7 +768,6 @@ func (s *custodyStep) scanDeletions() error {
 func (s *custodyStep) scanPreparation() error {
 	base := s.req.custodyBase
 	if s.Preparation >= uint64(len(base.prepareJobs)) {
-
 		s.c.Phase = custodyExtensions
 		return nil
 	}
