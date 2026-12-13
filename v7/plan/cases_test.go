@@ -140,6 +140,17 @@ func TestSetupPermitsIncludeOffersAndPrewarm(t *testing.T) {
 	if p.Prewarm[m.ID] == nil || len(p.Starts) != 1 {
 		t.Fatalf("default should allow prewarm and one start: %+v", p)
 	}
+	m.Sample.Pools[0].FreeBytes = gb
+	p = planChecked(t, snapshot([]contract.MachineView{m}, jobs...))
+	if p.Prewarm[m.ID] == nil || len(p.Starts) != 0 {
+		t.Fatalf("last GiB taken from production builder: %+v", p)
+	}
+	peer := node("peer", 8, 8)
+	p = planChecked(t, snapshot([]contract.MachineView{m, peer}, jobs...))
+	if p.Prewarm[m.ID] == nil || len(p.Starts) != 2 || p.Starts[0].Machine != peer.ID || p.Starts[1].Machine != peer.ID {
+		t.Fatalf("peer capacity lost beside preparation: %+v", p)
+	}
+	m.Sample.Pools[0].FreeBytes = 64 * gb
 	m.SetupPermits = 1
 	offered := cpuJob("offered", 1, 1)
 	run(&m, &offered, t0)
@@ -863,7 +874,16 @@ func TestUnsharedParentPlacement(t *testing.T) {
 	cold := cardJob("cold", "cuda", 1, 2, 8, 12)
 	cold.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "image"}
 	s := snapshot([]contract.MachineView{ordinary, gpu}, active, cold, cpuJob("fits", 2, 8), cpuJob("larger", 4, 12), cpuJob("waiting", 8, 48))
-	data, err := json.Marshal(planChecked(t, s))
+	p := planChecked(t, s)
+	// Check the new delivery ordering metadata separately from the
+	// historical placement bytes.
+	for i, st := range p.Starts {
+		if (st.Machine == gpu.ID) != (st.AfterPrewarm == "image") {
+			t.Fatalf("wrong recipe order for %s: %q", st.Job, st.AfterPrewarm)
+		}
+		p.Starts[i].AfterPrewarm = ""
+	}
+	data, err := json.Marshal(p)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -28,6 +28,7 @@ import (
 	"mycelium/v7/dev"
 	"mycelium/v7/files"
 	"mycelium/v7/install"
+	"mycelium/v7/internal/plantrace"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
 )
@@ -166,6 +167,26 @@ func queueRole(args []string) error {
 	}
 	cfg := dev.QueueConfig{DB: n.DB, FileStore: fileStore, Clock: contract.SystemClock{}, Retention: n.FileRetention, NASRoot: n.NASRoot, Hook: hook, NotifyAllow: allow,
 		API: api.Options{Token: token, Release: version, Local: &contract.CompactLocal{Queue: n.Queue, Host: n.Host}}}
+	// The optional recorder must never prevent queue startup or delay
+	// control transactions, including when its destination fills.
+	if path := os.Getenv("MYCE_PLAN_TRACE"); path != "" {
+		f, err := plantrace.Open(path)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "myce queue: private plan recording unavailable")
+		} else {
+			trace := plantrace.New()
+			cfg.Trace = trace
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				defer f.Close()
+				if err := trace.Write(f, plantrace.MaxBytes); err != nil {
+					fmt.Fprintln(os.Stderr, "myce queue: private plan recording stopped")
+				}
+			}()
+			defer func() { trace.Close(); <-done }()
+		}
+	}
 	q, err := dev.NewQueue(cfg)
 	if err != nil {
 		return err

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"strconv"
 	"time"
@@ -96,8 +97,15 @@ func currentGeneration(v *paged.View, sha string) (uint64, error) {
 // The location describes exactly one incarnation. Retain a tombstone
 // after removal so a delayed stat of a seed (generation zero) cannot renew it.
 func replaceGeneration(b *paged.Batch, sha string, generation uint64) error {
-	if err := b.Delete(fileKey(fileLocation, sha)); err != nil {
+	key := fileKey(fileLocation, sha)
+	row, err := b.View().Seek(key)
+	if err != nil && err != io.EOF {
 		return err
+	}
+	if row.Key == key {
+		if err := b.Delete(key); err != nil {
+			return err
+		}
 	}
 	return putJSON(b, fileKey(fileVersion, sha), generation)
 }

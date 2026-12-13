@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/plantrace"
 	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
@@ -298,13 +299,18 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 		}
 		if m != nil {
 			q.recordBuildProgress(w, rec, c, m.period)
-			if err := q.admitStarts(w, rec, envMachine.Inventory, c, reply); err != nil {
+		}
+		var recipe string
+		var jobs []string
+		if !q.settlePreparation(w, rec, c) {
+			recipe, jobs = q.selectedPreparation(w, rec, c, custodyIncomplete, reply)
+		}
+		if m != nil {
+			if err := q.admitStarts(w, rec, envMachine.Inventory, c, recipe, reply); err != nil {
 				return err
 			}
 		}
-		if !q.settlePreparation(w, rec, c) {
-			q.offerPreparation(w, rec, c, custodyIncomplete, reply)
-		}
+		q.offerPreparation(w, rec, c, jobs, reply)
 		changed = len(w.jobs)+len(w.attempts)+len(w.machines) > 0
 		return nil
 	})
@@ -314,6 +320,18 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 // publishCheckin installs volatile placement inputs after the custody write.
 func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, reply *contract.CheckinReply) {
 	q.publishContact(c, now, changed, reply)
+	if trace := q.cfg.Trace; trace != nil {
+		contact := &plantrace.Contact{Machine: q.machineView(q.machines[c.Machine], now, nil), Session: c.Session, Round: c.Round, Preparation: reply.PrepareKey}
+		for _, a := range c.Attempts {
+			contact.Reports = append(contact.Reports, plantrace.Phase{Ref: a.Ref, Phase: a.Phase, Started: a.Started, StartedAt: a.StartedAt})
+		}
+		for _, d := range reply.Directives {
+			if d.Action == contract.ActStart {
+				contact.Starts = append(contact.Starts, d.Ref)
+			}
+		}
+		trace.Record(plantrace.Event{At: now, Contact: contact})
+	}
 	reply.Needed = q.collectDemand(true, func(live map[string]string) { releasePreparations(c, reply, live) })
 }
 
@@ -701,7 +719,7 @@ func compareGrants(a, b *store.Attempt) int {
 
 // admitStarts checks grants in plan order against the check-in that would
 // deliver them. Reconciliation and first offer share one custody write.
-func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, c contract.Checkin, reply *contract.CheckinReply) error {
+func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, c contract.Checkin, recipe string, reply *contract.CheckinReply) error {
 	pending := map[contract.AttemptRef]bool{}
 	mv := &contract.MachineView{Inventory: inv, PublicEnvironments: c.PublicEnvironments, BuildStaging: c.BuildStaging}
 	var starts []contract.Directive
@@ -808,6 +826,10 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 			for len(peers) > 0 && compareGrants(peers[0], a) < 0 {
 				delivery.ReserveSlots(peers[0].Ref.Job)
 				peers = peers[1:]
+			}
+			if recipe != "" && a.AfterPrewarm == recipe {
+				delivery.ReservePreparation(recipe)
+				recipe = ""
 			}
 			deficit, diskShort := delivery.Check(contract.Start{Job: a.Ref.Job, Variant: a.Variant, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected, WholePeaks: a.WholePeaks})
 			if deficit != "" {
