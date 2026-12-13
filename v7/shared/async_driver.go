@@ -25,14 +25,15 @@ const controlBurst = 8
 // work. Workers hand back completed transfers rather than open-ended
 // callbacks which could issue a blocking read on the owner.
 type peerEvent struct {
-	from             uint64
-	connected        bool
-	message          pb.Message
-	boot, connection [16]byte
-	pin              *segmentPin
-	snapshot         io.ReadCloser
-	prepare          bool
-	ack              *confirmation
+	from                                 uint64
+	connected, disconnected, unreachable bool
+	accepted                             chan struct{}
+	message                              pb.Message
+	boot, connection                     [16]byte
+	pin                                  *segmentPin
+	snapshot                             io.ReadCloser
+	prepare                              bool
+	ack                                  *confirmation
 }
 
 type validationRequest struct {
@@ -51,6 +52,7 @@ type asyncDriver struct {
 	*asyncRound
 	bootState            *Node
 	term                 atomic.Uint64
+	changed              chan struct{}
 	control, bulk        chan peerEvent
 	ticks                chan struct{}
 	commands, background chan *decisionCall
@@ -90,7 +92,7 @@ func newAsyncDriver(ctx context.Context, cfg Config, disk *logStore, program Com
 	round := &asyncRound{asyncStorage: storage, program: program, debt: debt, preparePeer: prepare}
 	binary.BigEndian.PutUint64(round.boot[:8], cfg.Member)
 	binary.BigEndian.PutUint64(round.boot[8:], boot.boot)
-	d := &asyncDriver{asyncRound: round, bootState: boot, control: make(chan peerEvent, 64), bulk: make(chan peerEvent, 8), ticks: make(chan struct{}, 1), commands: make(chan *decisionCall, 16), background: make(chan *decisionCall, 8), replyPeer: reply, done: make(chan struct{})}
+	d := &asyncDriver{asyncRound: round, bootState: boot, changed: make(chan struct{}, 1), control: make(chan peerEvent, 64), bulk: make(chan peerEvent, 8), ticks: make(chan struct{}, 1), commands: make(chan *decisionCall, 16), background: make(chan *decisionCall, 8), replyPeer: reply, done: make(chan struct{})}
 	return d, nil
 }
 
@@ -165,14 +167,30 @@ func (d *asyncDriver) receive(ctx context.Context, event peerEvent) error {
 	o := d.owner
 	conf := o.log.conf
 	peer := event.from
+	if event.accepted != nil {
+		defer close(event.accepted)
+	}
 	if peer == 0 || peer == d.progress.cfg.Member || (!slices.Contains(conf.Voters, peer) && !slices.Contains(conf.VotersOutgoing, peer) && !slices.Contains(conf.Learners, peer) && !slices.Contains(conf.LearnersNext, peer)) {
-		if event.snapshot != nil {
-			event.snapshot.Close()
-		}
-		if event.pin != nil {
-			event.pin.Close()
-		}
+		return event.release()
+	}
+	if event.unreachable {
+		o.raw.ReportUnreachable(peer)
+		o.raw.ReportSnapshot(peer, raft.SnapshotFailure)
 		return nil
+	}
+	if event.connected && event.boot != [16]byte{} && event.connection != [16]byte{} && event.pin == nil {
+		o.connect(peer, event.boot, event.connection)
+		return nil
+	}
+	if event.connection != [16]byte{} {
+		lane := o.lanes[peer]
+		if lane == nil || lane.connection != event.connection {
+			return event.release()
+		}
+		if event.disconnected {
+			delete(o.lanes, peer)
+			return lane.release()
+		}
 	}
 	if event.snapshot != nil {
 		if m.Type != pb.MsgSnap || m.From != peer || m.To != d.progress.cfg.Member || m.Term == 0 {
@@ -183,10 +201,6 @@ func (d *asyncDriver) receive(ctx context.Context, event peerEvent) error {
 	}
 	if event.ack != nil {
 		return d.confirm(peer, *event.ack)
-	}
-	if event.connected && event.boot != [16]byte{} && event.connection != [16]byte{} && event.pin == nil {
-		o.connect(peer, event.boot, event.connection)
-		return nil
 	}
 	if m.From != peer || m.To != d.progress.cfg.Member || raft.IsLocalMsg(m.Type) {
 		if event.pin != nil {
@@ -291,12 +305,15 @@ func (d *asyncDriver) run(ctx context.Context) error {
 		status := d.owner.raw.BasicStatus()
 		var foreground, background chan *decisionCall
 		if !d.bootState.rejoining && d.leader(status.Term) {
-			d.term.Store(status.Term)
+			d.setTerm(status.Term)
 			if d.call == nil && !d.privateBusy && d.owner.pending == nil {
 				foreground, background = d.commands, d.background
 			}
 		} else {
-			d.term.Store(0)
+			d.setTerm(0)
+			// A caller can have observed the old term just before a step
+			// down. Drain those requests so it can release its spool.
+			foreground, background = d.commands, d.background
 		}
 		if d.validationStop != nil && status.RaftState != raft.StateFollower {
 			d.validationStop()
@@ -365,7 +382,7 @@ func (d *asyncDriver) run(ctx context.Context) error {
 }
 
 func (d *asyncDriver) shutdown() {
-	d.term.Store(0)
+	d.setTerm(0)
 	d.progress.withdraw()
 	if d.stop != nil {
 		d.stop()
@@ -405,4 +422,13 @@ func storageFault(err error) bool {
 		}
 	}
 	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EIO) || errors.Is(err, syscall.EROFS) || errors.Is(err, paged.ErrCorrupt)
+}
+
+func (d *asyncDriver) setTerm(term uint64) {
+	if d.term.Swap(term) != term {
+		select {
+		case d.changed <- struct{}{}:
+		default:
+		}
+	}
 }

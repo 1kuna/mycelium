@@ -58,6 +58,10 @@ func (m *rehearsalMember) reopen(t *testing.T) {
 }
 
 func newRehearsalMember(t *testing.T, id uint64) *rehearsalMember {
+	return newTestMember(t, id, []uint64{4, 5})
+}
+
+func newTestMember(t *testing.T, id uint64, learners []uint64) *rehearsalMember {
 	t.Helper()
 	dir := t.TempDir()
 	root, err := os.OpenRoot(dir)
@@ -65,7 +69,7 @@ func newRehearsalMember(t *testing.T, id uint64) *rehearsalMember {
 		t.Fatal(err)
 	}
 	m := &rehearsalMember{root: root, member: id, projection: t.TempDir(), path: filepath.Join(dir, "raft.db"), preparedMember: &preparedMember{}}
-	if err := bootstrapLog(logPaths(m.path), testReplicaID(id), pb.ConfState{Voters: []uint64{1, 2, 3}, Learners: []uint64{4, 5}}); err != nil {
+	if err := bootstrapLog(logPaths(m.path), testReplicaID(id), pb.ConfState{Voters: []uint64{1, 2, 3}, Learners: learners}); err != nil {
 		t.Fatal(err)
 	}
 	m.reopen(t)

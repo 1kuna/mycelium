@@ -144,10 +144,13 @@ func (g *asyncPair) until(stop func() bool) {
 }
 
 func (g *asyncPair) call(ctx context.Context) *decisionCall {
+	return g.callAt(ctx, g.a.applied.Term)
+}
+func (g *asyncPair) callAt(ctx context.Context, term uint64) *decisionCall {
 	var data bytes.Buffer
 	in, err := command.Capture(&data, command.Request{Op: command.SetSetting, First: "key", Body: bytes.NewBufferString("true"), Length: 4})
 	g.check(err)
-	return &decisionCall{ctx: ctx, term: g.a.applied.Term, input: in, src: io.NewSectionReader(bytes.NewReader(data.Bytes()), 0, int64(data.Len())), choices: command.Facts{Canonicalizer: 1}, done: make(chan decisionReply, 1)}
+	return &decisionCall{ctx: ctx, term: term, input: in, src: io.NewSectionReader(bytes.NewReader(data.Bytes()), 0, int64(data.Len())), choices: command.Facts{Canonicalizer: 1}, done: make(chan decisionReply, 1)}
 }
 
 func TestAsyncPublication(t *testing.T) {

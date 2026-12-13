@@ -1,0 +1,270 @@
+package shared
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
+	"errors"
+	"math/big"
+	"net"
+	"slices"
+	"testing"
+	"time"
+
+	pb "go.etcd.io/raft/v3/raftpb"
+
+	"mycelium/v7/internal/command"
+)
+
+func laneIdentity(t *testing.T, cluster [16]byte, member uint64) tls.Certificate {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: new(big.Int).SetUint64(member), DNSNames: []string{peerName(cluster, member)},
+		NotBefore: time.Unix(0, 0), NotAfter: time.Now().Add(time.Hour),
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
+		KeyUsage:    x509.KeyUsageDigitalSignature}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv, Leaf: leaf}
+}
+
+func peerIdentities(t *testing.T) (peerIdentity, peerIdentity) {
+	cluster := [16]byte{1}
+	a, b := laneIdentity(t, cluster, 1), laneIdentity(t, cluster, 2)
+	return peerIdentity{cluster, 1, 2, a, b.Leaf}, peerIdentity{cluster, 2, 1, b, a.Leaf}
+}
+
+func lanePair(t *testing.T, a, b peerIdentity, boot [16]byte) (*peerSockets, *peerSockets, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	type result struct {
+		s   *peerSockets
+		err error
+	}
+	accepted := make(chan result, 1)
+	go func() {
+		s, err := b.pair(ctx, true, [16]byte{}, func(context.Context, peerLane) (net.Conn, error) {
+			return listener.Accept()
+		})
+		accepted <- result{s, err}
+	}()
+	var dialer net.Dialer
+	out, err := a.pair(ctx, false, boot, func(ctx context.Context, lane peerLane) (net.Conn, error) {
+		return dialer.DialContext(ctx, "tcp", listener.Addr().String())
+	})
+	if err != nil {
+		listener.Close()
+	}
+	in := <-accepted
+	if out != nil {
+		t.Cleanup(out.close)
+	}
+	if in.s != nil {
+		t.Cleanup(in.s.close)
+	}
+	return out, in.s, errors.Join(err, in.err)
+}
+
+func TestPeerTLSBinding(t *testing.T) {
+	a, b := peerIdentities(t)
+	var boot [16]byte
+	binary.BigEndian.PutUint64(boot[:8], a.local)
+	binary.BigEndian.PutUint64(boot[8:], 7)
+	first, server, err := lanePair(t, a, b, boot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.connection != server.connection || first.boot != server.boot || server.boot != boot {
+		t.Fatal("identity changed")
+	}
+	next, _, err := lanePair(t, a, b, boot)
+	if err != nil || next.connection == first.connection {
+		t.Fatal("redial reused binding", err)
+	}
+	bad := b
+	bad.peer = laneIdentity(t, a.cluster, a.local).Leaf
+	if _, _, err := lanePair(t, a, bad, boot); err == nil {
+		t.Fatal("accepted another certificate with the same name")
+	}
+	bad = b
+	bad.cluster[0]++
+	if _, err := bad.tlsConfig(controlPeer, true); err == nil {
+		t.Fatal("accepted foreign cluster")
+	}
+}
+
+func TestPeerControlFrame(t *testing.T) {
+	for _, kind := range []pb.MessageType{pb.MsgHeartbeat, pb.MsgHeartbeatResp, pb.MsgAppResp, pb.MsgVote, pb.MsgVoteResp, pb.MsgPreVote, pb.MsgPreVoteResp, pb.MsgTimeoutNow} {
+		m := pb.Message{From: 1, To: 2, Type: kind, Term: 7, LogTerm: 4, Index: 5, Commit: 5, Context: []byte("barrier")}
+		p, err := packetFor(m, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var data bytes.Buffer
+		if err := p.write(&data); err != nil {
+			t.Fatal(err)
+		}
+		event, err := readPeerFrame(&data, controlPeer, 1, 2)
+		if err != nil || event.message.String() != m.String() || data.Len() != 0 {
+			t.Fatal(kind, err)
+		}
+		for _, bad := range []peerFrame{
+			{From: 1, To: 2, Type: pb.MsgApp, Term: 7},
+			{From: 2, To: 1, Type: kind, Term: 7},
+			{From: 1, To: 2, Type: kind, Term: 7, Context: 1 << 31},
+			{From: 1, To: 2, Type: kind, Term: 7, Data: 1},
+		} {
+			if err := binary.Write(&data, binary.BigEndian, bad); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := readPeerFrame(&data, controlPeer, 1, 2); !errors.Is(err, command.ErrFormat) && !errors.Is(err, errPeerIdentity) && !errors.Is(err, ErrFrameTooLarge) {
+				t.Fatal("read beyond invalid header", err)
+			}
+		}
+	}
+}
+
+func TestPeerBulkCreditIsolation(t *testing.T) {
+	g := newAsyncPair(t)
+	a, b := peerIdentities(t)
+	out, in, err := lanePair(t, a, b, g.a.boot)
+	g.check(err)
+	limits := peerLimits{progress: 3 * time.Second, transfer: 8 * time.Second, bytesPerSecond: 64 << 20, snapshotBytes: 128 << 20}
+	entry, data := g.left.prepare(t, g.a.applied.Term, "true")
+	g.left.receive(t, 2, entry, data, entry.Term)
+	w := newPeerWriter(a, limits, out, g.left.files)
+	ctx, cancel := context.WithCancel(g.ctx)
+	done := make(chan error, 1)
+	go func() { done <- w.run(ctx) }()
+	defer func() { cancel(); <-done }()
+	g.check(w.prepare(entry))
+	// Stop at the first uncredited byte. Exercise real TLS reads while the
+	// bulk writer is waiting and one following append fills its mailbox.
+	g.check(in.bulk.SetReadDeadline(time.Now().Add(2 * time.Second)))
+	event, err := readPeerFrame(in.bulk, bulkPeer, a.local, b.local)
+	g.check(err)
+	if !event.prepare {
+		t.Fatal("missing preparation")
+	}
+	g.check(w.enqueue(event.message, false, nil))
+	if !errors.Is(w.enqueue(event.message, false, nil), ErrUnavailable) {
+		t.Fatal("unbounded append mailbox")
+	}
+	for i := range 64 {
+		m := pb.Message{From: 1, To: 2, Type: pb.MsgHeartbeat, Term: entry.Term, Context: []byte{byte(i)}}
+		if i%2 == 0 {
+			m.Type = pb.MsgVote
+		}
+		g.check(w.enqueue(m, false, nil))
+		g.check(in.control.SetReadDeadline(time.Now().Add(time.Second)))
+		got, err := readPeerFrame(in.control, controlPeer, 1, 2)
+		g.check(err)
+		if got.message.Type != m.Type || !slices.Equal(got.message.Context, m.Context) {
+			t.Fatal("control traffic reordered")
+		}
+	}
+	stream := peerStream{conn: in.bulk, limits: limits, deadline: time.Now().Add(3 * time.Second), buffer: make([]byte, maxAppendFrame)}
+	event.boot, event.connection = in.boot, in.connection
+	g.check(stream.receive(ctx, g.right.files, b.cluster, &event))
+	if event.pin == nil || event.pin.transfer.Connection != in.connection {
+		t.Fatal("received an unbound preparation")
+	}
+	g.check(event.pin.Close())
+	next, err := readPeerFrame(in.bulk, bulkPeer, 1, 2)
+	g.check(err)
+	if next.prepare || !bytes.Equal(next.message.Entries[0].Data, entry.Data) {
+		t.Fatal("append passed its preparation")
+	}
+}
+
+func TestPeerDecision(t *testing.T) {
+	g := newAsyncPair(t)
+	a, b := peerIdentities(t)
+	listen := func() *net.TCPListener {
+		listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		g.check(err)
+		t.Cleanup(func() { listener.Close() })
+		return listener
+	}
+	left, right := listen(), listen()
+	ctx, cancel := context.WithCancel(g.ctx)
+	defer cancel()
+	limits := peerLimits{progress: time.Second, transfer: 5 * time.Second, bytesPerSecond: 64 << 20, snapshotBytes: 128 << 20}
+	attach := func(d *asyncDriver, id peerIdentity, in, out *net.TCPListener) *peerNetwork {
+		endpoint := peerEndpoint{id.remote, id.peer, in, out.Addr().String()}
+		n, err := newPeerNetwork(ctx, id.cluster, id.local, id.certificate, []peerEndpoint{endpoint}, limits)
+		g.check(err)
+		d.send, d.preparePeer, d.replyPeer = n.send, n.prepare, n.reply
+		n.start(d)
+		return n
+	}
+	first := attach(g.a, a, left, right)
+	second := attach(g.b, b, right, left)
+	for _, d := range []*asyncDriver{g.a, g.b} {
+		select {
+		case event := <-d.control:
+			if !event.connected {
+				t.Fatal("expected authenticated pair")
+			}
+			g.check(d.receive(ctx, event))
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	// The server's binding acknowledgement precedes the dialer's return.
+	// Send a real control heartbeat once each outgoing writer is installed.
+	for _, n := range []*peerNetwork{first, second} {
+		for _, route := range n.routes {
+			select {
+			case <-route.ready:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		}
+	}
+	calls := []*decisionCall{g.call(ctx), g.call(ctx)}
+	calls[1].src = nil
+	owners := make(chan error, 2)
+	for _, d := range []*asyncDriver{g.a, g.b} {
+		go func() { owners <- d.run(ctx) }()
+	}
+	defer func() {
+		cancel()
+		for range 2 {
+			if err := <-owners; !errors.Is(err, context.Canceled) {
+				t.Error(err)
+			}
+		}
+	}()
+	for _, c := range calls {
+		g.a.commands <- c
+		select {
+		case reply := <-c.done:
+			g.check(reply.err)
+			if reply.root.Index != 3 || reply.root.Sequence != 1 {
+				t.Fatal(reply.root)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+}
