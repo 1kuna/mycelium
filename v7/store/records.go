@@ -116,6 +116,8 @@ type AppProgress struct {
 // Attempt is one grant of a job to a machine session. It stays live until
 // the worker proves exact release.
 type Attempt struct {
+	Disk          contract.DiskBudget              `json:"disk,omitzero"`
+	DiskOverrun   bool                             `json:"disk_overrun,omitempty"`
 	PlannedOn     contract.PlanSample              `json:"planned_on,omitzero"`
 	Ref           contract.AttemptRef              `json:"ref"`
 	Machine       string                           `json:"machine"`

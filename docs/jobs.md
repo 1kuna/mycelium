@@ -122,7 +122,7 @@ advanced:
 | `preemptible` | `false` | A non-resumable experiment that may restart from scratch to free a scarce host |
 | `isolation` | Credential protection for plain commands | `ci`, `sandboxed`, or `unsandboxed` with a reason ([native isolation](native-isolation.md)) |
 | `worker_data` | Normal | `ephemeral`: remove the attempt's data after acceptance (Linux) |
-| `disk` | Learned | Byte hints; `min_scratch_bytes` is a hard minimum |
+| `disk` | Known files and build estimates | Budget `scratch_bytes` (at least `min_scratch_bytes`), `output_bytes` and `checkpoint_bytes` together. `input_bytes` raises the staging estimate. [Disk admission](../skills/mycelium/references/submit.md#disk) |
 | `keep_on_failure` | None | Files a failed attempt publishes |
 | `logs` | `keep` | `none` discards stdout and stderr |
 

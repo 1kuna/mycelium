@@ -168,12 +168,15 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 		slices.Contains(c.Ready, r.Key) || r.PublicPackages && !c.PublicEnvironments {
 		return
 	}
+	// Keep the incumbent until the replacement clears the live resource
+	// checks. An empty key means the offer itself was withdrawn.
+	active := contract.OtherPreparation(c.Environments, r.Key)
+	reply.PrepareKey = active
 	state := c.Environments[r.Key]
 	if state.RetryAt != nil && w.now.Before(*state.RetryAt) {
 		return
 	}
 	p := m.Preparation
-	active := contract.OtherPreparation(c.Environments, r.Key)
 	if state.State == contract.EnvironmentBuilding {
 		reply.PrepareKey = r.Key
 		return
@@ -185,20 +188,27 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 	if !shared && !q.preparationRAM(w, m, c.Sample) {
 		return
 	}
-	mv := contract.MachineView{Inventory: m.Inventory, PublicEnvironments: c.PublicEnvironments}
+	room := c.Sample.DiskRoom()
+	for id := range q.attempts {
+		a := w.attemptOr(id)
+		if a.Machine == m.ID && a.Live() {
+			room = chargeAttemptDisk(room, c.Sample, a)
+		}
+	}
+	mv := contract.MachineView{Inventory: m.Inventory, PublicEnvironments: c.PublicEnvironments,
+		Cached: c.Cached, Ready: c.Ready, BuildStaging: c.BuildStaging}
 	var jobs []string
 	for _, id := range q.plan.PrewarmJobs[m.ID] {
 		j := w.jobOr(id)
 		if j == nil || j.State != contract.StateQueued || j.CancelledAt != nil {
 			continue
 		}
+		view := diskView(j)
 		if slices.ContainsFunc(q.variants[id], func(v contract.Variant) bool {
 			v = v.ForInventory(m.Inventory)
-			missing := v.MissingBeforeGrant(j.Spec.WorkerData == contract.WorkerDataEphemeral, &mv, c.Ready)
+			missing := v.MissingBeforeGrant(view.Ephemeral, &mv, c.Ready)
 			return missing != nil && missing.Key == r.Key && allowsEnvironment(&m.Inventory, v) &&
-				!slices.ContainsFunc(c.Sample.Disk, func(vol contract.DiskVolume) bool {
-					return vol.FreeBytes-vol.FloorBytes < missing.PreparationDisk(v.MinScratch, c.BuildStaging)
-				})
+				contract.ChargeDisk(room, missing.PreparationDisk(view.DiskBudget(v, &mv).Total(), c.BuildStaging)) >= 0
 		}) {
 			jobs = append(jobs, id)
 		}

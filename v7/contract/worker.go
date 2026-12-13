@@ -47,7 +47,7 @@ type Checkin struct {
 	PublicEnvironments bool                              `json:"public_environments,omitempty"` // can retain read-only public environments for ephemeral jobs
 	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`        // active and failed builds by recipe key
 	PreparationLog     *PreparationLog                   `json:"preparation_log,omitempty"`     // private to the receipt's job logs, never a planner input
-	BuildStaging       map[string]uint64                 `json:"build_staging"`                 // isolated build sizes by needed key; absent on older workers
+	BuildStaging       map[string]uint64                 `json:"build_staging"`                 // measured build sizes by needed key; absent on older workers
 }
 
 // LegacyRelease identifies an exact historical grant and its original
@@ -246,7 +246,7 @@ func (r *EnvironmentRecipe) PreparationDisk(scratch uint64, staging map[string]u
 		// The verified copy and the preallocated volume coexist at publication.
 		return max(scratch, 2*r.IsolatedStagingBytes(staging[r.Key]))
 	}
-	return scratch
+	return max(scratch, r.BuildBytes(staging[r.Key]))
 }
 
 const (
@@ -358,7 +358,8 @@ type PlanSample struct {
 
 // Launch is everything a worker needs to run one exact attempt.
 type Launch struct {
-	InteractiveReserveGB uint64 `json:"interactive_reserve_gb,omitempty"` // positive on queue-profiled hosts
+	Disk                 DiskBudget `json:"disk,omitzero"`
+	InteractiveReserveGB uint64     `json:"interactive_reserve_gb,omitempty"` // positive on queue-profiled hosts
 
 	PlannedOn        PlanSample               `json:"planned_on,omitzero"`
 	Ref              AttemptRef               `json:"ref"`

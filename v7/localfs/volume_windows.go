@@ -8,6 +8,9 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// Directory entries provide logical lengths on Windows.
+func AllocatedBytes(info os.FileInfo) uint64 { return uint64(info.Size()) }
+
 func Usage(path string) (free, total uint64, err error) {
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {

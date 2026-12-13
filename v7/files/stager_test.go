@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 )
@@ -235,6 +236,49 @@ func gitBlob(data string) string {
 	h := sha1.New()
 	fmt.Fprintf(h, "blob %d\x00%s", len(data), data)
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+func TestStalledSnapshotReleasesDiskForBuild(t *testing.T) {
+	rev := strings.Repeat("ab", 20)
+	downloading := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			fmt.Fprintf(w, `{"sha":"%s","siblings":[{"rfilename":"model","size":%d,"blobId":"%s"}]}`, rev, 2*mib, gitBlob("test"))
+			return
+		}
+		w.Write([]byte("a"))
+		w.(http.Flusher).Flush()
+		close(downloading)
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	root := t.TempDir()
+	sweep := NewSweeper().(*sweeper)
+	sweep.disk = func(string) (uint64, uint64, error) { return 40*gib + 3*mib, 1000 * gib, nil }
+	stager := NewStager(root, "", nil, sweep, WithHub(server.URL, "", server.Client()))
+	stager.hub.idle = 250 * time.Millisecond
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	work := t.TempDir()
+	go func() {
+		_, _, err := stager.model(ctx, contract.ModelSnapshot{Repo: "org/model", Revision: rev}, work)
+		result <- err
+	}()
+	select {
+	case <-downloading:
+	case err := <-result:
+		t.Fatalf("download did not reach body: %v", err)
+	}
+	if err := CheckHeadroom(ctx, sweep, root, 2*mib); err == nil {
+		t.Fatal("concurrent build spent the snapshot hold")
+	}
+	if err := <-result; err == nil || ctx.Err() != nil {
+		t.Fatalf("stalled transfer did not cancel independently: %v", err)
+	}
+	if err := CheckHeadroom(ctx, sweep, root, 2*mib); err != nil {
+		t.Fatalf("build could not retry after cancellation: %v", err)
+	}
 }
 
 func TestStageModelSnapshotFromTheHub(t *testing.T) {

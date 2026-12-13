@@ -255,7 +255,7 @@ func (c *Cache) acquirePublic(ctx context.Context, req contract.EnvRequest, logs
 	// Attempt-local installs and explicit wheel images have no ordinary
 	// shared disk admission. Reserve before journaling and downloading.
 	if c.sweep != nil && !req.Recipe.IsolatedImage() && (req.Recipe.LockedWheels() || req.PrivateRoot != "") {
-		hold, err := c.sweep.Need(ctx, c.root, c.measuredBytes(recipe))
+		hold, err := c.sweep.Need(ctx, c.root, req.Recipe.BuildBytes(c.measuredBytes(recipe)))
 		if err != nil {
 			return marker{}, false, err
 		}

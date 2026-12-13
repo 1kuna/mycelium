@@ -447,19 +447,31 @@ func TestPreparationCleanupHold(t *testing.T) {
 			w.cfg.Envs = cleanupBuilder{pending: &env.BuildCleanupPending{KillReturned: killed, Exited: exit}}
 			w.memoryAt = h.clock.Now()
 			w.sample = contract.Sample{FreeCPUs: 2, Pools: []contract.Pool{{Name: "ram", CapacityBytes: 16 << 30, FreeBytes: 12 << 30}}}
-			reply := contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: "env"}, PrepareKey: "env"}
+			reply := contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: "env", StagingEstimate: 1 << 30}, PrepareKey: "env"}
 			if shared {
 				reply.PrepareLimits = &contract.PreparationLimits{GrantBytes: 2 << 30, ReserveBytes: 8 << 30}
 			}
 			w.applyPreparation(reply)
-			w.stopPreparation()
+			if shared {
+				w.mu.Lock()
+				done := w.preparation.done
+				w.mu.Unlock()
+				w.applyPreparation(contract.CheckinReply{Needed: map[string]string{"env": "production"}})
+				select {
+				case <-done:
+				case <-time.After(time.Second):
+					t.Fatal("withdrawal did not cancel the builder")
+				}
+			} else {
+				w.stopPreparation()
+			}
 			h.clock.Advance(6 * time.Minute)
 			c := w.checkin()
 			report, occupied := c.Environments["env"]
 			if !c.BuildCleanup || occupied != shared || !shared && c.BuildRAM != 0 {
 				t.Fatalf("cleanup or slot: %+v, shared=%v", c, shared)
 			}
-			if shared && (c.BuildRAM != 2<<30 || report.CleanupElapsed != 6*time.Minute || report.Cause == nil || report.Cause.Code != contract.CauseBuildCleanup) {
+			if shared && (c.Sample.BuildDisk != 1<<30 || c.BuildRAM != 2<<30 || report.CleanupElapsed != 6*time.Minute || report.Cause == nil || report.Cause.Code != contract.CauseBuildCleanup) {
 				t.Fatalf("missing cleanup hold: %+v", c)
 			}
 			exit <- contract.Exit{Signaled: true}
@@ -467,7 +479,7 @@ func TestPreparationCleanupHold(t *testing.T) {
 				t.Fatal("released before kill returned")
 			}
 			close(killed)
-			if c := w.checkin(); c.BuildCleanup || c.BuildRAM != 0 || len(c.Environments) != 0 {
+			if c := w.checkin(); c.BuildCleanup || c.Sample.BuildDisk != 0 || c.BuildRAM != 0 || len(c.Environments) != 0 {
 				t.Fatalf("stale cleanup hold: %+v", c)
 			}
 		})
@@ -475,7 +487,7 @@ func TestPreparationCleanupHold(t *testing.T) {
 }
 
 func TestPreparationTimeoutAndYield(t *testing.T) {
-	for _, name := range []string{"timeout", "yield"} {
+	for _, name := range []string{"timeout", "yield", "withdrawn"} {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t)
 			entered := make(chan struct{}, 1)
@@ -496,6 +508,9 @@ func TestPreparationTimeoutAndYield(t *testing.T) {
 			h.w.mu.Unlock()
 			if name == "timeout" {
 				h.clock.Advance(2 * time.Hour)
+			} else if name == "withdrawn" {
+				// Still referenced by a queued job on another machine.
+				h.w.applyPreparation(contract.CheckinReply{Needed: needed})
 			} else {
 				h.w.applyPreparation(contract.CheckinReply{PrepareKey: "production", Needed: needed})
 			}
@@ -504,6 +519,9 @@ func TestPreparationTimeoutAndYield(t *testing.T) {
 			case <-time.After(time.Second):
 				h.w.stopPreparation()
 				t.Fatal("build kept the slot")
+			}
+			if h.w.preparation != nil || name == "withdrawn" && len(h.w.checkin().Environments) != 0 {
+				t.Fatal("withdrawn builder kept its slot or receipt")
 			}
 			report := h.w.prepFailures[recipe.Key]
 			if name == "timeout" {

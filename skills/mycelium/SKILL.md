@@ -58,6 +58,8 @@ For new inference work, start from your project's nearest measured **inference**
 - `needs.memory_gb` is total device memory, or RAM for CPU work. `needs.host_memory_gb` adds host RAM beside a GPU. Both share one pool on unified memory. Set hard minimums only when required.
 - Batch requests through one loaded model on one shareable card. Shard only when no single card fits. Set `needs.gpu.shardable: true`, declare the whole footprint, and split across `MYCE_GPU_COUNT`. [GPU recipes](references/gpu.md)
 
+For disk-heavy jobs, give peak scratch, output and checkpoint bytes in `advanced.disk`. Include `input_bytes` for downloads whose sizes are unknown at submission. A disk headroom wait clears automatically when an eligible machine has room. [Disk estimates and overruns](references/submit.md#disk)
+
 ## 5. Save progress
 
 For an existing adapter, follow the [checkpoint recipe](references/execution.md#checkpoints). In a fresh project without an adapter, use `myce init --resumable --entry train -- python train.py`.

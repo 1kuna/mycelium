@@ -285,6 +285,8 @@ type Sweeper interface {
 
 // DiskReservation holds the pending writes against the floor until release.
 type DiskReservation interface {
+	// SetPending updates a volume-wide hold after measuring attempt growth.
+	SetPending(bytes uint64)
 	// Allocate converts part of a private target's hold into physical space.
 	// The callback runs with admissions paused and returns true only if
 	// those bytes are physically allocated. Keep any remainder until cleanup.

@@ -34,6 +34,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
+	"mycelium/v7/localfs"
 	"mycelium/v7/procenv"
 )
 
@@ -234,6 +235,14 @@ func newCacheAt(root string, sweep contract.Sweeper, run contract.Runner, clock 
 	return c
 }
 
+// A private install participates in the same volume ledger but never
+// registers the attempt's files as shared eviction candidates.
+func (c *Cache) privateCache(root string) *Cache {
+	private := newCacheAt(root, nil, c.run, c.clock)
+	private.sweep = c.sweep
+	return private
+}
+
 func (c *Cache) envDir(key string) string { return filepath.Join(c.root, envsDir, key) }
 
 func (c *Cache) lockKey(key string) func() {
@@ -314,7 +323,7 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		// A cold image can replace a cold shared install after its usual admission.
 	}
 	if r.PrivateRoot != "" && !image && !imageSidecar {
-		private := newCacheAt(r.PrivateRoot, nil, c.run, c.clock)
+		private := c.privateCache(r.PrivateRoot)
 		r.PrivateRoot = ""
 		r.Recipe.PublicPackages = false
 		return private.Prepare(ctx, r)
@@ -395,7 +404,7 @@ func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRe
 			r.ViewRoot = "" // ordinary recipes retry through their regular installer
 		}
 		if r.PrivateRoot != "" {
-			private := newCacheAt(r.PrivateRoot, nil, c.run, c.clock)
+			private := c.privateCache(r.PrivateRoot)
 			r.CacheOnly = false
 			r.ViewRoot = ""
 			recipe.PublicPackages = false
@@ -427,7 +436,7 @@ func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contrac
 		return invalidRecipe(invalid("extension_variant_missing",
 			fmt.Sprintf("extension %s@%s has no variant for %s/%s/%s", x.Name, x.Version, r.Target.OS, r.Target.Arch, r.Target.Platform)))
 	}
-	extDir, err := c.extensionDir(x)
+	extDir, err := c.extensionDir(ctx, x)
 	if err != nil {
 		return err
 	}
@@ -548,7 +557,7 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 	if len(argv) == 0 {
 		return nil
 	}
-	extDir, err := c.extensionDir(x)
+	extDir, err := c.extensionDir(ctx, x)
 	if err != nil {
 		return err
 	}
@@ -694,15 +703,22 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		// A public image may have replaced this recipe's ordinary build,
 		// so its last published size counts too.
 		need = max(need, c.public.measuredBytes(publicRecipeKey(r)))
+	}
+	if req.ViewRoot != "" {
+		// Hold the shared installer estimate throughout a cold public build.
+		// A fallback below obtains a fresh hold after partial cleanup.
+		var viewHold contract.DiskReservation
 		if c.sweep != nil {
-			if err := files.CheckHeadroom(ctx, c.sweep, c.root, need); err != nil {
+			viewHold, err = c.sweep.Need(ctx, c.root, r.BuildBytes(need))
+			if err != nil {
 				return contract.Activation{}, err
 			}
 		}
-	}
-	if req.ViewRoot != "" {
 		req.Recipe.Key = publicRecipeKey(r)
 		act, viewErr := c.public.preparePublic(ctx, req)
+		if viewHold != nil {
+			viewHold.Release()
+		}
 		if viewErr == nil {
 			c.mu.Lock()
 			c.release(r.Key)
@@ -716,7 +732,7 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 	}
 	var hold contract.DiskReservation
 	if c.sweep != nil {
-		hold, err = c.sweep.Need(ctx, c.root, need)
+		hold, err = c.sweep.Need(ctx, c.root, r.BuildBytes(need))
 		if err != nil {
 			return contract.Activation{}, err
 		}
@@ -735,13 +751,13 @@ func (c *Cache) measuredBytes(key string) uint64 {
 	return c.measuredSizes()[key]
 }
 
-// IsolatedStaging reports measurements for needed image keys, even after eviction.
+// IsolatedStaging reports build measurements for needed keys, even after eviction.
 func (c *Cache) IsolatedStaging(needed map[string]string) map[string]uint64 {
 	out := map[string]uint64{}
 	if len(needed) == 0 {
 		return out
 	}
-	for _, cache := range []*Cache{c.public, c.project} {
+	for _, cache := range []*Cache{c, c.public, c.project} {
 		if cache == nil {
 			continue
 		}
@@ -1211,7 +1227,7 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 	if !ok {
 		return fail(fmt.Errorf("extension %s has no baseline for its check", x.Name))
 	}
-	extDir, err := c.extensionDir(x)
+	extDir, err := c.extensionDir(ctx, x)
 	if err != nil {
 		return err
 	}
@@ -1314,10 +1330,26 @@ func compareOutput(actual, expected []byte, b contract.ExtensionBaseline) error 
 }
 
 // extensionDir materializes an extension's files once per digest.
-func (c *Cache) extensionDir(x *contract.Extension) (string, error) {
+func (c *Cache) extensionDir(ctx context.Context, x *contract.Extension) (string, error) {
 	dir := filepath.Join(c.root, "ext", x.Digest)
 	if _, err := os.Stat(dir); err == nil {
 		return dir, nil
+	}
+	if c.sweep != nil {
+		budget, err := localfs.NewWriteBudget(c.root)
+		if err != nil {
+			return "", err
+		}
+		for name, data := range x.Files {
+			if err := budget.Add(name, uint64(len(data))); err != nil {
+				return "", err
+			}
+		}
+		hold, err := c.sweep.Need(ctx, c.root, budget.Bytes)
+		if err != nil {
+			return "", err
+		}
+		defer hold.Release()
 	}
 	tmp, err := os.MkdirTemp(filepath.Join(c.root), ".ext-")
 	if err != nil {

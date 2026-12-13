@@ -105,6 +105,14 @@ func (h *heldDiskReservation) Allocate(path string, bytes uint64, allocate func(
 	return false, errors.New("path is outside disk reservation")
 }
 
+func (h *heldDiskReservation) SetPending(bytes uint64) {
+	h.sweep.spaceMu.Lock()
+	defer h.sweep.spaceMu.Unlock()
+	if len(h.reservation.writes) == 0 {
+		h.reservation.total = bytes
+	}
+}
+
 func (h *heldDiskReservation) Release() {
 	h.sweep.spaceMu.Lock()
 	defer h.sweep.spaceMu.Unlock()

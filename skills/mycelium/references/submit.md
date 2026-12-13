@@ -161,8 +161,29 @@ advanced:
 
 `advanced.memory_limit_gb` is a hard cap. On older Linux kernels or for
 cgroups adopted from an older worker, a host kill after an earlier allocation
-failure can be reported as `memory_killed`. A job that runs out of disk is
-stopped at the host's free-space floor and retried where there is room.
+failure can be reported as `memory_killed`.
+
+## Disk
+
+Declare the bytes that can coexist during a run. This example allows 2 GiB of
+scratch, 1 GiB of outputs and 512 MiB for checkpoints.
+
+```yaml
+advanced:
+  disk:
+    scratch_bytes: 2147483648
+    output_bytes: 1073741824
+    checkpoint_bytes: 536870912
+```
+
+Mycelium uses the larger of `scratch_bytes` and `min_scratch_bytes`, adds
+outputs and checkpoints, and budgets separately for staging, restore and cold
+environment builds. Set `input_bytes` to the expected total staging footprint
+when manifests alone miss large downloads. Placement uses the larger estimate.
+
+If the job outgrows its declared running space, `myce status JOB_ID --history`
+reports the measured growth. The command continues while new starts on that
+host wait for space to recover.
 
 ## Isolation
 

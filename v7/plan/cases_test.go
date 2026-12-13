@@ -1361,6 +1361,77 @@ func TestWindowsAndWSLSharePhysicalLimits(t *testing.T) {
 	}
 }
 
+func TestSharedDiskBudgetCoversColdAndWarmRoutes(t *testing.T) {
+	a, b := node("a", 8, 64), node("b", 8, 64)
+	a.Role = "interactive"
+	a.Sample.Disk[0].FreeBytes = 51 * gb
+	a.BuildStaging = map[string]uint64{"main": 2 * gb, "side": gb}
+	j := cpuJob("job", 1, 1)
+	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "main"}
+	j.Variants[0].SidecarEnvironments = []contract.EnvironmentRecipe{{Key: "side"}}
+	j.Variants[0].MinScratch = gb
+	ref := contract.FileRef{SHA256: "upload", SizeBytes: int64(gb)}
+	j.Disk = contract.EstimateDisk(contract.Spec{
+		Disk:         &contract.DiskNeeds{ScratchBytes: 2 * gb, OutputBytes: gb, CheckpointBytes: gb},
+		SharedInputs: map[string]contract.SharedInput{"data": {SHA256: "archive", SizeBytes: int64(gb), UnpackedBytes: int64(gb)}},
+	}, contract.FileManifest{"data": ref}, contract.FileManifest{"resume": ref})
+	p := planChecked(t, snapshot([]contract.MachineView{a}, j))
+	if len(p.Starts) != 0 || p.DiskNeed[a.ID] != 12*gb || !strings.Contains(p.Reasons[j.ID].Detail, "disk headroom") {
+		t.Fatalf("cold route must wait for scratch, results, save, restore, inputs and builds: %+v", p)
+	}
+	p = planChecked(t, snapshot([]contract.MachineView{a, b}, j))
+	if st := startOf(p, j.ID); st == nil || st.Machine != b.ID {
+		t.Fatal("did not take the eligible peer")
+	}
+	a.Cached = []string{contract.FileKey(ref)}
+	a.Ready = []string{"main", "side"}
+	p = planChecked(t, snapshot([]contract.MachineView{a}, j))
+	if st := startOf(p, j.ID); st == nil || st.Disk.Growth != 4*gb || st.Disk.Setup != 4*gb {
+		t.Fatalf("warm cache still needs private copy, archive and restore: %+v", st)
+	}
+	j.Disk.OutputBytes = ^uint64(0)
+	if st := startOf(planChecked(t, snapshot([]contract.MachineView{a}, j)), j.ID); st != nil {
+		t.Fatal("disk declaration wrapped")
+	}
+}
+
+func TestDiskRoomAcrossGrantsAndRunningGrowth(t *testing.T) {
+	m := node("a", 8, 64)
+	m.Sample.Disk[0].FreeBytes = 45 * gb
+	a, b := cpuJob("a", 1, 1), cpuJob("b", 1, 1)
+	a.Disk.ScratchBytes, b.Disk.OutputBytes = 3*gb, 3*gb
+	p := planChecked(t, snapshot([]contract.MachineView{m}, a, b))
+	if len(p.Starts) != 1 {
+		t.Fatalf("same-pass promises overlap: %+v", p.Starts)
+	}
+	run(&m, &a, t0.Add(-time.Minute))
+	ref := m.Running[0].Ref
+	m.Running[0].Disk = contract.DiskBudget{Setup: 2 * gb, Growth: 3 * gb}
+	m.Running[0].Launching = true
+	canStart := func() bool {
+		return startOf(planChecked(t, snapshot([]contract.MachineView{m}, a, b)), b.ID) != nil
+	}
+	if canStart() {
+		t.Fatal("lost launch hold on next pass")
+	}
+	m.Running[0].Launching = false
+	if canStart() {
+		t.Fatal("lost unspent runtime growth")
+	}
+	m.Sample.DiskUsage = []contract.DiskReading{{Ref: ref, Bytes: gb}}
+	if !canStart() {
+		t.Fatal("already allocated bytes charged twice")
+	}
+	m.Sample.DiskUsage[0] = contract.DiskReading{Ref: ref, Bytes: 4 * gb, Recover: 6 * gb}
+	if canStart() {
+		t.Fatal("started beside an unrecovered overrun")
+	}
+	m.Sample.Disk[0].FreeBytes += gb
+	if !canStart() {
+		t.Fatal("did not reopen after free space recovered")
+	}
+}
+
 func TestScratchHoldRequestsWorkerReclamation(t *testing.T) {
 	m := node("a", 8, 64)
 	m.Sample.Disk[0].FreeBytes = 39 * gb

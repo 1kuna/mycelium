@@ -61,6 +61,9 @@ type attempt struct {
 	refusedSequence uint64
 	stop            *stopReq
 	frozenAt        time.Time
+	diskHold        contract.DiskReservation
+	diskReading     contract.DiskReading
+	diskBytes       uint64
 	reading         contract.AttemptReading
 	progress        *contract.ProgressReport
 	checkpoint      *contract.FileCheckpoint
@@ -162,6 +165,16 @@ func (w *worker) startLocked(l contract.Launch) {
 // clean. At shutdown it returns wherever it is and leaves the tree running.
 func (w *worker) life(a *attempt) {
 	defer w.wg.Done()
+	if a.proc != nil && a.launch.Disk.Growth != 0 {
+		// Adoption must preserve the live command even if free space fell.
+		hold, err := w.cfg.Sweeper.Need(a.ctx, a.dirs.Root, 0)
+		if err == nil {
+			hold.SetPending(a.launch.Disk.Growth)
+			w.mu.Lock()
+			a.diskHold = hold
+			w.mu.Unlock()
+		}
+	}
 	res := a.rec.Result
 	if a.replay && !w.prepareReplay(a) {
 		return
@@ -176,10 +189,16 @@ func (w *worker) life(a *attempt) {
 	}
 	if res == nil && a.proc != nil {
 		exit, ok := w.supervise(a)
+		if a.diskHold != nil {
+			a.diskHold.Release()
+		}
 		if !ok {
 			return
 		}
 		res = w.settle(a, exit)
+	} else if a.diskHold != nil {
+		// A refused start has no further growth to protect.
+		a.diskHold.Release()
 	}
 	if res != nil {
 		if !w.retryCustody(a, func() error {
@@ -339,8 +358,18 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	if err := makeDirs(a.dirs); err != nil {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}, err)
 	}
-	if err := files.CheckHeadroom(a.launchCtx, w.cfg.Sweeper, a.dirs.Root, l.Variant.MinScratch); err != nil {
+	growth := max(l.Disk.Growth, l.Variant.MinScratch)
+	hold, err := w.cfg.Sweeper.Need(a.launchCtx, a.dirs.Root, growth)
+	if err != nil {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "storage_full", Code: contract.CauseDiskHeadroom}, err)
+	}
+	w.mu.Lock()
+	a.diskHold = hold
+	w.mu.Unlock()
+	if l.Disk.Setup != 0 {
+		if err := files.CheckHeadroom(a.launchCtx, w.cfg.Sweeper, a.dirs.Root, l.Disk.Setup); err != nil {
+			return w.refuse(a, &contract.Cause{Operation: "staging", Class: "storage_full", Code: contract.CauseDiskHeadroom}, err)
+		}
 	}
 	w.mu.Lock()
 	rec := a.rec
@@ -543,6 +572,18 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	if npm != nil {
 		spec.ReadOnly = append(spec.ReadOnly, act.Dir)
 	}
+	var baseline *uint64
+	if l.Disk.Growth != 0 {
+		n, err := attemptBytes(a.launchCtx, a.dirs.Root)
+		if err != nil {
+			log.Printf("worker: %v: disk baseline unavailable, keeping the full growth reservation: %v", a.ref, err)
+		} else {
+			baseline = &n
+		}
+	}
+	if err := files.CheckHeadroom(a.launchCtx, w.cfg.Sweeper, a.dirs.Root, 0); err != nil {
+		return w.refuse(a, &contract.Cause{Operation: "start", Class: "storage_full", Code: contract.CauseDiskHeadroom}, err), nil
+	}
 	// The job runs only once its custody is on disk, so a restart at any
 	// point either finds the tree to adopt or knows no job process ran.
 	spec.Record = func(c contract.Custody) error {
@@ -550,6 +591,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		w.lockRecord(a)
 		a.rec.Custody, a.rec.StartedAt, a.rec.Setup, a.rec.Staging, a.rec.Staged = &c, now, now.Sub(a.rec.Granted), staging, staged
 		a.rec.ShieldsWheelCache = w.shieldsWheelCache
+		a.rec.DiskBaseline = baseline
 		a.rec.LogBase = a.spool.length() // the tree's output follows; nothing of it runs yet
 		err := w.writeRecordLocked(a, a.rec)
 		w.mu.Unlock()
@@ -782,11 +824,14 @@ func (w *worker) sharedHost(a *attempt) bool {
 // The grant already accounts for its own sample. A successor session starts
 // its sequence over, so its readings always supersede inherited grants.
 func (w *worker) admitStart(a *attempt) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.sample.DiskRoom() < 0 || w.sample.AtDiskFloor() {
+		return &contract.CauseError{Cause: contract.Cause{Operation: "start", Class: "storage_full", Code: contract.CauseDiskHeadroom}, Err: files.ErrNoRoom}
+	}
 	if w.cfg.Cluster == "" && !w.sharedHost(a) {
 		return nil
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	if w.attempts[a.ref] != a || a.launchCtx.Err() != nil {
 		return context.Canceled
 	}

@@ -47,6 +47,28 @@ func TestCopyAdmissionsReserveSharedVolumeHeadroom(t *testing.T) {
 	reservation.Release()
 }
 
+func TestRunningGrowthReservationTracksUnspentBytes(t *testing.T) {
+	volume := t.TempDir()
+	s := NewSweeper().(*sweeper)
+	free := uint64(46 * gib)
+	s.disk = func(string) (uint64, uint64, error) { return free, 1000 * gib, nil }
+	hold, err := s.Need(t.Context(), volume, 4*gib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Release()
+	free -= 3 * gib
+	hold.SetPending(gib)
+	if err := CheckHeadroom(t.Context(), s, volume, 2*gib); err != nil {
+		t.Fatalf("charged written data twice: %v", err)
+	}
+	free += 3 * gib
+	hold.SetPending(4 * gib)
+	if err := CheckHeadroom(t.Context(), s, volume, 3*gib); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("scratch cleanup lost the growth allowance: %v", err)
+	}
+}
+
 func TestReservationDoesNotSpendSpaceFreedByPendingWrite(t *testing.T) {
 	volume := t.TempDir()
 	s := NewSweeper().(*sweeper)
