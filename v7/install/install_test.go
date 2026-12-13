@@ -291,6 +291,34 @@ func TestInviteRedeemJoin(t *testing.T) {
 	if _, _, err := redeem(context.Background(), srv.URL, pin, inv.Ticket, "machine"); err == nil {
 		t.Fatal("a ticket redeemed twice")
 	}
+
+	// Reinvite the same dedicated worker after the owner disables retention.
+	t.Setenv(contract.EnvQueue, "")
+	t.Setenv(contract.EnvToken, "")
+	if err := os.WriteFile(filepath.Join(l.State(), "session"), []byte("saved session"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setRole := func(role string) {
+		t.Helper()
+		if Main([]string{"install", "worker", "--root", root, "--storage-role=" + role}, &out, &errOut) != 0 {
+			t.Fatal(errOut.String())
+		}
+	}
+	setRole(contract.NoRetainedData)
+	if err := c.Call(t.Context(), http.MethodPost, "/api/invites", map[string]int{"expires_seconds": 60}, &inv); err != nil {
+		t.Fatal(err)
+	}
+	if Main([]string{"join", "--queue", srv.URL, "--pin", pin, "--ticket", inv.Ticket, "--root", root}, &out, &errOut) != 0 {
+		t.Fatal(errOut.String())
+	}
+	again, err := client.ReadInstalled(l.Config())
+	if err != nil || again.Host != cfg.Host || again.StorageRole != contract.NoRetainedData {
+		t.Fatalf("reinvite kept identity=%t, storage role=%q: %v", again.Host == cfg.Host, again.StorageRole, err)
+	}
+	setRole("")
+	if cleared, err := client.ReadInstalled(l.Config()); err != nil || cleared.StorageRole != "" {
+		t.Fatalf("explicit clear left storage role %q: %v", cleared.StorageRole, err)
+	}
 }
 
 // Upgrade verifies the artifact against the signed manifest before it

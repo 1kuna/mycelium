@@ -320,6 +320,14 @@ type previous struct {
 	legacy bool
 }
 
+// An invite can change fleets. Carry the owner's storage policy independently
+// of settings such as the native roots granted to the previous fleet.
+func (p previous) carryStorageRole(n *contract.NodeConfig, explicit bool) {
+	if !p.legacy && !explicit && p.StorageRole != "" {
+		n.StorageRole = p.StorageRole
+	}
+}
+
 // carry fills every setting the previous install had and no flag set, so an
 // in-place install (an r6.77 swap or a v7 reinstall) keeps the listeners
 // pinned clients reach, the NAS root carried jobs stage from, the owner's
@@ -351,9 +359,9 @@ func (p previous) carry(n *contract.NodeConfig, set func(string) bool) {
 		keepGB("reserve-host-memory-gb", &n.ReserveGB, max(p.ReserveGB, p.ReserveHostGB))
 		keepList("native-read-root", &n.ReadRoots, p.ReadRoots)
 		keepList("native-exec-root", &n.ExecRoots, append(p.ExecRoots, p.ExecuteRoots...))
+		p.carryStorageRole(n, set("storage-role"))
 		if !p.legacy {
 			keep("role", &n.Role, p.Role)
-			keep("storage-role", &n.StorageRole, p.StorageRole)
 			keepGB("slice-gb", &n.SliceGB, p.SliceGB)
 			keepGB("slice-cores", &n.SliceCores, p.SliceCores)
 			keep("cgroup-slice", &n.Slice, p.Slice)

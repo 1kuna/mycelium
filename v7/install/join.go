@@ -324,7 +324,9 @@ func joinCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	if err != nil {
 		return err
 	}
-	s, err := Plan(l, contract.NodeConfig{Roles: []string{"worker"}, Role: "node", Personal: laptop()})
+	n := contract.NodeConfig{Roles: []string{"worker"}, Role: "node", Personal: laptop()}
+	readPrevious(l.Config()).carryStorageRole(&n, false)
+	s, err := Plan(l, n)
 	if err != nil {
 		return err
 	}
