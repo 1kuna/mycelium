@@ -458,6 +458,18 @@ func (t *Tx) Put(table, id string, v any, cols ...any) error {
 	if err != nil {
 		return err
 	}
+	// Most attempt updates advance a peak or phase. Naming job and live
+	// in the UPDATE would dirty both index pages on every such check-in.
+	if table == Attempts {
+		const update = "UPDATE attempts SET data=? WHERE id=? AND job=? AND live=?"
+		n, err := t.affected(table, false, update, data, id, cols[0], cols[1])
+		if err != nil {
+			return err
+		}
+		if n != 0 {
+			return t.change(Change{Table: table, ID: id, Op: "put", Data: data})
+		}
+	}
 	set := "data=excluded.data"
 	marks := "?,?"
 	for _, n := range names {

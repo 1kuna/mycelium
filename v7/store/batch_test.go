@@ -92,7 +92,7 @@ func TestBatchReplay(t *testing.T) {
 			if err != nil || r.Seq != seq {
 				t.Fatalf("apply %s: %+v %v", id, r, err)
 			}
-			for _, table := range []string{"meta", "changes", "sqlite_sequence", Files, Submissions, Extensions, Jobs, Logs, Receivers, CompletionDeliveries, SubmissionDeliveries} {
+			for _, table := range []string{"meta", "changes", "sqlite_sequence", Files, Submissions, Extensions, Jobs, Attempts, Logs, Receivers, CompletionDeliveries, SubmissionDeliveries} {
 				want, got := tableRows(t, ordinary, table), tableRows(t, d, table)
 				if !reflect.DeepEqual(got, want) {
 					t.Fatalf("%s: %s rows differ\ngot  %#v\nwant %#v", id, table, got, want)
@@ -101,6 +101,18 @@ func TestBatchReplay(t *testing.T) {
 		}
 	}
 	run("initial", func(tx *Tx) error {
+		a := &Attempt{Ref: contract.AttemptRef{Job: "job", Attempt: 1}}
+		if err := tx.PutAttempt(a); err != nil {
+			return err
+		}
+		a.PeakSamples = map[string]uint64{"ram": 42}
+		if err := tx.PutAttempt(a); err != nil {
+			return err
+		}
+		a.Released = true
+		if err := tx.PutAttempt(a); err != nil {
+			return err
+		}
 		for id, value := range []any{nil, int64(math.MinInt64), int64(math.MaxInt64), math.Copysign(0, -1), math.SmallestNonzeroFloat64, "", "a\x00\xff", []byte{0, 0xff}} {
 			if err := tx.Put(Files, itoa(id), id, value); err != nil {
 				return err

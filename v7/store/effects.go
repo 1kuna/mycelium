@@ -96,6 +96,13 @@ func (t *Tx) insert(table, stmt string, args ...any) (int64, error) {
 
 func (t *Tx) remove(table, where string, args ...any) (int64, error) {
 	stmt := "DELETE FROM " + table + " WHERE " + where
+	if t.stream != nil && (table == "changes" || appended[table] != nil) {
+		return t.stream.remove(table, where, args...)
+	}
+	return t.affected(table, true, stmt, args...)
+}
+
+func (t *Tx) affected(table string, deleting bool, stmt string, args ...any) (int64, error) {
 	if t.batch == nil && t.stream == nil {
 		res, err := t.tx.Exec(stmt, args...)
 		if err != nil {
@@ -103,10 +110,7 @@ func (t *Tx) remove(table, where string, args ...any) (int64, error) {
 		}
 		return res.RowsAffected()
 	}
-	if t.stream != nil && (table == "changes" || appended[table] != nil) {
-		return t.stream.remove(table, where, args...)
-	}
-	count, _, err := t.capture(table, true, stmt, args...)
+	count, _, err := t.capture(table, deleting, stmt, args...)
 	return count, err
 }
 

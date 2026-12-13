@@ -294,9 +294,36 @@ func TestColdTierFollowsIndexAgeAndBothVolumeFloors(t *testing.T) {
 	if _, err := os.Stat(coldPath(newer)); !missing(err) {
 		t.Fatalf("also copied a newer blob: %v", err)
 	}
-	clock.Advance(coldMinAge)
+	open := c.open
+	c.open = func() (*os.Root, error) {
+		t.Fatal("reopened cold storage while enough bytes were aging")
+		return nil, nil
+	}
+	for range 29 {
+		clock.Advance(time.Minute)
+		runCold(t, c, 0)
+	}
+	c.open = open
+	clock.Advance(time.Minute)
 	runCold(t, c, 1)
 	assertHot(t, s, old, false)
+	assertHot(t, s, newer, true)
+}
+
+func TestColdTierStopsWhenSpaceReturnsDuringCopy(t *testing.T) {
+	s, c, index, _ := coldFixture(t)
+	old := putHot(t, s, index, "oldest")
+	newer := putHot(t, s, index, "newer")
+	s.disk = func(string) (uint64, uint64, error) {
+		if _, err := os.Stat(blobPath(c.path, old.SHA256)); err == nil {
+			return 250, 1000, nil
+		}
+		return 150, 1000, nil
+	}
+	runCold(t, c, 0)
+	if len(c.pending) != 1 || c.pending[old.SHA256].info == nil {
+		t.Fatal("did not stop after the first copy")
+	}
 	assertHot(t, s, newer, true)
 }
 

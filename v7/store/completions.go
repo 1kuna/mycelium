@@ -108,7 +108,7 @@ func completionLane(target string, supersedesCutoff time.Time) webhookLane {
 			WHERE parent.id = completion_deliveries.id AND (
 				json_extract(parent.data, '$.state') = 'succeeded' OR NOT EXISTS (
 					SELECT 1 FROM json_each(parent.data, '$.children') AS child
-					JOIN jobs AS piece ON piece.id = child.value WHERE piece.live = 1
+					CROSS JOIN jobs AS piece ON piece.id = child.value WHERE piece.live = 1
 				)
 			)
 		)`,
@@ -117,8 +117,10 @@ func completionLane(target string, supersedesCutoff time.Time) webhookLane {
 	}
 }
 
+// Both IDs are strings. Remove the column's TEXT affinity so SQLite can
+// seek the JSON expression index instead of scanning every retained job.
 const completionNotSuperseded = `NOT EXISTS (SELECT 1 FROM jobs
-	WHERE ` + supersedesJob + ` = completion_deliveries.id AND (live = 1 OR finished >= :supersedes_cutoff))`
+	WHERE ` + supersedesJob + ` = +completion_deliveries.id AND (live = 1 OR finished >= :supersedes_cutoff))`
 
 type CompletionHead struct {
 	Job     Job

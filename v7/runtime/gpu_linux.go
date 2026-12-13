@@ -58,6 +58,7 @@ func deviceNodes(devices []contract.Device) []string {
 // deviceMemory sums device memory belonging to the members of one attempt.
 func deviceMemory(devices []contract.Device, pids []int, cuda computeMemory) (map[string]uint64, error) {
 	out := map[string]uint64{}
+	byPCI := map[string]string{}
 	for _, d := range devices {
 		pci := strings.ToLower(d.Identity)
 		switch d.Platform {
@@ -76,11 +77,13 @@ func deviceMemory(devices []contract.Device, pids []int, cuda computeMemory) (ma
 				out[d.ID] += v.bytes
 			}
 		case "xpu":
-			byPCI := map[string]string{pci: d.ID}
-			for _, pid := range pids {
-				if err := drmMemory(pid, byPCI, out); err != nil {
-					return nil, err
-				}
+			byPCI[pci] = d.ID
+		}
+	}
+	if len(byPCI) != 0 {
+		for _, pid := range pids {
+			if err := drmMemory(fmt.Sprintf("/proc/%d", pid), byPCI, out); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -141,8 +144,8 @@ func normalizePCI(s string) string {
 
 // drmMemory adds one process's resident VRAM per DRM client, counting each
 // client once however many descriptors share it.
-func drmMemory(pid int, byPCI map[string]string, out map[string]uint64) error {
-	dir := fmt.Sprintf("/proc/%d/fdinfo", pid)
+func drmMemory(proc string, byPCI map[string]string, out map[string]uint64) error {
+	dir := filepath.Join(proc, "fdinfo")
 	entries, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
 		return nil // the process exited between the membership and fdinfo reads
@@ -152,6 +155,13 @@ func drmMemory(pid int, byPCI map[string]string, out map[string]uint64) error {
 	}
 	seen := map[string]bool{}
 	for _, e := range entries {
+		// A pipe, socket or anonymous inode cannot be a DRM device. Avoid
+		// reading its fdinfo (potentially every watch on an epoll fd).
+		// Keep checking all file paths, including renamed device nodes.
+		target, _ := os.Readlink(filepath.Join(proc, "fd", e.Name()))
+		if strings.HasPrefix(target, "pipe:[") || strings.HasPrefix(target, "socket:[") || strings.HasPrefix(target, "anon_inode:") {
+			continue
+		}
 		f, err := os.Open(filepath.Join(dir, e.Name()))
 		if os.IsNotExist(err) {
 			continue // the descriptor was closed
