@@ -42,7 +42,7 @@ func TestMemberFailover(t *testing.T) {
 		must(t, l.Close())
 	}
 	e := newEnv(t)
-	job := spec()
+	job := spec("restore")
 	job.Resumable, job.CheckpointPolicy = true, "local_files"
 	e.submit(job)
 	grant := e.start("publisher", "session")
