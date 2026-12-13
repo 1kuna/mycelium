@@ -330,6 +330,14 @@ type Runner interface {
 	Adopt(ctx context.Context, c Custody, logs io.Writer, from int64) (Process, error)
 }
 
+type EvalInputs struct {
+	Machine       string       `json:"machine"`
+	SessionSHA256 string       `json:"session_sha256"`
+	Inventory     string       `json:"inventory"`
+	Source        FileRef      `json:"source"`
+	Files         FileManifest `json:"files"`
+}
+
 type ProcessSpec struct {
 	Target          ExecutionTarget
 	Ref             AttemptRef
@@ -357,8 +365,9 @@ type ProcessSpec struct {
 	StreamLogsOnly  bool     // private installer output goes to Logs without a recovery spool
 	Logs            io.Writer
 
-	PlainPayload bool     // native payload, eligible for a dedicated job user on macOS
-	InputPaths   []string // verified local shared inputs and snapshots
+	PlainPayload bool        // native payload, eligible for a dedicated job user on macOS
+	InputPaths   []string    // verified local shared inputs and snapshots
+	Eval         *EvalInputs // private launch evidence for a directly executed eval sidecar
 	// Record, when set, makes the tree's custody durable. Start calls it once
 	// the tree's supervisor exists and before any job process runs; the job
 	// runs only after it returns nil, and an error ends the tree and Start.
@@ -430,6 +439,7 @@ type Custody struct {
 	Birth  string      `json:"birth"` // process start identity; guards PID reuse
 	Group  string      `json:"group"` // cgroup path or process-group id
 	Dirs   AttemptDirs `json:"dirs"`
+	Eval   bool        `json:"eval,omitempty"` // supervisor owns a protected eval receipt path
 }
 
 type Exit struct {

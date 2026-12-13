@@ -3,7 +3,12 @@
 A manifest enumerates concrete candidates (the expanded grid). Version 1 uses
 the reference GGUF itself, plus an optional separately pinned draft. All units
 are integers. Durations use microseconds, memory and file sizes use bytes.
+
+Passing evidence comes from the operator's runner against a witnessed
+sidecar. Job outputs are archival only. Slice 2 supplies the runner, cold
+and warm repetitions, mixed bursts and shared-hardware measurements.
 """
+from collections.abc import Callable
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -12,6 +17,7 @@ import math
 import os
 from pathlib import Path
 import re
+from typing import Any
 
 from .checkpoint import _atomic_local
 from .gguf import check_shards
@@ -222,9 +228,37 @@ def _memory_fields(hardware):
     return ("combined_bytes",) if hardware["layout"] == "unified" else ("host_bytes", "device_bytes")
 
 
+def _design_cells(grid: dict, window: int) -> None:
+    """Require six size classes. Every declared size gets its own occupancy sweep."""
+    required = {(prompt, output) for prompt in ("short", "intermediate", "near-full")
+                for output in ("short", "sustained")}
+    full = False
+    for bucket in grid.values():
+        prompt, output = bucket["prompt_tokens"], bucket["output_tokens"]
+        full |= prompt + output == window
+        if prompt <= min(512, window // 8):
+            length = "short"
+        elif 1024 <= prompt <= window // 2:
+            length = "intermediate"
+        elif 8 * prompt >= 7 * window:
+            length = "near-full"
+        else:
+            continue
+        if output <= 128:
+            required.discard((length, "short"))
+        elif output >= 512:
+            required.discard((length, "sustained"))
+    if required:
+        missing = ", ".join(f"{p} prompt × {o} generation" for p, o in sorted(required))
+        raise ValueError(f"missing workload cells: {missing}")
+    if not full:
+        raise ValueError("missing full-window context bucket")
+
+
 def _coverage(grid, report, candidate, hardware):
     if not isinstance(grid, dict):
         raise ValueError("missing predeclared context buckets")
+    _design_cells(grid, candidate["window"])
     limits = report["limits"]
     if not isinstance(limits, dict):
         raise ValueError("missing resource envelope")
@@ -256,32 +290,74 @@ def _coverage(grid, report, candidate, hardware):
             count = len(trials.get(occupancy, ()))
             if count < 3:
                 raise ValueError(f"insufficient samples for {name} at occupancy {occupancy}: {count}/3")
-    if not any(bucket["prompt_tokens"] + bucket["output_tokens"] == candidate["window"]
-               for bucket in grid.values()):
-        raise ValueError("missing full-window context bucket")
-    if len({bucket["prompt_tokens"] for bucket in grid.values()}) < 3:
-        raise ValueError("expected short, intermediate and near-full prompt buckets")
-    if len({bucket["output_tokens"] for bucket in grid.values()}) < 2:
-        raise ValueError("expected short and sustained generation buckets")
 
 
-def _artifacts(manifest, candidate):
-    """Names in the worker's verified launch input manifest."""
+def _sources(manifest: dict, candidate: dict) -> dict:
     target = manifest["target"]
-    files = {}
     sources = {"target": target["reference"]}
     if candidate["draft"]:
         sources["draft"] = next(source for source in manifest["draft_sources"]
                                 if digest(source) == candidate["draft"]["source"])
-    for role, source in sources.items():
-        for part in source["files"]:
-            files[role + "/" + part["name"]] = dict(sha256=part["sha256"], size_bytes=part["size_bytes"])
-    for kind in ("adapters", "processors"):
-        for i, sha in enumerate(target[kind]):
-            files[f"{kind}/{i}"] = dict(sha256=sha)
-    for kind in ("binary", "archive", "environment"):
-        files["engine/" + kind] = dict(sha256=candidate["engine"][kind])
-    return files
+    return sources
+
+
+def _arguments(manifest: dict, candidate: dict, port: str) -> dict[str, list[str]]:
+    """The direct GGUF adapter owns every option spelling and its position."""
+    target = manifest["target"]
+    if target["adapters"] or target["processors"]:
+        raise ValueError("unverified adapters or processors")
+    sources = _sources(manifest, candidate)
+    args = {
+        "engine.binary": ["engine/binary"],
+        "target.path": ["-m", "target/" + sources["target"]["files"][0]["name"]],
+        "target.model": ["--alias", target["model"]],
+        "host": ["--host", "localhost"],
+        "port": ["--port", port],
+        "api-key-file": ["--api-key-file", "relay.key"],
+        "slots": ["--parallel", str(candidate["slots"])],
+        "window": ["--ctx-size", str(candidate["window"] * candidate["slots"])],
+        "kv_k": ["-ctk", candidate["kv_k"]],
+        "kv_v": ["-ctv", candidate["kv_v"]],
+        "batch": ["--batch-size", str(candidate["batch"])],
+        "microbatch": ["--ubatch-size", str(candidate["microbatch"])],
+        "threads": ["--threads", str(candidate["threads"])],
+        "offload": ["-ngl", candidate["offload"]],
+        "context-shift": ["--no-context-shift"],
+    }
+    draft = candidate["draft"]
+    if draft:
+        args.update({
+            "draft.path": ["-md", "draft/" + sources["draft"]["files"][0]["name"]],
+            "draft.method": ["--spec-type", draft["method"]],
+            "draft.depth": ["--spec-draft-n-max", str(draft["depth"])],
+            "draft.kv_k": ["--spec-draft-type-k", draft["kv_k"]],
+            "draft.kv_v": ["--spec-draft-type-v", draft["kv_v"]],
+        })
+    # No free-form aliases that could override a typed option later in argv.
+    switches = {"kv-unified", "cont-batching", "jinja", "metrics", "webui", "slots", "mmproj"}
+    values = {"fit", "flash-attn", "load-mode", "lazy-mode", "threads-http", "threads-batch",
+              "spec-draft-threads", "spec-draft-threads-batch", "cache-ram", "ctx-checkpoints",
+              "reasoning-format", "kv-unified-per-slot"}
+    flags = candidate["flags"]
+    if flags.get("fit") != "off" or flags.get("kv-unified-per-slot", candidate["window"]) != candidate["window"]:
+        raise ValueError("expected fit off and matching kv-unified-per-slot")
+    for name, value in sorted(flags.items()):
+        if name in switches and type(value) is bool:
+            option = [("--" if value else "--no-") + name]
+        elif name in values and type(value) in (str, int) and not str(value).startswith("-"):
+            option = ["--" + name, str(value)]
+        else:
+            raise ValueError(f"unsupported or conflicting flags.{name}")
+        args["flags." + name] = option
+    return args
+
+
+def sidecar_command(manifest: dict, candidate: dict) -> list[str]:
+    """Build the frozen eval's argv. The runtime expands its own port."""
+    manifest = parse_manifest(_canonical(manifest))
+    if candidate not in manifest["candidates"]:
+        raise ValueError("unknown intended candidate")
+    return [word for words in _arguments(manifest, candidate, "{port}").values() for word in words]
 
 
 def _allocation(job):
@@ -292,23 +368,61 @@ def _allocation(job):
                 session=job["session"], devices=job["allocated_devices"])
 
 
-def _verify_launch(launch, job, hardware, candidate, manifest, limits):
-    allocation = _allocation(job)
-    if launch["allocation"] != allocation or launch["execution"] != digest(hardware):
-        raise ValueError("execution differs from observed attempt")
-    devices = allocation["devices"]
-    if (len(devices) != len(set(devices)) or len(devices) != candidate["cards"]
-            or launch["cores"] != candidate["cores"]):
-        raise ValueError("queue allocation differs from CPU or device envelope")
-    for name, expected in _artifacts(manifest, candidate).items():
-        if not expected.items() <= launch["files"].get(name, {}).items():
-            raise ValueError(f"missing or mismatched staged artifact: {name}")
+def _match(field: str, actual: Any, expected: Any) -> None:
+    if type(actual) is not type(expected) or actual != expected:
+        raise ValueError(f"launch mismatch: {field}")
+
+
+def _verify_launch(launch: dict, allocation: dict, hardware: dict, candidate: dict, manifest: dict) -> None:
+    if "sidecar" not in launch:
+        raise ValueError("missing independent launcher receipt")
+    for field, expected in allocation.items():
+        _match(field, launch["allocation"].get(field), expected)
+    _match("execution", launch["execution"], digest(hardware))
+    sidecar = launch["sidecar"]
+    _match("ref.id", sidecar["ref"].get("id"), allocation["job"])
+    _match("ref.attempt", sidecar["ref"].get("attempt"), allocation["attempt"])
+    for field in ("machine", "devices"):
+        _match(field, sidecar[field], allocation[field])
+    _match("session", sidecar["session_sha256"], hashlib.sha256(allocation["session"].encode()).hexdigest())
+    for field in ("inventory", "device_fingerprints"):
+        _match(field, sidecar[field], launch[field])
+    _match("cards", len(set(sidecar["devices"])), candidate["cards"])
+    _match("devices", len(sidecar["devices"]), candidate["cards"])
+    _match("cores", sidecar["cores"], candidate["cores"])
+    _match("engine.binary", sidecar.get("binary"), candidate["engine"]["binary"])
+    _match("engine.environment", sidecar["source"]["sha256"], candidate["engine"]["environment"])
+    files = sidecar["files"]
+    _match("engine.archive", files.get("engine/archive", {}).get("sha256"), candidate["engine"]["archive"])
+    if not files.get("relay.key", {}).get("size_bytes"):
+        raise ValueError("missing staged relay.key")
+    # Nothing may overlay a library from the frozen runtime bundle.
+    for name in files:
+        if (name not in ("engine/archive", "relay.key")
+                and not re.fullmatch(r"(target|draft)/[\w.-]+\.gguf", name, re.ASCII | re.I)):
+            raise ValueError(f"unexpected staged artifact: {name}")
+    for role, source in _sources(manifest, candidate).items():
+        for part in source["files"]:
+            path = role + "/" + part["name"]
+            for field in ("size_bytes", "sha256"):
+                _match(f"{path}.{field}", files.get(path, {}).get(field), part[field])
+    _positive(sidecar, "port")
+    argv = sidecar["argv"]
+    offset = 0
+    for field, words in _arguments(manifest, candidate, str(sidecar["port"])).items():
+        _match(field, argv[offset:offset + len(words)], words)
+        offset += len(words)
+    if len(argv) != offset:
+        raise ValueError("launch mismatch: extra serving flags")
+
+
+def _queue_peaks(job: dict, allocation: dict, hardware: dict, limits: dict) -> dict:
     current = next((row for row in job.get("memory_attempts", [])
                     if all(row.get(k) == allocation[k] for k in ("attempt", "machine", "session"))), {})
     pools = (current.get("memory_peak") or {}).get("pools_gb") or {}
     required = {"ram": _memory_fields(hardware)[0]}
     if hardware["layout"] == "discrete":
-        required.update(dict.fromkeys(devices, "device_bytes"))
+        required.update(dict.fromkeys(allocation["devices"], "device_bytes"))
     peaks = {}
     for pool, field in required.items():
         peaks[pool] = math.ceil(pools.get(pool, 0) * (1 << 30))
@@ -381,82 +495,116 @@ class QualificationStore:
                        or (not d.get("unified") and d["memory_bytes"] != hardware["device_bytes"])
                        for d in assigned)):
             raise ValueError("execution class differs from queue inventory")
-        return dict(execution=digest(hardware), inventory=key[0], device_fingerprints=digest(list(key[1])))
+        return hardware, dict(execution=digest(hardware), inventory=key[0], device_fingerprints=list(key[1]))
 
-    def observe(self, job_id, custody_dir, classes):
-        """Capture a running eval independently of its output.
+    def observe(self, job_id: str, custody_dir: Path, classes: dict, manifest: dict, candidate: dict,
+                measure: Callable[[int], dict]) -> None:
+        """Run the operator's measurement callback against the witnessed port.
 
-        The operator supplies a protected worker custody directory and probed
-        classes keyed by (inventory fingerprint, allocated device fingerprints).
-        A started command proves the worker verified every launch.inputs file
-        before execution. Never use the job's work directory or a job output.
+        The operator supplies the protected worker custody directory, classes
+        keyed by inventory and device fingerprints, and an independent runner.
+        Only that runner supplies the verdict, samples and limits. Its call is
+        bracketed by current custody checks. The job supplies no report.
         """
+        manifest = parse_manifest(_canonical(manifest))
+        candidate = _parse(_canonical(candidate))
+        if candidate not in manifest["candidates"]:
+            raise ValueError("unknown intended candidate")
         job = self.client.get(job_id)
         allocation = _allocation(job)
         if (job["id"] != job_id or not re.fullmatch("[A-Za-z0-9_-]+", job_id)
                 or job["state"] != "running" or job["spec"]["class"] != "eval"):
             raise ValueError("expected running eval")
-        observation = self._execution_class(allocation, classes)
-        custody = _parse((Path(custody_dir) / f"{job_id}-{job['attempt']}.json").read_bytes())
+        hardware, observation = self._execution_class(allocation, classes)
+        custody_path = Path(custody_dir) / f"{job_id}-{job['attempt']}.json"
+        custody = _parse(custody_path.read_bytes())
         launch = custody["launch"]
         ref = dict(id=job_id, attempt=job["attempt"])
-        if (custody["ref"] != ref or launch["ref"] != ref or custody["session"] != job["session"]
-                or (custody.get("custody") or {}).get("ref") != ref
-                or not custody.get("started_at") or custody.get("released")
-                or launch["project"] != job["spec"]["project"] or launch["class"] != "eval"
-                or launch["devices"] != allocation["devices"]):
-            raise ValueError("worker custody differs from queue attempt")
-        files = launch.get("inputs")
-        if not files:
-            raise ValueError("missing staged artifacts")
-        observation.update(allocation=allocation, cores=launch["cores"], files=files)
+        supervisor = custody.get("custody") or {}
+        _match("custody.ref", custody["ref"], ref)
+        _match("custody.session", custody["session"], allocation["session"])
+        _match("custody.supervisor.ref", supervisor.get("ref"), ref)
+        _match("custody.launch.ref", launch["ref"], ref)
+        _match("custody.project", launch["project"], allocation["project"])
+        _match("custody.class", launch["class"], "eval")
+        _match("custody.devices", launch["devices"], allocation["devices"])
+        _match("custody.isolation", launch["variant"].get("isolation"), "sandboxed")
+        if not custody.get("started_at") or custody.get("released") or custody.get("result"):
+            raise ValueError("worker custody is no longer running")
+        if supervisor.get("eval") is not True:
+            raise ValueError("missing protected eval launcher")
+        path = Path(supervisor["dirs"]["Root"]) / ".myce-eval.json"
+        try:
+            sidecar = _parse(path.read_bytes())
+        except FileNotFoundError as exc:
+            raise ValueError("missing independent launcher receipt") from exc
+        _match("supervisor", sidecar["leader"], supervisor["leader"])
+        _match("cores", sidecar["cores"], launch["cores"])
+        _match("source", sidecar["source"], launch.get("source"))
+        _match("staged artifacts", sidecar["files"], launch.get("inputs"))
+        observation.update(allocation=allocation, sidecar=sidecar)
+        _verify_launch(observation, allocation, hardware, candidate, manifest)
+        report = _parse(_canonical(measure(sidecar["port"])))
+        _match("candidate", report["candidate"], digest(candidate))
+        _validate_report(report, manifest, hardware)
         current = self.client.get(job_id)
-        if current["state"] != "running" or _allocation(current) != allocation:
+        after = _parse(custody_path.read_bytes())
+        if (current["state"] != "running" or _allocation(current) != allocation
+                or after.get("custody") != supervisor or after["session"] != allocation["session"]
+                or after.get("released") or after.get("result") or _parse(path.read_bytes()) != sidecar):
             raise ValueError("attempt changed during observation")
+        evidence = dict(launch=observation, report=report)
         path = self._launch_path(job)
         with self._writer():
             self._load()
             if path.exists():
-                if _parse(path.read_bytes()) != observation:
+                if _parse(path.read_bytes()) != evidence:
                     raise ValueError("conflicting launch observation")
             else:
-                _atomic_local(path, _canonical(observation))
+                _atomic_local(path, _canonical(evidence))
 
-    def record(self, manifest, hardware, job_id, data, *, measurement=None):
-        """Import accepted report.json bytes. Historical observations cannot pass.
-
-        The operator supplies a compact summary for reports predating the bound
-        schema. A passing report must itself contain every binding and sample.
-        """
+    def record(self, manifest, hardware, job_id, data=None, *, measurement=None):
+        """Seal an observed trial after release, or archive accepted job bytes."""
         manifest = parse_manifest(_canonical(manifest))
         hardware = _parse(_canonical(hardware))
         _execution(hardware)
-        data = bytes(data)
         job = self.client.get(job_id)
-        ref = (job.get("output_refs") or {}).get("report.json")
         if (job["id"] != job_id or job["state"] != "succeeded" or job["exit_code"] != 0
-                or not job.get("release_confirmed") or job["spec"]["class"] != "eval"
-                or not ref or ref["size_bytes"] != len(data)
-                or ref["sha256"] != hashlib.sha256(data).hexdigest()):
+                or not job.get("release_confirmed") or job["spec"]["class"] != "eval"):
             raise ValueError("expected a released, accepted eval result")
-        if measurement is None:
-            report = _parse(data)
-        else:
-            report = _parse(_canonical(measurement))
-            if report["disposition"] != "measured":
-                raise ValueError("historical evidence is measurement only")
-        candidate = _validate_report(report, manifest, hardware)
         receipt = dict(job=job_id, attempt=job["attempt"], project=job["spec"]["project"],
-                       finished_at=job["finished_at"], sha256=ref["sha256"], size_bytes=len(data))
+                       finished_at=job["finished_at"])
+        if data is None:
+            if measurement is not None:
+                raise ValueError("historical evidence needs accepted result bytes")
+            try:
+                evidence = _parse(self._launch_path(job).read_bytes())
+            except FileNotFoundError as exc:
+                raise ValueError("missing independent launch observation") from exc
+            if "report" not in evidence or "launch" not in evidence:
+                raise ValueError("missing independent runner evidence")
+            report = evidence["report"]
+            data = _canonical(report)
+            receipt["launch"] = evidence["launch"]
+        else:
+            data = bytes(data)
+            ref = (job.get("output_refs") or {}).get("report.json")
+            if (not ref or ref["size_bytes"] != len(data)
+                    or ref["sha256"] != hashlib.sha256(data).hexdigest()):
+                raise ValueError("expected a released, accepted eval result")
+            report = _parse(data) if measurement is None else _parse(_canonical(measurement))
+            if measurement is not None and report["disposition"] != "measured":
+                raise ValueError("historical evidence is measurement only")
+            if report["disposition"] == "pass":
+                raise ValueError("job output cannot supply a pass, expected independent launcher and runner evidence")
+        candidate = _validate_report(report, manifest, hardware)
+        receipt.update(sha256=hashlib.sha256(data).hexdigest(), size_bytes=len(data))
         _positive(receipt, "attempt")
         _strings(receipt, "job project finished_at")
         if report["disposition"] == "pass":
-            try:
-                launch = _parse(self._launch_path(job).read_bytes())
-            except FileNotFoundError as exc:
-                raise ValueError("missing independent launch observation") from exc
-            receipt["peak_bytes"] = _verify_launch(launch, job, hardware, candidate, manifest, report["limits"])
-            receipt["launch"] = launch
+            allocation = _allocation(job)
+            _verify_launch(receipt["launch"], allocation, hardware, candidate, manifest)
+            receipt["peak_bytes"] = _queue_peaks(job, allocation, hardware, report["limits"])
         record = dict(manifest=manifest, execution=hardware, report=report, receipt=receipt)
         recipe = digest(record)
         trial = digest([report["candidate"], report["execution"], manifest["suite"], report["trial"]])
@@ -486,8 +634,13 @@ class QualificationStore:
         record = _parse((self.root / (_sha(recipe) + ".record")).read_bytes())
         if digest(record) != recipe:
             raise ValueError("qualification record digest mismatch")
-        if record["report"]["disposition"] == "pass" and "launch" not in record["receipt"]:
-            raise ValueError("missing independent launch observation")
+        if record["report"]["disposition"] == "pass":
+            launch = record["receipt"].get("launch", {})
+            if "sidecar" not in launch:
+                raise ValueError("missing independent launcher receipt")
+            hardware, manifest = record["execution"], record["manifest"]
+            candidate = _validate_report(record["report"], manifest, hardware)
+            _verify_launch(launch, launch["allocation"], hardware, candidate, manifest)
         return record
 
     def approve(self, scope, recipe, generation):

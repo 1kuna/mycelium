@@ -25,6 +25,7 @@ type plan struct {
 	Dirs        contract.AttemptDirs `json:"dirs"`
 	Members     []member             `json:"members"` // sidecars in start order, then main (last)
 	Devices     []contract.Device    `json:"devices,omitempty"`
+	Eval        *contract.EvalInputs `json:"eval,omitempty"`
 	OOMScoreAdj int                  `json:"oom_score_adj,omitempty"`
 	MemoryLimit uint64               `json:"memory_limit,omitempty"`
 	Cores       float64              `json:"cores"`
@@ -78,14 +79,15 @@ type policy struct {
 	Ports             []int    `json:"ports,omitempty"`
 
 	// Set by the host when it admits the plan.
-	Enforcer string   `json:"enforcer,omitempty"` // seatbelt | bwrap | landlock
-	Tool     string   `json:"tool,omitempty"`     // the confiner's absolute path, never looked up on the job's PATH
-	Nodes    []string `json:"nodes,omitempty"`    // sandbox: the attempt's device nodes
-	Mark     string   `json:"mark,omitempty"`     // seatbelt: the global name only this attempt's profile denies
-	Home     string   `json:"home,omitempty"`     // Seatbelt sandbox: the worker user's home, which the supervisor's empty environment does not name
-	JobUser  string   `json:"job_user,omitempty"` // Darwin plain-job account, exclusive to this process tree
-	JobUID   uint32   `json:"job_uid,omitempty"`
-	JobLease string   `json:"job_lease,omitempty"`
+	Enforcer  string   `json:"enforcer,omitempty"`   // seatbelt | bwrap | landlock
+	Tool      string   `json:"tool,omitempty"`       // the confiner's absolute path, never looked up on the job's PATH
+	Nodes     []string `json:"nodes,omitempty"`      // sandbox: the attempt's device nodes
+	Mark      string   `json:"mark,omitempty"`       // seatbelt: the global name only this attempt's profile denies
+	Home      string   `json:"home,omitempty"`       // Seatbelt sandbox: the worker user's home, which the supervisor's empty environment does not name
+	StateRoot string   `json:"state_root,omitempty"` // protect eval receipts even for disposable workers outside the home directory
+	JobUser   string   `json:"job_user,omitempty"`   // Darwin plain-job account, exclusive to this process tree
+	JobUID    uint32   `json:"job_uid,omitempty"`
+	JobLease  string   `json:"job_lease,omitempty"`
 }
 
 func (p *plan) hasDevice(platform string) bool {
@@ -242,6 +244,10 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 	write := compact([]string{s.Dirs.Work, s.Dirs.Tmp, s.Dirs.Checkpoint, s.Dirs.Scratch})
 	readOnly := append(slices.Clone(s.ReadOnly), cfg.PublicImages)
 	pol := policy{Sandbox: sandbox, IsolatedBuild: s.IsolatedBuild, PlainPayload: s.PlainPayload, Network: s.Network, Write: canonicalAll(write), ReadOnly: canonicalAll(readOnly), Ports: policyPorts}
+	if s.Eval != nil && sandbox && len(p.Members) == 2 && len(policyPorts) == 1 {
+		p.Eval = s.Eval
+		pol.StateRoot = canonical(cfg.StateRoot)
+	}
 	for _, root := range pol.ReadOnly {
 		for _, w := range pol.Write {
 			if within(root, w) || within(w, root) {

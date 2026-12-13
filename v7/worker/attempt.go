@@ -3,6 +3,7 @@ package worker
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -519,6 +520,17 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 
 		PlainPayload: l.Extension == nil,
 		InputPaths:   slices.Sorted(maps.Values(st.Env)),
+	}
+	// Only the first executable of a plain, frozen eval can be witnessed
+	// before any payload has had a chance to change its files or environment.
+	if l.Class == "eval" && l.Source != nil && len(l.Inputs) > 0 && spec.Isolation == "sandboxed" &&
+		l.Extension == nil && l.Variant.Environment == nil && len(l.Env) == 0 && wd == a.dirs.Work &&
+		len(sidecars) == 1 && sidecars[0].Readiness != nil && len(sidecars[0].Env) == 0 {
+		w.mu.Lock()
+		inventory, session := w.inventory.Fingerprint, a.rec.Session
+		w.mu.Unlock()
+		spec.Eval = &contract.EvalInputs{Machine: w.cfg.Node.Host, Inventory: inventory,
+			SessionSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(session))), Source: *l.Source, Files: l.Inputs}
 	}
 	if act.Overlay != nil || len(act.SidecarOverlays) > 0 {
 		// The overlay's one writable view is mounted over its lower path.
