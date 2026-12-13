@@ -86,23 +86,17 @@ func migrateLegacyExpiry(tx *store.Tx, a *store.Attempt) error {
 	if err != nil || match != 1 {
 		return err
 	}
-	if a.StartedAt != nil {
-		if j.Losses == 0 || j.Spec.Class == "production" && j.InfraRetries == 0 {
-			return nil // the historical debit cannot be attributed to this row
-		}
-		j.Losses--
-		if j.Spec.Class == "production" {
-			j.InfraRetries--
-		}
-	}
+	var use store.Use
 	if run > 0 {
-		var use store.Use
 		found, err := tx.Get(store.Usage, j.Spec.Project, &use)
 		if err != nil || !found {
 			return err
 		}
-		charge := decay(store.Use{At: *a.EndedAt, Seconds: slotSeconds(a, run)}, use.At)
-		use.Seconds = max(0, use.Seconds-charge.Seconds)
+	}
+	if !reverseLegacyCharge(j, a, &use, run) {
+		return nil
+	}
+	if run > 0 {
 		if err := tx.Put(store.Usage, j.Spec.Project, use); err != nil {
 			return err
 		}
@@ -110,12 +104,26 @@ func migrateLegacyExpiry(tx *store.Tx, a *store.Attempt) error {
 	if _, err := tx.Exec(store.Observations, "n = ?", observation); err != nil {
 		return err
 	}
+	return tx.PutJob(j)
+}
+
+func reverseLegacyCharge(j *store.Job, a *store.Attempt, use *store.Use, run time.Duration) bool {
+	if a.StartedAt != nil {
+		if j.Losses == 0 || j.Spec.Class == "production" && j.InfraRetries == 0 {
+			return false // the historical debit cannot be attributed to this row
+		}
+		j.Losses--
+		if j.Spec.Class == "production" {
+			j.InfraRetries--
+		}
+	}
+	if run > 0 {
+		charge := decay(store.Use{At: *a.EndedAt, Seconds: slotSeconds(a, run)}, use.At)
+		use.Seconds = max(0, use.Seconds-charge.Seconds)
+	}
 	if j.Attempt == a.Ref.Attempt {
 		j.State, j.Cause = contract.StateQueued, nil
 	}
-	if err := tx.PutJob(j); err != nil {
-		return err
-	}
 	a.ExpiredAt, a.EndedAt, a.Outcome, a.Cause = a.EndedAt, nil, "", nil
-	return nil
+	return true
 }

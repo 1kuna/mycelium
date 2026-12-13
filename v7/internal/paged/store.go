@@ -87,6 +87,7 @@ const (
 	Demand         // source handles for live jobs, registrations and recent production
 	DemandMember   // live piece to its current retention group
 	Expiry         // end time plus retention, ordered by clock
+	Maintenance    // durable file, delivery and retirement obligations
 )
 
 type Key struct {
@@ -584,7 +585,7 @@ func (b *Batch) same(id, candidate, size int64) (bool, error) {
 }
 
 func valid(k Key, attr int64) bool {
-	if k.Space < Configuration || k.Space > Expiry {
+	if k.Space < Configuration || k.Space > Maintenance {
 		return false
 	}
 	if k.Space == Log {

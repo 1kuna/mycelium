@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,7 +19,7 @@ import (
 )
 
 const (
-	healthSetting = "api.health.deliveries"
+	healthSetting = contract.HealthDeliveries
 	retryBase     = 5 * time.Second
 	hookTimeout   = 30 * time.Second
 )
@@ -357,13 +356,7 @@ type healthDelivery struct {
 	unsaved bool
 }
 
-type healthRecord struct {
-	ID       string         `json:"delivery_id"`
-	Alert    contract.Alert `json:"alert"`
-	Opened   bool           `json:"opened,omitempty"`
-	Closing  bool           `json:"closing,omitempty"`
-	Failures int            `json:"failures,omitempty"`
-}
+type healthRecord = contract.HealthDelivery
 
 func (d *healthDelivery) run(ctx context.Context, changed <-chan struct{}) {
 	for ctx.Err() == nil {
@@ -410,61 +403,31 @@ type healthEvent struct {
 }
 
 func (d *healthDelivery) alerts(ctx context.Context, v contract.View) error {
-	current := map[string]contract.Alert{}
-	for _, a := range Alerts(v) {
-		current[a.Code+"/"+a.Machine] = a
-	}
-	changed := false
-	for key, a := range current {
-		rec, ok := d.health[key]
-		if !ok {
-			rec = healthRecord{ID: "health/" + key + "/" + strconv.FormatInt(a.Since.Unix(), 10), Alert: a}
-			changed = true
-		}
-		if rec.Closing {
-			rec.Closing, changed = false, true // back before the closing went out: the receiver never saw it close
-		}
-		d.health[key] = rec
-	}
-	for key, rec := range d.health {
-		if _, ok := current[key]; ok || rec.Closing {
-			continue
-		}
-		if rec.Opened {
-			rec.Closing = true
-			d.health[key] = rec
-		} else {
-			delete(d.health, key)
+	changed := contract.ReconcileHealth(d.health, Alerts(v))
+	for key := range d.due {
+		if _, ok := d.health[key]; !ok {
 			delete(d.due, key)
 		}
-		changed = true
 	}
 	for _, key := range mapKeys(d.health) {
 		rec := d.health[key]
 		if (rec.Opened && !rec.Closing) || d.clock.Now().Before(d.due[key]) {
 			continue
 		}
-		e := healthEvent{ID: rec.ID, State: "open", Alert: rec.Alert}
-		if rec.Closing {
-			e.ID, e.State = rec.ID+"/closed", "closed"
+		err := RunHealthHook(ctx, d.hook, rec)
+		if err != nil && ctx.Err() != nil {
+			return ctx.Err()
 		}
-		data, _ := json.Marshal(e)
-		if err := runHook(ctx, d.hook, data); err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			rec.Failures++
-			d.health[key] = rec
-			d.due[key] = d.clock.Now().Add(retryBase << min(rec.Failures-1, 6))
-			changed = true
-			continue
-		}
-		delete(d.due, key)
-		if rec.Closing {
-			delete(d.health, key)
+		due, keep := rec.RecordResult(d.clock.Now(), err == nil)
+		if due.IsZero() {
+			delete(d.due, key)
 		} else {
-			rec.Opened, rec.Failures = true, 0
+			d.due[key] = due
+		}
+		if keep {
 			d.health[key] = rec
+		} else {
+			delete(d.health, key)
 		}
 		changed = true
 	}
@@ -476,6 +439,19 @@ func (d *healthDelivery) alerts(ctx context.Context, v contract.View) error {
 		d.unsaved = false
 	}
 	return nil
+}
+
+// RunHealthHook delivers one committed obligation outside the queue writer.
+func RunHealthHook(ctx context.Context, hook string, rec contract.HealthDelivery) error {
+	e := healthEvent{ID: rec.ID, State: "open", Alert: rec.Alert}
+	if rec.Closing {
+		e.ID, e.State = rec.ID+"/closed", "closed"
+	}
+	data, err := json.Marshal(e)
+	if err != nil {
+		return err
+	}
+	return runHook(ctx, hook, data)
 }
 
 // runHook runs the operator's executable with stdin and no fleet secrets in

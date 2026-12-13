@@ -20,7 +20,9 @@ const (
 	WorkerExecutor = 2
 	// PlanExecutor adds the planning pass and live preparation releases.
 	PlanExecutor = 3
-	page         = 64 << 10
+	// WriterExecutor adds machine controls and remaining maintenance events.
+	WriterExecutor = 4
+	page           = 64 << 10
 )
 
 type Field uint8
@@ -220,7 +222,7 @@ func describe(in Input, facts Facts) (descriptor, error) {
 	// Worker rounds negotiate retry identity independently of the log
 	// format. The executor must still provide the exact selected decoder.
 	known := facts.Canonicalizer == version || in.Op == Checkin && facts.Canonicalizer == 2
-	if (facts.Executor < 1 || facts.Executor > PlanExecutor) || !known || facts.Verdict > 1 || !in.Op.allowsCallback(facts) {
+	if (facts.Executor < 1 || facts.Executor > WriterExecutor) || !known || facts.Verdict > 1 || !in.Op.allowsCallback(facts) {
 		return descriptor{}, ErrFormat
 	}
 	count := (n + chunkSize - 1) / chunkSize

@@ -118,6 +118,15 @@ func (e *executor) preparePlan(ctx context.Context, base paged.Root, a *adminCom
 		if err := p.image(v, q, f); err != nil {
 			return err
 		}
+		if a.op == command.Tick {
+			return a.prepareTick(q, f)
+		}
+		if a.op == command.HealthPass {
+			return a.prepareHealth(v, q, e.alerts, f)
+		}
+		if a.op == command.CondemnFiles {
+			return a.holdFiles(v, q, p)
+		}
 		if h.LearnedAt == 0 || h.Observations != len(q.obs) {
 			h.LearnedAt = f.Clock
 			h.Observations = len(q.obs)

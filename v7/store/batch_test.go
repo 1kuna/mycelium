@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"math"
 	"path/filepath"
 	"reflect"
@@ -257,6 +258,47 @@ func TestBatchRejectsDivergence(t *testing.T) {
 	}
 	if _, err := d.ApplyBatch(data); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPruneWholeSequence(t *testing.T) {
+	now := time.Unix(1000, 0).UTC()
+	standalone := batchDB(t, filepath.Join(t.TempDir(), "standalone.db"), now)
+	leader := batchDB(t, filepath.Join(t.TempDir(), "leader.db"), now)
+	peer := batchDB(t, filepath.Join(t.TempDir(), "peer.db"), now)
+	for _, db := range []*DB{standalone, leader, peer} {
+		for _, size := range []int{1001, 1} {
+			if _, err := db.Write(func(tx *Tx) error {
+				for i := range size {
+					if err := tx.Put(Settings, fmt.Sprint(i), size); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	before := now.Add(time.Second)
+	if n, err := standalone.Prune(before, 1000); err != nil || n != 1001 {
+		t.Fatalf("standalone removed %d changes: %v", n, err)
+	}
+	batch := prepare(t, leader, "prune", func(tx *Tx) error {
+		n, err := tx.Prune(before, 1000)
+		if n != 1001 {
+			t.Fatalf("leader selected %d changes: %v", n, err)
+		}
+		return err
+	})
+	if _, err := peer.ApplyBatch(batch); err != nil {
+		t.Fatal(err)
+	}
+	for _, db := range []*DB{standalone, peer} {
+		got, err := db.Changes(0, 10)
+		if err != nil || len(got) != 1 || got[0].Seq != 2 || len(got[0].Changes) != 1 {
+			t.Fatalf("expected only the second tied sequence, got %d commits: %v", len(got), err)
+		}
 	}
 }
 

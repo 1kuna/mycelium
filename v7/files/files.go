@@ -49,20 +49,10 @@ var ErrIntegrity = errors.New("bytes do not match their declared size and SHA-25
 // validRef reports a well-formed identity: 64 lowercase hex digits and a
 // non-negative size.
 func validRef(ref contract.FileRef) bool {
-	return validSHA(ref.SHA256) && ref.SizeBytes >= 0
+	return ref.Valid()
 }
 
-func validSHA(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	for _, c := range s {
-		if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f') {
-			return false
-		}
-	}
-	return true
-}
+func validSHA(s string) bool { return contract.ValidSHA(s) }
 
 // cleanName reports a clean relative slash path that stays inside its root:
 // the only form a result, input or checkpoint name takes.
