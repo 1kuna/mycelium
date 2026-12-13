@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"time"
 
@@ -128,9 +127,6 @@ func (l StorageLayout) inspect(samples []rootSample) (string, error) {
 	for i, r := range l.Roots {
 		s := samples[i]
 		floor := localfs.DiskFloor(s.Total)
-		if runtime.GOOS == "darwin" {
-			floor = max(floor, 40<<30)
-		}
 		// A shared APFS container is one budget. Never add its volumes'
 		// reported available bytes or credit a loop image as extra room.
 		if s.Total == 0 || s.Free > s.Total || s.Free <= floor ||

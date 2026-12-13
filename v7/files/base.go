@@ -59,9 +59,6 @@ func (b *baseRoot) check(need uint64) error {
 		return unavailable()
 	}
 	floor := Floor(total)
-	if runtime.GOOS == "darwin" {
-		floor = max(floor, 40<<30)
-	}
 	if need > 0 && (free < floor || need > free-floor) {
 		return ErrNoRoom
 	}

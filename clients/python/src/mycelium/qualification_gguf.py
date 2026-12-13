@@ -6,6 +6,9 @@ from time import monotonic_ns
 from .qualification import _match, _parse, _positive, digest
 
 
+BACKENDS = ("cuda", "metal", "xpu")
+
+
 def micros():
     return monotonic_ns() // 1000
 
@@ -26,7 +29,7 @@ def _features(case):
 def check_suite(manifest, candidate, suite, policy, hardware):
     if candidate["engine"]["adapter"] != "gguf-v1" or candidate["engine"]["source"] != "llama.cpp":
         raise ValueError("unsupported engine adapter")
-    if (hardware["backend"] not in ("cuda", "metal", "xpu", "fake")
+    if (hardware["backend"] not in BACKENDS
             or not hardware["driver"] or candidate["cards"] != 1 or candidate["offload"] != "all"):
         raise ValueError("unsupported device, width or offload")
     _match("suite", digest(suite), manifest["suite"])

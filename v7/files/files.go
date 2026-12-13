@@ -82,9 +82,7 @@ const (
 	mib = 1 << 20
 )
 
-// Floor is the free space a volume keeps (MY-58): about 40 GiB, and on small
-// volumes the checkpoint helper's max(min(40 GiB, total/4), total/100, 256 MiB),
-// so a worker and the job's own helper agree on the same number.
+// Floor is the worker and checkpoint reserve (MY-58).
 func Floor(total uint64) uint64 {
 	return localfs.DiskFloor(total)
 }
