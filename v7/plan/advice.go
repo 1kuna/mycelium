@@ -33,6 +33,16 @@ type adviceFit struct {
 	slack               int64
 }
 
+func canAdvise(code string) bool {
+	switch code {
+	case contract.ReasonCantRunAnywhere, contract.ReasonWaitingForRoom, contract.ReasonDarwinJobCleanup, contract.ReasonDarwinRepair, contract.ReasonBehindHigher,
+		contract.ReasonMachineSilent, contract.ReasonMemoryReading, contract.ReasonMachineOff, contract.ReasonOwnerBusy, contract.ReasonFasterElsewhere:
+		return true
+	default:
+		return false
+	}
+}
+
 // advise uses the remaining room after placement. A hypothetical route
 // can't spend a higher-ranked job's fence or bypass eligible-host policy,
 // a checkpoint veto, missing tools, or machine health.
@@ -40,10 +50,7 @@ func (p *pass) advise() map[*machine]map[string]contract.IdleSlot {
 	slots := map[*machine]map[string]contract.IdleSlot{}
 	for _, j := range p.order {
 		reason := p.out.Reasons[j.v.ID]
-		switch reason.Code {
-		case contract.ReasonCantRunAnywhere, contract.ReasonWaitingForRoom, contract.ReasonDarwinJobCleanup, contract.ReasonDarwinRepair, contract.ReasonBehindHigher,
-			contract.ReasonMachineSilent, contract.ReasonMemoryReading, contract.ReasonMachineOff, contract.ReasonOwnerBusy, contract.ReasonFasterElsewhere:
-		default:
+		if !canAdvise(reason.Code) {
 			continue
 		}
 		var fits []adviceFit
@@ -197,32 +204,9 @@ func (p *pass) opportunities(j, candidate *job, m *machine) []opportunity {
 			continue
 		}
 		for vi, source := range j.v.Variants {
-			v := source
-			v.Target = contract.ExecutionTarget{OS: kind.OS, Arch: kind.Arch, Platform: platform}
-			// Carry the declared size across the port. When no device size is
-			// declared, a cold discrete run takes one card's live reach.
-			v.Cards = 1
-			v.MinDeviceBytes = max(v.MinDeviceBytes, v.FirstRunDevice)
-			card := v.MinDeviceBytes
-			cardSource := contract.MemoryDeclared
-			if card == 0 && platform != "cpu" && !m.unified {
-				cardSource = contract.MemoryCapacity
-			}
-			e := contract.Estimate{Cores: float64(v.CPUCores), PeakHost: v.FirstRunHost, PeakCard: card, CardSource: cardSource,
-				Duration: contract.Unknown, Spread: contract.Unknown, Setup: contract.Unknown}
-			switch {
-			case platform == "cpu":
-				v.Cards, v.MinDeviceBytes = 0, 0
-				v.Exclusive = source.Exclusive && source.Cards == 0
-				e.PeakCard = 0
-				device := max(v.FirstRunDevice, source.MinDeviceBytes)
-				e.PeakHost += min(device, ^uint64(0)-e.PeakHost)
-			case m.unified:
-				e.PeakCard = 0
-				e.PeakHost += min(v.MinDeviceBytes, ^uint64(0)-e.PeakHost)
-				v.MinDeviceBytes = 0
-			}
-			e.PeakHost = max(e.PeakHost, v.MinHostBytes)
+			target := contract.ExecutionTarget{OS: kind.OS, Arch: kind.Arch, Platform: platform}
+			v := ported(source, target)
+			e := coldEstimate(&v, m)
 			on := m
 			if platform != "cpu" {
 				on, _ = m.withDiskRoom(j.v, v)
@@ -248,7 +232,7 @@ func (p *pass) opportunities(j, candidate *job, m *machine) []opportunity {
 
 func (p *pass) addOpportunities(out []opportunity, r *route, code, action string, diskWait bool) []opportunity {
 	if len(r.devices) == 0 {
-		return append(out, opportunity{code: code, action: action, slot: "cpu"})
+		return append(out, opportunity{code: code, action: action, slot: "cpu", platform: "cpu"})
 	}
 	for _, d := range p.opportunityCards(r) {
 		id := d.d.ID

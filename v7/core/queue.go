@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -76,6 +77,7 @@ type Queue struct {
 	estimator    contract.Estimator
 	estAt        int // len(obs) the estimator was built from
 	plan         contract.Plan
+	portAdvice   plan.PortAdvice
 	fleet        contract.FleetRelease
 	openedAt     time.Time
 	condemned    map[string]bool   // files condemned by the last CondemnFiles call

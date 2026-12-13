@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -86,12 +87,16 @@ func (q queueView) readJob(j *store.Job, err error) (contract.Job, error) {
 		return contract.Job{}, err
 	}
 	out := q.project(j)
+	ports := q.portAdvice
 	fam := q.livePieces(j)
 	lastGranted := max(j.Attempt, j.LastGranted)
 	var view contract.View
+	var observations []contract.Observation
+	var work contract.WorkKey
 	var variants []contract.Variant
 	var ext *contract.Extension
 	if q.cfg.Portability != nil {
+		observations, work = q.obs, q.work(j)
 		view = contract.View{At: q.clock.Now(), Plan: q.plan, Policy: q.policy}
 		for _, m := range q.machines {
 			view.Machines = append(view.Machines, q.machineView(m, view.At, nil))
@@ -101,6 +106,42 @@ func (q queueView) readJob(j *store.Job, err error) (contract.Job, error) {
 	q.mu.Unlock()
 	if q.cfg.Portability != nil {
 		out.Portability = q.cfg.Portability(out, variants, ext, view)
+	}
+	if report := out.Portability; report != nil {
+		for _, o := range observations {
+			if o.Work != work || work == "" {
+				continue
+			}
+			if peak := o.Peaks["ram"]; peak.Clean {
+				report.HostPeak = max(report.HostPeak, peak.Bytes)
+			}
+			if peak := o.Peaks["card"]; peak.Clean {
+				report.DevicePeak = max(report.DevicePeak, peak.Bytes)
+			}
+		}
+		// A submit reply can precede its first scheduled pass. Price that
+		// entry on one fresh snapshot without waiting for grants or writing them.
+		missing := slices.ContainsFunc(report.Blocked, func(b contract.PortabilityBlock) bool { return b.Cause == contract.CapacityVariant })
+		planned := slices.Contains(view.Plan.Ranked, j.ID)
+		if len(j.Children) > 0 {
+			planned = slices.ContainsFunc(j.Children, func(id string) bool { _, ok := view.Plan.Reasons[id]; return ok })
+		}
+		if missing && out.State == contract.StateQueued && !planned {
+			q.mu.Lock()
+			snap, est := q.snapshot(), q.estimator
+			q.mu.Unlock()
+			if est != nil {
+				fillEstimates(&snap, est)
+			}
+			ports = plan.ComparePorts(snap, plan.New().Plan(snap))
+		}
+	}
+	if ports != nil && !out.State.Terminal() {
+		lines := ports(out.ID, nil)
+		out.VariantAdvice = slices.Concat(lines, out.VariantAdvice)
+		if out.Portability != nil {
+			out.Portability.Comparisons = lines
+		}
 	}
 	return q.results(q.history(out, lastGranted), fam), nil
 }
@@ -532,7 +573,14 @@ func (q *Queue) liveView(now time.Time, seq uint64) (contract.View, map[string]b
 
 func (q queueView) view(now time.Time, seq uint64) (contract.View, error) {
 	v, live := q.liveView(now, seq)
+	ports := q.portAdvice
 	q.mu.Unlock()
+	if ports != nil {
+		for i := range v.Jobs {
+			j := &v.Jobs[i]
+			j.VariantAdvice = ports(j.ID, j.VariantAdvice)
+		}
+	}
 
 	v.ResultRetention = q.resultRetention()
 	err := q.retainedJobs(now.Add(-v.ResultRetention).UnixNano(), func(j *store.Job) error {
@@ -673,8 +721,7 @@ func (q *Queue) Wait(ctx context.Context, r contract.WaitRequest) (contract.Wait
 	q.mu.Lock()
 	reply, moved, err := q.local().waitStates(r.IDs, r.After)
 	if err != nil || moved || r.Seconds <= 0 {
-		q.mu.Unlock()
-		return reply, err
+		return q.finishWait(reply, err)
 	}
 	q.evmu.Lock()
 	seq := q.lastSeq
@@ -708,8 +755,21 @@ func (q *Queue) Wait(ctx context.Context, r contract.WaitRequest) (contract.Wait
 		}
 	}
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	reply, _, err = q.local().waitStates(ids, r.After)
+	return q.finishWait(reply, err)
+}
+
+func (q *Queue) finishWait(reply contract.WaitReply, err error) (contract.WaitReply, error) {
+	ports := q.portAdvice
+	q.mu.Unlock()
+	if ports != nil {
+		for i := range reply.Jobs {
+			j := &reply.Jobs[i]
+			if !j.State.Terminal() {
+				j.VariantAdvice = ports(j.ID, j.VariantAdvice)
+			}
+		}
+	}
 	return reply, err
 }
 
