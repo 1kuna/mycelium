@@ -1,4 +1,4 @@
-"""Project-owned HTTPS endpoint for preemptible, batched chat replicas."""
+"""Project-owned HTTPS endpoint for on-demand chat."""
 import argparse
 import asyncio
 import base64
@@ -19,7 +19,7 @@ from aiohttp import web, WSMsgType
 
 from .checkpoint import _atomic_local
 from .gguf import Refusal
-from .client import APIError, Client, ReplicaCapacityError, REQUEST_ERRORS, TERMINAL
+from .client import APIError, Client, ModelNotLoadedError, REQUEST_ERRORS, TERMINAL
 
 
 DEFAULT_IDLE_SECONDS = 2 * 60 * 60
@@ -28,7 +28,7 @@ REQUEST_SECONDS = 1800
 
 
 def unavailable(code="not_ready"):
-    return error(503, "retry the complete turn after backoff", code=code, available=0)
+    return error(503, "model not ready, retry the complete turn after backoff", code=code)
 
 
 def authorize(request, token):
@@ -52,9 +52,9 @@ async def handle_errors(request, handler):
     except Refusal as exc:
         return error(exc.status, str(exc), **exc.details)
     except web.HTTPServiceUnavailable:
-        return error(503, "release unconfirmed, retry replicas=0", code="release_pending", available=0)
+        return error(503, "engine release pending, retry later", code="release_pending")
     except (APIError, OSError, RuntimeError) as exc:
-        return error(503, "queue operation failed", code=getattr(exc, "code", "queue_unavailable"), available=0)
+        return error(503, "model unavailable, retry later", code=getattr(exc, "code", "queue_unavailable"))
 
 
 class PoolState:
@@ -65,7 +65,6 @@ class PoolState:
         self.owner = [client.url, project]
         self.deployment = None
         self.high_water = {}
-        self.ceiling = 1
         self.activity = {}
         self.retiring = set()
         self.holds = {}
@@ -76,7 +75,6 @@ class PoolState:
             if saved["owner"] != self.owner:
                 raise ValueError("gateway state belongs to another queue or project")
             self.keys = saved["keys"]
-            self.ceiling = saved.get("ceiling", max(1, sum(len(v or []) for v in self.keys.values())))
             self.activity = saved.get("activity", {})
             self.holds = saved.get("holds", {})
             self.retiring = set(saved.get("retiring", []))
@@ -86,7 +84,7 @@ class PoolState:
             self.high_water = saved.get("high_water", {})
             self.persistent = saved.get("persistent", False)
             self.slots = saved.get("slots")
-            if "ceiling" not in saved and self.keys:
+            if "ceiling" not in saved and not saved.get("on_demand") and self.keys:
                 # Pre-cooldown jobs have neither bounded drain nor one-shot
                 # reclaim. Fence their keys on upgrade before accepting chat.
                 if self.deployment and any(self.keys.values()):
@@ -102,7 +100,7 @@ class PoolState:
             "owner": self.owner, "recipe": self.recipe, "keys": self.keys, "relay_key": self.relay_key,
             "deployment": self.deployment,
             "high_water": self.high_water,
-            "persistent": self.persistent, "ceiling": self.ceiling,
+            "persistent": self.persistent, "on_demand": True,
             "activity": self.activity, "retiring": sorted(self.retiring), "holds": self.holds,
             "slots": self.slots,
         }).encode())
@@ -148,10 +146,10 @@ async def admit(client, job, replicas, deadline):
     delay = 0.25
     while True:
         if deadline and asyncio.get_running_loop().time() >= deadline:
-            raise TimeoutError("replica admission timed out")
+            raise TimeoutError("model admission timed out")
         try:
             return await asyncio.to_thread(client.submit, job, replicas=replicas)
-        except ReplicaCapacityError as exc:
+        except ModelNotLoadedError as exc:
             if ("awaiting a memory reading after release" not in exc.reason
                     or asyncio.get_running_loop().time() + delay >= deadline):
                 raise
@@ -159,10 +157,32 @@ async def admit(client, job, replicas, deadline):
             delay = min(2, delay * 2)
 
 
+def public_model(payload, engine, alias):
+    """Change only the top-level engine identity, never generated content."""
+    obj = json.loads(payload)
+    if isinstance(obj, dict) and obj.get("model") == engine:
+        obj["model"] = alias
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode()
+    return payload
+
+
+def public_events(buffer, engine, alias):
+    """Relay chunks can split an SSE event anywhere, even inside a UTF-8 code point."""
+    while (end := buffer.find(b"\n")) >= 0:
+        line = bytes(buffer[:end + 1])
+        del buffer[:end + 1]
+        if line.startswith(b"data:"):
+            data = line[5:].strip()
+            if data and data != b"[DONE]":
+                line = b"data: " + public_model(data, engine, alias) + b"\n"
+        yield line
+
+
 class Replica:
     """One outbound connection multiplexes all the engine's batched requests."""
 
-    def __init__(self, ws, attempt):
+    def __init__(self, ws, attempt, engine_model=None):
+        self.engine_model = engine_model
         self.ws = ws
         self.attempt = attempt
         self.incarnation = secrets.token_hex(16)
@@ -208,6 +228,8 @@ class Replica:
                 self.deliver(key, {"error": True})
 
     async def answer(self, request, body):
+        alias = body.get("model")
+        translate = self.engine_model and alias and alias != self.engine_model
         self.idle.clear()
         task = asyncio.current_task()
         self.clients[task] = request.transport
@@ -220,6 +242,8 @@ class Replica:
         streaming = False
         finished = False
         try:
+            if translate:
+                body = dict(body, model=self.engine_model)
             await self.ws.send_json({"id": key, "body": body})
             chunks = bytearray()
             while True:
@@ -230,20 +254,29 @@ class Replica:
                         await stream.prepare(request)
                     if stream is None:
                         chunks.extend(frame)
+                    elif translate:
+                        chunks.extend(frame)
+                        for line in public_events(chunks, self.engine_model, alias):
+                            await stream.write(line)
                     else:
                         await stream.write(frame)
                 elif frame.get("drain"):
                     # The relay keeps every admitted turn through completion.
                     continue
                 elif frame.get("error"):
-                    raise ConnectionError("replica lost")
+                    raise ConnectionError("engine lost")
                 elif frame.get("done"):
                     if status is None:
                         raise ConnectionError("missing response headers")
                     finished = True
                     if stream is not None:
+                        if translate and chunks:
+                            for line in public_events(chunks + b"\n", self.engine_model, alias):
+                                await stream.write(line)
                         await stream.write_eof()
                         return stream
+                    if translate and status == 200:
+                        chunks = public_model(chunks, self.engine_model, alias)
                     return web.Response(body=bytes(chunks), status=status, content_type="application/json")
                 else:
                     status = frame["status"]
@@ -288,6 +321,7 @@ class Gateway:
         self.client = client
         self.job = job
         self.model = model
+        self.engine_model = None
         self.token = token
         self.state = state
         self.slots = slots
@@ -318,7 +352,6 @@ class Gateway:
         app.router.add_post("/v1/drain", self.drain)
         app.router.add_post("/v1/resume", self.drain)
         app.cleanup_ctx.append(self.maintenance)
-        app.router.add_put("/v1/replicas", self.scale)
         app.router.add_post("/v1/chat/completions", self.chat)
         app.router.add_get("/replica/{job}/{attempt:[0-9]+}", self.connect)
         app.on_startup.append(self.start_replacement)
@@ -369,6 +402,11 @@ class Gateway:
         current = await asyncio.to_thread(self.client.get, job)
         if current["state"] != "running" or current["attempt"] != attempt:
             raise web.HTTPConflict()
+        if self.engine_model:
+            spec = current["spec"]
+            if (current["id"] != job or spec["class"] != "interactive"
+                    or spec["name"] != self.job["name"] or not current.get("machine")):
+                raise web.HTTPConflict()
         ws = web.WebSocketResponse(heartbeat=15)
         await ws.prepare(request)
         if not any(job in children for children in self.sets.values()):
@@ -381,7 +419,7 @@ class Gateway:
         if self.closing or job in self.draining_children():
             await ws.close()
             return ws
-        replica = self.connected[job] = Replica(ws, attempt)
+        replica = self.connected[job] = Replica(ws, attempt, self.engine_model)
         self.changed.set()
         try:
             if previous:
@@ -423,7 +461,7 @@ class Gateway:
             self.sets.pop(key, None)
             self.releasing.remove(key)
         except (OSError, RuntimeError):
-            raise web.HTTPServiceUnavailable(text="release unconfirmed, retry replicas=0") from None
+            raise web.HTTPServiceUnavailable(text="engine release pending, retry later") from None
         finally:
             for job in children:
                 replica = self.connected.pop(job, None)
@@ -436,7 +474,7 @@ class Gateway:
         if self.replacement:
             self.replacement = None
             self.slots = self.state.slots = self.configured_slots
-            self.state.recipe = recipe(self.job, self.model, self.slots)
+            self.state.recipe = recipe(self.job, self.engine_model or self.model, self.slots)
             self.state.high_water = {}
         # Record the whole release before issuing its first queue operation.
         keys = self.sets.keys() | self.releasing
@@ -481,32 +519,6 @@ class Gateway:
             else:
                 await self.release()
 
-    async def scale(self, request):
-        body = await self.read(request)
-        queue = body.pop("queue", False)
-        if type(queue) is not bool:
-            return error(400, "queue must be a boolean")
-        if set(body) == {"model", "agents"} and type(body["agents"]) is int and body["agents"] > 0:
-            count = (body["agents"] + self.slots - 1) // self.slots
-        elif set(body) == {"model", "replicas"}:
-            count = body["replicas"]
-        else:
-            return error(400, "supply replicas or agents")
-        if type(count) is not int or not 0 <= count <= 256:
-            return error(400, "request between 0 and 256 replicas")
-        async with self.admission:
-            if count == 0:
-                await self.release()
-            elif not queue or count < self.requested:
-                failure = await self.grow(count, queue=queue)
-                if failure is not None:
-                    return failure
-            self.state.ceiling = max(1, count)
-            self.state.save()
-            if queue:
-                return web.json_response(residency([self]))
-            return web.json_response({"model": self.model, "replicas": count, "slots": count * self.slots})
-
     async def remove_finished(self):
         # A disconnected running attempt can reconnect and a preempted piece
         # can restart. Replace only pieces the queue confirms have finished.
@@ -530,50 +542,6 @@ class Gateway:
                 del self.sets[key]
                 del self.state.keys[key]
         self.state.save()
-
-    async def grow(self, count, *, publish=True, job=None, deadline=None, queue=False):
-        if count > self.requested and self.reload_held():
-            return unavailable()
-        if self.replacement:
-            return error(409, "engine replacement " + self.replacement, code="replica_reloading",
-                         available=len(self.published & self.live().keys()))
-        if self.releasing or self.state.retiring:
-            return error(503, "release unconfirmed, retry replicas=0", code="release_pending", available=len(self.live()))
-        try:
-            await self.remove_finished()
-        except REQUEST_ERRORS:
-            return error(503, "queue unavailable while checking replicas", code="queue_unavailable", available=len(self.live()))
-        have = self.requested if queue else len(self.live())
-        if not queue and have != self.requested:
-            return error(409, "a replica is draining or reloading", available=have)
-        if count < have and not queue:
-            return error(409, "use queue=true to shrink the current set", available=have)
-        try:
-            if queue:
-                await self.reserve(count, job or self.job)
-                return None
-            if count == have:
-                return None
-            key = await self.submit_set(job or self.job, count - have, deadline=deadline)
-        except ReplicaCapacityError as exc:
-            message = f"{have} already serving. {exc.reason}" if have else exc.reason
-            return error(409, message, code=exc.code, available=have + exc.available)
-        except APIError as exc:
-            return error(exc.status, "queue rejected the replica request", code=exc.code)
-        except (OSError, RuntimeError):
-            return error(503, "queue unavailable during startup", code="queue_unavailable", available=len(self.live()))
-        try:
-            timeout = self.startup if deadline is None else deadline - asyncio.get_running_loop().time()
-            await asyncio.wait_for(self.ready(), timeout=timeout)
-        except asyncio.CancelledError:
-            await self.stop(key)
-            raise
-        except asyncio.TimeoutError:
-            await self.stop(key)
-            return error(503, "replica startup timed out", available=len(self.live()))
-        if publish:
-            self.publish(key)
-        return None
 
     async def submit_set(self, job, count, *, queue=False, deadline=None):
         key = "serve-" + secrets.token_hex(16)
@@ -620,7 +588,7 @@ class Gateway:
 
     async def restore_sets(self):
         await self.expire()
-        current = recipe(self.job, self.model, self.slots)
+        current = recipe(self.job, self.engine_model or self.model, self.slots)
         if current != self.state.recipe and self.requested:
             self.slots = self.state.slots or self.slots
             self.replacement = "starting"
@@ -650,7 +618,7 @@ class Gateway:
         old = list(self.sets)
         key = None
         try:
-            key = await self.submit_set(self.job, self.requested, queue=True)
+            key = await self.submit_set(self.job, 1, queue=True)
             children = set(self.sets[key])
             deadline = asyncio.get_running_loop().time() + self.startup
             while not children <= self.live().keys():
@@ -660,7 +628,7 @@ class Gateway:
             # candidate. Afterwards the ready children own the service.
             updated = dict.fromkeys(old)
             updated[key] = self.sets[key]
-            self.state.commit_replacement(updated, recipe(self.job, self.model, self.configured_slots),
+            self.state.commit_replacement(updated, recipe(self.job, self.engine_model or self.model, self.configured_slots),
                                           self.configured_slots)
             self.slots = self.configured_slots
             self.state.activity = dict.fromkeys(children, self.clock())
@@ -837,6 +805,7 @@ def residency(pools, resident_only=False):
     ready = targets(pools)
     requested = sum(pool.requested for pool in pools)
     engines = []
+    waiting = 0
     for pool in pools:
         retiring = pool.draining_children()
         for job in sorted(pool.published | retiring):
@@ -844,58 +813,56 @@ def residency(pools, resident_only=False):
             if job in retiring or (replica and replica.draining):
                 phase = "draining"
             elif replica and replica.available:
-                phase = "resident"
+                phase = "loaded"
             else:
                 phase = "loading"
+            if replica:
+                waiting += max(0, replica.active - pool.slots)
             engines.append(dict(id=job, state=phase, in_flight=replica.active if replica else 0,
                                 streams=replica.streams if replica else 0))
     draining = sum(engine["state"] == "draining" for engine in engines)
     loading = max(0, requested - len(ready) - draining)
     if ready:
-        state = "resident"
+        state = "loaded"
     elif loading:
         state = "loading"
     elif draining:
         state = "draining"
     else:
-        state = "released"
-    row = dict(model=pools[0].model, state=state, replicas=len(ready),
-               slots=sum(pool.slots for pool, _, _ in ready), requested_replicas=requested,
-               engines=engines, loading=loading, draining=draining, replica_limit=pools[0].state.ceiling,
+        state = "not_loaded"
+    serving = sum(engine["in_flight"] for engine in engines) - waiting
+    row = dict(model=pools[0].model, state=state, engines=engines, loading=loading, draining=draining,
+               requests_serving=serving, requests_waiting=waiting,
                reload_held=any(pool.reload_held() for pool in pools))
     if resident_only:
         row["resident_allocation"] = allocation(ready)
     return row
 
 
-def saturated(ready):
-    return all(len(replica.pending) >= pool.slots for pool, _, replica in ready)
-
-
-async def request_capacity(pools, grow):
-    # Recheck after acquiring admission. Another caller may have published
-    # a load or the last busy slot may have become available.
+async def request_capacity(pools, load):
+    # Another request may have started a load while we waited for admission.
     for pool in pools:
         await pool.remove_finished()
-    ready = targets(pools)
-    if not ready:
-        for pool in pools:
-            if pool.published:
-                pool.state.activity.update(dict.fromkeys(pool.published, pool.clock()))
-                pool.state.save()
-    primary = pools[0]
-    requested = sum(pool.requested for pool in pools)
-    if requested != len(ready) or requested >= primary.state.ceiling or not saturated(ready):
+    if targets(pools):
         return
+    for pool in pools:
+        if pool.published:
+            pool.state.activity.update(dict.fromkeys(pool.published, pool.clock()))
+            pool.state.save()
     if any(pool.replacement or pool.releasing or pool.state.retiring or pool.reload_held() for pool in pools):
         return
-    if grow:
-        await grow(requested + 1)
+    requested = sum(pool.requested for pool in pools)
+    if requested:
+        if load and requested == 1 and len(pools) > 1:
+            await load(reconsider=True)
+        return
+    if load:
+        await load()
     else:
-        await primary.reserve(requested + 1, primary.job)
+        await pools[0].reserve(1, pools[0].job)
 
 
-async def serve(request, body, pools, lock, grow=None):
+async def serve(request, body, pools, lock, load=None):
     if any(pool.closing for pool in pools):
         return unavailable()
     pins = request.headers.getall("X-Mycelium-Resident-Only", [])
@@ -908,17 +875,14 @@ async def serve(request, body, pools, lock, grow=None):
         if pins != [allocation(ready)]:
             return error(409, "repeat resident preflight", code="resident_unavailable")
         ready = ready[:1]
-    elif saturated(ready) and not draining and not lock.locked():
+    elif not ready and not lock.locked():
         try:
             async with lock:
-                await request_capacity(pools, grow)
+                await request_capacity(pools, load)
         except (Refusal, OSError, RuntimeError, web.HTTPServiceUnavailable) as exc:
-            # Only a cold request depends on admission. A failed expansion
-            # can still use the existing engines, even with every slot busy.
-            if not ready:
-                if isinstance(exc, APIError) and 400 <= exc.status < 500:
-                    return error(exc.status, "queue rejected replica admission", code=exc.code)
-                return unavailable("queue_unavailable")
+            if isinstance(exc, APIError) and 400 <= exc.status < 500:
+                return error(exc.status, "queue rejected model load", code=exc.code)
+            return unavailable("queue_unavailable")
         ready = targets(pools)
     for pool, child, replica in ready:
         if not replica.available or child not in pool.published or pool.connected.get(child) is not replica:
@@ -981,6 +945,19 @@ def recipe(job, model, slots):
     return hashlib.sha256(json.dumps([job, model, slots], sort_keys=True).encode()).hexdigest()
 
 
+def engine_width(job):
+    """Use the parallelism of the tested launch command. Opaque wrappers serialize by default."""
+    engine = next(sidecar for sidecar in job["run"]["sidecars"] if sidecar["name"] == "engine")
+    command = engine.get("command", [])
+    for index, arg in enumerate(command):
+        if arg in {"--parallel", "-np"}:
+            width = int(command[index + 1])
+            if width < 1:
+                raise ValueError("expected positive engine parallelism")
+            return width
+    return 1
+
+
 async def restore(client, args, token):
     project = json.loads(args.job.read_bytes())["project"]
     state = PoolState(args.state_file, client, project)
@@ -990,8 +967,9 @@ async def restore(client, args, token):
             # Finish interrupted releases even if a changed input can't be staged.
             await asyncio.to_thread(state.recover, client)
             job = await asyncio.to_thread(prepare, client, args.job, args.origin, args.cert, state.relay_key)
-            gateway = Gateway(client, job, args.model, token, state, args.slots, args.startup_timeout,
+            gateway = Gateway(client, job, args.model, token, state, engine_width(job), args.startup_timeout,
                               idle=getattr(args, "idle_seconds", DEFAULT_IDLE_SECONDS))
+            gateway.engine_model = getattr(args, "engine_model", None)
             await gateway.restore_sets()
             return gateway
         except REQUEST_ERRORS as exc:
@@ -1003,14 +981,14 @@ async def restore(client, args, token):
 
 def main():
     import fcntl
+    from .agent_clients import check_clients
 
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--agent-clients", type=Path, required=True, help="private agent interpreter inventory")
     parser.add_argument("--job", type=Path, required=True)
     parser.add_argument("--model", required=True)
-    parser.add_argument("--slots", type=int, required=True)
     parser.add_argument("--deploy-context", type=int, help="enable GGUF deployments alongside this alias and context")
-    parser.add_argument("--extra-job", type=Path, help="another backend for the same alias")
-    parser.add_argument("--extra-slots", type=int)
+    parser.add_argument("--extra-job", type=Path, action="append", help="additional qualified backend for the same alias")
     parser.add_argument("--idle-seconds", type=int, default=DEFAULT_IDLE_SECONDS,
                         help="release each idle engine after this many seconds (default 7200)")
     parser.add_argument("--startup-timeout", type=int, default=600, help="seconds to wait for all engines")
@@ -1018,19 +996,25 @@ def main():
     parser.add_argument("--cert", type=Path, required=True)
     parser.add_argument("--key", type=Path, required=True)
     parser.add_argument("--token-file", type=Path, required=True)
-    parser.add_argument("--state-file", type=Path, help="private local replica recovery file")
+    parser.add_argument("--state-file", type=Path, help="private local engine recovery file")
+    parser.add_argument("--engine-model", help="native name for the configured model alias")
     args = parser.parse_args()
-    if (args.extra_job is None) != (args.extra_slots is None) or (
-            args.extra_job and (not args.deploy_context or args.extra_slots < 1)):
-        parser.error("use --extra-job and positive --extra-slots with --deploy-context")
+    if args.engine_model and not args.deploy_context:
+        parser.error("use --engine-model with --deploy-context")
+    if args.extra_job and not args.deploy_context:
+        parser.error("use --extra-job with --deploy-context")
     if args.idle_seconds < 1:
         parser.error("use a positive --idle-seconds")
     if args.deploy_context is not None and args.deploy_context < 1:
         parser.error("use a positive --deploy-context")
     url = urlsplit(args.origin)
     if (url.scheme != "https" or not url.hostname or url.path or url.query or url.fragment
-            or url.username is not None or args.slots < 1 or args.startup_timeout < 1):
-        parser.error("use an HTTPS origin without a path, positive slots and a positive startup timeout")
+            or url.username is not None or args.startup_timeout < 1):
+        parser.error("use an HTTPS origin without a path and a positive startup timeout")
+    try:
+        check_clients(args.agent_clients)
+    except ValueError as exc:
+        parser.error(str(exc))
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(args.cert, args.key)
     token = args.token_file.read_text().strip()

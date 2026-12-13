@@ -108,11 +108,18 @@ func status(ctx context.Context, s stdio, args []string) error {
 		if err != nil {
 			return err
 		}
-		detail := row.Reason
-		if detail == "" {
-			detail = fmt.Sprintf("%d running, %d starting, %d draining", row.Running, row.Starting, row.Draining)
+		detail := "not loaded"
+		switch {
+		case row.Running > 0:
+			detail = "loaded"
+		case row.Starting > 0:
+			detail = "loading"
+		case row.Draining > 0:
+			detail = "draining"
+		case row.Reason != "":
+			detail += " (" + row.Reason + ")"
 		}
-		_, err = fmt.Fprintf(s.out, "replicas %s (%s) %s/%s: %s\n", row.Name, row.Parent, row.Machine, row.Device, detail)
+		_, err = fmt.Fprintf(s.out, "service %s (%s) %s/%s: %s\n", row.Name, row.Parent, row.Machine, row.Device, detail)
 	}
 	return err
 }

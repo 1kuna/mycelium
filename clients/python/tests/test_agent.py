@@ -23,7 +23,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         from aiohttp.test_utils import TestClient, TestServer
         from mycelium import agent
 
-        self.row = dict(model=agent.MODEL, replicas=1, slots=1, context=272000, resident_allocation="first")
+        self.row = dict(model=agent.MODEL, context=272000, resident_allocation="first")
         self.calls = []
         self.status = 200
         self.function = dict(name="mcp__catalog__find", arguments='{"id": 3}')
@@ -407,7 +407,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((source / "config.toml").read_text(), caller)
 
     async def test_cold_turn_requests_load_then_refreshes_allocation(self):
-        self.row.update(state="released", replicas=0, slots=0, resident_allocation=None)
+        self.row.update(state="not_loaded", resident_allocation=None)
         self.status = 503
         reply = await self.send()
         self.assertEqual((reply.status, reply.headers["Retry-After"]), (503, "5"))
@@ -416,16 +416,16 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         reply = await self.send()
         self.assertEqual((reply.status, reply.headers["Retry-After"]), (503, "5"))
         self.assertEqual((await reply.json())["error"]["code"], "not_ready")
-        self.row.update(state="resident", replicas=1, slots=1, resident_allocation="fresh")
+        self.row.update(state="loaded", resident_allocation="fresh")
         self.status = 200
         self.assertEqual((await self.send()).status, 200)
         self.assertEqual([pin for pin, _ in self.calls], [None, "fresh"])
 
     async def test_fail_closed(self):
         self.assertEqual((await self.provider.post("/v1/responses", json=self.body)).status, 401)
-        self.row["slots"] = 0
+        self.row["resident_allocation"] = None
         self.assertEqual((await self.send()).status, 400)
-        self.row["slots"] = 1
+        self.row["resident_allocation"] = "fresh"
         self.body["model"] = "another"
         self.assertEqual((await self.send()).status, 400)
         self.assertFalse(self.calls)

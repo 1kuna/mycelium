@@ -164,7 +164,7 @@ func fleetSummary(s contract.CompactStatus) (state, sentence, next string) {
 		attention("host "+h+" is "+s.Hosts[h], "myce host status "+h)
 	}
 	if d := s.Numbers.IdleWhileWaitingDefectSlotHours; d > 0 {
-		attention(fmt.Sprintf("idle while waiting: %.1f slot-hours with no legitimate reason", d), "myce status --sections idle")
+		attention(fmt.Sprintf("idle while waiting: %.1f device or CPU pool hours with no legitimate reason", d), "myce status --sections idle")
 	}
 	for _, j := range s.Jobs {
 		if len(j.VariantAdvice) > 0 {

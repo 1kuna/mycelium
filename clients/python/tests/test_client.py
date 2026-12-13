@@ -16,7 +16,7 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from mycelium import APIError, Checkpoint, Client, EntryFailedError, EntryInterrupted, EntryPreparationError, ReplicaCapacityError, StopSignal
+from mycelium import APIError, Checkpoint, Client, EntryFailedError, EntryInterrupted, EntryPreparationError, ModelNotLoadedError, StopSignal
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -1095,14 +1095,13 @@ class ClientIdentityTests(unittest.TestCase):
             requests.append(request)
             if request.full_url.startswith(first):
                 raise HTTPError(request.full_url, 503, "fixture", {}, Reply(b"{}"))
-            body = b'{"code":"replica_capacity","available":1,"error":"production holds the device"}'
+            body = b'{"code":"model_not_loaded","error":"production holds the device"}'
             raise HTTPError(request.full_url, 409, "fixture", {}, Reply(body))
 
         client._urlopen = respond
         job = {"submission_key": "pool", "class": "interactive", "preemptible": True}
-        with self.assertRaises(ReplicaCapacityError) as refused:
+        with self.assertRaises(ModelNotLoadedError) as refused:
             client.submit(job, replicas=2)
-        self.assertEqual(refused.exception.available, 1)
         self.assertEqual(refused.exception.reason, "production holds the device")
         self.assertEqual([r.full_url for r in requests], [url + "/api/jobs/replicas" for url in (first, second)])
         self.assertEqual(requests[0].data, requests[1].data)

@@ -38,7 +38,7 @@ def check_suite(manifest, candidate, suite, policy, hardware):
     for name, cases in suite.items():
         bucket = grid[name]
         if sum(bucket.values()) > candidate["window"]:
-            raise ValueError("workload exceeds slot")
+            raise ValueError("workload exceeds context")
         width = policy["replicas"] * candidate["slots"]
         if len({tuple(_features(c)) for c in cases}) != 1:
             raise ValueError("use one feature set per workload")
@@ -87,7 +87,7 @@ class Engine:
                 or models[0]["meta"]["n_ctx"] != candidate["window"]
                 or models[0]["meta"]["n_ctx_train"] < candidate["window"]
                 or props["total_slots"] != candidate["slots"]):
-            raise ValueError("wrong model, window or slot count")
+            raise ValueError("wrong model, window or parallelism")
         self.draft = candidate["draft"] is not None
 
     def _get(self, path):

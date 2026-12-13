@@ -96,7 +96,7 @@ Preflight itself reserves nothing.
 | --- | --- |
 | 400 / 401 / 404 | Invalid fields, invalid caller credential, or unknown or inaccessible model respectively. |
 | 422 | `context_overflow` or `unsupported_feature`. Report the offending input and limit without echoing content. |
-| 409 | `context_capacity` above native, `no_qualified_recipe` for missing coverage, or `replica_capacity` when no eligible machine can fit. Return the limiting reason, available capacity and maximum supported context where known. |
+| 409 | `context_capacity` above native, `no_qualified_recipe` for missing coverage, or `model_not_loaded` when no eligible machine can fit. Return the limiting reason and maximum supported context where known. |
 | 409 | `resident_unavailable` for a stale, duplicated, cross-model or otherwise unusable pin, including no compatible ready relay. Repeat preflight. |
 | 503 | `not_ready` for temporary pressure, a queued or interrupted engine, or an exhausted wait. `queue_unavailable` when authority cannot be established. A failed admitted pin also gets 503 before output. Retry the whole turn. |
 

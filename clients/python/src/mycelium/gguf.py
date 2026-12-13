@@ -10,7 +10,7 @@ class Refusal(Exception):
     def __init__(self, status, code, message, **details):
         super().__init__(message)
         self.status = status
-        self.details = {"code": code, "available": 0, **details}
+        self.details = {"code": code, **details}
 
 
 _REPO = re.compile(r"(?:https://huggingface\.co/)?((?:Qwen|ggml-org|HuggingFaceTB)/[A-Za-z0-9][\w.-]{0,95})/?",
@@ -129,6 +129,27 @@ class Model:
         return {"repo": self.repo, "revision": self.revision, "files": files}
 
 
+def pool_room(sample):
+    """Snapshot headroom in bytes. The queue also knows outstanding grants."""
+    if sample.get("memory_stale"):
+        return {}
+    room = {}
+    for pool in sample.get("pools") or []:
+        name = pool["pool"]
+        reserve = max(pool.get("reserve_bytes", 0), pool.get("interactive_reserve_bytes", 0))
+        free = pool["free_bytes"] - reserve
+        ceiling = pool.get("capacity_bytes", pool["free_bytes"]) - reserve - pool.get("owners_peak_bytes", 0)
+        if pool.get("slice_bytes"):
+            ceiling = min(ceiling, pool["slice_bytes"])
+        for attempt in sample.get("attempts") or []:
+            used = (attempt.get("footprint") or {}).get(name, 0)
+            peak = max(used, (attempt.get("high_water") or {}).get(name, 0))
+            free -= peak - used
+            ceiling -= peak
+        room[name] = 0 if pool.get("pressure") else max(0, min(free, ceiling))
+    return room
+
+
 def memory(machines, targets):
     for machine in machines:
         if not machine.get("fresh") or machine.get("disabled") or not machine.get("lending"):
@@ -138,14 +159,13 @@ def memory(machines, targets):
         off = machine.get("devices_off") or {}
         usable = {d["id"] for d in machine["inventory"].get("devices") or []
                   if d["platform"] in platforms and not off.get(d["id"]) and not d.get("fault")}
+        if "cpu" in platforms:
+            room = pool_room(machine["sample"])
+            if "ram" in room:
+                yield room["ram"] // (1 << 20), None
         if not usable or machine["sample"].get("memory_stale"):
             continue
-        pools = {}
-        for pool in machine["sample"].get("pools") or []:
-            reserve = pool.get("reserve_bytes", 0)
-            ceiling = pool.get("capacity_bytes", pool["free_bytes"]) - pool.get("owners_peak_bytes", 0)
-            free = max(0, min(pool["free_bytes"], ceiling) - reserve)
-            pools[pool["pool"]] = 0 if pool.get("pressure") else free // (1 << 20)
+        pools = {name: size // (1 << 20) for name, size in pool_room(machine["sample"]).items()}
         ram = pools.get("ram", 0)
         if kind["memory_layout"] == "unified":
             yield ram, None
@@ -184,7 +204,7 @@ def project(batch, previous, peak):
     width, device, host = batch
     _, last_device, last_host = previous
     if width not in (previous[0], previous[0] + 1):
-        raise ValueError("measure each intermediate slot count")
+        raise ValueError("measure each intermediate batch width")
     if len(peak) == 1:
         total = math.ceil(peak["ram"] * (device + host) / (last_device + last_host))
         return width, device, max(host, peak["ram"] - device, total - device)
@@ -193,19 +213,7 @@ def project(batch, previous, peak):
             max(host, peak["ram"], math.ceil(peak["ram"] * host / last_host)))
 
 
-def plan(profile, machines, targets, slots):
-    """Pick a common batch size. Only the queue can commit actual grants."""
+def plan(profile, machines, targets):
+    """Select the widest complete engine that fits a single lender."""
     free = list(memory(machines, targets))
-    # Try the widest batch first. A narrower one can also reach smaller devices.
-    best = None
-    best_slots = 0
-    for width, device, host in reversed(profile):
-        copies = math.ceil(slots / width)
-        fits = capacity((width, device, host), free)
-        if fits >= copies:
-            return width, device, host
-        if fits * width > best_slots:
-            best_slots = fits * width
-            best = width, device, host
-    # Even if the snapshot was full, let the planner decide and report why.
-    return best or profile[0]
+    return next((row for row in reversed(profile) if capacity(row, free)), profile[0])

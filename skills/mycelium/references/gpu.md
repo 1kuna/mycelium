@@ -14,16 +14,10 @@ Mycelium sets `MYCE_DEVICE`, `MYCE_DEVICES`, `MYCE_GPU_COUNT`, `CUDA_VISIBLE_DEV
 
 ## One card: batch through a resident model
 
-A service controller can request an exact number of interactive copies
-through [immediate replica admission](https://github.com/1kuna/mycelium/blob/main/docs/services.md#immediate-replica-admission).
-In Python use `client.submit(job, replicas=N)` with a keyed preemptible
-interactive job. Catch `mycelium.ReplicaCapacityError` and report
-`error.available` and `error.reason` before choosing a smaller count.
-To wait for capacity, use `client.submit(job, replicas=N, queue_replicas=True)`.
-Each copy starts as room opens, ahead of lower-tier requests. Cancel the
-parent to withdraw all copies.
-Check each sidecar's readiness before sending requests. `myce status` shows
-replica process counts per device and why a device holds none.
+For a [shared model](https://github.com/1kuna/mycelium/blob/main/docs/services.md#shared-agent-chat),
+send a chat request. Mycelium loads the model and shares it across turns.
+If the gateway returns HTTP 503 `not_ready`, retry the complete turn after
+the delay in `Retry-After`. Check `GET /v1/deployments` for readiness.
 
 A llama.cpp server as a sidecar of a job that fits one XPU card:
 

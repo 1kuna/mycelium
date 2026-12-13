@@ -20,7 +20,7 @@ import re
 from typing import Any
 
 from .checkpoint import _atomic_local
-from .gguf import check_shards
+from .gguf import check_shards, pool_room
 
 
 # Earlier grids lack synchronized, launcher-witnessed cold starts.
@@ -476,8 +476,9 @@ class QualificationStore:
     def _launch_path(self, job):
         return self.root / (digest([self.client.url, job["id"], job["attempt"]]) + ".launch")
 
-    def _execution_class(self, allocation, classes):
-        machines = self.client.status(sections="machines")["machines"]
+    def _execution_class(self, allocation, classes, machines=None):
+        if machines is None:
+            machines = self.client.status(sections="machines")["machines"]
         inventory = next((m["inventory"] for m in machines
                           if m["id"] == allocation["machine"] and m["fresh"]), None)
         if not inventory:
@@ -730,18 +731,57 @@ class QualificationStore:
 
     def eligible(self, scope, model, classes):
         """Intersect published receipts with freshly probed machine and device classes."""
+        machines = self.client.status(sections="machines")["machines"]
+        return self._eligible(scope, model, classes, machines)
+
+    def _eligible(self, scope, model, classes, machines):
         generation, recipes = self.active(scope, model)
         eligible = {}
         for recipe, record in recipes.items():
             launch = record["receipt"]["rounds"][0]["engines"][0]["launch"]
             try:
-                hardware, current = self._execution_class(launch["allocation"], classes)
+                hardware, current = self._execution_class(launch["allocation"], classes, machines)
             except ValueError:
                 continue
             if (hardware == record["execution"] and current["inventory"] == launch["inventory"]
                     and current["device_fingerprints"] == launch["device_fingerprints"]):
                 eligible[recipe] = record
         return generation, eligible
+
+    def slot_plan(self, scope, model, classes, window, draft_method):
+        """Preview one whole, approved engine per lender on a single snapshot."""
+        _positive({"window": window}, "window")
+        machines = self.client.status(sections="machines")["machines"]
+        generation, recipes = self._eligible(scope, model, classes, machines)
+        available = {m["id"]: m for m in machines if m.get("lending") and not m.get("disabled")}
+        choices = {}
+        for recipe, record in sorted(recipes.items()):
+            launch = record["receipt"]["rounds"][0]["engines"][0]["launch"]
+            machine = launch["allocation"]["machine"]
+            device, = launch["allocation"]["devices"]
+            worker = available.get(machine)
+            if not worker or (worker.get("devices_off") or {}).get(device):
+                continue
+            report = record["report"]
+            candidate = next(c for c in record["manifest"]["candidates"] if digest(c) == report["candidate"])
+            if candidate["window"] != window or (candidate["draft"] or {}).get("method") != draft_method:
+                continue
+            flags = candidate["flags"]
+            if candidate["slots"] > 1 and not (flags.get("kv-unified") and flags.get("cont-batching")
+                                               and flags.get("kv-unified-per-slot") == window):
+                continue
+            sample = worker.get("sample") or {}
+            limits = report["limits"]
+            room = pool_room(sample)
+            if sample.get("free_cpus", 0) < limits["cores"]:
+                continue
+            if room.get("ram", 0) < limits.get("combined_bytes", limits.get("host_bytes")):
+                continue
+            if room.get(device, 0) < limits.get("device_bytes", 0):
+                continue
+            if machine not in choices or candidate["slots"] > choices[machine]["slots"]:
+                choices[machine] = dict(recipe=recipe, device=device, slots=candidate["slots"], limits=limits)
+        return generation, choices
 
 
 if __name__ == "__main__":

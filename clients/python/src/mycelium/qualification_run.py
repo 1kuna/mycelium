@@ -568,13 +568,33 @@ def qualify(store, manifest, plan):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("run", choices=["run"])
-    parser.add_argument("manifest", type=Path)
-    parser.add_argument("--plan", type=Path, required=True)
-    parser.add_argument("--store", type=Path, required=True)
-    parser.add_argument("--scope", required=True)
+    commands = parser.add_subparsers(dest="command", required=True)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--store", type=Path, required=True)
+    common.add_argument("--scope", required=True)
+    run = commands.add_parser("run", parents=[common])
+    run.add_argument("manifest", type=Path)
+    run.add_argument("--plan", type=Path, required=True)
+    preview = commands.add_parser("plan", parents=[common])
+    preview.add_argument("--plan", type=Path, action="append", required=True)
+    preview.add_argument("--model", required=True)
+    preview.add_argument("--window", type=int, required=True)
+    preview.add_argument("--draft-method", required=True, help="exact speculative method or none")
     args = parser.parse_args()
     store = QualificationStore(args.store, Client(timeout=60))
+    if args.command == "plan":
+        classes = {}
+        for path in args.plan:
+            probe = _parse(path.read_bytes())
+            key = probe["inventory"], tuple(probe["devices"])
+            if classes.setdefault(key, probe["hardware"]) != probe["hardware"]:
+                parser.error("conflicting execution classes")
+        method = None if args.draft_method == "none" else args.draft_method
+        generation, engines = store.slot_plan(args.scope, args.model, classes, args.window, method)
+        for engine in engines.values():
+            del engine["slots"]
+        print(json.dumps(dict(generation=generation, engines=engines), sort_keys=True))
+        return
     manifest = parse_manifest(args.manifest.read_bytes())
     plan = _parse(args.plan.read_bytes())
     recipes = qualify(store, manifest, plan)
