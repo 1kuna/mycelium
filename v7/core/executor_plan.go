@@ -103,8 +103,7 @@ func (e *executor) preparePlan(ctx context.Context, base paged.Root, a *adminCom
 			return paged.ErrBase
 		}
 		q := queueImage(Config{Clock: contract.NewFakeClock(time.Unix(0, f.Clock).UTC()), Variants: environment.Variants, Planner: plan.New(), Learn: learn.Build, FileRetention: DefaultFileRetention})
-		q.cfg.protectOpenings = f.Executor == command.OpeningExecutor
-		q.cfg.legacyDisk = true
+		q.cfg.protectOpenings = true
 		q.openedAt = time.Unix(0, f.OpenedAt).UTC()
 		p := &planExecution{rows: map[string]*pagedJob{}, grants: map[string]store.PagedAttempt{}}
 		a.planning = p

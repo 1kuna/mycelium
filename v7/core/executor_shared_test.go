@@ -10,7 +10,7 @@ import (
 )
 
 func TestSharedCommandProgram(t *testing.T) {
-	leader, peer := testExecutor(t, t.TempDir(), false), testExecutor(t, t.TempDir(), true)
+	leader, peer := testExecutor(t, t.TempDir()), testExecutor(t, t.TempDir())
 	commandBase(t, leader)
 	commandBase(t, peer)
 	base := leader.data.Current()

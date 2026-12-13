@@ -114,7 +114,7 @@ func (m *rehearsalMember) prepare(t *testing.T, term uint64, value string) (pb.E
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := command.Facts{BaseRoot: base.Digest, BaseIndex: base.Index, BaseTerm: base.Term, Index: base.Index + 1, Sequence: base.Sequence, Term: term, Verdict: 1, Executor: command.WriterExecutor, Canonicalizer: 1}
+	f := command.Facts{BaseRoot: base.Digest, BaseIndex: base.Index, BaseTerm: base.Term, Index: base.Index + 1, Sequence: base.Sequence, Term: term, Verdict: 1, Canonicalizer: 1}
 	b := paged.Binding{Base: base, Next: paged.Position{Index: f.Index, Term: term, Sequence: f.Sequence + 1}, Command: in.ExecutionID(f)}
 	seal, err := m.stage(t.Context(), b, io.NewSectionReader(bytes.NewReader(input.Bytes()), 0, int64(input.Len())), 0)
 	if err != nil {

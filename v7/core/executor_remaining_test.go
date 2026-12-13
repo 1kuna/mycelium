@@ -26,12 +26,6 @@ import (
 	"mycelium/v7/store"
 )
 
-func writerChoices(r *executor) command.Facts {
-	f := testChoices(r)
-	f.Executor = command.WriterExecutor
-	return f
-}
-
 func applyEvent(t *testing.T, r *executor, event command.Event, f command.Facts) decisionReceipt {
 	t.Helper()
 	in, err := event.Input()
@@ -63,7 +57,7 @@ func TestCommandMachineControls(t *testing.T) {
 					dir := follower.scratch
 					must(t, follower.data.Close())
 					e.clock.Advance(machineLossGrace + delta)
-					f := writerChoices(r)
+					f := testChoices(r)
 					f.Clock = e.clock.Now().UnixNano()
 					f.OpenedAt = e.q.openedAt.UnixNano()
 					req := command.Request{Op: op, First: "m0"}
@@ -91,7 +85,7 @@ func TestCommandMachineControls(t *testing.T) {
 						t.Fatalf("reply %s want %s", receipt.Result, raw)
 					}
 					e.clock.Advance(365 * 24 * time.Hour)
-					follower = testExecutor(t, dir, true)
+					follower = testExecutor(t, dir)
 					in, wire := captureAdmin(t, req, body)
 					x, _, err := follower.begin(e.ctx, in, bytes.NewReader(wire), committed, true)
 					must(t, err)
@@ -128,7 +122,7 @@ func TestCommandSweepCrash(t *testing.T) {
 	}
 	r, _, _ := migrateCommands(t, e)
 	e.clock.Advance(100 * time.Hour)
-	choices := func() command.Facts { f := writerChoices(r); f.Clock = e.clock.Now().UnixNano(); return f }
+	choices := func() command.Facts { f := testChoices(r); f.Clock = e.clock.Now().UnixNano(); return f }
 	// An old Stat on a surviving digest must fail even after the
 	// active condemnation has disappeared.
 	failed := ref(2)
@@ -169,7 +163,7 @@ func TestCommandSweepCrash(t *testing.T) {
 	must(t, err)
 	dir := r.scratch
 	must(t, r.data.Close())
-	r = testExecutor(t, dir, true)
+	r = testExecutor(t, dir)
 	retry, err := r.nextUnlink(e.ctx, remove)
 	must(t, err)
 	if first != retry || retry.Success != 1 {
@@ -261,8 +255,8 @@ func compareSwept(t *testing.T, e *env, r *executor, n, parity int) {
 }
 
 func TestCommandEpochRetirement(t *testing.T) {
-	r := testExecutor(t, t.TempDir(), false)
-	choices := func(at int64) command.Facts { f := writerChoices(r); f.Clock = at; return f }
+	r := testExecutor(t, t.TempDir())
+	choices := func(at int64) command.Facts { f := testChoices(r); f.Clock = at; return f }
 	applyEvent(t, r, command.Event{Op: command.IssueEpoch, Cutoff: 100}, choices(10))
 	req := command.Request{Op: command.SetSetting, First: "sample", Epoch: 1, RetryID: "retry"}
 	receipt, _ := jobCommandAt(t, r, req, true, choices(99))
@@ -311,7 +305,7 @@ func TestCommandEpochRetirement(t *testing.T) {
 	}
 	dir := r.scratch
 	must(t, r.data.Close())
-	r = testExecutor(t, dir, true)
+	r = testExecutor(t, dir)
 	retry(99, true)
 	next := applyEvent(t, r, command.Event{Op: command.IssueEpoch, Cutoff: 200}, choices(102))
 	var epoch command.Epoch
@@ -343,7 +337,7 @@ func comparePrunePass(t *testing.T, first, want int64) {
 	r, _, _ := migrateCommands(t, e)
 	n, err := e.q.db.Prune(before.Add(time.Second), 1000)
 	must(t, err)
-	got := applyEvent(t, r, command.Event{Op: command.Prune, Cutoff: before.Add(time.Second).UnixNano()}, writerChoices(r))
+	got := applyEvent(t, r, command.Event{Op: command.Prune, Cutoff: before.Add(time.Second).UnixNano()}, testChoices(r))
 	if string(got.Result) != fmt.Sprint(n) || n != want {
 		t.Fatalf("pruned %s want %d", got.Result, n)
 	}
@@ -367,7 +361,7 @@ func TestCommandHealthDifferential(t *testing.T) {
 			must(t, e.q.SetSetting(e.ctx, contract.HealthDeliveries, raw))
 			r, _, _ := migrateCommands(t, e)
 			choices := func() command.Facts {
-				f := writerChoices(r)
+				f := testChoices(r)
 				f.OpenedAt = e.q.openedAt.UnixNano()
 				f.Clock = e.clock.Now().UnixNano()
 				return f
@@ -433,7 +427,7 @@ func TestCommandRemainingRoutes(t *testing.T) {
 			}
 			r, _, _ := migrateCommands(t, e)
 			choices := func() command.Facts {
-				f := writerChoices(r)
+				f := testChoices(r)
 				f.Clock = t0.Add(time.Hour).UnixNano()
 				f.OpenedAt = t0.UnixNano()
 				return f
@@ -542,7 +536,7 @@ func TestCommandWriterInventory(t *testing.T) {
 			in, err = (command.Event{Op: op}).Input()
 		}
 		must(t, err)
-		checkDecision(t, in, raw.Bytes(), command.Facts{Executor: command.WriterExecutor, Canonicalizer: 1, Verdict: 1})
+		checkDecision(t, in, raw.Bytes(), command.Facts{Canonicalizer: 1, Verdict: 1})
 	}
 	if _, err := (command.Event{Op: 65535}).Input(); err == nil {
 		t.Fatal("missing route accepted")
@@ -556,7 +550,7 @@ func TestCommandDelayedUnlink(t *testing.T) {
 	r, _, _ := migrateCommands(t, e)
 	e.clock.Advance(100 * time.Hour)
 	choices := func() command.Facts {
-		f := writerChoices(r)
+		f := testChoices(r)
 		f.Clock = e.clock.Now().UnixNano()
 		return f
 	}
@@ -614,7 +608,7 @@ func TestCommandClockedJobs(t *testing.T) {
 	must(t, err)
 	r, _, _ := migrateCommands(t, e)
 	e.clock.Advance(2 * time.Minute)
-	f := writerChoices(r)
+	f := testChoices(r)
 	f.Clock = e.clock.Now().UnixNano()
 	f.OpenedAt = e.q.openedAt.UnixNano()
 	e.q.mu.Lock()
@@ -640,7 +634,7 @@ func TestCommandClockedJobs(t *testing.T) {
 func compareCustodyStartup(t *testing.T, e *env, r *executor, original contract.AttemptRef) {
 	t.Helper()
 	for range 2 {
-		applyEvent(t, r, command.Event{Op: command.MigrateCustody}, writerChoices(r))
+		applyEvent(t, r, command.Event{Op: command.MigrateCustody}, testChoices(r))
 	}
 	id := store.AttemptID(original)
 	var want store.Attempt
@@ -679,7 +673,7 @@ func TestCommandHealthReopen(t *testing.T) {
 	e.clock.Advance(machineLossGrace + time.Second)
 	r, _, _ := migrateCommands(t, e)
 	choices := func() command.Facts {
-		f := writerChoices(r)
+		f := testChoices(r)
 		f.Clock = e.clock.Now().UnixNano()
 		f.OpenedAt = e.q.openedAt.UnixNano()
 		return f

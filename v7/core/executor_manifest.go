@@ -1089,10 +1089,8 @@ func (s *jobStep) attach() error {
 	}
 	s.After = r.Key
 	key := paged.Key{Space: paged.Dependency, Owner: r.Seq, Ordinal: r.Ordinal}
-	if s.f.Executor >= command.WorkerExecutor {
-		if err := store.ExtendLaunchRange(s.tx.Batch(), key, file, 0); err != nil {
-			return err
-		}
+	if err := store.ExtendLaunchRange(s.tx.Batch(), key, file, 0); err != nil {
+		return err
 	}
 	return s.tx.Batch().Link(key, 0, r.Key)
 }

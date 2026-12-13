@@ -32,7 +32,7 @@ func compareSweepEnvelope(t *testing.T) {
 	must(t, err)
 	e.clock.Advance(100 * time.Hour)
 	r, _, _ := migrateCommands(t, e)
-	f := writerChoices(r)
+	f := testChoices(r)
 	f.Clock = e.clock.Now().UnixNano()
 	before := e.clock.Now().Add(-DefaultFileRetention)
 	files, err := e.q.CondemnFiles(e.ctx, before)
@@ -57,7 +57,7 @@ func compareSweepEnvelope(t *testing.T) {
 	next := base.Position
 	next.Index++
 	next.Sequence++
-	facts := writerChoices(r)
+	facts := testChoices(r)
 	must(t, r.data.Update(e.ctx, base, next, func(b *paged.Batch) error {
 		for i := uint64(1); i <= 2000; i++ {
 			var item sweepItem
@@ -70,7 +70,7 @@ func compareSweepEnvelope(t *testing.T) {
 				return err
 			}
 			checkDecision(t, in, nil, facts)
-			a, err := decodeAdminV1(e.ctx, in, nil, nil)
+			a, err := decodeAdmin(e.ctx, in, nil, nil)
 			if err != nil {
 				return err
 			}
@@ -82,6 +82,6 @@ func compareSweepEnvelope(t *testing.T) {
 		}
 		return nil
 	}))
-	applyEvent(t, r, command.Event{Op: command.FinishFileSweep, Phase: 1, Revision: base.Sequence, Ordinal: 2000}, writerChoices(r))
+	applyEvent(t, r, command.Event{Op: command.FinishFileSweep, Phase: 1, Revision: base.Sequence, Ordinal: 2000}, testChoices(r))
 	compareSwept(t, e, r, 2000, 1)
 }

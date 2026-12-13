@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"math"
 )
 
 // PrepareIndex runs during seed or snapshot admission, before serving.
@@ -152,53 +151,8 @@ func (s *Store) removeIndex(ctx context.Context, gen int64) error {
 // Read one physical leaf at a time even when many pins share the page.
 func (s *Store) markIndex(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, `DROP TABLE IF EXISTS temp.index_marks;
- CREATE TEMP TABLE index_marks(object INTEGER PRIMARY KEY);
- DROP TABLE IF EXISTS temp.live_pages;
- CREATE TEMP TABLE live_pages(page INTEGER PRIMARY KEY, kind INTEGER NOT NULL)`); err != nil {
+ CREATE TEMP TABLE index_marks(object INTEGER PRIMARY KEY)`); err != nil {
 		return err
-	}
-	defer s.db.Exec("DROP TABLE IF EXISTS temp.live_pages")
-	var gen int64 = math.MinInt64
-	var kind int
-	lo := []byte{}
-	for {
-		rows, err := s.db.QueryContext(ctx, `SELECT gen,kind,lo,page FROM directory
- WHERE (gen,kind,lo)>(?,?,?) ORDER BY gen,kind,lo LIMIT 128`, gen, kind, lo)
-		if err != nil {
-			return err
-		}
-		var pages [128][2]int64
-		n := 0
-		for rows.Next() {
-			if err := rows.Scan(&gen, &kind, &lo, &pages[n][0]); err != nil {
-				rows.Close()
-				return err
-			}
-			pages[n][1] = int64(kind)
-			n++
-		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		tx, err := s.db.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		for _, p := range pages[:n] {
-			if _, err := tx.Exec("INSERT OR IGNORE INTO live_pages VALUES(?,?)", p[0], p[1]); err != nil {
-				tx.Rollback()
-				return err
-			}
-		}
-		if err := tx.Commit(); err != nil {
-			return err
-		}
-		if n < len(pages) {
-			break
-		}
 	}
 	var after int64
 	for {
@@ -208,8 +162,8 @@ func (s *Store) markIndex(ctx context.Context) error {
 		}
 		var data, digest []byte
 		var live, records bool
-		err = tx.QueryRow(`SELECT id,data,digest,EXISTS(SELECT 1 FROM live_pages WHERE page=id),
-   EXISTS(SELECT 1 FROM live_pages WHERE page=id AND kind=0)
+		err = tx.QueryRow(`SELECT id,data,digest,EXISTS(SELECT 1 FROM directory WHERE page=index_pages.id),
+   EXISTS(SELECT 1 FROM directory WHERE page=index_pages.id AND kind=0)
    FROM index_pages WHERE id>? ORDER BY id LIMIT 1`, after).Scan(&after, &data, &digest, &live, &records)
 		if err != nil {
 			tx.Rollback()

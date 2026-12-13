@@ -937,7 +937,7 @@ func TestBootstrapAttemptOwnership(t *testing.T) {
 					!strings.Contains(hold.Hold.Next, "quarantine directory, then retry") || !strings.Contains(hold.Hold.Next, "Never delete") {
 					t.Fatalf("unactionable %s: %v", kind, err)
 				}
-				_, err = OpenDriver(path, filepath.Join(dir, "queue.db"), Config{})
+				_, err = OpenQueue(path, filepath.Join(dir, "queue.db"), Config{})
 				if !errors.As(err, &hold) || hold.Hold.Owner != contract.OwnerOperator || hold.Hold.Code != contract.ReasonCustodyUnconfirmed {
 					t.Fatalf("startup lost %s hold: %v", kind, err)
 				}

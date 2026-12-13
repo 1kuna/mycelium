@@ -291,7 +291,6 @@ func (s *Store) Step(ctx context.Context, b Binding, expected uint64, run func(*
 }
 
 // StepIndexed uses the packed directory prepared before opening service.
-// The executor version is part of the binding and determines the work count.
 func (s *Store) StepIndexed(ctx context.Context, b Binding, expected uint64, run func(*Batch, *Cursor) (bool, error)) (Seal, bool, error) {
 	return s.step(ctx, b, expected, run, true)
 }
@@ -336,6 +335,10 @@ func (s *Store) step(ctx context.Context, b Binding, expected uint64, run func(*
 	}
 	work := newStep(tx)
 	if indexed {
+		// A packed edit can replace the primary leaf and both ownership
+		// leaves, including splits. Budget 32 statements per logical page
+		// for those walks and writes, including cache hits.
+		work.operations = 32 * StepPages
 		if s.workIndex.command != b.Command || s.workIndex.gen != c.Generation || s.workIndex.steps != c.Seal.Steps {
 			s.workIndex.pages = new(leafCache)
 		}

@@ -27,23 +27,17 @@ func planCopy(t *testing.T, r *executor) *executor {
 	file, err := os.Open(filepath.Join(dir, "snapshot.bin"))
 	must(t, err)
 	defer file.Close()
-	other := testExecutor(t, t.TempDir(), false)
+	other := testExecutor(t, t.TempDir())
 	must(t, other.data.Install(t.Context(), file))
 	return other
 }
 
 func replayPlan(t *testing.T, r *executor, term uint64) contract.Plan {
 	t.Helper()
-	return replayPlanVersion(t, r, term, command.PlanExecutor)
-}
-
-func replayPlanVersion(t *testing.T, r *executor, term uint64, version uint16) contract.Plan {
-	t.Helper()
 	other := planCopy(t, r)
 	in, err := (command.Event{Op: command.Plan}).Input()
 	must(t, err)
-	f := workerChoices(r, term, 1)
-	f.Executor = version
+	f := workerChoices(r, term)
 	x, _, err := r.begin(t.Context(), in, bytes.NewReader(nil), f, false)
 	must(t, err)
 	committed := finishCommand(t, x)
@@ -59,7 +53,7 @@ func replayPlanVersion(t *testing.T, r *executor, term uint64, version uint16) c
 	}
 	dir := other.scratch
 	must(t, other.data.Close())
-	other = testExecutor(t, dir, true)
+	other = testExecutor(t, dir)
 	replay, _, err = other.begin(t.Context(), in, bytes.NewReader(nil), committed, true)
 	must(t, err)
 	finishCommand(t, replay)
@@ -94,13 +88,13 @@ func TestCommandPlanning(t *testing.T) {
 			c := workerRound(1)
 			c.Sample.Sequence = 17
 			c.SetupPermits = 1
-			f := workerChoices(r, 2, 1)
+			f := workerChoices(r, 2)
 			c.Sample.At = time.Unix(0, f.Arrival).UTC()
 			e.clock.Advance(c.Sample.At.Sub(e.clock.Now()))
 			_, err := e.q.Checkin(e.ctx, c)
 			must(t, err)
-			checkinCommand(t, r, c, 2, 1)
-			f = workerChoices(r, 2, 1)
+			checkinCommand(t, r, c, 2)
+			f = workerChoices(r, 2)
 			e.clock.Advance(time.Unix(0, f.Clock).Sub(e.clock.Now()))
 			must(t, e.q.planPass())
 			got := replayPlan(t, r, 2)
@@ -169,11 +163,11 @@ func TestCommandImmediateReplicas(t *testing.T) {
 		c := workerRound(1)
 		c.Machine = name
 		c.Sample.Sequence = uint64(33 + i)
-		c.Sample.At = time.Unix(0, workerChoices(r, 2, 1).Arrival).UTC()
+		c.Sample.At = time.Unix(0, workerChoices(r, 2).Arrival).UTC()
 		e.clock.Advance(c.Sample.At.Sub(e.clock.Now()))
 		_, err := e.q.Checkin(e.ctx, c)
 		must(t, err)
-		checkinCommand(t, r, c, 2, 1)
+		checkinCommand(t, r, c, 2)
 	}
 	s := demandSpec(2, 2, 0)
 	e.blobs.add(refs(s.Files)...)
@@ -181,7 +175,7 @@ func TestCommandImmediateReplicas(t *testing.T) {
 	s.Preemptible = true
 	s.SubmissionKey = "replicas"
 	s.Needs.CPUCores = 2
-	choices := workerChoices(r, 2, 1)
+	choices := workerChoices(r, 2)
 	choices.Clock -= int64(900 * time.Millisecond)
 	choices.Arrival = choices.Clock
 	e.clock.Advance(time.Unix(0, choices.Clock).Sub(e.clock.Now()))
@@ -252,7 +246,7 @@ func TestCommandImmediateReplicas(t *testing.T) {
 	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s, Replicas: true}); err == nil {
 		t.Fatal("standalone unexpectedly admitted second set")
 	}
-	if _, _, err := workerCommand(t, r, command.Replicas, s, 2, 1); err == nil || r.data.Current() != before {
+	if _, _, err := workerCommand(t, r, command.Replicas, s, 2); err == nil || r.data.Current() != before {
 		t.Fatal("partial admission")
 	}
 }
@@ -271,29 +265,13 @@ func TestCommandPreparationDemand(t *testing.T) {
 		if i == 2 {
 			_, err = e.q.Cancel(e.ctx, job.ID)
 			must(t, err)
-			jobCommandAt(t, r, command.Request{Op: command.Cancel, First: job.ID}, nil, workerChoices(r, 2, 1))
+			jobCommandAt(t, r, command.Request{Op: command.Cancel, First: job.ID}, nil, workerChoices(r, 2))
 		}
 		c := workerRound(uint64(i + 1))
 		c.Environments = map[string]contract.EnvironmentPreparation{key: {State: state, PrepareID: "receipt"}}
-		if i == 2 {
-			// The previous executor never issued preparation releases. Replaying
-			// this same round under its recorded version must keep that result.
-			old := planCopy(t, r)
-			f := workerChoices(old, 2, 1)
-			f.Executor = command.WorkerExecutor
-			receipt, _ := jobCommandAt(t, old, command.Request{Op: command.Checkin}, c, f)
-			root := old.data.Current()
-			must(t, old.data.Read(t.Context(), func(v *paged.View) error {
-				reply, err := receipt.checkinReply(v, contract.CheckinBinding{Cluster: "test", Term: 2}, &root)
-				if len(reply.ReleasePreparations) > 0 {
-					t.Fatal("v2 delivered new release")
-				}
-				return err
-			}))
-		}
 		local, err := e.q.Checkin(e.ctx, c)
 		must(t, err)
-		replicated := checkinCommand(t, r, c, 2, 1)
+		replicated := checkinCommand(t, r, c, 2)
 		if local.Needed[key] != "production" || !maps.Equal(local.ReleasePreparations, replicated.ReleasePreparations) || (local.ReleasePreparations[key] == "receipt") != (i >= 2) {
 			t.Fatalf("round %d live %v standalone %v replicated %v", i, e.q.neededKeys(false), local.ReleasePreparations, replicated.ReleasePreparations)
 		}
@@ -342,11 +320,11 @@ func TestCommandPlanActiveHistory(t *testing.T) {
 			s := spec("head")
 			s.Class = "production"
 			s.Needs.CPUCores = 8
-			version := uint16(command.PlanExecutor)
+
 			if history == 1 {
 				// The same-tier holder cannot be stopped for age alone.
 				s.Class = "experiment"
-				version = command.OpeningExecutor
+
 				e.q.cfg.protectOpenings = true
 			}
 			head := e.submit(s)
@@ -360,22 +338,22 @@ func TestCommandPlanActiveHistory(t *testing.T) {
 			peer := workerRound(1)
 			peer.Machine = "peer"
 			peer.Inventory.LogicalCPUs, peer.Sample.FreeCPUs = 1, 1
-			if version == command.OpeningExecutor {
-				peer.Sample.At = time.Unix(0, workerChoices(r, 2, 1).Arrival).UTC()
+			if history == 1 {
+				peer.Sample.At = time.Unix(0, workerChoices(r, 2).Arrival).UTC()
 				e.clock.Advance(peer.Sample.At.Sub(e.clock.Now()))
 				check(peer)
-				checkinCommand(t, r, peer, 2, 1)
+				checkinCommand(t, r, peer, 2)
 			}
 			c := sample(running(ref))
-			c.Sample.At = time.Unix(0, workerChoices(r, 2, 1).Arrival).UTC()
+			c.Sample.At = time.Unix(0, workerChoices(r, 2).Arrival).UTC()
 			e.clock.Advance(c.Sample.At.Sub(e.clock.Now()))
 			check(c)
-			checkinCommand(t, r, c, 2, 1)
-			e.clock.Advance(time.Unix(0, workerChoices(r, 2, 1).Clock).Sub(e.clock.Now()))
+			checkinCommand(t, r, c, 2)
+			e.clock.Advance(time.Unix(0, workerChoices(r, 2).Clock).Sub(e.clock.Now()))
 			must(t, e.q.planPass())
-			got := replayPlanVersion(t, r, 2, version)
+			got := replayPlan(t, r, 2)
 			comparePlans(t, got, e.q.plan)
-			if version == command.OpeningExecutor {
+			if history == 1 {
 				o := got.Openings[head.ID]
 				if len(got.Stops) != 0 || o == nil || !slices.Equal(o.Releases, []contract.AttemptRef{ref}) {
 					t.Fatalf("missing opening after replay: %+v", got)
@@ -390,8 +368,7 @@ func TestCommandPlanActiveHistory(t *testing.T) {
 				// Check in the other worker after publication. Its custody
 				// image needs the remote holder, even with no local grants.
 				peer.Round++
-				f := workerChoices(r, 2, 1)
-				f.Executor = version
+				f := workerChoices(r, 2)
 				peer.Sample.At = time.Unix(0, f.Arrival).UTC()
 				in, raw := captureAdmin(t, command.Request{Op: command.Checkin}, peer)
 				x, _, err := r.begin(t.Context(), in, bytes.NewReader(raw), f, false)
@@ -399,7 +376,7 @@ func TestCommandPlanActiveHistory(t *testing.T) {
 				committed := finishCommand(t, x)
 				checkDecision(t, in, raw, committed)
 				must(t, x.publish(t.Context(), in, committed))
-				if got := replayPlanVersion(t, r, 2, version); got.Openings[head.ID] == nil {
+				if got := replayPlan(t, r, 2); got.Openings[head.ID] == nil {
 					t.Fatal("remote custody check lost protected opening")
 				}
 				return
@@ -408,7 +385,7 @@ func TestCommandPlanActiveHistory(t *testing.T) {
 				t.Fatalf("expected preemption: %+v", got)
 			}
 			successor := planCopy(t, r)
-			reply := checkinCommand(t, successor, sample(running(ref)), 3, 1)
+			reply := checkinCommand(t, successor, sample(running(ref)), 3)
 			if stop := find(reply, contract.ActStop); stop == nil || stop.Ref != ref {
 				t.Fatal("lost committed stop")
 			}
@@ -454,12 +431,12 @@ func TestCommandPlanningDevices(t *testing.T) {
 					c.Inventory.Devices = append(c.Inventory.Devices, contract.Device{ID: id, Platform: platform, MemoryBytes: 24 << 30})
 					c.Sample.Pools = append(c.Sample.Pools, contract.Pool{Name: id, CapacityBytes: 24 << 30, FreeBytes: 24 << 30})
 				}
-				c.Sample.At = time.Unix(0, workerChoices(r, 2, 1).Arrival).UTC()
+				c.Sample.At = time.Unix(0, workerChoices(r, 2).Arrival).UTC()
 				e.clock.Advance(c.Sample.At.Sub(e.clock.Now()))
 				_, err := e.q.Checkin(e.ctx, c)
 				must(t, err)
-				checkinCommand(t, r, c, 2, 1)
-				e.clock.Advance(time.Unix(0, workerChoices(r, 2, 1).Clock).Sub(e.clock.Now()))
+				checkinCommand(t, r, c, 2)
+				e.clock.Advance(time.Unix(0, workerChoices(r, 2).Clock).Sub(e.clock.Now()))
 				must(t, e.q.planPass())
 				got := replayPlan(t, r, 2)
 				comparePlans(t, got, e.q.plan)
@@ -553,22 +530,22 @@ func TestCommandPrewarmPriority(t *testing.T) {
 					body, err := json.Marshal(bulk)
 					must(t, err)
 					version := contract.VersionOf(body)
-					_, _, err = workerCommand(t, r, command.WorkerInventory, bulk, 2, 1)
+					_, _, err = workerCommand(t, r, command.WorkerInventory, bulk, 2)
 					must(t, err)
 					wire.Evidence = &version
 				}
-				c.Sample.At = time.Unix(0, workerChoices(r, 2, 1).Arrival).UTC()
+				c.Sample.At = time.Unix(0, workerChoices(r, 2).Arrival).UTC()
 				e.clock.Advance(c.Sample.At.Sub(e.clock.Now()))
 				local, err := e.q.Checkin(e.ctx, c)
 				must(t, err)
 				wire.Sample = c.Sample
-				return local, checkinCommand(t, r, wire, 2, 1)
+				return local, checkinCommand(t, r, wire, 2)
 			}
 			local, _ := check()
 			if local.Needed[active] != "production" {
 				t.Fatal("registration missing")
 			}
-			clock := workerChoices(r, 2, 1).Clock
+			clock := workerChoices(r, 2).Clock
 			e.clock.Advance(time.Unix(0, clock).Sub(e.clock.Now()))
 			must(t, r.data.ReadControl(t.Context(), func(v *paged.View) error {
 				live, err := r.planDemand(v, clock)
@@ -623,7 +600,7 @@ func TestCommandPlanningResume(t *testing.T) {
 	e.submit(s)
 	r, j, _ := migrateCommands(t, e)
 	must(t, j.Close())
-	clock := workerChoices(r, 2, 1).Clock
+	clock := workerChoices(r, 2).Clock
 	must(t, r.data.ReadControl(t.Context(), func(v *paged.View) error {
 		version, err := planVersion(v, clock)
 		if err != nil {
@@ -686,44 +663,17 @@ func TestCommandPeerGrantLimit(t *testing.T) {
 		c := workerRound(uint64(2 + round))
 		c.Machine = starts[i].Machine
 		c.ControlBytes = contract.ControlBytes
-		got := checkinCommand(t, r, c, 2, 1)
+		got := checkinCommand(t, r, c, 2)
 		if len(got.Offers) != 1-i {
 			t.Fatalf("grant %d: got %d offers", i, len(got.Offers))
 		}
 		if i == 0 {
 			c.Round++
 			c.Staged = got.Offers
-			start := find(checkinCommand(t, r, c, 2, 1), contract.ActStart)
+			start := find(checkinCommand(t, r, c, 2), contract.ActStart)
 			if start == nil || start.Permit == nil || start.Ref.Job != starts[0].Job {
 				t.Fatalf("earlier grant did not receive its permit: %+v", start)
 			}
 		}
 	}
-}
-
-func TestIndexedCommandReplay(t *testing.T) {
-	e := newEnv(t)
-	for i := range 3 {
-		e.checkin(fmt.Sprint(i), "s")
-	}
-	r, _, _ := migrateCommands(t, e)
-	old := planCopy(t, r)
-	for round := uint64(1); round <= 3; round++ {
-		report := workerRound(round)
-		report.Machine, report.Session = "1", "s"
-		f := workerChoices(r, 2, 1)
-		report.Sample.Sequence = round
-		report.Sample.At = time.Unix(0, f.Arrival).UTC()
-		f.Executor = command.WriterExecutor
-		_, before := jobCommandAt(t, old, command.Request{Op: command.Checkin}, report, f)
-		f.Executor = command.IndexedExecutor
-		_, after := jobCommandAt(t, r, command.Request{Op: command.Checkin}, report, f)
-		if after.Effects != before.Effects || old.data.Current() != r.data.Current() {
-			t.Fatal("index changed check-in effects or logical root")
-		}
-		must(t, r.data.Collect(t.Context()))
-	}
-	replayPlanVersion(t, r, 2, command.IndexedExecutor)
-	replayPlanVersion(t, r, 2, command.WriterExecutor)
-	checkPools(t, r)
 }

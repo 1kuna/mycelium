@@ -220,7 +220,7 @@ Page large reference sets under the [queue's work bounds](design-queue-consensus
    file fences and replica coverage in the transaction publishing a
    result or advancing a checkpoint. Apply the same rule to moves and
    reclamation. Network, bulk hashes, scans and payload I/O always run
-   outside `q.mu` and the writer. [Current fence](../v7/core/leader_files.go)
+   outside `q.mu` and the writer. [Current fence](../v7/core/executor_sweep.go)
 
 A 32 GiB upload normally takes 512 extent commits plus setup, with at most
 one uncommitted extent in flight. Stream in 1 MiB records. This bounds

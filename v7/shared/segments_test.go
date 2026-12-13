@@ -25,7 +25,7 @@ func segmentFixture(t *testing.T) (transferID, pb.Entry, []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := in.Encode(&encoded, &raw, command.Facts{Executor: command.WriterExecutor, Canonicalizer: 1, BaseIndex: 1, BaseTerm: 1, Index: 2, Term: 2, Steps: 3, Verdict: 1}); err != nil {
+	if err := in.Encode(&encoded, &raw, command.Facts{Canonicalizer: 1, BaseIndex: 1, BaseTerm: 1, Index: 2, Term: 2, Steps: 3, Verdict: 1}); err != nil {
 		t.Fatal(err)
 	}
 	entry := pb.Entry{Index: 2, Term: 2, Data: encoded.Next(command.DescriptorSize())}
