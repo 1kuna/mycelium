@@ -26,6 +26,7 @@ type Member struct {
 	cluster string
 	mu      sync.Mutex
 	opened  readiness
+	demand  demandReader
 }
 
 func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store, scratch string, blobs contract.Blobs, alerts func(contract.View) []contract.Alert, install orderedInstaller) (*Member, error) {
@@ -40,7 +41,9 @@ func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store,
 	if err != nil {
 		return nil, err
 	}
-	return &Member{Member: owner, blobs: blobs, exec: e, clock: cfg.Clock, cluster: cfg.Cluster}, nil
+	m := &Member{Member: owner, blobs: blobs, exec: e, clock: cfg.Clock, cluster: cfg.Cluster}
+	m.demand = demandReader{clock: cfg.Clock, data: data, dir: scratch, cluster: cfg.Cluster, barrier: m.transferBarrier}
+	return m, nil
 }
 
 func (m *Member) read(ctx context.Context, fn func(*paged.View) error) error {

@@ -47,7 +47,7 @@ type Publisher interface {
 type Config struct {
 	// FetchLaunch uses a separate, rate-limited bulk transport. The
 	// command protocol requires it before the worker can accept grants.
-	FetchLaunch     func(context.Context, contract.LaunchVersion, int64, io.Writer) error
+	FetchLaunch     func(context.Context, contract.LaunchRequest, io.Writer) error
 	PublishEvidence func(context.Context, []byte) (contract.WorkerVersion, error)
 	FetchDemand     func(context.Context, contract.DemandVersion, int64) (contract.DemandReply, error)
 	ConfirmDemand   func(context.Context, contract.DemandRequest) (contract.DemandAnswer, error)

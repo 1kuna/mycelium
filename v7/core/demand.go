@@ -438,8 +438,7 @@ func sealDemandPage(tx *sql.Tx, c *demandCursor) error {
 	return nil
 }
 
-// demandReader is constructed only by the rehearsal. Its caller supplies
-// the current-read barrier, independently for each page and confirmation.
+// demandReader obtains a current-read barrier for each page and confirmation.
 type demandReader struct {
 	clock        contract.Clock
 	data         *paged.Store

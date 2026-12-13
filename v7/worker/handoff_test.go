@@ -1252,7 +1252,8 @@ func TestReplicatedStagedStart(t *testing.T) {
 		const rate = 100_000_000 / 8
 		tick := make(chan struct{})
 		var starts []int64
-		h.w.cfg.FetchLaunch = func(ctx context.Context, want contract.LaunchVersion, offset int64, dst io.Writer) error {
+		h.w.cfg.FetchLaunch = func(ctx context.Context, req contract.LaunchRequest, dst io.Writer) error {
+			want, offset := req.Version, req.Offset
 			if want != version {
 				return launch.ErrInvalid
 			}

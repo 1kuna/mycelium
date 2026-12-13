@@ -248,6 +248,8 @@ func CaptureHTTP(dst io.Writer, pattern string, r *http.Request, epoch uint64, i
 		req.Op = PublishCheckpoint
 	case contract.RouteLogBatch:
 		req.Op = AppendLogs
+	case contract.RouteEvidence:
+		req.Op = WorkerInventory
 	case contract.RouteSleep:
 		req.Op = Sleep
 	case contract.RouteLeave:

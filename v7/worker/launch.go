@@ -277,7 +277,9 @@ func (w *worker) downloadLaunch(ctx context.Context, path string, version contra
 	}
 	if offset < version.Bytes {
 		dst := &limitedWriter{dst: file, left: version.Bytes - offset}
-		err := w.cfg.FetchLaunch(ctx, version, offset, dst)
+		err := w.cfg.FetchLaunch(ctx, contract.LaunchRequest{
+			Machine: w.cfg.Node.Host, Session: w.session, Ledger: w.ledger, Version: version, Offset: offset,
+		}, dst)
 		if err != nil || dst.left != 0 {
 			return empty, errors.Join(err, io.ErrUnexpectedEOF, file.Sync())
 		}

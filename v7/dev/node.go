@@ -2,6 +2,7 @@ package dev
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"log"
@@ -307,18 +308,21 @@ func (n *QueueNode) Close() error { return n.Queue.Close() }
 
 // WorkerConfig is one machine's worker.
 type WorkerConfig struct {
-	Node      contract.NodeConfig
-	API       contract.WorkerAPI
-	Transfer  contract.Transfer
-	Prober    contract.Prober // probe.Local, or probe.Fake in myce dev
-	Runner    contract.Runner // optional platform assembly around the native runtime
-	Clock     contract.Clock
-	Version   string
-	Installed bool
-	Bound     func()
-	DiskTrim  <-chan os.Signal
-	Upgrade   func(ctx context.Context, t contract.ReleaseTarget) error
-	Restart   func() error
+	Cluster        string
+	SealKey        ed25519.PublicKey
+	WorkerTransfer contract.WorkerTransfer
+	Node           contract.NodeConfig
+	API            contract.WorkerAPI
+	Transfer       contract.Transfer
+	Prober         contract.Prober // probe.Local, or probe.Fake in myce dev
+	Runner         contract.Runner // optional platform assembly around the native runtime
+	Clock          contract.Clock
+	Version        string
+	Installed      bool
+	Bound          func()
+	DiskTrim       <-chan os.Signal
+	Upgrade        func(ctx context.Context, t contract.ReleaseTarget) error
+	Restart        func() error
 
 	disposable bool // only the temporary workers created by myce dev
 }
@@ -363,7 +367,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 			return probeVolume(ctx, native, uv)
 		}
 	}
-	return worker.Run(ctx, worker.Config{
+	wc := worker.Config{
 		Node: n, API: cfg.API, Runner: runner, Prober: cfg.Prober, Disposable: cfg.disposable,
 		Envs:     cache,
 		Stager:   stager,
@@ -372,5 +376,15 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 			return files.NewPublisher(cfg.Transfer, cfg.API, n.Host, session, dir, ref)
 		},
 		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Restart: cfg.Restart, Bound: cfg.Bound, DiskTrim: cfg.DiskTrim,
-	})
+	}
+	if cfg.Cluster != "" {
+		t := cfg.WorkerTransfer
+		if t == nil {
+			return errors.New("missing replicated worker transport")
+		}
+		wc.Cluster, wc.SealKey = cfg.Cluster, cfg.SealKey
+		wc.FetchLaunch, wc.FetchDetails, wc.PublishEvidence = t.FetchLaunch, t.FetchDetails, t.PublishEvidence
+		wc.FetchDemand, wc.ConfirmDemand = t.FetchDemand, t.ConfirmDemand
+	}
+	return worker.Run(ctx, wc)
 }

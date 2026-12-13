@@ -23,7 +23,7 @@ var clientRoutes = map[string]Op{
 	contract.RouteParityAdd: SetParity, contract.RouteParityDel: RemoveParity,
 	contract.RouteCheckin: Checkin, contract.RouteComplete: Complete,
 	contract.RouteCheckpoint: PublishCheckpoint, contract.RouteLogBatch: AppendLogs,
-	contract.RouteSleep: Sleep, contract.RouteLeave: Leave,
+	contract.RouteEvidence: WorkerInventory, contract.RouteSleep: Sleep, contract.RouteLeave: Leave,
 }
 
 // Check the registration sites independently of queueAuthority. A second
@@ -38,6 +38,7 @@ func TestCommandProducers(t *testing.T) {
 		contract.RouteInvite, contract.RouteRedeem, contract.RouteReleaseSet,
 		contract.RouteBlob, contract.RouteResumeFile, contract.RoutePreflight, contract.RouteUploads, wheelRoute,
 		// Read-only routes and submux mounts.
+		contract.RouteLaunch, contract.RouteDetails, contract.RouteDemand, contract.RouteConfirmDemand,
 		contract.RoutePing, contract.RouteJob, contract.RouteJobLedger, contract.RouteJobLogs,
 		contract.RouteWait, contract.RouteStatus, contract.RouteHealth, contract.RouteStatusPage,
 		contract.RouteIdleRelease, contract.RouteResolve, contract.RoutePortability, contract.RouteExtensionGet, contract.RouteExtensions,
