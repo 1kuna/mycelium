@@ -384,3 +384,35 @@ func TestReplicaAdmissionBetweenReleaseAndSample(t *testing.T) {
 		t.Fatalf("replica stopped nonresumable experiment between release and next sample: %+v", extra)
 	}
 }
+
+// Each independently measured engine needs its own accepted attempt. A
+// memory failure on the shared device must remain visible after handback.
+func TestReplicaEvalSharesCardAndKeepsSeparateOutcomes(t *testing.T) {
+	f := newFleet(t, xpuHost)
+	m := f.machine("xpu-a")
+	spec := xpuJob("measure", "eval", "xpu:0")
+	spec.Needs.MemoryGB, spec.Preemptible = 6, true
+	first := f.submit(keyed(spec, "first-engine"))
+	second := f.submit(keyed(spec, "second-engine"))
+	f.until("independent engines admitted", func() bool { return m.runs(first.ID) && m.runs(second.ID) })
+	a, b := m.attempt(first.ID), m.attempt(second.ID)
+	if a.ref == b.ref || a.launch.Devices[0] != b.launch.Devices[0] {
+		t.Fatal("expected two independent launches on one card")
+	}
+	if err := m.exit(first.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.c.Complete(f.ctx, contract.AttemptResult{
+		Ref: b.ref, Machine: m.id, Session: m.session, StartedAt: b.began, Released: true,
+		Outcome: contract.OutcomeJobFault,
+		Cause:   &contract.Cause{Operation: "memory", Class: "job", Code: "memory_killed"},
+		Peaks:   map[string]contract.PoolPeak{"ram": {Bytes: 10 * gib, Expected: 8 * gib, Killed: true}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ok, killed := f.job(first.ID), f.job(second.ID)
+	if ok.State != contract.StateSucceeded || !ok.ReleaseConfirmed || killed.State != contract.StateFailed ||
+		!killed.ReleaseConfirmed || killed.ExecutionCause == nil || killed.ExecutionCause.Code != "memory_killed" {
+		t.Fatalf("eval outcomes: %s, %s (%+v)", ok.State, killed.State, killed.ExecutionCause)
+	}
+}
