@@ -44,8 +44,8 @@ before using a result.
 
 The gateway submits an interactive job when a model is needed. The queue
 chooses a worker, accounting for its reserves, current grants and higher
-priorities. A load can ask lower-ranked work to checkpoint. Production
-comes first. A pending load is shared across callers. The gateway reports
+priorities. A load can ask lower-ranked work to checkpoint or reclaim a
+batch that permits a restart. Production comes first. A pending load is shared across callers. The gateway reports
 readiness when the engine connects and accepts requests.
 
 ## Shared agent chat
