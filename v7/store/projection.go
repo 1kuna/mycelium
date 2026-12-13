@@ -18,6 +18,10 @@ import (
 // from the original schema, including the n alias on append tables.
 const signBit = uint64(1) << 63
 
+// InlineLimit reserves the rest of a control page for transition fields
+// added after conversion, such as stop orders and cancellation times.
+const InlineLimit = paged.PageSize / 2
+
 var storageClasses = []string{"null", "integer", "real", "text", "blob"}
 
 func columnKey(table string, row int64, col int) paged.Key {
@@ -94,7 +98,7 @@ func (seed *DB) ConvertSeed(ctx context.Context, dst *paged.Store) error {
 				if err := putColumn(b, table, row, col, class, bits, size, data); err != nil {
 					return err
 				}
-				if (table == Jobs || table == Attempts) && col == 2 && size > paged.PageSize {
+				if (table == Jobs || table == Attempts) && col == 2 && size > InlineLimit {
 					return indexControl(b, columnKey(table, row, col), table)
 				}
 				return nil
@@ -264,11 +268,12 @@ func LookupRows(v *paged.View, table, name string, value any, visit func(int64) 
 	if c.Class == "integer" || c.Class == "real" {
 		c.Bytes = binary.LittleEndian.AppendUint64(nil, c.Bits)
 	}
-	key := lookupKey(columnKey(table, math.MinInt64, col), sha256.Sum256(c.Bytes))
+	digest := sha256.Sum256(c.Bytes)
+	key := lookupKey(columnKey(table, math.MinInt64, col), digest)
 	attr := int64(slices.Index(storageClasses, c.Class))
 	r, err := v.Seek(key)
 	for err == nil && r.Space == key.Space && r.Owner == key.Owner && r.Seq == key.Seq {
-		if r.Attribute == attr && r.Size == int64(len(c.Bytes)) {
+		if r.Digest == digest && r.Attribute == attr && r.Size == int64(len(c.Bytes)) {
 			m := matchBytes{want: c.Bytes}
 			if err := v.Copy(r.Key, &m); err != nil {
 				return err

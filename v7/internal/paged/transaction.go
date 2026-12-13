@@ -237,6 +237,7 @@ func (s *Store) Step(ctx context.Context, b Binding, expected uint64, run func(*
 			err = batch.err
 		}
 		if done {
+			c.Cursor = Cursor{}
 			c.Phase = measureRoot
 		} else if err == nil && before == c.Cursor {
 			err = ErrCorrupt
@@ -322,12 +323,15 @@ func (c *checkpoint) measure(ctx context.Context, work *stepTx) error {
 				return err
 			}
 			if !inherited {
-				if r.Size > work.pages*PageSize {
+				if work.pages == 0 {
 					break
 				}
 				v := View{ctx: ctx, gen: generation{id: c.Generation}, step: work}
-				if err := v.Copy(r.Key, io.Discard); err != nil {
+				if err := v.copyValue(r.Key, io.Discard, &c.Cursor.Scan); err != nil {
 					return err
+				}
+				if c.Cursor.Scan.Offset != 0 {
+					break
 				}
 			}
 			if r.Size > c.Remaining {

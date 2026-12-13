@@ -66,7 +66,7 @@ func (s *jobStep) index() error {
 	if s.req.op == command.Pause || s.req.op == command.Resume {
 		return nil
 	}
-	j, err := loadJob(s.v, id.String())
+	j, err := loadControl(s.v, id.String())
 	if err != nil {
 		return err
 	}
@@ -142,7 +142,7 @@ func (s *jobStep) indexAttempt() error {
 	if a.Unsent || s.req.op == command.Pause || s.req.op == command.Resume {
 		return nil
 	}
-	j, err := loadJob(s.v, a.Ref.Job)
+	j, err := loadControl(s.v, a.Ref.Job)
 	if err != nil || j.Parent == "" {
 		return err
 	}
@@ -154,18 +154,20 @@ func (s *jobStep) indexAttempt() error {
 }
 
 func (s *jobStep) dequeue() error {
-	if s.Head == s.Tail {
-		s.Phase = jobFinish
-		return nil
-	}
-	s.Head++
-	s.Current = jobTask{}
-	key := paged.Key{Space: paged.Work, Owner: frontier, Seq: s.Head}
-	if err := readJSON(s.v, key, &s.Current); err != nil {
-		return err
-	}
-	if err := s.tx.Batch().Delete(key); err != nil {
-		return err
+	if s.Selection == nil && s.Grants == nil {
+		if s.Head == s.Tail {
+			s.Phase = jobFinish
+			return nil
+		}
+		s.Head++
+		s.Current = jobTask{}
+		key := paged.Key{Space: paged.Work, Owner: frontier, Seq: s.Head}
+		if err := readJSON(s.v, key, &s.Current); err != nil {
+			return err
+		}
+		if err := s.tx.Batch().Delete(key); err != nil {
+			return err
+		}
 	}
 	k, err := store.PagedData(s.v, store.Jobs, s.Current.ID)
 	if err != nil {
@@ -177,26 +179,27 @@ func (s *jobStep) dequeue() error {
 	} else if row.Key == mark {
 		return nil
 	}
-	j, err := loadJob(s.v, s.Current.ID)
+	j, err := loadControl(s.v, s.Current.ID)
 	if err != nil {
 		return err
 	}
 	wasTerminal := j.State.Terminal()
 	if s.Current.Resolve && j.Parent == "" {
-		note, err := s.resolve(&j.Job, false)
-		if err != nil || note == "" {
+		note, err := s.resolve(j, false)
+		if err != nil || s.Selection != nil || note == "" {
 			return err
 		}
 		if err := s.persist(*j, "", note, nil); err != nil {
 			return err
 		}
 	} else if s.Current.Resolve {
-		parent, err := loadJob(s.v, s.Current.Parent)
+		parent, err := loadControl(s.v, s.Current.Parent)
 		if err != nil {
 			return err
 		}
 		before := j.State
 		note := s.inherit(&j.Job, &parent.Job)
+		j.DependencyRef = parent.DependencyRef
 		if note == "" {
 			return nil
 		}
@@ -204,7 +207,14 @@ func (s *jobStep) dequeue() error {
 			return err
 		}
 	} else {
+		if j.Attempt != 0 {
+			done, err := s.nextGrant(j)
+			if err != nil || !done {
+				return err
+			}
+		}
 		changed, err := s.control(j)
+		s.Grants = nil
 		if err != nil || !changed {
 			return err
 		}
@@ -217,12 +227,15 @@ func (s *jobStep) dequeue() error {
 		return nil
 	}
 	s.Phase = jobChildren
-	if j.ID == s.Selected && j.Parent != "" && j.State.Terminal() {
-		s.Phase = jobSettle
-		s.Current = jobTask{ID: j.Parent, Resolve: true}
-	}
 	s.Child = 0
 	s.After = paged.Key{}
+	if j.ID == s.Selected && j.Parent != "" && j.State.Terminal() {
+		s.Current = jobTask{ID: j.Parent, Resolve: true}
+		s.Phase = jobSettle
+		s.beginRenew(j)
+	} else if s.Current.Resolve && j.Parent == "" && j.DependencyRef != 0 && !j.State.Terminal() {
+		s.startAttach(j.DependencyRef)
+	}
 	return nil
 }
 
@@ -238,12 +251,12 @@ type pieceSummary struct {
 }
 
 func (s *jobStep) settle() error {
-	parent, err := loadJob(s.v, s.Current.ID)
+	parent, err := loadControl(s.v, s.Current.ID)
 	if err != nil {
 		return err
 	}
 	if s.Child < uint64(len(parent.Children)) {
-		child, err := loadJob(s.v, parent.Children[s.Child])
+		child, err := loadControl(s.v, parent.Children[s.Child])
 		if err != nil {
 			return err
 		}
@@ -283,7 +296,7 @@ func (s *jobStep) settle() error {
 }
 
 func (s *jobStep) children() error {
-	j, err := loadJob(s.v, s.Current.ID)
+	j, err := loadControl(s.v, s.Current.ID)
 	if err != nil {
 		return err
 	}
@@ -319,32 +332,48 @@ func (s *jobStep) dependents() error {
 		return nil
 	}
 	s.Phase = jobDequeue
-	j, err := loadJob(s.v, s.Current.ID)
+	j, err := loadControl(s.v, s.Current.ID)
 	if err != nil {
 		return err
 	}
-	if j.State.Terminal() && j.SpecRef != 0 && (j.Parent == "" || j.ID == s.Selected || j.SpecRef >= 1<<63) {
-		s.Phase = jobRenew
-		s.SpecRef = j.SpecRef
-		s.After = paged.Key{Space: paged.Manifest, Owner: j.SpecRef}
+	if j.State.Terminal() && (j.Parent == "" || j.ID == s.Selected || j.SpecRef >= 1<<63) {
+		s.beginRenew(j)
 	}
 	return nil
 }
 
+// Before settling a direct cancellation, renew every holder on the
+// piece. A migrated piece has an independent checkpoint and manifest.
+func (s *jobStep) beginRenew(j *pagedJob) {
+	if j.SpecRef == 0 && j.DependencyRef == 0 {
+		return
+	}
+	s.ResumePhase, s.Phase = s.Phase, jobRenew
+	s.DependencyRef = j.DependencyRef
+	s.After = paged.Key{Space: paged.Manifest, Owner: j.SpecRef}
+}
+
 func (s *jobStep) renew() error {
 	r, err := s.v.Next(s.After)
-	if err == io.EOF || err == nil && (r.Space != paged.Manifest || r.Owner != s.SpecRef) {
-		s.Phase = jobDequeue
+	if err == io.EOF || err == nil && (r.Space != s.After.Space || r.Owner != s.After.Owner) {
+		if s.After.Space == paged.Manifest && s.DependencyRef != 0 {
+			s.After = paged.Key{Space: paged.Dependency, Owner: s.DependencyRef}
+		} else {
+			s.Phase = s.ResumePhase
+			s.After = paged.Key{}
+		}
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	s.After = r.Key
+	// Even one migrated path can exceed a page. Only its ref is
+	// needed for retention. Advance the key after verifying the value.
 	var file store.ManifestFile
-	if err := readJSON(s.v, r.Key, &file); err != nil {
+	if _, done, err := s.v.ReadMetadata(r.Key, &s.c.Scan, "Name", &file); err != nil || !done {
 		return err
 	}
+	s.After = r.Key
 	return s.see(file.Ref)
 }
 
@@ -355,38 +384,56 @@ func (s *jobStep) local(j *store.Job) *Queue {
 	return &Queue{cfg: Config{FileRetention: DefaultFileRetention}, clock: contract.NewFakeClock(s.now), jobs: map[string]*store.Job{j.ID: j}, attempts: map[string]*store.Attempt{}, machines: map[string]*machine{}, usage: map[string]store.Use{}}
 }
 
-func (s *jobStep) resolve(j *store.Job, validate bool) (string, error) {
+func (s *jobStep) resolve(j *pagedJob, validate bool) (string, error) {
 	a := j.Spec.After
 	if a == nil || j.State.Terminal() || j.CancelledAt != nil || j.Dependency != nil && j.Dependency.State == "ready" {
 		return "", nil
 	}
-	producer, err := loadJob(s.v, a.Job)
+	producer, err := loadControl(s.v, a.Job)
 	if err != nil && !errors.Is(err, paged.ErrMissing) {
 		return "", err
 	}
 	rows := map[string]*store.Job{}
+	source := producer
 	if producer != nil {
-		if a.Piece == "" {
-			if err := producer.selectOutputs(s.v, a); err != nil {
-				return "", err
-			}
-		}
 		rows[a.Job] = &producer.Job
 		if a.Piece != "" && producer.Spec.FanOut != nil {
+			source = nil
 			n := pieceNumber(producer.Spec.FanOut, a.Piece)
 			if n > 0 && n <= uint64(len(producer.Children)) {
-				child, err := loadJob(s.v, producer.Children[n-1])
+				source, err = loadControl(s.v, producer.Children[n-1])
 				if err != nil {
 					return "", err
 				}
-				if err := child.selectOutputs(s.v, a); err != nil {
-					return "", err
-				}
-				rows[child.ID] = &child.Job
+				rows[source.ID] = &source.Job
 			}
 		}
 	}
-	q := s.local(j)
+	indexed := producer != nil && (j.SpecRef != 0 || producer.SpecRef != 0 || source != nil && (source.SpecRef != 0 || source.State == contract.StateSucceeded))
+	if indexed {
+		if s.Selection == nil {
+			s.Selection = &selection{}
+			s.DependencyRef = s.f.Sequence + 1
+			if !validate {
+				k, err := store.PagedData(s.v, store.Jobs, j.ID)
+				if err != nil {
+					return "", err
+				}
+				s.DependencyRef = k.Seq
+			}
+		}
+		done, err := s.selectNext(j, producer, source, validate)
+		if err != nil || !done {
+			return "", err
+		}
+		// Values have already been selected. Let the shared transition
+		// decide waiting, cancellation, expiry and missing-result errors.
+		edge := *a
+		edge.Outputs = nil
+		j.Spec.After = &edge
+		defer func() { j.Spec.After = a }()
+	}
+	q := s.local(&j.Job)
 	w, err := q.stage(func(w *txn) error {
 		w.rows = rows
 		if validate {
@@ -394,13 +441,20 @@ func (s *jobStep) resolve(j *store.Job, validate bool) (string, error) {
 				return err
 			}
 		}
+		if indexed && s.Selection.Missing != "" {
+			j.Spec.After.Outputs = map[string]string{"": s.Selection.Missing}
+		}
 		q.resolve(w, j.ID)
 		return nil
 	})
+	s.Selection = nil
 	if err != nil || w == nil {
 		return "", err
 	}
-	*j = *w.jobs[j.ID]
+	j.Job = *w.jobs[j.ID]
+	if indexed && j.Dependency != nil && j.Dependency.State == "ready" {
+		j.DependencyRef = s.DependencyRef
+	}
 	s.retain(w.see)
 	return w.notes[j.ID], nil
 }
@@ -431,11 +485,27 @@ func (s *jobStep) control(row *pagedJob) (bool, error) {
 	before := j.State
 	q := s.local(&j)
 	var current *store.Attempt
-	if j.Attempt != 0 {
-		if err := s.loadAttempts(q, &j); err != nil {
-			return false, err
+	if g := s.Grants; g != nil {
+		if g.Current != (paged.Key{}) {
+			var a store.PagedAttempt
+			if err := readJSON(s.v, g.Current, &a); err != nil {
+				return false, err
+			}
+			current = &a.Attempt
+			if s.req.op == command.Pause {
+				q.attempts[store.AttemptID(a.Ref)] = current
+				s.kept = a.KeptRef
+			}
 		}
-		current = q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]
+		// Cancellation only needs evidence of one remaining holder to
+		// settle the job. Its stop order has already been committed.
+		if g.Held != (paged.Key{}) && s.req.op != command.Pause {
+			var a store.PagedAttempt
+			if err := readJSON(s.v, g.Held, &a); err != nil {
+				return false, err
+			}
+			q.attempts[store.AttemptID(a.Ref)] = &a.Attempt
+		}
 	}
 	var family familyState
 	if len(children) > 0 {
@@ -458,13 +528,15 @@ func (s *jobStep) control(row *pagedJob) (bool, error) {
 	}}
 	var err error
 	if task.Parent != "" && (s.req.op == command.Pause || s.req.op == command.Resume) {
-		p, err := loadJob(s.v, task.Parent)
+		p, err := loadControl(s.v, task.Parent)
 		if err != nil {
 			return false, err
 		}
 		w, err = q.stage(func(w *txn) error {
 			if s.req.op == command.Pause && j.State == contract.StateQueued {
-				q.pause(w, w.edit(&j), *store.PieceHold(&p.Job))
+				hold := store.PieceHold(&p.Job)
+				hold.Reason = s.req.value.(contract.PauseJobRequest).Reason
+				q.pause(w, w.edit(&j), *hold)
 			}
 			if s.req.op == command.Resume && j.State == contract.StatePaused && j.Pause != nil && j.Pause.Parent == p.ID {
 				q.resume(w, w.edit(&j))
@@ -508,13 +580,6 @@ func (s *jobStep) control(row *pagedJob) (bool, error) {
 	row.Job = j
 	if task.ID == s.Selected {
 		if s.req.op == command.Cancel || s.req.op == command.CancelKey {
-			if w != nil {
-				for id, a := range w.attempts {
-					if !a.Live() {
-						delete(q.attempts, id)
-					}
-				}
-			}
 			ack := q.cancellation(&j)
 			if family.Held {
 				*ack.Release = "pending"
@@ -530,39 +595,77 @@ func (s *jobStep) control(row *pagedJob) (bool, error) {
 	if err := s.persist(*row, before, note, current); err != nil {
 		return false, err
 	}
-	return true, s.sideEffects(w)
+	if s.req.op == command.Pause {
+		return true, s.sideEffects(w)
+	}
+	s.retain(w.see)
+	return true, nil
 }
 
-func (s *jobStep) loadAttempts(q *Queue, j *store.Job) error {
-	key, err := s.jobKey(activeAttempt, j.ID)
-	if err != nil {
-		return err
-	}
-	s.kept = map[string]uint64{}
-	for {
-		r, err := s.v.Next(key)
-		if err == io.EOF || err == nil && (r.Space != key.Space || r.Owner != key.Owner || r.Seq != key.Seq) {
-			break
-		}
+type grantCursor struct {
+	After, Current, Held paged.Key
+}
+
+// A job can have arbitrarily many older attempts still awaiting proof of
+// release. Keep one witness for settlement and the current grant for the
+// ledger. Charge each attempt, observation and usage edit to its own step.
+func (s *jobStep) nextGrant(row *pagedJob) (bool, error) {
+	if s.Grants == nil {
+		key, err := s.jobKey(activeAttempt, row.ID)
 		if err != nil {
-			return err
+			return false, err
 		}
-		key = r.Key
-		var a store.PagedAttempt
-		if err := readJSON(s.v, key, &a); err != nil {
-			return err
-		}
-		id := store.AttemptID(a.Ref)
-		q.attempts[id] = &a.Attempt
-		s.kept[id] = a.KeptRef
+		s.Grants = &grantCursor{After: key}
 	}
+	g := s.Grants
+	r, err := s.v.Next(g.After)
+	if err == io.EOF || err == nil && (r.Space != g.After.Space || r.Owner != g.After.Owner || r.Seq != g.After.Seq) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	g.After = r.Key
+	var a store.PagedAttempt
+	if err := readJSON(s.v, r.Key, &a); err != nil {
+		return false, err
+	}
+	if a.Ref.Attempt == row.Attempt {
+		g.Current = r.Key
+	}
+	if s.req.op == command.Pause || s.req.op == command.Resume || row.State.Terminal() || row.CancelledAt != nil {
+		g.Held = r.Key
+		return false, nil
+	}
+	j := row.Job
+	j.Parent, j.Children, j.CancelledAt = "", nil, &s.now
+	q := s.local(&j)
+	id := store.AttemptID(a.Ref)
+	q.attempts[id] = &a.Attempt
+	s.kept = a.KeptRef
 	var use store.Use
 	if ok, err := pagedRow(s.v, store.Usage, j.Spec.Project, &use); err != nil {
-		return err
+		return false, err
 	} else if ok {
 		q.usage[j.Spec.Project] = use
 	}
-	return nil
+	w, err := q.stage(func(w *txn) error {
+		q.cancelAttempt(w, w.attempt(id))
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	// The complete set of holders decides settlement and file retention
+	// in control, even when this individual grant was unsent.
+	w.see = nil
+	if err := s.sideEffects(w); err != nil {
+		return false, err
+	}
+	if w.attempts[id].Live() {
+		g.Held, err = store.PagedData(s.v, store.Attempts, id)
+	}
+	return false, err
 }
 
 func (s *jobStep) sideEffects(w *txn) error {
@@ -572,7 +675,17 @@ func (s *jobStep) sideEffects(w *txn) error {
 		if a.Live() {
 			live = 1
 		}
-		if err := writeRow(s.tx, store.Attempts, id, store.PagedAttempt{Attempt: *a, KeptRef: s.kept[id]}, a.Ref.Job, live); err != nil {
+		if s.kept != 0 {
+			key := paged.Key{Space: paged.Attempt, Owner: s.kept}
+			if old, err := s.v.Seek(key); err != nil && err != io.EOF {
+				return err
+			} else if old.Key == key {
+				if err := s.tx.Batch().Delete(key); err != nil {
+					return err
+				}
+			}
+		}
+		if err := writeRow(s.tx, store.Attempts, id, store.PagedAttempt{Attempt: *a, KeptRef: s.kept}, a.Ref.Job, live); err != nil {
 			return err
 		}
 	}

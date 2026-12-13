@@ -23,6 +23,8 @@ const (
 	jobStart = iota
 	jobExtension
 	jobNotify
+	jobSpec
+	jobDefinitions
 	jobCreate
 	jobManifest
 	jobSelect
@@ -34,6 +36,7 @@ const (
 	jobSettle
 	jobDependents
 	jobRenew
+	jobAttach
 	jobFinish
 )
 
@@ -44,11 +47,17 @@ const (
 	edges
 	familyStatus
 	activeAttempt
+	selectedFiles
 )
 
 var progressKey = paged.Key{Space: paged.Work, Owner: progress}
 
 type jobProgress struct {
+	Definition    int
+	Selection     *selection
+	Grants        *grantCursor
+	ResumePhase   int
+	DependencyRef uint64
 	Siblings      []pieceSummary
 	Phase         int
 	Selected      string
@@ -85,7 +94,7 @@ type jobStep struct {
 	c    *paged.Cursor
 	f    command.Facts
 	now  time.Time
-	kept map[string]uint64
+	kept uint64
 }
 
 func (a *adminCommand) jobs(v *paged.View, t *store.PagedTx, c *paged.Cursor, f command.Facts) (bool, error) {
@@ -132,6 +141,12 @@ func (s *jobStep) advance() error {
 		return s.extension()
 	case jobNotify:
 		return s.notify()
+	case jobSpec:
+		return s.writeSpec()
+	case jobDefinitions:
+		return s.definitions()
+	case jobAttach:
+		return s.attach()
 	case jobCreate:
 		return s.create()
 	case jobManifest:
@@ -170,6 +185,12 @@ func (s *jobStep) start() error {
 		sub.Project, sub.Key = v.submitted.Project, v.submitted.SubmissionKey
 	case store.Submission:
 		sub = v
+	case contract.PauseJobRequest:
+		s.Phase = jobIndex
+		if len(v.Reason) > paged.PageSize/4 {
+			return putJSON(s.tx.Batch(), paged.Key{Space: paged.Pause, Owner: s.f.Sequence + 1}, v.Reason)
+		}
+		return nil
 	default:
 		s.Phase = jobIndex
 		return nil
@@ -188,7 +209,7 @@ func (s *jobStep) start() error {
 			sub = old
 		}
 		if sub.Job != "" {
-			j, err := loadJob(s.v, sub.Job)
+			j, err := loadControl(s.v, sub.Job)
 			if err != nil {
 				return err
 			}
@@ -231,10 +252,10 @@ func (s *jobStep) start() error {
 		s.Phase = jobFinish
 		return s.bind()
 	}
-	spec, err := prepare(input.submitted)
-	if err := contract.ValidationErrors(input.preflight, err); err != nil {
-		return err
+	if input.preflight != nil {
+		return input.preflight
 	}
+	spec := input.spec
 	if input.request.QueueReplicas {
 		if err := validateReplicas(spec, nil); err != nil {
 			return err
@@ -281,10 +302,7 @@ func (s *jobStep) extension() error {
 
 func (s *jobStep) notify() error {
 	input := s.req.value.(*submissionInput)
-	spec, err := prepare(input.submitted)
-	if err != nil {
-		return err
-	}
+	spec := input.spec
 	spec.ExtensionDigest = s.Extension
 	if s.Extension == "" {
 		if _, err := environment.Variants(spec, nil); err != nil {
@@ -300,18 +318,67 @@ func (s *jobStep) notify() error {
 			return fieldErr(contract.CodeCompletionTargetUnregistered, "notify", "register a completion receiver before submitting")
 		}
 	}
+	// The final receiver page and the immutable input may each occupy
+	// half a step. Start the write with a fresh budget.
+	s.Phase = jobSpec
+	return nil
+}
+
+func (s *jobStep) writeSpec() error {
+	input := s.req.value.(*submissionInput)
+	spec := input.spec
+	spec.ExtensionDigest = s.Extension
 	raw, err := json.Marshal(spec)
 	if err != nil {
 		return err
 	}
-	if spec.FanOut != nil || input.count > 0 || len(raw) > paged.PageSize/2 {
+	if spec.FanOut != nil || input.count > 0 || len(input.shared) > 0 || len(input.mapped) > 1 || len(raw) > store.InlineLimit {
 		s.SpecRef = s.f.Sequence + 1
 		if err := s.tx.Batch().Put(paged.Key{Space: paged.JobSpec, Owner: s.SpecRef}, 0, int64(len(raw)), bytes.NewReader(raw)); err != nil {
 			return err
 		}
 	}
+	s.Phase = jobDefinitions
+	return nil
+}
+
+// Index one name per checkpoint. A reference to the immutable spec is
+// enough to look up a declaration or walk its mappings in canonical order.
+func (s *jobStep) definitions() error {
+	input := s.req.value.(*submissionInput)
+	if s.SpecRef == 0 {
+		s.Phase = jobCreate
+		return nil
+	}
+	n := s.Definition
+	s.Definition++
+	if n < len(input.declared) {
+		name := input.declared[n]
+		key := store.DeclarationKey(s.SpecRef, name)
+		key.Ordinal = uint64(n + 1)
+		return putJSON(s.tx.Batch(), key, name)
+	}
+	n -= len(input.declared)
+	if n < len(input.mapped) {
+		name := input.mapped[n]
+		key := paged.Key{Space: paged.Mapping, Owner: s.SpecRef, Ordinal: uint64(n + 1)}
+		return putJSON(s.tx.Batch(), key, store.InputMapping{Destination: name, Source: input.submitted.After.Outputs[name]})
+	}
+	n -= len(input.mapped)
+	if n < len(input.shared) {
+		name := input.shared[n]
+		shared := input.submitted.SharedInputs[name]
+		if shared.NAS != "" || shared.SHA256 == "" {
+			return nil
+		}
+		key := paged.Key{Space: paged.Manifest, Owner: s.SpecRef, Seq: 257, Ordinal: uint64(n + 1)}
+		ref := contract.FileRef{SHA256: shared.SHA256, SizeBytes: shared.SizeBytes}
+		if err := putJSON(s.tx.Batch(), key, store.ManifestFile{Name: name, Ref: ref}); err != nil {
+			return err
+		}
+		return s.see(ref)
+	}
 	s.Phase = jobCreate
-	s.retain(refs(stored(spec)))
 	return nil
 }
 
@@ -335,17 +402,18 @@ func (s *jobStep) insert(j pagedJob, note string) error {
 
 func (s *jobStep) create() error {
 	input := s.req.value.(*submissionInput)
-	spec, err := prepare(input.submitted)
-	if err != nil {
-		return err
-	}
+	spec := input.spec
 	spec.ExtensionDigest = s.Extension
 	j := pagedJob{Job: store.Job{ID: derivedID(s.f.Seed, "job", s.Child), Spec: spec, State: contract.StateQueued, Queued: s.now, WaitingSince: s.now}, SpecRef: s.SpecRef, PieceNumber: s.Child}
+	if s.SpecRef != 0 {
+		j.Spec = store.ControlSpec(spec)
+	}
 	var pieces []contract.FanOutPiece
-	if spec.FanOut != nil {
-		pieces = spec.FanOut.Pieces
+	if j.Spec.FanOut != nil {
+		pieces = j.Spec.FanOut.Pieces
 	}
 	var note string
+	var err error
 	if s.Child == 0 {
 		j.Fingerprint, j.Notify = input.fp, input.request.NotifyTarget
 		for i := range pieces {
@@ -353,21 +421,22 @@ func (s *jobStep) create() error {
 		}
 		if spec.After != nil {
 			j.Dependency = &contract.DependencyState{State: "blocked"}
-			note, err = s.resolve(&j.Job, true)
-			if err != nil {
+			note, err = s.resolve(&j, true)
+			if err != nil || s.Selection != nil {
 				return err
 			}
 		}
 	} else {
 		piece := pieces[s.Child-1]
-		j.Spec = pieceSpec(spec, piece)
+		j.Spec = pieceSpec(j.Spec, piece)
 		j.Parent, j.Piece = s.Selected, piece.Key
 		if spec.After != nil {
-			parent, err := loadJob(s.v, s.Selected)
+			parent, err := loadControl(s.v, s.Selected)
 			if err != nil {
 				return err
 			}
 			note = s.inherit(&j.Job, &parent.Job)
+			j.DependencyRef = parent.DependencyRef
 		}
 	}
 	if len(j.Children) == 0 && spec.After == nil {
@@ -380,6 +449,9 @@ func (s *jobStep) create() error {
 	if s.Child > uint64(len(pieces)) {
 		s.Phase = jobManifest
 		s.Child = 0
+	}
+	if j.Parent == "" && j.DependencyRef != 0 {
+		s.startAttach(j.DependencyRef)
 	}
 	return nil
 }
@@ -468,10 +540,7 @@ func (s *jobStep) receiver() error {
 		return err
 	}
 	s.LastReceiver, s.ReceiverIDs = key, s.ReceiverIDs[1:]
-	spec, err := prepare(s.req.value.(*submissionInput).submitted)
-	if err != nil {
-		return err
-	}
+	spec := s.req.value.(*submissionInput).spec
 	if !r.MatchesSubmission(spec.Class) {
 		return nil
 	}
@@ -493,8 +562,15 @@ func (s *jobStep) event(e contract.Event) error {
 func (s *jobStep) persist(j pagedJob, before contract.JobState, note string, a *store.Attempt) error {
 	j.Revision++
 	row := j
+	if row.Pause == nil {
+		row.PauseRef = 0
+	} else if s.req.op == command.Pause && len(row.Pause.Reason) > paged.PageSize/4 {
+		pause := *row.Pause
+		pause.Reason = ""
+		row.Pause, row.PauseRef = &pause, s.f.Sequence+1
+	}
 	if j.SpecRef != 0 {
-		row.Spec = contract.Spec{}
+		row.Spec = store.ControlSpec(j.Spec)
 	}
 	if j.SpecRef >= 1<<63 {
 		// The seed-only projection describes the original raw cell. The

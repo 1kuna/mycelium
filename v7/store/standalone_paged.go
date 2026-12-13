@@ -500,6 +500,96 @@ type ManifestFile struct {
 	Ref  contract.FileRef
 }
 
+// ControlSpec is the complete set of immutable scalar inputs used by
+// job transitions. Bulk execution fields remain on the immutable source,
+// even when a future version adds another dictionary to the spec.
+func ControlSpec(spec contract.Spec) contract.Spec {
+	out := contract.Spec{Project: spec.Project, SubmissionKey: spec.SubmissionKey,
+		Class: spec.Class, StartBy: spec.StartBy, StartWindow: spec.StartWindow, Resumable: spec.Resumable}
+	if spec.After != nil {
+		out.After = &contract.PieceDependency{Job: spec.After.Job, Piece: spec.After.Piece}
+	}
+	if spec.FanOut != nil {
+		out.FanOut = &contract.FanOut{}
+		for _, piece := range spec.FanOut.Pieces {
+			out.FanOut.Pieces = append(out.FanOut.Pieces, contract.FanOutPiece{Key: piece.Key})
+		}
+	}
+	return out
+}
+
+type InputMapping struct{ Destination, Source string }
+
+func DeclarationKey(owner uint64, name string) paged.Key {
+	k := OutputKey(owner, name)
+	k.Space = paged.Declaration
+	return k
+}
+
+// Skip a seed subtree token by token, including nested dictionaries.
+func skipJSON(d *json.Decoder) error {
+	depth := 0
+	for {
+		token, err := d.Token()
+		if err != nil {
+			return err
+		}
+		switch token {
+		case json.Delim('{'), json.Delim('['):
+			depth++
+		case json.Delim('}'), json.Delim(']'):
+			depth--
+		}
+		if depth == 0 {
+			return nil
+		}
+	}
+}
+
+// Entries are in the canonical order of the stored JSON object.
+func readEntries(d *json.Decoder, visit func(string, uint64) error) error {
+	tok, err := d.Token()
+	if err != nil || tok == nil {
+		return err
+	}
+	if tok != json.Delim('{') {
+		return paged.ErrCorrupt
+	}
+	for n := uint64(1); d.More(); n++ {
+		name, err := d.Token()
+		if err != nil {
+			return err
+		}
+		if err := visit(name.(string), n); err != nil {
+			return err
+		}
+	}
+	_, err = d.Token()
+	return err
+}
+
+// Retention needs the shared archive, never its nested file listing.
+func readArchive(d *json.Decoder) (contract.FileRef, error) {
+	var ref contract.FileRef
+	var nas string
+	err := readEntries(d, func(field string, _ uint64) error {
+		switch field {
+		case "nas":
+			return d.Decode(&nas)
+		case "sha256":
+			return d.Decode(&ref.SHA256)
+		case "size_bytes":
+			return d.Decode(&ref.SizeBytes)
+		default:
+			return skipJSON(d)
+		}
+	})
+	if nas != "" {
+		return contract.FileRef{}, err
+	}
+	return ref, err
+}
+
 func indexControl(b *paged.Batch, key paged.Key, table string) error {
 	if key.Seq < signBit {
 		return paged.ErrBase
@@ -532,45 +622,62 @@ func indexControl(b *paged.Batch, key paged.Key, table string) error {
 			compact.Write(name)
 			compact.WriteByte(':')
 			switch {
-			case section == Jobs && (field == "spec" || field == "checkpoint" || field == "dependency"):
+			case section == Jobs && (field == "spec" || field == "checkpoint" || field == "dependency" || field == "pause"):
 				if err := object(field); err != nil {
 					return err
 				}
-			case section == Attempts && field == "kept", section == Jobs && field == "outputs", section != Jobs && section != Attempts && field == "files":
-				tok, err := d.Token()
-				if err == nil && tok == nil {
-					compact.WriteString("null")
-					continue
+			case section == "spec" && field == "after":
+				if err := object("after"); err != nil {
+					return err
 				}
-				if err != nil || tok != json.Delim('{') {
-					return paged.ErrCorrupt
-				}
-				for ordinal := uint64(1); d.More(); ordinal++ {
-					name, err := d.Token()
-					if err != nil {
-						return err
+			case section == "spec" && (field == "outputs" || field == "shared_inputs"), section == "after" && field == "outputs",
+				section == Attempts && field == "kept", section == Jobs && field == "outputs", field == "files":
+				err := readEntries(d, func(name string, n uint64) error {
+					k := paged.Key{Space: paged.Manifest, Owner: key.Seq, Ordinal: n}
+					switch {
+					case field == "shared_inputs":
+						ref, err := readArchive(d)
+						if err != nil || ref.SHA256 == "" {
+							return err
+						}
+						k.Seq = 3
+						return write(k, ManifestFile{Name: name, Ref: ref})
+					case section == "after":
+						var source string
+						if err := d.Decode(&source); err != nil {
+							return err
+						}
+						k.Space = paged.Mapping
+						return write(k, InputMapping{name, source})
+					case section == "spec" && field == "outputs":
+						if err := skipJSON(d); err != nil {
+							return err
+						}
+						k = DeclarationKey(key.Seq, name)
+						k.Ordinal = n
+						return write(k, name)
+					case section == Attempts:
+						k.Space = paged.Attempt
+					case section == "checkpoint":
+						k.Seq = 1
+					case section == "dependency":
+						k.Seq = 2
+					case section == Jobs:
+						k = OutputKey(key.Seq, name)
+						k.Ordinal = n
 					}
-					file := ManifestFile{Name: name.(string)}
+					file := ManifestFile{Name: name}
 					if err := d.Decode(&file.Ref); err != nil {
 						return err
 					}
-					k := paged.Key{Space: paged.Manifest, Owner: key.Seq, Ordinal: ordinal}
-					switch section {
-					case Attempts:
-						k.Space = paged.Attempt
-					case "checkpoint":
-						k.Seq = 1
-					case "dependency":
-						k.Seq = 2
-					case Jobs:
-						k = OutputKey(key.Seq, file.Name)
-						k.Ordinal = ordinal
-					}
-					if err := write(k, file); err != nil {
-						return err
-					}
+					return write(k, file)
+				})
+				if err != nil {
+					return err
 				}
-				if _, err := d.Token(); err != nil {
+				compact.WriteString("null")
+			case section == "pause" && field == "reason", section == "spec" && !slices.Contains([]string{"project", "submission_key", "class", "resumable", "start_by", "start_window", "fan_out"}, field):
+				if err := skipJSON(d); err != nil {
 					return err
 				}
 				compact.WriteString("null")
@@ -605,10 +712,12 @@ func indexControl(b *paged.Batch, key paged.Key, table string) error {
 		return err
 	}
 	k := paged.Key{Space: paged.JobSpec, Owner: key.Seq}
-	if err := write(k, j.Spec); err != nil {
+	// Keep the exact input available to response/launch readers, even
+	// after the first control mutation replaces the source cell.
+	if err := b.Link(k, 0, key); err != nil {
 		return err
 	}
-	j.Spec = contract.Spec{}
+	j.Spec = ControlSpec(j.Spec)
 	k.Seq = 1
 	return write(k, j)
 }
@@ -654,8 +763,15 @@ func NextLiveAttempt(v *paged.View, after paged.Key) (paged.Key, paged.Key, erro
 	if err != nil || data.Key != key {
 		return paged.Key{}, paged.Key{}, errors.Join(err, paged.ErrCorrupt)
 	}
-	if data.Size > paged.PageSize {
-		key = paged.Key{Space: paged.Attempt, Owner: r.Ordinal}
+	if data.Size > InlineLimit {
+		projection := paged.Key{Space: paged.Attempt, Owner: r.Ordinal}
+		index, err := v.Seek(projection)
+		if err != nil && err != io.EOF {
+			return paged.Key{}, paged.Key{}, err
+		}
+		if index.Key == projection {
+			key = projection
+		}
 	}
 	return r.Key, key, nil
 }

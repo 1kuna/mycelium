@@ -830,17 +830,7 @@ func (q *Queue) cancel(w *txn, j *store.Job, why string) {
 		if a.Ref.Job != j.ID {
 			continue
 		}
-		wa := w.attempt(store.AttemptID(a.Ref))
-		switch {
-		case wa.ExpiredAt != nil && wa.EndedAt == nil:
-			w.orderStop(wa, store.StopOrder{Cause: contract.StopCancel})
-			q.settleExpiry(w, wa)
-		case wa.Executable() && (wa.Stop == nil || wa.Stop.Cause != contract.StopCancel):
-			w.orderStop(wa, store.StopOrder{Cause: contract.StopCancel, Grace: q.window(wa.Machine)})
-			if wa.Unsent {
-				q.releaseAttempt(w, wa, nil)
-			}
-		}
+		q.cancelAttempt(w, w.attempt(store.AttemptID(a.Ref)))
 	}
 	for _, id := range w.liveChildren(j) {
 		q.cancel(w, w.job(id), "parent cancelled")
@@ -857,6 +847,20 @@ func (q *Queue) cancel(w *txn, j *store.Job, why string) {
 		return
 	}
 	q.settleCancel(w, j)
+}
+
+// cancelAttempt applies one stop order independently of family settlement.
+func (q *Queue) cancelAttempt(w *txn, wa *store.Attempt) {
+	switch {
+	case wa.ExpiredAt != nil && wa.EndedAt == nil:
+		w.orderStop(wa, store.StopOrder{Cause: contract.StopCancel})
+		q.settleExpiry(w, wa)
+	case wa.Executable() && (wa.Stop == nil || wa.Stop.Cause != contract.StopCancel):
+		w.orderStop(wa, store.StopOrder{Cause: contract.StopCancel, Grace: q.window(wa.Machine)})
+		if wa.Unsent {
+			q.releaseAttempt(w, wa, nil)
+		}
+	}
 }
 
 // orderStop commits the stop and fixes the release forecast on the first order.

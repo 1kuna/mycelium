@@ -210,6 +210,9 @@ func (v *View) Next(after Key) (Record, error) {
 
 // Copy streams the logical value. A consumer must discard partial output
 // on error, including a digest failure at the end of a record.
+// In a command only one-page control facts admit an atomic copy. Bulk
+// values must use a reducer with a durable cursor. Enforce this below
+// every consumer, including the typed-column helpers.
 func (v *View) Copy(k Key, dst io.Writer) error {
 	return v.copyValue(k, dst, nil)
 }
@@ -339,6 +342,9 @@ func (v *View) copyValue(k Key, dst io.Writer, partial *StringScan) error {
 	if err != nil {
 		return err
 	}
+	if v.step != nil && partial == nil && r.Size > PageSize {
+		return ErrBase
+	}
 	var state digestState
 	var offset int64
 	end := r.Size
@@ -377,7 +383,7 @@ func (v *View) copyValue(k Key, dst io.Writer, partial *StringScan) error {
 			partial.Offset = offset
 			return partial.Hash.save(h)
 		}
-		partial.Offset = 0
+		partial.Offset, partial.Hash = 0, digestState{}
 	}
 	if r.Digest != [32]byte(h.Sum(nil)) {
 		return ErrCorrupt
@@ -602,6 +608,10 @@ type valueReader struct {
 }
 
 func (r *valueReader) Read(dst []byte) (int, error) {
+	// A pull parser cannot checkpoint its private buffer.
+	if r.v.step != nil {
+		return 0, ErrBase
+	}
 	if r.buf.Len() == 0 && !r.done {
 		if err := r.v.copyValue(r.key, &r.buf, &r.scan); err != nil {
 			return 0, err

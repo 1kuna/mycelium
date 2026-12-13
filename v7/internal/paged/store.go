@@ -58,13 +58,17 @@ const (
 	Log
 	Counter
 	Piece
-	Column   // typed SQLite cells in logical source order
-	Lookup   // secondary index entries referencing the indexed cells
-	JobSpec  // shared immutable job specifications by creation sequence
-	Manifest // ordered shared files and piece overlays
-	Output   // migrated job outputs indexed by name
-	Attempt  // migrated attempts and their retained file dictionaries
-	Work     // private traversal indexes removed before sealing
+	Column      // typed SQLite cells in logical source order
+	Lookup      // secondary index entries referencing the indexed cells
+	JobSpec     // shared immutable job specifications by creation sequence
+	Manifest    // ordered shared files and piece overlays
+	Output      // migrated job outputs indexed by name
+	Attempt     // migrated attempts and their retained file dictionaries
+	Declaration // producer output declarations by immutable spec and name
+	Mapping     // ordered consumer source and destination names
+	Dependency  // resolved input references shared by a fan-out
+	Pause       // one immutable reason shared by a pause and its children
+	Work        // private traversal indexes removed before sealing
 )
 
 type Key struct {

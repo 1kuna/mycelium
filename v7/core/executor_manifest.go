@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"slices"
@@ -25,9 +26,10 @@ import (
 // SQLite's empty filename creates a private file removed on close.
 type submissionInput struct {
 	*admission
-	files  *sql.DB
-	count  uint64
-	legacy string
+	files                    *sql.DB
+	count                    uint64
+	legacy                   string
+	declared, mapped, shared []string
 }
 
 func (s *submissionInput) close() {
@@ -308,6 +310,15 @@ func decodeSubmission(ctx context.Context, in command.Input, fields []byte, body
 	if err != nil {
 		return nil, err
 	}
+	// Validate the bounded request once per opening of the verified spool.
+	// A bound key still wins over preflight errors in start.
+	s.spec, err = prepare(s.submitted)
+	s.preflight = contract.ValidationErrors(s.preflight, err)
+	s.declared = slices.Sorted(maps.Keys(s.submitted.Outputs))
+	s.shared = slices.Sorted(maps.Keys(s.submitted.SharedInputs))
+	if s.submitted.After != nil {
+		s.mapped = slices.Sorted(maps.Keys(s.submitted.After.Outputs))
+	}
 	keep = true
 	return &adminCommand{op: in.Op, semantic: digest, value: s}, nil
 }
@@ -336,33 +347,79 @@ func (s *submissionInput) nextFile(after string, first bool) (string, contract.F
 // adds only its declared ordinal. Its command is derived on projection.
 type pagedJob struct {
 	store.Job
-	SpecRef     uint64 `json:"spec_ref,omitempty"`
-	PieceNumber uint64 `json:"piece_number,omitempty"`
+	PauseRef      uint64 `json:"pause_ref,omitempty"`
+	SpecRef       uint64 `json:"spec_ref,omitempty"`
+	DependencyRef uint64 `json:"dependency_ref,omitempty"`
+	PieceNumber   uint64 `json:"piece_number,omitempty"`
 }
 
-func (j *pagedJob) expand(v *paged.View) error {
-	if j.SpecRef == 0 {
-		return nil
-	}
-	var spec contract.Spec
-	if err := readJSON(v, paged.Key{Space: paged.JobSpec, Owner: j.SpecRef}, &spec); err != nil {
-		return err
-	}
-	if j.PieceNumber != 0 {
-		if spec.FanOut == nil || j.PieceNumber > uint64(len(spec.FanOut.Pieces)) {
-			return paged.ErrCorrupt
-		}
-		p := spec.FanOut.Pieces[j.PieceNumber-1]
-		if p.Key != j.Piece {
-			return paged.ErrCorrupt
-		}
-		spec = pieceSpec(spec, p)
-	}
-	j.Spec = spec
-	return nil
-}
-
+// Readers outside the writer can expand immutable values. Command
+// transitions only have to decode the small control row.
 func loadJob(v *paged.View, id string) (*pagedJob, error) {
+	j, err := loadControl(v, id)
+	if err != nil {
+		return nil, err
+	}
+	if j.SpecRef != 0 {
+		key := paged.Key{Space: paged.JobSpec, Owner: j.SpecRef}
+		var spec contract.Spec
+		if j.SpecRef >= 1<<63 {
+			var source store.Job
+			if err := readJSON(v, key, &source); err != nil {
+				return nil, err
+			}
+			spec = source.Spec
+			spec.Files = nil
+			j.Outputs = source.Outputs
+			if source.Pause != nil && j.Pause != nil && source.PauseRevision == j.PauseRevision {
+				j.Pause.Reason = source.Pause.Reason
+			}
+			if source.Checkpoint != nil && j.Checkpoint != nil {
+				j.Checkpoint.Files = source.Checkpoint.Files
+			}
+			if source.Dependency != nil && j.Dependency != nil {
+				j.Dependency.Files = source.Dependency.Files
+			}
+		} else if err := readJSON(v, key, &spec); err != nil {
+			return nil, err
+		}
+		if j.PieceNumber != 0 {
+			if spec.FanOut == nil || j.PieceNumber > uint64(len(spec.FanOut.Pieces)) {
+				return nil, paged.ErrCorrupt
+			}
+			p := spec.FanOut.Pieces[j.PieceNumber-1]
+			if p.Key != j.Piece {
+				return nil, paged.ErrCorrupt
+			}
+			spec = pieceSpec(spec, p)
+		}
+		j.Spec = spec
+	}
+	if j.PauseRef != 0 && j.Pause != nil {
+		if err := readJSON(v, paged.Key{Space: paged.Pause, Owner: j.PauseRef}, &j.Pause.Reason); err != nil {
+			return nil, err
+		}
+	}
+	if j.DependencyRef != 0 {
+		if j.Dependency == nil {
+			return nil, paged.ErrCorrupt
+		}
+		j.Dependency.Files = contract.FileManifest{}
+		cursor := fileCursor{key: paged.Key{Space: paged.Dependency, Owner: j.DependencyRef}}
+		for {
+			if err := cursor.advance(v); err != nil {
+				return nil, err
+			}
+			if !cursor.valid {
+				break
+			}
+			j.Dependency.Files[cursor.file.Name] = cursor.file.Ref
+		}
+	}
+	return j, nil
+}
+
+func loadControl(v *paged.View, id string) (*pagedJob, error) {
 	var j pagedJob
 	k, err := store.PagedData(v, store.Jobs, id)
 	if err != nil {
@@ -372,7 +429,7 @@ func loadJob(v *paged.View, id string) (*pagedJob, error) {
 	if err != nil || record.Key != k {
 		return nil, errors.Join(err, paged.ErrCorrupt)
 	}
-	if record.Size > paged.PageSize {
+	if record.Size > store.InlineLimit {
 		index := paged.Key{Space: paged.JobSpec, Owner: k.Seq, Seq: 1}
 		projection, err := v.Seek(index)
 		if err != nil && err != io.EOF {
@@ -389,7 +446,7 @@ func loadJob(v *paged.View, id string) (*pagedJob, error) {
 	if j.ID != id {
 		return nil, paged.ErrCorrupt
 	}
-	return &j, j.expand(v)
+	return &j, nil
 }
 
 type fileCursor struct {
@@ -401,7 +458,7 @@ type fileCursor struct {
 func (it *fileCursor) advance(v *paged.View) error {
 	r, err := v.Next(it.key)
 	it.valid = false
-	if err == io.EOF || err == nil && (r.Space != paged.Manifest || r.Owner != it.key.Owner || r.Seq != it.key.Seq) {
+	if err == io.EOF || err == nil && (r.Space != it.key.Space || r.Owner != it.key.Owner || r.Seq != it.key.Seq) {
 		return nil
 	}
 	if err != nil {
@@ -478,34 +535,135 @@ func (j *pagedJob) streamFiles(v *paged.View, visit func(string, contract.FileRe
 	return nil
 }
 
-// A producer may have a much larger accepted output set than its
-// consumer requests. Fetch only the named sources and verify key bytes.
-func (j *pagedJob) selectOutputs(v *paged.View, dep *contract.PieceDependency) error {
-	if j.SpecRef < 1<<63 {
-		return nil
+// One selected output can involve two collision buckets. The continuation
+// records both positions and never buffers the previously matched files.
+type selection struct {
+	Ordinal  uint64
+	Declared bool
+	After    paged.Key
+	Missing  string
+}
+
+func (s *jobStep) mapping(j *pagedJob, n uint64) (store.InputMapping, bool, error) {
+	if j.SpecRef == 0 {
+		// Inline specs fit one control page.
+		outputs := j.Spec.After.Outputs
+		if n >= uint64(len(outputs)) {
+			return store.InputMapping{}, false, nil
+		}
+		name := slices.Sorted(maps.Keys(outputs))[n]
+		return store.InputMapping{Destination: name, Source: outputs[name]}, true, nil
 	}
-	j.Outputs = contract.FileManifest{}
-	for _, dest := range slices.Sorted(maps.Keys(dep.Outputs)) {
-		name := dep.Outputs[dest]
-		k := store.OutputKey(j.SpecRef, name)
-		for {
-			r, err := v.Next(k)
-			if err == io.EOF || err == nil && (r.Space != k.Space || r.Owner != k.Owner || r.Seq != k.Seq) {
-				break
+	var m store.InputMapping
+	err := readJSON(s.v, paged.Key{Space: paged.Mapping, Owner: j.SpecRef, Ordinal: n + 1}, &m)
+	if errors.Is(err, paged.ErrMissing) {
+		return m, false, nil
+	}
+	return m, err == nil, err
+}
+
+// Probe exactly one entry. Even a collision resumes from the next key.
+func (s *jobStep) probe(key paged.Key, name string) (contract.FileRef, bool, bool, error) {
+	var file store.ManifestFile
+	cursor := s.Selection
+	if cursor.After == (paged.Key{}) {
+		cursor.After = key
+	}
+	r, err := s.v.Next(cursor.After)
+	if err == io.EOF || err == nil && (r.Space != key.Space || r.Owner != key.Owner || r.Seq != key.Seq) {
+		cursor.After = paged.Key{}
+		return file.Ref, false, true, nil
+	}
+	if err != nil {
+		return file.Ref, false, false, err
+	}
+	if key.Space == paged.Declaration {
+		err = readJSON(s.v, r.Key, &file.Name)
+	} else {
+		err = readJSON(s.v, r.Key, &file)
+	}
+	if err != nil {
+		return file.Ref, false, false, err
+	}
+	if file.Name != name {
+		cursor.After = r.Key
+		return file.Ref, false, false, nil
+	}
+	cursor.After = paged.Key{}
+	return file.Ref, true, true, nil
+}
+
+// Validate the complete mapping even if a result is missing. Selected
+// files are private until the existing resolution logic accepts the edge.
+func (s *jobStep) selectNext(j, producer, source *pagedJob, validate bool) (bool, error) {
+	c := s.Selection
+	m, more, err := s.mapping(j, c.Ordinal)
+	if err != nil || !more {
+		return !more, err
+	}
+	if validate && !c.Declared {
+		name := m.Source
+		if producer.Spec.FanOut != nil && j.Spec.After.Piece == "" {
+			_, name, _ = strings.Cut(name, "/")
+		}
+		_, ok := producer.Spec.Outputs[name]
+		if producer.SpecRef != 0 {
+			var done bool
+			_, ok, done, err = s.probe(store.DeclarationKey(producer.SpecRef, name), name)
+			if err != nil || !done {
+				return false, err
 			}
-			if err != nil {
-				return err
+		}
+		if !ok {
+			return false, fieldErr(contract.CodeRequestInvalid, "after", fmt.Sprintf("after output %q is not declared by the producer", m.Source))
+		}
+		c.Declared = true
+	}
+	if source != nil && source.State == contract.StateSucceeded && c.Missing == "" {
+		ref, ok := source.Outputs[m.Source]
+		if source.SpecRef >= 1<<63 {
+			var done bool
+			ref, ok, done, err = s.probe(store.OutputKey(source.SpecRef, m.Source), m.Source)
+			if err != nil || !done {
+				return false, err
 			}
-			var file store.ManifestFile
-			if err := readJSON(v, r.Key, &file); err != nil {
-				return err
+		}
+		if !ok {
+			c.Missing = m.Source
+		} else {
+			key := paged.Key{Space: paged.Work, Owner: selectedFiles, Seq: s.DependencyRef, Ordinal: c.Ordinal + 1}
+			if err := putJSON(s.tx.Batch(), key, store.ManifestFile{Name: m.Destination, Ref: ref}); err != nil {
+				return false, err
 			}
-			if file.Name == name {
-				j.Outputs[name] = file.Ref
-				break
-			}
-			k = r.Key
 		}
 	}
-	return nil
+	c.Declared = false
+	c.Ordinal++
+	return false, nil
+}
+
+func (s *jobStep) startAttach(ref uint64) {
+	s.ResumePhase, s.Phase = s.Phase, jobAttach
+	s.After = paged.Key{Space: paged.Work, Owner: selectedFiles, Seq: ref}
+}
+
+func (s *jobStep) attach() error {
+	r, err := s.v.Next(s.After)
+	if err == io.EOF || err == nil && (r.Space != paged.Work || r.Owner != selectedFiles || r.Seq != s.After.Seq) {
+		s.Phase = s.ResumePhase
+		s.After = paged.Key{}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var file store.ManifestFile
+	if err := readJSON(s.v, r.Key, &file); err != nil {
+		return err
+	}
+	if err := s.see(file.Ref); err != nil {
+		return err
+	}
+	s.After = r.Key
+	return s.tx.Batch().Link(paged.Key{Space: paged.Dependency, Owner: r.Seq, Ordinal: r.Ordinal}, 0, r.Key)
 }

@@ -1376,6 +1376,54 @@ func TestCommandJobHistory(t *testing.T) {
 }
 
 func TestCommandJobResolution(t *testing.T) {
+	t.Run("many selected outputs", func(t *testing.T) {
+		e := newEnv(t)
+		producer := spec("producer")
+		producer.Outputs = map[string]string{}
+		files := contract.FileManifest{}
+		for i := range 768 {
+			name := fmt.Sprintf("out%03d", i)
+			producer.Outputs[name] = name
+			files[name] = ref(i + 1)
+		}
+		id := e.submit(producer).ID
+		j := e.stored(id)
+		j.State, j.FinishedAt, j.Outputs = contract.StateSucceeded, tptr(e.clock.Now()), files
+		if err := e.q.write(func(tx *store.Tx) error { return tx.PutJob(&j) }); err != nil {
+			t.Fatal(err)
+		}
+		replica, journal, _ := migrateCommands(t, e)
+		if err := journal.Close(); err != nil {
+			t.Fatal(err)
+		}
+		e.reopen()
+		child := spec("consume")
+		child.After = &contract.PieceDependency{Job: id, Outputs: map[string]string{}}
+		for i := range 64 {
+			child.After.Outputs[fmt.Sprintf("input_%04d", i)] = fmt.Sprintf("out%03d", i*12)
+		}
+		standalone := e.stored(e.submit(child).ID)
+		if standalone.Dependency == nil || len(standalone.Dependency.Files) != 64 {
+			t.Fatal("standalone did not resolve all inputs")
+		}
+		receipt, _ := jobCommand(t, replica, command.Request{Op: command.Submit}, child)
+		var consumer string
+		if err := json.Unmarshal(receipt.Result, &consumer); err != nil {
+			t.Fatal(err)
+		}
+		if err := replica.data.Read(t.Context(), func(v *paged.View) error {
+			got, err := loadJob(v, consumer)
+			if err != nil {
+				return err
+			}
+			if !reflect.DeepEqual(got.Dependency, standalone.Dependency) {
+				t.Fatal("selected inputs differ")
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
 	ctx := t.Context()
 	for _, state := range []contract.JobState{contract.StateSucceeded, contract.StateFailed, contract.StateCancelled} {
 		t.Run(string(state), func(t *testing.T) {
@@ -1447,6 +1495,40 @@ func TestCommandJobResolution(t *testing.T) {
 }
 
 func TestCommandMigratedJobs(t *testing.T) {
+	t.Run("shared input manifest", func(t *testing.T) {
+		source := newEnv(t)
+		large := spec("shared")
+		files := contract.FileManifest{}
+		for i := range 600 {
+			files[fmt.Sprintf("%04d/%s", i, strings.Repeat("x", 8192))] = ref(i + 1)
+		}
+		large.SharedInputs = map[string]contract.SharedInput{"data": {NAS: "archive", Manifest: files}}
+		shared := source.submit(large)
+		other := source.submit(spec("other"))
+		e, _, _ := migrateCommands(t, source)
+		reason := strings.Repeat("maintenance", 8192)
+		for _, id := range []string{other.ID, shared.ID} {
+			if id == shared.ID {
+				jobCommand(t, e, command.Request{Op: command.Pause, First: id[:8]}, contract.PauseJobRequest{Reason: reason})
+			}
+			jobCommand(t, e, command.Request{Op: command.Cancel, First: id[:8]}, nil)
+			if err := e.data.Read(t.Context(), func(v *paged.View) error {
+				j, err := loadJob(v, id)
+				if err != nil {
+					return err
+				}
+				if j.State != contract.StateCancelled {
+					t.Fatal(j.State)
+				}
+				if id == shared.ID && (!reflect.DeepEqual(j.Spec.SharedInputs, large.SharedInputs) || j.Pause == nil || j.Pause.Reason != reason) {
+					t.Fatal("shared input or pause reason changed")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
 	ctx := t.Context()
 	source := newEnv(t)
 	s := spec("large")
@@ -1508,7 +1590,27 @@ func TestCommandJobCustody(t *testing.T) {
 				for i := range 600 {
 					a.Kept[fmt.Sprintf("%04d/%s", i, strings.Repeat("x", 8192))] = ref(1)
 				}
-				if err := e.q.write(func(tx *store.Tx) error { return tx.PutAttempt(&a) }); err != nil {
+				// Expiry ends result authority. Older grants can still await
+				// release even after the next start, across many retries.
+				j := e.stored(id)
+				j.Attempt = 81
+				a.Ref.Attempt, attempt.Attempt = j.Attempt, j.Attempt
+				if err := e.q.write(func(tx *store.Tx) error {
+					if err := tx.PutJob(&j); err != nil {
+						return err
+					}
+					for n := 1; n < j.Attempt; n++ {
+						old := a
+						old.Ref.Attempt, old.Kept = n, nil
+						old.Machine = fmt.Sprintf("worker%d", n)
+						old.ExpiredAt, old.EndedAt = &a.GrantedAt, &a.GrantedAt
+						old.Outcome = contract.OutcomeHostFault
+						if err := tx.PutAttempt(&old); err != nil {
+							return err
+						}
+					}
+					return tx.PutAttempt(&a)
+				}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -1562,6 +1664,22 @@ func TestCommandPieceCancellation(t *testing.T) {
 	pieceConsumer := source.submit(consumer)
 	consumer.After = &contract.PieceDependency{Job: parent.ID, Outputs: map[string]string{"in": "a/out"}}
 	wholeConsumer := source.submit(consumer)
+	first := parent.FanOut.Children[0]
+	checkpoint := &store.Checkpoint{Generation: 1, Files: contract.FileManifest{}, At: source.clock.Now()}
+	for i := range 700 {
+		checkpoint.Files[fmt.Sprintf("file%03d", i)] = ref(i + 1)
+	}
+	source.q.mu.Lock()
+	err := source.q.tx(func(w *txn) error {
+		w.job(first).Checkpoint = checkpoint
+		w.see = append(w.see, refs(checkpoint.Files)...)
+		return nil
+	})
+	source.q.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	source.clock.Advance(time.Hour)
 	e, _, _ := migrateCommands(t, source)
 	for _, piece := range parent.FanOut.Children {
 		f := testChoices(e)
@@ -1580,6 +1698,24 @@ func TestCommandPieceCancellation(t *testing.T) {
 			t.Fatal(err)
 		}
 		if err := e.data.Read(ctx, func(v *paged.View) error {
+			if piece == first {
+				if err := source.q.db.Read(func(tx *store.Tx) error {
+					for _, f := range checkpoint.Files {
+						var want, got store.File
+						ok, err := tx.Get(store.Files, f.SHA256, &want)
+						if err != nil || !ok || !want.Seen.Equal(source.clock.Now()) {
+							t.Fatalf("standalone retention %v: %v", want.Seen, err)
+						}
+						ok, err = pagedRow(v, store.Files, f.SHA256, &got)
+						if err != nil || !ok || got != want {
+							t.Fatalf("checkpoint retention %v want %v: %v", got.Seen, want.Seen, err)
+						}
+					}
+					return nil
+				}); err != nil {
+					return err
+				}
+			}
 			for _, id := range []string{parent.ID, piece, pieceConsumer.ID, wholeConsumer.ID} {
 				j, err := loadJob(v, id)
 				if err != nil {

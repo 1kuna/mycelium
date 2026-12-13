@@ -348,6 +348,67 @@ func TestPagedAdmission(t *testing.T) {
 }
 
 func TestPagedPrivateStep(t *testing.T) {
+	t.Run("resumable reads", func(t *testing.T) {
+		dir := t.TempDir()
+		s := open(t, dir)
+		ctx := t.Context()
+		key := Key{Space: Column, Owner: 1}
+		data := `{"large":"` + strings.Repeat("x", 65*PageSize) + `","name":"match"}`
+		update(t, s, func(b *Batch) error { return put(b, key, data) })
+		binding := Binding{Base: s.Current(), Next: Position{2, 1, 2}, Command: sha256.Sum256([]byte("scan"))}
+		var offset int64
+		run := func(b *Batch, c *Cursor) (bool, error) {
+			v := b.View()
+			var out bytes.Buffer
+			if err := v.Copy(key, &out); !errors.Is(err, ErrBase) || out.Len() != 0 {
+				t.Fatalf("atomic read consumed %d bytes: %v", out.Len(), err)
+			}
+			if _, err := io.Copy(&out, v.Reader(key)); !errors.Is(err, ErrBase) || out.Len() != 0 {
+				t.Fatalf("pull reader consumed %d bytes: %v", out.Len(), err)
+			}
+			if !errors.Is(v.Verify(), ErrBase) || b.step.pages != 64 || c.Scan.Offset != offset {
+				t.Fatal("uncheckpointed read or lost continuation")
+			}
+			mask, done, err := v.MatchStrings(key, &c.Scan, [2]string{"name", "match"})
+			if err != nil {
+				return false, err
+			}
+			if !done {
+				if mask != 0 || c.Scan.Offset <= offset || c.Scan.Offset-offset > 32*PageSize {
+					t.Fatalf("offset %d to %d, mask %d", offset, c.Scan.Offset, mask)
+				}
+				offset = c.Scan.Offset
+				return false, nil
+			}
+			if mask != 1 || offset != 64*PageSize || c.Scan != (StringScan{}) {
+				t.Fatalf("final match %d after %d bytes", mask, offset)
+			}
+			// Sealing resumes partway through the first new object.
+			// The next digest must start with a clean hash state.
+			if err := b.Put(Key{Space: Fact, Owner: 1}, 0, 40*PageSize, pattern(0)); err != nil {
+				return false, err
+			}
+			return true, put(b, key, "matched")
+		}
+		for {
+			seal, done, err := s.Step(ctx, binding, 0, run)
+			if err != nil || s.Current() != binding.Base {
+				t.Fatalf("private scan: %v", err)
+			}
+			if done {
+				if err := s.Publish(ctx, binding, seal); err != nil {
+					t.Fatal(err)
+				}
+				break
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			s = open(t, dir)
+		}
+		checkValue(t, s, key, "matched")
+	})
+
 	dir := t.TempDir()
 	s := open(t, dir)
 	key := Key{Space: Fact, Owner: 1}
