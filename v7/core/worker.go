@@ -306,11 +306,13 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 			recipe, jobs = q.selectedPreparation(w, rec, c, custodyIncomplete, reply)
 		}
 		if m != nil {
-			if err := q.admitStarts(w, rec, envMachine.Inventory, c, recipe, reply); err != nil {
+			if err := q.admitStarts(w, rec, envMachine.Inventory, c, recipe, jobs, reply); err != nil {
 				return err
 			}
 		}
-		q.offerPreparation(w, rec, c, jobs, reply)
+		if !q.cfg.protectOpenings && len(jobs) > 0 && q.legacyPreparationRoom(w, rec, c) {
+			q.offerPreparation(w, rec, c, jobs, reply)
+		}
 		changed = len(w.jobs)+len(w.attempts)+len(w.machines) > 0
 		return nil
 	})
@@ -732,8 +734,15 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 	var peers []*store.Attempt
 	jobs := make([]contract.JobView, 0, len(q.attempts))
 	index := map[string]int{}
-	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
+	ids := slices.Sorted(maps.Keys(q.attempts))
+	if w.custody != nil {
+		ids = append(ids, slices.Sorted(maps.Keys(w.custody.peerAttempts))...)
+	}
+	for _, id := range ids {
 		a := w.attemptOr(id)
+		if a == nil && w.custody != nil {
+			a = w.custody.peerAttempts[id]
+		}
 		if !a.Live() {
 			continue
 		}
@@ -793,7 +802,7 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 			continue
 		}
 		v := q.capacityJob(j, w.jobOr(j.Parent))
-		if j.Opening.Machine != rec.ID && w.custody == nil {
+		if j.Opening.Machine != rec.ID {
 			if q.machines[j.Opening.Machine] == nil {
 				continue
 			}
@@ -810,6 +819,9 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 		jobs = append(jobs, v)
 	}
 	room := plan.NewDelivery(w.now, q.policy, *mv, jobs)
+	if q.cfg.protectOpenings {
+		room.ProtectOpenings()
+	}
 	for id := range remote {
 		var running []contract.RunningAttempt
 		for _, j := range jobs {
@@ -824,7 +836,7 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 
 // admitStarts checks grants in plan order against the check-in that would
 // deliver them. Reconciliation and first offer share one custody write.
-func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, c contract.Checkin, recipe string, reply *contract.CheckinReply) error {
+func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, c contract.Checkin, recipe string, jobs []string, reply *contract.CheckinReply) error {
 	pending := map[contract.AttemptRef]bool{}
 	var starts []contract.Directive
 	reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
@@ -836,12 +848,12 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 		return true
 	})
 	sample := c.Sample
-	if len(starts) == 0 {
+	if len(starts) == 0 && (!q.cfg.protectOpenings || len(jobs) == 0) {
 		return nil
 	}
 	var builderHeads []string
 	var builderDisk uint64
-	if recipe != "" {
+	if recipe != "" && q.cfg.protectOpenings {
 		builderHeads, builderDisk = q.builderOpeningInputs(w, rec, c)
 	}
 	heads := slices.Clone(builderHeads)
@@ -857,6 +869,14 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 		return compareGrants(a, b)
 	})
 	slices.SortFunc(peers, compareGrants)
+	// Deliver the builder at its original rank, using the same ledger as
+	// starts on both sides of it. A failed probe leaves no reservation.
+	offerBuilder := func() {
+		if delivery.AdmitPreparation(builderHeads, recipe, builderDisk) && q.cfg.protectOpenings && len(jobs) > 0 {
+			q.offerPreparation(w, rec, c, jobs, reply)
+		}
+		recipe = ""
+	}
 	for _, d := range starts {
 		id := store.AttemptID(d.Ref)
 		a := w.attemptOr(id)
@@ -888,8 +908,7 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 				peers = peers[1:]
 			}
 			if recipe != "" && a.AfterPrewarm == recipe {
-				delivery.AdmitPreparation(builderHeads, recipe, builderDisk)
-				recipe = ""
+				offerBuilder()
 			}
 			deficit, diskShort := delivery.Check(contract.Start{AfterOpenings: a.AfterOpenings, Job: a.Ref.Job, Variant: a.Variant, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected, WholePeaks: a.WholePeaks})
 			if deficit != "" {
@@ -924,6 +943,9 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 			offered.Unsent, offered.Ledger = false, c.Ledger
 		}
 		reply.Directives = append(reply.Directives, d)
+	}
+	if q.cfg.protectOpenings && recipe != "" && len(jobs) > 0 {
+		offerBuilder()
 	}
 	return nil
 }

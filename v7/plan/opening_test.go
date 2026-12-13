@@ -2,7 +2,9 @@ package plan
 
 import (
 	"encoding/json"
+	"math/rand/v2"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -328,5 +330,111 @@ func TestOpeningPeerSlotAndOverdueRelease(t *testing.T) {
 	fresh := planChecked(t, s)
 	if restored.Openings[head.ID] != nil || startOf(restored, other.ID) == nil || !reflect.DeepEqual(restored.Starts, fresh.Starts) {
 		t.Fatalf("overdue release credited after restore: %+v", restored)
+	}
+}
+
+// Compare actual planner choices with offers reconstructed from a separate
+// worker report. Both heads need a live holder's exit. The first is remote
+// and competes with the second for slots, but not with the local probe.
+func TestOpeningAdmissionDifferential(t *testing.T) {
+	rng := rand.New(rand.NewPCG(3274, 3288))
+	var starts, refusals, builds, blocked, indirect int
+	for i := range 400 {
+		remote := node("remote", 6, 12)
+		local := node("local", 6, 12, card{"cuda:0", "cuda", 8})
+		local.Prewarm = true
+		local.SetupPermits = 1 + rng.IntN(3)
+		local.Sample.Disk[0].FreeBytes = local.Sample.Disk[0].FloorBytes + uint64(4+rng.IntN(5))*gb
+		x, y := cpuJob("x", 3, 1), cpuJob("y", 3, 1)
+		x.Project, y.Project = "holders", "holders"
+		run(&remote, &x, t0)
+		run(&local, &y, t0)
+		first := cpuJob("first", 5, 8)
+		second := cardJob("second", "cuda", 1, 4+rng.IntN(3), 8, 7)
+		first.PinHost, second.PinHost = remote.ID, local.ID
+		first.Front, second.Front = 3, 2
+		first.Group, second.Group = "batch", "batch"
+		first.GroupLimit = 1 + rng.IntN(2)
+		second.GroupLimit = first.GroupLimit
+		second.Variants[0].MinScratch = 4 * gb
+		cold := cardJob("cold", "cuda", 1, 1, 1, 1)
+		cold.PinHost, cold.Front = local.ID, 1
+		early := i%2 == 0
+		if early {
+			cold.Front = 4
+		}
+		cold.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "image"}
+		cold.Variants[0].MinScratch = 2 * gb
+		probe := cardJob("probe", "cuda", 1, 1, 1, 1)
+		probe.PinHost, probe.Project = local.ID, "z"
+		probe.Variants[0].MinScratch = gb
+		local.Sample.Pools[0].FreeBytes = uint64(7+rng.IntN(5))*gb
+		local.Sample.Pools[1].FreeBytes = uint64(7+rng.IntN(2))*gb
+		s := snapshot([]contract.MachineView{remote, local}, x, y, first, second, cold, probe)
+		s.ProtectOpenings = true
+		s.Policy.Limits = map[string]int{"p": 1 + rng.IntN(2)}
+		pl := planChecked(t, s)
+		var heads []string
+		for j := range s.Jobs {
+			id := s.Jobs[j].ID
+			if o := pl.Openings[id]; o != nil {
+				s.Jobs[j].Opening = o
+				heads = append(heads, id)
+			}
+		}
+		d := NewDelivery(t0, s.Policy, local, s.Jobs)
+		d.ProtectOpenings()
+		d.IncludePeer(remote)
+		before := heads
+		if early {
+			before = nil
+		}
+		built := d.AdmitPreparation(before, "image", 2*gb)
+		if built != (pl.Prewarm[local.ID] != nil) {
+			t.Fatalf("case %d early=%v: builder delivery %v, plan %+v", i, early, built, pl)
+		}
+		if built {
+			builds++
+		} else {
+			blocked++
+		}
+		if built && pl.Openings[second.ID] != nil && (second.Variants[0].CPUCores+1 > 6 ||
+			local.Sample.Disk[0].FreeBytes-local.Sample.Disk[0].FloorBytes < 6*gb) {
+			t.Fatalf("case %d promised the same cores or staging twice", i)
+		}
+		st := contract.Start{Job: probe.ID, Machine: local.ID, Cores: 1, Devices: []string{"cuda:0"},
+			Expected: map[string]uint64{"ram": gb, "cuda:0": gb}, AfterOpenings: heads}
+		planned := startOf(pl, probe.ID)
+		if planned != nil {
+			st = *planned
+			if !slices.Equal(st.AfterOpenings, heads) {
+				t.Fatalf("case %d lost preceding heads %v: %+v", i, heads, st)
+			}
+			starts++
+		} else {
+			refusals++
+		}
+		why, _ := d.Check(st)
+		if (why == "") != (planned != nil) {
+			t.Fatalf("case %d early=%v: delivery %q, plan %+v", i, early, why, pl)
+		}
+		if len(heads) == 2 && planned != nil {
+			indirect++
+			s.Policy.Limits["p"] = 1
+			fresh := planChecked(t, s)
+			next := NewDelivery(t0, s.Policy, local, s.Jobs)
+			next.ProtectOpenings()
+			next.IncludePeer(remote)
+			if built {
+				next.AdmitPreparation(before, "image", 2*gb)
+			}
+			if why, _ := next.Check(st); (why == "") != (startOf(fresh, probe.ID) != nil) {
+				t.Fatalf("case %d after slot reduction: %q, fresh %+v", i, why, fresh)
+			}
+		}
+	}
+	t.Logf("starts %d refusals %d builders %d blocked %d indirect %d", starts, refusals, builds, blocked, indirect)
+	if min(starts, refusals, builds, blocked, indirect) == 0 {
+		t.Fatal("missing admission outcome")
 	}
 }

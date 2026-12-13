@@ -40,6 +40,7 @@ type machine struct {
 	setupFree       int
 	preparationHeld bool
 	preparationKey  string
+	preparationDisk int64
 	overdueStops    bool
 }
 

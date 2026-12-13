@@ -1,0 +1,98 @@
+package plan
+
+import "mycelium/v7/contract"
+
+// An admission is either a start on a specific route or the incremental
+// cost of selecting a recipe on that worker. Both use the same residual
+// allocation, including every earlier decision in rank order.
+type admission struct {
+	m     *machine
+	start *route
+	key   string
+	disk  int64
+}
+
+func builder(m *machine, key string, disk uint64) admission {
+	return admission{m: m, key: key, disk: clampBytes(disk)}
+}
+
+type verdict struct {
+	fits     bool
+	cards    []string
+	deficit  string
+	conflict *fence
+}
+
+// admit probes the live allocation, charges the candidate once, then checks
+// the entire ordered prefix of openings jointly. A refusal or preview
+// restores the allocation. A successful commit leaves the charge in place.
+func (p *pass) admit(a admission, commit bool) verdict {
+	m, r := a.m, a.start
+	free, held, key := m.setupFree, m.preparationHeld, m.preparationKey
+	cpu, disk, staging := m.cpu, m.disk, m.preparationDisk
+	var result verdict
+	if r != nil {
+		if m.disk < r.scratch {
+			return verdict{deficit: diskDeficit}
+		}
+		if m.setupFree <= 0 && r.missing == nil {
+			return verdict{deficit: "waiting for a setup permit"}
+		}
+		result.cards, result.fits = m.fit(r, nil)
+		if !result.fits {
+			return verdict{deficit: "insufficient capacity"}
+		}
+		// Placement still needs the physical route when a project is at
+		// its limit: it can become an opening on a finite holder's exit.
+		result.deficit = p.limit(r.j)
+		if result.deficit != "" {
+			return result
+		}
+		if !commit && len(p.claims) == 0 {
+			return result
+		}
+		m.setupFree--
+		p.hold(r, result.cards, &holder{})
+	} else {
+		if !held && free <= 0 {
+			return verdict{deficit: "waiting for a setup permit"}
+		}
+		if !held {
+			m.setupFree--
+		}
+		m.preparationHeld, m.preparationKey = true, a.key
+		// A live build is already in the reading. Shared recipes charge
+		// the largest staging request once. Earlier executors reserved
+		// only a permit and positive RAM.
+		if p.s.ProtectOpenings && m.v.Environments[a.key].State != contract.EnvironmentBuilding && m.v.BuildRAM == 0 {
+			m.preparationDisk = max(staging, a.disk)
+			m.disk -= m.preparationDisk - staging
+			if key == "" {
+				m.cpu--
+			}
+			switch {
+			case m.disk < 0:
+				result.deficit = diskDeficit
+			case m.cpu < 0:
+				result.deficit = "waiting for a builder core"
+			}
+		}
+		if m.v.BuildRAM == 0 && !m.builderRoom() {
+			result.deficit = "waiting for builder memory"
+		}
+	}
+	if result.deficit == "" {
+		if f := p.withOpenings(nil); f != nil {
+			result.conflict = f
+			result.deficit = "behind " + f.head.v.ID
+		}
+	}
+	if !commit || result.deficit != "" {
+		if r != nil {
+			p.unhold(r, m.holders[len(m.holders)-1])
+		}
+		m.setupFree, m.preparationHeld, m.preparationKey = free, held, key
+		m.cpu, m.disk, m.preparationDisk = cpu, disk, staging
+	}
+	return result
+}
