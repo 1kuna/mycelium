@@ -593,6 +593,37 @@ test "$(/bin/cat "$PAYLOAD")" = published
 	}
 }
 
+// Model a uv environment whose interpreter and dylib live in a separate
+// installation. Let dyld resolve the library before the program starts.
+func cachedDarwinInterpreter(t *testing.T, cache, entry string) string {
+	t.Helper()
+	install := filepath.Join(cache, "python", "selected")
+	venv := filepath.Join(entry, "venv", "bin")
+	for _, dir := range []string{venv, filepath.Join(install, "bin"), filepath.Join(install, "lib")} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	compile := func(source string, args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "/usr/bin/cc", args...)
+		cmd.Stdin = strings.NewReader(source)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("compile cached interpreter fixture: %v\n%s", err, out)
+		}
+	}
+	lib := filepath.Join(install, "lib", "libfixture.dylib")
+	bin := filepath.Join(install, "bin", "python3")
+	compile("int loaded(void) { return 42; }", "-dynamiclib", "-install_name",
+		"@executable_path/../lib/libfixture.dylib", "-o", lib, "-x", "c", "-")
+	compile("int loaded(void); int main(void) { return loaded() != 42; }", "-o", bin, lib, "-x", "c", "-")
+	link := filepath.Join(venv, "python")
+	if err := os.Symlink(bin, link); err != nil {
+		t.Fatal(err)
+	}
+	return link
+}
+
 func TestDarwinSeatbeltStagedInputs(t *testing.T) {
 	// Protect the fixture as the worker's home even when TMPDIR is outside /Users.
 	home := t.TempDir()
@@ -600,13 +631,21 @@ func TestDarwinSeatbeltStagedInputs(t *testing.T) {
 	install := filepath.Join(home, ".local", "share", "mycelium")
 	state := filepath.Join(install, "worker", "v7")
 	cache := filepath.Join(state, "cache", "inputs")
+	environments := filepath.Join(state, "cache", "environments")
+	parents := env.EnvironmentEntryParents(environments)
+	entry := filepath.Join(parents[0], "active")
+	interpreter := cachedDarwinInterpreter(t, environments, entry)
+	protected := filepath.Join(environments, "python", "selected", "protected")
+	otherPython := filepath.Join(environments, "python", "other", "lib", "private")
+	otherEnv := filepath.Join(parents[0], "other", "private")
 	model := contract.ModelSnapshot{Repo: "fixture/tiny", Revision: strings.Repeat("a", 40)}
 	tree := filepath.Join(cache, contract.ModelKey(model))
 	credential := filepath.Join(tree, "protected")
 	sibling := filepath.Join(cache, "trees", "other", "model.bin")
 	foreign := filepath.Join(state, "attempts", "other", "work", "data")
 	// Seed a warm snapshot and a cold shared file without contacting a hub.
-	for _, path := range []string{filepath.Join(tree, "model.bin"), filepath.Join(home, "source"), credential, sibling, foreign} {
+	denied := []string{credential, protected, sibling, foreign, otherPython, otherEnv}
+	for _, path := range append(denied, filepath.Join(tree, "model.bin"), filepath.Join(home, "source")) {
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -622,8 +661,12 @@ for path in "$@"; do
     if cat "$path"; then exit 1; fi
 done
 if (echo changed > "$MYCE_MODEL_TINY/model.bin"); then exit 2; fi
+if (echo changed > "$INTERPRETER"); then exit 3; fi
+exec "$INTERPRETER"
 `)
-	s.Command = append(s.Command, "fixture", credential, sibling, foreign)
+	s.Command = append(append(s.Command, "fixture"), denied...)
+	s.Env["INTERPRETER"] = interpreter
+	s.ReadRoots, s.ExecRoots = []string{entry}, []string{entry}
 	stager := files.NewStager(cache, home, nil, nil)
 	staged, err := stager.Stage(t.Context(), contract.Launch{
 		Models: map[string]contract.ModelSnapshot{"tiny": model},
@@ -638,9 +681,10 @@ if (echo changed > "$MYCE_MODEL_TINY/model.bin"); then exit 2; fi
 	s.InputPaths = slices.Sorted(maps.Values(staged.Env))
 	var logs logBuf
 	s.Isolation, s.Logs = "sandboxed", &logs
-	r := New(Config{StateRoot: state, Hide: []string{install}, Credentials: []string{credential}})
+	r := New(Config{StateRoot: state, Hide: []string{install}, Credentials: []string{credential, protected},
+		EnvironmentCache: environments, EnvironmentEntryParents: parents})
 	if exit := waitExitOf(t, start(t, r, s), 5*time.Second); exit.Code != 0 || exit.Signaled {
-		t.Fatalf("staged input access: %+v\n%s", exit, logs.String())
+		t.Fatalf("sandboxed input and runtime access: %+v\n%s", exit, logs.String())
 	}
 }
 

@@ -173,23 +173,32 @@ func (r *Runner) protectEnvironment(ctx context.Context, dir string) error {
 	return r.protectSharedPython(ctx, dir)
 }
 
-func (r *Runner) protectSharedPython(ctx context.Context, dir string) error {
+// uv links a venv to a separate interpreter installation. Only that
+// installation, including its lib directory, belongs to the environment.
+func sharedPython(cacheRoot, dir string) (string, error) {
 	bin, err := filepath.EvalSymlinks(filepath.Join(dir, "venv", "bin", "python"))
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return "", nil
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
-	root := filepath.Join(canonical(r.cfg.EnvironmentCache), "python")
+	root := filepath.Join(cacheRoot, "python")
 	rel, err := filepath.Rel(root, bin)
 	if err != nil || !filepath.IsLocal(rel) || filepath.Dir(rel) == "." {
-		return nil // system Python or an interpreter bundled inside the environment
+		return "", nil // system Python or an interpreter bundled inside the environment
 	}
 	for filepath.Dir(rel) != "." {
 		rel = filepath.Dir(rel)
 	}
-	python := filepath.Join(root, rel)
+	return filepath.Join(root, rel), nil
+}
+
+func (r *Runner) protectSharedPython(ctx context.Context, dir string) error {
+	python, err := sharedPython(canonical(r.cfg.EnvironmentCache), dir)
+	if err != nil || python == "" {
+		return err
+	}
 	stamp := filepath.Join(python, darwinPythonStamp)
 	if _, err := os.Stat(stamp); err == nil {
 		return nil

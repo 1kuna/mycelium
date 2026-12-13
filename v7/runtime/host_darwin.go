@@ -170,6 +170,27 @@ func (h darwinHost) admit(p *plan) error {
 			return fmt.Errorf("runtime: the home folder Seatbelt protects: %w", err)
 		}
 		p.Policy.Home = canonical(home)
+		if !p.Policy.IsolatedBuild && h.cacheRoot != "" {
+			return h.grantSharedPython(&p.Policy)
+		}
+	}
+	return nil
+}
+
+// Main and sidecar environments are direct children of the published
+// entry roots. Never follow links from staged inputs.
+func (h darwinHost) grantSharedPython(pol *policy) error {
+	for _, dir := range pol.Read {
+		if !slices.Contains(h.entryParents, filepath.Dir(dir)) {
+			continue
+		}
+		python, err := sharedPython(h.cacheRoot, dir)
+		if err != nil {
+			return fmt.Errorf("runtime: resolve shared interpreter: %w", err)
+		}
+		if python != "" && !slices.Contains(pol.Read, python) {
+			pol.Read = append(pol.Read, python)
+		}
 	}
 	return nil
 }
