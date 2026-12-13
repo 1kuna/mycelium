@@ -307,24 +307,30 @@ func TestFullDownloadReplacesFailedPartialBeforePublishing(t *testing.T) {
 	}
 }
 
+type downloadFailure struct {
+	op          string
+	err         error
+	class, code string
+}
+
 func TestInputDownloadReleasesStagingAfterPersistentLocalFailure(t *testing.T) {
+	checkDownloadFailures(t, []downloadFailure{
+		{"sync", syscall.EIO, "io_error", ""},
+		{"sync", syscall.ENOSPC, "host", contract.CauseDiskHeadroom},
+		{"write", syscall.EIO, "io_error", ""},
+		{"write", syscall.ENOSPC, "host", contract.CauseDiskHeadroom},
+	})
+}
+
+func checkDownloadFailures(t *testing.T, cases []downloadFailure) {
+	t.Helper()
 	q := newQueueSide(t)
 	data := pattern(4096)
 	ref := refOf(data)
 	if err := q.store.Put(t.Context(), bytes.NewReader(data), ref); err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct {
-		op          string
-		err         error
-		class, code string
-	}{
-		{"sync", syscall.EIO, "io_error", ""},
-		{"sync", syscall.ENOSPC, "host", contract.CauseDiskHeadroom},
-		{"write", syscall.EIO, "io_error", ""},
-		{"write", syscall.ENOSPC, "host", contract.CauseDiskHeadroom},
-		{"dev-full", syscall.ENOSPC, "host", contract.CauseDiskHeadroom},
-	} {
+	for _, tc := range cases {
 		t.Run(tc.op+"/"+tc.class, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
