@@ -78,7 +78,8 @@ func schema() []string {
 		`CREATE TABLE IF NOT EXISTS migration_journal(seq INTEGER PRIMARY KEY, batch BLOB NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS migration_pins(id TEXT PRIMARY KEY, applied INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS changes(seq INTEGER NOT NULL, n INTEGER NOT NULL, at INTEGER NOT NULL, tbl TEXT NOT NULL, id TEXT NOT NULL, op TEXT NOT NULL, data BLOB, PRIMARY KEY(seq, n))`,
-		`CREATE INDEX IF NOT EXISTS changes_at ON changes(at)`,
+		`CREATE INDEX IF NOT EXISTS changes_at_seq ON changes(at,seq)`,
+		`DROP INDEX IF EXISTS changes_at`,
 	}
 	for table, cols := range keyed {
 		defs := ""
@@ -414,16 +415,11 @@ func readChanges(rows *sql.Rows, limit int) ([]Commit, error) {
 	return out, rows.Err()
 }
 
-// Prune keeps the standalone row limit until journaling starts. Once
-// seeding, record the removal of complete sequences like every other write.
+// Prune removes complete sequences even before journaling starts.
 func (d *DB) Prune(before time.Time, limit int) (int64, error) {
 	var n int64
 	_, err := d.Write(func(t *Tx) (err error) {
-		if t.stream != nil {
-			n, err = t.Prune(before, limit)
-		} else {
-			n, err = t.remove("changes", "rowid IN (SELECT rowid FROM changes WHERE at < ? LIMIT ?)", before.UnixNano(), limit)
-		}
+		n, err = t.Prune(before, limit)
 		return err
 	})
 	return n, err
@@ -435,7 +431,7 @@ func (t *Tx) Prune(before time.Time, limit int) (int64, error) {
 	if !t.write {
 		return 0, errReadOnly
 	}
-	return t.remove("changes", "seq IN (SELECT seq FROM changes WHERE at < ? ORDER BY at LIMIT ?)", before.UnixNano(), limit)
+	return t.remove("changes", "seq IN (SELECT seq FROM changes WHERE at < ? ORDER BY at,seq LIMIT ?)", before.UnixNano(), limit)
 }
 
 // Tx is one transaction. Reads see the transaction's own writes.

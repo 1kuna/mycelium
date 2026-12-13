@@ -330,9 +330,8 @@ func pruneLogs(db pruningStore, cutoff int64) error {
 	}
 }
 
-// pruneBatch is the rows one prune transaction deletes, and pruneJobs the
-// finished jobs it looks up: a check-in's commit waits behind at most one
-// such transaction.
+// pruneBatch is the target row count per transaction. Event pruning
+// finishes the last sequence. pruneJobs bounds the finished job lookup.
 const (
 	pruneBatch = 1000
 	pruneJobs  = 100
