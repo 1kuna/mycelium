@@ -119,14 +119,19 @@ at high effort. On 409 retry the turn for a fresh allocation. On 503 back
 off before retrying.
 
 - Codex runs in a fresh home with workspace writes and on-request approval.
-  It loads project instructions, user instructions, skills and command
-  rules. Use `--mcp NAME` for each authorized, enabled server from your
-  Codex configuration. Review that server's access before attaching it.
+  It reads project instructions, user instructions, local skills and
+  command rules. It discards session state when you exit.
+- Use `--mcp NAME` for each authorized, enabled server from your Codex
+  configuration. Review that server's access before attaching it.
+  Codex supplies live tool descriptions, searches deferred tools and
+  enforces the server's tool approval settings. Ask for the result you
+  want and check which tools Codex actually called.
 - To capture Codex events in a disposable checkout, append
   `--batch 'Fix the failing test and inspect the diff.'`. Codex exec
   declines requests that need a person. Keep transcripts private.
-- The pool takes text. Hosted tools, application-specific integrations
-  and delegated inference require separate provider support.
+- The pool takes text. This standalone session can use attached MCP
+  services for retrieval. Hosted web search, image input, app-injected
+  tools, plugin skills and delegation need separate host or model support.
 
 ## Chat gateway
 

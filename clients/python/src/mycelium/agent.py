@@ -32,13 +32,17 @@ def function_name(item):
     return item["name"]
 
 
-def chat_request(body):
-    """Use Codex's current tool definitions, including connected MCP namespaces."""
-    if body["model"] != MODEL or body.get("reasoning", {}).get("effort") != "high":
-        raise ValueError("This session requires the shared model at high effort.")
-    tools = []
+def chat_tools(body):
+    """Fold Codex's deferred search results back into the active function schemas."""
+    groups = list(body.get("tools", []))
+    for item in body["input"]:
+        if item["type"] == "tool_search_output":
+            groups.extend(item["tools"])
+    tools = {}
     names = {}
-    for group in body.get("tools", []):
+    for group in groups:
+        if group["type"] == "tool_search" and group["execution"] == "client":
+            group = dict(group, type="function", name="tool_search")
         namespace = group["name"] if group["type"] == "namespace" else None
         for tool in group["tools"] if namespace else [group]:
             if tool["type"] != "function":
@@ -47,15 +51,21 @@ def chat_request(body):
             if namespace:
                 identity["namespace"] = namespace
             name = function_name(identity)
-            if name in names:
+            if name in names and names[name] != identity:
                 raise ValueError("Ambiguous tool name.")
             names[name] = identity
             description = tool.get("description", "")
             if namespace:
                 description = group.get("description", "") + "\n" + description
             function = dict(name=name, description=description, parameters=tool["parameters"])
-            tools.append(dict(type="function", function=function))
+            tools[name] = dict(type="function", function=function)
+    return list(tools.values()), names
 
+
+def chat_request(body):
+    if body["model"] != MODEL or body.get("reasoning", {}).get("effort") != "high":
+        raise ValueError("This session requires the shared model at high effort.")
+    tools, names = chat_tools(body)
     messages = []
     if body.get("instructions"):
         messages.append(dict(role="system", content=body["instructions"]))
@@ -68,15 +78,18 @@ def chat_request(body):
                 messages[-1]["content"] += "\n" + text
             else:
                 messages.append(dict(role=role, content=text))
-        elif kind == "function_call":
-            function = dict(name=function_name(item), arguments=item["arguments"])
+        elif kind in ("function_call", "tool_search_call"):
+            if kind == "tool_search_call":
+                function = dict(name="tool_search", arguments=json.dumps(item["arguments"]))
+            else:
+                function = dict(name=function_name(item), arguments=item["arguments"])
             call = dict(type="function", id=item["call_id"], function=function)
             if messages and messages[-1].get("tool_calls"):
                 messages[-1]["tool_calls"].append(call)
             else:
                 messages.append(dict(role="assistant", content="", tool_calls=[call]))
-        elif kind == "function_call_output":
-            output = item["output"]
+        elif kind in ("function_call_output", "tool_search_output"):
+            output = json.dumps(item["tools"]) if kind == "tool_search_output" else item["output"]
             if isinstance(output, list):
                 output = "\n".join(part["text"] for part in output)
             messages.append(dict(role="tool", tool_call_id=item["call_id"], content=output))
@@ -96,10 +109,16 @@ def response_events(chat, names):
     for call in message.get("tool_calls") or []:
         function = call["function"]
         arguments = function["arguments"]
-        if not isinstance(json.loads(arguments), dict):
+        parsed = json.loads(arguments)
+        if not isinstance(parsed, dict):
             raise ValueError("Invalid function arguments.")
-        items.append(dict(type="function_call", call_id="call_" + uuid4().hex,
-                          arguments=arguments, **names[function["name"]]))
+        identity = names[function["name"]]
+        call_id = "call_" + uuid4().hex
+        if function["name"] == "tool_search":
+            items.append(dict(type="tool_search_call", call_id=call_id,
+                              execution="client", arguments=parsed))
+        else:
+            items.append(dict(type="function_call", call_id=call_id, arguments=arguments, **identity))
     if not items:
         if not message.get("content"):
             raise ValueError("Empty gateway response.")
@@ -176,15 +195,28 @@ def configure(home, source, key, servers, address):
             if skill.is_dir() and not skill.name.startswith("."):
                 (home / "skills" / skill.name).symlink_to(skill, target_is_directory=True)
 
+    catalog = home / "models.json"
+    model = dict(slug=MODEL, display_name=MODEL, context_window=CONTEXT, input_modalities=["text"],
+                 default_reasoning_level="high", supported_reasoning_levels=[
+                     dict(effort="high", description="High")],
+                 shell_type="unified_exec", visibility="list", supported_in_api=True, priority=0,
+                 support_verbosity=False, truncation_policy=dict(mode="tokens", limit=10000),
+                 experimental_supported_tools=[], supports_search_tool=True,
+                 include_skills_usage_instructions=True,
+                 base_instructions="You are Codex running on the shared local model. "
+                 "Use the available tools and instructions to complete tasks and verify results. "
+                 "Check deferred tools before declaring a capability unavailable.")
+    catalog.write_text(json.dumps(dict(models=[model])))
     provider = dict(name="Mycelium", base_url=address, wire_api="responses",
                     env_key="MYCE_SESSION_KEY", request_max_retries=0,
                     stream_max_retries=0, stream_idle_timeout_ms=1800000)
     denied = {str(key): "deny", str(home / "config.toml"): "deny"}
-    profile = dict(model_provider="mycelium", model=MODEL, model_context_window=CONTEXT,
+    profile = dict(model_provider="mycelium", model=MODEL, model_catalog_json=str(catalog),
                    model_reasoning_effort="high", model_providers={"mycelium": provider},
                    approval_policy="on-request", default_permissions="project",
                    permissions={"project": dict(extends=":workspace", filesystem=denied)},
                    shell_environment_policy=dict(exclude=["MYCE_SESSION_KEY"]),
+                   cli_auth_credentials_store="file", analytics=dict(enabled=False),
                    check_for_update_on_startup=False, web_search="disabled",
                    agents=dict(enabled=False), features=dict(view_image=False, image_generation=False),
                    skills=settings.get("skills", {}), mcp_servers=selected)
@@ -204,14 +236,16 @@ async def launch(args, home):
                                      timeout=aiohttp.ClientTimeout(total=1800)) as client:
         app = web.Application(client_max_size=16 << 20)
         app.router.add_post("/v1/responses", endpoint(client, token))
-        runner = web.AppRunner(app, access_log=None)
+        runner = web.AppRunner(app, access_log=None, handler_cancellation=True)
         await runner.setup()
         try:
             await web.TCPSite(runner, "127.0.0.1", 0).start()
             address = f"http://127.0.0.1:{runner.addresses[0][1]}/v1"
             source = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).resolve()
             configure(home, source, key, args.mcp, address)
-            env = dict(os.environ, CODEX_HOME=str(home), MYCE_SESSION_KEY=token)
+            env = {key: value for key, value in os.environ.items()
+                   if not key.startswith(("OPENAI_", "CODEX_", "ANTHROPIC_"))}
+            env.update(CODEX_HOME=str(home), MYCE_SESSION_KEY=token)
             cmd = ["codex", "--no-daemon", "-c", 'model_provider="mycelium"']
             if args.batch:
                 cmd.extend(["exec", "--ephemeral", "--json"])
