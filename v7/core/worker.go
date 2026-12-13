@@ -318,6 +318,11 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 
 // publishCheckin installs volatile placement inputs after the custody write.
 func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, reply *contract.CheckinReply) {
+	q.publishContact(c, now, changed, reply)
+	reply.Needed = q.neededKeys(true)
+}
+
+func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, reply *contract.CheckinReply) {
 	m := q.machines[c.Machine]
 	custodyIncomplete := c.Ledger != "" && !c.LedgerComplete
 
@@ -354,7 +359,7 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 	reply.CustodyProofs = true
 	m.period = reply.Period
 	reply.NoRetainedData = !m.rec.Inventory.RetainsData(m.rec.InteractiveReserveGB)
-	reply.Off, reply.Leaving, reply.Needed, reply.Tools = m.rec.Off, m.rec.Leaving, q.neededKeys(true), q.tools()
+	reply.Off, reply.Leaving, reply.Tools = m.rec.Off, m.rec.Leaving, q.tools()
 	if reply.PrepareKey != "" {
 		reply.Period, m.period = busyPeriod, busyPeriod
 	}

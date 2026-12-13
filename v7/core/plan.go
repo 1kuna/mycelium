@@ -331,13 +331,7 @@ func (q *Queue) inputKeys(j *store.Job) []string {
 		}
 		maps.Copy(files, j.Dependency.Files)
 	}
-	keys := contract.InputKeys(files, j.Spec.SharedInputs, j.Spec.ModelSnapshots)
-	if len(j.PagedInputKeys) != 0 {
-		keys = append(keys, j.PagedInputKeys...)
-		slices.Sort(keys)
-		keys = slices.Compact(keys)
-	}
-	return keys
+	return contract.InputKeys(files, j.Spec.SharedInputs, j.Spec.ModelSnapshots)
 }
 
 // coreReason describes an explicit pause or a pause already recorded by an
@@ -483,7 +477,7 @@ func (q *Queue) producer(j *store.Job) string {
 	return a.Job
 }
 
-const extensionProductionRetention = 7 * 24 * time.Hour
+const extensionProductionRetention = store.ProductionRetention
 
 func (q *Queue) recordExtensionUse(digest string, at time.Time) {
 	if digest != "" && at.After(q.extensionUse[digest]) {
@@ -492,27 +486,29 @@ func (q *Queue) recordExtensionUse(digest string, at time.Time) {
 }
 
 func needsInputs(state contract.JobState) bool {
-	return state == contract.StateQueued || state == contract.StateRunning || state == contract.StateStopping
+	return store.NeedsInputs(state)
 }
 
-// neededKeys ranks live cache demand. For trimming, protect full extension
-// registrations too, including versions a production release can still use
-// outside the queue.
-func (q *Queue) neededKeys(protectRegistered bool) map[string]string {
-	rank := func(class string) int {
-		switch class {
-		case "production":
-			return 0
-		case "interactive":
-			return 1
-		case "deadline":
-			return 2
-		}
-		return 3
+// The first three classes have distinct priorities. Break ties among
+// the remaining labels deterministically on both read paths.
+var demandClasses = func() []string {
+	classes := contract.JobClasses()
+	slices.Sort(classes[3:])
+	return classes
+}()
+
+func demandRank(class string) int {
+	if rank := slices.Index(demandClasses, class); rank >= 0 {
+		return rank
 	}
+	return len(demandClasses)
+}
+
+// neededKeys ranks live cache demand and optionally protects registrations.
+func (q *Queue) neededKeys(protectRegistered bool) map[string]string {
 	out := map[string]string{}
 	need := func(key, class string) {
-		if old, ok := out[key]; key != "" && (!ok || rank(class) < rank(old)) {
+		if old, ok := out[key]; key != "" && (!ok || demandRank(class) < demandRank(old)) {
 			out[key] = class
 		}
 	}
@@ -538,26 +534,33 @@ func (q *Queue) neededKeys(protectRegistered bool) map[string]string {
 		for _, k := range q.inputKeys(j) {
 			need(k, j.Spec.Class)
 		}
-		for _, v := range q.variants[j.ID] {
-			if v.Environment != nil {
-				need(v.Environment.Key, j.Spec.Class)
-				need(v.Environment.ImageKey, j.Spec.Class)
-			}
-			for _, recipe := range v.SidecarEnvironments {
-				need(recipe.Key, j.Spec.Class)
-				need(recipe.ImageKey, j.Spec.Class)
-			}
-		}
+		variantDemand(q.variants[j.ID], j.Spec.Class, need)
 	}
 	for digest := range protected {
-		for _, variant := range q.exts[digest].Variants {
-			for _, recipe := range variant.Environments {
-				need(recipe.Key, "production")
-				if recipe.Key != "" {
-					need(contract.RegisteredImageProtection(recipe.Key), "production")
-				}
+		registrationDemand(q.exts[digest], need)
+	}
+	return out
+}
+
+func variantDemand(variants []contract.Variant, class string, need func(string, string)) {
+	for _, v := range variants {
+		if v.Environment != nil {
+			need(v.Environment.Key, class)
+			need(v.Environment.ImageKey, class)
+		}
+		for _, recipe := range v.SidecarEnvironments {
+			need(recipe.Key, class)
+			need(recipe.ImageKey, class)
+		}
+	}
+}
+func registrationDemand(extension contract.Extension, need func(string, string)) {
+	for _, variant := range extension.Variants {
+		for _, recipe := range variant.Environments {
+			need(recipe.Key, "production")
+			if recipe.Key != "" {
+				need(contract.RegisteredImageProtection(recipe.Key), "production")
 			}
 		}
 	}
-	return out
 }

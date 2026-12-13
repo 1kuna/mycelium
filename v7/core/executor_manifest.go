@@ -633,7 +633,7 @@ func expandJob(v *paged.View, j *pagedJob, includeFiles bool) (*pagedJob, error)
 				spec.SharedInputs[name] = shared
 			}
 		}
-		if j.PieceNumber != 0 {
+		if j.PieceNumber != 0 && j.SpecRef < 1<<63 {
 			if spec.FanOut == nil || j.PieceNumber > uint64(len(spec.FanOut.Pieces)) {
 				return nil, paged.ErrCorrupt
 			}
@@ -799,6 +799,8 @@ func (it *fileCursor) advance(v *paged.View) error {
 	return nil
 }
 
+func (j *pagedJob) ManifestOwner() uint64 { return (*store.PagedJob)(j).ManifestOwner() }
+
 // streamFiles merges two already ordered ranges. The parent sees all
 // names, including the original qualified names of the piece files.
 func (j *pagedJob) streamFiles(v *paged.View, visit func(string, contract.FileRef) error) error {
@@ -810,7 +812,7 @@ func (j *pagedJob) streamFiles(v *paged.View, visit func(string, contract.FileRe
 		}
 		return nil
 	}
-	shared := fileCursor{key: paged.Key{Space: paged.Manifest, Owner: j.SpecRef}}
+	shared := fileCursor{key: paged.Key{Space: paged.Manifest, Owner: j.ManifestOwner()}}
 	if err := shared.advance(v); err != nil {
 		return err
 	}
@@ -823,7 +825,7 @@ func (j *pagedJob) streamFiles(v *paged.View, visit func(string, contract.FileRe
 				return err
 			}
 		}
-		if j.Spec.FanOut != nil && j.SpecRef < 1<<63 {
+		if j.Spec.FanOut != nil {
 			for i, p := range j.Spec.FanOut.Pieces {
 				it := fileCursor{key: paged.Key{Space: paged.Manifest, Owner: j.SpecRef, Seq: uint64(i + 1)}}
 				for {
@@ -841,7 +843,7 @@ func (j *pagedJob) streamFiles(v *paged.View, visit func(string, contract.FileRe
 		}
 		return nil
 	}
-	overlay := fileCursor{key: paged.Key{Space: paged.Manifest, Owner: j.SpecRef, Seq: j.PieceNumber}}
+	overlay := fileCursor{key: paged.Key{Space: paged.Manifest, Owner: j.ManifestOwner(), Seq: j.PieceNumber}}
 	if err := overlay.advance(v); err != nil {
 		return err
 	}

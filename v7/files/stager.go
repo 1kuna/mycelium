@@ -742,7 +742,15 @@ func (s *Stager) Entries() []contract.CacheEntry {
 }
 
 // Remove evicts one entry nobody is using.
-func (s *Stager) Remove(_ context.Context, key string) error {
+func (s *Stager) Remove(ctx context.Context, key string) error {
+	return s.removeIdle(ctx, key, nil)
+}
+
+func (s *Stager) RemoveIfUnchanged(ctx context.Context, entry contract.CacheEntry) error {
+	return s.removeIdle(ctx, entry.Key, &entry)
+}
+
+func (s *Stager) removeIdle(ctx context.Context, key string, entry *contract.CacheEntry) error {
 	kind, name, _ := strings.Cut(key, "/")
 	if kind != "files" && kind != "trees" || !validSHA(name) {
 		return errors.New("not a cache entry")
@@ -754,6 +762,18 @@ func (s *Stager) Remove(_ context.Context, key string) error {
 	defer lock.Unlock()
 	if s.inUse(key) {
 		return errors.New("cache entry is in use")
+	}
+	if entry != nil {
+		info, err := os.Stat(filepath.Join(s.root, key))
+		if err != nil {
+			return err
+		}
+		if entry.Volume != s.root || entry.ProtectionKey != "" || entry.InUse || !entry.LastUsed.Equal(info.ModTime()) || !info.IsDir() && entry.Bytes != uint64(info.Size()) {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	if err := os.RemoveAll(filepath.Join(s.root, key)); err != nil {
 		return err

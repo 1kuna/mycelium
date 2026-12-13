@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 
+	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/store"
@@ -43,7 +44,8 @@ type decisionReceipt struct {
 	command.Receipt
 	ID     []byte
 	Result json.RawMessage
-	Round  *roundFence `json:",omitempty"`
+	Demand *contract.DemandVersion `json:",omitempty"`
+	Round  *roundFence             `json:",omitempty"`
 }
 
 const (
@@ -226,6 +228,9 @@ func (x *execution) run(b *paged.Batch, c *paged.Cursor) (bool, error) {
 			return false, paged.ErrBase
 		}
 		c.Phase = 1
+		if err := putJSON(b, demandClock, x.facts.Clock); err != nil {
+			return false, err
+		}
 		if old != want {
 			return false, putJSON(b, readinessKey, want)
 		}
@@ -233,6 +238,13 @@ func (x *execution) run(b *paged.Batch, c *paged.Cursor) (bool, error) {
 	}
 	if c.Phase == receiptBody || c.Phase == receiptJob {
 		envelope := x.receipt
+		if envelope.Round != nil {
+			version, err := demandVersion(b.View(), x.binding.Base.Cluster, x.facts.Clock)
+			if err != nil {
+				return false, err
+			}
+			envelope.Demand = &version
+		}
 		envelope.Result = x.request.result
 		if c.Phase == receiptJob {
 			if err := readJSON(b.View(), progressKey, &envelope.Result); err != nil {
@@ -284,6 +296,13 @@ func (x *execution) run(b *paged.Batch, c *paged.Cursor) (bool, error) {
 	}
 	if c.Phase == receiptProject || c.Phase == receiptJob {
 		return false, nil
+	}
+	if x.receipt.Round != nil {
+		version, err := demandVersion(b.View(), x.binding.Base.Cluster, x.facts.Clock)
+		if err != nil {
+			return false, err
+		}
+		x.receipt.Demand = &version
 	}
 	if x.largeReceipt() {
 		c.Phase = receiptBody

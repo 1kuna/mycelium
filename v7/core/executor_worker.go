@@ -228,7 +228,6 @@ const (
 	custodyPeers
 	custodyFleet
 	custodyDeletions
-	custodyInputs
 	custodyPreparation
 	custodyExtensions
 	custodyDecide
@@ -247,7 +246,6 @@ const (
 type custodyProgress struct {
 	After                    paged.Key
 	Deletion, Preparation    uint64
-	Range, InputPage         uint64
 	Inputs, Outputs, Page    uint64
 	Output, Kept, Checkpoint uint64
 	Offset                   uint32
@@ -262,19 +260,11 @@ type custodyStep struct {
 	output         bytes.Buffer
 	advertisements map[contract.AttemptRef]*launchBasis
 	retained       map[contract.AttemptRef]store.PagedAttempt
-	inputs         []custodyInputKeys
-}
-
-type custodyInputKeys struct {
-	ID, Class string
-	State     contract.JobState
-	Keys      []string
 }
 
 type custodyInputRow struct {
 	Extension       *store.RegisteredExtension `json:",omitempty"`
 	Preparation     *pagedJob                  `json:",omitempty"`
-	Inputs          *custodyInputKeys          `json:",omitempty"`
 	Peer            *custodyPeer               `json:",omitempty"`
 	Retained        *store.PagedAttempt        `json:",omitempty"`
 	CheckpointBytes uint64                     `json:",omitempty"`
@@ -333,8 +323,6 @@ func (a *adminCommand) custody(v *paged.View, t *store.PagedTx, c *paged.Cursor,
 		err = s.scanFleet()
 	case custodyDeletions:
 		err = s.scanDeletions()
-	case custodyInputs:
-		err = s.scanInputs()
 	case custodyPreparation:
 		err = s.scanPreparation()
 	case custodyExtensions:
@@ -637,77 +625,6 @@ func (s *custodyStep) scanDeletions() error {
 		return s.addInput(custodyInputRow{Retained: &a})
 	}
 	s.c.Phase = custodyPreparation
-	if s.req.op == command.Checkin {
-		s.c.Phase = custodyInputs
-	}
-	return nil
-}
-
-// Retention covers queued work and other machines' grants as well as
-// this round's attempts. Walk the same indexed ranges that authorize a
-// launch. A checkpoint and its marker are private resume data.
-func (s *custodyStep) scanInputs() error {
-	next, key, err := store.NextLiveJob(s.v, s.custodyProgress.After)
-	if err == io.EOF {
-		s.custodyProgress.After = paged.Key{}
-		s.c.Phase = custodyPreparation
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	var j pagedJob
-	if key.Space != 0 {
-		if err := readJSON(s.v, key, &j); err != nil {
-			return err
-		}
-	}
-	ranges := launchKeys(j)
-	for needsInputs(j.State) && s.Range < launch.Checkpoint {
-		k := ranges[s.Range]
-		if k.Space == 0 {
-			s.Range++
-			continue
-		}
-		var r store.LaunchRange
-		if err := readJSON(s.v, store.LaunchRangeKey(k), &r); err != nil && !errors.Is(err, paged.ErrMissing) {
-			return err
-		}
-		shared := s.Range == launch.Shared && j.PieceNumber != 0
-		files := r.Inputs
-		if s.InputPage < r.InputPages {
-			s.InputPage++
-			if err := readJSON(s.v, store.InputPageKey(k, s.InputPage), &files); err != nil {
-				return err
-			}
-		} else {
-			s.Range++
-			s.InputPage = 0
-		}
-		input := custodyInputKeys{ID: j.ID, Class: j.Spec.Class, State: j.State}
-		for _, f := range files {
-			if shared {
-				shadowed, err := shadowedInput(s.v, j.SpecRef, j.PieceNumber, f.Ordinal)
-				if err != nil {
-					return err
-				}
-				if shadowed {
-					continue
-				}
-			}
-			input.Keys = append(input.Keys, f.Key)
-		}
-		if len(input.Keys) > 0 {
-			slices.Sort(input.Keys)
-			input.Keys = slices.Compact(input.Keys)
-			return s.addInput(custodyInputRow{Inputs: &input})
-		}
-		if s.InputPage != 0 {
-			return nil
-		}
-	}
-	s.Range = 0
-	s.custodyProgress.After = next
 	return nil
 }
 
@@ -820,10 +737,6 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 			}
 			continue
 		}
-		if row.Inputs != nil {
-			s.inputs = append(s.inputs, *row.Inputs)
-			continue
-		}
 		if peer := row.Peer; peer != nil {
 			q.machines[peer.Record.ID] = &machine{rec: peer.Record, sample: peer.Sample, lastSeen: peer.LastSeen, period: peer.Period, lost: peer.Lost}
 			continue
@@ -932,21 +845,7 @@ func (s *custodyStep) decide() error {
 			return command.ErrFormat
 		}
 		arrived := time.Unix(0, s.f.Arrival).UTC()
-		// Join cache-only rows after reconciliation. An engaged job may
-		// have left the live set during this very round. The shared
-		// publisher owns filtering, deduplication and class priority.
-		for _, input := range s.inputs {
-			j := q.jobs[input.ID]
-			if j == nil {
-				if _, engaged := jobs[input.ID]; engaged {
-					continue
-				}
-				j = &store.Job{ID: input.ID, State: input.State, Spec: contract.Spec{Class: input.Class}}
-				q.jobs[j.ID] = j
-			}
-			j.PagedInputKeys = append(j.PagedInputKeys, input.Keys...)
-		}
-		q.publishCheckin(report, arrived, changed, &reply)
+		q.publishContact(report, arrived, changed, &reply)
 		m = q.machines[s.machine]
 		sample := placementSample{Term: s.f.Term, Report: small, LastSeen: arrived, Gaps: m.gaps, Period: m.period, Preparing: m.preparing, BuildRAM: m.buildRAM, ReplanRAM: m.replanRAM}
 		if err := putJSON(s.tx.Batch(), workerKey(workerSample, s.machine), sample); err != nil {
@@ -1296,6 +1195,7 @@ func (r decisionReceipt) checkinReply(v *paged.View, binding contract.CheckinBin
 		}
 	}
 	reply.Binding = &binding
+	reply.Demand = r.Demand
 	if !reply.FitsControl() {
 		return contract.CheckinReply{}, command.ErrLimit
 	}
@@ -1307,10 +1207,11 @@ func (r decisionReceipt) checkinReply(v *paged.View, binding contract.CheckinBin
 func budgetReply(b *paged.Batch, c contract.Checkin, r *contract.CheckinReply) error {
 	bound := *r
 	bound.Binding = &contract.CheckinBinding{Cluster: strings.Repeat("f", 64), Term: ^uint64(0), Machine: c.Machine, Ledger: c.Ledger, Session: c.Session, Round: c.Round, Replayed: true}
+	bound.Demand = &contract.DemandVersion{Root: strings.Repeat("f", 64), Next: -1 << 63}
 	if bound.FitsControl() {
 		return nil
 	}
-	details := contract.WorkerDetails{Machine: c.Machine, Session: c.Session, Ledger: c.Ledger, Needed: r.Needed, DiskNeed: r.DiskNeed, Tools: r.Tools, Recipe: r.Recipe}
+	details := contract.WorkerDetails{Machine: c.Machine, Session: c.Session, Ledger: c.Ledger, DiskNeed: r.DiskNeed, Tools: r.Tools, Recipe: r.Recipe}
 	data, err := json.Marshal(details)
 	if err != nil {
 		return err
@@ -1319,7 +1220,7 @@ func budgetReply(b *paged.Batch, c contract.Checkin, r *contract.CheckinReply) e
 		return command.ErrLimit
 	}
 	version := contract.VersionOf(data)
-	bound.Needed, bound.DiskNeed, bound.Tools, bound.Recipe = nil, nil, nil, nil
+	bound.DiskNeed, bound.Tools, bound.Recipe = nil, nil, nil
 	bound.Details = &version
 	if !bound.FitsControl() {
 		return command.ErrLimit
@@ -1329,6 +1230,7 @@ func budgetReply(b *paged.Batch, c contract.Checkin, r *contract.CheckinReply) e
 		return err
 	}
 	bound.Binding = nil
+	bound.Demand = nil
 	*r = bound
 	return nil
 }
@@ -1442,15 +1344,13 @@ type launchBasis struct {
 func launchKeys(j pagedJob) [launch.RangeCount]paged.Key {
 	var keys [launch.RangeCount]paged.Key
 	if j.SpecRef != 0 {
-		keys[launch.Shared] = paged.Key{Space: paged.Manifest, Owner: j.SpecRef}
+		keys[launch.Shared] = paged.Key{Space: paged.Manifest, Owner: j.ManifestOwner()}
 		if j.PieceNumber != 0 {
-			keys[launch.Overlay] = paged.Key{Space: paged.Manifest, Owner: j.SpecRef, Seq: j.PieceNumber}
+			keys[launch.Overlay] = paged.Key{Space: paged.Manifest, Owner: j.ManifestOwner(), Seq: j.PieceNumber}
 		}
 	}
 	if j.DependencyRef != 0 {
 		keys[launch.Dependency] = paged.Key{Space: paged.Dependency, Owner: j.DependencyRef}
-	} else if j.Dependency != nil && j.SpecRef >= 1<<63 {
-		keys[launch.Dependency] = paged.Key{Space: paged.Manifest, Owner: j.SpecRef, Seq: 2}
 	}
 	if j.CheckpointRef != 0 && j.Checkpoint != nil {
 		keys[launch.Checkpoint] = paged.Key{Space: paged.Checkpoint, Owner: j.CheckpointRef}

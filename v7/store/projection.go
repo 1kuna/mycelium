@@ -127,6 +127,9 @@ func (seed *DB) ConvertSeed(ctx context.Context, dst *paged.Store) error {
 			if err != nil {
 				return err
 			}
+			if err := seedProtection(t, b); err != nil {
+				return err
+			}
 			actual, err := PagedDigest(b.View())
 			if err != nil {
 				return err

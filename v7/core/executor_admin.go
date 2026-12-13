@@ -610,7 +610,11 @@ func (a *adminCommand) register(v *paged.View, t *store.PagedTx, c *paged.Cursor
 		}
 		return false, writeRow(t, store.Files, ref.SHA256, store.File{FileRef: ref, Seen: at}, f.Clock)
 	}
-	return a.write(t, c, store.Extensions, store.RegisteredExtension{Extension: x, RegistrationOrder: f.Sequence + 1})
+	done, err := a.write(t, c, store.Extensions, store.RegisteredExtension{Extension: x, RegistrationOrder: f.Sequence + 1})
+	if done && err == nil {
+		err = store.IndexRegistration(t.Batch(), x.Name, x.Digest, f.Sequence+1)
+	}
+	return done, err
 }
 
 // The event identifies the exact obligation and registration observed

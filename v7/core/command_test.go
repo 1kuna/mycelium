@@ -318,6 +318,10 @@ variants:
 func testExecutor(t *testing.T, dir string, upgrade bool) *executor {
 	t.Helper()
 	limits := paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 256 << 20, Lifetime: time.Minute}
+	return executorWithLimits(t, dir, upgrade, limits)
+}
+func executorWithLimits(t *testing.T, dir string, upgrade bool, limits paged.Limits) *executor {
+	t.Helper()
 	s, err := paged.Open(dir, [16]byte{1}, limits)
 	if err != nil {
 		t.Fatal(err)
@@ -715,6 +719,9 @@ func runAdminHistory(t *testing.T, dir string, upgrade bool) {
 }
 
 func migrateCommands(t *testing.T, source *env) (*executor, *store.Journal, *store.DB) {
+	return migrateInto(t, source, testExecutor(t, t.TempDir(), false))
+}
+func migrateInto(t *testing.T, source *env, replica *executor) (*executor, *store.Journal, *store.DB) {
 	t.Helper()
 	ctx := t.Context()
 	j, err := source.q.db.StartJournal()
@@ -732,7 +739,6 @@ func migrateCommands(t *testing.T, source *env) (*executor, *store.Journal, *sto
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { seed.Close() })
-	replica := testExecutor(t, t.TempDir(), false)
 	if err := seed.ConvertSeed(ctx, replica.data); err != nil {
 		t.Fatal(err)
 	}
@@ -1464,6 +1470,17 @@ func TestCommandJobResolution(t *testing.T) {
 			return nil
 		}); err != nil {
 			t.Fatal(err)
+		}
+		// The next round uses the same term bootstrap as jobCommand.
+		choices := testChoices(replica)
+		choices.Arrival = choices.Clock
+		receipt, _ = jobCommandAt(t, replica, command.Request{Op: command.Checkin}, workerRound(1), choices)
+		got := readWorkerDemand(t, replica, contract.CheckinReply{Demand: receipt.Demand})
+		e.q.mu.Lock()
+		want := e.q.neededKeys(true)
+		e.q.mu.Unlock()
+		if !maps.Equal(got, want) {
+			t.Fatal("dependency demand differs")
 		}
 	})
 	ctx := t.Context()
@@ -2632,7 +2649,8 @@ func TestCommandDifferential(t *testing.T) {
 			s.SubmissionKey = "split"
 			s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
 			s.Files = contract.FileManifest{"same": ref(1), "other": ref(2), piecePrefix + "a/same": ref(3), piecePrefix + "b/same": ref(4)}
-			e.blobs.add(refs(s.Files)...)
+			s.SharedInputs = map[string]contract.SharedInput{"uploaded": {SHA256: ref(5).SHA256, SizeBytes: ref(5).SizeBytes}}
+			e.blobs.add(refs(stored(s))...)
 			if migrated {
 				return cancelTrial(e, e.submit(s).FanOut.Children[0])
 			}
@@ -3327,6 +3345,7 @@ variants:
 					return err
 				}))
 			}
+			got.Needed = readWorkerDemand(t, r, got)
 			if !maps.Equal(got.Needed, want.Needed) || !slices.Equal(got.ReleaseAcks, want.ReleaseAcks) {
 				t.Errorf("round needed=%v, releases=%v, want %v, %v", got.Needed, got.ReleaseAcks, want.Needed, want.ReleaseAcks)
 			}
@@ -3348,6 +3367,7 @@ variants:
 				want, err := e.q.Checkin(t.Context(), c)
 				must(t, err)
 				got := checkinCommand(t, r, c, 2, 1)
+				got.Needed = readWorkerDemand(t, r, got)
 				if !maps.Equal(got.Needed, want.Needed) || len(got.Needed) != 256 || got.Needed[contract.FileKey(ref(1))] != "" {
 					t.Fatalf("after completion got %d protected inputs, want %d", len(got.Needed), len(want.Needed))
 				}

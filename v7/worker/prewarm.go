@@ -26,13 +26,20 @@ type preparation struct {
 func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	needed := func(key string) bool {
+		if w.cfg.Cluster != "" && reply.Demand != nil {
+			return w.demandNeeded(key)
+		}
+		_, ok := reply.Needed[key]
+		return ok
+	}
 	for key := range w.prepFailures {
-		if _, needed := reply.Needed[key]; !needed {
+		if !needed(key) {
 			delete(w.prepFailures, key)
 		}
 	}
 	if p := w.preparation; p != nil {
-		if _, needed := reply.Needed[p.key]; w.noRetainedData || !needed || reply.Off != "" || reply.Leaving ||
+		if w.noRetainedData || !needed(p.key) || reply.Off != "" || reply.Leaving ||
 			reply.PrepareKey != "" && reply.PrepareKey != p.key {
 			p.cancel(context.Canceled)
 		}

@@ -16,18 +16,61 @@ import (
 // Replace builds a fresh index from a verified seed. Reuse the object
 // store so old pins and interrupted conversion can coexist with staging.
 func (s *Store) Replace(ctx context.Context, base Root, next Position, fn func(*Batch) error) error {
-	return s.stage(ctx, base, next, nil, false, fn)
+	return s.stage(ctx, base, next, nil, false, func(b *Batch) error {
+		if err := b.flushSeed(); err != nil {
+			return err
+		}
+		defer func() {
+			if b.seed != nil {
+				b.seed.Rollback()
+			}
+		}()
+		if err := fn(b); err != nil {
+			return err
+		}
+		if b.err != nil {
+			return b.err
+		}
+		return b.seed.Commit()
+	})
+}
+
+// Seed conversion writes only an unpublished generation. Group small
+// objects into bounded durable transactions instead of syncing every
+// object, page, digest and reference individually.
+func (b *Batch) flushSeed() error {
+	if b.seed != nil {
+		if err := b.seed.Commit(); err != nil {
+			return err
+		}
+	}
+	var err error
+	b.seed, err = b.store.db.BeginTx(b.ctx, nil)
+	b.remaining = StepPages
+	return err
 }
 
 // View is local to the batch and observes its earlier edits.
 func (b *Batch) View() *View {
-	return &View{step: b.step, store: b.store, ctx: b.ctx, gen: generation{id: b.id}}
+	v := &View{step: b.step, store: b.store, ctx: b.ctx, gen: generation{id: b.id}}
+	if b.seed != nil {
+		v.seed = b
+	}
+	return v
 }
 
 // Seek is inclusive, including the minimum signed rowid in an index.
 func (v *View) Seek(key Key) (Record, error) {
 	row := v.sql().QueryRowContext(v.ctx, `SELECT k,attr,object,size,digest FROM facts LEFT JOIN objects ON object=id
 		WHERE gen=? AND k>=? ORDER BY k LIMIT 1`, v.gen.id, key.bytes())
+	r, _, err := scan(row)
+	return r, err
+}
+
+// Predecessor includes equality and never walks the expiry backlog.
+func (v *View) Predecessor(key Key) (Record, error) {
+	row := v.sql().QueryRowContext(v.ctx, `SELECT k,attr,object,size,digest FROM facts LEFT JOIN objects ON object=id
+ WHERE gen=? AND k<=? ORDER BY k DESC LIMIT 1`, v.gen.id, key.bytes())
 	r, _, err := scan(row)
 	return r, err
 }

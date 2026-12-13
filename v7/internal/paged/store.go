@@ -84,6 +84,9 @@ const (
 	RetiredSession // indexed worker session ancestry
 	Checkpoint     // immutable checkpoint files and marker by publication
 	Extension      // recipe files resolved from a shared bundle
+	Demand         // source handles for live jobs, registrations and recent production
+	DemandMember   // live piece to its current retention group
+	Expiry         // end time plus retention, ordered by clock
 )
 
 type Key struct {
@@ -309,11 +312,13 @@ func (s *Store) Current() Root {
 // A batch has one owner. An error, including a failed write that the
 // caller ignores, poisons the entire private generation.
 type Batch struct {
-	step  *stepTx
-	store *Store
-	ctx   context.Context
-	id    int64
-	err   error
+	seed      *sql.Tx
+	remaining int64
+	step      *stepTx
+	store     *Store
+	ctx       context.Context
+	id        int64
+	err       error
 }
 
 func (b *Batch) fail(err error) error {
@@ -473,6 +478,15 @@ func (b *Batch) Put(k Key, attr, size int64, src io.Reader) error {
 	if b.err != nil {
 		return b.err
 	}
+	if b.seed != nil {
+		pages := max(1, (size+PageSize-1)/PageSize)
+		if b.remaining < pages {
+			if err := b.flushSeed(); err != nil {
+				return b.fail(err)
+			}
+		}
+		b.remaining -= pages
+	}
 	if size < 0 || !valid(k, attr) || k.Space == Work && size > PageSize {
 		return b.fail(ErrCorrupt)
 	}
@@ -568,7 +582,7 @@ func (b *Batch) same(id, candidate, size int64) (bool, error) {
 }
 
 func valid(k Key, attr int64) bool {
-	if k.Space < Configuration || k.Space > Extension {
+	if k.Space < Configuration || k.Space > Expiry {
 		return false
 	}
 	if k.Space == Log {

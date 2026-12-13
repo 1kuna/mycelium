@@ -16,6 +16,7 @@ type sweeper struct {
 	pass     sync.Mutex // one pass at a time
 	mu       sync.RWMutex
 	owners   []contract.Evictable
+	guard    contract.EvictionGuard
 	needed   map[string]string // current keys protected by the queue
 	spaceMu  sync.Mutex        // serialize the free-space sample and reservation
 	reserved map[uint64]map[*diskReservation]struct{}
@@ -33,6 +34,12 @@ func (s *sweeper) SetNeeded(needed map[string]string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.needed = needed
+}
+
+func (s *sweeper) SetEvictionGuard(guard contract.EvictionGuard) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.guard = guard
 }
 
 func (s *sweeper) Register(e contract.Evictable) {
@@ -175,7 +182,7 @@ func (s *sweeper) sweep(ctx context.Context, volume string, enough func(free, to
 	s.pass.Lock()
 	defer s.pass.Unlock()
 	s.mu.RLock()
-	owners, needed := s.owners, s.needed
+	owners, needed, guard := s.owners, s.needed, s.guard
 	s.mu.RUnlock()
 	if ok, err := fits(); err != nil || ok {
 		return dev, err
@@ -189,7 +196,7 @@ func (s *sweeper) sweep(ctx context.Context, volume string, enough func(free, to
 	devices := map[string]uint64{}
 	for _, owner := range owners {
 		for _, e := range owner.Entries() {
-			if e.InUse || protectedEntry(needed, e) {
+			if e.InUse || guard == nil && protectedEntry(needed, e) {
 				continue
 			}
 			d, ok := devices[e.Volume]
@@ -219,17 +226,48 @@ func (s *sweeper) sweep(ctx context.Context, volume string, enough func(free, to
 		return a.entry.Key < b.entry.Key
 	})
 	var failed []error
-	for _, c := range all {
+	var permit contract.EvictionPermit
+	for i, c := range all {
 		if err := ctx.Err(); err != nil {
 			return dev, err
 		}
-		s.mu.RLock()
-		held := protectedEntry(s.needed, c.entry)
-		s.mu.RUnlock()
-		if held {
-			continue
+		if guard != nil {
+			if i%contract.DemandBatch == 0 {
+				batch := all[i:min(i+contract.DemandBatch, len(all))]
+				pairs := make([]contract.DemandPair, len(batch))
+				for j, entry := range batch {
+					pairs[j] = contract.DemandPair{Key: entry.entry.Key, ProtectionKey: entry.entry.ProtectionKey}
+				}
+				permit = guard(ctx, pairs)
+			}
+			if permit == nil {
+				continue
+			}
+			err = permit(i%contract.DemandBatch, func() error {
+				// Large content-addressed stores can check the original
+				// identity under their own key lock in a single lookup.
+				if owner, ok := c.owner.(interface {
+					RemoveIfUnchanged(context.Context, contract.CacheEntry) error
+				}); ok {
+					return owner.RemoveIfUnchanged(ctx, c.entry)
+				}
+				for _, now := range c.owner.Entries() {
+					if now == c.entry && !now.InUse {
+						return c.owner.Remove(ctx, now.Key)
+					}
+				}
+				return nil
+			})
+		} else {
+			s.mu.RLock()
+			held := protectedEntry(s.needed, c.entry)
+			s.mu.RUnlock()
+			if held {
+				continue
+			}
+			err = c.owner.Remove(ctx, c.entry.Key)
 		}
-		if err := c.owner.Remove(ctx, c.entry.Key); err != nil {
+		if err != nil {
 			failed = append(failed, err)
 			continue
 		}

@@ -319,7 +319,7 @@ func (s *jobStep) beginRenew(j *pagedJob) error {
 	s.RenewOutput = j.outputOwner()
 	s.RenewCheckpoint = j.CheckpointRef
 	s.PieceNumber = j.PieceNumber
-	s.After = paged.Key{Space: paged.Manifest, Owner: j.SpecRef}
+	s.After = paged.Key{Space: paged.Manifest, Owner: j.ManifestOwner()}
 	return nil
 }
 

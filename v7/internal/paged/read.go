@@ -62,6 +62,7 @@ func (s *Store) release(p pool, n int64) {
 // View is valid only inside its Read callback, on one goroutine. A slow
 // reader holds one pin and no open SQLite cursor between page fetches.
 type View struct {
+	seed    *Batch
 	step    *stepTx
 	store   *Store
 	ctx     context.Context
@@ -74,6 +75,12 @@ func (v *View) Root() Root { return v.gen.Root }
 func (s *Store) Read(ctx context.Context, fn func(*View) error) error {
 	return s.read(ctx, true, fn)
 }
+
+// ReadControl keeps short decision reads admissible while bulk slots are full.
+func (s *Store) ReadControl(ctx context.Context, fn func(*View) error) error {
+	return s.read(ctx, false, fn)
+}
+func (v *View) Context() context.Context { return v.ctx }
 
 func (s *Store) read(ctx context.Context, bulk bool, fn func(*View) error) error {
 	if !s.reserve(response, streamBytes, bulk) {

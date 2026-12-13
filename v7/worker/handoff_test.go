@@ -1450,7 +1450,7 @@ func TestReplicatedBulkyEvidence(t *testing.T) {
 			t.Fatal("restart lost the pending evidence version")
 		}
 		api.edit = nil
-		details := contract.WorkerDetails{Machine: h.w.cfg.Node.Host, Session: h.w.session, Ledger: h.w.ledger, Needed: map[string]string{"key": strings.Repeat("v", 80000)}}
+		details := contract.WorkerDetails{Machine: h.w.cfg.Node.Host, Session: h.w.session, Ledger: h.w.ledger, DiskNeed: map[string]uint64{strings.Repeat("v", 80000): 1}}
 		data, err := json.Marshal(details)
 		if err != nil {
 			t.Fatal(err)
@@ -1464,12 +1464,12 @@ func TestReplicatedBulkyEvidence(t *testing.T) {
 		h.api.push(reply, reply)
 		h.cycle()
 		synctest.Wait()
-		if h.w.needed["key"] != "" {
+		if len(h.w.diskNeed) != 0 {
 			t.Fatal("used details on the downloading round")
 		}
 		h.cycle()
-		if h.w.needed["key"] != details.Needed["key"] {
-			t.Fatal("lost verified cache policy")
+		if h.w.diskNeed[strings.Repeat("v", 80000)] != 1 {
+			t.Fatal("lost verified volume request")
 		}
 	})
 }

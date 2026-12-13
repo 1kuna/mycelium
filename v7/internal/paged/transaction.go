@@ -63,6 +63,9 @@ type statements interface {
 }
 
 func (b *Batch) sql() statements {
+	if b.seed != nil {
+		return b.seed
+	}
 	if b.step != nil {
 		return b.step
 	}
@@ -70,6 +73,9 @@ func (b *Batch) sql() statements {
 }
 
 func (v *View) sql() statements {
+	if v.seed != nil {
+		return v.seed.sql()
+	}
 	if v.step != nil {
 		return v.step
 	}
@@ -242,21 +248,31 @@ func (s *Store) InputStep(ctx context.Context, base Root, fn func(*View) error) 
 		if v.Root() != base {
 			return ErrBase
 		}
-		tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		v.step = newStep(tx)
-		defer s.recordStep(v.step)
-		if err := fn(v); err != nil {
-			return err
-		}
-		if v.step.operations < 0 {
-			return ErrBusy
-		}
-		return nil
+		return v.ReadStep(fn)
 	})
+}
+
+// ReadStep applies the executor's read budget to one reduction step.
+// Copy the handle so the enclosing pin survives the read transaction
+// and concurrent publications cannot change its generation.
+func (v View) ReadStep(fn func(*View) error) error {
+	if v.step != nil || v.seed != nil {
+		return ErrBase
+	}
+	tx, err := v.store.db.BeginTx(v.ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	v.step = newStep(tx)
+	defer v.store.recordStep(v.step)
+	if err := fn(&v); err != nil {
+		return err
+	}
+	if v.step.operations < 0 {
+		return ErrBusy
+	}
+	return nil
 }
 
 // Step persists exactly one continuation with all its edits. A nonzero

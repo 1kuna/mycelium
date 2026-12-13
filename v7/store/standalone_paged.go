@@ -6,9 +6,11 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -588,6 +590,9 @@ func (t *PagedTx) StageJob(j *PagedJob) (int64, error) {
 }
 
 func (t *PagedTx) PutAttempt(a *PagedAttempt) error {
+	if err := t.productionUse(a); err != nil {
+		return err
+	}
 	raw, err := encodeControl(a)
 	if err != nil {
 		return err
@@ -647,6 +652,9 @@ func (j *PagedJob) projectLabels(b *paged.Batch, owner uint64) error {
 }
 
 func (t *PagedTx) PutJob(j *PagedJob) error {
+	if err := indexDemandJob(t.b, j); err != nil {
+		return err
+	}
 	if len(j.Notify) > ProjectInlineLimit || len(j.Spec.Project) > ProjectInlineLimit {
 		return paged.ErrBase
 	}
@@ -709,6 +717,7 @@ type ManifestFile struct {
 // human-readable diagnostic. A transition records when it supersedes text
 // from that version, including a deliberate clear on resume.
 type PagedJob struct {
+	ManifestRef uint64 `json:"manifest_ref,omitempty"`
 	Job
 	OutputRef          uint64     `json:"output_ref,omitempty"`
 	CheckpointRef      uint64     `json:"checkpoint_ref,omitempty"`
@@ -770,6 +779,11 @@ func (j *PagedJob) Restore(source Job) {
 func ControlSpec(spec contract.Spec) contract.Spec {
 	out := contract.Spec{Project: spec.Project, SubmissionKey: spec.SubmissionKey,
 		Class: spec.Class, StartBy: spec.StartBy, Resumable: spec.Resumable}
+	// Only a SHA-256 identity can name a registration. Preserve arbitrary
+	// historical text on the immutable row, outside the control page.
+	if len(spec.ExtensionDigest) <= sha256.Size*2 {
+		out.ExtensionDigest = spec.ExtensionDigest
+	}
 	if d, err := time.ParseDuration(spec.StartWindow); err == nil {
 		out.StartWindow = d.String()
 	}
@@ -1059,11 +1073,24 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 		}
 		return b.Put(k, 0, int64(len(data)), bytes.NewReader(data))
 	}
+	var pieces map[string]uint64
+	if table == Jobs {
+		var err error
+		pieces, err = seedFamily(ctx, tx, &j)
+		if err != nil {
+			return err
+		}
+	}
 	files := func(space paged.Space, seq uint64) error {
-		return readEntries(d, func(name string, n uint64) error {
+		if space == paged.Manifest && j.ManifestRef != 0 {
+			return skipJSON(d)
+		}
+		ranges := map[uint64]*LaunchRange{}
+		var overlays []seedOverlay
+		err := readEntries(d, func(name string, n uint64) error {
 			k := paged.Key{Space: space, Owner: key.Seq, Seq: seq, Ordinal: n}
 			var ref contract.FileRef
-			if space == paged.Manifest && seq == 3 {
+			if space == paged.Manifest && seq == 257 {
 				var err error
 				ref, err = readArchive(d)
 				if err != nil || ref.SHA256 == "" {
@@ -1072,20 +1099,42 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 			} else if err := d.Decode(&ref); err != nil {
 				return err
 			}
-			if space == paged.Checkpoint {
-				return PutCheckpointFile(b, key.Seq, n, name, ref)
-			}
+
 			if space == paged.Output {
 				return PutOutput(b, key.Seq, n, name, ref)
 			}
 			file := ManifestFile{Name: name, Ref: ref}
-			if space == paged.Manifest && (seq == 0 || seq == 2) {
-				if err := ExtendLaunchRange(b, k, file, 0); err != nil {
+			if space == paged.Manifest && seq == 0 && len(pieces) != 0 && strings.HasPrefix(name, ".myce-pieces/") {
+				piece, dest, _ := strings.Cut(strings.TrimPrefix(name, ".myce-pieces/"), "/")
+				k.Seq = pieces[piece]
+				if k.Seq == 0 {
+					return paged.ErrCorrupt
+				}
+				file.Name = dest
+				overlays = append(overlays, seedOverlay{k, dest})
+			}
+			if space == paged.Checkpoint || space == paged.Dependency || space == paged.Manifest && seq == 0 {
+				if ranges[k.Seq] == nil {
+					ranges[k.Seq] = new(LaunchRange)
+				}
+				if err := ranges[k.Seq].add(b, k, file, 0); err != nil {
 					return err
 				}
 			}
 			return write(k, file)
 		})
+		if err != nil {
+			return err
+		}
+		if err := seedShadows(b, key.Seq, overlays, ranges); err != nil {
+			return err
+		}
+		for _, group := range slices.Sorted(maps.Keys(ranges)) {
+			if err := write(LaunchRangeKey(paged.Key{Space: space, Owner: key.Seq, Seq: group}), ranges[group]); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	var fileFields [][2]int64
 	var project func(string, any) error
@@ -1125,12 +1174,32 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 				_, err := d.Token()
 				return err
 			case "spec.files", "dependency.files":
-				group := uint64(0)
+				space := paged.Manifest
 				if section == "dependency" {
-					group = 2
+					space = paged.Dependency
+					j.DependencyRef = key.Seq
+					if j.ManifestRef != 0 {
+						// Fan-out inherits the resolved dictionary. Preserve independent
+						// resolutions if an older seed has different file bindings.
+						var same bool
+						err := tx.QueryRowContext(ctx, `SELECT json_extract(child.data,'$.dependency.files')
+                            IS json_extract(parent.data,'$.dependency.files')
+                            FROM jobs child,jobs parent WHERE child.rowid=? AND parent.rowid=?`,
+							int64(key.Seq^signBit), int64(j.ManifestRef^signBit)).Scan(&same)
+						if err != nil {
+							return err
+						}
+						if same {
+							j.DependencyRef = j.ManifestRef
+						}
+					}
 				}
 				start := d.InputOffset()
-				if err := files(paged.Manifest, group); err != nil {
+				if space == paged.Dependency && j.DependencyRef != key.Seq {
+					if err := skipJSON(d); err != nil {
+						return err
+					}
+				} else if err := files(space, 0); err != nil {
 					return err
 				}
 				fileFields = append(fileFields, [2]int64{start, d.InputOffset()})
@@ -1143,7 +1212,7 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 				fileFields = append(fileFields, [2]int64{start, d.InputOffset()})
 				return nil
 			case "spec.shared_inputs":
-				return files(paged.Manifest, 3)
+				return files(paged.Manifest, 257)
 			case "checkpoint.marker":
 				var marker contract.FileRef
 				if err := d.Decode(&marker); err != nil {
@@ -1238,7 +1307,7 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 				"jobs.planned_stops", "jobs.last_planned_stop", "jobs.pause_revision", "jobs.start_by", "jobs.paused_at", "jobs.start_wait",
 				"jobs.last_ram_retry", "jobs.finished_at", "jobs.cancelled_at", "jobs.cancel_acked_at", "jobs.exit_code",
 				"jobs.parent", "jobs.piece", "jobs.children", "jobs.pieces_ran",
-				"spec.project", "spec.submission_key", "spec.class", "spec.resumable", "spec.start_by", "spec.start_window",
+				"spec.extension_digest", "spec.project", "spec.submission_key", "spec.class", "spec.resumable", "spec.start_by", "spec.start_window",
 				"piece.key", "after.job", "after.piece", "pause.until", "pause.parent", "dependency.state", "dependency.job", "dependency.piece", "dependency.execution",
 				"checkpoint.attempt", "checkpoint.save_seconds",
 				"attempts.ref", "attempts.unsent",
@@ -1299,6 +1368,11 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 		}
 		j.Spec = ControlSpec(j.Spec)
 		if err := j.projectLabels(b, key.Seq); err != nil {
+			return err
+		}
+	}
+	if table == Jobs {
+		if err := indexDemandJob(b, &j); err != nil {
 			return err
 		}
 	}
@@ -1414,15 +1488,16 @@ func LaunchRangeKey(files paged.Key) paged.Key {
 type LaunchRange struct {
 	launch.Range
 	FileBytes, Shadowed uint64
+	InputFilters        []byte       `json:",omitempty"`
 	InputPages          uint64       `json:",omitempty"`
 	Inputs              []CacheInput `json:",omitempty"`
 }
 
 // The same immutable range owns launch bytes and cache references.
-// Ordinals keep overlays exact without putting paths into a heartbeat.
+// Hashes of destination names keep overlays exact without carrying paths.
 type CacheInput struct {
-	Ordinal uint64
-	Key     string
+	Name string
+	Key  string
 }
 
 func InputPageKey(files paged.Key, page uint64) paged.Key {
@@ -1443,6 +1518,18 @@ func ExtendLaunchRange(b *paged.Batch, key paged.Key, file ManifestFile, shadowe
 	} else if err := json.Unmarshal(raw.Bytes(), &r); err != nil {
 		return err
 	}
+	if err := r.add(b, key, file, shadowed); err != nil {
+		return err
+	}
+	data, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	return b.Put(index, 0, int64(len(data)), bytes.NewReader(data))
+}
+
+func (r *LaunchRange) add(b *paged.Batch, key paged.Key, file ManifestFile, shadowed int64) error {
+	v := b.View()
 	size, digest := int64(len(file.Name)), sha256.Sum256([]byte(file.Name))
 	if file.NameRef != nil {
 		rec, err := v.Seek(*file.NameRef)
@@ -1457,22 +1544,52 @@ func ExtendLaunchRange(b *paged.Batch, key paged.Key, file ManifestFile, shadowe
 		return err
 	}
 	if key.Space != paged.Checkpoint {
-		r.Inputs = append(r.Inputs, CacheInput{key.Ordinal, contract.FileKey(file.Ref)})
+		r.Inputs = append(r.Inputs, CacheInput{hex.EncodeToString(digest[:]), contract.FileKey(file.Ref)})
 		if len(r.Inputs) == 128 {
 			raw, err := json.Marshal(r.Inputs)
 			if err != nil {
 				return err
 			}
 			r.InputPages++
+			// A fixed-size filter can rule a page out. A hit always requires an
+			// exact key comparison in the reducer.
+			var filter [256]byte
+			for _, input := range r.Inputs {
+				inputBits(filter[:], input.Key, true)
+			}
+			r.InputFilters = append(r.InputFilters, filter[:]...)
 			if err := b.Put(InputPageKey(key, r.InputPages), 0, int64(len(raw)), bytes.NewReader(raw)); err != nil {
 				return err
 			}
 			r.Inputs = nil
 		}
 	}
-	data, err := json.Marshal(r)
-	if err != nil {
-		return err
+	return nil
+}
+
+func inputBits(filter []byte, key string, insert bool) bool {
+	h := sha256.Sum256([]byte(key))
+	for i := 0; i < 8; i += 2 {
+		n := binary.BigEndian.Uint16(h[i:]) % 2048
+		mask := byte(1 << (n % 8))
+		if insert {
+			filter[n/8] |= mask
+		} else if filter[n/8]&mask == 0 {
+			return false
+		}
 	}
-	return b.Put(index, 0, int64(len(data)), bytes.NewReader(data))
+	return true
+}
+
+func (r *LaunchRange) MayContain(page uint64, keys map[string]bool) bool {
+	if page == 0 || page > uint64(len(r.InputFilters)/256) {
+		return true
+	}
+	filter := r.InputFilters[(page-1)*256 : page*256]
+	for key := range keys {
+		if inputBits(filter, key, false) {
+			return true
+		}
+	}
+	return false
 }

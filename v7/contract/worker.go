@@ -36,6 +36,7 @@ const (
 
 // Checkin is POST /api/workers/checkin, sent every Period and on any change.
 type Checkin struct {
+	Demand       *DemandProof      `json:"demand,omitempty"`
 	BuildTimes   []BuildTime       `json:"build_times,omitempty"`
 	Progress     []AttemptProgress `json:"progress,omitempty"`
 	Evidence     *WorkerVersion    `json:"evidence,omitempty"`
@@ -329,6 +330,7 @@ type CheckinBinding struct {
 
 // CheckinReply carries directives. Directives are idempotent by Ref.
 type CheckinReply struct {
+	Demand         *DemandVersion  `json:"demand,omitempty"`
 	Details        *WorkerVersion  `json:"details,omitempty"`
 	Offers         []LaunchVersion `json:"offers,omitempty"`
 	Seal           *TerminalSeal   `json:"seal,omitempty"`
@@ -360,7 +362,6 @@ type WorkerDetails struct {
 	Machine  string             `json:"machine"`
 	Session  string             `json:"session"`
 	Ledger   string             `json:"ledger"`
-	Needed   map[string]string  `json:"needed,omitempty"`
 	DiskNeed map[string]uint64  `json:"disk_need,omitempty"`
 	Tools    []string           `json:"tools,omitempty"`
 	Recipe   *EnvironmentRecipe `json:"recipe,omitempty"`

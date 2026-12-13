@@ -102,6 +102,7 @@ func (w *worker) acceptSeal(seal contract.TerminalSeal) error {
 	if w.rounds.seal != nil || w.rounds.pending == nil || !seal.Valid(w.cfg.SealKey, w.cfg.Cluster, w.rounds.highest) {
 		return errors.New("worker: invalid terminal seal")
 	}
+	w.invalidateDemand()
 	w.rounds.highest, w.rounds.seal, w.rounds.switching = seal.Term, &seal, true
 	return w.persistSwitch()
 }
@@ -170,6 +171,7 @@ func (w *worker) nextCheckin(ctx context.Context) (contract.Checkin, error) {
 		c.Staged = w.stagedVersions()
 	}
 	c.Round = w.rounds.number + 1
+	c.Demand = w.demandProof()
 	// Freeze nested sample and attempt data for a byte-identical retry.
 	data, err := w.freezeInventory(&c)
 	if err != nil {
@@ -267,6 +269,9 @@ func (w *worker) confirmRound(c contract.Checkin, reply contract.CheckinReply) e
 		b.Session != c.Session || b.Round != c.Round || b.Term == 0 || b.Term < w.rounds.highest || !reply.CustodyProofs {
 		return errors.New("worker: invalid replicated check-in reply")
 	}
+	if b.Term != w.rounds.highest {
+		w.invalidateDemand()
+	}
 	w.rounds.highest = b.Term
 	if !w.ledgerComplete() {
 		w.setLaunchReady(false)
@@ -304,7 +309,7 @@ func (w *worker) resolveDetails(reply *contract.CheckinReply) bool {
 		if d.Machine != w.cfg.Node.Host || d.Session != w.session || d.Ledger != w.ledger {
 			return false
 		}
-		reply.Needed, reply.DiskNeed, reply.Tools, reply.Recipe = d.Needed, d.DiskNeed, d.Tools, d.Recipe
+		reply.DiskNeed, reply.Tools, reply.Recipe = d.DiskNeed, d.Tools, d.Recipe
 		return true
 	}
 	if r.fetching == nil {

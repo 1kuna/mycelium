@@ -688,8 +688,11 @@ changes atomically with each affecting write, including reconciliation
 in a check-in. Reference immutable manifests and compiled variants by
 their logical keys. Group identical shared ranges with live contributor
 counts per class. Keep piece and dependency overlays by reference. During
-reduction subtract overrides by name and class so a replaced file
-counts only for pieces still using it. Custody updates handles and
+reduction subtract overrides by name and class from each piece's claims.
+The live parent independently protects its entire original manifest.
+Standalone check-in retains even a file replaced by every piece and a
+completed piece's override, so subtracting either from the parent would
+break parity. Custody updates handles and
 counts without walking manifests or other jobs. Heartbeats and
 unrelated writes leave the demand version stable.
 
@@ -706,7 +709,9 @@ columns per nonempty cache key, ordered by key bytes.
   machines. Apply piece and resolved dependency overrides before deriving
   file, shared input and model keys. Include environment and image keys
   for every variant and sidecar. Exclude private checkpoint data. Keep
-  the strongest class (production, interactive, deadline, then experiment).
+  the strongest class (production, interactive, deadline, then the remaining
+  classes at equal priority). Keep the lexicographically first label on
+  ties so map iteration order cannot change the worker reply.
 * Worker `Needed` starts with live demand. Protect the latest registrations,
   live jobs' extension digests and digests used in production **strictly
   after** decision time minus seven days. On [native writes](../v7/core/queue.go)
