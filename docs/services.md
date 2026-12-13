@@ -34,8 +34,9 @@ in the queue until capacity opens. In Python use
 `client.submit(job, replicas=N, queue_replicas=True)`. The reply includes
 the parent and all N children. Copies start independently as they fit.
 Production comes first, followed by interactive requests in normal rank
-order, then lower tiers. A replica may displace resumable work and waits
-for non-saving attempts to finish. Each mode needs its own submission key.
+order, then lower tiers. On-demand engines may displace resumable work and lower-tier
+batch attempts that explicitly allow a restart. Legacy sets without a drain
+deadline still require a checkpoint before displacement. Each mode needs its own submission key.
 Cancel the parent to withdraw the whole request.
 
 When a replica needs room from work already running, the queue protects

@@ -206,6 +206,26 @@ func TestReplicaKeepsOpeningDuringPreparation(t *testing.T) {
 	}
 }
 
+func TestInteractiveRestartPermission(t *testing.T) {
+	for _, model := range []bool{false, true} {
+		for _, allowed := range []bool{false, true} {
+			m := node("worker", 8, 64)
+			batch := cpuJob("batch", 8, 4)
+			batch.Preemptible = allowed
+			run(&m, &batch, t0.Add(-time.Hour))
+			request := cpuJob("request", 1, 4)
+			request.Class = "interactive"
+			if model {
+				request.Replica, request.Group, request.ReplicaDrain = true, "model", 30*time.Minute
+			}
+			p := planChecked(t, snapshot([]contract.MachineView{m}, batch, request))
+			if len(p.Stops) != 0 && !allowed || allowed && (len(p.Stops) != 1 || p.Stops[0].Cause != contract.StopPreempt) {
+				t.Fatalf("model=%t preemptible=%t stops=%+v", model, allowed, p.Stops)
+			}
+		}
+	}
+}
+
 func TestReplicaWaitBoundsRestartOnlyBackfill(t *testing.T) {
 	m := node("a", 10, 64)
 	holder := cpuJob("holder", 6, 4)
