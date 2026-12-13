@@ -35,9 +35,7 @@ func (s *Store) Confirm(ctx context.Context, b Binding, want Seal) error {
     base INTEGER NOT NULL,term INTEGER NOT NULL,command BLOB NOT NULL UNIQUE,
     bytes INTEGER NOT NULL,PRIMARY KEY(base,term));
  CREATE TRIGGER IF NOT EXISTS resolve_confirmation AFTER DELETE ON private_work
- BEGIN DELETE FROM confirmations WHERE command=old.command; END;
- CREATE TRIGGER IF NOT EXISTS resolve_covered AFTER UPDATE OF gen ON active
- BEGIN DELETE FROM private_work WHERE base=old.gen; END`); err != nil {
+ BEGIN DELETE FROM confirmations WHERE command=old.command; END`); err != nil {
 		return err
 	}
 	var existing []byte
