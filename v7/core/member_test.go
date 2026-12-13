@@ -91,7 +91,7 @@ func TestMemberFailover(t *testing.T) {
 				cfg.Peers = append(cfg.Peers, shared.Peer{Member: uint64(j + 1), Certificate: other.Leaf, Listen: addresses[i][j], Address: addresses[j][i]})
 			}
 		}
-		m, err := OpenMember(ctx, cfg, data, t.TempDir(), e.blobs, api.Alerts, install.OrderedSetting)
+		m, err := OpenMember(ctx, cfg, data, t.TempDir(), Config{Blobs: e.blobs}, api.Alerts, install.OrderedSetting)
 		must(t, err)
 		t.Cleanup(func() {
 			if err := m.Close(); err != nil {
@@ -115,6 +115,11 @@ func TestMemberFailover(t *testing.T) {
 	}
 	var evidence contract.WorkerVersion
 	var previous uint64
+	var submitted string
+	request := contract.SubmitRequest{Spec: spec("admit")}
+	request.Spec.SubmissionKey = "retry"
+	request.Spec.Files = contract.FileManifest{"input": ref(3)}
+	e.blobs.add(ref(3))
 	completion := contract.AttemptResult{Ref: grant, Machine: "publisher", Session: "session", Success: true, Released: true}
 	for round := uint64(1); round <= 2; round++ {
 		var leader *Member
@@ -129,6 +134,23 @@ func TestMemberFailover(t *testing.T) {
 			}
 		}
 		term := leader.LeaderTerm()
+		if round == 1 {
+			_, err := leader.AddExtension(ctx, demandBundle(1))
+			must(t, err)
+		}
+		ext, err := leader.Extension(ctx, "shared@1")
+		must(t, err)
+		if len(ext.Files) == 0 || len(ext.Variants[0].Environments["one"].Files) == 0 {
+			t.Fatal("lost extension bundle")
+		}
+		admitted, err := leader.Submit(ctx, request)
+		must(t, err)
+		if round == 1 {
+			submitted = admitted.ID
+			e.blobs.expire(ref(3))
+		} else if admitted.ID != submitted {
+			t.Fatal("keyed retry created another job")
+		}
 		if round == 1 {
 			must(t, leader.SetSetting(ctx, "change", []byte("true")))
 			must(t, leader.FileStored(ctx, ref(1)))

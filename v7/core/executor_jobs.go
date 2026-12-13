@@ -764,7 +764,8 @@ func (s *jobStep) see(ref contract.FileRef) error {
 		if err := checkFileFence(s.v, ref.SHA256); err != nil {
 			return err
 		}
-		if s.req.op == command.Complete || s.req.op == command.PublishCheckpoint {
+		switch s.req.op {
+		case command.Complete, command.PublishCheckpoint, command.Submit, command.SubmitNotify, command.Replicas, command.QueueReplicas:
 			token, err := reuseGeneration(s.v, ref.SHA256)
 			if err != nil {
 				return err

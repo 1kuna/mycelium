@@ -108,6 +108,14 @@ func submissionFingerprint(r contract.SubmitRequest, fp string) string {
 }
 
 func (q *Queue) prepareSubmission(ctx context.Context, a *admission) error {
+	err := q.preflightSubmission(ctx, a)
+	if err == nil && a.preflight == nil {
+		a.jobs = prepareJobs(a.spec, a.fp, a.request.NotifyTarget)
+	}
+	return err
+}
+
+func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
 	r, submitted, foldErr, keyErr := a.request, a.submitted, a.foldErr, a.keyErr
 	spec, specErr := prepare(submitted)
 	q.mu.Lock()
@@ -147,9 +155,6 @@ func (q *Queue) prepareSubmission(ctx context.Context, a *admission) error {
 		return preflight
 	}
 	a.spec, a.variants, a.files, a.epoch, a.preflight = spec, variants, files, epoch, preflight
-	if preflight == nil {
-		a.jobs = prepareJobs(spec, a.fp, r.NotifyTarget)
-	}
 	return nil
 }
 

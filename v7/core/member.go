@@ -21,7 +21,7 @@ import (
 type Member struct {
 	*shared.Member
 	exec    *executor
-	blobs   contract.Blobs
+	config  Config
 	clock   contract.Clock
 	cluster string
 	mu      sync.Mutex
@@ -29,7 +29,7 @@ type Member struct {
 	demand  demandReader
 }
 
-func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store, scratch string, blobs contract.Blobs, alerts func(contract.View) []contract.Alert, install orderedInstaller) (*Member, error) {
+func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store, scratch string, config Config, alerts func(contract.View) []contract.Alert, install orderedInstaller) (*Member, error) {
 	if data == nil || alerts == nil || install == nil {
 		return nil, shared.ErrInvalidBootstrap
 	}
@@ -41,7 +41,7 @@ func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store,
 	if err != nil {
 		return nil, err
 	}
-	m := &Member{Member: owner, blobs: blobs, exec: e, clock: cfg.Clock, cluster: cfg.Cluster}
+	m := &Member{Member: owner, config: config, exec: e, clock: cfg.Clock, cluster: cfg.Cluster}
 	m.demand = demandReader{clock: cfg.Clock, data: data, dir: scratch, cluster: cfg.Cluster, barrier: m.transferBarrier}
 	return m, nil
 }
@@ -94,7 +94,13 @@ func (m *Member) request(ctx context.Context, req command.Request, body any, arr
 	if term == 0 {
 		return shared.ErrUnavailable
 	}
-	if body != nil {
+	if submit, ok := body.(contract.SubmitRequest); ok {
+		raw, err := json.Marshal(submit.Spec)
+		if err != nil {
+			return err
+		}
+		req.Body, req.Length = bytes.NewReader(raw), int64(len(raw))
+	} else if body != nil {
 		raw, err := json.Marshal(body)
 		if err != nil {
 			return err
@@ -306,6 +312,8 @@ func (m *Member) verify(ctx context.Context, op command.Op, body any) (uint64, e
 	var files contract.FileManifest
 	var field string
 	switch op {
+	case command.Submit, command.SubmitNotify, command.Replicas, command.QueueReplicas:
+		return m.verifySubmission(ctx, body.(contract.SubmitRequest))
 	case command.Complete:
 		files, field = resultFiles(body.(contract.AttemptResult)), "outputs"
 	case command.PublishCheckpoint:
@@ -321,10 +329,10 @@ func (m *Member) verify(ctx context.Context, op command.Op, body any) (uint64, e
 		if err != nil {
 			return 0, err
 		}
-		if m.blobs == nil {
+		if m.config.Blobs == nil {
 			return 0, errFileAbsent
 		}
-		found, err := m.blobs.Stat(ctx, ref)
+		found, err := m.config.Blobs.Stat(ctx, ref)
 		if err == nil && !found {
 			return 0, errFileAbsent
 		}
@@ -365,7 +373,7 @@ func (m *Member) verify(ctx context.Context, op command.Op, body any) (uint64, e
 	}); err != nil {
 		return 0, err
 	}
-	return seq, statAll(ctx, m.blobs, field, true, files)
+	return seq, statAll(ctx, m.config.Blobs, field, true, files)
 }
 
 func (m *Member) FileStored(ctx context.Context, ref contract.FileRef) error {

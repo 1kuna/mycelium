@@ -205,3 +205,101 @@ func (m *Member) Ledger(ctx context.Context, id string, after, highWater, limit 
 	})
 	return out, err
 }
+
+// Key lookup precedes external checks. A bound retry may arrive after its
+// files have expired. The executor validates the binding again at commit.
+func (m *Member) verifySubmission(ctx context.Context, r contract.SubmitRequest) (uint64, error) {
+	a := foldSubmission(r)
+	var q *Queue
+	var seq uint64
+	err := m.bulkRead(ctx, func(v *paged.View) error {
+		seq = v.Root().Sequence
+		if key := a.submitted.SubmissionKey; key != "" {
+			_, err := store.PagedData(v, store.Submissions, store.SubmissionID(a.submitted.Project, key))
+			if !errors.Is(err, paged.ErrMissing) {
+				return err
+			}
+		}
+		cfg := m.config
+		cfg.Clock = m.clock
+		cfg.Variants = environment.Variants
+		q = queueImage(cfg)
+		if err := readPolicy(v, q); err != nil {
+			return err
+		}
+		if err := readPlanMachines(v, q.machines, v.Root().Term); err != nil {
+			return err
+		}
+		return readExtensions(v, q)
+	})
+	if err != nil || q == nil {
+		return seq, err
+	}
+	if err := q.preflightSubmission(ctx, a); err != nil {
+		return 0, err
+	}
+	return seq, a.preflight
+}
+
+func (m *Member) Submit(ctx context.Context, r contract.SubmitRequest) (contract.Job, error) {
+	req := command.Request{Op: command.Submit}
+	switch {
+	case r.Replicas:
+		req.Op = command.Replicas
+	case r.QueueReplicas:
+		req.Op = command.QueueReplicas
+	case r.NotifyTarget != "":
+		req.Op, req.First = command.SubmitNotify, r.NotifyTarget
+	}
+	return m.jobRequest(ctx, req, r)
+}
+
+func readExtensions(v *paged.View, q *Queue) error {
+	order := map[string]uint64{}
+	return planRows(v, store.Extensions, func(v *paged.View, n int64) error {
+		var row store.RegisteredExtension
+		if err := readJSON(v, store.Column(store.Extensions, n, "data"), &row); err != nil {
+			return err
+		}
+		x := row.Extension
+		environment.RestoreExtensionFiles(&x)
+		q.exts[x.Digest] = x
+		if row.RegistrationOrder >= order[x.Name] {
+			order[x.Name] = row.RegistrationOrder
+			q.latestExt[x.Name] = x.Digest
+		}
+		return nil
+	})
+}
+
+func (m *Member) AddExtension(ctx context.Context, x contract.Extension) (contract.ExtensionRegistration, error) {
+	var out contract.ExtensionRegistration
+	err := m.request(ctx, command.Request{Op: command.AddExtension}, x, 0, false, receiptValue(&out))
+	return out, err
+}
+
+func (m *Member) Extension(ctx context.Context, id string) (out contract.Extension, err error) {
+	err = m.bulkRead(ctx, func(v *paged.View) error {
+		q := queueImage(m.config)
+		if err := readExtensions(v, q); err != nil {
+			return err
+		}
+		var err error
+		out, err = q.extension(id)
+		return err
+	})
+	return out, err
+}
+
+func (m *Member) Extensions(ctx context.Context) (out []contract.Extension, err error) {
+	err = m.bulkRead(ctx, func(v *paged.View) error {
+		q := queueImage(m.config)
+		if err := readExtensions(v, q); err != nil {
+			return err
+		}
+		var err error
+		out, err = q.Extensions(ctx)
+		return err
+	})
+	return out, err
+}
