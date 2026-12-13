@@ -11,12 +11,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"mycelium/v7/contract"
 	manifest "mycelium/v7/internal/launch"
@@ -305,6 +308,111 @@ func gitBlob(data string) string {
 	h := sha1.New()
 	fmt.Fprintf(h, "blob %d\x00%s", len(data), data)
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+type pacedHub struct {
+	interval     time.Duration
+	chunk, count int
+}
+
+func (p pacedHub) RoundTrip(req *http.Request) (*http.Response, error) {
+	reader, writer := io.Pipe()
+	go func() {
+		defer writer.Close()
+		chunk := make([]byte, p.chunk)
+		for range p.count {
+			select {
+			case <-req.Context().Done():
+				writer.CloseWithError(context.Cause(req.Context()))
+				return
+			case <-time.After(p.interval):
+				if _, err := writer.Write(chunk); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	return &http.Response{StatusCode: http.StatusOK, Body: reader}, nil
+}
+
+func TestSnapshotProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		stream    pacedHub
+		wantBytes int64
+		wantTime  time.Duration
+		wantErr   error
+	}{
+		{"trickle", pacedHub{59 * time.Second, 1, 5}, 1, time.Minute, errStalled},
+		{"slow healthy", pacedHub{5 * time.Second, 6 << 10, 40}, 240 << 10, 200 * time.Second, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := hub{endpoint: defaultHub, idle: maxRetransmit, hc: &http.Client{Transport: tc.stream}}
+				start := time.Now()
+				res, err := h.get(t.Context(), defaultHub)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer res.Body.Close()
+				n, err := io.Copy(io.Discard, res.Body)
+				if n != tc.wantBytes || time.Since(start) != tc.wantTime || err != tc.wantErr {
+					t.Fatalf("got %d bytes in %v, error %v", n, time.Since(start), err)
+				}
+			})
+		})
+	}
+}
+
+func TestStalledSnapshotReleasesDiskForBuild(t *testing.T) {
+	for _, stage := range []string{"headers", "body"} {
+		t.Run(stage, func(t *testing.T) {
+			rev := strings.Repeat("ab", 20)
+			downloading := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasPrefix(r.URL.Path, "/api/") {
+					fmt.Fprintf(w, `{"sha":"%s","siblings":[{"rfilename":"model","size":%d,"blobId":"%s"}]}`, rev, 2*mib, gitBlob("test"))
+					return
+				}
+				if stage == "body" {
+					w.Write([]byte("a"))
+					w.(http.Flusher).Flush()
+				}
+				close(downloading)
+				<-r.Context().Done()
+			}))
+			defer server.Close()
+			root := t.TempDir()
+			sweep := NewSweeper().(*sweeper)
+			sweep.disk = func(string) (uint64, uint64, error) { return 40*gib + 3*mib, 1000 * gib, nil }
+			stager := NewStager(root, "", nil, sweep, WithHub(server.URL, "", server.Client()))
+			stager.hub.idle = 250 * time.Millisecond
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			result := make(chan error, 1)
+			work := t.TempDir()
+			go func() {
+				_, _, err := stager.model(ctx, contract.ModelSnapshot{Repo: "org/model", Revision: rev}, work)
+				result <- err
+			}()
+			select {
+			case <-ctx.Done():
+				t.Fatal("download did not start")
+			case <-downloading:
+			case err := <-result:
+				t.Fatalf("download did not reach body: %v", err)
+			}
+			if err := CheckHeadroom(ctx, sweep, root, 2*mib); err == nil {
+				t.Fatal("concurrent build spent the snapshot hold")
+			}
+			if err := <-result; err == nil || ctx.Err() != nil {
+				t.Fatalf("stalled transfer did not cancel independently: %v", err)
+			}
+			if err := CheckHeadroom(ctx, sweep, root, 2*mib); err != nil {
+				t.Fatalf("build could not retry after cancellation: %v", err)
+			}
+		})
+	}
 }
 
 func TestStageModelSnapshotFromTheHub(t *testing.T) {

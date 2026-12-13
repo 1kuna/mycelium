@@ -70,7 +70,7 @@ func WithHub(endpoint, tokenFile string, hc *http.Client) StagerOption {
 // inputs under nasRoot ("" = no NAS). It registers its cache with the sweep.
 func NewStager(cacheRoot, nasRoot string, t contract.Transfer, s contract.Sweeper, opts ...StagerOption) *Stager {
 	st := &Stager{root: cacheRoot, nas: nasRoot, t: t, sweep: s, locks: map[string]*sync.Mutex{},
-		hub: hub{endpoint: defaultHub, hc: http.DefaultClient}}
+		hub: hub{idle: maxRetransmit, endpoint: defaultHub, hc: http.DefaultClient}}
 	for _, o := range opts {
 		o(st)
 	}

@@ -84,7 +84,7 @@ func (p *pace) wait(ctx context.Context, err error) error {
 	}
 }
 
-// errStalled: no bytes moved for the request's window.
+// errStalled: the transfer fell short of the required progress.
 var errStalled = errors.New("file transfer made no progress")
 
 // errPending: neither the session nor the blob exists; start the upload again.
@@ -102,21 +102,30 @@ func retryable(err error) bool {
 	return !errors.Is(err, ErrIntegrity) && !errors.Is(err, os.ErrNotExist)
 }
 
+// watchProgress includes the wait for headers. Callers renew the window
+// when the transfer meets their progress requirement.
+func watchProgress(ctx context.Context, window time.Duration) (context.Context, func(), func()) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	timer := time.AfterFunc(window, func() { cancel(errStalled) })
+	tick := func() { timer.Reset(window) }
+	stop := func() {
+		timer.Stop()
+		cancel(nil)
+	}
+	return ctx, tick, stop
+}
+
 // do runs one request under a progress watchdog. The watchdog cancels the
 // request when neither body moves for the window; tick, called on every
 // body read, restarts it.
 func (t *transfer) do(ctx context.Context, p *pace, method, path string, body io.Reader, size int64, headers map[string]string) (*http.Response, func(), error) {
-	ctx, cancel := context.WithCancelCause(ctx)
-	window := p.window()
-	timer := time.AfterFunc(window, func() { cancel(errStalled) })
-	tick := func() { timer.Reset(window) }
+	ctx, tick, stop := watchProgress(ctx, p.window())
 	if body != nil {
 		body = &ticker{r: body, tick: tick}
 	}
 	req, err := http.NewRequestWithContext(ctx, method, t.base+path, body)
 	if err != nil {
-		timer.Stop()
-		cancel(nil)
+		stop()
 		return nil, nil, err
 	}
 	if body != nil {
@@ -129,12 +138,11 @@ func (t *transfer) do(ctx context.Context, p *pace, method, path string, body io
 	started := time.Now()
 	res, err := t.hc.Do(req)
 	if err != nil {
-		timer.Stop()
+		stop()
 		if context.Cause(ctx) == errStalled {
 			p.abandoned++
 			err = errStalled
 		}
-		cancel(nil)
 		return nil, nil, err
 	}
 	if body == nil {
@@ -144,9 +152,8 @@ func (t *transfer) do(ctx context.Context, p *pace, method, path string, body io
 	tick()
 	res.Body = &tickReadCloser{ReadCloser: res.Body, tick: tick}
 	done := func() {
-		timer.Stop()
 		res.Body.Close()
-		cancel(nil)
+		stop()
 	}
 	return res, done, nil
 }
