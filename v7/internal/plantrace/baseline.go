@@ -26,6 +26,8 @@ type Baseline struct {
 func Verify(r io.Reader) (Baseline, error) {
 	var b Baseline
 	grants := map[contract.AttemptRef]*delivery{}
+	initial := map[contract.AttemptRef]string{}
+	early := map[contract.AttemptRef]string{}
 	for seq := uint64(1); ; seq++ {
 		e, err := Read(r)
 		if err != nil || e.Sequence != seq {
@@ -52,6 +54,17 @@ func Verify(r io.Reader) (Baseline, error) {
 			for _, report := range c.Reports {
 				g := grants[report.Ref]
 				if g == nil {
+					if !report.Started {
+						continue
+					}
+					if b.Plans == 0 {
+						if prior, ok := early[report.Ref]; ok && prior != c.Machine.ID {
+							return b, fmt.Errorf("conflicting initial custody at event %d", seq)
+						}
+						early[report.Ref] = c.Machine.ID
+					} else if initial[report.Ref] != c.Machine.ID {
+						return b, fmt.Errorf("unknown started attempt at event %d", seq)
+					}
 					continue
 				}
 				if !g.offered || g.machine != c.Machine.ID {
@@ -73,6 +86,18 @@ func Verify(r io.Reader) (Baseline, error) {
 			continue
 		}
 		d := e.Plan
+		if b.Plans == 0 {
+			for _, m := range d.Input.Machines {
+				for _, a := range m.Running {
+					initial[a.Ref] = m.ID
+				}
+			}
+			for ref, machine := range early {
+				if initial[ref] != machine {
+					return b, errors.New("unconfirmed initial custody")
+				}
+			}
+		}
 		b.Plans++
 		got := plan.New().Plan(d.Input)
 		if !slices.Equal(got.Ranked, d.Ranked) || !reflect.DeepEqual(got.Starts, d.Starts) ||
@@ -85,7 +110,7 @@ func Verify(r io.Reader) (Baseline, error) {
 		}
 		for i, ref := range d.Grants {
 			st := d.Starts[i]
-			if ref.Job != st.Job || ref.Attempt < 1 || grants[ref] != nil {
+			if ref.Job != st.Job || ref.Attempt < 1 || grants[ref] != nil || initial[ref] != "" {
 				return b, fmt.Errorf("invalid grant at event %d", seq)
 			}
 			grants[ref] = &delivery{machine: st.Machine}

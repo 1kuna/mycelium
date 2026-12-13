@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -279,6 +280,9 @@ func TestRecordedPlannerDecision(t *testing.T) {
 	wrong := *report
 	wrong.Machine.ID = "other"
 	bad("wrong worker", plantrace.MaxBytes, grant, offer, plantrace.Event{Contact: &wrong})
+	extra := *report
+	extra.Reports = append(slices.Clone(report.Reports), plantrace.Phase{Ref: unrelated.Starts[0], Started: true})
+	bad("unknown extra start", plantrace.MaxBytes, grant, offer, plantrace.Event{Contact: &extra})
 	bad("report before delivery", plantrace.MaxBytes, grant, ack, offer)
 	bad("missing confirmation", plantrace.MaxBytes, grant, offer)
 	bad("trailing drop", plantrace.MaxBytes, grant, offer, ack, ack, ack)

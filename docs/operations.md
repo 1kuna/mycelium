@@ -754,7 +754,15 @@ recording revision to verify the baseline with
 The check requires a clean completion, matching decisions and invariants,
 and a grant, offer and subsequent worker start report for each new
 attempt on the selected machine. An incomplete attempt at the boundary
-leaves the interval indeterminate. Report only aggregate results.
+leaves the interval indeterminate.
+
+Obtain the completed file's SHA-256 from the recording operator separately
+from the private copy. On the candidate revision run
+`MYCE_REPLAY_INPUT=<file> MYCE_REPLAY_SHA256=<operator digest> go test -count=1 -v ./v7/internal/plantrace -run '^TestRecordedOpenings$'`.
+The comparison checks the handoff digest, baseline, candidate decisions
+and first offers. A changed start without a measured runtime or a missing
+charge makes the affected interval indeterminate. Report only aggregate
+results. Keep the capture and its digest private.
 
 ## Check queue activation
 
