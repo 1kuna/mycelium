@@ -32,7 +32,11 @@ In a fresh project, create the adapter with `myce init --entry report --output r
 
 Submit independent `pieces` together and chain dependent stages with `after`. Reserve `--class interactive` for live services. [Examples](references/quickstart.md) · [Inputs, keys, environments, isolation and pieces](references/submit.md) · [Classes](references/waiting.md#classes-and-preemption)
 
-For a shared chat model, run a [project HTTPS gateway](https://github.com/1kuna/mycelium/blob/main/docs/services.md#chat-gateway) with `python -m mycelium.serving`. Select its model in an OpenAI client. To prewarm capacity, send `PUT /v1/replicas` with the model and either `agents` or `replicas`. On HTTP 409 read `error.available` and `error.message` before requesting less.
+For local agents on a fleet offering the [shared agent gateway](https://github.com/1kuna/mycelium/blob/main/docs/services.md#shared-agent-chat), set the OpenAI base URL to its HTTPS origin plus `/v1`, the API key to the caller bearer, and trust its certificate. Send `POST /v1/chat/completions` with `model: "qwen4-35b-a3b"` and `reasoning_effort` set to `none`, `low`, `high` or `xhigh`. Each request gets 256K usable context from the interactive DFlash 2 pool, and clients share its capacity automatically.
+
+To check readiness, find that model's row in `GET /v1/deployments?resident_only=1` and confirm positive `replicas` and `slots` and enough `context`. For a resident-only turn, send that row's fresh, nonempty `resident_allocation` as the `X-Mycelium-Resident-Only` header. On HTTP 409 `resident_unavailable`, repeat the readiness check. On HTTP 503, no ready replica could serve; back off.
+
+Gateway operators can [run a gateway](https://github.com/1kuna/mycelium/blob/main/docs/services.md#chat-gateway) with `python -m mycelium.serving`. To prewarm capacity, send `PUT /v1/replicas` with the model and either `agents` or `replicas`. On HTTP 409 read `error.available` and `error.message` before requesting less.
 
 For persistent capacity, send `{"model":"chat","replicas":2,"queue":true}` to `PUT /v1/replicas`. HTTP 202 reports ready and requested copies. Production comes first. Replicas can move resumable work and wait for non-saving work to finish. Repeat the request to check readiness.
 
