@@ -160,6 +160,7 @@ type worker struct {
 
 	buildStaging map[string]uint64
 	scanningDisk bool
+	setupWritten map[string]uint64
 	preparation  *preparation
 	buildCleanup []*env.BuildCleanupPending
 	prepLog      *contract.PreparationLog // serial builder's last failure until a successful check-in
@@ -1205,7 +1206,9 @@ func (w *worker) checkin() contract.Checkin {
 	c.PreparationLog = w.prepLog
 	if prep := w.preparation; prep != nil {
 		c.BuildRAM = w.sharedBuildRAM()
-		c.Sample.BuildDisk = prep.disk
+		c.Sample.BuildKey = prep.key
+		key := contract.BuildDiskKey(prep.key)
+		c.Sample.BuildDisk = prep.disk - min(prep.disk, c.Sample.SetupWritten[key])
 		if c.Environments == nil {
 			c.Environments = map[string]contract.EnvironmentPreparation{}
 		}

@@ -1628,6 +1628,41 @@ func TestPreviousWorkerCanStillPrewarmUnchangedRecipe(t *testing.T) {
 
 func TestDiskAdmissionRechecksDeliveryAndReportsOverrun(t *testing.T) {
 	const gib = 1 << 30
+	t.Run("shared download charged once at delivery", func(t *testing.T) {
+		e := newEnv(t)
+		e.cfg.Planner = plan.New()
+		e.reopen()
+		req := contract.Checkin{Machine: "node", Session: "session", Inventory: &inventory,
+			Sample: contract.Sample{FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inventory.RAMBytes, FreeBytes: 30 * gib}},
+				Disk: []contract.DiskVolume{{ID: "root", TotalBytes: 256 * gib, FloorBytes: 40 * gib, FreeBytes: 44 * gib}}}}
+		checkin := func() contract.CheckinReply {
+			e.clock.Advance(time.Second)
+			req.Sample.At = e.clock.Now()
+			reply, err := e.q.Checkin(e.ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return reply
+		}
+		checkin()
+		blob := ref(4 * gib)
+		e.blobs.add(blob)
+		for _, cmd := range []string{"first", "second"} {
+			s := spec(cmd)
+			s.SharedInputs = map[string]contract.SharedInput{"data": {SHA256: blob.SHA256, SizeBytes: blob.SizeBytes}}
+			e.submit(s)
+		}
+		e.tick()
+		reply := checkin()
+		if len(reply.Directives) != 2 {
+			t.Fatalf("expected both grants on one cache miss: %+v", reply.Directives)
+		}
+		for _, d := range reply.Directives {
+			if d.Action != contract.ActStart || d.Launch.Disk.Shared[contract.FileKey(blob)] != 4*gib {
+				t.Fatalf("lost shared identity on delivery: %+v", d)
+			}
+		}
+	})
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.reopen()

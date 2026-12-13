@@ -31,7 +31,7 @@ func (p *pass) capacityRoutes(j *job, m *machine) {
 		if ruleOut(j.v, &j.v.Variants[vi], m) != "" {
 			continue
 		}
-		scratch := clampBytes(j.v.DiskBudget(j.v.Variants[vi].ForInventory(m.v.Inventory), m.v).Total())
+		scratch := clampBytes(m.claims.Need(j.v.DiskBudget(j.v.Variants[vi].ForInventory(m.v.Inventory), m.v)))
 		switch {
 		case m.block == nil && m.jobSlots < 1 && len(m.v.Sample.DarwinJobsUnavailable) > 0 && m.v.DarwinCleanupNext() != "" &&
 			m.usesDarwinJobSlot(j, &j.v.Variants[vi]):
@@ -62,7 +62,7 @@ func (p *pass) capacityRoutes(j *job, m *machine) {
 func (p *pass) capacityRAM(j *job, vi int, m *machine) {
 	pl := m.pools["ram"]
 	v := &j.v.Variants[vi]
-	if pl == nil || m.disk < clampBytes(j.v.DiskBudget(v.ForInventory(m.v.Inventory), m.v).Total()) {
+	if pl == nil || m.disk < clampBytes(m.claims.Need(j.v.DiskBudget(v.ForInventory(m.v.Inventory), m.v))) {
 		return
 	}
 	e := p.estimate(j, vi, m)

@@ -224,7 +224,7 @@ func (p *pass) opportunities(j, candidate *job, m *machine) []opportunity {
 			}
 			e.PeakHost = max(e.PeakHost, v.MinHostBytes)
 			on := m
-			disk := clampBytes(candidate.v.DiskBudget(v.ForInventory(m.v.Inventory), m.v).Total())
+			disk := clampBytes(m.claims.Need(candidate.v.DiskBudget(v.ForInventory(m.v.Inventory), m.v)))
 			diskWait := platform != "cpu" && m.disk < disk
 			if diskWait && m.diskCeil >= disk {
 				// Check the port once disk room returns. Conditional advice

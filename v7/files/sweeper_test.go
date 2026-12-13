@@ -110,11 +110,15 @@ func TestReservationReleasesOnlyCompletedPreallocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer hold.Release()
+	TrackSetup(hold, "image", "")
 	if _, err := hold.Allocate(backing, 8*mib, func() (bool, error) {
 		free -= 8 * mib
 		return true, nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+	if n := MeasureSetup(t.Context(), s)["image"]; n != 8*mib {
+		t.Fatalf("preallocated bytes missing from the worker sample: %d", n)
 	}
 	if err := CheckHeadroom(t.Context(), s, volume, 4*mib); err != nil {
 		t.Fatalf("completed allocation still counted against the hold: %v", err)
@@ -167,10 +171,18 @@ func TestInputDownloadHoldsBytesThroughFailure(t *testing.T) {
 	dir := t.TempDir()
 	failure := errors.New("interrupted download")
 	_, _, err := stager.file(t.Context(), ref, dir, func(dest string) error {
-		if err := os.WriteFile(dest, []byte("partial"), 0600); err != nil {
+		if err := os.WriteFile(dest, pattern(4*mib), 0600); err != nil {
 			return err
 		}
-		if err := CheckHeadroom(t.Context(), s, volume, 8*mib); !errors.Is(err, ErrNoRoom) {
+		s.disk = func(string) (uint64, uint64, error) { return 40*gib + 6*mib, 1000 * gib, nil }
+		written := MeasureSetup(t.Context(), s)
+		if n := written[contract.FileKey(ref)]; n < 4*mib || n > 5*mib {
+			t.Fatalf("half download was not attributed to the cache key: %v", written)
+		}
+		if err := CheckHeadroom(t.Context(), s, volume, mib); err != nil {
+			t.Fatalf("half download charged twice: %v", err)
+		}
+		if err := CheckHeadroom(t.Context(), s, volume, 3*mib); !errors.Is(err, ErrNoRoom) {
 			t.Fatalf("competing write ignored active download: %v", err)
 		}
 		return failure
@@ -178,6 +190,10 @@ func TestInputDownloadHoldsBytesThroughFailure(t *testing.T) {
 	if !errors.Is(err, failure) {
 		t.Fatalf("download error = %v", err)
 	}
+	if len(MeasureSetup(t.Context(), s)) != 0 {
+		t.Fatal("interrupted download left stale setup credit")
+	}
+	s.disk = func(string) (uint64, uint64, error) { return 40*gib + 12*mib, 1000 * gib, nil }
 	if err := CheckHeadroom(t.Context(), s, volume, 12*mib); err != nil {
 		t.Fatalf("cleanup leaked a download hold: %v", err)
 	}

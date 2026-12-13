@@ -176,7 +176,7 @@ func (r *route) sizeHost() {
 		r.cores = float64(v.CPUCores)
 	}
 	r.budget = r.j.v.DiskBudget(*v, r.m.v)
-	r.scratch = clampBytes(r.budget.Total())
+	r.scratch = clampBytes(r.m.claims.Need(r.budget))
 	r.wholeHost = v.Exclusive && v.Cards == 0
 	lane, _ := r.m.v.Inventory.Lane(v.Target)
 	r.guestRAM = lane.RAMPool
@@ -282,7 +282,7 @@ func (p *pass) eligibleRoute(j *job, vi int, m *machine, v *contract.Variant, e 
 	if m.disk < r.scratch || m.disk == 0 && m.v.Sample.AtDiskFloor() {
 		r.diskBlocked = true
 		by := p.soon(m)
-		detail := fmt.Sprintf("waiting for disk headroom (%d bytes needed, %d bytes available above the floor)", r.budget.Total(), max(0, m.disk))
+		detail := fmt.Sprintf("waiting for disk headroom (%d bytes needed, %d bytes available above the floor)", r.scratch, max(0, m.disk))
 		if recovery := m.v.Sample.DiskRecovery(); recovery > 0 {
 			detail = fmt.Sprintf("waiting for disk headroom after a running job exceeded its estimate (%d bytes needed above the floor)", recovery)
 		} else if m.v.Sample.AtDiskFloor() {

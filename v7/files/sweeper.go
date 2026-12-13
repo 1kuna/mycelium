@@ -3,10 +3,13 @@ package files
 import (
 	"context"
 	"errors"
+	"io/fs"
+	"os"
 	"sort"
 	"sync"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 // sweeper is the one disk sweep per machine (MY-58). The floor is the only
@@ -255,4 +258,110 @@ func protectedEntry(needed map[string]string, e contract.CacheEntry) bool {
 	_, exact := needed[e.Key]
 	_, registered := needed[e.ProtectionKey]
 	return exact || e.ProtectionKey != "" && registered
+}
+
+// TrackSetup associates a volume hold with one installer or download's
+// private staging directory. A blank key never gives credit to another job.
+func TrackSetup(hold contract.DiskReservation, key, root string) {
+	h, ok := hold.(*heldDiskReservation)
+	if !ok {
+		return
+	}
+	h.sweep.spaceMu.Lock()
+	defer h.sweep.spaceMu.Unlock()
+	h.reservation.setup = &setupWrite{key: key, root: root, budget: h.reservation.total}
+}
+
+type setupWrite struct {
+	key, root string
+	budget    uint64
+}
+
+// MeasureSetup samples off the check-in path. Only a writer that still
+// owns its reservation can publish progress against the next free reading.
+func MeasureSetup(ctx context.Context, sweep contract.Sweeper) map[string]uint64 {
+	s, ok := sweep.(*sweeper)
+	if !ok {
+		return nil
+	}
+	type pending struct {
+		dev   uint64
+		hold  *diskReservation
+		write *setupWrite
+	}
+	var writes []pending
+	s.spaceMu.Lock()
+	for dev, holds := range s.reserved {
+		for hold := range holds {
+			if hold.setup != nil {
+				writes = append(writes, pending{dev, hold, hold.setup})
+			}
+		}
+	}
+	s.spaceMu.Unlock()
+	var written map[string]uint64
+	for _, p := range writes {
+		var n uint64
+		if p.write.root != "" {
+			size, err := TreeBytes(ctx, p.write.root)
+			if err != nil {
+				continue
+			}
+			n = min(size, p.write.budget)
+		}
+		s.spaceMu.Lock()
+		if _, live := s.reserved[p.dev][p.hold]; live && p.hold.setup == p.write {
+			if len(p.hold.writes) != 0 {
+				// A targeted reservation credits only successful Allocate calls.
+				n = p.write.budget - p.hold.total
+			} else {
+				p.hold.total = p.write.budget - n
+			}
+			if key := p.write.key; key != "" && n > 0 {
+				if written == nil {
+					written = make(map[string]uint64)
+				}
+				written[key] = max(written[key], n)
+			}
+		}
+		s.spaceMu.Unlock()
+	}
+	return written
+}
+
+// TreeBytes counts allocated regular files without following links.
+func TreeBytes(ctx context.Context, path string) (uint64, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return 0, err
+	}
+	if info.Mode().IsRegular() {
+		return localfs.AllocatedBytes(info), nil
+	}
+	if !info.IsDir() {
+		return 0, fs.ErrInvalid
+	}
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return 0, err
+	}
+	defer root.Close()
+	var total uint64
+	err = fs.WalkDir(root.FS(), ".", func(_ string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil && d.Type().IsRegular() {
+			var info fs.FileInfo
+			info, err = d.Info()
+			if err == nil {
+				total = contract.AddDisk(total, localfs.AllocatedBytes(info))
+			}
+		}
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil // temporary file removed during the walk
+		}
+		return err
+	})
+	return total, err
 }

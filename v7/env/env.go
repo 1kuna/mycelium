@@ -46,6 +46,7 @@ import (
 //	ext/DIGEST/                 an extension's files, for checks and builds
 //	downloads/                  the package managers' download caches
 type Cache struct {
+	private         bool
 	root            string
 	run             contract.Runner
 	sweep           contract.Sweeper
@@ -240,6 +241,7 @@ func newCacheAt(root string, sweep contract.Sweeper, run contract.Runner, clock 
 func (c *Cache) privateCache(root string) *Cache {
 	private := newCacheAt(root, nil, c.run, c.clock)
 	private.sweep = c.sweep
+	private.private = true
 	return private
 }
 
@@ -715,6 +717,7 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 			}
 		}
 		req.Recipe.Key = publicRecipeKey(r)
+		files.TrackSetup(viewHold, contract.BuildDiskKey(r.Key), filepath.Join(c.public.root, publicBuilds, req.Recipe.Key))
 		act, viewErr := c.public.preparePublic(ctx, req)
 		if viewHold != nil {
 			viewHold.Release()
@@ -833,6 +836,11 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return marker{}, err
 	}
+	key := contract.BuildDiskKey(r.Key)
+	if c.private {
+		key = ""
+	}
+	files.TrackSetup(hold, key, dir)
 	steps, err := plan(r, dir, c.root)
 	if err != nil {
 		return marker{}, invalidRecipe(invalid("job_environment_invalid", err.Error()))

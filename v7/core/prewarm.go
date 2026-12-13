@@ -189,10 +189,11 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 		return
 	}
 	room := c.Sample.DiskRoom()
+	claims := c.Sample.DiskClaims(c.Cached, c.Ready)
 	for id := range q.attempts {
 		a := w.attemptOr(id)
 		if a.Machine == m.ID && a.Live() {
-			room = chargeAttemptDisk(room, c.Sample, a)
+			room = chargeAttemptDisk(room, claims, c.Sample, a)
 		}
 	}
 	mv := contract.MachineView{Inventory: m.Inventory, PublicEnvironments: c.PublicEnvironments,
@@ -208,7 +209,7 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 			v = v.ForInventory(m.Inventory)
 			missing := v.MissingBeforeGrant(view.Ephemeral, &mv, c.Ready)
 			return missing != nil && missing.Key == r.Key && allowsEnvironment(&m.Inventory, v) &&
-				contract.ChargeDisk(room, missing.PreparationDisk(view.DiskBudget(v, &mv).Total(), c.BuildStaging)) >= 0
+				contract.ChargeDisk(room, missing.PreparationDisk(claims.Need(view.DiskBudget(v, &mv)), c.BuildStaging)) >= 0
 		}) {
 			jobs = append(jobs, id)
 		}

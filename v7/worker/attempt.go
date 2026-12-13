@@ -64,6 +64,9 @@ type attempt struct {
 	diskHold        contract.DiskReservation
 	diskReading     contract.DiskReading
 	diskBytes       uint64
+	setupBytes      uint64
+	stagedInputs    bool
+	prepared        bool
 	reading         contract.AttemptReading
 	progress        *contract.ProgressReport
 	checkpoint      *contract.FileCheckpoint
@@ -366,8 +369,10 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	w.mu.Lock()
 	a.diskHold = hold
 	w.mu.Unlock()
-	if l.Disk.Setup != 0 {
-		if err := files.CheckHeadroom(a.launchCtx, w.cfg.Sweeper, a.dirs.Root, l.Disk.Setup); err != nil {
+	// Shared misses are reserved once, after the cache key lock. Checking
+	// them here would count another launch's in-flight download twice.
+	if private := l.Disk.PrivateSetup(); private != 0 {
+		if err := files.CheckHeadroom(a.launchCtx, w.cfg.Sweeper, a.dirs.Root, private); err != nil {
 			return w.refuse(a, &contract.Cause{Operation: "staging", Class: "storage_full", Code: contract.CauseDiskHeadroom}, err)
 		}
 	}
@@ -412,6 +417,10 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	if err := errors.Join(findings...); err != nil {
 		return w.refuse(a, causeOf(err, "staging_failed"), err)
 	}
+	w.mu.Lock()
+	a.stagedInputs = true
+	a.setupBytes = 0
+	w.mu.Unlock()
 	result, lateViewErr := w.prepareAndStart(a, st, staged, staging, wd, devices, "")
 	if lateViewErr == nil {
 		return result
@@ -422,6 +431,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	reason := env.WheelImageReason(lateViewErr)
 	w.withdrawWheelViews(a.launchCtx, reason)
 	w.lockRecord(a)
+	a.prepared = false
 	a.rec.ImageViews = nil
 	a.rec.EnvironmentView = &contract.EnvironmentView{Reason: reason}
 	err = w.writeRecordLocked(a, a.rec)
@@ -447,6 +457,10 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	// One environment for the attempt's command and for the check that gates
 	// it (#2909): procenv.Attempt around whichever activation each runs in.
 	attemptEnv := func(act contract.Activation) map[string]string {
+		// Both qualification and execution get here after all installers.
+		w.mu.Lock()
+		a.prepared = true
+		w.mu.Unlock()
 		return procenv.Attempt(w.environ, l, a.dirs, act, st.Env, devices, w.cfg.Node.Host)
 	}
 	var act contract.Activation
@@ -574,7 +588,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	}
 	var baseline *uint64
 	if l.Disk.Growth != 0 {
-		n, err := attemptBytes(a.launchCtx, a.dirs.Root)
+		n, err := files.TreeBytes(a.launchCtx, a.dirs.Root)
 		if err != nil {
 			log.Printf("worker: %v: disk baseline unavailable, keeping the full growth reservation: %v", a.ref, err)
 		} else {

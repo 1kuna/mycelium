@@ -17,6 +17,7 @@ import (
 
 	"github.com/pelletier/go-toml/v2"
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 )
 
 const publicBuilds = "builds"
@@ -260,6 +261,7 @@ func (c *Cache) acquirePublic(ctx context.Context, req contract.EnvRequest, logs
 			return marker{}, false, err
 		}
 		defer hold.Release()
+		files.TrackSetup(hold, contract.BuildDiskKey(recipe), filepath.Join(c.root, publicBuilds, recipe))
 	}
 	if resolved.document == nil {
 		if err := c.startPublicImage(ctx, req, recipe); err != nil {

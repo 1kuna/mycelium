@@ -319,10 +319,11 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 		// The local sweep already sees these holds. Include them in the
 		// decision to wake it, without adding them to its request.
 		scratch = max(1, scratch)
+		claims := c.Sample.DiskClaims(c.Cached, c.Ready)
 		promised = c.Sample.BuildDisk
 		for _, a := range q.attempts {
 			if a.Machine == c.Machine && a.Live() && a.Phase != contract.PhaseExited {
-				promised = contract.AddDisk(promised, c.Sample.PendingDisk(a.Ref, a.Disk, a.StartedAt == nil))
+				promised = contract.AddDisk(promised, claims.Hold(c.Sample.PendingDisk(a.Ref, a.Disk, a.StartedAt == nil)))
 			}
 		}
 	}
@@ -649,7 +650,7 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 			return true
 		}
 	}
-	if len(a.Disk) != len(b.Disk) || a.BuildDisk != b.BuildDisk || !slices.Equal(a.DiskUsage, b.DiskUsage) {
+	if len(a.Disk) != len(b.Disk) || a.BuildKey != b.BuildKey || a.BuildDisk != b.BuildDisk || !slices.Equal(a.DiskUsage, b.DiskUsage) || !maps.Equal(a.SetupWritten, b.SetupWritten) {
 		return true
 	}
 	for i, x := range a.Disk {
@@ -665,11 +666,11 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 	return false
 }
 
-func chargeAttemptDisk(room int64, sample contract.Sample, a *store.Attempt) int64 {
+func chargeAttemptDisk(room int64, claims contract.DiskClaims, sample contract.Sample, a *store.Attempt) int64 {
 	if a.Phase == contract.PhaseExited {
 		return room
 	}
-	return contract.ChargeDisk(room, sample.PendingDisk(a.Ref, a.Disk, a.StartedAt == nil))
+	return contract.ChargeDisk(room, claims.Hold(sample.PendingDisk(a.Ref, a.Disk, a.StartedAt == nil)))
 }
 
 // admitStarts checks grants in plan order against the check-in that would
@@ -702,6 +703,7 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 		expected[contract.AttemptRef{}] = map[string]uint64{"ram": c.BuildRAM}
 	}
 	room := sample.DiskRoom()
+	claims := sample.DiskClaims(c.Cached, c.Ready)
 	expired := map[string][]*store.Attempt{}
 	hold := func(a *store.Attempt) {
 		expected[a.Ref] = a.Expected
@@ -716,7 +718,7 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 		}
 		if a.Machine == m.rec.ID && a.Live() && (!pending[a.Ref] || !a.Unsent) {
 			hold(a)
-			room = chargeAttemptDisk(room, sample, a)
+			room = chargeAttemptDisk(room, claims, sample, a)
 		}
 	}
 	slices.SortFunc(starts, func(x, y contract.Directive) int {
@@ -744,7 +746,7 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 			q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "environment", Code: contract.CauseEnvironmentNotReady}, nil)
 			continue
 		}
-		if a.Unsent && (sample.AtDiskFloor() || contract.ChargeDisk(room, d.Launch.Disk.Total()) < 0) {
+		if a.Unsent && (sample.AtDiskFloor() || contract.ChargeDisk(room, claims.Need(d.Launch.Disk)) < 0) {
 			// No worker has seen this grant. Return it for immediate rerouting.
 			wa := w.attempt(id)
 			wa.Released = true
@@ -761,7 +763,7 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 						previous.PeerOffered = old.Machine != a.Machine
 					}
 				}
-				room = contract.ChargeDisk(room, d.Launch.Disk.Total())
+				room = contract.ChargeDisk(room, claims.Hold(d.Launch.Disk))
 				offered := w.attempt(id)
 				offered.Disk = d.Launch.Disk
 				offered.Unsent, offered.Ledger = false, c.Ledger

@@ -320,12 +320,14 @@ type Sample struct {
 	DarwinRepair          DarwinRepair `json:"darwin_repair,omitzero"`
 	DarwinJobsUnavailable []AttemptRef `json:"darwin_jobs_unavailable,omitempty"`
 
-	DiskUsage     []DiskReading    `json:"disk_usage,omitempty"`
-	BuildDisk     uint64           `json:"build_disk,omitempty"`
-	Disk          []DiskVolume     `json:"disk"`
-	RetiredCaches []RetiredCache   `json:"retired_caches,omitempty"`
-	Owner         OwnerPresence    `json:"owner"`
-	Attempts      []AttemptReading `json:"attempts,omitempty"`
+	SetupWritten  map[string]uint64 `json:"setup_written,omitempty"` // in-flight shared cache writes by identity
+	DiskUsage     []DiskReading     `json:"disk_usage,omitempty"`
+	BuildKey      string            `json:"build_key,omitempty"`
+	BuildDisk     uint64            `json:"build_disk,omitempty"`
+	Disk          []DiskVolume      `json:"disk"`
+	RetiredCaches []RetiredCache    `json:"retired_caches,omitempty"`
+	Owner         OwnerPresence     `json:"owner"`
+	Attempts      []AttemptReading  `json:"attempts,omitempty"`
 }
 
 // RetiredCache accounts for a removed worker cache tree. Shared blocks can

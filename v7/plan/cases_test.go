@@ -1389,6 +1389,22 @@ func TestSharedDiskBudgetCoversColdAndWarmRoutes(t *testing.T) {
 	if st := startOf(p, j.ID); st == nil || st.Disk.Growth != 4*gb || st.Disk.Setup != 4*gb {
 		t.Fatalf("warm cache still needs private copy, archive and restore: %+v", st)
 	}
+	model := contract.ModelSnapshot{Repo: "org/model", Revision: strings.Repeat("a", 40)}
+	j.Disk = contract.EstimateDisk(contract.Spec{Disk: &contract.DiskNeeds{InputBytes: 8 * gb},
+		ModelSnapshots: map[string]contract.ModelSnapshot{"weights": model}}, nil, nil)
+	a.Sample.Disk[0].FreeBytes = 42 * gb
+	if startOf(planChecked(t, snapshot([]contract.MachineView{a}, j)), j.ID) != nil {
+		t.Fatal("cold model lost the declared download size")
+	}
+	a.Cached = append(a.Cached, contract.ModelKey(model))
+	if st := startOf(planChecked(t, snapshot([]contract.MachineView{a}, j)), j.ID); st == nil || st.Disk.Setup != 0 {
+		t.Fatalf("warm model charged for a second download: %+v", st)
+	}
+	j.Ephemeral = true
+	if startOf(planChecked(t, snapshot([]contract.MachineView{a}, j)), j.ID) != nil {
+		t.Fatal("private download used the shared model cache")
+	}
+	j.Ephemeral = false
 	j.Disk.OutputBytes = ^uint64(0)
 	if st := startOf(planChecked(t, snapshot([]contract.MachineView{a}, j)), j.ID); st != nil {
 		t.Fatal("disk declaration wrapped")
@@ -1429,6 +1445,43 @@ func TestDiskRoomAcrossGrantsAndRunningGrowth(t *testing.T) {
 	m.Sample.Disk[0].FreeBytes += gb
 	if !canStart() {
 		t.Fatal("did not reopen after free space recovered")
+	}
+
+	// Half the cold download has already come out of the free reading.
+	m.Sample.DiskUsage = nil
+	m.Sample.Disk[0].FreeBytes = 46 * gb
+	m.Running[0].Launching = true
+	m.Running[0].Disk = contract.DiskBudget{Setup: 8 * gb, Shared: map[string]uint64{"files/input": 8 * gb}}
+	b.Disk.OutputBytes = gb
+	m.Sample.SetupWritten = map[string]uint64{"files/input": 4 * gb}
+	if !canStart() {
+		t.Fatal("half-written input blocked unrelated work")
+	}
+	m.Sample.SetupWritten = nil
+	m.Sample.Disk[0].FreeBytes = 42 * gb
+	m.Sample.DiskUsage = []contract.DiskReading{{Ref: ref, Staged: true}}
+	if !canStart() {
+		t.Fatal("qualification charged completed staging")
+	}
+
+	m = node("shared", 8, 64)
+	m.Sample.Disk[0].FreeBytes = 44 * gb
+	a, b = cpuJob("first", 1, 1), cpuJob("second", 1, 1)
+	a.Disk = contract.JobDisk{Cache: map[string]uint64{"files/input": 4 * gb}}
+	b.Disk = a.Disk
+	p = planChecked(t, snapshot([]contract.MachineView{m}, a, b))
+	if len(p.Starts) != 2 {
+		t.Fatalf("one shared cache miss should admit both jobs: %+v", p)
+	}
+	run(&m, &a, t0.Add(-time.Minute))
+	m.Running[0].Launching = true
+	m.Running[0].Disk = startOf(p, a.ID).Disk
+	if !canStart() {
+		t.Fatal("a second pass forgot the existing commitment")
+	}
+	b.Disk.Copies = gb
+	if canStart() {
+		t.Fatal("shared commitment swallowed a private input copy")
 	}
 }
 
@@ -1580,5 +1633,14 @@ func TestSourceRecipePrefersColdIsolatedWorker(t *testing.T) {
 	}
 	if st := startOf(planChecked(t, snapshot([]contract.MachineView{legacy}, j)), j.ID); st == nil || st.Machine != legacy.ID {
 		t.Fatalf("standalone older worker should retain its ordinary route: %+v", st)
+	}
+	capable.Sample.Disk[0].FreeBytes = 45 * gb
+	j.Disk.OutputBytes = 6 * gb
+	for _, ready := range [][]string{nil, {"isolated"}} {
+		capable.Ready = ready
+		p := planChecked(t, snapshot([]contract.MachineView{legacy, capable}, j))
+		if st := startOf(p, j.ID); st == nil || st.Machine != legacy.ID || len(p.Prewarm) != 0 {
+			t.Fatalf("disk-short isolated route hid the eligible peer: %+v", p)
+		}
 	}
 }

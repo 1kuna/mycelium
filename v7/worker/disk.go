@@ -2,58 +2,57 @@ package worker
 
 import (
 	"context"
-	"errors"
-	"io/fs"
-	"os"
 	"slices"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/localfs"
+	"mycelium/v7/files"
 )
 
-// Count the attempt's own regular files, without following links into
-// shared inputs. The pre-start baseline includes staged files and views.
-func attemptBytes(ctx context.Context, path string) (uint64, error) {
-	root, err := os.OpenRoot(path)
-	if err != nil {
-		return 0, err
-	}
-	defer root.Close()
-	var total uint64
-	err = fs.WalkDir(root.FS(), ".", func(_ string, d fs.DirEntry, err error) error {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if err == nil && d.Type().IsRegular() {
-			var info fs.FileInfo
-			info, err = d.Info()
-			if err == nil {
-				total = contract.AddDisk(total, localfs.AllocatedBytes(info))
-			}
-		}
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil // temporary file removed during the walk
-		}
-		return err
-	})
-	return total, err
+type diskScan struct {
+	a     *attempt
+	root  string
+	phase contract.AttemptPhase
 }
 
 // Publish completed walks with the next full free-space sample. Only one
 // walk runs at a time, off the heartbeat and memory sampling paths.
 func (w *worker) sampleDiskLocked(ctx context.Context, s *contract.Sample) {
-	var scan []*attempt
+	var scan []diskScan
+	s.SetupWritten = w.setupWritten
 	room := uint64(max(0, s.DiskRoom()))
 	var excess uint64
 	for _, a := range w.attempts {
-		if !a.live() || a.rec.DiskBaseline == nil {
+		if a.phase == contract.PhaseStaging || a.phase == contract.PhasePreparing {
+			s.DiskUsage = append(s.DiskUsage, contract.DiskReading{Ref: a.ref, SetupBytes: a.setupBytes,
+				Staged: a.stagedInputs, Prepared: a.prepared})
+			if w.scanningDisk || a.prepared {
+				continue
+			}
+			if !a.stagedInputs && a.launch.Disk.PrivateSetup() > 0 {
+				scan = append(scan, diskScan{a, a.dirs.Root, a.phase})
+			} else if a.phase == contract.PhasePreparing && a.launch.Disk.Build > 0 {
+				root := privateEnvironmentRoot(a.dirs)
+				if npmRecipe(&a.launch) != nil {
+					root = privateNPMRoot(a.dirs)
+				}
+				scan = append(scan, diskScan{a, root, a.phase})
+			}
+			continue
+		}
+		if !a.live() {
+			continue
+		}
+		if a.rec.DiskBaseline == nil {
+			if a.prepared && a.launch.Disk.Setup > 0 && a.mainAt == nil {
+				s.DiskUsage = append(s.DiskUsage, contract.DiskReading{Ref: a.ref, Prepared: true})
+			}
 			continue
 		}
 		if !w.scanningDisk {
-			scan = append(scan, a)
+			scan = append(scan, diskScan{a, a.dirs.Root, a.phase})
 		}
 		prev := a.diskReading
-		now := contract.DiskReading{Ref: a.ref, Bytes: a.diskBytes}
+		now := contract.DiskReading{Ref: a.ref, Bytes: a.diskBytes, Prepared: true}
 		expected := a.launch.Disk.Growth
 		if now.Bytes > expected {
 			// Freeze new offers until the excess is freed, here or by
@@ -84,26 +83,45 @@ func (w *worker) sampleDiskLocked(ctx context.Context, s *contract.Sample) {
 	slices.SortFunc(s.DiskUsage, func(a, b contract.DiskReading) int {
 		return compareRef(a.Ref, b.Ref)
 	})
-	if len(scan) == 0 {
+	if w.scanningDisk {
+		return
+	}
+	if len(scan) == 0 && len(s.DiskUsage) == 0 && w.preparation == nil {
+		w.setupWritten = nil
+		s.SetupWritten = nil
 		return
 	}
 	w.scanningDisk = true
 	go w.scanGrowth(ctx, scan)
 }
 
-func (w *worker) scanGrowth(ctx context.Context, scan []*attempt) {
+func (w *worker) scanGrowth(ctx context.Context, scan []diskScan) {
 	defer func() {
 		w.mu.Lock()
 		w.scanningDisk = false
 		w.mu.Unlock()
 	}()
-	for _, a := range scan {
-		size, err := attemptBytes(ctx, a.dirs.Root)
+	written := files.MeasureSetup(ctx, w.cfg.Sweeper)
+	w.mu.Lock()
+	w.setupWritten = written
+	w.mu.Unlock()
+	for _, item := range scan {
+		a := item.a
+		size, err := files.TreeBytes(ctx, item.root)
 		if err != nil {
 			continue
 		}
 		w.mu.Lock()
-		if w.attempts[a.ref] != a || !a.live() {
+		if w.attempts[a.ref] != a || item.phase != a.phase || a.phase == contract.PhaseStaging && a.stagedInputs {
+			w.mu.Unlock()
+			continue
+		}
+		if a.phase == contract.PhaseStaging || a.phase == contract.PhasePreparing {
+			a.setupBytes = size
+			w.mu.Unlock()
+			continue
+		}
+		if !a.live() || a.rec.DiskBaseline == nil {
 			w.mu.Unlock()
 			continue
 		}

@@ -18,7 +18,8 @@ func (r *route) allowsPreparation() bool {
 func preferIsolatedRoutes(routes []*route) []*route {
 	isolated := map[int]bool{}
 	for _, r := range routes {
-		if r.v.UsesIsolatedImages() && r.allowsPreparation() {
+		if r.v.UsesIsolatedImages() && r.allowsPreparation() && !r.diskBlocked &&
+			(r.missing == nil || !r.preparationDiskBlocked()) {
 			isolated[r.vi] = true
 		}
 	}
@@ -117,7 +118,7 @@ func (r *route) preparationDiskBlocked() bool {
 }
 
 func (r *route) preparationDisk() uint64 {
-	return r.missing.PreparationDisk(r.budget.Total(), r.m.v.BuildStaging)
+	return r.missing.PreparationDisk(uint64(r.scratch), r.m.v.BuildStaging)
 }
 
 func (p *pass) readyEnvironment(j *job, r *route) {

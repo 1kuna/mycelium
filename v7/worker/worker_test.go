@@ -399,6 +399,7 @@ func TestQualificationAllowsUnrelatedLaunchPastPrewarmWindow(t *testing.T) {
 	h.w.cfg.Envs = stalledEnvs{entered: entered}
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
 		l.Check = true
+		l.Disk.Setup = 8 << 30
 		l.Disk.Growth = 1 << 20
 	})}})
 	h.cycle()
@@ -414,6 +415,11 @@ func TestQualificationAllowsUnrelatedLaunchPastPrewarmWindow(t *testing.T) {
 	h.until(h.phase(other, contract.PhaseRunning), false)
 	if !h.phase(ref1, contract.PhasePreparing)() {
 		t.Fatal("foreground qualification timed out or yielded")
+	}
+	sample := h.api.last().Sample
+	pending := sample.PendingDisk(ref1, contract.DiskBudget{Setup: 8 << 30, Growth: 1 << 20}, true)
+	if pending.Setup != 0 || pending.Growth != 1<<20 {
+		t.Fatalf("qualification must keep only unspent growth: %+v", pending)
 	}
 }
 
