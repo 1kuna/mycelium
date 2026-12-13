@@ -342,7 +342,7 @@ func TestMemory(t *testing.T) {
 			t.Fatalf("expected %d GiB, want the measured 3", e/gib)
 		}
 	})
-	t.Run("pressure holds a pending grant without a stop or a new attempt", func(t *testing.T) {
+	t.Run("pressure withdraws a pending grant without spending a retry", func(t *testing.T) {
 		f := newFleet(t, cpuBox)
 		m := f.machine("cpu-a")
 		j := f.submit(sized(command("hold-grant"), 1))
@@ -354,14 +354,14 @@ func TestMemory(t *testing.T) {
 		m.checkin()
 		for range 8 {
 			f.step()
-			if j := f.job(j.ID); j.Attempt != 1 || j.StartedAt != nil || j.State != contract.StateRunning || m.attempt(j.ID) != nil {
-				t.Fatalf("pressure changed a pending grant: attempt %d state %s started %v", j.Attempt, j.State, j.StartedAt)
+			if j := f.job(j.ID); j.Attempt != 1 || j.StartedAt != nil || j.State != contract.StateQueued || j.Losses != 0 || j.InfrastructureRetries != 0 || m.attempt(j.ID) != nil {
+				t.Fatalf("pressure failed to requeue a pending grant: attempt %d state %s started %v", j.Attempt, j.State, j.StartedAt)
 			}
 		}
 		m.ramPressure = false
-		f.until("pressure clears and the original grant runs", m.runsAny(j.ID))
-		if got := m.attempt(j.ID).ref.Attempt; got != 1 {
-			t.Fatalf("pending grant used attempt %d", got)
+		f.until("pressure clears and a fresh grant runs", m.runsAny(j.ID))
+		if got := m.attempt(j.ID).ref.Attempt; got != 2 {
+			t.Fatalf("replacement grant used attempt %d", got)
 		}
 	})
 	t.Run("pending unified grant waits for its full RAM reservation", func(t *testing.T) {
@@ -391,9 +391,9 @@ func TestMemory(t *testing.T) {
 			t.Fatalf("resident stopped above the RAM reserve: %+v", a.stop)
 		}
 		m.ownerRAM = 2 * gib
-		f.until("room returns for the same grant", m.runsAny(pending.ID))
-		if got := m.attempt(pending.ID).ref.Attempt; got != 1 {
-			t.Fatalf("pending grant used attempt %d", got)
+		f.until("room returns for a fresh grant", m.runsAny(pending.ID))
+		if got := m.attempt(pending.ID).ref.Attempt; got != 2 {
+			t.Fatalf("replacement grant used attempt %d", got)
 		}
 	})
 	t.Run("unified RAM pressure cannot cycle a fitting load", func(t *testing.T) {

@@ -274,6 +274,7 @@ func (p *pass) start(j *job, r *route, why string) {
 	h := p.take(r, cards)
 	expected := map[string]uint64{}
 	sources := map[string]contract.MemorySource{}
+	var peaks map[string]uint64
 	for name, n := range h.commit {
 		expected[name] = uint64(n)
 		source := r.est.CardSource
@@ -282,6 +283,10 @@ func (p *pass) start(j *job, r *route, why string) {
 			source = r.est.HostSource
 		case r.wholeDev:
 			source = contract.MemoryWhole
+			if peaks == nil {
+				peaks = map[string]uint64{}
+			}
+			peaks[name] = uint64(r.cardPeak(r.m.pools[name]))
 		case r.v.MinDeviceBytes > r.est.PeakCard:
 			source = contract.MemoryMinimum
 		}
@@ -290,7 +295,7 @@ func (p *pass) start(j *job, r *route, why string) {
 		}
 	}
 	p.out.Starts = append(p.out.Starts, contract.Start{Job: j.v.ID, Machine: r.m.v.ID, Variant: r.vi, Devices: cards, Whole: r.wholeDev,
-		Backfill: r.backfill, Cores: r.cores, Expected: expected, MemorySources: sources, Prepare: r.prepare, Why: why})
+		Backfill: r.backfill, Cores: r.cores, Expected: expected, MemorySources: sources, WholePeaks: peaks, Prepare: r.prepare, Why: why})
 	code, by := contract.ReasonStarting, p.soon(r.m)
 	if r.prepare {
 		code = contract.ReasonPreparing
@@ -378,6 +383,8 @@ func short(r *route) string {
 		return fmt.Sprintf("cores: needs %.1f, %.1f free", r.cores, max(0, m.cpu))
 	case r.jobSlot && m.jobSlots < 1:
 		return cmp.Or(m.v.DarwinCleanupDetail(), "plain macOS job accounts are in use")
+	case r.guestRAM != "" && (m.pools[r.guestRAM] == nil || m.slack(r.guestRAM, nil) < r.host):
+		return fmt.Sprintf("guest memory: needs %s, %s free", gib(r.host), gib(max(0, m.slack(r.guestRAM, nil))))
 	case slices.ContainsFunc(m.holders, func(h *holder) bool { return h.wholeHost || r.wholeHost }):
 		return "exclusive use of the host"
 	case r.width > 0:

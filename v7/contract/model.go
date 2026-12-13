@@ -264,57 +264,6 @@ func (r AttemptReading) MemoryCharge(pool string, expected uint64) (commit, hold
 	return commit, commit - foot
 }
 
-// PoolsRoom rechecks the candidate grant's pools against fresh measurements
-// and the attempts already holding each of those pools.
-func (s Sample) PoolsRoom(candidate AttemptRef, expected map[AttemptRef]map[string]uint64, exclusive map[AttemptRef][]string) bool {
-	if s.MemoryStale {
-		return false
-	}
-	pools := make(map[string]Pool, len(s.Pools))
-	for _, p := range s.Pools {
-		pools[p.Name] = p
-	}
-	ram, ok := pools["ram"]
-	if !ok || ram.BlocksStart() {
-		return false
-	}
-	readings := make(map[AttemptRef]AttemptReading, len(s.Attempts))
-	for _, r := range s.Attempts {
-		if _, live := expected[r.Ref]; !live {
-			return false // wait for the pool reading after release
-		}
-		readings[r.Ref] = r
-	}
-	for name := range expected[candidate] {
-		p, ok := pools[name]
-		if !ok {
-			return false
-		}
-		free, ceiling := p.FreeBytes-min(p.FreeBytes, p.AdmissionReserve()), p.Ceiling()
-		holders, hasWhole := 0, false
-		for ref, poolsMap := range expected {
-			e, ok := poolsMap[name]
-			if !ok {
-				continue
-			}
-			holders++
-			if slices.Contains(exclusive[ref], name) {
-				hasWhole = true
-				continue
-			}
-			commit, hold := readings[ref].MemoryCharge(name, e)
-			if commit > ceiling || hold > free {
-				return false
-			}
-			ceiling, free = ceiling-commit, free-hold
-		}
-		if hasWhole && holders > 1 {
-			return false
-		}
-	}
-	return true
-}
-
 // Sample is one live reading, taken together.
 type Sample struct {
 	Sequence       uint64          `json:"sequence,omitempty"` // monotone within the reporting worker session
@@ -883,8 +832,9 @@ type Start struct {
 	Cores         float64
 	Expected      map[string]uint64 // pool -> E reserved
 	MemorySources map[string]MemorySource
-	Prepare       bool   // the route needs setup first (staging, build, check)
-	Why           string // short: "T 41m vs 1h3m elsewhere", "tie: least scarce"
+	WholePeaks    map[string]uint64 `json:",omitempty"` // required free bytes, distinct from the whole card reservation
+	Prepare       bool              // the route needs setup first (staging, build, check)
+	Why           string            // short: "T 41m vs 1h3m elsewhere", "tie: least scarce"
 }
 
 // StopCause names why a running attempt is stopped. All go through the

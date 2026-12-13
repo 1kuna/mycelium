@@ -198,7 +198,7 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 		var variant *contract.Variant
 		if h.job != nil && a.Variant >= 0 && a.Variant < len(h.job.v.Variants) {
 			variant = &h.job.v.Variants[a.Variant]
-			if !mv.Inventory.RetainsData(0) && !a.Exited && m.disk > 0 {
+			if (a.Launching || !mv.Inventory.RetainsData(0)) && !a.Exited && m.disk > 0 {
 				need := h.job.v.PrivateDisk.DiskDemand(*variant, mv, a.Launching)
 				m.disk -= clampBytes(need)
 			}
@@ -549,7 +549,15 @@ func (m *machine) cardFree(d *device, r *route, g gone) bool {
 			return false
 		}
 	}
-	return d.d.Unified || d.pool != nil && m.slack(d.d.ID, g) >= r.cardPeak(d.pool)
+	need := r.cardPeak(d.pool)
+	if st := r.grant; st != nil {
+		if !st.Whole {
+			need = clampBytes(st.Expected[d.d.ID])
+		} else if peak, ok := st.WholePeaks[d.d.ID]; ok {
+			need = clampBytes(peak)
+		}
+	}
+	return d.d.Unified || d.pool != nil && m.slack(d.d.ID, g) >= need
 }
 
 // reclaimable reports a live lower-ranked movable backfill holder that r's

@@ -108,7 +108,7 @@ func (p *pass) canPrepare(r *route) bool {
 	if state.State == contract.EnvironmentBuilding {
 		return true
 	}
-	if m.v.BuildRAM == 0 && m.slack("ram", nil) <= 0 {
+	if m.v.BuildRAM == 0 && !m.builderRoom() {
 		return false
 	}
 	if active := contract.OtherPreparation(m.v.Environments, r.missing.Key); active != "" {
@@ -165,4 +165,14 @@ func (p *pass) waitForEnvironment(j *job, r *route) {
 	reason := p.reason(contract.ReasonPreparing, r.m.v.ID, &by, "waiting for a cached environment before granting the attempt")
 	reason.Clears, reason.Next = "the worker publishes the completed environment", "Mycelium prepares the environment"
 	p.out.Reasons[j.v.ID] = reason
+}
+
+// PreparationFits checks a new builder against the paired reading and
+// every outstanding grant, including first offers made in this check-in.
+func PreparationFits(s contract.Sample, running []contract.RunningAttempt) bool {
+	return accountMemory(&contract.MachineView{Sample: s, Running: running}).builderRoom()
+}
+
+func (m *machine) builderRoom() bool {
+	return !m.v.Sample.MemoryStale && !m.startHeld && !m.released && m.slack("ram", nil) > 0
 }

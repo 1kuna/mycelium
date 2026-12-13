@@ -1423,6 +1423,18 @@ func TestWindowsAndWSLSharePhysicalLimits(t *testing.T) {
 		startOf(p, nextGPU.ID) != nil {
 		t.Fatalf("wanted native and one exclusive WSL GPU job: %+v", p.Starts)
 	}
+	delivery := NewDelivery(t0, contract.Policy{}, m, []contract.JobView{win, linux, nextGPU})
+	for _, st := range p.Starts {
+		if deficit, _ := delivery.Check(st); deficit != "" {
+			t.Fatalf("delivery refused %s: %s", st.Job, deficit)
+		}
+	}
+	m.Sample.Pools[2].FreeBytes = 8*gb - 1
+	delivery = NewDelivery(t0, contract.Policy{}, m, []contract.JobView{linux})
+	if deficit, _ := delivery.Check(*startOf(p, linux.ID)); !strings.HasPrefix(deficit, "guest memory:") {
+		t.Fatalf("guest deficit: %q", deficit)
+	}
+	m.Sample.Pools[2].FreeBytes = 12 * gb
 	wslCPU := cpuJob("d-wsl-cpu", 1, 8)
 	p = planChecked(t, snapshot([]contract.MachineView{m}, win, linux, wslCPU))
 	if a := startOf(p, wslCPU.ID); a != nil {
@@ -1595,5 +1607,62 @@ func TestSourceRecipePrefersColdIsolatedWorker(t *testing.T) {
 	p = planChecked(t, snapshot([]contract.MachineView{legacy, capable}, j))
 	if st := startOf(p, j.ID); st != nil || p.DiskNeed[capable.ID] != 2*gb {
 		t.Fatalf("expected disk reclamation for the ready isolated image, start=%+v disk=%v", st, p.DiskNeed)
+	}
+}
+
+// Replay the same paired reports against the fixed grant and the planner.
+// The listed holder has materialized only part of its high-water charge.
+func TestDeliveryDeficits(t *testing.T) {
+	m := node("a", 4, 32, card{"cuda:0", "cuda", 16})
+	busy := cardJob("busy", "cuda", 1, 2, 4, 4)
+	run(&m, &busy, t0, "cuda:0")
+	m.Sample.Attempts[0].HighWater = map[string]uint64{"ram": 6 * gb, "cuda:0": 6 * gb}
+	m.Inventory.DarwinJobSlots = 2
+	m.BuildRAM = gb
+	j := cardJob("next", "cuda", 1, 2, 8, 8)
+	j.Variants[0].MinScratch = gb
+	s := snapshot([]contract.MachineView{m}, busy, j)
+	st := startOf(planChecked(t, s), j.ID)
+	if st == nil {
+		t.Fatal("missing baseline start")
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*contract.MachineView)
+		want   string
+	}{
+		{"exact", func(m *contract.MachineView) {
+			m.Sample.Pools[0].FreeBytes = 11 * gb
+			m.Sample.Pools[1].FreeBytes = 10 * gb
+		}, ""},
+		{"builder", func(m *contract.MachineView) { m.Sample.Pools[0].FreeBytes = 11*gb - 1 }, "memory:"},
+		{"card", func(m *contract.MachineView) { m.Sample.Pools[1].FreeBytes = 10*gb - 1 }, "1 free cuda card"},
+		{"cores", func(m *contract.MachineView) { m.Sample.FreeCPUs = 1 }, "cores:"},
+		{"slot", func(m *contract.MachineView) { m.Sample.DarwinJobsUnavailable = []contract.AttemptRef{{}} }, "plain macOS"},
+		{"volume", func(m *contract.MachineView) {
+			m.Sample.Disk = append(m.Sample.Disk, contract.DiskVolume{ID: "work", TotalBytes: 100 * gb, FreeBytes: 2*gb - 1, FloorBytes: gb})
+		}, "disk above"},
+		{"exclusive", func(m *contract.MachineView) { m.Running[0].Whole = true }, "1 free cuda card"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report := m
+			report.Sample.Pools = slices.Clone(m.Sample.Pools)
+			report.Running = slices.Clone(m.Running)
+			tc.change(&report)
+			recorded := snapshot([]contract.MachineView{report}, busy, j)
+			p := newPass(&recorded)
+			r := p.routeNow(p.jobs[j.ID], 0, p.byID[m.ID])
+			var want string
+			switch {
+			case r.block != nil:
+				want = r.block.Detail
+			case !r.fits:
+				want = short(r)
+			}
+			got, _ := NewDelivery(recorded.Now, recorded.Policy, report, recorded.Jobs).Check(*st)
+			if got != want || (got == "") != (tc.want == "") || !strings.HasPrefix(got, tc.want) {
+				t.Fatalf("placement %q, delivery %q, want %q", want, got, tc.want)
+			}
+		})
 	}
 }
