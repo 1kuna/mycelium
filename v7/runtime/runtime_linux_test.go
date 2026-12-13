@@ -18,6 +18,43 @@ import (
 	"mycelium/v7/contract"
 )
 
+func TestDRMMemoryCountsClientsPerCard(t *testing.T) {
+	proc := t.TempDir()
+	for _, dir := range []string{"fd", "fdinfo"} {
+		if err := os.Mkdir(filepath.Join(proc, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for fd, target := range []string{"/dev/dri/card0", "/alias", "", "pipe:[123]", "socket:[123]", "anon_inode:[eventpoll]"} {
+		name := strconv.Itoa(fd)
+		if target != "" {
+			if err := os.Symlink(target, filepath.Join(proc, "fd", name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		path := filepath.Join(proc, "fdinfo", name)
+		if fd >= 3 {
+			// Opening any of these as fdinfo would fail the scan.
+			if err := os.Mkdir(path, 0700); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		pci := "a"
+		if fd == 2 {
+			pci = "b"
+		}
+		data := "drm-pdev: " + pci + "\ndrm-client-id: 1\ndrm-resident-vram0: 2 KiB\n"
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := map[string]uint64{}
+	if err := drmMemory(proc, map[string]string{"a": "first", "b": "second"}, out); err != nil || out["first"] != 2048 || out["second"] != 2048 {
+		t.Fatal(out, err)
+	}
+}
+
 func TestLaunchRequiresKernelIsolation(t *testing.T) {
 	r := &Runner{}
 	r.once.Do(func() { r.host = linuxHost{} })

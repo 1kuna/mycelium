@@ -121,6 +121,11 @@ func TestWebhookSelectionSeeksAcrossBacklog(t *testing.T) {
 					keys += "<expr>=? AND "
 				}
 				if lane.table == CompletionDeliveries {
+					for _, seek := range []string{"jobs_supersedes (<expr>=?)", "SEARCH piece USING INDEX sqlite_autoindex_jobs_1 (id=?)"} {
+						if strings.Count(headPlan, seek) != 4 {
+							t.Fatalf("expected each completion branch to seek %q:\n%s", seek, headPlan)
+						}
+					}
 					keys, created = "target=? AND ", "finished"
 				}
 				for _, want := range []string{

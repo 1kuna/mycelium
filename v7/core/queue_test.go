@@ -3886,3 +3886,79 @@ func TestVolumeAdmissionRejectsOldReceipts(t *testing.T) {
 		t.Fatal("duplicate receipt passed validation")
 	}
 }
+
+type viewClock struct {
+	contract.Clock
+	sampled chan struct{}
+}
+
+func (c viewClock) Now() time.Time {
+	now := c.Clock.Now()
+	select {
+	case c.sampled <- struct{}{}:
+	default:
+	}
+	return now
+}
+
+func TestStandaloneViewRetentionDuringWrite(t *testing.T) {
+	e := newEnv(t)
+	if v, err := e.q.View(t.Context()); err != nil || v.Retained != 0 {
+		t.Fatal(v.Retained, err)
+	}
+	sampled := make(chan struct{}, 1)
+	e.q.clock = viewClock{e.clock, sampled}
+	job := e.submit(spec("task"))
+	if _, err := e.q.Cancel(t.Context(), job.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Drain setup samples after the planner exits so only View can signal.
+	e.q.wg.Wait()
+	select {
+	case <-sampled:
+	default:
+	}
+	e.clock.Advance(e.q.resultRetention())
+	cutoff := e.clock.Now()
+	var view contract.View
+	var viewErr error
+	done := make(chan struct{})
+	seq, err := e.q.db.Write(func(tx *store.Tx) error {
+		go func() {
+			defer close(done)
+			view, viewErr = e.q.View(t.Context())
+		}()
+		// The standalone writer holds the sequence lock until commit.
+		select {
+		case <-sampled:
+		case <-time.After(5 * time.Second):
+			t.Error("View waited for the writer before sampling the clock")
+		}
+		e.clock.Advance(time.Nanosecond)
+		return tx.Put(store.Settings, "example", 1)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if viewErr != nil || view.Seq != seq || view.At != cutoff ||
+		view.Retained != 1 || len(view.Jobs) != 1 || view.Jobs[0].ID != job.ID {
+		t.Fatalf("lost view at retention cutoff: %+v %v", view, viewErr)
+	}
+	// Warm history must be independent of the caller, and a read with no
+	// intervening job change must not open another SQLite transaction.
+	view.Jobs[0].Spec.Run.Command[0] = "changed by reader"
+	local := e.q.local()
+	local.read = func(func(*store.Tx) error) error {
+		t.Fatal("unchanged history reread SQLite")
+		return nil
+	}
+	e.q.mu.Lock()
+	again, err := local.view(cutoff, seq)
+	if err != nil || len(again.Jobs) != 1 || again.Jobs[0].Spec.Run.Command[0] != "task" {
+		t.Fatal(again.Jobs, err)
+	}
+	if later, err := e.q.View(t.Context()); err != nil || len(later.Jobs) != 0 {
+		t.Fatalf("next view retained expired job: %+v %v", later, err)
+	}
+}

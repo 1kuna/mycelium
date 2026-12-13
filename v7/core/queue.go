@@ -102,9 +102,10 @@ type Queue struct {
 	closed   bool
 	wg       sync.WaitGroup
 
-	evmu    sync.Mutex
-	lastSeq uint64
-	subs    map[*subscriber]bool // nil once the queue closes
+	evmu     sync.Mutex
+	lastSeq  uint64
+	subs     map[*subscriber]bool // nil once the queue closes
+	retained retainedJobs
 }
 
 // A standalone decision owns the writer from staging through publication.
@@ -884,6 +885,15 @@ type subscriber struct {
 func (q *Queue) publish(c store.Commit) {
 	q.evmu.Lock()
 	defer q.evmu.Unlock()
+	if c.Changes == nil {
+		q.retained.dirty = nil // streamed commit, no inline row identities
+	} else if q.retained.dirty != nil {
+		for _, change := range c.Changes {
+			if change.Table == store.Jobs {
+				q.retained.dirty[change.ID] = true
+			}
+		}
+	}
 	q.lastSeq = c.Seq
 	for s := range q.subs {
 		if s.lagging {

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"mycelium/v7/contract"
@@ -534,16 +535,87 @@ func (q queueView) view(now time.Time, seq uint64) (contract.View, error) {
 	q.mu.Unlock()
 
 	v.ResultRetention = q.resultRetention()
-	err := q.read(func(tx *store.Tx) error {
-		return tx.Jobs("live=0 AND finished >= ?", []any{now.Add(-v.ResultRetention).UnixNano()}, func(j *store.Job) error {
-			if !live[j.ID] {
-				v.Jobs = append(v.Jobs, q.record(j))
-				v.Retained++
+	err := q.retainedJobs(now.Add(-v.ResultRetention).UnixNano(), func(j *store.Job) error {
+		if !live[j.ID] {
+			v.Jobs = append(v.Jobs, q.record(j))
+			v.Retained++
+		}
+		return nil
+	})
+	return v, err
+}
+
+// Standalone views share raw history so each caller gets its own decoded
+// values. Writers mark IDs under evmu and never wait for a scan.
+type retainedJobs struct {
+	dirty map[string]bool // under evmu, nil forces a fresh snapshot
+
+	mu     sync.Mutex
+	cutoff int64
+	rows   map[string][]byte
+}
+
+func (q queueView) retainedJobs(cutoff int64, visit func(*store.Job) error) error {
+	const where = "live=0 AND finished >= ?"
+	cache := &q.retained
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+
+	// Swap before opening the read snapshot. A concurrent change may be
+	// read twice, but its invalidation always reaches the following view.
+	q.evmu.Lock()
+	dirty := cache.dirty
+	cache.dirty = make(map[string]bool)
+	q.evmu.Unlock()
+	if cutoff < cache.cutoff || dirty == nil {
+		cache.rows = nil
+	}
+	cache.cutoff = cutoff
+	if cache.rows == nil || len(dirty) != 0 {
+		err := q.read(func(tx *store.Tx) error {
+			save := func(id string, data []byte) error {
+				cache.rows[id] = data
+				return nil
+			}
+			if cache.rows == nil {
+				cache.rows = make(map[string][]byte)
+				return tx.Scan(store.Jobs, where, []any{cutoff}, save)
+			}
+			for id := range dirty {
+				delete(cache.rows, id)
+				if err := tx.Scan(store.Jobs, "id=? AND "+where, []any{id, cutoff}, save); err != nil {
+					return err
+				}
 			}
 			return nil
 		})
-	})
-	return v, err
+		if err != nil {
+			cache.rows = nil
+			return err
+		}
+	}
+	var retainedBytes int
+	for id, data := range cache.rows {
+		var j store.Job
+		if err := json.Unmarshal(data, &j); err != nil {
+			cache.rows = nil
+			return err
+		}
+		if j.FinishedAt == nil || j.FinishedAt.UnixNano() < cutoff {
+			delete(cache.rows, id)
+			continue
+		}
+		retainedBytes += len(data)
+		if err := visit(&j); err != nil {
+			return err
+		}
+	}
+	// Large manifests can dwarf the rest of a queue. Don't pin an
+	// arbitrarily large history in memory between reads.
+	if retainedBytes > 128<<20 {
+		cache.rows = nil
+	}
+	return nil
 }
 
 // record projects what a job's stored record holds by itself. A finished

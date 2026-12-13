@@ -199,6 +199,24 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, 
 	if err != nil || need == 0 {
 		return 0, 0, err
 	}
+	// No copy can graduate until its age check. If those already waiting
+	// cover proactive headroom, defer another full index and mount walk.
+	// Upload pressure always gets a fresh pass. This estimate can only
+	// defer work, never authorize unlinking a local file.
+	if c.hot.Demand() == 0 {
+		now := c.clock.Now()
+		var aging uint64
+		for _, copy := range c.pending {
+			if !now.Before(copy.ready) {
+				aging = 0
+				break
+			}
+			aging += uint64(copy.info.Size())
+		}
+		if aging >= need {
+			return 0, 0, ctx.Err()
+		}
+	}
 	refs, err := c.index.OldestFiles()
 	if err != nil {
 		return 0, 0, err
@@ -215,6 +233,7 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, 
 		if ctx.Err() != nil || paused() {
 			break
 		}
+		previous := c.pending[ref.SHA256]
 		prepared, removed, err := c.demoteOne(ctx, root, ref, paused)
 		if errors.Is(err, errColdPaused) {
 			break
@@ -229,6 +248,9 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, 
 			}
 			count++
 			reclaimed += ref.SizeBytes
+		}
+		// A large transfer can outlast the shortage that triggered it.
+		if removed || prepared && previous.ready != c.pending[ref.SHA256].ready {
 			need, err = c.shortfall()
 			if err != nil {
 				return count, reclaimed, err
