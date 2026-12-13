@@ -372,13 +372,12 @@ type familyFold struct {
 // finished in earlier writes come from the parent's tally, never their rows:
 // this runs under q.mu on every piece's finish.
 func (q *Queue) settleParent(w *txn, id string) {
-	if w.jobs[id] == nil && q.jobs[id] == nil {
-		return // finished: only its row remembers it
-	}
-	p := w.job(id)
-	if p.State.Terminal() {
+	// A reopened piece can outlive its parent. Check before taking a
+	// writable copy so its next finish cannot revise a terminal parent.
+	if p := w.view(id); p == nil || p.State.Terminal() {
 		return
 	}
+	p := w.job(id)
 	if fold := w.family; fold != nil {
 		q.settleFamily(w, p, fold.pending, fold.failed, nil, fold.report)
 		return
@@ -436,7 +435,7 @@ func (out accepted) failure(total int) (string, []contract.PieceHold) {
 	if len(failed) > len(shown) {
 		reason += fmt.Sprintf(" and %d more", len(failed)-len(shown))
 	}
-	for _, finding := range slices.Sorted(maps.Keys(out.findings)) {
+	for _, finding := range slices.Compact(slices.Sorted(maps.Values(out.findings))) {
 		reason += "; " + finding
 	}
 	index := map[holdKey]int{}
@@ -461,7 +460,7 @@ type accepted struct {
 	done     map[string]bool     // finished pieces by job ID
 	ends     map[string]pieceEnd // finished pieces by piece key
 	failed   []string            // piece keys of finished pieces that didn't succeed
-	findings map[string]bool     // distinct terminal errors across pieces
+	findings map[string]string   // terminal error by piece key
 }
 
 // pieceEnd is how one finished piece ended.
@@ -474,7 +473,7 @@ type pieceEnd struct {
 }
 
 func newAccepted() accepted {
-	return accepted{files: contract.FileManifest{}, done: map[string]bool{}, ends: map[string]pieceEnd{}, findings: map[string]bool{}}
+	return accepted{files: contract.FileManifest{}, done: map[string]bool{}, ends: map[string]pieceEnd{}, findings: map[string]string{}}
 }
 
 // clone is a copy a write may change; memory keeps the original until the
@@ -487,6 +486,21 @@ func (a accepted) clone() accepted {
 	maps.Copy(c.findings, a.findings)
 	c.n, c.ran, c.failed = a.n, a.ran, slices.Clone(a.failed)
 	return c
+}
+
+// Only a failed piece can reopen, so accepted files and successes stay put.
+// Keep each sibling's evidence even when it reported the same failure.
+func (a accepted) reopen(j *store.Job) accepted {
+	out := a.clone()
+	delete(out.done, j.ID)
+	delete(out.ends, j.Piece)
+	delete(out.findings, j.Piece)
+	out.failed = slices.DeleteFunc(out.failed, func(key string) bool { return key == j.Piece })
+	out.ran = false
+	for _, end := range out.ends {
+		out.ran = out.ran || end.exec.Attempt > 0
+	}
+	return out
 }
 
 // count tallies one finished piece once.
@@ -504,7 +518,7 @@ func (a *accepted) count(c *store.Job) {
 	if c.State != contract.StateSucceeded {
 		a.failed = append(a.failed, c.Piece)
 		if c.State == contract.StateFailed {
-			a.findings[c.Diagnostic+": "+c.Reason] = true
+			a.findings[c.Piece] = c.Diagnostic + ": " + c.Reason
 		}
 		return
 	}

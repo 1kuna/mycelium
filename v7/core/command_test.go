@@ -2297,6 +2297,18 @@ func TestCommandDifferential(t *testing.T) {
 			return admit(t, e, r, f)
 		}}
 	}
+	run("invalid dependency mappings", func(t *testing.T, e *env) trial {
+		p := e.submit(split("produce"))
+		s := spec("consume")
+		outputs := map[string]string{"a": "missing-z", "y": "missing-a", "z": "missing-z"}
+		for i := range 8 {
+			outputs[fmt.Sprintf("valid%d", i)] = "out"
+		}
+		s.After = &contract.PieceDependency{Job: p.ID, Piece: "a", Outputs: outputs}
+		rejected := submitTrial(t, e, s)
+		rejected.reject = true
+		return rejected
+	})
 	for _, migrated := range []bool{true, false} {
 		run(fmt.Sprintf("chained fanouts migrated=%t", migrated), func(t *testing.T, e *env) trial {
 			p := e.submit(split("produce"))
@@ -2533,6 +2545,51 @@ func TestCommandDifferential(t *testing.T) {
 				first.follow = append(first.follow, trial{generate: generate})
 			}
 			return first
+		})
+	}
+	for _, scenario := range []string{"live", "restart", "failed parent"} {
+		run("reopen piece "+scenario, func(t *testing.T, e *env) trial {
+			p := e.submit(split("split"))
+			first, sibling := p.FanOut.Children[0], p.FanOut.Children[1]
+			e.q.mu.Lock()
+			err := e.q.tx(func(w *txn) error {
+				child := w.job(first)
+				child.Checkpoint = &store.Checkpoint{Marker: ref(5)}
+				e.q.finish(w, child, contract.StateFailed, "infrastructure_retries_exhausted", "lost worker")
+				if scenario == "failed parent" {
+					e.q.finish(w, w.job(sibling), contract.StateFailed, "command_failed", "failed")
+				}
+				return nil
+			})
+			e.q.mu.Unlock()
+			must(t, err)
+			resume := resumeTrial(e, first, contract.ResumeJobRequest{})
+			if scenario == "failed parent" {
+				resume.follow = []trial{cancelTrial(e, first)}
+				return resume
+			}
+			resume.verify = func() {
+				if scenario == "restart" {
+					e.reopen()
+				}
+				if got := e.job(p.ID).Reason; got != "0/2 pieces accepted, 2 queued" {
+					t.Fatalf("tally after reopen: %s", got)
+				}
+			}
+			settle := cancelTrial(e, sibling)
+			settle.verify = func() {
+				if child, parent := e.job(first), e.job(p.ID); child.State != contract.StateQueued || parent.State.Terminal() {
+					t.Fatalf("after sibling settled: reopened piece %s, parent %s", child.State, parent.State)
+				}
+			}
+			finish := cancelTrial(e, first)
+			finish.verify = func() {
+				if got := e.job(p.ID); got.Reason != "2/2 pieces failed: a, b" {
+					t.Fatalf("stale failure report: %s", got.Reason)
+				}
+			}
+			resume.follow = []trial{settle, finish}
+			return resume
 		})
 	}
 	run("reopen under parent hold", func(t *testing.T, e *env) trial {
