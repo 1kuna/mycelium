@@ -360,3 +360,85 @@ func TestPreparedOpeningRestart(t *testing.T) {
 		t.Fatal("opening survived confirmed start")
 	}
 }
+
+func TestOpeningBuilderDelivery(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.protectOpenings = true
+	e.cfg.Planner = plan.New()
+	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
+		vs, err := cpuVariants(s, ext)
+		v := &vs[0]
+		v.FirstRunHost = 1 << 30
+		switch s.Name {
+		case "holder":
+			v.CPUCores = 4
+		case "head":
+			v.CPUCores = 6
+			v.FirstRunHost = 8 << 30
+		case "builder":
+			v.Target.Platform = "cuda"
+			v.Cards = 1
+			v.MinDeviceBytes = 1 << 30
+			v.Environment = &contract.EnvironmentRecipe{Key: "image"}
+		}
+		return vs, err
+	}
+	e.reopen()
+	e.q.mu.Lock()
+	e.q.planning = true
+	e.q.mu.Unlock()
+	c := workerRound(1)
+	c.Inventory.Kind.Platforms = []string{"cpu", "cuda"}
+	c.Inventory.Kind.MemoryLayout = "discrete"
+	c.Inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}}
+	c.Sample.Pools = append(c.Sample.Pools, contract.Pool{Name: "cuda:0", CapacityBytes: 8 << 30, FreeBytes: 8 << 30})
+	c.Prewarm, c.PrewarmReceipts = true, true
+	check := func() contract.CheckinReply {
+		t.Helper()
+		c.Sample.At = e.clock.Now()
+		c.Round++
+		reply, err := e.q.Checkin(e.ctx, c)
+		must(t, err)
+		return reply
+	}
+	submit := func(name string) string {
+		s := spec(name)
+		s.Name = name
+		e.clock.Advance(time.Second)
+		return e.submit(s).ID
+	}
+	submit("holder")
+	check()
+	must(t, e.q.planPass())
+	d := find(check(), contract.ActStart)
+	if d == nil {
+		t.Fatal("missing holder")
+	}
+	c.Attempts = []contract.AttemptReport{running(d.Ref)}
+	c.Sample.Pools = slices.Clone(c.Sample.Pools)
+	c.Sample.Pools[0].FreeBytes = 9 << 30
+	check()
+	head := submit("head")
+	submit("builder")
+	check()
+	must(t, e.q.planPass())
+	if e.q.jobs[head].Opening == nil || e.q.plan.Prewarm[c.Machine] == nil {
+		t.Fatalf("expected build beside head: %+v", e.q.plan)
+	}
+	c.Sample.Pools = slices.Clone(c.Sample.Pools)
+	c.Sample.Pools[0].FreeBytes = 8 << 30
+	if reply := check(); reply.Recipe != nil || reply.PrepareID != "" {
+		t.Fatal("delivered builder into protected RAM")
+	}
+	must(t, e.q.planPass())
+	if e.q.plan.Prewarm[c.Machine] != nil {
+		t.Fatal("fresh planner disagrees with delivery")
+	}
+	c.Sample.Pools = slices.Clone(c.Sample.Pools)
+	c.Sample.Pools[0].FreeBytes = 9 << 30
+	check()
+	must(t, e.q.planPass())
+	if reply := check(); reply.Recipe == nil {
+		t.Fatal("surplus did not reopen builder admission")
+	}
+}

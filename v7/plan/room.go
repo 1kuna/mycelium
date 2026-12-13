@@ -16,6 +16,7 @@ import (
 // above the floor (MY-58), its cards, the attempts holding it, and the
 // fences heads keep on it.
 type machine struct {
+	live      map[contract.AttemptRef]*holder
 	v         *contract.MachineView
 	pools     map[string]*pool
 	cpu       float64

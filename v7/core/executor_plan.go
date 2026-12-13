@@ -543,7 +543,7 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 		id := p.workers[n]
 		plan := contract.Plan{Prewarm: map[string]*contract.EnvironmentRecipe{id: p.plan.Prewarm[id]}, PrewarmJobs: map[string][]string{id: p.plan.PrewarmJobs[id]}}
 		for _, head := range p.plan.Ranked {
-			if o := p.plan.Openings[head]; o != nil && o.Machine == id {
+			if p.plan.Openings[head] != nil || len(p.plan.Openings) > 0 && slices.Contains(p.plan.PrewarmJobs[id], head) {
 				plan.Ranked = append(plan.Ranked, head)
 			}
 		}

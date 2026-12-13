@@ -144,7 +144,7 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 				fail("job %s has no history but starts on %s/%d, not the tie order's %s/%d", id, r.m.v.ID, r.vi, first.m.v.ID, first.vi)
 			}
 		}
-		if !slices.Equal(st.AfterOpenings, p.precedingOpenings(r.m)) {
+		if !slices.Equal(st.AfterOpenings, p.precedingOpenings(r)) {
 			fail("start of %s lost its protected heads", id)
 		}
 		if st.AfterPrewarm != r.m.preparationKey {
@@ -159,7 +159,12 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 			fail("prewarm on %s overcommits setup permits", m.v.ID)
 		}
 		if recipe := pl.Prewarm[m.v.ID]; recipe != nil {
-			m.reservePreparation(recipe.Key)
+			for _, r := range routes {
+				if r.m == m && r.missing != nil && r.missing.Key == recipe.Key {
+					p.commitPreparation(m, recipe.Key, r.preparationDisk())
+					break
+				}
+			}
 		} else {
 			fail("prewarm on %s has no recipe", m.v.ID)
 		}

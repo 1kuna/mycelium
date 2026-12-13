@@ -22,19 +22,30 @@ func NewDelivery(now time.Time, policy contract.Policy, mv contract.MachineView,
 	return &Delivery{p, p.machines[0]}
 }
 
+// IncludePeer supplies the current placement evidence for a protected
+// head sharing a project or group slot with this machine.
+func (d *Delivery) IncludePeer(mv contract.MachineView) {
+	d.p.byID[mv.ID] = d.p.newMachine(&mv)
+}
+
 // ReserveSlots accounts for an earlier unsent grant on another machine.
 // Only concurrency limits span machines.
 func (d *Delivery) ReserveSlots(id string) {
 	d.p.countRunning(d.p.jobs[id].v, 1)
 }
 
-// ReservePreparation inserts the still-eligible recipe at its original
-// position among first offers. Earlier grants and explicit holds win.
-func (d *Delivery) ReservePreparation(key string) {
+// AdmitPreparation tests the same eligible openings on the worker report
+// used for the builder offer, including starts admitted in this round.
+func (d *Delivery) AdmitPreparation(ids []string, key string, disk uint64) bool {
+	d.restoreOpenings(ids)
+	defer func() { d.p.claims = nil }()
 	m := d.m
-	if (m.preparationHeld || m.setupFree > 0) && (m.v.BuildRAM > 0 || m.builderRoom()) {
-		m.reservePreparation(key)
+	if m.disk < clampBytes(disk) || !m.preparationHeld && m.setupFree <= 0 ||
+		m.v.BuildRAM == 0 && !m.builderRoom() || !d.p.builderPreservesOpenings(m, key, disk) {
+		return false
 	}
+	d.p.commitPreparation(m, key, disk)
+	return true
 }
 
 // Check charges only feasible first offers. The queue withdraws a refused
@@ -122,20 +133,31 @@ func (d *Delivery) restoreOpenings(ids []string) {
 			continue
 		}
 		o := j.v.Opening
-		if o == nil || o.Machine != d.m.v.ID || o.Variant < 0 || o.Variant >= len(j.v.Variants) {
+		if o == nil {
+			continue
+		}
+		m := d.p.byID[o.Machine]
+		if m == nil {
+			d.tryOpening(&route{j: j}, o)
+			continue
+		}
+		if o.Variant < 0 || o.Variant >= len(j.v.Variants) {
 			continue
 		}
 		estimate := contract.Estimate{PeakHost: o.Expected["ram"], Cores: o.Cores, PeakCard: o.PeakCard, CardSource: o.CardSource}
-		r := d.p.eligibleRoute(j, o.Variant, d.m, &j.v.Variants[o.Variant], estimate)
+		r := d.p.eligibleRoute(j, o.Variant, m, &j.v.Variants[o.Variant], estimate)
 		if !r.open() || r.prepare || r.missing != nil || r.width != len(o.Devices) || r.wholeDev != o.Whole ||
 			r.cores != o.Cores || uint64(r.scratch) != o.Scratch || !maps.Equal(o.Expected, openingDemand(r, o.Devices)) {
 			continue
 		}
-		fixed := pinnedRoute(r, o.Devices)
-		d.p.withOpenings(func() {
-			if _, ok := d.p.fitsOpening(fixed, o.Releases); ok {
-				d.p.claims = append(d.p.claims, &fence{head: j, r: fixed, opening: o})
-			}
-		})
+		d.tryOpening(pinnedRoute(r, o.Devices), o)
 	}
+}
+
+func (d *Delivery) tryOpening(r *route, o *contract.Opening) {
+	d.p.withOpenings(func() {
+		if _, ok := d.p.fitsOpening(r, o.Releases); ok {
+			d.p.claims = append(d.p.claims, &fence{head: r.j, r: r, opening: o})
+		}
+	})
 }
