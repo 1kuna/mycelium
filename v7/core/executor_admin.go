@@ -919,6 +919,8 @@ func deliveryFailure(phase uint64) (string, error) {
 		return "receiver_unreachable", nil
 	case 3:
 		return "webhook_payload_invalid", nil
+	case 4:
+		return "receiver_destination_denied", nil
 	}
 	if phase >= 100 && phase <= 999 {
 		return fmt.Sprintf("receiver_http_%d", phase), nil

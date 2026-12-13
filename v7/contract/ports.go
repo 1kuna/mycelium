@@ -190,13 +190,22 @@ type CompletionDelivery struct {
 	Expires time.Time
 }
 
+// DeliveryFence identifies the exact obligation and receiver selected before a POST.
+// It travels only between the queue and the local delivery loop.
+type DeliveryFence struct {
+	Row, Attempt, Term uint64
+	Digest             [32]byte
+	Receiver           string
+}
+
 type WebhookOutcome struct {
-	Delivered bool       `json:"delivered,omitempty"`
-	Expired   bool       `json:"expired,omitempty"`
-	Failures  int        `json:"failures,omitempty"`
-	Error     string     `json:"error,omitempty"`
-	Receiver  string     `json:"receiver,omitempty"` // digest of the registration the failures were against
-	RetryAt   *time.Time `json:"retry_at,omitempty"`
+	Fence     DeliveryFence `json:"-"`
+	Delivered bool          `json:"delivered,omitempty"`
+	Expired   bool          `json:"expired,omitempty"`
+	Failures  int           `json:"failures,omitempty"`
+	Error     string        `json:"error,omitempty"`
+	Receiver  string        `json:"receiver,omitempty"` // digest of the registration the failures were against
+	RetryAt   *time.Time    `json:"retry_at,omitempty"`
 }
 
 func (o WebhookOutcome) Settled() bool { return o.Delivered || o.Expired }
