@@ -132,6 +132,13 @@ off before retrying.
 - To capture Codex events in a disposable checkout, append
   `--batch 'Fix the failing test and inspect the diff.'`. Codex exec
   declines requests that need a person. Keep transcripts private.
+- A chat `length` finish surfaces as `max_output_tokens`. Ask for a smaller
+  step. The 8,192-token budget per model response includes reasoning.
+  For a timeout, lost connection or stream ending before `[DONE]`, check
+  the worktree and any completed actions before continuing. In an open
+  session, send one follow-up. Batch runs are ephemeral. Start one fresh
+  batch in the same checkout with the remaining task and checks. The
+  launcher checks readiness again and discards unfinished tool calls.
 - The pool takes text. This standalone session can use attached MCP
   services for retrieval. Hosted web search, image input, app-injected
   tools, plugin skills and delegation need separate host or model support.
