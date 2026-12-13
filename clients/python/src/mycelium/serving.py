@@ -807,6 +807,7 @@ def residency(pools, resident_only=False):
     ready = targets(pools)
     requested = sum(pool.requested for pool in pools)
     engines = []
+    waiting = 0
     for pool in pools:
         retiring = pool.draining_children()
         for job in sorted(pool.published | retiring):
@@ -817,6 +818,8 @@ def residency(pools, resident_only=False):
                 phase = "loaded"
             else:
                 phase = "loading"
+            if replica:
+                waiting += max(0, replica.active - pool.slots)
             engines.append(dict(id=job, state=phase, in_flight=replica.active if replica else 0,
                                 streams=replica.streams if replica else 0))
     draining = sum(engine["state"] == "draining" for engine in engines)
@@ -829,8 +832,6 @@ def residency(pools, resident_only=False):
         state = "draining"
     else:
         state = "not_loaded"
-    waiting = sum(max(0, replica.active - pool.slots) for pool in pools
-                  for child, replica in pool.connected.items() if child in pool.published or child in pool.draining_children())
     serving = sum(engine["in_flight"] for engine in engines) - waiting
     row = dict(model=pools[0].model, state=state, engines=engines, loading=loading, draining=draining,
                requests_serving=serving, requests_waiting=waiting,
@@ -857,9 +858,13 @@ async def request_capacity(pools, grow):
                 pool.state.save()
     primary = pools[0]
     requested = sum(pool.requested for pool in pools)
-    if requested != len(ready) or requested >= primary.state.ceiling or not saturated(ready):
-        return
     if any(pool.replacement or pool.releasing or pool.state.retiring or pool.reload_held() for pool in pools):
+        return
+    if requested != len(ready):
+        if grow and not ready and requested == 1 and len(pools) > 1:
+            await grow(reconsider=True)
+        return
+    if requested >= primary.state.ceiling or not saturated(ready):
         return
     if grow:
         await grow()

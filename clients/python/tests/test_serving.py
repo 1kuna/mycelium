@@ -1470,6 +1470,37 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 group.targets()[0].pending[i] = True
             self.assertEqual([len(r.pending) for r in group.targets()], [59, 5])
 
+    async def test_retry_moves_only_an_unstarted_load(self):
+        from mycelium.deployments import Deployment
+        from mycelium.serving import Gateway, PoolState, request_capacity
+        from mycelium.gguf import TARGETS
+
+        for recheck in ("queued", "running"):
+            client = self.one_worker()
+            client.get.side_effect = [dict(id="old", state=state) for state in ("queued", "queued", recheck)]
+            client.submit.return_value = {"fan_out": {"children": ["new"]}}
+            with tempfile.TemporaryDirectory() as tmp:
+                def backend(name, target):
+                    state = PoolState(Path(tmp, name), client, "fixture")
+                    if name == "original":
+                        state.keys = {"first": ["old"]}
+                    job = dict(project="fixture", targets=[target], needs=dict(memory_gb=2))
+                    return Gateway(client, job, "demo", "caller", state, 1)
+
+                old = backend("original", TARGETS[1])
+                new = backend("alternative", TARGETS[0])
+                group = Deployment(272000, [old, new])
+                await request_capacity(group.pools, group.reserve)
+                if recheck == "queued":
+                    client.cancel.assert_called_once_with("old")
+                    self.assertEqual(new.published, {"new"})
+                    self.assertFalse(old.published)
+                else:
+                    client.cancel.assert_not_called()
+                    client.cancel_submission.assert_called_once()
+                    self.assertEqual(old.published, {"old"})
+                    self.assertFalse(new.published)
+
     async def test_one_worker_stops_before_unmeasured_growth(self):
         from mycelium.deployments import measure
         from mycelium.gguf import TARGETS

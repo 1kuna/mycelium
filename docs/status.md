@@ -8,8 +8,9 @@
 ## Reading `myce status`
 
 For an [interactive service](services.md#placement), `myce status` shows the
-service name, parent ID, worker and device. The queue reports process
-startup, running and drain. A running process can still be connecting.
+service name, parent ID, worker and device. The queue reports `loading` during startup,
+`loaded` once the main process starts after sidecar readiness, and
+`draining` through release. The relay can still be connecting.
 Check the gateway’s `GET /v1/deployments` for model readiness and requests
 waiting or being served. Each engine ID opens with `myce status JOB_ID`.
 

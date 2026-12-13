@@ -63,8 +63,47 @@ class Deployment:
         await pool.restore_sets()
         pool.state.save()
 
-    async def reserve(self):
+    async def reconsider_wait(self):
+        """Another backend may have opened since a cold request was queued."""
+        current = next(pool for pool in self.pools if pool.published)
+        child, = current.published
+        status = await asyncio.to_thread(current.client.get, child)
+        if status["state"] != "queued" or current.connected:
+            return
+        machines = (await asyncio.to_thread(current.client.status, sections="machines"))["machines"]
+        if fit_order(current, current.job, machines)[0]:
+            return
+        for pool in sorted(self.pools, key=lambda p: p.slots, reverse=True):
+            if pool is current:
+                continue
+            job = pool.job
+            if pool.state.high_water:
+                job, _ = await measured_copy(pool)
+            if not fit_order(pool, job, machines)[0]:
+                continue
+            try:
+                key = await pool.submit_set(job, 1)
+            except ReplicaCapacityError:
+                continue
+            try:
+                # Keep the candidate unpublished during the recheck. A
+                # racing launch or reconnect owns the original allocation.
+                status = await asyncio.to_thread(current.client.get, child)
+                if status["state"] != "queued" or current.connected:
+                    return
+                await current.retire(child)
+                pool.state.persistent = True
+                pool.publish(key)
+                return
+            finally:
+                if pool.state.keys.get(key) is None:
+                    await pool.stop(key)
+
+    async def reserve(self, *, reconsider=False):
         """Admit one engine. A failed immediate fit leaves no demand behind."""
+        if reconsider:
+            await self.reconsider_wait()
+            return
         if self.args is not None:
             await self.size_engine()
         candidates = []
@@ -102,7 +141,7 @@ def fit_order(pool, job, machines):
     needs = job["needs"]
     batch = (pool.slots, math.ceil(needs["memory_gb"] * 1024),
              max(1, math.ceil(needs.get("host_memory_gb", 0) * 1024)))
-    ready = [m for m in machines if m["sample"].get("free_cpus", 0) >= needs.get("cpu_cores", 0)]
+    ready = [m for m in machines if (m.get("sample") or {}).get("free_cpus", 0) >= needs.get("cpu_cores", 0)]
     room = list(memory(ready, job["targets"]))
     eligible = bool(room) or any(memory(machines, job["targets"]))
     return bool(capacity(batch, room)), eligible, pool.slots
