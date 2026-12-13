@@ -627,9 +627,9 @@ func (p *pass) cause(j *job, h *holder, onlyOne bool) (contract.StopCause, bool)
 	if h.stopping || h.a == nil || h.job == nil || p.now.Before(j.v.ReplacementUntil) {
 		return "", false
 	}
-	// A replica can be replanned between a save and the next sample,
-	// or after yielding its own device. Every move still requires a save.
-	if j.v.Replica && !h.a.Resumable {
+	// Permanent sets require a checkpoint even on a replan. On-demand
+	// engines can also reclaim work that explicitly permits a restart.
+	if j.v.Replica && !h.a.Resumable && (j.v.ReplicaDrain == 0 || !h.job.v.Preemptible) {
 		return "", false
 	}
 	if h.a.Class == "production" && j.v.Class != "production" || p.guarded(h) {

@@ -43,7 +43,7 @@ func TestReplicaQueuedBeforeExclusiveExperiment(t *testing.T) {
 	parent := queueReplica(t, f, s)
 	f.until("replica requests a checkpoint", func() bool { return m.stopped(saving.ID) != nil })
 	if !m.stopped(saving.ID).Save || m.stopped(holder.ID) != nil {
-		t.Fatal("replicas may only displace resumable work")
+		t.Fatal("legacy sets may only displace resumable work")
 	}
 	if ack, err := m.save(saving.ID, 1, "state"); err != nil || !ack.Accepted {
 		t.Fatalf("save %+v: %v", ack, err)
@@ -71,6 +71,63 @@ func TestReplicaQueuedBeforeExclusiveExperiment(t *testing.T) {
 	f.until("second replica takes the opening", func() bool { return m.runs(a) && m.runs(b) })
 	if f.state(batch.ID) != contract.StateQueued || f.job(batch.ID).Attempt != 0 {
 		t.Fatal("exclusive experiment took the opening")
+	}
+}
+
+func TestOnDemandReclaim(t *testing.T) {
+	for _, tc := range []struct {
+		name                            string
+		drain                           int
+		preemptible, immediate, reclaim bool
+	}{
+		{"queued", 1800, true, false, true},
+		{"immediate", 1800, true, true, true},
+		{"legacy", 0, true, false, false},
+		{"protected", 1800, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			single := xpuHost
+			single.devices = single.devices[:1]
+			f := newFleet(t, single)
+			m := f.machine("xpu-a")
+			batch := xpuJob("batch", "experiment", "")
+			batch.Preemptible = tc.preemptible
+			holder := f.submit(batch)
+			f.until("batch running", m.runsAny(holder.ID))
+			f.step()
+			s := replicaSpec("chat")
+			s.FanOut.Pieces = s.FanOut.Pieces[:1]
+			s.ReplicaDrainSeconds = tc.drain
+			var parent contract.Job
+			if tc.immediate {
+				status, body := f.call("POST", "/api/jobs/replicas", s)
+				if status != 200 || json.Unmarshal(body, &parent) != nil {
+					t.Fatalf("admission %d %s", status, body)
+				}
+			} else {
+				parent = queueReplica(t, f, s)
+			}
+			child := parent.FanOut.Children[0]
+			if !tc.reclaim {
+				f.step()
+				m.checkin()
+				if m.stopped(holder.ID) != nil || f.state(child) != contract.StateQueued {
+					t.Fatal("displaced protected work")
+				}
+				return
+			}
+			f.until("interactive reclaim", func() bool { return m.stopped(holder.ID) != nil })
+			if d := m.stopped(holder.ID); d.Save || d.Cause != contract.StopPreempt || m.runs(child) {
+				t.Fatalf("unexpected stop: %+v", d)
+			}
+			if err := m.exit(holder.ID, 143, nil); err != nil {
+				t.Fatal(err)
+			}
+			f.until("engine starts after release", m.runsAny(child))
+			if f.state(holder.ID) != contract.StateQueued {
+				t.Fatal("displaced batch was not requeued")
+			}
+		})
 	}
 }
 
