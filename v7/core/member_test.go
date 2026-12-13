@@ -1,0 +1,141 @@
+package core
+
+import (
+	"context"
+	"crypto/tls"
+	"net"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"mycelium/v7/api"
+	"mycelium/v7/contract"
+	"mycelium/v7/install"
+	"mycelium/v7/internal/memberfs"
+	"mycelium/v7/internal/membertest"
+	"mycelium/v7/internal/paged"
+	"mycelium/v7/shared"
+	"mycelium/v7/store"
+)
+
+func TestMemberFailover(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	var certs [3]tls.Certificate
+	var addresses [3][3]string
+	var listeners []net.Listener
+	for i := range certs {
+		certs[i] = membertest.Identity(t, shared.PeerName([16]byte{1}, uint64(i+1)), uint64(i+1))
+		for j := range certs {
+			if i == j {
+				continue
+			}
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			must(t, err)
+			listeners = append(listeners, l)
+			addresses[i][j] = l.Addr().String()
+		}
+	}
+	for _, l := range listeners {
+		must(t, l.Close())
+	}
+	e := newEnv(t)
+	must(t, e.q.Close())
+	source, err := store.Open(e.cfg.DB, contract.SystemClock{})
+	must(t, err)
+	defer source.Close()
+	journal, err := source.StartJournal()
+	must(t, err)
+	defer journal.Close()
+	const inventory = "test inventory"
+	events := make(chan *Member, 3)
+	for i, cert := range certs {
+		id := uint64(i + 1)
+		dir := t.TempDir()
+		paths := memberfs.Paths{Queue: filepath.Join(dir, "queue.db"), Log: filepath.Join(dir, "raft.db")}
+		_, err := journal.BackupSeed(ctx, paths)
+		must(t, err)
+		seed, err := store.OpenSeed(paths.Queue)
+		must(t, err)
+		data, err := paged.Open(t.TempDir(), [16]byte{1}, paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 128 << 20, Lifetime: time.Minute})
+		must(t, err)
+		t.Cleanup(func() { data.Close() })
+		must(t, seed.ConvertSeed(ctx, data))
+		must(t, seed.Close())
+		enrollment := shared.Enrollment{Voters: [3]uint64{1, 2, 3}, Paths: paths, Data: data}
+		if i == 0 {
+			must(t, enrollment.Seal(ctx, journal, strings.NewReader(inventory)))
+		}
+		identity, err := enrollment.Provision(ctx, journal, id, strings.NewReader(inventory))
+		must(t, err)
+		cfg := shared.MemberConfig{
+			ReplicaID: identity, Seed: data.Current(), Log: paths.Log, Identity: cert,
+			Clock: contract.SystemClock{}, Tick: 50 * time.Millisecond,
+			LocalTimeout: 3 * time.Second, CommitTimeout: 5 * time.Second,
+			ReplayFixed: time.Second, ReplayStep: time.Millisecond,
+			BulkBytesPerSecond: 64 << 20, SnapshotBytes: 128 << 20,
+		}
+		for j, other := range certs {
+			if i != j {
+				cfg.Peers = append(cfg.Peers, shared.Peer{Member: uint64(j + 1), Certificate: other.Leaf, Listen: addresses[i][j], Address: addresses[j][i]})
+			}
+		}
+		m, err := OpenMember(ctx, cfg, data, t.TempDir(), api.Alerts, install.OrderedSetting)
+		must(t, err)
+		t.Cleanup(func() {
+			if err := m.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		go func() {
+			for {
+				select {
+				case <-m.LeadershipChanged():
+					select {
+					case events <- m:
+					case <-ctx.Done():
+						return
+					}
+				case <-m.Done():
+					return
+				}
+			}
+		}()
+	}
+	var previous uint64
+	for round := uint64(1); round <= 2; round++ {
+		var leader *Member
+		for leader == nil {
+			select {
+			case m := <-events:
+				if m.LeaderTerm() > previous {
+					leader = m
+				}
+			case <-ctx.Done():
+				t.Fatal("no elected successor", ctx.Err())
+			}
+		}
+		term := leader.LeaderTerm()
+		if round == 1 {
+			must(t, leader.SetSetting(ctx, "change", []byte("true")))
+		}
+		value, err := leader.Setting(ctx, "change")
+		must(t, err)
+		if string(value) != "true" {
+			t.Fatalf("term %d lost setting", term)
+		}
+		report := workerRound(1)
+		if round == 2 {
+			report.Retry = true
+		}
+		reply, err := leader.Checkin(ctx, report)
+		must(t, err)
+		if reply.Binding == nil || reply.Binding.Term != term || reply.Binding.Replayed != (round == 2) {
+			t.Fatalf("wrong binding %+v", reply.Binding)
+		}
+		previous = term
+		must(t, leader.Close())
+	}
+}
