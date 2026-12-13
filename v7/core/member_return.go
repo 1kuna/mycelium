@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"sync"
 
@@ -53,6 +54,14 @@ func OpenReturnedMember(ctx context.Context, id uint64, root paged.Root, seal co
 	owner := &terminalOwner{exec: e, ctx: ctx, stop: stop, ready: make(chan struct{}), id: id, term: seal.Term}
 	close(owner.ready)
 	m := &Member{memberOwner: owner, config: config, exec: e, clock: config.Clock, cluster: profile.Cluster, seal: &seal}
+	if err := data.ReadControl(ctx, func(v *paged.View) error {
+		return readWorkerJSON(v, readinessKey, &m.opened)
+	}); err != nil && !errors.Is(err, paged.ErrMissing) {
+		stop()
+		return nil, nil, errors.Join(err, data.Close())
+	}
+	m.contact = queueImage(Config{Clock: config.Clock})
+	m.contact.openedAt = config.Clock.Now()
 	m.demand = demandReader{clock: config.Clock, data: data, dir: scratch, cluster: profile.Cluster, barrier: m.transferBarrier}
 	return m, data, nil
 }

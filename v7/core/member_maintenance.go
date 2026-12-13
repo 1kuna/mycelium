@@ -144,14 +144,15 @@ func (m *Member) SweepFiles(ctx context.Context, before time.Time, remove func(c
 
 func (m *Member) Tick(ctx context.Context) error {
 	term := m.LeaderTerm()
-	facts, err := m.choices(term, 0)
+	_, err := m.choices(term, 0)
 	if err != nil {
 		return err
 	}
 	m.mu.Lock()
 	q := m.contact
+	current := m.opened.Term
 	m.mu.Unlock()
-	if q == nil || q.openedAt.UnixNano() != facts.OpenedAt {
+	if q == nil || current != term {
 		return shared.ErrUnavailable
 	}
 	machines := map[string]*machine{}
