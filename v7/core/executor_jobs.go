@@ -51,6 +51,7 @@ const (
 	jobAggregate
 	jobAttach
 	jobFinish
+	jobAdmission
 )
 
 const (
@@ -225,6 +226,13 @@ func (s *jobStep) advance() error {
 		return s.definitions()
 	case jobAttach:
 		return s.attach()
+	case jobAdmission:
+		done, err := s.req.planning.apply(s.tx, s.c, s.f)
+		if done {
+			s.Events += uint64(len(s.req.planning.jobs))
+			s.Phase = jobCreate
+		}
+		return err
 	case jobCreate:
 		return s.create()
 	case jobManifest:
@@ -438,7 +446,7 @@ func (s *jobStep) labels() error {
 		return input.preflight
 	}
 	spec := input.spec
-	if input.request.QueueReplicas {
+	if input.request.QueueReplicas || input.request.Replicas {
 		if err := validateReplicas(spec, nil); err != nil {
 			return err
 		}
@@ -453,6 +461,16 @@ func (s *jobStep) labels() error {
 func (s *jobStep) extension() error {
 	spec := s.req.value.(*submissionInput).submitted
 	name, version, _ := strings.Cut(spec.Extension, "@")
+	if s.f.Executor >= command.PlanExecutor && version == "" && spec.ExtensionDigest == "" {
+		digest, err := store.LatestRegistration(s.v, name)
+		if errors.Is(err, paged.ErrMissing) {
+			return fieldErr("extension_unknown", "extension", "extension is not registered")
+		}
+		if err != nil {
+			return err
+		}
+		spec.ExtensionDigest = digest
+	}
 	fields := [][2]string{{"name", name}}
 	if version != "" {
 		fields = append(fields, [2]string{"version", version})
@@ -642,6 +660,9 @@ func (s *jobStep) definitions() error {
 		return s.see(ref)
 	}
 	s.Phase = jobCreate
+	if input.request.Replicas {
+		s.Phase = jobAdmission
+	}
 	return nil
 }
 
@@ -702,7 +723,11 @@ func (s *jobStep) insert(j pagedJob, note string) error {
 	if j.Spec.After != nil {
 		return s.save(j, jobVersion{}, note)
 	}
-	return s.persist(j, jobVersion{}, note, nil, 0)
+	var grant *store.Attempt
+	if j.Attempt != 0 && s.req.op == command.Replicas {
+		grant = s.req.planning.write.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]
+	}
+	return s.persist(j, jobVersion{}, note, grant, 0)
 }
 
 func (s *jobStep) create() error {
@@ -723,7 +748,14 @@ func (s *jobStep) create() error {
 		j.Job = *submissionPiece(spec, s.Selected, id(int(s.Child)), int(s.Child-1))
 	}
 	new(Queue).initialize(&txn{now: s.now}, &j.Job)
-	if err := s.insert(j, ""); err != nil {
+	var note string
+	if input.request.Replicas {
+		admitted := s.req.planning
+		planned := admitted.write.jobs[j.ID]
+		j.State, j.Attempt = planned.State, planned.Attempt
+		note = admitted.write.notes[j.ID]
+	}
+	if err := s.insert(j, note); err != nil {
 		return err
 	}
 	s.Child++

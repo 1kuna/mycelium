@@ -131,18 +131,20 @@ type Limits struct {
 }
 
 type Store struct {
-	db        *sql.DB
-	lock      *os.File
-	dir, file os.FileInfo
-	limits    Limits
-	writer    sync.Mutex
-	snapshot  sync.Mutex
-	mu        sync.Mutex
-	head      generation
-	changed   chan struct{}
-	pins      map[int64]int
-	stats     Stats
-	closed    bool
+	// SeedCheckpoint observes disk use at each durable conversion boundary.
+	SeedCheckpoint func()
+	db             *sql.DB
+	lock           *os.File
+	dir, file      os.FileInfo
+	limits         Limits
+	writer         sync.Mutex
+	snapshot       sync.Mutex
+	mu             sync.Mutex
+	head           generation
+	changed        chan struct{}
+	pins           map[int64]int
+	stats          Stats
+	closed         bool
 	// Only used to select intern candidates. Equality always checks bytes.
 	bucket func([32]byte) [32]byte
 }

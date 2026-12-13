@@ -93,7 +93,8 @@ func (q *Queue) snapshot() contract.Snapshot {
 	running := map[string][]contract.RunningAttempt{}
 	current := map[string]*contract.RunningAttempt{}
 	replacementUntil := map[string]time.Time{}
-	for _, a := range q.attempts {
+	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
+		a := q.attempts[id]
 		j := q.jobs[a.Ref.Job]
 		ra := q.attemptView(a)
 		if a.StartedAt != nil {
@@ -518,6 +519,13 @@ func demandRank(class string) int {
 
 // neededKeys ranks live cache demand and optionally protects registrations.
 func (q *Queue) neededKeys(protectRegistered bool) map[string]string {
+	if !protectRegistered && q.liveDemand != nil {
+		return q.liveDemand
+	}
+	return q.collectDemand(protectRegistered, nil)
+}
+
+func (q *Queue) collectDemand(protectRegistered bool, onLive func(map[string]string)) map[string]string {
 	out := map[string]string{}
 	need := func(key, class string) {
 		if old, ok := out[key]; key != "" && (!ok || demandRank(class) < demandRank(old)) {
@@ -547,6 +555,9 @@ func (q *Queue) neededKeys(protectRegistered bool) map[string]string {
 			need(k, j.Spec.Class)
 		}
 		variantDemand(q.variants[j.ID], j.Spec.Class, need)
+	}
+	if onLive != nil {
+		onLive(out)
 	}
 	for digest := range protected {
 		registrationDemand(q.exts[digest], need)

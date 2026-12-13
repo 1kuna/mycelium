@@ -288,3 +288,13 @@ func TestDemandInstallEnvelope(t *testing.T) {
 		t.Fatal(n, rows.Err())
 	}
 }
+
+func (w *worker) demandNeeded(key string) bool {
+	d := &w.demand
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.current || d.db == nil || !w.clock.Now().Before(d.expires) || d.target.Next != 0 && w.clock.Now().UnixNano() >= d.target.Next {
+		return false
+	}
+	return d.holds(key, "")
+}

@@ -342,9 +342,14 @@ func (q *Queue) resolveExtension(s *contract.Spec) (*contract.Extension, error) 
 	}
 	if s.ExtensionDigest == "" {
 		name, version, _ := strings.Cut(s.Extension, "@")
-		for _, e := range q.exts {
-			if e.Name == name && (version == "" || e.Version == version) {
-				s.ExtensionDigest = e.Digest
+		if version == "" {
+			s.ExtensionDigest = q.latestExt[name]
+		} else {
+			for _, e := range q.exts {
+				if e.Name == name && e.Version == version {
+					s.ExtensionDigest = e.Digest
+					break
+				}
 			}
 		}
 	}
@@ -424,8 +429,12 @@ func reupload(field string) error {
 
 // prepareJobs freezes each piece's execution identity before taking q.mu.
 func prepareJobs(spec contract.Spec, fp, notify string) []*store.Job {
+	return prepareJobsWithIDs(spec, fp, notify, func(int) string { return newID() })
+}
+
+func prepareJobsWithIDs(spec contract.Spec, fp, notify string, id func(int) string) []*store.Job {
 	sib := siblingRecipe(spec)
-	j := submissionJob(spec, fp, notify, func(int) string { return newID() })
+	j := submissionJob(spec, fp, notify, id)
 	j.WorkRecipe, j.MemoryRecipe = sib, memoryRecipe(spec)
 	jobs := []*store.Job{j}
 	for i := range j.Children {
