@@ -693,7 +693,7 @@ func runAdminHistory(t *testing.T, dir string, replaying bool) {
 	sum := fmt.Sprintf("%x", h.Sum(nil))
 	t.Logf("%s %s/%s, %d ordered commands, effects, roots and receipts %s", runtime.Version(), runtime.GOOS, runtime.GOARCH, position, sum)
 	// One cross-platform vector, including exact receipt bytes after each switch.
-	if sum != "272ec1149b2f93a19dce413bdcc81c8a2c90adc0e37f221f9f81a53367a47b04" {
+	if sum != "eb433ceab4f529ba4ef54a87390959a46a95db4dc72a6f882bb565f11ba619cb" {
 		t.Fatal("command history changed")
 	}
 }

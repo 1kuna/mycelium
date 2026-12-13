@@ -12,7 +12,8 @@ func TestIndexedGenerations(t *testing.T) {
 	dir := t.TempDir()
 	s := open(t, dir)
 	key := func(n int) Key { return Key{Space: Fact, Seq: uint64(n + 1)} }
-	// Fill more than one sealing step. Preserve aliases across page splits
+	const indexBatch = 2048
+	// Fill several radix branches. Preserve aliases across page splits
 	// and the removal of a prefix that includes their original keys.
 	update(t, s, func(b *Batch) error {
 		for i := range indexBatch + leafCapacity + 1 {
@@ -51,10 +52,12 @@ func TestIndexedGenerations(t *testing.T) {
 		if step == leafCapacity/2 {
 			// A single decision can rewrite the same leaf thousands of
 			// times before collection is possible.
-			var orphan bool
-			if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM index_pages p
- WHERE NOT EXISTS(SELECT 1 FROM directory d WHERE d.page=p.id))`).Scan(&orphan); err != nil || orphan {
-				t.Fatal("unreferenced private leaf before collection", err)
+			before := scalar(t, s, "SELECT count(*) FROM index_pages")
+			if err := s.markIndex(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if after := scalar(t, s, "SELECT count(*) FROM index_pages"); before != after {
+				t.Fatalf("%d unreferenced private pages before collection", before-after)
 			}
 			if err := s.Close(); err != nil {
 				t.Fatal(err)
@@ -117,4 +120,52 @@ func TestIndexedGenerations(t *testing.T) {
 	}
 	update(t, s, func(b *Batch) error { return b.Delete(key(0)) })
 	checkValue(t, s, key(indexBatch+leafCapacity+1), "new")
+}
+
+// Every voter must finish the same tiny edit in a fixed number of durable
+// steps, even when the installation retains many years of old references.
+func TestIndexedEditCost(t *testing.T) {
+	ctx := t.Context()
+	var steps uint64
+	for _, count := range []int{1, leafCapacity + 1, 2049} {
+		s := open(t, t.TempDir())
+		first := Key{Space: Fact, Owner: 1}
+		update(t, s, func(b *Batch) error {
+			if err := put(b, first, "old"); err != nil {
+				return err
+			}
+			for i := 1; i < count; i++ {
+				if err := b.Link(Key{Space: Fact, Owner: uint64(i + 1)}, 0, first); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err := s.PrepareIndex(ctx); err != nil {
+			t.Fatal(err)
+		}
+		binding := Binding{Base: s.Current(), Next: Position{2, 1, 2}, Command: sha256.Sum256([]byte("constant"))}
+		for {
+			seal, done, err := s.StepIndexed(ctx, binding, steps, func(b *Batch, _ *Cursor) (bool, error) {
+				return true, put(b, Key{Space: Configuration, Owner: 1}, "x")
+			})
+			if err != nil {
+				t.Fatalf("%d references: %v", count, err)
+			}
+			if !done {
+				continue
+			}
+			steps = seal.Steps
+			if err := s.Publish(ctx, binding, seal); err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+		if err := s.Read(ctx, func(v *View) error { return v.Verify() }); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
