@@ -31,14 +31,15 @@ import (
 
 // QueueConfig is one queue node.
 type QueueConfig struct {
-	DB          string // the queue database
-	FileStore   FileStoreConfig
-	Clock       contract.Clock
-	Retention   time.Duration // file retention, MY-47's 72 h by default; 0 keeps everything
-	NASRoot     string        // accepted checkpoints are mirrored here, when set
-	Hook        string        // health hook executable
-	NotifyAllow []string      // receivers besides public HTTPS
-	API         api.Options
+	DB           string // the queue database
+	FileStore    FileStoreConfig
+	StorageTrial *files.StorageTrial // disposable dev sessions only
+	Clock        contract.Clock
+	Retention    time.Duration // file retention, MY-47's 72 h by default; 0 keeps everything
+	NASRoot      string        // accepted checkpoints are mirrored here, when set
+	Hook         string        // health hook executable
+	NotifyAllow  []string      // receivers besides public HTTPS
+	API          api.Options
 }
 
 // QueueNode is a running queue authority and its HTTP surface.
@@ -99,7 +100,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 	ctx := context.Background()
 	// Placed bytes are indexed so an upload no job names is condemned too.
 	// Reused bytes are named again, so retention keeps them for their sender.
-	blobs, err := files.OpenStore(root, floor, files.OnCapacityRefused(func(stage, remedy string, bytes uint64) {
+	blobs, err := files.OpenStore(root, floor, files.WithStorageTrial(cfg.StorageTrial), files.OnCapacityRefused(func(stage, remedy string, bytes uint64) {
 		if err := n.Queue.RecordStoreRefusal(host, stage, remedy, bytes); err != nil {
 			log.Printf("queue: could not record storage refusal: %v", err)
 		}
@@ -178,7 +179,17 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 // add the install handlers, which need the open queue.
 func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 	o.Resolve, o.Portability, o.NotifyAllow = env.Resolve, env.Portability, n.cfg.NotifyAllow
-	return api.Handler(n.health(), n.Blobs, o)
+	h := api.Handler(n.health(), n.Blobs, o)
+	if trial := n.cfg.StorageTrial; trial != nil {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Myce-Storage", "simulated domains")
+			if warning := trial.Warning(); warning != "" {
+				w.Header().Set("X-Myce-Storage-Warning", warning)
+			}
+			h.ServeHTTP(w, r)
+		})
+	}
+	return h
 }
 
 // tickEvery is the driver's period for clocked decisions (loss after a

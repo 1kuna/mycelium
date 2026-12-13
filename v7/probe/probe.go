@@ -69,8 +69,10 @@ func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
 		Sandbox:     runtime.Sandboxes(),
 		Containment: containment(p.cfg.Slice),
 		Role:        p.cfg.Role,
+		StorageRole: p.cfg.StorageRole,
 	}
 	if p.cfg.Role == "interactive" {
+		inv.StorageRole = contract.NoRetainedData
 		inv.SliceGB, inv.SliceCores = p.cfg.SliceGB, p.cfg.SliceCores
 	}
 	inv.Kind = kind(devices)

@@ -42,3 +42,17 @@ func TestQueueCheckFileStoreUsesStartupValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestQueueCheckStorageExcludesHostsBeforeProbing(t *testing.T) {
+	for _, candidate := range []string{
+		`{"Worker":{"role":"interactive"},"Roots":[{"Role":"store"}]}`,
+		`{"Worker":{"role":"node"},"InteractiveReserveGB":12,"Roots":[{"Role":"offer"}]}`,
+		`{"Worker":{"role":"services","storage_role":"no-retained-data"},"Roots":[{"Role":"share"}]}`,
+	} {
+		var out, errOut bytes.Buffer
+		code := run([]string{"queue", "check-storage", "--inventory"}, strings.NewReader(`{"Candidate":`+candidate+`}`), &out, &errOut)
+		if code == 0 || out.Len() != 0 || !strings.Contains(errOut.String(), "no retained data") {
+			t.Fatalf("exit %d: %q %q", code, out.String(), errOut.String())
+		}
+	}
+}

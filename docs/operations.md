@@ -490,6 +490,95 @@ a maximum sync of 100 ms, zero missed fleet check-ins, and measured
 progress from both streams. Apply and check the approved budget on the
 installed worker unit before reopening production grants.
 
+### Qualify a fleet storage layout
+
+Use this gate for [fleet storage](design-fleet-storage.md) before co-locating
+control, compute and storage. The existing cold-tier trial above covers the
+current release. The new writers run only on disposable `myce dev` roots.
+The offline command below checks operator evidence. It grants no live role.
+
+1. Schedule an isolated native replica of the intended layout. Record the
+   release, OS and filesystem versions, device ancestry through the physical
+   host, control CPU and memory reserves, service budgets, mount options and
+   workload in a private manifest. Use existing separate ext4 journals with
+   barriers, or a fully allocated direct-I/O control loop with working
+   flushes. On APFS reserve the control peak on a separate volume. Include
+   seed, WAL, voter log, snapshots, catch-up and recovery. Keep the file
+   store, worker state (attempts, scratch, logs, temporary files) and cache
+   (downloads, environments, builds) outside every protected filesystem.
+   Constrain the worker and all its descendants to these data roots. Check
+   their open files and mounts during each phase, including nested mounts.
+   Reject any unaccounted writer, unknown backing or lost flush.
+2. For each already-awake machine, prepare a private JSON report like this
+   one. Substitute actual absolute directories, physical domain IDs, the
+   installed worker inventory, current shared profile reserve in GiB, peak
+   control reserve in bytes and manifest digest. Use the APFS container
+   UUID as Pool on macOS. Use the outer allocation pool for loop images.
+   List all essential host, disk, appliance and gateway dependencies under
+   Backing. Add a service root for every critical filesystem. A mounted
+   CIFS share needs Role `share` and its absolute `Mount` above `Path`.
+   Use `offer` for an owner-selected directory. An inventory consisting
+   solely of offers can check a fixed NTFS data drive on Windows.
+
+   ```json
+   {
+     "Candidate": {
+       "Worker": {"role": "node"},
+       "InteractiveReserveGB": 0,
+       "Reserve": 8589934592,
+       "Workload": "MANIFEST_DIGEST",
+       "Roots": [
+         {"Role":"control","Path":"CONTROL","Pool":"P1","Backing":["DISK"]},
+         {"Role":"service","Path":"SERVICE","Pool":"P1","Backing":["DISK"]},
+         {"Role":"state","Path":"STATE","Pool":"P2","Backing":["DISK"]},
+         {"Role":"cache","Path":"CACHE","Pool":"P2","Backing":["DISK"]},
+         {"Role":"store","Path":"STORE","Pool":"P2","Backing":["DISK"]}
+       ]
+     }
+   }
+   ```
+
+3. Run `myce queue check-storage --inventory < report.json` and save the
+   layout digest. Repeat before each arm and after a restart. Requalify
+   on change. In private scratch under each offered root, sync 8 MiB of
+   random data and its parent directory. Close, reopen and verify SHA-256.
+   Use direct readback and verify server-side stable flush on the NAS.
+   Detach the scratch share and require a refusal without local creation.
+   Test the independent stop marker above with the API unavailable. On a
+   missed check-in, service deadline or sync over 100 ms, stop issuing
+   bulk I/O within one second. A failed abort rehearsal blocks both arms.
+4. Capture ten idle minutes with at least 300 FULL syncs and normal
+   check-ins. Trace every SQLite, WAL, voter log, snapshot and directory
+   sync with monotonic timestamps. Record expected check-ins per worker
+   per window, service request durations, writeback stalls and per-stream
+   progress. Stop on a trace gap or any gate failure.
+5. Run two fresh arms for at least 1,800 continuous seconds **each**.
+   Use identical approved load, request cadence, filesystem, priorities,
+   concurrency and starting free space. Run sustained service requests
+   and keep workers busy. Repeat cold large locked builds, verified repair
+   copies, full checkpoints and real Raft learner catch-up concurrently.
+   From an ordinary job repeatedly write and sync a 64 MiB burst and then
+   create 23,000 small files without delays, also exercising the largest
+   intended job bursts. Use disposable scratch, recycle each batch and
+   preserve the floor. Record completed cycles for every stream. Keep
+   arbitrary job writes unpaced throughout. The **Control** arm has no
+   kernel cap or application pacing. For **Trial** change only managed
+   copy pacing, keeping background priority and the job workload fixed.
+   On failure reduce competing work or change layout and repeat both arms.
+   If any required workload or telemetry is unavailable, leave the layout
+   unqualified.
+6. Add top-level `Control` and `Trial` objects to the report. Each needs
+   `Layout` (the digest), `Seconds`, `Syncs`, `MaxSyncUS`, `ExpectedCheckins`,
+   `Checkins` (on-time windows only), `ServiceRequests`, `MaxServiceUS`,
+   `DeadlineUS`, `Builds`, `Bursts`, `Repairs`, `Checkpoints`, `Catchups`,
+   `UnpacedJobs`, `Uncapped` and `UnpacedBulk`. Use integer microseconds
+   rounded up and the service's predeclared deadline. Repeat for each
+   service. Require at least 300 syncs, maximum 100,000 µs, zero missed
+   check-ins and every deadline met in both arms. Run
+   `myce queue check-storage < report.json` against the same mounted roots.
+   Keep the report and traces together privately. Independently review
+   before activation. Never wake a worker or inhibit sleep for storage.
+
 ### Configure a v7 queue cold tier
 
 The queue keeps its database, uploads and newly published blobs on its local

@@ -729,3 +729,239 @@ func TestColdTierExpiryDoesNotResurrectColdCopyDuringOutage(t *testing.T) {
 		t.Fatalf("expired cold copy remains: %v", err)
 	}
 }
+
+func TestStorageDiscovery(t *testing.T) {
+	parent := t.TempDir()
+	if _, _, err := openBase(parent, parent, ""); err == nil {
+		t.Fatal("unmounted share became a local directory")
+	}
+	base, id, err := openBase(parent, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base.root.Close()
+	if _, _, err := openBase(parent, "", "other"); err == nil {
+		t.Fatal("accepted a replaced identity")
+	}
+	base, _, err = openBase(parent, "", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer base.root.Close()
+	name := base.root.Name()
+	if err := os.Rename(name, name+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(name, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := base.copy(t.Context(), strings.NewReader("data"), refOf([]byte("data")), nil); err == nil {
+		t.Fatal("published through a replaced root")
+	}
+	a := baseRoute{"gateway", "share-a", []string{"appliance"}}
+	for _, b := range []baseRoute{
+		{"other", "share-b", []string{"appliance"}},
+		{"gateway", "other", []string{"disk"}},
+		{"guest", "other", []string{"gateway"}},
+		{"other", "share-a", []string{"disk"}},
+		{"unknown", "other", nil},
+	} {
+		if a.independent(b) || b.independent(a) {
+			t.Fatalf("counted aliases twice: %+v", b)
+		}
+	}
+}
+
+func TestStorageBackfill(t *testing.T) {
+	root := t.TempDir()
+	trial, err := NewStorageTrial(root, "single", []string{"first"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer trial.Close()
+	store, err := OpenStore(t.TempDir(), 0, WithStorageTrial(trial))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := refOf([]byte("name"))
+	if err := store.Put(t.Context(), bytesReader("name"), ref); err != nil {
+		t.Fatal(err)
+	}
+	upload := refOf([]byte("prefix and rest"))
+	if err := store.createUpload(upload); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.readUpload(upload.SHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.appendUpload(st, bytesReader("prefix")); err != nil {
+		t.Fatal(err)
+	}
+	if trial.Warning() != "One copy · no failover" {
+		t.Fatal("missing warning")
+	}
+	if err := trial.add(root, "excluded", contract.Inventory{Role: "node", StorageRole: contract.NoRetainedData}); err == nil {
+		t.Fatal("no-retention machine enrolled")
+	}
+	if _, err := os.Stat(filepath.Join(root, "excluded")); !missing(err) {
+		t.Fatal("discovery touched an excluded root")
+	}
+	if err := trial.add(root, "second", contract.Inventory{Role: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	if trial.Warning() != "" {
+		t.Fatal(trial.Warning())
+	}
+	if err := trial.SetOnline("first", false); err != nil {
+		t.Fatal(err)
+	}
+	readBlob(t, store, ref, "name")
+	prefix, err := trial.open("prefix/" + upload.SHA256)
+	if err != nil || prefix == nil {
+		t.Fatalf("missing prefix: %v", err)
+	}
+	got, err := io.ReadAll(prefix)
+	prefix.Close()
+	if err != nil || string(got) != "prefix" || trial.Warning() != "10 bytes below required coverage" {
+		t.Fatalf("prefix %q, %v, %s", got, err, trial.Warning())
+	}
+	if err := store.Put(t.Context(), bytesReader("new"), refOf([]byte("new"))); err == nil {
+		t.Fatal("outage downgraded required copies")
+	}
+	st, err = store.readUpload(upload.SHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.appendUpload(st, bytesReader(" and rest")); err == nil {
+		t.Fatal("accepted a complete prefix on only one base")
+	}
+	if head, err := store.uploadOffset(upload.SHA256); err != nil || head.Offset != 6 {
+		t.Fatalf("lost coverage advanced HEAD: %+v %v", head, err)
+	}
+	if err := trial.SetOnline("first", true); err != nil {
+		t.Fatal(err)
+	}
+	free := uint64(100)
+	admit := func(trusted bool, run func() error) error {
+		return trial.AdmitLearner("first", trusted, 80, func() uint64 { return free }, run)
+	}
+	if admit(false, func() error { return nil }) == nil {
+		t.Fatal("inherited trust from storage")
+	}
+	if err := admit(true, func() error { free = 79; return nil }); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("spent the control reserve: %v", err)
+	}
+	free = 100
+	if err := admit(true, func() error { return trial.SetOnline("second", false) }); err == nil {
+		t.Fatal("admitted after a topology change")
+	}
+	if err := trial.SetOnline("second", true); err != nil {
+		t.Fatal(err)
+	}
+	peer := trial.bases[1].root
+	// Let one append reach disk before the second base fails. A retry
+	// must replace the unacknowledged tail, even with different bytes.
+	progress := trialName("prefix/" + upload.SHA256)
+	if err := peer.Rename(progress, "disconnected"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.appendUpload(st, bytesReader(" rejected")); err == nil {
+		t.Fatal("accepted an append without the second prefix")
+	}
+	if err := peer.Rename("disconnected", progress); err != nil {
+		t.Fatal(err)
+	}
+	if head, err := store.uploadOffset(upload.SHA256); err != nil || head.Offset != 6 {
+		t.Fatalf("partial write advanced HEAD: %+v %v", head, err)
+	}
+	prefix, err = trial.open("prefix/" + upload.SHA256)
+	if err != nil || prefix == nil {
+		t.Fatalf("lost accepted prefix: %v", err)
+	}
+	got, err = io.ReadAll(prefix)
+	prefix.Close()
+	if err != nil || string(got) != "prefix" {
+		t.Fatalf("uncommitted tail visible: %q %v", got, err)
+	}
+	st, err = store.appendUpload(st, bytesReader(" and rest"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.finishUpload(st); err != nil {
+		t.Fatal(err)
+	}
+	readBlob(t, store, upload, "prefix and rest")
+	if err := peer.Rename(ref.SHA256, "detached"); err != nil {
+		t.Fatal(err)
+	}
+	if err := admit(true, func() error { return nil }); err == nil {
+		t.Fatal("learner relied on a missing copy")
+	}
+	readBlob(t, store, ref, "name")
+	if err := peer.Rename("detached", ref.SHA256); err != nil {
+		t.Fatal(err)
+	}
+	if err := admit(true, func() error {
+		readBlob(t, store, ref, "name")
+		return store.Put(t.Context(), bytesReader("during"), refOf([]byte("during")))
+	}); err != nil || !trial.bases[0].learner {
+		t.Fatalf("admission on a serving base: %v", err)
+	}
+	readBlob(t, store, refOf([]byte("during")), "during")
+}
+
+func TestStorageQualification(t *testing.T) {
+	l := StorageLayout{Reserve: 5 * gib, Workload: "mix"}
+	var samples []rootSample
+	for i, role := range []string{"control", "service", "store", "state", "cache"} {
+		l.Roots = append(l.Roots, StorageRoot{Role: role, Pool: "shared", Backing: []string{"disk"}})
+		samples = append(samples, rootSample{Volume: strconv.Itoa(i), Directory: role, Mount: role, Free: 50 * gib, Total: 200 * gib})
+	}
+	inspect := func() (string, error) { return l.inspect(samples) }
+	id, err := inspect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	samples[4].Volume = samples[1].Volume
+	if _, err := inspect(); err == nil {
+		t.Fatal("cache overlaps a critical service")
+	}
+	samples[4].Volume = samples[0].Volume
+	if _, err := inspect(); err == nil {
+		t.Fatal("cache overlaps control")
+	}
+	samples[4].Volume = "4"
+	samples[0].Free = 44 * gib
+	if _, err := inspect(); err == nil {
+		t.Fatal("admitted with reserve full")
+	}
+	run := NativeRun{Layout: id, Seconds: 1800, Syncs: 300, MaxSyncUS: 100000, ExpectedCheckins: 1800, Checkins: 1800,
+		ServiceRequests: 1800, MaxServiceUS: 9000, DeadlineUS: 10000, Builds: 2, Bursts: 2, Repairs: 2, Checkpoints: 2, Catchups: 2, UnpacedJobs: true, Uncapped: true}
+	report := storageReport{Candidate: l, Control: run, Trial: run}
+	report.Control.Uncapped, report.Control.UnpacedBulk = true, true
+	if err := report.qualify(id); err != nil {
+		t.Fatal(err)
+	}
+	for _, breakRun := range []func(*NativeRun){
+		func(r *NativeRun) { r.Seconds-- }, func(r *NativeRun) { r.MaxSyncUS++ }, func(r *NativeRun) { r.Checkins-- },
+		func(r *NativeRun) { r.MaxServiceUS = 10001 }, func(r *NativeRun) { r.UnpacedJobs = false },
+		func(r *NativeRun) { r.Catchups = 0 }, func(r *NativeRun) { r.Layout = "replaced" },
+	} {
+		for _, control := range []bool{true, false} {
+			bad := report
+			if control {
+				breakRun(&bad.Control)
+			} else {
+				breakRun(&bad.Trial)
+			}
+			if bad.qualify(id) == nil {
+				t.Fatalf("accepted %+v", bad)
+			}
+		}
+	}
+	report.Control.Uncapped = false
+	if report.qualify(id) == nil {
+		t.Fatal("accepted capped baseline")
+	}
+}

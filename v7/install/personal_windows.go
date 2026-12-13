@@ -193,20 +193,8 @@ func windowsDataPath(app, want string) (string, error) {
 	if windowsInside(app, dst) || windowsInside(dst, app) {
 		return "", errors.New("choose a directory outside the worker installation")
 	}
-	name := windows.StringToUTF16Ptr(parent)
-	var volume [32768]uint16
-	if err := windows.GetVolumePathName(name, &volume[0], uint32(len(volume))); err != nil {
+	if err := localfs.CheckDataDrive(parent); err != nil {
 		return "", err
-	}
-	if windows.GetDriveType(&volume[0]) != windows.DRIVE_FIXED {
-		return "", errors.New("choose a fixed local data drive")
-	}
-	var fs [64]uint16
-	if err := windows.GetVolumeInformation(&volume[0], nil, 0, nil, nil, nil, &fs[0], uint32(len(fs))); err != nil {
-		return "", err
-	}
-	if windows.UTF16ToString(fs[:]) != "NTFS" {
-		return "", errors.New("choose an NTFS volume for WSL and native job permissions")
 	}
 	free, total, err := localfs.Usage(parent)
 	if err != nil {

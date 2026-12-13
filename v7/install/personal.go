@@ -100,7 +100,6 @@ func personalCmd(ctx context.Context, args []string, stdin io.Reader, stderr io.
 			if err != nil {
 				return err
 			}
-			s.Manual = true
 			if err := s.checkWorkerIdle(ctx); err != nil {
 				return err
 			}
@@ -119,7 +118,7 @@ func personalCmd(ctx context.Context, args []string, stdin io.Reader, stderr io.
 			}
 			n = s.Node
 		} else {
-			s := Setup{Layout: l, Node: n, Manual: true, priorSlice: n.Slice}
+			s := Setup{Layout: l, Node: n, priorSlice: n.Slice}
 			if err := s.checkWorkerIdle(ctx); err != nil {
 				return err
 			}

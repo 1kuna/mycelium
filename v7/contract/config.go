@@ -18,8 +18,9 @@ type NodeConfig struct {
 	Hidden        []string      `json:"hidden_credentials,omitempty"` // credential files an earlier install used (r6.77's environment file, ...): kept for rollback, never readable by jobs
 	StateRoot     string        `json:"state_root"`                   // v7 state, beside r6.77's; the queue claims its root with .myce-format = "v7"
 	CacheRoot     string        `json:"cache_root"`
-	NASRoot       string        `json:"nas_root,omitempty"` // checkpoint mirror and shared inputs
-	Role          string        `json:"role,omitempty"`     // node | services | interactive
+	NASRoot       string        `json:"nas_root,omitempty"`     // checkpoint mirror and shared inputs
+	Role          string        `json:"role,omitempty"`         // node | services | interactive
+	StorageRole   string        `json:"storage_role,omitempty"` // discovery policy, separate from compute
 	Personal      bool          `json:"personal,omitempty"`
 	WSLDistro     string        `json:"wsl_distro,omitempty"`
 	PersonalApp   bool          `json:"personal_app,omitempty"`

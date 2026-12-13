@@ -49,6 +49,12 @@ func main() {
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		switch {
+		case len(args) > 1 && args[0] == "queue" && args[1] == "check-storage":
+			inventory := len(args) == 3 && args[2] == "--inventory"
+			if len(args) != 2 && !inventory {
+				return roleExit(stderr, errors.New("usage: myce queue check-storage [--inventory] < REPORT"))
+			}
+			return roleExit(stderr, files.CheckStorage(context.Background(), stdin, stdout, inventory))
 		case len(args) > 1 && args[0] == "queue" && args[1] == "check-file-store":
 			return roleExit(stderr, checkFileStore(args[2:], stdout, stderr))
 		case args[0] == "queue":

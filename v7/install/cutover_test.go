@@ -98,8 +98,14 @@ func TestInPlaceSwapOfPinnedWorker(t *testing.T) {
 		t.Fatalf("shared host allowances not carried: %v GB, %v cores", cfg.SliceGB, cfg.SliceCores)
 	}
 	// A reinstall keeps what the first install wrote; flags still win.
-	if code := Main([]string{"install", "worker", "--root", root, "--reserve-host-memory-gb", "6"}, &out, &errOut); code != 0 {
+	if code := Main([]string{"install", "worker", "--root", root, "--reserve-host-memory-gb", "6", "--storage-role", contract.NoRetainedData}, &out, &errOut); code != 0 {
 		t.Fatalf("reinstall exit %d: %s", code, errOut.String())
+	}
+	if code := Main([]string{"install", "worker", "--root", root}, &out, &errOut); code != 0 {
+		t.Fatalf("carry storage role: %s", errOut.String())
+	}
+	if again, err := client.ReadInstalled(l.Config()); err != nil || again.StorageRole != contract.NoRetainedData {
+		t.Fatalf("storage role lost across reinstall: %q %v", again.StorageRole, err)
 	}
 	if again, _ := client.ReadInstalled(l.Config()); again.NASRoot != "/mnt/fleet" || again.Role != "interactive" || again.ReserveGB != 6 || again.Slice != cfg.Slice || again.SliceGB != 6 || again.SliceCores != 3 {
 		t.Fatalf("reinstall: nas %q role %q reserve %v slice %q", again.NASRoot, again.Role, again.ReserveGB, again.Slice)

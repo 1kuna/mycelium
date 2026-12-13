@@ -156,7 +156,6 @@ type Setup struct {
 	Node       contract.NodeConfig
 	Token, Pin string
 	Identity   string // queue: the previous install's joining identity, carried over so existing pins keep matching
-	Manual     bool   // app-managed worker: load its service without starting it
 	priorSlice string // the installed worker's cgroup, even if this install changes it
 }
 
@@ -185,6 +184,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	} else {
 		f.Float64Var(&n.ReserveGB, "reserve-host-memory-gb", 0, "host RAM the owner keeps for itself")
 		f.StringVar(&n.Role, "role", "node", "node, services, or interactive (a shared host that lends a slice, MY-45, MY-62)")
+		f.StringVar(&n.StorageRole, "storage-role", "", "storage discovery: no-retained-data excludes bases and fleet caches")
 		f.Float64Var(&n.SliceGB, "slice-gb", 0, "interactive host: the RAM slice it lends")
 		f.Float64Var(&n.SliceCores, "slice-cores", 0, "interactive host: the CPU cores it lends")
 		f.StringVar(&n.Slice, "cgroup-slice", "", "Linux: the worker's delegated cgroup v2 slice")
@@ -210,6 +210,9 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		}
 	}
 	prev.carry(&n, func(name string) bool { return isSet(f, name) })
+	if n.StorageRole != "" && n.StorageRole != contract.NoRetainedData {
+		return errors.New("storage-role must be no-retained-data or empty for automatic discovery")
+	}
 	token, pin := prev.authority()
 	token = cmpOr(os.Getenv(contract.EnvToken), token)
 	if token == "" {
@@ -292,6 +295,7 @@ type previous struct {
 	DB          string   `json:"db"`
 	StateDir    string   `json:"state_dir"` // r6.77 only
 	Personal    bool     `json:"personal"`
+	PersonalApp bool     `json:"personal_app"`
 	Path        string   `json:"path"`         // the service PATH, r6.77's included
 	HealthHook  string   `json:"health_hook"`  // v7; r6.77's comes from its unit's drop-ins (dropInEnv)
 	NotifyAllow []string `json:"notify_allow"` // v7; r6.77's comes from its unit's drop-ins (dropInEnv)
@@ -305,6 +309,7 @@ type previous struct {
 	ReserveGB     float64  `json:"reserve_gb"`       // v7
 	ReserveHostGB float64  `json:"reserve_host_memory_gb"`
 	Role          string   `json:"role"` // v7: node|services|interactive; r6.77: the install role
+	StorageRole   string   `json:"storage_role"`
 	SliceGB       float64  `json:"slice_gb"`
 	SliceCores    float64  `json:"slice_cores"`
 	Slice         string   `json:"slice"` // v7: the delegated cgroup; r6.77: a systemd Slice=, not carried
@@ -313,6 +318,14 @@ type previous struct {
 	ExecuteRoots  []string `json:"native_execute_roots"` // r6.77
 
 	legacy bool
+}
+
+// An invite can change fleets. Carry the owner's storage policy independently
+// of settings such as the native roots granted to the previous fleet.
+func (p previous) carryStorageRole(n *contract.NodeConfig, explicit bool) {
+	if !p.legacy && !explicit && p.StorageRole != "" {
+		n.StorageRole = p.StorageRole
+	}
 }
 
 // carry fills every setting the previous install had and no flag set, so an
@@ -346,6 +359,7 @@ func (p previous) carry(n *contract.NodeConfig, set func(string) bool) {
 		keepGB("reserve-host-memory-gb", &n.ReserveGB, max(p.ReserveGB, p.ReserveHostGB))
 		keepList("native-read-root", &n.ReadRoots, p.ReadRoots)
 		keepList("native-exec-root", &n.ExecRoots, append(p.ExecRoots, p.ExecuteRoots...))
+		p.carryStorageRole(n, set("storage-role"))
 		if !p.legacy {
 			keep("role", &n.Role, p.Role)
 			keepGB("slice-gb", &n.SliceGB, p.SliceGB)
@@ -567,12 +581,17 @@ func Plan(l Layout, n contract.NodeConfig) (Setup, error) {
 	n.StateRoot = l.State()
 	n.Host = cmpOr(prev.Host, n.Host)
 	if l.Role == "worker" && !prev.legacy {
+		// The app registers a machine while Off, before its first job.
+		// A reinstall must keep that enrollment and leave startup to the owner.
+		if prev.PersonalApp {
+			n.PersonalApp, n.Personal = true, true
+		}
 		held, err := worker.HasCustodyLedger(n.StateRoot)
 		if err != nil {
 			return Setup{}, fmt.Errorf("inspect worker custody ledger: %w", err)
 		}
 		switch {
-		case !held:
+		case !held && !prev.PersonalApp:
 			host, _ := os.Hostname()
 			n.Host = cmpOr(host, "worker") + "-" + strings.ToLower(rand.Text()[:16])
 		case n.Host == "":
@@ -772,7 +791,7 @@ func (s Setup) start(ctx context.Context) error {
 	}
 	unit := filepath.Base(s.Unit())
 	if s.OS == "linux" {
-		if s.Manual {
+		if s.Node.PersonalApp {
 			return Service(ctx, "systemctl", "--user", "daemon-reload")
 		}
 		activate := []string{"restart", "--no-block", unit}
@@ -791,7 +810,7 @@ func (s Setup) start(ctx context.Context) error {
 	if err := Service(ctx, "launchctl", "bootstrap", domain, s.Unit()); err != nil {
 		return err
 	}
-	if s.Manual {
+	if s.Node.PersonalApp {
 		return nil
 	}
 	return Service(ctx, "launchctl", "kickstart", domain+"/local.mycelium."+s.Role) // a personal agent has no RunAtLoad

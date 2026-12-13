@@ -30,6 +30,10 @@ Smoke runs a plain entry offline with its frozen lock. For cached dependencies, 
 
 In a fresh project, create the adapter with `myce init --entry report --output report.json -- python scripts/report.py`. By default it runs committed `HEAD`. Commit the source and lock, ignore `.mycelium/receipts/` and the results directory, and write declared outputs inside the job folder. Test locally with `myce dev -- sh`.
 
+Rehearse storage with `myce dev --workers 3 --storage three -- sh`. Use `single` with one worker or `nas` or `part-time` with five. Domains are simulated on temporary local disk. **One copy · no failover** means losing that base loses access to the files.
+
+Storage discovery excludes interactive workers and hosts with a shared profile from bases and fleet caches. On Linux and macOS, operators can select the same role on a stopped worker with `myce install worker --storage-role no-retained-data`. Windows personal workers use the app's On/Off switch and have no storage role command. This release applies the role to discovery only. Attempt cleanup and disk admission follow the existing worker policy.
+
 Submit independent `pieces` together and chain dependent stages with `after`. Reserve `--class interactive` for live services. [Examples](references/quickstart.md) · [Inputs, keys, environments, isolation and pieces](references/submit.md) · [Classes](references/waiting.md#classes-and-preemption)
 
 For local agents on a fleet offering the [shared agent gateway](https://github.com/1kuna/mycelium/blob/main/docs/services.md#shared-agent-chat), set the OpenAI base URL to its HTTPS origin plus `/v1`, the API key to the caller bearer, and trust its certificate. Send `POST /v1/chat/completions` with `model: "qwen4-35b-a3b"` and `reasoning_effort` set to `none`, `low`, `high` or `xhigh`. Each request gets 256K usable context from the interactive DFlash 2 pool, and clients share its capacity automatically.

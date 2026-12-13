@@ -150,6 +150,9 @@ func TestInteractiveInventoryReportsItsSlice(t *testing.T) {
 	if err != nil || inv.Role != "interactive" || inv.SliceGB != 6 || inv.SliceCores != 3 {
 		t.Fatalf("inventory role %q slice %v GB %v cores: %v", inv.Role, inv.SliceGB, inv.SliceCores, err)
 	}
+	if inv.StorageRole != contract.NoRetainedData || inv.RetainsData(0) {
+		t.Fatal("interactive host offered retained storage")
+	}
 	s, err := probe.Memory(t.Context(), nil)
 	if err != nil || len(s.Pools) == 0 || s.Pools[0].CapacityBytes != inv.RAMBytes || s.Pools[0].SliceBytes != 6<<30 {
 		t.Fatalf("physical pool and slice: %+v %v", s.Pools, err)
