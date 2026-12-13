@@ -146,9 +146,28 @@ python -m mycelium.agent --origin "$HTTPS_ORIGIN" \
 Use the operator's certificate and private caller key file outside the
 project. The launcher keeps the bearer in the HTTPS client. A temporary
 loopback provider translates Codex Responses requests to Chat Completions,
-checks readiness and pins ready allocations. A cold turn requests a load. It accepts only `qwen4-35b-a3b`
-at high effort. On 409 retry the turn for a fresh allocation. On 503 back
+checks readiness and pins ready allocations. A cold turn requests a load.
+The adapter accepts only `qwen4-35b-a3b`. On 409 retry the turn for a fresh allocation. On 503 back
 off before retrying.
+
+Set `model_reasoning_effort = "xhigh"` in Codex's `config.toml`, append
+`-c model_reasoning_effort=xhigh` to the launcher for one session, or
+change effort in Codex during the session. The launcher accepts only that
+setting through `-c`. For paired runs use the same batch command with
+`-c model_reasoning_effort=high` and `-c model_reasoning_effort=xhigh`.
+
+The adapter reads each turn's effort. It forwards `none`, `low`, `high`
+and `xhigh` directly. If Codex omits effort, the template defaults to
+`high`. The adapter reports substitutions on stderr. It maps `medium`
+to `high` because the template rejects medium and defaults to high,
+breaking the tie between low and high. It maps `minimal` to `low` to keep
+thinking enabled, and `max` and `ultra` to the ceiling, `xhigh`.
+Other values fail before the gateway call.
+
+Qwen4's template puts the selected effort in a system instruction.
+With llama.cpp b13171, switching from high to xhigh changes that
+instruction while keeping the same reasoning token budget. Actual
+reasoning length and quality can vary.
 
 - Codex resolves project trust, sandboxing, networking and approvals from
   your settings and the project, just as in a native session. Check that
