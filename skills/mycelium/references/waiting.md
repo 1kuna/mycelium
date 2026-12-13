@@ -164,7 +164,7 @@ problem; its completion adds `next`. Fix everything listed, then resubmit with
 a new key ([submit](submit.md#source-and-keys)). A pieces parent fails once
 every piece settles and lists each distinct piece error.
 
-## Idle capacity
+## Portability gaps
 
 `myce status --sections idle` lists each idle slot (a card or a machine's
 CPU) beside the job that waits while it sits idle, with that job's reason code

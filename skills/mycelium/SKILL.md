@@ -5,9 +5,11 @@ description: "Use for fleet compute. Make jobs portable, submit work, size GPU a
 
 # Mycelium
 
-## 1. Run every job on every machine it can
+You make each job able to run on every machine it truthfully can: a variant for every platform that gives acceptable results, a shardable split where the code allows one, its true peak memory, and checkpoints. Mycelium owns placement and timing: it picks the machine and cards and starts the job when room opens anywhere, so free memory and idle cards are its inputs, not your plan.
 
-From the project root, `myce run --entry NAME --notify TARGET` submits an existing entry to any machine it fits. Use the project's [registered receiver](t3-binding.md). For a new project, [set up the CLI or Python client](setup-project.md) and [create an entry](#2-submit).
+## 1. Make the job portable
+
+From the project root, `myce run --entry NAME --notify TARGET` submits an existing entry. Use the project's [registered receiver](t3-binding.md). For a new project, [set up the CLI or Python client](setup-project.md) and [create an entry](#2-submit).
 
 - Include every backend that gives acceptable results, even if slower. One command can use `needs: {platform: [cuda, xpu, metal, cpu]}` and read `MYCE_DEVICE` (`cuda:0`, `xpu:0`, `mps`, `cpu`). Use `variants` when commands, environments or checks differ.
 - Lock dependencies for Linux x86_64 and aarch64 and macOS arm64. Windows PCs take a `target: {os: windows, arch: amd64, platform: cpu}` variant and, through WSL2, Linux amd64 CPU or CUDA work.
@@ -15,11 +17,10 @@ From the project root, `myce run --entry NAME --notify TARGET` submits an existi
 - For production, list explicit targets only for machine kinds whose output parity you've accepted. Compare output on a new kind, then run `myce parity add --project PROJECT --work extension:NAME --kind OS/ARCH/PLATFORM --evidence JOB_ID`.
 - Remove unnecessary machine lists and target restrictions. Use `advanced.pin` only for architecture or data residency, with the reason. [Locks, variants, pins and smoke tests](references/portability.md)
 
-Check coverage before submitting:
+Before submitting, find missing variants and wrong declarations:
 
 ```sh
-myce health                              # idle capacity and how to use it
-myce portability --entry NAME            # coverage, including new local variants
+myce portability --entry NAME            # machines the entry cannot run on, and why
 myce spec check --resolve --entry NAME   # eligible targets and tools still to verify
 myce spec check --smoke --entry NAME .mycelium/adapter.yaml -- python -c 'import app'
 ```
@@ -65,15 +66,17 @@ Keep the job ID and submission key. After an unconfirmed submission, repeat the 
 
 ## 3. Widen coverage
 
-Read the submit reply, `variant_advice` in status and wait, and `myce health --project PROJECT`. Add and test missing variants, relax unnecessary pins or correct the peak. Recheck with `--resolve` before submitting updated work. Send lending, memory or disk actions to the machine owner or operator.
+A machine that cannot take your job points to a gap in the job. Read the submit reply, `variant_advice` in status and wait, and `myce health --project PROJECT`, which lists your jobs each machine turned away by missing variant or restrictive pin. Add and test missing variants, relax unnecessary pins or correct the peak. Recheck with `--resolve` before submitting updated work. Lending, memory and disk actions in that output belong to the machine's operator.
 
 ## 4. Declare GPU and memory needs
+
+Declare what the job truly needs; Mycelium matches it to machines. When only one machine fits, add variants or a shardable split if the job can use them, or shrink it only when the smaller job gives acceptable results.
 
 For new inference work, start from your project's nearest measured **inference** job with comparable model, precision, context and batch size. Read `memory_attempts[].memory_peak` in `myce status OLD_JOB_ID --json` (`pools_gb` per pool, `combined_host_gb` on unified memory). Use the real peak without padding.
 
 - **Discrete GPUs.** With no comparable measurement, leave `memory_gb` out: the first run takes one card's reachable capacity and its measured peak sizes later runs.
 - `needs.memory_gb` is total device memory, or RAM for CPU work. `needs.host_memory_gb` adds host RAM beside a GPU. Both share one pool on unified memory. Set hard minimums only when required.
-- Batch requests through one loaded model on one shareable card. Shard only when no single card fits. Set `needs.gpu.shardable: true`, declare the whole footprint, and split across `MYCE_GPU_COUNT`. [GPU recipes](references/gpu.md)
+- Batch requests through one loaded model. If the model can split across cards, set `needs.gpu.shardable: true`, declare the whole footprint, and split across `MYCE_GPU_COUNT`; Mycelium gives it the fewest cards that hold it. [GPU recipes](references/gpu.md)
 
 ## 5. Save progress
 

@@ -82,7 +82,7 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 	var text strings.Builder
 	window := report.Now.Sub(report.From).Hours()
 	if report.Project != "" {
-		fmt.Fprintf(&text, "Portability opportunities for project %s in the last %.0f h. Jobs may share the same idle capacity.\n",
+		fmt.Fprintf(&text, "Jobs in project %s that machines could not take in the last %.0f h, by missing variant or restrictive placement. Fix the job; Mycelium places it.\n",
 			report.Project, window)
 		if len(report.Machines) == 0 {
 			fmt.Fprintln(&text, "  No jobs blocked by missing variants or restrictive placement.")
@@ -102,7 +102,7 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 			fmt.Fprintf(&text, "\n%s  idle slot-hours %.2f defect / %.2f opportunity / %.2f legitimate\n",
 				m.ID, m.Idle.Defect, m.Idle.Opportunity, m.Idle.Legitimate)
 		} else {
-			fmt.Fprintf(&text, "\n%s  %.2f observed idle slot-hours the project could have used\n", m.ID, m.Idle.Opportunity)
+			fmt.Fprintf(&text, "\n%s  %.2f idle slot-hours lost to these gaps\n", m.ID, m.Idle.Opportunity)
 		}
 		for _, state := range []string{contract.EnvironmentPending, contract.EnvironmentBuilding, contract.EnvironmentReady, contract.EnvironmentFailed} {
 			if n := m.Environments[state]; n > 0 {

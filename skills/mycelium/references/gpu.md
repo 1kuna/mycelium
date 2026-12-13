@@ -42,13 +42,13 @@ needs: {platform: [xpu, cuda, metal], memory_gb: 18, cpu_cores: 8, tools: [llama
 
 The model loads once per job, and the job's memory is the model plus its batch. Put many requests in one job. Separate jobs each load their own copy and are charged for it.
 
-## Shard a model too big for one card
+## Shard a model across cards
 
 ```yaml
 needs: {platform: xpu, memory_gb: 48, gpu: {shardable: true}}
 ```
 
-`memory_gb` is the total device footprint. Mycelium picks the fewest same-host cards that hold an even split, and the job starts when all of them have room. Read `MYCE_GPU_COUNT` and configure your framework's split from it, for example llama.cpp's `--split-mode layer` with `-ngl 99`. Shard only when no single card holds the model: sharded work pays for PCIe transfers between cards, and one card plus batching is faster.
+`memory_gb` is the total device footprint. Mycelium picks the fewest same-host cards that hold an even split, and the job starts when all of them have room. Read `MYCE_GPU_COUNT` and configure your framework's split from it, for example llama.cpp's `--split-mode layer` with `-ngl 99`. Declare it whenever the framework can split the model. A card that holds it all gets it alone, and a larger model can still use hosts whose cards are smaller.
 
 ## A card to yourself
 
