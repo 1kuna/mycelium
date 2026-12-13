@@ -62,7 +62,7 @@ type Config struct {
 	// the selected image to its attempt's mount namespace.
 	PrivateWheelCache string
 	BuildDataRoot     string // worker data that an isolated build may never read
-	// EnvironmentCache is the worker-managed cache protected by Darwin ACLs.
+	// EnvironmentCache holds published environments and their shared interpreters.
 	EnvironmentCache string
 	// EnvironmentEntryParents contain the published environment trees. The
 	// cache grants reads on each entry independently of a job launch.

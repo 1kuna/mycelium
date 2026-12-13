@@ -2789,7 +2789,7 @@ func TestRetainedEnvironmentInterpreterGrants(t *testing.T) {
 			h.until(func() bool { return h.runner.count() == 1 }, false)
 			spec := h.runner.spec(0)
 			python := filepath.Join(h.w.cfg.Node.CacheRoot, "environments", "python")
-			want := runtime.GOOS != "darwin" || isolation == "unsandboxed"
+			want := runtime.GOOS == "windows" || isolation == "unsandboxed"
 			if slices.Contains(spec.ReadRoots, python) != want || slices.Contains(spec.ExecRoots, python) != want {
 				t.Fatalf("interpreter cache grants: read %v exec %v", spec.ReadRoots, spec.ExecRoots)
 			}
