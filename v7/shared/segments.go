@@ -342,3 +342,19 @@ func ownedSegmentName(name string) bool {
 	digest, ok := strings.CutPrefix(name, "segment-")
 	return ok && len(digest) == sha256.Size*2 && strings.Trim(digest, "0123456789abcdef") == ""
 }
+
+func (s *segments) probe() error {
+	name := "receiving-" + rand.Text()
+	f, err := s.root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer s.root.Remove(name)
+	var page [4096]byte
+	rand.Read(page[:])
+	_, err = f.Write(page[:])
+	if err := errors.Join(err, f.Sync(), f.Close()); err != nil {
+		return err
+	}
+	return (logStage{root: s.root}).syncParent((*os.File).Sync)
+}

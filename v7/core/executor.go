@@ -25,7 +25,19 @@ type executor struct {
 	planning sync.Mutex
 	versions map[uint16]program
 	alerts   func(contract.View) []contract.Alert
-	install  func(command.Op, []byte, command.Facts, func(string, any) (bool, error)) (string, any, json.RawMessage, error)
+	install  orderedInstaller
+}
+
+type orderedInstaller func(command.Op, []byte, command.Facts, func(string, any) (bool, error)) (string, any, json.RawMessage, error)
+
+func newCommandExecutor(data *paged.Store, scratch string, alerts func(contract.View) []contract.Alert, install orderedInstaller) *executor {
+	return &executor{data: data, scratch: scratch, alerts: alerts, install: install, versions: map[uint16]program{
+		1:                       {decode: decodeAdminV1, apply: (*adminCommand).apply},
+		command.WorkerExecutor:  {apply: (*adminCommand).apply},
+		command.PlanExecutor:    {apply: (*adminCommand).apply},
+		command.WriterExecutor:  {apply: (*adminCommand).apply},
+		command.OpeningExecutor: {apply: (*adminCommand).apply},
+	}}
 }
 
 type program struct {

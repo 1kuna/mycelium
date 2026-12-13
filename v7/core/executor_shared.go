@@ -1,0 +1,57 @@
+package core
+
+import (
+	"context"
+	"io"
+
+	"mycelium/v7/internal/command"
+	"mycelium/v7/internal/paged"
+	"mycelium/v7/shared"
+)
+
+// The owner supplies the base and term. Both preparation and replay use
+// the same executor, including the command's original canonicalizer.
+func (e *executor) program() shared.CommandProgram {
+	return shared.CommandProgram{Data: e.data, Prepare: e.prepareCommand, Replay: e.replayCommand}
+}
+
+func (e *executor) prepareCommand(ctx context.Context, in command.Input, src *io.SectionReader, choices command.Facts) (shared.Candidate, error) {
+	x, prior, err := e.begin(ctx, in, src, choices, false)
+	if err != nil {
+		return shared.Candidate{}, err
+	}
+	if prior != nil {
+		return shared.Candidate{Duplicate: true, Result: prior.Result}, nil
+	}
+	f, err := x.finishPrivate(ctx)
+	if err != nil {
+		return shared.Candidate{}, err
+	}
+	return shared.Candidate{Facts: f, Seal: x.seal, Receipt: x.key}, nil
+}
+
+func (e *executor) replayCommand(ctx context.Context, in command.Input, src *io.SectionReader, f command.Facts) (paged.Seal, error) {
+	x, _, err := e.begin(ctx, in, src, f, true)
+	if err != nil {
+		return paged.Seal{}, err
+	}
+	_, err = x.finishPrivate(ctx)
+	return x.seal, err
+}
+
+func (x *execution) finishPrivate(ctx context.Context) (command.Facts, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			x.request.close()
+			return command.Facts{}, err
+		}
+		f, done, err := x.step(ctx)
+		if err != nil || done {
+			if err == paged.ErrBusy {
+				x.request.close()
+			}
+			return f, err
+		}
+		shared.StepCompleted(ctx)
+	}
+}

@@ -51,12 +51,23 @@ func (s *Store) Save(ctx context.Context, dir string) (Root, error) {
 
 // SaveAt keeps publication relative to the member's pinned directory.
 func (s *Store) SaveAt(ctx context.Context, dir *os.Root) (Root, error) {
+	return s.SaveBound(ctx, dir, nil)
+}
+
+// SaveBound captures metadata from the exact generation being written.
+// The owner can advance and publish another root during the copy.
+func (s *Store) SaveBound(ctx context.Context, dir *os.Root, bind func(*View) error) (Root, error) {
 	if !s.snapshot.TryLock() {
 		return Root{}, ErrBusy
 	}
 	defer s.snapshot.Unlock()
 	var result Root
 	err := s.Read(ctx, func(v *View) error {
+		if bind != nil {
+			if err := bind(v); err != nil {
+				return err
+			}
+		}
 		const pending = "snapshot.pending"
 		if err := dir.Remove(pending); err != nil && !os.IsNotExist(err) {
 			return err

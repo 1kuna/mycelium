@@ -252,15 +252,33 @@ func (in Input) SegmentSize() (uint64, error) {
 // Encode streams a proposal from its original private spool. Discard the
 // destination on any failure, including a spool changed since capture.
 func (in Input) Encode(dst io.Writer, src io.Reader, facts Facts) error {
-	d, err := describe(in, facts)
+	raw, err := in.Descriptor(facts)
 	if err != nil {
 		return err
 	}
-	h := sha256.New()
-	if err := binary.Write(io.MultiWriter(dst, h), binary.BigEndian, d); err != nil {
+	if _, err := dst.Write(raw); err != nil {
 		return err
 	}
-	if err := binary.Write(dst, binary.BigEndian, h.Sum(nil)); err != nil {
+	return in.WriteSegment(dst, src)
+}
+
+// Descriptor is the fixed-width part of the entry accepted by Raft.
+func (in Input) Descriptor(f Facts) ([]byte, error) {
+	d, err := describe(in, f)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := binary.Append(nil, binary.BigEndian, d)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(raw)
+	return append(raw, sum[:]...), nil
+}
+
+// WriteSegment verifies the source while writing its framed chunks.
+func (in Input) WriteSegment(dst io.Writer, src io.Reader) error {
+	if _, err := in.Size(); err != nil {
 		return err
 	}
 	return in.transfer(dst, src, false)
