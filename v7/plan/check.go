@@ -143,8 +143,15 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 				fail("job %s has no history but starts on %s/%d, not the tie order's %s/%d", id, r.m.v.ID, r.vi, first.m.v.ID, first.vi)
 			}
 		}
+		r.m.setupFree--
 		p.take(r, st.Devices)
 		return
+	}
+	if m := p.byID[pl.Environments[id].Machine]; m != nil && slices.Contains(pl.PrewarmJobs[m.v.ID], id) {
+		if !m.preparationHeld && m.setupFree <= 0 {
+			fail("prewarm on %s overcommits setup permits", m.v.ID)
+		}
+		m.reservePreparation()
 	}
 	if rsn.Code != contract.ReasonFasterElsewhere && rsn.Code != contract.ReasonProjectLimit {
 		prep := pl.Environments[id]

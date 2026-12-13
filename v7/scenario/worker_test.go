@@ -648,17 +648,18 @@ fi
 		j := l.submit(s)
 		l.eventually("first attempt finishes", 20*time.Second, func() bool { return l.job(j.ID).State.Terminal() })
 		j = l.job(j.ID)
-		if j.State != contract.StateSucceeded || j.Attempt != 1 || l.result(j) != "locked package\nprivate\n" {
+		if j.State != contract.StateSucceeded || j.Starts != 1 || j.InfrastructureRetries != 0 || j.Losses != 0 || l.result(j) != "locked package\nprivate\n" {
 			t.Fatalf("%s: unexpected reused result, state=%s attempt=%d code=%s", name, j.State, j.Attempt, j.DiagnosticCode)
 		}
 		l.eventually("deletion receipt accepted", 10*time.Second, func() bool {
-			return l.job(j.ID).WorkerDataDeletions[1].Verified
+			current := l.job(j.ID)
+			return current.State.Terminal() && current.WorkerDataDeletions[current.Attempt].Verified
 		})
-		receipt := l.job(j.ID).WorkerDataDeletions[1]
+		receipt := l.job(j.ID).WorkerDataDeletions[j.Attempt]
 		if !slices.Equal(receipt.Retained, []string{"public_package_environment", "public_package_downloads"}) {
 			t.Fatalf("%s: deletion receipt = %+v", name, receipt)
 		}
-		if _, err := os.Stat(filepath.Join(m.node.StateRoot, "attempts", j.ID+"-1")); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(m.node.StateRoot, "attempts", j.ID+"-"+strconv.Itoa(j.Attempt))); !os.IsNotExist(err) {
 			t.Fatalf("%s: attempt tree remains: %v", name, err)
 		}
 	}
@@ -679,15 +680,16 @@ fi
 		s.Name = name
 		j := l.submit(s)
 		l.eventually("private release", 20*time.Second, func() bool {
-			return l.job(j.ID).WorkerDataDeletions[1].Verified
+			current := l.job(j.ID)
+			return current.State.Terminal() && current.WorkerDataDeletions[current.Attempt].Verified
 		})
 		j = l.job(j.ID)
-		receipt := j.WorkerDataDeletions[1]
+		receipt := j.WorkerDataDeletions[j.Attempt]
 		if j.State != contract.StateSucceeded || l.result(j) != "locked package\ndownload\n" ||
 			len(receipt.Retained)+len(receipt.RetainedArtifacts)+len(receipt.IsolatedEnvironments) != 0 {
 			t.Fatalf("private build %s: %s %+v", name, j.State, receipt)
 		}
-		for _, path := range []string{filepath.Join(m.node.StateRoot, "attempts", j.ID+"-1"),
+		for _, path := range []string{filepath.Join(m.node.StateRoot, "attempts", j.ID+"-"+strconv.Itoa(j.Attempt)),
 			filepath.Join(m.node.CacheRoot, "environments", "downloads"), filepath.Join(m.node.CacheRoot, "environments", "envs-v2")} {
 			if _, err := os.Stat(path); !os.IsNotExist(err) {
 				t.Fatalf("%s remains: %v", path, err)

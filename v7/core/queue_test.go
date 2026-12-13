@@ -1069,6 +1069,61 @@ func TestStaleReportsAreRefused(t *testing.T) {
 	}
 }
 
+func TestSetupPermitsRecheckedAtDelivery(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	inv := inventory
+	c := contract.Checkin{Machine: "worker", Session: "session", Inventory: &inv, SetupPermits: 3,
+		Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}}}
+	check := func() []contract.AttemptRef {
+		t.Helper()
+		reply, err := e.q.Checkin(e.ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var starts []contract.AttemptRef
+		for _, d := range reply.Directives {
+			if d.Action == contract.ActStart {
+				starts = append(starts, d.Ref)
+			}
+		}
+		return starts
+	}
+	check()
+	for _, cmd := range []string{"one", "two", "three", "four"} {
+		e.submit(spec(cmd))
+	}
+	e.tick()
+	// A tighter limit and a builder appeared after placement.
+	c.SetupPermits = 2
+	c.Environments = map[string]contract.EnvironmentPreparation{"building": {State: contract.EnvironmentBuilding}}
+	first := check()
+	if len(first) != 1 {
+		t.Fatalf("grants beside prewarm: %v", first)
+	}
+	if retry := check(); !slices.Equal(first, retry) {
+		t.Fatalf("lost reply changed offers: %v", retry)
+	}
+	c.Attempts = []contract.AttemptReport{{Ref: first[0], Phase: contract.PhasePreparing}}
+	if got := check(); len(got) != 0 {
+		t.Fatalf("overcommitted during install: %v", got)
+	}
+	now := e.clock.Now()
+	c.Attempts[0] = contract.AttemptReport{Ref: first[0], Phase: contract.PhaseRunning, Started: true, StartedAt: &now}
+	check() // publish the freed permit before replanning withdrawn grants
+	e.tick()
+	if got := check(); len(got) != 1 {
+		t.Fatalf("after launch: %v", got)
+	}
+	c.Environments = nil
+	check() // publish the freed permit before replanning withdrawn grants
+	e.tick()
+	if got := check(); len(got) != 2 {
+		t.Fatalf("after prewarm: %v", got)
+	}
+}
+
 func TestLostReplyResendsStartAndRefusedChargesNothing(t *testing.T) {
 	e := newEnv(t)
 	j := e.submit(spec("x"))
@@ -2936,7 +2991,7 @@ func TestHostProfileAdmission(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	e.submit(spec("one"))
+	j := e.submit(spec("one"))
 	e.tick()
 	// An owner burst between planning and the first offer must withhold it.
 	sample := contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 << 30, FreeBytes: 9 << 30}}}
@@ -2944,6 +2999,11 @@ func TestHostProfileAdmission(t *testing.T) {
 	if err != nil || find(reply, contract.ActStart) != nil || sample.Pools[0].InteractiveReserveBytes != 0 {
 		t.Fatalf("burst or changed raw sample: %+v %v", reply, err)
 	}
+	if got := e.job(j.ID); got.State != contract.StateQueued || got.Losses != 0 {
+		t.Fatalf("burst did not release grant: %s losses %d", got.State, got.Losses)
+	}
+	e.checkin("m1", "s1")
+	e.tick()
 	reply = e.checkin("m1", "s1")
 	d := find(reply, contract.ActStart)
 	if d == nil || d.Launch.InteractiveReserveGB != 8 {
@@ -3152,10 +3212,12 @@ func TestRestartBeforeCustodyUpdateKeepsTheResult(t *testing.T) {
 }
 
 // #2932: a grant committed while its worker re-executed for an upgrade
-// never reached the old process. The successor rebinds it, carries its
-// start once RAM is read, and runs it to success without a fault.
-func TestRestartKeepsAGrantTheOldProcessNeverSaw(t *testing.T) {
+// never reached the old process. The successor has no RAM reading yet.
+// Replan on fresh capacity and run to success without a fault.
+func TestRestartReplansAGrantTheOldProcessNeverSaw(t *testing.T) {
 	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
 	j := e.submit(spec("granted"))
 	e.checkin("m1", "s1")
 	e.tick() // granted under s1 while its process re-executes
@@ -3163,7 +3225,7 @@ func TestRestartKeepsAGrantTheOldProcessNeverSaw(t *testing.T) {
 	if got.Attempt != 1 || got.Session != "s1" {
 		t.Fatalf("not granted to the old session: attempt %d session %s", got.Attempt, got.Session)
 	}
-	r := contract.AttemptRef{Job: j.ID, Attempt: 1}
+	r := contract.AttemptRef{Job: j.ID, Attempt: 2}
 	inv := inventory
 	reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s2", PreviousSession: "s1", Inventory: &inv})
 	if err != nil || len(reply.Stale) != 0 {
@@ -3172,18 +3234,23 @@ func TestRestartKeepsAGrantTheOldProcessNeverSaw(t *testing.T) {
 	if d := find(reply, contract.ActStart); d != nil {
 		t.Fatalf("successor received a start without a RAM reading: %+v", d)
 	}
+	if got := e.job(j.ID); got.State != contract.StateQueued || got.Losses != 0 || got.InfrastructureRetries != 0 {
+		t.Fatalf("successor did not release unseen grant: %s losses %d retries %d", got.State, got.Losses, got.InfrastructureRetries)
+	}
+	e.checkin("m1", "s2")
+	e.tick()
 	reply = e.checkin("m1", "s2")
 	if d := find(reply, contract.ActStart); d == nil || d.Ref != r || d.Launch == nil {
-		t.Fatalf("the unseen grant's start was not sent again: %+v", reply.Directives)
+		t.Fatalf("missing replacement grant: %+v", reply.Directives)
 	}
-	if got := e.job(j.ID); got.State != contract.StateRunning || got.Attempt != 1 || got.Session != "s2" {
+	if got := e.job(j.ID); got.State != contract.StateRunning || got.Attempt != 2 || got.Session != "s2" {
 		t.Fatalf("after the restart: %s attempt %d session %s", got.State, got.Attempt, got.Session)
 	}
 	e.checkin("m1", "s2", running(r))
 	if err := e.complete("m1", "s2", r, true, "", nil); err != nil {
 		t.Fatal(err)
 	}
-	if got := e.job(j.ID); got.State != contract.StateSucceeded || got.Attempt != 1 {
+	if got := e.job(j.ID); got.State != contract.StateSucceeded || got.Attempt != 2 {
 		t.Fatalf("%s attempt %d", got.State, got.Attempt)
 	}
 }

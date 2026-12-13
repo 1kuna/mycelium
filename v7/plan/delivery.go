@@ -61,6 +61,8 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 		deficit = cmp.Or(m.block.Detail, m.block.Code)
 	case lane.RAMPool != "" && st.Expected[lane.RAMPool] != st.Expected["ram"], lane.ExclusiveGPU && r.width > 0 && !st.Whole:
 		deficit = "execution lane changed"
+	case m.setupFree <= 0:
+		deficit = "waiting for a setup permit"
 	case limit != "":
 		deficit = limit
 	default:
@@ -69,6 +71,7 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 		}
 	}
 	if deficit == "" {
+		m.setupFree--
 		d.p.hold(r, st.Devices, &holder{})
 	}
 	return deficit, false

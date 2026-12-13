@@ -3937,16 +3937,25 @@ func TestCommandStagedLaunch(t *testing.T) {
 		t.Fatal("accepted a different pin")
 	}
 	c.Staged[0] = version
-	c.Sample.MemoryStale = true
-	if len(check().Directives) != 0 {
-		t.Fatal("accepted a stale sample")
+	// Each refusal retires the grant. Fork the staged state so the
+	// successor and cancellation checks still exercise a live version.
+	for _, stale := range []bool{true, false} {
+		fork := planCopy(t, replica)
+		report := c
+		report.Round++
+		report.Sample.Sequence++
+		report.Sample.MemoryStale = stale
+		if !stale {
+			report.Sample.Pools = slices.Clone(c.Sample.Pools)
+			report.Sample.Pools[0].FreeBytes = 0
+		}
+		if got := checkinCommand(t, fork, report, 2, 1); len(got.Directives)+len(got.Offers) != 0 {
+			t.Fatalf("accepted a start without fresh room: %+v", got)
+		}
+		if err := fork.streamLaunch(t.Context(), c.Machine, c.Session, c.Ledger, version, 0, io.Discard); !errors.Is(err, contract.ErrStale) {
+			t.Fatalf("infeasible offer still downloadable: %v", err)
+		}
 	}
-	c.Sample.MemoryStale = false
-	c.Sample.Pools[0].FreeBytes = 0
-	if len(check().Directives) != 0 {
-		t.Fatal("accepted a start without room")
-	}
-	c.Sample.Pools[0].FreeBytes = 30 << 30
 	c.PreviousSession, c.Session, c.Round = c.Session, "successor", 0
 	next := check()
 	if len(next.Directives) != 0 || len(next.Offers) != 1 || next.Offers[0].Digest == version.Digest {

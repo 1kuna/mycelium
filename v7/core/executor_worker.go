@@ -175,6 +175,7 @@ func (m *machine) restoreSample(v *paged.View, term uint64, planning bool) error
 	m.period, m.lastSeen, m.gaps = row.Period, row.LastSeen, row.Gaps
 	m.custodyIncomplete = !c.LedgerComplete
 	m.preparing, m.buildRAM, m.replanRAM = row.Preparing, row.BuildRAM, row.ReplanRAM
+	m.setupPermits = c.SetupPermits
 	m.prewarm, m.environments, m.buildStaging = c.Prewarm, c.Environments, c.BuildStaging
 	m.supportsSharedHost, m.publicEnvironments = c.SupportsSharedHost, c.PublicEnvironments
 	return nil

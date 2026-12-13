@@ -498,6 +498,9 @@ func TestRefusedLaunchReportsCause(t *testing.T) {
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 	h.cycle()
 	h.until(h.phase(ref1, contract.PhaseRefused), false)
+	if h.freeSetups() != 2 {
+		t.Fatal("attempt retained a setup permit")
+	}
 	h.cycle()
 	r, _ := h.report(ref1)
 	if r.Phase != contract.PhaseRefused || r.Cause == nil || r.Cause.Code != "staging_failed" || r.Started {
@@ -1057,6 +1060,9 @@ func TestRestartKeepsALaunchInEveryPhase(t *testing.T) {
 				t.Fatalf("the restarted worker dropped the %s attempt", c.phase)
 			}
 			h.until(h.phase(ref1, contract.PhaseRunning), false)
+			if h.freeSetups() != 2 {
+				t.Fatal("attempt retained a setup permit")
+			}
 			if n := h.runner.count(); n != 1 {
 				t.Fatalf("started %d times", n)
 			}
@@ -1226,6 +1232,12 @@ func TestRecoveredLaunchWaitsForCompleteLedger(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.cycle()
+	h.w.mu.Lock()
+	h.w.cfg.Node.SetupPermits = 1
+	h.w.mu.Unlock()
+	if h.freeSetups() != 0 {
+		t.Fatal("pre-start custody did not reserve setup after restart")
+	}
 	if h.api.last().LedgerComplete || h.runner.count() != 0 {
 		t.Fatal("incomplete check-in admitted a recovered launch")
 	}
@@ -1233,6 +1245,9 @@ func TestRecoveredLaunchWaitsForCompleteLedger(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.until(h.phase(ref1, contract.PhaseRunning), true)
+	if h.freeSetups() != 1 {
+		t.Fatal("replayed setup held its permit after launch")
+	}
 	if h.runner.count() != 1 {
 		t.Fatal("recovery did not start the attempt exactly once")
 	}

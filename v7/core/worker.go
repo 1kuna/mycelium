@@ -322,7 +322,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	custodyIncomplete := c.Ledger != "" && !c.LedgerComplete
 
 	preparing := reply.Recipe != nil || c.BuildCleanup || c.BuildRAM > 0 || contract.OtherPreparation(c.Environments, "") != ""
-	if changed || m.buildRAM != c.BuildRAM || m.rec.InteractiveReserveGB > 0 && m.supportsSharedHost != c.SupportsSharedHost ||
+	if changed || m.setupPermits != c.SetupPermits || m.preparing != preparing || m.buildRAM != c.BuildRAM || m.rec.InteractiveReserveGB > 0 && m.supportsSharedHost != c.SupportsSharedHost ||
 		roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || awaitingRAM(&m.rec, m.sample) != awaitingRAM(&m.rec, c.Sample) ||
 		!slices.Equal(m.ready, c.Ready) ||
 		m.prewarm != c.Prewarm || m.custodyIncomplete != custodyIncomplete || m.publicEnvironments != c.PublicEnvironments ||
@@ -338,6 +338,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 		}
 	}
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
+	m.setupPermits = c.SetupPermits
 	m.prewarm, m.environments = c.Prewarm, c.Environments
 	m.preparing, m.buildRAM, m.supportsSharedHost = preparing, c.BuildRAM, c.SupportsSharedHost
 	m.buildStaging = c.BuildStaging
@@ -716,6 +717,7 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 	if len(starts) == 0 {
 		return nil
 	}
+	mv.SetupPermits, mv.PreparationHeld, mv.Environments = c.SetupPermits, c.BuildCleanup, c.Environments
 	mv.Ready, mv.AwaitingRAM = c.Ready, awaitingRAM(rec, sample)
 	mv.CustodyIncomplete = c.Ledger != "" && !c.LedgerComplete
 	mv.ID, mv.Role, mv.Sample, mv.BuildRAM = rec.ID, inv.Role, sample, c.BuildRAM
@@ -1236,7 +1238,7 @@ func (q *Queue) interruption(m *machine) time.Duration {
 // arrives. These refusals do not charge the job or the route for that race.
 var placementState = map[string]bool{
 	"device_busy": true, "device_unavailable": true, contract.CauseDarwinJobAccountUnavailable: true,
-	contract.CauseEnvironmentNotReady: true,
+	contract.CauseEnvironmentNotReady: true, contract.CauseSetupBusy: true,
 }
 
 // deterministic are the launch refusals a rerun on the same machine meets

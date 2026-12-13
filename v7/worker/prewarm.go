@@ -23,6 +23,21 @@ type preparation struct {
 	done    chan struct{}
 }
 
+// Count custody, including pre-start records recovered before the first
+// check-in. A canceled setup holds its slot until its installer exits.
+func (w *worker) setupFreeLocked() int {
+	used := len(w.buildCleanup)
+	for _, a := range w.attempts {
+		if a.phase == contract.PhaseStaging || a.phase == contract.PhasePreparing {
+			used++
+		}
+	}
+	if w.preparation != nil {
+		used++
+	}
+	return w.cfg.Node.SetupPermits - used
+}
+
 func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -40,7 +55,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		return
 	}
 	r := reply.Recipe
-	if w.noRetainedData || r == nil || r.Key != reply.PrepareKey || reply.Off != "" || reply.Leaving ||
+	if w.noRetainedData || r == nil || w.setupFreeLocked() <= 0 || r.Key != reply.PrepareKey || reply.Off != "" || reply.Leaving ||
 		(r.LockedWheels() || r.IsolatedImage()) && !w.wheelImagesReadyLocked() ||
 		r.IsolatedImage() && !w.isolatesBuilds {
 		return

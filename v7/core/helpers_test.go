@@ -214,7 +214,7 @@ func (e *env) tick() {
 	}
 }
 
-var inventory = contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}}, LogicalCPUs: 8, RAMBytes: 32 << 30, Fingerprint: "fp"}
+var inventory = contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}}, LogicalCPUs: 8, RAMBytes: 32 << 30, Fingerprint: "fp", Sandbox: []string{"bwrap"}}
 
 func (e *env) checkin(machine, session string, reports ...contract.AttemptReport) contract.CheckinReply {
 	e.t.Helper()

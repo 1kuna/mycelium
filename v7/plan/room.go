@@ -36,7 +36,9 @@ type machine struct {
 	atReserve bool
 	released  bool // sample still includes RAM from a released attempt
 
-	overdueStops bool
+	setupFree       int
+	preparationHeld bool
+	overdueStops    bool
 }
 
 type pool struct {
@@ -156,6 +158,11 @@ func accountMemory(mv *contract.MachineView) *machine {
 
 func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	m := accountMemory(mv)
+	m.setupFree = contract.SetupLimit(mv.SetupPermits)
+	m.preparationHeld = mv.PreparationHeld || mv.BuildRAM > 0 || contract.OtherPreparation(mv.Environments, "") != ""
+	if m.preparationHeld {
+		m.setupFree--
+	}
 	m.unified = mv.Inventory.Kind.MemoryLayout == "unified"
 	m.jobSlots = max(0, mv.Inventory.DarwinJobSlots-len(mv.Sample.DarwinJobsUnavailable))
 	m.disk, m.diskCeil = math.MaxInt64, math.MaxInt64
@@ -175,6 +182,9 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	}
 	for _, h := range m.holders {
 		a := h.a
+		if a.Launching && !a.Exited {
+			m.setupFree--
+		}
 		h.job = p.jobs[a.Ref.Job]
 		if h.stopping && !a.ReleaseBy.IsZero() {
 			h.releaseBy = a.ReleaseBy

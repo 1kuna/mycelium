@@ -617,6 +617,8 @@ type MachineView struct {
 
 	BuildCleanup       *BuildCleanupHold `json:",omitempty"`
 	BuildRAM           uint64            `json:",omitempty"` // shared builder holds this RAM until cleanup
+	SetupPermits       int               `json:",omitempty"`
+	PreparationHeld    bool              `json:",omitempty"` // includes an outstanding recipe offer
 	Prewarm            bool              // worker supports environment builds outside a grant
 	PublicEnvironments bool              // worker can retain read-only public environments for ephemeral jobs
 	Environments       map[string]EnvironmentPreparation
