@@ -26,6 +26,7 @@ import (
 // each command under the local runner account and a kernel Job Object.
 type Config struct {
 	StateRoot, Slice        string
+	SetupPermits            int
 	PublicImages            string
 	PrivateWheelCache       string
 	BuildDataRoot           string

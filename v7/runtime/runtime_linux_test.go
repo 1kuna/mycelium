@@ -231,6 +231,49 @@ func TestAttemptInheritsOOMScore(t *testing.T) {
 	}
 }
 
+func TestSetupBandwidth(t *testing.T) {
+	slice := t.TempDir()
+	parent := filepath.Join(slice, "io.max")
+	for _, budget := range []string{"", "8:0 rbps=max wbps=max riops=10 wiops=max\n"} {
+		if err := os.WriteFile(parent, []byte(budget), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if limits, err := setupBandwidth(slice, 0); err != nil || len(limits) != 0 {
+			t.Fatalf("unlimited worker: %v %v", limits, err)
+		}
+	}
+	budget := "8:0 rbps=41943040 wbps=33554432 riops=max wiops=max\n8:1 rbps=max wbps=9000\n"
+	if err := os.WriteFile(parent, []byte(budget), 0600); err != nil {
+		t.Fatal(err)
+	}
+	limits, err := setupBandwidth(slice, 0)
+	if err != nil || !slices.Equal(limits, []string{"8:0 rbps=13981013 wbps=11184810", "8:1 wbps=3000"}) {
+		t.Fatalf("limits %v %v", limits, err)
+	}
+	h := linuxHost{slice: slice, setupIO: limits[:1]}
+	for _, job := range []string{"env-build", "payload"} {
+		p := &plan{Ref: contract.AttemptRef{Job: job}, MemoryLimit: 64 << 20}
+		g, err := h.newCgroup(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer g.close()
+		file := filepath.Join(g.attemptPath(), "io.max")
+		if job == "payload" {
+			if _, err := os.Stat(file); !os.IsNotExist(err) {
+				t.Fatalf("payload limit: %v", err)
+			}
+			continue
+		}
+		if err := os.Chmod(file, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(file); err != nil || string(got) != limits[0] {
+			t.Fatalf("installer limit %q %v", got, err)
+		}
+	}
+}
+
 func TestCgroupOOMAttribution(t *testing.T) {
 	const limit = 64 << 20
 	for _, tc := range []struct {
@@ -282,7 +325,7 @@ func oomFixture(t *testing.T, p *plan, adopted bool) *cgroupGroup {
 		}
 		return opened.(*cgroupGroup)
 	}
-	g, err := newCgroup(slice, p)
+	g, err := (linuxHost{slice: slice}).newCgroup(p)
 	if err != nil {
 		t.Fatal(err)
 	}
