@@ -52,6 +52,7 @@ type validationResult struct {
 type asyncDriver struct {
 	*asyncRound
 	bootState            *Node
+	firstLeader          chan struct{}
 	lead                 atomic.Uint64
 	term                 atomic.Uint64
 	termMu               sync.Mutex
@@ -97,7 +98,7 @@ func newAsyncDriver(ctx context.Context, cfg Config, disk *logStore, program Com
 	round := &asyncRound{asyncStorage: storage, program: program, debt: debt, preparePeer: prepare}
 	binary.BigEndian.PutUint64(round.boot[:8], cfg.Member)
 	binary.BigEndian.PutUint64(round.boot[8:], boot.boot)
-	d := &asyncDriver{asyncRound: round, bootState: boot, changed: make(chan struct{}, 1), control: make(chan peerEvent, 64), bulk: make(chan peerEvent, 8), ticks: make(chan struct{}, 1), commands: make(chan *decisionCall, 16), background: make(chan *decisionCall, 8), replyPeer: reply, done: make(chan struct{})}
+	d := &asyncDriver{firstLeader: make(chan struct{}), asyncRound: round, bootState: boot, changed: make(chan struct{}, 1), control: make(chan peerEvent, 64), bulk: make(chan peerEvent, 8), ticks: make(chan struct{}, 1), commands: make(chan *decisionCall, 16), background: make(chan *decisionCall, 8), replyPeer: reply, done: make(chan struct{})}
 	return d, nil
 }
 
@@ -312,6 +313,13 @@ func (d *asyncDriver) run(ctx context.Context) error {
 		var foreground, background chan *decisionCall
 		if !d.bootState.rejoining && d.leader(status.Term) {
 			d.setTerm(status.Term)
+			select {
+			case <-d.firstLeader:
+			default:
+				if d.firstLeader != nil {
+					close(d.firstLeader)
+				}
+			}
 			if d.call == nil && !d.privateBusy && d.owner.pending == nil {
 				foreground, background = d.commands, d.background
 			}

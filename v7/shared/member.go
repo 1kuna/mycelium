@@ -151,6 +151,8 @@ func (m *Member) Close() error {
 func (m *Member) Done() <-chan struct{}              { return m.done }
 func (m *Member) LeadershipChanged() <-chan struct{} { return m.driver.changed }
 
+func (m *Member) FirstLeader() <-chan struct{} { return m.driver.firstLeader }
+
 // Leader is a forwarding hint. Only the receiver's term barrier can
 // authorize a read or a decision.
 func (m *Member) Leader() uint64 { return m.driver.lead.Load() }

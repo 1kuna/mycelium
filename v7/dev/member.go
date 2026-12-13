@@ -24,17 +24,19 @@ import (
 // The identity and genesis root are emitted by enrollment. Peer certificates
 // are public pins. Only the local member has its private key.
 type memberConfig struct {
-	APIListen   string
-	StoreMember uint64
-	SealKey     ed25519.PublicKey
-	Identity    store.ReplicaID
-	Seed        paged.Root
-	Limits      paged.Limits
-	Peers       []struct {
-		Member                      uint64
-		Listen, Address, APIAddress string
-	}
+	APIListen          string
+	StoreMember        uint64
+	SealKey            ed25519.PublicKey
+	Identity           store.ReplicaID
+	Seed               paged.Root
+	Limits             paged.Limits
+	Peers              []memberAddress
 	BulkBytesPerSecond int64
+}
+
+type memberAddress struct {
+	Member                      uint64
+	Listen, Address, APIAddress string
 }
 
 func (n *QueueNode) openAuthority(ctx context.Context, config core.Config) (Authority, error) {
@@ -83,6 +85,7 @@ func (n *QueueNode) openAuthority(ctx context.Context, config core.Config) (Auth
 		return nil, err
 	}
 	n.routes = routes
+	config.RemoveFenced = n.removeFenced
 	if routes.remoteStore() {
 		config.Blobs = remoteBlobs{Blobs: config.Blobs, routes: routes}
 		config.CheckInputs = routes.checkInputs

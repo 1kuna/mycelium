@@ -60,6 +60,33 @@ func (m *Member) RecordStoreRefusal(machine, stage, remedy string, bytes uint64)
 	return m.request(context.Background(), command.Request{Op: command.RecordStoreRefusal, First: machine, Second: stage, Third: remedy, RefusedBytes: bytes}, nil, 0, true, nil)
 }
 
+// SweepTarget is checked again by the file owner while it serializes
+// removals across terms. A late request cannot name a subsequent upload.
+type SweepTarget struct {
+	Ref                           contract.FileRef
+	Generation, Revision, Ordinal uint64
+}
+
+func (m *Member) CheckRemoval(ctx context.Context, target SweepTarget) error {
+	return m.read(ctx, func(v *paged.View) error {
+		s, err := readSweep(v)
+		if err != nil {
+			return err
+		}
+		if s.Revision == 0 || s.Revision != target.Revision || s.Recorded+1 != target.Ordinal || s.Pending == condemnBatch {
+			return command.ErrConflict
+		}
+		var item sweepItem
+		if err := readJSON(v, maintenanceKey(sweepItems, target.Ordinal), &item); err != nil {
+			return err
+		}
+		if item.File.FileRef != target.Ref || item.Generation != target.Generation {
+			return command.ErrConflict
+		}
+		return nil
+	})
+}
+
 // Resume the existing sweep before selecting any new names. An interrupted
 // unlink is repeated against its still-fenced name, including after election.
 func (m *Member) SweepFiles(ctx context.Context, before time.Time, remove func(context.Context, contract.FileRef) error) error {
@@ -81,12 +108,25 @@ func (m *Member) SweepFiles(ctx context.Context, before time.Time, remove func(c
 	}
 	var first error
 	for {
-		event, err := m.exec.nextUnlink(ctx, func(ctx context.Context, ref contract.FileRef, _ uint64) error {
-			if _, err := m.Barrier(ctx, term); err != nil {
-				return err
+		if err := m.read(ctx, func(v *paged.View) error {
+			var err error
+			state, err = readSweep(v)
+			return err
+		}); err != nil {
+			return err
+		}
+		event, err := m.exec.nextUnlink(ctx, func(ctx context.Context, ref contract.FileRef, generation uint64) error {
+			if m.LeaderTerm() != term {
+				return shared.ErrUnavailable
+			}
+			if m.config.RemoveFenced != nil {
+				return m.config.RemoveFenced(ctx, SweepTarget{ref, generation, state.Revision, state.Recorded + 1})
 			}
 			return remove(ctx, ref)
 		})
+		if errors.Is(err, shared.ErrUnavailable) {
+			return err
+		}
 		if event.Op != command.FinishFileSweep {
 			if errors.Is(err, io.EOF) {
 				return first
