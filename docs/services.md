@@ -9,6 +9,36 @@ The queue-hosted model catalog, its `/v1` and `/models/NAME` endpoints, the
 names one receives the generic unknown-route, field or command error. Run the
 server as a sidecar instead, as below.
 
+## Plan one qualified engine per machine
+
+To share weights across simultaneous requests, [qualify](../clients/python/README.md#measure-a-serving-candidate)
+each proposed `slots` count with the same pinned target, draft and per-slot
+`window`. Set `kv-unified` and `cont-batching` to true and
+`kv-unified-per-slot` to the window in the candidate's `flags`. The runner
+sets total context to `slots × window`. Use a single-engine policy
+(`replicas: 1`, `compute: false`) on an otherwise idle worker. Each width
+needs independent cases through full occupancy, including simultaneous
+full windows. Qualify shorter windows separately.
+
+Preview available slots from the operator's private store with a fresh
+execution class for each device. Repeat `--plan` for additional classes.
+Each file needs only the qualification plan's `inventory`, `devices` and
+`hardware` fields.
+
+```sh
+python -m mycelium.qualification plan --store records --scope team \
+  --plan probe.json --model chat --window 272000 --draft-method draft-dflash2
+```
+
+The preview selects the widest approved engine that fits on each lender
+for the exact window and draft method (`none` for no draft). It compares
+whole-engine peaks across tested widths, charging shared weights once.
+An empty `engines` map means no measured width currently fits the filters.
+The result includes the store generation, recipe IDs, devices, slots and
+measured limits. It reserves no resources and leaves the gateway running
+its configured jobs. Recheck generation, placement and queue admission
+before using a result.
+
 ## Immediate replica admission
 
 A service controller with queue access submits a regular job spec to

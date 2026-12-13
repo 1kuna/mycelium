@@ -129,6 +129,27 @@ class Model:
         return {"repo": self.repo, "revision": self.revision, "files": files}
 
 
+def pool_room(sample):
+    """Snapshot headroom in bytes. The queue also knows outstanding grants."""
+    if sample.get("memory_stale"):
+        return {}
+    room = {}
+    for pool in sample.get("pools") or []:
+        name = pool["pool"]
+        reserve = max(pool.get("reserve_bytes", 0), pool.get("interactive_reserve_bytes", 0))
+        free = pool["free_bytes"] - reserve
+        ceiling = pool.get("capacity_bytes", pool["free_bytes"]) - reserve - pool.get("owners_peak_bytes", 0)
+        if pool.get("slice_bytes"):
+            ceiling = min(ceiling, pool["slice_bytes"])
+        for attempt in sample.get("attempts") or []:
+            used = (attempt.get("footprint") or {}).get(name, 0)
+            peak = max(used, (attempt.get("high_water") or {}).get(name, 0))
+            free -= peak - used
+            ceiling -= peak
+        room[name] = 0 if pool.get("pressure") else max(0, min(free, ceiling))
+    return room
+
+
 def memory(machines, targets):
     for machine in machines:
         if not machine.get("fresh") or machine.get("disabled") or not machine.get("lending"):
@@ -140,12 +161,7 @@ def memory(machines, targets):
                   if d["platform"] in platforms and not off.get(d["id"]) and not d.get("fault")}
         if not usable or machine["sample"].get("memory_stale"):
             continue
-        pools = {}
-        for pool in machine["sample"].get("pools") or []:
-            reserve = pool.get("reserve_bytes", 0)
-            ceiling = pool.get("capacity_bytes", pool["free_bytes"]) - pool.get("owners_peak_bytes", 0)
-            free = max(0, min(pool["free_bytes"], ceiling) - reserve)
-            pools[pool["pool"]] = 0 if pool.get("pressure") else free // (1 << 20)
+        pools = {name: size // (1 << 20) for name, size in pool_room(machine["sample"]).items()}
         ram = pools.get("ram", 0)
         if kind["memory_layout"] == "unified":
             yield ram, None
