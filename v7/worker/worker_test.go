@@ -286,6 +286,77 @@ func TestRefusedBuildKeepsInstallerTailInJobLogs(t *testing.T) {
 	}
 }
 
+func TestPrivateBuildWithdrawsBrokenIsolation(t *testing.T) {
+	h := newHarness(t)
+	q, err := core.Open(core.Config{
+		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(),
+		Register: env.Register, LegacyFingerprint: func(contract.Spec) string { return "" },
+		Variants: func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+			return []contract.Variant{{
+				Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}, CPUCores: 1,
+				Environment: &contract.EnvironmentRecipe{
+					Key: "ordinary", ImageKey: "isolated", Binary: "check",
+					Files: map[string][]byte{"extension/check": []byte("fixture")},
+				},
+			}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		h.stop()
+		h.w.wg.Wait()
+		q.Close()
+	})
+	w := h.w
+	w.cfg.API = q
+	w.inventory.StorageRole, w.inventory.RAMBytes = contract.NoRetainedData, 16<<30
+	w.isolatesBuilds, w.wheelViewsProven, w.shieldsWheelCache = true, true, true
+	h.prober.set(func(s *contract.Sample) {
+		s.FreeCPUs = 8
+		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 16 << 30, FreeBytes: 12 << 30}}
+	})
+	// The worker advertised isolation, but the runtime is now unavailable.
+	w.cfg.Envs = env.New(t.TempDir(), nil, h.runner)
+	h.cycle()
+	j, err := q.Submit(h.ctx, contract.SubmitRequest{Spec: contract.Spec{
+		Name: "source", Project: "fixture", Run: contract.RunSpec{Command: []string{"run"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant := func(number int) contract.Launch {
+		t.Helper()
+		ref := contract.AttemptRef{Job: j.ID, Attempt: number}
+		h.until(func() bool {
+			if err := q.Tick(h.ctx); err != nil {
+				t.Fatal(err)
+			}
+			return !h.gone(ref)()
+		}, false)
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.attempts[ref].launch
+	}
+	if first := grant(1); !first.NoRetainedData || !first.Variant.UsesIsolatedImages() {
+		t.Fatal("expected an isolated foreground build")
+	}
+	next := grant(2)
+	if next.Variant.UsesIsolatedImages() {
+		t.Fatalf("queue re-granted broken isolation: %+v", next.Variant.Environment)
+	}
+	h.until(h.phase(next.Ref, contract.PhaseRunning), false)
+	if got, err := q.Job(h.ctx, j.ID); err != nil || got.Losses != 0 || got.InfrastructureRetries != 0 {
+		t.Fatalf("lost capability charged the job: losses=%d retries=%d err=%v", got.Losses, got.InfrastructureRetries, err)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.inventory.IsolatedEnvironmentBuilds != "worker has no isolated build runtime" || !w.inventory.WheelImages {
+		t.Fatalf("expected only the failed capability to be withdrawn: %+v", w.inventory)
+	}
+}
+
 func TestRefusedBuildWaitsForHostHeadroom(t *testing.T) {
 	for _, resource := range []string{"disk", "memory"} {
 		t.Run(resource, func(t *testing.T) {

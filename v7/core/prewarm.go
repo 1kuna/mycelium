@@ -153,7 +153,7 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, c contract.Checkin) 
 					return err
 				})
 			}
-			if failure.DetailCode != contract.BuildDiagnosticDiskLimit || failure.Class != contract.BuildReservationGrew {
+			if !buildReservationGrew(failure) {
 				q.retryEnvironmentBuild(w, w.job(id), m.ID, failure)
 			}
 		case failure.Code == contract.CauseIsolatedBuildUnavailable:

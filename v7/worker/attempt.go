@@ -771,6 +771,11 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	}
 	w.mu.Lock()
 	a.phase, a.cause = contract.PhaseRefused, cause
+	// Report the lost capability with the refusal so a replan cannot
+	// send this worker the same broken isolated build.
+	if cause.Code == contract.CauseIsolatedBuildUnavailable && a.launch.Variant.UsesIsolatedImages() {
+		w.withdrawIsolatedBuildsLocked(cause.Reason)
+	}
 	if cause.ReservationSuperseded() {
 		// A heartbeat can race the refresh. Keep proving custody, but
 		// do not let an in-flight probe masquerade as post-refusal.

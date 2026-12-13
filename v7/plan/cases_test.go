@@ -1548,4 +1548,10 @@ func TestSourceRecipePrefersColdIsolatedWorker(t *testing.T) {
 	if st := startOf(planChecked(t, snapshot([]contract.MachineView{legacy}, j)), j.ID); st == nil || st.Machine != legacy.ID {
 		t.Fatalf("standalone older worker should retain its ordinary route: %+v", st)
 	}
+	j.Variants[0].MinScratch = 2 * gb
+	capable.Sample.Disk[0].FreeBytes = capable.Sample.Disk[0].FloorBytes + gb
+	p = planChecked(t, snapshot([]contract.MachineView{legacy, capable}, j))
+	if st := startOf(p, j.ID); st != nil || p.DiskNeed[capable.ID] != 2*gb {
+		t.Fatalf("expected disk reclamation for the ready isolated image, start=%+v disk=%v", st, p.DiskNeed)
+	}
 }

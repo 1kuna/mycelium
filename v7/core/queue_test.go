@@ -2357,10 +2357,12 @@ func TestHostProfilePreparation(t *testing.T) {
 	// when this worker still advertises the previous ready image.
 	req.Ready = []string{"isolated"}
 	req.Cached = []string{"old"}
-	req.Sample.Disk = []contract.DiskVolume{{TotalBytes: 64 << 30, FreeBytes: 44 << 30, FloorBytes: 40 << 30}}
+	req.Sample.Disk = []contract.DiskVolume{{ID: "root", TotalBytes: 64 << 30, FreeBytes: 44 << 30, FloorBytes: 40 << 30}}
 	req.BuildStaging = map[string]uint64{"isolated": 2 << 30}
 	check()
-	job := e.submit(spec("x"))
+	s := spec("x")
+	s.Class = "production"
+	job := e.submit(s)
 	e.tick()
 	req.SupportsSharedHost = false
 	if r := check(); find(r, contract.ActStart) != nil {
@@ -2385,6 +2387,27 @@ func TestHostProfilePreparation(t *testing.T) {
 	if !r.NoRetainedData || d == nil || !d.Launch.NoRetainedData || d.Launch.WorkerData != contract.WorkerDataEphemeral ||
 		d.Launch.CacheOnly || d.Launch.RetainEnvironment || d.Launch.Variant.MinScratch != 4<<30 || !d.Launch.Variant.UsesIsolatedImages() {
 		t.Fatalf("wanted a private, on-demand build: %+v", r)
+	}
+	// The installer learned a larger staging requirement on this grant.
+	// Replan with that measurement without spending an infrastructure retry.
+	req.BuildStaging = map[string]uint64{"isolated": 3 << 30}
+	req.Attempts = []contract.AttemptReport{{Ref: d.Ref, PrivateData: true, Phase: contract.PhaseRefused,
+		Cause: &contract.Cause{Operation: "environment", Code: contract.CauseEnvironmentBuildFailed,
+			DetailCode: contract.BuildDiagnosticDiskLimit, Class: contract.BuildReservationGrew}}}
+	check()
+	req.Attempts = nil
+	e.tick()
+	if got := e.job(job.ID); got.Losses != 0 || got.InfrastructureRetries != 0 || got.State != contract.StateQueued {
+		t.Fatalf("reservation growth charged %d losses and %d retries, state %s", got.Losses, got.InfrastructureRetries, got.State)
+	}
+	if r := check(); find(r, contract.ActStart) != nil || r.DiskNeed["root"] != 6<<30 {
+		t.Fatalf("expected a wait for the larger reservation: %+v", r)
+	}
+	req.Sample.Disk[0].FreeBytes = 46 << 30
+	check()
+	e.tick()
+	if d = find(check(), contract.ActStart); d == nil || d.Launch.Variant.MinScratch != 6<<30 {
+		t.Fatalf("expected a resized foreground grant: %+v", d)
 	}
 	if err := e.complete("mac", "s", d.Ref, true, contract.OutcomeAccepted, nil); err != nil {
 		t.Fatal(err)

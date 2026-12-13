@@ -112,8 +112,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 			report.Detail = "waiting for the environment cache to become available"
 		case isolated && cancellation == nil && failure.Code == contract.CauseIsolatedBuildUnavailable:
 			report.Cause = failure
-			w.isolatesBuilds = false
-			w.inventory.IsolatedEnvironmentBuilds, w.sentInv = failure.Reason, false
+			w.withdrawIsolatedBuildsLocked(failure.Reason)
 		default:
 			report.Cause = environmentFailure(failure, err)
 		}
@@ -134,6 +133,11 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		log.Printf("worker: environment %.12q: %s: %s; error: %.1024q", p.key, reported.DetailCode, reported.Reason, environmentErrorText(err))
 	}
 	w.poke()
+}
+
+func (w *worker) withdrawIsolatedBuildsLocked(reason string) {
+	w.isolatesBuilds = false
+	w.inventory.IsolatedEnvironmentBuilds, w.sentInv = reason, false
 }
 
 func (w *worker) stopPreparation() {
