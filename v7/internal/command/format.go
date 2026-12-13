@@ -25,6 +25,8 @@ const (
 	WriterExecutor = 4
 	// OpeningExecutor replays prepared placements with finite release sets.
 	OpeningExecutor = 5
+	// IndexedExecutor retains pre-opening decisions and uses packed index pages.
+	IndexedExecutor = 6
 	page            = 64 << 10
 )
 
@@ -225,7 +227,7 @@ func describe(in Input, facts Facts) (descriptor, error) {
 	// Worker rounds negotiate retry identity independently of the log
 	// format. The executor must still provide the exact selected decoder.
 	known := facts.Canonicalizer == version || in.Op == Checkin && facts.Canonicalizer == 2
-	if (facts.Executor < 1 || facts.Executor > OpeningExecutor) || !known || facts.Verdict > 1 || !in.Op.allowsCallback(facts) {
+	if (facts.Executor < 1 || facts.Executor > IndexedExecutor) || !known || facts.Verdict > 1 || !in.Op.allowsCallback(facts) {
 		return descriptor{}, ErrFormat
 	}
 	count := (n + chunkSize - 1) / chunkSize

@@ -226,7 +226,7 @@ func TestCommandMalformed(t *testing.T) {
 	}
 	for _, mutate := range []func(*descriptor){
 		func(d *descriptor) { d.Facts.Callback = FileReused },
-		func(d *descriptor) { d.Format++ }, func(d *descriptor) { d.Facts.Executor = OpeningExecutor + 1 },
+		func(d *descriptor) { d.Format++ }, func(d *descriptor) { d.Facts.Executor = IndexedExecutor + 1 },
 		func(d *descriptor) { d.Facts.Canonicalizer++ }, func(d *descriptor) { d.Width++ },
 		func(d *descriptor) { d.Chunks = math.MaxUint32 }, func(d *descriptor) { d.Frames++ },
 		func(d *descriptor) { d.Bytes = math.MaxUint64 }, func(d *descriptor) { d.Input.Op = 999 },

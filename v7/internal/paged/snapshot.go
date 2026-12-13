@@ -191,6 +191,9 @@ func (s *Store) first(ctx context.Context, gen, obj int64) (Key, error) {
 }
 
 func firstKey(ctx context.Context, db statements, gen, obj int64) (Key, error) {
+	if gen < 0 {
+		return (directory{ctx, db, gen, reverse}).first(obj)
+	}
 	var raw []byte
 	if err := db.QueryRowContext(ctx, "SELECT k FROM facts WHERE object=? AND gen=? ORDER BY k LIMIT 1", obj, gen).Scan(&raw); err != nil {
 		return Key{}, err

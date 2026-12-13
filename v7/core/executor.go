@@ -37,6 +37,7 @@ func newCommandExecutor(data *paged.Store, scratch string, alerts func(contract.
 		command.PlanExecutor:    {apply: (*adminCommand).apply},
 		command.WriterExecutor:  {apply: (*adminCommand).apply},
 		command.OpeningExecutor: {apply: (*adminCommand).apply},
+		command.IndexedExecutor: {apply: (*adminCommand).apply},
 	}}
 }
 
@@ -106,6 +107,11 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 		f.BaseRoot != base.Digest || f.BaseIndex != base.Index || f.BaseTerm != base.Term ||
 		f.Sequence != base.Sequence || f.Index != base.Index+1 || replay && f.Steps == 0 {
 		return nil, nil, command.ErrFormat
+	}
+	if f.Executor == command.IndexedExecutor {
+		if err := e.data.PrepareIndex(ctx); err != nil {
+			return nil, nil, err
+		}
 	}
 	data := &adminInput{in: in}
 	var body *io.SectionReader
@@ -392,7 +398,11 @@ func (x *execution) step(ctx context.Context) (command.Facts, bool, error) {
 	if x.owner.versions[x.facts.Executor].apply == nil {
 		return command.Facts{}, false, command.ErrFormat
 	}
-	s, done, err := x.owner.data.Step(ctx, x.binding, x.facts.Steps, x.run)
+	step := x.owner.data.Step
+	if x.facts.Executor == command.IndexedExecutor {
+		step = x.owner.data.StepIndexed
+	}
+	s, done, err := step(ctx, x.binding, x.facts.Steps, x.run)
 	if done || err != nil && !errors.Is(err, paged.ErrBusy) {
 		x.request.close()
 	}

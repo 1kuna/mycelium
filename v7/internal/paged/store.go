@@ -139,13 +139,19 @@ type Store struct {
 	dir, file      os.FileInfo
 	limits         Limits
 	writer         sync.Mutex
-	snapshot       sync.Mutex
-	mu             sync.Mutex
-	head           generation
-	changed        chan struct{}
-	pins           map[int64]int
-	stats          Stats
-	closed         bool
+	workIndex      struct {
+		command [32]byte
+		gen     int64
+		steps   uint64
+		pages   *leafCache
+	}
+	snapshot sync.Mutex
+	mu       sync.Mutex
+	head     generation
+	changed  chan struct{}
+	pins     map[int64]int
+	stats    Stats
+	closed   bool
 	// Only used to select intern candidates. Equality always checks bytes.
 	bucket func([32]byte) [32]byte
 }
@@ -362,7 +368,7 @@ func (s *Store) stageBeforePublish(ctx context.Context, base Root, next Position
 	}
 	b := &Batch{store: s, ctx: ctx}
 	defer func() { b.err = ErrBase }()
-	if err := s.db.QueryRowContext(ctx, "INSERT INTO generations DEFAULT VALUES RETURNING id").Scan(&b.id); err != nil {
+	if err := s.db.QueryRowContext(ctx, newGeneration).Scan(&b.id); err != nil {
 		return err
 	}
 	if clone {
@@ -422,6 +428,23 @@ func (s *Store) publish(g generation) {
 }
 
 func (b *Batch) clone(from int64) error {
+	if from < 0 {
+		var after Key
+		for {
+			tx, err := b.store.db.BeginTx(b.ctx, nil)
+			if err != nil {
+				return err
+			}
+			done, err := unpack(b.ctx, tx, from, b.id, &after)
+			if err != nil {
+				tx.Rollback()
+				return err
+			}
+			if err := tx.Commit(); err != nil || done {
+				return err
+			}
+		}
+	}
 	after := Key{}.bytes()
 	for {
 		res, err := b.sql().ExecContext(b.ctx, `INSERT INTO facts SELECT ?,k,attr,object FROM facts
@@ -604,8 +627,13 @@ func valid(k Key, attr int64) bool {
 }
 
 func (b *Batch) bind(k Key, attr, id int64) error {
-	_, err := b.sql().ExecContext(b.ctx, `INSERT INTO facts VALUES(?,?,?,?)
+	var err error
+	if b.id < 0 && k.Space != Work {
+		err = b.indexEdit(k, attr, id)
+	} else {
+		_, err = b.sql().ExecContext(b.ctx, `INSERT INTO facts VALUES(?,?,?,?)
         ON CONFLICT(gen,k) DO UPDATE SET attr=excluded.attr,object=excluded.object`, b.id, k.bytes(), attr, id)
+	}
 	if err == nil && b.step != nil {
 		err = b.step.effect(b, k, false)
 	}
@@ -621,12 +649,14 @@ func (b *Batch) Link(k Key, attr int64, source Key) error {
 	if !valid(k, attr) {
 		return b.fail(ErrCorrupt)
 	}
-	var id int64
-	var size int64
-	if err := b.sql().QueryRowContext(b.ctx, "SELECT object,size FROM facts JOIN objects ON id=object WHERE gen=? AND k=?", b.id, source.bytes()).Scan(&id, &size); err != nil {
+	r, id, err := b.View().lookup(source)
+	if err == io.EOF {
+		err = sql.ErrNoRows
+	}
+	if err != nil {
 		return b.fail(err)
 	}
-	if k.Space == Work && size > PageSize {
+	if k.Space == Work && r.Size > PageSize {
 		return b.fail(ErrCorrupt)
 	}
 	return b.bind(k, attr, id)
@@ -640,6 +670,9 @@ func (b *Batch) Delete(k Key) error {
 		if err := b.step.effect(b, k, true); err != nil {
 			return b.fail(err)
 		}
+	}
+	if b.id < 0 && k.Space != Work {
+		return b.fail(b.indexEdit(k, 0, 0))
 	}
 	_, err := b.sql().ExecContext(b.ctx, "DELETE FROM facts WHERE gen=? AND k=?", b.id, k.bytes())
 	return b.fail(err)
