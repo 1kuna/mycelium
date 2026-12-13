@@ -806,7 +806,7 @@ func TestStorageBackfill(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer trial.Close()
-	store, err := OpenStore(t.TempDir(), 0, WithStorageTrial(trial))
+	store, err := trial.OpenStore(t.TempDir(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}

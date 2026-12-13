@@ -1,9 +1,7 @@
 package command
 
 import (
-	"bytes"
 	"go/ast"
-	"go/format"
 	"go/parser"
 	"go/token"
 	"go/types"
@@ -110,20 +108,6 @@ func TestCommandProducers(t *testing.T) {
 			if fn, ok := node.(*ast.FuncDecl); ok {
 				caller = fn.Name.Name
 				if pkg == "files" && fn.Type.Results != nil && types.ExprString(fn.Type.Results.List[0].Type) == "StoreOption" {
-					// The storage rehearsal injects a catalog, with no queue
-					// callback. Check its entire assignment, so a new hook
-					// added to the same option still fails this inventory.
-					if caller == "WithStorageTrial" {
-						var option bytes.Buffer
-						if err := format.Node(&option, set, fn); err != nil {
-							t.Fatal(err)
-						}
-						const trial = "func WithStorageTrial(t *StorageTrial) StoreOption { return func(s *Store) { s.trial = t } }"
-						if strings.Join(strings.Fields(option.String()), " ") != trial {
-							t.Fatal("unclassified storage trial configuration")
-						}
-						return false
-					}
 					if hooks[caller] == 0 {
 						t.Errorf("unclassified file callback %s", caller)
 					}

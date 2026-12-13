@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"hash"
 	"io"
 	"net/http"
 	"os"
@@ -33,7 +34,7 @@ import (
 type Store struct {
 	root       string
 	cold       *ColdTier
-	trial      *StorageTrial // disposable dev inventory only
+	local      localStorage
 	placements [256]sync.Mutex
 	states     [256]sync.Mutex // state-file commits and reads, never upload bodies
 	unsynced   sync.Map        // hot names whose directory sync reported an error
@@ -54,7 +55,15 @@ type Store struct {
 // StoreOption configures OpenStore.
 type StoreOption func(*Store)
 
-func WithStorageTrial(t *StorageTrial) StoreOption { return func(s *Store) { s.trial = t } }
+// Blob operations run under the placement lock. Upload operations
+// run with the sole writer for that digest.
+type localStorage interface {
+	openStored(string, int64) (*os.File, os.FileInfo, bool, error)
+	install(contract.FileRef, string) error
+	removeStored(string) error
+	savePrefix(uploadState, int64, hash.Hash) error
+	clearUpload(string)
+}
 
 // OnStored records durable bytes before the upload is acknowledged. It
 // runs outside store locks so the queue can update its file index.
@@ -77,6 +86,7 @@ func OnReused(fn func(context.Context, contract.FileRef) (bool, error)) StoreOpt
 // volume keeps; 0 uses the volume's measured Floor.
 func OpenStore(root string, floor uint64, opts ...StoreOption) (*Store, error) {
 	s := &Store{root: root, floor: floor, disk: usage, writers: map[string]*writer{}, pressure: make(chan struct{}, 1)}
+	s.local = s
 	for _, o := range opts {
 		o(s)
 	}
@@ -141,6 +151,10 @@ func openBlob(root, sha string, size int64) (*os.File, os.FileInfo, bool, error)
 	if err != nil {
 		return nil, nil, false, err
 	}
+	return checkedBlob(f, size)
+}
+
+func checkedBlob(f *os.File, size int64) (*os.File, os.FileInfo, bool, error) {
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() || size >= 0 && info.Size() != size {
 		f.Close()
@@ -169,20 +183,10 @@ func (s *Store) openLocal(sha string, size int64) (*os.File, os.FileInfo, bool, 
 	lock := s.placement(sha)
 	lock.Lock()
 	defer lock.Unlock()
-	if s.trial != nil {
-		blob, err := s.trial.open(sha)
-		if err != nil || blob == nil {
-			gone, statErr := exists(s.gonePath(sha))
-			return nil, nil, gone, errors.Join(err, statErr)
-		}
-		f := blob.file
-		info, err := f.Stat()
-		if err != nil || size >= 0 && info.Size() != size {
-			f.Close()
-			return nil, nil, false, err
-		}
-		return f, info, false, nil
-	}
+	return s.local.openStored(sha, size)
+}
+
+func (s *Store) openStored(sha string, size int64) (*os.File, os.FileInfo, bool, error) {
 	f, info, gone, err := openBlob(s.root, sha, size)
 	if f != nil {
 		if err := s.syncHotName(s.blobPath(sha)); err != nil {
@@ -305,13 +309,14 @@ func (s *Store) expireLocal(ref contract.FileRef) error {
 	if err := writeAtomic(s.gonePath(ref.SHA256), nil); err != nil {
 		return err
 	}
-	if s.trial != nil {
-		s.trial.forget(ref.SHA256)
-	}
-	if err := unlink(s.blobPath(ref.SHA256)); err != nil {
+	return s.local.removeStored(ref.SHA256)
+}
+
+func (s *Store) removeStored(sha string) error {
+	if err := unlink(s.blobPath(sha)); err != nil {
 		return err
 	}
-	s.unsynced.Delete(s.blobPath(ref.SHA256))
+	s.unsynced.Delete(s.blobPath(sha))
 	return nil
 }
 
@@ -340,12 +345,11 @@ func (s *Store) placeLocked(ref contract.FileRef, path string) error {
 	lock := s.placement(sha)
 	lock.Lock()
 	defer lock.Unlock()
-	if s.trial != nil {
-		if err := s.trial.publish(sha, path, ref, 0); err != nil {
-			return err
-		}
-		return errors.Join(unlink(s.gonePath(sha)), unlink(path))
-	}
+	return s.local.install(ref, path)
+}
+
+func (s *Store) install(ref contract.FileRef, path string) error {
+	sha := ref.SHA256
 	f, _, _, err := openBlob(s.root, sha, ref.SizeBytes)
 	if f != nil {
 		f.Close()
@@ -564,11 +568,11 @@ func (s *Store) uploads() ([]uploadState, error) {
 }
 
 func (s *Store) clearUpload(sha string) {
-	if s.trial != nil {
-		s.trial.forget("prefix/" + sha)
-	}
-	os.Remove(s.statePath(sha))
-	os.Remove(s.uploadPath(sha))
+	_ = removeUpload(os.Remove, s.uploadPath(sha))
+}
+
+func (s *Store) savePrefix(next uploadState, _ int64, _ hash.Hash) error {
+	return s.writeUpload(next)
 }
 
 func removeUpload(remove func(string) error, path string) error {
@@ -656,12 +660,7 @@ func (s *Store) appendUpload(st uploadState, body io.Reader) (uploadState, error
 		next.Offset, next.Sum = offset, sum
 		// A lost final PATCH reply can expose even the complete offset
 		// through HEAD before finishUpload publishes the blob.
-		if s.trial != nil && offset > st.Offset {
-			if err := s.trial.publish("prefix/"+st.SHA256, s.uploadPath(st.SHA256), prefixRef(h.Sum(nil), offset), st.Offset); err != nil {
-				return err
-			}
-		}
-		if err := s.writeUpload(next); err != nil {
+		if err := s.local.savePrefix(next, st.Offset, h); err != nil {
 			return err
 		}
 		st = next
@@ -707,7 +706,7 @@ func (s *Store) finishUpload(st uploadState) error {
 		}
 	}
 	if hex.EncodeToString(h.Sum(nil)) != st.SHA256 {
-		s.clearUpload(st.SHA256)
+		s.local.clearUpload(st.SHA256)
 		return ErrIntegrity
 	}
 	ref := contract.FileRef{SHA256: st.SHA256, SizeBytes: st.Size}
@@ -729,9 +728,7 @@ func (s *Store) expireUploads(before time.Time) {
 		}
 		path := s.statePath(st.SHA256)
 		if info, err := os.Stat(path); err == nil && info.ModTime().Before(before) {
-			if err := removeUpload(os.Remove, s.uploadPath(st.SHA256)); err == nil && s.trial != nil {
-				s.trial.forget("prefix/" + st.SHA256)
-			}
+			s.local.clearUpload(st.SHA256)
 		}
 		release()
 	}

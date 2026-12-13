@@ -100,7 +100,11 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 	ctx := context.Background()
 	// Placed bytes are indexed so an upload no job names is condemned too.
 	// Reused bytes are named again, so retention keeps them for their sender.
-	blobs, err := files.OpenStore(root, floor, files.WithStorageTrial(cfg.StorageTrial), files.OnCapacityRefused(func(stage, remedy string, bytes uint64) {
+	openStore := files.OpenStore
+	if cfg.StorageTrial != nil {
+		openStore = cfg.StorageTrial.OpenStore
+	}
+	blobs, err := openStore(root, floor, files.OnCapacityRefused(func(stage, remedy string, bytes uint64) {
 		if err := n.Queue.RecordStoreRefusal(host, stage, remedy, bytes); err != nil {
 			log.Printf("queue: could not record storage refusal: %v", err)
 		}

@@ -116,7 +116,7 @@ func TestStorageOffCancelsPacedWrite(t *testing.T) {
 	defer trial.Close()
 	clock := copyWaitClock{contract.NewFakeClock(time.Unix(0, 0)), make(chan struct{}, 1)}
 	trial.budget = NewNASCopyBudget(1000, clock)
-	store, err := OpenStore(t.TempDir(), 0, WithStorageTrial(trial))
+	store, err := trial.OpenStore(t.TempDir(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
