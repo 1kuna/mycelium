@@ -3,6 +3,7 @@
 package dev
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -12,6 +13,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http/httptest"
 	"os"
@@ -47,7 +49,7 @@ func TestInstalledQueueMembers(t *testing.T) {
 	check(err)
 	defer journal.Close()
 	cluster := [16]byte{2}
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	pub, signer, err := ed25519.GenerateKey(rand.Reader)
 	check(err)
 	var certs [3]tls.Certificate
 	var addresses [3][3]string
@@ -105,10 +107,16 @@ func TestInstalledQueueMembers(t *testing.T) {
 		raw, err := json.Marshal(config)
 		check(err)
 		write("member.json", raw)
+		if i == 0 {
+			write("return.key", signer.Seed())
+		}
 		node, err := NewQueue(QueueConfig{DB: filepath.Join(base, "queue.db"), Clock: clock, API: api.Options{Token: "test"}})
 		check(err)
 		nodes[i] = node
 		t.Cleanup(func() {
+			if node.data == nil {
+				return
+			}
 			if err := node.Close(); err != nil {
 				t.Error(err)
 			}
@@ -121,14 +129,16 @@ func TestInstalledQueueMembers(t *testing.T) {
 		done = append(done, result)
 		go func() { result <- node.Run(ctx) }()
 	}
-	defer func() {
+	stopServices := func() {
 		cancel()
 		for _, result := range done {
 			if err := <-result; err != nil && !errors.Is(err, context.Canceled) {
 				t.Error(err)
 			}
 		}
-	}()
+		done = nil
+	}
+	defer stopServices()
 	select {
 	case <-nodes[0].routes.member.FirstLeader():
 	case <-nodes[1].routes.member.FirstLeader():
@@ -156,5 +166,43 @@ func TestInstalledQueueMembers(t *testing.T) {
 		if reply.Binding == nil || reply.Binding.Round != c.Round || reply.Binding.Cluster != announced.Cluster {
 			t.Fatalf("wrong check-in binding %+v", reply.Binding)
 		}
+	}
+
+	stopServices()
+	var at uint64
+	for _, node := range nodes {
+		at = max(at, node.data.Current().Index)
+	}
+	var dirs []string
+	for _, node := range nodes {
+		check(node.data.AwaitIndex(t.Context(), at))
+		dirs = append(dirs, filepath.Join(filepath.Dir(node.cfg.DB), "member"))
+	}
+	for _, node := range nodes {
+		check(node.Close())
+		node.data = nil
+	}
+	var stage, vote bytes.Buffer
+	check(ReturnQueue(t.Context(), dirs[0], "stage", nil, &stage))
+	check(ReturnQueue(t.Context(), dirs[1], "vote", &stage, &vote))
+	if reopened, err := NewQueue(nodes[1].cfg); err == nil {
+		reopened.Close()
+		t.Fatal("retired voter reopened")
+	}
+	check(ReturnQueue(t.Context(), dirs[0], "commit", &vote, io.Discard))
+	returned, err := NewQueue(nodes[0].cfg)
+	check(err)
+	defer returned.Close()
+	report := contract.Checkin{Machine: "worker", Session: "first", Ledger: "ledger", LedgerComplete: true, Round: 4}
+	first, err := returned.Queue.Checkin(t.Context(), report)
+	check(err)
+	if first.Seal == nil || !first.Seal.Valid(pub, returned.cluster.Cluster, 1) {
+		t.Fatal("terminal seal missing")
+	}
+	report.TerminalGeneration = first.Seal.Generation
+	reply, err := returned.Queue.Checkin(t.Context(), report)
+	check(err)
+	if reply.Binding == nil || reply.Binding.Round != 4 || reply.Binding.Generation != first.Seal.Generation {
+		t.Fatal("failed to advance returned queue")
 	}
 }

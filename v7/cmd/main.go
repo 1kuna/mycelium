@@ -49,6 +49,11 @@ func main() {
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		switch {
+		case len(args) > 1 && args[0] == "queue" && args[1] == "return":
+			if len(args) != 4 || !filepath.IsAbs(args[3]) {
+				return roleExit(stderr, errors.New("usage: myce queue return stage|vote|commit MEMBER_DIR"))
+			}
+			return roleExit(stderr, dev.ReturnQueue(context.Background(), args[3], args[2], stdin, stdout))
 		case len(args) > 1 && args[0] == "queue" && args[1] == "check-storage":
 			inventory := len(args) == 3 && args[2] == "--inventory"
 			if len(args) != 2 && !inventory {

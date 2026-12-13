@@ -119,7 +119,11 @@ func (c *Client) Checkin(ctx context.Context, in contract.Checkin) (contract.Che
 		return reply, err
 	}
 	// Only the worker can mark a retried inventory stale, including after a 429.
-	return reply, c.do(ctx, request{method: http.MethodPost, path: "/api/workers/checkin", body: body, singleAttempt: in.Round != 0}, &reply)
+	var header http.Header
+	if in.TerminalGeneration != "" {
+		header = http.Header{contract.TerminalGenerationHeader: []string{in.TerminalGeneration}}
+	}
+	return reply, c.do(ctx, request{method: http.MethodPost, path: "/api/workers/checkin", body: body, header: header, singleAttempt: in.Round != 0}, &reply)
 }
 
 func (c *Client) Complete(ctx context.Context, r contract.AttemptResult) error {

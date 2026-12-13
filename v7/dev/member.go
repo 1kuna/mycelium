@@ -34,6 +34,11 @@ type memberConfig struct {
 	BulkBytesPerSecond int64
 }
 
+type returnRecord struct {
+	Root paged.Root
+	Seal contract.TerminalSeal
+}
+
 type memberAddress struct {
 	Member                      uint64
 	Listen, Address, APIAddress string
@@ -57,6 +62,23 @@ func (n *QueueNode) openAuthority(ctx context.Context, config core.Config) (Auth
 	n.cluster = &contract.QueueCluster{Cluster: file.Identity.Cluster, SealKey: file.SealKey}
 	if !n.cluster.Valid() {
 		return nil, shared.ErrInvalidBootstrap
+	}
+	if raw, err := os.ReadFile(filepath.Join(dir, "retired.json")); err == nil {
+		var record returnRecord
+		if err := json.Unmarshal(raw, &record); err != nil {
+			return nil, err
+		}
+		if file.StoreMember != file.Identity.Member || record.Seal.Generation != file.Identity.Generation {
+			return nil, shared.ErrUnavailable
+		}
+		m, data, err := core.OpenReturnedMember(ctx, file.Identity.Member, record.Root, record.Seal, *n.cluster, filepath.Join(dir, "returned"), dir, file.Limits, config, api.Alerts, install.OrderedSetting)
+		if err != nil {
+			return nil, err
+		}
+		n.data = data
+		return m, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
 	cert, err := tls.LoadX509KeyPair(filepath.Join(dir, "member.crt"), filepath.Join(dir, "member.key"))
 	if err != nil {
@@ -93,6 +115,10 @@ func (n *QueueNode) openAuthority(ctx context.Context, config core.Config) (Auth
 	data, err := paged.Open(filepath.Join(dir, "projection"), file.Seed.Cluster, file.Limits)
 	if err != nil {
 		return nil, err
+	}
+	// A concurrent retirement may have published while we opened the projection.
+	if _, err := os.Lstat(filepath.Join(dir, "retired.json")); !errors.Is(err, os.ErrNotExist) {
+		return nil, errors.Join(shared.ErrUnavailable, err, data.Close())
 	}
 	m, err := core.OpenMember(ctx, c, data, dir, config, api.Alerts, install.OrderedSetting)
 	if err != nil {

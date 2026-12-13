@@ -242,6 +242,9 @@ func (n *QueueNode) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	failed := make(chan error, 1)
+	if n.routes == nil {
+		return n.run(ctx, m)
+	}
 	go func() { failed <- n.routes.serve(ctx); cancel() }()
 	for {
 		term, err := m.Leadership(m.LeaderTerm())
