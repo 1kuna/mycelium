@@ -203,10 +203,20 @@ expire. Keep files and journals outside the queue database.
    recording raw samples, count, median and range. An interrupted run
    supplies no pass. Reject OOM, truncation, hidden offload, reduced
    parallelism, corrupt output or cleanup failure.
-4. **Publish coverage.** Index each cell by feature set, input length,
-   output length, active sequences and co-resident load. Record staging,
-   build, load, first-token and end-to-end times, prompt processing time,
-   decode time by occupied context, per-sequence and aggregate rates,
+4. **Measure shared hardware.** Hold occupancy inside one engine fixed.
+   Run it alone, then with independent replicas sharing the same device
+   or host memory pool, then with a competing compute job. Vary the
+   number of neighbors through the proposed packing limit. Overlap
+   prefill with prefill, prefill with decode and decode with decode.
+   Measure each engine's rates, simultaneous peaks and total throughput
+   under the same repetition and correctness gates. Qualify only the
+   sharing levels tested. Require isolated placement if sharing cannot
+   be qualified or bounded.
+5. **Publish coverage.** Index each cell by feature set, input length,
+   output length, sequences per engine and other work sharing each
+   resource. Record staging, build, load, first-token and end-to-end
+   times, prompt processing time, decode time by occupied context,
+   per-sequence and aggregate rates,
    draft acceptance, CPU seconds, device and host or combined high water,
    scratch and disk peaks. Compute rates from summed tokens and times.
    Save a conservative resource envelope over load and all cells. A
@@ -234,11 +244,8 @@ Extend the read-only [resolve API](../v7/env/advice.go) with a
 start time. Give it one proposed replica spec, count and admission mode.
 Route this read through core for a full planning snapshot. Simulate
 [replica admission](../v7/core/replicas.go) with hypothetical children
-at normal rank. Return each planned placement, current or forecast start,
-preparation and transfer estimates, unknown terms, limiting hold and
-snapshot sequence. Discard all effects, including stops, keys, claims
-and learning. Coalesce concurrent previews per shape. Recompute after
-a relevant state change.
+at normal rank. Discard all effects, including stops, keys, claims and
+learning.
 
 Build one shape per qualified recipe and execution class. Derive
 `allowed_machines` from **all** current matching qualification receipts,
@@ -247,11 +254,41 @@ For mixed cards requiring a device constraint, preview one shape per
 compatible device selector with an architecture reason. A sharded
 candidate must qualify the whole placement the planner can choose.
 Refresh waiting shapes when membership changes.
-The planner chooses the machine and devices within each shape. The
-gateway compares its offers across shapes and residents. At submission
-normal placement runs again. A preview grants nothing. Reprice using
-the actual grant, verify the class before loading and recheck before
-publishing. Discard a stale choice and plan from current facts.
+
+**Score every eligible placement before packing.** Give the
+[planner](../v7/plan/route.go) one optional generic input,
+`placement_cost`. For the turn's workload class the gateway reduces
+the measured curves to a bounded table of estimated service times and
+ranges in integer microseconds. Each row covers a variant and counts of
+other holders on the selected devices and shared host pools. Cover every
+admitted sharing level. Include engine load, prefill and expected
+decode. Use the measured workload mix for prewarms. Keep token counts,
+model logic and host preferences out of the table.
+
+1. Apply normal eligibility, rank, fences and resource checks. For each
+   eligible machine and fitting device set, derive the row from the
+   planning snapshot, including earlier grants in this pass. Distinguish
+   sharing a card from using separate cards. Use the measured range over
+   competing phases when their phase is unknown. Reject a stale hardware
+   fingerprint before using its row.
+2. The planner adds its own wait, staging and build forecast to each
+   row. Compare these completion estimates before either
+   [card packing](../v7/plan/room.go) or machine packing can discard a
+   faster choice. Use the planner's scarcity and packing order for
+   overlapping ranges. Keep costs local to route comparison. They grant
+   no priority, release time, backfill permission or right to move work.
+3. Return the winning placement and cost breakdown for each piece,
+   unknown terms, limiting hold and snapshot sequence. Coalesce only
+   identical previews on the same snapshot, including cost digest and
+   any proposed withdrawals. The
+   gateway compares winners across shapes with already loaded capacity.
+   A preview grants nothing.
+4. Carry the same versioned table in the keyed replica spec. Immediate
+   admission, queued placement and retries run the same comparison on
+   their own current snapshot. Recompute after any change in load,
+   inventory or claims. Discard a stale plan before commit. Bind the
+   chosen devices to the grant. Verify the class and sharing envelope
+   before loading and recheck before publishing.
 
 Apply [rank and scarcity](design-proposal.md#how-the-queue-decides),
 [memory v2](design-memory-v2.md) and disk claims first. Set the
@@ -287,17 +324,18 @@ the matching qualification median. Keep only aggregate counts and timing
 errors. Use the full budget for safety and admission.
 
 ```text
-finish = time until slot is free
-       + remaining setup
-       + prefill(prompt tokens, occupancy)
-       + sum over context bands of (expected tokens in band / decode rate in band)
+finish = time until slot is free + remaining setup
+       + prefill(prompt tokens, occupancy, shared load)
+       + sum over bands of (tokens in band / rate(band, occupancy, shared load))
 ```
 
 For a resident, simulate the remaining prompt and generation work of
 active turns and earlier waiters, assigning each to the earliest free
-slot. Update per-sequence rates as occupancy changes. For a new copy,
-use the planner's wait plus missing staging, build and engine load,
-counting each phase once. For a starting copy subtract completed phases.
+slot. Update per-sequence rates as occupancy and sharing change. For a
+new copy use the planner's complete quote. For a starting copy subtract
+completed phases. Include the slowdown to existing turns on shared
+hardware when simulating growth.
+
 Use measured median times, interpolating between adjacent tested lengths
 at the same occupancy. Use the slower measured neighbor for uncertain mixes.
 Never extrapolate context, concurrency or memory. Prefer finite estimates
@@ -314,6 +352,19 @@ load and processes 500 and 50 respectively. With 32,768 in and 64 out,
 the warm route wins 35.97 to 70.82. With 512 in and 1,024 out, loading
 wins 25.50 to 51.71. A 30 s queue wait moves that turn back to the warm
 route. The selector should reproduce all three outcomes.
+
+### Forecast acceptance
+
+Freeze the curves and output-length predictor before replaying held-out
+mixed traffic. Record the prediction at arrival using only information
+then available. Measure through the final token, including waits and
+setup. Include cold and warm starts, bursts and mixed generation lengths.
+Require at least 20 completed turns in each short/long prompt × solo/shared
+hardware group. In **each** group require median absolute percentage
+error ≤20% and 90th percentile ≤40%, using actual elapsed time as
+the denominator. Count a timeout or missing prediction as infinite error.
+Reject the forecast on failure and repeat after tuning with a fresh
+holdout. These are proposed release thresholds.
 
 ### Grow, drain and recover
 
@@ -345,19 +396,36 @@ route. The selector should reproduce all three outcomes.
   minimum `agents` slots use the same recipes. Immediate growth takes one
   homogeneous fan-out covering the delta, with atomic admission or 409
   reporting capacity in the requested unit. Publish after all are ready.
-  Cancel just that growth on timeout. Immediate prewarms last until
-  release or clean shutdown. `queue: true` sets a persistent
-  floor, accepts mixed parents and returns 202 until ready, then 200.
-  Repetition reconciles the same demand. A smaller queued count shrinks
-  the floor. Zero withdraws prewarms and drains surplus. Report elastic
-  copies separately. Keep the current shared warm demand at migration.
-- On falling demand remove unused queued copies first, then the idle
-  copy saving the least predicted time. Retain elastic capacity for
-  one measured reload interval since last use, then shrink to the
-  operator floor or zero. Release surplus immediately on pressure or
-  competing blocked demand. Unpublish before draining. Recheck the
-  desired generation before cancellation. Count resources through
-  confirmed cleanup. A pending cancel bars reuse.
+  Cancel just that growth on timeout. Immediate demand expires on release
+  or clean shutdown. `queue: true` persists the warm target, accepts mixed
+  parents and returns 202 while below target, then 200. Repetition
+  reconciles the same demand. A smaller queued count shrinks the target.
+  Zero withdraws prewarms and drains surplus. Preserve the existing
+  target at migration.
+- **The warm floor is a target for spare capacity.** Keep excess elastic
+  copies for one measured reload interval after last use. Under pressure
+  or contention the gateway voluntarily yields even the last idle warm
+  copy. Idle means no active, reserved or waiting turn, including pinned
+  turns. A lower tier never orders an interactive stop.
+- When another model, qualification job or batch job is blocked, pass
+  the gateway's unused queued and idle child IDs in preference order to
+  the read-only preview.
+  Core simulates their withdrawal against the ranked queue. Return only
+  the blocking subset needed for the waiter to start, preferring waiting
+  copies, then idle ones with the least reload benefit. If none helps,
+  keep the copies. Recheck idleness and desired generation while
+  unpublishing each chosen copy. Journal the yield, cancel just those
+  children and keep charging them until exact release. An uncertain
+  cancellation bars reuse.
+- Keep yielded demand in the journal across restart. Show requested,
+  ready and yielded counts and the blocking reason. Suppress warm-only
+  resubmission while the waiter still needs the opening. Keep unmet
+  prewarm targets at the gateway. On a capacity change restore them
+  one copy at a time using immediate admission. In core, condition all
+  warm-only admissions on spare room at commit. Refuse growth that
+  adds a stop or delays another runnable job compared with the same
+  snapshot without it. Reconsider on the next change. New calls still
+  create ordinary interactive demand.
 - Replicas can displace only lower-ranked resumable work through normal
   planning. Wait for non-saving work. On production or higher-ranked
   reclaim, remove the relay from selection and give current requests
@@ -405,7 +473,10 @@ turn may finish within worker custody and stop grace.
 keyed submission, cancellation and [attempt fences](v7/custody-model.md)
 under standalone and [#1176](https://github.com/1kuna/mycelium/issues/1176).
 Batch concurrent checks by dispatch round. After an election reconcile
-with the current leader before reuse. Keep preview read-only. No per-turn
+with the current leader before reuse. Keep preview read-only. Include
+the validated cost table and spare-capacity condition in the existing
+submission fingerprint and replay input, within the queue's byte limits.
+Derive costs from the same committed facts on every member. No per-turn
 writes, model state or new consensus commands. Snapshot under `q.mu`,
 plan and do I/O outside it, recheck custody before publication.
 
@@ -446,6 +517,9 @@ and [replica scenarios](../v7/scenario/replicas_test.go).
    shards and stale approval after a crash or concurrent revocation.
 2. **Qualification runner.** Implement adapter checks, eval grid, curves
    and publication. Reproduce the tuning selection on saved measurements.
+   Distinguish two sequences in one engine from two independent engines
+   on one device. Measure the competing-job case too. Reject unmeasured
+   sharing and catch a combined peak that exceeds the budget.
    Fail wrong retrieval, bad tool arguments, loss of a slot and OOM.
    A driver or backend change removes only affected coverage. A second
    model enters via a manifest and passing jobs with zero router edits.
@@ -455,17 +529,29 @@ and [replica scenarios](../v7/scenario/replicas_test.go).
    cancellation, a 743 s simulated prefill and a severed visible stream.
    Overlap pinned and unpinned turns on one busy slot. Verify no resident
    request submits work or crosses allocations.
-4. **Planner preview.** Compare each quote against actual admission on
-   the same snapshot. Prove zero preview effects and correct refusals
-   after a racing grant, owner Off, disk or RAM pressure, shared reserve
-   and changed devices. Lose the leader between submit and reply. Recover
-   one parent and reject the stale attempt.
+4. **Planner cost and preview.** Two identical qualified machines have
+   cached weights, equal setup and decode, and room to start. A competing
+   GPU workload cuts prefill on one to 250 tokens/s versus 500 idle.
+   For a 256K prompt (256,000 tokens here), require 1,024 s versus 512 s
+   of prefill. Preview and actual admission, immediate and queued, must
+   choose the idle machine. Swap the load after preview and require the
+   grant to follow the faster machine. Repeat across two cards on one
+   machine. Check equal-cost scarcity ties, zero preview effects and
+   correct refusals after a racing grant, owner Off, disk or RAM pressure,
+   shared reserve and changed devices. Lose the leader between submit
+   and reply. Recover one parent and reject the stale attempt.
 5. **Selection and elasticity.** Replay all three timing examples,
    simultaneous short and long requests, four execution classes and
    overloaded slots. Verify mixed scale-out, no double booking, bounded
    wait, idle shrink, persistent restart, failed replacement and exact
-   release through a cancellation timeout. Show predicted versus observed
-   phase times and refusal reasons without request content.
+   release through a cancellation timeout. Pass the [held-out accuracy
+   gate](#forecast-acceptance) and prove a systematically slow forecast
+   fails. With 117 GiB usable and four idle copies charged 27.2265625 GiB
+   each, about 8 GiB remains. In separate trials block a second model,
+   a qualification and a batch job each needing 32 GiB. Require one
+   idle release, the waiter starting after handback, no refill that
+   displaces it, and recovery to four after it exits. Restart during
+   yield and race a pinned turn. Verify active copies keep serving.
 6. **Storage integration.** Require fleet storage's scoped peer cache,
    claims and locality before enabling multi-host loading. Race two cold
    starts and a qualification for one origin fetch per shared file and
@@ -480,7 +566,8 @@ and [replica scenarios](../v7/scenario/replicas_test.go).
    unauthorized access, resize refusal, production reclaim during a
    stream, exact exit, reload and successful retry. Check actual peaks,
    first-token and completion distributions, accepted outputs, custody
-   and privacy. Close #2679 only with this evidence.
+   and privacy. Repeat the forecast gate with measured native contention
+   before enabling shared placements. Close #2679 only with this evidence.
 8. **Cutover and deletion.** Rehearse offline journal conversion on
    copies. Match existing keys, accepted job identities and manifests.
    Replace sets using old engine aliases or lacking readiness proofs.
@@ -509,5 +596,6 @@ queue. Journal recovery restores capacity. Callers retry interrupted turns.
 
 - Which model should join the first one for native acceptance? I suggest
   a smaller vision model so the same run covers OCR and another host class.
-- Should any additional model keep a warm floor at idle? I suggest only
-  the existing shared demand until measured cold starts justify more.
+- Which models should stay warm, and should all idle copies yield when
+  other work needs the room? I recommend keeping the existing target,
+  letting even the last idle copy yield and refilling on spare capacity.
