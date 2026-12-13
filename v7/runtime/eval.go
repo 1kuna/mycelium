@@ -8,10 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"mycelium/v7/contract"
 )
@@ -19,7 +22,13 @@ import (
 func evalPath(root string) string { return filepath.Join(root, ".myce-eval.json") }
 
 // Keep the launcher's private status line bounded even with many inputs.
+type evalWindow struct {
+	ExecUS  int64 `json:"exec_us,omitempty"`
+	ReadyUS int64 `json:"ready_us,omitempty"`
+}
+
 type evalProof struct {
+	evalWindow
 	Binary string   `json:"binary"`
 	Digest [32]byte `json:"digest"`
 }
@@ -74,6 +83,7 @@ func (p *plan) verifyEval(cmd *exec.Cmd) *evalProof {
 }
 
 type evalReceipt struct {
+	evalWindow
 	*contract.EvalInputs
 	Ref                contract.AttemptRef `json:"ref"`
 	Leader             int                 `json:"leader"`
@@ -108,10 +118,52 @@ func (p *plan) recordEval(proof *evalProof) error {
 	if r.digest() != proof.Digest {
 		return errors.New("eval launch differs from supervisor plan")
 	}
+	r.evalWindow = proof.evalWindow
 	r.Leader = os.Getpid()
 	data, err := json.Marshal(r)
 	if err != nil {
 		return err
 	}
 	return writeFileAtomic(evalPath(p.Dirs.Root), data)
+}
+
+// A frozen eval may ask its confined launcher to rendezvous with the
+// operator after verification and before exec. Only a loopback port is
+// accepted. No worker state crosses the socket. Termination still wins.
+func (p *plan) evalBarrier(eof, terms <-chan struct{}) error {
+	args := p.main().Argv
+	port, requested := strings.CutPrefix(args[len(args)-1], "--myce-eval-barrier=")
+	if !requested {
+		return nil
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 || !p.Policy.Network {
+		return errors.New("invalid eval barrier")
+	}
+	conn, err := net.DialTimeout("tcp4", "127.0.0.1:"+port, time.Second)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(p.Members[0].ReadyTimeout)); err != nil {
+		return err
+	}
+	if _, err := conn.Write([]byte("G")); err != nil {
+		return err
+	}
+	released := make(chan bool, 1)
+	go func() {
+		var b [1]byte
+		_, err := io.ReadFull(conn, b[:])
+		released <- err == nil && b[0] == '1'
+	}()
+	select {
+	case ok := <-released:
+		if ok {
+			return nil
+		}
+	case <-terms:
+	case <-eof:
+	}
+	return errors.New("eval barrier interrupted")
 }

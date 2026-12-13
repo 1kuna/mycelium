@@ -2,20 +2,23 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
-from datetime import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import secrets
+import select
 import socket
+import sys
+import time
 from threading import Event
 
 from .client import Client
 from .performance import summarize
-from .qualification import (QualificationStore, _allocation, _canonical, _design_cells, _execution,
+from .qualification import (GRID_SCHEMA, QualificationStore, _allocation, _canonical, _design_cells, _execution,
                             _fields, _match, _memory_fields, _parse, _positive, _queue_peaks,
                             _sources, _verify_launch, digest, parse_manifest, sidecar_command)
-from .qualification_gguf import Engine, check_suite
+from .qualification_gguf import Engine, check_phases, check_suite, micros
 
 
 # Main holds the job open. Only the operator dials the attested engine.
@@ -23,8 +26,12 @@ _HOLD = """import hashlib, select, socket, sys
 with socket.create_connection(('127.0.0.1', int(sys.argv[1]))) as conn:
     if sys.argv[2] == 'compute':
         block = bytes(8 << 20)
+        hashlib.sha256(block).digest()
+        conn.sendall(b'C')
         while not select.select([conn], [], [], 0)[0]:
             hashlib.sha256(block).digest()
+    else:
+        conn.sendall(b'R')
     sys.exit(0 if conn.recv(1) == b'1' else 1)
 """
 
@@ -56,6 +63,7 @@ def _spec(plan, manifest, candidate, files, port, key, compute):
     if compute:
         needs = dict(platform=["cpu"], cpu_cores=1, memory_gb=1, network=True)
     else:
+        command.append(f"--myce-eval-barrier={port}")
         host = limits.get("host_bytes", 0)
         device = limits.get("combined_bytes", limits.get("device_bytes"))
         needs = dict(platform=[hardware["backend"]], cpu_cores=candidate["cores"],
@@ -71,19 +79,92 @@ def _spec(plan, manifest, candidate, files, port, key, compute):
             **({} if compute else {"prepare_source": True, "files": files})}
 
 
-def _stamp(value):
-    # RFC3339Nano allows up to nine digits. Python 3.10 accepts six.
-    import re
-    value = re.sub(r"\.(\d+)", lambda m: "." + m[1][:6].ljust(6, "0"), value)
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+def _connection(stack, listener, expected, timeout):
+    conn, _ = listener.accept()
+    stack.enter_context(conn)
+    conn.settimeout(timeout)
+    if conn.recv(1) != expected:
+        raise ValueError("wrong eval rendezvous phase")
+    return conn
 
 
-def _setup(custody):
-    # Direct frozen bundles are staged, never built on the worker.
-    root = Path(custody["custody"]["dirs"]["Root"])
-    loaded = _stamp((root / ".myce-started").read_text())
-    return dict(staging_us=custody["staging"] // 1000, build_us=0,
-                load_us=round((loaded - _stamp(custody["started_at"])).total_seconds() * 1e6))
+@contextmanager
+def _directory_changes(directory):
+    """Arm a kernel watch before reading the directory, even for brief changes."""
+    with ExitStack() as stack:
+        if sys.platform == "darwin":
+            fd = os.open(directory, os.O_RDONLY)
+            stack.callback(os.close, fd)
+            events = select.kqueue()
+            stack.callback(events.close)
+            flags = select.KQ_NOTE_WRITE | select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME | select.KQ_NOTE_REVOKE
+            event = select.kevent(fd, filter=select.KQ_FILTER_VNODE, flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR, fflags=flags)
+            events.control([event], 0)
+
+            def changed(timeout):
+                return bool(events.control([], 1, timeout))
+        elif sys.platform == "linux":
+            import ctypes
+            libc = ctypes.CDLL(None, use_errno=True)
+            events = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+            if events < 0:
+                raise OSError(ctypes.get_errno(), "cannot monitor custody")
+            stack.callback(os.close, events)
+            # Any mutation, including a move into or out of the directory.
+            # Overflow, unmount and loss of the watch also make the fd readable.
+            mask = 0x002 | 0x004 | 0x040 | 0x080 | 0x100 | 0x200 | 0x400 | 0x800
+            if libc.inotify_add_watch(events, os.fsencode(directory), mask) < 0:
+                raise OSError(ctypes.get_errno(), "cannot watch custody directory")
+
+            def changed(timeout):
+                if not select.select([events], [], [], timeout)[0]:
+                    return False
+                os.read(events, 65536)
+                return True
+        else:
+            raise ValueError("unsupported custody monitor")
+        yield changed
+
+
+def _await_receipt(directory, timeout):
+    # Main can connect before the supervisor processes the launcher's status.
+    # The supervisor publishes the start marker after processing the proof.
+    end = time.monotonic() + timeout
+    with _directory_changes(directory) as changed:
+        while not (directory / ".myce-started").exists():
+            remaining = end - time.monotonic()
+            if remaining <= 0 or not changed(remaining):
+                raise TimeoutError("missing supervisor start marker")
+    if not (directory / ".myce-eval.json").exists():
+        raise ValueError("missing independent launcher receipt")
+
+
+@contextmanager
+def _unchanged_custody(plan, jobs):
+    # Each admission durably creates a record before work starts. Latch
+    # directory mutations from before the first snapshot through final witness.
+    with _directory_changes(plan["custody"]) as changed:
+        _isolated(plan, jobs)
+        yield
+        _isolated(plan, jobs)
+        if changed(0):
+            raise ValueError("worker custody changed during measurement")
+
+
+def _cold_setup(group):
+    # Include only the synchronized launch in shared load. Queueing, staging,
+    # verification and waiting at the barrier precede the measured interval.
+    windows = [e["launch"]["sidecar"] for e in group["engines"]]
+    start = max(w["exec_us"] for w in windows)
+    end = min(w["ready_us"] for w in windows)
+    if (start >= end or min(w["exec_us"] for w in windows) < group["released_us"]
+            or max(w["ready_us"] for w in windows) > group["observed_ready_us"]):
+        raise ValueError("missing concurrent cold load")
+    if group["competitor"] and group["competitor"]["load_cpu_us"] <= 0:
+        raise ValueError("missing competing compute during load")
+    _positive(group, "load_us preparation_us")
+    return dict(load_us=group["load_us"], preparation_us=group["preparation_us"],
+                staging_us=sum(e["staging_us"] for e in group["engines"]), build_us=0)
 
 
 def _probe(custodies, processes):
@@ -135,50 +216,69 @@ def _competitor(store, job, spec, plan):
 def _round(store, plan, manifest, candidate, files, token, repeat, replicas, compute):
     client = store.client
     classes = {(plan["inventory"], tuple(plan["devices"])): plan["hardware"]}
-    jobs, specs, engines, custody, connections = [], [], [], [], []
-    keys = []
+    jobs, listeners, engines, custody = [], [], [], []
+    keys, specs = [], []
     # A new launch owns new control sockets. Only retries of this exact
     # submission may share its cancellation key.
     nonce = secrets.token_hex(16)
     try:
         with ExitStack() as stack:
+            prepared = micros()
             for i in range(replicas + int(compute)):
                 listener = stack.enter_context(socket.socket())
                 listener.bind(("127.0.0.1", 0))
                 listener.listen()
                 listener.settimeout(plan["timeout"])
+                listeners.append(listener)
                 key = digest([nonce, plan["trial"], repeat, replicas, compute, i])
                 spec = _spec(plan, manifest, candidate, files, listener.getsockname()[1], key, i == replicas)
-                specs.append(spec)
                 keys.append(key)
+                specs.append(spec)
                 jobs.append(client.submit(spec))
-                try:
-                    conn, _ = listener.accept()
-                except TimeoutError as exc:
-                    job = client.get(jobs[-1]["id"])
-                    raise ValueError(f"eval failed to start: {job['id']} {job['state']}") from exc
-                connections.append(stack.enter_context(conn))
+            # Submit every job before waiting for any. A gate is reached only
+            # after confinement and hashing, immediately before sidecar exec.
+            gates = [_connection(stack, listener, b"G", plan["timeout"]) for listener in listeners[:replicas]]
+            connections = []
+            if compute:
+                connections.append(_connection(stack, listeners[-1], b"C", plan["timeout"]))
             jobs = [client.get(j["id"]) for j in jobs]
             if any(j["attempt"] != 1 for j in jobs):
                 raise ValueError("interrupted eval")
-            _isolated(plan, jobs)
-            with ExitStack() as witnesses:
+            competitor = None
+            with _unchanged_custody(plan, jobs), ExitStack() as witnesses:
+                if compute:
+                    import psutil
+                    competitor, neighbor = witnesses.enter_context(_competitor(store, jobs[-1], specs[-1], plan))
+                    peers = psutil.Process(neighbor["custody"]["leader"]).children(recursive=True)
+                    cpu_before = sum(p.cpu_times().user for p in peers)
+                released_us = time.time_ns() // 1000
+                start = micros()
+                for gate in gates:
+                    gate.sendall(b"1")
+                for listener in listeners[:replicas]:
+                    connections.append(_connection(stack, listener, b"R", plan["timeout"]))
+                group = dict(repeat=repeat, engines=engines, competitor=competitor, preparation_us=start - prepared,
+                             released_us=released_us, load_us=micros() - start, observed_ready_us=time.time_ns() // 1000)
+                if compute:
+                    cpu_after = sum(p.cpu_times().user for p in peers)
+                    competitor["load_cpu_us"] = round((cpu_after - cpu_before) * 1e6)
                 for job in jobs[:replicas]:
+                    path = Path(plan["custody"]) / f"{job['id']}-{job['attempt']}.json"
+                    directory = Path(_parse(path.read_bytes())["custody"]["dirs"]["Root"])
+                    _await_receipt(directory, plan["timeout"])
                     _, launch, record = witnesses.enter_context(store.witness(
                         job["id"], plan["custody"], classes, manifest, candidate))
                     _match("machine", launch["allocation"]["machine"], plan["machine"])
                     _match("staged files", launch["sidecar"]["files"],
                            {k: v for k, v in files.items() if k != ".myce-source.tar"})
-                    engines.append(dict(launch=launch, setup=_setup(record)))
+                    engines.append(dict(launch=launch, staging_us=record["staging"] // 1000))
                     custody.append(record)
-                competitor = None
+                _cold_setup(group)
                 if compute:
-                    competitor, record = witnesses.enter_context(_competitor(store, jobs[-1], specs[-1], plan))
-                    custody.append(record)
+                    custody.append(neighbor)
                 clients = [Engine(e["launch"]["sidecar"]["port"], token, manifest["target"]["model"],
                                   candidate, plan["timeout"]) for e in engines]
-                batches = _measure(clients, custody, plan, candidate, manifest["workloads"], repeat)
-                _isolated(plan, jobs)
+                group["batches"] = _measure(clients, custody, plan, candidate, manifest["workloads"], repeat)
             for conn in connections:
                 conn.sendall(b"1")
         finished = client.wait([j["id"] for j in jobs], timeout=plan["timeout"])
@@ -194,7 +294,8 @@ def _round(store, plan, manifest, candidate, files, token, repeat, replicas, com
                 _match("allocation", _allocation(job), allocation)
             peaks = _queue_peaks(job, allocation, plan["hardware"], plan["policy"]["limits"])
             receipt.update(peak_bytes=peaks, finished_at=job["finished_at"])
-        return dict(repeat=repeat, engines=engines, competitor=competitor, batches=batches)
+        _peaks(group, plan["hardware"], plan["policy"])
+        return group
     except BaseException:
         with ExitStack() as cleanup:
             for key in keys:
@@ -281,9 +382,31 @@ def _check_overlap(batch):
             raise ValueError("lost parallelism or prefill/decode overlap")
 
 
+def _peaks(group, hardware, policy):
+    """Enforce the shared budget at release and when reopening sealed evidence."""
+    memory = _memory_fields(hardware)
+    total = dict.fromkeys(memory, 0)
+    individual = dict.fromkeys(memory, 0)
+    competitor = group["competitor"]
+    for receipt in group["engines"] + ([competitor] if competitor else []):
+        allocation = receipt.get("launch", receipt)["allocation"]
+        pools = receipt["peak_bytes"]
+        for pool in ["ram", *allocation["devices"]] if len(memory) > 1 else ["ram"]:
+            field = memory[0] if pool == "ram" else "device_bytes"
+            _positive(pools, pool)
+            if pools[pool] > policy["limits"][field]:
+                raise ValueError("peak exceeds per-job envelope")
+            total[field] += pools[pool]
+            if receipt is not competitor:
+                individual[field] = max(individual[field], pools[pool])
+    # Even non-coincident high waters must fit.
+    if any(value > policy["budget"][field] for field, value in total.items()):
+        raise ValueError("combined peak exceeds sharing budget")
+    return total, individual
+
+
 def _aggregate(manifest, candidate, hardware, policy, rounds):
     grid = manifest["workloads"]
-    limits = policy["limits"]
     memory = _memory_fields(hardware)
     ids = set()
     samples = []
@@ -299,7 +422,6 @@ def _aggregate(manifest, candidate, hardware, policy, rounds):
         if key not in expected:
             raise ValueError("duplicate or unmeasured sharing trial")
         expected.remove(key)
-        total = dict.fromkeys(memory, 0)
         for receipt in engines + ([competitor] if competitor else []):
             launch = receipt.get("launch")
             allocation = (launch or receipt)["allocation"]
@@ -313,22 +435,13 @@ def _aggregate(manifest, candidate, hardware, policy, rounds):
                     identity = actual
                 if actual != identity:
                     raise ValueError("replicas did not share the same hardware")
-                _positive(receipt["setup"], "load_us")
+                _positive(receipt, "staging_us")
             elif receipt is not competitor or allocation["machine"] != identity[0]:
                 raise ValueError("missing competing workload")
-            pools = receipt["peak_bytes"]
-            for pool in ["ram", *allocation["devices"]] if len(memory) > 1 else ["ram"]:
-                field = memory[0] if pool == "ram" else "device_bytes"
-                _positive(pools, pool)
-                if pools[pool] > limits[field]:
-                    raise ValueError("peak exceeds per-job envelope")
-                total[field] += pools[pool]
-                if launch:
-                    peaks[field] = max(peaks[field], pools[pool])
-        # Sum the individual high waters. Even non-coincident peaks must fit.
-        for field, value in total.items():
-            if value > policy["budget"][field]:
-                raise ValueError("combined peak exceeds sharing budget")
+        total, individual = _peaks(group, hardware, policy)
+        for field in memory:
+            peaks[field] = max(peaks[field], individual[field])
+        cold = _cold_setup(group)
         schedule = _schedule(grid, candidate["slots"], n)
         for batch, (mode, width, names) in zip(group["batches"], schedule, strict=True):
             if (batch["mode"], batch["occupancy"]) != (mode, width):
@@ -338,7 +451,7 @@ def _aggregate(manifest, candidate, hardware, policy, rounds):
                 if (turn["engine"] != index // len(names) or turn["workload"] != name
                         or any(turn[k] != v for k, v in grid[name].items())):
                     raise ValueError("workload or occupancy mismatch")
-                _positive(turn, "elapsed_us first_us prefill_us decode_us")
+                check_phases(turn)
             _check_overlap(batch)
             _positive(batch, "elapsed_us simultaneous_rss_bytes disk_bytes")
             cpu = batch["process_cpu_us"]
@@ -347,9 +460,9 @@ def _aggregate(manifest, candidate, hardware, policy, rounds):
                 raise ValueError("incomplete CPU measurement")
             if batch["elapsed_us"] != max(t["start_us"] + t["elapsed_us"] for t in turns):
                 raise ValueError("elapsed time differs from final completion")
-            setup = {k: max(e["setup"][k] for e in engines) if mode == "cold" else 0
-                     for k in ("staging_us", "build_us", "load_us")}
-            samples.append(dict(batch, **setup, peak_bytes=total, total_us=batch["elapsed_us"] + sum(setup.values()),
+            setup = cold if mode == "cold" else dict.fromkeys(cold, 0)
+            total_us = batch["elapsed_us"] + setup["preparation_us"] + setup["load_us"]
+            samples.append(dict(batch, **setup, peak_bytes=total, total_us=total_us,
                                 replicas=n, competitor=bool(competitor), workload=names[0] if mode != "burst" else "mixed"))
     if expected:
         raise ValueError("incomplete cold, warm or sharing repetitions")
@@ -390,6 +503,17 @@ def qualify(store, manifest, plan):
             raise ValueError("invalid sharing budget")
     candidates = sorted(manifest["candidates"], key=lambda c: c["slots"])
     trials = {}
+    coverage = {digest(c): digest([digest(c), digest(hardware), plan["machine"], plan["devices"]])
+                for c in candidates}
+
+    @contextmanager
+    def recheck(key):
+        try:
+            yield
+        except BaseException:
+            store.failed_recheck(coverage[key])
+            raise
+
     for candidate in candidates:
         _design_cells(manifest["workloads"], candidate["window"])
         check_suite(manifest, candidate, plan["suite"], policy, hardware)
@@ -404,8 +528,10 @@ def qualify(store, manifest, plan):
     for key in trials:
         trial = digest([key, digest(hardware), manifest["suite"], plan["trial"]])
         if recipe := index["trials"].get(trial):
+            if recipe in index["revoked"]:
+                raise ValueError("revoked qualification requires a fresh trial")
             record = store.read(recipe)
-            if record["manifest"] != manifest or record["report"]["schema"] != 2:
+            if record["manifest"] != manifest or record["report"]["schema"] != GRID_SCHEMA:
                 raise ValueError("conflicting qualification trial")
             launch = record["receipt"]["rounds"][0]["engines"][0]["launch"]
             if (launch["inventory"] != plan["inventory"] or launch["allocation"]["machine"] != plan["machine"]
@@ -413,7 +539,11 @@ def qualify(store, manifest, plan):
                 raise ValueError("trial belongs to another machine")
             completed[key] = recipe
     pending = [c for c in candidates if digest(c) not in completed]
-    staged = {digest(c): _stage(store.client, plan, manifest, c) for c in pending}
+    staged = {}
+    for candidate in pending:
+        key = digest(candidate)
+        with recheck(key):
+            staged[key] = _stage(store.client, plan, manifest, candidate)
     levels = [(n, False) for n in range(1, policy["replicas"] + 1)]
     if policy["compute"]:
         levels.append((1, True))
@@ -421,16 +551,18 @@ def qualify(store, manifest, plan):
         for repeat in range(3):
             for candidate in pending:
                 key = digest(candidate)
-                trials[key].append(_round(store, plan, manifest, candidate, *staged[key], repeat, count, compute))
+                with recheck(key):
+                    trials[key].append(_round(store, plan, manifest, candidate, *staged[key], repeat, count, compute))
     for candidate in pending:
         key = digest(candidate)
-        points, limits = _aggregate(manifest, candidate, hardware, policy, trials[key])
-        report = dict(schema=2, manifest=digest(manifest), candidate=key, execution=digest(hardware),
-                      trial=plan["trial"], harness="gguf-grid-v2", disposition="pass",
+        with recheck(key):
+            points, limits = _aggregate(manifest, candidate, hardware, policy, trials[key])
+        report = dict(schema=GRID_SCHEMA, manifest=digest(manifest), candidate=key, execution=digest(hardware),
+                      trial=plan["trial"], harness="gguf-grid-v3", disposition="pass",
                       failures=[], curves=points, limits=limits)
         receipt = dict(policy=policy, rounds=trials[key], sha256=digest(report))
         record = dict(manifest=manifest, execution=hardware, receipt=receipt, report=report)
-        completed[key] = store._commit(record)
+        completed[key] = store._commit(record, coverage=coverage[key], started=index["generation"])
     return [completed[digest(c)] for c in candidates]
 
 

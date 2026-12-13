@@ -23,6 +23,10 @@ from .checkpoint import _atomic_local
 from .gguf import check_shards
 
 
+# Earlier grids lack synchronized, launcher-witnessed cold starts.
+GRID_SCHEMA = 3
+
+
 def _unique(pairs):
     result = {}
     for name, value in pairs:
@@ -478,7 +482,7 @@ class QualificationStore:
                           if m["id"] == allocation["machine"] and m["fresh"]), None)
         if not inventory:
             raise ValueError("missing current worker inventory")
-        devices = {d["id"]: d for d in inventory["devices"] if not d.get("fault")}
+        devices = {d["id"]: d for d in (inventory.get("devices") or []) if not d.get("fault")}
         assigned = [devices.get(key) for key in allocation["devices"]]
         if not all(assigned):
             raise ValueError("missing allocated device in inventory")
@@ -618,7 +622,7 @@ class QualificationStore:
         record = dict(manifest=manifest, execution=hardware, report=report, receipt=receipt)
         return self._commit(record)
 
-    def _commit(self, record):
+    def _commit(self, record, *, coverage=None, started=None):
         manifest, report = record["manifest"], record["report"]
         recipe = digest(record)
         trial = digest([report["candidate"], report["execution"], manifest["suite"], report["trial"]])
@@ -626,6 +630,8 @@ class QualificationStore:
         identity = digest(target)
         with self._writer():
             index = self._load()
+            if coverage and index.get("withdrawals", {}).get(coverage, 0) > started:
+                raise ValueError("qualification withdrawn during measurement")
             if index["targets"].setdefault(target["model"], identity) != identity:
                 raise ValueError("model ID already bound to another target")
             previous = index["trials"].get(trial)
@@ -639,6 +645,8 @@ class QualificationStore:
                 self.read(recipe)
             else:
                 _atomic_local(path, _canonical(record))
+            if coverage:
+                index.setdefault("coverage", {}).setdefault(coverage, []).append(recipe)
             index["trials"][trial] = recipe
             index["generation"] += 1
             self._save(index)
@@ -648,10 +656,10 @@ class QualificationStore:
         record = _parse((self.root / (_sha(recipe) + ".record")).read_bytes())
         if digest(record) != recipe:
             raise ValueError("qualification record digest mismatch")
-        if record["report"]["schema"] == 2:
+        if record["report"]["schema"] == GRID_SCHEMA:
             from .qualification_run import validate_grid
             validate_grid(record)
-        elif record["report"]["disposition"] == "pass":
+        elif record["report"]["schema"] == 1 and record["report"]["disposition"] == "pass":
             launch = record["receipt"].get("launch", {})
             if "sidecar" not in launch:
                 raise ValueError("missing independent launcher receipt")
@@ -677,7 +685,7 @@ class QualificationStore:
                     raise ValueError("revoked or uncommitted recipe")
                 record = self.read(recipe)
                 target = record["manifest"]["target"]
-                if (record["report"]["schema"] != 2 or record["report"]["disposition"] != "pass"
+                if (record["report"]["schema"] != GRID_SCHEMA or record["report"]["disposition"] != "pass"
                         or index["targets"][target["model"]] != digest(target)):
                     raise ValueError("expected passing recipe for bound target")
                 active = index["active"].setdefault(scope, {}).setdefault(target["model"], [])
@@ -694,20 +702,31 @@ class QualificationStore:
             index = self._load()
             if _sha(recipe) in index["revoked"]:
                 return
-            for models in index["active"].values():
-                for recipes in models.values():
-                    if recipe in recipes:
-                        recipes.remove(recipe)
-            index["revoked"].append(recipe)
-            index["generation"] += 1
-            self._save(index)
+            self._withdraw(index, {recipe})
+
+    def _withdraw(self, index, recipes):
+        for models in index["active"].values():
+            for active in models.values():
+                active[:] = [r for r in active if r not in recipes]
+        index["revoked"].extend(sorted(recipes))
+        index["generation"] += 1
+        self._save(index)
+
+    def failed_recheck(self, coverage):
+        """Fence overlapping trials and retire all earlier passes, even dormant ones."""
+        with self._writer():
+            index = self._load()
+            recipes = index.get("coverage", {}).pop(coverage, [])
+            affected = set(recipes).difference(index["revoked"])
+            index.setdefault("withdrawals", {})[coverage] = index["generation"] + 1
+            self._withdraw(index, affected)
 
     def active(self, scope, model):
         """Read one snapshot. Recheck its generation before publishing a route."""
         index = self._load()
         recipes = index["active"].get(scope, {}).get(model, [])
         return index["generation"], {recipe: record for recipe in recipes
-                                     if (record := self.read(recipe))["report"]["schema"] == 2}
+                                     if (record := self.read(recipe))["report"]["schema"] == GRID_SCHEMA}
 
     def eligible(self, scope, model, classes):
         """Intersect published receipts with freshly probed machine and device classes."""

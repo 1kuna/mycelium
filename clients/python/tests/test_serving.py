@@ -553,6 +553,9 @@ class QualificationTests(unittest.TestCase):
             with conn:
                 live = client.get(job_id)
                 custody = queue / "workers" / live["machine"] / "state" / "custody"
+                from mycelium.qualification_run import _await_receipt
+                record = json.loads((custody / f"{job_id}-{live['attempt']}.json").read_bytes())
+                _await_receipt(Path(record["custody"]["dirs"]["Root"]), 10)
                 args = (job_id, custody, classes, self.manifest, self.candidate)
                 with patch.dict(self.candidate["draft"], source=digest(other)), self.assertRaisesRegex(ValueError, "draft.path"):
                     store.observe(*args, measure)
@@ -642,12 +645,13 @@ class QualificationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already bound"):
             self.record()
 
-    def grid_recipe(self):
+    def grid_recipe(self, trial="grid", machine="worker"):
         from copy import deepcopy
         from mycelium.qualification import digest
         from mycelium.qualification_run import _schedule, qualify
 
         plan = self.plan()
+        plan.update(trial=trial, machine=machine)
         self.bind_report()
         self.observe()
         self.accept()
@@ -659,12 +663,15 @@ class QualificationTests(unittest.TestCase):
                 launch = deepcopy(observed)
                 job = f"eval-{repeat}-{n}-{compute}-{i}"
                 launch["allocation"]["job"] = launch["sidecar"]["ref"]["id"] = job
-                engines.append(dict(launch=launch, setup=dict(load_us=100, staging_us=50, build_us=0),
+                launch["allocation"]["machine"] = machine
+                launch["sidecar"].update(machine=machine, exec_us=100 + i * 20, ready_us=200 + i * 20)
+                engines.append(dict(launch=launch, staging_us=50,
                                     peak_bytes=dict(ram=1 << 30), finished_at="finished"))
             competitor = None
             if compute:
-                competitor = dict(allocation=dict(job=f"compete-{repeat}", machine="worker", devices=[]),
-                                  peak_bytes=dict(ram=1 << 28), finished_at="finished", command=digest("compute"))
+                competitor = dict(allocation=dict(job=f"compete-{repeat}", machine=machine, devices=[]),
+                                  peak_bytes=dict(ram=1 << 28), finished_at="finished", command=digest("compute"),
+                                  load_cpu_us=100)
             batches = []
             grid = manifest["workloads"]
             for mode, width, names in _schedule(grid, candidate["slots"], n):
@@ -675,7 +682,8 @@ class QualificationTests(unittest.TestCase):
                 batches.append(dict(mode=mode, occupancy=width, turns=turns, elapsed_us=turns[-1]["start_us"]+30,
                                     cpu_us=10*n, process_cpu_us=[10]*(n+int(compute)),
                                     simultaneous_rss_bytes=100, disk_bytes=1000, scratch_bytes=5))
-            return dict(repeat=repeat, engines=engines, competitor=competitor, batches=batches)
+            return dict(repeat=repeat, engines=engines, competitor=competitor, batches=batches,
+                        preparation_us=95, released_us=90, observed_ready_us=240, load_us=150)
 
         with patch("mycelium.qualification_run._stage", return_value=({}, "key")), patch(
                 "mycelium.qualification_run._round", run):
@@ -710,7 +718,17 @@ class QualificationTests(unittest.TestCase):
             check()
         with patch.dict(rounds[3]["engines"][1]["launch"]["allocation"], devices=["cuda:1"]), self.assertRaises(ValueError):
             check()
+        cold = measured(points, mode="cold", replicas=2, competitor=False, occupancy=1, workload="short")
+        self.assertEqual(cold["load_us"]["median"], 150)
+        self.assertEqual(cold["total_us"]["median"], 95 + 150 + 30)
+        with patch.dict(rounds[3]["engines"][1]["launch"]["sidecar"], exec_us=201), self.assertRaisesRegex(
+                ValueError, "concurrent cold load"):
+            check()
+        with patch.dict(rounds[-1]["competitor"], load_cpu_us=0), self.assertRaisesRegex(ValueError, "competing"):
+            check()
         batch = rounds[3]["batches"][1]
+        with patch.dict(batch["turns"][0], prefill_us=31), self.assertRaisesRegex(ValueError, "phase"):
+            check()
         with patch.dict(batch["turns"][1], start_us=31), self.assertRaisesRegex(ValueError, "overlap"):
             check()
         with patch.dict(rounds[3], batches=rounds[3]["batches"][:-1]), self.assertRaises(ValueError):
@@ -718,6 +736,56 @@ class QualificationTests(unittest.TestCase):
         rounds.pop()
         with self.assertRaisesRegex(ValueError, "incomplete"):
             check()
+
+    def test_short_lived_neighbor_invalidates_measurement(self):
+        from mycelium.qualification_run import _unchanged_custody
+        plan = dict(custody=str(self.root / "custody"))
+        directory = Path(plan["custody"])
+        directory.mkdir()
+        jobs = [dict(id="measured", attempt=1)]
+        (directory / "measured-1.json").write_text(json.dumps(dict(ref=jobs[0])))
+        with _unchanged_custody(plan, jobs):
+            pass
+        with self.assertRaisesRegex(ValueError, "custody changed"):
+            with _unchanged_custody(plan, jobs):
+                neighbor = directory / "neighbor-1.json"
+                neighbor.write_text(json.dumps(dict(ref=dict(id="neighbor", attempt=1))))
+                neighbor.unlink()
+
+    def test_recheck_failure_withdraws_prior_pass(self):
+        from mycelium.qualification_run import qualify
+
+        classes = {("host", ("card",)): self.hardware}
+        other = self.grid_recipe("other", machine="peer")
+        self.store.approve("one", other, self.store.generation)
+        for i, failure in enumerate((ValueError("wrong answer"), ValueError("per-job envelope"), OSError("lost custody"))):
+            old = self.grid_recipe(f"pass-{i}")
+            for scope in ("one", "two"):
+                self.store.approve(scope, old, self.store.generation)
+            machines = self.client.status.return_value["machines"]
+            machines.append(dict(machines[0], id="peer"))
+            generation, routes = self.store.eligible("one", "Chat", classes)
+            self.assertEqual(set(routes), {old, other})
+            index = self.store._load()
+            coverage, = [key for key, recipes in index["coverage"].items() if old in recipes]
+            plan = dict(self.plan(), trial=f"recheck-{i}")
+            attempts = failure
+            if i == 1:
+                attempts = routes[old]["receipt"]["rounds"]
+                attempts[0]["engines"][0]["peak_bytes"]["ram"] += 1
+            with patch("mycelium.qualification_run._stage", return_value=({}, "key")), patch(
+                    "mycelium.qualification_run._round", side_effect=attempts), self.assertRaisesRegex(
+                        type(failure), str(failure)):
+                qualify(self.store, self.manifest, plan)
+            self.store = self.reopen()
+            self.assertEqual(list(self.store.eligible("one", "Chat", classes)[1]), [other])
+            self.assertEqual(self.store.eligible("two", "Chat", classes)[1], {})
+            with self.assertRaisesRegex(ValueError, "withdrawn during"):
+                self.store._commit(self.store.read(old), coverage=coverage, started=generation)
+            with self.assertRaisesRegex(ValueError, "revoked"):
+                self.store.approve("one", old, self.store.generation)
+            with self.assertRaisesRegex(ValueError, "revoked"):
+                qualify(self.store, self.manifest, dict(plan, trial=f"pass-{i}"))
 
     def test_backend_drift_and_second_model(self):
         from mycelium.qualification import digest
@@ -735,6 +803,12 @@ class QualificationTests(unittest.TestCase):
         with patch.dict(self.hardware, backend="xpu"):
             self.assertEqual(self.store.eligible("scope", "Other", classes)[1], {})
         self.assertEqual(list(self.store.active("scope", "Chat")[1]), [first])
+        peer = self.grid_recipe("peer", machine="peer")
+        self.store.approve("scope", peer, self.store.generation)
+        machine, = self.client.status.return_value["machines"]
+        missing = dict(machine, inventory=dict(machine["inventory"], devices=None))
+        with patch.dict(self.client.status.return_value, machines=[missing, dict(machine, id="peer")]):
+            self.assertEqual(list(self.store.eligible("scope", "Other", classes)[1]), [peer])
 
     def test_stream_reference_and_slot_failures(self):
         from mycelium.qualification_gguf import Engine
@@ -749,19 +823,23 @@ class QualificationTests(unittest.TestCase):
             engine = Engine(1, "key", "Chat", self.candidate, 1)
         bucket = self.manifest["workloads"]["long"]
         case = dict(messages=[], expected="needle", finish="stop")
-        def check(delta):
+        def check(delta, times=(1, 10001, 12001)):
             event = dict(model="Chat", choices=[dict(delta=delta, finish_reason=case["finish"], index=0)],
                          usage=dict(prompt_tokens=bucket["prompt_tokens"], completion_tokens=32),
                          timings=dict(prompt_n=bucket["prompt_tokens"], predicted_n=32, prompt_ms=10,
                                       predicted_ms=2, draft_n=3, draft_n_accepted=1))
             with patch("mycelium.qualification_gguf.HTTPConnection") as conn, patch(
-                    "mycelium.qualification_gguf.micros", side_effect=[1, 5, 10]):
+                    "mycelium.qualification_gguf.micros", side_effect=times):
                 response = conn.return_value.getresponse.return_value
                 response.status = 200
                 response.__iter__.return_value = [b"data: " + json.dumps(event).encode(), b"data: [DONE]"]
                 return engine.generate(case, bucket, Event())
         with self.assertRaisesRegex(ValueError, "answer"):
             check(dict(content="wrong retrieval"))
+        for times in ((1, 5, 10), (1, 9000, 13001), (1, 10001, 11001)):
+            with self.assertRaisesRegex(ValueError, "phase"):
+                check(dict(content="needle"), times)
+        self.assertEqual(check(dict(content="needle"), (1, 11001, 12001))["elapsed_us"], 12000)
         case.update(expected=dict(name="find", arguments=dict(id=42)), finish="tool_calls")
         tool = dict(index=0, function=dict(name="find", arguments='{"id":41}'))
         with self.assertRaisesRegex(ValueError, "tool arguments"):
@@ -810,6 +888,24 @@ class QualificationTests(unittest.TestCase):
         for group in score["groups"].values():
             self.assertEqual((group["completed"], group["wins"], group["known_length_wins"]), (20, 10, 20))
             self.assertEqual(group["known_length_errors"]["p90"], 0)
+        # The predicted completion for A remains accurate while B finishes much earlier.
+        for factor, expected in ((None, False), (1 / 3, False), (.99, True)):
+            paired = []
+            for arrival, result in turns:
+                elapsed = result["elapsed_us"]["a"]
+                actual = {"a": elapsed}
+                if factor:
+                    actual["b"] = round(elapsed * factor)
+                paired.append((arrival, dict(result, elapsed_us=actual)))
+            score = replay(training, paired)
+            self.assertEqual(score["passed"], expected)
+            group = score["groups"]["short_solo"]
+            self.assertEqual(group["wins"], 0)
+            self.assertEqual(group["paired"], 20 if factor else 0)
+            if factor == 1 / 3:
+                self.assertAlmostEqual(group["route_regret"]["median"], 2, places=2)
+        paired[0][1]["elapsed_us"].pop("b")
+        self.assertFalse(replay(training, paired)["passed"])
         self.assertFalse(replay(training, turns[:-1])["passed"])
         with self.assertRaisesRegex(ValueError, "overlaps"):
             replay(training, turns + turns[:1])

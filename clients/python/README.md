@@ -55,11 +55,21 @@ The plan supplies the following inputs.
 
 The runner submits preemptible eval jobs and publishes after every required
 launch has passed and released. Rerun the same trial to reopen sealed
-measurements. Use a new trial after an interruption. Read currently usable
+measurements. A failed or interrupted recheck withdraws earlier passes for
+that candidate, execution class, machine and devices in every scope.
+Use a fresh trial to qualify again. Read currently usable
 coverage with `QualificationStore.eligible` and fresh execution classes.
 `performance.measured` requires an exact workload, occupancy, start mode,
 replica count and competing load. A CPU competitor qualifies only that
 workload. Native serving and shared placement remain separate release gates.
+
+Use a matching worker with the eval launch barrier. The operator records
+queueing, staging and verification in `preparation_us`, then releases the
+verified launchers together. `load_us` spans release through the last ready
+signal. The launcher receipts must show overlapping loads. Any change to
+worker custody from release through the last observation rejects the round.
+Cold totals include preparation, load and service once each. Earlier grids
+without synchronized launch evidence are historical measurements.
 
 Use `mycelium.performance.replay(training_samples(recipes), holdout)`
 for the offline forecast gate. Supply each turn as an arrival and result
@@ -69,8 +79,11 @@ and prompt size as `bucket`, the same size (`short` or `long`) as `size`,
 Key each route by recipe, occupancy, replica count and competing compute.
 Its costs are `wait_us` and `setup_us` at arrival. The result gives
 `output_tokens` and `elapsed_us` by route through the final token.
-A missing elapsed time counts as a timeout. Only paired completions
-contribute to the route win count and excess time over the fastest route.
+A missing elapsed time counts as a timeout. Each size and sharing group
+requires 20 paired turns with every offered route timed. Provisional limits
+for excess latency over the fastest route are 5% median and 10% p90.
+Exact wins and replay with known output length are diagnostics. Arrival-time
+forecast error must also meet the 20% median and 40% p90 limits.
 
 ## Run an adapter entry
 

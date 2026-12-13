@@ -35,7 +35,8 @@ def summarize(samples):
         point["features"] = sorted({f for t in turns for f in t["features"]})
         for key in ("prompt_tokens", "output_tokens", "first_us", "prefill_us", "decode_us", "elapsed_us"):
             point[key] = _distribution([t[key] for t in turns])
-        for key in ("load_us", "staging_us", "build_us", "total_us", "cpu_us", "disk_bytes", "scratch_bytes"):
+        for key in ("load_us", "preparation_us", "staging_us", "build_us", "total_us",
+                    "cpu_us", "disk_bytes", "scratch_bytes"):
             point[key] = _distribution([b[key] for b in batches])
         points.append(point)
     return points
@@ -176,15 +177,17 @@ def replay(training, holdout):
     report = {}
     for (size, shared), rows in groups.items():
         complete = [t for t in rows if t["actual_us"] and t["tokens"]]
-        pairs = [t for t in complete if t["paired"]]
+        pairs = [t for t in complete if t["regret"] is not None]
+        regret = _errors([t["regret"] for t in pairs])
         errors = _errors([t["error"] for t in rows])
-        passed = (len(complete) >= 20 and len({t["tokens"] for t in complete}) >= 2
-                  and {t["cold"] for t in complete} == {True, False} and any(t["burst"] for t in complete)
+        passed = (len(pairs) >= 20 and regret["median"] <= .05 and regret["p90"] <= .10
+                  and len({t["tokens"] for t in pairs}) >= 2
+                  and {t["cold"] for t in pairs} == {True, False} and any(t["burst"] for t in pairs)
                   and errors["median"] <= .20 and errors["p90"] <= .40)
         report[size + ("_shared" if shared else "_solo")] = dict(
             passed=passed, completed=len(complete), errors=errors, turns=rows,
             known_length_errors=_errors([t["known_length_error"] for t in rows]),
             paired=len(pairs), wins=sum(t["win"] for t in pairs),
-            route_regret=_errors([t["regret"] for t in pairs if t["regret"] is not None]),
+            route_regret=regret,
             known_length_wins=sum(t["oracle_win"] for t in pairs))
     return dict(passed=all(g["passed"] for g in report.values()), groups=report)

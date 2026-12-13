@@ -69,6 +69,14 @@ def check_suite(manifest, candidate, suite, policy, hardware):
         raise ValueError("missing boundary retrieval coverage")
 
 
+def check_phases(row):
+    _positive(row, "first_us elapsed_us prefill_us decode_us")
+    # A buffered first event can arrive after decode has already begun.
+    if (not row["prefill_us"] <= row["first_us"] <= row["elapsed_us"]
+            or row["prefill_us"] + row["decode_us"] > row["elapsed_us"]):
+        raise ValueError("engine phase exceeds observed stream interval")
+
+
 class Engine:
     def __init__(self, port, key, model, candidate, timeout):
         self.port, self.model, self.timeout = port, model, timeout
@@ -174,5 +182,5 @@ class Engine:
         row = dict(bucket, features=_features(case), start_us=start, first_us=first-start, elapsed_us=end-start,
                    prefill_us=round(timings["prompt_ms"] * 1000), decode_us=round(timings["predicted_ms"] * 1000),
                    draft_tokens=draft, accepted_tokens=accepted)
-        _positive(row, "first_us elapsed_us prefill_us decode_us")
+        check_phases(row)
         return row

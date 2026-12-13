@@ -42,6 +42,8 @@ func main() {
 			}
 		}
 	}
+	// Give the other launcher time to enter the measured load phase.
+	time.Sleep(200 * time.Millisecond)
 	addr := net.JoinHostPort(host, port)
 	if "http://"+addr != os.Getenv("MYCE_SIDECAR_ENGINE_URL") {
 		panic("sidecar bind differs from the runtime readiness address")
