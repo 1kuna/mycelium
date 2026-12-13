@@ -153,17 +153,24 @@ const (
 // Sweep only in the fresh supervisor, never in the shared worker. Files
 // opened by the Go runtime since exec are close-on-exec and must stay open.
 func closeInheritedFiles(first int) error {
-	entries, err := os.ReadDir("/dev/fd")
+	// ReadDir can lstat a descriptor that has already closed on Darwin.
+	// We need only the numbers. F_GETFD below checks each live descriptor.
+	dir, err := os.Open("/dev/fd")
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	entries, err := dir.Readdirnames(-1)
 	if err != nil {
 		return err
 	}
 	for _, entry := range entries {
-		fd, err := strconv.Atoi(entry.Name())
+		fd, err := strconv.Atoi(entry)
 		if err != nil || fd < first {
 			continue
 		}
 		flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
-		if errors.Is(err, unix.EBADF) { // ReadDir closed its own descriptor.
+		if errors.Is(err, unix.EBADF) { // The descriptor closed after enumeration.
 			continue
 		}
 		if err != nil {
