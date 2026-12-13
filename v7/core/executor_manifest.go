@@ -206,11 +206,14 @@ func (s *submissionInput) order(ctx context.Context) error {
 	defer rows.Close()
 	var page bytes.Buffer
 	var group uint64
-	flush := func() error {
-		s.pages++
-		_, err := tx.ExecContext(ctx, "INSERT INTO archive VALUES(?,?,?)", s.pages, group, page.Bytes())
-		page.Reset()
-		return err
+	flush := func(final bool) error {
+		for page.Len() >= paged.PageSize || final && page.Len() > 0 {
+			s.pages++
+			if _, err := tx.ExecContext(ctx, "INSERT INTO archive VALUES(?,?,?)", s.pages, group, page.Next(paged.PageSize)); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	for rows.Next() {
 		var g uint64
@@ -227,7 +230,7 @@ func (s *submissionInput) order(ctx context.Context) error {
 		if g != group {
 			if group != 0 {
 				page.WriteByte('}')
-				if err := flush(); err != nil {
+				if err := flush(true); err != nil {
 					return err
 				}
 			}
@@ -240,10 +243,8 @@ func (s *submissionInput) order(ctx context.Context) error {
 		page.Write(key)
 		page.WriteByte(':')
 		page.Write(raw)
-		if page.Len() >= paged.PageSize {
-			if err := flush(); err != nil {
-				return err
-			}
+		if err := flush(false); err != nil {
+			return err
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -251,7 +252,7 @@ func (s *submissionInput) order(ctx context.Context) error {
 	}
 	if group != 0 {
 		page.WriteByte('}')
-		if err := flush(); err != nil {
+		if err := flush(true); err != nil {
 			return err
 		}
 	}
@@ -529,10 +530,17 @@ func decodeSubmission(ctx context.Context, in command.Input, fields []byte, body
 	return &adminCommand{op: in.Op, semantic: digest, value: s, projectJSON: string(project)}, nil
 }
 
-func (s *submissionInput) file(ordinal uint64) (string, contract.FileRef, error) {
+func (s *submissionInput) file(v *paged.View, ordinal uint64) (string, contract.FileRef, error) {
 	var raw []byte
 	var name string
 	var ref contract.FileRef
+	var size int64
+	if err := s.files.QueryRow("SELECT length(name)+length(ref) FROM ordered WHERE n=?", ordinal).Scan(&size); err != nil {
+		return "", ref, err
+	}
+	if err := v.ReserveInput(size); err != nil {
+		return "", ref, err
+	}
 	err := s.files.QueryRow("SELECT name,ref FROM ordered WHERE n=?", ordinal).Scan(&name, &raw)
 	if err != nil {
 		return "", ref, err

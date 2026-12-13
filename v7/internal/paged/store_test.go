@@ -348,6 +348,31 @@ func TestPagedAdmission(t *testing.T) {
 }
 
 func TestPagedPrivateStep(t *testing.T) {
+	t.Run("stream reservation before I/O", func(t *testing.T) {
+		s := open(t, t.TempDir())
+		ctx := t.Context()
+		key := Key{Space: Fact, Owner: 1}
+		update(t, s, func(b *Batch) error { return put(b, key, "original") })
+		binding := Binding{Base: s.Current(), Next: Position{2, 1, 2}, Command: sha256.Sum256([]byte("stream"))}
+		src := io.NewSectionReader(strings.NewReader("payload"), 0, 7)
+		run := func(b *Batch, c *Cursor) (bool, error) {
+			for range StepPages - 1 {
+				if err := b.View().Copy(key, io.Discard); err != nil {
+					return false, err
+				}
+			}
+			return true, b.Put(key, 0, 7, src)
+		}
+		if _, _, err := s.Step(ctx, binding, 0, run); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.Step(ctx, binding, 0, run); !errors.Is(err, ErrBusy) || s.Current() != binding.Base {
+			t.Fatalf("unreserved input: %v", err)
+		}
+		if n, err := src.Seek(0, io.SeekCurrent); err != nil || n != 0 {
+			t.Fatalf("read %d bytes without a reservation: %v", n, err)
+		}
+	})
 	t.Run("aggregate read and write budget", func(t *testing.T) {
 		s := open(t, t.TempDir())
 		ctx := t.Context()
@@ -512,7 +537,7 @@ func TestPagedPrivateStep(t *testing.T) {
 			}
 			// Sealing resumes partway through the first new object.
 			// The next digest must start with a clean hash state.
-			if err := b.Put(Key{Space: Fact, Owner: 1}, 0, 40*PageSize, pattern(0)); err != nil {
+			if err := b.Put(Key{Space: Fact, Owner: 1}, 0, 40*PageSize, bytes.NewReader(make([]byte, 40*PageSize))); err != nil {
 				return false, err
 			}
 			return true, put(b, key, "matched")

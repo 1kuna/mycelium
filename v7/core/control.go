@@ -213,9 +213,7 @@ func (q *Queue) pause(w *txn, j *store.Job, p contract.JobPause) {
 	j.State, j.Pause, j.PausedAt = contract.StatePaused, &p, tptr(w.now)
 	j.PauseRevision++
 	w.note(j.ID, "paused: "+p.Reason)
-	for _, id := range w.liveChildren(j) {
-		q.pausePiece(w, j, id)
-	}
+	w.walkPieces(j, pauseChild)
 }
 
 func (q *Queue) pausePiece(w *txn, j *store.Job, id string) {
@@ -267,9 +265,7 @@ func (q *Queue) resume(w *txn, j *store.Job) {
 	j.Pause, j.PausedAt, j.NeedsYou, j.Reason = nil, nil, "", ""
 	j.PauseRevision++
 	w.note(j.ID, "resumed")
-	for _, id := range w.liveChildren(j) {
-		q.resumePiece(w, j, id)
-	}
+	w.walkPieces(j, resumeChild)
 }
 
 func (q *Queue) resumePiece(w *txn, j *store.Job, id string) {

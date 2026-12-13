@@ -41,10 +41,12 @@ const (
 	jobReceivers
 	jobIndex
 	jobAttempts
+	jobRoots
 	jobDequeue
-	jobChildren
-	jobSettle
-	jobDependents
+	jobFlush
+	jobUsage
+	jobReply
+	jobReport
 	jobRenew
 	jobAttach
 	jobFinish
@@ -59,6 +61,10 @@ const (
 	activeAttempt
 	selectedFiles
 	bindingMetadata
+	grantStatus
+	dirtyJobs
+	dirtyUsage
+	resolveRoots
 )
 
 var progressKey = paged.Key{Space: paged.Work, Owner: progress}
@@ -70,7 +76,6 @@ type jobProgress struct {
 	KeyRow, TargetRow  int64
 	Label              uint8
 	Selection          selection
-	Grants             grantCursor
 	ResumePhase, Phase uint8
 	DependencyRef      uint64
 	SelectedRow        int64
@@ -92,14 +97,7 @@ type jobProgress struct {
 	PieceNumber        uint64
 	ReplyProject       uint64
 	KeptAfter          paged.Key
-	Family             settlement
-}
-
-type jobTask struct {
-	ID       string
-	Parent   string
-	Upstream string
-	Resolve  bool
+	Flushed            uint64
 }
 
 type jobStep struct {
@@ -114,7 +112,7 @@ type jobStep struct {
 	usageRow            int64
 	usageKey            paged.Key
 	Selected, Extension string
-	Current             jobTask
+	pending             []jobTask
 }
 
 func (a *adminCommand) jobs(v *paged.View, t *store.PagedTx, c *paged.Cursor, f command.Facts) (bool, error) {
@@ -180,14 +178,7 @@ func (s *jobStep) restore() error {
 		}
 		s.Selected = id.String()
 	}
-	if s.Head != 0 && (s.Phase != jobDequeue || s.Selection.Active || s.Grants.After != (paged.Key{})) {
-		return readJSON(s.v, s.active(), &s.Current)
-	}
 	return nil
-}
-
-func (s *jobStep) active() paged.Key {
-	return paged.Key{Space: paged.Work, Owner: frontier, Seq: s.Head}
 }
 
 func (s *jobStep) reply(result any) error {
@@ -236,14 +227,18 @@ func (s *jobStep) advance() error {
 		return s.index()
 	case jobAttempts:
 		return s.indexAttempt()
+	case jobRoots:
+		return s.roots()
 	case jobDequeue:
 		return s.dequeue()
-	case jobSettle:
-		return s.settle()
-	case jobChildren:
-		return s.children()
-	case jobDependents:
-		return s.dependents()
+	case jobFlush:
+		return s.flush()
+	case jobUsage:
+		return s.flushUsage()
+	case jobReply:
+		return s.controlReply()
+	case jobReport:
+		return s.report()
 	case jobRenew:
 		return s.renew()
 	}
@@ -582,11 +577,18 @@ func (s *jobStep) archive() error {
 		s.Phase = jobDefinitions
 		return nil
 	}
+	// order splits even a single oversized dictionary entry into pages.
+	if err := s.v.ReserveInput(paged.PageSize); err != nil {
+		return err
+	}
 	s.ArchivePage++
 	var group uint64
 	var raw []byte
 	if err := input.files.QueryRow("SELECT g,data FROM archive WHERE n=?", s.ArchivePage).Scan(&group, &raw); err != nil {
 		return err
+	}
+	if len(raw) == 0 || len(raw) > paged.PageSize {
+		return paged.ErrCorrupt
 	}
 	key := paged.Key{Space: paged.SharedInput, Owner: s.SpecRef, Seq: group, Ordinal: s.ArchivePage}
 	return s.tx.Batch().Put(key, 0, int64(len(raw)), bytes.NewReader(raw))
@@ -685,7 +687,10 @@ func (s *jobStep) insert(j pagedJob, note string) error {
 	if len(j.Spec.Project) > store.ProjectInlineLimit {
 		j.ProjectRef, j.Spec.Project = s.f.Sequence+1, ""
 	}
-	return s.persist(j, "", note, nil)
+	if j.Spec.After != nil {
+		return s.save(j, jobVersion{}, note)
+	}
+	return s.persist(j, jobVersion{}, note, nil, 0)
 }
 
 func (s *jobStep) create() error {
@@ -703,33 +708,17 @@ func (s *jobStep) create() error {
 		j.Job = *submissionPiece(spec, s.Selected, id(int(s.Child)), int(s.Child-1))
 	}
 	new(Queue).initialize(&txn{now: s.now}, &j.Job)
-	var note string
-	var err error
-	if spec.After != nil {
-		if s.Child == 0 {
-			note, err = s.resolve(&j, true)
-		} else {
-			parent, loadErr := loadControl(s.v, s.Selected)
-			if loadErr != nil {
-				return loadErr
-			}
-			note, err = s.inherit(&j.Job, &parent.Job)
-			j.DependencyRef = parent.DependencyRef
-		}
-		if err != nil || s.Selection.Active {
-			return err
-		}
-	}
-	if err := s.insert(j, note); err != nil {
+	if err := s.insert(j, ""); err != nil {
 		return err
 	}
 	s.Child++
 	if spec.FanOut == nil || s.Child > uint64(len(spec.FanOut.Pieces)) {
 		s.Phase = jobManifest
 		s.Child = 0
-	}
-	if j.Parent == "" && j.DependencyRef != 0 {
-		s.startAttach(j.DependencyRef)
+		if spec.After != nil {
+			s.Phase = jobDequeue
+			return s.push(jobTask{ID: s.Selected, Op: resolveDependency})
+		}
 	}
 	return nil
 }
@@ -740,7 +729,7 @@ func (s *jobStep) manifest() error {
 		s.Phase = jobSelect
 		return nil
 	}
-	name, ref, err := input.file(s.Files + 1)
+	name, ref, err := input.file(s.v, s.Files+1)
 	if err != nil {
 		return err
 	}
@@ -750,6 +739,9 @@ func (s *jobStep) manifest() error {
 		piece, dest, _ := strings.Cut(rest, "/")
 		key.Seq = pieceNumber(input.submitted.FanOut, piece)
 		var shared uint64
+		if err := s.v.ReserveInput(int64(len(dest)) + 8); err != nil {
+			return err
+		}
 		err := input.files.QueryRow("SELECT n FROM ordered WHERE name=?", []byte(dest)).Scan(&shared)
 		if err == nil {
 			shadow := paged.Key{Space: paged.Shadow, Owner: s.SpecRef, Seq: key.Seq, Ordinal: shared}
@@ -975,60 +967,20 @@ func (s *jobStep) event(e contract.Event) error {
 	return putJSON(s.tx.Batch(), paged.Key{Space: paged.Event, Seq: e.Seq, Ordinal: s.tx.Ordinal() - 1}, e)
 }
 
-func (s *jobStep) persist(j pagedJob, before contract.JobState, note string, a *store.Attempt) error {
-	j.Revision++
-	row := j
-	if j.Reason != "" || j.FamilyRef != 0 || s.req.op == command.Resume {
-		row.OriginalReason = false
-		row.Yielded = false
-	}
-	if j.Diagnostic != "" || before != j.State && j.State.Terminal() || s.req.op == command.Resume && before.Terminal() {
-		row.OriginalDiagnostic = false
-	}
-	if s.req.op == command.Resume && !before.Terminal() {
-		row.OriginalNeeds = false
-	}
-	if j.StartBuildWait == nil {
-		row.BuildUntil = nil
-	}
-	if row.Pause == nil {
-		row.PauseRef = 0
-		row.Yielded = false
-	} else if s.req.pause != nil {
-		if row.State == contract.StatePaused && before != contract.StateQueued {
-			row.Reason, row.Yielded = "", true
-		}
-		pause := *row.Pause
-		pause.Reason = ""
-		row.Pause, row.PauseRef = &pause, s.f.Sequence+1
-	}
-	if j.SpecRef != 0 {
-		row.Spec = store.ControlSpec(j.Spec)
-	}
-	if j.SpecRef >= 1<<63 {
-		// The seed-only projection describes the original raw cell. The
-		// new history version records the reference in the row itself.
-		key := paged.Key{Space: paged.JobSpec, Owner: j.SpecRef, Seq: 1}
-		if old, err := s.v.Seek(key); err != nil && err != io.EOF {
-			return err
-		} else if old.Key == key {
-			if err := s.tx.Batch().Delete(key); err != nil {
-				return err
-			}
-		}
-	}
-	if err := s.tx.PutJob((*store.PagedJob)(&row)); err != nil {
+func (s *jobStep) persist(j pagedJob, before jobVersion, note string, a *store.Attempt, pauseRef uint64) error {
+	write := projectJob(s.now, store.PagedJob(j), before, note, a, pauseRef)
+	row := &write.row
+	if err := s.tx.PutJob(row); err != nil {
 		return err
 	}
-	if err := s.event(contract.Event{Kind: "job", Job: j.ID, Revision: j.Revision, State: j.State}); err != nil {
+	if err := s.event(contract.Event{Kind: "job", Job: row.ID, Revision: row.Revision, State: row.State}); err != nil {
 		return err
 	}
-	if err := s.tx.PutCompletion((*store.PagedJob)(&row)); err != nil {
+	if err := s.tx.PutCompletion(row); err != nil {
 		return err
 	}
-	entry, changed := stateEntry(s.now, &j.Job, before, note, a)
-	if !changed {
+	if !write.changed {
 		return nil
 	}
-	return s.tx.Ledger((*store.PagedJob)(&row), entry, s.grant.KeptRef)
+	return s.tx.Ledger(row, write.entry, s.grant.KeptRef)
 }

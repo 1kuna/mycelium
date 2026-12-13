@@ -458,7 +458,7 @@ func (q *Queue) createJobs(w *txn, jobs []*store.Job) *store.Job {
 	parent := jobs[0]
 	w.see = append(w.see, refs(stored(parent.Spec))...)
 	if parent.Spec.After != nil {
-		q.resolve(w, parent.ID)
+		w.walk(jobTask{ID: parent.ID, Op: resolveDependency})
 	}
 	return parent
 }

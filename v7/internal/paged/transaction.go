@@ -103,6 +103,13 @@ func (s *stepTx) charge(size int64, writing bool) error {
 	return nil
 }
 
+// ReserveInput accounts for a transfer from the verified command's
+// private scratch store. Call before fetching the payload, on the same
+// view as the resulting writes.
+func (v *View) ReserveInput(size int64) error {
+	return v.step.charge(size, false)
+}
+
 func (s *stepTx) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
 	s.operations--
 	if s.operations < 0 {
@@ -519,7 +526,7 @@ func (b *Batch) Compose(c *Cursor, key Key, parts ...Part) (bool, error) {
 			if n <= 0 {
 				return false, ErrBusy
 			}
-			if err := b.step.charge(n, false); err != nil {
+			if err := b.View().ReserveInput(n); err != nil {
 				return false, err
 			}
 			if _, err := io.CopyN(&buf, io.NewSectionReader(p.source, a.Offset, n), n); err != nil {

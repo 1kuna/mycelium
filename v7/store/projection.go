@@ -59,11 +59,14 @@ func putColumn(b *paged.Batch, table string, row int64, col int, class string, b
 			return err
 		}
 	}
-	h := sha256.New()
-	if err := b.Put(key, attr, size, io.TeeReader(data, h)); err != nil {
+	if err := b.Put(key, attr, size, data); err != nil {
 		return err
 	}
-	return b.Link(lookupKey(key, [32]byte(h.Sum(nil))), attr, key)
+	written, err := view.Seek(key)
+	if err != nil || written.Key != key {
+		return errors.Join(err, paged.ErrCorrupt)
+	}
+	return b.Link(lookupKey(key, written.Digest), attr, key)
 }
 
 // ConvertSeed can restart after either side of a replay commit. Conversion

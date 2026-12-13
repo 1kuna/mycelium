@@ -530,30 +530,60 @@ func (t *PagedTx) Ledger(j *PagedJob, e contract.LedgerEntry, grant uint64) erro
 	return err
 }
 
-// The usage key can be the entire migrated project name. Lookup has
-// already compared that name in the caller's resumable cursor.
-func (t *PagedTx) PutUsage(row int64, project paged.Key, use Use) error {
-	if row == 0 {
-		var err error
+// StageUsage accumulates all charges to a project in the private row.
+// Lookup has already compared a non-inline name in the resumable cursor.
+func (t *PagedTx) StageUsage(row int64, project paged.Key, inline string, use Use) (int64, error) {
+	var err error
+	if project == (paged.Key{}) {
+		row, err = t.upsert(Usage, "id", inline)
+		if err != nil {
+			return 0, err
+		}
+	} else if row == 0 {
 		row, err = t.newRow(Usage)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		if err := t.scalar(Usage, row, 0, row); err != nil {
-			return err
+			return 0, err
 		}
 		if err := t.scalar(Usage, row, 1, project); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	raw, err := encodeControl(use)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if err := t.scalar(Usage, row, 2, raw); err != nil {
-		return err
+	return row, t.scalar(Usage, row, 2, raw)
+}
+
+func (t *PagedTx) RecordUsage(row int64) error {
+	return t.change(Usage, row, Column(Usage, row, "id"), "put")
+}
+
+// StageJob exposes a writable copy only inside this private generation.
+// PutJob publishes the final projection, indexes and retained version once.
+func (t *PagedTx) StageJob(j *PagedJob) (int64, error) {
+	raw, err := encodeControl(j)
+	if err != nil {
+		return 0, err
 	}
-	return t.change(Usage, row, project, "put")
+	row, err := t.upsert(Jobs, "id", j.ID)
+	if err != nil {
+		return 0, err
+	}
+	if j.SpecRef >= signBit {
+		key := paged.Key{Space: paged.JobSpec, Owner: j.SpecRef, Seq: 1}
+		if old, err := t.b.View().Seek(key); err != nil && err != io.EOF {
+			return 0, err
+		} else if old.Key == key {
+			if err := t.b.Delete(key); err != nil {
+				return 0, err
+			}
+		}
+	}
+	return row, t.scalar(Jobs, row, 2, raw)
 }
 
 func (t *PagedTx) PutAttempt(a *PagedAttempt) error {

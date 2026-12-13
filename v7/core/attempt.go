@@ -352,18 +352,20 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 		}
 		j.PiecesRan = t.ran
 	}
-	for _, id := range w.liveChildren(j) {
-		if c := w.job(id); c != nil {
-			j.PiecesRan = j.PiecesRan || c.Attempt > 0
-			q.inherit(w, c, j)
-		}
+	var next []jobTask
+	if len(j.Children) != 0 {
+		j.PiecesRan = j.PiecesRan || q.ran(j)
+		next = append(next, jobTask{ID: j.ID, Op: inheritPiece, Children: true})
 	}
 	if j.Parent != "" {
-		q.settleParent(w, j.Parent)
+		next = append(next, jobTask{ID: j.Parent, Op: settlePieces})
 	}
-	for _, id := range w.consumers(j) {
-		q.resolve(w, id)
-	}
+	w.walk(append(next, jobTask{ID: j.ID, Op: resolveDependency, Consumers: true})...)
+}
+
+type familyFold struct {
+	pending, failed bool
+	report          func(int) (string, []contract.PieceHold)
 }
 
 // settleParent folds a fan-out's pieces into the parent's state. Pieces that
@@ -375,6 +377,10 @@ func (q *Queue) settleParent(w *txn, id string) {
 	}
 	p := w.job(id)
 	if p.State.Terminal() {
+		return
+	}
+	if fold := w.family; fold != nil {
+		q.settleFamily(w, p, fold.pending, fold.failed, nil, fold.report)
 		return
 	}
 	out, ok := w.pieces[id]
@@ -440,19 +446,6 @@ func (out accepted) failure(total int) (string, []contract.PieceHold) {
 		}
 	}
 	return reason, holds
-}
-
-// liveChildren is a fan-out's pieces that haven't finished, as of this
-// write. A finished piece is only in the store, and nothing more happens to
-// it.
-func (w *txn) liveChildren(j *store.Job) []string {
-	var live []string
-	for _, id := range j.Children {
-		if c := w.jobs[id]; c != nil && !c.State.Terminal() || c == nil && w.q.jobs[id] != nil {
-			live = append(live, id)
-		}
-	}
-	return live
 }
 
 // accepted is a live fan-out's finished pieces: the succeeded pieces'
@@ -521,30 +514,6 @@ func (a *accepted) count(c *store.Job) {
 	a.n++
 }
 
-// consumers is every waiting consumer whose `after:` edge j can decide: an
-// edge on j, or on j as one piece of its parent. A consumer created in this
-// write counts as much as a committed one. Sorted, so a write resolves them
-// in the same order every time.
-func (w *txn) consumers(j *store.Job) []string {
-	names := func(c *store.Job) bool {
-		a := c.Spec.After
-		return a != nil && !c.State.Terminal() && (a.Job == j.ID || j.Parent != "" && a.Job == j.Parent && a.Piece == j.Piece)
-	}
-	var out []string
-	for id, c := range w.q.jobs {
-		if w.jobs[id] == nil && names(c) {
-			out = append(out, id)
-		}
-	}
-	for id, c := range w.jobs {
-		if names(c) {
-			out = append(out, id)
-		}
-	}
-	slices.Sort(out)
-	return out
-}
-
 const missingOutput = "producer has no accepted output "
 
 // resolve settles a waiting consumer from its producer's state as this write
@@ -561,7 +530,7 @@ const missingOutput = "producer has no accepted output "
 // would settle the fan-out from whichever pieces existed or finished first.
 func (q *Queue) resolve(w *txn, id string) {
 	c := w.view(id)
-	if c == nil || c.Spec.After == nil || c.State.Terminal() || c.CancelledAt != nil || c.Dependency != nil && c.Dependency.State == "ready" {
+	if !waitingForDependency(c) {
 		return
 	}
 	if p := q.fanOut(w, c); p != nil {
@@ -606,9 +575,7 @@ func (q *Queue) resolve(w *txn, id string) {
 	}
 	cj.Dependency = dep
 	w.note(cj.ID, "upstream ready")
-	for _, cid := range w.liveChildren(cj) {
-		q.resolve(w, cid)
-	}
+	w.walkPieces(cj, resolveDependency)
 }
 
 // fanOut is the live fan-out whose edge piece c shares, or nil.
@@ -616,10 +583,14 @@ func (q *Queue) fanOut(w *txn, c *store.Job) *store.Job {
 	if c.Parent == "" {
 		return nil
 	}
-	if p := w.view(c.Parent); p != nil && p.Spec.FanOut != nil && !p.State.Terminal() {
+	if p := w.view(c.Parent); sharesEdge(p) {
 		return p
 	}
 	return nil
+}
+
+func waitingForDependency(j *store.Job) bool {
+	return j != nil && j.Spec.After != nil && !j.State.Terminal() && j.CancelledAt == nil && !dependencyReady(j)
 }
 
 func dependencyReady(j *store.Job) bool {
@@ -853,59 +824,32 @@ const (
 	upstreamCancelled = "upstream cancelled"
 )
 
-// Cancel in the same order for both stores. The caller traverses (or has
-// staged) the grants and descendants and folds a family if necessary.
-// A terminal settlement sets its own reason, so record upstream provenance
-// last, including when a recursive visit already settled the consumer.
-func (q *Queue) cancelWith(w *txn, j *store.Job, why string, related func()) {
-	if why == upstreamCancelled {
-		defer func() { j.Diagnostic = "upstream_cancelled" }()
-	}
-	if !firstCancellation(j) {
-		return
-	}
-	if j.State.Terminal() {
-		j.CancelAcked = tptr(w.now)
-		return
-	}
-	j.CancelledAt = tptr(w.now)
-	w.note(j.ID, why)
-	related()
-	if len(j.Children) == 0 {
-		q.settleCancel(w, j)
-	}
-}
-
-// cancel commits a cancellation: the job will not run again, running work
-// stops through the move path, pieces and registered dependents follow.
+// Stop grants first. Descendants must see CancelledAt before they
+// settle their parent. A terminal settlement writes its own diagnostic,
+// so the upstream provenance is the final operation of this visit.
 func (q *Queue) cancel(w *txn, j *store.Job, why string) {
-	q.cancelWith(w, j, why, func() {
-		var attempts, consumers []string
-		for id, a := range q.attempts {
-			if a.Ref.Job == j.ID {
-				attempts = append(attempts, id)
+	var next []jobTask
+	if firstCancellation(j) {
+		if j.State.Terminal() {
+			j.CancelAcked = tptr(w.now)
+		} else {
+			j.CancelledAt = tptr(w.now)
+			w.note(j.ID, why)
+			if j.Attempt > 0 {
+				next = append(next, jobTask{ID: j.ID, Op: stopGrants})
 			}
-		}
-		slices.Sort(attempts)
-		for _, id := range attempts {
-			q.cancelAttempt(w, w.attempt(id))
-		}
-		for _, id := range w.liveChildren(j) {
-			q.cancel(w, w.job(id), parentCancelled)
-		}
-		for id, c := range q.jobs {
-			if c.Spec.After != nil && c.Spec.After.Job == j.ID && q.fanOut(w, c) == nil {
-				consumers = append(consumers, id)
+			settle := settleCancellation
+			if len(j.Children) > 0 {
+				next = append(next, jobTask{ID: j.ID, Op: cancelPiece, Children: true})
+				settle = settlePieces
 			}
+			next = append(next, jobTask{ID: j.ID, Op: cancelDependent, Consumers: true}, jobTask{ID: j.ID, Op: settle})
 		}
-		slices.Sort(consumers)
-		for _, id := range consumers {
-			q.cancel(w, w.job(id), upstreamCancelled)
-		}
-		if len(j.Children) > 0 {
-			q.settleParent(w, j.ID)
-		}
-	})
+	}
+	if why == upstreamCancelled {
+		next = append(next, jobTask{ID: j.ID, Op: markUpstream})
+	}
+	w.walk(next...)
 }
 
 // cancelAttempt applies one stop order independently of family settlement.

@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -460,8 +461,9 @@ func (s *Store) measure(ctx context.Context, g *generation) error {
 	return nil
 }
 
-// Put streams exactly size bytes. No reader call is made from a SQL
-// transaction. Unlinked objects from failed writes are collected later.
+// Put streams exactly size bytes. A step reserves both transfers before
+// touching an input stream. Bytes already materialized by the command
+// (including values read via View) only need an output reservation.
 func (b *Batch) Put(k Key, attr, size int64, src io.Reader) error {
 	if b.err != nil {
 		return b.err
@@ -483,6 +485,13 @@ func (b *Batch) Put(k Key, attr, size int64, src io.Reader) error {
 func (b *Batch) put(size int64, src io.Reader) (int64, error) {
 	if err := b.step.charge(size, true); err != nil {
 		return 0, err
+	}
+	switch src.(type) {
+	case *bytes.Reader, *bytes.Buffer, *strings.Reader:
+	default:
+		if err := b.step.charge(size, false); err != nil {
+			return 0, err
+		}
 	}
 	db := b.sql()
 	var id int64

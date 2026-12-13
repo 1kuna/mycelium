@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	prng "math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1520,6 +1521,45 @@ func TestCommandJobResolution(t *testing.T) {
 }
 
 func TestCommandMigratedJobs(t *testing.T) {
+	t.Run("archive step budget", func(t *testing.T) {
+		ctx := t.Context()
+		e := testExecutor(t, t.TempDir(), false)
+		commandBase(t, e)
+		spec := spec("archive")
+		spec.SharedInputs = map[string]contract.SharedInput{"one": {NAS: "archive", Manifest: contract.FileManifest{strings.Repeat("x", 60000): ref(1)}}}
+		in, raw := captureAdmin(t, command.Request{Op: command.Submit}, spec)
+		x, _, err := e.begin(ctx, in, bytes.NewReader(raw), testChoices(e), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer x.request.close()
+		run := func(reads int) func(*paged.Batch, *paged.Cursor) (bool, error) {
+			return func(b *paged.Batch, c *paged.Cursor) (bool, error) {
+				for range reads {
+					if err := b.View().Copy(paged.Key{Space: paged.Fence, Owner: 1}, io.Discard); err != nil {
+						return false, err
+					}
+				}
+				return store.EditPaged(b, 2, x.facts.Clock, c, func(tx *store.PagedTx) (bool, error) {
+					step := jobStep{jobProgress: &jobProgress{SpecRef: 2}, req: x.request, tx: tx, v: b.View()}
+					c.Ordinal++
+					return false, step.archive()
+				})
+			}
+		}
+		if _, _, err := e.data.Step(ctx, x.binding, 0, run(63)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := e.data.Step(ctx, x.binding, 0, run(62)); err != nil {
+			t.Fatal(err)
+		}
+		if st := e.data.Stats(); st.StepReads != 63 || st.StepWrites != 1 {
+			t.Fatalf("archive accounting: %+v", st)
+		}
+		if _, _, err := e.data.Step(ctx, x.binding, 0, run(63)); !errors.Is(err, paged.ErrBusy) || e.data.Current() != x.binding.Base {
+			t.Fatalf("archive exceeded the step budget: %v", err)
+		}
+	})
 	t.Run("shared input manifest", func(t *testing.T) {
 		source := newEnv(t)
 		large := spec("shared")
@@ -1759,6 +1799,100 @@ func TestCommandPieceCancellation(t *testing.T) {
 	}
 }
 
+// The slice-five executor has no worker route. Drive exact release as
+// an input to the same private walk, including active-grant indexing,
+// accounting, the durable step limit, publication and receipt replay.
+// Both fixtures release a single already-stopped attempt.
+func differentialRelease(e *executor) {
+	v1 := e.versions[1]
+	e.versions[1] = program{
+		decode: func(ctx context.Context, in command.Input, raw []byte, body *io.SectionReader) (*adminCommand, error) {
+			if in.Op != command.Checkin {
+				return v1.decode(ctx, in, raw, body)
+			}
+			var report contract.AttemptReport
+			if err := json.Unmarshal(raw[in.Lengths[command.RetryID]:], &report); err != nil {
+				return nil, err
+			}
+			op, _, err := ownRequest(ctx, "release", report)
+			return &adminCommand{op: in.Op, key: report.Ref.Job, value: report, semantic: op.Digest}, err
+		},
+		apply: func(a *adminCommand, v *paged.View, tx *store.PagedTx, c *paged.Cursor, f command.Facts) (bool, error) {
+			if a.op != command.Checkin {
+				return v1.apply(a, v, tx, c, f)
+			}
+			var state jobProgress
+			if err := c.LoadProgram(&state); err != nil {
+				return false, err
+			}
+			if state.Phase == jobReply {
+				state.Phase = jobFinish
+				if err := putJSON(tx.Batch(), progressKey, nil); err != nil {
+					return false, err
+				}
+				return false, c.SaveProgram(state)
+			}
+			if state.Phase != jobDequeue || state.Head != 1 {
+				return a.jobs(v, tx, c, f)
+			}
+			var task jobTask
+			if err := readJSON(v, paged.Key{Space: paged.Work, Owner: frontier, Seq: 1}, &task); err != nil {
+				return false, err
+			}
+			if task.Op != controlRoot {
+				return a.jobs(v, tx, c, f)
+			}
+			s := jobStep{jobProgress: &state, req: a, v: v, tx: tx, c: c, f: f, now: time.Unix(0, f.Clock).UTC()}
+			g, _, err := s.grants(task.ID)
+			if err != nil {
+				return false, err
+			}
+			var grant store.PagedAttempt
+			if err := readJSON(v, g.Current, &grant); err != nil {
+				return false, err
+			}
+			report := a.value.(contract.AttemptReport)
+			if grant.Ref != report.Ref || report.Phase != contract.PhaseReleased || !grant.Live() || grant.Stop == nil {
+				return false, command.ErrConflict
+			}
+			row, err := loadControl(v, task.ID)
+			if err != nil {
+				return false, err
+			}
+			before := versionOf(&row.Job)
+			q := s.local(&row.Job)
+			s.grantContext(q, grant)
+			var usage store.Use
+			if _, err := pagedRow(v, store.Usage, row.Spec.Project, &usage); err != nil {
+				return false, err
+			}
+			q.usage[row.Spec.Project] = usage
+			w, err := s.stage(q, func(w *txn) error {
+				q.releaseAttempt(w, w.attempt(store.AttemptID(grant.Ref)), nil)
+				return nil
+			})
+			if err != nil {
+				return false, err
+			}
+			if err := s.sideEffects(w); err != nil {
+				return false, err
+			}
+			row.Job = *w.jobs[task.ID]
+			if err := s.save(*row, before, w.notes[task.ID]); err != nil {
+				return false, err
+			}
+			state.Head--
+			for _, task := range s.pending {
+				if err := s.push(task); err != nil {
+					return false, err
+				}
+			}
+			c.Ordinal++
+			return false, c.SaveProgram(state)
+		},
+	}
+}
+
 // TestCommandDifferential runs the same operation on both sides of a real
 // migration. Compare the complete multiset of retained changes: even an
 // unexpected renewal of a file owned by another job is a difference.
@@ -1766,6 +1900,9 @@ func TestCommandDifferential(t *testing.T) {
 	const overStep = 65 * paged.PageSize
 	big := strings.Repeat("x", overStep)
 	type trial struct {
+		generate    func() trial
+		reject      bool
+		verify      func()
 		prepare     func(*executor) string
 		follow      []trial
 		req         command.Request
@@ -1784,8 +1921,17 @@ func TestCommandDifferential(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			source := newEnv(t)
+			// Only explicit Tick calls in the fixture can plan. Otherwise
+			// a background grant can overwrite a seeded dependency between
+			// its durable write and the matching in-memory installation.
+			source.q.mu.Lock()
+			source.q.planning = true
+			source.q.mu.Unlock()
 			tc := seed(t, source)
 			engine, journal, _ := migrateCommands(t, source)
+			if tc.generate != nil {
+				differentialRelease(engine)
+			}
 			if err := journal.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -1810,6 +1956,9 @@ func TestCommandDifferential(t *testing.T) {
 				t.Fatal(err)
 			}
 			for i, tc := range append([]trial{tc}, tc.follow...) {
+				if tc.generate != nil {
+					tc = tc.generate()
+				}
 				base = engine.data.Current()
 				standaloneSeq := source.q.db.Seq()
 				t.Logf("transition %d %s", i, tc.method)
@@ -1835,6 +1984,26 @@ func TestCommandDifferential(t *testing.T) {
 				f := testChoices(engine)
 				f.Clock = source.clock.Now().UnixNano()
 				wanted, err := tc.apply(f)
+				if tc.reject {
+					var want *contract.APIError
+					if !errors.As(err, &want) {
+						t.Fatalf("expected standalone rejection, got %v", err)
+					}
+					x, _, err := engine.begin(ctx, in, bytes.NewReader(wire), f, false)
+					for err == nil {
+						var done bool
+						_, done, err = x.step(ctx)
+						if done {
+							t.Fatal("rejected command sealed successfully")
+						}
+					}
+					var got *contract.APIError
+					if !errors.As(err, &got) || !reflect.DeepEqual(got, want) || engine.data.Current() != base || source.q.db.Seq() != standaloneSeq {
+						t.Fatalf("rejection %v want %v, or visible change", err, want)
+					}
+					source.clock.Advance(time.Second)
+					continue
+				}
 				if err != nil {
 					t.Fatalf("standalone: %v", err)
 				}
@@ -1984,6 +2153,9 @@ func TestCommandDifferential(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				if tc.verify != nil {
+					tc.verify()
+				}
 				source.clock.Advance(time.Second)
 			}
 			if err := engine.data.Read(ctx, func(v *paged.View) error { return v.Verify() }); err != nil {
@@ -2112,6 +2284,256 @@ func TestCommandDifferential(t *testing.T) {
 			ID      string
 			Request contract.ResumeJobRequest
 		}{short, r}, apply: func(command.Facts) (any, error) { got, err := e.q.Resume(e.ctx, short, r); return got.ID, err }}
+	}
+	split := func(name string) contract.Spec {
+		s := spec(name)
+		s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
+		s.Outputs = map[string]string{"out": "result"}
+		return s
+	}
+	submitTrial := func(t *testing.T, e *env, s contract.Spec) trial {
+		r := contract.SubmitRequest{Spec: s}
+		return trial{req: command.Request{Op: command.Submit}, body: s, method: "submit", canonical: r, apply: func(f command.Facts) (any, error) {
+			return admit(t, e, r, f)
+		}}
+	}
+	for _, migrated := range []bool{true, false} {
+		run(fmt.Sprintf("chained fanouts migrated=%t", migrated), func(t *testing.T, e *env) trial {
+			p := e.submit(split("produce"))
+			s := split("consume")
+			s.After = &contract.PieceDependency{Job: p.ID, Outputs: map[string]string{"in": "a/out"}}
+			var downstream string
+			cancel := cancelTrial(e, p.ID)
+			cancel.verify = func() {
+				pieces := e.stored(downstream).Children
+				if len(pieces) != 2 {
+					t.Fatalf("dependent pieces: %v", pieces)
+				}
+				for _, id := range pieces {
+					if j := e.stored(id); j.Diagnostic != "upstream_cancelled" || j.State != contract.StateCancelled {
+						t.Fatalf("lost cancellation of %s: %s %s", id, j.State, j.Diagnostic)
+					}
+				}
+			}
+			if migrated {
+				downstream = e.submit(s).ID
+				return cancel
+			}
+			submit := submitTrial(t, e, s)
+			apply := submit.apply
+			submit.apply = func(f command.Facts) (any, error) {
+				downstream = derivedID(f.Seed, "job", 0)
+				return apply(f)
+			}
+			submit.follow = []trial{cancel}
+			return submit
+		})
+		run(fmt.Sprintf("repeated yield migrated=%t", migrated), func(t *testing.T, e *env) trial {
+			id := e.submit(spec("working")).ID
+			ref := e.start("worker", "session")
+			r := contract.PauseJobRequest{Reason: "first", Yield: true, ConfirmRestart: true, Project: "p", IfAttempt: &ref.Attempt}
+			last := r
+			last.Reason = "replacement"
+			retry := pauseTrial(e, id, last)
+			retry.verify = func() {
+				if j := e.stored(id); j.Pause == nil || j.Pause.Reason != last.Reason || j.PauseRevision != 2 {
+					t.Fatal("yield failed to replace the prior pause")
+				}
+			}
+			if migrated {
+				_, err := e.q.Pause(e.ctx, id, r)
+				must(t, err)
+				return retry
+			}
+			r.Reason = big
+			first := pauseTrial(e, id, r)
+			first.follow = []trial{retry}
+			return first
+		})
+	}
+	run("unsent producer with dependent pieces", func(t *testing.T, e *env) trial {
+		producer := spec("produce")
+		producer.Outputs = map[string]string{"out": "result"}
+		id := e.submit(producer).ID
+		next := split("consume")
+		next.After = &contract.PieceDependency{Job: id, Outputs: map[string]string{"in": "out"}}
+		dependent := e.submit(next)
+		e.checkin("worker", "session")
+		e.tick()
+		e.q.mu.Lock()
+		grant := e.q.attempts[store.AttemptID(contract.AttemptRef{Job: id, Attempt: 1})]
+		e.q.mu.Unlock()
+		if grant == nil || !grant.Unsent {
+			t.Fatal("expected an unsent grant")
+		}
+		cancel := cancelTrial(e, id)
+		cancel.verify = func() {
+			for _, piece := range dependent.FanOut.Children {
+				if j := e.stored(piece); j.Diagnostic != "upstream_cancelled" {
+					t.Fatalf("lost upstream cancellation on %s", piece)
+				}
+			}
+		}
+		return cancel
+	})
+	run("repeat piece through parent", func(t *testing.T, e *env) trial {
+		p := e.submit(split("produce"))
+		r := e.start("worker", "session")
+		first := cancelTrial(e, r.Job)
+		revision := e.stored(r.Job).Revision
+		parent := cancelTrial(e, p.ID)
+		parent.verify = func() {
+			if j := e.stored(r.Job); j.Revision != revision+2 || j.State != contract.StateStopping {
+				t.Fatalf("piece state %s revision %d, expected stopping revision %d", j.State, j.Revision, revision+2)
+			}
+		}
+		first.follow = []trial{parent, cancelTrial(e, r.Job), parent}
+		return first
+	})
+	run("expired pieces share usage", func(t *testing.T, e *env) trial {
+		p := e.submit(split("produce"))
+		for i := range 2 {
+			r := e.start(fmt.Sprintf("worker%d", i), "session")
+			e.clock.Advance(time.Minute)
+			e.q.mu.Lock()
+			err := e.q.tx(func(w *txn) error {
+				w.attempt(store.AttemptID(r)).ExpiredAt = tptr(w.now)
+				return nil
+			})
+			e.q.mu.Unlock()
+			must(t, err)
+		}
+		return cancelTrial(e, p.ID)
+	})
+	// Each step chooses from the live graph left by the last command.
+	// New submissions can depend on a producer that has already settled.
+	// Repeated requests use a fresh receipt identity to exercise the walk.
+	for _, seed := range []uint64{5, 40, 80, 1176, 3226, 3246} {
+		run(fmt.Sprintf("interleaved-%d", seed), func(t *testing.T, e *env) trial {
+			rng := prng.New(prng.NewPCG(seed, 1))
+			p := e.submit(split("producer"))
+			running := []contract.AttemptRef{e.start("one", "session"), e.start("two", "session")}
+			roots := []string{p.ID}
+			ids := append([]string{p.ID}, p.FanOut.Children...)
+			add := func(id string) {
+				children := e.stored(id).Children
+				if len(children) != 0 {
+					roots = append(roots, id)
+				}
+				ids = append(ids, id)
+				ids = append(ids, children...)
+			}
+			consumer := split("dependent")
+			consumer.After = &contract.PieceDependency{Job: p.ID, Outputs: map[string]string{"in": "a/out"}}
+			add(e.submit(consumer).ID)
+			pick := func(options []string) string { return options[rng.IntN(len(options))] }
+			yield := func(r contract.AttemptRef, reason string) trial {
+				return pauseTrial(e, r.Job, contract.PauseJobRequest{Project: "p", IfAttempt: &r.Attempt, Yield: true, ConfirmRestart: true, Reason: reason})
+			}
+			release := func(r contract.AttemptRef) trial {
+				report := contract.AttemptReport{Ref: r, Phase: contract.PhaseReleased}
+				return trial{req: command.Request{Op: command.Checkin}, body: report, canonical: report, method: "release", apply: func(command.Facts) (any, error) {
+					e.q.mu.Lock()
+					defer e.q.mu.Unlock()
+					return nil, e.q.tx(func(w *txn) error {
+						e.q.releaseAttempt(w, w.attempt(store.AttemptID(r)), nil)
+						return nil
+					})
+				}}
+			}
+			submit := func() trial {
+				s := split("layer")
+				if rng.IntN(4) != 0 {
+					s.After = &contract.PieceDependency{Job: pick(roots), Outputs: map[string]string{"in": "a/out"}}
+					if rng.IntN(2) == 0 {
+						s.FanOut = nil
+						s.After.Piece = "b"
+						s.After.Outputs["in"] = "out"
+					}
+				}
+				next := submitTrial(t, e, s)
+				apply := next.apply
+				next.apply = func(f command.Facts) (any, error) {
+					result, err := apply(f)
+					if err == nil {
+						add(result.(string))
+					}
+					return result, err
+				}
+				return next
+			}
+			step := 0
+			var repeat trial
+			generate := func() trial {
+				step++
+				var queued, paused []string
+				var active, stopped []contract.AttemptRef
+				for _, id := range ids {
+					j := e.stored(id)
+					if j.CancelledAt == nil && j.State == contract.StateQueued {
+						queued = append(queued, id)
+					}
+					if j.State == contract.StatePaused && j.Pause != nil && j.Pause.Parent == "" && j.CancelledAt == nil {
+						paused = append(paused, id)
+					}
+				}
+				for _, ref := range running {
+					j := e.stored(ref.Job)
+					if j.State == contract.StateStopping {
+						stopped = append(stopped, ref)
+					}
+					if (j.State == contract.StateRunning || j.State == contract.StateStopping) && j.CancelledAt == nil {
+						active = append(active, ref)
+					}
+				}
+				switch {
+				case step == 1:
+					return yield(running[0], big)
+				case step == 2:
+					return yield(running[0], "again")
+				case step == 3:
+					repeat = pauseTrial(e, pick(queued), contract.PauseJobRequest{Reason: "hold"})
+					return repeat
+				case step == 4 || step == 6:
+					repeat.reject = true
+					return repeat
+				case step == 5:
+					id := pick(paused)
+					repeat = resumeTrial(e, id, contract.ResumeJobRequest{IfRevision: e.stored(id).PauseRevision})
+					return repeat
+				case step >= 19 && len(stopped) > 0:
+					return release(stopped[0])
+				case step >= 19 && len(active) > 0:
+					return cancelTrial(e, active[0].Job)
+				case step >= 23:
+					return cancelTrial(e, p.ID)
+				}
+				choices := []func() trial{submit, func() trial { return cancelTrial(e, pick(ids)) }}
+				if len(queued) > 0 {
+					choices = append(choices, func() trial {
+						return pauseTrial(e, pick(queued), contract.PauseJobRequest{Reason: fmt.Sprintf("hold %d", step)})
+					})
+				}
+				if len(paused) > 0 {
+					choices = append(choices, func() trial {
+						id := pick(paused)
+						return resumeTrial(e, id, contract.ResumeJobRequest{IfRevision: e.stored(id).PauseRevision})
+					})
+				}
+				if len(active) > 0 {
+					choices = append(choices, func() trial { return yield(active[rng.IntN(len(active))], fmt.Sprintf("yield %d", step)) })
+				}
+				if len(stopped) > 0 {
+					choices = append(choices, func() trial { return release(stopped[rng.IntN(len(stopped))]) })
+				}
+				return choices[rng.IntN(len(choices))]()
+			}
+			first := trial{generate: generate}
+			for range 23 {
+				first.follow = append(first.follow, trial{generate: generate})
+			}
+			return first
+		})
 	}
 	run("reopen under parent hold", func(t *testing.T, e *env) trial {
 		s := spec("split")
