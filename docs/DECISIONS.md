@@ -90,13 +90,19 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - Production priority uses the priority tiers and preemption, not host-wide exclusion or special cases. (MY-30)
 - No machine is hard-reserved. Production priority on a GPU host covers only its GPU, not the whole machine. (MY-50)
 - When production needs a machine, Mycelium pauses lower-priority work there or moves it, so production doesn't wait. The consumer skill tells agents to save progress and explains the risk of not doing so. (MY-56)
-- <a id="model-idle"></a>2026-12-13, Zach on model residency. “no it shouldn’t be loaded all the time but there should be like a cooldown, like it’s loaded until we either need the space desperately and it’s not generating tokens or until a cooldown of inactivity like 2 hours or something maybe”. We interpret this as a two-hour idle default for every engine, with earlier release under ranked reclaim once active turns finish.
 - Interactive is a job class for live serving and local models for agents. (MY-76)
+- The fleet's standard local agent model is Qwen4-35B-A3B with DFlash 2 and 256K context, served in interactive mode as a shared service to every authorized client, never specific to one project. It is the only served model; there is no second model to test. ([2026-12-13](#local-models-2026-12-13))
+- Mycelium runs the models we want in the most optimized way for any request, on any machine they fit on. A client asks for a model and a context length. Mycelium picks the fastest qualified recipe and host from measured performance, memory fit, concurrency, queue time and correctness. New backends join only through qualification. No per-project special cases and no silent model swaps (#3249). ([2026-12-13](#local-models-2026-12-13))
+- Authorized projects get an established coding-agent harness, such as Codex, Claude Code or Pi, running on the shared local model, not a custom wrapper. The local model has the same capabilities as cloud models, and knows it has them, within host and permission limits (#3252). ([2026-12-13](#local-models-2026-12-13))
+- <a id="model-idle"></a>A served model loads on request and stays loaded until it has been idle for about two hours, or until its memory is badly needed elsewhere and it isn't generating tokens. Implementer's reading: a two-hour idle default for every engine, with earlier release under ranked reclaim once active turns finish. ([2026-12-13](#local-models-2026-12-13))
+- Shared chat moves off the large unified-memory node to one of the queue host's GPUs at 4-bit, at the same context, if it fits there and performs about as well, so the large node is free for training. ([2026-12-13](#local-models-2026-12-13))
 - Only production or higher-ranked work can preempt interactive work. A preempted interactive job gets its full stop grace after SIGTERM to finish its current request. ([2026-12-11](#interactive-preemption-2026-12-11))
 - Within one project and tier, work whose earlier stages are done goes ahead of that project's new root work.
 - Production approval names what the work needs or is compatible with (Mac, CUDA, Arm, x86), never a specific machine. (MY-51)
 - The robotics consumer's work ranks above the social-media consumer's; the queue policy weights it higher (revision 108). (MY-68)
 - Any work that can run concurrently does. A lower-ranked job never starts ahead of a higher-ranked one unless there's spare concurrent room and no higher-ranked work is left waiting for it. (MY-70)
+- Submitters make jobs portable: variants for every platform the job can truly run on, shardable where that is real, and honest peak memory. Mycelium owns placement and timing. Submitters never pick, reserve or avoid machines or cards for capacity, and never ask the owner to allocate hardware. (MY-26, MY-31, 2026-12-13)
+- Scheduler problems get a holistic redesign that finds the gaps in the scheduler, not an isolated fix for each symptom. (2026-12-13)
 - The replacement planner is judged by these rulings, not by matching the old scheduler decision for decision: it ships when it keeps rank order, stays within measured memory, protects production and fills machines at least as well as the old scheduler on a replay of production state. Where it decides differently and passes those checks, the difference is accepted. (MY-71)
 
 <details><summary>Sources</summary>
@@ -117,6 +123,9 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 
 - MY-76, direct from Zach, 2026-12-09: “yes add an interactive tier because that could work for spinning up local models for agents”.
 - <a id="interactive-preemption-2026-12-11"></a>2026-12-11, direct from Zach: “i meant yes for preemption whatever”, approving the recommendation after a lower-ranked experiment preempted a live model server with zero grace and interrupted its current request.
+- <a id="local-models-2026-12-13"></a>2026-12-13, on local agents: “the only local model we should be trying to use is qwen4 35b-a3b with dflash 2 and as many hacks for speed as we can use. along with 256k context. it should be using the interactive mode”, then “why did myce make it isolated? i just wanted us to have local agents that ran well. that should be a typical thing that can be served generally not specific to the [consumer] project”. On the general goal: “it should be able to run the models we want in the most optimized manner for any request and on any system it can fit on basically”. On harnesses: “stop the run and have mycelium integrate a decent base harness like codex or claude code or pi agent” and “The local model should have the same capabilities and knowledge of the same capabilities that the cloud models have.” On keeping models loaded: “i don’t have a second model for us to test and no it shouldn’t be loaded all the time but there should be like a cooldown, like it’s loaded until we either need the space desperately and it’s not generating tokens or until a cooldown of inactivity like 2 hours or something maybe”. Moving shared chat to the queue host was relayed from Zach by the robotics orchestrator the same day.
+- 2026-12-13, relayed, on portability: “mycelium isn't meant to be prescriptive like you're forced to check what's available. you make the job capable to run on whatever machine and whenever any machine is available, mycelium takes the job.”
+- 2026-12-13, on the scheduler: “I feel like that's a scheduling logic issue, where you need to rethink the design, and think about where the gaps are in the scheduler, rather than how to solve this problem in isolation”.
 </details>
 
 ### 4. Automatic and smart, with no arbitrary limits
@@ -159,7 +168,10 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - Adding a supported machine type takes one command. (MY-08)
 - The CUDA node keeps a 4 GB owner memory reserve. (MY-48)
 - The owner's personal machines, including the RTX 4090 Windows desktop, lend compute only while the owner switches them on. They're off by default, with a simple on/off app (#2682). On lends fully: the owner's own use doesn't freeze or move the work, and Off is the only thing that takes it away. This replaces MY-57's "entirely off limits". (MY-72)
+- Mycelium uses the queue host's GPUs while the production editor service runs there. That service uses only the host's CPU, so the fix is keeping Mycelium's disk I/O from starving it, not keeping Mycelium off. (MY-50, 2026-12-13)
 - Spread queue state across fleet machines. Make decisions transactional so two machines cannot start the same attempt and losing one machine preserves the whole queue. Simplest and best first. [Implementation contract](design-queue-consensus.md). (MY-40)
+- The split queue's first members are the large unified-memory node and a dedicated small Mac, not the agents' host, whose disk is nearly always full. The goal is spreading load across every machine instead of piling it on one. (MY-40, 2026-12-13)
+- Contention between the queue and jobs on one machine is fixed by spreading the queue across machines, never by adding hardware such as a dedicated queue disk. (MY-40, 2026-12-13)
 
 <details><summary>Sources</summary>
 
@@ -170,6 +182,8 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - MY-72, 2026-12-02, superseding MY-57: “i want to have mycelium on my personal PC but i want to be able to just turn it on when im away and my pc is on and turn it off when im using it and just off by default honestly.” Same message, on the laptop: “maybe a "enable while closed and plugged in" or something”. Timing: “add it to the plan to have soon”; not joined yet. 2026-12-03, picking the app's design: “i mix between A and C, but i'm leaning C.” On the owner's own activity: “for touching the trackpad i think keep it running even if im using it. sometimes i'll watch youtube while agents use my gpu for harder work”.
 - MY-40, 2026-12-12, current ruling. “the information is spread across the entire organism. So it shouldn't just be sitting on one node. It should be split across all nodes and find a way to... balance that so it's... sort of transactional, so there's no collisions... if one machine goes down, it doesn't take down that part of the queue”
   Earlier direction, 2026-11-09. “i want the queue to be something the machines share rather than just running on one machine. … that way if a machine goes down, nothing is truly lost.” 2026-11-25. “every machine is meant to be additive to the collective not just cripple it” and “i want simplest and best before we start trying to be cute and safe”. On the earlier design, “you can implement the shared queue idk what you had to ask me but i trust you got it right”.
+  2026-12-13, declining a dedicated queue disk for the queue host: “no for a second ssd i told you we need to have the jobs split across all machines i dont understand why you keep pushing for a new ssd”. Same day, on members: “yes, if you need a small copy of the queue running around the clock on [the large unified-memory node] and [a small Mac], that's fine, I would prefer that you have it on one of the [small Macs] that isn't hosting all the agents because the disk is almost always full on that one anyway … whatever you need to do, for us to switch to a split queue, so we can reduce the load across not only the [queue host], but all the machines”.
+- 2026-12-13, on the queue host: “obviously, yes. Mycelium should be able to use the [queue host] while [the production editor service] production runs on it. [The production editor service] doesn't use the [queue host] at all. It only uses CPU.”
 
 </details>
 
@@ -259,6 +273,9 @@ Implementation, [#3027](https://github.com/1kuna/mycelium/issues/3027). Dedicate
 
 - Every NAS input is copied to the executing machine's local disk and processed there, so the network is never the bottleneck. (MY-36)
 - Finished jobs' files are kept for 3 days, then reclaimed. (MY-47)
+- Mycelium is bandwidth, processing and storage efficient. Storage works in any fleet: on a NAS when there is one, on fleet machines' disks near where content is used when there isn't, or on machines the owner designates. It keeps redundant copies so data survives a storage machine going offline. Zero configuration by default, with as much owner control as wanted (#3244). (MY-40, 2026-12-13)
+- Dedicated machines that are already awake may serve, verify and repair fleet files between jobs at background priority. They're never woken for it, and it never stops them sleeping. (MY-40, 2026-12-13)
+- Mycelium job files don't live on the agents' host. It keeps job data there only while an attempt runs (#3247). (2026-12-13)
 - Retire the six consumer-facing file features named in plan item 7's retirement inventory, as recommended there (MY-73):
   - per-project file retention: drop now;
   - legacy checkpoint formats: set a cutoff, then drop them in the next release, after the queued work that still uses them has moved to the current format;
@@ -270,6 +287,7 @@ Implementation, [#3027](https://github.com/1kuna/mycelium/issues/3027). Dedicate
 
 - MY-36, 2026-11-08: “i think any files should transfer to the machines it's being processed on from the nas because processing bottleneck shouldn't be network because then local benchmarks become entirely irrelevant.”
 - MY-47, 2026-11-11: “keep finished job files for 3 days but clear out whatever’s stale right now so we can make space”. 2026-11-27: “ill keep it at 3 days”.
+- 2026-12-13, on storage: “we need to make mycelium bandwidth, processing, and storage efficient. we also need to make modes where mycelium uses the nodes as the "storage bases" for the machines that run the content most often so if you dont have a NAS then you use the storage of the machines in the fleet. otherwise the nas is where the storage is or you can set certain machines to act as the storage areas. … when that machine is offline, it needs to be able to recover somehow, so there needs to be redundancy. … with the most intelligence and simplicity without the user needing to think about much, or giving the user the ability to think about as much as they want.” Asked "may the always-on dedicated machines hand out, check and rebuild stored files between jobs, only while already awake, at background priority?": “yes”. Relayed by the storage operator: “mycelium job files shouldn't be on [the agents' host] to begin with ngl”.
 - MY-73, 2026-12-07, on the orchestrator's six item 7 recommendations ([inventory](https://github.com/1kuna/mycelium/issues/2470#issuecomment-7456672689)): “i’ll go with your recs”.
 
 </details>
