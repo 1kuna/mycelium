@@ -526,7 +526,9 @@ func (p *pass) makeRoom(j *job, routes, wait []*route, only *machine) bool {
 		// A forecast fence can be shared by successive waiters. Here every
 		// copy must fit concurrently. Charge its cards, RAM, cores and limits
 		// in this preview only. Actual starts still require measured release.
-		p.take(r, cards)
+		h := &holder{}
+		p.hold(r, cards, h)
+		p.trackStart(r, h)
 		p.out.Reasons[j.v.ID] = p.reason(contract.ReasonReleasing, r.m.v.ID, &by, "")
 	} else {
 		p.head(j, r, contract.ReasonReleasing, by, false, pending, "")

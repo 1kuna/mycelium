@@ -552,12 +552,12 @@ func (s *custodyStep) scan() error {
 		return err
 	}
 	if slotOnly {
-		grouped := s.f.Executor >= command.OpeningExecutor && job.Parent != ""
+		grouped := s.f.Executor == command.OpeningExecutor && job.Parent != ""
 		if !a.Executable() || job.State.Terminal() || job.Attempt != a.Ref.Attempt || !grouped && s.req.custodyBase.limits[job.Spec.Project] == 0 {
 			return nil
 		}
 		slot := &peerSlot{Job: job.ID, Project: job.Spec.Project, GrantedAt: a.GrantedAt, Order: a.GrantOrder, Unsent: a.Unsent}
-		if s.f.Executor >= command.OpeningExecutor {
+		if s.f.Executor == command.OpeningExecutor {
 			slot.Attempt, slot.Class, slot.Group = a.Ref.Attempt, job.Spec.Class, job.Parent
 			slot.Stopping, slot.ReleaseBy = a.Stop != nil || !a.WorkerStopAt.IsZero(), a.ReleaseBy
 		}
@@ -574,7 +574,7 @@ func (s *custodyStep) scan() error {
 		}
 		row.FileBytes, row.CheckpointBytes = size, basis.CheckpointBytes
 		if local && a.Executable() && !a.Reported && a.Stop == nil {
-			if a.Unsent && (s.req.custodyBase.limits[job.Spec.Project] > 0 || s.f.Executor >= command.OpeningExecutor && job.Parent != "") {
+			if a.Unsent && (s.req.custodyBase.limits[job.Spec.Project] > 0 || s.f.Executor == command.OpeningExecutor && job.Parent != "") {
 				s.LimitedOffer = true
 			}
 			key := workerKey(workerLaunch, store.AttemptID(a.Ref))
@@ -854,7 +854,7 @@ func (s *custodyStep) decide() error {
 	if err := s.image(q, jobs, grants); err != nil {
 		return err
 	}
-	q.cfg.protectOpenings = s.f.Executor >= command.OpeningExecutor
+	q.cfg.protectOpenings = s.f.Executor == command.OpeningExecutor
 	for id, m := range s.req.custodyBase.openingMachines {
 		if id != s.machine {
 			q.machines[id] = m

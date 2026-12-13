@@ -643,10 +643,16 @@ func (p *pass) chargeStart(r *route, cards []string) *holder {
 	return h
 }
 
-// take commits a start. Only committed starts enter the forecast.
 func (p *pass) take(r *route, cards []string) *holder {
-	m := r.m
 	h := p.chargeStart(r, cards)
+	p.trackStart(r, h)
+	return h
+}
+
+// A replica preview shares the placement forecast with a grant, but
+// cannot begin setup until the displaced attempt has actually released.
+func (p *pass) trackStart(r *route, h *holder) {
+	m := r.m
 	m.started++
 	h.backfill = r.backfill
 	h.bound, h.bounded = r.upper(p.now)
@@ -654,9 +660,8 @@ func (p *pass) take(r *route, cards []string) *holder {
 		h.forecastEnd(p.now.Add(r.est.Setup), r.est, p.now)
 	}
 	m.sortHolders()
-	r.devices = cards
+	r.devices = h.devices
 	r.j.started = r
-	return h
 }
 
 // Starts and fence probes charge the same machine and concurrency slots.
