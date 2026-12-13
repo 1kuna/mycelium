@@ -119,6 +119,7 @@ class Response:
         self.id = "resp_" + uuid4().hex
         self.items = []
         self.indexes = {}
+        self.call_ids = {}
         self.finish = None
         self.usage = None
 
@@ -162,6 +163,11 @@ class Response:
                     events.append(event("output_item.added", output_index=self.indexes[key], item=item))
             index = self.indexes[key]
             item = self.items[index]
+            call_id = call.get("id")
+            if call_id and self.call_ids.setdefault(key, call_id) != call_id:
+                raise ValueError("Conflicting streamed tool call ID.")
+            if fn.get("name") and fn["name"] != function_name(item):
+                raise ValueError("Conflicting streamed tool name.")
             arguments = fn.get("arguments") or ""
             item["arguments"] += arguments
             if arguments and item["name"] != "tool_search":
@@ -292,7 +298,7 @@ def permission_layers(source, settings, cwd):
 
 def restrict(profile, layers, denied):
     """Intersect user and project restrictions with the launcher's workspace ceiling."""
-    approval = "on-request"
+    approval = None
     sandbox = ":workspace"
     untrusted = {}
     for layer in layers:
@@ -325,13 +331,15 @@ def restrict(profile, layers, denied):
         if workspace.get("exclude_slash_tmp"):
             denied[":slash_tmp"] = "read"
 
-    # Project config outranks the temporary user config. Pin both decisions at
-    # CLI precedence and keep the profile name separate from project entries.
+    # Pin explicit restrictions above project config. Leave approval unset
+    # otherwise so Codex applies unless-trusted for untrusted projects.
     name = "local_" + uuid4().hex
     permissions = dict(extends=sandbox, filesystem=denied, network=dict(enabled=False))
-    profile.update(default_permissions=name, permissions={name: permissions},
-                   approval_policy=approval, projects=untrusted)
+    profile.update(default_permissions=name, permissions={name: permissions}, projects=untrusted)
     flags = ["-c", "default_permissions=" + name]
+    if approval is None:
+        return flags
+    profile["approval_policy"] = approval
     if isinstance(approval, dict):
         for key, value in approval["granular"].items():
             flags.extend(["-c", f"approval_policy.granular.{key}={json.dumps(value)}"])

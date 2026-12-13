@@ -2,7 +2,10 @@
 import asyncio
 import importlib.util
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -140,6 +143,26 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("response.completed", events)
             self.assertNotIn("response.output_item.done", events)
 
+    async def test_conflicting_stream_identity_never_dispatches_tools(self):
+        from mycelium import agent
+
+        def frame(call_id, name, arguments, finish=None):
+            call = dict(index=0, id=call_id, function=dict(name=name, arguments=arguments))
+            choice = dict(delta=dict(tool_calls=[call]), finish_reason=finish)
+            return "data: " + json.dumps(dict(model=agent.MODEL, choices=[choice])) + "\n\n"
+
+        self.body["stream"] = True
+        first = frame("first", self.function["name"], '{"id":')
+        for call_id, name in (("second", self.function["name"]), ("first", "other"), ("second", "other")):
+            with self.subTest(call_id=call_id, name=name):
+                last = frame(call_id, name, "3}", "tool_calls")
+                self.frames.put_nowait((first + last + "data: [DONE]\n\n").encode())
+                self.frames.put_nowait(None)
+                events = await (await self.send()).text()
+                self.assertIn("response.failed", events)
+                self.assertNotIn("response.output_item.done", events)
+                self.assertNotIn("response.completed", events)
+
     async def test_deferred_discovery(self):
         deferred = self.body["tools"]
         self.body["tools"] = [dict(type="tool_search", execution="client", parameters=dict(type="object"))]
@@ -196,11 +219,40 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     profile = config["permissions"][config["default_permissions"]]
                     self.assertEqual(profile["extends"], ":read-only" if restricted else ":workspace")
                     self.assertFalse(profile["network"]["enabled"])
-                    self.assertEqual(config["approval_policy"], "never" if restricted else "on-request")
                     self.assertIn("default_permissions=" + config["default_permissions"], flags)
-                    self.assertIn("approval_policy=" + config["approval_policy"], flags)
+                    if restricted:
+                        self.assertEqual(config["approval_policy"], "never")
+                        self.assertIn("approval_policy=never", flags)
+                    else:
+                        self.assertNotIn("approval_policy", config)
+                        self.assertFalse(any(flag.startswith("approval_policy") for flag in flags))
                     trust = config["projects"].get(str(project), {}).get("trust_level")
                     self.assertEqual(trust, "untrusted" if restricted else None)
+
+    @unittest.skipUnless(shutil.which("codex"), "requires Codex CLI")
+    def test_codex_effective_approval_follows_trust(self):
+        from mycelium import agent
+
+        for trust in ("untrusted", "trusted", None):
+            with self.subTest(trust=trust), tempfile.TemporaryDirectory() as temp:
+                source = Path(temp).resolve()
+                project = source / "repo"
+                (project / ".git").mkdir(parents=True)
+                if trust:
+                    (source / "config.toml").write_text(
+                        f'[projects."{project}"]\ntrust_level="{trust}"\n')
+                home = source / "isolated"
+                home.mkdir()
+                flags = agent.configure(home, source, source / "key", [], "http://localhost", project)
+                env = {k: os.environ[k] for k in ("PATH", "USER", "TMPDIR", "SHELL") if k in os.environ}
+                env.update(HOME=str(source), CODEX_HOME=str(home), MYCE_SESSION_KEY="fixture")
+                prompt = subprocess.check_output(
+                    ["codex", "--no-daemon", *flags, "debug", "prompt-input", "test"],
+                    cwd=project, env=env, text=True, timeout=15)
+                if trust == "untrusted":
+                    self.assertIn("`approval_policy` is `unless-trusted`", prompt)
+                else:
+                    self.assertIn("# Escalation Requests", prompt)
 
     def test_independent_restrictions_and_profile(self):
         from mycelium import agent
