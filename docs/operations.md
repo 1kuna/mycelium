@@ -466,11 +466,11 @@ service's `io.max` is divided by the setup permit count plus one.
 The worker leaf (including input staging) and each environment builder
 get that ceiling. Running commands can use the entire service budget
 when setup is idle. Check `worker/io.max` and `attempt-env-*/io.max`
-under the service cgroup. Changes to the parent take effect immediately,
-and a change to either budget suspends new starts and builds on a
-capped worker. The worker checks its cgroup membership, service and
-staging bandwidth, and the identity of its state, cache and environment
-directories at check-in and before launch. Restore the original controls
+under the service cgroup. Changes to the parent take effect immediately.
+Before staging, builds and launch, the worker checks its cgroup membership,
+service and staging bandwidth, and the identity of its state, cache and
+environment directories. A failed setup check suspends new work. The
+worker then checks for recovery at check-in. Restore the original controls
 to resume. For a new layout or budget, repeat the loaded trial and
 restart the drained worker to pick up the qualified values. Uncapped services need no I/O controller.
 
