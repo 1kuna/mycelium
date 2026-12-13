@@ -753,6 +753,7 @@ type PagedJob struct {
 	PieceNumber        uint64     `json:"piece_number,omitempty"`
 	Missing            *paged.Key `json:"missing,omitempty"`
 	FamilyRef          uint64     `json:"family_ref,omitempty"`
+	OriginalOpening    bool       `json:"original_opening,omitempty"`
 	OriginalReason     bool       `json:"original_reason,omitempty"`
 	OriginalNeeds      bool       `json:"original_needs,omitempty"`
 	OriginalDiagnostic bool       `json:"original_diagnostic,omitempty"`
@@ -770,6 +771,9 @@ func ProjectKey(owner uint64, quoted bool) paged.Key {
 
 func (j *PagedJob) Restore(source Job) {
 	if !j.WorkerUpdated {
+		if j.OriginalOpening {
+			j.Opening = source.Opening
+		}
 		j.Refused, j.EnvironmentHeadroomUntil, j.RetryReasons = source.Refused, source.EnvironmentHeadroomUntil, source.RetryReasons
 		j.BuildPauseDeadlines, j.ReplacementRelease = source.BuildPauseDeadlines, source.ReplacementRelease
 		j.LastHold, j.PieceHolds, j.Outputs = source.LastHold, source.PieceHolds, source.Outputs
@@ -1284,6 +1288,11 @@ func indexControl(ctx context.Context, tx *sql.Tx, b *paged.Batch, key paged.Key
 				}
 				j.PauseRef = key.Seq
 				return write(paged.Key{Space: paged.Pause, Owner: key.Seq}, reason)
+			case "jobs.opening":
+				// A prepared opening may carry large device and release lists.
+				// Keep it on the immutable job until a transition supersedes it.
+				j.OriginalOpening = true
+				return skipJSON(d)
 			case "jobs.reason":
 				j.OriginalReason = true
 				return skipJSON(d)

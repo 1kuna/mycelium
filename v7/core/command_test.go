@@ -3080,6 +3080,17 @@ func TestCommandDifferential(t *testing.T) {
 				if typ == reflect.TypeFor[store.Job]() {
 					j := e.stored(id)
 					inflate(&j)
+					if shared := j.Spec.SharedInputs["member"]; shared.SHA256 != "" {
+						// Keep oversized metadata on the NAS input even when
+						// field batching separates NAS and SHA256. An uploaded
+						// archive uses its SHA256 as a file-store identity.
+						if shared.NAS == "" {
+							shared.NAS = "archive"
+						}
+						j.Spec.SharedInputs["member"] = shared
+						local := ref(81)
+						j.Spec.SharedInputs["uploaded"] = contract.SharedInput{SHA256: local.SHA256, SizeBytes: local.SizeBytes}
+					}
 					seedJob(t, e, j)
 				} else {
 					attempt := store.AttemptID(e.start("worker", "session"))

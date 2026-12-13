@@ -700,6 +700,9 @@ func projectJob(now time.Time, row store.PagedJob, before jobVersion, note strin
 	finished := !before.State.Terminal() && row.State.Terminal()
 	reopened := before.State.Terminal() && !row.State.Terminal()
 	resumed := before.State == contract.StatePaused && row.Pause == nil
+	if finished || row.State == contract.StatePaused && before.PauseRevision != row.PauseRevision {
+		row.OriginalOpening = false
+	}
 	if row.Reason != "" || finished || reopened || resumed {
 		row.OriginalReason, row.Yielded = false, false
 	}
