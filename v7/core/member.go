@@ -20,7 +20,8 @@ import (
 // Member serves the elected queue. Each request stays in its original
 // leadership term through admission, publication and reply projection.
 type Member struct {
-	*shared.Member
+	memberOwner
+	seal    *contract.TerminalSeal
 	exec    *executor
 	config  Config
 	clock   contract.Clock
@@ -44,7 +45,7 @@ func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store,
 	if err != nil {
 		return nil, err
 	}
-	m := &Member{Member: owner, config: config, exec: e, clock: cfg.Clock, cluster: cfg.Cluster}
+	m := &Member{memberOwner: owner, config: config, exec: e, clock: cfg.Clock, cluster: cfg.Cluster}
 	m.demand = demandReader{clock: cfg.Clock, data: data, dir: scratch, cluster: cfg.Cluster, barrier: m.transferBarrier}
 	return m, nil
 }
@@ -167,6 +168,12 @@ func (m *Member) SetSetting(ctx context.Context, key string, value []byte) error
 }
 
 func (m *Member) Checkin(ctx context.Context, c contract.Checkin) (contract.CheckinReply, error) {
+	if m.seal != nil && c.TerminalGeneration != m.seal.Generation {
+		return contract.CheckinReply{Seal: m.seal}, nil
+	}
+	if m.seal == nil && c.TerminalGeneration != "" {
+		return contract.CheckinReply{}, shared.ErrUnavailable
+	}
 	m.mu.Lock()
 	contact := m.contact
 	m.mu.Unlock()
@@ -180,7 +187,11 @@ func (m *Member) Checkin(ctx context.Context, c contract.Checkin) (contract.Chec
 			return command.ErrConflict
 		}
 		var err error
-		reply, err = r.checkinReply(v, contract.CheckinBinding{Cluster: m.cluster, Term: v.Root().Term}, committed)
+		binding := contract.CheckinBinding{Cluster: m.cluster, Term: v.Root().Term}
+		if m.seal != nil {
+			binding.Generation = m.seal.Generation
+		}
+		reply, err = r.checkinReply(v, binding, committed)
 		return err
 	})
 	return reply, err

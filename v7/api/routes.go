@@ -390,6 +390,7 @@ func (s *server) checkin(w http.ResponseWriter, r *http.Request) {
 		fail(w, refusal(http.StatusConflict, contract.CodeClusterRequired))
 		return
 	}
+	c.TerminalGeneration = r.Header.Get(contract.TerminalGenerationHeader)
 	out, err := s.q.Checkin(r.Context(), c)
 	if err != nil {
 		fail(w, err)

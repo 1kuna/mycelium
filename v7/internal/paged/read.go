@@ -765,3 +765,20 @@ func (r *valueReader) Read(dst []byte) (int, error) {
 	}
 	return r.buf.Read(dst)
 }
+
+// AwaitIndex releases the read lock between publications.
+func (s *Store) AwaitIndex(ctx context.Context, index uint64) error {
+	for {
+		s.mu.Lock()
+		current, changed := s.head.Index, s.changed
+		s.mu.Unlock()
+		if current >= index {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
+		}
+	}
+}

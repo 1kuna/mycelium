@@ -210,3 +210,26 @@ func (m *Member) Leadership(term uint64) (context.Context, error) {
 	}
 	return d.termContext, nil
 }
+
+// CheckStopped verifies that a stopped voter has applied its entire durable
+// log. Callers hold the projection lock through permanent retirement.
+func CheckStopped(path string, id store.ReplicaID, applied paged.Root) error {
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	disk, err := openCommandLog(root, filepath.Base(path), id)
+	if err != nil {
+		return err
+	}
+	defer disk.db.Close()
+	term, err := disk.Term(applied.Index)
+	if err != nil {
+		return err
+	}
+	if applied.Index != disk.last || applied.Index != disk.hard.Commit || term != applied.Term || id.Cluster != hex.EncodeToString(applied.Cluster[:]) {
+		return ErrUnavailable
+	}
+	return nil
+}
