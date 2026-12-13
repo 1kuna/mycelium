@@ -94,19 +94,16 @@ func TestCommandRetryDigest(t *testing.T) {
 			t.Fatal(err)
 		}
 		report.Retry = false
-		op, _, err := ownRequest(t.Context(), "checkin", report)
-		if err != nil {
-			t.Fatal(err)
-		}
-		other, _, err := ownRequest(t.Context(), "complete", report)
-		if err != nil || op.Digest == other.Digest {
+		op := requestDigest(t, "checkin", report)
+		other := requestDigest(t, "complete", report)
+		if op == other {
 			t.Fatal("method missing from digest")
 		}
 		if index == 0 {
-			original, wire = op.Digest, in.Digest
+			original, wire = op, in.Digest
 		}
 		var record bytes.Buffer
-		facts := command.Facts{Canonicalizer: 1, Semantic: op.Digest}
+		facts := command.Facts{Canonicalizer: 1, Semantic: op}
 		if err := in.Encode(&record, &spool, facts); err != nil {
 			t.Fatal(err)
 		}
@@ -150,10 +147,7 @@ variants:
 	if err != nil {
 		t.Fatal(err)
 	}
-	semantic, _, err := ownRequest(t.Context(), "add-extension", ext)
-	if err != nil {
-		t.Fatal(err)
-	}
+	semantic := requestDigest(t, "add-extension", ext)
 	pad := strings.Repeat(" ", 64<<10)
 	parts := []io.Reader{bytes.NewReader(raw)}
 	for left := command.MaxBody - len(raw); left > 0; left -= len(pad) {
@@ -198,7 +192,7 @@ variants:
 		t.Fatal(err)
 	}
 	defer record.Close()
-	facts := command.Facts{Canonicalizer: 1, Semantic: semantic.Digest}
+	facts := command.Facts{Canonicalizer: 1, Semantic: semantic}
 	if _, err := spool.Seek(0, io.SeekStart); err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +216,7 @@ variants:
 		t.Fatal(err)
 	}
 	result := finishCommand(t, run)
-	if result.Semantic != semantic.Digest {
+	if result.Semantic != semantic {
 		t.Fatal("registration changed retry identity")
 	}
 	if err := run.publish(t.Context(), in, result); err != nil {
@@ -1626,9 +1620,9 @@ func TestCommandMigratedJobs(t *testing.T) {
 	}
 	e, _, _ := migrateCommands(t, source)
 	receipt, decision := jobCommand(t, e, command.Request{Op: command.Submit}, s)
-	op, _, err := ownRequest(ctx, "submit", contract.SubmitRequest{Spec: s})
-	if err != nil || op.Digest != decision.Semantic || string(receipt.Result) != fmt.Sprintf("%q", id) {
-		t.Fatalf("imported repeat: %s %v", receipt.Result, err)
+	op := requestDigest(t, "submit", contract.SubmitRequest{Spec: s})
+	if op != decision.Semantic || string(receipt.Result) != fmt.Sprintf("%q", id) {
+		t.Fatalf("imported repeat: %s", receipt.Result)
 	}
 	jobCommand(t, e, command.Request{Op: command.Pause, First: id[:8]}, contract.PauseJobRequest{Reason: "hold"})
 	jobCommand(t, e, command.Request{Op: command.CancelKey}, map[string]string{"project": s.Project, "submission_key": s.SubmissionKey})
@@ -1978,15 +1972,12 @@ func TestCommandDifferential(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				op, _, err := ownRequest(ctx, tc.method, tc.canonical)
-				if err != nil {
-					t.Fatal(err)
-				}
+				op := requestDigest(t, tc.method, tc.canonical)
 				if tc.req.Op == command.SetSetting {
-					op.Digest = sha256.Sum256(append([]byte(fmt.Sprintf("setting/%d/%s", len(tc.req.First), tc.req.First)), wire[len(tc.req.First)+len(tc.req.RetryID):]...))
+					op = sha256.Sum256(append([]byte(fmt.Sprintf("setting/%d/%s", len(tc.req.First), tc.req.First)), wire[len(tc.req.First)+len(tc.req.RetryID):]...))
 				}
-				if result.Semantic != op.Digest || !bytes.Equal(reply, x.receipt.Result) {
-					t.Fatalf("standalone result %.200s got %.200s, semantic %x want %x", reply, x.receipt.Result, result.Semantic, op.Digest)
+				if result.Semantic != op || !bytes.Equal(reply, x.receipt.Result) {
+					t.Fatalf("standalone result %.200s got %.200s, semantic %x want %x", reply, x.receipt.Result, result.Semantic, op)
 				}
 				if in.Epoch != 0 || in.Op == command.Checkin {
 					_, prior, err := engine.begin(ctx, in, bytes.NewReader(wire), testChoices(engine), false)
@@ -1999,7 +1990,7 @@ func TestCommandDifferential(t *testing.T) {
 					if err := readJSON(v, x.key, &receipt); err != nil {
 						return err
 					}
-					if receipt.Sequence != base.Sequence+1 || receipt.Canonicalizer != 1 || receipt.Semantic != op.Digest || string(receipt.ID) != tc.req.RetryID || !bytes.Equal(receipt.Result, reply) {
+					if receipt.Sequence != base.Sequence+1 || receipt.Canonicalizer != 1 || receipt.Semantic != op || string(receipt.ID) != tc.req.RetryID || !bytes.Equal(receipt.Result, reply) {
 						t.Fatal("stored receipt differs")
 					}
 					for {
@@ -4301,4 +4292,32 @@ func TestCommandLaunchCacheLoss(t *testing.T) {
 		return nil
 	}))
 	checkPools(t, r)
+}
+
+// queueAuthority includes the file store callbacks and cold index reads
+// wired directly by the node, in addition to the API and scheduler.
+type queueAuthority interface {
+	contract.Queue
+	FileReused(context.Context, contract.FileRef) (bool, error)
+	RecordStoreRefusal(machine, stage, remedy string, bytes uint64) error
+	IndexedFile(sha string) (contract.FileRef, bool, error)
+	OldestFiles() ([]contract.FileRef, error)
+}
+
+var _ queueAuthority = (*Queue)(nil)
+
+func requestDigest(t *testing.T, method string, request any) [32]byte {
+	t.Helper()
+	data, err := json.Marshal(request)
+	must(t, err)
+	return sha256.Sum256(append([]byte(method+"/"), data...))
+}
+
+func workerRound(round uint64) contract.Checkin {
+	inv := inventory
+	return contract.Checkin{
+		Machine: "worker", Session: "first", Ledger: "ledger", LedgerComplete: true, Round: round,
+		Inventory: &inv, Sample: contract.Sample{At: t0, FreeCPUs: 8,
+			Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}},
+	}
 }

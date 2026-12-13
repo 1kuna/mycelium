@@ -1487,3 +1487,41 @@ func retainProgress(old *store.AppProgress, p contract.ProgressReport, now time.
 	}
 	return &store.AppProgress{ProgressReport: p, ReceivedAt: now, Cadence: cadence}
 }
+
+func (b machineContact) admits(c contract.Checkin) bool {
+	if b.ledger != "" && b.ledger != c.Ledger {
+		return false
+	}
+	if b.session == c.Session {
+		return c.Round > b.round
+	}
+	return (b.session == "" || c.PreviousSession == b.session) &&
+		!slices.Contains(b.retired, c.Session) && !slices.Contains(b.previous, c.Session)
+}
+
+type roundArrival struct {
+	round uint64
+	at    time.Time
+}
+
+// The writer can be stalled on another proposal. A prospective round
+// protects custody from its first arrival only, including on timeout.
+func (q *Queue) noteRound(c contract.Checkin) time.Time {
+	q.contactMu.Lock()
+	defer q.contactMu.Unlock()
+	now := q.clock.Now()
+	b, ok := q.contacts[c.Machine]
+	if !ok || !b.admits(c) {
+		return now
+	}
+	if seen := b.seen[c.Session]; c.Round <= seen.round {
+		return seen.at
+	}
+	if b.seen == nil {
+		b.seen = make(map[string]roundArrival)
+	}
+	b.seen[c.Session] = roundArrival{c.Round, now}
+	b.arrived = now
+	q.contacts[c.Machine] = b
+	return now
+}

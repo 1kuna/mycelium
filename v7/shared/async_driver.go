@@ -18,6 +18,9 @@ import (
 	"mycelium/v7/internal/paged"
 )
 
+// Under contention control gets eight of every nine turns.
+const controlBurst = 8
+
 // Only this loop steps the RawNode. Each event is one bounded unit of
 // work. Workers hand back completed transfers rather than open-ended
 // callbacks which could issue a blocking read on the owner.

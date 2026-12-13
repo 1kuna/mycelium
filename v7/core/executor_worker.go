@@ -1951,3 +1951,15 @@ func (a *adminCommand) releaseBuilders(v *paged.View, t *store.PagedTx, c *paged
 	}
 	return putJSON(t.Batch(), key, reply)
 }
+
+// One receipt per machine survives inventory removal. Only evidence of
+// reconciliation can be replayed. Actions belong to the original call.
+type checkinReceipt struct {
+	Ledger                    string
+	Retired                   []string
+	ReleaseAcks, DeletionAcks []contract.AttemptRef
+}
+
+const checkinPrefix = "checkin/"
+
+const completePrefix = "complete/"
