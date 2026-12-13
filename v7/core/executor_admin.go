@@ -12,6 +12,7 @@ import (
 	"io"
 	"maps"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -58,6 +59,8 @@ type adminCommand struct {
 	literal, projectJSON string
 	upload               *io.SectionReader
 	uploadDigest         [32]byte
+	stagingRoot          *contract.WorkerVersion
+	stagingPage          *contract.StagingPage
 	largeID              bool
 	semantic             [32]byte
 	result               json.RawMessage
@@ -206,14 +209,25 @@ func decodeAdminV1(ctx context.Context, in command.Input, raw []byte, spool *io.
 		if spool.Size() > contract.WorkerEvidenceLimit {
 			return nil, command.ErrLimit
 		}
-		var evidence contract.WorkerEvidence
+		var evidence inventoryUpload
 		dec := json.NewDecoder(spool)
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&evidence); err != nil {
 			return nil, err
 		}
-		if evidence.Machine == "" || evidence.Session == "" || evidence.Ledger == "" || dec.Decode(new(any)) != io.EOF {
+		if dec.Decode(new(any)) != io.EOF {
 			return nil, command.ErrFormat
+		}
+		if evidence.Page != nil {
+			if spool.Size() > contract.StagingPageBytes || !evidence.Page.Valid() || !reflect.ValueOf(evidence.WorkerEvidence).IsZero() {
+				return nil, command.ErrFormat
+			}
+			a.stagingPage = evidence.Page
+		} else {
+			if evidence.Machine == "" || evidence.Session == "" || evidence.Ledger == "" || evidence.StagingRoot != nil && evidence.BuildStaging != nil {
+				return nil, command.ErrFormat
+			}
+			a.stagingRoot = evidence.StagingRoot
 		}
 		version := contract.WorkerVersion{Digest: hex.EncodeToString(in.Digest[:]), Bytes: spool.Size()}
 		a.upload, a.uploadDigest = spool, in.Digest
@@ -637,7 +651,14 @@ func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 		return true, s.see(ref)
 	case command.WorkerInventory:
 		version := a.value.(contract.WorkerVersion)
+		if c.Phase == 1 && (a.stagingRoot != nil || a.stagingPage != nil) {
+			c.Phase++
+			return false, a.checkStaging(v)
+		}
 		key := workerKey(workerEvidence, version.Digest)
+		if a.stagingPage != nil {
+			key = workerKey(workerStaging, version.Digest)
+		}
 		return t.Batch().Import(c, key, a.upload, a.uploadDigest)
 	case command.AppendLogs:
 		return a.appendLogs(v, t, c, f)

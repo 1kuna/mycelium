@@ -17,17 +17,19 @@ import (
 // Resolve an interrupted round under the original session before a
 // successor can supersede its inventory or claim its running attempts.
 type workerRounds struct {
-	number     uint64
-	highest    uint64
-	seal       *contract.TerminalSeal
-	switching  bool
-	pending    *contract.Checkin
-	freshUntil time.Time
-	publishing chan contract.WorkerVersion
-	published  contract.WorkerVersion
-	evidence   contract.WorkerEvidence
-	details    workerDetails
-	fetching   chan workerDetails
+	number         uint64
+	highest        uint64
+	seal           *contract.TerminalSeal
+	switching      bool
+	pending        *contract.Checkin
+	freshUntil     time.Time
+	publishing     chan contract.WorkerVersion
+	published      contract.WorkerVersion
+	evidence       contract.WorkerEvidence
+	staging        *stagingPublication
+	sendingStaging chan *stagingPublication
+	details        workerDetails
+	fetching       chan workerDetails
 }
 
 type handoff struct {
@@ -202,14 +204,31 @@ func (w *worker) nextCheckin(ctx context.Context) (contract.Checkin, error) {
 // Every round still takes a new resource sample.
 func (w *worker) freezeInventory(c *contract.Checkin) ([]byte, error) {
 	const budget = contract.ControlBytes - contract.ControlFraming - len(`,"retry":true`)
+	var root *contract.WorkerVersion
+	if cache, ok := w.cfg.Envs.(stagingCache); ok && w.cfg.PublishEvidence != nil {
+		ready := w.stagingInventory(cache)
+		if ready == nil {
+			c.DetachEvidence()
+			c.BuildTimes, c.Progress, c.Staged = nil, nil, nil
+			c.Incomplete, c.LedgerComplete, c.Sample.MemoryStale = true, false, true
+		} else if ready.root.Bytes == 0 {
+			c.BuildStaging = map[string]uint64{}
+		} else {
+			root = &ready.root
+		}
+	}
 	raw, err := json.Marshal(c)
-	if err != nil || len(raw) <= budget {
+	if c.Incomplete && len(raw) > budget {
+		return nil, errors.New("worker: control sample exceeds negotiated size")
+	}
+	if err != nil || len(raw) <= budget && root == nil {
 		return raw, err
 	}
 	if w.cfg.PublishEvidence == nil {
 		return nil, errors.New("worker: queue lacks inventory transfer")
 	}
 	bulk := c.DetachEvidence()
+	bulk.StagingRoot = root
 	body, err := json.Marshal(bulk)
 	if err != nil {
 		return nil, err
@@ -329,4 +348,64 @@ func (w *worker) resolveDetails(reply *contract.CheckinReply) bool {
 		})
 	}
 	return false
+}
+
+type stagingCache interface {
+	StagingRevision() [3]uint64
+	StagingSnapshot() (map[string]uint64, error)
+}
+
+type stagingPublication struct {
+	revision [3]uint64
+	root     contract.WorkerVersion
+	pages    map[contract.WorkerVersion]bool
+}
+
+// The cache scan, encoding and all uploads happen off the heartbeat.
+// A change during the transfer invalidates that version before use.
+func (w *worker) stagingInventory(cache stagingCache) *stagingPublication {
+	r := &w.rounds
+	select {
+	case r.staging = <-r.sendingStaging:
+		r.sendingStaging = nil
+	default:
+	}
+	revision := cache.StagingRevision()
+	if r.staging != nil && revision == r.staging.revision {
+		return r.staging
+	}
+	if r.sendingStaging != nil {
+		return nil
+	}
+	done := make(chan *stagingPublication, 1)
+	r.sendingStaging = done
+	previous := r.staging
+	w.wg.Go(func() {
+		result := &stagingPublication{revision: revision}
+		sizes, err := cache.StagingSnapshot()
+		if err != nil {
+			result = nil
+		} else if len(sizes) != 0 {
+			result.pages = map[contract.WorkerVersion]bool{}
+			root, err := contract.PublishStaging(sizes, func(raw []byte) (contract.WorkerVersion, error) {
+				if err := w.ctx.Err(); err != nil {
+					return contract.WorkerVersion{}, err
+				}
+				version := contract.VersionOf(raw)
+				result.pages[version] = true
+				if previous != nil && previous.pages[version] {
+					return version, nil
+				}
+				return w.cfg.PublishEvidence(w.ctx, raw)
+			})
+			if err != nil {
+				result = nil
+			} else {
+				result.root = root
+			}
+		}
+		done <- result
+		w.poke()
+	})
+	return nil
 }

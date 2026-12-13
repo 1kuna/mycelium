@@ -30,6 +30,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mycelium/v7/contract"
@@ -59,6 +60,7 @@ type Cache struct {
 	getProjectWheel func(context.Context, string, contract.FileRef, string) error
 	cloneTree       func(context.Context, string, string) string
 	publish         func(context.Context, string, func() error) error
+	stagingRevision atomic.Uint64
 	stagingBytes    uint64 // capacity of a cold isolated build volume
 
 	packages     sync.RWMutex // shared prepares exclude retirement of auxiliary package trees
@@ -780,27 +782,62 @@ func (c *Cache) measuredBytes(key string) uint64 {
 	return c.measuredSizes()[key]
 }
 
+// StagingRevision is local to this cache lifetime. A new process always
+// publishes a fresh tree before advertising a complete inventory.
+func (c *Cache) StagingRevision() [3]uint64 {
+	var rev [3]uint64
+	for i, cache := range []*Cache{c, c.public, c.project} {
+		if cache != nil {
+			rev[i] = cache.stagingRevision.Load()
+		}
+	}
+	return rev
+}
+
 // IsolatedStaging reports measured sizes even after eviction. Only the
 // planner knows which recipes are needed when it considers a route.
 func (c *Cache) IsolatedStaging() map[string]uint64 {
+	out, _ := c.StagingSnapshot()
+	return out
+}
+
+// StagingSnapshot distinguishes an empty cache from a failed read.
+// A partial snapshot cannot replace a previously acknowledged inventory.
+func (c *Cache) StagingSnapshot() (map[string]uint64, error) {
 	out := map[string]uint64{}
+	var failed error
 	for _, cache := range []*Cache{c, c.public, c.project} {
 		if cache == nil {
 			continue
 		}
-		maps.Copy(out, cache.measuredSizes())
+		sizes, err := cache.readSizes()
+		if err != nil {
+			failed = errors.Join(failed, err)
+			continue
+		}
+		maps.Copy(out, sizes)
 	}
-	return out
+	return out, failed
 }
 
 // Sizes survive eviction. Ordinary builds record installed bytes and
 // isolated builds record the per-copy budget observed during preparation.
 func (c *Cache) measuredSizes() map[string]uint64 {
-	var sizes map[string]uint64
-	if b, err := os.ReadFile(filepath.Join(c.root, "sizes.json")); err == nil {
-		_ = json.Unmarshal(b, &sizes)
-	}
+	sizes, _ := c.readSizes()
 	return sizes
+}
+
+func (c *Cache) readSizes() (map[string]uint64, error) {
+	var sizes map[string]uint64
+	b, err := os.ReadFile(filepath.Join(c.root, "sizes.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	err = json.Unmarshal(b, &sizes)
+	return sizes, err
 }
 
 func (c *Cache) recordBytes(key string, n uint64) error {
@@ -812,7 +849,10 @@ func (c *Cache) recordBytes(key string, n uint64) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	sizes := c.measuredSizes()
+	sizes, err := c.readSizes()
+	if err != nil {
+		return err
+	}
 	if sizes == nil {
 		sizes = map[string]uint64{}
 	}
@@ -821,7 +861,11 @@ func (c *Cache) recordBytes(key string, n uint64) error {
 	if err != nil {
 		return err
 	}
-	return writeFile(filepath.Join(c.root, "sizes.json"), b)
+	if err := writeFile(filepath.Join(c.root, "sizes.json"), b); err != nil {
+		return err
+	}
+	c.stagingRevision.Add(1)
+	return nil
 }
 
 func writeFile(p string, b []byte) error {
