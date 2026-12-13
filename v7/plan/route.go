@@ -285,6 +285,9 @@ func (p *pass) eligibleRoute(j *job, vi int, m *machine, v *contract.Variant, e 
 		return r
 	}
 	r.prepare = !contract.Prepared(*v, m.v.Ready)
+	if m.spare != nil {
+		p.protect(r)
+	}
 	return r
 }
 

@@ -84,6 +84,20 @@ Wait, attached runs, log followers, Python waits, extension checks and health sh
 
 [Holds and failures](references/waiting.md)
 
+### Lend capacity for a limited time
+
+Before yielding a service, reserve room on its host for queued jobs. Use full IDs in start order and a future RFC3339 time with a UTC offset. Use the same expiry for the lender's pause so it requeues automatically even if the borrowers cannot start.
+
+```sh
+myce host reserve HOST JOB_ID_1 JOB_ID_2 --until "$UNTIL"
+myce host status HOST
+myce pause LENDER_ID --yield --project PROJECT --reason "lending capacity" --until "$UNTIL"
+```
+
+For a non-resumable lender, add `--confirm-restart` only if losing progress is acceptable. A previously resumed service that is already queued can go last in the reservation. A queued fan-out expands to its live pieces in order.
+
+One reservation per host protects the pending jobs' estimated room as it frees. Running work continues. Other jobs use spare room and other hosts by normal rank. Each confirmed start, cancellation or pause removes that job's claim. `myce status` shows the reservation ID, remaining jobs and expiry. To end it early use `myce host unreserve HOST RESERVATION_ID`. To end the lender's pause early use `myce resume LENDER_ID`.
+
 ## 8. Results
 
 Fetch within 72 hours with `myce result JOB_ID --out DIR`. Mycelium verifies size and SHA-256. Check the content for your task. [Results](references/results.md)

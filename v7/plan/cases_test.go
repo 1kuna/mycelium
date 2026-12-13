@@ -12,6 +12,55 @@ import (
 	"mycelium/v7/contract"
 )
 
+func TestReservationProtectsOnlyItsRoom(t *testing.T) {
+	m := node("a", 8, 64, card{"d0", "cuda", 16}, card{"d1", "cuda", 16})
+	m.Reservation = &contract.Reservation{ID: "window", Jobs: []string{"large"}, Until: t0.Add(time.Hour)}
+	busy := cpuJob("busy", 1, 32)
+	busy.Resumable = true
+	run(&m, &busy, t0.Add(-time.Hour))
+	large := cardJob("large", "cuda", 1, 1, 40, 16)
+	large.PinDevice, large.Class = "d0", "interactive"
+	small := cpuJob("small", 1, 1)
+	small.Class, small.WallTime = "production", time.Second
+	s := snapshot([]contract.MachineView{m}, busy, large, small)
+	p := planChecked(t, s)
+	if len(p.Starts)+len(p.Stops) != 0 || !strings.Contains(p.Reasons[small.ID].Detail, "held by reservation window") {
+		t.Fatalf("borrowed reserved room or moved running work: %+v", p)
+	}
+	s.Now = m.Reservation.Until
+	if startOf(planChecked(t, s), small.ID) == nil {
+		t.Fatal("expired reservation still holds room")
+	}
+
+	// While waiting on RAM, keep the pinned card. With surplus RAM,
+	// other work may use the second card, in the ordinary rank order.
+	large.Class, large.Variants[0].FirstRunHost = "experiment", 24*gb
+	large.EnvironmentHeadroomUntil = map[string]time.Time{m.ID: t0.Add(time.Minute)}
+	other := cardJob("other", "cuda", 1, 1, 8, 16)
+	later := other
+	later.ID, later.Queued = "later", t0
+	p = planChecked(t, snapshot([]contract.MachineView{m}, busy, large, later, other))
+	if len(p.Starts) != 1 || p.Starts[0].Job != other.ID || !slices.Equal(p.Starts[0].Devices, []string{"d1"}) {
+		t.Fatalf("spare card: %+v", p.Starts)
+	}
+	other.PinDevice = "d0"
+	p = planChecked(t, snapshot([]contract.MachineView{m}, busy, large, other))
+	if len(p.Starts) != 0 || !strings.Contains(p.Reasons[other.ID].Detail, "reservation window") {
+		t.Fatalf("lost reserved device: %+v", p)
+	}
+
+	// Two partly free cards must accumulate room for two separate grants.
+	m.Sample.Pools[1].FreeBytes, m.Sample.Pools[2].FreeBytes = 8*gb, 8*gb
+	m.Reservation.Jobs = []string{"one", "two"}
+	one := cardJob("one", "cuda", 1, 1, 1, 16)
+	two := cardJob("two", "cuda", 1, 1, 1, 16)
+	borrow := cardJob("borrow", "cuda", 1, 1, 1, 4)
+	p = planChecked(t, snapshot([]contract.MachineView{m}, busy, one, two, borrow))
+	if len(p.Starts) != 0 || !strings.Contains(p.Reasons[borrow.ID].Detail, "reservation window") {
+		t.Fatalf("borrowed a partly free card: %+v", p)
+	}
+}
+
 // #2829: a job that failed on one machine runs on another, and with no
 // timer reruns on the same machine when it is the only one.
 func TestFailedRouteRunsElsewhereThenReturns(t *testing.T) {

@@ -533,6 +533,8 @@ type CompactJob struct {
 }
 
 type CompactMachine struct {
+	Reservation *Reservation `json:"reservation,omitempty"`
+
 	ID                    string `json:"id"`
 	Personal              bool   `json:"personal,omitempty"`
 	Kind                  string `json:"kind"`

@@ -188,6 +188,10 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 	mv := contract.MachineView{Inventory: m.Inventory, PublicEnvironments: c.PublicEnvironments}
 	var jobs []string
 	for _, id := range q.plan.PrewarmJobs[m.ID] {
+		// A reservation may have committed since the last plan.
+		if r := m.Reservation; r.Active(w.now) && id != r.Jobs[0] {
+			continue
+		}
 		j := w.jobOr(id)
 		if j == nil || j.State != contract.StateQueued || j.CancelledAt != nil {
 			continue

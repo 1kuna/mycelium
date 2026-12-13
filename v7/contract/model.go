@@ -635,6 +635,7 @@ type Snapshot struct {
 }
 
 type MachineView struct {
+	Reservation *Reservation `json:",omitempty"`
 	ID          string
 	Version     string // the release the machine's worker last checked in with
 	Inventory   Inventory

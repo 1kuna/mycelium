@@ -446,6 +446,9 @@ func (p *pass) makeRoom(j *job, routes, wait []*route, only *machine) bool {
 	var cands []*holder
 	var causes []contract.StopCause
 	for _, r := range wait {
+		if j.reservedOn == r.m {
+			continue // a reservation waits for natural release
+		}
 		// Variants on a machine share the same prospective victims.
 		if on != r.m {
 			on, cands, causes = r.m, nil, nil

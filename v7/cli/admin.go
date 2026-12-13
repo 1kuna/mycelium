@@ -20,18 +20,15 @@ import (
 	"mycelium/v7/contract"
 )
 
-const hostUsage = "usage: myce host off|on|status HOST [DEVICE] [flags] | myce host profile HOST --shared=true|false [flags]"
+const hostUsage = "usage: myce host off|on|status HOST [DEVICE] [flags] | myce host profile HOST --shared=true|false [flags] | myce host reserve HOST JOB_ID... --until RFC3339 | myce host unreserve HOST RESERVATION_ID"
 
-// host turns a machine or one device off or on, or reads its state; --wait
-// reads until fresh reports show no known work or cleanup left.
+// host controls admission or reads the host's state. --wait reads until
+// fresh reports show no known work or cleanup left.
 func host(ctx context.Context, s stdio, args []string) error {
 	if len(args) == 0 {
 		return errors.New(hostUsage)
 	}
 	action := args[0]
-	if action != "off" && action != "on" && action != "status" && action != "profile" {
-		return fail(2, "unknown command %q\n%s", "host "+action, hostUsage)
-	}
 	f, a := newFlags(s, "host "+action)
 	r := contract.HostOff{Off: action == "off"}
 	var waitFlag, history bool
@@ -42,13 +39,20 @@ func host(ctx context.Context, s stdio, args []string) error {
 		f.DurationVar(&timeout, "timeout", timeout, "bounded wait; timeout never releases custody")
 	}
 	var shared bool
-	if action == "profile" {
+	var until string
+	switch action {
+	case "reserve":
+		f.StringVar(&until, "until", "", "absolute RFC3339 reservation expiry")
+	case "unreserve":
+	case "profile":
 		f.BoolVar(&shared, "shared", false, "enable or remove the queue's shared host profile")
 		f.Uint64Var(&r.InteractiveReserveGB, "interactive-reserve-gb", 0, "minimum available GiB to leave for the owner")
-	} else if action == "status" {
+	case "status":
 		f.BoolVar(&history, "history", false, "include retained history")
-	} else {
+	case "off", "on":
 		f.StringVar(&r.Reason, "reason", "", "maintenance reason shown to affected jobs")
+	default:
+		return fail(2, "unknown command %q\n%s", "host "+action, hostUsage)
 	}
 	if action == "off" {
 		f.StringVar(&expected, "expected-return", "", "recorded return time (RFC3339)")
@@ -57,7 +61,9 @@ func host(ctx context.Context, s stdio, args []string) error {
 	if err := parseMixed(f, args[1:]); err != nil {
 		return err
 	}
-	if action == "profile" {
+	device := f.NArg() == 2 && (action == "off" || action == "on")
+	switch action {
+	case "profile":
 		if !isSet(f, "shared") || f.NArg() != 1 {
 			return errors.New(hostUsage)
 		}
@@ -65,10 +71,21 @@ func host(ctx context.Context, s stdio, args []string) error {
 		if shared {
 			r.Action = "profile"
 		}
-	}
-	device := f.NArg() == 2 && action != "status"
-	if !device && f.NArg() != 1 {
-		return fmt.Errorf("usage: myce host %s HOST [flags]", action)
+	case "reserve":
+		expiry, err := time.Parse(time.RFC3339, until)
+		if err != nil || f.NArg() < 2 {
+			return errors.New("usage: myce host reserve HOST JOB_ID... --until RFC3339")
+		}
+		r.Action, r.Reservation = action, &contract.Reservation{Jobs: f.Args()[1:], Until: expiry}
+	case "unreserve":
+		if f.NArg() != 2 {
+			return errors.New("usage: myce host unreserve HOST RESERVATION_ID")
+		}
+		r.Action, r.Reservation = action, &contract.Reservation{ID: f.Arg(1)}
+	default:
+		if !device && f.NArg() != 1 {
+			return fmt.Errorf("usage: myce host %s HOST [flags]", action)
+		}
 	}
 	if device && (isSet(f, "wait") || isSet(f, "timeout") || isSet(f, "stop") || isSet(f, "expected-return")) {
 		return errors.New("--wait, --timeout, --stop and --expected-return apply to whole hosts")
@@ -83,7 +100,10 @@ func host(ctx context.Context, s stdio, args []string) error {
 		}
 		r.ExpectedReturn = &t
 	}
-	r.Machine, r.Device = f.Arg(0), f.Arg(1)
+	r.Machine = f.Arg(0)
+	if device {
+		r.Device = f.Arg(1)
+	}
 	c, err := a.client()
 	if err != nil {
 		return err
