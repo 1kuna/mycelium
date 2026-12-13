@@ -324,8 +324,11 @@ func TestAttemptCustody(t *testing.T) {
 						t.Fatalf("historical replacement: %+v", d)
 					}
 				}
+				replica, journal, _ := migrateCommands(t, e)
+				must(t, journal.Close())
 				e.reopen()
 				e.reopen() // migration keeps the reservation and is idempotent
+				compareCustodyStartup(t, e, replica, original)
 				canRecover := disposition == "original only" || disposition == "timeout held"
 				wantHeld := canRecover || disposition == "superseded" || disposition == "worker restart" || disposition == "duplicate still held"
 				if held := custodyHeld(e, original); held != wantHeld {

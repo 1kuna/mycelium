@@ -632,7 +632,9 @@ func TestSchedulingModel(t *testing.T) {
 		m.reserve = 4 * gib // 117 GiB ceiling
 
 		// Non-resumable experiment job occupies 80 GiB.
-		exp := f.submit(sized(gpu("batch-exp", 76), 4))
+		batch := sized(gpu("batch-exp", 76), 4)
+		batch.Preemptible = true
+		exp := f.submit(batch)
 		f.until("experiment runs", m.runsAny(exp.ID))
 
 		// Interactive model server (60 GiB) immediately preempts experiment work.

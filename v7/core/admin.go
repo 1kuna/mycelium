@@ -480,7 +480,7 @@ func (q *Queue) FinishFileSweep(_ context.Context, removed []contract.FileRef) e
 				if err != nil {
 					return err
 				}
-				if ok && row.Seen.Before(q.sweepBefore) {
+				if ok && sweepExpired(row, q.sweepBefore) {
 					if err := tx.Delete(store.Files, f.SHA256); err != nil {
 						return err
 					}
@@ -494,6 +494,8 @@ func (q *Queue) FinishFileSweep(_ context.Context, removed []contract.FileRef) e
 	}
 	return nil
 }
+
+func sweepExpired(file store.File, before time.Time) bool { return file.Seen.Before(before) }
 
 // condemnBatch is the index rows one write transaction deletes: a check-in's
 // commit waits behind at most one batch, not the whole expired backlog.

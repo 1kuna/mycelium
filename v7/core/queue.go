@@ -192,6 +192,7 @@ type machine struct {
 	publicEnvironments bool
 	environments       map[string]contract.EnvironmentPreparation
 	buildStaging       map[string]uint64
+	stagingRoot        *contract.WorkerVersion
 }
 
 func newQueue(cfg Config) (*Queue, error) {
@@ -664,7 +665,7 @@ func (q *Queue) stage(fn func(*txn) error) (*txn, error) {
 	if w.lookupErr != nil {
 		return nil, w.lookupErr
 	}
-	if len(w.jobs)+len(w.attempts)+len(w.machines)+len(w.extra)+len(w.obs)+len(w.see)+len(w.usage) == 0 && (w.custody == nil || len(w.custody.Misses) == 0) {
+	if len(w.jobs)+len(w.attempts)+len(w.machines)+len(w.extra)+len(w.obs)+len(w.see)+len(w.usage) == 0 && (w.custody == nil || len(w.custody.Misses) == 0 && w.custody.forget == "") {
 		return nil, nil
 	}
 	for _, id := range slices.Sorted(maps.Keys(w.attempts)) {

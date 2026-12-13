@@ -211,7 +211,7 @@ func TestReleaseApproval(t *testing.T) {
 	if _, err := Verify(bad, pub); err == nil {
 		t.Fatal("a tampered manifest verified")
 	}
-	first, err := approve(Approval{Signed: signed, Key: pub, Origin: "https://releases.example/v7.0.0", Provision: true}, Release{}, false)
+	first, err := Approve(Approval{Signed: signed, Key: pub, Origin: "https://releases.example/v7.0.0", Provision: true}, Release{}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,11 +221,11 @@ func TestReleaseApproval(t *testing.T) {
 		"downgrade":   {Signed: signed, Key: pub, Origin: "https://r.example/v7.0.0"},
 		"http origin": {Signed: newer, Key: pub, Origin: "http://r.example/v7.0.1"},
 	} {
-		if _, err := approve(a, first, true); err == nil {
+		if _, err := Approve(a, first, true); err == nil {
 			t.Errorf("%s approved", name)
 		}
 	}
-	if r, err := approve(Approval{Signed: newer, Key: pub, Origin: "https://r.example/v7.0.1/"}, first, true); err != nil || r.Manifest.Version != "v7.0.1" || r.Origin != "https://r.example/v7.0.1" {
+	if r, err := Approve(Approval{Signed: newer, Key: pub, Origin: "https://r.example/v7.0.1/"}, first, true); err != nil || r.Manifest.Version != "v7.0.1" || r.Origin != "https://r.example/v7.0.1" {
 		t.Fatalf("%+v %v", r, err)
 	}
 }

@@ -1,6 +1,7 @@
 package command
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"io"
@@ -20,7 +21,8 @@ const (
 	WorkerExecutor = 2
 	// PlanExecutor adds the planning pass and live preparation releases.
 	PlanExecutor = 3
-	// Version 4 is allocated to the remaining queue writers.
+	// WriterExecutor adds machine controls and remaining maintenance events.
+	WriterExecutor = 4
 	// OpeningExecutor replays prepared placements with finite release sets.
 	OpeningExecutor = 5
 	page            = 64 << 10
@@ -223,8 +225,7 @@ func describe(in Input, facts Facts) (descriptor, error) {
 	// Worker rounds negotiate retry identity independently of the log
 	// format. The executor must still provide the exact selected decoder.
 	known := facts.Canonicalizer == version || in.Op == Checkin && facts.Canonicalizer == 2
-	supported := facts.Executor >= 1 && facts.Executor <= PlanExecutor || facts.Executor == OpeningExecutor
-	if !supported || !known || facts.Verdict > 1 || !in.Op.allowsCallback(facts) {
+	if (facts.Executor < 1 || facts.Executor > OpeningExecutor) || !known || facts.Verdict > 1 || !in.Op.allowsCallback(facts) {
 		return descriptor{}, ErrFormat
 	}
 	count := (n + chunkSize - 1) / chunkSize
@@ -237,6 +238,15 @@ func describe(in Input, facts Facts) (descriptor, error) {
 	}
 	return descriptor{Magic: [4]byte{'M', 'Y', 'C', 'Q'}, Format: version, Width: uint16(width),
 		Chunks: uint32(count), Frames: uint32(frames), Bytes: size, Input: in, Facts: facts}, nil
+}
+
+// SegmentSize counts framed chunks following the descriptor.
+func (in Input) SegmentSize() (uint64, error) {
+	n, err := in.Size()
+	if err != nil {
+		return 0, err
+	}
+	return n + 64*((n+chunkSize-1)/chunkSize), nil
 }
 
 // Encode streams a proposal from its original private spool. Discard the
@@ -259,6 +269,30 @@ func (in Input) Encode(dst io.Writer, src io.Reader, facts Facts) error {
 // Decode is the common gate for receipt and recovery. No caller may
 // publish the private destination before validating the entire record.
 func Decode(dst io.Writer, src io.Reader) (Input, Facts, error) {
+	in, facts, err := readDescriptor(src)
+	if err != nil {
+		return Input{}, Facts{}, err
+	}
+	if err := in.transfer(dst, src, true); err != nil {
+		return Input{}, Facts{}, err
+	}
+	return in, facts, nil
+}
+
+// DescriptorSize is the fixed prefix carried by Raft. The remaining
+// framed chunks live in the immutable segment named by this prefix.
+func DescriptorSize() int { return binary.Size(descriptor{}) + sha256.Size }
+
+// Inspect verifies the descriptor alone. Stepping, voting after restart
+// and execution also require Decode over the descriptor and its segment.
+func Inspect(raw []byte) (Input, Facts, error) {
+	if len(raw) != DescriptorSize() {
+		return Input{}, Facts{}, ErrFormat
+	}
+	return readDescriptor(bytes.NewReader(raw))
+}
+
+func readDescriptor(src io.Reader) (Input, Facts, error) {
 	var d descriptor
 	h := sha256.New()
 	if err := binary.Read(io.TeeReader(src, h), binary.BigEndian, &d); err != nil {
@@ -277,9 +311,6 @@ func Decode(dst io.Writer, src io.Reader) (Input, Facts, error) {
 	}
 	if sum != [32]byte(h.Sum(nil)) {
 		return Input{}, Facts{}, ErrIntegrity
-	}
-	if err := d.Input.transfer(dst, src, true); err != nil {
-		return Input{}, Facts{}, err
 	}
 	return d.Input, d.Facts, nil
 }
@@ -344,3 +375,14 @@ func (in Input) transfer(dst io.Writer, src io.Reader, decode bool) error {
 }
 
 const healthSetting = "api.health.deliveries"
+
+// ExecutionID names a private checkpoint before its output is known.
+// Recovery derives the same key from the committed descriptor even if
+// fresh execution now disagrees or cannot run.
+func (in Input) ExecutionID(f Facts) [32]byte {
+	f.Steps, f.ResultRoot, f.Effects = 0, [32]byte{}, [32]byte{}
+	h := sha256.New()
+	binary.Write(h, binary.BigEndian, in)
+	binary.Write(h, binary.BigEndian, f)
+	return [32]byte(h.Sum(nil))
+}

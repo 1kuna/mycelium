@@ -170,7 +170,7 @@ func fleetHandler(q contract.Queue, self *Self) http.Handler {
 			apiError(w, 500, "request_failed", "release unreadable")
 			return
 		}
-		r, err := approve(a, old, ok)
+		r, err := Approve(a, old, ok)
 		if err != nil {
 			apiError(w, 409, "release_refused", err.Error())
 			return
@@ -230,8 +230,8 @@ func fleetHandler(q contract.Queue, self *Self) http.Handler {
 	return m
 }
 
-// approve checks an approval against the release already held.
-func approve(a Approval, old Release, held bool) (Release, error) {
+// Approve checks an approval against the release already held.
+func Approve(a Approval, old Release, held bool) (Release, error) {
 	if held && !a.Provision && string(a.Key) != string(old.Key) {
 		return Release{}, errors.New("publisher key differs from the provisioned key; rotate with --release-key")
 	}
@@ -246,17 +246,17 @@ func approve(a Approval, old Release, held bool) (Release, error) {
 		return Release{}, fmt.Errorf("release %s is not newer than approved %s; pass --allow-downgrade", m.Version, old.Manifest.Version)
 	}
 	r := Release{Signed: a.Signed, Key: a.Key, Manifest: m, Origin: strings.TrimRight(a.Origin, "/"), CACert: a.CACert}
-	r.Targets = r.targets()
+	r.EnableTargets()
 	return r, nil
 }
 
 // targets is the check-in directive for every artifact in the release.
-func (r Release) targets() map[string]contract.ReleaseTarget {
+func (r *Release) EnableTargets() {
 	t := map[string]contract.ReleaseTarget{}
 	for _, art := range r.Manifest.Artifacts {
 		t[art.OS+"/"+art.Arch] = *r.Target(art.OS, art.Arch)
 	}
-	return t
+	r.Targets = t
 }
 
 // Converge runs before the queue serves. When the approved release is not
@@ -282,7 +282,7 @@ func (s *Self) Converge(ctx context.Context, q contract.Queue) (restart bool, er
 	if len(r.Targets) > 0 {
 		return false, nil
 	}
-	r.Targets = r.targets()
+	r.EnableTargets()
 	value, _ := json.Marshal(r)
 	return false, q.SetSetting(ctx, contract.SettingRelease, value)
 }
