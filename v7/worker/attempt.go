@@ -526,9 +526,12 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	}
 	if l.RetainEnvironment && act.View == nil {
 		cache := filepath.Join(w.cfg.Node.CacheRoot, "environments")
-		python := filepath.Join(cache, "python")
-		spec.ReadRoots = withRoot(spec.ReadRoots, python)
-		spec.ExecRoots = withRoot(spec.ExecRoots, python)
+		// Seatbelt resolves the selected interpreter for each environment.
+		if runtime.GOOS != "darwin" || spec.Isolation == "" || spec.Isolation == "unsandboxed" {
+			python := filepath.Join(cache, "python")
+			spec.ReadRoots = withRoot(spec.ReadRoots, python)
+			spec.ExecRoots = withRoot(spec.ExecRoots, python)
+		}
 		spec.ReadOnly = []string{cache}
 		if !slices.Contains(act.ImageCopies, act.Dir) {
 			spec.ReadOnly = append(spec.ReadOnly, act.Dir)

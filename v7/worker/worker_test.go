@@ -2774,6 +2774,29 @@ func TestCloneUnavailableUsesOrdinaryEnvironmentRequest(t *testing.T) {
 	}
 }
 
+func TestRetainedEnvironmentInterpreterGrants(t *testing.T) {
+	for _, isolation := range []string{"sandboxed", "ci", "unsandboxed"} {
+		t.Run(isolation, func(t *testing.T) {
+			h := newHarness(t)
+			h.w.cfg.Node.CacheRoot = t.TempDir()
+			entry := start(ref1, func(l *contract.Launch) {
+				l.RetainEnvironment = true
+				l.Variant.Isolation = isolation
+				l.Variant.Environment = &contract.EnvironmentRecipe{LockFile: "requirements.txt", PublicPackages: true}
+			})
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{entry}})
+			h.cycle()
+			h.until(func() bool { return h.runner.count() == 1 }, false)
+			spec := h.runner.spec(0)
+			python := filepath.Join(h.w.cfg.Node.CacheRoot, "environments", "python")
+			want := runtime.GOOS != "darwin" || isolation == "unsandboxed"
+			if slices.Contains(spec.ReadRoots, python) != want || slices.Contains(spec.ExecRoots, python) != want {
+				t.Fatalf("interpreter cache grants: read %v exec %v", spec.ReadRoots, spec.ExecRoots)
+			}
+		})
+	}
+}
+
 func TestLaunchViewFailureWithdrawsCapability(t *testing.T) {
 	h := newHarness(t)
 	w := h.w
