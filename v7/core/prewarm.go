@@ -307,5 +307,51 @@ func (q *Queue) preparationRoom(w *txn, m *store.Machine, c contract.Checkin) bo
 			running = append(running, view)
 		}
 	}
-	return free > 0 && plan.PreparationFits(s, running)
+	if free <= 0 || !plan.PreparationFits(s, running) {
+		return false
+	}
+	heads, disk := q.builderOpeningInputs(w, m, c)
+	if len(heads) == 0 {
+		return true
+	}
+	room, _, _, _ := q.deliveryRoom(w, m, c, admissionInventory(m), nil, heads)
+	return room.AdmitPreparation(heads, q.plan.Prewarm[m.ID].Key, disk)
+}
+
+// Only openings ahead of this recipe constrain its admission. Recompute
+// staging on the current worker evidence, including isolated copies.
+func (q *Queue) builderOpeningInputs(w *txn, m *store.Machine, c contract.Checkin) ([]string, uint64) {
+	recipe := q.plan.Prewarm[m.ID]
+	if recipe == nil {
+		return nil, 0
+	}
+	var heads []string
+	builds := q.plan.PrewarmJobs[m.ID]
+	for _, id := range q.plan.Ranked {
+		if slices.Contains(builds, id) {
+			break
+		}
+		if j := w.jobOr(id); j != nil && j.Opening != nil && j.Opening.Machine == m.ID && j.State == contract.StateQueued {
+			heads = append(heads, id)
+		}
+	}
+	if len(heads) == 0 {
+		return nil, 0
+	}
+	disk := recipe.PreparationDisk(0, c.BuildStaging)
+	mv := contract.MachineView{Inventory: m.Inventory, PublicEnvironments: c.PublicEnvironments}
+	for _, id := range builds {
+		j := w.jobOr(id)
+		if j == nil || j.State != contract.StateQueued {
+			continue
+		}
+		for _, v := range q.variants[id] {
+			v = v.ForInventory(m.Inventory)
+			missing := v.MissingBeforeGrant(j.Spec.WorkerData == contract.WorkerDataEphemeral, &mv, c.Ready)
+			if missing != nil && missing.Key == recipe.Key {
+				disk = max(disk, recipe.PreparationDisk(v.MinScratch, c.BuildStaging))
+			}
+		}
+	}
+	return heads, disk
 }

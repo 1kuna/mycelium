@@ -72,7 +72,7 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 	if p.canChoosePreparation(r) {
 		if p.out.Prewarm[m.ID] == nil {
 			p.out.Prewarm[m.ID] = r.missing
-			r.m.reservePreparation(r.missing.Key)
+			p.commitPreparation(r.m, r.missing.Key, r.preparationDisk())
 		}
 		if p.out.Prewarm[m.ID].Key == r.missing.Key {
 			p.out.PrewarmJobs[m.ID] = append(p.out.PrewarmJobs[m.ID], j.v.ID)
@@ -87,6 +87,31 @@ func (m *machine) reservePreparation(key string) {
 		m.setupFree--
 		m.preparationHeld = true
 	}
+}
+
+// Keep the builder in the ledger while considering subsequent grants.
+// A running builder's measured use is already present in the sample.
+func (p *pass) commitPreparation(m *machine, key string, disk uint64) {
+	if len(p.claims) > 0 && m.preparationKey == "" && m.v.Environments[key].State != contract.EnvironmentBuilding {
+		m.disk -= clampBytes(disk)
+		m.cpu--
+	}
+	m.reservePreparation(key)
+}
+
+// Probe a new builder using the same residual fit as a competing grant.
+// A builder already represented in the reading holds its permit once.
+func (p *pass) builderPreservesOpenings(m *machine, key string, disk uint64) bool {
+	if len(p.claims) == 0 || m.preparationKey != "" {
+		return true
+	}
+	free, held := m.setupFree, m.preparationHeld
+	beforeDisk, beforeCPU := m.disk, m.cpu
+	p.commitPreparation(m, key, disk)
+	conflict := p.withOpenings(nil)
+	m.disk, m.cpu = beforeDisk, beforeCPU
+	m.setupFree, m.preparationHeld, m.preparationKey = free, held, ""
+	return conflict == nil
 }
 
 func (p *pass) canChoosePreparation(r *route) bool {
@@ -112,15 +137,8 @@ func (p *pass) canPrepare(r *route) bool {
 	if m.v.BuildRAM == 0 && !m.builderRoom() {
 		return false
 	}
-	if len(p.claims) > 0 && m.preparationKey == "" {
-		// A new builder must leave every preceding prepared head enough
-		// RAM after its own recorded releases. Probe without taking a permit.
-		m.preparationKey = r.missing.Key
-		conflict := p.withOpenings(nil)
-		m.preparationKey = ""
-		if conflict != nil {
-			return false
-		}
+	if !p.builderPreservesOpenings(m, r.missing.Key, r.preparationDisk()) {
+		return false
 	}
 	if active := contract.OtherPreparation(m.v.Environments, r.missing.Key); active != "" {
 		// Yield can free the CPU needed to admit the replacement.

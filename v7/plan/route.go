@@ -465,7 +465,10 @@ func (p *pass) checkFences(r *route, start time.Time) fenceCheck {
 	}
 	p.hold(r, r.devices, &m.borrower)
 	defer p.unhold(r, &m.borrower)
-	if f := p.withOpenings(nil); f != nil {
+	m.setupFree--
+	f := p.withOpenings(nil)
+	m.setupFree++
+	if f != nil {
 		return fenceCheck{refused: f, tryCards: r.width > 0 && f.r.m == m && f.r.width > 0}
 	}
 	if yield != nil && p.limit(yield.head) != "" {

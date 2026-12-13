@@ -10,9 +10,26 @@ import (
 
 // A forecast is not an exit contract. Only a known command can finish on
 // its own. A new placement in this pass has no committed identity yet.
-func oneShot(h *holder) bool {
-	return h.a != nil && h.job != nil && !h.job.v.Replica && h.job.v.Class != "interactive" &&
-		h.a.Class != "interactive" && !h.unconfirmedCustody() && !h.stopOverdue && !h.a.Inactive
+func (p *pass) oneShot(j *job, a *contract.RunningAttempt) bool {
+	if a == nil || j == nil || j.v.Running == nil || j.v.Running.Ref != a.Ref ||
+		j.v.Replica || j.v.Class == "interactive" || a.Class == "interactive" ||
+		a.UnconfirmedCustody || a.Inactive {
+		return false
+	}
+	if m := p.byID[a.Machine]; m != nil {
+		if m.live == nil {
+			m.live = map[contract.AttemptRef]*holder{}
+			for _, h := range m.holders {
+				if h.a != nil {
+					m.live[h.a.Ref] = h
+				}
+			}
+		}
+		h := m.live[a.Ref]
+		return h != nil && !h.stopOverdue && !h.a.UnconfirmedCustody && !h.a.Inactive &&
+			(!h.a.Stopping || !h.releaseBy.IsZero() && p.now.Before(h.releaseBy))
+	}
+	return !a.Stopping || !a.ReleaseBy.IsZero() && p.now.Before(a.ReleaseBy)
 }
 
 func (p *pass) releasesFor(r *route) []contract.AttemptRef {
@@ -20,7 +37,7 @@ func (p *pass) releasesFor(r *route) []contract.AttemptRef {
 	_, limited := p.s.Policy.Limits[r.j.v.Project]
 	for _, m := range p.machines {
 		for _, h := range m.holders {
-			if !oneShot(h) {
+			if !p.oneShot(h.job, h.a) || h.stopOverdue {
 				continue
 			}
 			if m == r.m || limited && h.job.v.Project == r.j.v.Project ||
@@ -42,8 +59,7 @@ func (p *pass) fitsOpening(r *route, refs []contract.AttemptRef) ([]string, bool
 	project, group := p.running[r.j.v.Project], p.group[r.j.v.Group]
 	for _, ref := range refs {
 		j := p.jobs[ref.Job]
-		if j == nil || j.v.Running == nil || j.v.Running.Ref != ref || j.v.Replica || j.v.Class == "interactive" ||
-			j.v.Running.UnconfirmedCustody || j.v.Running.Inactive {
+		if j == nil || !p.oneShot(j, j.v.Running) || j.v.Running.Ref != ref || leaving[ref] {
 			continue
 		}
 		leaving[ref] = true
@@ -60,14 +76,20 @@ func (p *pass) fitsOpening(r *route, refs []contract.AttemptRef) ([]string, bool
 	if r.j.v.GroupLimit > 0 && group >= r.j.v.GroupLimit {
 		return nil, false
 	}
+	if r.m == nil {
+		return nil, true // a peer competes only for the shared concurrency slots
+	}
+	if r.m.disk < r.scratch || r.m.setupFree < 1 {
+		return nil, false
+	}
 	return r.m.fit(r, func(h *holder) bool {
-		return oneShot(h) && leaving[h.a.Ref]
+		return h.a != nil && !h.stopOverdue && leaving[h.a.Ref]
 	})
 }
 
 // Probe claims together in rank order. Each earlier virtual placement
-// charges the same pools, cards and slots as a grant. The physical pass
-// never sees a virtual hold. Scratch is an eligibility check in this slice.
+// charges the same pools, cards and slots as a grant. Scratch and setup
+// permits are charged until the temporary placements are unwound.
 func (p *pass) withOpenings(visit func()) *fence {
 	var conflict *fence
 	held := 0
@@ -76,7 +98,12 @@ func (p *pass) withOpenings(visit func()) *fence {
 			conflict = f
 			break
 		}
-		p.hold(f.r, f.opening.Devices, &holder{})
+		if f.r.m == nil {
+			p.countRunning(f.head.v, 1)
+		} else {
+			f.r.m.setupFree--
+			p.hold(f.r, f.opening.Devices, &holder{})
+		}
 		held++
 	}
 	if conflict == nil && visit != nil {
@@ -84,7 +111,12 @@ func (p *pass) withOpenings(visit func()) *fence {
 	}
 	for i := held - 1; i >= 0; i-- {
 		r := p.claims[i].r
-		p.unhold(r, r.m.holders[len(r.m.holders)-1])
+		if r.m == nil {
+			p.countRunning(r.j.v, -1)
+		} else {
+			p.unhold(r, r.m.holders[len(r.m.holders)-1])
+			r.m.setupFree++
+		}
 	}
 	return conflict
 }
@@ -112,7 +144,7 @@ func (p *pass) chooseOpening(j *job, routes []*route) (*route, *contract.Opening
 			continue
 		}
 		if old != nil && old.Machine == r.m.v.ID && old.Variant == r.vi && old.Cores == r.cores &&
-			old.PeakCard == r.est.PeakCard && old.CardSource == r.est.CardSource &&
+			old.GroupLimit == j.v.GroupLimit && old.PeakCard == r.est.PeakCard && old.CardSource == r.est.CardSource &&
 			old.Whole == r.wholeDev && len(old.Devices) == r.width && old.Scratch == uint64(r.scratch) &&
 			maps.Equal(old.Expected, openingDemand(r, old.Devices)) {
 			fixed := pinnedRoute(r, old.Devices)
@@ -125,7 +157,7 @@ func (p *pass) chooseOpening(j *job, routes []*route) (*route, *contract.Opening
 		if !ok || len(refs) == 0 {
 			continue
 		}
-		o := &contract.Opening{PeakCard: r.est.PeakCard, CardSource: r.est.CardSource, Since: p.now, Generation: 1, Machine: r.m.v.ID, Variant: r.vi, Devices: cards, Whole: r.wholeDev,
+		o := &contract.Opening{GroupLimit: j.v.GroupLimit, PeakCard: r.est.PeakCard, CardSource: r.est.CardSource, Since: p.now, Generation: 1, Machine: r.m.v.ID, Variant: r.vi, Devices: cards, Whole: r.wholeDev,
 			Cores: r.cores, Expected: openingDemand(r, cards), Scratch: uint64(r.scratch), Releases: refs}
 		if old != nil {
 			o.Generation, o.Since = old.Generation+1, old.Since
@@ -149,10 +181,10 @@ func openingDemand(r *route, cards []string) map[string]uint64 {
 	return demand
 }
 
-func (p *pass) precedingOpenings(m *machine) []string {
+func (p *pass) precedingOpenings(r *route) []string {
 	var prior []string
 	for _, f := range p.claims {
-		if f.r.m == m {
+		if f.r.m == r.m || f.head.v.Project == r.j.v.Project || f.head.v.Group != "" && f.head.v.Group == r.j.v.Group {
 			prior = append(prior, f.head.v.ID)
 		}
 	}

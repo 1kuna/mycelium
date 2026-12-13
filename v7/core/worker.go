@@ -717,24 +717,11 @@ func compareGrants(a, b *store.Attempt) int {
 	return cmp.Or(a.GrantedAt.Compare(b.GrantedAt), cmp.Compare(a.GrantOrder, b.GrantOrder), compare(a.Ref.Job, b.Ref.Job))
 }
 
-// admitStarts checks grants in plan order against the check-in that would
-// deliver them. Reconciliation and first offer share one custody write.
-func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, c contract.Checkin, recipe string, reply *contract.CheckinReply) error {
-	pending := map[contract.AttemptRef]bool{}
-	mv := &contract.MachineView{Inventory: inv, PublicEnvironments: c.PublicEnvironments, BuildStaging: c.BuildStaging}
-	var starts []contract.Directive
-	reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
-		if d.Action != contract.ActStart {
-			return false
-		}
-		pending[d.Ref] = true
-		starts = append(starts, d)
-		return true
-	})
+// deliveryRoom builds a single fresh ledger for both start and builder
+// admission. Pending first offers are replayed in durable grant order.
+func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv contract.Inventory, pending map[contract.AttemptRef]bool, heads []string) (*plan.Delivery, []*store.Attempt, map[string][]*store.Attempt, *contract.MachineView) {
 	sample := c.Sample
-	if len(starts) == 0 {
-		return nil
-	}
+	mv := &contract.MachineView{Inventory: inv, PublicEnvironments: c.PublicEnvironments, BuildStaging: c.BuildStaging}
 	mv.SetupPermits, mv.PreparationHeld, mv.Environments = c.SetupPermits, c.BuildCleanup, c.Environments
 	mv.Ready, mv.AwaitingRAM = c.Ready, awaitingRAM(rec, sample)
 	mv.CustodyIncomplete = c.Ledger != "" && !c.LedgerComplete
@@ -767,6 +754,9 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 			i = len(jobs)
 			index[j.ID] = i
 			jobs = append(jobs, q.capacityJob(j, w.jobOr(j.Parent)))
+			if w.custody != nil {
+				jobs[i].Group = j.Parent
+			}
 		}
 		if a.Machine == rec.ID && !inv.RetainsData(0) {
 			jobs[i].PrivateDisk = attemptDisk(j)
@@ -781,41 +771,87 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 	}
 	if w.custody != nil {
 		for _, slot := range w.custody.slots {
-			j := contract.JobView{ID: slot.Job, Project: slot.Project, State: contract.StateRunning}
-			ref := contract.AttemptRef{Job: slot.Job}
+			j := contract.JobView{ID: slot.Job, Project: slot.Project, Group: slot.Group, Class: slot.Class, State: contract.StateRunning}
+			ref := contract.AttemptRef{Job: slot.Job, Attempt: slot.Attempt}
 			if slot.Unsent {
 				peers = append(peers, &store.Attempt{Ref: ref, GrantedAt: slot.GrantedAt, GrantOrder: slot.Order})
 			} else {
-				j.Running = &contract.RunningAttempt{Ref: ref}
+				j.Running = &contract.RunningAttempt{Ref: ref, Class: slot.Class, Stopping: slot.Stopping, ReleaseBy: slot.ReleaseBy}
 			}
 			jobs = append(jobs, j)
 		}
 	}
+	remote := map[string]bool{}
 	// Only read queued heads named by the competing grants. Committed
 	// job state retires holds on cancellation, pause and confirmation.
-	for _, d := range starts {
-		a := w.attemptOr(store.AttemptID(d.Ref))
-		if !a.Unsent {
+	for _, id := range heads {
+		if _, ok := index[id]; ok {
 			continue
 		}
-		for _, id := range a.AfterOpenings {
-			if _, ok := index[id]; ok {
+		j := w.jobOr(id)
+		if j == nil || j.State != contract.StateQueued || j.Opening == nil || j.CancelledAt != nil {
+			continue
+		}
+		v := q.capacityJob(j, w.jobOr(j.Parent))
+		if j.Opening.Machine != rec.ID && w.custody == nil {
+			if q.machines[j.Opening.Machine] == nil {
 				continue
 			}
-			j := w.jobOr(id)
-			if j == nil || j.State != contract.StateQueued || j.Opening == nil || j.CancelledAt != nil {
-				continue
+			remote[j.Opening.Machine] = true
+		}
+		v.Opening = j.Opening
+		if j.Parent != "" && v.Group == "" {
+			v.Group, v.GroupLimit = j.Parent, j.Opening.GroupLimit
+		}
+		v.PrivateDisk = attemptDisk(j)
+		v.EnvironmentHeadroomUntil = j.EnvironmentHeadroomUntil
+		v.Ephemeral = j.Spec.WorkerData == contract.WorkerDataEphemeral
+		index[id] = len(jobs)
+		jobs = append(jobs, v)
+	}
+	room := plan.NewDelivery(w.now, q.policy, *mv, jobs)
+	for id := range remote {
+		var running []contract.RunningAttempt
+		for _, j := range jobs {
+			if j.Running != nil && j.Running.Machine == id {
+				running = append(running, *j.Running)
 			}
-			v := q.capacityJob(j, w.jobOr(j.Parent))
-			v.Opening = j.Opening
-			v.PrivateDisk = attemptDisk(j)
-			v.EnvironmentHeadroomUntil = j.EnvironmentHeadroomUntil
-			v.Ephemeral = j.Spec.WorkerData == contract.WorkerDataEphemeral
-			index[id] = len(jobs)
-			jobs = append(jobs, v)
+		}
+		room.IncludePeer(q.machineView(q.machines[id], w.now, running))
+	}
+	return room, peers, expired, mv
+}
+
+// admitStarts checks grants in plan order against the check-in that would
+// deliver them. Reconciliation and first offer share one custody write.
+func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, c contract.Checkin, recipe string, reply *contract.CheckinReply) error {
+	pending := map[contract.AttemptRef]bool{}
+	var starts []contract.Directive
+	reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
+		if d.Action != contract.ActStart {
+			return false
+		}
+		pending[d.Ref] = true
+		starts = append(starts, d)
+		return true
+	})
+	sample := c.Sample
+	if len(starts) == 0 {
+		return nil
+	}
+	var builderHeads []string
+	var builderDisk uint64
+	if recipe != "" {
+		builderHeads, builderDisk = q.builderOpeningInputs(w, rec, c)
+	}
+	heads := slices.Clone(builderHeads)
+	for _, d := range starts {
+		a := w.attemptOr(store.AttemptID(d.Ref))
+		if a.Unsent {
+			heads = append(heads, a.AfterOpenings...)
 		}
 	}
-	delivery := plan.NewDelivery(w.now, q.policy, *mv, jobs)
+	delivery, peers, expired, mv := q.deliveryRoom(w, rec, c, inv, pending, heads)
 	slices.SortFunc(starts, func(x, y contract.Directive) int {
 		a, b := w.attemptOr(store.AttemptID(x.Ref)), w.attemptOr(store.AttemptID(y.Ref))
 		return compareGrants(a, b)
@@ -852,7 +888,7 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 				peers = peers[1:]
 			}
 			if recipe != "" && a.AfterPrewarm == recipe {
-				delivery.ReservePreparation(recipe)
+				delivery.AdmitPreparation(builderHeads, recipe, builderDisk)
 				recipe = ""
 			}
 			deficit, diskShort := delivery.Check(contract.Start{AfterOpenings: a.AfterOpenings, Job: a.Ref.Job, Variant: a.Variant, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected, WholePeaks: a.WholePeaks})

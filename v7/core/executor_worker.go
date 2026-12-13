@@ -282,6 +282,11 @@ type custodyProgress struct {
 // peerSlot carries only the fields needed to order project slots. An
 // unrelated worker's attempt must never enter the local custody write set.
 type peerSlot struct {
+	Attempt      int       `json:",omitempty"`
+	Class        string    `json:",omitempty"`
+	Group        string    `json:",omitempty"`
+	Stopping     bool      `json:",omitempty"`
+	ReleaseBy    time.Time `json:",omitzero"`
 	Job, Project string
 	GrantedAt    time.Time
 	Order        int
@@ -542,10 +547,16 @@ func (s *custodyStep) scan() error {
 		return err
 	}
 	if slotOnly {
-		if !a.Executable() || job.State.Terminal() || job.Attempt != a.Ref.Attempt || s.req.custodyBase.limits[job.Spec.Project] == 0 {
+		grouped := s.f.Executor >= command.OpeningExecutor && job.Parent != ""
+		if !a.Executable() || job.State.Terminal() || job.Attempt != a.Ref.Attempt || !grouped && s.req.custodyBase.limits[job.Spec.Project] == 0 {
 			return nil
 		}
-		return s.addInput(custodyInputRow{Slot: &peerSlot{Job: job.ID, Project: job.Spec.Project, GrantedAt: a.GrantedAt, Order: a.GrantOrder, Unsent: a.Unsent}})
+		slot := &peerSlot{Job: job.ID, Project: job.Spec.Project, GrantedAt: a.GrantedAt, Order: a.GrantOrder, Unsent: a.Unsent}
+		if s.f.Executor >= command.OpeningExecutor {
+			slot.Attempt, slot.Class, slot.Group = a.Ref.Attempt, job.Spec.Class, job.Parent
+			slot.Stopping, slot.ReleaseBy = a.Stop != nil || !a.WorkerStopAt.IsZero(), a.ReleaseBy
+		}
+		return s.addInput(custodyInputRow{Slot: slot})
 	}
 	if err := s.selectExtension(job); err != nil {
 		return err
@@ -558,7 +569,7 @@ func (s *custodyStep) scan() error {
 		}
 		row.FileBytes, row.CheckpointBytes = size, basis.CheckpointBytes
 		if local && a.Executable() && !a.Reported && a.Stop == nil {
-			if a.Unsent && s.req.custodyBase.limits[job.Spec.Project] > 0 {
+			if a.Unsent && (s.req.custodyBase.limits[job.Spec.Project] > 0 || s.f.Executor >= command.OpeningExecutor && job.Parent != "") {
 				s.LimitedOffer = true
 			}
 			key := workerKey(workerLaunch, store.AttemptID(a.Ref))

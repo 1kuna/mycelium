@@ -583,6 +583,7 @@ type Estimator interface {
 // Opening records a prepared placement and the finite set of attempts
 // whose settlement it may rely on. A new grant never joins that set.
 type Opening struct {
+	GroupLimit int `json:",omitempty"` // immutable fan-out limit on the selected piece
 	PeakCard   uint64
 	CardSource MemorySource
 	Since      time.Time
