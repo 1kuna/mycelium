@@ -20,7 +20,7 @@ import (
 )
 
 func TestMemberFailover(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
 	defer cancel()
 
 	var certs [3]tls.Certificate

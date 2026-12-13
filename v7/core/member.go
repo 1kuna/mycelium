@@ -321,9 +321,8 @@ func (m *Member) verify(ctx context.Context, op command.Op, body any) (uint64, e
 	default:
 		return 0, nil
 	}
-	if len(files) == 0 {
-		return 0, nil
-	}
+	// Settlement can renew earlier checkpoint files even when this result
+	// adds no outputs. Fence those renewals against the same read position.
 	var seq uint64
 	if err := m.read(ctx, func(v *paged.View) error {
 		seq = v.Root().Sequence
