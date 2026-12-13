@@ -272,7 +272,8 @@ class Checkpoint:
         total = fs.f_blocks * fs.f_frsize
         free = fs.f_bavail * fs.f_frsize
         # Match the worker cache floor (MY-58), including small volumes.
-        floor = max(min(40 << 30, total // 4), total // 100, 256 << 20)
+        reserve = 40 << 30
+        floor = max(reserve if sys.platform == "darwin" else min(reserve, total // 4), total // 100, 256 << 20)
         needed += 4 * fs.f_frsize
         if free < floor + needed:
             raise CheckpointError("checkpoint_local_capacity", f"checkpoint needs {needed} bytes above the worker disk floor; {max(0, free-floor)} available")

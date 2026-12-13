@@ -431,6 +431,13 @@ class QualificationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "independent launch"):
             self.store.record(self.manifest, self.hardware, self.job_id)
 
+    def test_gguf_refuses_fake_backend(self):
+        from mycelium.qualification_gguf import check_suite
+
+        plan = self.plan()
+        with self.assertRaisesRegex(ValueError, "unsupported device"):
+            check_suite(self.manifest, self.candidate, plan["suite"], plan["policy"], dict(self.hardware, backend="fake"))
+
     def test_unstaged_fake_eval_cannot_qualify_cuda(self):
         from mycelium import Client
 
@@ -588,10 +595,13 @@ class QualificationTests(unittest.TestCase):
         plan_path = self.root / "plan"
         manifest_path.write_text(json.dumps(self.manifest))
         plan_path.write_text(json.dumps(plan))
-        output = subprocess.check_output([sys.executable, "-m", "mycelium.qualification", "run", manifest_path,
+        fixture = ("from mycelium import qualification_gguf, qualification_run; "
+                   "qualification_gguf.BACKENDS = ('fake',); qualification_run.main()")
+        output = subprocess.check_output([sys.executable, "-c", fixture, "run", manifest_path,
                                           "--plan", plan_path, "--store", store.root, "--scope", "scope"])
         recipe, = json.loads(output)
-        with patch.object(client, "submit", side_effect=AssertionError("resubmitted a sealed trial")):
+        with patch("mycelium.qualification_gguf.BACKENDS", ("fake",)), patch.object(
+                client, "submit", side_effect=AssertionError("resubmitted a sealed trial")):
             self.assertEqual(qualify(store, self.manifest, plan), [recipe])
         reopened = QualificationStore(store.root, client)
         generation, recipes = reopened.eligible("scope", "Chat", classes)

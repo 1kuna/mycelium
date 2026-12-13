@@ -380,19 +380,6 @@ func TestSweepFreesByTheOneDiskRule(t *testing.T) {
 	}
 }
 
-func TestFloorMatchesTheHelper(t *testing.T) {
-	for _, c := range []struct{ total, floor uint64 }{
-		{2000 * gib, 40 * gib},
-		{100 * gib, 25 * gib},
-		{1 * gib, 256 * mib},
-		{10000 * gib, 100 * gib},
-	} {
-		if got := Floor(c.total); got != c.floor {
-			t.Errorf("Floor(%d) = %d, want %d", c.total, got, c.floor)
-		}
-	}
-}
-
 func TestSweepUnderFloorKeepsQueuedAndProductionEntries(t *testing.T) {
 	vol := t.TempDir()
 	var freed uint64

@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -50,5 +51,9 @@ func (b *WriteBudget) Add(name string, size uint64) error {
 
 // DiskFloor is the MY-58 free-space reserve shared by jobs and queue migration.
 func DiskFloor(total uint64) uint64 {
-	return max(min(40<<30, total/4), total/100, 256<<20)
+	floor := uint64(40 << 30)
+	if runtime.GOOS != "darwin" {
+		floor = min(floor, total/4)
+	}
+	return max(floor, total/100, 256<<20)
 }

@@ -227,12 +227,12 @@ func rotateDarwinJob(ctx context.Context, uid uint32, dir string) error {
 		}
 		// statfs already includes every retained directory and vault in
 		// actual free bytes, even when the vault refuses a file-by-file sum.
-		free, _, err := localfs.Usage(darwinUserFolders)
+		free, total, err := localfs.Usage(darwinUserFolders)
 		if err != nil {
 			return err
 		}
-		if free <= 40<<30 {
-			return ledger.block("macOS job rotation stopped at the 40 GiB free disk floor")
+		if free <= localfs.DiskFloor(total) {
+			return ledger.block("macOS job rotation stopped at the free disk floor")
 		}
 		boot, err := unix.SysctlTimeval("kern.boottime")
 		if err != nil {
