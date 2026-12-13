@@ -71,6 +71,10 @@ func (b *Batch) View() *View {
 
 // Seek is inclusive, including the minimum signed rowid in an index.
 func (v *View) Seek(key Key) (Record, error) {
+	if v.gen.id < 0 {
+		r, _, err := (directory{v.ctx, v.sql(), v.gen.id, primary}).record(key, false, false)
+		return r, err
+	}
 	row := v.sql().QueryRowContext(v.ctx, `SELECT k,attr,object,size,digest FROM facts LEFT JOIN objects ON object=id
 		WHERE gen=? AND k>=? ORDER BY k LIMIT 1`, v.gen.id, key.bytes())
 	r, _, err := scan(row)
@@ -79,6 +83,10 @@ func (v *View) Seek(key Key) (Record, error) {
 
 // Predecessor includes equality and never walks the expiry backlog.
 func (v *View) Predecessor(key Key) (Record, error) {
+	if v.gen.id < 0 {
+		r, _, err := (directory{v.ctx, v.sql(), v.gen.id, primary}).record(key, false, true)
+		return r, err
+	}
 	row := v.sql().QueryRowContext(v.ctx, `SELECT k,attr,object,size,digest FROM facts LEFT JOIN objects ON object=id
  WHERE gen=? AND k<=? ORDER BY k DESC LIMIT 1`, v.gen.id, key.bytes())
 	r, _, err := scan(row)
@@ -89,9 +97,10 @@ func (v *View) Predecessor(key Key) (Record, error) {
 func (v *View) Last(space Space, owner uint64) (Record, error) {
 	first := Key{Space: space, Owner: owner}
 	last := Key{Space: space, Owner: owner, Seq: ^uint64(0), Ordinal: ^uint64(0)}
-	row := v.sql().QueryRowContext(v.ctx, `SELECT k,attr,object,size,digest FROM facts LEFT JOIN objects ON object=id
-		WHERE gen=? AND k BETWEEN ? AND ? ORDER BY k DESC LIMIT 1`, v.gen.id, first.bytes(), last.bytes())
-	r, _, err := scan(row)
+	r, err := v.Predecessor(last)
+	if err == nil && r.Key.less(first) {
+		return Record{}, io.EOF
+	}
 	return r, err
 }
 

@@ -62,6 +62,7 @@ func (s *Store) release(p pool, n int64) {
 // View is valid only inside its Read callback, on one goroutine. A slow
 // reader holds one pin and no open SQLite cursor between page fetches.
 type View struct {
+	cache   *leafCache
 	seed    *Batch
 	step    *stepTx
 	store   *Store
@@ -129,7 +130,11 @@ func (s *Store) pinned(ctx context.Context, fn func(*View) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := fn(&View{store: s, ctx: ctx, gen: g, changed: changed}); err != nil {
+	v := &View{store: s, ctx: ctx, gen: g, changed: changed}
+	if g.id < 0 {
+		v.cache = new(leafCache)
+	}
+	if err := fn(v); err != nil {
 		return err
 	}
 	return ctx.Err()
@@ -186,6 +191,9 @@ func (s *Store) next(ctx context.Context, gen int64, after Key) (Record, int64, 
 }
 
 func nextRecord(ctx context.Context, db statements, gen int64, after Key) (Record, int64, error) {
+	if gen < 0 {
+		return (directory{ctx, db, gen, primary}).record(after, true, false)
+	}
 	row := db.QueryRowContext(ctx, `SELECT k,attr,object,size,digest FROM facts LEFT JOIN objects ON object=id
         WHERE gen=? AND k>? ORDER BY k LIMIT 1`, gen, after.bytes())
 	return scan(row)
@@ -424,10 +432,21 @@ func (v *View) copyValue(k Key, dst io.Writer, partial *ValueScan) error {
 	return v.copyPages(k, dst, partial, 32)
 }
 
-func (v *View) copyPages(k Key, dst io.Writer, partial *ValueScan, pages int64) error {
+func (v *View) lookup(k Key) (Record, int64, error) {
+	if v.gen.id < 0 && k.Space != Work {
+		r, id, err := (directory{v.ctx, v.sql(), v.gen.id, primary}).record(k, false, false)
+		if err == nil && r.Key != k {
+			return Record{}, 0, io.EOF
+		}
+		return r, id, err
+	}
 	row := v.sql().QueryRowContext(v.ctx, `SELECT k,attr,object,size,digest FROM facts LEFT JOIN objects ON object=id
         WHERE gen=? AND k=?`, v.gen.id, k.bytes())
-	r, id, err := scan(row)
+	return scan(row)
+}
+
+func (v *View) copyPages(k Key, dst io.Writer, partial *ValueScan, pages int64) error {
+	r, id, err := v.lookup(k)
 	if errors.Is(err, io.EOF) {
 		return ErrMissing
 	}
@@ -518,6 +537,10 @@ func (s *Store) Collect(ctx context.Context) error {
 	}
 	s.mu.Unlock()
 	query := "SELECT id FROM generations WHERE id NOT IN (?" + strings.Repeat(",?", len(keep)-1) + ")"
+	var hasIndex bool
+	if err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='indexed')").Scan(&hasIndex); err != nil {
+		return err
+	}
 	var hasWork bool
 	if err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='private_work')").Scan(&hasWork); err != nil {
 		return err
@@ -535,6 +558,11 @@ func (s *Store) Collect(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		if hasIndex {
+			if err := s.removeIndex(ctx, id); err != nil {
+				return err
+			}
+		}
 		if err := s.remove(ctx, id, "DELETE FROM facts WHERE rowid IN (SELECT rowid FROM facts WHERE gen=? LIMIT 64)", "DELETE FROM generations WHERE id=?"); err != nil {
 			return err
 		}
@@ -542,6 +570,13 @@ func (s *Store) Collect(ctx context.Context) error {
 	liveQuery := "SELECT id,EXISTS(SELECT 1 FROM facts WHERE object=objects.id)"
 	if hasWork {
 		liveQuery += " OR EXISTS(SELECT 1 FROM private_work WHERE building=objects.id)"
+	}
+	if hasIndex {
+		defer s.db.Exec("DROP TABLE IF EXISTS temp.index_marks")
+		if err := s.markIndex(ctx); err != nil {
+			return err
+		}
+		liveQuery += " OR EXISTS(SELECT 1 FROM index_marks WHERE object=objects.id)"
 	}
 	liveQuery += " FROM objects WHERE id>? ORDER BY id LIMIT 1"
 	var id int64
@@ -569,6 +604,14 @@ func (s *Store) Collect(ctx context.Context) error {
 }
 
 func (s *Store) remove(ctx context.Context, id int64, children, parent string) error {
+	if err := s.removeChildren(ctx, id, children); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, parent, id)
+	return err
+}
+
+func (s *Store) removeChildren(ctx context.Context, id int64, children string) error {
 	for {
 		result, err := s.db.ExecContext(ctx, children, id)
 		if err != nil {
@@ -579,11 +622,9 @@ func (s *Store) remove(ctx context.Context, id int64, children, parent string) e
 			return err
 		}
 		if n == 0 {
-			break
+			return nil
 		}
 	}
-	_, err := s.db.ExecContext(ctx, parent, id)
-	return err
 }
 
 // ReadMetadata decodes a flat object with one potentially very large

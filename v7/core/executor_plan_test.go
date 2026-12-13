@@ -700,3 +700,30 @@ func TestCommandPeerGrantLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestIndexedCommandReplay(t *testing.T) {
+	e := newEnv(t)
+	for i := range 3 {
+		e.checkin(fmt.Sprint(i), "s")
+	}
+	r, _, _ := migrateCommands(t, e)
+	old := planCopy(t, r)
+	for round := uint64(1); round <= 3; round++ {
+		report := workerRound(round)
+		report.Machine, report.Session = "1", "s"
+		f := workerChoices(r, 2, 1)
+		report.Sample.Sequence = round
+		report.Sample.At = time.Unix(0, f.Arrival).UTC()
+		f.Executor = command.WriterExecutor
+		_, before := jobCommandAt(t, old, command.Request{Op: command.Checkin}, report, f)
+		f.Executor = command.IndexedExecutor
+		_, after := jobCommandAt(t, r, command.Request{Op: command.Checkin}, report, f)
+		if after.Effects != before.Effects || old.data.Current() != r.data.Current() {
+			t.Fatal("index changed check-in effects or logical root")
+		}
+		must(t, r.data.Collect(t.Context()))
+	}
+	replayPlanVersion(t, r, 2, command.IndexedExecutor)
+	replayPlanVersion(t, r, 2, command.WriterExecutor)
+	checkPools(t, r)
+}

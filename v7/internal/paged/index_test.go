@@ -1,0 +1,113 @@
+package paged
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"fmt"
+	"testing"
+)
+
+func TestIndexedGenerations(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	s := open(t, dir)
+	key := func(n int) Key { return Key{Space: Fact, Seq: uint64(n + 1)} }
+	// Fill more than one sealing step. Preserve aliases across page splits
+	// and the removal of a prefix that includes their original keys.
+	update(t, s, func(b *Batch) error {
+		for i := range indexBatch + leafCapacity + 1 {
+			if i < 5 {
+				if err := put(b, key(i), fmt.Sprint(i)); err != nil {
+					return err
+				}
+			} else if err := b.Link(key(i), 0, key(i%5)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err := s.PrepareIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	base := s.Current()
+	binding := Binding{Base: base, Next: Position{2, 1, 2}, Command: sha256.Sum256([]byte("edits"))}
+	edit := func(b *Batch, c *Cursor) (bool, error) {
+		i := int(c.Ordinal)
+		c.Ordinal++
+		if i < leafCapacity {
+			return false, b.Delete(key(i))
+		}
+		if i == leafCapacity {
+			return false, put(b, key(0), "new")
+		}
+		return true, b.Link(key(indexBatch+leafCapacity+1), 0, key(0))
+	}
+	var seal Seal
+	for step := 0; ; step++ {
+		next, done, err := s.StepIndexed(ctx, binding, 0, edit)
+		if err != nil {
+			t.Fatalf("step %d: %v", step, err)
+		}
+		if step == leafCapacity/2 {
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			s = open(t, dir)
+			if err := s.Collect(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if done {
+			seal = next
+			break
+		}
+	}
+	if err := s.Confirm(ctx, binding, seal); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Collect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.RecoverConfirmed(ctx, binding); err != nil || got != seal {
+		t.Fatal("lost sealed pages", err)
+	}
+	if err := s.Read(ctx, func(v *View) error {
+		if err := s.Publish(ctx, binding, seal); err != nil {
+			return err
+		}
+		if err := s.Collect(ctx); err != nil {
+			return err
+		}
+		var old bytes.Buffer
+		if err := v.Copy(key(0), &old); err != nil {
+			return err
+		}
+		if old.String() != "0" {
+			t.Fatal("changed pinned base")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Collect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkValue(t, s, key(0), "new")
+	checkValue(t, s, key(indexBatch+leafCapacity+1), "new")
+	checkValue(t, s, key(leafCapacity), fmt.Sprint(leafCapacity%5))
+	if err := s.Read(ctx, func(v *View) error {
+		first, err := v.Seek(key(1))
+		if err != nil || first.Key != key(leafCapacity) {
+			t.Fatal("wrong successor", first, err)
+		}
+		last, err := v.Predecessor(key(leafCapacity - 1))
+		if err != nil || last.Key != key(0) {
+			t.Fatal("wrong predecessor", last, err)
+		}
+		return v.Verify()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	update(t, s, func(b *Batch) error { return b.Delete(key(0)) })
+	checkValue(t, s, key(indexBatch+leafCapacity+1), "new")
+}
