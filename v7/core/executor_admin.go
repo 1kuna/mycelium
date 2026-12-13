@@ -615,7 +615,7 @@ func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 	case command.CondemnFiles:
 		return a.condemn(t, c, f)
 	case command.FinishFileSweep:
-		return a.finishSweep(t, c)
+		return a.finishSweep(t, c, f.Sequence+1)
 	case command.RecordStoreRefusal:
 		m := a.value.(contract.CapacityMiss)
 		m.At = time.Unix(0, f.Clock).UTC()
@@ -627,7 +627,7 @@ func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f
 				return false, err
 			}
 		} else {
-			generation, err := currentGeneration(v, ref.SHA256)
+			generation, err := reuseGeneration(v, ref.SHA256)
 			if err != nil || generation != f.Generation || generation == removedGeneration {
 				return false, errors.Join(err, command.ErrConflict)
 			}

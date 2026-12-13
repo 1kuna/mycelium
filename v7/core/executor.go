@@ -359,9 +359,10 @@ func (x *execution) run(b *paged.Batch, c *paged.Cursor) (bool, error) {
 	if x.receipt.Result == nil {
 		x.receipt.Result = json.RawMessage("null")
 	}
-	// Internal outcomes deduplicate against the obligation itself. Keeping
-	// another receipt per unlink would defeat bounded result retention.
-	if x.input.Op == command.FinishFileSweep || x.input.Op == command.HealthResult {
+	// Outcomes deduplicate against their obligation. Pruning is driven
+	// by the retirement watermark and must not create a new receipt.
+	switch x.input.Op {
+	case command.FinishFileSweep, command.HealthResult, command.PruneReceipts:
 		return true, nil
 	}
 	return true, putJSON(b, x.key, x.receipt)

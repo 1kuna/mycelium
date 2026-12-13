@@ -32,6 +32,7 @@ const (
 	sweepSuccess
 	sweepFence
 	fileVersion
+	reuseRevision
 )
 
 func maintenanceKey(owner, n uint64) paged.Key {
@@ -133,7 +134,7 @@ func (e *executor) nextUnlink(ctx context.Context, remove func(context.Context, 
 	return event, err
 }
 
-func (a *adminCommand) finishSweep(t *store.PagedTx, c *paged.Cursor) (bool, error) {
+func (a *adminCommand) finishSweep(t *store.PagedTx, c *paged.Cursor, revision uint64) (bool, error) {
 	b := t.Batch()
 	v := b.View()
 	s, err := readSweep(v)
@@ -222,7 +223,19 @@ func (a *adminCommand) finishSweep(t *store.PagedTx, c *paged.Cursor) (bool, err
 	if err := readJSON(v, key, &item); err != nil {
 		return false, err
 	}
-	if err := b.Delete(fileKey(sweepFence, item.File.SHA256)); err != nil {
+	// A stat started before or during the sweep cannot renew surviving
+	// bytes. Advance only the reuse token, never the immutable file name.
+	sha := item.File.SHA256
+	generation, err := currentGeneration(v, sha)
+	if err != nil {
+		return false, err
+	}
+	if generation != removedGeneration {
+		if err := putJSON(b, fileKey(reuseRevision, sha), revision); err != nil {
+			return false, err
+		}
+	}
+	if err := b.Delete(fileKey(sweepFence, sha)); err != nil {
 		return false, err
 	}
 	return false, b.Delete(key)

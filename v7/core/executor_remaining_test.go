@@ -129,6 +129,24 @@ func TestCommandSweepCrash(t *testing.T) {
 	r, _, _ := migrateCommands(t, e)
 	e.clock.Advance(100 * time.Hour)
 	choices := func() command.Facts { f := writerChoices(r); f.Clock = e.clock.Now().UnixNano(); return f }
+	// An old Stat on a surviving digest must fail even after the
+	// active condemnation has disappeared.
+	failed := ref(2)
+	e.blobs.add(failed)
+	resume, entered := make(chan struct{}), make(chan struct{})
+	e.blobs.block, e.blobs.statEntered = resume, entered
+	type reuseResult struct {
+		ok  bool
+		err error
+	}
+	outcome := make(chan reuseResult, 1)
+	go func() { ok, err := e.q.FileReused(e.ctx, failed); outcome <- reuseResult{ok, err} }()
+	<-entered
+	defer func() {
+		if resume != nil {
+			close(resume)
+		}
+	}()
 	before := e.clock.Now().Add(-DefaultFileRetention)
 	_, err := e.q.CondemnFiles(e.ctx, before)
 	must(t, err)
@@ -173,7 +191,47 @@ func TestCommandSweepCrash(t *testing.T) {
 	if len(deleted) != 2 {
 		t.Fatal("duplicate or missing unlink")
 	}
+	close(resume)
+	resume = nil
+	result := <-outcome
+	if result.ok || code(result.err) != contract.CodeFileStoreBusy {
+		t.Fatalf("standalone accepted a delayed reuse: %+v", result)
+	}
 	compareSwept(t, e, r, 4, 0)
+	r = planCopy(t, r)
+	base := r.data.Current()
+	in, raw := captureAdmin(t, command.Request{Op: command.FileReused}, failed)
+	x, _, err := r.begin(e.ctx, in, bytes.NewReader(raw), choices(), false)
+	must(t, err)
+	for {
+		_, done, err := x.step(e.ctx)
+		if errors.Is(err, command.ErrConflict) {
+			break
+		}
+		if err != nil || done {
+			t.Fatalf("replica accepted delayed reuse after failed unlink: done=%t err=%v", done, err)
+		}
+	}
+	if r.data.Current() != base {
+		t.Fatal("rejected stat published a change")
+	}
+	if ok, err := e.q.FileReused(e.ctx, failed); err != nil || !ok {
+		t.Fatalf("fresh standalone stat %v %v", ok, err)
+	}
+	f := choices()
+	must(t, r.data.Read(e.ctx, func(v *paged.View) error {
+		var err error
+		f.Generation, err = reuseGeneration(v, failed.SHA256)
+		if f.Generation != base.Sequence {
+			t.Fatal("missing completed sweep revision")
+		}
+		generation, physicalErr := currentGeneration(v, failed.SHA256)
+		if generation != 0 {
+			t.Fatal("failed unlink renamed surviving bytes")
+		}
+		return errors.Join(err, physicalErr)
+	}))
+	jobCommandAt(t, r, command.Request{Op: command.FileReused}, failed, f)
 }
 
 func compareSwept(t *testing.T, e *env, r *executor, n, parity int) {
@@ -226,8 +284,30 @@ func TestCommandEpochRetirement(t *testing.T) {
 	applyEvent(t, r, command.Event{Op: command.RetireEpoch}, choices(101))
 	r = planCopy(t, r)
 	retry(99, true)
-	for range 2 {
+	unscoped := func() int {
+		n := 0
+		must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+			key := paged.Key{Space: paged.Receipt}
+			for {
+				row, err := v.Next(key)
+				if err == io.EOF || err == nil && (row.Space != paged.Receipt || row.Owner != 0) {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				n++
+				key = row.Key
+			}
+		}))
+		return n
+	}
+	before := unscoped()
+	for range 4 {
 		applyEvent(t, r, command.Event{Op: command.PruneReceipts}, choices(101))
+	}
+	if after := unscoped(); after > before {
+		t.Fatalf("pruning grew unscoped receipts from %d to %d", before, after)
 	}
 	dir := r.scratch
 	must(t, r.data.Close())
