@@ -311,7 +311,7 @@ def _arguments(manifest: dict, candidate: dict, port: str) -> dict[str, list[str
         "engine.binary": ["engine/binary"],
         "target.path": ["-m", "target/" + sources["target"]["files"][0]["name"]],
         "target.model": ["--alias", target["model"]],
-        "host": ["--host", "localhost"],
+        "host": ["--host", "127.0.0.1"],
         "port": ["--port", port],
         "api-key-file": ["--api-key-file", "relay.key"],
         "slots": ["--parallel", str(candidate["slots"])],

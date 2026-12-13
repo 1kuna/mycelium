@@ -9,10 +9,11 @@ python -m pip install 'mycelium-client[yaml] @ git+https://github.com/OWNER/myce
 
 For an authenticated OpenAI-compatible endpoint, install
 `'./clients/python[serving]'` and follow the [chat gateway guide](../../docs/services.md#chat-gateway).
-Run its preemption test from the repository root with an installed CLI and that extra:
+Run the serving tests from the repository root with Go, the serving extra and
+`myce` from this revision on your PATH.
 
 ```sh
-PYTHONPATH=clients/python/src:clients/python/tests myce dev --workers 2 -- env MYCE_TEST_SERVING=1 python -m unittest test_serving
+PYTHONPATH=clients/python/src:clients/python/tests myce dev --workers 2 -- env MYCE_TEST_SERVING=1 MYCE_TEST_CLI=myce python -m unittest test_serving
 ```
 
 ## Run an adapter entry

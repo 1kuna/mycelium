@@ -318,6 +318,7 @@ class QualificationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "draft.path"):
             self.observe(argv=original)
         command = sidecar_command(self.manifest, self.candidate)
+        self.assertEqual(command[command.index("--host") + 1], "127.0.0.1")
         wrong = command.copy()
         wrong[wrong.index("--batch-size") + 1] = "128"
         wrong[wrong.index("--ubatch-size") + 1] = "64"
@@ -518,7 +519,7 @@ class QualificationTests(unittest.TestCase):
 
         def measure(port):
             def generate(row):
-                url = f"http://localhost:{port}/generate?output={row['output_tokens']}"
+                url = f"http://127.0.0.1:{port}/generate?output={row['output_tokens']}"
                 with urllib.request.urlopen(url, data=b"x" * row["prompt_tokens"], timeout=5) as response:
                     self.assertEqual(response.read(), b"y" * row["output_tokens"])
 

@@ -26,13 +26,23 @@ func main() {
 		}
 		return
 	}
+	var host, port string
 	for i, arg := range os.Args {
-		if arg == "-m" || arg == "-md" {
+		switch arg {
+		case "--host":
+			host = os.Args[i+1]
+		case "--port":
+			port = os.Args[i+1]
+		case "-m", "-md":
 			data, err := os.ReadFile(os.Args[i+1])
 			if err != nil || string(data) != os.Args[i+1] {
 				panic("wrong model")
 			}
 		}
+	}
+	addr := net.JoinHostPort(host, port)
+	if "http://"+addr != os.Getenv("MYCE_SIDECAR_ENGINE_URL") {
+		panic("sidecar bind differs from the runtime readiness address")
 	}
 	http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {})
 	http.HandleFunc("/generate", func(w http.ResponseWriter, r *http.Request) {
@@ -44,5 +54,5 @@ func main() {
 		io.Copy(io.Discard, r.Body)
 		fmt.Fprint(w, strings.Repeat("y", n))
 	})
-	panic(http.ListenAndServe("localhost:"+os.Getenv("MYCE_SIDECAR_PORT"), nil))
+	panic(http.ListenAndServe(addr, nil))
 }
