@@ -10,7 +10,7 @@ class Refusal(Exception):
     def __init__(self, status, code, message, **details):
         super().__init__(message)
         self.status = status
-        self.details = {"code": code, "available": 0, **details}
+        self.details = {"code": code, **details}
 
 
 _REPO = re.compile(r"(?:https://huggingface\.co/)?((?:Qwen|ggml-org|HuggingFaceTB)/[A-Za-z0-9][\w.-]{0,95})/?",

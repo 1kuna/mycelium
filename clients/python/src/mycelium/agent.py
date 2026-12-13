@@ -446,6 +446,9 @@ async def launch(args, home):
 
 
 def main():
+    if sys.argv[1:] == ["--check-model-status"]:
+        print("model-status-v1")
+        return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--origin", required=True)
     parser.add_argument("--cert", required=True, type=Path)

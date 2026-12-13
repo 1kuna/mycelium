@@ -209,11 +209,13 @@ and workers. Install `'./clients/python[serving]'` and configure the
 Give the gateway a TLS certificate for its HTTPS origin, a separate private
 key and a file containing a random bearer token for callers. Anyone with
 that token can chat, register models where enabled and drain engines.
+[Upgrade registered agents first](operations.md#upgrade-shared-chat) and
+provide their private interpreter inventory at startup.
 
 ```sh
 python -m mycelium.serving --job service.json --model chat \
   --origin "$HTTPS_ORIGIN" --cert public-chain.pem --key private.pem \
-  --token-file caller.key --startup-timeout 1200
+  --token-file caller.key --agent-clients agent-clients.json --startup-timeout 1200
 ```
 
 Use a JSON job with an `engine` sidecar. Set the alias to match `--model`.

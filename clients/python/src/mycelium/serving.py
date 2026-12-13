@@ -19,7 +19,7 @@ from aiohttp import web, WSMsgType
 
 from .checkpoint import _atomic_local
 from .gguf import Refusal
-from .client import APIError, Client, ReplicaCapacityError, REQUEST_ERRORS, TERMINAL
+from .client import APIError, Client, ModelNotLoadedError, REQUEST_ERRORS, TERMINAL
 
 
 DEFAULT_IDLE_SECONDS = 2 * 60 * 60
@@ -28,7 +28,7 @@ REQUEST_SECONDS = 1800
 
 
 def unavailable(code="not_ready"):
-    return error(503, "retry the complete turn after backoff", code=code, available=0)
+    return error(503, "model not ready, retry the complete turn after backoff", code=code)
 
 
 def authorize(request, token):
@@ -52,9 +52,9 @@ async def handle_errors(request, handler):
     except Refusal as exc:
         return error(exc.status, str(exc), **exc.details)
     except web.HTTPServiceUnavailable:
-        return error(503, "engine release pending, retry later", code="release_pending", available=0)
+        return error(503, "engine release pending, retry later", code="release_pending")
     except (APIError, OSError, RuntimeError) as exc:
-        return error(503, "queue operation failed", code=getattr(exc, "code", "queue_unavailable"), available=0)
+        return error(503, "model unavailable, retry later", code=getattr(exc, "code", "queue_unavailable"))
 
 
 class PoolState:
@@ -65,7 +65,6 @@ class PoolState:
         self.owner = [client.url, project]
         self.deployment = None
         self.high_water = {}
-        self.ceiling = 1
         self.activity = {}
         self.retiring = set()
         self.holds = {}
@@ -76,7 +75,6 @@ class PoolState:
             if saved["owner"] != self.owner:
                 raise ValueError("gateway state belongs to another queue or project")
             self.keys = saved["keys"]
-            self.ceiling = saved.get("ceiling", max(1, sum(len(v or []) for v in self.keys.values())))
             self.activity = saved.get("activity", {})
             self.holds = saved.get("holds", {})
             self.retiring = set(saved.get("retiring", []))
@@ -86,7 +84,7 @@ class PoolState:
             self.high_water = saved.get("high_water", {})
             self.persistent = saved.get("persistent", False)
             self.slots = saved.get("slots")
-            if "ceiling" not in saved and self.keys:
+            if "ceiling" not in saved and not saved.get("on_demand") and self.keys:
                 # Pre-cooldown jobs have neither bounded drain nor one-shot
                 # reclaim. Fence their keys on upgrade before accepting chat.
                 if self.deployment and any(self.keys.values()):
@@ -102,7 +100,7 @@ class PoolState:
             "owner": self.owner, "recipe": self.recipe, "keys": self.keys, "relay_key": self.relay_key,
             "deployment": self.deployment,
             "high_water": self.high_water,
-            "persistent": self.persistent, "ceiling": self.ceiling,
+            "persistent": self.persistent, "on_demand": True,
             "activity": self.activity, "retiring": sorted(self.retiring), "holds": self.holds,
             "slots": self.slots,
         }).encode())
@@ -151,7 +149,7 @@ async def admit(client, job, replicas, deadline):
             raise TimeoutError("model admission timed out")
         try:
             return await asyncio.to_thread(client.submit, job, replicas=replicas)
-        except ReplicaCapacityError as exc:
+        except ModelNotLoadedError as exc:
             if ("awaiting a memory reading after release" not in exc.reason
                     or asyncio.get_running_loop().time() + delay >= deadline):
                 raise
@@ -620,7 +618,7 @@ class Gateway:
         old = list(self.sets)
         key = None
         try:
-            key = await self.submit_set(self.job, self.requested, queue=True)
+            key = await self.submit_set(self.job, 1, queue=True)
             children = set(self.sets[key])
             deadline = asyncio.get_running_loop().time() + self.startup
             while not children <= self.live().keys():
@@ -841,38 +839,30 @@ def residency(pools, resident_only=False):
     return row
 
 
-def saturated(ready):
-    return all(len(replica.pending) >= pool.slots for pool, _, replica in ready)
-
-
-async def request_capacity(pools, grow):
-    # Recheck after acquiring admission. Another caller may have published
-    # a load or the last busy slot may have become available.
+async def request_capacity(pools, load):
+    # Another request may have started a load while we waited for admission.
     for pool in pools:
         await pool.remove_finished()
-    ready = targets(pools)
-    if not ready:
-        for pool in pools:
-            if pool.published:
-                pool.state.activity.update(dict.fromkeys(pool.published, pool.clock()))
-                pool.state.save()
-    primary = pools[0]
-    requested = sum(pool.requested for pool in pools)
+    if targets(pools):
+        return
+    for pool in pools:
+        if pool.published:
+            pool.state.activity.update(dict.fromkeys(pool.published, pool.clock()))
+            pool.state.save()
     if any(pool.replacement or pool.releasing or pool.state.retiring or pool.reload_held() for pool in pools):
         return
-    if requested != len(ready):
-        if grow and not ready and requested == 1 and len(pools) > 1:
-            await grow(reconsider=True)
+    requested = sum(pool.requested for pool in pools)
+    if requested:
+        if load and requested == 1 and len(pools) > 1:
+            await load(reconsider=True)
         return
-    if requested >= primary.state.ceiling or not saturated(ready):
-        return
-    if grow:
-        await grow()
+    if load:
+        await load()
     else:
-        await primary.reserve(requested + 1, primary.job)
+        await pools[0].reserve(1, pools[0].job)
 
 
-async def serve(request, body, pools, lock, grow=None):
+async def serve(request, body, pools, lock, load=None):
     if any(pool.closing for pool in pools):
         return unavailable()
     pins = request.headers.getall("X-Mycelium-Resident-Only", [])
@@ -885,17 +875,14 @@ async def serve(request, body, pools, lock, grow=None):
         if pins != [allocation(ready)]:
             return error(409, "repeat resident preflight", code="resident_unavailable")
         ready = ready[:1]
-    elif saturated(ready) and not draining and not lock.locked():
+    elif not ready and not lock.locked():
         try:
             async with lock:
-                await request_capacity(pools, grow)
+                await request_capacity(pools, load)
         except (Refusal, OSError, RuntimeError, web.HTTPServiceUnavailable) as exc:
-            # Only a cold request depends on admission. A failed expansion
-            # can still use the existing engines, even with every slot busy.
-            if not ready:
-                if isinstance(exc, APIError) and 400 <= exc.status < 500:
-                    return error(exc.status, "queue rejected model load", code=exc.code)
-                return unavailable("queue_unavailable")
+            if isinstance(exc, APIError) and 400 <= exc.status < 500:
+                return error(exc.status, "queue rejected model load", code=exc.code)
+            return unavailable("queue_unavailable")
         ready = targets(pools)
     for pool, child, replica in ready:
         if not replica.available or child not in pool.published or pool.connected.get(child) is not replica:
@@ -994,8 +981,10 @@ async def restore(client, args, token):
 
 def main():
     import fcntl
+    from .agent_clients import check_clients
 
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--agent-clients", type=Path, required=True, help="private agent interpreter inventory")
     parser.add_argument("--job", type=Path, required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--deploy-context", type=int, help="enable GGUF deployments alongside this alias and context")
@@ -1022,6 +1011,10 @@ def main():
     if (url.scheme != "https" or not url.hostname or url.path or url.query or url.fragment
             or url.username is not None or args.startup_timeout < 1):
         parser.error("use an HTTPS origin without a path and a positive startup timeout")
+    try:
+        check_clients(args.agent_clients)
+    except ValueError as exc:
+        parser.error(str(exc))
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(args.cert, args.key)
     token = args.token_file.read_text().strip()

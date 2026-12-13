@@ -11,7 +11,7 @@ import tempfile
 
 from aiohttp import web
 
-from .client import ReplicaCapacityError
+from .client import ModelNotLoadedError
 from .gguf import MAX_SLOTS, Model, Refusal, TARGETS, capacity, measured, memory, plan, project
 from .serving import (DEFAULT_IDLE_SECONDS, Gateway, PoolState, admit, authorize, environment_files,
                       drain_engines, error, handle_errors, maintain, reconcile_status, residency, restore, serve, stage, targets)
@@ -83,7 +83,7 @@ class Deployment:
                 continue
             try:
                 key = await pool.submit_set(job, 1)
-            except ReplicaCapacityError:
+            except ModelNotLoadedError:
                 continue
             try:
                 # Keep the candidate unpublished during the recheck. A
@@ -128,13 +128,13 @@ class Deployment:
             for pool, job in candidates:
                 try:
                     key = await pool.submit_set(job, 1)
-                except ReplicaCapacityError:
+                except ModelNotLoadedError:
                     continue
                 pool.state.persistent = True
                 pool.publish(key)
                 return
         pool, job = candidates[0]
-        await pool.reserve(pool.requested + 1, job)
+        await pool.reserve(1, job)
 
 
 def fit_order(pool, job, machines):
@@ -157,13 +157,13 @@ async def machines_after(client, child, deadline):
             return machines
         remaining = deadline - asyncio.get_running_loop().time()
         if remaining <= 0:
-            raise Refusal(409, "replica_capacity", "awaiting a memory reading after release")
+            raise Refusal(409, "model_not_loaded", "model not loaded, retry after the next memory reading")
         await asyncio.sleep(min(remaining, 0.5))
 
 
 def check_room(batch, machines, targets):
     if not capacity(batch, memory(machines, targets)):
-        raise Refusal(409, "replica_capacity", "measured memory plus the worker reserve exceeds available room",
+        raise Refusal(409, "model_not_loaded", "model not loaded, retry when memory is free",
                       required_device_mib=batch[1], required_host_mib=batch[2])
 
 
@@ -175,7 +175,7 @@ async def measured_copy(pool):
     for child, replica in pool.live().items():
         job = await asyncio.to_thread(pool.client.get, child)
         if job["state"] != "running" or job["attempt"] != replica.attempt:
-            raise Refusal(409, "replica_reloading", "the engine changed during measurement")
+            raise Refusal(409, "model_loading", "model is loading, retry later")
         for name, value in measured(job).items():
             state.high_water[name] = max(value, state.high_water.get(name, 0))
     if state.high_water:
@@ -209,7 +209,7 @@ async def probe(client, state, job, deadline):
             raise Refusal(422, "probe_failed", "worker could not stage or size this GGUF",
                           cause=result.get("diagnostic_code"))
         return result
-    except ReplicaCapacityError as exc:
+    except ModelNotLoadedError as exc:
         raise Refusal(409, exc.code, exc.reason) from exc
     finally:
         await asyncio.to_thread(state.recover, client)

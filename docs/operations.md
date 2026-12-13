@@ -249,6 +249,36 @@ output of the test jobs. Say where the credential file lives, but not its
 contents. Mention anything you skipped or had to change. Point them to
 [day-to-day controls](#day-to-day-controls) for upkeep.
 
+## Upgrade shared chat
+
+Deploy the Python agents first. Older agents require fields the new gateway
+omits. The v7 hotfix tool updates Go services separately.
+
+1. Keep a private `agent-clients.json` outside the checkout. List every
+   managed `mycelium.agent` installation as a JSON array of absolute Python
+   executable paths. For a remote environment use a trusted local executable
+   that forwards arguments verbatim to that environment's Python. Use `[]`
+   only for a gateway with no agent installations. Direct HTTP callers are
+   outside this inventory. Protect the file like a service script.
+2. From the staged gateway package, while the previous gateway still serves,
+   run the following with the full release commit. Each registered interpreter
+   needs pip, Git and the agent extra already installed.
+
+   ```sh
+   python -m mycelium.agent_clients agent-clients.json --upgrade "$RELEASE_SHA"
+   ```
+
+   The command reinstalls the pinned client in each environment and checks
+   its model status support. If any step fails, keep the old gateway running,
+   correct the installation and repeat. Let existing agent sessions finish
+   and relaunch them from upgraded environments.
+3. Run `python -m mycelium.agent_clients agent-clients.json` again before
+   switching. Pass that same inventory to the [gateway](services.md#chat-gateway)
+   with `--agent-clients`. Startup checks each installation in isolation
+   before queue recovery or listening. An unreadable inventory, unreachable
+   interpreter or incompatible agent blocks startup. Restore the previous
+   gateway if the switch fails.
+
 ## Deploy a v7 hotfix
 
 On the signing Mac, use a clean checkout of the v7 commit to deploy and run:

@@ -1067,6 +1067,29 @@ class QualificationTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("aiohttp"), "install the serving extra")
 class StartupTests(unittest.IsolatedAsyncioTestCase):
+    def test_agent_upgrade_and_gateway_cutover(self):
+        from mycelium.agent_clients import check_clients
+        from mycelium.serving import main
+
+        with tempfile.TemporaryDirectory() as root:
+            inventory = Path(root, "clients.json")
+            clients = [str(Path(root, name)) for name in ("first", "second")]
+            inventory.write_text(json.dumps(clients))
+            with patch("subprocess.run", return_value=Mock(stdout=b"model-status-v1\n")) as run:
+                check_clients(inventory, "a" * 40)
+                self.assertEqual([(call.args[0][0], call.args[0][3]) for call in run.call_args_list],
+                                 [(path, module) for path in clients for module in ("pip", "mycelium.agent")])
+            argv = ["gateway", "--agent-clients", str(inventory), "--model", "demo", "--job", "job",
+                    "--origin", "https://example.invalid", "--cert", "cert", "--key", "key", "--token-file", "token"]
+            with patch.object(sys, "argv", argv), patch("sys.stderr") as stderr, patch("ssl.SSLContext") as tls:
+                with patch("subprocess.run", side_effect=[Mock(stdout=b"model-status-v1"), Mock(stdout=b"old")]):
+                    with self.assertRaises(SystemExit):
+                        main()
+                self.assertIn("agent client 2", str(stderr.write.call_args_list))
+                tls.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "agent client 1"):
+                check_clients(inventory)
+
     def replica(self):
         from mycelium.serving import Replica
 
@@ -1084,7 +1107,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         client.get.side_effect = lambda job: dict(id=job, state="running", attempt=1, memory_attempts=[attempt])
         return client
 
-    def test_permanent_journal_migrates_to_a_cold_ceiling(self):
+    def test_permanent_journal_migrates_to_on_demand(self):
         from mycelium.serving import PoolState
 
         client = self.one_worker()
@@ -1095,13 +1118,13 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             state.persistent = True
             state.save()
             legacy = json.loads(path.read_bytes())
-            del legacy["ceiling"]
+            del legacy["on_demand"]
             path.write_text(json.dumps(legacy))
             upgraded = PoolState(path, client, "fixture")
             upgraded.recover(client)
             client.cancel_submission.assert_called_once_with("fixture", "old")
             restored = PoolState(path, client, "fixture")
-            self.assertEqual((restored.ceiling, restored.keys), (2, {}))
+            self.assertEqual(restored.keys, {})
             client.submit.assert_not_called()
 
     async def test_shutdown_finishes_stream_before_closing_persistent_relay(self):
@@ -1206,7 +1229,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(rows[0][5:]), expected)
         self.assertEqual(rows[1:], [b"\n", b"data: [DONE]\n", b"\n"])
 
-    async def test_unmeasured_growth_uses_busy_engine(self):
+    async def test_busy_engine_serves_without_new_admission(self):
         from aiohttp import web
         from aiohttp.test_utils import TestClient, TestServer
         from mycelium.deployments import Deployments
@@ -1218,7 +1241,6 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             args = SimpleNamespace(state_file=Path(tmp, "state"), model="demo", deploy_context=4096)
             state = PoolState(args.state_file, client, "fixture")
             state.keys = {"old": ["engine"]}
-            state.ceiling = 2
             job = dict(project="fixture", targets=[dict(platform="metal")], needs=dict(memory_gb=2),
                        model_snapshots={"chat": dict(repo="test/model", revision="r")})
             pool = Gateway(client, job, "demo", "caller", state, 1)
@@ -1230,7 +1252,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 reply = await http.post("/v1/chat/completions", json={"model": "demo"},
                                         headers={"Authorization": "Bearer caller"})
                 self.assertEqual(reply.status, 200)
-                client.get.assert_called_once_with("engine")
+                client.get.assert_not_called()
                 client.submit.assert_not_called()
                 replica.answer.assert_awaited_once()
 
@@ -1439,7 +1461,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                     client.submit.assert_called_once()
 
     async def test_cold_admission_uses_fitting_backend_and_queues_only_once(self):
-        from mycelium.client import APIError, ReplicaCapacityError
+        from mycelium.client import APIError, ModelNotLoadedError
         from mycelium.deployments import Deployment
         from mycelium.serving import Gateway, PoolState, request_capacity
         from mycelium.gguf import TARGETS
@@ -1454,7 +1476,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             wide = pool("cuda", TARGETS[1], 10)
             narrow = pool("metal", TARGETS[0], 1)
             group = Deployment(272000, [wide, narrow])
-            refused = ReplicaCapacityError(APIError(409, '{"code":"replica_capacity"}'), 0, "occupied")
+            refused = ModelNotLoadedError(APIError(409, '{"code":"model_not_loaded"}'), "occupied")
             client.submit.side_effect = [refused, refused, {"fan_out": {"children": ["other"]}}]
             await request_capacity(group.pools, group.reserve)
             await request_capacity(group.pools, group.reserve)
@@ -1641,7 +1663,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             {"fan_out": {"children": ["first", "second"]}},
             APIError(400, '{"code":"no_qualified_target"}'),
             {"fan_out": {"children": ["failed", "cancelled"]}},
-            {"fan_out": {"children": ["larger-1", "larger-2"]}},
+            {"fan_out": {"children": ["larger-1"]}},
         ]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1697,7 +1719,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 new = client.submit.call_args.args[0]
                 self.assertEqual(new["needs"]["memory_gb"], 12)
                 self.assertTrue(client.submit.call_args.kwargs["queue_replicas"])
-                self.assertEqual(saved.keys, {old: None, new["submission_key"]: ["larger-1", "larger-2"]})
+                self.assertEqual(saved.keys, {old: None, new["submission_key"]: ["larger-1"]})
                 raise TimeoutError()
 
             client.cancel_submission.side_effect = interrupted
@@ -1715,21 +1737,20 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             replacement.submit_set = stage
             async with TestClient(TestServer(replacement.app())) as http:
                 await asyncio.wait_for(submitted.wait(), 2)
-                replacement.connected["larger-1"] = live()
-                replacement.changed.set()
+                self.assertEqual(client.submit.call_args.kwargs["replicas"], 1)
                 response = await http.post("/v1/chat/completions", headers=headers, json={"model": "demo"})
                 self.assertEqual(response.status, 200)
                 self.assertEqual(replacement.published, {"first", "second"})
                 self.assertEqual(client.cancel_submission.call_count, 1)
-                replacement.connected["larger-2"] = live()
+                replacement.connected["larger-1"] = live()
                 replacement.changed.set()
                 await asyncio.wait_for(replacement.replacement_task, 2)
-                self.assertEqual(replacement.published, {"larger-1", "larger-2"})
+                self.assertEqual(replacement.published, {"larger-1"})
                 self.assertEqual(replacement.slots, 4)
                 self.assertIn(old, replacement.releasing)
             client.cancel_submission.side_effect = None
             restored = await restore(client, args, "caller")
-            self.assertEqual(restored.published, {"larger-1", "larger-2"})
+            self.assertEqual(restored.published, {"larger-1"})
             self.assertEqual(client.submit.call_count, 4)
             client.cancel_submission.assert_called_with("fixture", old)
             await restored.release()
@@ -1766,7 +1787,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 client.submit.assert_not_called()
                 client.cancel_submission.assert_not_called()
 
-    async def test_resize_replaces_only_terminal_children(self):
+    async def test_legacy_ceiling_keeps_active_engine_without_growth(self):
         from mycelium.serving import Gateway, PoolState
 
         client = Mock(url="test")
@@ -1774,18 +1795,26 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             state = PoolState(Path(tmp, "pool.json"), client, "fixture")
             state.keys = {"old": ["gone", "reloading"]}
+            state.save()
+            legacy = json.loads(state.path.read_bytes())
+            del legacy["on_demand"]
+            legacy["ceiling"] = 2
+            state.path.write_text(json.dumps(legacy))
+            state = PoolState(state.path, client, "fixture")
+            state.recover(client)
+            client.cancel_submission.assert_not_called()
             gateway = Gateway(client, {"project": "fixture"}, "demo", "caller", state, 1)
             from mycelium.serving import request_capacity
-            state.ceiling = 2
             await request_capacity([gateway], None)
             client.submit.assert_not_called()
             self.assertEqual(PoolState(state.path, client, "fixture").keys, {"old": ["reloading"]})
             gateway.connected["reloading"] = self.replica()
             gateway.connected["reloading"].pending[0] = True
-            client.submit.return_value = {"fan_out": {"children": ["new"]}}
             await request_capacity([gateway], None)
-            self.assertEqual(gateway.published, {"reloading", "new"})
-            self.assertEqual(gateway.requested, 2)
+            client.submit.assert_not_called()
+            self.assertEqual(gateway.published, {"reloading"})
+            self.assertNotIn("ceiling", json.loads(state.path.read_bytes()))
+            self.assertEqual(PoolState(state.path, client, "fixture").keys, {"old": ["reloading"]})
 
     async def test_restart_fences_submit_with_no_reply(self):
         from mycelium.serving import Gateway, PoolState
@@ -1911,6 +1940,7 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gateway.requested, 0)
         cold_status, cold = await chat("cold start")
         self.assertEqual((cold_status, cold["error"]["code"]), (503, "not_ready"))
+        self.assertNotIn("available", cold["error"])
         await asyncio.wait_for(gateway.ready(), timeout=30)
         self.assertEqual((await chat("cold start"))[0], 200)
         self.assertEqual(gateway.requested, 1)
@@ -1995,9 +2025,8 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
         await gateway.release()
         self.assertEqual(gateway.live(), {})
 
-    async def test_resize(self):
-        # Keep both engines across a clean gateway restart. An older queued
-        # exclusive job must never be granted either opening during resize.
+    async def test_replace_legacy_engines(self):
+        # Preserve both legacy engines until a replacement is ready.
         gateway, runner = await self.launch()
         self.assertEqual(gateway.requested, 0)
         await gateway.reserve(2, gateway.job)
@@ -2018,25 +2047,22 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.chat("old engines"))[0], 200)
         await runner.cleanup()
 
-        # This size fits beside each existing engine. Both new relays
-        # must be ready before either original can be released.
+        waiting = await asyncio.to_thread(self.client.get, batch["id"])
+        self.assertEqual(waiting["state"], "queued")
+        self.assertFalse(waiting.get("attempt"))
+        # One replacement fits beside the existing engines. Once ready,
+        # it frees the other worker for the waiting experiment.
         self.spec["needs"]["memory_gb"] = 1.5
         self.args.startup_timeout = 30
         self.args.job.write_text(json.dumps(self.spec))
         gateway, runner = await self.launch()
         await asyncio.wait_for(gateway.ready(), timeout=45)
-        self.assertEqual(len(gateway.live()), 2)
-        self.assertTrue(original.isdisjoint(gateway.live()))
-        self.assertEqual((await self.chat("resized"))[0], 200)
-        waiting = await asyncio.to_thread(self.client.get, batch["id"])
-        self.assertEqual(waiting["state"], "queued")
-        self.assertFalse(waiting.get("attempt"))
-        await gateway.reserve(1, gateway.job)
         self.assertEqual(len(gateway.live()), 1)
-        self.assertEqual((await self.chat("shrunk"))[0], 200)
+        self.assertTrue(original.isdisjoint(gateway.live()))
+        self.assertEqual((await self.chat("replaced"))[0], 200)
+        self.assertEqual((await asyncio.to_thread(self.client.wait, batch["id"], timeout=30))["state"], "succeeded")
         await gateway.release()
         self.assertEqual(gateway.live(), {})
-        self.assertEqual((await asyncio.to_thread(self.client.wait, batch["id"], timeout=30))["state"], "succeeded")
 
 
 if __name__ == "__main__":

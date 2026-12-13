@@ -176,12 +176,11 @@ class APIError(RuntimeError):
         super().__init__(message)
 
 
-class ReplicaCapacityError(APIError):
-    """Immediate replica admission refused the whole set."""
+class ModelNotLoadedError(APIError):
+    """The model could not load immediately."""
 
-    def __init__(self, error: APIError, available: int, reason: str):
+    def __init__(self, error: APIError, reason: str):
         super().__init__(error.status, error.body, error.retry_after)
-        self.available = available
         self.reason = reason
 
 
@@ -765,11 +764,11 @@ class Client:
                 try:
                     return self._call("POST", _REPLICA_SUBMIT_PATH, spec, timeout=remaining, retry=False)
                 except APIError as error:
-                    if error.status == 409 and error.code == "replica_capacity":
+                    if error.status == 409 and error.code == "model_not_loaded":
                         body = json.loads(error.body)
-                        available, reason = body.get("available"), body.get("error")
-                        if type(available) is int and available >= 0 and isinstance(reason, str):
-                            raise ReplicaCapacityError(error, available, reason) from error
+                        reason = body.get("error")
+                        if isinstance(reason, str):
+                            raise ModelNotLoadedError(error, reason) from error
                     raise
             if notify is not None:
                 return self._call("POST", _NOTIFY_SUBMIT_PATH, spec, timeout=remaining, retry=False,

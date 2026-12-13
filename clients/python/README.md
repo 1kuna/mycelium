@@ -10,12 +10,16 @@ python -m pip install 'mycelium-client[yaml] @ git+https://github.com/OWNER/myce
 For an authenticated OpenAI-compatible endpoint, install
 `'./clients/python[serving]'` and follow the [chat gateway guide](../../docs/services.md#chat-gateway).
 Run the serving tests from the repository root with Go, the serving and qualification extras and
-`myce` from this revision on your PATH.
+`myce` from this revision on your PATH. Set `TEST_PYTHON` to the absolute
+interpreter path in the test environment. On macOS run from an unactivated
+shell. Activating a uv environment or using `uv run` can put uv's Python
+first on the worker PATH, where the sandbox blocks loading libpython before
+the launcher reaches readiness.
 
 ```sh
 export PYTHONPATH=clients/python/src:clients/python/tests
-MYCE_TEST_SERVING=1 MYCE_TEST_CLI=myce python -m unittest test_serving.QualificationTests test_serving.StartupTests
-myce dev --workers 2 -- env MYCE_TEST_SERVING=1 python -m unittest test_serving.ServingTests
+MYCE_TEST_SERVING=1 MYCE_TEST_CLI=myce "$TEST_PYTHON" -m unittest test_serving.QualificationTests test_serving.StartupTests
+myce dev --workers 2 -- env MYCE_TEST_SERVING=1 "$TEST_PYTHON" -m unittest test_serving.ServingTests
 ```
 
 ## Measure a serving candidate

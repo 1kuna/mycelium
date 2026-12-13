@@ -562,7 +562,6 @@ type Alert struct {
 // private causes never reach it.
 type APIError struct {
 	LogOffset  *int64        `json:"log_offset,omitempty"`
-	Available  *int          `json:"available,omitempty"` // immediate replica capacity on refusal
 	Status     int           `json:"-"`
 	Code       string        `json:"code"`
 	Message    string        `json:"error"`

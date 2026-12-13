@@ -2,7 +2,6 @@ package core
 
 import (
 	"cmp"
-	"fmt"
 	"strings"
 	"time"
 
@@ -22,24 +21,19 @@ func validateReplicas(s contract.Spec, preflight error) error {
 		return preflight
 	}
 	if s.Class != "interactive" || !s.Preemptible || s.SubmissionKey == "" || s.FanOut == nil || s.After != nil {
-		return apiErr(400, "job_spec_invalid", "replicas require a keyed, preemptible interactive fan-out without dependencies")
+		return apiErr(400, "job_spec_invalid", "model jobs require a keyed, preemptible interactive fan-out without dependencies")
 	}
 	for _, p := range s.FanOut.Pieces {
 		if len(p.Args) != 0 {
-			return apiErr(400, "job_spec_invalid", "replicas must use the same command")
+			return apiErr(400, "job_spec_invalid", "model jobs must use the same command")
 		}
 	}
 	for name := range s.Files {
 		if strings.HasPrefix(name, piecePrefix) {
-			return apiErr(400, "job_spec_invalid", "replicas must use the same inputs")
+			return apiErr(400, "job_spec_invalid", "model jobs must use the same inputs")
 		}
 	}
 	return nil
-}
-
-func noRoom(available int, why string) error {
-	return &contract.APIError{Status: 409, Code: "replica_capacity", Available: &available,
-		Message: fmt.Sprintf("can start %d replicas now: %s", available, why)}
 }
 
 // grantReplicas runs normal placement with the proposed children in the
@@ -62,16 +56,9 @@ func (q *Queue) grantReplicas(w *txn, jobs []*store.Job, variants []contract.Var
 		fillEstimates(&s, q.estimator)
 	}
 	p := q.cfg.Planner.Plan(s)
-	available := 0
 	for order, st := range p.Starts {
 		if child := w.jobs[st.Job]; child != nil && child.Parent == parent.ID {
 			w.grant(st, order, child, variants[st.Variant])
-			available++
-		}
-	}
-	for _, child := range jobs[1:] {
-		if p.Reasons[child.ID].Code == contract.ReasonReleasing {
-			available++
 		}
 	}
 	for _, child := range jobs[1:] {
@@ -89,7 +76,7 @@ func (q *Queue) grantReplicas(w *txn, jobs []*store.Job, variants []contract.Var
 					}
 				}
 			}
-			return noRoom(available, why)
+			return apiErr(409, "model_not_loaded", "model not loaded, retry later: "+why)
 		}
 	}
 	for _, sp := range p.Stops {

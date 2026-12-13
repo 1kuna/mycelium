@@ -210,8 +210,8 @@ func TestReplicaAdmission(t *testing.T) {
 	f.step()
 	status, body := f.call("POST", path, s)
 	var refusal contract.APIError
-	if status != 409 || json.Unmarshal(body, &refusal) != nil || refusal.Code != "replica_capacity" ||
-		refusal.Available == nil || *refusal.Available != 1 || !strings.Contains(refusal.Message, "production") {
+	if status != 409 || json.Unmarshal(body, &refusal) != nil || refusal.Code != "model_not_loaded" ||
+		strings.Contains(string(body), `"available":`) || strings.Contains(string(body), "replicas") || !strings.Contains(refusal.Message, "production") {
 		t.Fatalf("capacity response %d %s", status, body)
 	}
 	view, err := f.node.Queue.View(f.ctx)
@@ -347,7 +347,8 @@ func TestReplicaRefusalDiscardsStop(t *testing.T) {
 	s := replicaSpec("pool")
 	status, body := f.call("POST", "/api/jobs/replicas", s)
 	var refusal contract.APIError
-	if status != 409 || json.Unmarshal(body, &refusal) != nil || refusal.Available == nil || *refusal.Available != 1 {
+	if status != 409 || json.Unmarshal(body, &refusal) != nil || refusal.Code != "model_not_loaded" ||
+		strings.Contains(string(body), `"available":`) || strings.Contains(string(body), "replicas") {
 		t.Fatalf("capacity response %d %s", status, body)
 	}
 	f.step()
@@ -371,7 +372,8 @@ func TestReplicaAdmissionReclaimsResumableWork(t *testing.T) {
 	s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: "third"})
 	status, body := f.call("POST", path, s)
 	var refusal contract.APIError
-	if status != 409 || json.Unmarshal(body, &refusal) != nil || refusal.Available == nil || *refusal.Available != 2 {
+	if status != 409 || json.Unmarshal(body, &refusal) != nil || refusal.Code != "model_not_loaded" ||
+		strings.Contains(string(body), `"available":`) || strings.Contains(string(body), "replicas") {
 		t.Fatalf("capacity response %d %s", status, body)
 	}
 	f.step()
@@ -437,7 +439,7 @@ func TestReplicaAdmissionConcurrent(t *testing.T) {
 			continue
 		}
 		var refusal *contract.APIError
-		if !errors.As(err, &refusal) || refusal.Code != "replica_capacity" || refusal.Available == nil || *refusal.Available != 0 {
+		if !errors.As(err, &refusal) || refusal.Code != "model_not_loaded" {
 			t.Errorf("unexpected admission refusal: %v", err)
 		}
 	}
