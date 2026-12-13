@@ -207,10 +207,11 @@ Use `myce status --json` to see the personal machine's state.
 on Windows 11 with WSL2 and the GPU driver already available. The installer
 upgrades earlier Windows MSI releases and removes the retired r6 Host Bridge
 for the installing user. Open Mycelium from Start, paste a fresh code from
-`myce invite --app`, and click **Choose storage and join**. The picker opens on
-the fixed NTFS drive with the most available space. Confirm or choose a
-different folder there. Mycelium puts the worker data and its dedicated WSL2
-disk in that location. It joins **Off** and runs qualification checks. Click
+`myce invite --app`. The **Storage drive** list shows each fixed NTFS drive's
+capacity and available space. Mycelium suggests the drive with the most free
+space. Keep it or select another drive, then click **Join fleet**. Mycelium puts
+the worker data and its dedicated WSL2 disk on the chosen drive. It joins
+**Off** and runs qualification checks. Click
 **Turn On** to lend compute. Generate the code when the Windows user is ready
 to paste it and deliver it privately. Use `--queue HTTPS_JOINING_ORIGIN` if the
 Windows machine needs a different reachable HTTPS joining address.

@@ -11,7 +11,9 @@
         _Invite code from myce invite --app
       </Label>
       <PasswordBox x:Name="Invite" Margin="0,0,0,12" />
-      <Button x:Name="JoinButton" Content="_Choose storage and join" HorizontalAlignment="Left" Click="Join" />
+      <Label Target="{Binding ElementName=StorageDrive}" Padding="0,0,0,6">_Storage drive</Label>
+      <ComboBox x:Name="StorageDrive" DisplayMemberPath="Label" Margin="0,0,0,12" />
+      <Button x:Name="JoinButton" Content="_Join fleet" HorizontalAlignment="Left" Click="Join" />
     </StackPanel>
     <StackPanel x:Name="Controls" Visibility="Collapsed">
       <TextBlock x:Name="Storage" TextWrapping="Wrap" Margin="0,0,0,12" />

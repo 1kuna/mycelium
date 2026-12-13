@@ -116,4 +116,4 @@ Fetch within 72 hours with `myce result JOB_ID --out DIR`. Mycelium verifies siz
 
 Keep the fleet credential private. Before reinstalling a worker, run `myce leave` and wait for its job trees to exit. Use release approval for upgrades while jobs run. [Join, leave and upgrade](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#install-and-upgrade)
 
-On Windows, install the x64 MSI with WSL2 available, then open Mycelium from Start and paste a fresh code from `myce invite --app`. Click **Choose storage and join** to confirm a folder on the suggested NTFS drive. Enrollment starts **Off**. Click **Turn On** to take work. [Personal worker setup](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#4-add-each-other-machine)
+On Windows, install the x64 MSI with WSL2 available, then open Mycelium from Start and paste a fresh code from `myce invite --app`. Keep the suggested **Storage drive** or select another, then click **Join fleet**. Enrollment starts **Off**. Click **Turn On** to take work. [Personal worker setup](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#4-add-each-other-machine)
