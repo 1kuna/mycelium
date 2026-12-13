@@ -23,6 +23,10 @@ CREATE TABLE IF NOT EXISTS index_pages(
 CREATE TABLE IF NOT EXISTS directory(
  gen INTEGER NOT NULL, kind INTEGER NOT NULL, lo BLOB NOT NULL, page INTEGER NOT NULL,
  PRIMARY KEY(gen,kind,lo)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS directory_page ON directory(page);
+CREATE TRIGGER IF NOT EXISTS release_leaf AFTER DELETE ON directory
+ WHEN NOT EXISTS(SELECT 1 FROM directory WHERE page=old.page)
+ BEGIN DELETE FROM index_pages WHERE id=old.page; END;
 
 CREATE TABLE IF NOT EXISTS indexed(
  gen INTEGER PRIMARY KEY, payload INTEGER NOT NULL);
@@ -350,6 +354,10 @@ func (b *Batch) indexEdit(k Key, attr, object int64) error {
 	}
 	var delta int64
 	if err == nil && old.Key == k {
+		if previous == object && old.Attribute == attr {
+			// bind still records the logical effect. Both indexes are current.
+			return nil
+		}
 		if err := owners.replace(reverseKey(previous, k), true); err != nil {
 			return err
 		}

@@ -49,6 +49,13 @@ func TestIndexedGenerations(t *testing.T) {
 			t.Fatalf("step %d: %v", step, err)
 		}
 		if step == leafCapacity/2 {
+			// A single decision can rewrite the same leaf thousands of
+			// times before collection is possible.
+			var orphan bool
+			if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM index_pages p
+ WHERE NOT EXISTS(SELECT 1 FROM directory d WHERE d.page=p.id))`).Scan(&orphan); err != nil || orphan {
+				t.Fatal("unreferenced private leaf before collection", err)
+			}
 			if err := s.Close(); err != nil {
 				t.Fatal(err)
 			}
