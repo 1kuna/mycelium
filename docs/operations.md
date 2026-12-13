@@ -760,9 +760,14 @@ Obtain the completed file's SHA-256 from the recording operator separately
 from the private copy. On the candidate revision run
 `MYCE_REPLAY_INPUT=<file> MYCE_REPLAY_SHA256=<operator digest> go test -count=1 -v ./v7/internal/plantrace -run '^TestRecordedOpenings$'`.
 The comparison checks the handoff digest, baseline, candidate decisions
-and first offers. A changed start without a measured runtime or a missing
-charge makes the affected interval indeterminate. Report only aggregate
-results. Keep the capture and its digest private.
+and first legal deliveries on paired worker readings. It reports each
+protected head by ordinal with its two delivery times and lists delays
+to other work. An unchanged interval supplies no evidence. Require an
+earlier protected delivery, no later protected head, production or
+interactive delivery, and at least as many deliveries overall. A changed
+grant stays charged through the interval without a measured release.
+Missing evidence that changes the outcome leaves the interval indeterminate.
+Report only aggregate results. Keep the capture and its digest private.
 
 ## Check queue activation
 
