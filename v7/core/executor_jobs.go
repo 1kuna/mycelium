@@ -764,6 +764,15 @@ func (s *jobStep) see(ref contract.FileRef) error {
 		if err := checkFileFence(s.v, ref.SHA256); err != nil {
 			return err
 		}
+		if s.req.op == command.Complete || s.req.op == command.PublishCheckpoint {
+			token, err := reuseGeneration(s.v, ref.SHA256)
+			if err != nil {
+				return err
+			}
+			if token > s.f.Generation {
+				return reupload("file")
+			}
+		}
 	}
 	var file store.File
 	ok, err := pagedRow(s.v, store.Files, ref.SHA256, &file)

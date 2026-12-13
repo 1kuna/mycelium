@@ -42,6 +42,11 @@ func TestMemberFailover(t *testing.T) {
 		must(t, l.Close())
 	}
 	e := newEnv(t)
+	job := spec()
+	job.Resumable = true
+	e.submit(job)
+	grant := e.start("publisher", "session")
+	e.blobs.add(ref(1), ref(2))
 	must(t, e.q.Close())
 	source, err := store.Open(e.cfg.DB, contract.SystemClock{})
 	must(t, err)
@@ -82,7 +87,7 @@ func TestMemberFailover(t *testing.T) {
 				cfg.Peers = append(cfg.Peers, shared.Peer{Member: uint64(j + 1), Certificate: other.Leaf, Listen: addresses[i][j], Address: addresses[j][i]})
 			}
 		}
-		m, err := OpenMember(ctx, cfg, data, t.TempDir(), api.Alerts, install.OrderedSetting)
+		m, err := OpenMember(ctx, cfg, data, t.TempDir(), e.blobs, api.Alerts, install.OrderedSetting)
 		must(t, err)
 		t.Cleanup(func() {
 			if err := m.Close(); err != nil {
@@ -105,6 +110,7 @@ func TestMemberFailover(t *testing.T) {
 		}()
 	}
 	var previous uint64
+	completion := contract.AttemptResult{Ref: grant, Machine: "publisher", Session: "session", Success: true, Released: true}
 	for round := uint64(1); round <= 2; round++ {
 		var leader *Member
 		for leader == nil {
@@ -120,6 +126,21 @@ func TestMemberFailover(t *testing.T) {
 		term := leader.LeaderTerm()
 		if round == 1 {
 			must(t, leader.SetSetting(ctx, "change", []byte("true")))
+			must(t, leader.FileStored(ctx, ref(1)))
+			ack, err := leader.PublishCheckpoint(ctx, contract.CheckpointPublication{
+				Ref: grant, Machine: completion.Machine, Session: completion.Session, Marker: ref(2),
+				Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"state": ref(1)}},
+			})
+			must(t, err)
+			if !ack.Accepted || ack.Generation != 1 {
+				t.Fatalf("checkpoint acknowledgement %+v", ack)
+			}
+		}
+		must(t, leader.Complete(ctx, completion))
+		reused, err := leader.FileReused(ctx, ref(1))
+		must(t, err)
+		if !reused {
+			t.Fatal("lost indexed file")
 		}
 		value, err := leader.Setting(ctx, "change")
 		must(t, err)

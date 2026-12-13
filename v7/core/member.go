@@ -21,13 +21,14 @@ import (
 type Member struct {
 	*shared.Member
 	exec    *executor
+	blobs   contract.Blobs
 	clock   contract.Clock
 	cluster string
 	mu      sync.Mutex
 	opened  readiness
 }
 
-func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store, scratch string, alerts func(contract.View) []contract.Alert, install orderedInstaller) (*Member, error) {
+func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store, scratch string, blobs contract.Blobs, alerts func(contract.View) []contract.Alert, install orderedInstaller) (*Member, error) {
 	if data == nil || alerts == nil || install == nil {
 		return nil, shared.ErrInvalidBootstrap
 	}
@@ -39,7 +40,7 @@ func OpenMember(ctx context.Context, cfg shared.MemberConfig, data *paged.Store,
 	if err != nil {
 		return nil, err
 	}
-	return &Member{Member: owner, exec: e, clock: cfg.Clock, cluster: cfg.Cluster}, nil
+	return &Member{Member: owner, blobs: blobs, exec: e, clock: cfg.Clock, cluster: cfg.Cluster}, nil
 }
 
 func (m *Member) read(ctx context.Context, fn func(*paged.View) error) error {
@@ -94,10 +95,15 @@ func (m *Member) request(ctx context.Context, req command.Request, body any, arr
 	if err != nil {
 		return err
 	}
+	generation, err := m.verify(ctx, req.Op, body)
+	if err != nil {
+		return err
+	}
 	facts, err := m.choices(term, arrival)
 	if err != nil {
 		return err
 	}
+	facts.Generation = generation
 	src := io.NewSectionReader(bytes.NewReader(buf.Bytes()), 0, int64(buf.Len()))
 	candidate, root, err := m.Decide(ctx, term, in, src, facts, background, nil)
 	if err != nil || project == nil {
@@ -277,4 +283,114 @@ func (m *Member) Parity(ctx context.Context) ([]contract.ParityApproval, error) 
 		})
 	})
 	return out, err
+}
+
+var _ contract.WorkerAPI = (*Member)(nil)
+
+var errFileAbsent = errors.New("file absent")
+
+// Capture retention state before touching the blob store. The serialized
+// writer checks the token again when it names each verified object.
+func (m *Member) verify(ctx context.Context, op command.Op, body any) (uint64, error) {
+	var files contract.FileManifest
+	var field string
+	switch op {
+	case command.Complete:
+		files, field = resultFiles(body.(contract.AttemptResult)), "outputs"
+	case command.PublishCheckpoint:
+		files, field = checkpointFiles(body.(contract.CheckpointPublication)), "checkpoint"
+	case command.FileReused:
+		ref := body.(contract.FileRef)
+		var token uint64
+		err := m.read(ctx, func(v *paged.View) error {
+			var err error
+			token, err = reuseGeneration(v, ref.SHA256)
+			return err
+		})
+		if err != nil {
+			return 0, err
+		}
+		if m.blobs == nil {
+			return 0, errFileAbsent
+		}
+		found, err := m.blobs.Stat(ctx, ref)
+		if err == nil && !found {
+			return 0, errFileAbsent
+		}
+		return token, err
+	default:
+		return 0, nil
+	}
+	if len(files) == 0 {
+		return 0, nil
+	}
+	var seq uint64
+	if err := m.read(ctx, func(v *paged.View) error {
+		seq = v.Root().Sequence
+		// The executor still checks the semantic digest and attempt fence.
+		// An acknowledged retry can arrive after its files have expired.
+		switch r := body.(type) {
+		case contract.AttemptResult:
+			id := completePrefix + store.AttemptID(r.Ref)
+			prior, err := workerPrior(v, workerKey(workerReceipt, id), []byte(id), nil)
+			if err != nil {
+				return err
+			}
+			if prior.Sequence != 0 {
+				files = nil
+			}
+		case contract.CheckpointPublication:
+			j, err := loadControl(v, r.Ref.Job)
+			if errors.Is(err, paged.ErrMissing) {
+				return contract.ErrStale
+			}
+			if err != nil {
+				return err
+			}
+			if j.Checkpoint != nil && r.Checkpoint.Generation <= j.Checkpoint.Generation {
+				files = nil
+			}
+		}
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+	return seq, statAll(ctx, m.blobs, field, true, files)
+}
+
+func (m *Member) FileStored(ctx context.Context, ref contract.FileRef) error {
+	return m.request(ctx, command.Request{Op: command.FileStored}, ref, 0, false, nil)
+}
+
+func (m *Member) FileReused(ctx context.Context, ref contract.FileRef) (bool, error) {
+	err := m.request(ctx, command.Request{Op: command.FileReused}, ref, 0, false, nil)
+	if errors.Is(err, errFileAbsent) {
+		return false, nil
+	}
+	if errors.Is(err, command.ErrConflict) {
+		return false, reupload("file")
+	}
+	return err == nil, err
+}
+
+func publicationResult(dst any) func(*paged.View, decisionReceipt, *paged.Root) error {
+	return func(_ *paged.View, r decisionReceipt, _ *paged.Root) error {
+		if string(r.Result) == `"stale"` {
+			return contract.ErrStale
+		}
+		if dst == nil {
+			return nil
+		}
+		return json.Unmarshal(r.Result, dst)
+	}
+}
+
+func (m *Member) Complete(ctx context.Context, r contract.AttemptResult) error {
+	return m.request(ctx, command.Request{Op: command.Complete}, r, 0, false, publicationResult(nil))
+}
+
+func (m *Member) PublishCheckpoint(ctx context.Context, p contract.CheckpointPublication) (contract.CheckpointAck, error) {
+	var reply contract.CheckpointAck
+	err := m.request(ctx, command.Request{Op: command.PublishCheckpoint}, p, 0, false, publicationResult(&reply))
+	return reply, err
 }
