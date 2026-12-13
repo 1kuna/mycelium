@@ -24,16 +24,24 @@ the first choice, other room and all higher tiers. This changes admission
 across weights and stages and needs maintainer approval. Strict priority
 under endless higher-tier demand has no finite bound.
 
-Use the existing route choice to bind one ready, feasible head to one
-machine and device set. Persist the turn before offering more work or
-requesting a release. Keep it through replans, restart and failed delivery.
-Convert the claim to a grant atomically, retaining order until confirmed
-start. On refusal wait for exact release before retry. Drop on cancellation,
-pause or lost eligibility. Rebind on route invalidation or earlier actual
-placement elsewhere, atomically. Dependencies, incompatible jobs and
-unready builds cannot hold room. A timed ordered loan (#3238) can supply
-the same claim before a lender drains, with queue-clock expiry and automatic
-lender resumption. No second placement path.
+Persist seniority separately from capacity. Before offering work, use
+ordinary route choice to claim one machine and device set only if the
+head fits now or a sufficient set of holders has enforceable release
+deadlines. Persist the latest required confirmation deadline on the queue clock.
+Replans, restarts and unrelated completions cannot extend it.
+
+Check ordinary holders and authorized borrowers against their respective
+deadlines. If the proof fails or a required confirmation is late, atomically
+rebind to another proven opening or remove the claim and its fence.
+Keep the waiter's place. Admit smaller work immediately. Reconsider before
+each grant, but require actual release, a new enforceable commitment or
+a newly fitting route to rearm. A fresh forecast cannot renew a missed
+deadline. An indefinite holder therefore ties up only its own resources.
+
+Convert claim to grant atomically. Retain seniority through failed delivery
+and wait for exact release before retry. Drop the turn on confirmed start,
+cancellation, pause or lost eligibility. Dependencies, incompatible jobs
+and unready builds cannot hold room.
 
 ## Charge each resource once
 
@@ -53,49 +61,63 @@ and materialized bytes in one sample. Keep archive and extraction entries
 through cleanup, crediting downloaded bytes even during extraction.
 Retain withdrawn work until settled. If no route fits, request reclamation
 on every eligible short volume with reclaimable bytes. Credit only fresh
-readings. Report the binding deficit and owner.
+readings. For unknown sizes, update the commitment at manifest discovery
+and defer the write if it would breach the floor.
+Measure growth from a pre-start baseline. On overrun record the event,
+request reclamation and block fresh admissions on that volume until
+headroom recovers. Let running work continue. Keep the signed recovery
+update path available below the floor with signature and integrity checks.
 
 Choose devices and victims with ordinary placement first. Test the complete
 proposal against the claim before emitting any stop. Defer a conflict,
 never redirect or add victims. Higher tiers can supersede the turn through
-normal placement. Charge disjoint work immediately. Allow overlap only
-with an enforceable release by the opening, including setup, execution,
-save, cleanup and reporting, or a permitted bounded yield. Schedule yield
-that far ahead. Forecasts alone give no guarantee. For unknown openings
-allow only disjoint work or borrowers that can yield within one bounded
-release window on demand. Recheck stop guards before lending. Disk left
-behind stays charged.
+normal placement. Charge disjoint work immediately.
 
-## Release and bound
+## Backfill and release
 
-When an idle model's memory would close the deficit, install the turn
-first. Have the gateway atomically verify idle and gate new requests
-before voluntary drain, suppress warm reload until handoff or expiry,
-and wait for confirmed release. A request that wins the race keeps its
-service. Active interactive work retains normal preemption rules and full
-stop grace. Pressure can release idle memory before the idle timer.
+Allow overlap only if every borrowed resource can return within a fixed
+window R on demand, including cleanup and reporting. Count setup, execution
+and save for a bounded finish. For yield, require stop authority throughout
+the loan under every permitted rank change and stop guard. Reject a loan
+that depends on `plan.cause` continuing to rank the head above the borrower.
+A wall limit alone cannot bound setup or cleanup. Disk left behind stays
+charged. Start recalls R before a known opening or immediately on an early
+opening. A missed recall bound triggers the same claim release rule.
 
-Let T be when ordinary blockers have released enough for the protected
-head, ignoring only its authorized borrowers. With fresh healthy reports
-at most H apart, issue any remaining recalls by T + H. If R bounds parallel
-recall through confirmed cleanup, grant by T + 2H + R and confirm start
-within another bounded launch/report window L. With no borrowers grant
-on the first fresh check-in. Enforce these budgets or report the missing
-bound, blocker and next check. A stale worker, failed launch, higher-tier
-interruption or unbounded external holder precludes a start promise.
-Never infer release from a timeout.
+Timed loans (#3238) record ordered seniority before lender drain and claim
+capacity under the same proof rule. Expiry on the queue clock removes
+unused claims and resumes the lender
+even if nobody started. Idle serving depends on the gateway cooldown work
+under #3249 for atomic idle-only conditional drain and reload suppression.
+Count a voluntary drain only once accepted with a release bound. Active
+interactive work retains ordinary preemption rules and full stop grace.
+
+Let T be when ordinary holders have freed enough for the protected head,
+ignoring authorized borrowers. With healthy reports at most H apart, issue
+remaining recalls by T + H, grant by T + 2H + R and confirm start within
+another bounded launch/report window L. With no borrowers grant on the
+first fresh check-in. This assumes continued eligibility, successful launch
+and no higher-tier interruption. Report any missing bound, blocker and
+next check. Only confirmed release frees actual commitments.
 
 ## Proof and rollout
 
-1. First ship ledger accounting and delivery checks. Replay #3240 with
-   partial downloads, concurrent extraction, warm reuse, competing grants,
-   a reclaimable peer and all five #3032 cases. Verify the floor after
-   each transition, including restart and withdrawal.
-2. With a fake clock replay staggered RAM and core releases, continuous
-   small arrivals and changing weights. Assert bounded turns for both large
-   jobs, surplus utilization, early release, unknown duration, guarded
-   borrowers, retry, restart, cancellation and loan expiry. Compare exact
-   victim IDs and counts on #3239's two-card cases. Reject scratch theft.
-3. Race idle drain with a request, reload and production arrival. Assert
-   grace, exact release and no double grant. Gate rollout on the MY-71
-   replay for rank under the approved rule, safety and utilization.
+1. **Ledger and delivery.** Replay #3240 and all five #3032 cases. Check
+   partial downloads, extraction, warm reuse, competing grants, withdrawal,
+   reclamation on every short peer, manifest growth, overruns and valid
+   versus corrupt recovery updates below the floor.
+2. **Protected turns with disjoint work.** Stagger core and RAM releases
+   under continuous arrivals. Verify both large starts, restart, retry,
+   cancellation, scratch safety and identical #3239 victim IDs and counts.
+   Keep a permanent holder on the only route. Miss its promised release,
+   restart and cycle smaller jobs. Assert no idle claim or recurring fence,
+   preserved seniority and first eligible grant after actual release.
+3. **Enforceable backfill.** Reverse project weights during a bounded
+   finish and verify timely release without a rank stop. Reject the same
+   overlap when only mutable rank allows recall. Exercise guarded jobs,
+   early openings and missed cleanup deadlines with a fake clock.
+4. **Timed loans.** Verify ordered starts, restart, expiry without a start
+   and automatic lender return. With the cooldown dependency, race drain
+   against a request, reload and production. Assert grace and exact release.
+
+Gate rollout on the MY-71 replay for approved rank, safety and utilization.
