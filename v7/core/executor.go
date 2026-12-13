@@ -24,6 +24,20 @@ type executor struct {
 	scratch  string
 	planning sync.Mutex
 	versions map[uint16]program
+	alerts   func(contract.View) []contract.Alert
+	install  orderedInstaller
+}
+
+type orderedInstaller func(command.Op, []byte, command.Facts, func(string, any) (bool, error)) (string, any, json.RawMessage, error)
+
+func newCommandExecutor(data *paged.Store, scratch string, alerts func(contract.View) []contract.Alert, install orderedInstaller) *executor {
+	return &executor{data: data, scratch: scratch, alerts: alerts, install: install, versions: map[uint16]program{
+		1:                       {decode: decodeAdminV1, apply: (*adminCommand).apply},
+		command.WorkerExecutor:  {apply: (*adminCommand).apply},
+		command.PlanExecutor:    {apply: (*adminCommand).apply},
+		command.WriterExecutor:  {apply: (*adminCommand).apply},
+		command.OpeningExecutor: {apply: (*adminCommand).apply},
+	}}
 }
 
 type program struct {
@@ -138,6 +152,13 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 			if v.Root() != base {
 				return paged.ErrBase
 			}
+			state, err := readEpochState(v)
+			if err != nil {
+				return err
+			}
+			if in.Epoch <= state.Retired {
+				return command.ErrEpoch
+			}
 			var epoch command.Epoch
 			if err := readJSON(v, paged.Key{Space: paged.Fence, Owner: in.Epoch}, &epoch); err != nil {
 				if errors.Is(err, paged.ErrMissing) {
@@ -148,7 +169,7 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 			if epoch.Number != in.Epoch || epoch.RetryThrough < f.Clock {
 				return command.ErrEpoch
 			}
-			if err := readJSON(v, key, &prior); err != nil && !errors.Is(err, paged.ErrMissing) {
+			if err := readWorkerJSON(v, key, &prior); err != nil && !errors.Is(err, paged.ErrMissing) {
 				return err
 			}
 			return nil
@@ -192,13 +213,38 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	if replay && f.Semantic != a.semantic {
 		return nil, nil, command.ErrIntegrity
 	}
-	if a.workerCommand() {
+	if remainingWriter(a.op) && f.Executor < command.WriterExecutor {
+		return nil, nil, command.ErrFormat
+	}
+	switch a.op {
+	case command.SetRelease, command.Invite, command.Redeem, command.ReconcileRelease:
+		if e.install == nil {
+			return nil, nil, command.ErrFormat
+		}
+		if err := e.data.ReadControl(ctx, func(v *paged.View) error {
+			if v.Root() != base {
+				return paged.ErrBase
+			}
+			a.key, a.value, a.result, err = e.install(a.op, a.value.(json.RawMessage), f, func(key string, dst any) (bool, error) {
+				return pagedRow(v, store.Settings, key, dst)
+			})
+			return err
+		}); err != nil {
+			return nil, nil, err
+		}
+	}
+	if a.op == command.Prune {
+		if err := a.preparePrune(ctx, e, base); err != nil {
+			return nil, nil, err
+		}
+	}
+	if a.workerCommand() && a.op != command.Tick {
 		err := e.data.Ingress(func() error { return a.bindCustody(ctx, e.data, base, f) })
 		if err != nil {
 			return nil, nil, err
 		}
 	}
-	if in.Op == command.Plan || in.Op == command.Replicas {
+	if in.Op == command.Tick || in.Op == command.Plan || in.Op == command.Replicas || in.Op == command.CondemnFiles || in.Op == command.HealthPass {
 		if f.Executor < command.PlanExecutor {
 			return nil, nil, command.ErrFormat
 		}
@@ -212,11 +258,8 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	if !replay && choices != f {
 		return nil, nil, command.ErrFormat
 	}
-	h := sha256.New()
-	binary.Write(h, binary.BigEndian, in)
-	binary.Write(h, binary.BigEndian, choices)
 	next := paged.Position{Index: f.Index, Term: f.Term, Sequence: base.Sequence + 1}
-	binding := paged.Binding{Base: base, Next: next, Command: [32]byte(h.Sum(nil))}
+	binding := paged.Binding{Base: base, Next: next, Command: in.ExecutionID(choices)}
 	receipt := decisionReceipt{Receipt: command.Receipt{Canonicalizer: version, Semantic: a.semantic, Sequence: next.Sequence}, ID: id, Round: round}
 	keep = true
 	return &execution{owner: e, input: in, binding: binding, facts: f, request: a, receipt: receipt, key: key, replaying: replay}, nil, nil
@@ -327,6 +370,12 @@ func (x *execution) run(b *paged.Batch, c *paged.Cursor) (bool, error) {
 	x.receipt.Result = x.request.result
 	if x.receipt.Result == nil {
 		x.receipt.Result = json.RawMessage("null")
+	}
+	// Outcomes deduplicate against their obligation. Pruning is driven
+	// by the retirement watermark and must not create a new receipt.
+	switch x.input.Op {
+	case command.FinishFileSweep, command.HealthResult, command.PruneReceipts:
+		return true, nil
 	}
 	return true, putJSON(b, x.key, x.receipt)
 }

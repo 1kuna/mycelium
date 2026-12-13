@@ -1229,7 +1229,9 @@ func (w *worker) checkin() contract.Checkin {
 	}
 	var buildStaging map[string]uint64
 	if cache, ok := w.cfg.Envs.(interface{ IsolatedStaging() map[string]uint64 }); ok {
-		buildStaging = cache.IsolatedStaging()
+		if _, paged := cache.(stagingCache); !paged || w.cfg.Cluster == "" || w.cfg.PublishEvidence == nil {
+			buildStaging = cache.IsolatedStaging()
+		}
 	}
 	var unavailable []contract.AttemptRef
 	if runner, ok := w.cfg.Runner.(interface {

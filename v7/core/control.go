@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -295,16 +296,24 @@ func (q *Queue) grace(j *store.Job, machine string) time.Duration {
 func (q *Queue) Leave(ctx context.Context, machine string, now bool) (bool, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	return q.local().leave(machine, now)
+}
+
+func (q decision) leave(machine string, now bool) (bool, error) {
 	if q.machines[machine] == nil {
 		return false, apiErr(404, contract.CodeMachineUnknown, "machine is unknown")
 	}
 	if q.departed(machine) {
 		// Forget the inventory only. Any surviving reservation still
 		// belongs to this ID and needs exact release if it ever returns.
-		err := q.tx(func(w *txn) error {
+		err := q.change(func(w *txn) error {
 			w.reportFence = machine
 			q.endBuildWaits(w, &q.machines[machine].rec)
-			w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Delete(store.Machines, machine) })
+			if w.custody == nil {
+				w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Delete(store.Machines, machine) })
+			} else {
+				w.custody.forget = machine
+			}
 			w.kick = true
 			return nil
 		})
@@ -317,7 +326,7 @@ func (q *Queue) Leave(ctx context.Context, machine string, now bool) (bool, erro
 		return false, err
 	}
 	var waiting bool
-	err := q.tx(func(w *txn) error {
+	err := q.change(func(w *txn) error {
 		w.machine(machine).Leaving = true
 		waiting = q.stopMachine(w, machine, "", contract.StopLeave, now)
 		return nil
@@ -343,7 +352,8 @@ func (q *Queue) departed(machine string) bool {
 // returning worker must see the stop, and a move spends no loss or retry.
 func (q *Queue) stopMachine(w *txn, machine, device string, cause contract.StopCause, now bool) bool {
 	waiting := false
-	for id, a := range q.attempts {
+	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
+		a := q.attempts[id]
 		if a.Machine != machine || a.EndedAt != nil || a.Stop != nil {
 			continue
 		}
@@ -387,6 +397,10 @@ func (q *Queue) stop(w *txn, a *store.Attempt, cause contract.StopCause) {
 func (q *Queue) SetHostOff(ctx context.Context, r contract.HostOff) (contract.HostState, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	return q.local().setHostOff(r)
+}
+
+func (q decision) setHostOff(r contract.HostOff) (contract.HostState, error) {
 	if q.machines[r.Machine] == nil {
 		return contract.HostState{}, apiErr(404, "machine_unknown", "machine is unknown")
 	}
@@ -397,7 +411,7 @@ func (q *Queue) SetHostOff(ctx context.Context, r contract.HostOff) (contract.Ho
 	if r.Off && reason == "" {
 		reason = "maintenance"
 	}
-	err := q.tx(func(w *txn) error {
+	err := q.change(func(w *txn) error {
 		m := w.machine(r.Machine)
 		if r.Device == "" {
 			m.Off, m.ExpectedReturn = "", nil
@@ -428,7 +442,7 @@ func (q *Queue) SetHostOff(ctx context.Context, r contract.HostOff) (contract.Ho
 }
 
 // A drained host has no launch or build outstanding under the old profile.
-func (q *Queue) setHostProfile(r contract.HostOff) (contract.HostState, error) {
+func (q decision) setHostProfile(r contract.HostOff) (contract.HostState, error) {
 	if r.Device != "" || r.Off || r.Stop || r.ExpectedReturn != nil || r.Reason != "" {
 		return contract.HostState{}, apiErr(400, "host_control_invalid", "a profile cannot change maintenance")
 	}
@@ -460,7 +474,7 @@ func (q *Queue) setHostProfile(r contract.HostOff) (contract.HostState, error) {
 			return contract.HostState{}, apiErr(400, "host_control_invalid", "need a current RAM reading with capacity above the owner peak and reserves")
 		}
 	}
-	if err := q.tx(func(w *txn) error {
+	if err := q.change(func(w *txn) error {
 		w.machine(r.Machine).InteractiveReserveGB = r.InteractiveReserveGB
 		w.kick = true
 		return nil
@@ -510,7 +524,8 @@ func (q *Queue) hostState(id string) contract.HostState {
 	s := contract.HostState{Machine: id, InteractiveReserveGB: m.rec.InteractiveReserveGB, Role: m.rec.Inventory.Role, SliceGB: m.rec.Inventory.SliceGB, SliceCores: m.rec.Inventory.SliceCores, Off: m.rec.Off, DevicesOff: m.rec.DevicesOff}
 	now := q.clock.Now()
 	s.BuildCleanup = m.buildCleanupHold(now)
-	for _, a := range q.attempts {
+	for _, key := range slices.Sorted(maps.Keys(q.attempts)) {
+		a := q.attempts[key]
 		if a.Machine == id {
 			s.Running = append(s.Running, a.Ref)
 		}

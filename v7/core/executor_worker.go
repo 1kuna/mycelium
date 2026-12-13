@@ -32,6 +32,7 @@ const (
 	workerEvidence
 	workerDetails
 	workerPlan
+	workerStaging
 )
 
 func workerKey(index uint64, id string) paged.Key {
@@ -166,7 +167,7 @@ func (m *machine) restoreSample(v *paged.View, term uint64, planning bool) error
 	// readings. Its bulk readiness and cache lists serve planning only.
 	// A new heartbeat brings its own bound inventory.
 	if planning && c.Evidence != nil {
-		if err := v.ReadStep(func(step *paged.View) error { return attachEvidence(step, &c) }); err != nil {
+		if err := v.ReadStep(func(step *paged.View) error { return attachInventory(step, &c, &m.stagingRoot) }); err != nil {
 			return err
 		}
 	}
@@ -179,6 +180,11 @@ func (m *machine) restoreSample(v *paged.View, term uint64, planning bool) error
 	m.prewarm, m.environments, m.buildStaging = c.Prewarm, c.Environments, c.BuildStaging
 	m.supportsSharedHost, m.publicEnvironments = c.SupportsSharedHost, c.PublicEnvironments
 	return nil
+}
+
+type leaveRequest struct {
+	Machine string `json:"-"`
+	Now     bool   `json:"now"`
 }
 
 // A current evidence upload and the previous machine may each occupy the
@@ -194,16 +200,23 @@ type custodyBase struct {
 	machine         string
 	previous        *store.Machine
 	report          contract.Checkin
+	stagingRoot     *contract.WorkerVersion
 }
 
 func (a *adminCommand) bindCustody(ctx context.Context, data *paged.Store, root paged.Root, f command.Facts) error {
 	b := new(custodyBase)
 	a.custodyBase = b
 	switch r := a.value.(type) {
+	case leaveRequest:
+		b.machine = r.Machine
+	case contract.HostOff:
+		b.machine = r.Machine
+	case contract.SleepNotice:
+		b.machine = r.Machine
 	case contract.Checkin:
 		b.machine, b.report = r.Machine, r
 		if r.Evidence != nil {
-			err := data.InputStep(ctx, root, func(v *paged.View) error { return attachEvidence(v, &b.report) })
+			err := data.InputStep(ctx, root, func(v *paged.View) error { return attachInventory(v, &b.report, &b.stagingRoot) })
 			if err != nil {
 				return err
 			}
@@ -261,6 +274,8 @@ const (
 	custodyWrite
 	custodyFinish
 	custodyRelease
+	custodyStagingKeys
+	custodyStagingValues
 )
 
 const (
@@ -268,6 +283,7 @@ const (
 	custodyOutput
 	custodySelected
 	custodyExtension
+	custodyStaging
 )
 
 type custodyProgress struct {
@@ -302,12 +318,14 @@ type custodyStep struct {
 	machine        string
 	ref            contract.AttemptRef
 	output         bytes.Buffer
+	sizes          map[string]uint64
 	advertisements map[contract.AttemptRef]*launchBasis
 	retained       map[contract.AttemptRef]store.PagedAttempt
 }
 
 type custodyInputRow struct {
 	ReadOnlyPeer    bool                       `json:",omitempty"`
+	Measurement     *stagingMeasurement        `json:",omitempty"`
 	Slot            *peerSlot                  `json:",omitempty"`
 	Extension       *store.RegisteredExtension `json:",omitempty"`
 	Preparation     *pagedJob                  `json:",omitempty"`
@@ -323,6 +341,7 @@ type custodyInputRow struct {
 
 type custodyEffects struct {
 	peerAttempts map[string]*store.Attempt
+	forget       string
 	slots        []peerSlot
 	authorize    func(*contract.Directive, *contract.CheckinReply) (bool, error)
 	seed         [32]byte
@@ -332,6 +351,7 @@ type custodyEffects struct {
 }
 
 type custodyEdit struct {
+	Forget        string                 `json:",omitempty"`
 	Advertisement *launchRecord          `json:",omitempty"`
 	Job           *pagedJob              `json:",omitempty"`
 	Before        jobVersion             `json:",omitempty"`
@@ -359,7 +379,9 @@ func (a *adminCommand) custody(v *paged.View, t *store.PagedTx, c *paged.Cursor,
 		return false, err
 	}
 	s := custodyStep{custodyProgress: &state, jobStep: &jobStep{jobProgress: &state.Graph, req: a, v: v, tx: t, c: c, f: f, now: time.Unix(0, f.Clock).UTC()}}
-	s.machine = a.custodyBase.machine
+	if a.custodyBase != nil {
+		s.machine = a.custodyBase.machine
+	}
 	switch report := a.value.(type) {
 	case contract.AttemptResult:
 		s.ref = report.Ref
@@ -378,6 +400,8 @@ func (a *adminCommand) custody(v *paged.View, t *store.PagedTx, c *paged.Cursor,
 		err = s.scanPreparation()
 	case custodyExtensions:
 		err = s.scanExtension()
+	case custodyStagingKeys, custodyStagingValues:
+		err = s.readStaging()
 	case custodyDecide:
 		err = s.decide()
 		if err == nil && s.output.Len() != 0 {
@@ -461,7 +485,7 @@ func readWorkerJSON(v *paged.View, key paged.Key, dst any) error {
 	return json.Unmarshal(data.Bytes(), dst)
 }
 
-func attachEvidence(v *paged.View, c *contract.Checkin) error {
+func attachInventory(v *paged.View, c *contract.Checkin, root **contract.WorkerVersion) error {
 	if c.Evidence == nil {
 		return nil
 	}
@@ -474,6 +498,9 @@ func attachEvidence(v *paged.View, c *contract.Checkin) error {
 	var bulk contract.WorkerEvidence
 	if err := readWorkerJSON(v, key, &bulk); err != nil {
 		return err
+	}
+	if root != nil {
+		*root = bulk.StagingRoot
 	}
 	return c.AttachEvidence(bulk)
 }
@@ -741,6 +768,9 @@ func (s *custodyStep) scanExtension() error {
 	if err == io.EOF || err == nil && (rec.Space != paged.Work || rec.Owner != custodyExtension) {
 		s.custodyProgress.After = paged.Key{}
 		s.c.Phase = custodyDecide
+		if s.req.custodyBase.stagingRoot != nil {
+			s.c.Phase = custodyStagingKeys
+		}
 		return nil
 	}
 	if err != nil {
@@ -790,6 +820,13 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 		var row custodyInputRow
 		if err := decoder.Decode(&row); err != nil {
 			return err
+		}
+		if row.Measurement != nil {
+			if s.sizes == nil {
+				s.sizes = map[string]uint64{}
+			}
+			s.sizes[row.Measurement.Key] = row.Measurement.Size
+			continue
 		}
 		if row.Slot != nil {
 			s.slots = append(s.slots, *row.Slot)
@@ -872,10 +909,32 @@ func (s *custodyStep) decide() error {
 			}
 			return fn(w)
 		})
+		if err == nil && write != nil && s.req.op == command.SetHostOff {
+			write.install()
+		}
 		return err
 	}}
 	var result any
 	switch report := s.req.value.(type) {
+	case leaveRequest:
+		waiting, err := d.leave(report.Machine, report.Now)
+		if err != nil {
+			return err
+		}
+		result = waiting
+	case contract.HostOff:
+		state, err := d.setHostOff(report)
+		if err != nil {
+			return err
+		}
+		result = state
+	case contract.SleepNotice:
+		if err := d.sleep(report); err != nil {
+			return err
+		}
+		if err := s.markLost(q.machines[s.machine]); err != nil {
+			return err
+		}
 	case command.Event:
 		if err := s.loseMachine(d, report); err != nil {
 			return err
@@ -895,6 +954,12 @@ func (s *custodyStep) decide() error {
 		}
 		small := report
 		report = s.req.custodyBase.report
+		if s.req.custodyBase.stagingRoot != nil {
+			report.BuildStaging = s.sizes
+			if report.BuildStaging == nil {
+				report.BuildStaging = map[string]uint64{}
+			}
+		}
 		report.Sample.MemoryStale = small.Sample.MemoryStale
 		if report.Incomplete && m == nil {
 			report.Inventory = &contract.Inventory{}
@@ -998,6 +1063,11 @@ func (s *custodyStep) enqueueEdit(edit custodyEdit) error {
 func (s *custodyStep) changes(w *txn, jobs map[string]pagedJob, grants map[string]store.PagedAttempt) error {
 	if len(w.extra) != 0 {
 		return command.ErrFormat
+	}
+	if w.custody.forget != "" {
+		if err := s.enqueueEdit(custodyEdit{Forget: w.custody.forget}); err != nil {
+			return err
+		}
 	}
 	for _, id := range w.order {
 		row := jobs[id]
@@ -1182,6 +1252,20 @@ func (s *custodyStep) persistEdit() error {
 		return err
 	}
 	switch {
+	case edit.Forget != "":
+		for _, index := range []uint64{workerSample, workerPlan} {
+			key := workerKey(index, edit.Forget)
+			r, err := s.v.Seek(key)
+			if err != nil && err != io.EOF {
+				return err
+			}
+			if r.Key == key {
+				if err := s.tx.Batch().Delete(key); err != nil {
+					return err
+				}
+			}
+		}
+		return s.tx.Delete(store.Machines, edit.Forget)
 	case edit.Advertisement != nil:
 		key := workerKey(workerLaunch, store.AttemptID(edit.Advertisement.Header.Launch.Ref))
 		return putJSON(s.tx.Batch(), key, edit.Advertisement)
@@ -1190,7 +1274,7 @@ func (s *custodyStep) persistEdit() error {
 	case edit.Visit != nil:
 		return s.push(*edit.Visit)
 	case edit.Machine != nil:
-		if edit.Machine.ID != s.machine {
+		if s.req.op == command.Tick || edit.Machine.ID != s.machine {
 			done, err := s.writePeer(edit.Machine)
 			if !done {
 				s.Page, s.Offset = pageBefore, offsetBefore
@@ -1708,6 +1792,21 @@ func (s *custodyStep) loseMachine(d decision, event command.Event) error {
 	if event.Cutoff < earliest.UnixNano() {
 		return command.ErrConflict
 	}
+	if err := s.markLost(m); err != nil {
+		return err
+	}
+	return d.change(func(w *txn) error {
+		for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
+			a := q.attempts[id]
+			if a.Machine == s.machine {
+				q.tickGrant(w, a, !m.lost)
+			}
+		}
+		return nil
+	})
+}
+
+func (s *custodyStep) markLost(m *machine) error {
 	sampleKey := workerKey(workerSample, s.machine)
 	var sample placementSample
 	if err := readWorkerJSON(s.v, sampleKey, &sample); err != nil && !errors.Is(err, paged.ErrMissing) {
@@ -1721,15 +1820,7 @@ func (s *custodyStep) loseMachine(d decision, event command.Event) error {
 	if err := putJSON(s.tx.Batch(), sampleKey, sample); err != nil {
 		return err
 	}
-	return d.change(func(w *txn) error {
-		for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
-			a := q.attempts[id]
-			if a.Machine == s.machine {
-				q.tickGrant(w, a, !m.lost)
-			}
-		}
-		return nil
-	})
+	return nil
 }
 
 func readPolicy(v *paged.View, q *Queue) error {

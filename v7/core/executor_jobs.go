@@ -123,7 +123,7 @@ type jobStep struct {
 }
 
 func (a *adminCommand) workerCommand() bool {
-	return a.op == command.Checkin || a.op == command.Complete || a.op == command.PublishCheckpoint || a.op == command.LoseMachine
+	return a.op == command.Tick || a.op == command.Leave || a.op == command.Sleep || a.op == command.SetHostOff || a.op == command.Checkin || a.op == command.Complete || a.op == command.PublishCheckpoint || a.op == command.LoseMachine
 }
 
 func (a *adminCommand) jobs(v *paged.View, t *store.PagedTx, c *paged.Cursor, f command.Facts) (bool, error) {
@@ -823,6 +823,11 @@ func (s *jobStep) manifest() error {
 func (s *jobStep) see(ref contract.FileRef) error {
 	if ref.SHA256 == "" {
 		return nil
+	}
+	if s.req != nil && s.f.Executor >= command.WriterExecutor && s.req.op != command.FileStored && s.f.Callback != command.FileStored {
+		if err := checkFileFence(s.v, ref.SHA256); err != nil {
+			return err
+		}
 	}
 	var file store.File
 	ok, err := pagedRow(s.v, store.Files, ref.SHA256, &file)

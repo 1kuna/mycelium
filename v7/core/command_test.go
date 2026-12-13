@@ -29,6 +29,7 @@ import (
 	"mycelium/v7/author"
 	"mycelium/v7/contract"
 	environment "mycelium/v7/env"
+	"mycelium/v7/install"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/launch"
 	"mycelium/v7/internal/memberfs"
@@ -331,15 +332,9 @@ func executorWithLimits(t *testing.T, dir string, upgrade bool, limits paged.Lim
 			t.Error(err)
 		}
 	})
-	v1 := program{decode: decodeAdminV1, apply: (*adminCommand).apply}
-	e := &executor{data: s, scratch: dir, versions: map[uint16]program{
-		1:                       v1,
-		command.WorkerExecutor:  {apply: (*adminCommand).apply},
-		command.PlanExecutor:    {apply: (*adminCommand).apply},
-		command.OpeningExecutor: {apply: (*adminCommand).apply},
-	}}
+	e := newCommandExecutor(s, dir, api.Alerts, install.OrderedSetting)
 	if upgrade {
-		e.versions[command.PlanExecutor+1] = program{decode: func(context.Context, command.Input, []byte, *io.SectionReader) (*adminCommand, error) {
+		e.versions[command.OpeningExecutor+1] = program{decode: func(context.Context, command.Input, []byte, *io.SectionReader) (*adminCommand, error) {
 			t.Fatal("used new defaults on an old command")
 			return nil, command.ErrFormat
 		}, apply: func(*adminCommand, *paged.View, *store.PagedTx, *paged.Cursor, command.Facts) (bool, error) {
@@ -4052,7 +4047,7 @@ func replayWorkerEvidence(t *testing.T, e *executor, c contract.Checkin, bulk co
 		if err := readWorkerJSON(v, workerKey(workerSample, c.Machine), &row); err != nil {
 			return err
 		}
-		if err := attachEvidence(v, &row.Report); err != nil {
+		if err := attachInventory(v, &row.Report, nil); err != nil {
 			return err
 		}
 		build := row.Report.Environments["active"].BuildElapsed

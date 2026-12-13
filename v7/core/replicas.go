@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"strings"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/store"
@@ -54,6 +55,7 @@ func (q *Queue) grantReplicas(w *txn, jobs []*store.Job, variants []contract.Var
 		v.Variants = variants
 		v.Replica = true // the new parent is not in q.jobs until commit
 		v.Group, v.GroupLimit = parent.ID, parent.Spec.FanOut.MaxConcurrency
+		v.ReplicaDrain = time.Duration(child.Spec.ReplicaDrainSeconds) * time.Second
 		s.Jobs = append(s.Jobs, v)
 	}
 	if q.estimator != nil {

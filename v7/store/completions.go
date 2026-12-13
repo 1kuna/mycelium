@@ -195,7 +195,7 @@ func (t *Tx) FailedCompletions(now time.Time, retention time.Duration) (int, err
 // window, even when configured result retention is shorter.
 func (t *Tx) ExpireCompletions(cutoff time.Time, limit int) error {
 	var ids []string
-	if err := t.Scan(CompletionDeliveries, "finished <= ? ORDER BY finished LIMIT ?", []any{webhookTimeKey(cutoff), limit}, func(id string, _ []byte) error {
+	if err := t.Scan(CompletionDeliveries, "finished <= ? ORDER BY finished,id LIMIT ?", []any{webhookTimeKey(cutoff), limit}, func(id string, _ []byte) error {
 		ids = append(ids, id)
 		return nil
 	}); err != nil {

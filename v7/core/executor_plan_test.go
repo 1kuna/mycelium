@@ -529,14 +529,27 @@ func TestCommandPrewarmPriority(t *testing.T) {
 			c.Sample.Pools = append(c.Sample.Pools, contract.Pool{Name: "cuda:0", CapacityBytes: 24 << 30, FreeBytes: 24 << 30})
 			c.Sample.Disk = []contract.DiskVolume{{ID: "root", TotalBytes: 100 << 30, FreeBytes: 90 << 30, FloorBytes: 40 << 30}}
 			c.Environments = map[string]contract.EnvironmentPreparation{active: {State: contract.EnvironmentBuilding, PrepareID: "active"}}
+			c.BuildStaging = map[string]uint64{target: 1 << 30}
+			// Keep the inline path for older workers. On the competing
+			// grant path, retain unrelated history across snapshot install
+			// and recheck the same tree when offering the replacement.
+			var root *contract.WorkerVersion
+			if class == "" {
+				for i := range contract.StagingLeaf + 1 {
+					c.BuildStaging[fmt.Sprintf("old-%d", i)] = uint64(i + 1)
+				}
+				version, err := contract.PublishStaging(c.BuildStaging, stagingUploader(t, r))
+				must(t, err)
+				root = &version
+			}
 			check := func() (contract.CheckinReply, contract.CheckinReply) {
 				wire := c
-				if c.Round == 1 {
-					// Replay the committed evidence reference after snapshot install.
-					// A sample of staging costs suffices for the live recipes.
-					wire.BuildStaging = map[string]uint64{target: 1 << 30}
-					c.BuildStaging = wire.BuildStaging
+				if c.Round == 1 || root != nil {
 					bulk := wire.DetachEvidence()
+					if root != nil {
+						bulk.BuildStaging = nil
+						bulk.StagingRoot = root
+					}
 					body, err := json.Marshal(bulk)
 					must(t, err)
 					version := contract.VersionOf(body)

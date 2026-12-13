@@ -105,6 +105,7 @@ func VersionOf(data []byte) WorkerVersion {
 // WorkerEvidence deliberately has neither a round nor a sample. The queue
 // can use it only through a check-in from the same machine and ledger.
 type WorkerEvidence struct {
+	StagingRoot    *WorkerVersion                    `json:"staging_root,omitempty"`
 	Machine        string                            `json:"machine"`
 	Session        string                            `json:"session"`
 	Ledger         string                            `json:"ledger"`

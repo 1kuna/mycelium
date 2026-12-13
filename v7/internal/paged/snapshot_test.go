@@ -72,7 +72,46 @@ func TestPagedSnapshot(t *testing.T) {
 	damaged := bytes.Clone(raw)
 	damaged[len(raw)-1] ^= 1
 	reject(damaged)
-	if err := dst.Install(ctx, bytes.NewReader(raw)); err != nil {
+	// Every stream below has a valid transport checksum. The last
+	// substitution is an independently produced valid snapshot with the
+	// same cluster, index, term and sequence but different logical facts.
+	for _, field := range []string{"index", "term", "sequence", "contents"} {
+		t.Run(field, func(t *testing.T) {
+			altered := root
+			data := bytes.Clone(raw)
+			switch field {
+			case "index":
+				altered.Index++
+			case "term":
+				altered.Term++
+			case "sequence":
+				altered.Sequence++
+			case "contents":
+				other := open(t, t.TempDir())
+				update(t, other, func(b *Batch) error { return put(b, key, "substitute") })
+				folder := t.TempDir()
+				var err error
+				altered, err = other.Save(ctx, folder)
+				if err != nil || altered.Position != root.Position || altered.Digest == root.Digest {
+					t.Fatalf("fixture: %+v %v", altered, err)
+				}
+				data, err = os.ReadFile(filepath.Join(folder, "snapshot.bin"))
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := binary.Encode(data[len(magic):], binary.BigEndian, altered); err != nil {
+				t.Fatal(err)
+			}
+			body := data[:len(data)-sha256.Size]
+			sum := sha256.Sum256(body)
+			copy(data[len(body):], sum[:])
+			if err := dst.InstallCommitted(ctx, bytes.NewReader(data), root); !errors.Is(err, ErrBase) || dst.Current() != base {
+				t.Fatalf("substitution: %v", err)
+			}
+		})
+	}
+	if err := dst.InstallCommitted(ctx, bytes.NewReader(raw), root); err != nil {
 		t.Fatal(err)
 	}
 	if err := dst.Close(); err != nil {
