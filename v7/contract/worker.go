@@ -61,6 +61,7 @@ type Checkin struct {
 	Cached          []string        `json:"cached,omitempty"`    // input cache keys
 	Attempts        []AttemptReport `json:"attempts"`            // every attempt this worker holds, including released ones not yet acknowledged
 
+	SetupPermits       int                               `json:"setup_permits,omitempty"`
 	Prewarm            bool                              `json:"prewarm,omitempty"`       // understands GPU environment preparation
 	BuildCleanup       bool                              `json:"build_cleanup,omitempty"` // waiting for an isolated installer to exit
 	SupportsSharedHost bool                              `json:"supports_shared_host,omitempty"`
@@ -218,6 +219,16 @@ const (
 	PhaseReleased   AttemptPhase = "released" // devices, memory and processes released exactly
 	PhaseRefused    AttemptPhase = "refused"  // never launched; Cause says why
 )
+
+// SetupLimit applies the fleet default to an unconfigured node.
+func SetupLimit(configured int) int {
+	if configured == 0 {
+		return 2
+	}
+	return configured
+}
+
+const CauseSetupBusy = "setup_busy"
 
 type AttemptReport struct {
 	RefusedSequence uint64             `json:"refused_sequence,omitempty"` // reading that invalidated the reservation

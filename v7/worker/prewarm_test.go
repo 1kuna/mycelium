@@ -161,7 +161,11 @@ func TestPreparationFailureCheckin(t *testing.T) {
 			if tc.isolated {
 				recipe.ImageKey = p.key
 			}
+			w.preparation = p
 			w.buildEnvironment(ctx, p, recipe, 1)
+			if h.freeSetups() != 2 {
+				t.Fatal("failed installer retained a permit")
+			}
 			c := w.checkin()
 			report := c.Environments[p.key]
 			if tc.pressure {
@@ -460,7 +464,7 @@ func TestPreparationCleanupHold(t *testing.T) {
 			h.clock.Advance(6 * time.Minute)
 			c := w.checkin()
 			report, occupied := c.Environments["env"]
-			if !c.BuildCleanup || occupied != shared || c.BuildRAM != 0 {
+			if h.freeSetups() != 1 || !c.BuildCleanup || occupied != shared || c.BuildRAM != 0 {
 				t.Fatalf("cleanup or duplicate reservation: %+v, shared=%v", c, shared)
 			}
 			if shared && (report.CleanupRAM != 1<<30 || report.CleanupElapsed != 6*time.Minute || report.Cause == nil || report.Cause.Code != contract.CauseBuildCleanup) {
@@ -474,8 +478,69 @@ func TestPreparationCleanupHold(t *testing.T) {
 			if shared {
 				h.until(h.phase(ref1, contract.PhaseReleased), false)
 			}
-			if c := w.checkin(); c.BuildCleanup || c.BuildRAM != 0 || len(c.Environments) != 0 {
+			if c := w.checkin(); h.freeSetups() != 2 || c.BuildCleanup || c.BuildRAM != 0 || len(c.Environments) != 0 {
 				t.Fatalf("stale cleanup hold: %+v", c)
+			}
+		})
+	}
+}
+
+func TestSetupBurstSharesPrewarmPermit(t *testing.T) {
+	for _, phase := range []string{"staging", "install"} {
+		t.Run(phase, func(t *testing.T) {
+			h := newHarness(t)
+			w := h.w
+			h.prober.set(func(s *contract.Sample) {
+				s.FreeCPUs = 8
+				s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 16 << 30, FreeBytes: 12 << 30}}
+			})
+			h.cycle()
+			entered := make(chan struct{}, 8)
+			w.cfg.Envs = stalledEnvs{entered: entered}
+			if phase == "staging" {
+				w.cfg.Stager = stalledStager{entered: entered}
+			}
+			recipe := &contract.EnvironmentRecipe{Key: "cold"}
+			w.applyPreparation(contract.CheckinReply{Recipe: recipe, PrepareKey: recipe.Key})
+			select {
+			case <-entered:
+			case <-time.After(time.Second):
+				t.Fatal("prewarm did not start")
+			}
+			defer w.stopPreparation()
+			var reply contract.CheckinReply
+			for i := range 6 {
+				ref := contract.AttemptRef{Job: fmt.Sprintf("burst-%d", i), Attempt: 1}
+				reply.Directives = append(reply.Directives, start(ref, func(l *contract.Launch) { l.Variant.Environment = &contract.EnvironmentRecipe{Key: "foreground"} }))
+			}
+			w.apply(reply)
+			var live contract.AttemptRef
+			h.until(func() bool {
+				w.mu.Lock()
+				defer w.mu.Unlock()
+				refused := 0
+				for ref, a := range w.attempts {
+					if a.phase == contract.PhaseRefused && a.cause.Code == contract.CauseSetupBusy {
+						refused++
+					} else {
+						live = ref
+					}
+				}
+				return refused == 5 && w.preparation != nil && w.setupFreeLocked() == 0
+			}, false)
+			select {
+			case <-entered:
+			case <-time.After(time.Second):
+				t.Fatal("no foreground setup")
+			}
+			if len(entered) != 0 {
+				t.Fatal("more than one foreground setup entered")
+			}
+			w.apply(contract.CheckinReply{Directives: []contract.Directive{{Ref: live, Action: contract.ActStop, Cause: contract.StopCancel}}})
+			h.until(func() bool { return h.freeSetups() == 1 }, false)
+			w.stopPreparation()
+			if h.freeSetups() != 2 {
+				t.Fatal("cancellation kept a permit")
 			}
 		})
 	}
@@ -511,6 +576,9 @@ func TestPreparationTimeoutAndYield(t *testing.T) {
 			case <-time.After(time.Second):
 				h.w.stopPreparation()
 				t.Fatal("build kept the slot")
+			}
+			if h.freeSetups() != 2 {
+				t.Fatal("preparation kept its permit")
 			}
 			report := h.w.prepFailures[recipe.Key]
 			if name == "timeout" {

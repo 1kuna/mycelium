@@ -1069,6 +1069,57 @@ func TestStaleReportsAreRefused(t *testing.T) {
 	}
 }
 
+func TestSetupPermitsRecheckedAtDelivery(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	inv := inventory
+	c := contract.Checkin{Machine: "worker", Session: "session", Inventory: &inv, SetupPermits: 3,
+		Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}}}
+	check := func() []contract.AttemptRef {
+		t.Helper()
+		reply, err := e.q.Checkin(e.ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var starts []contract.AttemptRef
+		for _, d := range reply.Directives {
+			if d.Action == contract.ActStart {
+				starts = append(starts, d.Ref)
+			}
+		}
+		return starts
+	}
+	check()
+	for _, cmd := range []string{"one", "two", "three", "four"} {
+		e.submit(spec(cmd))
+	}
+	e.tick()
+	// A tighter limit and a builder appeared after placement.
+	c.SetupPermits = 2
+	c.Environments = map[string]contract.EnvironmentPreparation{"building": {State: contract.EnvironmentBuilding}}
+	first := check()
+	if len(first) != 1 {
+		t.Fatalf("grants beside prewarm: %v", first)
+	}
+	if retry := check(); !slices.Equal(first, retry) {
+		t.Fatalf("lost reply changed offers: %v", retry)
+	}
+	c.Attempts = []contract.AttemptReport{{Ref: first[0], Phase: contract.PhasePreparing}}
+	if got := check(); len(got) != 0 {
+		t.Fatalf("overcommitted during install: %v", got)
+	}
+	now := e.clock.Now()
+	c.Attempts[0] = contract.AttemptReport{Ref: first[0], Phase: contract.PhaseRunning, Started: true, StartedAt: &now}
+	if got := check(); len(got) != 1 {
+		t.Fatalf("after launch: %v", got)
+	}
+	c.Environments = nil
+	if got := check(); len(got) != 2 {
+		t.Fatalf("after prewarm: %v", got)
+	}
+}
+
 func TestLostReplyResendsStartAndRefusedChargesNothing(t *testing.T) {
 	e := newEnv(t)
 	j := e.submit(spec("x"))

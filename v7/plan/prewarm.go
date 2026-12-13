@@ -72,12 +72,20 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 	if p.canChoosePreparation(r) {
 		if p.out.Prewarm[m.ID] == nil {
 			p.out.Prewarm[m.ID] = r.missing
+			r.m.reservePreparation()
 		}
 		if p.out.Prewarm[m.ID].Key == r.missing.Key {
 			p.out.PrewarmJobs[m.ID] = append(p.out.PrewarmJobs[m.ID], j.v.ID)
 		}
 	}
 	return r
+}
+
+func (m *machine) reservePreparation() {
+	if !m.preparationHeld {
+		m.setupFree--
+		m.preparationHeld = true
+	}
 }
 
 func (p *pass) canChoosePreparation(r *route) bool {
@@ -89,6 +97,9 @@ func (p *pass) canPrepare(r *route) bool {
 	m := r.m
 	state := m.v.Environments[r.missing.Key]
 	if state.RetryAt != nil && p.now.Before(*state.RetryAt) {
+		return false
+	}
+	if !m.preparationHeld && m.setupFree <= 0 {
 		return false
 	}
 	if !m.v.Prewarm || m.block != nil || r.preparationDiskBlocked() {

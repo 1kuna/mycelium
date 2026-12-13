@@ -201,7 +201,7 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 		reply.PrepareKey = r.Key
 		return
 	}
-	if c.Sample.AtDiskFloor() || !q.preparationRAM(w, m, c.Sample) {
+	if c.Sample.AtDiskFloor() || !q.preparationRoom(w, m, c) {
 		return
 	}
 	mv := contract.MachineView{Inventory: m.Inventory, PublicEnvironments: c.PublicEnvironments}
@@ -234,7 +234,7 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 		}
 		return
 	}
-	if c.Sample.FreeCPUs < 1 {
+	if c.Sample.FreeCPUs < 1 || c.BuildCleanup || c.BuildRAM > 0 {
 		return
 	}
 	// Queue-first upgrades still offer unchanged recipes to older workers.
@@ -272,7 +272,9 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 
 // A builder needs positive uncommitted RAM. Recheck the sample that would
 // deliver the preparation order, including grants made since the plan.
-func (q *Queue) preparationRAM(w *txn, m *store.Machine, s contract.Sample) bool {
+func (q *Queue) preparationRoom(w *txn, m *store.Machine, c contract.Checkin) bool {
+	s := c.Sample
+	free := contract.SetupLimit(c.SetupPermits)
 	if rec := w.machines[m.ID]; rec != nil {
 		m = rec
 	}
@@ -285,7 +287,11 @@ func (q *Queue) preparationRAM(w *txn, m *store.Machine, s contract.Sample) bool
 		a := w.attemptOr(id)
 		if a.Machine == m.ID && a.Live() {
 			expected[a.Ref] = a.Expected
+			// Grants include offers with no attempt report yet.
+			if a.StartedAt == nil && a.Phase != contract.PhaseExited {
+				free--
+			}
 		}
 	}
-	return s.PoolsRoom(builder, expected, nil)
+	return free > 0 && s.PoolsRoom(builder, expected, nil)
 }

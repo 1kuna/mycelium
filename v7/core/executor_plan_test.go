@@ -86,6 +86,7 @@ func TestCommandPlanning(t *testing.T) {
 			must(t, j.Close())
 			c := workerRound(1)
 			c.Sample.Sequence = 17
+			c.SetupPermits = 1
 			f := workerChoices(r, 2, 1)
 			c.Sample.At = time.Unix(0, f.Arrival).UTC()
 			e.clock.Advance(c.Sample.At.Sub(e.clock.Now()))
@@ -98,8 +99,8 @@ func TestCommandPlanning(t *testing.T) {
 			got := replayPlan(t, r, 2)
 			want := e.q.plan
 			comparePlans(t, got, want)
-			if len(got.Starts) == 0 {
-				t.Fatal("missing placement")
+			if len(got.Starts) != 1 {
+				t.Fatalf("expected one setup permit, got %d starts", len(got.Starts))
 			}
 			must(t, r.data.Read(t.Context(), func(v *paged.View) error {
 				live, err := r.planDemand(v, f.Clock)
