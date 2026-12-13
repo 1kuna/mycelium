@@ -267,6 +267,22 @@ func TestCommandPreparationDemand(t *testing.T) {
 		}
 		c := workerRound(uint64(i + 1))
 		c.Environments = map[string]contract.EnvironmentPreparation{key: {State: state, PrepareID: "receipt"}}
+		if i == 2 {
+			// The previous executor never issued preparation releases. Replaying
+			// this same round under its recorded version must keep that result.
+			old := planCopy(t, r)
+			f := workerChoices(old, 2, 1)
+			f.Executor = command.WorkerExecutor
+			receipt, _ := jobCommandAt(t, old, command.Request{Op: command.Checkin}, c, f)
+			root := old.data.Current()
+			must(t, old.data.Read(t.Context(), func(v *paged.View) error {
+				reply, err := receipt.checkinReply(v, contract.CheckinBinding{Cluster: "test", Term: 2}, &root)
+				if len(reply.ReleasePreparations) > 0 {
+					t.Fatal("v2 delivered new release")
+				}
+				return err
+			}))
+		}
 		local, err := e.q.Checkin(e.ctx, c)
 		must(t, err)
 		replicated := checkinCommand(t, r, c, 2, 1)
