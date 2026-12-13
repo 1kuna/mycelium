@@ -808,6 +808,8 @@ func TestNPM6LockRejectionDiagnostic(t *testing.T) {
 
 type fakeDiskReservation struct{}
 
+func (fakeDiskReservation) Finish() {}
+
 func (fakeDiskReservation) Allocate(_ string, _ uint64, allocate func() (bool, error)) (bool, error) {
 	return allocate()
 }

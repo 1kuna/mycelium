@@ -13,14 +13,15 @@ import (
 // fixed disk number: every cache and store shares the room above it, none
 // has a size of its own, and any of them that needs room asks here.
 type sweeper struct {
-	pass     sync.Mutex // one pass at a time
-	mu       sync.RWMutex
-	owners   []contract.Evictable
-	guard    contract.EvictionGuard
-	needed   map[string]string // current keys protected by the queue
-	spaceMu  sync.Mutex        // serialize the free-space sample and reservation
-	reserved map[uint64]map[*diskReservation]struct{}
-	disk     func(string) (free, total uint64, err error)
+	pass      sync.Mutex // one pass at a time
+	mu        sync.RWMutex
+	owners    []contract.Evictable
+	guard     contract.EvictionGuard
+	needed    map[string]string // current keys protected by the queue
+	spaceMu   sync.Mutex        // serialize the free-space sample and reservation
+	nextWrite uint64
+	reserved  map[uint64]map[*diskReservation]struct{}
+	disk      func(string) (free, total uint64, err error)
 }
 
 // NewSweeper returns the machine's sweep. It decides by need and recency,
@@ -54,7 +55,7 @@ var ErrNoRoom = errors.New("not enough disk above the floor")
 
 // Need reserves bytes on the volume for writes without an exclusive target.
 func (s *sweeper) Need(ctx context.Context, volume string, bytes uint64) (contract.DiskReservation, error) {
-	return s.reserve(ctx, volume, &diskReservation{total: bytes})
+	return s.reserve(ctx, volume, &diskReservation{receipt: contract.PendingWrite{Remaining: bytes}})
 }
 
 // CheckHeadroom reclaims space for an advisory check with no ensuing write.
@@ -75,7 +76,10 @@ func (s *sweeper) Reserve(ctx context.Context, writes ...contract.DiskWrite) (co
 }
 
 func (s *sweeper) reserve(ctx context.Context, volume string, reservation *diskReservation) (contract.DiskReservation, error) {
-	dev, err := s.sweep(ctx, volume, fitsAboveFloor(reservation.total), true, reservation)
+	reservation.receipt.Peak = reservation.receipt.Remaining
+	reservation.receipt.Owner, _ = ctx.Value(attemptKey{}).(contract.AttemptRef)
+	reservation.receipt.Content, _ = ctx.Value(contentKey{}).(string)
+	dev, err := s.sweep(ctx, volume, fitsAboveFloor(reservation.receipt.Remaining), true, reservation)
 	if err != nil {
 		return nil, err
 	}
@@ -91,8 +95,8 @@ type heldDiskReservation struct {
 func (h *heldDiskReservation) Allocate(path string, bytes uint64, allocate func() (bool, error)) (bool, error) {
 	h.sweep.spaceMu.Lock()
 	defer h.sweep.spaceMu.Unlock()
-	if _, active := h.sweep.reserved[h.device][h.reservation]; !active {
-		return false, errors.New("disk reservation was released")
+	if _, active := h.sweep.reserved[h.device][h.reservation]; !active || h.reservation.finished {
+		return false, errors.New("disk reservation is no longer writable")
 	}
 	for i := range h.reservation.writes {
 		write := &h.reservation.writes[i]
@@ -104,12 +108,19 @@ func (h *heldDiskReservation) Allocate(path string, bytes uint64, allocate func(
 		}
 		ok, err := allocate()
 		if ok && err == nil {
-			h.reservation.total -= bytes
+			h.reservation.receipt.Remaining -= bytes
 			write.Bytes -= bytes
 		}
 		return ok, err
 	}
 	return false, errors.New("path is outside disk reservation")
+}
+
+func (h *heldDiskReservation) Finish() {
+	h.sweep.spaceMu.Lock()
+	defer h.sweep.spaceMu.Unlock()
+	h.reservation.finished = true
+	h.reservation.receipt.Remaining = 0
 }
 
 func (h *heldDiskReservation) Release() {
@@ -156,7 +167,7 @@ func (s *sweeper) sweep(ctx context.Context, volume string, enough func(free, to
 			if reserve != nil && hold.overlaps(reserve) {
 				return false, errReservationOverlap
 			}
-			free -= min(free, hold.total)
+			free -= min(free, hold.receipt.Remaining)
 		}
 		if !enough(free, total) {
 			return false, nil
@@ -168,6 +179,8 @@ func (s *sweeper) sweep(ctx context.Context, volume string, enough func(free, to
 			if s.reserved[dev] == nil {
 				s.reserved[dev] = make(map[*diskReservation]struct{})
 			}
+			s.nextWrite++
+			reserve.receipt.ID = s.nextWrite
 			s.reserved[dev][reserve] = struct{}{}
 		}
 		return true, nil

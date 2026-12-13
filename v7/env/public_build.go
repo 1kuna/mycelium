@@ -17,6 +17,7 @@ import (
 
 	"github.com/pelletier/go-toml/v2"
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 )
 
 const publicBuilds = "builds"
@@ -259,7 +260,11 @@ func (c *Cache) acquirePublic(ctx context.Context, req contract.EnvRequest, logs
 	// Attempt-local installs and explicit wheel images have no ordinary
 	// shared disk admission. Reserve before journaling and downloading.
 	if c.sweep != nil && !req.Recipe.IsolatedImage() && (req.Recipe.LockedWheels() || req.PrivateRoot != "") {
-		hold, err := c.sweep.Need(ctx, c.root, c.measuredBytes(recipe))
+		write := ctx
+		if !req.AttemptOnly {
+			write = files.WithWriteContent(ctx, "env/"+recipe)
+		}
+		hold, err := c.sweep.Need(write, c.root, c.measuredBytes(recipe))
 		if err != nil {
 			return marker{}, false, err
 		}

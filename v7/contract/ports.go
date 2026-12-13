@@ -303,6 +303,8 @@ type DiskReservation interface {
 	// The callback runs with admissions paused and returns true only if
 	// those bytes are physically allocated. Keep any remainder until cleanup.
 	Allocate(path string, bytes uint64, allocate func() (bool, error)) (bool, error)
+	// Finish marks all writes complete. Keep custody until Release after cleanup.
+	Finish()
 	Release()
 }
 

@@ -298,7 +298,11 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	backing := filepath.Join(stage, buildVolumeBacking)
 	var hold contract.DiskReservation
 	if c.sweep != nil {
-		hold, err = c.sweep.Reserve(ctx,
+		write := ctx
+		if !req.AttemptOnly {
+			write = files.WithWriteContent(ctx, "env/"+r.Key)
+		}
+		hold, err = c.sweep.Reserve(write,
 			contract.DiskWrite{Path: backing, Bytes: staging},
 			contract.DiskWrite{Path: publish, Bytes: staging})
 		if err != nil {

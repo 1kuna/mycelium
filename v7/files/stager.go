@@ -37,11 +37,12 @@ import (
 // attempt folder that recorded it still exists: the sweep never takes it,
 // and nothing has to remember to release it.
 type Stager struct {
-	root  string
-	nas   string
-	t     contract.Transfer
-	sweep contract.Sweeper
-	hub   hub
+	private bool
+	root    string
+	nas     string
+	t       contract.Transfer
+	sweep   contract.Sweeper
+	hub     hub
 
 	staging sync.RWMutex
 	mu      sync.Mutex
@@ -93,7 +94,7 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 	if l.WorkerData == contract.WorkerDataEphemeral {
 		// Nothing fetched for this attempt enters the shared cache. The work
 		// folder and this cache are siblings under the same custody root.
-		private := &Stager{root: filepath.Join(filepath.Dir(dir), "scratch", "inputs"),
+		private := &Stager{private: true, root: filepath.Join(filepath.Dir(dir), "scratch", "inputs"),
 			nas: s.nas, t: s.t, sweep: s.sweep, hub: s.hub, locks: map[string]*sync.Mutex{}}
 		for _, sub := range []string{"files", "trees", "uses", "tmp"} {
 			if err := os.MkdirAll(filepath.Join(private.root, sub), 0700); err != nil {
@@ -344,20 +345,29 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 		}
 		build = func(tmp string, reserve func(uint64) error) (uint64, error) {
 			archive := tmp + ".archive"
-			release, err := s.reserveFile(ctx, tmp, "archive", uint64(max(ref.SizeBytes, 0)))
+			bytes, err := fileDiskBytes(tmp, "archive", uint64(max(ref.SizeBytes, 0)))
 			if err != nil {
 				return 0, err
 			}
-			defer release()
+			var hold contract.DiskReservation
+			if s.sweep != nil {
+				hold, err = s.sweep.Need(s.content(ctx, key), tmp, bytes)
+				if err != nil {
+					return 0, fail("input_staging", "storage_full", "", err)
+				}
+				defer hold.Release()
+			}
 			defer os.Remove(archive)
 			if err := s.fetchInput(ctx, in.NAS, ref)(archive); err != nil {
 				return 0, err
 			}
 			// The verified archive needs no further writes. Free space already
 			// reflects its blocks, so only the unpacked tree needs a hold now.
-			release()
+			if hold != nil {
+				hold.Finish()
+			}
 			gz := in.Archive == "tar.gz"
-			bytes, err := archiveDiskBytes(ctx, archive, tmp, gz, in.UnpackedBytes)
+			bytes, err = archiveDiskBytes(ctx, archive, tmp, gz, in.UnpackedBytes)
 			if err != nil {
 				return 0, fail("input_staging", "invalid", "", err)
 			}
@@ -526,6 +536,13 @@ func manifestDiskBytes(volume string, manifest contract.FileManifest) (uint64, e
 	return budget.Bytes, nil
 }
 
+func (s *Stager) content(ctx context.Context, key string) context.Context {
+	if s.private {
+		return ctx
+	}
+	return WithWriteContent(ctx, key)
+}
+
 func (s *Stager) reserveFile(ctx context.Context, volume, name string, size uint64) (func(), error) {
 	bytes, err := fileDiskBytes(volume, name, size)
 	if err != nil {
@@ -560,7 +577,7 @@ func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fet
 		touch(path)
 		return path, 0, nil
 	}
-	release, err := s.reserveFile(ctx, s.root, "tmp/file/data", uint64(ref.SizeBytes))
+	release, err := s.reserveFile(s.content(ctx, key), s.root, "tmp/file/data", uint64(ref.SizeBytes))
 	if err != nil {
 		return "", 0, err
 	}
@@ -605,7 +622,7 @@ func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build 
 		}
 	}()
 	reserve := func(bytes uint64) error {
-		release, err := s.reserve(ctx, s.root, bytes)
+		release, err := s.reserve(s.content(ctx, key), s.root, bytes)
 		if err == nil {
 			releases = append(releases, release)
 		}

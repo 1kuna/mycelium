@@ -94,6 +94,17 @@ func TestReservationReleasesOnlyCompletedPreallocation(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	id, err := localfs.Volume(volume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	volumes := []contract.DiskVolume{{ID: id, Roots: []string{volume}}, {ID: "other", Roots: []string{volume}}}
+	paired := SampleWrites(s, volumes)
+	if paired[0].WritesUnpaired || paired[0].FreeBytes != free || len(paired[0].Writes) != 1 ||
+		paired[0].Writes[0].Peak != 16*mib || paired[0].Writes[0].Remaining != 8*mib ||
+		!paired[1].WritesUnpaired || len(paired[1].Writes) != 0 {
+		t.Fatalf("preallocation and free space came from different receipts: %+v", paired)
+	}
 	if err := CheckHeadroom(t.Context(), s, volume, 4*mib); err != nil {
 		t.Fatalf("completed allocation still counted against the hold: %v", err)
 	}
@@ -101,8 +112,35 @@ func TestReservationReleasesOnlyCompletedPreallocation(t *testing.T) {
 		t.Fatalf("pending publication lost its hold: %v", err)
 	}
 	hold.Release()
+	if settled := SampleWrites(s, volumes)[0]; len(settled.Writes) != 0 || settled.FreeBytes != free || settled.WritesUnpaired {
+		t.Fatalf("last release lost its paired free reading: %+v", settled)
+	}
 	if err := CheckHeadroom(t.Context(), s, volume, 12*mib); err != nil {
 		t.Fatalf("cleanup did not release the remaining hold: %v", err)
+	}
+}
+
+func TestSampleWritesSeparatesPrivateCopies(t *testing.T) {
+	root := t.TempDir()
+	id, err := localfs.Volume(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewSweeper().(*sweeper)
+	s.disk = func(string) (uint64, uint64, error) { return 48 * gib, 1000 * gib, nil }
+	volumes := []contract.DiskVolume{{ID: id, Roots: []string{root}}}
+	for i := 1; i <= 2; i++ {
+		ctx := WithWriteOwner(t.Context(), contract.AttemptRef{Job: "job", Attempt: i})
+		h, err := s.Need(ctx, root, mib)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Release()
+	}
+	rows := SampleWrites(s, volumes)[0].Writes
+	if len(rows) != 2 || rows[0].ID >= rows[1].ID || rows[0].Owner.Attempt != 1 || rows[1].Owner.Attempt != 2 ||
+		rows[0].Content != "" || rows[1].Content != "" || rows[0].Remaining+rows[1].Remaining != 2*mib {
+		t.Fatalf("private copies collapsed: %+v", rows)
 	}
 }
 

@@ -760,7 +760,11 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 	}
 	var hold contract.DiskReservation
 	if c.sweep != nil {
-		hold, err = c.sweep.Need(ctx, c.root, need)
+		write := ctx
+		if !req.AttemptOnly && req.PrivateRoot == "" {
+			write = files.WithWriteContent(ctx, "env/"+r.Key)
+		}
+		hold, err = c.sweep.Need(write, c.root, need)
 		if err != nil {
 			return contract.Activation{}, err
 		}
@@ -994,7 +998,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		if c.sweep != nil {
 			// The installer is done. Use physical free space for the
 			// final floor check instead of charging its entire write twice.
-			hold.Release()
+			hold.Finish()
 			if err := files.CheckHeadroom(ctx, c.sweep, c.root, 0); err != nil {
 				return marker{}, err
 			}
