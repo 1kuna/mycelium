@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net"
@@ -25,6 +26,7 @@ type Peer struct {
 
 type MemberConfig struct {
 	store.ReplicaID
+	Seed                              paged.Root
 	Log                               string
 	Clock                             contract.Clock
 	Identity                          tls.Certificate
@@ -46,6 +48,12 @@ type Member struct {
 
 func OpenMember(parent context.Context, cfg MemberConfig, program CommandProgram) (*Member, error) {
 	if cfg.Clock == nil || cfg.Tick <= 0 || program.Data == nil || len(cfg.Peers) != 2 {
+		return nil, ErrInvalidBootstrap
+	}
+	current := program.Data.Current()
+	if cfg.Seed.Index != Genesis || cfg.Seed.Term != 1 || cfg.Seed.Sequence != cfg.SealedSeq ||
+		cfg.Cluster != hex.EncodeToString(cfg.Seed.Cluster[:]) || current.Cluster != cfg.Seed.Cluster ||
+		current.Index == Genesis && current != cfg.Seed {
 		return nil, ErrInvalidBootstrap
 	}
 	root, err := os.OpenRoot(filepath.Dir(cfg.Log))
