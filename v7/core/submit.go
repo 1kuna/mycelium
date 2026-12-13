@@ -400,7 +400,11 @@ func fileStoreUnavailable(err error) bool {
 // uploaded and still has: when retention removed them since, the worker is
 // told to upload them again and retry. Call without q.mu.
 func (q *Queue) statAll(ctx context.Context, field string, held bool, files contract.FileManifest) error {
-	if q.cfg.Blobs == nil {
+	return statAll(ctx, q.cfg.Blobs, field, held, files)
+}
+
+func statAll(ctx context.Context, blobs contract.Blobs, field string, held bool, files contract.FileManifest) error {
+	if blobs == nil {
 		if len(files) > 0 {
 			return fieldErr(contract.CodeArtifactUnknown, field, "the queue has no file store")
 		}
@@ -409,7 +413,7 @@ func (q *Queue) statAll(ctx context.Context, field string, held bool, files cont
 	var findings []error
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		ref := files[name]
-		ok, err := q.cfg.Blobs.Stat(ctx, ref)
+		ok, err := blobs.Stat(ctx, ref)
 		if err != nil {
 			if held || fileStoreUnavailable(err) {
 				return err
@@ -421,7 +425,7 @@ func (q *Queue) statAll(ctx context.Context, field string, held bool, files cont
 			continue
 		}
 		if held {
-			expired, err := q.cfg.Blobs.Expired(ctx, ref)
+			expired, err := blobs.Expired(ctx, ref)
 			if err != nil {
 				return err
 			}

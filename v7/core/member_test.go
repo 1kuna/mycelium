@@ -20,7 +20,7 @@ import (
 )
 
 func TestMemberFailover(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
 	defer cancel()
 
 	var certs [3]tls.Certificate
@@ -42,6 +42,11 @@ func TestMemberFailover(t *testing.T) {
 		must(t, l.Close())
 	}
 	e := newEnv(t)
+	job := spec("restore")
+	job.Resumable, job.CheckpointPolicy = true, "local_files"
+	e.submit(job)
+	grant := e.start("publisher", "session")
+	e.blobs.add(ref(1), ref(2))
 	must(t, e.q.Close())
 	source, err := store.Open(e.cfg.DB, contract.SystemClock{})
 	must(t, err)
@@ -82,7 +87,7 @@ func TestMemberFailover(t *testing.T) {
 				cfg.Peers = append(cfg.Peers, shared.Peer{Member: uint64(j + 1), Certificate: other.Leaf, Listen: addresses[i][j], Address: addresses[j][i]})
 			}
 		}
-		m, err := OpenMember(ctx, cfg, data, t.TempDir(), api.Alerts, install.OrderedSetting)
+		m, err := OpenMember(ctx, cfg, data, t.TempDir(), e.blobs, api.Alerts, install.OrderedSetting)
 		must(t, err)
 		t.Cleanup(func() {
 			if err := m.Close(); err != nil {
@@ -105,6 +110,7 @@ func TestMemberFailover(t *testing.T) {
 		}()
 	}
 	var previous uint64
+	completion := contract.AttemptResult{Ref: grant, Machine: "publisher", Session: "session", Success: true, Released: true}
 	for round := uint64(1); round <= 2; round++ {
 		var leader *Member
 		for leader == nil {
@@ -120,6 +126,21 @@ func TestMemberFailover(t *testing.T) {
 		term := leader.LeaderTerm()
 		if round == 1 {
 			must(t, leader.SetSetting(ctx, "change", []byte("true")))
+			must(t, leader.FileStored(ctx, ref(1)))
+			ack, err := leader.PublishCheckpoint(ctx, contract.CheckpointPublication{
+				Ref: grant, Machine: completion.Machine, Session: completion.Session, Marker: ref(2),
+				Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"state": ref(1)}},
+			})
+			must(t, err)
+			if !ack.Accepted || ack.Generation != 1 {
+				t.Fatalf("checkpoint acknowledgement %+v", ack)
+			}
+		}
+		must(t, leader.Complete(ctx, completion))
+		reused, err := leader.FileReused(ctx, ref(1))
+		must(t, err)
+		if !reused {
+			t.Fatal("lost indexed file")
 		}
 		value, err := leader.Setting(ctx, "change")
 		must(t, err)
@@ -134,6 +155,26 @@ func TestMemberFailover(t *testing.T) {
 		must(t, err)
 		if reply.Binding == nil || reply.Binding.Term != term || reply.Binding.Replayed != (round == 2) {
 			t.Fatalf("wrong binding %+v", reply.Binding)
+		}
+		host, err := leader.HostState(ctx, report.Machine)
+		must(t, err)
+		if host.Machine != report.Machine {
+			t.Fatal("lost machine registration")
+		}
+		approval := contract.ParityApproval{Project: "sample", Work: "demo", Kind: "cpu", Evidence: "fixture"}
+		if round == 1 {
+			must(t, leader.SetParity(ctx, approval, false))
+		} else {
+			approvals, err := leader.Parity(ctx)
+			must(t, err)
+			if len(approvals) != 1 || approvals[0].Evidence != approval.Evidence {
+				t.Fatalf("lost approval: %+v", approvals)
+			}
+			must(t, leader.SetParity(ctx, approval, true))
+			_, err = leader.SetHostOff(ctx, contract.HostOff{Machine: report.Machine, Off: true})
+			must(t, err)
+			_, err = leader.Leave(ctx, report.Machine, true)
+			must(t, err)
 		}
 		previous = term
 		must(t, leader.Close())
