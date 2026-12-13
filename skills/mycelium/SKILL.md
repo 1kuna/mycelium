@@ -31,6 +31,8 @@ Smoke runs a plain entry offline with its frozen lock. For cached dependencies, 
 
 In a fresh project, create the adapter with `myce init --entry report --output report.json -- python scripts/report.py`. By default it runs committed `HEAD`. Commit the source and lock, ignore `.mycelium/receipts/` and the results directory, and write declared outputs inside the job folder. Test locally with `myce dev -- sh`.
 
+Porting an r6.77 job: move `advanced.diagnostics` reports into `advanced.keep_on_failure` ([kept files](references/results.md#keep-files-on-failure)), and read scratch from `MYCE_SCRATCH_DIR`, not `.scratch` in the work folder ([attempt folder](references/execution.md#attempt-folder)). Folder and glob outputs skip the staged inputs listed in `.myce-inputs.json`. Status reads `release_confirmed` where it read `execution_release` and has no `storage_attempts` ([reply fields](references/waiting.md#job-reply-fields)).
+
 Rehearse storage with `myce dev --workers 3 --storage three -- sh`. Use `single` with one worker or `nas` or `part-time` with five. Domains are simulated on temporary local disk. **One copy · no failover** means losing that base loses access to the files.
 
 Changes for `no-retained-data` workers
@@ -69,6 +71,8 @@ Keep the job ID and submission key. After an unconfirmed submission, repeat the 
 ## 3. Widen coverage
 
 A machine that cannot take your job points to a gap in the job. After submitting, read `portability.blocked[]` in `myce status JOB_ID --json`: each entry names a machine that turned the job away, its cause (`missing_variant` or `restrictive_pin`) and its execution `targets`. The submit receipt’s `portability.comparisons`, `variant_advice` in status and wait, and `myce health --project PROJECT` show what adding each missing kind could change. Read the before and after start counts for the same queue snapshot and the jobs added or displaced by tier. Each change is priced separately. Never add the estimates together. Check the lock, smoke test and outputs, plus production parity and checkpoint restore where listed. Host and accelerator peaks are reported separately when measured. Add and test missing variants, relax unnecessary pins or correct the peak. Recheck with `--resolve` before submitting updated work. Lending, memory and disk actions in that output belong to the machine's operator.
+
+For a long wait, `myce health --project PROJECT` shows the oldest ready job and each protected opening. Check how many holders still count against it. A command can finish while cleanup still holds resources. A new check-in deadline alone shows no progress.
 
 ## 4. Declare GPU and memory needs
 

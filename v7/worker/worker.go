@@ -29,6 +29,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -175,10 +176,11 @@ type worker struct {
 	asleep      bool // a sleep notice went out: no check-in until the machine wakes
 	blockedSaid bool // the macOS Local Network hint was logged for this outage
 
-	preparation  *preparation
-	buildCleanup []*env.BuildCleanupPending
-	prepLog      *contract.PreparationLog // serial builder's last failure until a successful check-in
-	prepFailures map[string]contract.EnvironmentPreparation
+	setupSuspended atomic.Bool // a setup probe failed; check for recovery at check-in
+	preparation    *preparation
+	buildCleanup   []*env.BuildCleanupPending
+	prepLog        *contract.PreparationLog // serial builder's last failure until a successful check-in
+	prepFailures   map[string]contract.EnvironmentPreparation
 }
 
 func newWorker(cfg Config) (*worker, error) {
@@ -1247,12 +1249,16 @@ func (w *worker) wheelImagesReadyLocked() bool {
 
 func (w *worker) setupBlocked() bool {
 	guard, ok := w.cfg.Runner.(interface{ SetupBlocked() bool })
-	return ok && guard.SetupBlocked()
+	blocked := ok && guard.SetupBlocked()
+	w.setupSuspended.Store(blocked)
+	return blocked
 }
 
 func (w *worker) checkin() contract.Checkin {
 	permits := w.cfg.Node.SetupPermits
-	if w.setupBlocked() {
+	// Staging and builds check their own controls before doing any work.
+	// Only a suspended worker needs to probe them again to reopen.
+	if w.setupSuspended.Load() && w.setupBlocked() {
 		permits = contract.SetupSuspended
 	}
 	w.mu.Lock()

@@ -6,17 +6,24 @@ Detail for "Results" in [the guide](../SKILL.md#8-results).
 file's size and SHA-256; then apply your project's own check. Failed jobs have
 no accepted outputs. `--attempt N` fetches a failed attempt's diagnostics.
 
-Write results as relative files in the job's folder and declare them as
-outputs: files, folders (`plots/`) or globs (`"logs/*.txt"`); don't tar them.
-An empty folder or unmatched glob fails the output contract, even after exit
-0; `execution_cause` explains it.
+Write results as relative files in the [work folder](execution.md#attempt-folder)
+and declare them as outputs: files, folders (`plots/`) or globs
+(`"logs/*.txt"`); don't tar them. Folder and glob outputs skip the inputs the
+worker staged there, listed in `.myce-inputs.json`, and every `.myce-*` name.
+To return a staged input, name it as a single-file output. An empty folder or
+unmatched glob, counted after those skips, fails the output contract even
+after exit 0; `execution_cause` explains it.
 
 ## Keep files on failure
 
 Don't exit 0 just to return logs. Declare
-`advanced: {keep_on_failure: [logs/, {path: junit.xml, format: pytest-junit}]}`;
-a failed attempt publishes them as `kept/NAME`, fetched with
+`advanced: {keep_on_failure: [run.log, {path: junit.xml, format: pytest-junit}]}`.
+Each path is one regular file in the work folder; a folder, symlink or missing
+file is skipped. A failed attempt publishes them as `kept/NAME`, fetched with
 `myce result JOB_ID --attempt N --out DIR`.
+
+An adapter with r6.77's `advanced.diagnostics` fails with `adapter_invalid`.
+Move each `diagnostics.reports` entry into `advanced.keep_on_failure` as is.
 
 ## Standalone files
 

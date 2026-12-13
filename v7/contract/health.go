@@ -70,12 +70,29 @@ type CapacityMiss struct {
 }
 
 type HealthReport struct {
-	Waiting  []WaitState      `json:"waiting,omitempty"`
-	From     time.Time        `json:"from"`
-	Now      time.Time        `json:"now"`
-	Project  string           `json:"project,omitempty"`
-	Machines []MachineHealth  `json:"machines"`
-	Webhooks *WebhookFailures `json:"webhooks,omitempty"`
+	OldestReady *ReadyWait        `json:"oldest_ready,omitempty"`
+	Openings    []OpeningProgress `json:"openings,omitempty"`
+	Waiting     []WaitState       `json:"waiting,omitempty"`
+	From        time.Time         `json:"from"`
+	Now         time.Time         `json:"now"`
+	Project     string            `json:"project,omitempty"`
+	Machines    []MachineHealth   `json:"machines"`
+	Webhooks    *WebhookFailures  `json:"webhooks,omitempty"`
+}
+
+type ReadyWait struct {
+	ID    string    `json:"id"`
+	Since time.Time `json:"since"`
+}
+
+// A finished command can still hold resources through cleanup.
+type OpeningProgress struct {
+	ID           string     `json:"id"`
+	Since        time.Time  `json:"since"`
+	Generation   uint64     `json:"generation"`
+	Holders      int        `json:"holders"`
+	StillCharged int        `json:"still_charged"`
+	LastFinish   *time.Time `json:"last_finish,omitempty"`
 }
 
 // WebhookFailures counts obligations still owed after a failed attempt.

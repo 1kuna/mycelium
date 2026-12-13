@@ -69,3 +69,37 @@ func TestProjectHealthClipsAndDeduplicatesObservedSlotHours(t *testing.T) {
 		t.Fatalf("health %+v", m)
 	}
 }
+
+func TestHealthOpeningProgress(t *testing.T) {
+	since := t0.Add(-time.Hour)
+	done := t0.Add(-time.Minute)
+	older := since.Add(-time.Hour)
+	project := contract.Spec{Project: "p"}
+	refs := []contract.AttemptRef{{Job: "finished", Attempt: 1}, {Job: "retry", Attempt: 1}}
+	v := contract.View{At: t0, Jobs: []contract.Job{
+		{ID: "head", Spec: project, State: contract.StateQueued, WaitingSince: since},
+		{ID: "other", State: contract.StateQueued, WaitingSince: older},
+		{ID: "parent", Spec: project, State: contract.StateQueued, WaitingSince: older, FanOut: &contract.FanOutState{}},
+		{ID: "blocked", Spec: project, State: contract.StateQueued, WaitingSince: older, Dependency: &contract.DependencyState{State: "blocked"}},
+		{ID: "finished", State: contract.StateSucceeded, Attempt: 1, FinishedAt: &done},
+		{ID: "retry", State: contract.StateSucceeded, Attempt: 2, FinishedAt: &t0},
+	}, Plan: contract.Plan{At: t0, Openings: map[string]*contract.Opening{"head": {Since: since, Generation: 2, Releases: refs}}},
+		Machines: []contract.MachineView{{ID: "m", Running: []contract.RunningAttempt{{Ref: refs[0], Exited: true}}}}}
+	for remaining := 1; remaining >= 0; remaining-- {
+		report := healthOf(v, "p")
+		if report.OldestReady == nil || report.OldestReady.ID != "head" || report.OldestReady.Since != since || len(report.Openings) != 1 {
+			t.Fatalf("wrong wait %+v", report)
+		}
+		row := report.Openings[0]
+		if row.StillCharged != remaining || row.Holders != 2 || row.Generation != 2 || row.LastFinish == nil || *row.LastFinish != done {
+			t.Fatalf("wrong holder progress %+v", row)
+		}
+		v.At = v.At.Add(time.Hour)
+		v.Plan.At = v.At
+		v.Machines[0].Running = nil
+	}
+	v.Jobs[0].State = contract.StateRunning
+	if got := healthOf(v, "p"); got.OldestReady != nil || len(got.Openings) != 0 {
+		t.Fatalf("stale wait %+v", got)
+	}
+}
