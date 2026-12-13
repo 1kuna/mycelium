@@ -78,6 +78,220 @@ def engine(origin):
                 access_log=None, shutdown_timeout=0.1)
 
 
+@unittest.skipUnless(os.name == "posix", "gateway requires POSIX locks")
+class QualificationTests(unittest.TestCase):
+    def setUp(self):
+        from mycelium.qualification import digest
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.client = Mock(url="test")
+        self.store = self.reopen()
+
+        def shard(name):
+            return dict(name=name, size_bytes=100, sha256=digest(name))
+
+        weights = dict(repo="example/target", revision="a" * 40, quantization="Q4_K_M",
+                       files=[shard(f"Target-Q4_K_M-{n:05}-of-00003.gguf") for n in range(1, 4)])
+        draft = dict(repo="another/draft", revision="b" * 40, quantization="BF16",
+                     files=[shard("Draft-BF16.gguf")])
+        target = dict(model="Chat", native_window=1048576, reference=weights, adapters=[], processors=[],
+                      tokenizer=digest("tokenizer"), template=digest("template"))
+        engine = dict(source="llama.cpp", revision="c" * 40, archive=digest("archive"),
+                      binary=digest("server"), environment=digest("lock"), adapter="gguf-v1")
+        speculator = dict(source=digest(draft), method="draft-dflash2", depth=4,
+                          kv_k="f16", kv_v="f16", verifier="target")
+        self.candidate = dict(target=digest(target), weights=digest(weights), provenance="reference",
+                              engine=engine, draft=speculator, kv_k="q8_0", kv_v="q8_0",
+                              batch=512, microbatch=256, cores=1, threads=1, offload="all",
+                              cards=1, slots=1, window=272000, flags={"fit": "off", "kv-unified": True})
+        self.manifest = dict(schema=1, target=target, draft_sources=[draft], candidates=[self.candidate],
+                             suite=digest("suite"), policy=digest("policy"), workloads=["long"])
+        self.hardware = dict(os="linux", arch="arm64", cpu="example", isa="asimd", backend="cuda",
+                             device="accelerator", layout="unified", ram_bytes=64 << 30, device_bytes=None,
+                             topology="one", driver="1", runtime="2")
+        self.bind_report()
+
+    def reopen(self):
+        from mycelium.qualification import QualificationStore
+        return QualificationStore(self.root, self.client)
+
+    def bind_report(self):
+        from mycelium.qualification import digest
+        samples = [dict(sequences=1, prompt_tokens=262200, output_tokens=32,
+                        prefill_us=1000, decode_us=t, elapsed_us=1000 + t) for t in (10, 20, 30)]
+        self.report = dict(schema=1, manifest=digest(self.manifest), candidate=digest(self.candidate),
+                           execution=digest(self.hardware), harness="v1", trial="one", disposition="pass",
+                           cells={"long": samples}, limits={"combined_bytes": 27 << 30}, failures=[])
+
+    def accept(self):
+        import hashlib
+        data = json.dumps(self.report).encode()
+        ref = dict(sha256=hashlib.sha256(data).hexdigest(), size_bytes=len(data))
+        self.client.get.return_value = dict(id="eval", attempt=1, state="succeeded", exit_code=0,
+                                            release_confirmed=True, finished_at="2026-12-13T10:00:00Z",
+                                            spec={"class": "eval", "project": "fixture"},
+                                            output_refs={"report.json": ref})
+        return data
+
+    def record(self):
+        return self.store.record(self.manifest, self.hardware, "eval", self.accept())
+
+    def test_canonical_identity_and_complete_sources(self):
+        from mycelium.qualification import digest, parse_manifest
+        self.assertEqual(digest(self.manifest), digest(dict(reversed(list(self.manifest.items())))))
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            parse_manifest('{"schema":1,"schema":2}')
+        with self.assertRaises(ValueError):
+            digest({"seconds": 1.0})
+        for source in (self.manifest["target"]["reference"], *self.manifest["draft_sources"]):
+            files = source["files"]
+            with patch.dict(source, files=files[:-1]), self.assertRaisesRegex(ValueError, "shards"):
+                self.record()
+            with patch.dict(source, files=files + files), self.assertRaisesRegex(ValueError, "shards"):
+                self.record()
+        draft = self.manifest["draft_sources"][0]
+        draft["files"][0]["sha256"] = digest("other")
+        with self.assertRaisesRegex(ValueError, "draft"):
+            self.record()
+        self.candidate["draft"]["source"] = digest(draft)
+        with self.assertRaisesRegex(ValueError, "report"):
+            self.record()
+
+    def test_verified_receipts_and_measurement_only_import(self):
+        data = self.accept()
+        with self.assertRaisesRegex(ValueError, "accepted"):
+            self.store.record(self.manifest, self.hardware, "eval", data + b" ")
+        for invalid in (dict(state="failed"), dict(release_confirmed=False), dict(id="other")):
+            with patch.dict(self.client.get.return_value, invalid), self.assertRaisesRegex(ValueError, "accepted"):
+                self.store.record(self.manifest, self.hardware, "eval", data)
+        with self.assertRaisesRegex(ValueError, "historical"):
+            self.store.record(self.manifest, self.hardware, "eval", data, measurement=self.report)
+        self.report["cells"]["long"].pop()
+        with self.assertRaisesRegex(ValueError, "samples"):
+            self.record()
+        data = self.accept()
+        self.report["disposition"] = "measured"
+        recipe = self.store.record(self.manifest, self.hardware, "eval", data, measurement=self.report)
+        with self.assertRaisesRegex(ValueError, "passing"):
+            self.store.approve("scope", recipe, self.store.generation)
+        self.client.get.side_effect = AssertionError("result expired")
+        self.assertEqual(self.reopen().read(recipe)["report"], self.report)
+
+    def test_only_complete_passes_can_be_approved(self):
+        sample = self.report["cells"]["long"][0]
+        for invalid in (dict(sequences=2), dict(prompt_tokens=272000)):
+            with patch.dict(sample, invalid), self.assertRaisesRegex(ValueError, "capacity"):
+                self.record()
+        self.report["failures"] = ["wrong_answer"]
+        with self.assertRaisesRegex(ValueError, "failures"):
+            self.record()
+        self.report["disposition"] = "fail"
+        failed = self.record()
+        with self.assertRaisesRegex(ValueError, "passing"):
+            self.store.approve("scope", failed, self.store.generation)
+
+    def test_permanent_binding_and_trial_identity(self):
+        from mycelium.qualification import digest
+        recipe = self.record()
+        generation = self.store.generation
+        self.assertEqual(self.record(), recipe)
+        self.assertEqual(self.store.generation, generation)
+        self.report["limits"]["combined_bytes"] += 1
+        with self.assertRaisesRegex(ValueError, "conflicting"):
+            self.record()
+        self.store.revoke(recipe)
+        self.store = self.reopen()
+        self.manifest["target"]["template"] = digest("new template")
+        self.candidate["target"] = digest(self.manifest["target"])
+        self.bind_report()
+        with self.assertRaisesRegex(ValueError, "already bound"):
+            self.record()
+
+    def test_scope_and_concurrent_revocation(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        original = self.record()
+        self.store.approve("one", original, self.store.generation)
+        self.hardware["driver"] = "2"
+        with self.assertRaisesRegex(ValueError, "report"):
+            self.record()
+        self.bind_report()
+        second = self.record()
+        self.store.approve("one", second, self.store.generation)
+        generation, recipes = self.store.active("one", "Chat")
+        self.assertEqual(set(recipes), {original, second})
+        self.assertEqual(self.store.active("one", "chat")[1], {})
+        self.assertEqual(self.store.active("two", "Chat")[1], {})
+        other = self.reopen()
+        race = Barrier(2)
+
+        def revoke():
+            race.wait()
+            other.revoke(original)
+
+        with ThreadPoolExecutor(1) as pool:
+            done = pool.submit(revoke)
+            race.wait()
+            try:
+                self.store.approve("two", original, generation)
+            except ValueError as exc:
+                self.assertIn("stale", str(exc))
+            done.result()
+        store = self.reopen()
+        self.assertEqual(set(store.active("one", "Chat")[1]), {second})
+        self.assertEqual(store.active("two", "Chat")[1], {})
+        with self.assertRaisesRegex(ValueError, "revoked"):
+            store.approve("two", original, store.generation)
+
+    def test_crash_before_index_replace_and_stale_approval(self):
+        from mycelium.checkpoint import _atomic_local
+
+        def interrupt(path, data):
+            if path == self.store.index:
+                raise OSError("interrupted")
+            _atomic_local(path, data)
+
+        with patch("mycelium.qualification._atomic_local", interrupt), self.assertRaises(OSError):
+            self.record()
+        store = self.reopen()
+        self.assertEqual(store.active("one", "Chat"), (0, {}))
+        orphan, = self.root.glob("*.record")
+        with self.assertRaisesRegex(ValueError, "uncommitted"):
+            store.approve("one", orphan.stem, 0)
+        recipe = self.record()
+        generation = store.generation
+        with patch("mycelium.qualification._atomic_local", interrupt), self.assertRaises(OSError):
+            store.approve("one", recipe, generation)
+        self.reopen().revoke(recipe)
+        with self.assertRaisesRegex(ValueError, "stale"):
+            store.approve("one", recipe, generation)
+        self.assertEqual(self.reopen().active("one", "Chat")[1], {})
+        orphan.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "digest"):
+            store.read(recipe)
+
+    def test_lost_revocation_reply(self):
+        from mycelium.checkpoint import _atomic_local
+
+        def lose_reply(path, data):
+            _atomic_local(path, data)
+            raise OSError("interrupted")
+
+        recipe = self.record()
+        self.store.approve("scope", recipe, self.store.generation)
+        generation = self.store.generation
+        with patch("mycelium.qualification._atomic_local", lose_reply), self.assertRaises(OSError):
+            self.store.revoke(recipe)
+        reopened = self.reopen()
+        reopened.revoke(recipe)
+        self.assertEqual(reopened.active("scope", "Chat"), (generation + 1, {}))
+        with self.assertRaisesRegex(ValueError, "stale"):
+            reopened.approve("scope", recipe, generation)
+
+
 @unittest.skipUnless(importlib.util.find_spec("aiohttp"), "install the serving extra")
 class StartupTests(unittest.IsolatedAsyncioTestCase):
     def one_worker(self):
