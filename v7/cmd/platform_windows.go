@@ -31,6 +31,9 @@ func platformCommand(args []string, in io.Reader, out io.Writer) (bool, error) {
 	if len(args) == 2 && args[1] == "runner-remove" {
 		return true, winaccount.Remove("")
 	}
+	if len(args) == 2 && args[1] == "remove-retired-host-bridge" {
+		return true, install.RemoveRetiredHostBridge()
+	}
 	if len(args) >= 2 && args[1] == "qualify" {
 		return true, windowsQualification(out, len(args) == 3 && args[2] == "--retry")
 	}
