@@ -137,6 +137,12 @@ func (p *local) Sample(ctx context.Context, attempts []contract.Process) (contra
 	p.lastAt = s.At
 	s.FreeCPUs = float64(inv.LogicalCPUs) * p.cpu.idle(cpuTicks{busy, all})
 	s.Disk = volumes(p.cfg.StateRoot, p.cfg.CacheRoot)
+	state, cache := false, false
+	for _, v := range s.Disk {
+		state = state || v.StateRoot
+		cache = cache || v.CacheRoot
+	}
+	s.DiskStale = p.cfg.StateRoot != "" && !state || p.cfg.CacheRoot != "" && !cache
 
 	o := ownerSignals()
 	s.Owner = pres

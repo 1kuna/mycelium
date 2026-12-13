@@ -13,6 +13,7 @@ import (
 
 // route is one way a job can run: one variant on one machine.
 type route struct {
+	writes      diskDemand
 	j           *job
 	m           *machine
 	vi          int
@@ -182,6 +183,10 @@ func (r *route) sizeHost() {
 		r.cores = float64(v.CPUCores)
 	}
 	r.scratch = clampBytes(r.j.v.PrivateDisk.DiskDemand(*v, r.m.v, true))
+	if r.m.volumes.space != nil {
+		r.writes = setupDemand(r.j.v, *v, r.m.v, nil, 0)
+		r.scratch = clampBytes(r.writes.state)
+	}
 	r.wholeHost = v.Exclusive && v.Cards == 0
 	lane, _ := r.m.v.Inventory.Lane(v.Target)
 	r.guestRAM = lane.RAMPool
@@ -220,7 +225,7 @@ func (p *pass) eligibleRoute(j *job, vi int, m *machine, v *contract.Variant, e 
 		r.ruled = "too little guest memory for its expected peak"
 	case r.cores > cpuCapacity(m.v):
 		r.ruled = "too few cores"
-	case r.scratch > m.diskCeil:
+	case !r.diskPossible():
 		r.ruled = "too little disk above the floor"
 	}
 	if r.ruled != "" {
@@ -284,7 +289,7 @@ func (p *pass) eligibleRoute(j *job, vi int, m *machine, v *contract.Variant, e 
 	if r.block != nil {
 		return r
 	}
-	if m.disk < r.scratch {
+	if !r.diskFits() {
 		r.diskBlocked = true
 		by := p.soon(m)
 		b := p.reason(contract.ReasonWaitingForRoom, m.v.ID, &by, diskDeficit)
@@ -486,7 +491,7 @@ func (p *pass) forecastFences(r *route, start time.Time) fenceCheck {
 		return fenceCheck{refused: yield}
 	}
 	sameHost := yield != nil && yield.r.m == m
-	if sameHost && (m.disk < yield.r.scratch || !m.fitsHost(yield.r, yield.released)) {
+	if sameHost && (!yield.r.diskFits() || !m.fitsHost(yield.r, yield.released)) {
 		return fenceCheck{refused: yield}
 	}
 
@@ -634,7 +639,8 @@ func StaticFit(j *contract.JobView, v *contract.Variant, mv *contract.MachineVie
 	if float64(max(v.MinCPUCores, v.CPUCores)) > cpuCapacity(mv) {
 		findings = append(findings, "too few cores")
 	}
-	if slices.ContainsFunc(mv.Sample.Disk, func(vol contract.DiskVolume) bool {
+	room := newDiskRoom(mv)
+	if room.space != nil && !room.fits(setupDemand(j, *v, mv, nil, 0), true) || room.space == nil && slices.ContainsFunc(mv.Sample.Disk, func(vol contract.DiskVolume) bool {
 		return j.PrivateDisk.DiskDemand(*v, mv, true) > vol.TotalBytes-min(vol.TotalBytes, vol.FloorBytes)
 	}) {
 		findings = append(findings, "too little disk above the floor")

@@ -19,7 +19,7 @@ import (
 // can land outside dest, even through a symlink an earlier entry made;
 // symlinks must point inside the tree, and only folders, regular files and
 // such symlinks are accepted.
-func untarFile(archive, dest string, gz bool, limit int64) error {
+func untarFile(ctx context.Context, archive, dest string, gz bool, limit int64) error {
 	tr, closeArchive, err := openArchive(archive, gz)
 	if err != nil {
 		return err
@@ -32,6 +32,9 @@ func untarFile(archive, dest string, gz bool, limit int64) error {
 	defer root.Close()
 	var written int64
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		h, err := tr.Next()
 		if err == io.EOF {
 			return nil

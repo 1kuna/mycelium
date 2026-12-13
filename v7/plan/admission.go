@@ -33,13 +33,14 @@ type verdict struct {
 func (p *pass) admit(a admission, commit bool) verdict {
 	m, r := a.m, a.start
 	free, held, key := m.setupFree, m.preparationHeld, m.preparationKey
+	prior := m.volumes
 	cpu, disk, staging := m.cpu, m.disk, m.preparationDisk
 	var result verdict
 	if m.block != nil && (r != nil || p.s.ProtectOpenings) {
 		return verdict{deficit: cmp.Or(m.block.Detail, m.block.Code)}
 	}
 	if r != nil {
-		if m.disk < r.scratch {
+		if !r.diskFits() {
 			return verdict{deficit: diskDeficit}
 		}
 		if m.setupFree <= 0 && r.missing == nil {
@@ -73,14 +74,24 @@ func (p *pass) admit(a admission, commit bool) verdict {
 		// A live build is already in the reading. Shared recipes charge
 		// the largest staging request once. Earlier executors reserved
 		// only a permit and positive RAM.
+		if m.volumes.space != nil {
+			demand := diskDemand{}
+			demand.share("env/"+a.key, uint64(a.disk))
+			if !m.volumes.fits(demand, false) {
+				result.deficit = diskDeficit
+			}
+			m.volumes = m.volumes.charge(demand)
+		}
 		if p.s.ProtectOpenings && m.v.Environments[a.key].State != contract.EnvironmentBuilding && m.v.BuildRAM == 0 {
 			m.preparationDisk = max(staging, a.disk)
-			m.disk -= m.preparationDisk - staging
+			if m.volumes.space == nil {
+				m.disk -= m.preparationDisk - staging
+			}
 			if key == "" {
 				m.cpu--
 			}
 			switch {
-			case m.disk < 0:
+			case m.volumes.space == nil && m.disk < 0:
 				result.deficit = diskDeficit
 			case m.cpu < 0:
 				result.deficit = "waiting for a builder core"
@@ -102,6 +113,7 @@ func (p *pass) admit(a admission, commit bool) verdict {
 		}
 		m.setupFree, m.preparationHeld, m.preparationKey = free, held, key
 		m.cpu, m.disk, m.preparationDisk = cpu, disk, staging
+		m.volumes = prior
 	}
 	return result
 }

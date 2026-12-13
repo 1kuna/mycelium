@@ -48,6 +48,7 @@ type Config struct {
 	StoreVolume       func() string // cached filesystem identity; no I/O under q.mu
 	StoreDemand       func() uint64 // atomic read of upload admission demand
 
+	legacyDisk      bool // pre-volume command programs replay their original placement and delivery
 	protectOpenings bool // candidate for recorded replay before MY-71 rollout
 }
 

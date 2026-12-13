@@ -87,7 +87,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			q.mu.state.Unlock()
 			return contract.CheckinReply{}, err
 		}
-		if reply, ok := q.heartbeat(c); ok {
+		if reply, ok := q.heartbeat(q.diskReport(c)); ok {
 			q.mu.state.Unlock()
 			return reply, nil
 		}
@@ -101,6 +101,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	}
 	now := q.clock.Now()
 	var reply contract.CheckinReply
+	c = q.diskReport(c)
 	changed, err := q.local().reconcileCheckin(c, now, &reply)
 	if err != nil {
 		return contract.CheckinReply{}, err
@@ -145,10 +146,62 @@ func (q *Queue) heartbeat(c contract.Checkin) (contract.CheckinReply, bool) {
 	return reply, true
 }
 
+// The worker timestamps the free-space reading independently of memory.
+// A retransmission cannot supersede newer receipts in the same session.
+// Pre-timestamp workers keep their scalar checks until upgraded.
+func (q *Queue) diskReport(c contract.Checkin) contract.Checkin {
+	s := &c.Sample
+	if m := q.machines[c.Machine]; m != nil && m.rec.Session == c.Session && s.DiskAt.Before(m.sample.DiskAt) {
+		s.DiskAt, s.Disk, s.DiskStale = m.sample.DiskAt, m.sample.Disk, true
+		return c
+	}
+	if !s.HasVolumeLedger() {
+		return c
+	}
+	if s.DiskAt.IsZero() {
+		stale := s.DiskStale
+		c.Sample = legacyDiskSample(*s)
+		c.Sample.DiskStale = stale
+		return c
+	}
+	var state, cache bool
+	seen := map[uint64]bool{}
+	for _, v := range s.Disk {
+		if v.WritesUnpaired || v.ID == "" || v.StateRoot && state || v.CacheRoot && cache {
+			s.DiskStale = true
+		}
+		state, cache = state || v.StateRoot, cache || v.CacheRoot
+		for _, row := range v.Writes {
+			if row.ID == 0 || seen[row.ID] || row.Remaining > row.Peak {
+				s.DiskStale = true
+			}
+			seen[row.ID] = true
+		}
+	}
+	s.DiskStale = s.DiskStale || !state || !cache
+	return c
+}
+
+func legacyDiskSample(sample contract.Sample) contract.Sample {
+	sample.DiskStale = false
+	if sample.HasVolumeLedger() {
+		sample.Disk = slices.Clone(sample.Disk)
+		for i := range sample.Disk {
+			v := &sample.Disk[i]
+			v.CacheRoot, v.StateRoot, v.WritesUnpaired = false, false, false
+			v.Writes = nil
+		}
+	}
+	return sample
+}
+
 // Reconciliation builds directives in private. Deletion acknowledgements
 // are filled in by the transaction when it checks the retained attempt.
 func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *contract.CheckinReply) (bool, error) {
 	q := d.Queue
+	if q.cfg.legacyDisk {
+		c.Sample = legacyDiskSample(c.Sample)
+	}
 	m := q.machines[c.Machine]
 	if m == nil && c.Inventory == nil {
 		// A machine the queue doesn't know (new, or forgotten after it left
@@ -310,7 +363,7 @@ func (d decision) reconcileCheckin(c contract.Checkin, now time.Time, reply *con
 				return err
 			}
 		}
-		if !q.cfg.protectOpenings && len(jobs) > 0 && q.legacyPreparationRoom(w, rec, c) {
+		if !q.cfg.protectOpenings && !c.Sample.HasVolumeLedger() && len(jobs) > 0 && q.legacyPreparationRoom(w, rec, c) {
 			q.offerPreparation(w, rec, c, jobs, reply)
 		}
 		changed = len(w.jobs)+len(w.attempts)+len(w.machines) > 0
@@ -344,7 +397,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	preparing := reply.Recipe != nil || c.BuildCleanup || c.BuildRAM > 0 || contract.OtherPreparation(c.Environments, "") != ""
 	if changed || m.setupPermits != c.SetupPermits || m.preparing != preparing || m.buildRAM != c.BuildRAM || m.rec.InteractiveReserveGB > 0 && m.supportsSharedHost != c.SupportsSharedHost ||
 		roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || awaitingRAM(&m.rec, m.sample) != awaitingRAM(&m.rec, c.Sample) ||
-		!slices.Equal(m.ready, c.Ready) ||
+		!slices.Equal(m.ready, c.Ready) || c.Sample.HasVolumeLedger() && !slices.Equal(m.cached, c.Cached) ||
 		m.prewarm != c.Prewarm || m.custodyIncomplete != custodyIncomplete || m.publicEnvironments != c.PublicEnvironments ||
 		!sameEnvironments(m.environments, c.Environments) || !maps.Equal(m.buildStaging, c.BuildStaging) ||
 		(m.buildStaging == nil) != (c.BuildStaging == nil) {
@@ -382,15 +435,24 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	scratch, waiting := q.plan.DiskNeed[c.Machine]
 	for _, vol := range c.Sample.Disk {
 		want, wanted := scratch, waiting
+		var pending uint64
+		for _, row := range vol.Writes {
+			pending = contract.AddBytes(pending, row.Remaining)
+		}
+		if volumes := q.plan.VolumeNeed[c.Machine]; volumes != nil {
+			want, wanted = volumes[vol.ID]
+		}
 		if c.Machine == q.cfg.StoreHost && q.cfg.StoreVolume != nil && vol.ID == q.cfg.StoreVolume() && q.cfg.StoreDemand != nil {
 			if demand := q.cfg.StoreDemand(); demand > 0 {
-				want, wanted = max(scratch, demand), true
+				want, wanted = max(want, contract.AddBytes(pending, demand)), true
 			}
 		}
 		if wanted && (vol.FreeBytes < vol.FloorBytes || vol.FreeBytes-vol.FloorBytes < want) {
 			if reply.DiskNeed == nil {
 				reply.DiskNeed = map[string]uint64{}
 			}
+			// The worker sweep already deducts live reservations.
+			want -= min(want, pending)
 			reply.DiskNeed[vol.ID] = want
 		}
 	}
@@ -689,7 +751,7 @@ func (q *Queue) afterRelease(w *txn, job string) {
 // roomChanged reports a change in free room at the granularity jobs ask
 // for: one core or one GiB.
 func roomChanged(a, b contract.Sample, scratch uint64) bool {
-	if a.DarwinRepair != b.DarwinRepair || a.MemoryStale != b.MemoryStale || a.AtDiskFloor() != b.AtDiskFloor() || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
+	if a.DiskStale != b.DiskStale || a.DarwinRepair != b.DarwinRepair || a.MemoryStale != b.MemoryStale || a.AtDiskFloor() != b.AtDiskFloor() || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
 		return true
 	}
 	for i := range a.Pools {
@@ -706,7 +768,7 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 		fits := func(v contract.DiskVolume) bool {
 			return v.FreeBytes >= v.FloorBytes && v.FreeBytes-v.FloorBytes >= scratch
 		}
-		if x.ID != y.ID || x.FloorBytes != y.FloorBytes || x.TotalBytes != y.TotalBytes ||
+		if !slices.Equal(x.Writes, y.Writes) || x.WritesUnpaired != y.WritesUnpaired || x.StateRoot != y.StateRoot || x.CacheRoot != y.CacheRoot || x.ID != y.ID || x.FloorBytes != y.FloorBytes || x.TotalBytes != y.TotalBytes ||
 			x.FreeBytes>>30 != y.FreeBytes>>30 || scratch > 0 && x.FreeBytes != y.FreeBytes || fits(x) != fits(y) {
 			return true
 		}
@@ -725,7 +787,10 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 	sample := c.Sample
 	mv := &contract.MachineView{Inventory: inv, PublicEnvironments: c.PublicEnvironments, BuildStaging: c.BuildStaging}
 	mv.SetupPermits, mv.PreparationHeld, mv.Environments = c.SetupPermits, c.BuildCleanup, c.Environments
-	mv.Ready, mv.AwaitingRAM = c.Ready, awaitingRAM(rec, sample)
+	if p := rec.Preparation; p != nil && (c.BuildCleanup || c.BuildRAM > 0 || c.Environments[p.Key].State == contract.EnvironmentBuilding) {
+		mv.PreparationKey, mv.PreparationBytes = p.Key, p.DiskBytes
+	}
+	mv.Ready, mv.Cached, mv.AwaitingRAM = c.Ready, c.Cached, awaitingRAM(rec, sample)
 	mv.CustodyIncomplete = c.Ledger != "" && !c.LedgerComplete
 	mv.ID, mv.Role, mv.Sample, mv.BuildRAM = rec.ID, inv.Role, sample, c.BuildRAM
 	mv.DevicesOff, mv.Off, mv.Fresh = rec.DevicesOff, rec.Off, true
@@ -770,9 +835,8 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 				jobs[i].Group = j.Parent
 			}
 		}
-		if a.Machine == rec.ID && !inv.RetainsData(0) ||
-			len(heads) > 0 && a.Machine != rec.ID && q.machines[a.Machine] != nil && !q.machines[a.Machine].rec.Inventory.RetainsData(0) {
-			jobs[i].PrivateDisk = attemptDisk(j)
+		if (a.Machine == rec.ID || len(heads) > 0) && jobs[i].SetupDisk == nil {
+			setDisk(&jobs[i], j)
 		}
 		if held && a.Executable() && j.Attempt == a.Ref.Attempt {
 			if a.Unsent && a.Machine != rec.ID {
@@ -816,7 +880,7 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 		if j.Parent != "" && v.Group == "" {
 			v.Group, v.GroupLimit = j.Parent, j.Opening.GroupLimit
 		}
-		v.PrivateDisk = attemptDisk(j)
+		setDisk(&v, j)
 		v.EnvironmentHeadroomUntil = j.EnvironmentHeadroomUntil
 		v.Ephemeral = j.Spec.WorkerData == contract.WorkerDataEphemeral
 		index[id] = len(jobs)
@@ -850,12 +914,13 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 		return true
 	})
 	sample := c.Sample
-	if len(starts) == 0 && (!q.cfg.protectOpenings || len(jobs) == 0) {
+	orderedBuilder := q.cfg.protectOpenings || sample.HasVolumeLedger()
+	if len(starts) == 0 && (!orderedBuilder || len(jobs) == 0) {
 		return nil
 	}
 	var builderHeads []string
 	var builderDisk uint64
-	if recipe != "" && q.cfg.protectOpenings {
+	if recipe != "" && orderedBuilder {
 		builderHeads, builderDisk = q.builderOpeningInputs(w, rec, c)
 	}
 	heads := slices.Clone(builderHeads)
@@ -874,7 +939,15 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 	// Deliver the builder at its original rank, using the same ledger as
 	// starts on both sides of it. A failed probe leaves no reservation.
 	offerBuilder := func() {
-		if delivery.AdmitPreparation(builderHeads, recipe, builderDisk) && q.cfg.protectOpenings && len(jobs) > 0 {
+		if sample.HasVolumeLedger() {
+			jobs = slices.DeleteFunc(jobs, func(id string) bool {
+				j := w.jobOr(id)
+				view := q.capacityJob(j, w.jobOr(j.Parent))
+				setDisk(&view, j)
+				return !delivery.CanStage(view, recipe)
+			})
+		}
+		if orderedBuilder && len(jobs) > 0 && delivery.AdmitPreparation(builderHeads, recipe, builderDisk) {
 			q.offerPreparation(w, rec, c, jobs, reply)
 		}
 		recipe = ""
@@ -899,7 +972,7 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 		// A stale report (including a retransmission) or the initial
 		// session handshake supplies no capacity verdict. Wait for the
 		// next paired sample before deciding whether to withdraw.
-		if sample.MemoryStale || mv.AwaitingRAM || sample.At.IsZero() && len(sample.Pools) == 0 {
+		if sample.MemoryStale || sample.DiskStale || mv.AwaitingRAM || sample.At.IsZero() && len(sample.Pools) == 0 {
 			continue
 		}
 		if a.Unsent {
@@ -946,7 +1019,7 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 		}
 		reply.Directives = append(reply.Directives, d)
 	}
-	if q.cfg.protectOpenings && recipe != "" && len(jobs) > 0 {
+	if orderedBuilder && recipe != "" && len(jobs) > 0 {
 		offerBuilder()
 	}
 	return nil

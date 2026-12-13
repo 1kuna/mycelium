@@ -79,7 +79,7 @@ func (p *pass) fitsOpening(r *route, refs []contract.AttemptRef) ([]string, bool
 	if r.m == nil {
 		return nil, true // a peer competes only for the shared concurrency slots
 	}
-	if r.m.disk < r.scratch || r.m.setupFree < 1 {
+	if !r.diskFits() || r.m.setupFree < 1 {
 		return nil, false
 	}
 	return r.m.fit(r, func(h *holder) bool {
@@ -139,7 +139,7 @@ func (p *pass) chooseOpening(j *job, routes []*route) (*route, *contract.Opening
 	var choices []*route
 	candidates := map[*route]*contract.Opening{}
 	for _, r := range routes {
-		if !r.open() || r.prepare || r.missing != nil || r.fence != nil || r.m.disk < r.scratch {
+		if !r.open() || r.prepare || r.missing != nil || r.fence != nil || !r.diskFits() {
 			continue
 		}
 		if old != nil && old.Machine == r.m.v.ID && old.Variant == r.vi && old.Cores == r.cores &&

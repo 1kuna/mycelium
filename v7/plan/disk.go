@@ -1,0 +1,249 @@
+package plan
+
+import (
+	"maps"
+
+	"slices"
+
+	"mycelium/v7/contract"
+)
+
+// State and cache can be two roots of one allocation pool. Each room
+// carries the actual pending writes plus the unmaterialized portion of
+// every active grant. Probes copy the room and share immutable maps.
+type diskRoom struct {
+	state, cache string
+	space        map[string]volume
+	cached       map[string]bool
+	shared       map[string]uint64
+	private      map[contract.AttemptRef]uint64
+}
+
+type volume struct {
+	free, limit, committed uint64
+	below                  bool
+}
+
+type diskDemand struct {
+	state, cache uint64
+	shared       map[string]uint64
+}
+
+func newDiskRoom(m *contract.MachineView) diskRoom {
+	var d diskRoom
+	for _, v := range m.Sample.Disk {
+		if v.StateRoot {
+			d.state = v.ID
+		}
+		if v.CacheRoot {
+			d.cache = v.ID
+		}
+	}
+	if d.state == "" && d.cache == "" {
+		return d
+	}
+	d.space = map[string]volume{}
+	d.cached = map[string]bool{}
+	d.shared = map[string]uint64{}
+	d.private = map[contract.AttemptRef]uint64{}
+	for _, v := range m.Sample.Disk {
+		room := volume{free: v.FreeBytes - min(v.FreeBytes, v.FloorBytes), limit: v.TotalBytes - min(v.TotalBytes, v.FloorBytes), below: v.FreeBytes < v.FloorBytes || v.WritesUnpaired}
+		for _, row := range v.Writes {
+			room.committed = contract.AddBytes(room.committed, row.Remaining)
+			if row.Content != "" && v.ID == d.cache {
+				d.shared[row.Content] = contract.AddBytes(d.shared[row.Content], row.Peak)
+			} else if row.Content == "" && row.Owner.Job != "" && v.ID == d.state {
+				d.private[row.Owner] = contract.AddBytes(d.private[row.Owner], row.Peak)
+			}
+		}
+		d.space[v.ID] = room
+	}
+	for _, key := range m.Cached {
+		d.cached[key] = true
+	}
+	for _, key := range m.Ready {
+		d.cached["env/"+key] = true
+	}
+	if m.PreparationKey != "" && m.PreparationBytes > 0 {
+		pending := diskDemand{}
+		pending.share("env/"+m.PreparationKey, m.PreparationBytes)
+		d = d.charge(pending)
+	}
+	return d
+}
+
+func (d *diskDemand) share(key string, size uint64) {
+	if size == 0 {
+		return
+	}
+	if d.shared == nil {
+		d.shared = map[string]uint64{}
+	}
+	d.shared[key] = max(d.shared[key], size)
+}
+
+func setupDemand(j *contract.JobView, v contract.Variant, m *contract.MachineView, a *contract.RunningAttempt, private uint64) diskDemand {
+	d := j.PrivateDisk
+	growth := max(d.ScratchBytes, d.MinScratchBytes, v.MinScratch)
+	growth = contract.AddBytes(growth, contract.AddBytes(d.OutputBytes, d.CheckpointBytes))
+	if a != nil && !a.Launching {
+		return diskDemand{state: growth}
+	}
+	var demand diskDemand
+	privateInputs := j.Ephemeral || !m.Inventory.RetainsData(0)
+	if j.SetupDisk == nil {
+		demand.state = d.InputBytes
+	} else {
+		demand.state = j.SetupDisk.Copies
+		if privateInputs {
+			demand.state = contract.AddBytes(demand.state, j.SetupDisk.UnkeyedCache)
+		} else {
+			demand.cache = j.SetupDisk.UnkeyedCache
+		}
+		for key, size := range j.SetupDisk.Cache {
+			if privateInputs {
+				demand.state = contract.AddBytes(demand.state, size)
+			} else {
+				demand.share(key, size)
+			}
+		}
+	}
+	addRecipe := func(r *contract.EnvironmentRecipe) {
+		if r == nil {
+			return
+		}
+		size := r.BuildDisk(m.BuildStaging)
+		if !m.Inventory.RetainsData(0) || j.Ephemeral && !r.IsolatedImage() && !r.LockedWheels() && !v.RetainsPublicEnvironment(m) {
+			demand.state = contract.AddBytes(demand.state, size)
+		} else if !slices.Contains(m.Ready, r.Key) {
+			demand.share("env/"+r.Key, size)
+		}
+	}
+	addRecipe(v.Environment)
+	for i := range v.SidecarEnvironments {
+		addRecipe(&v.SidecarEnvironments[i])
+	}
+	demand.state -= min(private, demand.state)
+	demand.state = contract.AddBytes(demand.state, growth)
+	return demand
+}
+
+// additional returns the incremental charge on one physical volume.
+func (d diskRoom) additional(w diskDemand, id string) uint64 {
+	var n uint64
+	if id == d.state {
+		n = w.state
+	}
+	if id == d.cache {
+		n = contract.AddBytes(n, w.cache)
+		for key, size := range w.shared {
+			if !d.cached[key] {
+				n = contract.AddBytes(n, size-min(size, d.shared[key]))
+			}
+		}
+	}
+	return n
+}
+
+func (d diskRoom) fits(w diskDemand, ceiling bool) bool {
+	if d.state == "" || d.cache == "" {
+		return ceiling
+	}
+	for id, v := range d.space {
+		n := d.additional(w, id)
+		if ceiling {
+			if n > v.limit {
+				return false
+			}
+		} else if v.below || contract.AddBytes(v.committed, n) > v.free {
+			return false
+		}
+	}
+	return true
+}
+
+func (d diskRoom) charge(w diskDemand) diskRoom {
+	d.space = maps.Clone(d.space)
+	for id, v := range d.space {
+		v.committed = contract.AddBytes(v.committed, d.additional(w, id))
+		d.space[id] = v
+	}
+	if len(w.shared) > 0 {
+		d.shared = maps.Clone(d.shared)
+		for key, size := range w.shared {
+			d.shared[key] = max(size, d.shared[key])
+		}
+	}
+	return d
+}
+
+func (r *route) diskFits() bool {
+	if r.m.volumes.space != nil {
+		return r.m.volumes.fits(r.writes, false)
+	}
+	return r.m.disk >= r.scratch
+}
+
+func (r *route) diskPossible() bool {
+	if r.m.volumes.space != nil {
+		return r.m.volumes.fits(r.writes, true)
+	}
+	return r.m.diskCeil >= r.scratch
+}
+
+func (p *pass) reclaim(r *route) {
+	m := r.m
+	id := m.v.ID
+	if m.volumes.space == nil {
+		need := uint64(r.scratch)
+		if r.missing != nil {
+			need = max(need, r.preparationDisk())
+		}
+		p.out.DiskNeed[id] = max(p.out.DiskNeed[id], need)
+		return
+	}
+	for volume, v := range m.volumes.space {
+		need := contract.AddBytes(v.committed, m.volumes.additional(r.writes, volume))
+		if !v.below && v.free >= need {
+			continue
+		}
+		if p.out.VolumeNeed == nil {
+			p.out.VolumeNeed = map[string]map[string]uint64{}
+		}
+		if p.out.VolumeNeed[id] == nil {
+			p.out.VolumeNeed[id] = map[string]uint64{}
+		}
+		p.out.VolumeNeed[id][volume] = max(p.out.VolumeNeed[id][volume], need)
+		p.out.DiskNeed[id] = max(p.out.DiskNeed[id], need)
+	}
+}
+
+// withDiskRoom prices a disk-only change using the same incremental
+// charges as admission. The copy can never alter the live allocation.
+func (m *machine) withDiskRoom(j *contract.JobView, v contract.Variant) (*machine, uint64) {
+	on := *m
+	if m.volumes.space == nil {
+		need := clampBytes(j.PrivateDisk.DiskDemand(v, m.v, true))
+		if m.disk >= need || need > m.diskCeil {
+			return m, 0
+		}
+		on.disk = m.diskCeil
+		return &on, uint64(need - m.disk)
+	}
+	demand := setupDemand(j, v.ForInventory(m.v.Inventory), m.v, nil, 0)
+	if m.volumes.fits(demand, false) || !m.volumes.fits(demand, true) {
+		return m, 0
+	}
+	on.volumes.space = maps.Clone(m.volumes.space)
+	var shortage uint64
+	for id, room := range on.volumes.space {
+		need := contract.AddBytes(room.committed, m.volumes.additional(demand, id))
+		if need > room.limit {
+			return m, 0
+		}
+		shortage = contract.AddBytes(shortage, need-min(need, room.free))
+		room.free, room.below = room.limit, false
+		on.volumes.space[id] = room
+	}
+	return &on, shortage
+}

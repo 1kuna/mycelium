@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -531,5 +532,75 @@ func TestStageModelSnapshotFromTheHub(t *testing.T) {
 	short := contract.Launch{Models: map[string]contract.ModelSnapshot{"s": {Repo: "org/tiny", Revision: "main"}}}
 	if cause := causeCode(t, func() error { _, err := s.Stage(ctx, short, t.TempDir()); return err }()); cause.Code != "model_snapshot_revision" {
 		t.Fatalf("branch name: %+v", cause)
+	}
+}
+
+// Crash at the extractor's cancellation point between real entries.
+type crashAfterFile struct {
+	context.Context
+	pattern string
+}
+
+func (c crashAfterFile) Err() error {
+	if names, _ := filepath.Glob(c.pattern); len(names) == 1 {
+		os.Exit(73)
+	}
+	return c.Context.Err()
+}
+
+func TestCrashDuringExtraction(t *testing.T) {
+	root := os.Getenv("MYCE_TEST_EXTRACT_CRASH_ROOT")
+	child := root != ""
+	if !child {
+		root = t.TempDir()
+		archive := tarGz(t, map[string]string{"data/a.txt": "a", "data/b.txt": "b"})
+		writeFile(t, filepath.Join(root, "corpus.tar.gz"), archive)
+		cmd := exec.Command(os.Args[0], "-test.run=^TestCrashDuringExtraction$")
+		cmd.Env = append(os.Environ(), "MYCE_TEST_EXTRACT_CRASH_ROOT="+root)
+		out, err := cmd.CombinedOutput()
+		if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 73 {
+			t.Fatalf("crash injection: %v %s", err, out)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(root, "corpus.tar.gz"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := refOf(data)
+	in := contract.SharedInput{NAS: "corpus.tar.gz", SHA256: ref.SHA256, SizeBytes: ref.SizeBytes, Archive: "tar.gz", UnpackedBytes: 2}
+	cache := filepath.Join(root, "cache")
+	archives := func() []string {
+		names, err := filepath.Glob(filepath.Join(cache, "tmp", "tree-*", "data.archive"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return names
+	}
+	sw := NewSweeper().(*sweeper)
+	sw.disk = func(string) (uint64, uint64, error) { return 48 * gib, 1000 * gib, nil }
+	ctx := t.Context()
+	if child {
+		ctx = crashAfterFile{ctx, filepath.Join(cache, "tmp", "tree-*", "data", "data", "*.txt")}
+	}
+	stage := NewStager(cache, root, nil, sw)
+	if !child {
+		names := archives()
+		if len(names) != 1 {
+			t.Fatal("crash dropped the live archive")
+		}
+		partial, err := filepath.Glob(filepath.Join(filepath.Dir(names[0]), "data", "data", "*.txt"))
+		if err != nil || len(partial) != 1 || len(stage.Cached()) != 0 {
+			t.Fatalf("partial extraction was published: %v %v", partial, err)
+		}
+		if err := stage.PruneStaging(); err != nil || len(archives()) != 0 {
+			t.Fatalf("recovery did not settle staging: %v", err)
+		}
+	}
+	got, err := stage.Stage(ctx, contract.Launch{SharedInputs: map[string]contract.SharedInput{"corpus": in}}, filepath.Join(root, "work"))
+	if err != nil || child {
+		t.Fatalf("stage: %v", err)
+	}
+	if readEnvFile(t, got.Env, "MYCE_INPUT_CORPUS", "data/a.txt") != "a" || readEnvFile(t, got.Env, "MYCE_INPUT_CORPUS", "data/b.txt") != "b" || len(sw.reserved) != 0 {
+		t.Fatal("retry failed to publish exactly the clean tree and release its holds")
 	}
 }

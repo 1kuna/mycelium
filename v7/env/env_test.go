@@ -814,3 +814,70 @@ func (fakeDiskReservation) Allocate(_ string, _ uint64, allocate func() (bool, e
 	return allocate()
 }
 func (fakeDiskReservation) Release() {}
+
+type privateWrites struct {
+	sweeper
+	fakeDiskReservation
+	root     string
+	bytes    uint64
+	releases int
+	mode     string
+	cancel   context.CancelFunc
+}
+
+func (s *privateWrites) Release() { s.releases++ }
+
+func (s *privateWrites) Need(_ context.Context, root string, bytes uint64) (contract.DiskReservation, error) {
+	s.root, s.bytes = root, bytes
+	switch s.mode {
+	case "refused":
+		return nil, os.ErrPermission
+	case "cancelled":
+		s.cancel()
+	}
+	return s, nil
+}
+
+func TestPrivateInstallerUsesWorkerSweep(t *testing.T) {
+	for _, mode := range []string{"refused", "installed", "broken", "cancelled"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			sw := &privateWrites{mode: mode, cancel: cancel}
+			c := New(t.TempDir(), sw, &execRunner{})
+			root := t.TempDir()
+			r := contract.EnvironmentRecipe{Key: "private", StagingEstimate: 1 << 30, Binary: "fixture", Files: map[string][]byte{"extension/fixture": []byte("tool")}}
+			if mode == "broken" {
+				r.Files = nil
+			}
+			req := contract.EnvRequest{Recipe: r, PrivateRoot: root}
+			if mode == "cancelled" {
+				req.BackgroundRAM = 1
+			}
+			act, err := c.Prepare(ctx, req)
+			want := 1
+			switch mode {
+			case "refused":
+				want = 0
+				if !errors.Is(err, os.ErrPermission) {
+					t.Fatalf("refusal: %v", err)
+				}
+			case "installed":
+				if err != nil || act.Key != r.Key {
+					t.Fatalf("install: %v %v", act.Key, err)
+				}
+			case "cancelled":
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("cancel: %v", err)
+				}
+			case "broken":
+				if err == nil {
+					t.Fatal("missing binary installed")
+				}
+			}
+			if sw.root != root || sw.bytes != r.StagingEstimate || len(sw.registered) != 2 || sw.releases != want {
+				t.Fatalf("root matched=%t bytes=%d registered=%d releases=%d", sw.root == root, sw.bytes, len(sw.registered), sw.releases)
+			}
+		})
+	}
+}

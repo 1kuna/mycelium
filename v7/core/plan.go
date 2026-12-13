@@ -102,7 +102,7 @@ func (q *Queue) refreshEstimator() {
 // snapshot builds the planner's input from memory. The caller holds q.mu.
 func (q *Queue) snapshot() contract.Snapshot {
 	now := q.clock.Now()
-	s := contract.Snapshot{ProtectOpenings: q.cfg.protectOpenings, Now: now, Policy: q.policy, Usage: map[string]float64{}, Needed: q.neededKeys(false)}
+	s := contract.Snapshot{LegacyDisk: q.cfg.legacyDisk, ProtectOpenings: q.cfg.protectOpenings, Now: now, Policy: q.policy, Usage: map[string]float64{}, Needed: q.neededKeys(false)}
 	for p, u := range q.usage {
 		s.Usage[p] = decay(u, now).Seconds
 	}
@@ -236,6 +236,12 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		BuildCleanup:      m.buildCleanupHold(now),
 		BuildRAM:          m.buildRAM, PublicEnvironments: m.publicEnvironments, Environments: m.environments, BuildStaging: m.buildStaging,
 	}
+	if q.cfg.legacyDisk {
+		v.Sample = legacyDiskSample(v.Sample)
+	}
+	if p := m.rec.Preparation; p != nil && m.preparing {
+		v.PreparationKey, v.PreparationBytes = p.Key, p.DiskBytes
+	}
 	if !inv.RetainsData(0) {
 		v.Prewarm, v.PublicEnvironments = false, false
 		v.Ready, v.Cached = nil, nil
@@ -281,7 +287,7 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract.JobView {
 	s := j.Spec
 	v := q.capacityJob(j, q.jobs[j.Parent])
-	v.PrivateDisk = attemptDisk(j)
+	setDisk(&v, j)
 	v.Opening = j.Opening
 	v.Queued = j.Queued
 	v.Deadline = s.Deadline
@@ -294,7 +300,6 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	v.PlannedStops, v.LastPlannedStop, v.YieldTo = j.PlannedStops, j.LastPlannedStop, j.YieldTo
 	v.Running = running
 	v.Ready = s.After == nil || j.Dependency != nil && j.Dependency.State == "ready"
-	v.Ephemeral = s.WorkerData == contract.WorkerDataEphemeral
 	if s.WallTime != "" {
 		if d, err := time.ParseDuration(s.WallTime); err == nil && d > 0 {
 			v.WallTime = d
@@ -313,21 +318,50 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	return v
 }
 
-// Count both the verified download and the writable copy (or extracted
-// source). Shared inputs stay read-only. Unknown expansions and model
-// sizes still pass through the stager's local reservations.
+// setDisk keeps the aggregate for earlier workers and identifies the
+// cache share on workers that report separate state and cache volumes.
+// Paged manifests have only an aggregate size in the control transaction.
+func setDisk(v *contract.JobView, j *store.Job) {
+	v.Ephemeral = j.Spec.WorkerData == contract.WorkerDataEphemeral
+	var setup contract.SetupDisk
+	v.PrivateDisk = diskEstimate(j, &setup)
+	if v.PrivateDisk.InputBytes > 0 {
+		v.SetupDisk = &setup
+	}
+}
+
 func attemptDisk(j *store.Job) contract.DiskNeeds {
+	return diskEstimate(j, nil)
+}
+
+// Price both the download and each writable copy. Only a known content
+// identity can share a download. Never page in a manifest for admission.
+func diskEstimate(j *store.Job, setup *contract.SetupDisk) contract.DiskNeeds {
 	var d contract.DiskNeeds
 	if j.Spec.Disk != nil {
 		d = *j.Spec.Disk
 	}
-	inputs := j.PagedFileBytes
-	inputs += min(inputs, ^uint64(0)-inputs) // staging and the installed copy
-	add := func(n int64) { inputs += min(uint64(max(0, n)), ^uint64(0)-inputs) }
+	inputs := contract.AddBytes(j.PagedFileBytes, j.PagedFileBytes)
+	if setup != nil {
+		setup.Copies, setup.UnkeyedCache = j.PagedFileBytes, j.PagedFileBytes
+	}
+	cache := func(key string, size uint64) {
+		inputs = contract.AddBytes(inputs, size)
+		if setup != nil {
+			if setup.Cache == nil {
+				setup.Cache = map[string]uint64{}
+			}
+			setup.Cache[key] = max(setup.Cache[key], size)
+		}
+	}
 	copies := func(files contract.FileManifest) {
 		for _, f := range files {
-			add(f.SizeBytes)
-			add(f.SizeBytes)
+			size := uint64(max(0, f.SizeBytes))
+			inputs = contract.AddBytes(inputs, size)
+			if setup != nil {
+				setup.Copies = contract.AddBytes(setup.Copies, size)
+			}
+			cache(contract.FileKey(f), size)
 		}
 	}
 	copies(j.Spec.Files)
@@ -335,20 +369,39 @@ func attemptDisk(j *store.Job) contract.DiskNeeds {
 		copies(j.Dependency.Files)
 	}
 	for _, in := range j.Spec.SharedInputs {
+		var size uint64
 		if len(in.Manifest) > 0 {
 			for _, f := range in.Manifest {
-				add(f.SizeBytes)
+				size = contract.AddBytes(size, uint64(max(0, f.SizeBytes)))
 			}
 		} else {
-			add(in.SizeBytes)
-			add(in.UnpackedBytes)
+			size = contract.AddBytes(uint64(max(0, in.SizeBytes)), uint64(max(0, in.UnpackedBytes)))
+		}
+		cache(contract.SharedInputKey(in), size)
+	}
+	if setup != nil && d.InputBytes > inputs {
+		extra := d.InputBytes - inputs
+		switch len(j.Spec.ModelSnapshots) {
+		case 0:
+			setup.Copies = contract.AddBytes(setup.Copies, extra)
+		case 1:
+			for _, model := range j.Spec.ModelSnapshots {
+				cache(contract.ModelKey(model), extra)
+			}
+		default:
+			// An aggregate declaration gives no per-model sizes.
+			setup.UnkeyedCache = contract.AddBytes(setup.UnkeyedCache, extra)
 		}
 	}
 	d.InputBytes = max(inputs, d.InputBytes)
 	if j.Checkpoint != nil {
-		d.InputBytes += min(j.PagedCheckpointBytes, ^uint64(0)-d.InputBytes)
+		restore := j.PagedCheckpointBytes
 		for _, f := range j.Checkpoint.Files {
-			d.InputBytes += min(uint64(max(0, f.SizeBytes)), ^uint64(0)-d.InputBytes)
+			restore = contract.AddBytes(restore, uint64(max(0, f.SizeBytes)))
+		}
+		d.InputBytes = contract.AddBytes(d.InputBytes, restore)
+		if setup != nil {
+			setup.Copies = contract.AddBytes(setup.Copies, restore)
 		}
 	}
 	return d

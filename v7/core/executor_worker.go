@@ -892,6 +892,7 @@ func (s *custodyStep) decide() error {
 		return err
 	}
 	q.cfg.protectOpenings = s.f.Executor == command.OpeningExecutor
+	q.cfg.legacyDisk = true
 	for id, m := range s.req.custodyBase.openingMachines {
 		if id != s.machine {
 			q.machines[id] = m

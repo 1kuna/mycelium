@@ -356,7 +356,10 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		// A cold image can replace a cold shared install after its usual admission.
 	}
 	if r.PrivateRoot != "" && !image && !imageSidecar {
+		// Reuse the worker's sweep without registering attempt-owned
+		// files as evictable cache entries.
 		private := newCacheAt(r.PrivateRoot, nil, c.run, c.clock)
+		private.sweep, private.measurements = c.sweep, c
 		r.PrivateRoot = ""
 		r.Recipe.PublicPackages = false
 		return private.Prepare(ctx, r)
@@ -738,6 +741,11 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		// A public image may have replaced this recipe's ordinary build,
 		// so its last published size counts too.
 		need = max(need, c.public.measuredBytes(publicRecipeKey(r)))
+	}
+	if need == 0 {
+		need = r.BuildDisk(nil)
+	}
+	if req.ViewRoot != "" && c.public != nil {
 		if c.sweep != nil {
 			if err := files.CheckHeadroom(ctx, c.sweep, c.root, need); err != nil {
 				return contract.Activation{}, err
@@ -761,7 +769,7 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 	var hold contract.DiskReservation
 	if c.sweep != nil {
 		write := ctx
-		if !req.AttemptOnly && req.PrivateRoot == "" {
+		if c.measurements == nil && !req.AttemptOnly && req.PrivateRoot == "" {
 			write = files.WithWriteContent(ctx, "env/"+r.Key)
 		}
 		hold, err = c.sweep.Need(write, c.root, need)

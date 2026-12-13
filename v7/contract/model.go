@@ -266,6 +266,8 @@ func (r AttemptReading) MemoryCharge(pool string, expected uint64) (commit, hold
 
 // Sample is one live reading, taken together.
 type Sample struct {
+	DiskAt         time.Time       `json:"disk_at,omitzero"`
+	DiskStale      bool            `json:"disk_stale,omitempty"`
 	Sequence       uint64          `json:"sequence,omitempty"` // monotone within the reporting worker session
 	LocalProcesses []ProcessMemory `json:"-"`
 	At             time.Time       `json:"at"`
@@ -313,6 +315,10 @@ type DiskVolume struct {
 	TotalBytes     uint64         `json:"total_bytes"`
 	FreeBytes      uint64         `json:"free_bytes"`
 	FloorBytes     uint64         `json:"floor_bytes"` // about 40 GiB (MY-58), smaller on small volumes
+}
+
+func (s Sample) HasVolumeLedger() bool {
+	return slices.ContainsFunc(s.Disk, func(v DiskVolume) bool { return v.StateRoot || v.CacheRoot })
 }
 
 func (s Sample) AtDiskFloor() bool {
@@ -615,6 +621,7 @@ type Opening struct {
 
 // Snapshot contains the in-memory placement inputs for one queue decision.
 type Snapshot struct {
+	LegacyDisk      bool `json:",omitempty"`
 	ProtectOpenings bool `json:",omitempty"`
 
 	// During all-or-nothing admission, charge each proposed copy against
@@ -630,22 +637,24 @@ type Snapshot struct {
 }
 
 type MachineView struct {
-	ID          string
-	Version     string // the release the machine's worker last checked in with
-	Inventory   Inventory
-	Sample      Sample
-	Role        string            // node | services | interactive (MY-45, MY-62)
-	Fresh       bool              // an accepted report from this queue session is still on time
-	Silent      bool              // past the check-in deadline or declared lost
-	Allowance   time.Duration     // measured check-in allowance: bounds waits on this machine's next report
-	Off         string            // non-empty: operator maintenance reason (whole host)
-	DevicesOff  map[string]string // device ID -> reason
-	Lending     bool              // personal: lending switch on and owner away (or MY-72 "on lends fully")
-	Ready       []string          // prepared environment keys, qualified (ReadyKey) and failed (FailedKey) extension variant keys
-	Cached      []string          // input cache keys present
-	Running     []RunningAttempt
-	Reserve     uint64 // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
-	AwaitingRAM bool   // an immediate stop needs a newer memory reading
+	PreparationKey   string `json:",omitempty"`
+	PreparationBytes uint64 `json:",omitempty"`
+	ID               string
+	Version          string // the release the machine's worker last checked in with
+	Inventory        Inventory
+	Sample           Sample
+	Role             string            // node | services | interactive (MY-45, MY-62)
+	Fresh            bool              // an accepted report from this queue session is still on time
+	Silent           bool              // past the check-in deadline or declared lost
+	Allowance        time.Duration     // measured check-in allowance: bounds waits on this machine's next report
+	Off              string            // non-empty: operator maintenance reason (whole host)
+	DevicesOff       map[string]string // device ID -> reason
+	Lending          bool              // personal: lending switch on and owner away (or MY-72 "on lends fully")
+	Ready            []string          // prepared environment keys, qualified (ReadyKey) and failed (FailedKey) extension variant keys
+	Cached           []string          // input cache keys present
+	Running          []RunningAttempt
+	Reserve          uint64 // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
+	AwaitingRAM      bool   // an immediate stop needs a newer memory reading
 
 	CustodyIncomplete bool // worker cannot verify its local launch ledger
 
@@ -723,13 +732,36 @@ type JobView struct {
 	Extension       string                // the extension as submitted (name@version), named when its check fails
 	Recheck         bool                  // `myce extension check`: runs the check even where it failed
 
-	PrivateDisk DiskNeeds // input manifests and job disk declarations before selecting a host
-	Ephemeral   bool      // job-owned data must stay under its attempt's private root
+	SetupDisk   *SetupDisk `json:",omitempty"` // split of PrivateDisk.InputBytes on workers reporting volume roles
+	PrivateDisk DiskNeeds  // input manifests and job disk declarations before selecting a host
+	Ephemeral   bool       // job-owned data must stay under its attempt's private root
 
 	ReplacementUntil time.Time `json:"-"` // a replacement awaiting release or fresh capacity defers further stops for this job
 
 	RetryReasons             map[string]string    `json:"-"` // public diagnosis for each worker retry delay
 	EnvironmentHeadroomUntil map[string]time.Time `json:"-"` // waits after preparation refused for headroom, by machine
+}
+
+type SetupDisk struct {
+	UnkeyedCache uint64
+	Copies       uint64
+	Cache        map[string]uint64
+}
+
+// AddBytes caps independent file estimates at the representable maximum.
+func AddBytes(a, b uint64) uint64 { return a + min(b, math.MaxUint64-a) }
+
+func (r *EnvironmentRecipe) BuildDisk(staging map[string]uint64) uint64 {
+	if r.IsolatedImage() {
+		return r.PreparationDisk(0, staging)
+	}
+	if measured := staging[r.Key]; measured != 0 {
+		return measured
+	}
+	if r.StagingEstimate == 0 && (r.LockFile != "" || len(r.Build) > 0) {
+		return r.IsolatedStagingBytes(0)
+	}
+	return r.StagingEstimate
 }
 
 // DiskDemand includes the cold build and staging peak on hosts that own
@@ -829,15 +861,16 @@ type Plan struct {
 	Openings       map[string]*Opening        `json:",omitempty"`
 	ReplicaReasons map[ReplicaLocation]string `json:"-"`
 
-	At       time.Time
-	Starts   []Start
-	Stops    []Stop
-	Reasons  map[string]Reason // every non-running, non-terminal job
-	Fences   []Fence
-	Idle     []IdleSlot
-	Capacity []CapacityAction
-	Ranked   []string          // job IDs in rank order (status and tests read it)
-	DiskNeed map[string]uint64 // worker -> scratch bytes wanted above the floor
+	At         time.Time
+	Starts     []Start
+	Stops      []Stop
+	Reasons    map[string]Reason // every non-running, non-terminal job
+	Fences     []Fence
+	Idle       []IdleSlot
+	Capacity   []CapacityAction
+	Ranked     []string                     // job IDs in rank order (status and tests read it)
+	VolumeNeed map[string]map[string]uint64 `json:",omitempty"` // worker -> volume -> headroom needed
+	DiskNeed   map[string]uint64            // worker -> scratch bytes wanted above the floor
 
 	PrewarmJobs  map[string][]string               // worker -> jobs selected for the recipe in Prewarm
 	Prewarm      map[string]*EnvironmentRecipe     // one ranked recipe per worker

@@ -224,15 +224,10 @@ func (p *pass) opportunities(j, candidate *job, m *machine) []opportunity {
 			}
 			e.PeakHost = max(e.PeakHost, v.MinHostBytes)
 			on := m
-			demand := clampBytes(j.v.PrivateDisk.DiskDemand(v, m.v, true))
-			diskWait := platform != "cpu" && m.disk < demand
-			if diskWait && m.diskCeil >= demand {
-				// Check the port once disk room returns. Conditional advice
-				// never becomes an idle-while-waiting slot.
-				withDisk := *m
-				withDisk.disk = withDisk.diskCeil
-				on = &withDisk
+			if platform != "cpu" {
+				on, _ = m.withDiskRoom(j.v, v)
 			}
+			diskWait := on != m
 			r := p.variantNow(candidate, vi, on, &v, e)
 			if !r.startable() {
 				continue
