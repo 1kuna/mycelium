@@ -52,7 +52,13 @@ func (m *Member) read(ctx context.Context, fn func(*paged.View) error) error {
 		if v.Root().Index < root.Index || v.Root().Term != term || m.LeaderTerm() != term {
 			return shared.ErrUnavailable
 		}
-		return fn(v)
+		if err := fn(v); err != nil {
+			return err
+		}
+		if m.LeaderTerm() != term {
+			return shared.ErrUnavailable
+		}
+		return nil
 	})
 }
 

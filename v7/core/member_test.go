@@ -41,7 +41,9 @@ func TestMemberFailover(t *testing.T) {
 	for _, l := range listeners {
 		must(t, l.Close())
 	}
-	source, err := store.Open(filepath.Join(t.TempDir(), "queue.db"), contract.SystemClock{})
+	e := newEnv(t)
+	must(t, e.q.Close())
+	source, err := store.Open(e.cfg.DB, contract.SystemClock{})
 	must(t, err)
 	defer source.Close()
 	journal, err := source.StartJournal()
@@ -68,7 +70,13 @@ func TestMemberFailover(t *testing.T) {
 		}
 		identity, err := enrollment.Provision(ctx, journal, id, strings.NewReader(inventory))
 		must(t, err)
-		cfg := shared.MemberConfig{ReplicaID: identity, Seed: data.Current(), Log: paths.Log, Identity: cert, Clock: contract.SystemClock{}, Tick: 50 * time.Millisecond, LocalTimeout: 3 * time.Second, CommitTimeout: 5 * time.Second, ReplayFixed: time.Second, ReplayStep: time.Millisecond, BulkBytesPerSecond: 64 << 20, SnapshotBytes: 128 << 20}
+		cfg := shared.MemberConfig{
+			ReplicaID: identity, Seed: data.Current(), Log: paths.Log, Identity: cert,
+			Clock: contract.SystemClock{}, Tick: 50 * time.Millisecond,
+			LocalTimeout: 3 * time.Second, CommitTimeout: 5 * time.Second,
+			ReplayFixed: time.Second, ReplayStep: time.Millisecond,
+			BulkBytesPerSecond: 64 << 20, SnapshotBytes: 128 << 20,
+		}
 		for j, other := range certs {
 			if i != j {
 				cfg.Peers = append(cfg.Peers, shared.Peer{Member: uint64(j + 1), Certificate: other.Leaf, Listen: addresses[i][j], Address: addresses[j][i]})
