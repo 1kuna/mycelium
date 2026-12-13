@@ -11,6 +11,11 @@ import (
 	"mycelium/v7/dev"
 )
 
+func inheritedFile(fd int) *os.File {
+	syscall.CloseOnExec(fd)
+	return os.NewFile(uintptr(fd), "queue handoff")
+}
+
 // reexec replaces this process with the newly approved binary, retaining its PID.
 func reexec() error {
 	exe, err := executable()
