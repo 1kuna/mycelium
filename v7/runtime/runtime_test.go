@@ -710,6 +710,34 @@ func TestSessionSignalRechecksScannedBirth(t *testing.T) {
 	g.signal(syscall.SIGKILL, []int{pid})
 }
 
+func TestDevCommandReservesGroupUntilLastSignal(t *testing.T) {
+	for _, cancel := range []bool{false, true} {
+		cmd := exec.Command("sh", "-c", "exit 7")
+		lost := make(chan struct{})
+		want := 7
+		if cancel {
+			cmd = exec.Command("sleep", "30")
+			close(lost)
+			want = 128 + int(syscall.SIGKILL)
+		}
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		member := &launchMember{cmd: cmd}
+		if err := member.start(); err != nil {
+			t.Fatal(err)
+		}
+		code, err := member.waitDevCommand(lost)
+		if err != nil || code != want || cmd.ProcessState == nil {
+			t.Fatalf("cancel=%v: exit %d, state %v, err %v", cancel, code, cmd.ProcessState, err)
+		}
+		// Signal zero probes the guard without delivering a signal. Even a
+		// missing group would be treated as success if this reached killpg.
+		var refused *contract.CauseError
+		if err := member.signal(0); !errors.As(err, &refused) || refused.Cause.Code != "custody_unresolved" {
+			t.Fatalf("group operation allowed after Wait: %v", err)
+		}
+	}
+}
+
 func TestAdoptRefusesReusedPID(t *testing.T) {
 	s := spec(t, "true")
 	os.MkdirAll(s.Dirs.Root, 0o700)

@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -99,9 +100,11 @@ func detachBuildVolume(ctx context.Context, stage string) error {
 
 var buildVolumeProbeKey = hash("isolated environment volume probe")
 
+const probeBytes = 96 << 20
+
 // Exercise the installed runner and the mounted writable tree together.
 // Settle a prior probe before starting another one in the same stage.
-func (c *Cache) probeBuildVolume(ctx context.Context) (err error) {
+func (c *Cache) probeBuildVolume(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -109,7 +112,6 @@ func (c *Cache) probeBuildVolume(ctx context.Context) (err error) {
 	if err := c.project.cleanPublicBuild(ctx, stage); err != nil {
 		return err
 	}
-	const probeBytes = 96 << 20
 	// Inventory is proved before the queue sends its protected keys. A
 	// startup probe has no authority to reclaim space from the cache.
 	budget, err := localfs.NewWriteBudget(c.project.root)
@@ -145,6 +147,31 @@ func (c *Cache) probeBuildVolume(ctx context.Context) (err error) {
 		}
 		return isolationSetupFailure(contract.BuildDiagnosticMissingTool, err)
 	}
+	if c.DevVolumeProbe != nil {
+		// Keep the reservation through the helper's detach. The helper
+		// allocates the backing file on this same worker volume.
+		return c.DevVolumeProbe(ctx, installer.path)
+	}
+	return c.testBuildVolume(ctx, stage, installer, hold)
+}
+
+// ProbeDevVolume owns a fresh stage. Only the process that created it
+// can reach the detach and removal below.
+func ProbeDevVolume(ctx context.Context, root, uv string, runner contract.Runner) *contract.Cause {
+	dir := filepath.Join(ProjectWheelCache(root), publicBuilds)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return probeFailure(ctx, err)
+	}
+	stage := filepath.Join(dir, buildVolumeProbeKey)
+	if err := os.Mkdir(stage, 0700); err != nil {
+		return probeFailure(ctx, err)
+	}
+	installer := isolatedUVSource{uv, isolatedUVChecksums[runtime.GOOS+"/"+runtime.GOARCH]}
+	c := Cache{run: runner}
+	return probeFailure(ctx, c.testBuildVolume(ctx, stage, installer, nil))
+}
+
+func (c *Cache) testBuildVolume(ctx context.Context, stage string, installer isolatedUVSource, hold contract.DiskReservation) (err error) {
 	defer func() {
 		if !errors.Is(err, errBuildStepStillRunning) {
 			if cleanup := removeBuildStage(ctx, stage); cleanup != nil {
