@@ -732,6 +732,24 @@ key or moves the publisher. After a rotation that kept an older approval,
 approve once with the same flags on `myce release approve`. If the queue
 reports `release_publisher_key_unavailable`, provision trust first.
 
+## Record a private placement replay
+
+On a standalone Linux queue, set `MYCE_PLAN_TRACE` at launch to a new
+filename in a queue-owned mode 0700 directory on tmpfs. Allow 128 MiB
+of spare memory for the file. The queue creates it once with mode 0600.
+An existing file, missing mount or invalid directory disables capture.
+Remove the setting after use. Keep each recording and its release revision
+private. It contains queue identities, placement metadata and worker readings.
+
+The recorder pairs planner inputs with committed decisions and records
+accepted check-ins, including the samples, phases and start directives.
+It skips events on overload and stops before exceeding the file limit.
+Copy the completed recording to private storage before reboot. Use the
+recording revision to verify the baseline with
+`MYCE_REPLAY_INPUT=<file> go test -count=1 -v ./v7/internal/plantrace -run '^TestRecordedBaseline$'`.
+The check fails on a missing event, truncated frame, decision mismatch
+or invariant violation. Report only aggregate results.
+
 ## Check queue activation
 
 After restarting the installed queue or activating a queue configuration

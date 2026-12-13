@@ -23,12 +23,14 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/plantrace"
 	"mycelium/v7/store"
 )
 
 // Config wires the queue. Blobs, Planner, Learn and Variants are other
 // pieces' code, injected by package cmd.
 type Config struct {
+	Trace       *plantrace.Recorder
 	DB          string // SQLite path
 	Clock       contract.Clock
 	Blobs       contract.Blobs                               // Stat outside the lock only

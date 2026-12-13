@@ -18,6 +18,7 @@ import (
 	"mycelium/v7/core"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
+	"mycelium/v7/internal/plantrace"
 	"mycelium/v7/learn"
 	"mycelium/v7/plan"
 	"mycelium/v7/probe"
@@ -31,6 +32,7 @@ import (
 
 // QueueConfig is one queue node.
 type QueueConfig struct {
+	Trace        *plantrace.Recorder
 	DB           string // the queue database
 	FileStore    FileStoreConfig
 	StorageTrial *files.StorageTrial // disposable dev sessions only
@@ -123,7 +125,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 	}
 	checkInputs := files.CheckInputs(cfg.NASRoot)
 	q, err := core.Open(core.Config{
-		DB: cfg.DB, Clock: cfg.Clock, Blobs: blobs,
+		DB: cfg.DB, Clock: cfg.Clock, Blobs: blobs, Trace: cfg.Trace,
 		CheckInputs: func(ctx context.Context, s contract.Spec) []error {
 			findings := checkInputs(ctx, s)
 			refs, err := env.ProjectWheelFiles(s.Environment.LockFile, s.Environment.Files)
