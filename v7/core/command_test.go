@@ -332,9 +332,9 @@ func executorWithLimits(t *testing.T, dir string, upgrade bool, limits paged.Lim
 		}
 	})
 	v1 := program{decode: decodeAdminV1, apply: (*adminCommand).apply}
-	e := &executor{data: s, versions: map[uint16]program{1: v1}}
+	e := &executor{data: s, versions: map[uint16]program{1: v1, command.WorkerExecutor: {apply: (*adminCommand).apply}}}
 	if upgrade {
-		e.versions[2] = program{decode: func(context.Context, command.Input, []byte, *io.SectionReader) (*adminCommand, error) {
+		e.versions[command.WorkerExecutor+1] = program{decode: func(context.Context, command.Input, []byte, *io.SectionReader) (*adminCommand, error) {
 			t.Fatal("used new defaults on an old command")
 			return nil, command.ErrFormat
 		}, apply: func(*adminCommand, *paged.View, *store.PagedTx, *paged.Cursor, command.Facts) (bool, error) {
@@ -367,7 +367,7 @@ func commandBase(t *testing.T, e *executor) {
 
 func testChoices(e *executor) command.Facts {
 	base := e.data.Current()
-	return command.Facts{Executor: 1, Canonicalizer: 1, BaseRoot: base.Digest, BaseIndex: base.Index, BaseTerm: base.Term, Sequence: base.Sequence, Index: base.Index + 1, Term: 2, OpenedAt: 10, Clock: 2e9 + int64(base.Sequence), Seed: sha256.Sum256([]byte(fmt.Sprint(base.Sequence))), Verdict: 1}
+	return command.Facts{Executor: command.WorkerExecutor, Canonicalizer: 1, BaseRoot: base.Digest, BaseIndex: base.Index, BaseTerm: base.Term, Sequence: base.Sequence, Index: base.Index + 1, Term: 2, OpenedAt: 10, Clock: 2e9 + int64(base.Sequence), Seed: sha256.Sum256([]byte(fmt.Sprint(base.Sequence))), Verdict: 1}
 }
 
 func captureAdmin(t *testing.T, req command.Request, body any) (command.Input, []byte) {
@@ -484,14 +484,14 @@ func TestCommandExecutorRefusal(t *testing.T) {
 	if got := finishCommand(t, replay); got != good {
 		t.Fatal("seal changed on reopen")
 	}
-	delete(e.versions, 1)
+	delete(e.versions, good.Executor)
 	if _, _, err := e.begin(ctx, in, bytes.NewReader(raw), good, true); !errors.Is(err, command.ErrFormat) {
 		t.Fatalf("missing executor %v", err)
 	}
 	if err := replay.publish(ctx, in, good); err == nil || e.data.Current() != base {
 		t.Fatal("published without historical executor")
 	}
-	e.versions[1] = program{decodeAdminV1, (*adminCommand).apply}
+	e.versions[good.Executor] = program{apply: (*adminCommand).apply}
 	wrong := good
 	wrong.Effects[0] ^= 1
 	if err := replay.publish(ctx, in, wrong); err == nil || e.data.Current() != base {
@@ -532,6 +532,22 @@ func TestCommandExecutorRefusal(t *testing.T) {
 	}
 	if !errors.Is(err, paged.ErrBase) || e.data.Current() != visible {
 		t.Fatalf("readiness mismatch: %v", err)
+	}
+}
+
+func TestCommandV1Submission(t *testing.T) {
+	e := testExecutor(t, t.TempDir(), false)
+	commandBase(t, e)
+	s := spec("run")
+	s.Files = contract.FileManifest{"input": {SHA256: strings.Repeat("a", 64), SizeBytes: 1}}
+	f := testChoices(e)
+	f.Executor = 1
+	_, got := jobCommandAt(t, e, command.Request{Op: command.Submit, Epoch: 1, RetryID: "create"}, s, f)
+	// Recorded before launch ranges and demand membership became ordered writes.
+	if got.Steps != 18 ||
+		fmt.Sprintf("%x", got.Effects) != "678f3d059ff9b21c0f27ca723a5aa00c4d8b00cb318029c9205422053968ebcf" ||
+		fmt.Sprintf("%x", got.ResultRoot) != "0a08cc534eac7268add654a257c0ebbcd488d1e3c0fbb8b0057cc0b3e79a581f" {
+		t.Fatalf("v1 submission changed: %x %x %d", got.Effects, got.ResultRoot, got.Steps)
 	}
 }
 
@@ -595,6 +611,7 @@ func runAdminHistory(t *testing.T, dir string, upgrade bool) {
 		position++
 		path := filepath.Join(dir, fmt.Sprint(position))
 		f := testChoices(e)
+		f.Executor = 1 // Original committed history predates worker indexes.
 		if upgrade {
 			wire, err := os.ReadFile(path)
 			if err != nil {
@@ -3968,13 +3985,13 @@ func replayWorkerRound(t *testing.T, e *executor, c contract.Checkin, stop func(
 	checkDecision(t, in, wire, facts)
 	must(t, run.publish(ctx, in, facts))
 	interrupted := false
-	program := r.versions[1]
+	program := r.versions[facts.Executor]
 	program.apply = func(a *adminCommand, v *paged.View, tx *store.PagedTx, cur *paged.Cursor, f command.Facts) (bool, error) {
 		done, err := a.apply(v, tx, cur, f)
 		interrupted = stop(cur)
 		return done, err
 	}
-	r.versions[1] = program
+	r.versions[facts.Executor] = program
 	replay, _, err := r.begin(ctx, in, bytes.NewReader(wire), facts, true)
 	must(t, err)
 	for !interrupted {

@@ -15,7 +15,10 @@ const (
 	chunkSize = 4 * Fragment
 	MaxRecord = MaxBody + MaxFields + 3200
 	version   = 1
-	page      = 64 << 10
+	// WorkerExecutor adds launch and demand indexes to the ordered effects.
+	// The wire format and existing canonicalizers stay at their own versions.
+	WorkerExecutor = 2
+	page           = 64 << 10
 )
 
 type Field uint8
@@ -215,7 +218,7 @@ func describe(in Input, facts Facts) (descriptor, error) {
 	// Worker rounds negotiate retry identity independently of the log
 	// format. The executor must still provide the exact selected decoder.
 	known := facts.Canonicalizer == version || in.Op == Checkin && facts.Canonicalizer == 2
-	if facts.Executor != version || !known || facts.Verdict > 1 || !in.Op.allowsCallback(facts) {
+	if (facts.Executor != 1 && facts.Executor != WorkerExecutor) || !known || facts.Verdict > 1 || !in.Op.allowsCallback(facts) {
 		return descriptor{}, ErrFormat
 	}
 	count := (n + chunkSize - 1) / chunkSize

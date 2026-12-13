@@ -347,7 +347,11 @@ func (s *jobStep) renew() error {
 			return err
 		}
 		s.KeptAfter = r.Key
-		s.After = paged.Key{Space: paged.Attempt, Owner: a.KeptFiles}
+		owner := a.KeptFiles
+		if s.f.Executor == 1 {
+			owner = a.KeptRef
+		}
+		s.After = paged.Key{Space: paged.Attempt, Owner: owner}
 		return nil
 	}
 	r, err := s.v.Next(s.After)

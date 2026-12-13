@@ -19,7 +19,7 @@ import (
 )
 
 func testDemandReader(t *testing.T, e *executor) *demandReader {
-	return &demandReader{data: e.data, dir: t.TempDir(), cluster: "test", barrier: func(context.Context) (uint64, uint64, error) {
+	return &demandReader{clock: contract.SystemClock{}, data: e.data, dir: t.TempDir(), cluster: "test", barrier: func(context.Context) (uint64, uint64, error) {
 		root := e.data.Current()
 		return root.Index, root.Term, nil
 	}}

@@ -228,8 +228,10 @@ func (x *execution) run(b *paged.Batch, c *paged.Cursor) (bool, error) {
 			return false, paged.ErrBase
 		}
 		c.Phase = 1
-		if err := putJSON(b, demandClock, x.facts.Clock); err != nil {
-			return false, err
+		if x.facts.Executor >= command.WorkerExecutor {
+			if err := putJSON(b, demandClock, x.facts.Clock); err != nil {
+				return false, err
+			}
 		}
 		if old != want {
 			return false, putJSON(b, readinessKey, want)
@@ -289,6 +291,9 @@ func (x *execution) run(b *paged.Batch, c *paged.Cursor) (bool, error) {
 	}
 	done, err := store.EditPaged(b, x.binding.Next.Sequence, x.facts.Clock, c, func(t *store.PagedTx) (bool, error) {
 		x.request.largeID = len(x.receipt.ID) > paged.PageSize/4
+		if x.facts.Executor == 1 {
+			t.ReplayV1()
+		}
 		return x.owner.versions[x.facts.Executor].apply(x.request, b.View(), t, c, x.facts)
 	})
 	if err != nil || !done {
