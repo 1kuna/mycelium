@@ -1,6 +1,10 @@
 package plan
 
-import "mycelium/v7/contract"
+import (
+	"cmp"
+
+	"mycelium/v7/contract"
+)
 
 // An admission is either a start on a specific route or the incremental
 // cost of selecting a recipe on that worker. Both use the same residual
@@ -31,6 +35,9 @@ func (p *pass) admit(a admission, commit bool) verdict {
 	free, held, key := m.setupFree, m.preparationHeld, m.preparationKey
 	cpu, disk, staging := m.cpu, m.disk, m.preparationDisk
 	var result verdict
+	if m.block != nil && (r != nil || p.s.ProtectOpenings) {
+		return verdict{deficit: cmp.Or(m.block.Detail, m.block.Code)}
+	}
 	if r != nil {
 		if m.disk < r.scratch {
 			return verdict{deficit: diskDeficit}
@@ -40,7 +47,10 @@ func (p *pass) admit(a admission, commit bool) verdict {
 		}
 		result.cards, result.fits = m.fit(r, nil)
 		if !result.fits {
-			return verdict{deficit: "insufficient capacity"}
+			if commit {
+				result.deficit = short(r)
+			}
+			return result
 		}
 		// Placement still needs the physical route when a project is at
 		// its limit: it can become an opening on a finite holder's exit.
@@ -51,8 +61,7 @@ func (p *pass) admit(a admission, commit bool) verdict {
 		if !commit && len(p.claims) == 0 {
 			return result
 		}
-		m.setupFree--
-		p.hold(r, result.cards, &holder{})
+		p.chargeStart(r, result.cards)
 	} else {
 		if !held && free <= 0 {
 			return verdict{deficit: "waiting for a setup permit"}
@@ -77,7 +86,7 @@ func (p *pass) admit(a admission, commit bool) verdict {
 				result.deficit = "waiting for a builder core"
 			}
 		}
-		if m.v.BuildRAM == 0 && !m.builderRoom() {
+		if m.v.Environments[a.key].State != contract.EnvironmentBuilding && m.v.BuildRAM == 0 && !m.builderRoom() {
 			result.deficit = "waiting for builder memory"
 		}
 	}

@@ -150,7 +150,6 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 		if st.AfterPrewarm != r.m.preparationKey {
 			fail("start of %s lost its preparation order", id)
 		}
-		r.m.setupFree--
 		p.take(r, st.Devices)
 		return
 	}

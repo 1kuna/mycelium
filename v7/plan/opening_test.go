@@ -368,8 +368,8 @@ func TestOpeningAdmissionDifferential(t *testing.T) {
 		probe := cardJob("probe", "cuda", 1, 1, 1, 1)
 		probe.PinHost, probe.Project = local.ID, "z"
 		probe.Variants[0].MinScratch = gb
-		local.Sample.Pools[0].FreeBytes = uint64(7+rng.IntN(5))*gb
-		local.Sample.Pools[1].FreeBytes = uint64(7+rng.IntN(2))*gb
+		local.Sample.Pools[0].FreeBytes = uint64(7+rng.IntN(5)) * gb
+		local.Sample.Pools[1].FreeBytes = uint64(7+rng.IntN(2)) * gb
 		s := snapshot([]contract.MachineView{remote, local}, x, y, first, second, cold, probe)
 		s.ProtectOpenings = true
 		s.Policy.Limits = map[string]int{"p": 1 + rng.IntN(2)}
@@ -436,5 +436,39 @@ func TestOpeningAdmissionDifferential(t *testing.T) {
 	t.Logf("starts %d refusals %d builders %d blocked %d indirect %d", starts, refusals, builds, blocked, indirect)
 	if min(starts, refusals, builds, blocked, indirect) == 0 {
 		t.Fatal("missing admission outcome")
+	}
+}
+
+func TestOpeningIndirectPeer(t *testing.T) {
+	a, b := node("a", 4, 16), node("b", 4, 16)
+	x, y := cpuJob("x", 2, 1), cpuJob("y", 2, 1)
+	x.Project, y.Project = "holders", "holders"
+	run(&a, &x, t0)
+	run(&b, &y, t0)
+	first, second := cpuJob("first", 3, 1), cpuJob("second", 3, 1)
+	first.PinHost, second.PinHost = a.ID, b.ID
+	other := cpuJob("other", 1, 1)
+	other.PinHost, other.Project = b.ID, "z"
+	s := snapshot([]contract.MachineView{a, b}, x, y, first, second, other)
+	s.ProtectOpenings = true
+	s.Policy.Limits = map[string]int{"p": 2}
+	initial := planChecked(t, s)
+	st := startOf(initial, other.ID)
+	if st == nil || len(initial.Openings) != 2 {
+		t.Fatalf("missing initial grant or heads: %+v", initial)
+	}
+	s.Jobs[2].Opening, s.Jobs[3].Opening = initial.Openings[first.ID], initial.Openings[second.ID]
+	s.Machines[1].SetupPermits = 1
+	// The local opening needs the last permit only when the remote head
+	// leaves a second project slot. The grant itself is in another project.
+	for _, limit := range []int{2, 1} {
+		s.Policy.Limits["p"] = limit
+		fresh := planChecked(t, s)
+		d := NewDelivery(t0, s.Policy, s.Machines[1], s.Jobs)
+		d.IncludePeer(a)
+		why, _ := d.Check(*st)
+		if (why == "") != (limit == 1) || (startOf(fresh, other.ID) != nil) != (limit == 1) {
+			t.Fatalf("limit %d: delivery %q fresh %+v", limit, why, fresh)
+		}
 	}
 }

@@ -1,7 +1,6 @@
 package plan
 
 import (
-	"cmp"
 	"maps"
 	"slices"
 	"time"
@@ -32,10 +31,31 @@ func (d *Delivery) IncludePeer(mv contract.MachineView) {
 	d.p.byID[mv.ID] = d.p.newMachine(&mv)
 }
 
-// ReserveSlots accounts for an earlier unsent grant on another machine.
-// Only concurrency limits span machines.
+// ReserveSlots accounts for a grant when only slot evidence is available.
 func (d *Delivery) ReserveSlots(id string) {
 	d.p.countRunning(d.p.jobs[id].v, 1)
+}
+
+// ReservePeer includes the physical cost of an earlier unsent grant
+// when that worker also has a protected opening. Only its own check-in
+// can revoke the grant, so charge it even if the peer's reading changed.
+func (d *Delivery) ReservePeer(st contract.Start) {
+	m, j := d.p.byID[st.Machine], d.p.jobs[st.Job]
+	if m == nil || st.Variant < 0 || st.Variant >= len(j.v.Variants) {
+		d.ReserveSlots(st.Job)
+		return
+	}
+	r := grantRoute(m, j, &st)
+	d.p.chargeStart(r, st.Devices)
+}
+
+func grantRoute(m *machine, j *job, st *contract.Start) *route {
+	v := j.v.Variants[st.Variant].ForInventory(m.v.Inventory)
+	r := &route{m: m, j: j, v: &v, width: len(st.Devices), wholeDev: st.Whole,
+		jobSlot: m.usesDarwinJobSlot(j, &v), grant: st, devices: st.Devices}
+	r.sizeHost()
+	r.host, r.cores = clampBytes(st.Expected["ram"]), st.Cores
+	return r
 }
 
 // AdmitPreparation tests the same eligible openings on the worker report
@@ -50,17 +70,10 @@ func (d *Delivery) AdmitPreparation(ids []string, key string, disk uint64) bool 
 // grant in the same transaction, leaving its room for the next grant.
 func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 	m, j := d.m, d.p.jobs[st.Job]
-	v := j.v.Variants[st.Variant].ForInventory(m.v.Inventory)
+	r := grantRoute(m, j, &st)
+	v := *r.v
 	if why := ruleOut(j.v, &v, m); why != "" {
 		return why, false
-	}
-	r := &route{m: m, j: j, v: &v, width: len(st.Devices), wholeDev: st.Whole,
-		jobSlot: m.usesDarwinJobSlot(j, &v), grant: &st}
-	r.devices = st.Devices
-	r.sizeHost()
-	r.host, r.cores = clampBytes(st.Expected["ram"]), st.Cores
-	if m.block == nil && m.disk < r.scratch {
-		return diskDeficit, true
 	}
 	// Grants written before separate peaks were recorded still have
 	// their declared minimum, even though Expected holds the whole card.
@@ -76,18 +89,12 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 			r.cands = append(r.cands, dev)
 		}
 	}
-	if m.block != nil {
-		return cmp.Or(m.block.Detail, m.block.Code), false
-	}
 	if lane.RAMPool != "" && st.Expected[lane.RAMPool] != st.Expected["ram"] || lane.ExclusiveGPU && r.width > 0 && !st.Whole {
 		return "execution lane changed", false
 	}
 	d.restoreOpenings(st.AfterOpenings)
 	result := d.p.admit(admission{m: m, start: r}, true)
 	d.p.claims = nil
-	if result.deficit == "insufficient capacity" {
-		return short(r), false
-	}
 	return result.deficit, result.deficit == diskDeficit
 }
 

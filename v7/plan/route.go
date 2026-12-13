@@ -424,7 +424,7 @@ func (p *pass) fenceOf(r *route, g gone, conflict *fence) (*fence, bool) {
 	if conflict != nil {
 		first = openingRefusal(r, conflict)
 	} else {
-		first = p.legacyFences(r, start)
+		first = p.forecastFences(r, start)
 	}
 	if !first.tryCards || r.width == 0 {
 		return first.refused, first.backfill
@@ -461,8 +461,6 @@ type fenceCheck struct {
 	tryCards bool
 }
 
-// Charge the proposed start once for all heads. A yield also protects
-// the waiter's concurrency slot, even if the returning job runs elsewhere.
 func openingRefusal(r *route, f *fence) fenceCheck {
 	return fenceCheck{refused: f, tryCards: r.width > 0 && f.r.m == r.m && f.r.width > 0}
 }
@@ -474,10 +472,10 @@ func (p *pass) checkFences(r *route, start time.Time) fenceCheck {
 			return openingRefusal(r, result.conflict)
 		}
 	}
-	return p.legacyFences(r, start)
+	return p.forecastFences(r, start)
 }
 
-func (p *pass) legacyFences(r *route, start time.Time) fenceCheck {
+func (p *pass) forecastFences(r *route, start time.Time) fenceCheck {
 	m, yield := r.m, r.j.yield
 	if len(m.fences) == 0 && yield == nil {
 		return fenceCheck{}

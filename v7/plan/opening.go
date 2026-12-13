@@ -101,8 +101,7 @@ func (p *pass) withOpenings(visit func()) *fence {
 		if f.r.m == nil {
 			p.countRunning(f.head.v, 1)
 		} else {
-			f.r.m.setupFree--
-			p.hold(f.r, f.opening.Devices, &holder{})
+			p.chargeStart(f.r, f.opening.Devices)
 		}
 		held++
 	}

@@ -357,6 +357,15 @@ func TestCommandPlanActiveHistory(t *testing.T) {
 			e.q.mu.Lock()
 			e.q.planning = true
 			e.q.mu.Unlock()
+			peer := workerRound(1)
+			peer.Machine = "peer"
+			peer.Inventory.LogicalCPUs, peer.Sample.FreeCPUs = 1, 1
+			if version == command.OpeningExecutor {
+				peer.Sample.At = time.Unix(0, workerChoices(r, 2, 1).Arrival).UTC()
+				e.clock.Advance(peer.Sample.At.Sub(e.clock.Now()))
+				check(peer)
+				checkinCommand(t, r, peer, 2, 1)
+			}
 			c := sample(running(ref))
 			c.Sample.At = time.Unix(0, workerChoices(r, 2, 1).Arrival).UTC()
 			e.clock.Advance(c.Sample.At.Sub(e.clock.Now()))
@@ -378,6 +387,21 @@ func TestCommandPlanActiveHistory(t *testing.T) {
 					}
 					return err
 				}))
+				// Check in the other worker after publication. Its custody
+				// image needs the remote holder, even with no local grants.
+				peer.Round++
+				f := workerChoices(r, 2, 1)
+				f.Executor = version
+				peer.Sample.At = time.Unix(0, f.Arrival).UTC()
+				in, raw := captureAdmin(t, command.Request{Op: command.Checkin}, peer)
+				x, _, err := r.begin(t.Context(), in, bytes.NewReader(raw), f, false)
+				must(t, err)
+				committed := finishCommand(t, x)
+				checkDecision(t, in, raw, committed)
+				must(t, x.publish(t.Context(), in, committed))
+				if got := replayPlanVersion(t, r, 2, version); got.Openings[head.ID] == nil {
+					t.Fatal("remote custody check lost protected opening")
+				}
 				return
 			}
 			if len(got.Stops) != 1 || got.Stops[0].Ref != ref || got.Stops[0].For != head.ID {

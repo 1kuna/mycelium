@@ -271,7 +271,6 @@ func (p *pass) backlog(j *job) int {
 }
 
 func (p *pass) start(j *job, r *route, why string) {
-	r.m.setupFree--
 	delete(p.out.Environments, j.v.ID)
 	cards := r.devices
 	if placement := r.placement(nil); placement != "" {

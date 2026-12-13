@@ -635,11 +635,18 @@ func (p *pass) earliest(r *route) (time.Time, []string, gone, bool) {
 	return time.Time{}, nil, nil, false
 }
 
+// Starts, virtual openings and first offers spend the same resources.
+func (p *pass) chargeStart(r *route, cards []string) *holder {
+	r.m.setupFree--
+	h := &holder{}
+	p.hold(r, cards, h)
+	return h
+}
+
 // take commits a start. Only committed starts enter the forecast.
 func (p *pass) take(r *route, cards []string) *holder {
 	m := r.m
-	h := &holder{}
-	p.hold(r, cards, h)
+	h := p.chargeStart(r, cards)
 	m.started++
 	h.backfill = r.backfill
 	h.bound, h.bounded = r.upper(p.now)

@@ -734,6 +734,7 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 	var peers []*store.Attempt
 	jobs := make([]contract.JobView, 0, len(q.attempts))
 	index := map[string]int{}
+	peerRunning := map[string][]contract.RunningAttempt{}
 	ids := slices.Sorted(maps.Keys(q.attempts))
 	if w.custody != nil {
 		ids = append(ids, slices.Sorted(maps.Keys(w.custody.peerAttempts))...)
@@ -753,6 +754,8 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 		ra := q.attemptView(a)
 		if a.Machine == rec.ID && held {
 			mv.Running = append(mv.Running, ra)
+		} else if len(heads) > 0 && a.Machine != rec.ID && !a.Unsent {
+			peerRunning[a.Machine] = append(peerRunning[a.Machine], ra)
 		}
 		j := w.jobOr(a.Ref.Job)
 		if j == nil {
@@ -767,7 +770,8 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 				jobs[i].Group = j.Parent
 			}
 		}
-		if a.Machine == rec.ID && !inv.RetainsData(0) {
+		if a.Machine == rec.ID && !inv.RetainsData(0) ||
+			len(heads) > 0 && a.Machine != rec.ID && q.machines[a.Machine] != nil && !q.machines[a.Machine].rec.Inventory.RetainsData(0) {
 			jobs[i].PrivateDisk = attemptDisk(j)
 		}
 		if held && a.Executable() && j.Attempt == a.Ref.Attempt {
@@ -823,15 +827,13 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 		room.ProtectOpenings()
 	}
 	for id := range remote {
-		var running []contract.RunningAttempt
-		for _, j := range jobs {
-			if j.Running != nil && j.Running.Machine == id {
-				running = append(running, *j.Running)
-			}
-		}
-		room.IncludePeer(q.machineView(q.machines[id], w.now, running))
+		room.IncludePeer(q.machineView(q.machines[id], w.now, peerRunning[id]))
 	}
 	return room, peers, expired, mv
+}
+
+func deliveryStart(a *store.Attempt) contract.Start {
+	return contract.Start{AfterOpenings: a.AfterOpenings, Job: a.Ref.Job, Machine: a.Machine, Variant: a.Variant, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected, WholePeaks: a.WholePeaks}
 }
 
 // admitStarts checks grants in plan order against the check-in that would
@@ -904,13 +906,13 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 			// Already offered work owns its slots. Merge unsent grants
 			// across hosts in the same order used within this check-in.
 			for len(peers) > 0 && compareGrants(peers[0], a) < 0 {
-				delivery.ReserveSlots(peers[0].Ref.Job)
+				delivery.ReservePeer(deliveryStart(peers[0]))
 				peers = peers[1:]
 			}
 			if recipe != "" && a.AfterPrewarm == recipe {
 				offerBuilder()
 			}
-			deficit, diskShort := delivery.Check(contract.Start{AfterOpenings: a.AfterOpenings, Job: a.Ref.Job, Variant: a.Variant, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected, WholePeaks: a.WholePeaks})
+			deficit, diskShort := delivery.Check(deliveryStart(a))
 			if deficit != "" {
 				var cause *contract.Cause
 				if diskShort {

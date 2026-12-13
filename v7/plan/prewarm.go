@@ -92,17 +92,11 @@ func (p *pass) canPrepare(r *route) bool {
 	if state.RetryAt != nil && p.now.Before(*state.RetryAt) {
 		return false
 	}
-	if !m.preparationHeld && m.setupFree <= 0 {
-		return false
-	}
 	if !m.v.Prewarm || m.block != nil || r.preparationDiskBlocked() {
 		return false
 	}
 	if state.State == contract.EnvironmentBuilding {
 		return true
-	}
-	if m.v.BuildRAM == 0 && !m.builderRoom() {
-		return false
 	}
 	if p.admit(builder(m, r.missing.Key, r.preparationDisk()), false).deficit != "" {
 		return false
