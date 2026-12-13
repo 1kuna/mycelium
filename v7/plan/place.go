@@ -237,7 +237,7 @@ func gateShared(routes []*route) []*route {
 // comparable backlog behind it, first.
 func (p *pass) worthWaiting(j *job, fast, slow *route) bool {
 	c := p.cost(fast)
-	if c.dur == contract.Unknown || !c.fixedKnown || c.s <= 0 {
+	if c.dur == contract.Unknown || !c.fixedKnown || c.s <= 0 || !fast.fitsBesideClaims(p.releasedBy(fast, fast.start)) {
 		return false
 	}
 	n := float64(1 + p.backlog(j))
@@ -304,6 +304,10 @@ func (p *pass) start(j *job, r *route, why string) {
 // earliest start, and its reason is bounded by that start.
 func (p *pass) head(j *job, r *route, code string, until time.Time, known bool, g gone, detail string) {
 	p.readyEnvironment(j, r)
+	if !r.fitsBesideClaims(g) {
+		p.out.Reasons[j.v.ID] = p.reservationWait(r.m)
+		return
+	}
 	p.fenceRoom(r, until, known, g)
 	if placement := r.placement(g); placement != "" {
 		if detail != "" {
@@ -446,6 +450,9 @@ func (p *pass) makeRoom(j *job, routes, wait []*route, only *machine) bool {
 	var cands []*holder
 	var causes []contract.StopCause
 	for _, r := range wait {
+		if j.reservedOn == r.m {
+			continue // a reservation waits for natural release
+		}
 		// Variants on a machine share the same prospective victims.
 		if on != r.m {
 			on, cands, causes = r.m, nil, nil
@@ -463,6 +470,10 @@ func (p *pass) makeRoom(j *job, routes, wait []*route, only *machine) bool {
 			victims, ok = r.m.release(r, pending, stopOrder(cands))
 		}
 		if !ok {
+			continue
+		}
+		released := func(h *holder) bool { return pending(h) || slices.Contains(victims, h) }
+		if !r.fitsBesideClaims(released) {
 			continue
 		}
 		o := &option{r: r, victims: victims}

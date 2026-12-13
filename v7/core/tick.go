@@ -88,6 +88,9 @@ func (q *Queue) tickMachines(w *txn) []machineLoss {
 	deadlines := q.lossDeadlines(w.now)
 	var lost []machineLoss
 	for id, l := range deadlines {
+		if r := q.machines[id].rec.Reservation; r != nil && !r.Active(w.now) {
+			w.machine(id).Reservation = nil
+		}
 		if !q.machines[id].lost && !w.now.Before(l.deadline) {
 			lost = append(lost, l)
 		} else {

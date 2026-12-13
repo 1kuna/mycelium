@@ -194,9 +194,22 @@ type WebhookOutcome struct {
 	RetryAt   *time.Time `json:"retry_at,omitempty"`
 }
 
+// Reservation gives the listed jobs first claim on their room on one host,
+// in order, through their first reported start or Until.
+type Reservation struct {
+	ID    string    `json:"id,omitempty"`
+	Jobs  []string  `json:"jobs,omitempty"`
+	Until time.Time `json:"until,omitzero"`
+}
+
+func (r *Reservation) Active(now time.Time) bool {
+	return r != nil && len(r.Jobs) > 0 && now.Before(r.Until)
+}
+
 type HostOff struct {
-	Action               string `json:"action,omitempty"` // profile or clear_profile, empty for off/on
-	InteractiveReserveGB uint64 `json:"interactive_reserve_gb,omitempty"`
+	Reservation          *Reservation `json:"reservation,omitempty"`
+	Action               string       `json:"action,omitempty"` // reserve, unreserve, profile or clear_profile, empty for off/on
+	InteractiveReserveGB uint64       `json:"interactive_reserve_gb,omitempty"`
 
 	Machine        string     `json:"machine"`
 	Device         string     `json:"device,omitempty"` // one device; "" = whole host
@@ -207,6 +220,7 @@ type HostOff struct {
 }
 
 type HostState struct {
+	Reservation          *Reservation      `json:"reservation,omitempty"`
 	BuildCleanup         *BuildCleanupHold `json:"build_cleanup,omitempty"`
 	InteractiveReserveGB uint64            `json:"interactive_reserve_gb,omitempty"` // queue override, separate from the installed role
 

@@ -26,6 +26,8 @@ type machine struct {
 	holders   []*holder // known ends first, earliest first; unknown ends last
 	borrower  holder    // scratch room charged while checking a fence
 	fences    []*fence
+	spare     *machine         // room after pending reservation claims
+	claimant  *job             // first eligible or launching job, until confirmed start
 	block     *contract.Reason // the whole machine is withheld from new work
 	scarcity  int
 	openings  int
@@ -628,13 +630,23 @@ func (p *pass) take(r *route, cards []string) *holder {
 	m.sortHolders()
 	r.devices = cards
 	r.j.started = r
+	if m.spare != nil && r.j.reservedOn != m {
+		m.spare.charge(r, cards, &holder{})
+	}
+	if other := r.j.reservedOn; other != nil {
+		p.reserve(other)
+	}
 	return h
 }
 
 // Starts and fence probes charge the same machine and concurrency slots.
 // Probes reuse the machine's scratch holder and undo the charge in place.
 func (p *pass) hold(r *route, cards []string, h *holder) {
-	m := r.m
+	p.countRunning(r.j.v, 1)
+	r.m.charge(r, cards, h)
+}
+
+func (m *machine) charge(r *route, cards []string, h *holder) {
 	charges := h.commit
 	if charges == nil {
 		charges = map[string]int64{}
@@ -643,7 +655,6 @@ func (p *pass) hold(r *route, cards []string, h *holder) {
 	r.charge(charges, cards)
 	*h = holder{job: r.j, tier: r.j.rank.tier, commit: charges, ramHold: r.host, cores: r.cores, devices: cards,
 		wholeDev: r.wholeDev, wholeHost: r.wholeHost, seq: m.started + 1, jobSlot: r.jobSlot}
-	p.countRunning(r.j.v, 1)
 	m.disk -= r.scratch
 	for name, n := range h.commit {
 		if pl := m.pools[name]; pl != nil {

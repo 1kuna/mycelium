@@ -52,12 +52,13 @@ type pass struct {
 }
 
 type job struct {
-	v       *contract.JobView
-	rank    rankKey
-	only    *machine // the one machine it could start on now, if exactly one
-	yield   *fence   // room owed to the named waiter while choosing this job's route
-	started *route
-	here    map[string]contract.Reason // what blocks it on each machine
+	v          *contract.JobView
+	rank       rankKey
+	only       *machine // the one machine it could start on now, if exactly one
+	yield      *fence   // room owed to the named waiter while choosing this job's route
+	started    *route
+	reservedOn *machine
+	here       map[string]contract.Reason // what blocks it on each machine
 }
 
 func newPass(s *contract.Snapshot) *pass {
@@ -93,6 +94,11 @@ func newPass(s *contract.Snapshot) *pass {
 		p.byID[m.v.ID] = m
 	}
 	p.scarcities()
+	for _, m := range p.machines {
+		if m.v.Reservation.Active(p.now) {
+			p.reserve(m)
+		}
+	}
 	return p
 }
 

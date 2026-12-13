@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/v7/cli"
 	"mycelium/v7/contract"
 )
 
@@ -25,6 +26,202 @@ func (f *fleet) hostOff(h contract.HostOff) contract.HostState {
 		f.t.Fatalf("maintenance: %v", err)
 	}
 	return st
+}
+
+func TestHostReservation(t *testing.T) {
+	f := newFleet(t, cpuBox)
+	m := f.machine("cpu-a")
+	call := func(args ...string) string {
+		t.Helper()
+		var out, stderr bytes.Buffer
+		args = append(args, "--queue", f.srv.URL, "--token", f.token)
+		if code := cli.Main(args, nil, &out, &stderr); code != 0 {
+			t.Fatalf("%s exit %d: %s", args[0], code, stderr.String())
+		}
+		return out.String()
+	}
+	current := func() *contract.Reservation {
+		t.Helper()
+		var st contract.HostState
+		if err := json.Unmarshal([]byte(call("host", "status", m.id)), &st); err != nil {
+			t.Fatal(err)
+		}
+		return st.Reservation
+	}
+	// A resumed interactive job has already started once. It should get
+	// the third opening, even though it normally outranks both borrowers.
+	lender := f.submit(sized(class(command("server"), "interactive"), 48))
+	f.until("server running", m.runsAny(lender.ID))
+	call("host", "off", m.id)
+	call("pause", lender.ID, "--yield", "--project", lender.Spec.Project, "--confirm-restart", "--reason", "loan")
+	f.until("yield requested", func() bool { return m.stopped(lender.ID) != nil })
+	if err := m.exit(lender.ID, 143, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.until("paused", f.is(lender.ID, contract.StatePaused))
+	call("resume", lender.ID)
+	second := f.submit(sized(command("second"), 32))
+	first := f.submit(sized(command("first"), 48))
+	until := f.clock.Now().Add(time.Hour).Format(time.RFC3339)
+	reserve := func() {
+		call("host", "reserve", m.id, first.ID, second.ID, lender.ID, "--until", until)
+	}
+	reserve()
+	old := current()
+	call("host", "unreserve", m.id, old.ID)
+	if current() != nil {
+		t.Fatal("cancel did not release the reservation")
+	}
+	reserve()
+	if status, _ := f.call("POST", "/api/hosts/"+m.id+"/maintenance", contract.HostOff{
+		Action: "unreserve", Reservation: &contract.Reservation{ID: old.ID},
+	}); status != http.StatusConflict {
+		t.Fatalf("stale cancel returned %d", status)
+	}
+	later := sized(command("small"), 4)
+	later.Project = "another"
+	small := f.submit(later)
+	f.restart()
+	m.ownerRAM = 24 * gib // 40 GiB free, enough for the second job and the small job
+	m.checkin()
+	call("host", "on", m.id)
+	f.step()
+	r := current()
+	if r == nil || !slices.Equal(r.Jobs, []string{first.ID, second.ID, lender.ID}) {
+		t.Fatalf("lost order on restart: %+v", r)
+	}
+	hold := "held by reservation " + r.ID + " until " + until
+	if got := call("status"); !strings.Contains(got, hold) || !strings.Contains(got, strings.Join(r.Jobs, ", ")) {
+		t.Fatalf("missing reservation or wait: %s", got)
+	}
+	if len(m.running()) != 0 || !strings.Contains(call("status", small.ID), hold) {
+		t.Fatalf("work passed the first claim: %v", m.running())
+	}
+	m.ownerRAM = 0
+	for i, id := range r.Jobs {
+		f.until("next reserved job", m.runsAny(id))
+		f.step() // report command start
+		left := current()
+		if i == len(r.Jobs)-1 {
+			if left != nil {
+				t.Fatalf("last start left a claim: %+v", left)
+			}
+			break
+		}
+		if left == nil || !slices.Equal(left.Jobs, r.Jobs[i+1:]) || len(m.running()) != 1 || m.stopped(id) != nil {
+			t.Fatalf("claim %d: remaining %+v, running %v", i, left, m.running())
+		}
+		if err := m.exit(id, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.until("spare room returns to normal admission", m.runsAny(small.ID))
+}
+
+func TestReservationRequiresHostFit(t *testing.T) {
+	f := newFleet(t, cpuBox, largeGPU)
+	for _, id := range f.order {
+		f.hostOff(contract.HostOff{Machine: id, Off: true})
+	}
+	m := f.machine("cpu-a")
+	small := f.submit(sized(command("small"), 8))
+	large := f.submit(sized(command("large"), 96))
+	claim := contract.HostOff{Machine: m.id, Action: "reserve", Reservation: &contract.Reservation{
+		Jobs: []string{small.ID, large.ID}, Until: f.clock.Now().Add(time.Hour),
+	}}
+	status, body := f.call("POST", "/api/hosts/"+m.id+"/maintenance", claim)
+	if status != http.StatusBadRequest || !bytes.Contains(body, []byte(large.ID)) {
+		t.Fatalf("incompatible job: %d %s", status, body)
+	}
+	claim.Reservation.Jobs = []string{small.ID}
+	f.hostOff(claim) // the failed request left no partial reservation
+}
+
+func TestReservationLetsProducerPrepare(t *testing.T) {
+	f := newFleet(t, smallGPU)
+	m := f.machine("small-gpu-a")
+	f.hostOff(contract.HostOff{Machine: m.id, Off: true})
+	spec, key := gpuLock("producer")
+	spec.Outputs = map[string]string{"out": "out"}
+	producer := f.submit(sized(spec, 32))
+	consumer := sized(command("consumer"), 48)
+	consumer.After = &contract.PieceDependency{Job: producer.ID, Outputs: map[string]string{"in": "out"}}
+	job := f.submit(consumer)
+	f.hostOff(contract.HostOff{Machine: m.id, Action: "reserve", Reservation: &contract.Reservation{
+		Jobs: []string{job.ID}, Until: f.clock.Now().Add(time.Hour),
+	}})
+	f.hostOff(contract.HostOff{Machine: m.id})
+	f.step()
+	if m.reply.PrepareKey != key {
+		t.Fatalf("producer did not get a build: %q", m.reply.PrepareKey)
+	}
+	m.ready = []string{key}
+	f.until("producer runs", m.runsAny(producer.ID))
+	if err := m.exit(producer.ID, 0, map[string]string{"out": "data"}); err != nil {
+		t.Fatal(err)
+	}
+	f.until("consumer runs after producer", m.runsAny(job.ID))
+}
+
+func TestReservationExpiryResumesTimedLender(t *testing.T) {
+	f := newFleet(t, cpuBox)
+	m := f.machine("cpu-a")
+	m.ownerRAM = 24 * gib
+	m.checkin()
+	lender := f.submit(sized(class(command("server"), "interactive"), 32))
+	f.until("server running", m.runsAny(lender.ID))
+	borrower := f.submit(sized(command("large"), 52))
+	until := f.clock.Now().Add(20 * time.Second)
+	f.hostOff(contract.HostOff{Machine: m.id, Action: "reserve", Reservation: &contract.Reservation{Jobs: []string{borrower.ID}, Until: until}})
+	f.step()
+	if m.stopped(lender.ID) != nil {
+		t.Fatal("reservation stopped the lender")
+	}
+	attempt := f.job(lender.ID).Attempt
+	if _, err := f.pause(lender.ID, contract.PauseJobRequest{Reason: "loan", Yield: true, Project: lender.Spec.Project,
+		IfAttempt: &attempt, ConfirmRestart: true, Until: &until}); err != nil {
+		t.Fatal(err)
+	}
+	f.until("yield requested", func() bool { return m.stopped(lender.ID) != nil })
+	if err := m.exit(lender.ID, 143, nil); err != nil {
+		t.Fatal(err)
+	}
+	small := f.submit(sized(command("small"), 4))
+	f.restart()
+	m.checkin()
+	f.wait(until.Sub(f.clock.Now()) - 2*time.Second)
+	if f.state(lender.ID) != contract.StatePaused || m.runs(small.ID) || !f.clock.Now().Before(until) {
+		t.Fatal("lending window ended early")
+	}
+	f.clock.Advance(until.Sub(f.clock.Now()))
+	f.tick()
+	if f.state(lender.ID) == contract.StatePaused {
+		t.Fatal("lender remained paused at expiry")
+	}
+	f.until("lender and small job admitted", func() bool { return m.runs(lender.ID) && m.runs(small.ID) })
+}
+
+func TestReservationForResumedReplicaSet(t *testing.T) {
+	f := newFleet(t, xpuHost)
+	m := f.machine("xpu-a")
+	f.hostOff(contract.HostOff{Machine: m.id, Off: true})
+	set := queueReplica(t, f, replicaSpec("set"))
+	paused, err := f.pause(set.ID, contract.PauseJobRequest{Reason: "loan"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.resume(set.ID, paused.PauseRevision); err != nil {
+		t.Fatal(err)
+	}
+	claim := contract.HostOff{Machine: m.id, Action: "reserve", Reservation: &contract.Reservation{
+		Jobs: []string{set.ID}, Until: f.clock.Now().Add(time.Hour),
+	}}
+	st := f.hostOff(claim)
+	if st.Reservation == nil || !slices.Equal(st.Reservation.Jobs, set.FanOut.Children) {
+		t.Fatalf("expected claims for the live replicas: %+v", st.Reservation)
+	}
+	f.hostOff(contract.HostOff{Machine: m.id})
+	f.until("both replicas run", func() bool { return len(m.running()) == 2 })
 }
 
 // Leaving (spec §2.6): leave stops new work at once and moves running

@@ -2,11 +2,13 @@ package core
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"strings"
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -358,6 +360,9 @@ func (q *Queue) SetHostOff(ctx context.Context, r contract.HostOff) (contract.Ho
 	if q.machines[r.Machine] == nil {
 		return contract.HostState{}, apiErr(404, "machine_unknown", "machine is unknown")
 	}
+	if r.Action == "reserve" || r.Action == "unreserve" || r.Reservation != nil {
+		return q.setReservation(r)
+	}
 	if r.Action != "" || r.InteractiveReserveGB != 0 {
 		return q.setHostProfile(r)
 	}
@@ -393,6 +398,115 @@ func (q *Queue) SetHostOff(ctx context.Context, r contract.HostOff) (contract.Ho
 		return contract.HostState{}, err
 	}
 	return q.hostState(r.Machine), nil
+}
+
+// Set the claim before the operator yields any lender. Both this change
+// and grants commit under q.mu, so there is no gap to race an admission.
+func (q *Queue) setReservation(r contract.HostOff) (contract.HostState, error) {
+	claim := r.Reservation
+	if claim == nil || r.Off || r.Device != "" || r.Stop || r.Reason != "" || r.ExpectedReturn != nil || r.InteractiveReserveGB != 0 {
+		return contract.HostState{}, apiErr(400, "host_control_invalid", "reservation changes require only a host, action and reservation")
+	}
+	err := q.tx(func(w *txn) error {
+		current := q.machines[r.Machine].rec.Reservation
+		switch r.Action {
+		case "reserve":
+			if claim.ID != "" || !claim.Active(w.now) {
+				return apiErr(400, "reservation_invalid", "provide queued jobs and a future expiry")
+			}
+			if current.Active(w.now) {
+				return apiErr(409, "reservation_conflict", "the host already has a reservation")
+			}
+			jobs, err := w.reservationJobs(q.machines[r.Machine], claim.Jobs)
+			if err != nil {
+				return err
+			}
+			w.machine(r.Machine).Reservation = &contract.Reservation{ID: newID(), Jobs: jobs, Until: claim.Until.UTC()}
+		case "unreserve":
+			if !current.Active(w.now) || claim.ID != current.ID {
+				return apiErr(409, "reservation_conflict", "the reservation is no longer current")
+			}
+			w.machine(r.Machine).Reservation = nil
+		default:
+			return apiErr(400, "host_control_invalid", "expected reserve or unreserve")
+		}
+		w.kick = true
+		return nil
+	})
+	if err != nil {
+		return contract.HostState{}, err
+	}
+	// The previous plan may offer a build that would take the reserved
+	// RAM. Let the next plan choose among the currently eligible jobs.
+	if q.plan.Prewarm[r.Machine] != nil {
+		q.plan.Prewarm = maps.Clone(q.plan.Prewarm)
+		delete(q.plan.Prewarm, r.Machine)
+	}
+	return q.hostState(r.Machine), nil
+}
+
+// Resolve from the live set only. A fan-out runs through its pieces, in
+// declaration order. No retained job or attempt rows need to be loaded.
+func (w *txn) reservationJobs(host *machine, ids []string) ([]string, error) {
+	mv := staticMachine(host)
+	taken := map[string]bool{}
+	for _, m := range w.q.machines {
+		if r := m.rec.Reservation; r.Active(w.now) {
+			for _, id := range r.Jobs {
+				taken[id] = true
+			}
+		}
+	}
+	var jobs []string
+	for _, id := range ids {
+		pieces := []string{id}
+		if j := w.q.jobs[id]; j != nil && len(j.Children) > 0 {
+			pieces = w.liveChildren(j)
+		}
+		for _, piece := range pieces {
+			j := w.q.jobs[piece]
+			if j == nil || j.State != contract.StateQueued || j.CancelledAt != nil {
+				return nil, apiErr(409, "reservation_conflict", "use full IDs of queued jobs or sets with all live pieces queued")
+			}
+			if taken[piece] {
+				return nil, apiErr(409, "reservation_conflict", "a job can appear in only one reservation, once")
+			}
+			view := w.q.jobView(j, nil)
+			if !slices.ContainsFunc(view.Variants, func(v contract.Variant) bool {
+				_, why := plan.StaticFit(&view, &v, &mv)
+				return why == ""
+			}) {
+				return nil, apiErr(400, "reservation_invalid", "job "+piece+" cannot run on "+mv.ID)
+			}
+			taken[piece] = true
+			jobs = append(jobs, piece)
+		}
+	}
+	return jobs, nil
+}
+
+// Retire claims in the same write as the first actual start, including
+// starts reported only at exit. A refused launch keeps its place on retry.
+func (w *txn) trimReservations() {
+	for host, m := range w.q.machines {
+		r := m.rec.Reservation
+		if !r.Active(w.now) {
+			continue
+		}
+		done := func(id string) bool {
+			j, old := w.jobs[id], w.q.jobs[id]
+			return old == nil || j != nil && (j.State.Terminal() || j.State == contract.StatePaused || j.CancelledAt != nil || j.Starts > old.Starts)
+		}
+		if slices.ContainsFunc(r.Jobs, done) {
+			next := *r
+			next.Jobs = slices.DeleteFunc(slices.Clone(r.Jobs), done)
+			if len(next.Jobs) == 0 {
+				w.machine(host).Reservation = nil
+			} else {
+				w.machine(host).Reservation = &next
+			}
+		}
+	}
 }
 
 // A drained host has no launch or build outstanding under the old profile.
@@ -480,6 +594,9 @@ func (q *Queue) hostState(id string) contract.HostState {
 	m := q.machines[id]
 	s := contract.HostState{Machine: id, InteractiveReserveGB: m.rec.InteractiveReserveGB, Role: m.rec.Inventory.Role, SliceGB: m.rec.Inventory.SliceGB, SliceCores: m.rec.Inventory.SliceCores, Off: m.rec.Off, DevicesOff: m.rec.DevicesOff}
 	now := q.clock.Now()
+	if m.rec.Reservation.Active(now) {
+		s.Reservation = m.rec.Reservation
+	}
 	s.BuildCleanup = m.buildCleanupHold(now)
 	for _, a := range q.attempts {
 		if a.Machine == id {

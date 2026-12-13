@@ -159,6 +159,7 @@ func class(s contract.Spec) string { return cmp.Or(s.Class, s.Priority) }
 func compactMachine(v contract.View, m contract.MachineView) contract.CompactMachine {
 	k := m.Inventory.Kind
 	c := contract.CompactMachine{ID: m.ID, Kind: k.OS + "/" + k.Arch + "/" + strings.Join(k.Platforms, "+"), Version: m.Version}
+	c.Reservation = m.Reservation
 	for _, a := range m.Running {
 		switch {
 		case a.Inactive:

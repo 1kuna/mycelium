@@ -570,6 +570,9 @@ func (q *Queue) stage(fn func(*txn) error) (*txn, error) {
 	if w.lookupErr != nil {
 		return nil, w.lookupErr
 	}
+	if len(w.jobs) > 0 {
+		w.trimReservations()
+	}
 	if len(w.jobs)+len(w.attempts)+len(w.machines)+len(w.extra)+len(w.obs)+len(w.see)+len(w.usage) == 0 {
 		return nil, nil
 	}

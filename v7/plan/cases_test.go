@@ -12,6 +12,118 @@ import (
 	"mycelium/v7/contract"
 )
 
+func TestReservationSkipsBlockedClaims(t *testing.T) {
+	m := node("a", 8, 64)
+	producer := cpuJob("producer", 1, 32)
+	consumer := cpuJob("consumer", 1, 48)
+	consumer.Ready, consumer.Upstream = false, producer.ID
+	m.Reservation = &contract.Reservation{ID: "window", Jobs: []string{consumer.ID}, Until: t0.Add(time.Hour)}
+	p := planChecked(t, snapshot([]contract.MachineView{m}, consumer, producer))
+	if startOf(p, producer.ID) == nil || p.Reasons[consumer.ID].Code != contract.ReasonUpstream {
+		t.Errorf("consumer blocked its producer: %+v", p)
+	}
+
+	// A host can lose capacity after accepting a reservation.
+	impossible := cpuJob("impossible", 1, 65)
+	next := cpuJob("next", 1, 48)
+	other := cpuJob("other", 1, 32)
+	other.Class = "production"
+	m.Reservation.Jobs = []string{impossible.ID, consumer.ID, next.ID}
+	p = planChecked(t, snapshot([]contract.MachineView{m}, impossible, consumer, next, other))
+	if len(p.Starts) != 1 || p.Starts[0].Job != next.ID || p.Reasons[impossible.ID].Code != contract.ReasonCantRunAnywhere {
+		t.Fatalf("next viable job lost its claim: %+v", p)
+	}
+}
+
+func TestReservationPreservesPreemptionOnOtherCards(t *testing.T) {
+	m := node("a", 8, 64, card{"d0", "cuda", 16}, card{"d1", "cuda", 16})
+	busy := cardJob("busy", "cuda", 1, 1, 4, 16)
+	busy.Resumable = true
+	run(&m, &busy, t0.Add(-time.Hour), "d1")
+	claim := cardJob("claim", "cuda", 1, 1, 4, 16)
+	claim.PinDevice = "d0"
+	prod := cardJob("prod", "cuda", 1, 1, 4, 16)
+	prod.PinDevice, prod.Class = "d1", "production"
+	baseline := planChecked(t, snapshot([]contract.MachineView{m}, busy, claim, prod))
+	if len(baseline.Stops) != 1 || baseline.Stops[0].Ref.Job != busy.ID || baseline.Stops[0].For != prod.ID {
+		t.Fatalf("expected production to reclaim d1: %+v", baseline.Stops)
+	}
+	m.Reservation = &contract.Reservation{ID: "window", Jobs: []string{claim.ID}, Until: t0.Add(time.Hour)}
+	p := planChecked(t, snapshot([]contract.MachineView{m}, busy, claim, prod))
+	if !slices.Equal(p.Stops, baseline.Stops) || startOf(p, claim.ID) == nil {
+		t.Fatalf("reservation on d0 changed production reclaim on d1: %+v", p)
+	}
+}
+
+func TestReservationDoesNotExpandPreemption(t *testing.T) {
+	m := node("a", 8, 64)
+	large := cpuJob("large", 1, 32)
+	small := cpuJob("small", 1, 16)
+	large.Resumable, small.Resumable = true, true
+	run(&m, &small, t0.Add(-time.Minute))
+	run(&m, &large, t0.Add(-time.Hour))
+	prod := cpuJob("prod", 1, 24)
+	prod.Class = "production"
+	claim := cpuJob("claim", 1, 16)
+	m.Reservation = &contract.Reservation{ID: "window", Jobs: []string{claim.ID}, Until: t0.Add(time.Hour)}
+	// Ordinarily production would move just the smaller, newer job.
+	// That release cannot cover both jobs. Neither stop extra work
+	// nor let a forecast for production fence off the claim.
+	p := planChecked(t, snapshot([]contract.MachineView{m}, small, large, prod, claim))
+	if len(p.Stops) != 0 || startOf(p, claim.ID) == nil {
+		t.Fatalf("reclaimed reserved room: %+v", p)
+	}
+}
+
+func TestReservationProtectsOnlyItsRoom(t *testing.T) {
+	m := node("a", 8, 64, card{"d0", "cuda", 16}, card{"d1", "cuda", 16})
+	m.Reservation = &contract.Reservation{ID: "window", Jobs: []string{"large"}, Until: t0.Add(time.Hour)}
+	busy := cpuJob("busy", 1, 32)
+	busy.Resumable = true
+	run(&m, &busy, t0.Add(-time.Hour))
+	large := cardJob("large", "cuda", 1, 1, 40, 16)
+	large.PinDevice, large.Class = "d0", "interactive"
+	small := cpuJob("small", 1, 1)
+	small.Class, small.WallTime = "production", time.Second
+	s := snapshot([]contract.MachineView{m}, busy, large, small)
+	p := planChecked(t, s)
+	if len(p.Starts)+len(p.Stops) != 0 || !strings.Contains(p.Reasons[small.ID].Detail, "held by reservation window") {
+		t.Fatalf("borrowed reserved room or moved running work: %+v", p)
+	}
+	s.Now = m.Reservation.Until
+	if startOf(planChecked(t, s), small.ID) == nil {
+		t.Fatal("expired reservation still holds room")
+	}
+
+	// While waiting on RAM, keep the pinned card. With surplus RAM,
+	// other work may use the second card, in the ordinary rank order.
+	large.Class, large.Variants[0].FirstRunHost = "experiment", 24*gb
+	large.EnvironmentHeadroomUntil = map[string]time.Time{m.ID: t0.Add(time.Minute)}
+	other := cardJob("other", "cuda", 1, 1, 8, 16)
+	later := other
+	later.ID, later.Queued = "later", t0
+	p = planChecked(t, snapshot([]contract.MachineView{m}, busy, large, later, other))
+	if len(p.Starts) != 1 || p.Starts[0].Job != other.ID || !slices.Equal(p.Starts[0].Devices, []string{"d1"}) {
+		t.Fatalf("spare card: %+v", p.Starts)
+	}
+	other.PinDevice = "d0"
+	p = planChecked(t, snapshot([]contract.MachineView{m}, busy, large, other))
+	if len(p.Starts) != 0 || !strings.Contains(p.Reasons[other.ID].Detail, "reservation window") {
+		t.Fatalf("lost reserved device: %+v", p)
+	}
+
+	// Two partly free cards must accumulate room for two separate grants.
+	m.Sample.Pools[1].FreeBytes, m.Sample.Pools[2].FreeBytes = 8*gb, 8*gb
+	m.Reservation.Jobs = []string{"one", "two"}
+	one := cardJob("one", "cuda", 1, 1, 1, 16)
+	two := cardJob("two", "cuda", 1, 1, 1, 16)
+	borrow := cardJob("borrow", "cuda", 1, 1, 1, 4)
+	p = planChecked(t, snapshot([]contract.MachineView{m}, busy, one, two, borrow))
+	if len(p.Starts) != 0 || !strings.Contains(p.Reasons[borrow.ID].Detail, "reservation window") {
+		t.Fatalf("borrowed a partly free card: %+v", p)
+	}
+}
+
 // #2829: a job that failed on one machine runs on another, and with no
 // timer reruns on the same machine when it is the only one.
 func TestFailedRouteRunsElsewhereThenReturns(t *testing.T) {
