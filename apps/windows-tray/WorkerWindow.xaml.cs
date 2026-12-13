@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
@@ -77,9 +78,18 @@ public partial class WorkerWindow : Window
             Enrollment.Visibility = enrolled ? Visibility.Collapsed : Visibility.Visible;
             Controls.Visibility = enrolled ? Visibility.Visible : Visibility.Collapsed;
             Storage.Text = enrolled ? value : "";
-            SetState(enrolled ? "Off" : "Join the fleet", "");
             if (enrolled)
+            {
+                SetState("Off", "");
                 await Qualify(false);
+            }
+            else
+            {
+                LoadStorageDrives();
+                SetState("Join the fleet", StorageDrive.Items.Count == 0
+                    ? "Mycelium needs a fixed local NTFS drive for worker data."
+                    : "");
+            }
         }
         catch (Exception err)
         {
@@ -93,14 +103,42 @@ public partial class WorkerWindow : Window
         Detail.Text = detail;
         Detail.Visibility = detail.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
         tray.Text = "Mycelium · " + state;
-        JoinButton.IsEnabled = !busy;
+        JoinButton.IsEnabled = !busy && StorageDrive.Items.Count > 0;
         Invite.IsEnabled = !busy;
+        StorageDrive.IsEnabled = !busy;
         MoveButton.IsEnabled = !busy && worker == null;
         RetryButton.IsEnabled = !busy && worker == null;
         ToggleButton.IsEnabled = !busy && !stopping;
         trayToggle.Enabled = Controls.Visibility == Visibility.Visible && ToggleButton.IsEnabled;
         trayToggle.Text = worker == null ? "Turn On" : "Turn Off";
         ToggleButton.Content = worker == null ? "Turn _On" : "Turn _Off";
+    }
+
+    private sealed record StorageOption(string Root, long Free, string Label);
+
+    private void LoadStorageDrives()
+    {
+        const double gib = 1L << 30;
+        var drives = new List<StorageOption>();
+        foreach (var drive in DriveInfo.GetDrives())
+        {
+            try
+            {
+                if (drive.DriveType != DriveType.Fixed || !drive.IsReady || drive.DriveFormat != "NTFS")
+                    continue;
+                string root = drive.RootDirectory.FullName;
+                long free = drive.AvailableFreeSpace;
+                long total = drive.TotalSize;
+                string label = $"{root}  ·  {total / gib:N0} GiB capacity  ·  {free / gib:N0} GiB free";
+                drives.Add(new StorageOption(root, free, label));
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+        drives.Sort((a, b) => b.Free.CompareTo(a.Free));
+        StorageDrive.ItemsSource = drives;
+        if (drives.Count > 0)
+            StorageDrive.SelectedIndex = 0;
     }
 
     private string? ChooseStorage()
@@ -113,9 +151,13 @@ public partial class WorkerWindow : Window
 
     private async void Join(object sender, RoutedEventArgs e)
     {
-        string? path = ChooseStorage();
-        if (path == null)
+        if (StorageDrive.SelectedItem is not StorageOption drive)
             return;
+        string parent = drive.Root;
+        string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (string.Equals(Path.GetPathRoot(profile), drive.Root, StringComparison.OrdinalIgnoreCase))
+            parent = profile;
+        string path = Path.Combine(parent, "Mycelium");
         string invite = Invite.Password;
         Invite.Clear();
         await Configure("join", path, invite, "Joining", "Setting up the dedicated WSL2 distro and joining the fleet.");
