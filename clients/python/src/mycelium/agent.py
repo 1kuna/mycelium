@@ -179,6 +179,16 @@ class Response:
         return events
 
     def done(self):
+        response = dict(id=self.id)
+        if self.usage:
+            response["usage"] = dict(input_tokens=self.usage["prompt_tokens"],
+                                     output_tokens=self.usage["completion_tokens"],
+                                     total_tokens=self.usage["total_tokens"])
+        if self.finish == "length":
+            # Codex treats response.incomplete as terminal. Never commit partial calls.
+            response.update(status="incomplete", output=[], incomplete_details=dict(reason="max_output_tokens"))
+            return event("incomplete", response=response)
+
         has_message = any(item["type"] == "message" for item in self.items)
         if self.finish not in ("stop", "tool_calls"):
             raise ValueError("Incomplete gateway response.")
@@ -193,11 +203,7 @@ class Response:
                 if item["name"] == "tool_search":
                     del item["name"]
                     item.update(type="tool_search_call", execution="client", arguments=parsed)
-        response = dict(id=self.id, status="completed", output=self.items)
-        if self.usage:
-            response["usage"] = dict(input_tokens=self.usage["prompt_tokens"],
-                                     output_tokens=self.usage["completion_tokens"],
-                                     total_tokens=self.usage["total_tokens"])
+        response.update(status="completed", output=self.items)
         events = [event("output_item.done", output_index=i, item=item)
                   for i, item in enumerate(self.items)]
         events.append(event("completed", response=response))
@@ -229,12 +235,21 @@ async def stream_response(request, reply, names):
                 if frame == b"[DONE]":
                     await output.write(response.done().encode())
                     return output
-                for part in response.add(json.loads(frame)):
+                chunk = json.loads(frame)
+                if isinstance(chunk, dict) and "error" in chunk:
+                    error = dict(code="gateway_error", message="Shared chat returned an error during generation.")
+                    break
+                for part in response.add(chunk):
                     await output.write(part.encode())
+        else:
+            error = dict(code="incomplete_stream", message="Shared chat stream ended before [DONE].")
+    except asyncio.TimeoutError:
+        error = dict(code="stream_timeout", message="Shared chat request timed out during streaming.")
+    except aiohttp.ClientError:
+        error = dict(code="stream_transport_error", message="Lost the shared chat connection during streaming.")
     except PROTOCOL_ERRORS + (ValueError,):
-        pass
-    # Once headers are sent, signal failure in-band, including unexpected EOF.
-    error = dict(code="incomplete_stream", message="Shared chat stream failed or ended early.")
+        error = dict(code="invalid_response", message="Invalid shared chat stream or tool call.")
+    # Headers are committed. Report the failure in-band without echoing upstream data.
     failed = dict(id=response.id, status="failed", error=error)
     await output.write(event("failed", response=failed).encode())
     return output

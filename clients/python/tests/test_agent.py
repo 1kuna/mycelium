@@ -163,17 +163,43 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual([event["output_index"] for event in items], list(range(len(sequence))))
                     self.assertEqual([event["item"]["id"] for event in items], [item["id"] for item in output])
 
+    async def test_length_limit_never_commits_a_truncated_call(self):
+        from mycelium import agent
+
+        self.body["stream"] = True
+        function = dict(name=self.function["name"], arguments='{"id":')
+        delta = dict(tool_calls=[dict(index=0, function=function)])
+        chunk = dict(model=agent.MODEL, choices=[dict(delta=delta, finish_reason="length")])
+        usage = dict(prompt_tokens=50, completion_tokens=8192, total_tokens=8242)
+        for frame in (chunk, dict(choices=[], usage=usage)):
+            self.frames.put_nowait(("data: " + json.dumps(frame) + "\n\n").encode())
+        self.frames.put_nowait(b"data: [DONE]\n\n")
+        self.frames.put_nowait(None)
+        events = await (await self.send()).text()
+        last = json.loads(events.rstrip().splitlines()[-1].removeprefix("data: "))
+        self.assertEqual(last["type"], "response.incomplete")
+        self.assertEqual(last["response"]["incomplete_details"]["reason"], "max_output_tokens")
+        self.assertEqual(last["response"]["usage"]["output_tokens"], 8192)
+        self.assertEqual(last["response"]["output"], [])
+        self.assertNotIn("response.output_item.done", events)
+        self.assertNotIn("response.completed", events)
+        self.assertEqual(len(self.calls), 1)
+
     async def test_partial_stream_never_dispatches_tools(self):
         from mycelium import agent
 
         self.body["stream"] = True
         delta = dict(tool_calls=[dict(index=0, function=self.function)])
         chunk = dict(model=agent.MODEL, choices=[dict(delta=delta, finish_reason="tool_calls")])
-        for failure in (b'data: {"error":{"message":"engine failed"}}\n\n', b""):
+        for failure, code in ((b'data: {"error":{"message":"private detail"}}\n\n', "gateway_error"),
+                              (b"data: invalid\n\n", "invalid_response"), (b"", "incomplete_stream")):
             self.frames.put_nowait(("data: " + json.dumps(chunk) + "\n\n").encode() + failure)
             self.frames.put_nowait(None)
             events = await (await self.send()).text()
             self.assertIn("response.failed", events)
+            last = json.loads(events.rstrip().splitlines()[-1].removeprefix("data: "))
+            self.assertEqual(last["response"]["error"]["code"], code)
+            self.assertNotIn("private detail", events)
             self.assertNotIn("response.completed", events)
             self.assertNotIn("response.output_item.done", events)
 
