@@ -56,18 +56,21 @@ type adminCommand struct {
 	op                   command.Op
 	key                  string
 	literal, projectJSON string
-	pause                *io.SectionReader
-	pauseDigest          [32]byte
+	upload               *io.SectionReader
+	uploadDigest         [32]byte
 	largeID              bool
 	semantic             [32]byte
 	result               json.RawMessage
 	value                any
 	files                []contract.FileRef
+	outputs, kept        []string
+	checkpoint           []string
 	event                command.Event
+	custodyBase          *custodyBase
 }
 
 func streamedBody(op command.Op) bool {
-	return isSubmission(op) || op == command.Pause
+	return isSubmission(op) || op == command.Pause || op == command.WorkerInventory
 }
 
 func isSubmission(op command.Op) bool {
@@ -102,6 +105,87 @@ func decodeAdminV1(ctx context.Context, in command.Input, raw []byte, spool *io.
 	var method string
 	var canonical any
 	switch in.Op {
+	case command.LoseMachine:
+		if in.Event.Ordinal == 0 || in.Event.Cutoff == 0 || in.Event.Phase != 0 || in.Event.Attempt != 0 || in.Event.Success != 0 {
+			return nil, command.ErrFormat
+		}
+		method, canonical, a.value = "lose-machine", in.Event, in.Event
+	case command.WorkerInventory:
+		// This body is the entire input, including any trailing padding.
+		// Keep the spool for import, never a re-encoded copy of the report.
+		if in.Epoch != 0 || len(raw) != 0 || spool == nil {
+			return nil, command.ErrFormat
+		}
+		if spool.Size() > contract.WorkerEvidenceLimit {
+			return nil, command.ErrLimit
+		}
+		var evidence contract.WorkerEvidence
+		dec := json.NewDecoder(spool)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&evidence); err != nil {
+			return nil, err
+		}
+		if evidence.Machine == "" || evidence.Session == "" || evidence.Ledger == "" || dec.Decode(new(any)) != io.EOF {
+			return nil, command.ErrFormat
+		}
+		version := contract.WorkerVersion{Digest: hex.EncodeToString(in.Digest[:]), Bytes: spool.Size()}
+		a.upload, a.uploadDigest = spool, in.Digest
+		a.result, _ = json.Marshal(version)
+		method, canonical, a.value = "inventory", version, version
+	case command.AppendLogs:
+		var batch contract.LogBatch
+		if err := decode(&batch); err != nil {
+			return nil, err
+		}
+		if in.Epoch != 0 || batch.Machine == "" || batch.Session == "" || len(batch.Chunks) == 0 {
+			return nil, command.ErrFormat
+		}
+		reported := make(map[contract.AttemptRef]bool)
+		for _, entry := range batch.Chunks {
+			if reported[entry.Ref] {
+				return nil, command.ErrFormat
+			}
+			reported[entry.Ref] = true
+			span := entry.Span
+			if entry.Text != "" || span == nil || span.Stream != "combined" || span.Count <= 0 || span.Count > contract.LogSpanLimit || span.Count != int64(len(span.Data)) || span.Offset < 0 || span.Offset > 1<<63-1-span.Count {
+				return nil, command.ErrFormat
+			}
+		}
+		method, canonical, a.value = "logs", batch, batch
+	case command.Checkin:
+		// This route is additive. Decode under the accepting release's
+		// field set, and exclude delivery information from retry identity.
+		if in.Lengths[command.Body]+contract.ControlFraming > contract.ControlBytes {
+			return nil, command.ErrLimit
+		}
+		var report contract.Checkin
+		if err := json.Unmarshal(body, &report); err != nil {
+			return nil, err
+		}
+		if report.Evidence == nil && (len(report.BuildTimes) != 0 || len(report.Progress) != 0) {
+			return nil, command.ErrFormat
+		}
+		if report.Incomplete && (report.Evidence != nil || report.LedgerComplete || !report.Sample.MemoryStale) {
+			return nil, command.ErrFormat
+		}
+		a.value = report
+		report.Retry = false
+		method, canonical = "checkin", report
+	case command.Complete:
+		var result contract.AttemptResult
+		if err := decode(&result); err != nil {
+			return nil, err
+		}
+		a.outputs = slices.Sorted(maps.Keys(result.Outputs))
+		a.kept = slices.Sorted(maps.Keys(result.Kept))
+		method, canonical, a.value = "complete", result, result
+	case command.PublishCheckpoint:
+		var publication contract.CheckpointPublication
+		if err := decode(&publication); err != nil {
+			return nil, err
+		}
+		a.checkpoint = slices.Sorted(maps.Keys(publication.Checkpoint.Files))
+		method, canonical, a.value = "checkpoint", publication, publication
 	case command.Cancel:
 		a.key = first
 		method, canonical = "cancel", first
@@ -162,7 +246,7 @@ func decodeAdminV1(ctx context.Context, in command.Input, raw []byte, spool *io.
 		}
 		h.Write(data[pos:])
 		if reason.Size() > paged.PageSize/24 {
-			a.pause, a.pauseDigest = reason, [32]byte(original.Sum(nil))
+			a.upload, a.uploadDigest = reason, [32]byte(original.Sum(nil))
 		} else {
 			// Preserve whitespace exactly on a small inline pause.
 			if err := json.NewDecoder(io.NewSectionReader(reason, 0, reason.Size())).Decode(&r.Reason); err != nil {
@@ -422,6 +506,14 @@ func (a *adminCommand) write(t *store.PagedTx, c *paged.Cursor, table string, va
 
 func (a *adminCommand) apply(v *paged.View, t *store.PagedTx, c *paged.Cursor, f command.Facts) (bool, error) {
 	switch a.op {
+	case command.WorkerInventory:
+		version := a.value.(contract.WorkerVersion)
+		key := workerKey(workerEvidence, version.Digest)
+		return t.Batch().Import(c, key, a.upload, a.uploadDigest)
+	case command.AppendLogs:
+		return a.appendLogs(v, t, c, f)
+	case command.Checkin, command.Complete, command.PublishCheckpoint, command.LoseMachine:
+		return a.custody(v, t, c, f)
 	case command.Submit, command.SubmitNotify, command.QueueReplicas, command.Pause, command.Resume, command.Cancel, command.CancelKey, command.ResolveOpened:
 		return a.jobs(v, t, c, f)
 	case command.SetSetting:
@@ -518,7 +610,11 @@ func (a *adminCommand) register(v *paged.View, t *store.PagedTx, c *paged.Cursor
 		}
 		return false, writeRow(t, store.Files, ref.SHA256, store.File{FileRef: ref, Seen: at}, f.Clock)
 	}
-	return a.write(t, c, store.Extensions, store.RegisteredExtension{Extension: x, RegistrationOrder: f.Sequence + 1})
+	done, err := a.write(t, c, store.Extensions, store.RegisteredExtension{Extension: x, RegistrationOrder: f.Sequence + 1})
+	if done && err == nil {
+		err = store.IndexRegistration(t.Batch(), x.Name, x.Digest, f.Sequence+1)
+	}
+	return done, err
 }
 
 // The event identifies the exact obligation and registration observed

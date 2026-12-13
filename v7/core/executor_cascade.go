@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -143,9 +144,13 @@ func (s *jobStep) index() error {
 		return err
 	}
 	if !more {
-		s.Phase = jobRoots
 		s.After = paged.Key{}
 		if s.req.op == command.ResolveOpened {
+			s.Phase = jobRoots
+			return nil
+		}
+		if s.req.workerCommand() {
+			s.Phase = jobAttempts
 			return nil
 		}
 		if s.Selected == "" {
@@ -306,14 +311,25 @@ func (s *jobStep) beginRenew(j *pagedJob) error {
 		}
 		s.KeptAfter = k
 	}
-	if j.SpecRef == 0 && j.DependencyRef == 0 && s.KeptAfter == (paged.Key{}) {
+	if j.SpecRef == 0 && j.DependencyRef == 0 && j.CheckpointRef == 0 && s.KeptAfter == (paged.Key{}) {
 		return nil
 	}
 	s.ResumePhase, s.Phase = s.Phase, jobRenew
 	s.DependencyRef = j.DependencyRef
+	s.RenewOutput = j.outputOwner()
+	s.RenewCheckpoint = j.CheckpointRef
 	s.PieceNumber = j.PieceNumber
-	s.After = paged.Key{Space: paged.Manifest, Owner: j.SpecRef}
+	s.After = paged.Key{Space: paged.Manifest, Owner: j.ManifestOwner()}
 	return nil
+}
+
+func shadowedInput(v *paged.View, owner, piece, ordinal uint64) (bool, error) {
+	shadow := paged.Key{Space: paged.Shadow, Owner: owner, Seq: piece, Ordinal: ordinal}
+	found, err := v.Seek(shadow)
+	if err != nil && err != io.EOF {
+		return false, err
+	}
+	return found.Key == shadow, nil
 }
 
 func (s *jobStep) renew() error {
@@ -331,13 +347,15 @@ func (s *jobStep) renew() error {
 			return err
 		}
 		s.KeptAfter = r.Key
-		s.After = paged.Key{Space: paged.Attempt, Owner: a.KeptRef}
+		s.After = paged.Key{Space: paged.Attempt, Owner: a.KeptFiles}
 		return nil
 	}
 	r, err := s.v.Next(s.After)
 	if err == io.EOF || err == nil && (r.Space != s.After.Space || r.Owner != s.After.Owner || r.Space == paged.Attempt && r.Seq != 0) {
-		if s.After.Space == paged.Manifest && s.After.Owner >= 1<<63 {
-			s.After = paged.Key{Space: paged.Output, Owner: s.After.Owner}
+		if s.After.Space == paged.Manifest && s.RenewCheckpoint != 0 {
+			s.After = paged.Key{Space: paged.Checkpoint, Owner: s.RenewCheckpoint}
+		} else if (s.After.Space == paged.Manifest || s.After.Space == paged.Checkpoint) && s.RenewOutput != 0 {
+			s.After = paged.Key{Space: paged.Output, Owner: s.RenewOutput}
 		} else if s.After.Space != paged.Dependency && s.After.Space != paged.Attempt && s.DependencyRef != 0 {
 			s.After = paged.Key{Space: paged.Dependency, Owner: s.DependencyRef}
 		} else if s.KeptAfter != (paged.Key{}) {
@@ -357,12 +375,11 @@ func (s *jobStep) renew() error {
 			return nil
 		}
 		if r.Seq == 0 {
-			shadow := paged.Key{Space: paged.Shadow, Owner: r.Owner, Seq: s.PieceNumber, Ordinal: r.Ordinal}
-			found, err := s.v.Seek(shadow)
-			if err != nil && err != io.EOF {
+			shadowed, err := shadowedInput(s.v, r.Owner, s.PieceNumber, r.Ordinal)
+			if err != nil {
 				return err
 			}
-			if found.Key == shadow {
+			if shadowed {
 				s.After = r.Key
 				return nil
 			}
@@ -417,7 +434,7 @@ func (s *jobStep) save(j pagedJob, before jobVersion, note string) error {
 			}
 			edit.PauseRef = p.PauseRef
 		}
-		if s.req.pause != nil {
+		if s.req.upload != nil {
 			edit.PauseRef = s.f.Sequence + 1
 		}
 	}
@@ -467,7 +484,7 @@ func (s *jobStep) flush() error {
 	}
 	// New pieces share a manifest with the parent. A direct piece
 	// transition must renew just the effective overlay.
-	if !isSubmission(s.req.op) && (j.Parent == "" || j.ID == s.Selected || j.SpecRef >= 1<<63) {
+	if !isSubmission(s.req.op) && (j.Parent == "" || j.ID == s.Selected || j.SpecRef >= 1<<63 || s.req.workerCommand()) {
 		return s.beginRenew(j)
 	}
 	return nil
@@ -523,9 +540,10 @@ func (s *jobStep) flushUsage() error {
 
 func (s *jobStep) controlReply() error {
 	s.Phase = jobFinish
-	switch s.req.op {
-	case command.ResolveOpened:
+	if s.req.workerCommand() || s.req.op == command.ResolveOpened {
 		return nil
+	}
+	switch s.req.op {
 	case command.Submit, command.SubmitNotify, command.QueueReplicas:
 		s.Phase = jobManifest
 		return nil
@@ -791,7 +809,76 @@ func (s *jobStep) transition(task jobTask) error {
 	if parent != nil && dependencyReady(j) && parent.DependencyRef != 0 {
 		row.DependencyRef = parent.DependencyRef
 	}
+	if task.Op == settlePieces && j.State == contract.StateSucceeded {
+		// A parent owns its original immutable spec. Each newly completed
+		// child uses its own completion sequence for its output index.
+		if row.SpecRef == 0 {
+			return paged.ErrCorrupt
+		}
+		row.OutputRef = row.SpecRef
+		key, err := store.PagedData(s.v, store.Jobs, j.ID)
+		if err != nil {
+			return err
+		}
+		s.AggregateRow, s.AggregateFiles = store.RowNumber(key), 0
+		s.Phase, s.Child, s.After = jobAggregate, 0, paged.Key{}
+	}
 	return s.save(*row, before, w.notes[j.ID])
+}
+
+// Settle a successful fan-out before walking consumers. Qualify each
+// child's immutable name with its piece key. The files themselves never
+// enter the parent row or the continuation.
+func (s *jobStep) aggregate() error {
+	var parent pagedJob
+	if err := readJSON(s.v, store.Column(store.Jobs, s.AggregateRow, "data"), &parent); err != nil {
+		return err
+	}
+	if s.Child >= uint64(len(parent.Children)) {
+		s.Phase, s.Child, s.After = jobDequeue, 0, paged.Key{}
+		return nil
+	}
+	child, err := loadControl(s.v, parent.Children[s.Child])
+	if err != nil {
+		return err
+	}
+	if child.State != contract.StateSucceeded || child.Parent != parent.ID {
+		return paged.ErrCorrupt
+	}
+	owner := child.outputOwner()
+	if s.After == (paged.Key{}) {
+		s.After = paged.Key{Space: paged.Output, Owner: owner}
+	}
+	r, err := s.v.Next(s.After)
+	if err == io.EOF || err == nil && (r.Space != paged.Output || r.Owner != owner) {
+		s.Child++
+		s.After = paged.Key{}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var file store.ManifestFile
+	if err := readJSON(s.v, r.Key, &file); err != nil {
+		return err
+	}
+	if file.NameRef == nil {
+		return paged.ErrCorrupt
+	}
+	name := paged.Key{Space: paged.Name, Owner: parent.OutputRef, Ordinal: s.AggregateFiles + 1}
+	done, err := s.tx.Batch().Compose(s.c, name, paged.Part{Text: child.Piece + "/"}, paged.Part{Key: *file.NameRef})
+	if err != nil || !done {
+		return err
+	}
+	record, err := s.v.Seek(name)
+	if err != nil || record.Key != name {
+		return errors.Join(err, paged.ErrCorrupt)
+	}
+	file.NameRef = &name
+	s.AggregateFiles++
+	s.After = r.Key
+	key := paged.Key{Space: paged.Output, Owner: parent.OutputRef, Seq: binary.BigEndian.Uint64(record.Digest[:8]), Ordinal: name.Ordinal}
+	return putJSON(s.tx.Batch(), key, file)
 }
 
 // AttemptID uses decimal text. Give each possible prefix a slot before

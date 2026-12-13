@@ -287,7 +287,8 @@ func attemptDisk(j *store.Job) contract.DiskNeeds {
 	if j.Spec.Disk != nil {
 		d = *j.Spec.Disk
 	}
-	var inputs uint64
+	inputs := j.PagedFileBytes
+	inputs += min(inputs, ^uint64(0)-inputs) // staging and the installed copy
 	add := func(n int64) { inputs += min(uint64(max(0, n)), ^uint64(0)-inputs) }
 	copies := func(files contract.FileManifest) {
 		for _, f := range files {
@@ -311,6 +312,7 @@ func attemptDisk(j *store.Job) contract.DiskNeeds {
 	}
 	d.InputBytes = max(inputs, d.InputBytes)
 	if j.Checkpoint != nil {
+		d.InputBytes += min(j.PagedCheckpointBytes, ^uint64(0)-d.InputBytes)
 		for _, f := range j.Checkpoint.Files {
 			d.InputBytes += min(uint64(max(0, f.SizeBytes)), ^uint64(0)-d.InputBytes)
 		}
@@ -377,7 +379,7 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 		Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, kind), Target: v.Target.On(kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
 		Expected: st.Expected, MemorySources: st.MemorySources, GrantOrder: order, Unsent: true, Backfill: st.Backfill, UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, GrantedAt: w.now,
 	}
-	if w.preparing != nil {
+	if w.replicated() {
 		a.PlannedOn = contract.PlanSample{Session: m.rec.Session, Sequence: m.sample.Sequence}
 	}
 	w.attempts[store.AttemptID(a.Ref)] = a
@@ -475,7 +477,7 @@ func (q *Queue) producer(j *store.Job) string {
 	return a.Job
 }
 
-const extensionProductionRetention = 7 * 24 * time.Hour
+const extensionProductionRetention = store.ProductionRetention
 
 func (q *Queue) recordExtensionUse(digest string, at time.Time) {
 	if digest != "" && at.After(q.extensionUse[digest]) {
@@ -483,24 +485,30 @@ func (q *Queue) recordExtensionUse(digest string, at time.Time) {
 	}
 }
 
-// neededKeys ranks live cache demand. For trimming, protect full extension
-// registrations too, including versions a production release can still use
-// outside the queue.
-func (q *Queue) neededKeys(protectRegistered bool) map[string]string {
-	rank := func(class string) int {
-		switch class {
-		case "production":
-			return 0
-		case "interactive":
-			return 1
-		case "deadline":
-			return 2
-		}
-		return 3
+func needsInputs(state contract.JobState) bool {
+	return store.NeedsInputs(state)
+}
+
+// The first three classes have distinct priorities. Break ties among
+// the remaining labels deterministically on both read paths.
+var demandClasses = func() []string {
+	classes := contract.JobClasses()
+	slices.Sort(classes[3:])
+	return classes
+}()
+
+func demandRank(class string) int {
+	if rank := slices.Index(demandClasses, class); rank >= 0 {
+		return rank
 	}
+	return len(demandClasses)
+}
+
+// neededKeys ranks live cache demand and optionally protects registrations.
+func (q *Queue) neededKeys(protectRegistered bool) map[string]string {
 	out := map[string]string{}
 	need := func(key, class string) {
-		if old, ok := out[key]; key != "" && (!ok || rank(class) < rank(old)) {
+		if old, ok := out[key]; key != "" && (!ok || demandRank(class) < demandRank(old)) {
 			out[key] = class
 		}
 	}
@@ -517,7 +525,7 @@ func (q *Queue) neededKeys(protectRegistered bool) map[string]string {
 		}
 	}
 	for _, j := range q.jobs {
-		if j.State != contract.StateQueued && j.State != contract.StateRunning && j.State != contract.StateStopping {
+		if !needsInputs(j.State) {
 			continue
 		}
 		if protectRegistered && j.Spec.ExtensionDigest != "" {
@@ -526,26 +534,33 @@ func (q *Queue) neededKeys(protectRegistered bool) map[string]string {
 		for _, k := range q.inputKeys(j) {
 			need(k, j.Spec.Class)
 		}
-		for _, v := range q.variants[j.ID] {
-			if v.Environment != nil {
-				need(v.Environment.Key, j.Spec.Class)
-				need(v.Environment.ImageKey, j.Spec.Class)
-			}
-			for _, recipe := range v.SidecarEnvironments {
-				need(recipe.Key, j.Spec.Class)
-				need(recipe.ImageKey, j.Spec.Class)
-			}
-		}
+		variantDemand(q.variants[j.ID], j.Spec.Class, need)
 	}
 	for digest := range protected {
-		for _, variant := range q.exts[digest].Variants {
-			for _, recipe := range variant.Environments {
-				need(recipe.Key, "production")
-				if recipe.Key != "" {
-					need(contract.RegisteredImageProtection(recipe.Key), "production")
-				}
+		registrationDemand(q.exts[digest], need)
+	}
+	return out
+}
+
+func variantDemand(variants []contract.Variant, class string, need func(string, string)) {
+	for _, v := range variants {
+		if v.Environment != nil {
+			need(v.Environment.Key, class)
+			need(v.Environment.ImageKey, class)
+		}
+		for _, recipe := range v.SidecarEnvironments {
+			need(recipe.Key, class)
+			need(recipe.ImageKey, class)
+		}
+	}
+}
+func registrationDemand(extension contract.Extension, need func(string, string)) {
+	for _, variant := range extension.Variants {
+		for _, recipe := range variant.Environments {
+			need(recipe.Key, "production")
+			if recipe.Key != "" {
+				need(contract.RegisteredImageProtection(recipe.Key), "production")
 			}
 		}
 	}
-	return out
 }

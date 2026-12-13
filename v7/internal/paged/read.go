@@ -62,6 +62,7 @@ func (s *Store) release(p pool, n int64) {
 // View is valid only inside its Read callback, on one goroutine. A slow
 // reader holds one pin and no open SQLite cursor between page fetches.
 type View struct {
+	seed    *Batch
 	step    *stepTx
 	store   *Store
 	ctx     context.Context
@@ -74,6 +75,12 @@ func (v *View) Root() Root { return v.gen.Root }
 func (s *Store) Read(ctx context.Context, fn func(*View) error) error {
 	return s.read(ctx, true, fn)
 }
+
+// ReadControl keeps short decision reads admissible while bulk slots are full.
+func (s *Store) ReadControl(ctx context.Context, fn func(*View) error) error {
+	return s.read(ctx, false, fn)
+}
+func (v *View) Context() context.Context { return v.ctx }
 
 func (s *Store) read(ctx context.Context, bulk bool, fn func(*View) error) error {
 	if !s.reserve(response, streamBytes, bulk) {
@@ -216,7 +223,15 @@ func (v *View) Next(after Key) (Record, error) {
 // values must use a reducer with a durable cursor. Enforce this below
 // every consumer, including the typed-column helpers.
 func (v *View) Copy(k Key, dst io.Writer) error {
-	return v.copyValue(k, dst, nil)
+	return v.copyPages(k, dst, nil, 1)
+}
+
+// CopyStructured is for bounded protocol records, including a complete
+// evidence upload and its machine envelope. Reserve the entire transfer
+// on the step's shared meter before reading the first page. Variable
+// length projections use Reduce with a persistent scan instead.
+func (v *View) CopyStructured(k Key, dst io.Writer) error {
+	return v.copyPages(k, dst, nil, StepPages)
 }
 
 // ValueScan binds every prefix to the same immutable object in the same
@@ -419,7 +434,7 @@ func (v *View) copyPages(k Key, dst io.Writer, partial *ValueScan, pages int64) 
 	if err != nil {
 		return err
 	}
-	if v.step != nil && partial == nil && r.Size > PageSize {
+	if v.step != nil && partial == nil && r.Size > pages*PageSize {
 		return ErrBase
 	}
 	var state digestState

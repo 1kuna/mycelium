@@ -59,26 +59,34 @@ const (
 	Log
 	Counter
 	Piece
-	Column      // typed SQLite cells in logical source order
-	Lookup      // secondary index entries referencing the indexed cells
-	JobSpec     // shared immutable job specifications by creation sequence
-	Manifest    // ordered shared files and piece overlays
-	Output      // migrated job outputs indexed by name
-	Attempt     // migrated attempts and their retained file dictionaries
-	Declaration // producer output declarations by immutable spec and name
-	Mapping     // ordered consumer source and destination names
-	Dependency  // resolved input references shared by a fan-out
-	Pause       // one immutable reason shared by a pause and its children
-	SharedInput // contents of nested archive listings
-	Shadow      // piece overrides by shared file ordinal
-	Family      // terminal piece versions used to render a parent failure
-	Name        // variable-size dictionary keys
-	Source      // immutable mapping sources
-	Delivery    // projected delivery metadata
-	Receiver    // raw and JSON-escaped name by receiver row
-	Fragment    // immutable segments for derived columns
-	Target      // immutable completion target
-	Work        // private traversal indexes removed before sealing
+	Column         // typed SQLite cells in logical source order
+	Lookup         // secondary index entries referencing the indexed cells
+	JobSpec        // shared immutable job specifications by creation sequence
+	Manifest       // ordered shared files and piece overlays
+	Output         // migrated job outputs indexed by name
+	Attempt        // migrated attempts and their retained file dictionaries
+	Declaration    // producer output declarations by immutable spec and name
+	Mapping        // ordered consumer source and destination names
+	Dependency     // resolved input references shared by a fan-out
+	Pause          // one immutable reason shared by a pause and its children
+	SharedInput    // contents of nested archive listings
+	Shadow         // piece overrides by shared file ordinal
+	Family         // terminal piece versions used to render a parent failure
+	Name           // variable-size dictionary keys
+	Source         // immutable mapping sources
+	Delivery       // projected delivery metadata
+	Receiver       // raw and JSON-escaped name by receiver row
+	Fragment       // immutable segments for derived columns
+	Target         // immutable completion target
+	Work           // private traversal indexes removed before sealing
+	Worker         // worker round, retirement, sample and stream indexes
+	LaunchFiles    // length and digest of each immutable launch file range
+	RetiredSession // indexed worker session ancestry
+	Checkpoint     // immutable checkpoint files and marker by publication
+	Extension      // recipe files resolved from a shared bundle
+	Demand         // source handles for live jobs, registrations and recent production
+	DemandMember   // live piece to its current retention group
+	Expiry         // end time plus retention, ordered by clock
 )
 
 type Key struct {
@@ -304,11 +312,13 @@ func (s *Store) Current() Root {
 // A batch has one owner. An error, including a failed write that the
 // caller ignores, poisons the entire private generation.
 type Batch struct {
-	step  *stepTx
-	store *Store
-	ctx   context.Context
-	id    int64
-	err   error
+	seed      *sql.Tx
+	remaining int64
+	step      *stepTx
+	store     *Store
+	ctx       context.Context
+	id        int64
+	err       error
 }
 
 func (b *Batch) fail(err error) error {
@@ -468,6 +478,15 @@ func (b *Batch) Put(k Key, attr, size int64, src io.Reader) error {
 	if b.err != nil {
 		return b.err
 	}
+	if b.seed != nil {
+		pages := max(1, (size+PageSize-1)/PageSize)
+		if b.remaining < pages {
+			if err := b.flushSeed(); err != nil {
+				return b.fail(err)
+			}
+		}
+		b.remaining -= pages
+	}
 	if size < 0 || !valid(k, attr) || k.Space == Work && size > PageSize {
 		return b.fail(ErrCorrupt)
 	}
@@ -563,7 +582,7 @@ func (b *Batch) same(id, candidate, size int64) (bool, error) {
 }
 
 func valid(k Key, attr int64) bool {
-	if k.Space < Configuration || k.Space > Work {
+	if k.Space < Configuration || k.Space > Expiry {
 		return false
 	}
 	if k.Space == Log {

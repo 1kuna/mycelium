@@ -348,6 +348,30 @@ func TestPagedAdmission(t *testing.T) {
 }
 
 func TestPagedPrivateStep(t *testing.T) {
+	t.Run("read-only command input", func(t *testing.T) {
+		s := open(t, t.TempDir())
+		ctx := t.Context()
+		key := Key{Space: Fact, Owner: 1}
+		old := s.Current()
+		update(t, s, func(b *Batch) error { return put(b, key, "original") })
+		base := s.Current()
+		if err := s.InputStep(ctx, old, func(*View) error { return nil }); !errors.Is(err, ErrBase) {
+			t.Fatalf("admitted stale command base: %v", err)
+		}
+		var extra bytes.Buffer
+		err := s.InputStep(ctx, base, func(v *View) error {
+			for range StepPages {
+				if err := v.Copy(key, io.Discard); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return v.Copy(key, &extra)
+		})
+		if !errors.Is(err, ErrBusy) || extra.Len() != 0 || s.Stats().StepReads != StepPages || s.Current() != base {
+			t.Fatalf("input overrun: %v, bytes=%d, stats=%+v", err, extra.Len(), s.Stats())
+		}
+		checkReleased(t, s)
+	})
 	t.Run("stream reservation before I/O", func(t *testing.T) {
 		s := open(t, t.TempDir())
 		ctx := t.Context()

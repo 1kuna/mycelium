@@ -782,16 +782,20 @@ func (c *Cache) measuredBytes(key string) uint64 {
 
 // IsolatedStaging reports measurements for needed builds, even after eviction.
 func (c *Cache) IsolatedStaging(needed map[string]string) map[string]uint64 {
-	out := map[string]uint64{}
 	if len(needed) == 0 {
-		return out
+		return map[string]uint64{}
 	}
+	return c.IsolatedStagingLookup(func(key string) bool { _, ok := needed[key]; return ok })
+}
+
+func (c *Cache) IsolatedStagingLookup(needed func(string) bool) map[string]uint64 {
+	out := map[string]uint64{}
 	for _, cache := range []*Cache{c, c.public, c.project} {
 		if cache == nil {
 			continue
 		}
 		for key, bytes := range cache.measuredSizes() {
-			if _, ok := needed[key]; ok {
+			if needed(key) {
 				out[key] = bytes
 			}
 		}

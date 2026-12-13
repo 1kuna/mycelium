@@ -48,6 +48,7 @@ const (
 	jobReply
 	jobReport
 	jobRenew
+	jobAggregate
 	jobAttach
 	jobFinish
 )
@@ -79,6 +80,10 @@ type jobProgress struct {
 	Selection          selection
 	ResumePhase, Phase uint8
 	DependencyRef      uint64
+	RenewOutput        uint64
+	RenewCheckpoint    uint64
+	AggregateRow       int64
+	AggregateFiles     uint64
 	SelectedRow        int64
 	Ambiguous          bool
 	ProjectMatched     bool
@@ -114,6 +119,10 @@ type jobStep struct {
 	usageKey            paged.Key
 	Selected, Extension string
 	pending             []jobTask
+}
+
+func (a *adminCommand) workerCommand() bool {
+	return a.op == command.Checkin || a.op == command.Complete || a.op == command.PublishCheckpoint || a.op == command.LoseMachine
 }
 
 func (a *adminCommand) jobs(v *paged.View, t *store.PagedTx, c *paged.Cursor, f command.Facts) (bool, error) {
@@ -242,6 +251,8 @@ func (s *jobStep) advance() error {
 		return s.report()
 	case jobRenew:
 		return s.renew()
+	case jobAggregate:
+		return s.aggregate()
 	}
 	return paged.ErrCorrupt
 }
@@ -285,8 +296,8 @@ func (s *jobStep) start() error {
 		}
 	case store.Submission:
 	case contract.PauseJobRequest:
-		if s.req.pause != nil {
-			done, err := s.tx.Batch().Import(s.c, paged.Key{Space: paged.Pause, Owner: s.f.Sequence + 1}, s.req.pause, s.req.pauseDigest)
+		if s.req.upload != nil {
+			done, err := s.tx.Batch().Import(s.c, paged.Key{Space: paged.Pause, Owner: s.f.Sequence + 1}, s.req.upload, s.req.uploadDigest)
 			if err != nil || !done {
 				return err
 			}
@@ -736,6 +747,7 @@ func (s *jobStep) manifest() error {
 	}
 	s.Files++
 	key := paged.Key{Space: paged.Manifest, Owner: s.SpecRef, Ordinal: s.Files}
+	var shadowed int64
 	if rest, ok := strings.CutPrefix(name, piecePrefix); ok && input.submitted.FanOut != nil {
 		piece, dest, _ := strings.Cut(rest, "/")
 		key.Seq = pieceNumber(input.submitted.FanOut, piece)
@@ -745,6 +757,11 @@ func (s *jobStep) manifest() error {
 		}
 		err := input.files.QueryRow("SELECT n FROM ordered WHERE name=?", []byte(dest)).Scan(&shared)
 		if err == nil {
+			_, original, err := input.file(s.v, shared)
+			if err != nil {
+				return err
+			}
+			shadowed = original.SizeBytes
 			shadow := paged.Key{Space: paged.Shadow, Owner: s.SpecRef, Seq: key.Seq, Ordinal: shared}
 			if err := putJSON(s.tx.Batch(), shadow, true); err != nil {
 				return err
@@ -754,7 +771,11 @@ func (s *jobStep) manifest() error {
 		}
 		name = dest
 	}
-	if err := putJSON(s.tx.Batch(), key, store.ManifestFile{Name: name, Ref: ref}); err != nil {
+	file := store.ManifestFile{Name: name, Ref: ref}
+	if err := putJSON(s.tx.Batch(), key, file); err != nil {
+		return err
+	}
+	if err := store.ExtendLaunchRange(s.tx.Batch(), key, file, shadowed); err != nil {
 		return err
 	}
 	return s.see(ref)

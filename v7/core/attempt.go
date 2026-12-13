@@ -200,7 +200,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		q.retryEnvironmentBuild(w, j, a.Machine, cause)
 	case headroom || launchWait || environmentWait:
 		j.Cause = cause
-		if w.preparing != nil && a.Phase == contract.PhaseRefused && cause.ReservationSuperseded() {
+		if w.replicated() && a.Phase == contract.PhaseRefused && cause.ReservationSuperseded() {
 			// Only retiring a live grant earns an immediate pass. Alternating
 			// readings may invalidate its replacement too. Let the regular
 			// scheduler handle that case until the next busy heartbeat.
@@ -334,7 +334,8 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 	if j.Checkpoint != nil {
 		w.see = append(w.see, append(refs(j.Checkpoint.Files), j.Checkpoint.Marker)...)
 	}
-	for id, a := range q.attempts {
+	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
+		a := q.attempts[id]
 		if a.Ref.Job == j.ID {
 			if a.ExpiredAt != nil && a.EndedAt == nil {
 				q.settleExpiry(w, w.attempt(id))

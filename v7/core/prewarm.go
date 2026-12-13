@@ -81,7 +81,7 @@ func (q *Queue) endBuildWaits(w *txn, m *store.Machine) {
 		return
 	}
 	build := store.BuildWait{Machine: m.ID, Receipt: p.ID}
-	for id := range q.jobs {
+	for _, id := range slices.Sorted(maps.Keys(q.jobs)) {
 		if j := w.jobOr(id); j != nil && j.StartBuildWait != nil && *j.StartBuildWait == build {
 			q.endStartWait(w.job(id), w.now)
 		}
@@ -148,10 +148,15 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, c contract.Checkin) 
 			if j.Spec.Logs != "none" {
 				// Commit attempt-zero logs and spend the receipt together.
 				// A replay cannot duplicate the tail or give it to a later job.
-				w.extra = append(w.extra, func(tx *store.Tx) error {
-					_, err := tx.Append(store.Logs, store.LogRow{Job: id, At: w.now, Text: buildLog}, id, w.now.UnixNano())
-					return err
-				})
+				row := store.LogRow{Job: id, At: w.now, Text: buildLog}
+				if w.custody != nil {
+					w.custody.Logs = append(w.custody.Logs, row)
+				} else {
+					w.extra = append(w.extra, func(tx *store.Tx) error {
+						_, err := tx.Append(store.Logs, row, id, w.now.UnixNano())
+						return err
+					})
+				}
 			}
 			if !buildReservationGrew(failure) {
 				q.retryEnvironmentBuild(w, w.job(id), m.ID, failure)
@@ -229,7 +234,13 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, c
 		j := w.jobOr(id)
 		return j != nil && j.State == contract.StateQueued && j.CancelledAt == nil
 	}) {
-		p = &store.Preparation{ID: newID(), Key: r.Key, Jobs: jobs, Deadline: w.now.Add(contract.EnvironmentBuildLimit)}
+		var id string
+		if w.custody != nil {
+			id = derivedID(w.custody.seed, "preparation", 0)
+		} else {
+			id = newID()
+		}
+		p = &store.Preparation{ID: id, Key: r.Key, Jobs: jobs, Deadline: w.now.Add(contract.EnvironmentBuildLimit)}
 		w.machine(m.ID).Preparation = p
 	}
 	for _, id := range jobs {

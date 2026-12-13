@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 
+	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/store"
@@ -43,6 +44,8 @@ type decisionReceipt struct {
 	command.Receipt
 	ID     []byte
 	Result json.RawMessage
+	Demand *contract.DemandVersion `json:",omitempty"`
+	Round  *roundFence             `json:",omitempty"`
 }
 
 const (
@@ -106,7 +109,28 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	id := data.retryID()
 	key := receiptKey(in, id, base.Sequence+1)
 	var prior decisionReceipt
-	if in.Epoch != 0 {
+	var round *roundFence
+	if in.Op == command.Checkin || in.Op == command.Complete {
+		if in.Epoch != 0 {
+			return nil, nil, command.ErrFormat
+		}
+		var err error
+		id, round, err = workerSelector(in.Op, data.raw)
+		if err != nil {
+			return nil, nil, err
+		}
+		key = workerKey(workerReceipt, string(id))
+		err = e.data.Ingress(func() error {
+			return e.data.InputStep(ctx, base, func(v *paged.View) error {
+				var err error
+				prior, err = workerPrior(v, key, id, round)
+				return err
+			})
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+	} else if in.Epoch != 0 {
 		err := e.data.Read(ctx, func(v *paged.View) error {
 			if v.Root() != base {
 				return paged.ErrBase
@@ -165,6 +189,12 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	if replay && f.Semantic != a.semantic {
 		return nil, nil, command.ErrIntegrity
 	}
+	if a.workerCommand() {
+		err := e.data.Ingress(func() error { return a.bindCustody(ctx, e.data, base) })
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	f.Semantic = a.semantic
 	choices := f
 	choices.Steps, choices.ResultRoot, choices.Effects = 0, [32]byte{}, [32]byte{}
@@ -176,7 +206,7 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	binary.Write(h, binary.BigEndian, choices)
 	next := paged.Position{Index: f.Index, Term: f.Term, Sequence: base.Sequence + 1}
 	binding := paged.Binding{Base: base, Next: next, Command: [32]byte(h.Sum(nil))}
-	receipt := decisionReceipt{Receipt: command.Receipt{Canonicalizer: version, Semantic: a.semantic, Sequence: next.Sequence}, ID: id}
+	receipt := decisionReceipt{Receipt: command.Receipt{Canonicalizer: version, Semantic: a.semantic, Sequence: next.Sequence}, ID: id, Round: round}
 	keep = true
 	return &execution{owner: e, input: in, binding: binding, facts: f, request: a, receipt: receipt, key: key, replaying: replay}, nil, nil
 }
@@ -198,6 +228,9 @@ func (x *execution) run(b *paged.Batch, c *paged.Cursor) (bool, error) {
 			return false, paged.ErrBase
 		}
 		c.Phase = 1
+		if err := putJSON(b, demandClock, x.facts.Clock); err != nil {
+			return false, err
+		}
 		if old != want {
 			return false, putJSON(b, readinessKey, want)
 		}
@@ -205,6 +238,13 @@ func (x *execution) run(b *paged.Batch, c *paged.Cursor) (bool, error) {
 	}
 	if c.Phase == receiptBody || c.Phase == receiptJob {
 		envelope := x.receipt
+		if envelope.Round != nil {
+			version, err := demandVersion(b.View(), x.binding.Base.Cluster, x.facts.Clock)
+			if err != nil {
+				return false, err
+			}
+			envelope.Demand = &version
+		}
 		envelope.Result = x.request.result
 		if c.Phase == receiptJob {
 			if err := readJSON(b.View(), progressKey, &envelope.Result); err != nil {
@@ -256,6 +296,13 @@ func (x *execution) run(b *paged.Batch, c *paged.Cursor) (bool, error) {
 	}
 	if c.Phase == receiptProject || c.Phase == receiptJob {
 		return false, nil
+	}
+	if x.receipt.Round != nil {
+		version, err := demandVersion(b.View(), x.binding.Base.Cluster, x.facts.Clock)
+		if err != nil {
+			return false, err
+		}
+		x.receipt.Demand = &version
 	}
 	if x.largeReceipt() {
 		c.Phase = receiptBody

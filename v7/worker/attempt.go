@@ -132,15 +132,19 @@ func (a *attempt) live() bool {
 	return a.proc != nil && !a.letGo && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased
 }
 
+func privateLaunch(l *contract.Launch) {
+	l.NoRetainedData = true
+	l.WorkerData = contract.WorkerDataEphemeral
+	l.RetainEnvironment, l.CacheOnly = false, false
+}
+
 // startLocked takes a start directive. The custody record is written before
 // anything else so a crash at any later point leaves something to clean.
 func (w *worker) startLocked(l contract.Launch) {
 	if l.NoRetainedData || w.noRetainedData || !w.inventory.RetainsData(l.InteractiveReserveGB) {
-		l.NoRetainedData = true
-		l.WorkerData = contract.WorkerDataEphemeral
-		l.RetainEnvironment, l.CacheOnly = false, false
+		privateLaunch(&l)
 	}
-	rec := record{Ref: l.Ref, Session: w.session, Launch: l, Granted: w.clock.Now(),
+	rec := record{Ref: l.Ref, Session: w.session, Launch: l, Pin: l.Pin, Granted: w.clock.Now(),
 		PrivateData: l.WorkerData == contract.WorkerDataEphemeral, JournalsQualification: true,
 		PrivateInstallerLogs: true, ShieldsWheelCache: w.shieldsWheelCache}
 	name, ok := attemptName(l.Ref)

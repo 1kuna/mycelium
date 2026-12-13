@@ -90,6 +90,10 @@ func appendCapacity(tx *store.Tx, miss contract.CapacityMiss) error {
 }
 
 func (w *txn) recordCapacity(miss contract.CapacityMiss) {
+	if w.custody != nil {
+		w.custody.Misses = append(w.custody.Misses, miss)
+		return
+	}
 	w.extra = append(w.extra, func(tx *store.Tx) error { return appendCapacity(tx, miss) })
 }
 

@@ -6,10 +6,12 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io"
 	"math"
 	"slices"
+	"strings"
 
 	"mycelium/v7/internal/paged"
 )
@@ -111,12 +113,21 @@ func (seed *DB) ConvertSeed(ctx context.Context, dst *paged.Store) error {
 				if table == SubmissionDeliveries && col == 2 && size > InlineLimit {
 					return indexSubmission(b, row)
 				}
+				if (table == Machines || table == "receipts") && col == 2 {
+					return indexSessions(b, table, row)
+				}
+				if table == Extensions && col == 2 {
+					return indexExtension(b, columnKey(table, row, col))
+				}
 				if (table == Jobs || table == Attempts) && col == 2 {
 					return indexControl(ctx, t.tx, b, columnKey(table, row, col), table)
 				}
 				return nil
 			})
 			if err != nil {
+				return err
+			}
+			if err := seedProtection(t, b); err != nil {
 				return err
 			}
 			actual, err := PagedDigest(b.View())
@@ -313,4 +324,53 @@ func CopyColumn(v *paged.View, table string, row int64, name string, dst io.Writ
 		return paged.ErrBase
 	}
 	return v.Copy(columnKey(table, row, col), dst)
+}
+
+// A standalone machine can still name predecessors from a handoff, and
+// a sealed round can retain older fences after the machine was forgotten.
+func RetiredSessionKey(machine, session string) paged.Key {
+	raw, _ := json.Marshal([2]string{machine, session})
+	sum := sha256.Sum256(raw)
+	return paged.Key{Space: paged.RetiredSession, Owner: binary.BigEndian.Uint64(sum[:8]), Seq: binary.BigEndian.Uint64(sum[8:16]), Ordinal: binary.BigEndian.Uint64(sum[16:24])}
+}
+
+func indexSessions(b *paged.Batch, table string, row int64) error {
+	var id bytes.Buffer
+	if err := b.View().Copy(columnKey(table, row, 1), &id); err != nil {
+		return err
+	}
+	machine := id.String()
+	d := json.NewDecoder(b.View().Reader(columnKey(table, row, 2)))
+	var sessions []string
+	if table == Machines {
+		var m struct {
+			Previous []string `json:"previous_sessions"`
+		}
+		if err := d.Decode(&m); err != nil {
+			return err
+		}
+		sessions = m.Previous
+	} else {
+		var ok bool
+		machine, ok = strings.CutPrefix(machine, "checkin/")
+		if !ok {
+			return nil
+		}
+		var r Receipt
+		if err := d.Decode(&r); err != nil || r.Round == 0 {
+			return err
+		}
+		var ack struct{ Retired []string }
+		if err := json.Unmarshal(r.Outcome, &ack); err != nil {
+			return err
+		}
+		sessions = ack.Retired
+	}
+	for _, session := range sessions {
+		raw, _ := json.Marshal([2]string{machine, session})
+		if err := b.Put(RetiredSessionKey(machine, session), 0, int64(len(raw)), bytes.NewReader(raw)); err != nil {
+			return err
+		}
+	}
+	return nil
 }

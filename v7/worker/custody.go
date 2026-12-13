@@ -24,6 +24,7 @@ import (
 // start directive arrives and kept until the attempt is cleaned. It is what
 // a restarted worker adopts from (spec §4.4 step 5).
 type record struct {
+	Pin                   *contract.LaunchVersion   `json:"pin,omitempty"`
 	Ref                   contract.AttemptRef       `json:"ref"`
 	Session               string                    `json:"session"` // the worker session the queue holds it under
 	Launch                contract.Launch           `json:"launch"`
@@ -367,11 +368,25 @@ func (w *worker) writeRecordLocked(a *attempt, rec record) error {
 }
 
 func (w *worker) writeRecord(r record) error {
+	if r.Pin != nil {
+		l := r.Launch
+		r.Launch = contract.Launch{Ref: l.Ref, NoRetainedData: l.NoRetainedData, PlannedOn: l.PlannedOn, StartBy: l.StartBy, Interruption: l.Interruption}
+	}
 	data, err := json.Marshal(r)
 	if err != nil {
 		return err
 	}
-	return replaceFile(recordPath(w.cfg.Node.StateRoot, r.Ref), data, w.syncFile)
+	if err := replaceFile(recordPath(w.cfg.Node.StateRoot, r.Ref), data, w.syncFile); err != nil {
+		return err
+	}
+	if r.Pin != nil && (r.Released || r.Deletion != nil) {
+		path, ok := pinPath(w.cfg.Node.StateRoot, *r.Pin)
+		if !ok || r.Pin.Ref != r.Ref {
+			return errors.New("worker: mismatched launch pin at release")
+		}
+		return removePin(path)
+	}
+	return nil
 }
 
 func (w *worker) removeRecordLocked(ref contract.AttemptRef) error {
@@ -381,10 +396,19 @@ func (w *worker) removeRecordLocked(ref contract.AttemptRef) error {
 	path := recordPath(w.cfg.Node.StateRoot, ref)
 	if w.cfg.Cluster != "" {
 		a := w.attempts[ref]
+		var pin *contract.LaunchVersion
+		if a != nil {
+			pin = a.rec.Pin
+		}
 		w.mu.Unlock()
 		err := os.Remove(path)
 		if err == nil || errors.Is(err, fs.ErrNotExist) {
 			err = localfs.SyncParent(path)
+			if err == nil && pin != nil {
+				if file, ok := pinPath(w.cfg.Node.StateRoot, *pin); ok {
+					err = removePin(file)
+				}
+			}
 		}
 		w.mu.Lock()
 		if w.attempts[ref] != a {
@@ -469,6 +493,11 @@ func readRecords(stateRoot string) ([]record, error) {
 		if !ok || name+".json" != e.Name() || r.Dirs != attemptDirs(stateRoot, name) {
 			return nil, fmt.Errorf("custody record %s names another attempt", e.Name())
 		}
+		if r.Pin != nil && !r.Released && r.Deletion == nil {
+			if err := restorePin(stateRoot, &r); err != nil {
+				return nil, fmt.Errorf("custody record %s: %w", e.Name(), err)
+			}
+		}
 		out = append(out, r)
 	}
 	return out, nil
@@ -489,6 +518,11 @@ func (w *worker) recover(ctx context.Context) error {
 	recs, err := readRecords(w.cfg.Node.StateRoot)
 	if err != nil {
 		return err
+	}
+	if w.cfg.Cluster != "" {
+		if err := discardUnownedPins(w.cfg.Node.StateRoot, recs); err != nil {
+			return err
+		}
 	}
 	w.reportOrphans(recs)
 	holds := map[contract.AttemptRef]func(){}
@@ -718,7 +752,7 @@ func (w *worker) releaseRecoveredAttempt(a *attempt) {
 // rememberReleaseLocked replaces the launch payload with an exact exit receipt.
 // A re-exec before the check-in acknowledgement can resend that receipt.
 func (w *worker) rememberReleaseLocked(a *attempt, preserve bool) error {
-	rec := record{Ref: a.ref, Dirs: a.dirs, Session: a.rec.Session, Released: true, Preserved: preserve, DeleteTree: !preserve}
+	rec := record{Ref: a.ref, Dirs: a.dirs, Session: a.rec.Session, Pin: a.rec.Pin, Released: true, Preserved: preserve, DeleteTree: !preserve}
 	if err := w.writeRecordLocked(a, rec); err != nil {
 		if w.cfg.Cluster != "" || a.launch.NoRetainedData {
 			return err

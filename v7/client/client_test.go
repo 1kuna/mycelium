@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -48,6 +49,21 @@ func TestReplicatedRoundRateLimit(t *testing.T) {
 	var api *contract.APIError
 	if !errors.As(err, &api) || api.Status != http.StatusTooManyRequests || calls.Load() != 1 {
 		t.Fatalf("client retried capacity without the worker: %v, calls %d", err, calls.Load())
+	}
+}
+
+func TestFrozenCheckin(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc(contract.RouteCheckin, func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != `{"round":8,"sample":{"old_field":1e6},"retry":true}` {
+			t.Errorf("lost original check-in on retry: %s, %v", body, err)
+		}
+		fmt.Fprint(w, `{}`)
+	})
+	c := contract.Checkin{Round: 8, Retry: true, Frozen: json.RawMessage(`{"round":8,"sample":{"old_field":1e6}}`)}
+	if _, err := testClient(t, mux).Checkin(t.Context(), c); err != nil {
+		t.Fatal(err)
 	}
 }
 

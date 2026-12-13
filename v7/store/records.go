@@ -11,6 +11,9 @@ import (
 
 // Job stores facts, including the final wait diagnosis of an expired job.
 type Job struct {
+	PagedCheckpointBytes uint64 `json:"-"` // one installed resume copy
+	PagedFileBytes       uint64 `json:"-"` // effective uploaded and dependency sizes when their dictionaries are external
+
 	ID           string            `json:"id"`
 	Spec         contract.Spec     `json:"spec"` // folded and validated; no Advanced
 	WorkRecipe   contract.WorkKey  `json:"-"`    // cached sibling execution identity (command + env)
@@ -347,6 +350,14 @@ type LogRow struct {
 	Attempt int       `json:"attempt"`
 	At      time.Time `json:"at"`
 	Text    string    `json:"text"`
+	Raw     []byte    `json:"raw,omitempty"` // preserve non-UTF-8 and split code points
+}
+
+func (r LogRow) Contents() string {
+	if r.Raw != nil {
+		return string(r.Raw)
+	}
+	return r.Text
 }
 
 // ---- typed access ------------------------------------------------------

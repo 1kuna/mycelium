@@ -12,11 +12,13 @@ package worker
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"maps"
 	"net"
@@ -43,17 +45,25 @@ type Publisher interface {
 }
 
 type Config struct {
-	Cluster  string // expected replicated queue identity, empty for standalone
-	Node     contract.NodeConfig
-	API      contract.WorkerAPI
-	Runner   contract.Runner
-	Prober   contract.Prober
-	Envs     contract.Environments
-	Stager   contract.Stager
-	Transfer contract.Transfer
-	Sweeper  contract.Sweeper
-	DiskTrim <-chan os.Signal                                              // local operator request to reclaim all idle cache
-	Collect  func(dir string, outputs map[string]string) ([]string, error) // the output names, read with confine
+	// FetchLaunch uses a separate, rate-limited bulk transport. The
+	// command protocol requires it before the worker can accept grants.
+	FetchLaunch     func(context.Context, contract.LaunchVersion, int64, io.Writer) error
+	PublishEvidence func(context.Context, []byte) (contract.WorkerVersion, error)
+	FetchDemand     func(context.Context, contract.DemandVersion, int64) (contract.DemandReply, error)
+	ConfirmDemand   func(context.Context, contract.DemandRequest) (contract.DemandAnswer, error)
+	FetchDetails    func(context.Context, contract.WorkerVersion, io.Writer) error
+	SealKey         ed25519.PublicKey // pinned cluster key for a terminal export
+	Cluster         string            // expected replicated queue identity, empty for standalone
+	Node            contract.NodeConfig
+	API             contract.WorkerAPI
+	Runner          contract.Runner
+	Prober          contract.Prober
+	Envs            contract.Environments
+	Stager          contract.Stager
+	Transfer        contract.Transfer
+	Sweeper         contract.Sweeper
+	DiskTrim        <-chan os.Signal                                              // local operator request to reclaim all idle cache
+	Collect         func(dir string, outputs map[string]string) ([]string, error) // the output names, read with confine
 	// Publish makes the checkpoint publisher for attempt ref's folder dir,
 	// publishing to API as this machine and session.
 	Publish func(ref contract.AttemptRef, dir, session string) Publisher
@@ -103,6 +113,8 @@ type worker struct {
 	session           string
 	ledger            string
 	rounds            workerRounds
+	demand            demandState
+	launches          launchCache
 	rebinding         chan bool            // owned by the check-in loop
 	syncFile          func(*os.File) error // replicated journals
 	legacyReleases    []contract.LegacyRelease
@@ -206,6 +218,7 @@ func (w *worker) run(ctx context.Context) error {
 		return err
 	}
 	defer lock.Close()
+	defer w.closeDemand()
 	if err := w.start(ctx); err != nil {
 		return err
 	}
@@ -453,6 +466,11 @@ func (w *worker) watchingMemory() bool {
 // left in custody. It runs before the first check-in.
 func (w *worker) start(ctx context.Context) error {
 	w.ctx = ctx
+	if w.cfg.Cluster != "" {
+		if sweep, ok := w.cfg.Sweeper.(contract.GuardedSweeper); ok {
+			sweep.SetEvictionGuard(w.guardEviction)
+		}
+	}
 	if w.cfg.Node.CacheRoot != "" {
 		w.cfg.Sweeper.Register(w.releasedImageCopies())
 	}
@@ -641,6 +659,12 @@ func (w *worker) currentPeriod() time.Duration {
 // running, starts nothing (there are no directives), and leaves logs and
 // results buffered for the next check-in that gets through.
 func (w *worker) cycle(ctx context.Context) {
+	fresh := false
+	defer func() {
+		if !fresh && w.cfg.Cluster != "" {
+			w.invalidateDemand()
+		}
+	}()
 	w.mu.Lock()
 	asleep := w.asleep
 	w.mu.Unlock()
@@ -676,6 +700,18 @@ func (w *worker) cycle(ctx context.Context) {
 		return
 	}
 	if w.cfg.Cluster != "" {
+		if !reply.FitsControl() {
+			log.Print("worker: oversized control reply")
+			return
+		}
+		if reply.Seal != nil {
+			if err := w.acceptSeal(*reply.Seal); err != nil {
+				log.Printf("worker: terminal seal: %v", err)
+			} else {
+				w.poke()
+			}
+			return
+		}
 		if err := w.confirmRound(c, reply); err != nil {
 			log.Printf("worker: confirm check-in: %v", err)
 			return
@@ -683,6 +719,18 @@ func (w *worker) cycle(ctx context.Context) {
 		if c.Session != w.session {
 			w.poke()
 			return
+		}
+		if c.Incomplete {
+			w.mu.Lock()
+			w.period = firstPeriod
+			w.mu.Unlock()
+			return
+		}
+		if c.Evidence != nil {
+			if err := c.AttachEvidence(w.rounds.evidence); err != nil {
+				log.Printf("worker: recover acknowledged inventory: %v", err)
+				return
+			}
 		}
 	}
 	w.blockedSaid = false
@@ -746,25 +794,38 @@ func (w *worker) cycle(ctx context.Context) {
 		w.poke()
 		return
 	}
-	w.needed = reply.Needed
 	previous := w.noRetainedData
 	w.noRetainedData = reply.NoRetainedData || !w.inventory.RetainsData(0)
-	trim := w.noRetainedData && (!previous || len(reply.ReleaseAcks)+len(reply.DeletionAcks) > 0)
-	if w.noRetainedData {
-		// Keep size history for placement, but no queued or registered
-		// recipes pin old cache entries. Active readers have their own holds.
-		reply.Needed = nil
-	}
+	private := w.noRetainedData
+	trim := private && (!previous || len(reply.ReleaseAcks)+len(reply.DeletionAcks) > 0)
 	w.mu.Unlock()
-	w.cfg.Sweeper.SetNeeded(reply.Needed)
+	if w.cfg.Cluster != "" && !c.Retry && !c.Sample.MemoryStale && !w.clock.Now().After(w.rounds.freshUntil) {
+		w.acceptDemand(c, reply, private)
+		fresh = true
+	}
+	detailsReady := w.cfg.Cluster == "" || w.resolveDetails(&reply)
+	if detailsReady {
+		w.mu.Lock()
+		w.needed = reply.Needed
+		w.mu.Unlock()
+	}
+	if private {
+		// Build size history is useful even on hosts that must release
+		// all cache protection while the next detail transfer is pending.
+		w.cfg.Sweeper.SetNeeded(nil)
+	} else if detailsReady {
+		w.cfg.Sweeper.SetNeeded(reply.Needed)
+	}
 	if trim {
 		select {
 		case w.diskWake <- struct{}{}:
 		default:
 		}
 	}
-	w.requestDisk(c.Sample.Disk, reply.DiskNeed)
-	w.answerTools(reply.Tools)
+	if detailsReady {
+		w.requestDisk(c.Sample.Disk, reply.DiskNeed)
+		w.answerTools(reply.Tools)
+	}
 	ready := c.LedgerComplete
 	if w.cfg.Cluster != "" && (c.Retry || c.Sample.MemoryStale || w.clock.Now().After(w.rounds.freshUntil)) {
 		reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
@@ -775,8 +836,13 @@ func (w *worker) cycle(ctx context.Context) {
 			w.poke()
 		}
 	}
+	if w.cfg.Cluster != "" && w.cfg.FetchLaunch != nil {
+		w.resolveLaunches(c, &reply)
+	}
 	w.apply(reply)
-	w.applyPreparation(reply)
+	if detailsReady {
+		w.applyPreparation(reply)
+	}
 	w.setLaunchReady(ready)
 	select {
 	case <-w.bound:
@@ -1165,6 +1231,10 @@ func (w *worker) checkin() contract.Checkin {
 	}
 	var buildStaging map[string]uint64
 	if cache, ok := w.cfg.Envs.(interface {
+		IsolatedStagingLookup(func(string) bool) map[string]uint64
+	}); ok && w.cfg.Cluster != "" {
+		buildStaging = cache.IsolatedStagingLookup(w.demandNeeded)
+	} else if cache, ok := w.cfg.Envs.(interface {
 		IsolatedStaging(map[string]string) map[string]uint64
 	}); ok {
 		buildStaging = cache.IsolatedStaging(needed)
@@ -1391,6 +1461,9 @@ func (w *worker) apply(reply contract.CheckinReply) {
 		switch d.Action {
 		case contract.ActStart:
 			if a == nil && d.Launch != nil && d.Launch.Ref == d.Ref {
+				if d.Permit != nil && (w.clock.Now().After(w.rounds.freshUntil) || d.Launch.StartBy != nil && w.clock.Now().After(*d.Launch.StartBy)) {
+					continue
+				}
 				w.startLocked(*d.Launch)
 			}
 		case contract.ActStop:
