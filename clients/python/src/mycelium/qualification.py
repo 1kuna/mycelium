@@ -5,8 +5,8 @@ the reference GGUF itself, plus an optional separately pinned draft. All units
 are integers. Durations use microseconds, memory and file sizes use bytes.
 
 Passing evidence comes from the operator's runner against a witnessed
-sidecar. Job outputs are archival only. Slice 2 supplies the runner, cold
-and warm repetitions, mixed bursts and shared-hardware measurements.
+sidecar. Job outputs and first-generation single-launch observations are
+archival only. Publication requires the complete operator grid.
 """
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -21,6 +21,10 @@ from typing import Any
 
 from .checkpoint import _atomic_local
 from .gguf import check_shards
+
+
+# Earlier grids lack synchronized, launcher-witnessed cold starts.
+GRID_SCHEMA = 3
 
 
 def _unique(pairs):
@@ -478,7 +482,7 @@ class QualificationStore:
                           if m["id"] == allocation["machine"] and m["fresh"]), None)
         if not inventory:
             raise ValueError("missing current worker inventory")
-        devices = {d["id"]: d for d in inventory["devices"] if not d.get("fault")}
+        devices = {d["id"]: d for d in (inventory.get("devices") or []) if not d.get("fault")}
         assigned = [devices.get(key) for key in allocation["devices"]]
         if not all(assigned):
             raise ValueError("missing allocated device in inventory")
@@ -506,6 +510,24 @@ class QualificationStore:
         Only that runner supplies the verdict, samples and limits. Its call is
         bracketed by current custody checks. The job supplies no report.
         """
+        with self.witness(job_id, custody_dir, classes, manifest, candidate) as (job, observation, _):
+            report = _parse(_canonical(measure(observation["sidecar"]["port"])))
+            _match("candidate", report["candidate"], digest(candidate))
+            key = observation["inventory"], tuple(observation["device_fingerprints"])
+            _validate_report(report, manifest, classes[key])
+        evidence = dict(launch=observation, report=report)
+        path = self._launch_path(job)
+        with self._writer():
+            self._load()
+            if path.exists():
+                if _parse(path.read_bytes()) != evidence:
+                    raise ValueError("conflicting launch observation")
+            else:
+                _atomic_local(path, _canonical(evidence))
+
+    @contextmanager
+    def witness(self, job_id, custody_dir, classes, manifest, candidate):
+        """Bracket a whole measurement round, including concurrent witnesses."""
         manifest = parse_manifest(_canonical(manifest))
         candidate = _parse(_canonical(candidate))
         if candidate not in manifest["candidates"]:
@@ -544,24 +566,16 @@ class QualificationStore:
         _match("staged artifacts", sidecar["files"], launch.get("inputs"))
         observation.update(allocation=allocation, sidecar=sidecar)
         _verify_launch(observation, allocation, hardware, candidate, manifest)
-        report = _parse(_canonical(measure(sidecar["port"])))
-        _match("candidate", report["candidate"], digest(candidate))
-        _validate_report(report, manifest, hardware)
+        yield job, observation, custody
         current = self.client.get(job_id)
         after = _parse(custody_path.read_bytes())
         if (current["state"] != "running" or _allocation(current) != allocation
                 or after.get("custody") != supervisor or after["session"] != allocation["session"]
                 or after.get("released") or after.get("result") or _parse(path.read_bytes()) != sidecar):
             raise ValueError("attempt changed during observation")
-        evidence = dict(launch=observation, report=report)
-        path = self._launch_path(job)
-        with self._writer():
-            self._load()
-            if path.exists():
-                if _parse(path.read_bytes()) != evidence:
-                    raise ValueError("conflicting launch observation")
-            else:
-                _atomic_local(path, _canonical(evidence))
+        _, after_class = self._execution_class(allocation, classes)
+        if any(observation[k] != v for k, v in after_class.items()):
+            raise ValueError("execution class changed during observation")
 
     def record(self, manifest, hardware, job_id, data=None, *, measurement=None):
         """Seal an observed trial after release, or archive accepted job bytes."""
@@ -606,12 +620,18 @@ class QualificationStore:
             _verify_launch(receipt["launch"], allocation, hardware, candidate, manifest)
             receipt["peak_bytes"] = _queue_peaks(job, allocation, hardware, report["limits"])
         record = dict(manifest=manifest, execution=hardware, report=report, receipt=receipt)
+        return self._commit(record)
+
+    def _commit(self, record, *, coverage=None, started=None):
+        manifest, report = record["manifest"], record["report"]
         recipe = digest(record)
         trial = digest([report["candidate"], report["execution"], manifest["suite"], report["trial"]])
         target = manifest["target"]
         identity = digest(target)
         with self._writer():
             index = self._load()
+            if coverage and index.get("withdrawals", {}).get(coverage, 0) > started:
+                raise ValueError("qualification withdrawn during measurement")
             if index["targets"].setdefault(target["model"], identity) != identity:
                 raise ValueError("model ID already bound to another target")
             previous = index["trials"].get(trial)
@@ -625,6 +645,8 @@ class QualificationStore:
                 self.read(recipe)
             else:
                 _atomic_local(path, _canonical(record))
+            if coverage:
+                index.setdefault("coverage", {}).setdefault(coverage, []).append(recipe)
             index["trials"][trial] = recipe
             index["generation"] += 1
             self._save(index)
@@ -634,7 +656,10 @@ class QualificationStore:
         record = _parse((self.root / (_sha(recipe) + ".record")).read_bytes())
         if digest(record) != recipe:
             raise ValueError("qualification record digest mismatch")
-        if record["report"]["disposition"] == "pass":
+        if record["report"]["schema"] == GRID_SCHEMA:
+            from .qualification_run import validate_grid
+            validate_grid(record)
+        elif record["report"]["schema"] == 1 and record["report"]["disposition"] == "pass":
             launch = record["receipt"].get("launch", {})
             if "sidecar" not in launch:
                 raise ValueError("missing independent launcher receipt")
@@ -644,22 +669,30 @@ class QualificationStore:
         return record
 
     def approve(self, scope, recipe, generation):
+        self.approve_all(scope, [recipe], generation)
+
+    def approve_all(self, scope, recipes, generation):
+        """Cut over a complete set of measured candidates in one generation."""
         if not isinstance(scope, str) or not scope.strip():
             raise ValueError("expected authorization scope")
         with self._writer():
             index = self._load()
             if type(generation) is not int or generation != index["generation"]:
                 raise ValueError("stale qualification generation")
-            if recipe in index["revoked"] or recipe not in index["trials"].values():
-                raise ValueError("revoked or uncommitted recipe")
-            record = self.read(recipe)
-            target = record["manifest"]["target"]
-            if (record["report"]["disposition"] != "pass"
-                    or index["targets"][target["model"]] != digest(target)):
-                raise ValueError("expected passing recipe for bound target")
-            recipes = index["active"].setdefault(scope, {}).setdefault(target["model"], [])
-            if recipe not in recipes:
-                recipes.append(recipe)
+            changed = False
+            for recipe in recipes:
+                if recipe in index["revoked"] or recipe not in index["trials"].values():
+                    raise ValueError("revoked or uncommitted recipe")
+                record = self.read(recipe)
+                target = record["manifest"]["target"]
+                if (record["report"]["schema"] != GRID_SCHEMA or record["report"]["disposition"] != "pass"
+                        or index["targets"][target["model"]] != digest(target)):
+                    raise ValueError("expected passing recipe for bound target")
+                active = index["active"].setdefault(scope, {}).setdefault(target["model"], [])
+                if recipe not in active:
+                    active.append(recipe)
+                    changed = True
+            if changed:
                 index["generation"] += 1
                 self._save(index)
 
@@ -669,16 +702,48 @@ class QualificationStore:
             index = self._load()
             if _sha(recipe) in index["revoked"]:
                 return
-            for models in index["active"].values():
-                for recipes in models.values():
-                    if recipe in recipes:
-                        recipes.remove(recipe)
-            index["revoked"].append(recipe)
-            index["generation"] += 1
-            self._save(index)
+            self._withdraw(index, {recipe})
+
+    def _withdraw(self, index, recipes):
+        for models in index["active"].values():
+            for active in models.values():
+                active[:] = [r for r in active if r not in recipes]
+        index["revoked"].extend(sorted(recipes))
+        index["generation"] += 1
+        self._save(index)
+
+    def failed_recheck(self, coverage):
+        """Fence overlapping trials and retire all earlier passes, even dormant ones."""
+        with self._writer():
+            index = self._load()
+            recipes = index.get("coverage", {}).pop(coverage, [])
+            affected = set(recipes).difference(index["revoked"])
+            index.setdefault("withdrawals", {})[coverage] = index["generation"] + 1
+            self._withdraw(index, affected)
 
     def active(self, scope, model):
         """Read one snapshot. Recheck its generation before publishing a route."""
         index = self._load()
         recipes = index["active"].get(scope, {}).get(model, [])
-        return index["generation"], {recipe: self.read(recipe) for recipe in recipes}
+        return index["generation"], {recipe: record for recipe in recipes
+                                     if (record := self.read(recipe))["report"]["schema"] == GRID_SCHEMA}
+
+    def eligible(self, scope, model, classes):
+        """Intersect published receipts with freshly probed machine and device classes."""
+        generation, recipes = self.active(scope, model)
+        eligible = {}
+        for recipe, record in recipes.items():
+            launch = record["receipt"]["rounds"][0]["engines"][0]["launch"]
+            try:
+                hardware, current = self._execution_class(launch["allocation"], classes)
+            except ValueError:
+                continue
+            if (hardware == record["execution"] and current["inventory"] == launch["inventory"]
+                    and current["device_fingerprints"] == launch["device_fingerprints"]):
+                eligible[recipe] = record
+        return generation, eligible
+
+
+if __name__ == "__main__":
+    from .qualification_run import main
+    main()

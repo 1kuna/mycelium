@@ -1,6 +1,6 @@
 # Mycelium Python client
 
-Python 3.10+, no required dependencies. Extras include `yaml` and `serving`.
+Python 3.10+, no required dependencies. Extras include `yaml`, `serving` and `qualification`.
 
 ```sh
 python -m pip install './clients/python[yaml]'
@@ -9,12 +9,81 @@ python -m pip install 'mycelium-client[yaml] @ git+https://github.com/OWNER/myce
 
 For an authenticated OpenAI-compatible endpoint, install
 `'./clients/python[serving]'` and follow the [chat gateway guide](../../docs/services.md#chat-gateway).
-Run the serving tests from the repository root with Go, the serving extra and
+Run the serving tests from the repository root with Go, the serving and qualification extras and
 `myce` from this revision on your PATH.
 
 ```sh
-PYTHONPATH=clients/python/src:clients/python/tests myce dev --workers 2 -- env MYCE_TEST_SERVING=1 MYCE_TEST_CLI=myce python -m unittest test_serving
+export PYTHONPATH=clients/python/src:clients/python/tests
+MYCE_TEST_SERVING=1 MYCE_TEST_CLI=myce python -m unittest test_serving.QualificationTests test_serving.StartupTests
+myce dev --workers 2 -- env MYCE_TEST_SERVING=1 python -m unittest test_serving.ServingTests
 ```
+
+## Measure a serving candidate
+
+Run the operator on the measured worker with the `qualification` extra,
+access to its private custody directory, and a queue client environment.
+
+```sh
+python -m mycelium.qualification run manifest.json --plan plan.json --store records --scope team
+```
+
+Keep both JSON files private. Start with the [expanded manifest and
+plan fixture](tests/test_serving.py) and the [workload definitions](../../docs/design-model-serving.md#build-order-and-acceptance).
+Use one window per grid. The installed adapter uses `llama.cpp`,
+`gguf-v1`, one accelerator, full offload and a frozen source tar with
+`engine/binary`. Supply all effective flags. The launcher checks each
+candidate against the selected executable, argv and staged files.
+
+The plan supplies the following inputs.
+
+- `project`, `trial` (unique run name), `timeout` in seconds per bounded
+  eval, `machine`, `custody` directory, `inventory` fingerprint, ordered
+  `devices` fingerprints and operator-probed `hardware` execution class.
+- `artifacts` maps each pinned SHA-256 to a local file, including the source
+  tar, release archive and shards. `key` names the private engine key file.
+- `suite` maps each workload to reference cases with `messages`, exact
+  `expected` content and `finish`. Supply independent cases for every
+  simultaneous sequence. Include `retrieval` cases at `start`, `middle`
+  and `end` in a full-window bucket. For tool calls supply `tools`,
+  `finish: tool_calls` and the expected name and parsed arguments.
+  For structured output supply `response_format` and the parsed answer.
+- `policy` gives `replicas` (maximum simultaneous engines), `compute`
+  (include a competing CPU hash workload), per-job `limits` and shared
+  `budget`. Both memory maps give `combined_bytes` on unified hardware,
+  or `host_bytes` and `device_bytes` on discrete hardware. Pin the suite
+  and policy in the manifest with `mycelium.qualification.digest`.
+
+The runner submits preemptible eval jobs and publishes after every required
+launch has passed and released. Rerun the same trial to reopen sealed
+measurements. A failed or interrupted recheck withdraws earlier passes for
+that candidate, execution class, machine and devices in every scope.
+Use a fresh trial to qualify again. Read currently usable
+coverage with `QualificationStore.eligible` and fresh execution classes.
+`performance.measured` requires an exact workload, occupancy, start mode,
+replica count and competing load. A CPU competitor qualifies only that
+workload. Native serving and shared placement remain separate release gates.
+
+Use a matching worker with the eval launch barrier. The operator records
+queueing, staging and verification in `preparation_us`, then releases the
+verified launchers together. `load_us` spans release through the last ready
+signal. The launcher receipts must show overlapping loads. Any change to
+worker custody from release through the last observation rejects the round.
+Cold totals include preparation, load and service once each. Earlier grids
+without synchronized launch evidence are historical measurements.
+
+Use `mycelium.performance.replay(training_samples(recipes), holdout)`
+for the offline forecast gate. Supply each turn as an arrival and result
+pair with a distinct ID. The arrival gives the model digest, feature tuple
+and prompt size as `bucket`, the same size (`short` or `long`) as `size`,
+`shared`, `cold`, `burst`, `prompt_tokens`, output `budget` and `routes`.
+Key each route by recipe, occupancy, replica count and competing compute.
+Its costs are `wait_us` and `setup_us` at arrival. The result gives
+`output_tokens` and `elapsed_us` by route through the final token.
+A missing elapsed time counts as a timeout. Each size and sharing group
+requires 20 paired turns with every offered route timed. Provisional limits
+for excess latency over the fastest route are 5% median and 10% p90.
+Exact wins and replay with known output length are diagnostics. Arrival-time
+forecast error must also meet the 20% median and 40% p90 limits.
 
 ## Run an adapter entry
 

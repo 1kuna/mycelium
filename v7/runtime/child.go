@@ -630,6 +630,8 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 		status.Close()
 		return st.Code, nil
 	}
+	eof := make(chan struct{})
+	terms := make(chan struct{}, 1)
 	var proof *evalProof
 	start := func(m member) (*launchMember, error) {
 		bin, err := lookPath(m.Argv[0], m.Env, m.Dir)
@@ -639,10 +641,18 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 		cmd := &exec.Cmd{Path: bin, Args: m.Argv, Env: m.Env, Dir: m.Dir, Stdout: os.Stdout, Stderr: os.Stdout, SysProcAttr: &syscall.SysProcAttr{Setpgid: true}}
 		if p.Eval != nil && len(started) == 0 {
 			proof = p.verifyEval(cmd)
+			if proof != nil {
+				if err := p.evalBarrier(eof, terms); err != nil {
+					return nil, err
+				}
+			}
 		}
 		r := &launchMember{name: m.Name, cmd: cmd}
 		if err := r.start(); err != nil {
 			return nil, err
+		}
+		if proof != nil && len(started) == 0 {
+			proof.ExecUS = time.Now().UnixMicro()
 		}
 		r.observeAsync()
 		started = append(started, r)
@@ -670,8 +680,6 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 			stopAll(syscall.SIGKILL)
 		}
 	}
-	eof := make(chan struct{})
-	terms := make(chan struct{}, 1)
 	go func() {
 		sc := bufio.NewScanner(input)
 		for sc.Scan() {
@@ -705,6 +713,9 @@ func launch(path string, jobUID, handshake bool) (int, error) {
 				return fail(faultSidecar, errors.New(cause))
 			}
 		}
+	}
+	if proof != nil {
+		proof.ReadyUS = time.Now().UnixMicro()
 	}
 	main, err := start(p.main())
 	if err != nil {
