@@ -143,6 +143,9 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 				fail("job %s has no history but starts on %s/%d, not the tie order's %s/%d", id, r.m.v.ID, r.vi, first.m.v.ID, first.vi)
 			}
 		}
+		if st.AfterPrewarm != r.m.preparationKey {
+			fail("start of %s lost its preparation order", id)
+		}
 		r.m.setupFree--
 		p.take(r, st.Devices)
 		return
@@ -151,7 +154,11 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 		if !m.preparationHeld && m.setupFree <= 0 {
 			fail("prewarm on %s overcommits setup permits", m.v.ID)
 		}
-		m.reservePreparation()
+		if recipe := pl.Prewarm[m.v.ID]; recipe != nil {
+			m.reservePreparation(recipe.Key)
+		} else {
+			fail("prewarm on %s has no recipe", m.v.ID)
+		}
 	}
 	if rsn.Code != contract.ReasonFasterElsewhere && rsn.Code != contract.ReasonProjectLimit {
 		prep := pl.Environments[id]

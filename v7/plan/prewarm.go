@@ -72,7 +72,7 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 	if p.canChoosePreparation(r) {
 		if p.out.Prewarm[m.ID] == nil {
 			p.out.Prewarm[m.ID] = r.missing
-			r.m.reservePreparation()
+			r.m.reservePreparation(r.missing.Key)
 		}
 		if p.out.Prewarm[m.ID].Key == r.missing.Key {
 			p.out.PrewarmJobs[m.ID] = append(p.out.PrewarmJobs[m.ID], j.v.ID)
@@ -81,7 +81,8 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 	return r
 }
 
-func (m *machine) reservePreparation() {
+func (m *machine) reservePreparation(key string) {
+	m.preparationKey = key
 	if !m.preparationHeld {
 		m.setupFree--
 		m.preparationHeld = true
@@ -174,5 +175,5 @@ func PreparationFits(s contract.Sample, running []contract.RunningAttempt) bool 
 }
 
 func (m *machine) builderRoom() bool {
-	return !m.v.Sample.MemoryStale && !m.startHeld && !m.released && m.slack("ram", nil) > 0
+	return !m.v.Sample.MemoryStale && !m.startHeld && !m.released && m.pools["ram"] != nil && m.pools["ram"].slack > 0
 }
