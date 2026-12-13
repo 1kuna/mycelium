@@ -127,6 +127,9 @@ func (e *executor) preparePlan(ctx context.Context, base paged.Root, a *adminCom
 		if a.op == command.CondemnFiles {
 			return a.holdFiles(v, q, p)
 		}
+		if err := materializeStaging(v, q, q.variants); err != nil {
+			return err
+		}
 		if h.LearnedAt == 0 || h.Observations != len(q.obs) {
 			h.LearnedAt = f.Clock
 			h.Observations = len(q.obs)
@@ -519,6 +522,9 @@ func (p *planExecution) admit(v *paged.View, q *Queue, input *submissionInput, f
 	if err != nil {
 		p.refusal = err
 		return nil
+	}
+	if err := materializeStaging(v, q, map[string][]contract.Variant{"": variants}); err != nil {
+		return err
 	}
 	id := func(n int) string { return derivedID(f.Seed, "job", uint64(n)) }
 	jobs := prepareJobsWithIDs(spec, input.fp, "", id)

@@ -190,6 +190,7 @@ type machine struct {
 	publicEnvironments bool
 	environments       map[string]contract.EnvironmentPreparation
 	buildStaging       map[string]uint64
+	stagingRoot        *contract.WorkerVersion
 }
 
 func newQueue(cfg Config) (*Queue, error) {

@@ -32,6 +32,7 @@ const (
 	workerEvidence
 	workerDetails
 	workerPlan
+	workerStaging
 )
 
 func workerKey(index uint64, id string) paged.Key {
@@ -166,7 +167,7 @@ func (m *machine) restoreSample(v *paged.View, term uint64, planning bool) error
 	// readings. Its bulk readiness and cache lists serve planning only.
 	// A new heartbeat brings its own bound inventory.
 	if planning && c.Evidence != nil {
-		if err := v.ReadStep(func(step *paged.View) error { return attachEvidence(step, &c) }); err != nil {
+		if err := v.ReadStep(func(step *paged.View) error { return attachInventory(step, &c, &m.stagingRoot) }); err != nil {
 			return err
 		}
 	}
@@ -198,6 +199,7 @@ type custodyBase struct {
 	machine     string
 	previous    *store.Machine
 	report      contract.Checkin
+	stagingRoot *contract.WorkerVersion
 }
 
 func (a *adminCommand) bindCustody(ctx context.Context, data *paged.Store, root paged.Root, f command.Facts) error {
@@ -213,7 +215,7 @@ func (a *adminCommand) bindCustody(ctx context.Context, data *paged.Store, root 
 	case contract.Checkin:
 		b.machine, b.report = r.Machine, r
 		if r.Evidence != nil {
-			err := data.InputStep(ctx, root, func(v *paged.View) error { return attachEvidence(v, &b.report) })
+			err := data.InputStep(ctx, root, func(v *paged.View) error { return attachInventory(v, &b.report, &b.stagingRoot) })
 			if err != nil {
 				return err
 			}
@@ -271,6 +273,8 @@ const (
 	custodyWrite
 	custodyFinish
 	custodyRelease
+	custodyStagingKeys
+	custodyStagingValues
 )
 
 const (
@@ -278,6 +282,7 @@ const (
 	custodyOutput
 	custodySelected
 	custodyExtension
+	custodyStaging
 )
 
 type custodyProgress struct {
@@ -306,11 +311,13 @@ type custodyStep struct {
 	machine        string
 	ref            contract.AttemptRef
 	output         bytes.Buffer
+	sizes          map[string]uint64
 	advertisements map[contract.AttemptRef]*launchBasis
 	retained       map[contract.AttemptRef]store.PagedAttempt
 }
 
 type custodyInputRow struct {
+	Measurement     *stagingMeasurement        `json:",omitempty"`
 	Slot            *peerSlot                  `json:",omitempty"`
 	Extension       *store.RegisteredExtension `json:",omitempty"`
 	Preparation     *pagedJob                  `json:",omitempty"`
@@ -384,6 +391,8 @@ func (a *adminCommand) custody(v *paged.View, t *store.PagedTx, c *paged.Cursor,
 		err = s.scanPreparation()
 	case custodyExtensions:
 		err = s.scanExtension()
+	case custodyStagingKeys, custodyStagingValues:
+		err = s.readStaging()
 	case custodyDecide:
 		err = s.decide()
 		if err == nil && s.output.Len() != 0 {
@@ -467,7 +476,7 @@ func readWorkerJSON(v *paged.View, key paged.Key, dst any) error {
 	return json.Unmarshal(data.Bytes(), dst)
 }
 
-func attachEvidence(v *paged.View, c *contract.Checkin) error {
+func attachInventory(v *paged.View, c *contract.Checkin, root **contract.WorkerVersion) error {
 	if c.Evidence == nil {
 		return nil
 	}
@@ -480,6 +489,9 @@ func attachEvidence(v *paged.View, c *contract.Checkin) error {
 	var bulk contract.WorkerEvidence
 	if err := readWorkerJSON(v, key, &bulk); err != nil {
 		return err
+	}
+	if root != nil {
+		*root = bulk.StagingRoot
 	}
 	return c.AttachEvidence(bulk)
 }
@@ -740,6 +752,9 @@ func (s *custodyStep) scanExtension() error {
 	if err == io.EOF || err == nil && (rec.Space != paged.Work || rec.Owner != custodyExtension) {
 		s.custodyProgress.After = paged.Key{}
 		s.c.Phase = custodyDecide
+		if s.req.custodyBase.stagingRoot != nil {
+			s.c.Phase = custodyStagingKeys
+		}
 		return nil
 	}
 	if err != nil {
@@ -789,6 +804,13 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 		var row custodyInputRow
 		if err := decoder.Decode(&row); err != nil {
 			return err
+		}
+		if row.Measurement != nil {
+			if s.sizes == nil {
+				s.sizes = map[string]uint64{}
+			}
+			s.sizes[row.Measurement.Key] = row.Measurement.Size
+			continue
 		}
 		if row.Slot != nil {
 			s.slots = append(s.slots, *row.Slot)
@@ -903,6 +925,12 @@ func (s *custodyStep) decide() error {
 		}
 		small := report
 		report = s.req.custodyBase.report
+		if s.req.custodyBase.stagingRoot != nil {
+			report.BuildStaging = s.sizes
+			if report.BuildStaging == nil {
+				report.BuildStaging = map[string]uint64{}
+			}
+		}
 		report.Sample.MemoryStale = small.Sample.MemoryStale
 		if report.Incomplete && m == nil {
 			report.Inventory = &contract.Inventory{}

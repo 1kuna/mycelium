@@ -4053,7 +4053,7 @@ func replayWorkerEvidence(t *testing.T, e *executor, c contract.Checkin, bulk co
 		if err := readWorkerJSON(v, workerKey(workerSample, c.Machine), &row); err != nil {
 			return err
 		}
-		if err := attachEvidence(v, &row.Report); err != nil {
+		if err := attachInventory(v, &row.Report, nil); err != nil {
 			return err
 		}
 		build := row.Report.Environments["active"].BuildElapsed
