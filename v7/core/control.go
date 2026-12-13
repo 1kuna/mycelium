@@ -210,6 +210,7 @@ func (q decision) pauseJob(id string, r contract.PauseJobRequest) (*store.Job, e
 // Its live pieces are in memory; finished ones are never read.
 func (q *Queue) pause(w *txn, j *store.Job, p contract.JobPause) {
 	q.endStartWait(j, w.now) // the pause takes over; resume moves the deadline on by it
+	j.Opening = nil
 	j.State, j.Pause, j.PausedAt = contract.StatePaused, &p, tptr(w.now)
 	j.PauseRevision++
 	w.note(j.ID, "paused: "+p.Reason)

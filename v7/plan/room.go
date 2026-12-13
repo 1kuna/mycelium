@@ -822,6 +822,7 @@ func (p *pass) awaited(r *route) gone {
 // on the devices it can use and the host room it needs, or be movable
 // backfill reclaimed as soon as real blockers finish.
 type fence struct {
+	opening     *contract.Opening
 	head        *job
 	r           *route
 	until       time.Time

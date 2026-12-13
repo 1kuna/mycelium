@@ -3,6 +3,7 @@ package plan
 import (
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 
 	"mycelium/v7/contract"
@@ -177,6 +178,12 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 				break
 			}
 		}
+	}
+	if o := pl.Openings[id]; o != nil {
+		if !p.s.ProtectOpenings || !p.saveOpening(j, open) || !reflect.DeepEqual(o, p.out.Openings[id]) {
+			fail("invalid protected opening for %s", id)
+		}
+		return
 	}
 	if len(fences) > 0 {
 		p.refence(j, open, rsn, fences, fail)

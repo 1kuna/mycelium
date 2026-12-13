@@ -460,11 +460,14 @@ type fenceCheck struct {
 // the waiter's concurrency slot, even if the returning job runs elsewhere.
 func (p *pass) checkFences(r *route, start time.Time) fenceCheck {
 	m, yield := r.m, r.j.yield
-	if len(m.fences) == 0 && yield == nil {
+	if len(m.fences) == 0 && yield == nil && len(p.claims) == 0 {
 		return fenceCheck{}
 	}
 	p.hold(r, r.devices, &m.borrower)
 	defer p.unhold(r, &m.borrower)
+	if f := p.withOpenings(nil); f != nil {
+		return fenceCheck{refused: f, tryCards: r.width > 0 && f.r.m == m && f.r.width > 0}
+	}
 	if yield != nil && p.limit(yield.head) != "" {
 		return fenceCheck{refused: yield}
 	}

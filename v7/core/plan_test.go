@@ -291,3 +291,68 @@ func TestRecordedPlannerDecision(t *testing.T) {
 		t.Fatal("replay diverged from committed placement")
 	}
 }
+
+func TestPreparedOpeningRestart(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.protectOpenings = true
+	e.cfg.Planner = plan.New()
+	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
+		vs, err := cpuVariants(s, ext)
+		vs[0].CPUCores = 4
+		vs[0].FirstRunHost = 1 << 30
+		if s.Name == "head" {
+			vs[0].CPUCores = 8
+		}
+		return vs, err
+	}
+	reopen := func() {
+		e.reopen()
+		e.q.mu.Lock()
+		e.q.planning = true
+		e.q.mu.Unlock()
+	}
+	reopen()
+	e.submit(spec("a"))
+	e.submit(spec("b"))
+	e.checkin("m", "s")
+	must(t, e.q.planPass())
+	offered := e.checkin("m", "s")
+	var refs []contract.AttemptRef
+	for _, d := range offered.Directives {
+		if d.Action == contract.ActStart {
+			refs = append(refs, d.Ref)
+		}
+	}
+	if len(refs) != 2 {
+		t.Fatalf("initial grants: %v", refs)
+	}
+	e.checkin("m", "s", running(refs[0]), running(refs[1]))
+	head := spec("head")
+	head.Name = "head"
+	id := e.submit(head).ID
+	e.clock.Advance(time.Second)
+	e.submit(spec("refill"))
+	must(t, e.q.planPass())
+	original := e.q.jobs[id].Opening
+	if original == nil || len(original.Releases) != 2 {
+		t.Fatalf("missing opening: %+v", original)
+	}
+	must(t, e.complete("m", "s", refs[0], true, "", nil))
+	reopen()
+	e.checkin("m", "s", running(refs[1]))
+	must(t, e.q.planPass())
+	if !reflect.DeepEqual(e.q.jobs[id].Opening, original) || len(e.q.plan.Starts) != 0 {
+		t.Fatalf("refilled after restart: %+v, opening %+v", e.q.plan.Starts, e.q.jobs[id].Opening)
+	}
+	must(t, e.complete("m", "s", refs[1], true, "", nil))
+	e.checkin("m", "s")
+	must(t, e.q.planPass())
+	d := find(e.checkin("m", "s"), contract.ActStart)
+	if d == nil || d.Ref.Job != id || e.q.jobs[id].Opening == nil {
+		t.Fatal("lost opening before confirmation")
+	}
+	e.checkin("m", "s", running(d.Ref))
+	if e.q.jobs[id].Opening != nil {
+		t.Fatal("opening survived confirmed start")
+	}
+}

@@ -1171,6 +1171,9 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time) {
 	a.StartedAt = tptr(w.now)
 	j := w.job(a.Ref.Job)
 	late := j.Starts == 0 && j.StartBy != nil && at.After(*q.startBy(j, w.now))
+	if j.Attempt == a.Ref.Attempt {
+		j.Opening = nil
+	}
 	j.Starts++
 	j.Refused = maps.Clone(j.Refused)
 	delete(j.Refused, a.Machine)

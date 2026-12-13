@@ -71,6 +71,9 @@ func (p *pass) place(j *job) {
 		preparing = p.prewarm(j, cold)
 	}
 	if limit := p.limit(j); limit != "" {
+		if p.s.ProtectOpenings {
+			p.saveOpening(j, open)
+		}
 		p.out.Reasons[id] = p.reason(contract.ReasonProjectLimit, "", nil, limit)
 		return
 	}
@@ -89,7 +92,7 @@ func (p *pass) place(j *job) {
 		b, why := p.best(append(now, wait...))
 		if !b.startable() {
 			f, fwhy := p.best(now)
-			if p.worthWaiting(j, b, f) {
+			if j.v.Opening == nil && p.worthWaiting(j, b, f) {
 				p.head(j, b, contract.ReasonFasterElsewhere, b.start, true, p.releasedBy(b, b.start), "waiting is expected to finish sooner")
 				p.adviseEarlierGPU(b, open)
 				return
@@ -107,8 +110,11 @@ func (p *pass) place(j *job) {
 		return
 	}
 	if len(wait) > 0 {
+		if p.s.ProtectOpenings && p.saveOpening(j, wait) {
+			return
+		}
 		b, _ := p.best(wait)
-		if j.v.Replica && !p.replicaOpening(b) {
+		if p.s.ProtectOpenings || j.v.Replica && !p.replicaOpening(b) {
 			by := p.soon(b.m)
 			reason := p.reason(contract.ReasonWaitingForRoom, b.m.v.ID, &by, short(b))
 			reason.Next = "Mycelium rechecks capacity while other work can use the remaining room"

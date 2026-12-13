@@ -102,7 +102,7 @@ func (q *Queue) refreshEstimator() {
 // snapshot builds the planner's input from memory. The caller holds q.mu.
 func (q *Queue) snapshot() contract.Snapshot {
 	now := q.clock.Now()
-	s := contract.Snapshot{Now: now, Policy: q.policy, Usage: map[string]float64{}, Needed: q.neededKeys(false)}
+	s := contract.Snapshot{ProtectOpenings: q.cfg.protectOpenings, Now: now, Policy: q.policy, Usage: map[string]float64{}, Needed: q.neededKeys(false)}
 	for p, u := range q.usage {
 		s.Usage[p] = decay(u, now).Seconds
 	}
@@ -282,6 +282,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	s := j.Spec
 	v := q.capacityJob(j, q.jobs[j.Parent])
 	v.PrivateDisk = attemptDisk(j)
+	v.Opening = j.Opening
 	v.Queued = j.Queued
 	v.Deadline = s.Deadline
 	v.StartBy = q.startBy(j, q.clock.Now())
@@ -454,6 +455,11 @@ func (q decision) apply(p contract.Plan) (func(), error) {
 			q.applyStop(w, sp)
 		}
 		for id, j := range q.jobs {
+			// Keep the original turn through an unconfirmed launch. Only
+			// a confirmed start or loss of eligibility ends it.
+			if j.State == contract.StateQueued && w.jobOr(id).State == contract.StateQueued && j.Opening != p.Openings[id] {
+				w.job(id).Opening = p.Openings[id]
+			}
 			if r := j.ReplacementRelease; r != nil && !q.awaitingReplacementSample(r, w.now) {
 				w.job(id).ReplacementRelease = nil
 			}
