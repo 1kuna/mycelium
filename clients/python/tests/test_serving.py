@@ -12,6 +12,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -1044,6 +1045,109 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             restored = PoolState(path, client, "fixture")
             self.assertEqual((restored.ceiling, restored.keys), (2, {}))
             client.submit.assert_not_called()
+
+    async def test_shutdown_finishes_stream_before_closing_persistent_relay(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        from mycelium.serving import Gateway, PoolState
+
+        client = self.one_worker()
+        client.submit.return_value = {"fan_out": {"children": ["engine"]}}
+        headers = {"Authorization": "Bearer caller"}
+        with tempfile.TemporaryDirectory() as tmp:
+            state = PoolState(Path(tmp, "state"), client, "fixture")
+            pool = Gateway(client, {"project": "fixture"}, "demo", "caller", state, 1)
+            app = pool.app()
+            async with TestClient(TestServer(app)) as http:
+                async def chat():
+                    return await http.post("/v1/chat/completions", headers=headers,
+                                           json={"model": "demo", "stream": True})
+
+                self.assertEqual((await chat()).status, 503)
+                relay = await http.ws_connect("/replica/engine/1",
+                                              headers={"Authorization": "Bearer " + state.relay_key})
+                turn = asyncio.create_task(chat())
+                key = (await relay.receive_json())["id"]
+                await relay.send_json(dict(id=key, status=200, stream=True))
+                prefix = key.to_bytes(8, "big")
+                await relay.send_bytes(prefix + b"data: first\n\n")
+                stream = await turn
+                self.assertEqual(await stream.content.readline(), b"data: first\n")
+                replica = pool.connected["engine"]
+                shutdown = asyncio.create_task(app.shutdown())
+                await asyncio.wait_for(replica.drain_started.wait(), 2)
+                self.assertFalse(shutdown.done())
+                self.assertEqual((await chat()).status, 503)
+                await relay.send_bytes(prefix + b"data: [DONE]\n\n")
+                await relay.send_json(dict(id=key, done=True))
+                self.assertEqual(await stream.read(), b"\ndata: [DONE]\n\n")
+                await relay.close()
+                await asyncio.wait_for(shutdown, 2)
+                self.assertEqual(PoolState(state.path, client, "fixture").keys, pool.sets)
+                client.cancel_submission.assert_not_called()
+
+    async def test_unmeasured_growth_uses_busy_engine(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+        from mycelium.deployments import Deployments
+        from mycelium.serving import Gateway, PoolState
+
+        client = self.one_worker()
+        client.get.side_effect = lambda child: dict(id=child, state="running", attempt=1)
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(state_file=Path(tmp, "state"), model="demo", deploy_context=4096)
+            state = PoolState(args.state_file, client, "fixture")
+            state.keys = {"old": ["engine"]}
+            state.ceiling = 2
+            job = dict(project="fixture", targets=[dict(platform="metal")], needs=dict(memory_gb=2),
+                       model_snapshots={"chat": dict(repo="test/model", revision="r")})
+            pool = Gateway(client, job, "demo", "caller", state, 1)
+            replica = pool.connected["engine"] = self.replica()
+            replica.pending[0] = asyncio.Queue()
+            replica.answer = AsyncMock(return_value=web.json_response({"ok": True}))
+            server = Deployments(client, args, "caller", [pool])
+            async with TestClient(TestServer(server.app())) as http:
+                reply = await http.post("/v1/chat/completions", json={"model": "demo"},
+                                        headers={"Authorization": "Bearer caller"})
+                self.assertEqual(reply.status, 200)
+                client.get.assert_called_once_with("engine")
+                client.submit.assert_not_called()
+                replica.answer.assert_awaited_once()
+
+    async def test_full_release_waits_for_cancellation_acknowledgement(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        from mycelium.serving import Gateway, PoolState
+
+        client = self.one_worker()
+        loop = asyncio.get_running_loop()
+        cancelling = asyncio.Event()
+        ack = threading.Event()
+
+        def cancel(project, key):
+            loop.call_soon_threadsafe(cancelling.set)
+            self.assertTrue(ack.wait(5))
+
+        client.cancel_submission.side_effect = cancel
+        headers = {"Authorization": "Bearer caller"}
+        with tempfile.TemporaryDirectory() as tmp:
+            state = PoolState(Path(tmp, "state"), client, "fixture")
+            state.keys = {"old": ["engine"]}
+            pool = Gateway(client, {"project": "fixture"}, "demo", "caller", state, 1)
+            pool.connected["engine"] = self.replica()
+            async with TestClient(TestServer(pool.app())) as http:
+                release = asyncio.create_task(http.put("/v1/replicas", headers=headers,
+                                                       json={"model": "demo", "replicas": 0}))
+                await asyncio.wait_for(cancelling.wait(), 2)
+                try:
+                    reply = await http.get("/v1/deployments?resident_only=1", headers=headers)
+                    row = (await reply.json())["data"][0]
+                finally:
+                    ack.set()
+                self.assertEqual((await release).status, 200)
+                self.assertEqual((row["state"], row["draining"], row["replicas"]), ("draining", 1, 0))
+                self.assertEqual(row["engines"][0]["id"], "engine")
+                self.assertIsNone(row["resident_allocation"])
+                reply = await http.get("/status", headers=headers)
+                self.assertEqual((await reply.json())["data"][0]["state"], "released")
 
     async def test_demand_idle_stream_and_reload(self):
         from aiohttp.test_utils import TestClient, TestServer

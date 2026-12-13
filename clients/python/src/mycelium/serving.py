@@ -300,6 +300,7 @@ class Gateway:
         self.submitted.set()
         self.sets = {key: list(children) for key, children in state.keys.items()}
         self.releasing = set()
+        self.closing = False
         self.published = {job for children in self.sets.values() for job in children}
         self.connected = {}
         self.changed = asyncio.Event()
@@ -372,7 +373,7 @@ class Gateway:
         if previous and (previous.attempt > attempt or previous.active):
             await ws.close()
             return ws
-        if job in self.state.retiring:
+        if self.closing or job in self.draining_children():
             await ws.close()
             return ws
         replica = self.connected[job] = Replica(ws, attempt)
@@ -402,13 +403,19 @@ class Gateway:
             return len(self.published)
         return sum(len(children) for children in self.sets.values())
 
+    def draining_children(self):
+        return self.state.retiring.union(*(self.sets.get(key, ()) for key in self.releasing))
+
     async def stop(self, key):
         self.releasing.add(key)
-        children = self.sets.pop(key, ())
+        # Retain the child IDs for status and reconnect fencing until the
+        # queue acknowledges cancellation, including across a lost reply.
+        children = self.sets.get(key, ())
         self.published.difference_update(children)
         try:
             await asyncio.to_thread(self.client.cancel_submission, self.job["project"], key)
             self.state.forget(key)
+            self.sets.pop(key, None)
             self.releasing.remove(key)
         except (OSError, RuntimeError):
             raise web.HTTPServiceUnavailable(text="release unconfirmed, retry replicas=0") from None
@@ -431,6 +438,7 @@ class Gateway:
         if not keys and not self.state.persistent:
             return
         await self.drain_children(self.published | self.state.retiring)
+        self.releasing.update(keys)
         self.state.activity.clear()
         self.state.retiring.clear()
         self.state.persistent = False
@@ -445,10 +453,17 @@ class Gateway:
                 raise result
 
     async def shutdown(self, app):
+        self.closing = True
         async with self.admission:
+            # Close admission without journaling a withdrawal. Persistent
+            # children reconnect to the next gateway after the last turn.
+            replicas = list(self.connected.values())
+            for replica in replicas:
+                replica.drain_started.set()
+            await wait_idle(replicas)
             await self.cancel_replacement()
             if self.state.persistent or self.replacement:
-                await asyncio.gather(*(replica.ws.close() for replica in list(self.connected.values())))
+                await asyncio.gather(*(replica.ws.close() for replica in replicas))
             else:
                 await self.release()
 
@@ -492,6 +507,8 @@ class Gateway:
         for child in finished:
             self.state.activity.pop(child, None)
         for key, children in list(self.sets.items()):
+            if key in self.releasing:
+                continue
             kept = [child for child in children if child not in finished]
             if kept:
                 self.sets[key] = self.state.keys[key] = kept
@@ -807,9 +824,10 @@ def residency(pools, resident_only=False):
     requested = sum(pool.requested for pool in pools)
     engines = []
     for pool in pools:
-        for job in sorted(pool.published | pool.state.retiring):
+        retiring = pool.draining_children()
+        for job in sorted(pool.published | retiring):
             replica = pool.connected.get(job)
-            if job in pool.state.retiring or (replica and replica.draining):
+            if job in retiring or (replica and replica.draining):
                 phase = "draining"
             elif replica and replica.available:
                 phase = "resident"
@@ -864,6 +882,8 @@ async def request_capacity(pools, grow):
 
 
 async def serve(request, body, pools, lock, grow=None):
+    if any(pool.closing for pool in pools):
+        return unavailable()
     pins = request.headers.getall("X-Mycelium-Resident-Only", [])
     ready = targets(pools)
     draining = any(pool.state.retiring or any(r.draining for r in pool.connected.values())
@@ -878,13 +898,12 @@ async def serve(request, body, pools, lock, grow=None):
         try:
             async with lock:
                 await request_capacity(pools, grow)
-        except APIError as exc:
-            if 400 <= exc.status < 500:
-                return error(exc.status, "queue rejected replica admission", code=exc.code)
+        except (Refusal, OSError, RuntimeError, web.HTTPServiceUnavailable) as exc:
+            # Only a cold request depends on admission. A failed expansion
+            # can still use the existing engines, even with every slot busy.
             if not ready:
-                return unavailable("queue_unavailable")
-        except REQUEST_ERRORS:
-            if not ready:
+                if isinstance(exc, APIError) and 400 <= exc.status < 500:
+                    return error(exc.status, "queue rejected replica admission", code=exc.code)
                 return unavailable("queue_unavailable")
         ready = targets(pools)
     for pool, child, replica in ready:
