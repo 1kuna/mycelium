@@ -136,6 +136,7 @@ type Attempt struct {
 	Cores         float64                          `json:"cores"`
 	Expected      map[string]uint64                `json:"expected,omitempty"`
 	MemorySources map[string]contract.MemorySource `json:"memory_sources,omitempty"`
+	WholePeaks    map[string]uint64                `json:"whole_peaks,omitempty"`
 	UnifiedMemory bool                             `json:"unified_memory,omitempty"`
 	Prepare       bool                             `json:"prepare,omitempty"`
 	Class         string                           `json:"class"`

@@ -18,10 +18,11 @@ type route struct {
 	vi          int
 	v           *contract.Variant
 	est         contract.Estimate
-	host        int64  // E on RAM
-	guestRAM    string // an additional limit inside the same physical RAM
-	card        int64  // minimum free bytes per discrete card
-	width       int    // number of devices selected on this host
+	host        int64           // E on RAM
+	guestRAM    string          // an additional limit inside the same physical RAM
+	card        int64           // minimum free bytes per discrete card
+	grant       *contract.Start // delivery preserves the chosen devices and charges
+	width       int             // number of devices selected on this host
 	cores       float64
 	jobSlot     bool
 	scratch     int64
@@ -66,6 +67,12 @@ func (r *route) need(cards []string) map[string]int64 {
 }
 
 func (r *route) charge(n map[string]int64, cards []string) {
+	if r.grant != nil {
+		for name, bytes := range r.grant.Expected {
+			n[name] = clampBytes(bytes)
+		}
+		return
+	}
 	n["ram"] = r.host
 	if r.guestRAM != "" {
 		n[r.guestRAM] = r.host
@@ -280,7 +287,7 @@ func (p *pass) eligibleRoute(j *job, vi int, m *machine, v *contract.Variant, e 
 	if m.disk < r.scratch {
 		r.diskBlocked = true
 		by := p.soon(m)
-		b := p.reason(contract.ReasonWaitingForRoom, m.v.ID, &by, "disk above the floor: the sweep frees rebuildable entries")
+		b := p.reason(contract.ReasonWaitingForRoom, m.v.ID, &by, diskDeficit)
 		r.block = &b
 		return r
 	}

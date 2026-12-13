@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -724,39 +725,43 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 	if len(starts) == 0 || rec.InteractiveReserveGB > 0 && !c.SupportsSharedHost || c.Ledger != "" && !c.LedgerComplete || awaitingRAM(rec, sample) || sample.MemoryStale {
 		return nil
 	}
-	expected := map[contract.AttemptRef]map[string]uint64{}
-	exclusive := map[contract.AttemptRef][]string{}
-	if c.BuildRAM > 0 {
-		expected[contract.AttemptRef{}] = map[string]uint64{"ram": c.BuildRAM}
-	}
-	diskRoom := ^uint64(0)
-	if !mv.Inventory.RetainsData(0) {
-		for _, vol := range sample.Disk {
-			diskRoom = min(diskRoom, vol.FreeBytes-min(vol.FreeBytes, vol.FloorBytes))
-		}
-	}
+	mv.ID, mv.Role, mv.Sample, mv.BuildRAM = rec.ID, inv.Role, sample, c.BuildRAM
+	mv.DevicesOff, mv.Off, mv.Fresh = rec.DevicesOff, rec.Off, true
+	mv.Lending = !(sample.Owner.Personal || inv.Personal) || sample.Owner.LendingOn
 	expired := map[string][]*store.Attempt{}
-	hold := func(a *store.Attempt) {
-		expected[a.Ref] = a.Expected
-		if a.Whole {
-			exclusive[a.Ref] = a.Devices
-		}
-	}
+	jobs := make([]contract.JobView, 0, len(q.attempts))
+	index := map[string]int{}
 	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
 		a := w.attemptOr(id)
-		if a.ExpiredAt != nil && a.Live() && !a.PeerOffered {
+		if !a.Live() {
+			continue
+		}
+		if a.ExpiredAt != nil && !a.PeerOffered {
 			expired[a.Ref.Job] = append(expired[a.Ref.Job], a)
 		}
-		if a.Machine == m.rec.ID && a.Live() && (!pending[a.Ref] || !a.Unsent) {
-			hold(a)
-			if diskRoom != ^uint64(0) && a.Phase != contract.PhaseExited {
-				j := w.jobOr(a.Ref.Job)
-				if v, ok := grantedVariant(q.variants[a.Ref.Job], a); ok && j != nil {
-					diskRoom -= min(diskRoom, attemptDisk(j).DiskDemand(v, mv, a.StartedAt == nil))
-				}
-			}
+		held := !pending[a.Ref] || !a.Unsent
+		ra := q.attemptView(a)
+		if a.Machine == rec.ID && held {
+			mv.Running = append(mv.Running, ra)
+		}
+		j := w.jobOr(a.Ref.Job)
+		if j == nil {
+			continue
+		}
+		i, ok := index[j.ID]
+		if !ok {
+			i = len(jobs)
+			index[j.ID] = i
+			jobs = append(jobs, q.capacityJob(j, w.jobOr(j.Parent)))
+		}
+		if a.Machine == rec.ID && !inv.RetainsData(0) {
+			jobs[i].PrivateDisk = attemptDisk(j)
+		}
+		if held && a.Executable() && j.Attempt == a.Ref.Attempt {
+			jobs[i].Running = &ra
 		}
 	}
+	delivery := plan.NewDelivery(w.now, q.policy, *mv, jobs)
 	slices.SortFunc(starts, func(x, y contract.Directive) int {
 		a, b := w.attemptOr(store.AttemptID(x.Ref)), w.attemptOr(store.AttemptID(y.Ref))
 		return cmp.Or(a.GrantedAt.Compare(b.GrantedAt), cmp.Compare(a.GrantOrder, b.GrantOrder), compare(x.Ref.Job, y.Ref.Job))
@@ -785,18 +790,6 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 			}
 			continue
 		}
-		// Authorization replaces the launch with a permit. Keep the exact
-		// charge for this offer until we know it can be delivered.
-		var scratch uint64
-		if a.Unsent && d.Launch.NoRetainedData {
-			scratch = d.Launch.Variant.MinScratch
-		}
-		if scratch > diskRoom {
-			wa := w.attempt(id)
-			wa.Released = true
-			q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "grant", Code: contract.CauseDiskHeadroom}, nil)
-			continue
-		}
 		if (a.Unsent || w.custody != nil) && d.Launch.CacheOnly &&
 			d.Launch.Variant.MissingBeforeGrant(d.Launch.WorkerData == contract.WorkerDataEphemeral, mv, c.Ready) != nil {
 			if !a.Unsent {
@@ -807,8 +800,20 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 			q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "environment", Code: contract.CauseEnvironmentNotReady}, nil)
 			continue
 		}
-		hold(a)
-		if sample.PoolsRoom(a.Ref, expected, exclusive) {
+		var fits bool
+		if a.Unsent {
+			deficit, diskShort := delivery.Check(contract.Start{Job: a.Ref.Job, Variant: a.Variant, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected, WholePeaks: a.WholePeaks})
+			if diskShort {
+				wa := w.attempt(id)
+				wa.Released = true
+				q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "grant", Code: contract.CauseDiskHeadroom}, nil)
+				continue
+			}
+			fits = deficit == ""
+		} else {
+			fits = delivery.ResendFits(a.Expected, a.Whole, a.Devices)
+		}
+		if fits {
 			if w.custody != nil {
 				ready, err := w.custody.authorize(&d, reply)
 				if err != nil {
@@ -819,7 +824,6 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 				}
 			}
 			if a.Unsent {
-				diskRoom -= scratch
 				for _, old := range expired[a.Ref.Job] {
 					if old.EndedAt == nil || old.Machine != a.Machine {
 						previous := w.attempt(store.AttemptID(old.Ref))
@@ -836,8 +840,7 @@ func (q *Queue) admitStarts(w *txn, m *machine, inv contract.Inventory, c contra
 		if !a.Unsent {
 			continue // an omitted resend leaves the existing offer in custody
 		}
-		delete(expected, a.Ref)
-		delete(exclusive, a.Ref)
+
 		if grantOutgrewPool(a, sample) {
 			wa := w.attempt(id)
 			wa.Released = true
