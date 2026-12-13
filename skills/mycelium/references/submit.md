@@ -213,4 +213,4 @@ dependents. Submit every stage you know about now. See
 [pieces](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#plain-command-pieces).
 
 After comparing outputs on a new machine kind (OS, architecture, platform),
-[record its production approval](../SKILL.md#1-run-every-job-on-every-machine-it-can) (MY-51).
+[record its production approval](../SKILL.md#1-make-the-job-portable) (MY-51).

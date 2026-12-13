@@ -102,7 +102,7 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 			fmt.Fprintf(&text, "\n%s  idle slot-hours %.2f defect / %.2f opportunity / %.2f legitimate\n",
 				m.ID, m.Idle.Defect, m.Idle.Opportunity, m.Idle.Legitimate)
 		} else {
-			fmt.Fprintf(&text, "\n%s  %.2f idle slot-hours lost to these gaps\n", m.ID, m.Idle.Opportunity)
+			fmt.Fprintf(&text, "\n%s  %.2f idle slot-hours these gaps kept you from\n", m.ID, m.Idle.Opportunity)
 		}
 		for _, state := range []string{contract.EnvironmentPending, contract.EnvironmentBuilding, contract.EnvironmentReady, contract.EnvironmentFailed} {
 			if n := m.Environments[state]; n > 0 {

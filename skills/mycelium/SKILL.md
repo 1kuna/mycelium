@@ -5,7 +5,7 @@ description: "Use for fleet compute. Make jobs portable, submit work, size GPU a
 
 # Mycelium
 
-You make each job able to run on every machine it truthfully can: a variant for every platform that gives acceptable results, a shardable split where the code allows one, its true peak memory, and checkpoints. Mycelium owns placement and timing: it picks the machine and cards and starts the job when room opens anywhere, so free memory and idle cards are its inputs, not your plan.
+You make each job able to run on every machine it truthfully can: a variant for every platform that gives acceptable results, a shardable split where the code allows one, its true peak memory, and checkpoints. Mycelium owns placement and timing: it chooses the machine, cards and start time for the fastest finish, so free memory and idle cards are its inputs, not your plan.
 
 ## 1. Make the job portable
 
@@ -20,7 +20,7 @@ From the project root, `myce run --entry NAME --notify TARGET` submits an existi
 Before submitting, find missing variants and wrong declarations:
 
 ```sh
-myce portability --entry NAME            # machines the entry cannot run on, and why
+myce portability --entry NAME            # declared targets and why each matching host admits or refuses
 myce spec check --resolve --entry NAME   # eligible targets and tools still to verify
 myce spec check --smoke --entry NAME .mycelium/adapter.yaml -- python -c 'import app'
 ```
@@ -66,7 +66,7 @@ Keep the job ID and submission key. After an unconfirmed submission, repeat the 
 
 ## 3. Widen coverage
 
-A machine that cannot take your job points to a gap in the job. Read the submit reply, `variant_advice` in status and wait, and `myce health --project PROJECT`, which lists your jobs each machine turned away by missing variant or restrictive pin. Add and test missing variants, relax unnecessary pins or correct the peak. Recheck with `--resolve` before submitting updated work. Lending, memory and disk actions in that output belong to the machine's operator.
+A machine that cannot take your job points to a gap in the job. Read the submit reply, `variant_advice` in status and wait, and `myce health --project PROJECT`. They name each machine that turned the job away, with the cause (`missing_variant` with the platforms to add, or a restrictive pin). Only a submitted job reports platforms it has no variant for. Add and test missing variants, relax unnecessary pins or correct the peak. Recheck with `--resolve` before submitting updated work. Lending, memory and disk actions in that output belong to the machine's operator.
 
 ## 4. Declare GPU and memory needs
 
