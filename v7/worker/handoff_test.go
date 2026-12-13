@@ -1315,7 +1315,88 @@ func TestReplicatedStagedStart(t *testing.T) {
 	})
 }
 
+type cachedStager struct {
+	contract.Stager
+	keys []string
+}
+
+func (s cachedStager) Cached() []string { return s.keys }
+
 func TestReplicatedBulkyEvidence(t *testing.T) {
+	t.Run("changing build clock", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h, api := replicatedWorker(t)
+			keys := make([]string, 1024)
+			for i := range keys {
+				keys[i] = fmt.Sprintf("files/%064x", i)
+			}
+			h.w.cfg.Stager = cachedStager{h.w.cfg.Stager, keys}
+			ctx, cancel := context.WithCancelCause(h.ctx)
+			defer cancel(nil)
+			began := h.clock.Now()
+			h.w.preparation = &preparation{key: "build", id: "active", started: began, ctx: ctx, cancel: cancel, running: true}
+			var uploads int
+			h.w.cfg.PublishEvidence = func(_ context.Context, data []byte) (contract.WorkerVersion, error) {
+				uploads++
+				return contract.VersionOf(data), nil
+			}
+			var complete int
+			for i := range 12 {
+				h.api.push(contract.CheckinReply{Needed: map[string]string{"build": "production"}})
+				h.clock.Advance(time.Second)
+				h.cycle()
+				synctest.Wait()
+				c := api.last()
+				if c.Incomplete {
+					continue
+				}
+				if c.Evidence == nil || !c.LedgerComplete || c.Round != uint64(i+1) {
+					t.Fatal("incomplete custody binding")
+				}
+				if err := c.AttachEvidence(h.w.rounds.evidence); err != nil {
+					t.Fatal(err)
+				}
+				elapsed := c.Environments["build"].BuildElapsed
+				if len(c.Cached) != len(keys) || elapsed == nil || *elapsed != h.clock.Now().Sub(began) {
+					t.Fatal("heartbeat carried stale evidence")
+				}
+				complete++
+			}
+			if complete < 10 || uploads > 2 {
+				t.Fatalf("complete rounds=%d uploads=%d", complete, uploads)
+			}
+			t.Logf("%d complete rounds, %d uploads over 12 changing samples", complete, uploads)
+		})
+	})
+	t.Run("cleanup and application progress", func(t *testing.T) {
+		c := contract.Checkin{Machine: "worker", Session: "session", Ledger: "ledger"}
+		var version contract.WorkerVersion
+		for i := 1; i <= 2; i++ {
+			round := c
+			round.Environments = map[string]contract.EnvironmentPreparation{"a": {State: contract.EnvironmentBuilding, CleanupElapsed: time.Duration(i) * time.Second}}
+			round.Attempts = []contract.AttemptReport{{Ref: contract.AttemptRef{Job: "run", Attempt: 1}, ApplicationProgress: &contract.ProgressReport{Completed: float64(i), AgeSeconds: float64(3 - i)}}}
+			bulk := round.DetachEvidence()
+			raw, err := json.Marshal(bulk)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if i == 2 && version != contract.VersionOf(raw) {
+				t.Fatal("volatile progress invalidated the inventory")
+			}
+			version = contract.VersionOf(raw)
+			invalid := round
+			invalid.Progress = []contract.AttemptProgress{{Index: 1}}
+			if invalid.AttachEvidence(bulk) == nil {
+				t.Fatal("invalid progress index")
+			}
+			if err := round.AttachEvidence(bulk); err != nil {
+				t.Fatal(err)
+			}
+			if round.Environments["a"].CleanupElapsed != time.Duration(i)*time.Second || round.Attempts[0].ApplicationProgress.Completed != float64(i) {
+				t.Fatal("lost fresh readings")
+			}
+		}
+	})
 	synctest.Test(t, func(t *testing.T) {
 		h, api := replicatedWorker(t)
 		h.w.inventory.ToolsAsked = []string{strings.Repeat("tool", 20000)}

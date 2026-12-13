@@ -3064,14 +3064,19 @@ func TestCommandDifferential(t *testing.T) {
 	}
 }
 
-func workerCommand(t *testing.T, e *executor, op command.Op, body any, term uint64, version uint16) (decisionReceipt, *paged.Root, error) {
-	t.Helper()
-	in, raw := captureAdmin(t, command.Request{Op: op}, body)
+func workerChoices(e *executor, term uint64, version uint16) command.Facts {
 	f := testChoices(e)
 	f.Term, f.Canonicalizer = term, version
 	f.Clock = t0.Add(time.Duration(f.Sequence) * time.Second).UnixNano()
 	f.Arrival = f.Clock - int64(5*time.Millisecond)
 	f.OpenedAt = t0.Add(time.Duration(term) * time.Millisecond).UnixNano()
+	return f
+}
+
+func workerCommand(t *testing.T, e *executor, op command.Op, body any, term uint64, version uint16) (decisionReceipt, *paged.Root, error) {
+	t.Helper()
+	in, raw := captureAdmin(t, command.Request{Op: op}, body)
+	f := workerChoices(e, term, version)
 	x, prior, err := e.begin(t.Context(), in, bytes.NewReader(raw), f, false)
 	if err != nil {
 		return decisionReceipt{}, nil, err
@@ -3192,6 +3197,177 @@ func TestCommandRoundUpgrade(t *testing.T) {
 }
 
 func TestCommandWorkerLifecycle(t *testing.T) {
+	for _, restricted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("idle peer restricted=%t", restricted), func(t *testing.T) {
+			e := newEnv(t)
+			e.q.cfg.Variants = environment.Variants
+			job := e.submit(spec("train"))
+			a := e.start("worker", "first")
+			if a.Job != job.ID {
+				t.Fatal("unexpected start")
+			}
+			for _, host := range []struct {
+				name string
+				ram  uint64
+			}{{"worker", 24}, {"idle", 96}} {
+				c := workerRound(1)
+				c.Machine = host.name
+				c.Inventory.RAMBytes = host.ram << 30
+				c.Sample.Pools[0].CapacityBytes = host.ram << 30
+				c.Sample.Pools[0].FreeBytes = host.ram << 30
+				if host.name == "worker" {
+					c.Attempts = []contract.AttemptReport{running(a)}
+				}
+				_, err := e.q.Checkin(t.Context(), c)
+				must(t, err)
+			}
+			if restricted {
+				doc := strings.Replace(DefaultPolicy, "projects: {}", "projects: {p: {allowed_machines: [worker]}}", 1)
+				_, err := e.q.SetPolicy(t.Context(), []byte(doc), 0)
+				must(t, err)
+			}
+			replica, _, _ := migrateCommands(t, e)
+			result := contract.AttemptResult{
+				Ref: a, Machine: "worker", Session: "first", StartedAt: &t0, Released: true, Outcome: contract.OutcomeJobFault,
+				Cause: &contract.Cause{Operation: "memory", Class: "job", Code: contract.CauseMemoryOverExpected, RAMAtReserve: true},
+				Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 25 << 30, Expected: 1 << 30, OverE: true, Clean: true}},
+			}
+			// Read the standalone transition before a background pass
+			// can give the queued job another grant.
+			e.q.mu.Lock()
+			err := e.q.local().complete(result, 0, nil, nil)
+			want := *e.q.lookup(job.ID)
+			e.q.mu.Unlock()
+			must(t, err)
+			if restricted && want.Diagnostic != "memory_exceeds_fleet" || !restricted && want.State != contract.StateQueued {
+				t.Fatalf("standalone outcome: %s %s", want.State, want.Diagnostic)
+			}
+			_, _, err = workerCommand(t, replica, command.Complete, result, 2, 1)
+			must(t, err)
+			must(t, replica.data.Read(t.Context(), func(v *paged.View) error {
+				j, err := loadJob(v, job.ID)
+				if err != nil {
+					return err
+				}
+				if j.State != want.State || j.Diagnostic != want.Diagnostic || j.Losses != want.Losses {
+					t.Fatalf("memory decision: got %s %s, standalone %s %s", j.State, j.Diagnostic, want.State, want.Diagnostic)
+				}
+				return nil
+			}))
+			checkPools(t, replica)
+		})
+	}
+	t.Run("displaced peer retains inventory", func(t *testing.T) {
+		e := newEnv(t)
+		e.q.cfg.Variants = environment.Variants
+		e.submit(spec("train"))
+		old := e.start("previous", "original")
+		e.clock.Advance(machineLossGrace)
+		c := workerRound(1)
+		c.ControlBytes = contract.ControlBytes
+		c.Sample.At = e.clock.Now()
+		_, err := e.q.Checkin(t.Context(), c)
+		must(t, err)
+		e.tick()
+		// Seed a displaced grant whose settlement must also fence the
+		// original machine. Its probes are larger than a read/write step.
+		tools := []string{strings.Repeat("x", contract.WorkerEvidenceLimit-1024)}
+		e.q.mu.Lock()
+		err = e.q.tx(func(w *txn) error {
+			a := w.attempt(store.AttemptID(old))
+			if a.ExpiredAt == nil || a.EndedAt != nil {
+				return errors.New("expected unsettled expiry")
+			}
+			a.Stop = &store.StopOrder{Cause: contract.StopMemory, At: w.now}
+			w.machine("previous").Inventory.ToolsAsked = tools
+			return nil
+		})
+		e.q.mu.Unlock()
+		must(t, err)
+		r, _, _ := migrateCommands(t, e)
+		ad := checkinCommand(t, r, c, 2, 1)
+		if len(ad.Offers) != 1 {
+			t.Fatalf("missing replacement: %+v", ad)
+		}
+		c.Round++
+		c.Staged = ad.Offers
+		if find(checkinCommand(t, r, c, 2, 1), contract.ActStart) == nil {
+			t.Fatal("missing replacement start")
+		}
+		must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+			var prior store.Machine
+			ok, err := readWorkerRow(v, store.Machines, "previous", &prior)
+			if err != nil || !ok || !prior.MemoryStopAt.Equal(c.Sample.At) || !slices.Equal(prior.Inventory.ToolsAsked, tools) {
+				t.Fatalf("peer inventory or fence lost: %v %v", prior.MemoryStopAt, err)
+			}
+			return nil
+		}))
+		checkPools(t, r)
+	})
+	t.Run("large extension and retained private result", func(t *testing.T) {
+		e := newEnv(t)
+		e.q.cfg.Register, e.q.cfg.Variants = environment.Register, environment.Variants
+		ext := contract.Extension{Files: map[string][]byte{
+			"extension.yaml": []byte("name: wide\nversion: '1'\npurpose: test\nplatforms: [cpu]\nrun: [wide]\n"),
+			"wide":           bytes.Repeat([]byte("x"), 75000),
+		}}
+		_, err := e.q.AddExtension(t.Context(), ext)
+		must(t, err)
+		s := spec()
+		s.Extension, s.WorkerData = "wide", contract.WorkerDataEphemeral
+		job := e.submit(s)
+		a := e.start("worker", "first")
+		if a.Job != job.ID {
+			t.Fatal("expected extension job")
+		}
+		replica, journal, _ := migrateCommands(t, e)
+		c := workerRound(1)
+		c.Attempts = []contract.AttemptReport{running(a)}
+		checkinCommand(t, replica, c, 2, 1)
+		kept := contract.FileManifest{}
+		for i := range 700 {
+			file := ref(i + 1)
+			e.blobs.add(file)
+			kept[fmt.Sprintf("evidence/%04d", i)] = file
+		}
+		result := contract.AttemptResult{Ref: a, Machine: c.Machine, Session: c.Session, Released: true, Outcome: contract.OutcomeJobFault, Kept: kept}
+		_, _, err = workerCommand(t, replica, command.Complete, result, 2, 1)
+		must(t, err)
+		must(t, journal.Close())
+		must(t, e.q.Complete(t.Context(), result))
+		migrated, _, _ := migrateCommands(t, e)
+		proof := &contract.DeletionReceipt{Machine: c.Machine, At: t0, Removed: []string{"attempt_tree", "custody_payload"}, Verified: true}
+		c.Attempts = []contract.AttemptReport{{Ref: a, Phase: contract.PhaseReleased, PrivateData: true, Deletion: proof}}
+		for _, r := range []*executor{migrated, replica} {
+			for round := uint64(2); round <= 3; round++ {
+				c.Round = round
+				ack := checkinCommand(t, r, c, 2, 1)
+				if !slices.Equal(ack.DeletionAcks, []contract.AttemptRef{a}) {
+					t.Fatalf("missing deletion ack: %+v", ack)
+				}
+			}
+			must(t, r.data.Read(t.Context(), func(v *paged.View) error {
+				var raw bytes.Buffer
+				ok, err := store.PagedGet(v, store.Attempts, store.AttemptID(a), &raw)
+				if err != nil || !ok {
+					return errors.Join(err, paged.ErrMissing)
+				}
+				data, err := loadAttempt(v, raw.Bytes())
+				if err != nil {
+					return err
+				}
+				var got store.Attempt
+				if err := json.Unmarshal(data, &got); err != nil {
+					return err
+				}
+				if !maps.Equal(got.Kept, kept) || !reflect.DeepEqual(got.Deletion, proof) {
+					t.Fatalf("deletion lost result: files=%d receipt=%v", len(got.Kept), got.Deletion)
+				}
+				return nil
+			}))
+			checkPools(t, r)
+		}
+	})
 	t.Run("finish across seed and command", func(t *testing.T) {
 		e := newEnv(t)
 		s := spec("split")
@@ -3322,6 +3498,15 @@ func TestCommandWorkerLifecycle(t *testing.T) {
 	must(t, snapshot.Close())
 	old := c.Session
 	c.PreviousSession, c.Session, c.Round = old, "next", 1
+	pending := c
+	pending.Attempts, pending.Staged = nil, nil
+	pending.Incomplete, pending.LedgerComplete, pending.Sample.MemoryStale = true, false, true
+	checkinCommand(t, replica, pending, 3, 1)
+	held := replica.data.Current()
+	if err := upload(old, 3, []byte("b"), 1); !errors.Is(err, contract.ErrStale) || replica.data.Current() != held {
+		t.Fatalf("retired session appended before complete rebind: %v", err)
+	}
+	c.Round++
 	checkinCommand(t, replica, c, 3, 1)
 	before := replica.data.Current()
 	if err := upload(old, 3, []byte("b"), 1); !errors.Is(err, contract.ErrStale) {
@@ -3553,7 +3738,143 @@ func TestCommandStagedLaunch(t *testing.T) {
 	checkPools(t, replica)
 }
 
+// With a full previous sample and full current upload, interrupt a
+// follower after the decision but before its inventory write. Reopen from
+// the same descriptor and compare the complete seal and acknowledgement.
+func replayWorkerEvidence(t *testing.T, e *executor, c contract.Checkin, bulk contract.WorkerEvidence) {
+	t.Helper()
+	ctx := t.Context()
+	dir, saved := t.TempDir(), t.TempDir()
+	base, err := e.data.Save(ctx, saved)
+	must(t, err)
+	snapshot, err := os.Open(filepath.Join(saved, "snapshot.bin"))
+	must(t, err)
+	r := testExecutor(t, dir, false)
+	must(t, r.data.Install(ctx, snapshot))
+	must(t, snapshot.Close())
+	c.Round++
+	c.Sample.Sequence, c.Retry, c.Version = c.Round, false, "updated"
+	elapsed := 5 * time.Second
+	c.BuildTimes = []contract.BuildTime{{Index: 0, Build: &elapsed}}
+	in, wire := captureAdmin(t, command.Request{Op: command.Checkin}, c)
+	run, _, err := e.begin(ctx, in, bytes.NewReader(wire), workerChoices(e, 2, 1), false)
+	must(t, err)
+	facts := finishCommand(t, run)
+	checkDecision(t, in, wire, facts)
+	must(t, run.publish(ctx, in, facts))
+	interrupted := false
+	program := r.versions[1]
+	program.apply = func(a *adminCommand, v *paged.View, tx *store.PagedTx, cur *paged.Cursor, f command.Facts) (bool, error) {
+		done, err := a.apply(v, tx, cur, f)
+		interrupted = cur.Phase == custodyWrite
+		return done, err
+	}
+	r.versions[1] = program
+	replay, _, err := r.begin(ctx, in, bytes.NewReader(wire), facts, true)
+	must(t, err)
+	for !interrupted {
+		_, done, err := replay.step(ctx)
+		must(t, err)
+		if done || r.data.Current() != base {
+			t.Fatal("exposed a partial inventory")
+		}
+	}
+	replay.request.close()
+	checkPools(t, r)
+	must(t, r.data.Close())
+	r = testExecutor(t, dir, true)
+	replay, _, err = r.begin(ctx, in, bytes.NewReader(wire), facts, true)
+	must(t, err)
+	must(t, replay.publish(ctx, in, finishCommand(t, replay)))
+	if replay.seal != run.seal || !reflect.DeepEqual(replay.receipt, run.receipt) {
+		t.Fatal("restarted inventory diverged")
+	}
+	must(t, r.data.Read(ctx, func(v *paged.View) error {
+		var m store.Machine
+		ok, err := readWorkerRow(v, store.Machines, c.Machine, &m)
+		if err != nil || !ok || m.Version != c.Version || !reflect.DeepEqual(&m.Inventory, bulk.Inventory) {
+			t.Fatalf("lost registered inventory: %v", err)
+		}
+		var row placementSample
+		if err := readWorkerJSON(v, workerKey(workerSample, c.Machine), &row); err != nil {
+			return err
+		}
+		if err := attachEvidence(v, &row.Report); err != nil {
+			return err
+		}
+		build := row.Report.Environments["active"].BuildElapsed
+		if build == nil || *build != elapsed || row.Report.Round != c.Round || !slices.Equal(row.Report.Cached, bulk.Cached) {
+			t.Fatal("lost latest sample or cache version")
+		}
+		return nil
+	}))
+	c.Retry = true
+	if !checkinCommand(t, r, c, 3, 2).Binding.Replayed {
+		t.Fatal("lost committed receipt")
+	}
+	elapsed++
+	if _, _, err := workerCommand(t, r, command.Checkin, c, 3, 2); !errors.Is(err, command.ErrConflict) || r.data.Current() != run.seal.Root {
+		t.Fatalf("changed measurement accepted after restart: %v", err)
+	}
+	t.Logf("full evidence replayed across restart at the inventory write, %d steps", facts.Steps)
+	checkPools(t, r)
+}
+
 func TestCommandWorkerEvidence(t *testing.T) {
+	for _, field := range []string{"cache", "inventory"} {
+		t.Run("maximum "+field, func(t *testing.T) {
+			e := testExecutor(t, t.TempDir(), false)
+			commandBase(t, e)
+			c := workerRound(1)
+			c.ControlBytes = contract.ControlBytes
+			c.Environments = map[string]contract.EnvironmentPreparation{"active": {State: contract.EnvironmentBuilding}}
+			bulk := c.DetachEvidence()
+			for i, size := range []int{1985704, contract.WorkerEvidenceLimit} {
+				if field == "cache" {
+					bulk.Cached = []string{""}
+				} else {
+					bulk.Inventory.ToolsAsked = []string{""}
+				}
+				raw, err := json.Marshal(bulk)
+				must(t, err)
+				padding := strings.Repeat("v", size-len(raw))
+				if field == "cache" {
+					bulk.Cached[0] = padding
+				} else {
+					bulk.Inventory.ToolsAsked[0] = padding
+				}
+				raw, err = json.Marshal(bulk)
+				must(t, err)
+				if len(raw) != size {
+					t.Fatal("wrong input length")
+				}
+				version := contract.VersionOf(raw)
+				_, _, err = workerCommand(t, e, command.WorkerInventory, bulk, 2, 1)
+				must(t, err)
+				c.Evidence = &version
+				for n := range 2 {
+					c.Round = uint64(1 + i*2 + n)
+					c.Sample.Sequence = c.Round
+					c.Retry = false
+					r := checkinCommand(t, e, c, 2, 1)
+					if r.Binding.Replayed || !r.CustodyProofs {
+						t.Fatal("fresh round was not reconciled")
+					}
+					before := e.data.Current()
+					c.Retry = true
+					again := checkinCommand(t, e, c, 2, 1)
+					if !again.Binding.Replayed || e.data.Current() != before {
+						t.Fatal("retry changed state")
+					}
+				}
+				heartbeat, err := json.Marshal(c)
+				must(t, err)
+				t.Logf("published %d bytes, checked in twice and retried each with %d bytes", len(raw), len(heartbeat))
+			}
+			replayWorkerEvidence(t, e, c, bulk)
+			checkPools(t, e)
+		})
+	}
 	e := newEnv(t)
 	e.q.cfg.Variants = environment.Variants
 	c := workerRound(1)

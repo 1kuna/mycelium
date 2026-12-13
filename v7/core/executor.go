@@ -118,13 +118,12 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 			return nil, nil, err
 		}
 		key = workerKey(workerReceipt, string(id))
-		err = e.data.Read(ctx, func(v *paged.View) error {
-			if v.Root() != base {
-				return paged.ErrBase
-			}
-			var err error
-			prior, err = workerPrior(v, key, id, round)
-			return err
+		err = e.data.Ingress(func() error {
+			return e.data.InputStep(ctx, base, func(v *paged.View) error {
+				var err error
+				prior, err = workerPrior(v, key, id, round)
+				return err
+			})
 		})
 		if err != nil {
 			return nil, nil, err
@@ -187,6 +186,12 @@ func (e *executor) begin(ctx context.Context, in command.Input, src io.Reader, f
 	}
 	if replay && f.Semantic != a.semantic {
 		return nil, nil, command.ErrIntegrity
+	}
+	if a.workerCommand() {
+		err := e.data.Ingress(func() error { return a.bindCustody(ctx, e.data, base) })
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	f.Semantic = a.semantic
 	choices := f

@@ -65,6 +65,7 @@ type adminCommand struct {
 	files                []contract.FileRef
 	outputs, kept        []string
 	event                command.Event
+	custodyBase          *custodyBase
 }
 
 func streamedBody(op command.Op) bool {
@@ -159,6 +160,9 @@ func decodeAdminV1(ctx context.Context, in command.Input, raw []byte, spool *io.
 		var report contract.Checkin
 		if err := json.Unmarshal(body, &report); err != nil {
 			return nil, err
+		}
+		if report.Evidence == nil && (len(report.BuildTimes) != 0 || len(report.Progress) != 0) {
+			return nil, command.ErrFormat
 		}
 		if report.Incomplete && (report.Evidence != nil || report.LedgerComplete || !report.Sample.MemoryStale) {
 			return nil, command.ErrFormat

@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
 	"time"
 )
 
@@ -34,10 +36,12 @@ const (
 
 // Checkin is POST /api/workers/checkin, sent every Period and on any change.
 type Checkin struct {
-	Evidence     *WorkerVersion  `json:"evidence,omitempty"`
-	Incomplete   bool            `json:"incomplete,omitempty"`
-	ControlBytes int             `json:"control_bytes,omitempty"`
-	Staged       []LaunchVersion `json:"staged,omitempty"`
+	BuildTimes   []BuildTime       `json:"build_times,omitempty"`
+	Progress     []AttemptProgress `json:"progress,omitempty"`
+	Evidence     *WorkerVersion    `json:"evidence,omitempty"`
+	Incomplete   bool              `json:"incomplete,omitempty"`
+	ControlBytes int               `json:"control_bytes,omitempty"`
+	Staged       []LaunchVersion   `json:"staged,omitempty"`
 	// Frozen holds the original round across a worker upgrade. Transport adds
 	// the retry flag without interpreting any of the inventory fields again.
 	Frozen          json.RawMessage `json:"-"`
@@ -112,11 +116,41 @@ type WorkerEvidence struct {
 	BuildStaging   map[string]uint64                 `json:"build_staging"`
 }
 
+// BuildTime indexes the lexically ordered environment keys of the
+// referenced upload. AttemptProgress indexes its ordered attempt list.
+// Heartbeat measurements must neither invalidate that upload nor be
+// reused by a different round.
+type BuildTime struct {
+	Index   int            `json:"index"`
+	Build   *time.Duration `json:"build,omitempty"`
+	Cleanup time.Duration  `json:"cleanup,omitempty"`
+}
+
+type AttemptProgress struct {
+	Index  int            `json:"index"`
+	Report ProgressReport `json:"report"`
+}
+
 // DetachEvidence leaves all current resource readings on the heartbeat.
 func (c *Checkin) DetachEvidence() WorkerEvidence {
 	bulk := WorkerEvidence{Machine: c.Machine, Session: c.Session, Ledger: c.Ledger,
-		Inventory: c.Inventory, Ready: c.Ready, Cached: c.Cached, Attempts: c.Attempts,
-		LegacyReleases: c.LegacyReleases, Environments: c.Environments, PreparationLog: c.PreparationLog, BuildStaging: c.BuildStaging}
+		Inventory: c.Inventory, Ready: c.Ready, Cached: c.Cached, Attempts: slices.Clone(c.Attempts),
+		LegacyReleases: c.LegacyReleases, Environments: maps.Clone(c.Environments),
+		PreparationLog: c.PreparationLog, BuildStaging: c.BuildStaging}
+	for i, key := range slices.Sorted(maps.Keys(bulk.Environments)) {
+		env := bulk.Environments[key]
+		if env.BuildElapsed != nil || env.CleanupElapsed != 0 {
+			c.BuildTimes = append(c.BuildTimes, BuildTime{i, env.BuildElapsed, env.CleanupElapsed})
+			env.BuildElapsed, env.CleanupElapsed = nil, 0
+			bulk.Environments[key] = env
+		}
+	}
+	for i, r := range bulk.Attempts {
+		if r.ApplicationProgress != nil {
+			c.Progress = append(c.Progress, AttemptProgress{i, *r.ApplicationProgress})
+			bulk.Attempts[i].ApplicationProgress = nil
+		}
+	}
 	c.Inventory, c.Ready, c.Cached, c.Attempts, c.LegacyReleases = nil, nil, nil, nil, nil
 	c.Environments, c.PreparationLog, c.BuildStaging = nil, nil, nil
 	return bulk
@@ -127,6 +161,36 @@ func (c *Checkin) AttachEvidence(b WorkerEvidence) error {
 		c.Cached != nil || c.Attempts != nil || c.LegacyReleases != nil || c.Environments != nil || c.PreparationLog != nil || c.BuildStaging != nil {
 		return errors.New("worker: conflicting evidence")
 	}
+	if len(c.BuildTimes) != 0 {
+		b.Environments = maps.Clone(b.Environments)
+		keys := slices.Sorted(maps.Keys(b.Environments))
+		last := -1
+		for _, entry := range c.BuildTimes {
+			if entry.Index <= last || entry.Index >= len(keys) {
+				return errors.New("worker: invalid build time index")
+			}
+			last = entry.Index
+			key := keys[last]
+			env := b.Environments[key]
+			if env.BuildElapsed != nil || env.CleanupElapsed != 0 {
+				return errors.New("worker: conflicting build times")
+			}
+			env.BuildElapsed, env.CleanupElapsed = entry.Build, entry.Cleanup
+			b.Environments[key] = env
+		}
+	}
+	if len(c.Progress) != 0 {
+		b.Attempts = slices.Clone(b.Attempts)
+		last := -1
+		for _, entry := range c.Progress {
+			if entry.Index <= last || entry.Index >= len(b.Attempts) || b.Attempts[entry.Index].ApplicationProgress != nil {
+				return errors.New("worker: invalid progress index")
+			}
+			last = entry.Index
+			b.Attempts[last].ApplicationProgress = &entry.Report
+		}
+	}
+	c.BuildTimes, c.Progress = nil, nil
 	c.Inventory, c.Ready, c.Cached, c.Attempts, c.LegacyReleases = b.Inventory, b.Ready, b.Cached, b.Attempts, b.LegacyReleases
 	c.Environments, c.PreparationLog, c.BuildStaging = b.Environments, b.PreparationLog, b.BuildStaging
 	return nil

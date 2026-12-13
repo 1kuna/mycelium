@@ -224,6 +224,7 @@ func (w *worker) freezeInventory(c *contract.Checkin) ([]byte, error) {
 		rounds.evidence = bulk
 	} else {
 		c.Incomplete, c.LedgerComplete, c.Sample.MemoryStale = true, false, true
+		c.BuildTimes, c.Progress = nil, nil
 		c.Staged = nil
 		if rounds.publishing == nil {
 			done := make(chan contract.WorkerVersion, 1)

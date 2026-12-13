@@ -221,6 +221,44 @@ func (s *Store) startStep(tx *sql.Tx, b Binding) (checkpoint, error) {
 	return c, err
 }
 
+func newStep(tx *sql.Tx) *stepTx {
+	return &stepTx{Tx: tx, pages: StepPages, operations: 512}
+}
+
+func (s *Store) recordStep(work *stepTx) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if work.reads+work.writes > s.stats.StepReads+s.stats.StepWrites {
+		s.stats.StepReads, s.stats.StepWrites = work.reads, work.writes
+	}
+}
+
+// InputStep materializes a bounded input of a command against its exact
+// base. Like the command spool, these inputs are reconstructed on restart.
+// A read-only step shares the writer's page and statement limits and never
+// carries a database cursor across an admission boundary.
+func (s *Store) InputStep(ctx context.Context, base Root, fn func(*View) error) error {
+	return s.pinned(ctx, func(v *View) error {
+		if v.Root() != base {
+			return ErrBase
+		}
+		tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		v.step = newStep(tx)
+		defer s.recordStep(v.step)
+		if err := fn(v); err != nil {
+			return err
+		}
+		if v.step.operations < 0 {
+			return ErrBusy
+		}
+		return nil
+	})
+}
+
 // Step persists exactly one continuation with all its edits. A nonzero
 // expected count is a hard replay deadline. Neither a completed step nor
 // a sealed result changes the root visible to readers.
@@ -262,14 +300,9 @@ func (s *Store) Step(ctx context.Context, b Binding, expected uint64, run func(*
 	if expected != 0 && c.Seal.Steps >= expected {
 		return Seal{}, false, ErrCorrupt
 	}
-	work := &stepTx{Tx: tx, pages: StepPages, operations: 512, effects: c.Seal.Effects}
-	defer func() {
-		s.mu.Lock()
-		if work.reads+work.writes > s.stats.StepReads+s.stats.StepWrites {
-			s.stats.StepReads, s.stats.StepWrites = work.reads, work.writes
-		}
-		s.mu.Unlock()
-	}()
+	work := newStep(tx)
+	work.effects = c.Seal.Effects
+	defer s.recordStep(work)
 	switch c.Phase {
 	case copyIndex:
 		err = c.clone(tx)
