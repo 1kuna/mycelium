@@ -666,14 +666,94 @@ flag incomplete evidence and withhold starts until ready. A fresh round
 names committed versions and supplies the current sample and complete
 attempt inventory by reference plus bounded changes. Only this transaction
 can reconcile them. An incomplete inventory cannot prove omission.
-Fetch bulky cache policy, tool lists, recipes and receipt details by
-version outside the heartbeat.
+Fetch [cache demand](#page-cache-demand-independently-of-custody),
+tool lists, recipes and receipt details by version outside the heartbeat.
 Retain holds and release records until complete matching evidence arrives.
 Use bounded handles for long identities and reserve space for the full
 fresh sample, custody changes and control actions. Qualify each supported
 inventory and maximum active set against both byte and time limits,
 including preparation, commit, publication and local journal access.
 Require these capabilities before granting work.
+
+### Page cache demand independently of custody
+
+Seven submissions of 4,096 distinct files already produce 28,672 keys
+and over 2 MiB of JSON. Standalone delivers the whole map. In shared
+mode give demand its own paged read. Keep it out of worker evidence,
+reply details and the custody image, even for a single key.
+
+**Source.** Maintain an immutable index of retention inputs alongside
+the queue. Seed it from the same rows as standalone recovery. Publish
+changes atomically with each affecting write, including reconciliation
+in a check-in. Reference immutable manifests and compiled variants by
+their logical keys. Group identical shared ranges with live contributor
+counts per class. Keep piece and dependency overlays by reference. During
+reduction subtract overrides by name and class so a replaced file
+counts only for pieces still using it. Custody updates handles and
+counts without walking manifests or other jobs. Heartbeats and
+unrelated writes leave the demand version stable.
+
+**Semantics.** Share the [standalone rules](../v7/core/plan.go) for two
+columns per nonempty cache key, ordered by key bytes.
+
+* Live demand covers queued, running and stopping jobs across all
+  machines. Apply piece and resolved dependency overrides before deriving
+  file, shared input and model keys. Include environment and image keys
+  for every variant and sidecar. Exclude private checkpoint data. Keep
+  the strongest class (production, interactive, deadline, then experiment).
+* Worker `Needed` starts with live demand. For every latest registration,
+  live job's extension digest and digest whose last production attempt
+  ended **strictly after** decision time minus seven days, protect every
+  variant's registered environment key and its
+  `RegisteredImageProtection` key as production, even without a grant.
+  Removing one contributor exposes the strongest remaining claim.
+
+**Version and resume.** Name the result by cluster, rules version,
+logical source root and the last expiry reached in an ordered index of
+production end times plus seven days. Use the committed decision clock
+and an indexed predecessor lookup, including equality. Bind the next
+expiry as a freshness deadline. This handles many simultaneous expiries
+without a sweep in the writer. Commit the fixed-size post-decision
+version in the round receipt. Page availability never affects replay.
+
+Build the derived index outside the writer from that pinned source.
+Use the [private step budget](#resume-a-private-transaction) and persist
+the binding, source and output cursors, partial reductions and digest
+together. Fold each shared range once, merging contributions on disk.
+Seal only complete ordered output. Resume verified progress after a
+crash or rebuild from the matching source. Reuse unchanged ranges across
+versions, bound pins and scratch space and reclaim unused generations.
+Keep bulk I/O and network outside `q.mu`. Recheck the binding before
+publication.
+
+**Delivery.** A fresh check-in advertises the target version. The worker
+keeps checking in while fetching it over the throttled bulk connection.
+Use [current reads](#current-reads) by version and ordinal. Return pending
+until sealed, stale on replacement. Bind a manifest of page count, byte
+length and ordered content digest to the version, including an explicit
+empty result. Stream only the worker column. Verify each framed
+page (at most 64 KiB, including ordinal and checksum) before durably
+advancing the cursor in a private disk index. Resume only against the
+same manifest. Check ordering, uniqueness, lengths and final digest
+before atomically installing the index. Use bounded lookups throughout,
+including preparation and staging.
+
+Echo the verified version and digest in the next fresh inventory under
+the normal round fence. The receipt binds that inventory to the current
+post-decision version. Require a fresh match before eviction. A replayed
+receipt cannot enable it. Invalidate on mismatch, incomplete or corrupt
+data, restart, loss of fresh contact, authority change or expiry.
+While uncertain protect all
+cache entries and defer work requiring reclamation. Continue custody,
+stops and releases.
+
+Fence a sweep against writes since check-in. Select a bounded batch,
+then confirm its version and digest with a current leader read. This
+is the eviction decision point. Reject an expired or changed version,
+including a newer registration. Serialize local invalidation with removal and
+recheck exact key, [protection key](../v7/files/sweeper.go) and local
+holds before each deletion. Preserve the standalone no-retained-data
+policy on a confirmed round.
 
 ### Fence every check-in round
 
@@ -1145,7 +1225,28 @@ fixtures. Never mix row batches and commands in one Raft history.
    interrupt the fetch and lose the first authorization. Require fresh
    check-ins, bounded memory and one launch. Race cancel, rebind, stale
    sample, changed checkpoint and lost cache against authorization.
+   Include the [demand projection](#page-cache-demand-independently-of-custody)
+   from seed and native writes through worker eviction. Generate identical
+   histories on standalone and replicas. Compare every key and class
+   with `neededKeys(true)` and both sweeper lookups at the same clock
+   after each transition once confirmed. Cover
+   1–256 pieces, 0–4,096 files, shared manifests with overrides, repeated
+   keys across classes, 7 × 4,096 distinct files and growing submissions.
+   Mix dependencies, sidecars, pause, stop, completion, replacement
+   registrations without grants and production use just before, at and
+   after expiry. Size migration fixtures for expanded source rows,
+   indexes and snapshots. Require the 128- and 256-piece seeds to pass.
+   Interrupt build and fetch at page boundaries, corrupt or reorder
+   pages, restart, elect, compact and race a sweep with a new version.
+   Prove protection until reconfirmed and eventual eviction after catch-up.
+   Hold inventory fixed and measure custody touches, bytes, memory and
+   heartbeat latency as demand grows. Enforce the existing limits while
+   transfers stall. Keep replication test-only.
 7. **Planning.** Replay #3195 plans across snapshots and term changes.
+   Use the live column for planning and prewarm priority. Derive it for
+   the exact planning base and clock with resumable steps independent
+   of worker downloads. Compare with standalone `neededKeys(false)` and
+   prove registration-only protection cannot change placement or preemption.
    Vary active jobs, devices, capacity spells and observations for the
    same empty trigger. Require identical grants, stops, waits and sample
    fences per base, including atomic admission of a replica set.
