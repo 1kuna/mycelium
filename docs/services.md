@@ -46,6 +46,60 @@ each opening. A checkpoint or stop already ordered protects the opening
 through its release deadline. While preparing a required image, each copy
 can hold a distinct opening on its selected worker.
 
+## Shared agent chat
+
+On fleets offering the shared agent gateway, the operator provides an HTTPS
+origin, its trusted certificate and a caller bearer. Set the OpenAI base URL
+to the origin plus `/v1` and the API key to the caller bearer. Every
+authorized client uses the same model name and pool; the operator handles
+deployment and sizing.
+
+Send an authenticated `POST /v1/chat/completions` with a body like this:
+
+```json
+{
+  "model": "qwen4-35b-a3b",
+  "messages": [{"role": "user", "content": "What is 23 times 17?"}],
+  "reasoning_effort": "high",
+  "max_tokens": 1024
+}
+```
+
+The interactive pool serves Qwen4-35B-A3B with DFlash 2.
+
+- **Context:** each request has 256K usable context (262,144 tokens). Keep
+  the rendered prompt, reasoning and output within 272,000 tokens total.
+- **Time:** allow 1,800 seconds for a long request.
+- **Reasoning:** set `reasoning_effort` to `none` to disable reasoning, or
+  to `low`, `high` or `xhigh`.
+
+### Readiness
+
+Authenticate `GET /v1/deployments?resident_only=1` and select the row whose
+`model` matches the requested alias. The model is ready when `context`
+covers the request and both `replicas` and `slots` are positive. `replicas`
+counts ready copies and `slots` their total concurrent capacity; busy slots
+can queue requests. `requested_replicas` also includes copies still waiting
+for resources. `GET /v1/models` can list a model with zero ready copies, so
+check readiness here.
+
+### Resident-only turns
+
+For a turn that must stay on the current allocation, read a fresh, nonempty
+`resident_allocation` from that row and send it unchanged in the
+`X-Mycelium-Resident-Only` header. The gateway pins the turn to one ready
+relay. A change in pool membership or relay connections invalidates the pin.
+
+### Errors
+
+- HTTP 400: the template rejects `reasoning_effort` `medium`.
+- HTTP 404 `unknown_model`: the requested chat model is unknown.
+- HTTP 409 `resident_unavailable`: the allocation changed or has no ready
+  relay. Repeat the readiness check before trying again, and keep the header
+  on resident-only retries.
+- HTTP 503: no ready replica could complete the turn. Back off and check
+  readiness again. Production can temporarily reduce ready capacity.
+
 ## Chat gateway
 
 Run one project process per served model on a machine reachable by clients
