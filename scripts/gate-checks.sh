@@ -48,7 +48,12 @@ release_tests() {
   go test -json -count=1 -p=1 -vet=off "$@"
 }
 release_linux_tests() {
-  release_tests "$1" | python3 scripts/gate-test-output.py "$1" --linux-files "$2"
+  # The signer already ran the common tests, including bulk load checks.
+  # Run only the tests from the additional files selected for Linux.
+  local files names
+  IFS=, read -r -a files <<< "$2"
+  names=$(go run scripts/gate-test-names.go "$1" "${files[@]}" | paste -sd '|' -) || return 1
+  release_tests -run "^($names)$" "$1" | python3 scripts/gate-test-output.py "$1" --linux-files "$2"
 }
 if [[ $mode == release ]]; then
   go vet ./...
