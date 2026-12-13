@@ -54,6 +54,12 @@ a folder too large for the store (`limit_exceeded`).
 
 ### Folder and glob outputs
 
+The worker stages inputs into the [work folder](jobs.md#what-a-job-sees) and
+lists their names in `.myce-inputs.json` there. Folder and glob outputs skip
+those inputs and every name starting `.myce-`, which outputs cannot use. A
+folder holding only staged inputs therefore fails as `empty_folder`. To
+return an input, name it as a single-file output.
+
 `after` stages, `output_destination` and extension jobs still name individual
 files. Results always list individual files.
 
@@ -61,15 +67,18 @@ files. Results always list individual files.
 
 ```yaml
 advanced:
-  keep_on_failure: [logs/, {path: junit.xml, format: pytest-junit}]
+  keep_on_failure: [run.log, {path: junit.xml, format: pytest-junit}]
 ```
 
-A failed attempt publishes these as `kept/NAME` in its diagnostics; fetch them
+Each path is one regular file in the work folder; a folder, symlink or missing
+file is skipped. A failed attempt publishes these as `kept/NAME`; fetch them
 with `myce result JOB_ID --attempt N --out DIR`. The job stays failed.
-`format` is optional: `pytest-junit` or `vitest-junit`. A formatted report's
-failed tests are also listed in the attempt's `summary.json`. This replaces
-the removed `diagnostics.reports` field, which now gets the generic
-unknown-field error.
+`format` is optional and recorded with the file.
+
+r6.77's `advanced.diagnostics` fails adapter validation (`adapter_invalid`).
+Move each `diagnostics.reports` entry into `advanced.keep_on_failure`
+unchanged. A wire spec's top-level `diagnostics.reports` is still accepted and
+folded into `keep_on_failure` at submit.
 
 ## Outputs come back through the queue
 

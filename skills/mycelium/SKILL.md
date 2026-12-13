@@ -31,6 +31,8 @@ Smoke runs a plain entry offline with its frozen lock. For cached dependencies, 
 
 In a fresh project, create the adapter with `myce init --entry report --output report.json -- python scripts/report.py`. By default it runs committed `HEAD`. Commit the source and lock, ignore `.mycelium/receipts/` and the results directory, and write declared outputs inside the job folder. Test locally with `myce dev -- sh`.
 
+Porting an r6.77 job: move `advanced.diagnostics` reports into `advanced.keep_on_failure` ([kept files](references/results.md#keep-files-on-failure)), and read scratch from `MYCE_SCRATCH_DIR`, not `.scratch` in the work folder ([attempt folder](references/execution.md#attempt-folder)). Folder and glob outputs skip the staged inputs listed in `.myce-inputs.json`. Status reads `release_confirmed` where it read `execution_release` and has no `storage_attempts` ([reply fields](references/waiting.md#job-reply-fields)).
+
 Rehearse storage with `myce dev --workers 3 --storage three -- sh`. Use `single` with one worker or `nas` or `part-time` with five. Domains are simulated on temporary local disk. **One copy · no failover** means losing that base loses access to the files.
 
 Changes for `no-retained-data` workers

@@ -128,10 +128,17 @@ advanced:
 
 ### What a job sees
 
-The command runs in a private attempt folder. It gets `MYCE_JOB_ID`,
-`MYCE_ATTEMPT`, `MYCE_CHECKPOINT_DIR`, `MYCE_DEVICE`, `MYCE_PLATFORM`,
-`MYCE_GPU_COUNT`, `MYCE_MACHINE`, `MYCE_CPUS` and thread defaults
-(`OMP_NUM_THREADS` and similar), `TMPDIR` in its scratch, and `run.env`. It
+Each attempt gets four sibling folders: `work/` (the working directory, with
+the source, staged inputs and `.myce-inputs.json`; outputs and kept files are
+read here), `tmp/` (`TMPDIR`, `TMP`, `TEMP`), `checkpoint/`
+(`MYCE_CHECKPOINT_DIR`) and `scratch/` (`MYCE_SCRATCH_DIR`). Read them from the
+environment. r6.77's scratch at `.scratch` inside the work folder under
+`job-files/JOB/ATTEMPT` is gone; `./.scratch` now lands in `work/`.
+
+The command also gets `MYCE_JOB_ID`, `MYCE_ATTEMPT`, `MYCE_DEVICE`,
+`MYCE_PLATFORM`, `MYCE_GPU_COUNT`, `MYCE_MACHINE`, `MYCE_CPUS`,
+`MYCE_PROGRESS_FILE`, thread defaults (`OMP_NUM_THREADS` and similar) and
+`run.env`. It
 does not inherit the worker's whole environment: only `PATH`, `HOME`, locale,
 time zone, GPU runtime settings, and proxy and CA settings (any containing `@`
 are dropped). `MYCE_TOKEN` is always removed. Pass anything else through
@@ -199,9 +206,12 @@ myce cancel --wait --project PROJECT --key KEY
 ## Abort and wait for release
 
 Cancelling a parent fences all its pieces and registered dependents. `--wait`
-returns once the queue confirms each attempt released its machine
-(`execution_release: confirmed` or `not_applicable`); exit 75 means release
-was still pending at the deadline. Accepted results stay intact.
+returns once the queue confirms each attempt released its machine (the
+reply's `release` is `confirmed` or `not_applicable`); exit 75 means release
+was still pending at the deadline. Accepted results stay intact. A job reply's
+`release_confirmed: true` proves the current attempt released; it replaces
+r6.77's `execution_release`. r6.77's `storage_attempts` has no successor:
+Mycelium learns disk use, and `advanced.disk` takes hints.
 
 ## Pause queued work
 
